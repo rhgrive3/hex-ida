@@ -270,16 +270,60 @@ bool lookup_selector_in_slot(
   return false;
 }
 
-bool try_lookup_with_priority(
-    const uint8_t* key,
-    uint32_t key_len,
-    uint32_t slot_mask,
+bool lookup_symbol_in_slot_with_flags(
+    uint32_t slot_id,
+    const uint8_t* sym,
+    uint32_t len,
+    uint32_t eff_flags,
     HexTilSigRecord64* out_rec) {
-  // Strict priority: Slot 3 (User Header) > Slot 2 (Pack B) > Slot 1 (Pack A) > Slot 0 (Core TIL)
+  // Stage 1: Exact raw match in this slot
+  if (lookup_symbol_in_slot(slot_id, sym, len, out_rec)) {
+    return true;
+  }
+
+  // Stage 2: Mangled Darwin prefix normalization (__Z -> _Z, ___Z -> _Z, _$s -> $s, _$S -> $S)
+  if (is_mangled_prefix(sym, len)) {
+    if (len > 3u && sym[0] == '_' && sym[1] == '_' && sym[2] == '_' && sym[3] == 'Z') {
+      if (lookup_symbol_in_slot(slot_id, sym + 2u, len - 2u, out_rec)) return true;
+    } else if (len > 2u && sym[0] == '_' && sym[1] == '_' && sym[2] == 'Z') {
+      if (lookup_symbol_in_slot(slot_id, sym + 1u, len - 1u, out_rec)) return true;
+    } else if (len > 2u && sym[0] == '_' && sym[1] == '$' && (sym[2] == 's' || sym[2] == 'S')) {
+      if (lookup_symbol_in_slot(slot_id, sym + 1u, len - 1u, out_rec)) return true;
+    }
+    return false;
+  }
+
+  // Stage 3: Underscore stripping for non-mangled C symbols (strict RAW_ONLY)
+  if ((eff_flags & HEX_TIL_LOOKUP_RAW_ONLY) == 0u) {
+    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP1) != 0u && len > 1u && sym[0] == '_') {
+      if (lookup_symbol_in_slot(slot_id, sym + 1u, len - 1u, out_rec)) {
+        return true;
+      }
+    }
+    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP_ALL) != 0u) {
+      uint32_t skip = 0u;
+      while (skip < len && sym[skip] == '_') skip += 1u;
+      if (skip > 1u && skip < len) {
+        if (lookup_symbol_in_slot(slot_id, sym + skip, len - skip, out_rec)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool try_lookup_with_priority_flags(
+    const uint8_t* sym,
+    uint32_t len,
+    uint32_t slot_mask,
+    uint32_t eff_flags,
+    HexTilSigRecord64* out_rec) {
+  // Strict slot-first priority: Slot 3 (User Header) > Slot 2 (Pack B) > Slot 1 (Pack A) > Slot 0 (Core TIL)
   for (int32_t s = 3; s >= 0; --s) {
     const uint32_t sid = static_cast<uint32_t>(s);
     if ((slot_mask & (1u << sid)) == 0u) continue;
-    if (lookup_symbol_in_slot(sid, key, key_len, out_rec)) {
+    if (lookup_symbol_in_slot_with_flags(sid, sym, len, eff_flags, out_rec)) {
       return true;
     }
   }
@@ -632,30 +676,9 @@ HexStatus hex_til_lookup_symbol(
   const uint32_t eff_mask = (slot_mask == 0u) ? 0x0Fu : (slot_mask & 0x0Fu);
   const uint32_t eff_flags = (lookup_flags == 0u) ? HEX_TIL_LOOKUP_DEFAULT : lookup_flags;
 
-  // Stage 1: Exact raw match (User Header > Pack B > Pack A > Core TIL)
-  if (try_lookup_with_priority(sym, len, eff_mask, out_rec64)) {
+  if (try_lookup_with_priority_flags(sym, len, eff_mask, eff_flags, out_rec64)) {
     g_til.lookup_hits += 1u;
     return HEX_OK;
-  }
-
-  // Stage 2 & 3: Underscore stripping for non-mangled C symbols (§3.2)
-  if ((eff_flags & HEX_TIL_LOOKUP_RAW_ONLY) == 0u && !is_mangled_prefix(sym, len)) {
-    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP1) != 0u && len > 1u && sym[0] == '_') {
-      if (try_lookup_with_priority(sym + 1u, len - 1u, eff_mask, out_rec64)) {
-        g_til.lookup_hits += 1u;
-        return HEX_OK;
-      }
-    }
-    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP_ALL) != 0u) {
-      uint32_t skip = 0u;
-      while (skip < len && sym[skip] == '_') skip += 1u;
-      if (skip > 1u && skip < len) {
-        if (try_lookup_with_priority(sym + skip, len - skip, eff_mask, out_rec64)) {
-          g_til.lookup_hits += 1u;
-          return HEX_OK;
-        }
-      }
-    }
   }
 
   g_til.lookup_misses += 1u;
@@ -799,12 +822,22 @@ HexStatus hex_til_get_type_name(
     while (abs_off + slen < slot.str_pool_end && slot.data[abs_off + slen] != 0u) {
       slen += 1u;
     }
-    *out_len = slen;
-    if (out_utf8 != nullptr && cap > 0u) {
-      const uint32_t copy_len = (slen < cap) ? slen : cap;
+    if (out_utf8 == nullptr) {
+      *out_len = slen;
+      return HEX_OK;
+    }
+    if (cap == 0u) {
+      *out_len = 0u;
+      return HEX_ERR_OOM;
+    }
+    const uint32_t max_copy = cap - 1u;
+    const uint32_t copy_len = (slen < max_copy) ? slen : max_copy;
+    if (copy_len > 0u) {
       hex::mem_copy(out_utf8, slot.data + abs_off, copy_len);
     }
-    return HEX_OK;
+    out_utf8[copy_len] = 0u;
+    *out_len = copy_len;
+    return (slen > max_copy) ? HEX_ERR_OOM : HEX_OK;
   }
   return HEX_ERR_RESOURCE_LIMIT;
 }
@@ -856,28 +889,9 @@ bool lookup_symbol_impl(
   if (eff_mask == 0u) return false;
   const uint32_t eff_flags = (lookup_flags == 0u) ? HEX_TIL_LOOKUP_DEFAULT : lookup_flags;
 
-  if (try_lookup_with_priority(sym, len, eff_mask, out_rec)) {
+  if (try_lookup_with_priority_flags(sym, len, eff_mask, eff_flags, out_rec)) {
     g_til.lookup_hits += 1u;
     return true;
-  }
-
-  if ((eff_flags & HEX_TIL_LOOKUP_RAW_ONLY) == 0u && !is_mangled_prefix(sym, len)) {
-    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP1) != 0u && len > 1u && sym[0] == '_') {
-      if (try_lookup_with_priority(sym + 1u, len - 1u, eff_mask, out_rec)) {
-        g_til.lookup_hits += 1u;
-        return true;
-      }
-    }
-    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP_ALL) != 0u) {
-      uint32_t skip = 0u;
-      while (skip < len && sym[skip] == '_') skip += 1u;
-      if (skip > 1u && skip < len) {
-        if (try_lookup_with_priority(sym + skip, len - skip, eff_mask, out_rec)) {
-          g_til.lookup_hits += 1u;
-          return true;
-        }
-      }
-    }
   }
 
   g_til.lookup_misses += 1u;

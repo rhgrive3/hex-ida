@@ -149,17 +149,40 @@ function canonicalList(values, sortNumeric) {
 
 // Entity/reverse-map identities remain JSON-safe, while the transform ledger
 // retains typed address identity for audit and replay checks.
+function addressAsBigInt(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    try { return BigInt(trimmed); } catch { return null; }
+  }
+  return null;
+}
+
 function sortLedgerAddresses(out) {
-  out.sort((left, right) => {
-    if (typeof left === 'bigint' && typeof right === 'bigint') return left < right ? -1 : left > right ? 1 : 0;
+  const dedup = new Map();
+  for (let i = 0; i < out.length; i += 1) {
+    const value = out[i];
+    const key = String(value);
+    const prev = dedup.get(key);
+    if (prev === undefined || (typeof value === 'bigint' && typeof prev !== 'bigint')) {
+      dedup.set(key, value);
+    }
+  }
+  const unique = [...dedup.values()];
+  unique.sort((left, right) => {
+    const lb = addressAsBigInt(left);
+    const rb = addressAsBigInt(right);
+    if (lb !== null && rb !== null) return lb < rb ? -1 : lb > rb ? 1 : 0;
+    if (lb !== null) return -1;
+    if (rb !== null) return 1;
     return EN_COLLATOR.compare(String(left), String(right));
   });
-  return out;
+  return unique;
 }
 
 function canonicalLedgerAddresses(values) {
-  // sourceOf already returns a fresh, ===-deduplicated typed address array.
-  // Rechecking every prefix here used to turn wide origin histories quadratic.
   return sortLedgerAddresses(sourceOf({ addresses:values }).addresses);
 }
 
@@ -809,14 +832,16 @@ function buildRenderProvenanceCore({ result, snapshotId, resolvedBudget, shouldA
     const entityReasons = [];
     let complete = originsTotalSize(origins) > 0;
     let role = 'semantic';
+    let originsTruncated = false;
     if (originsTotalSize(origins) > resolvedBudget.maxOriginsPerEntity) {
       origins = truncateOrigins(origins, resolvedBudget.maxOriginsPerEntity);
       entityReasons.push('truncated');
       truncatedScopes.push('origins');
       reasons.add('truncated');
       complete = false;
+      originsTruncated = true;
     }
-    if (!complete && structuralRole(line.kind, line.text)) {
+    if (!complete && !originsTruncated && structuralRole(line.kind, line.text)) {
       role = 'structural';
       complete = true;
     }
@@ -1001,7 +1026,8 @@ export function validateRenderProvenance(provenanceMap, { snapshotId = null, sho
   if (!provenanceMap.entities || typeof provenanceMap.entities !== 'object' || Array.isArray(provenanceMap.entities)) fail('phase8-render-provenance-map-invalid');
   if (!Array.isArray(provenanceMap.ledger)) fail('phase8-render-provenance-map-invalid');
 
-  const reasons = new Set(provenanceMap.reasons ?? []);
+  const reasons = new Set(Array.isArray(provenanceMap.reasons) ? provenanceMap.reasons : []);
+  if (provenanceMap.reasons != null && !Array.isArray(provenanceMap.reasons)) reasons.add('invalid-reasons');
   if (typeof shouldAbort === 'function' && shouldAbort() === true) reasons.add('cancelled');
   const validationRecords = [], witnessOwners = new Map();
   let groupedWitnesses = 0, witnessCount = 0;
@@ -1321,9 +1347,21 @@ export function validateRenderProvenance(provenanceMap, { snapshotId = null, sho
         validationCancelled = true;
         break;
       }
-      if (entity?.complete === false) {
+      if (!entity || typeof entity !== 'object' || Array.isArray(entity)) {
+        reasons.add('invalid-entity');
+        continue;
+      }
+      if (entity.origins != null && (typeof entity.origins !== 'object' || !Array.isArray(entity.origins.addresses))) {
+        reasons.add('invalid-entity-origins');
+      }
+      if (entity.reasons != null && !Array.isArray(entity.reasons)) {
+        reasons.add('invalid-entity-reasons');
+      }
+      if (entity.complete === false) {
         reasons.add('provenance-loss');
-        for (const reason of entity.reasons ?? []) reasons.add(reason);
+        if (Array.isArray(entity.reasons)) {
+          for (const reason of entity.reasons) reasons.add(reason);
+        }
       }
     }
   }
@@ -1346,9 +1384,9 @@ export function validateRenderProvenance(provenanceMap, { snapshotId = null, sho
 
   const entityEntries = Object.values(provenanceMap.entities);
   const entityStates = validationCancelled ? [] : entityEntries.slice(0, VALIDATION_ENTITY_STATES_LIMIT).map((entity) => Object.freeze({
-    entityKey:entity.entityKey,
-    complete:entity.complete === true,
-    reasons:Object.freeze([...(entity.reasons ?? [])]),
+    entityKey:entity && typeof entity === 'object' ? (entity.entityKey ?? null) : null,
+    complete:entity && typeof entity === 'object' ? entity.complete === true : false,
+    reasons:Object.freeze(Array.isArray(entity?.reasons) ? [...entity.reasons] : []),
   }));
 
   return Object.freeze({

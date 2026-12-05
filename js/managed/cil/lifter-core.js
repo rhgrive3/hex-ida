@@ -696,7 +696,7 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
             };
             mnemonic = names[opcode] || 'binop';
             const isShift = opcode === 0x62 || opcode === 0x63;
-            const floatCapable = opcode === 0x58 || opcode === 0x59 || opcode === 0x5a || opcode === 0x5b;
+            const floatCapable = opcode === 0x58 || opcode === 0x59 || opcode === 0x5a || opcode === 0x5b || opcode === 0x5d;
             const floatWindow = pushFloatRun.slice(-2);
             const hasFloatOperand = floatWindow.some((width) => width != null);
             const floatKind = floatCapable ? floatOperandWidths(pushWidthRun, pushFloatRun, 2) : null;
@@ -708,11 +708,18 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
             const resultBits = widths
               ? (isShift ? (rhsBits === 32 ? lhsBits : null) : (lhsBits === rhsBits ? lhsBits : null))
               : null;
-            if (resultBits == null) {
-              consumedValues.push({ id: 'rhs' }, { id: 'lhs' });
-              producedValues.push({});
+            const intWindow = pushIntegerRun.slice(-2);
+            const hasExplicitNonIntegral = !hasFloatOperand && intWindow.length === 2 && intWindow.some((flag) => flag === false);
+            if (resultBits == null || hasExplicitNonIntegral) {
+              if (resultBits == null) {
+                consumedValues.push({ id: 'rhs' }, { id: 'lhs' });
+                producedValues.push({});
+              } else {
+                consumedValues.push(rhsBits != null ? { id: 'rhs', bits: rhsBits } : { id: 'rhs' }, lhsBits != null ? { id: 'lhs', bits: lhsBits } : { id: 'lhs' });
+                producedValues.push({ bits: resultBits });
+              }
               completeness = 'partial';
-              unknownEffects.push({ category: 'stack', reason: 'cil-arithmetic-operand-width-unresolved' });
+              unknownEffects.push({ category: 'stack', reason: resultBits == null ? 'cil-arithmetic-operand-width-unresolved' : 'cil-non-integral-arithmetic-operand' });
             } else {
               consumedValues.push({ id: 'rhs', bits: rhsBits }, { id: 'lhs', bits: lhsBits });
               // ECMA-335 §III.1.5/§III.1.8/§III.1.10/§III.1.2: `add`/`sub`/`mul`/`div`

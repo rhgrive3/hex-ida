@@ -1,4 +1,5 @@
 import { ensureMachOMetadataBudget } from './macho-budget.js';
+import { machoInstructionUnit } from './macho-instruction-unit.js';
 import { functionSeed } from './model.js';
 import { chainedPointerReservedBitsReason } from './macho-chained-pointer.js';
 import { authoritativeDyldSharedCacheBase } from '../apple/knowledge.js';
@@ -635,8 +636,10 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
   if (symbolsFormat !== 0) {
     image.metadata.chainedFixups.complete = false;
     image.metadata.chainedFixups.symbolsComplete = false;
+    image.metadata.chainedFixups.importsComplete = false;
+    image.metadata.chainedFixups.bindingSitesComplete = false;
     image.metadata.chainedFixups.partialReason = symbolsFormat === 1 ? 'compressed-symbol-pool' : 'unknown-symbol-pool-format';
-    image.warnings.push(`chained-fixups symbol pool format ${symbolsFormat} is not supported; results are partial`);
+    budget.warn(`chained-fixups symbol pool format ${symbolsFormat} is not supported; results are partial`);
     return null;
   }
   const importsBase = base + importsOffset;
@@ -700,8 +703,10 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
     }
     if (ordinal > 0 && ordinal > libraryCount) {
       status.complete = false; status.importsComplete = false;
-      status.importsPartialReason ||= 'dylib-ordinal-out-of-range';
-      image.warnings.push(`chained-fixups import ordinal ${ordinal} exceeds dependency count ${libraryCount}`);
+      status.importsPartialReason ||= ordinal < -3 ? 'invalid-special-dylib-ordinal' : 'dylib-ordinal-out-of-range';
+      budget.warn(ordinal < -3
+        ? `chained-fixups import special ordinal ${ordinal} is invalid`
+        : `chained-fixups import ordinal ${ordinal} exceeds dependency count ${libraryCount}`);
       continue;
     }
     const imp = { name, library: dylibForOrdinal(image, ordinal), ordinal, weak, addend, source: 'chained-fixups', sites: [], chainedIndex: i };
@@ -722,15 +727,28 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
   status.bindingSiteReasons ||= [];
   status.pointerFormat ??= null;
   status.pointerFormatsBySegment ||= {};
+  const importList = Array.isArray(imports) ? imports : [];
   let decoded = 0;
   let failureEpoch = 0;
+  const seenReasons = new Set(status.bindingSiteReasons);
+  const seenWarnings = new Set(image.warnings || []);
+  const maxReasons = Math.max(1, budget.limits?.warnings ?? 2048);
   const fail = (message) => {
     failureEpoch++;
     status.complete = false;
     status.bindingSitesComplete = false;
-    if (!status.bindingSiteReasons.includes(message)) status.bindingSiteReasons.push(message);
+    if (!seenReasons.has(message) && status.bindingSiteReasons.length < maxReasons) {
+      seenReasons.add(message);
+      status.bindingSiteReasons.push(message);
+    }
     const warning = `chained-fixups: ${message}`;
-    if (!image.warnings.includes(warning)) image.warnings.push(warning);
+    if (!seenWarnings.has(warning)) {
+      seenWarnings.add(warning);
+      if (!budget.warn(warning) && budget.stopped && image.warnings && image.warnings.length < (budget.limits?.warnings ?? 2048) && budget.used.warnings < (budget.limits?.warnings ?? 2048)) {
+        image.warnings.push(warning);
+        budget.used.warnings++;
+      }
+    }
   };
   const markSegmentsIncomplete = (items = segments) => {
     for (const segment of items) {
@@ -740,7 +758,19 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
       if (size > 0n) rememberChainedPointerCoverage(image, start, start + size);
     }
   };
-  if (status.importsComplete === false) {
+  if (!dc?.size || dc.offset + dc.size > r.length || dc.size < 28) {
+    markSegmentsIncomplete();
+    fail('chained-fixups payload is missing or truncated');
+    status.bindingSites = decoded;
+    return status;
+  }
+  if (r.u32(base) !== 0) {
+    markSegmentsIncomplete();
+    fail(`chained-fixups version ${r.u32(base)} is not supported`);
+    status.bindingSites = decoded;
+    return status;
+  }
+  if (status.importsComplete === false || !Array.isArray(imports)) {
     fail('chained import table is incomplete; binding-site coverage cannot be complete');
   }
   const startsOffset = r.u32(base + 4);
@@ -887,7 +917,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
           hasInternalBinding ? { binaryIdentity, sliceIdentity, architecture } : null,
         )
       : null;
-    const maxValidPointerBig = maxValidPointer != null ? BigInt(maxValidPointer) : null;
+    const maxValidPointerBig = maxValidPointer != null && maxValidPointer > 0 ? BigInt(maxValidPointer) : null;
     const imageBase = image.imageBase;
     const scratchDecoded = {
       invalidReason: null, bind: false, ordinal: -1, addend: 0n, next: 0,
@@ -936,11 +966,23 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
         if (oi < pageCount || oi >= poolCount) { flushCompleteRun(); fail(`segment ${segIndex} page ${page} chain_starts index is out of range`); continue; }
         let terminated = false;
         for (let guard = 0; guard < 4096 && oi < poolCount; guard++, oi++) {
+          if (!budget.take({ inputBytes: 2, records: 1, operations: 1, estimatedHeapBytes: 16 }, 'chained-multi-start')) {
+            flushCompleteRun();
+            markSegmentsIncomplete(segments.slice(segIndex));
+            fail('shared metadata budget exhausted while decoding multi-start overflow');
+            status.bindingSites = decoded;
+            return status;
+          }
           const x = r.u16(p + 22 + oi * 2);
           starts.push(x & 0x7fff);
           if (x & 0x8000) { terminated = true; break; }
         }
-        if (!terminated) { flushCompleteRun(); fail(`segment ${segIndex} page ${page} multi-start list is unterminated`); continue; }
+        if (!terminated) {
+          flushCompleteRun();
+          fail(`segment ${segIndex} page ${page} multi-start list is unterminated`);
+          if (budget.stopped) { markSegmentsIncomplete(segments.slice(segIndex)); status.bindingSites = decoded; return status; }
+          continue;
+        }
       } else {
         starts.push(start);
       }
@@ -977,9 +1019,22 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
       }
 
       for (const chainStart of starts) {
+        if (!budget.take({ operations: 1 }, 'chained-start-entry')) {
+          flushCompleteRun();
+          markSegmentsIncomplete(segments.slice(segIndex));
+          fail('shared metadata budget exhausted while processing chain starts');
+          status.bindingSites = decoded;
+          return status;
+        }
         const chainStartBig = BigInt(chainStart);
         if (chainStart >= pageSize || chainStartBig + widthBig > pageVmEnd - pageOffset || chainStartBig + widthBig > pageFileEnd - pageOffset) {
           fail(`segment ${segIndex} page ${page} chain start 0x${chainStart.toString(16)} is outside file-backed page data`);
+          if (budget.stopped) {
+            flushCompleteRun();
+            markSegmentsIncomplete(segments.slice(segIndex));
+            status.bindingSites = decoded;
+            return status;
+          }
           continue;
         }
         let address = pageAddress + chainStartBig;
@@ -1016,7 +1071,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
             fail(`segment ${segIndex} pointer format ${pointerFormat} rebase target is unresolved without its authoritative base`);
           }
           if (scratchDecoded.bind) {
-            const imp = scratchDecoded.ordinal >= 0 && scratchDecoded.ordinal < imports.length ? imports[scratchDecoded.ordinal] : null;
+            const imp = scratchDecoded.ordinal >= 0 && scratchDecoded.ordinal < importList.length ? importList[scratchDecoded.ordinal] : null;
             if (!imp) {
               fail(`invalid bind ordinal ${scratchDecoded.ordinal} does not reference a parsed chained import`);
             } else {
@@ -1051,6 +1106,12 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
           address = nextAddress;
         }
         if (!terminated && failureEpoch === pageFailureEpoch && starts.length) fail(`segment ${segIndex} page ${page} chain exceeded iteration budget`);
+        if (budget.stopped) {
+          flushCompleteRun();
+          markSegmentsIncomplete(segments.slice(segIndex));
+          status.bindingSites = decoded;
+          return status;
+        }
       }
       if (failureEpoch === pageFailureEpoch) {
         if (completeRunStart === null) {
@@ -1107,8 +1168,8 @@ function decodeChainedPointerInto(raw, format, width, base, maxValidPointerBig, 
       if (format === 6) {
         if (base == null) { out.target = null; return true; }
         const baseTarget = base + target;
-        if (baseTarget > 0xffffffffffffffffn) return false;
-        if (high8 !== 0n && baseTarget > 0x00ffffffffffffffn) return false;
+        if (baseTarget > 0xffffffffffffffffn) { out.invalidReason = 'rebase target overflows 64-bit address space'; return true; }
+        if (high8 !== 0n && baseTarget > 0x00ffffffffffffffn) { out.invalidReason = 'high8 tag collides with upper rebase target bits'; return true; }
         out.target = (baseTarget | (high8 << 56n)) & 0xffffffffffffffffn;
       } else {
         out.target = (target | (high8 << 56n)) & 0xffffffffffffffffn;
@@ -1150,7 +1211,7 @@ function decodeChainedPointerInto(raw, format, width, base, maxValidPointerBig, 
     if (auth) {
       if (base == null) { out.target = null; return true; }
       const t = base + (raw & 0xffffffffn);
-      if (t > 0xffffffffffffffffn) return false;
+      if (t > 0xffffffffffffffffn) { out.invalidReason = 'authenticated rebase target overflows 64-bit address space'; return true; }
       out.target = t;
       return true;
     }
@@ -1159,8 +1220,8 @@ function decodeChainedPointerInto(raw, format, width, base, maxValidPointerBig, 
     if (format === 7 || format === 9 || format === 12) {
       if (base == null) { out.target = null; return true; }
       const baseTarget = base + target;
-      if (baseTarget > 0xffffffffffffffffn) return false;
-      if (high8 !== 0n && baseTarget > 0x00ffffffffffffffn) return false;
+      if (baseTarget > 0xffffffffffffffffn) { out.invalidReason = 'rebase target overflows 64-bit address space'; return true; }
+      if (high8 !== 0n && baseTarget > 0x00ffffffffffffffn) { out.invalidReason = 'high8 tag collides with upper rebase target bits'; return true; }
       out.target = (baseTarget | (high8 << 56n)) & 0xffffffffffffffffn;
     } else {
       out.target = (target | (high8 << 56n)) & 0xffffffffffffffffn;
@@ -1175,7 +1236,7 @@ function decodeChainedPointerInto(raw, format, width, base, maxValidPointerBig, 
     out.stride = 4;
     if (!bind) {
       const target = raw & 0x3ffffffn;
-      if (maxValidPointerBig !== null && target > maxValidPointerBig) {
+      if (maxValidPointerBig !== null && maxValidPointerBig > 0n && target > maxValidPointerBig) {
         const bias = (0x4000000n + maxValidPointerBig) / 2n;
         out.coOpted = true;
         out.coOptedValue = (target - bias) & 0xffffffffn;
@@ -1195,7 +1256,7 @@ function decodeChainedPointerInto(raw, format, width, base, maxValidPointerBig, 
     out.stride = 4;
     const cacheOffset = raw & 0x3fffffffn;
     const target = cacheBase == null ? null : cacheBase + cacheOffset;
-    if (target != null && target > 0xffffffffffffffffn) return false;
+    if (target != null && target > 0xffffffffffffffffn) { out.invalidReason = 'shared-cache rebase target overflows 64-bit address space'; return true; }
     out.target = target;
     return true;
   }
@@ -1277,7 +1338,7 @@ export function decodeChainedPointer(raw, format, imageBase = null, options = {}
     const next = Number((raw >> 26n) & 0x1fn);
     if (!bind) {
       const target = raw & 0x3ffffffn;
-      if (maxValidPointer != null && target > maxValidPointer) {
+      if (maxValidPointer != null && maxValidPointer > 0n && target > maxValidPointer) {
         const bias = (0x4000000n + maxValidPointer) / 2n;
         return { bind: false, ordinal: -1, addend: 0n, next, stride: 4, storageWidth: width, target: null,
           coOpted: true, coOptedValue: (target - bias) & 0xffffffffn, authenticated: false, authentication: null };
@@ -1556,7 +1617,9 @@ export function parseClassicBindings(r,dc,image,segments,source,sharedBudget=nul
     }
     else if (op === 0x20) {
       if (source === 'weak-bind') { fail('dylib ordinal opcode is not allowed in weak-bind stream'); break; }
-      const x = r.uleb(p, 10, end); p = x.next; libOrdinal = Number(x.value); libraryOrdinalSet = true;
+      const x = r.uleb(p, 10, end); p = x.next;
+      if (x.value > 0xffffffffffffffffn) { fail('ULEB128 operand exceeds 64-bit unsigned range'); break; }
+      libOrdinal = Number(x.value); libraryOrdinalSet = true;
     }
     else if (op === 0x30) {
       if (source === 'weak-bind') { fail('dylib ordinal opcode is not allowed in weak-bind stream'); break; }
@@ -1596,6 +1659,7 @@ export function parseClassicBindings(r,dc,image,segments,source,sharedBudget=nul
     else if (op === 0xb0) { bind(); addSegOffset(ptrSize + BigInt(imm) * ptrSize); }
     else if (op === 0xc0) {
       const a = r.uleb(p, 10, end); p = a.next; const b = r.uleb(p, 10, end); p = b.next;
+      if (a.value > 0xffffffffffffffffn || b.value > 0xffffffffffffffffn) { fail('ULEB128 operand exceeds 64-bit unsigned range'); break; }
       if(a.value>BigInt(Number.MAX_SAFE_INTEGER)){fail('bind repeat count exceeds safe integer range');break;}
       if(b.value>MAX_U64){fail(`bind skip offset 0x${b.value.toString(16)} exceeds 64-bit range`);break;}
       const repeat=Number(a.value),step=ptrSize+b.value,owner=segments[segIndex];
@@ -1609,6 +1673,7 @@ export function parseClassicBindings(r,dc,image,segments,source,sharedBudget=nul
     } else if (op === 0xd0) {
       if (imm === 0) {
         const x = r.uleb(p, 10, end); p = x.next;
+        if (x.value > 0xffffffffffffffffn) { fail('ULEB128 operand exceeds 64-bit unsigned range'); break; }
         if (x.value > 65536n) { fail('threaded ordinal table exceeds 65536 entries'); break; }
         threadedTableLimit = Number(x.value); threadedTable = [];
         // Threaded bind entries are pointer-form chained fixups: the stream has
@@ -1632,13 +1697,27 @@ export function parseExportTrie(r,dc,image,sharedBudget=null){
   if (!dc || !dc.size) return null;
   if (dc.offset + dc.size > r.length) {
     const invalid={complete:false,nodes:0,edges:0,cycleDetected:false,budgetExceeded:false,partialReason:'truncated-range'};
-    image.metadata.exportTrie=invalid;image.warnings.push('exports trie: payload is truncated');return invalid;
+    image.metadata.exportTrie=invalid;budget.warn('exports trie: payload is truncated');return invalid;
   }
   const base = dc.offset, end = dc.offset + dc.size;
   const active = new Set();
   const status = { complete: true, nodes: 0, edges: 0, cycleDetected: false, budgetExceeded: false };
   image.metadata.exportTrie = status;
-  const markPartial = (message, field) => { status.complete = false; if (field) status[field] = true; image.warnings.push(`exports trie: ${message}`); };
+  const markPartial = (message, field) => {
+    status.complete = false;
+    if (field) status[field] = true;
+    const warning = `exports trie: ${message}`;
+    if (!budget.warn(warning)) {
+      if (budget.stopped) {
+        status.budgetExceeded = true;
+        const maxWarnings = budget.limits?.warnings ?? 2048;
+        if (image.warnings && image.warnings.length < maxWarnings && budget.used.warnings < maxWarnings) {
+          image.warnings.push(warning);
+          budget.used.warnings++;
+        }
+      }
+    }
+  };
   // #8802: Mach-O canonical export VAs must stay inside the target width domain.
   const maxExportAddress = image.bits === 32 ? 0xffffffffn : 0xffffffffffffffffn;
   const trieImageBase = image.imageBase ?? 0n;
@@ -1649,6 +1728,7 @@ export function parseExportTrie(r,dc,image,sharedBudget=null){
     return value <= maxExportAddress - trieImageBase ? trieImageBase + value : null;
   };
   const walk = (nodeOff, path, depth) => {
+    if (budget.stopped) { status.complete = false; status.budgetExceeded = true; return; }
     if (depth > 256) { markPartial('depth budget exceeded', 'budgetExceeded'); return; }
     if (!Number.isSafeInteger(nodeOff) || nodeOff < 0 || base + nodeOff >= end) { markPartial('child node offset is outside trie'); return; }
     if (active.has(nodeOff)) { markPartial(`cycle detected at node 0x${nodeOff.toString(16)}`, 'cycleDetected'); return; }
@@ -1747,6 +1827,7 @@ export function parseExportTrie(r,dc,image,sharedBudget=null){
                if (resolverRequested) ex.resolver = resolver;
                if(!budget.take({objects:1,operations:1,estimatedHeapBytes:160},'export-trie-output')){markPartial('shared metadata output budget exceeded','budgetExceeded');return;} image.exports.push(ex);
                if (exportKind === 0) {
+                 const unit = (image.arch == null || (image.arch === 'unknown' && image.metadata?.cpu == null)) ? 1n : machoInstructionUnit(image.arch);
                  const sec = image.sectionAt(address);
                  const allowed = typeof image.isInstructionAllowed === 'function' ? image.isInstructionAllowed(address) : true;
                  if (sec && sec.perms.execute && image.addressToOffset(address) != null && allowed) {

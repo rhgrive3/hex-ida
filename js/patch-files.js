@@ -18,10 +18,17 @@ function hexBytes(bytes) { return Array.from(bytes || [], (b) => (Number(b) & 25
 function addrText(v) { if (v == null) return null; try { return '0x' + BigInt(v).toString(16); } catch { return null; } }
 
 function bytesFromHex(text, name) {
-  const tokens = String(text ?? '').trim().split(/[\s,]+/).filter(Boolean);
-  if (!tokens.length || tokens.some((t) => !/^(?:0x)?[0-9a-f]+$/i.test(t))) throw new TypeError(`${name} must be hex bytes`);
-  const clean = tokens.map((t) => t.replace(/^0x/i, '')).join('');
-  if (!clean || clean.length % 2 || !/^[0-9a-f]+$/i.test(clean)) throw new TypeError(`${name} must be hex bytes`);
+  if (typeof text !== 'string') throw new TypeError(`${name} must be hex bytes`);
+  const tokens = text.trim().split(/[\s,]+/).filter(Boolean);
+  if (!tokens.length) throw new TypeError(`${name} must be hex bytes`);
+  const parts = [];
+  for (const tok of tokens) {
+    if (!/^(?:0x)?[0-9a-f]+$/i.test(tok)) throw new TypeError(`${name} must be hex bytes`);
+    const body = tok.replace(/^0x/i, '');
+    if (!body.length || body.length % 2) throw new TypeError(`${name} must be hex bytes`);
+    parts.push(body);
+  }
+  const clean = parts.join('');
   if (clean.length / 2 > MAX_PATCH_BYTES) throw new RangeError(`${name} is too large`);
   const out = new Uint8Array(clean.length / 2);
   for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
@@ -82,6 +89,7 @@ export function parsePatchFile(text) {
       const after = bytesFromHex(raw.after, 'after');
       if (before.length !== after.length) throw new RangeError('before/after length differ');
       const addr = raw.address == null ? null : bigintOf(raw.address, 'address');
+      if (addr != null && addr < 0n) throw new RangeError('address must be non-negative');
       entries.push({
         offset, before, after, addr,
         text: typeof raw.text === 'string' ? raw.text.slice(0, 4096) : null,

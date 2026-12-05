@@ -3,14 +3,71 @@ import { aggregateLayoutDescriptorPresent, canonicalAggregateLayout } from './ag
 
 const INTEGER_ARGUMENT_REGISTERS = Object.freeze(['rcx','rdx','r8','r9']);
 const VECTOR_ARGUMENT_REGISTERS = Object.freeze(['xmm0','xmm1','xmm2','xmm3']);
+const RFLAGS_CLOBBERS = Object.freeze([
+  'RFLAGS.CF','RFLAGS.PF','RFLAGS.AF','RFLAGS.ZF','RFLAGS.SF','RFLAGS.OF','RFLAGS.DF',
+]);
+const VECTOR_XMM_CALLER_SAVED = Object.freeze(Array.from({ length:6 }, (_value, index) => `xmm${index}`));
+const VECTOR_XMM_CALLEE_SAVED = Object.freeze(Array.from({ length:10 }, (_value, index) => `xmm${index + 6}`));
+const VECTOR_YMM_ALL = Object.freeze(Array.from({ length:16 }, (_value, index) => `ymm${index}`));
+const VECTOR_ZMMH_ALL = Object.freeze(Array.from({ length:16 }, (_value, index) => `zmmh${index}`));
+const PARTIAL_VECTOR_CLOBBERS = Object.freeze(
+  Array.from({ length:10 }, (_value, index) => Object.freeze({
+    architecturalReg:`xmm${index + 6}`,
+    physicalId:`ymm${index + 6}`,
+    preservedLowBits:128,
+    clobberedUpperLsb:128,
+    clobberedUpperBits:128,
+  })),
+);
+const CALLER_SAVED_PHYSICAL_STATES = Object.freeze([
+  'rax','rcx','rdx','r8','r9','r10','r11','rflags',
+  ...RFLAGS_CLOBBERS,
+  ...VECTOR_YMM_ALL,
+  ...VECTOR_ZMMH_ALL,
+]);
 const CALLER_SAVED = Object.freeze([
   'rax','rcx','rdx','r8','r9','r10','r11','rflags',
-  ...Array.from({ length:6 }, (_value, index) => `xmm${index}`),
+  ...RFLAGS_CLOBBERS,
+  ...VECTOR_XMM_CALLER_SAVED,
+  ...VECTOR_YMM_ALL,
+  ...VECTOR_ZMMH_ALL,
 ]);
 const CALLEE_SAVED = Object.freeze([
   'rbx','rbp','rdi','rsi','rsp','r12','r13','r14','r15',
-  ...Array.from({ length:10 }, (_value, index) => `xmm${index + 6}`),
+  ...VECTOR_XMM_CALLEE_SAVED,
 ]);
+const FLOATING_SCALAR_TYPE_RE = /(?:^|\s)(?:float|double|f16|fp16|half|f32|f64)(?:\s|$)|\bfp\b/;
+
+export function normalizeMicrosoftX64ClobberStateIds(clobbers = CALLER_SAVED) {
+  const out = [];
+  const seen = new Set();
+  const add = (id) => {
+    if (typeof id !== 'string' || !id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+  for (const raw of Array.isArray(clobbers) ? clobbers : []) {
+    if (typeof raw !== 'string' || !raw) continue;
+    const lower = raw.trim().toLowerCase();
+    const xmmMatch = /^xmm([0-9]|1[0-5])$/.exec(lower);
+    if (xmmMatch) {
+      add(`ymm${xmmMatch[1]}`);
+      add(`zmmh${xmmMatch[1]}`);
+      continue;
+    }
+    if (lower === 'rflags' || lower === 'eflags' || lower === 'flags') {
+      add('rflags');
+      for (const flag of RFLAGS_CLOBBERS) add(flag);
+      continue;
+    }
+    if (/^rflags\.(?:cf|pf|af|zf|sf|of|df)$/.test(lower)) {
+      add(raw.trim().toUpperCase());
+      continue;
+    }
+    add(lower);
+  }
+  return Object.freeze(out);
+}
 const STANDARD_CALLING_CONVENTIONS = new Set(['microsoft-x64','win64']);
 
 export const MICROSOFT_X64_SCOPE = Object.freeze({
@@ -58,7 +115,7 @@ export function typeBits(type, fallback = 64) {
   const text = String(type || '').toLowerCase().replace(/\s+/g, ' ').trim();
   if (/\*|\b(?:pointer|ptr)\b/.test(text)) return 64;
   if (/\b(?:bool|_bool|char|int8(?:_t)?|uint8(?:_t)?|i8|u8|byte)\b/.test(text)) return 8;
-  if (/\b(?:short|int16(?:_t)?|uint16(?:_t)?|i16|u16|half|fp16)\b/.test(text)) return 16;
+  if (/\b(?:short|int16(?:_t)?|uint16(?:_t)?|i16|u16|half|fp16|f16)\b/.test(text)) return 16;
   if (/\b(?:unsigned\s+)?long long\b|\b(?:double|int64(?:_t)?|uint64(?:_t)?|i64|u64|f64)\b/.test(text)) return 64;
   if (/\b(?:int|unsigned int|long|unsigned long|int32(?:_t)?|uint32(?:_t)?|i32|u32|float|f32)\b/.test(text)) return 32;
   return fallback;
@@ -77,7 +134,7 @@ export function parameterClass(parameter) {
   const intrinsicBits = !pointer ? (/__m512/.test(type) ? 512 : /__m256/.test(type) ? 256 : /__m128/.test(type) ? 128 : null) : null;
   const vector = !pointer && (parameter?.vector === true || intrinsicBits != null
     || /vector|simd|sse|__m128|__m256|__m512/.test(`${type} ${abiClass}`));
-  const floating = !aggregate && !pointer && (parameter?.floating === true || /(^|\s)(?:float|double|f32|f64)(?:\s|$)|\bfp\b/.test(`${type} ${abiClass}`));
+  const floating = !aggregate && !pointer && (parameter?.floating === true || FLOATING_SCALAR_TYPE_RE.test(`${type} ${abiClass}`));
   const aggregateLayoutPresent = aggregate && aggregateLayoutDescriptorPresent(parameter);
   const aggregateLayout = aggregate && aggregateLayoutPresent ? canonicalAggregateLayout(parameter) : null;
   const aggregateLayoutProven = !aggregate || !aggregateLayoutPresent || aggregateLayout != null;
@@ -278,7 +335,7 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   // `__m256*` spellings are 256-bit vectors, not 128-bit or integer scalars.
   const typeAndClass = `${type} ${abiClass}`;
   const vector = !isPointerType && (prototype?.vector === true || /vector|simd|sse|__m128|__m256|__m512/.test(typeAndClass));
-  const floating = !isPointerType && (vector || /(^|\s)(?:float|double|f32|f64)(?:\s|$)|\bfp\b/.test(typeAndClass));
+  const floating = !isPointerType && (vector || prototype.floating === true || options.floating === true || FLOATING_SCALAR_TYPE_RE.test(typeAndClass));
   // A call-site options.returnBits is a return-width override with the same
   // authority as options.returnType/returnClass (#5636): it must outrank the
   // prototype's own (possibly stale/coarser) width metadata, matching the
@@ -595,6 +652,9 @@ export const MICROSOFT_X64_ABI = new ABIPlugin({
   unwindRules:()=>Object.freeze({ framePointer:'rbp', returnAddress:'stack', returnAddressOffset:0, homeSpaceBytes:32 }),
   defaultUnknownCallEffects:()=>Object.freeze({
     registerClobbers:CALLER_SAVED,
+    physicalStateClobbers:CALLER_SAVED_PHYSICAL_STATES,
+    flagClobbers:RFLAGS_CLOBBERS,
+    partialVectorClobbers:PARTIAL_VECTOR_CLOBBERS,
     memoryEffects:'unknown',
     mayThrow:true,
     shadowSpaceRequired:true,

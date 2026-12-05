@@ -17,6 +17,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ai/a6-error-history-safety.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/analysis-query-api.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
@@ -17795,6 +17800,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/semantic-v2/arm64-encoding-word-coherence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/arm64-fp-nzcv-ssa.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/semantic-v2/arm64-generalization-holdout.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -17912,6 +17927,11 @@
     {
       "path": "tests/semantic-v2/differential-harness.test.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/flag-alias-value-preservation.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     },
     {
@@ -18504,6 +18524,26 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/semantic-v2/x86-abi-floating-scalar.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/x86-abi-type-clobber.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/x86-evex-43-independent-audit.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/x86-flags-ssa-continuity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/semantic/bounded-node-suite.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
@@ -18858,7 +18898,42 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ux-a5-cancel-classtree-pinpoint.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-arch-symmetry-and-i18n.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ux-code-viewport-and-boot.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-lang-class-details.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-mobile-responsive-layout.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-mobile-touch-actions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-omnibox-offset-and-selection.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-persistence-recovery-interop.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -19608,46 +19683,6 @@
     },
     {
       "path": "tests/workspace-resilience.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-mobile-responsive-layout.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-lang-class-details.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-mobile-touch-actions.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-a5-cancel-classtree-pinpoint.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-arch-symmetry-and-i18n.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ai/a6-error-history-safety.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-omnibox-offset-and-selection.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-persistence-recovery-interop.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     }

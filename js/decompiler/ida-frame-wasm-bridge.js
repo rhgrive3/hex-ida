@@ -63,6 +63,11 @@ function encodeDwarfStackVars(rawVars) {
     }
     const rawElem = Number(v.elemSize);
     const elemSize = Number.isFinite(rawElem) && rawElem > 0 && rawElem <= byteSize ? rawElem : byteSize;
+    if (!Number.isInteger(offset) || offset < -0x80000000 || offset > 0x7FFFFFFF ||
+        !Number.isInteger(byteSize) || byteSize < 0 || byteSize > 0xFFFFFFFF ||
+        !Number.isInteger(elemSize) || elemSize < 0 || elemSize > 0xFFFFFFFF) {
+      return null;
+    }
 
     const baseStr = typeof v.base === 'string' ? v.base : '';
     let baseKind = HEX_FRAME_DWARF_BASE_CFA;
@@ -93,9 +98,9 @@ function encodeDwarfStackVars(rawVars) {
     strLen += typeLen;
 
     entries.push({
-      offset: offset | 0,
-      byteSize: byteSize >>> 0,
-      elemSize: elemSize >>> 0,
+      offset,
+      byteSize,
+      elemSize,
       nameOff,
       nameLen,
       nameBytes,
@@ -131,7 +136,7 @@ export function dropStackProtectorWasm(body, opts = null) {
       continue;
     }
     const ind = r.indent ?? 0;
-    if (ind < 0 || ind > 0xFFFF) {
+    if (!Number.isInteger(ind) || ind < 0 || ind > 0xFFFF) {
       recordFallback('ida_frame_drop_full:indent_range');
       return undefined;
     }
@@ -178,7 +183,7 @@ export function dropStackProtectorWasm(body, opts = null) {
         dv.setUint32(base + 0, off, true);
         dv.setUint32(base + 4, 0, true);
       }
-      dv.setUint16(base + 8, (r && r.indent) ? (r.indent & 0xFFFF) : 0, true);
+      dv.setUint16(base + 8, (r && Number.isInteger(r.indent) && r.indent >= 0) ? (r.indent & 0xFFFF) : 0, true);
       dv.setUint8(base + 10, flags);
       dv.setUint8(base + 11, 0);
     }
@@ -215,7 +220,8 @@ export function dropStackProtectorWasm(body, opts = null) {
       if (act === HEX_FRAME_ACT_DROP) continue;
       const r = body[i];
       if (act === HEX_FRAME_ACT_DEDENT) {
-        out.push({ ...r, indent: Math.max(0, r.indent - 1) });
+        const curInd = Number.isFinite(r?.indent) ? r.indent : 0;
+        out.push({ ...r, indent: Math.max(0, curInd - 1) });
       } else {
         out.push(r);
       }
@@ -243,7 +249,7 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
   const ex = getWasmExports(opts, 'hex_frame_promote', 'ida_frame_promote_full');
   if (!ex) return undefined;
   if (!Array.isArray(body) || body.length === 0) return null;
-  if (bodyIndent < 0 || bodyIndent > 0xFFFF) {
+  if (!Number.isInteger(bodyIndent) || bodyIndent < 0 || bodyIndent > 0xFFFF) {
     recordFallback('ida_frame_promote_full:indent_range');
     return undefined;
   }
@@ -255,7 +261,7 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
     const r = body[i];
     if (r && !r.blank && !r.removed) {
       const ind = r.indent ?? 0;
-      if (ind < 0 || ind > 0xFFFF) {
+      if (!Number.isInteger(ind) || ind < 0 || ind > 0xFFFF) {
         recordFallback('ida_frame_promote_full:indent_range');
         return undefined;
       }
@@ -272,7 +278,12 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
   }
 
   const rawDwarfVars = opts?.dwarfStackVars ?? opts?.functionDwarfTypes?.stackVars ?? null;
-  const { entries: dwarfEntries, strLen: dwarfStrLen } = encodeDwarfStackVars(rawDwarfVars);
+  const encodedDwarf = encodeDwarfStackVars(rawDwarfVars);
+  if (!encodedDwarf) {
+    recordFallback('ida_frame_promote_full:dwarf_range');
+    return undefined;
+  }
+  const { entries: dwarfEntries, strLen: dwarfStrLen } = encodedDwarf;
   const dwarfCount = dwarfEntries.length;
   const optFlags = opts?.reexecutable ? HEX_FRAME_OPT_REEXECUTABLE : 0;
 
@@ -326,7 +337,7 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
         dv.setUint32(base + 0, off, true);
         dv.setUint32(base + 4, 0, true);
       }
-      dv.setUint16(base + 8, (r && r.indent) ? (r.indent & 0xFFFF) : 0, true);
+      dv.setUint16(base + 8, (r && Number.isInteger(r.indent) && r.indent >= 0) ? (r.indent & 0xFFFF) : 0, true);
       dv.setUint8(base + 10, flags);
       dv.setUint8(base + 11, 0);
     }
@@ -410,7 +421,7 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
       const sOff   = dvAfter.getUint32(base + 0x04, true);
       const sLen   = dvAfter.getUint32(base + 0x08, true);
       const eFlags = dvAfter.getUint8(base + 0x0C);
-      if (recIdx >= n) {
+      if (recIdx >= n || ((eFlags & (HEX_FRAME_EF_CODE | HEX_FRAME_EF_REMOVED)) && !body[recIdx])) {
         recordFallback('ida_frame_promote_full:corrupt_edit_idx');
         return undefined;
       }
@@ -473,7 +484,7 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
         for (let d = 0; d < declCount; d++) out.push(decls[d]);
         continue;
       }
-      if (r.removed || omitSet.has(i)) continue;
+      if (!r || r.removed || omitSet.has(i)) continue;
       out.push(r);
     }
     recordWasmCall('ida_frame_promote_full');

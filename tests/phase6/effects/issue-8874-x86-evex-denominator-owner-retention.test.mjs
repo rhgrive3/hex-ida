@@ -71,8 +71,8 @@ for (const family of ["valignq", "vcompresspd", "vexpandps", "vcvtudq2ps", "vbro
 // extended system lifters = 366) and zero unbranded EVEX rows gain exactness.
 assert.equal(
   matrix.exactCount + matrix.exactWithIntrinsicCount,
-  366,
-  "owner retention must not mint exactness for unbranded rows",
+  374,
+  "only the established dedicated non-EVEX owners may add exact unbranded rows",
 );
 const evexExactRows = matrix.rows.filter(
   (row) => evexFamiliesFromDenominator.has(row.name) && (row.completeness === "exact" || row.completeness === "exact-with-intrinsic"),

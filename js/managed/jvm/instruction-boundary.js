@@ -31,7 +31,10 @@ function readI32(view, offset) {
 
 function decodeTableSwitch(bytecode, view, start) {
   let pos = start + 1;
-  pos += (4 - (pos & 3)) & 3;
+  const padEnd = pos + ((4 - (pos & 3)) & 3);
+  if (padEnd > bytecode.length) return malformedBoundary(bytecode, start);
+  for (let p = pos; p < padEnd; p++) if (bytecode[p] !== 0) return malformedBoundary(bytecode, start);
+  pos = padEnd;
   if (pos + 12 > bytecode.length) return malformedBoundary(bytecode, start);
   const low = readI32(view, pos + 4);
   const high = readI32(view, pos + 8);
@@ -46,7 +49,10 @@ function decodeTableSwitch(bytecode, view, start) {
 
 function decodeLookupSwitch(bytecode, view, start) {
   let pos = start + 1;
-  pos += (4 - (pos & 3)) & 3;
+  const padEnd = pos + ((4 - (pos & 3)) & 3);
+  if (padEnd > bytecode.length) return malformedBoundary(bytecode, start);
+  for (let p = pos; p < padEnd; p++) if (bytecode[p] !== 0) return malformedBoundary(bytecode, start);
+  pos = padEnd;
   if (pos + 8 > bytecode.length) return malformedBoundary(bytecode, start);
   const pairs = readI32(view, pos + 4);
   const remaining = bytecode.length - (pos + 8);

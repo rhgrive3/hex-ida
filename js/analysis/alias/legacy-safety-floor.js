@@ -2,7 +2,7 @@ import { sameCanonicalIdentityValue } from '../../core/identity/index.js';
 import { FLAT_MEMORY_SPACE, provenAddressSpaceToken } from './address-space.js';
 import { isPreciseMemoryRegion } from './regions-v2.js';
 
-function widthBytes(region) {
+function exactWidthBits(region) {
   // Width authority must match the canonical MemoryRegionRef contract: only a
   // primitive positive safe-integer bit width may prove interval separation or
   // identity. Number() is a conversion API (Number(['8']) === 8, Number(true)
@@ -11,6 +11,12 @@ function widthBytes(region) {
   // to the weak relation instead.
   const bits = region?.widthBits;
   if (typeof bits !== 'number' || !Number.isSafeInteger(bits) || bits <= 0) return null;
+  return bits;
+}
+
+function widthBytes(region) {
+  const bits = exactWidthBits(region);
+  if (bits == null) return null;
   return BigInt(Math.ceil(bits / 8));
 }
 
@@ -32,14 +38,18 @@ function toBigInt(value) {
 }
 
 const U64_LIMIT = 1n << 64n;
+const I64_MIN = -(1n << 63n);
+const I64_LIMIT = 1n << 63n;
 
-function intervalRelation(startA, sizeA, startB, sizeB, wrapLimit = null) {
+function intervalRelation(startA, sizeA, startB, sizeB, { minBound = null, maxBound = null, bitsA = null, bitsB = null } = {}) {
   if (startA == null || startB == null || sizeA == null || sizeB == null) return 'unknown';
-  if (wrapLimit != null && (startA < 0n || startB < 0n || sizeA <= 0n || sizeB <= 0n
-      || startA + sizeA > wrapLimit || startB + sizeB > wrapLimit)) {
-    return 'may';
+  if (sizeA <= 0n || sizeB <= 0n) return 'may';
+  if (minBound != null && (startA < minBound || startB < minBound)) return 'may';
+  if (maxBound != null && (startA + sizeA > maxBound || startB + sizeB > maxBound)) return 'may';
+  if (startA === startB && sizeA === sizeB) {
+    if (bitsA != null && bitsB != null && bitsA !== bitsB) return 'may';
+    return 'must';
   }
-  if (startA === startB && sizeA === sizeB) return 'must';
   if (startA + sizeA <= startB || startB + sizeB <= startA) return 'no';
   return 'may';
 }
@@ -102,10 +112,14 @@ export function aliasMemoryRegions(a, b) {
   if (a.kind === b.kind) {
     if (!sameScope(a, b)) return 'unknown';
     if (a.kind === 'stack-fixed') {
-      return intervalRelation(toBigInt(a.offset), widthBytes(a), toBigInt(b.offset), widthBytes(b));
+      return intervalRelation(toBigInt(a.offset), widthBytes(a), toBigInt(b.offset), widthBytes(b), {
+        minBound: I64_MIN, maxBound: I64_LIMIT, bitsA: exactWidthBits(a), bitsB: exactWidthBits(b),
+      });
     }
     if (a.kind === 'global-absolute') {
-      return intervalRelation(toBigInt(a.address), widthBytes(a), toBigInt(b.address), widthBytes(b), U64_LIMIT);
+      return intervalRelation(toBigInt(a.address), widthBytes(a), toBigInt(b.address), widthBytes(b), {
+        minBound: 0n, maxBound: U64_LIMIT, bitsA: exactWidthBits(a), bitsB: exactWidthBits(b),
+      });
     }
     if (a.kind === 'rooted-offset') {
       if (!a.rootEntityId || !b.rootEntityId) return 'unknown';
@@ -121,7 +135,9 @@ export function aliasMemoryRegions(a, b) {
       const spaceB = b.addressSpace == null ? FLAT_MEMORY_SPACE : addressSpaceString(b.addressSpace);
       if (!spaceA || !spaceB) return 'may';
       if (spaceA !== spaceB) return 'no';
-      return intervalRelation(toBigInt(a.offset), widthBytes(a), toBigInt(b.offset), widthBytes(b));
+      return intervalRelation(toBigInt(a.offset), widthBytes(a), toBigInt(b.offset), widthBytes(b), {
+        minBound: I64_MIN, maxBound: I64_LIMIT, bitsA: exactWidthBits(a), bitsB: exactWidthBits(b),
+      });
     }
     if (a.kind === 'tls' || a.kind === 'io' || a.kind === 'physical-space') {
       const spaceA = physicalAddressSpace(a);
@@ -130,8 +146,8 @@ export function aliasMemoryRegions(a, b) {
       if (spaceA !== spaceB) return 'no';
       if (a.rootIdentity == null || b.rootIdentity == null) return 'unknown';
       if (!sameCanonicalIdentityValue(a.rootIdentity, b.rootIdentity)) return 'unknown';
-      const wa = widthBytes(a), wb = widthBytes(b);
-      return wa != null && wb != null && wa === wb ? 'must' : 'may';
+      const ba = exactWidthBits(a), bb = exactWidthBits(b);
+      return ba != null && bb != null && ba === bb ? 'must' : 'may';
     }
     return 'unknown';
   }

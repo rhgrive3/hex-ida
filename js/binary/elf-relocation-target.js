@@ -188,6 +188,8 @@ export function publishELFRelocationTargets(image) {
       symbol = symbolForRelocation(relocation, indexes);
       const symbolAddress = relocationBigInt(symbol?.address);
       if (symbol?.defined !== true || symbolAddress == null) continue;
+      if (symbol.kind === 'indirect-function' || symbol.type === 10 || symbol.kind === 'tls' || symbol.type === 6) continue;
+      if (symbol.sectionIndex === 0xfff2) continue;
       target = BigInt.asUintN(64, symbolAddress + (addend ?? 0n));
     } else {
       continue;

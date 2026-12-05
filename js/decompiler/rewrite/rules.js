@@ -328,7 +328,8 @@ const rangeRules = [{
     if (relational && compareSigned == null) return null;
     const r=normalizeRangeDomain(source,bits,compareSigned);
     if (!r) return null;
-    const rightVal=BigInt(n.right.value);
+    const rightVal=(typeof n.right.value === 'bigint' || (typeof n.right.value === 'number' && Number.isSafeInteger(n.right.value))) ? BigInt(n.right.value) : null;
+    if (rightVal == null) return null;
     const c=normalizeIntegerValue(rightVal,bits,compareSigned);
     if (rightVal !== c) return null;
     let value=null;
@@ -386,6 +387,7 @@ const selectRules = [{
     // operand reconstruction while retaining strict structural matching for
     // non-constant expressions.
     const constFitsResultWidth = (x, bits) => isConst(x) && widthOf(x) != null && bits != null
+      && widthOf(x) >= bits
       && u(constOperandValue(x), bits) === constOperandValue(x);
     const sameArm = (a, b) => {
       const ua = unwrapSameWidthCast(a), ub = unwrapSameWidthCast(b);
@@ -406,10 +408,13 @@ const selectRules = [{
   },
   precondition: (n) => {
     const bits = widthOf(n);
-    const constFits = (x) => isConst(x) && widthOf(x) != null && u(constOperandValue(x), bits) === constOperandValue(x);
+    const q = n.condition;
+    const constFits = (x) => isConst(x) && widthOf(x) != null && widthOf(x) >= bits && u(constOperandValue(x), bits) === constOperandValue(x);
+    const bothConst = isConst(q.left) && isConst(q.right);
+    if (bothConst && !sameWidthDomain(n, q.left, q.right)) return false;
     return bits != null
-      && (constFits(n.condition.left) || sameWidthDomain(n, n.condition.left))
-      && (constFits(n.condition.right) || sameWidthDomain(n, n.condition.right))
+      && (constFits(q.left) || sameWidthDomain(n, q.left))
+      && (constFits(q.right) || sameWidthDomain(n, q.right))
       && (constFits(n.whenTrue) || sameWidthDomain(n, n.whenTrue))
       && (constFits(n.whenFalse) || sameWidthDomain(n, n.whenFalse));
   },

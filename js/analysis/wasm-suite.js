@@ -31,7 +31,7 @@ import { buildVirtualFolderTree } from './virtual-tree.js';
 import { buildSemanticNames } from './semantic-namer.js';
 import { aggregateClassFields } from './cxx/class-field-aggregator.js';
 import { classifyTinyFunctions } from './tiny-func-classifier.js';
-import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
+import { getHexEngineExports, invalidateHexEngineInstanceOnTrap, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { discoverCocitationHubClusters } from './cocitation-clusters.js';
 import { assertNotMainThreadWasm, getSharedEngineClient } from '../platform/engine-worker-client.js';
@@ -1723,7 +1723,8 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     const targetSize = (Number(t.targetSize ?? t.target_size ?? t.size ?? 0) >>> 0);
     const arch = normalizeArchEnum(t.arch);
     const callConv = normalizeCallConvEnum(t.callConv ?? t.call_conv ?? t.abi, arch);
-    const selfReg = t.selfReg != null ? (Number(t.selfReg) & 0xFF) : HEX_FIELD_REG_DEFAULT;
+    const rawSelfReg = t.selfReg != null ? Number(t.selfReg) : NaN;
+    const selfReg = Number.isFinite(rawSelfReg) ? (rawSelfReg & 0xFF) : HEX_FIELD_REG_DEFAULT;
     const mode = normalizeModeEnum(t.mode);
     const maxInsns = t.maxInsns != null && Number(t.maxInsns) > 0
       ? (Number(t.maxInsns) >>> 0)
@@ -1744,6 +1745,9 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     };
   }
 
+  let succeededCount = 0;
+  let failedCount = 0;
+  let failureDetail = null;
   let cursor = 0;
   let lastFailureReason = null;
   while (cursor < normTasks.length) {
@@ -1760,6 +1764,8 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
           // Single task exceeds scratch budget: fail-closed for this task.
           lastFailureReason = lastFailureReason || 'scratch-budget-exceeded';
           results[chunkEnd] = makeUnavailableFieldVerifyResult('wasm-unavailable');
+          failedCount++;
+          if (!failureDetail) failureDetail = 'scratch-budget';
           chunkEnd++;
         }
         break;
@@ -1800,6 +1806,8 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         for (let i = cursor; i < chunkEnd; i++) {
           results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
         }
+        failedCount += chunkCount;
+        if (!failureDetail) failureDetail = 'scratch-oom';
         cursor = chunkEnd;
         continue;
       }
@@ -1870,6 +1878,8 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       for (let j = 0; j < chunkCount; j++) {
         if (j >= processed) {
           results[cursor + j] = makeUnavailableFieldVerifyResult('wasm-unavailable');
+          failedCount++;
+          if (!failureDetail) failureDetail = 'partial-processed';
           continue;
         }
         const off = j * HEX_FIELD_RES_BYTES;
@@ -1910,14 +1920,20 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
           engine: 'wasm',
           reason: null,
         };
+        succeededCount++;
       }
       recordWasmCall('field_access_verifier');
-    } catch {
+    } catch (err) {
+      if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+        invalidateHexEngineInstanceOnTrap();
+      }
       lastFailureReason = lastFailureReason || 'wasm-exception';
       recordFallback('field_access_verifier:wasm_exception');
       for (let i = cursor; i < chunkEnd; i++) {
         results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
       }
+      failedCount += chunkCount;
+      if (!failureDetail) failureDetail = 'wasm-exception';
     } finally {
       try { ex.hex_engine_scratch_reset(); } catch { recordFallback('field_access_verifier:scratch_reset_failed'); }
     }
@@ -1932,6 +1948,16 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       engine: 'none',
       reason: lastFailureReason || 'wasm-unavailable',
       detail: null,
+      results,
+    };
+  }
+
+  if (failedCount > 0 && succeededCount === 0) {
+    return {
+      ok: false,
+      engine: succeededCount > 0 ? 'wasm' : 'none',
+      reason: 'wasm-unavailable',
+      detail: failureDetail || 'wasm-unavailable',
       results,
     };
   }

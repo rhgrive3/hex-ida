@@ -37,11 +37,6 @@ export function parseCHPELoadConfig(
 
   if (chpePointerVa === 0n) return;
 
-  // The presence of a non-zero CHPEMetadataPointer identifies this as a hybrid binary
-  image.metadata.hybrid = true;
-  image.metadata.isHybrid = true;
-  image.metadata.chpe = true;
-
   let chpeMetadataRva = null;
   if (image.imageBase != null) {
     if (chpePointerVa >= image.imageBase && chpePointerVa - image.imageBase <= 0xffffffffn) {
@@ -51,8 +46,14 @@ export function parseCHPELoadConfig(
     chpeMetadataRva = Number(chpePointerVa);
   }
 
+  let chpeHeaderValidated = false;
   const failClosed = (reason, msg) => {
     budget.partial(reason, msg);
+    if (!chpeHeaderValidated) {
+      image.metadata.hybrid = false;
+      image.metadata.isHybrid = false;
+      image.metadata.chpe = false;
+    }
     image.chpeCodeMap = [];
     targetImage.chpeCodeMap = [];
     image.metadata.loadConfig = {
@@ -93,6 +94,10 @@ export function parseCHPELoadConfig(
   if (!codeMapSpan) {
     return failClosed('load-config:chpe-codemap-invalid', 'PE CHPE code map table is not file-backed');
   }
+  chpeHeaderValidated = true;
+  image.metadata.hybrid = true;
+  image.metadata.isHybrid = true;
+  image.metadata.chpe = true;
 
   let previousEndRva = 0;
   const codeMapEntries = [];
@@ -158,7 +163,10 @@ export function parseCHPELoadConfig(
     });
   }
 
-  if (is64 && image.metadata?.machine !== 0xa64e) {
+  image.metadata.hybrid = true;
+  image.metadata.isHybrid = true;
+  image.metadata.chpe = true;
+  if (is64 && image.metadata?.machine !== 0xa64e && image.arch !== 'arm64x') {
     image.arch = 'arm64ec';
     targetImage.arch = 'arm64ec';
   }

@@ -190,6 +190,26 @@ export function createPhysicalStateVariable(value) {
   fail('semantic-ir-lowering-nonphysical-machine-value');
 }
 
+const KNOWN_FLAG_NAMESPACES = new Set([
+  'rflags', 'eflags', 'flags', 'nzcv', 'cpsr', 'apsr', 'fpsr',
+]);
+const TWO_SEGMENT_FLAG_ID_PATTERN = /^([a-z][a-z0-9_]*)\.[a-z][a-z0-9]{0,3}$/i;
+
+export function createPhysicalStateVariableFromId(id) {
+  const raw = String(id ?? '').trim();
+  if (!raw) fail('semantic-ir-lowering-invalid-physical-state');
+  if (raw.startsWith('flag:')) {
+    const flagId = raw.slice('flag:'.length).trim();
+    if (!flagId) fail('semantic-ir-lowering-invalid-physical-state');
+    return createPhysicalStateVariable({ kind: 'flag', flagId });
+  }
+  const flagMatch = TWO_SEGMENT_FLAG_ID_PATTERN.exec(raw);
+  if (flagMatch && KNOWN_FLAG_NAMESPACES.has(flagMatch[1].toLowerCase())) {
+    return createPhysicalStateVariable({ kind: 'flag', flagId: raw.toUpperCase() });
+  }
+  return createPhysicalStateVariable({ kind: 'register', registerId: raw });
+}
+
 export function createLoweringOrigin(baseOrigin, input = {}) {
   const sourceEffectIds = [...new Set((input.sourceEffectIds ?? []).map(String).filter(Boolean))].sort();
   const producedEntityIds = [...new Set((input.producedEntityIds ?? []).map(String).filter(Boolean))].sort();

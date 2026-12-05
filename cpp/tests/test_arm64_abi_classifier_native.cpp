@@ -887,7 +887,7 @@ void test_ir_call_abi_materialization() {
     hex::decomp::ir::materialize_call_abi(
         hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64, 0x100004000ULL, proto, mat);
     assert(mat.ret.kind == hex::decomp::ir::CallReturnKind::SWIFT_MULTI);
-    assert(mat.ret.reg_count == 3u && mat.gp_ret_mask == 0x07u);
+    assert(mat.ret.reg_count == 3u && mat.gp_ret_mask == (0x07u | (1u << 21)));
     assert(mat.ret.swift_throws && mat.ret.swift_error_reg == 21u);
 
     HexIrHandle h = 0u;

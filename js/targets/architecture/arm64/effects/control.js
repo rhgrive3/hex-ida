@@ -93,6 +93,19 @@ function canonicalAbsoluteTarget64(value) {
 // field silently relocate an exact control edge. Every present evidence must
 // agree after canonical uint64 address normalization; `null` means
 // contradictory, out of the architectural address domain, or non-literal-class.
+const ARM64_COND_BRANCH_CODE = Object.freeze({
+  eq: 0, ne: 1, cs: 2, hs: 2, cc: 3, lo: 3, mi: 4, pl: 5, vs: 6, vc: 7,
+  hi: 8, ls: 9, ge: 10, lt: 11, gt: 12, le: 13, al: 14, nv: 15,
+});
+
+function arm64CondBranchWordMatchesMnemonic(word, mnemonic) {
+  if ((word >>> 24) !== 0x54) return false;
+  const isConsistent = mnemonic.startsWith('bc.');
+  if ((((word >>> 4) & 1) === 1) !== isConsistent) return false;
+  const condCode = ARM64_COND_BRANCH_CODE[mnemonic.slice(mnemonic.indexOf('.') + 1)];
+  return condCode != null && (word & 0xf) === condCode;
+}
+
 function directTargetEvidenceCoherence(instruction, target, mnemonic) {
   const canonicalTarget = canonicalAbsoluteTarget64(target);
   if (canonicalTarget == null) return null;
@@ -108,7 +121,7 @@ function directTargetEvidenceCoherence(instruction, target, mnemonic) {
       : mnemonic === 'bl'
         ? (op26 === 0b100101 ? 26 : null)
         : /^bc?\./.test(mnemonic)
-          ? (topByte === 0x54 ? 19 : null)
+          ? (arm64CondBranchWordMatchesMnemonic(word, mnemonic) ? 19 : null)
           : mnemonic === 'cbz'
             ? ((topByte === 0x34 || topByte === 0xb4) ? 19 : null)
             : mnemonic === 'cbnz'
@@ -145,6 +158,10 @@ function directBranchEncodingStatus(instruction, target, mnemonic) {
   const destination = strictTargetInteger(target);
   if (destination == null) return { valid:false, reason:`arm64-${mnemonic}-target-unavailable` };
   if ((destination & 3n) !== 0n) return { valid:false, reason:`arm64-${mnemonic}-target-misaligned-encoding` };
+  const word = arm64DecodedEncodingWord(instruction);
+  if (word != null && /^bc?\./.test(mnemonic) && !arm64CondBranchWordMatchesMnemonic(word, mnemonic)) {
+    return { valid:false, reason:'arm64-instruction-word-decode-mismatch' };
+  }
   const coherent = directTargetEvidenceCoherence(instruction, destination, mnemonic);
   if (coherent == null) return { valid:false, reason:`arm64-${mnemonic}-target-evidence-mismatch` };
   const bits = directBranchDisplacementBits(mnemonic);

@@ -28,7 +28,7 @@ struct alignas(4) HexPtrInRec {
   uint8_t  reserved;   // +0x0F
 };
 
-struct alignas(4) HexPtrSpan {
+struct alignas(4) HexPtrLitSpan {
   uint32_t off;        // +0x00 offset in lit_text_buf
   uint32_t len;        // +0x04
 };
@@ -52,7 +52,7 @@ struct alignas(4) HexPtrRewriteArgs {
   uint32_t                    rec_count;        // +0x0C
   const char*                 lit_text_buf;     // +0x10
   uint32_t                    lit_text_len;     // +0x14
-  const struct HexPtrSpan*    lits;             // +0x18
+  const struct HexPtrLitSpan* lits;             // +0x18
   uint32_t                    lit_count;        // +0x1C
   const struct HexPtrGlobalStr* global_strs;    // +0x20
   uint32_t                    global_str_count; // +0x24
@@ -78,7 +78,10 @@ int32_t hex_pointers_rewrite(const struct HexPtrRewriteArgs* args);
 #ifdef __cplusplus
 }
 static_assert(sizeof(HexPtrInRec) == 16 && alignof(HexPtrInRec) == 4, "HexPtrInRec layout");
-static_assert(sizeof(HexPtrSpan) == 8 && alignof(HexPtrSpan) == 4, "HexPtrSpan layout");
+static_assert(sizeof(HexPtrLitSpan) == 8 && alignof(HexPtrLitSpan) == 4, "HexPtrLitSpan layout");
+#if !defined(HEX_IDA_STAGES_HPP) && !defined(HEX_NO_PTR_SPAN_ALIAS)
+using HexPtrSpan = HexPtrLitSpan;
+#endif
 static_assert(sizeof(HexPtrGlobalStr) == 16 && alignof(HexPtrGlobalStr) == 8, "HexPtrGlobalStr layout");
 static_assert(sizeof(HexPtrRecEdit) == 12 && alignof(HexPtrRecEdit) == 4, "HexPtrRecEdit layout");
 #if defined(__wasm32__)

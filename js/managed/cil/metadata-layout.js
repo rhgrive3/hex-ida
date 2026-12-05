@@ -86,6 +86,16 @@ export function cilMetadataToken(table, rid) {
 // same lowercase 8-digit form, and an identity that cannot be read returns null
 // instead of a guessed token.
 export function cilTokenText(token) {
-  const numeric = typeof token === 'number' ? token >>> 0 : Number.parseInt(String(token), 16);
-  return Number.isSafeInteger(numeric) ? `0x${(numeric >>> 0).toString(16).padStart(8, '0')}` : null;
+  if (typeof token === 'number') {
+    if (!Number.isInteger(token) || token < 0 || token > 0xffffffff) return null;
+    return `0x${token.toString(16).padStart(8, '0')}`;
+  }
+  if (typeof token === 'string') {
+    const trimmed = token.trim();
+    if (!/^(?:0[xX])?[0-9a-fA-F]{1,8}$/.test(trimmed)) return null;
+    const numeric = Number.parseInt(trimmed, 16);
+    return Number.isSafeInteger(numeric) && numeric >= 0 && numeric <= 0xffffffff
+      ? `0x${numeric.toString(16).padStart(8, '0')}` : null;
+  }
+  return null;
 }

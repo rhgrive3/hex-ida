@@ -111,6 +111,7 @@ export class VariableInstructionIndex {
     this.currentPageKey=null; this.currentAddress=null;
     if(!region){this.region=null;return;}
     const start=toBigInt(region.vmAddr,'variable-viewer-region-start-required');
+    if(start<0n)throw new TypeError('variable-viewer-negative-region-start');
     const size=toBigInt(region.size,'variable-viewer-region-size-required');
     if(size<0n)throw new TypeError('variable-viewer-negative-region-size');
     this.region=Object.freeze({id:region.id??null,start,size,end:start+size});
@@ -130,7 +131,7 @@ export class VariableInstructionIndex {
   }
 
   cancelExcept(addresses=[]){
-    const keep=new Set(addresses.map((address)=>pageKey(this.generation,BigInt(address))));
+    const keep=new Set(addresses.map((address)=>pageKey(this.generation,toBigInt(address,'variable-viewer-invalid-address'))));
     for(const[key,pending]of this.inflight){
       if(keep.has(key))continue;
       if(!pending.controller.signal.aborted){pending.controller.abort(abortError('superseded-navigation'));this._metrics.cancelledRequests++;}
@@ -150,17 +151,17 @@ export class VariableInstructionIndex {
     if(!ok)throw new RangeError('variable-viewer-address-outside-region');
   }
 
-  knownEntry(address){return this.known.get(BigInt(address).toString(16))||null;}
+  knownEntry(address){return this.known.get(toBigInt(address,'variable-viewer-invalid-address').toString(16))||null;}
 
   containingEntry(address){
-    const target=BigInt(address),exact=this.knownEntry(target); if(exact)return exact;
+    const target=toBigInt(address,'variable-viewer-invalid-address'),exact=this.knownEntry(target); if(exact)return exact;
     for(const page of this.pages.values())for(const entry of page.entries)if(entry.address<target&&target<entry.address+BigInt(entry.length))return entry;
     return null;
   }
 
   localRows(address=this.currentAddress){
     if(!this.pages.size)return Object.freeze([]);
-    const target=address==null?this.currentAddress:BigInt(address);
+    const target=address==null?this.currentAddress:toBigInt(address,'variable-viewer-invalid-address');
     let current=null;
     if(target!=null)current=this._pageContaining(target);
     if(!current&&this.currentPageKey)current=this.pages.get(this.currentPageKey)||null;
@@ -191,13 +192,13 @@ export class VariableInstructionIndex {
   }
 
   localIndexOfAddress(address){
-    const target=BigInt(address),rows=this.localRows(target),i=rows.findIndex((entry)=>entry.address===target);
+    const target=toBigInt(address,'variable-viewer-invalid-address'),rows=this.localRows(target),i=rows.findIndex((entry)=>entry.address===target);
     return i>=0?i:null;
   }
   localEntryAt(index,address=this.currentAddress){const rows=this.localRows(address);return Number.isInteger(index)&&index>=0&&index<rows.length?rows[index]:null;}
 
   async ensurePage(startAddress,{signal=null,priority='current',protect=true}={}){
-    const start=BigInt(startAddress); this._assertInRegion(start);
+    const start=toBigInt(startAddress,'variable-viewer-invalid-address'); this._assertInRegion(start);
     if(signal?.aborted)throw abortError(signal.reason);
     const key=pageKey(this.generation,start),cached=this.pages.get(key);
     if(cached){this._metrics.cacheHits++;cached.lastUsed=++this._clock;if(protect)this.currentPageKey=key;return cached;}
@@ -332,7 +333,7 @@ export class VariableInstructionIndex {
       owners.set(key,entry);
       this.known.set(addressKey,entry);
     }
-    if(protect){this.currentPageKey=key;this.currentAddress=page.entries[0]?.address??page.start;}
+    if(protect){this.currentPageKey=key;if(page.entries.length>0)this.currentAddress=page.entries[0].address;}
     this._evict(); this.onPublish?.(page);
   }
 
@@ -373,7 +374,7 @@ export class VariableInstructionIndex {
   }
 
   async navigate(address,{signal=null,trusted=false}={}){
-    const target=BigInt(address); this._assertInRegion(target);
+    const target=toBigInt(address,'variable-viewer-invalid-address'); this._assertInRegion(target);
     if(signal?.aborted)throw abortError(signal.reason);
     const generation=this.generation, region=this.region;
     this.cancelExcept([target]);
@@ -412,15 +413,19 @@ export class VariableInstructionIndex {
   }
 
   _pageContaining(address){
-    const owners=this.knownOwners.get(BigInt(address).toString(16));
-    if(!owners||!owners.size)return null;
-    if(owners.size===1)return this.pages.get(owners.keys().next().value)||null;
-    for(const[key,page]of this.pages)if(owners.has(key))return page;
+    const target=BigInt(address);
+    const owners=this.knownOwners.get(target.toString(16));
+    if(owners&&owners.size){
+      if(owners.size===1)return this.pages.get(owners.keys().next().value)||null;
+      for(const[key,page]of this.pages)if(owners.has(key))return page;
+    }
+    const direct=this.pages.get(pageKey(this.generation,target));
+    if(direct)return direct;
     return null;
   }
 
   async previousBoundary(targetAddress,{signal=null}={}){
-    const target=BigInt(targetAddress); this._assertInRegion(target,{allowEnd:true});
+    const target=toBigInt(targetAddress,'variable-viewer-invalid-address'); this._assertInRegion(target,{allowEnd:true});
     if(signal?.aborted)throw abortError(signal.reason);
     const rows=this.localRows(target),knownIndex=rows.findIndex((entry)=>entry.kind==='instruction'&&entry.address===target);
     if(knownIndex>0){
@@ -430,7 +435,7 @@ export class VariableInstructionIndex {
   }
 
   async resynchronize(targetAddress,{signal=null,requirePredecessor=false}={}){
-    const target=BigInt(targetAddress); this._assertInRegion(target,{allowEnd:true});
+    const target=toBigInt(targetAddress,'variable-viewer-invalid-address'); this._assertInRegion(target,{allowEnd:true});
     if(signal?.aborted)throw abortError(signal.reason);
     const generation=this.generation, region=this.region;
     const lower=target-BigInt(Math.min(this.resyncBytes,Number(target-region.start)));

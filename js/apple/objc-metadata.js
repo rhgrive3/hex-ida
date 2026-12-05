@@ -36,6 +36,7 @@ function createExtendedObjcBudget(opts = {}) {
   const maxOutputBytes = objcBudgetInteger(opts.maxObjcExtendedOutputBytes, DEFAULT_MAX_OBJC_EXTENDED_OUTPUT_BYTES);
   const budget = {
     records: 0,
+    tableSlots: 0,
     stringBytes: 0,
     outputBytes: 0,
     exhausted: false,
@@ -51,6 +52,14 @@ function createExtendedObjcBudget(opts = {}) {
       this.records += amount;
       this.outputBytes += amount * OBJC_RECORD_OUTPUT_ESTIMATE;
       if (this.records > maxRecords) { this._stop('objc-extended-metadata-record-budget'); return false; }
+      if (this.outputBytes > maxOutputBytes) { this._stop('objc-extended-metadata-output-budget'); return false; }
+      return true;
+    },
+    chargeTableSlots(amount = 1) {
+      if (this.exhausted) return false;
+      this.tableSlots += amount;
+      this.outputBytes += amount * OBJC_RECORD_OUTPUT_ESTIMATE;
+      if (this.tableSlots > maxRecords) { this._stop('objc-extended-metadata-record-budget'); return false; }
       if (this.outputBytes > maxOutputBytes) { this._stop('objc-extended-metadata-output-budget'); return false; }
       return true;
     },
@@ -587,18 +596,28 @@ async function pointerTable(get, range, budget, parse, opts = {}) {
       if (opts?.signal?.aborted) break;
       if (ctx?.budget.exhausted) { budgetExhausted = true; break; }
     }
+    if (ctx && !ctx.budget.chargeTableSlots(1)) { budgetExhausted = true; break; }
     const slot = base + BigInt(i * pointerBytes);
     const raw = await get(slot, pointerBytes);
-    if (!raw || raw.length < pointerBytes) { unreadableSlots++; continue; }
+    if (!raw || raw.length < pointerBytes) {
+      unreadableSlots++;
+      continue;
+    }
     scanned++;
     const address = await decodedPointer(get, readWord(get, raw, 0), slot);
-    if (address == null) { invalidEntries++; continue; }
+    if (address == null) {
+      invalidEntries++;
+      continue;
+    }
     try {
       const item = await parse(address);
       if (item) {
         items.push(item);
         if (item.completeness?.complete === false) incompleteItems++;
-      } else invalidEntries++;
+      } else if (!ctx?.budget.exhausted) {
+        invalidEntries++;
+      }
+      if (ctx?.budget.exhausted) { budgetExhausted = true; break; }
     } catch (error) {
       if (isCancellationError(error)) throw error;
       invalidEntries++;

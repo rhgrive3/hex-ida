@@ -193,18 +193,25 @@ export function popcount64(v) {
 }
 
 export function scoreHexSigPair(queryFp, entryFp) {
+  const q = queryFp || {};
+  const e = entryFp || {};
   let sL1 = 0;
-  const simBits = 64 - popcount64((BigInt(queryFp.l1Simhash64 ?? 0n) ^ BigInt(entryFp.l1Simhash64 ?? 0n)) & MASK64);
+  const qSim = BigInt(q.l1Simhash64 ?? 0n) & MASK64;
+  const eSim = BigInt(e.l1Simhash64 ?? 0n) & MASK64;
+  const hasMinhash = Boolean(q.l1Minhash && e.l1Minhash && q.l1Minhash.length >= 4 && e.l1Minhash.length >= 4);
+  const simBits = ((qSim !== 0n && eSim !== 0n) || hasMinhash) ? (64 - popcount64((qSim ^ eSim) & MASK64)) : 0;
   if (simBits >= 44) {
     const simPart = Math.floor((Math.max(0, simBits - 40) * 220) / 24);
     let mhHits = 0;
-    const qMh = queryFp.l1Minhash || [0, 0, 0, 0];
-    const eMh = entryFp.l1Minhash || [0, 0, 0, 0];
-    for (let k = 0; k < 4; k++) {
-      if ((qMh[k] >>> 0) === (eMh[k] >>> 0) && (qMh[k] >>> 0) !== 0xffffffff) mhHits++;
+    const qMh = q.l1Minhash;
+    const eMh = e.l1Minhash;
+    if (qMh && eMh && qMh.length >= 4 && eMh.length >= 4) {
+      for (let k = 0; k < 4; k++) {
+        if ((qMh[k] >>> 0) === (eMh[k] >>> 0) && (qMh[k] >>> 0) !== 0xffffffff) mhHits++;
+      }
     }
-    const qProf = queryFp.l1OpProfile32 >>> 0;
-    const eProf = entryFp.l1OpProfile32 >>> 0;
+    const qProf = q.l1OpProfile32 >>> 0;
+    const eProf = e.l1OpProfile32 >>> 0;
     let profDist = 0;
     for (let shift = 0; shift < 32; shift += 8) {
       profDist += Math.abs(((qProf >>> shift) & 0xff) - ((eProf >>> shift) & 0xff));
@@ -213,16 +220,25 @@ export function scoreHexSigPair(queryFp, entryFp) {
     sL1 = Math.min(350, simPart + 25 * mhHits + profPart);
   }
 
-  const qBb = queryFp.l2BbCount ?? 1;
-  const eBb = entryFp.l2BbCount ?? 1;
-  const wlEq = (BigInt(queryFp.l2WlHash64 ?? 0n) !== 0n)
-    && (BigInt(queryFp.l2WlHash64 ?? 0n) === BigInt(entryFp.l2WlHash64 ?? 0n));
-  const bbDiff = Math.abs(qBb - eBb);
-  const edgeDiff = Math.abs((queryFp.l2EdgeCount ?? 0) - (entryFp.l2EdgeCount ?? 0));
-  const loopDiff = Math.abs((queryFp.l2LoopCount ?? 0) - (entryFp.l2LoopCount ?? 0));
-  const structScore = Math.max(0, 120 - bbDiff * 12 - edgeDiff * 6 - loopDiff * 20);
-  const sL2Cap = qBb === 1 ? 90 : 300;
-  const sL2 = Math.min(sL2Cap, (wlEq && qBb >= 3 ? 180 : 0) + structScore);
+  const hasL2 = (fp) => (
+    fp.l2BbCount != null
+    || fp.l2EdgeCount != null
+    || fp.l2LoopCount != null
+    || (fp.l2WlHash64 != null && (BigInt(fp.l2WlHash64) & MASK64) !== 0n)
+  );
+  let sL2 = 0;
+  if (hasL2(q) && hasL2(e)) {
+    const qBb = q.l2BbCount ?? 1;
+    const eBb = e.l2BbCount ?? 1;
+    const wlEq = (BigInt(q.l2WlHash64 ?? 0n) !== 0n)
+      && (BigInt(q.l2WlHash64 ?? 0n) === BigInt(e.l2WlHash64 ?? 0n));
+    const bbDiff = Math.abs(qBb - eBb);
+    const edgeDiff = Math.abs((q.l2EdgeCount ?? 0) - (e.l2EdgeCount ?? 0));
+    const loopDiff = Math.abs((q.l2LoopCount ?? 0) - (e.l2LoopCount ?? 0));
+    const structScore = Math.max(0, 120 - bbDiff * 12 - edgeDiff * 6 - loopDiff * 20);
+    const sL2Cap = qBb === 1 ? 90 : 300;
+    sL2 = Math.min(sL2Cap, (wlEq && qBb >= 3 ? 180 : 0) + structScore);
+  }
 
   const qCrypto = (queryFp.l3CryptoMask ?? 0) & 0xffff;
   const eCrypto = (entryFp.l3CryptoMask ?? 0) & 0xffff;
@@ -296,7 +312,7 @@ export function decodeFingerprint64(buf, offset = 0) {
  * Compute normalized tail CRC16 matching C++ `compute_normalized_tail_crc16`.
  */
 export function computeNormalizedTailCrc16(codeBytes, normalizer, tailOffset, tailLen) {
-  if (!codeBytes || tailLen <= 0 || tailOffset < 0 || tailOffset > codeBytes.length || tailLen > codeBytes.length - tailOffset) {
+  if (!codeBytes || !Number.isSafeInteger(tailOffset) || !Number.isSafeInteger(tailLen) || tailLen <= 0 || tailOffset < 0 || tailOffset > codeBytes.length || tailLen > codeBytes.length - tailOffset) {
     return 0;
   }
   let crc = 0xffff;

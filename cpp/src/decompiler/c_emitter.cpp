@@ -135,6 +135,16 @@ static uint8_t binop_precedence(uint8_t flags) {
   }
 }
 
+static uint8_t cmp_precedence(uint8_t sub) {
+  switch (sub) {
+    case CEMIT_CMP_EQ:
+    case CEMIT_CMP_NE:
+      return 8u;
+    default:
+      return 9u;
+  }
+}
+
 static const char* cmp_symbol(uint8_t flags) {
   const uint8_t sub = static_cast<uint8_t>(flags & CEMIT_IR_FLAG_SUBOP_MASK);
   switch (sub) {
@@ -639,7 +649,7 @@ struct EmitterCtx {
         if (tok.invert) {
           subop = invert_cmp_subop(subop);
         }
-        const uint8_t my_prec = 8u;
+        const uint8_t my_prec = cmp_precedence(subop);
         const bool need_parens = tok.parent_prec > my_prec;
         const bool is_signed_cmp =
             (subop == CEMIT_CMP_SLT || subop == CEMIT_CMP_SLE ||

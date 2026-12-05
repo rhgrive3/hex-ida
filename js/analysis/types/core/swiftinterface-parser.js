@@ -43,20 +43,28 @@ const SWIFT_TYPE_MAP = new Map([
 
 function mapSwiftTypeToHex(typeStr, typeNameToTid) {
   let clean = String(typeStr || '').trim();
-  while (/^(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor)\s+/.test(clean)) {
-    clean = clean.replace(/^(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor)\s+/, '');
+  while (/^(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor|@autoclosure|any|some)\s+/.test(clean)) {
+    clean = clean.replace(/^(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor|@autoclosure|any|some)\s+/, '');
   }
   clean = clean
     .replace(/\?$/, '')
     .replace(/!$/, '')
     .trim();
   if (!clean) return makeHexTypeId({ baseTilId: TIL_PRIM.VOID });
-  if (SWIFT_TYPE_MAP.has(clean)) return SWIFT_TYPE_MAP.get(clean);
-  if (clean.startsWith('UnsafePointer<')) {
+  const optM = /^(?:Swift\.)?Optional<(.+)>$/.exec(clean);
+  if (optM) {
+    clean = optM[1].trim();
+  }
+  const unqualified = clean.startsWith('Swift.') ? clean.slice(6) : clean;
+  if (SWIFT_TYPE_MAP.has(unqualified)) return SWIFT_TYPE_MAP.get(unqualified);
+  if (unqualified.startsWith('UnsafePointer<')) {
     return hexPtr(TIL_PRIM.VOID, { isConst: true });
   }
-  if (clean.startsWith('UnsafeMutablePointer<')) {
+  if (unqualified.startsWith('UnsafeMutablePointer<')) {
     return hexPtr(TIL_PRIM.VOID);
+  }
+  if (unqualified.startsWith('UnsafeBufferPointer<') || unqualified.startsWith('UnsafeRawBufferPointer')) {
+    return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, kindTag: HEX_KIND.STRUCT });
   }
   const baseName = clean.split('<')[0].split('.').pop();
   if (typeNameToTid && typeNameToTid.has(baseName)) {
@@ -226,7 +234,7 @@ function deriveObjcSelector(rawFnName, params) {
 /**
  * Parses a Swift .swiftinterface source file.
  */
-export function parseSwiftInterface(source, { moduleName: overrideModule = '' } = {}) {
+export function parseSwiftInterface(source, { moduleName: overrideModule = '', maxDepth = MAX_SWIFT_SCAN_DEPTH } = {}) {
   const text = String(source || '').replace(/\r\n?/g, '\n');
 
   // Extract header metadata comments
@@ -258,7 +266,7 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '' } 
 
   // Recursive block scanner: scans top-level or inside a type body (depth-capped for HEX-750)
   function scanBlock(blockText, enclosingType = null, depth = 0) {
-    if (depth >= MAX_SWIFT_SCAN_DEPTH) return;
+    if (depth >= maxDepth) return;
     let i = 0;
     const len = blockText.length;
 
@@ -483,13 +491,16 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
   const functions = [];
   const selectors = [];
 
+  const isX64Target = /^(?:x86_64|amd64|x64)(?:-|$)/i.test(parsed.targetTriple || '');
+  const cCallConv = isX64Target ? CALL_CONV.SYSV_X64_WIN64 : CALL_CONV.AAPCS64;
+
   for (const t of parsed.types) {
     const tid = nextTid++;
     typeNameToTid.set(t.name, tid);
     types.push({
       tid,
       name: `${parsed.moduleName}.${t.name}`,
-      kind: t.kind === 'struct' ? HEX_KIND.STRUCT : HEX_KIND.OBJC_OR_SWIFT_OBJ,
+      kind: (t.kind === 'struct' || t.kind === 'enum') ? HEX_KIND.STRUCT : HEX_KIND.OBJC_OR_SWIFT_OBJ,
       bits: 64,
       qualifiers: 0,
       pointeeTid: 0,
@@ -518,7 +529,7 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
         paramHexTypes,
         flags: 0,
         fmtArgIdx: 0xFF,
-        callConv: CALL_CONV.AAPCS64,
+        callConv: cCallConv,
       });
     }
 
@@ -534,7 +545,7 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
         paramHexTypes: [selfHex, selHex, ...paramHexTypes],
         flags: f.isStatic ? SIG_FLAG.OBJC_CLASS_METHOD : 0,
         fmtArgIdx: 0xFF,
-        callConv: CALL_CONV.AAPCS64,
+        callConv: cCallConv,
       });
     }
   }

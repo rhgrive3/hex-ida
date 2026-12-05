@@ -5,7 +5,6 @@
  * represents it. Unsupported IR/control-flow falls back to explicit labels and
  * gotos rather than manufacturing source structure.
  */
-
 import { irFor, readModifyWrite, OP, VK, MK, COND, inverseCondition, mayAliasProvenance } from '../ir.js';
 import { abiAdapterForIr } from '../ir-core.js';
 import { analyzeGraph } from '../controlflow.js';
@@ -26,22 +25,18 @@ import {
 } from '../semantics/memoryssa/queries.js';
 import { applyDecompilerProfile } from './profiles.js';
 export { resolveDecompilerProfile, applyDecompilerProfile } from './profiles.js';
-
 const MAX_EXPR_DEPTH = 48;
 const MAX_EXPR_NODES = 512;
 const MAX_BLOCKS = 6000;
 const MAX_TERMINAL_PROOF_STEPS = MAX_BLOCKS * 4;
-
 function terminalProofSteps(opts) {
   const requested = opts?.controlFlowProofBudget?.maxTerminalProofSteps;
   if (!Number.isSafeInteger(requested) || requested < 0) return MAX_TERMINAL_PROOF_STEPS;
   return Math.min(requested, MAX_TERMINAL_PROOF_STEPS);
 }
-
 const storeRenderLines = new WeakMap(), storeRenderHistories = new WeakMap();
 const statementRenderLines = new WeakMap(), statementRenderHistories = new WeakMap();
 const orderedMaterializationBindings = new WeakMap();
-
 /** Producer-owned ordered load bindings. These are presentation identities,
  * not alias/equivalence proofs; consumers may only reuse the exact SSA value. */
 export function readSemanticOrderedMaterializations(result, ir) {
@@ -51,19 +46,16 @@ export function readSemanticOrderedMaterializations(result, ir) {
 }
 const controlRenderLines = new WeakMap(), controlRenderHistories = new WeakMap();
 const conditionalRegionHistories = new WeakMap(), conditionalRegionsByRecord = new WeakMap();
-
 /** Initial-emitter identity only. This never authorizes a CFG transform or a
  * copied C AST span. A later carrier must bind every copied node explicitly. */
 export function readSemanticConditionalRegions(result) {
   const binding = conditionalRegionHistories.get(result);
   try { return binding?.isCurrent() ? binding.history : null; } catch { return null; }
 }
-
 export function readSemanticConditionalRegion(record, ir) {
   const binding = conditionalRegionsByRecord.get(record);
   try { return binding?.ir === ir && binding.isCurrent() ? binding.region : null; } catch { return null; }
 }
-
 function beginConditionalRegion(ctx, out, state) {
   const history = ctx.conditionalRegionHistory;
   if (!history) return null;
@@ -75,11 +67,9 @@ function beginConditionalRegion(ctx, out, state) {
   history.remaining -= state.visited.size;
   return { start:out.length, visited:new Set(state.visited), armStart:null, arms:[] };
 }
-
 function startConditionalArm(marker, out) {
   if (marker) marker.armStart = out.length;
 }
-
 function finishConditionalArm(marker, out, state, role, ctx) {
   if (!marker) return;
   const history = ctx.conditionalRegionHistory;
@@ -92,7 +82,6 @@ function finishConditionalArm(marker, out, state, role, ctx) {
   marker.arms.push({ role, start:marker.armStart, end:out.length, blocks });
   marker.visited = new Set(state.visited);
 }
-
 function finishConditionalRegion(marker, out, ctx, branch, selection, separator, close) {
   if (!marker || marker.failed) return;
   const history = ctx.conditionalRegionHistory, size = out.length - marker.start;
@@ -116,7 +105,6 @@ function finishConditionalRegion(marker, out, ctx, branch, selection, separator,
     })),
   }));
 }
-
 function bindConditionalRegionHistory(result, ctx) {
   const pending = ctx.conditionalRegionHistory;
   if (!pending) return result;
@@ -159,34 +147,28 @@ function bindConditionalRegionHistory(result, ctx) {
 // Issued only by the real initial function renderer. Primitive string returns
 // stay unchanged; invocation tickets never become semantic identities.
 const initialValueTraces = new WeakMap();
-
 function beginInitialValueTrace(ctx) {
   initialValueTraces.set(ctx, { active:null, roots:[], memo:new Map(), calls:new Map(),
     remaining:historyCap(ctx.opts.renderProvenanceBudget?.maxTransformRecords, 1024),
     reasons:new Set(), canonical:ctx.statementRenderHistory.canonical });
 }
-
 function initialValueCursor(ctx) {
   const trace = initialValueTraces.get(ctx);
   const list = trace && (trace.active?.children || trace.roots);
   return list ? { list, start:list.length } : null;
 }
-
 function selectInitialValueTickets(cursor, selected = []) {
   if (cursor) cursor.list.splice(cursor.start, cursor.list.length - cursor.start, ...selected.filter(Boolean));
 }
-
 function resetInitialValueOwner(ctx) {
   const trace = initialValueTraces.get(ctx);
   if (trace) trace.roots.length = 0;
 }
-
 function initialValueForm(ctx, form, text) {
   const frame = initialValueTraces.get(ctx)?.active;
   if (frame) frame.form = form;
   return text;
 }
-
 function takeInitialValueRecords(ctx, owner) {
   const trace = initialValueTraces.get(ctx);
   if (!trace) return [];
@@ -210,17 +192,14 @@ export const INITIAL_CONTROL_RENDER_FORMS = Object.freeze([
   'residual-conditional-goto', 'residual-false-goto', 'cfg-label', 'cfg-conditional-goto', 'cfg-false-goto', 'cfg-branch-goto',
 ]);
 const historyCap = (value, maximum) => Number.isSafeInteger(value) && value >= 0 ? Math.min(value, maximum) : maximum;
-
 export function readSemanticStatementLineHistory(line, ir) {
   const entry = statementRenderLines.get(line);
   return entry && entry.ir === ir && entry.isCurrent() ? entry : null;
 }
-
 export function readSemanticStatementRenderHistory(result) {
   const entry = statementRenderHistories.get(result);
   return entry && entry.ir === result.ir && entry.disposition === result.semanticStatementRenderHistory ? entry : null;
 }
-
 function beginStatementRenderHistory(ctx) {
   const history = ctx.statementRenderHistory;
   if (!ctx.ir.instructions.some(inst => [OP.CALL, OP.RET, OP.STORE, OP.BR, OP.CBR, OP.UNKNOWN].includes(inst.op))) return;
@@ -260,23 +239,19 @@ function beginStatementRenderHistory(ctx) {
     } };
   } catch { history.edges = 0; }
 }
-
 export function readSemanticControlLineHistory(line, ir) {
   const entry = controlRenderLines.get(line);
   return entry && entry.ir === ir && entry.isCurrent() ? entry : null;
 }
-
 export function registerSemanticControlLineHistory(line, entry) {
   if (line && typeof line === 'object' && entry && typeof entry === 'object') {
     controlRenderLines.set(line, entry);
   }
 }
-
 export function readSemanticControlRenderHistory(result) {
   const entry = controlRenderHistories.get(result);
   return entry && entry.ir === result.ir && entry.disposition === result.semanticControlRenderHistory ? entry : null;
 }
-
 function beginControlRenderHistory(ctx) {
   const history = ctx.controlRenderHistory;
   if (!ctx.conditionalRegionHistory && !ctx.ir.instructions.some(inst => [OP.BR, OP.CBR, OP.UNKNOWN].includes(inst.op))) return;
@@ -333,7 +308,6 @@ function beginControlRenderHistory(ctx) {
     } };
   } catch { history.edges = 0; }
 }
-
 function retainStatementRenderLine(node, inst, detail, ctx, control = null, resultBinding = null) {
   const history = control ? ctx.controlRenderHistory : ctx.statementRenderHistory;
   const expressions = takeInitialValueRecords(ctx, history);
@@ -370,7 +344,6 @@ function retainStatementRenderLine(node, inst, detail, ctx, control = null, resu
       isCurrent:() => canonical.isCurrent() && output.matches() }));
   } catch { history.edges = 0; history.reasons.add(`${prefix}-binding-unavailable`); }
 }
-
 function retainControlRenderLine(node, inst, form, selection, ctx) {
   if (!INITIAL_CONTROL_RENDER_FORMS.includes(form)) {
     ctx.controlRenderHistory.reasons.add('unregistered-control-render-form'); return node;
@@ -378,7 +351,6 @@ function retainControlRenderLine(node, inst, form, selection, ctx) {
   retainStatementRenderLine(node, inst, selection, ctx, form);
   return node;
 }
-
 function bindStatementRenderHistory(result, ctx, control = false) {
   const history = control ? ctx.controlRenderHistory : ctx.statementRenderHistory;
   if (!history.events.length && !history.reasons.size) return result;
@@ -389,17 +361,14 @@ function bindStatementRenderHistory(result, ctx, control = false) {
     records:Object.freeze([...new Set(history.events.flatMap(event => event.records || [event.record]))]), reasons:disposition.reasons }));
   return result;
 }
-
 export function readSemanticStoreLineHistory(line, ir) {
   const entry = storeRenderLines.get(line);
   return entry && entry.ir === ir && entry.isCurrent() ? entry : null;
 }
-
 export function readSemanticStoreRenderHistory(result) {
   const entry = storeRenderHistories.get(result);
   return entry && entry.ir === result.ir && entry.disposition === result.semanticStoreRenderHistory ? entry : null;
 }
-
 // The compatibility facade's existing spelling normalization is an owned
 // transition. Public copies/edits cannot substitute for the observed input line.
 export function normalizeSemanticCompatibilityLine(line, ir) {
@@ -422,14 +391,12 @@ export function normalizeSemanticCompatibilityLine(line, ir) {
     } catch { /* No inferred continuity when the exact line cannot be observed. */ }
   }
 }
-
 function initialStoreCaptureFailure(error, phase) {
   const detail = typeof error?.message === 'string' ? error.message : '';
   if (/^initial-store-[a-z0-9-]+$/.test(detail)) return detail;
   if (/^projection-[a-z0-9-]+$/.test(detail)) return `initial-store-${phase}-${detail}`;
   return `initial-store-${phase}-unavailable`;
 }
-
 function observeStoreSelection(inst, rmw, upd, ctx) {
   const history = ctx.storeRenderHistory;
   if (history.events.length >= history.limit) { history.reasons.add('initial-store-history-budget'); return null; }
@@ -450,7 +417,6 @@ function observeStoreSelection(inst, rmw, upd, ctx) {
     isCurrent:() => Object.getOwnPropertyDescriptor(ir, 'instructions')?.value === instructions
     && Object.getOwnPropertyDescriptor(instructions, position)?.value === inst && observation?.matches() === true });
 }
-
 function retainStoreRenderLine(node, inst, rendered, ctx) {
   const history = ctx.storeRenderHistory;
   const expressions = takeInitialValueRecords(ctx, history);
@@ -479,7 +445,6 @@ function retainStoreRenderLine(node, inst, rendered, ctx) {
     }));
   } catch (error) { history.edges = 0; history.reasons.add(initialStoreCaptureFailure(error, 'binding')); }
 }
-
 function bindStoreRenderHistory(result, ctx) {
   const history = ctx.storeRenderHistory;
   if (!history.events.length && !history.reasons.size) return result;
@@ -490,7 +455,6 @@ function bindStoreRenderHistory(result, ctx) {
     records:Object.freeze([...new Set(history.events.flatMap(event => event.records || [event.record]))]), reasons:disposition.reasons }));
   return result;
 }
-
 // Historical display events, not a proof that the suppressed operation is
 // semantically dead. Only the actual emitter can issue this private binding.
 const suppressionHistories = new WeakMap();
@@ -499,14 +463,12 @@ export function readSemanticSuppressionHistory(result) {
   return entry && entry.ir === result.ir && entry.disposition === result.semanticSuppressionHistory
     && entry.isCurrent() ? entry : null;
 }
-
 function recordSuppression(ctx, inst, reason, rule) {
   ctx.suppressed.push(evidenceOf(inst, reason));
   const history = ctx.suppressionHistory;
   if (history.events.length >= history.limit) { history.reasons.add('semantic-suppression-history-budget'); return; }
   history.events.push({ inst, reason, rule, id:inst.id, row:inst.row, address:inst.address, op:inst.op });
 }
-
 function bindSuppressionHistory(result, ctx) {
   const history = ctx.suppressionHistory;
   let observation = null, locations = [];
@@ -542,11 +504,9 @@ function bindSuppressionHistory(result, ctx) {
     } }));
   return result;
 }
-
 function line(kind, indent, text, row = null, addr = null, extra = null) {
   return { kind, indent, text, row, addr, note: null, ...(extra || {}) };
 }
-
 function valueOf(a) { return a && a.value ? a.value : null; }
 function hex(v) { return BigInt(v).toString(16).toUpperCase(); }
 function safeIdent(s, fallback = 'value') {
@@ -582,7 +542,6 @@ function sameValue(a, b) {
   if (isZeroVal(ua) && isZeroVal(ub)) return true;
   return false;
 }
-
 function sourceForInst(inst, reason = null) {
   if (!inst) return sourceOf();
   return sourceOf({
@@ -590,7 +549,6 @@ function sourceForInst(inst, reason = null) {
     evidence: reason ? [{ reason }] : [],
   });
 }
-
 /*
  * A `memory-forward` MOV carries the canonical MemorySSA exact stack-operand
  * proof attached by the v2→v1 projection: its single argument is the exact
@@ -605,7 +563,6 @@ export function isExactOperandForwardMove(def) {
     && proof?.proofKind === 'canonical-memoryssa-direct-stack-operand-identity'
     && Array.isArray(def.args) && def.args.length === 1;
 }
-
 function dependencySource(value, ctx, seen = null, depth = 0) {
   if (!value || depth > MAX_EXPR_DEPTH) return sourceOf();
   const isTopLevel = seen === null && depth === 0;
@@ -645,7 +602,6 @@ function dependencySource(value, ctx, seen = null, depth = 0) {
   if (isTopLevel && ctx?.depSourceCache) ctx.depSourceCache.set(value.id, merged);
   return merged;
 }
-
 /**
  * HEX-C4-03: a residual goto is a control-flow claim about the block it jumps
  * into, so its provenance is the block's canonical instruction evidence. Blocks
@@ -660,7 +616,6 @@ function jumpTargetSource(bi, ctx) {
   const insts = block.insts || [];
   return sourceForInst(insts[insts.length - 1] ?? null, 'residual jump target');
 }
-
 function controlSource(inst, ctx = null) {
   if (!inst) return sourceOf();
   const flags = valueOf(inst.args?.[inst.args.length - 1]);
@@ -692,7 +647,6 @@ function controlSource(inst, ctx = null) {
   }
   return mergeSource(...parts);
 }
-
 function storeSource(inst, ctx) {
   return mergeSource(
     dependencySource(valueOf(inst.args?.[0]), ctx),
@@ -701,7 +655,6 @@ function storeSource(inst, ctx) {
     sourceForInst(inst, 'memory store'),
   );
 }
-
 function callSource(inst, call, ctx) {
   const parts = [sourceForInst(inst, 'call')];
   if (Array.isArray(call?.resolvedArgs)) {
@@ -716,7 +669,6 @@ function callSource(inst, call, ctx) {
   }
   return mergeSource(...parts);
 }
-
 function buildStoredValueAliases(ir) {
   const out = new Map();
   for (const inst of ir?.instructions || []) {
@@ -728,7 +680,6 @@ function buildStoredValueAliases(ir) {
   }
   return out;
 }
-
 /*
  * Once `v = old_field - damage` has been committed by a STORE, a following CMP
  * of v is a comparison of the new field value. Re-expanding v as
@@ -750,11 +701,9 @@ function storedValueAlias(value, atInst, ctx) {
   }
   return null;
 }
-
 function renderValueAt(value, atInst, ctx) {
   return storedValueAlias(value, atInst, ctx) || renderValue(value, ctx);
 }
-
 function isAArch64Context(ir, opts = null) {
   const adapter = opts?.abiAdapter || abiAdapterForIr(ir) || null;
   if (adapter) {
@@ -771,7 +720,6 @@ function isAArch64Context(ir, opts = null) {
   if (ir?.compat?.projection === 'semantic-ir-v2-to-v1') return false;
   return true;
 }
-
 function canonicalRegister(reg, isAArch64 = false) {
   const text = String(reg || '').toLowerCase();
   const m = /^[wx](\d+)$/.exec(text);
@@ -782,7 +730,6 @@ function canonicalRegister(reg, isAArch64 = false) {
   }
   return text;
 }
-
 function loadReachedByStore(load, store, ctx) {
   if (load?.op !== OP.LOAD || load.loc?.key !== store.loc?.key || load.row <= store.row) return false;
   const fact = load.memoryForwarding;
@@ -792,7 +739,6 @@ function loadReachedByStore(load, store, ctx) {
   const definitionId = store.memDef?.definitionId ?? store.extra?.memoryDefinitionId ?? null;
   return definitionId != null && fact.contributingDefinitionIds.includes(String(definitionId));
 }
-
 function resolveEffectiveReturnType(opts, types, funcAddr) {
   const explicit = String(opts?.returnType || opts?.functionPrototype?.returnType || opts?.prototype?.returnType || '').trim();
   const sigRet = String(opts?.notes?.typeOf?.(funcAddr, 'ret') || types?.ret?.type || 'void').trim() || 'void';
@@ -800,29 +746,24 @@ function resolveEffectiveReturnType(opts, types, funcAddr) {
   const abiReturnType = explicit || sigReturnType;
   return { sigReturnType, abiReturnType };
 }
-
 function isRenderableReturnValue(rv) {
   return Boolean(rv && ((rv.uses || []).length || rv.const != null || rv.def));
 }
-
 function zeroReturnLiteralForContext(ctx) {
   return /^(?:float|double|__fp16)\b/i.test(String(ctx?.callerReturnType || '').trim()) ? '0.0' : '0';
 }
-
 function renderReturnStatement(rv, ctx) {
   if (ctx?.callerIsVoid) return 'return;';
   if (isRenderableReturnValue(rv)) return `return ${renderValue(rv, ctx)};`;
   if (ctx?.callerIsVoid === false) return `return ${zeroReturnLiteralForContext(ctx)};`;
   return 'return;';
 }
-
 function isVoidCalleeTailCall(term, opts) {
   if (knownVoidCall(term, opts)) return true;
   if (term?.callPrototype?.returnsValue === false || term?.extra?.callPrototype?.returnsValue === false) return true;
   const protoReturnType = String(term?.callPrototype?.returnType || term?.extra?.callPrototype?.returnType || '').trim();
   return /^void\s*$/i.test(protoReturnType);
 }
-
 function returnRegisterForContext(ctx) {
   const type = String(ctx.abiReturnType || ctx.opts?.returnType || ctx.opts?.functionPrototype?.returnType || ctx.opts?.prototype?.returnType || ctx.callerReturnType || ctx.types?.ret?.type || '').toLowerCase();
   if (!type || /^void\s*$/i.test(type)) return null;
@@ -855,7 +796,6 @@ function returnRegisterForContext(ctx) {
   // regression), but never let it leak into Semantic IR v2.
   return /^(float|double|__fp16)/.test(type) || /vector|simd/.test(type) ? 'v0' : 'x0';
 }
-
 /*
  * Registers whose spill/restore is call-frame bookkeeping rather than program
  * data. The ABI names them; `r29`/`r30` are AArch64's frame pointer and link
@@ -884,7 +824,6 @@ function instDefinesOrClobbersReg(inst, canonReg, isAArch64 = false) {
   }
   return false;
 }
-
 function valueClobberedBeforeRet(explicit, ret, canonReg, ir, isAArch64 = false) {
   if (!explicit || !ret || !canonReg || !ir || ret.block == null) return false;
   if (explicit.reg && canonicalRegister(explicit.reg, isAArch64) !== canonReg) return false;
@@ -924,7 +863,6 @@ function valueClobberedBeforeRet(explicit, ret, canonReg, ir, isAArch64 = false)
   }
   return false;
 }
-
 function returnValueAt(ret, ctx) {
   if (ctx?.callerIsVoid) return null;
   const explicit=valueOf(ret?.args?.[0]);
@@ -938,7 +876,6 @@ function returnValueAt(ret, ctx) {
   }
   return reg ? reachingRegisterValue(ctx.ir, ret, reg, isAArch64) : null;
 }
-
 function feedsReturn(value, ctx) {
   if (!value) return false;
   for (const ret of ctx.returnInsts || []) {
@@ -947,9 +884,7 @@ function feedsReturn(value, ctx) {
   }
   return false;
 }
-
 const LOAD_INDEX_CACHE = new WeakMap();
-
 function getLoadLookupIndex(ir) {
   const instructions = ir?.instructions || [];
   let cached = LOAD_INDEX_CACHE.get(ir);
@@ -978,7 +913,6 @@ function getLoadLookupIndex(ir) {
   LOAD_INDEX_CACHE.set(ir, cached);
   return cached;
 }
-
 /* Hide only stack stores whose loads prove register preservation/return spill. */
 function isMechanicalStackSpill(inst, ctx) {
   if (inst?.op !== OP.STORE || inst.loc?.kind !== MK.STACK) return false;
@@ -996,14 +930,12 @@ function isMechanicalStackSpill(inst, ctx) {
   return loads.every((load) =>
     (reg && canonicalRegister(load.dst?.reg) === reg) || feedsReturn(load.dst, ctx));
 }
-
 // Scanner string text is a display form with tab/CR/LF already written as
 // \t, \r, \n. JSON.stringify would double those backslashes and the
 // pseudocode showed "%d\\n"; keep the existing escapes single.
 function cStringLiteral(text) {
   return JSON.stringify(text).replace(/\\\\([nrt])/g, '\\$1');
 }
-
 function isProvablyReadOnlyDataSection(sec) {
   if (!sec || typeof sec !== 'object') return false;
   if (sec.exec === true || sec.executable === true || sec.writable === true || sec.write === true
@@ -1030,7 +962,6 @@ function isProvablyReadOnlyDataSection(sec) {
   if (typeof permRaw === 'string' && /^r-?-$/i.test(permRaw.trim())) return true;
   return false;
 }
-
 function sectionAddressBounds(sec) {
   if (!sec || typeof sec !== 'object') return null;
   const rawStart = sec.addr ?? sec.vaddr ?? sec.va ?? sec.start ?? sec.address;
@@ -1044,7 +975,6 @@ function sectionAddressBounds(sec) {
   if (size <= 0n) return null;
   return { start, end: start + size };
 }
-
 function readByteFromSection(sec, target, start, ctx) {
   const rel = Number(target - start);
   const inlineBytes = sec.bytes ?? sec.data;
@@ -1065,7 +995,6 @@ function readByteFromSection(sec, target, start, ctx) {
   } catch { /* optional reader */ }
   return null;
 }
-
 function findSectionForAddress(target, ctx) {
   try {
     const directSec = ctx.opts?.sectionFor?.(target) ?? ctx.opts?.regionFor?.(target);
@@ -1092,7 +1021,6 @@ function findSectionForAddress(target, ctx) {
   }
   return null;
 }
-
 function isKnownDataOrDeclaredGlobal(target, ctx) {
   if (target == null) return false;
   const secInfo = findSectionForAddress(target, ctx);
@@ -1124,7 +1052,6 @@ function isKnownDataOrDeclaredGlobal(target, ctx) {
   }
   return false;
 }
-
 function readOnlyShortCStringAt(addr, ctx) {
   let target;
   try { target = BigInt(addr); } catch { return null; }
@@ -1147,7 +1074,6 @@ function readOnlyShortCStringAt(addr, ctx) {
   }
   return null;
 }
-
 function isAddressDerivedValue(value, depth = 0, seen = null, memo = null) {
   if (!value || depth > 64) return false;
   if (value.addressDerived === true || value.def?.extra?.addressDerived === true) return true;
@@ -1175,7 +1101,6 @@ function isAddressDerivedValue(value, depth = 0, seen = null, memo = null) {
   if (visited.size === 0 || res === true) cache.set(visitKey, res);
   return res;
 }
-
 function hasAddressRefForAddr(addr, defRow, ctx, { anyRow = false } = {}) {
   if (addr == null) return false;
   let target;
@@ -1187,7 +1112,6 @@ function hasAddressRefForAddr(addr, defRow, ctx, { anyRow = false } = {}) {
   }
   return false;
 }
-
 function foldedAddressOfBin(inst) {
   if (!inst || inst.op !== OP.BIN || (inst.sub !== 'add' && inst.sub !== 'sub')) return null;
   const lv = valueOf(inst.args?.[0]);
@@ -1201,13 +1125,11 @@ function foldedAddressOfBin(inst) {
     return null;
   }
 }
-
 function formatAddressOrGlobal(addr, ctx) {
   const target = BigInt(addr);
   const sym = ctx.opts?.symbolFor?.(target);
   return sym ? safeIdent(sym) : `&global_${hex(target)}`;
 }
-
 function stringLiteralAt(addr, ctx) {
   if (addr == null) return null;
   try {
@@ -1220,7 +1142,6 @@ function stringLiteralAt(addr, ctx) {
   }
   return readOnlyShortCStringAt(addr, ctx);
 }
-
 function stringLiteralForValue(value, ctx) {
   if (value?.const == null) return null;
   const defRow = value.def?.row;
@@ -1238,7 +1159,6 @@ function stringLiteralForValue(value, ctx) {
   // Plain arithmetic constants without addressRef proof never query stringFor.
   return (hasAddressRefProof || isAddressDerivedValue(value)) ? stringLiteralAt(value.const, ctx) : null;
 }
-
 function resolveAddressConstForValue(value, ctx, { allowAnyAddressRef = false, forceAddress = false } = {}) {
   if (!value) return null;
   const rawAddr = value.const ?? (value.def?.op === OP.CONST ? value.def.extra?.value : null);
@@ -1259,7 +1179,6 @@ function resolveAddressConstForValue(value, ctx, { allowAnyAddressRef = false, f
   }
   return null;
 }
-
 function formatFloatConst(v, bits = 64) {
   const n=Number(v);
   if (Number.isNaN(n)) return 'NAN';
@@ -1269,7 +1188,6 @@ function formatFloatConst(v, bits = 64) {
   if (!/[.eE]/.test(text)) text += '.0';
   return Number(bits || 64) <= 32 ? text + 'f' : text;
 }
-
 function floatConstValueOf(value) {
   if (!value) return null;
   if (value.floatConst != null) return value.floatConst;
@@ -1287,15 +1205,12 @@ function floatConstValueOf(value) {
   }
   return null;
 }
-
 function formatConst(v, bits = 64, signed = null, constKind = null) {
   if (v == null) return 'unknown';
   if (constKind === 'float') return formatFloatConst(v, bits);
   return integerText(v, bits, signed);
 }
-
 const DOM_DEPTH_CACHE = new WeakMap();
-
 function dominatorDepth(ir, block) {
   if (block == null || block < 0) return 0;
   const blocks = ir?.blocks || [];
@@ -1326,7 +1241,6 @@ function dominatorDepth(ir, block) {
   }
   return d;
 }
-
 function defBlockDominates(ir, from, to) {
   if (from === to) return true;
   if (from == null || to == null) return false;
@@ -1339,10 +1253,8 @@ function defBlockDominates(ir, from, to) {
   }
   return false;
 }
-
 const BLOCK_REACH_CACHE = new WeakMap();
 const VALUES_BY_REG_CACHE = new WeakMap();
-
 function getReachableBlockSet(ir, from) {
   let perIr = BLOCK_REACH_CACHE.get(ir);
   const blockCount = ir?.blocks?.length || 0;
@@ -1367,7 +1279,6 @@ function getReachableBlockSet(ir, from) {
   perIr.map.set(from, seen);
   return seen;
 }
-
 function getValuesByReg(ir, isAArch64 = false) {
   const values = ir?.values || [];
   const flag = Boolean(isAArch64);
@@ -1390,9 +1301,7 @@ function getValuesByReg(ir, isAArch64 = false) {
   else cached.std = byReg;
   return byReg;
 }
-
 const BLOCK_INST_POS_CACHE = new WeakMap();
-
 function blockInstPosition(ir, inst) {
   if (!ir || !inst || inst.block == null) return null;
   const block = ir.blocks?.[inst.block];
@@ -1426,14 +1335,12 @@ function blockInstPosition(ir, inst) {
   }
   return null;
 }
-
 function sameBlockPrecedes(ir, a, b) {
   const aPos = blockInstPosition(ir, a);
   const bPos = blockInstPosition(ir, b);
   if (aPos != null && bPos != null) return aPos < bPos;
   return a.row != null && b.row != null && a.row < b.row;
 }
-
 function sameBlockFollows(ir, a, b) {
   const aPos = blockInstPosition(ir, a);
   const bPos = blockInstPosition(ir, b);
@@ -1441,20 +1348,17 @@ function sameBlockFollows(ir, a, b) {
   if (a.row == null || b.row == null) return false;
   return a.row > b.row;
 }
-
 function blockCanReach(ir, from, to) {
   if (from === to) return true;
   if (from == null || to == null) return false;
   return getReachableBlockSet(ir, from).has(to);
 }
-
 function definitionCanReachUse(ir, definition, atInst) {
   if (definition.block === atInst.block) {
     return sameBlockPrecedes(ir, definition, atInst);
   }
   return blockCanReach(ir, definition.block, atInst.block);
 }
-
 function definitionMayOverrideCandidate(ir, definition, candidateDefinition) {
   if (!candidateDefinition) return true;
   if (definition.block === candidateDefinition.block) {
@@ -1462,7 +1366,6 @@ function definitionMayOverrideCandidate(ir, definition, candidateDefinition) {
   }
   return blockCanReach(ir, candidateDefinition.block, definition.block);
 }
-
 export function reachingRegisterValue(ir, atInst, reg, optsOrIsAArch64 = undefined) {
   if (!ir || !atInst || !reg) return null;
   const isAArch64 = typeof optsOrIsAArch64 === 'boolean'
@@ -1504,7 +1407,6 @@ export function reachingRegisterValue(ir, atInst, reg, optsOrIsAArch64 = undefin
     }
   }
   if (bestSameBlock) return (best?.clobbered || (best?.def?.extra?.stateRead && best.def.args?.[0]?.value?.clobbered)) ? null : best;
-
   const blockPhis = ir.blocks?.[atInst.block]?.phis;
   if (Array.isArray(blockPhis)) {
     for (const phi of blockPhis) {
@@ -1514,7 +1416,6 @@ export function reachingRegisterValue(ir, atInst, reg, optsOrIsAArch64 = undefin
       }
     }
   }
-
   const stripCopyChain = (val) => {
     let cur = val;
     const seen = new Set();
@@ -1541,7 +1442,6 @@ export function reachingRegisterValue(ir, atInst, reg, optsOrIsAArch64 = undefin
   }
   return best?.clobbered ? null : best;
 }
-
 function objcIvar(ctx, base, offset) {
   const index = ctx.runtime?.objc;
   const t = ctx.types?.values?.get(base?.id);
@@ -1560,17 +1460,14 @@ function objcIvar(ctx, base, offset) {
   }
   return null;
 }
-
 function stackName(ctx, loc) {
   const hit = (ctx.ir.stackSlots || []).find((s) => s.key === loc.key || String(s.offset ?? s.disp) === String(loc.disp));
   return hit?.name || `var_${loc.disp < 0n ? 'm' : ''}${hex(loc.disp < 0n ? -loc.disp : loc.disp)}`;
 }
-
 function concreteRecoveredType(type) {
   const name = typeNameOf(type);
   return name && name !== 'unknown' ? name : null;
 }
-
 function valueTypeThroughCopies(value, ctx, active = new Set()) {
   if (!value || active.has(value.id)) return null;
   active.add(value.id);
@@ -1583,21 +1480,17 @@ function valueTypeThroughCopies(value, ctx, active = new Set()) {
   active.delete(value.id);
   return names.size === 1 ? [...names][0] : null;
 }
-
 function semanticLocalDeclarationType(local, ctx) {
   const funcAddr = ctx.opts.addr ?? ctx.model.instructions?.[0]?.address ?? null;
   try {
     const noteType = ctx.opts.notes?.typeOf?.(funcAddr, local.slot);
     if (noteType && noteType !== 'unknown') return noteType;
   } catch { /* optional user type notes */ }
-
   const recovered = concreteRecoveredType(local.type) || concreteRecoveredType(local.semanticType);
   if (recovered) return recovered;
-
   const slot = (ctx.ir.stackSlots || []).find((candidate) =>
     candidate.name === local.slot || Number(candidate.offset ?? candidate.disp ?? NaN) === Number(local.offset));
   if (!slot?.key) return null;
-
   const observed = new Set();
   for (const inst of ctx.ir.instructions || []) {
     if (inst.loc?.key !== slot.key) continue;
@@ -1608,19 +1501,15 @@ function semanticLocalDeclarationType(local, ctx) {
   }
   return observed.size === 1 ? [...observed][0] : null;
 }
-
 const localDeclarationOwners = new WeakMap();
-
 export function readSemanticLocalDeclaration(node, ir) {
   const owner = localDeclarationOwners.get(node);
   return owner && owner.ir === ir && ir.stackSlots?.includes(owner.slot)
     && owner.slot.key === owner.key && node.text === `${owner.type} ${owner.name};`
     ? owner : null;
 }
-
 const DECL_WORD_TOKEN_RE = /[A-Za-z0-9_]+/g;
 const DECL_PURE_WORD_RE = /^[A-Za-z0-9_]+$/;
-
 function semanticLocalDeclarations(types, body, ctx) {
   const text = body.map((item) => item.text || '').join('\n');
   const usedTokens = new Set();
@@ -1708,18 +1597,15 @@ function semanticLocalDeclarations(types, body, ctx) {
   }
   return out;
 }
-
 function isReceiverAlias(val, _rec, ctx) {
   const rec = currentCppReceiver(ctx?.opts || {}, ctx?.ir || null);
   return rec ? isCppReceiverAlias(val, rec, ctx?.ir || null) : false;
 }
-
 function cppMemberTypeSuffix(base, offset, ctx) {
   const member = currentCppMember(ctx?.opts || {}, ctx?.ir || null, base, offset);
   const label = cppMemberTypeLabel(member);
   return label ? ` /* ${label} */` : '';
 }
-
 export function memoryElementType(inst, sizeBytes, types = null) {
   const raw = Number(sizeBytes || 0);
   const bytes = (raw === 1 || raw === 2 || raw === 4 || raw === 8 || raw === 16) ? raw : 8;
@@ -1771,7 +1657,6 @@ export function memoryElementType(inst, sizeBytes, types = null) {
   const prefix = isSigned ? 'int' : 'uint';
   return `${prefix}${bytes * 8}_t`;
 }
-
 function shouldSuppressRodataStringForMem(inst, loc, types, defaultSize = 0) {
   const size = Number(inst?.addr?.size || inst?.size || loc?.size || defaultSize);
   if (size > 1) return true;
@@ -1782,7 +1667,6 @@ function shouldSuppressRodataStringForMem(inst, loc, types, defaultSize = 0) {
   if (elem === 'float' || elem === 'double') return true;
   return false;
 }
-
 function isSpDerivedValue(v, memo = new Map(), depth = 0) {
   if (!v || depth > 12) return false;
   if (v.id != null && memo.has(v.id)) return memo.get(v.id);
@@ -1804,7 +1688,6 @@ function isSpDerivedValue(v, memo = new Map(), depth = 0) {
   if (v.id != null) memo.set(v.id, res);
   return res;
 }
-
 function hasEscapedStackFrame(ctx) {
   if (!ctx?.ir) return false;
   if (ctx._hasEscapedStackFrame !== undefined) return ctx._hasEscapedStackFrame;
@@ -1855,9 +1738,7 @@ function hasEscapedStackFrame(ctx) {
   ctx._hasEscapedStackFrame = escaped;
   return escaped;
 }
-
 const PRIMITIVE_POINTER_RE = /^(?:const\s+)?(?:void|char|signed\s+char|unsigned\s+char|short|unsigned\s+short|int|unsigned\s+int|long|unsigned\s+long|long\s+long|unsigned\s+long\s+long|float|double|bool|_Bool|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|u?int(?:8|16|32|64|128)(?:_t)?)\s*\*+$/i;
-
 function isKnownStructPointerType(baseType) {
   if (!baseType || typeof baseType !== 'object') return false;
   if (baseType.kind === 'struct' || baseType.pointee?.kind === 'struct') return true;
@@ -1868,17 +1749,13 @@ function isKnownStructPointerType(baseType) {
   }
   return false;
 }
-
 const INT64_MAX_DISP = 9223372036854775807n;
-
 function normalizeSignedDisp64(raw) {
   return BigInt.asIntN(64, BigInt(raw));
 }
-
 function formatSignedDispMagnitude(negDisp) {
   return negDisp > INT64_MAX_DISP ? `${negDisp.toString()}ULL` : negDisp.toString();
 }
-
 export function renderMemoryLocation(loc, inst, ctx) {
   if (!loc) return 'memory_unknown';
   if (loc.kind === MK.STACK) {
@@ -2001,7 +1878,6 @@ export function renderMemoryLocation(loc, inst, ctx) {
   }
   return 'memory_unknown';
 }
-
 function argName(v, ctx) {
   const cxxRec = ctx.opts?.cxxEvidence?.receiver;
   if (isReceiverAlias(v, cxxRec, ctx)) return 'this';
@@ -2026,7 +1902,6 @@ function argName(v, ctx) {
   if (n === 0 && (ctx.opts.receiverType || ctx.opts.methodKind === 'objc')) return 'self';
   return ctx.opts.argNames?.[n] || `a${n + 1}`;
 }
-
 function isFloatCmpProducer(inst, flagValue) {
   if (!inst) return false;
   if (inst.op === 'fcmp' || inst.op === 'fcmpe') return true;
@@ -2038,7 +1913,6 @@ function isFloatCmpProducer(inst, flagValue) {
   }
   return false;
 }
-
 function cmpFromFlags(flagValue, seen = new Set()) {
   if (!flagValue) return null;
   if (flagValue.id != null) {
@@ -2053,7 +1927,6 @@ function cmpFromFlags(flagValue, seen = new Set()) {
   }
   return null;
 }
-
 function nzcvMatchesCond(nzcv, cond) {
   const bits = Number(nzcv || 0) & 0xf;
   const n = (bits & 8) !== 0;
@@ -2079,9 +1952,7 @@ function nzcvMatchesCond(nzcv, cond) {
     default: return null;
   }
 }
-
 const irValueByIdCache = new WeakMap();
-
 function lookupIrValueById(ir, id) {
   if (!ir || id == null) return null;
   let byId = irValueByIdCache.get(ir);
@@ -2094,7 +1965,6 @@ function lookupIrValueById(ir, id) {
   }
   return byId.get(id) || null;
 }
-
 function resolveConditionalArg(ref, fallbackArg, ctx) {
   if (ref == null) return valueOf(fallbackArg);
   if (typeof ref === 'object') return valueOf(ref) ?? (ref && (ref.id != null || ref.reg != null || ref.const != null || ref.kind != null) ? ref : null);
@@ -2102,7 +1972,6 @@ function resolveConditionalArg(ref, fallbackArg, ctx) {
   if (fb && fb.id === ref) return fb;
   return lookupIrValueById(ctx?.ir, ref) ?? fb;
 }
-
 function resolveConditionalGuard(ref, fallbackArg, ctx) {
   if (ref != null && typeof ref === 'object') {
     if (ref.op === OP.CMP) return ref;
@@ -2117,7 +1986,6 @@ function resolveConditionalGuard(ref, fallbackArg, ctx) {
   }
   return cmpFromFlags(valueOf(fallbackArg));
 }
-
 function normalizeConditionalInnerOp(op) {
   const s = String(op || 'sub').toLowerCase();
   if (s === 'sub' || s === 'subs' || s === 'cmp' || s === 'ccmp') return 'sub';
@@ -2127,7 +1995,6 @@ function normalizeConditionalInnerOp(op) {
   if (s === 'fsub' || s === 'fcmp' || s === 'fcmpe' || s === 'fccmp' || s === 'fccmpe') return 'fsub';
   return s;
 }
-
 function renderCmp(cmp, cond, ctx, atInst = cmp, depth = 0) {
   if (!cmp) return cond ? `condition_${cond}` : 'condition';
   if (cmp.extra?.conditional === true && depth < 8) {
@@ -2164,7 +2031,6 @@ function renderCmp(cmp, cond, ctx, atInst = cmp, depth = 0) {
   });
   return rendered || `${a} /* ${cond || 'flags'} */`;
 }
-
 export function renderBranchCondition(inst, ctx, invert = false) {
   if (!inst || inst.op !== OP.CBR) return 'condition';
   const kind = inst.extra?.kind || inst.sub || '';
@@ -2193,7 +2059,6 @@ export function renderBranchCondition(inst, ctx, invert = false) {
   }
   return invert ? `!(${s})` : s;
 }
-
 function selectAsMinMax(inst, ctx) {
   if (!inst || inst.op !== OP.SEL || inst.args.length < 3) return null;
   if (inst.sub && inst.sub !== 'sel' && inst.sub !== 'csel') return null;
@@ -2221,13 +2086,11 @@ function selectAsMinMax(inst, ctx) {
   selectInitialValueTickets(cursor);
   return null;
 }
-
 const INTEGER_ONLY_BIN_OPS = new Set([
   'mul', 'smull', 'umull', 'sdiv', 'udiv',
   'and', 'or', 'xor', 'bic', 'shl', 'lshr', 'ashr', 'ror',
   'mod', 'rem', 'smod', 'umod', 'srem', 'urem',
 ]);
-
 function typeLooksLikePointer(t) {
   if (!t) return false;
   if (typeof t === 'string') return t.includes('*');
@@ -2236,7 +2099,6 @@ function typeLooksLikePointer(t) {
   const name = typeNameOf(t);
   return typeof name === 'string' && name.includes('*');
 }
-
 function isPointerTypedOperand(val, renderedText, ctx, seen = new Set()) {
   if (typeof renderedText === 'string') {
     const trimmed = renderedText.trim();
@@ -2327,11 +2189,9 @@ function isPointerTypedOperand(val, renderedText, ctx, seen = new Set()) {
   }
   return memoResult(false);
 }
-
 function wrapPtrAsUintptr(text) {
   return `(uintptr_t)(${text})`;
 }
-
 function binText(inst, ctx) {
   const aVal = valueOf(inst.args?.[0]);
   const bVal = valueOf(inst.args?.[1]);
@@ -2366,7 +2226,6 @@ function binText(inst, ctx) {
   if (!op) return `unknown_${safeIdent(inst.sub || 'bin')}(${a}${inst.args?.length > 1 ? ', ' + b : ''})`;
   return `${paren(a)} ${op} ${paren(b)}`;
 }
-
 function unaryText(inst, ctx) {
   const srcVal = valueOf(inst.args?.[0]);
   let a = renderValue(srcVal, ctx);
@@ -2412,7 +2271,6 @@ function unaryText(inst, ctx) {
   if (sub === 'fcvt') return `((${castBits === 32 ? 'float' : 'double'})${paren(a)})`;
   return `${safeIdent(inst.sub || 'un')}(${a})`;
 }
-
 function explicitCallArgByReg(inst, isAArch64 = false) {
   const byReg = new Map();
   if (!inst) return byReg;
@@ -2452,7 +2310,6 @@ function explicitCallArgByReg(inst, isAArch64 = false) {
   }
   return byReg;
 }
-
 const PRINTF_FORMAT_ARG_INDEX = new Map([
   ['printf', 0],
   ['fprintf', 1],
@@ -2463,7 +2320,6 @@ const PRINTF_FORMAT_ARG_INDEX = new Map([
   ['sprintf_chk', 3],
   ['snprintf_chk', 4],
 ]);
-
 function decodeCStringLiteral(text) {
   if (typeof text !== 'string' || text.length < 2 || text[0] !== '"' || text[text.length - 1] !== '"') return null;
   let out = '';
@@ -2495,7 +2351,6 @@ function decodeCStringLiteral(text) {
   }
   return out;
 }
-
 function parsePrintfFormatSpecifiers(fmt) {
   const specs = [];
   let i = 0;
@@ -2543,9 +2398,7 @@ function parsePrintfFormatSpecifiers(fmt) {
   }
   return specs;
 }
-
 const CSTRING_CYCLE = Symbol('cstring-cycle');
-
 function resolveConstantCStringInner(value, ctx, seen, memo = new Map()) {
   if (!value) return null;
   if (value.id != null) {
@@ -2610,12 +2463,10 @@ function resolveConstantCStringInner(value, ctx, seen, memo = new Map()) {
     if (value.id != null) seen.delete(value.id);
   }
 }
-
 function resolveConstantCString(value, ctx, seen = new Set()) {
   const res = resolveConstantCStringInner(value, ctx, seen);
   return res === CSTRING_CYCLE ? null : res;
 }
-
 function resolveFpCallArg(explicitArgs, ir, inst, fpIdx, isFloat) {
   const order = isFloat
     ? [`s${fpIdx}`, `d${fpIdx}`, `v${fpIdx}`, `q${fpIdx}`]
@@ -2630,7 +2481,6 @@ function resolveFpCallArg(explicitArgs, ir, inst, fpIdx, isFloat) {
   }
   return null;
 }
-
 function callRecord(inst, ctx) {
   if (ctx.callCache.has(inst.id)) {
     const trace = initialValueTraces.get(ctx), cursor = initialValueCursor(ctx);
@@ -2646,7 +2496,6 @@ function callRecord(inst, ctx) {
   // holds. Address-form naming matches this module's function-header fallback and the
   // legacy renderer (`sub_<HEX>`), and leaves genuinely indirect calls untouched.
   if (!name && target != null) name = `sub_${hex(target)}`;
-
   const isAArch64 = isAArch64Context(ctx.ir, ctx.opts);
   const explicitArgs = explicitCallArgByReg(inst, isAArch64);
   const values = [];
@@ -2655,7 +2504,6 @@ function callRecord(inst, ctx) {
     values.push(explicitArgs.get(canonicalRegister(reg, isAArch64)) ?? reachingRegisterValue(ctx.ir, inst, reg, isAArch64));
   }
   const slotEv = currentCppVirtualSlot(ctx.opts, ctx.ir, inst, values[0]);
-
   if (slotEv && slotEv.exactTargetKnown && slotEv.exactTargetAddress != null) {
     const resolved = ctx.opts.symbolFor?.(slotEv.exactTargetAddress) || slotEv.exactTargetName || null;
     if (resolved) {
@@ -2680,7 +2528,6 @@ function callRecord(inst, ctx) {
     receiverType = typeNameOf(ctx.types.values.get(values[0]?.id));
     if (receiverType === 'unknown' || receiverType === 'id' || receiverType === 'void *') receiverType = ctx.opts.receiverType || null;
   }
-
   let logicalArgs = [];
   let sourceArgIndices = [];
   let resolvedArgs = null;
@@ -2854,7 +2701,6 @@ function callRecord(inst, ctx) {
       }
     }
   }
-
   const objcCMode = ctx.opts?.objcSyntax === 'c';
   const objcCallee = /objc_msgSendSuper2/.test(name || '') ? 'objc_msgSendSuper2' : 'objc_msgSend';
   const info = {
@@ -2880,7 +2726,6 @@ function callRecord(inst, ctx) {
   }
   return rec;
 }
-
 function sanitizeSwiftDollarTokens(text) {
   const s = String(text || '');
   if (!s.includes('$')) return s;
@@ -2935,7 +2780,6 @@ function sanitizeSwiftDollarTokens(text) {
   }
   return out;
 }
-
 function renderCall(inst, ctx) {
   const c = callRecord(inst, ctx);
   if (c.resolved.runtime === 'objc' && c.resolved.message) {
@@ -2967,7 +2811,6 @@ function renderCall(inst, ctx) {
   }
   return `unknown_call(${targetValue ? renderValue(targetValue, ctx) : '/* target unknown */'})`;
 }
-
 /** Reconstruct one SSA value as an expression with memoization and hard budgets. */
 export function renderValue(value, ctx, flags = {}) {
   const trace = initialValueTraces.get(ctx);
@@ -3004,7 +2847,6 @@ export function renderValue(value, ctx, flags = {}) {
     return text;
   } finally { trace.active = parent; }
 }
-
 function renderValueText(value, ctx, flags) {
   if (!value) return initialValueForm(ctx, 'unknown', 'unknown');
   const cxxRec = ctx.opts?.cxxEvidence?.receiver;
@@ -3168,7 +3010,6 @@ function renderValueText(value, ctx, flags) {
   }
   return out;
 }
-
 function targetBlock(ir, cbr, rowOfAddress) {
   // Prefer the taken-edge block the semantic projection already proved. The
   // v2->v1 projection resolves conditional-branch targets from Semantic IR
@@ -3183,7 +3024,6 @@ function targetBlock(ir, cbr, rowOfAddress) {
   if (row == null) return null;
   return ir.blocks.find((b) => row >= b.startRow && row <= b.endRow)?.index ?? null;
 }
-
 function branchSucc(ir, block, term, ctx) {
   const succ = block.succ || [];
   if (term?.op !== OP.CBR || succ.length < 2) return { yes: succ[0] ?? null, no: succ[1] ?? null, exact: term?.op !== OP.CBR };
@@ -3191,13 +3031,11 @@ function branchSucc(ir, block, term, ctx) {
   if (yes == null || !succ.includes(yes)) return { yes: null, no: null, exact: false };
   return { yes, no: succ.find((x) => x !== yes) ?? null, exact: true };
 }
-
 function blockTerm(block) {
   const xs = block.insts || [];
   for (let i = xs.length - 1; i >= 0; i--) if ([OP.CBR, OP.BR, OP.RET].includes(xs[i].op)) return xs[i];
   return null;
 }
-
 // A canonical unknown control effect with no CFG successor is still a proven
 // control-flow sink: execution does not fall through to another basic block,
 // even though the exact destination/behavior is unavailable.  Keep this
@@ -3212,11 +3050,9 @@ function opaqueTerminalControlBlock(block, ctx) {
   if (reason !== 'unresolved-indirect-control-flow') return false;
   const categories = last.extra?.unknownCategories ?? last.unknownCategories ?? [];
   if (!Array.isArray(categories) || !categories.includes('control')) return false;
-
   const succ = block.succ || [];
   if (succ.length === 0) return true;
   if (succ.length !== 1) return false;
-
   // Canonical Semantic IR represents an unresolved indirect transfer with a
   // typed unknown-control node followed by one synthetic empty successor.  The
   // successor is not executable fallthrough: it is a placeholder for the
@@ -3228,14 +3064,12 @@ function opaqueTerminalControlBlock(block, ctx) {
   const predecessors = ctx?.graph?.predecessors?.[sink.index] ?? sink.pred ?? [];
   return predecessors.length === 1 && predecessors[0] === block.index;
 }
-
 function terminalProofExit(block, ctx) {
   const term = blockTerm(block), succ = block?.succ || [];
   if (term?.op === OP.RET && succ.length === 0) return 'return';
   if (opaqueTerminalControlBlock(block, ctx)) return 'opaque-control';
   return null;
 }
-
 function provenBranchPredicate(inst) {
   if (inst?.op !== OP.CBR) return false;
   const kind = inst.extra?.kind || inst.sub || '';
@@ -3245,7 +3079,6 @@ function provenBranchPredicate(inst) {
   const cond = inst.cond || inst.extra?.cond || null;
   return isNZCVCondition(cond) && cmpFromFlags(valueOf(inst.args?.[inst.args.length - 1])) != null;
 }
-
 // This does not discover a loop.  It only checks whether the canonical
 // natural-loop record already attached to ctx.graph can safely be reached as
 // the continuation of a terminal conditional arm.  In particular, a source
@@ -3261,7 +3094,6 @@ function provenNaturalLoopContinuation(outerHeader, continuation, ctx, state, al
   const continuationBlock = blocks[continuation];
   if (graph.loopAnalysis?.complete !== true || !continuationBlock
       || !provenBranchPredicate(blockTerm(blocks[outerHeader]))) return null;
-
   let loop = graph.loopByHeader?.get(continuation) ?? null;
   let loopHeader = continuation;
   let preheader = null;
@@ -3273,7 +3105,6 @@ function provenNaturalLoopContinuation(outerHeader, continuation, ctx, state, al
     preheader = continuation;
   }
   if (!loop || loop.header !== loopHeader || !loop.nodes?.has?.(loopHeader) || !loop.latches?.has?.(loopHeader)) return null;
-
   const nodes = loop.nodes;
   const latches = [...loop.latches];
   const exits = [...(loop.exits || [])];
@@ -3282,7 +3113,6 @@ function provenNaturalLoopContinuation(outerHeader, continuation, ctx, state, al
   if (!loopHeaderBlock || latches.length !== 1 || latches[0] !== loopHeader
       || exits.length !== 1 || term?.op !== OP.CBR || !provenBranchPredicate(term)
       || (loopHeaderBlock.succ || []).length !== 2) return null;
-
   // This lane handles the canonical self-latch form only.  Normal and nested
   // natural loops continue through the established loop renderer; accepting a
   // second owner here would risk moving a child exit onto the parent loop.
@@ -3291,19 +3121,16 @@ function provenNaturalLoopContinuation(outerHeader, continuation, ctx, state, al
     const predecessors = graph.predecessors?.[preheader] || [];
     if (predecessors.length !== 1 || predecessors[0] !== outerHeader) return null;
   }
-
   const exit = exits[0];
   const internalSuccessors = (loopHeaderBlock.succ || []).filter((target) => nodes.has(target));
   const outsideSuccessors = (loopHeaderBlock.succ || []).filter((target) => !nodes.has(target));
   if (internalSuccessors.length !== 1 || internalSuccessors[0] !== loopHeader
       || outsideSuccessors.length !== 1 || outsideSuccessors[0] !== exit) return null;
-
   // Header dominance/back-edge membership are already canonical graph facts,
   // but bind this transformation to those exact facts instead of treating a
   // self branch as sufficient proof by itself.
   if (graph.dominators?.[loopHeader]?.has?.(loopHeader) !== true
       || !graph.backEdges?.some?.((edge) => edge.from === loopHeader && edge.to === loopHeader)) return null;
-
   // A loop has one source entry here: the direct continuation path.  A branch
   // to any non-header member, or an extra header predecessor, would make the
   // source placement below hide an independent entry.
@@ -3316,20 +3143,17 @@ function provenNaturalLoopContinuation(outerHeader, continuation, ctx, state, al
       if (!nodes.has(predecessor) && node !== loopHeader) return null;
     }
   }
-
   // Do not compose through a child/parent ownership boundary.  This is an
   // ownership check over the existing loop set, not a new loop detector.
   for (const candidate of graph.loops || []) {
     if (candidate === loop || !candidate?.nodes || candidate.nodes.size <= nodes.size) continue;
     if ([...nodes].every((node) => candidate.nodes.has(node))) return null;
   }
-
   // A header store/call/unknown would be emitted outside the while by the
   // established renderer.  Refuse it here rather than moving or duplicating a
   // side effect.  Loads are also rejected because this proof does not establish
   // their fault/volatile behaviour independently of the source header.
   if ((loopHeaderBlock.insts || []).some((inst) => [OP.STORE, OP.CALL, OP.LOAD, OP.UNKNOWN].includes(inst.op))) return null;
-
   // The renderer expresses a self-latch by re-evaluating the header condition.
   // Every phi must therefore have exactly the proven external entry and the
   // canonical self back-edge; an unaccounted incoming edge is rejected.
@@ -3341,17 +3165,14 @@ function provenNaturalLoopContinuation(outerHeader, continuation, ctx, state, al
     if (outside.length !== 1 || outside[0].from !== expectedEntry
         || inside.length !== 1 || inside[0].from !== loopHeader) return null;
   }
-
   if ([...nodes].some((node) => state.visited.has(node))) return null;
   if (allowed && (![...nodes, exit].every((node) => allowed.has(node)))) return null;
-
   const budget = state.terminalProofBudget;
   const proofCost = 8 + (loopHeaderBlock.phis || []).length * 2;
   if (!budget || budget.remaining < proofCost) return null;
   budget.remaining -= proofCost;
   return { loop, header:loopHeader, exit, preheader };
 }
-
 // Some reducible conditionals do not have a concrete post-dominator because
 // one nested path returns before a shared continuation/cleanup is reached.  If
 // one direct successor can be used as that continuation, prove that the other
@@ -3364,7 +3185,6 @@ function earlyExitConditionalContinuation(header, yes, no, ctx, state, stop = nu
   const predecessors = ctx.graph.predecessors || [];
   const proofBudget = state.terminalProofBudget;
   if (!proofBudget || proofBudget.remaining <= 0) return null;
-
   const candidates = [
     { bodyStart:yes, continuation:no, invert:false },
     { bodyStart:no, continuation:yes, invert:true },
@@ -3373,7 +3193,6 @@ function earlyExitConditionalContinuation(header, yes, no, ctx, state, stop = nu
     const { bodyStart, continuation } = candidate;
     if (continuation === header || state.visited.has(continuation)) continue;
     if (allowed && (!allowed.has(bodyStart) || !allowed.has(continuation))) continue;
-
     const done = new Set(), active = new Set();
     let work = 0, reachedContinuation = false, sawTerminalExit = false, failed = false;
     function visit(bi) {
@@ -3409,7 +3228,6 @@ function earlyExitConditionalContinuation(header, yes, no, ctx, state, stop = nu
     const loopContinuation = !reachedContinuation && !continuationReachesStop
       ? provenNaturalLoopContinuation(header, continuation, ctx, state, allowed) : null;
     if (!reachedContinuation && !continuationReachesStop && !loopContinuation) continue;
-
     let closed = true;
     for (const bi of done) {
       for (const pred of predecessors[bi] || []) {
@@ -3424,7 +3242,6 @@ function earlyExitConditionalContinuation(header, yes, no, ctx, state, stop = nu
   }
   return null;
 }
-
 // A conditional can have a real shared continuation without that continuation
 // post-dominating the header: an early-return path may bypass it.  Find the
 // nearest common reachable continuation and prove each pre-continuation arm is
@@ -3438,7 +3255,6 @@ function sharedEarlyExitContinuation(header, yes, no, ctx, state, allowed = null
   const dominators = ctx.graph.dominators || [];
   const proofBudget = state.terminalProofBudget;
   if (!proofBudget || proofBudget.remaining <= 0) return null;
-
   function distances(start) {
     const dist = new Map([[start, 0]]), queue = [start];
     for (let qi = 0; qi < queue.length; qi++) {
@@ -3454,7 +3270,6 @@ function sharedEarlyExitContinuation(header, yes, no, ctx, state, allowed = null
     }
     return dist;
   }
-
   const yesDist = distances(yes), noDist = distances(no);
   if (!yesDist || !noDist) return null;
   const candidates = [...yesDist.keys()].filter((bi) => noDist.has(bi)
@@ -3464,7 +3279,6 @@ function sharedEarlyExitContinuation(header, yes, no, ctx, state, allowed = null
     .sort((a, b) => Math.max(yesDist.get(a), noDist.get(a)) - Math.max(yesDist.get(b), noDist.get(b))
       || yesDist.get(a) + noDist.get(a) - yesDist.get(b) - noDist.get(b)
       || (ctx.ir.blocks[a]?.startRow ?? a) - (ctx.ir.blocks[b]?.startRow ?? b));
-
   function proveArm(start, continuation) {
     const done = new Set(), active = new Set();
     let reachedContinuation = false, sawTerminalExit = false;
@@ -3493,14 +3307,12 @@ function sharedEarlyExitContinuation(header, yes, no, ctx, state, allowed = null
     }
     return visit(start) && reachedContinuation ? { blocks:done, sawTerminalExit } : null;
   }
-
   for (const continuation of candidates.slice(0, 32)) {
     const yesArm = proveArm(yes, continuation), noArm = proveArm(no, continuation);
     if (!yesArm || !noArm || (!yesArm.sawTerminalExit && !noArm.sawTerminalExit)) continue;
     let overlap = false;
     for (const bi of yesArm.blocks) if (noArm.blocks.has(bi)) { overlap = true; break; }
     if (overlap) continue;
-
     const body = new Set([...yesArm.blocks, ...noArm.blocks]);
     let closed = true;
     for (const [entry, nodes] of [[yes, yesArm.blocks], [no, noArm.blocks]]) {
@@ -3528,7 +3340,6 @@ function sharedEarlyExitContinuation(header, yes, no, ctx, state, allowed = null
   }
   return null;
 }
-
 // A conditional whose arms never reconverge has no concrete post-dominator,
 // but it can still be represented as a source-level if/else when both arms are
 // closed, acyclic regions whose every path ends in an explicit return.  Keep
@@ -3540,7 +3351,6 @@ function terminalConditionalPartition(header, yes, no, ctx, state, allowed = nul
   const predecessors = ctx.graph.predecessors || [];
   const proofBudget = state.terminalProofBudget;
   if (!proofBudget || proofBudget.remaining <= 0) return null;
-
   function collect(start) {
     const done = new Set(), active = new Set();
     let work = 0;
@@ -3568,11 +3378,9 @@ function terminalConditionalPartition(header, yes, no, ctx, state, allowed = nul
     }
     return visit(start) ? done : null;
   }
-
   const yesBlocks = collect(yes), noBlocks = collect(no);
   if (!yesBlocks || !noBlocks) return null;
   for (const bi of yesBlocks) if (noBlocks.has(bi)) return null;
-
   const closedEntry = (nodes, entry) => {
     for (const bi of nodes) {
       for (const pred of predecessors[bi] || []) {
@@ -3586,7 +3394,6 @@ function terminalConditionalPartition(header, yes, no, ctx, state, allowed = nul
   if (!closedEntry(yesBlocks, yes) || !closedEntry(noBlocks, no)) return null;
   return { yesBlocks, noBlocks };
 }
-
 function materialization(ctx) {
   const names = new Map();
   const instructions = ctx.ir.instructions || [];
@@ -3883,7 +3690,6 @@ function materialization(ctx) {
   }
   return names;
 }
-
 const CALL_INT_RETURN_REG_ORDER = [
   'x0', 'w0', 'rax', 'eax', 'ax', 'al', 'r0', 'a0', 'x10',
 ];
@@ -3907,7 +3713,6 @@ const CALL_MULTI_RETURN_REGS = new Set([
   'd3', 's3', 'v3', 'q3', 'h3', 'b3',
   'xmm1', 'ymm1', 'zmm1', 'fa1', 'f11', 'st1',
 ]);
-
 function callReturnRegFamily(reg) {
   if (!reg) return null;
   const r = String(reg).toLowerCase();
@@ -3915,7 +3720,6 @@ function callReturnRegFamily(reg) {
   if (CALL_FP_RETURN_REGS.has(r)) return 'fp';
   return null;
 }
-
 export function isSameCallReturnFamily(aReg, bReg) {
   if (!aReg || !bReg) return false;
   const a = String(aReg).toLowerCase();
@@ -3924,7 +3728,6 @@ export function isSameCallReturnFamily(aReg, bReg) {
   const fa = callReturnRegFamily(a);
   return fa != null && fa === callReturnRegFamily(b);
 }
-
 export function isCallClobberedValue(v) {
   if (!v) return false;
   if (v.clobbered === true) return true;
@@ -3936,7 +3739,6 @@ export function isCallClobberedValue(v) {
   }
   return false;
 }
-
 function callCalleeNameForOrder(inst, opts = null) {
   if (!inst) return null;
   if (inst.extra?.name) return inst.extra.name;
@@ -3948,13 +3750,11 @@ function callCalleeNameForOrder(inst, opts = null) {
   }
   return null;
 }
-
 function knownVoidCall(inst, opts = null) {
   const calleeName = callCalleeNameForOrder(inst, opts);
   const sig = calleeName ? knownCallSignature(calleeName) : null;
   return sig?.retType === 'void';
 }
-
 export function buildCallResultMap(ir, materialNames = null, opts = null) {
   const byInst = new Map();
   const candidatesByInst = new Map();
@@ -4012,7 +3812,6 @@ export function buildCallResultMap(ir, materialNames = null, opts = null) {
   }
   return byInst;
 }
-
 function callResultValue(inst, ctx) {
   if (!inst) return null;
   const callOpts = ctx?.callByRow ? { ...(ctx?.opts || {}), callByRow: ctx.callByRow } : ctx?.opts;
@@ -4021,7 +3820,6 @@ function callResultValue(inst, ctx) {
   const candidate = ctx.callResultByInst?.get(inst) || null;
   return candidate && ctx.materialNames.has(candidate.id) ? candidate : null;
 }
-
 function rmwOperand(rmw, ctx) {
   void ctx;
   const loadValue=rmw.load?.dst;
@@ -4038,7 +3836,6 @@ function rmwOperand(rmw, ctx) {
   if (sameValue(b,loadValue)) return { op:inst.sub, other:a, reversed:true };
   return null;
 }
-
 const compoundAdmissionCache = new WeakMap();
 /**
  * The compound-spelling admission the initial emitter itself uses for a store:
@@ -4061,7 +3858,6 @@ export function readSemanticStoreCompoundAdmission(ir, store) {
   const upd = rmwOperand(rmw, null);
   return upd && !upd.reversed ? upd : null;
 }
-
 function statementForStore(inst, ctx) {
   const lhs = renderMemoryLocation(inst.loc, inst, ctx);
   const rmw = ctx.rmwByStore.get(inst.id);
@@ -4080,15 +3876,12 @@ function statementForStore(inst, ctx) {
   const rhs = renderValue(valueOf(inst.args?.[0]), ctx, { noMemoryFold: true });
   return { text:`${lhs} = ${rhs};` };
 }
-
 function evidenceOf(inst, reason) {
   return { row: inst.row, address: inst.address ?? null, ir: inst.id, op: inst.op, text: inst.text || null, reason };
 }
-
 function escapePhiRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
-
 function samePhiIncomingValue(a, b) {
   if (sameValue(a, b)) return true;
   const ua = unwrapValue(a), ub = unwrapValue(b);
@@ -4101,7 +3894,6 @@ function samePhiIncomingValue(a, b) {
   }
   return false;
 }
-
 function phiVariableType(value, ctx) {
   const safeDeclType = (t) => (t && !/[\[\]()]/.test(t) ? t : null);
   const isPtrType = (t) => Boolean(t && (/\*$/.test(t) || t === 'id'));
@@ -4128,7 +3920,6 @@ function phiVariableType(value, ctx) {
   const bits = [8, 16, 32, 64, 128].includes(Number(value.bits)) ? Number(value.bits) : 64;
   return `${value.signed === true ? 'int' : 'uint'}${bits}`;
 }
-
 function buildPhiLowering(ctx) {
   if (ctx?.opts?.phase8Optimize === true) {
     return { varNames: new Map(), edgeCopies: new Map(), decls: [], skippedPhiIds: new Set(), temps: new Map(), tempCounter: 0, baseReserved: new Set(), reserved: new Set() };
@@ -4146,11 +3937,9 @@ function buildPhiLowering(ctx) {
   }
   const argCount = ir.args instanceof Map ? ir.args.size : 0;
   for (let i = 1; i <= argCount; i++) reserved.add(`a${i}`);
-
   const vars = new Map();
   const varNames = new Map();
   const edgeCopies = new Map();
-
   const allocName = (base) => {
     let name = base;
     let suffix = 1;
@@ -4158,7 +3947,6 @@ function buildPhiLowering(ctx) {
     reserved.add(name);
     return name;
   };
-
   for (let bi = 0; bi < blocks.length; bi++) {
     if (!reachable.has(bi)) continue;
     const block = blocks[bi];
@@ -4169,14 +3957,11 @@ function buildPhiLowering(ctx) {
       if (!phi || phi.op !== OP.PHI || !phi.dst || phi.dst.id == null) continue;
       if (seenPhiIds.has(phi.dst.id)) continue;
       seenPhiIds.add(phi.dst.id);
-
       const v = phi.dst;
       const meaningfulUses = (v.uses || []).filter((u) => u !== phi && !u?.clobbered);
       if (!meaningfulUses.length && !feedsReturn(v, ctx)) continue;
-
       const rawIncoming = Array.isArray(phi.incoming) ? phi.incoming.filter((e) => e && e.value != null) : [];
       if (rawIncoming.length < 2) continue;
-
       let validCfg = true;
       const byPred = new Map();
       for (const edge of rawIncoming) {
@@ -4195,17 +3980,14 @@ function buildPhiLowering(ctx) {
         }
       }
       if (!validCfg || byPred.size < 2) continue;
-
       const nonSelf = [...byPred.values()].filter((val) => val.id !== v.id);
       if (nonSelf.length <= 1) continue;
       const first = nonSelf[0];
       if (nonSelf.every((val) => samePhiIncomingValue(val, first))) continue;
-
       const name = allocName(`phi_${v.id}`);
       const type = phiVariableType(v, ctx);
       vars.set(v.id, { id: v.id, name, type, value: v, phi, block: bi });
       varNames.set(v.id, name);
-
       for (const [from, val] of byPred) {
         if (!reachable.has(from)) continue;
         const edgeKey = `${from}->${bi}`;
@@ -4214,7 +3996,6 @@ function buildPhiLowering(ctx) {
       }
     }
   }
-
   return {
     vars,
     varNames,
@@ -4226,9 +4007,7 @@ function buildPhiLowering(ctx) {
     skippedPhiIds: new Set(),
   };
 }
-
 const PHI_STRING_OR_WORD_RE = /"(?:\\.|[^"\\])*"|[A-Za-z0-9_]+/g;
-
 function extractPhiWordIdents(expr) {
   const idents = new Set();
   if (!expr) return idents;
@@ -4239,13 +4018,11 @@ function extractPhiWordIdents(expr) {
   }
   return idents;
 }
-
 function exprReferencesIdent(expr, ident) {
   if (!expr || !ident || !expr.includes(ident)) return false;
   const stripped = expr.replace(/"(?:\\.|[^"\\])*"/g, '""');
   return new RegExp(`(?<![A-Za-z0-9_])${escapePhiRegExp(ident)}(?![A-Za-z0-9_])`).test(stripped);
 }
-
 function replaceIdentInExpr(expr, ident, replacement) {
   if (!expr || !ident || !expr.includes(ident)) return expr;
   if (DECL_PURE_WORD_RE.test(ident)) {
@@ -4254,7 +4031,6 @@ function replaceIdentInExpr(expr, ident, replacement) {
   const re = new RegExp(`(?<![A-Za-z0-9_])${escapePhiRegExp(ident)}(?![A-Za-z0-9_])`, 'g');
   return expr.replace(/"(?:\\.|[^"\\])*"|[^"]+/g, (seg) => (seg.startsWith('"') ? seg : seg.replace(re, replacement)));
 }
-
 function activeEdgeCopies(fromBi, toBi, ctx) {
   const lowering = ctx.phiLowering;
   if (!lowering || fromBi == null || toBi == null) return [];
@@ -4263,18 +4039,15 @@ function activeEdgeCopies(fromBi, toBi, ctx) {
   const skipped = lowering.skippedPhiIds;
   return skipped?.size ? raw.filter((c) => !skipped.has(c.dstId)) : raw;
 }
-
 function hasPhiCopiesForEdge(fromBi, toBi, ctx) {
   const copies = activeEdgeCopies(fromBi, toBi, ctx);
   if (!copies.length) return false;
   return copies.some((c) => c.value?.id !== c.dstId);
 }
-
 function emitPhiCopiesForEdge(fromBi, toBi, out, ctx, indent, anchorInst = null) {
   const copies = activeEdgeCopies(fromBi, toBi, ctx);
   if (!copies.length) return 0;
   const lowering = ctx.phiLowering;
-
   const pending = [];
   for (const c of copies) {
     if (c.value?.id === c.dstId) continue;
@@ -4291,7 +4064,6 @@ function emitPhiCopiesForEdge(fromBi, toBi, out, ctx, indent, anchorInst = null)
   }
   resetInitialValueOwner(ctx);
   if (!pending.length) return 0;
-
   const fallbackRow = anchorInst?.row ?? ctx.ir.blocks[fromBi]?.endRow ?? null;
   const fallbackAddr = anchorInst?.address ?? ctx.blockAddress(fromBi);
   const makeCopyLine = (lhs, rhs, phi, incomingValue) => {
@@ -4303,7 +4075,6 @@ function emitPhiCopiesForEdge(fromBi, toBi, out, ctx, indent, anchorInst = null)
     const extra = typeof fromBi === 'number' ? { source, block: fromBi } : { source };
     return line('stmt', indent, `${lhs} = ${rhs};`, fallbackRow, fallbackAddr, extra);
   };
-
   const allPureWordDst = pending.every((item) => DECL_PURE_WORD_RE.test(item.dst));
   let useCount = null;
   if (allPureWordDst) {
@@ -4314,7 +4085,6 @@ function emitPhiCopiesForEdge(fromBi, toBi, out, ctx, indent, anchorInst = null)
       for (const ident of idents) useCount.set(ident, (useCount.get(ident) || 0) + 1);
     }
   }
-
   let emitted = 0;
   while (pending.length) {
     let readyIdx = -1;
@@ -4345,7 +4115,6 @@ function emitPhiCopiesForEdge(fromBi, toBi, out, ctx, indent, anchorInst = null)
         }
       }
     }
-
     if (readyIdx >= 0) {
       const item = pending.splice(readyIdx, 1)[0];
       if (useCount) {
@@ -4381,7 +4150,6 @@ function emitPhiCopiesForEdge(fromBi, toBi, out, ctx, indent, anchorInst = null)
   }
   return emitted;
 }
-
 function loopExitHasCompetingPhiEdges(loop, exit, ctx) {
   if (!hasPhiCopiesForEdge(loop.header, exit, ctx)) return false;
   for (const node of loop.nodes || []) {
@@ -4391,7 +4159,6 @@ function loopExitHasCompetingPhiEdges(loop, exit, ctx) {
   }
   return false;
 }
-
 function computeForLoopHandledPhis(ctx) {
   const skipped = new Set();
   const loops = ctx.ir.loops || [];
@@ -4425,7 +4192,6 @@ function computeForLoopHandledPhis(ctx) {
   }
   return skipped;
 }
-
 function emitBlockStatements(block, out, ctx, indent) {
   const term = blockTerm(block);
   for (const inst of block.insts || []) {
@@ -4497,7 +4263,6 @@ function emitBlockStatements(block, out, ctx, indent) {
   resetInitialValueOwner(ctx);
   return term;
 }
-
 /** Recover canonical SSA induction variables. */
 export function recoverInductionVariables(ir, ctx = null) {
   const out = [];
@@ -4525,7 +4290,6 @@ export function recoverInductionVariables(ir, ctx = null) {
   }
   return out;
 }
-
 function inductionUsedOutsideLoop(iv, loop, ctx) {
   if (!iv?.value || !loop?.nodes) return false;
   const queue = [iv.value];
@@ -4551,7 +4315,6 @@ function inductionUsedOutsideLoop(iv, loop, ctx) {
   }
   return false;
 }
-
 function blockHasObservableStatements(block, ctx) {
   const term = blockTerm(block);
   for (const inst of block?.insts || []) {
@@ -4569,7 +4332,6 @@ function blockHasObservableStatements(block, ctx) {
   }
   return false;
 }
-
 function backedgePhisConflictWithConditionOrExit(loop, exit, cond, ctx) {
   const backedgeCopies = activeEdgeCopies(loop.header, loop.header, ctx).filter((c) => c.value?.id !== c.dstId);
   if (!backedgeCopies.length) return false;
@@ -4620,7 +4382,6 @@ function backedgePhisConflictWithConditionOrExit(loop, exit, cond, ctx) {
   }
   return false;
 }
-
 function loopRender(loop, block, term, ctx, state, indent, stop) {
   if (!term || term.op !== OP.CBR || block.succ.length !== 2) return null;
   const { yes, no } = branchSucc(ctx.ir, block, term, ctx);
@@ -4690,7 +4451,6 @@ function loopRender(loop, block, term, ctx, state, indent, stop) {
   emitPhiCopiesForEdge(loop.header, exit, lines, ctx, indent, term);
   return { lines, next: exit === stop ? stop : exit, emittedHeader: false };
 }
-
 // Bind a conditional `break` to the existing loop record.  This is deliberately
 // a proof over the canonical loop data, not another loop detector: the header,
 // membership, latches, and exit set were all materialized by analyzeGraph.
@@ -4725,7 +4485,6 @@ function provenSingleExitLoop(loop, exit, ctx, state) {
   // outside that record is never treated as this loop's break.
   return Object.freeze({ loop, header:loop.header, exit });
 }
-
 function phiTransitionFrom(block, predecessor) {
   for (const phi of block?.phis || []) {
     const incoming = phi?.incoming;
@@ -4733,7 +4492,6 @@ function phiTransitionFrom(block, predecessor) {
   }
   return true;
 }
-
 // A loop may have a normal guard exit plus a direct terminal return from its
 // body.  Those are not interchangeable `break` destinations: the return arm
 // carries its own stores/calls and bypasses the normal continuation.  Admit the
@@ -4752,7 +4510,6 @@ function provenTerminalLoopExits(loop, normalExit, ctx, state) {
   const latch = latches[0];
   if (!(blocks[latch]?.succ || []).includes(header)
       || !graph.backEdges?.some?.((edge) => edge.from === latch && edge.to === header)) return null;
-
   for (const node of nodes) {
     const term = blockTerm(blocks[node]);
     if (graph.dominators?.[node]?.has?.(header) !== true || (node !== header && state.visited.has(node))
@@ -4767,7 +4524,6 @@ function provenTerminalLoopExits(loop, normalExit, ctx, state) {
   const entry = Number.isInteger(ctx.ir.entry) ? ctx.ir.entry : 0;
   if (header === entry ? externalHeaderPredecessors.length !== 0 : externalHeaderPredecessors.length !== 1) return null;
   if (!phiTransitionFrom(blocks[normalExit], header)) return null;
-
   // Nested ownership is intentionally excluded from this root fix.  A child
   // return is safe only after a separate proof that it does not bypass parent
   // cleanup, so it remains faithful rather than becoming a parent-loop exit.
@@ -4775,7 +4531,6 @@ function provenTerminalLoopExits(loop, normalExit, ctx, state) {
     if (candidate === loop || !candidate?.nodes || candidate.nodes.size <= nodes.size) continue;
     if ([...nodes].every((node) => candidate.nodes.has(node))) return null;
   }
-
   const earlyTargets = new Set();
   for (const node of nodes) {
     for (const target of blocks[node]?.succ || []) {
@@ -4790,14 +4545,12 @@ function provenTerminalLoopExits(loop, normalExit, ctx, state) {
     }
   }
   if (!earlyTargets.size) return null;
-
   const budget = state.terminalProofBudget;
   const proofCost = 12 + nodes.size * 3 + earlyTargets.size * 2;
   if (!budget || budget.remaining < proofCost) return null;
   budget.remaining -= proofCost;
   return Object.freeze({ loop, header, normalExit, targets:Object.freeze([...earlyTargets].sort((a, b) => a - b)) });
 }
-
 function emitRegion(start, stop, out, ctx, state, indent, allowed = null, fromTerm = null) {
   let bi = start, guard = 0, prevTerm = fromTerm;
   while (bi != null && bi !== stop && guard++ < MAX_BLOCKS) {
@@ -4846,7 +4599,6 @@ function emitRegion(start, stop, out, ctx, state, indent, allowed = null, fromTe
     const currentBi = bi;
     const blockStartLen = out.length;
     try {
-
     const loop = ctx.graph.loopByHeader.get(bi);
     const term = blockTerm(block);
     // Reuse the same natural-loop emitter inside a containing loop. Every
@@ -5120,7 +4872,6 @@ function emitRegion(start, stop, out, ctx, state, indent, allowed = null, fromTe
     }
   }
 }
-
 export function hasUnbalancedBracesInLines(nodes) {
   let depth = 0;
   let inBlockComment = false;
@@ -5174,7 +4925,6 @@ export function hasUnbalancedBracesInLines(nodes) {
   }
   return depth !== 0;
 }
-
 function emitTailCallBranch(term, out, ctx, indent) {
   const c = callRecord(term, ctx);
   const callText = renderCall(term, ctx);
@@ -5195,7 +4945,6 @@ function emitTailCallBranch(term, out, ctx, indent) {
   out.push(node);
   ctx.evidence.push(evidenceOf(term, 'tail-call'));
 }
-
 function faithfulCfg(ctx, indent = 1) {
   const out = [];
   const emittedLabels = new Set();
@@ -5268,7 +5017,6 @@ function faithfulCfg(ctx, indent = 1) {
   }
   return out;
 }
-
 function summarize(lines, ctx) {
   const text = lines.map((l) => l.text).join('\n');
   const rmw = text.match(/(self->\w+)\s*=\s*max\(\1\s*-\s*([^,]+),\s*0\)/);
@@ -5280,11 +5028,9 @@ function summarize(lines, ctx) {
   if (ctx.rmw.length) return '同じメモリ位置を読み、計算結果を書き戻す更新処理を行っています。';
   return 'Semantic IR から復元できた処理を、確認できる範囲でC風に表示しています。';
 }
-
 function pseudocode(lines) {
   return lines.map((l) => `${'    '.repeat(Math.max(0, l.indent || 0))}${l.text}`).join('\n');
 }
-
 function runtimeFromOpts(opts) {
   if (opts.appleRuntime?.runtime === 'mixed') return opts.appleRuntime;
   return buildAppleRuntimeIndex({
@@ -5293,7 +5039,6 @@ function runtimeFromOpts(opts) {
     selectorRefs: opts.selectorRefs || [], selectorStubs: opts.selectorStubs || [], fixups: opts.fixups || [],
   });
 }
-
 /** Main IR-first entry point. */
 export function decompileSemantic(model, rawOpts = {}) {
   const opts = applyDecompilerProfile(rawOpts);
@@ -5418,7 +5163,6 @@ export function decompileSemantic(model, rawOpts = {}) {
   ctx.exprCache.clear();
   const baseMaterialNames = new Map(ctx.materialNames);
   ctx.phiLowering.skippedPhiIds = computeForLoopHandledPhis(ctx);
-
   const name = safeIdent(opts.notes?.nameOf?.(opts.addr) || opts.name || model.name || `sub_${hex(opts.addr ?? firstAddr)}`, 'sub');
   const signature = semanticSignature(name, types, opts.notes, opts.addr ?? firstAddr, opts, ir);
   const body = [];
@@ -5448,7 +5192,6 @@ export function decompileSemantic(model, rawOpts = {}) {
       }
     }
   };
-
   let missing = [];
   let hasUndefinedLabel = false;
   let hasUnbalancedBraces = false;
@@ -5583,7 +5326,6 @@ export function decompileSemantic(model, rawOpts = {}) {
     });
     coverage = { mode: 'linear', reachable: reachable.size, emitted: reachable.size, missing: 0, recovered: missing.length, structuredMissing: missing.length };
   }
-
   const lines = [
     line('sig', 0, signature, model.instructions?.[0]?.row ?? null, firstAddr, { source: sourceOf({ address: firstAddr, row: model.instructions?.[0]?.row ?? null, evidence: [{ reason: 'function entry' }] }) }),
     line('ctrl', 0, '{'),
@@ -5591,7 +5333,6 @@ export function decompileSemantic(model, rawOpts = {}) {
   for (const l of semanticLocalDeclarations(types, body, ctx)) lines.push(l);
   for (const l of body) lines.push(l);
   lines.push(line('ctrl', 0, '}'));
-
   const warnings = [...(types.warnings || [])];
   if (state.gotos) warnings.push(`${state.gotos} control-flow edge(s) remain explicit because a safe source structure was not proven.`);
   if (coverage.mode === 'linear') warnings.push('Structured CFG proof was incomplete; faithful address/edge mode was used.');
@@ -5620,7 +5361,6 @@ export function decompileSemantic(model, rawOpts = {}) {
   if (graph.loopAnalysis && graph.loopAnalysis.complete === false) {
     warnings.push(`Natural-loop analysis stopped at the graph resource budget (${graph.loopAnalysis.stopReason}); loop structure is not proven and this result is not loop-structured.`);
   }
-
   const summary = summarize(body, ctx);
   const result = bindConditionalRegionHistory(bindStatementRenderHistory(bindStatementRenderHistory(bindStoreRenderHistory(bindSuppressionHistory({
     lines, signature, types, summary, pseudocode: pseudocode(lines),

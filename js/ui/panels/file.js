@@ -36,7 +36,7 @@ export function showFileInfo(app) {
     ul.append(kvRow(t("file.cpu"), m.cpu));
     ul.append(kvRow(t("file.cpuSub"), m.cpuSub));
     ul.append(kvRow(t("file.magic"), m.magic));
-    ul.append(kvRow(t("file.flags"), "0x" + (m.flags >>> 0).toString(16).toUpperCase()));
+    ul.append(kvRow(t("file.flags"), "0x" + (typeof m.flags === "bigint" ? (m.flags & 0xffffffffn) : ((Number(m.flags) || 0) >>> 0)).toString(16).toUpperCase()));
     if (m.platform) ul.append(kvRow(t("file.platform"), m.platform + (m.minos ? " " + m.minos : ""), m.sdk ? "SDK " + m.sdk : null));
     if (m.uuid) ul.append(kvRow(t("file.uuid"), m.uuid));
     ul.append(kvRow(t("file.loadCommands"), String(m.ncmds) + " (" + sizeText(m.sizeofcmds) + ")"));
@@ -175,7 +175,7 @@ export function showSections(app) {
   hint.append(el("span", "sub", t("sections.hint")));
   ul.append(hint);
 
-  if (info.slices.length > 1) {
+  if (Array.isArray(info.slices) && info.slices.length > 1) {
     ul.append(groupRow(t("sections.arch")));
     info.slices.forEach((s, i) => {
       ul.append(tapRow(s.name, {
@@ -261,7 +261,7 @@ export function showStructure(app) {
     ["filetype", 12, 4, m.filetypeName, t("struct.field.filetype")],
     ["ncmds", 16, 4, String(m.ncmds), t("struct.field.ncmds")],
     ["sizeofcmds", 20, 4, sizeText(m.sizeofcmds), t("struct.field.sizeofcmds")],
-    ["flags", 24, 4, "0x" + (m.flags >>> 0).toString(16).toUpperCase(), t("struct.field.flags")],
+    ["flags", 24, 4, "0x" + (typeof m.flags === "bigint" ? (m.flags & 0xffffffffn) : ((Number(m.flags) || 0) >>> 0)).toString(16).toUpperCase(), t("struct.field.flags")],
   ];
   for (const [name, off, len, value, note] of fields) {
     ul.append(tapRow(name, {

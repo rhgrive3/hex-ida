@@ -163,22 +163,20 @@ export function matchArm64CxxThunk(codeBytes, funcVa = 0n) {
   }
 
   // Pattern 4: Covariant return thunk (BL target ; ADD/SUB X0, X0, #delta ; RET)
-  for (let i = idx; i + 2 < words.length; i++) {
-    if (((words[i] & 0xfc000000) >>> 0) === 0x94000000) { // BL
-      const imm26 = signExtend(words[i] & 0x03ffffff, 26);
-      const targetVa = baseVa + BigInt(i * 4) + BigInt(imm26 * 4);
-      const retDelta = decodeAddSubX0Imm(words[i + 1]);
-      if (retDelta !== null && words[i + 2] === 0xd65f03c0) {
-        return {
-          thunkVa: baseVa,
-          targetVa,
-          fixedDelta: retDelta,
-          vcallOffset: 0,
-          kind: THUNK_KIND_COVARIANT,
-          arch: 'arm64',
-          insnCount: i + 3,
-        };
-      }
+  if (idx + 2 < words.length && ((words[idx] & 0xfc000000) >>> 0) === 0x94000000) {
+    const imm26 = signExtend(words[idx] & 0x03ffffff, 26);
+    const targetVa = baseVa + BigInt(idx * 4) + BigInt(imm26 * 4);
+    const retDelta = decodeAddSubX0Imm(words[idx + 1]);
+    if (retDelta !== null && words[idx + 2] === 0xd65f03c0) {
+      return {
+        thunkVa: baseVa,
+        targetVa,
+        fixedDelta: retDelta,
+        vcallOffset: 0,
+        kind: THUNK_KIND_COVARIANT,
+        arch: 'arm64',
+        insnCount: idx + 3,
+      };
     }
   }
 

@@ -126,6 +126,7 @@ export function pointsToAlias(left, right, options = {}) {
   const status = options.status;
   const widthA = widthBytes(options.widthBitsLeft);
   const widthB = widthBytes(options.widthBitsRight);
+  const exactBitsEqual = options.widthBitsLeft === options.widthBitsRight;
   const nonEscaping = setNonEscaping(options.nonEscapingRoots);
 
   if (!left || !right) return unknownAlias(status, ['unresolved-root']);
@@ -194,7 +195,7 @@ export function pointsToAlias(left, right, options = {}) {
               }
               if (a.offsetRange.exact && b.offsetRange.exact
                   && spanA_min === spanA_max && spanB_min === spanB_max
-                  && spanA_min === spanB_min && widthA === widthB) {
+                  && spanA_min === spanB_min && widthA === widthB && exactBitsEqual) {
                 relations.push('must');
                 reasonCodes.add('identical-root-and-exact-offset');
                 continue;
@@ -251,7 +252,8 @@ export function pointsToAlias(left, right, options = {}) {
         reasonCodes.add('escape-unproven');
         continue;
       }
-      const relation = rangeRelation(a.offsetRange, widthA, b.offsetRange, widthB);
+      let relation = rangeRelation(a.offsetRange, widthA, b.offsetRange, widthB);
+      if (relation === 'must' && !exactBitsEqual) relation = 'may';
       relations.push(relation);
       if (relation === 'no') reasonCodes.add('disjoint-field-interval');
       else if (relation === 'must') reasonCodes.add('identical-root-and-exact-offset');

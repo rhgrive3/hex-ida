@@ -33,6 +33,7 @@ struct alignas(4) HexWebsRdArgs {
   const uint32_t* var_mask;     // +0x34: [V * W]
   uint32_t*       in_bits;      // +0x38: [N * W] (out)
   uint32_t*       out_bits;     // +0x3C: [N * W] (out)
+  uint32_t        def_count;    // +0x40: D = def_var.length
 };
 
 // Returns 0 on convergence, 1 if not converged within max_iters, or < 0 on error.
@@ -138,8 +139,8 @@ uint32_t hex_names_is_safe_ptr_hex(
 static_assert(sizeof(HexPtrSpan) == 20 && alignof(HexPtrSpan) == 4,
               "HexPtrSpan must be 20B POD");
 #if defined(__wasm32__)
-static_assert(sizeof(HexWebsRdArgs) == 64 && alignof(HexWebsRdArgs) == 4,
-              "HexWebsRdArgs must be 64B POD on wasm32");
+static_assert(sizeof(HexWebsRdArgs) == 68 && alignof(HexWebsRdArgs) == 4,
+              "HexWebsRdArgs must be 68B POD on wasm32");
 static_assert(sizeof(HexWebsLivenessArgs) == 80 && alignof(HexWebsLivenessArgs) == 4,
               "HexWebsLivenessArgs must be 80B POD on wasm32");
 #endif

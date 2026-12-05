@@ -144,6 +144,9 @@ export function compileTil1(ir) {
     fnMap.set(f.name, f);
   }
   const uniqueFunctions = Array.from(fnMap.values());
+  if (uniqueFunctions.length > 65535) {
+    throw new Error(`compileTil1: function count (${uniqueFunctions.length}) exceeds 65535`);
+  }
 
   const selMap = new Map();
   for (const s of selectors) {
@@ -151,6 +154,9 @@ export function compileTil1(ir) {
     selMap.set(s.name, s);
   }
   const uniqueSelectors = Array.from(selMap.values());
+  if (uniqueSelectors.length > 65535) {
+    throw new Error(`compileTil1: selector count (${uniqueSelectors.length}) exceeds 65535`);
+  }
 
   const existingLayoutTids = new Set(structLayouts.map((l) => (l?.tid ?? 0) & 0xFFFF));
   const synthesizedLayouts = [];

@@ -632,7 +632,7 @@ static bool preserve_label_before_closing_brace(
     Str raw = wl_str(lines[i]);
     if (str_find_char(raw, ':') < 0) continue;
     Str cur = str_trim(raw);
-    if (!match_label_line_simple(cur)) continue;
+    if (!match_apple_label_line(cur)) continue;
     uint32_t next = i + 1;
     while (next < len) {
       Str nt = str_trim(wl_str(lines[next]));
@@ -657,7 +657,7 @@ static bool preserve_label_before_closing_brace(
     Str raw = wl_str(lines[i]);
     if (str_find_char(raw, ':') < 0) continue;
     Str cur = str_trim(raw);
-    if (!match_label_line_simple(cur)) continue;
+    if (!match_apple_label_line(cur)) continue;
     uint32_t next = i + 1;
     while (next < len) {
       Str nt = str_trim(wl_str(lines[next]));
@@ -761,29 +761,6 @@ static bool has_indirect_call_in_expr(Str t) {
   return false;
 }
 
-static bool is_simple_cast_type_inner(Str inner) {
-  Str s = str_trim(inner);
-  if (s.n == 0 || !is_ident_start(s.p[0])) return false;
-  uint32_t i = 0;
-  bool seen_star = false;
-  while (i < s.n) {
-    while (i < s.n && is_ws(s.p[i])) ++i;
-    if (i >= s.n) break;
-    if (s.p[i] == '*') { seen_star = true; ++i; continue; }
-    if (is_ident_start(s.p[i])) {
-      uint32_t start = i++;
-      while (i < s.n && is_word(s.p[i])) ++i;
-      if (seen_star) {
-        Str w{s.p + start, i - start};
-        if (!str_eq_c(w, "const") && !str_eq_c(w, "volatile")) return false;
-      }
-      continue;
-    }
-    return false;
-  }
-  return true;
-}
-
 static bool is_pure_spill_rhs(Str rhs) {
   Str t = str_trim(rhs);
   if (t.n == 0) return false;
@@ -809,7 +786,7 @@ static bool is_pure_spill_rhs(Str rhs) {
         }
         if (depth != 0) return false;
         uint32_t inner_start = static_cast<uint32_t>(j + 2);
-        if (!is_simple_cast_type_inner({t.p + inner_start, i - inner_start})) return false;
+        if (!is_simple_c_type_cast_inner({t.p + inner_start, i - inner_start})) return false;
       }
     } else if (is_ident_start(t.p[i])) {
       uint32_t j = i + 1;
@@ -882,16 +859,33 @@ static bool run_elide_dead_stack_spills(
   uint32_t max_vars = len * 2u + 16u;
   VarEntry* vars = salloc<VarEntry>(max_vars);
   uint32_t var_count = 0;
+  uint32_t ht_cap = 32u;
+  while (ht_cap < max_vars * 2u && ht_cap < 0x40000000u) ht_cap <<= 1u;
+  uint32_t* ht = salloc<uint32_t>(ht_cap);
 
   // Per-line classification: 0=none, 1=decl, 2=assign
   uint8_t* line_role = salloc<uint8_t>(len);
   uint32_t* line_var_idx = salloc<uint32_t>(len);
-  if (!vars || !line_role || !line_var_idx) return false;
+  if (!vars || !ht || !line_role || !line_var_idx) return false;
+  for (uint32_t i = 0; i < ht_cap; ++i) ht[i] = 0xFFFFFFFFu;
   mem_zero(line_role, len);
 
+  auto hash_var_name = [](Str s) -> uint32_t {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < s.n; ++i) {
+      h ^= static_cast<uint8_t>(s.p[i]);
+      h *= 16777619u;
+    }
+    return h;
+  };
+
   auto find_or_add_var = [&](Str name) -> uint32_t {
-    for (uint32_t i = 0; i < var_count; ++i) {
-      if (str_eq_str(vars[i].name, name)) return i;
+    uint32_t mask = ht_cap - 1u;
+    uint32_t slot = hash_var_name(name) & mask;
+    while (ht[slot] != 0xFFFFFFFFu) {
+      uint32_t idx = ht[slot];
+      if (str_eq_str(vars[idx].name, name)) return idx;
+      slot = (slot + 1u) & mask;
     }
     if (var_count >= max_vars) {
       if (max_vars > 0x7FFFFFFFu) return 0xFFFFFFFFu;
@@ -902,8 +896,28 @@ static bool run_elide_dead_stack_spills(
       vars = grown;
       max_vars = new_cap;
     }
-    vars[var_count] = {name, false, false};
-    return var_count++;
+    if ((var_count + 1u) * 2u >= ht_cap) {
+      if (ht_cap >= 0x40000000u) return 0xFFFFFFFFu;
+      uint32_t new_ht_cap = ht_cap << 1u;
+      uint32_t* new_ht = salloc<uint32_t>(new_ht_cap);
+      if (!new_ht) return 0xFFFFFFFFu;
+      for (uint32_t i = 0; i < new_ht_cap; ++i) new_ht[i] = 0xFFFFFFFFu;
+      uint32_t new_mask = new_ht_cap - 1u;
+      for (uint32_t i = 0; i < var_count; ++i) {
+        uint32_t s = hash_var_name(vars[i].name) & new_mask;
+        while (new_ht[s] != 0xFFFFFFFFu) s = (s + 1u) & new_mask;
+        new_ht[s] = i;
+      }
+      ht = new_ht;
+      ht_cap = new_ht_cap;
+      mask = new_mask;
+      slot = hash_var_name(name) & mask;
+      while (ht[slot] != 0xFFFFFFFFu) slot = (slot + 1u) & mask;
+    }
+    uint32_t idx = var_count++;
+    vars[idx] = {name, false, false};
+    ht[slot] = idx;
+    return idx;
   };
 
   auto mark_reads = [&](Str code) -> bool {
@@ -930,10 +944,23 @@ static bool run_elide_dead_stack_spills(
   };
 
   bool prev_braceless = false;
+  bool in_preproc_cont = false;
   for (uint32_t i = 0; i < len; ++i) {
+    Str raw = wl_str(lines[i]);
+    uint32_t raw_end = raw.n;
+    while (raw_end > 0 && (raw.p[raw_end - 1] == ' ' || raw.p[raw_end - 1] == '\t' || raw.p[raw_end - 1] == '\r')) {
+      --raw_end;
+    }
+    bool line_continues = (raw_end > 0 && raw.p[raw_end - 1] == '\\');
     Str clean = sanitized[i];
     Str trimmed = str_trim(clean);
+    bool is_preproc = in_preproc_cont || (trimmed.n > 0 && trimmed.p[0] == '#');
+    in_preproc_cont = is_preproc && line_continues;
     if (trimmed.n == 0) continue;
+    if (is_preproc) {
+      if (!mark_reads(clean)) return false;
+      continue;
+    }
 
     bool is_after_braceless = prev_braceless;
     if (!(trimmed.n > 0 && trimmed.p[trimmed.n - 1] == ':' && match_apple_label_line(trimmed))) {
@@ -1809,17 +1836,25 @@ static bool run_fold_callee_saved_stack_spills(
                 if (line_reads_reg(sanitized[k], reg)) { all_sound = false; break; }
                 if (is_top && str_contains_word(sanitized[k], "goto")) {
                   Str sk = sanitized[k];
-                  int32_t gp = str_find_c(sk, "goto");
-                  if (gp >= 0) {
-                    uint32_t p = static_cast<uint32_t>(gp) + 4;
+                  uint32_t search_pos = 0;
+                  while (search_pos < sk.n && all_sound) {
+                    int32_t gp = str_find_c(sk, "goto", search_pos);
+                    if (gp < 0) break;
+                    uint32_t ugp = static_cast<uint32_t>(gp);
+                    search_pos = ugp + 4;
+                    if ((ugp > 0 && is_word(sk.p[ugp - 1])) ||
+                        (ugp + 4 < sk.n && is_word(sk.p[ugp + 4]))) {
+                      continue;
+                    }
+                    uint32_t p = ugp + 4;
                     while (p < sk.n && is_ws(sk.p[p])) ++p;
                     uint32_t ls = p;
                     while (p < sk.n && is_word(sk.p[p])) ++p;
                     if (p > ls) {
                       Str target{sk.p + ls, p - ls};
-                      for (uint32_t j = static_cast<uint32_t>(ob) + 1; j < ridx; ++j) {
-                        if (line_func_ob[j] != ob) continue;
-                        Str lt = str_trim(sanitized[j]);
+                      for (uint32_t lj = static_cast<uint32_t>(ob) + 1; lj < ridx; ++lj) {
+                        if (line_func_ob[lj] != ob) continue;
+                        Str lt = str_trim(sanitized[lj]);
                         if (lt.n == target.n + 1 && lt.p[lt.n - 1] == ':' &&
                             str_eq_str({lt.p, lt.n - 1}, target)) {
                           all_sound = false;
@@ -3152,8 +3187,17 @@ static bool run_apple_swift_pass(
   bool annotate_swift = (flags & HEX_CV_FLAG_APPLE_ANNOTATE_SWIFT) != 0;
   bool single_line_mode = line_by_line || (len == 1);
 
+  uint32_t max_line_len = 0;
+  for (uint32_t i = 0; i < len; ++i) {
+    uint32_t ln = wl_str(lines[i]).n;
+    if (ln > max_line_len) max_line_len = ln;
+  }
+  uint32_t tmp_cap = 65536u;
+  if (max_line_len <= 0xFFFFFF00u && max_line_len + 256u > tmp_cap) {
+    tmp_cap = max_line_len + 256u;
+  }
   WorkLine* out_lines = salloc<WorkLine>(len + 2);
-  char* tmp_mem = salloc<char>(65536);
+  char* tmp_mem = salloc<char>(tmp_cap);
   if (!out_lines || !tmp_mem) return false;
   uint32_t olen = 0;
 
@@ -3164,7 +3208,7 @@ static bool run_apple_swift_pass(
   auto next_code_starts_with_close_brace = [&](uint32_t from_idx, bool start_bc) -> bool {
     bool bc = start_bc;
     for (uint32_t j = from_idx; j < len; ++j) {
-      OutBuf tb{tmp_mem, 65536, 0, false};
+      OutBuf tb{tmp_mem, tmp_cap, 0, false};
       Str co;
       bool nbc;
       if (!scan_line_code_state(wl_str(lines[j]), bc, nullptr, &tb, &co, &nbc)) return true;
@@ -3192,7 +3236,7 @@ static bool run_apple_swift_pass(
       continue;
     }
 
-    OutBuf tmp{tmp_mem, 65536, 0, false};
+    OutBuf tmp{tmp_mem, tmp_cap, 0, false};
     bool start_bc = in_block;
     Str code_only;
     bool next_bc = false;

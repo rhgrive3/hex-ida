@@ -512,6 +512,7 @@ HEX_WASM_EXPORT("hex_engine_decompile_arm64_ir_v2_probe")
 uint32_t hex_engine_decompile_arm64_ir_v2_probe(
     const uint32_t* words, uint32_t n, uint32_t base_lo, uint32_t base_hi) {
   if (!g_initialized) return static_cast<uint32_t>(hex::decompiler::ir::IRV2_DECODE);
+  clear_last_output();
   ScopedPageLease scratch_lease{};
   hex::Arena dynamic_scratch_arena;
   hex::Arena* active_emit = select_decomp_emit_arena(n);
@@ -554,6 +555,7 @@ HexStatus hex_engine_rewrite_typed_pointers_c(
     uint32_t readable_mode) {
   ensure_initialized();
   if (!src || !dst || dst_cap == 0u || !out_len) {
+    if (out_len) *out_len = 0u;
     return HEX_ERR_INVALID_ARG;
   }
   const uintptr_t s_lo = reinterpret_cast<uintptr_t>(src);

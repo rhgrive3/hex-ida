@@ -58,6 +58,12 @@ function toBigInt(value) {
   return null;
 }
 
+function exactWidthBits(region) {
+  const bits = region?.widthBits;
+  if (typeof bits !== 'number' || !Number.isSafeInteger(bits) || bits <= 0) return null;
+  return bits;
+}
+
 function widthBytes(region) {
   // Width authority must match the canonical MemoryRegionRef contract: only a
   // primitive positive safe-integer bit width may prove interval separation or
@@ -65,8 +71,8 @@ function widthBytes(region) {
   // === 1), so a structured/malformed width would launder a strong alias
   // relation out of a lookalike region (#5223). Malformed widths fail closed
   // to the weak relation instead.
-  const bits = region?.widthBits;
-  if (typeof bits !== 'number' || !Number.isSafeInteger(bits) || bits <= 0) return null;
+  const bits = exactWidthBits(region);
+  if (bits == null) return null;
   return BigInt(Math.ceil(bits / 8));
 }
 
@@ -127,7 +133,7 @@ function explainRelation(relation, a, b) {
     if (sameMemoryRegionIdentity(a, b)) return ['identical-region-identity'];
     const offsetA = a.kind === 'global-absolute' ? toBigInt(a.address) : toBigInt(a.offset);
     const offsetB = b.kind === 'global-absolute' ? toBigInt(b.address) : toBigInt(b.offset);
-    if (offsetA != null && offsetA === offsetB && widthBytes(a) != null && widthBytes(a) === widthBytes(b)) {
+    if (offsetA != null && offsetA === offsetB && exactWidthBits(a) != null && exactWidthBits(a) === exactWidthBits(b)) {
       return ['identical-root-and-exact-offset'];
     }
     if (EXPLICIT_SPACE_KINDS.has(a.kind) && a.kind === b.kind) {

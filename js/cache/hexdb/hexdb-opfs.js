@@ -137,8 +137,6 @@ function toBase64Url(bytes) {
   return out;
 }
 
-const CANONICAL_BINARY_KEY_RE = /^[a-zA-Z0-9_-]+\|[0-9]+\|[a-zA-Z0-9_-]+$/;
-
 function sanitizeSegment(name) {
   const raw = String(name);
   if (SAFE_OPFS_SEGMENT_RE.test(raw) && !raw.startsWith(ENCODED_SEGMENT_PREFIX)) {
@@ -424,7 +422,7 @@ export class HexDbOpfsBackend {
     return { lsn: header.lsn, map: decodeShardPayload(payload) };
   }
 
-  async _loadShardFile(shardName) {
+  async _loadShardFile(shardName, maxLsn = Infinity) {
     const seg = sanitizeSegment(shardName);
     const candidates = [`${seg}.a.hdb`, `${seg}.b.hdb`, `${seg}.hdb`];
     let best = null;
@@ -437,7 +435,7 @@ export class HexDbOpfsBackend {
       }
       const raw = this._readAllFromHandle(handle);
       const decoded = this._decodeValidShardBuffer(raw);
-      if (decoded && (!best || decoded.lsn >= best.lsn)) {
+      if (decoded && decoded.lsn <= maxLsn && (!best || decoded.lsn >= best.lsn)) {
         best = decoded;
       }
     }
@@ -563,10 +561,11 @@ export class HexDbOpfsBackend {
       this._shards.clear();
       this._dirtyShards.clear();
       this._checkpointGeneration = 0;
+      this._checkpointCount = 0;
       if (latestCkpt) {
         this._checkpointGeneration = latestCkpt.generation;
         for (const shardName of latestCkpt.shardNames) {
-          const map = await this._loadShardFile(shardName);
+          const map = await this._loadShardFile(shardName, checkpointLsn);
           if (map.size > 0) {
             this._shards.set(shardName, map);
           }
@@ -663,10 +662,10 @@ export class HexDbOpfsBackend {
     for (const shardName of this._dirtyShards) {
       await this._flushShardFile(shardName);
     }
-    this._dirtyShards.clear();
 
     // (2) Write & flush alternating A/B checkpoint slot BEFORE compacting WAL
     this._writeCheckpointSlot(durableLsn, prebuiltSlotBytes);
+    this._dirtyShards.clear();
 
     // (3) Compact WAL atomically via single-buffer write-before-truncate
     const compactRes = this._wal.compact({ writeCheckpointMarker: true });

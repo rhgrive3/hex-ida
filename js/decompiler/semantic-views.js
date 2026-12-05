@@ -399,7 +399,13 @@ function projectCommittedPhiSnapshots(ir, writer) {
       || Number(first.args?.[0]?.value?.bits ?? 0) || null;
     const phiBits = Number(phi.dst.bits || 0);
     if (viewBits && phiBits > viewBits) {
-      const uses = Array.isArray(phi.dst.uses) ? phi.dst.uses : [];
+      const uses = (Array.isArray(phi.dst.uses) ? phi.dst.uses : []).filter((use) =>
+        (use?.args || []).some((arg) => arg?.value === phi.dst)
+        || (use?.incoming || []).some((edge) => edge?.value === phi.dst)
+        || use?.conditionValue === phi.dst
+        || use?.returnTargetValue === phi.dst
+        || use?.addr?.base === phi.dst
+        || use?.addr?.index === phi.dst);
       const directUses = uses.filter((u) => (Array.isArray(u?.args) && u.args.some((a) => a?.value === phi.dst)) || (Array.isArray(u?.incoming) && u.incoming.some((e) => e?.value === phi.dst)) || u?.addr?.base === phi.dst || u?.addr?.index === phi.dst);
       const eff = directUses.length > 0 ? directUses : uses;
       if (!eff.length || !eff.every((use) => use?.op === OP.MOV && use.sub === 'trunc' && Number(use.dst?.bits || 0) <= viewBits)) continue;
@@ -486,15 +492,23 @@ function projectCommittedComparisonViews(ir, writer) {
     for (let index = 0; index < (cmp.args?.length ?? 0); index++) {
       const value = cmp.args[index]?.value;
       if (!value) continue;
-      const stores = (block.insts || [])
-        .filter((store) => store.op === OP.STORE && store.loc?.kind !== MK.UNKNOWN
-          && store.row != null && Number(store.row) < Number(cmp.row)
-          && sameExactView(store.args?.[0]?.value, value))
-        .sort((left, right) => Number(right.row) - Number(left.row));
-      const store = stores[0] ?? null;
-      if (!store) continue;
-      const blocked = (block.insts || []).some((candidate) => Number(candidate.row) > Number(store.row) && Number(candidate.row) < Number(cmp.row)
-        && (candidate.op === OP.STORE || candidate.op === OP.CALL || candidate.op === OP.UNKNOWN));
+      const insts = block.insts || [];
+      const cmpPos = insts.indexOf(cmp);
+      const stores = insts
+        .map((inst, pos) => ({ inst, pos }))
+        .filter(({ inst, pos }) => inst.op === OP.STORE && inst.loc?.kind !== MK.UNKNOWN
+          && inst.row != null && (cmpPos >= 0 ? pos < cmpPos : Number(inst.row) < Number(cmp.row))
+          && sameExactView(inst.args?.[0]?.value, value))
+        .sort((left, right) => right.pos - left.pos);
+      const storeEntry = stores[0] ?? null;
+      if (!storeEntry) continue;
+      const store = storeEntry.inst;
+      const storePos = storeEntry.pos;
+      const blocked = insts.some((candidate, pos) => (
+        cmpPos >= 0
+          ? (pos > storePos && pos < cmpPos)
+          : (Number(candidate.row) > Number(store.row) && Number(candidate.row) < Number(cmp.row))
+      ) && (candidate.op === OP.STORE || candidate.op === OP.CALL || candidate.op === OP.UNKNOWN));
       if (blocked) continue;
       performView(ir, writer, cmp, 'project-committed-comparison-view', value, store.args[0].value,
         [value, store.args[0].value], [store], [block], () => {

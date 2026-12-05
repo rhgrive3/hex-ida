@@ -3056,6 +3056,41 @@ HexStatus try_emit_x86_64_general(
       }
     }
 
+    // Coalesce consecutive 1-byte NOP (0x90) padding runs (up to 255 bytes per slot)
+    // so 32 KiB NOP-padded functions stay within kMaxGeneralX86Insns without truncating.
+    if (b0 == 0x90u) {
+      uint32_t run = 1u;
+      while (off + run < byte_len && bytes[off + run] == 0x90u && run < 255u) {
+        ++run;
+      }
+      uint32_t merged = 0u;
+      if (insn_count > 0u) {
+        GeneralInsn& prev = insns[insn_count - 1u];
+        if (!prev.is_raw && !prev.is_xchg && !prev.is_leave &&
+            prev.d.kind == HEX_X86_KIND_NOP && prev.d.opcode != 0xc9u) {
+          const uint32_t room = 255u - static_cast<uint32_t>(prev.d.length);
+          merged = (run < room) ? run : room;
+          prev.d.length = static_cast<uint8_t>(prev.d.length + merged);
+        }
+      }
+      off += merged;
+      valid_insn_count += merged;
+      run -= merged;
+      if (run == 0u) continue;
+      gi.d.pc = cur_pc + merged;
+      gi.d.length = static_cast<uint8_t>(run);
+      gi.d.opcode = 0x90u;
+      gi.d.kind = HEX_X86_KIND_NOP;
+      gi.d.valid = 1u;
+      gi.d.reg = kRegNone;
+      gi.d.rm = kRegNone;
+      gi.d.index_reg = kRegNone;
+      off += run;
+      ++insn_count;
+      valid_insn_count += run;
+      continue;
+    }
+
     // Special 1-byte `leave` (0xC9)
     if (b0 == 0xc9u) {
       gi.d.pc = cur_pc;
@@ -3333,6 +3368,9 @@ HexStatus try_emit_x86_64_general(
           target_idx[i] = tidx;
           if (label_refs[tidx] < 0xffffu) ++label_refs[tidx];
         } else {
+          if (d.target >= base_addr && (d.target - base_addr) < static_cast<uint64_t>(byte_len)) {
+            return HEX_ERR_UNSUPPORTED;
+          }
           // External jump / tail call
           add_unique_u64(callees, &callee_count, kMaxGeneralCallees, d.target);
           if (abi_id == HEX_X86_ABI_MICROSOFT_X64) {

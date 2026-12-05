@@ -28,6 +28,7 @@ function canonicalAddressKey(value) {
 }
 
 function symbolColumns(addresses, names) {
+  assertColumnNotDetached(addresses);
   const addressColumn = Array.isArray(addresses) || (ArrayBuffer.isView(addresses) && typeof addresses.length === 'number') ? addresses : [];
   const nameColumn = Array.isArray(names) ? names : [];
   const count = Math.min(addressColumn.length, nameColumn.length);
@@ -45,7 +46,26 @@ function symbolColumns(addresses, names) {
   return { addresses:safeAddresses, names:safeNames, count:safeAddresses.length };
 }
 
+function isDetachedArrayBuffer(buf) {
+  if (!buf || typeof buf !== 'object') return false;
+  if (buf.detached === true) return true;
+  if (buf instanceof ArrayBuffer && buf.byteLength === 0) {
+    try { buf.slice(0, 0); } catch { return true; }
+  }
+  return false;
+}
+
+function assertColumnNotDetached(column) {
+  if (column instanceof ArrayBuffer && isDetachedArrayBuffer(column)) {
+    throw new TypeError('diff-detached-array-buffer');
+  }
+  if (ArrayBuffer.isView(column) && isDetachedArrayBuffer(column.buffer)) {
+    throw new TypeError('diff-detached-array-buffer');
+  }
+}
+
 function snapshotColumn(column) {
+  assertColumnNotDetached(column);
   if (ArrayBuffer.isView(column) && typeof column.length === 'number') return column.slice();
   if (Array.isArray(column)) return Object.freeze(column.slice());
   return Object.freeze([]);
@@ -87,7 +107,10 @@ export function createCompactFunctionSet(symbols, architecture, limit = 350000) 
 }
 
 export function materializeCompactFunctionSet(input) {
+  assertColumnNotDetached(input);
   if (input?.schema !== COMPACT_DIFF_FUNCTION_SET_SCHEMA) return input || [];
+  assertColumnNotDetached(input.functionAddresses);
+  assertColumnNotDetached(input.symbolAddresses);
   const functions = input.functionAddresses || [];
   const count = boundedFunctionCount(input.count, functions.length);
   const symbolsForIdentity = symbolColumns(input.symbolAddresses, input.symbolNames);

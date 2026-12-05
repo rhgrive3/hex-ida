@@ -43,9 +43,9 @@ function normalizePlatform(raw) {
   if (/(?:^|[^a-z0-9])(?:iphone|ios)(?:[^a-z0-9]|$)|iphoneos|iphonesimulator/.test(s)) {
     return s.includes('sim') ? 'ios-simulator' : 'ios';
   }
-  if (s.includes('tvos')) return s.includes('sim') ? 'tvos-simulator' : 'tvos';
-  if (s.includes('watchos')) return s.includes('sim') ? 'watchos-simulator' : 'watchos';
-  if (s.includes('visionos')) return s.includes('sim') ? 'visionos-simulator' : 'visionos';
+  if (s.includes('tvos') || s.includes('appletv')) return s.includes('sim') ? 'tvos-simulator' : 'tvos';
+  if (s.includes('watchos') || s.includes('watchsim')) return s.includes('sim') ? 'watchos-simulator' : 'watchos';
+  if (s.includes('visionos') || s.includes('xros')) return s.includes('sim') ? 'visionos-simulator' : 'visionos';
   if (s.includes('bridgeos')) return 'bridgeos';
   if (s.includes('driverkit')) return 'driverkit';
   if (s.includes('macos') || s.includes('macosx') || s.includes('darwin')) return 'macos';
@@ -89,7 +89,8 @@ function detectHintsFromCorpus(dylibs, symbols, strings, notes, libc = '') {
   // C/C++ Runtimes (HEX-759: do not add 'glibc' to musl or Bionic binaries)
   const isMusl = libc === 'musl' || joinedLibs.includes('ld-musl') || joinedLibs.includes('musl') || joinedNotes.includes('musl');
   const isBionic = libc === 'bionic' || joinedLibs.includes('liblog.so') || joinedLibs.includes('libandroid.so')
-    || joinedNotes.includes('android') || joinedNotes.includes('/system/bin/linker');
+    || joinedNotes.includes('android') || joinedNotes.includes('/system/bin/linker')
+    || joinedNotes.includes('/apex/com.android.runtime');
   if (isMusl) hints.add('musl');
   if (isBionic) {
     hints.add('android-ndk');
@@ -127,8 +128,7 @@ function detectHintsFromCorpus(dylibs, symbols, strings, notes, libc = '') {
     joinedSyms.includes('FName::') ||
     joinedSyms.includes('UObject::') ||
     joinedStrs.includes('UnrealEngine') ||
-    joinedStrs.includes('UE4') ||
-    joinedStrs.includes('UE5')
+    /\bUE[45]\b/.test(joinedStrs)
   ) {
     hints.add('unreal');
   }
@@ -181,7 +181,7 @@ export function fingerprintBinarySdk(rawInput = {}) {
 
   const arch = String(input.arch || 'arm64').toLowerCase();
   const dylibs = [];
-  const dylibVersions = {};
+  const dylibVersions = Object.create(null);
   const notes = [];
   let platform = normalizePlatform(input.platform || '');
   let sdkVersion = '';
@@ -240,6 +240,14 @@ export function fingerprintBinarySdk(rawInput = {}) {
       if (platform === 'unknown') platform = 'macos';
       if (!minOsVersion && lc.version) minOsVersion = decodePackedMachoVersion(lc.version);
       if (!sdkVersion && lc.sdk) sdkVersion = decodePackedMachoVersion(lc.sdk);
+    } else if (cmd === 'LC_VERSION_MIN_TVOS') {
+      if (platform === 'unknown') platform = 'tvos';
+      if (!minOsVersion && lc.version) minOsVersion = decodePackedMachoVersion(lc.version);
+      if (!sdkVersion && lc.sdk) sdkVersion = decodePackedMachoVersion(lc.sdk);
+    } else if (cmd === 'LC_VERSION_MIN_WATCHOS') {
+      if (platform === 'unknown') platform = 'watchos';
+      if (!minOsVersion && lc.version) minOsVersion = decodePackedMachoVersion(lc.version);
+      if (!sdkVersion && lc.sdk) sdkVersion = decodePackedMachoVersion(lc.sdk);
     } else if (cmd === 'LC_LOAD_DYLIB' || cmd === 'LC_LOAD_WEAK_DYLIB' || cmd === 'LC_REEXPORT_DYLIB') {
       if (typeof lc.name === 'string' && lc.name) {
         dylibs.push(lc.name);
@@ -273,7 +281,7 @@ export function fingerprintBinarySdk(rawInput = {}) {
     if (interp.includes('musl')) {
       libc = 'musl';
       if (platform === 'unknown') platform = 'linux';
-    } else if (interp.includes('/system/bin/linker')) {
+    } else if (interp.includes('/system/bin/linker') || interp.includes('/apex/com.android.runtime/bin/linker')) {
       libc = 'bionic';
       platform = 'android';
     } else if (interp.includes('ld-linux')) {
@@ -321,7 +329,12 @@ export function fingerprintBinarySdk(rawInput = {}) {
 
   // --- PE extraction ---
   if (Array.isArray(input.dlls)) {
-    for (const dll of input.dlls) dylibs.push(String(dll));
+    for (const dll of input.dlls) {
+      const dllName = typeof dll === 'string'
+        ? dll.trim()
+        : (dll && typeof dll === 'object' ? String(dll.name || dll.path || '').trim() : '');
+      if (dllName) dylibs.push(dllName);
+    }
     if (platform === 'unknown') platform = 'windows';
   }
 
@@ -330,7 +343,11 @@ export function fingerprintBinarySdk(rawInput = {}) {
   const dylibBasenames = Array.from(new Set(uniqueDylibs.map(extractDylibBasename))).sort();
 
   if (platform === 'unknown') {
-    if (uniqueDylibs.some((d) => d.includes('UIKit') || d.includes('/System/Library/Frameworks/UIKit') || d.includes('MobileCoreServices') || d.includes('CoreTelephony'))) {
+    if (uniqueDylibs.some((d) => d.includes('TVServices') || d.includes('TVUIKit'))) {
+      platform = 'tvos';
+    } else if (uniqueDylibs.some((d) => d.includes('WatchKit'))) {
+      platform = 'watchos';
+    } else if (uniqueDylibs.some((d) => d.includes('UIKit') || d.includes('/System/Library/Frameworks/UIKit') || d.includes('MobileCoreServices') || d.includes('CoreTelephony'))) {
       platform = 'ios';
     } else if (uniqueDylibs.some((d) => d.includes('AppKit') || d.includes('/System/Library/Frameworks/Cocoa'))) {
       platform = 'macos';
@@ -338,14 +355,31 @@ export function fingerprintBinarySdk(rawInput = {}) {
       platform = 'android';
     } else if (format === 'elf') {
       platform = 'linux';
+    } else if (format === 'pe') {
+      platform = 'windows';
     }
   }
 
   if (!libc) {
-    if (platform === 'ios' || platform === 'macos' || platform === 'ios-simulator') libc = 'libSystem';
-    else if (platform === 'android') libc = 'bionic';
-    else if (uniqueDylibs.some((d) => d.includes('musl'))) libc = 'musl';
-    else if (uniqueDylibs.some((d) => d.includes('libc.so.6'))) libc = 'glibc';
+    if (
+      platform === 'ios' || platform === 'macos' || platform === 'ios-simulator' ||
+      platform === 'tvos' || platform === 'tvos-simulator' ||
+      platform === 'watchos' || platform === 'watchos-simulator' ||
+      platform === 'visionos' || platform === 'visionos-simulator' ||
+      platform === 'mac-catalyst'
+    ) {
+      libc = 'libSystem';
+    } else if (platform === 'android') {
+      libc = 'bionic';
+    } else if (uniqueDylibs.some((d) => d.includes('musl'))) {
+      libc = 'musl';
+    } else if (uniqueDylibs.some((d) => d.includes('libc.so.6'))) {
+      libc = 'glibc';
+    } else if (platform === 'windows' || format === 'pe') {
+      const lowerDylibs = uniqueDylibs.map((d) => d.toLowerCase());
+      if (lowerDylibs.some((d) => d.includes('ucrtbase') || d.includes('api-ms-win-crt-'))) libc = 'ucrt';
+      else if (lowerDylibs.some((d) => d.includes('msvcrt') || d.includes('vcruntime'))) libc = 'msvcrt';
+    }
   }
 
   if (!sdkVersion && androidApiLevel) {

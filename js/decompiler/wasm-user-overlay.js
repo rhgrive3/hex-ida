@@ -717,15 +717,25 @@ function rewriteSignatureLine(line, { funcNameOverride, retTypeOverride, paramTy
 }
 
 function rewriteLocalDeclarationLine(line, typeResolver, varTypeMap, initialInBlockComment = false) {
+  if (initialInBlockComment) return line;
   const { codeOnly, lineCommentStart } = scanLineCodeState(line, initialInBlockComment);
   const trimmedCode = codeOnly.trim();
   if (!trimmedCode || !trimmedCode.endsWith(';')) return line;
+  const preLineCmt = lineCommentStart >= 0 ? line.slice(0, lineCommentStart) : line;
+  if (preLineCmt.includes('/*') || preLineCmt.includes('*/')) return line;
   if (/^(?:return|goto|if|while|for|switch|else|case|default|break|continue|typedef)\b/.test(trimmedCode)) {
     return line;
   }
 
-  const commentSuffix = lineCommentStart >= 0 ? line.slice(lineCommentStart) : '';
-  const codePart = lineCommentStart >= 0 ? line.slice(0, lineCommentStart) : line;
+  let commentSuffix = lineCommentStart >= 0 ? line.slice(lineCommentStart) : '';
+  let codePart = lineCommentStart >= 0 ? line.slice(0, lineCommentStart) : line;
+  if (lineCommentStart < 0 && !codePart.trimEnd().endsWith(';')) {
+    const semiIdx = codeOnly.lastIndexOf(';');
+    if (semiIdx >= 0) {
+      commentSuffix = line.slice(semiIdx + 1).trimStart();
+      codePart = line.slice(0, semiIdx + 1);
+    }
+  }
   const leadWs = /^(\s*)/.exec(codePart)?.[1] ?? '';
   const body = codePart.trim();
 
@@ -959,10 +969,15 @@ function collectOriginalNonBytePtrVars(rawLines, sigIdx, varRenameMap) {
       }
     }
   }
+  const DECL_START_KWS = new Set(['const', 'volatile', 'static', 'register', 'restrict', 'unsigned', 'signed', 'struct', 'union', 'enum', 'class', 'int', 'long', 'short', 'char', 'float', 'double', 'void', 'bool', '_Bool']);
   const localPtrDeclRe = /^\s*([A-Za-z_][A-Za-z0-9_\s*]*?\*)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:=|;|,)/;
   for (let i = Math.max(0, sigIdx + 1); i < rawLines.length; i += 1) {
     const m = localPtrDeclRe.exec(rawLines[i]);
-    if (m) record(m[1], m[2]);
+    if (m) {
+      const firstWord = m[1].trim().split(/[\s*]+/)[0];
+      if (C_KEYWORDS.has(firstWord) && !DECL_START_KWS.has(firstWord)) continue;
+      record(m[1], m[2]);
+    }
   }
   return out;
 }
@@ -1048,12 +1063,70 @@ function findMatchingBracket(str, openIdx) {
   return -1;
 }
 
-function isSubscriptPrefix(str, bracketIdx) {
+const CAST_TYPE_INNER_RE = /^(?:(?:const|volatile|restrict|struct|union|enum|unsigned|signed|long|short|__strong|__weak|__autoreleasing|__unsafe_unretained)\s+)*[A-Za-z_$][A-Za-z0-9_$:]*(?:\s+(?:const|volatile|restrict|unsigned|signed|long|short|int|char|double))*(?:\s*\*+\s*(?:const|volatile|restrict)?)*$/;
+
+const KNOWN_CAST_TYPE_NAMES = new Set([
+  'void', 'bool', '_Bool', 'BOOL', 'Boolean',
+  'char', 'short', 'int', 'long', 'float', 'double', 'signed', 'unsigned',
+  'id', 'SEL', 'Class', 'IMP', 'instancetype', 'Protocol',
+  'int8_t', 'uint8_t', 'int16_t', 'uint16_t', 'int32_t', 'uint32_t',
+  'int64_t', 'uint64_t', '__int64', '__int128',
+  'size_t', 'ssize_t', 'ptrdiff_t', 'intptr_t', 'uintptr_t', 'off_t', 'time_t',
+  '_BYTE', '_WORD', '_DWORD', '_QWORD', '_OWORD',
+  'NSInteger', 'NSUInteger', 'CGFloat', 'CFIndex', 'CFTypeRef', 'OSStatus', 'va_list',
+]);
+
+function isCastTypeInner(inner) {
+  if (!CAST_TYPE_INNER_RE.test(inner)) return false;
+  if (/^[A-Za-z_$][A-Za-z0-9_$:]*$/.test(inner)) {
+    return KNOWN_CAST_TYPE_NAMES.has(inner) || /(?:_t|Ref)$/.test(inner) || inner.includes('::');
+  }
+  return true;
+}
+
+function isSubscriptPrefix(str, bracketIdx, mask = null) {
   let j = bracketIdx - 1;
   while (j >= 0 && (str[j] === ' ' || str[j] === '\t')) j -= 1;
   if (j < 0) return false;
   const prev = str[j];
-  if (prev === ')' || prev === ']') return true;
+  if (prev === ']') return true;
+  if (prev === ')') {
+    // Distinguish C type casts like `(NSString *)[a1 description]` or control heads
+    // like `if (cond) [a1 foo]` from array subscripts like `foo()[0]` or `(p + 1)[0]`.
+    const codeMask = mask || scanLineCodeState(str, false).mask;
+    let depth = 0;
+    let openIdx = -1;
+    for (let k = j; k >= 0; k -= 1) {
+      if (codeMask[k] !== 1) continue;
+      if (str[k] === ')') depth += 1;
+      else if (str[k] === '(') {
+        depth -= 1;
+        if (depth === 0) { openIdx = k; break; }
+      }
+    }
+    if (openIdx >= 0) {
+      let before = openIdx - 1;
+      while (before >= 0 && (str[before] === ' ' || str[before] === '\t')) before -= 1;
+      if (before >= 0 && IDENT_CHAR_RE.test(str[before])) {
+        let ws = before;
+        while (ws >= 0 && IDENT_CHAR_RE.test(str[ws])) ws -= 1;
+        const word = str.slice(ws + 1, before + 1);
+        if (word === 'if' || word === 'while' || word === 'for' || word === 'switch') {
+          return false;
+        }
+        if (word === 'return' || word === 'else' || word === 'case') {
+          const inner = str.slice(openIdx + 1, j).trim();
+          return !isCastTypeInner(inner);
+        }
+        return true;
+      }
+      if (before < 0 || (str[before] !== ')' && str[before] !== ']')) {
+        const inner = str.slice(openIdx + 1, j).trim();
+        if (isCastTypeInner(inner)) return false;
+      }
+    }
+    return true;
+  }
   if (IDENT_CHAR_RE.test(prev)) {
     let k = j;
     while (k >= 0 && IDENT_CHAR_RE.test(str[k])) k -= 1;
@@ -1097,7 +1170,9 @@ function splitObjcReceiverAndMessage(inner) {
       if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
         const receiver = s.slice(0, i).trim();
         const rest = s.slice(endCmt + 2).trim();
-        if (receiver && rest) return { receiver, rest };
+        if (receiver && rest && receiver !== '=' && receiver !== '&' && !receiver.endsWith(',')) {
+          return { receiver, rest };
+        }
       }
       i = endCmt + 2;
       continue;
@@ -1108,22 +1183,26 @@ function splitObjcReceiverAndMessage(inner) {
     else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
     else if (ch === '{') depthBrace += 1;
     else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
-    else if ((ch === ' ' || ch === '\t') && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
-      const receiver = s.slice(0, i).trim();
-      let j = i;
-      while (j < len) {
-        if (s[j] === ' ' || s[j] === '\t') { j += 1; continue; }
-        if (s[j] === '/' && s[j + 1] === '*') {
-          const endCmt = s.indexOf('*/', j + 2);
-          if (endCmt < 0) return null;
-          j = endCmt + 2;
-          continue;
+    else if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+      // C++ lambda capture lists use top-level commas (`[x, y]`, `[=, &x]`)
+      if (ch === ',') return null;
+      if (ch === ' ' || ch === '\t') {
+        const receiver = s.slice(0, i).trim();
+        let j = i;
+        while (j < len) {
+          if (s[j] === ' ' || s[j] === '\t') { j += 1; continue; }
+          if (s[j] === '/' && s[j + 1] === '*') {
+            const endCmt = s.indexOf('*/', j + 2);
+            if (endCmt < 0) return null;
+            j = endCmt + 2;
+            continue;
+          }
+          break;
         }
-        break;
+        const rest = s.slice(j).trim();
+        if (!receiver || !rest || receiver === '=' || receiver === '&' || receiver.endsWith(',')) return null;
+        return { receiver, rest };
       }
-      const rest = s.slice(j).trim();
-      if (!receiver || !rest) return null;
-      return { receiver, rest };
     }
     i += 1;
   }
@@ -1228,9 +1307,11 @@ function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false) {
 
   for (let i = 0; i < line.length; i += 1) {
     if (line[i] !== '[' || mask[i] !== 1) continue;
-    if (isSubscriptPrefix(line, i)) continue;
+    if (isSubscriptPrefix(line, i, mask)) continue;
     const closeIdx = findMatchingBracket(line, i);
     if (closeIdx === -1) continue;
+    const afterBracket = line.slice(closeIdx + 1).trimStart();
+    if (afterBracket.startsWith('{') || (afterBracket.startsWith('(') && /^\([^)]*\)\s*(?:->|\{|mutable\b|noexcept\b|constexpr\b)/.test(afterBracket))) continue;
     const inner = line.slice(i + 1, closeIdx);
     const split = splitObjcReceiverAndMessage(inner);
     if (!split) continue;
@@ -1309,7 +1390,10 @@ function extractLineAddresses(lineIdx, metaLines, sourceMap, sigIdx) {
   }
 
   if (Array.isArray(sourceMap)) {
-    const bodyLineNo = sigIdx > 0 ? (lineIdx - sigIdx + 1) : (lineIdx + 1);
+    const sigEntry = sigIdx > 0 ? sourceMap.find((e) => e && e.kind === 'sig' && typeof e.outputStartLine === 'number') : null;
+    const bodyLineNo = sigEntry != null
+      ? (lineIdx - sigIdx + sigEntry.outputStartLine)
+      : (lineIdx + 1);
     for (const entry of sourceMap) {
       if (!entry || typeof entry !== 'object') continue;
       const start = entry.outputStartLine;

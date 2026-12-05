@@ -210,11 +210,15 @@ export function classifyEdge(edge, context) {
       return { construct: 'loop-guard-exit', reason: `the loop guard at block ${from} leaves the loop at header ${exitedLoop.header}` };
     }
     // The guard's own exit is the loop's normal way out; `break` is what every
-    // other exit means, and it only says where to go if they all agree.
+    // other exit means, and it only says where to go if all exits agree on the
+    // loop's single exit target (including the guard exit when present).
+    const guardExitTargets = new Set(exitedLoop.exitEdges
+      .filter((exit) => exit.from === exitedLoop.guardBlock)
+      .map((exit) => exit.to));
     const breakTargets = new Set(exitedLoop.exitEdges
       .filter((exit) => exit.from !== exitedLoop.guardBlock)
       .map((exit) => exit.to));
-    if (breakTargets.size === 1) {
+    if (breakTargets.size === 1 && (guardExitTargets.size === 0 || (guardExitTargets.size === 1 && guardExitTargets.has(to)))) {
       return { construct: 'loop-break', reason: `block ${from} breaks out of the loop at header ${exitedLoop.header} to its single break target` };
     }
     return {
@@ -451,8 +455,8 @@ export function runStructuringPass(context = {}, budget = {}, area = null) {
     const leftSet = postDominatorSets?.[left] ?? ipdomChainSet(left);
     const rightSet = postDominatorSets?.[right] ?? ipdomChainSet(right);
     if (leftSet == null || rightSet == null) return undefined; // Not known.
-    const candidates = [...leftSet].filter((block) => block !== left && block !== right
-      && (typeof rightSet.has === 'function' ? rightSet.has(block) : [...rightSet].includes(block)));
+    const candidates = [...leftSet].filter((block) =>
+      (typeof rightSet.has === 'function' ? rightSet.has(block) : [...rightSet].includes(block)));
     if (candidates.length === 0) return null;
     return candidates.sort((a, b) => a - b)[0];
   };

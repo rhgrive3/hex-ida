@@ -69,7 +69,9 @@ export function mergeGlobals(named, stats, limit = 400) {
   // selected with a bounded heap.
   for (const row of (named || [])) {
     if (namedRows.length >= cap) break;
-    const addr = BigInt(row.addr);
+    if (!row || row.addr == null || typeof row.addr === 'boolean' || (typeof row.addr === 'string' && !row.addr.trim())) continue;
+    let addr;
+    try { addr = typeof row.addr === 'bigint' ? row.addr : BigInt(row.addr); } catch { continue; }
     const key = addr.toString();
     if (seen.has(key)) continue;
     seen.add(key);
