@@ -168,7 +168,7 @@ export function same(a, b) {
         stack.push([x.a, y.a]);
         break;
       case 'bin':
-        if (x.op !== y.op) return false;
+        if (x.op !== y.op || (x.bits || 64) !== (y.bits || 64)) return false;
         stack.push([x.b, y.b], [x.a, y.a]);
         break;
       case 'call': if (x.row !== y.row) return false; break;
@@ -237,29 +237,30 @@ export function bin(op, a, b, bits) {
   }
 
   /* ── (x * c1) * c2 → x * (c1*c2) ── */
-  if (op === 'mul' && cb != null && a.k === 'bin' && a.op === 'mul') {
+  if (op === 'mul' && cb != null && a.k === 'bin' && a.op === 'mul' && (a.bits || 64) === w) {
     const inner = constOf(a.b);
     if (inner != null) return bin('mul', a.a, constNode(wrap(inner * cb, w)), bits);
   }
   /* ── (x + c1) + c2 → x + (c1+c2) ── */
   if ((op === 'add' || op === 'sub') && cb != null && a.k === 'bin' &&
-      (a.op === 'add' || a.op === 'sub')) {
+      (a.op === 'add' || a.op === 'sub') && (a.bits || 64) === w) {
     const inner = constOf(a.b);
     if (inner != null) {
       const lhs = a.op === 'add' ? inner : -inner;
       const rhs = op === 'add' ? cb : -cb;
       const sum = wrap(lhs + rhs, w);
       if (sum === 0n) return a.a;
-      return sum > 0n ? node('bin', { op: 'add', a: a.a, b: constNode(sum) })
-        : node('bin', { op: 'sub', a: a.a, b: constNode(-sum) });
+      return node('bin', { op: sum > 0n ? 'add' : 'sub', a:a.a,
+        b:constNode(sum > 0n ? sum : -sum), ...(w === 32 ? { bits:32 } : {}) });
     }
   }
   /* ── x - (x / d) * d → x % d ── */
   if (op === 'sub' && b && b.k === 'bin' && b.op === 'mul') {
     const q = b.a, d = constOf(b.b);
     if (d != null && q && q.k === 'bin' && (q.op === 'sdiv' || q.op === 'udiv') &&
-        constOf(q.b) === d && same(q.a, a)) {
-      return node('bin', { op: q.op === 'sdiv' ? 'smod' : 'umod', a, b: constNode(d) });
+        constOf(q.b) === d && same(q.a, a) && (q.bits || 64) === w && (b.bits || 64) === w) {
+      return node('bin', { op: q.op === 'sdiv' ? 'smod' : 'umod', a, b:constNode(d),
+        ...(w === 32 ? { bits:32 } : {}) });
     }
   }
   /* Nested fixed-width division is deliberately not reassociated: the first
@@ -1519,11 +1520,7 @@ export function foldMagic(n, depth, memo = new Map()) {
       if (fixed) { memo.set(n, fixed); return fixed; }
     }
     const a = foldMagic(n.a, d, memo), b = foldMagic(n.b, d, memo);
-    if (n.op === 'add') {
-      const kept = dropSignFix(a, b) || dropSignFix(b, a);
-      if (kept) { memo.set(n, kept); return kept; }
-    }
-    const cur = (a === n.a && b === n.b) ? n : node('bin', { op: n.op, a, b });
+    const cur = (a === n.a && b === n.b) ? n : { ...n, a, b };
     const solo = soloMagic(cur);
     res = solo || cur;
   } else if (n.k === 'un') {
@@ -1543,14 +1540,14 @@ export function foldMagic(n, depth, memo = new Map()) {
 /** 右へずらす連なりを 1 つにまとめる。`(X >> 32) >> 5` は `X >> 37`。 */
 function unwrapShift(n) {
   if (!n || n.k !== 'bin' || (n.op !== 'shr' && n.op !== 'sar')) return null;
-  const expectedOp = n.op;
+  const expectedOp = n.op, bits = n.bits || 64;
   let inner = n, shift = 0n;
-  while (inner && inner.k === 'bin' && inner.op === expectedOp) {
+  while (inner && inner.k === 'bin' && inner.op === expectedOp && (inner.bits || 64) === bits) {
     const k = constOf(inner.b);
-    if (k == null || k <= 0n) break;
+    if (k == null || k <= 0n || k >= BigInt(bits)) break;
     shift += k;
     inner = inner.a;
-    if (shift > 96n) return null;
+    if (shift >= BigInt(bits)) return null;
   }
   return shift > 0n ? { inner, shift } : null;
 }
@@ -1558,10 +1555,16 @@ function unwrapShift(n) {
 /** 符号直しの付かない、素の「掛けてずらす」割り算。 */
 function soloMagic(n) {
   if (!n || n.k !== 'bin') return null;
-  if (n.op !== 'shr' && n.op !== 'sar') return null;
+  // A signed arithmetic shift is a floor quotient, not a truncating C division.
+  // Preserve it until signFix sees the actual matching correction instruction.
+  if (n.op !== 'shr') return null;
   const u = unwrapShift(n);
   if (!u) return null;
-  return asMagicDivision(u.inner, u.shift, n.op === 'shr' ? 'udiv' : 'sdiv');
+  const signedProduct = magicProduct(u.inner);
+  if (signedProduct?.n?.op === 'sxt64') return null;
+  if (u.inner.op === 'smulh' || (u.inner.op === 'add' &&
+      (u.inner.a?.op === 'smulh' || u.inner.b?.op === 'smulh'))) return null;
+  return asMagicDivision(u.inner, u.shift, 'udiv');
 }
 
 function stripPatternUxt32(n) {
@@ -1578,13 +1581,13 @@ function signFix(shifted, signBit) {
   if (shifted.k !== 'bin' || (shifted.op !== 'sar' && shifted.op !== 'mul')) return null;
   if (signBit.k !== 'bin' || signBit.op !== 'shr') return null;
   const w = constOf(signBit.b);
-  if (w !== 63n && w !== 31n) return null;
+  if (w !== BigInt((signBit.bits || 64) - 1)) return null;
 
   // 右へずらしている側の中身と、ずらし幅
   let inner = shifted, shift = 0n;
   if (shifted.op === 'sar') {
     const s = constOf(shifted.b);
-    if (s == null) return null;
+    if (s == null || s <= 0n || s >= BigInt(shifted.bits || 64)) return null;
     inner = stripPatternUxt32(shifted.a); shift = s;
   } else {
     // shl → mul に直したあとに sar が消えている形は扱わない
@@ -1601,63 +1604,36 @@ function signFix(shifted, signBit) {
    * いちばん普通の「100 で割る」が 1 つも戻せない。
    */
   const chain = unwrapShift(inner);
-  if (chain) { inner = chain.inner; shift += chain.shift; }
-  if (!same(dropSignExt(inner), dropSignExt(signBit.a))) return null;
+  if (chain) {
+    // Only LSR64 #32 followed by ASR32 reinterprets the extracted high word
+    // with its original sign. LSR64 followed by ASR64 has lost that sign.
+    if (inner.op !== shifted.op || (inner.bits || 64) !== (shifted.bits || 64)) {
+      if (inner.op !== 'shr' || (inner.bits || 64) !== 64 || shifted.bits !== 32 ||
+          constOf(inner.b) !== 32n || chain.shift !== 32n) return null;
+    } else if (shifted.bits === 32) return null;
+    inner = chain.inner; shift += chain.shift;
+  } else if (shifted.bits === 32) return null;
+  const sameShiftSign = shifted.op === 'sar' &&
+    (shifted.bits || 64) === (signBit.bits || 64) &&
+    same(shifted, signBit.a);
+  if (!same(inner, signBit.a) && !sameShiftSign) return null;
 
+  const product = w === 63n && shift >= 32n && shift <= 63n ? magicProduct(inner) : null;
+  if (product && product.m >= -0x80000000n && product.m < 0n
+      && product.n?.op === 'sxt64' && product.n.a?.op === 'sxt32') {
+    const magnitude = -product.m;
+    const divisor = divisorFromMagic(magnitude, shift - 32n, 32);
+    const scale = 1n << shift;
+    // The approximation must not cross the next integer anywhere in the signed input range.
+    if (divisor && magnitude * divisor > scale &&
+        (magnitude * divisor - scale) * (1n << 31n) < scale) {
+      return un('neg', bin('sdiv', product.n, constNode(divisor), 64));
+    }
+  }
   const div = asMagicDivision(inner, shift);
   if (div) return div;
   /* Post-shift sign-bit addition `(x >> shift) + (x >>> 63)` is not equivalent
    * to signed division `x / (1 << shift)` for negative multiples of `2^shift`. */
-  return null;
-}
-
-/**
- * 割り算に戻したあとに残った符号直しの項を落とす。
- *
- * @param kept     残す側（すでに割り算になっている式）
- * @param signTerm `X >> 63` の形をしているはずの項
- * @returns kept（落としてよいとき） | null
- */
-function dropSignFix(kept, signTerm) {
-  if (!kept || !signTerm) return null;
-  if (signTerm.k !== 'bin' || signTerm.op !== 'shr') return null;
-  const w = constOf(signTerm.b);
-  if (w !== 63n && w !== 31n) return null;
-  /* 符号を見ている相手は、魔法数を掛けた積でなければならない。 */
-  const src = magicSource(signTerm.a);
-  if (!src) return null;
-  /* その同じ値を割っている割り算が、残す側に本当にあることを確かめる。 */
-  let hit = false;
-  const want = dropSignExt(src.n);
-  walk(kept, (x) => {
-    if (x.k === 'bin' && (x.op === 'sdiv' || x.op === 'udiv') &&
-        same(dropSignExt(x.a), want)) hit = true;
-  });
-  return hit ? kept : null;
-}
-
-/**
- * 「魔法数を掛けた積」の 3 つの形を、どれでも受ける。
- *
- *   smulh(n, M)              64 ビットの上位だけを取る形
- *   n * M                    smull で 64 ビットの積を作る形
- *   smulh(n, M) + n          M が 2^63 以上のときの補正つき
- *
- * 3 つめを取りこぼしていたころ、÷100 の段が 8 か所そろって
- * `result = x8_3 / 100 + (x8_4 >> 63);` のまま出ていた。
- */
-function magicSource(n) {
-  if (!n) return null;
-  const hi = magicHigh(n);
-  if (hi) return hi;
-  const prod = magicProduct(n);
-  if (prod) return prod;
-  if (n.k === 'bin' && n.op === 'add') {
-    const a = magicHigh(n.a);
-    if (a && same(dropSignExt(a.n), dropSignExt(n.b))) return a;
-    const b = magicHigh(n.b);
-    if (b && same(dropSignExt(b.n), dropSignExt(n.a))) return b;
-  }
   return null;
 }
 
@@ -1831,9 +1807,25 @@ function emit(n, prec, o, depth) {
         return n.op + '(' + emit(n.a, 0, o, depth + 1) + ', ' + emit(n.b, 0, o, depth + 1) + ')';
       }
       const p = PREC[n.op] || 9;
-      const la = emit(n.a, p, o, depth + 1);
+      const bits = n.bits === 32 ? 32 : 64;
+      const signedOp = n.op === 'sdiv' || n.op === 'smod' || n.op === 'srem';
+      const unsignedOp = n.op === 'udiv' || n.op === 'umod' || n.op === 'urem';
+      // LSL (including its small-shift-to-MUL rewrite) and integer
+      // multiplication are modulo 2^width, never signed C overflow.
+      // Also keep a signed arithmetic result from leaking its C type into
+      // a subsequent integer add/subtract. Leave unrelated address display
+      // alone; an address expression is not necessarily an integer value.
+      const modular = n.op === 'mul' || ((n.op === 'add' || n.op === 'sub') &&
+        (hasSignedArithmeticResult(n.a) || hasSignedArithmeticResult(n.b)));
+      const la = n.op === 'shr' || n.op === 'shl' || modular
+        ? emitIntegerOperand(n.a, bits, false, o, depth + 1)
+        : signedOp || n.op === 'sar' ? emitIntegerOperand(n.a, bits, true, o, depth + 1)
+        : unsignedOp ? emitIntegerOperand(n.a, bits, false, o, depth + 1)
+        : emit(n.a, p, o, depth + 1);
       if (o._budget) o._budget.chars += la?.length ?? 0;
-      const rb = emit(n.b, p + 1, o, depth + 1);
+      const rb = signedOp || unsignedOp || modular
+        ? emitIntegerOperand(n.b, bits, signedOp, o, depth + 1)
+        : emit(n.b, p + 1, o, depth + 1);
       if (o._budget) o._budget.chars += rb?.length ?? 0;
       const t = la + ' ' + (SYM[n.op] || n.op) + ' ' + rb;
       return p < prec ? '(' + t + ')' : t;
@@ -1842,10 +1834,31 @@ function emit(n, prec, o, depth) {
   }
 }
 
+// Detect the signed expression boundary without walking whole address DAGs.
+function hasSignedArithmeticResult(n) {
+  return n?.k === 'bin' && ['sar', 'sdiv', 'srem', 'smod'].includes(n.op);
+}
+
+// C's usual arithmetic conversions must not choose the signedness of an
+// architectural operation. Cast the complete operand, not its first token.
+function emitIntegerOperand(n, bits, signed, o, depth) {
+  const v = constOf(n);
+  // Small literals have an int type and cannot turn a signed operation unsigned.
+  // The nonliteral operand supplies the width; keep common divisors readable.
+  if (signed && v != null && v >= -2147483647n && v <= 2147483647n) {
+    return emit(n, 11, o, depth);
+  }
+  const ty = (signed ? 'int' : 'uint') + bits + '_t';
+  return '(' + ty + ')(' + emit(n, 0, o, depth) + ')';
+}
+
 function emitUn(n, prec, o, depth) {
   const inner = emit(n.a, 11, o, depth + 1);
   switch (n.op) {
-    case 'neg': return inner.startsWith('-') ? '-(' + inner + ')' : '-' + inner;
+    case 'neg':
+      // Negating a signed minimum is undefined in C; the machine wraps.
+      if (hasSignedArithmeticResult(n.a)) return '-(uint64_t)(' + inner + ')';
+      return inner.startsWith('-') ? '-(' + inner + ')' : '-' + inner;
     case 'fneg': return inner.startsWith('-') ? '-(' + inner + ')' : '-' + inner;
     case 'fabs': return 'fabs(' + emit(n.a, 0, o, depth + 1) + ')';
     case 'not': return '~' + inner;
@@ -1866,15 +1879,17 @@ function emitUn(n, prec, o, depth) {
 }
 
 function emitMem(n, o, depth) {
+  const loaded = text => n.extension === 'sign' && (n.resultBits === 32 || n.resultBits === 64)
+    ? `(uint${n.resultBits}_t)(int${n.resultBits}_t)(int${n.size * 8}_t)(${text})` : text;
   if (o.memName) {
     const custom = o.memName(n);
-    if (custom) return custom;
+    if (custom) return loaded(custom);
   }
   const type = typeName(n.size, n.signed);
   if (n.addr != null) {
     const sym = o.symbolFor ? o.symbolFor(n.addr) : null;
-    if (sym) return sym;
-    return '*(' + type + ' *)0x' + n.addr.toString(16).toUpperCase();
+    if (sym) return loaded(sym);
+    return loaded('*(' + type + ' *)0x' + n.addr.toString(16).toUpperCase());
   }
   /*
    * 住所は式として組み立ててから文字にする。そうしないと
@@ -1883,7 +1898,7 @@ function emitMem(n, o, depth) {
   let addr = n.base || regNode(n.baseReg || 'unknown_base', n.row);
   if (n.index) addr = bin('add', addr, n.index, 64);
   if (n.disp != null && n.disp !== 0n) addr = bin('add', addr, constNode(n.disp), 64);
-  return '*(' + type + ' *)(' + emit(addr, 0, o, depth + 1) + ')';
+  return loaded('*(' + type + ' *)(' + emit(addr, 0, o, depth + 1) + ')');
 }
 
 function emitCall(n, o, depth) {
@@ -1942,7 +1957,6 @@ function condSymbol(cc, cmp, o, depth) {
   if (cmp && cmp.a) {
     const isFp = cmp.op === 'fcmp' || cmp.op === 'fcmpe';
     const bits = Number(cmp.bits) === 32 ? 32 : 64;
-    const is32 = bits === 32 && !isFp;
     if (cc === 'mi' || cc === 'pl') {
       if (isFp) {
         const lhs = emit(cmp.a, 7, o, depth + 1);
@@ -1974,9 +1988,9 @@ function condSymbol(cc, cmp, o, depth) {
       const rhs = unsignedCast + (cmp.b ? emit(cmp.b, 11, o, depth + 1) : '0');
       return lhs + ' ' + unsignedOps[cc] + ' ' + rhs;
     }
-    if (is32 && (cc === 'lt' || cc === 'le' || cc === 'gt' || cc === 'ge')) {
-      const aStr = constOf(cmp.a) != null ? emit(cmp.a, 7, o, depth + 1) : '(int32)(' + emit(cmp.a, 0, o, depth + 1) + ')';
-      const bStr = !cmp.b ? '0' : (constOf(cmp.b) != null ? emit(cmp.b, 8, o, depth + 1) : '(int32)(' + emit(cmp.b, 0, o, depth + 1) + ')');
+    if (!isFp && (cc === 'lt' || cc === 'le' || cc === 'gt' || cc === 'ge')) {
+      const aStr = emitIntegerOperand(cmp.a, bits, true, o, depth + 1);
+      const bStr = cmp.b ? emitIntegerOperand(cmp.b, bits, true, o, depth + 1) : '0';
       return aStr + ' ' + ops[cc] + ' ' + bStr;
     }
     return emit(cmp.a, 7, o, depth + 1) + ' ' + (ops[cc] || cc) + ' ' +

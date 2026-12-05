@@ -64,7 +64,8 @@ assert.match(prepare,/name: cross-binary-input-\$\{\{ matrix\.target\.name \}\}/
 
 // --- Measure: misses only, heavy first (LPT), shared light runner -----------
 assert.match(measure,/needs:\s*\[plan, prepare\]/);
-assert.match(measure,/needs\.plan\.outputs\.misses != '0'/);
+assert.match(measure,/^\s*if: \$\{\{ !cancelled\(\) && needs\.plan\.result == 'success' && needs\.prepare\.result == 'success' && needs\.plan\.outputs\.misses != '0' \}\}/m,
+  'cache misses must run after successful planning and preparation even when an earlier reuse job was skipped');
 assert.match(measure,/matrix: \$\{\{ fromJSON\(needs\.plan\.outputs\.matrix\) \}\}/);
 assert.match(measure,/max-parallel:\s*6/);
 assert.match(measure,/timeout-minutes: \$\{\{ matrix\.kind == 'heavy' && 45 \|\| 60 \}\}/,'per-partition budget is not reduced');

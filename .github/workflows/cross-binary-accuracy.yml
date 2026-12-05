@@ -352,7 +352,9 @@ jobs:
   measure:
     name: accuracy-${{ matrix.target.name }}-${{ matrix.label }}
     needs: [plan, prepare]
-    if: ${{ needs.plan.result == 'success' && needs.prepare.result == 'success' && needs.plan.outputs.misses != '0' }}
+    # Dispatch intentionally skips reuse. An explicit status check prevents
+    # the implicit success() from skipping measurement through that ancestor.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.prepare.result == 'success' && needs.plan.outputs.misses != '0' }}
     runs-on: ubuntu-24.04
     # Unchanged 45 min budget per heavy partition; the light job runs up to
     # five former single-partition jobs back to back.

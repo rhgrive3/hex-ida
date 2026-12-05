@@ -266,3 +266,78 @@ test('Fix 4b (idx=1086): widens smull/umull operands to 64-bit to avoid 32-bit s
     checkGccSyntax(code, 'umull>>34', ['-Werror=shift-count-overflow']);
   }
 });
+
+test('legacy signed consumers reinterpret modular integer results at their source width', () => {
+  const {model, opts} = makeLegacyModel([
+    'sdiv x8, x0, x1',
+    'add x8, x8, #1',
+    'cmp x8, #0',
+    'b.lt #0x100018',
+    'mov x0, #0',
+    'ret',
+    'mov x0, #1',
+    'ret',
+  ]);
+  const branch = decompiledText(decompileLegacy(model, opts));
+  assert.match(branch, /\(int64\)/, branch);
+  checkGccSyntax(branch, 'signed-64-bit-branch');
+  for (const [reg, ty] of [['x', 'int64'], ['w', 'int32']]) {
+    const fp = makeLegacyModel([
+      'sdiv ' + reg + '8, ' + reg + '0, ' + reg + '1',
+      'neg ' + reg + '8, ' + reg + '8',
+      'scvtf d0, ' + reg + '8',
+      'ret',
+    ]);
+    const code = decompiledText(decompileLegacy(fp.model, fp.opts));
+    assert.match(code, new RegExp('\\(double\\)\\(' + ty + '\\)'), code);
+    checkGccSyntax(code, 'signed-to-fp-' + reg);
+  }
+});
+
+test('in-place SUBS signed branches compare the captured input operands, not the wrapped result', () => {
+  for (const reg of ['x', 'w']) {
+    for (const cc of ['lt', 'le', 'gt', 'ge']) {
+      const {model, opts} = makeLegacyModel([
+        'ldr ' + reg + '8, [x0]',
+        'subs ' + reg + '8, ' + reg + '8, ' + reg + '1',
+        'b.' + cc + ' #0x100014',
+        'mov x0, #0',
+        'ret',
+        'mov x0, #1',
+        'ret',
+      ]);
+      const code = decompiledText(decompileLegacy(model, opts));
+      assert.match(code, /__hex_subs_l1\s*=/, code);
+      assert.match(code, /__hex_subs_r1\s*=/, code);
+      assert.match(code, /\(int(?:32|64)\)__hex_subs_l1\s*(?:<=|>=|<|>)\s*\(int(?:32|64)\)__hex_subs_r1/, code);
+      checkGccSyntax(code, 'in-place-subs-' + reg + '-' + cc);
+    }
+  }
+});
+
+
+test('SUBS consumers preserve signed W loads and evaluate each load once', () => {
+  const cases = [["ldrsb w8, [x0]","subs x8, x8, #1","csel x0, x8, x1, ne","ret"],["ldr x8, [x0]","subs x8, x8, #1","cset w0, ge","ret"],["ldr x8, [x0]","subs x8, x8, #1","b.lt 0x100014","mov x0, x8","ret","mov x0, #0","ret"]];
+  for (const [i, instructions] of cases.entries()) {
+    const { model, opts } = makeLegacyModel(instructions);
+    const code = decompiledText(decompileLegacy(model, opts));
+    assert.equal((code.match(/\*\(u?int(?:8|64) \*\)/g) || []).length, 1, code);
+    if (i === 0) assert.match(code, /\(uint32_t\)\(int32_t\)\(int8_t\)/);
+  }
+});
+
+
+test('SUBS load materialization preserves writeback base and loaded register identities', () => {
+  for (const instructions of [
+    ['ldr x8, [x0]', 'subs x9, x9, x8', 'ldr x0, [x8], #8', 'ret'],
+    ['ldr x8, [x0], #8', 'subs x0, x0, x8', 'ret'],
+  ]) {
+    const { model, opts } = makeLegacyModel(instructions);
+    const code = decompiledText(decompileLegacy(model, opts));
+    assert.doesNotMatch(code, /__hex_subs_load0_x0\b/, code);
+    if (instructions[0] === 'ldr x8, [x0]') {
+      assert.doesNotMatch(code, /__hex_subs_load0_x8\b/, code);
+    }
+    checkGccSyntax(code, 'subs-load-writeback');
+  }
+});
