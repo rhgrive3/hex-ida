@@ -3694,8 +3694,13 @@ function memoryStatement(insn, ctx, mk, base) {
       if (!r1) return null;
       const d1 = nameForDef(ctx, insn.row, r1);
       const pairValue = value => base === 'ldpsw' ? '(uint64_t)(int64_t)(int32_t)(' + value + ')' : value;
-      return wrapWb(mk(d0 + ' = ' + pairValue(place) + ';   ' + d1 + ' = ' + pairValue(place2 || nextSlot(place, m)) + ';',
-        { dst: insn.writes[0], pure: false }));
+      // A load into XZR discards its value; `0 = ...` is not valid C.
+      const parts = [];
+      if (r0 !== 'zr') parts.push(d0 + ' = ' + pairValue(place) + ';');
+      if (r1 !== 'zr') parts.push(d1 + ' = ' + pairValue(place2 || nextSlot(place, m)) + ';');
+      if (!parts.length) return hasWb ? wbStmt : null;
+      return wrapWb(mk(parts.join('   '),
+        { dst: r0 !== 'zr' ? insn.writes[0] : insn.writes[1], pure: false }));
     }
     const dstOp0 = insn.ops[0];
     const isFpOrVecDst = fpRegWidth(dstOp0) != null || dstOp0?.cls === 'fp' || dstOp0?.cls === 'vec';

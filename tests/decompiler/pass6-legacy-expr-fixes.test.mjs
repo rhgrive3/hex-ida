@@ -343,3 +343,16 @@ test('SUBS load materialization preserves writeback base and loaded register ide
     checkGccSyntax(code, 'subs-load-writeback', ['-Wno-int-conversion'], 'uint64 x0, x8, x8_1, x9;');
   }
 });
+
+test('LDPSW into XZR discards that slot instead of emitting `0 = ...`', () => {
+  for (const instructions of [
+    ['ldpsw x8, xzr, [x0]', 'subs x8, x8, x1', 'mov x0, x8', 'ret'],
+    ['ldpsw xzr, x8, [x0]', 'subs x8, x8, x1', 'mov x0, x8', 'ret'],
+  ]) {
+    const { model, opts } = makeLegacyModel(instructions);
+    const code = decompiledText(decompileLegacy(model, opts));
+    assert.doesNotMatch(code, /(^|[;{]\s*|\n\s*)0\s*=/, code);
+    assert.match(code, /\(int32_t\)\(\*\(uint32 \*\)\(a1(?: \+ 4)?\)\)/, code);
+    checkGccSyntax(code, 'ldpsw-xzr');
+  }
+});
