@@ -934,11 +934,8 @@ export function compareCorpusReports(current, baseline) {
       delta: Number((cur.successRate - base.successRate).toFixed(6)),
     });
   }
-  // clang syntax passes are gated as an absolute count over the same corpus
-  // (identical corpusSha256 and total). clangPassRate divides by successCount,
-  // so newly decompiled functions that do not yet pass clang would lower the
-  // rate even when no previously passing function regressed and more
-  // functions pass overall. Reports without counts keep the legacy rate gate.
+  // The WO1 gate requires a non-decreasing Clang pass rate. On an identical
+  // corpus also reject a lower absolute pass count; neither can mask the other.
   const countsComparable = Number.isInteger(cur.clangPassCount) && Number.isInteger(base.clangPassCount)
     && Number.isInteger(cur.total) && cur.total === base.total
     && cur.clangPassRate !== null && base.clangPassRate !== null;
@@ -951,7 +948,8 @@ export function compareCorpusReports(current, baseline) {
         delta: cur.clangPassCount - base.clangPassCount,
       });
     }
-  } else if (cur.clangPassRate !== null && base.clangPassRate !== null && cur.clangPassRate + eps < base.clangPassRate) {
+  }
+  if (cur.clangPassRate !== null && base.clangPassRate !== null && cur.clangPassRate + eps < base.clangPassRate) {
     regressions.push({
       metric: 'clangPassRate',
       baseline: base.clangPassRate,

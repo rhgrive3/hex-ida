@@ -727,7 +727,8 @@ static void test_variadic_proto_binding_and_call_args() {
   CHECK(fn.call_args[call.call_arg_off + 2u] == def_at(fn, 2u));
 }
 
-static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const char* name) {
+static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const char* name,
+                                  HexStatus expected = HEX_OK) {
   hex::Arena out_arena, scratch_arena;
   out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
   scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
@@ -739,59 +740,109 @@ static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const ch
   in.name_len = static_cast<uint32_t>(std::strlen(name));
   in.abi_variant = Arm64AbiVariant::AAPCS64;
   IrV2Result res{};
-  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == expected);
   return res;
 }
 
-// 13. A guessed (unprototyped) argument list ends before a register that the
-// caller did not set up: x1 still holds the first call's clobbered value, so
-// the written x2 is not a proven positional argument. No "?" argument.
-static void test_unprototyped_args_end_at_clobbered_register() {
+// 13. A register hole can be AAPCS64 128-bit alignment. Retain the
+// later values in SSA and do not accept a shortened C call.
+static void test_unprototyped_args_preserve_aligned_register_hole() {
   const uint32_t prog[] = {
-      enc_bl(16),            // 0: x1 is call-clobbered after this call
-      enc_movz_x(0u, 0x55u), // 1
-      enc_movz_x(2u, 0x77u), // 2
-      enc_bl(32),            // 3: unprototyped
-      enc_ret(),             // 4
+      enc_bl(16),            // x1 is call-clobbered
+      enc_movz_x(0u, 0x55u),
+      enc_movz_x(2u, 0x77u),
+      enc_movz_x(3u, 0x88u),
+      enc_bl(32),
+      enc_ret(),
   };
-  const IrV2Result res = decompile_words(prog, 5u, "hole_caller");
-  CHECK(res.validate.ok);
-  CHECK(res.validate.unknown_arg_count == 0u);
-  CHECK(!str_contains(res.text, res.text_len, "?"));
-  CHECK(str_contains(res.text, res.text_len, "0x55") || str_contains(res.text, res.text_len, "85"));
+  {
+    hex::Arena arena;
+    arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(arena, prog, 6u, kBase, &opts, &fn) == HEX_OK);
+    const uint32_t id = call_at(fn, 4u);
+    CHECK(id != kNoVal);
+    const IrInst& c = fn.insts[id];
+    CHECK(c.call_arg_cnt == 4u);
+    CHECK(fn.call_args[c.call_arg_off + 1u] == kNoVal);
+    const uint32_t lo = fn.call_args[c.call_arg_off + 2u];
+    const uint32_t hi = fn.call_args[c.call_arg_off + 3u];
+    CHECK(lo < fn.num_insts && !fn.insts[lo].dead && fn.insts[lo].imm == 0x77u);
+    CHECK(hi < fn.num_insts && !fn.insts[hi].dead && fn.insts[hi].imm == 0x88u);
+  }
+  const IrV2Result res = decompile_words(prog, 6u, "aligned_hole_caller", HEX_ERR_UNSUPPORTED);
+  CHECK(!res.validate.ok);
+  CHECK(res.validate.unknown_arg_count > 0u);
 }
 
-// 14. A q-register memory copy temporary in v0 is not a scalar FP argument of
-// a following unprototyped call; the 128-bit copy stays exact.
-static void test_unprototyped_args_skip_q_copy_temporary() {
+// 14. A q-register memory copy may also be an argument. Width alone
+// is not evidence that the value should disappear from the call.
+static void test_unprototyped_args_preserve_q_candidate() {
   const uint32_t prog[] = {
-      0x3DC00000u,  // 0: ldr q0, [x0]
-      0x3D800020u,  // 1: str q0, [x1]
-      enc_bl(16),   // 2: unprototyped
-      enc_ret(),    // 3
+      0x3DC00000u,  // ldr q0, [x0]
+      0x3D800020u,  // str q0, [x1]
+      enc_bl(16),
+      enc_ret(),
   };
-  const IrV2Result res = decompile_words(prog, 4u, "qcopy_caller");
-  CHECK(res.validate.ok);
-  CHECK(res.validate.unhandled_op_count == 0u);
-  CHECK(str_contains(res.text, res.text_len, "__hex_a64_store_q"));
+  {
+    hex::Arena arena;
+    arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(arena, prog, 4u, kBase, &opts, &fn) == HEX_OK);
+    const uint32_t id = call_at(fn, 2u);
+    CHECK(id != kNoVal);
+    const IrInst& c = fn.insts[id];
+    CHECK((c.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u);
+    bool kept = false;
+    for (uint32_t k = 0u; k < c.call_arg_cnt; ++k) {
+      const uint32_t v = fn.call_args[c.call_arg_off + k];
+      if (v < fn.num_insts && !fn.insts[v].dead && fn.insts[v].width == 128u) kept = true;
+    }
+    CHECK(kept);
+  }
+  const IrV2Result res = decompile_words(prog, 4u, "qcopy_caller", HEX_ERR_UNSUPPORTED);
+  CHECK(!res.validate.ok);
+  CHECK(res.validate.unknown_arg_count > 0u);
 }
 
-// 15. With a promoted (non-escaping) frame, the prologue spill of a
-// callee-saved register that is also read elsewhere is never loaded back:
-// it is elided instead of being printed through an undeclared entry SP.
-static void test_callee_saved_spill_of_used_register_elided() {
+// 15. The stack area is an implicit input of an untyped call. An entry
+// callee-saved register stored at the call SP may be the ninth argument.
+static void test_unprototyped_call_may_read_saved_stack_argument() {
   const uint32_t prog[] = {
-      0xA9BE4FF4u,  // 0: stp x20, x19, [sp, #-32]!
-      0xAA1303E0u,  // 1: mov x0, x19
-      enc_bl(16),   // 2: unprototyped
-      0xA8C24FF4u,  // 3: ldp x20, x19, [sp], #32
-      enc_ret(),    // 4
+      enc_sub_sp(16u),
+      0xAA1303E0u,  // mov x0, x19
+      enc_movz_x(1u, 1u),
+      enc_movz_x(2u, 2u),
+      enc_movz_x(3u, 3u),
+      enc_movz_x(4u, 4u),
+      enc_movz_x(5u, 5u),
+      enc_movz_x(6u, 6u),
+      enc_movz_x(7u, 7u),
+      enc_str_x_sp(19u, 0u),
+      enc_bl(16),
+      enc_add_sp(16u),
+      enc_ret(),
   };
-  const IrV2Result res = decompile_words(prog, 5u, "spill_user");
-  CHECK(res.validate.ok);
-  CHECK(res.validate.undeclared_ref_count == 0u);
-  CHECK(!str_contains(res.text, res.text_len, "in_sp"));
-  CHECK(str_contains(res.text, res.text_len, "in_x19"));
+  {
+    hex::Arena arena, site_arena;
+    arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(arena, prog, 13u, kBase, &opts, &fn) == HEX_OK);
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, nullptr, site_arena, &table) == HEX_OK);
+    CHECK(table.count == 1u);
+    CHECK(!table.sites[0].has_proto && table.sites[0].unprototyped_stack_args_unknown);
+  }
+  const IrV2Result res = decompile_words(prog, 13u, "saved_stack_arg_caller", HEX_ERR_UNSUPPORTED);
+  CHECK(!res.validate.ok);
+  CHECK(res.validate.unknown_arg_count > 0u);
 }
 
 // 16. The inline x0..x2 operands of an unprototyped call are a guessed list
@@ -811,9 +862,9 @@ static void test_unprototyped_inline_args_end_at_partly_clobbered_phi() {
 
 int main() {
   test_unprototyped_inline_args_end_at_partly_clobbered_phi();
-  test_unprototyped_args_end_at_clobbered_register();
-  test_unprototyped_args_skip_q_copy_temporary();
-  test_callee_saved_spill_of_used_register_elided();
+  test_unprototyped_args_preserve_aligned_register_hole();
+  test_unprototyped_args_preserve_q_candidate();
+  test_unprototyped_call_may_read_saved_stack_argument();
   test_unprototyped_6_gp_args();
   test_mixed_gp_fp_8_args();
   test_multi_reg_int128_and_hfa4();

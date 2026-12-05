@@ -374,7 +374,26 @@ static void test_mixed_phi_store_preserves_callee_input() {
   insts[6].src0 = 3u;
   insts[6].mem_token = 5u;
   insts[6].mem_bytes = 8u;
-  uint32_t inst_count = 7u;
+  // Distinct negative-offset slots: direct save at SP-32 and real PHI
+  // store/load at SP-16. Both must be included in stack-slot discovery.
+  insts[7] = make_inst(OP_CONST, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 10u, 64u);
+  insts[7].imm = 32ULL;
+  insts[8] = make_inst(OP_SUB, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 11u, 64u);
+  insts[8].src0 = 3u;
+  insts[8].src1 = 7u;
+  insts[9] = make_inst(OP_MEM_STORE, 0u, 0x1000ULL, REG_CLASS_MEM, 0u, 64u);
+  insts[9].src0 = 8u;
+  insts[9].src1 = 2u;
+  insts[9].mem_bytes = 8u;
+  insts[10] = make_inst(OP_CONST, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 12u, 64u);
+  insts[10].imm = 16ULL;
+  insts[11] = make_inst(OP_SUB, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 13u, 64u);
+  insts[11].src0 = 3u;
+  insts[11].src1 = 10u;
+  insts[5].src0 = 11u;
+  insts[5].mem_token = 9u;
+  insts[6].src0 = 11u;
+  uint32_t inst_count = 12u;
   const PhiArg phi_args[2] = {{1u, 2u}, {2u, 1u}};
   uint64_t block_addrs[4] = {0x1000ULL, 0x1004ULL, 0x1008ULL, 0x1010ULL};
   BlockTerm terms[4] = {
@@ -397,6 +416,8 @@ static void test_mixed_phi_store_preserves_callee_input() {
   cfg.ret_type = CType::u(64u);
   const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
   CHECK(res.ok);
+  CHECK(validate_ir_v2_c_output(res).ok);
+  CHECK(res.undeclared_ref_count == 0u);
   CHECK(res.printed.text != nullptr);
   CHECK(contains_str(res.printed.text, "in_x19"));
   CHECK(!contains_str(res.printed.text, "saved_x19"));

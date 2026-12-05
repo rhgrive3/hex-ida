@@ -54,6 +54,8 @@ struct SsaCallSite {
   bool variadic_order_unknown;
   // Stack stores alone do not establish the Darwin variadic extent.
   bool variadic_extent_unknown;
+  // An unprototyped call may observe a reaching callee-save-derived stack store.
+  bool unprototyped_stack_args_unknown;
   uint32_t variadic_arg_count;
   uint32_t variadic_arg_ids[16];
 };

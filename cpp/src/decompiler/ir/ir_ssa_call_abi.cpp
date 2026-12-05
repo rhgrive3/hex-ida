@@ -87,6 +87,63 @@ bool resolve_sp_relative_offset(const SsaFunction& fn, uint32_t addr_id, uint32_
   return true;
 }
 
+// A saved register's entry value is not necessarily a prologue-only spill:
+// it may be passed as an outgoing stack argument to an untyped call.
+bool is_saved_stack_store(const SsaFunction& fn, const IrInst& ins) {
+  if (ins.op != OP_MEM_STORE || ins.dead) return false;
+  uint32_t src = ins.src1;
+  for (uint32_t hop = 0u; hop < 16u && src < fn.num_insts; ++hop) {
+    const IrInst& v = fn.insts[src];
+    if (v.op == OP_CALLEE_SAVED) {
+      uint32_t base = kNoVal;
+      int64_t off = 0;
+      return decompose_sp_base_offset(fn, ins.src0, &base, &off) &&
+             base < fn.num_insts && fn.insts[base].reg_class == REG_CLASS_SP;
+    }
+    if (v.op != OP_COPY) break;
+    src = v.src0;
+  }
+  return false;
+}
+
+// Inspect the actual incoming memory SSA graph, not instruction order.
+// Missing snapshots, malformed tokens, or an exhausted bounded walk cannot
+// prove that a potentially observable stack argument is absent.
+bool unknown_stack_args_may_read_saved_store(const SsaFunction& fn, const IrInst& call,
+                                             const SsaCallRegSnapshot* snap) {
+  if (!snap || snap->sp >= fn.num_insts) return true;
+  constexpr uint32_t cap = 256u;
+  uint32_t pending[cap], seen[cap], np = 1u, ns = 0u;
+  pending[0] = call.mem_token;
+  while (np != 0u) {
+    const uint32_t id = pending[--np];
+    if (id >= fn.num_insts) return true;
+    bool visited = false;
+    for (uint32_t k = 0u; k < ns; ++k) if (seen[k] == id) { visited = true; break; }
+    if (visited) continue;
+    if (ns == cap) return true;
+    seen[ns++] = id;
+    const IrInst& v = fn.insts[id];
+    if (v.dead) return true;
+    if (v.op == OP_PARAM && v.reg_class == REG_CLASS_MEM) continue;
+    if (is_saved_stack_store(fn, v)) {
+      int64_t off = 0, end = 0;
+      if (!v.mem_bytes || !resolve_sp_relative_offset(fn, v.src0, snap->sp, &off) ||
+          __builtin_add_overflow(off, static_cast<int64_t>(v.mem_bytes), &end) ||
+          end > 0) return true;
+    }
+    if (v.op == OP_PHI) {
+      if (!fn.phi_args || !v.phi_cnt || v.phi_off > fn.num_phi_args ||
+          v.phi_cnt > fn.num_phi_args - v.phi_off || v.phi_cnt > cap - np) return true;
+      for (uint32_t k = 0u; k < v.phi_cnt; ++k) pending[np++] = fn.phi_args[v.phi_off + k].val;
+    } else {
+      if (np == cap) return true;
+      pending[np++] = (v.op == OP_COPY) ? v.src0 : v.mem_token;
+    }
+  }
+  return false;
+}
+
 struct StackArgWalkState {
   static constexpr uint32_t kMaxNodes = 128u;
   static constexpr uint32_t kMaxPhiDepth = 16u;
@@ -543,9 +600,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   out->count = 0u;
 
   uint32_t n = 0u;
+  bool has_saved_stack_store = false;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (!ins.dead && (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL)) ++n;
+    if (!has_saved_stack_store && is_saved_stack_store(fn, ins)) has_saved_stack_store = true;
   }
   if (n == 0u) return HEX_OK;
 
@@ -568,6 +627,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // G9: do not invent an argument count or return shape.
       s.has_proto = false;
       s.partial = true;
+      s.unprototyped_stack_args_unknown = has_saved_stack_store &&
+          unknown_stack_args_may_read_saved_store(fn, ins, find_snapshot(fn, i));
       continue;
     }
 

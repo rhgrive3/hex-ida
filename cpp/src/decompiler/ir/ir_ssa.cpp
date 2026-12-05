@@ -3230,22 +3230,6 @@ static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool 
   return false;
 }
 
-// Without a prototype the argument count is a guess: x0..x7 and v0..v7 up to
-// the highest written register. The guessed list of each bank ends before the
-// first register that the caller did not set up for this call (missing or
-// call-clobbered on some path), and the FP list also ends before a 128-bit
-// q value: neither is a proven argument of a C call. Shrinks *gp / *fp.
-static void trim_unproto_arg_prefix(const SsaFunction& fn, const SsaCallRegSnapshot& sn,
-                                    uint32_t* gp, uint32_t* fp) {
-  for (uint32_t r = 0u; r < *gp; ++r) {
-    if (unproto_arg_source_fails(fn, sn.gp[r], false)) { *gp = r; break; }
-  }
-  for (uint32_t r = 0u; r < *fp; ++r) {
-    if (unproto_arg_source_fails(fn, sn.vec[r], false) ||
-        unproto_arg_source_fails(fn, sn.vec[r], true)) { *fp = r; break; }
-  }
-}
-
 HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
   const uint32_t ni = fn.num_insts;
   const uint32_t nb = fn.num_blocks;
@@ -3773,8 +3757,9 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             if (is_written_unproto_arg(sn.gp[r], REG_CLASS_GP, r)) gp_count = r + 1u;
           for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v)
             if (is_written_unproto_arg(sn.vec[v], REG_CLASS_VEC, v)) fp_count = v + 1u;
-          // Keep alive exactly the prefix that becomes the call's argument list.
-          trim_unproto_arg_prefix(fn, sn, &gp_count, &fp_count);
+          // Retain the complete candidate extent, including values after a hole.
+          // Missing positions are diagnosed later; a hole does not prove absence
+          // (e.g. AAPCS64's even-register alignment for a 128-bit integer).
           // When no register is inferred, the inline operands (x0..x2) are the
           // guessed list. It also ends before the first register the caller did
           // not set up for this call.
@@ -3963,14 +3948,19 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         fn.insts[sn.call_inst].src1 = kNoVal;
         fn.insts[sn.call_inst].src2 = kNoVal;
       }
-      // A recursive call takes the enclosing function's parameters, so its list
-      // is positional: a missing or call-clobbered value stays an explicit unknown.
-      if (!self_call) trim_unproto_arg_prefix(fn, sn, &gp_count, &fp_count);
+      // Preserve positional holes and all later register candidates. A wide
+      // SIMD argument has no proven C type without a prototype: retain the SSA
+      // value for analysis and flag the call rather than shortening its list.
       auto append = [&](uint32_t id) {
         uargs[ucnt++] = unproto_arg_source_fails(fn, id, false) ? kNoVal : id;
       };
       for (uint32_t r = 0u; r < gp_count; ++r) append(sn.gp[r]);
-      for (uint32_t r = 0u; r < fp_count; ++r) append(sn.vec[r]);
+      for (uint32_t r = 0u; r < fp_count; ++r) {
+        if (!self_call && unproto_arg_source_fails(fn, sn.vec[r], true)) {
+          fn.insts[sn.call_inst].call_arg_flags |= IR_CALL_ARG_UNPROTOTYPED_WIDE;
+        }
+        append(sn.vec[r]);
+      }
       if (ucnt > 0u) {
         const HexStatus st = set_ssa_call_args(arena, fn, sn.call_inst, uargs, ucnt);
         if (st != HEX_OK) return st;

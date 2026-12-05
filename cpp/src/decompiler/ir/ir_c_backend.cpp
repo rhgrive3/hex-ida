@@ -1114,6 +1114,11 @@ struct LoweringCtx {
       if ((!site || !site->has_proto) && guessed_call_count) {
         ++(*guessed_call_count);
       }
+      if (unknown_arg_count &&
+          ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) ||
+           (site && site->unprototyped_stack_args_unknown))) {
+        ++*unknown_arg_count;
+      }
       auto guessed_arg = [&](uint32_t id) {
         CExpr* arg = build_val_expr(id, depth + 1u);
         if (!self_call && arg && arg->type.ptr_depth == 0u &&
@@ -2412,6 +2417,166 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   bool promote_sp = false;
   uint64_t frame_size = 0u;  // > 0: escaped frame modelled as `uint8_t stack_frame[frame_size]`
 
+  uint8_t* callee_saved_spill_only = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
+  if (!callee_saved_spill_only) {
+    res.arena_oom = true;
+    res.arena_bytes_used = out_arena.used() - arena_start;
+    return res;
+  }
+  auto is_proven_stack_addr = [&](uint32_t id) -> bool {
+    for (uint32_t hop = 0u; hop < 8u; ++hop) {
+      id = follow_copies(input.insts, inst_count, id);
+      if (id == kNoVal || id >= inst_count) return false;
+      if (has_sp_off && has_sp_off[id] != 0u) return true;
+      if (id == entry_sp_id) return true;
+      const IrInst& ai = input.insts[id];
+      if (ai.op == OP_PARAM && ai.reg_class == REG_CLASS_SP) return true;
+      if (ai.op == OP_ADD || ai.op == OP_SUB) {
+        const uint32_t off = follow_copies(input.insts, inst_count, ai.src1);
+        if (off >= inst_count || input.insts[off].op != OP_CONST) return false;
+        id = ai.src0;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  };
+  // A reaching store that an unknown callee may read is not a proven spill.
+  bool unresolved_saved_stack = false;
+  if (input.call_abi && input.call_abi->sites) {
+    for (uint32_t c = 0u; c < input.call_abi->count; ++c) {
+      if (input.call_abi->sites[c].unprototyped_stack_args_unknown) {
+        unresolved_saved_stack = true;
+        break;
+      }
+    }
+  }
+  auto classify_callee_spills = [&]() {
+    if (unresolved_saved_stack) return;
+    uint8_t* spill_vis = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
+    uint32_t* spill_q = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
+    if (spill_vis && spill_q) {
+      for (uint32_t cs_idx = 0u; cs_idx < inst_count; ++cs_idx) {
+        if (input.insts[cs_idx].dead != 0u || input.insts[cs_idx].op != OP_CALLEE_SAVED) continue;
+        __builtin_memset(spill_vis, 0, inst_count > 0u ? inst_count : 1u);
+        uint32_t qh = 0u, qt = 0u;
+        spill_vis[cs_idx] = 1u;
+        spill_q[qt++] = cs_idx;
+        bool only_spills = true;
+        bool saw_spill = false;
+        while (qh < qt && only_spills) {
+          const uint32_t cur = spill_q[qh++];
+          for (uint32_t b = 0u; b < input.block_count; ++b) {
+            if (input.block_terms[b].val == cur) {
+              only_spills = false;
+              break;
+            }
+          }
+          if (!only_spills) break;
+          for (uint32_t u = 0u; u < inst_count && only_spills; ++u) {
+            const IrInst& ui = input.insts[u];
+            if (ui.dead != 0u || ui.op == OP_NOP) continue;
+            bool uses_cur = false;
+            if (ui.op == OP_PHI && input.phi_args && ui.phi_cnt > 0u) {
+              for (uint32_t k = 0u; k < ui.phi_cnt; ++k) {
+                const uint32_t pidx = ui.phi_off + k;
+                if (pidx < input.phi_arg_count && input.phi_args[pidx].val == cur) {
+                  uses_cur = true;
+                  break;
+                }
+              }
+            } else if (ui.op == OP_CALL || ui.op == OP_ICALL || ui.op == OP_TAILCALL) {
+              if (ui.src0 == cur || ui.src1 == cur || ui.src2 == cur) {
+                only_spills = false;
+                break;
+              }
+              if (input.call_args && ui.call_arg_cnt > 0u &&
+                  ui.call_arg_off <= input.call_arg_count &&
+                  ui.call_arg_cnt <= input.call_arg_count - ui.call_arg_off) {
+                for (uint32_t k = 0u; k < ui.call_arg_cnt; ++k) {
+                  if (input.call_args[ui.call_arg_off + k] == cur) {
+                    only_spills = false;
+                    break;
+                  }
+                }
+              }
+              continue;
+            } else {
+              if (ui.src0 == cur || ui.src1 == cur || ui.src2 == cur) uses_cur = true;
+            }
+            if (!uses_cur) continue;
+            if (ui.op == OP_MEM_STORE && ui.src1 == cur && ui.src0 != cur &&
+                is_proven_stack_addr(ui.src0)) {
+              // Match the store-elision predicate below. A PHI may carry
+              // a real input into a store that remains in the emitted C.
+              if (follow_copies(input.insts, inst_count, ui.src1) != cs_idx ||
+                  (ui.mem_flags & IR_MEM_VOLATILE) != 0u) {
+                only_spills = false;
+                break;
+              }
+              // A live overlapping load observes this write even if the
+              // entry register itself has no other SSA value users.
+              const uint32_t addr = follow_copies(input.insts, inst_count, ui.src0);
+              const uint32_t bytes = mem_bytes_of(ui);
+              if (!has_sp_off || !sp_off || addr >= inst_count || !has_sp_off[addr] || !bytes) {
+                only_spills = false;
+                break;
+              }
+              int64_t end = 0;
+              if (__builtin_add_overflow(sp_off[addr], static_cast<int64_t>(bytes), &end)) {
+                only_spills = false;
+                break;
+              }
+              for (uint32_t r = 0u; r < inst_count && only_spills; ++r) {
+                const IrInst& rd = input.insts[r];
+                if (rd.dead || (rd.op != OP_MEM_LOAD && rd.op != OP_LOAD && rd.op != OP_ATOMIC_LOAD)) continue;
+                if (!use_counts[r] && rd.op != OP_ATOMIC_LOAD && !(rd.mem_flags & IR_MEM_VOLATILE)) continue;
+                const uint32_t ra = follow_copies(input.insts, inst_count, rd.src0);
+                if (ra >= inst_count || !has_sp_off[ra]) {
+                  if (is_proven_stack_addr(rd.src0)) only_spills = false;
+                  continue;
+                }
+                int64_t rend = 0;
+                const uint32_t rb = mem_bytes_of(rd);
+                if (!rb || __builtin_add_overflow(sp_off[ra], static_cast<int64_t>(rb), &rend) ||
+                    (sp_off[ra] < end && sp_off[addr] < rend)) only_spills = false;
+              }
+              if (!only_spills) break;
+              saw_spill = true;
+              continue;
+            }
+            if (ui.op == OP_COPY) {
+              if (spill_vis[u] == 0u) {
+                spill_vis[u] = 1u;
+                spill_q[qt++] = u;
+              }
+              continue;
+            }
+            if (ui.op == OP_PHI) {
+              if (spill_vis[u] == 0u) {
+                spill_vis[u] = 1u;
+                spill_q[qt++] = u;
+              }
+              continue;
+            }
+            only_spills = false;
+          }
+        }
+        if (only_spills && saw_spill) {
+          callee_saved_spill_only[cs_idx] = 1u;
+        }
+      }
+    }
+  };
+  // One predicate for both slot discovery and statement lowering.
+  auto is_elided_callee_store = [&](const IrInst& ins) {
+    if (ins.op != OP_MEM_STORE) return false;
+    const uint32_t sv = follow_copies(input.insts, inst_count, ins.src1);
+    return sv != kNoVal && sv < inst_count &&
+           input.insts[sv].op == OP_CALLEE_SAVED && callee_saved_spill_only[sv] &&
+           is_proven_stack_addr(ins.src0);
+  };
+
   if (entry_sp_id != kNoVal) {
     has_sp_off = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
     sp_off = hex::arena_alloc_zeroed<int64_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
@@ -2458,6 +2623,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         if (!changed) break;
       }
 
+      classify_callee_spills();
       auto is_sp_val = [&](uint32_t raw) -> bool {
         const uint32_t id = follow_copies(input.insts, inst_count, raw);
         return (id != kNoVal && id < inst_count && has_sp_off[id] != 0u);
@@ -2551,11 +2717,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           const bool is_ld = (ins.op == OP_LOAD || ins.op == OP_MEM_LOAD || ins.op == OP_ATOMIC_LOAD);
           const bool is_st = (ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE);
           if (!is_ld && !is_st) continue;
-          // Callee-saved spills/reloads are not program state (see Stage 4).
-          if (is_st && ins.op == OP_MEM_STORE) {
-            const uint32_t sv = follow_copies(input.insts, inst_count, ins.src1);
-            if (sv != kNoVal && sv < inst_count && input.insts[sv].op == OP_CALLEE_SAVED) continue;
-          }
+          // Only skip stores that the statement lowering also removes.
+          if (is_st && is_elided_callee_store(ins)) continue;
           if (is_ld && use_counts[i] == 0u) continue;
           const uint32_t s0 = follow_copies(input.insts, inst_count, ins.src0);
           if (s0 == kNoVal || s0 >= inst_count || has_sp_off[s0] == 0u) continue;
@@ -2865,117 +3028,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.frame_size = frame_size;
   uint8_t* callee_in_used = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, kSlotV0 + 32u);
   uint8_t* callee_saved_local_used = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, kSlotV0 + 32u);
-  uint8_t* callee_saved_spill_only = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
-  if (!callee_in_used || !callee_saved_local_used || !callee_saved_spill_only) {
+  if (!callee_in_used || !callee_saved_local_used) {
     res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
-  }
-  auto is_proven_stack_addr = [&](uint32_t id) -> bool {
-    for (uint32_t hop = 0u; hop < 8u; ++hop) {
-      id = follow_copies(input.insts, inst_count, id);
-      if (id == kNoVal || id >= inst_count) return false;
-      if (has_sp_off && has_sp_off[id] != 0u) return true;
-      if (id == entry_sp_id) return true;
-      const IrInst& ai = input.insts[id];
-      if (ai.op == OP_PARAM && ai.reg_class == REG_CLASS_SP) return true;
-      if (ai.op == OP_ADD || ai.op == OP_SUB) {
-        const uint32_t off = follow_copies(input.insts, inst_count, ai.src1);
-        if (off >= inst_count || input.insts[off].op != OP_CONST) return false;
-        id = ai.src0;
-        continue;
-      }
-      return false;
-    }
-    return false;
-  };
-  // Detect OP_CALLEE_SAVED values that only flow into proven stack-frame OP_MEM_STORE spills (via COPY/PHI).
-  {
-    uint8_t* spill_vis = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
-    uint32_t* spill_q = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
-    if (spill_vis && spill_q) {
-      for (uint32_t cs_idx = 0u; cs_idx < inst_count; ++cs_idx) {
-        if (input.insts[cs_idx].dead != 0u || input.insts[cs_idx].op != OP_CALLEE_SAVED) continue;
-        __builtin_memset(spill_vis, 0, inst_count > 0u ? inst_count : 1u);
-        uint32_t qh = 0u, qt = 0u;
-        spill_vis[cs_idx] = 1u;
-        spill_q[qt++] = cs_idx;
-        bool only_spills = true;
-        bool saw_spill = false;
-        while (qh < qt && only_spills) {
-          const uint32_t cur = spill_q[qh++];
-          for (uint32_t b = 0u; b < input.block_count; ++b) {
-            if (input.block_terms[b].val == cur) {
-              only_spills = false;
-              break;
-            }
-          }
-          if (!only_spills) break;
-          for (uint32_t u = 0u; u < inst_count && only_spills; ++u) {
-            const IrInst& ui = input.insts[u];
-            if (ui.dead != 0u || ui.op == OP_NOP) continue;
-            bool uses_cur = false;
-            if (ui.op == OP_PHI && input.phi_args && ui.phi_cnt > 0u) {
-              for (uint32_t k = 0u; k < ui.phi_cnt; ++k) {
-                const uint32_t pidx = ui.phi_off + k;
-                if (pidx < input.phi_arg_count && input.phi_args[pidx].val == cur) {
-                  uses_cur = true;
-                  break;
-                }
-              }
-            } else if (ui.op == OP_CALL || ui.op == OP_ICALL || ui.op == OP_TAILCALL) {
-              if (ui.src0 == cur || ui.src1 == cur || ui.src2 == cur) {
-                only_spills = false;
-                break;
-              }
-              if (input.call_args && ui.call_arg_cnt > 0u &&
-                  ui.call_arg_off <= input.call_arg_count &&
-                  ui.call_arg_cnt <= input.call_arg_count - ui.call_arg_off) {
-                for (uint32_t k = 0u; k < ui.call_arg_cnt; ++k) {
-                  if (input.call_args[ui.call_arg_off + k] == cur) {
-                    only_spills = false;
-                    break;
-                  }
-                }
-              }
-              continue;
-            } else {
-              if (ui.src0 == cur || ui.src1 == cur || ui.src2 == cur) uses_cur = true;
-            }
-            if (!uses_cur) continue;
-            if (ui.op == OP_MEM_STORE && ui.src1 == cur && ui.src0 != cur &&
-                is_proven_stack_addr(ui.src0)) {
-              // Match the store-elision predicate below. A PHI may carry
-              // a real input into a store that remains in the emitted C.
-              if (follow_copies(input.insts, inst_count, ui.src1) != cs_idx) {
-                only_spills = false;
-                break;
-              }
-              saw_spill = true;
-              continue;
-            }
-            if (ui.op == OP_COPY) {
-              if (spill_vis[u] == 0u) {
-                spill_vis[u] = 1u;
-                spill_q[qt++] = u;
-              }
-              continue;
-            }
-            if (ui.op == OP_PHI) {
-              if (spill_vis[u] == 0u) {
-                spill_vis[u] = 1u;
-                spill_q[qt++] = u;
-              }
-              continue;
-            }
-            only_spills = false;
-          }
-        }
-        if (only_spills && saw_spill) {
-          callee_saved_spill_only[cs_idx] = 1u;
-        }
-      }
-    }
   }
   lctx.callee_in_used = callee_in_used;
   lctx.callee_saved_spill_only = callee_saved_spill_only;
@@ -3064,33 +3120,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
 
     CStmt* stmt = nullptr;
-    if (ins.op == OP_MEM_STORE) {
-      // Prologue spill of a callee-saved register (stp x29, x30 / x19..x28,
-      // d8..d15): it preserves the caller's value and is not program logic.
-      const uint32_t sv = follow_copies(input.insts, inst_count, ins.src1);
-      if (sv != kNoVal && sv < inst_count && input.insts[sv].op == OP_CALLEE_SAVED &&
-          callee_saved_spill_only[sv] && is_proven_stack_addr(ins.src0)) {
-        continue;
-      }
-      // Stage 3b gives callee-saved stores no promoted slot. With a promoted
-      // frame the SP never escapes and every live SP-relative load has a slot,
-      // so a store that overlaps no slot is never read: it is a dead store.
-      if (sv != kNoVal && sv < inst_count && input.insts[sv].op == OP_CALLEE_SAVED &&
-          promote_sp && stack_slots && has_sp_off && sp_off) {
-        const uint32_t a = follow_copies(input.insts, inst_count, ins.src0);
-        if (a != kNoVal && a < inst_count && has_sp_off[a] != 0u) {
-          const uint32_t bytes = mem_bytes_of(ins);
-          const int64_t b0 = sp_off[a];
-          bool read_back = (bytes == 0u || bytes > 16u);
-          for (uint32_t k = 0u; k < stack_slot_count && !read_back; ++k) {
-            const int64_t a0 = stack_slots[k].offset;
-            const int64_t a1 = a0 + static_cast<int64_t>(stack_slots[k].mem_bytes);
-            if (a0 < b0 + static_cast<int64_t>(bytes) && b0 < a1) read_back = true;
-          }
-          if (!read_back) continue;
-        }
-      }
-    }
+    if (is_elided_callee_store(ins)) continue;
     if (ins.op == OP_EXCLUSIVE_CLEAR && llsc_drop_clrex) {
       const uint32_t monitor = follow_copies(input.insts, inst_count, ins.mem_token);
       if (monitor < inst_count && llsc_role[monitor] != kLlscNone) continue;

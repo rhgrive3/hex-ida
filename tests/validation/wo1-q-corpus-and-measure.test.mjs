@@ -289,13 +289,18 @@ test('WO1-Q: compareCorpusReports fails closed on every G-RECOMPILE regression a
   assert.equal(r4.regressions[0].metric, 'emptyBlocks');
 });
 
-test('WO1-Q: clang passes are gated as an absolute count over the same corpus', () => {
+test('WO1-Q: both clang pass count and pass rate are gated over the same corpus', () => {
   const base = { overall: { total: 5000, successRate: 0.4352, successCount: 2176, clangCheckedCount: 2176,
     clangPassCount: 827, clangPassRate: 0.380055, undeclaredNames: 0, emptyBlocks: 0 } };
-  // More functions decompile and more pass clang, but the per-success rate drops: not a regression.
+  // More functions decompile and pass clang, but the per-success rate drops: regression.
   const grew = { overall: { ...base.overall, successRate: 0.687, successCount: 3435, clangCheckedCount: 3435,
     clangPassCount: 918, clangPassRate: 0.267249 } };
-  assert.equal(compareCorpusReports(grew, base).ok, true);
+  const grewResult = compareCorpusReports(grew, base);
+  assert.equal(grewResult.ok, false);
+  assert.ok(grewResult.regressions.some((x) => x.metric === 'clangPassRate'));
+  const sameCount = { overall: { ...grew.overall, clangPassCount: 827, clangPassRate: 0.240757 } };
+  assert.ok(compareCorpusReports(sameCount, base).regressions.some((x) => x.metric === 'clangPassRate'));
+  assert.equal(compareCorpusReports({ overall: { ...base.overall, clangPassCount: 900, clangPassRate: 0.413603 } }, base).ok, true);
   // Fewer functions pass clang: regression, even when the per-success rate rises.
   const fewer = { overall: { ...base.overall, successRate: 0.3, successCount: 1500, clangCheckedCount: 1500,
     clangPassCount: 826, clangPassRate: 0.550667 } };

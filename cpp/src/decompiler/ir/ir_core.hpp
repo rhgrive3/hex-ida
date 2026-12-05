@@ -314,6 +314,10 @@ enum IrMemFlags : uint8_t {
   IR_MEM_LITERAL = 1u << 5u,
 };
 
+enum IrCallArgFlags : uint16_t {
+  IR_CALL_ARG_UNPROTOTYPED_WIDE = 1u << 0u,
+};
+
 struct IrInst {
   IrOp op;
   uint8_t width;            // 8, 16, 32, 64, or 128
@@ -335,7 +339,7 @@ struct IrInst {
   uint16_t use_count;
   uint32_t call_arg_off;    // offset into SsaFunction::call_args[]
   uint16_t call_arg_cnt;    // variable-length call argument count
-  uint16_t call_arg_pad;
+  uint16_t call_arg_flags;   // IrCallArgFlags; zero for proven/prototyped arguments
   uint8_t inlined;
   uint8_t is_signed_hint;
   uint8_t reg_class;        // RegClass
