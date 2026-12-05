@@ -794,7 +794,23 @@ static void test_callee_saved_spill_of_used_register_elided() {
   CHECK(str_contains(res.text, res.text_len, "in_x19"));
 }
 
+// 16. The inline x0..x2 operands of an unprototyped call are a guessed list
+// too. x1 is the entry x1 on one path and call-clobbered on the other: it is
+// not set up for the tail call, so it must not keep that PHI alive.
+static void test_unprototyped_inline_args_end_at_partly_clobbered_phi() {
+  const uint32_t prog[] = {
+      0xB4000042u,  // 0: cbz x2, 2
+      enc_bl(16),   // 1: x1 is call-clobbered on this path
+      enc_b(32),    // 2: unprototyped tail call
+  };
+  const IrV2Result res = decompile_words(prog, 3u, "phi_clobber_caller");
+  CHECK(res.validate.ok);
+  CHECK(res.validate.unhandled_op_count == 0u);
+  CHECK(res.validate.unknown_arg_count == 0u);
+}
+
 int main() {
+  test_unprototyped_inline_args_end_at_partly_clobbered_phi();
   test_unprototyped_args_end_at_clobbered_register();
   test_unprototyped_args_skip_q_copy_temporary();
   test_callee_saved_spill_of_used_register_elided();

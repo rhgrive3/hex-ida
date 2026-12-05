@@ -3775,6 +3775,17 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             if (is_written_unproto_arg(sn.vec[v], REG_CLASS_VEC, v)) fp_count = v + 1u;
           // Keep alive exactly the prefix that becomes the call's argument list.
           trim_unproto_arg_prefix(fn, sn, &gp_count, &fp_count);
+          // When no register is inferred, the inline operands (x0..x2) are the
+          // guessed list. It also ends before the first register the caller did
+          // not set up for this call.
+          IrInst& ci = fn.insts[sn.call_inst];
+          const bool indirect = ci.op == OP_ICALL || (ci.op == OP_TAILCALL && ci.subop == 1u);
+          uint32_t* const inline_srcs[3] = {&ci.src0, &ci.src1, &ci.src2};
+          bool cut = false;
+          for (uint32_t s = indirect ? 1u : 0u; s < 3u; ++s) {
+            if (!cut && unproto_arg_source_fails(fn, *inline_srcs[s], false)) cut = true;
+            if (cut) *inline_srcs[s] = kNoVal;
+          }
           // Include unchanged forwarded values in the inferred prefix.
           for (uint32_t r = 0u; r < gp_count; ++r) mark_live(sn.gp[r]);
           for (uint32_t v = 0u; v < fp_count; ++v) mark_live(sn.vec[v]);
