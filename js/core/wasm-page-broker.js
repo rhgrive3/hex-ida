@@ -68,23 +68,35 @@ export class WasmPageBroker {
         ? /** @type {number} */ (opts.softLimitBytes)
         : DEFAULT_MOBILE_SOFT_LIMIT_BYTES;
     this._generation = 0;
+    this._lastBuffer = memory.buffer;
     this._cursor = this._heapBase;
     /** @type {Set<{ ptr: number, len: number, tag: string, released: boolean }>} */
     this._activeLeases = new Set();
   }
 
+  _syncGeneration() {
+    const cur = this._memory.buffer;
+    if (cur !== this._lastBuffer) {
+      this._lastBuffer = cur;
+      this._generation += 1;
+    }
+  }
+
   /** @returns {ArrayBuffer} */
   get buffer() {
+    this._syncGeneration();
     return this._memory.buffer;
   }
 
   /** @returns {number} */
   get byteLength() {
+    this._syncGeneration();
     return this._memory.buffer.byteLength;
   }
 
   /** @returns {number} */
   get generation() {
+    this._syncGeneration();
     return this._generation;
   }
 
@@ -123,6 +135,7 @@ export class WasmPageBroker {
         requestedBytes: neededBytes,
       });
     }
+    this._syncGeneration();
     const curBytes = this._memory.buffer.byteLength;
     if (needed <= curBytes) {
       return this._memory.buffer;
@@ -140,6 +153,7 @@ export class WasmPageBroker {
       prevPages = this._memory.grow(deltaPages);
     } catch (cause) {
       if (this._memory.buffer.byteLength >= needed) {
+        this._lastBuffer = this._memory.buffer;
         this._generation += 1;
         return this._memory.buffer;
       }
@@ -151,6 +165,7 @@ export class WasmPageBroker {
     }
     if (typeof prevPages === 'number' && prevPages < 0) {
       if (this._memory.buffer.byteLength >= needed) {
+        this._lastBuffer = this._memory.buffer;
         this._generation += 1;
         return this._memory.buffer;
       }
@@ -160,6 +175,7 @@ export class WasmPageBroker {
         { tag, requestedBytes: needed, softLimitBytes: this._softLimitBytes },
       );
     }
+    this._lastBuffer = this._memory.buffer;
     this._generation += 1;
     if (this._memory.buffer.byteLength < needed) {
       throw makeBrokerError(

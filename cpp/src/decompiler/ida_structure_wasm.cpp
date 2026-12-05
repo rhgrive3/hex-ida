@@ -197,14 +197,32 @@ __attribute__((noinline)) static bool find_top_cmp_impl(Str expr, HexStructTopCm
   int32_t depth = 0;
   for (uint32_t k = 0; k < expr.n; ++k) {
     char c = expr.p[k];
+    if (c == '"' || c == '\'') {
+      char q = c;
+      ++k;
+      while (k < expr.n) {
+        if (expr.p[k] == '\\' && k + 1u < expr.n) { k += 2u; continue; }
+        if (expr.p[k] == q) break;
+        ++k;
+      }
+      continue;
+    }
     if (c == '(' || c == '[') {
       ++depth;
     } else if (c == ')' || c == ']') {
       --depth;
     } else if (depth == 0) {
-      if (c == '?' || c == ':') return false;
+      if (c == '?' || c == ':' || c == ',' || c == '|' || c == '^') return false;
       char nxt = (k + 1u < expr.n) ? expr.p[k + 1u] : '\0';
-      if ((c == '&' && nxt == '&') || (c == '|' && nxt == '|')) return false;
+      if (c == '&') {
+        if (nxt == '&' || nxt == '=') return false;
+        int32_t p = static_cast<int32_t>(k) - 1;
+        while (p >= 0 && is_ws(expr.p[p])) --p;
+        if (p >= 0 && (is_word(expr.p[p]) || expr.p[p] == ')' || expr.p[p] == ']' || expr.p[p] == '"' || expr.p[p] == '\'')) {
+          return false;
+        }
+        continue;
+      }
       if ((c == '=' && nxt == '=') || (c == '!' && nxt == '=') ||
           (c == '<' && nxt == '=') || (c == '>' && nxt == '=')) {
         if (found) return false;
@@ -215,7 +233,14 @@ __attribute__((noinline)) static bool find_top_cmp_impl(Str expr, HexStructTopCm
         res = {k, 2u, code, 0u};
         found = true;
         ++k;
-      } else if ((c == '-' && nxt == '>') || (c == '<' && nxt == '<') || (c == '>' && nxt == '>')) {
+      } else if (c == '=') {
+        return false;
+      } else if ((c == '+' || c == '-' || c == '*' || c == '/' || c == '%') && nxt == '=') {
+        return false;
+      } else if ((c == '<' && nxt == '<') || (c == '>' && nxt == '>')) {
+        if (k + 2u < expr.n && expr.p[k + 2u] == '=') return false;
+        ++k;
+      } else if (c == '-' && nxt == '>') {
         ++k;
       } else if (c == '<' || c == '>') {
         if (found) return false;

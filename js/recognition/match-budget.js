@@ -1,3 +1,14 @@
+import { FUNCTION_FINGERPRINT_VERSION } from '../fingerprint/index.js';
+
+export function isCurrentPrecomputedFingerprint(fn, mode = null) {
+  if (!fn || typeof fn !== 'object') return false;
+  if (fn.version !== FUNCTION_FINGERPRINT_VERSION) return false;
+  if (fn.bytes != null || Array.isArray(fn.instructions)) return false;
+  if (mode === 'full') return fn.schema === 'hex.function-fingerprint';
+  if (mode === 'fast') return fn.schema === 'hex.function-fingerprint-fast';
+  return fn.schema === 'hex.function-fingerprint' || fn.schema === 'hex.function-fingerprint-fast';
+}
+
 export const DEFAULT_MATCH_BUDGET = Object.freeze({
   // Preprocessing is deliberately budgeted separately from candidate/solver
   // work: raw-function fingerprinting can dominate both CPU and memory.
@@ -32,9 +43,8 @@ function limit(value, fallback) {
 }
 
 function arrayLength(value) { return Array.isArray(value) ? value.length : 0; }
-function rawFunctionCost(fn) {
-  const precomputed = fn?.schema === 'hex.function-fingerprint' || fn?.schema === 'hex.function-fingerprint-fast';
-  if (precomputed) return { inputBytes:0, estimatedBytes:320, work:1 };
+function rawFunctionCost(fn, mode = null) {
+  if (isCurrentPrecomputedFingerprint(fn, mode)) return { inputBytes:0, estimatedBytes:320, work:1 };
   const bytes = Number(fn?.bytes?.byteLength ?? fn?.bytes?.length ?? 0);
   const inputBytes = Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0;
   const instructions = arrayLength(fn?.instructions);
@@ -131,10 +141,10 @@ export function createMatchBudget(overrides = {}) {
     get candidateGraphIncomplete() { return candidateGraphIncomplete; },
     get preprocessingIncomplete() { return preprocessingIncomplete; },
     get reason() { return reason; },
-    preprocess(fn, stage = 'fingerprint preprocessing') {
+    preprocess(fn, stage = 'fingerprint preprocessing', mode = null) {
       if (truncated) return false;
       if (!wallOkay(stage, true, true)) return false;
-      const cost = rawFunctionCost(fn);
+      const cost = rawFunctionCost(fn, mode);
       if (preprocessFunctions >= limits.maxPreprocessFunctions) return stop(`preprocessing functions exceed ${limits.maxPreprocessFunctions}`, true, true);
       if (cost.inputBytes > limits.maxPreprocessInputBytes - preprocessInputBytes) return stop(`preprocessing input bytes exceed ${limits.maxPreprocessInputBytes}`, true, true);
       if (cost.estimatedBytes > limits.maxPreprocessEstimatedBytes - preprocessEstimatedBytes) return stop(`preprocessing estimated memory exceeds ${limits.maxPreprocessEstimatedBytes} bytes`, true, true);

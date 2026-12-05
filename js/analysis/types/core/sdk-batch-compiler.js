@@ -252,12 +252,17 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
     });
   }
 
+  const pendingTypedefs = [];
   for (const td of (doc.typedefs || [])) {
     if (!td || !td.name || typeNameToTid.has(td.name)) continue;
     const tid = nextTid++;
+    typeNameToTid.set(td.name, tid);
+    typeNameToMeta.set(td.name, { kind: HEX_KIND.SCALAR, auxMeta: 0 });
+    pendingTypedefs.push({ td, tid });
+  }
+  for (const { td, tid } of pendingTypedefs) {
     const targetHex = parseTypeStringToHex(td.target || td.type || 'void', typeNameToTid, typeNameToMeta);
     const tdKind = (targetHex >>> 21) & 0x07;
-    typeNameToTid.set(td.name, tid);
     typeNameToMeta.set(td.name, { kind: tdKind, auxMeta: 0 });
     types.push({
       tid,
@@ -388,6 +393,9 @@ export async function extractSdkZipFiles(zipBytes, {
       const pathCheck = validateSdkFilePath(file.name);
       if (!pathCheck.ok) {
         throw new Error(`Security violation in ZIP: ${pathCheck.error}`);
+      }
+      if (file.name === '__proto__' || pathCheck.normalized.split('/').includes('__proto__')) {
+        throw new Error(`Security violation in ZIP: unsafe entry name '${file.name}' rejected`);
       }
       fileCount++;
       if (fileCount > maxFiles) {
@@ -653,7 +661,8 @@ export async function compileSdkBatch(inputs, {
   for (const p of ordered) {
     const u = parsedUnits.get(p);
     if (u.kind === 'c-header') {
-      cHeaderSources.push(`/* ${p} */\n${byPath.get(p).content}`);
+      const safeCommentPath = p.replace(/\*\//g, '* /');
+      cHeaderSources.push(`/* ${safeCommentPath} */\n${byPath.get(p).content}`);
     } else if (u.kind === 'tbd') {
       otherUnits.push(tbdToSdkIrUnit(u.parsed));
       tbdMetadata.push({
@@ -698,15 +707,22 @@ export async function compileSdkBatch(inputs, {
       if (tidMap.has(base)) return ((hex & 0xFFFF0000) | tidMap.get(base)) >>> 0;
       return hex >>> 0;
     };
+    const voidRetHex = makeHexTypeId({ baseTilId: TIL_PRIM.VOID });
     for (const f of (irUnit.functions || [])) {
       const existing = mergedFunctions.get(f.name);
-      if (existing && existing.paramHexTypes.length > 0 && f.paramHexTypes.length === 0) {
+      const remappedRet = remapHex(f.retHexType);
+      const remappedParams = (f.paramHexTypes || []).map(remapHex);
+      if (
+        existing &&
+        remappedParams.length === 0 &&
+        (existing.paramHexTypes.length > 0 || (remappedRet === voidRetHex && existing.retHexType !== voidRetHex))
+      ) {
         continue;
       }
       mergedFunctions.set(f.name, {
         ...f,
-        retHexType: remapHex(f.retHexType),
-        paramHexTypes: (f.paramHexTypes || []).map(remapHex),
+        retHexType: remappedRet,
+        paramHexTypes: remappedParams,
       });
     }
     for (const s of (irUnit.selectors || [])) {

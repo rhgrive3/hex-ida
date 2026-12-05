@@ -13,13 +13,15 @@ const valueType = (kind,width,addressSpace=null) => addressSpace ? {kind,widthBi
 const DEX_BRANCH_OPERATORS = Object.freeze({ eq:'eq', ne:'ne', lt:'slt', ge:'sge', gt:'sgt', le:'sle' });
 
 function repairDexControlSemantics(fn, lowered, options = {}) {
-  const old = lowered.semanticIr;
+  const old = lowered?.semanticIr;
+  if (!old) return lowered;
   const bundleByEffect = new Map((fn.bundles ?? []).map((bundle) => [bundle.operationId, bundle]));
   const additionsBefore = new Map();
   const replacements = new Map();
   const addedValues = [];
 
-  for (const node of old.nodes) {
+  for (const node of old.nodes ?? []) {
+    if (!node) continue;
     const effectId = node.sourceEffectIds?.find((id) => bundleByEffect.has(id));
     const bundle = effectId == null ? null : bundleByEffect.get(effectId);
     if (!bundle) continue;
@@ -49,7 +51,7 @@ function repairDexControlSemantics(fn, lowered, options = {}) {
     if (!condition || condition.kind !== 'integer-comparison' || condition.arity !== 1
         || condition.compareToZero !== true || condition.signed !== true
         || condition.widthBits !== 32 || !DEX_BRANCH_OPERATORS[condition.predicate]
-        || node.inputs.length !== 1) continue;
+        || node.inputs?.length !== 1) continue;
 
     const zeroNodeId = `${node.id}:dex-zero`;
     const zeroValueId = `${zeroNodeId}:value`;
@@ -105,11 +107,11 @@ function repairDexControlSemantics(fn, lowered, options = {}) {
     ]),
   }));
   const semanticIr={...old,blocks,nodes,values:[...old.values,...addedValues]};
-  return {...lowered,semanticIr,ssa:buildSemanticSsa(semanticIr,lowered.cfg)};
+  return {...lowered,semanticIr,ssa:buildSemanticSsa(semanticIr,lowered.cfg,options)};
 }
 
 function splitDexExceptionBlocks(fn, lowered, options = {}) {
-  if (!fn.exceptionRegions?.length) return lowered;
+  if (!fn?.exceptionRegions?.length || !Array.isArray(fn.bundles) || !lowered?.cfg?.blocks?.length) return lowered;
   const bundles = [...fn.bundles].sort((a,b)=>a.bytecodeOffset-b.bytecodeOffset);
   const bundleByEffect = new Map(bundles.map(b=>[b.operationId,b]));
   const offsets = new Set(bundles.map(b=>b.bytecodeOffset));
@@ -118,6 +120,7 @@ function splitDexExceptionBlocks(fn, lowered, options = {}) {
   const normRegions = fn.exceptionRegions;
   const starts = new Set(oldBlocks.map(b=>b.off));
   for (const r of normRegions) for (const off of [r.startOffset,r.endOffset,r.handlerOffset]) if (offsets.has(off)) starts.add(off);
+  if (!oldBlocks.length) return lowered;
   const sorted=[...starts].sort((a,b)=>a-b);
   if (sorted.length===oldBlocks.length && sorted.every((x,i)=>x===oldBlocks[i].off)) return lowered;
   const ownerOf = off => {
@@ -175,7 +178,7 @@ function splitDexExceptionBlocks(fn, lowered, options = {}) {
 
 function repairDexFieldMemory(fn, lowered, options = {}) {
   const bound = new Map();
-  for(const b of fn.bundles){const m=b.memoryEffects?.[0];if(m?.bindingVersion===1)bound.set(b.operationId,{bundle:b,memory:m})}
+  for(const b of fn?.bundles??[]){const m=b?.memoryEffects?.[0];if(m?.bindingVersion===1)bound.set(b.operationId,{bundle:b,memory:m})}
   if(!bound.size)return lowered;
   const old=lowered.semanticIr, values=[...old.values], valueById=new Map(values.map(v=>[v.id,v]));
   const replacement=new Map(), additionsBefore=new Map(), additionsAfter=new Map(), repairedUnknownAddressValues=new Set();
@@ -235,7 +238,7 @@ function repairDexFieldMemory(fn, lowered, options = {}) {
 
 function repairDexArrayMemory(fn, lowered, options = {}) {
   const bound=new Map();
-  for(const b of fn.bundles){const m=b.memoryEffects?.[0];if(m?.bindingVersion===2)bound.set(b.operationId,{bundle:b,memory:m})}
+  for(const b of fn?.bundles??[]){const m=b?.memoryEffects?.[0];if(m?.bindingVersion===2)bound.set(b.operationId,{bundle:b,memory:m})}
   if(!bound.size)return lowered;
   const old=lowered.semanticIr,values=[...old.values],valueById=new Map(values.map(v=>[v.id,v]));
   const replacement=new Map(),before=new Map(),after=new Map();
@@ -293,6 +296,7 @@ function repairDexArrayTypeNodes(fn, lowered, options = {}) {
   const bundles=new Map((fn.bundles??[]).map(b=>[b.operationId,b]));
   let changed=false;
   const nodes=lowered.semanticIr.nodes.map(node=>{
+    if(!node)return node;
     const effectId=node.sourceEffectIds?.find(id=>bundles.has(id)),bundle=effectId?bundles.get(effectId):null,mn=bundle?.mnemonic;
     if(!bundle||(!DEX_SPECIAL_INTRINSICS.has(mn)&&mn!=='monitor-enter'&&mn!=='monitor-exit'))return node;
     if(node.kind==='state-read'||node.kind==='state-write'||node.kind==='load'||node.kind==='store')return node;
@@ -307,7 +311,7 @@ function repairDexArrayTypeNodes(fn, lowered, options = {}) {
 }
 
 export function overlayDexLowering(fn, lowered, options = {}) {
-  if(fn?.frontendId!=='dex')return lowered;
+  if(fn?.frontendId!=='dex'||!lowered?.semanticIr)return lowered;
   let out=repairDexControlSemantics(fn,lowered,options);
   out=splitDexExceptionBlocks(fn,out,options);
   out=repairDexFieldMemory(fn,out,options);

@@ -101,7 +101,11 @@ self.onmessage = async (e) => {
   const reqEpoch = hasEpoch ? msg.epoch : currentEpoch;
   const isOpen = msg.t === 'open';
   if (isOpen) {
-    currentEpoch = msg.epoch;
+    if (msg.epoch == null || typeof currentEpoch !== 'number') {
+      currentEpoch = msg.epoch;
+    } else if (typeof msg.epoch === 'number' && Number.isFinite(msg.epoch) && msg.epoch >= currentEpoch) {
+      currentEpoch = msg.epoch;
+    }
     if (!hasEpoch) currentEpoch = reqEpoch;
   }
   const reqKey = msg.id != null ? requestKey(reqEpoch, msg.id) : null;
@@ -293,7 +297,6 @@ let csPromise = null;
 
 function initCapstone() {
   if (cs) return Promise.resolve(cs);
-  if (csError) return Promise.reject(new Error(csError));
   if (csPromise) return csPromise;
   csPromise = (async () => {
     let M;
@@ -333,7 +336,7 @@ function initCapstone() {
     cs = { M, handle, hp, buf: 0, bufSize: 0, out };
     return cs;
   })();
-  csPromise.catch(() => { csPromise = null; });
+  csPromise.catch(() => { csPromise = null; csError = null; });
   return csPromise;
 }
 

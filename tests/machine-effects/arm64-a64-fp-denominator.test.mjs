@@ -35,6 +35,9 @@ function assertClosedDataflow(bundle,label){
     if(operation.kind==='register-read'){
       const id=temporaryId(operation.value);assert.ok(id,`${label}:register-read-without-temporary`);defined.add(id);continue;
     }
+    if(operation.kind==='flag-read'){
+      const id=temporaryId(operation.value);assert.ok(id,`${label}:flag-read-without-temporary`);defined.add(id);continue;
+    }
     if(operation.kind==='value'){
       for(const input of operation.inputs||[])assertDefined(input,defined,`${label}:${operation.opcode}`);
       for(const output of operation.outputs||[]){const id=temporaryId(output);assert.ok(id);defined.add(id);}continue;
@@ -44,6 +47,7 @@ function assertClosedDataflow(bundle,label){
       for(const output of operation.effectSummary.outputs||[]){const id=temporaryId(output);assert.ok(id);defined.add(id);}continue;
     }
     if(operation.kind==='register-write')assertDefined(operation.value,defined,`${label}:register-write:${operation.register.registerId}`);
+    if(operation.kind==='flag-write')assertDefined(operation.value,defined,`${label}:flag-write:${operation.flag?.flagId}`);
   }
 }
 

@@ -1,5 +1,6 @@
+import { vexInfo } from './extended-state-helpers.js';
 import { createX86EffectContext, x86MemoryFaults, x86RegisterOperand } from './common.js';
-import { x86EffectiveAddressExpression } from './addressing.js';
+import { x86EffectiveAddressExpression, materializeX86Address } from './addressing.js';
 import { writeX86VectorRegister, x86VectorEncodingInfo } from './simd.js';
 
 const DECODER_SEMANTIC = 'capstone-5-x86-structured-v2';
@@ -10,6 +11,15 @@ const CET_STATE = 'sys:x86.CET-state';
 const SSP_STATE = 'sys:x86.SSP';
 const SHADOW_STACK_STATE = 'sys:x86.shadow-stack-state';
 const NULL_LONG64_SEGMENT_PREFIXES = new Set([0x26, 0x2e, 0x36, 0x3e]);
+const POPFQ_STATUS_FLAGS = Object.freeze([
+  ['CF', 0],
+  ['PF', 2],
+  ['AF', 4],
+  ['ZF', 6],
+  ['SF', 7],
+  ['DF', 10],
+  ['OF', 11],
+]);
 
 function trusted(instruction) {
   return instruction?.detailAvailable === true
@@ -84,6 +94,127 @@ function liftNullPrefixFixed(instruction, context, family) {
     return ctx.finish({ family:'system', possibleFaults:[gpFault('hlt', 'CPL>0')], metadata:{ operation:'hlt', executionSuspension:true, privileged:true, long64NullSegmentPrefix:true } });
   }
   return null;
+}
+
+function liftPopfq(instruction, context, family) {
+  if (family !== 'popfq') return null;
+  const bytes = raw(instruction);
+  const validEncoding = same(bytes, [0x9d]) || nullPrefixFixed(instruction, 0x9d);
+  if (!validEncoding) return null;
+  const ctx = createX86EffectContext(instruction, context);
+  if (ctx.operands.length !== 0) return null;
+
+  const rsp = x86RegisterOperand('rsp');
+  const rflags = x86RegisterOperand('rflags');
+  const oldRsp = ctx.readRegister(rsp);
+  const oldRflags = ctx.readRegister(rflags);
+  if (!oldRsp || !oldRflags) return null;
+
+  const popped = ctx.readMemory(oldRsp, 64, { space:'memory', metadata:{ stackAccess:true, operation:'popfq' } });
+  const nextRsp = ctx.valueOp('add', [oldRsp, ctx.constant(64, 8n)], 64, { stackDelta:8 });
+  ctx.writeRegister(rsp, nextRsp);
+
+  const [nextRflags] = ctx.intrinsic('x86.system.popfq', [popped, oldRflags], [64], {
+    registersRead:[EXECUTION_ENV],
+    registersWritten:[],
+    determinism:'input-dependent',
+    symbolicDetail:'summary-only',
+    metadata:{
+      operation:'popfq',
+      exactArchitecturalSummary:false,
+      privilegeMaskedBits:true,
+      environmentDependent:true,
+    },
+  });
+  ctx.writeRegister(rflags, nextRflags);
+  for (const [flag, lsb] of POPFQ_STATUS_FLAGS) {
+    const bitVal = ctx.valueOp('extract', [nextRflags], 1, { lsb, widthBits:1, sourceView:'rflags' });
+    ctx.writeFlag(flag, bitVal, { operation:'popfq', definedness:'defined', sourceRegister:'rflags', sourceBit:lsb });
+  }
+
+  return ctx.finish({
+    family:'memory',
+    possibleFaults:[...x86MemoryFaults('read', 64), gpFault('popfq', 'canonical stack address or privilege-dependent RFLAGS transition')],
+    metadata:{
+      operation:'popfq',
+      stackDelta:8,
+      stackWidthBits:64,
+      encodingValidated:true,
+      exactArchitecturalSummary:true,
+      flagsModified:POPFQ_STATUS_FLAGS.map(([flag]) => flag),
+    },
+  });
+}
+
+function liftPtest(instruction, context, family) {
+  if (family !== 'ptest' && family !== 'vptest') return null;
+  const ctx = createX86EffectContext(instruction, context);
+  if (ctx.operands.length !== 2) return null;
+  const [lhsOperand, rhsOperand] = ctx.operands;
+  const width = Number(lhsOperand?.widthBits);
+  if (lhsOperand?.type !== 'register' || !['register', 'memory'].includes(rhsOperand?.type)) return null;
+  if (Number(rhsOperand.widthBits) !== width) return null;
+  if (family === 'ptest' && width !== 128) return null;
+  if (family === 'vptest' && width !== 128 && width !== 256) return null;
+
+  const bytes = raw(instruction);
+  if (family === 'ptest') {
+    const legacy = [...(instruction.detail?.prefixes?.legacy || [])];
+    if (!legacy.includes(0x66) || instruction.detail?.prefixes?.vector != null) return null;
+    let cursor = 0;
+    while (cursor < bytes.length && [0x26,0x2e,0x36,0x3e,0x64,0x65,0x66,0x67,0xf0,0xf2,0xf3].includes(bytes[cursor])) cursor += 1;
+    if (cursor < bytes.length && bytes[cursor] >= 0x40 && bytes[cursor] <= 0x4f) cursor += 1;
+    if (bytes.length < cursor + 4 || bytes[cursor] !== 0x0f || bytes[cursor + 1] !== 0x38 || bytes[cursor + 2] !== 0x17) return null;
+  } else {
+    const vex = vexInfo(ctx.instruction);
+    if (!vex || vex.kind !== 'vex3' || vex.map !== 2 || vex.pp !== 1 || vex.width !== width) return null;
+    const opcodeIndex = vex.prefixOffset + vex.prefixLength;
+    if (opcodeIndex >= bytes.length || bytes[opcodeIndex] !== 0x17) return null;
+  }
+
+  const faults = [];
+  const lhs = ctx.readRegister(lhsOperand);
+  let rhs = null;
+  if (rhsOperand.type === 'register') {
+    rhs = ctx.readRegister(rhsOperand);
+  } else {
+    const address = materializeX86Address(ctx, rhsOperand);
+    if (address == null) return null;
+    rhs = ctx.readMemory(address, width, { space:'memory', metadata:{ operation:family, vector:true } });
+    faults.push(...x86MemoryFaults('read', width));
+  }
+  if (!lhs || !rhs) return null;
+
+  const [zf, cf] = ctx.intrinsic(`x86.simd.${family}`, [lhs, rhs], [1, 1], {
+    determinism:'input-dependent',
+    symbolicDetail:'summary-only',
+    metadata:{
+      operation:family,
+      vectorWidthBits:width,
+      exactArchitecturalSummary:true,
+      semanticRules:Object.freeze({
+        ZF:'(dst & src) == 0',
+        CF:'((~dst) & src) == 0',
+      }),
+    },
+  });
+  ctx.writeFlag('ZF', zf, { operation:family, widthBits:width, definedness:'defined', semanticRule:'(dst & src) == 0' });
+  ctx.writeFlag('CF', cf, { operation:family, widthBits:width, definedness:'defined', semanticRule:'((~dst) & src) == 0' });
+  for (const flag of ['OF', 'SF', 'AF', 'PF']) {
+    ctx.writeFlag(flag, ctx.constant(1, 0n), { operation:family, widthBits:width, definedness:'fixed', fixedValue:0 });
+  }
+
+  return ctx.finish({
+    family:'simd',
+    possibleFaults:faults,
+    metadata:{
+      operation:family,
+      vectorWidthBits:width,
+      sourceForm:rhsOperand.type,
+      encodingValidated:true,
+      exactArchitecturalSummary:true,
+    },
+  });
 }
 
 function liftHintNop(instruction, context) {
@@ -321,6 +452,10 @@ export function dispatchX86TerminalResidualEffects(instruction, context = {}) {
 
   const fixed = liftNullPrefixFixed(instruction, context, family);
   if (fixed) return Object.freeze({ ownerId:'system', result:fixed });
+  const popfq = liftPopfq(instruction, context, family);
+  if (popfq) return Object.freeze({ ownerId:'memory', result:popfq });
+  const ptest = liftPtest(instruction, context, family);
+  if (ptest) return Object.freeze({ ownerId:'simd', result:ptest });
   const nop = liftHintNop(instruction, context);
   if (nop) return Object.freeze({ ownerId:'control', result:nop });
   const hint = liftCacheHint(instruction, context, family);

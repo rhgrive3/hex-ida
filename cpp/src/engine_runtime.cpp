@@ -512,6 +512,7 @@ HEX_WASM_EXPORT("hex_engine_decompile_arm64_ir_v2_probe")
 uint32_t hex_engine_decompile_arm64_ir_v2_probe(
     const uint32_t* words, uint32_t n, uint32_t base_lo, uint32_t base_hi) {
   if (!g_initialized) return static_cast<uint32_t>(hex::decompiler::ir::IRV2_DECODE);
+  clear_last_output();
   ScopedPageLease scratch_lease{};
   hex::Arena dynamic_scratch_arena;
   hex::Arena* active_emit = select_decomp_emit_arena(n);

@@ -330,6 +330,16 @@ export function validateWasmFunctionTypes(funcIndex, wasmModule, options = {}) {
         stack.push(addrType);
         break;
       }
+      case 0x3c: case 0x3d: case 0x3e: {
+        const memarg = decodeWasmMemarg(bytecode, pos); pos = memarg.nextOffset;
+        const naturalAlign = opcode === 0x3c ? 0 : opcode === 0x3d ? 1 : 2;
+        const mem = memoryContext?.memories?.[memarg.memoryIndex];
+        if (!mem) fail('wasm-invalid-memory-index');
+        if (!Number.isSafeInteger(memarg.align) || memarg.align < 0 || memarg.align > naturalAlign) fail('wasm-invalid-memory-alignment');
+        pop(I64, 'wasm-stack-underflow-store');
+        pop(mem.addressType === 'i64' || mem.addressType === I64 ? I64 : I32, 'wasm-stack-underflow-store');
+        break;
+      }
       case 0x41: {
         const value = decodeSleb128(bytecode, pos); pos = value.nextOffset; stack.push(I32); break;
       }

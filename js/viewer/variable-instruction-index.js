@@ -111,6 +111,7 @@ export class VariableInstructionIndex {
     this.currentPageKey=null; this.currentAddress=null;
     if(!region){this.region=null;return;}
     const start=toBigInt(region.vmAddr,'variable-viewer-region-start-required');
+    if(start<0n)throw new TypeError('variable-viewer-negative-region-start');
     const size=toBigInt(region.size,'variable-viewer-region-size-required');
     if(size<0n)throw new TypeError('variable-viewer-negative-region-size');
     this.region=Object.freeze({id:region.id??null,start,size,end:start+size});
@@ -412,10 +413,14 @@ export class VariableInstructionIndex {
   }
 
   _pageContaining(address){
-    const owners=this.knownOwners.get(BigInt(address).toString(16));
-    if(!owners||!owners.size)return null;
-    if(owners.size===1)return this.pages.get(owners.keys().next().value)||null;
-    for(const[key,page]of this.pages)if(owners.has(key))return page;
+    const target=BigInt(address);
+    const owners=this.knownOwners.get(target.toString(16));
+    if(owners&&owners.size){
+      if(owners.size===1)return this.pages.get(owners.keys().next().value)||null;
+      for(const[key,page]of this.pages)if(owners.has(key))return page;
+    }
+    const direct=this.pages.get(pageKey(this.generation,target));
+    if(direct)return direct;
     return null;
   }
 

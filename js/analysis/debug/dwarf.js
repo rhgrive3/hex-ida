@@ -47,6 +47,8 @@ const DW_TAG = Object.freeze({
   reference_type: 0x10,
   compile_unit: 0x11,
   partial_unit: 0x12,
+  type_unit: 0x41,
+  skeleton_unit: 0x4a,
   inheritance: 0x1c,
   inlined_subroutine: 0x1d,
   subrange_type: 0x21,
@@ -937,11 +939,31 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       cursor.limit = info.length;   // the unit-end advance itself is not unit-local
       continue;
     }
+    if (addressSize !== 4 && addressSize !== 8) {
+      diagnostics.push(`unsupported DWARF address size ${addressSize} at 0x${unitStart.toString(16)}`);
+      complete = false;
+      cursor.offset = unitEnd;
+      cursor.limit = info.length;
+      continue;
+    }
 
     // DWARF5 extends the common unit header according to unit_type. These bytes
     // are metadata, not DIE abbreviation codes (#3810). Reads stay unit-local so
     // truncated type signatures/type_offsets/dwo_ids fail closed.
     if (version === 5) {
+      const validUnitType = unitType === DW_UT.compile
+        || unitType === DW_UT.type
+        || unitType === DW_UT.partial
+        || unitType === DW_UT.skeleton
+        || unitType === DW_UT.split_compile
+        || unitType === DW_UT.split_type;
+      if (!validUnitType) {
+        diagnostics.push(`unsupported DWARF5 unit type 0x${unitType.toString(16)} at 0x${unitStart.toString(16)}`);
+        complete = false;
+        cursor.offset = unitEnd;
+        cursor.limit = info.length;
+        continue;
+      }
       try {
         if (unitType === DW_UT.type || unitType === DW_UT.split_type) {
           cursor.u64();
@@ -1100,11 +1122,27 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       // The unit fails closed; the remaining DIEs keep parsing so their facts
       // stay available without the result ever claiming completeness. DWARF5
       // roots are a per-unit-type contract and are validated separately.
-      if (stack.length === 0 && version < 5) {
+      if (stack.length === 0) {
         if (rootDie == null) {
           rootDie = dieOffset;
-          if (declaration.tag !== DW_TAG.compile_unit && declaration.tag !== DW_TAG.partial_unit) {
-            diagnostics.push(`unit at 0x${unitStart.toString(16)} does not start with a compilation or partial unit DIE (tag 0x${declaration.tag.toString(16)})`);
+          let validRoot = false;
+          if (version < 5) {
+            validRoot = declaration.tag === DW_TAG.compile_unit || declaration.tag === DW_TAG.partial_unit;
+          } else if (unitType === DW_UT.compile || unitType === DW_UT.split_compile) {
+            validRoot = declaration.tag === DW_TAG.compile_unit;
+          } else if (unitType === DW_UT.partial) {
+            validRoot = declaration.tag === DW_TAG.partial_unit;
+          } else if (unitType === DW_UT.skeleton) {
+            validRoot = declaration.tag === 0x4a;
+          } else if (unitType === DW_UT.type || unitType === DW_UT.split_type) {
+            validRoot = declaration.tag === 0x41;
+          }
+          if (!validRoot) {
+            diagnostics.push(
+              version < 5
+                ? `unit at 0x${unitStart.toString(16)} does not start with a compilation or partial unit DIE (tag 0x${declaration.tag.toString(16)})`
+                : `DWARF5 unit at 0x${unitStart.toString(16)} has unexpected root DIE tag 0x${declaration.tag.toString(16)} for unit type 0x${unitType.toString(16)}`
+            );
             complete = false;
             unitStructurallyMalformed = true;
           }
@@ -1509,19 +1547,27 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
       };
     }
     case DW_TAG.typedef: {
-      const target = describeType(referencedType(die, dies), dies, depth + 1, seen);
+      const specificationComplete = specificationResolved(die, dies);
+      const effectiveType = effectiveAttribute(die, DW_AT.type, dies);
+      const target = !effectiveType
+        ? (specificationComplete ? { name: 'void', widthBits: null, class: 'void', complete: true } : { name: 'unknown', complete: false })
+        : describeType(currentDebugInfoReferenceTarget(effectiveType.entry, effectiveType.owner, dies), dies, depth + 1, seen);
       return {
         name: name ?? target.name,
         aliases: [name, target.name].filter(Boolean),
         widthBits: target.widthBits ?? null,
         class: target.class ?? null,
-        complete: die.complete && target.complete,
+        complete: die.complete && specificationComplete && target.complete,
       };
     }
     case DW_TAG.const_type: case DW_TAG.volatile_type: {
-      const target = describeType(referencedType(die, dies), dies, depth + 1, seen);
+      const specificationComplete = specificationResolved(die, dies);
+      const effectiveType = effectiveAttribute(die, DW_AT.type, dies);
+      const target = !effectiveType
+        ? (specificationComplete ? { name: 'void', complete: true } : { name: 'unknown', complete: false })
+        : describeType(currentDebugInfoReferenceTarget(effectiveType.entry, effectiveType.owner, dies), dies, depth + 1, seen);
       const qualifier = die.tag === DW_TAG.const_type ? 'const' : 'volatile';
-      return { ...target, name: `${qualifier} ${target.name}`, complete: target.complete && die.complete };
+      return { ...target, name: `${qualifier} ${target.name}`, complete: target.complete && die.complete && specificationComplete };
     }
     case DW_TAG.structure_type: case DW_TAG.class_type: case DW_TAG.union_type: {
       const keyword = die.tag === DW_TAG.union_type ? 'union' : die.tag === DW_TAG.class_type ? 'class' : 'struct';
@@ -1550,7 +1596,7 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
         const count = nonNegativeSafeInteger(attributeValue(child, DW_AT.count));
         const upper = nonNegativeSafeInteger(attributeValue(child, DW_AT.upper_bound));
         if (count != null && count > 0) dims.push(count);
-        else if (upper != null && upper >= 0) dims.push(upper + 1);
+        else if (upper != null && upper >= 0 && upper < Number.MAX_SAFE_INTEGER) dims.push(upper + 1);
         else allDimsKnown = false;
       }
       if (element.class === 'array' && Array.isArray(element.dims) && element.dims.length > 0) {
@@ -2126,7 +2172,7 @@ function readExprSleb(bytes, pos) {
     result |= BigInt(b & 0x7f) << shift;
     shift += 7n;
     if ((b & 0x80) === 0) {
-      if (shift < 64n && (b & 0x40)) result -= 1n << shift;
+      if (b & 0x40) result -= 1n << shift;
       return { value: result, next: i };
     }
     if (shift > 64n) return null;
@@ -2203,6 +2249,8 @@ export function decodeDwarfLocation(exprBytes, frameBaseInfo = null, endian = 'l
       pos = add.next;
     }
     if (pos !== exprBytes.length) return null;
+    const maxAddr = addressSize === 4 ? 0xFFFFFFFFn : 0xFFFFFFFFFFFFFFFFn;
+    if (addr < 0n || addr > maxAddr) return null;
     return { kind: 'addr', address: addr, addrHex: addr.toString(16) };
   } else if (op >= DW_OP.reg0 && op <= DW_OP.reg31) {
     if (pos !== exprBytes.length) return null;
@@ -2331,7 +2379,10 @@ export function extractFunctionPrototypes(parsed) {
       : 'void';
     const signature = fnName ? `${returnType} ${fnName}(${paramList})` : `${returnType}(${paramList})`;
 
-    out[lowPcBig.toString()] = {
+    const addrKey = lowPcBig.toString();
+    const isDecl = attributeFlag(die, DW_AT.declaration);
+    if (isDecl && Object.prototype.hasOwnProperty.call(out, addrKey)) continue;
+    out[addrKey] = {
       name: fnName,
       returnType,
       params,

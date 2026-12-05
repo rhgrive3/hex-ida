@@ -1341,8 +1341,21 @@ export function inferSemanticTypes(ir, model, opts = {}) {
   }
 
   if (ret.type === 'float' || ret.type === 'double') {
+    let maxKeptGpIdx = -1;
+    for (const a of args) {
+      const m = a && /^x([0-7])$/.exec(String(a.reg || ''));
+      if (!m) continue;
+      const v = ir.args?.get?.(a.reg);
+      if (!v || v.def || hasNonRetUse(v) || passThroughRegs.has(a.reg)) {
+        const gpIdx = Number(m[1]);
+        if (gpIdx > maxKeptGpIdx) maxKeptGpIdx = gpIdx;
+      }
+    }
     const filteredArgs = args.filter((a) => {
-      if (!a || !/^x[0-7]$/.test(String(a.reg || ''))) return true;
+      const m = a && /^x([0-7])$/.exec(String(a.reg || ''));
+      if (!m) return true;
+      const gpIdx = Number(m[1]);
+      if (gpIdx <= maxKeptGpIdx) return true;
       const v = ir.args?.get?.(a.reg);
       if (!v || v.def) return true;
       return hasNonRetUse(v) || passThroughRegs.has(a.reg);

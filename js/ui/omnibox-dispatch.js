@@ -374,9 +374,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   const ql = raw.toLowerCase();
   const bookmarks = deps.bookmarkListOf ? deps.bookmarkListOf(app) : [];
   for (const bm of bookmarks) {
-    if (bm?.addr == null) continue;
+    const bmBig = safeBigInt(bm?.addr);
+    if (bmBig == null) continue;
     const tags = Array.isArray(bm?.tags) ? bm.tags.join(' ') : String(bm?.tag || '');
-    const addrStr = '0x' + safeBigInt(bm.addr)?.toString(16);
+    const addrStr = '0x' + bmBig.toString(16);
     const hay = [bm?.name, bm?.note, tags, addrStr].filter(Boolean).join(' ').toLowerCase();
     if (hay.includes(ql)) {
       bookmarkHits.push({

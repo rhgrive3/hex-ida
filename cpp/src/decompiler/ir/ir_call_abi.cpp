@@ -76,6 +76,9 @@ void materialize_call_abi(
       out.fp_ret_mask |= (1u << classified_ret.regs[i].index);
     }
   }
+  if (out.ret.swift_throws && out.ret.swift_error_reg < 31u) {
+    out.gp_ret_mask |= (1u << out.ret.swift_error_reg);
+  }
   if (out.ret.kind == CallReturnKind::SRET_X8) {
     out.uses_x8_sret = true;
     out.gp_arg_mask |= (1u << 8);
@@ -242,7 +245,16 @@ HexStatus emit_call_abi_to_ir(
       mat.ret.kind != CallReturnKind::UNKNOWN) {
     for (uint8_t r = 0u; r < mat.ret.reg_count && r < hex::abi::kMaxClassifierPieces; ++r) {
       const uint32_t reg_id = encode_ir_reg_id(mat.ret.regs[r]);
-      const uint32_t ret_val = (r == 0u) ? primary_ret_var : next_var++;
+      uint32_t ret_val = primary_ret_var;
+      if (r > 0u) {
+        ret_val = next_var++;
+        uint32_t rd_inst = HEX_IR_NONE;
+        const HexStatus rst = store.add_inst(
+            ir_handle, block_id, HEX_IR_OP_STATE_READ, 0u,
+            ret_val, HEX_IR_NONE, HEX_IR_NONE, HEX_IR_NONE,
+            static_cast<uint64_t>(reg_id), &rd_inst);
+        if (rst != HEX_OK) return rst;
+      }
       mat.ret.ir_value_ids[r] = ret_val;
       uint32_t wr_inst = HEX_IR_NONE;
       const uint16_t wr_flags = (r == 0u) ? call_flags : 0u;
@@ -254,9 +266,15 @@ HexStatus emit_call_abi_to_ir(
     }
   }
 
-  // 5. If Swift throwing call, materialize x21 error output state write.
+  // 5. If Swift throwing call, materialize x21 error output definition and state write.
   if (mat.ret.swift_throws && mat.ret.swift_error_reg == 21u) {
     const uint32_t err_var = next_var++;
+    uint32_t rd_inst = HEX_IR_NONE;
+    const HexStatus rst = store.add_inst(
+        ir_handle, block_id, HEX_IR_OP_STATE_READ, 0u,
+        err_var, HEX_IR_NONE, HEX_IR_NONE, HEX_IR_NONE,
+        21ULL, &rd_inst);
+    if (rst != HEX_OK) return rst;
     uint32_t wr_inst = HEX_IR_NONE;
     const HexStatus st = store.add_inst(
         ir_handle, block_id, HEX_IR_OP_STATE_WRITE, 0u,

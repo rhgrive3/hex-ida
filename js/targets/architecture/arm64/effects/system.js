@@ -1,5 +1,6 @@
 import {
   createBitVectorValue,
+  createFlagValue,
   createIntrinsicEffectSummary,
   createMachineEffectBundle,
   createMachineOperation,
@@ -56,6 +57,10 @@ const PSTATE_IMMEDIATE_CRM_DOMAINS = new Map([
   ['svcrsm', [0x2, 0x3]],
   ['svcrza', [0x4, 0x5]],
   ['svcrsmza', [0x6, 0x7]],
+  ['svcrm', [0x0, 0x1]],
+]);
+const PSTATE_IMMEDIATE_ONLY_FIELDS = new Set([
+  'daifset', 'daifclr', 'svcrsm', 'svcrza', 'svcrsmza', 'svcrm',
 ]);
 
 // An exception or implementation-defined system operation crosses an opaque
@@ -243,7 +248,7 @@ function nzcvFlagId(flag) { return `NZCV.${flag}`; }
 function readNzcvFlags(operations, prefix) {
   return ['N','Z','C','V'].map((flag) => {
     const value=temp(`${prefix}:${flag}`,createBitVectorValue(1));
-    operations.push(createMachineOperation({kind:'register-read',register:createRegisterValue(nzcvFlagId(flag),1),value,metadata:{architecturalState:'PSTATE.NZCV',flag}}));
+    operations.push(createMachineOperation({kind:'flag-read',flag:createFlagValue(nzcvFlagId(flag),1),value,metadata:{architecturalState:'PSTATE.NZCV',flag}}));
     return value;
   });
 }
@@ -252,7 +257,7 @@ function writeNzcvFlags(operations, packed, prefix) {
   for (const flag of ['N','Z','C','V']) {
     const value=temp(`${prefix}:${flag}`,createBitVectorValue(1));
     operations.push(createMachineOperation({kind:'value',opcode:'extract-bit',inputs:[packed],outputs:[value],metadata:{bit:positions[flag],widthBits:64,architecturalState:'PSTATE.NZCV',flag}}));
-    operations.push(createMachineOperation({kind:'register-write',register:createRegisterValue(nzcvFlagId(flag),1),value,metadata:{architecturalState:'PSTATE.NZCV',flag}}));
+    operations.push(createMachineOperation({kind:'flag-write',flag:createFlagValue(nzcvFlagId(flag),1),value,metadata:{architecturalState:'PSTATE.NZCV',flag}}));
   }
 }
 
@@ -595,7 +600,7 @@ function msrOperandShapeValid(ops) {
   if (ops.length !== 2) return false;
   const sys = sysRegText(ops[0]);
   if (!sys) return false;
-  if (isSystemXt(ops[1])) return true;
+  if (isSystemXt(ops[1])) return !PSTATE_IMMEDIATE_ONLY_FIELDS.has(sys);
   return msrPstateImmediateShapeValid(sys, ops[1]);
 }
 function maintenanceOperandShapeValid(mnemonic, ops) {
@@ -651,7 +656,8 @@ function operandShapeFailure(instruction, mnemonic, ops) {
     return kind != null && ['c','j','jc'].includes(kind) ? null : { reason:'bti-target-invalid', categories:['faults','other'] };
   }
   if (mnemonic === 'mrs') {
-    return ops.length === 2 && isSystemXt(ops[0]) && sysRegText(ops[1])
+    const sys = sysRegText(ops[1]);
+    return ops.length === 2 && isSystemXt(ops[0]) && sys && !PSTATE_IMMEDIATE_ONLY_FIELDS.has(sys)
       ? null
       : { reason:'mrs-operand-shape-invalid', categories:['registers','faults','other'] };
   }

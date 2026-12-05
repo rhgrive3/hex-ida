@@ -91,7 +91,11 @@ export function scorePackAgainstFingerprint(pack, fp) {
   }
 
   // Optional libc check for runtime packs
-  if (rules.libc && fp.libc && rules.libc.toLowerCase() !== fp.libc.toLowerCase()) {
+  if (
+    typeof rules.libc === 'string' && rules.libc &&
+    typeof fp.libc === 'string' && fp.libc &&
+    rules.libc.toLowerCase() !== fp.libc.toLowerCase()
+  ) {
     return {
       score: 0,
       breakdown: { platform: 0, version: 0, dylib: 0, hint: 0 },
@@ -132,8 +136,8 @@ export function scorePackAgainstFingerprint(pack, fp) {
   // 3. Dylib / DT_NEEDED match score [0..300]
   let sDylib = 0;
   const requiredDylibs = Array.isArray(rules.dylibs) ? rules.dylibs : [];
-  if (requiredDylibs.length > 0 && fp.dylibs && fp.dylibs.length > 0) {
-    const lowerDylibs = fp.dylibs.map((d) => d.toLowerCase());
+  if (requiredDylibs.length > 0 && Array.isArray(fp.dylibs) && fp.dylibs.length > 0) {
+    const lowerDylibs = fp.dylibs.filter((d) => typeof d === 'string').map((d) => d.toLowerCase());
     let hits = 0;
     for (const pat of requiredDylibs) {
       const lp = String(pat).toLowerCase();
@@ -147,8 +151,8 @@ export function scorePackAgainstFingerprint(pack, fp) {
   // 4. Hint match score [0..100]
   let sHint = 0;
   const requiredHints = Array.isArray(rules.hints) ? rules.hints : [];
-  if (requiredHints.length > 0 && fp.hints && fp.hints.length > 0) {
-    const fpHintSet = new Set(fp.hints.map((h) => h.toLowerCase()));
+  if (requiredHints.length > 0 && Array.isArray(fp.hints) && fp.hints.length > 0) {
+    const fpHintSet = new Set(fp.hints.filter((h) => typeof h === 'string').map((h) => h.toLowerCase()));
     let hits = 0;
     for (const h of requiredHints) {
       if (fpHintSet.has(String(h).toLowerCase())) hits++;

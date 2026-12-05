@@ -810,6 +810,7 @@ export class BinaryImage {
   }
 
   archAt(address) {
+    if (this.metadata?.loadConfig?.chpeCodeMapInvalid) return null;
     if (this.metadata?.hybrid || this.metadata?.isHybrid) {
       if (!Array.isArray(this.chpeCodeMap) || this.chpeCodeMap.length === 0) {
         return null;

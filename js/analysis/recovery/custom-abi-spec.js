@@ -30,8 +30,15 @@ export const CUSTOM_ABI_PIN_MASK = 0x0007ffff;
 
 function toBigIntVa(v) {
   if (typeof v === 'bigint') return v;
-  if (typeof v === 'number') return BigInt(Math.trunc(v));
-  if (typeof v === 'string') return BigInt(v.trim());
+  if (typeof v === 'number') return Number.isFinite(v) ? BigInt(Math.trunc(v)) : 0n;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!/^[+-]?(?:0[xX][0-9a-fA-F]+|\d+)$/.test(s)) return 0n;
+    const neg = s.startsWith('-');
+    const body = neg || s.startsWith('+') ? s.slice(1) : s;
+    const mag = BigInt(body);
+    return neg ? -mag : mag;
+  }
   return 0n;
 }
 
@@ -92,7 +99,9 @@ function parseLocationToken(locExpr, archAdapter) {
 
   // Pair location: e.g. `x0:x1` or `v0:v1`
   if (raw.includes(':')) {
-    const [loTok, hiTok] = raw.split(':').map((s) => s.trim());
+    const parts = raw.split(':').map((s) => s.trim());
+    if (parts.length !== 2) return { ok: false, reason: 'invalid_pair_location' };
+    const [loTok, hiTok] = parts;
     const loRes = parseLocationToken(loTok, archAdapter);
     const hiRes = parseLocationToken(hiTok, archAdapter);
     if (!loRes.ok || !hiRes.ok) return { ok: false, reason: 'invalid_pair_location' };
@@ -319,9 +328,30 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
     return { ok: false, reason: 'arg_count_out_of_range' };
   }
   const spPurgeBytes = Number(spec.spPurgeBytes ?? 0);
-  if (!Number.isInteger(spPurgeBytes) || spPurgeBytes < 0 || spPurgeBytes % 16 !== 0) {
+  if (!Number.isInteger(spPurgeBytes) || spPurgeBytes < 0 || spPurgeBytes > 65535 || spPurgeBytes % 16 !== 0) {
     return { ok: false, reason: 'sp_purge_not_16b_aligned' };
   }
+
+  const isFpOrLr = (reg) =>
+    archAdapter && typeof archAdapter.isFrameOrLinkReg === 'function'
+      ? Boolean(archAdapter.isFrameOrLinkReg(reg))
+      : reg === 29 || reg === 30;
+
+  const isValidWidthForKind = (kind, width) => {
+    if (kind === ABI_LOC_KIND.GPR) return width === 1 || width === 2 || width === 4 || width === 8;
+    if (kind === ABI_LOC_KIND.GPR_PAIR || kind === ABI_LOC_KIND.FPR_PAIR) return width === 8 || width === 16;
+    if (kind === ABI_LOC_KIND.FPR_SIMD || kind === ABI_LOC_KIND.STACK) {
+      return width === 1 || width === 2 || width === 4 || width === 8 || width === 16;
+    }
+    return false;
+  };
+
+  const resolveLocWidth = (loc, kind) => {
+    if (loc.byteWidth === undefined) {
+      return kind === ABI_LOC_KIND.GPR_PAIR || kind === ABI_LOC_KIND.FPR_PAIR ? 16 : 8;
+    }
+    return Number(loc.byteWidth);
+  };
 
   const validateLoc = (loc, isArg) => {
     if (!loc) return { ok: false, reason: 'missing_loc' };
@@ -329,7 +359,13 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
     if (!Number.isInteger(kind) || kind < 0 || kind > ABI_LOC_KIND.STACK) {
       return { ok: false, reason: 'invalid_loc_kind' };
     }
-    if (kind === ABI_LOC_KIND.NONE) return { ok: true };
+    if (kind === ABI_LOC_KIND.NONE) {
+      return isArg ? { ok: false, reason: 'arg_loc_none_forbidden' } : { ok: true };
+    }
+    const width = resolveLocWidth(loc, kind);
+    if (!Number.isInteger(width) || !isValidWidthForKind(kind, width)) {
+      return { ok: false, reason: 'invalid_byte_width' };
+    }
     if (kind === ABI_LOC_KIND.STACK) {
       const off = Number(loc.spOffset ?? -1);
       if (!Number.isInteger(off) || off < 0 || off > 4096) {
@@ -346,11 +382,8 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
       return { ok: false, reason: 'sp_reg_forbidden' };
     }
     if (
-      isArg &&
       (kind === ABI_LOC_KIND.GPR || kind === ABI_LOC_KIND.GPR_PAIR) &&
-      archAdapter &&
-      typeof archAdapter.isFrameOrLinkReg === 'function' &&
-      archAdapter.isFrameOrLinkReg(r) &&
+      isFpOrLr(r) &&
       ((loc.locFlags ?? 0) & ABI_LOC_FLAGS.ALLOW_FP_LR) === 0
     ) {
       return { ok: false, reason: 'fp_lr_requires_allow_flag' };
@@ -364,11 +397,8 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
         return { ok: false, reason: 'sp_reg_forbidden' };
       }
       if (
-        isArg &&
         kind === ABI_LOC_KIND.GPR_PAIR &&
-        archAdapter &&
-        typeof archAdapter.isFrameOrLinkReg === 'function' &&
-        archAdapter.isFrameOrLinkReg(rHi) &&
+        isFpOrLr(rHi) &&
         ((loc.locFlags ?? 0) & ABI_LOC_FLAGS.ALLOW_FP_LR) === 0
       ) {
         return { ok: false, reason: 'fp_lr_requires_allow_flag' };
@@ -383,6 +413,7 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
   }
 
   const seenRegs = new Set();
+  const seenStackSlots = [];
   const argLocs = spec.argLocs || [];
   for (let i = 0; i < argCount; i++) {
     const loc = argLocs[i];
@@ -406,6 +437,15 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
         if (seenRegs.has(k2)) return { ok: false, reason: `duplicate_register:${k2}` };
         seenRegs.add(k2);
       }
+    } else if (loc.locKind === ABI_LOC_KIND.STACK) {
+      const lo = Number(loc.spOffset);
+      const hi = lo + resolveLocWidth(loc, ABI_LOC_KIND.STACK);
+      for (const slot of seenStackSlots) {
+        if (lo < slot.hi && slot.lo < hi) {
+          return { ok: false, reason: `overlapping_stack_slot:${lo}` };
+        }
+      }
+      seenStackSlots.push({ lo, hi });
     }
   }
 
@@ -463,10 +503,15 @@ export function projectCustomAbiToSig16(spec, inoutSig16 = {}, inoutPinMask = 0,
 
 function writeAbiLoc(dv, offset, loc) {
   const l = loc || emptyAbiLoc();
-  dv.setUint8(offset + 0, (l.locKind ?? 0) & 0xff);
+  const kind = (l.locKind ?? 0) & 0xff;
+  const fallbackWidth =
+    kind === ABI_LOC_KIND.NONE
+      ? 0
+      : (kind === ABI_LOC_KIND.GPR_PAIR || kind === ABI_LOC_KIND.FPR_PAIR ? 16 : 8);
+  dv.setUint8(offset + 0, kind);
   dv.setUint8(offset + 1, (l.regId ?? 0xff) & 0xff);
   dv.setUint8(offset + 2, (l.regIdHi ?? 0xff) & 0xff);
-  dv.setUint8(offset + 3, (l.byteWidth ?? 0) & 0xff);
+  dv.setUint8(offset + 3, (l.byteWidth === undefined ? fallbackWidth : l.byteWidth) & 0xff);
   dv.setInt16(offset + 4, l.spOffset ?? 0, true);
   dv.setUint16(offset + 6, (l.locFlags ?? 0) & 0xffff, true);
 }

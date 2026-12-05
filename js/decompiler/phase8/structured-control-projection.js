@@ -740,7 +740,14 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
     const isRemovableTailJumpToJoin = (node) => {
       if (!fallthroughIsJoin) return false;
       if (node.kind !== 'stmt' || typeof node.text !== 'string') return false;
-      if (!textJumpsToAddress(node.text, joinAddress)) return false;
+      const stripped = stripTrailingComments(node.text);
+      const pureGoto = /^goto\s+loc_([0-9a-fA-F]+)\s*;$/.exec(stripped);
+      if (!pureGoto) return false;
+      try {
+        if (BigInt(`0x${pureGoto[1]}`) !== joinAddress) return false;
+      } catch {
+        return false;
+      }
       const blockIndex = blockOfNode(node, result.ir, opts, projIndex);
       const block = partition.byIndex.get(blockIndex);
       return Array.isArray(block?.succ) && block.succ.length === 1 && block.succ[0] === join;
@@ -762,8 +769,14 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
         if (!isArmNode(node, blocks)) continue;
         const blockIndex = blockOfNode(node, result.ir, opts, projIndex);
         if (node.kind === 'label' && blockIndex === root) continue;
-        if (isRemovableTailJumpToJoin(node)) continue;
         stmts.push(node);
+      }
+      let tailIdx = stmts.length - 1;
+      while (tailIdx >= 0 && (stmts[tailIdx]?.kind === 'blank' || stmts[tailIdx]?.kind === 'comment' || !String(stmts[tailIdx]?.text || '').trim())) {
+        tailIdx -= 1;
+      }
+      if (tailIdx >= 0 && isRemovableTailJumpToJoin(stmts[tailIdx])) {
+        stmts.splice(tailIdx, 1);
       }
       return stmts;
     };
@@ -786,6 +799,8 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
 
     const indentedIfStmts = ifArmStmts.map(n => {
       const copy = { ...n, indent: (n.indent ?? entryIndent) + 1 };
+      const history = readSemanticControlLineHistory(n, result.ir);
+      if (history) registerSemanticControlLineHistory(copy, history);
       carryNodeExpressionHistory(n, copy, result.ir);
       return copy;
     });
@@ -803,6 +818,8 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
       };
       const indentedElseStmts = elseArmStmts.map(n => {
         const copy = { ...n, indent: (n.indent ?? entryIndent) + 1 };
+        const history = readSemanticControlLineHistory(n, result.ir);
+        if (history) registerSemanticControlLineHistory(copy, history);
         carryNodeExpressionHistory(n, copy, result.ir);
         return copy;
       });
@@ -850,7 +867,7 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
       }
     }
     if (entryHasBlockBranch) continue;
-    if (isOneSided && !fallthroughIsJoin && !keptEntryJumpToJoin) continue;
+    if (!fallthroughIsJoin && (!isOneSided || !keptEntryJumpToJoin)) continue;
     // 2. Arm nodes (statements were extracted and will be re-inserted)
     for (const node of workingBody) {
       if (isArmNode(node, armBlocks)) {
@@ -1035,10 +1052,33 @@ export function applyStructuredControlProjection(result, analysis, opts = {}) {
   }
 
   if (result.phase8Projection) {
+    const provenanceTransforms = adoptedRecords.map((rec) => {
+      if (rec && typeof rec.kind === 'string' && rec.kind.length > 0 && typeof rec.proof === 'string' && rec.proof.length > 0 && rec.origin && Array.isArray(rec.targets)) {
+        return rec;
+      }
+      const hist = rec?.originHistory;
+      const beforeSrc = hist?.before ?? {};
+      const proof = typeof rec?.evidence === 'string'
+        ? rec.evidence
+        : (typeof rec?.evidence?.kind === 'string' && rec.evidence.kind.length > 0 ? rec.evidence.kind : 'canonical-structuring-facts-adoption');
+      return Object.freeze({
+        ...rec,
+        kind: 'structured-control-projection',
+        proof,
+        origin: Object.freeze({
+          addresses: Object.freeze([...(beforeSrc.addresses ?? [])]),
+          rows: Object.freeze([...(beforeSrc.rows ?? [])]),
+          ir: Object.freeze([...(beforeSrc.ir ?? [])]),
+          ssaDefs: Object.freeze([...(beforeSrc.ssaDefs ?? [])]),
+          ssaUses: Object.freeze([...(beforeSrc.ssaUses ?? [])]),
+        }),
+        targets: Object.freeze([]),
+      });
+    });
     updatedResult.phase8Projection = {
       ...result.phase8Projection,
-      transformCount: (result.phase8Projection.transformCount || 0) + adoptedRecords.length,
-      transforms: Object.freeze([...(result.phase8Projection.transforms || []), ...adoptedRecords]),
+      transformCount: (result.phase8Projection.transformCount || 0) + provenanceTransforms.length,
+      transforms: Object.freeze([...(result.phase8Projection.transforms || []), ...provenanceTransforms]),
     };
   }
 

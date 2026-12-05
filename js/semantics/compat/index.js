@@ -399,6 +399,7 @@ function bundleTargets(bundle) {
 }
 function conditionalFallthroughTarget(control, instructionId) {
   if (control.fallthrough != null) return control.fallthrough;
+  if (Array.isArray(control.targets) && control.targets.length >= 2) return control.targets[1];
   return { kind: 'fallthrough-continuation', instructionId };
 }
 function semanticEdgeKind(node, index) {
@@ -416,7 +417,9 @@ function filterUnresolvedConditionalFallthrough(fragment, bundle, controlTargets
   const rawTargets = control.targets?.length
     ? [...control.targets]
     : control.target == null ? [] : [control.target];
-  rawTargets.push(conditionalFallthroughTarget(control, bundle.instructionId));
+  if (control.fallthrough != null || rawTargets.length < 2) {
+    rawTargets.push(conditionalFallthroughTarget(control, bundle.instructionId));
+  }
   const fallthrough = rawTargets[rawTargets.length - 1];
   const fallthroughAddress = targetAddress(fallthrough);
   const resolved = fallthroughAddress != null

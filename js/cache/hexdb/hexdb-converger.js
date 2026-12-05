@@ -480,4 +480,18 @@ export class HexDbConverger {
     this._disposed = true;
     this._setState(CONVERGER_STATE.DISPOSED);
   }
+
+  reset() {
+    this.stop();
+    this._queue.length = 0;
+    this._manualPaused = false;
+    this._batchesSinceCheckpoint = 0;
+    this._completedCount = 0;
+    this._totalQueued = 0;
+    this._consecutiveErrors = 0;
+    this._inFlight = false;
+    this._checkpointInFlight = false;
+    this._checkpointPending = false;
+    this._setState(CONVERGER_STATE.IDLE);
+  }
 }

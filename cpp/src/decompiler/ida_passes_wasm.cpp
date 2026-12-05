@@ -15,6 +15,23 @@ struct Str {
 static inline bool is_ws(char c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
 }
+static inline bool has_non_ascii_ws(const char* p, uint32_t n) {
+  for (uint32_t i = 0; i < n; ++i) {
+    uint8_t b0 = static_cast<uint8_t>(p[i]);
+    if (b0 < 0x80u) continue;
+    if (b0 == 0xC2u && i + 1u < n && static_cast<uint8_t>(p[i + 1u]) == 0xA0u) return true;
+    if (b0 == 0xE1u && i + 2u < n && static_cast<uint8_t>(p[i + 1u]) == 0x9Au && static_cast<uint8_t>(p[i + 2u]) == 0x80u) return true;
+    if (b0 == 0xE2u && i + 2u < n) {
+      uint8_t b1 = static_cast<uint8_t>(p[i + 1u]);
+      uint8_t b2 = static_cast<uint8_t>(p[i + 2u]);
+      if (b1 == 0x80u && ((b2 >= 0x80u && b2 <= 0x8Au) || b2 == 0xA8u || b2 == 0xA9u || b2 == 0xAFu)) return true;
+      if (b1 == 0x81u && b2 == 0x9Fu) return true;
+    }
+    if (b0 == 0xE3u && i + 2u < n && static_cast<uint8_t>(p[i + 1u]) == 0x80u && static_cast<uint8_t>(p[i + 2u]) == 0x80u) return true;
+    if (b0 == 0xEFu && i + 2u < n && static_cast<uint8_t>(p[i + 1u]) == 0xBBu && static_cast<uint8_t>(p[i + 2u]) == 0xBFu) return true;
+  }
+  return false;
+}
 static inline bool is_alpha(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
@@ -690,7 +707,8 @@ static bool has_i32_of_u64_cast(Str expanded) {
 }
 
 static int32_t match_magic_division_impl(Str expanded, char* out_buf, uint32_t out_cap, uint32_t* out_len, uint32_t depth) {
-  if (expanded.n == 0 || expanded.n > 1024u || depth > 2u) return 0;
+  if (expanded.n == 0 || depth > 2u) return 0;
+  if (expanded.n > 1024u) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
   char flat_buf[1024];
   uint32_t fn = strip_for_division(expanded, flat_buf, sizeof(flat_buf));
   Str flat{flat_buf, fn};
@@ -1438,6 +1456,7 @@ __attribute__((noinline)) static int32_t mask_impl(
     HexIdaSpan* out_lits,
     uint32_t out_lits_cap,
     HexIdaMaskOut* out_meta) {
+  if (has_non_ascii_ws(text.p, text.n)) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
   bool special = false;
   for (uint32_t i = 0; i < text.n; ++i) {
     char c = text.p[i];

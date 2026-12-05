@@ -122,41 +122,50 @@ bool ensure_committed(uint32_t end_offset) {
 
 #if defined(__wasm__)
   const size_t max_size_t = static_cast<size_t>(-1);
+  const size_t cur_pages = static_cast<size_t>(__builtin_wasm_memory_size(0));
+  size_t cur_mem = cur_pages * 65536u;
+  const size_t expected_frontier =
+      static_cast<size_t>(g_type_arena.base_addr) + static_cast<size_t>(g_type_arena.committed_bytes);
+  if (cur_mem != expected_frontier) {
+    if (g_type_arena.committed_bytes == 0u) {
+      g_type_arena.base_addr = static_cast<uintptr_t>(cur_mem);
+    } else {
+      // Another allocator (e.g. JS WasmPageBroker) grew linear memory beyond
+      // our committed frontier; fail closed instead of overlapping those pages.
+      return false;
+    }
+  }
   if (static_cast<size_t>(end_offset) > max_size_t - static_cast<size_t>(g_type_arena.base_addr)) {
     return false;
   }
-  const size_t required_mem = static_cast<size_t>(g_type_arena.base_addr) + end_offset;
-  size_t cur_mem = static_cast<size_t>(__builtin_wasm_memory_size(0)) * 65536u;
+  const size_t need_bytes = static_cast<size_t>(end_offset - g_type_arena.committed_bytes);
+  const size_t exact_pages = (need_bytes + 65535u) / 65536u;
+  const size_t chunk_pages = ((exact_pages + 15u) / 16u) * 16u;
+  const size_t max_remaining =
+      static_cast<size_t>(g_type_arena.limits.type_arena_max_bytes - g_type_arena.committed_bytes);
+  const size_t max_grow_pages = (max_remaining + 65535u) / 65536u;
+  size_t grow_pages = (chunk_pages <= max_grow_pages) ? chunk_pages : exact_pages;
 
-  if (required_mem > cur_mem) {
-    const size_t diff = required_mem - cur_mem;
-    const size_t exact_pages = (diff + 65535u) / 65536u;
-    const size_t chunk_pages = ((exact_pages + 15u) / 16u) * 16u;
-    const size_t arena_ceiling =
-        static_cast<size_t>(g_type_arena.base_addr) + g_type_arena.limits.type_arena_max_bytes;
-    const size_t max_grow_pages =
-        (arena_ceiling > cur_mem) ? ((arena_ceiling - cur_mem + 65535u) / 65536u) : exact_pages;
-    const size_t grow_pages = (chunk_pages <= max_grow_pages) ? chunk_pages : exact_pages;
-
-    if (__builtin_wasm_memory_grow(0, static_cast<int32_t>(grow_pages)) < 0) {
-      if (grow_pages != exact_pages) {
-        if (__builtin_wasm_memory_grow(0, static_cast<int32_t>(exact_pages)) < 0) {
-          return false;
-        }
-      } else {
+  int32_t prev_pages = __builtin_wasm_memory_grow(0, static_cast<int32_t>(grow_pages));
+  if (prev_pages < 0) {
+    if (grow_pages != exact_pages) {
+      grow_pages = exact_pages;
+      prev_pages = __builtin_wasm_memory_grow(0, static_cast<int32_t>(grow_pages));
+      if (prev_pages < 0) {
         return false;
       }
+    } else {
+      return false;
     }
-    cur_mem = static_cast<size_t>(__builtin_wasm_memory_size(0)) * 65536u;
   }
-
-  size_t avail = (cur_mem > static_cast<size_t>(g_type_arena.base_addr))
-                     ? (cur_mem - static_cast<size_t>(g_type_arena.base_addr))
-                     : 0u;
-  if (avail > g_type_arena.limits.type_arena_max_bytes) {
-    avail = g_type_arena.limits.type_arena_max_bytes;
+  if (static_cast<size_t>(prev_pages) != cur_pages) {
+    return false;
   }
-  g_type_arena.committed_bytes = static_cast<uint32_t>(avail);
+  size_t next_committed = static_cast<size_t>(g_type_arena.committed_bytes) + grow_pages * 65536u;
+  if (next_committed > g_type_arena.limits.type_arena_max_bytes) {
+    next_committed = g_type_arena.limits.type_arena_max_bytes;
+  }
+  g_type_arena.committed_bytes = static_cast<uint32_t>(next_committed);
   return end_offset <= g_type_arena.committed_bytes;
 #else
   return end_offset <= g_type_arena.committed_bytes;

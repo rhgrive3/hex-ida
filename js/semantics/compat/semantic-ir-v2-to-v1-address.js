@@ -147,9 +147,10 @@ function lowerAddress(valueId, context, active, depth = 0) {
     const leftConst = leftNode?.kind === 'const' ? constantPayload(leftNode) : null;
     const rightConst = rightNode?.kind === 'const' ? constantPayload(rightNode) : null;
 
+    const outputBits = valuesById.get(valueId)?.bits ?? null;
     if (rightConst != null) {
       const left = lowerAddress(leftId, context, active, depth + 1) ?? baseLeaf(leftId, context);
-      if (left && left.precise) {
+      if (left && left.precise && (outputBits == null || left.addressWidthBits == null || outputBits === left.addressWidthBits)) {
         const addressBits = Math.max(1, Number(left.addressWidthBits || 64));
         const signedOffset = BigInt.asIntN(addressBits, rightConst);
         const delta = producer.operator === 'sub' ? -signedOffset : signedOffset;
@@ -157,7 +158,7 @@ function lowerAddress(valueId, context, active, depth = 0) {
       }
     } else if (producer.operator === 'add' && leftConst != null) {
       const right = lowerAddress(rightId, context, active, depth + 1) ?? baseLeaf(rightId, context);
-      if (right && right.precise) {
+      if (right && right.precise && (outputBits == null || right.addressWidthBits == null || outputBits === right.addressWidthBits)) {
         const addressBits = Math.max(1, Number(right.addressWidthBits || 64));
         const signedOffset = BigInt.asIntN(addressBits, leftConst);
         result = { ...right, disp: (right.disp ?? 0n) + signedOffset, origin: mergeOrigins(right.origin, producer.origin, leftNode.origin, semanticValue?.origin) };

@@ -128,6 +128,7 @@ export function parseJvm(bytes,options={}){
     const nameAndType=parseNameAndTypeDescriptor(entry.nameAndTypeIndex,method?'method':'field','jvm-invalid-cp-memberref-name-and-type-index');
     const name=requireMemberName(nameAndType.nameIndex,'jvm-invalid-cp-memberref-name',{method});
     if(entry.tag===10&&name==='<clinit>')fail('jvm-invalid-cp-memberref-name');
+    if(entry.tag===11&&(name==='<init>'||name==='<clinit>'))fail('jvm-invalid-cp-memberref-name');
     // JVMS §4.4.2: a CONSTANT_Methodref_info named <init> must have a
     // return-void descriptor; OpenJDK rejects violators with
     // ClassFormatError even when the reference is never resolved (#7405).
@@ -137,7 +138,7 @@ export function parseJvm(bytes,options={}){
     case 7:requireClassName(i,'jvm-invalid-cp-class-name-index');break;
     case 8:requireCp(entry.stringIndex,1,'jvm-invalid-cp-string-index');break;
     case 9:case 10:case 11:validateMemberRef(entry);break;
-    case 12:{requireCp(entry.nameIndex,1,'jvm-invalid-cp-nameandtype-name-index');const descriptorIndex=entry.descriptorIndex;requireUtf8(descriptorIndex,'jvm-invalid-cp-nameandtype-descriptor-index');let valid=false;try{parseFieldDescriptorAt(descriptorIndex);valid=true;}catch{}if(!valid){try{parseMethodDescriptorAt(descriptorIndex);valid=true;}catch{}}if(!valid)fail('jvm-invalid-cp-nameandtype-descriptor');break;}
+    case 12:{const ntName=requireUtf8(entry.nameIndex,'jvm-invalid-cp-nameandtype-name-index');const descriptorIndex=entry.descriptorIndex;requireUtf8(descriptorIndex,'jvm-invalid-cp-nameandtype-descriptor-index');let isFieldDesc=false,isMethodDesc=false;try{parseFieldDescriptorAt(descriptorIndex);isFieldDesc=true;}catch{}if(!isFieldDesc){try{parseMethodDescriptorAt(descriptorIndex);isMethodDesc=true;}catch{}}if(!isFieldDesc&&!isMethodDesc)fail('jvm-invalid-cp-nameandtype-descriptor');if(!isValidUnqualifiedName(ntName,{method:isMethodDesc}))fail('jvm-invalid-cp-nameandtype-name');break;}
     case 15:{const kind=entry.referenceKind;if(!Number.isInteger(kind)||kind<1||kind>9)fail('jvm-invalid-cp-methodhandle-reference-kind');let tags;if(kind>=1&&kind<=4)tags=[9];else if(kind===9)tags=[11];else if((kind===6||kind===7)&&majorVersion>=52)tags=[10,11];else tags=[10];const target=requireCpOneOf(entry.referenceIndex,tags,'jvm-invalid-cp-methodhandle-reference-index');if(kind>=5){const nameAndType=requireCp(target.nameAndTypeIndex,12,'jvm-invalid-cp-methodhandle-name-and-type-index');const name=requireUtf8(nameAndType.nameIndex,'jvm-invalid-cp-methodhandle-name-index');if((kind===8&&name!=='<init>')||(kind!==8&&(name==='<init>'||name==='<clinit>')))fail('jvm-invalid-cp-methodhandle-target-name');}break;}
     case 16:{requireUtf8(entry.descriptorIndex,'jvm-invalid-cp-methodtype-descriptor-index');parseMethodDescriptorAt(entry.descriptorIndex);break;}
     case 17:{const nat=parseNameAndTypeDescriptor(entry.nameAndTypeIndex,'field','jvm-invalid-cp-dynamic-name-and-type-index');const name=requireMemberName(nat.nameIndex,'jvm-invalid-cp-dynamic-name',{method:false});if(name==='<init>'||name==='<clinit>')fail('jvm-invalid-cp-dynamic-name');break;}

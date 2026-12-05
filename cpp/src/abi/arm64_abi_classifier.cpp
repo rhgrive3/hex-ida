@@ -145,7 +145,10 @@ inline bool has_aggregate_spelling(const char* type, const char* cls) {
 inline bool has_fp_prefix(const char* type) {
   return str_starts_with_ci(type, "float") ||
          str_starts_with_ci(type, "double") ||
-         str_starts_with_ci(type, "__fp16");
+         str_starts_with_ci(type, "long double") ||
+         str_starts_with_ci(type, "__fp16") ||
+         str_starts_with_ci(type, "_Float128") ||
+         str_starts_with_ci(type, "__float128");
 }
 
 inline bool has_vector_spelling(const char* type, const char* cls) {
@@ -371,6 +374,7 @@ bool flatten_recursive(
 
 inline bool is_fp_leaf_type(const MemberDesc& m) {
   if (m.bits != 16u && m.bits != 32u && m.bits != 64u) return false;
+  if (m.bytes > 0u && m.bytes * 8u != m.bits) return false;
   if (!m.type_name) return false;
   return str_starts_with_ci(m.type_name, "float") ||
          str_starts_with_ci(m.type_name, "double") ||
@@ -380,6 +384,7 @@ inline bool is_fp_leaf_type(const MemberDesc& m) {
 
 inline bool is_vec_leaf_type(const MemberDesc& m) {
   if (m.bits != 64u && m.bits != 128u) return false;
+  if (m.bytes > 0u && m.bytes * 8u != m.bits) return false;
   if (!m.type_name) return false;
   return str_contains_ci(m.type_name, "x2_t") ||
          str_contains_ci(m.type_name, "x4_t") ||
@@ -572,7 +577,8 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
                                   (members >= 1u && elem_bits > 0u && explicit_bits == members * elem_bits);
     const bool hom_proven = (!homogeneous && !agg_meta_invalid) ||
                             (layout.valid && members >= 1u && members <= 4u && elem_bits >= 8u &&
-                             elem_bytes > 0u && hom_size_matches && layout.members_homogeneous &&
+                             elem_bytes > 0u && elem_bytes * 8u == elem_bits &&
+                             hom_size_matches && layout.members_homogeneous &&
                              !(param.is_hfa == TriBool::TRUE_VAL && param.is_hva == TriBool::TRUE_VAL));
     const bool agg_proven = !agg_meta_invalid && (!aggregate || layout.valid);
 
@@ -1127,7 +1133,8 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
     const bool hom_size_matches = !homogeneous || !explicit_bits_proven ||
                                   (members > 0u && elem_bits > 0u && declared_bits == members * elem_bits);
     const bool hom_proven = !homogeneous ||
-                            (layout.valid && members > 0u && elem_bits > 0u && hom_size_matches &&
+                            (layout.valid && members > 0u && elem_bits > 0u &&
+                             elem_bytes > 0u && elem_bytes * 8u == elem_bits && hom_size_matches &&
                              layout.members_homogeneous && !agg_meta_invalid &&
                              !(param.is_hfa == TriBool::TRUE_VAL && param.is_hva == TriBool::TRUE_VAL));
     const bool agg_proven = !agg_meta_invalid && (!aggregate || layout.valid);
@@ -1190,6 +1197,21 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
       a.partial = true;
       a.possible = true;
       a.reason = "darwin-arm64-long-double-width-conflicts-with-apple-binary64";
+      push_arg(out, a, false);
+      continue;
+    }
+
+    if (!homogeneous && !aggregate && !pointer && !vector && explicit_bits_proven && declared_bits > 128u) {
+      aggregate_partial = true;
+      allocation_uncertain = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = AbiClass::SCALAR_LAYOUT_UNPROVEN;
+      a.bits = declared_bits;
+      a.partial = true;
+      a.possible = true;
+      a.reason = "darwin-arm64-scalar-width-exceeds-128";
       push_arg(out, a, false);
       continue;
     }
@@ -1379,6 +1401,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
                                      : (regs_needed > 1u ? AbiClass::WIDE_INTEGER : AbiClass::INTEGER));
         a.pointer = pointer;
         a.bits = bits;
+        a.bytes = bytes;
         a.must_use = true;
         a.exact = true;
         for (uint8_t n = 0u; n < static_cast<uint8_t>(regs_needed); ++n) {
@@ -1725,7 +1748,13 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     return;
   }
 
-  if (!is_ptr && check_scalable_class(type, cls) != AbiClass::NONE) {
+  const AbiClass scalable = !is_ptr ? check_scalable_class(type, cls) : AbiClass::NONE;
+  if (scalable != AbiClass::NONE) {
+    out.is_void = false;
+    out.unsupported = true;
+    out.partial = true;
+    out.abi_class = scalable;
+    out.reason = "unsupported-aapcs64-sve-return";
     return;
   }
 
@@ -1766,6 +1795,7 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
                                    : (layout.valid ? layout.first_member_bits : 0u);
     const uint32_t elem_bytes = layout.valid ? layout.first_member_bytes : ceil_div(elem_bits, 8u);
     const bool ok = members >= 1u && members <= 4u && elem_bits > 0u &&
+                    elem_bytes > 0u && elem_bytes * 8u == elem_bits &&
                     return_bits == members * elem_bits &&
                     !(is_hfa && is_hva) &&
                     ret.is_hfa != TriBool::INVALID && ret.is_hva != TriBool::INVALID &&
@@ -1812,7 +1842,7 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     return;
   }
 
-  const bool wide_int = !aggregate && (has_wide_int128_spelling(type, cls) || return_bits == 128u);
+  const bool wide_int = !is_ptr && !aggregate && (has_wide_int128_spelling(type, cls) || return_bits == 128u);
   if (aggregate && return_bits > 128u) {
     make_indirect_return(out, 64u);
     return;
@@ -2017,7 +2047,7 @@ bool flatten_homogeneous_aggregate(
 
   const uint32_t elem_bits = out_leaves[0].bits;
   const uint32_t elem_bytes = out_leaves[0].bytes;
-  if (elem_bits == 0u || elem_bytes == 0u) return false;
+  if (elem_bits == 0u || elem_bytes == 0u || elem_bytes * 8u != elem_bits) return false;
 
   for (uint32_t i = 0u; i < count; ++i) {
     const MemberDesc& leaf = out_leaves[i];

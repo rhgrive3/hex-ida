@@ -586,6 +586,7 @@ export class SymbolIndex {
 
   /** そのアドレスが関数の先頭かどうか。 */
   isFunctionStart(addr) {
+    if (!isCanonicalAddress(addr)) return false;
     const i = this._floorFuncs(addr);
     return i >= 0 && this.funcs[i] === addr;
   }
@@ -646,6 +647,7 @@ export class SymbolIndex {
    * Raw declared/source function end, ignoring any effective split overlay.
    * Presentation and provenance read this; ownership reads `_functionEnd`. */
   declaredFunctionEnd(addr) {
+    if (!isCanonicalAddress(addr)) return null;
     const i = this._floorFuncs(addr);
     if (i < 0 || this.funcs[i] !== addr) return null;
     if (!this.funcEnds || i >= this.funcEnds.length) return null;
@@ -708,6 +710,7 @@ export class SymbolIndex {
    * exact function extent ではないため、exact start 以外の containment には使わない。
    */
   functionAnalysisWindow(addr) {
+    if (!isCanonicalAddress(addr)) return null;
     const i = this._floorFuncs(addr);
     if (i < 0 || this.funcs[i] !== addr) return null;
     if (this._functionEnd(i) != null) return null;
@@ -741,6 +744,7 @@ export class SymbolIndex {
 
   /** addr を含む関数の解析窓の右端（先頭でなくても、floor した関数の窓）。締める境界が無ければ null。 */
   functionWindowBound(addr) {
+    if (!isCanonicalAddress(addr)) return null;
     const i = this._floorFuncs(addr);
     if (i < 0) return null;
     const start = this.funcs[i];
@@ -765,6 +769,7 @@ export class SymbolIndex {
    * exact start は常に自身の所有。
    */
   functionStartAt(addr) {
+    if (!isCanonicalAddress(addr)) return null;
     const i = this._floorFuncs(addr);
     if (i < 0) return null;
     const start = this.funcs[i];
@@ -788,6 +793,7 @@ export class SymbolIndex {
 
   /** そのアドレスを含む関数の {start, end}。分からなければ null。 */
   functionAt(addr) {
+    if (!isCanonicalAddress(addr)) return null;
     const i = this._floorFuncs(addr);
     if (i < 0) return null;
     const start = this.funcs[i];

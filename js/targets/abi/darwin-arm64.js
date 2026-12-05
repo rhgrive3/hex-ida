@@ -162,11 +162,13 @@ function parameterClass(param) {
   const aggregateAlignment = aggregateAlignmentEvidence(param, layoutEvidence);
   let alignmentBytes = explicitAlignmentProven ? explicitAlignment : 1;
   if (!explicitAlignmentProven) {
-    if (aggregate && aggregateAlignment.proven) alignmentBytes = aggregateAlignment.alignment;
-    else if (!aggregate && bytes >= 16) alignmentBytes = 16;
+    if (!aggregate && bytes >= 16) alignmentBytes = 16;
     else if (bytes >= 8) alignmentBytes = 8;
     else if (bytes >= 4) alignmentBytes = 4;
     else if (bytes >= 2) alignmentBytes = 2;
+    if (aggregate && aggregateAlignment.proven) {
+      alignmentBytes = Math.max(alignmentBytes, aggregateAlignment.alignment);
+    }
   }
   const signed = param?.signed === true || /(^|\s)(?:signed|int\d*)/.test(type);
   return {

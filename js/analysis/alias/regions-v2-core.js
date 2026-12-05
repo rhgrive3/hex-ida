@@ -581,31 +581,20 @@ export function canonicalMemoryPointerRegionEvidence(ir, node, options = {}) {
     const rootOffset = rootProof.offset;
     if (rootOffset == null) continue;
     const offset = rootOffset + addressOffset;
-    if (rootKind === 'stack-like') {
-      candidates.push({
-        kind: 'stack-fixed',
-        offset: offset.toString(),
-        metadata: { canonicalAddressIncludesOperationDisplacement: true },
-      });
-    } else if (rootProof.rootEntityId != null) {
-      const rootProofSpace = canonicalAddressSpace(rootProof.addressSpace);
-      candidates.push({
-        kind: 'rooted-offset',
-        rootEntityId: String(rootProof.rootEntityId),
-        offset: offset.toString(),
-        // Keep the proof's non-memory storage domain (#5901), compared on the
-        // canonical token so a case drift of flat memory cannot masquerade as a
-        // genuine non-memory domain (#8879).
-        ...(rootProofSpace && rootProofSpace !== FLAT_MEMORY_SPACE
-          ? { addressSpace: rootProofSpace } : {}),
-        metadata: {
-          canonicalAddressIncludesOperationDisplacement: true,
-          ...(rootProof.rootIdentity?.storageClass == null ? {} : {
-            canonicalRootStorageClass: String(rootProof.rootIdentity.storageClass),
-          }),
-        },
-      });
-    }
+    const offsetWidth = Number.isSafeInteger(rootProof.widthBits) && rootProof.widthBits > 0
+      ? rootProof.widthBits : 64;
+    if (BigInt.asIntN(offsetWidth, offset) !== offset) continue;
+    const evidence = canonicalAddressProofToRegionEvidence({ ...rootProof, offset });
+    if (!evidence) continue;
+    candidates.push({
+      ...evidence,
+      metadata: {
+        canonicalAddressIncludesOperationDisplacement: true,
+        ...(rootProof.rootIdentity?.storageClass == null ? {} : {
+          canonicalRootStorageClass: String(rootProof.rootIdentity.storageClass),
+        }),
+      },
+    });
   }
   if (candidates.length !== 1) return null;
   return candidates[0];

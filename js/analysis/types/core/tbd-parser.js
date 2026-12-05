@@ -125,7 +125,10 @@ function parseTbdV5Json(text) {
         ...(Array.isArray(textSec.weak) ? textSec.weak : []),
         ...(Array.isArray(data.weak) ? data.weak : []),
       ],
-      threadLocalSymbols: Array.isArray(textSec.thread_local) ? textSec.thread_local : [],
+      threadLocalSymbols: [
+        ...(Array.isArray(textSec.thread_local) ? textSec.thread_local : []),
+        ...(Array.isArray(data.thread_local) ? data.thread_local : []),
+      ],
     });
   }
 
@@ -393,7 +396,7 @@ function finalizeTbdResult(raw) {
   }
 
   return {
-    tbdVersion: raw.tbdVersion || 4,
+    tbdVersion: raw.tbdVersion ?? 4,
     installName: raw.installName || '',
     currentVersion: raw.currentVersion || '1.0.0',
     compatibilityVersion: raw.compatibilityVersion || '1.0.0',

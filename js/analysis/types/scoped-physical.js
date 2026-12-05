@@ -63,13 +63,18 @@ export function projectCanonicalPhysicalTypes(pipeline, entityIds, { snapshotId,
   exactString(pipeline.binaryId, 'physical-type-binary');
   const values = new Map(), nodes = new Map();
   for (const value of ir.values) {
-    stop(signal); exactString(value.id, 'physical-type-value-id');
+    stop(signal);
+    if (!value || typeof value !== 'object') contractFail('physical-type-ir-value-shape');
+    exactString(value.id, 'physical-type-value-id');
     if (values.has(value.id)) contractFail('physical-type-ir-value-duplicate');
     values.set(value.id, value);
   }
   for (const node of ir.nodes) {
-    stop(signal); exactString(node.id, 'physical-type-node-id');
+    stop(signal);
+    if (!node || typeof node !== 'object') contractFail('physical-type-ir-node-shape');
+    exactString(node.id, 'physical-type-node-id');
     if (nodes.has(node.id) || !Array.isArray(node.outputs) || node.outputs.length > 256) contractFail('physical-type-ir-node-shape');
+    for (const outId of node.outputs) exactString(outId, 'physical-type-ir-node-shape');
     nodes.set(node.id, node);
   }
   const hasSsa = ssa?.contractVersion === SEMANTIC_SSA_CONTRACT_VERSION && ssa.functionId === ir.functionId;
@@ -150,8 +155,8 @@ export function projectCanonicalPhysicalTypes(pipeline, entityIds, { snapshotId,
     }
     missing.push({ entityId, reason: 'entity-not-in-bound-canonical-function' });
   }
-  const solvedIds = stringSet([...requested, ...relations.filter((r) => r.kind === 'canonical-output').map((r) => r.to)],
-    'physical-type-solved-ids', 256);
+  const solvedIdPool = [...new Set([...requested, ...relations.filter((r) => r.kind === 'canonical-output').map((r) => r.to)])];
+  const solvedIds = stringSet(solvedIdPool, 'physical-type-solved-ids', 256);
   const results = [];
   for (const id of solvedIds) {
     stop(signal);

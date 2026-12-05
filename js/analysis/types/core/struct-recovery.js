@@ -59,6 +59,13 @@ function observationWeight(obs) {
   return 1;
 }
 
+function naturalAlignment(width, archPtrBytes = 8) {
+  if (width === 1 || width === 2 || width === 4 || width === 8 || width === 16) {
+    return Math.min(width, archPtrBytes);
+  }
+  return 1;
+}
+
 function alignUp(value, align) {
   if (align <= 1) return value;
   const rem = value % align;
@@ -118,15 +125,6 @@ function normalizeObservation(raw, offsetToTop = 0) {
     nameHint,
     polymorphic,
   };
-}
-
-function naturalAlignment(width, archPtrBytes = 8) {
-  if (!Number.isFinite(width) || width <= 0) return 1;
-  if (width === 16) return 16;
-  if (Number.isInteger(width) && (width & (width - 1)) === 0) {
-    return Math.min(width, archPtrBytes);
-  }
-  return 1;
 }
 
 function resolveBitfields(obsList, containerWidth) {

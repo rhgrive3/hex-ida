@@ -1,5 +1,6 @@
 import {
   createBitVectorValue,
+  createFlagValue,
   createFloatValue,
   createIntrinsicEffectSummary,
   createMachineEffectBundle,
@@ -14,6 +15,27 @@ const MODE = 'a64';
 const FPCR = 'fpcr';
 const FPSR = 'fpsr';
 const NZCV = 'nzcv';
+const NZCV_FLAGS = Object.freeze(['N', 'Z', 'C', 'V']);
+const ARM64_FP_COMPARE_RULES = Object.freeze({
+  standard: 'IEEE-754',
+  architecture: 'ARM64',
+  outcomes: Object.freeze({
+    unorderedNaN: Object.freeze({ N: 0, Z: 0, C: 1, V: 1 }),
+    equal: Object.freeze({ N: 0, Z: 1, C: 1, V: 0 }),
+    lessThan: Object.freeze({ N: 1, Z: 0, C: 0, V: 0 }),
+    greaterThan: Object.freeze({ N: 0, Z: 0, C: 1, V: 0 }),
+  }),
+  signedZeroEquality: Object.freeze({
+    positiveZeroEqualsNegativeZero: true,
+    nzcv: Object.freeze({ N: 0, Z: 1, C: 1, V: 0 }),
+  }),
+  infinityComparison: Object.freeze({
+    posInfEqPosInf: Object.freeze({ N: 0, Z: 1, C: 1, V: 0 }),
+    negInfEqNegInf: Object.freeze({ N: 0, Z: 1, C: 1, V: 0 }),
+    negInfLtFiniteAndPosInf: Object.freeze({ N: 1, Z: 0, C: 0, V: 0 }),
+    posInfGtFiniteAndNegInf: Object.freeze({ N: 0, Z: 0, C: 1, V: 0 }),
+  }),
+});
 
 const FP_ENV_INTRINSICS = new Set([
   'fadd','fsub','fmul','fdiv','fsqrt','fmadd','fmsub','fnmadd','fnmsub',
@@ -209,6 +231,66 @@ function appendNamedRegisterWrite(operations, registerId, widthBits, value) {
   }));
 }
 
+function nzcvFlagId(flag) {
+  return `NZCV.${flag}`;
+}
+
+function appendNzcvFlagReads(operations, idPrefix) {
+  return NZCV_FLAGS.map((flag) => {
+    const value = temp(`${idPrefix}:${flag}`, bitType(1));
+    operations.push(createMachineOperation({
+      kind: 'flag-read',
+      flag: createFlagValue(nzcvFlagId(flag), 1),
+      value,
+      metadata: { architecturalState: 'PSTATE.NZCV', flag },
+    }));
+    return value;
+  });
+}
+
+function appendNzcvFlagWrites(operations, values) {
+  NZCV_FLAGS.forEach((flag, index) => {
+    operations.push(createMachineOperation({
+      kind: 'flag-write',
+      flag: createFlagValue(nzcvFlagId(flag), 1),
+      value: values[index],
+      metadata: { architecturalState: 'PSTATE.NZCV', flag },
+    }));
+  });
+}
+
+function appendConditionEvaluation(operations, condition, [nFlag, zFlag, cFlag, vFlag], idPrefix) {
+  const cond = String(condition || '').toLowerCase();
+  if (cond === 'al' || cond === 'nv') return createBitVectorValue(1, 1n);
+  let counter = 0;
+  const boolOp = (opcode, inputs) => {
+    const out = temp(`${idPrefix}:cond-${opcode}-${++counter}`, bitType(1));
+    operations.push(createMachineOperation({ kind: 'value', opcode, inputs, outputs: [out] }));
+    return out;
+  };
+  const not = (v) => boolOp('not-bool', [v]);
+  const and = (a, b) => boolOp('and-bool', [a, b]);
+  const or = (a, b) => boolOp('or-bool', [a, b]);
+  const eq = (a, b) => boolOp('equal-bool', [a, b]);
+  switch (cond) {
+    case 'eq': return zFlag;
+    case 'ne': return not(zFlag);
+    case 'cs': case 'hs': return cFlag;
+    case 'cc': case 'lo': return not(cFlag);
+    case 'mi': return nFlag;
+    case 'pl': return not(nFlag);
+    case 'vs': return vFlag;
+    case 'vc': return not(vFlag);
+    case 'hi': return and(cFlag, not(zFlag));
+    case 'ls': return or(not(cFlag), zFlag);
+    case 'ge': return eq(nFlag, vFlag);
+    case 'lt': return not(eq(nFlag, vFlag));
+    case 'gt': return and(not(zFlag), eq(nFlag, vFlag));
+    case 'le': return or(zFlag, not(eq(nFlag, vFlag)));
+    default: return null;
+  }
+}
+
 function appendDestinationWrite(operations, dst, semanticValue, idPrefix) {
   if (!dst || dst.k !== 'reg' || dst.cls === 'zr') return;
   if (dst.cls === 'gp') {
@@ -292,6 +374,7 @@ function immediateValue(op, widthBits, asFloat) {
     if (Object.is(op.float, 0)) return createFloatValue(widthBits, format, { bitPattern: 0n });
     if (Object.is(op.float, -0)) return createFloatValue(widthBits, format, { bitPattern: 1n << BigInt(widthBits - 1) });
     if (op.float != null) return createFloatValue(widthBits, format, { semanticValue: String(op.float) });
+    if (op.value === 0n || op.value === 0) return createFloatValue(widthBits, format, { bitPattern: 0n });
     return null;
   }
   if (op.value == null) return null;
@@ -436,12 +519,12 @@ function exactSelect(instruction, context, mnemonic, ops) {
   const operations = [];
   const av = sourceValue(operations, a, type, 'fcsel:src0');
   const bv = sourceValue(operations, b, type, 'fcsel:src1');
-  const flags = appendNamedRegisterRead(operations, NZCV, 4, 'fcsel:nzcv');
+  const flags = appendNzcvFlagReads(operations, 'fcsel:nzcv');
   const result = temp('fcsel:result', type);
   const summary = createIntrinsicEffectSummary({
-    inputs: [av, bv, flags],
+    inputs: [av, bv, ...flags],
     outputs: [result],
-    registersRead: [...registerIdsOf([a,b]), NZCV],
+    registersRead: [...registerIdsOf([a, b]), ...NZCV_FLAGS.map(nzcvFlagId)],
     registersWritten: registerIdsOf([dst]),
     memoryRead: { scope: 'none' },
     memoryWrite: { scope: 'none' },
@@ -451,7 +534,7 @@ function exactSelect(instruction, context, mnemonic, ops) {
   });
   operations.push(createMachineOperation({
     kind: 'intrinsic', intrinsicId: 'arm64.fp.fcsel', effectSummary: summary,
-    metadata: { condition, widthBits: width },
+    metadata: { condition, widthBits: width, canonicalState: 'PSTATE.NZCV' },
   }));
   appendDestinationWrite(operations, dst, result, 'fcsel:dst');
   return bundle(instruction, context, { operations, completeness: 'exact-with-intrinsic', metadata: { widthBits: width } });
@@ -467,7 +550,10 @@ function compare(instruction, context, mnemonic, ops) {
   const condition = ops.find((op) => op?.k === 'cond')?.text;
   const nzcv = ops.find((op,index) => index >= 2 && op?.k === 'imm' && op?.value != null)?.value;
   const conditional = mnemonic.startsWith('fccmp');
-  const rhsIsZero = !conditional && rhs?.k === 'imm' && ((typeof rhs.float === 'number' && Object.is(rhs.float, 0)) || rhs.bitPattern === 0n || rhs.bitPattern === '0');
+  const rhsIsZero = !conditional && rhs?.k === 'imm' && rhs.shift == null && rhs.extend == null
+    && ((typeof rhs.float === 'number' && Object.is(rhs.float, 0))
+      || rhs.bitPattern === 0n || rhs.bitPattern === '0'
+      || (rhs.float == null && rhs.bitPattern == null && (rhs.value === 0n || rhs.value === 0)));
   if ((!rhsIsZero && (rhs?.k !== 'reg' || scalarWidth(rhs) !== width))
     || (conditional && (!/^(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|nv)$/.test(String(condition || '').toLowerCase())
       || nzcv == null || nzcv < 0n || nzcv > 15n))) {
@@ -480,28 +566,46 @@ function compare(instruction, context, mnemonic, ops) {
   if (!left || !right) return partial(instruction, context, `${mnemonic}-operands-unavailable`, ['registers','flags','other'], operations);
   inputs.push(left, right);
 
-  if (mnemonic.startsWith('fccmp')) {
-    inputs.push(appendNamedRegisterRead(operations, NZCV, 4, `${mnemonic}:old-nzcv`));
+  let oldFlags = null;
+  let conditionHolds = null;
+  if (conditional) {
+    oldFlags = appendNzcvFlagReads(operations, `${mnemonic}:old-nzcv`);
+    const packedOldNzcv = temp(`${mnemonic}:old-nzcv`, bitType(4));
+    operations.push(createMachineOperation({
+      kind: 'value',
+      opcode: 'arm64.pack-nzcv4',
+      inputs: oldFlags,
+      outputs: [packedOldNzcv],
+      metadata: { bitPositions: { N: 3, Z: 2, C: 1, V: 0 }, architecturalState: 'PSTATE.NZCV' },
+    }));
+    conditionHolds = appendConditionEvaluation(operations, condition, oldFlags, mnemonic);
+    inputs.push(...oldFlags);
   }
   inputs.push(appendNamedRegisterRead(operations, FPCR, 32, `${mnemonic}:fpcr`));
   inputs.push(appendNamedRegisterRead(operations, FPSR, 32, `${mnemonic}:fpsr`));
 
-  const nzcvOut = temp(`${mnemonic}:nzcv`, bitType(4));
+  const cmpFlagOutputs = NZCV_FLAGS.map((flag) => temp(`${mnemonic}:nzcv:${flag}`, bitType(1)));
   const fpsr = temp(`${mnemonic}:fpsr-out`, bitType(32));
-  const outputs = [nzcvOut, fpsr];
+  const outputs = [...cmpFlagOutputs, fpsr];
   const reads = [...registerIdsOf([lhs, rhs]), FPCR, FPSR];
-  if (mnemonic.startsWith('fccmp')) reads.push(NZCV);
+  if (conditional) reads.push(...NZCV_FLAGS.map(nzcvFlagId));
   const summary = createIntrinsicEffectSummary({
     inputs,
     outputs,
     registersRead: reads,
-    registersWritten: [NZCV, FPSR],
+    registersWritten: [NZCV, ...NZCV_FLAGS.map(nzcvFlagId), FPSR],
     memoryRead: { scope: 'none' },
     memoryWrite: { scope: 'none' },
     controlEffects: [],
     determinism: 'input-dependent',
     symbolicDetail: 'summary-only',
   });
+  const fallbackBits = conditional ? {
+    N: Number((BigInt(nzcv) >> 3n) & 1n),
+    Z: Number((BigInt(nzcv) >> 2n) & 1n),
+    C: Number((BigInt(nzcv) >> 1n) & 1n),
+    V: Number(BigInt(nzcv) & 1n),
+  } : null;
   operations.push(createMachineOperation({
     kind: 'intrinsic', intrinsicId: `arm64.fp.${mnemonic}`, effectSummary: summary,
     metadata: {
@@ -509,11 +613,34 @@ function compare(instruction, context, mnemonic, ops) {
       signalingNaN: mnemonic.endsWith('e'),
       condition: condition || null,
       fallbackNzcv: nzcv ?? null,
+      ...(fallbackBits ? { fallbackNzcvBits: fallbackBits } : {}),
+      canonicalState: 'PSTATE.NZCV',
+      fpComparisonRules: {
+        ...ARM64_FP_COMPARE_RULES,
+        quietNaNInvalidOperationException: mnemonic.endsWith('e'),
+        signalingNaNInvalidOperationException: true,
+      },
     },
   }));
-  appendNamedRegisterWrite(operations, NZCV, 4, nzcvOut);
+  let finalFlagValues = cmpFlagOutputs;
+  if (conditional) {
+    finalFlagValues = NZCV_FLAGS.map((flag, index) => {
+      const bit = (BigInt(nzcv) >> BigInt(3 - index)) & 1n;
+      const fallbackBit = createBitVectorValue(1, bit);
+      const selected = temp(`${mnemonic}:selected:${flag}`, bitType(1));
+      operations.push(createMachineOperation({
+        kind: 'value',
+        opcode: 'select',
+        inputs: [conditionHolds, cmpFlagOutputs[index], fallbackBit],
+        outputs: [selected],
+        metadata: { condition, flag, fallbackBit: Number(bit), architecturalState: 'PSTATE.NZCV' },
+      }));
+      return selected;
+    });
+  }
+  appendNzcvFlagWrites(operations, finalFlagValues);
   appendNamedRegisterWrite(operations, FPSR, 32, fpsr);
-  return bundle(instruction, context, { operations, completeness: 'exact-with-intrinsic', metadata: { widthBits: width } });
+  return bundle(instruction, context, { operations, completeness: 'exact-with-intrinsic', metadata: { widthBits: width, canonicalState: 'PSTATE.NZCV' } });
 }
 
 function envIntrinsic(instruction, context, mnemonic, ops) {

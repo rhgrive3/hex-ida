@@ -448,7 +448,10 @@ function invokeStyleCoreOnce(ex, params) {
       dv.setUint32(base + 0x04, cb.length, true);
       dv.setUint32(base + 0x08, cmtOff, true);
       dv.setUint32(base + 0x0C, cmtLen, true);
-      dv.setInt32(base + 0x10, r.indent | 0, true);
+      if (!Number.isInteger(r.indent) || r.indent < -0x80000000 || r.indent > 0x7FFFFFFF) {
+        return { status: 'fallback', reason: 'ida_style_full:indent_range' };
+      }
+      dv.setInt32(base + 0x10, r.indent, true);
       dv.setUint32(base + 0x14, litStarts[i], true);
       dv.setUint16(base + 0x18, litCounts[i], true);
       dv.setUint8(base + 0x1A, r.kindCode & 0xFF);
@@ -880,8 +883,8 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
   const { recs: recs1, meta: meta1 } = res1;
   const inferredTypedefsText = meta1.outTypedefsText || '';
 
-  /** @param {any[]} recs */
-  const collectMergedSrcs = (recs) => {
+  /** @param {any[]} recs @param {any[]} origInRecs */
+  const collectMergedSrcs = (recs, origInRecs) => {
     const out = new Array(recs.length);
     let prevIdx = -1;
     for (let i = 0; i < recs.length; i++) {
@@ -908,7 +911,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
 
   // Fast 1-shot completion: WASM already ran POST_NAMES + polishLayout + unmask
   if ((meta1.outFlags & HEX_STYLE_OUT_COMPLETED_ALL) !== 0) {
-    const finalLines = collectMergedSrcs(recs1);
+    const finalLines = collectMergedSrcs(recs1, inRecs1);
     recordWasmCall('ida_style_full');
     return attachInferredTypedefs(finalLines, inferredTypedefsText);
   }
@@ -1007,7 +1010,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     return null;
   }
 
-  const finalLines = collectMergedSrcs(res2.recs);
+  const finalLines = collectMergedSrcs(res2.recs, inRecs2);
   recordWasmCall('ida_style_full');
   return attachInferredTypedefs(finalLines, inferredTypedefsText);
 }

@@ -302,7 +302,9 @@ function isGp(reg, bits = null) {
   return !!reg && (reg.kind === 'gp' || reg.zero === true || reg.kind === 'zero') && (bits == null || Number(reg.bits) === bits);
 }
 function isVector(reg, widths = [8,16,32,64,128]) {
-  return reg?.kind === 'vector' && widths.includes(Number(reg.bits));
+  if (reg?.kind !== 'vector' || !widths.includes(Number(reg.bits))) return false;
+  if (typeof reg.view === 'string' && /^v\d+(?:\.|$)/i.test(reg.view)) return false;
+  return true;
 }
 function validSingleDataRegister(mnemonic, reg) {
   if (['ldr','str','ldur','stur'].includes(mnemonic)) return isGp(reg) && [32,64].includes(Number(reg.bits)) || isVector(reg);
@@ -571,7 +573,7 @@ function literalLoad(decoded, context, mnemonic) {
   if (!reg) return partial(decoded, context, 'literal load destination register is missing');
   if (mnemonic === 'ldrsw' ? !isGp(reg, 64) : !(isGp(reg) && [32,64].includes(Number(reg.bits)) || isVector(reg, [32,64,128]))) return partial(decoded, context, `${mnemonic} literal destination class or width is invalid`);
   const immediate = immediateOperand(decoded);
-  let target = literalTargetEvidence(decoded, immediate, context);
+  let target = literalTargetEvidence(decoded, immediate, context, { mnemonic, reg });
   if (target == null) return partial(decoded, context, 'literal load target evidence is contradictory or unresolved');
 
   const widthBits = memoryWidthBits(mnemonic, reg);
@@ -611,7 +613,7 @@ const MAX_UNSIGNED_ADDRESS_64 = (1n << 64n) - 1n;
 // to a different pool slot. Canonicalize every present evidence to an unsigned
 // 64-bit address and require full agreement; `null` means contradictory,
 // out of the architectural address domain, or unresolved.
-function literalTargetEvidence(decoded, targetOperand, context = null) {
+function literalTargetEvidence(decoded, targetOperand, context = null, expected = null) {
   void context;
   const asTargetInteger = (value) => {
     let target;
@@ -646,6 +648,17 @@ function literalTargetEvidence(decoded, targetOperand, context = null) {
     const low = (word >>> 24) & 0x3;
     const isLiteralClass = fixed === 0b011 && low === 0b00 && (vr === 0b0 || opc !== 0b11);
     if (!isLiteralClass) return null;
+    if (expected?.mnemonic) {
+      const m = expected.mnemonic;
+      const reg = expected.reg;
+      if (m === 'prfm' && !(vr === 0 && opc === 3)) return null;
+      if (m === 'ldrsw' && !(vr === 0 && opc === 2)) return null;
+      if (m === 'ldr' && reg) {
+        const wantVr = reg.kind === 'vector' ? 1 : 0;
+        const wantOpc = Number(reg.bits) === 32 ? 0 : Number(reg.bits) === 64 ? 1 : Number(reg.bits) === 128 ? 2 : -1;
+        if (vr !== wantVr || opc !== wantOpc) return null;
+      }
+    }
     let imm19 = BigInt((word >>> 5) & 0x7ffff);
     if (imm19 & 0x40000n) imm19 -= 0x80000n;
     const displacement = imm19 << 2n;

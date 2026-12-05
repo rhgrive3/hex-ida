@@ -473,7 +473,7 @@ function compareSwap(decoded, context, match) {
   }
   if (!isBaseOnly(addr)) return partial(decoded, context, 'CAS requires base-only addressing');
 
-  const order = orderingFromSuffix(suffix, { acquire:!expected.zero });
+  const order = orderingFromSuffix(suffix);
   const readAccess = access(ctx, addr.addressExpr, widthBits, order.read);
   const writeAccess = access(ctx, addr.addressExpr, widthBits, order.write);
   let expectedRead;

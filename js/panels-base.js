@@ -4148,19 +4148,26 @@ export function showDataTable(app, schema) {
     facts.append(kvRow(pick('1 列の大きさ', 'Bytes per column'), b.columnStride + pick(' バイト', ' bytes')));
   }
   if (b.recordStride != null) {
-    facts.append(kvRow(pick('1 件の大きさ', 'Bytes per record'), addrHex(BigInt(b.recordStride))));
+    const strideText = (typeof b.recordStride === 'bigint' || Number.isSafeInteger(b.recordStride))
+      ? addrHex(BigInt(b.recordStride))
+      : String(b.recordStride);
+    facts.append(kvRow(pick('1 件の大きさ', 'Bytes per record'), strideText));
   }
   if (b.records != null) facts.append(kvRow(pick('件数', 'Records'), String(b.records)));
-  facts.append(tapRow(pick('置き場所を決めている命令', 'The instruction that places each column'), {
-    sub: addrHex(b.storeAddr),
-    right: '›',
-    onTap: () => { sheet.close(); app.goToAddress(b.storeAddr, { announce: true }); },
-  }));
-  facts.append(tapRow(pick('読み込み処理', 'The loader'), {
-    sub: addrHex(schema.loader),
-    right: '›',
-    onTap: () => { sheet.close(); showFunctionReport(app, schema.loader, app.lastGoal || null); },
-  }));
+  if (b.storeAddr != null) {
+    facts.append(tapRow(pick('置き場所を決めている命令', 'The instruction that places each column'), {
+      sub: addrHex(b.storeAddr),
+      right: '›',
+      onTap: () => { sheet.close(); app.goToAddress(b.storeAddr, { announce: true }); },
+    }));
+  }
+  if (schema.loader != null) {
+    facts.append(tapRow(pick('読み込み処理', 'The loader'), {
+      sub: addrHex(schema.loader),
+      right: '›',
+      onTap: () => { sheet.close(); showFunctionReport(app, schema.loader, app.lastGoal || null); },
+    }));
+  }
   body.append(facts);
 
   if (b.consistent === true) {
@@ -5638,7 +5645,7 @@ export function showCallGraph(app, addr) {
     }));
     body.append(el('div', 'sec-title', pick('この処理のつながり', 'Relationship map')), head);
 
-    if (nodes.length <= 1 || !edges.length) {
+    if (!edges.length) {
       body.append(para(pick('静的に確認できる呼び出しは見つかりませんでした。',
         'No statically resolvable calls were found.'), 'hint'));
     } else {
@@ -5751,10 +5758,17 @@ export function showAddressInfo(app, addr) {
   const ul = list();
   ul.append(kvRow(pick('メモリ上のアドレス (VM address)', 'VM address'), addrHex(addr),
     pick('アプリが動いているときに、この処理が置かれる場所', 'where this sits while the app runs')));
+  const hasFileBacking = Boolean(hit && !hit.zerofill && hit.fileOffset != null);
   if (hit) {
-    const off = hit.fileOffset + (addr - hit.vmAddr);
-    ul.append(kvRow(pick('ファイルの中の位置 (file offset)', 'File offset'), addrHex(off),
-      pick('このファイルの先頭から数えた位置', 'counted from the start of this file')));
+    if (hasFileBacking) {
+      const off = hit.fileOffset + (addr - hit.vmAddr);
+      ul.append(kvRow(pick('ファイルの中の位置 (file offset)', 'File offset'), addrHex(off),
+        pick('このファイルの先頭から数えた位置', 'counted from the start of this file')));
+    } else {
+      ul.append(kvRow(pick('ファイルの中の位置 (file offset)', 'File offset'),
+        pick('ファイル内に実体なし（ゼロ初期化）', 'Not stored in file (zero-filled)'),
+        pick('実行時にゼロで初期化される領域です', 'Zero-filled in memory at load time')));
+    }
     ul.append(kvRow(pick('区画 (section)', 'Section'), hit.name));
     ul.append(kvRow(pick('区画の先頭からの差', 'Offset inside the section'),
       addrHex(addr - hit.vmAddr)));
@@ -5778,7 +5792,7 @@ export function showAddressInfo(app, addr) {
     sheet.close();
     app.goToAddress(addr, { announce: true });
   }));
-  if (hit) {
+  if (hasFileBacking) {
     actions.append(button(pick('16 進で見る', 'Show the bytes'), 'chip', () => {
       sheet.close();
       app.goToFileOffset(hit.fileOffset + (addr - hit.vmAddr));

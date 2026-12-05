@@ -117,12 +117,16 @@ export function installProtectedWorkers() {
     installedWorker = HexWorker;
 
     let cleaned = false;
+    const onPageHide = () => runtime.cleanup();
     runtime = {
       nativeWorker: NativeWorker,
       workers: urls,
       cleanup() {
         if (cleaned) return;
         cleaned = true;
+        if (typeof removeEventListener === 'function') {
+          removeEventListener('pagehide', onPageHide);
+        }
         if (globalThis.Worker === HexWorker) globalThis.Worker = NativeWorker;
         restoreHexEngineBytes();
         revokeBlobURLs(revoke);
@@ -130,7 +134,7 @@ export function installProtectedWorkers() {
       },
     };
     globalThis.__HEX_WORKER_RUNTIME__ = runtime;
-    addEventListener('pagehide', () => runtime.cleanup(), { once: true });
+    addEventListener('pagehide', onPageHide, { once: true });
     ownedByRuntime = true;
     return runtime;
   } finally {

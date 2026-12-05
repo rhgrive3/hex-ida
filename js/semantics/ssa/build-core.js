@@ -81,7 +81,7 @@ function transformOrigin(origin, { ruleId, proofKind, consumedEntityIds = [], pr
     preconditions,
   }));
 }
-function valueIdentity(functionId, kind, variableKey, blockId, sourceEntityId) {
+function valueIdentity(functionId, kind, variableKey, blockId, sourceEntityId, role = null) {
   return createValueId({
     functionId,
     canonicalDefinitionIdentity: {
@@ -91,6 +91,7 @@ function valueIdentity(functionId, kind, variableKey, blockId, sourceEntityId) {
       variableKey,
       blockId,
       sourceEntityId,
+      ...(role == null ? {} : { role }),
     },
   });
 }
@@ -345,6 +346,54 @@ function collectModel(ir, options, tick) {
     }
   }
 
+  const registerKeysByUpperId = new Map();
+  const flagEntries = [];
+  for (const key of [...knownKeys].sort()) {
+    tick();
+    const physical = refsByKey.get(key)?.ref?.physicalIdentity;
+    if (!physical || typeof physical !== 'object') continue;
+    if (physical.kind === 'register' && typeof physical.registerId === 'string' && physical.registerId.length > 0) {
+      const upperId = physical.registerId.toUpperCase();
+      const list = registerKeysByUpperId.get(upperId) ?? [];
+      list.push(key);
+      registerKeysByUpperId.set(upperId, list);
+    } else if (physical.kind === 'flag' && typeof physical.flagId === 'string' && physical.flagId.length > 0) {
+      flagEntries.push({ key, upperId: physical.flagId.toUpperCase() });
+    }
+  }
+
+  const childFlagKeysByParentKey = new Map();
+  const parentRegisterKeysByChildKey = new Map();
+  if (registerKeysByUpperId.size > 0 && flagEntries.length > 0) {
+    for (const flagEntry of flagEntries) {
+      tick();
+      let dotIndex = flagEntry.upperId.indexOf('.');
+      while (dotIndex > 0) {
+        tick();
+        const parentUpper = flagEntry.upperId.slice(0, dotIndex);
+        const parentKeys = registerKeysByUpperId.get(parentUpper);
+        if (parentKeys) {
+          for (const parentKey of parentKeys) {
+            tick();
+            const children = childFlagKeysByParentKey.get(parentKey) ?? [];
+            children.push(flagEntry.key);
+            childFlagKeysByParentKey.set(parentKey, children);
+            const parents = parentRegisterKeysByChildKey.get(flagEntry.key) ?? [];
+            parents.push(parentKey);
+            parentRegisterKeysByChildKey.set(flagEntry.key, parents);
+          }
+        }
+        dotIndex = flagEntry.upperId.indexOf('.', dotIndex + 1);
+      }
+    }
+    for (const [parentKey, children] of childFlagKeysByParentKey) {
+      childFlagKeysByParentKey.set(parentKey, [...new Set(children)].sort());
+    }
+    for (const [childKey, parents] of parentRegisterKeysByChildKey) {
+      parentRegisterKeysByChildKey.set(childKey, [...new Set(parents)].sort());
+    }
+  }
+
   const variantFor = (key, machineType) => {
     const candidates = variantsByKey.get(String(key)) ?? [];
     if (!candidates.length) fail('semantic-ssa-variable-variant-missing');
@@ -357,8 +406,33 @@ function collectModel(ir, options, tick) {
 
   const eventsByBlock = new Map(ir.blocks.map((block) => [block.id, []]));
   for (const block of ir.blocks) {
+    const rawEvents = rawEventsByBlock.get(block.id);
+    const explicitDefWriteKeysByInstruction = new Map();
+    for (const raw of rawEvents) {
+      tick();
+      if (raw.kind !== 'write' || raw.definitionKind !== 'definition') continue;
+      const instIds = raw.node.origin?.instructionIds;
+      if (!instIds || instIds.length === 0) continue;
+      const key = String(raw.key);
+      for (const instId of instIds) {
+        let keys = explicitDefWriteKeysByInstruction.get(instId);
+        if (!keys) {
+          keys = new Set();
+          explicitDefWriteKeysByInstruction.set(instId, keys);
+        }
+        keys.add(key);
+      }
+    }
+    const hasSameInstructionExplicitDefWrite = (node, targetKey) => {
+      const instIds = node.origin?.instructionIds;
+      if (!instIds || instIds.length === 0) return false;
+      for (const instId of instIds) {
+        if (explicitDefWriteKeysByInstruction.get(instId)?.has(targetKey)) return true;
+      }
+      return false;
+    };
     const expanded = [];
-    for (const raw of rawEventsByBlock.get(block.id)) {
+    for (const raw of rawEvents) {
       tick();
       // Without position evidence, the missing region may follow any write or
       // lie between successive reads. Give each state observation its own
@@ -391,6 +465,72 @@ function collectModel(ir, options, tick) {
               sourceSemanticValueId: null,
               definitionKind: 'unknown',
             });
+          }
+        }
+      }
+      const childFlagKeys = childFlagKeysByParentKey.get(String(raw.key));
+      if (childFlagKeys) {
+        for (const childKey of childFlagKeys) {
+          if (raw.kind === 'write' && hasSameInstructionExplicitDefWrite(raw.node, childKey)) continue;
+          const childRef = refsByKey.get(childKey).ref;
+          for (const childVariant of variantsByKey.get(childKey) ?? []) {
+            tick();
+            if (raw.kind === 'write') {
+              expanded.push({
+                ...raw,
+                key: childKey,
+                ref: childRef,
+                variant: childVariant,
+                machineType: childVariant.machineType,
+                sourceSemanticValueId: null,
+                definitionKind: 'unknown',
+              });
+            } else if (raw.kind === 'read') {
+              if (readClobber) {
+                expanded.push({
+                  ...raw,
+                  key: childKey,
+                  ref: childRef,
+                  variant: childVariant,
+                  machineType: childVariant.machineType,
+                  node: readClobber,
+                  phase: -1,
+                  kind: 'write',
+                  sourceSemanticValueId: null,
+                  definitionKind: 'unknown',
+                  broadUnknown: true,
+                });
+              }
+              expanded.push({
+                ...raw,
+                key: childKey,
+                ref: childRef,
+                variant: childVariant,
+                machineType: childVariant.machineType,
+                sourceSemanticValueId: null,
+              });
+            }
+          }
+        }
+      }
+      if (raw.kind === 'write') {
+        const parentKeys = parentRegisterKeysByChildKey.get(String(raw.key));
+        if (parentKeys) {
+          for (const parentKey of parentKeys) {
+            if (hasSameInstructionExplicitDefWrite(raw.node, parentKey)) continue;
+            const parentRef = refsByKey.get(parentKey).ref;
+            for (const parentVariant of variantsByKey.get(parentKey) ?? []) {
+              tick();
+              expanded.push({
+                ...raw,
+                key: parentKey,
+                ref: parentRef,
+                variant: parentVariant,
+                machineType: parentVariant.machineType,
+                sourceSemanticValueId: null,
+                definitionKind: 'unknown',
+              });
+            }
           }
         }
       }
@@ -520,7 +660,14 @@ function computePhiBlocks(model, dominance, reachable, options, tick) {
 function seedDefinition(ir, cfg, variant, semanticValue) {
   const kind = semanticValue?.kind ?? 'undef';
   const sourceEntityId = semanticValue?.id ?? cfg.entryBlockId;
-  const valueId = valueIdentity(ir.functionId, kind, variant.key, cfg.entryBlockId, sourceEntityId);
+  const valueId = valueIdentity(
+    ir.functionId,
+    kind,
+    variant.key,
+    cfg.entryBlockId,
+    sourceEntityId,
+    semanticValue ? 'entry-seed' : 'implicit-undef',
+  );
   const baseOrigin = semanticValue?.origin ?? safeOrigin(ir.origin, createOriginSet({ parentEntityIds: [cfg.entryBlockId] }));
   const origin = transformOrigin(baseOrigin, {
     ruleId: semanticValue ? 'entry-seed' : 'implicit-undef',
@@ -663,7 +810,7 @@ function semanticValueUse(ir, node, semanticValue, reachingValueId, roles) {
 
 function writeDefinition(ir, event, values) {
   const sourceEntityId = event.node.id;
-  const valueId = valueIdentity(ir.functionId, event.definitionKind, event.variant.key, event.blockId, sourceEntityId);
+  const valueId = valueIdentity(ir.functionId, event.definitionKind, event.variant.key, event.blockId, sourceEntityId, 'write');
   const sourceValue = event.sourceSemanticValueId == null ? null : values.get(event.sourceSemanticValueId);
   const baseOrigin = safeOrigin(event.node.origin, sourceValue?.origin);
   const origin = transformOrigin(baseOrigin, {

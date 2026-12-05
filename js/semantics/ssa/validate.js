@@ -156,7 +156,7 @@ function validateControlProjection(ir, cfg) {
     const node = controlProjectionNode(irBlock, nodesById);
     if (!node) continue;
     const cfgBlock = cfgById.get(irBlock.id);
-    const successors = cfgBlock.successors;
+    const successors = cfgBlock.successors.filter((edge) => edge.kind !== 'exception');
     if (node.kind === 'unknown-control-effect' || node.kind === 'incomplete') {
       // A partial control projection publishes `unknown`/`indirect-candidate`
       // edges for every target it can still name. Block-level conditional
@@ -186,7 +186,7 @@ function validateControlProjection(ir, cfg) {
     if (node.kind === 'branch' && node.targets.length === 1
       && successors.length > 0
       && successors.every((edge) => edge.to === node.targets[0]
-        && ['branch', 'conditional-true', 'conditional-false', 'fallthrough'].includes(edge.kind))) {
+        && ['branch', 'conditional-true', 'conditional-false', 'fallthrough', 'leave'].includes(edge.kind))) {
       // A conditional whose taken and fallthrough destinations are identical
       // is normalized to an unconditional branch; its CFG may still retain the
       // two source edge labels while preserving the same sole successor.
@@ -259,10 +259,10 @@ function createLexicalMinPriorityQueue(initialItems = []) {
   };
 }
 
-function computeExpectedPhiBlocks(definitions, dominance, reachable, tick) {
+function computeExpectedPhiBlocks(definitions, dominance, reachable, tick, entryBlockId = null) {
   const defBlocks = new Set(definitions
     .filter((definition) => definition.kind !== 'phi'
-      && !['entry-seed', 'implicit-undef'].includes(definition.proof?.kind)
+      && !(['entry-seed', 'implicit-undef'].includes(definition.proof?.kind) && definition.blockId === entryBlockId)
       && definition.blockId != null
       && reachable.has(definition.blockId))
     .map((definition) => definition.blockId));
@@ -383,6 +383,9 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
     if (!originHasContent(definition.origin)) fail('semantic-ssa-empty-definition-origin');
     if (!definition.proof || definition.proof.passId !== 'semantic-ssa' || !Object.hasOwn(definition.proof, 'machineType')) fail('semantic-ssa-definition-proof-required');
     if (!hasProducedTransform(definition, definition.valueId)) fail('semantic-ssa-definition-transform-required');
+    if (['entry-seed', 'implicit-undef'].includes(definition.proof?.kind) && definition.blockId !== cfg.entryBlockId) {
+      fail('semantic-ssa-entry-seed-block-mismatch');
+    }
     if (definition.kind === ORDINARY_DEFINITION_KIND) {
       if (definition.blockId == null) fail('semantic-ssa-definition-block-required');
       const sourceDefinitionNodeId = definition.proof.sourceDefinitionNodeId ?? definition.sourceEntityId;
@@ -392,11 +395,13 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
       if (sourceDefinitionPosition.blockId !== definition.blockId) fail('semantic-ssa-definition-source-block-mismatch');
     }
     if (definition.kind === 'phi') {
+      if (definition.variableKey == null) fail('semantic-ssa-phi-variable-key-required');
       if (!definition.origin.parentEntityIds.includes(definition.blockId)) fail('semantic-ssa-phi-merge-origin-required');
       for (const incoming of definition.incoming) {
         tick();
         const incomingDef = definitionByValue.get(incoming.valueId);
         if (!incomingDef) fail('semantic-ssa-dangling-phi-value-id');
+        if (incomingDef.variableKey !== definition.variableKey) fail('semantic-ssa-phi-variable-key-mismatch');
         if (!sameMachineType(incomingDef.proof?.machineType, definition.proof.machineType)) fail('semantic-ssa-phi-type-mismatch');
         if (!originContains(definition.origin, incomingDef.origin, originStringCache, originSetCache)) fail('semantic-ssa-phi-origin-incomplete');
         const predecessor = incoming.predecessorBlockId;
@@ -414,12 +419,19 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
     }
   }
 
-  // Track IR state-write nodes covered by ordinary SSA definitions (HEX-591).
+  // Index ordinary definitions per (blockId, variableKey) to detect intervening kills (HEX-591).
+  const ordinaryDefIndicesByBlockVar = new Map();
   const coveredDefNodeIds = new Set();
   for (const definition of ssa.definitions) {
     if (definition.kind !== ORDINARY_DEFINITION_KIND) continue;
     const srcNodeId = definition.proof?.sourceDefinitionNodeId ?? definition.sourceEntityId;
     if (srcNodeId != null) coveredDefNodeIds.add(srcNodeId);
+    const pos = srcNodeId == null ? null : nodePosition.get(srcNodeId);
+    if (!pos || !definition.variableKey) continue;
+    const key = `${pos.blockId} ${definition.variableKey}`;
+    let list = ordinaryDefIndicesByBlockVar.get(key);
+    if (!list) { list = []; ordinaryDefIndicesByBlockVar.set(key, list); }
+    list.push(pos.index);
   }
   const coveredUseNodeIds = new Set();
 
@@ -441,9 +453,36 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
     if (definition.blockId == null || use.blockId == null || !hasDominator(use.blockId, definition.blockId)) {
       fail('semantic-ssa-definition-does-not-dominate-use');
     }
+    let sameBlockDefIdx = -1;
     if (definition.blockId === use.blockId && definition.kind !== 'phi' && !['entry', 'undef'].includes(definition.kind)) {
       const defPos = nodePosition.get(definition.proof?.sourceDefinitionNodeId ?? definition.sourceEntityId);
-      if (defPos && defPos.blockId === usePosition.blockId && defPos.index >= usePosition.index) fail('semantic-ssa-definition-after-use');
+      if (defPos && defPos.blockId === usePosition.blockId) {
+        if (defPos.index >= usePosition.index) fail('semantic-ssa-definition-after-use');
+        sameBlockDefIdx = defPos.index;
+      }
+    }
+    if (definition.variableKey) {
+      const blockVarDefs = ordinaryDefIndicesByBlockVar.get(`${usePosition.blockId} ${definition.variableKey}`);
+      if (blockVarDefs) {
+        for (const midIdx of blockVarDefs) {
+          if (midIdx > sameBlockDefIdx && midIdx < usePosition.index) {
+            fail('semantic-ssa-use-killed-by-intervening-definition');
+          }
+        }
+      }
+    }
+  }
+
+  // Verify IR state-write / state-read coverage when SSA is missing entries (HEX-591).
+  for (const node of ir.nodes ?? []) {
+    tick();
+    const pos = nodePosition.get(node.id);
+    if (!pos || !cfgById.has(pos.blockId)) continue;
+    if (node.kind === 'state-write' && node.variable?.key && !coveredDefNodeIds.has(node.id)) {
+      fail('semantic-ssa-missing-ir-definition');
+    }
+    if (node.kind === 'state-read' && node.variable?.key && !coveredUseNodeIds.has(node.id)) {
+      fail('semantic-ssa-missing-ir-use');
     }
   }
 
@@ -472,7 +511,7 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
   for (const variableKey of variableKeys) {
     tick();
     const variableDefinitions = definitionsByVariableKey.get(variableKey);
-    const expected = [...computeExpectedPhiBlocks(variableDefinitions, dominance, reachable, tick)].sort();
+    const expected = [...computeExpectedPhiBlocks(variableDefinitions, dominance, reachable, tick, cfg.entryBlockId)].sort();
     const actual = variableDefinitions.filter((definition) => definition.kind === 'phi').map((definition) => definition.blockId).sort();
     if (!stringArraysEqual(expected, actual)) fail('semantic-ssa-phi-placement-mismatch');
     const typeKeys = new Set(variableDefinitions.map((definition) => machineTypeKey(definition.proof?.machineType)));

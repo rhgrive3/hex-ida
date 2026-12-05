@@ -34,11 +34,38 @@ function sealRangeAnnotations(ir, writes, overflow) {
   } catch { /* Annotation output remains unchanged; observation is unavailable. */ }
 }
 
+const EXTEND_WIDTHS = Object.freeze({
+  uxtb: { width: 8, signed: false },
+  uxth: { width: 16, signed: false },
+  uxtw: { width: 32, signed: false },
+  uxtx: { width: 64, signed: false },
+  sxtb: { width: 8, signed: true },
+  sxth: { width: 16, signed: true },
+  sxtw: { width: 32, signed: true },
+  sxtx: { width: 64, signed: true },
+});
+
 export function shiftedConst(arg, fallbackBits = null) {
   if (!arg || !arg.value || arg.value.const == null) return null;
   const bits = Math.max(1, Math.min(64, Number(fallbackBits || arg.value.bits || 64)));
   const width = BigInt(bits);
   let v = BigInt.asUintN(bits, BigInt(arg.value.const));
+  if (arg.extend != null) {
+    const extOp = typeof arg.extend === 'string'
+      ? arg.extend.toLowerCase()
+      : (typeof arg.extend === 'object' && typeof arg.extend.op === 'string' ? arg.extend.op.toLowerCase() : null);
+    const spec = extOp != null && Object.hasOwn(EXTEND_WIDTHS, extOp) ? EXTEND_WIDTHS[extOp] : null;
+    if (!spec) return null;
+    const extWidth = Math.min(spec.width, bits);
+    v = spec.signed
+      ? BigInt.asUintN(bits, BigInt.asIntN(extWidth, v))
+      : BigInt.asUintN(bits, BigInt.asUintN(extWidth, v));
+    if (typeof arg.extend === 'object' && arg.extend.amount != null && !arg.shift) {
+      const extShift = BigInt(arg.extend.amount);
+      if (extShift < 0n || extShift >= width) return null;
+      v = BigInt.asUintN(bits, v << extShift);
+    }
+  }
   const s = arg.shift;
   if (!s) return v;
   const n = BigInt(s.amount || 0);
@@ -113,7 +140,16 @@ export function annotateValueRanges(ir) {
       if (inst.op === OP.MOV && inst.args[0]) next = argumentRange(inst.args[0], bits, inst.dst.signed);
       else if (inst.op === OP.UN && inst.args[0] && /^(uxt8|uxt16|uxt32)$/.test(inst.sub || '')) {
         const b = Math.min(bits, Number((inst.sub.match(/\d+/) || ['64'])[0]));
-        next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, false);
+        if (inst.dst.signed === true) {
+          if (b >= bits) {
+            const bounds = typeBounds(bits, true);
+            next = rangeWithDomain(bounds.min, bounds.max, bits, true);
+          } else {
+            next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, true);
+          }
+        } else {
+          next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, false);
+        }
       } else if (inst.op === OP.BIN && inst.args.length >= 2) {
         const a = argumentRange(inst.args[0], bits, inst.dst.signed);
         const b = argumentRange(inst.args[1], bits, inst.dst.signed);

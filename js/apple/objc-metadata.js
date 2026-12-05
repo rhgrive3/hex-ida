@@ -361,6 +361,8 @@ async function protocolRefs(get, listAddr, opts = {}) {
 
 async function parseProtocol(get, address, opts = {}) {
   if (opts?.signal?.aborted) return null;
+  const ctx = extendedObjcContext(get);
+  if (ctx && (ctx.budget.exhausted || !ctx.budget.chargeRecords(1))) return null;
   const L = protocolLayout(pointerBytesOf(get));
   const b = await get(address, L.prefixReadBytes, true); if (!b || b.length < L.prefixRequiredBytes) return null;
   const sizeLayout = await get(address + BigInt(L.sizeField), 8, true);
@@ -510,6 +512,8 @@ function buildBindingAtFromImports(imports) {
 
 async function parseCategory(get, address, classByAddress, opts = {}) {
   if (opts?.signal?.aborted) return null;
+  const ctx = extendedObjcContext(get);
+  if (ctx && (ctx.budget.exhausted || !ctx.budget.chargeRecords(1))) return null;
   const L = categoryLayout(pointerBytesOf(get));
   const b = await get(address, L.readBytes, true); if (!b || b.length < L.requiredBytes) return null;
   const invalidFieldList = () => ({ items: [], completeness: { ...emptyListCompleteness(true), invalidEntries: 1, complete: false } });
@@ -589,12 +593,21 @@ async function pointerTable(get, range, budget, parse, opts = {}) {
     }
     const slot = base + BigInt(i * pointerBytes);
     const raw = await get(slot, pointerBytes);
-    if (!raw || raw.length < pointerBytes) { unreadableSlots++; continue; }
+    if (!raw || raw.length < pointerBytes) {
+      if (ctx && !ctx.budget.chargeRecords(1)) { budgetExhausted = true; break; }
+      unreadableSlots++;
+      continue;
+    }
     scanned++;
     const address = await decodedPointer(get, readWord(get, raw, 0), slot);
-    if (address == null) { invalidEntries++; continue; }
+    if (address == null) {
+      if (ctx && !ctx.budget.chargeRecords(1)) { budgetExhausted = true; break; }
+      invalidEntries++;
+      continue;
+    }
     try {
       const item = await parse(address);
+      if (ctx?.budget.exhausted) { budgetExhausted = true; break; }
       if (item) {
         items.push(item);
         if (item.completeness?.complete === false) incompleteItems++;

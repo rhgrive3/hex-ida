@@ -24,12 +24,14 @@ inline uint8_t popcount_u32(uint32_t v) {
 
 inline bool decode_ldp_stp_stack_disp(uint32_t w, bool& is_load, bool& is_fp,
                                       uint8_t& rn, uint8_t& rt, uint8_t& rt2,
-                                      int32_t& disp, uint8_t& pair_bytes) {
+                                      int32_t& disp, uint8_t& pair_bytes,
+                                      uint8_t* out_mode = nullptr) {
   if ((w & 0x3A000000u) != 0x28000000u) return false;
   const uint32_t opc = (w >> 30) & 3u;
   is_fp = ((w >> 26) & 1u) != 0u;
   const uint32_t mode = (w >> 23) & 3u;
   if (opc == 3u || (!is_fp && opc == 1u && mode == 0u)) return false;
+  if (out_mode) *out_mode = static_cast<uint8_t>(mode);
   is_load = ((w >> 22) & 1u) != 0u;
   rn = static_cast<uint8_t>((w >> 5) & 31u);
   rt = static_cast<uint8_t>(w & 31u);
@@ -274,32 +276,39 @@ uint32_t hex_infer_arm64_abi_v2(
       }
     }
 
-    // Detect stack argument loads and register save area stores.
+    // Detect stack argument loads, pre-index frame allocation, and register save area stores.
+    bool is_stack_spill_store = false;
     const hex::arm64::MemOp mem = hex::arm64::decode_imm_mem(w);
     if (mem.valid) {
       if (!mem.is_store) {
         record_stack_arg_load(mem.rn, mem.disp, mem.width);
-      } else if (mem.rn == 31u || (mem.rn == 29u && has_frame != 0u)) {
-        if (!mem.is_float && mem.rt < 8u && (written_gp & (1u << mem.rt)) == 0u) {
-          gp_saved_to_stack |= (1u << mem.rt);
-        } else if (mem.is_float && mem.rt < 8u && (written_fp & (1u << mem.rt)) == 0u) {
-          fp_saved_to_stack |= (1u << mem.rt);
+      } else {
+        if (mem.rn == 31u || (mem.rn == 29u && has_frame != 0u)) {
+          is_stack_spill_store = true;
+          if (!mem.is_float && mem.rt < 8u && (written_gp & (1u << mem.rt)) == 0u) {
+            gp_saved_to_stack |= (1u << mem.rt);
+          } else if (mem.is_float && mem.rt < 8u && (written_fp & (1u << mem.rt)) == 0u) {
+            fp_saved_to_stack |= (1u << mem.rt);
+          }
         }
       }
     } else {
       bool ldp_load = false, ldp_fp = false;
-      uint8_t rn = 0u, rt = 0u, rt2 = 0u, pair_bytes = 0u;
+      uint8_t rn = 0u, rt = 0u, rt2 = 0u, pair_bytes = 0u, ldp_mode = 0u;
       int32_t disp = 0;
-      if (decode_ldp_stp_stack_disp(w, ldp_load, ldp_fp, rn, rt, rt2, disp, pair_bytes)) {
+      if (decode_ldp_stp_stack_disp(w, ldp_load, ldp_fp, rn, rt, rt2, disp, pair_bytes, &ldp_mode)) {
         if (ldp_load) {
           record_stack_arg_load(rn, disp, pair_bytes);
-        } else if (rn == 31u || (rn == 29u && has_frame != 0u)) {
-          if (!ldp_fp) {
-            if (rt < 8u && (written_gp & (1u << rt)) == 0u) gp_saved_to_stack |= (1u << rt);
-            if (rt2 < 8u && (written_gp & (1u << rt2)) == 0u) gp_saved_to_stack |= (1u << rt2);
-          } else {
-            if (rt < 8u && (written_fp & (1u << rt)) == 0u) fp_saved_to_stack |= (1u << rt);
-            if (rt2 < 8u && (written_fp & (1u << rt2)) == 0u) fp_saved_to_stack |= (1u << rt2);
+        } else {
+          if (rn == 31u || (rn == 29u && has_frame != 0u)) {
+            is_stack_spill_store = true;
+            if (!ldp_fp) {
+              if (rt < 8u && (written_gp & (1u << rt)) == 0u) gp_saved_to_stack |= (1u << rt);
+              if (rt2 < 8u && (written_gp & (1u << rt2)) == 0u) gp_saved_to_stack |= (1u << rt2);
+            } else {
+              if (rt < 8u && (written_fp & (1u << rt)) == 0u) fp_saved_to_stack |= (1u << rt);
+              if (rt2 < 8u && (written_fp & (1u << rt2)) == 0u) fp_saved_to_stack |= (1u << rt2);
+            }
           }
         }
       }
@@ -316,9 +325,11 @@ uint32_t hex_infer_arm64_abi_v2(
     if ((live_gp_base & (1u << 8)) != 0u) {
       has_x8_sret = 1u;
     }
-    if ((live_gp_read & (1u << 20)) != 0u) has_swift_self = 1u;
-    if ((live_gp_read & (1u << 21)) != 0u) has_swift_error = 1u;
-    if ((live_gp_read & (1u << 22)) != 0u) has_swift_async = 1u;
+    if (!is_stack_spill_store) {
+      if ((live_gp_read & (1u << 20)) != 0u) has_swift_self = 1u;
+      if ((live_gp_read & (1u << 21)) != 0u) has_swift_error = 1u;
+      if ((live_gp_read & (1u << 22)) != 0u) has_swift_async = 1u;
+    }
 
     written_gp |= ru.gp_write;
     written_fp |= ru.fp_write;

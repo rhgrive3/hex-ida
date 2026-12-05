@@ -807,9 +807,15 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
       break;
     }
     // Records are padded to a 4-byte boundary with 0xf1..0xf3 filler.
+    // A 0xf1..0xff byte at an already 4-byte aligned position is invalid (#HEX-381).
     let cursor = nameEntry.next;
+    const rem = cursor & 3;
+    if (rem === 0 && cursor < end && bytes[cursor] >= 0xf1 && bytes[cursor] <= 0xff) {
+      complete = false;
+      break;
+    }
     let padCount = 0;
-    while (cursor < end && bytes[cursor] >= 0xf1 && bytes[cursor] <= 0xff && padCount < 3) {
+    while (cursor < end && (cursor & 3) !== 0 && bytes[cursor] >= 0xf1 && bytes[cursor] <= 0xff && padCount < 3) {
       cursor += 1;
       padCount += 1;
     }
@@ -892,6 +898,9 @@ function createTypeRenderContext({
 
 function renderTypeIndex(index, types, depth, context) {
   if (!context.admitWork()) return unknownTypeDescriptor();
+  if (!Number.isSafeInteger(index) || index < 0 || index > 0xffffffff) {
+    return unknownTypeDescriptor();
+  }
   if (!Number.isSafeInteger(depth) || depth < 0 || depth > context.maxDepth) {
     context.addReason(TYPE_RENDER_DEPTH_REASON);
     return unknownTypeDescriptor();
@@ -919,9 +928,9 @@ function renderTypeIndex(index, types, depth, context) {
     if (index < 0x1000) {
       const primitive = PRIMITIVE_TYPES[index];
       if (primitive) return finish({ ...primitive, complete: true });
-      // The high nibble of a primitive index encodes an indirection mode:
+      // The high nibble (bits 8..11) of a primitive index encodes an indirection mode:
       // 0x0400: NearPointer32, 0x0500: FarPointer32, 0x0600: NearPointer64, 0x0700: NearPointer128
-      const mode = index & 0x0700;
+      const mode = index & 0x0f00;
       if (mode === 0x0400 || mode === 0x0500 || mode === 0x0600 || mode === 0x0700) {
         const widthBits = (mode === 0x0400 || mode === 0x0500) ? 32 : (mode === 0x0600) ? 64 : 128;
         const target = renderTypeIndex(index & 0x00ff, types, depth + 1, context);
@@ -943,7 +952,13 @@ function renderTypeIndex(index, types, depth, context) {
       if (typeof sourceName !== 'string') return finish(unknownTypeDescriptor());
       const name = context.admitName([keyword, ' ', sourceName]);
       const fields = record.fieldList ? types?.get(record.fieldList) : null;
-      const fieldListOk = !record.fieldList || (fields?.kind === 'field-list' && fields.complete === true);
+      const noMembers = record.memberCount === 0 && !record.fieldList;
+      const fieldListOk = noMembers || (
+        fields?.kind === 'field-list'
+        && fields.complete === true
+        && fields.enumerators.length === 0
+        && fields.members.length === record.memberCount
+      );
       return finish(name == null
         ? unknownTypeDescriptor()
         : {
@@ -959,6 +974,7 @@ function renderTypeIndex(index, types, depth, context) {
       const attrs = typeof record.attributes === 'number' ? record.attributes : 0;
       const sizeBytes = (attrs >> 13) & 0x3f;
       const pointerKind = attrs & 0x1f;
+      const pointerMode = (attrs >> 5) & 0x07;
       let widthBits = sizeBytes > 0 ? sizeBytes * 8 : null;
       if (widthBits == null) {
         if (pointerKind === 0x0a || pointerKind === 0x0b) widthBits = 32;
@@ -968,15 +984,24 @@ function renderTypeIndex(index, types, depth, context) {
         ((pointerKind === 0x0a || pointerKind === 0x0b) && sizeBytes !== 4) ||
         (pointerKind === 0x0c && sizeBytes !== 8)
       );
+      const unsupportedMode = pointerMode !== 0 && pointerMode !== 1 && pointerMode !== 4;
       const isMalformed = widthBits == null || widthBits === 0 || isContradictory;
-      const name = context.admitName([target.name, ' *']);
+      const sigil = pointerMode === 1 ? '&' : (pointerMode === 4 ? '&&' : ' *');
+      const qualifiers = [];
+      if (attrs & 0x0400) qualifiers.push('const');
+      if (attrs & 0x0200) qualifiers.push('volatile');
+      if (attrs & 0x0800) qualifiers.push('unaligned');
+      if (attrs & 0x1000) qualifiers.push('restrict');
+      const nameParts = [target.name, sigil];
+      if (qualifiers.length > 0) nameParts.push(' ', qualifiers.join(' '));
+      const name = context.admitName(nameParts);
       return finish(name == null
         ? unknownTypeDescriptor()
         : {
           name,
           widthBits: isMalformed ? null : widthBits,
           class: 'pointer',
-          complete: !isMalformed && target.complete,
+          complete: !isMalformed && !unsupportedMode && target.complete,
         });
     }
     if (record.kind === 'modifier') {

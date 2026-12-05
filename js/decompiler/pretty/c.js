@@ -106,7 +106,8 @@ export function integerText(v, bits = 64, signed = null) {
   } else {
     return '0';
   }
-  const width = Math.max(1, Number(bits || 64));
+  const rawBits = Number(bits);
+  const width = Number.isFinite(rawBits) && rawBits >= 1 ? Math.trunc(rawBits) : 64;
   const sv = BigInt.asIntN(width, n);
   if (signed === true && sv >= -9n && sv <= 99n) return sv.toString();
   if (width <= 64) {
@@ -333,6 +334,15 @@ function integerWidth(...nodes) {
   return 64;
 }
 
+function maxIntegerWidth(...nodes) {
+  let best = 0;
+  for (const n of nodes) {
+    const bits = Number(n?.bits || 0);
+    if (Number.isInteger(bits) && bits > best) best = bits;
+  }
+  return best > 0 ? best : 64;
+}
+
 function hasIntegerView(n, bits, signed) {
   return Number(n?.bits || 0) === Number(bits) && n?.signed === signed;
 }
@@ -416,7 +426,7 @@ function compareOperands(n, p, opts, ptrSet, ptrMemo) {
     leftText = printExpr(n.left, p, opts, ptrSet, ptrMemo);
     rightText = printExpr(n.right, p + 1, opts, ptrSet, ptrMemo);
   } else {
-    const bits = integerWidth(n.left, n.right);
+    const bits = maxIntegerWidth(n.left, n.right);
     leftText = printIntegerView(n.left, bits, n.compareSigned, p, opts, false, ptrSet, ptrMemo);
     rightText = printIntegerView(n.right, bits, n.compareSigned, p + 1, opts, false, ptrSet, ptrMemo);
   }
@@ -606,6 +616,7 @@ function printExprBody(n, parentPrec, opts, ptrSet, ptrMemo) {
         const dstBits = normalizedIntegerWidth(n.bits);
         const isStdW = (w) => w === 8 || w === 16 || w === 32 || w === 64 || w === 128;
         const maskLitFor = (w) => {
+          if (w > 64) return `(((unsigned __int128)1 << ${w}) - 1)`;
           const m = (1n << BigInt(w)) - 1n;
           return `0x${m.toString(16)}${w > 32 ? 'ULL' : 'U'}`;
         };
@@ -639,12 +650,12 @@ function printExprBody(n, parentPrec, opts, ptrSet, ptrMemo) {
             }
           }
         }
-        if (opLower === 'trunc' && !isStdW(dstBits) && dstBits < 64) {
+        if (opLower === 'trunc' && !isStdW(dstBits) && dstBits < 128) {
           const uTy = exactUnsignedType(dstBits);
           if (n.signed === true) {
-            const cBits = dstBits <= 32 ? 32 : 64;
-            const uW = cBits === 32 ? 'uint32_t' : 'uint64_t';
-            const sW = cBits === 32 ? 'int32_t' : 'int64_t';
+            const cBits = dstBits <= 32 ? 32 : (dstBits <= 64 ? 64 : 128);
+            const uW = cBits === 32 ? 'uint32_t' : (cBits === 64 ? 'uint64_t' : 'unsigned __int128');
+            const sW = cBits === 32 ? 'int32_t' : (cBits === 64 ? 'int64_t' : '__int128');
             const sh = cBits - dstBits;
             return wrap(`(${type})((${sW})((${uW})${argText} << ${sh}) >> ${sh})`, PREC.unary, parentPrec);
           }

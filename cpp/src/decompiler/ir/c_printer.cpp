@@ -240,13 +240,7 @@ class CPrinter {
     }
 
     if (func.body) {
-      if (func.body->kind == CSTMT_BLOCK) {
-        for (uint32_t i = 0u; i < func.body->stmt_count; ++i) {
-          emit_stmt(func.body->stmts[i], body_indent, 0u);
-        }
-      } else {
-        emit_stmt(func.body, body_indent, 0u);
-      }
+      emit_block_body(func.body, body_indent, 0u);
     }
 
     if (opts_.emit_function_header) {
@@ -882,8 +876,19 @@ class CPrinter {
       for (uint32_t i = 0u; i < body->stmt_count; ++i) {
         emit_stmt(body->stmts[i], indent, depth + 1u);
       }
+      if (body->stmt_count > 0u) {
+        const CStmt* last = body->stmts[body->stmt_count - 1u];
+        if (last && last->kind == CSTMT_LABEL && last->body == nullptr) {
+          emit_indent(indent);
+          emit_c(";\n");
+        }
+      }
     } else {
       emit_stmt(body, indent, depth + 1u);
+      if (body->kind == CSTMT_LABEL && body->body == nullptr) {
+        emit_indent(indent);
+        emit_c(";\n");
+      }
     }
   }
 
@@ -914,6 +919,13 @@ class CPrinter {
         emit_c("{\n");
         for (uint32_t i = 0u; i < s->stmt_count; ++i) {
           emit_stmt(s->stmts[i], indent + 1u, depth + 1u);
+        }
+        if (s->stmt_count > 0u) {
+          const CStmt* last = s->stmts[s->stmt_count - 1u];
+          if (last && last->kind == CSTMT_LABEL && last->body == nullptr) {
+            emit_indent(indent + 1u);
+            emit_c(";\n");
+          }
         }
         emit_indent(indent);
         emit_c("}\n");

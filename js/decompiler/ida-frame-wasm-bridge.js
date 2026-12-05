@@ -92,10 +92,15 @@ function encodeDwarfStackVars(rawVars) {
     const typeLen = typeBytes ? typeBytes.length : 0;
     strLen += typeLen;
 
+    if (!Number.isInteger(offset) || offset < -0x80000000 || offset > 0x7FFFFFFF ||
+        !Number.isInteger(byteSize) || byteSize < 0 || byteSize > 0xFFFFFFFF ||
+        !Number.isInteger(elemSize) || elemSize < 0 || elemSize > 0xFFFFFFFF) {
+      return null;
+    }
     entries.push({
-      offset: offset | 0,
-      byteSize: byteSize >>> 0,
-      elemSize: elemSize >>> 0,
+      offset,
+      byteSize,
+      elemSize,
       nameOff,
       nameLen,
       nameBytes,
@@ -243,7 +248,7 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
   const ex = getWasmExports(opts, 'hex_frame_promote', 'ida_frame_promote_full');
   if (!ex) return undefined;
   if (!Array.isArray(body) || body.length === 0) return null;
-  if (bodyIndent < 0 || bodyIndent > 0xFFFF) {
+  if (!Number.isInteger(bodyIndent) || bodyIndent < 0 || bodyIndent > 0xFFFF) {
     recordFallback('ida_frame_promote_full:indent_range');
     return undefined;
   }
@@ -255,7 +260,7 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
     const r = body[i];
     if (r && !r.blank && !r.removed) {
       const ind = r.indent ?? 0;
-      if (ind < 0 || ind > 0xFFFF) {
+      if (!Number.isInteger(ind) || ind < 0 || ind > 0xFFFF) {
         recordFallback('ida_frame_promote_full:indent_range');
         return undefined;
       }

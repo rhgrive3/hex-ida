@@ -29,7 +29,7 @@ runSearch = async function runSearchHardened(args) {
   const results = [];
   const total = Number(region.size);
   const rawFrom = Number(args.from ?? 0);
-  const startByte = Math.max(0, Math.min(total, Number.isFinite(rawFrom) ? rawFrom : 0));
+  const startByte = Math.max(0, Math.min(total, Number.isFinite(rawFrom) ? Math.trunc(rawFrom) : 0));
   const query = String(args.query || '');
   if (!query) throw new Error('Enter text to search for.');
 
@@ -121,10 +121,10 @@ function canonicalAddress(value) {
     return value;
   }
   if (typeof value === 'number') {
-    if (!Number.isSafeInteger(value) || value < 0) throw new Error('Invalid xref target.');
+    if (!Number.isSafeInteger(value) || value < 0 || Object.is(value, -0)) throw new Error('Invalid xref target.');
     return BigInt(value);
   }
-  if (typeof value === 'string' && /^-?(0|[1-9][0-9]*)$/.test(value)) {
+  if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value)) {
     const parsed = BigInt(value);
     if (parsed < 0n) throw new Error('Invalid xref target.');
     return parsed;

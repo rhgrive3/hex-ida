@@ -40,9 +40,28 @@ export function markMachOSymbolTruthIncomplete(result, reason) {
   return { ...stripTransfer(result), symbolTruth: truthFallback(reason) };
 }
 
+function isAddressSequence(value) {
+  return Array.isArray(value) || (ArrayBuffer.isView(value) && !(value instanceof DataView));
+}
+
 export function mergeMachOAnalysisResults(legacy, normalized) {
-  if (!legacy?.addrs) return stripTransfer(normalized);
-  if (!normalized?.addrs) return markMachOSymbolTruthIncomplete(legacy, 'normalized-macho-analysis-unavailable');
+  const hasLegacyAddrs = isAddressSequence(legacy?.addrs);
+  const hasNormalizedAddrs = isAddressSequence(normalized?.addrs);
+  if (!hasNormalizedAddrs) {
+    if (hasLegacyAddrs) return markMachOSymbolTruthIncomplete(legacy, 'normalized-macho-analysis-unavailable');
+    if (normalized == null && legacy == null) return null;
+    const base = stripTransfer(legacy || normalized || {});
+    return {
+      ...base,
+      addrs: new BigUint64Array(0),
+      kinds: new Uint8Array(0),
+      flags: new Uint8Array(0),
+      names: [],
+      nameProvenance: [],
+      symbolCount: 0,
+      symbolTruth: truthFallback(normalized?.addrs != null ? 'normalized-macho-symbol-record-invalid' : 'normalized-macho-analysis-unavailable'),
+    };
+  }
   const entries = new Map();
   let normalizedInvalid = false;
   const ingest = (result, authoritative) => {
@@ -68,7 +87,8 @@ export function mergeMachOAnalysisResults(legacy, normalized) {
       }
     }
   };
-  ingest(legacy, false); ingest(normalized, true);
+  if (hasLegacyAddrs) ingest(legacy, false);
+  ingest(normalized, true);
   const sorted = [...entries.values()].sort((a,b) => a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0);
   const addrs = new BigUint64Array(sorted.length), kinds = new Uint8Array(sorted.length), flags = new Uint8Array(sorted.length);
   for (let i = 0; i < sorted.length; i++) { addrs[i] = sorted[i].addr; kinds[i] = sorted[i].kind; flags[i] = sorted[i].flag; }
@@ -80,7 +100,7 @@ export function mergeMachOAnalysisResults(legacy, normalized) {
   if (normalized?.dwarfGlobals != null) dwarfExtra.dwarfGlobals = normalized.dwarfGlobals;
   else if (legacy?.dwarfGlobals != null) dwarfExtra.dwarfGlobals = legacy.dwarfGlobals;
   return {
-    ...stripTransfer(legacy), ...dwarfExtra, addrs, kinds, flags, names:sorted.map((x)=>x.name), nameProvenance:sorted.map((x)=>x.provenance),
+    ...stripTransfer(legacy || normalized), ...dwarfExtra, addrs, kinds, flags, names:sorted.map((x)=>x.name), nameProvenance:sorted.map((x)=>x.provenance),
     funcPrototypes: { ...(legacy?.funcPrototypes || {}), ...(normalized?.funcPrototypes || {}) },
     symbolCount:sorted.length,
     symbolTruth:normalizedInvalid ? truthFallback('normalized-macho-symbol-record-invalid') : (normalized.symbolTruth || truthFallback('normalized-macho-completeness-unreported')),

@@ -70,7 +70,11 @@ test('#4211 FCMPE exposes the IOE-controlled invalid-operation trap without losi
   assert.ok(invalid);
   assert.equal(invalid.trapEnableBit, 'IOE');
   assert.equal(invalid.trapEnableBitIndex, 8);
-  assert.ok(bundle.operations.some((op) => op.kind === 'register-write' && op.register?.registerId === 'nzcv'));
+  assert.deepEqual(
+    bundle.operations.filter((op) => op.kind === 'flag-write').map((op) => op.flag?.flagId),
+    ['NZCV.N', 'NZCV.Z', 'NZCV.C', 'NZCV.V'],
+  );
+  assert.equal(bundle.operations.some((op) => op.kind === 'register-write' && op.register?.registerId === 'nzcv'), false);
   assert.ok(bundle.operations.some((op) => op.kind === 'register-write' && op.register?.registerId === 'fpsr'));
 });
 

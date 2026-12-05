@@ -15,7 +15,7 @@ function splitTop(s) {
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (ch === "[" || ch === "{") depth++;
-    else if (ch === "]" || ch === "}") depth--;
+    else if (ch === "]" || ch === "}") { if (depth > 0) depth--; }
     if (ch === "," && depth === 0) { out.push(cur.trim()); cur = ""; continue; }
     cur += ch;
   }
@@ -109,6 +109,7 @@ function parseMem(text) {
     if (reg) { if (mem.index) return null; mem.index = reg; continue; }
     const sh = SHIFT_RE.exec(p) || EXT_RE.exec(p);
     if (sh) {
+      if (!mem.index || mem.shift) return null;
       const rawAmt = sh[2] != null ? bigOf(sh[2]) : null;
       if (sh[2] != null && (rawAmt == null || rawAmt < 0n || rawAmt > BigInt(Number.MAX_SAFE_INTEGER))) return null;
       mem.shift = { op: sh[1].toLowerCase(), amount: rawAmt != null ? Number(rawAmt) : null };
@@ -152,12 +153,12 @@ export function parseOperands(str) {
       continue;
     }
     const sh = SHIFT_RE.exec(raw) || EXT_RE.exec(raw);
-    if (sh && out.length) {
+    if (sh && out.length && !out[out.length - 1].shift) {
       const rawAmt = sh[2] != null ? bigOf(sh[2]) : null;
       if (sh[2] == null || (rawAmt != null && rawAmt >= 0n && rawAmt <= BigInt(Number.MAX_SAFE_INTEGER))) {
         out[out.length - 1].shift = { op: sh[1].toLowerCase(), amount: rawAmt != null ? Number(rawAmt) : null };
+        continue;
       }
-      continue;
     }
     const imm = parseImm(raw);
     if (imm) { out.push(imm); continue; }
@@ -304,7 +305,8 @@ const CONDS = {
 };
 
 export function condInfo(name) {
-  const c = Object.hasOwn(CONDS, name) ? CONDS[name] : null;
+  const key = typeof name === "string" ? name.toLowerCase() : "";
+  const c = Object.hasOwn(CONDS, key) ? CONDS[key] : null;
   if (!c) return null;
   return { ja: c.ja, en: c.en, expr: c.expr, text: pick(c.ja, c.en) };
 }
@@ -368,7 +370,15 @@ export function describeOperandPlain(op) {
       }
       if (base && base.cls === "gp" && base.num === 0) {
         if (op.disp && op.disp.value != null && op.disp.value !== 0n) {
-          const absDec = (op.disp.value < 0n ? -op.disp.value : op.disp.value).toString(10);
+          if (op.disp.value < 0n) {
+            const absDec = (-op.disp.value).toString(10);
+            return {
+              kind: "mem",
+              summary: pick("このオブジェクトの手前 " + absDec + " バイトの位置（-" + absDec + " バイト）", "memory " + absDec + " bytes before this object (byte -" + absDec + ")"),
+              technical,
+            };
+          }
+          const absDec = op.disp.value.toString(10);
           return {
             kind: "mem",
             summary: pick("このオブジェクトの属性（先頭から " + absDec + " バイト目）", "a property of this object (byte " + absDec + ")"),

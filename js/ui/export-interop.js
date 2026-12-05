@@ -92,8 +92,9 @@ export function sanitizeCTypeStrict(rawType, fallback = 'uintptr_t') {
 /**
  * Strict Fail-Closed C function prototype validator for `.h` emission.
  */
-export function sanitizeCFunctionSigStrict(rawSig, fnName, vaHex) {
-  const safeFallback = `void ${sanitizeCIdent(fnName, `sub_${vaHex.slice(2)}`)}(void)`;
+export function sanitizeCFunctionSigStrict(rawSig, fnName, vaHex = '0x0') {
+  const safeVaHex = formatHexVa(vaHex ?? '0x0');
+  const safeFallback = `void ${sanitizeCIdent(fnName, `sub_${safeVaHex.slice(2)}`)}(void)`;
   const s = String(rawSig ?? '').trim().replace(/;$/, '').trim();
   if (!s) return safeFallback;
   if (CTRL_AND_LINE_SEP_RE.test(s)) return safeFallback;
@@ -323,15 +324,25 @@ export function exportCHeader(model = {}, options = {}) {
       }
       const mType = sanitizeCTypeStrict(m.type, 'uint32_t');
       const mName = sanitizeCIdent(m.name, `field_0x${off.toString(16)}`);
-      if (Number.isSafeInteger(m.bfWidth) && m.bfWidth > 0 && m.bfWidth <= 64) {
-        lines.push(`  ${mType} ${mName} : ${m.bfWidth}; /* +0x${off.toString(16)} bit ${Number.isSafeInteger(m.bfLsb) ? m.bfLsb : 0} */`);
+      const isBitfield = Number.isSafeInteger(m.bfWidth) && m.bfWidth > 0 && m.bfWidth <= 64;
+      const arrMatch = !isBitfield ? /^(.+?)\s*((?:\[[^\]]*\])+)$/.exec(mType) : null;
+      const decl = isBitfield
+        ? `${mType} ${mName} : ${m.bfWidth}`
+        : (arrMatch ? `${arrMatch[1].trim()} ${mName}${arrMatch[2]}` : `${mType} ${mName}`);
+      if (kw === 'struct' && off < cursor) {
+        lines.push(`  /* overlapping member at +0x${off.toString(16)}: ${decl}; */`);
+        if (off + mSize > cursor) {
+          const tail = (off + mSize) - cursor;
+          lines.push(`  uint8_t _pad_0x${cursor.toString(16)}[${tail}]; /* +0x${cursor.toString(16)} */`);
+          padIdx += 1;
+          cursor = off + mSize;
+        }
+      } else if (isBitfield) {
+        lines.push(`  ${decl}; /* +0x${off.toString(16)} bit ${Number.isSafeInteger(m.bfLsb) ? m.bfLsb : 0} */`);
+        if (kw === 'struct') cursor = Math.max(cursor, off + mSize);
       } else {
-        const arrMatch = /^(.+?)\s*((?:\[[^\]]*\])+)$/.exec(mType);
-        const decl = arrMatch ? `${arrMatch[1].trim()} ${mName}${arrMatch[2]}` : `${mType} ${mName}`;
         lines.push(`  ${decl}; /* +0x${off.toString(16)} */`);
-      }
-      if (kw === 'struct') {
-        cursor = Math.max(cursor, off + mSize);
+        if (kw === 'struct') cursor = Math.max(cursor, off + mSize);
       }
     }
     if (kw === 'struct' && Number.isSafeInteger(st.size) && st.size > cursor) {
@@ -463,7 +474,7 @@ export function validateInteropJson(input, options = {}) {
   } else if (data && typeof data === 'object') {
     let serialized;
     try {
-      serialized = JSON.stringify(data);
+      serialized = JSON.stringify(data, (_k, v) => (typeof v === 'bigint' ? `0x${v.toString(16)}` : v));
     } catch (err) {
       return { valid: false, errors: [`Unserializable payload: ${err.message}`], data: null };
     }
@@ -987,6 +998,9 @@ export function importHexDbDeltaBundle(input) {
       version: HEXDB_DELTA_VERSION,
       binarySha256: sha256,
       binaryName,
+      architecture,
+      arch: architecture,
+      updatedAt: typeof d.updatedAt === 'string' || Number.isFinite(d.updatedAt) ? d.updatedAt : null,
       fingerprint: { sha256: sha256 || null, name: binaryName || null, architecture },
       resume: d.resume && typeof d.resume === 'object' ? deepCloneSafe(d.resume) : {},
       renames: namesObj,
@@ -1049,7 +1063,7 @@ export function exportFridaSnippet(fn = {}, model = {}) {
     `// Frida hook for ${fnComment} (arch: ${archComment})`,
     `const base = Module.findBaseAddress(${moduleName});`,
     'if (!base) throw new Error("Module not loaded");',
-    `Interceptor.attach(base.add(0x${rva.toString(16)}), {`,
+    `Interceptor.attach(base.add(${rva > BigInt(Number.MAX_SAFE_INTEGER) ? `ptr("0x${rva.toString(16)}")` : `0x${rva.toString(16)}`}), {`,
     '  onEnter(args) {',
     `    console.log("[enter]", ${fnJsonLit});`,
     ...argLines,

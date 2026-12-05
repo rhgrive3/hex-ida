@@ -493,7 +493,7 @@ export function createDecompilerNavigation(query, opts = {}) {
       const index = entity?.lineIndex;
       if (!entity || entity.complete !== true || !Number.isSafeInteger(index) || index < 0
           || index >= result.lines.length || entity.entityKey !== ref
-          || entity.kind !== result.lines[index]?.kind) return unavailable('unresolved-rendered-entity');
+          || entity.kind !== (result.lines[index]?.kind ?? null)) return unavailable('unresolved-rendered-entity');
       entries.push(entity);
     }
     const transforms = [];
@@ -527,6 +527,20 @@ export function createDecompilerNavigation(query, opts = {}) {
       if (refusal) return unavailable(refusal);
       if (!Number.isSafeInteger(index) || index < 0 || index >= result.lines.length) return unavailable('invalid-line');
       return publish([`L${index}:${result.lines[index].kind ?? 'null'}`]);
+    },
+    async selectLines(indices) {
+      const request = ++revision;
+      selected = EMPTY;
+      const refusal = await check();
+      if (request !== revision) return unavailable('superseded-selection');
+      if (refusal) return unavailable(refusal);
+      if (!Array.isArray(indices) || !indices.length) return unavailable('invalid-line');
+      const refs = [];
+      for (const index of indices) {
+        if (!Number.isSafeInteger(index) || index < 0 || index >= result.lines.length) return unavailable('invalid-line');
+        refs.push(`L${index}:${result.lines[index].kind ?? 'null'}`);
+      }
+      return publish(refs);
     },
     async selectOrigin(kind, value) {
       const request = ++revision;
@@ -568,7 +582,7 @@ export function createDecompilerNavigation(query, opts = {}) {
       if (refusal) return unavailable(refusal);
       if (request !== revision || selection !== selected) return unavailable('superseded-selection');
       if (typeof address !== 'bigint' || address < 0n || typeof navigate !== 'function'
-          || !selected.some(entity => entity.origins.addresses.some(origin => String(origin) === String(address)))) {
+          || !selected.some(entity => Array.isArray(entity?.origins?.addresses) && entity.origins.addresses.some(origin => String(origin) === String(address)))) {
         return unavailable('address-not-in-selection');
       }
       navigate(address);
@@ -681,9 +695,18 @@ export function createDecompilerProvenanceView(query, options = {}) {
     history.replaceChildren();
     setToolbarAddresses([], null);
     const active = new Set(outcome.entities.map(entity => entity.lineIndex));
+    const selectedRows = new Set();
     for (const [origKey, group] of rowsByOrig) {
-      const on = active.has(origKey);
+      if (active.has(origKey)) {
+        for (const row of group) selectedRows.add(row);
+      }
+    }
+    const seenRows = new Set();
+    for (const group of rowsByOrig.values()) {
       for (const row of group) {
+        if (seenRows.has(row)) continue;
+        seenRows.add(row);
+        const on = selectedRows.has(row);
         row.classList.toggle('selected', on);
         row.setAttribute('aria-current', on ? 'true' : 'false');
       }
@@ -747,7 +770,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       return;
     }
     status.textContent = `${outcome.entities.length} ` + text('行が対応しています。', 'matching lines.');
-    const addresses = [...new Set(outcome.entities.flatMap(entity => entity.origins.addresses).map(String))];
+    const addresses = [...new Set(outcome.entities.flatMap(entity => Array.isArray(entity?.origins?.addresses) ? entity.origins.addresses : []).map(String))];
     currentSelectedAddr = addresses.length ? safeBigInt(addresses[0]) : null;
     if (currentSelectedAddr != null) { try { options.onSelectAddress?.(currentSelectedAddr); } catch { recordFallback('decompiler-provenance:catch_L715'); } }
     setToolbarAddresses(addresses, async (value) => {
@@ -815,29 +838,56 @@ export function createDecompilerProvenanceView(query, options = {}) {
      rendered line still carries the instruction addresses it was built from. */
   const sourceLines = Array.isArray(query?.value?.lines) ? query.value.lines : null;
   const sourcePrelude = sourceLines ? preludeLength(sourceLines) : 0;
-  const sourceAddrsOf = (idx) => {
-    const line = sourceLines?.[idx];
-    if (!line || typeof line !== 'object' || idx < sourcePrelude || line.kind === 'sig' || line.kind === 'decl' || line.kind === 'blank') return [];
+  const activeLineByOrig = new Map();
+  const extractLineAddrs = (line) => {
+    if (!line || typeof line !== 'object' || line.kind === 'sig' || line.kind === 'decl' || line.kind === 'blank') return [];
     const raw = line?.source?.addresses?.length ? line.source.addresses : (line?.addr != null ? [line.addr] : []);
     const out = [];
     for (const value of raw) {
-      if (value === null || value === undefined) continue;
-      if (typeof value === 'string' && value.trim() === '') continue;
-      try { out.push(BigInt(value)); } catch { recordFallback('decompiler-provenance:catch_L786'); }
+      const big = safeBigInt(value);
+      if (big != null) out.push(big);
+    }
+    return out;
+  };
+  const sourceAddrsOf = (idx, extraIndices = null) => {
+    const seen = new Set();
+    const out = [];
+    const pushAll = (list) => {
+      for (const v of list) {
+        const k = v.toString();
+        if (!seen.has(k)) { seen.add(k); out.push(v); }
+      }
+    };
+    const indices = Array.isArray(extraIndices) && extraIndices.length ? extraIndices : [idx];
+    for (const oi of indices) {
+      if (oi >= sourcePrelude) pushAll(extractLineAddrs(sourceLines?.[oi]));
+      const activeLine = activeLineByOrig.get(oi);
+      if (activeLine) pushAll(extractLineAddrs(activeLine));
     }
     return out;
   };
   const sourceMap = !navigation.available && Array.isArray(sourceLines) && sourceLines.some((_line, i) => sourceAddrsOf(i).length > 0);
-  const selectSource = (idx) => {
+  const selectSource = (idx, mergedIdxs = null) => {
     action++;
-    ensureRenderedThrough?.([idx]);
+    const idxList = Array.isArray(mergedIdxs) && mergedIdxs.length ? mergedIdxs : [idx];
+    ensureRenderedThrough?.(idxList);
     details.replaceChildren();
     history.replaceChildren();
     setToolbarAddresses([], null);
-    const addrs = sourceAddrsOf(idx);
+    const addrs = sourceAddrsOf(idx, idxList);
+    const activeSet = new Set(idxList);
+    const selectedRows = new Set();
     for (const [origKey, group] of rowsByOrig) {
-      const on = origKey === idx;
+      if (activeSet.has(origKey)) {
+        for (const row of group) selectedRows.add(row);
+      }
+    }
+    const seenRows = new Set();
+    for (const group of rowsByOrig.values()) {
       for (const row of group) {
+        if (seenRows.has(row)) continue;
+        seenRows.add(row);
+        const on = selectedRows.has(row);
         row.classList.toggle('selected', on);
         row.setAttribute('aria-current', on ? 'true' : 'false');
       }
@@ -901,9 +951,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
         details.replaceChildren();
         history.replaceChildren();
         setToolbarAddresses([], null);
-        for (let index = 0; index < rows.length; index++) {
-          rows[index]?.classList.remove('selected');
-          rows[index]?.setAttribute('aria-current', 'false');
+        for (const group of rowsByOrig.values()) {
+          for (const row of group) {
+            row.classList.remove('selected');
+            row.setAttribute('aria-current', 'false');
+          }
         }
         currentSelectedAddr = null;
         status.textContent = text('この命令に対応する表示行はありません。', 'No rendered line maps to this instruction.');
@@ -1184,13 +1236,28 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const activePrelude = preludeLength(activeLines);
       syncPreludeUi(activePrelude);
       const renderEpoch = ++renderSeq;
+      const origIndicesOf = (lineObj) => {
+        const out = [];
+        const seen = new Set();
+        if (Array.isArray(lineObj?._origIdxs)) {
+          for (const v of lineObj._origIdxs) {
+            if (Number.isInteger(v) && v >= 0 && !seen.has(v)) { seen.add(v); out.push(v); }
+          }
+        }
+        if (Number.isInteger(lineObj?._origIdx) && lineObj._origIdx >= 0 && !seen.has(lineObj._origIdx)) {
+          seen.add(lineObj._origIdx);
+          out.push(lineObj._origIdx);
+        }
+        return out;
+      };
       activeOrigIndices = new Set();
+      activeLineByOrig.clear();
       const origToActivePos = new Map();
       for (let i = 0; i < activeLines.length; i++) {
-        const oi = Number.isInteger(activeLines[i]?._origIdx) ? activeLines[i]._origIdx : -1;
-        if (oi >= 0) {
+        for (const oi of origIndicesOf(activeLines[i])) {
           activeOrigIndices.add(oi);
-          origToActivePos.set(oi, i);
+          if (!origToActivePos.has(oi)) origToActivePos.set(oi, i);
+          if (!activeLineByOrig.has(oi)) activeLineByOrig.set(oi, activeLines[i]);
         }
       }
       let commentInserted = false;
@@ -1244,23 +1311,34 @@ export function createDecompilerProvenanceView(query, options = {}) {
           if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
         }
         if (index + 1 < activeLines.length) row.append(h('span', null, '\n'));
-        if (origIdx >= 0) {
-          const entity = query.value.renderProvenance?.entities?.[`L${origIdx}:${line.kind ?? 'null'}`];
-          if (navigation.available && entity?.role === 'semantic') {
+        const mergedOrigIdxs = origIndicesOf(line);
+        if (mergedOrigIdxs.length > 0) {
+          const primaryOrigIdx = origIdx >= 0 ? origIdx : mergedOrigIdxs[0];
+          const semanticIdxs = navigation.available
+            ? mergedOrigIdxs.filter((oi) => {
+              const rawK = sourceLines?.[oi]?.kind ?? line.kind ?? null;
+              const ent = query.value.renderProvenance?.entities?.[`L${oi}:${rawK ?? 'null'}`];
+              return ent?.role === 'semantic';
+            })
+            : [];
+          if (navigation.available && semanticIdxs.length > 0) {
             row.tabIndex = 0;
             row.setAttribute('role', 'button');
             row.setAttribute('aria-label', text('行の根拠を見る: ', 'Inspect line origins: ') + content.trim());
+            const invokeSelect = () => (semanticIdxs.length > 1
+              ? select(() => navigation.selectLines(semanticIdxs))
+              : select(() => navigation.selectLine(semanticIdxs[0])));
             row.addEventListener('click', (event) => {
               if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
               const tokEl = event?.target?.closest?.('[data-tok]');
               if (tokEl && row.contains?.(tokEl) && (tokEl.classList.contains('tok-fn-link') || tokEl.classList.contains('tok-addr-link'))) return;
-              return select(() => navigation.selectLine(origIdx));
+              return invokeSelect();
             });
             row.addEventListener('keydown', event => {
               if (event.defaultPrevented) return;
-              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); return select(() => navigation.selectLine(origIdx)); }
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); return invokeSelect(); }
             });
-          } else if (sourceMap && sourceAddrsOf(origIdx).length) {
+          } else if (sourceMap && sourceAddrsOf(primaryOrigIdx, mergedOrigIdxs).length) {
             row.tabIndex = 0;
             row.setAttribute('role', 'button');
             row.classList.add('has-source');
@@ -1268,17 +1346,19 @@ export function createDecompilerProvenanceView(query, options = {}) {
               if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
               const tokEl = event?.target?.closest?.('[data-tok]');
               if (tokEl && row.contains?.(tokEl) && (tokEl.classList.contains('tok-fn-link') || tokEl.classList.contains('tok-addr-link'))) return;
-              selectSource(origIdx);
+              selectSource(primaryOrigIdx, mergedOrigIdxs);
             });
             row.addEventListener('keydown', event => {
               if (event.defaultPrevented) return;
-              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectSource(origIdx); }
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectSource(primaryOrigIdx, mergedOrigIdxs); }
             });
           }
-          if (!rows[origIdx]) rows[origIdx] = row;
-          let group = rowsByOrig.get(origIdx);
-          if (!group) { group = []; rowsByOrig.set(origIdx, group); }
-          group.push(row);
+          for (const oi of mergedOrigIdxs) {
+            if (!rows[oi]) rows[oi] = row;
+            let group = rowsByOrig.get(oi);
+            if (!group) { group = []; rowsByOrig.set(oi, group); }
+            group.push(row);
+          }
         }
         container.append(row);
       }
@@ -1350,8 +1430,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   controls.append(toolbarAddr, viewMenu);
   root.append(controls, foldBar, code, status, details, history);
   if (options.initialAddr != null && (navigation.available || sourceMap)) {
-    let initAddr = null;
-    try { initAddr = typeof options.initialAddr === 'bigint' ? options.initialAddr : BigInt(options.initialAddr); } catch { initAddr = null; }
+    const initAddr = safeBigInt(options.initialAddr);
     if (initAddr != null && initAddr >= 0n) {
       input.value = addrHex(initAddr);
       if (navigation.available) void select(() => navigation.selectOrigin('addr', initAddr));
@@ -1374,8 +1453,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     /** Select the line(s) for an instruction address; false when unavailable. */
     lookupAddress: (address) => {
       if (find.disabled) return false;
-      let big = null;
-      try { big = typeof address === 'bigint' ? address : BigInt(address); } catch { big = null; }
+      const big = safeBigInt(address);
       if (big == null || big < 0n) return false;
       input.value = addrHex(big);
       find.click();

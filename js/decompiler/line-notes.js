@@ -140,7 +140,10 @@ function plain(expr) {
   s = s.replace(PLAIN_SUFFIX_RE, '$1');
   if (s.includes('(')) {
     for (let guard = 0; guard < 8; guard++) {
-      const next = s.replace(PLAIN_PAREN_ATOM_RE, '$1');
+      const next = s.replace(PLAIN_PAREN_ATOM_RE, (m, atom, off, str) => {
+        if (off > 0 && /[A-Za-z0-9_$.]/.test(str[off - 1])) return m;
+        return atom;
+      });
       if (next === s) break;
       s = next;
     }
@@ -175,16 +178,23 @@ function memAccess(expr) {
   return { size, addr: m[2] };
 }
 
+function stripStringLiterals(s) {
+  if (!s.includes('"') && !s.includes("'")) return s;
+  return s.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
+}
+
 function calleeOf(expr) {
   if (!expr.includes('(')) return null;
+  const clean = stripStringLiterals(expr);
+  if (!clean.includes('(')) return null;
   CALLEE_RE.lastIndex = 0;
   let m;
-  while ((m = CALLEE_RE.exec(expr)) !== null) {
+  while ((m = CALLEE_RE.exec(clean)) !== null) {
     const name = m[1];
     if (NOT_CALLS.has(name)) continue;
     // a cast like `(uint32_t)(x)` is `)(`, not `name(`
-    const before = expr.slice(0, m.index).trimEnd();
-    if (before.endsWith('(') && CAST_PREFIX_TYPE_RE.test(name) && expr[m.index + m[0].length - 1] === '(' && TRAILING_CLOSE_PAREN_RE.test(expr.slice(m.index, m.index + m[0].length - 1))) continue;
+    const before = clean.slice(0, m.index).trimEnd();
+    if (before.endsWith('(') && CAST_PREFIX_TYPE_RE.test(name) && clean[m.index + m[0].length - 1] === '(' && TRAILING_CLOSE_PAREN_RE.test(clean.slice(m.index, m.index + m[0].length - 1))) continue;
     if (TYPE_NAME_RE.test(name)) continue;
     return name;
   }
@@ -294,11 +304,25 @@ function assignNote(lhs, rhs) {
   const callee = calleeOf(r);
   if (callee) return note(`${callee} を呼び、戻り値を ${lhs} に入れる`, `call ${callee}; keep its result in ${lhs}`);
   const p = plain(r);
-  if (p.startsWith(lhs)) {
+  if (p.startsWith(lhs) && (p.length === lhs.length || !/[A-Za-z0-9_]/.test(p[lhs.length]))) {
     const self = SELF_OP_TAIL_RE.exec(p.slice(lhs.length));
     if (self && !TERNARY_CHARS_RE.test(self[2])) {
-      const k = self[2].length <= MAX_EXPR ? self[2] : '値';
-      return selfOpNote(lhs, self[1], k);
+      const rhsTail = self[2].trim();
+      let hasTopBinOp = false;
+      let depth = 0;
+      for (let ti = 0; ti < rhsTail.length; ti++) {
+        const ch = rhsTail[ti];
+        if (ch === '(' || ch === '[') depth++;
+        else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+        else if (depth === 0 && ti > 0 && (ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '%' || ch === '&' || ch === '|' || ch === '^' || ch === '<' || ch === '>' || ch === '=' || ch === '!')) {
+          hasTopBinOp = true;
+          break;
+        }
+      }
+      if (!hasTopBinOp) {
+        const k = rhsTail.length <= MAX_EXPR ? rhsTail : '値';
+        return selfOpNote(lhs, self[1], k);
+      }
     }
   }
   if (NUM_LITERAL_RE.test(p)) return note(`${lhs} に ${p} を入れる`, `set ${lhs} to ${p}`);

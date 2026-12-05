@@ -125,7 +125,9 @@ export class ProductRouter {
     this.routeController = null;
     this._stack = new Map();
     this._pendingPath = null;
+    this._pendingRestore = false;
     this._pendingHistoryDelta = 0;
+    this._commitGeneration = 0;
     const syncExternalHash = (path) => {
       if (!this.current || this.current.fullPath === path) {
         this._pendingHistoryDelta = 0;
@@ -273,6 +275,7 @@ export class ProductRouter {
 
   capture() {
     if (!this.view || typeof this.view.getState !== 'function') return;
+    if (this._pendingRestore) return;
     const current = history.state && history.state.hexUi ? history.state : { hexUi: true, key: ++this.serial, depth: this.depth };
     let viewState;
     try { viewState = this.view.getState(); } catch (error) { this._handleError(error, { phase: 'capture', current: this.current }); return; }
@@ -294,11 +297,12 @@ export class ProductRouter {
     // renderer throws, the current view, URL and history stack must remain one
     // coherent state instead of leaving a dead entry that only looks opened.
     const generationBefore = this.renderGeneration;
+    const commitGenerationBefore = this._commitGeneration;
     this.depth = nextDepth;
     this.maxDepth = nextMaxDepth;
     const rendered = this._render(path, { replace, forcePush, restoredState: null });
     if (!rendered) {
-      if (this.renderGeneration === generationBefore || this.renderGeneration === generationBefore + 1) {
+      if (this._commitGeneration === commitGenerationBefore) {
         this.depth = previousDepth;
         this.maxDepth = previousMaxDepth;
         this._stack = prevStack;
@@ -376,6 +380,7 @@ export class ProductRouter {
     }
     this.routeController = controller;
     this.current = nextCurrent;
+    this._commitGeneration++;
     this.view = nextView;
     if (!meta.historyNavigation && !meta.replace) {
       for (const d of [...this._stack.keys()]) {

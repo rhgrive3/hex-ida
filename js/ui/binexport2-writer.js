@@ -618,21 +618,27 @@ export function encodeBinExport2(model = {}) {
   }
 
   for (const expr of (model.expression ?? model.expressions ?? [])) {
+    if (!expr || typeof expr !== 'object') continue;
     w.writeMessage(BINEXPORT2_FIELDS.EXPRESSION, encodeExpression(expr));
   }
   for (const op of (model.operand ?? model.operands ?? [])) {
+    if (!op || typeof op !== 'object') continue;
     w.writeMessage(BINEXPORT2_FIELDS.OPERAND, encodeOperand(op));
   }
   for (const mnem of (model.mnemonic ?? model.mnemonics ?? [])) {
+    if (mnem == null || (typeof mnem !== 'string' && typeof mnem !== 'object')) continue;
     w.writeMessage(BINEXPORT2_FIELDS.MNEMONIC, encodeMnemonic(mnem));
   }
   for (const insn of (model.instruction ?? model.instructions ?? [])) {
+    if (!insn || typeof insn !== 'object') continue;
     w.writeMessage(BINEXPORT2_FIELDS.INSTRUCTION, encodeInstruction(insn));
   }
   for (const bb of (model.basicBlock ?? model.basic_block ?? model.basicBlocks ?? [])) {
+    if (!bb || typeof bb !== 'object') continue;
     w.writeMessage(BINEXPORT2_FIELDS.BASIC_BLOCK, encodeBasicBlock(bb));
   }
   for (const fg of (model.flowGraph ?? model.flow_graph ?? model.flowGraphs ?? [])) {
+    if (!fg || typeof fg !== 'object') continue;
     w.writeMessage(BINEXPORT2_FIELDS.FLOW_GRAPH, encodeFlowGraph(fg));
   }
   const cg = model.callGraph ?? model.call_graph;
@@ -643,23 +649,29 @@ export function encodeBinExport2(model = {}) {
     w.writeString(BINEXPORT2_FIELDS.STRING_TABLE, sanitizeString(s, { allowNewlines: true }));
   }
   for (const sec of (model.section ?? model.sections ?? [])) {
+    if (!sec || typeof sec !== 'object') continue;
     w.writeMessage(BINEXPORT2_FIELDS.SECTION, encodeSection(sec));
   }
   for (const lib of (model.library ?? model.libraries ?? [])) {
+    if (!lib || typeof lib !== 'object') continue;
     w.writeMessage(BINEXPORT2_FIELDS.LIBRARY, encodeLibrary(lib));
   }
   for (const ref of (model.dataReference ?? model.data_reference ?? model.dataReferences ?? [])) {
+    if (!ref || typeof ref !== 'object') continue;
     w.writeMessage(BINEXPORT2_FIELDS.DATA_REFERENCE, encodeDataReference(ref));
   }
   for (const mod of (model.module ?? model.modules ?? [])) {
+    if (mod == null) continue;
     const mw = new ProtoWriter(16);
     mw.writeString(1, sanitizeString(typeof mod === 'string' ? mod : mod?.name));
     w.writeMessage(BINEXPORT2_FIELDS.MODULE, mw);
   }
   for (const c of (model.comment ?? model.comments ?? [])) {
+    if (!c || typeof c !== 'object') continue;
     w.writeMessage(BINEXPORT2_FIELDS.COMMENT, encodeComment(c));
   }
   for (const md of (model.mdIndex ?? model.md_index ?? [])) {
+    if (!md || typeof md !== 'object') continue;
     const mdw = new ProtoWriter(24);
     if (md.address != null) mdw.writeUint64(1, md.address);
     const score = md.mdIndex ?? md.md_index;

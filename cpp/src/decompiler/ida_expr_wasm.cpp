@@ -7,6 +7,23 @@ namespace {
 static inline bool is_ws(char c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
+static inline bool has_non_ascii_ws(const char* p, uint32_t n) {
+  for (uint32_t i = 0; i < n; ++i) {
+    uint8_t b0 = static_cast<uint8_t>(p[i]);
+    if (b0 < 0x80u) continue;
+    if (b0 == 0xC2u && i + 1u < n && static_cast<uint8_t>(p[i + 1u]) == 0xA0u) return true;
+    if (b0 == 0xE1u && i + 2u < n && static_cast<uint8_t>(p[i + 1u]) == 0x9Au && static_cast<uint8_t>(p[i + 2u]) == 0x80u) return true;
+    if (b0 == 0xE2u && i + 2u < n) {
+      uint8_t b1 = static_cast<uint8_t>(p[i + 1u]);
+      uint8_t b2 = static_cast<uint8_t>(p[i + 2u]);
+      if (b1 == 0x80u && ((b2 >= 0x80u && b2 <= 0x8Au) || b2 == 0xA8u || b2 == 0xA9u || b2 == 0xAFu)) return true;
+      if (b1 == 0x81u && b2 == 0x9Fu) return true;
+    }
+    if (b0 == 0xE3u && i + 2u < n && static_cast<uint8_t>(p[i + 1u]) == 0x80u && static_cast<uint8_t>(p[i + 2u]) == 0x80u) return true;
+    if (b0 == 0xEFu && i + 2u < n && static_cast<uint8_t>(p[i + 1u]) == 0xBBu && static_cast<uint8_t>(p[i + 2u]) == 0xBFu) return true;
+  }
+  return false;
+}
 static inline bool is_digit(char c) { return c >= '0' && c <= '9'; }
 static inline bool is_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 static inline bool is_ident_start(char c) { return is_alpha(c) || c == '_'; }
@@ -319,6 +336,11 @@ __attribute__((noinline)) static int32_t tokenize_impl(
           if (p + 1u >= len) break;
           char esc = s[p + 1u];
           if (esc == '\n' || esc == '\r') break;
+          if (static_cast<uint8_t>(esc) == 0xE2u && p + 3u < len &&
+              static_cast<uint8_t>(s[p + 2u]) == 0x80u &&
+              (static_cast<uint8_t>(s[p + 3u]) == 0xA8u || static_cast<uint8_t>(s[p + 3u]) == 0xA9u)) {
+            break;
+          }
           p += 2u;
         } else {
           ++p;
@@ -394,6 +416,9 @@ int32_t hex_expr_parse_type(
   if ((!text && text_len > 0u) || (!out_buf && out_cap > 0u) || !out_type) {
     return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
   }
+  if (text && has_non_ascii_ws(text, text_len)) {
+    return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+  }
   return parse_type_impl(text ? text : "", text_len, out_buf, out_cap, out_type);
 }
 
@@ -412,6 +437,9 @@ int32_t hex_expr_tokenize(
     struct HexExprToken* out_toks,
     uint32_t out_toks_cap) {
   if ((!expr && expr_len > 0u) || (!out_toks && out_toks_cap > 0u)) {
+    return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+  }
+  if (expr && has_non_ascii_ws(expr, expr_len)) {
     return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
   }
   return tokenize_impl(expr ? expr : "", expr_len, out_toks, out_toks_cap);

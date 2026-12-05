@@ -325,7 +325,7 @@ export function parseDex(bytes, options = {}) {
     if (off+4>u8.length) fail('dex-truncated-type-ids');
     const descriptorIdx=view.getUint32(off,true);
     const descriptor = requireIndex(strings, descriptorIdx, 'dex-invalid-type-descriptor-index');
-    dexTypeInfo(descriptor, { allowVoid:true });
+    dexTypeInfo(descriptor, { allowVoid:true, dexVersion });
     if (descriptorIdx <= previousDescriptorIdx) fail('dex-type-ids-order-invalid');
     previousDescriptorIdx = descriptorIdx;
     types.push(descriptor);
@@ -372,7 +372,7 @@ export function parseDex(bytes, options = {}) {
   }
   function typeListShortySuffix(list) {
     if (list.shortySuffix === null) {
-      list.shortySuffix = list.descriptors.map((type) => dexTypeInfo(type).shorty).join('');
+      list.shortySuffix = list.descriptors.map((type) => dexTypeInfo(type, { dexVersion }).shorty).join('');
     }
     return list.shortySuffix;
   }
@@ -414,7 +414,7 @@ export function parseDex(bytes, options = {}) {
     }
     const shorty = requireIndex(strings,shortyIdx,'dex-invalid-proto-shorty-index');
     const returnType = requireIndex(types,returnTypeIdx,'dex-invalid-proto-return-type-index');
-    if (shorty !== dexTypeInfo(returnType,{allowVoid:true}).shorty + paramsShorty) fail('dex-invalid-proto-shorty');
+    if (shorty !== dexTypeInfo(returnType,{allowVoid:true,dexVersion}).shorty + paramsShorty) fail('dex-invalid-proto-shorty');
     const protoKey = { returnTypeIdx, parameterTypeIndices };
     if (previousProtoKey !== null && compareDexProtoKeys(previousProtoKey, protoKey) >= 0) {
       fail('dex-proto-ids-order-invalid');
@@ -432,7 +432,7 @@ export function parseDex(bytes, options = {}) {
     const classType = requireFieldOwnerType(requireIndex(types,classIdx,'dex-invalid-field-class-index'));
     const name = requireDexMemberName(requireIndex(strings,nameIdx,'dex-invalid-field-name-index'),dexVersion,'dex-invalid-field-name');
     const fieldType = requireIndex(types,typeIdx,'dex-invalid-field-type-index');
-    dexTypeInfo(fieldType);
+    dexTypeInfo(fieldType, { dexVersion });
     const fieldKey = [classIdx,nameIdx,typeIdx];
     if (previousFieldKey !== null && compareDexIndexTuples(previousFieldKey, fieldKey) >= 0) {
       fail('dex-field-ids-order-invalid');

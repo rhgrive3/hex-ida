@@ -61,19 +61,23 @@ function normalizeScalar(value) {
   return { nonPrimitive: typeof value === 'bigint' ? value.toString() : String(value) };
 }
 
-function normalizeCacheValue(value, seen = new WeakSet()) {
+function normalizeCacheValue(value, seen = new Set()) {
   if (value == null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
   if (typeof value === 'bigint') return normalizeScalar(value);
   if (typeof value !== 'object') return undefined;
   if (seen.has(value)) return { nonPrimitive: '[Circular]' };
   seen.add(value);
-  if (Array.isArray(value)) return value.map((item) => normalizeCacheValue(item, seen));
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    const normalized = normalizeCacheValue(v, seen);
-    if (normalized !== undefined) out[k] = normalized;
+  try {
+    if (Array.isArray(value)) return value.map((item) => normalizeCacheValue(item, seen));
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      const normalized = normalizeCacheValue(v, seen);
+      if (normalized !== undefined) out[k] = normalized;
+    }
+    return out;
+  } finally {
+    seen.delete(value);
   }
-  return out;
 }
 
 function cacheableStringsOptions(value) {

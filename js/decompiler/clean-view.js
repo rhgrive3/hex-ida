@@ -91,7 +91,23 @@ const SSA_CALLEE_SAVE_RE = /^\s*(local_[mp][0-9A-Fa-f]+)\s*=(?!=)\s*(local_(?:x(
 const SSA_CALLEE_RESTORE_RE = /^\s*(local_(?:x(?:19|2[0-9]|30)|fp|lr|d(?:[89]|1[0-5])))\s*=(?!=)\s*(local_[mp][0-9A-Fa-f]+)\s*;\s*$/;
 const SIMPLE_LOCAL_DECL_NAME_RE = /^\s*(?!return\b|goto\b|break\b|continue\b|case\b|else\b|typedef\b|delete\b|struct\b|union\b|enum\b)(?:(?:const|register|static|unsigned|signed|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+\s*|\s+)([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$/;
 const LABEL_LINE_RE = /^[A-Za-z_][A-Za-z0-9_]*:$/;
-const BLOCK_COMMENT_ONLY_RE = /^\/\*[\s\S]*\*\/$/;
+function isCommentOnlyLine(nt) {
+  let p = 0;
+  const n = nt.length;
+  while (p < n) {
+    while (p < n && (nt.charCodeAt(p) === 32 || nt.charCodeAt(p) === 9 || nt.charCodeAt(p) === 13)) p++;
+    if (p >= n) return true;
+    if (nt[p] === '/' && nt[p + 1] === '/') return true;
+    if (nt[p] === '/' && nt[p + 1] === '*') {
+      const end = nt.indexOf('*/', p + 2);
+      if (end === -1) return false;
+      p = end + 2;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
 const ADDR_PREFIX_RE = /(?<!&)&(?!&)\s*(?:\(\s*)*$/;
 const LEADING_WS_RE = /^(\s*)/;
 const X_W_REG_RE = /^[xw](19|2[0-8])$/;
@@ -428,7 +444,7 @@ function preserveLabelBeforeClosingBrace(lines, usesLineObjects) {
     let nextIdx = i + 1;
     while (nextIdx < len) {
       const nt = getLineText(lines[nextIdx]).trim();
-      if (nt === '' || nt.startsWith('//') || BLOCK_COMMENT_ONLY_RE.test(nt)) { nextIdx++; continue; }
+      if (nt === '' || isCommentOnlyLine(nt)) { nextIdx++; continue; }
       break;
     }
     if (nextIdx < len && getLineText(lines[nextIdx]).trim() === '}') {
@@ -496,11 +512,21 @@ export function elideDeadStackSpills(lines, options = null) {
 
   const sanitizedLines = sanitizeLinesForAnalysis(lines);
   let prevLineBracelessCtrl = false;
+  let inPreprocCont = false;
 
   for (let i = 0; i < len; i++) {
+    const raw = getLineText(lines[i]);
+    const lineContinues = raw.trimEnd().endsWith('\\');
     const clean = sanitizedLines[i];
     const trimmed = clean.trim();
+    const isPreproc = inPreprocCont || trimmed.startsWith('#');
+    inPreprocCont = isPreproc && lineContinues;
     if (!trimmed) continue;
+
+    if (isPreproc) {
+      if (clean.includes('var_')) markReads(clean);
+      continue;
+    }
 
     const isAfterBraceless = prevLineBracelessCtrl;
     if (!APPLE_LABEL_LINE_RE.test(trimmed)) {
@@ -686,6 +712,7 @@ export function foldCalleeSavedStackSpills(lines, options = null) {
           if (depth > 0) depth--;
           if (depth === 0) {
             inTypeBlock = false;
+            currentFuncOpenBraceIdx = -1;
           }
         }
       }

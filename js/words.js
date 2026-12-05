@@ -822,10 +822,15 @@ acquire, release,
           wasmBridge = mod;
           return mod;
         }
+        wasmBridgePromise = null;
         return null;
-      }).catch(() => null);
+      }).catch(() => {
+        wasmBridgePromise = null;
+        return null;
+      });
     } catch {
-      wasmBridgePromise = Promise.resolve(null);
+      wasmBridgePromise = null;
+      return Promise.resolve(null);
     }
     return wasmBridgePromise;
   }
@@ -948,13 +953,21 @@ acquire, release,
       return false;
     }
     const CHUNK_WORDS = 65536;
+    const noteFastFallback = (reason, opts) => {
+      if (bridge && typeof bridge.recordFallback === 'function') {
+        bridge.recordFallback(`arm64_decode:${reason}`, opts);
+      }
+    };
     try {
       for (let offset = 0; offset < count; offset += CHUNK_WORDS) {
         const chunkLen = (count - offset) < CHUNK_WORDS ? (count - offset) : CHUNK_WORDS;
         ex.hex_engine_scratch_reset();
         const inPtr = ex.hex_engine_scratch_alloc(chunkLen * 4);
         const outPtr = ex.hex_engine_scratch_alloc(chunkLen);
-        if (!inPtr || !outPtr) return false;
+        if (!inPtr || !outPtr) {
+          noteFastFallback('scratch_oom');
+          return false;
+        }
         const inView = new Uint32Array(ex.memory.buffer, inPtr, chunkLen);
         if (words instanceof Uint32Array) {
           inView.set(words.subarray(offset, offset + chunkLen));
@@ -962,15 +975,31 @@ acquire, release,
           for (let i = 0; i < chunkLen; i += 1) inView[i] = words[offset + i] >>> 0;
         }
         const status = ex.hex_arm64_classify_batch(inPtr, chunkLen, outPtr);
-        if (status !== 0) return false;
+        if (status !== 0) {
+          noteFastFallback(`wasm_status_${status}`);
+          return false;
+        }
         out.set(new Uint8Array(ex.memory.buffer, outPtr, chunkLen), offset);
       }
       if (typeof bridge.recordWasmCall === 'function') {
         bridge.recordWasmCall('arm64_decode');
       }
       return true;
-    } catch {
+    } catch (err) {
+      const isTrap = typeof WebAssembly === 'object' && WebAssembly !== null &&
+        typeof WebAssembly.RuntimeError === 'function' &&
+        err instanceof WebAssembly.RuntimeError;
+      if (isTrap && wasmEngineApi && typeof wasmEngineApi.invalidateHexEngineInstanceOnTrap === 'function') {
+        wasmEngineApi.invalidateHexEngineInstanceOnTrap();
+      }
+      noteFastFallback(isTrap ? 'wasm_exception' : 'js_exception', { isWasmTrap: isTrap });
       return false;
+    } finally {
+      try {
+        ex.hex_engine_scratch_reset();
+      } catch (resetErr) {
+        noteFastFallback('scratch_reset_failed', { error: resetErr });
+      }
     }
   }
 

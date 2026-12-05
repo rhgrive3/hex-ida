@@ -21,6 +21,7 @@ export const HEX_IDA_SUBST_SKIP_MEMBER = 1 << 0;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+const NON_ASCII_WS_RE = /[\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]/;
 
 const getWasmExports = (opts = null, exportName = 'hex_ida_classify_expr') => sharedGetWasmExports('ida_passes', exportName, opts);
 
@@ -57,6 +58,10 @@ export function matchMagicDivisionWasm(expanded, opts = null) {
   }
   try {
     const bytes = textEncoder.encode(s);
+    if (bytes.length > 1024) {
+      recordFallback('ida_passes:len_limit');
+      return undefined;
+    }
     const outCap = Math.max(bytes.length + 64, 128);
     ex.hex_engine_scratch_reset();
     const inPtr = ex.hex_engine_scratch_alloc(Math.max(bytes.length, 1)) >>> 0;
@@ -459,6 +464,10 @@ export function maskWasm(text, opts = null) {
   const ex = getWasmExports(opts, 'hex_ida_mask');
   if (!ex) return null;
   const s = String(text ?? '');
+  if (NON_ASCII_WS_RE.test(s)) {
+    recordFallback('ida_passes:non_ascii_ws');
+    return null;
+  }
   if (!s.includes('"') && !s.includes("'") && !s.includes('//') && !s.includes('/*')) {
     recordWasmCall('ida_passes');
     return { code: trimAsciiWhitespace(s), lits: [], cmt: '' };
@@ -645,6 +654,10 @@ export function simplifyStatementWasm(code, ctx, opts = null) {
     if (ctx && ctx.types && typeof ctx.types.entries === 'function') {
       for (const [k, v] of ctx.types.entries()) {
         const kb = textEncoder.encode(String(k));
+        if (kb.length > 0xFFFF) {
+          recordFallback('ida_passes:name_len_overflow');
+          return null;
+        }
         const ii = packIntInfoFast(v);
         const isFloat = v === 'float' || v === 'double';
         entries.push({ kb, ii, isFloat });
@@ -676,6 +689,10 @@ export function simplifyStatementWasm(code, ctx, opts = null) {
     let off = 0;
     for (let i = 0; i < entries.length; i++) {
       const { kb, ii, isFloat } = entries[i];
+      if (kb.length > 0xFFFF) {
+        recordFallback('ida_passes:var_name_too_long');
+        return null;
+      }
       if (kb.length > 0) mem.set(kb, namesPtr + off);
       vdv.setUint32(i * 8, off, true);
       vdv.setUint16(i * 8 + 4, kb.length, true);

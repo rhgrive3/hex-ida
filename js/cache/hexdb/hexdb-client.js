@@ -260,8 +260,12 @@ export class HexDbClient {
     return this.call('stats', {}, rpcOpts);
   }
 
-  close(rpcOpts = {}) {
-    return this.call('close', {}, rpcOpts);
+  async close(rpcOpts = {}) {
+    try {
+      return await this.call('close', {}, rpcOpts);
+    } finally {
+      this._tier = null;
+    }
   }
 
   enqueueConvergerTask(task, rpcOpts = {}) {
@@ -279,6 +283,7 @@ export class HexDbClient {
   async dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    this._tier = null;
 
     this._rejectAllPending(new HexDbRpcError('HEX-DB client disposed', 'HEXDB_DISPOSED'));
 
@@ -301,6 +306,23 @@ export class HexDbClient {
       } catch (disposeErr) {
         // Isolate worker teardown errors so _worker is cleared and host.dispose() still runs
         this._lastDisposeError = disposeErr;
+      }
+      try {
+        if (typeof worker.removeEventListener === 'function') {
+          worker.removeEventListener('message', this._onMessage);
+          worker.removeEventListener('error', this._onError);
+          worker.removeEventListener('messageerror', this._onMessageError);
+        } else {
+          worker.onmessage = null;
+          worker.onerror = null;
+          worker.onmessageerror = null;
+        }
+        if (this._ownsWorker && typeof worker.terminate === 'function') {
+          worker.terminate();
+        }
+      } catch (teardownErr) {
+        // Isolate worker teardown errors so _worker is cleared and host.dispose() still runs
+        this._lastDisposeError = this._lastDisposeError || teardownErr;
       }
     }
 

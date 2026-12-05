@@ -309,6 +309,13 @@ export function preprocessC11Header(source) {
   const defines = new Map();
   const includes = [];
   const outLines = [];
+  const condStack = [];
+  const isCondActive = () => condStack.length === 0 || condStack[condStack.length - 1].active;
+  const evalIfCond = (expr) => {
+    const v = evalIntExpr(expr, defines);
+    if (v === null) return true;
+    return v !== 0 && v !== 0n;
+  };
 
   for (let ln = 0; ln < rawLines.length; ln++) {
     let line = rawLines[ln];
@@ -317,7 +324,64 @@ export function preprocessC11Header(source) {
     }
     const trim = line.trim();
     if (!trim.startsWith('#')) {
-      outLines.push(line);
+      outLines.push(isCondActive() ? line : '');
+      continue;
+    }
+
+    const ifMatch = /^#\s*if\b(.*)$/.exec(trim);
+    if (ifMatch) {
+      const parentActive = isCondActive();
+      const cond = parentActive ? evalIfCond(ifMatch[1].trim()) : false;
+      condStack.push({ parentActive, active: parentActive && cond, branchTaken: cond });
+      outLines.push('');
+      continue;
+    }
+    const ifdefMatch = /^#\s*ifdef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
+    if (ifdefMatch) {
+      const parentActive = isCondActive();
+      condStack.push({ parentActive, active: parentActive, branchTaken: true });
+      outLines.push('');
+      continue;
+    }
+    const ifndefMatch = /^#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
+    if (ifndefMatch) {
+      const parentActive = isCondActive();
+      const cond = !defines.has(ifndefMatch[1]);
+      condStack.push({ parentActive, active: parentActive && cond, branchTaken: cond });
+      outLines.push('');
+      continue;
+    }
+    const elifMatch = /^#\s*elif\b(.*)$/.exec(trim);
+    if (elifMatch) {
+      if (condStack.length > 0) {
+        const top = condStack[condStack.length - 1];
+        if (!top.parentActive || top.branchTaken) {
+          top.active = false;
+        } else {
+          const cond = evalIfCond(elifMatch[1].trim());
+          top.active = cond;
+          if (cond) top.branchTaken = true;
+        }
+      }
+      outLines.push('');
+      continue;
+    }
+    if (/^#\s*else\b/.test(trim)) {
+      if (condStack.length > 0) {
+        const top = condStack[condStack.length - 1];
+        top.active = top.parentActive && !top.branchTaken;
+        top.branchTaken = true;
+      }
+      outLines.push('');
+      continue;
+    }
+    if (/^#\s*endif\b/.test(trim)) {
+      if (condStack.length > 0) condStack.pop();
+      outLines.push('');
+      continue;
+    }
+    if (!isCondActive()) {
+      outLines.push('');
       continue;
     }
 
@@ -542,6 +606,9 @@ export function parseLocalTypesHeader(source, options = {}) {
           }
         }
         continue;
+      }
+      if (t.value === 'extern' && peek(1)?.type === 'str') {
+        break;
       }
       if (SKIP_QUALIFIERS.has(t.value)) {
         consume();
@@ -804,6 +871,10 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
 
   function parseTypeSpecifier(depth = 0) {
+    if (depth > maxDepth) {
+      diagnostics.push({ line: peek()?.line || 0, message: `Max parser recursion depth (${maxDepth}) exceeded` });
+      return null;
+    }
     let explicitAlign = skipAttributes().alignAs || 0;
     let isConst = false;
     const specWords = [];
@@ -858,6 +929,10 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
 
   function parseDeclarator(baseType, depth = 0) {
+    if (depth > maxDepth) {
+      diagnostics.push({ line: peek()?.line || 0, message: `Max parser recursion depth (${maxDepth}) exceeded` });
+      return { name: '', type: { ...baseType }, arrayLen: null };
+    }
     let ptrDepth = baseType.ptrDepth || 0;
     let isConst = Boolean(baseType.isConst);
     let isFuncPtr = false;
@@ -954,6 +1029,11 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
 
   function parseParamList(depth = 0) {
+    if (depth > maxDepth) {
+      diagnostics.push({ line: peek()?.line || 0, message: `Max parser recursion depth (${maxDepth}) exceeded` });
+      if (peek()?.value === '(') skipBalanced('(', ')');
+      return { params: [], isVariadic: false };
+    }
     match('(');
     const params = [];
     let isVariadic = false;
@@ -1629,6 +1709,14 @@ export function compileParsedHeaderToIr(parsed, {
       return (parsed.enums.get(typeRef.name)?.size || 4) * 8;
     }
     if (typeRef.kind === 'named') {
+      if (
+        typeRef.name === 'size_t' || typeRef.name === 'ssize_t' || typeRef.name === 'ptrdiff_t'
+        || typeRef.name === 'intptr_t' || typeRef.name === 'uintptr_t'
+        || typeRef.name === 'id' || typeRef.name === 'SEL' || typeRef.name === 'Class'
+        || typeRef.name === 'NSInteger' || typeRef.name === 'NSUInteger' || typeRef.name === 'CGFloat'
+      ) {
+        return ptrBits;
+      }
       const prim = BUILTIN_PRIMITIVES.get(typeRef.name);
       if (prim) return prim.size * 8;
       if (parsed.typedefs.has(typeRef.name)) {

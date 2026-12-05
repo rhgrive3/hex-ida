@@ -181,7 +181,7 @@ export function fingerprintBinarySdk(rawInput = {}) {
 
   const arch = String(input.arch || 'arm64').toLowerCase();
   const dylibs = [];
-  const dylibVersions = {};
+  const dylibVersions = Object.create(null);
   const notes = [];
   let platform = normalizePlatform(input.platform || '');
   let sdkVersion = '';

@@ -290,6 +290,22 @@ bool has_mut_re(Str code, Str var) {
       uint32_t p = i + var.n;
       bool right_ok = (p == code.n) || !is_ident_char(code.p[p]);
       if (!left_ok || !right_ok) continue;
+      // Check prefix mutation (++var, --var) and address-of (&var, &(var))
+      {
+        uint32_t l = i;
+        while (l > 0u && (is_ws(code.p[l - 1u]) || code.p[l - 1u] == '(')) --l;
+        if (l >= 2u && ((code.p[l - 2u] == '+' && code.p[l - 1u] == '+') ||
+                        (code.p[l - 2u] == '-' && code.p[l - 1u] == '-'))) {
+          return true;
+        }
+        if (l >= 1u && code.p[l - 1u] == '&' && !(l >= 2u && code.p[l - 2u] == '&')) {
+          uint32_t b = l - 1u;
+          while (b > 0u && is_ws(code.p[b - 1u])) --b;
+          if (b == 0u || (!is_ident_char(code.p[b - 1u]) && code.p[b - 1u] != ')' && code.p[b - 1u] != ']')) {
+            return true;
+          }
+        }
+      }
       while (p < code.n && is_ws(code.p[p])) ++p;
       if (p >= code.n) continue;
       if (code.p[p] == '=' && (p + 1u >= code.n || code.p[p + 1u] != '=')) return true;
@@ -299,6 +315,11 @@ bool has_mut_re(Str code, Str var) {
         if ((c0 == '-' || c0 == '+' || c0 == '*' || c0 == '/' || c0 == '%' ||
              c0 == '&' || c0 == '|' || c0 == '^') &&
             c1 == '=' && (p + 2u >= code.n || code.p[p + 2u] != '=')) {
+          return true;
+        }
+        if (p + 2u < code.n &&
+            ((c0 == '<' && c1 == '<') || (c0 == '>' && c1 == '>')) &&
+            code.p[p + 2u] == '=') {
           return true;
         }
       }

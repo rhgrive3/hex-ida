@@ -73,10 +73,11 @@ function buildDefUseMaps(ssa) {
  * Compute an intra-procedural backward or forward SSA value slice with hard node budget.
  */
 export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
-  const direction = opts.direction === SLICE_DIRECTION.FORWARD
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const direction = safeOpts.direction === SLICE_DIRECTION.FORWARD
     ? SLICE_DIRECTION.FORWARD
     : SLICE_DIRECTION.BACKWARD;
-  const rawMaxNodes = opts?.maxNodes;
+  const rawMaxNodes = safeOpts.maxNodes;
   const maxNodes = Number.isFinite(rawMaxNodes)
     ? Math.max(1, Math.min(MAX_INTRA_SSA_NODES, Math.trunc(rawMaxNodes)))
     : MAX_INTRA_SSA_NODES;
@@ -96,10 +97,6 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
   visitedValues.add(seedKey);
 
   while (queue.length > 0) {
-    if (visitedNodeIds.size >= maxNodes) {
-      truncated = true;
-      break;
-    }
     const valKey = queue.shift();
 
     if (direction === SLICE_DIRECTION.BACKWARD) {
@@ -112,6 +109,10 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
       if (!node) continue;
 
       if (!visitedNodeIds.has(defNodeId)) {
+        if (visitedNodeIds.size >= maxNodes) {
+          truncated = true;
+          continue;
+        }
         visitedNodeIds.add(defNodeId);
         sliceNodes.push({
           id: defNodeId,
@@ -127,7 +128,7 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
       }
 
       // Over-taint cutoff: non-address-taken stack slot or opaque barrier stops backward propagation
-      if (node.nonAddressTakenStackSlot === true && opts.blockNonEscapingStack !== false) {
+      if (node.nonAddressTakenStackSlot === true && safeOpts.blockNonEscapingStack !== false) {
         continue;
       }
 
@@ -157,14 +158,14 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
         continue;
       }
       for (const cid of consumerIds) {
-        if (visitedNodeIds.size >= maxNodes) {
-          truncated = true;
-          break;
-        }
         const node = nodeById.get(cid);
         if (!node) continue;
 
         if (!visitedNodeIds.has(cid)) {
+          if (visitedNodeIds.size >= maxNodes) {
+            truncated = true;
+            continue;
+          }
           visitedNodeIds.add(cid);
           sliceNodes.push({
             id: cid,
@@ -194,7 +195,7 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
           });
         }
 
-        if (dstKey && !visitedValues.has(dstKey)) {
+        if (dstKey !== null && !visitedValues.has(dstKey)) {
           visitedValues.add(dstKey);
           queue.push(dstKey);
         }

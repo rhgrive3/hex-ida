@@ -282,6 +282,9 @@ function assembleOneRaw(text, at, options = {}) {
   const arityError = checkOperandArity(mn, ops);
   if (arityError) return arityError;
   if (mn === 'nop') return word(0xD503201F);
+  if (mn !== 'mov' && mn !== 'movz' && mn !== 'movn' && (mn === 'ret' || mn === 'brk' || mn === 'b' || mn === 'bl' || mn === 'cbz' || mn === 'cbnz' || mn === 'tbz' || mn === 'tbnz' || /^b\.\w+$/.test(mn))) {
+    if (ops.some((op) => op && op.shift)) return { error: `${mn} ではシフト・拡張指定は使えません。`, errorEn: `${mn}: shift/extend is not allowed.` };
+  }
   if (mn === 'ret') {
     if (ops.length === 0) return word(0xD65F03C0);
     const reg = regInfo(ops[0]);

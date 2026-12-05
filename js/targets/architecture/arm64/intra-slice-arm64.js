@@ -187,7 +187,9 @@ export function sliceIntraArm64(codeBytes, funcVa = 0n, seedPort = 'x0', directi
       for (const e of matched) {
         if (outEdges.length >= limit) break;
         outEdges.push(e);
-        activePorts.add(e.dstPort);
+        if (e.role !== SLICE_EDGE_ROLE.FIELD_STORE) {
+          activePorts.add(e.dstPort);
+        }
       }
     }
   }
