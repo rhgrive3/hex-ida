@@ -50,3 +50,33 @@ test('RELATIVE relocation with explicit one-byte SHF_STRINGS evidence can use a 
   assert.ok(out.addedLines > 0);
   assert.match(out.text, /const char \*p0 = "AB"/);
 });
+
+test('RELATIVE relocation to a string crossing the backing end extends that same object', () => {
+  const bytes = makeElf(true);
+  const dv = new DataView(bytes.buffer);
+  dv.setBigUint64(0x100 + 2 * 64 + 32, 96n, true);
+  bytes.fill(65, 0x380 + 48, 0x380 + 80);
+  bytes[0x380 + 80] = 0;
+  dv.setBigInt64(0x410, 0x2030n, true);
+  const out = materializeIrV2UnkGlobals(pointerAndData, { fileBytes: bytes });
+  assert.ok(out.addedLines > 0);
+  assert.match(out.text, /unk_2000\[81\]/);
+  assert.match(out.text, /uintptr_t p0 = \(uintptr_t\)\(unk_2000 \+ 48\)/);
+  assert.doesNotMatch(out.text, /const char \*p0/);
+});
+
+test('unreferenced relocation does not reject a proven fixed scalar load', () => {
+  const bytes = makeElf();
+  const dv = new DataView(bytes.buffer);
+  dv.setUint32(0x300, 42, true);
+  dv.setBigUint64(0x400, 0x1008n, true);
+  const scalar = 'uint32_t f(void) { return *(uint32_t *)unk_1000; }';
+  const out = materializeIrV2UnkGlobals(scalar, { fileBytes: bytes });
+  assert.ok(out.addedLines > 0);
+  assert.notEqual(out.unresolvedRelocations, true);
+  assert.match(out.text, /0x2a, 0x00, 0x00, 0x00/);
+  // With a pointer-sized or escaping access, the unknown range is not proven.
+  assert.equal(materializeIrV2UnkGlobals(
+    'uintptr_t f(void) { return (uintptr_t)unk_1000; }',
+    { fileBytes: bytes }).unresolvedRelocations, true);
+});

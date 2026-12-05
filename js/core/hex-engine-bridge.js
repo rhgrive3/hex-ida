@@ -4659,6 +4659,15 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
     g.relocPatches = [];
   }
 
+  // Only a proven single fixed scalar load can ignore unrelated relocations.
+  // Do not infer a limited range for pointer values, dynamic indexing, stores,
+  // calls, or addresses escaping the function.
+  const directScalar = unkMap.size === 1
+    ? text.match(/\{\s*return\s+\*\s*\(\s*(u?int(8|16|32)_t)\s*\*\s*\)\s*(unk_[0-9a-fA-F]+)\s*;\s*\}\s*$/)
+    : null;
+  const scalarAccess = directScalar && unkMap.has(directScalar[3])
+    ? { start: unkMap.get(directScalar[3]), bytes: Number(directScalar[2]) / 8 }
+    : null;
   // #36: prefer original mapped backing storage; only use a literal with explicit string-section evidence.
   // An unresolved relocation must not be certified as executable C.
   let unresolvedRelocations = false;
@@ -4674,6 +4683,8 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
         for (let i = 0; i < elfInfo.relativeRelocs.length; i += 1) {
           const rel = elfInfo.relativeRelocs[i];
           if (rel.offset < g.endVa && rel.offset + 8n > g.startVa) {
+            if (scalarAccess && (rel.offset >= scalarAccess.start + BigInt(scalarAccess.bytes) ||
+                rel.offset + 8n <= scalarAccess.start)) continue;
             if (rel.offset < g.startVa || rel.offset + 8n > g.endVa) {
               unpatchable = true;
               break;
@@ -4687,7 +4698,24 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
                 break;
               }
             }
+            const strBytes = readCStringAtVa(targetVa);
             if (targetGroup) {
+              if (strBytes !== null) {
+                const stringEnd = targetVa + BigInt(strBytes.length + 1);
+                if (stringEnd > targetGroup.endVa) {
+                  // Preserve pointer identity by extending the existing backing.
+                  // If this would overlap another backing or exceed our budget,
+                  // reject rather than emit a truncated object or a new literal.
+                  if (stringEnd - targetGroup.startVa > 65536n ||
+                      groups.some(other => other !== targetGroup && other.alive &&
+                        other.startVa < stringEnd && other.endVa > targetGroup.startVa)) {
+                    unpatchable = true;
+                    break;
+                  }
+                  targetGroup.endVa = stringEnd;
+                  changed = true;
+                }
+              }
               patches.push({
                 kind: 'unk',
                 off: Number(rel.offset - g.startVa),
@@ -4696,7 +4724,6 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
               });
               continue;
             }
-            const strBytes = readCStringAtVa(targetVa);
             if (strBytes !== null) {
               patches.push({ kind: 'str', off: Number(rel.offset - g.startVa), lit: escapeCStringLiteral(strBytes) });
               continue;
