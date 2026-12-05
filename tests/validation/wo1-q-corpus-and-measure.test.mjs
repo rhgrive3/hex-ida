@@ -15,6 +15,7 @@ import {
   stratumOf,
 } from '../../tools/decompiler/corpus/build-corpus.mjs';
 import {
+  analyzeDecompiledC,
   checkClangSyntaxC,
   checkClangSyntaxCAsync,
   classifyClangError,
@@ -687,14 +688,36 @@ test('WO1-Q: build-corpus enforces Fat Mach-O and ELF64 bounds and deduplicates 
   assert.deepEqual(fns.map((f) => f.base), ['0x1000', '0x1008']);
 });
 
+test('WO1-Q: file-scope object declarations count as declared names', () => {
+  const declaredSrc = [
+    '#include <stdint.h>',
+    'extern unsigned char unk_1000[];',
+    'extern const uint8_t unk_2000;',
+    'void f(uint64_t a1)',
+    '{',
+    '    *(uint64_t*)((uint8_t*)unk_1000 + 8) = a1 + unk_2000;',
+    '}',
+  ].join('\n');
+  assert.equal(analyzeDecompiledC(declaredSrc).undeclaredCount, 0);
+  // A prototype or a reference without any declaration is still undeclared.
+  const undeclaredSrc = [
+    'int unk_1000(void);',
+    'void f(uint64_t a1)',
+    '{',
+    '    *(uint64_t*)((uint8_t*)unk_1000 + 8) = a1 + unk_2000;',
+    '}',
+  ].join('\n');
+  assert.deepEqual(analyzeDecompiledC(undeclaredSrc).undeclaredNames.sort(), ['unk_1000', 'unk_2000']);
+});
+
 test('WO1-Q: new metric extraction cannot compare against an older baseline', async () => {
   const corpus = { version: 'v1-test', corpusSha256: 'a'.repeat(64),
     functions: [{ idx: 0, stratum: 'tiny' }] };
   const nativeResults = new Map([[0, { idx: 0, status: 0, text: 'int f(void) { return 1; }' }]]);
   const current = await measureCorpus({ corpus, nativeResults, runClang: false });
-  assert.equal(current.measurementVersion, 2);
+  assert.equal(current.measurementVersion, 3);
   assert.equal(compareCorpusReports(current, { ...current }).ok, true);
-  for (const old of [undefined, 1]) {
+  for (const old of [undefined, 1, 2]) {
     const cmp = compareCorpusReports(current, { ...current, measurementVersion: old });
     assert.equal(cmp.ok, false);
     assert.ok(cmp.regressions.some(r => r.metric === 'measurementVersion'));

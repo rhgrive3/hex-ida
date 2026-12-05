@@ -509,6 +509,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
   backend_cfg.printer.indent_spaces = 4u;
   backend_cfg.printer.emit_stdint_header = in.emit_stdint_header;
+  backend_cfg.printer.emit_unk_extern_decls = in.emit_unk_extern_decls;
   if (in.word_count > 512u) {
     backend_cfg.printer.max_text_bytes = 1024u * 1024u;
     backend_cfg.printer.max_linemap_entries = 32768u;

@@ -4346,13 +4346,23 @@ function escapeCStringLiteral(bytes) {
   return out;
 }
 
-export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}) {
-  if (typeof text !== 'string' || !/\bunk_[0-9a-fA-F]+\b/.test(text)) {
-    return { text, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
+// The IR v2 C printer declares each referenced fallback global as
+// `extern unsigned char unk_<hex>[];` on its own line above the signature.
+const IR_V2_UNK_EXTERN_LINE_RE = /^extern unsigned char (unk_[0-9a-fA-F]+)\[\];$/;
+
+export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, readBytes } = {}) {
+  if (typeof inputText !== 'string' || !/\bunk_[0-9a-fA-F]+\b/.test(inputText)) {
+    return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
   }
   if (!fileBytes && !Array.isArray(sections) && typeof readBytes !== 'function') {
-    return { text, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
+    return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
   }
+  // Scan the text with the printer's extern declarations blanked: an extern
+  // line is neither a use of the global nor a definition of it. Every result
+  // that does not materialize anything returns `inputText` unchanged, so the
+  // extern declarations stay in place.
+  const inputLines = inputText.split('\n');
+  const text = inputLines.map((line) => (IR_V2_UNK_EXTERN_LINE_RE.test(line) ? '' : line)).join('\n');
 
   const unkMap = new Map();
   const unkRe = /\bunk_([0-9a-fA-F]+)\b/g;
@@ -4364,7 +4374,7 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
     }
   }
   if (unkMap.size === 0) {
-    return { text, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
+    return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
   }
 
   const loadSegs = fileBytes ? parseElf64LoadSegments(fileBytes) : null;
@@ -4892,7 +4902,7 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
   }
 
   if (unresolvedRelocations || unresolvedUnkCount > 0) {
-    return { text, addedLines: 0, unresolvedRelocations, unresolvedUnkCount };
+    return { text: inputText, addedLines: 0, unresolvedRelocations, unresolvedUnkCount };
   }
 
   const declLines = [];
@@ -4919,7 +4929,7 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
     const segLen = Number(g.endVa - g.startVa);
     const { buf, anyMapped, hasUnmapped } = readRangeBytes(g.startVa, segLen);
     if (!anyMapped || hasUnmapped) {
-      return { text, addedLines: 0, unresolvedRelocations: false, unresolvedUnkCount: unresolvedUnkCount + 1 };
+      return { text: inputText, addedLines: 0, unresolvedRelocations: false, unresolvedUnkCount: unresolvedUnkCount + 1 };
     }
 
     const isWritable = g.isWritable || g.relocPatches.length > 0;
@@ -4961,8 +4971,23 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
   }
 
   const allLines = [...declLines, ...ctorLines];
-  if (allLines.length === 0) return { text, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
-  const textLines = text.split('\n');
+  if (allLines.length === 0) return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
+  // A materialized global is now defined (array or #define) above; drop its
+  // extern declaration. Externs of globals that were not materialized stay.
+  const materializedIdents = new Set();
+  for (let gi = 0; gi < groups.length; gi += 1) {
+    if (!groups[gi].alive) continue;
+    for (const member of groups[gi].members) materializedIdents.add(member.ident);
+  }
+  let removedLines = 0;
+  const textLines = inputLines.filter((line) => {
+    const em = IR_V2_UNK_EXTERN_LINE_RE.exec(line);
+    if (em && materializedIdents.has(em[1])) {
+      removedLines += 1;
+      return false;
+    }
+    return true;
+  });
   let insertAt = 0;
   while (insertAt < textLines.length) {
     const trimmed = textLines[insertAt].trim();
@@ -4979,10 +5004,23 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
   ];
   return {
     text: outLines.join('\n'),
-    addedLines: allLines.length,
+    // Net line shift above the signature line (may be zero or negative).
+    addedLines: allLines.length - removedLines,
     unresolvedUnkCount: 0,
     unresolvedRelocations: false,
   };
+}
+
+// Applies a materializeIrV2UnkGlobals() result to an IR v2 postprocess
+// result. Every line the materializer adds or removes is above the signature
+// line, so the linemap shifts uniformly by the net `addedLines`, which can be
+// zero or negative when extern declarations are replaced.
+export function applyIrV2UnkMaterialization(post, mat) {
+  if (!post || !mat || typeof mat.text !== 'string' || mat.text === post.text) return post;
+  post.text = mat.text;
+  post.lines = mat.text.split('\n');
+  post.addedLines += mat.addedLines;
+  return post;
 }
 
 export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false, isGeneralOutput = null, emitterKind = null, emitterId = 0, emitMeta = null } = {}) {
@@ -7396,11 +7434,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     if (post.bypassedForIrV2 && /\bunk_[0-9a-fA-F]+\b/.test(post.text)) {
       const mat = materializeIrV2UnkGlobals(post.text, { fileBytes, sections, readBytes });
       if (mat.unresolvedRelocations || mat.unresolvedUnkCount > 0) return noteFallback('decompile', mat.unresolvedRelocations ? 'ir_v2_unresolved_global_relocation' : 'ir_v2_unresolved_unk_global');
-      if (mat.addedLines > 0) {
-        post.text = mat.text;
-        post.lines = mat.text.split('\n');
-        post.addedLines += mat.addedLines;
-      }
+      applyIrV2UnkMaterialization(post, mat);
     }
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {

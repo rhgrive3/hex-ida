@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { materializeIrV2UnkGlobals } from '../js/core/hex-engine-bridge.js';
+import {
+  applyIrV2UnkMaterialization,
+  materializeIrV2UnkGlobals,
+  postprocessWasmGeneralC,
+} from '../js/core/hex-engine-bridge.js';
 
 function buildMinimalElf64({
   phdrs = [],
@@ -210,4 +214,112 @@ test('7. Disconnected writable PT_LOAD does not extend a read-only constant', ()
   );
   assert.ok(invalid.unresolvedUnkCount > 0);
   assert.equal(invalid.addedLines, 0);
+});
+
+// IR v2 C printer output declares every referenced fallback global above the
+// signature as `extern unsigned char unk_<hex>[];`.
+function roElf(bytes, vaddr = 0x1000) {
+  const start = 64 + 56;
+  return buildMinimalElf64({
+    phdrs: [{ type: 1, flags: 4, offset: start, vaddr, filesz: bytes, memsz: bytes }],
+    payload: new Uint8Array(bytes).map((_, i) => i & 0xff),
+  }).buf;
+}
+
+test('8. Extern declaration does not block materialization and is replaced by the definition', () => {
+  const code =
+    '#include <stdint.h>\n' +
+    'extern unsigned char unk_1000[];\n' +
+    'uint32_t f(void) { return *(uint32_t *)unk_1000; }\n';
+  const res = materializeIrV2UnkGlobals(code, { fileBytes: roElf(64) });
+  assert.equal(res.unresolvedUnkCount, 0);
+  assert.equal(res.unresolvedRelocations, false);
+  assert.ok(res.text.includes('static const uint8_t unk_1000[64]'));
+  assert.ok(!res.text.includes('extern unsigned char unk_1000[];'));
+  const before = code.split('\n');
+  const after = res.text.split('\n');
+  assert.equal(after.length - before.length, res.addedLines);
+  assert.equal(after.indexOf(before[2]), 2 + res.addedLines);
+});
+
+test('9. Grouped members drop their externs; non-materialized externs stay', () => {
+  const code =
+    '#include <stdint.h>\n' +
+    'extern unsigned char unk_1000[];\n' +
+    'extern unsigned char unk_1020[];\n' +
+    'extern unsigned char unk_9000[];\n' +
+    'uint8_t f(void) { return *(uint8_t *)(unk_1000 + 8) + *(uint8_t *)(unk_1020 + 4); }\n';
+  const res = materializeIrV2UnkGlobals(code, { fileBytes: roElf(0x200) });
+  assert.equal(res.unresolvedUnkCount, 0);
+  assert.ok(res.text.includes('#define unk_1000 (__hex_unk_ro_1000 + 0)'));
+  assert.ok(res.text.includes('#define unk_1020 (__hex_unk_ro_1000 + 32)'));
+  assert.ok(!res.text.includes('extern unsigned char unk_1000[];'));
+  assert.ok(!res.text.includes('extern unsigned char unk_1020[];'));
+  // unk_9000 is declared but not used, so it is not materialized: keep it.
+  assert.ok(res.text.includes('extern unsigned char unk_9000[];'));
+  assert.equal(res.text.split('\n').length - code.split('\n').length, res.addedLines);
+});
+
+test('10. Fail-closed results keep the extern declarations unchanged', () => {
+  const code =
+    '#include <stdint.h>\n' +
+    'extern unsigned char unk_1000[];\n' +
+    'uint8_t f(void) { return *(uint8_t *)(unk_1000 + 0x200); }\n';
+  const truncated = roElf(0x1000).subarray(0, 128);
+  const res = materializeIrV2UnkGlobals(code, { fileBytes: truncated });
+  assert.ok(res.unresolvedUnkCount > 0);
+  assert.equal(res.addedLines, 0);
+  assert.equal(res.text, code);
+
+  const noSource = materializeIrV2UnkGlobals(code, {});
+  assert.equal(noSource.text, code);
+  assert.equal(noSource.addedLines, 0);
+
+  const externOnly = '#include <stdint.h>\nextern unsigned char unk_1000[];\nvoid f(void) { }\n';
+  const r3 = materializeIrV2UnkGlobals(externOnly, { fileBytes: roElf(64) });
+  assert.equal(r3.text, externOnly);
+  assert.equal(r3.addedLines, 0);
+  assert.equal(r3.unresolvedUnkCount, 0);
+});
+
+test('11. Linemap stays aligned when the net line shift is zero or positive', () => {
+  const body = [
+    '#include <stdint.h>',
+    'extern unsigned char unk_1000[];',
+    'uint32_t f(void)',
+    '{',
+    '  return *(uint32_t *)unk_1000;',
+    '}',
+    '',
+  ];
+  const cases = [
+    { bytes: 16, expectNet: 0 }, // one definition line replaces one extern line
+    { bytes: 64, expectNet: 5 }, // six definition lines replace one extern line
+  ];
+  for (const { bytes, expectNet } of cases) {
+    const raw = body.join('\n');
+    const post = postprocessWasmGeneralC(raw, { emitterId: 1 });
+    assert.equal(post.bypassedForIrV2, true);
+    const mat = materializeIrV2UnkGlobals(post.text, { fileBytes: roElf(bytes) });
+    assert.equal(mat.unresolvedUnkCount, 0);
+    assert.equal(mat.addedLines, expectNet);
+    applyIrV2UnkMaterialization(post, mat);
+    assert.equal(post.text, mat.text);
+    assert.ok(!post.text.includes('extern unsigned char unk_1000[];'));
+    assert.ok(post.text.includes(`static const uint8_t unk_1000[${bytes}]`));
+    // Linemap entries are 1-based printer lines at or below the signature;
+    // the bridge maps them with `rawLineNo + post.addedLines`.
+    for (const rawLineNo of [3, 4, 5, 6]) {
+      const lineNo = rawLineNo + post.addedLines;
+      assert.equal(post.lines[lineNo - 1], body[rawLineNo - 1], `bytes=${bytes} raw line ${rawLineNo}`);
+    }
+  }
+});
+
+test('12. applyIrV2UnkMaterialization leaves unchanged text alone', () => {
+  const raw = '#include <stdint.h>\nextern unsigned char unk_1000[];\nvoid f(void) { }\n';
+  const post = postprocessWasmGeneralC(raw, { emitterId: 1 });
+  applyIrV2UnkMaterialization(post, { text: raw, addedLines: 0 });
+  assert.equal(post.text, raw);
+  assert.equal(post.addedLines, 0);
 });

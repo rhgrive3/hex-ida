@@ -19,6 +19,11 @@ struct CPrinterOptions {
   bool elide_redundant_casts = true;
   bool minimal_parens = true;
   bool emit_stdint_header = false;
+  // Declare each referenced fallback global `unk_<hex>` (a variable that is
+  // neither a parameter nor a local) as `extern unsigned char unk_<hex>[];`
+  // before the function, sorted by address. The array only names the bytes at
+  // that address; every use the backend prints stays valid C.
+  bool emit_unk_extern_decls = false;
 };
 
 struct CPrintResult {

@@ -256,10 +256,67 @@ static void test_two_run_byte_determinism() {
   assert(std::memcmp(r1.linemap, r2.linemap, r1.linemap_count * sizeof(HexLineMapEntry)) == 0);
 }
 
+static void test_unk_extern_decls_sorted_by_address() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  CDecl params[1] = {b.make_decl("unk_2000", CType::ptr_to(CType::void_t()), nullptr, {}, 0x30000ULL, 0u, true)};
+  CDecl locals[1] = {b.make_decl("p", CType::ptr_to(CType::void_t()),
+                                 b.make_var("unk_10000", CType::ptr_to(CType::void_t())), {}, 0x30004ULL, 0u)};
+  CExpr* vp = b.make_var("p", CType::ptr_to(CType::void_t()));
+  CExpr* vparam = b.make_var("unk_2000", CType::ptr_to(CType::void_t()));
+  // Address order (0xFF00 < 0x10000) differs from text order ("unk_10000" < "unk_FF00").
+  CExpr* vff = b.make_var("unk_FF00", CType::ptr_to(CType::void_t()));
+  CExpr* vff_again = b.make_var("unk_FF00", CType::ptr_to(CType::void_t()));
+  CExpr* vg = b.make_var("g_40", CType::ptr_to(CType::void_t()));
+  CExpr* vnohex = b.make_var("unk_zz", CType::ptr_to(CType::void_t()));
+  CExpr* args[5] = {vff, vparam, vg, vnohex, vff_again};
+  CStmt* s1 = b.make_expr_stmt(b.make_call("use", args, 5u, CType::void_t()), 0x30008ULL, 0u);
+  CStmt* s2 = b.make_return(vp, 0x3000CULL, 0u);
+  CStmt* all[2] = {s1, s2};
+
+  CFuncAst fn{};
+  fn.name = "uses_globals";
+  fn.ret_type = CType::ptr_to(CType::void_t());
+  fn.params = params;
+  fn.param_count = 1u;
+  fn.locals = locals;
+  fn.local_count = 1u;
+  fn.body = b.make_block(all, 2u, 0x30000ULL, 0u);
+  fn.entry_addr = 0x30000ULL;
+
+  CPrinterOptions opts;
+  opts.emit_stdint_header = true;
+  opts.emit_unk_extern_decls = true;
+  CPrintResult pr = print_c_function(arena, fn, opts);
+  assert(pr.ok && !pr.truncated);
+  const char* expected_head =
+      "#include <stdint.h>\n"
+      "extern unsigned char unk_FF00[];\n"
+      "extern unsigned char unk_10000[];\n"
+      "void* uses_globals(void* unk_2000)\n";
+  assert(std::strncmp(pr.text, expected_head, std::strlen(expected_head)) == 0);
+  assert(!contains(pr.text, "extern unsigned char unk_2000"));
+  assert(!contains(pr.text, "extern unsigned char g_40"));
+  assert(!contains(pr.text, "extern unsigned char unk_zz"));
+  // The linemap counts the extern lines: the header maps to line 4.
+  const uint32_t ln_hdr = find_line_no(pr.text, "void* uses_globals");
+  assert(ln_hdr == 4u);
+  assert(linemap_has(pr.linemap, pr.linemap_count, ln_hdr, 0x30000ULL, 0u));
+
+  // Disabled by default: no extern lines.
+  CPrinterOptions plain;
+  CPrintResult pr2 = print_c_function(arena, fn, plain);
+  assert(pr2.ok && !contains(pr2.text, "extern "));
+}
+
 int main() {
   test_minimal_parens_and_casts();
   test_decl_aggregation_indent_and_linemap();
   test_two_run_byte_determinism();
+  test_unk_extern_decls_sorted_by_address();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;
 }
