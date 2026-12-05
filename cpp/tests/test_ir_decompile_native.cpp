@@ -428,7 +428,35 @@ static void test_work_budget_stages_and_equivalence() {
   }
 }
 
+static void test_recursive_call_uses_enclosing_arity() {
+  // x1 is written before the recursive BL but never consumed by f.
+  const uint32_t prog[] = {
+      0xb40000e0u, 0xa9bf7bfdu, 0xd1000400u, 0xd28000e1u,
+      0x97fffffcu, 0xa8c17bfdu, 0xd65f03c0u, 0xd2800000u, 0xd65f03c0u,
+  };
+  hex::Arena arena;
+  arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  opts.run_optimize = true;
+  SsaFunction fn{};
+  CHECK(build_and_optimize_arm64_ssa(arena, prog, 9u, kBase, &opts, &fn) == HEX_OK);
+  CHECK(fn.max_param_count == 1u);
+  uint32_t found = 0u;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.dead || ins.op != OP_CALL || ins.imm != kBase) continue;
+    ++found;
+    CHECK(ins.call_arg_cnt == 1u);
+    CHECK(ins.call_arg_off < fn.num_call_args);
+    CHECK(fn.call_args[ins.call_arg_off] < fn.num_insts);
+    CHECK(!fn.insts[fn.call_args[ins.call_arg_off]].dead);
+  }
+  CHECK(found == 1u);
+}
+
 int main() {
+  test_recursive_call_uses_enclosing_arity();
   test_return_42();
   test_no_proto_clobber_g14();
   test_double_proto_call_arg();

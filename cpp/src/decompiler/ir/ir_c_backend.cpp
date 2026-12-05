@@ -350,6 +350,10 @@ struct LoweringCtx {
   uint32_t* unhandled_op_count = nullptr;     // IR op with no C lowering
   uint32_t* undeclared_ref_count = nullptr;   // reference to a variable that has no declaration
   uint32_t* unknown_arg_count = nullptr;      // call argument printed as "?"
+  uint64_t self_addr = 0u;
+  bool self_addr_known = false;
+  CType self_ret_type{};
+  uint32_t* self_arity = nullptr;
   bool* uses_arm64_fp_to_int = nullptr;
   uint32_t entry_sp_id = kNoVal;
   uint64_t frame_size = 0u;
@@ -933,9 +937,13 @@ struct LoweringCtx {
 
   CExpr* build_call_expr(uint32_t idx, uint32_t depth) const {
     const IrInst& ins = insts[idx];
-    const CType ret_ty = resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, true);
+    const bool self_call = self_addr_known &&
+        (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) &&
+        ins.imm == self_addr;
+    const CType ret_ty = self_call ? self_ret_type :
+        resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, true);
     const LoweredCallInfo* lc = find_lowered_call(idx);
-    if (lc && lc->selector_resolved != 0u &&
+    if (!self_call && lc && lc->selector_resolved != 0u &&
         (lc->kind == CALL_KIND_OBJC_MSG_SEND ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB)) {
@@ -1084,6 +1092,13 @@ struct LoweringCtx {
       if ((!site || !site->has_proto) && guessed_call_count) {
         ++(*guessed_call_count);
       }
+      auto guessed_arg = [&](uint32_t id) {
+        CExpr* arg = build_val_expr(id, depth + 1u);
+        if (!self_call && arg && arg->type.ptr_depth == 0u &&
+            arg->type.kind == CTYPE_FLOAT && arg->type.width_bits == 32u &&
+            unknown_arg_count) ++*unknown_arg_count;
+        return arg;
+      };
       if (call_args && ins.call_arg_cnt > 0u &&
           ins.call_arg_off <= call_arg_count &&
           ins.call_arg_cnt <= call_arg_count - ins.call_arg_off) {
@@ -1094,12 +1109,7 @@ struct LoweringCtx {
             arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
             if (unknown_arg_count) ++*unknown_arg_count;
           } else {
-            CExpr* arg = build_val_expr(aid, depth + 1u);
-            // Unprototyped C calls promote float to double. Do not certify
-            // the guessed call as executable if this changes the FP ABI.
-            if (arg && arg->type.ptr_depth == 0u && arg->type.kind == CTYPE_FLOAT &&
-                arg->type.width_bits == 32u && unknown_arg_count) ++*unknown_arg_count;
-            arg_buf[argc++] = arg;
+            arg_buf[argc++] = guessed_arg(aid);
           }
         }
       } else {
@@ -1112,7 +1122,7 @@ struct LoweringCtx {
             // for this call, so the guessed argument list ends before it.
             const uint32_t v = follow_copies(insts, inst_count, inline_srcs[s]);
             if (v != kNoVal && v < inst_count && insts[v].op == OP_CALL_CLOBBER) break;
-            arg_buf[argc++] = build_val_expr(inline_srcs[s], depth + 1u);
+            arg_buf[argc++] = guessed_arg(inline_srcs[s]);
           }
         }
         if (phi_args && ins.phi_cnt > 0u) {
@@ -1120,7 +1130,7 @@ struct LoweringCtx {
             const uint32_t p = ins.phi_off + k;
             if (p >= phi_arg_count) break;
             if (phi_args[p].val != kNoVal && phi_args[p].val < inst_count) {
-              arg_buf[argc++] = build_val_expr(phi_args[p].val, depth + 1u);
+              arg_buf[argc++] = guessed_arg(phi_args[p].val);
             }
           }
         }
@@ -1132,6 +1142,14 @@ struct LoweringCtx {
       return builder->make_indirect_call(callee, arg_buf, argc, ret_ty, ins.pc, ins.block);
     }
 
+    if (self_call && name_table && name_table->func_name_len > 0u) {
+      if (self_arity) {
+        if (*self_arity != kNoVal && *self_arity != argc && unknown_arg_count) ++*unknown_arg_count;
+        *self_arity = argc;
+      }
+      return builder->make_call(hex::StringView(name_table->func_name, name_table->func_name_len),
+                                arg_buf, argc, ret_ty, ins.pc, ins.block);
+    }
     if (name_table) {
       const IrCallSymbolEntry* cs = name_table->find_call_by_inst(idx);
       if (cs && cs->name_len > 0u) {
@@ -2772,6 +2790,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.unhandled_op_count = &res.unhandled_op_count;
   lctx.undeclared_ref_count = &res.undeclared_ref_count;
   lctx.unknown_arg_count = &res.unknown_arg_count;
+  uint32_t self_arity = kNoVal;
+  lctx.self_addr = input.code_begin;
+  lctx.self_addr_known = input.code_end > input.code_begin;
+  lctx.self_ret_type = config.ret_type;
+  lctx.self_arity = &self_arity;
   bool uses_arm64_fp_to_int = false;
   lctx.uses_arm64_fp_to_int = &uses_arm64_fp_to_int;
   lctx.entry_sp_id = entry_sp_id;
@@ -3892,6 +3915,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
   func_ast.params = params;
   func_ast.param_count = pi;
+  if (self_arity != kNoVal && self_arity != pi) ++res.unknown_arg_count;
   func_ast.locals = locals;
   func_ast.local_count = li;
   func_ast.body = res.structurer.root_block;

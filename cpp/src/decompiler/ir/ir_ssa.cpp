@@ -3533,6 +3533,15 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       }
       return info;
     };
+    // A direct recursive call has the same ABI inputs as the enclosing
+    // function. Do not infer extra parameters from unrelated register writes
+    // immediately before that call.
+    auto is_self_call = [&](const IrInst& ins) {
+      return fn.preserve_unprototyped_call_args && ins.call_arg_cnt == 0u &&
+             (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) &&
+             ins.imm == fn.base_addr;
+    };
+    bool has_unprototyped_self = false;
     auto is_written_unproto_arg = [&](uint32_t root, uint8_t reg_cls, uint32_t reg_idx) -> bool {
       if (root == kNoVal || root >= ni) return false;
       uint32_t stack[32];
@@ -3607,6 +3616,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
               }
             }
           }
+        } else if (is_self_call(call_ins)) {
+          has_unprototyped_self = true;
         } else if (fn.preserve_unprototyped_call_args && call_ins.call_arg_cnt == 0u) {
           uint32_t gp_count = 0u, fp_count = 0u;
           for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r)
@@ -3621,12 +3632,13 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     }
 
     uint32_t wh = 0u;
+    for (;;) {
     while (wh < wt) {
       const uint32_t id = work[wh++];
       const IrInst& ins = fn.insts[id];
       const bool is_call = (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL);
       const bool proto_known = is_call && resolve_call_root_info(id, ins).proto_known;
-      if (proto_known) {
+      if (proto_known || (is_call && is_self_call(ins))) {
         const bool is_indirect =
             (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u));
         if (is_indirect) {
@@ -3653,6 +3665,27 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           mark_live(fn.call_args[ins.call_arg_off + k]);
         }
       }
+    }
+    if (!has_unprototyped_self) break;
+    const uint32_t before = wt;
+    uint32_t gp_count = 0u, fp_count = 0u;
+    for (uint32_t i = 0u; i < ni; ++i) {
+      const IrInst& v = fn.insts[i];
+      if (!live[i] || v.op != OP_PARAM || v.imm >= 8u) continue;
+      const uint32_t end = static_cast<uint32_t>(v.imm) + 1u;
+      if (v.reg_class == REG_CLASS_GP && end > gp_count) gp_count = end;
+      if (v.reg_class == REG_CLASS_VEC && end > fp_count) fp_count = end;
+    }
+    for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+      const SsaCallRegSnapshot& sn = fn.call_snaps[c];
+      if (sn.call_inst >= ni || !live[sn.call_inst]) continue;
+      const IrInst& ins = fn.insts[sn.call_inst];
+      if (!is_self_call(ins) || resolve_call_root_info(sn.call_inst, ins).proto_known) continue;
+      for (uint32_t r = 0u; r < gp_count; ++r) mark_live(sn.gp[r]);
+      for (uint32_t r = 0u; r < fp_count && r < kCallSnapVecRegs; ++r) mark_live(sn.vec[r]);
+    }
+    // Every repeat adds at least one live SSA node: bounded by ni.
+    if (wt == before) break;
     }
 
     for (uint32_t i = 0u; i < ni; ++i) {
@@ -3751,6 +3784,21 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         if (is_written_live_arg(sn.gp[r], REG_CLASS_GP, r)) gp_count = r + 1u;
       for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r)
         if (is_written_live_arg(sn.vec[r], REG_CLASS_VEC, r)) fp_count = r + 1u;
+      if ((call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u)) &&
+          call_ins.imm == fn.base_addr) {
+        gp_count = fp_count = 0u;
+        for (uint32_t i = 0u; i < ni; ++i) {
+          const IrInst& v = fn.insts[i];
+          if (v.dead || v.op != OP_PARAM || v.imm >= 8u) continue;
+          const uint32_t end = static_cast<uint32_t>(v.imm) + 1u;
+          if (v.reg_class == REG_CLASS_GP && end > gp_count) gp_count = end;
+          if (v.reg_class == REG_CLASS_VEC && end > fp_count) fp_count = end;
+        }
+        // No fallback to stale inline operands for a zero-argument self call.
+        fn.insts[sn.call_inst].src0 = kNoVal;
+        fn.insts[sn.call_inst].src1 = kNoVal;
+        fn.insts[sn.call_inst].src2 = kNoVal;
+      }
       // An inferred argument list is positional within each register bank.
       // Missing or call-clobbered values must stay explicit unknowns.
       auto has_unknown_path = [&](uint32_t root) {
