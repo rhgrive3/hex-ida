@@ -293,6 +293,55 @@ static void test_switch_merge_inside_while_inf(bool merge_exits_loop) {
   assert(loop->body->stmts[sw_index + 1u]->kind == (merge_exits_loop ? CSTMT_BREAK : CSTMT_CONTINUE));
 }
 
+static void test_switch_header_merge_preserves_following_computations(bool bridge_continue) {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  const CType ty = CType::u(32u);
+  CExpr* i = b.make_var("i", ty, 0x5200ULL, 0u);
+  CExpr* sum = b.make_var("sum", ty, 0x5200ULL, 0u);
+  CExpr* limit = b.make_var("limit", ty, 0x5200ULL, 0u);
+  auto assign = [&](CExpr* var, uint32_t value, CAssignOp op, uint32_t id) {
+    return b.make_assign(var, b.make_const_int(value, ty), op, 0x5200ULL + 16u * id, id);
+  };
+  CStmt* init[] = {assign(i, 0u, CASSIGN_EQ, 0u), assign(sum, 0u, CASSIGN_EQ, 0u)};
+  CStmt* step[] = {assign(i, 1u, CASSIGN_ADD, 1u)};
+  CStmt* special[] = {assign(sum, 7u, CASSIGN_ADD, 3u)};
+  CStmt* fallback[] = {assign(sum, 3u, CASSIGN_ADD, 4u)};
+  CStmt* after[] = {assign(sum, 10u, CASSIGN_ADD, 5u)};
+  CExpr* done = b.make_compare(CCMP_GE, i, limit, 0x5214ULL, 1u);
+  // Case 1 skips the post-switch sum update (directly or via a bridge).
+  // Other cases reach the update before they re-enter the same header.
+  StructurerSwitchTarget targets[] = {{1, bridge_continue ? 7 : 1}, {2, 3}};
+  StructurerBlock blocks[] = {
+      {0u, 0x5200ULL, 0x5204ULL, init, 2u, TERM_BR, nullptr, nullptr, 1, -1},
+      {1u, 0x5210ULL, 0x5214ULL, step, 1u, TERM_COND_FLAG, done, nullptr, 6, 2},
+      {2u, 0x5220ULL, 0x5224ULL, nullptr, 0u, TERM_SWITCH, i, nullptr, -1, -1, targets, 2u, 4},
+      {3u, 0x5230ULL, 0x5234ULL, special, 1u, TERM_BR, nullptr, nullptr, 5, -1},
+      {4u, 0x5240ULL, 0x5244ULL, fallback, 1u, TERM_BR, nullptr, nullptr, 5, -1},
+      {5u, 0x5250ULL, 0x5254ULL, after, 1u, TERM_BR, nullptr, nullptr, 1, -1},
+      {6u, 0x5260ULL, 0x5264ULL, nullptr, 0u, TERM_RET, nullptr, sum, -1, -1},
+      {7u, 0x5270ULL, 0x5274ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 1, -1},
+  };
+  const StructurerResult sr = structure_cfg(b, {blocks, 8u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto && sr.num_goto == 0u);
+  assert(sr.num_while == 1u && sr.num_switch == 1u && sr.num_continue == 1u);
+  assert(sr.root_block && sr.root_block->stmt_count == 4u);
+  assert(sr.root_block->stmts[3]->kind == CSTMT_RETURN);
+  const CStmt* loop = sr.root_block->stmts[2];
+  assert(loop->kind == CSTMT_WHILE && loop->body->stmt_count == 4u);
+  const CStmt* sw = loop->body->stmts[2];
+  assert(sw->kind == CSTMT_SWITCH && sw->case_count == 3u);
+  assert(sw->cases[0].body->stmt_count == 1u);
+  assert(sw->cases[0].body->stmts[0]->kind == CSTMT_BREAK);
+  assert(sw->cases[1].body->stmt_count == 3u && sw->cases[2].body->stmt_count == 3u);
+  assert(sw->cases[1].body->stmts[1]->source_block == 5u);
+  assert(sw->cases[2].body->stmts[1]->source_block == 5u);
+  assert(loop->body->stmts[3]->kind == CSTMT_CONTINUE);
+}
+
 static void test_irreducible_cfg_degrades_to_goto() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -572,6 +621,8 @@ int main() {
   test_switch_case_default();
   test_switch_merge_inside_while_inf(true);
   test_switch_merge_inside_while_inf(false);
+  test_switch_header_merge_preserves_following_computations(false);
+  test_switch_header_merge_preserves_following_computations(true);
   test_irreducible_cfg_degrades_to_goto();
   test_budget_and_depth_degrade_to_goto();
   test_two_run_byte_determinism();

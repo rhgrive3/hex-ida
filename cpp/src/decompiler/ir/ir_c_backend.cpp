@@ -2063,7 +2063,19 @@ struct LoweringCtx {
         } else if (ins.subop == BITOP_REV32) {
           fn = "__hex_rev32_64";
         } else {
-          fn = w32 ? "__hex_rev32" : "__hex_rev64";
+          const uint8_t w = ins.width;
+          const uint32_t src = follow_copies(insts, inst_count, ins.src0);
+          if (ins.op != OP_REV || ins.subop != BITOP_REV || ins.reg_class != REG_CLASS_GP ||
+              (w != 32u && w != 64u) || src >= inst_count || insts[src].dead != 0u) {
+            if (unhandled_op_count) ++*unhandled_op_count;
+            return make_var_for_inst(idx, pc, blk);
+          }
+          const CType word = CType::u(w);
+          CExpr* value = gp_word_operand(ins.src0, w, pc, blk, depth + 1u);
+          CExpr* args[1] = {value};
+          const char* builtin = w == 32u ? "__builtin_bswap32" : "__builtin_bswap64";
+          return required_cast(word, builder->make_call(hex::StringView(builtin, 17u),
+                                                       args, 1u, word, pc, blk), pc, blk);
         }
         CExpr* args[1] = {build_val_expr(ins.src0, depth + 1u)};
         return builder->make_call(hex::StringView(fn, cstr_len_bounded(fn, 32u)), args, 1u,

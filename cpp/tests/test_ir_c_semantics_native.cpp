@@ -162,6 +162,10 @@ int main() {
   // add x0,x0,#8; str x1,[x0]; mov w0,w0; ret
   const uint32_t store_return_low_address[] = {0x91002000u, 0xf9000001u, 0x2a0003e0u, 0xd65f03c0u};
   const uint32_t jump_table[] = {0x10000049u, 0x3860692au, 0x8b0a0929u, 0xd61f0120u};
+  const uint32_t rev_whole_w[] = {0x5ac00800u, 0xd65f03c0u};
+  const uint32_t rev_whole_x[] = {0xdac00c00u, 0xd65f03c0u};
+  const uint32_t rev_whole_load[] = {0xf9400000u, 0xdac00c00u, 0xd65f03c0u};
+  const uint32_t rev_whole_w_to_x[] = {0x5ac00800u, 0x8b010000u, 0xd65f03c0u};
   const uint32_t fp_const[] = {0xd2933348u, 0xf2b33328u, 0xf2d33328u, 0xf2e7f728u,
                                0x9e670101u, 0x1e610800u, 0xd65f03c0u};  // fmul d0,d0,0.1
   // Integer→S/D fixed point, including the smallest and largest legal scales.
@@ -234,6 +238,22 @@ uint64_t __hex_ror64(uint64_t x, uint64_t n) {
   text += decompile(store_return_address, "store_return_address");
   text += decompile(store_return_address, "store_return_pointer", true, "void *");
   text += decompile(store_return_low_address, "store_return_low_address");
+  // Existing source symbols must not act as the semantics of raw REV.
+  text += R"c(
+static unsigned rev_whole_external_calls;
+uint32_t __hex_rev32(uint64_t x) { (void)x; ++rev_whole_external_calls; return 71; }
+uint64_t __hex_rev64(uint64_t x) { (void)x; ++rev_whole_external_calls; return 72; }
+static uint64_t rev_whole_ref(uint64_t x, unsigned width) {
+    uint64_t r = 0;
+    for (unsigned shift = 0; shift < width; shift += 8)
+        r = (r << 8) | ((x >> shift) & UINT64_C(255));
+    return r;
+}
+)c";
+  text += decompile(rev_whole_w, "rev_whole_w");
+  text += decompile(rev_whole_x, "rev_whole_x");
+  text += decompile(rev_whole_load, "rev_whole_load");
+  text += decompile(rev_whole_w_to_x, "rev_whole_w_to_x");
   text += decompile(fp_const, "fp_const");
   text += decompile(fixed_s32_s, "fixed_s32_s");
   text += decompile(fixed_u32_d, "fixed_u32_d");
@@ -320,6 +340,24 @@ int main(void) {
         assert(low_slots[0] == UINT64_C(0x0123456789abcdef) &&
                low_slots[1] == low_store_values[i]);
     }
+    const uint64_t sample = UINT64_C(0x0102030405060708);
+    assert((uint64_t)rev_whole_x(sample) == UINT64_C(0x0807060504030201));
+    assert((uint32_t)rev_whole_w(sample) == UINT32_C(0x08070605));
+    for (unsigned i = 0; i < 64u; ++i) {
+        uint64_t probes[] = {0, UINT64_C(1) << i, sample, UINT64_MAX};
+        for (unsigned j = 0; j < sizeof(probes) / sizeof(probes[0]); ++j) {
+            const uint64_t x = probes[j];
+            assert((uint32_t)rev_whole_w(x) == rev_whole_ref(x, 32));
+            assert((uint64_t)rev_whole_x(x) == rev_whole_ref(x, 64));
+            assert((uint64_t)rev_whole_load(&probes[j]) == rev_whole_ref(x, 64));
+            assert(probes[j] == x);
+            assert((uint64_t)rev_whole_w_to_x(x, UINT64_C(1) << 32) ==
+                   rev_whole_ref(x, 32) + (UINT64_C(1) << 32));
+        }
+    }
+    assert(rev_whole_external_calls == 0);
+    assert(__hex_rev32(0) == 71 && __hex_rev64(0) == 72);
+    assert(rev_whole_external_calls == 2);
     const double f = fp_const(1.0);
     uint64_t bits;
     memcpy(&bits, &f, sizeof(bits));
@@ -395,8 +433,9 @@ int main(void) {
   }
   char cc[] = "cc", std[] = "-std=gnu11", opt[] = "-O2", san[] = "-fsanitize=undefined",
        fatal[] = "-fno-sanitize-recover=undefined", strict[] = "-Werror=int-conversion",
-       strict_ptr[] = "-Werror=pointer-to-int-cast", out[] = "-o";
-  char* compile[] = {cc, std, opt, san, fatal, strict, strict_ptr, out, const_cast<char*>(binary.c_str()),
+       strict_ptr[] = "-Werror=pointer-to-int-cast",
+       strict_decl[] = "-Werror=implicit-function-declaration", out[] = "-o";
+  char* compile[] = {cc, std, opt, san, fatal, strict, strict_ptr, strict_decl, out, const_cast<char*>(binary.c_str()),
                      const_cast<char*>(source.c_str()), nullptr};
   char* run[] = {const_cast<char*>(binary.c_str()), nullptr};
   if (!launch(cc, compile) || !launch(run[0], run)) {

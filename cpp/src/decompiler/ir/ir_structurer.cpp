@@ -1071,6 +1071,32 @@ class CfgStructurer {
     return true;
   }
 
+  bool switch_targets_reach_loop_header(const StructurerBlock& blk, int32_t header) {
+    const int32_t lid = header_to_loop_[header];
+    if (lid < 0) return false;
+    const LoopInfo& lp = loops_[static_cast<size_t>(lid)];
+    // In a do-while, C continue targets the latch, not the machine header.
+    if (lp.kind != LOOP_WHILE_INF) return false;
+
+    auto reaches_header = [&](int32_t target) {
+      for (uint32_t steps = 0u; steps < n_; ++steps) {
+        if (!charge_work() || !is_valid_block(target)) return false;
+        if (target == header) return true;
+        const StructurerBlock& next = cfg_.blocks[static_cast<uint32_t>(target)];
+        if (!lp.body.has(static_cast<uint32_t>(target)) || header_to_loop_[target] >= 0 ||
+            next.term_op != TERM_BR) return false;
+        target = next.succ_true;
+      }
+      return false;
+    };
+
+    if (!reaches_header(blk.switch_default)) return false;
+    for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
+      if (!reaches_header(blk.switch_targets[i].target_block)) return false;
+    }
+    return true;
+  }
+
   bool structure_region(int32_t cur,
                         int32_t stop_block,
                         int32_t loop_header,
@@ -1141,6 +1167,17 @@ class CfgStructurer {
           if (!brk || !out.push_back(brk)) return false;
           ++stats_.num_break;
           return true;
+        }
+        if (is_valid_block(loop_header) && ipdom_[cur] == loop_header && merge != stop_block) {
+          if (switch_targets_reach_loop_header(blk, loop_header)) {
+            // After the case-local breaks, re-enter the active loop without
+            // recursively structuring its header again.
+            CStmt* cont = builder_.make_continue(effective_term_addr(blk), blk.id);
+            if (!cont || !out.push_back(cont)) return false;
+            ++stats_.num_continue;
+            return true;
+          }
+          if (abort_reason_ != STRUCT_DEGRADE_NONE) return false;
         }
         cur = merge;
         continue;
