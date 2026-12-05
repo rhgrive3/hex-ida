@@ -30,6 +30,9 @@ struct IrCBackendInput {
   const PhiArg* phi_args = nullptr;
   uint32_t phi_arg_count = 0u;
 
+  const uint32_t* call_args = nullptr;
+  uint32_t call_arg_count = 0u;
+
   BlockTerm* block_terms = nullptr;
   uint32_t block_count = 0u;
   uint32_t entry_block = 0u;
