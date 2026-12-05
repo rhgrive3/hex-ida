@@ -1326,6 +1326,7 @@ struct LoweringCtx {
       if (saw_partial && partial_call_count) {
         ++(*partial_call_count);
       }
+      if (site->proto_inferred && guessed_call_count) ++(*guessed_call_count);
     } else {
       if ((!site || !site->has_proto) && guessed_call_count) {
         ++(*guessed_call_count);
