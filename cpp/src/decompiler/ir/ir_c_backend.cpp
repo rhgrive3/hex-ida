@@ -537,7 +537,7 @@ struct LoweringCtx {
   }
 
   static bool ptr_needs_cast(const CType& pt, const CType& elem_ty) {
-    if (pt.ptr_depth != 1u) return true;
+    if (pt.ptr_depth != elem_ty.ptr_depth + 1u) return true;
     const CTypeKind pk = pt.kind;
     if (pk == CTYPE_VOID || pk == CTYPE_UNKNOWN || pk == CTYPE_PTR ||
         pk == CTYPE_STRUCT || pk == CTYPE_ARRAY) {
@@ -552,8 +552,9 @@ struct LoweringCtx {
 
   CExpr* build_mem_lvalue(uint32_t inst_idx, uint32_t addr_val, uint8_t mem_bytes,
                           bool is_signed, bool is_fp, uint64_t pc, uint32_t blk,
-                          uint32_t depth) const {
-    const CType elem_ty = ctype_for_mem_bytes(mem_bytes, is_signed, is_fp);
+                          uint32_t depth, const CType* elem_ty_override = nullptr) const {
+    const CType elem_ty = elem_ty_override ? *elem_ty_override
+                                           : ctype_for_mem_bytes(mem_bytes, is_signed, is_fp);
     if (const PromotedStackSlot* slot = find_stack_slot(addr_val)) {
       return builder->make_var(hex::StringView(slot->name, slot->name_len), slot->type, pc, blk);
     }
@@ -1328,7 +1329,13 @@ struct LoweringCtx {
         const uint8_t bytes = ins.mem_bytes ? ins.mem_bytes : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
         const bool is_s = ((ins.mem_flags & IR_MEM_SIGNED) != 0u) || (ins.is_signed_hint != 0u);
         const bool is_fp = ((ins.mem_flags & IR_MEM_FP_SIMD) != 0u) || (ins.reg_class == REG_CLASS_VEC);
-        return build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk, depth + 1u);
+        const CType eff_ty = (upgraded_var_types && idx < inst_count &&
+                              upgraded_var_types[idx].kind != CTYPE_UNKNOWN)
+                                 ? upgraded_var_types[idx]
+                                 : ty;
+        const CType* ptr_override =
+            (bytes == 8u && !is_fp && eff_ty.ptr_depth > 0u) ? &eff_ty : nullptr;
+        return build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk, depth + 1u, ptr_override);
       }
 
       case OP_PAC_INTRINSIC: {

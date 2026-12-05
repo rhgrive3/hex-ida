@@ -521,6 +521,93 @@ static void test_decompile_unprototyped_5_gp_args_c_output() {
   CHECK(str_contains(res.text, res.text_len, "55"));
 }
 
+
+// 9. Prototyped 1-arg callee (e.g. strlen) must NOT retain unwritten entry OP_PARAM(x1/x2).
+static bool resolve_1arg_u64(void* user, uint64_t target, uint32_t, CallPrototype* out) {
+  const uint64_t expected = *static_cast<const uint64_t*>(user);
+  if (target != expected) return false;
+  static const TypeDesc kArg1[1] = {t_int("uint64_t", 64u)};
+  out->has_args = true;
+  out->arg_count = 1u;
+  out->args = kArg1;
+  out->has_return = true;
+  out->ret = t_int("uint64_t", 64u);
+  return true;
+}
+
+static void test_prototyped_1arg_no_spurious_params_and_stdint_header() {
+  // sub sp, sp, #16; add x0, x0, #1; bl +16; add x0, x0, #1; add sp, sp, #16; ret
+  const uint32_t prog[] = {
+      0x91000400u,  // add x0, x0, #1
+      enc_bl(16),   // bl target
+      0x91000400u,  // add x0, x0, #1
+      enc_ret(),
+  };
+  uint64_t target = kBase + 4u + 16u * 4u;
+  SsaCallProtoLookup lookup{};
+  lookup.resolve = resolve_1arg_u64;
+  lookup.user = &target;
+
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 4u;
+  in.base_addr = kBase;
+  in.name = "one_arg_caller";
+  in.name_len = 14u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.protos = &lookup;
+  in.callee_name = fixed_callee_name;
+  in.emit_stdint_header = true;
+
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  CHECK(str_contains(res.text, res.text_len, "#include <stdint.h>"));
+  CHECK(!str_contains(res.text, res.text_len, "a2"));
+  CHECK(!str_contains(res.text, res.text_len, "a3"));
+}
+
+// 10. Pointer-typed 8-byte stack load used as array base must emit typed pointer-to-pointer deref.
+static void test_spilled_array_base_load_typed_ptr() {
+  // sub sp, sp, #32; str x0, [sp, #8]; str w1, [sp, #4];
+  // ldrsw x0, [sp, #4]; lsl x0, x0, #2; ldr x1, [sp, #8]; add x0, x1, x0;
+  // ldr s0, [x0]; add sp, sp, #32; ret
+  const uint32_t prog[] = {
+      0xd10083ffu,  // sub sp, sp, #32
+      0xf90007e0u,  // str x0, [sp, #8]
+      0xb90007e1u,  // str w1, [sp, #4]
+      0xb98007e0u,  // ldrsw x0, [sp, #4]
+      0xd37ef400u,  // lsl x0, x0, #2
+      0xf94007e1u,  // ldr x1, [sp, #8]
+      0x8b000020u,  // add x0, x1, x0
+      0xbd400000u,  // ldr s0, [x0]
+      0x910083ffu,  // add sp, sp, #32
+      enc_ret(),
+  };
+
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 10u;
+  in.base_addr = kBase;
+  in.name = "load_float_idx";
+  in.name_len = 14u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  CHECK(!str_contains(res.text, res.text_len, "(*(uint64_t*)") && !str_contains(res.text, res.text_len, "(*(uint64_t *)"));
+  CHECK(str_contains(res.text, res.text_len, "float"));
+}
+
 int main() {
   test_unprototyped_6_gp_args();
   test_mixed_gp_fp_8_args();
@@ -530,6 +617,8 @@ int main() {
   test_decompile_int128_c_output();
   test_decompile_stack_arg_9th_c_output();
   test_decompile_unprototyped_5_gp_args_c_output();
+  test_prototyped_1arg_no_spurious_params_and_stdint_header();
+  test_spilled_array_base_load_typed_ptr();
   std::printf("test_ir_call_args_native: %u checks passed\n", g_checks);
   return 0;
 }

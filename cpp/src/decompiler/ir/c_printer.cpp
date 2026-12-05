@@ -172,6 +172,9 @@ class CPrinter {
 
   void print_function(const CFuncAst& func) {
     if (opts_.emit_function_header) {
+      if (opts_.emit_stdint_header) {
+        emit_c("#include <stdint.h>\n");
+      }
       if (func.arm64_fp_to_int_helper) {
         // Value semantics only: FPSR/FPCR exception side effects are not
         // represented by this C backend. Never execute an out-of-range cast.

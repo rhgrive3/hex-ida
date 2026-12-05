@@ -3416,13 +3416,28 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       }
     }
 
+    auto call_has_proto_mask = [&](uint32_t cid, const IrInst& ins) -> bool {
+      if (fn.call_arg_roots == nullptr) return false;
+      const uint64_t target =
+          (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) ? ins.imm : 0ULL;
+      return fn.call_arg_roots(fn.call_arg_roots_user, cid, target) != 0ULL;
+    };
     uint32_t wh = 0u;
     while (wh < wt) {
       const uint32_t id = work[wh++];
       const IrInst& ins = fn.insts[id];
-      mark_live(ins.src0);
-      mark_live(ins.src1);
-      mark_live(ins.src2);
+      if (ins.op == OP_CALL && call_has_proto_mask(id, ins)) {
+        // Prototyped call arguments are rooted via call_arg_roots / fn.call_args;
+        // do not unconditionally root legacy src0..src2, which can retain unwritten
+        // entry OP_PARAM(x0..x2) values for 0/1-arg callees (e.g. strlen/malloc).
+      } else if (ins.op == OP_ICALL && call_has_proto_mask(id, ins)) {
+        // Keep indirect call target (src0) live; arguments are rooted via call_arg_roots.
+        mark_live(ins.src0);
+      } else {
+        mark_live(ins.src0);
+        mark_live(ins.src1);
+        mark_live(ins.src2);
+      }
       mark_live(ins.mem_token);
       if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
         mark_live(static_cast<uint32_t>(ins.imm));
@@ -3499,6 +3514,23 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       if (ucnt > 0u) {
         const HexStatus st = set_ssa_call_args(arena, fn, sn.call_inst, uargs, ucnt);
         if (st != HEX_OK) return st;
+      }
+    }
+  }
+
+  // Clear legacy OP_CALL/OP_ICALL arg slots that point to dead values (e.g. pruned OP_PARAMs)
+  // so downstream use_count and backend passes do not reference dead instructions.
+  if (fn.call_arg_roots != nullptr) {
+    for (uint32_t i = 0u; i < ni; ++i) {
+      IrInst& ins = fn.insts[i];
+      if (ins.dead) continue;
+      if (ins.op == OP_CALL) {
+        if (ins.src0 != kNoVal && ins.src0 < ni && fn.insts[ins.src0].dead) ins.src0 = kNoVal;
+        if (ins.src1 != kNoVal && ins.src1 < ni && fn.insts[ins.src1].dead) ins.src1 = kNoVal;
+        if (ins.src2 != kNoVal && ins.src2 < ni && fn.insts[ins.src2].dead) ins.src2 = kNoVal;
+      } else if (ins.op == OP_ICALL) {
+        if (ins.src1 != kNoVal && ins.src1 < ni && fn.insts[ins.src1].dead) ins.src1 = kNoVal;
+        if (ins.src2 != kNoVal && ins.src2 < ni && fn.insts[ins.src2].dead) ins.src2 = kNoVal;
       }
     }
   }

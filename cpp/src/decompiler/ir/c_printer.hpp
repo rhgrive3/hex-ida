@@ -18,6 +18,7 @@ struct CPrinterOptions {
   bool emit_decls_at_top = true;
   bool elide_redundant_casts = true;
   bool minimal_parens = true;
+  bool emit_stdint_header = false;
 };
 
 struct CPrintResult {
