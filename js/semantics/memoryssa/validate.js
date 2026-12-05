@@ -116,6 +116,7 @@ export function validateMemorySsa(memorySsa, options = {}) {
           fail('memory-ssa-validate-invalid-def-use-index');
         }
         const useIds = link.useIds.map((id) => {
+          checkLimits();
           if (typeof id !== 'string' || !id.trim()) fail('memory-ssa-validate-invalid-def-use-index');
           return id;
         }).sort();

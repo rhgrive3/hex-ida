@@ -287,7 +287,7 @@ struct SsaSolverCtx {
     if (!valid_val(base_v)) return;
 
     const IrType& bt = types[base_v];
-    if (bt.kind == TypeKind::STRUCT_OFFSET) {
+    if (bt.kind == TypeKind::STRUCT_OFFSET && bt.ptr_depth > 0u) {
       *out_base_offset = bt.struct_offset;
       *out_tid = bt.til_tid;
       if (bt.name_len > 0u) {
@@ -463,7 +463,7 @@ struct SsaSolverCtx {
     }
 
     // Backward: STRUCT_OFFSET dst with a constant operand => other operand is a pointer.
-    if (valid_val(dst) && types[dst].kind == TypeKind::STRUCT_OFFSET) {
+    if (valid_val(dst) && types[dst].kind == TypeKind::STRUCT_OFFSET && types[dst].ptr_depth > 0u) {
       const IrType& dt = types[dst];
       const IrType pty =
           IrType::ptr(1u, dt.name_len > 0u ? dt.name : nullptr, dt.name_len, dt.til_tid);

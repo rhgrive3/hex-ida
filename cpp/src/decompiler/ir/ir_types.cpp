@@ -245,7 +245,7 @@ struct SolverCtx {
     if (!valid_val(base_v)) return;
 
     const IrType& bt = types[base_v];
-    if (bt.kind == TypeKind::STRUCT_OFFSET) {
+    if (bt.kind == TypeKind::STRUCT_OFFSET && bt.ptr_depth > 0u) {
       *out_base_offset = bt.struct_offset;
       *out_tid = bt.til_tid;
       if (bt.name_len > 0u) {
@@ -452,7 +452,7 @@ struct SolverCtx {
 
           // Backward propagation: if dst is STRUCT_OFFSET and one operand is const offset,
           // constrain the other operand to PTR (if not already pointer-like).
-          if (valid_val(dst) && types[dst].kind == TypeKind::STRUCT_OFFSET) {
+          if (valid_val(dst) && types[dst].kind == TypeKind::STRUCT_OFFSET && types[dst].ptr_depth > 0u) {
             if (valid_val(a0) && valid_val(a1) && is_const_val[a1] != 0u &&
                 !is_pointer_like(types[a0])) {
               constrain(

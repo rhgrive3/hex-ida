@@ -128,6 +128,14 @@ bool ensure_committed(uint32_t end_offset) {
   uint64_t base = static_cast<uint64_t>(g_type_arena.base_addr);
   const uint64_t expected_frontier = base + static_cast<uint64_t>(g_type_arena.committed_bytes);
   if (cur_mem != expected_frontier) {
+    const uint64_t reserved_end_pages = (base + max_bytes + 65535ULL) / 65536ULL;
+    if (cur_pages >= reserved_end_pages) {
+      // Another allocator (e.g. decompiler PageBroker) grew linear memory at
+      // or past hex_type_arena_reserved_end_page(); our reserved range
+      // [base, base + max_bytes) is already backed without overlap.
+      g_type_arena.committed_bytes = g_type_arena.limits.type_arena_max_bytes;
+      return end_offset <= g_type_arena.committed_bytes;
+    }
     if (g_type_arena.committed_bytes == 0u) {
       if (cur_mem > base) {
         if (cur_mem > static_cast<uint64_t>(max_size_t)) return false;
@@ -137,14 +145,6 @@ bool ensure_committed(uint32_t end_offset) {
       // If cur_mem < base (e.g. reserved above shared scratch_end), preserve
       // base_addr and include the gap when calculating pages to grow below.
     } else {
-      const uint64_t reserved_end_pages = (base + max_bytes + 65535ULL) / 65536ULL;
-      if (cur_pages >= reserved_end_pages) {
-        // Another allocator (e.g. decompiler PageBroker) grew linear memory at
-        // or past hex_type_arena_reserved_end_page(); our reserved range
-        // [base, base + max_bytes) is already backed without overlap.
-        g_type_arena.committed_bytes = g_type_arena.limits.type_arena_max_bytes;
-        return end_offset <= g_type_arena.committed_bytes;
-      }
       // Another allocator grew linear memory into our uncommitted reserved
       // range; fail closed instead of overlapping those pages.
       return false;
@@ -309,18 +309,31 @@ uint8_t* hex_type_arena_bump_alloc(uint32_t slot_id, uint32_t bytes, uint32_t al
   if ((align & (align - 1u)) != 0u) return nullptr;
 
   HexTypeArenaSlotInfo& slot = g_type_arena.slots[slot_id];
-  const uintptr_t cur_addr = g_type_arena.base_addr + static_cast<uintptr_t>(slot.base_offset) + static_cast<uintptr_t>(slot.used);
   const uintptr_t mask = static_cast<uintptr_t>(align - 1u);
+  uintptr_t cur_addr = g_type_arena.base_addr + static_cast<uintptr_t>(slot.base_offset) + static_cast<uintptr_t>(slot.used);
   if (cur_addr > (~static_cast<uintptr_t>(0u)) - mask) return nullptr;
-  const uintptr_t aligned_addr = (cur_addr + mask) & ~mask;
-  const uintptr_t pad = aligned_addr - cur_addr;
+  uintptr_t aligned_addr = (cur_addr + mask) & ~mask;
+  uintptr_t pad = aligned_addr - cur_addr;
   if (pad > static_cast<uintptr_t>(slot.capacity - slot.used)) return nullptr;
-  const uint32_t aligned = slot.used + static_cast<uint32_t>(pad);
+  uint32_t aligned = slot.used + static_cast<uint32_t>(pad);
   if (bytes > slot.capacity || aligned > slot.capacity - bytes) return nullptr;
 
-  const uint32_t next_used = aligned + bytes;
-  const uint32_t end_off = slot.base_offset + next_used;
+  uint32_t next_used = aligned + bytes;
+  uint32_t end_off = slot.base_offset + next_used;
+  const uintptr_t base_before = g_type_arena.base_addr;
   if (!ensure_committed(end_off)) return nullptr;
+  if (g_type_arena.base_addr != base_before) {
+    cur_addr = g_type_arena.base_addr + static_cast<uintptr_t>(slot.base_offset) + static_cast<uintptr_t>(slot.used);
+    if (cur_addr > (~static_cast<uintptr_t>(0u)) - mask) return nullptr;
+    aligned_addr = (cur_addr + mask) & ~mask;
+    pad = aligned_addr - cur_addr;
+    if (pad > static_cast<uintptr_t>(slot.capacity - slot.used)) return nullptr;
+    aligned = slot.used + static_cast<uint32_t>(pad);
+    if (bytes > slot.capacity || aligned > slot.capacity - bytes) return nullptr;
+    next_used = aligned + bytes;
+    end_off = slot.base_offset + next_used;
+    if (!ensure_committed(end_off)) return nullptr;
+  }
 
   slot.used = next_used;
   slot.flags |= HEX_ARENA_FLAG_COMMITTED;

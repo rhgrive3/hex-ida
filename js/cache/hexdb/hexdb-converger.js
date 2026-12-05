@@ -306,7 +306,9 @@ export class HexDbConverger {
 
     const gen = this._generation;
     this._slicing = true;
-    const slicePromise = (async () => {
+    let slicePromise = null;
+    let settled = false;
+    slicePromise = (async () => {
       try {
         const startMs = this._now();
         let processed = 0;
@@ -420,13 +422,16 @@ export class HexDbConverger {
           state: this._state,
         };
       } finally {
+        settled = true;
         this._slicing = false;
         if (this._activeSlicePromise === slicePromise) {
           this._activeSlicePromise = null;
         }
       }
     })();
-    this._activeSlicePromise = slicePromise;
+    if (!settled) {
+      this._activeSlicePromise = slicePromise;
+    }
     return slicePromise;
   }
 
