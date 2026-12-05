@@ -61,11 +61,12 @@ static void test_unknown_and_unsupported_widths() {
   bad_dbl.bit_width = 256u;
   CHECK(!ctype_from_ir_type(builder, bad_dbl).is_known());
 
-  // VEC 128/64 -> u(128)/u(64), unsupported width -> unknown
+  // VEC 128/64 -> u(128)/custom("hex_vec64_t", 64), unsupported width -> unknown
   const CType v128 = ctype_from_ir_type(builder, IrType::vec(128u));
   CHECK(v128.is_known() && v128.kind == CTYPE_UINT && v128.width_bits == 128u);
   const CType v64 = ctype_from_ir_type(builder, IrType::vec(64u));
-  CHECK(v64.is_known() && v64.kind == CTYPE_UINT && v64.width_bits == 64u);
+  CHECK(v64.is_known() && v64.kind == CTYPE_CUSTOM && v64.width_bits == 64u);
+  CHECK(v64.custom_name == hex::StringView("hex_vec64_t", 11u));
   CHECK(!ctype_from_ir_type(builder, IrType::vec(256u)).is_known());
 }
 

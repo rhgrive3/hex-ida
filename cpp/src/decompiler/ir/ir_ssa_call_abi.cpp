@@ -389,7 +389,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (darwin_varargs) {
         uint32_t slot_off = (s.abi.stack_arg_bytes + 7u) & ~7u;
         while (s.variadic_arg_count < 16u) {
-          const uint32_t sv = resolve_stack_arg_value(fn, i, snap->sp, slot_off, 8u);
+          uint32_t sv = resolve_stack_arg_value(fn, i, snap->sp, slot_off, 8u);
+          if (sv == kNoVal) {
+            sv = resolve_stack_arg_value(fn, i, snap->sp, slot_off, 4u);
+          }
           if (sv == kNoVal) break;
           s.variadic_arg_ids[s.variadic_arg_count++] = sv;
           slot_off += 8u;

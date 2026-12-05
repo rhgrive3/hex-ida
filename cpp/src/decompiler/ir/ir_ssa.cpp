@@ -2953,11 +2953,17 @@ HexStatus build_arm64_ssa(
     uint32_t* non_ret_used = any_x0_written
         ? hex::arena_alloc_zeroed<uint32_t>(arena, ret_words)
         : nullptr;
+    uint32_t* flag_used = any_x0_written
+        ? hex::arena_alloc_zeroed<uint32_t>(arena, ret_words)
+        : nullptr;
+    uint32_t* non_flag_used = any_x0_written
+        ? hex::arena_alloc_zeroed<uint32_t>(arena, ret_words)
+        : nullptr;
     bool try_fp_ret = !any_x0_written;
-    if (any_x0_written && non_ret_used) {
-      auto mark_used = [&](uint32_t id) {
+    if (any_x0_written && non_ret_used && flag_used && non_flag_used) {
+      auto mark_bitset = [&](uint32_t* bs, uint32_t id) {
         for (uint32_t hop = 0u; id < out->num_insts && hop < 64u; ++hop) {
-          non_ret_used[id >> 5u] |= 1u << (id & 31u);
+          bs[id >> 5u] |= 1u << (id & 31u);
           if (out->insts[id].op != OP_COPY) break;
           id = out->insts[id].src0;
         }
@@ -2965,14 +2971,32 @@ HexStatus build_arm64_ssa(
       for (uint32_t i = 0u; i < out->num_insts; ++i) {
         const IrInst& ins = out->insts[i];
         if (!out->cfg.reachable_mask[ins.block] || ins.op == OP_PHI) continue;
-        if (ins.src0 != kNoVal) mark_used(ins.src0);
-        if (ins.src1 != kNoVal) mark_used(ins.src1);
-        if (ins.src2 != kNoVal) mark_used(ins.src2);
+        const bool is_flag_cmp = (ins.op == OP_FLAG_SUB || ins.op == OP_FLAG_ADD ||
+                                  ins.op == OP_FLAG_TST || ins.op == OP_FLAG_CCMP);
+        auto mark_op = [&](uint32_t id) {
+          if (id == kNoVal) return;
+          mark_bitset(non_ret_used, id);
+          mark_bitset(is_flag_cmp ? flag_used : non_flag_used, id);
+        };
+        mark_op(ins.src0);
+        mark_op(ins.src1);
+        mark_op(ins.src2);
         if ((ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) && out->call_args) {
           for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
             const uint32_t a = ins.call_arg_off + k;
-            if (a < out->num_call_args) mark_used(out->call_args[a]);
+            if (a < out->num_call_args) {
+              mark_bitset(non_ret_used, out->call_args[a]);
+              mark_bitset(non_flag_used, out->call_args[a]);
+            }
           }
+        }
+      }
+      for (uint32_t b = 0u; b < nb; ++b) {
+        if (!out->cfg.reachable_mask[b]) continue;
+        if ((out->terms[b].op == TERM_COND_ZERO || out->terms[b].op == TERM_COND_BIT) &&
+            out->terms[b].val != kNoVal) {
+          mark_bitset(non_ret_used, out->terms[b].val);
+          mark_bitset(flag_used, out->terms[b].val);
         }
       }
       bool all_x0_scratch = true;
@@ -2985,16 +3009,17 @@ HexStatus build_arm64_ssa(
           if (out->insts[x0_id].op != OP_COPY) break;
           x0_id = out->insts[x0_id].src0;
         }
-        const bool x0_used_non_ret =
+        const bool x0_flag_only =
             (x0_id < out->num_insts) &&
-            (((non_ret_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) != 0u);
+            (((flag_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) != 0u) &&
+            (((non_flag_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) == 0u);
         const bool v0_after_x0 =
             (x0_id < out->num_insts) && (ret_vec[b] < out->num_insts) &&
             (out->insts[x0_id].block != b || ret_vec[b] > x0_id);
         const bool is_scratch = (x0_id >= out->num_insts) ||
             (out->insts[x0_id].op == OP_PARAM) ||
             (out->insts[x0_id].op == OP_CALL_CLOBBER) ||
-            (x0_used_non_ret && v0_after_x0);
+            (x0_flag_only && v0_after_x0);
         if (!is_scratch) all_x0_scratch = false;
       }
       try_fp_ret = has_ret && all_x0_scratch;
