@@ -13,7 +13,7 @@ constexpr uint32_t MAX_BRANCH_BITSET_WORDS = 524288u;  // 524288 * 32 = 16,777,2
 constexpr uint32_t MAX_SCAN_WORDS = MAX_BRANCH_BITSET_WORDS * 32u;
 
 constexpr uint32_t kMaxEntryKills = 131072u;
-constexpr uint32_t kPairWindow = 4096u;
+constexpr uint32_t kPairWindow = 0xffffffffu;
 
 uint32_t g_branch_bits[MAX_BRANCH_BITSET_WORDS];
 uint32_t g_entry_kill_idx[kMaxEntryKills];

@@ -55,6 +55,32 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --no-audit --no-fund
+      - name: Read runner image identity
+        id: runner-image
+        run: echo "os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore pinned Playwright browsers
+        id: playwright-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.runner-image.outputs.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Install pinned Playwright browsers
+        id: browsers
+        env:
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [[ "$PLAYWRIGHT_CACHE_HIT" == "true" ]]; then
+            npx --no-install playwright install-deps chromium webkit
+          else
+            npx --no-install playwright install --with-deps chromium webkit
+          fi
+      - name: Save pinned Playwright browsers (main push only)
+        if: ${{ github.event_name == 'push' && steps.playwright-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
       - name: Install the frozen native proof toolchain
         timeout-minutes: 8
         run: |
@@ -78,8 +104,15 @@ jobs:
             echo "CLANG=/usr/bin/clang-18"
             echo "CLANGXX=/usr/bin/clang++-18"
             echo "LD_LLD=/usr/bin/ld.lld-18"
-          } >> "$GITHUB_ENV" 
+          } >> "$GITHUB_ENV"
       - name: Verify exact Stage 1 candidate
         env:
           VERIFY_SHA: ${{ inputs.expect_sha || github.sha }}
         run: node tools/validation/stage1/verify.mjs --expect-sha "$VERIFY_SHA"
+      - name: Upload Stage 1 verdict artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: stage1-verdict
+          path: reports/stage1/stage1-verdict.json
+          if-no-files-found: ignore

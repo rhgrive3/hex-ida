@@ -1,17 +1,10 @@
 name: Final head admission
 
-# Re-evaluation paths (any one is sufficient; none is the only one):
-#   * workflow_run  - a PR-relevant workflow completed, or a re-run started
-#   * review events - review state / threads changed
-#   * schedule      - batched external CI/status reconciliation and missed events
-# External status events are deliberately NOT a trigger: GitHub cannot filter
-# status contexts before creating workflow runs, and CircleCI emits pending
-# and terminal statuses per job. All statuses remain inputs to the evaluator.
-# Published admission is a snapshot, not a live merge authorization: external
-# status-only changes are observed at the next sweep or explicit dispatch.
-# GitHub can delay/drop scheduled runs; consumers needing an immediate verdict
-# must request live evaluation, not rely on a previously green snapshot.
-#   * workflow_dispatch - pr_number = one PR, empty = sweep all open PRs
+# External status changes, workflow reruns/completions and reviews trigger live
+# exact-head evaluation. The scheduled sweep is only a backstop. GitHub creates
+# a status-event workflow record before job filters; coalescing saves runners,
+# not those records. All status writers use the same exact-head concurrency key.
+# The sweep/manual planner is read-only; only changed heads get writer jobs.
 # pull_request_target was removed: since 2026-12-02 GitHub rejects it for this
 # public repository (every run ended in startup_failure). A new head has no
 # admission status until its first CI event, which consumers read as not
@@ -21,6 +14,7 @@ on:
     types: [submitted, edited, dismissed]
   pull_request_review_comment:
     types: [created, edited, deleted]
+  status:
   workflow_run:
     workflows:
       - PR fast gate
@@ -53,12 +47,8 @@ on:
       - Universal binary platform
       - ChatGPT userscript host
     types: [in_progress, completed]
-    # Exclude default-branch CI at trigger time, before it creates a run.
-    # A fork PR whose head branch is named main is reconciled by the sweep.
-    branches-ignore: [main]
   schedule:
-    # One shared sweep, not one run per external status transition.
-    - cron: '3,13,23,33,43,53 * * * *'
+    - cron: '13,43 * * * *'
   workflow_dispatch:
     inputs:
       pr_number:
@@ -76,22 +66,21 @@ permissions:
 jobs:
   admission:
     name: exact-head-admission-controller
-    # First-attempt starts do not need a runner. Re-run starts still
-    # invalidate a previous admission; completion still rechecks all evidence.
+    # Filter feedback/advisory events before entering the writer queue.
     if: >-
       ${{
-        (github.event_name != 'workflow_run'
-          || ((github.event.action != 'in_progress' || github.event.workflow_run.run_attempt > 1)
-            && !(github.event.workflow_run.event == 'push'
-              && github.event.workflow_run.head_branch == github.event.repository.default_branch)))
-        && github.event_name != 'schedule'
-        && (github.event_name != 'workflow_dispatch' || inputs.pr_number != '')
+        (github.event_name == 'status'
+          && github.event.context != 'hex/final-head-admission'
+          && github.event.context != 'CodeRabbit')
+        || github.event_name == 'pull_request_review'
+        || github.event_name == 'pull_request_review_comment'
+        || (github.event_name == 'workflow_run'
+          && (github.event.action != 'in_progress' || github.event.workflow_run.run_attempt > 1)
+          && !(github.event.workflow_run.event == 'push'
+            && github.event.workflow_run.head_branch == github.event.repository.default_branch))
       }}
     concurrency:
-      group: final-head-admission-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.pr_number || github.run_id }}
-      # Finish the running evaluator; GitHub replaces older pending jobs in
-      # this SHA group with the latest event. Every evaluator reads live
-      # evidence, so superseded events need no separate runner.
+      group: final-head-admission-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.event.sha }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -108,8 +97,6 @@ jobs:
 
       - name: Evaluate exact-head admission evidence
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          DISPATCH_PR_NUMBER: ${{ inputs.pr_number || '' }}
         with:
           script: |
             const { pathToFileURL } = require('node:url');
@@ -118,17 +105,22 @@ jobs:
               path.join(process.env.GITHUB_WORKSPACE, 'tools/validation/final-head-admission.mjs'),
             ).href);
             await evaluator.runFinalHeadAdmissionController({
-              github, context, core, dispatchPrNumber: process.env.DISPATCH_PR_NUMBER,
+              github, context, core,
             });
 
-  sweep:
-    name: exact-head-admission-sweep
-    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '') }}
-    concurrency:
-      group: final-head-admission-sweep
-      cancel-in-progress: false
+  plan:
+    name: Final head admission / read-only planner
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+      statuses: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+      count: ${{ steps.plan.outputs.count }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -138,8 +130,11 @@ jobs:
           sparse-checkout: tools/validation/final-head-admission.mjs
           sparse-checkout-cone-mode: false
 
-      - name: Sweep open pull requests for missed admission events
+      - name: Resolve exact heads needing reconciliation
+        id: plan
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number || '' }}
         with:
           script: |
             const { pathToFileURL } = require('node:url');
@@ -147,4 +142,48 @@ jobs:
             const evaluator = await import(pathToFileURL(
               path.join(process.env.GITHUB_WORKSPACE, 'tools/validation/final-head-admission.mjs'),
             ).href);
-            await evaluator.runFinalHeadAdmissionController({ github, context, core, dispatchPrNumber: '' });
+            const targets = await evaluator.planFinalHeadAdmissionTargets({
+              github, context, core, dispatchPrNumber: process.env.DISPATCH_PR_NUMBER,
+            });
+            core.setOutput('targets', JSON.stringify(targets));
+            core.setOutput('count', String(targets.length));
+
+  sweep:
+    name: 'Final head admission / reconcile #${{ matrix.target.number }}'
+    needs: plan
+    if: ${{ needs.plan.outputs.count != '0' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    concurrency:
+      group: final-head-admission-${{ matrix.target.sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: tools/validation/final-head-admission.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Evaluate and publish under the exact-head lock
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DISPATCH_PR_NUMBER: ${{ matrix.target.number }}
+          TARGET_HEAD: ${{ matrix.target.sha }}
+        with:
+          script: |
+            const { pathToFileURL } = require('node:url');
+            const path = require('node:path');
+            const evaluator = await import(pathToFileURL(
+              path.join(process.env.GITHUB_WORKSPACE, 'tools/validation/final-head-admission.mjs'),
+            ).href);
+            await evaluator.runFinalHeadAdmissionController({
+              github, context, core, dispatchPrNumber: process.env.DISPATCH_PR_NUMBER,
+              targetHead: process.env.TARGET_HEAD,
+            });

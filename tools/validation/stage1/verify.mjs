@@ -102,7 +102,18 @@ export function verifyStage1({ expectedSha = null } = {}) {
   fs.mkdirSync(path.dirname(REPORT_PATH), { recursive: true });
   fs.writeFileSync(REPORT_PATH, `${JSON.stringify(report, null, 2)}\n`);
   if (verdict !== 'READY') {
-    const failed = gates.filter((gate) => gate.status !== 'passed').map((gate) => gate.id).join(', ');
+    const failedGates = gates.filter((gate) => gate.status !== 'passed');
+    for (const gate of failedGates) {
+      const failedCmds = (gate.commands || []).filter((cmd) => cmd.status !== 'passed');
+      for (const cmd of failedCmds) {
+        const stderrTail = String(cmd.stderrTail || '').trim();
+        const stdoutTail = String(cmd.stdoutTail || '').trim();
+        console.error(`[stage1:${gate.id}] command failed (exitCode=${cmd.exitCode}${cmd.signal ? `, signal=${cmd.signal}` : ''}): ${cmd.command}`);
+        if (stderrTail) console.error(`[stage1:${gate.id}] stderrTail:\n${stderrTail}`);
+        if (stdoutTail) console.error(`[stage1:${gate.id}] stdoutTail:\n${stdoutTail}`);
+      }
+    }
+    const failed = failedGates.map((gate) => gate.id).join(', ');
     throw new Error(`stage1-release-blocked: ${failed}`);
   }
   return Object.freeze(report);

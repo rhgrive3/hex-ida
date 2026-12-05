@@ -26,7 +26,8 @@ inline bool user_context_is_active(const UserDecompileContext& ctx) {
          ctx.var_type_count > 0u ||
          ctx.struct_field_count > 0u ||
          ctx.var_struct_count > 0u ||
-         ctx.comment_count > 0u;
+         ctx.comment_count > 0u ||
+         ctx.call_proto_count > 0u;
 }
 
 // Freestanding, zero-heap, single-pass O(N) C++20 user-context application over

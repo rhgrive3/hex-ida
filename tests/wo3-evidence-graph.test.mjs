@@ -163,8 +163,8 @@ test('WO-3 #9933: calleesOf limit<=0 sets queryLimited, unknown functionRange fa
     'contradictory or subclassOverrides vtableCallSites must stay candidate vtable-slot',
   );
 
-  // callersCallingMsgSend loop must spend budget and report partial=true, reason='budget' on exhaustion
-  let units = 4; // enough to pass first scan (3 calls) + 1 step into callersCallingMsgSend loop, then exhaust
+  // Indexed ObjC lookup spends budget per matching candidate edge and reports partial=true, reason='budget' on exhaustion
+  let units = 0;
   const tightBudget = {
     get exhausted() { return units <= 0; },
     spend(n = 1) { if (units < n) { units = 0; return false; } units -= n; return true; },
@@ -172,4 +172,66 @@ test('WO-3 #9933: calleesOf limit<=0 sets queryLimited, unknown functionRange fa
   const objcBudgeted = prog.callersOf(fnTarget, { include: [EDGE_KINDS.OBJC_SELECTOR_NAME], budget: tightBudget });
   assert.equal(objcBudgeted.partial, true);
   assert.equal(objcBudgeted.reason, 'budget');
+});
+
+test('WO-3: indexed _objcMsgSendIndex finds objc_msgSend$ stub callers after 50,000+ dummy calls within bfsBudget=2048', () => {
+  const DUMMY_COUNT = 52000;
+  const fnTarget = 0x100000n;
+  const fnStub = 0x101000n;
+  const fnStubCaller1 = 0x102000n;
+  const fnStubCaller2 = 0x103000n;
+  const fnDummyCallee = 0x104000n;
+  const fnDummyCaller = 0x105000n;
+
+  const symbols = makeSymbols([
+    { start: fnTarget, end: 0x100100n, name: '-[LoboEngine tick:]' },
+    { start: fnStub, end: 0x101040n, name: '_objc_msgSend$tick:' },
+    { start: fnStubCaller1, end: 0x102100n, name: 'lobo_caller_1' },
+    { start: fnStubCaller2, end: 0x103100n, name: 'lobo_caller_2' },
+    { start: fnDummyCallee, end: 0x104100n, name: 'dummy_callee' },
+    { start: fnDummyCaller, end: 0x200000n, name: 'dummy_caller' },
+  ]);
+
+  const callFrom = new BigUint64Array(DUMMY_COUNT + 2);
+  const callTo = new BigUint64Array(DUMMY_COUNT + 2);
+  const callKind = new Uint8Array(DUMMY_COUNT + 2);
+  for (let i = 0; i < DUMMY_COUNT; i++) {
+    callFrom[i] = fnDummyCaller + BigInt(i * 4);
+    callTo[i] = fnDummyCallee;
+  }
+  callFrom[DUMMY_COUNT] = fnStubCaller1 + 0x10n;
+  callTo[DUMMY_COUNT] = fnStub;
+  callFrom[DUMMY_COUNT + 1] = fnStubCaller2 + 0x10n;
+  callTo[DUMMY_COUNT + 1] = fnStub;
+
+  const prog = new ProgramIndex({
+    vmAddr: 0x100000n,
+    callFrom,
+    callTo,
+    callKind,
+  }, symbols);
+
+  let budgetUnits = 2048;
+  const bfsBudget = {
+    get exhausted() { return budgetUnits <= 0; },
+    spend(n = 1) { if (budgetUnits < n) { budgetUnits = 0; return false; } budgetUnits -= n; return true; },
+  };
+  const found = prog.callersOf(fnTarget, { include: [EDGE_KINDS.OBJC_SELECTOR_NAME], budget: bfsBudget });
+  assert.equal(found.partial, false, 'indexed stub lookup must not exhaust bfsBudget=2048 across 52,000 dummy calls');
+  assert.deepEqual(
+    found.map((e) => e.from).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    [fnStubCaller1, fnStubCaller2],
+  );
+  assert.equal(budgetUnits, 2046, 'must spend exactly 1 unit per matching stub candidate edge');
+
+  // Verify budget exhaustion still triggers when matching stub edges exceed tight budget (1 unit for 2 edges)
+  let oneUnit = 1;
+  const oneBudget = {
+    get exhausted() { return oneUnit <= 0; },
+    spend(n = 1) { if (oneUnit < n) { oneUnit = 0; return false; } oneUnit -= n; return true; },
+  };
+  const partialRes = prog.callersOf(fnTarget, { include: [EDGE_KINDS.OBJC_SELECTOR_NAME], budget: oneBudget });
+  assert.equal(partialRes.length, 1);
+  assert.equal(partialRes.partial, true);
+  assert.equal(partialRes.reason, 'budget');
 });
