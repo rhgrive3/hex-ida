@@ -2050,6 +2050,66 @@ struct LoweringCtx {
       case OP_CLZ:
       case OP_RBIT:
       case OP_REV: {
+        const bool clz = ins.op == OP_CLZ && ins.subop == BITOP_CLZ;
+        const bool rev16 = ins.op == OP_REV && ins.subop == BITOP_REV16;
+        const bool rev32 = ins.op == OP_REV && ins.subop == BITOP_REV32;
+        if (clz || rev16 || rev32) {
+          const uint8_t w = ins.width;
+          const uint32_t src = follow_copies(insts, inst_count, ins.src0);
+          const bool repeated = !clz || w == 64u;
+          if (ins.reg_class != REG_CLASS_GP || (w != 32u && w != 64u) ||
+              (rev32 && w != 64u) || src >= inst_count || insts[src].dead != 0u ||
+              (repeated && (!materialized || materialized[src] == 0u) &&
+               insts[src].op != OP_CONST && insts[src].op != OP_ADDR_GLOBAL)) {
+            if (unhandled_op_count) ++*unhandled_op_count;
+            return make_var_for_inst(idx, pc, blk);
+          }
+          const CType word = CType::u(w);
+          const CType u64 = CType::u(64u);
+          const auto k = [&](uint64_t n, const CType& type) {
+            return builder->make_const_int(n, type, false, false, pc, blk);
+          };
+          const auto bin = [&](CBinaryOp op, CExpr* lhs, CExpr* rhs, const CType& type) {
+            return builder->make_binary(op, lhs, rhs, type, pc, blk);
+          };
+          CExpr* v = gp_word_operand(ins.src0, w, pc, blk, depth + 1u);
+          if (clz) {
+            const auto leading = [&](CExpr* value) {
+              CExpr* args[1] = {value};
+              return builder->make_call(hex::StringView("__builtin_clzll", 15u), args, 1u,
+                                        CType::i(32u), pc, blk);
+            };
+            if (w == 32u) {
+              // The sentinel is below every input bit and keeps the builtin defined for zero.
+              CExpr* high = bin(CBIN_SHL, required_cast(u64, v, pc, blk), k(32u, word), u64);
+              CExpr* nonzero = bin(CBIN_BIT_OR, high, k(1ULL << 31u, u64), u64);
+              return required_cast(word, leading(nonzero), pc, blk);
+            }
+            CExpr* zero = builder->make_compare(CCMP_EQ, v, k(0u, word), pc, blk);
+            return required_cast(word,
+                builder->make_ternary(zero, k(64u, word), leading(v), word, pc, blk), pc, blk);
+          }
+          if (rev16) {
+            const uint64_t low = w == 32u ? 0x00ff00ffULL : 0x00ff00ff00ff00ffULL;
+            CExpr* count = k(8u, word);
+            CExpr* odd = bin(CBIN_SHL, bin(CBIN_BIT_AND, v, k(low, word), word), count, word);
+            CExpr* upper_mask = builder->make_const_int(low << 8u, word, false, true, pc, blk);
+            CExpr* even = bin(CBIN_SHR, bin(CBIN_BIT_AND, v, upper_mask, word), count, word);
+            return required_cast(word, bin(CBIN_BIT_OR, odd, even, word), pc, blk);
+          }
+          // Byte-swap each 32-bit lane in place, without exchanging the lanes.
+          const CType u32 = CType::u(32u);
+          const auto swap = [&](CExpr* lane) {
+            CExpr* args[1] = {required_cast(u32, lane, pc, blk)};
+            CExpr* value = builder->make_call(hex::StringView("__builtin_bswap32", 17u), args, 1u,
+                                              u32, pc, blk);
+            return required_cast(u64, value, pc, blk);
+          };
+          CExpr* count = k(32u, u64);
+          CExpr* high = bin(CBIN_SHR, v, count, u64);
+          CExpr* top = bin(CBIN_SHL, swap(high), count, u64);
+          return required_cast(u64, bin(CBIN_BIT_OR, swap(v), top, u64), pc, blk);
+        }
         // Bit-count / bit-order ops have no C operator: name a helper per subop and width.
         const bool w32 = (ins.width == 32u);
         const char* fn = nullptr;
@@ -2058,10 +2118,6 @@ struct LoweringCtx {
           else fn = w32 ? "__hex_clz32" : "__hex_clz64";
         } else if (ins.op == OP_RBIT) {
           fn = w32 ? "__hex_rbit32" : "__hex_rbit64";
-        } else if (ins.subop == BITOP_REV16) {
-          fn = w32 ? "__hex_rev16_32" : "__hex_rev16_64";
-        } else if (ins.subop == BITOP_REV32) {
-          fn = "__hex_rev32_64";
         } else {
           const uint8_t w = ins.width;
           const uint32_t src = follow_copies(insts, inst_count, ins.src0);
@@ -2529,6 +2585,21 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
     if (magic_divs[i].matched != 0u && magic_divs[i].is_modulo != 0u) {
       bump_use(magic_divs[i].dividend);
+    }
+    if (ins.reg_class == REG_CLASS_GP &&
+        ((ins.op == OP_CLZ && ins.subop == BITOP_CLZ && ins.width == 64u) ||
+         (ins.op == OP_REV && ins.subop == BITOP_REV16 && (ins.width == 32u || ins.width == 64u)) ||
+         (ins.op == OP_REV && ins.subop == BITOP_REV32 && ins.width == 64u))) {
+      // Keep one evaluation of the source for the two reads in emitted C.
+      const uint32_t src = follow_copies(input.insts, inst_count, ins.src0);
+      if (src < inst_count) {
+        const IrInst& value = input.insts[src];
+        if (value.dead == 0u && ir_op_produces_value(value) &&
+            value.op != OP_CONST && value.op != OP_ADDR_GLOBAL && value.op != OP_COPY &&
+            value.reg_class != REG_CLASS_MEM && value.reg_class != REG_CLASS_FLAGS) {
+          materialized[src] = 1u;
+        }
+      }
     }
   }
   for (uint32_t b = 0u; b < input.block_count; ++b) {

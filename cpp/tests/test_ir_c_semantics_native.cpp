@@ -166,6 +166,24 @@ int main() {
   const uint32_t rev_whole_x[] = {0xdac00c00u, 0xd65f03c0u};
   const uint32_t rev_whole_load[] = {0xf9400000u, 0xdac00c00u, 0xd65f03c0u};
   const uint32_t rev_whole_w_to_x[] = {0x5ac00800u, 0x8b010000u, 0xd65f03c0u};
+  const uint32_t clz_w[] = {0x5ac01000u, 0xd65f03c0u};
+  const uint32_t clz_x[] = {0xdac01000u, 0xd65f03c0u};
+  const uint32_t clz_mem[] = {0xf9400000u, 0xdac01000u, 0xd65f03c0u};
+  const uint32_t clz_shift[] = {0xdac01000u, 0xd3585c00u, 0xd65f03c0u};
+  const uint32_t clz_stack[] = {0xd10043ffu, 0xb4000062u, 0xf90007e0u, 0x14000002u,
+      0xf90007e1u, 0xf94007e2u, 0xf90007e3u, 0xf94007e4u, 0xdac01040u, 0x8b040000u,
+      0x910043ffu, 0xd65f03c0u};
+  const uint32_t rev16_w[] = {0x5ac00400u, 0xd65f03c0u};
+  const uint32_t rev16_x[] = {0xdac00400u, 0xd65f03c0u};
+  const uint32_t rev16_mem[] = {0xf9400000u, 0xdac00400u, 0xd65f03c0u};
+  const uint32_t rev16_add[] = {0x8b010000u, 0xdac00400u, 0xd65f03c0u};
+  const uint32_t rev_lane32_x[] = {0xdac00800u, 0xd65f03c0u};
+  const uint32_t rev_lane32_mem[] = {0xf9400000u, 0xdac00800u, 0xd65f03c0u};
+  const uint32_t rev_lane32_add[] = {0x8b010000u, 0xdac00800u, 0xd65f03c0u};
+  const uint32_t word_sub[] = {0x4b020029u, 0x8b090000u, 0xd65f03c0u};
+  const uint32_t word_mul[] = {0x1b027c29u, 0x8b090000u, 0xd65f03c0u};
+  const uint32_t word_neg[] = {0x4b0103e9u, 0x8b090000u, 0xd65f03c0u};
+  const uint32_t neon_add[] = {0x3dc00020u, 0x4ea08400u, 0x3d800000u, 0xd65f03c0u};
   const uint32_t fp_const[] = {0xd2933348u, 0xf2b33328u, 0xf2d33328u, 0xf2e7f728u,
                                0x9e670101u, 0x1e610800u, 0xd65f03c0u};  // fmul d0,d0,0.1
   // Integer→S/D fixed point, including the smallest and largest legal scales.
@@ -254,6 +272,41 @@ static uint64_t rev_whole_ref(uint64_t x, unsigned width) {
   text += decompile(rev_whole_x, "rev_whole_x");
   text += decompile(rev_whole_load, "rev_whole_load");
   text += decompile(rev_whole_w_to_x, "rev_whole_w_to_x");
+  text += R"c(
+static unsigned external_bit_calls;
+uint32_t __hex_clz32(uint64_t x) { (void)x; ++external_bit_calls; return 71; }
+uint64_t __hex_clz64(uint64_t x) { (void)x; ++external_bit_calls; return 72; }
+uint32_t __hex_rev16_32(uint64_t x) { (void)x; ++external_bit_calls; return 73; }
+uint64_t __hex_rev16_64(uint64_t x) { (void)x; ++external_bit_calls; return 74; }
+uint64_t __hex_rev32_64(uint64_t x) { (void)x; ++external_bit_calls; return 75; }
+static unsigned clz_ref(uint64_t x, unsigned width) {
+    unsigned n = 0;
+    for (uint64_t mask = UINT64_C(1) << (width - 1); mask && !(x & mask); mask >>= 1) ++n;
+    return n;
+}
+static uint64_t rev_lane_ref(uint64_t x, unsigned width, unsigned index_mask) {
+    uint64_t r = 0;
+    for (unsigned i = 0; i < width / 8; ++i)
+        r |= ((x >> (8 * (i ^ index_mask))) & UINT64_C(255)) << (8 * i);
+    return r;
+}
+)c";
+  text += decompile(clz_w, "clz_w");
+  text += decompile(clz_x, "clz_x");
+  text += decompile(clz_mem, "clz_mem");
+  text += decompile(clz_shift, "clz_shift");
+  text += decompile(clz_stack, "clz_stack");
+  text += decompile(rev16_w, "rev16_w");
+  text += decompile(rev16_x, "rev16_x");
+  text += decompile(rev16_mem, "rev16_mem");
+  text += decompile(rev16_add, "rev16_add");
+  text += decompile(rev_lane32_x, "rev_lane32_x");
+  text += decompile(rev_lane32_mem, "rev_lane32_mem");
+  text += decompile(rev_lane32_add, "rev_lane32_add");
+  text += decompile(word_sub, "word_sub");
+  text += decompile(word_mul, "word_mul");
+  text += decompile(word_neg, "word_neg");
+  decompile(neon_add, "neon_add", false);
   text += decompile(fp_const, "fp_const");
   text += decompile(fixed_s32_s, "fixed_s32_s");
   text += decompile(fixed_u32_d, "fixed_u32_d");
@@ -358,6 +411,41 @@ int main(void) {
     assert(rev_whole_external_calls == 0);
     assert(__hex_rev32(0) == 71 && __hex_rev64(0) == 72);
     assert(rev_whole_external_calls == 2);
+    for (unsigned i = 0; i < 64u; ++i) {
+        const uint64_t bit = UINT64_C(1) << i;
+        uint64_t probes[] = {0, bit - 1, bit, bit + 1, UINT64_MAX, UINT64_C(0x0102030405060708)};
+        for (unsigned j = 0; j < sizeof(probes) / sizeof(probes[0]); ++j) {
+            const uint64_t x = probes[j];
+            assert(clz_w(x) == clz_ref((uint32_t)x, 32));
+            assert((uint64_t)clz_x(x) == clz_ref(x, 64));
+            assert((uint64_t)clz_mem(&probes[j]) == clz_ref(x, 64));
+            assert((uint64_t)clz_shift(x) == ((uint64_t)clz_ref(x, 64) << 40));
+            assert((uint32_t)rev16_w(x) == rev_lane_ref(x, 32, 1));
+            assert((uint64_t)rev16_x(x) == rev_lane_ref(x, 64, 1));
+            assert((uint64_t)rev16_mem(&probes[j]) == rev_lane_ref(x, 64, 1));
+            assert((uint64_t)rev16_add(x, 1) == rev_lane_ref(x + 1, 64, 1));
+            assert((uint64_t)rev_lane32_x(x) == rev_lane_ref(x, 64, 3));
+            assert((uint64_t)rev_lane32_mem(&probes[j]) == rev_lane_ref(x, 64, 3));
+            assert((uint64_t)rev_lane32_add(x, 1) == rev_lane_ref(x + 1, 64, 3));
+            assert(probes[j] == x);
+        }
+    }
+    const uint64_t sign64 = UINT64_C(0x8000000000000000);
+    assert((uint64_t)clz_stack(0, sign64, 1, sign64) == sign64 + 64u);
+    assert((uint64_t)clz_stack(0, sign64, 0, sign64) == sign64);
+    for (unsigned acc = 0; acc < n; ++acc) for (unsigned i = 0; i < n; ++i) {
+        const uint64_t x = v[i];
+        assert((uint64_t)word_neg(v[acc], x) == v[acc] + (uint32_t)(0u - (uint32_t)x));
+        for (unsigned j = 0; j < n; ++j) {
+            const uint64_t y = v[j];
+            assert((uint64_t)word_sub(v[acc], x, y) == v[acc] + (uint32_t)((uint32_t)x - (uint32_t)y));
+            assert((uint64_t)word_mul(v[acc], x, y) == v[acc] + (uint32_t)((uint32_t)x * (uint32_t)y));
+        }
+    }
+    assert(external_bit_calls == 0);
+    assert(__hex_clz32(0) == 71 && __hex_clz64(0) == 72);
+    assert(__hex_rev16_32(0) == 73 && __hex_rev16_64(0) == 74 && __hex_rev32_64(0) == 75);
+    assert(external_bit_calls == 5);
     const double f = fp_const(1.0);
     uint64_t bits;
     memcpy(&bits, &f, sizeof(bits));

@@ -5,6 +5,7 @@
  * through the legacy architecture path. */
 import { decompile as baseDecompile } from './decompile-base.js';
 import { markUnprovenArm64WideReturn } from './analysis/arm64-wide-return-publication.js';
+import { withholdUnmodeledArm64SimdConversion } from './analysis/arm64-simd-conversion-publication.js';
 import { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 import {
   getEngineMode,
@@ -768,8 +769,10 @@ export function decompile(model, opts = {}) {
   const canonical = canonicalSnapshot(model);
   if (canonical) {
     recordFallback('decompile_result:canonical');
-    return markUnprovenArm64WideReturn({ ...canonical, engine: 'canonical' },
-      opts.functionPrototype ?? model?.functionPrototype, detectModelArchitecture(model, opts));
+    const arch = detectModelArchitecture(model, opts);
+    const result = withholdUnmodeledArm64SimdConversion(canonical, model?.instructions, arch);
+    return markUnprovenArm64WideReturn({ ...result, engine: 'canonical' },
+      opts.functionPrototype ?? model?.functionPrototype, arch);
   }
   const { result: wasmRes, fallbackReason } = tryWasmDecompile(model, opts);
   if (wasmRes) {
@@ -797,8 +800,9 @@ export function decompile(model, opts = {}) {
     engine: 'js',
     fallbackReason: fallbackReason ?? 'wasm_rejected',
   };
-  jsRes = markUnprovenArm64WideReturn(jsRes, opts.functionPrototype ?? model?.functionPrototype,
-    detectModelArchitecture(model, opts));
+  const arch = detectModelArchitecture(model, opts);
+  jsRes = withholdUnmodeledArm64SimdConversion(jsRes, model?.instructions, arch);
+  jsRes = markUnprovenArm64WideReturn(jsRes, opts.functionPrototype ?? model?.functionPrototype, arch);
   const reasons = [];
   if (jsSelectorStubAbiUnproven(model, opts)) reasons.push('unknown-call-arguments');
   if (jsLegacyTailAbiUnproven(model, opts)) reasons.push('opaque-external-branch');

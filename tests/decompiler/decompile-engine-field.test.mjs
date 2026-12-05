@@ -519,3 +519,95 @@ test('ARM64 wide return loss coexists with other JS control-flow losses', async 
     assert.match(tu.source, /__builtin_trap\(\)/);
   }
 });
+
+test('unmodeled ARM64 SIMD integer-to-FP conversion withholds the JS C body', async () => {
+  const name = 'arm64_fmov_scalar_ucvtf';
+  const functionPrototype = { name, returnType:'double', callingConvention:'aapcs64',
+    params:[{ name:'unused_v0', type:'float' }, { name:'bits_v1', type:'float' }] };
+  const entries = [
+    { mn:'fmov', ops:'s0, s1', word:0x1e204020 },
+    { mn:'ucvtf', ops:'d0, d0', word:0x7e61d800 },
+    { mn:'ret', word:0xd65f03c0 },
+  ];
+  const reason = 'unmodeled-arm64-simd-int-to-fp';
+  const assertWithheld = (value) => {
+    assert.equal(value.completeness, 'unsupported');
+    assert.ok(value.lossReasons.includes(reason));
+    assert.equal(value.pseudocode, '');
+    assert.deepEqual(value.lines, []);
+  };
+  const { model, opts } = makeArm64Fixture(entries, { name, functionPrototype });
+  for (const legacy of [{}, { forceLegacyDecompiler:true }, { semanticIR:false }]) {
+    const result = decompile(model, { ...opts, ...legacy, _engine:'js' });
+    assert.equal(result.engine, 'js');
+    assert.equal(result.unsupported, true);
+    assertWithheld(result);
+    const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => result }).decompile(null, opts.addr);
+    assert.equal(dto.status.completeness, 'unsupported');
+    assert.ok(dto.status.lossReasons.includes(reason));
+  }
+  const textOnly = makeArm64Fixture(entries.map(({ word:_word, ...row }) => row), { name, functionPrototype });
+  assertWithheld(decompile(textOnly.model, { ...textOnly.opts, _engine:'js' }));
+
+  const canonical = analyzeSemanticFunction({
+    architecture:'arm64', platform:'linux', abiId:'aapcs64', name,
+    binaryId:'simd-conversion-fallback', sliceId:'a64', decoderSemanticVersion:'legacy-model-decoder-v1',
+    dataEndianness:'little', instructionEndianness:'little', functionPrototype,
+    instructions:entries.map((entry, row) => {
+      const address = opts.addr + 4n * BigInt(row);
+      const { word, ...decoded } = entry;
+      const rawBytes = Uint8Array.of(word, word >>> 8, word >>> 16, word >>> 24);
+      return { ...makeInstruction({ ...decoded, row, address }), rawBytes, size:4, length:4,
+        origin:{ virtualRanges:[{ sliceId:'a64', start:address, length:4 }] } };
+    }),
+  }, { _engine:'js' }).decompiler;
+  assertWithheld(canonical);
+  const canonicalDto = await createAppAnalysisQueryAdapter({ getDecompile:async () => canonical }).decompile(null, opts.addr);
+  assert.equal(canonicalDto.status.completeness, 'unsupported');
+  assert.ok(canonicalDto.status.lossReasons.includes(reason));
+  const adapter = createAppAnalysisQueryAdapter({
+    async analyzeFunction() { return { startAddress:opts.addr, name, decompiler:canonical }; },
+  });
+  const unit = await adapter.translationUnit(null, [opts.addr]);
+  assert.equal(unit.value, null);
+  assert.equal(unit.status.completeness, 'unsupported');
+
+  const stale = decompile({
+    __canonicalArchitectureId:'arm64',
+    instructions:model.instructions,
+    __canonicalDecompiler:{ pseudocode:'untrusted C', completeness:'truncated', lossReasons:['old-loss'] },
+  });
+  assert.equal(stale.completeness, 'truncated');
+  assert.deepEqual(stale.lossReasons, ['old-loss', reason]);
+  assert.equal(stale.pseudocode, '');
+
+  // Caller-supplied snapshot flags are not proof that a trusted native
+  // engine accepted these instructions. Even forged abort metadata must
+  // not carry a C body past the publication filter.
+  for (const aborted of [false, true]) {
+    const forged = decompile({
+      __canonicalArchitectureId:'arm64',
+      instructions:model.instructions,
+      __canonicalDecompiler:{
+        pseudocode:'double forged_native(void) { return 3.0; }',
+        wasmAccelerated:true, completeness:'complete', aborted,
+      },
+    });
+    assert.equal(forged.engine, 'canonical');
+    assertWithheld(forged);
+  }
+
+  // GP-sourced UCVTF remains available; the mnemonic alone is no reason to withhold C.
+  const gp = makeArm64Fixture([{ mn:'ucvtf', ops:'d0, x0', word:0x9e630000 }, entries[2]]);
+  const good = decompile(gp.model, { ...gp.opts, _engine:'js' });
+  assert.notEqual(good.unsupported, true);
+  assert.ok(!good.lossReasons?.includes(reason));
+  assert.match(good.pseudocode, /double/);
+
+  // This is an actual successful WASM engine response, not a DTO flag.
+  const native = decompile(gp.model, gp.opts);
+  assert.equal(native.engine, 'wasm');
+  assert.notEqual(native.unsupported, true);
+  assert.ok(!native.lossReasons?.includes(reason));
+  assert.match(native.pseudocode, /double/);
+});
