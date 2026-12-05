@@ -299,9 +299,18 @@ export class IndexedDbTilStorage {
       const req = tx.objectStore(this.storeName).get(key);
       req.onsuccess = () => {
         const rec = req.result;
-        if (!rec) return resolve(null);
+        if (
+          !rec ||
+          !rec.bytes ||
+          (!(rec.bytes instanceof Uint8Array) && !(rec.bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(rec.bytes))
+        ) {
+          return resolve(null);
+        }
         this._lastAccessCache.set(key, this._nextAccessStamp());
-        resolve({ bytes: new Uint8Array(rec.bytes), meta: rec.meta || {} });
+        const u8 = rec.bytes instanceof ArrayBuffer
+          ? new Uint8Array(rec.bytes)
+          : new Uint8Array(rec.bytes.buffer, rec.bytes.byteOffset, rec.bytes.byteLength);
+        resolve({ bytes: u8, meta: rec.meta || {} });
       };
       req.onerror = () => reject(req.error);
     });

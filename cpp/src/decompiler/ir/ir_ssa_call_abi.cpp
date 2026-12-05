@@ -5,6 +5,7 @@ namespace hex::decompiler::ir {
 namespace {
 
 const SsaCallRegSnapshot* find_snapshot(const SsaFunction& fn, uint32_t call_id) {
+  if (!fn.call_snaps) return nullptr;
   for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
     if (fn.call_snaps[c].call_inst == call_id) return &fn.call_snaps[c];
   }
@@ -37,7 +38,7 @@ void clear_site(SsaCallSite& s) {
 }  // namespace
 
 uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::abi::RegRef reg) {
-  if (call_id == kNoVal || call_id >= fn.num_insts || !reg.valid()) return kNoVal;
+  if (!fn.insts || call_id == kNoVal || call_id >= fn.num_insts || !reg.valid()) return kNoVal;
   if (fn.insts[call_id].dead != 0u) return kNoVal;
   const IrOp op = fn.insts[call_id].op;
   if (op != OP_CALL && op != OP_ICALL) return kNoVal;
@@ -66,6 +67,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   out->sites = nullptr;
   out->count = 0u;
 
+  if (!fn.insts) return (fn.num_insts == 0u) ? HEX_OK : HEX_ERR_INVALID_ARG;
   uint32_t n = 0u;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
@@ -87,7 +89,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
 
     hex::abi::CallPrototype proto{};
     const bool have = lookup && lookup->resolve &&
-                      lookup->resolve(lookup->user, s.target, i, &proto) && proto.has_args;
+                      lookup->resolve(lookup->user, s.target, i, &proto) &&
+                      (proto.has_args || proto.has_return);
     if (!have) {
       // G9: do not invent an argument count or return shape.
       s.has_proto = false;
@@ -103,9 +106,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     const SsaCallRegSnapshot* snap = find_snapshot(fn, i);
     if (!snap) partial = true;
 
-    // Arguments.
-    s.arg_count = s.abi.arg_count;
-    for (uint32_t a = 0u; a < s.abi.arg_count; ++a) {
+    // Arguments (only bind when prototype actually specifies arguments).
+    if (!proto.has_args) {
+      s.arg_count = 0u;
+      partial = true;
+    } else {
+      s.arg_count = s.abi.arg_count;
+    }
+    for (uint32_t a = 0u; a < s.arg_count; ++a) {
       const hex::decomp::ir::IrCallArgBinding& b = s.abi.args[a];
       using Kind = hex::decomp::ir::CallArgBindingKind;
       const bool reg_kind = (b.kind == Kind::REG || b.kind == Kind::REG_PAIR || b.kind == Kind::REG_MULTI ||

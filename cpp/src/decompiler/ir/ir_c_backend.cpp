@@ -203,6 +203,9 @@ static inline CType resolve_inst_ctype(CAstBuilder& builder,
       if (ct.is_known()) {
         return ct;
       }
+      if (it.kind == TypeKind::STRUCT_OFFSET && it.ptr_depth > 0u) {
+        return CType::ptr_to(CType::void_t());
+      }
     }
   }
   if (call_abi != nullptr &&

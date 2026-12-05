@@ -1136,6 +1136,11 @@ class CfgStructurer {
         return false;
       }
 
+      // Reaching the enclosing loop header from inside its body naturally ends the iteration.
+      if (loop_header >= 0 && cur == loop_header && cur != skip_loop_header) {
+        return true;
+      }
+
       // Check if cur is a loop header (and not the header we are currently expanding).
       const int32_t lid = header_to_loop_[cur];
       if (lid >= 0 && cur != skip_loop_header) {
@@ -1295,6 +1300,17 @@ class CfgStructurer {
             return false;
           }
         }
+        if (then_stmts.empty() && !else_stmts.empty()) {
+          CExpr* ncond = builder_.negate_cond(blk.cond, effective_term_addr(blk), blk.id);
+          CStmt* then_blk = builder_.make_block(else_stmts.data(), static_cast<uint32_t>(else_stmts.size()),
+                                                is_valid_block(f) ? cfg_.blocks[f].addr : effective_term_addr(blk),
+                                                is_valid_block(f) ? static_cast<uint32_t>(f) : blk.id);
+          CStmt* ifs = builder_.make_if(ncond, then_blk, nullptr, effective_term_addr(blk), blk.id);
+          if (!ifs || !out.push_back(ifs)) return false;
+          ++stats_.num_if;
+          cur = merge;
+          continue;
+        }
         CStmt* then_blk = builder_.make_block(then_stmts.data(), static_cast<uint32_t>(then_stmts.size()),
                                               is_valid_block(t) ? cfg_.blocks[t].addr : effective_term_addr(blk),
                                               is_valid_block(t) ? static_cast<uint32_t>(t) : blk.id);
@@ -1407,7 +1423,11 @@ class CfgStructurer {
       } else if (is_cond_term(blk.term_op)) {
         const bool t_valid = is_valid_block(blk.succ_true);
         const bool f_valid = is_valid_block(blk.succ_false);
-        if (t_valid && (!f_valid || blk.succ_false == next_b)) {
+        const bool t_fall = t_valid && blk.succ_true == next_b;
+        const bool f_fall = f_valid && blk.succ_false == next_b;
+        if ((t_fall || !t_valid) && (f_fall || !f_valid)) {
+          // Both targets fall through to next_b (or invalid); no goto needed.
+        } else if (t_valid && !t_fall && (!f_valid || f_fall)) {
           CStmt* gt = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.succ_true].id), taddr, blk.id);
           CStmt* tb = builder_.make_block(&gt, 1u, taddr, blk.id);
           CStmt* ifs = builder_.make_if(blk.cond, tb, nullptr, taddr, blk.id);
@@ -1418,7 +1438,7 @@ class CfgStructurer {
           }
           ++res.num_if;
           ++res.num_goto;
-        } else if (f_valid && (!t_valid || blk.succ_true == next_b)) {
+        } else if (f_valid && !f_fall && (!t_valid || t_fall)) {
           CExpr* nc = builder_.negate_cond(blk.cond, taddr, blk.id);
           CStmt* gf = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.succ_false].id), taddr, blk.id);
           CStmt* tb = builder_.make_block(&gf, 1u, taddr, blk.id);

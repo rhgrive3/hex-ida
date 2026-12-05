@@ -807,7 +807,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
   const info = sections.debug_info;
   const diagnostics = [];
   const dies = new Map();
-  if (!info) return { dies, units: [], diagnostics: ['missing .debug_info'], complete: false, cancelled: false };
+  if (!(info instanceof Uint8Array)) return { dies, units: [], diagnostics: ['missing .debug_info'], complete: false, cancelled: false };
   const resolvedEndian = resolveDebugEndian(endian);
   if (resolvedEndian == null) return { dies, units: [], diagnostics: ['debug image byte order unavailable'], complete: false, cancelled: false };
   const littleEndian = resolvedEndian === 'little';
@@ -1156,7 +1156,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       // Keep the first declaration for deterministic decoding, but never
       // publish a DIE from an ambiguous abbreviation table as complete
       // evidence (#5728).
-      let dieComplete = !duplicateCode && tagSupported;
+      let dieComplete = !duplicateCode && !invalidChildByte && tagSupported;
       try {
         for (const spec of declaration.attributes) {
           // The declaration parse was bounded once per abbreviation table; this
@@ -1283,7 +1283,8 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       // DW_AT_low_pc is an address. A form that yields a block or a string has
       // no address meaning at all, and the provider must not publish a DIE whose
       // address symbols() cannot render (#8814).
-      if (lowPcEntry?.value != null && bigNumeric(lowPcEntry.value) == null) {
+      const lowPcNum = lowPcEntry?.value != null ? bigNumeric(lowPcEntry.value) : null;
+      if (lowPcEntry?.value != null && (lowPcNum == null || lowPcNum < 0n)) {
         dieComplete = false;
         complete = false;
         diagnostics.push(`DW_AT_low_pc is not an address at 0x${dieOffset.toString(16)}`);
@@ -1293,7 +1294,10 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       // DIE for pagination/diagnostics, but withhold completeness so it cannot
       // become an exact function extent (#4232).
       if (lowPcEntry?.value != null && highPcEntry?.value != null && ADDRESS_CLASS_FORM_SET.has(highPcEntry.form)) {
-        const extent = debugExtentBetween(lowPcEntry.value, highPcEntry.value);
+        const highPcNum = bigNumeric(highPcEntry.value);
+        const extent = (lowPcNum != null && lowPcNum >= 0n && highPcNum != null && highPcNum >= 0n)
+          ? debugExtentBetween(lowPcEntry.value, highPcEntry.value)
+          : null;
         if (extent == null || extent < 0n || extent > MAX_EXACT_DEBUG_EXTENT) {
           dieComplete = false;
           complete = false;
@@ -1492,7 +1496,8 @@ function byteSizeToWidthBits(byteSize) {
 }
 
 function describeType(die, dies, depth = 0, seen = new Set()) {
-  if (!die || depth > 32 || seen.has(die.offset)) return { name: 'unknown', complete: false };
+  if (!die) return { name: 'unknown', complete: false };
+  if (depth > 32 || seen.has(die.offset)) return { name: 'unknown', complete: false, cyclic: true };
   seen.add(die.offset);
   const name = attributeName(die, dies);
   const rawByteSize = attributeValue(die, DW_AT.byte_size);
@@ -1552,6 +1557,7 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
       const target = !effectiveType
         ? (specificationComplete ? { name: 'void', widthBits: null, class: 'void', complete: true } : { name: 'unknown', complete: false })
         : describeType(currentDebugInfoReferenceTarget(effectiveType.entry, effectiveType.owner, dies), dies, depth + 1, seen);
+      if (target.cyclic) return { name: 'unknown', complete: false, cyclic: true };
       return {
         name: name ?? target.name,
         aliases: [name, target.name].filter(Boolean),
@@ -1566,6 +1572,7 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
       const target = !effectiveType
         ? (specificationComplete ? { name: 'void', complete: true } : { name: 'unknown', complete: false })
         : describeType(currentDebugInfoReferenceTarget(effectiveType.entry, effectiveType.owner, dies), dies, depth + 1, seen);
+      if (target.cyclic) return { name: 'unknown', complete: false, cyclic: true };
       const qualifier = die.tag === DW_TAG.const_type ? 'const' : 'volatile';
       return { ...target, name: `${qualifier} ${target.name}`, complete: target.complete && die.complete && specificationComplete };
     }
@@ -1584,7 +1591,7 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
     case DW_TAG.enumeration_type: {
       const widthBits = byteSizeToWidthBits(byteSize);
       const byteSizeValid = rawByteSize == null || widthBits != null;
-      return { name: name ? `enum ${name}` : 'enum <anonymous>', widthBits, class: 'integer', complete: die.complete && byteSizeValid };
+      return { name: name ? `enum ${name}` : 'enum <anonymous>', widthBits, class: 'integer', complete: die.complete && !attributeFlag(die, DW_AT.declaration) && byteSizeValid };
     }
     case DW_TAG.array_type: {
       const element = describeType(referencedType(die, dies), dies, depth + 1, seen);
@@ -1621,7 +1628,7 @@ function describeType(die, dies, depth = 0, seen = new Set()) {
 
 function toAddress(value) {
   const magnitude = bigNumeric(value);
-  return magnitude == null ? null : `0x${magnitude.toString(16)}`;
+  return magnitude == null || magnitude < 0n ? null : `0x${magnitude.toString(16)}`;
 }
 
 /**
@@ -1858,7 +1865,8 @@ export class DwarfDebugInfoProvider extends DebugInfoProvider {
       }
     }
 
-    const normalized = normalizeSections(parseSource, { endian, maxBytes: /** @type {any} */ (budget)?.maxBytes });
+    const resolvedBudget = resolveDebugBudget(budget);
+    const normalized = normalizeSections(parseSource, { endian, maxBytes: resolvedBudget.maxBytesScanned });
     if (!normalized.debug_info) {
       diagnostics.push('no .debug_info section');
     }
@@ -1918,7 +1926,9 @@ export class DwarfDebugInfoProvider extends DebugInfoProvider {
       // canonical sizeBytes domain is a safe non-negative integer, so the
       // conversion is validated here and an out-of-domain extent stays unknown
       // instead of throwing during pagination (#8814).
-      const absoluteRange = highIsAddress ? debugExtentBetween(lowPc, highPc) : null;
+      const lowPcNum = bigNumeric(lowPc);
+      const highPcNum = bigNumeric(highPc);
+      const absoluteRange = highIsAddress && lowPcNum != null && lowPcNum >= 0n && highPcNum != null && highPcNum >= 0n ? debugExtentBetween(lowPc, highPc) : null;
       const sizeBytes = highPc == null
         ? null
         : highIsAddress
@@ -2016,7 +2026,10 @@ function isZlibHeader(bytes, offset) {
 }
 
 function unzlibBounded(compressed, expectedSize, maxBytes) {
-  const cap = Math.max(1024, Math.min(Number(maxBytes) || DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES, DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES));
+  const requestedMax = Number(maxBytes);
+  const cap = Number.isFinite(requestedMax) && requestedMax > 0
+    ? Math.min(requestedMax, DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES)
+    : DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES;
   if (expectedSize != null && (expectedSize < 0 || expectedSize > cap)) return null;
   const chunks = [];
   let total = 0;
@@ -2057,12 +2070,18 @@ function maybeDecompressDwarfSection(raw, { isZdebug = false, endian = 'little',
     bytes = new Uint8Array(raw);
   } else if (typeof raw === 'object' && raw.bytes != null) {
     const inner = raw.bytes;
-    bytes = inner instanceof Uint8Array
-      ? inner
-      : (ArrayBuffer.isView(inner) ? new Uint8Array(inner.buffer, inner.byteOffset, inner.byteLength) : new Uint8Array(inner));
+    if (inner instanceof Uint8Array) {
+      bytes = inner;
+    } else if (ArrayBuffer.isView(inner)) {
+      bytes = new Uint8Array(inner.buffer, inner.byteOffset, inner.byteLength);
+    } else if (inner instanceof ArrayBuffer) {
+      bytes = new Uint8Array(inner);
+    } else {
+      return null;
+    }
     forceShfCompressed = raw.compressed === true || (Number(raw.flags ?? raw.sh_flags ?? 0) & ELF_SHF_COMPRESSED) !== 0;
   } else {
-    return raw;
+    return null;
   }
   if (bytes.length === 0) return bytes;
 
@@ -2172,7 +2191,8 @@ function readExprSleb(bytes, pos) {
     result |= BigInt(b & 0x7f) << shift;
     shift += 7n;
     if ((b & 0x80) === 0) {
-      if (b & 0x40) result -= 1n << shift;
+      if ((b & 0x40) !== 0) result -= 1n << shift;
+      if (result < -(1n << 63n) || result > (1n << 63n) - 1n) return null;
       return { value: result, next: i };
     }
     if (shift > 64n) return null;

@@ -951,10 +951,12 @@ HexStatus propagate_ssa_types(
       ctx.is_const_val[i] = 1u;
       uint64_t raw = ins.imm;
       if (ins.width > 0u && ins.width < 64u) {
-        const uint64_t sign = 1ULL << (ins.width - 1u);
         const uint64_t mask = (1ULL << ins.width) - 1ULL;
         raw &= mask;
-        if ((raw & sign) != 0u) raw |= ~mask;
+        if (ins.is_signed_hint != 0u) {
+          const uint64_t sign = 1ULL << (ins.width - 1u);
+          if ((raw & sign) != 0u) raw |= ~mask;
+        }
       }
       ctx.const_val[i] = static_cast<int64_t>(raw);
     }
@@ -1036,9 +1038,22 @@ HexStatus propagate_ssa_types(
     if (!env.resolve_call_symbol(callee, callee_len, &sig, &ret_ty)) continue;
     ++ctx.stats.til_calls_resolved;
 
-    // The call value is x0 after return (OP_CALL / OP_ICALL only).
+    // The call value is x0 after return (OP_CALL / OP_ICALL only);
+    // FP / vector returns live in v0 (the call's OP_CALL_CLOBBER for v0).
     if (ins.op != OP_TAILCALL && !ret_ty.is_unknown()) {
-      if (ctx.constrain(i, ret_ty, TypeSource::TIL)) ++ctx.stats.seeds_applied;
+      if (is_float_like(ret_ty) || ret_ty.kind == TypeKind::VEC) {
+        for (uint32_t j = 0u; j < value_count; ++j) {
+          const IrInst& cj = fn.insts[j];
+          if (cj.dead != 0u) continue;
+          if (cj.op == OP_CALL_CLOBBER && cj.src0 == i &&
+              cj.reg_class == REG_CLASS_VEC && cj.imm == 0ULL) {
+            if (ctx.constrain(j, ret_ty, TypeSource::TIL)) ++ctx.stats.seeds_applied;
+            break;
+          }
+        }
+      } else {
+        if (ctx.constrain(i, ret_ty, TypeSource::TIL)) ++ctx.stats.seeds_applied;
+      }
     }
 
     uint32_t arg_ids[HEX_TIL1_MAX_ARITY];

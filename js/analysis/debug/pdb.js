@@ -519,7 +519,7 @@ function parseTpiStreamWithBudget(bytes, recordBudget, context) {
   const firstIndex = view.getUint32(8, true);
   const lastIndex = view.getUint32(12, true);
   const typeRecordBytes = view.getUint32(16, true);
-  if (headerSize < 56 || headerSize > bytes.length) {
+  if (headerSize < 56 || headerSize > bytes.length || firstIndex < 0x1000) {
     return { types, unmodelled, complete: false, firstIndex };
   }
   // The header owns the record range: record data starts at HeaderSize and
@@ -807,9 +807,15 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
       break;
     }
     // Records are padded to a 4-byte boundary with 0xf1..0xf3 filler.
+    // A 0xf1..0xff byte at an already 4-byte aligned position is invalid (#HEX-381).
     let cursor = nameEntry.next;
+    const rem = cursor & 3;
+    if (rem === 0 && cursor < end && bytes[cursor] >= 0xf1 && bytes[cursor] <= 0xff) {
+      complete = false;
+      break;
+    }
     let padCount = 0;
-    while (cursor < end && bytes[cursor] >= 0xf1 && bytes[cursor] <= 0xff && padCount < 3) {
+    while (cursor < end && (cursor & 3) !== 0 && bytes[cursor] >= 0xf1 && bytes[cursor] <= 0xff && padCount < 3) {
       cursor += 1;
       padCount += 1;
     }

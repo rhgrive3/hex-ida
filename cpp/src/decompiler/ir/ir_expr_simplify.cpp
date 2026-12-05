@@ -1234,9 +1234,12 @@ bool match_magic_div_mod(
       }
 
       if (raw_var != kNoVal) {
-        const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, nullptr, nullptr);
+        bool was_sext = false;
+        bool was_zext = false;
+        const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, &was_sext, &was_zext);
         // Allow sign_var to be either base_x or main_term's operand (x >> 31 or t >> 31).
-        const bool var_matches = (base_x == sign_var || raw_var == sign_var || main_term == sign_var);
+        // Never strip OP_ZEXT for signed magic division (OP_SDIV).
+        const bool var_matches = !was_zext && (base_x == sign_var || raw_var == sign_var || main_term == sign_var);
         if (var_matches) {
           if (sign_w == 32u && mul_subop == kMulSubopNormal && total_shift >= 32u && total_shift <= 63u) {
             const uint32_t post_shift = total_shift - 32u;
@@ -1508,46 +1511,83 @@ bool try_simplify_ir_mba(
   if (new_id >= saved_count && new_id < *io_inst_count) {
     const uint32_t extra = new_id - saved_count;
     uint32_t remap[kMbaMaxNodes];
+    uint32_t keep_end = saved_count;
+    const IrInst replacement = insts[new_id];
     if (extra > 0u) {
       if (extra > kMbaMaxNodes) {
         *io_inst_count = saved_count;
         return false;
       }
-      uint32_t found = 0u;
-      for (uint32_t s = 0u; s < root_idx && found < extra; ++s) {
-        if (insts[s].dead && insts[s].block == root.block) {
-          remap[found++] = s;
-        }
+      IrInst staged[kMbaMaxNodes];
+      for (uint32_t j = 0u; j < extra; ++j) {
+        staged[j] = insts[saved_count + j];
       }
-      if (found < extra) {
-        *io_inst_count = saved_count;
-        return false;
+      uint32_t next_dead_scan = 0u;
+      auto next_dead_slot = [&]() -> uint32_t {
+        while (next_dead_scan < root_idx) {
+          const uint32_t s = next_dead_scan++;
+          if (insts[s].dead && insts[s].block == root.block) return s;
+        }
+        return kNoVal;
+      };
+      for (uint32_t j = 0u; j < extra; ++j) {
+        if (staged[j].op == OP_CONST) {
+          uint32_t reused = kNoVal;
+          for (uint32_t s = 0u; s < root_idx; ++s) {
+            if (!insts[s].dead && insts[s].op == OP_CONST &&
+                insts[s].width == staged[j].width && insts[s].imm == staged[j].imm &&
+                (insts[s].block == root.block || insts[s].block == 0u)) {
+              reused = s;
+              break;
+            }
+          }
+          if (reused != kNoVal) {
+            remap[j] = reused;
+          } else {
+            const uint32_t dead_s = next_dead_slot();
+            if (dead_s != kNoVal) {
+              remap[j] = dead_s;
+            } else {
+              remap[j] = keep_end++;
+            }
+          }
+        } else {
+          const uint32_t dead_s = next_dead_slot();
+          if (dead_s == kNoVal) {
+            *io_inst_count = saved_count;
+            return false;
+          }
+          remap[j] = dead_s;
+        }
       }
       auto remap_ref = [&](uint32_t ref) -> uint32_t {
         if (ref >= saved_count && ref < new_id) return remap[ref - saved_count];
         return ref;
       };
       for (uint32_t j = 0u; j < extra; ++j) {
-        IrInst moved = insts[saved_count + j];
+        const uint32_t dst_slot = remap[j];
+        if (dst_slot < root_idx && !insts[dst_slot].dead) {
+          continue;  // Reused existing live OP_CONST.
+        }
+        IrInst moved = staged[j];
         moved.src0 = remap_ref(moved.src0);
         moved.src1 = remap_ref(moved.src1);
         moved.src2 = remap_ref(moved.src2);
         moved.dead = 0u;
-        insts[remap[j]] = moved;
+        insts[dst_slot] = moved;
       }
     }
     auto remap_ref = [&](uint32_t ref) -> uint32_t {
       if (extra > 0u && ref >= saved_count && ref < new_id) return remap[ref - saved_count];
       return ref;
     };
-    const IrInst replacement = insts[new_id];
     insts[root_idx].op = replacement.op;
     insts[root_idx].subop = replacement.subop;
     insts[root_idx].src0 = remap_ref(replacement.src0);
     insts[root_idx].src1 = remap_ref(replacement.src1);
     insts[root_idx].src2 = remap_ref(replacement.src2);
     insts[root_idx].imm = replacement.imm;
-    *io_inst_count = saved_count;
+    *io_inst_count = keep_end;
     if (out_new_root) *out_new_root = root_idx;
   } else {
     *io_inst_count = saved_count;
@@ -1668,8 +1708,23 @@ void simplify_ir_expressions(
           }
           if (ins.src0 != kNoVal && ins.src0 < *io_inst_count && insts[ins.src0].op == ins.op &&
               insts[ins.src0].width == w && insts[ins.src0].src0 != kNoVal) {
-            ins.op = OP_COPY;
-            ins.src0 = insts[ins.src0].src0;
+            const uint32_t orig_src = insts[ins.src0].src0;
+            const uint8_t src_w =
+                (orig_src < *io_inst_count && insts[orig_src].width != 0u) ? insts[orig_src].width : 64u;
+            if (w < 64u && src_w > w) {
+              ins.op = OP_ZEXT;
+              ins.subop = 0u;
+              ins.src0 = orig_src;
+              ins.src1 = kNoVal;
+              ins.src2 = kNoVal;
+              ins.imm = w;
+            } else {
+              ins.op = OP_COPY;
+              ins.subop = 0u;
+              ins.src0 = orig_src;
+              ins.src1 = kNoVal;
+              ins.src2 = kNoVal;
+            }
             stats.algebraic_folds++;
             changed = true;
             continue;
