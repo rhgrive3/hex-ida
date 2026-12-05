@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build and fetch Linux arm64 fixtures
         run: |
           set -euxo pipefail
@@ -47,14 +47,14 @@ jobs:
           cp "$(find w/ex -name 'libllvmlite.so' | head -1)" $F/libllvmlite.so
           llvm-strip -o $F/zstd.so.stripped $F/zstd.so
           ls -la $F $F/codefuse
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: fx-linux, path: fx/linux, retention-days: 7 }
 
   fixtures-apple:
     runs-on: macos-15
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build iOS arm64 / arm64e ObjC and Swift fixtures
         run: |
           set -euxo pipefail
@@ -73,7 +73,7 @@ jobs:
           FE=$(xcrun -f swift-frontend)
           lipo -thin arm64 "$FE" -output $F/swift-frontend.arm64 || cp "$FE" $F/swift-frontend.arm64
           ls -la $F; file $F/*
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: fx-apple, path: fx/apple, retention-days: 7 }
 
   measure-linux:
@@ -87,10 +87,10 @@ jobs:
       matrix:
         lane: [names-glibc-static, names-codefuse-stripped, scale-zstd, scale-arrow, scale-llvmlite, ui-zstd]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22 }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { name: fx-linux, path: fx/linux }
       - name: Tools
         run: sudo apt-get install -y -qq llvm time > /dev/null
@@ -105,7 +105,7 @@ jobs:
           OUT: out/${{ matrix.lane }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: bash tools/measure-arm64/run-lane.sh ${{ matrix.lane }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: res-${{ matrix.lane }}
@@ -122,12 +122,12 @@ jobs:
       matrix:
         lane: [names-objc, names-arm64e-swift, scale-swift-frontend, ui-objc]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22 }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { name: fx-linux, path: fx/linux }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { name: fx-apple, path: fx/apple }
       - name: Tools
         run: sudo apt-get install -y -qq llvm time > /dev/null
@@ -142,7 +142,7 @@ jobs:
           OUT: out/${{ matrix.lane }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: bash tools/measure-arm64/run-lane.sh ${{ matrix.lane }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: res-${{ matrix.lane }}

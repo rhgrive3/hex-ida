@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -53,7 +53,7 @@ jobs:
           echo "HEAD_SHA=$HEAD_SHA"
           test "$HEAD_SHA" = "$TARGET_SHA"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -137,7 +137,7 @@ jobs:
 
       - name: Upload G-RECOMPILE quality report artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: decompiler-quality-report
           path: |
