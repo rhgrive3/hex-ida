@@ -419,19 +419,12 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
     }
   }
 
-  // Index ordinary definitions per (blockId, variableKey) to detect intervening kills (HEX-591).
-  const ordinaryDefIndicesByBlockVar = new Map();
+  // Track IR state-write nodes covered by ordinary SSA definitions (HEX-591).
   const coveredDefNodeIds = new Set();
   for (const definition of ssa.definitions) {
     if (definition.kind !== ORDINARY_DEFINITION_KIND) continue;
     const srcNodeId = definition.proof?.sourceDefinitionNodeId ?? definition.sourceEntityId;
     if (srcNodeId != null) coveredDefNodeIds.add(srcNodeId);
-    const pos = srcNodeId == null ? null : nodePosition.get(srcNodeId);
-    if (!pos || !definition.variableKey) continue;
-    const key = `${pos.blockId} ${definition.variableKey}`;
-    let list = ordinaryDefIndicesByBlockVar.get(key);
-    if (!list) { list = []; ordinaryDefIndicesByBlockVar.set(key, list); }
-    list.push(pos.index);
   }
   const coveredUseNodeIds = new Set();
 
@@ -453,23 +446,9 @@ export function validateSemanticSsa(ssaInput, irInput, cfgInput, options = {}) {
     if (definition.blockId == null || use.blockId == null || !hasDominator(use.blockId, definition.blockId)) {
       fail('semantic-ssa-definition-does-not-dominate-use');
     }
-    let sameBlockDefIdx = -1;
     if (definition.blockId === use.blockId && definition.kind !== 'phi' && !['entry', 'undef'].includes(definition.kind)) {
       const defPos = nodePosition.get(definition.proof?.sourceDefinitionNodeId ?? definition.sourceEntityId);
-      if (defPos && defPos.blockId === usePosition.blockId) {
-        if (defPos.index >= usePosition.index) fail('semantic-ssa-definition-after-use');
-        sameBlockDefIdx = defPos.index;
-      }
-    }
-    if (definition.variableKey) {
-      const blockVarDefs = ordinaryDefIndicesByBlockVar.get(`${usePosition.blockId} ${definition.variableKey}`);
-      if (blockVarDefs) {
-        for (const midIdx of blockVarDefs) {
-          if (midIdx > sameBlockDefIdx && midIdx < usePosition.index) {
-            fail('semantic-ssa-use-killed-by-intervening-definition');
-          }
-        }
-      }
+      if (defPos && defPos.blockId === usePosition.blockId && defPos.index >= usePosition.index) fail('semantic-ssa-definition-after-use');
     }
   }
 

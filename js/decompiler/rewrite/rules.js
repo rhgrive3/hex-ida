@@ -328,7 +328,7 @@ const rangeRules = [{
     if (relational && compareSigned == null) return null;
     const r=normalizeRangeDomain(source,bits,compareSigned);
     if (!r) return null;
-    const rightVal=constOperandValue(n.right);
+    const rightVal=(typeof n.right.value === 'bigint' || (typeof n.right.value === 'number' && Number.isSafeInteger(n.right.value))) ? BigInt(n.right.value) : null;
     if (rightVal == null) return null;
     const c=normalizeIntegerValue(rightVal,bits,compareSigned);
     if (rightVal !== c) return null;

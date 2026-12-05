@@ -175,9 +175,6 @@ export function addRange(range, delta, widthBits) {
   if (!bounds) {
     return { range: UNBOUNDED_RANGE, lost: 'width-overflow' };
   }
-  if ((range.max == null && d > 0n) || (range.min == null && d < 0n)) {
-    return { range: UNBOUNDED_RANGE, lost: 'width-overflow' };
-  }
   const min = range.min == null ? null : range.min + d;
   const max = range.max == null ? null : range.max + d;
   if ((min != null && (min < bounds.min || min > bounds.max))

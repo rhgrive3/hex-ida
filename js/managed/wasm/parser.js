@@ -78,8 +78,6 @@ export function parseWasm(bytes, options = {}) {
   const globalContext = [...importedGlobals];
   for (const global of module.globals || []) {
     validateConstExpr(global?.init, global?.valType, globalContext, functionCount);
-  }
-  for (const global of module.globals || []) {
     globalContext.push(global);
   }
   for (const element of module.elements || []) {

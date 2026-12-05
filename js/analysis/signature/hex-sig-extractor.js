@@ -198,7 +198,8 @@ export function scoreHexSigPair(queryFp, entryFp) {
   let sL1 = 0;
   const qSim = BigInt(q.l1Simhash64 ?? 0n) & MASK64;
   const eSim = BigInt(e.l1Simhash64 ?? 0n) & MASK64;
-  const simBits = (qSim !== 0n && eSim !== 0n) ? (64 - popcount64((qSim ^ eSim) & MASK64)) : 0;
+  const hasMinhash = Boolean(q.l1Minhash && e.l1Minhash && q.l1Minhash.length >= 4 && e.l1Minhash.length >= 4);
+  const simBits = ((qSim !== 0n && eSim !== 0n) || hasMinhash) ? (64 - popcount64((qSim ^ eSim) & MASK64)) : 0;
   if (simBits >= 44) {
     const simPart = Math.floor((Math.max(0, simBits - 40) * 220) / 24);
     let mhHits = 0;
@@ -209,16 +210,13 @@ export function scoreHexSigPair(queryFp, entryFp) {
         if ((qMh[k] >>> 0) === (eMh[k] >>> 0) && (qMh[k] >>> 0) !== 0xffffffff) mhHits++;
       }
     }
-    let profPart = 0;
-    if (q.l1OpProfile32 != null && e.l1OpProfile32 != null) {
-      const qProf = q.l1OpProfile32 >>> 0;
-      const eProf = e.l1OpProfile32 >>> 0;
-      let profDist = 0;
-      for (let shift = 0; shift < 32; shift += 8) {
-        profDist += Math.abs(((qProf >>> shift) & 0xff) - ((eProf >>> shift) & 0xff));
-      }
-      profPart = Math.floor((Math.max(0, 128 - profDist) * 30) / 128);
+    const qProf = q.l1OpProfile32 >>> 0;
+    const eProf = e.l1OpProfile32 >>> 0;
+    let profDist = 0;
+    for (let shift = 0; shift < 32; shift += 8) {
+      profDist += Math.abs(((qProf >>> shift) & 0xff) - ((eProf >>> shift) & 0xff));
     }
+    const profPart = Math.floor((Math.max(0, 128 - profDist) * 30) / 128);
     sL1 = Math.min(350, simPart + 25 * mhHits + profPart);
   }
 

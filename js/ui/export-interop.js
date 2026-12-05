@@ -474,7 +474,7 @@ export function validateInteropJson(input, options = {}) {
   } else if (data && typeof data === 'object') {
     let serialized;
     try {
-      serialized = JSON.stringify(data, (_k, v) => (typeof v === 'bigint' ? `0x${v.toString(16)}` : v));
+      serialized = JSON.stringify(data);
     } catch (err) {
       return { valid: false, errors: [`Unserializable payload: ${err.message}`], data: null };
     }

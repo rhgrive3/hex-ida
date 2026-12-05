@@ -764,8 +764,6 @@ export function analyzeGraph(successors, entry = 0, terminating = null, options 
       walkSteps += 1;
       if (walkSteps > limits.maxLoopWalkSteps) { walkExhausted = true; break; }
       for (const p of predecessors[x]) {
-        walkSteps += 1;
-        if (walkSteps > limits.maxLoopWalkSteps) { walkExhausted = true; break; }
         if (!reachable.has(p) || members.has(p)) continue;
         // Side-entry nodes make the region irreducible; do not absorb them.
         if (!dominators[p].has(header)) continue;
@@ -773,6 +771,7 @@ export function analyzeGraph(successors, entry = 0, terminating = null, options 
         members.add(p);
         if (p !== header) stack.push(p);
       }
+      if (walkExhausted) break;
     }
     if (walkExhausted) { loopStopReason = 'loop-walk-budget'; break; }
     const before = loop.nodes.size;

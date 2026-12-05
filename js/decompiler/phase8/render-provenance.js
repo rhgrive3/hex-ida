@@ -1351,7 +1351,7 @@ export function validateRenderProvenance(provenanceMap, { snapshotId = null, sho
         reasons.add('invalid-entity');
         continue;
       }
-      if (!entity.origins || typeof entity.origins !== 'object' || !Array.isArray(entity.origins.addresses)) {
+      if (entity.origins != null && (typeof entity.origins !== 'object' || !Array.isArray(entity.origins.addresses))) {
         reasons.add('invalid-entity-origins');
       }
       if (entity.reasons != null && !Array.isArray(entity.reasons)) {

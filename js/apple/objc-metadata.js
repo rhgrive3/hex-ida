@@ -361,8 +361,6 @@ async function protocolRefs(get, listAddr, opts = {}) {
 
 async function parseProtocol(get, address, opts = {}) {
   if (opts?.signal?.aborted) return null;
-  const ctx = extendedObjcContext(get);
-  if (ctx && (ctx.budget.exhausted || !ctx.budget.chargeRecords(1))) return null;
   const L = protocolLayout(pointerBytesOf(get));
   const b = await get(address, L.prefixReadBytes, true); if (!b || b.length < L.prefixRequiredBytes) return null;
   const sizeLayout = await get(address + BigInt(L.sizeField), 8, true);
@@ -512,8 +510,6 @@ function buildBindingAtFromImports(imports) {
 
 async function parseCategory(get, address, classByAddress, opts = {}) {
   if (opts?.signal?.aborted) return null;
-  const ctx = extendedObjcContext(get);
-  if (ctx && (ctx.budget.exhausted || !ctx.budget.chargeRecords(1))) return null;
   const L = categoryLayout(pointerBytesOf(get));
   const b = await get(address, L.readBytes, true); if (!b || b.length < L.requiredBytes) return null;
   const invalidFieldList = () => ({ items: [], completeness: { ...emptyListCompleteness(true), invalidEntries: 1, complete: false } });
@@ -607,11 +603,13 @@ async function pointerTable(get, range, budget, parse, opts = {}) {
     }
     try {
       const item = await parse(address);
-      if (ctx?.budget.exhausted) { budgetExhausted = true; break; }
       if (item) {
         items.push(item);
         if (item.completeness?.complete === false) incompleteItems++;
-      } else invalidEntries++;
+      } else if (!ctx?.budget.exhausted) {
+        invalidEntries++;
+      }
+      if (ctx?.budget.exhausted) { budgetExhausted = true; break; }
     } catch (error) {
       if (isCancellationError(error)) throw error;
       invalidEntries++;

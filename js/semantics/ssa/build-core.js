@@ -81,7 +81,7 @@ function transformOrigin(origin, { ruleId, proofKind, consumedEntityIds = [], pr
     preconditions,
   }));
 }
-function valueIdentity(functionId, kind, variableKey, blockId, sourceEntityId, role = null) {
+function valueIdentity(functionId, kind, variableKey, blockId, sourceEntityId) {
   return createValueId({
     functionId,
     canonicalDefinitionIdentity: {
@@ -91,7 +91,6 @@ function valueIdentity(functionId, kind, variableKey, blockId, sourceEntityId, r
       variableKey,
       blockId,
       sourceEntityId,
-      ...(role == null ? {} : { role }),
     },
   });
 }
@@ -660,14 +659,7 @@ function computePhiBlocks(model, dominance, reachable, options, tick) {
 function seedDefinition(ir, cfg, variant, semanticValue) {
   const kind = semanticValue?.kind ?? 'undef';
   const sourceEntityId = semanticValue?.id ?? cfg.entryBlockId;
-  const valueId = valueIdentity(
-    ir.functionId,
-    kind,
-    variant.key,
-    cfg.entryBlockId,
-    sourceEntityId,
-    semanticValue ? 'entry-seed' : 'implicit-undef',
-  );
+  const valueId = valueIdentity(ir.functionId, kind, variant.key, cfg.entryBlockId, sourceEntityId);
   const baseOrigin = semanticValue?.origin ?? safeOrigin(ir.origin, createOriginSet({ parentEntityIds: [cfg.entryBlockId] }));
   const origin = transformOrigin(baseOrigin, {
     ruleId: semanticValue ? 'entry-seed' : 'implicit-undef',
@@ -810,7 +802,7 @@ function semanticValueUse(ir, node, semanticValue, reachingValueId, roles) {
 
 function writeDefinition(ir, event, values) {
   const sourceEntityId = event.node.id;
-  const valueId = valueIdentity(ir.functionId, event.definitionKind, event.variant.key, event.blockId, sourceEntityId, 'write');
+  const valueId = valueIdentity(ir.functionId, event.definitionKind, event.variant.key, event.blockId, sourceEntityId);
   const sourceValue = event.sourceSemanticValueId == null ? null : values.get(event.sourceSemanticValueId);
   const baseOrigin = safeOrigin(event.node.origin, sourceValue?.origin);
   const origin = transformOrigin(baseOrigin, {

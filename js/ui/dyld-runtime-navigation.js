@@ -52,7 +52,7 @@ function workerLookup(file, slide, runtimeAddress, { signal, timeoutMs = 30000 }
     worker.onmessage = (event) => {
       if (settled) return;
       const message = event.data || {};
-      if (message.id !== requestId) return;
+      if (message.id !== undefined && message.id !== requestId) return;
       cleanup();
       if (message.ok) resolve(message);
       else reject(new Error(message.error || 'dyld runtime lookup failed'));

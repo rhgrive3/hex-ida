@@ -101,11 +101,7 @@ self.onmessage = async (e) => {
   const reqEpoch = hasEpoch ? msg.epoch : currentEpoch;
   const isOpen = msg.t === 'open';
   if (isOpen) {
-    if (msg.epoch == null || typeof currentEpoch !== 'number') {
-      currentEpoch = msg.epoch;
-    } else if (typeof msg.epoch === 'number' && Number.isFinite(msg.epoch) && msg.epoch >= currentEpoch) {
-      currentEpoch = msg.epoch;
-    }
+    currentEpoch = msg.epoch;
     if (!hasEpoch) currentEpoch = reqEpoch;
   }
   const reqKey = msg.id != null ? requestKey(reqEpoch, msg.id) : null;

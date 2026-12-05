@@ -939,7 +939,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       cursor.limit = info.length;   // the unit-end advance itself is not unit-local
       continue;
     }
-    if (addressSize !== 4 && addressSize !== 8) {
+    if (addressSize !== 1 && addressSize !== 2 && addressSize !== 4 && addressSize !== 8) {
       diagnostics.push(`unsupported DWARF address size ${addressSize} at 0x${unitStart.toString(16)}`);
       complete = false;
       cursor.offset = unitEnd;
