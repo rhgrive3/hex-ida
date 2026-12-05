@@ -324,9 +324,12 @@ struct IrInst {
   // byte offset; src1 identifies the transaction that produced both lanes.
   uint64_t imm;
   uint64_t pc;
-  uint32_t phi_off;         // offset into phi_args[] (or call/switch extra args)
+  uint32_t phi_off;         // offset into phi_args[] (or switch extra args)
   uint16_t phi_cnt;
   uint16_t use_count;
+  uint32_t call_arg_off;    // offset into SsaFunction::call_args[]
+  uint16_t call_arg_cnt;    // variable-length call argument count
+  uint16_t call_arg_pad;
   uint8_t inlined;
   uint8_t is_signed_hint;
   uint8_t reg_class;        // RegClass

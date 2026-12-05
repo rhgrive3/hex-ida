@@ -59,12 +59,17 @@ struct SsaCallAbiTable {
 // Returns kNoVal when the SSA IR does not (yet) model that definition.
 uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::abi::RegRef reg);
 
-// Sites are emitted for every live OP_CALL / OP_ICALL, in instruction-id order.
+// Sites are emitted for every live OP_CALL / OP_ICALL / OP_TAILCALL, in instruction-id order.
 // `lookup` may be null (every site is then has_proto = false / partial).
 // Returns HEX_ERR_OOM if `out_arena` is exhausted, HEX_ERR_INVALID_ARG on null `out`.
 HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
                                      SsaCallAbiTable* out);
+
+// Populates `fn.call_args` and each call instruction's `call_arg_off` / `call_arg_cnt`
+// with all materialized argument pieces (sret x8, GP/FP/multi-reg pieces, and
+// resolved stack arguments). No fixed cap.
+HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaCallAbiTable& table);
 
 // Adapter for ir_types' TypePropConfig::call_sites. `callee_names` is indexed by site
 // index (table.sites[i]) and may be null (then every callee_name is null). Sites

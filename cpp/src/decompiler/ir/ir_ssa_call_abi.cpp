@@ -22,6 +22,91 @@ uint32_t snapshot_value(const SsaCallRegSnapshot* snap, hex::abi::RegRef reg) {
   return kNoVal;
 }
 
+bool eval_const_u64(const SsaFunction& fn, uint32_t id, uint64_t* out) {
+  for (uint32_t step = 0u; step < 8u && id != kNoVal && id < fn.num_insts; ++step) {
+    const IrInst& ins = fn.insts[id];
+    if (ins.dead != 0u) return false;
+    if (ins.op == OP_CONST) {
+      *out = ins.imm;
+      return true;
+    }
+    if (ins.op == OP_COPY) {
+      id = ins.src0;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+bool decompose_sp_base_offset(const SsaFunction& fn, uint32_t id, uint32_t* out_base, int64_t* out_off) {
+  int64_t acc = 0;
+  for (uint32_t step = 0u; step < 16u && id != kNoVal && id < fn.num_insts; ++step) {
+    const IrInst& ins = fn.insts[id];
+    if (ins.dead != 0u) return false;
+    if (ins.op == OP_COPY) {
+      id = ins.src0;
+      continue;
+    }
+    if (ins.op == OP_ADD || ins.op == OP_SUB) {
+      uint64_t imm = 0ULL;
+      if (eval_const_u64(fn, ins.src1, &imm)) {
+        const int64_t delta = static_cast<int64_t>(imm);
+        acc += (ins.op == OP_ADD) ? delta : -delta;
+        id = ins.src0;
+        continue;
+      }
+      if (ins.op == OP_ADD && eval_const_u64(fn, ins.src0, &imm)) {
+        acc += static_cast<int64_t>(imm);
+        id = ins.src1;
+        continue;
+      }
+    }
+    *out_base = id;
+    *out_off = acc;
+    return true;
+  }
+  return false;
+}
+
+bool resolve_sp_relative_offset(const SsaFunction& fn, uint32_t addr_id, uint32_t snap_sp, int64_t* out_off) {
+  uint32_t addr_base = kNoVal;
+  int64_t addr_off = 0;
+  if (!decompose_sp_base_offset(fn, addr_id, &addr_base, &addr_off)) return false;
+  if (addr_base == snap_sp) {
+    *out_off = addr_off;
+    return true;
+  }
+  uint32_t sp_base = kNoVal;
+  int64_t sp_off = 0;
+  if (!decompose_sp_base_offset(fn, snap_sp, &sp_base, &sp_off)) return false;
+  if (addr_base != sp_base) return false;
+  *out_off = addr_off - sp_off;
+  return true;
+}
+
+uint32_t resolve_stack_arg_value(const SsaFunction& fn, uint32_t call_id, uint32_t snap_sp,
+                                 uint32_t stack_offset) {
+  if (call_id >= fn.num_insts || snap_sp == kNoVal) return kNoVal;
+  uint32_t tok = fn.insts[call_id].mem_token;
+  for (uint32_t step = 0u; step < 128u && tok != kNoVal && tok < fn.num_insts; ++step) {
+    const IrInst& ins = fn.insts[tok];
+    if (ins.dead != 0u) break;
+    if (ins.op == OP_PHI || ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) {
+      break;
+    }
+    if (ins.op == OP_MEM_STORE) {
+      int64_t off = 0;
+      if (resolve_sp_relative_offset(fn, ins.src0, snap_sp, &off) &&
+          off == static_cast<int64_t>(stack_offset)) {
+        return ins.src1;
+      }
+    }
+    tok = ins.mem_token;
+  }
+  return kNoVal;
+}
+
 void clear_site(SsaCallSite& s) {
   __builtin_memset(&s, 0, sizeof(s));
   s.call_inst_id = kNoVal;
@@ -68,7 +153,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   uint32_t n = 0u;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
-    if (!ins.dead && (ins.op == OP_CALL || ins.op == OP_ICALL)) ++n;
+    if (!ins.dead && (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL)) ++n;
   }
   if (n == 0u) return HEX_OK;
 
@@ -78,11 +163,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   uint32_t k = 0u;
   for (uint32_t i = 0u; i < fn.num_insts && k < n; ++i) {
     const IrInst& ins = fn.insts[i];
-    if (ins.dead || (ins.op != OP_CALL && ins.op != OP_ICALL)) continue;
+    if (ins.dead || (ins.op != OP_CALL && ins.op != OP_ICALL && ins.op != OP_TAILCALL)) continue;
     SsaCallSite& s = sites[k++];
     clear_site(s);
     s.call_inst_id = i;
-    s.target = (ins.op == OP_CALL) ? ins.imm : 0ULL;
+    s.target = (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) ? ins.imm : 0ULL;
 
     hex::abi::CallPrototype proto{};
     const bool have = lookup && lookup->resolve &&
@@ -109,8 +194,15 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       using Kind = hex::decomp::ir::CallArgBindingKind;
       const bool reg_kind = (b.kind == Kind::REG || b.kind == Kind::REG_PAIR || b.kind == Kind::REG_MULTI ||
                              b.kind == Kind::INDIRECT_REG || b.kind == Kind::SWIFT_DEDICATED);
+      if (b.kind == Kind::STACK || b.kind == Kind::INDIRECT_STACK) {
+        const uint32_t sv = snap ? resolve_stack_arg_value(fn, i, snap->sp, b.stack_offset) : kNoVal;
+        s.arg_piece_value_ids[a][0] = sv;
+        s.arg_value_ids[a] = sv;
+        s.abi.args[a].ir_value_id = sv;
+        if (sv == kNoVal) partial = true;
+        continue;
+      }
       if (!reg_kind || b.reg_count == 0u) {
-        // Stack / indirect-stack / unknown: not resolved here.
         partial = true;
         continue;
       }
@@ -131,9 +223,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (s.sret_value_id == kNoVal) partial = true;
     }
 
-    // Return pieces.
+    // Return pieces (OP_TAILCALL has no post-call return value in the caller).
     s.ret_value_count = 0u;
-    if (s.abi.ret.kind != hex::decomp::ir::CallReturnKind::VOID &&
+    if (ins.op != OP_TAILCALL &&
+        s.abi.ret.kind != hex::decomp::ir::CallReturnKind::VOID &&
         s.abi.ret.kind != hex::decomp::ir::CallReturnKind::SRET_X8) {
       if (s.abi.ret.kind == hex::decomp::ir::CallReturnKind::UNKNOWN) partial = true;
       for (uint32_t p = 0u; p < s.abi.ret.reg_count && p < hex::abi::kMaxClassifierPieces; ++p) {
@@ -152,6 +245,52 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
 
   out->sites = sites;
   out->count = k;
+  return HEX_OK;
+}
+
+HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaCallAbiTable& table) {
+  if (!table.sites || table.count == 0u) return HEX_OK;
+  for (uint32_t i = 0u; i < table.count; ++i) {
+    const SsaCallSite& s = table.sites[i];
+    if (!s.has_proto || s.call_inst_id >= fn.num_insts) continue;
+    uint32_t max_needed = s.abi.uses_x8_sret ? 1u : 0u;
+    for (uint32_t a = 0u; a < s.arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
+      const uint32_t rc = s.abi.args[a].reg_count;
+      max_needed += (rc > 0u) ? rc : 1u;
+    }
+    if (max_needed == 0u) continue;
+    constexpr uint32_t kInlineBufCap =
+        1u + hex::abi::kMaxClassifierArgs * hex::abi::kMaxClassifierPieces;
+    uint32_t inline_buf[kInlineBufCap];
+    uint32_t* buf = (max_needed <= kInlineBufCap)
+                        ? inline_buf
+                        : arena.alloc<uint32_t>(max_needed);
+    if (!buf) return HEX_ERR_OOM;
+    uint32_t cnt = 0u;
+    if (s.abi.uses_x8_sret && s.sret_value_id != kNoVal) {
+      buf[cnt++] = s.sret_value_id;
+    }
+    for (uint32_t a = 0u; a < s.arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
+      const auto& b = s.abi.args[a];
+      using Kind = hex::decomp::ir::CallArgBindingKind;
+      if (b.kind == Kind::STACK || b.kind == Kind::INDIRECT_STACK) {
+        if (s.arg_value_ids[a] != kNoVal) buf[cnt++] = s.arg_value_ids[a];
+      } else {
+        const uint32_t rc = (b.reg_count <= hex::abi::kMaxClassifierPieces)
+                                ? b.reg_count
+                                : hex::abi::kMaxClassifierPieces;
+        for (uint32_t p = 0u; p < rc; ++p) {
+          if (s.arg_piece_value_ids[a][p] != kNoVal) {
+            buf[cnt++] = s.arg_piece_value_ids[a][p];
+          }
+        }
+      }
+    }
+    if (cnt > 0u) {
+      const HexStatus st = set_ssa_call_args(arena, fn, s.call_inst_id, buf, cnt);
+      if (st != HEX_OK) return st;
+    }
+  }
   return HEX_OK;
 }
 

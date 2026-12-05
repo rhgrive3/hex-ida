@@ -153,8 +153,9 @@ HexStatus emit_call_abi_to_ir(
   }
 
   uint32_t next_var = next_var_id_start;
-  uint32_t call_args[3] = {HEX_IR_NONE, HEX_IR_NONE, HEX_IR_NONE};
-  uint32_t call_arg_slot = 0u;
+  constexpr uint32_t kMaxMatCallArgs = 1u + hex::abi::kMaxClassifierArgs * hex::abi::kMaxClassifierPieces;
+  uint32_t emitted_args[kMaxMatCallArgs];
+  uint32_t emitted_arg_count = 0u;
 
   // 1. If indirect sret via x8, materialize x8 state read before OP_CALL.
   if (mat.uses_x8_sret) {
@@ -166,7 +167,7 @@ HexStatus emit_call_abi_to_ir(
         8ULL, &inst_id);
     if (st != HEX_OK) return st;
     mat.ret.ir_value_ids[0] = sret_var;
-    if (call_arg_slot < 3u) call_args[call_arg_slot++] = sret_var;
+    if (emitted_arg_count < kMaxMatCallArgs) emitted_args[emitted_arg_count++] = sret_var;
   }
 
   // 2. Materialize argument reads (register STATE_READ or stack LOAD [sp + offset]).
@@ -194,7 +195,7 @@ HexStatus emit_call_abi_to_ir(
           static_cast<uint64_t>(b.stack_offset), &load_inst);
       if (st != HEX_OK) return st;
       b.ir_value_id = val_var;
-      if (call_arg_slot < 3u) call_args[call_arg_slot++] = val_var;
+      if (emitted_arg_count < kMaxMatCallArgs) emitted_args[emitted_arg_count++] = val_var;
     } else if (b.reg_count > 0u) {
       for (uint8_t r = 0u; r < b.reg_count && r < hex::abi::kMaxClassifierPieces; ++r) {
         const uint32_t reg_id = encode_ir_reg_id(b.regs[r]);
@@ -210,8 +211,8 @@ HexStatus emit_call_abi_to_ir(
         if (st != HEX_OK) return st;
         if (r == 0u) {
           b.ir_value_id = val_var;
-          if (call_arg_slot < 3u) call_args[call_arg_slot++] = val_var;
         }
+        if (emitted_arg_count < kMaxMatCallArgs) emitted_args[emitted_arg_count++] = val_var;
       }
     }
   }
@@ -228,12 +229,35 @@ HexStatus emit_call_abi_to_ir(
           : 0u;
   uint32_t call_id = HEX_IR_NONE;
   {
+    const uint32_t a0 = (emitted_arg_count > 0u) ? emitted_args[0] : HEX_IR_NONE;
+    const uint32_t a1 = (emitted_arg_count > 1u) ? emitted_args[1] : HEX_IR_NONE;
+    const uint32_t a2 = (emitted_arg_count > 2u) ? emitted_args[2] : HEX_IR_NONE;
     const HexStatus st = store.add_inst(
         ir_handle, block_id, HEX_IR_OP_CALL, call_flags,
-        primary_ret_var, call_args[0], call_args[1], call_args[2],
+        primary_ret_var, a0, a1, a2,
         mat.call_target, &call_id);
     if (st != HEX_OK) return st;
     mat.call_inst_id = call_id;
+  }
+
+  // 3b. Chain any 4th+ arguments/pieces via aux_offset -> HEX_IR_OP_NOP continuation nodes.
+  if (emitted_arg_count > 3u) {
+    uint32_t prev_inst_id = call_id;
+    for (uint32_t off = 3u; off < emitted_arg_count; off += 3u) {
+      const uint32_t ca0 = emitted_args[off];
+      const uint32_t ca1 = (off + 1u < emitted_arg_count) ? emitted_args[off + 1u] : HEX_IR_NONE;
+      const uint32_t ca2 = (off + 2u < emitted_arg_count) ? emitted_args[off + 2u] : HEX_IR_NONE;
+      uint32_t cont_id = HEX_IR_NONE;
+      const HexStatus st = store.add_inst(
+          ir_handle, block_id, HEX_IR_OP_NOP, 0u,
+          HEX_IR_NONE, ca0, ca1, ca2,
+          static_cast<uint64_t>(call_id), &cont_id);
+      if (st != HEX_OK) return st;
+      hex::ir::IrFunction* fn_mut = store.lookup_mut(ir_handle);
+      if (!fn_mut || prev_inst_id >= fn_mut->insts.size()) return HEX_ERR_INVALID_ARG;
+      fn_mut->insts[prev_inst_id].aux_offset = cont_id;
+      prev_inst_id = cont_id;
+    }
   }
 
   // 4. Emit return-value register writes (GPR1/GPR2/FP/HFA v0..v3/Swift multi x0..x3).

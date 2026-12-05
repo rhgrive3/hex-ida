@@ -25,6 +25,12 @@ enum DecKind : uint8_t {
   DEC_SUB_EXT,      // extended reg
   DEC_MADD,         // rd = ra + rn * rm
   DEC_MSUB,         // rd = ra - rn * rm
+  DEC_SMADDL,       // rd = ra + sext(rn) * sext(rm)
+  DEC_SMSUBL,       // rd = ra - sext(rn) * sext(rm)
+  DEC_UMADDL,       // rd = ra + zext(rn) * zext(rm)
+  DEC_UMSUBL,       // rd = ra - zext(rn) * zext(rm)
+  DEC_SMULH,        // rd = high64(sext128(rn) * sext128(rm))
+  DEC_UMULH,        // rd = high64(zext128(rn) * zext128(rm))
   DEC_UDIV,
   DEC_SDIV,
   DEC_LOGIC_IMM,    // subop: 0=AND, 1=ORR, 2=EOR, 3=ANDS
@@ -39,6 +45,8 @@ enum DecKind : uint8_t {
   DEC_MOVN,
   DEC_MOVK,
   DEC_COND_SEL,     // subop: 0=CSEL, 1=CSINC, 2=CSINV, 3=CSNEG
+  DEC_CCMP_REG,     // subop: cond, aux: nzcv, DEC_FLAG_INVERT_RM = CCMN
+  DEC_CCMP_IMM,     // subop: cond, aux: nzcv, imm_u: imm5, DEC_FLAG_INVERT_RM = CCMN
 
   // Branches, calls & returns
   DEC_B,            // internal unconditional branch
@@ -85,6 +93,7 @@ enum DecKind : uint8_t {
   DEC_SIMD_BINOP,   // ADD / SUB / AND / ORR / EOR / FADD / FMUL
   DEC_SIMD_DUP,     // DUP (general / element)
   DEC_SIMD_MOVI,    // MOVI
+  DEC_NEON_OPAQUE,  // UMOV / SMOV / INS / EXT / USHLL / SLI / CMHI / BIT / BIF / LD1 / LD2
 
   // System, PAC & Traps
   DEC_MRS,

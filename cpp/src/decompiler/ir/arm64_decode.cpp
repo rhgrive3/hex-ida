@@ -577,16 +577,47 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
-  // MADD / MSUB (includes MUL / MNEG)
-  if ((w & 0x7FE00000u) == 0x1B000000u) {
+  // Data-processing (3 source): MADD/MSUB, SMADDL/SMSUBL, UMADDL/UMSUBL, SMULH/UMULH
+  if ((w & 0x7F000000u) == 0x1B000000u) {
     const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t op31 = (w >> 21u) & 7u;
     const uint32_t o0 = (w >> 15u) & 1u;
-    d->kind = o0 ? DEC_MSUB : DEC_MADD;
+    DecKind kind = DEC_INVALID;
+    if (op31 == 0u) {
+      kind = o0 ? DEC_MSUB : DEC_MADD;
+    } else if (sf && op31 == 1u) {
+      kind = o0 ? DEC_SMSUBL : DEC_SMADDL;
+    } else if (sf && op31 == 2u && o0 == 0u) {
+      kind = DEC_SMULH;
+    } else if (sf && op31 == 5u) {
+      kind = o0 ? DEC_UMSUBL : DEC_UMADDL;
+    } else if (sf && op31 == 6u && o0 == 0u) {
+      kind = DEC_UMULH;
+    } else {
+      return false;
+    }
+    d->kind = kind;
     d->width = sf ? 64u : 32u;
     d->rd = static_cast<uint8_t>(w & 31u);
     d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
     d->ra = static_cast<uint8_t>((w >> 10u) & 31u);
     d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    return true;
+  }
+
+  // Conditional compare: CCMP / CCMN (register & immediate)
+  if ((w & 0x1FE00410u) == 0x1A400000u && ((w >> 29u) & 1u) == 1u) {
+    const uint32_t sf = (w >> 31u) & 1u;
+    const uint32_t op = (w >> 30u) & 1u;  // 0=CCMN, 1=CCMP
+    const uint32_t is_imm = (w >> 11u) & 1u;
+    d->kind = is_imm ? DEC_CCMP_IMM : DEC_CCMP_REG;
+    d->width = sf ? 64u : 32u;
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>((w >> 12u) & 15u);  // cond
+    d->aux = static_cast<uint8_t>(w & 15u);             // nzcv
+    d->imm_u = is_imm ? static_cast<uint64_t>((w >> 16u) & 31u) : 0ULL;
+    d->flags = static_cast<uint8_t>(DEC_FLAG_SETS_FLAGS | (op == 0u ? DEC_FLAG_INVERT_RM : 0u));
     return true;
   }
 
@@ -1233,8 +1264,10 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
-  // SIMD Bitwise AND / ORR / EOR (vector, 8B / 16B)
-  if ((w & 0x9F20FC00u) == 0x0E201C00u) {
+  // SIMD Bitwise AND / ORR / EOR (vector, 8B / 16B); BSL/BIT/BIF/BIC/ORN fall through to DEC_NEON_OPAQUE.
+  if ((w & 0x9F20FC00u) == 0x0E201C00u &&
+      ((((w >> 29u) & 1u) == 0u && (((w >> 22u) & 3u) == 0u || ((w >> 22u) & 3u) == 2u)) ||
+       (((w >> 29u) & 1u) == 1u && ((w >> 22u) & 3u) == 0u))) {
     const uint32_t Q = (w >> 30u) & 1u;
     const uint32_t U = (w >> 29u) & 1u;
     const uint32_t size = (w >> 22u) & 3u;
@@ -1243,10 +1276,8 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
       sop = SIMD_AND;
     } else if (U == 0u && size == 2u) {
       sop = SIMD_ORR;
-    } else if (U == 1u && size == 0u) {
-      sop = SIMD_EOR;
     } else {
-      return false;
+      sop = SIMD_EOR;
     }
     d->kind = DEC_SIMD_BINOP;
     d->subop = sop;
@@ -1359,6 +1390,25 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     d->imm_u = val;
     d->vec_subview = Q ? VEC_SUB_Q : VEC_SUB_D;
     d->vec_arrangement = arr;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // Additional real-binary AdvSIMD / NEON instructions (UMOV/SMOV/INS, EXT, USHLL/SLI,
+  // CMHI/BIT/BIF/BSL, LD1/LD2/ST1/ST2) preserved as DEC_NEON_OPAQUE.
+  if ((w & 0x9FE08400u) == 0x0E000400u ||  // AdvSIMD copy (UMOV/SMOV/INS)
+      (w & 0xBFE08400u) == 0x2E000000u ||  // AdvSIMD extract (EXT)
+      (w & 0x9F800400u) == 0x0F000400u ||  // AdvSIMD shift by immediate (USHLL/SLI/SRI/...)
+      (w & 0x9F200400u) == 0x0E200400u ||  // AdvSIMD three same (CMHI/BIT/BIF/BSL/...)
+      (w & 0xBF000000u) == 0x0C000000u ||  // AdvSIMD load/store multiple structures
+      (w & 0xBF000000u) == 0x0D000000u) {  // AdvSIMD load/store single structure
+    const uint32_t Q = (w >> 30u) & 1u;
+    d->kind = DEC_NEON_OPAQUE;
+    d->width = Q ? 128u : 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->imm_u = static_cast<uint64_t>(w);
     d->flags |= DEC_FLAG_FP_SIMD;
     return true;
   }
