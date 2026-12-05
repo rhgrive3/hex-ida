@@ -117,6 +117,10 @@ export function decompile(model, opts) {
   for (const n of cfg.nodes) if (n.cond) condText(n.cond, ctx);
   for (const insn of insns) {
     if (!/^(csel|csinc|csinv|csneg|cset|csetm|cinc|cinv|cneg)$/.test(insn.mnemonic || '')) continue;
+    // Value-graph selects already carry the pre-write comparison operands.
+    const dst = regOf(insn.ops?.[0]);
+    const value = dst && ctx.values?.defAt(insn.row, dst);
+    if (value && value.k !== 'reg' && insn.writes.length === 1) continue;
     const cc = insn.ops?.at(-1);
     if (cc?.k === 'cond' && /^(lt|le|gt|ge)$/.test(cc.text)) {
       condText({ kind:'flag', cc:cc.text, cmp:findCompare(insn, ctx) }, ctx);
@@ -570,14 +574,6 @@ function decideMaterial(model, vg) {
 
   for (const insn of insns) {
     for (const r of insn.reads) bump(vg.at(insn.row, r), insn.row);
-    // A pre-write operand may be read both by the arithmetic result and
-    // by the saved comparison. Materialize it once, especially loads.
-    if ((insn.mnemonic || '').toLowerCase() === 'subs') {
-      const d = regOf(insn.ops?.[0]);
-      if (d && d !== 'zr' && (d === regOf(insn.ops?.[1]) || d === regOf(insn.ops?.[2]))) {
-        for (const r of insn.reads) bump(vg.at(insn.row, r), insn.row);
-      }
-    }
     if (insn.isTailCall || insn.tailCall) {
       for (let a = 0; a <= 7; a++) {
         bump(vg.at(insn.row, 'x' + a), insn.row);
@@ -707,6 +703,29 @@ function decideMaterial(model, vg) {
   const opaqueInputs = new Set();
   const rawFallbackRegs = new Set();
   const rawReadNodes = new Set();
+  // A SUBS operand may feed both a result and a condition. Preserve original
+  // GP loads (including wrapped W values) instead of repeating their read.
+  const snapshotLoads = new Set();
+  const instructionsByRow = new Map(insns.map(i => [i.row, i]));
+  const visitedSnapshotInputs = new Set();
+  for (const i of insns) {
+    if ((i.mnemonic || '').toLowerCase() !== 'subs') continue;
+    const dst = regOf(i.ops?.[0]);
+    if (!dst || dst === 'zr' || (dst !== regOf(i.ops?.[1]) && dst !== regOf(i.ops?.[2]))) continue;
+    const pending = (i.reads || []).map(r => vg.at(i.row, r));
+    while (pending.length) {
+      const v = pending.pop();
+      if (!v || visitedSnapshotInputs.has(v)) continue;
+      visitedSnapshotInputs.add(v);
+      const def = vg.nodeDef.get(v);
+      const load = def && instructionsByRow.get(def.row);
+      if (load?.memory?.kind === 'load' && /^x\d+$/.test(def.reg || '')) {
+        snapshotLoads.add(v);
+        opaqueInputs.add(v);
+      }
+      pending.push(...childNodes(v));
+    }
+  }
   for (const insn of insns) {
     if (insn.memory && (insn.memory.mode === 'post' || insn.memory.mode === 'pre') &&
         insn.memory.base && insn.memory.base !== 'sp' && !insn.memory.stack) {
@@ -1048,6 +1067,7 @@ function decideMaterial(model, vg) {
       /* 同じ値を 2 か所に置いているときは、行を出す側の名前だけを使う。 */
       const can = canonical.get(v);
       if (can && (can.row !== insn.row || can.reg !== reg)) continue;
+      if (snapshotLoads.has(v)) { names.set(v, '__hex_subs_load' + insn.row + '_' + reg); continue; }
       /*
        * 見失うレジスタは、そのブロックの **最後の** 代入だけが素の名前を名乗る。
        * 合流の先で `x0` と書かれたときに指しているのは、どの道を通っても
@@ -1106,7 +1126,7 @@ function decideMaterial(model, vg) {
       }
     }
   }
-  return { material, uses, crossed, blockOf, names, lost, canonical, liveOutNonCanonical, liveOut, lastInBlock, lastInBlockRow, killedByCall };
+  return { material, snapshotLoads, uses, crossed, blockOf, names, lost, canonical, liveOutNonCanonical, liveOut, lastInBlock, lastInBlockRow, killedByCall };
 }
 
 /** 変数として残したところで止めた、見た目の大きさ。 */
@@ -3664,7 +3684,12 @@ function memoryStatement(insn, ctx, mk, base) {
     const fpW = scalarFpRegWidth(insn.ops[0], ctx);
     if (viaExpr && fpW === 'float') viaExpr = viaExpr.replace(/^\*\(\s*uint32\s*\*\)/, '*(float *)');
     else if (viaExpr && fpW === 'double') viaExpr = viaExpr.replace(/^\*\(\s*uint64\s*\*\)/, '*(double *)');
-    return wrapWb(mk(d0 + ' = ' + (viaExpr || place) + ';', { dst: insn.writes[0], pure: !hasWb }));
+    let loaded = viaExpr || place;
+    if (!viaExpr && /^(?:ldrs[bhw]|ldurs[bhw])$/.test(base) && dstOp0?.cls === 'gp') {
+      const width = dstOp0.bits === 32 ? 32 : 64;
+      loaded = `(uint${width}_t)(int${width}_t)(int${elemSize * 8}_t)(${loaded})`;
+    }
+    return wrapWb(mk(d0 + ' = ' + loaded + ';', { dst: insn.writes[0], pure: !hasWb && !ctx.material?.snapshotLoads?.has(node) }));
   }
   /*
    * 書き込む値は、レジスタ名ではなく **その中身** で書く。
@@ -4583,6 +4608,10 @@ function declarations(ctx, types, o, body) {
   for (const snapshot of ctx.signedSubsSnapshots?.values() || []) {
     if (!hasWholeWord(text, snapshot.left) && !hasWholeWord(text, snapshot.right)) continue;
     out.push(line('decl', 1, 'uint' + snapshot.bits + '_t ' + snapshot.left + ', ' + snapshot.right + ';', null));
+  }
+  for (const v of ctx.material?.snapshotLoads || []) {
+    const name = ctx.material.names.get(v);
+    if (name && hasWholeWord(text, name)) out.push(line('decl', 1, 'uint64_t ' + name + ';', null));
   }
   const parseConstSize = (raw) => {
     const s = String(raw || '').trim();

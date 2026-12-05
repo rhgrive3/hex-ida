@@ -1879,15 +1879,17 @@ function emitUn(n, prec, o, depth) {
 }
 
 function emitMem(n, o, depth) {
+  const loaded = text => n.extension === 'sign' && (n.resultBits === 32 || n.resultBits === 64)
+    ? `(uint${n.resultBits}_t)(int${n.resultBits}_t)(int${n.size * 8}_t)(${text})` : text;
   if (o.memName) {
     const custom = o.memName(n);
-    if (custom) return custom;
+    if (custom) return loaded(custom);
   }
   const type = typeName(n.size, n.signed);
   if (n.addr != null) {
     const sym = o.symbolFor ? o.symbolFor(n.addr) : null;
-    if (sym) return sym;
-    return '*(' + type + ' *)0x' + n.addr.toString(16).toUpperCase();
+    if (sym) return loaded(sym);
+    return loaded('*(' + type + ' *)0x' + n.addr.toString(16).toUpperCase());
   }
   /*
    * 住所は式として組み立ててから文字にする。そうしないと
@@ -1896,7 +1898,7 @@ function emitMem(n, o, depth) {
   let addr = n.base || regNode(n.baseReg || 'unknown_base', n.row);
   if (n.index) addr = bin('add', addr, n.index, 64);
   if (n.disp != null && n.disp !== 0n) addr = bin('add', addr, constNode(n.disp), 64);
-  return '*(' + type + ' *)(' + emit(addr, 0, o, depth + 1) + ')';
+  return loaded('*(' + type + ' *)(' + emit(addr, 0, o, depth + 1) + ')');
 }
 
 function emitCall(n, o, depth) {
