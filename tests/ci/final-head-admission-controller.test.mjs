@@ -415,3 +415,40 @@ test('planner omits unchanged authoritative verdicts and manual dispatch always 
   assert.deepEqual(await planFinalHeadAdmissionTargets({ github: fake.github, context: ctx('workflow_dispatch'), core: quietCore, dispatchPrNumber: '42' }), [{ number: 42, sha: HEAD }]);
   assert.deepEqual(fake.published, []);
 });
+
+test('repeated evidence outages do not emit duplicate pending status events', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()], failChecks: true });
+  const args = { github: fake.github, context: ctx('status', { sha: HEAD, context: REQUIRED_STATUS_CONTEXTS[0] }), core: quietCore };
+  await assert.rejects(runFinalHeadAdmissionController(args), /Server Error/);
+  await assert.rejects(runFinalHeadAdmissionController(args), /Server Error/);
+  assert.deepEqual(fake.published.map(item => item.state), ['pending']);
+});
+test('evidence outage attempts pending publication if the status API also fails', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
+  const paginate = fake.github.paginate;
+  fake.github.paginate = (method, args) => {
+    if (method === fake.github.rest.repos.listCommitStatusesForRef) throw new Error('status API unavailable');
+    return paginate(method, args);
+  };
+  await assert.rejects(runFinalHeadAdmissionController({ github: fake.github,
+    context: ctx('status', { sha: HEAD, context: REQUIRED_STATUS_CONTEXTS[0] }), core: quietCore }), /status API unavailable/);
+  assert.deepEqual(fake.published.map(item => item.state), ['pending']);
+});
+test('review thread pagination reads later blockers and rejects stalled or malformed pages', async () => {
+  for (const mode of ['blocked', 'stalled', 'malformed']) {
+    const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
+    fake.github.graphql = async (query, { cursor }) => ({ repository: { pullRequest: { reviewThreads:
+      mode === 'malformed' ? { nodes: [{ isResolved: true }] } :
+      !cursor || mode === 'stalled' ? { nodes: [{ isResolved: true }], pageInfo: { hasNextPage: true, endCursor: 'page2' } } :
+      { nodes: [{ isResolved: false }], pageInfo: { hasNextPage: false } }
+    } } });
+    const args = { github: fake.github, context: ctx('status', { sha: HEAD, context: REQUIRED_STATUS_CONTEXTS[0] }), core: quietCore };
+    if (mode === 'blocked') {
+      await runFinalHeadAdmissionController(args);
+      assert.deepEqual(fake.published.map(item => item.state), ['failure']);
+    } else {
+      await assert.rejects(runFinalHeadAdmissionController(args), /review-threads/);
+      assert.deepEqual(fake.published.map(item => item.state), ['pending']);
+    }
+  }
+});

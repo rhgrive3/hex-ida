@@ -430,7 +430,8 @@ async function readCiEvidence(github, { owner, repo, headSha }) {
 async function countUnresolvedReviewThreads(github, { owner, repo, number }) {
   let unresolved = 0;
   let cursor = null;
-  for (;;) {
+  const seenCursors = new Set();
+  for (let pageNumber = 0; pageNumber < MAX_CHECK_RUN_PAGES; pageNumber += 1) {
     const page = await github.graphql(`
       query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         repository(owner: $owner, name: $repo) {
@@ -444,12 +445,20 @@ async function countUnresolvedReviewThreads(github, { owner, repo, number }) {
       }
     `, { owner, repo, number, cursor });
     const threads = page?.repository?.pullRequest?.reviewThreads;
-    if (!threads || !Array.isArray(threads.nodes)) throw new Error('final-head-admission-review-threads-unavailable');
+    if (!threads || !Array.isArray(threads.nodes) || typeof threads.pageInfo?.hasNextPage !== 'boolean'
+      || threads.nodes.some((thread) => typeof thread?.isResolved !== 'boolean')) {
+      throw new Error('final-head-admission-review-threads-unavailable');
+    }
     unresolved += threads.nodes.filter((thread) => !thread.isResolved).length;
-    if (!threads.pageInfo?.hasNextPage) break;
-    cursor = threads.pageInfo.endCursor;
+    if (!threads.pageInfo.hasNextPage) return unresolved;
+    const nextCursor = threads.pageInfo.endCursor;
+    if (typeof nextCursor !== 'string' || !nextCursor || seenCursors.has(nextCursor) || threads.nodes.length === 0) {
+      throw new Error('final-head-admission-review-threads-cursor-invalid');
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
-  return unresolved;
+  throw new Error('final-head-admission-review-threads-page-limit');
 }
 
 function admissionConfig(owner, overrides = {}) {
@@ -577,11 +586,20 @@ export async function admitPullRequest({
   } catch (error) {
     if (planOnly) throw error;
     try {
-      await publish(github, {
-        owner, repo, headSha, state: 'pending',
-        description: 'Admission evidence unavailable; fail-closed until re-evaluated',
-        targetUrl,
-      });
+      // Avoid repeated status events during persistent API outages. Only skip
+      // an identical authoritative pending status; if statuses cannot be read,
+      // still attempt to revoke any previous success.
+      const pendingResult = { state: 'pending', description: 'Admission evidence unavailable; fail-closed until re-evaluated' };
+      let statuses = [];
+      try {
+        const currentStatuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+          owner, repo, ref: headSha, per_page: 100,
+        });
+        if (Array.isArray(currentStatuses)) statuses = currentStatuses;
+      } catch { /* Cannot prove unchanged; publish pending. */ }
+      if (shouldPublishFinalHeadAdmission({ result: pendingResult, statuses })) {
+        await publish(github, { owner, repo, headSha, ...pendingResult, targetUrl });
+      }
     } catch {
       // The original error is the actionable one; the run still fails below.
     }
