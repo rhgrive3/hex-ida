@@ -2,10 +2,15 @@ name: Final head admission
 
 # Re-evaluation paths (any one is sufficient; none is the only one):
 #   * workflow_run  - a PR-relevant workflow completed, or a re-run started
-#   * status        - any external status (CircleCI, ...) changed, incl. pending
 #   * review events - review state / threads changed
-#   * schedule      - backstop sweep; GitHub may delay or drop scheduled runs,
-#                     so it only catches what events missed
+#   * schedule      - batched external CI/status reconciliation and missed events
+# External status events are deliberately NOT a trigger: GitHub cannot filter
+# status contexts before creating workflow runs, and CircleCI emits pending
+# and terminal statuses per job. All statuses remain inputs to the evaluator.
+# Published admission is a snapshot, not a live merge authorization: external
+# status-only changes are observed at the next sweep or explicit dispatch.
+# GitHub can delay/drop scheduled runs; consumers needing an immediate verdict
+# must request live evaluation, not rely on a previously green snapshot.
 #   * workflow_dispatch - pr_number = one PR, empty = sweep all open PRs
 # pull_request_target was removed: since 2026-12-02 GitHub rejects it for this
 # public repository (every run ended in startup_failure). A new head has no
@@ -16,7 +21,6 @@ on:
     types: [submitted, edited, dismissed]
   pull_request_review_comment:
     types: [created, edited, deleted]
-  status:
   workflow_run:
     workflows:
       - PR fast gate
@@ -49,8 +53,12 @@ on:
       - Universal binary platform
       - ChatGPT userscript host
     types: [in_progress, completed]
+    # Exclude default-branch CI at trigger time, before it creates a run.
+    # A fork PR whose head branch is named main is reconciled by the sweep.
+    branches-ignore: [main]
   schedule:
-    - cron: '13,43 * * * *'
+    # One shared sweep, not one run per external status transition.
+    - cron: '3,13,23,33,43,53 * * * *'
   workflow_dispatch:
     inputs:
       pr_number:
@@ -68,17 +76,11 @@ permissions:
 jobs:
   admission:
     name: exact-head-admission-controller
-    # Skipped events never enter job concurrency, so they cannot cancel a
-    # running evaluation:
-    #   * our own status context and the advisory CodeRabbit status;
-    #   * workflow_run `in_progress` for first attempts (only re-runs can turn an
-    #     already-published success stale);
-    #   * workflow_run on default-branch pushes (no PR head can be bound).
+    # First-attempt starts do not need a runner. Re-run starts still
+    # invalidate a previous admission; completion still rechecks all evidence.
     if: >-
       ${{
-        (github.event_name != 'status'
-          || (github.event.context != 'hex/final-head-admission' && github.event.context != 'CodeRabbit'))
-        && (github.event_name != 'workflow_run'
+        (github.event_name != 'workflow_run'
           || ((github.event.action != 'in_progress' || github.event.workflow_run.run_attempt > 1)
             && !(github.event.workflow_run.event == 'push'
               && github.event.workflow_run.head_branch == github.event.repository.default_branch)))
@@ -86,7 +88,7 @@ jobs:
         && (github.event_name != 'workflow_dispatch' || inputs.pr_number != '')
       }}
     concurrency:
-      group: final-head-admission-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.event.sha || inputs.pr_number || github.run_id }}
+      group: final-head-admission-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.pr_number || github.run_id }}
       # Finish the running evaluator; GitHub replaces older pending jobs in
       # this SHA group with the latest event. Every evaluator reads live
       # evidence, so superseded events need no separate runner.

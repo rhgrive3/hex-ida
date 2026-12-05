@@ -95,12 +95,13 @@ assert.doesNotMatch(
   /const \{ data: checkData \} = await github\.rest\.checks\.listForRef/,
   'the privileged controller must not inspect only the first check-run page',
 );
-// Skipped feedback/advisory events never enter job concurrency, and status
+// External status notifications never create workflow runs, and status
 // publication rechecks the exact open PR head after evaluation (#9952).
 assert.match(
   workflowSource,
-  /admission:\n    name: exact-head-admission-controller\n[\s\S]*?    if: [\s\S]*?hex\/final-head-admission[\s\S]*?\n    concurrency:\n      group: final-head-admission-\$\{\{ github\.event\.pull_request\.head\.sha/,
+  /admission:\n    name: exact-head-admission-controller\n[\s\S]*?    if: [\s\S]*?github\.event_name != 'workflow_run'[\s\S]*?\n    concurrency:\n      group: final-head-admission-\$\{\{ github\.event\.pull_request\.head\.sha/,
 );
+assert.doesNotMatch(workflowSource, /^  status\s*:/m);
 assert.match(controllerSource, /currentPr\.head\?\.sha !== headSha[\s\S]*shouldPublishFinalHeadAdmission\(/);
 
 // Reproduces the #6570 landing class: the final head carried a red ownership

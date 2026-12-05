@@ -597,8 +597,9 @@ export async function runFinalHeadAdmissionController({ github, context, core, d
   const dispatchNumber = positiveInteger(dispatchPrNumber);
 
   if (eventName === 'schedule' || (eventName === 'workflow_dispatch' && dispatchNumber === null)) {
-    // Backstop only: events remain the primary re-evaluation path because
-    // scheduled runs can be delayed or dropped by GitHub.
+    // Batch external status changes across all open PRs, including status-only
+    // reruns, and recover missed GitHub events. Always read live CI and reviews;
+    // a previous green snapshot or watermark is not sufficient for admission.
     if (!defaultBranch) throw new Error('final-head-admission-default-branch-unknown');
     const pulls = await github.paginate(github.rest.pulls.list, {
       owner, repo, state: 'open', base: defaultBranch, per_page: 100,
@@ -630,8 +631,6 @@ export async function runFinalHeadAdmissionController({ github, context, core, d
   } else if (eventName === 'workflow_run') {
     triggeringHead = context.payload.workflow_run?.head_sha ?? null;
     prNumber = context.payload.workflow_run?.pull_requests?.[0]?.number ?? null;
-  } else if (eventName === 'status') {
-    triggeringHead = context.payload.sha ?? null;
   } else if (eventName === 'workflow_dispatch') {
     prNumber = dispatchNumber;
   }
