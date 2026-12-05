@@ -1139,6 +1139,11 @@ uint32_t hex_classify_arm64_abi_vector(
     if (cp >= 0) {
       g_ws.proto.has_return = true;
       g_ws.proto.ret = parse_type_desc(cp, true);
+      bool bval = false;
+      if (get_bool(cp, "swiftThrows", bval) || get_bool(cp, "throws", bval) ||
+          get_bool(cp, "swift_throws", bval)) g_ws.proto.swift_throws = bval;
+      if (get_bool(cp, "swiftAsync", bval) || get_bool(cp, "async", bval) ||
+          get_bool(cp, "swift_async", bval)) g_ws.proto.swift_async = bval;
     }
     classify_call_return(variant, g_ws.proto, g_ws.call_ret);
     write_return_json(writer, g_ws.call_ret);

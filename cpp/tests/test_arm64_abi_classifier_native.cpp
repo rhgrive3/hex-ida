@@ -539,6 +539,32 @@ uint32_t run_abi_vector_file(const char* path, hex::abi::Arm64AbiVariant variant
   return passed;
 }
 
+void test_qualified_long_double_spelling() {
+  const char* const spellings[] = {"long double", "const long double",
+                                   "volatile long\tdouble", "long  double"};
+  for (const char* spelling : spellings) {
+    hex::abi::TypeDesc arg{};
+    arg.type_name = spelling;
+    arg.bits = 128u;
+    arg.bytes = 16u;
+    hex::abi::CallPrototype proto{};
+    proto.args = &arg;
+    proto.arg_count = 1u;
+    proto.has_args = true;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret = arg;
+    hex::abi::ClassifiedCallArgs ca{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::AAPCS64, proto, ca);
+    assert(ca.arg_count == 1u);
+    assert(ca.args[0].regs[0].bank == hex::abi::RegBank::FP);
+    assert(ca.args[0].regs[0].index == 0u);
+    hex::abi::ClassifiedReturn cr{};
+    hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::AAPCS64, proto, cr);
+    assert(cr.regs[0].bank == hex::abi::RegBank::FP && cr.regs[0].index == 0u);
+  }
+}
+
 void test_recursive_hfa_hva_flattening() {
   // Nested struct { struct { float a; float b; }; float arr[2]; } => 4-element float HFA
   const hex::abi::MemberDesc inner_pair[2] = {
@@ -916,6 +942,7 @@ int main() {
       hex::abi::Arm64AbiVariant::DARWIN_ARM64);
   assert(darwin_passed == 83u);
 
+  test_qualified_long_double_spelling();
   test_recursive_hfa_hva_flattening();
   test_swift_multi_value_abi();
   test_scanner_v1_invariance_and_v2();

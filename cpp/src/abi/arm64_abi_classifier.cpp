@@ -110,21 +110,12 @@ inline bool has_pointer_spelling(const char* type, const char* cls) {
 
 inline bool is_apple_long_double_one(const char* s) {
   if (!s) return false;
-  const size_t n = cstr_len(s);
-  const char* needle = "long double";
-  constexpr size_t kLen = 11u;
-  if (n < kLen) return false;
-  for (size_t i = 0u; i + kLen <= n; ++i) {
+  for (size_t i = 0u; s[i] != '\0'; ++i) {
     if (i > 0u && !is_space(s[i - 1u])) continue;
-    if (i + kLen < n && !is_space(s[i + kLen])) continue;
-    bool ok = true;
-    for (size_t j = 0u; j < kLen; ++j) {
-      if (ascii_lower(s[i + j]) != needle[j]) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) return true;
+    if (!str_starts_with_ci(s + i, "long") || !is_space(s[i + 4u])) continue;
+    const char* p = s + i + 4u;
+    while (is_space(*p)) ++p;
+    if (str_starts_with_ci(p, "double") && (p[6] == '\0' || is_space(p[6]))) return true;
   }
   return false;
 }

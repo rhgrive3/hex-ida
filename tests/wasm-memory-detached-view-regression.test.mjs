@@ -46,3 +46,42 @@ test('wasmDecompileArm64Function does not lose BL symbols when scratch alloc tri
   const callMatches = res.pseudocode.match(/\b(?:sym|sub)_[0-9A-Fa-f]+\s*\(/g) || [];
   assert.equal(callMatches.length, blCount, `all ${blCount} BL calls must appear in decompiled pseudocode`);
 });
+
+test('BL symbol names survive forced memory growth within the resolver', () => {
+  resetHexEngineForTest();
+  const ex = getHexEngineExports();
+  assert.ok(ex);
+  const baseAddr = 0x10000n;
+  const words = new Array(100).fill(0xd503201f);
+  const targets = [];
+  for (let k = 0; k < 8; ++k) {
+    const idx = 10 + k * 10;
+    words[idx] = (0x94000000 | ((0x4000 + k - idx) & 0x03ffffff)) >>> 0;
+    targets.push(baseAddr + BigInt(0x4000 + k) * 4n);
+  }
+  words[words.length - 1] = 0xd65f03c0;
+  const seen = new Set();
+  let grew = false;
+  const before = ex.memory.buffer.byteLength;
+  const result = wasmDecompileArm64Function({
+    words, baseAddr, funcName: 'forced_growth_symbols',
+    symbolFor(target) {
+      if (!grew) {
+        ex.memory.grow(1);
+        grew = true;
+      }
+      seen.add(target);
+      return `sym_${target.toString(16)}`;
+    },
+  });
+  assert.ok(grew && ex.memory.buffer.byteLength > before);
+  assert.ok(result?.pseudocode);
+  const bodyStart = result.pseudocode.indexOf('{');
+  assert.ok(bodyStart >= 0);
+  const body = result.pseudocode.slice(bodyStart + 1);
+  for (const target of targets) {
+    assert.ok(seen.has(target), `resolver skipped ${target.toString(16)}`);
+    assert.match(body, new RegExp(`\\bsym_${target.toString(16)}\\s*\\(`, 'i'));
+    assert.doesNotMatch(body, new RegExp(`\\bsub_${target.toString(16)}\\s*\\(`, 'i'));
+  }
+});
