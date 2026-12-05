@@ -31,6 +31,17 @@ export const PARSER_MAX_DEPTH = 64;
 
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_INT_EXPR_MAG = 1n << 128n;
+const MAX_HEX_LITERAL_DIGITS = 64;
+const MAX_DEC_LITERAL_DIGITS = 80;
+const MAX_BIN_LITERAL_DIGITS = 256;
+
+function assertBoundedBigInt(v) {
+  if (v > MAX_INT_EXPR_MAG || v < -MAX_INT_EXPR_MAG) {
+    throw new Error('integer constant overflow');
+  }
+  return v;
+}
 
 // Built-in C11/POSIX primitive & implicit standard types
 const BUILTIN_PRIMITIVES = new Map([
@@ -115,7 +126,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
       let j = i + 2;
       while (j < s.length && /[0-9a-fA-F_]/.test(s[j])) j++;
       const digits = s.slice(i + 2, j).replace(/_/g, '');
-      if (!digits) return null;
+      if (!digits || digits.length > MAX_HEX_LITERAL_DIGITS) return null;
       const num = BigInt('0x' + digits);
       while (j < s.length && /[uUlL]/.test(s[j])) j++;
       tokens.push({ type: 'num', value: num });
@@ -126,7 +137,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
       let j = i + 2;
       while (j < s.length && /[01_]/.test(s[j])) j++;
       const digits = s.slice(i + 2, j).replace(/_/g, '');
-      if (!digits) return null;
+      if (!digits || digits.length > MAX_BIN_LITERAL_DIGITS) return null;
       const num = BigInt('0b' + digits);
       while (j < s.length && /[uUlL]/.test(s[j])) j++;
       tokens.push({ type: 'num', value: num });
@@ -138,6 +149,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
       while (j < s.length && /[0-9]/.test(s[j])) j++;
       if (s[j] === '.' || s[j] === 'e' || s[j] === 'E') return null; // float, not int
       const raw = s.slice(i, j);
+      if (raw.length > MAX_DEC_LITERAL_DIGITS) return null;
       const num = raw.length > 1 && raw[0] === '0' && /^[0-7]+$/.test(raw)
         ? BigInt('0o' + raw)
         : BigInt(raw);
@@ -205,7 +217,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
       const op = consume().value;
       const right = parseAdd(depth);
       if (right < 0n || right > 128n) throw new Error('shift out of range');
-      left = op === '<<' ? (left << right) : (left >> right);
+      left = assertBoundedBigInt(op === '<<' ? (left << right) : (left >> right));
     }
     return left;
   }
@@ -214,7 +226,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
     while (peek()?.value === '+' || peek()?.value === '-') {
       const op = consume().value;
       const right = parseMul(depth);
-      left = op === '+' ? left + right : left - right;
+      left = assertBoundedBigInt(op === '+' ? left + right : left - right);
     }
     return left;
   }
@@ -223,7 +235,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
     while (peek()?.value === '*' || peek()?.value === '/' || peek()?.value === '%') {
       const op = consume().value;
       const right = parseUnary(depth);
-      if (op === '*') left *= right;
+      if (op === '*') left = assertBoundedBigInt(left * right);
       else if (op === '/') left = right === 0n ? 0n : left / right;
       else left = right === 0n ? 0n : left % right;
     }
@@ -772,7 +784,20 @@ export function parseLocalTypesHeader(source, options = {}) {
           if (match(':')) {
             const expr = collectExprUntil(new Set([',', ';']));
             const w = evalIntExpr(expr, enumValueEnv, maxDepth);
-            bitWidth = w !== null ? Number(w) : 1;
+            if (w !== null) {
+              const nw = Number(w);
+              if (!Number.isFinite(nw) || nw < 0) {
+                diagnostics.push({
+                  line: peek()?.line || startTok?.line || 0,
+                  message: `Invalid negative bitfield width (${nw})`,
+                });
+                bitWidth = 0;
+              } else {
+                bitWidth = nw;
+              }
+            } else {
+              bitWidth = 1;
+            }
           }
           fields.push({
             name: decl.name || '',
@@ -959,6 +984,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     let name = '';
     let arrayLen = null;
     let fpPtrDepth = 0;
+    let isPtrToArray = false;
     if (peek()?.value === '(' && (peek(1)?.value === '*' || peek(1)?.value === '^')) {
       consume(); // '('
       while (pos < tokens.length && (peek()?.value === '*' || peek()?.value === '^')) {
@@ -994,17 +1020,33 @@ export function parseLocalTypesHeader(source, options = {}) {
           arrayLen = arrayLen === null ? dim : arrayLen * dim;
         }
       }
-      while (pos < tokens.length && peek()?.value !== ')') consume();
+      let innerParenDepth = 0;
+      while (pos < tokens.length) {
+        const v = peek()?.value;
+        if (v === ')' && innerParenDepth === 0) break;
+        if (v === '(') innerParenDepth++;
+        else if (v === ')') innerParenDepth--;
+        consume();
+      }
       match(')');
-      isFuncPtr = true;
       if (peek()?.value === '(') {
+        isFuncPtr = true;
         funcParams = parseParamList(depth + 1);
+      } else if (peek()?.value === '[') {
+        isPtrToArray = true;
+        while (peek()?.value === '[') {
+          consume();
+          if (peek()?.value === ']') consume();
+          else { collectExprUntil(new Set([']'])); match(']'); }
+        }
+      } else {
+        isFuncPtr = true;
       }
     } else if (peek()?.type === 'ident') {
       name = consume().value;
     }
 
-    while (peek()?.value === '[') {
+    while (!isPtrToArray && peek()?.value === '[') {
       consume();
       if (peek()?.value === ']') {
         consume();
@@ -1020,7 +1062,7 @@ export function parseLocalTypesHeader(source, options = {}) {
 
     const finalType = {
       ...baseType,
-      ptrDepth: isFuncPtr ? Math.max(1, fpPtrDepth) : ptrDepth,
+      ptrDepth: (isFuncPtr || isPtrToArray) ? Math.max(1, fpPtrDepth) : ptrDepth,
       isConst,
       isFuncPtr,
       funcParams,
@@ -1412,7 +1454,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (f.bitWidth !== null && f.bitWidth !== undefined) {
         const unitSize = Math.max(1, elemSize || 4);
         const unitBits = unitSize * 8;
-        if (f.bitWidth === 0) {
+        if (f.bitWidth <= 0) {
           bfActive = false;
           offset = alignUp(offset, effAlign);
           continue;

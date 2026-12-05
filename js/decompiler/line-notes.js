@@ -275,16 +275,42 @@ function returnNote(value) {
     : note('計算した値を返して関数を終える', 'return the computed value and leave');
 }
 
-function selfOpNote(lhs, op, k) {
+function hasTopLevelBinaryOp(exprText) {
+  let depth = 0;
+  let quote = 0;
+  for (let i = 0; i < exprText.length; i++) {
+    const ch = exprText[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch.charCodeAt(0) === quote) quote = 0;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch.charCodeAt(0); continue; }
+    if (ch === '(' || ch === '[') { depth++; continue; }
+    if (ch === ')' || ch === ']') { depth = Math.max(0, depth - 1); continue; }
+    if (depth > 0) continue;
+    if (ch === '?' || ch === ':' || ch === ',' || ch === '=' || ch === '/' || ch === '%'
+      || ch === '*' || ch === '&' || ch === '|' || ch === '^' || ch === '<' || ch === '>') {
+      return true;
+    }
+    if (ch === '+' || ch === '-') {
+      // Allow a leading unary sign (e.g. `-1`), reject binary `+`/`-`.
+      if (i > 0) return true;
+    }
+  }
+  return false;
+}
+
+function selfOpNote(lhs, op, kJa, kEn = kJa) {
   switch (op) {
-    case '+': return note(`${lhs} に ${k} を足す`, `add ${k} to ${lhs}`);
-    case '-': return note(`${lhs} から ${k} を引く`, `subtract ${k} from ${lhs}`);
-    case '*': return note(`${lhs} に ${k} を掛ける`, `multiply ${lhs} by ${k}`);
-    case '&': return note(`${lhs} を ${k} でマスクする（ビットを残す）`, `mask ${lhs} with ${k}`);
-    case '|': return note(`${lhs} に ${k} のビットを立てる`, `set the bits of ${k} in ${lhs}`);
-    case '^': return note(`${lhs} と ${k} の排他的論理和をとる`, `xor ${lhs} with ${k}`);
-    case '<<': return note(`${lhs} を ${k} ビット左へずらす`, `shift ${lhs} left by ${k}`);
-    case '>>': return note(`${lhs} を ${k} ビット右へずらす`, `shift ${lhs} right by ${k}`);
+    case '+': return note(`${lhs} に ${kJa} を足す`, `add ${kEn} to ${lhs}`);
+    case '-': return note(`${lhs} から ${kJa} を引く`, `subtract ${kEn} from ${lhs}`);
+    case '*': return note(`${lhs} に ${kJa} を掛ける`, `multiply ${lhs} by ${kEn}`);
+    case '&': return note(`${lhs} を ${kJa} でマスクする（ビットを残す）`, `mask ${lhs} with ${kEn}`);
+    case '|': return note(`${lhs} に ${kJa} のビットを立てる`, `set the bits of ${kEn} in ${lhs}`);
+    case '^': return note(`${lhs} と ${kJa} の排他的論理和をとる`, `xor ${lhs} with ${kEn}`);
+    case '<<': return note(`${lhs} を ${kJa} ビット左へずらす`, `shift ${lhs} left by ${kEn}`);
+    case '>>': return note(`${lhs} を ${kJa} ビット右へずらす`, `shift ${lhs} right by ${kEn}`);
     default: return null;
   }
 }
@@ -306,23 +332,11 @@ function assignNote(lhs, rhs) {
   const p = plain(r);
   if (p.startsWith(lhs) && (p.length === lhs.length || !/[A-Za-z0-9_]/.test(p[lhs.length]))) {
     const self = SELF_OP_TAIL_RE.exec(p.slice(lhs.length));
-    if (self && !TERNARY_CHARS_RE.test(self[2])) {
-      const rhsTail = self[2].trim();
-      let hasTopBinOp = false;
-      let depth = 0;
-      for (let ti = 0; ti < rhsTail.length; ti++) {
-        const ch = rhsTail[ti];
-        if (ch === '(' || ch === '[') depth++;
-        else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
-        else if (depth === 0 && ti > 0 && (ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '%' || ch === '&' || ch === '|' || ch === '^' || ch === '<' || ch === '>' || ch === '=' || ch === '!')) {
-          hasTopBinOp = true;
-          break;
-        }
-      }
-      if (!hasTopBinOp) {
-        const k = rhsTail.length <= MAX_EXPR ? rhsTail : '値';
-        return selfOpNote(lhs, self[1], k);
-      }
+    if (self && !TERNARY_CHARS_RE.test(self[2]) && !hasTopLevelBinaryOp(self[2].trim())) {
+      const rhsTerm = self[2].trim();
+      const kJa = rhsTerm.length <= MAX_EXPR ? rhsTerm : '値';
+      const kEn = rhsTerm.length <= MAX_EXPR ? rhsTerm : 'a value';
+      return selfOpNote(lhs, self[1], kJa, kEn);
     }
   }
   if (NUM_LITERAL_RE.test(p)) return note(`${lhs} に ${p} を入れる`, `set ${lhs} to ${p}`);

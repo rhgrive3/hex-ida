@@ -92,7 +92,7 @@ function parameterAbiClass(param, options = {}) {
   const vector = !scalableClass && !pointer && (cls.includes('vector') || /vector|simd/.test(type));
   const aggregate = !scalableClass && !pointer && !homogeneous && (param?.aggregate === true || param?.isAggregate === true
     || aggregateDescriptorPresent || /aggregate|struct|union|record|array|composite/.test(type + ' ' + cls));
-  const fp = !scalableClass && !aggregate && !pointer && (homogeneous || vector || cls.includes('float') || cls.includes('fp') || /^(float|double|long\s+double|__fp16|_float128|__float128)/.test(type));
+  const fp = !scalableClass && !aggregate && !pointer && (homogeneous || vector || cls.includes('float') || cls.includes('fp') || /^(?:(?:const|volatile|restrict)\s+)*(?:float|double|long\s+double|__fp16|_float128|__float128)/.test(type));
   // `layout` is the canonical aggregate descriptor when present.  Classifier
   // fields are only aliases; consuming a top-level width/member list here
   // would create a second truth and can turn a nested exact layout into bits=0
@@ -605,8 +605,8 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
       elementBits:homogeneous.elementBits, homogeneousLayoutProven:true,
     };
   }
-  if (!isPointer && !isComplex && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(float|double|long\s+double|__fp16|_float128|__float128)/.test(type))) {
-    const fpBits = (explicitReturnBits == null && /^(long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
+  if (!isPointer && !isComplex && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(?:(?:const|volatile|restrict)\s+)*(?:float|double|long\s+double|__fp16|_float128|__float128)/.test(type))) {
+    const fpBits = (explicitReturnBits == null && /^(?:(?:const|volatile|restrict)\s+)*(?:long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
     return { reg:'v0', bits:fpBits };
   }
   const wideInteger=!aggregate&&(/(?:unsigned\s+)?__int128|int128_t|uint128_t/.test(type+' '+cls)||returnBits===128);
@@ -685,8 +685,8 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
       elementBits:homogeneous.elementBits, homogeneousLayoutProven:true,
     };
   }
-  if (!isPointer && !isComplex && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(float|double|long\s+double|__fp16|_float128|__float128)/.test(type))) {
-    const fpBits = (explicitReturnBits == null && /^(long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
+  if (!isPointer && !isComplex && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(?:(?:const|volatile|restrict)\s+)*(?:float|double|long\s+double|__fp16|_float128|__float128)/.test(type))) {
+    const fpBits = (explicitReturnBits == null && /^(?:(?:const|volatile|restrict)\s+)*(?:long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
     return { reg:'v0', bits:fpBits };
   }
   if (type || cls || opts?.returnsValue === true || proto?.returnsValue === true) {

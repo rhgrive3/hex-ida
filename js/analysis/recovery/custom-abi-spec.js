@@ -331,6 +331,9 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
   if (!Number.isInteger(spPurgeBytes) || spPurgeBytes < 0 || spPurgeBytes > 65535 || spPurgeBytes % 16 !== 0) {
     return { ok: false, reason: 'sp_purge_not_16b_aligned' };
   }
+  if (spPurgeBytes > 0 && ((spec.abiFlags ?? 0) & ABI_FLAGS.USERPURGE) === 0) {
+    return { ok: false, reason: 'sp_purge_requires_userpurge' };
+  }
 
   const isFpOrLr = (reg) =>
     archAdapter && typeof archAdapter.isFrameOrLinkReg === 'function'

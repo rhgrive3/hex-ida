@@ -353,6 +353,12 @@ function scanChunkJs(chunkBytes, chunkTextVa, chunkMaxOut) {
           tableVa = BigInt.asUintN(64, (pc & ~0xFFFn) + adrp.pageDelta + addOff);
           hasTableVa = true;
           flags |= FLAG_HAS_TABLE_VA;
+          if (hasRelAdd && !hasBaseVa && (tableReg === addRn || tableReg === addRm)) {
+            baseVa = tableVa;
+            hasBaseVa = true;
+            if (tableReg === addRn) addRn = UNKNOWN_REG;
+            if (tableReg === addRm) addRm = UNKNOWN_REG;
+          }
           continue;
         }
 
@@ -363,6 +369,12 @@ function scanChunkJs(chunkBytes, chunkTextVa, chunkMaxOut) {
           tableVa = BigInt.asUintN(64, pc + adr.delta + addOff);
           hasTableVa = true;
           flags |= FLAG_HAS_TABLE_VA;
+          if (hasRelAdd && !hasBaseVa && (tableReg === addRn || tableReg === addRm)) {
+            baseVa = tableVa;
+            hasBaseVa = true;
+            if (tableReg === addRn) addRn = UNKNOWN_REG;
+            if (tableReg === addRm) addRm = UNKNOWN_REG;
+          }
           continue;
         }
       }

@@ -257,7 +257,8 @@ function validateStructuralDescriptorValue(value, seen = new WeakSet()) {
 
   // Validate semantic type nodes only; unrelated metadata stays outside this contract.
   validateStructuralIdentityFields(value);
-  const zeroLengthArray = value.kind === 'array' && toBigInt(value.length, null) === 0n;
+  const zeroLengthArray = (value.kind === 'array' && toBigInt(value.length, null) === 0n)
+    || (value.memberType?.kind === 'array' && toBigInt(value.memberType?.length, null) === 0n);
 
   if (value.widthBits != null) {
     const width = toBigInt(value.widthBits, null);
@@ -514,7 +515,10 @@ function intervalsOverlap(a, b) {
   const bStart = toBigInt(b.offset, 0n);
   const aSize = toBigInt(a.sizeBytes, 0n);
   const bSize = toBigInt(b.sizeBytes, 0n);
-  if (aStart == null || bStart == null || aSize == null || bSize == null || aSize <= 0n || bSize <= 0n) return true;
+  if (aStart == null || bStart == null || aSize == null || bSize == null || aSize < 0n || bSize < 0n) return true;
+  if (aSize === 0n && bSize === 0n) return aStart === bStart;
+  if (aSize === 0n) return aStart >= bStart && aStart < bStart + bSize;
+  if (bSize === 0n) return bStart >= aStart && bStart < aStart + aSize;
   return aStart < bStart + bSize && bStart < aStart + aSize;
 }
 
@@ -887,6 +891,21 @@ export function claimsConflict(left, right) {
     };
     if (extentBeyondAggregate(a, b) || extentBeyondAggregate(b, a)) return true;
 
+    // Aggregate alignment bound vs member alignment
+    const alignExceedsAggregate = (aggregate, field) => {
+      if (!isExplicitAggregateDescriptor(aggregate) || aggregate.alignBytes == null) return false;
+      const aggAlign = toBigInt(aggregate.alignBytes, null);
+      if (aggAlign == null) return false;
+      const checkMemberAlign = (m) => {
+        if (!m || typeof m !== 'object' || m.alignBytes == null) return false;
+        const mAlign = toBigInt(m.alignBytes, null);
+        return mAlign != null && mAlign > aggAlign;
+      };
+      if (Array.isArray(field.members)) return field.members.some(checkMemberAlign);
+      return checkMemberAlign(field);
+    };
+    if (alignExceedsAggregate(a, b) || alignExceedsAggregate(b, a)) return true;
+
     // Overlapping byte intervals with incompatible member types conflict;
     // disjoint intervals coexist happily in one aggregate.
     // A same-offset field is the same storage slot even when its member type
@@ -937,10 +956,15 @@ export function claimsConflict(left, right) {
   // Nominal types: two different names for one entity is a conflict unless one
   // is declared an alias of the other.
   if (a.name != null && b.name != null) {
-    if (a.name === b.name) return false;
     const aAliases = new Set(Array.isArray(a.aliases) ? a.aliases : []);
     const bAliases = new Set(Array.isArray(b.aliases) ? b.aliases : []);
-    return !(aAliases.has(b.name) || bAliases.has(a.name));
+    const namesCompatible = a.name === b.name || aAliases.has(b.name) || bAliases.has(a.name);
+    if (!namesCompatible) return true;
+    for (const [key, value] of Object.entries(a)) {
+      if (key === 'name' || key === 'aliases') continue;
+      if (Object.hasOwn(b, key) && stableStringify(value) !== stableStringify(b[key])) return true;
+    }
+    return false;
   }
   return true;
 }

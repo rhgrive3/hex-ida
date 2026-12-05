@@ -3,12 +3,18 @@ import { createManagedImageId, createManagedModuleId } from '../shared/identity.
 
 function fail(code) { throw new TypeError(code); }
 
+function normalizeWasmBytes(bytes) {
+  if (!bytes) return null;
+  if (bytes instanceof Uint8Array) return bytes;
+  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  if (Array.isArray(bytes)) return Uint8Array.from(bytes);
+  return null;
+}
+
 export function probeWasm(bytes) {
-  if (!bytes) return { supported: false, confidence: 0, reason: 'too-small' };
-  const u8 = bytes instanceof Uint8Array
-    ? bytes
-    : (ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes));
-  if (u8.length < 8) return { supported: false, confidence: 0, reason: 'too-small' };
+  const u8 = normalizeWasmBytes(bytes);
+  if (!u8 || u8.length < 8) return { supported: false, confidence: 0, reason: 'too-small' };
   if (u8[0] === 0x00 && u8[1] === 0x61 && u8[2] === 0x73 && u8[3] === 0x6d) {
     const version = (u8[4] | (u8[5] << 8) | (u8[6] << 16) | (u8[7] << 24)) >>> 0;
     if (version === 1) return { supported: true, confidence: 1.0, formatVersion: '1', vmSpecEdition: 'core-3.0' };
@@ -159,7 +165,7 @@ function validateFunctionExpression(bytecode,dataCount=null,heapTypeIndices=null
 
 export function parseWasm(bytes,options={}){
   const probe=probeWasm(bytes);if(!probe.supported)fail(probe.reason === 'unsupported-version' ? 'wasm-unsupported-version' : 'wasm-unsupported-binary');if(probe.formatVersion!=='1')fail('wasm-unsupported-version');
-  const u8=bytes instanceof Uint8Array?bytes:(ArrayBuffer.isView(bytes)?new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength):new Uint8Array(bytes));let pos=8;
+  const u8=normalizeWasmBytes(bytes);if(!u8)fail('wasm-unsupported-binary');let pos=8;
   const sections=[],types=[],imports=[],functions=[],tables=[],memories=[],globals=[],exports=[],elements=[],codeBodies=[],dataSegments=[],customSections=[],heapTypeIndices=[];let startFunction=null,dataCount=null,moduleLocals=0;
   const budget=createWasmParseBudget(options);
   const seenSections=new Set();let lastStandardSectionOrder=0;

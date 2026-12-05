@@ -717,15 +717,25 @@ function rewriteSignatureLine(line, { funcNameOverride, retTypeOverride, paramTy
 }
 
 function rewriteLocalDeclarationLine(line, typeResolver, varTypeMap, initialInBlockComment = false) {
+  if (initialInBlockComment) return line;
   const { codeOnly, lineCommentStart } = scanLineCodeState(line, initialInBlockComment);
   const trimmedCode = codeOnly.trim();
   if (!trimmedCode || !trimmedCode.endsWith(';')) return line;
+  const preLineCmt = lineCommentStart >= 0 ? line.slice(0, lineCommentStart) : line;
+  if (preLineCmt.includes('/*') || preLineCmt.includes('*/')) return line;
   if (/^(?:return|goto|if|while|for|switch|else|case|default|break|continue|typedef)\b/.test(trimmedCode)) {
     return line;
   }
 
-  const commentSuffix = lineCommentStart >= 0 ? line.slice(lineCommentStart) : '';
-  const codePart = lineCommentStart >= 0 ? line.slice(0, lineCommentStart) : line;
+  let commentSuffix = lineCommentStart >= 0 ? line.slice(lineCommentStart) : '';
+  let codePart = lineCommentStart >= 0 ? line.slice(0, lineCommentStart) : line;
+  if (lineCommentStart < 0 && !codePart.trimEnd().endsWith(';')) {
+    const semiIdx = codeOnly.lastIndexOf(';');
+    if (semiIdx >= 0) {
+      commentSuffix = line.slice(semiIdx + 1).trimStart();
+      codePart = line.slice(0, semiIdx + 1);
+    }
+  }
   const leadWs = /^(\s*)/.exec(codePart)?.[1] ?? '';
   const body = codePart.trim();
 
@@ -959,10 +969,15 @@ function collectOriginalNonBytePtrVars(rawLines, sigIdx, varRenameMap) {
       }
     }
   }
+  const DECL_START_KWS = new Set(['const', 'volatile', 'static', 'register', 'restrict', 'unsigned', 'signed', 'struct', 'union', 'enum', 'class', 'int', 'long', 'short', 'char', 'float', 'double', 'void', 'bool', '_Bool']);
   const localPtrDeclRe = /^\s*([A-Za-z_][A-Za-z0-9_\s*]*?\*)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:=|;|,)/;
   for (let i = Math.max(0, sigIdx + 1); i < rawLines.length; i += 1) {
     const m = localPtrDeclRe.exec(rawLines[i]);
-    if (m) record(m[1], m[2]);
+    if (m) {
+      const firstWord = m[1].trim().split(/[\s*]+/)[0];
+      if (C_KEYWORDS.has(firstWord) && !DECL_START_KWS.has(firstWord)) continue;
+      record(m[1], m[2]);
+    }
   }
   return out;
 }
@@ -1155,7 +1170,9 @@ function splitObjcReceiverAndMessage(inner) {
       if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
         const receiver = s.slice(0, i).trim();
         const rest = s.slice(endCmt + 2).trim();
-        if (receiver && rest) return { receiver, rest };
+        if (receiver && rest && receiver !== '=' && receiver !== '&' && !receiver.endsWith(',')) {
+          return { receiver, rest };
+        }
       }
       i = endCmt + 2;
       continue;
@@ -1166,22 +1183,26 @@ function splitObjcReceiverAndMessage(inner) {
     else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
     else if (ch === '{') depthBrace += 1;
     else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
-    else if ((ch === ' ' || ch === '\t') && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
-      const receiver = s.slice(0, i).trim();
-      let j = i;
-      while (j < len) {
-        if (s[j] === ' ' || s[j] === '\t') { j += 1; continue; }
-        if (s[j] === '/' && s[j + 1] === '*') {
-          const endCmt = s.indexOf('*/', j + 2);
-          if (endCmt < 0) return null;
-          j = endCmt + 2;
-          continue;
+    else if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+      // C++ lambda capture lists use top-level commas (`[x, y]`, `[=, &x]`)
+      if (ch === ',') return null;
+      if (ch === ' ' || ch === '\t') {
+        const receiver = s.slice(0, i).trim();
+        let j = i;
+        while (j < len) {
+          if (s[j] === ' ' || s[j] === '\t') { j += 1; continue; }
+          if (s[j] === '/' && s[j + 1] === '*') {
+            const endCmt = s.indexOf('*/', j + 2);
+            if (endCmt < 0) return null;
+            j = endCmt + 2;
+            continue;
+          }
+          break;
         }
-        break;
+        const rest = s.slice(j).trim();
+        if (!receiver || !rest || receiver === '=' || receiver === '&' || receiver.endsWith(',')) return null;
+        return { receiver, rest };
       }
-      const rest = s.slice(j).trim();
-      if (!receiver || !rest) return null;
-      return { receiver, rest };
     }
     i += 1;
   }
@@ -1289,6 +1310,8 @@ function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false) {
     if (isSubscriptPrefix(line, i, mask)) continue;
     const closeIdx = findMatchingBracket(line, i);
     if (closeIdx === -1) continue;
+    const afterBracket = line.slice(closeIdx + 1).trimStart();
+    if (afterBracket.startsWith('{') || (afterBracket.startsWith('(') && /^\([^)]*\)\s*(?:->|\{|mutable\b|noexcept\b|constexpr\b)/.test(afterBracket))) continue;
     const inner = line.slice(i + 1, closeIdx);
     const split = splitObjcReceiverAndMessage(inner);
     if (!split) continue;

@@ -883,20 +883,22 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
   const { recs: recs1, meta: meta1 } = res1;
   const inferredTypedefsText = meta1.outTypedefsText || '';
 
-  /** @param {any[]} recs @param {any[]} origInRecs */
-  const collectMergedSrcs = (recs, origInRecs) => {
-    const out = new Array(recs.length);
+  /** @param {any[]} recs @param {any[]} baseRecs */
+  const collectExtraSrcsPerRec = (recs, baseRecs) => {
+    const extras = new Array(recs.length).fill(null);
+    if (!usesObjects) return extras;
     let prevIdx = -1;
     for (let i = 0; i < recs.length; i++) {
       const r = recs[i];
       const curIdx = Number.isInteger(r._srcIdx) ? r._srcIdx : -1;
       let extra = null;
-      if (usesObjects && curIdx > prevIdx + 1 && prevIdx >= 0 && curIdx < origInRecs.length) {
-        const origRec = origInRecs[curIdx];
+      if (curIdx > prevIdx + 1 && prevIdx >= 0 && curIdx < baseRecs.length) {
+        const origRec = baseRecs[curIdx];
         if (origRec && r.code !== origRec.code) {
           for (let k = prevIdx + 1; k < curIdx; k++) {
-            const skipped = origInRecs[k];
-            if (skipped && !skipped.blank && skipped.kind !== 'decl' && skipped.src && typeof skipped.src === 'object') {
+            const skipped = baseRecs[k];
+            const isBlank = Boolean(skipped && (skipped.blank || (skipped.recFlags & HEX_STYLE_REC_BLANK)));
+            if (skipped && !isBlank && skipped.kind !== 'decl' && skipped.src && typeof skipped.src === 'object') {
               if (!extra) extra = [];
               extra.push(skipped.src);
             }
@@ -904,7 +906,18 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
         }
       }
       if (curIdx >= 0) prevIdx = curIdx;
-      out[i] = formatFinalLine(r.src, r.indent, r.code, r.cmt, r.kind, r.blank, usesObjects, extra);
+      extras[i] = extra;
+    }
+    return extras;
+  };
+
+  /** @param {any[]} recs @param {any[]} baseRecs */
+  const collectMergedSrcs = (recs, baseRecs) => {
+    const extras = collectExtraSrcsPerRec(recs, baseRecs);
+    const out = new Array(recs.length);
+    for (let i = 0; i < recs.length; i++) {
+      const r = recs[i];
+      out[i] = formatFinalLine(r.src, r.indent, r.code, r.cmt, r.kind, r.blank, usesObjects, extras[i]);
     }
     return out;
   };
@@ -914,6 +927,16 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
     const finalLines = collectMergedSrcs(recs1, inRecs1);
     recordWasmCall('ida_style_full');
     return attachInferredTypedefs(finalLines, inferredTypedefsText);
+  }
+
+  // Carry Phase 1 merged provenance into recs1 before Phase 2 re-indexes into inRecs2.
+  if (usesObjects) {
+    const phase1Extras = collectExtraSrcsPerRec(recs1, inRecs1);
+    for (let i = 0; i < recs1.length; i++) {
+      if (phase1Extras[i] && recs1[i].src && typeof recs1[i].src === 'object') {
+        recs1[i] = { ...recs1[i], src: mergeFinalSources(recs1[i].src, phase1Extras[i]) };
+      }
+    }
   }
 
   // 2-phase path: run JS stringAt and/or annotateNames on the body slice, then Call 2 (POST_NAMES)
@@ -976,6 +999,7 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
       code: typeof r.code === 'string' ? r.code : '',
       cmt: typeof r.cmt === 'string' ? r.cmt : '',
       lits: Array.isArray(r.lits) ? r.lits : [],
+      blank: Boolean(r.blank),
       kind: typeof r.kind === 'string' ? r.kind : null,
       kindCode: encodeKind(r.kind),
       recFlags,

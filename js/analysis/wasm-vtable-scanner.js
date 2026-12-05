@@ -625,6 +625,8 @@ export function scanVtables(bytes, opts = {}) {
     || textLo < 0n || textLo > U64_MAX
     || textHi < 0n || textHi > U64_MAX
     || textHi <= textLo
+    || imageBase < 0n || imageBase > U64_MAX
+    || dataVa < 0n || dataVa > U64_MAX
     || maxOut <= 0;
   if (invalid) {
     return { vtables: [], engine: ex ? 'wasm' : 'js', truncated: false };

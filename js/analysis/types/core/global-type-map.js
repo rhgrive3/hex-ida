@@ -69,9 +69,10 @@ export class GlobalTypeMap {
     const arrayLen = Number.isFinite(rawArrayLen) && rawArrayLen > 0 ? Math.trunc(rawArrayLen) : 0;
     const rawStride = Number(spec.elementStride ?? spec.stride ?? spec.byteSize ?? existing?.elementStride ?? 8);
     const elementStride = Number.isFinite(rawStride) && rawStride >= 1 ? Math.trunc(rawStride) : 1;
+    const rawByteSize = Number(spec.byteSize);
     const byteSize =
-      Number(spec.byteSize) > 0
-        ? Number(spec.byteSize)
+      Number.isFinite(rawByteSize) && rawByteSize > 0
+        ? Math.trunc(rawByteSize)
         : arrayLen > 0
           ? arrayLen * elementStride
           : elementStride;
@@ -115,8 +116,13 @@ export class GlobalTypeMap {
     const vaBig = toBigIntVa(va);
     let entry = this.entries.get(vaBig);
     if (!entry) {
-      this.set(vaBig, { confidence: TYPE_CONFIDENCE.UNKNOWN });
-      entry = this.entries.get(vaBig);
+      const containing = this.queryAddress(vaBig);
+      if (containing) {
+        entry = containing.entry;
+      } else {
+        this.set(vaBig, { confidence: TYPE_CONFIDENCE.UNKNOWN });
+        entry = this.entries.get(vaBig);
+      }
     }
     entry.xrefs.set(funcId, accessKind);
     return entry;

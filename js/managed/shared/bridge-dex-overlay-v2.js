@@ -106,7 +106,7 @@ function repairDexControlSemantics(fn, lowered, options = {}) {
       replacements.get(id)?.id ?? id,
     ]),
   }));
-  const semanticIr={...old,blocks,nodes,values:[...old.values,...addedValues]};
+  const semanticIr=createSemanticIrFunction({...old,blocks,nodes,values:[...old.values,...addedValues]}, options);
   return {...lowered,semanticIr,ssa:buildSemanticSsa(semanticIr,lowered.cfg,options)};
 }
 
