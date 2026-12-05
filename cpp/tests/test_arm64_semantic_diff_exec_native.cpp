@@ -648,6 +648,89 @@ static std::vector<Arm64DiffCase> build_cases() {
     {0x9ac10c00u, 0xd65f03c0u},
     2, {ArgKind::U64, ArgKind::U64}, RetKind::U64, false,
     {{0x8000000000000000ULL, ~0ULL}, {5, 0}, {~0ULL, 3}}});
+  cs.push_back({"srem64_fold", "arith",
+                {0xd2800062u, 0x9ac20c01u, 0x9b028020u, 0xd65f03c0u},
+                1, {ArgKind::U64}, RetKind::U64, false,
+                {{~4ULL}, {0x8000000000000000ULL}, {5}, {0}}});
+  cs.push_back({"srem_mixed_width", "arith",
+                {0xd360fc03u, 0xd2800062u, 0x1ac20c01u, 0x9b028020u,
+                 0xca030000u, 0xd65f03c0u},
+                1, {ArgKind::U64}, RetKind::U64, false,
+                {{0x100000005ULL}, {~4ULL}, {5}, {0}}});
+  // Keep valid sign propagation and reject look-alikes with different bits.
+  const std::vector<InputVec> sdiv32_inputs = {
+      {0xfffffffbu}, {0xffffffffu}, {0}, {5}, {0x80000000u}, {0x7fffffffu}};
+  auto signed_magic32 = [&](const char* name, uint32_t low, uint32_t high,
+                            uint32_t mul, uint32_t shift1, uint32_t shift2,
+                            uint32_t add, RetKind ret = RetKind::U32) {
+    std::vector<uint32_t> words = {low, high, mul, shift1};
+    if (shift2 != 0u) words.push_back(shift2);
+    words.insert(words.end(), {0x531f7c09u, add, 0xd65f03c0u});
+    cs.push_back({name, "arith32", words, 1, {ArgKind::U32}, ret,
+                  false, sdiv32_inputs});
+  };
+  signed_magic32("sdiv_magic_lsr32", 0x528aaac8u, 0x72aaaaa8u,
+                 0x9b287c08u, 0xd360fd08u, 0u, 0x0b090100u);
+  signed_magic32("sdiv_magic_wide_add", 0x528aaac8u, 0x72aaaaa8u,
+                 0x9b287c08u, 0x9360fd08u, 0u, 0x8b090100u, RetKind::U64);
+  signed_magic32("sdiv_magic_umull", 0x528aaac8u, 0x72aaaaa8u,
+                 0x9ba87c08u, 0x9360fd08u, 0u, 0x0b090100u);
+  auto magic5 = [&](const char* name, uint32_t shift1, uint32_t shift2) {
+    signed_magic32(name, 0x528ccce8u, 0x72acccc8u, 0x9b287c08u,
+                   shift1, shift2, 0x0b090100u);
+  };
+  magic5("sdiv_magic_asr33", 0x9361fd08u, 0u);
+  magic5("sdiv_magic_lsr33", 0xd361fd08u, 0u);
+  magic5("sdiv_magic_lsr_x_asr_w", 0xd360fd08u, 0x13017d08u);
+  magic5("sdiv_magic_asr_x_lsr_w", 0x9360fd08u, 0x53017d08u);
+  magic5("sdiv_magic_lsr_x_asr_x", 0xd360fd08u, 0x9341fd08u);
+  magic5("sdiv_magic_asr_x_lsr_x", 0x9360fd08u, 0xd341fd08u);
+  // A 64-bit product distinguishes an exact sign-extended multiplier from
+  // a different constant with the same low 32 bits.
+  auto magic_constant_bits = [&](const char* name, std::vector<uint32_t> words) {
+    cs.push_back({name, "arith32", words, 1, {ArgKind::U32}, RetKind::U32,
+                  false, sdiv32_inputs});
+  };
+  magic_constant_bits("sdiv_magic_exact_positive",
+    {0xd28aaac8u, 0xf2aaaaa8u, 0x93407c0au, 0x9b087d48u, 0xd360fd08u,
+     0x531f7c09u, 0x0b090100u, 0xd65f03c0u});
+  magic_constant_bits("sdiv_magic_wrong_high_word",
+    {0xd28aaac8u, 0xf2aaaaa8u, 0xf2c00028u, 0x93407c0au, 0x9b087d48u,
+     0xd360fd08u, 0x531f7c09u, 0x0b090100u, 0xd65f03c0u});
+  magic_constant_bits("sdiv_magic_exact_negative",
+    {0x929b6d88u, 0xf2b24928u, 0x93407c0au, 0x9b087d48u, 0xd360fd08u,
+     0x0b000108u, 0x13027d08u, 0x531f7c09u, 0x0b090100u, 0xd65f03c0u});
+  magic_constant_bits("sdiv_magic_wrong_zero_extend",
+    {0xd2849268u, 0xf2b24928u, 0x93407c0au, 0x9b087d48u, 0xd360fd08u,
+     0x0b000108u, 0x13027d08u, 0x531f7c09u, 0x0b090100u, 0xd65f03c0u});
+  // Separate unsigned direct and unsigned add-fixup matchers remain valid.
+  magic_constant_bits("udiv_magic_high_bit",
+    {0x52955568u, 0x72b55548u, 0x9ba87c08u, 0xd361fd08u, 0x2a0803e0u, 0xd65f03c0u});
+  magic_constant_bits("udiv_magic_add_fixup",
+    {0x528924a8u, 0x72a49248u, 0x9ba87c08u, 0xd360fd08u, 0x4b080009u,
+     0x53017d29u, 0x0b090108u, 0x53027d00u, 0xd65f03c0u});
+  // Preserve the add-x fixup and the independent 64-bit SMULH route.
+  cs.push_back({"sdiv_magic_add_fixup", "arith32",
+                {0x52849268u, 0x72b24928u, 0x9b287c08u, 0xd360fd08u,
+                 0x0b000108u, 0x13027d08u, 0x531f7c09u, 0x0b090100u, 0xd65f03c0u},
+                1, {ArgKind::U32}, RetKind::U32, false, sdiv32_inputs});
+  cs.push_back({"sdiv_magic_smulh64", "arith",
+                {0xd28aaac8u, 0xf2aaaaa8u, 0xf2caaaa8u, 0xf2eaaaa8u,
+                 0x9b487c08u, 0xd37ffc09u, 0x8b090100u, 0xd65f03c0u},
+                1, {ArgKind::U64}, RetKind::U64, false,
+                {{~4ULL}, {0}, {5}, {0x8000000000000000ULL}, {0x7fffffffffffffffULL}}});
+  // Add-x must take the high product word before adding x, and post-shift
+  // the signed low word of the sum. The intervening ADD may itself be X-wide.
+  auto add_fixup7 = [&](const char* name, uint32_t hi, uint32_t add, uint32_t post) {
+    cs.push_back({name, "arith32",
+                  {0x52849268u, 0x72b24928u, 0x9b287c08u, hi, add, post,
+                   0x531f7c09u, 0x0b090100u, 0xd65f03c0u},
+                  1, {ArgKind::U32}, RetKind::U32, false, sdiv32_inputs});
+  };
+  add_fixup7("sdiv_magic_add_x_word_asr", 0xd360fd08u, 0x8b000108u, 0x13027d08u);
+  add_fixup7("sdiv_magic_add_x_wide_asr", 0xd360fd08u, 0x8b000108u, 0x9342fd08u);
+  add_fixup7("sdiv_magic_add_w_wide_asr", 0xd360fd08u, 0x0b000108u, 0x9342fd08u);
+  add_fixup7("sdiv_magic_add_early_shift", 0xd361fd08u, 0x0b000108u, 0x13017d08u);
   return cs;
 }
 
