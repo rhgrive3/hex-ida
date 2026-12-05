@@ -448,6 +448,67 @@ static void test_indirect_branch_to_local_page_address() {
   }
 }
 
+// The same immediates denote different destinations in a W versus X CSEL.
+// Keep these separate from the full-width-only branch tests: these fixtures
+// exercise the additional zero-extension proof, not rendering of external calls.
+static void test_indirect_branch_uses_select_register_width() {
+  constexpr uint64_t low = 0x1010u;
+  constexpr uint64_t high = 0x100001010ULL;
+  // cmp x0,#0; x16=0x100001028; x17=0x1030; csel w16,w16,w17,eq; br x16.
+  // At low base 0x1028 is local; 0x1030 is the excluded end.
+  const uint32_t w_sel[] = {0xf100001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
+                             0x1a910210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t x_sel[] = {0xf100001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
+                             0x9a910210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t w_low[] = {0xf100001fu, 0xd2820390u, 0xd2820491u, 0x1a910210u,
+                             0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+
+  // W CSEL is then moved through a full-width copy, or merged into a
+  // full-width PHI whose other predecessor selects a different external PC.
+  const uint32_t w_copy[] = {0xf100001fu, 0xd2820590u, 0xf2c00030u, 0xd2820691u,
+                              0x1a910210u, 0xaa1003f2u, 0xd61f0240u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t w_phi[] = {0xf100001fu, 0xd2820710u, 0xf2c00030u, 0xd2820811u,
+                             0x1a910210u, 0xb4000061u, 0xaa1003f2u, 0x14000002u,
+                             0xd2820892u, 0xd61f0240u, enc_movz_w(0, 42), enc_ret()};
+
+  const struct Case {
+    const char* label;
+    const uint32_t* words;
+    uint32_t count;
+    uint64_t base;
+    bool local;
+  } cases[] = {
+      {"W truncates into low local range", w_sel, 8u, low, true},
+      {"W truncates out of high local range", w_sel, 8u, high, false},
+      {"X preserves high target outside low range", x_sel, 8u, low, false},
+      {"X preserves high target inside high range", x_sel, 8u, high, true},
+      {"W forwards constants already in low range", w_low, 7u, low, true},
+      {"X COPY preserves W SELECT into low local range", w_copy, 9u, low, true},
+      {"X COPY preserves W SELECT outside high local range", w_copy, 9u, high, false},
+      {"X PHI preserves W SELECT into low local range", w_phi, 12u, low, true},
+      {"X PHI preserves W SELECT outside high local range", w_phi, 12u, high, false},
+  };
+  for (const auto& c : cases) {
+    const auto require = [&](bool ok, const char* detail) {
+      ++g_checks;
+      if (ok) return;
+      std::fprintf(stderr, "[FAIL] %s: %s\n", c.label, detail);
+      std::abort();
+    };
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    const auto status = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, c.words, c.count, c.base, "select_branch", 13u);
+    require(status == (c.local ? HEX_ERR_UNSUPPORTED : HEX_OK), "unexpected publication status");
+    require((session.result.text == nullptr) == c.local, "unexpected published C pointer");
+    require((session.result.text_len == 0u) == c.local, "unexpected published C length");
+  }
+}
+
 static void test_tail_call_return_contract() {
   const uint32_t plain[] = {0x14000040u};  // b target
   const uint32_t framed[] = {0xA9BF7BFDu, 0x910003FDu, 0xA8C17BFDu, 0x14000040u};
@@ -824,6 +885,7 @@ int main() {
   test_wide_wrapper_return_requires_both_ret_pieces();
   test_tail_call_return_contract();
   test_indirect_branch_to_local_page_address();
+  test_indirect_branch_uses_select_register_width();
   test_no_proto_clobber_g14();
   test_double_proto_call_arg();
   test_budget_and_empty_inputs();

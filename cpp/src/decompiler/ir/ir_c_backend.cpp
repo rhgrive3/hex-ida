@@ -2447,6 +2447,54 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
 
 }  // namespace
 
+// This is only an additional positive proof. Keep unknown operands and the
+// budget of the ordinary indirect-branch traversal unchanged.
+static bool w_select_may_target_local_literal(const IrCBackendInput& input, uint32_t count,
+                                              uint32_t root, uint64_t begin, uint64_t end) {
+  struct Candidate {
+    uint32_t id;
+    bool low32;
+  };
+  Candidate work[128], seen[128];
+  uint32_t pending = 0u, visited = 0u;
+  auto push = [&](uint32_t id, bool low32) {
+    if (id < count && pending < 128u) work[pending++] = {id, low32};
+  };
+  push(root, false);
+  while (pending != 0u && visited < 128u) {
+    const Candidate value = work[--pending];
+    bool duplicate = false;
+    for (uint32_t i = 0u; i < visited; ++i) {
+      if (seen[i].id == value.id && seen[i].low32 == value.low32) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+    seen[visited++] = value;
+    const IrInst& ins = input.insts[value.id];
+    if (ins.op == OP_CONST && value.low32) {
+      const uint64_t dest = static_cast<uint32_t>(ins.imm);
+      if (dest >= begin && dest < end) return true;
+    } else if (ins.op == OP_SELECT &&
+               (ins.width == 64u || (ins.width == 32u && ins.reg_class == REG_CLASS_GP))) {
+      // Writing Wd zero-extends the selected low word. Never follow flags
+      // through src0 as they are not part of either destination.
+      const bool low32 = value.low32 || ins.width == 32u;
+      push(ins.src1, low32);
+      push(ins.src2, low32);
+    } else if (ins.op == OP_COPY && ins.width == 64u) {
+      push(ins.src0, value.low32);
+    } else if (ins.op == OP_PHI && ins.width == 64u && input.phi_args &&
+               ins.phi_off <= input.phi_arg_count &&
+               ins.phi_cnt <= input.phi_arg_count - ins.phi_off) {
+      for (uint32_t k = 0u; k < ins.phi_cnt && pending < 128u; ++k)
+        push(input.phi_args[ins.phi_off + k].val, value.low32);
+    }
+  }
+  return false;
+}
+
 // A computed branch derived from a local code label is not an external tail call.
 // Follow PHIs as well as arithmetic; exhaustion is not proof of an external target.
 static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint32_t count,
@@ -2471,6 +2519,7 @@ static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint3
   };
   TraceValue work[128], seen[128];
   uint32_t pending = 0u, visited = 0u;
+  bool saw_w_select = false;
   if (root == kNoVal || root >= count) return true;
   work[pending++] = {root, true};
   while (pending != 0u) {
@@ -2486,6 +2535,7 @@ static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint3
       seen[previous].whole_target = true;
     }
     const IrInst& ins = input.insts[id];
+    saw_w_select |= ins.op == OP_SELECT && ins.width == 32u && ins.reg_class == REG_CLASS_GP;
     // A literal destination may come from MOVZ/MOVK or constant folding.
     // A literal used as an arithmetic operand or condition isn't a target.
     if (value.whole_target && ins.op == OP_CONST &&
@@ -2531,7 +2581,7 @@ static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint3
       return true;
     }
   }
-  return false;
+  return saw_w_select && w_select_may_target_local_literal(input, count, root, begin, end);
 }
 
 IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
