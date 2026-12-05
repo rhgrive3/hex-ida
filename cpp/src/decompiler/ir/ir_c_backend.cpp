@@ -1722,6 +1722,14 @@ struct LoweringCtx {
                 ? static_cast<uint8_t>(ins.imm)
                 : 0u;
         if (src_bits > 0u) {
+          if (ins.reg_class == REG_CLASS_GP && src &&
+              (src->type.ptr_depth > 0u || src->type.kind == CTYPE_PTR)) {
+            // A narrow GP read takes low address bits. Bridge through the C
+            // implementation's pointer-sized integer before narrowing.
+            const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+            src = required_cast(uptr_ty, src, pc, blk);
+            return required_cast(CType::u(src_bits), src, pc, blk);
+          }
           return builder->make_cast(CType::u(src_bits), src, pc, blk);
         }
         return builder->make_cast(ty, src, pc, blk);
@@ -2017,15 +2025,39 @@ struct LoweringCtx {
       }
 
       case OP_BFM: {
-        // BFM (BFI / BFXIL) merges a bit field into the old destination value:
-        // src0 = old rd, src1 = rn, imm = (immr << 8) | imms.
-        const uint8_t w = (ins.width == 32u) ? 32u : 64u;
+        // BFXIL extracts bits [r, s] into the low destination bits. BFI
+        // inserts the low s+1 bits at bit w-r. The rest stays unchanged.
+        const uint8_t w = ins.width;
+        const uint32_t r = static_cast<uint32_t>((ins.imm >> 8u) & 0xFFu);
+        const uint32_t s = static_cast<uint32_t>(ins.imm & 0xFFu);
+        if (ins.reg_class != REG_CLASS_GP || (w != 32u && w != 64u) ||
+            ins.imm > 0xFFFFu || r >= w || s >= w ||
+            ins.src0 >= inst_count || ins.src1 >= inst_count) {
+          if (unhandled_op_count) ++*unhandled_op_count;
+          return make_var_for_inst(idx, pc, blk);
+        }
+        const bool wrap = r > s;
+        const uint32_t count = wrap ? s + 1u : s - r + 1u;
+        const uint32_t src_lsb = wrap ? 0u : r;
+        const uint32_t dst_lsb = wrap ? w - r : 0u;
+        const uint64_t mask = count == 64u ? ~0ULL : (1ULL << count) - 1ULL;
+        const uint64_t word_mask = w == 64u ? ~0ULL : 0xFFFFFFFFULL;
         const CType uty = CType::u(w);
-        const char* fn = (w == 32u) ? "__hex_bfm32" : "__hex_bfm64";
-        CExpr* args[4] = {build_val_expr(ins.src0, depth + 1u), build_val_expr(ins.src1, depth + 1u),
-                          builder->make_const_int((ins.imm >> 8u) & 0xFFu, CType::u(32u), false, false, pc, blk),
-                          builder->make_const_int(ins.imm & 0xFFu, CType::u(32u), false, false, pc, blk)};
-        return builder->make_call(hex::StringView(fn, cstr_len_bounded(fn, 32u)), args, 4u, uty, pc, blk);
+        const auto literal = [&](uint64_t value, bool prefer_hex) {
+          return builder->make_const_int(value, uty, false, prefer_hex, pc, blk);
+        };
+        const auto binary = [&](CBinaryOp op, CExpr* lhs, CExpr* rhs) {
+          return builder->make_binary(op, lhs, rhs, uty, pc, blk);
+        };
+        // Each input occurs once in the expression; both shifts, if used,
+        // are strictly below the word width and operate on unsigned values.
+        CExpr* dst = gp_word_operand(ins.src0, w, pc, blk, depth + 1u);
+        CExpr* src = gp_word_operand(ins.src1, w, pc, blk, depth + 1u);
+        if (src_lsb != 0u) src = binary(CBIN_SHR, src, literal(src_lsb, false));
+        src = binary(CBIN_BIT_AND, src, literal(mask, true));
+        if (dst_lsb != 0u) src = binary(CBIN_SHL, src, literal(dst_lsb, false));
+        dst = binary(CBIN_BIT_AND, dst, literal(word_mask & ~(mask << dst_lsb), true));
+        return binary(CBIN_BIT_OR, dst, src);
       }
 
       case OP_FP_ABS:

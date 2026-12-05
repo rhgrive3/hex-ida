@@ -134,6 +134,8 @@ int main() {
   // The live value in x0 is an address even though the untyped function's
   // recovered prototype is a GP return. Do not rely on implicit C conversion.
   const uint32_t store_return_address[] = {0x91002000u, 0xf9000001u, 0xd65f03c0u};
+  // add x0,x0,#8; str x1,[x0]; mov w0,w0; ret
+  const uint32_t store_return_low_address[] = {0x91002000u, 0xf9000001u, 0x2a0003e0u, 0xd65f03c0u};
   const uint32_t jump_table[] = {0x10000049u, 0x3860692au, 0x8b0a0929u, 0xd61f0120u};
   const uint32_t fp_const[] = {0xd2933348u, 0xf2b33328u, 0xf2d33328u, 0xf2e7f728u,
                                0x9e670101u, 0x1e610800u, 0xd65f03c0u};  // fmul d0,d0,0.1
@@ -155,7 +157,31 @@ int main() {
   decompile(q_mix, "q_mix", false);
   decompile(jump_table, "jump_table", false);
 
+  // BFM (Rd=0, Rn=1), preserving the old destination. Exercise BFXIL,
+  // wrapped BFI, and the full-width masks on both register widths.
+  const uint32_t bfm_w_nonwrap[] = {0x33093820u, 0xd65f03c0u}; // r=9, s=14
+  const uint32_t bfm_w_wrap[] = {0x331d0820u, 0xd65f03c0u};    // r=29, s=2
+  const uint32_t bfm_w_full[] = {0x33007c20u, 0xd65f03c0u};    // r=0, s=31
+  const uint32_t bfm_x_nonwrap[] = {0xb3493820u, 0xd65f03c0u}; // r=9, s=14
+  const uint32_t bfm_x_wrap[] = {0xb3791c20u, 0xd65f03c0u};    // r=57, s=7
+  const uint32_t bfm_x_full[] = {0xb340fc20u, 0xd65f03c0u};    // r=0, s=63
+
   std::string text = "#include <assert.h>\n#include <stdint.h>\n#include <string.h>\n";
+  // Real source symbols with the former synthesized spellings must still be
+  // callable as authored, without being invoked by lowered BFM instructions.
+  text += R"c(
+static unsigned external_bfm_calls;
+uint32_t __hex_bfm32(uint64_t d, uint64_t n, unsigned r, unsigned s) {
+    (void)d; (void)n; (void)r; (void)s;
+    ++external_bfm_calls;
+    return UINT32_C(0x11223344);
+}
+uint64_t __hex_bfm64(uint64_t d, uint64_t n, unsigned r, unsigned s) {
+    (void)d; (void)n; (void)r; (void)s;
+    ++external_bfm_calls;
+    return UINT64_C(0x5566778899aabbcc);
+}
+)c";
   text += decompile(adc, "adc");
   text += decompile(sbc, "sbc");
   text += decompile(adc_w, "adc_w");
@@ -165,6 +191,7 @@ int main() {
   text += decompile(word_wrap, "word_wrap");
   text += decompile(store_return_address, "store_return_address");
   text += decompile(store_return_address, "store_return_pointer", true, "void *");
+  text += decompile(store_return_low_address, "store_return_low_address");
   text += decompile(fp_const, "fp_const");
   text += decompile(fixed_s32_s, "fixed_s32_s");
   text += decompile(fixed_u32_d, "fixed_u32_d");
@@ -176,9 +203,24 @@ int main() {
   text += decompile(fixed_u64_d, "fixed_u64_d");
   text += lower_fp_register_zero(32u, "fp_register_zero32");
   text += lower_fp_register_zero(64u, "fp_register_zero64");
+  text += decompile(bfm_w_nonwrap, "bfm_w_nonwrap");
+  text += decompile(bfm_w_wrap, "bfm_w_wrap");
+  text += decompile(bfm_w_full, "bfm_w_full");
+  text += decompile(bfm_x_nonwrap, "bfm_x_nonwrap");
+  text += decompile(bfm_x_wrap, "bfm_x_wrap");
+  text += decompile(bfm_x_full, "bfm_x_full");
   text += R"c(
 static uint32_t bits32(float x) { uint32_t b; memcpy(&b, &x, sizeof b); return b; }
 static uint64_t bits64(double x) { uint64_t b; memcpy(&b, &x, sizeof b); return b; }
+static uint64_t bfm_reference(unsigned width, uint64_t dst, uint64_t src, unsigned r, unsigned s) {
+    uint64_t result = 0;
+    for (unsigned i = 0; i < width; ++i) {
+        const unsigned j = (i + r) % width;
+        const int inserted = r <= s ? i <= s - r : i >= width - r && j <= s;
+        result |= (((inserted ? src >> j : dst >> i) & 1) << i);
+    }
+    return result;
+}
 int main(void) {
     const uint64_t v[] = {0, 1, 0x7fffffff, 0x80000000, 0xffffffff,
                           0x100000000, 0x7fffffffffffffff, 0x8000000000000000ull, UINT64_MAX};
@@ -211,6 +253,14 @@ int main(void) {
     void *ptr = store_return_pointer(ptr_slots, stored);
     assert(ptr == &ptr_slots[1]);
     assert(ptr_slots[0] == UINT64_C(0x0123456789abcdef) && ptr_slots[1] == stored);
+    const uint64_t low_store_values[] = {0, 1, UINT64_C(0x8000000000000000), UINT64_MAX};
+    for (unsigned i = 0; i < sizeof(low_store_values) / sizeof(low_store_values[0]); ++i) {
+        uint64_t low_slots[2] = {UINT64_C(0x0123456789abcdef), 0};
+        assert(store_return_low_address(low_slots, low_store_values[i]) ==
+               (uint32_t)(uintptr_t)&low_slots[1]);
+        assert(low_slots[0] == UINT64_C(0x0123456789abcdef) &&
+               low_slots[1] == low_store_values[i]);
+    }
     const double f = fp_const(1.0);
     uint64_t bits;
     memcpy(&bits, &f, sizeof(bits));
@@ -251,6 +301,19 @@ int main(void) {
         assert(fp_register_zero32(f) == (w[i] == 0));
         assert(fp_register_zero64(d) == (x[i] == 0));
     }
+    for (unsigned i = 0; i < n; ++i) for (unsigned j = 0; j < n; ++j) {
+        const uint64_t d = v[i], s = v[j];
+        assert(bfm_w_nonwrap(d, s) == bfm_reference(32, d, s, 9, 14));
+        assert(bfm_w_wrap(d, s) == bfm_reference(32, d, s, 29, 2));
+        assert(bfm_w_full(d, s) == (uint32_t)s);
+        assert((uint64_t)bfm_x_nonwrap(d, s) == bfm_reference(64, d, s, 9, 14));
+        assert((uint64_t)bfm_x_wrap(d, s) == bfm_reference(64, d, s, 57, 7));
+        assert((uint64_t)bfm_x_full(d, s) == s);
+    }
+    assert(external_bfm_calls == 0);
+    assert(__hex_bfm32(0, 0, 0, 0) == UINT32_C(0x11223344));
+    assert(__hex_bfm64(0, 0, 0, 0) == UINT64_C(0x5566778899aabbcc));
+    assert(external_bfm_calls == 2);
     return 0;
 }
 )c";
@@ -265,8 +328,9 @@ int main(void) {
     assert(file);
   }
   char cc[] = "cc", std[] = "-std=gnu11", opt[] = "-O2", san[] = "-fsanitize=undefined",
-       fatal[] = "-fno-sanitize-recover=undefined", strict[] = "-Werror=int-conversion", out[] = "-o";
-  char* compile[] = {cc, std, opt, san, fatal, strict, out, const_cast<char*>(binary.c_str()),
+       fatal[] = "-fno-sanitize-recover=undefined", strict[] = "-Werror=int-conversion",
+       strict_ptr[] = "-Werror=pointer-to-int-cast", out[] = "-o";
+  char* compile[] = {cc, std, opt, san, fatal, strict, strict_ptr, out, const_cast<char*>(binary.c_str()),
                      const_cast<char*>(source.c_str()), nullptr};
   char* run[] = {const_cast<char*>(binary.c_str()), nullptr};
   if (!launch(cc, compile) || !launch(run[0], run)) {
@@ -277,6 +341,6 @@ int main(void) {
   unlink(source.c_str());
   unlink(binary.c_str());
   rmdir(dir);
-  std::puts("test_ir_c_semantics_native: carry, word wrap, 32-byte Q effects, FP constant, and FP register-bit branch PASS");
+  std::puts("test_ir_c_semantics_native: carry, word wrap, 32-byte Q effects, FP constant, FP register-bit branch, and bitfield merge PASS");
   return 0;
 }

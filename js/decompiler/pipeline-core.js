@@ -2871,11 +2871,11 @@ function returnRegisterForState(state) {
     }) ?? null;
   } catch { return null; }
 }
-function returnValueAt(inst, state) {
+function returnValueAt(inst, state, priorSelection = null) {
   const explicit=valueOf(inst?.args?.[0]);
   if (explicit) return explicit;
   const reg=returnRegisterForState(state);
-  return reg ? reachingRegisterValue(state.ir, inst, reg, state.opts) : null;
+  return (reg ? reachingRegisterValue(state.ir, inst, reg, state.opts) : null) ?? priorSelection;
 }
 
 function semanticFacts(state, result) {
@@ -3198,7 +3198,7 @@ function knownStatementForLine(line, state, lineIndex, initialStore = null, init
   }
   const ret = insts.find((i) => i.op === 'ret');
   if (ret && /^return\b/.test(String(line.text || ''))) {
-    const rv = returnValueAt(ret, state);
+    const rv = returnValueAt(ret, state, initialStatement?.instruction === ret ? initialStatement.selectedReturnValue : null);
     if (rv) { const e = expressionFor(rv, state); return { text: `return ${printExpression(e, 0, exprPrintOpts(state))};`, semantic: semanticExpressionConsumer({ op: 'return', expression: e, ir: ret.id }, rv, ret, state, false,
       initialStatement?.instruction === ret ? initialStatement : null), source: mergeSource(line.source, e?.source, origin(ret, rv)) }; }
   }

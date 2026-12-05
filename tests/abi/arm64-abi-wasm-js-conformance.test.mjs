@@ -560,6 +560,7 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       { ...pairLayout(u64), members:[{ ...u64 }, { ...u64, byteOffset:8 }] },
       { ...pairLayout(u64), members:[{ ...u64, byteOffset:0, offset:1 }, { ...u64, byteOffset:8 }] },
       { ...pairLayout(u64), members:[{ ...u64, byteOffset:0, alignment:1.5 }, { ...u64, byteOffset:8 }] },
+      { ...pairLayout(u64), members:[{ ...u64, byteOffset:0, alignment:3 }, { ...u64, byteOffset:8 }] },
       { ...pairLayout(u64), members:[{ ...u64, byteOffset:0 }], paddingBytes:[{ byteOffset:8, offsetBytes:4, bytes:8 }] },
       { ...pairLayout(u64), members:[{ ...u64, byteOffset:0 }], padding:[{ byteOffset:8, bytes:8, length:4 }] },
       { ...pairLayout(u64), layout:{ members:2.5 } },
