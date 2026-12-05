@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "decompiler/ir/ir_c_backend.hpp"
+#include "decompiler/ir/ir_c_validate.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
 #include "decompiler/ir/ir_ssa_call_abi.hpp"
 
@@ -147,6 +148,7 @@ static void test_hfa_and_struct_packed_call_args_and_sret_x8() {
   CHECK(contains_str(c, "sub_2000(__hex_pack_hfa("));
   CHECK(contains_str(c, ", __hex_pack_struct("));
   CHECK(contains_str(c, "= sub_2000("));
+  CHECK(!validate_ir_v2_c_output(res).ok);  // synthetic aggregates are diagnostic only
 }
 
 static void test_gpr2_and_hfa_return_types() {
@@ -211,6 +213,7 @@ static void test_gpr2_and_hfa_return_types() {
   CHECK(c != nullptr && res.printed.text_len > 0u);
   CHECK(contains_str(c, "unsigned __int128"));
   CHECK(contains_str(c, "hex_hfa_f32x4_t"));
+  CHECK(!validate_ir_v2_c_output(res).ok);
 }
 
 static void test_ccmp_flags_and_shrink_wrapped_callee_saved() {

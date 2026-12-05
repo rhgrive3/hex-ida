@@ -955,6 +955,13 @@ struct LoweringCtx {
     const SsaCallSite* site = find_call_site(call_abi, idx);
     if (site && site->has_proto) {
       bool saw_partial = false;
+      using RetKind = hex::decomp::ir::CallReturnKind;
+      // The current synthetic aggregate types and pack calls are diagnostic,
+      // not declarations of the callee's real source-language aggregate.
+      if (site->abi.uses_x8_sret || site->abi.ret.kind == RetKind::SRET_X8 ||
+          site->abi.ret.kind == RetKind::HFA_HVA || site->abi.ret.is_aggregate) {
+        if (unhandled_op_count) ++*unhandled_op_count;
+      }
       uint32_t bound_pieces = 0u;
       if (site->abi.uses_x8_sret && site->sret_value_id != kNoVal && site->sret_value_id < inst_count) {
         ++bound_pieces;
@@ -965,6 +972,11 @@ struct LoweringCtx {
       for (uint32_t a = 0u; a < max_args && argc < kMaxCArgBuf; ++a) {
         const auto& b = site->abi.args[a];
         using Kind = hex::decomp::ir::CallArgBindingKind;
+        if (b.is_hfa || b.is_hva || b.is_aggregate) {
+          // Passing a scalar/pointer or an undefined pack helper in place of
+          // a by-value aggregate does not preserve the callee's ABI.
+          if (unhandled_op_count) ++*unhandled_op_count;
+        }
         const bool is_stack = (b.kind == Kind::STACK || b.kind == Kind::INDIRECT_STACK);
         if (is_stack) {
           if (site->arg_value_ids[a] != kNoVal) ++bound_pieces;
@@ -1853,7 +1865,20 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
 // Follow PHIs as well as arithmetic; exhaustion is not proof of an external target.
 static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint32_t count,
                                               uint32_t root) {
-  if (input.code_end <= input.code_begin) return false;
+  uint64_t begin = input.code_begin, end = input.code_end;
+  if (end <= begin) {
+    if (!input.block_addrs || !input.block_count) return true;
+    begin = UINT64_MAX; end = 0u;
+    for (uint32_t i = 0u; i < input.block_count; ++i) {
+      const uint64_t a = input.block_addrs[i];
+      if (a < begin) begin = a;
+      if (a >= end) {
+        if (a > UINT64_MAX - 4u) return true;
+        end = a + 4u;
+      }
+    }
+    if (end <= begin) return true;
+  }
   uint32_t work[128], seen[128];
   uint32_t pending = 0u, visited = 0u;
   if (root == kNoVal || root >= count) return true;
@@ -1866,7 +1891,7 @@ static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint3
     if (visited == 128u) return true;
     seen[visited++] = id;
     const IrInst& ins = input.insts[id];
-    if (ins.op == OP_ADDR_GLOBAL && ins.imm >= input.code_begin && ins.imm < input.code_end) return true;
+    if (ins.op == OP_ADDR_GLOBAL && ins.imm >= begin && ins.imm < end) return true;
     if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED || ins.op == OP_CALL ||
         ins.op == OP_ICALL || ins.op == OP_CALL_CLOBBER) continue;
     auto push = [&](uint32_t v) {
@@ -2752,6 +2777,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       const IrInst& ai = input.insts[id];
       if (ai.op == OP_PARAM && ai.reg_class == REG_CLASS_SP) return true;
       if (ai.op == OP_ADD || ai.op == OP_SUB) {
+        const uint32_t off = follow_copies(input.insts, inst_count, ai.src1);
+        if (off >= inst_count || input.insts[off].op != OP_CONST) return false;
         id = ai.src0;
         continue;
       }
@@ -2826,11 +2853,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               continue;
             }
             if (ui.op == OP_PHI) {
-              if (spill_vis[u] == 0u) {
-                spill_vis[u] = 1u;
-                spill_q[qt++] = u;
-              }
-              continue;
+              // A PHI may merge a spill with a real incoming register value.
+              // It is not a proof of a disposable prologue spill.
+              only_spills = false;
+              break;
             }
             only_spills = false;
           }
@@ -2932,11 +2958,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       // Prologue spill of a callee-saved register (stp x29, x30 / x19..x28,
       // d8..d15): it preserves the caller's value and is not program logic.
       const uint32_t sv = follow_copies(input.insts, inst_count, ins.src1);
-      if (sv != kNoVal && sv < inst_count && input.insts[sv].op == OP_CALLEE_SAVED) {
+      if (sv != kNoVal && sv < inst_count && input.insts[sv].op == OP_CALLEE_SAVED &&
+          callee_saved_spill_only[sv] && is_proven_stack_addr(ins.src0)) {
         continue;
       }
     }
-    if (ins.op == OP_EXCLUSIVE_CLEAR && llsc_drop_clrex) continue;
+    if (ins.op == OP_EXCLUSIVE_CLEAR && llsc_drop_clrex) {
+      const uint32_t monitor = follow_copies(input.insts, inst_count, ins.mem_token);
+      if (monitor < inst_count && llsc_role[monitor] != kLlscNone) continue;
+    }
     if (llsc_role[i] == kLlscLoad) {
       char nb[32];
       const uint32_t n = format_llsc_old_name(&name_table, i, nb, sizeof(nb));

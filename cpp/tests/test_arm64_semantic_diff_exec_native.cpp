@@ -26,6 +26,7 @@
 #include "decompiler/ir/ir_decompile.hpp"
 #include "../include/hex_deobf.hpp"
 
+extern "C" void hex_arm64_emu_mark_inputs_v2(const HexArm64EmuStateV2*, uint32_t, uint32_t, uint32_t);
 using namespace hex::decompiler::ir;
 
 namespace {
@@ -113,7 +114,7 @@ static OracleOut run_arm64_oracle(const Arm64DiffCase& c, const InputVec& iv) {
         st.x[gp_idx++] = iv.args[a];
         break;
       case ArgKind::U32:
-        st.x[gp_idx++] = (iv.args[a] != 0ULL) ? iv.args[a] : 0x100000000ULL;
+        st.x[gp_idx++] = static_cast<uint32_t>(iv.args[a]);
         break;
       case ArgKind::F64:
         std::memcpy(st.v[fp_idx], &iv.args[a], 8);
@@ -127,6 +128,9 @@ static OracleOut run_arm64_oracle(const Arm64DiffCase& c, const InputVec& iv) {
         break;
     }
   }
+  hex_arm64_emu_mark_inputs_v2(&st, (1u << gp_idx) - 1u,
+      has_mem ? static_cast<uint32_t>(st.sp - st.stack_base + 16u) : 0u,
+      has_mem ? static_cast<uint32_t>(st.stack_top - st.sp - 16u) : 0u);
   const HexStatus rc = hex_arm64_emu_run_v2(&st, code.data(), code.size());
   OracleOut out{};
   out.fault_code = st.fault_code;

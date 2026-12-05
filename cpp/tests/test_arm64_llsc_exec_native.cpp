@@ -7,7 +7,7 @@
 // buffer (including guard bytes next to the element) must match. A two-thread
 // counter run checks that the retry loop really is atomic.
 //
-// Skipped (passes) when no host C compiler is available.
+// A host C compiler is required; absence is an infrastructure failure.
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -51,6 +51,8 @@ DEF(w_cas, 0x885ffc08u, 0x6b01011fu, 0x540000a1u, 0x8808fc02u, 0x35ffff88u, 0x52
     0xd5033f5fu, 0xd65f03c0u);
 DEF(w_cas_rlx, 0xb9400029u, 0x885f7c08u, 0x6b09011fu, 0x540000c1u, 0x880a7c02u, 0x35ffff8au, 0x52800020u,
     0x360000a0u, 0x14000005u, 0x2a1f03e0u, 0xd5033f5fu, 0x37000040u, 0xb9000028u, 0xd65f03c0u);
+DEF(w_cas64_rlx, 0xf9400029u, 0xc85f7c08u, 0xeb09011fu, 0x540000c1u, 0xc80a7c02u, 0x35ffff8au, 0x52800020u,
+    0x360000a0u, 0x14000005u, 0x2a1f03e0u, 0xd5033f5fu, 0x37000040u, 0xf9000028u, 0xd65f03c0u);
 DEF(w_cas8, 0x39400029u, 0x085ffc08u, 0x6b09011fu, 0x540000c1u, 0x080afc02u, 0x35ffff8au, 0x52800020u,
     0x360000a0u, 0x14000005u, 0x2a1f03e0u, 0xd5033f5fu, 0x37000040u, 0x39000028u, 0xd65f03c0u);
 
@@ -67,6 +69,7 @@ const Case kCases[] = {
     {"xchg32_void", RMW_VOID, "uint32_t", "static void ref(uint32_t* p, uint32_t v) { __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }", w_xchg_void, N(w_xchg_void)},
     {"cas32", CAS_VAL, "uint32_t", "static int ref(uint32_t* p, uint32_t e, uint32_t d) { return __atomic_compare_exchange_n(p, &e, d, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }", w_cas, N(w_cas)},
     {"cas32_inout_relaxed", CAS_PTR, "uint32_t", "static int ref(uint32_t* p, uint32_t* e, uint32_t d) { return __atomic_compare_exchange_n(p, e, d, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); }", w_cas_rlx, N(w_cas_rlx)},
+    {"cas64_inout_relaxed", CAS_PTR, "uint64_t", "static int ref(uint64_t* p, uint64_t* e, uint64_t d) { return __atomic_compare_exchange_n(p, e, d, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); }", w_cas64_rlx, N(w_cas64_rlx)},
     {"cas8_inout", CAS_PTR, "uint8_t", "static int ref(uint8_t* p, uint8_t* e, uint8_t d) { return __atomic_compare_exchange_n(p, e, d, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }", w_cas8, N(w_cas8)},
 };
 
@@ -81,10 +84,10 @@ const char* kValues =
 
 // Common fixture: two 32-byte buffers with guard bytes around the element at +8.
 const char* kFixture =
-    "  _Alignas(8) uint8_t a[32], b[32];\n"
-    "  memset(a, 0xA5, 32); memset(b, 0xA5, 32);\n"
+    "  struct { uint8_t before[8]; ELEM value; uint8_t after[24 - sizeof(ELEM)]; } a, b;\n"
+    "  memset(&a, 0xA5, sizeof a); memset(&b, 0xA5, sizeof b);\n"
     "  ELEM x = (ELEM)vals[i], y = (ELEM)vals[j], z = (ELEM)vals[k];\n"
-    "  memcpy(a + 8, &x, sizeof x); memcpy(b + 8, &x, sizeof x);\n";
+    "  a.value = x; b.value = x;\n";
 
 std::string harness(const Case& c, const std::string& dec_text) {
   std::string s = kPrologue;
@@ -99,32 +102,32 @@ std::string harness(const Case& c, const std::string& dec_text) {
   s += kFixture;
   switch (c.kind) {
     case RMW_RET:
-      s += "  uint64_t r1 = (uint64_t)(ELEM)ref((ELEM*)(a + 8), y);\n"
-           "  uint64_t r2 = (uint64_t)(ELEM)dec_fn((void*)(b + 8), y);\n"
+      s += "  uint64_t r1 = (uint64_t)(ELEM)ref(&a.value, y);\n"
+           "  uint64_t r2 = (uint64_t)(ELEM)dec_fn((void*)&b.value, y);\n"
            "  if (r1 != r2) FAIL(\"ret\");\n";
       break;
     case RMW_RET_NOARG:
-      s += "  uint64_t r1 = (uint64_t)(ELEM)ref((ELEM*)(a + 8));\n"
-           "  uint64_t r2 = (uint64_t)(ELEM)dec_fn((void*)(b + 8));\n"
+      s += "  uint64_t r1 = (uint64_t)(ELEM)ref(&a.value);\n"
+           "  uint64_t r2 = (uint64_t)(ELEM)dec_fn((void*)&b.value);\n"
            "  if (r1 != r2) FAIL(\"ret\");\n";
       break;
     case RMW_VOID:
-      s += "  ref((ELEM*)(a + 8), y);\n  dec_fn((void*)(b + 8), y);\n";
+      s += "  ref(&a.value, y);\n  dec_fn((void*)&b.value, y);\n";
       break;
     case CAS_VAL:
-      s += "  int r1 = ref((ELEM*)(a + 8), y, z);\n"
-           "  int r2 = dec_fn((void*)(b + 8), y, z) != 0;\n"
+      s += "  int r1 = ref(&a.value, y, z);\n"
+           "  int r2 = dec_fn((void*)&b.value, y, z) != 0;\n"
            "  if (r1 != r2) FAIL(\"ret\");\n";
       break;
     case CAS_PTR:
       s += "  ELEM e1 = y, e2 = y;\n"
-           "  int r1 = ref((ELEM*)(a + 8), &e1, z);\n"
-           "  int r2 = dec_fn((void*)(b + 8), (void*)&e2, z) != 0;\n"
+           "  int r1 = ref(&a.value, &e1, z);\n"
+           "  int r2 = dec_fn((void*)&b.value, (void*)&e2, z) != 0;\n"
            "  if (r1 != r2) FAIL(\"ret\");\n"
            "  if (e1 != e2) FAIL(\"expected\");\n";
       break;
   }
-  s += "  if (memcmp(a, b, 32) != 0) FAIL(\"memory\");\n  }\n  puts(\"OK\");\n  return 0;\n}\n";
+  s += "  if (a.value != b.value || memcmp(a.before, b.before, sizeof a.before) != 0 || memcmp(a.after, b.after, sizeof a.after) != 0) FAIL(\"memory\");\n  }\n  puts(\"OK\");\n  return 0;\n}\n";
   return s;
 }
 
@@ -173,10 +176,28 @@ int main() {
     std::fputs("test_arm64_llsc_exec_native: missing required C compiler\n", stderr);
     return 1;
   }
-  char tmpl[] = "/tmp/hex-llsc-exec-XXXXXX";
-  const char* dir = mkdtemp(tmpl);
-  if (!dir) return 1;
-  const std::string d = dir;
+  auto usable_dir = [](char* tmpl) -> std::string {
+    const char* dir = mkdtemp(tmpl);
+    if (!dir) return {};
+    const std::string d = dir;
+    const std::string probe = d + "/probe";
+    if (write_file(probe, "#!/bin/sh\nexit 0\n") &&
+        chmod(probe.c_str(), 0700) == 0 &&
+        std::system(probe.c_str()) == 0) {
+      unlink(probe.c_str());
+      return d;
+    }
+    unlink(probe.c_str());
+    rmdir(d.c_str());
+    return {};
+  };
+  char tmp[] = "/tmp/hex-llsc-exec-XXXXXX";
+  std::string d = usable_dir(tmp);
+  if (d.empty()) {
+    char cwd[] = "./.hex-llsc-exec-XXXXXX";
+    d = usable_dir(cwd);
+  }
+  if (d.empty()) return 1;
   int failures = 0;
 
   for (const Case& c : kCases) {

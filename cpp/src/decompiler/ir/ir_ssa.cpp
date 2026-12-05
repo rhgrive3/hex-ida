@@ -1251,6 +1251,15 @@ HexStatus build_arm64_ssa(
           ++hops;
         }
       }
+      if ((bits == 32u || bits == 64u) && val < out->num_insts &&
+          out->insts[val].op == OP_NEON_INTRINSIC &&
+          out->insts[val].subop == IR_NEON_MOVI && out->insts[val].imm == 0ULL) {
+        IrInst zero = make_base_inst(OP_FP_MOV, bits, b, out->insts[val].pc);
+        zero.reg_class = REG_CLASS_VEC;
+        zero.vec_subview = bits == 32u ? VEC_SUB_S : VEC_SUB_D;
+        zero.subop = FP_MOV_IMM;
+        return add_inst(*out, zero);
+      }
       return val;
     };
 
@@ -2383,8 +2392,8 @@ HexStatus build_arm64_ssa(
                 IrInst diff = make_base_inst(OP_FP_SUB, d.width, b, d.pc);
                 diff.reg_class = REG_CLASS_VEC;
                 diff.vec_subview = d.vec_subview;
-                diff.src0 = read_vec(d.rn, 64u);
-                diff.src1 = read_vec(d.rm, 64u);
+                diff.src0 = read_vec(d.rn, d.width);
+                diff.src1 = read_vec(d.rm, d.width);
                 const uint32_t diff_id = add_inst(*out, diff);
                 if (diff_id == kNoVal) return HEX_ERR_OOM;
                 IrInst abs_ins = make_base_inst(OP_FP_ABS, d.width, b, d.pc);
@@ -2402,8 +2411,9 @@ HexStatus build_arm64_ssa(
               IrInst ins = make_base_inst(fop, d.width, b, d.pc);
               ins.reg_class = REG_CLASS_VEC;
               ins.vec_subview = d.vec_subview;
-              ins.src0 = read_vec(d.rn, 64u);
-              ins.src1 = read_vec(d.rm, 64u);
+              ins.src0 = read_vec(d.rn, d.width);
+              ins.src1 = read_vec(d.rm, d.width);
+              if (ins.src0 == kNoVal || ins.src1 == kNoVal) return HEX_ERR_OOM;
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
@@ -2635,7 +2645,7 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_SIMD_MOVI: {
-              if (d.imm_u == 0ULL && d.width == 64u) {
+              if (d.imm_u == 0ULL && d.vec_arrangement == ARR_1D) {
                 const bool is_64 = (d.vec_arrangement == ARR_1D || d.vec_arrangement == ARR_2D);
                 const uint8_t fp_w = is_64 ? 64u : 32u;
                 IrInst ins = make_base_inst(OP_FP_MOV, fp_w, b, d.pc);
@@ -3743,9 +3753,34 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         if (is_written_live_arg(sn.vec[r], REG_CLASS_VEC, r)) fp_count = r + 1u;
       // An inferred argument list is positional within each register bank.
       // Missing or call-clobbered values must stay explicit unknowns.
+      auto has_unknown_path = [&](uint32_t root) {
+        uint32_t work[64], seen[64], nwork = 1u, nseen = 0u;
+        work[0] = root;
+        while (nwork) {
+          const uint32_t id = work[--nwork];
+          if (id >= ni || fn.insts[id].dead || fn.insts[id].op == OP_CALL_CLOBBER) return true;
+          bool visited = false;
+          for (uint32_t j = 0u; j < nseen; ++j) if (seen[j] == id) { visited = true; break; }
+          if (visited) continue;
+          if (nseen == 64u) return true;
+          seen[nseen++] = id;
+          const IrInst& v = fn.insts[id];
+          if (v.op == OP_COPY) {
+            if (nwork == 64u) return true;
+            work[nwork++] = v.src0;
+          } else if (v.op == OP_PHI) {
+            if (!fn.phi_args || v.phi_cnt == 0u || v.phi_off > fn.num_phi_args ||
+                v.phi_cnt > fn.num_phi_args - v.phi_off) return true;
+            for (uint32_t p = 0u; p < v.phi_cnt; ++p) {
+              if (nwork == 64u) return true;
+              work[nwork++] = fn.phi_args[v.phi_off + p].val;
+            }
+          }
+        }
+        return false;
+      };
       auto append = [&](uint32_t id) {
-        uargs[ucnt++] = (id == kNoVal || id >= ni || fn.insts[id].dead ||
-                         fn.insts[id].op == OP_CALL_CLOBBER) ? kNoVal : id;
+        uargs[ucnt++] = has_unknown_path(id) ? kNoVal : id;
       };
       for (uint32_t r = 0u; r < gp_count; ++r) append(sn.gp[r]);
       for (uint32_t r = 0u; r < fp_count; ++r) append(sn.vec[r]);

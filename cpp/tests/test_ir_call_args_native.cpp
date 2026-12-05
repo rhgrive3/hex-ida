@@ -13,6 +13,7 @@
 #include "../src/decompiler/ir/ir_decompile.hpp"
 #include "../src/decompiler/ir/ir_ssa_call_abi.hpp"
 #include "../src/semantics/resident_ir.hpp"
+#include "../src/decompiler/ir_optimizer.hpp"
 
 using namespace hex::decompiler::ir;
 using hex::abi::Arm64AbiVariant;
@@ -371,6 +372,20 @@ static void test_resident_ir_5_plus_args() {
   CHECK(n == 7u);
   for (uint32_t i = 0u; i < 7u; ++i) {
     CHECK(collected[i] == mat.args[i].ir_value_id);
+  }
+  CHECK(store.run_cfg_and_ssa(h) == HEX_OK);
+  static uint8_t opt_scratch_buf[1024 * 1024];
+  hex::Arena opt_scratch;
+  opt_scratch.init_fixed(opt_scratch_buf, sizeof(opt_scratch_buf));
+  auto* mut = store.lookup_mut(h);
+  CHECK(mut != nullptr);
+  CHECK(hex::decomp::optimize_ir(*mut, opt_scratch, 4u, nullptr) == HEX_OK);
+  for (uint32_t i = 0u; i < 7u; ++i) {
+    uint32_t count = 0u;
+    for (uint32_t j = 0u; j < mut->header.inst_count; ++j) {
+      if (mut->insts[j].op == HEX_IR_OP_STATE_READ && mut->insts[j].dst_val == collected[i]) ++count;
+    }
+    CHECK(count == 1u);
   }
   CHECK(store.release(h) == HEX_OK);
 }

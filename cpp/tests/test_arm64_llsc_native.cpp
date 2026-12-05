@@ -136,13 +136,22 @@ int main() {
     CHECK_LL(!has(o, "clrex"));  // no monitor state in C: the CLREX is dropped
   }
   {
-    // 64-bit CAS with an in/out `expected` (clang -O2): same loop with relaxed orders.
+    // 32-bit CAS with an in/out `expected` (clang -O2): same loop with relaxed orders.
     const uint32_t w[] = {0xb9400029u, 0x885f7c08u, 0x6b09011fu, 0x540000c1u, 0x880a7c02u, 0x35ffff8au,
                           0x52800020u, 0x360000a0u, 0x14000005u, 0x2a1f03e0u, 0xd5033f5fu, 0x37000040u,
                           0xb9000028u, 0xd65f03c0u};
     const Out o = run(w);
     expect_lowered(o);
     CHECK_LL(has(o, "__ATOMIC_RELAXED") && !has(o, "__ATOMIC_ACQUIRE") && !has(o, "__ATOMIC_RELEASE"));
+  }
+  {
+    // Same in/out CAS contract with full 64-bit X registers and 8-byte memory.
+    const uint32_t w[] = {0xf9400029u, 0xc85f7c08u, 0xeb09011fu, 0x540000c1u, 0xc80a7c02u, 0x35ffff8au,
+                          0x52800020u, 0x360000a0u, 0x14000005u, 0x2a1f03e0u, 0xd5033f5fu, 0x37000040u,
+                          0xf9000028u, 0xd65f03c0u};
+    const Out o = run(w);
+    expect_lowered(o);
+    CHECK_LL(has(o, "(uint64_t*)") && has(o, "__ATOMIC_RELAXED"));
   }
   {
     // A CLREX after a recognized loop is dropped; every exclusive access is accounted for.

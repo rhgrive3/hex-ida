@@ -68,6 +68,7 @@ inline hex::abi::TypeDesc til_type_to_abi_desc(HexTypeId hid, const IrType& ty) 
   }
   if (ty.kind == TypeKind::STRUCT_OFFSET && ty.struct_offset == 0 && ty.bit_width > 0u) {
     td.is_pointer = hex::abi::TriBool::FALSE_VAL;
+    td.is_aggregate = hex::abi::TriBool::TRUE_VAL;
     td.bits = ty.bit_width;
     td.bytes = (ty.bit_width + 7u) / 8u;
     td.returns_value = true;
