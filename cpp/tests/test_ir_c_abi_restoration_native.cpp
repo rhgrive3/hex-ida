@@ -151,6 +151,57 @@ static void test_hfa_and_struct_packed_call_args_and_sret_x8() {
   CHECK(!validate_ir_v2_c_output(res).ok);  // synthetic aggregates are diagnostic only
 }
 
+static void test_ambiguous_variadic_order_is_rejected() {
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+  IrInst insts[4]{};
+  insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[1] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 1u, 64u);
+  insts[2] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0, 64u);
+  insts[3] = make_inst(OP_CALL, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[3].imm = 0x5000ULL;
+  insts[3].call_arg_cnt = 3u;
+  const uint32_t args[] = {0u, 1u, 2u};
+  uint32_t count = 4u;
+  BlockTerm terms[1]{};
+  terms[0].op = TERM_RET;
+  terms[0].val = 3u;
+  terms[0].succ_true = -1;
+  terms[0].succ_false = -1;
+  SsaCallSite site{};
+  site.call_inst_id = 3u;
+  site.target = 0x5000ULL;
+  site.has_proto = true;
+  site.partial = true;
+  site.variadic_order_unknown = true;
+  site.arg_count = 1u;
+  site.abi.arg_count = 1u;
+  site.abi.args[0].kind = hex::decomp::ir::CallArgBindingKind::REG;
+  site.abi.args[0].reg_count = 1u;
+  site.arg_value_ids[0] = 0u;
+  site.arg_piece_value_ids[0][0] = 0u;
+  site.abi.ret.kind = hex::decomp::ir::CallReturnKind::GPR1;
+  site.abi.ret.bits = 64u;
+  site.variadic_arg_count = 2u;
+  site.variadic_arg_ids[0] = 1u;
+  site.variadic_arg_ids[1] = 2u;
+  SsaCallAbiTable table{&site, 1u};
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &count;
+  in.inst_cap = 4u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.call_args = args;
+  in.call_arg_count = 3u;
+  in.call_abi = &table;
+  const IrCBackendResult res = run_ir_c_backend(arena, in);
+  CHECK(res.printed.ok);
+  CHECK(res.unknown_arg_count > 0u);
+  CHECK(!validate_ir_v2_c_output(res).ok);
+}
+
 static void test_gpr2_and_hfa_return_types() {
   static uint8_t arena_buf[256 * 1024];
   hex::Arena arena;
@@ -383,6 +434,7 @@ static void test_128bit_q_reg_ldp_stp_ldr_str_no_double_truncation() {
 int main() {
   test_hfa_and_struct_packed_call_args_and_sret_x8();
   test_gpr2_and_hfa_return_types();
+  test_ambiguous_variadic_order_is_rejected();
   test_ccmp_flags_and_shrink_wrapped_callee_saved();
   test_128bit_q_reg_ldp_stp_ldr_str_no_double_truncation();
 

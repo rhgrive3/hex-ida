@@ -969,7 +969,8 @@ struct LoweringCtx {
     uint32_t argc = 0u;
     const SsaCallSite* site = find_call_site(call_abi, idx);
     if (site && site->has_proto) {
-      bool saw_partial = false;
+      bool saw_partial = site->variadic_order_unknown;
+      if (site->variadic_order_unknown && unknown_arg_count) ++*unknown_arg_count;
       using RetKind = hex::decomp::ir::CallReturnKind;
       // The current synthetic aggregate types and pack calls are diagnostic,
       // not declarations of the callee's real source-language aggregate.

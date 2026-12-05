@@ -403,6 +403,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             }
           }
         }
+        const uint32_t gp_tail_count = s.variadic_arg_count;
         for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
           if ((s.abi.fp_arg_mask & (1u << v)) == 0u &&
               is_written_variadic_arg(fn, snap->vec[v], REG_CLASS_VEC, v)) {
@@ -410,6 +411,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               s.variadic_arg_ids[s.variadic_arg_count++] = snap->vec[v];
             }
           }
+        }
+        // Register assignment preserves order within each bank, not between banks.
+        // Keep both banks for SSA liveness/diagnostics, but never certify this
+        // guessed concatenation as the original source argument order.
+        if (gp_tail_count != 0u && s.variadic_arg_count > gp_tail_count) {
+          s.variadic_order_unknown = true;
+          partial = true;
         }
       }
     }

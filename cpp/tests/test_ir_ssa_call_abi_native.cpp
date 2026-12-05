@@ -316,6 +316,34 @@ static void test_variadic_darwin() {
   CHECK(s2.arg_value_ids[1] == def_at(b2.fn, 1u));
 }
 
+// Inferred anonymous GP and FP arguments cannot be ordered from register banks.
+static void test_variadic_mixed_bank_order() {
+  const int32_t delta = 0x100;
+  const uint32_t prog[] = {
+      enc_movz(0u, 0x700u),
+      enc_movz(9u, 0x3ff0u),
+      enc_fmov_d_x(0u, 9u),
+      enc_movz(1u, 7u),
+      enc_bl(delta),
+      enc_ret(),
+  };
+  TypeDesc args[1] = {t_ptr("const char *")};
+  ProtoEntry e{bl_target(4u, delta), make_proto(args, 1u)};
+  e.proto.variadic = true;
+  e.proto.fixed_param_count = 1;
+  e.proto.has_return = true;
+  e.proto.ret = t_int("int32_t", 32u);
+  ProtoTable pt{&e, 1u, 0u};
+  Built b;
+  build(b, prog, 6u, false, Arm64AbiVariant::AAPCS64, &pt);
+  CHECK(b.table.count == 1u);
+  const SsaCallSite& site = b.table.sites[0];
+  CHECK(site.has_proto && site.partial && site.variadic_order_unknown);
+  CHECK(site.variadic_arg_count == 2u);
+  CHECK(site.variadic_arg_ids[0] == def_at(b.fn, 3u));
+  CHECK(site.variadic_arg_ids[1] == def_at(b.fn, 2u));
+}
+
 // ---------------------------------------------------------------------------
 // 4. Two doubles / HFA {double,double}: d0, d1 bound.
 // ---------------------------------------------------------------------------
@@ -833,6 +861,7 @@ int main() {
   test_five_int_args(false);
   test_five_int_args(true);
   test_variadic_darwin();
+  test_variadic_mixed_bank_order();
   test_doubles_and_hfa();
   test_no_proto();
   test_blr();
