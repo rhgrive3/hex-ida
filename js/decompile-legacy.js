@@ -2409,7 +2409,7 @@ function condText(cond, ctx) {
     }
     if (cond.cmp.op === 'subs' && cond.cmp.inPlaceDst &&
         /^(eq|ne|mi|pl|lt|le|gt|ge)$/.test(cond.cc)) {
-      const lhs = cond.cmp.bits === 32 ? '(int32)(' + cond.cmp.inPlaceDst + ')' : cond.cmp.inPlaceDst;
+      const lhs = '(' + (cond.cmp.bits === 32 ? 'int32' : 'int64') + ')(' + cond.cmp.inPlaceDst + ')';
       const cmpOp = cond.cc === 'mi' ? '<' : cond.cc === 'pl' ? '>=' : op;
       return lhs + ' ' + cmpOp + ' 0';
     }
@@ -2419,12 +2419,19 @@ function condText(cond, ctx) {
       if (cond.cmp.right === '0' || cond.cmp.right === '#0') {
         return '(' + castTy + ')(' + cond.cmp.left + ') ' + rel;
       }
-      return '((' + castTy + ')(' + cond.cmp.left + ') - (' + castTy + ')(' + cond.cmp.right + ')) ' + rel;
+      const uTy = cond.cmp.bits === 32 ? 'uint32' : 'uint64';
+      return '(' + castTy + ')((' + uTy + ')(' + cond.cmp.left + ') - (' + uTy + ')(' + cond.cmp.right + ')) ' + rel;
     }
     if (/^(< 0|>= 0)$/.test(op)) return cond.cmp.left + ' ' + op;
     if (/^(lo|ls|hi|hs|cc|cs)$/.test(cond.cc) && cond.cmp.op !== 'fcmp' && cond.cmp.op !== 'fcmpe') {
       const uTy = cond.cmp.bits === 32 ? 'uint32' : 'uint64';
       return '(' + uTy + ')(' + cond.cmp.left + ') ' + op + ' (' + uTy + ')(' + cond.cmp.right + ')';
+    }
+    if (/^(lt|le|gt|ge)$/.test(cond.cc) && cond.cmp.op !== 'fcmp' && cond.cmp.op !== 'fcmpe') {
+      const ty = cond.cmp.bits === 32 ? 'int32' : 'int64';
+      const operand = value => /^-?[0-9]+$/.test(value) && Number(value) >= -2147483647 &&
+        Number(value) <= 2147483647 ? value : '(' + ty + ')(' + value + ')';
+      return operand(cond.cmp.left) + ' ' + op + ' ' + operand(cond.cmp.right);
     }
     return cond.cmp.left + ' ' + op + ' ' + cond.cmp.right;
   }
@@ -3181,7 +3188,10 @@ function statementFor(insn, ctx, node, state) {
           ? rawSrc
           : (/^\(uint64\)/.test(rawSrc) ? rawSrc : '(uint64)' + (/^[A-Za-z_]\w*$/.test(rawSrc) ? rawSrc : '(' + rawSrc + ')'));
       } else {
-        src = operandText(insn.ops[1], ctx, insn);
+        const srcOp = insn.ops[1];
+        const srcIs32 = srcOp?.bits === 32 || srcOp?.width === 32 || /^w\d+$/i.test(srcOp?.name || srcOp?.text || '');
+        const raw = operandText(srcOp, ctx, insn);
+        src = '(' + (srcIs32 ? 'int32' : 'int64') + ')(' + raw + ')';
       }
     } else if (base === 'fcvtzs' || base === 'fcvtzu') {
       to = (base === 'fcvtzs' ? 'int' : 'uint') + (operandBits === 32 ? '32' : '64');

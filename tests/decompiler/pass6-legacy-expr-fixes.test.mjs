@@ -266,3 +266,30 @@ test('Fix 4b (idx=1086): widens smull/umull operands to 64-bit to avoid 32-bit s
     checkGccSyntax(code, 'umull>>34', ['-Werror=shift-count-overflow']);
   }
 });
+
+test('legacy signed consumers reinterpret modular integer results at their source width', () => {
+  const {model, opts} = makeLegacyModel([
+    'sdiv x8, x0, x1',
+    'add x8, x8, #1',
+    'cmp x8, #0',
+    'b.lt #0x100018',
+    'mov x0, #0',
+    'ret',
+    'mov x0, #1',
+    'ret',
+  ]);
+  const branch = decompiledText(decompileLegacy(model, opts));
+  assert.match(branch, /\(int64\)/, branch);
+  checkGccSyntax(branch, 'signed-64-bit-branch');
+  for (const [reg, ty] of [['x', 'int64'], ['w', 'int32']]) {
+    const fp = makeLegacyModel([
+      'sdiv ' + reg + '8, ' + reg + '0, ' + reg + '1',
+      'neg ' + reg + '8, ' + reg + '8',
+      'scvtf d0, ' + reg + '8',
+      'ret',
+    ]);
+    const code = decompiledText(decompileLegacy(fp.model, fp.opts));
+    assert.match(code, new RegExp('\\(double\\)\\(' + ty + '\\)'), code);
+    checkGccSyntax(code, 'signed-to-fp-' + reg);
+  }
+});
