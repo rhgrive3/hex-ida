@@ -87,7 +87,10 @@ jobs:
       }}
     concurrency:
       group: final-head-admission-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.event.sha || inputs.pr_number || github.run_id }}
-      cancel-in-progress: true
+      # Finish the running evaluator; GitHub replaces older pending jobs in
+      # this SHA group with the latest event. Every evaluator reads live
+      # evidence, so superseded events need no separate runner.
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -565,13 +565,14 @@ export async function admitPullRequest({
     }
     const { data: finalPr } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
     if (finalPr.state !== 'open' || finalPr.head?.sha !== headSha || finalPr.base?.ref !== defaultBranch) return { outcome: 'moved' };
-    if (shouldPublishFinalHeadAdmission({ result, statuses: evidence.statuses })) {
+    const needsPublication = shouldPublishFinalHeadAdmission({ result, statuses: evidence.statuses });
+    if (needsPublication) {
       await publish(github, { owner, repo, headSha, state: result.state, description: result.description, targetUrl });
     } else {
       core?.info?.('Identical authoritative admission status already exists for this exact head.');
     }
     writeSummary(core, pr, headSha, result);
-    return { outcome: 'published', result };
+    return { outcome: needsPublication ? 'published' : 'unchanged', result };
   } catch (error) {
     try {
       await publish(github, {
@@ -656,7 +657,15 @@ export async function runFinalHeadAdmissionController({ github, context, core, d
     github, core, owner, repo, defaultBranch, pr, triggeringHead, targetUrl, config,
   });
   await core?.summary?.write?.();
-  if (outcome.result?.state === 'failure') core?.setFailed?.(outcome.result.description);
-  else if (outcome.result?.state === 'pending') core?.notice?.(outcome.result.description);
+  if (outcome.result?.state === 'failure') {
+    // The authoritative exact-head status remains red and the summary lists
+    // every blocker. Do not repeat an identical automatic rejection as a
+    // new controller failure; explicit manual checks still fail visibly.
+    if (outcome.outcome === 'unchanged' && eventName !== 'workflow_dispatch') {
+      core?.warning?.(`Admission remains blocked (unchanged): ${outcome.result.description}`);
+    } else {
+      core?.setFailed?.(outcome.result.description);
+    }
+  } else if (outcome.result?.state === 'pending') core?.notice?.(outcome.result.description);
   return outcome;
 }

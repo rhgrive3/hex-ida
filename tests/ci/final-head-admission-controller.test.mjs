@@ -289,6 +289,7 @@ test('workflow keeps event-driven re-evaluation; schedule is only a backstop', (
   }
   assert.doesNotMatch(workflow, /^      - C\+\+ Native Tests$/m, 'unescaped + in workflow_run filter triggers startup_failure');
   assert.match(workflow, /sweep:\n    name: exact-head-admission-sweep/);
+  assert.match(workflow, /group: final-head-admission-\$\{\{[^\n]+\}\}\n(?:      #[^\n]*\n)*      cancel-in-progress: false/, 'same-head bursts must not interrupt active publication');
 });
 
 test('review blocker arriving during confirmation prevents stale admission success', async () => {
@@ -301,4 +302,35 @@ test('fresh CI does not hide reopened review threads during a sweep', async () =
   const fake = fakeGithub({ pr: openPr(), statusesSeq: [[...greenStatuses(), status(FINAL_HEAD_ADMISSION_CONTEXT, 'success', T2, 'github-actions[bot]')]], checksSeq: [greenChecks()], threads: 1 });
   await runFinalHeadAdmissionController({ github: fake.github, context: ctx('schedule'), core: quietCore });
   assert.deepEqual(fake.published.map((item) => item.state), ['failure']);
+});
+
+for (const eventName of ['status', 'workflow_run', 'workflow_dispatch']) {
+  test(`unchanged blocked admission: ${eventName}`, async () => {
+    const reason = 'CI status failed: ' + REQUIRED_STATUS_CONTEXTS[0];
+    const rejected = { ...status(FINAL_HEAD_ADMISSION_CONTEXT, 'failure', T2, 'github-actions[bot]'), description: reason };
+    const fake = fakeGithub({ pr: openPr(), statusesSeq: [[...greenStatuses(), status(REQUIRED_STATUS_CONTEXTS[0], 'failure', T1), rejected]], checksSeq: [greenChecks()] });
+    const failures = [], warnings = [];
+    const core = { ...quietCore, setFailed: (message) => failures.push(message), warning: (message) => warnings.push(message) };
+    const payload = eventName === 'status' ? { sha: HEAD } : eventName === 'workflow_run' ? { workflow_run: { head_sha: HEAD, pull_requests: [{ number: 42 }] } } : {};
+    const outcome = await runFinalHeadAdmissionController({ github: fake.github, context: ctx(eventName, payload), core, dispatchPrNumber: eventName === 'workflow_dispatch' ? '42' : '' });
+    assert.equal(outcome.outcome, 'unchanged');
+    assert.equal(outcome.result.state, 'failure');
+    assert.equal(fake.published.length, 0);
+    assert.equal(failures.length, eventName === 'workflow_dispatch' ? 1 : 0);
+    assert.equal(warnings.length, eventName === 'workflow_dispatch' ? 0 : 1);
+  });
+}
+test('a newly blocked automatic evaluation still publishes red and fails', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [[...greenStatuses(), status(REQUIRED_STATUS_CONTEXTS[0], 'failure', T1), status(FINAL_HEAD_ADMISSION_CONTEXT, 'success', T0, 'github-actions[bot]')]], checksSeq: [greenChecks()] });
+  const failures = [];
+  const outcome = await runFinalHeadAdmissionController({ github: fake.github, context: ctx('status', { sha: HEAD }), core: { ...quietCore, setFailed: (message) => failures.push(message) } });
+  assert.equal(outcome.outcome, 'published');
+  assert.deepEqual(fake.published.map((item) => item.state), ['failure']);
+  assert.equal(failures.length, 1);
+});
+test('an automatic pending rerun revokes previously green admission', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [[...greenStatuses(), status(REQUIRED_STATUS_CONTEXTS[0], 'pending', T1), status(FINAL_HEAD_ADMISSION_CONTEXT, 'success', T0, 'github-actions[bot]')]], checksSeq: [greenChecks()] });
+  const outcome = await runFinalHeadAdmissionController({ github: fake.github, context: ctx('status', { sha: HEAD }), core: quietCore });
+  assert.equal(outcome.result.state, 'pending');
+  assert.deepEqual(fake.published.map((item) => item.state), ['pending']);
 });
