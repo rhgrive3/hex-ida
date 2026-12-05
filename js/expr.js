@@ -168,7 +168,7 @@ export function same(a, b) {
         stack.push([x.a, y.a]);
         break;
       case 'bin':
-        if (x.op !== y.op) return false;
+        if (x.op !== y.op || (x.bits || 64) !== (y.bits || 64)) return false;
         stack.push([x.b, y.b], [x.a, y.a]);
         break;
       case 'call': if (x.row !== y.row) return false; break;
@@ -1519,11 +1519,7 @@ export function foldMagic(n, depth, memo = new Map()) {
       if (fixed) { memo.set(n, fixed); return fixed; }
     }
     const a = foldMagic(n.a, d, memo), b = foldMagic(n.b, d, memo);
-    if (n.op === 'add') {
-      const kept = dropSignFix(a, b) || dropSignFix(b, a);
-      if (kept) { memo.set(n, kept); return kept; }
-    }
-    const cur = (a === n.a && b === n.b) ? n : node('bin', { op: n.op, a, b });
+    const cur = (a === n.a && b === n.b) ? n : { ...n, a, b };
     const solo = soloMagic(cur);
     res = solo || cur;
   } else if (n.k === 'un') {
@@ -1543,14 +1539,14 @@ export function foldMagic(n, depth, memo = new Map()) {
 /** 右へずらす連なりを 1 つにまとめる。`(X >> 32) >> 5` は `X >> 37`。 */
 function unwrapShift(n) {
   if (!n || n.k !== 'bin' || (n.op !== 'shr' && n.op !== 'sar')) return null;
-  const expectedOp = n.op;
+  const expectedOp = n.op, bits = n.bits || 64;
   let inner = n, shift = 0n;
-  while (inner && inner.k === 'bin' && inner.op === expectedOp) {
+  while (inner && inner.k === 'bin' && inner.op === expectedOp && (inner.bits || 64) === bits) {
     const k = constOf(inner.b);
-    if (k == null || k <= 0n) break;
+    if (k == null || k <= 0n || k >= BigInt(bits)) break;
     shift += k;
     inner = inner.a;
-    if (shift > 96n) return null;
+    if (shift >= BigInt(bits)) return null;
   }
   return shift > 0n ? { inner, shift } : null;
 }
@@ -1558,10 +1554,16 @@ function unwrapShift(n) {
 /** 符号直しの付かない、素の「掛けてずらす」割り算。 */
 function soloMagic(n) {
   if (!n || n.k !== 'bin') return null;
-  if (n.op !== 'shr' && n.op !== 'sar') return null;
+  // A signed arithmetic shift is a floor quotient, not a truncating C division.
+  // Preserve it until signFix sees the actual matching correction instruction.
+  if (n.op !== 'shr') return null;
   const u = unwrapShift(n);
   if (!u) return null;
-  return asMagicDivision(u.inner, u.shift, n.op === 'shr' ? 'udiv' : 'sdiv');
+  const signedProduct = magicProduct(u.inner);
+  if (signedProduct?.n?.op === 'sxt64') return null;
+  if (u.inner.op === 'smulh' || (u.inner.op === 'add' &&
+      (u.inner.a?.op === 'smulh' || u.inner.b?.op === 'smulh'))) return null;
+  return asMagicDivision(u.inner, u.shift, 'udiv');
 }
 
 function stripPatternUxt32(n) {
@@ -1578,13 +1580,13 @@ function signFix(shifted, signBit) {
   if (shifted.k !== 'bin' || (shifted.op !== 'sar' && shifted.op !== 'mul')) return null;
   if (signBit.k !== 'bin' || signBit.op !== 'shr') return null;
   const w = constOf(signBit.b);
-  if (w !== 63n && w !== 31n) return null;
+  if (w !== BigInt((signBit.bits || 64) - 1)) return null;
 
   // 右へずらしている側の中身と、ずらし幅
   let inner = shifted, shift = 0n;
   if (shifted.op === 'sar') {
     const s = constOf(shifted.b);
-    if (s == null) return null;
+    if (s == null || s <= 0n || s >= BigInt(shifted.bits || 64)) return null;
     inner = stripPatternUxt32(shifted.a); shift = s;
   } else {
     // shl → mul に直したあとに sar が消えている形は扱わない
@@ -1602,12 +1604,15 @@ function signFix(shifted, signBit) {
    */
   const chain = unwrapShift(inner);
   if (chain) {
-    // A logical shift of a negative 64-bit product has already removed its sign.
-    // Without a proven narrower signed view, it cannot be merged with ASR.
-    if (inner.op !== shifted.op && magicProduct(chain.inner)?.m < 0n) return null;
+    // Only LSR64 #32 followed by ASR32 reinterprets the extracted high word
+    // with its original sign. LSR64 followed by ASR64 has lost that sign.
+    if (inner.op !== shifted.op || (inner.bits || 64) !== (shifted.bits || 64)) {
+      if (inner.op !== 'shr' || (inner.bits || 64) !== 64 || shifted.bits !== 32 ||
+          constOf(inner.b) !== 32n || chain.shift !== 32n) return null;
+    } else if (shifted.bits === 32) return null;
     inner = chain.inner; shift += chain.shift;
-  }
-  if (!same(dropSignExt(inner), dropSignExt(signBit.a))) return null;
+  } else if (shifted.bits === 32) return null;
+  if (!same(inner, signBit.a)) return null;
 
   const product = w === 63n && shift >= 32n && shift <= 63n ? magicProduct(inner) : null;
   if (product && product.m >= -0x80000000n && product.m < 0n
@@ -1625,59 +1630,6 @@ function signFix(shifted, signBit) {
   if (div) return div;
   /* Post-shift sign-bit addition `(x >> shift) + (x >>> 63)` is not equivalent
    * to signed division `x / (1 << shift)` for negative multiples of `2^shift`. */
-  return null;
-}
-
-/**
- * 割り算に戻したあとに残った符号直しの項を落とす。
- *
- * @param kept     残す側（すでに割り算になっている式）
- * @param signTerm `X >> 63` の形をしているはずの項
- * @returns kept（落としてよいとき） | null
- */
-function dropSignFix(kept, signTerm) {
-  if (!kept || !signTerm) return null;
-  if (signTerm.k !== 'bin' || signTerm.op !== 'shr') return null;
-  const w = constOf(signTerm.b);
-  if (w !== 63n && w !== 31n) return null;
-  /* 符号を見ている相手は、魔法数を掛けた積でなければならない。 */
-  const src = magicSource(signTerm.a);
-  // A negative SMULL product's recovered quotient already includes correction.
-  // SMULH + input is different: its signed high-half multiplier can be negative
-  // even though the effective multiplier is positive and needs the correction.
-  if (!src || magicProduct(signTerm.a)?.m < 0n) return null;
-  /* その同じ値を割っている割り算が、残す側に本当にあることを確かめる。 */
-  let hit = false;
-  const want = dropSignExt(src.n);
-  walk(kept, (x) => {
-    if (x.k === 'bin' && (x.op === 'sdiv' || x.op === 'udiv') &&
-        same(dropSignExt(x.a), want)) hit = true;
-  });
-  return hit ? kept : null;
-}
-
-/**
- * 「魔法数を掛けた積」の 3 つの形を、どれでも受ける。
- *
- *   smulh(n, M)              64 ビットの上位だけを取る形
- *   n * M                    smull で 64 ビットの積を作る形
- *   smulh(n, M) + n          M が 2^63 以上のときの補正つき
- *
- * 3 つめを取りこぼしていたころ、÷100 の段が 8 か所そろって
- * `result = x8_3 / 100 + (x8_4 >> 63);` のまま出ていた。
- */
-function magicSource(n) {
-  if (!n) return null;
-  const hi = magicHigh(n);
-  if (hi) return hi;
-  const prod = magicProduct(n);
-  if (prod) return prod;
-  if (n.k === 'bin' && n.op === 'add') {
-    const a = magicHigh(n.a);
-    if (a && same(dropSignExt(a.n), dropSignExt(n.b))) return a;
-    const b = magicHigh(n.b);
-    if (b && same(dropSignExt(b.n), dropSignExt(n.a))) return b;
-  }
   return null;
 }
 

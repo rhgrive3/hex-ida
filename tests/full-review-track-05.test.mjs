@@ -256,14 +256,22 @@ test('negative high-half multiplier with add-self retains the signed /7 correcti
     ['asr', [x(10), x(8), imm(2n)]],
     ['lsr', [x(11), x(8), imm(63n)]],
     ['add', [x(0), x(10), x(11)]],
+    ['add', [x(0), x(0), x(11)]],
   ].map(([mnemonic, ops], row) => ({
     mnemonic, ops, row, address:0x1000n + 4n * BigInt(row),
     reads:ops.slice(1).filter(o => o.k === 'reg').map(o => 'x' + o.num),
     writes:['x' + ops[0].num],
   }));
-  const result = buildValues({ instructions, calls:[] }).defAt(5, 'x0');
+  const graph = buildValues({ instructions, calls:[] });
+  assert.equal(graph.defAt(3, 'x10').op, 'sar');
+  const result = graph.defAt(5, 'x0');
   assert.equal(result.op, 'sdiv');
   assert.equal(result.b.v, 7n);
+  assert.equal(graph.defAt(6, 'x0').op, 'add');
+  const input = regNode('x0');
+  const product = bin('add', bin('smulh', input, constNode(BigInt.asIntN(64, 0x924924924924924An)), 64), input, 64);
+  const sign = bin('shr', product, constNode(63n), 64);
+  assert.equal(foldMagic(bin('add', bin('sdiv', input, constNode(7n), 64), sign, 64)).op, 'add');
   const magic = BigInt.asIntN(64, 0x924924924924924An);
   for (const n of [-(1n << 63n), -15n, -7n, -1n, 0n, 1n, 7n, 15n, (1n << 63n) - 1n]) {
     const t = ((n * magic) >> 64n) + n;
