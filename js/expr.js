@@ -121,7 +121,12 @@ function depthOf(n, d, memo = new Map()) {
 /** 深すぎる／大きすぎる式は、そのレジスタの名前に戻す（嘘をつくよりよい）。 */
 function bounded(n, reg, row) {
   if (!n) return regNode(reg, row);
-  if (depthOf(n, 0) > MAX_DEPTH || sizeOf(n) > MAX_NODES) return regNode(reg, row);
+  if (depthOf(n, 0) > MAX_DEPTH || sizeOf(n) > MAX_NODES) {
+    // Keep the cut definition so sign-fix folding can still see a magic division.
+    const cut = regNode(reg, row);
+    cut.cutDef = n;
+    return cut;
+  }
   return n;
 }
 
@@ -1577,6 +1582,9 @@ function stripPatternUxt32(n) {
 function signFix(shifted, signBit) {
   shifted = stripPatternUxt32(shifted);
   signBit = stripPatternUxt32(signBit);
+  // A sign-bit register whose source was clobbered later keeps its definition in prevDef.
+  if (signBit?.k === 'reg' && (signBit.prevDef || signBit.cutDef)) signBit = stripPatternUxt32(signBit.prevDef || signBit.cutDef);
+  if (shifted?.k === 'reg' && shifted.cutDef) shifted = stripPatternUxt32(shifted.cutDef);
   if (!shifted || !signBit) return null;
   if (shifted.k !== 'bin' || (shifted.op !== 'sar' && shifted.op !== 'mul')) return null;
   if (signBit.k !== 'bin' || signBit.op !== 'shr') return null;
@@ -1613,6 +1621,10 @@ function signFix(shifted, signBit) {
     } else if (shifted.bits === 32) return null;
     inner = chain.inner; shift += chain.shift;
   } else if (shifted.bits === 32) return null;
+  // The sign-bit source may be a register whose defining expression was evicted or cut.
+  const signSrc = signBit.a?.k === 'reg' && (signBit.a.prevDef || signBit.a.cutDef)
+    ? stripPatternUxt32(signBit.a.prevDef || signBit.a.cutDef) : null;
+  if (signSrc && !same(inner, signBit.a) && same(inner, signSrc)) signBit = { ...signBit, a: signSrc };
   const sameShiftSign = shifted.op === 'sar' &&
     (shifted.bits || 64) === (signBit.bits || 64) &&
     same(shifted, signBit.a);
