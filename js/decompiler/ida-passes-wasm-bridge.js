@@ -20,9 +20,7 @@ export const HEX_IDA_INT_SIGNED               = 1 << 8;
 export const HEX_IDA_SUBST_SKIP_MEMBER = 1 << 0;
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
-// Statement simplification marshals every typed local per call; reuse the bytes.
-const nameBytes = new Map(), encodeName = (s) => nameBytes.get(s) ?? (nameBytes.size > 65536 && nameBytes.clear(), nameBytes.set(s, textEncoder.encode(s)).get(s));
+const textDecoder = new TextDecoder(), nameBytes = new Map(), encodeName = (s) => nameBytes.get(s) ?? (nameBytes.size > 65536 && nameBytes.clear(), nameBytes.set(s, textEncoder.encode(s)).get(s)); // reuse local-name bytes
 
 const getWasmExports = (opts = null, exportName = 'hex_ida_classify_expr') => sharedGetWasmExports('ida_passes', exportName, opts);
 
@@ -179,10 +177,7 @@ export function writesAnywhereWasm(code, name, opts = null) {
 export function replaceIdentsWasm(code, map, opts = null) {
   const ex = getWasmExports(opts, 'hex_ida_subst_ident');
   if (!ex) return null;
-  if (!code || !map || map.size === 0) return code;
-  // The kernel only rewrites whole [A-Za-z0-9_] tokens, so marshal just the pairs
-  // this code can hit instead of re-encoding a whole-function rename map per line.
-  if (map.size > 16) map = new Map([...new Set(String(code).match(/\w+/g))].filter((w) => map.has(w)).map((w) => [w, map.get(w)]));
+  if (!code || !map || map.size === 0) return code; else if (map.size > 16) map = new Map([...new Set(String(code).match(/\w+/g))].filter((w) => map.has(w)).map((w) => [w, map.get(w)])); // kernel rewrites only whole \w tokens: marshal hit pairs only
   try {
     const cb = textEncoder.encode(code);
     const pairCount = map.size;

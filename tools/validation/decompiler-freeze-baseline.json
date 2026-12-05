@@ -1,7 +1,7 @@
 {
   "version": 1,
   "targetDir": "js/decompiler",
-  "totalLines": 103319,
+  "totalLines": 103314,
   "totalFiles": 99,
   "files": {
     "js/decompiler/address-semantics.js": 87,
@@ -89,7 +89,7 @@
     "js/decompiler/provenance.js": 87,
     "js/decompiler/rewrite/engine.js": 375,
     "js/decompiler/rewrite/rules.js": 505,
-    "js/decompiler/semantic-core.js": 5645,
+    "js/decompiler/semantic-core.js": 5640,
     "js/decompiler/semantic-views.js": 560,
     "js/decompiler/semantic.js": 126,
     "js/decompiler/string-literals.js": 272,
