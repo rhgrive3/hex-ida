@@ -293,3 +293,24 @@ test('legacy signed consumers reinterpret modular integer results at their sourc
     checkGccSyntax(code, 'signed-to-fp-' + reg);
   }
 });
+
+test('in-place SUBS signed branches compare the captured input operands, not the wrapped result', () => {
+  for (const reg of ['x', 'w']) {
+    for (const cc of ['lt', 'le', 'gt', 'ge']) {
+      const {model, opts} = makeLegacyModel([
+        'ldr ' + reg + '8, [x0]',
+        'subs ' + reg + '8, ' + reg + '8, ' + reg + '1',
+        'b.' + cc + ' #0x100014',
+        'mov x0, #0',
+        'ret',
+        'mov x0, #1',
+        'ret',
+      ]);
+      const code = decompiledText(decompileLegacy(model, opts));
+      assert.match(code, /__hex_subs_l1\s*=/, code);
+      assert.match(code, /__hex_subs_r1\s*=/, code);
+      assert.match(code, /\(int(?:32|64)\)__hex_subs_l1\s*(?:<=|>=|<|>)\s*\(int(?:32|64)\)__hex_subs_r1/, code);
+      checkGccSyntax(code, 'in-place-subs-' + reg + '-' + cc);
+    }
+  }
+});

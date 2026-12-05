@@ -110,7 +110,18 @@ export function decompile(model, opts) {
   const rt = (o.notes && o.notes.typeOf(o.addr, 'ret')) || (types.ret ? types.ret.type : 'void');
   ctx.callerReturnType = rt === 'unknown' ? 'int64' : rt;
   ctx.callerIsVoid = /^void\s*$/i.test(ctx.callerReturnType);
+  ctx.signedSubsSnapshots = new Map();
   const cfg = buildFlow(model, ctx);
+  // Discover flag consumers before emitting their producer blocks. A branch
+  // may be in another block, and conditional selects may be emitted later.
+  for (const n of cfg.nodes) if (n.cond) condText(n.cond, ctx);
+  for (const insn of insns) {
+    if (!/^(csel|csinc|csinv|csneg|cset|csetm|cinc|cinv|cneg)$/.test(insn.mnemonic || '')) continue;
+    const cc = insn.ops?.at(-1);
+    if (cc?.k === 'cond' && /^(lt|le|gt|ge)$/.test(cc.text)) {
+      condText({ kind:'flag', cc:cc.text, cmp:findCompare(insn, ctx) }, ctx);
+    }
+  }
 
   /* どのラベルが本当に要るかは、構造化してみないと分からない。
      まず本体を組み立て、そのあとで使われたラベルだけを差し込む。 */
@@ -559,6 +570,14 @@ function decideMaterial(model, vg) {
 
   for (const insn of insns) {
     for (const r of insn.reads) bump(vg.at(insn.row, r), insn.row);
+    // A pre-write operand may be read both by the arithmetic result and
+    // by the saved comparison. Materialize it once, especially loads.
+    if ((insn.mnemonic || '').toLowerCase() === 'subs') {
+      const d = regOf(insn.ops?.[0]);
+      if (d && d !== 'zr' && (d === regOf(insn.ops?.[1]) || d === regOf(insn.ops?.[2]))) {
+        for (const r of insn.reads) bump(vg.at(insn.row, r), insn.row);
+      }
+    }
     if (insn.isTailCall || insn.tailCall) {
       for (let a = 0; a <= 7; a++) {
         bump(vg.at(insn.row, 'x' + a), insn.row);
@@ -2407,8 +2426,19 @@ function condText(cond, ctx) {
       if (cond.cc === 'lt') return '!(' + cond.cmp.left + ' >= ' + cond.cmp.right + ')';
       if (cond.cc === 'le') return '!(' + cond.cmp.left + ' > ' + cond.cmp.right + ')';
     }
+    if (cond.cmp.op === 'subs' && /^(lt|le|gt|ge)$/.test(cond.cc)) {
+      const p = cond.cmp.cmpInsn;
+      const d = regOf(p?.ops?.[0]);
+      if (d && d !== 'zr' && (d === regOf(p.ops[1]) || d === regOf(p.ops[2]))) {
+        const snapshot = signedSubsSnapshot(cond.cmp, ctx);
+        if (snapshot) {
+          const ty = snapshot.bits === 32 ? 'int32' : 'int64';
+          return '(' + ty + ')' + snapshot.left + ' ' + op + ' (' + ty + ')' + snapshot.right;
+        }
+      }
+    }
     if (cond.cmp.op === 'subs' && cond.cmp.inPlaceDst &&
-        /^(eq|ne|mi|pl|lt|le|gt|ge)$/.test(cond.cc)) {
+        /^(eq|ne|mi|pl)$/.test(cond.cc)) {
       const lhs = '(' + (cond.cmp.bits === 32 ? 'int32' : 'int64') + ')(' + cond.cmp.inPlaceDst + ')';
       const cmpOp = cond.cc === 'mi' ? '<' : cond.cc === 'pl' ? '>=' : op;
       return lhs + ' ' + cmpOp + ' 0';
@@ -2437,6 +2467,42 @@ function condText(cond, ctx) {
   }
   void ctx;
   return '/* ' + (cond.text || '?') + ' */ 1';
+}
+
+// Capture pre-write values at the SUBS instruction, rather than comparing
+// the wrapped result against zero (which drops the overflow flag).
+function signedSubsSnapshot(cmp, ctx) {
+  if (!ctx?.signedSubsSnapshots || !Number.isSafeInteger(cmp.row) || cmp.row < 0) return null;
+  const old = ctx.signedSubsSnapshots.get(cmp.row);
+  if (old) return old;
+  const p = cmp.cmpInsn;
+  const bits = cmp.bits === 32 ? 32 : 64;
+  const left = operandText(p.ops[1], ctx, p, { unsigned:true });
+  let right = operandText(p.ops[2], ctx, p, { unsigned:true });
+  const sh = p.ops[2]?.k === 'reg' ? p.ops[2].shift : null;
+  if (sh) {
+    const amount = Number(sh.amount ?? 0);
+    const u = 'uint' + bits + '_t';
+    const si = 'int' + bits + '_t';
+    const ext = /^(s|u)xt([bhwx])$/.exec(sh.op);
+    if (ext) {
+      const width = {b:8,h:16,w:32,x:64}[ext[2]];
+      const et = (ext[1] === 's' ? 'int' : 'uint') + width + '_t';
+      right = '(' + u + ')((' + (ext[1] === 's' ? si : u) + ')((' + et + ')(' + right + ')))';
+      if (amount) right = '(' + right + ' << ' + amount + ')';
+    } else if (sh.op === 'ror') {
+      right = rorExpr('(' + u + ')(' + right + ')', amount, bits);
+    } else if (sh.op === 'lsl' || sh.op === 'lsr' || sh.op === 'asr') {
+      right = '((' + (sh.op === 'asr' ? si : u) + ')(' + right + ') ' +
+        shiftOp(sh.op) + ' ' + amount + ')';
+    } else return null;
+  }
+  const snapshot = {
+    bits, left:'__hex_subs_l' + cmp.row, right:'__hex_subs_r' + cmp.row,
+    leftExpr:left, rightExpr:right,
+  };
+  ctx.signedSubsSnapshots.set(cmp.row, snapshot);
+  return snapshot;
 }
 
 function condNote(cond) {
@@ -2845,7 +2911,22 @@ function emitBlockBody(node, indent, out, ctx, state, opts) {
     /* 分岐そのものは if / while / goto として書くので、ここでは出さない */
     if (insn === node.terminator && insn.isBranch && !insn.isCall && !insn.isReturn &&
         (node.jump != null || node.condTarget != null)) continue;
+    const snapshot = ctx.signedSubsSnapshots?.get(row);
+    if (snapshot) {
+      const ty = 'uint' + snapshot.bits + '_t';
+      stmts.push({ text:snapshot.left + ' = (' + ty + ')(' + snapshot.leftExpr + ');',
+        row, addr:insn.address, dst:null, reads:insn.reads.slice(), pure:false });
+      stmts.push({ text:snapshot.right + ' = (' + ty + ')(' + snapshot.rightExpr + ');',
+        row, addr:insn.address, dst:null, reads:insn.reads.slice(), pure:false });
+    }
     const st = statementFor(insn, ctx, node, state);
+    if (snapshot && st && !Array.isArray(st)) {
+      const lhs = /^([A-Za-z_]\w*)\s*=/.exec(st.text);
+      if (lhs) {
+        st.text = lhs[1] + ' = ' + snapshot.left + ' - ' + snapshot.right + ';';
+        st.pure = false;
+      }
+    }
     if (Array.isArray(st)) {
       for (const s of st) if (s) stmts.push(s);
     } else if (st) {
@@ -4499,6 +4580,10 @@ function declarations(ctx, types, o, body) {
   const out = [];
   const seen = new Set();
   const text = body.map((l) => l.text).join('\n');
+  for (const snapshot of ctx.signedSubsSnapshots?.values() || []) {
+    if (!hasWholeWord(text, snapshot.left) && !hasWholeWord(text, snapshot.right)) continue;
+    out.push(line('decl', 1, 'uint' + snapshot.bits + '_t ' + snapshot.left + ', ' + snapshot.right + ';', null));
+  }
   const parseConstSize = (raw) => {
     const s = String(raw || '').trim();
     if (/^0x[0-9a-fA-F]+$/.test(s)) return parseInt(s, 16);
