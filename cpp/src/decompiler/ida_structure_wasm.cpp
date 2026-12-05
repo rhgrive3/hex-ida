@@ -218,7 +218,9 @@ __attribute__((noinline)) static bool find_top_cmp_impl(Str expr, HexStructTopCm
         if (nxt == '&' || nxt == '=') return false;
         int32_t p = static_cast<int32_t>(k) - 1;
         while (p >= 0 && is_ws(expr.p[p])) --p;
-        if (p >= 0 && (is_word(expr.p[p]) || expr.p[p] == ')' || expr.p[p] == ']' || expr.p[p] == '"' || expr.p[p] == '\'')) {
+        if (p >= 0 && (is_word(expr.p[p]) || expr.p[p] == ')' || expr.p[p] == ']' || expr.p[p] == '"' || expr.p[p] == '\'' ||
+                       (p >= 1 && ((expr.p[p] == '+' && expr.p[p - 1] == '+') ||
+                                   (expr.p[p] == '-' && expr.p[p - 1] == '-'))))) {
           return false;
         }
         continue;

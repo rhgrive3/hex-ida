@@ -307,23 +307,6 @@ export class HexDbClient {
         // Isolate worker teardown errors so _worker is cleared and host.dispose() still runs
         this._lastDisposeError = disposeErr;
       }
-      try {
-        if (typeof worker.removeEventListener === 'function') {
-          worker.removeEventListener('message', this._onMessage);
-          worker.removeEventListener('error', this._onError);
-          worker.removeEventListener('messageerror', this._onMessageError);
-        } else {
-          worker.onmessage = null;
-          worker.onerror = null;
-          worker.onmessageerror = null;
-        }
-        if (this._ownsWorker && typeof worker.terminate === 'function') {
-          worker.terminate();
-        }
-      } catch (teardownErr) {
-        // Isolate worker teardown errors so _worker is cleared and host.dispose() still runs
-        this._lastDisposeError = this._lastDisposeError || teardownErr;
-      }
     }
 
     if (this._localHost) {

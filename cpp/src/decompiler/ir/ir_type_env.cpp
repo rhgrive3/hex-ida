@@ -189,10 +189,11 @@ IrType IrType::struct_offset_type(
     uint32_t struct_name_len,
     int32_t offset,
     uint16_t field_bits,
-    TilTypeId tid) {
+    TilTypeId tid,
+    uint8_t ptr_depth) {
   IrType t = {};
   t.kind = TypeKind::STRUCT_OFFSET;
-  t.ptr_depth = 1u;
+  t.ptr_depth = ptr_depth;
   t.bit_width = field_bits;
   t.til_tid = tid;
   t.struct_offset = offset;
@@ -269,6 +270,7 @@ bool IrType::compatible_with(const IrType& other) const {
       }
       return true;
     case TypeKind::STRUCT_OFFSET:
+      if (ptr_depth != other.ptr_depth) return false;
       if (struct_offset != other.struct_offset) return false;
       if (name_len > 0u && other.name_len > 0u &&
           !str_eq_n(name, name_len, other.name, other.name_len)) {
@@ -514,7 +516,7 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
     uint32_t sn_len = n - 7u;
     trim_span(sn, sn_len);
     if (sn_len > 0u) {
-      return with_const(IrType::struct_offset_type(sn, sn_len, 0, 0u, TIL_TYPE_UNKNOWN));
+      return with_const(IrType::struct_offset_type(sn, sn_len, 0, 0u, TIL_TYPE_UNKNOWN, 0u));
     }
   }
 
@@ -614,7 +616,8 @@ IrType from_hex_type_id(HexTypeId id, const hex::til::TilView& til) {
             has_name ? name_len : 0u,
             0,
             bytes_to_bits_clamped(rec.byte_size),
-            base_tid);
+            base_tid,
+            0u);
       }
       if (rec.kind == HEX_TYPE_KIND_FUNC_PTR) {
         return IrType::func(has_name ? name_buf : nullptr, has_name ? name_len : 0u);

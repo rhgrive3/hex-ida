@@ -532,8 +532,10 @@ bool has_side_effect_cond(Str cond) {
     }
     if (c == '=') {
       char prev = (i > 0u) ? cond.p[i - 1u] : '\0';
+      char prev2 = (i > 1u) ? cond.p[i - 2u] : '\0';
       char nxt = (i + 1u < cond.n) ? cond.p[i + 1u] : '\0';
       if (nxt == '=') { i += 2u; continue; }
+      if ((prev == '<' && prev2 == '<') || (prev == '>' && prev2 == '>')) return true;
       if (prev == '!' || prev == '<' || prev == '>' || prev == '=') { ++i; continue; }
       return true;
     }

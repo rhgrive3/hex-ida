@@ -57,10 +57,9 @@ const PSTATE_IMMEDIATE_CRM_DOMAINS = new Map([
   ['svcrsm', [0x2, 0x3]],
   ['svcrza', [0x4, 0x5]],
   ['svcrsmza', [0x6, 0x7]],
-  ['svcrm', [0x0, 0x1]],
 ]);
 const PSTATE_IMMEDIATE_ONLY_FIELDS = new Set([
-  'daifset', 'daifclr', 'svcrsm', 'svcrza', 'svcrsmza', 'svcrm',
+  'daifset', 'daifclr', 'svcrsm', 'svcrza', 'svcrsmza',
 ]);
 
 // An exception or implementation-defined system operation crosses an opaque

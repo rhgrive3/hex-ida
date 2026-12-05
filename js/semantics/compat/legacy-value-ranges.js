@@ -60,7 +60,7 @@ export function shiftedConst(arg, fallbackBits = null) {
     v = spec.signed
       ? BigInt.asUintN(bits, BigInt.asIntN(extWidth, v))
       : BigInt.asUintN(bits, BigInt.asUintN(extWidth, v));
-    if (typeof arg.extend === 'object' && arg.extend.amount != null && !arg.shift) {
+    if (typeof arg.extend === 'object' && arg.extend.amount != null) {
       const extShift = BigInt(arg.extend.amount);
       if (extShift < 0n || extShift >= width) return null;
       v = BigInt.asUintN(bits, v << extShift);

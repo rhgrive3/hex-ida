@@ -94,9 +94,9 @@ function requireMethodOwnerType(descriptor) {
 // for other roles, so the definer role resolves through its own contract —
 // a non-array object descriptor (L...;) — or the role violation is lost
 // after parsing and a primitive masquerades as a defined class (#7436).
-function requireClassType(types, idx, code) {
+function requireClassType(types, idx, code, dexVersion = 35) {
   const descriptor = requireIndex(types, idx, code);
-  const info = dexTypeInfo(descriptor);
+  const info = dexTypeInfo(descriptor, { dexVersion });
   if (info.category !== 'object' || !descriptor.startsWith('L')) fail(code);
   return descriptor;
 }
@@ -486,7 +486,7 @@ export function parseDex(bytes, options = {}) {
       }
     }
     dataRange(staticValuesOff,1,'dex-invalid-static-values-offset',1,true);
-    const classType = requireClassType(types, classIdx, 'dex-invalid-class-definer-type');
+    const classType = requireClassType(types, classIdx, 'dex-invalid-class-definer-type', dexVersion);
     if (definedClassIndex.has(classIdx)) fail('dex-class-defs-order-invalid');
     definedClassIndex.set(classIdx, i);
     const directMethods=[],virtualMethods=[],staticFields=[],instanceFields=[];
@@ -570,7 +570,7 @@ export function parseDex(bytes, options = {}) {
       interfaceTypeIndices = list.typeIndices;
     }
     classDeps.push({ index: i, superclassIdx, interfaceTypeIndices });
-    classes.push({classType,accessFlags,superType:superclassIdx!==0xffffffff?requireClassType(types,superclassIdx,'dex-invalid-superclass-type'):null,sourceFile:sourceFileIdx!==0xffffffff?requireIndex(strings,sourceFileIdx,'dex-invalid-source-file-index'):null,interfaceTypes,staticFields,instanceFields,directMethods,virtualMethods});
+    classes.push({classType,accessFlags,superType:superclassIdx!==0xffffffff?requireClassType(types,superclassIdx,'dex-invalid-superclass-type',dexVersion):null,sourceFile:sourceFileIdx!==0xffffffff?requireIndex(strings,sourceFileIdx,'dex-invalid-source-file-index'):null,interfaceTypes,staticFields,instanceFields,directMethods,virtualMethods});
   }
 
   for (const dep of classDeps) {

@@ -260,10 +260,24 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
     typeNameToMeta.set(td.name, { kind: HEX_KIND.SCALAR, auxMeta: 0 });
     pendingTypedefs.push({ td, tid });
   }
+  const maxPasses = pendingTypedefs.length + 1;
+  for (let pass = 0; pass < maxPasses; pass++) {
+    let changed = false;
+    for (const { td } of pendingTypedefs) {
+      const targetHex = parseTypeStringToHex(td.target || td.type || 'void', typeNameToTid, typeNameToMeta);
+      const tdKind = (targetHex >>> 21) & 0x07;
+      const tdAux = (targetHex >>> 24) & 0xFF;
+      const prev = typeNameToMeta.get(td.name);
+      if (!prev || prev.kind !== tdKind || prev.auxMeta !== tdAux) {
+        typeNameToMeta.set(td.name, { kind: tdKind, auxMeta: tdAux });
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
   for (const { td, tid } of pendingTypedefs) {
     const targetHex = parseTypeStringToHex(td.target || td.type || 'void', typeNameToTid, typeNameToMeta);
     const tdKind = (targetHex >>> 21) & 0x07;
-    typeNameToMeta.set(td.name, { kind: tdKind, auxMeta: 0 });
     types.push({
       tid,
       name: td.name,

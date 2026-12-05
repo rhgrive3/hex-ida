@@ -78,9 +78,14 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
     totalBytes += b.length;
   }
 
-  // Reserve reasonable output buffers while leaving scratch headroom for internal analysis arrays
+  // Reserve output buffers bounded by the fixed 8 MiB shared scratch arena,
+  // leaving headroom for input buffers and internal C++ analysis arrays.
+  const SCRATCH_ARENA_BYTES = 8 * 1024 * 1024;
   const outLineCap = Math.max(len * 2 + 16, 64);
-  const outTextCap = Math.min(16 * 1024 * 1024, Math.max(totalBytes * 3 + 4096, 32768));
+  const fixedScratchBytes = Math.max(totalBytes, 1) + len * 12 + outLineCap * 16 + 256;
+  const internalHeadroom = Math.max(512 * 1024, totalBytes + len * 64);
+  const maxOutTextCap = Math.max(32768, SCRATCH_ARENA_BYTES - fixedScratchBytes - internalHeadroom);
+  const outTextCap = Math.min(maxOutTextCap, Math.max(totalBytes * 3 + 4096, 32768));
 
   try {
   ex.hex_engine_scratch_reset();

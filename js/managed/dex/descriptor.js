@@ -24,5 +24,5 @@ export function dexTypeInfo(descriptor, { allowVoid = false, dexVersion = 35, al
 
 export function dexPrototypeShorty(returnType, params, options = {}) {
   if (!Array.isArray(params)) fail('dex-invalid-proto-parameters');
-  return dexTypeInfo(returnType, { ...options, allowVoid:true }).shorty + params.map(type => dexTypeInfo(type, options).shorty).join('');
+  return dexTypeInfo(returnType, { ...options, allowVoid:true }).shorty + params.map(type => dexTypeInfo(type, { ...options, allowVoid:false }).shorty).join('');
 }

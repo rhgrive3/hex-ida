@@ -447,7 +447,6 @@ void PageBroker::release_profile_regions() {
     if (regions_[i].active != 0u && regions_[i].kind == RegionKind::PROFILE) {
       const uint32_t sp = regions_[i].start_page;
       const uint32_t pc = regions_[i].page_count;
-      (void)push_free_lease_range(regions_[i].start_page, regions_[i].page_count);
       regions_[i].active = 0u;
       regions_[i].start_page = 0u;
       regions_[i].page_count = 0u;

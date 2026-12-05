@@ -399,7 +399,7 @@ function bundleTargets(bundle) {
 }
 function conditionalFallthroughTarget(control, instructionId) {
   if (control.fallthrough != null) return control.fallthrough;
-  if (Array.isArray(control.targets) && control.targets.length >= 2) return control.targets[1];
+  if (Array.isArray(control.targets) && control.targets.length === 2) return control.targets[1];
   return { kind: 'fallthrough-continuation', instructionId };
 }
 function semanticEdgeKind(node, index) {

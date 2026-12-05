@@ -106,10 +106,10 @@ function normalizePredecessors(input) {
   return values.sort();
 }
 
-function normalizeBlock(input) {
+function normalizeBlock(input, rawSuccessors) {
   input = object(input, 'semantic-cfg-invalid-block');
   assertAllowedKeys(input, new Set(['id', 'successors', 'predecessors']), 'semantic-cfg-unexpected-block-field');
-  const keyed = array(input.successors ?? [], 'semantic-cfg-invalid-successors')
+  const keyed = array(rawSuccessors ?? [], 'semantic-cfg-invalid-successors')
     .map((raw) => {
       const edge = normalizeEdge(raw);
       return { edge, key: edgeKey(edge) };
@@ -174,14 +174,24 @@ export function createSemanticCfg(input, options = {}) {
   if (rawBlocks.length > limit(options, 'maxBlocks')) fail('semantic-cfg-budget-exceeded-maxBlocks');
   const maxEdges = limit(options, 'maxEdges');
   let rawEdgeCount = 0;
-  for (const rawBlock of rawBlocks) {
+  const blockSnapshots = new Array(rawBlocks.length);
+  for (let i = 0; i < rawBlocks.length; i += 1) {
     assertNotAborted(options);
-    if (rawBlock && typeof rawBlock === 'object' && Array.isArray(rawBlock.successors)) {
-      rawEdgeCount += rawBlock.successors.length;
-      if (rawEdgeCount > maxEdges) fail('semantic-cfg-budget-exceeded-maxEdges');
+    const rawBlock = rawBlocks[i];
+    let rawSuccessors;
+    if (rawBlock && typeof rawBlock === 'object' && !Array.isArray(rawBlock)) {
+      rawSuccessors = rawBlock.successors;
+      if (Array.isArray(rawSuccessors)) {
+        rawEdgeCount += rawSuccessors.length;
+        if (rawEdgeCount > maxEdges) fail('semantic-cfg-budget-exceeded-maxEdges');
+        rawSuccessors = rawSuccessors.slice();
+      }
     }
+    blockSnapshots[i] = { rawBlock, rawSuccessors };
   }
-  const blocks = rawBlocks.map(normalizeBlock).sort((a, b) => compareCanonicalText(a.id, b.id));
+  const blocks = blockSnapshots
+    .map(({ rawBlock, rawSuccessors }) => normalizeBlock(rawBlock, rawSuccessors))
+    .sort((a, b) => compareCanonicalText(a.id, b.id));
   const blockById = new Map();
   for (const block of blocks) {
     assertNotAborted(options);

@@ -592,6 +592,19 @@ export function decorateArm64BtiGuardedPageEffects(instruction, bundle, context 
   );
   const featBti = context.featBti ?? context.hasBti ?? null;
   if (featBti === false) {
+    if (bundle.completeness === 'partial' || bundle.metadata?.failClosed === true) {
+      return withArchitecturalBtypeReset(instruction, rebuiltBundle(bundle, {
+        operations:bundle.operations,
+        possibleFaults:bundle.possibleFaults,
+        completeness:bundle.completeness,
+        unknownEffects:bundle.unknownEffects,
+        metadata:{
+          btiGuardedPage:guardState,
+          btiCheck:'partial',
+          featBti:false,
+        },
+      }));
+    }
     return withArchitecturalBtypeReset(instruction, rebuiltBundle(bundle, {
       operations:[],
       possibleFaults:[],

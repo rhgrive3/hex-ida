@@ -944,10 +944,23 @@ static bool run_elide_dead_stack_spills(
   };
 
   bool prev_braceless = false;
+  bool in_preproc_cont = false;
   for (uint32_t i = 0; i < len; ++i) {
+    Str raw = wl_str(lines[i]);
+    uint32_t raw_end = raw.n;
+    while (raw_end > 0 && (raw.p[raw_end - 1] == ' ' || raw.p[raw_end - 1] == '\t' || raw.p[raw_end - 1] == '\r')) {
+      --raw_end;
+    }
+    bool line_continues = (raw_end > 0 && raw.p[raw_end - 1] == '\\');
     Str clean = sanitized[i];
     Str trimmed = str_trim(clean);
+    bool is_preproc = in_preproc_cont || (trimmed.n > 0 && trimmed.p[0] == '#');
+    in_preproc_cont = is_preproc && line_continues;
     if (trimmed.n == 0) continue;
+    if (is_preproc) {
+      if (!mark_reads(clean)) return false;
+      continue;
+    }
 
     bool is_after_braceless = prev_braceless;
     if (!(trimmed.n > 0 && trimmed.p[trimmed.n - 1] == ':' && match_apple_label_line(trimmed))) {

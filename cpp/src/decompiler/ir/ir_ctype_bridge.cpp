@@ -94,7 +94,8 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
     case TypeKind::STRUCT_OFFSET: {
       if (t.bit_width == 8u || t.bit_width == 16u ||
           t.bit_width == 32u || t.bit_width == 64u) {
-        out = CType::ptr_to(CType::u(static_cast<uint8_t>(t.bit_width)));
+        const CType elem = CType::u(static_cast<uint8_t>(t.bit_width));
+        out = (t.ptr_depth > 0u) ? CType::ptr_to(elem) : elem;
       } else {
         return CType::unknown();
       }

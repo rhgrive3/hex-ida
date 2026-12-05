@@ -212,6 +212,9 @@ function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32) {
         if (rd < 31) adrpRegMask |= (1 << rd);
       } else if (((w & 0x7c000000) >>> 0) === 0x14000000) {
         mask = 0xfc000000;
+        if (((w & 0x80000000) >>> 0) !== 0) adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
+      } else if (((w & 0xfffffc1f) >>> 0) === 0xd63f0000) {
+        adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
       } else if (((w & 0xff000010) >>> 0) === 0x54000000) {
         mask = 0xff00001f;
       } else if (((w & 0x7e000000) >>> 0) === 0x34000000) {

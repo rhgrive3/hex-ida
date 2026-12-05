@@ -397,6 +397,9 @@ function mergeCompatibleHardClaims(entityId, layer, claims, sccContext = null) {
   if (layer === 'structural') {
     const declaredKinds = [...new Set(descriptors.filter(d => d.kind != null && d.kind !== 'field').map(d => d.kind))];
     if (declaredKinds.length > 1) return null;
+    if (declaredKinds.length === 0 && !descriptors.some((d) => d.offset != null || Array.isArray(d.members))) {
+      return null;
+    }
     const kind = declaredKinds[0] ?? 'struct';
     if (!['struct','union'].includes(kind)) {
       // Preserve an existing type constructor; array and pointer declarations

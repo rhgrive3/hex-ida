@@ -243,6 +243,19 @@ static bool match_if_paren_prefix(Str code, uint32_t* out_after_paren) {
       if (ch == quote) quote = '\0';
       continue;
     }
+    if (ch == '/' && i + 1u < code.n && code.p[i + 1u] == '*') {
+      i += 2u;
+      while (i + 1u < code.n && !(code.p[i] == '*' && code.p[i + 1u] == '/')) ++i;
+      if (i + 1u < code.n) {
+        ++i;
+      } else {
+        break;
+      }
+      continue;
+    }
+    if (ch == '/' && i + 1u < code.n && code.p[i + 1u] == '/') {
+      break;
+    }
     if (ch == '"' || ch == '\'') {
       quote = ch;
       continue;

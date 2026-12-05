@@ -891,11 +891,11 @@ export function idaStyleCoreWasm(lines, options = null, callbacks = null) {
       const r = recs[i];
       const curIdx = Number.isInteger(r._srcIdx) ? r._srcIdx : -1;
       let extra = null;
-      if (usesObjects && curIdx > prevIdx + 1 && prevIdx >= 0 && curIdx < inRecs1.length) {
-        const origRec = inRecs1[curIdx];
+      if (usesObjects && curIdx > prevIdx + 1 && prevIdx >= 0 && curIdx < origInRecs.length) {
+        const origRec = origInRecs[curIdx];
         if (origRec && r.code !== origRec.code) {
           for (let k = prevIdx + 1; k < curIdx; k++) {
-            const skipped = inRecs1[k];
+            const skipped = origInRecs[k];
             if (skipped && !skipped.blank && skipped.kind !== 'decl' && skipped.src && typeof skipped.src === 'object') {
               if (!extra) extra = [];
               extra.push(skipped.src);

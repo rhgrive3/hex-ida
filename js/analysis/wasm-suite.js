@@ -1952,7 +1952,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     };
   }
 
-  if (failedCount > 0) {
+  if (failedCount > 0 && succeededCount === 0) {
     return {
       ok: false,
       engine: succeededCount > 0 ? 'wasm' : 'none',

@@ -63,6 +63,11 @@ function encodeDwarfStackVars(rawVars) {
     }
     const rawElem = Number(v.elemSize);
     const elemSize = Number.isFinite(rawElem) && rawElem > 0 && rawElem <= byteSize ? rawElem : byteSize;
+    if (!Number.isInteger(offset) || offset < -0x80000000 || offset > 0x7FFFFFFF ||
+        !Number.isInteger(byteSize) || byteSize < 0 || byteSize > 0xFFFFFFFF ||
+        !Number.isInteger(elemSize) || elemSize < 0 || elemSize > 0xFFFFFFFF) {
+      continue;
+    }
 
     const baseStr = typeof v.base === 'string' ? v.base : '';
     let baseKind = HEX_FRAME_DWARF_BASE_CFA;
@@ -92,11 +97,6 @@ function encodeDwarfStackVars(rawVars) {
     const typeLen = typeBytes ? typeBytes.length : 0;
     strLen += typeLen;
 
-    if (!Number.isInteger(offset) || offset < -0x80000000 || offset > 0x7FFFFFFF ||
-        !Number.isInteger(byteSize) || byteSize < 0 || byteSize > 0xFFFFFFFF ||
-        !Number.isInteger(elemSize) || elemSize < 0 || elemSize > 0xFFFFFFFF) {
-      return null;
-    }
     entries.push({
       offset,
       byteSize,

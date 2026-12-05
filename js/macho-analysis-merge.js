@@ -50,7 +50,7 @@ export function mergeMachOAnalysisResults(legacy, normalized) {
   if (!hasNormalizedAddrs) {
     if (hasLegacyAddrs) return markMachOSymbolTruthIncomplete(legacy, 'normalized-macho-analysis-unavailable');
     if (normalized == null && legacy == null) return null;
-    const base = stripTransfer(legacy || normalized || {});
+    const base = stripTransfer(normalized || legacy || {});
     return {
       ...base,
       addrs: new BigUint64Array(0),
@@ -100,7 +100,7 @@ export function mergeMachOAnalysisResults(legacy, normalized) {
   if (normalized?.dwarfGlobals != null) dwarfExtra.dwarfGlobals = normalized.dwarfGlobals;
   else if (legacy?.dwarfGlobals != null) dwarfExtra.dwarfGlobals = legacy.dwarfGlobals;
   return {
-    ...stripTransfer(legacy || normalized), ...dwarfExtra, addrs, kinds, flags, names:sorted.map((x)=>x.name), nameProvenance:sorted.map((x)=>x.provenance),
+    ...stripTransfer(hasLegacyAddrs ? legacy : normalized), ...dwarfExtra, addrs, kinds, flags, names:sorted.map((x)=>x.name), nameProvenance:sorted.map((x)=>x.provenance),
     funcPrototypes: { ...(legacy?.funcPrototypes || {}), ...(normalized?.funcPrototypes || {}) },
     symbolCount:sorted.length,
     symbolTruth:normalizedInvalid ? truthFallback('normalized-macho-symbol-record-invalid') : (normalized.symbolTruth || truthFallback('normalized-macho-completeness-unreported')),

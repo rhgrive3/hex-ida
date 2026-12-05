@@ -1456,7 +1456,6 @@ __attribute__((noinline)) static int32_t mask_impl(
     HexIdaSpan* out_lits,
     uint32_t out_lits_cap,
     HexIdaMaskOut* out_meta) {
-  if (has_non_ascii_ws(text.p, text.n)) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
   bool special = false;
   for (uint32_t i = 0; i < text.n; ++i) {
     char c = text.p[i];
@@ -1466,7 +1465,10 @@ __attribute__((noinline)) static int32_t mask_impl(
       break;
     }
   }
-  if (!special) return 0;
+  if (!special) {
+    if (has_non_ascii_ws(text.p, text.n)) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+    return 0;
+  }
 
   uint32_t cn = 0;
   uint32_t lit_cnt = 0;
@@ -1530,6 +1532,8 @@ __attribute__((noinline)) static int32_t mask_impl(
     out_code[cn++] = c;
     ++i;
   }
+
+  if (has_non_ascii_ws(out_code, cn)) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
 
   uint32_t s = 0;
   while (s < cn && is_ws(out_code[s])) ++s;

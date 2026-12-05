@@ -696,7 +696,7 @@ export function liftCilMethod(bodyIndex, cilImage, options = {}, methodAuthority
             };
             mnemonic = names[opcode] || 'binop';
             const isShift = opcode === 0x62 || opcode === 0x63;
-            const floatCapable = opcode === 0x58 || opcode === 0x59 || opcode === 0x5a || opcode === 0x5b || opcode === 0x5d;
+            const floatCapable = opcode === 0x58 || opcode === 0x59 || opcode === 0x5a || opcode === 0x5b;
             const floatWindow = pushFloatRun.slice(-2);
             const hasFloatOperand = floatWindow.some((width) => width != null);
             const floatKind = floatCapable ? floatOperandWidths(pushWidthRun, pushFloatRun, 2) : null;

@@ -300,6 +300,9 @@ uint32_t hex_infer_arm64_abi_v2(
         if (ldp_load) {
           record_stack_arg_load(rn, disp, pair_bytes);
         } else {
+          if (rn == 31u && ldp_mode == 3u && disp < 0) {
+            stack_frame_bytes += static_cast<uint32_t>(-disp);
+          }
           if (rn == 31u || (rn == 29u && has_frame != 0u)) {
             is_stack_spill_store = true;
             if (!ldp_fp) {

@@ -334,15 +334,6 @@ function integerWidth(...nodes) {
   return 64;
 }
 
-function maxIntegerWidth(...nodes) {
-  let best = 0;
-  for (const n of nodes) {
-    const bits = Number(n?.bits || 0);
-    if (Number.isInteger(bits) && bits > best) best = bits;
-  }
-  return best > 0 ? best : 64;
-}
-
 function hasIntegerView(n, bits, signed) {
   return Number(n?.bits || 0) === Number(bits) && n?.signed === signed;
 }
@@ -426,7 +417,7 @@ function compareOperands(n, p, opts, ptrSet, ptrMemo) {
     leftText = printExpr(n.left, p, opts, ptrSet, ptrMemo);
     rightText = printExpr(n.right, p + 1, opts, ptrSet, ptrMemo);
   } else {
-    const bits = maxIntegerWidth(n.left, n.right);
+    const bits = integerWidth(n.left, n.right);
     leftText = printIntegerView(n.left, bits, n.compareSigned, p, opts, false, ptrSet, ptrMemo);
     rightText = printIntegerView(n.right, bits, n.compareSigned, p + 1, opts, false, ptrSet, ptrMemo);
   }

@@ -1050,7 +1050,26 @@ function findMatchingBracket(str, openIdx) {
 
 const CAST_TYPE_INNER_RE = /^(?:(?:const|volatile|restrict|struct|union|enum|unsigned|signed|long|short|__strong|__weak|__autoreleasing|__unsafe_unretained)\s+)*[A-Za-z_$][A-Za-z0-9_$:]*(?:\s+(?:const|volatile|restrict|unsigned|signed|long|short|int|char|double))*(?:\s*\*+\s*(?:const|volatile|restrict)?)*$/;
 
-function isSubscriptPrefix(str, bracketIdx) {
+const KNOWN_CAST_TYPE_NAMES = new Set([
+  'void', 'bool', '_Bool', 'BOOL', 'Boolean',
+  'char', 'short', 'int', 'long', 'float', 'double', 'signed', 'unsigned',
+  'id', 'SEL', 'Class', 'IMP', 'instancetype', 'Protocol',
+  'int8_t', 'uint8_t', 'int16_t', 'uint16_t', 'int32_t', 'uint32_t',
+  'int64_t', 'uint64_t', '__int64', '__int128',
+  'size_t', 'ssize_t', 'ptrdiff_t', 'intptr_t', 'uintptr_t', 'off_t', 'time_t',
+  '_BYTE', '_WORD', '_DWORD', '_QWORD', '_OWORD',
+  'NSInteger', 'NSUInteger', 'CGFloat', 'CFIndex', 'CFTypeRef', 'OSStatus', 'va_list',
+]);
+
+function isCastTypeInner(inner) {
+  if (!CAST_TYPE_INNER_RE.test(inner)) return false;
+  if (/^[A-Za-z_$][A-Za-z0-9_$:]*$/.test(inner)) {
+    return KNOWN_CAST_TYPE_NAMES.has(inner) || /(?:_t|Ref)$/.test(inner) || inner.includes('::');
+  }
+  return true;
+}
+
+function isSubscriptPrefix(str, bracketIdx, mask = null) {
   let j = bracketIdx - 1;
   while (j >= 0 && (str[j] === ' ' || str[j] === '\t')) j -= 1;
   if (j < 0) return false;
@@ -1059,9 +1078,11 @@ function isSubscriptPrefix(str, bracketIdx) {
   if (prev === ')') {
     // Distinguish C type casts like `(NSString *)[a1 description]` or control heads
     // like `if (cond) [a1 foo]` from array subscripts like `foo()[0]` or `(p + 1)[0]`.
+    const codeMask = mask || scanLineCodeState(str, false).mask;
     let depth = 0;
     let openIdx = -1;
     for (let k = j; k >= 0; k -= 1) {
+      if (codeMask[k] !== 1) continue;
       if (str[k] === ')') depth += 1;
       else if (str[k] === '(') {
         depth -= 1;
@@ -1075,14 +1096,18 @@ function isSubscriptPrefix(str, bracketIdx) {
         let ws = before;
         while (ws >= 0 && IDENT_CHAR_RE.test(str[ws])) ws -= 1;
         const word = str.slice(ws + 1, before + 1);
-        if (word === 'if' || word === 'while' || word === 'for' || word === 'switch' || word === 'return' || word === 'else' || word === 'case') {
+        if (word === 'if' || word === 'while' || word === 'for' || word === 'switch') {
           return false;
+        }
+        if (word === 'return' || word === 'else' || word === 'case') {
+          const inner = str.slice(openIdx + 1, j).trim();
+          return !isCastTypeInner(inner);
         }
         return true;
       }
       if (before < 0 || (str[before] !== ')' && str[before] !== ']')) {
         const inner = str.slice(openIdx + 1, j).trim();
-        if (CAST_TYPE_INNER_RE.test(inner)) return false;
+        if (isCastTypeInner(inner)) return false;
       }
     }
     return true;
@@ -1261,7 +1286,7 @@ function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false) {
 
   for (let i = 0; i < line.length; i += 1) {
     if (line[i] !== '[' || mask[i] !== 1) continue;
-    if (isSubscriptPrefix(line, i)) continue;
+    if (isSubscriptPrefix(line, i, mask)) continue;
     const closeIdx = findMatchingBracket(line, i);
     if (closeIdx === -1) continue;
     const inner = line.slice(i + 1, closeIdx);

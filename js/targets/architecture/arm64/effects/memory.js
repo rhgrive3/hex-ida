@@ -766,7 +766,7 @@ function prefetchMetadata(mnemonic, prfop, extra) {
 // the disassembler prints it as a resolved immediate.
 function literalPrefetch(decoded, context, mnemonic, prfop) {
   const immediate = operands(decoded).find((operand) => operand?.k === 'imm' || operand?.kind === 'immediate');
-  const target = literalTargetEvidence(decoded, immediate, context);
+  const target = literalTargetEvidence(decoded, immediate, context, { mnemonic, reg: null });
   if (target == null) return partial(decoded, context, 'prfm literal target evidence is contradictory or unresolved', ['memory','other']);
   const addressExpr = arm64ConstantExpr(target, 64);
   return bundle(decoded, context, {

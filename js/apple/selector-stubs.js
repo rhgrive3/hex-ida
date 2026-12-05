@@ -1,7 +1,12 @@
 /* Modern Objective-C selector/message stub resolution. */
 
+const MACHO_STUB_PREFIX_RE = /^(?:imp___(?:stubs|auth_stubs|objc_stubs|got|auth_got|la_symbol_ptr|nl_symbol_ptr)__|__imp_|j_|stub\.)/;
+
 function selectorFromSymbol(name) {
-  const n = typeof name === 'string' ? name : '';
+  let n = typeof name === 'string' ? name : '';
+  if (MACHO_STUB_PREFIX_RE.test(n)) {
+    n = n.replace(MACHO_STUB_PREFIX_RE, '');
+  }
   let m = n.match(/^_?objc_msgSend(?:Super2?|Super)?(?:_stret|_fpret|_fp2ret)?(?:_debug|_fixup)?\$([^\s]+)$/);
   if (m) return m[1];
   m = n.match(/^_?objc_msgSend(?:_fixup)?_([^\s$]+)$/);

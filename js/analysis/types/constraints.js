@@ -600,8 +600,8 @@ function aggregateMembersConflict(aMembers, bMembers, { isUnion = false } = {}) 
       const canonical = canonicalDescriptorString('structural', member);
       if (seen.has(canonical)) continue;
       seen.add(canonical);
-      if (member.offset == null || member.sizeBytes == null) return null;
-      const start = toBigInt(member.offset, null);
+      if ((!isUnion && member.offset == null) || member.sizeBytes == null) return null;
+      const start = member.offset == null ? 0n : toBigInt(member.offset, null);
       const size = toBigInt(member.sizeBytes, null);
       if (start == null || size == null || start < 0n || size <= 0n) return null;
       prepared.push({ member, canonical, start, size, end: start + size });
@@ -637,19 +637,26 @@ function aggregateMembersConflict(aMembers, bMembers, { isUnion = false } = {}) 
     for (const entry of [...aPrepared, ...bPrepared]) {
       const name = entry.member.fieldName ?? entry.member.name ?? null;
       if (name == null) continue;
-      const existing = byName.get(name);
-      if (!existing) {
-        byName.set(name, entry);
+      const seenEntries = byName.get(name);
+      if (!seenEntries) {
+        byName.set(name, [entry]);
         continue;
       }
-      if (existing.canonical === entry.canonical) continue;
-      if (existing.start !== entry.start) return true;
-      if (existing.size !== entry.size) return true;
-      if (existing.member.alignBytes != null && entry.member.alignBytes != null
-        && numericValuesDiffer(existing.member.alignBytes, entry.member.alignBytes)) return true;
-      if (memberFactsConflict(existing.member, entry.member)) return true;
-      if (existing.member.memberType != null && entry.member.memberType != null
-        && memberTypesConflict(existing.member.memberType, entry.member.memberType)) return true;
+      let duplicate = false;
+      for (const existing of seenEntries) {
+        if (existing.canonical === entry.canonical) {
+          duplicate = true;
+          continue;
+        }
+        if (existing.start !== entry.start) return true;
+        if (existing.size !== entry.size) return true;
+        if (existing.member.alignBytes != null && entry.member.alignBytes != null
+          && numericValuesDiffer(existing.member.alignBytes, entry.member.alignBytes)) return true;
+        if (memberFactsConflict(existing.member, entry.member)) return true;
+        if (existing.member.memberType != null && entry.member.memberType != null
+          && memberTypesConflict(existing.member.memberType, entry.member.memberType)) return true;
+      }
+      if (!duplicate) seenEntries.push(entry);
     }
     return false;
   }

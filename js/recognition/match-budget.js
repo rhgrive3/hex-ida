@@ -5,7 +5,7 @@ export function isCurrentPrecomputedFingerprint(fn, mode = null) {
   if (fn.version !== FUNCTION_FINGERPRINT_VERSION) return false;
   if (fn.bytes != null || Array.isArray(fn.instructions)) return false;
   if (mode === 'full') return fn.schema === 'hex.function-fingerprint';
-  if (mode === 'fast') return fn.schema === 'hex.function-fingerprint-fast';
+  if (mode === 'fast') return fn.schema === 'hex.function-fingerprint-fast' || fn.schema === 'hex.function-fingerprint';
   return fn.schema === 'hex.function-fingerprint' || fn.schema === 'hex.function-fingerprint-fast';
 }
 

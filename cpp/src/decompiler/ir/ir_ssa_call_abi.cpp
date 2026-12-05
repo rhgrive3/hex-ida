@@ -26,6 +26,7 @@ void clear_site(SsaCallSite& s) {
   __builtin_memset(&s, 0, sizeof(s));
   s.call_inst_id = kNoVal;
   s.sret_value_id = kNoVal;
+  s.swift_error_value_id = kNoVal;
   for (uint32_t i = 0u; i < hex::abi::kMaxClassifierArgs; ++i) {
     s.arg_value_ids[i] = kNoVal;
     for (uint32_t p = 0u; p < hex::abi::kMaxClassifierPieces; ++p) s.arg_piece_value_ids[i][p] = kNoVal;
@@ -145,7 +146,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
     }
     if (s.abi.ret.swift_throws && s.abi.ret.swift_error_reg == 21u) {
-      partial = true;
+      s.swift_error_value_id = find_call_defined_value(fn, i, hex::abi::RegRef{hex::abi::RegBank::GP, 21u});
+      if (s.swift_error_value_id == kNoVal) partial = true;
     }
     s.partial = partial;
   }

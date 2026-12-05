@@ -873,8 +873,14 @@ static void elide_single_stmt_braces_ctrl(AVec<StyleRec>& out) {
       bool c_is_close = c.code.eq_c("}");
       bool c_is_close_else = !c_is_close && is_close_else_prefix(c.code) && c.code.ends_with_c("{");
       if (!c_is_close && !c_is_close_else) continue;
-      bool next_is_else = c_is_close && (i + 3u < out.len) && out[i + 3u].indent == h.indent &&
-          starts_with_kw(out[i + 3u].code, "else", 4u);
+      bool next_is_else = false;
+      if (c_is_close) {
+        uint32_t nxt = i + 3u;
+        while (nxt < out.len && (out[nxt].blank() || out[nxt].removed() || out[nxt].code.trim().n == 0u)) {
+          ++nxt;
+        }
+        next_is_else = nxt < out.len && starts_with_kw(out[nxt].code, "else", 4u);
+      }
       if ((c_is_close_else || next_is_else) && starts_with_kw(s.code, "if", 2u)) continue;
       if (h.cmt.n > 0u && c_is_close && c.cmt.n > 0u) continue;
 
@@ -1027,7 +1033,8 @@ static void fold_if_return_return(StyleCtx& ctx, AVec<StyleRec>& recs) {
                     char prev = (k > 0u) ? c.p[k - 1u] : '\0';
                     char nxt = (k + 1u < c.n) ? c.p[k + 1u] : '\0';
                     if (nxt == '=') { ++k; continue; }
-                    if (prev != '!' && prev != '<' && prev != '>' && prev != '=') {
+                    bool is_shift_assign = (prev == '<' || prev == '>') && k >= 2u && c.p[k - 2u] == prev;
+                    if (is_shift_assign || (prev != '!' && prev != '<' && prev != '>' && prev != '=')) {
                       wrap_c = true;
                       break;
                     }

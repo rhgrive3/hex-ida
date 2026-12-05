@@ -60,7 +60,8 @@ function observationWeight(obs) {
 }
 
 function naturalAlignment(width, archPtrBytes = 8) {
-  if (width === 1 || width === 2 || width === 4 || width === 8 || width === 16) {
+  if (width === 16) return 16;
+  if (width === 1 || width === 2 || width === 4 || width === 8) {
     return Math.min(width, archPtrBytes);
   }
   return 1;

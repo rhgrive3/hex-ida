@@ -190,7 +190,10 @@ export function createPhysicalStateVariable(value) {
   fail('semantic-ir-lowering-nonphysical-machine-value');
 }
 
-const TWO_SEGMENT_FLAG_ID_PATTERN = /^[a-z][a-z0-9_]*\.[a-z][a-z0-9]{0,3}$/i;
+const KNOWN_FLAG_NAMESPACES = new Set([
+  'rflags', 'eflags', 'flags', 'nzcv', 'cpsr', 'apsr', 'fpsr',
+]);
+const TWO_SEGMENT_FLAG_ID_PATTERN = /^([a-z][a-z0-9_]*)\.[a-z][a-z0-9]{0,3}$/i;
 
 export function createPhysicalStateVariableFromId(id) {
   const raw = String(id ?? '').trim();
@@ -200,7 +203,8 @@ export function createPhysicalStateVariableFromId(id) {
     if (!flagId) fail('semantic-ir-lowering-invalid-physical-state');
     return createPhysicalStateVariable({ kind: 'flag', flagId });
   }
-  if (TWO_SEGMENT_FLAG_ID_PATTERN.test(raw)) {
+  const flagMatch = TWO_SEGMENT_FLAG_ID_PATTERN.exec(raw);
+  if (flagMatch && KNOWN_FLAG_NAMESPACES.has(flagMatch[1].toLowerCase())) {
     return createPhysicalStateVariable({ kind: 'flag', flagId: raw.toUpperCase() });
   }
   return createPhysicalStateVariable({ kind: 'register', registerId: raw });

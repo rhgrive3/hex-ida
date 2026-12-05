@@ -148,7 +148,7 @@ export class MemoryTilStorage {
     this.entries.delete(key);
     entry.lastAccess = ++this._accessSeq;
     this.entries.set(key, entry);
-    return { bytes: entry.bytes.slice(), meta: { ...entry.meta } };
+    return { bytes: new Uint8Array(entry.bytes), meta: { ...entry.meta } };
   }
 
   async put(key, bytes, meta = {}) {

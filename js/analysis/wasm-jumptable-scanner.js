@@ -383,7 +383,14 @@ function scanChunkJs(chunkBytes, chunkTextVa, chunkMaxOut) {
             if (isCallOrRet(cw)) break;
             const cmp = decodeCmpImm(cw);
             if (cmp) {
-              if (expectedIdx === UNKNOWN_REG || cmp.rn === expectedIdx) {
+              const cmpRegOk =
+                expectedIdx !== UNKNOWN_REG
+                  ? cmp.rn === expectedIdx
+                  : (hasRelAdd && !hasLoad)
+                    ? ((addRn !== UNKNOWN_REG && cmp.rn === addRn) ||
+                       (addRm !== UNKNOWN_REG && cmp.rn === addRm))
+                    : true;
+              if (cmpRegOk) {
                 const ec = bCond.isHi ? (cmp.imm + 1) : cmp.imm;
                 if (ec >= 2 && ec <= 4097) {
                   hasBounds = true;
