@@ -1,5 +1,5 @@
 import { deepFreeze, stableStringify } from '../../core/identity/index.js';
-import { createMemorySsaContract, MemorySsaBudgetError } from './contract.js';
+import { createMemorySsaContract, validationWorkGuard } from './contract.js';
 import {
   isCanonicalMemorySsaProducerArtifact,
   MEMORY_SSA_BUILD_VERSION,
@@ -17,21 +17,7 @@ function assertNotAborted(options) {
     throw error;
   }
 }
-function resolveDeadline(options) {
-  const rawDeadline = options?.deadline ?? options?.deadlineAt
-    ?? options?.budget?.deadline ?? options?.budget?.deadlineAt ?? null;
-  if (rawDeadline == null) return null;
-  if (typeof rawDeadline !== 'number' || !Number.isSafeInteger(rawDeadline)) {
-    fail('memory-ssa-invalid-budget-deadline');
-  }
-  return rawDeadline;
-}
-function assertWithinLimits(options, deadline) {
-  assertNotAborted(options);
-  if (deadline != null && Date.now() >= deadline) {
-    throw new MemorySsaBudgetError('memory-ssa-validation-deadline-exhausted');
-  }
-}
+
 function hasTransformProvenance(entity) {
   return Array.isArray(entity?.origin?.transforms)
     && entity.origin.transforms.some((transform) => transform.passId === 'semantic-memoryssa');
@@ -49,8 +35,8 @@ export function validateMemorySsa(memorySsa, options = {}) {
       return memorySsa;
     }
   }
-  const deadline = resolveDeadline(options);
-  assertWithinLimits(options, deadline);
+  const checkLimits = validationWorkGuard(options);
+  checkLimits();
   const contract = createMemorySsaContract({
     contractVersion: memorySsa.contractVersion,
     functionId: memorySsa.functionId,
@@ -64,7 +50,7 @@ export function validateMemorySsa(memorySsa, options = {}) {
     ...(options.deadline !== undefined ? { deadline: options.deadline } : {}),
     ...(options.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
   });
-  assertWithinLimits(options, deadline);
+  checkLimits();
 
   if (memorySsa.buildVersion != null && memorySsa.buildVersion !== MEMORY_SSA_BUILD_VERSION) {
     fail('memory-ssa-validate-build-version-mismatch');
@@ -73,11 +59,11 @@ export function validateMemorySsa(memorySsa, options = {}) {
   if (built && !Array.isArray(memorySsa.accessMetadata)) fail('memory-ssa-validate-access-metadata-required');
   if (built) {
     for (const definition of contract.definitions) {
-      assertWithinLimits(options, deadline);
+      checkLimits();
       if (!hasTransformProvenance(definition)) fail('memory-ssa-validate-definition-provenance-missing');
     }
     for (const use of contract.uses) {
-      assertWithinLimits(options, deadline);
+      checkLimits();
       if (!hasTransformProvenance(use)) fail('memory-ssa-validate-use-provenance-missing');
     }
   }
@@ -89,43 +75,43 @@ export function validateMemorySsa(memorySsa, options = {}) {
   const regionIds = new Set(contract.regions.map((region) => region.id));
   const compareText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   if (memorySsa.useDefLinks != null) {
-    assertWithinLimits(options, deadline);
+    checkLimits();
     if (!Array.isArray(memorySsa.useDefLinks)) fail('memory-ssa-validate-use-def-index-mismatch');
     const expected = contract.reachingDefinitionLinks
       .map((link) => {
-        assertWithinLimits(options, deadline);
+        checkLimits();
         return { ...link };
       })
       .sort((a, b) => compareText(a.useId, b.useId));
     const actual = memorySsa.useDefLinks
       .map((link) => {
-        assertWithinLimits(options, deadline);
+        checkLimits();
         if (!link || typeof link !== 'object' || Array.isArray(link) || typeof link.useId !== 'string') {
           fail('memory-ssa-validate-use-def-index-mismatch');
         }
         return { ...link };
       })
       .sort((a, b) => compareText(a.useId, b.useId));
-    assertWithinLimits(options, deadline);
+    checkLimits();
     if (stableStringify(actual) !== stableStringify(expected)) fail('memory-ssa-validate-use-def-index-mismatch');
   }
   if (memorySsa.defUseLinks != null) {
-    assertWithinLimits(options, deadline);
+    checkLimits();
     if (!Array.isArray(memorySsa.defUseLinks)) fail('memory-ssa-validate-invalid-def-use-index');
     const expected = new Map(contract.definitions.map((definition) => [definition.id, []]));
     for (const link of contract.reachingDefinitionLinks) {
-      assertWithinLimits(options, deadline);
+      checkLimits();
       expected.get(link.definitionId).push(link.useId);
     }
     const expectedArray = [...expected.entries()]
       .map(([definitionId, ids]) => {
-        assertWithinLimits(options, deadline);
+        checkLimits();
         return { definitionId, useIds: ids.sort() };
       })
       .sort((a, b) => compareText(a.definitionId, b.definitionId));
     const actual = memorySsa.defUseLinks
       .map((link) => {
-        assertWithinLimits(options, deadline);
+        checkLimits();
         if (!link || typeof link !== 'object' || Array.isArray(link) || typeof link.definitionId !== 'string' || !link.definitionId.trim() || !Array.isArray(link.useIds)) {
           fail('memory-ssa-validate-invalid-def-use-index');
         }
@@ -136,17 +122,17 @@ export function validateMemorySsa(memorySsa, options = {}) {
         return { definitionId:link.definitionId, useIds };
       })
       .sort((a, b) => compareText(a.definitionId, b.definitionId));
-    assertWithinLimits(options, deadline);
+    checkLimits();
     if (stableStringify(actual) !== stableStringify(expectedArray)) fail('memory-ssa-validate-def-use-index-mismatch');
   }
 
   if (memorySsa.accessMetadata != null) {
-    assertWithinLimits(options, deadline);
+    checkLimits();
     if (!Array.isArray(memorySsa.accessMetadata)) fail('memory-ssa-validate-invalid-access-metadata');
     const metadataIds = new Set();
     const metadataEntityIdsByKind = new Map();
     for (const item of memorySsa.accessMetadata) {
-      assertWithinLimits(options, deadline);
+      checkLimits();
       if (!item || typeof item !== 'object') fail('memory-ssa-validate-invalid-access-metadata');
       if (typeof item.memorySsaEntityId !== 'string' || !item.memorySsaEntityId.trim()) fail('memory-ssa-validate-access-metadata-id-required');
       if (typeof item.regionId !== 'string' || !item.regionId.trim()) fail('memory-ssa-validate-access-metadata-region-mismatch');
@@ -181,11 +167,11 @@ export function validateMemorySsa(memorySsa, options = {}) {
       const metadataUseIds = metadataEntityIdsByKind.get('use') ?? new Set();
       const metadataDefinitionIds = metadataEntityIdsByKind.get('definition') ?? new Set();
       for (const use of contract.uses) {
-        assertWithinLimits(options, deadline);
+        checkLimits();
         if (!metadataUseIds.has(use.id)) fail('memory-ssa-validate-use-access-metadata-missing');
       }
       for (const definition of contract.definitions) {
-        assertWithinLimits(options, deadline);
+        checkLimits();
         if (definition.kind === 'entry' || definition.kind === 'memory-phi') continue;
         if (!metadataDefinitionIds.has(definition.id)) fail('memory-ssa-validate-definition-access-metadata-missing');
       }
@@ -193,16 +179,16 @@ export function validateMemorySsa(memorySsa, options = {}) {
   }
 
   if (memorySsa.blockStates != null) {
-    assertWithinLimits(options, deadline);
+    checkLimits();
     if (!Array.isArray(memorySsa.blockStates)) fail('memory-ssa-validate-invalid-block-state');
     for (const state of memorySsa.blockStates) {
-      assertWithinLimits(options, deadline);
+      checkLimits();
       if (!state || typeof state !== 'object' || Array.isArray(state)) fail('memory-ssa-validate-invalid-block-state');
     }
     const blockIds = new Set(options.cfg?.blocks?.map((block) => block.id) ?? memorySsa.blockStates.map((state) => state.blockId));
     const seenBlockIds = new Set();
     for (const state of memorySsa.blockStates) {
-      assertWithinLimits(options, deadline);
+      checkLimits();
       if (!blockIds.has(state.blockId)) fail('memory-ssa-validate-invalid-block-state');
       if (seenBlockIds.has(state.blockId)) fail('memory-ssa-validate-duplicate-block-state');
       seenBlockIds.add(state.blockId);
@@ -210,7 +196,7 @@ export function validateMemorySsa(memorySsa, options = {}) {
         if (!Array.isArray(state[side])) fail('memory-ssa-validate-invalid-block-state');
         const seenRegions = new Set();
         for (const item of state[side]) {
-          assertWithinLimits(options, deadline);
+          checkLimits();
           if (!item || typeof item !== 'object' || Array.isArray(item)) fail('memory-ssa-validate-invalid-block-state');
           if (!regionIds.has(item.regionId)) fail('memory-ssa-validate-block-state-region-mismatch');
           if (!definitionIds.has(item.definitionId)) fail('memory-ssa-validate-block-state-definition-mismatch');
@@ -226,7 +212,7 @@ export function validateMemorySsa(memorySsa, options = {}) {
     }
   }
 
-  assertWithinLimits(options, deadline);
+  checkLimits();
   const validated = deepFreeze({
     ...memorySsa,
     contractVersion: contract.contractVersion,
