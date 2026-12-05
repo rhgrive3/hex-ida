@@ -289,6 +289,24 @@ test('WO1-Q: compareCorpusReports fails closed on every G-RECOMPILE regression a
   assert.equal(r4.regressions[0].metric, 'emptyBlocks');
 });
 
+test('WO1-Q: clang passes are gated as an absolute count over the same corpus', () => {
+  const base = { overall: { total: 5000, successRate: 0.4352, successCount: 2176, clangCheckedCount: 2176,
+    clangPassCount: 827, clangPassRate: 0.380055, undeclaredNames: 0, emptyBlocks: 0 } };
+  // More functions decompile and more pass clang, but the per-success rate drops: not a regression.
+  const grew = { overall: { ...base.overall, successRate: 0.687, successCount: 3435, clangCheckedCount: 3435,
+    clangPassCount: 918, clangPassRate: 0.267249 } };
+  assert.equal(compareCorpusReports(grew, base).ok, true);
+  // Fewer functions pass clang: regression, even when the per-success rate rises.
+  const fewer = { overall: { ...base.overall, successRate: 0.3, successCount: 1500, clangCheckedCount: 1500,
+    clangPassCount: 826, clangPassRate: 0.550667 } };
+  const r = compareCorpusReports(fewer, base);
+  assert.equal(r.ok, false);
+  assert.ok(r.regressions.some((x) => x.metric === 'clangPassCount' && x.delta === -1));
+  // Different corpus totals: counts are not comparable, so the legacy rate gate applies.
+  const otherTotal = { overall: { ...grew.overall, total: 4999 } };
+  assert.ok(compareCorpusReports(otherTotal, base).regressions.some((x) => x.metric === 'clangPassRate'));
+});
+
 test('WO1-Q: G-RECOMPILE workflow checks exact SHA, verifies corpus SHA, fails closed on PR missing baseline, and uploads artifact', () => {
   const wfPath = path.join(REPO_ROOT, '.github/workflows/decompiler-quality.yml');
   assert.ok(fs.existsSync(wfPath), 'decompiler-quality.yml must exist');
