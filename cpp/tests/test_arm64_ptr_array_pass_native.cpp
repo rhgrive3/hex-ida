@@ -206,7 +206,8 @@ int main() {
         "}\n";
     const auto st1 = rewrite_typed_pointers_c_ex(
         s1, static_cast<uint32_t>(std::strlen(s1)), out_buf, sizeof(out_buf), &olen, true);
-    if (st1 == PtrArrayRewriteStatus::Rewritten) {
+    assert(st1 == PtrArrayRewriteStatus::Rewritten);
+    {
       const std::string res1(out_buf, olen);
       assert(res1.find("((uint8_t *)t6)[t7]") == std::string::npos);
       assert(res1.find("((uint8_t *)t7)[t6]") != std::string::npos);
@@ -219,10 +220,24 @@ int main() {
         "}\n";
     const auto st1m = rewrite_typed_pointers_c_ex(
         s1_multi, static_cast<uint32_t>(std::strlen(s1_multi)), out_buf, sizeof(out_buf), &olen, true);
-    if (st1m == PtrArrayRewriteStatus::Rewritten) {
+    assert(st1m == PtrArrayRewriteStatus::Rewritten);
+    {
       const std::string res1m(out_buf, olen);
       assert(res1m.find("((uint8_t *)t6)[t7]") == std::string::npos);
       assert(res1m.find("((uint8_t *)t7)[t6]") != std::string::npos);
+    }
+    const char* s1_mixed =
+        "void f_mixed(void) {\n"
+        "    uint8_t offset = 2, *p = 0;\n"
+        "    *(uint8_t *)((uintptr_t)offset + (uintptr_t)p) = 7;\n"
+        "}\n";
+    const auto st1mix = rewrite_typed_pointers_c_ex(
+        s1_mixed, static_cast<uint32_t>(std::strlen(s1_mixed)), out_buf, sizeof(out_buf), &olen, true);
+    assert(st1mix == PtrArrayRewriteStatus::Rewritten);
+    {
+      const std::string res1mix(out_buf, olen);
+      assert(res1mix.find("p[offset]") != std::string::npos);
+      assert(res1mix.find("offset[p]") == std::string::npos);
     }
     const char* s2 =
         "void g(void *v34, int64_t v36) {\n"
@@ -230,7 +245,8 @@ int main() {
         "}\n";
     const auto st2 = rewrite_typed_pointers_c_ex(
         s2, static_cast<uint32_t>(std::strlen(s2)), out_buf, sizeof(out_buf), &olen, true);
-    if (st2 == PtrArrayRewriteStatus::Rewritten) {
+    assert(st2 == PtrArrayRewriteStatus::Rewritten);
+    {
       const std::string res2(out_buf, olen);
       assert(res2.find("((uint8_t *)v36)[v34]") == std::string::npos);
     }

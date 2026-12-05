@@ -142,12 +142,34 @@ inline bool has_aggregate_spelling(const char* type, const char* cls) {
   return false;
 }
 
+inline const char* skip_cv_qualifiers(const char* s) {
+  if (!s) return nullptr;
+  while (true) {
+    while (is_space(*s)) ++s;
+    if (str_starts_with_ci(s, "const") && (s[5] == '\0' || is_space(s[5]))) {
+      s += 5;
+    } else if (str_starts_with_ci(s, "volatile") && (s[8] == '\0' || is_space(s[8]))) {
+      s += 8;
+    } else if (str_starts_with_ci(s, "restrict") && (s[8] == '\0' || is_space(s[8]))) {
+      s += 8;
+    } else if (str_starts_with_ci(s, "__restrict__") && (s[12] == '\0' || is_space(s[12]))) {
+      s += 12;
+    } else if (str_starts_with_ci(s, "__restrict") && (s[10] == '\0' || is_space(s[10]))) {
+      s += 10;
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
 inline bool has_fp_prefix(const char* type) {
-  return str_starts_with_ci(type, "float") ||
-         str_starts_with_ci(type, "double") ||
-         str_starts_with_ci(type, "__fp16") ||
-         str_eq_ci(type, "long double") ||
-         str_starts_with_ci(type, "long double ");
+  const char* t = skip_cv_qualifiers(type);
+  if (!t) return false;
+  return str_starts_with_ci(t, "float") ||
+         str_starts_with_ci(t, "double") ||
+         str_starts_with_ci(t, "__fp16") ||
+         is_apple_long_double_one(t);
 }
 
 inline bool has_vector_spelling(const char* type, const char* cls) {

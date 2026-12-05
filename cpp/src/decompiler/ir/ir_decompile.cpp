@@ -67,11 +67,15 @@ static bool resolve_call_arg_roots_v2(void* user,
     return true;
   }
 
-  out->proto_known = true;
-  out->is_variadic = proto.variadic;
-
   hex::decomp::ir::IrCallSiteMaterialization mat{};
   hex::decomp::ir::materialize_call_abi(ctx->abi_variant, target, proto, mat);
+  if (mat.partial && !proto.variadic) {
+    out->proto_known = false;
+    return true;
+  }
+
+  out->proto_known = true;
+  out->is_variadic = proto.variadic;
 
   uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
   if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {

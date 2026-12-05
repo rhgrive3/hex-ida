@@ -1,11 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { closeFunctionOutput } from '../js/decompiler/c-output-closure.js';
 import { STANDARD_POSIX_LIBRARY_HEADERS } from '../js/core/standard-c-headers.js';
+
+function resolveCCompiler() {
+  for (const bin of ['clang', 'gcc', 'cc']) {
+    const probe = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
+    if (!probe.error && probe.status === 0) return bin;
+  }
+  throw new Error('No host C compiler (clang, gcc, cc) found in PATH');
+}
 
 function makeResult(lines) {
   return {
@@ -52,6 +60,7 @@ test('closeFunctionOutput strips local stack_chk_guard decl and backs __stack_ch
   assert.match(code, /#define stack_chk_guard __stack_chk_guard/);
 
   // Verify C11 compilation and execution without SIGSEGV
+  const compiler = resolveCCompiler();
   const cacheRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../.cache');
   fs.mkdirSync(cacheRoot, { recursive: true });
   const tmpDir = fs.mkdtempSync(path.join(cacheRoot, 'hex-stack-guard-'));
@@ -59,7 +68,7 @@ test('closeFunctionOutput strips local stack_chk_guard decl and backs __stack_ch
     const cPath = path.join(tmpDir, 'probe.c');
     const binPath = path.join(tmpDir, 'probe');
     fs.writeFileSync(cPath, `${code}\nint main(void) { return loop_break_probe(7) == 7 ? 0 : 2; }\n`, 'utf8');
-    execFileSync('clang', ['-std=c11', '-O1', cPath, '-o', binPath], { stdio: 'pipe' });
+    execFileSync(compiler, ['-std=c11', '-O1', cPath, '-o', binPath], { stdio: 'pipe' });
     execFileSync(binPath, [], { stdio: 'pipe' });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -109,7 +118,29 @@ test('closeFunctionOutput emits <sys/mman.h> instead of munmap(__HEX_ANY_ARGS)',
   assert.doesNotMatch(code, /\bmmap\s*\(\s*__HEX_ANY_ARGS\s*\)/);
   assert.doesNotMatch(code, /\bmprotect\s*\(\s*__HEX_ANY_ARGS\s*\)/);
 
-  execFileSync('clang', ['-std=c11', '-D_DEFAULT_SOURCE', '-fsyntax-only', '-Werror=implicit-function-declaration', '-x', 'c', '-'], {
+  const compiler = resolveCCompiler();
+  execFileSync(compiler, ['-std=c11', '-D_DEFAULT_SOURCE', '-fsyntax-only', '-Werror=implicit-function-declaration', '-x', 'c', '-'], {
+    input: code,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+});
+
+test('closeFunctionOutput does not synthesize local decl for POSIX macro O_RDONLY with open()', () => {
+  const res = makeResult([
+    { kind: 'sig', text: 'int open_ro_probe(const char *path)' },
+    { kind: 'ctrl', text: '{' },
+    { kind: 'stmt', indent: 1, text: 'return open(path, O_RDONLY);' },
+    { kind: 'ctrl', text: '}' },
+  ]);
+
+  closeFunctionOutput(res);
+  const code = res.lines.map((l) => `${'    '.repeat(l.indent || 0)}${l.text}`).join('\n');
+
+  assert.match(code, /#include <fcntl\.h>/);
+  assert.doesNotMatch(code, /\bO_RDONLY\s*;/);
+
+  const compiler = resolveCCompiler();
+  execFileSync(compiler, ['-std=c11', '-D_DEFAULT_SOURCE', '-fsyntax-only', '-Werror=implicit-function-declaration', '-x', 'c', '-'], {
     input: code,
     stdio: ['pipe', 'pipe', 'pipe'],
   });

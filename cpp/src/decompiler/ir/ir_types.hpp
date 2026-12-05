@@ -109,7 +109,7 @@ struct IrCallSiteMeta {
   uint8_t ret_value_count = 0u;   // <= kIrCallMaxPieces
   uint8_t arg_piece_counts[HEX_TIL1_MAX_ARITY]{};
   uint32_t ret_value_ids[kIrCallMaxPieces]{};
-  uint32_t sret_value_id = kNoVal;
+  uint32_t sret_value_id = 0xFFFFFFFFu;
   uint32_t arg_piece_ssa_ids[HEX_TIL1_MAX_ARITY][kIrCallMaxPieces]{};
 };
 

@@ -728,6 +728,61 @@ struct LoweringCtx {
            subop == ATOMIC_LDUMAX || subop == ATOMIC_LDUMIN;
   }
 
+  CExpr* build_atomic_ptr_expr(uint32_t idx, uint32_t addr_val, const CType& elem_ty,
+                               uint64_t pc, uint32_t blk, uint32_t depth) const {
+    const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+    if (ptr_accesses && idx < inst_count) {
+      const PtrAccessInfo& pa = ptr_accesses[idx];
+      if ((pa.kind == PTR_EXPR_ARRAY_INDEX || pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD) &&
+          pa.base_val != kNoVal && pa.index_val != kNoVal) {
+        CExpr* base_uptr = builder->make_cast(uptr_ty, build_val_expr(pa.base_val, depth + 1u), pc, blk);
+        CExpr* idx_e = builder->make_cast(uptr_ty, build_val_expr(pa.index_val, depth + 1u), pc, blk);
+        CExpr* off = idx_e;
+        if (pa.scale > 1u) {
+          off = builder->make_binary(
+              CBIN_MUL, idx_e,
+              builder->make_const_int(pa.scale, uptr_ty, false, false, pc, blk),
+              uptr_ty, pc, blk);
+        }
+        CExpr* addr_expr = builder->make_binary(CBIN_ADD, base_uptr, off, uptr_ty, pc, blk);
+        if (pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD && pa.field_offset != 0LL) {
+          const CBinaryOp op = (pa.field_offset < 0LL) ? CBIN_SUB : CBIN_ADD;
+          const uint64_t abs_off = (pa.field_offset < 0LL)
+                                       ? static_cast<uint64_t>(-pa.field_offset)
+                                       : static_cast<uint64_t>(pa.field_offset);
+          addr_expr = builder->make_binary(
+              op, addr_expr,
+              builder->make_const_int(abs_off, uptr_ty, false, abs_off >= 0x10ULL, pc, blk),
+              uptr_ty, pc, blk);
+        }
+        return builder->make_cast(CType::ptr_to(elem_ty), addr_expr, pc, blk);
+      }
+      if (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.base_val != kNoVal) {
+        CExpr* addr_expr = builder->make_cast(uptr_ty, build_val_expr(pa.base_val, depth + 1u), pc, blk);
+        if (pa.field_offset != 0LL) {
+          const CBinaryOp op = (pa.field_offset < 0LL) ? CBIN_SUB : CBIN_ADD;
+          const uint64_t abs_off = (pa.field_offset < 0LL)
+                                       ? static_cast<uint64_t>(-pa.field_offset)
+                                       : static_cast<uint64_t>(pa.field_offset);
+          addr_expr = builder->make_binary(
+              op, addr_expr,
+              builder->make_const_int(abs_off, uptr_ty, false, abs_off >= 0x10ULL, pc, blk),
+              uptr_ty, pc, blk);
+        }
+        return builder->make_cast(CType::ptr_to(elem_ty), addr_expr, pc, blk);
+      }
+    }
+    const uint32_t av = follow_copies(insts, inst_count, addr_val);
+    if (av != kNoVal && av < inst_count && (insts[av].op == OP_ADD || insts[av].op == OP_SUB)) {
+      CExpr* lhs_uptr = builder->make_cast(uptr_ty, build_val_expr(insts[av].src0, depth + 1u), pc, blk);
+      CExpr* rhs_uptr = builder->make_cast(uptr_ty, build_val_expr(insts[av].src1, depth + 1u), pc, blk);
+      CExpr* addr_expr = builder->make_binary(
+          insts[av].op == OP_ADD ? CBIN_ADD : CBIN_SUB, lhs_uptr, rhs_uptr, uptr_ty, pc, blk);
+      return builder->make_cast(CType::ptr_to(elem_ty), addr_expr, pc, blk);
+    }
+    return builder->make_cast(CType::ptr_to(elem_ty), build_val_expr(addr_val, depth + 1u), pc, blk);
+  }
+
   CExpr* build_atomic_rmw_expr(uint32_t idx, uint32_t depth) const {
     const IrInst& ins = insts[idx];
     const uint64_t pc = ins.pc;
@@ -736,7 +791,7 @@ struct LoweringCtx {
                               ? ins.mem_bytes
                               : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
     const CType elem_ty = ctype_for_mem_bytes(bytes, false, false);
-    CExpr* ptr = builder->make_cast(CType::ptr_to(elem_ty), build_val_expr(ins.src0, depth + 1u), pc, blk);
+    CExpr* ptr = build_atomic_ptr_expr(idx, ins.src0, elem_ty, pc, blk, depth);
     CExpr* val = builder->make_cast(elem_ty, build_val_expr(ins.src1, depth + 1u), pc, blk);
     const char* fn = "__atomic_fetch_add";
     switch (ins.subop) {
@@ -901,11 +956,8 @@ struct LoweringCtx {
     if (site && site->has_proto) {
       bool saw_partial = false;
       uint32_t bound_pieces = 0u;
-      if (site->abi.uses_x8_sret) {
+      if (site->abi.uses_x8_sret && site->sret_value_id != kNoVal && site->sret_value_id < inst_count) {
         ++bound_pieces;
-        if (site->sret_value_id != kNoVal && site->sret_value_id < inst_count && argc < kMaxCArgBuf) {
-          arg_buf[argc++] = build_val_expr(site->sret_value_id, depth + 1u);
-        }
       }
       const uint32_t max_args = (site->arg_count < hex::abi::kMaxClassifierArgs)
                                     ? site->arg_count
@@ -914,7 +966,16 @@ struct LoweringCtx {
         const auto& b = site->abi.args[a];
         using Kind = hex::decomp::ir::CallArgBindingKind;
         const bool is_stack = (b.kind == Kind::STACK || b.kind == Kind::INDIRECT_STACK);
-        bound_pieces += (!is_stack && b.reg_count > 0u) ? b.reg_count : 1u;
+        if (is_stack) {
+          if (site->arg_value_ids[a] != kNoVal) ++bound_pieces;
+        } else {
+          const uint32_t rc = (b.reg_count <= hex::abi::kMaxClassifierPieces)
+                                  ? b.reg_count
+                                  : hex::abi::kMaxClassifierPieces;
+          for (uint32_t p = 0u; p < rc; ++p) {
+            if (site->arg_piece_value_ids[a][p] != kNoVal) ++bound_pieces;
+          }
+        }
         if (is_stack || b.reg_count <= 1u) {
           const uint32_t val_id = site->arg_value_ids[a];
           if (val_id == kNoVal || val_id >= inst_count) {
@@ -1966,7 +2027,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (call_site && call_site->has_proto) {
       if (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) bump_use(ins.src0);
       uint32_t bound_pieces = 0u;
-      if (call_site->abi.uses_x8_sret) {
+      if (call_site->abi.uses_x8_sret && call_site->sret_value_id != kNoVal) {
         ++bound_pieces;
         bump_use(call_site->sret_value_id);
       }
@@ -1977,7 +2038,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         const auto& b = call_site->abi.args[a];
         using Kind = hex::decomp::ir::CallArgBindingKind;
         const bool is_stack = (b.kind == Kind::STACK || b.kind == Kind::INDIRECT_STACK);
-        bound_pieces += (!is_stack && b.reg_count > 0u) ? b.reg_count : 1u;
+        if (is_stack) {
+          if (call_site->arg_value_ids[a] != kNoVal) ++bound_pieces;
+        } else {
+          const uint32_t rc = (b.reg_count <= hex::abi::kMaxClassifierPieces)
+                                  ? b.reg_count
+                                  : hex::abi::kMaxClassifierPieces;
+          for (uint32_t p = 0u; p < rc; ++p) {
+            if (call_site->arg_piece_value_ids[a][p] != kNoVal) ++bound_pieces;
+          }
+        }
         if (is_stack || b.reg_count <= 1u) {
           bump_use(call_site->arg_value_ids[a]);
         } else {
@@ -2673,7 +2743,23 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
-  // Detect OP_CALLEE_SAVED values that only flow into OP_MEM_STORE spills (via COPY/PHI).
+  auto is_proven_stack_addr = [&](uint32_t id) -> bool {
+    for (uint32_t hop = 0u; hop < 8u; ++hop) {
+      id = follow_copies(input.insts, inst_count, id);
+      if (id == kNoVal || id >= inst_count) return false;
+      if (has_sp_off && has_sp_off[id] != 0u) return true;
+      if (id == entry_sp_id) return true;
+      const IrInst& ai = input.insts[id];
+      if (ai.op == OP_PARAM && ai.reg_class == REG_CLASS_SP) return true;
+      if (ai.op == OP_ADD || ai.op == OP_SUB) {
+        id = ai.src0;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  };
+  // Detect OP_CALLEE_SAVED values that only flow into proven stack-frame OP_MEM_STORE spills (via COPY/PHI).
   {
     uint8_t* spill_vis = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
     uint32_t* spill_q = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
@@ -2727,11 +2813,19 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               if (ui.src0 == cur || ui.src1 == cur || ui.src2 == cur) uses_cur = true;
             }
             if (!uses_cur) continue;
-            if (ui.op == OP_MEM_STORE && ui.src1 == cur && ui.src0 != cur) {
+            if (ui.op == OP_MEM_STORE && ui.src1 == cur && ui.src0 != cur &&
+                is_proven_stack_addr(ui.src0)) {
               saw_spill = true;
               continue;
             }
-            if (ui.op == OP_COPY || ui.op == OP_PHI) {
+            if (ui.op == OP_COPY) {
+              if (spill_vis[u] == 0u) {
+                spill_vis[u] = 1u;
+                spill_q[qt++] = u;
+              }
+              continue;
+            }
+            if (ui.op == OP_PHI) {
               if (spill_vis[u] == 0u) {
                 spill_vis[u] = 1u;
                 spill_q[qt++] = u;
@@ -2909,7 +3003,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         const hex::StringView old_nm = mk_temp("__at_old_", elem_ty);
         const hex::StringView new_nm = mk_temp("__at_new_", elem_ty);
 
-        CExpr* ptr_val = builder.make_cast(ptr_ty, lctx.build_val_expr(ins.src0, 0u), ins.pc, b);
+        CExpr* ptr_val = lctx.build_atomic_ptr_expr(i, ins.src0, elem_ty, ins.pc, b, 0u);
         CExpr* rhs_val = builder.make_cast(elem_ty, lctx.build_val_expr(ins.src1, 0u), ins.pc, b);
         blk_stmts[b][blk_stmt_written[b]++] = builder.make_assign(
             builder.make_var(ptr_nm, ptr_ty, ins.pc, b), ptr_val, CASSIGN_EQ, ins.pc, b);
@@ -2981,7 +3075,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         extra_atomic_decls[extra_atomic_count++] = builder.make_decl(exp_nm, elem_ty, nullptr, {}, ins.pc, b, false);
       }
 
-      CExpr* ptr = builder.make_cast(ptr_ty, lctx.build_val_expr(ins.src0, 0u), ins.pc, b);
+      CExpr* ptr = lctx.build_atomic_ptr_expr(i, ins.src0, elem_ty, ins.pc, b, 0u);
       CExpr* cmp_val = builder.make_cast(elem_ty, lctx.build_val_expr(ins.src1, 0u), ins.pc, b);
       CExpr* new_val = builder.make_cast(elem_ty, lctx.build_val_expr(ins.src2, 0u), ins.pc, b);
 
@@ -3035,7 +3129,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
     } else if (ins.op == OP_CALL || ins.op == OP_ICALL) {
       CExpr* call_e = lctx.build_call_expr(i, 0u);
-      if (materialized[i] != 0u && use_counts[i] > 0u) {
+      const SsaCallSite* call_site = find_call_site(input.call_abi, i);
+      if (call_site && call_site->has_proto && call_site->abi.uses_x8_sret &&
+          call_site->sret_value_id != kNoVal && call_site->sret_value_id < inst_count) {
+        const CType sret_val_ty = resolve_inst_ctype(
+            builder, input.insts, inst_count, i, input.types, input.call_abi, true);
+        const CType pointee_ty =
+            (sret_val_ty.kind == CTYPE_VOID && sret_val_ty.ptr_depth == 0u)
+                ? CType::u(64u)
+                : sret_val_ty;
+        CExpr* sret_ptr = builder.make_cast(
+            CType::ptr_to(pointee_ty), lctx.build_val_expr(call_site->sret_value_id, 0u), ins.pc, b);
+        CExpr* lhs = builder.make_deref(sret_ptr, pointee_ty, ins.pc, b);
+        stmt = builder.make_assign(lhs, call_e, CASSIGN_EQ, ins.pc, b);
+      } else if (materialized[i] != 0u && use_counts[i] > 0u) {
         CExpr* lhs = lctx.make_var_for_inst(i, ins.pc, b);
         stmt = builder.make_assign(lhs, call_e, CASSIGN_EQ, ins.pc, b);
       } else {

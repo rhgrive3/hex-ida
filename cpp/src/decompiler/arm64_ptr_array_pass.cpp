@@ -930,25 +930,34 @@ static void parse_local_decls(
         while (fid_start > first_lhs.off && is_ident_char(src[fid_start - 1u])) --fid_start;
         Slice first_name = {fid_start, fend - fid_start};
         Slice base_ty = trim_slice(src, first_lhs.off, fid_start);
-        const bool is_u64_base = is_u64_int_type(src, base_ty);
-        bool is_ptr_base = false;
+        Slice shared_base_ty = base_ty;
+        bool first_has_star = false;
+        bool multi_ptr_star = false;
+        if (base_ty.len >= 2u && src[base_ty.off + base_ty.len - 1u] == '*') {
+          Slice before_star = trim_slice(src, base_ty.off, base_ty.off + base_ty.len - 1u);
+          if (before_star.len > 0u && src[before_star.off + before_star.len - 1u] != '*') {
+            shared_base_ty = before_star;
+            first_has_star = true;
+          } else {
+            multi_ptr_star = true;
+          }
+        }
+        const bool is_u64_base = !first_has_star && !multi_ptr_star && is_u64_int_type(src, shared_base_ty);
+        bool can_have_ptr = false;
         bool ptr_is_void = false;
         bool ptr_is_const = false;
         ElemTypeInfo ptr_elem{};
-        if (!is_u64_base && base_ty.len >= 2u && src[base_ty.off + base_ty.len - 1u] == '*') {
-          Slice before_star = trim_slice(src, base_ty.off, base_ty.off + base_ty.len - 1u);
-          if (before_star.len > 0u && src[before_star.off + before_star.len - 1u] != '*') {
-            if (parse_elem_type(src, before_star, &ptr_elem)) {
-              is_ptr_base = true;
-              ptr_is_const = ptr_elem.is_const;
-            } else if (norm_type_eq(src, before_star, "void") || norm_type_eq(src, before_star, "const void")) {
-              is_ptr_base = true;
-              ptr_is_void = true;
-              ptr_is_const = norm_type_eq(src, before_star, "const void");
-            }
+        if (!multi_ptr_star) {
+          if (parse_elem_type(src, shared_base_ty, &ptr_elem)) {
+            can_have_ptr = true;
+            ptr_is_const = ptr_elem.is_const;
+          } else if (norm_type_eq(src, shared_base_ty, "void") || norm_type_eq(src, shared_base_ty, "const void")) {
+            can_have_ptr = true;
+            ptr_is_void = true;
+            ptr_is_const = norm_type_eq(src, shared_base_ty, "const void");
           }
         }
-        if (is_simple_ident(src, first_name) && (is_u64_base || is_ptr_base)) {
+        if (is_simple_ident(src, first_name) && (is_u64_base || can_have_ptr)) {
           uint32_t p = first_lhs.off + base_ty.len;
           uint32_t send = stmt.off + stmt.len;
           bool first_item = true;
@@ -969,21 +978,23 @@ static void parse_local_decls(
               if (src[j] == '=') { eq = j; break; }
             }
             Slice nm = trim_slice(src, item.off, eq);
-            bool item_has_star = first_item && is_ptr_base;
+            bool item_has_star = first_item ? first_has_star : false;
             first_item = false;
-            if (is_ptr_base && nm.len > 0u && src[nm.off] == '*') {
+            if (!item_has_star && nm.len > 0u && src[nm.off] == '*') {
               item_has_star = true;
               nm = trim_slice(src, nm.off + 1u, nm.off + nm.len);
+              if (nm.len > 0u && src[nm.off] == '*') continue;
             }
-            if (is_ptr_base && !item_has_star) continue;
+            if (item_has_star && !can_have_ptr) continue;
+            if (!item_has_star && !is_u64_base) continue;
             if (is_simple_ident(src, nm) && !slice_starts_with(src, nm, "__hex_") &&
                 find_var(src, vars, *var_count, nm) < 0) {
               VarEntry entry{};
               entry.name = nm;
-              entry.type_span = base_ty;
+              entry.type_span = shared_base_ty;
               entry.decl_line_start = line_start;
               entry.decl_line_end = line_end;
-              if (is_u64_base) {
+              if (!item_has_star) {
                 entry.is_u64_int = true;
                 entry.is_u64_candidate = false;
               } else if (ptr_is_void) {

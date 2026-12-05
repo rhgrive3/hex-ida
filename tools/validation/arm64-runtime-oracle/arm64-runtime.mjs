@@ -27,7 +27,8 @@ const edgePairs = [
 const zero = (v) => [v];
 const zeroValues = ['-INFINITY','-2.','-0.','0.','2.','INFINITY','NAN'].map(zero);
 const cases = [];
-const casePattern = new RegExp(process.env.HEX_ORACLE_PATTERN ?? "");
+const filterPattern = process.env.HEX_ORACLE_PATTERN ?? "";
+const casePattern = new RegExp(filterPattern);
 for (const op of ['fcmp','fcmpe']) {
   for (const cond of conds) {
     for (const imm of [false,true]) {
@@ -360,14 +361,15 @@ const executedMatch = rows.filter(r => r.result === 'match').length;
 const failClosed = rows.filter(r => r.result === 'fail-closed').length;
 const explicitLoss = rows.filter(r => r.result === 'explicit-loss').length;
 const unverifiable = rows.filter(r => r.result === 'unverifiable').length;
-const nonExecutable = new Set(['fail-closed', 'explicit-loss', 'unqualified-exclusive', 'unqualified-architectural-state', 'unverifiable']);
+const nonExecutable = new Set(['fail-closed', 'explicit-loss', 'unexpected-failure', 'unqualified-exclusive', 'unqualified-architectural-state', 'unverifiable']);
 const executableTotal = rows.filter(r => !nonExecutable.has(r.result)).length;
 const failureResults = new Set(['mismatch', 'compile-or-execute-failed', 'not-emitted', 'inferred-spurious-return', 'unexpected-failure', 'unqualified-exclusive', 'unqualified-architectural-state']);
 const failures = rows.filter(r => failureResults.has(r.result)).length;
-const strictBreakdown = { executedMatch, executableTotal, failClosed, explicitLoss, failures, unverifiable };
+const filterMeta = { filtered: Boolean(filterPattern), filterPattern: filterPattern || null, totalSuiteCases: cases.length };
+const strictBreakdown = { executedMatch, executableTotal, failClosed, explicitLoss, failures, unverifiable, ...filterMeta };
 const output = {root,work,summary:{...summary,...strictBreakdown},...strictBreakdown,rows};
 fs.writeFileSync(join(result,'report.json'), JSON.stringify(output,null,2)+'\n');
-console.log(JSON.stringify({root,work,summary,...strictBreakdown}));
+console.log(JSON.stringify({root,work,summary:{...summary,...strictBreakdown},...strictBreakdown}));
 
 if (process.env.HEX_ORACLE_REQUIRE_PASS === '1') {
   const accepted = new Set(['match','fail-closed','explicit-loss']);

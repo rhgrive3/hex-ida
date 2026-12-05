@@ -1715,10 +1715,17 @@ export function localDeclarationTypeFor(name, result, prebuiltEvidence = null) {
   return 'uint64';
 }
 
+const POSIX_HEADER_MACROS = new Set([
+  'O_RDONLY', 'O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TRUNC', 'O_APPEND', 'O_NONBLOCK', 'O_CLOEXEC',
+  'PROT_NONE', 'PROT_READ', 'PROT_WRITE', 'PROT_EXEC', 'MAP_SHARED', 'MAP_PRIVATE', 'MAP_ANONYMOUS', 'MAP_ANON', 'MAP_FIXED', 'MAP_FAILED',
+  'SEEK_SET', 'SEEK_CUR', 'SEEK_END', 'STDIN_FILENO', 'STDOUT_FILENO', 'STDERR_FILENO', 'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGSEGV', 'SIGABRT',
+  'EACCES', 'EAGAIN', 'EBADF', 'EEXIST', 'EFAULT', 'EINTR', 'EINVAL', 'EIO', 'ENOENT', 'ENOMEM', 'EPERM', 'ERANGE',
+]);
+
 function isDeclarableLocal(entry, declared, declaredMemberBases = null, existingTypes = null) {
   const name = entry?.name;
   if (!name || !entry.value || declared.has(name)) return false;
-  if (KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name) || (name === 'id' && existingTypes?.has('id')) || name === '__HEX_ANY_ARGS') return false;
+  if (KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name) || POSIX_HEADER_MACROS.has(name) || (name === 'id' && existingTypes?.has('id')) || name === '__HEX_ANY_ARGS') return false;
   const handledAsMemberBase = declaredMemberBases ? declaredMemberBases.has(name) : entry.memberBase;
   if (entry.callTarget || handledAsMemberBase || entry.castType) return false;
   // External symbols and pseudo-intrinsics are never fabricated as function-local variables.
@@ -4884,22 +4891,13 @@ export function closeFunctionOutput(result, options = {}) {
             ? 'uint64 sp = (uintptr_t)(__hex_stack_frame + sizeof(__hex_stack_frame));'
             : `uint64 sp = (uintptr_t)(__hex_stack_frame + ${frame.belowSize});`;
           return [
-            {
-              kind: 'decl', indent: 1, text: `uint8_t __hex_stack_frame[${frame.totalSize}] = {0};`,
-              row: null, addr: null, note: null, source: entrySource,
-            },
-            {
-              kind: 'decl', indent: 1, text: spInit,
-              row: null, addr: null, note: null, source: entrySource,
-            },
+            { kind: 'decl', indent: 1, text: `uint8_t __hex_stack_frame[${frame.totalSize}] = {0};`, row: null, addr: null, note: null, source: entrySource },
+            { kind: 'decl', indent: 1, text: spInit, row: null, addr: null, note: null, source: entrySource },
           ];
         }
       }
       const init = entry.name === 'memory' && declType === 'uint8_t *' ? ' = (uint8_t *)0' : '';
-      return [{
-        kind: 'decl', indent: 1, text: `${declType} ${entry.name}${init};`,
-        row: null, addr: null, note: null, source: entrySource,
-      }];
+      return [{ kind: 'decl', indent: 1, text: `${declType} ${entry.name}${init};`, row: null, addr: null, note: null, source: entrySource }];
     });
 
   const allBodyDeclarations = [...memberBaseDeclarations, ...localDeclarations];
@@ -4928,10 +4926,7 @@ export function closeFunctionOutput(result, options = {}) {
     if (!structPrelude.length) {
       structPrelude.push({ kind: 'decl', indent: 0, text: STRUCT_PRELUDE_COMMENT, row: null, addr: null, note: null, source: entrySource });
     }
-    structPrelude.push({
-      kind: 'decl', indent: 0, text: `typedef struct { ${[...fields].sort(compareAscii).map((f) => `uint64 ${f};`).join(' ')} } ${structType};`,
-      row: null, addr: null, note: null, source: entrySource,
-    });
+    structPrelude.push({ kind: 'decl', indent: 0, text: `typedef struct { ${[...fields].sort(compareAscii).map((f) => `uint64 ${f};`).join(' ')} } ${structType};`, row: null, addr: null, note: null, source: entrySource });
     existingTypes.add(structType);
   }
   const { lines: afterIntConv, changed: intConvChanged } = applyIntConversionCoercions(withArrowRewrites, bodyOpen, symTable);
@@ -4959,10 +4954,7 @@ export function closeFunctionOutput(result, options = {}) {
     const typedefText = fields && fields.size
       ? `typedef struct ${typeName} { ${[...fields].sort(compareAscii).map((f) => `uint64 ${f};`).join(' ')} } ${typeName};`
       : `typedef struct ${typeName} ${typeName};`;
-    structPrelude.push({
-      kind: 'decl', indent: 0, text: typedefText,
-      row: null, addr: null, note: null, source: entrySource,
-    });
+    structPrelude.push({ kind: 'decl', indent: 0, text: typedefText, row: null, addr: null, note: null, source: entrySource });
     existingTypes.add(typeName);
   }
   const { lines: withDeclarations, changed: labelHygieneChanged } = applyLabelHygiene(afterScalarArrow, bodyOpen, existingTypes, entrySource);
@@ -5077,12 +5069,9 @@ export function closeFunctionOutput(result, options = {}) {
     if (!helperDef) continue;
     const guard = `__hex_helper_${entry.name}_defined`;
     if (existingMacroNames.has(guard)) continue;
-    intrinsicPrelude.push(
-      { kind: 'decl', indent: 0, text: `#ifndef ${guard}`, row: null, addr: null, note: null, source: entrySource },
-      { kind: 'decl', indent: 0, text: `#define ${guard}`, row: null, addr: null, note: null, source: entrySource },
-      { kind: 'decl', indent: 0, text: helperDef, row: null, addr: null, note: null, source: entrySource },
-      { kind: 'decl', indent: 0, text: '#endif', row: null, addr: null, note: null, source: entrySource },
-    );
+    for (const text of [`#ifndef ${guard}`, `#define ${guard}`, helperDef, '#endif']) {
+      intrinsicPrelude.push({ kind: 'decl', indent: 0, text, row: null, addr: null, note: null, source: entrySource });
+    }
     existingMacroNames.add(guard);
   }
 
@@ -5110,21 +5099,12 @@ export function closeFunctionOutput(result, options = {}) {
   if (needsAnyArgsMacro || standalonePrototypes.length) {
     prototypePrelude.push({ kind: 'decl', indent: 0, text: STANDALONE_PROTOTYPES_COMMENT, row: null, addr: null, note: null, source: entrySource });
     if (needsAnyArgsMacro) {
-      prototypePrelude.push(
-        { kind: 'decl', indent: 0, text: '#ifndef __HEX_ANY_ARGS', row: null, addr: null, note: null, source: entrySource },
-        { kind: 'decl', indent: 0, text: '#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L', row: null, addr: null, note: null, source: entrySource },
-        { kind: 'decl', indent: 0, text: '#define __HEX_ANY_ARGS ...', row: null, addr: null, note: null, source: entrySource },
-        { kind: 'decl', indent: 0, text: '#else', row: null, addr: null, note: null, source: entrySource },
-        { kind: 'decl', indent: 0, text: '#define __HEX_ANY_ARGS', row: null, addr: null, note: null, source: entrySource },
-        { kind: 'decl', indent: 0, text: '#endif', row: null, addr: null, note: null, source: entrySource },
-        { kind: 'decl', indent: 0, text: '#endif', row: null, addr: null, note: null, source: entrySource },
-      );
+      for (const text of ['#ifndef __HEX_ANY_ARGS', '#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L', '#define __HEX_ANY_ARGS ...', '#else', '#define __HEX_ANY_ARGS', '#endif', '#endif']) {
+        prototypePrelude.push({ kind: 'decl', indent: 0, text, row: null, addr: null, note: null, source: entrySource });
+      }
     }
     for (const entry of standalonePrototypes) {
-      prototypePrelude.push({
-        kind: 'decl', indent: 0, text: `uint64 ${entry.name} (__HEX_ANY_ARGS);`,
-        row: null, addr: null, note: null, source: entrySource,
-      });
+      prototypePrelude.push({ kind: 'decl', indent: 0, text: `uint64 ${entry.name} (__HEX_ANY_ARGS);`, row: null, addr: null, note: null, source: entrySource });
     }
   }
   if (uses.has('stack_chk_guard') || uses.has('__stack_chk_guard')) {

@@ -82,6 +82,8 @@ static inline bool ir_op_has_side_effect(const IrInst& ins) {
     case OP_TRAP:
     case OP_SWITCH:
       return true;
+    case OP_NEON_INTRINSIC:
+      return ins.reg_class == REG_CLASS_MEM;
     default:
       return false;
   }
@@ -666,7 +668,7 @@ HexStatus build_arm64_ssa(
     const DecInsn& d = out->dec[i];
     // Decoder recognition is not semantic support. The opaque representation
     // lacks lane inputs, multi-register results, writeback and store effects.
-    if (d.kind == DEC_NEON_OPAQUE) return HEX_ERR_UNSUPPORTED;
+    if (d.kind == DEC_NEON_OPAQUE && d.subop == 0u) return HEX_ERR_UNSUPPORTED;
     if (d.kind == DEC_CLREX ||
         (d.kind == DEC_ATOMIC_LDXR && d.subop != ATOMIC_LDAR) ||
         (d.kind == DEC_ATOMIC_STXR && d.subop != ATOMIC_STLR)) {
@@ -2640,6 +2642,7 @@ HexStatus build_arm64_ssa(
                 ins.subop = FP_MOV_IMM;
                 ins.reg_class = REG_CLASS_VEC;
                 ins.vec_subview = is_64 ? VEC_SUB_D : VEC_SUB_S;
+                ins.vec_arrangement = d.vec_arrangement;
                 ins.imm = 0ULL;
                 const uint32_t res = add_inst(*out, ins);
                 if (res == kNoVal) return HEX_ERR_OOM;
@@ -2658,8 +2661,39 @@ HexStatus build_arm64_ssa(
               break;
             }
 
-            case DEC_NEON_OPAQUE:
+            case DEC_NEON_OPAQUE: {
+              if (d.subop == 1u) {
+                const uint32_t addr = read_gp(b, d.rn, 64u, d.pc, true);
+                const uint32_t val = read_vec(d.rd, d.width);
+                if (addr == kNoVal || val == kNoVal) return HEX_ERR_OOM;
+                IrInst st = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                st.reg_class = REG_CLASS_MEM;
+                st.subop = 0xFEu;
+                st.src0 = addr;
+                st.src1 = val;
+                st.mem_token = cur_val[kSlotMemToken];
+                st.mem_bytes = static_cast<uint8_t>(d.width / 8u);
+                const uint32_t sid = add_inst(*out, st);
+                if (sid == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(kSlotMemToken, sid)) return HEX_ERR_OOM;
+                break;
+              }
+              if (d.subop == 2u) {
+                const uint32_t addr = read_gp(b, d.rn, 64u, d.pc, true);
+                if (addr == kNoVal) return HEX_ERR_OOM;
+                IrInst ld = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                ld.reg_class = REG_CLASS_VEC;
+                ld.subop = 0xFDu;
+                ld.src0 = addr;
+                ld.mem_token = cur_val[kSlotMemToken];
+                ld.mem_bytes = static_cast<uint8_t>(d.width / 8u);
+                const uint32_t lid = add_inst(*out, ld);
+                if (lid == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), lid)) return HEX_ERR_OOM;
+                break;
+              }
               return HEX_ERR_UNSUPPORTED;
+            }
 
             case DEC_MRS: {
               IrInst ins = make_base_inst(OP_SYS_INTRINSIC, 64u, b, d.pc);
@@ -2941,10 +2975,16 @@ HexStatus build_arm64_ssa(
           if (out->insts[x0_id].op != OP_COPY) break;
           x0_id = out->insts[x0_id].src0;
         }
+        const bool x0_used_non_ret =
+            (x0_id < out->num_insts) &&
+            (((non_ret_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) != 0u);
+        const bool v0_after_x0 =
+            (x0_id < out->num_insts) && (ret_vec[b] < out->num_insts) &&
+            (out->insts[x0_id].block != b || ret_vec[b] > x0_id);
         const bool is_scratch = (x0_id >= out->num_insts) ||
             (out->insts[x0_id].op == OP_PARAM) ||
             (out->insts[x0_id].op == OP_CALL_CLOBBER) ||
-            (((non_ret_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) != 0u);
+            (x0_used_non_ret && v0_after_x0);
         if (!is_scratch) all_x0_scratch = false;
       }
       try_fp_ret = has_ret && all_x0_scratch;
@@ -3002,6 +3042,7 @@ HexStatus build_arm64_ssa(
             continue;
           }
           if (value.reg_class != REG_CLASS_VEC ||
+              (value.op == OP_FP_MOV && value.subop == FP_MOV_IMM && value.vec_arrangement != ARR_NONE && value.vec_arrangement != ARR_1D) ||
               (value.vec_subview != VEC_SUB_S && value.vec_subview != VEC_SUB_D) ||
               (value.width != 32u && value.width != 64u) ||
               (fp_width != 0u && fp_width != value.width)) {
@@ -3496,7 +3537,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           if (visited[j] == v) { seen = true; break; }
         }
         if (seen) continue;
-        if (nvis < 32u) visited[nvis++] = v;
+        if (nvis >= 32u) return true;
+        visited[nvis++] = v;
         const IrInst& def = fn.insts[v];
         if (def.op == OP_CALL_CLOBBER) continue;
         if (def.op == OP_PARAM && def.reg_class == reg_cls &&
@@ -3649,7 +3691,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           if (visited[j] == v) { seen = true; break; }
         }
         if (seen) continue;
-        if (nvis < 32u) visited[nvis++] = v;
+        if (nvis >= 32u) return true;
+        visited[nvis++] = v;
         const IrInst& def = fn.insts[v];
         if (def.op == OP_CALL_CLOBBER) continue;
         if (def.op == OP_PARAM && def.reg_class == reg_cls &&

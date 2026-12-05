@@ -1266,8 +1266,7 @@ class CfgStructurer {
         CStmt* ifs = builder_.make_if(blk.cond, then_blk, else_blk, effective_term_addr(blk), blk.id);
         if (!ifs || !out.push_back(ifs)) return false;
         ++stats_.num_if;
-        if (loop_exit >= 0 && merge == loop_exit && merge == stop_block &&
-            (then_stmts.empty() || !else_blk)) {
+        if (loop_exit >= 0 && merge == loop_exit && merge == stop_block) {
           CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
           if (!brk || !out.push_back(brk)) return false;
           ++stats_.num_break;

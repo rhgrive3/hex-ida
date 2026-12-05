@@ -133,8 +133,8 @@ function fnv1aU16LE(f, useSplitMix = true) {
   return useSplitMix ? splitmix64(h) : h;
 }
 
-function shouldUseSplitMixSimhash(wasmExports) {
-  const ex = wasmExports || getHexEngineExports();
+function shouldUseSplitMixSimhash(wasmExports, opts = {}) {
+  const ex = wasmExports || (opts?.engine === 'js' ? null : getHexEngineExports());
   if (!ex || typeof ex.hex_fingerprint_arm64_func !== 'function') return true;
   return typeof ex.hex_fingerprint_simhash_version === 'function'
     && (ex.hex_fingerprint_simhash_version() >>> 0) >= 2;
@@ -326,7 +326,7 @@ export function fingerprintArm64Func(bytes, opts = {}) {
     }
   }
 
-  return fingerprintArm64FuncJs(slice, truncated, shouldUseSplitMixSimhash(opts?.wasmExports));
+  return fingerprintArm64FuncJs(slice, truncated, shouldUseSplitMixSimhash(opts?.wasmExports, opts));
 }
 
 export function simhashHamming64(a, b, opts = {}) {

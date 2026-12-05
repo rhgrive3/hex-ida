@@ -2,18 +2,20 @@
 
 // W2a: caller-side ARM64 call ABI binding on the SSA IR (hex::decompiler::ir).
 //
-// Classifies each OP_CALL / OP_ICALL of an SsaFunction with the single canonical
-// classifier (cpp/src/abi/arm64_abi_classifier.*) through
-// hex::decomp::ir::materialize_call_abi(), and binds every register argument and
-// return piece to an SSA value id. No new ABI rules live here.
+// Classifies each OP_CALL / OP_ICALL / OP_TAILCALL of an SsaFunction with the single
+// canonical classifier (cpp/src/abi/arm64_abi_classifier.*) through
+// hex::decomp::ir::materialize_call_abi(), and binds every register argument,
+// resolved stack argument, and return piece to an SSA value id. No new ABI rules live here.
 //
 // Rules (G9 — never invent facts):
 //   * No prototype -> has_proto = false, partial = true, arg_count = 0, ret_value_count = 0.
 //   * Register argument -> the SSA value live in that register immediately before the
 //     call (SsaFunction::call_snaps). Missing snapshot -> kNoVal + partial.
-//   * Stack argument -> exact-width reaching stack store, or kNoVal + partial if not proven.
-//   * Return piece in x0 -> the OP_CALL / OP_ICALL value itself. Other return registers
-//     -> find_call_defined_value(): x0 = the call itself, other pieces = W1 OP_CALL_CLOBBER values.
+//   * Stack argument -> exact-width, non-aliased reaching stack store along mem_token
+//     (or OP_PHI where all branches agree on one SSA value), else kNoVal + partial.
+//   * Return piece in x0 -> the OP_CALL / OP_ICALL value itself (OP_TAILCALL has no
+//     post-call return value in the caller). Other return registers ->
+//     find_call_defined_value(): x0 = the call itself, other pieces = W1 OP_CALL_CLOBBER values.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -69,8 +71,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                                      SsaCallAbiTable* out);
 
 // Populates `fn.call_args` and each call instruction's `call_arg_off` / `call_arg_cnt`
-// with all materialized argument pieces (sret x8, GP/FP/multi-reg pieces, and
-// resolved stack arguments). No fixed cap.
+// with all materialized argument pieces (sret x8, GP/FP/multi-reg pieces, resolved
+// stack arguments, and variadic tail arguments). No fixed cap.
 HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaCallAbiTable& table);
 
 // Adapter for ir_types' TypePropConfig::call_sites. `callee_names` is indexed by site

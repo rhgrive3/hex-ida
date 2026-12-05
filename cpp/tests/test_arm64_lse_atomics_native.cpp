@@ -155,7 +155,7 @@ int main() {
         0x910043FFu,  // add sp, sp, #16
         kRet,
     });
-    assert(has(sp_at, "__atomic_fetch_add"));
+    assert(has(sp_at, "__atomic_fetch_add") && has(sp_at, "stack_frame"));
   }
 
   std::puts("[PASS] test_arm64_lse_atomics_native");

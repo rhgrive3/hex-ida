@@ -313,7 +313,7 @@ void test_frexp_with_abi_meta_fp_return() {
 void test_sret_x8_and_ret_fp_guard() {
   assert(hex_type_arena_init() == HEX_OK);
   static uint8_t blob[1024];
-  const HexTypeId struct_ret = hex_type_make(1u, 0u, 0u, 0u, HEX_TYPE_KIND_STRUCT, 0u);
+  const HexTypeId struct_ret = hex_type_make(TIL_CORE_MIN, 0u, 0u, 0u, HEX_TYPE_KIND_STRUCT, 0u);
   const uint32_t blob_len = build_single_sig_til_blob(blob, sizeof(blob), "make_big", struct_ret, 0u, nullptr);
   assert(hex_til_load(blob, blob_len) == HEX_OK);
 

@@ -818,7 +818,7 @@ inline hex::abi::TypeDesc til_type_to_abi_desc(HexTypeId hid, const IrType& ty) 
     td.is_void = true;
     return td;
   }
-  if (is_pointer_like(ty) || ty.kind == TypeKind::FUNC) {
+  if (ty.kind == TypeKind::PTR || ty.kind == TypeKind::FUNC || ptr_depth > 0u) {
     td.is_pointer = hex::abi::TriBool::TRUE_VAL;
     td.bits = 64u;
     td.bytes = 8u;
@@ -826,11 +826,18 @@ inline hex::abi::TypeDesc til_type_to_abi_desc(HexTypeId hid, const IrType& ty) 
     td.returns_value = true;
     return td;
   }
+  if (ty.kind == TypeKind::STRUCT_OFFSET && ty.struct_offset == 0 && ty.bit_width > 0u) {
+    td.is_pointer = hex::abi::TriBool::FALSE_VAL;
+    td.bits = ty.bit_width;
+    td.bytes = (ty.bit_width + 7u) / 8u;
+    td.returns_value = true;
+    return td;
+  }
   if (ty.kind == TypeKind::FLOAT) {
     const uint32_t b = (ty.bit_width == 16u) ? 16u : 32u;
     td.bits = b;
     td.bytes = b / 8u;
-    td.type_name = (b == 16u) ? "_Float16" : "float";
+    td.type_name = (b == 16u) ? "__fp16" : "float";
     td.returns_value = true;
     return td;
   }
@@ -1171,13 +1178,33 @@ HexStatus propagate_ssa_types(
               }
             }
           } else if (rk == IrCallRetKind::HFA_HVA) {
+            IrType elem_ty = IrType::unknown();
             if (is_float_like(ret_ty) || ret_ty.kind == TypeKind::VEC) {
+              elem_ty = ret_ty;
+            } else if (ret_ty.kind == TypeKind::STRUCT_OFFSET && meta->ret_value_count > 0u) {
+              if (ret_ty.til_tid != TIL_TYPE_UNKNOWN && !env.til_view.is_empty()) {
+                HexTypeRecord rec{};
+                if (env.til_view.lookup_type(ret_ty.til_tid, &rec) &&
+                    rec.pointee_tid != TIL_TYPE_UNKNOWN) {
+                  elem_ty = from_hex_type_id(
+                      hex_type_make(rec.pointee_tid, 0u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u),
+                      env.til_view);
+                }
+              }
+              if (elem_ty.is_unknown() && ret_ty.bit_width > 0u) {
+                const uint32_t elem_bits = ret_ty.bit_width / meta->ret_value_count;
+                if (elem_bits == 16u || elem_bits == 32u) elem_ty = IrType::float32(static_cast<uint16_t>(elem_bits));
+                else if (elem_bits == 64u) elem_ty = IrType::float64();
+                else if (elem_bits == 128u) elem_ty = IrType::vec(128u);
+              }
+            }
+            if (is_float_like(elem_ty) || elem_ty.kind == TypeKind::VEC) {
               const uint32_t rcnt = meta->ret_value_count < kIrCallMaxPieces
                                         ? meta->ret_value_count
                                         : kIrCallMaxPieces;
               for (uint32_t p = 0u; p < rcnt; ++p) {
                 if (ctx.valid_val(meta->ret_value_ids[p]) &&
-                    ctx.constrain(meta->ret_value_ids[p], ret_ty, TypeSource::TIL)) {
+                    ctx.constrain(meta->ret_value_ids[p], elem_ty, TypeSource::TIL)) {
                   ++ctx.stats.seeds_applied;
                 }
               }

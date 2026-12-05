@@ -1076,7 +1076,7 @@ void test_til_mixed_abi_frexp_and_returns() {
   const HexTypeId f64 = hex_type_make(TIL_TYPE_F64, 0u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
   const HexTypeId i32_ptr = hex_type_make(TIL_TYPE_I32, 1u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
   const HexTypeId u128 = hex_type_make(TIL_TYPE_U128, 0u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
-  const HexTypeId struct_ret = hex_type_make(1u, 0u, 0u, 0u, HEX_TYPE_KIND_STRUCT, 0u);
+  const HexTypeId struct_ret = hex_type_make(TIL_CORE_MIN, 0u, 0u, 0u, HEX_TYPE_KIND_STRUCT, 0u);
   const HexTypeId frexp_params[2] = {f64, i32_ptr};
 
   // Prog:
@@ -1198,9 +1198,14 @@ void test_til_mixed_abi_frexp_and_returns() {
     ++g_checks;
   }
 
-  // 3. HFA_HVA return -> v0/v1 typed as DOUBLE, x0 untouched.
+  // 3. HFA_HVA return (real HFA aggregate TIL struct {double, double}) -> v0/v1 typed as DOUBLE, x0 untouched.
   {
-    const uint32_t len = build_single_sig_til_blob(blob, sizeof(blob), "hfa_fn", f64, 0u, nullptr);
+    const uint32_t len = build_single_sig_til_blob(blob, sizeof(blob), "hfa_fn", struct_ret, 0u, nullptr);
+    // Patch TIL type record 0 (TIL_CORE_MIN) to 16-byte (2x double) HFA struct with pointee_tid = TIL_TYPE_F64.
+    const uint32_t type_off = HEX_TIL1_HASH_INDEX_OFFSET + 12u;
+    blob[type_off + 2u] = 16u;
+    write_u16_le(blob + type_off + 4u, TIL_TYPE_F64);
+    write_u32_le(blob + 32u, fnv1a_32_til_blob(blob, len));
     assert(hex_til_load(blob, len) == HEX_OK);
     SsaHarness h;
     build_unopt(h);

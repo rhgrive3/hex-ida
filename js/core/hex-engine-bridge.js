@@ -4465,6 +4465,76 @@ function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}
     return maxEnd;
   };
 
+  const isExecutableCodeVa = (va) => {
+    if (elfInfo) {
+      for (let i = 0; i < elfInfo.secs.length; i += 1) {
+        const sec = elfInfo.secs[i];
+        if (sec.size > 0n && va >= sec.addr && va < sec.addr + sec.size && (sec.flags & 4n) !== 0n) {
+          return true;
+        }
+      }
+    }
+    if (Array.isArray(sections)) {
+      for (let i = 0; i < sections.length; i += 1) {
+        const sec = sections[i];
+        if (!sec) continue;
+        const sAddrRaw = sec.address ?? sec.vmAddr ?? sec.addr;
+        const sSizeRaw = sec.size;
+        if (sAddrRaw == null || sSizeRaw == null) continue;
+        const sStart = BigInt(sAddrRaw);
+        const sSize = BigInt(sSizeRaw);
+        if (sSize <= 0n || va < sStart || va >= sStart + sSize) continue;
+        const sname = String(sec.name ?? sec.sectname ?? '');
+        if (sec.executable === true || sec.perms?.exec === true
+            || (typeof sec.permissions === 'string' && sec.permissions.includes('x'))
+            || sname === '.text' || sname === '.plt' || sname === '__text') {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const readRangeBytes = (startVa, len) => {
+    const buf = new Uint8Array(len);
+    let anyMapped = false;
+    if (loadSegs || elfInfo) {
+      for (let k = 0; k < len; k += 1) {
+        const r = readByteAtVa(startVa + BigInt(k));
+        if (r.mapped) {
+          buf[k] = r.byte;
+          anyMapped = true;
+        }
+      }
+    } else if (typeof readBytes === 'function' && Array.isArray(sections)) {
+      const endVa = startVa + BigInt(len);
+      for (let i = 0; i < sections.length; i += 1) {
+        const sec = sections[i];
+        if (!sec) continue;
+        const sAddrRaw = sec.address ?? sec.vmAddr ?? sec.addr;
+        const sSizeRaw = sec.size;
+        if (sAddrRaw == null || sSizeRaw == null) continue;
+        const sStart = BigInt(sAddrRaw);
+        const sSize = BigInt(sSizeRaw);
+        if (sSize <= 0n) continue;
+        const sEnd = sStart + sSize;
+        if (sEnd <= startVa || sStart >= endVa) continue;
+        const lo = sStart > startVa ? sStart : startVa;
+        const hi = sEnd < endVa ? sEnd : endVa;
+        const readLen = Number(hi - lo);
+        if (readLen <= 0) continue;
+        const slice = readBytes(lo, readLen);
+        if (slice && slice.length > 0) {
+          const dstOff = Number(lo - startVa);
+          const copyLen = Math.min(slice.length, len - dstOff);
+          for (let j = 0; j < copyLen; j += 1) buf[dstOff + j] = slice[j];
+          anyMapped = true;
+        }
+      }
+    }
+    return { buf, anyMapped };
+  };
+
   const readCStringAtVa = (va) => {
     const out = [];
     for (let k = 0; k < 4096; k += 1) {
@@ -4476,20 +4546,21 @@ function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}
     return null;
   };
 
-  const declLines = [];
-  const ctorLines = [];
+  const candidates = [];
   for (const [ident, pageVa] of unkMap.entries()) {
     if (new RegExp(`\\b${ident}\\s*(?:\\[|=)`).test(text)) continue;
 
-    let maxNeeded = 64;
+    let maxConstNeeded = 64;
+    const referencedOffs = new Set();
     const idxRe = new RegExp(`\\(\\s*\\(\\s*([^)*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[\\s*(0x[0-9a-fA-F]+|\\d+)\\s*\\]`, 'g');
     let im;
     while ((im = idxRe.exec(text)) !== null) {
       const esz = cElemByteSizeForUnkCast(im[1]);
       const idx = im[2].startsWith('0x') || im[2].startsWith('0X') ? parseInt(im[2], 16) : parseInt(im[2], 10);
       if (Number.isFinite(idx) && idx >= 0) {
+        referencedOffs.add(idx * esz);
         const need = (idx + 1) * esz;
-        if (need > maxNeeded) maxNeeded = need;
+        if (need > maxConstNeeded) maxConstNeeded = need;
       }
     }
     const castAddRe = new RegExp(`\\(\\s*([^)*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
@@ -4498,8 +4569,9 @@ function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}
       const esz = cElemByteSizeForUnkCast(cm[1]);
       const off = cm[2].startsWith('0x') || cm[2].startsWith('0X') ? parseInt(cm[2], 16) : parseInt(cm[2], 10);
       if (Number.isFinite(off) && off >= 0) {
+        referencedOffs.add(off * esz);
         const need = (off + 1) * esz + 64;
-        if (need > maxNeeded) maxNeeded = need;
+        if (need > maxConstNeeded) maxConstNeeded = need;
       }
     }
     const rawAddRe = new RegExp(`\\b${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
@@ -4507,6 +4579,7 @@ function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}
     while ((rm = rawAddRe.exec(text)) !== null) {
       const off = rm[1].startsWith('0x') || rm[1].startsWith('0X') ? parseInt(rm[1], 16) : parseInt(rm[1], 10);
       if (Number.isFinite(off) && off >= 0) {
+        referencedOffs.add(off);
         let strTail = 64;
         for (let k = 0; k < 4096; k += 1) {
           const probe = readByteAtVa(pageVa + BigInt(off + k));
@@ -4518,95 +4591,162 @@ function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}
           strTail = k + 2;
         }
         const need = off + strTail;
-        if (need > maxNeeded) maxNeeded = need;
+        if (need > maxConstNeeded) maxConstNeeded = need;
       }
     }
+    if (referencedOffs.size === 0) referencedOffs.add(0);
+
+    // #49: fail closed if any constant referenced offset exceeds 64 KiB rather than truncating.
+    if (maxConstNeeded > 65536) continue;
+
+    // #35: never materialize unk_<hex> when referenced addresses fall in executable code.
+    let hitsExec = false;
+    for (const refOff of referencedOffs) {
+      if (isExecutableCodeVa(pageVa + BigInt(refOff))) {
+        hitsExec = true;
+        break;
+      }
+    }
+    if (hitsExec) continue;
 
     const wrSpan = writableSpanEnd(pageVa);
-    if (wrSpan > maxNeeded) {
-      maxNeeded = wrSpan;
-    }
-
+    const maxNeeded = Math.max(maxConstNeeded, wrSpan);
     const boundedNeeded = Math.min(65536, Math.max(16, maxNeeded));
     const cappedLen = Math.min(65536, (boundedNeeded + 15) & ~15);
-    const buf = new Uint8Array(cappedLen);
-    let anyMapped = false;
-
-    if (loadSegs || elfInfo) {
-      for (let k = 0; k < cappedLen; k += 1) {
-        const r = readByteAtVa(pageVa + BigInt(k));
-        if (r.mapped) {
-          buf[k] = r.byte;
-          anyMapped = true;
-        }
-      }
-    } else if (typeof readBytes === 'function' && Array.isArray(sections)) {
-      const endVa = pageVa + BigInt(cappedLen);
-      for (let i = 0; i < sections.length; i += 1) {
-        const sec = sections[i];
-        if (!sec) continue;
-        const sAddrRaw = sec.address ?? sec.vmAddr ?? sec.addr;
-        const sSizeRaw = sec.size;
-        if (sAddrRaw == null || sSizeRaw == null) continue;
-        const sStart = BigInt(sAddrRaw);
-        const sSize = BigInt(sSizeRaw);
-        if (sSize <= 0n) continue;
-        const sEnd = sStart + sSize;
-        if (sEnd <= pageVa || sStart >= endVa) continue;
-        const lo = sStart > pageVa ? sStart : pageVa;
-        const hi = sEnd < endVa ? sEnd : endVa;
-        const readLen = Number(hi - lo);
-        if (readLen <= 0) continue;
-        const slice = readBytes(lo, readLen);
-        if (slice && slice.length > 0) {
-          const dstOff = Number(lo - pageVa);
-          const copyLen = Math.min(slice.length, cappedLen - dstOff);
-          for (let j = 0; j < copyLen; j += 1) buf[dstOff + j] = slice[j];
-          anyMapped = true;
-        }
-      }
-    }
-
+    const { anyMapped } = readRangeBytes(pageVa, cappedLen);
     if (!anyMapped) continue;
 
-    // Collect R_AARCH64_RELATIVE pointer-to-string relocations inside [pageVa, pageVa + cappedLen)
-    const relocPatches = [];
-    if (elfInfo && Array.isArray(elfInfo.relativeRelocs) && elfInfo.relativeRelocs.length > 0) {
-      const endVa = pageVa + BigInt(cappedLen);
-      for (let i = 0; i < elfInfo.relativeRelocs.length; i += 1) {
-        const rel = elfInfo.relativeRelocs[i];
-        if (rel.offset >= pageVa && rel.offset + 8n <= endVa && rel.addend > 0n) {
-          const targetVa = BigInt.asUintN(64, rel.addend);
-          const strBytes = readCStringAtVa(targetVa);
-          if (strBytes !== null) {
-            relocPatches.push({ off: Number(rel.offset - pageVa), lit: escapeCStringLiteral(strBytes) });
+    candidates.push({
+      ident,
+      pageVa,
+      endVa: pageVa + BigInt(cappedLen),
+      cappedLen,
+      isWritable: rangeIsWritable(pageVa, cappedLen),
+    });
+  }
+
+  // #51: merge overlapping writable unk_<hex> ranges into one shared backing array.
+  const writableCands = candidates.filter((c) => c.isWritable).sort((a, b) => (a.pageVa < b.pageVa ? -1 : a.pageVa > b.pageVa ? 1 : 0));
+  const constCands = candidates.filter((c) => !c.isWritable);
+  const groups = [];
+  for (let i = 0; i < writableCands.length; i += 1) {
+    const c = writableCands[i];
+    const last = groups.length > 0 ? groups[groups.length - 1] : null;
+    if (last && c.pageVa < last.endVa) {
+      const nextEnd = c.endVa > last.endVa ? c.endVa : last.endVa;
+      if (nextEnd - last.startVa <= 65536n) {
+        last.endVa = nextEnd;
+        last.members.push(c);
+        continue;
+      }
+    }
+    groups.push({ startVa: c.pageVa, endVa: c.endVa, members: [c], isWritable: true });
+  }
+  for (let i = 0; i < constCands.length; i += 1) {
+    const c = constCands[i];
+    groups.push({ startVa: c.pageVa, endVa: c.endVa, members: [c], isWritable: false });
+  }
+  for (let i = 0; i < groups.length; i += 1) {
+    const g = groups[i];
+    g.backingIdent = g.members.length > 1 ? `__hex_unk_seg_${g.startVa.toString(16)}` : g.members[0].ident;
+    g.alive = true;
+    g.relocPatches = [];
+  }
+
+  // #36: resolve R_AARCH64_RELATIVE relocations (C strings or materialized unk_ targets);
+  // drop any group that has an unpatchable relocation slot.
+  if (elfInfo && Array.isArray(elfInfo.relativeRelocs) && elfInfo.relativeRelocs.length > 0) {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (let gi = 0; gi < groups.length; gi += 1) {
+        const g = groups[gi];
+        if (!g.alive) continue;
+        const patches = [];
+        let unpatchable = false;
+        for (let i = 0; i < elfInfo.relativeRelocs.length; i += 1) {
+          const rel = elfInfo.relativeRelocs[i];
+          if (rel.offset >= g.startVa && rel.offset + 8n <= g.endVa && rel.addend > 0n) {
+            const targetVa = BigInt.asUintN(64, rel.addend);
+            const strBytes = readCStringAtVa(targetVa);
+            if (strBytes !== null) {
+              patches.push({ kind: 'str', off: Number(rel.offset - g.startVa), lit: escapeCStringLiteral(strBytes) });
+              continue;
+            }
+            let targetGroup = null;
+            for (let tj = 0; tj < groups.length; tj += 1) {
+              const tg = groups[tj];
+              if (tg.alive && targetVa >= tg.startVa && targetVa < tg.endVa) {
+                targetGroup = tg;
+                break;
+              }
+            }
+            if (targetGroup) {
+              patches.push({
+                kind: 'unk',
+                off: Number(rel.offset - g.startVa),
+                targetExpr: targetGroup.backingIdent,
+                delta: Number(targetVa - targetGroup.startVa),
+              });
+              continue;
+            }
+            unpatchable = true;
+            break;
           }
+        }
+        if (unpatchable) {
+          g.alive = false;
+          g.relocPatches = [];
+          changed = true;
+        } else {
+          g.relocPatches = patches;
         }
       }
     }
+  }
 
-    const isWritable = rangeIsWritable(pageVa, cappedLen) || relocPatches.length > 0;
+  const declLines = [];
+  const ctorLines = [];
+  for (let gi = 0; gi < groups.length; gi += 1) {
+    const g = groups[gi];
+    if (!g.alive) continue;
+    const segLen = Number(g.endVa - g.startVa);
+    const { buf, anyMapped } = readRangeBytes(g.startVa, segLen);
+    if (!anyMapped) continue;
+
+    const isWritable = g.isWritable || g.relocPatches.length > 0;
     const qual = isWritable ? 'static uint8_t' : 'static const uint8_t';
     const hexBytes = [];
-    for (let k = 0; k < cappedLen; k += 1) {
+    for (let k = 0; k < segLen; k += 1) {
       hexBytes.push('0x' + buf[k].toString(16).padStart(2, '0'));
     }
-    if (cappedLen <= 16) {
-      declLines.push(`_Alignas(16) ${qual} ${ident}[${cappedLen}] = { ${hexBytes.join(', ')} };`);
+    if (segLen <= 16) {
+      declLines.push(`_Alignas(16) ${qual} ${g.backingIdent}[${segLen}] = { ${hexBytes.join(', ')} };`);
     } else {
-      declLines.push(`_Alignas(16) ${qual} ${ident}[${cappedLen}] = {`);
-      for (let k = 0; k < cappedLen; k += 16) {
+      declLines.push(`_Alignas(16) ${qual} ${g.backingIdent}[${segLen}] = {`);
+      for (let k = 0; k < segLen; k += 16) {
         const row = hexBytes.slice(k, k + 16).join(', ');
-        declLines.push(`    ${row}${k + 16 < cappedLen ? ',' : ''}`);
+        declLines.push(`    ${row}${k + 16 < segLen ? ',' : ''}`);
       }
       declLines.push('};');
     }
-    if (relocPatches.length > 0) {
-      ctorLines.push(`static __attribute__((constructor)) void __hex_reloc_${ident}(void) {`);
-      for (let i = 0; i < relocPatches.length; i += 1) {
-        const rp = relocPatches[i];
-        ctorLines.push(`    const char *p${i} = ${rp.lit};`);
-        ctorLines.push(`    __builtin_memcpy(${ident} + ${rp.off}, &p${i}, sizeof(p${i}));`);
+    if (g.members.length > 1) {
+      for (let mi = 0; mi < g.members.length; mi += 1) {
+        const m = g.members[mi];
+        const delta = Number(m.pageVa - g.startVa);
+        declLines.push(`#define ${m.ident} (${g.backingIdent} + ${delta})`);
+      }
+    }
+    if (g.relocPatches.length > 0) {
+      ctorLines.push(`static __attribute__((constructor)) void __hex_reloc_${g.backingIdent}(void) {`);
+      for (let i = 0; i < g.relocPatches.length; i += 1) {
+        const rp = g.relocPatches[i];
+        if (rp.kind === 'str') {
+          ctorLines.push(`    const char *p${i} = ${rp.lit};`);
+        } else {
+          ctorLines.push(`    uintptr_t p${i} = (uintptr_t)(${rp.targetExpr} + ${rp.delta});`);
+        }
+        ctorLines.push(`    __builtin_memcpy(${g.backingIdent} + ${rp.off}, &p${i}, sizeof(p${i}));`);
       }
       ctorLines.push('}');
     }

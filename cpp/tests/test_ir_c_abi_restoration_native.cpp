@@ -144,9 +144,9 @@ static void test_hfa_and_struct_packed_call_args_and_sret_x8() {
   CHECK(c != nullptr && res.printed.text_len > 0u);
   CHECK(contains_str(c, "__hex_pack_hfa("));
   CHECK(contains_str(c, "__hex_pack_struct("));
-  CHECK(contains_str(c, "sub_2000("));
-  CHECK(contains_str(c, ", __hex_pack_hfa("));
+  CHECK(contains_str(c, "sub_2000(__hex_pack_hfa("));
   CHECK(contains_str(c, ", __hex_pack_struct("));
+  CHECK(contains_str(c, "= sub_2000("));
 }
 
 static void test_gpr2_and_hfa_return_types() {
@@ -159,7 +159,12 @@ static void test_gpr2_and_hfa_return_types() {
   insts[0].imm = 0x3000ULL;
   insts[1] = make_inst(OP_CALL, 0u, 0x1004ULL, REG_CLASS_VEC, kSlotV0, 64u);
   insts[1].imm = 0x4000ULL;
-  uint32_t inst_count = 2u;
+  insts[2] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 2u, 64u);
+  insts[3] = make_inst(OP_MEM_STORE, 0u, 0x1008ULL, REG_CLASS_MEM, 0u, 64u);
+  insts[3].src0 = 2u;
+  insts[3].src1 = 1u;
+  insts[3].mem_bytes = 8u;
+  uint32_t inst_count = 4u;
 
   uint64_t block_addrs[1] = {0x1000ULL};
   BlockTerm terms[1] = {{TERM_RET, 64u, 0u, 0u, 0u, -1, -1, 0x1008ULL}};

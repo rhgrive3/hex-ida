@@ -42,4 +42,7 @@ test('wasmDecompileArm64Function does not lose BL symbols when scratch alloc tri
     `all ${blCount} BL targets must be visited even after memory.grow detaches prior TypedArray views`,
   );
   assert.ok(res && typeof res.pseudocode === 'string' && res.pseudocode.length > 0);
+  assert.match(res.pseudocode, /\bdetached_view_regression_test\s*\(/);
+  const callMatches = res.pseudocode.match(/\b(?:sym|sub)_[0-9A-Fa-f]+\s*\(/g) || [];
+  assert.equal(callMatches.length, blCount, `all ${blCount} BL calls must appear in decompiled pseudocode`);
 });

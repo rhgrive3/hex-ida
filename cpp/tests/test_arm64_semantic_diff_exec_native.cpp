@@ -698,6 +698,7 @@ int main() {
     }
     if (oracle_unverifiable) {
       unverifiable++;
+      failed++;
       continue;
     }
     if (!oracle_ok) {

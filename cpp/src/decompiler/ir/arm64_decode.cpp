@@ -1443,8 +1443,15 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
+  // Exclude BSL/BIT/BIF (they also read Vd as a 3rd operand).
+  if ((w & 0xBFE0FC00u) == 0x2E601C00u ||  // BSL
+      (w & 0xBFE0FC00u) == 0x2EA01C00u ||  // BIT
+      (w & 0xBFE0FC00u) == 0x2EE01C00u) {  // BIF
+    return false;
+  }
+
   // Additional real-binary AdvSIMD / NEON instructions (UMOV/SMOV/INS, EXT, USHLL/SLI,
-  // CMHI/BIT/BIF/BSL, LD1/LD2/ST1/ST2) preserved as DEC_NEON_OPAQUE.
+  // CMHI, LD1/LD2/ST1/ST2) preserved as DEC_NEON_OPAQUE (fail-closed in SSA).
   if ((w & 0x9FE08400u) == 0x0E000400u ||  // AdvSIMD copy (UMOV/SMOV/INS)
       (w & 0xBFE08400u) == 0x2E000000u ||  // AdvSIMD extract (EXT)
       (w & 0x9F800400u) == 0x0F000400u ||  // AdvSIMD shift by immediate (USHLL/SLI/SRI/...)
@@ -1453,6 +1460,12 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
       (w & 0xBF000000u) == 0x0D000000u) {  // AdvSIMD load/store single structure
     const uint32_t Q = (w >> 30u) & 1u;
     d->kind = DEC_NEON_OPAQUE;
+    d->subop = 0u;
+    if ((w & 0xBF000000u) == 0x0C000000u && ((w >> 23u) & 1u) == 0u &&
+        ((w >> 12u) & 0xFu) == 0x7u) {
+      // Single-register non-post-index ST1 (L=0 -> subop=1) / LD1 (L=1 -> subop=2).
+      d->subop = ((w >> 22u) & 1u) ? 2u : 1u;
+    }
     d->width = Q ? 128u : 64u;
     d->rd = static_cast<uint8_t>(w & 31u);
     d->rn = static_cast<uint8_t>((w >> 5u) & 31u);

@@ -6,6 +6,48 @@ namespace ir {
 
 namespace {
 
+bool str_starts_with_ci(const char* s, const char* prefix) {
+  if (!s || !prefix) return false;
+  for (uint32_t i = 0u; prefix[i] != '\0'; ++i) {
+    char a = s[i];
+    char b = prefix[i];
+    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + ('a' - 'A'));
+    if (a != b) return false;
+  }
+  return true;
+}
+
+bool str_contains_ci(const char* s, const char* needle) {
+  if (!s || !needle || needle[0] == '\0') return false;
+  for (uint32_t i = 0u; s[i] != '\0'; ++i) {
+    if (str_starts_with_ci(s + i, needle)) return true;
+  }
+  return false;
+}
+
+bool infer_signed_from_type_desc(const hex::abi::TypeDesc& td) {
+  if (td.is_signed == hex::abi::TriBool::TRUE_VAL) return true;
+  if (td.is_signed == hex::abi::TriBool::FALSE_VAL) return false;
+  const char* name = td.type_name;
+  if (!name) return false;
+  while (*name == ' ' || *name == '\t') ++name;
+  if (str_starts_with_ci(name, "unsigned") || str_starts_with_ci(name, "uint") ||
+      str_starts_with_ci(name, "uchar") || str_starts_with_ci(name, "ushort") ||
+      str_starts_with_ci(name, "ulong") || str_starts_with_ci(name, "size_t") ||
+      str_starts_with_ci(name, "bool") || str_starts_with_ci(name, "_bool") ||
+      str_starts_with_ci(name, "__uint")) {
+    return false;
+  }
+  if (str_contains_ci(name, "__int128") || str_contains_ci(name, "int128_t") ||
+      str_contains_ci(name, "int") || str_contains_ci(name, "signed") ||
+      str_contains_ci(name, "long") || str_contains_ci(name, "short") ||
+      str_contains_ci(name, "ssize_t") || str_contains_ci(name, "ptrdiff_t")) {
+    return true;
+  }
+  return false;
+}
+
 CallReturnKind classify_return_kind(const hex::abi::ClassifiedReturn& ret) {
   if (ret.is_void) return CallReturnKind::VOID;
   if (ret.partial && !ret.indirect && ret.reg_count == 0u) return CallReturnKind::UNKNOWN;
@@ -118,7 +160,7 @@ void materialize_call_abi(
                a.abi_class == hex::abi::AbiClass::HVA ||
                a.abi_class == hex::abi::AbiClass::VECTOR);
     b.is_signed = (a.index >= 0 && static_cast<uint32_t>(a.index) < proto.arg_count &&
-                   proto.args != nullptr && proto.args[a.index].is_signed == hex::abi::TriBool::TRUE_VAL);
+                   proto.args != nullptr && infer_signed_from_type_desc(proto.args[a.index]));
     b.elem_count = a.members;
     b.elem_bits = a.element_bits;
 

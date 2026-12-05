@@ -423,6 +423,28 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
   if (get_bool(obj_id, "indirectResult", tmp_bool)) d.indirect_result = tmp_bool;
   if (get_bool(obj_id, "mayContainPointers", tmp_bool) && tmp_bool) d.may_contain_pointers = true;
   if (get_bool(obj_id, "containsPointers", tmp_bool) && tmp_bool) d.may_contain_pointers = true;
+  if ((get_bool(obj_id, "swiftSelf", tmp_bool) && tmp_bool) ||
+      (get_bool(obj_id, "swiftself", tmp_bool) && tmp_bool)) {
+    d.swift_role = SwiftParamRole::SWIFT_SELF;
+  } else if ((get_bool(obj_id, "swiftError", tmp_bool) && tmp_bool) ||
+             (get_bool(obj_id, "swifterror", tmp_bool) && tmp_bool)) {
+    d.swift_role = SwiftParamRole::SWIFT_ERROR;
+  } else if ((get_bool(obj_id, "swiftAsync", tmp_bool) && tmp_bool) ||
+             (get_bool(obj_id, "swiftasync", tmp_bool) && tmp_bool)) {
+    d.swift_role = SwiftParamRole::SWIFT_ASYNC;
+  } else {
+    const char* role_str = nullptr;
+    if (!get_str(obj_id, "swiftRole", role_str)) role_str = d.abi_class_hint;
+    if (role_str) {
+      if (cstr_eq_ci(role_str, "swiftself") || cstr_eq_ci(role_str, "swift-self") || cstr_eq_ci(role_str, "self")) {
+        d.swift_role = SwiftParamRole::SWIFT_SELF;
+      } else if (cstr_eq_ci(role_str, "swifterror") || cstr_eq_ci(role_str, "swift-error") || cstr_eq_ci(role_str, "error")) {
+        d.swift_role = SwiftParamRole::SWIFT_ERROR;
+      } else if (cstr_eq_ci(role_str, "swiftasync") || cstr_eq_ci(role_str, "swift-async") || cstr_eq_ci(role_str, "async")) {
+        d.swift_role = SwiftParamRole::SWIFT_ASYNC;
+      }
+    }
+  }
 
   const int32_t lay = obj_get(obj_id, "layout");
   if (lay >= 0 && g_ws.nodes[lay].kind == JsonNode::OBJ) {
@@ -1088,6 +1110,12 @@ uint32_t hex_classify_arm64_abi_vector(
       }
       int32_t fpc = -1;
       if (get_i32(cp, "fixedParameterCount", fpc)) g_ws.proto.fixed_param_count = fpc;
+      if (get_bool(cp, "swiftThrows", bval) || get_bool(cp, "throws", bval) || get_bool(cp, "swift_throws", bval)) {
+        g_ws.proto.swift_throws = bval;
+      }
+      if (get_bool(cp, "swiftAsync", bval) || get_bool(cp, "async", bval) || get_bool(cp, "swift_async", bval)) {
+        g_ws.proto.swift_async = bval;
+      }
 
       int32_t args_arr = obj_get(cp, "args");
       if (args_arr < 0) args_arr = obj_get(cp, "parameters");
@@ -1097,7 +1125,7 @@ uint32_t hex_classify_arm64_abi_vector(
         g_ws.proto.has_args = true;
         uint32_t count = 0u;
         for (int32_t c = g_ws.nodes[args_arr].first_child; c >= 0; c = g_ws.nodes[c].next_sibling) {
-          if (count >= kMaxClassifierArgs) break;
+          if (count >= kMaxClassifierArgs) return 0u;
           g_ws.args[count++] = parse_type_desc(c, false);
         }
         g_ws.proto.args = g_ws.args;
@@ -1122,16 +1150,43 @@ uint32_t hex_classify_arm64_abi_vector(
     g_ws.proto.has_return = true;
     if (fp >= 0) {
       g_ws.proto.ret = parse_type_desc(fp, true);
-    } else if (inp >= 0) {
-      g_ws.proto.ret = parse_type_desc(inp, true);
+      bool bval = false;
+      if (get_bool(fp, "swiftThrows", bval) || get_bool(fp, "throws", bval) || get_bool(fp, "swift_throws", bval)) {
+        g_ws.proto.swift_throws = bval;
+      }
+      if (get_bool(fp, "swiftAsync", bval) || get_bool(fp, "async", bval) || get_bool(fp, "swift_async", bval)) {
+        g_ws.proto.swift_async = bval;
+      }
     }
-    // Also apply top-level opts/input return overrides when present
-    if (inp >= 0) {
-      if (!g_ws.proto.ret.type_name) get_str(inp, "returnType", g_ws.proto.ret.type_name);
-      if (!g_ws.proto.ret.abi_class_hint) get_str(inp, "returnClass", g_ws.proto.ret.abi_class_hint);
-      if (g_ws.proto.ret.bits == 0u) get_u32(inp, "returnBits", g_ws.proto.ret.bits);
+    // Merge top-level opts as defaults, then apply input overrides ({...opts, ...input}).
+    auto apply_top_ret = [&](int32_t obj, bool overwrite) {
+      if (obj < 0 || g_ws.nodes[obj].kind != JsonNode::OBJ) return;
+      const char* s = nullptr;
+      if (get_str(obj, "returnType", s) && (overwrite || !g_ws.proto.ret.type_name)) g_ws.proto.ret.type_name = s;
+      if (get_str(obj, "returnClass", s) && (overwrite || !g_ws.proto.ret.abi_class_hint)) g_ws.proto.ret.abi_class_hint = s;
+      uint32_t u = 0u;
+      if (get_u32(obj, "returnBits", u) && (overwrite || g_ws.proto.ret.bits == 0u)) g_ws.proto.ret.bits = u;
       bool rv = false;
-      if (get_bool(inp, "returnsValue", rv)) g_ws.proto.ret.returns_value = rv;
+      if (get_bool(obj, "returnsValue", rv) && (overwrite || !g_ws.proto.ret.returns_value)) g_ws.proto.ret.returns_value = rv;
+      if (get_bool(obj, "void", rv) && (overwrite || !g_ws.proto.ret.is_void)) g_ws.proto.ret.is_void = rv;
+      if (get_bool(obj, "swiftThrows", rv) || get_bool(obj, "throws", rv)) {
+        if (overwrite || !g_ws.proto.swift_throws) g_ws.proto.swift_throws = rv;
+      }
+      if (get_bool(obj, "swiftAsync", rv) || get_bool(obj, "async", rv)) {
+        if (overwrite || !g_ws.proto.swift_async) g_ws.proto.swift_async = rv;
+      }
+    };
+    if (opts >= 0 && fp < 0) {
+      g_ws.proto.ret = parse_type_desc(opts, true);
+    } else if (opts >= 0) {
+      apply_top_ret(opts, false);
+    }
+    if (inp >= 0) {
+      if (fp < 0 && opts < 0) {
+        g_ws.proto.ret = parse_type_desc(inp, true);
+      } else {
+        apply_top_ret(inp, true);
+      }
     }
     classify_function_return(variant, g_ws.proto, g_ws.call_ret);
     write_return_json(writer, g_ws.call_ret);

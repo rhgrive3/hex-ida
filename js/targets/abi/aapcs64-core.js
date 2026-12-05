@@ -92,7 +92,7 @@ function parameterAbiClass(param, options = {}) {
   const vector = !scalableClass && !pointer && (cls.includes('vector') || /vector|simd/.test(type));
   const aggregate = !scalableClass && !pointer && !homogeneous && (param?.aggregate === true || param?.isAggregate === true
     || aggregateDescriptorPresent || /aggregate|struct|union|record|array|composite/.test(type + ' ' + cls));
-  const fp = !scalableClass && !aggregate && !pointer && (homogeneous || vector || cls.includes('float') || cls.includes('fp') || /^(float|double|__fp16|long\s+double\b)/.test(type));
+  const fp = !scalableClass && !aggregate && !pointer && (homogeneous || vector || cls.includes('float') || cls.includes('fp') || /^(?:(?:const|volatile|restrict)\s+)*(float|double|__fp16|long\s+double\b)/.test(type));
   // `layout` is the canonical aggregate descriptor when present.  Classifier
   // fields are only aliases; consuming a top-level width/member list here
   // would create a second truth and can turn a nested exact layout into bits=0
@@ -576,9 +576,10 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
   }
   if (proto.indirectResult === true || cls === 'indirect') return indirectReturnResult(pointerBits);
   if (!isPointer && scalableReturnClass(proto,type,cls)) return null;
+  const isLongDouble = !isPointer && !aggregate && /\blong\s+double\b/.test(type);
   const returnBits = aggregate
     ? explicitReturnBits ?? aggregateLayout?.bits ?? null
-    : returnBitsOf(proto.returnBits, proto.bits, isPointer ? pointerBits : null);
+    : returnBitsOf(proto.returnBits, proto.bits, isPointer ? pointerBits : (isLongDouble ? 128 : null));
   if (aggregate && returnBits == null) {
     return { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true,
       reason:'aapcs64-aggregate-return-size-not-proven' };
@@ -603,7 +604,7 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
       elementBits:homogeneous.elementBits, homogeneousLayoutProven:true,
     };
   }
-  if (!isPointer && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(float|double|__fp16|long\s+double\b)/.test(type))) {
+  if (!isPointer && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(?:(?:const|volatile|restrict)\s+)*(float|double|__fp16|long\s+double\b)/.test(type))) {
     return { reg:'v0', bits:returnBits };
   }
   const wideInteger=!aggregate&&(/(?:unsigned\s+)?__int128|int128_t|uint128_t/.test(type+' '+cls)||returnBits===128);
@@ -656,9 +657,10 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
   }
   if (proto?.indirectResult === true || cls === 'indirect') return indirectReturnResult(pointerBits);
   if (!isPointer && scalableReturnClass(proto,type,cls)) return null;
+  const isLongDouble = !isPointer && !aggregate && /\blong\s+double\b/.test(type);
   const returnBits = aggregate
     ? explicitReturnBits ?? aggregateLayout?.bits ?? null
-    : returnBitsOf(opts?.returnBits, proto?.returnBits, proto?.bits, isPointer ? pointerBits : null);
+    : returnBitsOf(opts?.returnBits, proto?.returnBits, proto?.bits, isPointer ? pointerBits : (isLongDouble ? 128 : null));
   if (aggregate && returnBits == null) {
     return { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true,
       reason:'aapcs64-aggregate-return-size-not-proven' };
@@ -680,7 +682,7 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
       elementBits:homogeneous.elementBits, homogeneousLayoutProven:true,
     };
   }
-  if (!isPointer && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(float|double|__fp16|long\s+double\b)/.test(type))) {
+  if (!isPointer && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(?:(?:const|volatile|restrict)\s+)*(float|double|__fp16|long\s+double\b)/.test(type))) {
     return { reg:'v0', bits:returnBits };
   }
   if (type || cls || opts?.returnsValue === true || proto?.returnsValue === true) {

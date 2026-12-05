@@ -58,7 +58,7 @@ inline hex::abi::TypeDesc til_type_to_abi_desc(HexTypeId hid, const IrType& ty) 
     td.is_void = true;
     return td;
   }
-  if (is_pointer_like(ty) || ty.kind == TypeKind::FUNC) {
+  if (ty.kind == TypeKind::PTR || ty.kind == TypeKind::FUNC || ptr_depth > 0u) {
     td.is_pointer = hex::abi::TriBool::TRUE_VAL;
     td.bits = 64u;
     td.bytes = 8u;
@@ -66,11 +66,18 @@ inline hex::abi::TypeDesc til_type_to_abi_desc(HexTypeId hid, const IrType& ty) 
     td.returns_value = true;
     return td;
   }
+  if (ty.kind == TypeKind::STRUCT_OFFSET && ty.struct_offset == 0 && ty.bit_width > 0u) {
+    td.is_pointer = hex::abi::TriBool::FALSE_VAL;
+    td.bits = ty.bit_width;
+    td.bytes = (ty.bit_width + 7u) / 8u;
+    td.returns_value = true;
+    return td;
+  }
   if (ty.kind == TypeKind::FLOAT) {
     const uint32_t b = (ty.bit_width == 16u) ? 16u : 32u;
     td.bits = b;
     td.bytes = b / 8u;
-    td.type_name = (b == 16u) ? "_Float16" : "float";
+    td.type_name = (b == 16u) ? "__fp16" : "float";
     td.returns_value = true;
     return td;
   }

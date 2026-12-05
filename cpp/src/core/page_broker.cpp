@@ -420,31 +420,37 @@ HexStatus PageBroker::release_lease(PageSpan* span) {
 
 void PageBroker::release_profile_regions() {
   if (!initialized_) return;
-  for (uint32_t i = 0u; i < kMaxTrackedRegions; ++i) {
-    if (regions_[i].active != 0u && regions_[i].kind == RegionKind::PROFILE) {
-      const uint32_t sp = regions_[i].start_page;
-      const uint32_t pc = regions_[i].page_count;
-      if (sp + pc == next_page_) {
-        next_page_ = sp;
-      } else {
-        if (!push_free_lease_range(sp, pc)) continue;  // retain ownership if the free table is full
+  bool progress = true;
+  while (progress) {
+    progress = false;
+    for (uint32_t i = 0u; i < kMaxTrackedRegions; ++i) {
+      if (regions_[i].active != 0u && regions_[i].kind == RegionKind::PROFILE) {
+        const uint32_t sp = regions_[i].start_page;
+        const uint32_t pc = regions_[i].page_count;
+        if (sp + pc == next_page_) {
+          next_page_ = sp;
+        } else {
+          if (!push_free_lease_range(sp, pc)) continue;  // retain ownership if the free table is full
+        }
+        regions_[i].active = 0u;
+        regions_[i].start_page = 0u;
+        regions_[i].page_count = 0u;
+        regions_[i].tag_id = 0u;
+        regions_[i].generation += 1u;
+        if (regions_[i].generation == 0u) regions_[i].generation = 1u;
+        progress = true;
       }
-      regions_[i].active = 0u;
-      regions_[i].start_page = 0u;
-      regions_[i].page_count = 0u;
-      regions_[i].tag_id = 0u;
-      regions_[i].generation += 1u;
-      if (regions_[i].generation == 0u) regions_[i].generation = 1u;
     }
-  }
-  // Coalesce any trailing free ranges back into next_page_.
-  while (free_lease_count_ > 0u) {
-    const FreeRange& tail = free_leases_[free_lease_count_ - 1u];
-    if (tail.start_page + tail.page_count != next_page_) break;
-    next_page_ = tail.start_page;
-    free_lease_count_ -= 1u;
-    free_leases_[free_lease_count_].start_page = 0u;
-    free_leases_[free_lease_count_].page_count = 0u;
+    // Coalesce any trailing free ranges back into next_page_.
+    while (free_lease_count_ > 0u) {
+      const FreeRange& tail = free_leases_[free_lease_count_ - 1u];
+      if (tail.start_page + tail.page_count != next_page_) break;
+      next_page_ = tail.start_page;
+      free_lease_count_ -= 1u;
+      free_leases_[free_lease_count_].start_page = 0u;
+      free_leases_[free_lease_count_].page_count = 0u;
+      progress = true;
+    }
   }
 }
 

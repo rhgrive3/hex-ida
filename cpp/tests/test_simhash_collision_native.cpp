@@ -48,9 +48,58 @@ int main() {
       0xd65f03c0U,  // RET
   };
 
+  // 1a. Isolated 1-instruction unigram probes for all 12 instruction classes.
+  uint32_t unigram_bit_ones[64]{};
+  uint8_t out[64]{};
+  std::unordered_set<uint64_t> unigram_hashes;
+  uint32_t unigram_classes_seen = 0u;
+  for (int i = 0; i < 12; ++i) {
+    uint8_t code[4]{};
+    write_u32_le(code, kClassInsns[i]);
+    assert(hex_fingerprint_arm64_func(code, 4u, out) == 1u);
+    assert(read_u32_le(out + 8u) == 1u);   // insn_count == 1
+    assert(read_u32_le(out + 12u) == 0u);  // unique_bigrams == 0
+    const uint32_t cls = static_cast<uint32_t>(hex::arm64::classify_insn(kClassInsns[i]));
+    assert(cls < 12u);
+    assert(read_u32_le(out + 16u + cls * 4u) == 1u);
+    unigram_classes_seen |= (1u << cls);
+    const uint64_t h = static_cast<uint64_t>(read_u32_le(out)) |
+                       (static_cast<uint64_t>(read_u32_le(out + 4)) << 32u);
+    unigram_hashes.insert(h);
+    for (int b = 0; b < 64; ++b) {
+      if ((h >> b) & 1ULL) ++unigram_bit_ones[b];
+    }
+  }
+  assert(unigram_hashes.size() == 12u);
+  std::printf("  unigram_classes_seen=0x%03x\n", unigram_classes_seen);
+  for (int b = 0; b < 64; ++b) {
+    assert(unigram_bit_ones[b] > 0u && unigram_bit_ones[b] < 12u);
+  }
+
+  // 1b. Independently verify bigram contribution: same unigram multiset, different order -> different SimHash.
+  {
+    uint8_t seq_a[16]{};
+    uint8_t seq_b[16]{};
+    const int order_a[4] = {1, 2, 3, 1};
+    const int order_b[4] = {1, 3, 2, 1};
+    for (int k = 0; k < 4; ++k) {
+      write_u32_le(seq_a + k * 4, kClassInsns[order_a[k]]);
+      write_u32_le(seq_b + k * 4, kClassInsns[order_b[k]]);
+    }
+    uint8_t out_a[64]{};
+    uint8_t out_b[64]{};
+    assert(hex_fingerprint_arm64_func(seq_a, 16u, out_a) == 1u);
+    assert(hex_fingerprint_arm64_func(seq_b, 16u, out_b) == 1u);
+    const uint64_t ha = static_cast<uint64_t>(read_u32_le(out_a)) |
+                        (static_cast<uint64_t>(read_u32_le(out_a + 4)) << 32u);
+    const uint64_t hb = static_cast<uint64_t>(read_u32_le(out_b)) |
+                        (static_cast<uint64_t>(read_u32_le(out_b + 4)) << 32u);
+    assert(ha != hb);
+  }
+
+  // 1c. Verify 0 constant bits across all 144 2-instruction probes.
   uint32_t bit_ones[64]{};
   uint32_t probe_count = 0u;
-  uint8_t out[64]{};
   for (int i = 0; i < 12; ++i) {
     for (int j = 0; j < 12; ++j) {
       uint8_t code[8]{};

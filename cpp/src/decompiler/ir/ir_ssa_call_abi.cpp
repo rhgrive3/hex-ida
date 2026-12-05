@@ -243,7 +243,8 @@ bool is_written_variadic_arg(const SsaFunction& fn, uint32_t root, uint8_t reg_c
       if (visited[j] == v) { seen = true; break; }
     }
     if (seen) continue;
-    if (nvis < 32u) visited[nvis++] = v;
+    if (nvis >= 32u) return true;
+    visited[nvis++] = v;
     const IrInst& def = fn.insts[v];
     if (def.op == OP_CALL_CLOBBER) continue;
     if (def.op == OP_PARAM && def.reg_class == reg_cls &&
@@ -256,6 +257,10 @@ bool is_written_variadic_arg(const SsaFunction& fn, uint32_t root, uint8_t reg_c
       continue;
     }
     if (def.op == OP_PHI) {
+      if (fn.phi_args == nullptr || def.phi_off + def.phi_cnt < def.phi_off ||
+          def.phi_off + def.phi_cnt > fn.num_phi_args) {
+        return true;
+      }
       for (uint32_t k = 0u; k < def.phi_cnt; ++k) {
         const uint32_t pv = fn.phi_args[def.phi_off + k].val;
         if (pv != kNoVal) {
@@ -373,21 +378,37 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (!all) partial = true;
     }
 
-    // Variadic tail arguments (written GP x0..x7 / FP v0..v7 not in fixed masks).
+    // Variadic tail arguments:
+    //   * Darwin ARM64: anonymous variadic args are passed on the stack in 8-byte slots
+    //     starting at s.abi.stack_arg_bytes (never in x0..x7 / v0..v7).
+    //   * AAPCS64: anonymous variadic args use written GP x0..x7 / FP v0..v7 not in fixed masks.
     if (proto.variadic && snap) {
-      for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
-        if ((s.abi.gp_arg_mask & (1u << r)) == 0u &&
-            is_written_variadic_arg(fn, snap->gp[r], REG_CLASS_GP, r)) {
-          if (s.variadic_arg_count < 16u) {
-            s.variadic_arg_ids[s.variadic_arg_count++] = snap->gp[r];
+      const bool darwin_varargs =
+          (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
+           variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+      if (darwin_varargs) {
+        uint32_t slot_off = (s.abi.stack_arg_bytes + 7u) & ~7u;
+        while (s.variadic_arg_count < 16u) {
+          const uint32_t sv = resolve_stack_arg_value(fn, i, snap->sp, slot_off, 8u);
+          if (sv == kNoVal) break;
+          s.variadic_arg_ids[s.variadic_arg_count++] = sv;
+          slot_off += 8u;
+        }
+      } else {
+        for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
+          if ((s.abi.gp_arg_mask & (1u << r)) == 0u &&
+              is_written_variadic_arg(fn, snap->gp[r], REG_CLASS_GP, r)) {
+            if (s.variadic_arg_count < 16u) {
+              s.variadic_arg_ids[s.variadic_arg_count++] = snap->gp[r];
+            }
           }
         }
-      }
-      for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
-        if ((s.abi.fp_arg_mask & (1u << v)) == 0u &&
-            is_written_variadic_arg(fn, snap->vec[v], REG_CLASS_VEC, v)) {
-          if (s.variadic_arg_count < 16u) {
-            s.variadic_arg_ids[s.variadic_arg_count++] = snap->vec[v];
+        for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
+          if ((s.abi.fp_arg_mask & (1u << v)) == 0u &&
+              is_written_variadic_arg(fn, snap->vec[v], REG_CLASS_VEC, v)) {
+            if (s.variadic_arg_count < 16u) {
+              s.variadic_arg_ids[s.variadic_arg_count++] = snap->vec[v];
+            }
           }
         }
       }

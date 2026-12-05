@@ -81,7 +81,14 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
         if (!cloned.empty()) {
           base = CType::custom(cloned);
         }
-        out = CType::ptr_to(base);
+        // Preserve by-value TIL structs (from_hex_type_id sets til_tid != 0, bit_width > 0,
+        // ptr_depth == 0) vs inferred struct base-address pointers.
+        if (t.til_tid != TIL_TYPE_UNKNOWN && t.bit_width > 0u && t.ptr_depth == 0u) {
+          out = base;
+          out.width_bits = t.bit_width;
+        } else {
+          out = CType::ptr_to(base);
+        }
       } else if (t.bit_width == 8u || t.bit_width == 16u ||
                  t.bit_width == 32u || t.bit_width == 64u) {
         out = CType::ptr_to(CType::u(static_cast<uint8_t>(t.bit_width)));

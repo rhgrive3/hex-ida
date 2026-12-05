@@ -703,10 +703,17 @@ static void test_scalar_advsimd_fabd_and_cvt_ssa() {
     ++g_checks;
   }
 
-  // 4. AdvSIMD MOVI #0 lowers to OP_FP_MOV(FP_MOV_IMM, 0ULL) for 32-bit (2s) and 64-bit (1d)
+  // 4. AdvSIMD MOVI #0 lowers to OP_FP_MOV(FP_MOV_IMM, 0ULL) for 32-bit (2s) and 64-bit (1d);
+  //    bare movi v0.2s, #0; ret does not falsely set ret_is_fp, while scalar FP consumption does.
   {
     const uint32_t prog[2] = {0x0F000400u, enc_ret()};  // movi v0.2s, #0; ret
     const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 2u);
+    assert(!fn.has_ret_val && !fn.ret_is_fp);
+    ++g_checks;
+  }
+  {
+    const uint32_t prog[3] = {0x0F000400u, 0x1E212800u, enc_ret()};  // movi v0.2s, #0; fadd s0, s0, s1; ret
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 3u);
     assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 32u);
     bool saw_fp_zero = false;
     for (uint32_t i = 0u; i < fn.num_insts; ++i) {

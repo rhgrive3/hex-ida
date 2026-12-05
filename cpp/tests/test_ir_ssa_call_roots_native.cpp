@@ -455,25 +455,32 @@ static void test_variadic_proto_keeps_written_variadic_args_only() {
 // 11. Loop OP_PHI(OP_PARAM, OP_CALL_CLOBBER) is NOT rooted as a written unprototyped arg.
 static void test_loop_clobber_phi_not_rooted_as_unproto_arg() {
   const uint32_t prog[] = {
-      enc_bl(16),           // 0: loop: bl unknown
-      enc_cmp_w_imm(0u, 0), // 1: cmp w0, #0
-      enc_b_ne(-2),         // 2: b.ne loop
-      enc_ret(),            // 3: ret
+      enc_movz(9u, 0u),     // 0: preheader
+      enc_bl(16),           // 1: loop: bl unknown
+      enc_cmp_w_imm(0u, 0), // 2: cmp w0, #0
+      enc_b_ne(-2),         // 3: b.ne loop
+      enc_ret(),            // 4: ret
   };
   hex::Arena a;
   a.init_fixed(g_buf1, sizeof(g_buf1));
   SsaFunction fn{};
   SsaBuildOptions opts{};
   opts.preserve_unprototyped_call_args = true;
-  CHECK(build_and_optimize_arm64_ssa(a, prog, 4u, kBase, &opts, &fn) == HEX_OK);
+  CHECK(build_and_optimize_arm64_ssa(a, prog, 5u, kBase, &opts, &fn) == HEX_OK);
+  uint32_t saw_x3_phi = 0u;
+  uint32_t saw_clobber = 0u;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     if (fn.insts[i].op == OP_PHI && fn.insts[i].slot == kSlotX0 + 3u) {
+      ++saw_x3_phi;
       CHECK(fn.insts[i].dead == 1u);
     }
     if (fn.insts[i].op == OP_CALL_CLOBBER && fn.insts[i].reg_class == REG_CLASS_GP && fn.insts[i].imm == 3ULL) {
+      ++saw_clobber;
       CHECK(fn.insts[i].dead == 1u);
     }
   }
+  CHECK(saw_x3_phi > 0u);
+  CHECK(saw_clobber > 0u);
 }
 
 int main() {
