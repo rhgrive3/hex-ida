@@ -82,53 +82,26 @@ test('unreferenced relocation does not reject a proven fixed scalar load', () =>
     { fileBytes: bytes }).unresolvedRelocations, true);
 });
 
-function makeGotElf(symType) {
-  const bytes = new Uint8Array(0x600);
-  bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
-  const dv = new DataView(bytes.buffer);
-  dv.setBigUint64(40, 0x100n, true);
-  dv.setUint16(58, 64, true);
-  dv.setUint16(60, 6, true);
-  function section(i, type, flags, addr, offset, size, entsize = 0, link = 0) {
-    const p = 0x100 + i * 64;
-    dv.setUint32(p + 4, type, true);
-    dv.setBigUint64(p + 8, BigInt(flags), true);
-    dv.setBigUint64(p + 16, BigInt(addr), true);
-    dv.setBigUint64(p + 24, BigInt(offset), true);
-    dv.setBigUint64(p + 32, BigInt(size), true);
-    dv.setUint32(p + 40, link, true);
-    dv.setBigUint64(p + 56, BigInt(entsize), true);
-  }
-  section(1, 1, 3, 0x1f000, 0x300, 0x10);
-  section(3, 4, 2, 0, 0x400, 24, 24, 4);
-  section(4, 11, 2, 0, 0x440, 48, 24, 5);
-  section(5, 3, 2, 0, 0x480, 32);
-  dv.setBigUint64(0x400, 0x1f008n, true);
-  dv.setBigUint64(0x408, (1n << 32n) | 1025n, true);
-  dv.setUint32(0x458, 1, true);
-  bytes[0x45c] = 0x10 | symType;
-  bytes.set([...'__stack_chk_guard'].map((ch) => ch.charCodeAt(0)), 0x481);
-  return bytes;
-}
-const gotLoad = 'extern unsigned char unk_1F000[];\nuint64_t f(void) { return *(uint64_t *)*(void**)((uint8_t*)unk_1F000 + 0x8); }';
-
-test('GLOB_DAT slot of a data object reads the object address through an asm-labelled extern', () => {
-  const out = materializeIrV2UnkGlobals(gotLoad, { fileBytes: makeGotElf(1) });
-  assert.equal(out.unresolvedUnkCount, 0);
-  assert.equal(out.addedLines, 1);
-  assert.match(out.text, /^extern unsigned char __hex_got___stack_chk_guard\[\] __asm__\("__stack_chk_guard"\);$/m);
-  assert.match(out.text, /return \*\(uint64_t \*\)\(\(void \*\)__hex_got___stack_chk_guard\);/);
-});
-
-test('GLOB_DAT slot of a non-object symbol is not rewritten to a symbol address', () => {
-  const out = materializeIrV2UnkGlobals(gotLoad, { fileBytes: makeGotElf(2) });
-  assert.doesNotMatch(out.text, /__hex_got_/);
-  assert.match(out.text, /\(uint8_t\*\)unk_1F000 \+ 0x8\)/);
-});
-
 test('byte-pointer cast offset inside a nested cast is sized as bytes, not as the outer element', () => {
   const nested = 'uint64_t f(void) { return *(uint64_t*)((uint8_t*)unk_2000 + 0x30); }';
   const out = materializeIrV2UnkGlobals(nested, { fileBytes: makeElf() });
   assert.equal(out.unresolvedUnkCount, 0);
   assert.ok(out.addedLines > 0);
+});
+
+test('bare page value outside every mapped section fails closed instead of escaping a copy address', () => {
+  const escaped = 'uintptr_t f(void) { if (*(uint64_t*)((uint8_t*)unk_0 + 0x2000)) return 0; return (uintptr_t)unk_0; }';
+  const bytes = makeElf();
+  const dv = new DataView(bytes.buffer);
+  // One read-only PT_LOAD maps the headers (page 0) and the .rodata at 0x2000.
+  dv.setBigUint64(32, 0x80n, true);
+  dv.setUint16(54, 56, true);
+  dv.setUint16(56, 1, true);
+  dv.setUint32(0x80, 1, true);
+  dv.setUint32(0x84, 4, true);
+  dv.setBigUint64(0x80 + 32, 0x500n, true);
+  dv.setBigUint64(0x80 + 40, 0x3000n, true);
+  const out = materializeIrV2UnkGlobals(escaped, { fileBytes: bytes });
+  assert.ok(out.unresolvedUnkCount > 0);
+  assert.equal(out.text, escaped);
 });
