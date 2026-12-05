@@ -2636,7 +2636,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         if (!changed) break;
       }
 
-      classify_callee_spills();
       auto is_sp_val = [&](uint32_t raw) -> bool {
         const uint32_t id = follow_copies(input.insts, inst_count, raw);
         return (id != kNoVal && id < inst_count && has_sp_off[id] != 0u);
@@ -2722,6 +2721,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
 
       if (!sp_escaped) {
+        classify_callee_spills();
         stack_slots = hex::arena_alloc_zeroed<LoweringCtx::PromotedStackSlot>(scratch_arena, kMaxPromotedStackSlots);
         bool ok_slots = (stack_slots != nullptr);
         for (uint32_t i = 0u; i < inst_count && ok_slots; ++i) {

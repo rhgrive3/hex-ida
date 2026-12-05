@@ -120,7 +120,7 @@ test('3. Overlapping read-only unk_<hex> ranges share one backing array', () => 
   assert.ok(res.text.includes('#define unk_1020 (__hex_unk_ro_1000 + 32)'));
 });
 
-test('Overlapping ELF ranges share a mutable backing array across permissions', () => {
+test('Overlapping ELF ranges share a mutable backing array with ELF alignment', () => {
   const offset = 64 + 2 * 56;
   const { buf } = buildMinimalElf64({
     phdrs: [
@@ -129,12 +129,12 @@ test('Overlapping ELF ranges share a mutable backing array across permissions', 
     ],
     payload: new Uint8Array(0x200),
   });
-  const code = 'int f(void) { *(uint8_t *)(unk_10e0 + 0x20) = 1; return unk_10c0 + 0x20 == unk_10e0; }';
+  const code = 'int f(void) { *(uint8_t *)(unk_10e0 + 0x20) = 1; return unk_10c1 + 0x1f == unk_10e0; }';
   const result = materializeIrV2UnkGlobals(code, { fileBytes: buf });
   assert.equal(result.unresolvedUnkCount, 0);
-  assert.match(result.text, /static uint8_t __hex_unk_seg_10c0\[/);
-  assert.ok(result.text.includes('#define unk_10c0 (__hex_unk_seg_10c0 + 0)'));
-  assert.ok(result.text.includes('#define unk_10e0 (__hex_unk_seg_10c0 + 32)'));
+  assert.match(result.text, /static uint8_t __hex_unk_seg_10c1\[/);
+  assert.ok(result.text.includes('#define unk_10c1 (__hex_unk_seg_10c1 + 1)'));
+  assert.ok(result.text.includes('#define unk_10e0 (__hex_unk_seg_10c1 + 32)'));
 });
 
 test('4. Deduplicated R_AARCH64_RELATIVE string literal preserves pointer identity', () => {

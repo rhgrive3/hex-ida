@@ -87,17 +87,19 @@ bool resolve_sp_relative_offset(const SsaFunction& fn, uint32_t addr_id, uint32_
 
 // A saved register's entry value is not necessarily a prologue-only spill:
 // it may be passed as an outgoing stack argument to an untyped call.
-bool is_saved_stack_store(const SsaFunction& fn, const IrInst& ins) {
+bool is_stack_store(const SsaFunction& fn, const IrInst& ins) {
   if (ins.op != OP_MEM_STORE || ins.dead || (ins.mem_flags & IR_MEM_FRAME_RECORD)) return false;
+  uint32_t base = kNoVal;
+  int64_t offset = 0;
+  return decompose_sp_base_offset(fn, ins.src0, &base, &offset) &&
+         base < fn.num_insts && fn.insts[base].reg_class == REG_CLASS_SP;
+}
+
+bool stores_saved_value(const SsaFunction& fn, const IrInst& ins) {
   uint32_t src = ins.src1;
   for (uint32_t hop = 0u; hop < 16u && src < fn.num_insts; ++hop) {
     const IrInst& v = fn.insts[src];
-    if (v.op == OP_CALLEE_SAVED) {
-      uint32_t base = kNoVal;
-      int64_t off = 0;
-      return decompose_sp_base_offset(fn, ins.src0, &base, &off) &&
-             base < fn.num_insts && fn.insts[base].reg_class == REG_CLASS_SP;
-    }
+    if (v.op == OP_CALLEE_SAVED) return true;
     if (v.op != OP_COPY) break;
     src = v.src0;
   }
@@ -107,8 +109,8 @@ bool is_saved_stack_store(const SsaFunction& fn, const IrInst& ins) {
 // Inspect the actual incoming memory SSA graph, not instruction order.
 // Missing snapshots, malformed tokens, or an exhausted bounded walk cannot
 // prove that a potentially observable stack argument is absent.
-bool unknown_stack_args_may_read_saved_store(const SsaFunction& fn, const IrInst& call,
-                                             const SsaCallRegSnapshot* snap) {
+bool unknown_stack_args_may_read_store(const SsaFunction& fn, const IrInst& call,
+                                        const SsaCallRegSnapshot* snap, bool check_all_stores) {
   if (!snap || snap->sp >= fn.num_insts) return true;
   constexpr uint32_t cap = 256u;
   uint32_t pending[cap], seen[cap], np = 1u, ns = 0u;
@@ -124,7 +126,7 @@ bool unknown_stack_args_may_read_saved_store(const SsaFunction& fn, const IrInst
     const IrInst& v = fn.insts[id];
     if (v.dead) return true;
     if (v.op == OP_PARAM && v.reg_class == REG_CLASS_MEM) continue;
-    if (is_saved_stack_store(fn, v)) {
+    if (is_stack_store(fn, v) && (check_all_stores || stores_saved_value(fn, v))) {
       int64_t off = 0, end = 0;
       if (!v.mem_bytes || !resolve_sp_relative_offset(fn, v.src0, snap->sp, &off) ||
           __builtin_add_overflow(off, static_cast<int64_t>(v.mem_bytes), &end)) return true;
@@ -603,11 +605,15 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   out->count = 0u;
 
   uint32_t n = 0u;
+  bool has_stack_store = false;
   bool has_saved_stack_store = false;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (!ins.dead && (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL)) ++n;
-    if (!has_saved_stack_store && is_saved_stack_store(fn, ins)) has_saved_stack_store = true;
+    if (!has_saved_stack_store && is_stack_store(fn, ins)) {
+      has_stack_store = true;
+      has_saved_stack_store = stores_saved_value(fn, ins);
+    }
   }
   if (n == 0u) return HEX_OK;
 
@@ -630,8 +636,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // G9: do not invent an argument count or return shape.
       s.has_proto = false;
       s.partial = true;
-      s.unprototyped_stack_args_unknown = has_saved_stack_store &&
-          unknown_stack_args_may_read_saved_store(fn, ins, find_snapshot(fn, i));
+      // A full GP argument prefix can spill subsequent arguments to the stack.
+      // In that case a replacement store is itself an outgoing candidate.
+      const SsaCallRegSnapshot* snap = find_snapshot(fn, i);
+      bool full_gp_prefix = snap && fn.call_args && ins.call_arg_cnt >= 8u &&
+          ins.call_arg_off <= fn.num_call_args && 8u <= fn.num_call_args - ins.call_arg_off;
+      for (uint32_t r = 0u; full_gp_prefix && r < 8u; ++r) {
+        const uint32_t value = fn.call_args[ins.call_arg_off + r];
+        full_gp_prefix = value < fn.num_insts && value == snap->gp[r];
+      }
+      s.unprototyped_stack_args_unknown = (has_saved_stack_store || (has_stack_store && full_gp_prefix)) &&
+          unknown_stack_args_may_read_store(fn, ins, snap, full_gp_prefix);
       continue;
     }
 

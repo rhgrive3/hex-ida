@@ -4799,7 +4799,9 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
   for (let i = 0; i < groups.length; i += 1) {
     const g = groups[i];
     const pfx = g.isWritable ? '__hex_unk_seg_' : '__hex_unk_ro_';
-    g.backingIdent = g.members.length > 1 ? `${pfx}${g.startVa.toString(16)}` : g.members[0].ident;
+    g.prefix = Number(g.startVa & 15n);
+    g.backingIdent = g.members.length > 1 || g.prefix
+      ? `${pfx}${g.startVa.toString(16)}` : g.members[0].ident;
     g.alive = true;
     g.relocPatches = [];
   }
@@ -4859,7 +4861,7 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
                 kind: 'unk',
                 off: Number(rel.offset - g.startVa),
                 targetExpr: targetGroup.backingIdent,
-                delta: Number(targetVa - targetGroup.startVa),
+                delta: targetGroup.prefix + Number(targetVa - targetGroup.startVa),
               });
               continue;
             }
@@ -4927,24 +4929,25 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
 
     const isWritable = g.isWritable || g.relocPatches.length > 0;
     const qual = isWritable ? 'static uint8_t' : 'static const uint8_t';
-    const hexBytes = [];
+    const hexBytes = Array(g.prefix).fill('0x00');
     for (let k = 0; k < segLen; k += 1) {
       hexBytes.push('0x' + buf[k].toString(16).padStart(2, '0'));
     }
-    if (segLen <= 16) {
-      declLines.push(`_Alignas(16) ${qual} ${g.backingIdent}[${segLen}] = { ${hexBytes.join(', ')} };`);
+    const decl = `_Alignas(16) ${qual} ${g.backingIdent}[${hexBytes.length}]`;
+    if (hexBytes.length <= 16) {
+      declLines.push(`${decl} = { ${hexBytes.join(', ')} };`);
     } else {
-      declLines.push(`_Alignas(16) ${qual} ${g.backingIdent}[${segLen}] = {`);
-      for (let k = 0; k < segLen; k += 16) {
+      declLines.push(`${decl} = {`);
+      for (let k = 0; k < hexBytes.length; k += 16) {
         const row = hexBytes.slice(k, k + 16).join(', ');
-        declLines.push(`    ${row}${k + 16 < segLen ? ',' : ''}`);
+        declLines.push(`    ${row}${k + 16 < hexBytes.length ? ',' : ''}`);
       }
       declLines.push('};');
     }
-    if (g.members.length > 1) {
+    if (g.members.length > 1 || g.prefix) {
       for (let mi = 0; mi < g.members.length; mi += 1) {
         const m = g.members[mi];
-        const delta = Number(m.pageVa - g.startVa);
+        const delta = g.prefix + Number(m.pageVa - g.startVa);
         declLines.push(`#define ${m.ident} (${g.backingIdent} + ${delta})`);
       }
     }
@@ -4957,7 +4960,7 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
         } else {
           ctorLines.push(`    uintptr_t p${i} = (uintptr_t)(${rp.targetExpr} + ${rp.delta});`);
         }
-        ctorLines.push(`    __builtin_memcpy(${g.backingIdent} + ${rp.off}, &p${i}, sizeof(p${i}));`);
+        ctorLines.push(`    __builtin_memcpy(${g.backingIdent} + ${g.prefix + rp.off}, &p${i}, sizeof(p${i}));`);
       }
       ctorLines.push('}');
     }

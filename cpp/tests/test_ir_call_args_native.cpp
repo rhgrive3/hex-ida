@@ -869,6 +869,22 @@ static void test_overwritten_saved_stack_store() {
   const IrV2Result call = decompile_words(caller, 6u, "overwritten_stack_arg");
   CHECK(call.validate.ok && call.validate.unknown_arg_count == 0u);
 
+  const uint32_t with_outgoing_stack_arg[] = {
+      enc_sub_sp(16u),
+      enc_movz_x(0u, 1u), enc_movz_x(1u, 2u),
+      enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+      enc_movz_x(4u, 5u), enc_movz_x(5u, 6u),
+      enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
+      enc_str_x_sp(19u, 0u),
+      enc_str_x_sp(31u, 0u),
+      enc_bl(32),
+      enc_add_sp(16u),
+      enc_ret(),
+  };
+  const IrV2Result outgoing_arg = decompile_words(
+      with_outgoing_stack_arg, 14u, "replacement_stack_arg", HEX_ERR_UNSUPPORTED);
+  CHECK(outgoing_arg.validate.unknown_arg_count > 0u);
+
   const uint32_t reader[] = {
       enc_sub_sp(16u),
       enc_str_x_sp(19u, 0u),
