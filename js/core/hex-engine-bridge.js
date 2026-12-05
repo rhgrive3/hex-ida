@@ -4778,31 +4778,24 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
     });
   }
 
-  // Merge overlapping writable AND overlapping read-only unk_<hex> ranges into shared backing arrays.
-  const mergeSortedCandidates = (list, isWritableGroup) => {
-    const sorted = [...list].sort((a, b) => (a.pageVa < b.pageVa ? -1 : a.pageVa > b.pageVa ? 1 : 0));
-    const out = [];
-    for (let i = 0; i < sorted.length; i += 1) {
-      const c = sorted[i];
-      const last = out.length > 0 ? out[out.length - 1] : null;
-      if (last && c.pageVa < last.endVa) {
-        const nextEnd = c.endVa > last.endVa ? c.endVa : last.endVa;
-        if (nextEnd - last.startVa > 65536n) {
-          unresolvedUnkCount += 1;
-          continue;
-        }
-        last.endVa = nextEnd;
-        last.members.push(c);
+  // Give overlapping addresses a single backing array, even across permission boundaries.
+  candidates.sort((a, b) => (a.pageVa < b.pageVa ? -1 : a.pageVa > b.pageVa ? 1 : 0));
+  const groups = [];
+  for (const c of candidates) {
+    const last = groups.at(-1);
+    if (last && c.pageVa < last.endVa) {
+      const nextEnd = c.endVa > last.endVa ? c.endVa : last.endVa;
+      if (nextEnd - last.startVa > 65536n) {
+        unresolvedUnkCount += 1;
         continue;
       }
-      out.push({ startVa: c.pageVa, endVa: c.endVa, members: [c], isWritable: isWritableGroup });
+      last.endVa = nextEnd;
+      last.isWritable ||= c.isWritable;
+      last.members.push(c);
+    } else {
+      groups.push({ startVa: c.pageVa, endVa: c.endVa, members: [c], isWritable: c.isWritable });
     }
-    return out;
-  };
-  const groups = [
-    ...mergeSortedCandidates(candidates.filter((c) => c.isWritable), true),
-    ...mergeSortedCandidates(candidates.filter((c) => !c.isWritable), false),
-  ];
+  }
   for (let i = 0; i < groups.length; i += 1) {
     const g = groups[i];
     const pfx = g.isWritable ? '__hex_unk_seg_' : '__hex_unk_ro_';

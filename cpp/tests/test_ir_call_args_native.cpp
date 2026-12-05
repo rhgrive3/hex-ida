@@ -845,6 +845,44 @@ static void test_unprototyped_call_may_read_saved_stack_argument() {
   CHECK(res.validate.unknown_arg_count > 0u);
 }
 
+static void test_tail_call_after_stack_restore() {
+  const uint32_t prog[] = {
+      enc_sub_sp(16u),
+      enc_str_x_sp(19u, 0u),
+      enc_add_sp(16u),
+      enc_movz_x(0u, 7u),
+      enc_b(32),
+  };
+  const IrV2Result res = decompile_words(prog, 5u, "restored_tail_call");
+  CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+}
+
+static void test_overwritten_saved_stack_store() {
+  const uint32_t caller[] = {
+      enc_sub_sp(16u),
+      enc_str_x_sp(19u, 0u),
+      enc_str_x_sp(31u, 0u),
+      enc_bl(32),
+      enc_add_sp(16u),
+      enc_ret(),
+  };
+  const IrV2Result call = decompile_words(caller, 6u, "overwritten_stack_arg");
+  CHECK(call.validate.ok && call.validate.unknown_arg_count == 0u);
+
+  const uint32_t reader[] = {
+      enc_sub_sp(16u),
+      enc_str_x_sp(19u, 0u),
+      enc_movz_x(8u, 7u),
+      enc_str_x_sp(8u, 0u),
+      0xF94003E0u,  // ldr x0, [sp]
+      enc_add_sp(16u),
+      enc_ret(),
+  };
+  const IrV2Result read = decompile_words(reader, 7u, "overwritten_spill");
+  CHECK(read.validate.ok);
+  CHECK(!str_contains(read.text, read.text_len, "in_x19"));
+}
+
 // 16. The inline x0..x2 operands of an unprototyped call are a guessed list
 // too. x1 is the entry x1 on one path and call-clobbered on the other: it is
 // not set up for the tail call, so it must not keep that PHI alive.
@@ -865,6 +903,8 @@ int main() {
   test_unprototyped_args_preserve_aligned_register_hole();
   test_unprototyped_args_preserve_q_candidate();
   test_unprototyped_call_may_read_saved_stack_argument();
+  test_tail_call_after_stack_restore();
+  test_overwritten_saved_stack_store();
   test_unprototyped_6_gp_args();
   test_mixed_gp_fp_8_args();
   test_multi_reg_int128_and_hfa4();

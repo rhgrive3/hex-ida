@@ -120,6 +120,23 @@ test('3. Overlapping read-only unk_<hex> ranges share one backing array', () => 
   assert.ok(res.text.includes('#define unk_1020 (__hex_unk_ro_1000 + 32)'));
 });
 
+test('Overlapping ELF ranges share a mutable backing array across permissions', () => {
+  const offset = 64 + 2 * 56;
+  const { buf } = buildMinimalElf64({
+    phdrs: [
+      { flags: 4, offset, vaddr: 0x1000, filesz: 0x100, memsz: 0x100 },
+      { flags: 6, offset: offset + 0x100, vaddr: 0x1100, filesz: 0x100, memsz: 0x100 },
+    ],
+    payload: new Uint8Array(0x200),
+  });
+  const code = 'int f(void) { *(uint8_t *)(unk_10e0 + 0x20) = 1; return unk_10c0 + 0x20 == unk_10e0; }';
+  const result = materializeIrV2UnkGlobals(code, { fileBytes: buf });
+  assert.equal(result.unresolvedUnkCount, 0);
+  assert.match(result.text, /static uint8_t __hex_unk_seg_10c0\[/);
+  assert.ok(result.text.includes('#define unk_10c0 (__hex_unk_seg_10c0 + 0)'));
+  assert.ok(result.text.includes('#define unk_10e0 (__hex_unk_seg_10c0 + 32)'));
+});
+
 test('4. Deduplicated R_AARCH64_RELATIVE string literal preserves pointer identity', () => {
   // Payload layout: [0..15]="hello\0", [16..31]=rela0, [40..63]=rela1 (2 * 24 bytes)
   const payload = new Uint8Array(64);

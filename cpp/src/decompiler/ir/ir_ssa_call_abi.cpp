@@ -25,7 +25,6 @@ uint32_t snapshot_value(const SsaCallRegSnapshot* snap, hex::abi::RegRef reg) {
 bool eval_const_u64(const SsaFunction& fn, uint32_t id, uint64_t* out) {
   for (uint32_t step = 0u; step < 8u && id != kNoVal && id < fn.num_insts; ++step) {
     const IrInst& ins = fn.insts[id];
-    if (ins.dead != 0u) return false;
     if (ins.op == OP_CONST) {
       *out = ins.imm;
       return true;
@@ -43,7 +42,6 @@ bool decompose_sp_base_offset(const SsaFunction& fn, uint32_t id, uint32_t* out_
   int64_t acc = 0;
   for (uint32_t step = 0u; step < 16u && id != kNoVal && id < fn.num_insts; ++step) {
     const IrInst& ins = fn.insts[id];
-    if (ins.dead != 0u) return false;
     if (ins.op == OP_COPY) {
       id = ins.src0;
       continue;
@@ -90,7 +88,7 @@ bool resolve_sp_relative_offset(const SsaFunction& fn, uint32_t addr_id, uint32_
 // A saved register's entry value is not necessarily a prologue-only spill:
 // it may be passed as an outgoing stack argument to an untyped call.
 bool is_saved_stack_store(const SsaFunction& fn, const IrInst& ins) {
-  if (ins.op != OP_MEM_STORE || ins.dead) return false;
+  if (ins.op != OP_MEM_STORE || ins.dead || (ins.mem_flags & IR_MEM_FRAME_RECORD)) return false;
   uint32_t src = ins.src1;
   for (uint32_t hop = 0u; hop < 16u && src < fn.num_insts; ++hop) {
     const IrInst& v = fn.insts[src];
@@ -129,8 +127,13 @@ bool unknown_stack_args_may_read_saved_store(const SsaFunction& fn, const IrInst
     if (is_saved_stack_store(fn, v)) {
       int64_t off = 0, end = 0;
       if (!v.mem_bytes || !resolve_sp_relative_offset(fn, v.src0, snap->sp, &off) ||
-          __builtin_add_overflow(off, static_cast<int64_t>(v.mem_bytes), &end) ||
-          end > 0) return true;
+          __builtin_add_overflow(off, static_cast<int64_t>(v.mem_bytes), &end)) return true;
+      if (end > 0 && memory_store_may_reach(
+              fn.insts, fn.num_insts, fn.phi_args, fn.num_phi_args, call.mem_token, id,
+              off < 0 ? 0 : off, end,
+              [&](uint32_t addr, int64_t* offset) {
+                return resolve_sp_relative_offset(fn, addr, snap->sp, offset);
+              })) return true;
     }
     if (v.op == OP_PHI) {
       if (!fn.phi_args || !v.phi_cnt || v.phi_off > fn.num_phi_args ||

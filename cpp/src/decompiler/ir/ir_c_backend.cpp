@@ -2538,8 +2538,21 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                 }
                 int64_t rend = 0;
                 const uint32_t rb = mem_bytes_of(rd);
-                if (!rb || __builtin_add_overflow(sp_off[ra], static_cast<int64_t>(rb), &rend) ||
-                    (sp_off[ra] < end && sp_off[addr] < rend)) only_spills = false;
+                if (!rb || __builtin_add_overflow(sp_off[ra], static_cast<int64_t>(rb), &rend)) {
+                  only_spills = false;
+                  break;
+                }
+                if (sp_off[ra] < end && sp_off[addr] < rend &&
+                    memory_store_may_reach(
+                        input.insts, inst_count, input.phi_args, input.phi_arg_count,
+                        rd.mem_token, u, sp_off[ra] > sp_off[addr] ? sp_off[ra] : sp_off[addr],
+                        rend < end ? rend : end,
+                        [&](uint32_t write_addr, int64_t* offset) {
+                          write_addr = follow_copies(input.insts, inst_count, write_addr);
+                          if (write_addr >= inst_count || !has_sp_off[write_addr]) return false;
+                          *offset = sp_off[write_addr];
+                          return true;
+                        })) only_spills = false;
               }
               if (!only_spills) break;
               saw_spill = true;

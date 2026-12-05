@@ -2133,7 +2133,13 @@ HexStatus build_arm64_ssa(
               const uint32_t val0 = is_vec ? read_vec(d.rd, vec_bits) : read_gp(b, d.rd, d.width, d.pc, false);
               const uint32_t val1 = is_vec ? read_vec(d.rm, vec_bits) : read_gp(b, d.rm, d.width, d.pc, false);
               if (val0 == kNoVal || val1 == kNoVal) return HEX_ERR_OOM;
-              const uint8_t mf = mem_flags_from_dec(d);
+              uint8_t mf = mem_flags_from_dec(d);
+              if (!is_vec && b == 0u && d.rn == 31u && d.aux == 8u &&
+                  d.rd == 29u && d.rm == 30u && d.addr_mode == ADDR_PRE_INDEX &&
+                  d.imm_s < 0 && out->insts[val0].op == OP_CALLEE_SAVED &&
+                  out->insts[val1].op == OP_CALLEE_SAVED) {
+                mf |= IR_MEM_FRAME_RECORD;
+              }
 
               IrInst st0 = make_base_inst(OP_MEM_STORE, d.width, b, d.pc);
               st0.src0 = addr0;

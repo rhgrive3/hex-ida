@@ -29,6 +29,50 @@
 
 namespace hex::decompiler::ir {
 
+// Determine whether bytes from a particular store can reach a memory use.
+// Each PHI predecessor is checked separately. Unknown addresses cannot prove
+// an overwrite and unknown memory history conservatively retains the store.
+template <typename ResolveOffset>
+bool memory_store_may_reach(const IrInst* insts, uint32_t inst_count,
+                            const PhiArg* phi_args, uint32_t phi_count,
+                            uint32_t token, uint32_t store, int64_t lo, int64_t hi,
+                            ResolveOffset resolve_offset) {
+  constexpr uint32_t cap = 256u;
+  uint32_t pending[cap], seen[cap], np = 1u, ns = 0u;
+  pending[0] = token;
+  while (np != 0u) {
+    const uint32_t id = pending[--np];
+    if (id == store || id >= inst_count) return true;
+    bool visited = false;
+    for (uint32_t k = 0u; k < ns; ++k) {
+      if (seen[k] == id) {
+        visited = true;
+        break;
+      }
+    }
+    if (visited) continue;
+    if (ns == cap) return true;
+    seen[ns++] = id;
+    const IrInst& ins = insts[id];
+    if (ins.dead) return true;
+    if (ins.op == OP_PARAM && ins.reg_class == REG_CLASS_MEM) continue;
+    if (ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
+      int64_t start = 0, end = 0;
+      if (resolve_offset(ins.src0, &start) && start <= lo &&
+          !__builtin_add_overflow(start, static_cast<int64_t>(ins.mem_bytes), &end) &&
+          end >= hi) continue;
+    }
+    if (ins.op == OP_PHI) {
+      if (!phi_args || !ins.phi_cnt || ins.phi_off > phi_count ||
+          ins.phi_cnt > phi_count - ins.phi_off || ins.phi_cnt > cap - np) return true;
+      for (uint32_t k = 0u; k < ins.phi_cnt; ++k) pending[np++] = phi_args[ins.phi_off + k].val;
+    } else {
+      pending[np++] = ins.op == OP_COPY ? ins.src0 : ins.mem_token;
+    }
+  }
+  return false;
+}
+
 // Caller-supplied prototype resolver.
 struct SsaCallProtoLookup {
   // Returns true and fills `out` if a prototype is known for this call.
