@@ -128,6 +128,7 @@
 ### D-5: `js/decompiler/` を凍結する
 
 - 行数を増やさない（ラチェット）。新しい型推論やテキスト書き換えは C++（SSA の段）に入れる。例外は WO-1 のリードが台帳に理由を書いたものだけ。
+- `npm run decompiler-freeze:test`（`tools/validation/decompiler-freeze.mjs`）で強制する: 合計・ファイルごとの行数の増加と新しいファイルで失敗。例外は `tools/validation/decompiler-freeze-baseline.json` の `exceptions`（理由と owner が必須）。
 
 ### D-6: main が赤い間は、main を直す PR だけをマージする
 
