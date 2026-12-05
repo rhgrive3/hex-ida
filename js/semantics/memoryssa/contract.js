@@ -111,7 +111,7 @@ function assertNotAborted(options) {
   }
 }
 
-export export function validationWorkGuard(options) {
+export function validationWorkGuard(options) {
   const rawMaximum = options?.budget?.maxWorkItems;
   const maximum = rawMaximum == null
     ? MEMORY_SSA_DEFAULT_BUDGET.maxWorkItems
