@@ -1,3 +1,4 @@
+// @ts-check
 const LOSS = 'unmodeled-arm64-simd-int-to-fp';
 
 function isScalarSimdIntegerToFp(word) {

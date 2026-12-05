@@ -1378,6 +1378,7 @@ export function stackOffsetFromName(name) {
   return null;
 }
 
+/** @type {ReadonlyArray<[RegExp, string]>} */
 const REGISTER_CLASSES = Object.freeze([
   [/^[xX]\d+(?:_\d+)?$/, 'uint64'], [/^[wW]\d+(?:_\d+)?$/, 'uint32'],
   [/^[dD]\d+(?:_\d+)?$/, 'uint64'], [/^[sS]\d+(?:_\d+)?$/, 'uint32'],
@@ -1715,6 +1716,7 @@ export function localDeclarationTypeFor(name, result, prebuiltEvidence = null) {
   return 'uint64';
 }
 
+/** @type {Map<string, string>} */
 const POSIX_MACRO_HEADERS = new Map([
   ...['O_RDONLY', 'O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TRUNC', 'O_APPEND', 'O_NONBLOCK', 'O_CLOEXEC'].map((m) => [m, '<fcntl.h>']),
   ...['PROT_NONE', 'PROT_READ', 'PROT_WRITE', 'PROT_EXEC', 'MAP_SHARED', 'MAP_PRIVATE', 'MAP_ANONYMOUS', 'MAP_ANON', 'MAP_FIXED', 'MAP_FAILED'].map((m) => [m, '<sys/mman.h>']),

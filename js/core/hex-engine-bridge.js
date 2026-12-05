@@ -1961,6 +1961,10 @@ function isStringDataSectionName(name) {
   );
 }
 
+/**
+ * @param {bigint} addr
+ * @param {{ fileBytes?: any, elfInfo?: any, sections?: any, readBytes?: any, escape?: boolean }} [opts]
+ */
 function readCStringFromBinary(addr, { fileBytes, elfInfo, sections, readBytes, escape = true } = {}) {
   if (addr <= 0n) return null;
   if (elfInfo && fileBytes instanceof Uint8Array) {
@@ -2922,6 +2926,7 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
   const targetVas = extractIndirectBranchTableVas(words, baseAddr);
   const elfInfo = parseElf64SectionsAndSyms(fileBytes);
   if (elfInfo && fileBytes instanceof Uint8Array) {
+    /** @param {any} sec @param {bigint | null | undefined} focusVa */
     const buildElfSlice = (sec, focusVa) => {
       if (!sec || sec.type === 8 || sec.size <= 0n || sec.addr <= 0n) return null;
       let baseDelta = 0n;
@@ -2974,6 +2979,7 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
     }
   }
   if (Array.isArray(sections)) {
+    /** @param {any} sec @param {bigint | null | undefined} focusVa */
     const readGenericSec = (sec, focusVa) => {
       if (!sec) return null;
       let start, size, foff;
