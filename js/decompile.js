@@ -695,6 +695,17 @@ function applyFallbackStackFrameLift(res, model, opts) {
   }
 }
 
+// The JS ObjC formatter knows selector labels/arity but has no bound method
+// ABI for a selector dispatch stub. Its text is useful for navigation, not
+// as proof of the receiver, argument registers, or returned value.
+function jsSelectorStubAbiUnproven(model, opts) {
+  const arch = detectModelArchitecture(model, opts);
+  if (arch !== 'arm64' && arch !== 'arm64e' && arch !== 'arm64_32') return false;
+  return Array.isArray(model?.calls) && model.calls.some((call) =>
+    call?.indirect !== true && toBigIntSafe(call?.target) != null &&
+    typeof call?.name === 'string' && /^_?objc_msgSend\$[A-Za-z_][A-Za-z0-9_:]*$/.test(call.name));
+}
+
 // Final-result engine provenance (telemetry counters plus DTO `engine` and
 // `fallbackReason` fields):
 // `decompile_result_wasm` counts results produced by the unified WASM engine,
@@ -729,16 +740,21 @@ export function decompile(model, opts = {}) {
   } else {
     jsRes = applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts);
   }
-  if (jsRes && typeof jsRes === 'object' && !Object.isFrozen(jsRes)) {
-    jsRes.engine = 'js';
-    jsRes.fallbackReason = fallbackReason ?? 'wasm_rejected';
-    return jsRes;
-  }
-  return {
-    ...jsRes,
+  const publication = {
     engine: 'js',
     fallbackReason: fallbackReason ?? 'wasm_rejected',
   };
+  if (jsSelectorStubAbiUnproven(model, opts)) {
+    publication.partial = true;
+    // Do not turn a stronger already-reported limitation into partial.
+    if (jsRes?.completeness == null || jsRes.completeness === 'complete') publication.completeness = 'partial';
+    const lossReasons = Array.isArray(jsRes?.lossReasons) ? jsRes.lossReasons : [];
+    publication.lossReasons = [...new Set([...lossReasons, 'unknown-call-arguments'])];
+  }
+  if (jsRes && typeof jsRes === 'object' && !Object.isFrozen(jsRes)) {
+    return Object.assign(jsRes, publication);
+  }
+  return { ...jsRes, ...publication };
 }
 
 /** Explicit asynchronous optimization; the default decompile stays synchronous. */

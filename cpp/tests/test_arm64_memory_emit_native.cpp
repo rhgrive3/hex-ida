@@ -70,6 +70,48 @@ int main() {
     assert(hex_engine_decompile_arm64(addg_seq, 1u, 0x1000ULL, "bad1", 4u, 0u) == HEX_ERR_UNSUPPORTED);
     assert(hex_engine_decompile_arm64(subg_seq, 1u, 0x1000ULL, "bad2", 4u, 0u) == HEX_ERR_UNSUPPORTED);
   }
+  // 7. A GP store must preserve address bits, not assign a pointer
+  // implicitly to the integer storage lvalue. The load forces x1's
+  // pointer type; STR still writes x1's raw bits byte-for-byte.
+  {
+    const uint32_t w[] = {0xF9000001u, 0xB9400020u, 0xD65F03C0u};
+    const std::string c = decompile_ir(w, 3u, 0x1000ULL, "store_address_bits");
+    assert(c.find("void* a2") != std::string::npos);
+    assert(c.find("*(uint64_t*)a1 = (uint64_t)a2;") != std::string::npos);
+  }
+  // 8. STP lowers to two distinct integer writes of the pointer bits.
+  {
+    const uint32_t w[] = {0xA9000801u, 0xB9400020u, 0xB9400041u, 0x0B010000u, 0xD65F03C0u};
+    const std::string c = decompile_ir(w, 5u, 0x1000ULL, "store_address_pair");
+    assert(c.find("*(uint64_t*)a1 = (uint64_t)a2;") != std::string::npos);
+    assert(c.find("*(uint64_t*)((uint8_t*)a1 + 8) = (uint64_t)a3;") != std::string::npos);
+  }
+  // 9. A narrow store takes just the low byte of an X register's bits.
+  {
+    const uint32_t w[] = {0xB9400028u, 0x39000001u, 0x2A0803E0u, 0xD65F03C0u};
+    const std::string c = decompile_ir(w, 4u, 0x1000ULL, "store_low_address_byte");
+    assert(c.find("*(uint8_t*)a1 = (uint64_t)a2;") != std::string::npos);
+  }
+  // 10. A byte store before a full-width read is a use of the low bits,
+  // not evidence that the incoming register carries an 8-bit parameter.
+  {
+    const uint32_t w[] = {0x39000001u, 0xB9400020u, 0xD65F03C0u};
+    const std::string c = decompile_ir(w, 3u, 0x1000ULL, "store_then_read_address");
+    assert(c.find("void* a2") != std::string::npos);
+    assert(c.find("*(uint8_t*)a1 = (uint64_t)a2;") != std::string::npos);
+    assert(c.find("*(uint32_t*)a2") != std::string::npos);
+  }
+  {
+    const uint32_t w[] = {0x39000001u, 0x91000420u, 0xD65F03C0u};
+    const std::string c = decompile_ir(w, 3u, 0x1000ULL, "store_then_add_full_word");
+    assert(c.find("uint64_t a2") != std::string::npos);
+  }
+  // A byte-only argument retains its narrow inferred type.
+  {
+    const uint32_t w[] = {0x39000001u, 0xD65F03C0u};
+    const std::string c = decompile_ir(w, 2u, 0x1000ULL, "store_only_byte");
+    assert(c.find("uint8_t a2") != std::string::npos);
+  }
   std::printf("test_arm64_memory_emit_native (unified IR): ALL PASS\n");
   return 0;
 }

@@ -102,6 +102,8 @@ enum DecKind : uint8_t {
   DEC_TRAP,         // BRK / UDF
   DEC_CLREX,        // CLREX {#imm}, clears the local exclusive monitor
 
+  DEC_ADD_CARRY,    // subop: 0=ADC, 1=SBC; carry is read from NZCV
+
   // Compatibility aliases matching arm64_ir_pipeline.cpp naming
   DK_INVALID = DEC_INVALID,
   DK_NOP = DEC_NOP,

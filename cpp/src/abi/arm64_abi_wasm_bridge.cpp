@@ -377,6 +377,118 @@ bool parse_members_array(int32_t arr_id, const MemberDesc*& out_ptr, uint32_t& o
   return true;
 }
 
+enum class ScalarMemberKind { Unknown, NonFp, F16, BF16, F32, F64 };
+
+// Only reject explicit contradictions. This bridge does not have the type
+// environment needed to resolve an arbitrary typedef in a layout descriptor.
+ScalarMemberKind known_scalar_member_kind(const char* type) {
+  if (!type) return ScalarMemberKind::Unknown;
+  if (cstr_eq_ci(type, "__fp16") || cstr_eq_ci(type, "_Float16") ||
+      cstr_eq_ci(type, "float16_t")) return ScalarMemberKind::F16;
+  if (cstr_eq_ci(type, "__bf16") || cstr_eq_ci(type, "bfloat16_t")) return ScalarMemberKind::BF16;
+  if (cstr_eq_ci(type, "float") || cstr_eq_ci(type, "_Float32") ||
+      cstr_eq_ci(type, "float32_t")) return ScalarMemberKind::F32;
+  if (cstr_eq_ci(type, "double") || cstr_eq_ci(type, "_Float64") ||
+      cstr_eq_ci(type, "float64_t")) return ScalarMemberKind::F64;
+  constexpr const char* nonfp[] = {
+      "bool", "char", "short", "int", "unsigned", "unsigned int", "long", "unsigned long",
+      "long long", "unsigned long long", "int8_t", "uint8_t", "int16_t", "uint16_t",
+      "int32_t", "uint32_t", "int64_t", "uint64_t", "__int128", "unsigned __int128",
+  };
+  for (const char* n : nonfp) {
+    if (cstr_eq_ci(type, n)) return ScalarMemberKind::NonFp;
+  }
+  for (const char* p = type; *p; ++p) {
+    if (*p == '*') return ScalarMemberKind::NonFp;
+  }
+  return ScalarMemberKind::Unknown;
+}
+
+// A returnAggregate record is an alternative spelling of physical return
+// evidence, not authority to replace a conflicting top-level width/layout.
+void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d) {
+  d.has_layout = true;
+  bool consistent = g_ws.nodes[aggregate].kind == JsonNode::OBJ;
+  int32_t members = -1;
+  int32_t padding = -1;
+  const int32_t owners[] = {proto, obj_get(proto, "layout"), aggregate, obj_get(aggregate, "layout")};
+  for (int32_t owner : owners) {
+    if (owner < 0) continue;
+    if (g_ws.nodes[owner].kind != JsonNode::OBJ) {
+      consistent = false;
+      continue;
+    }
+    auto merge_size = [&](const char* key, uint32_t& dest) {
+      if (obj_get(owner, key) < 0) return;
+      uint32_t v = 0;
+      if (!get_u32(owner, key, v) || v == 0u || (dest != 0u && dest != v)) {
+        consistent = false;
+      } else {
+        dest = v;
+      }
+    };
+    merge_size("bits", d.bits);
+    merge_size("bytes", d.bytes);
+    merge_size("elementBits", d.element_bits);
+    auto merge_flag = [&](const char* key, TriBool& dest) {
+      const TriBool flag = get_tribool(owner, key);
+      if (flag == TriBool::UNSET) return;
+      if (flag == TriBool::INVALID || (dest != TriBool::UNSET && dest != flag)) {
+        consistent = false;
+      } else {
+        dest = flag;
+      }
+    };
+    merge_flag("hfa", d.is_hfa);
+    merge_flag("hva", d.is_hva);
+    auto choose_list = [&](const char* key, int32_t& dest) {
+      const int32_t id = obj_get(owner, key);
+      if (id < 0) return;
+      if (dest >= 0 || g_ws.nodes[id].kind != JsonNode::ARR) {
+        consistent = false;
+      } else {
+        dest = id;
+      }
+    };
+    choose_list("members", members);
+    choose_list("padding", padding);
+  }
+  if (!consistent || !parse_members_array(members, d.members, d.member_count)) return;
+  const bool hfa = d.is_hfa == TriBool::TRUE_VAL || cstr_eq_ci(d.abi_class_hint, "hfa") ||
+                   cstr_eq_ci(d.abi_class_hint, "homogeneous");
+  if (hfa) {
+    ScalarMemberKind first = ScalarMemberKind::Unknown;
+    for (uint32_t i = 0u; i < d.member_count; ++i) {
+      const ScalarMemberKind kind = known_scalar_member_kind(d.members[i].type_name);
+      if (kind == ScalarMemberKind::Unknown) continue;
+      if (kind == ScalarMemberKind::NonFp || (first != ScalarMemberKind::Unknown && first != kind)) {
+        d.members = nullptr;
+        d.member_count = 0u;
+        return;
+      }
+      first = kind;
+    }
+  }
+  if (padding < 0) return;
+  const uint32_t start = g_ws.padding_count;
+  for (int32_t c = g_ws.nodes[padding].first_child; c >= 0; c = g_ws.nodes[c].next_sibling) {
+    if (g_ws.nodes[c].kind != JsonNode::OBJ || g_ws.padding_count >= kMaxPaddings) {
+      d.members = nullptr;
+      d.member_count = 0u;
+      return;
+    }
+    PaddingSpan& span = g_ws.paddings[g_ws.padding_count++];
+    span = {};
+    if (!get_u32(c, "byteOffset", span.byte_offset) || !get_u32(c, "bytes", span.bytes)) {
+      d.members = nullptr;
+      d.member_count = 0u;
+      return;
+    }
+  }
+  d.padding = g_ws.paddings + start;
+  d.padding_count = g_ws.padding_count - start;
+}
+
 TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
   TypeDesc d{};
   if (obj_id < 0 || g_ws.nodes[obj_id].kind != JsonNode::OBJ) return d;
@@ -444,6 +556,13 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
         d.swift_role = SwiftParamRole::SWIFT_ASYNC;
       }
     }
+  }
+
+  const int32_t aggregate = is_return ? obj_get(obj_id, "returnAggregate") : -1;
+  if (aggregate >= 0 && g_ws.nodes[aggregate].kind != JsonNode::BOOL &&
+      g_ws.nodes[aggregate].kind != JsonNode::NUL) {
+    read_structured_return_layout(obj_id, aggregate, d);
+    return d;
   }
 
   const int32_t lay = obj_get(obj_id, "layout");
@@ -1193,6 +1312,15 @@ uint32_t hex_classify_arm64_abi_vector(
         apply_top_ret(inp, true);
       }
     }
+    // The classifier's bool cannot distinguish an omitted hint from an
+    // explicit false. Preserve that distinction at the JSON boundary, using
+    // the same input-over-opts precedence as the JS function-return entry.
+    const int32_t return_hint = obj_get(inp, "returnsValue") >= 0 ? inp : opts;
+    bool returns = true;
+    const bool explicit_no_return =
+        (get_bool(return_hint, "returnsValue", returns) && !returns) ||
+        (get_bool(fp, "returnsValue", returns) && !returns);
+    if (explicit_no_return) g_ws.proto.ret.is_void = true;
     classify_function_return(variant, g_ws.proto, g_ws.call_ret);
     write_return_json(writer, g_ws.call_ret);
   } else {

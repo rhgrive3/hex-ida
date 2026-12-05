@@ -18,6 +18,14 @@
 
 namespace hex::decompiler::ir {
 
+inline bool user_declares_void_return(const hex::decompiler::UserDecompileContext* ctx) {
+  if (!ctx || !ctx->has_ret_type()) return false;
+  const char* type = ctx->ret_type;
+  uint32_t len = ctx->ret_type_len;
+  while (len != 0u && (type[len - 1u] == ' ' || type[len - 1u] == '\t')) --len;
+  return hex::StringView(type, len) == hex::StringView("void", 4u);
+}
+
 // End-to-end input bundle for the Phase 5 freestanding C backend pipeline:
 //   ir_expr_simplify -> ir_naming -> ir_objc_swift -> c_ast -> ir_structurer -> c_printer
 // All temporary tables, AST nodes, formatted C text, and linemap entries are allocated
@@ -59,6 +67,8 @@ struct IrCBackendInput {
 
   const IrTypeMap* types = nullptr;              // W2b: value id -> IrType (value ids = inst ids)
   const SsaCallAbiTable* call_abi = nullptr;     // W2a: per-call argument / return bindings
+  const SsaCallRegSnapshot* call_snaps = nullptr;  // ObjC physical-register bindings
+  uint32_t call_snap_count = 0u;
 };
 
 struct IrCBackendConfig {

@@ -429,7 +429,17 @@ struct SsaSolverCtx {
     if (!deref_ty.is_unknown()) {
       constrain(val, deref_ty, TypeSource::INFERRED);
     } else if (!is_store || types[val].is_unknown()) {
-      constrain(val, ssa_mem_value_type(ins), TypeSource::INFERRED);
+      const IrType access_ty = ssa_mem_value_type(ins);
+      const IrInst& source = fn->insts[val];
+      // A narrow store consumes only low bits. When another use reads
+      // the wider incoming GP register, that store cannot determine the
+      // parameter's type (e.g. STRB w1 followed by LDR using x1 as an address).
+      if (is_store && is_scalar_int(access_ty) && access_ty.bit_width < source.width &&
+          source.op == OP_PARAM && source.reg_class == REG_CLASS_GP &&
+          value_read_wider(val, access_ty.bit_width)) {
+        return;
+      }
+      constrain(val, access_ty, TypeSource::INFERRED);
     }
   }
 

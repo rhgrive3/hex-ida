@@ -108,7 +108,7 @@ inline bool has_pointer_spelling(const char* type, const char* cls) {
   return has_pointer_spelling_one(type) || has_pointer_spelling_one(cls);
 }
 
-inline bool is_apple_long_double_one(const char* s) {
+inline bool has_long_double_spelling(const char* s) {
   if (!s) return false;
   for (size_t i = 0u; s[i] != '\0'; ++i) {
     if (i > 0u && !is_space(s[i - 1u])) continue;
@@ -122,7 +122,7 @@ inline bool is_apple_long_double_one(const char* s) {
 
 inline bool is_apple_long_double_scalar(const char* type, const char* cls) {
   if (has_pointer_spelling(type, cls)) return false;
-  return is_apple_long_double_one(type) || is_apple_long_double_one(cls);
+  return has_long_double_spelling(type) || has_long_double_spelling(cls);
 }
 
 inline bool has_aggregate_spelling(const char* type, const char* cls) {
@@ -160,7 +160,7 @@ inline bool has_fp_prefix(const char* type) {
   return str_starts_with_ci(t, "float") ||
          str_starts_with_ci(t, "double") ||
          str_starts_with_ci(t, "__fp16") ||
-         is_apple_long_double_one(t);
+         has_long_double_spelling(t);
 }
 
 inline bool has_vector_spelling(const char* type, const char* cls) {
@@ -1744,9 +1744,13 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     return;
   }
 
+  // AAPCS64 long double is IEEE binary128; Darwin normalizes that spelling
+  // to double before entering this shared path. Explicit widths still win.
+  const uint32_t scalar_default =
+      (!is_ptr && !aggregate && has_long_double_spelling(type)) ? 128u : 64u;
   const uint32_t return_bits = aggregate
                                    ? (explicit_bits > 0u ? explicit_bits : (layout.valid ? layout.bits : 0u))
-                                   : (explicit_bits > 0u ? explicit_bits : 64u);
+                                   : (explicit_bits > 0u ? explicit_bits : scalar_default);
   if (aggregate && return_bits == 0u) {
     out.is_void = false;
     out.aggregate = true;

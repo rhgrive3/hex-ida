@@ -605,6 +605,19 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
+  // ADC / SBC (including NGC). The flag-setting forms also write a
+  // carry-dependent NZCV value; until that is modeled, leave them unsupported.
+  if ((w & 0x1FE0FC00u) == 0x1A000000u) {
+    if ((w & (1u << 29u)) != 0u) return false;
+    d->kind = DEC_ADD_CARRY;
+    d->width = ((w >> 31u) & 1u) != 0u ? 64u : 32u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->subop = static_cast<uint8_t>((w >> 30u) & 1u);
+    return true;
+  }
+
   // Conditional compare: CCMP / CCMN (register & immediate)
   if ((w & 0x1FE00410u) == 0x1A400000u && ((w >> 29u) & 1u) == 1u) {
     const uint32_t sf = (w >> 31u) & 1u;

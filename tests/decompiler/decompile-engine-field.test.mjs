@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { buildSemanticModel } from '../../js/blocks.js';
 import { decompile } from '../../js/decompile.js';
+import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
 import { resetHexEngineForTest } from '../../js/core/hex-engine-bridge.js';
 
 function makeArm64Fixture(entries, extra = {}) {
@@ -189,4 +190,62 @@ test('decompile() sets engine="js" with exact fallbackReason for wasm_disabled, 
   const unsupportedArchRes = decompile(riscvModel, riscvOpts);
   assert.equal(unsupportedArchRes.engine, 'js');
   assert.equal(unsupportedArchRes.fallbackReason, 'non_arm64_arch:riscv64');
+});
+
+test('JS selector-stub tail fallback with unbound method ABI cannot publish as complete', async () => {
+  // Real Mach-O wrapper's one-word direct tail and resolved selector stub.
+  const baseAddr = 0x1018bb444n;
+  const target = 0x101aebb60n;
+  const stub = '_objc_msgSend$generateNumberWithMajor:minor:micro:';
+  const fixture = (symbol) => makeArm64Fixture(
+    [{ mn: 'b', ops: '#0x101aebb60', word: 0x1408c1c7 }], {
+      baseAddr,
+      name: '-[LCNotificationVersion checkAndGenerateNumberWithMajor:minor:micro:]',
+      symbolFor: (address) => address === target ? symbol : null,
+    });
+  const publish = (value) => createAppAnalysisQueryAdapter({ getDecompile: async () => value })
+    .decompile(null, baseAddr);
+
+  for (const forceLegacyDecompiler of [false, true]) {
+    const { model, opts } = fixture(stub);
+    assert.equal(model.calls[0]?.target, target);
+    assert.equal(model.calls[0]?.name, stub);
+    const res = decompile(model, { ...opts, _engine: 'js', forceLegacyDecompiler });
+    assert.equal(res.engine, 'js');
+    assert.match(res.pseudocode, /generateNumberWithMajor:/);
+    const out = await publish(res);
+    assert.equal(out.status.completeness, 'partial');
+    assert.ok(out.status.lossReasons.includes('unknown-call-arguments'));
+    assert.equal(out.value.pseudocode, res.pseudocode);
+  }
+
+  // The same machine word is not evidence of ObjC dispatch in a different image.
+  const { model, opts } = fixture('_ordinary_target');
+  const control = await publish(decompile(model, { ...opts, _engine: 'js' }));
+  assert.ok(!control.status.lossReasons?.includes('unknown-call-arguments'));
+});
+
+test('JS fallback also marks ordinary BL to a selector stub partial', async () => {
+  const target = 0x101aebb60n;
+  const stub = '_objc_msgSend$generateNumberWithMajor:minor:micro:';
+  // Real update-method LDP/LDR/BL sequence, with a local RET to bound
+  // this focused call-site fixture. It is not a whole-method substitute.
+  const { model, opts } = makeArm64Fixture([
+    { mn: 'ldp', ops: 'x2, x3, [x0, #8]', word: 0xa9408c02 },
+    { mn: 'ldr', ops: 'x4, [x0, #0x18]', word: 0xf9400c04 },
+    { mn: 'bl', ops: '#0x101aebb60', word: 0x9408c1ac },
+    { mn: 'ret', word: 0xd65f03c0 },
+  ], {
+    baseAddr: 0x1018bb4a8n,
+    symbolFor: (address) => address === target ? stub : null,
+  });
+  assert.equal(model.calls[0]?.target, target);
+  assert.equal(model.calls[0]?.name, stub);
+  const res = decompile(model, { ...opts, _engine: 'js' });
+  assert.equal(res.engine, 'js');
+  assert.match(res.pseudocode, /generateNumberWithMajor:/);
+  const out = await createAppAnalysisQueryAdapter({ getDecompile: async () => res }).decompile(null, opts.addr);
+  assert.equal(out.status.completeness, 'partial');
+  assert.ok(out.status.lossReasons.includes('unknown-call-arguments'));
+  assert.equal(out.value.pseudocode, res.pseudocode);
 });

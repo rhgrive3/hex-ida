@@ -209,6 +209,117 @@ static void test_double_proto_call_arg() {
   CHECK(!has_comma);
 }
 
+struct TailProtoCtx {
+  uint64_t target;
+  const TypeDesc* type;
+};
+
+static bool resolve_tail_proto(void* user, uint64_t target, uint32_t, CallPrototype* out) {
+  const TailProtoCtx& ctx = *static_cast<const TailProtoCtx*>(user);
+  if (target != ctx.target || !ctx.type) return false;
+  *out = CallPrototype{};
+  out->has_args = true;
+  out->has_return = true;
+  out->fixed_param_count = -1;
+  out->ret = *ctx.type;
+  return true;
+}
+
+static const char* resolve_tail_target(void*, uint64_t, uint32_t* len) {
+  *len = 6u;
+  return "target";
+}
+
+static void test_tail_call_return_contract() {
+  const uint32_t plain[] = {0x14000040u};  // b target
+  const uint32_t framed[] = {0xA9BF7BFDu, 0x910003FDu, 0xA8C17BFDu, 0x14000040u};
+  // cbz x1, tail; mov x0, #1; ret; tail: b target
+  const uint32_t mixed[] = {0xB4000061u, enc_movz_x(0u, 1u), enc_ret(), 0x14000040u};
+  const TypeDesc i64 = []() {
+    TypeDesc t{};
+    t.type_name = "int64_t";
+    t.bits = 64u;
+    t.bytes = 8u;
+    t.is_signed = TriBool::TRUE_VAL;
+    return t;
+  }();
+  const TypeDesc f64 = []() {
+    TypeDesc t{};
+    t.type_name = "double";
+    t.bits = 64u;
+    t.bytes = 8u;
+    return t;
+  }();
+  const TypeDesc no_value = []() {
+    TypeDesc t{};
+    t.type_name = "void";
+    t.is_void = true;
+    return t;
+  }();
+  struct Case {
+    const uint32_t* words;
+    uint32_t count;
+    const TypeDesc* callee_type;
+    const char* signature;
+    const char* sequence;
+    bool unknown;
+    bool inferred = false;
+    const char* caller_ret = nullptr;
+  };
+  const Case cases[] = {
+      {plain, 1u, &i64, "int64_t wrapper(", "return target();", false},
+      {framed, 4u, &i64, "int64_t wrapper(", "return target();", false},
+      {plain, 1u, &f64, "double wrapper(", "return target();", false},
+      {plain, 1u, &no_value, "void wrapper(", "target();", false},
+      {plain, 1u, nullptr, "void wrapper(", "target(", true},
+      {plain, 1u, &i64, "void wrapper(", "target(", true, true},
+      {plain, 1u, &i64, "void wrapper(", "return;", false, false, "void"},
+      {plain, 1u, &i64, "void wrapper(", "return;", false, false, "void "},
+      {plain, 1u, &i64, "int64_t wrapper(", "return target();", false, false, "int64_t"},
+      {plain, 1u, &f64, "int64_t wrapper(", "target(", true, false, "int64_t"},
+      {plain, 1u, &no_value, "int64_t wrapper(", "target(", true, false, "int64_t"},
+      {mixed, 4u, &i64, "int64_t wrapper(", "return target();", false},
+      {mixed, 4u, &f64, "int64_t wrapper(", "target(", true},
+  };
+  for (const Case& test : cases) {
+    hex::Arena out_arena;
+    hex::Arena scratch_arena;
+    out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    TailProtoCtx ctx{kBase + (test.count - 1u) * 4u + 0x100u, test.callee_type};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    IrV2Inputs in{};
+    in.words = test.words;
+    in.word_count = test.count;
+    in.base_addr = kBase;
+    in.name = "wrapper";
+    in.name_len = 7u;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    if (test.inferred || test.caller_ret) {
+      static hex::decompiler::UserDecompileContext user_ctx{};
+      user_ctx.reset();
+      if (test.inferred) {
+        CHECK(user_ctx.add_call_proto(ctx.target, 0u, 0u, 2u, nullptr, 0u) == HEX_OK);
+      }
+      if (test.caller_ret) {
+        CHECK(user_ctx.set_func("wrapper", 7u, test.caller_ret, std::strlen(test.caller_ret)) == HEX_OK);
+      }
+      in.user_ctx = &user_ctx;
+    }
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, test.signature));
+    CHECK(str_contains(res.text, res.text_len, test.sequence));
+    CHECK(((res.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL) != 0u) == test.unknown);
+    if ((test.callee_type == &no_value && !test.caller_ret) ||
+        (test.caller_ret && std::strncmp(test.caller_ret, "void", 4u) == 0)) {
+      CHECK(str_contains(res.text, res.text_len, "return;"));
+      CHECK(!str_contains(res.text, res.text_len, "return target();"));
+    }
+  }
+}
+
 static void test_budget_and_empty_inputs() {
   hex::Arena out_arena;
   hex::Arena scratch_arena;
@@ -458,6 +569,7 @@ static void test_recursive_call_uses_enclosing_arity() {
 int main() {
   test_recursive_call_uses_enclosing_arity();
   test_return_42();
+  test_tail_call_return_contract();
   test_no_proto_clobber_g14();
   test_double_proto_call_arg();
   test_budget_and_empty_inputs();

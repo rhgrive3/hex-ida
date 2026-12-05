@@ -502,8 +502,11 @@ static void test_null_types_and_call_abi_match_unknown_tables() {
     const IrCBackendResult r1 = run_ir_c_backend(a1, in1, cfg);
     const IrCBackendResult r2 = run_ir_c_backend(a2, in2, cfg);
     CHECK(r1.ok && r2.ok);
-    CHECK(r1.partial_call_count == 0u);
-    CHECK(r1.guessed_call_count == 0u);
+    CHECK(r1.partial_call_count == 0u && r2.partial_call_count == 0u);
+    // A known selector and real operand values are useful diagnostic text,
+    // but neither unknown-table initialization proves the method ABI.
+    CHECK(r1.guessed_call_count == 1u && r2.guessed_call_count == 1u);
+    CHECK(std::strstr(r1.printed.text, "[self_obj updateWith:arr]") != nullptr);
     CHECK(r1.typed_value_count == 0u);
     CHECK(r2.typed_value_count == 0u);
     CHECK(r1.printed.text_len == r2.printed.text_len);

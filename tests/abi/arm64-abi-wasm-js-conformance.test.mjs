@@ -455,6 +455,111 @@ test('WASM === JS 166/166 conformance (fail-closed, requires WASM ABI classifier
   assert.equal(matched, EXPECTED_TOTAL_VECTORS);
 });
 
+test('source-built ARM64 ABI bridge preserves mixed register banks and structured aggregate returns', () => {
+  const { exports: wasmExports } = compileStandaloneAbiWasmExports();
+  const classifierExport = findWasmClassifierExport(wasmExports);
+  assert.ok(classifierExport);
+  const f64 = { type:'double', bits:64, bytes:8 };
+  const u64 = { type:'uint64_t', bits:64, bytes:8, alignment:8 };
+  const pairLayout = (member) => ({
+    bits:128, bytes:16, alignment:8,
+    members:[{ ...member, byteOffset:0 }, { ...member, byteOffset:8 }],
+  });
+  for (const suite of SUITES) {
+    const mixed = {
+      id:'mixed-banks-pointer-word-pair', operation:'classifyArguments',
+      input:{ callPrototype:{ args:[
+        { type:'double *', bits:64, bytes:8 }, f64,
+        { type:'struct IPair', aggregate:true, layout:pairLayout(u64) }, f64,
+      ] } },
+    };
+    const args = executeWasmClassifier(wasmExports, classifierExport, suite.target, mixed);
+    assert.deepEqual(args, executeJsClassifier(suite.plugin, mixed));
+    assert.deepEqual(args.srcs.map(({ reg }) => reg), ['x0', 'v0', 'x1', 'x2', 'v1']);
+    for (const [member, abi, regs] of [
+      [u64, {}, ['x0', 'x1']],
+      [f64, { hfa:true }, ['v0', 'v1']],
+    ]) {
+      const type = { returnType:'struct Pair', returnBits:128 };
+      for (const proto of [
+        { ...type, returnAggregate:{ ...abi, ...pairLayout(member) } },
+        { ...type, returnAggregate:{ ...abi, layout:pairLayout(member) } },
+      ]) {
+        for (const [operation, input] of [
+          ['classifyCallReturn', { callPrototype:proto }],
+          ['classifyFunctionReturn', { functionPrototype:proto }],
+        ]) {
+          const vec = { id:'structured-aggregate-return', operation, input };
+          const expected = executeJsClassifier(suite.plugin, vec);
+          assert.deepEqual(expected.regs, regs);
+          assert.equal(expected.partial, undefined);
+          assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected,
+            `${suite.target} ${operation} ${regs.join(',')}`);
+        }
+      }
+    }
+    const result = { returnType:'double', returnBits:64 };
+    for (const [input, opts, reg] of [
+      [{ ...result, returnsValue:false }, {}, null],
+      [{ ...result, returnsValue:false }, { returnsValue:true }, null],
+      [{ ...result, returnsValue:true }, { returnsValue:false }, 'v0'],
+      [{ functionPrototype:{ ...result, returnsValue:false }, returnsValue:true }, {}, null],
+      [{ functionPrototype:{ ...result, returnsValue:true } }, { returnsValue:false }, null],
+      [{ functionPrototype:result }, {}, 'v0'],
+    ]) {
+      const vec = { id:'explicit-no-return', operation:'classifyFunctionReturn', input, opts };
+      const expected = executeJsClassifier(suite.plugin, vec);
+      assert.deepEqual(expected, reg ? { reg, bits:64 } : null);
+      assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected);
+    }
+    for (const [operation, input] of [
+      ['classifyCallReturn', { callPrototype:{ returnType:'const long double' } }],
+      ['classifyFunctionReturn', { returnType:'const long double' }],
+    ]) {
+      const vec = { id:'implicit-long-double-width', operation, input };
+      const expected = { reg:'v0', bits:suite.target === 'arm64-darwin' ? 64 : 128 };
+      assert.deepEqual(executeJsClassifier(suite.plugin, vec), expected);
+      assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected);
+    }
+    const incompatible = {
+      id:'incompatible-long-double-no-return', operation:'classifyFunctionReturn',
+      input:{ returnType:'long double', returnBits:128, returnsValue:true },
+    };
+    const expectedIncompatible = executeJsClassifier(suite.plugin, incompatible);
+    if (suite.target === 'arm64-darwin') assert.equal(expectedIncompatible.unsupported, true);
+    else assert.deepEqual(expectedIncompatible, { reg:'v0', bits:128 });
+    assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, incompatible),
+      expectedIncompatible);
+    // An explicit HFA hint cannot override member base types. Equal widths
+    // alone don't turn a pair of double and uint64_t into an FP result.
+    for (const hfaDescriptor of [{ returnAggregate:{ hfa:true } }, { returnClass:'hfa' }]) {
+      const heterogeneous = {
+        id:'structured-aggregate-heterogeneous-hfa', operation:'classifyCallReturn',
+        input:{ callPrototype:{
+          returnType:'struct Mixed', returnBits:128, ...hfaDescriptor,
+          returnAggregate:{
+            ...hfaDescriptor.returnAggregate, bits:128, bytes:16,
+            members:[{ ...f64, byteOffset:0 }, { ...u64, byteOffset:8 }],
+          },
+        } },
+      };
+      const wasmMixed = executeWasmClassifier(wasmExports, classifierExport, suite.target, heterogeneous);
+      assert.equal(wasmMixed.partial, true);
+      assert.deepEqual(wasmMixed.regs, []);
+    }
+    const conflict = {
+      id:'structured-aggregate-conflicting-width', operation:'classifyCallReturn',
+      input:{ callPrototype:{ returnType:'struct Pair', returnBits:64, returnAggregate:pairLayout(u64) } },
+    };
+    const expectedConflict = executeJsClassifier(suite.plugin, conflict);
+    assert.equal(expectedConflict.partial, true);
+    const wasmConflict = executeWasmClassifier(wasmExports, classifierExport, suite.target, conflict);
+    assert.equal(wasmConflict.partial, true);
+    assert.equal(wasmConflict.reason, expectedConflict.reason);
+    assert.deepEqual(wasmConflict.regs, []);
+  }
+});
+
 test('wasm-abi-scanner v2 bridge decodes header, v2 fields, args, and all completeness states', () => {
   const sample = packArm64([
     0x1E612800, // fadd d0, d0, d1

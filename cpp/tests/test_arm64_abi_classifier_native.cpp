@@ -562,6 +562,19 @@ void test_qualified_long_double_spelling() {
     hex::abi::ClassifiedReturn cr{};
     hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::AAPCS64, proto, cr);
     assert(cr.regs[0].bank == hex::abi::RegBank::FP && cr.regs[0].index == 0u);
+    assert(cr.bits == 128u);
+    proto.ret.bits = 0u;
+    proto.ret.bytes = 0u;
+    for (const auto variant : {hex::abi::Arm64AbiVariant::AAPCS64,
+                               hex::abi::Arm64AbiVariant::DARWIN_ARM64}) {
+      const uint32_t expected_bits = variant == hex::abi::Arm64AbiVariant::AAPCS64 ? 128u : 64u;
+      hex::abi::classify_call_return(variant, proto, cr);
+      assert(cr.reg_count == 1u && cr.regs[0].bank == hex::abi::RegBank::FP && cr.regs[0].index == 0u);
+      assert(cr.bits == expected_bits);
+      hex::abi::classify_function_return(variant, proto, cr);
+      assert(cr.reg_count == 1u && cr.regs[0].bank == hex::abi::RegBank::FP && cr.regs[0].index == 0u);
+      assert(cr.bits == expected_bits);
+    }
   }
 }
 

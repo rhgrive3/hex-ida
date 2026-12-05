@@ -448,6 +448,7 @@ static void collect_block_slot_defs(
         break;
       case DEC_ADD_REG:
       case DEC_SUB_REG:
+      case DEC_ADD_CARRY:
       case DEC_MADD:
       case DEC_MSUB:
       case DEC_SMADDL:
@@ -1590,6 +1591,35 @@ HexStatus build_arm64_ssa(
                 if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
                 if (d.rd == 0u) any_x0_written = true;
               }
+              break;
+            }
+
+            case DEC_ADD_CARRY: {
+              if (d.rd >= kNumGpRegs) break;  // XZR/WZR discards the result.
+              const bool subtract = d.subop != 0u;
+              const uint32_t flags = cur_val[kSlotFlags];
+              const uint32_t lhs = read_gp(b, d.rn, d.width, d.pc, false);
+              const uint32_t rhs = read_gp(b, d.rm, d.width, d.pc, false);
+              const uint32_t one = make_const(b, d.width, 1u, d.pc);
+              const uint32_t zero = make_const(b, d.width, 0u, d.pc);
+              if (flags == kNoVal || lhs == kNoVal || rhs == kNoVal ||
+                  one == kNoVal || zero == kNoVal) return HEX_ERR_OOM;
+              // ADC adds C; SBC subtracts (1 - C). Keep NZCV as an SSA
+              // dependency so a PHI or unknown flags cannot be treated as zero.
+              IrInst bit = make_base_inst(OP_SELECT, d.width, b, d.pc);
+              bit.reg_class = REG_CLASS_GP;
+              bit.subop = subtract ? 3u : 2u;  // CC (borrow) or CS (carry)
+              bit.src0 = flags;
+              bit.src1 = one;
+              bit.src2 = zero;
+              const uint32_t adjustment = add_inst(*out, bit);
+              if (adjustment == kNoVal) return HEX_ERR_OOM;
+              const IrOp op = subtract ? OP_SUB : OP_ADD;
+              const uint32_t pair = emit_bin(b, op, d.width, lhs, rhs, d.pc);
+              if (pair == kNoVal) return HEX_ERR_OOM;
+              const uint32_t result = emit_bin(b, op, d.width, pair, adjustment, d.pc);
+              if (result == kNoVal || !set_slot(reg_slot_gp(d.rd), result)) return HEX_ERR_OOM;
+              if (d.rd == 0u) any_x0_written = true;
               break;
             }
 

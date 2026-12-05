@@ -15,6 +15,13 @@ static inline uint32_t cstr_len_bounded(const char* s, uint32_t cap) {
   return n;
 }
 
+static bool function_returns_void(const IrCBackendInput& input, const IrCBackendConfig& config) {
+  if (input.user_ctx && input.user_ctx->has_ret_type()) {
+    return user_declares_void_return(input.user_ctx);
+  }
+  return config.ret_type.kind == CTYPE_VOID && config.ret_type.ptr_depth == 0u;
+}
+
 static inline uint32_t format_hex_u64(uint64_t v, char* dst, uint32_t cap) {
   static constexpr char kHex[] = "0123456789abcdef";
   if (!dst || cap == 0u) return 0u;
@@ -345,6 +352,41 @@ static bool is_exclusive_access(const IrInst& ins) {
 static uint32_t format_llsc_old_name(const IrNameTable* names, uint32_t id, char* dst, uint32_t cap) {
   const uint32_t n = format_prefixed_hex("llsc_old_", id, dst, cap);
   return name_table_has_name(names, dst, n) ? format_unique_temp_name(names, id, dst, cap) : n;
+}
+
+// Keep the bounded formatting scratch off the recursive lowering path.
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static CExpr* format_objc_message_expr(CAstBuilder& builder, const LoweredCallInfo& lc,
+                                       CExpr* const* operands, uint32_t operand_count,
+                                       CType ret_ty, const IrInst& ins) {
+  // Use the same checked C expressions as ordinary calls; a bare SSA
+  // name would be undeclared for an inlined load, constant or arithmetic
+  // result. Parenthesize compound operands in Objective-C syntax.
+  alignas(8) uint8_t text_mem[8192];
+  hex::Arena text_arena;
+  text_arena.init_fixed(text_mem, sizeof(text_mem));
+  CPrinterOptions text_opt{};
+  text_opt.max_text_bytes = 256u;
+  text_opt.max_linemap_entries = 0u;
+  char operand_buf[1u + kMaxObjcMsgArgs][260];
+  hex::StringView operand_text[1u + kMaxObjcMsgArgs];
+  for (uint32_t a = 0u; a < operand_count; ++a) {
+    text_arena.reset();
+    const CPrintResult pr = print_c_expr(text_arena, operands[a], text_opt);
+    if (!pr.ok || pr.truncated || pr.text_len == 0u) return nullptr;
+    const bool parens = operands[a]->kind != CEXPR_VAR && operands[a]->kind != CEXPR_CONST_INT;
+    if (parens) operand_buf[a][0] = '(';
+    hex::mem_copy(operand_buf[a] + (parens ? 1u : 0u), pr.text, pr.text_len);
+    if (parens) operand_buf[a][pr.text_len + 1u] = ')';
+    operand_text[a] = hex::StringView(operand_buf[a], pr.text_len + (parens ? 2u : 0u));
+  }
+  char fmt_buf[sizeof(operand_buf) + kObjcSelectorCap + 16u];
+  const uint32_t len = format_lowered_objc_call(lc, nullptr, false, fmt_buf, sizeof(fmt_buf),
+                                                 operand_text);
+  if (len == 0u || len >= sizeof(fmt_buf) - 1u) return nullptr;
+  return builder.make_var(hex::StringView(fmt_buf, len), ret_ty, ins.pc, ins.block);
 }
 
 struct LoweringCtx {
@@ -969,28 +1011,101 @@ struct LoweringCtx {
         (lc->kind == CALL_KIND_OBJC_MSG_SEND ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB)) {
-      if (!objc_c_syntax) {
-        char fmt_buf[256];
-        const uint32_t len = format_lowered_objc_call(*lc, name_table, false, fmt_buf, sizeof(fmt_buf));
-        if (len > 0u) {
-          return builder->make_var(hex::StringView(fmt_buf, len), ret_ty, ins.pc, ins.block);
-        }
-      } else {
-        const char* callee = (lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER)
-                                 ? (lc->is_super2 ? "objc_msgSendSuper2" : "objc_msgSendSuper")
-                                 : "objc_msgSend";
-        CExpr* arg_buf[2u + kMaxObjcMsgArgs];
-        uint32_t argc = 0u;
-        arg_buf[argc++] = (lc->receiver_val != kNoVal)
-                              ? build_val_expr(lc->receiver_val, depth + 1u)
-                              : builder->make_var(hex::StringView("self", 4u), CType::ptr_to(CType::void_t()), ins.pc, ins.block);
-        arg_buf[argc++] = builder->make_const_str(hex::StringView(lc->selector, lc->selector_len), ins.pc, ins.block);
-        for (uint32_t a = 0u; a < lc->msg_arg_count && a < kMaxObjcMsgArgs; ++a) {
-          arg_buf[argc++] = build_val_expr(lc->msg_args[a], depth + 1u);
-        }
-        return builder->make_call(hex::StringView(callee, cstr_len_bounded(callee, 32u)),
-                                  arg_buf, argc, ret_ty, ins.pc, ins.block);
+      auto unknown_objc_call = [&]() {
+        if (unknown_arg_count) ++*unknown_arg_count;
+        return builder->make_var(hex::StringView("?", 1u), ret_ty, ins.pc, ins.block);
+      };
+      // The selector proves a name and arity, not missing operand values,
+      // hidden result storage, or the layout of an unmodeled ABI.
+      if (lc->is_stret || lc->msg_arg_count != lc->expected_arg_count ||
+          lc->expected_arg_count > kMaxObjcMsgArgs) {
+        return unknown_objc_call();
       }
+      const SsaCallSite* objc_site = find_call_site(call_abi, idx);
+      const bool has_objc_proto = objc_site && objc_site->has_proto;
+      if (objc_site) {
+        if (objc_site->unprototyped_stack_args_unknown || objc_site->variadic_order_unknown ||
+            objc_site->variadic_extent_unknown || objc_site->variadic_arg_count != 0u ||
+            (has_objc_proto &&
+             (objc_site->partial || objc_site->abi.uses_x8_sret ||
+              objc_site->abi.stack_arg_bytes != 0u || objc_site->abi.fp_arg_mask != 0u ||
+              objc_site->abi.ret.is_aggregate))) {
+          return unknown_objc_call();
+        }
+      }
+      if (!has_objc_proto &&
+          ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u ||
+           ins.call_arg_cnt > 2u + lc->expected_arg_count)) {
+        // Extra or wide speculative register pieces are not a proven
+        // non-variadic Objective-C signature.
+        return unknown_objc_call();
+      }
+      if (has_objc_proto) {
+        using Kind = hex::decomp::ir::CallArgBindingKind;
+        using Ret = hex::decomp::ir::CallReturnKind;
+        const auto ret_kind = objc_site->abi.ret.kind;
+        if (objc_site->arg_count != 2u + lc->expected_arg_count ||
+            (ret_kind != Ret::VOID && ret_kind != Ret::GPR1 && ret_kind != Ret::FP_SCALAR)) {
+          return unknown_objc_call();
+        }
+        for (uint32_t a = 0u; a < objc_site->arg_count; ++a) {
+          const auto& b = objc_site->abi.args[a];
+          if (b.kind != Kind::REG || b.reg_count != 1u || b.regs[0].bank != hex::abi::RegBank::GP ||
+              b.regs[0].index != a || b.is_hfa || b.is_hva || b.is_aggregate ||
+              b.is_variadic_anonymous) {
+            return unknown_objc_call();
+          }
+        }
+      }
+      uint32_t vals[1u + kMaxObjcMsgArgs] = {lc->receiver_val};
+      for (uint32_t a = 0u; a < lc->msg_arg_count; ++a) vals[1u + a] = lc->msg_args[a];
+      CExpr* operands[1u + kMaxObjcMsgArgs] = {};
+      const uint32_t operand_count = 1u + lc->msg_arg_count;
+      for (uint32_t a = 0u; a < operand_count; ++a) {
+        const uint32_t val = follow_copies(insts, inst_count, vals[a]);
+        if (val >= inst_count || insts[val].dead || insts[val].op == OP_CALL_CLOBBER) {
+          return unknown_objc_call();
+        }
+        const uint32_t r = a == 0u ? 0u : a + 1u;  // Skip the selector register.
+        if (has_objc_proto && follow_copies(insts, inst_count, objc_site->arg_value_ids[r]) != val) {
+          return unknown_objc_call();
+        }
+        if (!has_objc_proto && call_args && ins.call_arg_cnt != 0u) {
+          if (r >= ins.call_arg_cnt || ins.call_arg_off > call_arg_count ||
+              ins.call_arg_cnt > call_arg_count - ins.call_arg_off ||
+              follow_copies(insts, inst_count, call_args[ins.call_arg_off + r]) != val) {
+            return unknown_objc_call();
+          }
+        }
+        operands[a] = build_val_expr(val, depth + 1u);
+        if (!operands[a]) return unknown_objc_call();
+      }
+      // Untyped selectors reveal arity, never the register bank or the
+      // complete source signature. Keep diagnostic GP operands, but never
+      // publish them as a complete declaration. Display-only super and
+      // string-selector projections likewise don't prove an executable call.
+      // Caller-inferred ABI metadata can retain candidate inputs but cannot
+      // establish a selector's signature (same rule as sibling-return ABI).
+      constexpr uint8_t kCallerInferred = 2u;
+      const auto* context_proto = has_objc_proto && user_ctx
+          ? user_ctx->lookup_call_proto(objc_site->target) : nullptr;
+      const bool inferred_objc_proto = context_proto && (context_proto->proto_flags & kCallerInferred) != 0u;
+      if ((!has_objc_proto || inferred_objc_proto || lc->is_super || objc_c_syntax) && guessed_call_count) {
+        ++*guessed_call_count;
+      }
+      if (!objc_c_syntax) {
+        CExpr* rendered = format_objc_message_expr(*builder, *lc, operands, operand_count, ret_ty, ins);
+        return rendered ? rendered : unknown_objc_call();
+      }
+      const char* callee = (lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER)
+                               ? (lc->is_super2 ? "objc_msgSendSuper2" : "objc_msgSendSuper")
+                               : "objc_msgSend";
+      CExpr* arg_buf[2u + kMaxObjcMsgArgs];
+      arg_buf[0] = operands[0];
+      arg_buf[1] = builder->make_const_str(hex::StringView(lc->selector, lc->selector_len), ins.pc, ins.block);
+      for (uint32_t a = 0u; a < lc->msg_arg_count; ++a) arg_buf[2u + a] = operands[1u + a];
+      return builder->make_call(hex::StringView(callee, cstr_len_bounded(callee, 32u)),
+                                arg_buf, operand_count + 1u, ret_ty, ins.pc, ins.block);
     }
 
     // Collect arguments for normal / indirect calls.
@@ -2090,6 +2205,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
 
   IrNamingConfig naming_cfg = config.naming;
   ObjcSwiftConfig objc_cfg = config.objc_swift;
+  objc_cfg.call_snaps = input.call_snaps;
+  objc_cfg.call_snap_count = input.call_snap_count;
   if (!objc_cfg.func_name && naming_cfg.default_func_name) {
     objc_cfg.func_name = naming_cfg.default_func_name;
     objc_cfg.func_name_len = naming_cfg.default_func_name_len;
@@ -3314,13 +3431,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       const bool is_fp = ((ins.mem_flags & IR_MEM_FP_SIMD) != 0u) || (ins.reg_class == REG_CLASS_VEC);
       CExpr* lhs = lctx.build_mem_lvalue(i, ins.src0, bytes, is_s, is_fp, ins.pc, b, 0u);
       CExpr* rhs = lctx.build_val_expr(ins.src1, 0u);
+      // A GP store writes the low bytes of the register, even when its value
+      // was inferred as a pointer from a different use. A raw integer memory
+      // lvalue needs the address bits, not an implicit pointer assignment.
+      if (!is_fp && lhs && lhs->type.ptr_depth == 0u &&
+          (lhs->type.kind == CTYPE_UINT || lhs->type.kind == CTYPE_INT) &&
+          rhs && (rhs->type.ptr_depth > 0u || rhs->type.kind == CTYPE_PTR)) {
+        rhs = lctx.integer_register_bits(rhs, ins.pc, b);
+      }
       stmt = builder.make_assign(lhs, rhs, CASSIGN_EQ, ins.pc, b);
     } else if (ins.op == OP_TAILCALL) {
       if (ins.subop == 1u && indirect_branch_targets_own_code(input, inst_count, ins.src0))
         ++res.unhandled_op_count;
       CExpr* call_e = lctx.build_call_expr(i, 0u);
-      const bool void_fn = !(input.user_ctx && input.user_ctx->has_ret_type()) &&
-                           config.ret_type.kind == CTYPE_VOID && config.ret_type.ptr_depth == 0u;
+      const bool void_fn = function_returns_void(input, config);
       if (void_fn) {
         // `return f(x);` is not valid in a void function: call, then return.
         CStmt* pair[2] = {builder.make_expr_stmt(call_e, ins.pc, b), builder.make_return(nullptr, ins.pc, b)};
@@ -3379,8 +3503,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // them here would clobber values before conditional branches and duplicate
   // assignments (including cyclic copies).
 
-  const bool ret_is_void = !(input.user_ctx && input.user_ctx->has_ret_type()) &&
-                           config.ret_type.kind == CTYPE_VOID && config.ret_type.ptr_depth == 0u;
+  const bool ret_is_void = function_returns_void(input, config);
   for (uint32_t b = 0u; b < input.block_count; ++b) {
     const BlockTerm& term = input.block_terms[b];
     if (sblocks[b].addr == 0ULL) sblocks[b].addr = term.pc;
@@ -4160,7 +4283,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.arm64_vec128_typedef = need_vec128;
   }
   func_ast.name = builder.clone_str(hex::StringView(name_table.func_name, name_table.func_name_len));
-  if (input.user_ctx && input.user_ctx->has_ret_type()) {
+  if (ret_is_void) {
+    func_ast.ret_type = CType::void_t();
+  } else if (input.user_ctx && input.user_ctx->has_ret_type()) {
     func_ast.ret_type = CType::custom(
         builder.clone_str(hex::StringView(input.user_ctx->ret_type, input.user_ctx->ret_type_len)));
   } else {
