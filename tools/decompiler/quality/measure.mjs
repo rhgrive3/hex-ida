@@ -43,7 +43,7 @@ export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
 // Increment when metric extraction or comparison semantics change.
-export const CORPUS_MEASUREMENT_VERSION = 2;
+export const CORPUS_MEASUREMENT_VERSION = 3;
 
 const C_TYPE_KEYWORDS = new Set([
   'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
@@ -201,6 +201,18 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
       if (tokens[headerStart]?.text === 'typedef' &&
           tokens[i - 1]?.kind === 'ident') {
         typeKeywords.add(tokens[i - 1].text);
+      } else {
+        // File-scope object declaration, e.g. `extern unsigned char unk_1000[];`.
+        let j = headerStart;
+        while (j < i && tokens[j].kind === 'ident' &&
+               (tokens[j].text === 'extern' || tokens[j].text === 'static' || C_QUALIFIERS.has(tokens[j].text))) j++;
+        const { endIdx, sawType } = consumeTypeSpecifiers(tokens, j, typeKeywords);
+        const name = tokens[endIdx];
+        const after = tokens[endIdx + 1];
+        if (sawType && endIdx < i && name?.kind === 'ident' && !C_KEYWORDS.has(name.text) &&
+            after?.kind === 'punct' && ['[', ';', '=', ','].includes(after.text)) {
+          declared.add(name.text);
+        }
       }
       headerStart = i + 1;
     }

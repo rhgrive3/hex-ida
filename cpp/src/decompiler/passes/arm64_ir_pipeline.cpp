@@ -381,6 +381,7 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.til = session_til;
   v2_in.budget = session_budget;
   v2_in.emit_stdint_header = true;
+  v2_in.emit_unk_extern_decls = true;
 
   const size_t emit_mark = emit_arena.used();
   hex::decompiler::ir::IrV2Result v2_res{};
