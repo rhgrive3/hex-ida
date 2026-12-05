@@ -93,11 +93,30 @@ jobs:
             --jq '.[0].databaseId // empty' 2>/dev/null || true)"
           if [ -n "$PREV_RUN_ID" ]; then
             echo "Found previous main run: $PREV_RUN_ID"
+            # upload-artifact preserves paths relative to the common ancestor
+            # when the quality report and corpus checksum are uploaded together.
+            # Keep the download isolated so an existing checkout file cannot
+            # satisfy the baseline gate.
+            DOWNLOAD_DIR="$(mktemp -d)"
+            trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
             if gh run download "$PREV_RUN_ID" \
               --repo "${{ github.repository }}" \
               --name decompiler-quality-report \
-              --dir reports/wo1-quality/baseline; then
-              if [ -f reports/wo1-quality/baseline/decompiler-quality-report.json ]; then
+              --dir "$DOWNLOAD_DIR"; then
+              FLAT="$DOWNLOAD_DIR/decompiler-quality-report.json"
+              NESTED="$DOWNLOAD_DIR/reports/wo1-quality/decompiler-quality-report.json"
+              if [ -f "$FLAT" ] && [ -f "$NESTED" ]; then
+                echo "::error::G-RECOMPILE ambiguous baseline artifact layout."
+                exit 1
+              elif [ -f "$NESTED" ]; then
+                BASELINE="$NESTED"
+              elif [ -f "$FLAT" ]; then
+                BASELINE="$FLAT"
+              else
+                BASELINE=""
+              fi
+              if [ -n "$BASELINE" ]; then
+                cp -- "$BASELINE" reports/wo1-quality/baseline/decompiler-quality-report.json
                 echo "has_baseline=true" >> "$GITHUB_OUTPUT"
                 echo "baseline_run_id=$PREV_RUN_ID" >> "$GITHUB_OUTPUT"
                 exit 0
