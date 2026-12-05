@@ -7,6 +7,7 @@
 #include "decompiler/ir/arm64_decode.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/known_call_sigs_table.hpp"
 #include "decompiler/user_context_apply.hpp"
 #include "engine_runtime.hpp"
 #include "hex_core/hex_core.hpp"
@@ -83,6 +84,208 @@ static bool normalize_func_name(const char* raw, uint32_t raw_len, uint64_t base
   return true;
 }
 
+static hex::abi::TypeDesc make_param_type_desc(uint8_t pk) {
+  hex::abi::TypeDesc t{};
+  switch (pk) {
+    case hex_known_sigs::PK_INT:
+      t.type_name = "int";
+      t.bits = 32u;
+      t.bytes = 4u;
+      t.is_signed = hex::abi::TriBool::TRUE_VAL;
+      break;
+    case hex_known_sigs::PK_LONG:
+      t.type_name = "int64_t";
+      t.bits = 64u;
+      t.bytes = 8u;
+      t.is_signed = hex::abi::TriBool::TRUE_VAL;
+      break;
+    case hex_known_sigs::PK_SIZE:
+      t.type_name = "size_t";
+      t.bits = 64u;
+      t.bytes = 8u;
+      t.is_signed = hex::abi::TriBool::FALSE_VAL;
+      break;
+    case hex_known_sigs::PK_PTR:
+      t.type_name = "void *";
+      t.bits = 64u;
+      t.bytes = 8u;
+      t.is_pointer = hex::abi::TriBool::TRUE_VAL;
+      break;
+    case hex_known_sigs::PK_DOUBLE:
+      t.type_name = "double";
+      t.bits = 64u;
+      t.bytes = 8u;
+      break;
+    case hex_known_sigs::PK_FLOAT:
+      t.type_name = "float";
+      t.bits = 32u;
+      t.bytes = 4u;
+      break;
+    case hex_known_sigs::PK_UINT:
+      t.type_name = "uint32_t";
+      t.bits = 32u;
+      t.bytes = 4u;
+      t.is_signed = hex::abi::TriBool::FALSE_VAL;
+      break;
+    case hex_known_sigs::PK_CHAR:
+      t.type_name = "int8_t";
+      t.bits = 8u;
+      t.bytes = 1u;
+      t.is_signed = hex::abi::TriBool::TRUE_VAL;
+      break;
+    case hex_known_sigs::PK_UINT64:
+    default:
+      t.type_name = "uint64_t";
+      t.bits = 64u;
+      t.bytes = 8u;
+      t.is_signed = hex::abi::TriBool::FALSE_VAL;
+      break;
+  }
+  return t;
+}
+
+static hex::abi::TypeDesc make_ret_type_desc(uint8_t rk) {
+  hex::abi::TypeDesc t{};
+  switch (rk) {
+    case hex_known_sigs::RET_VOID:
+      t.type_name = "void";
+      t.is_void = true;
+      break;
+    case hex_known_sigs::RET_INT:
+      t.type_name = "int";
+      t.bits = 32u;
+      t.bytes = 4u;
+      t.is_signed = hex::abi::TriBool::TRUE_VAL;
+      break;
+    case hex_known_sigs::RET_LONG:
+      t.type_name = "int64_t";
+      t.bits = 64u;
+      t.bytes = 8u;
+      t.is_signed = hex::abi::TriBool::TRUE_VAL;
+      break;
+    case hex_known_sigs::RET_SIZE:
+      t.type_name = "size_t";
+      t.bits = 64u;
+      t.bytes = 8u;
+      t.is_signed = hex::abi::TriBool::FALSE_VAL;
+      break;
+    case hex_known_sigs::RET_PTR:
+      t.type_name = "void *";
+      t.bits = 64u;
+      t.bytes = 8u;
+      t.is_pointer = hex::abi::TriBool::TRUE_VAL;
+      break;
+    case hex_known_sigs::RET_DOUBLE:
+      t.type_name = "double";
+      t.bits = 64u;
+      t.bytes = 8u;
+      break;
+    case hex_known_sigs::RET_FLOAT:
+      t.type_name = "float";
+      t.bits = 32u;
+      t.bytes = 4u;
+      break;
+    case hex_known_sigs::RET_UINT:
+      t.type_name = "uint32_t";
+      t.bits = 32u;
+      t.bytes = 4u;
+      t.is_signed = hex::abi::TriBool::FALSE_VAL;
+      break;
+    case hex_known_sigs::RET_UINT64:
+    default:
+      t.type_name = "uint64_t";
+      t.bits = 64u;
+      t.bytes = 8u;
+      t.is_signed = hex::abi::TriBool::FALSE_VAL;
+      break;
+  }
+  return t;
+}
+
+static const hex_known_sigs::KnownSig* lookup_known_sig_by_name(const char* raw) {
+  if (!raw || raw[0] == '\0') return nullptr;
+  uint32_t start = 0u;
+  while (raw[start] == '_') ++start;
+  uint32_t end = start;
+  while (raw[end] != '\0' && raw[end] != '@') ++end;
+  const uint32_t len = end - start;
+  if (len == 0u) return nullptr;
+  const char* s = raw + start;
+  constexpr uint32_t kCount = static_cast<uint32_t>(
+      sizeof(hex_known_sigs::kSigs) / sizeof(hex_known_sigs::kSigs[0]));
+  uint32_t lo = 0u;
+  uint32_t hi = kCount;
+  while (lo < hi) {
+    const uint32_t mid = lo + ((hi - lo) >> 1u);
+    const hex_known_sigs::KnownSig& e = hex_known_sigs::kSigs[mid];
+    const uint32_t min_len = (len < e.name_len) ? len : static_cast<uint32_t>(e.name_len);
+    int cmp = 0;
+    for (uint32_t i = 0u; i < min_len; ++i) {
+      const uint8_t ca = static_cast<uint8_t>(s[i]);
+      const uint8_t cb = static_cast<uint8_t>(e.name[i]);
+      if (ca != cb) {
+        cmp = (ca < cb) ? -1 : 1;
+        break;
+      }
+    }
+    if (cmp == 0 && len != e.name_len) {
+      cmp = (len < e.name_len) ? -1 : 1;
+    }
+    if (cmp == 0) return &e;
+    if (cmp < 0) hi = mid;
+    else lo = mid + 1u;
+  }
+  return nullptr;
+}
+
+struct UserCtxProtoLookupState {
+  const hex::decompiler::UserDecompileContext* uctx = nullptr;
+  hex::abi::TypeDesc arg_buf[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
+};
+
+static bool resolve_user_ctx_call_proto(
+    void* user, uint64_t target, uint32_t /*call_inst_id*/, hex::abi::CallPrototype* out) {
+  UserCtxProtoLookupState* st = static_cast<UserCtxProtoLookupState*>(user);
+  if (!st || !st->uctx || !out || target == 0ULL) return false;
+
+  if (const hex::decompiler::CallProtoEntry* pe = st->uctx->lookup_call_proto(target)) {
+    const uint32_t clamped_arg_count =
+        (pe->arg_count < HEX_USER_CTX_MAX_CALL_PROTO_ARGS)
+            ? pe->arg_count
+            : static_cast<uint32_t>(HEX_USER_CTX_MAX_CALL_PROTO_ARGS);
+    *out = hex::abi::CallPrototype{};
+    out->has_args = true;
+    out->arg_count = clamped_arg_count;
+    out->variadic = (pe->proto_flags & 1u) != 0u;
+    out->fixed_param_count = out->variadic ? static_cast<int32_t>(clamped_arg_count) : -1;
+    for (uint32_t i = 0u; i < clamped_arg_count; ++i) {
+      st->arg_buf[i] = make_param_type_desc(pe->arg_kinds[i]);
+    }
+    out->args = (clamped_arg_count > 0u) ? st->arg_buf : nullptr;
+    out->has_return = true;
+    out->ret = make_ret_type_desc(pe->ret_kind);
+    return true;
+  }
+
+  const char* sym = st->uctx->lookup_name(target);
+  if (!sym || sym[0] == '\0') return false;
+  const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(sym);
+  if (!ks || ks->param_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) return false;
+
+  *out = hex::abi::CallPrototype{};
+  out->has_args = true;
+  out->arg_count = ks->param_count;
+  out->variadic = (ks->flags & 1u) != 0u;
+  out->fixed_param_count = out->variadic ? static_cast<int32_t>(ks->param_count) : -1;
+  for (uint32_t i = 0u; i < ks->param_count; ++i) {
+    st->arg_buf[i] = make_param_type_desc(ks->params[i]);
+  }
+  out->args = (ks->param_count > 0u) ? st->arg_buf : nullptr;
+  out->has_return = true;
+  out->ret = make_ret_type_desc(ks->ret);
+  return true;
+}
+
 static HexStatus try_emit_arm64_ir_pipeline_impl(
     const uint32_t* words,
     uint32_t word_count,
@@ -151,6 +354,14 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.raw_name_len = (func_name_utf8 && func_name_len > 0u) ? func_name_len : norm_name_len;
   v2_in.abi_variant = abi_variant;
   v2_in.swift_abi = is_swift;
+  UserCtxProtoLookupState proto_state{};
+  hex::decompiler::ir::SsaCallProtoLookup proto_lookup{};
+  if (uctx_ptr) {
+    proto_state.uctx = uctx_ptr;
+    proto_lookup.resolve = resolve_user_ctx_call_proto;
+    proto_lookup.user = &proto_state;
+    v2_in.protos = &proto_lookup;
+  }
   v2_in.user_ctx = uctx_ptr;
   v2_in.til = session_til;
   v2_in.budget = session_budget;

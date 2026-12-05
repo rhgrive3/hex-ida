@@ -567,6 +567,9 @@ export class ProgramIndex {
     this.deprecatedApiUsage = { allCallersOf: 0, indirectCallersOf: 0 };
     this._byCallTo = null;
     this._byRefTo = null;
+    this._objcMsgSendIdx = null;
+    this._objcMsgSendIdxSymbols = null;
+    this._objcMsgSendIdxGen = null;
   }
   static deprecatedApiUsage = { allCallersOf: 0, indirectCallersOf: 0 };
   static resetDeprecatedApiUsage() {
@@ -603,6 +606,61 @@ export class ProgramIndex {
       this._byRefTo = sortBigUint64Order(this.refTo);
     }
     return this._byRefTo;
+  }
+  _objcMsgSendIndex() {
+    const curGen = this.symbols && this.symbols.gen != null ? this.symbols.gen : 0;
+    if (this._objcMsgSendIdx && this._objcMsgSendIdxSymbols === this.symbols && this._objcMsgSendIdxGen === curGen) {
+      return this._objcMsgSendIdx;
+    }
+    const stubsBySelector = new Map();
+    const msgSendAddrs = new Set();
+    const msgSendStubRe = /^_?objc_msgSend(?:Super2?)?\$(.+)$/;
+    const msgSendRe = /^_?objc_msgSend(?:Super2?)?(?:_stret|_fpret|_fp2ret|_noarg|_debug|_fixup)*$/;
+    const callOrder = this._callToOrder();
+    if (typeof this.symbols?.nameAt === 'function' && callOrder.length > 0) {
+      let prevAddr = null;
+      for (let i = 0; i < callOrder.length; i++) {
+        const calleeAddr = this.callTo[callOrder[i]];
+        if (calleeAddr === prevAddr) continue;
+        prevAddr = calleeAddr;
+        const calleeName = this.symbols.nameAt(calleeAddr);
+        if (!calleeName) continue;
+        const stubMatch = msgSendStubRe.exec(calleeName);
+        if (stubMatch && stubMatch[1]) {
+          let list = stubsBySelector.get(stubMatch[1]);
+          if (!list) { list = []; stubsBySelector.set(stubMatch[1], list); }
+          list.push(calleeAddr);
+        } else if (msgSendRe.test(calleeName)) {
+          msgSendAddrs.add(calleeAddr);
+        }
+      }
+    }
+    let cachedCallerFns = null;
+    const self = this;
+    const idx = {
+      stubsBySelector,
+      msgSendAddrs,
+      get msgSendCallerFns() {
+        if (cachedCallerFns) return cachedCallerFns;
+        cachedCallerFns = new Set();
+        if (msgSendAddrs.size > 0 && callOrder.length > 0) {
+          for (const addr of msgSendAddrs) {
+            let ci = lowerBound(self.callTo, callOrder, addr);
+            for (; ci < callOrder.length; ci++) {
+              const k = callOrder[ci];
+              if (self.callTo[k] !== addr) break;
+              const fn = self.functionStartOf(self.callFrom[k]);
+              if (fn != null) cachedCallerFns.add(fn);
+            }
+          }
+        }
+        return cachedCallerFns;
+      },
+    };
+    this._objcMsgSendIdx = idx;
+    this._objcMsgSendIdxSymbols = this.symbols;
+    this._objcMsgSendIdxGen = curGen;
+    return idx;
   }
   functionStartOf(addr) {
     if (!this.symbols || !this.symbols.functionCount) return null;
@@ -847,27 +905,29 @@ export class ProgramIndex {
       }
 
       if (selectors.size > 0) {
-        const msgSendStubRe = /^_?objc_msgSend(?:Super2?)?\$(.+)$/;
-        const msgSendRe = /^_?objc_msgSend(?:Super2?)?(?:_stret|_fpret|_fp2ret|_noarg|_debug|_fixup)*$/;
-        const msgSendAddrs = new Set();
-        if (typeof this.symbols?.nameAt === 'function') {
-          for (let ci = 0; ci < this.callTo.length; ci++) {
-            if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
-            const calleeAddr = this.callTo[ci];
-            const calleeName = this.symbols.nameAt(calleeAddr);
-            if (!calleeName) continue;
-            const stubMatch = msgSendStubRe.exec(calleeName);
-            if (stubMatch && selectors.has(stubMatch[1])) {
-              const site = this.callFrom[ci];
-              const fn = this.functionStartOf(site);
-              if (fn != null) {
-                record(fn, site, EDGE_KINDS.OBJC_SELECTOR_NAME, {
-                  how: 'objc-msgsend-stub',
-                  selector: stubMatch[1],
-                }, { selector: stubMatch[1] });
+        const callOrder = this._callToOrder();
+        const objcIdx = this._objcMsgSendIndex();
+        if (callOrder.length > 0 && objcIdx.stubsBySelector.size > 0) {
+          for (const sel of Array.from(selectors).sort()) {
+            if (budgetExhausted) break;
+            const stubAddrs = objcIdx.stubsBySelector.get(sel);
+            if (!stubAddrs || stubAddrs.length === 0) continue;
+            for (const stubAddr of stubAddrs) {
+              if (budgetExhausted) break;
+              let ci = lowerBound(this.callTo, callOrder, stubAddr);
+              for (; ci < callOrder.length; ci++) {
+                const k = callOrder[ci];
+                if (this.callTo[k] !== stubAddr) break;
+                if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
+                const site = this.callFrom[k];
+                const fn = this.functionStartOf(site);
+                if (fn != null) {
+                  record(fn, site, EDGE_KINDS.OBJC_SELECTOR_NAME, {
+                    how: 'objc-msgsend-stub',
+                    selector: sel,
+                  }, { selector: sel });
+                }
               }
-            } else if (msgSendRe.test(calleeName)) {
-              msgSendAddrs.add(calleeAddr);
             }
           }
         }
@@ -895,16 +955,8 @@ export class ProgramIndex {
         }
 
         if (!budgetExhausted && selRefAddrs.length > 0 && refOrder && refOrder.length > 0) {
-          const callersCallingMsgSend = new Set();
-          if (msgSendAddrs.size > 0) {
-            for (let ci = 0; ci < this.callTo.length; ci++) {
-              if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
-              if (msgSendAddrs.has(this.callTo[ci])) {
-                const fn = this.functionStartOf(this.callFrom[ci]);
-                if (fn != null) callersCallingMsgSend.add(fn);
-              }
-            }
-          }
+          const hasMsgSendAddrs = objcIdx.msgSendAddrs.size > 0;
+          const callersCallingMsgSend = hasMsgSendAddrs ? objcIdx.msgSendCallerFns : null;
           for (const { sel, addr: srAddr } of selRefAddrs) {
             if (budgetExhausted) break;
             let ri = lowerBound(this.refTo, refOrder, srAddr);
@@ -915,7 +967,7 @@ export class ProgramIndex {
               const site = this.refFrom[k];
               const fn = this.functionStartOf(site);
               if (fn == null) continue;
-              if (msgSendAddrs.size === 0 || callersCallingMsgSend.has(fn)) {
+              if (!hasMsgSendAddrs || callersCallingMsgSend.has(fn)) {
                 record(fn, site, EDGE_KINDS.OBJC_SELECTOR_NAME, {
                   how: 'objc-selref-msgsend',
                   selector: sel,

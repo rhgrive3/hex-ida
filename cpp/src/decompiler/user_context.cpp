@@ -253,6 +253,7 @@ void UserDecompileContext::reset() {
   struct_field_count = 0u;
   var_struct_count = 0u;
   comment_count = 0u;
+  call_proto_count = 0u;
 
   if (arena_ == nullptr) {
     names = static_names_;
@@ -267,6 +268,8 @@ void UserDecompileContext::reset() {
     var_struct_cap = HEX_USER_CTX_MAX_VAR_STRUCTS;
     comments = static_comments_;
     comment_cap = HEX_USER_CTX_MAX_COMMENTS;
+    call_protos = static_call_protos_;
+    call_proto_cap = HEX_USER_CTX_MAX_CALL_PROTOS;
   }
 }
 
@@ -284,6 +287,8 @@ void UserDecompileContext::init_with_arena(hex::Arena* arena) {
   var_struct_cap = 0u;
   comments = nullptr;
   comment_cap = 0u;
+  call_protos = nullptr;
+  call_proto_cap = 0u;
   reset();
 }
 
@@ -581,6 +586,51 @@ HexStatus UserDecompileContext::add_comment(
   return HEX_OK;
 }
 
+HexStatus UserDecompileContext::add_call_proto(
+    uint64_t addr,
+    uint32_t arg_count,
+    uint32_t ret_kind,
+    uint32_t proto_flags,
+    const uint8_t* arg_kinds,
+    uint32_t arg_kinds_len) {
+  if (arg_count > HEX_USER_CTX_MAX_CALL_PROTO_ARGS) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  if (arg_kinds_len > 0u && arg_kinds == nullptr) {
+    return HEX_ERR_INVALID_ARG;
+  }
+
+  CallProtoEntry entry{};
+  entry.addr = addr;
+  entry.arg_count = static_cast<uint8_t>(arg_count);
+  entry.ret_kind = static_cast<uint8_t>(ret_kind & 0xFFu);
+  entry.proto_flags = static_cast<uint8_t>(proto_flags & 0xFFu);
+  for (uint32_t i = 0u; i < HEX_USER_CTX_MAX_CALL_PROTO_ARGS; ++i) {
+    entry.arg_kinds[i] = (i < arg_kinds_len && arg_kinds != nullptr) ? arg_kinds[i] : 0u;
+  }
+
+  for (uint32_t i = 0u; i < call_proto_count; ++i) {
+    if (call_protos[i].addr == addr) {
+      call_protos[i] = entry;
+      return HEX_OK;
+    }
+  }
+
+  const HexStatus cap_st = ensure_table_capacity(
+      arena_,
+      call_protos,
+      call_proto_count,
+      call_proto_cap,
+      static_call_protos_,
+      HEX_USER_CTX_MAX_CALL_PROTOS);
+  if (cap_st != HEX_OK) {
+    return cap_st;
+  }
+
+  call_protos[call_proto_count++] = entry;
+  return HEX_OK;
+}
+
 const char* UserDecompileContext::lookup_name(uint64_t addr) const {
   if (names == nullptr) return nullptr;
   for (uint32_t i = 0u; i < name_count; ++i) {
@@ -694,6 +744,16 @@ const char* UserDecompileContext::lookup_comment(uint64_t addr) const {
   return nullptr;
 }
 
+const CallProtoEntry* UserDecompileContext::lookup_call_proto(uint64_t addr) const {
+  if (call_protos == nullptr) return nullptr;
+  for (uint32_t i = 0u; i < call_proto_count; ++i) {
+    if (call_protos[i].addr == addr) {
+      return &call_protos[i];
+    }
+  }
+  return nullptr;
+}
+
 UserDecompileContext& get_user_decompile_context() {
   return g_user_ctx;
 }
@@ -751,6 +811,10 @@ const StructFieldEntry* lookup_struct_field_by_struct(
 
 const char* lookup_comment(uint64_t addr) {
   return g_user_ctx.lookup_comment(addr);
+}
+
+const CallProtoEntry* lookup_call_proto(uint64_t addr) {
+  return g_user_ctx.lookup_call_proto(addr);
 }
 
 }  // namespace decompiler
@@ -849,6 +913,18 @@ HexStatus hex_engine_user_ctx_add_comment(
     uint32_t comment_len) {
   return hex::decompiler::get_user_decompile_context().add_comment(
       addr, comment, comment_len);
+}
+
+HEX_WASM_EXPORT("hex_engine_user_ctx_add_call_proto")
+HexStatus hex_engine_user_ctx_add_call_proto(
+    uint64_t addr,
+    uint32_t arg_count,
+    uint32_t ret_kind,
+    uint32_t proto_flags,
+    const uint8_t* arg_kinds,
+    uint32_t arg_kinds_len) {
+  return hex::decompiler::get_user_decompile_context().add_call_proto(
+      addr, arg_count, ret_kind, proto_flags, arg_kinds, arg_kinds_len);
 }
 
 }  // extern "C"

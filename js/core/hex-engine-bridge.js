@@ -17,6 +17,7 @@ import {
   resetAllTelemetry,
 } from './wasm-telemetry.js';
 import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from './standard-c-headers.js';
+import { knownCallSignature } from '../decompiler/call-prototypes.js';
 
 export {
   recordWasmCall,
@@ -6003,7 +6004,7 @@ function writeUtf8ToScratch(ex, str) {
 
 function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
   if (!userOverlayOpts || typeof userOverlayOpts !== 'object') {
-    return { active: false, synced: true, dirty: false };
+    return { active: false, synced: true, dirty: false, namedAddrs: new Set() };
   }
   const hasAnyOpts = Boolean(
     userOverlayOpts.objcSyntax === 'c'
@@ -6011,9 +6012,9 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
     || (userOverlayOpts.cxxEvidence && typeof userOverlayOpts.cxxEvidence === 'object')
     || (userOverlayOpts.notes && typeof userOverlayOpts.notes === 'object'),
   );
-  if (!hasAnyOpts) return { active: false, synced: true, dirty: false };
+  if (!hasAnyOpts) return { active: false, synced: true, dirty: false, namedAddrs: new Set() };
   if (typeof ex.hex_engine_user_ctx_reset !== 'function') {
-    return { active: true, synced: false, dirty: false };
+    return { active: true, synced: false, dirty: false, namedAddrs: new Set() };
   }
 
   ex.hex_engine_user_ctx_reset();
@@ -6021,6 +6022,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
   let ok = true;
   let anySet = false;
   let needsFallback = false;
+  const namedAddrs = new Set();
   const addrBig = typeof baseAddr === 'bigint' ? baseAddr : BigInt(baseAddr || 0);
   const addrFallbackKey = addrBig <= BigInt(Number.MAX_SAFE_INTEGER)
     ? Number(addrBig)
@@ -6108,7 +6110,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
   }
   if (flags !== 0 || cxxClass) {
     const clsBuf = cxxClass ? writeUtf8ToScratch(ex, cxxClass) : { ptr: 0, len: 0 };
-    if (!clsBuf) return { active: true, synced: false, dirty: true };
+    if (!clsBuf) return { active: true, synced: false, dirty: true, namedAddrs: new Set() };
     if (ex.hex_engine_user_ctx_set_flags(flags, clsBuf.ptr, clsBuf.len) !== HEX_OK) ok = false;
     anySet = true;
   }
@@ -6153,6 +6155,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
           }
           const nb = writeUtf8ToScratch(ex, cleanName);
           if (!nb || ex.hex_engine_user_ctx_add_name(ka, nb.ptr, nb.len) !== HEX_OK) ok = false;
+          else namedAddrs.add(ka);
           anySet = true;
         }
       }
@@ -6365,9 +6368,9 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
   );
   if (!ok || needsFallback || hasOpaqueMethodProvider) {
     ex.hex_engine_user_ctx_reset();
-    return { active: anySet || needsFallback || hasOpaqueMethodProvider, synced: false, dirty: false };
+    return { active: anySet || needsFallback || hasOpaqueMethodProvider, synced: false, dirty: false, namedAddrs: new Set() };
   }
-  return { active: anySet, synced: true, dirty: anySet, funcRenamed: Boolean(funcNameOverride) };
+  return { active: anySet, synced: true, dirty: anySet, funcRenamed: Boolean(funcNameOverride), namedAddrs };
   } catch (err) {
     ex.hex_engine_user_ctx_reset();
     throw err;
@@ -6488,7 +6491,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       || rawProtoCc === 'swift-arm64'
       || rawProtoCc === 'darwin-swift-arm64';
     const emitFlags = (allowGeneralObjcWasm ? 0 : HEX_EMIT_FLAG_JS_PARITY) | (isSwiftAbiCall ? HEX_EMIT_FLAG_SWIFT_ABI : 0);
-    let userCtxState = { active: false, synced: true, dirty: false };
+    let userCtxState = { active: false, synced: true, dirty: false, namedAddrs: new Set() };
     let status;
     let userContextApplied = false;
     try {
@@ -6512,8 +6515,109 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       );
       const deferUserOverlayToJs = Boolean(userOverlayOpts && (functionPrototype || hasObjcVarOrCxxOverlay));
       userCtxState = deferUserOverlayToJs
-        ? { active: false, synced: false, dirty: false }
+        ? { active: false, synced: false, dirty: false, namedAddrs: new Set() }
         : syncUserContextToWasm(ex, userOverlayOpts, baseAddr);
+      if (typeof symbolFor === 'function' && typeof ex.hex_engine_user_ctx_add_name === 'function') {
+        const baseBig = BigInt(baseAddr);
+        const fnEndBig = baseBig + BigInt(count) * 4n;
+        const registeredTargets = new Set(userCtxState.namedAddrs || []);
+        for (let i = 0; i < count; i += 1) {
+          const w = freshWordsView[i];
+          const top6 = (w & 0xFC000000) >>> 0;
+          if (top6 !== 0x94000000 && top6 !== 0x14000000) continue;
+          let imm26 = w & 0x03FFFFFF;
+          if (imm26 & 0x02000000) imm26 -= 0x04000000;
+          const target = baseBig + BigInt(i) * 4n + BigInt(imm26) * 4n;
+          if (target < 0n) continue;
+          if (target >= baseBig && target < fnEndBig) continue;
+          if (registeredTargets.has(target)) continue;
+          let rawSym = null;
+          try {
+            rawSym = symbolFor(target);
+          } catch (err) {
+            recordFallback('decompile:symbol_for_error');
+            void err;
+            continue;
+          }
+          if (typeof rawSym !== 'string' || !rawSym.trim()) continue;
+          const trimmed = rawSym.trim();
+          const baseSym = trimmed.replace(/@[A-Za-z0-9_.-]+$/, '');
+          if (!/^[A-Za-z_$~][A-Za-z0-9_$:<>~]*$/.test(baseSym)) continue;
+          registeredTargets.add(target);
+          if (!userCtxState.dirty && typeof ex.hex_engine_user_ctx_reset === 'function') {
+            ex.hex_engine_user_ctx_reset();
+            userCtxState.dirty = true;
+          }
+          const symBuf = writeUtf8ToScratch(ex, baseSym);
+          if (symBuf) {
+            ex.hex_engine_user_ctx_add_name(target, symBuf.ptr, symBuf.len);
+            userCtxState.dirty = true;
+          }
+          if (typeof ex.hex_engine_user_ctx_add_call_proto === 'function' && !knownCallSignature(trimmed)) {
+            let gpMask = 0;
+            let fpMask = 0;
+            const scanLo = Math.max(0, i - 16);
+            for (let j = i - 1; j >= scanLo; j -= 1) {
+              const pw = freshWordsView[j];
+              const pTop6 = (pw & 0xFC000000) >>> 0;
+              if (
+                pTop6 === 0x14000000 || pTop6 === 0x94000000
+                || ((pw & 0xFE000000) >>> 0) === 0xD6000000
+                || ((pw & 0xFF000010) >>> 0) === 0x54000000
+                || ((pw & 0x7E000000) >>> 0) === 0x34000000
+                || ((pw & 0x7E000000) >>> 0) === 0x36000000
+              ) {
+                break;
+              }
+              const rd = pw & 0x1F;
+              if (rd < 8) {
+                if (
+                  ((pw & 0x1F800000) >>> 0) === 0x12800000
+                  || ((pw & 0x1F000000) >>> 0) === 0x11000000
+                  || ((pw & 0x1F000000) >>> 0) === 0x0A000000
+                  || ((pw & 0x1F800000) >>> 0) === 0x12000000
+                  || ((pw & 0x1F000000) >>> 0) === 0x0B000000
+                  || ((pw & 0x1F000000) >>> 0) === 0x10000000
+                  || ((pw & 0x3B400000) >>> 0) === 0x39400000
+                  || ((pw & 0x3B000000) >>> 0) === 0x18000000
+                  || ((pw & 0x3B600C00) >>> 0) === 0x38400000
+                ) {
+                  gpMask |= (1 << rd);
+                } else if (((pw & 0x3A400000) >>> 0) === 0x28400000) {
+                  gpMask |= (1 << rd);
+                  const rt2 = (pw >>> 10) & 0x1F;
+                  if (rt2 < 8) gpMask |= (1 << rt2);
+                } else if (
+                  ((pw & 0x5F201C00) >>> 0) === 0x1E201000
+                  || ((pw & 0x3F400000) >>> 0) === 0x3D400000
+                ) {
+                  fpMask |= (1 << rd);
+                }
+              }
+            }
+            let intCount = 0;
+            while (intCount < 8 && (gpMask & (1 << intCount))) intCount += 1;
+            let fpCount = 0;
+            while (fpCount < 8 && (fpMask & (1 << fpCount))) fpCount += 1;
+            const totalArgs = intCount + fpCount;
+            if (totalArgs <= 8) {
+              let kindsPtr = 0;
+              if (totalArgs > 0) {
+                kindsPtr = allocEngineScratch(ex, totalArgs);
+                if (kindsPtr) {
+                  const kv = new Uint8Array(ex.memory.buffer, kindsPtr, totalArgs);
+                  for (let k = 0; k < intCount; k += 1) kv[k] = 8; // PK_UINT64
+                  for (let k = 0; k < fpCount; k += 1) kv[intCount + k] = 5; // PK_DOUBLE
+                }
+              }
+              if (totalArgs === 0 || kindsPtr) {
+                ex.hex_engine_user_ctx_add_call_proto(target, totalArgs, 9, 0, kindsPtr, totalArgs);
+                userCtxState.dirty = true;
+              }
+            }
+          }
+        }
+      }
       status = ex.hex_engine_decompile_arm64(
         wordsPtr,
         count,

@@ -25,6 +25,8 @@ import {
 } from '../js/core/bridge-swift.js';
 import { exportHtmlReport } from '../js/ui/html-report-exporter.js';
 import { idaStyleText } from '../js/decompiler/ida-style.js';
+import { buildSemanticModel } from '../js/blocks.js';
+import { buildValues, render } from '../js/expr.js';
 
 // ── WS-3: AddressProvenance + WASM entryKills parity ──────────────────────────
 test('WS-3: AddressProvenance exposes branchEntryCount & entryKillsSnapshot, and WASM scan enforces entryKills', async () => {
@@ -257,4 +259,65 @@ test('WS-9 & WS-10: idaStyleText preserves Form B else branch and nested if sema
   ].join('\n');
   const outCond = idaStyleText(srcCond).code;
   assert.ok(!outCond.includes('a0 || a1 && a2'), 'must never emit unparenthesized a0 || a1 && a2');
+});
+
+// ── Cross-binary accuracy: expr.js natural-loop invariant constant preservation ─
+test('Cross-binary expr: preserves hoisted magic 0x66666667 for / 10 in reducible loop; kills overwritten, caller-saved, and irreducible loop regs', () => {
+  const buildModel = (rows) => {
+    const base = 0x1000n;
+    const raw = rows.map((r, row) => ({
+      row,
+      address: base + BigInt(row * 4),
+      mn: r.mn,
+      ops: r.ops ?? '',
+    }));
+    const rowByAddr = new Map(raw.map((r) => [r.address.toString(), r.row]));
+    return buildSemanticModel(raw, {
+      startRow: 0,
+      endRow: raw.length - 1,
+      rowOfAddress: (a) => rowByAddr.get(BigInt(a).toString()) ?? null,
+      addrOfRow: (row) => raw[row]?.address ?? null,
+      symbolFor: () => null,
+      name: 'loop_const_test',
+    });
+  };
+
+  // Reducible loop: x19 = 0x66666667 (hoisted & loop-invariant), x20 = 42 (overwritten in loop),
+  // x9 = 99 (caller-saved & clobbered by bl in loop).
+  const reducibleModel = buildModel([
+    { mn: 'movz', ops: 'w19, #0x6667' },        // 0: 0x1000
+    { mn: 'movk', ops: 'w19, #0x6666, lsl #16' }, // 1: 0x1004 -> x19 = 0x66666667
+    { mn: 'movz', ops: 'w20, #0x2a' },          // 2: 0x1008 -> x20 = 42
+    { mn: 'movz', ops: 'w9, #0x63' },           // 3: 0x100c -> x9 = 99
+    { mn: 'smull', ops: 'x8, w0, w19' },        // 4: 0x1010 (loop header)
+    { mn: 'asr', ops: 'x8, x8, #34' },          // 5: 0x1014
+    { mn: 'add', ops: 'x8, x8, x8, lsr #63' },  // 6: 0x1018 -> w0 / 10
+    { mn: 'add', ops: 'w20, w20, #1' },         // 7: 0x101c (writes x20 inside loop)
+    { mn: 'bl', ops: '#0x2000' },               // 8: 0x1020 (clobbers caller-saved x0..x17)
+    { mn: 'subs', ops: 'w0, w0, #1' },          // 9: 0x1024
+    { mn: 'b.ne', ops: '#0x1010' },             // 10: 0x1028 (back-edge to row 4)
+    { mn: 'ret', ops: '' },                     // 11: 0x102c
+  ]);
+  const vgRed = buildValues(reducibleModel);
+  const magicAtHeader = vgRed.at(4, 'x19');
+  assert.equal(magicAtHeader?.k, 'const', 'loop-invariant callee-saved const x19 must be preserved at loop header');
+  assert.equal(magicAtHeader?.v, 0x66666667n);
+  const divExpr = render(vgRed.defAt(6, 'x8'));
+  assert.match(divExpr, /\/ 10\b/, `expected magic division / 10 inside loop, got: ${divExpr}`);
+  assert.notEqual(vgRed.at(4, 'x20')?.k, 'const', 'loop-overwritten register x20 must NOT stay const at loop header');
+  assert.notEqual(vgRed.at(4, 'x9')?.k, 'const', 'caller-saved register x9 clobbered by bl in loop must NOT stay const');
+
+  // Irreducible loop: entry block 0 branches directly to row 5 (loop body), bypassing header row 3
+  const irredModel = buildModel([
+    { mn: 'movz', ops: 'w19, #0x6667' },          // 0: 0x1000
+    { mn: 'movk', ops: 'w19, #0x6666, lsl #16' }, // 1: 0x1004
+    { mn: 'cbnz', ops: 'w1, #0x1014' },           // 2: 0x1008 -> second loop entry at row 5
+    { mn: 'add', ops: 'w0, w0, #1' },             // 3: 0x100c (header)
+    { mn: 'nop', ops: '' },                       // 4: 0x1010
+    { mn: 'subs', ops: 'w0, w0, #1' },            // 5: 0x1014 (second entry)
+    { mn: 'b.ne', ops: '#0x100c' },               // 6: 0x1018 (back-edge to row 3)
+    { mn: 'ret', ops: '' },                       // 7: 0x101c
+  ]);
+  const vgIrred = buildValues(irredModel);
+  assert.notEqual(vgIrred.at(3, 'x19')?.k, 'const', 'irreducible loop must NOT preserve hoisted const at header');
 });

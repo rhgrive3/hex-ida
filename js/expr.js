@@ -713,8 +713,15 @@ export function buildValues(model, opts) {
         if (v && v.k === 'addr' && v.partial) keepAdrp.push([r, v]);
       }
       if (join.all) {
+        const keepConst = [];
+        if (join.preserveConst && join.loopWritten) {
+          for (const [r, v] of regs) {
+            if (v && v.k === 'const' && !join.loopWritten.has(r)) keepConst.push([r, v]);
+          }
+        }
         regs.clear();
         for (const [r, v] of keepAdrp) regs.set(r, v);
+        for (const [r, v] of keepConst) regs.set(r, v);
         if (join.loopWritten) {
           for (let a = 0; a <= 7; a++) {
             if (join.loopWritten.has('x' + a)) everWritten.add('x' + a);
@@ -1238,6 +1245,59 @@ function joinInfo(model, insns) {
     return set;
   });
 
+  /* 自然ループ判定用の基本ブロック前任集合 preds を構築する（間接分岐なし時）。 */
+  const blockOfRow = new Map();
+  const blockInsns = [];
+  const preds = [];
+  if (!hasIndirect && blocks.length > 0) {
+    for (let bi = 0; bi < blocks.length; bi++) {
+      blockInsns.push([]);
+      preds.push(new Set());
+    }
+    const sortedBlocks = blocks
+      .map((b, bi) => ({ bi, start: b.startRow, end: b.endRow }))
+      .sort((x, y) => x.start - y.start || x.end - y.end || x.bi - y.bi);
+    for (let i = 0; i < insns.length; i++) {
+      const r = insns[i].row;
+      let l = 0, h = sortedBlocks.length - 1, cand = -1;
+      while (l <= h) {
+        const m = (l + h) >> 1;
+        if (sortedBlocks[m].start <= r) { cand = m; l = m + 1; }
+        else h = m - 1;
+      }
+      for (let k = cand; k >= 0 && sortedBlocks[k].start <= r; k--) {
+        if (r <= sortedBlocks[k].end) {
+          const bi = sortedBlocks[k].bi;
+          blockOfRow.set(r, bi);
+          blockInsns[bi].push(i);
+          break;
+        }
+      }
+    }
+    for (let bi = 0; bi < blocks.length; bi++) {
+      const idxs = blockInsns[bi];
+      let term = null;
+      for (let k = idxs.length - 1; k >= 0; k--) {
+        const insn = insns[idxs[k]];
+        if (insn && !insn.data) { term = insn; break; }
+      }
+      // ブロック内の直接分岐エッジをすべて前任集合に反映する
+      for (let k = 0; k < idxs.length; k++) {
+        const insn = insns[idxs[k]];
+        if (!insn || !insn.isBranch || insn.isCall || insn.isReturn || insn.branchTarget == null) continue;
+        const tRow = rowAt.get(insn.branchTarget.toString());
+        if (tRow == null) continue;
+        const tBi = blockOfRow.get(tRow);
+        if (tBi != null) preds[tBi].add(bi);
+      }
+      // フォールスルーエッジ
+      const fallsThrough = !term || (!term.isReturn && !term.isTailCall && (!term.isBranch || term.isCall || term.isConditional));
+      if (fallsThrough && bi + 1 < blocks.length) {
+        preds[bi + 1].add(bi);
+      }
+    }
+  }
+
   for (const row of joinRows) {
     const from = sources.get(row) || [];
     if (!from.length || hasIndirect) { out.set(row, { all: true }); continue; }
@@ -1249,12 +1309,58 @@ function joinInfo(model, insns) {
       lo = Math.min(lo, s);
     }
     if (backwards) {
-      const loopWritten = new Set();
-      const a = rowOf.get(row), b = rowOf.get(hi);
-      if (a != null && b != null) {
-        for (let i = a; i <= b; i++) for (const k of kills[i]) loopWritten.add(k);
+      const hdrBi = blockOfRow.get(row);
+      let irreducible = hdrBi == null;
+      const loopBlocks = new Set();
+      if (!irreducible) {
+        loopBlocks.add(hdrBi);
+        const queue = [];
+        for (const s of from) {
+          if (s < row) continue;
+          const srcBi = blockOfRow.get(s);
+          if (srcBi == null) { irreducible = true; break; }
+          if (srcBi === 0 && hdrBi !== 0) { irreducible = true; break; }
+          if (!loopBlocks.has(srcBi)) {
+            loopBlocks.add(srcBi);
+            queue.push(srcBi);
+          }
+        }
+        while (queue.length > 0 && !irreducible) {
+          const cur = queue.shift();
+          if (cur === 0 && hdrBi !== 0) { irreducible = true; break; }
+          for (const p of preds[cur]) {
+            if (p === hdrBi) continue;
+            if (p === 0 && hdrBi !== 0) { irreducible = true; break; }
+            if (!loopBlocks.has(p)) {
+              loopBlocks.add(p);
+              queue.push(p);
+            }
+          }
+        }
       }
-      out.set(row, { all: true, loopWritten });
+      const loopWritten = new Set();
+      let fwdOk = true;
+      if (!irreducible) {
+        for (const bi of loopBlocks) {
+          for (const idx of blockInsns[bi]) {
+            for (const k of kills[idx]) loopWritten.add(k);
+          }
+        }
+        if (lo < row) {
+          const fa = rowOf.get(lo), fb = rowOf.get(row);
+          if (fa == null || fb == null || fb - fa > 400) {
+            fwdOk = false;
+          } else {
+            for (let i = fa; i < fb; i++) for (const k of kills[i]) loopWritten.add(k);
+          }
+        }
+      } else {
+        const a = rowOf.get(row), b = rowOf.get(hi);
+        if (a != null && b != null) {
+          for (let i = a; i <= b; i++) for (const k of kills[i]) loopWritten.add(k);
+        }
+      }
+      out.set(row, { all: true, loopWritten, preserveConst: !irreducible && fwdOk });
       continue;
     }
     const a = rowOf.get(lo), b = rowOf.get(row);
