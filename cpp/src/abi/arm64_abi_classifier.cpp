@@ -145,7 +145,9 @@ inline bool has_aggregate_spelling(const char* type, const char* cls) {
 inline bool has_fp_prefix(const char* type) {
   return str_starts_with_ci(type, "float") ||
          str_starts_with_ci(type, "double") ||
-         str_starts_with_ci(type, "__fp16");
+         str_starts_with_ci(type, "__fp16") ||
+         str_eq_ci(type, "long double") ||
+         str_starts_with_ci(type, "long double ");
 }
 
 inline bool has_vector_spelling(const char* type, const char* cls) {

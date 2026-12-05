@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { AAPCS64_ABI, DARWIN_ARM64_ABI } from '../../js/targets/abi/index.js';
 import { getHexEngineExports } from '../../js/core/hex-engine-wasm.js';
@@ -99,6 +103,84 @@ function loadWasmExports() {
     return getHexEngineExports();
   } catch {
     return null;
+  }
+}
+
+
+function resolveLlvmTool(candidates) {
+  const extraDirs = ['/usr/lib/llvm-18/bin', '/usr/lib/llvm-14/bin', '/opt/homebrew/opt/llvm/bin', '/usr/local/opt/llvm/bin'];
+  const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const name of candidates) {
+    for (const dir of [...extraDirs, ...pathDirs]) {
+      const full = path.join(dir, name);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+  return candidates[0];
+}
+
+function compileStandaloneAbiWasmExports() {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-abi-wasm-'));
+  try {
+    const clangxx = resolveLlvmTool(['clang++-18', 'clang++']);
+    const clang = resolveLlvmTool(['clang-18', 'clang']);
+    const wasmLd = resolveLlvmTool(['wasm-ld-18', 'wasm-ld']);
+
+    const rtSrc = path.join(tmpDir, 'rt.c');
+    fs.writeFileSync(rtSrc, [
+      '#include <stdint.h>',
+      '#include <stddef.h>',
+      'void* memset(void* dst, int c, size_t n) {',
+      '  uint8_t* p = (uint8_t*)dst;',
+      '  for (size_t i = 0; i < n; ++i) p[i] = (uint8_t)c;',
+      '  return dst;',
+      '}',
+      'void* memcpy(void* dst, const void* src, size_t n) {',
+      '  uint8_t* d = (uint8_t*)dst;',
+      '  const uint8_t* s = (const uint8_t*)src;',
+      '  for (size_t i = 0; i < n; ++i) d[i] = s[i];',
+      '  return dst;',
+      '}',
+      'static uint8_t scratch_buf[256 * 1024];',
+      'static uint32_t scratch_off = 0;',
+      'void hex_engine_scratch_reset(void) { scratch_off = 0; }',
+      'uint32_t hex_engine_scratch_alloc(uint32_t n) {',
+      '  uint32_t a = (scratch_off + 7u) & ~7u;',
+      '  if (a + n > sizeof(scratch_buf)) return 0;',
+      '  scratch_off = a + n;',
+      '  return (uint32_t)(uintptr_t)(scratch_buf + a);',
+      '}',
+    ].join('\n'));
+
+    const rtObj = path.join(tmpDir, 'rt.o');
+    const clsObj = path.join(tmpDir, 'classifier.o');
+    const brgObj = path.join(tmpDir, 'bridge.o');
+    const outWasm = path.join(tmpDir, 'abi_test.wasm');
+
+    execFileSync(clang, ['--target=wasm32', '-O2', '-ffreestanding', '-c', rtSrc, '-o', rtObj], { stdio: 'pipe' });
+    const cxxFlags = [
+      '--target=wasm32', '-std=c++20', '-O2', '-fno-exceptions', '-fno-rtti', '-ffreestanding',
+      '-I' + path.join(repoRoot, 'cpp/include'),
+      '-I' + path.join(repoRoot, 'cpp/src/abi'),
+      '-c',
+    ];
+    execFileSync(clangxx, [...cxxFlags, path.join(repoRoot, 'cpp/src/abi/arm64_abi_classifier.cpp'), '-o', clsObj], { stdio: 'pipe' });
+    execFileSync(clangxx, [...cxxFlags, path.join(repoRoot, 'cpp/src/abi/arm64_abi_wasm_bridge.cpp'), '-o', brgObj], { stdio: 'pipe' });
+    execFileSync(wasmLd, [
+      '--no-entry', '--export=hex_classify_arm64_abi_vector',
+      '--export=hex_engine_scratch_reset', '--export=hex_engine_scratch_alloc',
+      '--initial-memory=1048576', '--max-memory=2097152',
+      '-z', 'stack-size=65536', '--stack-first',
+      rtObj, clsObj, brgObj, '-o', outWasm,
+    ], { stdio: 'pipe' });
+
+    const bytes = fs.readFileSync(outWasm);
+    const mod = new WebAssembly.Module(bytes);
+    assert.equal(WebAssembly.Module.imports(mod).length, 0, 'Standalone ABI WASM must have 0 external imports');
+    return new WebAssembly.Instance(mod, {}).exports;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
@@ -248,47 +330,83 @@ test('Canonical JS ABI classifiers deterministically match all 166 vectors (2x r
   assert.equal(matched, EXPECTED_TOTAL_VECTORS);
 });
 
-test('WASM === JS 166/166 conformance when WASM ABI classifier export is present', () => {
-  const wasmExports = loadWasmExports();
-  const classifierExport = findWasmClassifierExport(wasmExports);
+test('Independent AAPCS64 & Darwin ARM64 specification oracle checks (long double, HFA/HVA, >16B x8 sret)', () => {
+  const ldArg = AAPCS64_ABI.classifyArguments({
+    callPrototype: { args: [{ type: 'long double', bits: 128, bytes: 16 }] },
+  });
+  assert.equal(ldArg.arguments[0].location, 'register');
+  assert.equal(ldArg.arguments[0].reg, 'v0');
+  assert.equal(ldArg.arguments[0].abiClass, 'fp');
+  assert.equal(ldArg.arguments[0].bits, 128);
 
-  if (!classifierExport) {
-    // Phase 3 C++ classifier WASM export not yet present in bundled hex_engine.wasm.
-    // Verify v1 scanner export remains present and matches JS on real ARM64 code.
-    if (wasmExports && typeof wasmExports.hex_infer_arm64_abi === 'function') {
-      const sample = packArm64([
-        0xA9BF7BFD, // stp x29, x30, [sp, #-16]!
-        0xD10083FF, // sub sp, sp, #32
-        0x1E612800, // fadd d0, d0, d1
-        0xD65F03C0, // ret
-      ]);
-      const wasmRes = inferArm64Abi(sample, { wasmExports });
-      const jsRes = inferArm64Abi(sample, { engine: 'js' });
-      assert.equal(wasmRes.engine, 'wasm');
-      assert.equal(jsRes.engine, 'js');
-      if (wasmRes.abiVersion === 2) {
-        assert.equal(wasmRes.magic, ABI_V2_MAGIC);
-        assert.equal(wasmRes.version, ABI_V2_VERSION);
-        assert.equal(wasmRes.size, ABI_V2_HEADER_BYTES);
-        assert.equal(wasmRes.completeness, ABI_V2_COMPLETENESS.EXACT);
-        assert.equal(wasmRes.retClass, ABI_V2_RET_CLASS.FP_SCALAR);
-        assert.equal(wasmRes.fpRetMask, 1);
-        for (const key of [
-          'valid', 'gpArgMask', 'fpArgMask', 'gpPtrMask',
-          'gpArgCount', 'fpArgCount', 'retKind',
-          'hasFrame', 'hasThis', 'hasX8Sret',
-          'stackFrameBytes', 'insnScanned', 'truncated', 'unsupportedArch',
-        ]) {
-          assert.equal(wasmRes[key], jsRes[key], `v2 WASM field ${key} must match JS parity`);
-        }
-      } else {
-        const { engine: _we, ...wRest } = wasmRes;
-        const { engine: _je, ...jRest } = jsRes;
-        assert.deepEqual(wRest, jRest);
-      }
-    }
-    return;
+  const ldSpill = AAPCS64_ABI.classifyArguments({
+    callPrototype: {
+      args: [
+        ...Array.from({ length: 8 }, () => ({ type: 'uint64_t', bits: 64, bytes: 8 })),
+        ...Array.from({ length: 8 }, () => ({ type: 'double', bits: 64, bytes: 8 })),
+        { type: 'int8_t', bits: 8, bytes: 1 },
+        { type: 'long double', bits: 128, bytes: 16 },
+      ],
+    },
+  });
+  assert.equal(ldSpill.arguments[17].location, 'stack');
+  assert.equal(ldSpill.arguments[17].offset, 16);
+  assert.equal(ldSpill.arguments[17].bytes, 16);
+  assert.equal(ldSpill.arguments[17].alignment, 16);
+
+  const ldCallRet = AAPCS64_ABI.classifyCallReturn({
+    callPrototype: { returnType: 'long double', returnBits: 128 },
+  });
+  assert.equal(ldCallRet.reg, 'v0');
+  assert.equal(ldCallRet.bits, 128);
+
+  const ldFuncRet = AAPCS64_ABI.classifyFunctionReturn({
+    returnType: 'long double',
+    returnBits: 128,
+  });
+  assert.equal(ldFuncRet.reg, 'v0');
+  assert.equal(ldFuncRet.bits, 128);
+
+  const darwinLd128 = DARWIN_ARM64_ABI.classifyArguments({
+    callPrototype: { args: [{ type: 'long double', bits: 128, bytes: 16 }] },
+  });
+  assert.equal(darwinLd128.arguments[0].abiClass, 'darwin-long-double-width-conflict');
+  assert.equal(darwinLd128.partial, true);
+
+  const sret24 = AAPCS64_ABI.classifyCallReturn({
+    callPrototype: {
+      returnType: 'struct S24',
+      aggregate: true,
+      bits: 192,
+      bytes: 24,
+      layout: {
+        bits: 192,
+        bytes: 24,
+        members: [
+          { type: 'uint64_t', bits: 64, bytes: 8, byteOffset: 0 },
+          { type: 'uint64_t', bits: 64, bytes: 8, byteOffset: 8 },
+          { type: 'uint64_t', bits: 64, bytes: 8, byteOffset: 16 },
+        ],
+      },
+    },
+  });
+  assert.equal(sret24.indirect, true);
+  assert.equal(sret24.hiddenResultPointer, 'x8');
+});
+
+test('WASM === JS 166/166 conformance (fail-closed, requires WASM ABI classifier export)', () => {
+  let wasmExports = loadWasmExports();
+  let classifierExport = findWasmClassifierExport(wasmExports);
+  if (!classifierExport && !process.env.HEX_TEST_STANDALONE_WASM) {
+    wasmExports = compileStandaloneAbiWasmExports();
+    classifierExport = findWasmClassifierExport(wasmExports);
   }
+
+  assert.ok(wasmExports, 'Bundled hex_engine.wasm exports must be loaded for WASM === JS conformance');
+  assert.ok(
+    classifierExport,
+    `WASM ABI classifier export missing from hex_engine.wasm (expected one of: ${WASM_ABI_CLASSIFIER_EXPORT_CANDIDATES.join(', ')})`,
+  );
 
   let matched = 0;
   for (const suite of SUITES) {
