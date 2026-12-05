@@ -111,8 +111,35 @@ bool decompose_equal_sp_phi(const SsaFunction& fn, uint32_t id,
   return walk(walk, id, 0u, out_base, out_off);
 }
 
+// Only the unknown-call memory scan owns this cache. A failed deep proof
+// does not prevent using the original comparisons of identical shallow roots.
+class CachedCallSpProof {
+ public:
+  CachedCallSpProof(const SsaFunction& fn, uint32_t snap_sp) : fn_(fn), snap_sp_(snap_sp) {}
+
+  bool get(const SsaFunction& fn, uint32_t snap_sp, uint32_t* base, int64_t* off) {
+    if (&fn != &fn_ || snap_sp != snap_sp_) return false;
+    if (state_ == State::UNCHECKED) {
+      state_ = decompose_equal_sp_phi(fn_, snap_sp_, &base_, &off_)
+                   ? State::PROVEN : State::UNPROVABLE;
+    }
+    if (state_ != State::PROVEN) return false;
+    *base = base_;
+    *off = off_;
+    return true;
+  }
+
+ private:
+  enum class State : uint8_t { UNCHECKED, PROVEN, UNPROVABLE };
+  const SsaFunction& fn_;
+  const uint32_t snap_sp_;
+  State state_ = State::UNCHECKED;
+  uint32_t base_ = kNoVal;
+  int64_t off_ = 0;
+};
+
 bool resolve_sp_relative_offset(const SsaFunction& fn, uint32_t addr_id, uint32_t snap_sp,
-                                int64_t* out_off, bool prove_equal_snap_phi = false) {
+                                int64_t* out_off, CachedCallSpProof* call_sp_proof = nullptr) {
   uint32_t addr_base = kNoVal;
   int64_t addr_off = 0;
   if (!decompose_sp_base_offset(fn, addr_id, &addr_base, &addr_off)) return false;
@@ -123,9 +150,12 @@ bool resolve_sp_relative_offset(const SsaFunction& fn, uint32_t addr_id, uint32_
   uint32_t sp_base = kNoVal;
   int64_t sp_off = 0;
   if (!decompose_sp_base_offset(fn, snap_sp, &sp_base, &sp_off)) return false;
-  if (addr_base != sp_base &&
-      (!prove_equal_snap_phi || !decompose_equal_sp_phi(fn, snap_sp, &sp_base, &sp_off) ||
-       addr_base != sp_base)) return false;
+  if (addr_base != sp_base) {
+    if (!call_sp_proof || !call_sp_proof->get(fn, snap_sp, &sp_base, &sp_off)) return false;
+    if (addr_base != sp_base &&
+        (!decompose_equal_sp_phi(fn, addr_id, &addr_base, &addr_off) ||
+         addr_base != sp_base)) return false;
+  }
   if (__builtin_sub_overflow(addr_off, sp_off, out_off)) return false;
   return true;
 }
@@ -157,6 +187,7 @@ bool stores_saved_value(const SsaFunction& fn, const IrInst& ins) {
 bool unknown_stack_args_may_read_store(const SsaFunction& fn, const IrInst& call,
                                         const SsaCallRegSnapshot* snap, bool check_all_stores) {
   if (!snap || snap->sp >= fn.num_insts) return true;
+  CachedCallSpProof call_sp_proof(fn, snap->sp);
   constexpr uint32_t cap = 256u;
   uint32_t pending[cap], seen[cap], np = 1u, ns = 0u;
   pending[0] = call.mem_token;
@@ -173,13 +204,13 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, const IrInst& call
     if (v.op == OP_PARAM && v.reg_class == REG_CLASS_MEM) continue;
     if (is_stack_store(fn, v) && (check_all_stores || stores_saved_value(fn, v))) {
       int64_t off = 0, end = 0;
-      if (!v.mem_bytes || !resolve_sp_relative_offset(fn, v.src0, snap->sp, &off, true) ||
+      if (!v.mem_bytes || !resolve_sp_relative_offset(fn, v.src0, snap->sp, &off, &call_sp_proof) ||
           __builtin_add_overflow(off, static_cast<int64_t>(v.mem_bytes), &end)) return true;
       if (end > 0 && memory_store_may_reach(
               fn.insts, fn.num_insts, fn.phi_args, fn.num_phi_args, call.mem_token, id,
               off < 0 ? 0 : off, end,
               [&](uint32_t addr, int64_t* offset) {
-                return resolve_sp_relative_offset(fn, addr, snap->sp, offset, true);
+                return resolve_sp_relative_offset(fn, addr, snap->sp, offset, &call_sp_proof);
               })) return true;
     }
     if (v.op == OP_PHI) {

@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "../include/hex_abi.hpp"
@@ -986,7 +987,52 @@ static void test_darwin_variadic_partial_overwrite() {
   }
 }
 
+static void test_unknown_stack_store_from_distinct_sp_join() {
+  struct Case {
+    uint32_t first_arm;
+    uint32_t store;
+    uint32_t call_sp;
+    bool unknown;
+  };
+  const Case cases[] = {
+      {0xd10083ffu, 0xf9000ff3u, 0x910003bfu, false}, // store [-8, 0)
+      {0xd10043ffu, 0xf9000ff3u, 0x910003bfu, true},  // one arm stores [+8, +16)
+      {0xd10083ffu, 0xf801c3f3u, 0x910003bfu, true},  // store [-4, +4)
+      {0xd10083ffu, 0xf90013f3u, 0x910003bfu, true},  // store [0, +8)
+      {0xd10083ffu, 0xf9000ff3u, 0x910083ffu, false}, // existing same-root proof
+  };
+  for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    const Case& c = cases[i];
+    const uint32_t words[] = {
+        0xa9bf7bfdu, 0x910003fdu, 0xb4000060u, c.first_arm, 0x14000003u,
+        0xd10043ffu, 0xd10043ffu, c.store, c.call_sp, 0x94000037u,
+        0x910003bfu, 0xa8c17bfdu, 0xd65f03c0u,
+    };
+    Built b{};
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    b.site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    if (build_and_optimize_arm64_ssa(b.ssa_arena, words, sizeof(words) / sizeof(words[0]),
+                                    kBase, &opts, &b.fn) != HEX_OK ||
+        materialize_ssa_call_sites(b.fn, Arm64AbiVariant::AAPCS64, nullptr,
+                                   b.site_arena, &b.table) != HEX_OK ||
+        b.table.count != 1u) {
+      std::fprintf(stderr, "store-SP join fixture %zu failed to build\n", i);
+      std::abort();
+    }
+    const auto& site = b.table.sites[0];
+    if (site.target != kBase + 0x100u || site.has_proto || !site.partial ||
+        site.arg_count != 0u || site.unprototyped_stack_args_unknown != c.unknown) {
+      std::fprintf(stderr, "store-SP join fixture %zu: wrong call evidence\n", i);
+      std::abort();
+    }
+  }
+}
+
 int main() {
+  test_unknown_stack_store_from_distinct_sp_join();
   test_three_int_args(false);
   test_three_int_args(true);
   test_five_int_args(false);
