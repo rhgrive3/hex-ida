@@ -245,6 +245,22 @@ test('post-shift sign correction retains signed division and logical shifts are 
   }
 });
 
+test('integer signed operations cast complete logical-shift operands at the architectural width', () => {
+  const a = regNode('x0'), b = regNode('x1');
+  for (const bits of [32, 64]) {
+    const q = bin('shr', b, constNode(1n), bits);
+    for (const op of ['sdiv', 'srem', 'smod']) {
+      const rendered = render(bin(op, a, q, bits));
+      assert.ok(rendered.includes('(int' + bits + '_t)(x0)'), rendered);
+      assert.ok(rendered.includes('(int' + bits + '_t)((uint' + bits + '_t)(x1) >> 1)'), rendered);
+    }
+    const comparison = render({ k:'sel', cc:'lt', cmp:{ op:'cmp', bits, a, b:q },
+      a:constNode(1n), b:constNode(0n) });
+    assert.ok(comparison.includes('(int' + bits + '_t)(x0) < (int' + bits + '_t)((uint' + bits + '_t)(x1) >> 1)'), comparison);
+    assert.equal(BigInt.asIntN(bits, -8n) / BigInt.asIntN(bits, BigInt.asUintN(bits, 4n) >> 1n), -4n);
+  }
+});
+
 test('negative magic: exact factors, mixed shifts and repeated sign additions retain their semantics', () => {
   const input = { k: 'un', op: 'sxt64', a: { k: 'un', op: 'sxt32', a: regNode('x0') } };
   const exact = bin('mul', input, constNode(-0x40000000n), 64);

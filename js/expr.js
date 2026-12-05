@@ -1806,17 +1806,37 @@ function emit(n, prec, o, depth) {
         return n.op + '(' + emit(n.a, 0, o, depth + 1) + ', ' + emit(n.b, 0, o, depth + 1) + ')';
       }
       const p = PREC[n.op] || 9;
+      const bits = n.bits === 32 ? 32 : 64;
+      const signedOp = n.op === 'sdiv' || n.op === 'smod' || n.op === 'srem';
+      const unsignedOp = n.op === 'udiv' || n.op === 'umod' || n.op === 'urem';
       const la = n.op === 'shr'
-        ? '(uint' + (n.bits || 64) + '_t)(' + emit(n.a, 0, o, depth + 1) + ')'
+        ? '(uint' + bits + '_t)(' + emit(n.a, 0, o, depth + 1) + ')'
+        : signedOp || n.op === 'sar' ? emitIntegerOperand(n.a, bits, true, o, depth + 1)
+        : unsignedOp ? emitIntegerOperand(n.a, bits, false, o, depth + 1)
         : emit(n.a, p, o, depth + 1);
       if (o._budget) o._budget.chars += la?.length ?? 0;
-      const rb = emit(n.b, p + 1, o, depth + 1);
+      const rb = signedOp || unsignedOp
+        ? emitIntegerOperand(n.b, bits, signedOp, o, depth + 1)
+        : emit(n.b, p + 1, o, depth + 1);
       if (o._budget) o._budget.chars += rb?.length ?? 0;
       const t = la + ' ' + (SYM[n.op] || n.op) + ' ' + rb;
       return p < prec ? '(' + t + ')' : t;
     }
     default: return '0 /* unknown */';
   }
+}
+
+// C's usual arithmetic conversions must not choose the signedness of an
+// architectural operation. Cast the complete operand, not its first token.
+function emitIntegerOperand(n, bits, signed, o, depth) {
+  const v = constOf(n);
+  // Small literals have an int type and cannot turn a signed operation unsigned.
+  // The nonliteral operand supplies the width; keep common divisors readable.
+  if (signed && v != null && v >= -2147483647n && v <= 2147483647n) {
+    return emit(n, 11, o, depth);
+  }
+  const ty = (signed ? 'int' : 'uint') + bits + '_t';
+  return '(' + ty + ')(' + emit(n, 0, o, depth) + ')';
 }
 
 function emitUn(n, prec, o, depth) {
@@ -1919,7 +1939,6 @@ function condSymbol(cc, cmp, o, depth) {
   if (cmp && cmp.a) {
     const isFp = cmp.op === 'fcmp' || cmp.op === 'fcmpe';
     const bits = Number(cmp.bits) === 32 ? 32 : 64;
-    const is32 = bits === 32 && !isFp;
     if (cc === 'mi' || cc === 'pl') {
       if (isFp) {
         const lhs = emit(cmp.a, 7, o, depth + 1);
@@ -1951,9 +1970,9 @@ function condSymbol(cc, cmp, o, depth) {
       const rhs = unsignedCast + (cmp.b ? emit(cmp.b, 11, o, depth + 1) : '0');
       return lhs + ' ' + unsignedOps[cc] + ' ' + rhs;
     }
-    if (is32 && (cc === 'lt' || cc === 'le' || cc === 'gt' || cc === 'ge')) {
-      const aStr = constOf(cmp.a) != null ? emit(cmp.a, 7, o, depth + 1) : '(int32)(' + emit(cmp.a, 0, o, depth + 1) + ')';
-      const bStr = !cmp.b ? '0' : (constOf(cmp.b) != null ? emit(cmp.b, 8, o, depth + 1) : '(int32)(' + emit(cmp.b, 0, o, depth + 1) + ')');
+    if (!isFp && (cc === 'lt' || cc === 'le' || cc === 'gt' || cc === 'ge')) {
+      const aStr = emitIntegerOperand(cmp.a, bits, true, o, depth + 1);
+      const bStr = cmp.b ? emitIntegerOperand(cmp.b, bits, true, o, depth + 1) : '0';
       return aStr + ' ' + ops[cc] + ' ' + bStr;
     }
     return emit(cmp.a, 7, o, depth + 1) + ' ' + (ops[cc] || cc) + ' ' +
