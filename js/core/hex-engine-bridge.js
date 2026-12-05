@@ -4446,31 +4446,37 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
     return false;
   };
 
-  const writableSpanEnd = (pageVa) => {
-    let maxEnd = 0;
+  const writableSpanEnd = (pageVa, requiredLen) => {
+    // A nearby writable mapping is not by itself evidence that it belongs
+    // to the same object. Extend only ranges connected to the actual access.
+    const ranges = [];
     if (loadSegs) {
-      for (let i = 0; i < loadSegs.length; i += 1) {
-        const seg = loadSegs[i];
-        if ((seg.flags & 2) === 0) continue;
-        const segEnd = seg.vaddr + seg.memsz;
-        if (segEnd > pageVa && seg.vaddr <= pageVa + 65536n) {
-          const span = Number(segEnd - pageVa);
-          if (span > maxEnd) maxEnd = span;
+      for (const seg of loadSegs) {
+        if ((seg.flags & 2) !== 0 && seg.memsz > 0n) {
+          ranges.push([seg.vaddr, seg.vaddr + seg.memsz]);
         }
       }
     }
     if (elfInfo) {
-      for (let i = 0; i < elfInfo.secs.length; i += 1) {
-        const sec = elfInfo.secs[i];
-        if (sec.size <= 0n || ((sec.flags & 1n) === 0n && sec.type !== 8)) continue;
-        const secEnd = sec.addr + sec.size;
-        if (secEnd > pageVa && sec.addr <= pageVa + 65536n) {
-          const span = Number(secEnd - pageVa);
-          if (span > maxEnd) maxEnd = span;
+      for (const sec of elfInfo.secs) {
+        if (sec.size > 0n && ((sec.flags & 1n) !== 0n || sec.type === 8)) {
+          ranges.push([sec.addr, sec.addr + sec.size]);
         }
       }
     }
-    return maxEnd;
+    ranges.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+    let end = pageVa + BigInt(requiredLen);
+    let extended = false;
+    for (const [start, stop] of ranges) {
+      if (stop <= pageVa) continue;
+      if (start > end) break;
+      if (stop > end) {
+        end = stop;
+        extended = true;
+        if (end - pageVa > 65536n) return 65537;
+      }
+    }
+    return extended ? Number(end - pageVa) : 0;
   };
 
   const fullBackingSpanFrom = (pageVa) => {
@@ -4733,7 +4739,7 @@ export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes
       continue;
     }
 
-    const wrSpan = writableSpanEnd(pageVa);
+    const wrSpan = writableSpanEnd(pageVa, Math.max(maxExactNeeded, dynSpan));
     if (wrSpan > 65536) {
       unresolvedUnkCount += 1;
       continue;

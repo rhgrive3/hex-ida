@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 
 #include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_c_validate.hpp"
@@ -353,6 +354,54 @@ static void test_ccmp_flags_and_shrink_wrapped_callee_saved() {
 }
 
 
+static void test_mixed_phi_store_preserves_callee_input() {
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+  IrInst insts[16]{};
+  insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[1] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 1u, 64u);
+  insts[2] = make_inst(OP_CALLEE_SAVED, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 19u, 64u);
+  insts[3] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_SP, kSlotSP, 64u);
+  insts[4] = make_inst(OP_PHI, 3u, 0x1010ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+  insts[4].phi_off = 0u;
+  insts[4].phi_cnt = 2u;
+  insts[5] = make_inst(OP_MEM_STORE, 3u, 0x1014ULL, REG_CLASS_MEM, 0u, 64u);
+  insts[5].src0 = 3u;
+  insts[5].src1 = 4u;
+  insts[5].mem_bytes = 8u;
+  insts[6] = make_inst(OP_MEM_LOAD, 3u, 0x1018ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[6].src0 = 3u;
+  insts[6].mem_token = 5u;
+  insts[6].mem_bytes = 8u;
+  uint32_t inst_count = 7u;
+  const PhiArg phi_args[2] = {{1u, 2u}, {2u, 1u}};
+  uint64_t block_addrs[4] = {0x1000ULL, 0x1004ULL, 0x1008ULL, 0x1010ULL};
+  BlockTerm terms[4] = {
+    {TERM_COND_ZERO, 64u, 0u, 0u, 0u, 1, 2, 0x1000ULL},
+    {TERM_BR, 0u, 0u, 0u, kNoVal, 3, -1, 0x1004ULL},
+    {TERM_BR, 0u, 0u, 0u, kNoVal, 3, -1, 0x1008ULL},
+    {TERM_RET, 64u, 0u, 0u, 6u, -1, -1, 0x101cULL},
+  };
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &inst_count;
+  in.inst_cap = 16u;
+  in.phi_args = phi_args;
+  in.phi_arg_count = 2u;
+  in.block_terms = terms;
+  in.block_count = 4u;
+  in.block_addrs = block_addrs;
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = 0x1000ULL;
+  cfg.ret_type = CType::u(64u);
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  CHECK(res.printed.text != nullptr);
+  CHECK(contains_str(res.printed.text, "in_x19"));
+  CHECK(!contains_str(res.printed.text, "saved_x19"));
+}
+
 static void test_128bit_q_reg_ldp_stp_ldr_str_no_double_truncation() {
   static uint8_t arena_buf[256 * 1024];
   hex::Arena arena;
@@ -523,6 +572,26 @@ static void test_fp_long_double_fp16_hva_and_single_vec64_returns() {
   CHECK(contains_str(c, "hex_vec64_t"));
 }
 
+// Private, atomically created directory. Fixed names inside it are safe;
+// never interpolate an untrusted TMPDIR into a shell command.
+struct AbiTempFiles {
+  char dir[32] = "/tmp/hex-abi-XXXXXX";
+  char c_path[64]{};
+  char s_path[64]{};
+  AbiTempFiles() {
+    CHECK(::mkdtemp(dir) != nullptr);
+    std::snprintf(c_path, sizeof(c_path), "%s/input.c", dir);
+    std::snprintf(s_path, sizeof(s_path), "%s/output.s", dir);
+  }
+  ~AbiTempFiles() {
+    std::remove(c_path);
+    std::remove(s_path);
+    ::rmdir(dir);
+  }
+  AbiTempFiles(const AbiTempFiles&) = delete;
+  AbiTempFiles& operator=(const AbiTempFiles&) = delete;
+};
+
 static void test_hex_vec64_typedef_and_aarch64_recompile() {
   static uint8_t arena_buf[256 * 1024];
   hex::Arena arena;
@@ -565,12 +634,9 @@ static void test_hex_vec64_typedef_and_aarch64_recompile() {
   CHECK(contains_str(c, "typedef unsigned char hex_vec64_t __attribute__((vector_size(8)));"));
   CHECK(contains_str(c, "hex_vec64_t sub_1000(hex_vec64_t"));
 
-  const char* tmp_dir = std::getenv("TMPDIR");
-  if (!tmp_dir || tmp_dir[0] == '\0') tmp_dir = "/tmp";
-  char c_path[512];
-  char s_path[512];
-  std::snprintf(c_path, sizeof(c_path), "%s/hex_vec64_recompile.c", tmp_dir);
-  std::snprintf(s_path, sizeof(s_path), "%s/hex_vec64_recompile.s", tmp_dir);
+  AbiTempFiles tmp;
+  const char* c_path = tmp.c_path;
+  const char* s_path = tmp.s_path;
   FILE* fp = std::fopen(c_path, "wb");
   CHECK(fp != nullptr);
   std::fwrite(c, 1u, res.printed.text_len, fp);
@@ -647,12 +713,9 @@ static void test_hex_vec128_typedef_and_aarch64_q0_abi() {
   CHECK(contains_str(c, "hex_vec128_t sub_1000(hex_vec128_t"));
 
   // Real AArch64 GCC ABI verification: hex_vec128_t returns in q0 (not x0/x1)
-  const char* tmp_dir = std::getenv("TMPDIR");
-  if (!tmp_dir || tmp_dir[0] == '\0') tmp_dir = "/tmp";
-  char c_path[512];
-  char s_path[512];
-  std::snprintf(c_path, sizeof(c_path), "%s/hex_vec128_q0.c", tmp_dir);
-  std::snprintf(s_path, sizeof(s_path), "%s/hex_vec128_q0.s", tmp_dir);
+  AbiTempFiles tmp;
+  const char* c_path = tmp.c_path;
+  const char* s_path = tmp.s_path;
   FILE* fp = std::fopen(c_path, "wb");
   CHECK(fp != nullptr);
   std::fwrite(c, 1u, res.printed.text_len, fp);
@@ -682,6 +745,7 @@ int main() {
   test_gpr2_and_hfa_return_types();
   test_ambiguous_variadic_order_is_rejected();
   test_ccmp_flags_and_shrink_wrapped_callee_saved();
+  test_mixed_phi_store_preserves_callee_input();
   test_128bit_q_reg_ldp_stp_ldr_str_no_double_truncation();
   test_fp_long_double_fp16_hva_and_single_vec64_returns();
   test_hex_vec64_typedef_and_aarch64_recompile();

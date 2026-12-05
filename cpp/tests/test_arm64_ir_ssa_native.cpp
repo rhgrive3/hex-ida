@@ -847,6 +847,22 @@ int main() {
     ++g_checks;
   }
 
+  // A comparison-only loaded w0 must not hide explicit scalar FP moves at both exits.
+  {
+    const uint32_t prog[] = {
+        0xB9400000u,  // ldr w0, [x0]
+        0x7100001Fu,  // cmp w0, #0
+        0x54000060u,  // b.eq +3
+        0x1E604020u,  // fmov d0, d1
+        enc_ret(),
+        0x1E604040u,  // fmov d0, d2
+        enc_ret(),
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 7u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 64u);
+    ++g_checks;
+  }
+
   // P1-2 regression 4: movi v0.2d, #0 (ARR_2D) is not shrunk to 64-bit scalar
   {
     const uint32_t prog[] = {

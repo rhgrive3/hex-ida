@@ -2945,6 +2945,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             if (!uses_cur) continue;
             if (ui.op == OP_MEM_STORE && ui.src1 == cur && ui.src0 != cur &&
                 is_proven_stack_addr(ui.src0)) {
+              // Match the store-elision predicate below. A PHI may carry
+              // a real input into a store that remains in the emitted C.
+              if (follow_copies(input.insts, inst_count, ui.src1) != cs_idx) {
+                only_spills = false;
+                break;
+              }
               saw_spill = true;
               continue;
             }

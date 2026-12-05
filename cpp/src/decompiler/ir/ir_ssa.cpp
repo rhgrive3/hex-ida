@@ -3086,7 +3086,9 @@ HexStatus build_arm64_ssa(
           const bool v0_after_x0 = (x0_ins.block != b) || (ret_vec[b] > x0_id);
           const bool rv_ok = (ret_vec[b] < out->num_insts) &&
               (out->insts[ret_vec[b]].block == b) &&
-              is_scalar_fp_compute(out->insts[ret_vec[b]].op) &&
+              (is_scalar_fp_compute(out->insts[ret_vec[b]].op) ||
+               (x0_ins.op == OP_MEM_LOAD && out->insts[ret_vec[b]].op == OP_FP_MOV &&
+                out->insts[ret_vec[b]].subop == FP_MOV_REG)) &&
               (((non_ret_used[ret_vec[b] >> 5u] >> (ret_vec[b] & 31u)) & 1u) == 0u);
           is_scratch = is_reload_or_const && x0_flag_only && v0_after_x0 && rv_ok;
         }

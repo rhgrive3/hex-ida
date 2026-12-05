@@ -3102,7 +3102,7 @@ function structureGuardedCountdownLoops(out) {
     const guardM = /^if\s*\(\s*(?:\(\s*(?:int32_t|int)\s*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(<|<=)\s*(-?\d+)\s*\)$/.exec(guardIf.code);
     if (!guardM || guardM[1] !== X) continue;
     const G = guardM[2] === '<' ? Number(guardM[3]) : Number(guardM[3]) + 1;
-    let step = null, castPrefix = '', B = null, innerEnd = -1, exitRetRec = null;
+    let step = null, castPrefix = '', B = null, boundLiteral = null, innerEnd = -1, exitRetRec = null;
     if (isWhile1) {
       if (cl - w < 4) continue;
       const decRec = out[cl - 3], exitIfRec = out[cl - 2], retRec = out[cl - 1];
@@ -3112,7 +3112,8 @@ function structureGuardedCountdownLoops(out) {
       const exitM = new RegExp(`^if\\s*\\(\\s*(\\(\\s*(?:int32_t|int)\\s*\\)\\s*)?${V}\\s*(<|<=)\\s*(-?\\d+)\\s*\\)$`).exec(exitIfRec.code);
       if (!exitM) continue;
       castPrefix = exitM[1] ? exitM[1].replace(/\s+/g, '') : '';
-      B = exitM[2] === '<' ? Number(exitM[3]) : Number(exitM[3]) + 1;
+      boundLiteral = Number(exitM[3]);
+      B = exitM[2] === '<' ? boundLiteral : boundLiteral + 1;
       innerEnd = cl - 3; exitRetRec = retRec;
     } else {
       if (cl - loopBodyStart < 1) continue;
@@ -3126,13 +3127,23 @@ function structureGuardedCountdownLoops(out) {
       const whileM = whileRe.exec(out[whileRecIdx].code);
       if (!whileM) continue;
       castPrefix = whileM[1] ? whileM[1].replace(/\s+/g, '') : '';
-      B = whileM[2] === '>=' ? Number(whileM[3]) : Number(whileM[3]) + 1;
+      boundLiteral = Number(whileM[3]);
+      B = whileM[2] === '>=' ? boundLiteral : boundLiteral + 1;
       innerEnd = cl - 1;
     }
 
     if (B == null || B > G + C) continue;
     const { map: tyMap, sIdx, eIdx } = fnTypesAt(w), tx = tyMap.get(X), tv = tyMap.get(V), gCast = /\(\s*(?:int32_t|int)\s*\)/.test(guardIf.code);
     if (!tx || !tv || tx.signed !== tv.signed || tx.bits !== tv.bits || (C > 0 && !tx.signed) || (gCast || tx.signed) !== (Boolean(castPrefix) || tv.signed) || (gCast ? 32 : tx.bits) !== (castPrefix ? 32 : tv.bits)) continue;
+    // Restrict the comparison rewrite to literal bounds whose C conversion is known.
+    // In unsigned comparisons, -1 is converted to the unsigned maximum, not to
+    // a mathematical -1. Normalizing > -1 to >= 0 would change termination.
+    const guardLiteral = Number(guardM[3]);
+    if (![guardLiteral, boundLiteral, G, B, C, step].every(Number.isSafeInteger)) continue;
+    const effectiveUnsigned = !castPrefix && !tv.signed && tv.bits >= 32;
+    if (effectiveUnsigned && (guardLiteral < 0 || boundLiteral < 0 ||
+        guardLiteral > 0x7fffffff || boundLiteral > 0x7fffffff ||
+        G > 0x7fffffff || B > 0x7fffffff)) continue;
     const addrRe = new RegExp(`&\\s*${V}\\b`);
     let safe = true;
     for (let k = sIdx; k < eIdx && safe; k++) if (!out[k].removed && addrRe.test(out[k].code)) safe = false;

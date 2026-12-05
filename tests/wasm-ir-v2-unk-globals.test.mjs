@@ -189,3 +189,25 @@ test('6. Valid writable .data + .bss materializes mutable uint8_t array with zer
   assert.ok(res.text.includes('static uint8_t unk_20000[1024]'));
   assert.ok(!res.text.includes('static const uint8_t unk_20000'));
 });
+
+
+test('7. Disconnected writable PT_LOAD does not extend a read-only constant', () => {
+  const start = 64 + 2 * 56;
+  const { buf } = buildMinimalElf64({
+    phdrs: [
+      { type: 1, flags: 4, offset: start, vaddr: 0x1000, filesz: 64, memsz: 64 },
+      { type: 1, flags: 6, offset: start + 64, vaddr: 0x2000, filesz: 64, memsz: 64 },
+    ],
+    payload: new Uint8Array(128).fill(0x2a),
+  });
+  const code = '#include <stdint.h>\nuint32_t f(void) { return *(uint32_t *)unk_1000; }\n';
+  const res = materializeIrV2UnkGlobals(code, { fileBytes: buf });
+  assert.equal(res.unresolvedUnkCount, 0);
+  assert.ok(res.addedLines > 0);
+  const invalid = materializeIrV2UnkGlobals(
+    '#include <stdint.h>\nuint32_t f(void) { return *(uint32_t *)(unk_1000 + 0x1000); }\n',
+    { fileBytes: buf },
+  );
+  assert.ok(invalid.unresolvedUnkCount > 0);
+  assert.equal(invalid.addedLines, 0);
+});

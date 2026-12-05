@@ -110,3 +110,25 @@ test('structures clean provable countdown loop without wraparound', () => {
   assert.match(code, /for\s*\(\s*v = x;\s*v >= 1;\s*v -= 1\s*\)/);
   assert.doesNotMatch(code, /\bdo\b/);
 });
+
+
+test('preserves unsigned countdown compared with a negative literal', () => {
+  const input = [
+    'typedef __UINT32_TYPE__ uint32_t;',
+    'uint32_t f(uint32_t x)',
+    '{',
+    '    uint32_t v;',
+    '    uint32_t acc = 0;',
+    '    if (x < 1) return 0;',
+    '    v = x;',
+    '    do {',
+    '        acc += v;',
+    '        v -= 1;',
+    '    } while (v > -1);',
+    '    return acc;',
+    '}',
+  ].join('\n');
+  const { code } = idaStyleText(input);
+  assert.match(code, /\bdo\b/);
+  assert.doesNotMatch(code, /\bfor\s*\(/);
+});
