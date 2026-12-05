@@ -313,6 +313,7 @@ enum IrMemFlags : uint8_t {
   IR_MEM_VOLATILE = 1u << 4u,
   IR_MEM_LITERAL = 1u << 5u,
   IR_MEM_FRAME_RECORD = 1u << 6u,  // ARM64 entry FP/LR pair
+  IR_MEM_CALLEE_SPILL = 1u << 7u,  // Proven callee-saved spill store / matching restore load
 };
 
 enum IrCallArgFlags : uint16_t {

@@ -23,6 +23,7 @@
 #include "abi/arm64_abi_classifier.hpp"
 #include "decompiler/ir/ir_call_abi.hpp"
 #include "decompiler/ir/ir_core.hpp"
+#include "decompiler/ir/ir_sp_analysis.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
 #include "decompiler/ir/ir_types.hpp"
 #include "hex_abi.hpp"
@@ -71,6 +72,16 @@ bool memory_store_may_reach(const IrInst* insts, uint32_t inst_count,
     }
   }
   return false;
+}
+
+template <typename ResolveOffset>
+inline bool memory_store_may_reach(const IrInst* insts, uint32_t inst_count,
+                                   const PhiArg* phi_args, uint32_t phi_count,
+                                   uint32_t token, uint32_t store, int64_t lo, int64_t hi,
+                                   ResolveOffset&& resolve_offset, MemSsaScratch& ms) {
+  return memory_store_may_reach_fast(
+      insts, inst_count, phi_args, phi_count, token, store, lo, hi,
+      static_cast<ResolveOffset&&>(resolve_offset), ms);
 }
 
 // Caller-supplied prototype resolver.

@@ -987,6 +987,548 @@ static void test_darwin_variadic_partial_overwrite() {
   }
 }
 
+static inline uint32_t enc_sub_sp(uint32_t imm12) {
+  return 0xD10003FFu | ((imm12 & 0xFFFu) << 10u);
+}
+static inline uint32_t enc_add_sp(uint32_t imm12) {
+  return 0x910003FFu | ((imm12 & 0xFFFu) << 10u);
+}
+static inline uint32_t enc_add_x_sp(uint32_t rd, uint32_t imm12) {
+  return 0x910003E0u | ((imm12 & 0xFFFu) << 10u) | (rd & 31u);
+}
+static inline uint32_t enc_add_x_imm(uint32_t rd, uint32_t rn, uint32_t imm12) {
+  return 0x91000000u | ((imm12 & 0xFFFu) << 10u) | ((rn & 31u) << 5u) | (rd & 31u);
+}
+static inline uint32_t enc_mov_x(uint32_t rd, uint32_t rm) {
+  return 0xAA0003E0u | ((rm & 31u) << 16u) | (rd & 31u);
+}
+static inline uint32_t enc_str_x_sp(uint32_t rt, uint32_t imm_bytes) {
+  return 0xF90003E0u | (((imm_bytes / 8u) & 0xFFFu) << 10u) | (rt & 31u);
+}
+static inline uint32_t enc_ldr_x_sp(uint32_t rt, uint32_t imm_bytes) {
+  return 0xF94003E0u | (((imm_bytes / 8u) & 0xFFFu) << 10u) | (rt & 31u);
+}
+static inline uint32_t enc_str_x_rn(uint32_t rt, uint32_t rn) {
+  return 0xF9000000u | ((rn & 31u) << 5u) | (rt & 31u);
+}
+static inline uint32_t enc_str_x_pre(uint32_t rt, uint32_t rn, int32_t imm9) {
+  return 0xF8000C00u | ((static_cast<uint32_t>(imm9) & 0x1FFu) << 12u) | ((rn & 31u) << 5u) | (rt & 31u);
+}
+static inline uint32_t enc_ldr_x_post(uint32_t rt, uint32_t rn, int32_t imm9) {
+  return 0xF8400400u | ((static_cast<uint32_t>(imm9) & 0x1FFu) << 12u) | ((rn & 31u) << 5u) | (rt & 31u);
+}
+static inline uint32_t enc_stp_x_pre(uint32_t rt, uint32_t rt2, uint32_t rn, int32_t imm_bytes) {
+  return 0xA9800000u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15u) |
+         ((rt2 & 31u) << 10u) | ((rn & 31u) << 5u) | (rt & 31u);
+}
+static inline uint32_t enc_ldp_x_post(uint32_t rt, uint32_t rt2, uint32_t rn, int32_t imm_bytes) {
+  return 0xA8C00000u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15u) |
+         ((rt2 & 31u) << 10u) | ((rn & 31u) << 5u) | (rt & 31u);
+}
+static inline uint32_t enc_stp_x_off(uint32_t rt, uint32_t rt2, uint32_t rn, int32_t imm_bytes) {
+  return 0xA9000000u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15u) |
+         ((rt2 & 31u) << 10u) | ((rn & 31u) << 5u) | (rt & 31u);
+}
+static inline uint32_t enc_ldp_x_off(uint32_t rt, uint32_t rt2, uint32_t rn, int32_t imm_bytes) {
+  return 0xA9400000u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15u) |
+         ((rt2 & 31u) << 10u) | ((rn & 31u) << 5u) | (rt & 31u);
+}
+static inline uint32_t enc_stp_d_pre(uint32_t dt, uint32_t dt2, uint32_t rn, int32_t imm_bytes) {
+  return 0x6D800000u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15u) |
+         ((dt2 & 31u) << 10u) | ((rn & 31u) << 5u) | (dt & 31u);
+}
+static inline uint32_t enc_ldp_d_post(uint32_t dt, uint32_t dt2, uint32_t rn, int32_t imm_bytes) {
+  return 0x6CC00000u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15u) |
+         ((dt2 & 31u) << 10u) | ((rn & 31u) << 5u) | (dt & 31u);
+}
+static inline uint32_t enc_stp_q_pre(uint32_t qt, uint32_t qt2, uint32_t rn, int32_t imm_bytes) {
+  return 0xAD800000u | ((static_cast<uint32_t>(imm_bytes / 16) & 0x7Fu) << 15u) |
+         ((qt2 & 31u) << 10u) | ((rn & 31u) << 5u) | (qt & 31u);
+}
+static inline uint32_t enc_ldp_q_post(uint32_t qt, uint32_t qt2, uint32_t rn, int32_t imm_bytes) {
+  return 0xACC00000u | ((static_cast<uint32_t>(imm_bytes / 16) & 0x7Fu) << 15u) |
+         ((qt2 & 31u) << 10u) | ((rn & 31u) << 5u) | (qt & 31u);
+}
+static inline uint32_t enc_movi_q_zero(uint32_t q) {
+  return 0x6F00E400u | (q & 31u);
+}
+static inline uint32_t enc_cbz(uint32_t rt, int32_t delta_words) {
+  return 0xB4000000u | ((static_cast<uint32_t>(delta_words) & 0x7FFFFu) << 5u) | (rt & 31u);
+}
+static inline uint32_t enc_brk(uint32_t imm16) {
+  return 0xD4200000u | ((imm16 & 0xFFFFu) << 5u);
+}
+
+static void build_unproto(Built& b, const uint32_t* words, uint32_t n, bool optimize,
+                          Arm64AbiVariant variant = Arm64AbiVariant::AAPCS64) {
+  b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  b.site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  b.fn = SsaFunction{};
+  SsaBuildOptions opts{};
+  opts.run_optimize = optimize;
+  opts.preserve_unprototyped_call_args = true;
+  opts.darwin_abi = (variant == Arm64AbiVariant::DARWIN_ARM64 ||
+                     variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+  CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, words, n, kBase, &opts, &b.fn) == HEX_OK);
+  b.table = SsaCallAbiTable{};
+  CHECK(materialize_ssa_call_sites(b.fn, variant, nullptr, b.site_arena, &b.table) == HEX_OK);
+}
+
+static uint32_t count_mem_flags_at_pc(const SsaFunction& fn, IrOp op, uint32_t word_idx, uint8_t mask,
+                                      bool allow_dead = false) {
+  const uint64_t pc = pc_of(word_idx);
+  uint32_t cnt = 0u;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if ((!ins.dead || allow_dead) && ins.op == op && ins.pc == pc && (ins.mem_flags & mask) == mask) ++cnt;
+  }
+  return cnt;
+}
+
+static uint32_t count_any_mem_flags_at_pc(const SsaFunction& fn, IrOp op, uint32_t word_idx, uint8_t mask) {
+  const uint64_t pc = pc_of(word_idx);
+  uint32_t cnt = 0u;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.op == op && ins.pc == pc && (ins.mem_flags & mask) != 0u) ++cnt;
+  }
+  return cnt;
+}
+
+static void test_callee_saved_spill_marking() {
+  // 1a. Pre-index stp x29, x30, [sp, #-32]! + str x19, [sp, #16] + bl + restore -> proven.
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -32),  // 0
+        enc_str_x_sp(19u, 16u),             // 1
+        enc_add_x_sp(29u, 0u),              // 2: mov x29, sp
+        enc_movz(19u, 7u),                  // 3
+        enc_bl(16),                         // 4
+        enc_ldr_x_sp(19u, 16u),             // 5
+        enc_ldp_x_post(29u, 30u, 31u, 32),  // 6
+        enc_ret(),                          // 7
+    };
+    Built b_unopt;
+    build_unproto(b_unopt, prog, 8u, false);
+    CHECK(count_mem_flags_at_pc(b_unopt.fn, OP_MEM_STORE, 0u, IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD) == 2u);
+    CHECK(count_mem_flags_at_pc(b_unopt.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 1u);
+    CHECK(count_mem_flags_at_pc(b_unopt.fn, OP_MEM_LOAD, 5u, IR_MEM_CALLEE_SPILL) == 1u);
+    CHECK(count_mem_flags_at_pc(b_unopt.fn, OP_MEM_LOAD, 6u, IR_MEM_CALLEE_SPILL) == 2u);
+
+    Built b;
+    build_unproto(b, prog, 8u, true);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD) == 2u);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 1u);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 5u, IR_MEM_CALLEE_SPILL, true) == 1u);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 6u, IR_MEM_CALLEE_SPILL, true) == 2u);
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 1b. sub sp, sp, #32 + offset stp x29, x30, [sp, #16] -> proven frame record & spill.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1
+        enc_add_x_sp(29u, 16u),             // 2
+        enc_bl(16),                         // 3
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 4
+        enc_add_sp(32u),                    // 5
+        enc_ret(),                          // 6
+    };
+    Built b;
+    build_unproto(b, prog, 7u, true);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD) == 2u);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL, true) == 2u);
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 1c. Single str x19, [sp, #-16]! / ldr x19, [sp], #16 -> proven spill (NOT frame record).
+  {
+    const uint32_t prog[] = {
+        enc_str_x_pre(19u, 31u, -16),       // 0
+        enc_movz(19u, 9u),                  // 1
+        enc_bl(16),                         // 2
+        enc_ldr_x_post(19u, 31u, 16),       // 3
+        enc_ret(),                          // 4
+    };
+    Built b;
+    build_unproto(b, prog, 5u, true);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_CALLEE_SPILL) == 1u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_FRAME_RECORD) == 0u);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 3u, IR_MEM_CALLEE_SPILL, true) == 1u);
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 1d. FP callee-saved stp d8, d9, [sp, #-16]! across bl (CLOBBER_KEEP_LO64) -> proven spill.
+  {
+    const uint32_t prog[] = {
+        enc_stp_d_pre(8u, 9u, 31u, -16),    // 0
+        enc_fmov_d_x(8u, 0u),               // 1
+        enc_bl(16),                         // 2
+        enc_ldp_d_post(8u, 9u, 31u, 16),    // 3
+        enc_ret(),                          // 4
+    };
+    Built b;
+    build_unproto(b, prog, 5u, true);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_CALLEE_SPILL) == 2u);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 3u, IR_MEM_CALLEE_SPILL, true) == 2u);
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 1e. SIMD callee-saved stp q8, q9, [sp, #-32]! + movi v8.2d, #0 + bl + ldp q8, q9 -> proven spill.
+  {
+    const uint32_t prog[] = {
+        enc_stp_q_pre(8u, 9u, 31u, -32),    // 0
+        enc_movi_q_zero(8u),                // 1
+        enc_bl(16),                         // 2
+        enc_ldp_q_post(8u, 9u, 31u, 32),    // 3
+        enc_ret(),                          // 4
+    };
+    Built b;
+    build_unproto(b, prog, 5u, true);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_CALLEE_SPILL) == 2u);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 3u, IR_MEM_CALLEE_SPILL, true) == 2u);
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 1f. Shrink-wrapped spill in block b != 0 -> proven spill.
+  {
+    const uint32_t prog[] = {
+        enc_cbz(0u, 6),                     // 0 -> 6 (early return)
+        enc_str_x_pre(19u, 31u, -16),       // 1 (b != 0)
+        enc_movz(19u, 5u),                  // 2
+        enc_bl(16),                         // 3
+        enc_ldr_x_post(19u, 31u, 16),       // 4
+        enc_ret(),                          // 5
+        enc_movz(0u, 1u),                   // 6
+        enc_ret(),                          // 7
+    };
+    Built b;
+    build_unproto(b, prog, 8u, true);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 1u);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL, true) == 1u);
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 1g. Non-returning entry frame record (stp x29, x30, [sp, #-16]!; bl abort; brk #0) -> IR_MEM_FRAME_RECORD.
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_add_x_sp(29u, 0u),              // 1
+        enc_bl(16),                         // 2
+        enc_brk(0u),                        // 3
+    };
+    Built b;
+    build_unproto(b, prog, 4u, false);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_FRAME_RECORD) == 2u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_CALLEE_SPILL) == 0u);
+  }
+
+  // 2a. Counterexample: unrestored x19 at [sp, #0] -> NOT callee spill & stack_args_unknown == true.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),                    // 0
+        enc_str_x_sp(19u, 0u),              // 1
+        enc_bl(16),                         // 2
+        enc_add_sp(16u),                    // 3
+        enc_ret(),                          // 4
+    };
+    Built b;
+    build_unproto(b, prog, 5u, true);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 2b. Counterexample: clobbered spill slot before restore -> NOT callee spill.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),                    // 0
+        enc_str_x_sp(19u, 0u),              // 1
+        enc_movz(8u, 1u),                   // 2
+        enc_str_x_sp(8u, 0u),               // 3: overwrites [sp, #0]
+        enc_ldr_x_sp(19u, 0u),              // 4
+        enc_add_sp(16u),                    // 5
+        enc_ret(),                          // 6
+    };
+    Built b;
+    build_unproto(b, prog, 7u, false);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL) == 0u);
+  }
+
+  // 2c. Counterexample: data-read of x19 -> NOT callee spill.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),                    // 0
+        enc_str_x_sp(19u, 0u),              // 1
+        enc_mov_x(0u, 19u),                 // 2: reads entry x19!
+        enc_bl(16),                         // 3
+        enc_ldr_x_sp(19u, 0u),              // 4
+        enc_add_sp(16u),                    // 5
+        enc_ret(),                          // 6
+    };
+    Built b;
+    build_unproto(b, prog, 7u, true);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 2d. Counterexample: data-read of spill slot -> NOT callee spill.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),                    // 0
+        enc_str_x_sp(19u, 0u),              // 1
+        enc_ldr_x_sp(0u, 0u),               // 2: reads [sp, #0] as x0!
+        enc_bl(16),                         // 3
+        enc_ldr_x_sp(19u, 0u),              // 4
+        enc_add_sp(16u),                    // 5
+        enc_ret(),                          // 6
+    };
+    Built b;
+    build_unproto(b, prog, 7u, true);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL) == 0u);
+  }
+
+  // 2e. Counterexample: alias/escape of spill address into call arg -> NOT callee spill.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),                    // 0
+        enc_str_x_sp(19u, 0u),              // 1
+        enc_add_x_sp(0u, 0u),               // 2: x0 = &spill_slot
+        enc_bl(16),                         // 3
+        enc_ldr_x_sp(19u, 0u),              // 4
+        enc_add_sp(16u),                    // 5
+        enc_ret(),                          // 6
+    };
+    Built b;
+    build_unproto(b, prog, 7u, true);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 2f. Counterexample: loop memory cycle with store overwriting spill slot -> NOT callee spill.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),                    // 0
+        enc_str_x_sp(19u, 0u),              // 1
+        enc_movz(8u, 1u),                   // 2: loop header
+        enc_str_x_sp(8u, 0u),               // 3: overwrites [sp, #0] in loop
+        enc_cbz(0u, -2),                    // 4: loop back to 2
+        enc_ldr_x_sp(19u, 0u),              // 5
+        enc_add_sp(16u),                    // 6
+        enc_ret(),                          // 7
+    };
+    Built b;
+    build_unproto(b, prog, 8u, false);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 5u, IR_MEM_CALLEE_SPILL) == 0u);
+  }
+
+  // 2g. Counterexample: stp q8, q9 across bl on exit without restoring q8 -> NOT callee spill.
+  {
+    const uint32_t prog[] = {
+        enc_stp_q_pre(8u, 9u, 31u, -32),    // 0
+        enc_cbz(0u, 3),                     // 1 -> 4
+        enc_bl(16),                         // 2: clobbers upper 64b of v8/v9
+        enc_ret(),                          // 3: returns without restoring q8/q9!
+        enc_ldp_q_post(8u, 9u, 31u, 32),    // 4
+        enc_ret(),                          // 5
+    };
+    Built b;
+    build_unproto(b, prog, 6u, false);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_CALLEE_SPILL) == 0u);
+  }
+}
+
+static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
+  // 1. L-after: full x0..x7 prefix, local at [sp, #0] stored before call and reloaded after call -> safe!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),         // 0
+        enc_movz(8u, 77u),       // 1
+        enc_str_x_sp(8u, 0u),    // 2: local at [sp, #0]
+        enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_bl(16),              // 11
+        enc_ldr_x_sp(0u, 0u),    // 12: reload after call -> L-after!
+        enc_add_sp(16u),         // 13
+        enc_ret(),               // 14
+    };
+    Built b;
+    build_unproto(b, prog, 15u, true);
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 2. L-escaped-ptr: full x0..x7 prefix, local at [sp, #0], x7 = &local -> safe!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),         // 0
+        enc_movz(8u, 77u),       // 1
+        enc_str_x_sp(8u, 0u),    // 2
+        enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u),
+        enc_add_x_sp(7u, 0u),    // 10: x7 = &local at [sp, #0]
+        enc_bl(16),              // 11
+        enc_add_sp(16u),         // 12
+        enc_ret(),               // 13
+    };
+    Built b;
+    build_unproto(b, prog, 14u, true);
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 3. L-gap: full x0..x7 prefix, store ONLY at [sp, #8] (nothing at [sp, #0]) -> safe!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),         // 0
+        enc_movz(8u, 77u),       // 1
+        enc_str_x_sp(8u, 8u),    // 2: [sp, #8] only
+        enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_bl(16),              // 11
+        enc_add_sp(16u),         // 12
+        enc_ret(),               // 13
+    };
+    Built b;
+    build_unproto(b, prog, 14u, true);
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 4. Fail-closed: real 9th stack arg at [sp, #0] with post-call overwrite before ldr -> unknown == true!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),         // 0
+        enc_movz(8u, 99u),       // 1
+        enc_str_x_sp(8u, 0u),    // 2: 9th stack arg
+        enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_bl(16),              // 11
+        enc_movz(9u, 55u),       // 12
+        enc_str_x_sp(9u, 0u),    // 13: overwrites [sp, #0] after call!
+        enc_ldr_x_sp(0u, 0u),    // 14: reads post-call store, NOT pre-call store!
+        enc_add_sp(16u),         // 15
+        enc_ret(),               // 16
+    };
+    Built b;
+    build_unproto(b, prog, 17u, true);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 5. Fail-closed: real 9th & 10th stack args -> unknown == true!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),         // 0
+        enc_movz(8u, 99u),       // 1
+        enc_movz(9u, 100u),      // 2
+        enc_str_x_sp(8u, 0u),    // 3
+        enc_str_x_sp(9u, 8u),    // 4
+        enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_bl(16),              // 13
+        enc_add_sp(16u),         // 14
+        enc_ret(),               // 15
+    };
+    Built b;
+    build_unproto(b, prog, 16u, true);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+}
+
+static void test_deep_unbounded_sp_and_memory_ssa() {
+  // >24-hop SP adjustment chain + >300 disjoint stores before & after 9th stack arg at [sp, #0].
+  static uint32_t prog[512];
+  uint32_t n = 0u;
+  // 26 sequential SP decrements by 16 (416 bytes total, >24 SP hops!)
+  for (uint32_t i = 0u; i < 26u; ++i) {
+    prog[n++] = enc_sub_sp(16u);
+  }
+  // Compute x10 = sp via 26 chained add x10, x10, #0 / sub x10 hops (>16 hops!)
+  prog[n++] = enc_add_x_sp(10u, 0u);
+  for (uint32_t i = 0u; i < 25u; ++i) {
+    prog[n++] = enc_add_x_imm(10u, 10u, 0u);
+  }
+  const uint32_t arg9_word = n;
+  prog[n++] = enc_movz(8u, 0x777u);
+  prog[n++] = enc_str_x_rn(8u, 10u);  // [sp, #0] via 26-hop x10!
+  // Emit 310 disjoint stores at [sp, #16] (>256 and >128 cap!)
+  prog[n++] = enc_movz(9u, 0x999u);
+  for (uint32_t i = 0u; i < 310u; ++i) {
+    prog[n++] = enc_str_x_sp(9u, 16u);
+  }
+  // Write x0..x7
+  for (uint32_t r = 0u; r < 8u; ++r) {
+    prog[n++] = enc_movz(r, static_cast<uint32_t>(r + 1u));
+  }
+  const uint32_t bl_word = n;
+  prog[n++] = enc_bl(32);
+  for (uint32_t i = 0u; i < 26u; ++i) {
+    prog[n++] = enc_add_sp(16u);
+  }
+  prog[n++] = enc_ret();
+
+  TypeDesc args9[9];
+  for (uint32_t i = 0u; i < 9u; ++i) args9[i] = t_int("uint64_t", 64u);
+  ProtoEntry pt_e{};
+  pt_e.target = bl_target(bl_word, 32);
+  pt_e.proto = make_proto(args9, 9u);
+  ProtoTable pt{&pt_e, 1u, 0u};
+
+  // 1. Prototyped 9th arg must resolve through >300 disjoint stores & >24-hop SP chain!
+  Built b;
+  build(b, prog, n, false, Arm64AbiVariant::AAPCS64, &pt);
+  CHECK(b.table.count == 1u);
+  const SsaCallSite& s = b.table.sites[0];
+  CHECK(s.has_proto && !s.partial);
+  CHECK(s.arg_value_ids[8] == def_at(b.fn, arg9_word));
+
+  // 2. Unprototyped with >300 disjoint stores below call SP (at [sp, #16] -> safe by L-gap, vs [sp, #0]):
+  // Here [sp, #0] IS written at arg9_word (>310 stores deep!), so unprototyped MUST find it (unknown == true)!
+  Built b_unproto;
+  build_unproto(b_unproto, prog, n, true);
+  CHECK(b_unproto.table.count == 1u && b_unproto.table.sites[0].unprototyped_stack_args_unknown);
+
+  // 3. Same >310-store chain WITHOUT writing [sp, #0] (only [sp, #16]) -> unprototyped_stack_args_unknown == false!
+  prog[arg9_word + 1u] = enc_str_x_sp(8u, 16u);  // move store from [sp, #0] to [sp, #16]
+  Built b_safe;
+  build_unproto(b_safe, prog, n, true);
+  CHECK(b_safe.table.count == 1u && !b_safe.table.sites[0].unprototyped_stack_args_unknown);
+
+  // 4. Darwin variadic 4-byte store at [sp, #0] followed by >300 disjoint stores -> clean upper 4 bytes!
+  static uint32_t dprog[400];
+  uint32_t dn = 0u;
+  dprog[dn++] = enc_sub_sp(32u);
+  dprog[dn++] = enc_movz(0u, 0x700u);
+  const uint32_t wval_word = dn;
+  dprog[dn++] = enc_movz(8u, 42u);
+  dprog[dn++] = 0xB90003E8u;  // str w8, [sp, #0]
+  dprog[dn++] = enc_movz(9u, 11u);
+  for (uint32_t i = 0u; i < 310u; ++i) {
+    dprog[dn++] = enc_str_x_sp(9u, 16u);
+  }
+  const uint32_t dbl_word = dn;
+  dprog[dn++] = enc_bl(32);
+  dprog[dn++] = enc_add_sp(32u);
+  dprog[dn++] = enc_ret();
+
+  TypeDesc vargs[2] = {t_ptr("const char *"), t_int("int32_t", 32u)};
+  vargs[1].variadic_param = true;
+  ProtoEntry dpt_e{};
+  dpt_e.target = bl_target(dbl_word, 32);
+  dpt_e.proto = make_proto(vargs, 2u);
+  dpt_e.proto.variadic = true;
+  dpt_e.proto.fixed_param_count = 1;
+  ProtoTable dpt{&dpt_e, 1u, 0u};
+
+  Built bd;
+  build(bd, dprog, dn, false, Arm64AbiVariant::DARWIN_ARM64, &dpt);
+  CHECK(bd.table.count == 1u);
+  CHECK(bd.table.sites[0].arg_value_ids[1] == def_at(bd.fn, wval_word));
+  CHECK(!bd.table.sites[0].variadic_extent_unknown);
+}
+
 static void test_unknown_stack_store_from_distinct_sp_join() {
   struct Case {
     uint32_t first_arm;
@@ -1032,6 +1574,9 @@ static void test_unknown_stack_store_from_distinct_sp_join() {
 }
 
 int main() {
+  test_callee_saved_spill_marking();
+  test_full_gp_prefix_local_vs_outgoing_stack_args();
+  test_deep_unbounded_sp_and_memory_ssa();
   test_unknown_stack_store_from_distinct_sp_join();
   test_three_int_args(false);
   test_three_int_args(true);

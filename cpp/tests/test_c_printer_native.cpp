@@ -312,11 +312,274 @@ static void test_unk_extern_decls_sorted_by_address() {
   assert(pr2.ok && !contains(pr2.text, "extern "));
 }
 
+static void test_truncation_and_exact_fit_boundaries() {
+  static uint8_t ast_buf[256 * 1024];
+  static uint8_t print_buf[256 * 1024];
+  hex::Arena ast_arena;
+  init_arena(ast_buf, sizeof(ast_buf), ast_arena);
+  CAstBuilder b(&ast_arena);
+
+  CDecl params[1] = {b.make_decl("x", CType::i(32u), nullptr, {}, 0x40000ULL, 0u, true)};
+  CDecl locals[1] = {b.make_decl("res", CType::i(32u), nullptr, "accumulator boundary check", 0x40002ULL, 0u)};
+  CExpr* vx = b.make_var("x", CType::i(32u), 0x40004ULL, 0u);
+  CExpr* vres = b.make_var("res", CType::i(32u), 0x40004ULL, 0u);
+  CExpr* sum = b.make_binary(CBIN_ADD, vx, b.make_const_int(123456789ULL), CType::i(32u), 0x40004ULL, 0u);
+  CStmt* assign_s = b.make_assign(vres, sum, CASSIGN_EQ, 0x40004ULL, 0u);
+  CStmt* ret_s = b.make_return(vres, 0x40008ULL, 0u);
+  CStmt* stmts[2] = {assign_s, ret_s};
+  CFuncAst fn{};
+  fn.name = "boundary_fn_long_name";
+  fn.ret_type = CType::i(32u);
+  fn.params = params;
+  fn.param_count = 1u;
+  fn.locals = locals;
+  fn.local_count = 1u;
+  fn.body = b.make_block(stmts, 2u, 0x40000ULL, 0u);
+  fn.entry_addr = 0x40000ULL;
+
+  hex::Arena full_arena;
+  init_arena(print_buf, sizeof(print_buf), full_arena);
+  CPrintResult full = print_c_function(full_arena, fn);
+  assert(full.ok && !full.truncated);
+  assert(full.text_len > 64u);
+
+  const uint32_t limits[] = {0u, 1u, 15u, 16u, 17u, 64u};
+  for (uint32_t lim : limits) {
+    hex::Arena pa;
+    init_arena(print_buf, sizeof(print_buf), pa);
+    CPrinterOptions opts{};
+    opts.max_text_bytes = lim;
+    CPrintResult pr = print_c_function(pa, fn, opts);
+    assert(pr.ok);
+    assert(pr.truncated);
+    assert(pr.text != nullptr);
+    assert(pr.text_len == lim);
+    assert(std::strlen(pr.text) == lim);
+    assert(pr.text[lim] == '\0');
+    assert(std::memcmp(pr.text, full.text, lim) == 0);
+  }
+
+  // Empty output with max_text_bytes == 0 should succeed without truncation.
+  {
+    hex::Arena pa;
+    init_arena(print_buf, sizeof(print_buf), pa);
+    CPrinterOptions opts{};
+    opts.max_text_bytes = 0u;
+    CPrintResult pr = print_c_stmt(pa, nullptr, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(pr.text != nullptr && pr.text_len == 0u && pr.text[0] == '\0');
+  }
+
+  // Exact-fit boundary: len == max_text_bytes at 16, 64, 4096.
+  static char exact_buf[4096];
+  std::memset(exact_buf, 'z', sizeof(exact_buf));
+  const uint32_t exact_sizes[] = {16u, 64u, 4096u};
+  for (uint32_t sz : exact_sizes) {
+    CExpr expr{};
+    expr.kind = CEXPR_VAR;
+    expr.text = hex::StringView(exact_buf, sz);
+
+    // Exact fit: no truncation, trailing NUL in-place.
+    {
+      hex::Arena pa;
+      init_arena(print_buf, sizeof(print_buf), pa);
+      CPrinterOptions opts{};
+      opts.max_text_bytes = sz;
+      opts.max_linemap_entries = 0u;
+      CPrintResult pr = print_c_expr(pa, &expr, opts);
+      assert(pr.ok && !pr.truncated);
+      assert(pr.text != nullptr);
+      assert(pr.text_len == sz);
+      assert(std::strlen(pr.text) == sz);
+      assert(pr.text[sz] == '\0');
+      assert(std::memcmp(pr.text, exact_buf, sz) == 0);
+    }
+    // One byte short: truncated at sz - 1.
+    {
+      hex::Arena pa;
+      init_arena(print_buf, sizeof(print_buf), pa);
+      CPrinterOptions opts{};
+      opts.max_text_bytes = sz - 1u;
+      opts.max_linemap_entries = 0u;
+      CPrintResult pr = print_c_expr(pa, &expr, opts);
+      assert(pr.ok && pr.truncated);
+      assert(pr.text_len == sz - 1u);
+      assert(std::strlen(pr.text) == sz - 1u);
+    }
+    // One byte extra: fits without truncation.
+    {
+      hex::Arena pa;
+      init_arena(print_buf, sizeof(print_buf), pa);
+      CPrinterOptions opts{};
+      opts.max_text_bytes = sz + 1u;
+      opts.max_linemap_entries = 0u;
+      CPrintResult pr = print_c_expr(pa, &expr, opts);
+      assert(pr.ok && !pr.truncated);
+      assert(pr.text_len == sz);
+      assert(std::strlen(pr.text) == sz);
+    }
+  }
+}
+
+static void test_tight_arena_1mib_truncation_no_nul_realloc_oom() {
+  // With 1 MiB max_text_bytes, capacity growth is clamped to (1 MiB + 1)
+  // including NUL, so total arena usage is < 2.01 MiB (proving ZERO 2 MiB NUL
+  // reallocation OOM in finish()).
+  static uint8_t tight_buf[2150u * 1024u];
+  static char huge_ident[1536u * 1024u];
+  std::memset(huge_ident, 'a', sizeof(huge_ident));
+
+  // 1) Truncated 1.5 MiB identifier in a 2.10 MiB arena.
+  {
+    CExpr expr{};
+    expr.kind = CEXPR_VAR;
+    expr.text = hex::StringView(huge_ident, sizeof(huge_ident));
+
+    hex::Arena tight_arena;
+    init_arena(tight_buf, sizeof(tight_buf), tight_arena);
+    CPrinterOptions opts{};
+    opts.max_text_bytes = 1024u * 1024u;
+    opts.max_linemap_entries = 0u;
+
+    CPrintResult pr = print_c_expr(tight_arena, &expr, opts);
+    assert(pr.ok);
+    assert(pr.truncated);
+    assert(pr.text != nullptr);
+    assert(pr.text_len == 1024u * 1024u);
+    assert(pr.text[pr.text_len] == '\0');
+    assert(std::strlen(pr.text) == pr.text_len);
+  }
+
+  // 2) Exact-fit 1 MiB identifier in the same 2.10 MiB arena.
+  {
+    CExpr expr{};
+    expr.kind = CEXPR_VAR;
+    expr.text = hex::StringView(huge_ident, 1024u * 1024u);
+
+    hex::Arena tight_arena;
+    init_arena(tight_buf, sizeof(tight_buf), tight_arena);
+    CPrinterOptions opts{};
+    opts.max_text_bytes = 1024u * 1024u;
+    opts.max_linemap_entries = 0u;
+
+    CPrintResult pr = print_c_expr(tight_arena, &expr, opts);
+    assert(pr.ok);
+    assert(!pr.truncated);
+    assert(pr.text != nullptr);
+    assert(pr.text_len == 1024u * 1024u);
+    assert(pr.text[pr.text_len] == '\0');
+    assert(std::strlen(pr.text) == pr.text_len);
+  }
+
+  // 3) Full CFuncAst emitting > 1 MiB across statements + linemap in tight 2.15 MiB arena.
+  {
+    static uint8_t ast_buf[4u * 1024u * 1024u];
+    hex::Arena ast_arena;
+    init_arena(ast_buf, sizeof(ast_buf), ast_arena);
+    CAstBuilder b(&ast_arena);
+
+    constexpr uint32_t kStmtCnt = 120000u;
+    CStmt** stmts = ast_arena.alloc<CStmt*>(kStmtCnt);
+    assert(stmts != nullptr);
+    CExpr* vx = b.make_var("x", CType::i(32u), 0x50000ULL, 0u);
+    CExpr* one = b.make_const_int(1ULL, CType::i(32u), true, false, 0x50000ULL, 0u);
+    CStmt* assign_s = b.make_assign(vx, one, CASSIGN_ADD, 0x50000ULL, 0u);
+    for (uint32_t i = 0u; i < kStmtCnt; ++i) {
+      stmts[i] = assign_s;
+    }
+    CFuncAst fn{};
+    fn.name = "big_fn";
+    fn.ret_type = CType::void_t();
+    fn.body = b.make_block(stmts, kStmtCnt, 0x50000ULL, 0u);
+    fn.entry_addr = 0x50000ULL;
+
+    static uint8_t tight_fn_buf[2260u * 1024u];
+    hex::Arena tight_arena;
+    init_arena(tight_fn_buf, sizeof(tight_fn_buf), tight_arena);
+    CPrinterOptions opts{};
+    opts.max_text_bytes = 1024u * 1024u;
+    opts.max_linemap_entries = 4096u;
+    CPrintResult pr = print_c_function(tight_arena, fn, opts);
+    assert(pr.ok);
+    assert(pr.truncated);
+    assert(pr.text != nullptr);
+    assert(pr.text_len == 1024u * 1024u);
+    assert(pr.text[pr.text_len] == '\0');
+  }
+}
+
+static void test_max_text_bytes_uint32_max_and_real_oom() {
+  static char text_buf[4096];
+  std::memset(text_buf, 'k', sizeof(text_buf));
+
+  // 1) max_text_bytes == UINT32_MAX must not overflow size_t (max_total / cap).
+  {
+    static uint8_t buf[64 * 1024];
+    hex::Arena arena;
+    init_arena(buf, sizeof(buf), arena);
+    CExpr expr{};
+    expr.kind = CEXPR_VAR;
+    expr.text = hex::StringView(text_buf, 128u);
+
+    CPrinterOptions opts{};
+    opts.max_text_bytes = UINT32_MAX;
+    opts.max_linemap_entries = 0u;
+    CPrintResult pr = print_c_expr(arena, &expr, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(pr.text != nullptr && pr.text_len == 128u);
+    assert(std::strlen(pr.text) == 128u);
+    assert(std::memcmp(pr.text, text_buf, 128u) == 0);
+  }
+
+  // 2) Real arena exhaustion OOM with UINT32_MAX cap when output exceeds arena.
+  {
+    uint8_t small_buf[1024];
+    hex::Arena small_arena;
+    init_arena(small_buf, sizeof(small_buf), small_arena);
+    CExpr expr{};
+    expr.kind = CEXPR_VAR;
+    expr.text = hex::StringView(text_buf, sizeof(text_buf));
+
+    CPrinterOptions opts{};
+    opts.max_text_bytes = UINT32_MAX;
+    opts.max_linemap_entries = 0u;
+    CPrintResult pr = print_c_expr(small_arena, &expr, opts);
+    assert(!pr.ok);
+  }
+
+  // 3) Real arena exhaustion OOM when arena has 0 capacity even with max_text_bytes == 0.
+  {
+    hex::Arena null_arena;
+    null_arena.init_fixed(nullptr, 0u);
+    CPrinterOptions opts{};
+    opts.max_text_bytes = 0u;
+    CPrintResult pr = print_c_stmt(null_arena, nullptr, opts);
+    assert(!pr.ok);
+  }
+
+  // 4) Real arena exhaustion OOM when initial 256-byte capacity cannot be allocated.
+  {
+    uint8_t tiny[32];
+    hex::Arena tiny_arena;
+    init_arena(tiny, sizeof(tiny), tiny_arena);
+    CExpr expr{};
+    expr.kind = CEXPR_VAR;
+    expr.text = hex::StringView("hello_world");
+    CPrinterOptions opts{};
+    opts.max_text_bytes = 1024u;
+    CPrintResult pr = print_c_expr(tiny_arena, &expr, opts);
+    assert(!pr.ok);
+  }
+}
+
 int main() {
   test_minimal_parens_and_casts();
   test_decl_aggregation_indent_and_linemap();
   test_two_run_byte_determinism();
   test_unk_extern_decls_sorted_by_address();
+  test_truncation_and_exact_fit_boundaries();
+  test_tight_arena_1mib_truncation_no_nul_realloc_oom();
+  test_max_text_bytes_uint32_max_and_real_oom();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;
 }

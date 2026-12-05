@@ -914,7 +914,238 @@ static void test_unprototyped_inline_args_end_at_partly_clobbered_phi() {
   CHECK(res.validate.unknown_arg_count == 0u);
 }
 
+// 17. Proven callee-saved spills and frame records are excluded from unprototyped stack arg suspicion,
+// while unrestored/clobbered/data-read/escaped spills fail closed.
+static void test_callee_saved_spills_and_counterexamples() {
+  const auto enc_add_x_sp = [](uint32_t rd, uint32_t imm12) -> uint32_t {
+    return 0x910003E0u | ((imm12 & 0xFFFu) << 10u) | (rd & 31u);
+  };
+  const auto enc_ldr_x_sp = [](uint32_t rt, uint32_t imm_bytes) -> uint32_t {
+    return 0xF94003E0u | (((imm_bytes / 8u) & 0xFFFu) << 10u) | (rt & 31u);
+  };
+  const auto enc_stp_x_off = [](uint32_t rt, uint32_t rt2, int32_t imm_bytes) -> uint32_t {
+    return 0xA90003E0u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15u) |
+           ((rt2 & 31u) << 10u) | (rt & 31u);
+  };
+  const auto enc_ldp_x_off = [](uint32_t rt, uint32_t rt2, int32_t imm_bytes) -> uint32_t {
+    return 0xA94003E0u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15u) |
+           ((rt2 & 31u) << 10u) | (rt & 31u);
+  };
+  const auto enc_stp_d_pre = [](uint32_t dt, uint32_t dt2, int32_t imm_bytes) -> uint32_t {
+    return 0x6D8003E0u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15u) |
+           ((dt2 & 31u) << 10u) | (dt & 31u);
+  };
+  const auto enc_ldp_d_post = [](uint32_t dt, uint32_t dt2, int32_t imm_bytes) -> uint32_t {
+    return 0x6CC003E0u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15u) |
+           ((dt2 & 31u) << 10u) | (dt & 31u);
+  };
+  const auto enc_stp_q_pre = [](uint32_t qt, uint32_t qt2, int32_t imm_bytes) -> uint32_t {
+    return 0xAD8003E0u | ((static_cast<uint32_t>(imm_bytes / 16) & 0x7Fu) << 15u) |
+           ((qt2 & 31u) << 10u) | (qt & 31u);
+  };
+  const auto enc_ldp_q_post = [](uint32_t qt, uint32_t qt2, int32_t imm_bytes) -> uint32_t {
+    return 0xACC003E0u | ((static_cast<uint32_t>(imm_bytes / 16) & 0x7Fu) << 15u) |
+           ((qt2 & 31u) << 10u) | (qt & 31u);
+  };
+
+  // Positive: sub sp + offset stp x29, x30 + str x19 -> safe and clean C output.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_stp_x_off(29u, 30u, 16),
+        enc_str_x_sp(19u, 0u),
+        enc_add_x_sp(29u, 16u),
+        enc_movz_x(19u, 7u),
+        enc_bl(16),
+        enc_ldr_x_sp(19u, 0u),
+        enc_ldp_x_off(29u, 30u, 16),
+        enc_add_sp(32u),
+        enc_ret(),
+    };
+    const IrV2Result res = decompile_words(prog, 10u, "offset_frame_spill");
+    CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+  }
+
+  // Positive: FP stp d8, d9 across bl -> marked IR_MEM_CALLEE_SPILL, not stack_args_unknown.
+  {
+    const uint32_t prog[] = {
+        enc_stp_d_pre(8u, 9u, -16),
+        0x9E670008u,  // fmov d8, x0
+        enc_bl(16),
+        enc_ldp_d_post(8u, 9u, 16),
+        enc_ret(),
+    };
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 5u, kBase, &opts, &fn) == HEX_OK);
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, nullptr, site_arena, &table) == HEX_OK);
+    CHECK(table.count == 1u && !table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // Positive: SIMD stp q8, q9 across bl -> marked IR_MEM_CALLEE_SPILL, not stack_args_unknown.
+  {
+    const uint32_t prog[] = {
+        enc_stp_q_pre(8u, 9u, -32),
+        0x6F00E408u,  // movi v8.2d, #0
+        enc_bl(16),
+        enc_ldp_q_post(8u, 9u, 32),
+        enc_ret(),
+    };
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 5u, kBase, &opts, &fn) == HEX_OK);
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, nullptr, site_arena, &table) == HEX_OK);
+    CHECK(table.count == 1u && !table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // Fail-closed counterexample: unrestored x19 at [sp, #0] before bl.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        enc_str_x_sp(19u, 0u),
+        enc_bl(16),
+        enc_add_sp(16u),
+        enc_ret(),
+    };
+    const IrV2Result res = decompile_words(prog, 5u, "unrestored_x19", HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
+  }
+}
+
+// 18. Full x0..x7 prefix distinguishes proven caller locals (L-after, L-escaped-ptr, L-gap)
+// from real 9th/10th outgoing stack arguments.
+static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
+  const auto enc_add_x_sp = [](uint32_t rd, uint32_t imm12) -> uint32_t {
+    return 0x910003E0u | ((imm12 & 0xFFFu) << 10u) | (rd & 31u);
+  };
+  const auto enc_ldr_x_sp = [](uint32_t rt, uint32_t imm_bytes) -> uint32_t {
+    return 0xF94003E0u | (((imm_bytes / 8u) & 0xFFFu) << 10u) | (rt & 31u);
+  };
+
+  // L-after: [sp, #0] reloaded by caller after bl -> safe.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        enc_movz_x(8u, 77u),
+        enc_str_x_sp(8u, 0u),
+        enc_movz_x(0u, 1u), enc_movz_x(1u, 2u), enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+        enc_movz_x(4u, 5u), enc_movz_x(5u, 6u), enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
+        enc_bl(16),
+        enc_ldr_x_sp(0u, 0u),
+        enc_add_sp(16u),
+        enc_ret(),
+    };
+    const IrV2Result res = decompile_words(prog, 15u, "l_after_caller");
+    CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+  }
+
+  // L-escaped-ptr: x7 = &local at [sp, #0] -> safe.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        enc_movz_x(8u, 77u),
+        enc_str_x_sp(8u, 0u),
+        enc_movz_x(0u, 1u), enc_movz_x(1u, 2u), enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+        enc_movz_x(4u, 5u), enc_movz_x(5u, 6u), enc_movz_x(6u, 7u),
+        enc_add_x_sp(7u, 0u),
+        enc_bl(16),
+        enc_add_sp(16u),
+        enc_ret(),
+    };
+    const IrV2Result res = decompile_words(prog, 14u, "l_escaped_caller");
+    CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+  }
+
+  // L-gap: store only at [sp, #8] -> safe.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        enc_movz_x(8u, 77u),
+        enc_str_x_sp(8u, 8u),
+        enc_movz_x(0u, 1u), enc_movz_x(1u, 2u), enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+        enc_movz_x(4u, 5u), enc_movz_x(5u, 6u), enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
+        enc_bl(16),
+        enc_add_sp(16u),
+        enc_ret(),
+    };
+    const IrV2Result res = decompile_words(prog, 14u, "l_gap_caller");
+    CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+  }
+
+  // Counterexample: real 9th stack arg at [sp, #0] with post-call overwrite before ldr -> fail closed!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        enc_movz_x(8u, 99u),
+        enc_str_x_sp(8u, 0u),
+        enc_movz_x(0u, 1u), enc_movz_x(1u, 2u), enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+        enc_movz_x(4u, 5u), enc_movz_x(5u, 6u), enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
+        enc_bl(16),
+        enc_movz_x(9u, 55u),
+        enc_str_x_sp(9u, 0u),
+        enc_ldr_x_sp(0u, 0u),
+        enc_add_sp(16u),
+        enc_ret(),
+    };
+    const IrV2Result res = decompile_words(prog, 17u, "real_9th_overwrite", HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
+  }
+}
+
+// 19. Unbounded memory SSA (>300 disjoint stores) and >24-hop SP adjustment chain.
+static void test_deep_sp_and_store_chain_call_args() {
+  static uint32_t prog[450];
+  uint32_t n = 0u;
+  for (uint32_t i = 0u; i < 26u; ++i) prog[n++] = enc_sub_sp(16u);
+  const uint32_t arg9_word = n;
+  prog[n++] = enc_movz_x(8u, 0x123u);
+  prog[n++] = enc_str_x_sp(8u, 0u);
+  prog[n++] = enc_movz_x(9u, 0x456u);
+  for (uint32_t i = 0u; i < 310u; ++i) prog[n++] = enc_str_x_sp(9u, 16u);
+  for (uint32_t r = 0u; r < 8u; ++r) prog[n++] = enc_movz_x(r, r + 1u);
+  prog[n++] = enc_bl(32);
+  for (uint32_t i = 0u; i < 26u; ++i) prog[n++] = enc_add_sp(16u);
+  prog[n++] = enc_ret();
+
+  TypeDesc args[9];
+  for (uint32_t i = 0u; i < 9u; ++i) args[i] = t_int("uint64_t", 64u);
+  CallPrototype proto{};
+  proto.has_args = true;
+  proto.args = args;
+  proto.arg_count = 9u;
+  proto.fixed_param_count = -1;
+
+  hex::Arena ssa_arena, site_arena;
+  ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, n, kBase, &opts, &fn) == HEX_OK);
+
+  SsaCallProtoLookup lookup{resolve_fixed, &proto};
+  SsaCallAbiTable table{};
+  CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, &lookup, site_arena, &table) == HEX_OK);
+  CHECK(table.count == 1u && !table.sites[0].partial);
+  CHECK(table.sites[0].arg_value_ids[8] == def_at(fn, arg9_word));
+}
+
 int main() {
+  test_callee_saved_spills_and_counterexamples();
+  test_full_gp_prefix_locals_vs_stack_args_e2e();
+  test_deep_sp_and_store_chain_call_args();
   test_unprototyped_inline_args_end_at_partly_clobbered_phi();
   test_unprototyped_args_preserve_aligned_register_hole();
   test_unprototyped_args_preserve_q_candidate();

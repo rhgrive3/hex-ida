@@ -306,15 +306,20 @@ static void test_ccmp_flags_and_shrink_wrapped_callee_saved() {
   insts[8].src1 = 6u;
   insts[8].src2 = 7u;
   insts[8].subop = 1u;  // NE
-  insts[9] = make_inst(OP_MEM_STORE, 0u, 0x101CULL, REG_CLASS_MEM, 0u, 64u);
-  insts[9].src0 = 2u;
-  insts[9].src1 = 1u;
-  insts[9].mem_bytes = 8u;
-  insts[10] = make_inst(OP_CONST, 1u, 0x1020ULL, REG_CLASS_GP, kSlotX0, 64u);
-  insts[10].imm = 42ULL;
-  uint32_t inst_count = 11u;
+  insts[9] = make_inst(OP_CONST, 0u, 0x101CULL, REG_CLASS_GP, kSlotX0 + 12u, 64u);
+  insts[9].imm = 8ULL;
+  insts[10] = make_inst(OP_SUB, 0u, 0x101CULL, REG_CLASS_SP, kSlotSP, 64u);
+  insts[10].src0 = 2u;
+  insts[10].src1 = 9u;
+  insts[11] = make_inst(OP_MEM_STORE, 0u, 0x1020ULL, REG_CLASS_MEM, 0u, 64u);
+  insts[11].src0 = 10u;
+  insts[11].src1 = 1u;
+  insts[11].mem_bytes = 8u;
+  insts[12] = make_inst(OP_CONST, 1u, 0x1024ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[12].imm = 42ULL;
+  uint32_t inst_count = 13u;
 
-  uint64_t block_addrs[3] = {0x1000ULL, 0x1020ULL, 0x1024ULL};
+  uint64_t block_addrs[3] = {0x1000ULL, 0x1024ULL, 0x1028ULL};
   BlockTerm terms[3]{};
   terms[0].op = TERM_COND_FLAG;
   terms[0].val = 8u;
@@ -322,7 +327,7 @@ static void test_ccmp_flags_and_shrink_wrapped_callee_saved() {
   terms[0].succ_true = 1;
   terms[0].succ_false = 2;
   terms[1].op = TERM_RET;
-  terms[1].val = 10u;
+  terms[1].val = 12u;
   terms[1].succ_true = -1;
   terms[1].succ_false = -1;
   terms[2].op = TERM_RET;
@@ -826,6 +831,660 @@ static void test_hex_vec128_typedef_and_aarch64_q0_abi() {
   }
 }
 
+static void test_callee_saved_store_at_or_above_entry_sp_not_elided() {
+  // Stores of a callee-saved register at [entry_sp + 0], straddling [-4, +4),
+  // or at [entry_sp + 8] write at or above entry SP and MUST NOT be elided,
+  // even in leaf functions.
+  for (uint32_t mode = 0u; mode < 3u; ++mode) {
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[8]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[1] = make_inst(OP_CALLEE_SAVED, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 27u, 64u);
+    insts[2] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_SP, kSlotSP, 64u);
+    uint32_t addr_id = 2u;
+    if (mode == 1u) {
+      // [entry_sp - 4], 8 bytes -> [-4, +4)
+      insts[3] = make_inst(OP_CONST, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+      insts[3].imm = 4ULL;
+      insts[4] = make_inst(OP_SUB, 0u, 0x1008ULL, REG_CLASS_SP, kSlotSP, 64u);
+      insts[4].src0 = 2u;
+      insts[4].src1 = 3u;
+      addr_id = 4u;
+    } else if (mode == 2u) {
+      // [entry_sp + 8], 8 bytes -> [+8, +16)
+      insts[3] = make_inst(OP_CONST, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+      insts[3].imm = 8ULL;
+      insts[4] = make_inst(OP_ADD, 0u, 0x1008ULL, REG_CLASS_SP, kSlotSP, 64u);
+      insts[4].src0 = 2u;
+      insts[4].src1 = 3u;
+      addr_id = 4u;
+    }
+    const uint32_t st_idx = (mode == 0u) ? 3u : 5u;
+    insts[st_idx] = make_inst(OP_MEM_STORE, 0u, 0x100CULL, REG_CLASS_MEM, 0u, 64u);
+    insts[st_idx].src0 = addr_id;
+    insts[st_idx].src1 = 1u;
+    insts[st_idx].mem_bytes = 8u;
+    uint32_t inst_count = st_idx + 1u;
+
+    uint64_t block_addrs[1] = {0x1000ULL};
+    BlockTerm terms[1] = {{TERM_RET, 64u, 0u, 0u, 0u, -1, -1, 0x1010ULL}};
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &inst_count;
+    in.inst_cap = 8u;
+    in.block_terms = terms;
+    in.block_count = 1u;
+    in.entry_block = 0u;
+    in.block_addrs = block_addrs;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.func_addr = 0x1000ULL;
+    cfg.ret_type = CType::u(64u);
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.unhandled_op_count == 0u);
+    CHECK(res.undeclared_ref_count == 0u);
+    CHECK(validate_ir_v2_c_output(res).ok);
+    CHECK(res.printed.text != nullptr);
+    CHECK(contains_str(res.printed.text, "in_x27"));
+    CHECK(contains_str(res.printed.text, "in_sp"));
+  }
+}
+
+static void test_128bit_q_callee_spill_elided_before_q_validation() {
+  // (a) Proven 16B q8/q9 spill+restore elides cleanly with an 8B promoted stack local.
+  {
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[20]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[1] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[2] = make_inst(OP_CALLEE_SAVED, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0 + 8u, 128u);
+    insts[2].vec_subview = VEC_SUB_Q;
+    insts[3] = make_inst(OP_CALLEE_SAVED, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0 + 9u, 128u);
+    insts[3].vec_subview = VEC_SUB_Q;
+    insts[4] = make_inst(OP_CONST, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+    insts[4].imm = 32ULL;
+    insts[5] = make_inst(OP_SUB, 0u, 0x1004ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[5].src0 = 1u;
+    insts[5].src1 = 4u;  // sp - 32
+    insts[6] = make_inst(OP_CONST, 0u, 0x1008ULL, REG_CLASS_GP, kSlotX0 + 10u, 64u);
+    insts[6].imm = 16ULL;
+    insts[7] = make_inst(OP_ADD, 0u, 0x1008ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[7].src0 = 5u;
+    insts[7].src1 = 6u;  // sp - 16
+    insts[8] = make_inst(OP_MEM_STORE, 0u, 0x100CULL, REG_CLASS_MEM, 0u, 128u);
+    insts[8].src0 = 5u;
+    insts[8].src1 = 2u;
+    insts[8].mem_bytes = 16u;
+    insts[8].mem_flags = IR_MEM_FP_SIMD | IR_MEM_CALLEE_SPILL;
+    insts[8].vec_subview = VEC_SUB_Q;
+    insts[9] = make_inst(OP_MEM_STORE, 0u, 0x100CULL, REG_CLASS_MEM, 0u, 128u);
+    insts[9].src0 = 7u;
+    insts[9].src1 = 3u;
+    insts[9].mem_bytes = 16u;
+    insts[9].mem_flags = IR_MEM_FP_SIMD | IR_MEM_CALLEE_SPILL;
+    insts[9].vec_subview = VEC_SUB_Q;
+    insts[9].mem_token = 8u;
+    // Scalar 8B stack local at sp - 40
+    insts[10] = make_inst(OP_CONST, 0u, 0x1010ULL, REG_CLASS_GP, kSlotX0 + 11u, 64u);
+    insts[10].imm = 40ULL;
+    insts[11] = make_inst(OP_SUB, 0u, 0x1010ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[11].src0 = 1u;
+    insts[11].src1 = 10u;
+    insts[12] = make_inst(OP_MEM_STORE, 0u, 0x1014ULL, REG_CLASS_MEM, 0u, 64u);
+    insts[12].src0 = 11u;
+    insts[12].src1 = 0u;
+    insts[12].mem_bytes = 8u;
+    insts[12].mem_token = 9u;
+    insts[13] = make_inst(OP_MEM_LOAD, 0u, 0x1018ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[13].src0 = 11u;
+    insts[13].mem_bytes = 8u;
+    insts[13].mem_token = 12u;
+    // Restore q8, q9 (use_counts == 0, IR_MEM_CALLEE_SPILL)
+    insts[14] = make_inst(OP_MEM_LOAD, 0u, 0x101CULL, REG_CLASS_VEC, kSlotV0 + 8u, 128u);
+    insts[14].src0 = 5u;
+    insts[14].mem_bytes = 16u;
+    insts[14].mem_flags = IR_MEM_FP_SIMD | IR_MEM_CALLEE_SPILL;
+    insts[14].vec_subview = VEC_SUB_Q;
+    insts[14].mem_token = 12u;
+    insts[15] = make_inst(OP_MEM_LOAD, 0u, 0x101CULL, REG_CLASS_VEC, kSlotV0 + 9u, 128u);
+    insts[15].src0 = 7u;
+    insts[15].mem_bytes = 16u;
+    insts[15].mem_flags = IR_MEM_FP_SIMD | IR_MEM_CALLEE_SPILL;
+    insts[15].vec_subview = VEC_SUB_Q;
+    insts[15].mem_token = 12u;
+    uint32_t inst_count = 16u;
+
+    IrType val_types[20]{};
+    TypeSource val_srcs[20]{};
+    for (uint32_t i = 0u; i < 20u; ++i) {
+      val_types[i] = IrType::unknown();
+      val_srcs[i] = TypeSource::NONE;
+    }
+    val_types[2] = IrType::vec(128u);
+    val_srcs[2] = TypeSource::ABI;
+    val_types[3] = IrType::vec(128u);
+    val_srcs[3] = TypeSource::ABI;
+    IrTypeMap tmap{inst_count, val_types, val_srcs};
+
+    uint64_t block_addrs[1] = {0x1000ULL};
+    BlockTerm terms[1] = {{TERM_RET, 64u, 0u, 0u, 13u, -1, -1, 0x1020ULL}};
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &inst_count;
+    in.inst_cap = 20u;
+    in.block_terms = terms;
+    in.block_count = 1u;
+    in.entry_block = 0u;
+    in.block_addrs = block_addrs;
+    in.types = &tmap;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.func_addr = 0x1000ULL;
+    cfg.ret_type = CType::u(64u);
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.unhandled_op_count == 0u);
+    CHECK(res.undeclared_ref_count == 0u);
+    CHECK(!res.func_ast.arm64_q_helpers);
+    CHECK(!res.func_ast.arm64_vec128_typedef);
+    CHECK(validate_ir_v2_c_output(res).ok);
+    const char* c = res.printed.text;
+    CHECK(c != nullptr);
+    CHECK(!contains_str(c, "in_v8") && !contains_str(c, "in_v9"));
+    CHECK(!contains_str(c, "__hex_a64_load_q") && !contains_str(c, "__hex_a64_store_q"));
+    CHECK(!contains_str(c, "stack_frame"));
+    CHECK(contains_str(c, "sv_40"));
+  }
+
+  // (b) Proven 16B q8 spill+restore alongside real ldr q0 -> str q0 keeps helpers.
+  {
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[12]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[1] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 1u, 64u);
+    insts[2] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[3] = make_inst(OP_CALLEE_SAVED, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0 + 8u, 128u);
+    insts[3].vec_subview = VEC_SUB_Q;
+    insts[4] = make_inst(OP_CONST, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+    insts[4].imm = 16ULL;
+    insts[5] = make_inst(OP_SUB, 0u, 0x1004ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[5].src0 = 2u;
+    insts[5].src1 = 4u;
+    insts[6] = make_inst(OP_MEM_STORE, 0u, 0x1008ULL, REG_CLASS_MEM, 0u, 128u);
+    insts[6].src0 = 5u;
+    insts[6].src1 = 3u;
+    insts[6].mem_bytes = 16u;
+    insts[6].mem_flags = IR_MEM_FP_SIMD | IR_MEM_CALLEE_SPILL;
+    insts[6].vec_subview = VEC_SUB_Q;
+    insts[7] = make_inst(OP_MEM_LOAD, 0u, 0x100CULL, REG_CLASS_VEC, kSlotV0, 128u);
+    insts[7].src0 = 1u;
+    insts[7].mem_bytes = 16u;
+    insts[7].mem_flags = IR_MEM_FP_SIMD;
+    insts[7].vec_subview = VEC_SUB_Q;
+    insts[7].mem_token = 6u;
+    insts[8] = make_inst(OP_MEM_STORE, 0u, 0x1010ULL, REG_CLASS_MEM, 0u, 128u);
+    insts[8].src0 = 0u;
+    insts[8].src1 = 7u;
+    insts[8].mem_bytes = 16u;
+    insts[8].mem_flags = IR_MEM_FP_SIMD;
+    insts[8].vec_subview = VEC_SUB_Q;
+    insts[8].mem_token = 7u;
+    insts[9] = make_inst(OP_MEM_LOAD, 0u, 0x1014ULL, REG_CLASS_VEC, kSlotV0 + 8u, 128u);
+    insts[9].src0 = 5u;
+    insts[9].mem_bytes = 16u;
+    insts[9].mem_flags = IR_MEM_FP_SIMD | IR_MEM_CALLEE_SPILL;
+    insts[9].vec_subview = VEC_SUB_Q;
+    insts[9].mem_token = 8u;
+    uint32_t inst_count = 10u;
+
+    uint64_t block_addrs[1] = {0x1000ULL};
+    BlockTerm terms[1] = {{TERM_RET, 64u, 0u, 0u, 0u, -1, -1, 0x1018ULL}};
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &inst_count;
+    in.inst_cap = 12u;
+    in.block_terms = terms;
+    in.block_count = 1u;
+    in.entry_block = 0u;
+    in.block_addrs = block_addrs;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.func_addr = 0x1000ULL;
+    cfg.ret_type = CType::void_t();
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.unhandled_op_count == 0u);
+    CHECK(res.undeclared_ref_count == 0u);
+    CHECK(res.func_ast.arm64_q_helpers);
+    CHECK(validate_ir_v2_c_output(res).ok);
+    CHECK(!contains_str(res.printed.text, "in_v8"));
+    CHECK(contains_str(res.printed.text, "__hex_a64_load_q"));
+    CHECK(contains_str(res.printed.text, "__hex_a64_store_q"));
+  }
+
+  // (c) Non-elided 16B scalar use and unmatched restore load still fail closed.
+  {
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[6]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[1] = make_inst(OP_MEM_LOAD, 0u, 0x1004ULL, REG_CLASS_VEC, kSlotV0, 128u);
+    insts[1].src0 = 0u;
+    insts[1].mem_bytes = 16u;
+    insts[1].mem_flags = IR_MEM_FP_SIMD;
+    insts[1].vec_subview = VEC_SUB_Q;
+    insts[2] = make_inst(OP_FP_ADD, 0u, 0x1008ULL, REG_CLASS_VEC, kSlotV0, 64u);
+    insts[2].src0 = 1u;
+    insts[2].src1 = 1u;
+    uint32_t inst_count = 3u;
+    uint64_t block_addrs[1] = {0x1000ULL};
+    BlockTerm terms[1] = {{TERM_RET, 64u, 0u, 0u, 2u, -1, -1, 0x100CULL}};
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &inst_count;
+    in.inst_cap = 6u;
+    in.block_terms = terms;
+    in.block_count = 1u;
+    in.block_addrs = block_addrs;
+
+    IrCBackendConfig cfg{};
+    cfg.ret_type = CType::f(64u);
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.unhandled_op_count > 0u);
+    CHECK(!validate_ir_v2_c_output(res).ok);
+  }
+  {
+    // Unmatched IR_MEM_CALLEE_SPILL 16B load (no matching elided store) fails closed.
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[6]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[1] = make_inst(OP_CONST, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+    insts[1].imm = 16ULL;
+    insts[2] = make_inst(OP_SUB, 0u, 0x1004ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[2].src0 = 0u;
+    insts[2].src1 = 1u;
+    insts[3] = make_inst(OP_MEM_LOAD, 0u, 0x1008ULL, REG_CLASS_VEC, kSlotV0 + 8u, 128u);
+    insts[3].src0 = 2u;
+    insts[3].mem_bytes = 16u;
+    insts[3].mem_flags = IR_MEM_FP_SIMD | IR_MEM_CALLEE_SPILL;
+    insts[3].vec_subview = VEC_SUB_Q;
+    insts[4] = make_inst(OP_CONST, 0u, 0x100CULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[4].imm = 0ULL;
+    uint32_t inst_count = 5u;
+    uint64_t block_addrs[1] = {0x1000ULL};
+    BlockTerm terms[1] = {{TERM_RET, 64u, 0u, 0u, 4u, -1, -1, 0x1010ULL}};
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &inst_count;
+    in.inst_cap = 6u;
+    in.block_terms = terms;
+    in.block_count = 1u;
+    in.block_addrs = block_addrs;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, {});
+    CHECK(res.ok);
+    CHECK(res.unhandled_op_count > 0u);
+    CHECK(!validate_ir_v2_c_output(res).ok);
+  }
+
+  // (d) Non-elided 16B store of OP_PARAM q0 fails closed.
+  {
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[4]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[1] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0, 128u);
+    insts[1].vec_subview = VEC_SUB_Q;
+    insts[2] = make_inst(OP_MEM_STORE, 0u, 0x1004ULL, REG_CLASS_MEM, 0u, 128u);
+    insts[2].src0 = 0u;
+    insts[2].src1 = 1u;
+    insts[2].mem_bytes = 16u;
+    insts[2].mem_flags = IR_MEM_FP_SIMD;
+    insts[2].vec_subview = VEC_SUB_Q;
+    uint32_t inst_count = 3u;
+    uint64_t block_addrs[1] = {0x1000ULL};
+    BlockTerm terms[1] = {{TERM_RET, 64u, 0u, 0u, 0u, -1, -1, 0x1008ULL}};
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &inst_count;
+    in.inst_cap = 4u;
+    in.block_terms = terms;
+    in.block_count = 1u;
+    in.block_addrs = block_addrs;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, {});
+    CHECK(res.ok);
+    CHECK(res.unhandled_op_count > 0u);
+    CHECK(!validate_ir_v2_c_output(res).ok);
+  }
+}
+
+static void test_equal_offset_sp_phi_and_deep_sp_chain() {
+  // (a) >20-hop SP arithmetic chain (24 hops) elides callee spill & promotes slot.
+  {
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[40]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[1] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[2] = make_inst(OP_CALLEE_SAVED, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 19u, 64u);
+    insts[3] = make_inst(OP_CONST, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+    insts[3].imm = 8ULL;
+
+    uint32_t cur_sp = 1u;
+    uint32_t idx = 4u;
+    for (uint32_t hop = 0u; hop < 24u; ++hop) {
+      insts[idx] = make_inst(OP_SUB, 0u, 0x1008ULL + hop * 4ULL, REG_CLASS_SP, kSlotSP, 64u);
+      insts[idx].src0 = cur_sp;
+      insts[idx].src1 = 3u;
+      cur_sp = idx++;
+    }
+    const uint32_t spill_sp = cur_sp;  // sp - 192
+    insts[idx] = make_inst(OP_SUB, 0u, 0x1080ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[idx].src0 = spill_sp;
+    insts[idx].src1 = 3u;
+    const uint32_t local_sp = idx++;  // sp - 200
+
+    const uint32_t st_spill = idx++;
+    insts[st_spill] = make_inst(OP_MEM_STORE, 0u, 0x1084ULL, REG_CLASS_MEM, 0u, 64u);
+    insts[st_spill].src0 = spill_sp;
+    insts[st_spill].src1 = 2u;
+    insts[st_spill].mem_bytes = 8u;
+    insts[st_spill].mem_flags = IR_MEM_CALLEE_SPILL;
+
+    const uint32_t st_loc = idx++;
+    insts[st_loc] = make_inst(OP_MEM_STORE, 0u, 0x1088ULL, REG_CLASS_MEM, 0u, 64u);
+    insts[st_loc].src0 = local_sp;
+    insts[st_loc].src1 = 0u;
+    insts[st_loc].mem_bytes = 8u;
+    insts[st_loc].mem_token = st_spill;
+
+    const uint32_t ld_loc = idx++;
+    insts[ld_loc] = make_inst(OP_MEM_LOAD, 0u, 0x108CULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[ld_loc].src0 = local_sp;
+    insts[ld_loc].mem_bytes = 8u;
+    insts[ld_loc].mem_token = st_loc;
+
+    const uint32_t ld_restore = idx++;
+    insts[ld_restore] = make_inst(OP_MEM_LOAD, 0u, 0x1090ULL, REG_CLASS_GP, kSlotX0 + 19u, 64u);
+    insts[ld_restore].src0 = spill_sp;
+    insts[ld_restore].mem_bytes = 8u;
+    insts[ld_restore].mem_flags = IR_MEM_CALLEE_SPILL;
+    insts[ld_restore].mem_token = st_loc;
+
+    uint32_t inst_count = idx;
+    uint64_t block_addrs[1] = {0x1000ULL};
+    BlockTerm terms[1] = {{TERM_RET, 64u, 0u, 0u, ld_loc, -1, -1, 0x1094ULL}};
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &inst_count;
+    in.inst_cap = 40u;
+    in.block_terms = terms;
+    in.block_count = 1u;
+    in.entry_block = 0u;
+    in.block_addrs = block_addrs;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.func_addr = 0x1000ULL;
+    cfg.ret_type = CType::u(64u);
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.unhandled_op_count == 0u);
+    CHECK(res.undeclared_ref_count == 0u);
+    CHECK(validate_ir_v2_c_output(res).ok);
+    CHECK(!contains_str(res.printed.text, "in_x19"));
+    CHECK(!contains_str(res.printed.text, "in_sp"));
+    CHECK(contains_str(res.printed.text, "sv_200"));
+  }
+
+  // (b) Equal-offset SP PHI lowers cleanly across promoted-SP, stack_frame, and in_sp modes.
+  for (uint32_t mode = 0u; mode < 3u; ++mode) {
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[16]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x2000ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[1] = make_inst(OP_PARAM, 0u, 0x2000ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[2] = make_inst(OP_CONST, 0u, 0x2004ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+    insts[2].imm = 16ULL;
+    insts[3] = make_inst(OP_CONST, 0u, 0x2004ULL, REG_CLASS_GP, kSlotX0 + 10u, 64u);
+    insts[3].imm = 8ULL;
+    // Block 1: sp - 16
+    insts[4] = make_inst(OP_SUB, 1u, 0x2010ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[4].src0 = 1u;
+    insts[4].src1 = 2u;
+    // Block 2: (sp - 8) - 8 == sp - 16
+    insts[5] = make_inst(OP_SUB, 2u, 0x2020ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[5].src0 = 1u;
+    insts[5].src1 = 3u;
+    insts[6] = make_inst(OP_SUB, 2u, 0x2024ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[6].src0 = 5u;
+    insts[6].src1 = 3u;
+    // Block 3: equal-offset SP PHI
+    insts[7] = make_inst(OP_PHI, 3u, 0x2030ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[7].phi_off = 0u;
+    insts[7].phi_cnt = 2u;
+
+    uint32_t ret_val = 0u;
+    uint32_t inst_count = 8u;
+    if (mode == 0u) {
+      // Promoted leaf: store & load at [sp_phi - 8] (offset -24).
+      insts[8] = make_inst(OP_SUB, 3u, 0x2034ULL, REG_CLASS_SP, kSlotSP, 64u);
+      insts[8].src0 = 7u;
+      insts[8].src1 = 3u;
+      insts[9] = make_inst(OP_MEM_STORE, 3u, 0x2038ULL, REG_CLASS_MEM, 0u, 64u);
+      insts[9].src0 = 8u;
+      insts[9].src1 = 0u;
+      insts[9].mem_bytes = 8u;
+      insts[10] = make_inst(OP_MEM_LOAD, 3u, 0x203CULL, REG_CLASS_GP, kSlotX0, 64u);
+      insts[10].src0 = 8u;
+      insts[10].mem_bytes = 8u;
+      insts[10].mem_token = 9u;
+      ret_val = 10u;
+      inst_count = 11u;
+    } else if (mode == 1u) {
+      // Escaped stack_frame mode: pass sp_phi directly to OP_CALL.
+      insts[8] = make_inst(OP_CALL, 3u, 0x2034ULL, REG_CLASS_GP, kSlotX0, 64u);
+      insts[8].src0 = 7u;
+      insts[8].imm = 0x9000ULL;
+      ret_val = 8u;
+      inst_count = 9u;
+    } else {
+      // Incoming-stack mode: read incoming [sp + 0] in B0, and pass sp_phi to OP_CALL in B3.
+      insts[8] = make_inst(OP_MEM_LOAD, 0u, 0x2008ULL, REG_CLASS_GP, kSlotX0 + 11u, 64u);
+      insts[8].src0 = 1u;
+      insts[8].mem_bytes = 8u;
+      insts[9] = make_inst(OP_CALL, 3u, 0x2034ULL, REG_CLASS_GP, kSlotX0, 64u);
+      insts[9].src0 = 7u;
+      insts[9].imm = 0x9000ULL;
+      insts[10] = make_inst(OP_ADD, 3u, 0x2038ULL, REG_CLASS_GP, kSlotX0, 64u);
+      insts[10].src0 = 8u;
+      insts[10].src1 = 9u;
+      ret_val = 10u;
+      inst_count = 11u;
+    }
+
+    const PhiArg phi_args[2] = {{1u, 4u}, {2u, 6u}};
+    uint64_t block_addrs[4] = {0x2000ULL, 0x2010ULL, 0x2020ULL, 0x2030ULL};
+    BlockTerm terms[4] = {
+        {TERM_COND_ZERO, 64u, 0u, 0u, 0u, 1, 2, 0x200CULL},
+        {TERM_BR, 0u, 0u, 0u, kNoVal, 3, -1, 0x2014ULL},
+        {TERM_BR, 0u, 0u, 0u, kNoVal, 3, -1, 0x2028ULL},
+        {TERM_RET, 64u, 0u, 0u, ret_val, -1, -1, 0x2040ULL},
+    };
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &inst_count;
+    in.inst_cap = 16u;
+    in.phi_args = phi_args;
+    in.phi_arg_count = 2u;
+    in.block_terms = terms;
+    in.block_count = 4u;
+    in.entry_block = 0u;
+    in.block_addrs = block_addrs;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.func_addr = 0x2000ULL;
+    cfg.ret_type = CType::u(64u);
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.unhandled_op_count == 0u);
+    CHECK(res.undeclared_ref_count == 0u);
+    CHECK(res.unassigned_phi_count == 0u);
+    CHECK(validate_ir_v2_c_output(res).ok);
+    if (mode == 0u) {
+      CHECK(contains_str(res.printed.text, "sv_24"));
+      CHECK(!contains_str(res.printed.text, "in_sp"));
+    } else if (mode == 1u) {
+      CHECK(contains_str(res.printed.text, "stack_frame"));
+      CHECK(!contains_str(res.printed.text, "in_sp"));
+    } else {
+      CHECK(contains_str(res.printed.text, "in_sp"));
+    }
+  }
+
+  // (c) Mismatched SP PHI (sp - 16 vs sp - 32) becomes OVERDEFINED and fails closed.
+  {
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[10]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x3000ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[1] = make_inst(OP_PARAM, 0u, 0x3000ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[2] = make_inst(OP_CONST, 0u, 0x3004ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+    insts[2].imm = 16ULL;
+    insts[3] = make_inst(OP_CONST, 0u, 0x3004ULL, REG_CLASS_GP, kSlotX0 + 10u, 64u);
+    insts[3].imm = 32ULL;
+    insts[4] = make_inst(OP_SUB, 1u, 0x3010ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[4].src0 = 1u;
+    insts[4].src1 = 2u;
+    insts[5] = make_inst(OP_SUB, 2u, 0x3020ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[5].src0 = 1u;
+    insts[5].src1 = 3u;
+    insts[6] = make_inst(OP_PHI, 3u, 0x3030ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[6].phi_off = 0u;
+    insts[6].phi_cnt = 2u;
+    insts[7] = make_inst(OP_CALL, 3u, 0x3034ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[7].src0 = 6u;
+    insts[7].imm = 0x9000ULL;
+    uint32_t inst_count = 8u;
+
+    const PhiArg phi_args[2] = {{1u, 4u}, {2u, 5u}};
+    uint64_t block_addrs[4] = {0x3000ULL, 0x3010ULL, 0x3020ULL, 0x3030ULL};
+    BlockTerm terms[4] = {
+        {TERM_COND_ZERO, 64u, 0u, 0u, 0u, 1, 2, 0x3008ULL},
+        {TERM_BR, 0u, 0u, 0u, kNoVal, 3, -1, 0x3014ULL},
+        {TERM_BR, 0u, 0u, 0u, kNoVal, 3, -1, 0x3024ULL},
+        {TERM_RET, 64u, 0u, 0u, 7u, -1, -1, 0x3038ULL},
+    };
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &inst_count;
+    in.inst_cap = 10u;
+    in.phi_args = phi_args;
+    in.phi_arg_count = 2u;
+    in.block_terms = terms;
+    in.block_count = 4u;
+    in.entry_block = 0u;
+    in.block_addrs = block_addrs;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, {});
+    CHECK(res.ok);
+    CHECK(res.undeclared_ref_count > 0u);
+    CHECK(!validate_ir_v2_c_output(res).ok);
+  }
+
+  // (d) GP OP_PHI with SP arms MUST still expose SP (never exempted by REG_CLASS_SP check).
+  {
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[10]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x4000ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[1] = make_inst(OP_PARAM, 0u, 0x4000ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[2] = make_inst(OP_CONST, 0u, 0x4004ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+    insts[2].imm = 16ULL;
+    insts[3] = make_inst(OP_SUB, 1u, 0x4010ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[3].src0 = 1u;
+    insts[3].src1 = 2u;
+    insts[4] = make_inst(OP_SUB, 2u, 0x4020ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[4].src0 = 1u;
+    insts[4].src1 = 2u;
+    insts[5] = make_inst(OP_PHI, 3u, 0x4030ULL, REG_CLASS_GP, kSlotX0 + 10u, 64u);
+    insts[5].phi_off = 0u;
+    insts[5].phi_cnt = 2u;
+    insts[6] = make_inst(OP_MEM_LOAD, 3u, 0x4034ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[6].src0 = 5u;
+    insts[6].mem_bytes = 8u;
+    uint32_t inst_count = 7u;
+
+    const PhiArg phi_args[2] = {{1u, 3u}, {2u, 4u}};
+    uint64_t block_addrs[4] = {0x4000ULL, 0x4010ULL, 0x4020ULL, 0x4030ULL};
+    BlockTerm terms[4] = {
+        {TERM_COND_ZERO, 64u, 0u, 0u, 0u, 1, 2, 0x4008ULL},
+        {TERM_BR, 0u, 0u, 0u, kNoVal, 3, -1, 0x4014ULL},
+        {TERM_BR, 0u, 0u, 0u, kNoVal, 3, -1, 0x4024ULL},
+        {TERM_RET, 64u, 0u, 0u, 6u, -1, -1, 0x4038ULL},
+    };
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &inst_count;
+    in.inst_cap = 10u;
+    in.phi_args = phi_args;
+    in.phi_arg_count = 2u;
+    in.block_terms = terms;
+    in.block_count = 4u;
+    in.entry_block = 0u;
+    in.block_addrs = block_addrs;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, {});
+    CHECK(res.ok);
+    CHECK(res.unhandled_op_count == 0u);
+    CHECK(res.undeclared_ref_count == 0u);
+    CHECK(res.unassigned_phi_count == 0u);
+    CHECK(validate_ir_v2_c_output(res).ok);
+    CHECK(contains_str(res.printed.text, "stack_frame"));
+    CHECK(!contains_str(res.printed.text, "sv_"));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -839,6 +1498,9 @@ int main() {
   test_fp_long_double_fp16_hva_and_single_vec64_returns();
   test_hex_vec64_typedef_and_aarch64_recompile();
   test_hex_vec128_typedef_and_aarch64_q0_abi();
+  test_callee_saved_store_at_or_above_entry_sp_not_elided();
+  test_128bit_q_callee_spill_elided_before_q_validation();
+  test_equal_offset_sp_phi_and_deep_sp_chain();
 
   std::printf("[PASS] test_ir_c_abi_restoration_native (%u checks)\n", g_checks);
   return 0;

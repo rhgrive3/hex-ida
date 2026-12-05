@@ -229,7 +229,13 @@ static inline const char* cmp_op_str(CCmpOp op) {
 class CPrinter {
  public:
   CPrinter(hex::Arena& arena, const CPrinterOptions& opts)
-      : opts_(opts), buf_(&arena), linemap_(&arena) {}
+      : arena_(arena), opts_(opts), linemap_(&arena) {
+    const size_t raw_max = static_cast<size_t>(opts.max_text_bytes);
+    const size_t max_safe = (SIZE_MAX - 1u) < static_cast<size_t>(UINT32_MAX)
+                                ? (SIZE_MAX - 1u)
+                                : static_cast<size_t>(UINT32_MAX);
+    max_text_bytes_ = (raw_max <= max_safe) ? raw_max : max_safe;
+  }
 
   CPrintResult finish() {
     CPrintResult res{};
@@ -237,13 +243,20 @@ class CPrinter {
       res.ok = false;
       return res;
     }
-    // NUL-terminate output buffer.
-    if (!buf_.push_back('\0')) {
-      res.ok = false;
-      return res;
+    if (!buf_) {
+      buf_ = arena_.alloc<char>(1u);
+      if (!buf_) {
+        oom_ = true;
+        res.ok = false;
+        return res;
+      }
+      cap_ = 1u;
     }
-    res.text = buf_.data();
-    res.text_len = static_cast<uint32_t>(buf_.size() - 1u);
+    // Capacity always includes the trailing NUL byte (len_ < cap_),
+    // so NUL-termination writes in-place with zero reallocation.
+    buf_[len_] = '\0';
+    res.text = buf_;
+    res.text_len = static_cast<uint32_t>(len_);
     res.linemap = linemap_.empty() ? nullptr : linemap_.data();
     res.linemap_count = static_cast<uint32_t>(linemap_.size());
     res.line_count = (res.text_len > 0u && res.text[res.text_len - 1u] == '\n')
@@ -359,6 +372,7 @@ class CPrinter {
       if (func.body->kind == CSTMT_BLOCK) {
         for (uint32_t i = 0u; i < func.body->stmt_count; ++i) {
           emit_stmt(func.body->stmts[i], body_indent, 0u);
+          if (oom_ || truncated_) break;
         }
       } else {
         emit_stmt(func.body, body_indent, 0u);
@@ -395,16 +409,46 @@ class CPrinter {
     }
   }
 
+  bool ensure_capacity_for_text(size_t needed_text_len) {
+    if (needed_text_len > max_text_bytes_) {
+      oom_ = true;
+      return false;
+    }
+    const size_t needed_total = needed_text_len + 1u;
+    if (needed_total <= cap_) return true;
+    const size_t max_total = max_text_bytes_ + 1u;
+    size_t new_cap = (cap_ == 0u) ? 256u : cap_;
+    if (new_cap > max_total) new_cap = max_total;
+    while (new_cap < needed_total) {
+      if (new_cap >= (max_total >> 1u)) {
+        new_cap = max_total;
+        break;
+      }
+      new_cap <<= 1u;
+    }
+    char* next = arena_.alloc<char>(new_cap);
+    if (!next) {
+      oom_ = true;
+      return false;
+    }
+    if (len_ > 0u && buf_) {
+      hex::mem_copy(next, buf_, len_);
+    }
+    buf_ = next;
+    cap_ = new_cap;
+    return true;
+  }
+
   void emit_ch(char c) {
     if (oom_ || truncated_) return;
-    if (buf_.size() >= opts_.max_text_bytes) {
+    if (len_ >= max_text_bytes_) {
       truncated_ = true;
       return;
     }
-    if (!buf_.push_back(c)) {
-      oom_ = true;
+    if (len_ + 1u >= cap_ && !ensure_capacity_for_text(len_ + 1u)) {
       return;
     }
+    buf_[len_++] = c;
     if (c == '\n') {
       ++current_line_;
     }
@@ -427,7 +471,10 @@ class CPrinter {
 
   void emit_indent(uint32_t level) {
     const uint32_t spaces = level * opts_.indent_spaces;
-    for (uint32_t i = 0u; i < spaces; ++i) emit_ch(' ');
+    for (uint32_t i = 0u; i < spaces; ++i) {
+      emit_ch(' ');
+      if (oom_ || truncated_) return;
+    }
   }
 
   void record_line(uint64_t addr, uint32_t block_id) {
@@ -1007,6 +1054,7 @@ class CPrinter {
       const char ch = sv[i];
       if (ch == '\n' || ch == '\r') emit_ch(' ');
       else emit_ch(ch);
+      if (oom_ || truncated_) return;
     }
   }
 
@@ -1242,6 +1290,7 @@ class CPrinter {
           } else {
             emit_ch(ch);
           }
+          if (oom_ || truncated_) break;
         }
         emit_ch('\n');
         break;
@@ -1282,8 +1331,12 @@ class CPrinter {
     emit_c("}\n");
   }
 
+  hex::Arena& arena_;
   CPrinterOptions opts_{};
-  hex::Vec<char> buf_;
+  char* buf_ = nullptr;
+  size_t len_ = 0u;
+  size_t cap_ = 0u;
+  size_t max_text_bytes_ = 0u;
   hex::Vec<HexLineMapEntry> linemap_;
   uint32_t current_line_ = 1u;
   bool oom_ = false;
