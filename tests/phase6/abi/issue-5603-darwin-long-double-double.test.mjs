@@ -75,8 +75,10 @@ test('#5603: long double pointers stay in the pointer/integer lane', () => {
 });
 
 test('#5603: generic AAPCS64 does not adopt the Apple narrowing', () => {
-  const generic = classifyAAPCS64FunctionReturn({ functionPrototype:{ returnType:'long double', returnsValue:true } });
-  assert.equal(generic.reg, 'x0', 'generic AAPCS64 keeps its own long double semantics');
+  const generic = classifyAAPCS64FunctionReturn({ functionPrototype:{ returnType:'long double', returnBits:128, returnsValue:true } });
+  assert.equal(generic.reg, 'v0', 'AAPCS64 returns 128-bit IEEE binary128 long double in v0 (q0)');
+  assert.equal(generic.bits, 128, 'AAPCS64 preserves 128-bit IEEE binary128 width without Apple narrowing');
+  assert.notEqual(generic.unsupported, true, 'generic AAPCS64 accepts 128-bit long double without Apple narrowing conflict');
 });
 
 test('#5603: explicit contradictory width evidence fails closed instead of being re-typed', () => {

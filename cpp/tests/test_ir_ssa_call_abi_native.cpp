@@ -316,6 +316,60 @@ static void test_variadic_darwin() {
   CHECK(s2.arg_value_ids[1] == def_at(b2.fn, 1u));
 }
 
+// An adjacent 32-bit local does not prove another Darwin argument.
+static void test_darwin_variadic_local_is_not_an_argument() {
+  const int32_t delta = 0x100;
+  const uint32_t prog[] = {
+      0xd10043ffu, enc_movz(0u, 0x700u), enc_movz(1u, 3u),
+      0xb90003e1u, enc_movz(2u, 7u), 0xb9000be2u,
+      enc_bl(delta), 0x910043ffu, enc_ret(),
+  };
+  TypeDesc args[2] = {t_ptr("const char *"), t_int("int32_t", 32u)};
+  args[1].variadic_param = true;
+  ProtoEntry e{bl_target(6u, delta), make_proto(args, 2u)};
+  e.proto.variadic = true;
+  e.proto.fixed_param_count = 1;
+  e.proto.has_return = true;
+  e.proto.ret = t_int("int32_t", 32u);
+  ProtoTable pt{&e, 1u, 0u};
+  Built b;
+  build(b, prog, 9u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+  CHECK(b.table.count == 1u);
+  const SsaCallSite& site = b.table.sites[0];
+  CHECK(site.has_proto && site.arg_count == 2u);
+  CHECK(site.arg_value_ids[1] != kNoVal);
+  CHECK(site.variadic_extent_unknown && site.partial);
+  CHECK(site.variadic_arg_count == 0u);
+}
+
+// Inferred anonymous GP and FP arguments cannot be ordered from register banks.
+static void test_variadic_mixed_bank_order() {
+  const int32_t delta = 0x100;
+  const uint32_t prog[] = {
+      enc_movz(0u, 0x700u),
+      enc_movz(9u, 0x3ff0u),
+      enc_fmov_d_x(0u, 9u),
+      enc_movz(1u, 7u),
+      enc_bl(delta),
+      enc_ret(),
+  };
+  TypeDesc args[1] = {t_ptr("const char *")};
+  ProtoEntry e{bl_target(4u, delta), make_proto(args, 1u)};
+  e.proto.variadic = true;
+  e.proto.fixed_param_count = 1;
+  e.proto.has_return = true;
+  e.proto.ret = t_int("int32_t", 32u);
+  ProtoTable pt{&e, 1u, 0u};
+  Built b;
+  build(b, prog, 6u, false, Arm64AbiVariant::AAPCS64, &pt);
+  CHECK(b.table.count == 1u);
+  const SsaCallSite& site = b.table.sites[0];
+  CHECK(site.has_proto && site.partial && site.variadic_order_unknown);
+  CHECK(site.variadic_arg_count == 2u);
+  CHECK(site.variadic_arg_ids[0] == def_at(b.fn, 3u));
+  CHECK(site.variadic_arg_ids[1] == def_at(b.fn, 2u));
+}
+
 // ---------------------------------------------------------------------------
 // 4. Two doubles / HFA {double,double}: d0, d1 bound.
 // ---------------------------------------------------------------------------
@@ -550,16 +604,402 @@ static void test_determinism() {
   CHECK(r4.fn.num_call_snaps == 0u);
 }
 
+// Helper: 9-arg prototype (8 GP + 1 stack arg at [sp, #0] or [sp, #8]) or 10-arg.
+static TypeDesc t_struct_indirect(const char* name, uint32_t bytes) {
+  static const MemberDesc kMembers[5] = {
+      {"uint64_t", 64u, 8u, 0u, 8u, nullptr, 0u, 1u, 0u},
+      {"uint64_t", 64u, 8u, 8u, 8u, nullptr, 0u, 1u, 0u},
+      {"uint64_t", 64u, 8u, 16u, 8u, nullptr, 0u, 1u, 0u},
+      {"int32_t", 32u, 4u, 24u, 4u, nullptr, 0u, 1u, 0u},
+      {"int32_t", 32u, 4u, 28u, 4u, nullptr, 0u, 1u, 0u},
+  };
+  TypeDesc t{};
+  t.type_name = name;
+  t.bits = bytes * 8u;
+  t.bytes = bytes;
+  t.alignment = 8u;
+  t.is_aggregate = TriBool::TRUE_VAL;
+  t.is_hfa = TriBool::FALSE_VAL;
+  t.is_hva = TriBool::FALSE_VAL;
+  t.has_layout = true;
+  t.has_explicit_bytes = true;
+  t.members = kMembers;
+  t.member_count = 5u;
+  return t;
+}
+
+static void test_stack_arg_reaching_definitions() {
+  // 8 GP args (x0..x7) + 9th arg on stack at [sp, #0] (8 bytes) + optional 10th arg at [sp, #8].
+  const TypeDesc args9_u64[9] = {
+      t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u),
+      t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u),
+      t_int("uint64_t", 64u),
+  };
+  const TypeDesc args10_u64[10] = {
+      t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u),
+      t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u),
+      t_int("uint64_t", 64u), t_int("uint64_t", 64u),
+  };
+  const TypeDesc args9_i32[9] = {
+      t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u),
+      t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u),
+      t_int("int32_t", 32u),
+  };
+  const TypeDesc args9_indirect[9] = {
+      t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u),
+      t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u), t_int("uint64_t", 64u),
+      t_struct_indirect("Big32", 32u),
+  };
+
+  auto make_pt = [](uint64_t target, const TypeDesc* args, uint32_t n) {
+    ProtoEntry e{};
+    e.target = target;
+    e.proto.has_args = true;
+    e.proto.args = args;
+    e.proto.arg_count = n;
+    e.proto.fixed_param_count = static_cast<int32_t>(n);
+    e.proto.has_return = true;
+    e.proto.ret = t_int("uint64_t", 64u);
+    return e;
+  };
+
+  // Common ARM64 encodings:
+  // sub sp, sp, #32  = 0xD10083FF
+  // add sp, sp, #32  = 0x910083FF
+  // str xN, [sp, #0] = 0xF90003E0 | N
+  // str xN, [sp, #8] = 0xF90007E0 | N
+  // str wN, [sp, #0] = 0xB90003E0 | N
+  // strb wN, [sp, #4]= 0x390013E0 | N
+  // str qN, [sp, #0] = 0x3D8003E0 | N
+  // str xN, [xM]     = 0xF9000000 | (M << 5) | N
+  // add x8, sp, x3   = 0x8B2363E8
+  // st1 {v0.16b}, [sp]=0x4C007FE0
+  // stxr w8, x1, [sp]= 0xC8087FE1
+  // cbz x1, +delta   = 0xB4000001 | ((delta & 0x7FFFF) << 5)
+  static constexpr uint32_t kSubSp32 = 0xD10083FFu;
+  static constexpr uint32_t kAddSp32 = 0x910083FFu;
+
+  // 1a. Exact-width 8B stack arg: str x9, [sp, #0]; bl f
+  {
+    const uint32_t prog[] = {kSubSp32, enc_movz(9u, 42u), 0xF90003E9u, enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(3u, 16), args9_u64, 9u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 6u, false, Arm64AbiVariant::AAPCS64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.abi.args[8].kind == CallArgBindingKind::STACK);
+    CHECK(s.arg_value_ids[8] == def_at(r.fn, 1u));
+    CHECK(!s.partial);
+  }
+
+  // 1b. Exact-width 4B Darwin compact stack arg: str w9, [sp, #0]; bl f
+  {
+    const uint32_t prog[] = {kSubSp32, enc_movz(9u, 7u), 0xB90003E9u, enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(3u, 16), args9_i32, 9u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 6u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_value_ids[8] == def_at(r.fn, 1u));
+    CHECK(!s.partial);
+  }
+
+  // 2. Narrow store (4B) for wide (8B) arg -> fail closed (kNoVal, partial)
+  {
+    const uint32_t prog[] = {kSubSp32, enc_movz(9u, 42u), 0xB90003E9u, enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(3u, 16), args9_u64, 9u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 6u, false, Arm64AbiVariant::AAPCS64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_value_ids[8] == kNoVal && s.partial);
+  }
+
+  // 3. Wide 16B store (str q0, [sp, #0]) for 8B arg -> fail closed (kNoVal, partial)
+  {
+    const uint32_t prog[] = {kSubSp32, 0x3D8003E0u, enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(2u, 16), args9_u64, 9u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 5u, false, Arm64AbiVariant::AAPCS64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_value_ids[8] == kNoVal && s.partial);
+  }
+
+  // 4. Partial byte overwrite (str x9, [sp, #0]; strb w10, [sp, #4]) -> fail closed
+  {
+    const uint32_t prog[] = {kSubSp32, enc_movz(9u, 1u), 0xF90003E9u, enc_movz(10u, 2u), 0x390013EAu,
+                             enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(5u, 16), args9_u64, 9u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 8u, false, Arm64AbiVariant::AAPCS64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_value_ids[8] == kNoVal && s.partial);
+  }
+
+  // 5. Overlapping wide overwrite (str x9, [sp, #8]; str q0, [sp, #0]) for arg at +8 -> fail closed
+  {
+    const uint32_t prog[] = {kSubSp32, enc_movz(9u, 1u), 0xF90007E9u, 0x3D8003E0u, enc_bl(16),
+                             kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(4u, 16), args10_u64, 10u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 7u, false, Arm64AbiVariant::AAPCS64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_value_ids[9] == kNoVal && s.partial);
+  }
+
+  // 6. Repeated store to same slot (str x9, [sp, #0]; str x10, [sp, #0]) -> latest (x10)
+  {
+    const uint32_t prog[] = {kSubSp32, enc_movz(9u, 1u), 0xF90003E9u, enc_movz(10u, 2u), 0xF90003EAu,
+                             enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(5u, 16), args9_u64, 9u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 8u, false, Arm64AbiVariant::AAPCS64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_value_ids[8] == def_at(r.fn, 3u) && !s.partial);
+  }
+
+  // 7. Disjoint store after target store (str x9, [sp, #0]; str x10, [sp, #8]) -> x9
+  {
+    const uint32_t prog[] = {kSubSp32, enc_movz(9u, 1u), 0xF90003E9u, enc_movz(10u, 2u), 0xF90007EAu,
+                             enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(5u, 16), args9_u64, 9u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 8u, false, Arm64AbiVariant::AAPCS64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_value_ids[8] == def_at(r.fn, 1u) && !s.partial);
+  }
+
+  // 8. Unknown-base alias store (str x9, [sp, #0]; str x10, [x11]) -> fail closed
+  {
+    const uint32_t prog[] = {kSubSp32, enc_movz(9u, 1u), 0xF90003E9u, enc_movz(10u, 2u),
+                             0xF900016Au, enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(5u, 16), args9_u64, 9u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 8u, false, Arm64AbiVariant::AAPCS64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_value_ids[8] == kNoVal && s.partial);
+  }
+
+  // 9. Dynamic SP-offset store (str x9, [sp, #0]; add x8, sp, x3; str x10, [x8]) -> fail closed
+  {
+    const uint32_t prog[] = {kSubSp32, enc_movz(9u, 1u), 0xF90003E9u, 0x8B2363E8u, enc_movz(10u, 2u),
+                             0xF900010Au, enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(6u, 16), args9_u64, 9u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 9u, false, Arm64AbiVariant::AAPCS64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_value_ids[8] == kNoVal && s.partial);
+  }
+
+  // 10a. NEON store (st1 {v0.16b}, [sp]) after str x9, [sp, #0] -> fail closed
+  {
+    const uint32_t prog[] = {kSubSp32, enc_movz(9u, 1u), 0xF90003E9u, 0x4C007FE0u, enc_bl(16),
+                             kAddSp32, enc_ret()};
+    hex::Arena sa, ta;
+    sa.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    ta.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = false;
+    const HexStatus st = build_and_optimize_arm64_ssa(sa, prog, 7u, kBase, &opts, &fn);
+    if (st == HEX_OK) {
+      ProtoEntry pt_e = make_pt(bl_target(4u, 16), args9_u64, 9u);
+      ProtoTable pt{&pt_e, 1u};
+      SsaCallProtoLookup lk{resolve_proto, &pt};
+      SsaCallAbiTable tbl{};
+      CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, &lk, ta, &tbl) == HEX_OK);
+      CHECK(tbl.sites[0].arg_value_ids[8] == kNoVal && tbl.sites[0].partial);
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED);
+    }
+  }
+
+  // 10b. Atomic store (stxr w8, x10, [sp]) after str x9, [sp, #0] -> fail closed
+  {
+    const uint32_t prog[] = {kSubSp32, enc_movz(9u, 1u), 0xF90003E9u, enc_movz(10u, 2u), 0xC8087FEAu,
+                             enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(5u, 16), args9_u64, 9u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 8u, false, Arm64AbiVariant::AAPCS64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_value_ids[8] == kNoVal && s.partial);
+  }
+
+  // 11. INDIRECT_STACK: 8B pointer slot (b.bytes=32, slot=8B): 8B store succeeds, 4B store fails closed.
+  {
+    const uint32_t prog_ok[] = {kSubSp32, enc_movz(9u, 99u), 0xF90003E9u, enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_ok_e = make_pt(bl_target(3u, 16), args9_indirect, 9u);
+    ProtoTable pt_ok{&pt_ok_e, 1u};
+    Built r_ok;
+    build(r_ok, prog_ok, 6u, false, Arm64AbiVariant::AAPCS64, &pt_ok);
+    CHECK(r_ok.table.sites[0].abi.args[8].kind == CallArgBindingKind::INDIRECT_STACK);
+    CHECK(r_ok.table.sites[0].arg_value_ids[8] == def_at(r_ok.fn, 1u) && !r_ok.table.sites[0].partial);
+
+    const uint32_t prog_bad[] = {kSubSp32, enc_movz(9u, 99u), 0xB90003E9u, enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_bad_e = make_pt(bl_target(3u, 16), args9_indirect, 9u);
+    ProtoTable pt_bad{&pt_bad_e, 1u};
+    Built r_bad;
+    build(r_bad, prog_bad, 6u, false, Arm64AbiVariant::AAPCS64, &pt_bad);
+    CHECK(r_bad.table.sites[0].arg_value_ids[8] == kNoVal && r_bad.table.sites[0].partial);
+  }
+
+  // 12. Diamond CFG convergence: store [sp, #0] before branch; one branch stores disjoint [sp, #8]
+  {
+    // 0: sub sp, sp, #32
+    // 1: movz x9, #55
+    // 2: str x9, [sp, #0]
+    // 3: cbz x1, +3 (-> 6)
+    // 4: movz x10, #77
+    // 5: str x10, [sp, #8]
+    // 6: bl f
+    // 7: add sp, sp, #32
+    // 8: ret
+    const uint32_t prog[] = {kSubSp32, enc_movz(9u, 55u), 0xF90003E9u, 0xB4000061u,
+                             enc_movz(10u, 77u), 0xF90007EAu, enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(6u, 16), args9_u64, 9u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 9u, false, Arm64AbiVariant::AAPCS64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_value_ids[8] == def_at(r.fn, 1u) && !s.partial);
+  }
+
+  // 13. One-sided CFG store: only fall-through branch stores [sp, #0] -> fail closed
+  {
+    // 0: sub sp, sp, #32
+    // 1: cbz x1, +3 (-> 4)
+    // 2: movz x9, #55
+    // 3: str x9, [sp, #0]
+    // 4: bl f
+    // 5: add sp, sp, #32
+    // 6: ret
+    const uint32_t prog[] = {kSubSp32, 0xB4000061u, enc_movz(9u, 55u), 0xF90003E9u,
+                             enc_bl(16), kAddSp32, enc_ret()};
+    ProtoEntry pt_e = make_pt(bl_target(4u, 16), args9_u64, 9u);
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 7u, false, Arm64AbiVariant::AAPCS64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_value_ids[8] == kNoVal && s.partial);
+  }
+}
+
+static void test_darwin_variadic_partial_overwrite() {
+  static constexpr uint32_t kSubSp32 = 0xD10083FFu;
+  static constexpr uint32_t kAddSp32 = 0x910083FFu;
+  TypeDesc fmt = t_ptr("const char *");
+
+  auto make_var_pt = [&](uint64_t target) {
+    ProtoEntry e{};
+    e.target = target;
+    e.proto.has_args = true;
+    e.proto.args = &fmt;
+    e.proto.arg_count = 1u;
+    e.proto.variadic = true;
+    e.proto.fixed_param_count = 1;
+    e.proto.has_return = true;
+    e.proto.ret = t_int("int32_t", 32u);
+    return e;
+  };
+
+  // 1. Exact counterexample: str x9, [sp]; str w10, [sp]; bl variadic_func -> fail closed!
+  {
+    const uint32_t prog[] = {
+        kSubSp32, enc_movz(9u, 1u), 0xF90003E9u, enc_movz(10u, 2u), 0xB90003EAu,
+        enc_bl(16), kAddSp32, enc_ret(),
+    };
+    ProtoEntry pt_e = make_var_pt(bl_target(5u, 16));
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 8u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.variadic_arg_count == 0u);
+    CHECK(s.partial);
+  }
+
+  // 2. Clean 4-byte store with explicit variadic_param: str w10, [sp]; bl variadic_func -> resolves w10!
+  {
+    const uint32_t prog[] = {
+        kSubSp32, enc_movz(10u, 2u), 0xB90003EAu, enc_bl(16), kAddSp32, enc_ret(),
+    };
+    TypeDesc vargs[2] = {fmt, t_int("int32_t", 32u)};
+    vargs[1].variadic_param = true;
+    ProtoEntry pt_e = make_var_pt(bl_target(3u, 16));
+    pt_e.proto.args = vargs;
+    pt_e.proto.arg_count = 2u;
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 6u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_count == 2u && s.arg_value_ids[1] == def_at(r.fn, 1u));
+    CHECK(!s.variadic_extent_unknown);
+  }
+
+  // 3. Clean 8-byte store with explicit variadic_param: str x9, [sp]; bl variadic_func -> resolves x9!
+  {
+    const uint32_t prog[] = {
+        kSubSp32, enc_movz(9u, 1u), 0xF90003E9u, enc_bl(16), kAddSp32, enc_ret(),
+    };
+    TypeDesc vargs[2] = {fmt, t_int("int64_t", 64u)};
+    vargs[1].variadic_param = true;
+    ProtoEntry pt_e = make_var_pt(bl_target(3u, 16));
+    pt_e.proto.args = vargs;
+    pt_e.proto.arg_count = 2u;
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 6u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.arg_count == 2u && s.arg_value_ids[1] == def_at(r.fn, 1u));
+    CHECK(!s.variadic_extent_unknown);
+  }
+
+  // 4. OP_PHI merge of 8-byte arm vs 4-byte arm -> fail closed (variadic_arg_count == 0, partial == true)!
+  {
+    // 0: sub sp, sp, #32
+    // 1: movz x9, #1
+    // 2: cbz x1, +3 (-> 5)
+    // 3: str x9, [sp, #0]    (8-byte arm)
+    // 4: b +2 (-> 6)
+    // 5: str w9, [sp, #0]    (4-byte arm)
+    // 6: bl variadic_func
+    // 7: add sp, sp, #32
+    // 8: ret
+    const uint32_t prog[] = {
+        kSubSp32, enc_movz(9u, 1u), 0xB4000061u, 0xF90003E9u, 0x14000002u,
+        0xB90003E9u, enc_bl(16), kAddSp32, enc_ret(),
+    };
+    ProtoEntry pt_e = make_var_pt(bl_target(6u, 16));
+    ProtoTable pt{&pt_e, 1u};
+    Built r;
+    build(r, prog, 9u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+    const SsaCallSite& s = r.table.sites[0];
+    CHECK(s.variadic_arg_count == 0u);
+    CHECK(s.partial);
+  }
+}
+
 int main() {
   test_three_int_args(false);
   test_three_int_args(true);
   test_five_int_args(false);
   test_five_int_args(true);
   test_variadic_darwin();
+  test_darwin_variadic_local_is_not_an_argument();
+  test_variadic_mixed_bank_order();
   test_doubles_and_hfa();
   test_no_proto();
   test_blr();
   test_determinism();
+  test_stack_arg_reaching_definitions();
+  test_darwin_variadic_partial_overwrite();
   std::printf("test_ir_ssa_call_abi_native: %u checks passed\n", g_checks);
   return 0;
 }

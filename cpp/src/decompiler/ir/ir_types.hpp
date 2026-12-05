@@ -79,14 +79,38 @@ struct IrValueName {
   uint32_t name_len;  // 0 => compute NUL-terminated length
 };
 
+static constexpr uint32_t kIrCallMaxPieces = 4u;  // matches hex::abi::kMaxClassifierPieces
+
+// Matches hex::decomp::ir::CallReturnKind (0 = VOID, 1 = GPR1, 2 = GPR2,
+// 3 = FP_SCALAR, 4 = HFA_HVA, 5 = SRET_X8, 6 = SWIFT_MULTI, 7 = UNKNOWN).
+enum class IrCallRetKind : uint8_t {
+  VOID = 0,
+  GPR1 = 1,
+  GPR2 = 2,
+  FP_SCALAR = 3,
+  HFA_HVA = 4,
+  SRET_X8 = 5,
+  SWIFT_MULTI = 6,
+  UNKNOWN = 7,
+};
+
 // Optional call-site metadata for HEX_IR_OP_CALL instructions.
 // Allows TIL prototype lookup and >3-argument seeding without modifying IrInst.
+// New ABI-classified fields are 0-initialized by default for backwards compatibility.
 struct IrCallSiteMeta {
   uint32_t inst_id;
   const char* callee_name;
   uint32_t callee_name_len;  // 0 => compute NUL-terminated length
-  uint32_t arg_count;        // 0 => fallback to inst_ssa_arg0/1/2
+  uint32_t arg_count;        // 0 => fallback to ABI-classified GP regs (unless has_abi_args != 0)
   uint32_t arg_ssa_ids[HEX_TIL1_MAX_ARITY];
+  uint8_t has_abi_args = 0u;      // 1 => arg_count/arg_ssa_ids/arg_piece_ssa_ids came from ABI classifier
+  uint8_t has_abi_ret = 0u;       // 1 => ret_kind/ret_value_count/ret_value_ids/sret_value_id are populated
+  uint8_t ret_kind = 0u;          // IrCallRetKind
+  uint8_t ret_value_count = 0u;   // <= kIrCallMaxPieces
+  uint8_t arg_piece_counts[HEX_TIL1_MAX_ARITY]{};
+  uint32_t ret_value_ids[kIrCallMaxPieces]{};
+  uint32_t sret_value_id = 0xFFFFFFFFu;
+  uint32_t arg_piece_ssa_ids[HEX_TIL1_MAX_ARITY][kIrCallMaxPieces]{};
 };
 
 // Optional solver configuration and external metadata bindings.

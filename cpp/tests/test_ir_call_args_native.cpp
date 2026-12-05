@@ -1,0 +1,938 @@
+// Wave 2A: Variable-length CALL arguments, multi-register pieces, and stack arg resolution.
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "../include/hex_abi.hpp"
+#include "../src/abi/arm64_abi_classifier.hpp"
+#include "../src/decompiler/ir/ir_call_abi.hpp"
+#include "../src/decompiler/ir/ir_core.hpp"
+#include "../src/decompiler/ir/ir_ssa.hpp"
+#include "../src/decompiler/ir/ir_decompile.hpp"
+#include "../src/decompiler/ir/ir_ssa_call_abi.hpp"
+#include "../src/semantics/resident_ir.hpp"
+#include "../src/decompiler/ir_optimizer.hpp"
+
+using namespace hex::decompiler::ir;
+using hex::abi::Arm64AbiVariant;
+using hex::abi::CallPrototype;
+using hex::abi::MemberDesc;
+using hex::abi::TriBool;
+using hex::abi::TypeDesc;
+
+static uint32_t g_checks = 0u;
+#define CHECK(c)   \
+  do {             \
+    assert(c);     \
+    ++g_checks;    \
+  } while (0)
+
+static constexpr uint64_t kBase = 0x100000ULL;
+
+static uint8_t g_ssa_buf[4u * 1024u * 1024u];
+static uint8_t g_site_buf[2u * 1024u * 1024u];
+static uint8_t g_ir_buf[2u * 1024u * 1024u];
+
+static inline uint32_t enc_ret() { return 0xD65F03C0u; }
+static inline uint32_t enc_movz_x(uint32_t rd, uint32_t imm16) {
+  return 0xD2800000u | ((imm16 & 0xFFFFu) << 5u) | (rd & 31u);
+}
+static inline uint32_t enc_bl(int32_t delta_words) {
+  return 0x94000000u | (static_cast<uint32_t>(delta_words) & 0x03FFFFFFu);
+}
+static inline uint32_t enc_b(int32_t delta_words) {
+  return 0x14000000u | (static_cast<uint32_t>(delta_words) & 0x03FFFFFFu);
+}
+static inline uint32_t enc_fmov_d_one(uint32_t d) {
+  return 0x1E601000u | (0x70u << 13u) | (d & 31u);
+}
+static inline uint32_t enc_fmov_s_one(uint32_t s) {
+  return 0x1E201000u | (0x70u << 13u) | (s & 31u);
+}
+static inline uint32_t enc_sub_sp(uint32_t imm12) {
+  return 0xD10003FFu | ((imm12 & 0xFFFu) << 10u);
+}
+static inline uint32_t enc_add_sp(uint32_t imm12) {
+  return 0x910003FFu | ((imm12 & 0xFFFu) << 10u);
+}
+static inline uint32_t enc_str_x_sp(uint32_t rt, uint32_t imm_bytes) {
+  return 0xF90003E0u | (((imm_bytes / 8u) & 0xFFFu) << 10u) | (rt & 31u);
+}
+
+static inline uint64_t pc_of(uint32_t word_idx) { return kBase + 4ULL * word_idx; }
+
+static uint32_t def_at(const SsaFunction& fn, uint32_t word_idx) {
+  const uint64_t pc = pc_of(word_idx);
+  uint32_t found = kNoVal;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    if (fn.insts[i].op == OP_PHI) continue;
+    if (fn.insts[i].pc == pc) found = i;
+  }
+  return found;
+}
+
+static uint32_t call_at(const SsaFunction& fn, uint32_t word_idx) {
+  const uint64_t pc = pc_of(word_idx);
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    if (fn.insts[i].pc == pc &&
+        (fn.insts[i].op == OP_CALL || fn.insts[i].op == OP_ICALL || fn.insts[i].op == OP_TAILCALL)) {
+      return i;
+    }
+  }
+  return kNoVal;
+}
+
+static TypeDesc t_int(const char* name, uint32_t bits) {
+  TypeDesc t{};
+  t.type_name = name;
+  t.bits = bits;
+  t.bytes = bits / 8u;
+  t.is_signed = TriBool::TRUE_VAL;
+  return t;
+}
+
+static TypeDesc t_float() {
+  TypeDesc t{};
+  t.type_name = "float";
+  t.bits = 32u;
+  t.bytes = 4u;
+  return t;
+}
+
+static TypeDesc t_double() {
+  TypeDesc t{};
+  t.type_name = "double";
+  t.bits = 64u;
+  t.bytes = 8u;
+  return t;
+}
+
+static bool resolve_fixed(void* user, uint64_t, uint32_t, CallPrototype* out) {
+  const CallPrototype* p = static_cast<const CallPrototype*>(user);
+  if (!p || !out) return false;
+  *out = *p;
+  return true;
+}
+
+// 1. Unprototyped 6-arg GP call preserves x0..x5 across DCE and populates fn.call_args.
+static void test_unprototyped_6_gp_args() {
+  const uint32_t prog[] = {
+      enc_movz_x(0u, 10u),
+      enc_movz_x(1u, 20u),
+      enc_movz_x(2u, 30u),
+      enc_movz_x(3u, 40u),
+      enc_movz_x(4u, 50u),
+      enc_movz_x(5u, 60u),
+      enc_bl(16),
+      enc_ret(),
+  };
+
+  hex::Arena arena;
+  arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  CHECK(build_and_optimize_arm64_ssa(arena, prog, 8u, kBase, &opts, &fn) == HEX_OK);
+
+  const uint32_t cid = call_at(fn, 6u);
+  CHECK(cid != kNoVal);
+  const IrInst& call = fn.insts[cid];
+  CHECK(call.call_arg_cnt == 6u);
+  for (uint32_t i = 0u; i < 6u; ++i) {
+    const uint32_t def = def_at(fn, i);
+    CHECK(def != kNoVal);
+    CHECK(fn.insts[def].dead == 0u);
+    CHECK(fn.insts[def].use_count >= 1u);
+    CHECK(fn.call_args[call.call_arg_off + i] == def);
+  }
+}
+
+// 2. Mixed GP + FP/SIMD args (x0..x3, d0..d3) all preserved and attached.
+static void test_mixed_gp_fp_8_args() {
+  const uint32_t prog[] = {
+      enc_movz_x(0u, 1u),
+      enc_movz_x(1u, 2u),
+      enc_movz_x(2u, 3u),
+      enc_movz_x(3u, 4u),
+      enc_fmov_d_one(0u),
+      enc_fmov_d_one(1u),
+      enc_fmov_d_one(2u),
+      enc_fmov_d_one(3u),
+      enc_bl(16),
+      enc_ret(),
+  };
+
+  hex::Arena arena;
+  arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  CHECK(build_and_optimize_arm64_ssa(arena, prog, 10u, kBase, &opts, &fn) == HEX_OK);
+
+  const uint32_t cid = call_at(fn, 8u);
+  CHECK(cid != kNoVal);
+  const IrInst& call = fn.insts[cid];
+  CHECK(call.call_arg_cnt == 8u);
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    const uint32_t def = def_at(fn, i);
+    CHECK(def != kNoVal);
+    CHECK(fn.insts[def].dead == 0u);
+    CHECK(fn.call_args[call.call_arg_off + i] == def);
+  }
+}
+
+// 3. Multi-register args: __int128 (x0:x1) + HFA4 float (s0..s3) = 6 register pieces.
+static void test_multi_reg_int128_and_hfa4() {
+  const uint32_t prog[] = {
+      enc_movz_x(0u, 0x11u),
+      enc_movz_x(1u, 0x22u),
+      enc_fmov_s_one(0u),
+      enc_fmov_s_one(1u),
+      enc_fmov_s_one(2u),
+      enc_fmov_s_one(3u),
+      enc_bl(16),
+      enc_ret(),
+  };
+
+  const TypeDesc fl = t_float();
+  const MemberDesc hfa_members[4] = {
+      {"float", 32u, 4u, 0u, 4u, nullptr, 0u, 0u, 0u},
+      {"float", 32u, 4u, 4u, 4u, nullptr, 0u, 0u, 0u},
+      {"float", 32u, 4u, 8u, 4u, nullptr, 0u, 0u, 0u},
+      {"float", 32u, 4u, 12u, 4u, nullptr, 0u, 0u, 0u},
+  };
+  TypeDesc hfa4{};
+  hfa4.type_name = "float4";
+  hfa4.bits = 128u;
+  hfa4.bytes = 16u;
+  hfa4.alignment = 4u;
+  hfa4.element_bits = 32u;
+  hfa4.is_hfa = TriBool::TRUE_VAL;
+  hfa4.is_aggregate = TriBool::TRUE_VAL;
+  hfa4.has_layout = true;
+  hfa4.members = hfa_members;
+  hfa4.member_count = 4u;
+  (void)fl;
+
+  const TypeDesc args[2] = {t_int("__int128", 128u), hfa4};
+  CallPrototype proto{};
+  proto.has_args = true;
+  proto.args = args;
+  proto.arg_count = 2u;
+  proto.fixed_param_count = -1;
+
+  hex::Arena ssa_arena, site_arena;
+  ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 8u, kBase, &opts, &fn) == HEX_OK);
+
+  SsaCallProtoLookup lookup{resolve_fixed, &proto};
+  SsaCallAbiTable table{};
+  CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, &lookup, site_arena, &table) == HEX_OK);
+  CHECK(table.count == 1u);
+  const SsaCallSite& s = table.sites[0];
+  CHECK(s.has_proto && !s.partial);
+  CHECK(s.arg_count == 2u);
+  CHECK(s.arg_piece_value_ids[0][0] == def_at(fn, 0u));
+  CHECK(s.arg_piece_value_ids[0][1] == def_at(fn, 1u));
+  CHECK(s.arg_piece_value_ids[1][0] == def_at(fn, 2u));
+  CHECK(s.arg_piece_value_ids[1][1] == def_at(fn, 3u));
+  CHECK(s.arg_piece_value_ids[1][2] == def_at(fn, 4u));
+  CHECK(s.arg_piece_value_ids[1][3] == def_at(fn, 5u));
+
+  CHECK(attach_call_args_to_ssa(ssa_arena, fn, table) == HEX_OK);
+  const IrInst& call = fn.insts[s.call_inst_id];
+  CHECK(call.call_arg_cnt == 6u);
+  for (uint32_t i = 0u; i < 6u; ++i) {
+    CHECK(fn.call_args[call.call_arg_off + i] == def_at(fn, i));
+  }
+}
+
+// 4. 9th and 10th stack args resolved via [sp + 0] and [sp + 8], plus OP_TAILCALL snapshot.
+static void test_stack_args_9th_10th_and_tailcall() {
+  const uint32_t prog[] = {
+      enc_sub_sp(16u),       // 0
+      enc_movz_x(0u, 1u),    // 1
+      enc_movz_x(1u, 2u),    // 2
+      enc_movz_x(2u, 3u),    // 3
+      enc_movz_x(3u, 4u),    // 4
+      enc_movz_x(4u, 5u),    // 5
+      enc_movz_x(5u, 6u),    // 6
+      enc_movz_x(6u, 7u),    // 7
+      enc_movz_x(7u, 8u),    // 8
+      enc_movz_x(8u, 99u),   // 9
+      enc_movz_x(9u, 100u),  // 10
+      enc_str_x_sp(8u, 0u),  // 11: [sp, #0] = 99
+      enc_str_x_sp(9u, 8u),  // 12: [sp, #8] = 100
+      enc_bl(16),            // 13
+      enc_add_sp(16u),       // 14
+      enc_b(32),             // 15: OP_TAILCALL
+  };
+
+  TypeDesc args[10];
+  for (uint32_t i = 0u; i < 10u; ++i) args[i] = t_int("uint64_t", 64u);
+  CallPrototype proto{};
+  proto.has_args = true;
+  proto.args = args;
+  proto.arg_count = 10u;
+  proto.fixed_param_count = -1;
+
+  hex::Arena ssa_arena, site_arena;
+  ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 16u, kBase, &opts, &fn) == HEX_OK);
+  CHECK(fn.num_call_snaps == 2u);  // OP_CALL + OP_TAILCALL
+
+  SsaCallProtoLookup lookup{resolve_fixed, &proto};
+  SsaCallAbiTable table{};
+  CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, &lookup, site_arena, &table) == HEX_OK);
+  CHECK(table.count == 2u);
+
+  const SsaCallSite& s = table.sites[0];
+  CHECK(s.has_proto && !s.partial);
+  CHECK(s.arg_count == 10u);
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    CHECK(s.arg_value_ids[i] == def_at(fn, 1u + i));
+  }
+  CHECK(s.arg_value_ids[8] == def_at(fn, 9u));
+  CHECK(s.arg_value_ids[9] == def_at(fn, 10u));
+
+  CHECK(attach_call_args_to_ssa(ssa_arena, fn, table) == HEX_OK);
+  const IrInst& call = fn.insts[s.call_inst_id];
+  CHECK(call.call_arg_cnt == 10u);
+  CHECK(fn.call_args[call.call_arg_off + 8u] == def_at(fn, 9u));
+  CHECK(fn.call_args[call.call_arg_off + 9u] == def_at(fn, 10u));
+
+  // Verify OP_TAILCALL also has a snapshot and site entry.
+  const SsaCallSite& tc = table.sites[1];
+  CHECK(fn.insts[tc.call_inst_id].op == OP_TAILCALL);
+}
+
+// 5. Resident IR emit_call_abi_to_ir preserves 5+ args via aux_offset continuation nodes.
+static void test_resident_ir_5_plus_args() {
+  TypeDesc args[7];
+  for (uint32_t i = 0u; i < 7u; ++i) args[i] = t_int("uint64_t", 64u);
+  CallPrototype proto{};
+  proto.has_args = true;
+  proto.args = args;
+  proto.arg_count = 7u;
+  proto.fixed_param_count = -1;
+
+  hex::decomp::ir::IrCallSiteMaterialization mat{};
+  hex::decomp::ir::materialize_call_abi(Arm64AbiVariant::AAPCS64, 0x200000ULL, proto, mat);
+  CHECK(mat.arg_count == 7u);
+
+  hex::Arena ir_arena;
+  ir_arena.init_fixed(g_ir_buf, sizeof(g_ir_buf));
+  hex::ir::IrStore store;
+  store.init(&ir_arena);
+
+  HexIrHandle h = 0u;
+  CHECK(store.create(0u, &h) == HEX_OK);
+  uint32_t b0 = 0u;
+  CHECK(store.add_block(h, &b0) == HEX_OK);
+  uint32_t next_var = 1u;
+  CHECK(hex::decomp::ir::emit_call_abi_to_ir(store, h, b0, 1u, mat, &next_var) == HEX_OK);
+
+  const hex::ir::IrFunction* fn = store.lookup(h);
+  CHECK(fn != nullptr && mat.call_inst_id < fn->insts.size());
+  const hex::ir::IrInst& call_inst = fn->insts[mat.call_inst_id];
+  CHECK(call_inst.op == HEX_IR_OP_CALL);
+  CHECK(call_inst.arg0 == mat.args[0].ir_value_id);
+  CHECK(call_inst.arg1 == mat.args[1].ir_value_id);
+  CHECK(call_inst.arg2 == mat.args[2].ir_value_id);
+  CHECK(call_inst.aux_offset != HEX_IR_NONE);
+
+  // Walk aux_offset continuation nodes: should yield args 3, 4, 5, 6.
+  uint32_t collected[7];
+  uint32_t n = 0u;
+  collected[n++] = call_inst.arg0;
+  collected[n++] = call_inst.arg1;
+  collected[n++] = call_inst.arg2;
+  uint32_t cur = call_inst.aux_offset;
+  while (cur != HEX_IR_NONE) {
+    CHECK(cur < fn->insts.size());
+    const hex::ir::IrInst& cont = fn->insts[cur];
+    CHECK(cont.op == HEX_IR_OP_NOP);
+    if (cont.arg0 != HEX_IR_NONE) collected[n++] = cont.arg0;
+    if (cont.arg1 != HEX_IR_NONE) collected[n++] = cont.arg1;
+    if (cont.arg2 != HEX_IR_NONE) collected[n++] = cont.arg2;
+    cur = cont.aux_offset;
+  }
+  CHECK(n == 7u);
+  for (uint32_t i = 0u; i < 7u; ++i) {
+    CHECK(collected[i] == mat.args[i].ir_value_id);
+  }
+  CHECK(store.run_cfg_and_ssa(h) == HEX_OK);
+  static uint8_t opt_scratch_buf[1024 * 1024];
+  hex::Arena opt_scratch;
+  opt_scratch.init_fixed(opt_scratch_buf, sizeof(opt_scratch_buf));
+  auto* mut = store.lookup_mut(h);
+  CHECK(mut != nullptr);
+  CHECK(hex::decomp::optimize_ir(*mut, opt_scratch, 4u, nullptr) == HEX_OK);
+  for (uint32_t i = 0u; i < 7u; ++i) {
+    uint32_t count = 0u;
+    for (uint32_t j = 0u; j < mut->header.inst_count; ++j) {
+      if (mut->insts[j].op == HEX_IR_OP_STATE_READ && mut->insts[j].dst_val == collected[i]) ++count;
+    }
+    CHECK(count == 1u);
+  }
+  CHECK(store.release(h) == HEX_OK);
+}
+
+
+static const char* fixed_callee_name(void*, uint64_t, uint32_t* out_len) {
+  if (out_len) *out_len = 6u;
+  return "target";
+}
+
+static bool str_contains(const char* haystack, uint32_t len, const char* needle) {
+  if (!haystack || !needle) return false;
+  const size_t nlen = std::strlen(needle);
+  if (nlen == 0u || len < nlen) return false;
+  for (uint32_t i = 0u; i + nlen <= len; ++i) {
+    if (std::memcmp(haystack + i, needle, nlen) == 0) return true;
+  }
+  return false;
+}
+
+// 6. End-to-end decompile_arm64_ir_v2: prototyped __int128 arg preserves both x0 and x1.
+static void test_decompile_int128_c_output() {
+  const uint32_t prog[] = {
+      enc_movz_x(0u, 0x11u),
+      enc_movz_x(1u, 0x22u),
+      enc_bl(16),
+      enc_ret(),
+  };
+
+  const TypeDesc args[1] = {t_int("__int128", 128u)};
+  CallPrototype proto{};
+  proto.has_args = true;
+  proto.args = args;
+  proto.arg_count = 1u;
+  proto.fixed_param_count = -1;
+  proto.ret.is_void = true;
+
+  SsaCallProtoLookup lookup{resolve_fixed, &proto};
+
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 4u;
+  in.base_addr = kBase;
+  in.name = "int128_caller";
+  in.name_len = 13u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.protos = &lookup;
+  in.callee_name = fixed_callee_name;
+
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  CHECK(res.validate.unknown_arg_count == 0u);
+  CHECK(str_contains(res.text, res.text_len, "17"));
+  CHECK(str_contains(res.text, res.text_len, "34"));
+  CHECK(str_contains(res.text, res.text_len, "__int128"));
+}
+
+// 7. End-to-end decompile_arm64_ir_v2: prototyped 9th stack arg resolves [sp, #0] cleanly.
+static void test_decompile_stack_arg_9th_c_output() {
+  const uint32_t prog[] = {
+      enc_sub_sp(16u),
+      enc_movz_x(0u, 1u),
+      enc_movz_x(1u, 2u),
+      enc_movz_x(2u, 3u),
+      enc_movz_x(3u, 4u),
+      enc_movz_x(4u, 5u),
+      enc_movz_x(5u, 6u),
+      enc_movz_x(6u, 7u),
+      enc_movz_x(7u, 8u),
+      enc_movz_x(8u, 99u),
+      enc_str_x_sp(8u, 0u),
+      enc_bl(16),
+      enc_add_sp(16u),
+      enc_ret(),
+  };
+
+  TypeDesc args[9];
+  for (uint32_t i = 0u; i < 9u; ++i) args[i] = t_int("uint64_t", 64u);
+  CallPrototype proto{};
+  proto.has_args = true;
+  proto.args = args;
+  proto.arg_count = 9u;
+  proto.fixed_param_count = -1;
+  proto.ret.is_void = true;
+
+  SsaCallProtoLookup lookup{resolve_fixed, &proto};
+
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 14u;
+  in.base_addr = kBase;
+  in.name = "stack9_caller";
+  in.name_len = 13u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.protos = &lookup;
+  in.callee_name = fixed_callee_name;
+
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  CHECK(res.validate.unknown_arg_count == 0u);
+  CHECK(!str_contains(res.text, res.text_len, "?"));
+  CHECK(str_contains(res.text, res.text_len, "99"));
+}
+
+
+// 8. End-to-end decompile_arm64_ir_v2: unprototyped 5-arg GP call emits all 5 args.
+static void test_decompile_unprototyped_5_gp_args_c_output() {
+  const uint32_t prog[] = {
+      enc_movz_x(0u, 11u),
+      enc_movz_x(1u, 22u),
+      enc_movz_x(2u, 33u),
+      enc_movz_x(3u, 44u),
+      enc_movz_x(4u, 55u),
+      enc_bl(16),
+      enc_ret(),
+  };
+
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 7u;
+  in.base_addr = kBase;
+  in.name = "unproto5_caller";
+  in.name_len = 15u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  CHECK(res.validate.unknown_arg_count == 0u);
+  CHECK(str_contains(res.text, res.text_len, "11"));
+  CHECK(str_contains(res.text, res.text_len, "22"));
+  CHECK(str_contains(res.text, res.text_len, "33"));
+  CHECK(str_contains(res.text, res.text_len, "44"));
+  CHECK(str_contains(res.text, res.text_len, "55"));
+}
+
+
+// 9. Prototyped 1-arg callee (e.g. strlen) must NOT retain unwritten entry OP_PARAM(x1/x2).
+static bool resolve_1arg_u64(void* user, uint64_t target, uint32_t, CallPrototype* out) {
+  const uint64_t expected = *static_cast<const uint64_t*>(user);
+  if (target != expected) return false;
+  static const TypeDesc kArg1[1] = {t_int("uint64_t", 64u)};
+  out->has_args = true;
+  out->arg_count = 1u;
+  out->args = kArg1;
+  out->has_return = true;
+  out->ret = t_int("uint64_t", 64u);
+  return true;
+}
+
+static void test_prototyped_1arg_no_spurious_params_and_stdint_header() {
+  // sub sp, sp, #16; add x0, x0, #1; bl +16; add x0, x0, #1; add sp, sp, #16; ret
+  const uint32_t prog[] = {
+      0x91000400u,  // add x0, x0, #1
+      enc_bl(16),   // bl target
+      0x91000400u,  // add x0, x0, #1
+      enc_ret(),
+  };
+  uint64_t target = kBase + 4u + 16u * 4u;
+  SsaCallProtoLookup lookup{};
+  lookup.resolve = resolve_1arg_u64;
+  lookup.user = &target;
+
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 4u;
+  in.base_addr = kBase;
+  in.name = "one_arg_caller";
+  in.name_len = 14u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.protos = &lookup;
+  in.callee_name = fixed_callee_name;
+  in.emit_stdint_header = true;
+
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  CHECK(str_contains(res.text, res.text_len, "#include <stdint.h>"));
+  CHECK(!str_contains(res.text, res.text_len, "a2"));
+  CHECK(!str_contains(res.text, res.text_len, "a3"));
+}
+
+// 10. Pointer-typed 8-byte stack load used as array base must emit typed pointer-to-pointer deref.
+static void test_spilled_array_base_load_typed_ptr() {
+  // sub sp, sp, #32; str x0, [sp, #8]; str w1, [sp, #4];
+  // ldrsw x0, [sp, #4]; lsl x0, x0, #2; ldr x1, [sp, #8]; add x0, x1, x0;
+  // ldr s0, [x0]; add sp, sp, #32; ret
+  const uint32_t prog[] = {
+      0xd10083ffu,  // sub sp, sp, #32
+      0xf90007e0u,  // str x0, [sp, #8]
+      0xb90007e1u,  // str w1, [sp, #4]
+      0xb98007e0u,  // ldrsw x0, [sp, #4]
+      0xd37ef400u,  // lsl x0, x0, #2
+      0xf94007e1u,  // ldr x1, [sp, #8]
+      0x8b000020u,  // add x0, x1, x0
+      0xbd400000u,  // ldr s0, [x0]
+      0x910083ffu,  // add sp, sp, #32
+      enc_ret(),
+  };
+
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 10u;
+  in.base_addr = kBase;
+  in.name = "load_float_idx";
+  in.name_len = 14u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  CHECK(!str_contains(res.text, res.text_len, "(*(uint64_t*)") && !str_contains(res.text, res.text_len, "(*(uint64_t *)"));
+  CHECK(str_contains(res.text, res.text_len, "float"));
+}
+
+
+// 9. End-to-end decompile_arm64_ir_v2: 0-arg prototyped callee emits target() with 0 args and void caller.
+static void test_decompile_zero_arg_proto_no_spurious_params() {
+  const uint32_t prog[] = {
+      enc_movz_x(0u, 11u),
+      enc_movz_x(1u, 22u),
+      enc_bl(16),
+      enc_ret(),
+  };
+
+  CallPrototype proto{};
+  proto.has_args = true;
+  proto.arg_count = 0u;
+  proto.fixed_param_count = -1;
+  proto.ret = t_int("int32_t", 32u);
+
+  SsaCallProtoLookup lookup{resolve_fixed, &proto};
+
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 4u;
+  in.base_addr = kBase;
+  in.name = "zero_arg_caller";
+  in.name_len = 15u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.protos = &lookup;
+  in.callee_name = fixed_callee_name;
+
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  CHECK(res.validate.unknown_arg_count == 0u);
+  CHECK(str_contains(res.text, res.text_len, "zero_arg_caller(void)"));
+  CHECK(str_contains(res.text, res.text_len, "target()"));
+  CHECK(!str_contains(res.text, res.text_len, "a1"));
+  CHECK(!str_contains(res.text, res.text_len, "11"));
+  CHECK(!str_contains(res.text, res.text_len, "22"));
+}
+
+// 10. Variadic prototype binds fixed arg (x0) + written variadic args (x1, x2).
+static void test_variadic_proto_binding_and_call_args() {
+  const uint32_t prog[] = {
+      enc_movz_x(0u, 1u),
+      enc_movz_x(1u, 2u),
+      enc_movz_x(2u, 3u),
+      enc_bl(16),
+      enc_ret(),
+  };
+
+  TypeDesc ptr_t{};
+  ptr_t.type_name = "const char *";
+  ptr_t.bits = 64u;
+  ptr_t.bytes = 8u;
+  ptr_t.is_pointer = TriBool::TRUE_VAL;
+
+  const TypeDesc args[1] = {ptr_t};
+  CallPrototype proto{};
+  proto.has_args = true;
+  proto.args = args;
+  proto.arg_count = 1u;
+  proto.variadic = true;
+  proto.fixed_param_count = 1;
+  proto.ret = t_int("int32_t", 32u);
+
+  hex::Arena ssa_arena, site_arena;
+  ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  auto v2_cb = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+    out->proto_known = true;
+    out->is_variadic = true;
+    out->reg_mask = 1ULL;
+    return true;
+  };
+  opts.call_arg_roots_v2 = v2_cb;
+  CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 5u, kBase, &opts, &fn) == HEX_OK);
+
+  SsaCallProtoLookup lookup{resolve_fixed, &proto};
+  SsaCallAbiTable table{};
+  CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, &lookup, site_arena, &table) == HEX_OK);
+  CHECK(table.count == 1u);
+  const SsaCallSite& s = table.sites[0];
+  CHECK(s.has_proto);
+  CHECK(s.arg_count == 1u);
+  CHECK(s.arg_value_ids[0] == def_at(fn, 0u));
+  CHECK(s.variadic_arg_count == 2u);
+  CHECK(s.variadic_arg_ids[0] == def_at(fn, 1u));
+  CHECK(s.variadic_arg_ids[1] == def_at(fn, 2u));
+
+  CHECK(attach_call_args_to_ssa(ssa_arena, fn, table) == HEX_OK);
+  const IrInst& call = fn.insts[s.call_inst_id];
+  CHECK(call.call_arg_cnt == 3u);
+  CHECK(fn.call_args[call.call_arg_off + 0u] == def_at(fn, 0u));
+  CHECK(fn.call_args[call.call_arg_off + 1u] == def_at(fn, 1u));
+  CHECK(fn.call_args[call.call_arg_off + 2u] == def_at(fn, 2u));
+}
+
+static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const char* name,
+                                  HexStatus expected = HEX_OK) {
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = count;
+  in.base_addr = kBase;
+  in.name = name;
+  in.name_len = static_cast<uint32_t>(std::strlen(name));
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == expected);
+  return res;
+}
+
+// 13. A register hole can be AAPCS64 128-bit alignment. Retain the
+// later values in SSA and do not accept a shortened C call.
+static void test_unprototyped_args_preserve_aligned_register_hole() {
+  const uint32_t prog[] = {
+      enc_bl(16),            // x1 is call-clobbered
+      enc_movz_x(0u, 0x55u),
+      enc_movz_x(2u, 0x77u),
+      enc_movz_x(3u, 0x88u),
+      enc_bl(32),
+      enc_ret(),
+  };
+  {
+    hex::Arena arena;
+    arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(arena, prog, 6u, kBase, &opts, &fn) == HEX_OK);
+    const uint32_t id = call_at(fn, 4u);
+    CHECK(id != kNoVal);
+    const IrInst& c = fn.insts[id];
+    CHECK(c.call_arg_cnt == 4u);
+    CHECK(fn.call_args[c.call_arg_off + 1u] == kNoVal);
+    const uint32_t lo = fn.call_args[c.call_arg_off + 2u];
+    const uint32_t hi = fn.call_args[c.call_arg_off + 3u];
+    CHECK(lo < fn.num_insts && !fn.insts[lo].dead && fn.insts[lo].imm == 0x77u);
+    CHECK(hi < fn.num_insts && !fn.insts[hi].dead && fn.insts[hi].imm == 0x88u);
+  }
+  const IrV2Result res = decompile_words(prog, 6u, "aligned_hole_caller", HEX_ERR_UNSUPPORTED);
+  CHECK(!res.validate.ok);
+  CHECK(res.validate.unknown_arg_count > 0u);
+}
+
+// 14. A q-register memory copy may also be an argument. Width alone
+// is not evidence that the value should disappear from the call.
+static void test_unprototyped_args_preserve_q_candidate() {
+  const uint32_t prog[] = {
+      0x3DC00000u,  // ldr q0, [x0]
+      0x3D800020u,  // str q0, [x1]
+      enc_bl(16),
+      enc_ret(),
+  };
+  {
+    hex::Arena arena;
+    arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(arena, prog, 4u, kBase, &opts, &fn) == HEX_OK);
+    const uint32_t id = call_at(fn, 2u);
+    CHECK(id != kNoVal);
+    const IrInst& c = fn.insts[id];
+    CHECK((c.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u);
+    bool kept = false;
+    for (uint32_t k = 0u; k < c.call_arg_cnt; ++k) {
+      const uint32_t v = fn.call_args[c.call_arg_off + k];
+      if (v < fn.num_insts && !fn.insts[v].dead && fn.insts[v].width == 128u) kept = true;
+    }
+    CHECK(kept);
+  }
+  const IrV2Result res = decompile_words(prog, 4u, "qcopy_caller", HEX_ERR_UNSUPPORTED);
+  CHECK(!res.validate.ok);
+  CHECK(res.validate.unknown_arg_count > 0u);
+}
+
+// 15. The stack area is an implicit input of an untyped call. An entry
+// callee-saved register stored at the call SP may be the ninth argument.
+static void test_unprototyped_call_may_read_saved_stack_argument() {
+  const uint32_t prog[] = {
+      enc_sub_sp(16u),
+      0xAA1303E0u,  // mov x0, x19
+      enc_movz_x(1u, 1u),
+      enc_movz_x(2u, 2u),
+      enc_movz_x(3u, 3u),
+      enc_movz_x(4u, 4u),
+      enc_movz_x(5u, 5u),
+      enc_movz_x(6u, 6u),
+      enc_movz_x(7u, 7u),
+      enc_str_x_sp(19u, 0u),
+      enc_bl(16),
+      enc_add_sp(16u),
+      enc_ret(),
+  };
+  {
+    hex::Arena arena, site_arena;
+    arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(arena, prog, 13u, kBase, &opts, &fn) == HEX_OK);
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, nullptr, site_arena, &table) == HEX_OK);
+    CHECK(table.count == 1u);
+    CHECK(!table.sites[0].has_proto && table.sites[0].unprototyped_stack_args_unknown);
+  }
+  const IrV2Result res = decompile_words(prog, 13u, "saved_stack_arg_caller", HEX_ERR_UNSUPPORTED);
+  CHECK(!res.validate.ok);
+  CHECK(res.validate.unknown_arg_count > 0u);
+}
+
+static void test_tail_call_after_stack_restore() {
+  const uint32_t prog[] = {
+      enc_sub_sp(16u),
+      enc_str_x_sp(19u, 0u),
+      enc_add_sp(16u),
+      enc_movz_x(0u, 7u),
+      enc_b(32),
+  };
+  const IrV2Result res = decompile_words(prog, 5u, "restored_tail_call");
+  CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+}
+
+static void test_overwritten_saved_stack_store() {
+  const uint32_t caller[] = {
+      enc_sub_sp(16u),
+      enc_str_x_sp(19u, 0u),
+      enc_str_x_sp(31u, 0u),
+      enc_bl(32),
+      enc_add_sp(16u),
+      enc_ret(),
+  };
+  const IrV2Result call = decompile_words(caller, 6u, "overwritten_stack_arg");
+  CHECK(call.validate.ok && call.validate.unknown_arg_count == 0u);
+
+  const uint32_t with_outgoing_stack_arg[] = {
+      enc_sub_sp(16u),
+      enc_movz_x(0u, 1u), enc_movz_x(1u, 2u),
+      enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+      enc_movz_x(4u, 5u), enc_movz_x(5u, 6u),
+      enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
+      enc_str_x_sp(19u, 0u),
+      enc_str_x_sp(31u, 0u),
+      enc_bl(32),
+      enc_add_sp(16u),
+      enc_ret(),
+  };
+  const IrV2Result outgoing_arg = decompile_words(
+      with_outgoing_stack_arg, 14u, "replacement_stack_arg", HEX_ERR_UNSUPPORTED);
+  CHECK(outgoing_arg.validate.unknown_arg_count > 0u);
+
+  const uint32_t reader[] = {
+      enc_sub_sp(16u),
+      enc_str_x_sp(19u, 0u),
+      enc_movz_x(8u, 7u),
+      enc_str_x_sp(8u, 0u),
+      0xF94003E0u,  // ldr x0, [sp]
+      enc_add_sp(16u),
+      enc_ret(),
+  };
+  const IrV2Result read = decompile_words(reader, 7u, "overwritten_spill");
+  CHECK(read.validate.ok);
+  CHECK(!str_contains(read.text, read.text_len, "in_x19"));
+}
+
+// 16. The inline x0..x2 operands of an unprototyped call are a guessed list
+// too. x1 is the entry x1 on one path and call-clobbered on the other: it is
+// not set up for the tail call, so it must not keep that PHI alive.
+static void test_unprototyped_inline_args_end_at_partly_clobbered_phi() {
+  const uint32_t prog[] = {
+      0xB4000042u,  // 0: cbz x2, 2
+      enc_bl(16),   // 1: x1 is call-clobbered on this path
+      enc_b(32),    // 2: unprototyped tail call
+  };
+  const IrV2Result res = decompile_words(prog, 3u, "phi_clobber_caller");
+  CHECK(res.validate.ok);
+  CHECK(res.validate.unhandled_op_count == 0u);
+  CHECK(res.validate.unknown_arg_count == 0u);
+}
+
+int main() {
+  test_unprototyped_inline_args_end_at_partly_clobbered_phi();
+  test_unprototyped_args_preserve_aligned_register_hole();
+  test_unprototyped_args_preserve_q_candidate();
+  test_unprototyped_call_may_read_saved_stack_argument();
+  test_tail_call_after_stack_restore();
+  test_overwritten_saved_stack_store();
+  test_unprototyped_6_gp_args();
+  test_mixed_gp_fp_8_args();
+  test_multi_reg_int128_and_hfa4();
+  test_stack_args_9th_10th_and_tailcall();
+  test_resident_ir_5_plus_args();
+  test_decompile_int128_c_output();
+  test_decompile_stack_arg_9th_c_output();
+  test_decompile_unprototyped_5_gp_args_c_output();
+  test_decompile_zero_arg_proto_no_spurious_params();
+  test_variadic_proto_binding_and_call_args();
+  test_prototyped_1arg_no_spurious_params_and_stdint_header();
+  test_spilled_array_base_load_typed_ptr();
+  std::printf("test_ir_call_args_native: %u checks passed\n", g_checks);
+  return 0;
+}

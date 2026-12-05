@@ -39,6 +39,8 @@ struct IrV2Inputs {
   uint32_t name_len = 0u;
   hex::abi::Arm64AbiVariant abi_variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
   bool swift_abi = false;
+  bool emit_stdint_header = false;
+  bool emit_unk_extern_decls = false;  // see CPrinterOptions::emit_unk_extern_decls
   const SsaCallProtoLookup* protos = nullptr;
   const char* (*callee_name)(void* user, uint64_t target, uint32_t* out_len) = nullptr;
   void* callee_name_user = nullptr;

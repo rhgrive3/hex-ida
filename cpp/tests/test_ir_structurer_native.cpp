@@ -243,6 +243,105 @@ static void test_switch_case_default() {
   assert(contains(pr.text, "break;\n"));
 }
 
+static void test_switch_merge_inside_while_inf(bool merge_exits_loop) {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  CExpr* i = b.make_var("i", CType::u(32u), 0x5100ULL, 0u);
+  CExpr* c0 = b.make_const_int(0ULL, CType::u(32u));
+  CExpr* c1 = b.make_const_int(1ULL, CType::u(32u));
+  CExpr* c4 = b.make_const_int(4ULL, CType::u(32u));
+  CStmt* init[] = {b.make_assign(i, c0, CASSIGN_EQ, 0x5100ULL, 0u)};
+  CStmt* step[] = {b.make_assign(i, c1, CASSIGN_ADD, 0x5110ULL, 1u)};
+  CExpr* done = b.make_compare(CCMP_GE, i, c4, 0x5114ULL, 1u);
+  StructurerSwitchTarget exit_targets[] = {{1, 2}, {2, 3}};
+  StructurerSwitchTarget local_targets[] = {{1, 3}, {2, 4}};
+  // Case 1 continues the enclosing loop; case 2/default exit it.
+  StructurerBlock shared_exit[] = {
+      {0u, 0x5100ULL, 0x5104ULL, init, 1u, TERM_BR, nullptr, nullptr, 1, -1},
+      {1u, 0x5110ULL, 0x5114ULL, step, 1u, TERM_SWITCH, i, nullptr, -1, -1, exit_targets, 2u, 3},
+      {2u, 0x5120ULL, 0x5124ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 1, -1},
+      {3u, 0x5130ULL, 0x5134ULL, nullptr, 0u, TERM_RET, nullptr, i, -1, -1},
+  };
+  // The switch converges at B5, which repeats; only the header can exit.
+  StructurerBlock local_merge[] = {
+      {0u, 0x5100ULL, 0x5104ULL, init, 1u, TERM_BR, nullptr, nullptr, 1, -1},
+      {1u, 0x5110ULL, 0x5114ULL, step, 1u, TERM_COND_FLAG, done, nullptr, 6, 2},
+      {2u, 0x5120ULL, 0x5124ULL, nullptr, 0u, TERM_SWITCH, i, nullptr, -1, -1, local_targets, 2u, 5},
+      {3u, 0x5130ULL, 0x5134ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 5, -1},
+      {4u, 0x5140ULL, 0x5144ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 5, -1},
+      {5u, 0x5150ULL, 0x5154ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 1, -1},
+      {6u, 0x5160ULL, 0x5164ULL, nullptr, 0u, TERM_RET, nullptr, i, -1, -1},
+  };
+  const StructurerResult sr = structure_cfg(b, {merge_exits_loop ? shared_exit : local_merge,
+                                                 merge_exits_loop ? 4u : 7u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto);
+  assert(sr.num_while == 1u && sr.num_switch == 1u && sr.num_break == (merge_exits_loop ? 2u : 3u));
+  assert(sr.root_block && sr.root_block->stmt_count == 3u);
+  assert(sr.root_block->stmts[2]->kind == CSTMT_RETURN);
+  const CStmt* loop = sr.root_block->stmts[1];
+  const uint32_t sw_index = merge_exits_loop ? 1u : 2u;
+  assert(loop->kind == CSTMT_WHILE && loop->body->stmt_count == sw_index + 2u);
+  const CStmt* sw = loop->body->stmts[sw_index];
+  assert(sw->kind == CSTMT_SWITCH && sw->case_count == 2u);
+  assert(sw->cases[0].body->stmt_count == 1u);
+  assert(sw->cases[0].body->stmts[0]->kind == (merge_exits_loop ? CSTMT_CONTINUE : CSTMT_BREAK));
+  assert(sw->cases[1].body->stmt_count == 1u && sw->cases[1].body->stmts[0]->kind == CSTMT_BREAK);
+  // Only the shared exit gets an unconditional break at loop-body level.
+  assert(loop->body->stmts[sw_index + 1u]->kind == (merge_exits_loop ? CSTMT_BREAK : CSTMT_CONTINUE));
+}
+
+static void test_switch_header_merge_preserves_following_computations(bool bridge_continue) {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  const CType ty = CType::u(32u);
+  CExpr* i = b.make_var("i", ty, 0x5200ULL, 0u);
+  CExpr* sum = b.make_var("sum", ty, 0x5200ULL, 0u);
+  CExpr* limit = b.make_var("limit", ty, 0x5200ULL, 0u);
+  auto assign = [&](CExpr* var, uint32_t value, CAssignOp op, uint32_t id) {
+    return b.make_assign(var, b.make_const_int(value, ty), op, 0x5200ULL + 16u * id, id);
+  };
+  CStmt* init[] = {assign(i, 0u, CASSIGN_EQ, 0u), assign(sum, 0u, CASSIGN_EQ, 0u)};
+  CStmt* step[] = {assign(i, 1u, CASSIGN_ADD, 1u)};
+  CStmt* special[] = {assign(sum, 7u, CASSIGN_ADD, 3u)};
+  CStmt* fallback[] = {assign(sum, 3u, CASSIGN_ADD, 4u)};
+  CStmt* after[] = {assign(sum, 10u, CASSIGN_ADD, 5u)};
+  CExpr* done = b.make_compare(CCMP_GE, i, limit, 0x5214ULL, 1u);
+  // Case 1 skips the post-switch sum update (directly or via a bridge).
+  // Other cases reach the update before they re-enter the same header.
+  StructurerSwitchTarget targets[] = {{1, bridge_continue ? 7 : 1}, {2, 3}};
+  StructurerBlock blocks[] = {
+      {0u, 0x5200ULL, 0x5204ULL, init, 2u, TERM_BR, nullptr, nullptr, 1, -1},
+      {1u, 0x5210ULL, 0x5214ULL, step, 1u, TERM_COND_FLAG, done, nullptr, 6, 2},
+      {2u, 0x5220ULL, 0x5224ULL, nullptr, 0u, TERM_SWITCH, i, nullptr, -1, -1, targets, 2u, 4},
+      {3u, 0x5230ULL, 0x5234ULL, special, 1u, TERM_BR, nullptr, nullptr, 5, -1},
+      {4u, 0x5240ULL, 0x5244ULL, fallback, 1u, TERM_BR, nullptr, nullptr, 5, -1},
+      {5u, 0x5250ULL, 0x5254ULL, after, 1u, TERM_BR, nullptr, nullptr, 1, -1},
+      {6u, 0x5260ULL, 0x5264ULL, nullptr, 0u, TERM_RET, nullptr, sum, -1, -1},
+      {7u, 0x5270ULL, 0x5274ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 1, -1},
+  };
+  const StructurerResult sr = structure_cfg(b, {blocks, 8u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto && sr.num_goto == 0u);
+  assert(sr.num_while == 1u && sr.num_switch == 1u && sr.num_continue == 1u);
+  assert(sr.root_block && sr.root_block->stmt_count == 4u);
+  assert(sr.root_block->stmts[3]->kind == CSTMT_RETURN);
+  const CStmt* loop = sr.root_block->stmts[2];
+  assert(loop->kind == CSTMT_WHILE && loop->body->stmt_count == 4u);
+  const CStmt* sw = loop->body->stmts[2];
+  assert(sw->kind == CSTMT_SWITCH && sw->case_count == 3u);
+  assert(sw->cases[0].body->stmt_count == 1u);
+  assert(sw->cases[0].body->stmts[0]->kind == CSTMT_BREAK);
+  assert(sw->cases[1].body->stmt_count == 3u && sw->cases[2].body->stmt_count == 3u);
+  assert(sw->cases[1].body->stmts[1]->source_block == 5u);
+  assert(sw->cases[2].body->stmts[1]->source_block == 5u);
+  assert(loop->body->stmts[3]->kind == CSTMT_CONTINUE);
+}
+
 static void test_irreducible_cfg_degrades_to_goto() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -385,15 +484,150 @@ static void test_two_run_byte_determinism() {
   assert(std::memcmp(pr1.linemap, pr2.linemap, pr1.linemap_count * sizeof(HexLineMapEntry)) == 0);
 }
 
+
+static void test_while_inf_two_term_br_exits() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  // Mirrors he-003-O0 / he-024-O0: LOOP_WHILE_INF (header has stmt_count > 0)
+  // with two distinct TERM_BR exit blocks merging at lp.exit_block (B5).
+  CExpr* vi = b.make_var("i", CType::i(32u), 0x9000ULL, 0u);
+  CExpr* vn = b.make_var("n", CType::i(32u), 0x9000ULL, 0u);
+  CExpr* vt = b.make_var("t", CType::i(32u), 0x9010ULL, 1u);
+  CExpr* vres = b.make_var("res", CType::i(32u), 0x9020ULL, 2u);
+  CExpr* c0 = b.make_const_int(0ULL, CType::i(32u), true, false, 0x9000ULL, 0u);
+  CExpr* c1 = b.make_const_int(1ULL, CType::i(32u), true, false, 0x9000ULL, 0u);
+  CExpr* c5 = b.make_const_int(5ULL, CType::i(32u), true, false, 0x9030ULL, 3u);
+
+  CStmt* b0_stmts[] = {b.make_assign(vi, c0, CASSIGN_EQ, 0x9000ULL, 0u)};
+  CStmt* b1_stmts[] = {b.make_assign(vt, vi, CASSIGN_EQ, 0x9010ULL, 1u)};
+  CExpr* cond_ge = b.make_compare(CCMP_GE, vt, vn, 0x9014ULL, 1u);
+  CStmt* b2_stmts[] = {b.make_assign(vres, c0, CASSIGN_EQ, 0x9020ULL, 2u)};
+  CExpr* cond_eq5 = b.make_compare(CCMP_EQ, vt, c5, 0x9034ULL, 3u);
+  CStmt* b4_stmts[] = {b.make_assign(vres, c1, CASSIGN_EQ, 0x9040ULL, 4u)};
+  CStmt* b6_stmts[] = {b.make_assign(vi, b.make_binary(CBIN_ADD, vi, c1, CType::i(32u), 0x9060ULL, 6u),
+                                     CASSIGN_EQ, 0x9060ULL, 6u)};
+
+  StructurerBlock blocks[7]{};
+  blocks[0] = {0u, 0x9000ULL, 0x9004ULL, b0_stmts, 1u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+  blocks[1] = {1u, 0x9010ULL, 0x9014ULL, b1_stmts, 1u, TERM_COND_FLAG, cond_ge, nullptr, 2, 3, nullptr, 0u, -1};
+  blocks[2] = {2u, 0x9020ULL, 0x9024ULL, b2_stmts, 1u, TERM_BR, nullptr, nullptr, 5, -1, nullptr, 0u, -1};
+  blocks[3] = {3u, 0x9030ULL, 0x9034ULL, nullptr, 0u, TERM_COND_FLAG, cond_eq5, nullptr, 4, 6, nullptr, 0u, -1};
+  blocks[4] = {4u, 0x9040ULL, 0x9044ULL, b4_stmts, 1u, TERM_BR, nullptr, nullptr, 5, -1, nullptr, 0u, -1};
+  blocks[5] = {5u, 0x9050ULL, 0x9054ULL, nullptr, 0u, TERM_RET, nullptr, vres, -1, -1, nullptr, 0u, -1};
+  blocks[6] = {6u, 0x9060ULL, 0x9064ULL, b6_stmts, 1u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+
+  StructurerResult sr = structure_cfg(b, {blocks, 7u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto);
+  assert(sr.num_break >= 2u);
+
+  CFuncAst fn{};
+  fn.name = "two_exit_while_inf";
+  fn.ret_type = CType::i(32u);
+  CDecl params[1] = {b.make_decl("n", CType::i(32u), nullptr, {}, 0x9000ULL, 0u, true)};
+  CDecl locals[3] = {
+      b.make_decl("i", CType::i(32u), nullptr, {}, 0x9000ULL, 0u),
+      b.make_decl("t", CType::i(32u), nullptr, {}, 0x9010ULL, 1u),
+      b.make_decl("res", CType::i(32u), nullptr, {}, 0x9020ULL, 2u),
+  };
+  fn.params = params;
+  fn.param_count = 1u;
+  fn.locals = locals;
+  fn.local_count = 3u;
+  fn.body = sr.root_block;
+  fn.entry_addr = 0x9000ULL;
+
+  CPrintResult pr = print_c_function(arena, fn);
+  assert(pr.ok);
+  if (!contains(pr.text, "res = 0;") || !contains(pr.text, "res = 1;") || !contains(pr.text, "break;")) { std::printf("%s\n", pr.text); assert(false); }
+  assert(contains(pr.text, "res = 0;\n      break;\n"));
+  assert(contains(pr.text, "res = 1;\n      break;\n") || contains(pr.text, "res = 1;\n        break;\n"));
+}
+
+static void test_nested_while_inf_inner_term_br_exit() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  // Mirrors he-010-O0: nested LOOP_WHILE_INF where inner else arm sets found = 0
+  // and branches via TERM_BR to inner lp.exit_block (B5).
+  CExpr* vi = b.make_var("i", CType::i(32u), 0xa000ULL, 0u);
+  CExpr* vj = b.make_var("j", CType::i(32u), 0xa000ULL, 0u);
+  CExpr* vn = b.make_var("n", CType::i(32u), 0xa000ULL, 0u);
+  CExpr* vfound = b.make_var("found", CType::i(32u), 0xa010ULL, 1u);
+  CExpr* vt = b.make_var("t", CType::i(32u), 0xa020ULL, 2u);
+  CExpr* c0 = b.make_const_int(0ULL, CType::i(32u), true, false, 0xa000ULL, 0u);
+  CExpr* c1 = b.make_const_int(1ULL, CType::i(32u), true, false, 0xa000ULL, 0u);
+
+  CStmt* b0_stmts[] = {b.make_assign(vi, c0, CASSIGN_EQ, 0xa000ULL, 0u)};
+  CStmt* b1_stmts[] = {b.make_assign(vfound, c1, CASSIGN_EQ, 0xa010ULL, 1u),
+                       b.make_assign(vj, c0, CASSIGN_EQ, 0xa014ULL, 1u)};
+  CExpr* outer_done = b.make_compare(CCMP_GE, vi, vn, 0xa018ULL, 1u);
+  CStmt* b2_stmts[] = {b.make_assign(vt, vj, CASSIGN_EQ, 0xa020ULL, 2u)};
+  CExpr* inner_done = b.make_compare(CCMP_GE, vt, vn, 0xa024ULL, 2u);
+  CExpr* inner_eq = b.make_compare(CCMP_EQ, vt, vi, 0xa034ULL, 3u);
+  CStmt* b3_stmts[] = {b.make_assign(vj, b.make_binary(CBIN_ADD, vj, c1, CType::i(32u), 0xa038ULL, 3u),
+                                     CASSIGN_EQ, 0xa038ULL, 3u)};
+  CStmt* b4_stmts[] = {b.make_assign(vfound, c0, CASSIGN_EQ, 0xa040ULL, 4u)};
+  CExpr* found_nz = b.make_compare(CCMP_NE, vfound, c0, 0xa054ULL, 5u);
+  CStmt* b6_stmts[] = {b.make_assign(vi, b.make_binary(CBIN_ADD, vi, c1, CType::i(32u), 0xa060ULL, 6u),
+                                     CASSIGN_EQ, 0xa060ULL, 6u)};
+
+  StructurerBlock nblocks[9]{};
+  nblocks[0] = {0u, 0xa000ULL, 0xa004ULL, b0_stmts, 1u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+  nblocks[1] = {1u, 0xa010ULL, 0xa018ULL, b1_stmts, 2u, TERM_COND_FLAG, outer_done, nullptr, 7, 2, nullptr, 0u, -1};
+  nblocks[2] = {2u, 0xa020ULL, 0xa024ULL, b2_stmts, 1u, TERM_COND_FLAG, inner_done, nullptr, 5, 3, nullptr, 0u, -1};
+  nblocks[3] = {3u, 0xa030ULL, 0xa034ULL, nullptr, 0u, TERM_COND_FLAG, inner_eq, nullptr, 8, 4, nullptr, 0u, -1};
+  nblocks[4] = {4u, 0xa040ULL, 0xa044ULL, b4_stmts, 1u, TERM_BR, nullptr, nullptr, 5, -1, nullptr, 0u, -1};
+  nblocks[5] = {5u, 0xa050ULL, 0xa054ULL, nullptr, 0u, TERM_COND_FLAG, found_nz, nullptr, 7, 6, nullptr, 0u, -1};
+  nblocks[6] = {6u, 0xa060ULL, 0xa064ULL, b6_stmts, 1u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+  nblocks[7] = {7u, 0xa070ULL, 0xa074ULL, nullptr, 0u, TERM_RET, nullptr, vi, -1, -1, nullptr, 0u, -1};
+  nblocks[8] = {8u, 0xa080ULL, 0xa084ULL, b3_stmts, 1u, TERM_BR, nullptr, nullptr, 2, -1, nullptr, 0u, -1};
+
+  StructurerResult sr = structure_cfg(b, {nblocks, 9u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto);
+  assert(sr.num_break >= 3u);
+
+  CFuncAst fn{};
+  fn.name = "nested_while_inf";
+  fn.ret_type = CType::i(32u);
+  CDecl params[1] = {b.make_decl("n", CType::i(32u), nullptr, {}, 0xa000ULL, 0u, true)};
+  CDecl locals[4] = {
+      b.make_decl("i", CType::i(32u), nullptr, {}, 0xa000ULL, 0u),
+      b.make_decl("j", CType::i(32u), nullptr, {}, 0xa000ULL, 0u),
+      b.make_decl("found", CType::i(32u), nullptr, {}, 0xa010ULL, 1u),
+      b.make_decl("t", CType::i(32u), nullptr, {}, 0xa020ULL, 2u),
+  };
+  fn.params = params;
+  fn.param_count = 1u;
+  fn.locals = locals;
+  fn.local_count = 4u;
+  fn.body = sr.root_block;
+  fn.entry_addr = 0xa000ULL;
+
+  CPrintResult pr = print_c_function(arena, fn);
+  assert(pr.ok);
+  assert(contains(pr.text, "found = 0;\n        break;\n") || contains(pr.text, "found = 0;\n          break;\n"));
+}
+
 int main() {
   test_if_else_and_single_branch();
   test_while_with_break_and_continue();
   test_do_while_loop();
   test_for_loop_recovery();
   test_switch_case_default();
+  test_switch_merge_inside_while_inf(true);
+  test_switch_merge_inside_while_inf(false);
+  test_switch_header_merge_preserves_following_computations(false);
+  test_switch_header_merge_preserves_following_computations(true);
   test_irreducible_cfg_degrades_to_goto();
   test_budget_and_depth_degrade_to_goto();
   test_two_run_byte_determinism();
+  test_while_inf_two_term_br_exits();
+  test_nested_while_inf_inner_term_br_exit();
   std::printf("test_ir_structurer_native: ALL PASS\n");
   return 0;
 }

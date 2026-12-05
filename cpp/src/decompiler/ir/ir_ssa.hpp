@@ -56,9 +56,21 @@ struct SsaBuildOptions {
   // Called once per OP_CALL / OP_ICALL with a snapshot; target = 0 for OP_ICALL.
   // null (default) = old behavior (snapshots are not roots).
   static constexpr uint32_t kCallArgRootVecShift = 32u;
+  struct SsaCallArgRootInfo {
+    bool proto_known = false;
+    bool is_variadic = false;
+    uint64_t reg_mask = 0ULL;
+  };
   using SsaCallArgRootFn = uint64_t (*)(void* user, uint32_t call_inst_id, uint64_t target);
+  using SsaCallArgRootInfoFn = bool (*)(void* user, uint32_t call_inst_id, uint64_t target,
+                                        SsaCallArgRootInfo* out);
   SsaCallArgRootFn call_arg_roots = nullptr;
+  SsaCallArgRootInfoFn call_arg_roots_v2 = nullptr;
   void* call_arg_roots_user = nullptr;
+  // When true, unprototyped calls (no call_arg_roots bits) keep live/written
+  // GP (x0..x7) and FP (v0..v7) arguments alive across DCE and attach them
+  // to SsaFunction::call_args[].
+  bool preserve_unprototyped_call_args = false;
 };
 
 // Register state reaching a call, captured immediately before each OP_CALL / OP_ICALL
@@ -71,7 +83,7 @@ struct SsaBuildOptions {
 static constexpr uint32_t kCallSnapGpRegs = 31u;   // x0..x30
 static constexpr uint32_t kCallSnapVecRegs = 8u;   // v0..v7
 struct SsaCallRegSnapshot {
-  uint32_t call_inst;                 // OP_CALL / OP_ICALL instruction id
+  uint32_t call_inst;                 // OP_CALL / OP_ICALL / OP_TAILCALL instruction id
   uint32_t gp[kCallSnapGpRegs];       // value in x0..x30 before the call (kNoVal if none)
   uint32_t vec[kCallSnapVecRegs];     // value in v0..v7 before the call
   uint32_t sp;                        // value in sp before the call
@@ -111,6 +123,11 @@ struct SsaFunction {
   uint32_t num_phi_args = 0u;
   uint32_t phi_arg_cap = 0u;
 
+  // Variable-length CALL / ICALL / TAILCALL argument SSA value pool.
+  uint32_t* call_args = nullptr;     // [call_arg_cap]
+  uint32_t num_call_args = 0u;
+  uint32_t call_arg_cap = 0u;
+
   BlockTerm* terms = nullptr;        // [num_blocks]
 
   // Per-block instruction index arrays (PHIs first, then program order)
@@ -138,7 +155,9 @@ struct SsaFunction {
 
   // W3a: copied from SsaBuildOptions by build_arm64_ssa() for optimize_arm64_ssa().
   SsaBuildOptions::SsaCallArgRootFn call_arg_roots = nullptr;
+  SsaBuildOptions::SsaCallArgRootInfoFn call_arg_roots_v2 = nullptr;
   void* call_arg_roots_user = nullptr;
+  bool preserve_unprototyped_call_args = false;
 
   bool dominates(int32_t d, int32_t n) const {
     if (d < 0 || n < 0) return false;
@@ -168,6 +187,15 @@ HexStatus build_arm64_ssa(
 HexStatus optimize_arm64_ssa(
     hex::Arena& arena,
     SsaFunction& fn);
+
+// Appends variable-length call argument SSA value IDs to `fn.call_args`
+// (growing from `arena` if needed) and updates `fn.insts[call_inst_id]`.
+HexStatus set_ssa_call_args(
+    hex::Arena& arena,
+    SsaFunction& fn,
+    uint32_t call_inst_id,
+    const uint32_t* arg_ids,
+    uint32_t arg_count);
 
 // Convenience entrypoint: build_arm64_ssa followed by optimize_arm64_ssa (if opts->run_optimize).
 HexStatus build_and_optimize_arm64_ssa(

@@ -189,6 +189,27 @@ static void test_calls_branches_and_tailcalls() {
   }
 }
 
+static void test_scalar_multiply_high_requires_canonical_ra() {
+  constexpr uint32_t kSmulh = 0x9b427c20u;  // smulh x0, x1, x2
+  constexpr uint32_t kUmulh = 0x9bc27c20u;  // umulh x0, x1, x2
+  constexpr uint32_t kRaMask = 31u << 10u;
+  const DecInsn smulh = must_decode(kSmulh);
+  const DecInsn umulh = must_decode(kUmulh);
+  assert(smulh.kind == DEC_SMULH && smulh.ra == 31u &&
+         smulh.width == 64u && smulh.rd == 0u && smulh.rn == 1u && smulh.rm == 2u);
+  assert(umulh.kind == DEC_UMULH && umulh.ra == 31u &&
+         umulh.width == 64u && umulh.rd == 0u && umulh.rn == 1u && umulh.rm == 2u);
+  for (uint32_t ra = 0u; ra < 31u; ++ra) {
+    must_reject((kSmulh & ~kRaMask) | (ra << 10u));
+    must_reject((kUmulh & ~kRaMask) | (ra << 10u));
+  }
+  // Long multiply-add does use an accumulator field and still accepts x3.
+  const DecInsn smaddl = must_decode(0x9b220c20u);
+  const DecInsn umaddl = must_decode(0x9ba20c20u);
+  assert(smaddl.kind == DEC_SMADDL && smaddl.ra == 3u);
+  assert(umaddl.kind == DEC_UMADDL && umaddl.ra == 3u);
+}
+
 static void test_adr_adrp_and_ldr_literal() {
   // ADR X0, +0x25 (immhi=9, immlo=1 -> 37)
   {
@@ -594,9 +615,105 @@ static void test_fail_closed_invalid() {
   g_test_count += 2u;
 }
 
+
+static void test_scalar_advsimd_fabd_and_cvt() {
+  // Scalar AdvSIMD FABD: S (32-bit) and D (64-bit)
+  {
+    const DecInsn d = must_decode(0x7EA1D441u);  // fabd s1, s2, s1 (he-000-O2)
+    assert(d.kind == DEC_FP_BINOP && d.subop == FP_FABD && d.width == 32u);
+    assert(d.vec_subview == VEC_SUB_S && d.rd == 1u && d.rn == 2u && d.rm == 1u);
+    assert((d.flags & DEC_FLAG_FP_SIMD) != 0u);
+  }
+  {
+    const DecInsn d = must_decode(0x7EA2D421u);  // fabd s1, s1, s2 (he-004-O2)
+    assert(d.kind == DEC_FP_BINOP && d.subop == FP_FABD && d.width == 32u);
+    assert(d.rd == 1u && d.rn == 1u && d.rm == 2u);
+  }
+  {
+    const DecInsn d = must_decode(0x7EA0D420u);  // fabd s0, s1, s0 (he-020-O2)
+    assert(d.kind == DEC_FP_BINOP && d.subop == FP_FABD && d.width == 32u);
+    assert(d.rd == 0u && d.rn == 1u && d.rm == 0u);
+  }
+  {
+    const DecInsn d = must_decode(0x7EE0D420u);  // fabd d0, d1, d0
+    assert(d.kind == DEC_FP_BINOP && d.subop == FP_FABD && d.width == 64u);
+    assert(d.vec_subview == VEC_SUB_D && d.rd == 0u && d.rn == 1u && d.rm == 0u);
+  }
+  must_reject(0x5EA1D441u);  // U=0 in scalar three-same FABD slot is unallocated
+
+  // Scalar AdvSIMD SCVTF / UCVTF (vector-register to vector-register)
+  {
+    const DecInsn d = must_decode(0x5E21D800u);  // scvtf s0, s0 (he-002-O0, he-004-O0)
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_SCVTF_VEC && d.width == 32u && d.aux == 32u);
+    assert(d.vec_subview == VEC_SUB_S && d.rd == 0u && d.rn == 0u);
+    assert((d.flags & (DEC_FLAG_FP_SIMD | DEC_FLAG_SIGNED)) == (DEC_FLAG_FP_SIMD | DEC_FLAG_SIGNED));
+  }
+  {
+    const DecInsn d = must_decode(0x5E21D821u);  // scvtf s1, s1 (he-002-O2)
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_SCVTF_VEC && d.width == 32u && d.rd == 1u && d.rn == 1u);
+  }
+  {
+    const DecInsn d = must_decode(0x5E61D820u);  // scvtf d0, d1
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_SCVTF_VEC && d.width == 64u && d.aux == 64u);
+    assert(d.vec_subview == VEC_SUB_D && d.rd == 0u && d.rn == 1u);
+  }
+  {
+    const DecInsn d = must_decode(0x7E21D800u);  // ucvtf s0, s0
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_UCVTF_VEC && d.width == 32u && d.aux == 32u);
+    assert((d.flags & DEC_FLAG_SIGNED) == 0u);
+  }
+  {
+    const DecInsn d = must_decode(0x7E61D843u);  // ucvtf d3, d2
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_UCVTF_VEC && d.width == 64u && d.rd == 3u && d.rn == 2u);
+  }
+
+  // Scalar AdvSIMD FCVTZS / FCVTZU (vector-register to vector-register)
+  {
+    const DecInsn d = must_decode(0x5EA1B800u);  // fcvtzs s0, s0 (he-002-O0)
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_FCVTZS_VEC && d.width == 32u && d.aux == 32u);
+    assert(d.vec_subview == VEC_SUB_S && d.rd == 0u && d.rn == 0u);
+    assert((d.flags & (DEC_FLAG_FP_SIMD | DEC_FLAG_SIGNED)) == (DEC_FLAG_FP_SIMD | DEC_FLAG_SIGNED));
+  }
+  {
+    const DecInsn d = must_decode(0x5EA1B801u);  // fcvtzs s1, s0 (he-002-O2)
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_FCVTZS_VEC && d.width == 32u && d.rd == 1u && d.rn == 0u);
+  }
+  {
+    const DecInsn d = must_decode(0x5EE1B820u);  // fcvtzs d0, d1
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_FCVTZS_VEC && d.width == 64u && d.aux == 64u);
+    assert(d.vec_subview == VEC_SUB_D && d.rd == 0u && d.rn == 1u);
+  }
+  {
+    const DecInsn d = must_decode(0x7EA1B800u);  // fcvtzu s0, s0
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_FCVTZU_VEC && d.width == 32u && d.aux == 32u);
+    assert((d.flags & DEC_FLAG_SIGNED) == 0u);
+  }
+  {
+    const DecInsn d = must_decode(0x7EE1B843u);  // fcvtzu d3, d2
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_FCVTZU_VEC && d.width == 64u && d.rd == 3u && d.rn == 2u);
+  }
+  must_reject(0x5E21C800u);  // FRECPE (bit 12=0), must not match SCVTF_VEC
+  must_reject(0x5EA1A800u);  // bit 12=0, must not match FCVTZS_VEC
+
+  // AdvSIMD MOVI #0 (FP zero idioms: 2S, 4S, 1D, 2D, 16B)
+  {
+    const DecInsn d2s = must_decode(0x0F000401u);  // movi v1.2s, #0x0
+    assert(d2s.kind == DEC_SIMD_MOVI && d2s.vec_arrangement == ARR_2S && d2s.imm_u == 0ULL && d2s.rd == 1u);
+    const DecInsn d4s = must_decode(0x4F000400u);  // movi v0.4s, #0x0
+    assert(d4s.kind == DEC_SIMD_MOVI && d4s.vec_arrangement == ARR_4S && d4s.imm_u == 0ULL && d4s.rd == 0u);
+    const DecInsn d1d = must_decode(0x2F00E400u);  // movi d0, #0x0
+    assert(d1d.kind == DEC_SIMD_MOVI && d1d.vec_arrangement == ARR_1D && d1d.imm_u == 0ULL && d1d.rd == 0u);
+    const DecInsn d2d = must_decode(0x6F00E402u);  // movi v2.2d, #0x0
+    assert(d2d.kind == DEC_SIMD_MOVI && d2d.vec_arrangement == ARR_2D && d2d.imm_u == 0ULL && d2d.rd == 2u);
+    const DecInsn d16b = must_decode(0x4F00E403u); // movi v3.16b, #0x0
+    assert(d16b.kind == DEC_SIMD_MOVI && d16b.vec_arrangement == ARR_16B && d16b.imm_u == 0ULL && d16b.rd == 3u);
+  }
+}
+
 int main() {
   test_ir_core_definitions();
   test_calls_branches_and_tailcalls();
+  test_scalar_multiply_high_requires_canonical_ra();
   test_adr_adrp_and_ldr_literal();
   test_memory_load_store_nonstack_and_fp_simd();
   test_atomics();
@@ -605,6 +722,7 @@ int main() {
   test_bit_manipulation();
   test_system_pac_trap_nop();
   test_fail_closed_invalid();
+  test_scalar_advsimd_fabd_and_cvt();
   std::printf("test_arm64_ir_decode_native: PASS (%u checks)\n", g_test_count);
   return 0;
 }

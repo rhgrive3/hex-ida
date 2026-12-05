@@ -246,8 +246,8 @@ enum IrOp : uint8_t {
   OP_FP_ABS,
   OP_FP_SQRT,
   OP_FP_CVT,
-  OP_FP_SCVTF,
-  OP_FP_UCVTF,
+  OP_FP_SCVTF,  // imm: GP width; subop: fractional bits (0 for integer input)
+  OP_FP_UCVTF,  // imm: GP width; subop: fractional bits (0 for integer input)
   OP_FP_FCVTZS,
   OP_FP_FCVTZU,
   OP_FP_MOV,
@@ -273,6 +273,12 @@ enum IrOp : uint8_t {
 
   // Clear the local exclusive monitor (CLREX, imm = CRm hint).
   OP_EXCLUSIVE_CLEAR,
+
+  // Packed NZCV conditional compare: src0 = incoming flags, src1 = compare flags,
+  // src2 = 4-bit NZCV fallback, subop = condition.
+  OP_FLAG_CCMP,
+  // High half of 64x64 product: subop 1 unsigned, 2 signed.
+  OP_MULH,
 };
 
 // IrInst::subop for OP_CALL_CLOBBER.
@@ -306,6 +312,11 @@ enum IrMemFlags : uint8_t {
   IR_MEM_RELEASE = 1u << 3u,
   IR_MEM_VOLATILE = 1u << 4u,
   IR_MEM_LITERAL = 1u << 5u,
+  IR_MEM_FRAME_RECORD = 1u << 6u,  // ARM64 entry FP/LR pair
+};
+
+enum IrCallArgFlags : uint16_t {
+  IR_CALL_ARG_UNPROTOTYPED_WIDE = 1u << 0u,
 };
 
 struct IrInst {
@@ -324,9 +335,12 @@ struct IrInst {
   // byte offset; src1 identifies the transaction that produced both lanes.
   uint64_t imm;
   uint64_t pc;
-  uint32_t phi_off;         // offset into phi_args[] (or call/switch extra args)
+  uint32_t phi_off;         // offset into phi_args[] (or switch extra args)
   uint16_t phi_cnt;
   uint16_t use_count;
+  uint32_t call_arg_off;    // offset into SsaFunction::call_args[]
+  uint16_t call_arg_cnt;    // variable-length call argument count
+  uint16_t call_arg_flags;   // IrCallArgFlags; zero for proven/prototyped arguments
   uint8_t inlined;
   uint8_t is_signed_hint;
   uint8_t reg_class;        // RegClass

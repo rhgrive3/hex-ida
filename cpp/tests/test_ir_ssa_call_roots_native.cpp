@@ -31,6 +31,18 @@ static inline uint32_t enc_add_imm(uint32_t rd, uint32_t rn, uint32_t imm12) {
 static inline uint32_t enc_bl(int32_t delta_words) {
   return 0x94000000u | (static_cast<uint32_t>(delta_words) & 0x03FFFFFFu);
 }
+static inline uint32_t enc_b(int32_t delta_words) {
+  return 0x14000000u | (static_cast<uint32_t>(delta_words) & 0x03FFFFFFu);
+}
+static inline uint32_t enc_br(uint32_t rn) {
+  return 0xD61F0000u | ((rn & 31u) << 5u);
+}
+static inline uint32_t enc_cmp_w_imm(uint32_t rn, uint32_t imm12) {
+  return 0x7100001Fu | ((imm12 & 0xFFFu) << 10u) | ((rn & 31u) << 5u);
+}
+static inline uint32_t enc_b_ne(int32_t delta_words) {
+  return 0x54000001u | ((static_cast<uint32_t>(delta_words) & 0x7FFFFu) << 5u);
+}
 static inline uint32_t enc_blr(uint32_t rn) {
   return 0xD63F0000u | ((rn & 31u) << 5u);
 }
@@ -181,6 +193,34 @@ static void test_transitive_source_kept_alive() {
   CHECK(x4_param_cb != kNoVal && fn_cb.insts[x4_param_cb].op == OP_PARAM);
   CHECK(fn_cb.insts[x4_param_cb].dead == 0u);
   CHECK(fn_cb.insts[x4_param_cb].use_count == 1u);
+}
+
+// Opt-in guesses retain the dependency of x3, but never treat x9 as an argument.
+static void test_unprototyped_x3_keeps_x4_source_but_not_x9() {
+  const uint32_t prog[] = {
+      enc_add_imm(3u, 4u, 1u), enc_movz(9u, 7u), enc_bl(16), enc_ret(),
+  };
+  hex::Arena arena;
+  arena.init_fixed(g_buf1, sizeof(g_buf1));
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  CHECK(build_and_optimize_arm64_ssa(arena, prog, 4u, kBase, &opts, &fn) == HEX_OK);
+
+  const uint32_t x3 = def_at(fn, 0u);
+  const uint32_t x9 = def_at(fn, 1u);
+  const uint32_t call = call_at(fn, 2u);
+  CHECK(x3 != kNoVal && x9 != kNoVal && call != kNoVal);
+  const uint32_t x4 = fn.insts[x3].src0;
+  CHECK(x4 < fn.num_insts && fn.insts[x4].op == OP_PARAM);
+  CHECK(fn.insts[x4].reg_class == REG_CLASS_GP && fn.insts[x4].imm == 4u);
+  CHECK(fn.insts[x3].dead == 0u && fn.insts[x4].dead == 0u);
+  CHECK(fn.insts[x9].dead == 1u);
+  const IrInst& ins = fn.insts[call];
+  CHECK(ins.call_arg_cnt == 4u && fn.call_args != nullptr);
+  CHECK(ins.call_arg_off <= fn.num_call_args &&
+        ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off);
+  CHECK(fn.call_args[ins.call_arg_off + 3u] == x3);
 }
 
 // 4. blr x9 (OP_ICALL) invokes callback with target == 0.
@@ -338,14 +378,152 @@ static void test_swift_x20_x22_no_collision_with_v4_v6() {
   }
 }
 
+
+static bool cb_v2_fixed(void* user, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) {
+  *out = *static_cast<const SsaBuildOptions::SsaCallArgRootInfo*>(user);
+  return true;
+}
+
+// 8. 0-arg prototyped call (proto_known=true, reg_mask=0) kills unused x0/x1 and entry params.
+static void test_zero_arg_proto_known_kills_unused_regs() {
+  const uint32_t prog[] = {
+      enc_movz(0u, 11u),  // 0: mov x0, #11
+      enc_movz(1u, 22u),  // 1: mov x1, #22
+      enc_bl(16),         // 2: bl rand (0-arg proto)
+      enc_movz(0u, 0u),   // 3: mov x0, #0 (discard rand return)
+      enc_ret(),          // 4: ret
+  };
+  hex::Arena a;
+  a.init_fixed(g_buf1, sizeof(g_buf1));
+  SsaFunction fn{};
+  SsaBuildOptions::SsaCallArgRootInfo info{true, false, 0ULL};
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  opts.call_arg_roots_v2 = cb_v2_fixed;
+  opts.call_arg_roots_user = &info;
+  CHECK(build_and_optimize_arm64_ssa(a, prog, 5u, kBase, &opts, &fn) == HEX_OK);
+
+  const uint32_t c2 = call_at(fn, 2u);
+  CHECK(c2 != kNoVal);
+  CHECK(fn.insts[def_at(fn, 0u)].dead == 1u);
+  CHECK(fn.insts[def_at(fn, 1u)].dead == 1u);
+  CHECK(fn.insts[c2].call_arg_cnt == 0u);
+  CHECK(fn.insts[c2].src0 == kNoVal && fn.insts[c2].src1 == kNoVal);
+}
+
+// 9. Direct & indirect OP_TAILCALL with 0-arg proto_known kills x0, keeps indirect target.
+static void test_tailcall_direct_and_indirect_proto_known() {
+  // Direct tailcall
+  {
+    const uint32_t prog[] = {
+        enc_movz(0u, 11u),  // 0: mov x0, #11
+        enc_b(16),          // 1: b target (0-arg proto)
+    };
+    hex::Arena a;
+    a.init_fixed(g_buf1, sizeof(g_buf1));
+    SsaFunction fn{};
+    SsaBuildOptions::SsaCallArgRootInfo info{true, false, 0ULL};
+    SsaBuildOptions opts{};
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = cb_v2_fixed;
+    opts.call_arg_roots_user = &info;
+    CHECK(build_and_optimize_arm64_ssa(a, prog, 2u, kBase, &opts, &fn) == HEX_OK);
+    CHECK(fn.insts[def_at(fn, 0u)].dead == 1u);
+  }
+  // Indirect tailcall
+  {
+    const uint32_t prog[] = {
+        enc_movz(0u, 11u),  // 0: mov x0, #11
+        enc_movz(9u, 99u),  // 1: mov x9, #99 (target)
+        enc_br(9u),         // 2: br x9 (0-arg proto)
+    };
+    hex::Arena a;
+    a.init_fixed(g_buf2, sizeof(g_buf2));
+    SsaFunction fn{};
+    SsaBuildOptions::SsaCallArgRootInfo info{true, false, 0ULL};
+    SsaBuildOptions opts{};
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = cb_v2_fixed;
+    opts.call_arg_roots_user = &info;
+    CHECK(build_and_optimize_arm64_ssa(a, prog, 3u, kBase, &opts, &fn) == HEX_OK);
+    CHECK(fn.insts[def_at(fn, 0u)].dead == 1u);
+    CHECK(fn.insts[def_at(fn, 1u)].dead == 0u);
+  }
+}
+
+// 10. Variadic proto keeps fixed + written variadic args, kills unwritten OP_PARAM(x2).
+static void test_variadic_proto_keeps_written_variadic_args_only() {
+  const uint32_t prog[] = {
+      enc_movz(0u, 1u),    // 0: x0 (fixed)
+      enc_movz(1u, 2u),    // 1: x1 (written variadic)
+      enc_fmov_d_one(0u),  // 2: d0 (written variadic)
+      enc_bl(16),          // 3: bl printf(fmt, ...)
+      enc_ret(),           // 4: ret
+  };
+  hex::Arena a;
+  a.init_fixed(g_buf1, sizeof(g_buf1));
+  SsaFunction fn{};
+  SsaBuildOptions::SsaCallArgRootInfo info{true, true, 1ULL};  // x0 fixed, variadic
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  opts.call_arg_roots_v2 = cb_v2_fixed;
+  opts.call_arg_roots_user = &info;
+  CHECK(build_and_optimize_arm64_ssa(a, prog, 5u, kBase, &opts, &fn) == HEX_OK);
+  CHECK(fn.insts[def_at(fn, 0u)].dead == 0u);
+  CHECK(fn.insts[def_at(fn, 1u)].dead == 0u);
+  CHECK(fn.insts[def_at(fn, 2u)].dead == 0u);
+  // Entry OP_PARAM for x2 must NOT be kept alive by legacy src2.
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    if (fn.insts[i].op == OP_PARAM && fn.insts[i].reg_class == REG_CLASS_GP && fn.insts[i].imm == 2ULL) {
+      CHECK(fn.insts[i].dead == 1u);
+    }
+  }
+}
+
+// 11. Loop OP_PHI(OP_PARAM, OP_CALL_CLOBBER) is NOT rooted as a written unprototyped arg.
+static void test_loop_clobber_phi_not_rooted_as_unproto_arg() {
+  const uint32_t prog[] = {
+      enc_movz(9u, 0u),     // 0: preheader
+      enc_bl(16),           // 1: loop: bl unknown
+      enc_cmp_w_imm(0u, 0), // 2: cmp w0, #0
+      enc_b_ne(-2),         // 3: b.ne loop
+      enc_ret(),            // 4: ret
+  };
+  hex::Arena a;
+  a.init_fixed(g_buf1, sizeof(g_buf1));
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  CHECK(build_and_optimize_arm64_ssa(a, prog, 5u, kBase, &opts, &fn) == HEX_OK);
+  uint32_t saw_x3_phi = 0u;
+  uint32_t saw_clobber = 0u;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    if (fn.insts[i].op == OP_PHI && fn.insts[i].slot == kSlotX0 + 3u) {
+      ++saw_x3_phi;
+      CHECK(fn.insts[i].dead == 1u);
+    }
+    if (fn.insts[i].op == OP_CALL_CLOBBER && fn.insts[i].reg_class == REG_CLASS_GP && fn.insts[i].imm == 3ULL) {
+      ++saw_clobber;
+      CHECK(fn.insts[i].dead == 1u);
+    }
+  }
+  CHECK(saw_x3_phi > 0u);
+  CHECK(saw_clobber > 0u);
+}
+
 int main() {
   test_gp_arg_x3_kept_alive();
   test_vec_arg_v0_kept_alive();
   test_transitive_source_kept_alive();
+  test_unprototyped_x3_keeps_x4_source_but_not_x9();
   test_icall_target_is_zero();
   test_null_callback_matches_zero_mask();
   test_determinism();
   test_swift_x20_x22_no_collision_with_v4_v6();
+  test_zero_arg_proto_known_kills_unused_regs();
+  test_tailcall_direct_and_indirect_proto_known();
+  test_variadic_proto_keeps_written_variadic_args_only();
+  test_loop_clobber_phi_not_rooted_as_unproto_arg();
   std::printf("test_ir_ssa_call_roots_native: %u checks passed\n", g_checks);
   return 0;
 }

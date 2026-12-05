@@ -106,7 +106,7 @@ test('N10-3: 32-bit ARM64 MOV (mov w0, w1) preserves zero-extension semantics th
   const mem = new Uint8Array(ex.memory.buffer);
   writeU32s(mem, codePtr, [0x2A0103E0, 0xD65F03C0]);
 
-  const st = ex.hex_engine_decompile_arm64(codePtr, 8, 0x1000n, 0, 0, 0);
+  const st = ex.hex_engine_decompile_arm64(codePtr, 2, 0x1000n, 0, 0, 0);
   assert.equal(st, HEX_OK, 'hex_engine_decompile_arm64 must succeed');
   const textPtr = ex.hex_engine_decompile_get_text_ptr() >>> 0;
   const textLen = ex.hex_engine_decompile_get_text_len() >>> 0;

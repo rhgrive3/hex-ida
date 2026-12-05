@@ -18,6 +18,14 @@
 
 namespace hex::decompiler::ir {
 
+inline bool user_declares_void_return(const hex::decompiler::UserDecompileContext* ctx) {
+  if (!ctx || !ctx->has_ret_type()) return false;
+  const char* type = ctx->ret_type;
+  uint32_t len = ctx->ret_type_len;
+  while (len != 0u && (type[len - 1u] == ' ' || type[len - 1u] == '\t')) --len;
+  return hex::StringView(type, len) == hex::StringView("void", 4u);
+}
+
 // End-to-end input bundle for the Phase 5 freestanding C backend pipeline:
 //   ir_expr_simplify -> ir_naming -> ir_objc_swift -> c_ast -> ir_structurer -> c_printer
 // All temporary tables, AST nodes, formatted C text, and linemap entries are allocated
@@ -30,6 +38,9 @@ struct IrCBackendInput {
   const PhiArg* phi_args = nullptr;
   uint32_t phi_arg_count = 0u;
 
+  const uint32_t* call_args = nullptr;
+  uint32_t call_arg_count = 0u;
+
   BlockTerm* block_terms = nullptr;
   uint32_t block_count = 0u;
   uint32_t entry_block = 0u;
@@ -37,6 +48,12 @@ struct IrCBackendInput {
   // Optional per-block entry PCs (size >= block_count). When null, inferred from
   // the first live instruction in each block or from block_terms[b].pc.
   const uint64_t* block_addrs = nullptr;
+
+  // Optional address range of the function's own code [code_begin, code_end).
+  // An indirect branch to an address built from this range is an unrecovered
+  // jump table. When code_end is 0, the block address range is used.
+  uint64_t code_begin = 0ULL;
+  uint64_t code_end = 0ULL;
 
   // Optional per-block switch metadata for TERM_SWITCH blocks.
   const StructurerSwitchTarget* const* switch_targets = nullptr;
@@ -50,6 +67,8 @@ struct IrCBackendInput {
 
   const IrTypeMap* types = nullptr;              // W2b: value id -> IrType (value ids = inst ids)
   const SsaCallAbiTable* call_abi = nullptr;     // W2a: per-call argument / return bindings
+  const SsaCallRegSnapshot* call_snaps = nullptr;  // ObjC physical-register bindings
+  uint32_t call_snap_count = 0u;
 };
 
 struct IrCBackendConfig {

@@ -64,7 +64,7 @@ function makeIr(args, values, insts, blocks = null, loops = []) {
 // ============================================================================
 // Fix 1: Pointer-to-(uintptr_t) casts in binText and unaryText + gcc check
 // ============================================================================
-test('Fix 1: binText and unaryText cast pointer operands to (uintptr_t) on integer-only ops and compile with gcc', () => {
+test('Fix 1: binText and unaryText preserve pointer operand semantics in executable C', () => {
   const ptr = arg(1, 'x0', 64);
   const ptr2 = arg(2, 'x1', 64);
   const idx = arg(3, 'x2', 64);
@@ -127,19 +127,27 @@ test('Fix 1: binText and unaryText cast pointer operands to (uintptr_t) on integ
   assert.match(subZeroExpr, /0\s*-\s*\(\(uintptr_t\)\(a1\)\)/, subZeroExpr);
   assert.match(addPtrPtrExpr, /\(uintptr_t\)\(a1\).*\(uintptr_t\)\(a2\)/, addPtrPtrExpr);
 
-  // Valid pointer arithmetic must stay clean without (uintptr_t)
   assert.doesNotMatch(validAddExpr, /uintptr_t/, validAddExpr);
-  assert.doesNotMatch(validSubIntExpr, /uintptr_t/, validSubIntExpr);
-  assert.doesNotMatch(validSubPtrExpr, /uintptr_t/, validSubPtrExpr);
+  const wordCtx = makeCtx(ir, { types: {
+    ...types,
+    values: new Map([
+      [ptr.id, { kind: 'pointer', cType: 'uint32_t *' }],
+      [ptr2.id, { kind: 'pointer', cType: 'uint32_t *' }],
+    ]),
+  } });
+  const wordSubIntExpr = renderValue(validPtrSubIntDst, wordCtx);
+  const wordSubPtrExpr = renderValue(validPtrSubPtrDst, wordCtx);
 
-  // Verify gcc -fsyntax-only accepts all generated expressions with real pointer params
+  // Compile and run the emitted expressions. SUB uses bytes, not elements.
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pass9-ptr-'));
   const cPath = path.join(tmpDir, 'test.c');
+  const executable = path.join(tmpDir, 'test');
   try {
     const cCode = [
       '#include <stdint.h>',
       '#include <stddef.h>',
-      'void f(char *a1, char *a2, size_t a3) {',
+      '#include <assert.h>',
+      'static void f(char *a1, char *a2, ptrdiff_t a3) {',
       `  uintptr_t v1 = ${notExpr};`,
       `  uintptr_t v2 = ${negExpr};`,
       `  uintptr_t v3 = ${andExpr};`,
@@ -147,13 +155,33 @@ test('Fix 1: binText and unaryText cast pointer operands to (uintptr_t) on integ
       `  uintptr_t v5 = ${addPtrPtrExpr};`,
       `  char *v6 = ${validAddExpr};`,
       `  char *v7 = ${validSubIntExpr};`,
-      `  ptrdiff_t v8 = ${validSubPtrExpr};`,
-      '  (void)v1; (void)v2; (void)v3; (void)v4; (void)v5; (void)v6; (void)v7; (void)v8;',
+      `  uintptr_t v8 = ${validSubPtrExpr};`,
+      '  (void)v1; (void)v2; (void)v3; (void)v4; (void)v5;',
+      '  assert(v6 == a1 + a3);',
+      '  assert(v7 == a1 - a3);',
+      '  assert(v8 == (uintptr_t)(a1 - a2));',
+      '}',
+      'static void g(uint32_t *a1, uint32_t *a2, ptrdiff_t a3) {',
+      `  uint32_t *shifted = ${wordSubIntExpr};`,
+      `  uintptr_t distance = ${wordSubPtrExpr};`,
+      '  assert((uintptr_t)shifted == (uintptr_t)a1 - (uintptr_t)a3);',
+      '  assert(distance == (uintptr_t)a1 - (uintptr_t)a2);',
+      '}',
+      'int main(void) {',
+      '  char bytes[64] = {0};',
+      '  uint32_t words[32] = {0};',
+      '  f(bytes + 32, bytes + 24, 4);',
+      '  f(bytes + 32, bytes + 40, -4);',
+      '  g(words + 16, words + 14, 4);',
+      '  g(words + 16, words + 18, -4);',
+      '  g(words + 16, words + 16, 0);',
+      '  return 0;',
       '}',
       '',
     ].join('\n');
     fs.writeFileSync(cPath, cCode, 'utf8');
-    execFileSync('gcc', ['-fsyntax-only', '-Wall', '-Wextra', '-Werror', cPath], { stdio: 'pipe' });
+    execFileSync('gcc', ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', cPath, '-o', executable], { stdio: 'pipe' });
+    execFileSync(executable, [], { stdio: 'pipe' });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

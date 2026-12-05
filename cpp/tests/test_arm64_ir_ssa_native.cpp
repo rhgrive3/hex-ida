@@ -655,6 +655,141 @@ static void test_large_function_over_512_words() {
   ++g_checks;
 }
 
+
+static void test_scalar_advsimd_fabd_and_cvt_ssa() {
+  // 1. fabd s0, s1, s0; ret -> OP_FP_SUB + OP_FP_ABS, ret_is_fp=true, width=32
+  {
+    const uint32_t prog[2] = {0x7EA0D420u, enc_ret()};
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 2u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 32u);
+    bool saw_sub = false, saw_abs = false;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (fn.insts[i].dead) continue;
+      if (fn.insts[i].op == OP_FP_SUB && fn.insts[i].width == 32u) saw_sub = true;
+      if (fn.insts[i].op == OP_FP_ABS && fn.insts[i].width == 32u) saw_abs = true;
+    }
+    assert(saw_sub && saw_abs);
+    ++g_checks;
+  }
+
+  // 2. fabd d0, d1, d0; ret -> OP_FP_SUB + OP_FP_ABS, ret_is_fp=true, width=64
+  {
+    const uint32_t prog[2] = {0x7EE0D420u, enc_ret()};
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 2u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 64u);
+    bool saw_sub = false, saw_abs = false;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (fn.insts[i].dead) continue;
+      if (fn.insts[i].op == OP_FP_SUB && fn.insts[i].width == 64u) saw_sub = true;
+      if (fn.insts[i].op == OP_FP_ABS && fn.insts[i].width == 64u) saw_abs = true;
+    }
+    assert(saw_sub && saw_abs);
+    ++g_checks;
+  }
+
+  // 3. he-002-O2 pattern: fcvtzs s1, s0; scvtf s1, s1; fsub s0, s0, s1; ret
+  {
+    const uint32_t prog[4] = {0x5EA1B801u, 0x5E21D821u, 0x1E213800u, enc_ret()};
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 4u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 32u);
+    bool saw_fcvtzs = false, saw_scvtf = false, saw_fsub = false;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (fn.insts[i].dead) continue;
+      if (fn.insts[i].op == OP_FP_FCVTZS) saw_fcvtzs = true;
+      if (fn.insts[i].op == OP_FP_SCVTF) saw_scvtf = true;
+      if (fn.insts[i].op == OP_FP_SUB) saw_fsub = true;
+    }
+    assert(saw_fcvtzs && saw_scvtf && saw_fsub);
+    ++g_checks;
+  }
+
+  // 4. MOVI #0 preserves vector width; scalar reads project FP zero when needed.
+  //    Bare movi v0.2s, #0; ret does not falsely set ret_is_fp.
+  {
+    const uint32_t prog[2] = {0x0F000400u, enc_ret()};  // movi v0.2s, #0; ret
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 2u);
+    assert(!fn.has_ret_val && !fn.ret_is_fp);
+    ++g_checks;
+  }
+  {
+    const uint32_t prog[3] = {0x0F000400u, 0x1E212800u, enc_ret()};  // movi v0.2s, #0; fadd s0, s0, s1; ret
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 3u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 32u);
+    bool saw_fp_zero = false;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (fn.insts[i].dead) continue;
+      if (fn.insts[i].op == OP_FP_MOV && fn.insts[i].subop == FP_MOV_IMM &&
+          fn.insts[i].imm == 0ULL && fn.insts[i].width == 32u) {
+        saw_fp_zero = true;
+      }
+    }
+    assert(saw_fp_zero);
+    ++g_checks;
+  }
+  {
+    const uint32_t prog[2] = {0x2F00E400u, enc_ret()};  // movi d0, #0; ret
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 2u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 64u);
+    bool saw_fp_zero = false;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (fn.insts[i].dead) continue;
+      if (fn.insts[i].op == OP_FP_MOV && fn.insts[i].subop == FP_MOV_IMM &&
+          fn.insts[i].imm == 0ULL && fn.insts[i].width == 64u) {
+        saw_fp_zero = true;
+      }
+    }
+    assert(saw_fp_zero);
+    ++g_checks;
+  }
+
+  // MOVI v0.2d, #0 must retain all 128 bits when stored as Q, not lower to a D scalar.
+  {
+    const uint32_t prog[3] = {0x6F00E400u, enc_str_uoff_q(0u, 0u, 0u), enc_ret()};
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 3u);
+    bool saw_q_store = false;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      const IrInst& st = fn.insts[i];
+      if (st.dead || st.op != OP_MEM_STORE) continue;
+      assert(st.mem_bytes == 16u && st.src1 < fn.num_insts);
+      const IrInst& v = fn.insts[st.src1];
+      assert(!v.dead && v.op == OP_NEON_INTRINSIC && v.subop == IR_NEON_MOVI);
+      assert(v.width == 128u && v.vec_subview == VEC_SUB_Q &&
+             v.vec_arrangement == ARR_2D && v.imm == 0ULL);
+      saw_q_store = true;
+    }
+    assert(saw_q_store);
+    ++g_checks;
+  }
+  // A scalar D consumer of the same vector can still read a scalar FP zero.
+  {
+    const uint32_t prog[3] = {0x6F00E400u, 0x1E612800u, enc_ret()}; // movi v0.2d, #0; fadd d0, d0, d1
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 3u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 64u);
+    bool saw_fp_zero = false;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      const IrInst& v = fn.insts[i];
+      if (!v.dead && v.op == OP_FP_MOV && v.subop == FP_MOV_IMM &&
+          v.width == 64u && v.imm == 0ULL) saw_fp_zero = true;
+    }
+    assert(saw_fp_zero);
+    ++g_checks;
+  }
+
+  // 5. Scratch w0 consumed by cmp does NOT block scalar FP return in s0 (he-004-O0 pattern)
+  {
+    const uint32_t prog[5] = {
+      0x528000A0u,  // mov w0, #5
+      0x6B00003Fu,  // cmp w1, w0 (consumes w0)
+      0x5E21D800u,  // scvtf s0, s0
+      0x1E211800u,  // fdiv s0, s0, s1
+      enc_ret(),
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 5u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 32u);
+    ++g_checks;
+  }
+}
+
 int main() {
   test_straightline_alu_and_opt();
   test_branch_and_loop();
@@ -663,6 +798,82 @@ int main() {
   test_fp_deterministic_bit_level_opt();
   test_simd_pac_atomic_sys_trap_switch();
   test_large_function_over_512_words();
+  test_scalar_advsimd_fabd_and_cvt_ssa();
+  // P1-2 regression 1: exact counterexample add x0, x1, #1; cbz x0, L; fmov d0, d1; ret; L: fmov d0, d2; ret
+  {
+    const uint32_t prog[] = {
+        0x91000420u,  // add x0, x1, #1
+        0xB4000060u,  // cbz x0, +3 (L)
+        0x1E604020u,  // fmov d0, d1
+        enc_ret(),    // ret
+        0x1E604040u,  // L: fmov d0, d2
+        enc_ret(),    // ret
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 6u);
+    assert(!fn.ret_is_fp);
+    ++g_checks;
+  }
+
+  // P1-2 regression 2: multi-exit PHI/COPY carrying x0 with later fmov d0 must not set ret_is_fp
+  {
+    const uint32_t prog[] = {
+        0x91000420u,  // add x0, x1, #1
+        0xB4000080u,  // cbz x0, +4 (L1)
+        0xD28000A0u,  // mov x0, #5
+        0x14000002u,  // b +2 (L2)
+        0xD28000E0u,  // L1: mov x0, #7
+        0x1E604020u,  // L2: fmov d0, d1
+        enc_ret(),    // ret
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 7u);
+    assert(!fn.ret_is_fp);
+    ++g_checks;
+  }
+
+  // P1-2 regression 3: he-004-O0 loop-compare reload pattern (ldr w0, [sp, #4]; cmp w1, w0; b.lt loop;
+  //   ldr s0, [sp, #4]; scvtf s0, s0; fdiv s0, s1, s0; ret) -> ret_is_fp = true, ret_width = 32u
+  {
+    const uint32_t prog[] = {
+        0xB94007E0u,  // loop: ldr w0, [sp, #4]
+        0x6B00003Fu,  // cmp w1, w0
+        0x54FFFFCBu,  // b.lt -2 (loop)
+        0xBD4007E0u,  // ldr s0, [sp, #4]
+        0x5E21D800u,  // scvtf s0, s0
+        0x1E201820u,  // fdiv s0, s1, s0
+        enc_ret(),    // ret
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 7u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 32u);
+    ++g_checks;
+  }
+
+  // A comparison-only loaded w0 must not hide explicit scalar FP moves at both exits.
+  {
+    const uint32_t prog[] = {
+        0xB9400000u,  // ldr w0, [x0]
+        0x7100001Fu,  // cmp w0, #0
+        0x54000060u,  // b.eq +3
+        0x1E604020u,  // fmov d0, d1
+        enc_ret(),
+        0x1E604040u,  // fmov d0, d2
+        enc_ret(),
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 7u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 64u);
+    ++g_checks;
+  }
+
+  // P1-2 regression 4: movi v0.2d, #0 (ARR_2D) is not shrunk to 64-bit scalar
+  {
+    const uint32_t prog[] = {
+        0x6F00E400u,  // movi v0.2d, #0
+        enc_ret(),    // ret
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 2u);
+    assert(!fn.has_ret_val && !fn.ret_is_fp);
+    ++g_checks;
+  }
+
   std::printf("[PASS] test_arm64_ir_ssa_native (%u check groups, >512 words & irreducible CFG verified)\n", g_checks);
   return 0;
 }

@@ -2536,6 +2536,7 @@ export function createAppAnalysisQueryAdapter(app) {
           name:result.value.name ?? name,
           signature:producer.signature ?? null,
           pseudocode,
+          lossReasons:producer.lossReasons ?? producer.status?.lossReasons ?? [],
           // These remain internal to the producer; the packager consumes them
           // and publishes only declarations/provenance, never the analysis graph.
           ir:producer.ir ?? result.value.ir ?? null,

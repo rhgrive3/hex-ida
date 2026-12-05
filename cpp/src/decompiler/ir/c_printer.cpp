@@ -6,6 +6,90 @@ namespace {
 
 static constexpr uint32_t kMaxPrintDepth = 128u;
 
+// Fallback global names (`unk_<hex>`) referenced by a function, sorted by
+// address. Bounded: past the cap the highest addresses stay undeclared.
+struct UnkExternSet {
+  static constexpr uint32_t kCap = 256u;
+  static constexpr uint32_t kMaxDepth = 1024u;
+  hex::StringView names[kCap];
+  uint64_t addrs[kCap];
+  uint32_t count = 0u;
+};
+
+static bool parse_unk_ident(hex::StringView s, uint64_t* out_addr) {
+  if (s.size() <= 4u || s.size() > 4u + 16u) return false;
+  if (s[0] != 'u' || s[1] != 'n' || s[2] != 'k' || s[3] != '_') return false;
+  uint64_t v = 0ULL;
+  for (size_t i = 4u; i < s.size(); ++i) {
+    const char c = s[i];
+    uint64_t d;
+    if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+    else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(c - 'A' + 10);
+    else return false;
+    v = (v << 4u) | d;
+  }
+  *out_addr = v;
+  return true;
+}
+
+static bool func_declares_name(const CFuncAst& func, hex::StringView name) {
+  for (uint32_t i = 0u; func.params && i < func.param_count; ++i) {
+    if (func.params[i].name == name) return true;
+  }
+  for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
+    if (func.locals[i].name == name) return true;
+  }
+  return false;
+}
+
+static void unk_extern_add(UnkExternSet& set, const CFuncAst& func, hex::StringView name) {
+  uint64_t addr = 0ULL;
+  if (!parse_unk_ident(name, &addr)) return;
+  uint32_t pos = 0u;
+  while (pos < set.count && (set.addrs[pos] < addr ||
+                             (set.addrs[pos] == addr && set.names[pos] < name))) {
+    ++pos;
+  }
+  if (pos < set.count && set.addrs[pos] == addr && set.names[pos] == name) return;
+  if (pos >= UnkExternSet::kCap) return;
+  if (func_declares_name(func, name)) return;
+  const uint32_t last = set.count < UnkExternSet::kCap ? set.count : UnkExternSet::kCap - 1u;
+  for (uint32_t i = last; i > pos; --i) {
+    set.names[i] = set.names[i - 1u];
+    set.addrs[i] = set.addrs[i - 1u];
+  }
+  set.names[pos] = name;
+  set.addrs[pos] = addr;
+  if (set.count < UnkExternSet::kCap) ++set.count;
+}
+
+static void collect_unk_expr(UnkExternSet& set, const CFuncAst& func, const CExpr* e, uint32_t depth) {
+  if (!e || depth >= UnkExternSet::kMaxDepth) return;
+  if (e->kind == CEXPR_VAR) unk_extern_add(set, func, e->text);
+  collect_unk_expr(set, func, e->lhs, depth + 1u);
+  collect_unk_expr(set, func, e->rhs, depth + 1u);
+  collect_unk_expr(set, func, e->third, depth + 1u);
+  for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) {
+    collect_unk_expr(set, func, e->args[i], depth + 1u);
+  }
+}
+
+static void collect_unk_stmt(UnkExternSet& set, const CFuncAst& func, const CStmt* s, uint32_t depth) {
+  if (!s || depth >= UnkExternSet::kMaxDepth) return;
+  collect_unk_expr(set, func, s->cond, 0u);
+  collect_unk_expr(set, func, s->expr, 0u);
+  collect_unk_expr(set, func, s->rhs, 0u);
+  for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) {
+    collect_unk_stmt(set, func, s->stmts[i], depth + 1u);
+  }
+  collect_unk_stmt(set, func, s->body, depth + 1u);
+  collect_unk_stmt(set, func, s->else_body, depth + 1u);
+  for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) {
+    collect_unk_stmt(set, func, s->cases[i].body, depth + 1u);
+  }
+}
+
 // C operator precedence (higher = binds tighter).
 static inline uint8_t expr_precedence(const CExpr* e) {
   if (!e) return 15u;
@@ -172,6 +256,35 @@ class CPrinter {
 
   void print_function(const CFuncAst& func) {
     if (opts_.emit_function_header) {
+      if (opts_.emit_stdint_header) {
+        emit_c("#include <stdint.h>\n");
+      }
+      if (func.arm64_q_helpers) {
+        emit_c(
+            "#ifndef HEX_A64_Q_COPY\n"
+            "#define HEX_A64_Q_COPY\n"
+            "static inline unsigned __int128 __hex_a64_load_q(const void* p) {\n"
+            "    unsigned __int128 v; __builtin_memcpy(&v, p, 16); return v;\n"
+            "}\n"
+            "static inline void __hex_a64_store_q(void* p, unsigned __int128 v) {\n"
+            "    __builtin_memcpy(p, &v, 16);\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_vec64_typedef) {
+        emit_c(
+            "#ifndef HEX_A64_VEC64_TYPEDEF\n"
+            "#define HEX_A64_VEC64_TYPEDEF\n"
+            "typedef unsigned char hex_vec64_t __attribute__((vector_size(8)));\n"
+            "#endif\n");
+      }
+      if (func.arm64_vec128_typedef) {
+        emit_c(
+            "#ifndef HEX_A64_VEC128_TYPEDEF\n"
+            "#define HEX_A64_VEC128_TYPEDEF\n"
+            "typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));\n"
+            "#endif\n");
+      }
       if (func.arm64_fp_to_int_helper) {
         // Value semantics only: FPSR/FPCR exception side effects are not
         // represented by this C backend. Never execute an out-of-range cast.
@@ -199,6 +312,9 @@ class CPrinter {
             "    return negative ? (uint64_t)0 - value : value;\n"
             "}\n"
             "#endif\n");
+      }
+      if (opts_.emit_unk_extern_decls) {
+        emit_unk_extern_decls(func);
       }
       record_line(func.entry_addr, func.entry_block);
       emit_type(func.ret_type);
@@ -266,6 +382,19 @@ class CPrinter {
   }
 
  private:
+  void emit_unk_extern_decls(const CFuncAst& func) {
+    UnkExternSet set;
+    for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
+      collect_unk_expr(set, func, func.locals[i].init, 0u);
+    }
+    collect_unk_stmt(set, func, func.body, 0u);
+    for (uint32_t i = 0u; i < set.count; ++i) {
+      emit_c("extern unsigned char ");
+      emit_sv(set.names[i]);
+      emit_c("[];\n");
+    }
+  }
+
   void emit_ch(char c) {
     if (oom_ || truncated_) return;
     if (buf_.size() >= opts_.max_text_bytes) {
@@ -387,13 +516,17 @@ class CPrinter {
       mant = bits & 0x000FFFFFFFFFFFFFULL;
     }
 
+    if (exp == static_cast<int32_t>(exp_mask) && mant != 0ULL) {
+      // A NaN keeps its exact bits (sign, quiet bit, payload): no header
+      // macro is needed and no payload is lost.
+      emit_c(is_f32 ? "((union { uint32_t u; float f; }){ .u = " : "((union { uint64_t u; double f; }){ .u = ");
+      emit_u64_hex(is_f32 ? (bits & 0xFFFFFFFFULL) : bits);
+      emit_c(is_f32 ? "u }).f" : "ULL }).f");
+      return;
+    }
     if (sign) emit_ch('-');
     if (exp == static_cast<int32_t>(exp_mask)) {
-      if (mant == 0ULL) {
-        emit_c("INFINITY");
-      } else {
-        emit_c("NAN");
-      }
+      emit_c(is_f32 ? "__builtin_inff()" : "__builtin_inf()");
       return;
     }
     if (exp == 0 && mant == 0ULL) {
@@ -402,7 +535,10 @@ class CPrinter {
     }
 
     const int32_t unbiased = exp - bias;
-    // Exact integer/simple binary fraction formatting for moderate exponents [-10, 40].
+    // Exact decimal for moderate exponents [-10, 40] when the binary fraction
+    // ends within 12 decimal digits (e.g. 0.5, 0.00390625). Every other value takes
+    // the lossless hex-float form below: a rounded decimal would change the
+    // constant (0.00390625 must not print as 0.003906).
     if (exp != 0 && unbiased >= -10 && unbiased <= 40) {
       const uint64_t sig = (1ULL << mant_bits) | mant;
       uint64_t int_part = 0ULL;
@@ -422,36 +558,41 @@ class CPrinter {
         frac_shift = mant_bits + static_cast<uint32_t>(-unbiased);
       }
 
-      emit_u64_dec(int_part);
-      emit_ch('.');
-      if (frac_bits == 0ULL) {
-        emit_ch('0');
-      } else {
-        // Emit up to 6 decimal fractional digits via pure integer multiplication.
-        char digs[8];
-        uint32_t len = 0u;
+      char digs[16];
+      uint32_t len = 0u;
+      bool exact = true;
+      if (frac_bits != 0ULL) {
         uint64_t rem = frac_bits;
-        // Normalize shift to <= 56 so rem * 10 never overflows uint64_t.
+        // rem * 10 must not overflow: drop only zero low bits, else give up.
+        while (frac_shift > 56u && (rem & 1ULL) == 0ULL) {
+          rem >>= 1u;
+          --frac_shift;
+        }
         if (frac_shift > 56u) {
-          rem >>= (frac_shift - 56u);
-          frac_shift = 56u;
+          exact = false;
+        } else {
+          const uint64_t denom = 1ULL << frac_shift;
+          for (uint32_t d = 0u; d < 12u && rem != 0ULL; ++d) {
+            rem *= 10ULL;
+            const uint64_t digit = rem / denom;
+            rem %= denom;
+            digs[len++] = static_cast<char>('0' + digit);
+          }
+          if (rem != 0ULL) exact = false;
         }
-        const uint64_t denom = 1ULL << frac_shift;
-        for (uint32_t d = 0u; d < 6u && rem != 0ULL; ++d) {
-          rem *= 10ULL;
-          const uint64_t digit = rem / denom;
-          rem %= denom;
-          digs[len++] = static_cast<char>('0' + digit);
-        }
+      }
+      if (exact) {
+        emit_u64_dec(int_part);
+        emit_ch('.');
         if (len == 0u) {
           emit_ch('0');
         } else {
           while (len > 1u && digs[len - 1u] == '0') --len;
           for (uint32_t i = 0u; i < len; ++i) emit_ch(digs[i]);
         }
+        if (is_f32) emit_ch('f');
+        return;
       }
-      if (is_f32) emit_ch('f');
-      return;
     }
 
     // Fallback: exact C99 hex-float literal 0x1.<hex>p<+/-exp> (lossless, zero libm).

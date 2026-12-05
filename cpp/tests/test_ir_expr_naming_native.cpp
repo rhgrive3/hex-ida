@@ -554,8 +554,8 @@ static void test_objc_and_swift_lowering() {
     // Call 2: objc_msgSendSuper2(obj, sel_super_addr, arg1)
     const uint32_t c_sup = b.add(OP_CALL, 64u, obj, sel_super_addr, arg1, 0x30000200ULL);
 
-    // Call 3: _objc_msgSend$initWithCoder:(obj, arg1)
-    const uint32_t c_stub = b.add(OP_CALL, 64u, obj, arg1, kNoVal, 0x30000300ULL);
+    // Call 3: ARM64 stub reserves x1; source argument is in x2.
+    const uint32_t c_stub = b.add(OP_CALL, 64u, obj, kNoVal, arg2, 0x30000300ULL);
 
     const TilAddrSymbol syms[] = {
         {0x30000100ULL, "_objc_msgSend", 13u},
@@ -612,7 +612,7 @@ static void test_objc_and_swift_lowering() {
     CHECK(lowered[2].inst_idx == c_stub && lowered[2].kind == CALL_KIND_OBJC_MSG_SEND_STUB);
     CHECK(lowered[2].selector_resolved == 1u && lowered[2].msg_arg_count == 1u);
     format_lowered_objc_call(lowered[2], &ntbl, false, buf, sizeof(buf));
-    CHECK(std::strcmp(buf, "[a1 initWithCoder:a2]") == 0);
+    CHECK(std::strcmp(buf, "[a1 initWithCoder:a3]") == 0);
   }
 
   // 6b. Swift ABI (x20=self, x21=error, x22=async) + Swift ARC retain/release recognition
