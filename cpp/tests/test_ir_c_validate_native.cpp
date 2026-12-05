@@ -2,11 +2,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 #include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_c_validate.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
 #include "decompiler/ir/ir_ctype_bridge.hpp"
+#include "decompiler/ir/ir_naming.hpp"
 
 using namespace hex::decompiler::ir;
 
@@ -31,6 +33,26 @@ static IrInst mk_inst(IrOp op, uint8_t width, uint32_t blk, uint64_t pc) {
 static bool contains(const CPrintResult& p, const char* needle) {
   if (!p.text || !needle) return false;
   return std::strstr(p.text, needle) != nullptr;
+}
+
+static void test_ccmp_does_not_consume_local_name() {
+  IrInst insts[3]{};
+  insts[0] = mk_inst(OP_FLAG_CCMP, 32u, 0u, 0x1000u);
+  insts[0].reg_class = REG_CLASS_FLAGS;
+  insts[1] = mk_inst(OP_ADD, 64u, 0u, 0x1004u);
+  insts[2] = mk_inst(OP_SUB, 64u, 0u, 0x1008u);
+  IrVarNameEntry names[3]{};
+  IrNameTable table{};
+  table.vars = names;
+  table.var_cap = 3u;
+  assign_ir_names(insts, 3u, nullptr, nullptr, nullptr, &table);
+  if (table.local_count != 2u || insts[0].var_idx != -1 ||
+      insts[1].var_idx < 0 || insts[2].var_idx < 0 ||
+      std::strcmp(names[insts[1].var_idx].base_name, "v1") != 0 ||
+      std::strcmp(names[insts[2].var_idx].base_name, "v2") != 0) {
+    std::fputs("CCMP incorrectly consumed a C local name\n", stderr);
+    std::abort();
+  }
 }
 
 // 1. E2: SELECT operand ordering (src0 = cond, src1 = true, src2 = false)
@@ -642,6 +664,7 @@ static void test_long_ssa_chain_defined_before_use() {
 }  // namespace
 
 int main() {
+  test_ccmp_does_not_consume_local_name();
   test_e2_select_operand_order();
   test_e4_fp_mov_immediate();
   test_e1_phi_diamond_and_cyclic_swap();

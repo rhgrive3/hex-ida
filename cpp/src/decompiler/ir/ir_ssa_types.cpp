@@ -189,6 +189,12 @@ struct SsaSolverCtx {
         case OP_ATOMIC_LOAD:
           if (u.src0 == v) return true;
           continue;
+        case OP_ATOMIC_STORE:
+        case OP_ATOMIC_RMW:
+        case OP_ATOMIC_CAS:
+          // The address consumes an X-register regardless of the data width.
+          if (u.src0 == v || u.width > bits) return true;
+          continue;
         case OP_MEM_STORE: {
           if (u.src0 == v) return true;
           const uint32_t mb = u.mem_bytes ? u.mem_bytes : (u.width ? u.width : 64u) / 8u;
