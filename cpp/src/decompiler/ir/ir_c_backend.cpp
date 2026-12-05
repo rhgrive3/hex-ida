@@ -2581,6 +2581,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
     }
   }
+  // A bounded, noncapturing library call can force byte-array frame lowering
+  // without making every byte of that frame observable. Keep the conservative
+  // union of all such ranges; unknown calls/escapes still block spill elision.
+  bool bounded_frame_exposure = false;
+  bool bounded_frame_access = false;
+  int64_t bounded_lo = 0, bounded_hi = 0;
   auto classify_callee_spills = [&]() {
     if (unresolved_saved_stack) return;
     uint8_t* spill_vis = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
@@ -2620,6 +2626,27 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                 only_spills = false;
                 break;
               }
+              if (const SsaCallSite* site = find_call_site(input.call_abi, u)) {
+                if ((site->abi.uses_x8_sret && site->sret_value_id == cur) ||
+                    site->arg_count > hex::abi::kMaxClassifierArgs ||
+                    site->variadic_arg_count > 16u) {
+                  only_spills = false;
+                  break;
+                }
+                for (uint32_t a = 0; a < site->arg_count && only_spills; ++a) {
+                  if (site->arg_value_ids[a] == cur ||
+                      site->abi.args[a].reg_count > hex::abi::kMaxClassifierPieces) {
+                    only_spills = false;
+                    break;
+                  }
+                  for (uint32_t p = 0; p < site->abi.args[a].reg_count; ++p) {
+                    if (site->arg_piece_value_ids[a][p] == cur) only_spills = false;
+                  }
+                }
+                for (uint32_t a = 0; a < site->variadic_arg_count; ++a) {
+                  if (site->variadic_arg_ids[a] == cur) only_spills = false;
+                }
+              }
               if (input.call_args && ui.call_arg_cnt > 0u &&
                   ui.call_arg_off <= input.call_arg_count &&
                   ui.call_arg_cnt <= input.call_arg_count - ui.call_arg_off) {
@@ -2654,6 +2681,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               }
               int64_t end = 0;
               if (__builtin_add_overflow(sp_off[addr], static_cast<int64_t>(bytes), &end)) {
+                only_spills = false;
+                break;
+              }
+              if (bounded_frame_exposure &&
+                  (sp_off[addr] >= 0 || end > 0 ||
+                   (bounded_frame_access && sp_off[addr] < bounded_hi && bounded_lo < end))) {
                 only_spills = false;
                 break;
               }
@@ -2773,6 +2806,95 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         return (id != kNoVal && id < inst_count && has_sp_off[id] != 0u);
       };
 
+      // Use only the existing resolved-symbol ABI contract for standard
+      // bounded memory operations. A pointer type alone never proves an
+      // accessible byte range. Require complete scalar bindings, a constant
+      // length, no escaping return value, and no additional pointer inputs.
+      auto record_bounded_frame_call = [&](uint32_t i) -> bool {
+        const IrInst& ins = input.insts[i];
+        if (ins.op != OP_CALL || use_counts[i] != 0u || !ins.imm ||
+            (input.code_end > input.code_begin && ins.imm >= input.code_begin &&
+             ins.imm < input.code_end)) return false;
+        const auto* sym = name_table.find_call_by_inst(i);
+        if (!sym || !sym->from_til || sym->from_user_ctx || !input.til_syms) return false;
+        // Check the original resolved name, not a sanitized or user-defined alias.
+        const TilAddrSymbol* original = nullptr;
+        for (uint32_t k = 0; k < input.til_syms->addr_sym_count; ++k) {
+          const TilAddrSymbol& entry = input.til_syms->addr_syms[k];
+          if (entry.addr == ins.imm) {
+            if (original) return false;
+            original = &entry;
+          }
+        }
+        if (!original || !original->name) return false;
+        hex::StringView name(original->name, original->name_len);
+        const bool memset_call = name == hex::StringView("memset", 6u) ||
+                                 name == hex::StringView("_memset", 7u);
+        const bool copy_call = name == hex::StringView("memcpy", 6u) ||
+                               name == hex::StringView("_memcpy", 7u) ||
+                               name == hex::StringView("memmove", 7u) ||
+                               name == hex::StringView("_memmove", 8u) ||
+                               name == hex::StringView("memcmp", 6u) ||
+                               name == hex::StringView("_memcmp", 7u);
+        if (!memset_call && !copy_call) return false;
+        const SsaCallSite* site = find_call_site(input.call_abi, i);
+        using Kind = hex::decomp::ir::CallArgBindingKind;
+        using RetKind = hex::decomp::ir::CallReturnKind;
+        if (!site || site->target != ins.imm || !site->has_proto || site->partial ||
+            site->abi.partial || site->arg_count != 3u || site->abi.arg_count != 3u ||
+            site->abi.stack_arg_bytes != 0u || site->abi.uses_x8_sret ||
+            site->abi.ret.kind != RetKind::GPR1 || site->ret_value_count > 1u ||
+            site->variadic_arg_count || site->variadic_order_unknown ||
+            site->variadic_extent_unknown || site->unprototyped_stack_args_unknown) return false;
+        uint32_t ids[3];
+        for (uint32_t a = 0; a < 3u; ++a) {
+          const auto& binding = site->abi.args[a];
+          if (binding.kind != Kind::REG || binding.reg_count != 1u ||
+              binding.regs[0].bank != hex::abi::RegBank::GP || binding.regs[0].index != a ||
+              binding.is_aggregate || binding.is_variadic_anonymous ||
+              binding.bits != (memset_call && a == 1u ? 32u : 64u)) return false;
+          ids[a] = follow_copies(input.insts, inst_count, site->arg_value_ids[a]);
+          if (ids[a] >= inst_count || input.insts[ids[a]].dead ||
+              follow_copies(input.insts, inst_count, site->arg_piece_value_ids[a][0]) != ids[a])
+            return false;
+        }
+        if (!is_sp_val(ids[0]) || (copy_call && !is_sp_val(ids[1])) ||
+            (memset_call && is_sp_val(ids[1])) || input.insts[ids[2]].op != OP_CONST ||
+            input.insts[ids[2]].width != 64u) return false;
+        if (ins.call_arg_cnt != 0u) {
+          if (!input.call_args || ins.call_arg_cnt != 3u ||
+              ins.call_arg_off > input.call_arg_count ||
+              ins.call_arg_cnt > input.call_arg_count - ins.call_arg_off) return false;
+          for (uint32_t a = 0; a < 3u; ++a) {
+            if (follow_copies(input.insts, inst_count, input.call_args[ins.call_arg_off + a]) != ids[a])
+              return false;
+          }
+        }
+        const uint32_t raw[] = {ins.src0, ins.src1, ins.src2};
+        for (uint32_t value : raw) {
+          if (!is_sp_val(value)) continue;
+          const uint32_t id = follow_copies(input.insts, inst_count, value);
+          if (id != ids[0] && (!copy_call || id != ids[1])) return false;
+        }
+        const uint64_t length = input.insts[ids[2]].imm;
+        if (length > (1ULL << 20)) return false;
+        int64_t lows[2], highs[2];
+        const uint32_t pointers = copy_call ? 2u : 1u;
+        for (uint32_t a = 0; a < pointers; ++a) {
+          lows[a] = sp_off[ids[a]];
+          if (lows[a] >= 0 || lows[a] < -(1LL << 20) ||
+              __builtin_add_overflow(lows[a], static_cast<int64_t>(length), &highs[a]) ||
+              highs[a] > 0) return false;
+        }
+        bounded_frame_exposure = true;
+        for (uint32_t a = 0; a < pointers && length != 0u; ++a) {
+          if (!bounded_frame_access || lows[a] < bounded_lo) bounded_lo = lows[a];
+          if (!bounded_frame_access || highs[a] > bounded_hi) bounded_hi = highs[a];
+          bounded_frame_access = true;
+        }
+        return true;
+      };
+
       // Layout can prohibit scalar promotion even when no stack address
       // reaches a caller, callee, or unknown memory.
       bool requires_frame = false;
@@ -2782,6 +2904,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         if (ins.dead != 0u || ins.op == OP_NOP || ins.op == OP_PARAM) continue;
         if (ins.op == OP_COPY) continue;
         if ((ins.op == OP_ADD || ins.op == OP_SUB) && has_sp_off[i] != 0u) continue;
+        if (record_bounded_frame_call(i)) continue;
         // An atomic address must stay a real byte address, never a
         // promoted C local detached from the underlying memory.
         if ((ir_op_is_atomic(ins.op) || ((ins.op == OP_MEM_LOAD || ins.op == OP_MEM_STORE || ins.op == OP_LOAD) && mem_bytes_of(ins) == 16u)) && is_sp_val(ins.src0)) {
@@ -2818,6 +2941,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
         if (input.call_abi && (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL)) {
           if (const SsaCallSite* cs = find_call_site(input.call_abi, i)) {
+            if ((cs->abi.uses_x8_sret && is_sp_val(cs->sret_value_id)) ||
+                cs->variadic_arg_count > 16u) sp_exposed = true;
+            for (uint32_t v = 0u; v < cs->variadic_arg_count && v < 16u; ++v) {
+              if (is_sp_val(cs->variadic_arg_ids[v])) sp_exposed = true;
+            }
             const uint32_t ma = (cs->arg_count < hex::abi::kMaxClassifierArgs)
                                     ? cs->arg_count
                                     : hex::abi::kMaxClassifierArgs;
@@ -2855,6 +2983,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
 
       if (!sp_exposed) classify_callee_spills();
+      // A bounded call still needs the physical stack array. Only its proven
+      // disjoint spill stores may be omitted, not the underlying local bytes.
+      sp_exposed = sp_exposed || bounded_frame_exposure;
       if (!requires_frame && !sp_exposed) {
         stack_slots = hex::arena_alloc_zeroed<LoweringCtx::PromotedStackSlot>(scratch_arena, kMaxPromotedStackSlots);
         bool ok_slots = (stack_slots != nullptr);

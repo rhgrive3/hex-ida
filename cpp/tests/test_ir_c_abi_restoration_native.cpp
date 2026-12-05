@@ -354,6 +354,73 @@ static void test_ccmp_flags_and_shrink_wrapped_callee_saved() {
 }
 
 
+// A fully bound memset on a disjoint local is not authority to observe
+// the saved register. Overlapping/unknown accesses and escaping results
+// must retain the real register value.
+static void test_bounded_frame_call_preserves_only_observable_spills() {
+  for (uint32_t mode = 0; mode < 5u; ++mode) {
+    static uint8_t arena_buf[1024 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    IrInst insts[16]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_SP, kSlotSP, 64u);
+    insts[1] = make_inst(OP_CALLEE_SAVED, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 19u, 64u);
+    insts[2] = make_inst(OP_CONST, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0 + 10u, 64u);
+    insts[2].imm = 8u;
+    insts[3] = make_inst(OP_SUB, 0u, 0x1008ULL, REG_CLASS_GP, kSlotX0 + 11u, 64u);
+    insts[3].src0 = 0u; insts[3].src1 = 2u;
+    insts[4] = make_inst(OP_MEM_STORE, 0u, 0x100cULL, REG_CLASS_MEM, 0u, 64u);
+    insts[4].src0 = 3u; insts[4].src1 = 1u; insts[4].mem_bytes = 8u;
+    insts[5] = make_inst(OP_CONST, 0u, 0x1010ULL, REG_CLASS_GP, kSlotX0 + 12u, 64u);
+    insts[5].imm = 24u;
+    insts[6] = make_inst(OP_SUB, 0u, 0x1014ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[6].src0 = 0u; insts[6].src1 = 5u;
+    insts[7] = make_inst(OP_CONST, 0u, 0x1018ULL, REG_CLASS_GP, kSlotX0 + 1u, 32u);
+    insts[8] = make_inst(mode == 3u ? OP_PARAM : OP_CONST, 0u, 0x101cULL, REG_CLASS_GP, kSlotX0 + 2u, 64u);
+    insts[8].imm = mode == 1u ? 24u : 8u;
+    insts[9] = make_inst(OP_CALL, 0u, 0x1020ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[9].imm = 0x2000ULL; insts[9].mem_token = 4u;
+    insts[10] = make_inst(OP_CONST, 0u, 0x1024ULL, REG_CLASS_GP, kSlotX0, 64u);
+    uint32_t count = 11u;
+    BlockTerm terms[] = {{TERM_RET, 64u, 0u, 0u, mode == 4u ? 9u : 10u, -1, -1, 0x1028ULL}};
+    const uint64_t addrs[] = {0x1000ULL};
+    SsaCallSite site{};
+    site.call_inst_id = 9u; site.target = 0x2000ULL;
+    site.has_proto = true; site.arg_count = site.abi.arg_count = 3u;
+    site.sret_value_id = kNoVal;
+    site.abi.ret.kind = hex::decomp::ir::CallReturnKind::GPR1;
+    site.abi.ret.bits = 64u; site.abi.ret.bytes = 8u;
+    site.abi.ret.reg_count = 1u;
+    site.abi.ret.regs[0] = {hex::abi::RegBank::GP, 0u};
+    site.ret_value_count = 1u; site.ret_value_ids[0] = 9u;
+    for (uint32_t a = 0; a < 3u; ++a) {
+      auto& binding = site.abi.args[a];
+      binding.kind = hex::decomp::ir::CallArgBindingKind::REG;
+      binding.reg_count = 1u; binding.regs[0] = {hex::abi::RegBank::GP, static_cast<uint8_t>(a)};
+      binding.bits = a == 1u ? 32u : 64u;
+      binding.bytes = binding.bits / 8u;
+      site.arg_value_ids[a] = site.arg_piece_value_ids[a][0] = 6u + a;
+    }
+    SsaCallAbiTable table{&site, 1u};
+    const char* name = mode == 2u ? "custom" : "memset";
+    TilAddrSymbol symbol{0x2000ULL, name, 6u};
+    TilSymbolTable symbols{};
+    symbols.addr_syms = &symbol; symbols.addr_sym_count = 1u;
+    IrCBackendInput in{};
+    in.insts = insts; in.io_inst_count = &count; in.inst_cap = 16u;
+    in.block_terms = terms; in.block_count = 1u; in.block_addrs = addrs;
+    in.call_abi = &table; in.til_syms = &symbols;
+    IrCBackendConfig cfg{};
+    cfg.naming.func_addr = 0x1000ULL; cfg.ret_type = CType::u(64u);
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.printed.text != nullptr);
+    CHECK(contains_str(res.printed.text, "stack_frame"));
+    CHECK(contains_str(res.printed.text, "in_x19") == (mode != 0u));
+    CHECK(!contains_str(res.printed.text, "saved_x19"));
+  }
+}
+
 static void test_mixed_phi_store_preserves_callee_input() {
   static uint8_t arena_buf[256 * 1024];
   hex::Arena arena;
@@ -766,6 +833,7 @@ int main() {
   test_gpr2_and_hfa_return_types();
   test_ambiguous_variadic_order_is_rejected();
   test_ccmp_flags_and_shrink_wrapped_callee_saved();
+  test_bounded_frame_call_preserves_only_observable_spills();
   test_mixed_phi_store_preserves_callee_input();
   test_128bit_q_reg_ldp_stp_ldr_str_no_double_truncation();
   test_fp_long_double_fp16_hva_and_single_vec64_returns();
