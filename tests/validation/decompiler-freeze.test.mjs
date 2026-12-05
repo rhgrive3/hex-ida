@@ -38,7 +38,7 @@ function lines(n) {
 function run(root, ...args) {
   return spawnSync(process.execPath, [SCRIPT_PATH, "--root", root, ...args], {
     encoding: "utf8",
-    env: { ...process.env, GITHUB_BASE_REF: "" },
+    env: { ...process.env, GITHUB_BASE_REF: "", GITHUB_EVENT_NAME: "" },
   });
 }
 
@@ -289,4 +289,39 @@ test("committed baseline matches js/decompiler/ at HEAD (repo gate passes)", () 
   const res = validateDecompilerFreeze({ repoRoot: REPO_ROOT });
   assert.equal(res.error, null);
   assert.equal(res.ok, true, JSON.stringify({ violations: res.violations, total: res.totalViolation }));
+});
+
+
+test("PR freeze cannot skip the base comparison when its revision is missing", () => {
+  const root = makeFixture("decomp-freeze-pr-base-", { "js/decompiler/a.js": lines(2) });
+  try {
+    assert.equal(run(root, "--update").status, 0);
+    for (const event of ["pull_request", "pull_request_target"]) {
+      for (const args of [[], ["--base", ""], ["--base", "   "]]) {
+        const result = spawnSync(process.execPath, [SCRIPT_PATH, "--root", root, ...args], {
+          encoding: "utf8", env: { ...process.env, GITHUB_BASE_REF: "", GITHUB_EVENT_NAME: event },
+        });
+        assert.equal(result.status, 1, result.stdout + result.stderr);
+        assert.match(result.stderr, /requires a non-empty base revision/);
+      }
+    }
+    assert.equal(run(root, "--base", "").status, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("freeze rejects aggregate line counts inconsistent with per-file counts", () => {
+  const root = makeFixture("decomp-freeze-total-", { "js/decompiler/a.js": lines(2) });
+  try {
+    assert.equal(run(root, "--update").status, 0);
+    const baseline = readBaseline(root);
+    assert.equal(validateDecompilerFreeze({ repoRoot: root }).ok, true);
+    writeBaseline(root, { ...baseline, totalLines: baseline.totalLines + 100 });
+    const result = validateDecompilerFreeze({ repoRoot: root });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /sum of per-file line counts/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

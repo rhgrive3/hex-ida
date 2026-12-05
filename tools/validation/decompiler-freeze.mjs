@@ -173,8 +173,15 @@ function validateBaseline(baseline) {
   if (!baseline.files || typeof baseline.files !== "object" || Array.isArray(baseline.files)) {
     problems.push("files must be an object");
   } else {
-    for (const [file, count] of Object.entries(baseline.files)) {
+    const counts = Object.entries(baseline.files);
+    for (const [file, count] of counts) {
       if (!validCount(count)) problems.push(`files[${JSON.stringify(file)}] must be a non-negative safe integer`);
+    }
+    if (counts.every(([, count]) => validCount(count)) && validCount(baseline.totalLines)) {
+      const sum = counts.reduce((total, [, count]) => total + count, 0);
+      if (!Number.isSafeInteger(sum) || sum !== baseline.totalLines) {
+        problems.push("totalLines must equal the sum of per-file line counts");
+      }
     }
   }
   return problems;
@@ -428,6 +435,10 @@ function parseCliArgs(argv) {
   }
   if (args.baseRef === null) args.baseRef = process.env.GITHUB_BASE_REF || "";
   args.baseRef = args.baseRef.trim();
+  // A PR gate must never silently fall back to a scan-only comparison.
+  if (!args.baseRef && ["pull_request", "pull_request_target"].includes(process.env.GITHUB_EVENT_NAME)) {
+    throw new Error("PR decompiler-freeze requires a non-empty base revision");
+  }
   return args;
 }
 
