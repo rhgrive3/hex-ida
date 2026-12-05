@@ -4913,6 +4913,20 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
     }
   }
 
+  // A symbol relocation (GLOB_DAT, JUMP_SLOT, ABS64) fills its slot at load time;
+  // the file bytes are not the value a copy would need, so fail closed.
+  if (elfInfo && elfInfo.symbolRelocs instanceof Map && elfInfo.symbolRelocs.size > 0) {
+    for (const g of groups) {
+      if (!g.alive || unresolvedRelocations) continue;
+      for (const off of elfInfo.symbolRelocs.keys()) {
+        if (off >= g.endVa || off + 8n <= g.startVa) continue;
+        if (scalarAccess && (off >= scalarAccess.start + BigInt(scalarAccess.bytes) || off + 8n <= scalarAccess.start)) continue;
+        unresolvedRelocations = true;
+        break;
+      }
+    }
+  }
+
   if (unresolvedRelocations || unresolvedUnkCount > 0) {
     return { text: inputText, addedLines: 0, unresolvedRelocations, unresolvedUnkCount };
   }
