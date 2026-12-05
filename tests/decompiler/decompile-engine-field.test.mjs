@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildSemanticModel } from '../../js/blocks.js';
+import { buildSemanticModel, makeInstruction } from '../../js/blocks.js';
 import { decompile } from '../../js/decompile.js';
+import { analyzeSemanticFunction } from '../../js/analysis/semantic-function.js';
 import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
 import { resetHexEngineForTest } from '../../js/core/hex-engine-bridge.js';
 
@@ -248,4 +249,108 @@ test('JS fallback also marks ordinary BL to a selector stub partial', async () =
   assert.equal(out.status.completeness, 'partial');
   assert.ok(out.status.lossReasons.includes('unknown-call-arguments'));
   assert.equal(out.value.pseudocode, res.pseudocode);
+});
+
+test('JS keeps an opaque ARM64 direct branch visible and partial', async () => {
+  const baseAddr = 0x1018bb444n;
+  const target = 0x101aebd00n;
+  const bare = [{ mn: 'b', ops: '#0x101aebd00', word: 0x1408c22f }];
+  const conditional = [
+    { mn: 'cbz', ops: 'x0, #0x1018bb44c', word: 0xb4000040 },
+    { mn: 'ret', word: 0xd65f03c0 },
+    { mn: 'b', ops: '#0x101aebd00', word: 0x1408c22d },
+  ];
+  for (const [name, entries] of [['opaque_b', bare], ['opaque_arm', conditional]]) {
+    const { model, opts } = makeArm64Fixture(entries, { baseAddr, name });
+    assert.equal(model.calls[0]?.target, target);
+    assert.equal(model.calls[0]?.name, null);
+    const res = decompile(model, { ...opts, _engine: 'js' });
+    assert.equal(res.engine, 'js');
+    assert.match(res.pseudocode, /external branch to 0x101aebd00/i);
+    assert.doesNotMatch(res.pseudocode, /(?:return\s+)?sub_101aebd00\s*\(/i);
+    const out = await createAppAnalysisQueryAdapter({ getDecompile: async () => res }).decompile(null, baseAddr);
+    assert.equal(out.status.completeness, 'partial');
+    assert.ok(out.status.lossReasons.includes('opaque-external-branch'));
+    assert.equal(out.value.pseudocode, res.pseudocode);
+
+    const canonical = analyzeSemanticFunction({
+      architecture:'arm64', platform:'linux', abiId:'aapcs64', name,
+      binaryId:'opaque-branch-test', sliceId:'a64', decoderSemanticVersion:'legacy-model-decoder-v1',
+      dataEndianness:'little', instructionEndianness:'little',
+      instructions:entries.map((entry, row) => {
+        const address = baseAddr + 4n * BigInt(row);
+        return { ...makeInstruction({ ...entry, row, address }), word:entry.word, size:4, length:4,
+          origin:{ virtualRanges:[{ sliceId:'a64', start:address, length:4 }] } };
+      }),
+    }, { _engine:'js' }).decompiler;
+    assert.equal(canonical.completeness, 'partial');
+    assert.ok(canonical.lossReasons.includes('opaque-external-branch'));
+    assert.match(canonical.pseudocode, /external branch to 0x101aebd00/i);
+  }
+});
+
+test('JS does not print an exact outside target from truncated ARM64 B bytes', async () => {
+  const { model, opts } = makeArm64Fixture([{ mn:'b', ops:'#0x2000' }], { baseAddr:0x1000n });
+  model.instructions[0].rawBytes = Uint8Array.of(0x00, 0x04, 0x00);
+  const res = decompile(model, { ...opts, _engine:'js' });
+  const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => res }).decompile(null, opts.addr);
+  assert.equal(dto.status.completeness, 'partial');
+  assert.match(dto.value.pseudocode, /external branch target unverified/);
+  assert.doesNotMatch(dto.value.pseudocode, /2000/);
+});
+
+test('JS does not promote an unverified external B to a known named call', async () => {
+  for (const [encoded, rawBytes] of [
+    [{}, Uint8Array.of(0x00, 0x04, 0x00)],
+    [{ word:0x14000400 }, Uint8Array.of(0x01, 0x04, 0x00, 0x14)],
+  ]) {
+    const { model, opts } = makeArm64Fixture([{ mn:'b', ops:'#0x2000', ...encoded }], {
+      baseAddr:0x1000n, symbolFor:(address) => address === 0x2000n ? 'malloc' : null,
+    });
+    assert.equal(model.calls[0]?.name, 'malloc');
+    model.instructions[0].rawBytes = rawBytes;
+    const res = decompile(model, { ...opts, _engine:'js' });
+    const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => res }).decompile(null, opts.addr);
+    assert.equal(dto.status.completeness, 'partial');
+    assert.ok(dto.status.lossReasons.includes('opaque-external-branch'));
+    assert.match(dto.value.pseudocode, /external branch target unverified/);
+    assert.doesNotMatch(dto.value.pseudocode, /2000|malloc\s*\(/);
+  }
+});
+
+test('JS direct branch still retains proven in-function and named-library control', async () => {
+  const baseAddr = 0x1018bb444n;
+  const target = 0x101aebd00n;
+  for (const [name, entries, symbolFor, expected] of [
+    ['named_malloc', [
+      { mn: 'mov', ops: 'x0, #0x40', word: 0xd2800800 },
+      { mn: 'b', ops: '#0x101aebd00', word: 0x1408c22e },
+    ], (addr) => addr === target ? 'malloc' : null, /return\s+malloc\(64\)/],
+    ['internal_b', [
+      { mn: 'mov', ops: 'x0, #9', word: 0xd2800120 },
+      { mn: 'b', ops: '#0x1018bb44c', word: 0x14000001 },
+      { mn: 'add', ops: 'x0, x0, #0x30', word: 0x9100c000 },
+      { mn: 'ret', word: 0xd65f03c0 },
+    ], () => null, /return\s+57;/],
+  ]) {
+    const { model, opts } = makeArm64Fixture(entries, { baseAddr, name, symbolFor });
+    const res = decompile(model, { ...opts, _engine: 'js' });
+    assert.match(res.pseudocode, expected);
+    const out = await createAppAnalysisQueryAdapter({ getDecompile: async () => res }).decompile(null, baseAddr);
+    assert.equal(out.status.completeness, 'complete');
+    assert.ok(!out.status.lossReasons?.includes('opaque-external-branch'));
+  }
+});
+
+test('a named ARM64 tail target with unknown arity is still partial', async () => {
+  const target = 0x101aebd00n;
+  const { model, opts } = makeArm64Fixture(
+    [{ mn:'b', ops:'#0x101aebd00', word:0x1408c22f }],
+    { baseAddr:0x1018bb444n, symbolFor:(address) => address === target ? 'named_untyped_target' : null },
+  );
+  const res = decompile(model, { ...opts, _engine:'js' });
+  assert.match(res.pseudocode, /named_untyped_target\(\/\* arguments unknown \*\/\)/);
+  const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => res }).decompile(null, opts.addr);
+  assert.equal(dto.status.completeness, 'partial');
+  assert.ok(dto.status.lossReasons.includes('unknown-tail-call-arguments'));
 });

@@ -246,8 +246,8 @@ enum IrOp : uint8_t {
   OP_FP_ABS,
   OP_FP_SQRT,
   OP_FP_CVT,
-  OP_FP_SCVTF,
-  OP_FP_UCVTF,
+  OP_FP_SCVTF,  // imm: GP width; subop: fractional bits (0 for integer input)
+  OP_FP_UCVTF,  // imm: GP width; subop: fractional bits (0 for integer input)
   OP_FP_FCVTZS,
   OP_FP_FCVTZU,
   OP_FP_MOV,

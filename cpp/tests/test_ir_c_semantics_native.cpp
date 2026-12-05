@@ -68,6 +68,19 @@ int main() {
   const uint32_t jump_table[] = {0x10000049u, 0x3860692au, 0x8b0a0929u, 0xd61f0120u};
   const uint32_t fp_const[] = {0xd2933348u, 0xf2b33328u, 0xf2d33328u, 0xf2e7f728u,
                                0x9e670101u, 0x1e610800u, 0xd65f03c0u};  // fmul d0,d0,0.1
+  // Integer→S/D fixed point, including the smallest and largest legal scales.
+  const uint32_t fixed_s32_s[] = {0x1e02fc00u, 0xd65f03c0u};  // scvtf s0,w0,#1
+  const uint32_t fixed_u32_d[] = {0x1e438000u, 0xd65f03c0u};  // ucvtf d0,w0,#32
+  const uint32_t fixed_u64_s[] = {0x9e030000u, 0xd65f03c0u};  // ucvtf s0,x0,#64
+  const uint32_t fixed_s64_d[] = {0x9e420400u, 0xd65f03c0u};  // scvtf d0,x0,#63
+  const uint32_t fixed_u32_s[] = {0x1e038400u, 0xd65f03c0u};  // ucvtf s0,w0,#31
+  const uint32_t fixed_s32_d[] = {0x1e428000u, 0xd65f03c0u};  // scvtf d0,w0,#32
+  const uint32_t fixed_s64_s[] = {0x9e020000u, 0xd65f03c0u};  // scvtf s0,x0,#64
+  const uint32_t fixed_u64_d[] = {0x9e43fc00u, 0xd65f03c0u};  // ucvtf d0,x0,#1
+  const uint32_t fixed_invalid_w[] = {0x1e024000u, 0xd65f03c0u}; // W permits only 1–32 fractional bits
+  const uint32_t fixed_inverse[] = {0x1e18e000u, 0xd65f03c0u}; // FP→fixed remains unsupported
+  decompile(fixed_invalid_w, "fixed_invalid_w", false);
+  decompile(fixed_inverse, "fixed_inverse", false);
   decompile(unknown_carry, "unknown_carry", false);
   decompile(adcs, "adcs", false);
   decompile(q_mix, "q_mix", false);
@@ -82,7 +95,17 @@ int main() {
   text += decompile(q_zero, "q_zero");
   text += decompile(word_wrap, "word_wrap");
   text += decompile(fp_const, "fp_const");
+  text += decompile(fixed_s32_s, "fixed_s32_s");
+  text += decompile(fixed_u32_d, "fixed_u32_d");
+  text += decompile(fixed_u64_s, "fixed_u64_s");
+  text += decompile(fixed_s64_d, "fixed_s64_d");
+  text += decompile(fixed_u32_s, "fixed_u32_s");
+  text += decompile(fixed_s32_d, "fixed_s32_d");
+  text += decompile(fixed_s64_s, "fixed_s64_s");
+  text += decompile(fixed_u64_d, "fixed_u64_d");
   text += R"c(
+static uint32_t bits32(float x) { uint32_t b; memcpy(&b, &x, sizeof b); return b; }
+static uint64_t bits64(double x) { uint64_t b; memcpy(&b, &x, sizeof b); return b; }
 int main(void) {
     const uint64_t v[] = {0, 1, 0x7fffffff, 0x80000000, 0xffffffff,
                           0x100000000, 0x7fffffffffffffff, 0x8000000000000000ull, UINT64_MAX};
@@ -110,6 +133,30 @@ int main(void) {
     uint64_t bits;
     memcpy(&bits, &f, sizeof(bits));
     assert(bits == UINT64_C(0x3fb999999999999a));
+    const uint64_t fx[] = {
+        0, 1, 3, 0x7fffff, 0x800001, 0xffffff, 0x1000000, 0x1000001, 0x1000003,
+        0x7fffffff, 0x80000000, 0x80000001, 0xffffffff, 0x100000000,
+        0x1fffffffffffffull, 0x20000000000000ull, 0x20000000000001ull, 0x20000000000003ull,
+        0x7fffffffffffffffull, 0x8000000000000000ull, 0x8000000000000001ull, UINT64_MAX,
+    };
+    for (unsigned i = 0; i < sizeof(fx) / sizeof(fx[0]); ++i) {
+        const uint64_t u64 = fx[i];
+        const int64_t s64 = (int64_t)u64;
+        const uint32_t u32 = (uint32_t)u64;
+        const int32_t s32 = (int32_t)u32;
+        assert(bits32(fixed_s32_s(s32)) == bits32((float)s32 * 0x1p-1f));
+        assert(bits64(fixed_u32_d(u32)) == bits64((double)u32 * 0x1p-32));
+        assert(bits32(fixed_u64_s(u64)) == bits32((float)u64 * 0x1p-64f));
+        assert(bits64(fixed_s64_d(s64)) == bits64((double)s64 * 0x1p-63));
+        assert(bits32(fixed_u32_s(u32)) == bits32((float)u32 * 0x1p-31f));
+        assert(bits64(fixed_s32_d(s32)) == bits64((double)s32 * 0x1p-32));
+        assert(bits32(fixed_s64_s(s64)) == bits32((float)s64 * 0x1p-64f));
+        assert(bits64(fixed_u64_d(u64)) == bits64((double)u64 * 0x1p-1));
+    }
+    assert(bits32(fixed_s32_s(INT32_MIN)) == UINT32_C(0xce800000));  // -2^30
+    assert(bits32(fixed_u64_s(UINT64_MAX)) == UINT32_C(0x3f800000)); // nearest 1
+    assert(bits64(fixed_s64_d(INT64_MIN)) == UINT64_C(0xbff0000000000000)); // -1
+    assert(bits64(fixed_s32_d(0)) == 0);
     return 0;
 }
 )c";

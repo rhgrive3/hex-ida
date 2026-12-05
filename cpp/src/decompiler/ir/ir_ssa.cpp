@@ -2557,6 +2557,7 @@ HexStatus build_arm64_ssa(
               }
               if (to_fp) {
                 ins.reg_class = REG_CLASS_VEC;
+                ins.subop = static_cast<uint8_t>(d.imm_u);  // zero for unscaled conversions
                 ins.src0 = read_gp(b, d.rn, d.aux, d.pc, false);
                 if (ins.src0 == kNoVal) return HEX_ERR_OOM;
                 const uint32_t res = add_inst(*out, ins);

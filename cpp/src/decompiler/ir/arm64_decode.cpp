@@ -1254,6 +1254,27 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return false;
   }
 
+  // SCVTF / UCVTF (scalar, fixed-point), S or D destination.
+  // Do not confuse this encoding with FP->fixed or half precision.
+  if ((w & 0x7F3E0000u) == 0x1E020000u) {
+    const bool wide = (w >> 31u) != 0u;
+    const uint32_t ftype = (w >> 22u) & 3u;
+    const uint32_t scale = (w >> 10u) & 63u;
+    if (ftype > 1u || (!wide && scale < 32u)) return false;
+    const bool is_signed = ((w >> 16u) & 1u) == 0u;
+    d->kind = DEC_FP_CVT_INT;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->width = ftype == 0u ? 32u : 64u;
+    d->aux = wide ? 64u : 32u;
+    d->vec_subview = ftype == 0u ? VEC_SUB_S : VEC_SUB_D;
+    d->subop = is_signed ? FP_SCVTF : FP_UCVTF;
+    d->imm_u = 64u - scale;  // fractional bits, nonzero only for fixed-point
+    d->flags |= DEC_FLAG_FP_SIMD;
+    if (is_signed) d->flags |= DEC_FLAG_SIGNED;
+    return true;
+  }
+
   // AdvSIMD scalar three same: FABD Sd, Sn, Sm / Dd, Dn, Dm
   if ((w & 0xFFA0FC00u) == 0x7EA0D400u) {
     const uint32_t sz = (w >> 22u) & 1u;

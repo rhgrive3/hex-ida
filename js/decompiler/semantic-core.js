@@ -2352,10 +2352,10 @@ function binText(inst, ctx) {
       if (isGlobalAddrText(b)) b = wrapPtrAsUintptr(b);
     }
   } else if (inst.sub === 'sub') {
+    const baseType = ctx.types?.values?.get?.(aVal?.id) ?? aVal?.type ?? aVal?.semanticType, cType = baseType?.cType || typeNameOf(baseType);
+    if (aPtr && !bPtr && !isGlobalAddrText(a) && /\*\s*$/.test(cType)) return `(${cType})(${wrapPtrAsUintptr(a)} - ${paren(b)})`;
     if ((aPtr && bPtr) || isGlobalAddrText(a)) a = wrapPtrAsUintptr(a);
-    if (bPtr || isGlobalAddrText(b)) {
-      b = wrapPtrAsUintptr(b);
-    }
+    if (bPtr || isGlobalAddrText(b)) b = wrapPtrAsUintptr(b);
   }
   const op = {
     add: '+', sub: '-', mul: '*', smull: '*', umull: '*', sdiv: '/', udiv: '/',
@@ -4889,10 +4889,7 @@ function emitRegion(start, stop, out, ctx, state, indent, allowed = null, fromTe
       out.push(node); ctx.evidence.push(evidenceOf(term2, 'return')); return;
     }
     if (term2.op === OP.BR) {
-      if (term2.extra?.isTailCall && (term2.extra?.name || term2.extra?.target != null)) {
-        emitTailCallBranch(term2, out, ctx, indent);
-        return;
-      }
+      if (emitNonlocalBranch(term2, out, ctx, indent)) return;
       const next = block.succ[0] ?? null;
       if (next != null) emitPhiCopiesForEdge(bi, next, out, ctx, indent, term2);
       if (state.activeLoop && next === state.loopHeader) { out.push(retainControlRenderLine(line('ctrl', indent, 'continue;', term2.row, term2.address, { source: controlSource(term2, ctx) }),
@@ -5175,8 +5172,16 @@ export function hasUnbalancedBracesInLines(nodes) {
   return depth !== 0;
 }
 
-function emitTailCallBranch(term, out, ctx, indent) {
+function emitNonlocalBranch(term, out, ctx, indent) {
+  const target = term.extra?.opaqueExternalTarget;
+  if (target != null) {
+    const hint = target.address == null ? 'target unverified' : `to 0x${hex(target.address)}`;
+    out.push(line('comment', indent, `/* external branch ${hint}; behavior unknown */`, term.row, term.address, { source:controlSource(term, ctx) }));
+    return true;
+  }
+  if (!term.extra?.isTailCall || (!term.extra?.name && term.extra?.target == null)) return false;
   const c = callRecord(term, ctx);
+  if (c.arityKnown === false && c.resolved.runtime !== 'objc' && isAArch64Context(ctx.ir, ctx.opts)) ctx.unknownTailArity = true;
   const callText = renderCall(term, ctx);
   let text;
   if (ctx?.callerIsVoid) {
@@ -5194,6 +5199,7 @@ function emitTailCallBranch(term, out, ctx, indent) {
   retainStatementRenderLine(node, term, c, ctx);
   out.push(node);
   ctx.evidence.push(evidenceOf(term, 'tail-call'));
+  return true;
 }
 
 function faithfulCfg(ctx, indent = 1) {
@@ -5249,10 +5255,10 @@ function faithfulCfg(ctx, indent = 1) {
         out.push(retainControlRenderLine(line('stmt', indent + 1, `goto loc_${hex(ctx.blockAddress(no))};`, term.row, term.address, { source: mergeSource(controlSource(term, ctx), jumpTargetSource(no, ctx)) }),
           term, 'cfg-false-goto', { yes, no }, ctx));
       }
-    } else if (term.op === OP.BR && term.extra?.isTailCall && (term.extra?.name || term.extra?.target != null)) {
-      emitTailCallBranch(term, out, ctx, indent + 1);
-    } else if (term.op === OP.BR && block.succ[0] != null) {
+    } else if (term.op === OP.BR) {
+      if (emitNonlocalBranch(term, out, ctx, indent + 1)) continue;
       const next = block.succ[0];
+      if (next == null) continue;
       emitPhiCopiesForEdge(bi, next, out, ctx, indent + 1, term);
       out.push(retainControlRenderLine(line('stmt', indent + 1, `goto loc_${hex(ctx.blockAddress(next))};`, term.row, term.address, { source: mergeSource(controlSource(term, ctx), jumpTargetSource(next, ctx)) }),
         term, 'cfg-branch-goto', { target:next }, ctx));
@@ -5344,7 +5350,7 @@ export function decompileSemantic(model, rawOpts = {}) {
       }
       return map;
     })(),
-    evidence: [], suppressed: [], unknown: 0, unknownCallArities: 0,
+    evidence: [], suppressed: [], unknown: 0, unknownCallArities: 0, unknownTailArity: false,
     suppressionHistory: { events:[], reasons:new Set(), limit:Number.isSafeInteger(opts.renderProvenanceBudget?.maxTransformRecords)
       && opts.renderProvenanceBudget.maxTransformRecords >= 0 ? Math.min(opts.renderProvenanceBudget.maxTransformRecords, 1024) : 1024 },
     storeRenderHistory: { events:[], reasons:new Set(), limit:historyCap(opts.renderProvenanceBudget?.maxTransformRecords, 1024),
@@ -5605,14 +5611,6 @@ export function decompileSemantic(model, rawOpts = {}) {
   // truncation it observed and never assert the budget cause it cannot prove
   // (#8653; see the p8triage evidence for an x86-64 vector-family function that
   // carries no budget truncation at all).
-  // `ir.truncated` is the legacy projection of the canonical Semantic IR's
-  // completeness (`semantics/compat/semantic-ir-v2-to-v1.js`), which is not
-  // `complete` for independent reasons: unsupported instructions kept as
-  // `__asm`, call context that cannot be minted, and genuine work/time budget
-  // exhaustion. This layer cannot tell those apart, so it must state only the
-  // truncation it observed and never assert the budget cause it cannot prove
-  // (#8653; see the p8triage evidence for an x86-64 vector-family function that
-  // carries no budget truncation at all).
   if (ir.truncated) warnings.push('Semantic IR is explicitly truncated; the result is partial.');
   // #8887: canonical natural-loop materialization is resource-fenced. When the fence
   // fires the graph keeps its exact dominance/SCC facts but publishes no loops, so
@@ -5621,12 +5619,14 @@ export function decompileSemantic(model, rawOpts = {}) {
     warnings.push(`Natural-loop analysis stopped at the graph resource budget (${graph.loopAnalysis.stopReason}); loop structure is not proven and this result is not loop-structured.`);
   }
 
-  const summary = summarize(body, ctx);
+  const opaqueExit = ir.instructions.some((inst) => inst.extra?.opaqueExternalTarget != null && reachable.has(inst.block));
+  const lossReasons = [opaqueExit && 'opaque-external-branch', ctx.unknownTailArity && 'unknown-tail-call-arguments'].filter(Boolean);
   const result = bindConditionalRegionHistory(bindStatementRenderHistory(bindStatementRenderHistory(bindStoreRenderHistory(bindSuppressionHistory({
-    lines, signature, types, summary, pseudocode: pseudocode(lines),
+    lines, signature, types, summary: summarize(body, ctx), pseudocode: pseudocode(lines),
     evidence: ctx.evidence, warnings, labels: new Set(body.filter((l) => l.kind === 'label').map((l) => l.text.replace(/:$/, ''))),
     coverage, ir, ctx: { runtime, suppressed: ctx.suppressed, inductions: ctx.inductions, emittedInductionNames: ctx.emittedInductionNames || new Map(), irPrimary: true, unknownInstructions: ctx.unknown, phase8Optimize: opts.phase8Optimize === true },
     semantic: true,
+    ...(lossReasons.length ? { completeness:'partial', partial:true, lossReasons } : {}),
     objcSyntax: opts?.objcSyntax === 'c' ? 'c' : 'objc',
   }, ctx), ctx), ctx), ctx, true), ctx);
   const bindings = new Map();

@@ -1694,7 +1694,7 @@ struct LoweringCtx {
         const bool is_signed = ins.op == OP_FP_SCVTF;
         const uint8_t gp_bits = static_cast<uint8_t>(ins.imm);
         if ((gp_bits != 32u && gp_bits != 64u) ||
-            (ins.width != 32u && ins.width != 64u)) {
+            (ins.width != 32u && ins.width != 64u) || ins.subop > gp_bits) {
           if (unhandled_op_count) ++*unhandled_op_count;
           return make_var_for_inst(idx, pc, blk);
         }
@@ -1704,7 +1704,20 @@ struct LoweringCtx {
           src = builder->make_cast(CType::u(32u), src, pc, blk);
         }
         src = builder->make_cast(is_signed ? CType::i(gp_bits) : CType::u(gp_bits), src, pc, blk);
-        return builder->make_cast(CType::f(ins.width), src, pc, blk);
+        const CType dst = CType::f(ins.width);
+        CExpr* result = builder->make_cast(dst, src, pc, blk);
+        if (ins.subop == 0u) return result;
+        // Scaling by 2^-fracbits is exact in S/D for every representable
+        // W/X input: nonzero results are normal, with no exponent overflow.
+        // The rounding of the converted significand is therefore unchanged.
+        // This has the same scalar FP environment contract as the unscaled
+        // conversion above; it does not model FPCR/FPSR or upper lane effects.
+        const bool single = ins.width == 32u;
+        const uint64_t factor_bits = single
+            ? static_cast<uint64_t>(127u - ins.subop) << 23u
+            : static_cast<uint64_t>(1023u - ins.subop) << 52u;
+        CExpr* factor = builder->make_const_float_bits(factor_bits, single, pc, blk);
+        return builder->make_binary(CBIN_MUL, result, factor, dst, pc, blk);
       }
 
       case OP_FP_CVT:

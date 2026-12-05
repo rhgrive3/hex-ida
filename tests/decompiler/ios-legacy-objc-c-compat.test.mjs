@@ -9,6 +9,7 @@ import { render as renderExpr } from '../../js/expr.js';
 import { formatObjcMessage, objcMessage } from '../../js/apple/objc-runtime.js';
 import { resolveAppleCall } from '../../js/apple/runtime.js';
 import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.js';
+import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
 
 const BASE = 0x10000n;
 
@@ -320,4 +321,72 @@ test('8. Translation Unit emits typedef void * id, compiles objcSyntax="c", and 
   const tuSub = buildCTranslationUnit([{ address: 0x3000n, pseudocode: cSubscriptSource }]);
   assert.equal(tuSub.functions[0].syntaxOnly, false, 'C array subscript must remain eligible');
   assertCompilesAsC(tuSub.source, 'TU with C array subscript');
+});
+
+test('Explicit ARM64 legacy outgoing B reports unknown ABI without changing a typed address-only call', async () => {
+  const target = 0x20000n;
+  const words = [
+    { mn: 'mov', ops: 'x0, #7', word: 0xd28000e0 },
+    { mn: 'b', ops: '#0x20000', word: 0x14003fff },
+  ];
+  const prototype = { arity:1, parameters:[{ type:'uint64_t' }], returnType:'uint64_t' };
+  for (const legacy of [{ forceLegacyDecompiler:true }, { semanticIR:false }]) {
+    const { model, opts } = makeModel(words, { arch:'arm64', ...legacy });
+    assert.equal(model.instructions[1].isTailCall, true);
+    assert.equal(model.calls[0].target, target);
+    assert.equal(model.calls[0].name, null);
+    const publish = async (value) => createAppAnalysisQueryAdapter({ getDecompile:async () => value })
+      .decompile(null, BASE);
+
+    const unknown = await publish(decompile(model, opts));
+    assert.equal(unknown.status.completeness, 'partial');
+    assert.ok(unknown.status.lossReasons.includes('opaque-external-branch'));
+    assert.match(unknown.value.pseudocode, /sub_20000/i);
+
+    const typed = await publish(decompile(model, {
+      ...opts, callPrototypeFor:(address) => address === target ? prototype : null,
+    }));
+    assert.equal(typed.status.completeness, 'complete');
+    assert.match(typed.value.pseudocode, /return sub_20000\(7\);/i);
+
+    const internal = makeModel([
+      'b #0x10004',
+      'ret',
+    ], { arch:'arm64', ...legacy });
+    assert.equal(internal.model.instructions[0].isTailCall, undefined);
+    const internalResult = await publish(decompile(internal.model, internal.opts));
+    assert.ok(!internalResult.status.lossReasons?.includes('opaque-external-branch'));
+  }
+});
+
+
+test('Explicit ARM64 legacy tail rejects malformed encoding evidence despite known ABI', async () => {
+  const target = 0x10100n;
+  const cases = [
+    ['truncated raw bytes', { rawBytes: Uint8Array.of(0x40, 0, 0) }, 'partial'],
+    ['conflicting encoding sources', { word: 0x14000040, rawBytes: Uint8Array.of(0x41, 0, 0, 0x14) }, 'partial'],
+    ['wrong encoded destination', { word: 0x14000041 }, 'partial'],
+    ['wrong encoded opcode', { word: 0x94000040 }, 'partial'],
+    ['wrong structured destination', { word: 0x14000040, branchTarget: target + 4n }, 'partial'],
+    ['coherent bytes', { word: 0x14000040, rawBytes: Uint8Array.of(0x40, 0, 0, 0x14) }, 'complete'],
+    ['raw bytes only', { rawBytes: Uint8Array.of(0x40, 0, 0, 0x14) }, 'complete'],
+    ['text only', {}, 'complete'],
+  ];
+  const prototype = { parameters:[{ type:'uint64_t' }], returnType:'uint64_t' };
+  for (const overrides of [{ forceLegacyDecompiler:true }, { semanticIR:false }]) {
+    for (const abi of [
+      { symbolFor:(address) => address === target ? '_malloc' : null },
+      { callPrototypeFor:(address) => address === target ? prototype : null },
+    ]) {
+      for (const [label, encoding, status] of cases) {
+        const { model, opts } = makeModel(['b #0x10100'], { arch:'arm64', ...overrides, ...abi });
+        Object.assign(model.instructions[0], encoding);
+        const result = decompile(model, { ...opts, _engine:'js' });
+        const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => result }).decompile(null, BASE);
+        assert.equal(dto.status.completeness, status, label);
+        assert.equal(dto.status.lossReasons?.includes('opaque-external-branch') ?? false,
+          status === 'partial', label);
+      }
+    }
+  }
 });
