@@ -284,7 +284,7 @@ struct CFuncAst {
   uint8_t degrade_reason = 0u;
   bool arm64_fp_to_int_helper = false;
   bool arm64_q_helpers = false;
-  uint8_t reserved = 0u;
+  bool arm64_vec64_type = false;
 };
 
 // -----------------------------------------------------------------------------

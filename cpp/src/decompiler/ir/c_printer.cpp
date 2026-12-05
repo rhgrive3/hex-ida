@@ -175,6 +175,12 @@ class CPrinter {
       if (opts_.emit_stdint_header) {
         emit_c("#include <stdint.h>\n");
       }
+      if (func.arm64_vec64_type) {
+        emit_c("#ifndef HEX_A64_VEC64_TYPE\n"
+               "#define HEX_A64_VEC64_TYPE\n"
+               "typedef unsigned char hex_vec64_t __attribute__((vector_size(8)));\n"
+               "#endif\n");
+      }
       if (func.arm64_q_helpers) {
         emit_c(
             "#ifndef HEX_A64_Q_COPY\n"

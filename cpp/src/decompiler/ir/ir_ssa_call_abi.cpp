@@ -387,16 +387,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
            variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
       if (darwin_varargs) {
-        uint32_t slot_off = (s.abi.stack_arg_bytes + 7u) & ~7u;
-        while (s.variadic_arg_count < 16u) {
-          uint32_t sv = resolve_stack_arg_value(fn, i, snap->sp, slot_off, 8u);
-          if (sv == kNoVal) {
-            sv = resolve_stack_arg_value(fn, i, snap->sp, slot_off, 4u);
-          }
-          if (sv == kNoVal) break;
-          s.variadic_arg_ids[s.variadic_arg_count++] = sv;
-          slot_off += 8u;
-        }
+        // Bind explicitly classified anonymous arguments above. Adjacent
+        // stores may be locals; a reaching store never proves another arg.
+        const uint32_t slot_off = (s.abi.stack_arg_bytes + 7u) & ~7u;
+        const bool adjacent_store =
+            resolve_stack_arg_value(fn, i, snap->sp, slot_off, 8u) != kNoVal ||
+            resolve_stack_arg_value(fn, i, snap->sp, slot_off, 4u) != kNoVal;
+        bool explicit_tail = false;
+        for (uint32_t a = 0u; a < s.abi.arg_count; ++a)
+          if (s.abi.args[a].is_variadic_anonymous) explicit_tail = true;
+        s.variadic_extent_unknown = !explicit_tail || adjacent_store;
+        if (s.variadic_extent_unknown) partial = true;
       } else {
         for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
           if ((s.abi.gp_arg_mask & (1u << r)) == 0u &&

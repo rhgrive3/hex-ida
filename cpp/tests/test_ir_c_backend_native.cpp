@@ -1386,6 +1386,70 @@ static void test_self_recursion_c_ident_validation() {
   }
 }
 
+static void test_self_recursion_fp_gap_uses_operand_width() {
+  MiniIrBuilder b;
+  BlockTerm term{};
+  term.op = TERM_RET;
+  term.succ_true = term.succ_false = -1;
+  const uint64_t addr = 0x9000ULL;
+  const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, addr);
+  const uint32_t p1 = b.param(reg_slot_vec(1u), 64u, addr);
+  b.insts[p1].reg_class = REG_CLASS_VEC;
+  const uint32_t fp = b.add(OP_FP_MOV, 32u, kNoVal, kNoVal, kNoVal, 0x3f800000u, addr + 4u);
+  b.insts[fp].subop = FP_MOV_IMM;
+  b.insts[fp].reg_class = REG_CLASS_VEC;
+  b.insts[fp].vec_subview = VEC_SUB_S;
+  const uint32_t call = b.add(OP_CALL, 64u, kNoVal, kNoVal, kNoVal, addr, addr + 8u);
+  const uint32_t args[] = {p0, fp, p1};
+  b.insts[call].call_arg_cnt = 3u;
+  term.val = call;
+  term.pc = addr + 12u;
+  uint32_t count = b.count;
+  static uint8_t buf[512 * 1024];
+  hex::Arena arena; arena.init_fixed(buf, sizeof(buf));
+  IrCBackendInput in{};
+  in.insts = b.insts; in.io_inst_count = &count; in.inst_cap = 128u;
+  in.block_terms = &term; in.block_count = 1u; in.block_addrs = &addr;
+  in.call_args = args; in.call_arg_count = 3u;
+  in.code_begin = addr; in.code_end = addr + 16u;
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = addr;
+  cfg.naming.default_func_name = "recursive_fp";
+  cfg.naming.default_func_name_len = 12u;
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok && !res.validate_failed());
+  CHECK(res.func_ast.param_count == 3u);
+  CHECK(res.func_ast.params[1].type.kind == CTYPE_FLOAT);
+  CHECK(res.func_ast.params[1].type.width_bits == 32u);
+  CHECK(res.func_ast.params[2].type.kind == CTYPE_FLOAT);
+  CHECK(res.func_ast.params[2].type.width_bits == 64u);
+}
+
+static void test_vector64_typedef_is_emitted() {
+  MiniIrBuilder b;
+  BlockTerm term{};
+  term.op = TERM_RET; term.succ_true = term.succ_false = -1;
+  const uint64_t addr = 0x9100ULL;
+  const uint32_t v = b.param(reg_slot_vec(0u), 64u, addr);
+  b.insts[v].reg_class = REG_CLASS_VEC;
+  term.val = v; term.pc = addr + 4u;
+  IrType types[1] = {IrType::vec(64u)};
+  TypeSource sources[1] = {TypeSource::ABI};
+  IrTypeMap map{1u, types, sources};
+  uint32_t count = b.count;
+  static uint8_t buf[512 * 1024];
+  hex::Arena arena; arena.init_fixed(buf, sizeof(buf));
+  IrCBackendInput in{};
+  in.insts = b.insts; in.io_inst_count = &count; in.inst_cap = 128u;
+  in.block_terms = &term; in.block_count = 1u; in.block_addrs = &addr;
+  in.types = &map;
+  const IrCBackendResult res = run_ir_c_backend(arena, in, {});
+  CHECK(res.ok);
+  const char* def = std::strstr(res.printed.text, "typedef unsigned char hex_vec64_t");
+  const char* param = std::strstr(res.printed.text, "hex_vec64_t fa1");
+  CHECK(def && param && def < param);
+}
+
 }  // namespace
 
 int main() {
@@ -1405,6 +1469,8 @@ int main() {
   test_word_equality_and_cbz_truncate_x_inputs();
   test_swift_self_non_struct_and_struct_ptr_field();
   test_self_recursion_c_ident_validation();
+  test_self_recursion_fp_gap_uses_operand_width();
+  test_vector64_typedef_is_emitted();
 
   std::printf("[PASS] test_ir_c_backend_native (%u checks)\n", g_checks);
   return 0;

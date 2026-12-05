@@ -354,6 +354,7 @@ struct LoweringCtx {
   bool self_addr_known = false;
   CType self_ret_type{};
   uint32_t* self_arity = nullptr;
+  uint8_t* self_fp_widths = nullptr;
   bool* uses_arm64_fp_to_int = nullptr;
   uint32_t entry_sp_id = kNoVal;
   uint64_t frame_size = 0u;
@@ -977,8 +978,8 @@ struct LoweringCtx {
     uint32_t argc = 0u;
     const SsaCallSite* site = find_call_site(call_abi, idx);
     if (site && site->has_proto) {
-      bool saw_partial = site->variadic_order_unknown;
-      if (site->variadic_order_unknown && unknown_arg_count) ++*unknown_arg_count;
+      bool saw_partial = site->variadic_order_unknown || site->variadic_extent_unknown;
+      if (saw_partial && unknown_arg_count) ++*unknown_arg_count;
       using RetKind = hex::decomp::ir::CallReturnKind;
       // The current synthetic aggregate types and pack calls are diagnostic,
       // not declarations of the callee's real source-language aggregate.
@@ -1146,6 +1147,46 @@ struct LoweringCtx {
       if (self_arity) {
         if (*self_arity != kNoVal && *self_arity != argc && unknown_arg_count) ++*unknown_arg_count;
         *self_arity = argc;
+      }
+      if (self_fp_widths) {
+        uint32_t gp = 0u, fp = 0u;
+        for (uint32_t k = 0u; k < name_table->var_count; ++k) {
+          const IrVarNameEntry& v = name_table->vars[k];
+          if (v.kind != IR_VAR_PARAM) continue;
+          if (v.slot <= kSlotX0 + 7u) {
+            const uint32_t n = v.slot - kSlotX0 + 1u;
+            if (n > gp) gp = n;
+          } else if (v.slot >= kSlotV0 && v.slot <= kSlotV0 + 7u) {
+            const uint32_t n = v.slot - kSlotV0 + 1u;
+            if (n > fp) fp = n;
+          }
+        }
+        bool canonical = argc == gp + fp;
+        if (site && site->has_proto) {
+          using Kind = hex::decomp::ir::CallArgBindingKind;
+          canonical = canonical && site->arg_count == argc;
+          for (uint32_t k = 0u; canonical && k < argc; ++k) {
+            const auto& b = site->abi.args[k];
+            const auto bank = k < gp ? hex::abi::RegBank::GP : hex::abi::RegBank::FP;
+            const uint32_t reg = k < gp ? k : k - gp;
+            canonical = b.kind == Kind::REG && b.reg_count == 1u &&
+                        b.regs[0].bank == bank && b.regs[0].index == reg;
+          }
+        }
+        if (!canonical) {
+          if (unknown_arg_count) ++*unknown_arg_count;
+        } else {
+          for (uint32_t k = 0u; k < fp; ++k) {
+            const CExpr* arg = arg_buf[gp + k];
+            const uint8_t width = arg && arg->type.ptr_depth == 0u &&
+                arg->type.kind == CTYPE_FLOAT &&
+                (arg->type.width_bits == 32u || arg->type.width_bits == 64u)
+                ? arg->type.width_bits : 255u;
+            uint8_t& known = self_fp_widths[k];
+            if (known == 0u) known = width;
+            else if (known != width) known = 255u;
+          }
+        }
       }
       return builder->make_call(hex::StringView(name_table->func_name, name_table->func_name_len),
                                 arg_buf, argc, ret_ty, ins.pc, ins.block);
@@ -2791,6 +2832,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.undeclared_ref_count = &res.undeclared_ref_count;
   lctx.unknown_arg_count = &res.unknown_arg_count;
   uint32_t self_arity = kNoVal;
+  uint8_t self_fp_widths[8] = {};
+  lctx.self_fp_widths = self_fp_widths;
   lctx.self_addr = input.code_begin;
   lctx.self_addr_known = input.code_end > input.code_begin;
   lctx.self_ret_type = config.ret_type;
@@ -3873,6 +3916,57 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
   }
 
+  // Preserve FP register positions. A missing scalar width is supported
+  // only when all recursive call operands provide consistent evidence.
+  {
+    uint32_t gp_count = 0u, fp_count = 0u, fp_mask = 0u;
+    for (uint32_t i = 0u; i < name_table.var_count; ++i) {
+      const IrVarNameEntry& ve = name_table.vars[i];
+      if (ve.kind != IR_VAR_PARAM) continue;
+      if (ve.slot <= kSlotX0 + 7u) {
+        const uint32_t n = ve.slot - kSlotX0 + 1u;
+        if (n > gp_count) gp_count = n;
+      } else if (ve.slot >= kSlotV0 && ve.slot <= kSlotV0 + 7u) {
+        const uint32_t r = ve.slot - kSlotV0;
+        fp_mask |= 1u << r;
+        if (r + 1u > fp_count) fp_count = r + 1u;
+      }
+    }
+    uint32_t gaps = 0u;
+    for (uint32_t r = 0u; r < fp_count; ++r)
+      if ((fp_mask & (1u << r)) == 0u) ++gaps;
+    if (gaps > 0u) {
+      CDecl* np = builder.alloc_zero<CDecl>(pi + gaps);
+      if (!np) {
+        res.arena_oom = true;
+        res.arena_bytes_used = out_arena.used() - arena_start;
+        return res;
+      }
+      uint32_t w = 0u, existing = 0u;
+      while (existing < gp_count && existing < pi) np[w++] = params[existing++];
+      for (uint32_t r = 0u; r < fp_count; ++r) {
+        if ((fp_mask & (1u << r)) != 0u) {
+          if (existing < pi) np[w++] = params[existing++];
+          else ++res.unknown_arg_count;
+        } else {
+          const uint8_t width = self_fp_widths[r];
+          if (width != 32u && width != 64u) ++res.unknown_arg_count;
+          char nb[32];
+          nb[0] = 'f'; nb[1] = 'a'; nb[2] = static_cast<char>('1' + r);
+          uint32_t n = 3u;
+          if (name_table_has_name(&name_table, nb, n))
+            n = format_unique_temp_name(&name_table, kSlotV0 + r, nb, sizeof(nb));
+          np[w++] = builder.make_decl(builder.clone_str(hex::StringView(nb, n)),
+                                      CType::f(width == 32u ? 32u : 64u), nullptr, {},
+                                      0ULL, input.entry_block, true);
+        }
+      }
+      while (existing < pi) np[w++] = params[existing++];
+      params = np;
+      pi = w;
+    }
+  }
+
   // Entry values of callee-saved registers that the body reads as data.
   {
     uint32_t extra = 0u;
@@ -3906,6 +4000,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   CFuncAst func_ast{};
   func_ast.arm64_fp_to_int_helper = uses_arm64_fp_to_int;
   func_ast.arm64_q_helpers = q_helpers;
+  if (input.types != nullptr) {
+    for (uint32_t i = 0u; i < inst_count; ++i) {
+      if (input.insts[i].dead) continue;
+      const IrType t = input.types->type_of(i);
+      if (t.kind == TypeKind::VEC && t.bit_width == 64u)
+        func_ast.arm64_vec64_type = true;
+      if (t.kind == TypeKind::VEC && t.bit_width == 128u &&
+          input.insts[i].op == OP_PARAM) ++res.unhandled_op_count;
+    }
+  }
   func_ast.name = builder.clone_str(hex::StringView(name_table.func_name, name_table.func_name_len));
   if (input.user_ctx && input.user_ctx->has_ret_type()) {
     func_ast.ret_type = CType::custom(

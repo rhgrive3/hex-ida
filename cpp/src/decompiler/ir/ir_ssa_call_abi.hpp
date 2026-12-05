@@ -52,6 +52,8 @@ struct SsaCallSite {
   uint32_t sret_value_id;              // value in x8 before the call when abi.uses_x8_sret, else kNoVal
   // Inferred anonymous arguments span independent register banks; their source order is not proven.
   bool variadic_order_unknown;
+  // Stack stores alone do not establish the Darwin variadic extent.
+  bool variadic_extent_unknown;
   uint32_t variadic_arg_count;
   uint32_t variadic_arg_ids[16];
 };

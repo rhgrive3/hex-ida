@@ -316,6 +316,32 @@ static void test_variadic_darwin() {
   CHECK(s2.arg_value_ids[1] == def_at(b2.fn, 1u));
 }
 
+// An adjacent 32-bit local does not prove another Darwin argument.
+static void test_darwin_variadic_local_is_not_an_argument() {
+  const int32_t delta = 0x100;
+  const uint32_t prog[] = {
+      0xd10043ffu, enc_movz(0u, 0x700u), enc_movz(1u, 3u),
+      0xb90003e1u, enc_movz(2u, 7u), 0xb9000be2u,
+      enc_bl(delta), 0x910043ffu, enc_ret(),
+  };
+  TypeDesc args[2] = {t_ptr("const char *"), t_int("int32_t", 32u)};
+  args[1].variadic_param = true;
+  ProtoEntry e{bl_target(6u, delta), make_proto(args, 2u)};
+  e.proto.variadic = true;
+  e.proto.fixed_param_count = 1;
+  e.proto.has_return = true;
+  e.proto.ret = t_int("int32_t", 32u);
+  ProtoTable pt{&e, 1u, 0u};
+  Built b;
+  build(b, prog, 9u, false, Arm64AbiVariant::DARWIN_ARM64, &pt);
+  CHECK(b.table.count == 1u);
+  const SsaCallSite& site = b.table.sites[0];
+  CHECK(site.has_proto && site.arg_count == 2u);
+  CHECK(site.arg_value_ids[1] != kNoVal);
+  CHECK(site.variadic_extent_unknown && site.partial);
+  CHECK(site.variadic_arg_count == 0u);
+}
+
 // Inferred anonymous GP and FP arguments cannot be ordered from register banks.
 static void test_variadic_mixed_bank_order() {
   const int32_t delta = 0x100;
@@ -861,6 +887,7 @@ int main() {
   test_five_int_args(false);
   test_five_int_args(true);
   test_variadic_darwin();
+  test_darwin_variadic_local_is_not_an_argument();
   test_variadic_mixed_bank_order();
   test_doubles_and_hfa();
   test_no_proto();
