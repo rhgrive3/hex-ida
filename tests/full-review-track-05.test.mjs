@@ -12,7 +12,7 @@ import { constantComparisons } from '../js/dataflow.js';
 import { findIrConstantComparisons } from '../js/dataflow-ir-compare.js';
 import { OP } from '../js/ir.js';
 import { rangeOf, zeroExtendRange, signExtendRange, truncateRange } from '../js/decompiler/phase8/range.js';
-import { foldMagic, constNode, regNode, bin } from '../js/expr.js';
+import { buildValues, foldMagic, constNode, regNode, bin } from '../js/expr.js';
 import { eliminateAvoidableGotos } from '../js/decompiler/goto-closure.js';
 import { refineAppleSwiftDecompile } from '../js/decompiler/apple-arc-swift-pass.js';
 import { buildCfg } from '../js/cfg.js';
@@ -244,6 +244,31 @@ test('negative magic: exact factors, mixed shifts and repeated sign additions re
   const twice = foldMagic(bin('add', first, sign(p), 64));
   assert.equal(twice.op, 'add');
   assert.equal(twice.a.op === 'neg' || twice.b.op === 'neg', true);
+});
+
+test('negative high-half multiplier with add-self retains the signed /7 correction across instructions', () => {
+  const x = num => ({ k:'reg', cls:'gp', num, bits:64 });
+  const imm = value => ({ k:'imm', value });
+  const instructions = [
+    ['mov', [x(9), imm(BigInt.asIntN(64, 0x924924924924924An))]],
+    ['smulh', [x(8), x(0), x(9)]],
+    ['add', [x(8), x(8), x(0)]],
+    ['asr', [x(10), x(8), imm(2n)]],
+    ['lsr', [x(11), x(8), imm(63n)]],
+    ['add', [x(0), x(10), x(11)]],
+  ].map(([mnemonic, ops], row) => ({
+    mnemonic, ops, row, address:0x1000n + 4n * BigInt(row),
+    reads:ops.slice(1).filter(o => o.k === 'reg').map(o => 'x' + o.num),
+    writes:['x' + ops[0].num],
+  }));
+  const result = buildValues({ instructions, calls:[] }).defAt(5, 'x0');
+  assert.equal(result.op, 'sdiv');
+  assert.equal(result.b.v, 7n);
+  const magic = BigInt.asIntN(64, 0x924924924924924An);
+  for (const n of [-(1n << 63n), -15n, -7n, -1n, 0n, 1n, 7n, 15n, (1n << 63n) - 1n]) {
+    const t = ((n * magic) >> 64n) + n;
+    assert.equal((t >> 2n) + (BigInt.asUintN(64, t) >> 63n), n / 7n);
+  }
 });
 
 test('T5-M4: foldMagic does not merge mixed shr/sar shift chains into a single magic division', () => {

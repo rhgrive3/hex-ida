@@ -1642,9 +1642,10 @@ function dropSignFix(kept, signTerm) {
   if (w !== 63n && w !== 31n) return null;
   /* 符号を見ている相手は、魔法数を掛けた積でなければならない。 */
   const src = magicSource(signTerm.a);
-  // Negative-multiplier folds already incorporate the sign correction.
-  // A later addition of the same sign bit is a real operation, not a correction.
-  if (!src || src.m < 0n) return null;
+  // A negative SMULL product's recovered quotient already includes correction.
+  // SMULH + input is different: its signed high-half multiplier can be negative
+  // even though the effective multiplier is positive and needs the correction.
+  if (!src || magicProduct(signTerm.a)?.m < 0n) return null;
   /* その同じ値を割っている割り算が、残す側に本当にあることを確かめる。 */
   let hit = false;
   const want = dropSignExt(src.n);
