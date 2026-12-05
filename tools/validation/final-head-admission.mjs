@@ -348,7 +348,7 @@ export function evaluateFinalHeadAdmission({
 // ---------------------------------------------------------------------------
 
 const MAX_CHECK_RUN_PAGES = 50;
-const SWEEP_MAX_PULLS = 100;
+const SWEEP_MAX_PULLS = 256;
 // A sweep re-evaluates a PR only when CI evidence changed after the last
 // published admission (plus this margin for clock skew between GitHub
 // subsystems). Event-driven runs always evaluate.
@@ -430,7 +430,8 @@ async function readCiEvidence(github, { owner, repo, headSha }) {
 async function countUnresolvedReviewThreads(github, { owner, repo, number }) {
   let unresolved = 0;
   let cursor = null;
-  for (;;) {
+  const seenCursors = new Set();
+  for (let pageNumber = 0; pageNumber < MAX_CHECK_RUN_PAGES; pageNumber += 1) {
     const page = await github.graphql(`
       query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         repository(owner: $owner, name: $repo) {
@@ -444,12 +445,20 @@ async function countUnresolvedReviewThreads(github, { owner, repo, number }) {
       }
     `, { owner, repo, number, cursor });
     const threads = page?.repository?.pullRequest?.reviewThreads;
-    if (!threads || !Array.isArray(threads.nodes)) throw new Error('final-head-admission-review-threads-unavailable');
+    if (!threads || !Array.isArray(threads.nodes) || typeof threads.pageInfo?.hasNextPage !== 'boolean'
+      || threads.nodes.some((thread) => typeof thread?.isResolved !== 'boolean')) {
+      throw new Error('final-head-admission-review-threads-unavailable');
+    }
     unresolved += threads.nodes.filter((thread) => !thread.isResolved).length;
-    if (!threads.pageInfo?.hasNextPage) break;
-    cursor = threads.pageInfo.endCursor;
+    if (!threads.pageInfo.hasNextPage) return unresolved;
+    const nextCursor = threads.pageInfo.endCursor;
+    if (typeof nextCursor !== 'string' || !nextCursor || seenCursors.has(nextCursor) || threads.nodes.length === 0) {
+      throw new Error('final-head-admission-review-threads-cursor-invalid');
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
-  return unresolved;
+  throw new Error('final-head-admission-review-threads-page-limit');
 }
 
 function admissionConfig(owner, overrides = {}) {
@@ -494,12 +503,37 @@ async function publish(github, { owner, repo, headSha, state, description, targe
   });
 }
 
+// The caller must hold the exact-head writer lock and have a validated SHA.
+// Never replace the original evidence error with a secondary publication error.
+async function revokeAdmissionOnEvidenceError(github, { owner, repo, headSha, targetUrl }) {
+  if (!/^[0-9a-f]{40}$/i.test(string(headSha))) return;
+  try {
+    // Avoid repeated status events during persistent API outages. Only skip
+    // an identical authoritative pending status; if statuses cannot be read,
+    // still attempt to revoke any previous success.
+    const pendingResult = { state: 'pending', description: 'Admission evidence unavailable; fail-closed until re-evaluated' };
+    let statuses = [];
+    try {
+      const currentStatuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+        owner, repo, ref: headSha, per_page: 100,
+      });
+      if (Array.isArray(currentStatuses)) statuses = currentStatuses;
+    } catch { /* Cannot prove unchanged; publish pending. */ }
+    if (shouldPublishFinalHeadAdmission({ result: pendingResult, statuses })) {
+      await publish(github, { owner, repo, headSha, ...pendingResult, targetUrl });
+    }
+  } catch {
+    // A publication outage is not a success; the caller rethrows the original
+    // evidence error. The next event/sweep must retry.
+  }
+}
+
 // Evaluates one open PR and publishes hex/final-head-admission on its exact
 // head. Any failure to read evidence publishes `pending` (never leaves an
 // older success standing) and rethrows so the run is visibly red.
 export async function admitPullRequest({
   github, core, owner, repo, defaultBranch, pr, triggeringHead = null, targetUrl,
-  config = admissionConfig(owner), sweep = false,
+  config = admissionConfig(owner), planOnly = false,
 }) {
   if (!pr || pr.state !== 'open') {
     core?.info?.('No open pull request is bound to this event; nothing to admit.');
@@ -565,28 +599,23 @@ export async function admitPullRequest({
     }
     const { data: finalPr } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
     if (finalPr.state !== 'open' || finalPr.head?.sha !== headSha || finalPr.base?.ref !== defaultBranch) return { outcome: 'moved' };
-    if (shouldPublishFinalHeadAdmission({ result, statuses: evidence.statuses })) {
+    const needsPublication = shouldPublishFinalHeadAdmission({ result, statuses: evidence.statuses });
+    if (planOnly) return { outcome: needsPublication ? 'planned' : 'unchanged', result };
+    if (needsPublication) {
       await publish(github, { owner, repo, headSha, state: result.state, description: result.description, targetUrl });
     } else {
       core?.info?.('Identical authoritative admission status already exists for this exact head.');
     }
     writeSummary(core, pr, headSha, result);
-    return { outcome: 'published', result };
+    return { outcome: needsPublication ? 'published' : 'unchanged', result };
   } catch (error) {
-    try {
-      await publish(github, {
-        owner, repo, headSha, state: 'pending',
-        description: 'Admission evidence unavailable; fail-closed until re-evaluated',
-        targetUrl,
-      });
-    } catch {
-      // The original error is the actionable one; the run still fails below.
-    }
+    if (planOnly) throw error;
+    await revokeAdmissionOnEvidenceError(github, { owner, repo, headSha, targetUrl });
     throw error;
   }
 }
 
-export async function runFinalHeadAdmissionController({ github, context, core, dispatchPrNumber = '' }) {
+export async function runFinalHeadAdmissionController({ github, context, core, dispatchPrNumber = '', targetHead = null }) {
   const owner = context.repo.owner;
   const repo = context.repo.repo;
   const defaultBranch = context.payload.repository?.default_branch ?? null;
@@ -595,44 +624,25 @@ export async function runFinalHeadAdmissionController({ github, context, core, d
   const eventName = context.eventName;
   const dispatchNumber = positiveInteger(dispatchPrNumber);
 
-  if (eventName === 'schedule' || (eventName === 'workflow_dispatch' && dispatchNumber === null)) {
-    // Backstop only: events remain the primary re-evaluation path because
-    // scheduled runs can be delayed or dropped by GitHub.
-    if (!defaultBranch) throw new Error('final-head-admission-default-branch-unknown');
-    const pulls = await github.paginate(github.rest.pulls.list, {
-      owner, repo, state: 'open', base: defaultBranch, per_page: 100,
-    });
-    const errors = [];
-    const outcomes = {};
-    for (const pr of pulls.slice(0, SWEEP_MAX_PULLS)) {
-      try {
-        const { outcome } = await admitPullRequest({
-          github, core, owner, repo, defaultBranch, pr, targetUrl, config, sweep: true,
-        });
-        outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
-      } catch (error) {
-        errors.push(`#${pr.number}: ${error?.message ?? error}`);
-      }
-    }
-    if (pulls.length > SWEEP_MAX_PULLS) errors.push(`sweep capped at ${SWEEP_MAX_PULLS} of ${pulls.length} open PRs`);
-    core?.info?.(`Admission sweep: ${JSON.stringify(outcomes)}`);
-    await core?.summary?.write?.();
-    if (errors.length) throw new Error(`final-head-admission-sweep-errors: ${errors.join('; ')}`);
-    return { outcomes };
+  if (!targetHead && (eventName === 'schedule' || eventName === 'workflow_dispatch')) {
+    throw new Error('final-head-admission-requires-planned-exact-head');
   }
 
   let prNumber = null;
   let triggeringHead = null;
-  if (eventName === 'pull_request_review' || eventName === 'pull_request_review_comment') {
+  if (targetHead !== null) {
+    if (!dispatchNumber || !/^[0-9a-f]{40}$/i.test(targetHead)) throw new Error('invalid planned admission target');
+    prNumber = dispatchNumber;
+    triggeringHead = targetHead;
+  } else if (eventName === 'pull_request_review' || eventName === 'pull_request_review_comment') {
     prNumber = context.payload.pull_request?.number ?? null;
     triggeringHead = context.payload.pull_request?.head?.sha ?? null;
   } else if (eventName === 'workflow_run') {
     triggeringHead = context.payload.workflow_run?.head_sha ?? null;
     prNumber = context.payload.workflow_run?.pull_requests?.[0]?.number ?? null;
   } else if (eventName === 'status') {
+    if (isAdmissionStatus(context.payload) || isCodeRabbitStatus(context.payload)) return { outcome: 'ignored' };
     triggeringHead = context.payload.sha ?? null;
-  } else if (eventName === 'workflow_dispatch') {
-    prNumber = dispatchNumber;
   }
 
   async function findOpenPrByHeadSha(sha) {
@@ -648,7 +658,24 @@ export async function runFinalHeadAdmissionController({ github, context, core, d
 
   let pr;
   if (prNumber != null) {
-    ({ data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber }));
+    try {
+      ({ data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber }));
+      if (!pr || positiveInteger(pr.number) !== positiveInteger(prNumber)
+        || !['open', 'closed'].includes(pr.state)
+        || !/^[0-9a-f]{40}$/i.test(string(pr.head?.sha))
+        || !string(pr.base?.ref)) {
+        throw new Error('final-head-admission-pr-detail-malformed');
+      }
+    } catch (error) {
+      // The planned/event SHA is already the writer's concurrency key. On a
+      // detail-read failure revoke only that SHA, never a guessed current head.
+      // A successfully read closed/moved/retargeted PR follows the normal
+      // ignore/stale path below without writing any status.
+      if (defaultBranch && positiveInteger(prNumber) !== null) {
+        await revokeAdmissionOnEvidenceError(github, { owner, repo, headSha: triggeringHead, targetUrl });
+      }
+      throw error;
+    }
   } else {
     pr = await findOpenPrByHeadSha(triggeringHead);
   }
@@ -659,4 +686,62 @@ export async function runFinalHeadAdmissionController({ github, context, core, d
   if (outcome.result?.state === 'failure') core?.setFailed?.(outcome.result.description);
   else if (outcome.result?.state === 'pending') core?.notice?.(outcome.result.description);
   return outcome;
+}
+
+
+// Planning never writes statuses. Each selected head is re-evaluated by a
+// matrix writer holding the same concurrency group as event-driven writers.
+export async function planFinalHeadAdmissionTargets({ github, context, core, dispatchPrNumber = '' }) {
+  const { owner, repo } = context.repo;
+  const defaultBranch = context.payload.repository?.default_branch;
+  if (!defaultBranch) throw new Error('final-head-admission-default-branch-unknown');
+  const number = positiveInteger(dispatchPrNumber);
+  if (String(dispatchPrNumber).trim() && number === null) throw new Error('invalid admission PR number');
+  const listOpenPulls = () => github.paginate(github.rest.pulls.list, {
+    owner, repo, state: 'open', base: defaultBranch, per_page: 100,
+  });
+  let pulls;
+  if (number === null) {
+    pulls = await listOpenPulls();
+  } else {
+    try {
+      const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+      if (!pr || positiveInteger(pr.number) !== number
+        || !['open', 'closed'].includes(pr.state)
+        || !/^[0-9a-f]{40}$/i.test(string(pr.head?.sha)) || !string(pr.base?.ref)) {
+        throw new Error('final-head-admission-pr-detail-malformed');
+      }
+      pulls = [pr];
+    } catch (error) {
+      // Manual dispatch has no SHA until planning. Recover it only from the
+      // authoritative open-PR list; never publish from this read-only job.
+      const openPulls = await listOpenPulls();
+      if (!Array.isArray(openPulls)) throw error;
+      pulls = openPulls.filter(pr => positiveInteger(pr?.number) === number);
+      if (pulls.length !== 1) throw error;
+    }
+  }
+  if (!Array.isArray(pulls) || pulls.length > SWEEP_MAX_PULLS) throw new Error('admission planner exceeded matrix limit');
+  const targets = [];
+  const blocked = [];
+  for (const pr of pulls) {
+    if (pr.state !== 'open' || pr.base?.ref !== defaultBranch) continue;
+    const sha = pr.head?.sha;
+    if (!/^[0-9a-f]{40}$/i.test(string(sha)) || !positiveInteger(pr.number)) throw new Error('invalid admission planner head');
+    const target = { number: pr.number, sha };
+    if (number !== null) { targets.push(target); continue; }
+    try {
+      const { outcome, result } = await admitPullRequest({
+        github, owner, repo, defaultBranch, pr, planOnly: true,
+      });
+      if (result?.state === 'failure') blocked.push(pr.number);
+      if (outcome === 'planned') targets.push(target);
+    } catch (error) {
+      // Let the locked writer retry and fail closed if the API still fails.
+      core?.warning?.(`Admission evidence unavailable for #${pr.number}: ${error?.message ?? error}`);
+      targets.push(target);
+    }
+  }
+  core?.info?.(`Admission planner: ${targets.length} changed head(s); blocked PRs: ${blocked.join(', ') || '(none)'}`);
+  return targets;
 }
