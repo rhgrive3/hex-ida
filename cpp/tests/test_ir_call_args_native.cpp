@@ -727,7 +727,77 @@ static void test_variadic_proto_binding_and_call_args() {
   CHECK(fn.call_args[call.call_arg_off + 2u] == def_at(fn, 2u));
 }
 
+static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const char* name) {
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = count;
+  in.base_addr = kBase;
+  in.name = name;
+  in.name_len = static_cast<uint32_t>(std::strlen(name));
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+  return res;
+}
+
+// 13. A guessed (unprototyped) argument list ends before a register that the
+// caller did not set up: x1 still holds the first call's clobbered value, so
+// the written x2 is not a proven positional argument. No "?" argument.
+static void test_unprototyped_args_end_at_clobbered_register() {
+  const uint32_t prog[] = {
+      enc_bl(16),            // 0: x1 is call-clobbered after this call
+      enc_movz_x(0u, 0x55u), // 1
+      enc_movz_x(2u, 0x77u), // 2
+      enc_bl(32),            // 3: unprototyped
+      enc_ret(),             // 4
+  };
+  const IrV2Result res = decompile_words(prog, 5u, "hole_caller");
+  CHECK(res.validate.ok);
+  CHECK(res.validate.unknown_arg_count == 0u);
+  CHECK(!str_contains(res.text, res.text_len, "?"));
+  CHECK(str_contains(res.text, res.text_len, "0x55") || str_contains(res.text, res.text_len, "85"));
+}
+
+// 14. A q-register memory copy temporary in v0 is not a scalar FP argument of
+// a following unprototyped call; the 128-bit copy stays exact.
+static void test_unprototyped_args_skip_q_copy_temporary() {
+  const uint32_t prog[] = {
+      0x3DC00000u,  // 0: ldr q0, [x0]
+      0x3D800020u,  // 1: str q0, [x1]
+      enc_bl(16),   // 2: unprototyped
+      enc_ret(),    // 3
+  };
+  const IrV2Result res = decompile_words(prog, 4u, "qcopy_caller");
+  CHECK(res.validate.ok);
+  CHECK(res.validate.unhandled_op_count == 0u);
+  CHECK(str_contains(res.text, res.text_len, "__hex_a64_store_q"));
+}
+
+// 15. With a promoted (non-escaping) frame, the prologue spill of a
+// callee-saved register that is also read elsewhere is never loaded back:
+// it is elided instead of being printed through an undeclared entry SP.
+static void test_callee_saved_spill_of_used_register_elided() {
+  const uint32_t prog[] = {
+      0xA9BE4FF4u,  // 0: stp x20, x19, [sp, #-32]!
+      0xAA1303E0u,  // 1: mov x0, x19
+      enc_bl(16),   // 2: unprototyped
+      0xA8C24FF4u,  // 3: ldp x20, x19, [sp], #32
+      enc_ret(),    // 4
+  };
+  const IrV2Result res = decompile_words(prog, 5u, "spill_user");
+  CHECK(res.validate.ok);
+  CHECK(res.validate.undeclared_ref_count == 0u);
+  CHECK(!str_contains(res.text, res.text_len, "in_sp"));
+  CHECK(str_contains(res.text, res.text_len, "in_x19"));
+}
+
 int main() {
+  test_unprototyped_args_end_at_clobbered_register();
+  test_unprototyped_args_skip_q_copy_temporary();
+  test_callee_saved_spill_of_used_register_elided();
   test_unprototyped_6_gp_args();
   test_mixed_gp_fp_8_args();
   test_multi_reg_int128_and_hfa4();
