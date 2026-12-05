@@ -261,6 +261,26 @@ test('integer signed operations cast complete logical-shift operands at the arch
   }
 });
 
+test('left shifts and small-shift multiplication keep modular unsigned C operands', () => {
+  const input = regNode('x0');
+  for (const bits of [32, 64]) {
+    const logical = bin('shr', input, constNode(1n), bits);
+    const signed = bin('sar', logical, constNode(1n), bits);
+    const large = bin('shl', signed, constNode(BigInt(bits - 1)), bits);
+    const small = bin('shl', signed, constNode(1n), bits);
+    assert.equal(large.op, 'shl');
+    assert.equal(small.op, 'mul');
+    for (const expression of [large, small]) {
+      assert.ok(render(expression).startsWith('(uint' + bits + '_t)('), render(expression));
+    }
+    assert.equal(BigInt.asUintN(bits, 2n << BigInt(bits - 1)), 0n);
+    const divide = bin('sdiv', input, constNode(2n), bits);
+    assert.ok(render(bin('shl', divide, constNode(1n), bits)).startsWith('(uint' + bits + '_t)('));
+    const add = bin('add', divide, constNode(1n), bits);
+    assert.ok(render(add).startsWith('(uint' + bits + '_t)('), render(add));
+  }
+});
+
 test('negative magic: exact factors, mixed shifts and repeated sign additions retain their semantics', () => {
   const input = { k: 'un', op: 'sxt64', a: { k: 'un', op: 'sxt32', a: regNode('x0') } };
   const exact = bin('mul', input, constNode(-0x40000000n), 64);

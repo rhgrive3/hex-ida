@@ -237,29 +237,30 @@ export function bin(op, a, b, bits) {
   }
 
   /* ── (x * c1) * c2 → x * (c1*c2) ── */
-  if (op === 'mul' && cb != null && a.k === 'bin' && a.op === 'mul') {
+  if (op === 'mul' && cb != null && a.k === 'bin' && a.op === 'mul' && (a.bits || 64) === w) {
     const inner = constOf(a.b);
     if (inner != null) return bin('mul', a.a, constNode(wrap(inner * cb, w)), bits);
   }
   /* ── (x + c1) + c2 → x + (c1+c2) ── */
   if ((op === 'add' || op === 'sub') && cb != null && a.k === 'bin' &&
-      (a.op === 'add' || a.op === 'sub')) {
+      (a.op === 'add' || a.op === 'sub') && (a.bits || 64) === w) {
     const inner = constOf(a.b);
     if (inner != null) {
       const lhs = a.op === 'add' ? inner : -inner;
       const rhs = op === 'add' ? cb : -cb;
       const sum = wrap(lhs + rhs, w);
       if (sum === 0n) return a.a;
-      return sum > 0n ? node('bin', { op: 'add', a: a.a, b: constNode(sum) })
-        : node('bin', { op: 'sub', a: a.a, b: constNode(-sum) });
+      return node('bin', { op: sum > 0n ? 'add' : 'sub', a:a.a,
+        b:constNode(sum > 0n ? sum : -sum), ...(w === 32 ? { bits:32 } : {}) });
     }
   }
   /* ── x - (x / d) * d → x % d ── */
   if (op === 'sub' && b && b.k === 'bin' && b.op === 'mul') {
     const q = b.a, d = constOf(b.b);
     if (d != null && q && q.k === 'bin' && (q.op === 'sdiv' || q.op === 'udiv') &&
-        constOf(q.b) === d && same(q.a, a)) {
-      return node('bin', { op: q.op === 'sdiv' ? 'smod' : 'umod', a, b: constNode(d) });
+        constOf(q.b) === d && same(q.a, a) && (q.bits || 64) === w && (b.bits || 64) === w) {
+      return node('bin', { op: q.op === 'sdiv' ? 'smod' : 'umod', a, b:constNode(d),
+        ...(w === 32 ? { bits:32 } : {}) });
     }
   }
   /* Nested fixed-width division is deliberately not reassociated: the first
@@ -1809,13 +1810,20 @@ function emit(n, prec, o, depth) {
       const bits = n.bits === 32 ? 32 : 64;
       const signedOp = n.op === 'sdiv' || n.op === 'smod' || n.op === 'srem';
       const unsignedOp = n.op === 'udiv' || n.op === 'umod' || n.op === 'urem';
-      const la = n.op === 'shr'
-        ? '(uint' + bits + '_t)(' + emit(n.a, 0, o, depth + 1) + ')'
+      // LSL (including its small-shift-to-MUL rewrite) and integer
+      // multiplication are modulo 2^width, never signed C overflow.
+      // Also keep a signed arithmetic result from leaking its C type into
+      // a subsequent integer add/subtract. Leave unrelated address display
+      // alone; an address expression is not necessarily an integer value.
+      const modular = n.op === 'mul' || ((n.op === 'add' || n.op === 'sub') &&
+        (hasSignedArithmeticResult(n.a) || hasSignedArithmeticResult(n.b)));
+      const la = n.op === 'shr' || n.op === 'shl' || modular
+        ? emitIntegerOperand(n.a, bits, false, o, depth + 1)
         : signedOp || n.op === 'sar' ? emitIntegerOperand(n.a, bits, true, o, depth + 1)
         : unsignedOp ? emitIntegerOperand(n.a, bits, false, o, depth + 1)
         : emit(n.a, p, o, depth + 1);
       if (o._budget) o._budget.chars += la?.length ?? 0;
-      const rb = signedOp || unsignedOp
+      const rb = signedOp || unsignedOp || modular
         ? emitIntegerOperand(n.b, bits, signedOp, o, depth + 1)
         : emit(n.b, p + 1, o, depth + 1);
       if (o._budget) o._budget.chars += rb?.length ?? 0;
@@ -1824,6 +1832,11 @@ function emit(n, prec, o, depth) {
     }
     default: return '0 /* unknown */';
   }
+}
+
+// Detect the signed expression boundary without walking whole address DAGs.
+function hasSignedArithmeticResult(n) {
+  return n?.k === 'bin' && ['sar', 'sdiv', 'srem', 'smod'].includes(n.op);
 }
 
 // C's usual arithmetic conversions must not choose the signedness of an
@@ -1842,7 +1855,10 @@ function emitIntegerOperand(n, bits, signed, o, depth) {
 function emitUn(n, prec, o, depth) {
   const inner = emit(n.a, 11, o, depth + 1);
   switch (n.op) {
-    case 'neg': return inner.startsWith('-') ? '-(' + inner + ')' : '-' + inner;
+    case 'neg':
+      // Negating a signed minimum is undefined in C; the machine wraps.
+      if (hasSignedArithmeticResult(n.a)) return '-(uint64_t)(' + inner + ')';
+      return inner.startsWith('-') ? '-(' + inner + ')' : '-' + inner;
     case 'fneg': return inner.startsWith('-') ? '-(' + inner + ')' : '-' + inner;
     case 'fabs': return 'fabs(' + emit(n.a, 0, o, depth + 1) + ')';
     case 'not': return '~' + inner;
