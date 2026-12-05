@@ -1499,9 +1499,26 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     if (umov && (((w >> 30u) & 1u) != (size_bits == 8u))) return false;
   }
 
-  // Additional real-binary AdvSIMD / NEON instructions (UMOV/SMOV/INS, EXT, USHLL/SLI,
+  if ((w & 0xBFE0FC00u) == 0x0E002C00u) {  // SMOV (signed element to GP)
+    const uint32_t imm5 = (w >> 16u) & 31u;
+    const uint8_t wbits = ((w >> 30u) & 1u) ? 64u : 32u;
+    const uint8_t size = (imm5 & 1u) ? 0u : (imm5 & 2u) ? 1u : (imm5 & 4u) ? 2u : 3u;
+    if (size == 3u) return false;
+    const uint8_t element = uint8_t{8u} << size;
+    if (element >= wbits) return false;
+    d->kind = DEC_SIMD_SMOV;
+    d->width = wbits;
+    d->aux = element;
+    d->aux2 = static_cast<uint8_t>((imm5 >> (size + 1u)) * element);
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // Additional real-binary AdvSIMD / NEON instructions (UMOV/INS, EXT, USHLL/SLI,
   // CMHI, LD1/LD2/ST1/ST2) preserved as DEC_NEON_OPAQUE (fail-closed in SSA).
-  if ((w & 0x9FE08400u) == 0x0E000400u ||  // AdvSIMD copy (UMOV/SMOV/INS)
+  if ((w & 0x9FE08400u) == 0x0E000400u ||  // AdvSIMD copy (UMOV/INS)
       (w & 0xBFE08400u) == 0x2E000000u ||  // AdvSIMD extract (EXT)
       (w & 0x9F800400u) == 0x0F000400u ||  // AdvSIMD shift by immediate (USHLL/SLI/SRI/...)
       (w & 0x9F200400u) == 0x0E200400u ||  // AdvSIMD three same (CMHI/BIT/BIF/BSL/...)

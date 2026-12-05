@@ -26,6 +26,8 @@ enum IrNeonSubop : uint8_t {
   IR_NEON_DUP_GEN = 16,
   IR_NEON_DUP_ELEM = 17,
   IR_NEON_MOVI = 32,
+  // Scalar SMOV with proven GP-backed storage: imm=[raw width:element width:bit offset].
+  IR_NEON_SMOV_PROVEN_GP = 33,
 };
 
 // Subop encodings for OP_SYS_INTRINSIC

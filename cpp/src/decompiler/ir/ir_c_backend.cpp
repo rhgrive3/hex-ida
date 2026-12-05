@@ -723,15 +723,19 @@ struct LoweringCtx {
     if (const PromotedStackSlot* slot = find_stack_slot(addr_val)) {
       return builder->make_var(hex::StringView(slot->name, slot->name_len), slot->type, pc, blk);
     }
+    const auto original_byte_lvalue = [&]() {
+      CExpr* addr = build_val_expr(addr_val, depth + 1u);
+      CExpr* ptr = required_cast(CType::ptr_to(elem_ty), addr, pc, blk);
+      return builder->make_deref(ptr, elem_ty, pc, blk);
+    };
+    const auto pointer_index = [](const CExpr* expr) {
+      return expr && (expr->type.kind == CTYPE_PTR || expr->type.ptr_depth > 0u);
+    };
     if (ptr_accesses && inst_idx < inst_count) {
       const PtrAccessInfo& pa = ptr_accesses[inst_idx];
-      if (pa.index_unwrapped) {
-        // Array recognition strips index extensions. Lower the original
-        // byte address rather than indexing by the full register value.
-        CExpr* addr = build_val_expr(addr_val, depth + 1u);
-        CExpr* ptr = required_cast(CType::ptr_to(elem_ty), addr, pc, blk);
-        return builder->make_deref(ptr, elem_ty, pc, blk);
-      }
+      // Array recognition strips index extensions. Lower the original
+      // byte address rather than indexing by the full register value.
+      if (pa.index_unwrapped) return original_byte_lvalue();
       if (pa.kind == PTR_EXPR_ARRAY_INDEX && pa.base_val != kNoVal && pa.index_val != kNoVal) {
         uint32_t base_id = pa.base_val;
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
@@ -745,6 +749,9 @@ struct LoweringCtx {
           base_id = pa.index_val;
           base_is_ptr = true;
         }
+        // A register inferred to be a pointer in another use is still an
+        // integer byte offset in the original address calculation.
+        if (pointer_index(idx)) return original_byte_lvalue();
         const bool exact_scale = (pa.scale == 0u || pa.scale == static_cast<uint32_t>(mem_bytes));
         const IrVarNameEntry* base_ve = name_table ? name_table->find_var_by_inst(base_id) : nullptr;
         const bool user_named_exact =
@@ -807,6 +814,7 @@ struct LoweringCtx {
         if (fname && fname[0] != '\0') {
           CExpr* base = build_val_expr(pa.base_val, depth + 1u);
           CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
+          if (pointer_index(idx)) return original_byte_lvalue();
           CExpr* elem = builder->make_index(base, idx, CType::unknown(), pc, blk);
           return builder->make_field(elem, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
                                      false, elem_ty, pc, blk);
@@ -1968,6 +1976,35 @@ struct LoweringCtx {
       case OP_ATOMIC_CAS:
       case OP_NEON_INTRINSIC:
       case OP_SYS_INTRINSIC: {
+        if (ins.op == OP_NEON_INTRINSIC && ins.subop == IR_NEON_SMOV_PROVEN_GP) {
+          const uint32_t shift = static_cast<uint32_t>(ins.imm & 0xffu);
+          const uint32_t element = static_cast<uint32_t>((ins.imm >> 8u) & 0xffu);
+          const uint8_t raw_width = static_cast<uint8_t>((ins.imm >> 16u) & 0xffu);
+          const uint32_t raw = ins.src0;
+          if ((ins.imm >> 24u) != 0u || ins.reg_class != REG_CLASS_GP ||
+              (ins.width != 32u && ins.width != 64u) || (raw_width != 32u && raw_width != 64u) ||
+              (element != 8u && element != 16u && element != 32u) || element >= ins.width ||
+              shift % element != 0u || shift + element > raw_width ||
+              raw >= inst_count || insts[raw].dead || insts[raw].reg_class != REG_CLASS_GP ||
+              (insts[raw].op != OP_PARAM && insts[raw].op != OP_CONST)) {
+            if (unhandled_op_count) ++*unhandled_op_count;
+            return make_var_for_inst(idx, pc, blk);
+          }
+          const CType u64 = CType::u(64u);
+          const CType i64 = CType::i(64u);
+          const auto k = [&](uint64_t v) { return builder->make_const_int(v, u64, false, false, pc, blk); };
+          const uint64_t sign = uint64_t{1u} << (element - 1u);
+          CExpr* bits = required_cast(u64, gp_word_operand(raw, raw_width, pc, blk, depth + 1u), pc, blk);
+          if (shift) bits = builder->make_binary(CBIN_SHR, bits, k(shift), u64, pc, blk);
+          CExpr* low = builder->make_binary(CBIN_BIT_AND, bits, k((uint64_t{1u} << element) - 1u),
+                                            u64, pc, blk);
+          // Both operands and the difference fit in int64_t, with no signed narrowing.
+          CExpr* sign_value = builder->make_const_int(sign, i64, true, false, pc, blk);
+          CExpr* biased = builder->make_binary(CBIN_BIT_XOR, required_cast(i64, low, pc, blk),
+                                               sign_value, i64, pc, blk);
+          CExpr* result = builder->make_binary(CBIN_SUB, biased, sign_value, i64, pc, blk);
+          return ins.width == 64u ? result : required_cast(CType::u(32u), result, pc, blk);
+        }
         if (ins.op == OP_NEON_INTRINSIC && ins.subop == IR_NEON_MOVI &&
             vec128_wide && vec128_wide[idx]) {
           if (CExpr* value = build_q_movi(ins)) return value;

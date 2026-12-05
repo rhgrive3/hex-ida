@@ -22,7 +22,8 @@ alignas(64) uint8_t output[4u * 1024u * 1024u];
 
 template <size_t N>
 std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_success = true,
-                      const char* declared_return = nullptr) {
+                      const char* declared_return = nullptr,
+                      const hex::decompiler::UserDecompileContext* ctx = nullptr) {
   hex::Arena sa, oa;
   sa.init_fixed(scratch, sizeof(scratch));
   oa.init_fixed(output, sizeof(output));
@@ -33,6 +34,7 @@ std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_
   in.name = name;
   in.name_len = std::strlen(name);
   in.emit_stdint_header = true;
+  in.user_ctx = ctx;
   static hex::decompiler::UserDecompileContext user{};
   if (declared_return) {
     user.reset();
@@ -68,7 +70,8 @@ std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_
     }
     return {};
   }
-  if (status != HEX_OK || res.loss_flags != 0 || !res.text || !res.text_len) {
+  if (status != HEX_OK || res.loss_flags != 0 || !res.text || !res.text_len ||
+      (ctx && !res.user_ctx_applied)) {
     std::fprintf(stderr, "%s: status %d stage %d loss %u\n", name, status,
                  res.failed_stage, res.loss_flags);
     std::abort();
@@ -206,6 +209,12 @@ int main() {
   const uint32_t fixed_u64_d[] = {0x9e43fc00u, 0xd65f03c0u};  // ucvtf d0,x0,#1
   const uint32_t fixed_invalid_w[] = {0x1e024000u, 0xd65f03c0u}; // W permits only 1–32 fractional bits
   const uint32_t fixed_inverse[] = {0x1e18e000u, 0xd65f03c0u}; // FP→fixed remains unsupported
+  const uint32_t smov_x[] = {0x9e670000u, 0x4e072c00u, 0xd65f03c0u};  // fmov d0,x0; smov x0,v0.b[3]
+  const uint32_t smov_w_to_x[] = {0x9e670000u, 0x0e072c00u, 0x91000400u, 0xd65f03c0u};  // smov w0; add x0,#1
+  const uint32_t smov_livein[] = {0x4e072c00u, 0xd65f03c0u};
+  const uint32_t smov_q_load[] = {0x3dc00000u, 0x4e072c00u, 0xd65f03c0u};
+  decompile(smov_livein, "smov_livein", false);
+  decompile(smov_q_load, "smov_q_load", false);
   decompile(fixed_invalid_w, "fixed_invalid_w", false);
   decompile(fixed_inverse, "fixed_inverse", false);
   decompile(unknown_carry, "unknown_carry", false);
@@ -285,6 +294,29 @@ uint64_t __hex_ror64(uint64_t x, uint64_t n) {
   append_indexed(scaled_lslx, "scaled_lslx", false);
   append_indexed(byte_sxtw, "byte_sxtw", true);
   append_indexed(byte_uxtw, "byte_uxtw", true);
+  // Both operands can be inferred as pointers from their other uses.
+  // These controls compile as standalone C; arbitrary pointer sums are not executed.
+  const uint32_t dual_ptr[] = {0xf9400023u, 0xf8617800u, 0xca030000u, 0xd65f03c0u};
+  const uint32_t dual_ptr_base[] = {0xf9400023u, 0xf9400004u, 0xf8617800u, 0xca030000u,
+                                    0xca040000u, 0xd65f03c0u};
+  text += decompile(dual_ptr, "dual_ptr");
+  text += decompile(dual_ptr_base, "dual_ptr_base");
+  // A named field is no reason to turn a pointer-valued machine index
+  // into a C array subscript. Compile this fixture, but do not invoke it.
+  const uint32_t dual_named[] = {0xf9400023u, 0x8b011004u, 0xf9400480u, 0xca030000u, 0xd65f03c0u};
+  static hex::decompiler::UserDecompileContext field_ctx{};
+  field_ctx.reset();
+  if (field_ctx.add_struct_field("Record", 6u, 8u, "payload", 7u, "uint64_t", 8u, 8u) != HEX_OK ||
+      field_ctx.bind_var_struct("a1", 2u, "Record", 6u) != HEX_OK) {
+    std::fputs("could not install named-index fixture metadata\n", stderr);
+    std::abort();
+  }
+  text += R"c(
+#include <stddef.h>
+typedef struct { uint64_t reserved; uint64_t payload; } Record;
+_Static_assert(sizeof(Record) == 16 && offsetof(Record, payload) == 8, "Record ABI layout");
+)c";
+  text += decompile(dual_named, "dual_named", true, nullptr, &field_ctx);
   // Existing source symbols must not act as the semantics of raw REV.
   text += R"c(
 static unsigned rev_whole_external_calls;
@@ -380,6 +412,8 @@ static uint64_t rbit_ref(uint64_t x, unsigned width) {
   text += decompile(bfm_x_nonwrap, "bfm_x_nonwrap");
   text += decompile(bfm_x_wrap, "bfm_x_wrap");
   text += decompile(bfm_x_full, "bfm_x_full");
+  text += decompile(smov_x, "smov_x");
+  text += decompile(smov_w_to_x, "smov_w_to_x");
   text += R"c(
 static uint32_t bits32(float x) { uint32_t b; memcpy(&b, &x, sizeof b); return b; }
 static uint64_t bits64(double x) { uint64_t b; memcpy(&b, &x, sizeof b); return b; }
@@ -393,6 +427,12 @@ static uint64_t bfm_reference(unsigned width, uint64_t dst, uint64_t src, unsign
     return result;
 }
 int main(void) {
+    for (uint32_t b = 0u; b < 256u; ++b) {
+        const uint64_t x = UINT64_C(0xaabbccdd00112233) | ((uint64_t)b << 24);
+        const int64_t expected = b < 128u ? (int64_t)b : (int64_t)b - 256;
+        if (smov_x(x) != expected) return 1;
+        if ((uint64_t)smov_w_to_x(x) != (uint64_t)(uint32_t)expected + UINT64_C(1)) return 1;
+    }
     const uint64_t v[] = {0, 1, 0x7fffffff, 0x80000000, 0xffffffff,
                           0x100000000, 0x7fffffffffffffff, 0x8000000000000000ull, UINT64_MAX};
     const unsigned n = sizeof(v) / sizeof(v[0]);

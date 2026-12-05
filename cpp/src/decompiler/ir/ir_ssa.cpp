@@ -574,6 +574,9 @@ static void collect_block_slot_defs(
             d.subop >= FP_SCVTF_VEC) mark_vec(d.rd);
         else mark_gp(d.rd);
         break;
+      case DEC_SIMD_SMOV:
+        mark_gp(d.rd);
+        break;
       case DEC_FP_MOV:
         if (d.subop == FP_MOV_TO_GP) mark_gp(d.rd);
         else mark_vec(d.rd);
@@ -2573,6 +2576,43 @@ HexStatus build_arm64_ssa(
                   if (d.rd == 0u) any_x0_written = true;
                 }
               }
+              break;
+            }
+
+            case DEC_SIMD_SMOV: {
+              const uint32_t end = static_cast<uint32_t>(d.aux2) + d.aux;
+              // Only D8–D15's low half can be proved live across an AAPCS64 call.
+              const uint32_t vector = read_vec(d.rn, end <= 64u ? 64u : 128u);
+              if (vector >= out->num_insts) return HEX_ERR_UNSUPPORTED;
+              const IrInst& def = out->insts[vector];
+              const uint8_t raw_width = def.width;
+              if (def.dead || def.reg_class != REG_CLASS_VEC || def.op != OP_FP_MOV ||
+                  def.subop != FP_MOV_FROM_GP || (raw_width != 32u && raw_width != 64u) ||
+                  def.imm != raw_width || def.vec_subview != (raw_width == 32u ? VEC_SUB_S : VEC_SUB_D) ||
+                  def.src0 >= out->num_insts) return HEX_ERR_UNSUPPORTED;
+              const uint32_t raw = def.src0;
+              const IrInst& value = out->insts[raw];
+              if (value.dead || value.reg_class != REG_CLASS_GP ||
+                  (value.op != OP_PARAM && value.op != OP_CONST)) return HEX_ERR_UNSUPPORTED;
+              // Scalar FMOV from GP zeroes all vector bits above the written S/D view.
+              // No other vector producer is covered by this proof.
+              if (d.aux2 < raw_width && end > raw_width) return HEX_ERR_UNSUPPORTED;
+              if (d.rd >= kNumGpRegs) break;
+              uint32_t result = kNoVal;
+              if (d.aux2 >= raw_width) {
+                result = make_const(b, d.width, 0ULL, d.pc);
+              } else {
+                IrInst lane = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                lane.reg_class = REG_CLASS_GP;
+                lane.is_signed_hint = d.width == 64u ? 1u : 0u;
+                lane.subop = IR_NEON_SMOV_PROVEN_GP;
+                lane.src0 = raw;
+                lane.imm = (static_cast<uint64_t>(raw_width) << 16u) |
+                           (static_cast<uint64_t>(d.aux) << 8u) | d.aux2;
+                result = add_inst(*out, lane);
+              }
+              if (result == kNoVal || !set_slot(reg_slot_gp(d.rd), result)) return HEX_ERR_OOM;
+              if (d.rd == 0u) any_x0_written = true;
               break;
             }
 

@@ -103,6 +103,7 @@ enum DecKind : uint8_t {
   DEC_CLREX,        // CLREX {#imm}, clears the local exclusive monitor
 
   DEC_ADD_CARRY,    // subop: 0=ADC, 1=SBC; carry is read from NZCV
+  DEC_SIMD_SMOV,    // GP result width; aux=element width, aux2=bit offset in Vn.
 
   // Compatibility aliases matching arm64_ir_pipeline.cpp naming
   DK_INVALID = DEC_INVALID,
