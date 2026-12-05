@@ -243,6 +243,56 @@ static void test_switch_case_default() {
   assert(contains(pr.text, "break;\n"));
 }
 
+static void test_switch_merge_inside_while_inf(bool merge_exits_loop) {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  CExpr* i = b.make_var("i", CType::u(32u), 0x5100ULL, 0u);
+  CExpr* c0 = b.make_const_int(0ULL, CType::u(32u));
+  CExpr* c1 = b.make_const_int(1ULL, CType::u(32u));
+  CExpr* c4 = b.make_const_int(4ULL, CType::u(32u));
+  CStmt* init[] = {b.make_assign(i, c0, CASSIGN_EQ, 0x5100ULL, 0u)};
+  CStmt* step[] = {b.make_assign(i, c1, CASSIGN_ADD, 0x5110ULL, 1u)};
+  CExpr* done = b.make_compare(CCMP_GE, i, c4, 0x5114ULL, 1u);
+  StructurerSwitchTarget exit_targets[] = {{1, 2}, {2, 3}};
+  StructurerSwitchTarget local_targets[] = {{1, 3}, {2, 4}};
+  // Case 1 continues the enclosing loop; case 2/default exit it.
+  StructurerBlock shared_exit[] = {
+      {0u, 0x5100ULL, 0x5104ULL, init, 1u, TERM_BR, nullptr, nullptr, 1, -1},
+      {1u, 0x5110ULL, 0x5114ULL, step, 1u, TERM_SWITCH, i, nullptr, -1, -1, exit_targets, 2u, 3},
+      {2u, 0x5120ULL, 0x5124ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 1, -1},
+      {3u, 0x5130ULL, 0x5134ULL, nullptr, 0u, TERM_RET, nullptr, i, -1, -1},
+  };
+  // The switch converges at B5, which repeats; only the header can exit.
+  StructurerBlock local_merge[] = {
+      {0u, 0x5100ULL, 0x5104ULL, init, 1u, TERM_BR, nullptr, nullptr, 1, -1},
+      {1u, 0x5110ULL, 0x5114ULL, step, 1u, TERM_COND_FLAG, done, nullptr, 6, 2},
+      {2u, 0x5120ULL, 0x5124ULL, nullptr, 0u, TERM_SWITCH, i, nullptr, -1, -1, local_targets, 2u, 5},
+      {3u, 0x5130ULL, 0x5134ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 5, -1},
+      {4u, 0x5140ULL, 0x5144ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 5, -1},
+      {5u, 0x5150ULL, 0x5154ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 1, -1},
+      {6u, 0x5160ULL, 0x5164ULL, nullptr, 0u, TERM_RET, nullptr, i, -1, -1},
+  };
+  const StructurerResult sr = structure_cfg(b, {merge_exits_loop ? shared_exit : local_merge,
+                                                 merge_exits_loop ? 4u : 7u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto);
+  assert(sr.num_while == 1u && sr.num_switch == 1u && sr.num_break == (merge_exits_loop ? 2u : 3u));
+  assert(sr.root_block && sr.root_block->stmt_count == 3u);
+  assert(sr.root_block->stmts[2]->kind == CSTMT_RETURN);
+  const CStmt* loop = sr.root_block->stmts[1];
+  const uint32_t sw_index = merge_exits_loop ? 1u : 2u;
+  assert(loop->kind == CSTMT_WHILE && loop->body->stmt_count == sw_index + 2u);
+  const CStmt* sw = loop->body->stmts[sw_index];
+  assert(sw->kind == CSTMT_SWITCH && sw->case_count == 2u);
+  assert(sw->cases[0].body->stmt_count == 1u);
+  assert(sw->cases[0].body->stmts[0]->kind == (merge_exits_loop ? CSTMT_CONTINUE : CSTMT_BREAK));
+  assert(sw->cases[1].body->stmt_count == 1u && sw->cases[1].body->stmts[0]->kind == CSTMT_BREAK);
+  // Only the shared exit gets an unconditional break at loop-body level.
+  assert(loop->body->stmts[sw_index + 1u]->kind == (merge_exits_loop ? CSTMT_BREAK : CSTMT_CONTINUE));
+}
+
 static void test_irreducible_cfg_degrades_to_goto() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -520,6 +570,8 @@ int main() {
   test_do_while_loop();
   test_for_loop_recovery();
   test_switch_case_default();
+  test_switch_merge_inside_while_inf(true);
+  test_switch_merge_inside_while_inf(false);
   test_irreducible_cfg_degrades_to_goto();
   test_budget_and_depth_degrade_to_goto();
   test_two_run_byte_determinism();

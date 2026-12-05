@@ -1134,6 +1134,14 @@ class CfgStructurer {
         int32_t merge = ipdom_[cur];
         if (merge < 0) merge = stop_block;
         if (!structure_switch(blk, merge, loop_header, loop_exit, depth + 1u, out)) return false;
+        if (loop_exit >= 0 && merge == loop_exit && merge == stop_block) {
+          // Case breaks leave only the switch. Fallthrough from this switch
+          // reaches the enclosing loop's exit, not its next iteration.
+          CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
+          if (!brk || !out.push_back(brk)) return false;
+          ++stats_.num_break;
+          return true;
+        }
         cur = merge;
         continue;
       }

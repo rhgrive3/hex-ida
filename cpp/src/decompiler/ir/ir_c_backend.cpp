@@ -1970,11 +1970,16 @@ struct LoweringCtx {
       }
 
       case OP_ROR: {
-        // ROR x, n == (x >> n) | (x << (w - n)), in the unsigned type of width w.
-        const uint8_t w = (ins.width == 32u) ? 32u : 64u;
-        const CType uty = CType::u(w);
+        const uint8_t w = ins.width;
         const uint32_t sid = follow_copies(insts, inst_count, ins.src1);
-        if (sid != kNoVal && sid < inst_count && insts[sid].op == OP_CONST) {
+        if (ins.reg_class != REG_CLASS_GP || (w != 32u && w != 64u) ||
+            follow_copies(insts, inst_count, ins.src0) >= inst_count || sid >= inst_count) {
+          if (unhandled_op_count) ++*unhandled_op_count;
+          return make_var_for_inst(idx, pc, blk);
+        }
+        const CType uty = CType::u(w);
+        // Keep the existing immediate lowering, including the shift-zero case.
+        if (insts[sid].op == OP_CONST) {
           const uint64_t n = insts[sid].imm & (w - 1u);
           CExpr* x = builder->make_cast(uty, build_val_expr(ins.src0, depth + 1u), pc, blk);
           if (n == 0u) return x;
@@ -1983,9 +1988,23 @@ struct LoweringCtx {
           CExpr* hi = builder->make_binary(CBIN_SHL, x2, builder->make_const_int(w - n, uty, false, false, pc, blk), uty, pc, blk);
           return builder->make_binary(CBIN_BIT_OR, lo, hi, uty, pc, blk);
         }
-        const char* fn = (w == 32u) ? "__hex_ror32" : "__hex_ror64";
-        CExpr* args[2] = {build_val_expr(ins.src0, depth + 1u), build_val_expr(ins.src1, depth + 1u)};
-        return builder->make_call(hex::StringView(fn, cstr_len_bounded(fn, 32u)), args, 2u, uty, pc, blk);
+        // Repeat x in both halves of a double-width unsigned word and then
+        // shift a single window into its low half. The largest product fits
+        // exactly, the count is 0..w-1, and neither input is evaluated twice.
+        const CType wide_ty = CType::u(w == 32u ? 64u : 128u);
+        const auto literal = [&](uint64_t value) {
+          return builder->make_const_int(value, uty, false, false, pc, blk);
+        };
+        CExpr* x = gp_word_operand(ins.src0, w, pc, blk, depth + 1u);
+        CExpr* count = gp_word_operand(ins.src1, w, pc, blk, depth + 1u);
+        count = builder->make_binary(CBIN_BIT_AND, count, literal(w - 1u), uty, pc, blk);
+        CExpr* high_one = builder->make_binary(
+            CBIN_SHL, required_cast(wide_ty, literal(1u), pc, blk), literal(w), wide_ty, pc, blk);
+        CExpr* repeat_factor = builder->make_binary(CBIN_BIT_OR, high_one, literal(1u), wide_ty, pc, blk);
+        CExpr* doubled = builder->make_binary(
+            CBIN_MUL, required_cast(wide_ty, x, pc, blk), repeat_factor, wide_ty, pc, blk);
+        CExpr* window = builder->make_binary(CBIN_SHR, doubled, count, wide_ty, pc, blk);
+        return required_cast(uty, window, pc, blk);
       }
 
       case OP_CLZ:

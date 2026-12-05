@@ -131,6 +131,9 @@ int main() {
   const uint32_t q_zero[] = {0x6f00e400u, 0xad000000u, 0xd65f03c0u};
   const uint32_t q_mix[] = {0x3dc00020u, 0x3d800000u, 0x9e660000u, 0xd65f03c0u};
   const uint32_t word_wrap[] = {0x0b020449u, 0x8b090000u, 0xd65f03c0u};
+  const uint32_t ror_w[] = {0x1ac12c00u, 0xd65f03c0u}; // ror w0,w0,w1
+  const uint32_t ror_x[] = {0x9ac12c00u, 0xd65f03c0u}; // ror x0,x0,x1
+  const uint32_t ror_load[] = {0xf9400000u, 0xf9400021u, 0x9ac12c00u, 0xd65f03c0u};
   // The live value in x0 is an address even though the untyped function's
   // recovered prototype is a GP return. Do not rely on implicit C conversion.
   const uint32_t store_return_address[] = {0x91002000u, 0xf9000001u, 0xd65f03c0u};
@@ -189,6 +192,23 @@ uint64_t __hex_bfm64(uint64_t d, uint64_t n, unsigned r, unsigned s) {
   text += decompile(q_copy, "q_copy");
   text += decompile(q_zero, "q_zero");
   text += decompile(word_wrap, "word_wrap");
+  // The real source symbols must not supply the semantics of an instruction.
+  text += R"c(
+static unsigned external_ror_calls;
+uint32_t __hex_ror32(uint64_t x, uint64_t n) {
+    (void)x; (void)n;
+    ++external_ror_calls;
+    return UINT32_C(0x12345678);
+}
+uint64_t __hex_ror64(uint64_t x, uint64_t n) {
+    (void)x; (void)n;
+    ++external_ror_calls;
+    return UINT64_C(0x123456789abcdef0);
+}
+)c";
+  text += decompile(ror_w, "ror_w");
+  text += decompile(ror_x, "ror_x");
+  text += decompile(ror_load, "ror_load");
   text += decompile(store_return_address, "store_return_address");
   text += decompile(store_return_address, "store_return_pointer", true, "void *");
   text += decompile(store_return_low_address, "store_return_low_address");
@@ -234,6 +254,23 @@ int main(void) {
         assert((uint64_t)ngc(a, b, x, y) == 0 - y - (a < b));
         assert((uint64_t)word_wrap(a, b, x) == a + (uint32_t)((uint32_t)x * 3u));
     }
+    for (unsigned i = 0; i < n; ++i) {
+        for (unsigned j = 0; j < 128 + n; ++j) {
+            uint64_t count = j < 128 ? j : v[j - 128];
+            const unsigned cw = count & 31, cx = count & 63;
+            const uint32_t w = (uint32_t)v[i];
+            uint64_t x = v[i];
+            const uint32_t rw = cw ? (w >> cw) | (w << (32 - cw)) : w;
+            const uint64_t rx = cx ? (x >> cx) | (x << (64 - cx)) : x;
+            assert((uint32_t)ror_w(x, count) == rw);
+            assert((uint64_t)ror_x(x, count) == rx);
+            assert((uint64_t)ror_load(&x, &count) == rx);
+        }
+    }
+    assert(external_ror_calls == 0);
+    assert(__hex_ror32(0, 0) == UINT32_C(0x12345678));
+    assert(__hex_ror64(0, 0) == UINT64_C(0x123456789abcdef0));
+    assert(external_ror_calls == 2);
     unsigned char src[35], dst[35], expected[35];
     for (unsigned i = 0; i < sizeof(src); ++i) src[i] = i + 1;
     memset(dst, 0xcc, sizeof(dst));
