@@ -4,8 +4,8 @@
 
 ## 1. 統合 C++20/WASM エンジン (`wasm/hex_engine.wasm`)
 
-- **成果物**: `wasm/hex_engine.wasm`（2,951,806 bytes / 2.82 MiB、gzip-9 1,012,759 bytes（約 989 KiB）、main @ 6ab8cfd で計測）および Base64 埋め込みラッパー `js/core/hex-engine-wasm.js`
-- **ビルド構成**: Freestanding C++20（翻訳単位の一覧は `scripts/build-wasm.mjs`・299 エクスポート [1 memory + 298 functions]・0 外部インポート・初期線形メモリ 11.81 MiB [189 pages]、最大 64 MiB [1024 pages]・Emscripten 不使用）
+- **成果物**: `wasm/hex_engine.wasm`（3,061,192 bytes / 2.92 MiB、gzip-9 1,114,617 bytes（約 1,088 KiB）。main @ 9714513 で 2026-12-05 に計測。wasm の最後の再ビルドは #9988 `089e621`。計測方法: Node 22 で `fs.readFileSync` の長さ、`zlib.gzipSync(buf, { level: 9 })` の長さ、`WebAssembly.Module.exports/imports`、memory セクション（id 5）の limits を直接読む。`docs/generated/facts.json` の値と一致）および Base64 埋め込みラッパー `js/core/hex-engine-wasm.js`
+- **ビルド構成**: Freestanding C++20（翻訳単位の一覧は `scripts/build-wasm.mjs`・304 エクスポート [1 memory + 303 functions]・0 外部インポート・初期線形メモリ 10.44 MiB [167 pages]、最大 64 MiB [1024 pages]・Emscripten 不使用）
 - **ABI バージョン**: `0x00010000`（[`ABI.md`](ABI.md)）
 - **実行方針**: C++20/WASM エンジン（`wasm/hex_engine.wasm`）を唯一のプライマリ実行エンジン（WASM-first）とし、JS フォールバックおよび 0-diff パリティ制約を持たない
 
