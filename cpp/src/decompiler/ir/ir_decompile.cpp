@@ -189,6 +189,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
                          in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
   ssa_opts.is_swift_abi = in.swift_abi;
   ssa_opts.run_optimize = true;
+  ssa_opts.preserve_unprototyped_call_args = true;
   ssa_opts.call_arg_roots = resolve_call_arg_roots;
   ssa_opts.call_arg_roots_user = &root_ctx;
 
@@ -227,6 +228,13 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->status = abi_st;
     out->failed_stage = (abi_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
     return abi_st;
+  }
+
+  const HexStatus attach_st = attach_call_args_to_ssa(scratch_arena, fn, table);
+  if (attach_st != HEX_OK) {
+    out->status = attach_st;
+    out->failed_stage = (attach_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
+    return attach_st;
   }
 
   // (4) Resolve callee names and build TypePropConfig::call_sites + merged TilSymbolTable.
@@ -333,6 +341,31 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     }
 
     meta_count = build_type_call_site_meta(table, callee_names, metas, table.count);
+    for (uint32_t i = 0u; i < meta_count; ++i) {
+      const SsaCallSite& s = table.sites[i];
+      if (!s.has_proto) continue;
+      IrCallSiteMeta& m = metas[i];
+      m.has_abi_args = 1u;
+      m.has_abi_ret = 1u;
+      m.ret_kind = static_cast<uint8_t>(s.abi.ret.kind);
+      const uint8_t rcnt = s.ret_value_count < kIrCallMaxPieces
+                               ? static_cast<uint8_t>(s.ret_value_count)
+                               : static_cast<uint8_t>(kIrCallMaxPieces);
+      m.ret_value_count = rcnt;
+      for (uint8_t p = 0u; p < rcnt; ++p) {
+        m.ret_value_ids[p] = s.ret_value_ids[p];
+      }
+      m.sret_value_id = s.sret_value_id;
+      for (uint32_t a = 0u; a < m.arg_count && a < HEX_TIL1_MAX_ARITY; ++a) {
+        const uint8_t pc = s.abi.args[a].reg_count < kIrCallMaxPieces
+                               ? s.abi.args[a].reg_count
+                               : static_cast<uint8_t>(kIrCallMaxPieces);
+        m.arg_piece_counts[a] = pc;
+        for (uint8_t p = 0u; p < pc; ++p) {
+          m.arg_piece_ssa_ids[a][p] = s.arg_piece_value_ids[a][p];
+        }
+      }
+    }
   }
 
   if (!consume_stage_budget(in.budget, fn.num_insts > 0u ? fn.num_insts : 1u, out)) {
@@ -396,6 +429,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_in.inst_cap = fn.inst_cap;
   backend_in.phi_args = fn.phi_args;
   backend_in.phi_arg_count = fn.num_phi_args;
+  backend_in.call_args = fn.call_args;
+  backend_in.call_arg_count = fn.num_call_args;
   backend_in.block_terms = fn.terms;
   backend_in.block_count = fn.num_blocks;
   backend_in.entry_block = 0u;

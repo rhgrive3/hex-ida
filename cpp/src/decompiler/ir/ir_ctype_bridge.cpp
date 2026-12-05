@@ -67,14 +67,29 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
       out = CType::ptr_to(CType::void_t());
       break;
 
-    case TypeKind::STRUCT_OFFSET:
-      if (t.bit_width == 8u || t.bit_width == 16u ||
-          t.bit_width == 32u || t.bit_width == 64u) {
-        out = CType::u(static_cast<uint8_t>(t.bit_width));
+    case TypeKind::STRUCT_OFFSET: {
+      if (t.struct_offset == 0 && t.name_len > 0u) {
+        CType base = CType::void_t();
+        const uint32_t max_len = HEX_USER_CTX_TYPE_CAP - 1u;
+        uint32_t len = (t.name_len <= max_len) ? static_cast<uint32_t>(t.name_len) : max_len;
+        while (len > 0u && (t.name[len - 1u] == ' ' || t.name[len - 1u] == '\t' || t.name[len - 1u] == '*')) {
+          --len;
+        }
+        const hex::StringView cloned = builder.clone_str(hex::StringView(t.name, len));
+        if (!cloned.empty()) {
+          base = CType::custom(cloned);
+        }
+        out = CType::ptr_to(base);
+      } else if (t.bit_width == 8u || t.bit_width == 16u ||
+                 t.bit_width == 32u || t.bit_width == 64u) {
+        out = CType::ptr_to(CType::u(static_cast<uint8_t>(t.bit_width)));
+      } else if (t.bit_width == 0u) {
+        out = CType::ptr_to(CType::void_t());
       } else {
         return CType::unknown();
       }
       break;
+    }
 
     case TypeKind::VEC:
     default:

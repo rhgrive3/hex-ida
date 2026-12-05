@@ -133,24 +133,34 @@ static void test_func_struct_offset_and_const() {
   CHECK(ft.kind == CTYPE_VOID);
   CHECK(ft.ptr_depth == 1u);
 
-  // STRUCT_OFFSET with valid bit_width -> integer of that width
+  // STRUCT_OFFSET at non-zero offset -> typed pointer (never integerized)
   const CType so32 = ctype_from_ir_type(
       builder, IrType::struct_offset_type("Node", 4u, 8, 32u));
   CHECK(so32.kind == CTYPE_UINT);
   CHECK(so32.width_bits == 32u);
+  CHECK(so32.ptr_depth == 1u);
 
   const CType so64 = ctype_from_ir_type(
       builder, IrType::struct_offset_type("Node", 4u, 16, 64u));
   CHECK(so64.kind == CTYPE_UINT);
   CHECK(so64.width_bits == 64u);
+  CHECK(so64.ptr_depth == 1u);
 
-  // STRUCT_OFFSET with bit_width == 0 or unsupported width -> unknown
+  // STRUCT_OFFSET at offset 0 with struct name -> struct pointer even if bit_width == 0
   const CType so0 = ctype_from_ir_type(
       builder, IrType::struct_offset_type("Node", 4u, 0, 0u));
-  CHECK(!so0.is_known());
+  CHECK(so0.kind == CTYPE_CUSTOM);
+  CHECK(so0.ptr_depth == 1u);
+  CHECK(so0.custom_name == hex::StringView("Node", 4u));
+
+  // STRUCT_OFFSET at non-zero offset with bit_width == 0 -> void *, unsupported width -> unknown
+  const CType so_off0 = ctype_from_ir_type(
+      builder, IrType::struct_offset_type("Node", 4u, 12, 0u));
+  CHECK(so_off0.kind == CTYPE_VOID);
+  CHECK(so_off0.ptr_depth == 1u);
 
   const CType so128 = ctype_from_ir_type(
-      builder, IrType::struct_offset_type("Node", 4u, 0, 128u));
+      builder, IrType::struct_offset_type("Node", 4u, 8, 128u));
   CHECK(!so128.is_known());
 
   // is_const preserved on scalar

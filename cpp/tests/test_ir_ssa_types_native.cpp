@@ -1005,6 +1005,302 @@ void test_two_run_determinism() {
   assert(hex_til_unmount_pack(0u) == HEX_OK);
 }
 
+uint32_t build_single_sig_til_blob(
+    uint8_t* buf,
+    uint32_t cap,
+    const char* sym_name,
+    HexTypeId ret_hid,
+    uint8_t arity,
+    const HexTypeId* param_hids) {
+  memset(buf, 0, cap);
+  const uint32_t sym_len = slen(sym_name);
+  const char* type_name = "MyStruct";
+  const uint32_t type_len = slen(type_name);
+
+  const uint32_t hash_off = HEX_TIL1_HASH_INDEX_OFFSET;
+  const uint32_t type_off = hash_off + 12u;
+  const uint32_t sig_off = type_off + 12u;
+  const uint32_t sig_bytes = 12u + static_cast<uint32_t>(arity) * 4u;
+  const uint32_t str_off = sig_off + sig_bytes;
+  const uint32_t sym_name_off = 0u;
+  const uint32_t type_name_off = sym_len + 1u;
+  const uint32_t total_len = str_off + type_name_off + type_len + 1u;
+  assert(total_len <= cap);
+
+  buf[0] = HEX_TIL1_MAGIC_0;
+  buf[1] = HEX_TIL1_MAGIC_1;
+  buf[2] = HEX_TIL1_MAGIC_2;
+  buf[3] = HEX_TIL1_MAGIC_3;
+  write_u16_le(buf + 4u, HEX_TIL1_VERSION);
+  write_u16_le(buf + 6u, HEX_TIL_FLAG_IS_CORE);
+  write_u32_le(buf + 8u, 1u);
+  write_u32_le(buf + 12u, 0u);
+  write_u32_le(buf + 16u, 1u);
+  write_u32_le(buf + 20u, sig_off);
+  write_u32_le(buf + 24u, str_off);
+  write_u32_le(buf + 28u, 0u);
+
+  const uint64_t h = fnv1a_64(sym_name, sym_len);
+  const uint32_t bucket = static_cast<uint32_t>(h >> 56u);
+  for (uint32_t b = 0u; b <= 256u; ++b) {
+    write_u16_le(buf + HEX_TIL1_BUCKET_DIR_OFFSET + b * 2u, (b <= bucket) ? 0u : 1u);
+  }
+  write_u32_le(buf + hash_off + 0u, static_cast<uint32_t>(h & 0xFFFFFFFFu));
+  write_u32_le(buf + hash_off + 4u, static_cast<uint32_t>(h >> 32u));
+  write_u32_le(buf + hash_off + 8u, sig_off);
+
+  write_u16_le(buf + type_off + 0u, HEX_TYPE_KIND_STRUCT);
+  buf[type_off + 2u] = 24u;
+  write_u16_le(buf + type_off + 4u, TIL_TYPE_UNKNOWN);
+  write_u32_le(buf + type_off + 8u, type_name_off);
+
+  write_u32_le(buf + sig_off + 0u, sym_name_off);
+  write_u32_le(buf + sig_off + 4u, ret_hid);
+  buf[sig_off + 8u] = 0x20u;
+  buf[sig_off + 9u] = arity;
+  buf[sig_off + 10u] = 0xFFu;
+  buf[sig_off + 11u] = 0u;
+  for (uint8_t k = 0u; k < arity; ++k) {
+    write_u32_le(buf + sig_off + 12u + static_cast<uint32_t>(k) * 4u, param_hids[k]);
+  }
+
+  memcpy(buf + str_off + sym_name_off, sym_name, sym_len + 1u);
+  memcpy(buf + str_off + type_name_off, type_name, type_len + 1u);
+  write_u32_le(buf + 32u, fnv1a_32_til_blob(buf, total_len));
+  return total_len;
+}
+
+void test_til_mixed_abi_frexp_and_returns() {
+  assert(hex_type_arena_init() == HEX_OK);
+  static uint8_t blob[1024];
+  const HexTypeId f64 = hex_type_make(TIL_TYPE_F64, 0u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
+  const HexTypeId i32_ptr = hex_type_make(TIL_TYPE_I32, 1u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
+  const HexTypeId u128 = hex_type_make(TIL_TYPE_U128, 0u, 0u, 0u, HEX_TYPE_KIND_SCALAR, 0u);
+  const HexTypeId struct_ret = hex_type_make(1u, 0u, 0u, 0u, HEX_TYPE_KIND_STRUCT, 0u);
+  const HexTypeId frexp_params[2] = {f64, i32_ptr};
+
+  // Prog:
+  //   0: add x1, x1, #1        (0x91000421) -> x1 live before call
+  //   1: fmov d2, d0           (0x1E604002) -> d0 param live in call_snaps->vec[0]
+  //   2: bl frexp              (0x94000010)
+  //   3: fmov x2, d0           (0x9E660002) -> reads v0 OP_CALL_CLOBBER without FP_ADD inference
+  //   4: ret
+  const uint32_t prog[] = {
+      0x91000421u,
+      0x1E604002u,
+      0x94000010u,
+      0x9E660002u,
+      enc_ret(),
+  };
+
+  auto build_unopt = [&](SsaHarness& h) {
+    sir::SsaBuildOptions opts{};
+    opts.run_optimize = false;
+    assert(sir::build_and_optimize_arm64_ssa(
+               h.ssa_arena, prog, 5u, kBase, &opts, &h.fn) == HEX_OK);
+  };
+  auto find_clobber = [](const SsaFunction& fn, uint32_t call_id, uint8_t rc, uint64_t reg) {
+    for (uint32_t i = call_id + 1u; i < fn.num_insts; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (ins.dead == 0u && ins.op == sir::OP_CALL_CLOBBER && ins.src0 == call_id &&
+          ins.subop == sir::CLOBBER_FULL && ins.reg_class == rc && ins.imm == reg) {
+        return i;
+      }
+    }
+    assert(false);
+    return kNoVal;
+  };
+  auto find_vec_param = [](const SsaFunction& fn, uint64_t reg) {
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (ins.op == sir::OP_PARAM && ins.block == 0u &&
+          ins.reg_class == sir::REG_CLASS_VEC && ins.imm == reg) {
+        return i;
+      }
+    }
+    assert(false);
+    return kNoVal;
+  };
+
+  // 1. TIL-only frexp(double, int*): arg_count == 0, has_abi_ret == 0.
+  {
+    const uint32_t len = build_single_sig_til_blob(blob, sizeof(blob), "frexp", f64, 2u, frexp_params);
+    assert(hex_til_load(blob, len) == HEX_OK);
+    SsaHarness h;
+    build_unopt(h);
+    const uint32_t call = h.nth(sir::OP_CALL);
+    const uint32_t x0 = h.gp_param(0u);
+    const uint32_t x1_arg = h.nth(sir::OP_ADD);
+    const uint32_t d0_param = find_vec_param(h.fn, 0u);
+    const uint32_t d0_ret = find_clobber(h.fn, call, sir::REG_CLASS_VEC, 0u);
+
+    TypeEnv env;
+    env.reset();
+    env.attach_active_til();
+    IrCallSiteMeta meta{};
+    meta.inst_id = call;
+    meta.callee_name = "frexp";
+    meta.callee_name_len = 5u;
+    TypePropConfig cfg{};
+    cfg.call_sites = &meta;
+    cfg.call_site_count = 1u;
+
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, nullptr) == HEX_OK);
+    assert(is_kind(map, d0_param, TypeKind::DOUBLE, 64u) && map.source_of(d0_param) == TypeSource::TIL);
+    assert(is_kind(map, x0, TypeKind::PTR) && map.source_of(x0) == TypeSource::TIL);
+    assert(map.type_of(x1_arg).is_unknown());
+    assert(map.type_of(call).is_unknown());  // x0 NOT polluted with double!
+    assert(is_kind(map, d0_ret, TypeKind::DOUBLE, 64u) && map.source_of(d0_ret) == TypeSource::TIL);
+    assert(hex_til_unmount_pack(0u) == HEX_OK);
+    ++g_checks;
+  }
+
+  // 2. SsaCallAbiTable-backed frexp(double, int*): FP_SCALAR return -> v0 clobber, x0 untouched.
+  {
+    const uint32_t len = build_single_sig_til_blob(blob, sizeof(blob), "frexp", f64, 2u, frexp_params);
+    assert(hex_til_load(blob, len) == HEX_OK);
+    SsaHarness h;
+    build_unopt(h);
+    const uint32_t call = h.nth(sir::OP_CALL);
+    const uint32_t x0 = h.gp_param(0u);
+    const uint32_t x1_arg = h.nth(sir::OP_ADD);
+    const uint32_t d0_param = find_vec_param(h.fn, 0u);
+    const uint32_t d0_ret = find_clobber(h.fn, call, sir::REG_CLASS_VEC, 0u);
+
+    TypeEnv env;
+    env.reset();
+    env.attach_active_til();
+    IrCallSiteMeta meta{};
+    meta.inst_id = call;
+    meta.callee_name = "frexp";
+    meta.callee_name_len = 5u;
+    meta.arg_count = 2u;
+    meta.arg_ssa_ids[0] = d0_param;
+    meta.arg_ssa_ids[1] = x0;
+    meta.has_abi_args = 1u;
+    meta.has_abi_ret = 1u;
+    meta.ret_kind = static_cast<uint8_t>(sir::IrCallRetKind::FP_SCALAR);
+    meta.ret_value_count = 1u;
+    meta.ret_value_ids[0] = d0_ret;
+    TypePropConfig cfg{};
+    cfg.call_sites = &meta;
+    cfg.call_site_count = 1u;
+
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, nullptr) == HEX_OK);
+    assert(is_kind(map, d0_param, TypeKind::DOUBLE, 64u) && map.source_of(d0_param) == TypeSource::TIL);
+    assert(is_kind(map, x0, TypeKind::PTR) && map.source_of(x0) == TypeSource::TIL);
+    assert(map.type_of(x1_arg).is_unknown());
+    assert(map.type_of(call).is_unknown());
+    assert(is_kind(map, d0_ret, TypeKind::DOUBLE, 64u) && map.source_of(d0_ret) == TypeSource::TIL);
+    assert(hex_til_unmount_pack(0u) == HEX_OK);
+    ++g_checks;
+  }
+
+  // 3. HFA_HVA return -> v0/v1 typed as DOUBLE, x0 untouched.
+  {
+    const uint32_t len = build_single_sig_til_blob(blob, sizeof(blob), "hfa_fn", f64, 0u, nullptr);
+    assert(hex_til_load(blob, len) == HEX_OK);
+    SsaHarness h;
+    build_unopt(h);
+    const uint32_t call = h.nth(sir::OP_CALL);
+    const uint32_t d0_ret = find_clobber(h.fn, call, sir::REG_CLASS_VEC, 0u);
+    const uint32_t d1_ret = find_clobber(h.fn, call, sir::REG_CLASS_VEC, 1u);
+
+    TypeEnv env;
+    env.reset();
+    env.attach_active_til();
+    IrCallSiteMeta meta{};
+    meta.inst_id = call;
+    meta.callee_name = "hfa_fn";
+    meta.callee_name_len = 6u;
+    meta.has_abi_args = 1u;
+    meta.has_abi_ret = 1u;
+    meta.ret_kind = static_cast<uint8_t>(sir::IrCallRetKind::HFA_HVA);
+    meta.ret_value_count = 2u;
+    meta.ret_value_ids[0] = d0_ret;
+    meta.ret_value_ids[1] = d1_ret;
+    TypePropConfig cfg{};
+    cfg.call_sites = &meta;
+    cfg.call_site_count = 1u;
+
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, nullptr) == HEX_OK);
+    assert(is_kind(map, d0_ret, TypeKind::DOUBLE, 64u) && map.source_of(d0_ret) == TypeSource::TIL);
+    assert(is_kind(map, d1_ret, TypeKind::DOUBLE, 64u) && map.source_of(d1_ret) == TypeSource::TIL);
+    assert(map.type_of(call).is_unknown());
+    assert(hex_til_unmount_pack(0u) == HEX_OK);
+    ++g_checks;
+  }
+
+  // 4. GPR2 (u128) return -> x0 and x1 clobber typed as UINT_N(64).
+  {
+    const uint32_t len = build_single_sig_til_blob(blob, sizeof(blob), "u128_fn", u128, 0u, nullptr);
+    assert(hex_til_load(blob, len) == HEX_OK);
+    SsaHarness h;
+    build_unopt(h);
+    const uint32_t call = h.nth(sir::OP_CALL);
+    const uint32_t x1_ret = find_clobber(h.fn, call, sir::REG_CLASS_GP, 1u);
+
+    TypeEnv env;
+    env.reset();
+    env.attach_active_til();
+    IrCallSiteMeta meta{};
+    meta.inst_id = call;
+    meta.callee_name = "u128_fn";
+    meta.callee_name_len = 7u;
+    meta.has_abi_args = 1u;
+    meta.has_abi_ret = 1u;
+    meta.ret_kind = static_cast<uint8_t>(sir::IrCallRetKind::GPR2);
+    meta.ret_value_count = 2u;
+    meta.ret_value_ids[0] = call;
+    meta.ret_value_ids[1] = x1_ret;
+    TypePropConfig cfg{};
+    cfg.call_sites = &meta;
+    cfg.call_site_count = 1u;
+
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, nullptr) == HEX_OK);
+    assert(is_kind(map, call, TypeKind::UINT_N, 64u) && map.source_of(call) == TypeSource::TIL);
+    assert(is_kind(map, x1_ret, TypeKind::UINT_N, 64u) && map.source_of(x1_ret) == TypeSource::TIL);
+    assert(hex_til_unmount_pack(0u) == HEX_OK);
+    ++g_checks;
+  }
+
+  // 5. SRET_X8 return -> x8 sret pointer typed as PTR, x0 untouched.
+  {
+    const uint32_t len = build_single_sig_til_blob(blob, sizeof(blob), "sret_fn", struct_ret, 0u, nullptr);
+    assert(hex_til_load(blob, len) == HEX_OK);
+    SsaHarness h;
+    build_unopt(h);
+    const uint32_t call = h.nth(sir::OP_CALL);
+    const uint32_t x8 = h.gp_param(8u);
+
+    TypeEnv env;
+    env.reset();
+    env.attach_active_til();
+    IrCallSiteMeta meta{};
+    meta.inst_id = call;
+    meta.callee_name = "sret_fn";
+    meta.callee_name_len = 7u;
+    meta.has_abi_args = 1u;
+    meta.has_abi_ret = 1u;
+    meta.ret_kind = static_cast<uint8_t>(sir::IrCallRetKind::SRET_X8);
+    meta.sret_value_id = x8;
+    TypePropConfig cfg{};
+    cfg.call_sites = &meta;
+    cfg.call_site_count = 1u;
+
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, nullptr) == HEX_OK);
+    assert(is_kind(map, x8, TypeKind::PTR) && map.source_of(x8) == TypeSource::TIL);
+    assert(map.type_of(call).is_unknown());
+    assert(hex_til_unmount_pack(0u) == HEX_OK);
+    ++g_checks;
+  }
+}
+
 void test_invalid_and_empty() {
   TypeEnv env;
   env.reset();
@@ -1035,6 +1331,7 @@ int main(void) {
   test_unknown_op_stays_unknown();
   test_call_clobber_stays_unknown();
   test_two_run_determinism();
+  test_til_mixed_abi_frexp_and_returns();
   test_invalid_and_empty();
   printf("test_ir_ssa_types_native: ALL PASS (%u checks)\n", g_checks);
   return 0;
