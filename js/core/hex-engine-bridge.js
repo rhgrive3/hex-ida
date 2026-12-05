@@ -4346,7 +4346,7 @@ function escapeCStringLiteral(bytes) {
   return out;
 }
 
-function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}) {
+export function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}) {
   if (typeof text !== 'string' || !/\bunk_[0-9a-fA-F]+\b/.test(text)) {
     return { text, addedLines: 0 };
   }
@@ -4536,8 +4536,14 @@ function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}
   };
 
   const readCStringAtVa = (va) => {
+    // A NUL in ordinary read-only data is not evidence of a C string.
+    // ELF SHF_STRINGS with one-byte elements is positive format evidence.
+    const sec = elfInfo?.secs.find((entry) =>
+      (entry.flags & 0x20n) !== 0n && (entry.flags & 5n) === 0n &&
+      entry.entsize === 1 && va >= entry.addr && va < entry.addr + entry.size);
+    if (!sec) return null;
     const out = [];
-    for (let k = 0; k < 4096; k += 1) {
+    for (let k = 0; k < 4096 && va + BigInt(k) < sec.addr + sec.size; k += 1) {
       const r = readByteAtVa(va + BigInt(k));
       if (!r.mapped || r.writable) return null;
       if (r.byte === 0) return out;
@@ -4653,8 +4659,9 @@ function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}
     g.relocPatches = [];
   }
 
-  // #36: resolve R_AARCH64_RELATIVE relocations (C strings or materialized unk_ targets);
-  // drop any group that has an unpatchable relocation slot.
+  // #36: prefer original mapped backing storage; only use a literal with explicit string-section evidence.
+  // An unresolved relocation must not be certified as executable C.
+  let unresolvedRelocations = false;
   if (elfInfo && Array.isArray(elfInfo.relativeRelocs) && elfInfo.relativeRelocs.length > 0) {
     let changed = true;
     while (changed) {
@@ -4666,13 +4673,12 @@ function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}
         let unpatchable = false;
         for (let i = 0; i < elfInfo.relativeRelocs.length; i += 1) {
           const rel = elfInfo.relativeRelocs[i];
-          if (rel.offset >= g.startVa && rel.offset + 8n <= g.endVa && rel.addend > 0n) {
-            const targetVa = BigInt.asUintN(64, rel.addend);
-            const strBytes = readCStringAtVa(targetVa);
-            if (strBytes !== null) {
-              patches.push({ kind: 'str', off: Number(rel.offset - g.startVa), lit: escapeCStringLiteral(strBytes) });
-              continue;
+          if (rel.offset < g.endVa && rel.offset + 8n > g.startVa) {
+            if (rel.offset < g.startVa || rel.offset + 8n > g.endVa) {
+              unpatchable = true;
+              break;
             }
+            const targetVa = BigInt.asUintN(64, rel.addend);
             let targetGroup = null;
             for (let tj = 0; tj < groups.length; tj += 1) {
               const tg = groups[tj];
@@ -4690,11 +4696,17 @@ function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}
               });
               continue;
             }
+            const strBytes = readCStringAtVa(targetVa);
+            if (strBytes !== null) {
+              patches.push({ kind: 'str', off: Number(rel.offset - g.startVa), lit: escapeCStringLiteral(strBytes) });
+              continue;
+            }
             unpatchable = true;
             break;
           }
         }
         if (unpatchable) {
+          unresolvedRelocations = true;
           g.alive = false;
           g.relocPatches = [];
           changed = true;
@@ -4704,6 +4716,8 @@ function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}
       }
     }
   }
+
+  if (unresolvedRelocations) return { text, addedLines: 0, unresolvedRelocations: true };
 
   const declLines = [];
   const ctorLines = [];
@@ -7185,6 +7199,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
     if (post.bypassedForIrV2 && /\bunk_[0-9a-fA-F]+\b/.test(post.text)) {
       const mat = materializeIrV2UnkGlobals(post.text, { fileBytes, sections, readBytes });
+      if (mat.unresolvedRelocations) return noteFallback('decompile', 'ir_v2_unresolved_global_relocation');
       if (mat.addedLines > 0) {
         post.text = mat.text;
         post.lines = mat.text.split('\n');
