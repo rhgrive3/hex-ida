@@ -719,7 +719,12 @@ function decideMaterial(model, vg) {
       visitedSnapshotInputs.add(v);
       const def = vg.nodeDef.get(v);
       const load = def && instructionsByRow.get(def.row);
-      if (load?.memory?.kind === 'load' && /^x\d+$/.test(def.reg || '')) {
+      // A writeback address has the same defining row as a loaded value,
+      // but must not acquire a load-only temporary.
+      const memoryIndex = load?.ops?.findIndex(op => op?.k === 'mem') ?? -1;
+      const isLoadDestination = memoryIndex > 0 &&
+        load.ops.slice(0, memoryIndex).some(op => regOf(op) === def?.reg);
+      if (load?.memory?.kind === 'load' && isLoadDestination && /^x\d+$/.test(def.reg || '')) {
         snapshotLoads.add(v);
         opaqueInputs.add(v);
       }
@@ -1067,7 +1072,6 @@ function decideMaterial(model, vg) {
       /* 同じ値を 2 か所に置いているときは、行を出す側の名前だけを使う。 */
       const can = canonical.get(v);
       if (can && (can.row !== insn.row || can.reg !== reg)) continue;
-      if (snapshotLoads.has(v)) { names.set(v, '__hex_subs_load' + insn.row + '_' + reg); continue; }
       /*
        * 見失うレジスタは、そのブロックの **最後の** 代入だけが素の名前を名乗る。
        * 合流の先で `x0` と書かれたときに指しているのは、どの道を通っても
@@ -1078,6 +1082,12 @@ function decideMaterial(model, vg) {
           (lost.has(reg) && lastInBlock.get(blockOf.get(insn.row) + ':' + reg) === v) ||
           isDefLiveOut({ row: insn.row, reg }, v)) {
         names.set(v, reg);
+        continue;
+      }
+      // Preserve ordinary register names for live-out/raw consumers and
+      // writeback base lookup; only isolated loads need a private snapshot.
+      if (snapshotLoads.has(v) && !wbBaseRegs.has(reg)) {
+        names.set(v, '__hex_subs_load' + insn.row + '_' + reg);
         continue;
       }
       const list = perReg.get(reg) || [];
@@ -3588,8 +3598,8 @@ function memoryStatement(insn, ctx, mk, base) {
   const m = insn.memory;
   const ops = Array.isArray(insn.ops) ? insn.ops : [];
   const mem = ops.find((x) => x && x.k === 'mem');
-  const pair = base === 'ldp' || base === 'stp' || base === 'ldnp' || base === 'stnp';
-  const elemSize = pair ? Math.max(1, Number(m.size || 16) / 2) : Number(m.size || 8);
+  const pair = base === 'ldp' || base === 'stp' || base === 'ldnp' || base === 'stnp' || base === 'ldpsw';
+  const elemSize = base === 'ldpsw' ? 4 : pair ? Math.max(1, Number(m.size || 16) / 2) : Number(m.size || 8);
   const placeInsn = pair ? { ...insn, memory: { ...m, size: elemSize } } : insn;
 
   const wbMode = m && (m.mode === 'post' || m.mode === 'pre') ? m.mode : null;
@@ -3664,7 +3674,8 @@ function memoryStatement(insn, ctx, mk, base) {
       const r1 = insn.ops[1] ? regOf(insn.ops[1]) : null;
       if (!r1) return null;
       const d1 = nameForDef(ctx, insn.row, r1);
-      return wrapWb(mk(d0 + ' = ' + place + ';   ' + d1 + ' = ' + (place2 || nextSlot(place, m)) + ';',
+      const pairValue = value => base === 'ldpsw' ? '(uint64_t)(int64_t)(int32_t)(' + value + ')' : value;
+      return wrapWb(mk(d0 + ' = ' + pairValue(place) + ';   ' + d1 + ' = ' + pairValue(place2 || nextSlot(place, m)) + ';',
         { dst: insn.writes[0], pure: false }));
     }
     const dstOp0 = insn.ops[0];
@@ -4611,7 +4622,7 @@ function declarations(ctx, types, o, body) {
   }
   for (const v of ctx.material?.snapshotLoads || []) {
     const name = ctx.material.names.get(v);
-    if (name && hasWholeWord(text, name)) out.push(line('decl', 1, 'uint64_t ' + name + ';', null));
+    if (name?.startsWith('__hex_subs_load') && hasWholeWord(text, name)) out.push(line('decl', 1, 'uint64_t ' + name + ';', null));
   }
   const parseConstSize = (raw) => {
     const s = String(raw || '').trim();

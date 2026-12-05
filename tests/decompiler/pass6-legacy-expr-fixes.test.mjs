@@ -325,3 +325,19 @@ test('SUBS consumers preserve signed W loads and evaluate each load once', () =>
     if (i === 0) assert.match(code, /\(uint32_t\)\(int32_t\)\(int8_t\)/);
   }
 });
+
+
+test('SUBS load materialization preserves writeback base and loaded register identities', () => {
+  for (const instructions of [
+    ['ldr x8, [x0]', 'subs x9, x9, x8', 'ldr x0, [x8], #8', 'ret'],
+    ['ldr x8, [x0], #8', 'subs x0, x0, x8', 'ret'],
+  ]) {
+    const { model, opts } = makeLegacyModel(instructions);
+    const code = decompiledText(decompileLegacy(model, opts));
+    assert.doesNotMatch(code, /__hex_subs_load0_x0\b/, code);
+    if (instructions[0] === 'ldr x8, [x0]') {
+      assert.doesNotMatch(code, /__hex_subs_load0_x8\b/, code);
+    }
+    checkGccSyntax(code, 'subs-load-writeback');
+  }
+});
