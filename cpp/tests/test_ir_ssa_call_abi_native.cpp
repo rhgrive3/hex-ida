@@ -14,6 +14,7 @@
 #include "../src/decompiler/ir/ir_core.hpp"
 #include "../src/decompiler/ir/ir_ssa.hpp"
 #include "../src/decompiler/ir/ir_ssa_call_abi.hpp"
+#include "../src/decompiler/ir/ir_sp_analysis.hpp"
 #include "../src/decompiler/ir/ir_types.hpp"
 
 using namespace hex::decompiler::ir;
@@ -1650,7 +1651,70 @@ static void test_saved_value_reloaded_after_call_is_not_stack_arg() {
   }
 }
 
+
+static void test_dynamic_sp_relative_offsets() {
+  IrInst inst[15]{};
+  for (auto& i : inst) {
+    i.op = OP_PARAM;
+    i.width = 64u;
+    i.reg_class = REG_CLASS_GP;
+    i.src0 = i.src1 = kNoVal;
+  }
+  uint8_t state[15]{};
+  int64_t offsets[15]{};
+  uint8_t is_const[15]{};
+  uint64_t values[15]{};
+  SpOffsetTable table{};
+  table.inst_count = 15u;
+  table.state = state;
+  table.offset = offsets;
+  table.is_const = is_const;
+  table.const_val = values;
+  // Two independent opaque dynamic bases, plus known immediates.
+  for (uint32_t i = 2u; i <= 5u; ++i) {
+    inst[i].op = OP_CONST;
+    is_const[i] = 1u;
+  }
+  values[2] = 16u;
+  values[3] = 8u;
+  values[4] = INT64_MAX;
+  values[5] = 1u;
+  auto set = [&](uint32_t i, IrOp op, uint32_t a, uint32_t b, uint8_t width = 64u) {
+    inst[i].op = op;
+    inst[i].src0 = a;
+    inst[i].src1 = b;
+    inst[i].width = width;
+  };
+  set(6u, OP_SUB, 0u, 2u);       // dynamic base - 16
+  set(7u, OP_ADD, 3u, 0u);       // dynamic base + 8 (commuted)
+  set(8u, OP_COPY, 7u, kNoVal);
+  set(9u, OP_ADD, 1u, 3u);       // different dynamic base
+  set(10u, OP_COPY, 10u, kNoVal); // malformed cycle
+  set(11u, OP_ADD, 0u, 4u);
+  set(12u, OP_ADD, 11u, 5u);     // offset overflow
+  set(13u, OP_COPY, 0u, kNoVal, 32u); // narrowing is not transparent
+  set(14u, OP_ADD, 6u, 3u);      // direct ancestor
+  struct Case { uint32_t a, b; bool ok; int64_t delta; };
+  const Case cases[] = {
+      {8u, 6u, true, 24}, {6u, 8u, true, -24},
+      {7u, 9u, false, 0}, {10u, 0u, false, 0},
+      {12u, 0u, false, 0}, {13u, 0u, false, 0},
+      {14u, 6u, true, 8}, {0u, 0u, true, 0},
+      {11u, 6u, false, 0}, {6u, 0u, true, -16}, {0u, 6u, true, 16},
+  };
+  for (const auto& c : cases) {
+    int64_t delta = 123;
+    const bool ok = table.relative_offset(inst, c.a, c.b, &delta);
+    if (ok != c.ok || (ok ? delta != c.delta : delta != 123)) {
+      std::fprintf(stderr, "dynamic SP relative offset failed: %u vs %u\n", c.a, c.b);
+      std::abort();
+    }
+    ++g_checks;
+  }
+}
+
 int main() {
+  test_dynamic_sp_relative_offsets();
   test_saved_value_reloaded_after_call_is_not_stack_arg();
   test_callee_saved_spill_marking();
   test_full_gp_prefix_local_vs_outgoing_stack_args();
