@@ -452,3 +452,59 @@ test('review thread pagination reads later blockers and rejects stalled or malfo
     }
   }
 });
+
+
+test('scheduled planner and writer both losing PR detail revoke the previous green on the locked SHA', async () => {
+  const admitted = { ...status(FINAL_HEAD_ADMISSION_CONTEXT, 'success', T0, 'github-actions[bot]'), description: 'Required CI and review gates are clear' };
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [[...greenStatuses(), admitted]], checksSeq: [greenChecks()] });
+  fake.github.rest.pulls.get = async () => { throw new Error('PR detail unavailable'); };
+  const args = { github: fake.github, context: ctx('schedule'), core: quietCore };
+  const targets = await planFinalHeadAdmissionTargets(args);
+  assert.deepEqual(targets, [{ number: 42, sha: HEAD }]);
+  assert.deepEqual(fake.published, []);
+  const writer = { ...args, dispatchPrNumber: '42', targetHead: HEAD };
+  await assert.rejects(runFinalHeadAdmissionController(writer), /PR detail unavailable/);
+  await assert.rejects(runFinalHeadAdmissionController(writer), /PR detail unavailable/);
+  assert.deepEqual(fake.published.map(item => [item.sha, item.state]), [[HEAD, 'pending']]);
+});
+
+test('manual planning recovers the exact SHA from the open list during a detail outage', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
+  fake.github.rest.pulls.get = async () => { throw new Error('PR detail unavailable'); };
+  const args = { github: fake.github, context: ctx('workflow_dispatch'), core: quietCore, dispatchPrNumber: '42' };
+  assert.deepEqual(await planFinalHeadAdmissionTargets(args), [{ number: 42, sha: HEAD }]);
+  assert.deepEqual(fake.published, []);
+  await assert.rejects(runFinalHeadAdmissionController({ ...args, targetHead: HEAD }), /PR detail unavailable/);
+  assert.deepEqual(fake.published.map(item => [item.sha, item.state]), [[HEAD, 'pending']]);
+  await assert.rejects(planFinalHeadAdmissionTargets({ ...args, dispatchPrNumber: '43' }), /PR detail unavailable/);
+});
+
+test('initial detail outage in a workflow or review event revokes only its bound event SHA', async () => {
+  for (const [event, payload] of [
+    ['workflow_run', { workflow_run: { head_sha: HEAD, pull_requests: [{ number: 42 }] } }],
+    ['pull_request_review', { pull_request: { number: 42, head: { sha: HEAD } } }],
+    ['pull_request_review_comment', { pull_request: { number: 42, head: { sha: HEAD } } }],
+  ]) {
+    const fake = fakeGithub({ pr: openPr(OTHER), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
+    fake.github.rest.pulls.get = async () => { throw new Error('PR detail unavailable'); };
+    await assert.rejects(runFinalHeadAdmissionController({ github: fake.github, context: ctx(event, payload), core: quietCore }), /PR detail unavailable/);
+    assert.deepEqual(fake.published.map(item => [item.sha, item.state]), [[HEAD, 'pending']]);
+  }
+});
+
+test('a successful initial detail read of a moved, closed or retargeted PR never revokes a status', async () => {
+  for (const pr of [openPr(OTHER), { ...openPr(), state: 'closed' }, { ...openPr(), base: { ref: 'release' } }]) {
+    const fake = fakeGithub({ pr, statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
+    await runFinalHeadAdmissionController({ github: fake.github, context: ctx('schedule'), core: quietCore, dispatchPrNumber: '42', targetHead: HEAD });
+    assert.deepEqual(fake.published, []);
+  }
+});
+
+test('malformed PR detail fails closed on the locked SHA; absent event SHA does not guess', async () => {
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
+  fake.github.rest.pulls.get = async () => ({ data: null });
+  await assert.rejects(runFinalHeadAdmissionController({ github: fake.github, context: ctx('schedule'), core: quietCore, dispatchPrNumber: '42', targetHead: HEAD }), /pr-detail-malformed/);
+  assert.deepEqual(fake.published.map(item => [item.sha, item.state]), [[HEAD, 'pending']]);
+  await assert.rejects(runFinalHeadAdmissionController({ github: fake.github, context: ctx('workflow_run', { workflow_run: { pull_requests: [{ number: 42 }] } }), core: quietCore }), /pr-detail-malformed/);
+  assert.equal(fake.published.length, 1);
+});
