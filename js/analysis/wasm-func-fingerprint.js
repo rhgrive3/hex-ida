@@ -119,11 +119,18 @@ function getWasmExports(opts, requiredFn, needScratch = true) {
   }
 }
 
+function splitmix64(x) {
+  x = (x + 0x9e3779b97f4a7c15n) & MASK64;
+  x = ((x ^ (x >> 30n)) * 0xbf58476d1ce4e5b9n) & MASK64;
+  x = ((x ^ (x >> 27n)) * 0x94d049bb133111ebn) & MASK64;
+  return (x ^ (x >> 31n)) & MASK64;
+}
+
 function fnv1aU16LE(f) {
   let h = FNV64_OFFSET_BASIS;
   h = ((h ^ BigInt(f & 0xff)) * FNV64_PRIME) & MASK64;
   h = ((h ^ BigInt((f >>> 8) & 0xff)) * FNV64_PRIME) & MASK64;
-  return h;
+  return splitmix64(h);
 }
 
 function popcount32(x) {

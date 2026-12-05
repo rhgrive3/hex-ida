@@ -9,6 +9,13 @@
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#if !defined(__wasm__) && !defined(HEX_DEMANGLE_FREESTANDING_STD)
+#include <cctype>
+#include <cstring>
+#include <limits>
+#include <string_view>
+#include <utility>
+#endif
 
 // ============================================================================
 // 1. Bounded Static Arenas & Dedicated Fixed I/O Buffers (Zero WASM Imports)
@@ -442,10 +449,13 @@ inline bool starts_with(std::string_view haystack, std::string_view needle) noex
 // Bounds-checked, zero-malloc OutputBuffer backed by hex_demangle_detail::g_out_buf.
 // Never calls realloc() or abort(); records truncation in both Overflowed and g_out_overflowed.
 class OutputBuffer {
+  static constexpr uint32_t kMaxPrintSteps = 32768u;
   char* Buffer = hex_demangle_detail::g_out_buf;
   size_t CurrentPosition = 0;
   size_t BufferCapacity = hex_demangle_detail::kOutputBufCap - 1u;
+  uint32_t PrintSteps = 0u;
   bool Overflowed = false;
+  bool PrintBudgetExceeded = false;
 
   void markOverflow() {
     Overflowed = true;
@@ -579,6 +589,15 @@ class OutputBuffer {
   char back() const { return CurrentPosition > 0u ? Buffer[CurrentPosition - 1u] : '\0'; }
   bool empty() const { return CurrentPosition == 0u; }
   bool isOverflowed() const { return Overflowed; }
+  bool isBudgetExceeded() const { return PrintBudgetExceeded; }
+  bool consumePrintStep() {
+    if (Overflowed || PrintBudgetExceeded) return false;
+    if (++PrintSteps > kMaxPrintSteps) {
+      PrintBudgetExceeded = true;
+      return false;
+    }
+    return true;
+  }
   char* getBuffer() {
     Buffer[CurrentPosition] = '\0';
     return Buffer;
@@ -605,6 +624,7 @@ DEMANGLE_NAMESPACE_END
 // ============================================================================
 // 4. Include Upstream LLVM ItaniumDemangle.h and RustDemangle.cpp
 // ============================================================================
+#define HEX_DEMANGLE_OUTPUT_BUDGET 1
 #include "../../third_party/llvm-demangle/ItaniumDemangle.h"
 
 namespace llvm::itanium_demangle {
@@ -1135,6 +1155,9 @@ int32_t hex_demangle_symbol(
   ast->print(ob);
   if (hex_demangle_detail::g_arena_oom) {
     return HEX_ERR_OOM;
+  }
+  if (ob.isBudgetExceeded() || ob.isOverflowed()) {
+    return HEX_ERR_RESOURCE_LIMIT;
   }
 
   if (kind == HEX_DEMANGLE_RUST_LEGACY) {

@@ -6258,9 +6258,19 @@ struct ManglingParser : AbstractManglingParser<ManglingParser<Alloc>, Alloc> {
                                Alloc>::AbstractManglingParser;
 };
 
-inline void OutputBuffer::printLeft(const Node &N) { N.printLeft(*this); }
+inline void OutputBuffer::printLeft(const Node &N) {
+#ifdef HEX_DEMANGLE_OUTPUT_BUDGET
+  if (isOverflowed() || !consumePrintStep()) return;
+#endif
+  N.printLeft(*this);
+}
 
-inline void OutputBuffer::printRight(const Node &N) { N.printRight(*this); }
+inline void OutputBuffer::printRight(const Node &N) {
+#ifdef HEX_DEMANGLE_OUTPUT_BUDGET
+  if (isOverflowed() || !consumePrintStep()) return;
+#endif
+  N.printRight(*this);
+}
 
 DEMANGLE_NAMESPACE_END
 
