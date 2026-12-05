@@ -2645,13 +2645,13 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_SIMD_MOVI: {
+              // Only the scalar D form is an FP zero at definition time.
+              // Keep multi-lane MOVI at its full width; read_vec projects scalar zeros on demand.
               if (d.imm_u == 0ULL && d.vec_arrangement == ARR_1D) {
-                const bool is_64 = (d.vec_arrangement == ARR_1D || d.vec_arrangement == ARR_2D);
-                const uint8_t fp_w = is_64 ? 64u : 32u;
-                IrInst ins = make_base_inst(OP_FP_MOV, fp_w, b, d.pc);
+                IrInst ins = make_base_inst(OP_FP_MOV, 64u, b, d.pc);
                 ins.subop = FP_MOV_IMM;
                 ins.reg_class = REG_CLASS_VEC;
-                ins.vec_subview = is_64 ? VEC_SUB_D : VEC_SUB_S;
+                ins.vec_subview = VEC_SUB_D;
                 ins.vec_arrangement = d.vec_arrangement;
                 ins.imm = 0ULL;
                 const uint32_t res = add_inst(*out, ins);

@@ -703,8 +703,8 @@ static void test_scalar_advsimd_fabd_and_cvt_ssa() {
     ++g_checks;
   }
 
-  // 4. AdvSIMD MOVI #0 lowers to OP_FP_MOV(FP_MOV_IMM, 0ULL) for 32-bit (2s) and 64-bit (1d);
-  //    bare movi v0.2s, #0; ret does not falsely set ret_is_fp, while scalar FP consumption does.
+  // 4. MOVI #0 preserves vector width; scalar reads project FP zero when needed.
+  //    Bare movi v0.2s, #0; ret does not falsely set ret_is_fp.
   {
     const uint32_t prog[2] = {0x0F000400u, enc_ret()};  // movi v0.2s, #0; ret
     const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 2u);
@@ -737,6 +737,39 @@ static void test_scalar_advsimd_fabd_and_cvt_ssa() {
           fn.insts[i].imm == 0ULL && fn.insts[i].width == 64u) {
         saw_fp_zero = true;
       }
+    }
+    assert(saw_fp_zero);
+    ++g_checks;
+  }
+
+  // MOVI v0.2d, #0 must retain all 128 bits when stored as Q, not lower to a D scalar.
+  {
+    const uint32_t prog[3] = {0x6F00E400u, enc_str_uoff_q(0u, 0u, 0u), enc_ret()};
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 3u);
+    bool saw_q_store = false;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      const IrInst& st = fn.insts[i];
+      if (st.dead || st.op != OP_MEM_STORE) continue;
+      assert(st.mem_bytes == 16u && st.src1 < fn.num_insts);
+      const IrInst& v = fn.insts[st.src1];
+      assert(!v.dead && v.op == OP_NEON_INTRINSIC && v.subop == IR_NEON_MOVI);
+      assert(v.width == 128u && v.vec_subview == VEC_SUB_Q &&
+             v.vec_arrangement == ARR_2D && v.imm == 0ULL);
+      saw_q_store = true;
+    }
+    assert(saw_q_store);
+    ++g_checks;
+  }
+  // A scalar D consumer of the same vector can still read a scalar FP zero.
+  {
+    const uint32_t prog[3] = {0x6F00E400u, 0x1E612800u, enc_ret()}; // movi v0.2d, #0; fadd d0, d0, d1
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 3u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 64u);
+    bool saw_fp_zero = false;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      const IrInst& v = fn.insts[i];
+      if (!v.dead && v.op == OP_FP_MOV && v.subop == FP_MOV_IMM &&
+          v.width == 64u && v.imm == 0ULL) saw_fp_zero = true;
     }
     assert(saw_fp_zero);
     ++g_checks;
