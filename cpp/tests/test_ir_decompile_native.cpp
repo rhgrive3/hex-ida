@@ -230,6 +230,141 @@ static const char* resolve_tail_target(void*, uint64_t, uint32_t* len) {
   return "target";
 }
 
+static void test_gpr2_return_pieces_use_one_proven_call() {
+  // x0 and x1 are separate register-width values even if C represents
+  // their producing call by one signed or unsigned __int128 temporary.
+  const uint32_t both[] = {
+      enc_bl(16), 0xCA010000u, enc_ret()  // bl target; eor x0,x0,x1; ret
+  };
+  const uint32_t high[] = {
+      enc_bl(16), 0xAA0103E0u, enc_ret()  // bl target; mov x0,x1; ret
+  };
+  const uint32_t low_zero[] = {
+      enc_bl(16), 0xB4000060u, enc_movz_x(0u, 1u), enc_ret(),  // cbz x0, done
+      enc_movz_x(0u, 0u), enc_ret(),
+  };
+  struct Case { const uint32_t* words; uint32_t count; bool need_high; bool is_signed; };
+  const Case tests[] = {{both, 3u, true, false}, {high, 3u, true, true},
+                        {low_zero, 6u, false, false}};
+  for (const Case& test : tests) {
+    TypeDesc wide{};
+    wide.type_name = test.is_signed ? "__int128" : "unsigned __int128";
+    wide.bits = 128u;
+    wide.bytes = 16u;
+    wide.is_signed = test.is_signed ? TriBool::TRUE_VAL : TriBool::FALSE_VAL;
+    TailProtoCtx ctx{kBase + 64u, &wide};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = test.words; in.word_count = test.count; in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    IrV2Result ret{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) == HEX_OK);
+    CHECK(ret.validate.ok);
+    CHECK(ret.loss_flags == HEX_DECOMP_LOSS_NONE);
+    CHECK(ret.text != nullptr);
+    const char* call = std::strstr(ret.text, "target()");
+    CHECK(call != nullptr && std::strstr(call + 1, "target()") == nullptr);
+    CHECK(str_contains(ret.text, ret.text_len, "(uint64_t)"));
+    CHECK(str_contains(ret.text, ret.text_len, ">> 64") == test.need_high);
+    if (test.is_signed) CHECK(str_contains(ret.text, ret.text_len, "(unsigned __int128)"));
+  }
+  // Identical code must not treat a narrower scalar, a two-register
+  // aggregate, or a caller-inferred wide prototype as the scalar ABI proof.
+  for (uint32_t mode = 0u; mode < 3u; ++mode) {
+    TypeDesc type{};
+    type.type_name = mode == 0u ? "uint64_t" : mode == 1u ? "struct word_pair" : "unsigned __int128";
+    type.bits = mode == 0u ? 64u : 128u;
+    type.bytes = type.bits / 8u;
+    type.is_aggregate = mode == 1u ? TriBool::TRUE_VAL : TriBool::FALSE_VAL;
+    TailProtoCtx ctx{kBase + 64u, &type};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = both; in.word_count = 3u; in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    static hex::decompiler::UserDecompileContext user{};
+    if (mode == 2u) {
+      user.reset();
+      CHECK(user.add_call_proto(ctx.target, 0u, 0u, 2u, nullptr, 0u) == HEX_OK);
+      in.user_ctx = &user;
+    }
+    IrV2Result ret{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) == HEX_ERR_UNSUPPORTED);
+    CHECK(!ret.validate.ok);
+    CHECK(ret.text == nullptr || !str_contains(ret.text, ret.text_len, ">> 64"));
+  }
+}
+
+static void test_wide_wrapper_return_requires_both_ret_pieces() {
+  const uint32_t normal[] = {enc_bl(16), enc_ret()};
+  const uint32_t replaced_hi[] = {enc_bl(16), enc_movz_x(1u, 7u), enc_ret()};
+  const uint32_t computed[] = {enc_movz_x(0u, 3u), enc_movz_x(1u, 7u), enc_ret()};
+  const uint32_t tail[] = {0x14000010u};  // b target
+  struct Case {
+    const uint32_t* words;
+    uint32_t count;
+    const char* return_type;
+    bool typed_target;
+    bool reject;
+  };
+  const Case cases[] = {
+      {normal, 2u, "unsigned __int128", true, true},
+      {normal, 2u, "__int128", true, true},
+      {replaced_hi, 3u, "unsigned __int128", true, true},
+      {computed, 3u, "__uint128_t", false, true},
+      {normal, 2u, nullptr, true, false},
+      {normal, 2u, "uint64_t", true, false},
+      {tail, 1u, "unsigned __int128", true, false},
+  };
+  for (const Case& c : cases) {
+    TypeDesc wide{};
+    wide.type_name = "unsigned __int128";
+    wide.bits = 128u;
+    wide.bytes = 16u;
+    wide.is_signed = TriBool::FALSE_VAL;
+    TailProtoCtx ctx{kBase + 64u, c.typed_target ? &wide : nullptr};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    static hex::decompiler::UserDecompileContext user{};
+    user.reset();
+    IrV2Inputs in{};
+    in.words = c.words; in.word_count = c.count; in.base_addr = kBase;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    if (c.return_type) {
+      CHECK(user.set_func("wide_wrapper", 12u, c.return_type, std::strlen(c.return_type)) == HEX_OK);
+      in.user_ctx = &user;
+    }
+    IrV2Result ret{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) ==
+          (c.reject ? HEX_ERR_UNSUPPORTED : HEX_OK));
+    if (c.reject) {
+      CHECK(!ret.validate.ok);
+      CHECK((ret.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+      CHECK(ret.text == nullptr);
+    } else {
+      CHECK(ret.validate.ok);
+      if (c.words == tail) {
+        CHECK(ret.loss_flags == HEX_DECOMP_LOSS_NONE);
+        CHECK(str_contains(ret.text, ret.text_len, "return target();"));
+      } else {
+        CHECK(!str_contains(ret.text, ret.text_len, "unsigned __int128 wide_wrapper("));
+      }
+    }
+  }
+}
+
 static void test_tail_call_return_contract() {
   const uint32_t plain[] = {0x14000040u};  // b target
   const uint32_t framed[] = {0xA9BF7BFDu, 0x910003FDu, 0xA8C17BFDu, 0x14000040u};
@@ -569,6 +704,8 @@ static void test_recursive_call_uses_enclosing_arity() {
 int main() {
   test_recursive_call_uses_enclosing_arity();
   test_return_42();
+  test_gpr2_return_pieces_use_one_proven_call();
+  test_wide_wrapper_return_requires_both_ret_pieces();
   test_tail_call_return_contract();
   test_no_proto_clobber_g14();
   test_double_proto_call_arg();

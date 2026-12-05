@@ -535,17 +535,49 @@ struct LoweringCtx {
     return cast;
   }
 
+  const SsaCallSite* direct_wide_return(uint32_t call) const {
+    if (call >= inst_count || !materialized || materialized[call] == 0u) return nullptr;
+    const IrInst& ins = insts[call];
+    if (ins.dead || ins.op != OP_CALL ||
+        (self_addr_known && ins.imm == self_addr)) return nullptr;
+    const auto* site = find_call_site(call_abi, call);
+    if (!site || !site->has_proto || site->target != ins.imm || site->abi.partial ||
+        site->abi.uses_x8_sret || site->ret_value_count != 2u ||
+        site->ret_value_ids[0] != call) return nullptr;
+    using Bank = hex::abi::RegBank;
+    using Return = hex::decomp::ir::CallReturnKind;
+    const auto& ret = site->abi.ret;
+    if (ret.kind != Return::GPR2 || ret.bits != 128u || ret.is_aggregate ||
+        ret.is_fp || ret.swift_throws || ret.reg_count != 2u ||
+        ret.regs[0].bank != Bank::GP || ret.regs[0].index != 0u ||
+        ret.regs[1].bank != Bank::GP || ret.regs[1].index != 1u ||
+        find_lowered_call(call)) return nullptr;
+    if (user_ctx) {
+      const auto* proto = user_ctx->lookup_call_proto(site->target);
+      if (proto && (proto->proto_flags & 2u) != 0u) return nullptr;  // caller-inferred
+    }
+    return site;
+  }
+
+  static bool is_wide_integer(const CExpr* e) {
+    return e && e->type.ptr_depth == 0u && e->type.width_bits == 128u &&
+           (e->type.kind == CTYPE_UINT || e->type.kind == CTYPE_INT);
+  }
+
   CExpr* integer_register_bits(CExpr* e, uint64_t addr, uint32_t blk) const {
     if (!e) return e;
     if (e->type.ptr_depth > 0u || e->type.kind == CTYPE_PTR) {
       return required_cast(CType::u(64u), e, addr, blk);
     }
     if (e->type.kind == CTYPE_FLOAT) {
-      const bool f32 = e->type.width_bits == 32u;
-      const char* fn = f32 ? "__hex_f32_to_bits" : "__hex_f64_to_bits";
-      CExpr* args[1] = {e};
-      return builder->make_call(hex::StringView(fn, cstr_len_bounded(fn, 32u)), args, 1u,
-                                CType::u(f32 ? 32u : 64u), addr, blk);
+      const uint8_t bits = e->type.width_bits;
+      if (bits != 32u && bits != 64u) {
+        if (unhandled_op_count) ++*unhandled_op_count;
+        return e;
+      }
+      // Use the existing same-width, single-evaluation representation cast.
+      // A helper by name would need a definition and can shadow a real symbol.
+      return builder->make_bit_cast(CType::u(bits), e, addr, blk);
     }
     return e;
   }
@@ -710,11 +742,16 @@ struct LoweringCtx {
         const IrVarNameEntry* base_ve = name_table ? name_table->find_var_by_inst(base_id) : nullptr;
         const bool user_named_exact =
             (!base_is_ptr && exact_scale && base_ve != nullptr && base_ve->renamed_by_user != 0u);
-        const bool scale_matches =
-            user_named_exact ||
-            (base_is_ptr && base->type.ptr_depth == 1u && base->type.kind != CTYPE_VOID &&
-             base->type.width_bits == elem_ty.width_bits && exact_scale);
-        if (scale_matches) {
+        if (user_named_exact && base && !idx_is_ptr &&
+            (base->type.kind == CTYPE_INT || base->type.kind == CTYPE_UINT) &&
+            base->type.width_bits == 64u) {
+          // A user rename identifies the expression, not its type.
+          // Keep the inferred scale but never index the integer directly.
+          base = required_cast(CType::ptr_to(elem_ty), base, pc, blk);
+          return builder->make_index(base, idx, elem_ty, pc, blk);
+        }
+        if (base_is_ptr && base->type.ptr_depth == 1u && base->type.kind != CTYPE_VOID &&
+            base->type.width_bits == elem_ty.width_bits && exact_scale) {
           return builder->make_index(base, idx, elem_ty, pc, blk);
         }
         const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
@@ -2021,6 +2058,27 @@ struct LoweringCtx {
       case OP_TAILCALL:
         return build_call_expr(idx, depth + 1u);
 
+      case OP_CALL_CLOBBER: {
+        // Reuse the one evaluated call result, but only for a proven x1
+        // return piece. A caller-saved x1 read alone does not prove an ABI.
+        const auto* site = direct_wide_return(ins.src0);
+        if (!site || site->ret_value_ids[1] != idx || ins.subop != CLOBBER_FULL ||
+            ins.reg_class != REG_CLASS_GP || ins.imm != 1u || ins.width != 64u) {
+          if (unhandled_op_count) ++*unhandled_op_count;
+          return make_var_for_inst(idx, pc, blk);
+        }
+        CExpr* whole = make_var_for_inst(ins.src0, pc, blk);
+        if (!is_wide_integer(whole)) {
+          if (unhandled_op_count) ++*unhandled_op_count;
+          return make_var_for_inst(idx, pc, blk);
+        }
+        const CType u128 = CType::u(128u);
+        CExpr* high = builder->make_binary(
+            CBIN_SHR, required_cast(u128, whole, pc, blk),
+            builder->make_const_int(64u, CType::u(32u), false, false, pc, blk), u128, pc, blk);
+        return required_cast(CType::u(64u), high, pc, blk);
+      }
+
       default:
         if (unhandled_op_count) ++*unhandled_op_count;
         return make_var_for_inst(idx, pc, blk);
@@ -2033,7 +2091,14 @@ struct LoweringCtx {
       return builder->make_const_int(0ULL, CType::u(64u), false, false, 0ULL, kNoVal);
     }
     if (materialized && materialized[id] != 0u) {
-      return make_var_for_inst(id, insts[id].pc, insts[id].block);
+      const IrInst& ins = insts[id];
+      CExpr* value = make_var_for_inst(id, ins.pc, ins.block);
+      // The C temporary holds both halves, but the call's SSA value is
+      // architectural x0. Low-half consumers must not see bits 64..127.
+      if (direct_wide_return(id) && is_wide_integer(value)) {
+        return required_cast(CType::u(64u), value, ins.pc, ins.block);
+      }
+      return value;
     }
     return build_inst_rhs(id, depth);
   }
@@ -3669,7 +3734,18 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         // The return type was decided as void: x0 at the RET is not a result.
         ++res.void_ret_value_drops;
       } else {
-        sblocks[b].ret_expr = lctx.build_val_expr(term.val, 0u);
+        CExpr* value = lctx.build_val_expr(term.val, 0u);
+        const CType& ret_ty = config.ret_type;
+        if ((!input.user_ctx || !input.user_ctx->has_ret_type()) &&
+            ret_ty.ptr_depth == 0u && ret_ty.width_bits > 0u && ret_ty.width_bits <= 64u &&
+            (ret_ty.kind == CTYPE_INT || ret_ty.kind == CTYPE_UINT) &&
+            value && (value->type.ptr_depth > 0u || value->type.kind == CTYPE_PTR)) {
+          // The inferred prototype returns GP register bits, even when uses
+          // within this function led the value to be rendered as a pointer.
+          const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+          value = lctx.required_cast(ret_ty, lctx.required_cast(uptr_ty, value, term.pc, b), term.pc, b);
+        }
+        sblocks[b].ret_expr = value;
       }
     }
 

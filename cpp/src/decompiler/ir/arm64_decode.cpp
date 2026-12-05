@@ -582,16 +582,18 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     const uint32_t sf = (w >> 31u) & 1u;
     const uint32_t op31 = (w >> 21u) & 7u;
     const uint32_t o0 = (w >> 15u) & 1u;
+    const uint32_t ra = (w >> 10u) & 31u;
+    // Multiply-high has no accumulator: only model the canonical Ra = 31 encoding.
     DecKind kind = DEC_INVALID;
     if (op31 == 0u) {
       kind = o0 ? DEC_MSUB : DEC_MADD;
     } else if (sf && op31 == 1u) {
       kind = o0 ? DEC_SMSUBL : DEC_SMADDL;
-    } else if (sf && op31 == 2u && o0 == 0u) {
+    } else if (sf && op31 == 2u && o0 == 0u && ra == 31u) {
       kind = DEC_SMULH;
     } else if (sf && op31 == 5u) {
       kind = o0 ? DEC_UMSUBL : DEC_UMADDL;
-    } else if (sf && op31 == 6u && o0 == 0u) {
+    } else if (sf && op31 == 6u && o0 == 0u && ra == 31u) {
       kind = DEC_UMULH;
     } else {
       return false;
@@ -600,7 +602,7 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     d->width = sf ? 64u : 32u;
     d->rd = static_cast<uint8_t>(w & 31u);
     d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
-    d->ra = static_cast<uint8_t>((w >> 10u) & 31u);
+    d->ra = static_cast<uint8_t>(ra);
     d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
     return true;
   }

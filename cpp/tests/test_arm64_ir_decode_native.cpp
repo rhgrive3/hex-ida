@@ -189,6 +189,27 @@ static void test_calls_branches_and_tailcalls() {
   }
 }
 
+static void test_scalar_multiply_high_requires_canonical_ra() {
+  constexpr uint32_t kSmulh = 0x9b427c20u;  // smulh x0, x1, x2
+  constexpr uint32_t kUmulh = 0x9bc27c20u;  // umulh x0, x1, x2
+  constexpr uint32_t kRaMask = 31u << 10u;
+  const DecInsn smulh = must_decode(kSmulh);
+  const DecInsn umulh = must_decode(kUmulh);
+  assert(smulh.kind == DEC_SMULH && smulh.ra == 31u &&
+         smulh.width == 64u && smulh.rd == 0u && smulh.rn == 1u && smulh.rm == 2u);
+  assert(umulh.kind == DEC_UMULH && umulh.ra == 31u &&
+         umulh.width == 64u && umulh.rd == 0u && umulh.rn == 1u && umulh.rm == 2u);
+  for (uint32_t ra = 0u; ra < 31u; ++ra) {
+    must_reject((kSmulh & ~kRaMask) | (ra << 10u));
+    must_reject((kUmulh & ~kRaMask) | (ra << 10u));
+  }
+  // Long multiply-add does use an accumulator field and still accepts x3.
+  const DecInsn smaddl = must_decode(0x9b220c20u);
+  const DecInsn umaddl = must_decode(0x9ba20c20u);
+  assert(smaddl.kind == DEC_SMADDL && smaddl.ra == 3u);
+  assert(umaddl.kind == DEC_UMADDL && umaddl.ra == 3u);
+}
+
 static void test_adr_adrp_and_ldr_literal() {
   // ADR X0, +0x25 (immhi=9, immlo=1 -> 37)
   {
@@ -692,6 +713,7 @@ static void test_scalar_advsimd_fabd_and_cvt() {
 int main() {
   test_ir_core_definitions();
   test_calls_branches_and_tailcalls();
+  test_scalar_multiply_high_requires_canonical_ra();
   test_adr_adrp_and_ldr_literal();
   test_memory_load_store_nonstack_and_fp_simd();
   test_atomics();

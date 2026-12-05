@@ -579,6 +579,21 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     }
   }
   const bool explicit_return = in.user_ctx && in.user_ctx->has_ret_type();
+  if (explicit_return && has_local_return) {
+    const IrType declared = parse_c_type(in.user_ctx->ret_type, in.user_ctx->ret_type_len);
+    if (declared.bit_width == 128u &&
+        (declared.kind == TypeKind::INT_N || declared.kind == TypeKind::UINT_N)) {
+      // A local RET only records one SSA value. Lowering a declared wide
+      // result here would silently lose the independently reaching x1.
+      // A proven tail branch can forward both registers without that edge.
+      out->status = HEX_ERR_UNSUPPORTED;
+      out->failed_stage = IRV2_VALIDATE;
+      out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+      out->validate.ok = false;
+      out->validate.unhandled_op_count = 1u;
+      return out->status;
+    }
+  }
   bool unproven_tail_return = false;
   CType inferred_tail_type = CType::unknown();
   for (uint32_t i = 0u; i < table.count; ++i) {

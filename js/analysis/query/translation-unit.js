@@ -1446,6 +1446,9 @@ function faithfulBodyEligibility(fn, context) {
   if (fn?.lossReasons?.includes('opaque-external-branch') || /\b__hex_unresolved_external_branch\s*\(/.test(declarationBearingText(original))) {
     return { eligible:false, reason:'opaque-external-branch' };
   }
+  if (fn?.lossReasons?.includes('unmodeled-arm64-wide-integer-return')) {
+    return { eligible:false, reason:'unmodeled-arm64-wide-integer-return' };
+  }
   const signature = safeSignatureDeclaration(fn?.originalSignature ?? fn?.signature, context.synthesizedStructNames);
   if (!signature) return { eligible:false, reason:'signature-unprovable' };
   const name = String(fn?.renderedName ?? fn?.name ?? '');

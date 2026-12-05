@@ -564,6 +564,8 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       { ...pairLayout(u64), members:[{ ...u64, byteOffset:0 }], padding:[{ byteOffset:8, bytes:8, length:4 }] },
       { ...pairLayout(u64), layout:{ members:2.5 } },
       { ...pairLayout(u64), layout:{ members:4294967298 } },
+      { ...pairLayout(u64), layout:{ members:Number.MAX_SAFE_INTEGER } },
+      { ...pairLayout(u64), layout:{ members:Number.MAX_SAFE_INTEGER + 1 } },
       { ...pairLayout(u64), padding:[], paddings:[{ byteOffset:8, bytes:8 }] },
       { ...pairLayout(u64), paddingBytes:[{ byteOffset:8, bytes:8 }] },
       { ...pairLayout(u64), paddings:[{ byteOffset:8, bytes:8 }] },
@@ -573,6 +575,21 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       const expected = executeJsClassifier(suite.plugin, vec);
       assert.equal(expected.partial, true);
       assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected);
+    }
+    if (suite.target === 'arm64-darwin') {
+      for (const [returnBits, expectedReason] of [
+        [64, null], [null, null], [1.5, 'abi-prototype-metadata-invalid'],
+      ]) {
+        const vec = {
+          id:'darwin-return-metadata-input-overrides-default', operation:'classifyFunctionReturn',
+          input:{ returnType:'double', returnBits }, opts:{ returnBits:2.5 },
+        };
+        const expected = executeJsClassifier(suite.plugin, vec);
+        assert.deepEqual(expected, expectedReason ? {
+          reg:null, partial:true, exact:false, certainty:'unknown', reason:expectedReason,
+        } : { reg:'v0', bits:64 });
+        assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected);
+      }
     }
     const padded = {
       id:'structured-aggregate-valid-padding-alias', operation:'classifyCallReturn',

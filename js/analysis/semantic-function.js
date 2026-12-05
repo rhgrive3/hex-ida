@@ -1,6 +1,7 @@
 export * from './semantic-function-base.js';
 
 import { architecturePluginV2 } from '../targets/architecture/index.js';
+import { markUnprovenArm64WideReturn } from './arm64-wide-return-publication.js';
 import { resolveABIPlugin } from '../targets/abi/index.js';
 import { buildSemanticV2CompatibilityPipeline } from '../semantics/compat/index.js';
 import {
@@ -661,7 +662,7 @@ function decompileCanonicalPipeline(pipeline, orderedInstructions, input, abiAda
   });
   if (!decompiler) throw new Error('semantic-function-shared-decompiler-produced-no-result');
   // The shared projection already enhances this exact canonical owner once.
-  return decompiler;
+  return markUnprovenArm64WideReturn(decompiler, input.functionPrototype, pipeline.architectureId);
 }
 /** Runs the SAME presentation pipeline over an issued canonical owner. No
  * relift, reconstructed SSA/MSSA, or user-supplied ownership flag is accepted.

@@ -623,6 +623,23 @@ static std::vector<Arm64DiffCase> build_cases() {
     {0x7100001fu, 0x7a470824u, 0x1a9f17e0u, 0xd65f03c0u},
     2, {ArgKind::U32, ArgKind::U32}, RetKind::U32, false,
     {{0, 7}, {0, 8}, {1, 8}, {1, 7}}});
+  // #9995's exact CMP / CCMP flags-PHI CFG. The first branch either brings
+  // CMP's NZCV directly to the join or takes the edge that replaces it with
+  // conditional compare NZCV. Exercise both return values on both edges.
+  cs.push_back({"ccmp_flags_phi", "cond",
+    {0xeb01001fu, 0x54000042u, 0xfa433848u, 0x54000060u,
+     0xd2800020u, 0xd65f03c0u, 0xd2800040u, 0xd65f03c0u},
+    3, {ArgKind::U64, ArgKind::U64, ArgKind::U64}, RetKind::U64, false,
+    {{7, 7, 0}, {8, 7, 3}, {6, 7, 3}, {6, 7, 4},
+     {~0ULL, 0, 3}, {0, ~0ULL, 3}, {0, 1, ~0ULL}}});
+  // Same CFG with CCMN x2, #3, #8, lo; the fallthrough edge sets Z on
+  // modular addition to zero, not subtraction from three.
+  cs.push_back({"ccmn_flags_phi", "cond",
+    {0xeb01001fu, 0x54000042u, 0xba433848u, 0x54000060u,
+     0xd2800020u, 0xd65f03c0u, 0xd2800040u, 0xd65f03c0u},
+    3, {ArgKind::U64, ArgKind::U64, ArgKind::U64}, RetKind::U64, false,
+    {{7, 7, 0}, {8, 7, ~2ULL}, {6, 7, ~2ULL}, {6, 7, 3},
+     {~0ULL, 0, ~2ULL}, {0, ~0ULL, ~2ULL}, {0, 1, ~0ULL}}});
   cs.push_back({"udiv64_edge", "arith",
     {0x9ac10800u, 0xd65f03c0u},
     2, {ArgKind::U64, ArgKind::U64}, RetKind::U64, false,

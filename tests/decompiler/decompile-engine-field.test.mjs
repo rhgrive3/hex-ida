@@ -371,3 +371,146 @@ test('a named ARM64 tail target with unknown arity is still partial', async () =
   assert.equal(dto.status.completeness, 'partial');
   assert.ok(dto.status.lossReasons.includes('unknown-tail-call-arguments'));
 });
+
+test('explicit ARM64 wide integer ABI keeps normal, legacy and canonical C diagnostic-only', async () => {
+  const baseAddr = 0x10000n;
+  const target = 0x10100n;
+  const loss = 'unmodeled-arm64-wide-integer-return';
+  const publish = (value) => createAppAnalysisQueryAdapter({ getDecompile:async () => value }).decompile(null, baseAddr);
+  const ret = { mn:'ret', word:0xd65f03c0 };
+  for (const [name, entries] of [
+    ['wide_bl', [{ mn:'bl', ops:'#0x10100', word:0x94000040 }, ret]],
+    ['wide_ret', [{ mn:'mov', ops:'x0, #3', word:0xd2800060 }, { mn:'mov', ops:'x1, #7', word:0xd28000e1 }, ret]],
+    ['wide_tail', [{ mn:'b', ops:'#0x10100', word:0x14000040 }]],
+  ]) {
+    const functionPrototype = { name, returnType:'unsigned __int128', params:[] };
+    const callPrototypeFor = (a) => a === target ? { returnType:'unsigned __int128', args:[], arity:0 } : null;
+    const { model, opts } = makeArm64Fixture(entries, {
+      baseAddr, name, symbolFor:(a) => a === target ? 'target' : null, callPrototypeFor,
+    });
+    for (const legacy of [{}, { forceLegacyDecompiler:true }, { semanticIR:false }]) {
+      const value = decompile(model, { ...opts, ...legacy, _engine:'js', functionPrototype });
+      const dto = await publish(value);
+      assert.equal(dto.status.completeness, 'partial', name);
+      assert.ok(dto.status.lossReasons.includes(loss), name);
+      assert.equal(dto.value.pseudocode, value.pseudocode);
+    }
+    const canonical = analyzeSemanticFunction({
+      architecture:'arm64', platform:'linux', abiId:'aapcs64', name,
+      binaryId:'wide-return-test', sliceId:'a64', decoderSemanticVersion:'legacy-model-decoder-v1',
+      dataEndianness:'little', instructionEndianness:'little', functionPrototype, callPrototypeFor,
+      instructions:entries.map((entry, row) => {
+        const address = baseAddr + 4n * BigInt(row);
+        return { ...makeInstruction({ ...entry, row, address }), word:entry.word, size:4, length:4,
+          origin:{ virtualRanges:[{ sliceId:'a64', start:address, length:4 }] } };
+      }),
+    }, { _engine:'js' }).decompiler;
+    assert.equal(canonical.completeness, 'partial', name);
+    const dto = await publish(canonical);
+    assert.equal(dto.status.completeness, 'partial', name);
+    assert.ok(dto.status.lossReasons.includes(loss), name);
+  }
+
+  const { model, opts } = makeArm64Fixture([{ mn:'mov', ops:'x0, #3', word:0xd2800060 }, ret]);
+  for (const returnType of ['uint64_t', 'unsigned __int128 *']) {
+    const dto = await publish(decompile(model, { ...opts, _engine:'js', functionPrototype:{ returnType } }));
+    assert.equal(dto.status.completeness, 'complete', returnType);
+  }
+  const metadataModel = { ...model, functionPrototype:{ returnType:'__uint128_t' } };
+  const metadataDto = await publish(decompile(metadataModel, { ...opts, _engine:'js' }));
+  assert.equal(metadataDto.status.completeness, 'partial');
+  assert.ok(metadataDto.status.lossReasons.includes(loss));
+
+  const snapshot = {
+    __canonicalArchitectureId:'arm64',
+    __canonicalDecompiler:{ pseudocode:'void example(void);', completeness:'truncated', lossReasons:['old-loss'] },
+  };
+  const dto = await publish(decompile(snapshot, { functionPrototype:{ returnType:'__int128' } }));
+  assert.equal(dto.status.completeness, 'truncated');
+  assert.deepEqual(dto.status.lossReasons, ['old-loss', loss]);
+  assert.deepEqual(snapshot.__canonicalDecompiler.lossReasons, ['old-loss']);
+});
+
+test('ARM64 wide return preserves loss reasons from both producer status shapes', async () => {
+  const pseudocode = '__int128 example(void) { return 3; }';
+  const loss = 'unmodeled-arm64-wide-integer-return';
+  for (const [top, nested, expected] of [
+    [undefined, ['old-loss'], ['old-loss', loss]],
+    [['top-loss', 'shared-loss'], ['shared-loss', 'nested-loss'], ['top-loss', 'shared-loss', 'nested-loss', loss]],
+  ]) {
+    const snapshot = Object.freeze({
+      pseudocode,
+      ...(top ? { lossReasons:Object.freeze(top) } : {}),
+      status:Object.freeze({ completeness:'truncated', lossReasons:Object.freeze(nested) }),
+    });
+    const result = decompile({ __canonicalArchitectureId:'arm64', __canonicalDecompiler:snapshot }, {
+      functionPrototype:{ returnType:'__int128' },
+    });
+    assert.equal(result.pseudocode, pseudocode);
+    assert.deepEqual(result.lossReasons, expected);
+    assert.equal(result.status, snapshot.status);
+    const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => result }).decompile(null, 0x10000n);
+    assert.equal(dto.status.completeness, 'truncated');
+    assert.deepEqual(dto.status.lossReasons, expected);
+    assert.equal(dto.value.pseudocode, pseudocode);
+  }
+});
+
+test('translation unit withholds the scalar JS body of an explicit ARM64 wide return', async () => {
+  const baseAddr = 0x10000n;
+  const name = 'return_register_pair';
+  const { model, opts } = makeArm64Fixture([
+    { mn:'mov', ops:'x0, #3', word:0xd2800060 },
+    { mn:'mov', ops:'x1, #7', word:0xd28000e1 },
+    { mn:'ret', word:0xd65f03c0 },
+  ], { baseAddr, name });
+  const run = async (returnType) => {
+    const result = decompile(model, { ...opts, _engine:'js', functionPrototype:{ name, returnType, params:[] } });
+    assert.match(result.pseudocode, /return 3;/);
+    const adapter = createAppAnalysisQueryAdapter({
+      async analyzeFunction() { return { startAddress:baseAddr, name, decompiler:result }; },
+    });
+    return adapter.translationUnit(null, [baseAddr]);
+  };
+
+  const wide = await run('unsigned __int128');
+  assert.equal(wide.status.completeness, 'partial');
+  assert.equal(wide.value.functions[0].syntaxOnly, true);
+  assert.ok(wide.value.unresolved.some((item) => item.reason === 'unmodeled-arm64-wide-integer-return'));
+  assert.match(wide.value.source, /__builtin_trap\(\)/);
+  assert.doesNotMatch(wide.value.source, /return 3;/);
+  assert.match(wide.value.functions[0].originalPseudocode, /return 3;/);
+
+  const scalar = await run('uint64_t');
+  assert.equal(scalar.status.completeness, 'complete');
+  assert.equal(scalar.value.functions[0].syntaxOnly, false);
+  assert.match(scalar.value.source, /return 3;/);
+});
+
+test('ARM64 wide return loss coexists with other JS control-flow losses', async () => {
+  const baseAddr = 0x10000n;
+  const target = 0x10100n;
+  const name = 'wide_unresolved_tail';
+  const wideLoss = 'unmodeled-arm64-wide-integer-return';
+  for (const [stub, forceLegacyDecompiler, controlLoss] of [
+    ['_objc_msgSend$go:', false, 'unknown-call-arguments'],
+    ['_objc_msgSend$go:', true, 'unknown-call-arguments'],
+    [null, true, 'opaque-external-branch'],
+  ]) {
+    const { model, opts } = makeArm64Fixture([{ mn:'b', ops:'#0x10100', word:0x14000040 }], {
+      baseAddr, name, symbolFor:(a) => a === target ? stub : null,
+    });
+    const jsOpts = { ...opts, _engine:'js', objcSyntax:'c', forceLegacyDecompiler };
+    const original = decompile(model, jsOpts);
+    const value = decompile(model, { ...jsOpts, functionPrototype:{ returnType:'unsigned __int128' } });
+    assert.equal(value.pseudocode, original.pseudocode);
+    const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => value }).decompile(null, baseAddr);
+    assert.equal(dto.status.completeness, 'partial');
+    assert.ok(dto.status.lossReasons.includes(wideLoss));
+    assert.ok(dto.status.lossReasons.includes(controlLoss));
+    const tu = buildCTranslationUnit([{ ...value, name, address:baseAddr }]);
+    assert.equal(tu.completeness, 'partial');
+    assert.equal(tu.functions[0].syntaxOnly, true);
+    assert.match(tu.source, /__builtin_trap\(\)/);
+  }
+});

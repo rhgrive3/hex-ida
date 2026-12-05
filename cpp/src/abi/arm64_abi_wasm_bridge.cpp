@@ -1247,6 +1247,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
     if (r.bits > 0u) w.kv_u32("bits", r.bits, f);
     else w.kv_null("bits", f);
     if (r.bytes > 0u) w.kv_u32("bytes", r.bytes, f);
+    else if (r.abi_class == AbiClass::AGGREGATE_UNPROVEN) w.kv_null("bytes", f);
     if (r.aggregate) w.kv_bool("aggregate", true, f);
     w.kv_bool("partial", true, f);
     if (r.reason) w.kv_str("reason", r.reason, f);
@@ -1340,6 +1341,96 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
   w.ch('}');
 }
 
+// JSON already excludes JS accessors, providers and cyclic records. Match the
+// strict Darwin return boundary's remaining metadata checks in registry.js,
+// before layout inference; a malformed shape is not merely unproven layout.
+bool present_metadata(int32_t node) {
+  return node >= 0 && g_ws.nodes[node].kind != JsonNode::NUL;
+}
+
+template <size_t N>
+bool valid_metadata_kind(const auto& get, const char* const (&keys)[N], JsonNode::Kind kind) {
+  for (const char* key : keys) {
+    const int32_t node = get(key);
+    if (!present_metadata(node)) continue;
+    const JsonNode& value = g_ws.nodes[node];
+    // exact_int is limited to JS's safe integer range by JsonReader. Do not
+    // apply the tighter uint32_t restriction used by physical layout parsing.
+    if (value.kind != kind || (kind == JsonNode::NUM && !value.exact_int)) return false;
+  }
+  return true;
+}
+
+bool valid_return_metadata(int32_t record, int32_t defaults = -1, uint32_t depth = 0u) {
+  if (depth > 32u || (present_metadata(record) && g_ws.nodes[record].kind != JsonNode::OBJ) ||
+      (present_metadata(defaults) && g_ws.nodes[defaults].kind != JsonNode::OBJ)) return false;
+  const auto get = [record, defaults](const char* key) {
+    const int32_t primary = obj_get(record, key);
+    return primary >= 0 ? primary : obj_get(defaults, key);
+  };
+  constexpr const char* kStrings[] = {
+      "type", "name", "kind", "abiClass", "class", "callingConvention", "convention", "cc",
+      "returnType", "resultType", "ret", "result", "returnClass", "resultClass", "swiftRole"};
+  constexpr const char* kIntegers[] = {
+      "bits", "sizeBits", "returnBits", "returnBytes", "elementBits", "memberBits", "alignmentBytes",
+      "alignBytes", "alignment", "lmul", "LMUL", "tupleCount", "nf", "byteOffset", "offsetBytes",
+      "offset", "bytes", "sizeBytes", "length", "count", "memberCount", "fixedParameterCount"};
+  constexpr const char* kBooleans[] = {
+      "pointer", "isPointer", "aggregate", "isAggregate", "vector", "isVector", "floating",
+      "complexX87", "x87", "nonTrivialForCalls", "nonTrivial", "trivialForCalls", "pod", "hfa",
+      "hva", "mask", "vectorMask", "fixedLengthVector", "signed", "returnsValue", "void",
+      "indirectResult", "variadic", "varargs", "named", "unnamed", "mayContainPointers",
+      "containsPointers", "returnTrivialForCalls", "returnNonTrivialForCalls", "swiftSelf",
+      "swiftself", "swiftError", "swifterror", "swiftAsync", "swiftasync", "swiftThrows", "throws", "async"};
+  if (!valid_metadata_kind(get, kStrings, JsonNode::STR) ||
+      !valid_metadata_kind(get, kIntegers, JsonNode::NUM) ||
+      !valid_metadata_kind(get, kBooleans, JsonNode::BOOL)) return false;
+
+  constexpr const char* kStringArrays[] = {"eightbyteClasses", "abiClasses", "returnEightbyteClasses"};
+  for (const char* key : kStringArrays) {
+    const int32_t node = get(key);
+    if (!present_metadata(node)) continue;
+    if (g_ws.nodes[node].kind != JsonNode::ARR) return false;
+    for (int32_t i = g_ws.nodes[node].first_child; i >= 0; i = g_ws.nodes[i].next_sibling) {
+      if (g_ws.nodes[i].kind != JsonNode::STR) return false;
+    }
+  }
+  constexpr const char* kRecordArrays[] = {"args", "parameters", "params", "arguments", "members", "elements", "fields"};
+  for (const char* key : kRecordArrays) {
+    const int32_t node = get(key);
+    if (!present_metadata(node)) continue;
+    const JsonNode& value = g_ws.nodes[node];
+    if ((cstr_eq(key, "members") || cstr_eq(key, "elements")) &&
+        value.kind == JsonNode::NUM && value.exact_int) continue;
+    if (value.kind != JsonNode::ARR) return false;
+    for (int32_t i = value.first_child; i >= 0; i = g_ws.nodes[i].next_sibling) {
+      if (g_ws.nodes[i].kind == JsonNode::STR) continue;
+      if (g_ws.nodes[i].kind != JsonNode::OBJ || !valid_return_metadata(i, -1, depth + 1u)) return false;
+    }
+  }
+  constexpr const char* kRecords[] = {"layout", "returnAggregate", "functionPrototype", "prototype"};
+  for (const char* key : kRecords) {
+    const int32_t node = get(key);
+    if (!present_metadata(node)) continue;
+    if (cstr_eq(key, "returnAggregate") && g_ws.nodes[node].kind == JsonNode::BOOL) continue;
+    if (!valid_return_metadata(node, -1, depth + 1u)) return false;
+  }
+  return true;
+}
+
+bool valid_call_return_metadata(int32_t inp, int32_t opts, int32_t prototype) {
+  constexpr const char* kCallingConvention[] = {"callingConvention", "convention", "cc"};
+  const auto get = [inp](const char* key) { return obj_get(inp, key); };
+  // Array options have no named metadata after JS snapshots enumerable keys.
+  const int32_t authority = opts >= 0 && g_ws.nodes[opts].kind == JsonNode::ARR ? -1 : opts;
+  return valid_metadata_kind(get, kCallingConvention, JsonNode::STR) &&
+      valid_return_metadata(prototype) && valid_return_metadata(authority);
+}
+
+void write_invalid_return_metadata(JsonWriter& writer) {
+  writer.raw(R"({"reg":null,"partial":true,"exact":false,"certainty":"unknown","reason":"abi-prototype-metadata-invalid"})");
+}
+
 }  // namespace
 
 extern "C" {
@@ -1374,6 +1465,7 @@ uint32_t hex_classify_arm64_abi_vector(
 
   g_ws.proto.fixed_param_count = -1;
   JsonWriter writer(reinterpret_cast<char*>(out_ptr), out_cap);
+  const bool strict_darwin = variant != Arm64AbiVariant::AAPCS64;
 
   if (cstr_eq(op_str, "classifyArguments")) {
     int32_t cp = (inp >= 0) ? obj_get(inp, "callPrototype") : -1;
@@ -1411,6 +1503,10 @@ uint32_t hex_classify_arm64_abi_vector(
     write_call_args_json(writer, g_ws.call_args, variant);
   } else if (cstr_eq(op_str, "classifyCallReturn")) {
     const int32_t cp = (inp >= 0) ? obj_get(inp, "callPrototype") : -1;
+    if (strict_darwin && !valid_call_return_metadata(inp, opts, cp)) {
+      write_invalid_return_metadata(writer);
+      return writer.ok() ? writer.size() : 0u;
+    }
     if (cp >= 0) {
       g_ws.proto.has_return = true;
       g_ws.proto.ret = parse_type_desc(cp, true);
@@ -1423,6 +1519,14 @@ uint32_t hex_classify_arm64_abi_vector(
     classify_call_return(variant, g_ws.proto, g_ws.call_ret);
     write_return_json(writer, g_ws.call_ret);
   } else if (cstr_eq(op_str, "classifyFunctionReturn")) {
+    // JS spreads these objects before guarding. Input keys, including null,
+    // override default keys, and non-record inputs have no named metadata.
+    const int32_t metadata_input = inp >= 0 && g_ws.nodes[inp].kind == JsonNode::OBJ ? inp : -1;
+    const int32_t metadata_defaults = opts >= 0 && g_ws.nodes[opts].kind == JsonNode::OBJ ? opts : -1;
+    if (strict_darwin && !valid_return_metadata(metadata_input, metadata_defaults)) {
+      write_invalid_return_metadata(writer);
+      return writer.ok() ? writer.size() : 0u;
+    }
     int32_t fp = (inp >= 0) ? obj_get(inp, "functionPrototype") : -1;
     if (fp < 0 && inp >= 0) fp = obj_get(inp, "prototype");
     if (fp < 0 && opts >= 0) fp = obj_get(opts, "functionPrototype");

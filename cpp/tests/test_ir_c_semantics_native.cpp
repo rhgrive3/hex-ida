@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
 
 namespace {
@@ -18,7 +19,8 @@ alignas(64) uint8_t scratch[8u * 1024u * 1024u];
 alignas(64) uint8_t output[4u * 1024u * 1024u];
 
 template <size_t N>
-std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_success = true) {
+std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_success = true,
+                      const char* declared_return = nullptr) {
   hex::Arena sa, oa;
   sa.init_fixed(scratch, sizeof(scratch));
   oa.init_fixed(output, sizeof(output));
@@ -29,6 +31,15 @@ std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_
   in.name = name;
   in.name_len = std::strlen(name);
   in.emit_stdint_header = true;
+  static hex::decompiler::UserDecompileContext user{};
+  if (declared_return) {
+    user.reset();
+    if (user.set_func(name, in.name_len, declared_return, std::strlen(declared_return)) != HEX_OK) {
+      std::fprintf(stderr, "%s: could not set return type\n", name);
+      std::abort();
+    }
+    in.user_ctx = &user;
+  }
   IrV2Result res{};
   const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
   if (!expect_success) {
@@ -41,6 +52,61 @@ std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_
     std::abort();
   }
   return std::string(res.text, res.text_len);
+}
+
+// Exercise a recovered floating C type whose consumer is an integer zero
+// test. Construct typed IR explicitly so the fixture reaches the register-bit
+// coercion, rather than the separate lowering for a decoded FMOV.
+std::string lower_fp_register_zero(uint8_t width, const char* name) {
+  hex::Arena sa, oa;
+  sa.init_fixed(scratch, sizeof(scratch));
+  oa.init_fixed(output, sizeof(output));
+  IrInst insts[3]{};
+  for (IrInst& ins : insts) {
+    ins.src0 = ins.src1 = ins.src2 = ins.mem_token = ins.slot = kNoVal;
+    ins.var_idx = -1;
+  }
+  insts[0].op = OP_PARAM;
+  insts[0].width = width;
+  insts[0].slot = reg_slot_vec(0u);
+  insts[0].reg_class = REG_CLASS_VEC;
+  for (uint32_t i = 1u; i < 3u; ++i) {
+    insts[i].op = OP_CONST;
+    insts[i].width = 64u;
+    insts[i].block = i;
+    insts[i].imm = i == 1u;
+  }
+  BlockTerm terms[3]{};
+  terms[0].op = TERM_COND_ZERO;
+  terms[0].val = 0u;
+  terms[0].width = width;
+  terms[0].succ_true = 1;
+  terms[0].succ_false = 2;
+  for (uint32_t i = 1u; i < 3u; ++i) {
+    terms[i].op = TERM_RET;
+    terms[i].val = i;
+    terms[i].succ_true = terms[i].succ_false = -1;
+  }
+  uint64_t block_addrs[3] = {0x1000u, 0x1004u, 0x1008u};
+  IrType value_types[3] = {
+      width == 32u ? IrType::float32() : IrType::float64(), IrType::unknown(), IrType::unknown()};
+  TypeSource sources[3] = {TypeSource::ABI, TypeSource::NONE, TypeSource::NONE};
+  IrTypeMap types{3u, value_types, sources};
+  uint32_t count = 3u;
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &count;
+  in.inst_cap = 3u;
+  in.block_terms = terms;
+  in.block_count = 3u;
+  in.block_addrs = block_addrs;
+  in.types = &types;
+  IrCBackendConfig cfg{};
+  cfg.naming.default_func_name = name;
+  cfg.naming.default_func_name_len = std::strlen(name);
+  const auto res = run_ir_c_backend(oa, sa, in, cfg);
+  if (!res.ok || res.validate_failed() || !res.printed.text || !res.printed.text_len) std::abort();
+  return {res.printed.text, res.printed.text_len};
 }
 
 bool launch(const char* file, char* const argv[]) {
@@ -65,6 +131,9 @@ int main() {
   const uint32_t q_zero[] = {0x6f00e400u, 0xad000000u, 0xd65f03c0u};
   const uint32_t q_mix[] = {0x3dc00020u, 0x3d800000u, 0x9e660000u, 0xd65f03c0u};
   const uint32_t word_wrap[] = {0x0b020449u, 0x8b090000u, 0xd65f03c0u};
+  // The live value in x0 is an address even though the untyped function's
+  // recovered prototype is a GP return. Do not rely on implicit C conversion.
+  const uint32_t store_return_address[] = {0x91002000u, 0xf9000001u, 0xd65f03c0u};
   const uint32_t jump_table[] = {0x10000049u, 0x3860692au, 0x8b0a0929u, 0xd61f0120u};
   const uint32_t fp_const[] = {0xd2933348u, 0xf2b33328u, 0xf2d33328u, 0xf2e7f728u,
                                0x9e670101u, 0x1e610800u, 0xd65f03c0u};  // fmul d0,d0,0.1
@@ -94,6 +163,8 @@ int main() {
   text += decompile(q_copy, "q_copy");
   text += decompile(q_zero, "q_zero");
   text += decompile(word_wrap, "word_wrap");
+  text += decompile(store_return_address, "store_return_address");
+  text += decompile(store_return_address, "store_return_pointer", true, "void *");
   text += decompile(fp_const, "fp_const");
   text += decompile(fixed_s32_s, "fixed_s32_s");
   text += decompile(fixed_u32_d, "fixed_u32_d");
@@ -103,6 +174,8 @@ int main() {
   text += decompile(fixed_s32_d, "fixed_s32_d");
   text += decompile(fixed_s64_s, "fixed_s64_s");
   text += decompile(fixed_u64_d, "fixed_u64_d");
+  text += lower_fp_register_zero(32u, "fp_register_zero32");
+  text += lower_fp_register_zero(64u, "fp_register_zero64");
   text += R"c(
 static uint32_t bits32(float x) { uint32_t b; memcpy(&b, &x, sizeof b); return b; }
 static uint64_t bits64(double x) { uint64_t b; memcpy(&b, &x, sizeof b); return b; }
@@ -129,6 +202,15 @@ int main(void) {
     memset(expected + 1, 0, 32);
     q_zero(dst + 1);
     assert(memcmp(dst, expected, sizeof(dst)) == 0);
+    uint64_t slots[2] = {UINT64_C(0x0123456789abcdef), 0};
+    const uint64_t stored = UINT64_C(0xfedcba9876543210);
+    const uint64_t address = (uint64_t)store_return_address(slots, stored);
+    assert(address == (uint64_t)(uintptr_t)&slots[1]);
+    assert(slots[0] == UINT64_C(0x0123456789abcdef) && slots[1] == stored);
+    uint64_t ptr_slots[2] = {UINT64_C(0x0123456789abcdef), 0};
+    void *ptr = store_return_pointer(ptr_slots, stored);
+    assert(ptr == &ptr_slots[1]);
+    assert(ptr_slots[0] == UINT64_C(0x0123456789abcdef) && ptr_slots[1] == stored);
     const double f = fp_const(1.0);
     uint64_t bits;
     memcpy(&bits, &f, sizeof(bits));
@@ -157,6 +239,18 @@ int main(void) {
     assert(bits32(fixed_u64_s(UINT64_MAX)) == UINT32_C(0x3f800000)); // nearest 1
     assert(bits64(fixed_s64_d(INT64_MIN)) == UINT64_C(0xbff0000000000000)); // -1
     assert(bits64(fixed_s32_d(0)) == 0);
+    const uint32_t w[] = {0, UINT32_C(0x80000000), 1, UINT32_C(0x7f800000),
+                          UINT32_C(0x7fc00042), UINT32_C(0x7f800001)};
+    const uint64_t x[] = {0, UINT64_C(0x8000000000000000), 1, UINT64_C(0x7ff0000000000000),
+                          UINT64_C(0x7ff8000000000042), UINT64_C(0x7ff0000000000001)};
+    for (unsigned i = 0; i < sizeof(w) / sizeof(w[0]); ++i) {
+        float f;
+        double d;
+        memcpy(&f, &w[i], sizeof(f));
+        memcpy(&d, &x[i], sizeof(d));
+        assert(fp_register_zero32(f) == (w[i] == 0));
+        assert(fp_register_zero64(d) == (x[i] == 0));
+    }
     return 0;
 }
 )c";
@@ -171,8 +265,8 @@ int main(void) {
     assert(file);
   }
   char cc[] = "cc", std[] = "-std=gnu11", opt[] = "-O2", san[] = "-fsanitize=undefined",
-       fatal[] = "-fno-sanitize-recover=undefined", out[] = "-o";
-  char* compile[] = {cc, std, opt, san, fatal, out, const_cast<char*>(binary.c_str()),
+       fatal[] = "-fno-sanitize-recover=undefined", strict[] = "-Werror=int-conversion", out[] = "-o";
+  char* compile[] = {cc, std, opt, san, fatal, strict, out, const_cast<char*>(binary.c_str()),
                      const_cast<char*>(source.c_str()), nullptr};
   char* run[] = {const_cast<char*>(binary.c_str()), nullptr};
   if (!launch(cc, compile) || !launch(run[0], run)) {
@@ -183,6 +277,6 @@ int main(void) {
   unlink(source.c_str());
   unlink(binary.c_str());
   rmdir(dir);
-  std::puts("test_ir_c_semantics_native: carry, word wrap, 32-byte Q effects, and FP constant PASS");
+  std::puts("test_ir_c_semantics_native: carry, word wrap, 32-byte Q effects, FP constant, and FP register-bit branch PASS");
   return 0;
 }

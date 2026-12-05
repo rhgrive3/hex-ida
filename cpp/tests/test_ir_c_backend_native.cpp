@@ -221,7 +221,10 @@ static void test_end_to_end_single_arena_pipeline() {
   CHECK(std::strstr(res.printed.text, "[self_obj updateWith:arr]") != nullptr);
   CHECK(std::strstr(res.printed.text, "self_obj->score") != nullptr);
   CHECK(std::strstr(res.printed.text, "self_obj->total") != nullptr);
-  CHECK(std::strstr(res.printed.text, "arr[idx]") != nullptr);
+  // Renaming the integer register to arr does not make it a C pointer.
+  CHECK(std::strstr(res.printed.text, "uint64_t arr)") != nullptr);
+  CHECK(std::strstr(res.printed.text, "((uint32_t*)arr)[idx]") != nullptr);
+  CHECK(std::strstr(res.printed.text, "arr[idx]") == nullptr);
   CHECK(std::strstr(res.printed.text, "/ 3") != nullptr);
   CHECK(std::strstr(res.printed.text, "return ") != nullptr);
 
