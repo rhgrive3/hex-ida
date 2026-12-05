@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { validateGoldenRebaseline } from '../../tools/validation/golden-rebaseline-gate.mjs';
 import { checkJsDecompilerFreeze } from '../../tools/validation/js-decompiler-freeze.mjs';
-import { analyzeDecompiledC, measureGoldenManifest } from '../../tools/decompiler/quality/measure.mjs';
+import { analyzeDecompiledC, measureGoldenManifest, stripHelperPreamble } from '../../tools/decompiler/quality/measure.mjs';
 import { extractCallerStackStoreOffsets, verifyDarwinOracle } from '../../tools/abi/gen-darwin-oracle.mjs';
 
 test('G-GOLDEN: rejects golden manifest edits without CHANGE.json or with quality regression', () => {
@@ -159,4 +159,20 @@ _caller:
     compileFn: () => ({ available: false, error: 'clang missing' }),
   });
   assert.equal(noClangAllowed.ok, true);
+});
+
+test('WO1-Q: helper definitions before the function are not read as its body', () => {
+  const helper = '#ifndef HEX_HELPER__hex_ror32\n#define HEX_HELPER__hex_ror32\n'
+    + 'static inline uint32_t __hex_ror32(uint32_t x, uint64_t n)\n{\n    n &= 31;\n'
+    + '    return n ? (x >> n) | (x << (32 - n)) : x;\n}\n#endif\n';
+  const fn = 'uint32_t f(uint32_t a1)\n{\n    uint32_t v1;\n\n    v1 = __hex_ror32(a1, 3);\n    return v1;\n}\n';
+  assert.equal(stripHelperPreamble(helper + fn), fn);
+  const withHelper = analyzeDecompiledC(helper + fn, { runClang: true });
+  const plain = analyzeDecompiledC(fn.replace('__hex_ror32(a1, 3)', 'a1 + 3'), { runClang: true });
+  assert.equal(withHelper.undeclaredCount, 0);
+  assert.equal(plain.undeclaredCount, 0);
+  assert.equal(withHelper.clangSyntaxOk, true);
+  // A real undeclared name in the function body is still counted.
+  const broken = analyzeDecompiledC(helper + fn.replace('return v1;', 'return ghost_var;'));
+  assert.deepEqual(broken.undeclaredNames, ['ghost_var']);
 });

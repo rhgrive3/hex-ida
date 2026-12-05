@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "decompiler/ir/ir_expr_simplify.hpp"
 #include "hex_core/arena.hpp"
 #include "hex_core/types.hpp"
 
@@ -461,10 +462,27 @@ static void collect_block_slot_defs(
       case DEC_MOVN:
       case DEC_MOVK:
       case DEC_COND_SEL:
+      case DEC_ADD_CARRY:
+      case DEC_MADD_LONG:
+      case DEC_MULH:
       case DEC_ADR:
       case DEC_ADRP:
       case DEC_MRS:
         mark_gp(d.rd);
+        break;
+      case DEC_COND_CMP:
+      case DEC_FP_COND_CMP:
+        mark_def(kSlotFlags);
+        break;
+      case DEC_SIMD_LANE:
+        if (d.subop == SIMD_LANE_UMOV || d.subop == SIMD_LANE_SMOV) mark_gp(d.rd);
+        else mark_vec(d.rd);
+        break;
+      case DEC_SIMD_CVT_SCALAR:
+        mark_vec(d.rd);
+        break;
+      case DEC_BARRIER:
+        mark_def(kSlotMemToken);
         break;
       case DEC_LDR_LIT:
         if ((d.flags & DEC_FLAG_FP_SIMD) != 0u) mark_vec(d.rd);
@@ -876,7 +894,10 @@ HexStatus build_arm64_ssa(
     uint32_t call_words = 0u;
     for (uint32_t i = 0u; i < word_count; ++i) {
       const DecInsn& d = out->dec[i];
-      if (d.kind == DEC_BL || d.kind == DEC_BLR || d.kind == DEC_PAC) ++call_words;
+      if (d.kind == DEC_BL || d.kind == DEC_BLR || d.kind == DEC_PAC ||
+          d.kind == DEC_B_TAIL || d.kind == DEC_BR) {
+        ++call_words;
+      }
     }
     out->num_call_snaps = 0u;
     out->call_snap_cap = call_words;
@@ -1353,7 +1374,8 @@ HexStatus build_arm64_ssa(
           // W2a: capture the register state reaching a potential call before it is lowered.
           const uint32_t pre_insn_inst_count = out->num_insts;
           SsaCallRegSnapshot* pending_snap = nullptr;
-          if ((d.kind == DEC_BL || d.kind == DEC_BLR || d.kind == DEC_PAC) &&
+          if ((d.kind == DEC_BL || d.kind == DEC_BLR || d.kind == DEC_PAC ||
+               d.kind == DEC_B_TAIL || d.kind == DEC_BR) &&
               out->call_snaps && out->num_call_snaps < out->call_snap_cap) {
             pending_snap = &out->call_snaps[out->num_call_snaps];
             pending_snap->call_inst = kNoVal;
@@ -1835,6 +1857,126 @@ HexStatus build_arm64_ssa(
               break;
             }
 
+            case DEC_COND_CMP:
+            case DEC_FP_COND_CMP: {
+              // CCMP / CCMN / FCCMP{E}: NZCV' = cond ? compare(op1, op2) : #nzcv.
+              // The flags slot stays a packed NZCV word (N=8, Z=4, C=2, V=1); the result
+              // is an OP_FLAG_CCMP over the incoming flags, the compare and the immediate.
+              uint32_t cmp = kNoVal;
+              if (d.kind == DEC_COND_CMP) {
+                const uint32_t lhs = read_gp(b, d.rn, d.width, d.pc, false);
+                const uint32_t rhs = (d.subop & 2u) != 0u ? make_const(b, d.width, d.imm_u, d.pc)
+                                                           : read_gp(b, d.rm, d.width, d.pc, false);
+                if (lhs == kNoVal || rhs == kNoVal) return HEX_ERR_OOM;
+                cmp = emit_bin(b, (d.subop & 1u) != 0u ? OP_FLAG_ADD : OP_FLAG_SUB,
+                               d.width, lhs, rhs, d.pc);
+              } else {
+                IrInst fc = make_base_inst(OP_FP_CMP, d.width, b, d.pc);
+                fc.reg_class = REG_CLASS_FLAGS;
+                fc.vec_subview = d.vec_subview;
+                fc.subop = d.subop;
+                fc.src0 = read_vec(d.rn, d.width);
+                fc.src1 = read_vec(d.rm, d.width);
+                if (fc.src0 == kNoVal || fc.src1 == kNoVal) return HEX_ERR_OOM;
+                cmp = add_inst(*out, fc);
+              }
+              if (cmp == kNoVal) return HEX_ERR_OOM;
+              uint32_t result = cmp;
+              if (d.aux < 14u) {
+                // Conditions AL (14) and NV (15) always hold: the compare is the result.
+                const uint32_t prev = cur_val[kSlotFlags];
+                IrInst nz = make_base_inst(OP_CONST, 32u, b, d.pc);
+                nz.reg_class = REG_CLASS_FLAGS;
+                nz.imm = static_cast<uint64_t>(d.aux2 & 0xFu);
+                const uint32_t nzid = add_inst(*out, nz);
+                if (prev == kNoVal || nzid == kNoVal) return HEX_ERR_OOM;
+                IrInst sel = make_base_inst(OP_FLAG_CCMP, 32u, b, d.pc);
+                sel.reg_class = REG_CLASS_FLAGS;
+                sel.subop = d.aux;
+                sel.src0 = prev;
+                sel.src1 = cmp;
+                sel.src2 = nzid;
+                result = add_inst(*out, sel);
+                if (result == kNoVal) return HEX_ERR_OOM;
+              }
+              if (!set_slot(kSlotFlags, result)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_ADD_CARRY: {
+              // ADC: rn + rm + C.  SBC: rn + ~rm + C == rn - rm - (1 - C).
+              if (d.rd < kNumGpRegs) {
+                const uint32_t fl = cur_val[kSlotFlags];
+                const uint32_t vn = read_gp(b, d.rn, d.width, d.pc, false);
+                const uint32_t vm = read_gp(b, d.rm, d.width, d.pc, false);
+                const uint32_t one = make_const(b, d.width, 1ULL, d.pc);
+                const uint32_t zero = make_const(b, d.width, 0ULL, d.pc);
+                if (fl == kNoVal || vn == kNoVal || vm == kNoVal || one == kNoVal || zero == kNoVal) {
+                  return HEX_ERR_OOM;
+                }
+                IrInst sel = make_base_inst(OP_SELECT, d.width, b, d.pc);
+                sel.reg_class = REG_CLASS_GP;
+                sel.subop = (d.subop != 0u) ? 3u : 2u;  // SBC needs the borrow (C clear), ADC the carry (C set)
+                sel.src0 = fl;
+                sel.src1 = one;
+                sel.src2 = zero;
+                const uint32_t bit = add_inst(*out, sel);
+                if (bit == kNoVal) return HEX_ERR_OOM;
+                const IrOp aop = (d.subop != 0u) ? OP_SUB : OP_ADD;
+                const uint32_t t = emit_bin(b, aop, d.width, vn, vm, d.pc);
+                if (t == kNoVal) return HEX_ERR_OOM;
+                const uint32_t res = emit_bin(b, aop, d.width, t, bit, d.pc);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_MADD_LONG: {
+              // rd = ra +/- (ext32(rn) * ext32(rm)) in 64 bits; ra == XZR gives SMULL / UMULL / ...NEGL.
+              if (d.rd < kNumGpRegs) {
+                const IrOp ext = (d.subop & 2u) != 0u ? OP_ZEXT : OP_SEXT;
+                const uint32_t vn = read_gp(b, d.rn, 32u, d.pc, false);
+                const uint32_t vm = read_gp(b, d.rm, 32u, d.pc, false);
+                if (vn == kNoVal || vm == kNoVal) return HEX_ERR_OOM;
+                const uint32_t en = emit_un(b, ext, 64u, vn, 32ULL, d.pc);
+                const uint32_t em = emit_un(b, ext, 64u, vm, 32ULL, d.pc);
+                const uint32_t prod = emit_bin(b, OP_MUL, 64u, en, em, d.pc);
+                if (prod == kNoVal) return HEX_ERR_OOM;
+                uint32_t res = prod;
+                if (d.ra == 31u) {
+                  if ((d.subop & 1u) != 0u) res = emit_un(b, OP_NEG, 64u, prod, 0ULL, d.pc);
+                } else {
+                  const uint32_t va = read_gp(b, d.ra, 64u, d.pc, false);
+                  res = emit_bin(b, (d.subop & 1u) != 0u ? OP_SUB : OP_ADD, 64u, va, prod, d.pc);
+                }
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_MULH: {
+              // High 64 bits of the 128-bit product (OP_MULH, not a truncating OP_MUL).
+              if (d.rd < kNumGpRegs) {
+                const uint32_t vn = read_gp(b, d.rn, 64u, d.pc, false);
+                const uint32_t vm = read_gp(b, d.rm, 64u, d.pc, false);
+                if (vn == kNoVal || vm == kNoVal) return HEX_ERR_OOM;
+                IrInst mh = make_base_inst(OP_MULH, 64u, b, d.pc);
+                mh.reg_class = REG_CLASS_GP;
+                mh.subop = (d.subop != 0u) ? kMulSubopUmulh : kMulSubopSmulh;
+                mh.src0 = vn;
+                mh.src1 = vm;
+                const uint32_t res = add_inst(*out, mh);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
             case DEC_ADR:
             case DEC_ADRP: {
               if (d.rd < kNumGpRegs) {
@@ -2266,16 +2408,25 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_FP_BINOP: {
-              const IrOp fop = (d.subop == FP_MUL) ? OP_FP_MUL
+              const IrOp fop = (d.subop == FP_MUL || d.subop == FP_NMUL) ? OP_FP_MUL
                              : (d.subop == FP_DIV) ? OP_FP_DIV
-                             : (d.subop == FP_ADD) ? OP_FP_ADD : OP_FP_SUB;
+                             : (d.subop == FP_ADD) ? OP_FP_ADD : OP_FP_SUB;  // FP_SUB, FP_ABD
               IrInst ins = make_base_inst(fop, d.width, b, d.pc);
               ins.reg_class = REG_CLASS_VEC;
               ins.vec_subview = d.vec_subview;
               ins.src0 = read_vec(d.rn, 64u);
               ins.src1 = read_vec(d.rm, 64u);
-              const uint32_t res = add_inst(*out, ins);
+              uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
+              if (d.subop == FP_NMUL || d.subop == FP_ABD) {
+                // FNMUL = FPNeg(FPMul(a, b)); FABD = FPAbs(FPSub(a, b)).
+                IrInst post = make_base_inst(d.subop == FP_NMUL ? OP_FP_NEG : OP_FP_ABS, d.width, b, d.pc);
+                post.reg_class = REG_CLASS_VEC;
+                post.vec_subview = d.vec_subview;
+                post.src0 = res;
+                res = add_inst(*out, post);
+                if (res == kNoVal) return HEX_ERR_OOM;
+              }
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
               break;
             }
@@ -2335,16 +2486,49 @@ HexStatus build_arm64_ssa(
                 const uint8_t rmode = d.aux2 >> 3u;
                 ins.subop = (d.aux2 & 4u) != 0u ? 4u : (rmode == 3u ? 0u : rmode + 1u);
               }
+              // Fixed-point forms (imm_u = fbits != 0) scale by an exact power of two:
+              // SCVTF / UCVTF: Int(x) * 2^-fbits, FCVTZS / FCVTZU: FPToFixed(x * 2^fbits).
+              // A power-of-two multiplication is exact, so the single rounding of the
+              // architectural operation is preserved (fbits <= 64 stays a normal number
+              // for single and double precision).
+              auto make_pow2_const = [&](bool negative_exp) -> uint32_t {
+                const uint32_t fbits = static_cast<uint32_t>(d.imm_u);
+                const uint32_t bias = (d.vec_subview == VEC_SUB_S) ? 127u : 1023u;
+                const uint64_t exp = negative_exp ? (bias - fbits) : (bias + fbits);
+                IrInst c = make_base_inst(OP_FP_MOV, (d.vec_subview == VEC_SUB_S) ? 32u : 64u, b, d.pc);
+                c.reg_class = REG_CLASS_VEC;
+                c.vec_subview = d.vec_subview;
+                c.subop = FP_MOV_IMM;
+                c.imm = (d.vec_subview == VEC_SUB_S) ? (exp << 23u) : (exp << 52u);
+                return add_inst(*out, c);
+              };
+              auto make_fp_mul = [&](uint32_t lhs, uint32_t rhs) -> uint32_t {
+                if (lhs == kNoVal || rhs == kNoVal) return kNoVal;
+                IrInst m = make_base_inst(OP_FP_MUL, (d.vec_subview == VEC_SUB_S) ? 32u : 64u, b, d.pc);
+                m.reg_class = REG_CLASS_VEC;
+                m.vec_subview = d.vec_subview;
+                m.src0 = lhs;
+                m.src1 = rhs;
+                return add_inst(*out, m);
+              };
               if (to_fp) {
                 ins.reg_class = REG_CLASS_VEC;
                 ins.src0 = read_gp(b, d.rn, d.aux, d.pc, false);
                 if (ins.src0 == kNoVal) return HEX_ERR_OOM;
-                const uint32_t res = add_inst(*out, ins);
+                uint32_t res = add_inst(*out, ins);
                 if (res == kNoVal) return HEX_ERR_OOM;
+                if (d.imm_u != 0u) {
+                  res = make_fp_mul(res, make_pow2_const(true));
+                  if (res == kNoVal) return HEX_ERR_OOM;
+                }
                 if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
               } else {
                 ins.reg_class = REG_CLASS_GP;
                 ins.src0 = read_vec(d.rn, d.aux);
+                if (d.imm_u != 0u) {
+                  ins.src0 = make_fp_mul(ins.src0, make_pow2_const(false));
+                  if (ins.src0 == kNoVal) return HEX_ERR_OOM;
+                }
                 if (d.rd < kNumGpRegs) {
                   const uint32_t res = add_inst(*out, ins);
                   if (res == kNoVal) return HEX_ERR_OOM;
@@ -2352,6 +2536,108 @@ HexStatus build_arm64_ssa(
                   if (d.rd == 0u) any_x0_written = true;
                 }
               }
+              break;
+            }
+
+            case DEC_SIMD_CVT_SCALAR: {
+              // The integer operand lives in a vector register lane: move it through
+              // an exact bit transfer (FP_MOV) and convert with the scalar operation.
+              const bool to_fp = (d.subop == FP_SCVTF || d.subop == FP_UCVTF);
+              const IrOp fop = (d.subop == FP_SCVTF) ? OP_FP_SCVTF
+                             : (d.subop == FP_UCVTF) ? OP_FP_UCVTF
+                             : (d.subop == FP_FCVTZS) ? OP_FP_FCVTZS : OP_FP_FCVTZU;
+              const uint32_t src_vec = read_vec(d.rn, d.width);
+              if (src_vec == kNoVal) return HEX_ERR_OOM;
+              IrInst cv = make_base_inst(fop, d.width, b, d.pc);
+              cv.vec_subview = d.vec_subview;
+              cv.imm = d.width;
+              if (to_fp) {
+                IrInst bits = make_base_inst(OP_FP_MOV, d.width, b, d.pc);
+                bits.reg_class = REG_CLASS_GP;
+                bits.subop = FP_MOV_TO_GP;
+                bits.vec_subview = d.vec_subview;
+                bits.imm = d.width;
+                bits.src0 = src_vec;
+                const uint32_t gp = add_inst(*out, bits);
+                if (gp == kNoVal) return HEX_ERR_OOM;
+                cv.reg_class = REG_CLASS_VEC;
+                cv.src0 = gp;
+                const uint32_t res = add_inst(*out, cv);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              } else {
+                cv.reg_class = REG_CLASS_GP;
+                cv.subop = 0u;  // round toward zero
+                cv.src0 = src_vec;
+                const uint32_t gp = add_inst(*out, cv);
+                if (gp == kNoVal) return HEX_ERR_OOM;
+                IrInst back = make_base_inst(OP_FP_MOV, d.width, b, d.pc);
+                back.reg_class = REG_CLASS_VEC;
+                back.subop = FP_MOV_FROM_GP;
+                back.vec_subview = d.vec_subview;
+                back.imm = d.width;
+                back.src0 = gp;
+                const uint32_t res = add_inst(*out, back);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              }
+              break;
+            }
+
+            case DEC_SIMD_LANE: {
+              const uint8_t size = static_cast<uint8_t>(d.vec_subview - VEC_SUB_B);  // 0..3
+              if (d.subop == SIMD_LANE_UMOV || d.subop == SIMD_LANE_SMOV) {
+                if (d.rd >= kNumGpRegs) break;  // result discarded (WZR / XZR)
+                const uint32_t src_vec = read_vec(d.rn);
+                const uint32_t lane = make_const(b, 32u, d.aux, d.pc);
+                if (src_vec == kNoVal || lane == kNoVal) return HEX_ERR_OOM;
+                IrInst ex = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                ex.reg_class = REG_CLASS_GP;
+                ex.vec_subview = d.vec_subview;
+                ex.subop = static_cast<uint8_t>((d.subop == SIMD_LANE_UMOV ? IR_NEON_UMOV : IR_NEON_SMOV) + size);
+                ex.imm = d.aux;
+                ex.src0 = src_vec;
+                ex.src1 = lane;
+                const uint32_t res = add_inst(*out, ex);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              } else {
+                const uint32_t old_vec = read_vec(d.rd);
+                IrInst in = make_base_inst(OP_NEON_INTRINSIC, 128u, b, d.pc);
+                in.reg_class = REG_CLASS_VEC;
+                in.vec_subview = VEC_SUB_Q;
+                in.src0 = old_vec;
+                uint32_t lane = kNoVal;
+                if (d.subop == SIMD_LANE_INS_GEN) {
+                  in.subop = static_cast<uint8_t>(IR_NEON_INS_GEN + size);
+                  in.imm = d.aux;
+                  in.src1 = read_gp(b, d.rn, d.width, d.pc, false);
+                  lane = make_const(b, 32u, d.aux, d.pc);
+                } else {
+                  in.subop = static_cast<uint8_t>(IR_NEON_INS_ELEM + size);
+                  in.imm = static_cast<uint64_t>(d.aux) | (static_cast<uint64_t>(d.aux2) << 8u);
+                  in.src1 = read_vec(d.rn);
+                  lane = make_const(b, 32u, in.imm, d.pc);
+                }
+                in.src2 = lane;
+                if (old_vec == kNoVal || in.src1 == kNoVal || lane == kNoVal) return HEX_ERR_OOM;
+                const uint32_t res = add_inst(*out, in);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              }
+              break;
+            }
+
+            case DEC_BARRIER: {
+              IrInst br = make_base_inst(OP_SYS_INTRINSIC, 64u, b, d.pc);
+              br.reg_class = REG_CLASS_MEM;
+              br.subop = IR_SYS_BARRIER;
+              br.imm = (static_cast<uint64_t>(d.subop) << 4u) | static_cast<uint64_t>(d.aux);
+              br.mem_token = cur_val[kSlotMemToken];
+              const uint32_t res = add_inst(*out, br);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, res)) return HEX_ERR_OOM;
               break;
             }
 
@@ -2613,7 +2899,7 @@ HexStatus build_arm64_ssa(
           if (pending_snap) {
             for (uint32_t id = pre_insn_inst_count; id < out->num_insts; ++id) {
               const IrOp op = out->insts[id].op;
-              if (op == OP_CALL || op == OP_ICALL) {
+              if (op == OP_CALL || op == OP_ICALL || op == OP_TAILCALL) {
                 pending_snap->call_inst = id;
                 ++out->num_call_snaps;
                 break;
@@ -2809,6 +3095,166 @@ HexStatus build_arm64_ssa(
   return HEX_OK;
 }
 
+// True when the SSA value is, on at least one incoming path, a register value
+// that an earlier call left undefined (OP_CALL_CLOBBER with CLOBBER_FULL),
+// either directly or through a chain of PHIs. A bounded walk; when the bound
+// is hit the answer is "not proven tainted" (false).
+static bool value_has_call_clobber_input(const SsaFunction& fn, uint32_t root) {
+  constexpr uint32_t kMaxVisit = 64u;
+  uint32_t stack[kMaxVisit];
+  uint32_t seen[kMaxVisit];
+  uint32_t sp = 0u;
+  uint32_t nseen = 0u;
+  if (root == kNoVal || root >= fn.num_insts) return false;
+  stack[sp++] = root;
+  seen[nseen++] = root;
+  while (sp > 0u) {
+    const uint32_t v = stack[--sp];
+    const IrInst& ins = fn.insts[v];
+    if (ins.op == OP_CALL_CLOBBER) {
+      if (ins.subop == CLOBBER_FULL) return true;
+      continue;
+    }
+    if (ins.op != OP_PHI) continue;
+    for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+      const uint32_t a = fn.phi_args[ins.phi_off + k].val;
+      if (a == kNoVal || a >= fn.num_insts) continue;
+      bool dup = false;
+      for (uint32_t j = 0u; j < nseen; ++j) {
+        if (seen[j] == a) { dup = true; break; }
+      }
+      if (dup) continue;
+      if (nseen >= kMaxVisit) return false;
+      seen[nseen++] = a;
+      stack[sp++] = a;
+    }
+  }
+  return false;
+}
+
+static bool snap_reg_written(const SsaFunction& fn, uint32_t v, uint32_t k) {
+  if (v == kNoVal || v >= fn.num_insts) return false;
+  const IrInst& x = fn.insts[v];
+  if (x.op == OP_CALL_CLOBBER || x.op == OP_CALLEE_SAVED) return false;
+  if (x.op == OP_PARAM && x.reg_class == REG_CLASS_GP && x.imm == k) return false;
+  return true;
+}
+
+void ssa_guess_call_gp_arg_counts(const SsaFunction& fn, uint8_t* out_counts) {
+  if (!out_counts) return;
+  static constexpr uint32_t kMaxGuessGp = 8u;  // x0..x7
+  const uint32_t ns = fn.num_call_snaps;
+  for (uint32_t c = 0u; c < ns; ++c) {
+    const SsaCallRegSnapshot& sn = fn.call_snaps[c];
+    uint32_t n = 0u;
+    if (sn.call_inst < fn.num_insts) {
+      for (uint32_t k = 0u; k < kMaxGuessGp; ++k) {
+        if (snap_reg_written(fn, sn.gp[k], k)) n = k + 1u;
+      }
+    }
+    out_counts[c] = static_cast<uint8_t>(n);
+  }
+  // Calls to one direct target take the same arguments: share the largest
+  // count. Bounded so a huge function stays linear in practice.
+  if (ns <= 2048u) {
+    for (uint32_t c = 0u; c < ns; ++c) {
+      const uint32_t ci = fn.call_snaps[c].call_inst;
+      if (ci >= fn.num_insts) continue;
+      const IrInst& a = fn.insts[ci];
+      if (a.op != OP_CALL && !(a.op == OP_TAILCALL && a.subop == 0u)) continue;
+      for (uint32_t d = c + 1u; d < ns; ++d) {
+        const uint32_t di = fn.call_snaps[d].call_inst;
+        if (di >= fn.num_insts) continue;
+        const IrInst& b = fn.insts[di];
+        if (b.op != OP_CALL && !(b.op == OP_TAILCALL && b.subop == 0u)) continue;
+        if (a.imm != b.imm) continue;
+        const uint8_t m = out_counts[c] > out_counts[d] ? out_counts[c] : out_counts[d];
+        out_counts[c] = m;
+        out_counts[d] = m;
+      }
+    }
+  }
+  // A call to this function itself must match its own parameter list: x_k
+  // is a parameter when the function reads its entry value other than as
+  // a self-call argument. Self calls pass at least that many registers.
+  if (ns <= 2048u) {
+    auto is_self = [&](const IrInst& x) {
+      return (x.op == OP_CALL || (x.op == OP_TAILCALL && x.subop == 0u)) && x.imm == fn.base_addr;
+    };
+    bool any_self = false;
+    uint32_t self_n = 0u;
+    for (uint32_t c = 0u; c < ns; ++c) {
+      const uint32_t ci = fn.call_snaps[c].call_inst;
+      if (ci < fn.num_insts && fn.insts[ci].dead == 0u && is_self(fn.insts[ci])) {
+        any_self = true;
+        if (out_counts[c] > self_n) self_n = out_counts[c];
+      }
+    }
+    if (any_self) {
+      uint32_t param_id[kMaxGuessGp];
+      for (uint32_t k = 0u; k < kMaxGuessGp; ++k) param_id[k] = kNoVal;
+      for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+        const IrInst& x = fn.insts[i];
+        if (x.op == OP_PARAM && x.reg_class == REG_CLASS_GP && x.imm < kMaxGuessGp &&
+            param_id[x.imm] == kNoVal) {
+          param_id[x.imm] = i;
+        }
+      }
+      uint8_t used[kMaxGuessGp] = {};
+      auto note = [&](uint32_t v) {
+        for (uint32_t k = 0u; k < kMaxGuessGp; ++k) {
+          if (param_id[k] != kNoVal && v == param_id[k]) used[k] = 1u;
+        }
+      };
+      for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+        const IrInst& x = fn.insts[i];
+        if (x.dead != 0u || is_self(x)) continue;
+        note(x.src0); note(x.src1); note(x.src2);
+        if (x.op == OP_PHI) {
+          for (uint32_t k = 0u; k < x.phi_cnt; ++k) note(fn.phi_args[x.phi_off + k].val);
+        }
+      }
+      if (fn.terms) {
+        for (uint32_t b = 0u; b < fn.num_blocks; ++b) note(fn.terms[b].val);
+      }
+      for (uint32_t c = 0u; c < ns; ++c) {
+        const uint32_t ci = fn.call_snaps[c].call_inst;
+        if (ci >= fn.num_insts || fn.insts[ci].dead != 0u || is_self(fn.insts[ci])) continue;
+        for (uint32_t k = 0u; k < out_counts[c]; ++k) note(fn.call_snaps[c].gp[k]);
+      }
+      for (uint32_t k = 0u; k < kMaxGuessGp; ++k) {
+        if (used[k] != 0u && k + 1u > self_n) self_n = k + 1u;
+      }
+      for (uint32_t c = 0u; c < ns; ++c) {
+        const uint32_t ci = fn.call_snaps[c].call_inst;
+        if (ci < fn.num_insts && is_self(fn.insts[ci])) out_counts[c] = static_cast<uint8_t>(self_n);
+      }
+    }
+  }
+
+  // An argument list ends before the first register the function did not
+  // set up for this call (an earlier call's clobbered value on some path).
+  for (uint32_t c = 0u; c < ns; ++c) {
+    const SsaCallRegSnapshot& sn = fn.call_snaps[c];
+    const uint32_t n = out_counts[c];
+    // A self call keeps its full list: it must match the function's own
+    // parameters. The C backend passes 0 for a register an earlier call
+    // left undefined (any value refines an undefined register).
+    if (sn.call_inst < fn.num_insts) {
+      const IrInst& ci = fn.insts[sn.call_inst];
+      if ((ci.op == OP_CALL || (ci.op == OP_TAILCALL && ci.subop == 0u)) && ci.imm == fn.base_addr) continue;
+    }
+    for (uint32_t k = 0u; k < n; ++k) {
+      const uint32_t v = sn.gp[k];
+      if (v == kNoVal || v >= fn.num_insts || fn.insts[v].dead != 0u ||
+          value_has_call_clobber_input(fn, v)) {
+        out_counts[c] = static_cast<uint8_t>(k);
+        break;
+      }
+    }
+  }
+}
+
 HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
   const uint32_t ni = fn.num_insts;
   const uint32_t nb = fn.num_blocks;
@@ -2818,7 +3264,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
   uint32_t* repl = arena.alloc<uint32_t>(ni + 1u);
   uint8_t* live = arena.alloc<uint8_t>(ni + 1u);
   uint32_t* work = arena.alloc<uint32_t>(ni + 1u);
-  if (!repl || !live || !work) return HEX_ERR_OOM;
+  uint8_t* guess_counts = arena.alloc<uint8_t>(fn.num_call_snaps + 1u);
+  if (!repl || !live || !work || !guess_counts) return HEX_ERR_OOM;
 
   for (uint32_t i = 0u; i < ni; ++i) repl[i] = i;
 
@@ -3183,6 +3630,50 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       sn.sp = resolve(sn.sp);
     }
 
+    // 3a. Guessed call arguments. Without a prototype a call takes x0..x2
+    // (BL), x0..x1 (B tail call) or x0..x1 after the target (BLR / BR) as a
+    // guess. A register that holds a value an earlier call left undefined on
+    // some path was not set up for this call: a callee that read it would
+    // read garbage there. End the guessed list before the first such
+    // register, so the C output does not pass (and read) an undefined value.
+    // Calls with a prototype are not changed: their arguments come from
+    // the pre-call register snapshot and the prototype's register mask.
+    if (fn.num_call_snaps != 0u) ssa_guess_call_gp_arg_counts(fn, guess_counts);
+    for (uint32_t i = 0u; i < ni; ++i) {
+      IrInst& ins = fn.insts[i];
+      if (ins.dead) continue;
+      if (ins.op != OP_CALL && ins.op != OP_ICALL && ins.op != OP_TAILCALL) continue;
+      if (fn.call_arg_roots != nullptr && ins.op != OP_TAILCALL) {
+        const uint64_t target = (ins.op == OP_CALL) ? ins.imm : 0ULL;
+        if (fn.call_arg_roots(fn.call_arg_roots_user, i, target) != 0ULL) continue;
+      }
+      if ((ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) && ins.imm == fn.base_addr) {
+        // A self call passes exactly its guessed list (the function's own
+        // parameters): an unchanged x_k must not become a parameter only
+        // because the default x0..x2 guess passes it back to itself.
+        for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+          if (fn.call_snaps[c].call_inst != i) continue;
+          uint32_t* srcs[3] = {&ins.src0, &ins.src1, &ins.src2};
+          for (uint32_t k = guess_counts[c]; k < 3u; ++k) {
+            if (*srcs[k] != kNoVal) { *srcs[k] = kNoVal; changed = true; }
+          }
+          break;
+        }
+      }
+      const bool first_is_target =
+          ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u);
+      uint32_t* srcs[3] = {&ins.src0, &ins.src1, &ins.src2};
+      bool cut = false;
+      for (uint32_t k = first_is_target ? 1u : 0u; k < 3u; ++k) {
+        if (*srcs[k] == kNoVal) continue;
+        if (!cut && value_has_call_clobber_input(fn, *srcs[k])) cut = true;
+        if (cut) {
+          *srcs[k] = kNoVal;
+          changed = true;
+        }
+      }
+    }
+
     // 3. Side-effect-aware Dead-Code Elimination
     hex::mem_set(live, 0, ni);
     uint32_t wt = 0u;
@@ -3205,7 +3696,10 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         mark_live(i);
       }
     }
-    if (fn.call_arg_roots != nullptr) {
+    if (fn.num_call_snaps != 0u) {
+      // Guessed arguments of calls without a prototype stay live: the C
+      // backend passes them from the snapshot (SsaCallSite::guess_arg_*).
+      ssa_guess_call_gp_arg_counts(fn, guess_counts);
       for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
         const SsaCallRegSnapshot& sn = fn.call_snaps[c];
         if (sn.call_inst >= ni) continue;
@@ -3213,7 +3707,20 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         if (call_ins.dead) continue;
         if (!fn.cfg.reachable_mask[call_ins.block]) continue;
         const uint64_t target = (call_ins.op == OP_CALL) ? call_ins.imm : 0ULL;
-        const uint64_t mask = fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target);
+        uint64_t mask = (fn.call_arg_roots != nullptr && call_ins.op != OP_TAILCALL)
+                            ? fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target)
+                            : 0ULL;
+        if (mask == 0ULL) {
+          mask = (1ULL << guess_counts[c]) - 1ULL;
+          // A self call's list can hold registers an earlier call left
+          // undefined; the C backend passes 0 there, so they stay dead.
+          if ((call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u)) &&
+              call_ins.imm == fn.base_addr) {
+            for (uint32_t k = 0u; k < guess_counts[c]; ++k) {
+              if (value_has_call_clobber_input(fn, sn.gp[k])) mask &= ~(1ULL << k);
+            }
+          }
+        }
         for (uint32_t i = 0u; i < kCallSnapGpRegs; ++i) {
           if (mask & (1ULL << i)) mark_live(sn.gp[i]);
         }

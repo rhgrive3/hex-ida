@@ -273,6 +273,25 @@ enum IrOp : uint8_t {
 
   // Clear the local exclusive monitor (CLREX, imm = CRm hint).
   OP_EXCLUSIVE_CLEAR,
+
+  // Conditional compare (CCMP / CCMN / FCCMP / FCCMPE). A flags-class value:
+  // the packed NZCV word after the instruction.
+  //   subop = condition code tested on src0
+  //   src0  = incoming flags value (the condition is evaluated on it)
+  //   src1  = flags value of the compare (OP_FLAG_SUB / OP_FLAG_ADD / OP_FP_CMP),
+  //           used when the condition holds
+  //   src2  = OP_CONST holding the 4-bit NZCV immediate, used otherwise
+  // Consumers must evaluate their own condition code on the *result*; the
+  // result is never a C truth value. A backend without a lowering must fail
+  // closed (unhandled op).
+  OP_FLAG_CCMP,
+
+  // High 64 bits of a 64 x 64 -> 128 bit product (UMULH / SMULH).
+  //   subop = 1 unsigned, 2 signed (same tags as kMulSubopUmulh / kMulSubopSmulh)
+  //   src0, src1 = operands
+  // Distinct from OP_MUL so that a backend without a lowering fails closed
+  // instead of printing a truncating product.
+  OP_MULH,
 };
 
 // IrInst::subop for OP_CALL_CLOBBER.

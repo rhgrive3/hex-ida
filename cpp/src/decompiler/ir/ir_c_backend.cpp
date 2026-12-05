@@ -159,6 +159,70 @@ static inline const SsaCallSite* find_call_site(const SsaCallAbiTable* call_abi,
   return nullptr;
 }
 
+static inline bool call_is_indirect(const IrInst& ins) {
+  return ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u);
+}
+
+// Without a prototype the C call passes the instruction's inline x0..x2
+// (x0..x1 for a tail call) unless the snapshot guess found more registers
+// that the function set up for the call. Returns the guessed list or null.
+static inline const uint32_t* guessed_call_args(const IrInst& ins, const SsaCallSite* site,
+                                                uint32_t* out_n) {
+  *out_n = 0u;
+  if (!site || site->has_proto || site->guess_arg_count == 0u) return nullptr;
+  const uint32_t first = call_is_indirect(ins) ? 1u : 0u;
+  const uint32_t srcs[3] = {ins.src0, ins.src1, ins.src2};
+  uint32_t inline_n = 0u;
+  for (uint32_t s = first; s < 3u && srcs[s] != kNoVal; ++s) ++inline_n;
+  if (site->guess_arg_count <= inline_n) return nullptr;
+  *out_n = site->guess_arg_count < 8u ? site->guess_arg_count : 8u;
+  return site->guess_arg_ids;
+}
+
+// Argument value ids the C call passes: the prototype's, or the guessed list.
+static inline const uint32_t* call_site_arg_ids(const IrInst& ins, const SsaCallSite* site, uint32_t* out_n) {
+  *out_n = 0u;
+  if (!site) return nullptr;
+  if (site->has_proto) {
+    *out_n = site->arg_count < hex::abi::kMaxClassifierArgs ? site->arg_count : hex::abi::kMaxClassifierArgs;
+    return site->arg_value_ids;
+  }
+  return guessed_call_args(ins, site, out_n);
+}
+
+// True when the value is, on some path, a register an earlier call left
+// undefined (a full call clobber, directly or through PHIs). Bounded.
+static bool value_is_call_clobbered(const IrInst* insts, uint32_t inst_count, const PhiArg* phi_args,
+                                    uint32_t phi_arg_count, uint32_t root) {
+  uint32_t stack[32];
+  uint32_t sp = 0u, seen = 0u;
+  if (root == kNoVal || root >= inst_count) return false;
+  stack[sp++] = root;
+  while (sp > 0u && seen < 64u) {
+    const uint32_t v = stack[--sp];
+    ++seen;
+    const IrInst& x = insts[v];
+    if (x.op == OP_COPY && x.src0 != kNoVal && x.src0 < inst_count && sp < 32u) { stack[sp++] = x.src0; continue; }
+    if (x.op == OP_CALL_CLOBBER) {
+      if (x.subop == CLOBBER_FULL) return true;
+      continue;
+    }
+    if (x.op != OP_PHI || !phi_args) continue;
+    for (uint32_t k = 0u; k < x.phi_cnt; ++k) {
+      const uint32_t p = x.phi_off + k;
+      if (p >= phi_arg_count) break;
+      const uint32_t a = phi_args[p].val;
+      if (a != kNoVal && a < inst_count && sp < 32u) stack[sp++] = a;
+    }
+  }
+  return false;
+}
+
+static inline bool call_is_self(const IrInst& ins, uint64_t self_addr) {
+  return self_addr != 0ULL && (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) &&
+         ins.imm == self_addr;
+}
+
 static inline CType ctype_from_call_abi_ret(const IrInst& ins, const SsaCallSite& site) {
   if (!site.has_proto) return CType::unknown();
   using Kind = hex::decomp::ir::CallReturnKind;
@@ -181,6 +245,21 @@ static inline CType ctype_from_call_abi_ret(const IrInst& ins, const SsaCallSite
   }
 }
 
+// Values that are moved as a whole 128-bit Q register (a 16-byte load or a
+// Q-form MOVI whose every use is a 16-byte store). Set only while
+// run_ir_c_backend lowers one function; the engine lowers one at a time.
+static const uint8_t* g_vec128_wide = nullptr;
+static uint32_t g_vec128_wide_count = 0u;
+
+struct Vec128WideScope {
+  Vec128WideScope(const uint8_t* m, uint32_t n) { g_vec128_wide = m; g_vec128_wide_count = n; }
+  ~Vec128WideScope() { g_vec128_wide = nullptr; g_vec128_wide_count = 0u; }
+};
+
+static inline bool is_vec128_wide(uint32_t idx) {
+  return g_vec128_wide != nullptr && idx < g_vec128_wide_count && g_vec128_wide[idx] != 0u;
+}
+
 static inline CType resolve_inst_ctype(CAstBuilder& builder,
                                        const IrInst* insts,
                                        uint32_t inst_count,
@@ -191,6 +270,7 @@ static inline CType resolve_inst_ctype(CAstBuilder& builder,
   if (idx == kNoVal || idx >= inst_count) {
     return CType::u(64u);
   }
+  if (is_vec128_wide(idx)) return CType::u(128u);
   // Packed flags and the architectural W status are independent of data and memory widths.
   if (insts[idx].reg_class == REG_CLASS_FLAGS || insts[idx].slot == kSlotFlags ||
       (insts[idx].op == OP_ATOMIC_STORE && insts[idx].reg_class == REG_CLASS_GP)) {
@@ -219,6 +299,8 @@ static inline CType resolve_inst_ctype(CAstBuilder& builder,
 }
 
 static inline CType ctype_for_mem_bytes(uint8_t bytes, bool is_signed, bool is_fp) {
+  // A Q-register (or other 16-byte) access moves all 128 bits.
+  if (bytes == 16u) return CType::u(128u);
   if (is_fp) {
     return CType::f(bytes <= 4u ? 32u : 64u);
   }
@@ -272,12 +354,48 @@ static inline bool ir_op_produces_value(const IrInst& ins) {
   }
 }
 
+// Exclusive-monitor retry loops (see analyze_llsc_loops).
+enum LlscRole : uint8_t { kLlscNone = 0u, kLlscLoad = 1u, kLlscStore = 2u };
+
+static inline bool is_llsc_load_subop(uint8_t subop) {
+  return subop == ATOMIC_LDXR || subop == ATOMIC_LDAXR;
+}
+static inline bool is_llsc_store_subop(uint8_t subop) {
+  return subop == ATOMIC_STXR || subop == ATOMIC_STLXR;
+}
+// Any exclusive access that needs the monitor, including the pair forms.
+static inline bool is_exclusive_access(const IrInst& ins) {
+  if (ins.op == OP_ATOMIC_LOAD) {
+    return ins.subop == ATOMIC_LDXR || ins.subop == ATOMIC_LDAXR ||
+           ins.subop == ATOMIC_LDXP || ins.subop == ATOMIC_LDAXP;
+  }
+  if (ins.op == OP_ATOMIC_STORE) {
+    return ins.subop == ATOMIC_STXR || ins.subop == ATOMIC_STLXR ||
+           ins.subop == ATOMIC_STXP || ins.subop == ATOMIC_STLXP;
+  }
+  return false;
+}
+
+static inline uint32_t format_llsc_old_name(uint32_t load_idx, char* dst, uint32_t cap) {
+  const char* pre = "llsc_old";
+  uint32_t n = 0u;
+  while (pre[n] != '\0' && n + 1u < cap) { dst[n] = pre[n]; ++n; }
+  char d[12];
+  uint32_t nd = 0u;
+  uint32_t v = load_idx;
+  do { d[nd++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u && nd < 11u);
+  while (nd > 0u && n + 1u < cap) dst[n++] = d[--nd];
+  dst[n] = '\0';
+  return n;
+}
+
 struct LoweringCtx {
   CAstBuilder* builder = nullptr;
   const IrInst* insts = nullptr;
   uint32_t inst_count = 0u;
   const PhiArg* phi_args = nullptr;
   uint32_t phi_arg_count = 0u;
+  uint64_t self_addr = 0ULL;  // entry address: a direct call to it is a self call
   const FoldedCmp* select_cmps = nullptr;
   const PtrAccessInfo* ptr_accesses = nullptr;
   const MagicDivMatch* magic_divs = nullptr;
@@ -286,6 +404,15 @@ struct LoweringCtx {
   const LoweredCallInfo* lowered_calls = nullptr;
   uint32_t lowered_call_count = 0u;
   const uint8_t* materialized = nullptr;
+  // pair_ret128[call] != 0: a call without a prototype whose second return
+  // register (x1) is read afterwards. AAPCS64 returns a 128-bit integer in
+  // x0:x1, so the call is lowered as `ret128_<id> = f(...)` with x0 the low
+  // and x1 the high 64 bits.
+  const uint8_t* pair_ret128 = nullptr;
+  // llsc_role[i]: kLlscNone, kLlscLoad (an LDXR/LDAXR that opens a recognized
+  // retry loop) or kLlscStore (the STXR/STLXR that closes it). See
+  // analyze_llsc_loops().
+  const uint8_t* llsc_role = nullptr;
   const IrTypeMap* types = nullptr;
   const SsaCallAbiTable* call_abi = nullptr;
   uint32_t* partial_call_count = nullptr;
@@ -534,6 +661,73 @@ struct LoweringCtx {
     }
   }
 
+  // MOVI: the immediate is replicated into every element of the arrangement;
+  // a 64-bit (D) form clears the upper half of the Q register.
+  static void movi_value(const IrInst& ins, uint64_t* lo, uint64_t* hi) {
+    uint64_t v = ins.imm;
+    switch (ins.vec_arrangement) {
+      case ARR_8B: case ARR_16B: v &= 0xFFull; v |= v << 8; v |= v << 16; v |= v << 32; break;
+      case ARR_4H: case ARR_8H: v &= 0xFFFFull; v |= v << 16; v |= v << 32; break;
+      case ARR_2S: case ARR_4S: v &= 0xFFFFFFFFull; v |= v << 32; break;
+      default: break;
+    }
+    *lo = v;
+    *hi = (ins.width == 128u) ? v : 0u;
+  }
+
+  CExpr* build_movi_const(uint32_t idx, const CType& ty, uint64_t pc, uint32_t blk) const {
+    const IrInst& ins = insts[idx];
+    switch (ins.vec_arrangement) {
+      case ARR_8B: case ARR_16B: case ARR_4H: case ARR_8H:
+      case ARR_2S: case ARR_4S: case ARR_1D: case ARR_2D: break;
+      default: return nullptr;
+    }
+    uint64_t lo = 0u, hi = 0u;
+    movi_value(ins, &lo, &hi);
+    if (is_vec128_wide(idx)) {
+      const CType u128 = CType::u(128u);
+      CExpr* lo_e = builder->make_const_int(lo, CType::u(64u), false, true, pc, blk);
+      if (hi == 0u) return builder->make_cast(u128, lo_e, pc, blk);
+      CExpr* hi_e = builder->make_cast(u128, builder->make_const_int(hi, CType::u(64u), false, true, pc, blk), pc, blk);
+      hi_e->flags |= kCExprFlagKeepCast;
+      CExpr* sh = builder->make_binary(CBIN_SHL, hi_e, builder->make_const_int(64u, CType::u(32u), false, false, pc, blk), u128, pc, blk);
+      return builder->make_binary(CBIN_BIT_OR, sh, lo_e, u128, pc, blk);
+    }
+    // Scalar readers see the low lane.
+    if (ty.ptr_depth == 0u && ty.kind == CTYPE_FLOAT) {
+      if (ty.width_bits == 32u) return builder->make_const_float_bits(lo & 0xFFFFFFFFull, true, pc, blk);
+      if (ty.width_bits == 64u) return builder->make_const_float_bits(lo, false, pc, blk);
+      return nullptr;
+    }
+    if (ty.ptr_depth == 0u && (ty.kind == CTYPE_UINT || ty.kind == CTYPE_INT)) {
+      const uint32_t w = ty.width_bits;
+      if (w == 128u && hi != 0u) return nullptr;
+      const uint64_t m = (w >= 64u) ? lo : (lo & ((1ull << w) - 1u));
+      return builder->make_const_int(m, ty, false, true, pc, blk);
+    }
+    return nullptr;
+  }
+
+  // A W-register (32-bit) ADD / SUB / MUL / AND / OR / XOR computes modulo
+  // 2^32. When an operand's C type is a wider integer (a 64-bit value read
+  // through its W view), C computes in 64 bits: truncate the result, or a
+  // wider reader of it sees the high bits. The low 32 bits of these
+  // operations do not depend on the operands' high bits.
+  CExpr* narrow_w_result(const IrInst& ins, CExpr* e) const {
+    if (!e || ins.reg_class != REG_CLASS_GP || ins.width != 32u || !e->lhs || !e->rhs) return e;
+    auto wide = [](const CType& t) {
+      return t.ptr_depth == 0u && (t.kind == CTYPE_INT || t.kind == CTYPE_UINT) && t.width_bits > 32u;
+    };
+    if (!wide(e->lhs->type) && !wide(e->rhs->type)) return e;
+    const CType rt = (e->type.ptr_depth == 0u && (e->type.kind == CTYPE_INT || e->type.kind == CTYPE_UINT) &&
+                      e->type.width_bits == 32u)
+                         ? e->type
+                         : CType::u(32u);
+    CExpr* c = builder->make_cast(rt, e, ins.pc, ins.block);
+    if (c) c->flags |= kCExprFlagKeepCast;
+    return c;
+  }
+
   static bool ptr_needs_cast(const CType& pt, const CType& elem_ty) {
     if (pt.ptr_depth != 1u) return true;
     const CTypeKind pk = pt.kind;
@@ -666,6 +860,35 @@ struct LoweringCtx {
       return builder->make_call(hex::StringView("__atomic_store_n", 16u), args, 3u, CType::void_t(), pc, blk);
     }
 
+    if (llsc_role != nullptr && llsc_role[idx] != kLlscNone) {
+      // A recognized LL/SC retry loop (analyze_llsc_loops): the exclusive
+      // load is an atomic load that also snapshots the expected value, and
+      // the exclusive store is a weak compare-and-swap against that
+      // snapshot. A failed store-exclusive and a failed (spurious) weak CAS
+      // both report status 1 and retry through the original loop edge.
+      const bool acquire = load && (ins.subop == ATOMIC_LDAXR || (ins.mem_flags & IR_MEM_ACQUIRE) != 0u);
+      const bool release = !load && (ins.subop == ATOMIC_STLXR || (ins.mem_flags & IR_MEM_RELEASE) != 0u);
+      if (load) {
+        CExpr* args[2] = {ptr, builder->make_var(hex::StringView(acquire ? "__ATOMIC_ACQUIRE" : "__ATOMIC_RELAXED", 16u),
+                                                 CType::u(32u), pc, blk)};
+        return builder->make_call(hex::StringView("__atomic_load_n", 15u), args, 2u, elem_ty, pc, blk);
+      }
+      char nb[24];
+      const uint32_t nn = format_llsc_old_name(static_cast<uint32_t>(ins.imm), nb, sizeof(nb));
+      CExpr* expected = builder->make_addr_of(
+          builder->make_var(hex::StringView(nb, nn), elem_ty, pc, blk), pc, blk);
+      CExpr* args[6] = {
+          ptr, expected,
+          builder->make_cast(elem_ty, build_val_expr(ins.src1, depth + 1u), pc, blk),
+          builder->make_const_int(1u, CType::u(32u), false, false, pc, blk),
+          builder->make_var(hex::StringView(release ? "__ATOMIC_RELEASE" : "__ATOMIC_RELAXED", 16u),
+                            CType::u(32u), pc, blk),
+          builder->make_var(hex::StringView("__ATOMIC_RELAXED", 16u), CType::u(32u), pc, blk)};
+      CExpr* cas = builder->make_call(hex::StringView("__atomic_compare_exchange_n", 27u), args, 6u,
+                                      CType::u(32u), pc, blk);
+      return builder->make_unary(CUN_LOG_NOT, cas, CType::u(32u), pc, blk);
+    }
+
     // Diagnostic pseudocode only. C atomics cannot model AArch64 exclusive
     // monitors. A pair's second result denotes a projection of the first
     // transaction, not another load; its address names the second byte lane.
@@ -706,6 +929,24 @@ struct LoweringCtx {
     // Stores return Ws even when the instruction discards it through WZR.
     return builder->make_call(hex::StringView(name, cstr_len_bounded(name, 32u)),
                               args, argc, load ? elem_ty : CType::u(32u), pc, blk);
+  }
+
+  static uint32_t format_ret128_name(uint32_t call_idx, char* dst, uint32_t cap) {
+    const char* pre = "ret128_";
+    uint32_t n = 0u;
+    while (pre[n] != '\0' && n + 1u < cap) { dst[n] = pre[n]; ++n; }
+    char d[12];
+    uint32_t nd = 0u;
+    uint32_t v = call_idx;
+    do { d[nd++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u && nd < 11u);
+    while (nd > 0u && n + 1u < cap) dst[n++] = d[--nd];
+    return n;
+  }
+
+  CExpr* make_ret128_var(uint32_t call_idx, uint64_t pc, uint32_t blk) const {
+    char nb[24];
+    const uint32_t n = format_ret128_name(call_idx, nb, sizeof(nb));
+    return builder->make_var(hex::StringView(nb, n), CType::u(128u), pc, blk);
   }
 
   CExpr* build_call_expr(uint32_t idx, uint32_t depth) const {
@@ -766,9 +1007,21 @@ struct LoweringCtx {
       if ((!site || !site->has_proto) && guessed_call_count) {
         ++(*guessed_call_count);
       }
+      uint32_t guess_n = 0u;
+      const uint32_t* guess_ids = guessed_call_args(ins, site, &guess_n);
+      const bool self_call = call_is_self(ins, self_addr);
+      for (uint32_t a = 0u; guess_ids && a < guess_n && argc < hex::abi::kMaxClassifierArgs; ++a) {
+        if (self_call && value_is_call_clobbered(insts, inst_count, phi_args, phi_arg_count, guess_ids[a])) {
+          // The binary passes a register an earlier call left undefined;
+          // the parameter list still needs a value. Any value refines it.
+          arg_buf[argc++] = builder->make_const_int(0u, CType::u(64u), false, false, ins.pc, ins.block);
+          continue;
+        }
+        arg_buf[argc++] = build_val_expr(guess_ids[a], depth + 1u);
+      }
       const uint32_t inline_srcs[3] = {ins.src0, ins.src1, ins.src2};
-      const uint32_t start_src = (ins.op == OP_ICALL) ? 1u : 0u;
-      for (uint32_t s = start_src; s < 3u && argc < hex::abi::kMaxClassifierArgs; ++s) {
+      const uint32_t start_src = call_is_indirect(ins) ? 1u : 0u;
+      for (uint32_t s = start_src; !guess_ids && s < 3u && argc < hex::abi::kMaxClassifierArgs; ++s) {
         if (inline_srcs[s] != kNoVal && inline_srcs[s] < inst_count) {
           // Without a prototype the argument count is a guess. A register that
           // still holds a value clobbered by an earlier call was not set up
@@ -789,7 +1042,7 @@ struct LoweringCtx {
       }
     }
 
-    if (ins.op == OP_ICALL && ins.src0 != kNoVal && ins.src0 < inst_count) {
+    if (call_is_indirect(ins) && ins.src0 != kNoVal && ins.src0 < inst_count) {
       CExpr* callee = build_val_expr(ins.src0, depth + 1u);
       return builder->make_indirect_call(callee, arg_buf, argc, ret_ty, ins.pc, ins.block);
     }
@@ -814,6 +1067,7 @@ struct LoweringCtx {
       case OP_FLAG_SUB:
       case OP_FLAG_TST:
       case OP_FP_CMP:
+      case OP_FLAG_CCMP:
         return true;
       case OP_PHI:
       case OP_PARAM:
@@ -948,6 +1202,10 @@ struct LoweringCtx {
       const bool is_s = magic_divs[idx].is_signed != 0u;
       const uint8_t w = magic_divs[idx].width ? magic_divs[idx].width : 64u;
       const CType div_ty = is_s ? CType::i(w) : CType::u(w);
+      // C picks signed or unsigned `%` from the operand type, so the
+      // dividend must carry the signedness and width of the recovered
+      // operation (an unsigned dividend would make a signed `%` unsigned).
+      lhs = builder->make_cast(div_ty, lhs, pc, blk);
       CExpr* rhs = builder->make_const_int(magic_divs[idx].divisor, div_ty, is_s, false, pc, blk);
       return builder->make_binary(CBIN_MOD, lhs, rhs, div_ty, pc, blk);
     }
@@ -1006,11 +1264,20 @@ struct LoweringCtx {
           };
           return builder->make_binary(op, widen(lhs, ins.src0), widen(rhs, ins.src1), CType::u(64u), pc, blk);
         }
-        return builder->make_binary(op, lhs, rhs, ty, pc, blk);
+        return narrow_w_result(ins, builder->make_binary(op, lhs, rhs, ty, pc, blk));
       }
-      case OP_UDIV:
-        return builder->make_binary(CBIN_DIV, build_val_expr(ins.src0, depth + 1u),
-                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+      case OP_UDIV: {
+        // Unsigned division of the operation width, whatever C type the
+        // operands were given (a signed operand would make `/` signed).
+        const uint8_t bits =
+            (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
+                ? ins.width
+                : 64u;
+        const CType uty = CType::u(bits);
+        CExpr* lhs = builder->make_cast(uty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+        CExpr* rhs = builder->make_cast(uty, build_val_expr(ins.src1, depth + 1u), pc, blk);
+        return builder->make_binary(CBIN_DIV, lhs, rhs, uty, pc, blk);
+      }
       case OP_SDIV: {
         const uint8_t bits =
             (ins.width == 8u || ins.width == 16u || ins.width == 32u || ins.width == 64u)
@@ -1022,14 +1289,14 @@ struct LoweringCtx {
         return builder->make_binary(CBIN_DIV, lhs, rhs, sty, pc, blk);
       }
       case OP_AND:
-        return builder->make_binary(CBIN_BIT_AND, build_val_expr(ins.src0, depth + 1u),
-                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+        return narrow_w_result(ins, builder->make_binary(CBIN_BIT_AND, build_val_expr(ins.src0, depth + 1u),
+                                                         build_val_expr(ins.src1, depth + 1u), ty, pc, blk));
       case OP_OR:
-        return builder->make_binary(CBIN_BIT_OR, build_val_expr(ins.src0, depth + 1u),
-                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+        return narrow_w_result(ins, builder->make_binary(CBIN_BIT_OR, build_val_expr(ins.src0, depth + 1u),
+                                                         build_val_expr(ins.src1, depth + 1u), ty, pc, blk));
       case OP_XOR:
-        return builder->make_binary(CBIN_BIT_XOR, build_val_expr(ins.src0, depth + 1u),
-                                    build_val_expr(ins.src1, depth + 1u), ty, pc, blk);
+        return narrow_w_result(ins, builder->make_binary(CBIN_BIT_XOR, build_val_expr(ins.src0, depth + 1u),
+                                                         build_val_expr(ins.src1, depth + 1u), ty, pc, blk));
       case OP_SHL:
       case OP_LSR:
       case OP_ASR: {
@@ -1055,8 +1322,15 @@ struct LoweringCtx {
       case OP_FP_NEG:
         return builder->make_unary(CUN_NEG, build_val_expr(ins.src0, depth + 1u), ty, pc, blk);
 
-      case OP_NOT:
-        return builder->make_unary(CUN_BIT_NOT, build_val_expr(ins.src0, depth + 1u), ty, pc, blk);
+      case OP_NOT: {
+        // ~x is evaluated in the promoted type of x: an X-register NOT of a value that
+        // was typed as a 32-bit integer must widen first, or the high half is lost.
+        CExpr* operand = build_val_expr(ins.src0, depth + 1u);
+        if (ins.reg_class == REG_CLASS_GP && (ins.width == 32u || ins.width == 64u)) {
+          operand = builder->make_cast(CType::u(ins.width), operand, pc, blk);
+        }
+        return builder->make_unary(CUN_BIT_NOT, operand, ty, pc, blk);
+      }
 
       case OP_SEXT: {
         CExpr* src = build_val_expr(ins.src0, depth + 1u);
@@ -1166,6 +1440,19 @@ struct LoweringCtx {
         CExpr* src = to_fp ? build_gp_input_for_fp(ins.src0, fp_bits, pc, blk, depth + 1u)
                            : build_val_expr(ins.src0, depth + 1u);
         if (!src) return nullptr;
+        if (!to_fp && src->type.ptr_depth == 0u && src->type.kind == CTYPE_FLOAT &&
+            src->type.width_bits != fp_bits &&
+            (src->type.width_bits == 32u || src->type.width_bits == 64u)) {
+          // The register lane holds the other width's bits: a scalar FP
+          // write of S zeroes bits 32..63 of D, and reading S of a D value
+          // takes its low 32 bits. Move the source's own bits, then
+          // zero-extend or truncate them; never convert the number.
+          const uint32_t sb = src->type.width_bits;
+          CExpr* bits = builder->make_bit_cast(CType::u(sb), builder->make_cast(CType::f(sb), src, pc, blk), pc, blk);
+          CExpr* r = builder->make_cast(CType::u(fp_bits), bits, pc, blk);
+          if (r) r->flags |= kCExprFlagKeepCast;
+          return r;
+        }
         const CType from = to_fp ? CType::u(fp_bits) : CType::f(fp_bits);
         const CType to = to_fp ? CType::f(fp_bits) : CType::u(fp_bits);
         return builder->make_bit_cast(to, builder->make_cast(from, src, pc, blk), pc, blk);
@@ -1203,12 +1490,49 @@ struct LoweringCtx {
       case OP_ATOMIC_STORE:
         return build_atomic_access(idx, depth);
 
+      case OP_FLAG_CCMP: {
+        // CCMP / CCMN / FCCMP: cond(src0) ? nzcv(compare = src1) : #nzcv (src2).
+        const CType u32 = CType::u(32u);
+        const uint32_t prev = follow_copies(insts, inst_count, ins.src0);
+        const uint32_t cmp = follow_copies(insts, inst_count, ins.src1);
+        const uint32_t imm = follow_copies(insts, inst_count, ins.src2);
+        if (!is_flags_value(prev) || !is_flags_value(cmp) || imm == kNoVal || imm >= inst_count ||
+            insts[imm].op != OP_CONST) {
+          if (unhandled_op_count) ++*unhandled_op_count;
+          return builder->make_const_int(0ULL, u32, false, false, pc, blk);
+        }
+        CExpr* cond = build_nzcv_condition(prev, ins.subop, pc, blk, depth + 1u);
+        CExpr* hit = build_val_expr(cmp, depth + 1u);
+        CExpr* miss = builder->make_const_int(insts[imm].imm & 15u, u32, false, false, pc, blk);
+        return builder->make_ternary(cond, hit, miss, u32, pc, blk);
+      }
+
+      case OP_MULH: {
+        // UMULH / SMULH: high 64 bits of the 128-bit product.
+        const bool is_s = ins.subop == 2u;
+        const CType wide = is_s ? CType::i(128u) : CType::u(128u);
+        // Sign- or zero-extend from exactly 64 bits, whatever C type the operand has.
+        const CType w64 = is_s ? CType::i(64u) : CType::u(64u);
+        CExpr* a = builder->make_cast(wide, builder->make_cast(w64, build_val_expr(ins.src0, depth + 1u), pc, blk), pc, blk);
+        CExpr* b = builder->make_cast(wide, builder->make_cast(w64, build_val_expr(ins.src1, depth + 1u), pc, blk), pc, blk);
+        if (a && a->lhs) a->lhs->flags |= kCExprFlagKeepCast;
+        if (b && b->lhs) b->lhs->flags |= kCExprFlagKeepCast;
+        CExpr* prod = builder->make_binary(CBIN_MUL, a, b, wide, pc, blk);
+        CExpr* hi = builder->make_binary(CBIN_SHR, prod,
+                                         builder->make_const_int(64u, CType::u(32u), false, false, pc, blk),
+                                         wide, pc, blk);
+        return builder->make_cast(CType::u(64u), hi, pc, blk);
+      }
+
       case OP_MEM_LOAD:
       case OP_LOAD: {
         const uint8_t bytes = ins.mem_bytes ? ins.mem_bytes : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
         const bool is_s = ((ins.mem_flags & IR_MEM_SIGNED) != 0u) || (ins.is_signed_hint != 0u);
         const bool is_fp = ((ins.mem_flags & IR_MEM_FP_SIMD) != 0u) || (ins.reg_class == REG_CLASS_VEC);
-        return build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk, depth + 1u);
+        // A Q load whose value is used only as a scalar: the scalar readers
+        // see the low 64-bit lane (little-endian), so read just those bytes.
+        const uint8_t eff = (bytes == 16u && !is_vec128_wide(idx)) ? 8u : bytes;
+        return build_mem_lvalue(idx, ins.src0, eff, is_s, is_fp, pc, blk, depth + 1u);
       }
 
       case OP_ATOMIC_RMW:
@@ -1216,6 +1540,8 @@ struct LoweringCtx {
       case OP_PAC_INTRINSIC: {
         // Diagnostic only. The ISA's key and feature state, authenticated
         // target, and failure behavior are deliberately not simulated.
+        // LSE atomics have no lowering here either: reject executable C.
+        if (ins.op != OP_PAC_INTRINSIC && unhandled_op_count) ++*unhandled_op_count;
         CExpr* args[3];
         uint32_t argc = 0u;
         args[argc++] = builder->make_const_int(ins.imm, CType::u(32u), false, true, pc, blk);
@@ -1226,6 +1552,12 @@ struct LoweringCtx {
 
       case OP_NEON_INTRINSIC:
       case OP_SYS_INTRINSIC: {
+        if (ins.op == OP_NEON_INTRINSIC && ins.subop == IR_NEON_MOVI) {
+          if (CExpr* k = build_movi_const(idx, ty, pc, blk)) return k;
+        }
+        // A vector operation has no scalar C model. The intrinsic name keeps
+        // the text readable, but the result is not executable C.
+        if (ins.op == OP_NEON_INTRINSIC && unhandled_op_count) ++*unhandled_op_count;
         // No portable C operator: emit a named intrinsic. The first argument is the
         // decoder sub-op so the exact instruction stays recoverable from the text.
         const char* fn = (ins.op == OP_ATOMIC_RMW) ? "__hex_atomic_rmw"
@@ -1343,6 +1675,18 @@ struct LoweringCtx {
       case OP_TAILCALL:
         return build_call_expr(idx, depth + 1u);
 
+      case OP_CALL_CLOBBER:
+        if (pair_ret128 && ins.reg_class == REG_CLASS_GP && ins.imm == 1ULL && ins.subop == CLOBBER_FULL &&
+            ins.src0 != kNoVal && ins.src0 < inst_count && pair_ret128[ins.src0] != 0u) {
+          CExpr* whole = make_ret128_var(ins.src0, pc, blk);
+          CExpr* hi = builder->make_binary(CBIN_SHR, whole,
+                                           builder->make_const_int(64u, CType::u(32u), false, false, pc, blk),
+                                           CType::u(128u), pc, blk);
+          return builder->make_cast(CType::u(64u), hi, pc, blk);
+        }
+        if (unhandled_op_count) ++*unhandled_op_count;
+        return make_var_for_inst(idx, pc, blk);
+
       default:
         if (unhandled_op_count) ++*unhandled_op_count;
         return make_var_for_inst(idx, pc, blk);
@@ -1410,7 +1754,682 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
   return nullptr;
 }
 
+// -----------------------------------------------------------------------------
+// C type coherence (post-lowering, pre-print)
+// -----------------------------------------------------------------------------
+// The lowering picks a C type per SSA value from type inference, but a use
+// can see a value with another pointer-ness than its destination (a 64-bit
+// load assigned to a `void*` local, a `void*` value returned as `int64_t`,
+// a `void*` value called as a function). C rejects these implicit
+// conversions, so the printed function would not compile. This pass computes
+// the C type each expression really has (locals and parameters by their
+// declaration) and adds an explicit, value-preserving cast where C needs one.
+// It also keeps the machine meaning of raw address arithmetic: IR ADD/SUB
+// add bytes, while C scales `T* + n` by sizeof(T), so a typed pointer operand
+// of +/- is first converted to `uint8_t*`.
+// All casts are between 64-bit pointers and integers, or wrap a pointer as
+// a byte pointer, so they do not change the value.
+
+static constexpr uint32_t kMaxCoerceDepth = 256u;
+
+struct CoerceDeclMap {
+  const CDecl** slots = nullptr;
+  uint32_t mask = 0u;
+
+  static uint32_t hash(hex::StringView sv) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < sv.size(); ++i) {
+      h ^= static_cast<uint8_t>(sv[i]);
+      h *= 16777619u;
+    }
+    return h;
+  }
+
+  bool init(CAstBuilder& b, const CFuncAst& f) {
+    const uint32_t n = f.param_count + f.local_count;
+    uint32_t cap = 16u;
+    while (cap < n * 2u + 2u && cap < (1u << 30)) cap <<= 1u;
+    slots = b.alloc_zero<const CDecl*>(cap);
+    if (!slots) return false;
+    mask = cap - 1u;
+    for (uint32_t i = 0u; i < f.param_count; ++i) insert(&f.params[i]);
+    for (uint32_t i = 0u; i < f.local_count; ++i) insert(&f.locals[i]);
+    return true;
+  }
+
+  void insert(const CDecl* d) {
+    if (!d || d->name.empty()) return;
+    uint32_t h = hash(d->name) & mask;
+    while (slots[h] != nullptr) {
+      if (slots[h]->name == d->name) return;  // first declaration wins
+      h = (h + 1u) & mask;
+    }
+    slots[h] = d;
+  }
+
+  const CDecl* find(hex::StringView name) const {
+    if (!slots || name.empty()) return nullptr;
+    uint32_t h = hash(name) & mask;
+    while (slots[h] != nullptr) {
+      if (slots[h]->name == name) return slots[h];
+      h = (h + 1u) & mask;
+    }
+    return nullptr;
+  }
+};
+
+static inline bool coerce_is_ptr(const CType& t) {
+  return t.ptr_depth > 0u || t.kind == CTYPE_PTR || t.kind == CTYPE_ARRAY;
+}
+
+static inline bool coerce_is_int(const CType& t) {
+  if (t.ptr_depth > 0u) return false;
+  if (t.kind == CTYPE_INT || t.kind == CTYPE_UINT || t.kind == CTYPE_BOOL) return true;
+  // Integer typedef names used by the lowering.
+  if (t.kind == CTYPE_CUSTOM) {
+    const hex::StringView n = t.custom_name;
+    return n == hex::StringView("uintptr_t", 9u) || n == hex::StringView("intptr_t", 8u) ||
+           n == hex::StringView("size_t", 6u) || n == hex::StringView("ssize_t", 7u) ||
+           n == hex::StringView("ptrdiff_t", 9u);
+  }
+  return false;
+}
+
+// Pointer whose pointee has size 1 (or GNU void), so `p + n` adds n bytes.
+static inline bool coerce_is_byte_ptr(const CType& t) {
+  if (t.ptr_depth != 1u) return false;
+  if (t.kind == CTYPE_VOID) return true;
+  return (t.kind == CTYPE_INT || t.kind == CTYPE_UINT || t.kind == CTYPE_BOOL) && t.width_bits == 8u;
+}
+
+struct CTypeCoercer {
+  CAstBuilder& b;
+  const CoerceDeclMap& decls;
+  CType ret_type;
+  const CoerceDeclMap* externs = nullptr;
+  const CFuncAst* self = nullptr;  // calls to the function itself see its prototype
+
+  CExpr* cast_to(const CType& t, CExpr* e) const {
+    if (!e) return e;
+    CExpr* c = b.make_cast(t, e, e->source_addr, e->source_block);
+    if (!c) return e;
+    c->flags |= kCExprFlagKeepCast;
+    return c;
+  }
+
+  // Make `*slot` (whose C type is `have`) usable where a value of type
+  // `want` is needed. Only pointer <-> integer mismatches are coerced.
+  CType fit(CExpr** slot, const CType& have, const CType& want) const {
+    if (!slot || !*slot) return have;
+    const bool hp = coerce_is_ptr(have), wp = coerce_is_ptr(want);
+    const bool hi = coerce_is_int(have), wi = coerce_is_int(want);
+    if ((hp && wi) || (hi && wp)) {
+      *slot = cast_to(want, *slot);
+      return want;
+    }
+    return have;
+  }
+
+  static CType u64() { return CType::u(64u); }
+
+  // The C type of an unsuffixed integer literal as the printer writes it.
+  static CType literal_type(const CExpr* e) {
+    const uint64_t v = e->int_val;
+    if ((e->flags & kCExprFlagPreferHex) != 0u) {
+      if (v <= 0x7fffffffULL) return CType::i(32u);
+      if (v <= 0xffffffffULL) return CType::u(32u);
+      if (v <= 0x7fffffffffffffffULL) return CType::i(64u);
+      return CType::u(64u);
+    }
+    if ((e->flags & kCExprFlagSigned) != 0u) {
+      const int64_t sv = static_cast<int64_t>(v);
+      return (sv >= -2147483647LL - 1LL && sv <= 2147483647LL) ? CType::i(32u) : CType::i(64u);
+    }
+    if (v <= 0x7fffffffULL) return CType::i(32u);
+    if (v <= 0x7fffffffffffffffULL) return CType::i(64u);
+    return CType::u(64u);
+  }
+
+  static bool is_wide_int(const CType& t) {
+    return t.ptr_depth == 0u && (t.kind == CTYPE_INT || t.kind == CTYPE_UINT) && t.width_bits == 64u;
+  }
+
+  // A literal operand whose C type is narrower than the 64-bit operation
+  // (`1 << n`, `~0x80000000`) would be evaluated in 32 bits.
+  CType widen_literal(CExpr** slot, const CType& have, const CType& op_type) const {
+    if (!slot || !*slot) return have;
+    CExpr* c = *slot;
+    if (c->kind == CEXPR_CAST && c->lhs && c->lhs->kind == CEXPR_CONST_INT && is_wide_int(c->type) &&
+        literal_type(c->lhs).width_bits < 64u) {
+      // The printer drops a cast whose type equals the literal node's
+      // recorded type, but the literal's C type is narrower: keep it.
+      c->flags |= kCExprFlagKeepCast;
+      return c->type;
+    }
+    if (c->kind != CEXPR_CONST_INT) return have;
+    if (!is_wide_int(op_type) || have.width_bits >= 64u) return have;
+    *slot = cast_to(op_type, *slot);
+    return op_type;
+  }
+
+  CType pointee_of(const CType& t) const {
+    CType r = t;
+    if (r.ptr_depth > 0u) --r.ptr_depth;
+    if (r.ptr_depth == 0u && r.kind == CTYPE_PTR) r.kind = CTYPE_UNKNOWN;
+    return r;
+  }
+
+  // Coerce the operands of e and return the C type of e.
+  CType expr(CExpr* e, uint32_t depth) {
+    if (!e) return CType::unknown();
+    if (depth >= kMaxCoerceDepth) return e->type;
+    switch (e->kind) {
+      case CEXPR_CONST_INT:
+        return literal_type(e);
+      case CEXPR_CONST_FLOAT:
+      case CEXPR_CONST_STR:
+        return e->type;
+      case CEXPR_VAR: {
+        const CDecl* d = decls.find(e->text);
+        return d ? d->type : e->type;
+      }
+      case CEXPR_CAST:
+      case CEXPR_BIT_CAST:
+        (void)expr(e->lhs, depth + 1u);
+        return e->type;
+      case CEXPR_UNARY: {
+        const CType t = expr(e->lhs, depth + 1u);
+        const CUnaryOp op = static_cast<CUnaryOp>(e->op);
+        if (op == CUN_LOG_NOT) return CType::i(32u);
+        if ((op == CUN_NEG || op == CUN_BIT_NOT) && coerce_is_ptr(t)) {
+          e->lhs = cast_to(u64(), e->lhs);
+          return u64();
+        }
+        if (op == CUN_NEG || op == CUN_BIT_NOT) return widen_literal(&e->lhs, t, e->type);
+        return t.is_known() ? t : e->type;
+      }
+      case CEXPR_BINARY: {
+        CType lt = expr(e->lhs, depth + 1u);
+        CType rt = expr(e->rhs, depth + 1u);
+        const CBinaryOp op = static_cast<CBinaryOp>(e->op);
+        if (op == CBIN_LOG_AND || op == CBIN_LOG_OR) return CType::i(32u);
+        if (op == CBIN_COMMA) return rt;
+        const bool lp = coerce_is_ptr(lt), rp = coerce_is_ptr(rt);
+        if (!lp && !rp && (op == CBIN_SHL || op == CBIN_SHR)) {
+          // The type of a shift is its promoted left operand's type.
+          lt = widen_literal(&e->lhs, lt, e->type);
+        }
+        if (!lp && !rp) return e->type.is_known() && !coerce_is_ptr(e->type) ? e->type : lt;
+        if ((op == CBIN_ADD || op == CBIN_SUB) && (lp != rp) && (lp || op == CBIN_ADD)) {
+          // pointer +/- integer (or integer + pointer): byte arithmetic.
+          CExpr** pslot = lp ? &e->lhs : &e->rhs;
+          const CType pt = lp ? lt : rt;
+          if (!coerce_is_byte_ptr(pt)) {
+            const CType bp = CType::ptr_to(CType::u(8u));
+            *pslot = cast_to(bp, *pslot);
+            return bp;
+          }
+          return pt;
+        }
+        // pointer op pointer, integer - pointer, or a non-additive operator on
+        // a pointer: compute on the 64-bit address value.
+        if (lp) e->lhs = cast_to(u64(), e->lhs);
+        if (rp) e->rhs = cast_to(u64(), e->rhs);
+        return u64();
+      }
+      case CEXPR_COMPARE:
+        (void)expr(e->lhs, depth + 1u);
+        (void)expr(e->rhs, depth + 1u);
+        return CType::i(32u);
+      case CEXPR_CALL: {
+        if (e->lhs) {
+          (void)expr(e->lhs, depth + 1u);
+          if (!(e->lhs->kind == CEXPR_CAST && e->lhs->type.kind == CTYPE_CUSTOM)) {
+            // Call through a data pointer or integer: convert it to a
+            // function pointer returning the call's result type.
+            const char* fp = "uint64_t (*)()";
+            const CType rt = e->type;
+            if (rt.kind == CTYPE_VOID && rt.ptr_depth == 0u) fp = "void (*)()";
+            else if (coerce_is_ptr(rt)) fp = "void* (*)()";
+            else if (rt.kind == CTYPE_INT && rt.width_bits == 32u) fp = "int32_t (*)()";
+            else if (rt.kind == CTYPE_UINT && rt.width_bits == 32u) fp = "uint32_t (*)()";
+            else if (rt.kind == CTYPE_INT && rt.width_bits == 64u) fp = "int64_t (*)()";
+            else if (rt.kind == CTYPE_FLOAT && rt.width_bits == 64u) fp = "double (*)()";
+            else if (rt.kind == CTYPE_FLOAT && rt.width_bits == 32u) fp = "float (*)()";
+            else if (rt.kind == CTYPE_UINT && rt.width_bits == 128u) fp = "unsigned __int128 (*)()";
+            CType fpt = CType::custom(hex::StringView(fp, cstr_len_bounded(fp, 32u)), 64u);
+            e->lhs = cast_to(fpt, e->lhs);
+            if (!(rt.kind == CTYPE_VOID && rt.ptr_depth == 0u) && !coerce_is_ptr(rt) &&
+                !(rt.kind == CTYPE_INT && (rt.width_bits == 32u || rt.width_bits == 64u)) &&
+                !(rt.kind == CTYPE_UINT && (rt.width_bits == 32u || rt.width_bits == 128u)) &&
+                rt.kind != CTYPE_FLOAT) {
+              for (uint32_t i = 0u; i < e->arg_count; ++i) (void)expr(e->args[i], depth + 1u);
+              return u64();
+            }
+          }
+        }
+        const bool self_call = !e->lhs && self && e->text.size() > 0u &&
+                               hex::StringView(e->text.data(), e->text.size()) ==
+                                   hex::StringView(self->name.data(), self->name.size());
+        for (uint32_t i = 0u; i < e->arg_count; ++i) {
+          const CType at = expr(e->args[i], depth + 1u);
+          // The function's own prototype is in scope: convert each
+          // argument to its parameter type like an assignment.
+          if (self_call && i < self->param_count) (void)fit(&e->args[i], at, self->params[i].type);
+        }
+        if (self_call) return self->ret_type;
+        if (!e->lhs && externs) {
+          if (const CDecl* d = externs->find(e->text)) return d->type;
+        }
+        return e->type;
+      }
+      case CEXPR_INDEX: {
+        const CType bt = expr(e->lhs, depth + 1u);
+        (void)expr(e->rhs, depth + 1u);
+        if (coerce_is_int(bt) && e->type.is_known()) {
+          e->lhs = cast_to(CType::ptr_to(e->type), e->lhs);
+          return e->type;
+        }
+        if (coerce_is_ptr(bt) && bt.ptr_depth > 0u && !(bt.ptr_depth == 1u && bt.kind == CTYPE_VOID)) {
+          return pointee_of(bt);
+        }
+        return e->type;
+      }
+      case CEXPR_FIELD:
+        (void)expr(e->lhs, depth + 1u);
+        return e->type;
+      case CEXPR_DEREF: {
+        const CType pt = expr(e->lhs, depth + 1u);
+        const bool void_ptr = pt.ptr_depth == 1u && pt.kind == CTYPE_VOID;
+        if ((coerce_is_int(pt) || void_ptr) && e->type.is_known() && e->type.kind != CTYPE_VOID) {
+          e->lhs = cast_to(CType::ptr_to(e->type), e->lhs);
+          return e->type;
+        }
+        if (coerce_is_ptr(pt) && pt.ptr_depth > 0u && !void_ptr) return pointee_of(pt);
+        return e->type;
+      }
+      case CEXPR_ADDR_OF: {
+        const CType t = expr(e->lhs, depth + 1u);
+        return t.is_known() ? CType::ptr_to(t) : e->type;
+      }
+      case CEXPR_TERNARY: {
+        (void)expr(e->lhs, depth + 1u);
+        const CType a = expr(e->rhs, depth + 1u);
+        const CType c = expr(e->third, depth + 1u);
+        if (coerce_is_ptr(a) && coerce_is_int(c)) {
+          e->third = cast_to(a, e->third);
+          return a;
+        }
+        if (coerce_is_int(a) && coerce_is_ptr(c)) {
+          e->rhs = cast_to(c, e->rhs);
+          return c;
+        }
+        return a.is_known() ? a : e->type;
+      }
+      case CEXPR_ASSIGN: {
+        const CType lt = expr(e->lhs, depth + 1u);
+        const CType rt = expr(e->rhs, depth + 1u);
+        if (static_cast<CAssignOp>(e->op) == CASSIGN_EQ) (void)fit(&e->rhs, rt, lt);
+        return lt;
+      }
+    }
+    return e->type;
+  }
+
+  void stmt(CStmt* s, uint32_t depth) {
+    if (!s || depth >= kMaxCoerceDepth) return;
+    switch (s->kind) {
+      case CSTMT_BLOCK:
+        for (uint32_t i = 0u; i < s->stmt_count; ++i) stmt(s->stmts[i], depth + 1u);
+        return;
+      case CSTMT_IF:
+      case CSTMT_WHILE:
+      case CSTMT_DO_WHILE:
+        (void)expr(s->cond, 0u);
+        stmt(s->body, depth + 1u);
+        stmt(s->else_body, depth + 1u);
+        return;
+      case CSTMT_FOR:
+        stmt(s->else_body, depth + 1u);  // init
+        (void)expr(s->cond, 0u);
+        (void)expr(s->expr, 0u);         // step
+        stmt(s->body, depth + 1u);
+        return;
+      case CSTMT_SWITCH: {
+        const CType t = expr(s->cond, 0u);
+        if (coerce_is_ptr(t)) s->cond = cast_to(u64(), s->cond);
+        for (uint32_t i = 0u; i < s->case_count; ++i) stmt(s->cases[i].body, depth + 1u);
+        return;
+      }
+      case CSTMT_RETURN:
+        if (s->expr) {
+          const CType t = expr(s->expr, 0u);
+          (void)fit(&s->expr, t, ret_type);
+        }
+        return;
+      case CSTMT_LABEL:
+        stmt(s->body, depth + 1u);
+        return;
+      case CSTMT_ASSIGN: {
+        const CType lt = expr(s->expr, 0u);
+        const CType rt = expr(s->rhs, 0u);
+        if (static_cast<CAssignOp>(s->assign_op) == CASSIGN_EQ) {
+          (void)fit(&s->rhs, rt, lt);
+        } else if (coerce_is_ptr(lt) &&
+                   !(static_cast<CAssignOp>(s->assign_op) == CASSIGN_ADD ||
+                     static_cast<CAssignOp>(s->assign_op) == CASSIGN_SUB)) {
+          // `p op= x` is not defined for pointers other than += / -=.
+          (void)fit(&s->rhs, rt, lt);
+        } else if (coerce_is_ptr(lt) && coerce_is_ptr(rt)) {
+          s->rhs = cast_to(u64(), s->rhs);
+        }
+        return;
+      }
+      case CSTMT_EXPR:
+        (void)expr(s->expr, 0u);
+        return;
+      case CSTMT_BREAK:
+      case CSTMT_CONTINUE:
+      case CSTMT_GOTO:
+      case CSTMT_COMMENT:
+        return;
+    }
+  }
+};
+
+// Collect block-scope declarations for the fallback-named globals (unk_*)
+// and callees (sub_*) that the body references. Names from the user context
+// or a type library are not declared here: their real declarations come
+// from headers, and a guessed `T name();` could conflict with them.
+struct ExternCollector {
+  CAstBuilder& b;
+  const CoerceDeclMap& locals;
+  const IrNameTable& names;
+  hex::StringView self_name;
+  CDecl* out = nullptr;
+  uint32_t cap = 0u;
+  uint32_t count = 0u;
+
+  bool is_fallback_symbol(hex::StringView n, bool want_data) const {
+    for (uint32_t i = 0u; i < names.call_count; ++i) {
+      const IrCallSymbolEntry& c = names.calls[i];
+      if (c.from_user_ctx != 0u || c.from_til != 0u || c.name_len == 0u) continue;
+      if (hex::StringView(c.name, c.name_len) != n) continue;
+      const bool data = n.size() > 4u && n[0] == 'u' && n[1] == 'n' && n[2] == 'k' && n[3] == '_';
+      const bool func = n.size() > 4u && n[0] == 's' && n[1] == 'u' && n[2] == 'b' && n[3] == '_';
+      return want_data ? data : func;
+    }
+    return false;
+  }
+
+  CDecl* find(hex::StringView n) {
+    for (uint32_t i = 0u; i < count; ++i) {
+      if (out[i].name == n) return &out[i];
+    }
+    return nullptr;
+  }
+
+  static CType func_ret_type(const CType& t) {
+    if (t.kind == CTYPE_VOID && t.ptr_depth == 0u) return t;
+    if (coerce_is_ptr(t)) return CType::ptr_to(CType::void_t());
+    if (t.ptr_depth == 0u && (t.kind == CTYPE_INT || t.kind == CTYPE_UINT || t.kind == CTYPE_FLOAT ||
+                              t.kind == CTYPE_BOOL)) {
+      return t;
+    }
+    return CType::u(64u);
+  }
+
+  void add(hex::StringView n, uint8_t storage, const CType& t, const CExpr* at) {
+    if (n.empty() || n == self_name || locals.find(n) != nullptr) return;
+    if (CDecl* d = find(n)) {
+      // Prefer a value-returning type over void when call sites differ,
+      // and a 128-bit pair return over a 64-bit one (x0 is its low half).
+      if (d->storage == kCDeclStorageFuncDecl && d->type.kind == CTYPE_VOID && d->type.ptr_depth == 0u &&
+          !(t.kind == CTYPE_VOID && t.ptr_depth == 0u)) {
+        d->type = func_ret_type(t);
+      }
+      if (d->storage == kCDeclStorageFuncDecl && t.kind == CTYPE_UINT && t.width_bits == 128u &&
+          t.ptr_depth == 0u) {
+        d->type = t;
+      }
+      return;
+    }
+    if (count >= cap) return;
+    CDecl d = b.make_decl(n, storage == kCDeclStorageFuncDecl ? func_ret_type(t) : CType::u(8u),
+                          nullptr, {}, at ? at->source_addr : 0ULL, at ? at->source_block : kNoVal);
+    d.storage = storage;
+    out[count++] = d;
+  }
+
+  void expr(const CExpr* e, uint32_t depth) {
+    if (!e || depth >= kMaxCoerceDepth) return;
+    if (e->kind == CEXPR_VAR) {
+      if (is_fallback_symbol(e->text, true)) add(e->text, kCDeclStorageExternData, CType::u(8u), e);
+      return;
+    }
+    if (e->kind == CEXPR_CALL && !e->lhs && is_fallback_symbol(e->text, false)) {
+      add(e->text, kCDeclStorageFuncDecl, e->type, e);
+    }
+    expr(e->lhs, depth + 1u);
+    expr(e->rhs, depth + 1u);
+    expr(e->third, depth + 1u);
+    for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) expr(e->args[i], depth + 1u);
+  }
+
+  void stmt(const CStmt* s, uint32_t depth) {
+    if (!s || depth >= kMaxCoerceDepth) return;
+    expr(s->cond, 0u);
+    expr(s->expr, 0u);
+    expr(s->rhs, 0u);
+    for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) stmt(s->stmts[i], depth + 1u);
+    stmt(s->body, depth + 1u);
+    stmt(s->else_body, depth + 1u);
+    for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) stmt(s->cases[i].body, depth + 1u);
+  }
+};
+
+// A call to the function itself whose guessed list is longer than the
+// function's parameter list: the extra registers are never read by the
+// callee (no parameter exists for them), so dropping them is exact.
+struct SelfCallTrimmer {
+  hex::StringView self;
+  uint32_t param_count;
+  static bool same(hex::StringView a, hex::StringView b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0u; i < a.size(); ++i) if (a.data()[i] != b.data()[i]) return false;
+    return true;
+  }
+  void expr(CExpr* e, uint32_t depth) {
+    if (!e || depth > 256u) return;
+    if (e->kind == CEXPR_CALL && e->arg_count > param_count && same(e->text, self)) e->arg_count = param_count;
+    expr(e->lhs, depth + 1u);
+    expr(e->rhs, depth + 1u);
+    expr(e->third, depth + 1u);
+    for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) expr(e->args[i], depth + 1u);
+  }
+  void stmt(CStmt* s, uint32_t depth) {
+    if (!s || depth > 256u) return;
+    expr(s->cond, 0u);
+    expr(s->expr, 0u);
+    expr(s->rhs, 0u);
+    stmt(s->body, depth + 1u);
+    stmt(s->else_body, depth + 1u);
+    for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) stmt(s->stmts[i], depth + 1u);
+    for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) stmt(s->cases[i].body, depth + 1u);
+  }
+};
+
+static bool coerce_c_ast_types(CAstBuilder& b, CFuncAst& f, const IrNameTable* names) {
+  CoerceDeclMap decls{};
+  if (!decls.init(b, f)) return false;
+  CoerceDeclMap extern_map{};
+  if (names && names->call_count > 0u) {
+    ExternCollector col{b, decls, *names, f.name};
+    col.cap = names->call_count;
+    col.out = b.alloc_zero<CDecl>(col.cap);
+    if (!col.out) return false;
+    for (uint32_t i = 0u; i < f.local_count; ++i) col.expr(f.locals[i].init, 0u);
+    col.stmt(f.body, 0u);
+    if (col.count > 0u) {
+      f.extern_decls = col.out;
+      f.extern_decl_count = col.count;
+      CFuncAst ext{};
+      ext.locals = col.out;
+      ext.local_count = col.count;
+      if (!extern_map.init(b, ext)) return false;
+    }
+  }
+  CTypeCoercer c{b, decls, f.ret_type, f.extern_decl_count > 0u ? &extern_map : nullptr, &f};
+  for (uint32_t i = 0u; i < f.local_count; ++i) {
+    CDecl& d = f.locals[i];
+    if (d.init) {
+      const CType t = c.expr(d.init, 0u);
+      (void)c.fit(&d.init, t, d.type);
+    }
+  }
+  c.stmt(f.body, 0u);
+  return !b.oom();
+}
+
+// Uses of `id` as an incoming value of a memory-token or monitor PHI. The
+// token chain makes every atomic the back-edge value of such a PHI; these are
+// ordering edges, not reads of the value.
+static uint32_t llsc_token_phi_uses(const IrInst* insts, uint32_t inst_count, const PhiArg* phi_args,
+                                    uint32_t phi_arg_count, uint32_t id) {
+  uint32_t n = 0u;
+  if (!phi_args) return 0u;
+  for (uint32_t j = 0u; j < inst_count; ++j) {
+    const IrInst& q = insts[j];
+    if (q.dead != 0u || q.op != OP_PHI) continue;
+    if (q.reg_class != REG_CLASS_MEM && q.slot != kSlotMemToken && q.slot != kSlotExclusiveMonitor) continue;
+    for (uint32_t k = 0u; k < q.phi_cnt; ++k) {
+      const uint32_t p = q.phi_off + k;
+      if (p < phi_arg_count && follow_copies(insts, inst_count, phi_args[p].val) == id) ++n;
+    }
+  }
+  return n;
+}
+
+// -----------------------------------------------------------------------------
+// Exclusive-monitor (LL/SC) retry loops
+// -----------------------------------------------------------------------------
+// C has no load-exclusive / store-exclusive. The one shape that has a faithful
+// C form is the retry loop every compiler emits for an atomic read-modify-write
+// or compare-and-swap:
+//
+//   head: ldxr/ldaxr  xN, [addr]          ; value `old`
+//         <any code that does not touch memory through the token chain>
+//         stxr/stlxr  ws, xM, [addr]      ; same address, width and monitor
+//         cbnz ws, head                   ; ws is only read by this branch
+//
+// (the CAS form splits head into two blocks around a `b.ne fail`). Replacing
+// the pair by `old = load(addr)` and `ws = !cas_weak(addr, &old, new)` keeps
+// every outcome the hardware could produce: the store-exclusive may fail
+// spuriously, and when the memory value changed and then changed back (ABA)
+// the loop recomputes the same `new` from the same `old`, so the update is
+// indistinguishable from a successful LL/SC on the latest value.
+//
+// Recognition is fail-closed. A store-exclusive is paired only when ALL hold:
+//   - single-register STXR/STLXR with a status register;
+//   - its monitor provenance (imm) is a single-register LDXR/LDAXR, with the
+//     same access size and the same address SSA value;
+//   - the store's memory token is that load, so no store, call, barrier or
+//     other atomic sits between them on any path;
+//   - the status is read by exactly one use: the condition of the block's own
+//     terminator (CBNZ/CBZ, or TBNZ/TBZ on bit 0);
+//   - the edge taken on status != 0 goes to the block that holds the load, so
+//     a failed attempt always re-executes the load.
+// Every other exclusive access keeps its diagnostic lowering, which the
+// validator rejects. A CLREX has no C meaning; it is dropped only when every
+// exclusive access in the function is a recognized pair (a mixed function is
+// rejected anyway), because then no store can depend on the monitor it clears.
+static void analyze_llsc_loops(const IrInst* insts,
+                               uint32_t inst_count,
+                               const PhiArg* phi_args,
+                               uint32_t phi_arg_count,
+                               const BlockTerm* terms,
+                               uint32_t block_count,
+                               const uint32_t* use_counts,
+                               uint8_t* role,
+                               uint32_t* out_pair_count,
+                               bool* out_drop_clrex) {
+  uint32_t pairs = 0u;
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& st = insts[i];
+    if (st.dead != 0u || st.op != OP_ATOMIC_STORE || !is_llsc_store_subop(st.subop) ||
+        st.reg_class != REG_CLASS_GP || st.block >= block_count) continue;
+    if (st.imm >= inst_count || st.mem_token != static_cast<uint32_t>(st.imm)) continue;
+    const uint32_t l = static_cast<uint32_t>(st.imm);
+    const IrInst& ld = insts[l];
+    if (ld.dead != 0u || ld.op != OP_ATOMIC_LOAD || !is_llsc_load_subop(ld.subop) || ld.imm != 0ULL) continue;
+    const uint8_t bytes = st.mem_bytes;
+    if (bytes != ld.mem_bytes || (bytes != 1u && bytes != 2u && bytes != 4u && bytes != 8u)) continue;
+    const uint32_t a_st = follow_copies(insts, inst_count, st.src0);
+    const uint32_t a_ld = follow_copies(insts, inst_count, ld.src0);
+    if (a_st == kNoVal || a_st != a_ld || st.src1 == kNoVal || st.src2 != kNoVal) continue;
+    if (use_counts[i] - llsc_token_phi_uses(insts, inst_count, phi_args, phi_arg_count, i) != 1u) continue;
+    const BlockTerm& t = terms[st.block];
+    int32_t fail_edge = -1;
+    if (t.op == TERM_COND_ZERO) {
+      fail_edge = t.cond != 0u ? t.succ_true : t.succ_false;
+    } else if (t.op == TERM_COND_BIT && t.bit_pos == 0u) {
+      fail_edge = t.cond != 0u ? t.succ_true : t.succ_false;
+    } else {
+      continue;
+    }
+    if (follow_copies(insts, inst_count, t.val) != i) continue;
+    if (fail_edge < 0 || static_cast<uint32_t>(fail_edge) != ld.block) continue;
+    role[i] = kLlscStore;
+    role[l] = kLlscLoad;
+    ++pairs;
+  }
+  bool all = pairs != 0u;
+  for (uint32_t i = 0u; i < inst_count && all; ++i) {
+    if (insts[i].dead == 0u && is_exclusive_access(insts[i]) && role[i] == kLlscNone) all = false;
+  }
+  *out_pair_count = pairs;
+  *out_drop_clrex = all;
+}
+
 }  // namespace
+
+// True when the value feeding an indirect branch is built from an address in
+// this function's own code (bounded search through the operand tree).
+static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint32_t inst_count,
+                                             uint32_t root) {
+  uint64_t lo = ~0ULL, hi = 0ULL;
+  if (input.code_end > input.code_begin) {
+    lo = input.code_begin;
+    hi = input.code_end - 4u;
+  } else {
+    if (!input.block_addrs || input.block_count == 0u) return false;
+    for (uint32_t b = 0u; b < input.block_count; ++b) {
+      const uint64_t a = input.block_addrs[b];
+      if (a == 0ULL) continue;
+      if (a < lo) lo = a;
+      if (a > hi) hi = a;
+    }
+  }
+  if (lo > hi) return false;
+  uint32_t stack[64];
+  uint32_t sp = 0u, seen = 0u;
+  if (root != kNoVal && root < inst_count) stack[sp++] = root;
+  while (sp > 0u && seen < 128u) {
+    const uint32_t v = stack[--sp];
+    ++seen;
+    const IrInst& x = input.insts[v];
+    if (x.op == OP_ADDR_GLOBAL && x.imm >= lo && x.imm <= hi + 4u) return true;
+    if (x.op == OP_PARAM || x.op == OP_CALLEE_SAVED || x.op == OP_PHI || x.op == OP_CALL ||
+        x.op == OP_ICALL || x.op == OP_CALL_CLOBBER) {
+      continue;
+    }
+    const uint32_t srcs[3] = {x.src0, x.src1, x.src2};
+    for (uint32_t k = 0u; k < 3u; ++k) {
+      if (srcs[k] != kNoVal && srcs[k] < inst_count && sp < 64u) stack[sp++] = srcs[k];
+    }
+  }
+  return false;
+}
 
 IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                                   hex::Arena& scratch_arena,
@@ -1534,6 +2553,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     return res;
   }
 
+  const uint64_t self_addr = (input.block_addrs && input.entry_block < input.block_count)
+                                ? input.block_addrs[input.entry_block]
+                                : 0ULL;
   auto bump_use = [&](uint32_t raw_id) {
     const uint32_t id = follow_copies(input.insts, inst_count, raw_id);
     if (id != kNoVal && id < inst_count) {
@@ -1556,6 +2578,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                                     : hex::abi::kMaxClassifierArgs;
       for (uint32_t a = 0u; a < max_args; ++a) {
         bump_use(call_site->arg_value_ids[a]);
+      }
+    } else if (uint32_t gn = 0u; const uint32_t* gids = guessed_call_args(ins, call_site, &gn)) {
+      if (call_is_indirect(ins)) bump_use(ins.src0);
+      const bool self_call = call_is_self(ins, self_addr);
+      for (uint32_t a = 0u; a < gn; ++a) {
+        if (self_call && value_is_call_clobbered(input.insts, inst_count, input.phi_args, input.phi_arg_count, gids[a])) {
+          continue;
+        }
+        bump_use(gids[a]);
       }
     } else {
       bump_use(ins.src0);
@@ -1661,6 +2692,69 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     expr_depth[i] = static_cast<uint8_t>(max_depth + 1u);
     if (expr_depth[i] >= kMaterializeDepth) materialized[i] = 1u;
   }
+
+  // Calls without a prototype whose x1 result is read: 128-bit pair return.
+  uint8_t* pair_ret128 = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count + 1u);
+  if (!pair_ret128) {
+    res.arena_oom = true;
+    res.arena_bytes_used = out_arena.used() - arena_start;
+    return res;
+  }
+  uint32_t pair_ret128_count = 0u;
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& ins = input.insts[i];
+    if (ins.dead != 0u || ins.op != OP_CALL_CLOBBER || use_counts[i] == 0u) continue;
+    if (ins.reg_class != REG_CLASS_GP || ins.imm != 1ULL || ins.subop != CLOBBER_FULL) continue;
+    const uint32_t c = ins.src0;
+    if (c == kNoVal || c >= inst_count || input.insts[c].dead != 0u) continue;
+    if (input.insts[c].op != OP_CALL && input.insts[c].op != OP_ICALL) continue;
+    const SsaCallSite* site = find_call_site(input.call_abi, c);
+    if (site && site->has_proto) continue;  // the prototype decides the return registers
+    if (pair_ret128[c] == 0u) ++pair_ret128_count;
+    pair_ret128[c] = 1u;
+    materialized[i] = 1u;
+  }
+
+  // Q-register moves. A 16-byte load or a Q-form MOVI is lowered as one
+  // `unsigned __int128` value only when every use is the stored value of a
+  // 16-byte store (memcpy / memset idioms). Any other 16-byte store would
+  // need a 128-bit vector value the scalar model does not keep: reject it.
+  uint8_t* vec128_wide = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count + 1u);
+  uint32_t* vec128_store_uses = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, inst_count + 1u);
+  if (!vec128_wide || !vec128_store_uses) {
+    res.arena_oom = true;
+    res.arena_bytes_used = out_arena.used() - arena_start;
+    return res;
+  }
+  auto mem_bytes_of = [](const IrInst& x) -> uint32_t {
+    return x.mem_bytes ? x.mem_bytes : static_cast<uint32_t>((x.width ? x.width : 64u) / 8u);
+  };
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& ins = input.insts[i];
+    if (ins.dead != 0u || ins.op != OP_MEM_STORE || mem_bytes_of(ins) != 16u) continue;
+    const uint32_t r = follow_copies(input.insts, inst_count, ins.src1);
+    if (r != kNoVal && r < inst_count) ++vec128_store_uses[r];
+  }
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& ins = input.insts[i];
+    if (ins.dead != 0u || use_counts[i] == 0u || vec128_store_uses[i] != use_counts[i]) continue;
+    const bool q_load = (ins.op == OP_MEM_LOAD || ins.op == OP_LOAD) && mem_bytes_of(ins) == 16u;
+    const bool q_movi = ins.op == OP_NEON_INTRINSIC && ins.subop == IR_NEON_MOVI;
+    if (q_load || q_movi) vec128_wide[i] = 1u;
+  }
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& ins = input.insts[i];
+    if (ins.dead != 0u || ins.op != OP_MEM_STORE || mem_bytes_of(ins) != 16u) continue;
+    const uint32_t r = follow_copies(input.insts, inst_count, ins.src1);
+    bool ok = r != kNoVal && r < inst_count && vec128_wide[r] != 0u;
+    if (!ok && r != kNoVal && r < inst_count) {
+      // A MOVI #0 shared with scalar readers still stores sixteen zero bytes.
+      const IrInst& v = input.insts[r];
+      ok = v.op == OP_NEON_INTRINSIC && v.subop == IR_NEON_MOVI && v.imm == 0u && v.width == 128u;
+    }
+    if (!ok) ++res.unhandled_op_count;
+  }
+  Vec128WideScope vec128_scope(vec128_wide, inst_count);
 
   // ---------------------------------------------------------------------------
   // Stage 3b: Non-escaped constant-offset [sp + off] stack-slot promotion
@@ -1775,11 +2869,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
         if (input.call_abi && (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL)) {
           if (const SsaCallSite* cs = find_call_site(input.call_abi, i)) {
-            const uint32_t ma = (cs->arg_count < hex::abi::kMaxClassifierArgs)
-                                    ? cs->arg_count
-                                    : hex::abi::kMaxClassifierArgs;
-            for (uint32_t a = 0u; a < ma; ++a) {
-              if (is_sp_val(cs->arg_value_ids[a])) sp_escaped = true;
+            uint32_t ma = 0u;
+            const uint32_t* ids = call_site_arg_ids(ins, cs, &ma);
+            for (uint32_t a = 0u; ids && a < ma; ++a) {
+              if (is_sp_val(ids[a])) sp_escaped = true;
             }
           }
         }
@@ -1979,11 +3072,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
       if (input.call_abi && (ui.op == OP_CALL || ui.op == OP_ICALL || ui.op == OP_TAILCALL)) {
         if (const SsaCallSite* cs = find_call_site(input.call_abi, u)) {
-          const uint32_t ma = (cs->arg_count < hex::abi::kMaxClassifierArgs)
-                                  ? cs->arg_count
-                                  : hex::abi::kMaxClassifierArgs;
-          for (uint32_t a = 0u; a < ma; ++a) {
-            if (follow_copies(input.insts, inst_count, cs->arg_value_ids[a]) == add_idx) return false;
+          uint32_t ma = 0u;
+          const uint32_t* ids = call_site_arg_ids(ui, cs, &ma);
+          for (uint32_t a = 0u; ids && a < ma; ++a) {
+            if (follow_copies(input.insts, inst_count, ids[a]) == add_idx) return false;
           }
         }
       }
@@ -2063,12 +3155,23 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
     }
   }
+  uint8_t* llsc_role = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count + 1u);
+  if (!llsc_role) {
+    res.arena_oom = true;
+    res.arena_bytes_used = out_arena.used() - arena_start;
+    return res;
+  }
+  uint32_t llsc_pair_count = 0u;
+  bool llsc_drop_clrex = false;
+  analyze_llsc_loops(input.insts, inst_count, input.phi_args, input.phi_arg_count, input.block_terms,
+                     input.block_count, use_counts, llsc_role, &llsc_pair_count, &llsc_drop_clrex);
   LoweringCtx lctx{};
   lctx.builder = &builder;
   lctx.insts = input.insts;
   lctx.inst_count = inst_count;
   lctx.phi_args = input.phi_args;
   lctx.phi_arg_count = input.phi_arg_count;
+  lctx.self_addr = self_addr;
   lctx.select_cmps = select_cmps;
   lctx.ptr_accesses = ptr_accesses;
   lctx.magic_divs = magic_divs;
@@ -2077,6 +3180,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.lowered_calls = lowered_calls;
   lctx.lowered_call_count = lowered_count;
   lctx.materialized = materialized;
+  lctx.pair_ret128 = pair_ret128;
+  lctx.llsc_role = llsc_role;
   lctx.types = input.types;
   lctx.call_abi = input.call_abi;
   lctx.partial_call_count = &res.partial_call_count;
@@ -2123,6 +3228,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u || ins.block >= input.block_count) continue;
     ++blk_stmt_counts[ins.block];
+    if (llsc_role[i] == kLlscLoad) ++blk_stmt_counts[ins.block];  // snapshot + copy
   }
 
   CStmt*** blk_stmts = hex::arena_alloc_zeroed<CStmt**>(scratch_arena, input.block_count);
@@ -2164,7 +3270,31 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         continue;
       }
     }
-    if (ins.op == OP_EXCLUSIVE_CLEAR) {
+    if (ins.op == OP_EXCLUSIVE_CLEAR && llsc_drop_clrex) {
+      // Every exclusive access here is a recognized LL/SC retry pair, which
+      // lowers to atomics with no monitor state: nothing depends on this clear.
+      continue;
+    }
+    if (llsc_role[i] == kLlscLoad) {
+      // `llsc_old<i> = load(addr); v<i> = llsc_old<i>;` The snapshot is the
+      // CAS "expected" operand; the SSA value stays separate because a failed
+      // CAS overwrites the snapshot.
+      char nb[24];
+      const uint32_t nn = format_llsc_old_name(i, nb, sizeof(nb));
+      const hex::StringView old_name(nb, nn);
+      const CType old_ty = ctype_for_mem_bytes(ins.mem_bytes, false, false);
+      CExpr* load_e = lctx.build_atomic_access(i, 0u);
+      blk_stmts[b][blk_stmt_written[b]++] =
+          builder.make_assign(builder.make_var(old_name, old_ty, ins.pc, b), load_e, CASSIGN_EQ, ins.pc, b);
+      if (use_counts[i] != 0u) {
+        if (materialized[i] != 0u) {
+          stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b),
+                                     builder.make_var(old_name, old_ty, ins.pc, b), CASSIGN_EQ, ins.pc, b);
+        } else {
+          ++res.unhandled_op_count;  // its value would be re-read at each use
+        }
+      }
+    } else if (ins.op == OP_EXCLUSIVE_CLEAR) {
       // CLREX is an observable monitor effect, not a NOP or a portable C
       // fence. Keep it explicit in diagnostic text and reject executable C.
       ++res.unhandled_op_count;
@@ -2195,6 +3325,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       CExpr* rhs = lctx.build_val_expr(ins.src1, 0u);
       stmt = builder.make_assign(lhs, rhs, CASSIGN_EQ, ins.pc, b);
     } else if (ins.op == OP_TAILCALL) {
+      if (ins.subop == 1u && indirect_branch_targets_own_code(input, inst_count, ins.src0)) {
+        // `br xN` to an address computed from a label inside this function
+        // is an unrecovered jump table, not a call: C has no form for it.
+        ++res.unhandled_op_count;
+      }
       CExpr* call_e = lctx.build_call_expr(i, 0u);
       const bool void_fn = !(input.user_ctx && input.user_ctx->has_ret_type()) &&
                            config.ret_type.kind == CTYPE_VOID && config.ret_type.ptr_depth == 0u;
@@ -2205,6 +3340,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       } else {
         stmt = builder.make_return(call_e, ins.pc, b);
       }
+    } else if ((ins.op == OP_CALL || ins.op == OP_ICALL) && pair_ret128[i] != 0u) {
+      CExpr* call_e = lctx.build_call_expr(i, 0u);
+      if (call_e) call_e->type = CType::u(128u);
+      CStmt* parts[2] = {builder.make_assign(lctx.make_ret128_var(i, ins.pc, b), call_e, CASSIGN_EQ, ins.pc, b),
+                         nullptr};
+      uint32_t np = 1u;
+      if (materialized[i] != 0u && use_counts[i] > 0u) {
+        CExpr* lo = builder.make_cast(CType::u(64u), lctx.make_ret128_var(i, ins.pc, b), ins.pc, b);
+        parts[np++] = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), lo, CASSIGN_EQ, ins.pc, b);
+      }
+      stmt = (np == 1u) ? parts[0] : builder.make_block(parts, np, ins.pc, b);
     } else if (ins.op == OP_CALL || ins.op == OP_ICALL) {
       CExpr* call_e = lctx.build_call_expr(i, 0u);
       if (materialized[i] != 0u && use_counts[i] > 0u) {
@@ -2723,8 +3869,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
   }
   uint32_t param_count = 0u;
+  uint32_t llsc_old_count = 0u;
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    if (llsc_role[i] == kLlscLoad && input.insts[i].dead == 0u) ++llsc_old_count;
+  }
   uint32_t local_count = (promote_sp ? stack_slot_count : 0u) +
-                         res.phi_temp_count + (frame_size != 0u ? 1u : 0u) + unnamed_local_count;
+                         res.phi_temp_count + (frame_size != 0u ? 1u : 0u) + unnamed_local_count +
+                         pair_ret128_count + llsc_old_count;
   for (uint32_t i = 0u; i < name_table.var_count; ++i) {
     const IrVarNameEntry& ve = name_table.vars[i];
     if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
@@ -2784,6 +3935,21 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     fbuf[n++] = ']';
     locals[li++] = builder.make_decl(builder.clone_str(hex::StringView(fbuf, n)), CType::u(8u), nullptr, {}, 0ULL,
                                      input.entry_block, false);
+  }
+  for (uint32_t i = 0u; i < inst_count && pair_ret128_count > 0u; ++i) {
+    if (pair_ret128[i] == 0u) continue;
+    char nb[24];
+    const uint32_t n = LoweringCtx::format_ret128_name(i, nb, sizeof(nb));
+    locals[li++] = builder.make_decl(builder.clone_str(hex::StringView(nb, n)), CType::u(128u), nullptr, {},
+                                     input.insts[i].pc, input.insts[i].block, false);
+  }
+  for (uint32_t i = 0u; i < inst_count && llsc_old_count > 0u; ++i) {
+    if (llsc_role[i] != kLlscLoad || input.insts[i].dead != 0u) continue;
+    char nb[24];
+    const uint32_t n = format_llsc_old_name(i, nb, sizeof(nb));
+    locals[li++] = builder.make_decl(builder.clone_str(hex::StringView(nb, n)),
+                                     ctype_for_mem_bytes(input.insts[i].mem_bytes, false, false), nullptr, {},
+                                     input.insts[i].pc, input.insts[i].block, false);
   }
   for (uint32_t t = 0u; t < res.phi_temp_count && phi_temps; ++t) {
     const hex::StringView nm(phi_temps[t].name, phi_temps[t].name_len);
@@ -2903,6 +4069,33 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         ++res.typed_value_count;
       }
     }
+  }
+
+  {
+    // Parameters x0..x{n-1} in order (no gaps): self calls can be trimmed.
+    uint32_t gp_params = 0u;
+    uint32_t mask = 0u;
+    bool simple = true;
+    for (uint32_t i = 0u; i < name_table.var_count; ++i) {
+      const IrVarNameEntry& ve = name_table.vars[i];
+      if (ve.kind == IR_VAR_SWIFT_SPECIAL) simple = false;
+      if (ve.kind != IR_VAR_PARAM) continue;
+      if ((promote_sp || frame_size != 0u) && ve.inst_idx == entry_sp_id) continue;
+      const IrInst& pi_ins = input.insts[ve.inst_idx];
+      if (pi_ins.reg_class != REG_CLASS_GP || pi_ins.imm >= 8u) { simple = false; continue; }
+      mask |= 1u << pi_ins.imm;
+      ++gp_params;
+    }
+    if (simple && mask == ((1u << gp_params) - 1u) && func_ast.param_count == gp_params) {
+      SelfCallTrimmer t{func_ast.name, gp_params};
+      t.stmt(func_ast.body, 0u);
+    }
+  }
+
+  if (!coerce_c_ast_types(builder, func_ast, &name_table)) {
+    res.arena_oom = true;
+    res.arena_bytes_used = out_arena.used() - arena_start;
+    return res;
   }
 
   res.func_ast = func_ast;

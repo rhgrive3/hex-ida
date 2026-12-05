@@ -447,6 +447,12 @@ static void test_e3_explicit_ops_zero_unhandled() {
       assert(res.unhandled_op_count == 1u);
       assert(contains(res.printed, "__hex_pac_op"));
       assert(!validate_ir_v2_c_output(res).ok);
+    } else if (op == OP_ATOMIC_RMW || op == OP_ATOMIC_CAS || op == OP_NEON_INTRINSIC) {
+      // No C model: an LSE atomic or a vector operation (sub-op 0 is a
+      // vector ADD) printed as a call to an undefined helper is not
+      // executable C. The text stays for diagnostics; the output is rejected.
+      assert(res.unhandled_op_count == 1u);
+      assert(!validate_ir_v2_c_output(res).ok);
     } else {
       assert(res.unhandled_op_count == 0u);
       assert(validate_ir_v2_c_output(res).ok);

@@ -147,9 +147,18 @@ function consumeTypeSpecifiers(tokens, startIdx) {
   return { endIdx: j, sawType };
 }
 
+// The decompiler prints helper definitions it uses (each guarded by
+// `#ifndef HEX_...` / `#endif`) before the function. They are complete
+// definitions, not part of the function body: drop them before the
+// lexical body analysis, which looks at the first top-level `{`.
+// clang still checks the full text.
+export function stripHelperPreamble(text) {
+  return String(text || '').replace(/^#ifndef HEX_[A-Za-z0-9_]+\n[\s\S]*?^#endif\n/gm, '');
+}
+
 export function analyzeDecompiledC(text, { runClang = false } = {}) {
   const src = String(text || '');
-  const tokens = lexC(src);
+  const tokens = lexC(stripHelperPreamble(src));
   const declared = new Set();
   let gotoCount = 0;
   let emptyBlocks = 0;
