@@ -92,7 +92,7 @@ struct PtrAccessInfo {
   PtrExprKind kind = PTR_EXPR_UNKNOWN;
   uint8_t elem_bytes = 0u;
   uint8_t index_signed = 0u;
-  uint8_t reserved = 0u;
+  uint8_t index_unwrapped = 0u;  // index_val no longer includes SEXT/ZEXT
   uint32_t base_val = kNoVal;
   uint32_t index_val = kNoVal;
   uint64_t scale = 0ULL;

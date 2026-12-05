@@ -725,6 +725,13 @@ struct LoweringCtx {
     }
     if (ptr_accesses && inst_idx < inst_count) {
       const PtrAccessInfo& pa = ptr_accesses[inst_idx];
+      if (pa.index_unwrapped) {
+        // Array recognition strips index extensions. Lower the original
+        // byte address rather than indexing by the full register value.
+        CExpr* addr = build_val_expr(addr_val, depth + 1u);
+        CExpr* ptr = required_cast(CType::ptr_to(elem_ty), addr, pc, blk);
+        return builder->make_deref(ptr, elem_ty, pc, blk);
+      }
       if (pa.kind == PTR_EXPR_ARRAY_INDEX && pa.base_val != kNoVal && pa.index_val != kNoVal) {
         uint32_t base_id = pa.base_val;
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);

@@ -712,7 +712,7 @@ static uint32_t mba_materialize_rec(
 
 static bool extract_scaled_term(
     const IrInst* insts, uint32_t inst_count, uint32_t term_id,
-    uint32_t* out_idx, uint64_t* out_scale, bool* out_idx_signed) {
+    uint32_t* out_idx, uint64_t* out_scale, bool* out_idx_signed, bool* out_idx_unwrapped) {
   term_id = resolve_copy(insts, inst_count, term_id);
   if (term_id == kNoVal || term_id >= inst_count) return false;
   const IrInst& t = insts[term_id];
@@ -727,6 +727,7 @@ static bool extract_scaled_term(
         *out_idx = idx;
         *out_scale = 1ULL << sh;
         *out_idx_signed = was_sext;
+        *out_idx_unwrapped = was_sext || was_zext;
         return true;
       }
     }
@@ -746,6 +747,7 @@ static bool extract_scaled_term(
         *out_idx = idx;
         *out_scale = scale;
         *out_idx_signed = was_sext;
+        *out_idx_unwrapped = was_sext || was_zext;
         return true;
       }
     }
@@ -1017,6 +1019,7 @@ bool analyze_pointer_expr(
   uint32_t found_idx = kNoVal;
   uint64_t found_scale = 0ULL;
   bool found_idx_signed = false;
+  bool found_idx_unwrapped = false;
 
   // Iteratively peel OP_ADD / OP_SUB layers (up to 8 deep to stay bounded & cycle-safe).
   for (uint32_t depth = 0u; depth < 8u; ++depth) {
@@ -1051,17 +1054,20 @@ bool analyze_pointer_expr(
       uint32_t idx = kNoVal;
       uint64_t scale = 0ULL;
       bool idx_signed = false;
-      if (extract_scaled_term(insts, inst_count, ins.src1, &idx, &scale, &idx_signed)) {
+      bool idx_unwrapped = false;
+      if (extract_scaled_term(insts, inst_count, ins.src1, &idx, &scale, &idx_signed, &idx_unwrapped)) {
         found_idx = idx;
         found_scale = scale;
         found_idx_signed = idx_signed;
+        found_idx_unwrapped = idx_unwrapped;
         cur = resolve_copy(insts, inst_count, ins.src0);
         continue;
       }
-      if (extract_scaled_term(insts, inst_count, ins.src0, &idx, &scale, &idx_signed)) {
+      if (extract_scaled_term(insts, inst_count, ins.src0, &idx, &scale, &idx_signed, &idx_unwrapped)) {
         found_idx = idx;
         found_scale = scale;
         found_idx_signed = idx_signed;
+        found_idx_unwrapped = idx_unwrapped;
         cur = resolve_copy(insts, inst_count, ins.src1);
         continue;
       }
@@ -1075,6 +1081,7 @@ bool analyze_pointer_expr(
           found_idx = u1;
           found_scale = 1ULL;
           found_idx_signed = s_sext;
+          found_idx_unwrapped = true;
           cur = resolve_copy(insts, inst_count, ins.src0);
           continue;
         }
@@ -1083,6 +1090,7 @@ bool analyze_pointer_expr(
           found_idx = u0;
           found_scale = 1ULL;
           found_idx_signed = s_sext;
+          found_idx_unwrapped = true;
           cur = resolve_copy(insts, inst_count, ins.src1);
           continue;
         }
@@ -1095,6 +1103,7 @@ bool analyze_pointer_expr(
   out->index_val = found_idx;
   out->scale = found_scale;
   out->index_signed = found_idx_signed ? 1u : 0u;
+  out->index_unwrapped = found_idx_unwrapped ? 1u : 0u;
   out->field_offset = total_const_off;
 
   if (found_idx != kNoVal && has_const_off && total_const_off != 0LL) {

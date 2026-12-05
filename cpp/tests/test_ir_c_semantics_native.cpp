@@ -265,6 +265,26 @@ uint64_t __hex_ror64(uint64_t x, uint64_t n) {
   text += decompile(store_return_address, "store_return_address");
   text += decompile(store_return_address, "store_return_pointer", true, "void *");
   text += decompile(store_return_low_address, "store_return_low_address");
+  // STR keeps the full X1 live, while the LDR/byte LDR uses the W1 view.
+  const uint32_t scaled_sxtw[] = {0xf9000041u, 0xf861d800u, 0xd65f03c0u};
+  const uint32_t scaled_uxtw[] = {0xf9000041u, 0xf8615800u, 0xd65f03c0u};
+  const uint32_t scaled_lslx[] = {0xf9000041u, 0xf8617800u, 0xd65f03c0u};
+  const uint32_t byte_sxtw[] = {0xf9000041u, 0x3861c800u, 0xd65f03c0u};
+  const uint32_t byte_uxtw[] = {0xf9000041u, 0x38614800u, 0xd65f03c0u};
+  const auto append_indexed = [&](const auto& words, const char* name, bool extends) {
+    const auto c = decompile(words, name);
+    // Do not execute the old, potentially out-of-bounds C as a control.
+    if (extends && c.find("a1[a2]") != std::string::npos) {
+      std::fprintf(stderr, "dropped register-index extension: %s\n", name);
+      std::abort();
+    }
+    text += c;
+  };
+  append_indexed(scaled_sxtw, "scaled_sxtw", true);
+  append_indexed(scaled_uxtw, "scaled_uxtw", true);
+  append_indexed(scaled_lslx, "scaled_lslx", false);
+  append_indexed(byte_sxtw, "byte_sxtw", true);
+  append_indexed(byte_uxtw, "byte_uxtw", true);
   // Existing source symbols must not act as the semantics of raw REV.
   text += R"c(
 static unsigned rev_whole_external_calls;
@@ -421,6 +441,16 @@ int main(void) {
     void *ptr = store_return_pointer(ptr_slots, stored);
     assert(ptr == &ptr_slots[1]);
     assert(ptr_slots[0] == UINT64_C(0x0123456789abcdef) && ptr_slots[1] == stored);
+    const uint64_t wneg = UINT64_C(0x00000000ffffffff);
+    const uint64_t upper_dirty = UINT64_C(0x0000000100000001);
+    uint64_t sink = 0;
+    uint64_t access_words[] = {17, 34, 51};
+    uint8_t bytes_sp[] = {4, 9, 16};
+    assert(scaled_sxtw(&access_words[1], wneg, &sink) == 17 && sink == wneg);
+    assert(scaled_uxtw(&access_words[1], upper_dirty, &sink) == 51 && sink == upper_dirty);
+    assert(scaled_lslx(&access_words[1], 1, &sink) == 51 && sink == 1);
+    assert(byte_sxtw(&bytes_sp[1], wneg, &sink) == 4 && sink == wneg);
+    assert(byte_uxtw(&bytes_sp[1], upper_dirty, &sink) == 16 && sink == upper_dirty);
     const uint64_t low_store_values[] = {0, 1, UINT64_C(0x8000000000000000), UINT64_MAX};
     for (unsigned i = 0; i < sizeof(low_store_values) / sizeof(low_store_values[0]); ++i) {
         uint64_t low_slots[2] = {UINT64_C(0x0123456789abcdef), 0};
