@@ -56,6 +56,7 @@ struct JsonNode {
   Kind kind;
   bool bool_val;
   int64_t int_val;
+  bool exact_int;
   const char* str_val;
   int32_t key_idx;      // For OBJ children: index of key string in str_pool? Stored in key_str
   const char* key_str;
@@ -98,6 +99,7 @@ int32_t alloc_node(JsonNode::Kind kind) {
   n.kind = kind;
   n.bool_val = false;
   n.int_val = 0;
+  n.exact_int = false;
   n.str_val = nullptr;
   n.key_idx = -1;
   n.key_str = nullptr;
@@ -199,31 +201,73 @@ class JsonReader {
   }
 
   int32_t parse_number() {
+    const auto digit = [&]() {
+      return pos_ < len_ && buf_[pos_] >= '0' && buf_[pos_] <= '9';
+    };
     bool neg = false;
-    if (pos_ < len_ && buf_[pos_] == '-') {
-      neg = true;
-      ++pos_;
-    }
-    if (pos_ >= len_ || buf_[pos_] < '0' || buf_[pos_] > '9') return -1;
-    uint64_t val = 0ULL;
-    while (pos_ < len_ && buf_[pos_] >= '0' && buf_[pos_] <= '9') {
-      val = val * 10ULL + static_cast<uint64_t>(buf_[pos_] - '0');
-      ++pos_;
-    }
-    // Skip any fractional / exponent suffix if present
+    if (pos_ < len_ && buf_[pos_] == '-') { neg = true; ++pos_; }
+    if (!digit()) return -1;
+    // Track significant digits and trailing zeros without overflowing an integer
+    // or converting to an imprecise floating-point number. Only exact safe
+    // integers can authorize a physical layout dimension or member count.
+    constexpr uint64_t kMaxSafe = 9007199254740991ULL;
+    uint64_t prefix = 0u;
+    uint32_t significant = 0u, last_nonzero = 0u, stored = 0u, fraction = 0u;
+    auto consume_digit = [&]() {
+      const uint32_t d = static_cast<uint32_t>(buf_[pos_++] - '0');
+      if (significant || d) {
+        ++significant;
+        if (d) last_nonzero = significant;
+        if (stored < 16u) { prefix = prefix * 10u + d; ++stored; }
+      }
+    };
+    const bool leading_zero = buf_[pos_] == '0';
+    consume_digit();
+    if (leading_zero && digit()) return -1;
+    while (digit()) consume_digit();
     if (pos_ < len_ && buf_[pos_] == '.') {
       ++pos_;
-      while (pos_ < len_ && buf_[pos_] >= '0' && buf_[pos_] <= '9') ++pos_;
+      if (!digit()) return -1;
+      while (digit()) { consume_digit(); ++fraction; }
     }
+    int64_t exponent = 0;
     if (pos_ < len_ && (buf_[pos_] == 'e' || buf_[pos_] == 'E')) {
       ++pos_;
-      if (pos_ < len_ && (buf_[pos_] == '+' || buf_[pos_] == '-')) ++pos_;
-      while (pos_ < len_ && buf_[pos_] >= '0' && buf_[pos_] <= '9') ++pos_;
+      bool exponent_neg = false;
+      if (pos_ < len_ && (buf_[pos_] == '+' || buf_[pos_] == '-')) {
+        exponent_neg = buf_[pos_++] == '-';
+      }
+      if (!digit()) return -1;
+      // An exponent larger than the input length plus the safe-integer width
+      // cannot bring a nonzero coefficient into the exact safe range.
+      const int64_t limit = static_cast<int64_t>(len_) + 32;
+      while (digit()) {
+        const int64_t d = buf_[pos_++] - '0';
+        if (exponent < limit) {
+          exponent = exponent * 10 + d;
+          if (exponent > limit) exponent = limit;
+        }
+      }
+      if (exponent_neg) exponent = -exponent;
     }
     const int32_t id = alloc_node(JsonNode::NUM);
-    if (id >= 0) {
-      g_ws.nodes[id].int_val = neg ? -static_cast<int64_t>(val) : static_cast<int64_t>(val);
+    if (id < 0) return id;
+    JsonNode& node = g_ws.nodes[id];
+    if (!last_nonzero) {
+      node.exact_int = true;
+      return id;
     }
+    if (last_nonzero > 16u) return id;
+    while (stored > last_nonzero) { prefix /= 10u; --stored; }
+    const int64_t scale = exponent - static_cast<int64_t>(fraction) +
+        static_cast<int64_t>(significant - last_nonzero);
+    if (scale < 0 || scale > 15 || prefix > kMaxSafe) return id;
+    for (int64_t i = 0; i < scale; ++i) {
+      if (prefix > kMaxSafe / 10u) return id;
+      prefix *= 10u;
+    }
+    node.int_val = neg ? -static_cast<int64_t>(prefix) : static_cast<int64_t>(prefix);
+    node.exact_int = true;
     return id;
   }
 
@@ -320,7 +364,8 @@ bool get_str(int32_t obj_id, const char* key, const char*& out) {
 
 bool get_u32(int32_t obj_id, const char* key, uint32_t& out) {
   const int32_t n = obj_get(obj_id, key);
-  if (n >= 0 && g_ws.nodes[n].kind == JsonNode::NUM && g_ws.nodes[n].int_val >= 0) {
+  if (n >= 0 && g_ws.nodes[n].kind == JsonNode::NUM && g_ws.nodes[n].exact_int &&
+      g_ws.nodes[n].int_val >= 0 && g_ws.nodes[n].int_val <= 0xFFFFFFFFLL) {
     out = static_cast<uint32_t>(g_ws.nodes[n].int_val);
     return true;
   }
@@ -329,7 +374,8 @@ bool get_u32(int32_t obj_id, const char* key, uint32_t& out) {
 
 bool get_i32(int32_t obj_id, const char* key, int32_t& out) {
   const int32_t n = obj_get(obj_id, key);
-  if (n >= 0 && g_ws.nodes[n].kind == JsonNode::NUM) {
+  if (n >= 0 && g_ws.nodes[n].kind == JsonNode::NUM && g_ws.nodes[n].exact_int &&
+      g_ws.nodes[n].int_val >= -2147483648LL && g_ws.nodes[n].int_val <= 2147483647LL) {
     out = static_cast<int32_t>(g_ws.nodes[n].int_val);
     return true;
   }
@@ -419,7 +465,7 @@ bool same_layout_json(int32_t lhs, int32_t rhs, uint32_t depth, uint32_t& budget
   switch (a.kind) {
     case JsonNode::NUL: return true;
     case JsonNode::BOOL: return a.bool_val == b.bool_val;
-    case JsonNode::NUM: return a.int_val == b.int_val;
+    case JsonNode::NUM: return a.exact_int && b.exact_int && a.int_val == b.int_val;
     case JsonNode::STR: return cstr_eq(a.str_val, b.str_val);
     case JsonNode::ARR: {
       int32_t x = a.first_child, y = b.first_child;
@@ -474,7 +520,10 @@ void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d
       }
     };
     merge_size("bits", d.bits);
+    merge_size("sizeBits", d.bits);
+    merge_size("returnBits", d.bits);
     merge_size("bytes", d.bytes);
+    merge_size("sizeBytes", d.bytes);
     merge_size("elementBits", d.element_bits);
     auto merge_flag = [&](const char* key, TriBool& dest) {
       const TriBool flag = get_tribool(owner, key);
@@ -491,7 +540,7 @@ void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d
       const int32_t id = obj_get(owner, key);
       if (id < 0) return;
       const JsonNode& value = g_ws.nodes[id];
-      if (allow_count && value.kind == JsonNode::NUM && value.int_val >= 0) {
+      if (allow_count && value.kind == JsonNode::NUM && value.exact_int && value.int_val >= 0) {
         if (member_count_hint >= 0 && member_count_hint != value.int_val) consistent = false;
         member_count_hint = value.int_val;
         return;
@@ -509,6 +558,8 @@ void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d
     choose_list("fields", members, true);
     choose_list("elements", members, true);
     choose_list("padding", padding, false);
+    choose_list("paddings", padding, false);
+    choose_list("paddingBytes", padding, false);
   }
   if (!consistent || !parse_members_array(members, d.members, d.member_count)) return;
   if (member_count_hint >= 0 && member_count_hint != static_cast<int64_t>(d.member_count)) {

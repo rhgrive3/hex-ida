@@ -299,6 +299,13 @@ test('JS keeps an opaque ARM64 direct branch visible and partial', async () => {
   }
 });
 
+test('translation unit ignores unresolved-branch marker spellings inside string and comment tokens', () => {
+  const signature = 'uint64_t literal_marker(void)';
+  const pseudocode = signature + ' { /* __hex_unresolved_external_branch(); */ return sizeof("__hex_unresolved_external_branch()"); }';
+  const unit = buildCTranslationUnit([{ name:'literal_marker', signature, pseudocode }]);
+  assert.equal(unit.functions[0].syntaxOnly, false);
+});
+
 test('JS does not print an exact outside target from truncated ARM64 B bytes', async () => {
   const { model, opts } = makeArm64Fixture([{ mn:'b', ops:'#0x2000' }], { baseAddr:0x1000n });
   model.instructions[0].rawBytes = Uint8Array.of(0x00, 0x04, 0x00);

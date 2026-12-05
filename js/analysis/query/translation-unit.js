@@ -1443,7 +1443,7 @@ function bodyEligibilityContext({ prototypes, globals, fallbackDeclarations, sel
 function faithfulBodyEligibility(fn, context) {
   const original = String(fn?.pseudocode ?? fn?.source ?? '');
   if (!original.trim()) return { eligible:false, reason:'body-empty' };
-  if (fn?.lossReasons?.includes('opaque-external-branch') || /\b__hex_unresolved_external_branch\s*\(/.test(original)) {
+  if (fn?.lossReasons?.includes('opaque-external-branch') || /\b__hex_unresolved_external_branch\s*\(/.test(declarationBearingText(original))) {
     return { eligible:false, reason:'opaque-external-branch' };
   }
   const signature = safeSignatureDeclaration(fn?.originalSignature ?? fn?.signature, context.synthesizedStructNames);

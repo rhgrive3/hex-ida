@@ -556,6 +556,11 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
     for (const aggregate of [
       { ...pairLayout(u64), fields:pairLayout(f64).members },
       { ...pairLayout(u64), layout:{ members:3 } },
+      { ...pairLayout(u64), layout:{ members:2.5 } },
+      { ...pairLayout(u64), layout:{ members:4294967298 } },
+      { ...pairLayout(u64), padding:[], paddings:[{ byteOffset:8, bytes:8 }] },
+      { ...pairLayout(u64), paddingBytes:[{ byteOffset:8, bytes:8 }] },
+      { ...pairLayout(u64), paddings:[{ byteOffset:8, bytes:8 }] },
     ]) {
       const vec = { id:'structured-aggregate-conflicting-aliases', operation:'classifyCallReturn',
         input:{ callPrototype:{ returnType:'struct Pair', returnBits:128, returnAggregate:aggregate } } };
