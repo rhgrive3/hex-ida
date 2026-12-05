@@ -736,7 +736,22 @@ struct LoweringCtx {
       if ((pa.kind == PTR_EXPR_ARRAY_INDEX || pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD) &&
           pa.base_val != kNoVal && pa.index_val != kNoVal) {
         CExpr* base_uptr = builder->make_cast(uptr_ty, build_val_expr(pa.base_val, depth + 1u), pc, blk);
-        CExpr* idx_e = builder->make_cast(uptr_ty, build_val_expr(pa.index_val, depth + 1u), pc, blk);
+        CExpr* idx_e = build_val_expr(pa.index_val, depth + 1u);
+        if (pa.index_signed != 0u) {
+          const uint8_t ibits =
+              (idx_e && idx_e->type.ptr_depth == 0u &&
+               (idx_e->type.kind == CTYPE_INT || idx_e->type.kind == CTYPE_UINT) &&
+               idx_e->type.width_bits > 0u && idx_e->type.width_bits < 64u)
+                  ? idx_e->type.width_bits
+                  : 32u;
+          if (!idx_e || idx_e->type.kind != CTYPE_INT || idx_e->type.width_bits != ibits) {
+            idx_e = builder->make_cast(CType::i(ibits), idx_e, pc, blk);
+          }
+          if (ibits < 64u) {
+            idx_e = builder->make_cast(CType::i(64u), idx_e, pc, blk);
+          }
+        }
+        idx_e = builder->make_cast(uptr_ty, idx_e, pc, blk);
         CExpr* off = idx_e;
         if (pa.scale > 1u) {
           off = builder->make_binary(

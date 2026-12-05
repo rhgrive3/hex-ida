@@ -2541,7 +2541,7 @@ void hex_arm64_emu_mark_inputs_v2(const HexArm64EmuStateV2* state, uint32_t reg_
   if (!state || stack_off > HEX_ARM64_EMU_STACK_SIZE ||
       stack_len > HEX_ARM64_EMU_STACK_SIZE - stack_off) return;
   EmuInitShadow* sh = find_shadow(state);
-  if (!sh) return;
+  if (!sh) sh = alloc_shadow(state);
   sh->gpr_init_mask |= reg_mask & 0x7fffffffu;
   for (uint32_t i = 0u; i < 31u; ++i)
     if (reg_mask & (1u << i)) sh->shadow_x[i] = state->x[i];

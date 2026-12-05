@@ -73,6 +73,8 @@ function createScratchAllocator(ex) {
   };
 }
 
+let lastLoadedWasmExports = null;
+
 function getWasmExports(opts, requiredFn, needScratch = true) {
   if (resolveEngineMode(opts) === 'js') {
     recordFallback('func_fingerprint:wasm_disabled');
@@ -80,6 +82,7 @@ function getWasmExports(opts, requiredFn, needScratch = true) {
   }
   if (opts?.wasmExports) {
     const ex = opts.wasmExports;
+    lastLoadedWasmExports = ex;
     if (typeof ex[requiredFn] !== 'function') {
       recordFallback('func_fingerprint:exports_missing');
       return null;
@@ -100,6 +103,7 @@ function getWasmExports(opts, requiredFn, needScratch = true) {
   }
   try {
     const ex = getHexEngineExports(opts);
+    if (ex) lastLoadedWasmExports = ex;
     if (!ex || typeof ex[requiredFn] !== 'function') {
       recordFallback('func_fingerprint:exports_missing');
       return null;
@@ -134,7 +138,7 @@ function fnv1aU16LE(f, useSplitMix = true) {
 }
 
 function shouldUseSplitMixSimhash(wasmExports, opts = {}) {
-  const ex = wasmExports || (opts?.engine === 'js' ? null : getHexEngineExports());
+  const ex = wasmExports || opts?.wasmExports || (resolveEngineMode(opts) === 'js' ? lastLoadedWasmExports : (lastLoadedWasmExports || getHexEngineExports()));
   if (!ex || typeof ex.hex_fingerprint_arm64_func !== 'function') return true;
   return typeof ex.hex_fingerprint_simhash_version === 'function'
     && (ex.hex_fingerprint_simhash_version() >>> 0) >= 2;

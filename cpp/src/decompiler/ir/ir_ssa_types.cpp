@@ -1194,8 +1194,9 @@ HexStatus propagate_ssa_types(
               }
               if (elem_ty.is_unknown() && ret_ty.bit_width > 0u) {
                 const uint32_t elem_bits = ret_ty.bit_width / meta->ret_value_count;
+                // 64-bit HFA/HVA without pointee_tid is ambiguous between double and 64-bit vector;
+                // leave it unknown rather than mis-typing an HVA vector return as scalar double.
                 if (elem_bits == 16u || elem_bits == 32u) elem_ty = IrType::float32(static_cast<uint16_t>(elem_bits));
-                else if (elem_bits == 64u) elem_ty = IrType::float64();
                 else if (elem_bits == 128u) elem_ty = IrType::vec(128u);
               }
             }

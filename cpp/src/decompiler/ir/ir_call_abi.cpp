@@ -26,13 +26,37 @@ bool str_contains_ci(const char* s, const char* needle) {
   return false;
 }
 
+bool is_ident_boundary(char c) {
+  return c == '\0' || c == ' ' || c == '\t' || c == '*' || c == '&';
+}
+
+const char* strip_cv_qualifiers(const char* name) {
+  while (name) {
+    while (*name == ' ' || *name == '\t') ++name;
+    static const char* const kQuals[] = {"const", "volatile", "restrict", "__restrict__", "__restrict"};
+    bool stripped = false;
+    for (uint32_t q = 0u; q < 5u; ++q) {
+      const char* kw = kQuals[q];
+      uint32_t len = 0u;
+      while (kw[len] != '\0') ++len;
+      if (str_starts_with_ci(name, kw) && is_ident_boundary(name[len])) {
+        name += len;
+        stripped = true;
+        break;
+      }
+    }
+    if (!stripped) break;
+  }
+  return name;
+}
+
 bool infer_signed_from_type_desc(const hex::abi::TypeDesc& td) {
   if (td.is_signed == hex::abi::TriBool::TRUE_VAL) return true;
   if (td.is_signed == hex::abi::TriBool::FALSE_VAL) return false;
-  const char* name = td.type_name;
+  const char* name = strip_cv_qualifiers(td.type_name);
   if (!name) return false;
-  while (*name == ' ' || *name == '\t') ++name;
-  if (str_starts_with_ci(name, "unsigned") || str_starts_with_ci(name, "uint") ||
+  if (str_contains_ci(name, "unsigned") ||
+      str_starts_with_ci(name, "uint") ||
       str_starts_with_ci(name, "uchar") || str_starts_with_ci(name, "ushort") ||
       str_starts_with_ci(name, "ulong") || str_starts_with_ci(name, "size_t") ||
       str_starts_with_ci(name, "bool") || str_starts_with_ci(name, "_bool") ||

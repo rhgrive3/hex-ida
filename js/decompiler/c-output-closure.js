@@ -1715,17 +1715,18 @@ export function localDeclarationTypeFor(name, result, prebuiltEvidence = null) {
   return 'uint64';
 }
 
-const POSIX_HEADER_MACROS = new Set([
-  'O_RDONLY', 'O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TRUNC', 'O_APPEND', 'O_NONBLOCK', 'O_CLOEXEC',
-  'PROT_NONE', 'PROT_READ', 'PROT_WRITE', 'PROT_EXEC', 'MAP_SHARED', 'MAP_PRIVATE', 'MAP_ANONYMOUS', 'MAP_ANON', 'MAP_FIXED', 'MAP_FAILED',
-  'SEEK_SET', 'SEEK_CUR', 'SEEK_END', 'STDIN_FILENO', 'STDOUT_FILENO', 'STDERR_FILENO', 'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGSEGV', 'SIGABRT',
-  'EACCES', 'EAGAIN', 'EBADF', 'EEXIST', 'EFAULT', 'EINTR', 'EINVAL', 'EIO', 'ENOENT', 'ENOMEM', 'EPERM', 'ERANGE',
+const POSIX_MACRO_HEADERS = new Map([
+  ...['O_RDONLY', 'O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TRUNC', 'O_APPEND', 'O_NONBLOCK', 'O_CLOEXEC'].map((m) => [m, '<fcntl.h>']),
+  ...['PROT_NONE', 'PROT_READ', 'PROT_WRITE', 'PROT_EXEC', 'MAP_SHARED', 'MAP_PRIVATE', 'MAP_ANONYMOUS', 'MAP_ANON', 'MAP_FIXED', 'MAP_FAILED'].map((m) => [m, '<sys/mman.h>']),
+  ...['SEEK_SET', 'SEEK_CUR', 'SEEK_END', 'STDIN_FILENO', 'STDOUT_FILENO', 'STDERR_FILENO'].map((m) => [m, '<unistd.h>']),
+  ...['SIGINT', 'SIGTERM', 'SIGKILL', 'SIGSEGV', 'SIGABRT'].map((m) => [m, '<signal.h>']),
+  ...['EACCES', 'EAGAIN', 'EBADF', 'EEXIST', 'EFAULT', 'EINTR', 'EINVAL', 'EIO', 'ENOENT', 'ENOMEM', 'EPERM', 'ERANGE'].map((m) => [m, '<errno.h>']),
 ]);
 
 function isDeclarableLocal(entry, declared, declaredMemberBases = null, existingTypes = null) {
   const name = entry?.name;
   if (!name || !entry.value || declared.has(name)) return false;
-  if (KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name) || POSIX_HEADER_MACROS.has(name) || (name === 'id' && existingTypes?.has('id')) || name === '__HEX_ANY_ARGS') return false;
+  if (KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name) || POSIX_MACRO_HEADERS.has(name) || (name === 'id' && existingTypes?.has('id')) || name === '__HEX_ANY_ARGS') return false;
   const handledAsMemberBase = declaredMemberBases ? declaredMemberBases.has(name) : entry.memberBase;
   if (entry.callTarget || handledAsMemberBase || entry.castType) return false;
   // External symbols and pseudo-intrinsics are never fabricated as function-local variables.
@@ -4991,7 +4992,11 @@ export function closeFunctionOutput(result, options = {}) {
   }
   const emittedChkProtos = new Set();
   for (const entry of [...uses.values()].sort((a, b) => compareAscii(a.name, b.name))) {
-    if (!entry?.callTarget) continue;
+    if (!entry?.callTarget) {
+      const macroHeader = entry?.value && !declared.has(entry.name) ? POSIX_MACRO_HEADERS.get(entry.name) : null;
+      if (macroHeader && !existingIncludes.has(macroHeader)) neededStdlibHeaders.add(macroHeader);
+      continue;
+    }
     if (declared.has(entry.name) || macroDefinedCalls.has(entry.name) || entry.name === sigFuncName) continue;
     const header = STANDARD_C_LIBRARY_HEADERS.get(entry.name) ?? STANDARD_POSIX_LIBRARY_HEADERS.get(entry.name);
     if (header && !existingIncludes.has(header)) neededStdlibHeaders.add(header);

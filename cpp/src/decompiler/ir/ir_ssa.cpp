@@ -1254,7 +1254,7 @@ HexStatus build_arm64_ssa(
       if ((bits == 32u || bits == 64u) && val < out->num_insts &&
           out->insts[val].op == OP_NEON_INTRINSIC &&
           out->insts[val].subop == IR_NEON_MOVI && out->insts[val].imm == 0ULL) {
-        IrInst zero = make_base_inst(OP_FP_MOV, bits, b, out->insts[val].pc);
+        IrInst zero = make_base_inst(OP_FP_MOV, bits, out->insts[val].block, out->insts[val].pc);
         zero.reg_class = REG_CLASS_VEC;
         zero.vec_subview = bits == 32u ? VEC_SUB_S : VEC_SUB_D;
         zero.subop = FP_MOV_IMM;
@@ -3052,7 +3052,7 @@ HexStatus build_arm64_ssa(
             continue;
           }
           if (value.reg_class != REG_CLASS_VEC ||
-              (value.op == OP_FP_MOV && value.subop == FP_MOV_IMM && value.vec_arrangement != ARR_NONE && value.vec_arrangement != ARR_1D) ||
+              (value.vec_arrangement != ARR_NONE && value.vec_arrangement != ARR_1D) ||
               (value.vec_subview != VEC_SUB_S && value.vec_subview != VEC_SUB_D) ||
               (value.width != 32u && value.width != 64u) ||
               (fp_width != 0u && fp_width != value.width)) {
