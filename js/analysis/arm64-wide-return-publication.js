@@ -3,9 +3,16 @@
 // about preservation of the upper bits. The native path owns its own proof.
 export function markUnprovenArm64WideReturn(result, prototype, architecture) {
   if (!result || !['arm64', 'arm64e', 'arm64_32'].includes(architecture)) return result;
-  const type = typeof prototype?.returnType === 'string'
-    ? prototype.returnType.trim().replace(/\s+/g, ' ').toLowerCase() : '';
-  if (!/^(?:(?:signed |unsigned )?__int128|(?:__)?u?int128_t|u?int128)$/.test(type)) return result;
+  // Strip only whole-token scalar qualifiers. Do not erase pointer, array,
+  // or function declarators, which do not return a pair of GP integers.
+  const tokens = typeof prototype?.returnType === 'string'
+    ? prototype.returnType.trim().toLowerCase().split(/\s+/)
+        .filter(token => !/^(?:const|volatile|restrict|__const|__const__|__volatile|__volatile__|__restrict|__restrict__|_atomic)$/.test(token))
+    : [];
+  const builtin = tokens.includes('__int128') && (tokens.length === 1 ||
+    (tokens.length === 2 && tokens.some(token => token === 'signed' || token === 'unsigned')));
+  const alias = tokens.length === 1 && /^(?:(?:__)?u?int128_t|u?int128)$/.test(tokens[0]);
+  if (!builtin && !alias) return result;
   const prior = result.completeness ?? result.status?.completeness;
   const unavailable = result.unsupported === true || result.truncated === true ||
     result.status?.completeness === 'unsupported' || result.status?.completeness === 'truncated';

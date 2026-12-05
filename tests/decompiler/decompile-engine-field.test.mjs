@@ -412,7 +412,8 @@ test('explicit ARM64 wide integer ABI keeps normal, legacy and canonical C diagn
   }
 
   const { model, opts } = makeArm64Fixture([{ mn:'mov', ops:'x0, #3', word:0xd2800060 }, ret]);
-  for (const returnType of ['uint64_t', 'unsigned __int128 *']) {
+  for (const returnType of ['uint64_t', 'unsigned __int128 *', 'const unsigned __int128 *',
+    '__int128 * const', 'const __uint128_t*']) {
     const dto = await publish(decompile(model, { ...opts, _engine:'js', functionPrototype:{ returnType } }));
     assert.equal(dto.status.completeness, 'complete', returnType);
   }
@@ -473,13 +474,17 @@ test('translation unit withholds the scalar JS body of an explicit ARM64 wide re
     return adapter.translationUnit(null, [baseAddr]);
   };
 
-  const wide = await run('unsigned __int128');
-  assert.equal(wide.status.completeness, 'partial');
-  assert.equal(wide.value.functions[0].syntaxOnly, true);
-  assert.ok(wide.value.unresolved.some((item) => item.reason === 'unmodeled-arm64-wide-integer-return'));
-  assert.match(wide.value.source, /__builtin_trap\(\)/);
-  assert.doesNotMatch(wide.value.source, /return 3;/);
-  assert.match(wide.value.functions[0].originalPseudocode, /return 3;/);
+  for (const returnType of ['unsigned __int128', 'const unsigned __int128',
+    '__int128 volatile unsigned', 'volatile signed __int128', 'const __uint128_t',
+    '__int128 const', '__const__ unsigned __int128']) {
+    const wide = await run(returnType);
+    assert.equal(wide.status.completeness, 'partial', returnType);
+    assert.equal(wide.value.functions[0].syntaxOnly, true, returnType);
+    assert.ok(wide.value.unresolved.some((item) => item.reason === 'unmodeled-arm64-wide-integer-return'), returnType);
+    assert.match(wide.value.source, /__builtin_trap\(\)/);
+    assert.doesNotMatch(wide.value.source, /return 3;/);
+    assert.match(wide.value.functions[0].originalPseudocode, /return 3;/);
+  }
 
   const scalar = await run('uint64_t');
   assert.equal(scalar.status.completeness, 'complete');
