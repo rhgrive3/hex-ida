@@ -8,7 +8,6 @@
 // counter run checks that the retry loop really is atomic.
 //
 // Skipped (passes) when no host C compiler is available.
-#include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -132,8 +131,8 @@ bool write_file(const std::string& path, const std::string& body) {
   FILE* f = std::fopen(path.c_str(), "wb");
   if (!f) return false;
   const bool ok = std::fwrite(body.data(), 1, body.size(), f) == body.size();
-  std::fclose(f);
-  return ok;
+  const bool closed = std::fclose(f) == 0;
+  return ok && closed;
 }
 
 std::string decompile(const uint32_t* words, uint32_t count) {
@@ -146,7 +145,10 @@ std::string decompile(const uint32_t* words, uint32_t count) {
   in.base_addr = 0x1000u;
   IrV2Result out{};
   const HexStatus st = decompile_arm64_ir_v2(a, b, in, &out);
-  assert(st == HEX_OK && out.failed_stage == IRV2_OK);
+  if (st != HEX_OK || out.failed_stage != IRV2_OK || !out.text || !out.text_len) {
+    std::fprintf(stderr, "FAIL decompile: status=%d stage=%d\n", static_cast<int>(st), static_cast<int>(out.failed_stage));
+    std::exit(EXIT_FAILURE);
+  }
   std::string t(out.text, out.text_len);
   const std::string from = "sub_1000", to = "dec_fn";
   for (size_t p = t.find(from); p != std::string::npos; p = t.find(from, p + to.size())) t.replace(p, from.size(), to);
@@ -172,7 +174,10 @@ int main() {
   }
   char tmpl[] = "/tmp/hex-llsc-exec-XXXXXX";
   const char* dir = mkdtemp(tmpl);
-  assert(dir != nullptr);
+  if (!dir) {
+    std::perror("mkdtemp");
+    return 1;
+  }
   const std::string d = dir;
   int failures = 0;
 
@@ -180,7 +185,11 @@ int main() {
     const std::string text = decompile(c.words, c.count);
     const std::string src = d + "/" + c.name + ".c";
     const std::string exe = d + "/" + c.name + ".exe";
-    assert(write_file(src, harness(c, text)));
+    if (!write_file(src, harness(c, text))) {
+      std::fprintf(stderr, "FAIL %s: cannot write %s\n", c.name, src.c_str());
+      ++failures;
+      continue;
+    }
     const std::string build = std::string(cc) + " -std=gnu11 -O1 -w -o " + exe + " " + src + " 2>" + d + "/cc.log";
     if (std::system(build.c_str()) != 0) {
       std::printf("FAIL %s: emitted C does not compile (see %s)\n%s\n", c.name, src.c_str(), text.c_str());
@@ -209,7 +218,10 @@ int main() {
          "  if (counter != 800000u) { printf(\"counter %u\\n\", counter); return 1; }\n"
          "  puts(\"OK\");\n  return 0;\n}\n";
     const std::string src = d + "/threads.c", exe = d + "/threads.exe";
-    assert(write_file(src, s));
+    if (!write_file(src, s)) {
+      std::fprintf(stderr, "FAIL threads: cannot write %s\n", src.c_str());
+      return 1;
+    }
     const std::string build = std::string(cc) + " -std=gnu11 -O1 -w -pthread -o " + exe + " " + src + " 2>" + d + "/cc.log";
     if (std::system(build.c_str()) != 0 || std::system((exe + " >" + d + "/run.log").c_str()) != 0) {
       std::printf("FAIL threads: lost updates or does not compile (see %s)\n", src.c_str());
