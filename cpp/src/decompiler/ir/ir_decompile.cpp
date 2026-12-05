@@ -466,6 +466,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_in.block_count = fn.num_blocks;
   backend_in.entry_block = 0u;
   backend_in.block_addrs = fn.blk_addr;
+  backend_in.code_begin = fn.base_addr;
+  const uint64_t code_bytes = static_cast<uint64_t>(fn.word_count) * 4ULL;
+  backend_in.code_end = fn.base_addr <= UINT64_MAX - code_bytes ? fn.base_addr + code_bytes : 0ULL;
   backend_in.user_ctx = in.user_ctx;
   backend_in.til_syms = effective_til;
   backend_in.types = &types;

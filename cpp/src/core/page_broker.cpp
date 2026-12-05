@@ -427,7 +427,7 @@ void PageBroker::release_profile_regions() {
       if (sp + pc == next_page_) {
         next_page_ = sp;
       } else {
-        (void)push_free_lease_range(sp, pc);
+        if (!push_free_lease_range(sp, pc)) continue;  // retain ownership if the free table is full
       }
       regions_[i].active = 0u;
       regions_[i].start_page = 0u;

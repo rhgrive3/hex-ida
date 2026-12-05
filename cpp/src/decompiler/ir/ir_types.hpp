@@ -103,14 +103,14 @@ struct IrCallSiteMeta {
   uint32_t callee_name_len;  // 0 => compute NUL-terminated length
   uint32_t arg_count;        // 0 => fallback to ABI-classified GP regs (unless has_abi_args != 0)
   uint32_t arg_ssa_ids[HEX_TIL1_MAX_ARITY];
-  uint8_t has_abi_args;      // 1 => arg_count/arg_ssa_ids/arg_piece_ssa_ids came from ABI classifier
-  uint8_t has_abi_ret;       // 1 => ret_kind/ret_value_count/ret_value_ids/sret_value_id are populated
-  uint8_t ret_kind;          // IrCallRetKind
-  uint8_t ret_value_count;   // <= kIrCallMaxPieces
-  uint8_t arg_piece_counts[HEX_TIL1_MAX_ARITY];
-  uint32_t ret_value_ids[kIrCallMaxPieces];
-  uint32_t sret_value_id;
-  uint32_t arg_piece_ssa_ids[HEX_TIL1_MAX_ARITY][kIrCallMaxPieces];
+  uint8_t has_abi_args = 0u;      // 1 => arg_count/arg_ssa_ids/arg_piece_ssa_ids came from ABI classifier
+  uint8_t has_abi_ret = 0u;       // 1 => ret_kind/ret_value_count/ret_value_ids/sret_value_id are populated
+  uint8_t ret_kind = 0u;          // IrCallRetKind
+  uint8_t ret_value_count = 0u;   // <= kIrCallMaxPieces
+  uint8_t arg_piece_counts[HEX_TIL1_MAX_ARITY]{};
+  uint32_t ret_value_ids[kIrCallMaxPieces]{};
+  uint32_t sret_value_id = kNoVal;
+  uint32_t arg_piece_ssa_ids[HEX_TIL1_MAX_ARITY][kIrCallMaxPieces]{};
 };
 
 // Optional solver configuration and external metadata bindings.

@@ -4,6 +4,7 @@
 // hex-native-timeout-ms: 180000
 
 #include <cassert>
+#include <chrono>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +17,8 @@
 #include <vector>
 
 #include <signal.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -257,23 +260,43 @@ static Verdict run_exec_argv(const char* file, char* const argv[], std::string* 
   close(pipefd[1]);
   std::string out;
   char buf[1024];
-  for (;;) {
-    ssize_t n = read(pipefd[0], buf, sizeof(buf));
-    if (n > 0) out.append(buf, static_cast<size_t>(n));
-    else break;
+  int status = 0;
+  bool exited = false, eof = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  auto terminate = [&](Verdict v) {
+    if (!exited) {
+      kill(pid, SIGKILL);
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+    close(pipefd[0]);
+    return v;
+  };
+  if (fcntl(pipefd[0], F_SETFL, O_NONBLOCK) < 0) return terminate(Verdict::CRASH);
+  while (!exited || !eof) {
+    if (std::chrono::steady_clock::now() >= deadline) return terminate(Verdict::TIMEOUT);
+    if (!eof) {
+      const ssize_t n = read(pipefd[0], buf, sizeof(buf));
+      if (n > 0) {
+        out.append(buf, static_cast<size_t>(n));
+        if (out.size() > 1024u * 1024u) return terminate(Verdict::CRASH);
+      } else if (n == 0) {
+        eof = true;
+      } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        return terminate(Verdict::CRASH);
+      }
+    }
+    if (!exited) {
+      const pid_t w = waitpid(pid, &status, WNOHANG);
+      if (w == pid) exited = true;
+      else if (w < 0 && errno != EINTR) return terminate(Verdict::CRASH);
+    }
+    if (!exited || !eof) {
+      pollfd pfd{pipefd[0], POLLIN, 0};
+      if (eof) (void)poll(nullptr, 0, 10);
+      else (void)poll(&pfd, 1, 10);
+    }
   }
   close(pipefd[0]);
-  int status = 0;
-  int waited = 0;
-  while (waitpid(pid, &status, WNOHANG) == 0) {
-    if (waited >= 200) {  // 2s timeout
-      kill(pid, SIGKILL);
-      waitpid(pid, &status, 0);
-      return Verdict::TIMEOUT;
-    }
-    usleep(10000);
-    waited++;
-  }
   if (stdout_out) *stdout_out = out;
   if (WIFSIGNALED(status)) {
     if (sig_num) *sig_num = WTERMSIG(status);
@@ -581,12 +604,29 @@ static std::vector<Arm64DiffCase> build_cases() {
     2, {ArgKind::U32, ArgKind::F64}, RetKind::U32, false,
     {{10, f64_bits(5.0)}, {static_cast<uint32_t>(-4), f64_bits(10.0)}, {0x100000000ULL, f64_bits(3.5)}}});
 
-  // 20. LSE atomic ldaddal (currently may_be_unsupported until Agent 4's fix lands)
+  // 20. LSE atomic ldaddal must execute after the LSE lowering repair.
   cs.push_back({"atomic_ldaddal", "atomic",
     {0xB8E10000u, 0xD65F03C0u},  // ldaddal w1, w0, [x0]; ret
-    2, {ArgKind::PTR_MEM, ArgKind::U32}, RetKind::U32, true,
+    2, {ArgKind::PTR_MEM, ArgKind::U32}, RetKind::U32, false,
     {{{0, 7}, 0x0102032Au}, {{0, 10}, 0x112233FCu}}});
 
+  // #9995: W operations followed by X-width reads, and packed conditional flags.
+  cs.push_back({"w_wrap_then_x", "arith32",
+    {0x0b010429u, 0x8b090000u, 0xd65f03c0u},
+    2, {ArgKind::U64, ArgKind::U64}, RetKind::U64, false,
+    {{7, 0x7fffffffULL}, {1, 0xffffffffULL}, {5, 0x100000001ULL}}});
+  cs.push_back({"ccmp_cset", "cond",
+    {0x7100001fu, 0x7a470824u, 0x1a9f17e0u, 0xd65f03c0u},
+    2, {ArgKind::U32, ArgKind::U32}, RetKind::U32, false,
+    {{0, 7}, {0, 8}, {1, 8}, {1, 7}}});
+  cs.push_back({"udiv64_edge", "arith",
+    {0x9ac10800u, 0xd65f03c0u},
+    2, {ArgKind::U64, ArgKind::U64}, RetKind::U64, false,
+    {{5, 0}, {~0ULL, 3}, {1, 1}}});
+  cs.push_back({"sdiv64_edge", "arith",
+    {0x9ac10c00u, 0xd65f03c0u},
+    2, {ArgKind::U64, ArgKind::U64}, RetKind::U64, false,
+    {{0x8000000000000000ULL, ~0ULL}, {5, 0}, {~0ULL, 3}}});
   return cs;
 }
 
@@ -594,21 +634,30 @@ static std::vector<Arm64DiffCase> build_cases() {
 
 int main() {
   namespace fs = std::filesystem;
-  fs::path tmp_base = fs::temp_directory_path();
-  {
-    const fs::path probe = tmp_base / (".hex_exec_probe_" + std::to_string(getpid()));
-    {
-      std::ofstream ofs(probe);
-      ofs << "#!/bin/sh\nexit 0\n";
+  auto private_dir = [](const fs::path& base) -> fs::path {
+    std::string pattern = (base / ".hex_arm64_diff_XXXXXX").string();
+    char* p = mkdtemp(pattern.data());
+    return p ? fs::path(p) : fs::path{};
+  };
+  fs::path tmp_dir = private_dir(fs::temp_directory_path());
+  auto executable = [](const fs::path& dir) {
+    if (dir.empty()) return false;
+    const fs::path probe = dir / "probe";
+    std::ofstream ofs(probe);
+    ofs << "#!/bin/sh\nexit 0\n";
+    ofs.close();
+    if (!ofs || chmod(probe.c_str(), 0700) != 0) return false;
+    return run_exec_binary(probe.string(), nullptr, nullptr, nullptr) == Verdict::PASS;
+  };
+  if (!executable(tmp_dir)) {
+    if (!tmp_dir.empty()) fs::remove_all(tmp_dir);
+    tmp_dir = private_dir(fs::current_path());
+    if (!executable(tmp_dir)) {
+      if (!tmp_dir.empty()) fs::remove_all(tmp_dir);
+      std::fprintf(stderr, "cannot create executable private workspace\n");
+      return 1;
     }
-    chmod(probe.c_str(), 0700);
-    int rc = std::system((probe.string() + " >/dev/null 2>&1").c_str());
-    std::error_code ec;
-    fs::remove(probe, ec);
-    if (rc != 0) tmp_base = fs::current_path();
   }
-  const fs::path tmp_dir = tmp_base / (".hex_arm64_diff_" + std::to_string(getpid()));
-  fs::create_directories(tmp_dir);
 
   const char* cc = std::getenv("CC");
   if (!cc || !*cc) cc = "clang";

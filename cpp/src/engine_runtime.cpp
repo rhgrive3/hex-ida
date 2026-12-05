@@ -172,7 +172,7 @@ bool ensure_dynamic_decomp_leases(uint32_t word_count) {
   const uint32_t cur_mem_pages = static_cast<uint32_t>(__builtin_wasm_memory_size(0));
   const uint32_t ext_end = query_external_reserved_end_page();
   if (cur_mem_pages > decomp_broker().committed_pages() ||
-      ext_end > decomp_broker().base_page()) {
+      ext_end > decomp_broker().committed_pages()) {
     const uint32_t next_start = (ext_end > cur_mem_pages) ? ext_end : cur_mem_pages;
     if (decomp_broker().init_wasm_at(
             next_start, HEX_PROFILE_MOBILE, hex::core::kDefaultMobileSoftLimitBytes) != HEX_OK) {
@@ -253,12 +253,9 @@ hex::Arena* select_decomp_scratch_arena(uint32_t word_count,
   if (g_external_arenas_bound) {
     return &g_scratch_arena;
   }
-  const bool lease_ok = ensure_dynamic_decomp_leases(word_count);
+  // select_decomp_emit_arena already prepared both leases. A second upgrade
+  // here could invalidate its bound output arena when the scratch lease was capped.
   const uint32_t desired = desired_decomp_scratch_bytes(word_count);
-  if (!lease_ok && desired > g_scratch_arena.capacity()) {
-    if (out_oom) *out_oom = true;
-    return nullptr;
-  }
   if (desired <= g_scratch_arena.capacity() || !g_dynamic_scratch_lease.is_valid()) {
     return &g_scratch_arena;
   }

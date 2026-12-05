@@ -1707,6 +1707,22 @@
       "path": "tests/wave4-decompile-cleanview-pretty.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "cpp/tests/test_arm64_llsc_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_llsc_exec_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
     }
   ]
 }

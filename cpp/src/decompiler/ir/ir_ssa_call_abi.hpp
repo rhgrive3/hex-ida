@@ -11,7 +11,7 @@
 //   * No prototype -> has_proto = false, partial = true, arg_count = 0, ret_value_count = 0.
 //   * Register argument -> the SSA value live in that register immediately before the
 //     call (SsaFunction::call_snaps). Missing snapshot -> kNoVal + partial.
-//   * Stack argument -> kNoVal + partial (stack slots are not resolved here).
+//   * Stack argument -> exact-width reaching stack store, or kNoVal + partial if not proven.
 //   * Return piece in x0 -> the OP_CALL / OP_ICALL value itself. Other return registers
 //     -> find_call_defined_value(): x0 = the call itself, other pieces = W1 OP_CALL_CLOBBER values.
 

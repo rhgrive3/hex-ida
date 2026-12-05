@@ -428,6 +428,13 @@ static void test_e3_explicit_ops_zero_unhandled() {
     insts[3].src1 = 1;
     insts[3].src2 = 2;
     insts[3].imm = 4;
+    if (op == OP_NEON_INTRINSIC) {
+      insts[0].reg_class = insts[1].reg_class = insts[3].reg_class = REG_CLASS_VEC;
+      insts[0].width = insts[1].width = insts[3].width = 128u;
+      insts[3].vec_arrangement = ARR_4S;
+      insts[3].subop = IR_NEON_ADD;
+      insts[3].src2 = kNoVal;
+    }
 
     BlockTerm terms[1]{};
     terms[0] = {TERM_RET, 64, 0, 0, 3, -1, -1, 0x5010};
@@ -446,6 +453,9 @@ static void test_e3_explicit_ops_zero_unhandled() {
     if (op == OP_PAC_INTRINSIC) {
       assert(res.unhandled_op_count == 1u);
       assert(contains(res.printed, "__hex_pac_op"));
+      assert(!validate_ir_v2_c_output(res).ok);
+    } else if (op == OP_NEON_INTRINSIC) {
+      assert(res.unhandled_op_count != 0u);
       assert(!validate_ir_v2_c_output(res).ok);
     } else {
       assert(res.unhandled_op_count == 0u);

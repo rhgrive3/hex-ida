@@ -134,7 +134,7 @@ struct FrameState {
   int64_t fp_delta;
 
   bool operator==(const FrameState& o) const {
-    return sp_delta == o.sp_delta && fp_valid == o.fp_valid && fp_delta == o.fp_delta;
+    return sp_delta == o.sp_delta && fp_valid == o.fp_valid && (!fp_valid || fp_delta == o.fp_delta);
   }
   bool operator!=(const FrameState& o) const { return !(*this == o); }
 };
@@ -591,6 +591,14 @@ bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
   const FrameStepKind fstep = step_frame_state(d, b.frame);
   if (fstep == FRAME_BAIL) return false;
   if (fstep == FRAME_OK) {
+    if (d.kind == HEX_X86_KIND_PUSH && d.opcode == 0x55u && d.rm == 5u) {
+      // The implicit push store overwrites bytes at the new RSP.
+      const int64_t start = b.frame.sp_delta;
+      for (uint32_t i = 0u; i < b.num_slots; ++i) {
+        if (b.slot_width[i] != 0u && b.slot_keys[i] < start + 8 &&
+            b.slot_keys[i] + b.slot_width[i] / 8u > start) return false;
+      }
+    }
     if (d.kind == HEX_X86_KIND_ALU) b.has_cmp = false;
     return true;
   }

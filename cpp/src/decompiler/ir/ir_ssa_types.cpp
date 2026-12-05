@@ -157,6 +157,30 @@ struct SsaSolverCtx {
     return true;
   }
 
+  bool value_read_wider(uint32_t v, uint32_t bits) const {
+    if (!valid_val(v)) return false;
+    if (fn->terms) for (uint32_t b = 0; b < fn->num_blocks; ++b)
+      if (fn->terms[b].val == v && (fn->terms[b].op != TERM_RET || fn->has_ret_val)) return true;
+    for (uint32_t i = use_off[v]; i < use_off[v + 1u]; ++i) {
+      const IrInst& u = fn->insts[use_ids[i]];
+      switch (u.op) {
+        case OP_ZEXT: case OP_SEXT:
+          if (u.imm > bits) return true;
+          break;
+        case OP_PHI: case OP_CALL: case OP_ICALL: case OP_TAILCALL:
+          return true;
+        case OP_LOAD: case OP_MEM_LOAD: case OP_MEM_STORE:
+        case OP_ATOMIC_LOAD: case OP_ATOMIC_STORE: case OP_ATOMIC_RMW: case OP_ATOMIC_CAS:
+          if (u.src0 == v || (u.mem_bytes ? u.mem_bytes * 8u : u.width) > bits) return true;
+          break;
+        default:
+          if (u.width > bits) return true;
+          break;
+      }
+    }
+    return false;
+  }
+
   inline bool is_const(uint32_t v) const {
     return valid_val(v) && is_const_val[v] != 0u;
   }
@@ -579,6 +603,16 @@ struct SsaSolverCtx {
         propagate_add_sub(iid, ins);
         break;
 
+      case OP_MULH: {
+        const IrType word = ins.subop == 2u ? IrType::int_n(64u) : IrType::uint_n(64u);
+        constrain(dst, IrType::uint_n(64u), TypeSource::INFERRED);
+        if (!is_const(a0)) constrain(a0, word, TypeSource::INFERRED);
+        if (!is_const(a1)) constrain(a1, word, TypeSource::INFERRED);
+        break;
+      }
+      case OP_FLAG_CCMP:
+        // Its operands and result are packed NZCV, not ordinary arithmetic data.
+        break;
       case OP_MUL:
       case OP_AND:
       case OP_OR:
@@ -629,7 +663,7 @@ struct SsaSolverCtx {
           constrain(dst, sgn ? IrType::int_n(ins.width) : IrType::uint_n(ins.width),
                     TypeSource::INFERRED);
         }
-        if (is_int_bits(ins.imm)) {
+        if (is_int_bits(ins.imm) && !value_read_wider(a0, ins.imm)) {
           const uint16_t sb = static_cast<uint16_t>(ins.imm);
           constrain(a0, sgn ? IrType::int_n(sb) : IrType::uint_n(sb), TypeSource::INFERRED);
         }
@@ -1016,6 +1050,13 @@ HexStatus propagate_ssa_types(
     if (ctx.valid_val(a0)) fnc(a0);
     if (ctx.valid_val(a1) && a1 != a0) fnc(a1);
     if (ctx.valid_val(a2) && a2 != a0 && a2 != a1) fnc(a2);
+    if (fn.call_args && ins.call_arg_off <= fn.num_call_args &&
+        ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+      for (uint32_t k = 0; k < ins.call_arg_cnt; ++k) {
+        const uint32_t v = fn.call_args[ins.call_arg_off + k];
+        if (ctx.valid_val(v) && v != a0 && v != a1 && v != a2) fnc(v);
+      }
+    }
   };
 
   for (uint32_t i = 0u; i < value_count; ++i) {

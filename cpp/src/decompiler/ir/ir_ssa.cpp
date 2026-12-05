@@ -664,6 +664,9 @@ HexStatus build_arm64_ssa(
       return HEX_ERR_UNSUPPORTED;
     }
     const DecInsn& d = out->dec[i];
+    // Decoder recognition is not semantic support. The opaque representation
+    // lacks lane inputs, multi-register results, writeback and store effects.
+    if (d.kind == DEC_NEON_OPAQUE) return HEX_ERR_UNSUPPORTED;
     if (d.kind == DEC_CLREX ||
         (d.kind == DEC_ATOMIC_LDXR && d.subop != ATOMIC_LDAR) ||
         (d.kind == DEC_ATOMIC_STXR && d.subop != ATOMIC_STLR)) {
@@ -1635,9 +1638,9 @@ HexStatus build_arm64_ssa(
                 const uint32_t vn = read_gp(b, d.rn, 64u, d.pc, false);
                 const uint32_t vm = read_gp(b, d.rm, 64u, d.pc, false);
                 if (vn == kNoVal || vm == kNoVal) return HEX_ERR_OOM;
-                IrInst ins = make_base_inst(OP_SYS_INTRINSIC, 64u, b, d.pc);
+                IrInst ins = make_base_inst(OP_MULH, 64u, b, d.pc);
                 ins.reg_class = REG_CLASS_GP;
-                ins.subop = (d.kind == DEC_SMULH) ? 10u : 11u;
+                ins.subop = (d.kind == DEC_SMULH) ? 2u : 1u;
                 ins.src0 = vn;
                 ins.src1 = vm;
                 ins.imm = (d.kind == DEC_SMULH) ? 1ULL : 0ULL;
@@ -1931,7 +1934,7 @@ HexStatus build_arm64_ssa(
               const uint32_t fl_cmp = emit_bin(b, is_ccmn ? OP_FLAG_ADD : OP_FLAG_SUB, d.width, lhs, rhs, d.pc);
               const uint32_t nzcv_c = make_const(b, 32u, static_cast<uint64_t>(d.aux & 15u), d.pc);
               if (fl_cmp == kNoVal || nzcv_c == kNoVal) return HEX_ERR_OOM;
-              IrInst sel = make_base_inst(OP_SELECT, 32u, b, d.pc);
+              IrInst sel = make_base_inst(OP_FLAG_CCMP, 32u, b, d.pc);
               sel.reg_class = REG_CLASS_FLAGS;
               sel.subop = d.subop;
               sel.src0 = fl_prev;
@@ -2630,7 +2633,7 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_SIMD_MOVI: {
-              if (d.imm_u == 0ULL) {
+              if (d.imm_u == 0ULL && d.width == 64u) {
                 const bool is_64 = (d.vec_arrangement == ARR_1D || d.vec_arrangement == ARR_2D);
                 const uint8_t fp_w = is_64 ? 64u : 32u;
                 IrInst ins = make_base_inst(OP_FP_MOV, fp_w, b, d.pc);
@@ -2655,46 +2658,8 @@ HexStatus build_arm64_ssa(
               break;
             }
 
-            case DEC_NEON_OPAQUE: {
-              const uint32_t w = static_cast<uint32_t>(d.imm_u);
-              const bool is_ldst = (w & 0xBE000000u) == 0x0C000000u;
-              const bool is_store = is_ldst && (((w >> 22u) & 1u) == 0u);
-              const bool is_gp_mov = (w & 0x9FE08400u) == 0x0E000400u &&
-                                     (((w >> 10u) & 0x1Fu) == 0x0Fu || ((w >> 10u) & 0x1Fu) == 0x0Bu);
-              IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
-              ins.imm = d.imm_u;
-              if (is_ldst) {
-                ins.mem_token = cur_val[kSlotMemToken];
-                ins.src0 = read_gp(b, d.rn, 64u, d.pc, d.rn == 31u);
-                if (ins.src0 == kNoVal) return HEX_ERR_OOM;
-                if (is_store) {
-                  ins.reg_class = REG_CLASS_MEM;
-                  ins.src1 = read_vec(d.rd);
-                } else {
-                  ins.reg_class = REG_CLASS_VEC;
-                }
-              } else if (is_gp_mov) {
-                ins.reg_class = REG_CLASS_GP;
-                ins.src0 = read_vec(d.rn);
-              } else {
-                ins.reg_class = REG_CLASS_VEC;
-                ins.src0 = read_vec(d.rn);
-                ins.src1 = read_vec(d.rm);
-              }
-              const uint32_t res = add_inst(*out, ins);
-              if (res == kNoVal) return HEX_ERR_OOM;
-              if (is_store) {
-                if (!set_slot(kSlotMemToken, res)) return HEX_ERR_OOM;
-              } else if (is_gp_mov) {
-                if (d.rd < kNumGpRegs) {
-                  if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
-                  if (d.rd == 0u) any_x0_written = true;
-                }
-              } else {
-                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
-              }
-              break;
-            }
+            case DEC_NEON_OPAQUE:
+              return HEX_ERR_UNSUPPORTED;
 
             case DEC_MRS: {
               IrInst ins = make_base_inst(OP_SYS_INTRINSIC, 64u, b, d.pc);
@@ -3591,12 +3556,14 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             }
           }
         } else if (fn.preserve_unprototyped_call_args && call_ins.call_arg_cnt == 0u) {
-          for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
-            if (is_written_unproto_arg(sn.gp[r], REG_CLASS_GP, r)) mark_live(sn.gp[r]);
-          }
-          for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
-            if (is_written_unproto_arg(sn.vec[v], REG_CLASS_VEC, v)) mark_live(sn.vec[v]);
-          }
+          uint32_t gp_count = 0u, fp_count = 0u;
+          for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r)
+            if (is_written_unproto_arg(sn.gp[r], REG_CLASS_GP, r)) gp_count = r + 1u;
+          for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v)
+            if (is_written_unproto_arg(sn.vec[v], REG_CLASS_VEC, v)) fp_count = v + 1u;
+          // Include unchanged forwarded values in the inferred prefix.
+          for (uint32_t r = 0u; r < gp_count; ++r) mark_live(sn.gp[r]);
+          for (uint32_t v = 0u; v < fp_count; ++v) mark_live(sn.vec[v]);
         }
       }
     }
@@ -3726,14 +3693,19 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       }
       uint32_t uargs[16];
       uint32_t ucnt = 0u;
-      for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
-        const uint32_t v = sn.gp[r];
-        if (is_written_live_arg(v, REG_CLASS_GP, r)) uargs[ucnt++] = v;
-      }
-      for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
-        const uint32_t id = sn.vec[v];
-        if (is_written_live_arg(id, REG_CLASS_VEC, v)) uargs[ucnt++] = id;
-      }
+      uint32_t gp_count = 0u, fp_count = 0u;
+      for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r)
+        if (is_written_live_arg(sn.gp[r], REG_CLASS_GP, r)) gp_count = r + 1u;
+      for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r)
+        if (is_written_live_arg(sn.vec[r], REG_CLASS_VEC, r)) fp_count = r + 1u;
+      // An inferred argument list is positional within each register bank.
+      // Missing or call-clobbered values must stay explicit unknowns.
+      auto append = [&](uint32_t id) {
+        uargs[ucnt++] = (id == kNoVal || id >= ni || fn.insts[id].dead ||
+                         fn.insts[id].op == OP_CALL_CLOBBER) ? kNoVal : id;
+      };
+      for (uint32_t r = 0u; r < gp_count; ++r) append(sn.gp[r]);
+      for (uint32_t r = 0u; r < fp_count; ++r) append(sn.vec[r]);
       if (ucnt > 0u) {
         const HexStatus st = set_ssa_call_args(arena, fn, sn.call_inst, uargs, ucnt);
         if (st != HEX_OK) return st;

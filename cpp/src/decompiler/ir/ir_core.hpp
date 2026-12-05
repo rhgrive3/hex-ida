@@ -273,6 +273,12 @@ enum IrOp : uint8_t {
 
   // Clear the local exclusive monitor (CLREX, imm = CRm hint).
   OP_EXCLUSIVE_CLEAR,
+
+  // Packed NZCV conditional compare: src0 = incoming flags, src1 = compare flags,
+  // src2 = 4-bit NZCV fallback, subop = condition.
+  OP_FLAG_CCMP,
+  // High half of 64x64 product: subop 1 unsigned, 2 signed.
+  OP_MULH,
 };
 
 // IrInst::subop for OP_CALL_CLOBBER.

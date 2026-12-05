@@ -4261,9 +4261,14 @@ export function closeFunctionOutput(result, options = {}) {
   const render = typeof safeOptions.render === 'function' ? safeOptions.render : renderedText;
   const lines = result.lines.filter((item, idx) => {
     if (item?.kind !== 'decl' || !/\bstack_chk_guard\b/.test(String(item.text ?? '')) || /^\s*extern\b/.test(String(item.text ?? ''))) return true;
-    const stripped = String(item.text).replace(/\bstack_chk_guard\b\s*,\s*|\s*,\s*\bstack_chk_guard\b/, '');
-    if (stripped !== item.text) { item.text = stripped; return true; }
-    return !/^\s*(?:uint32_t|uint64_t|uint32|uint64|int32_t|int64_t|uintptr_t)\s+stack_chk_guard\s*;\s*$/.test(String(item.text));
+    // Only remove an uninitialized, top-level scalar declarator.
+    // Commas in an initializer, call or array declarator are not separators.
+    const decl = String(item.text).match(/^(\s*(?:uint32_t|uint64_t|uint32|uint64|int32_t|int64_t|uintptr_t)\s+)([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*;\s*$/);
+    if (!decl) return true;
+    const names = decl[2].split(',').map((x) => x.trim()).filter((x) => x !== 'stack_chk_guard');
+    if (names.length === 0) return false;
+    if (names.length !== decl[2].split(',').length) item.text = decl[1] + names.join(', ') + ';';
+    return true;
   });
   const sigIndex = lines.findIndex((item) => item?.kind === 'sig');
   if (sigIndex < 0) return result;
@@ -5125,7 +5130,7 @@ export function closeFunctionOutput(result, options = {}) {
   if (uses.has('stack_chk_guard') || uses.has('__stack_chk_guard')) {
     const guardLines = [];
     if (!declared.has('__stack_chk_guard')) guardLines.push('static uint64 __hex_stack_chk_guard_backing = 0;', 'static uint64 __stack_chk_guard = (uintptr_t)&__hex_stack_chk_guard_backing;');
-    if (uses.has('stack_chk_guard') && !existingMacroNames.has('stack_chk_guard')) guardLines.push('#ifndef stack_chk_guard', '#define stack_chk_guard __stack_chk_guard', '#endif');
+    if (uses.has('stack_chk_guard') && !declared.has('stack_chk_guard') && !existingMacroNames.has('stack_chk_guard')) guardLines.push('#ifndef stack_chk_guard', '#define stack_chk_guard __stack_chk_guard', '#endif');
     for (const text of guardLines) glibcAliasPrelude.push({ kind: 'decl', indent: 0, text, row: null, addr: null, note: null, source: entrySource });
   }
   const postFixedPrelude = [...idTypedefPrelude, ...structPrelude, ...globalPrelude, ...prototypePrelude, ...atomicPrelude, ...bitfieldHelperPrelude, ...glibcAliasPrelude, ...intrinsicPrelude];

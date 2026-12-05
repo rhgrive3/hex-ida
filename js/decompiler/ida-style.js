@@ -3944,11 +3944,12 @@ function idaStyleCore(lines, options) {
   let wasmInputLines = lines;
   if (!hasAllmanStateMachine && rawLinesArr.some((l) => lineText(l).includes('__hex_stack_frame')) && rawLinesArr.some((l) => /\blocal_sp_[0-9A-Fa-f]+\b/.test(lineText(l)))) {
     const preObj = lines.some((x) => x !== null && typeof x === 'object');
-    const preRecs = lines.map((l) => recFromLine(l, preObj ? 4 : detectIndentUnit(lines)));
+    const preIndent = preObj ? 4 : detectIndentUnit(lines);
+    const preRecs = lines.map((l) => recFromLine(l, preIndent));
     const pSig = findSignature(preRecs);
-    let pOpen = pSig >= 0 ? pSig + 1 : -1;
+    let pOpen = pSig >= 0 ? (preRecs[pSig].code.trimEnd().endsWith('{') ? pSig : pSig + 1) : -1;
     while (pOpen >= 0 && pOpen < preRecs.length && preRecs[pOpen].blank) pOpen++;
-    const pClose = pOpen >= 0 && preRecs[pOpen]?.code === '{' ? preRecs.findLastIndex((r, i) => i > pOpen && !r.blank && r.code === '}' && r.indent === preRecs[pSig].indent) : -1;
+    const pClose = pOpen >= 0 && preRecs[pOpen]?.code.trimEnd().endsWith('{') ? preRecs.findLastIndex((r, i) => i > pOpen && !r.blank && r.code === '}' && r.indent === preRecs[pSig].indent) : -1;
     if (pClose >= 0) {
       const preBody = preRecs.slice(pOpen + 1, pClose);
       const demoted = demoteAliasedStackSlots(preBody, preRecs[pSig].indent + 1);
@@ -3990,7 +3991,8 @@ function idaStyleCore(lines, options) {
     }
     if (Array.isArray(outWasm) && options?.structure !== false && outWasm.some((l) => /^\s*do(?:\s*\{)?\s*$/.test(lineText(l)))) {
       const postObj = outWasm.some((x) => x !== null && typeof x === 'object');
-      const postRecs = outWasm.map((l) => recFromLine(l, postObj ? 4 : detectIndentUnit(outWasm)));
+      const postIndent = postObj ? 4 : detectIndentUnit(outWasm);
+      const postRecs = outWasm.map((l) => recFromLine(l, postIndent));
       const structuredPost = structureGuardedCountdownLoops(postRecs);
       if (structuredPost.length !== postRecs.length || structuredPost.some((r, idx) => r !== postRecs[idx])) outWasm = structuredPost.map((r) => recToLine(r, postObj));
     }

@@ -175,6 +175,18 @@ class CPrinter {
       if (opts_.emit_stdint_header) {
         emit_c("#include <stdint.h>\n");
       }
+      if (func.arm64_q_helpers) {
+        emit_c(
+            "#ifndef HEX_A64_Q_COPY\n"
+            "#define HEX_A64_Q_COPY\n"
+            "static inline unsigned __int128 __hex_a64_load_q(const void* p) {\n"
+            "    unsigned __int128 v; __builtin_memcpy(&v, p, 16); return v;\n"
+            "}\n"
+            "static inline void __hex_a64_store_q(void* p, unsigned __int128 v) {\n"
+            "    __builtin_memcpy(p, &v, 16);\n"
+            "}\n"
+            "#endif\n");
+      }
       if (func.arm64_fp_to_int_helper) {
         // Value semantics only: FPSR/FPCR exception side effects are not
         // represented by this C backend. Never execute an out-of-range cast.
@@ -390,13 +402,17 @@ class CPrinter {
       mant = bits & 0x000FFFFFFFFFFFFFULL;
     }
 
+    if (exp == static_cast<int32_t>(exp_mask) && mant != 0ULL) {
+      // A NaN keeps its exact bits (sign, quiet bit, payload): no header
+      // macro is needed and no payload is lost.
+      emit_c(is_f32 ? "((union { uint32_t u; float f; }){ .u = " : "((union { uint64_t u; double f; }){ .u = ");
+      emit_u64_hex(is_f32 ? (bits & 0xFFFFFFFFULL) : bits);
+      emit_c(is_f32 ? "u }).f" : "ULL }).f");
+      return;
+    }
     if (sign) emit_ch('-');
     if (exp == static_cast<int32_t>(exp_mask)) {
-      if (mant == 0ULL) {
-        emit_c("INFINITY");
-      } else {
-        emit_c("NAN");
-      }
+      emit_c(is_f32 ? "__builtin_inff()" : "__builtin_inf()");
       return;
     }
     if (exp == 0 && mant == 0ULL) {
@@ -405,7 +421,10 @@ class CPrinter {
     }
 
     const int32_t unbiased = exp - bias;
-    // Exact integer/simple binary fraction formatting for moderate exponents [-10, 40].
+    // Exact decimal for moderate exponents [-10, 40] when the binary fraction
+    // ends within 12 decimal digits (e.g. 0.5, 0.00390625). Every other value takes
+    // the lossless hex-float form below: a rounded decimal would change the
+    // constant (0.00390625 must not print as 0.003906).
     if (exp != 0 && unbiased >= -10 && unbiased <= 40) {
       const uint64_t sig = (1ULL << mant_bits) | mant;
       uint64_t int_part = 0ULL;
@@ -425,36 +444,41 @@ class CPrinter {
         frac_shift = mant_bits + static_cast<uint32_t>(-unbiased);
       }
 
-      emit_u64_dec(int_part);
-      emit_ch('.');
-      if (frac_bits == 0ULL) {
-        emit_ch('0');
-      } else {
-        // Emit up to 6 decimal fractional digits via pure integer multiplication.
-        char digs[8];
-        uint32_t len = 0u;
+      char digs[16];
+      uint32_t len = 0u;
+      bool exact = true;
+      if (frac_bits != 0ULL) {
         uint64_t rem = frac_bits;
-        // Normalize shift to <= 56 so rem * 10 never overflows uint64_t.
+        // rem * 10 must not overflow: drop only zero low bits, else give up.
+        while (frac_shift > 56u && (rem & 1ULL) == 0ULL) {
+          rem >>= 1u;
+          --frac_shift;
+        }
         if (frac_shift > 56u) {
-          rem >>= (frac_shift - 56u);
-          frac_shift = 56u;
+          exact = false;
+        } else {
+          const uint64_t denom = 1ULL << frac_shift;
+          for (uint32_t d = 0u; d < 12u && rem != 0ULL; ++d) {
+            rem *= 10ULL;
+            const uint64_t digit = rem / denom;
+            rem %= denom;
+            digs[len++] = static_cast<char>('0' + digit);
+          }
+          if (rem != 0ULL) exact = false;
         }
-        const uint64_t denom = 1ULL << frac_shift;
-        for (uint32_t d = 0u; d < 6u && rem != 0ULL; ++d) {
-          rem *= 10ULL;
-          const uint64_t digit = rem / denom;
-          rem %= denom;
-          digs[len++] = static_cast<char>('0' + digit);
-        }
+      }
+      if (exact) {
+        emit_u64_dec(int_part);
+        emit_ch('.');
         if (len == 0u) {
           emit_ch('0');
         } else {
           while (len > 1u && digs[len - 1u] == '0') --len;
           for (uint32_t i = 0u; i < len; ++i) emit_ch(digs[i]);
         }
+        if (is_f32) emit_ch('f');
+        return;
       }
-      if (is_f32) emit_ch('f');
-      return;
     }
 
     // Fallback: exact C99 hex-float literal 0x1.<hex>p<+/-exp> (lossless, zero libm).
