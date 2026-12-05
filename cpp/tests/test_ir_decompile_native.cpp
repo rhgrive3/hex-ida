@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 #include "abi/arm64_abi_classifier.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
@@ -701,7 +702,40 @@ static void test_recursive_call_uses_enclosing_arity() {
   CHECK(found == 1u);
 }
 
+static void test_outgoing_stack_at_equal_or_distinct_sp_join() {
+  const auto require = [](bool cond) {
+    if (!cond) { std::fputs("ARM64 outgoing-stack SP join regression\n", stderr); std::abort(); }
+  };
+  for (unsigned scenario = 0; scenario < 3; ++scenario) {
+    uint32_t words[] = {
+        0xa9bf7bfdu, 0x910003fdu, 0xd10083ffu, 0xf90007f3u, 0xb4000060u, 0x910083ffu,
+        0x14000003u, 0x910043ffu, 0x910043ffu, 0x94000037u, 0x910003bfu, 0xa8c17bfdu,
+        0xd65f03c0u,
+    };
+    if (scenario == 1u) words[8] = 0xd10043ffu; // The saved value can reach an outgoing slot.
+    if (scenario == 2u) words[4] = 0xd503201fu; // No branch: the original proven path.
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words; in.word_count = sizeof(words) / sizeof(words[0]); in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    // A matching SP does not supply a trusted prototype for the callee.
+    require((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    if (scenario == 1u) {
+      require(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE &&
+              res.validate.unknown_arg_count != 0u);
+    } else {
+      require(status == HEX_OK && res.validate.ok && res.validate.unknown_arg_count == 0u &&
+              res.guessed_call_count != 0u);
+    }
+  }
+}
+
 int main() {
+  test_outgoing_stack_at_equal_or_distinct_sp_join();
   test_recursive_call_uses_enclosing_arity();
   test_return_42();
   test_gpr2_return_pieces_use_one_proven_call();

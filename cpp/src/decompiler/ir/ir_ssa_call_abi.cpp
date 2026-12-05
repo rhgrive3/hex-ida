@@ -69,7 +69,50 @@ bool decompose_sp_base_offset(const SsaFunction& fn, uint32_t id, uint32_t* out_
   return false;
 }
 
-bool resolve_sp_relative_offset(const SsaFunction& fn, uint32_t addr_id, uint32_t snap_sp, int64_t* out_off) {
+// Only the outgoing-argument screen needs to compare an independently
+// computed SP at a join. Accept identical entry-relative locations on all
+// incoming edges; a disagreement or an incomplete proof stays unknown.
+bool decompose_equal_sp_phi(const SsaFunction& fn, uint32_t id,
+                            uint32_t* out_base, int64_t* out_off) {
+  constexpr uint32_t kMaxDepth = 8u;
+  constexpr uint32_t kMaxVisits = 64u;
+  uint32_t active[kMaxDepth];
+  uint32_t visits = 0u;
+  auto walk = [&](auto&& self, uint32_t value, uint32_t depth, uint32_t* base, int64_t* off) -> bool {
+    if (depth >= kMaxDepth || visits == kMaxVisits ||
+        value >= fn.num_insts) return false;
+    ++visits;
+    uint32_t root = kNoVal;
+    int64_t delta = 0;
+    // The optimizer can mark provenance referenced only by sn.sp dead.
+    // Its immutable definition is still needed for this analysis.
+    if (!decompose_sp_base_offset(fn, value, &root, &delta) ||
+        root >= fn.num_insts) return false;
+    const IrInst& v = fn.insts[root];
+    if (v.reg_class != REG_CLASS_SP || v.slot != kSlotSP || v.width != 64u) return false;
+    if (v.op == OP_PARAM) { *base = root; *off = delta; return true; }
+    if (v.op != OP_PHI || !fn.phi_args || !v.phi_cnt ||
+        v.phi_off > fn.num_phi_args || v.phi_cnt > fn.num_phi_args - v.phi_off) return false;
+    for (uint32_t k = 0u; k < depth; ++k) if (active[k] == root) return false;
+    active[depth] = root;
+    uint32_t merged_base = kNoVal;
+    int64_t merged_off = 0;
+    for (uint32_t k = 0u; k < v.phi_cnt; ++k) {
+      uint32_t arm_base = kNoVal;
+      int64_t arm_off = 0;
+      if (!self(self, fn.phi_args[v.phi_off + k].val, depth + 1u, &arm_base, &arm_off)) return false;
+      if (k == 0u) { merged_base = arm_base; merged_off = arm_off; }
+      else if (arm_base != merged_base || arm_off != merged_off) return false;
+    }
+    if (__builtin_add_overflow(merged_off, delta, off)) return false;
+    *base = merged_base;
+    return true;
+  };
+  return walk(walk, id, 0u, out_base, out_off);
+}
+
+bool resolve_sp_relative_offset(const SsaFunction& fn, uint32_t addr_id, uint32_t snap_sp,
+                                int64_t* out_off, bool prove_equal_snap_phi = false) {
   uint32_t addr_base = kNoVal;
   int64_t addr_off = 0;
   if (!decompose_sp_base_offset(fn, addr_id, &addr_base, &addr_off)) return false;
@@ -80,7 +123,9 @@ bool resolve_sp_relative_offset(const SsaFunction& fn, uint32_t addr_id, uint32_
   uint32_t sp_base = kNoVal;
   int64_t sp_off = 0;
   if (!decompose_sp_base_offset(fn, snap_sp, &sp_base, &sp_off)) return false;
-  if (addr_base != sp_base) return false;
+  if (addr_base != sp_base &&
+      (!prove_equal_snap_phi || !decompose_equal_sp_phi(fn, snap_sp, &sp_base, &sp_off) ||
+       addr_base != sp_base)) return false;
   if (__builtin_sub_overflow(addr_off, sp_off, out_off)) return false;
   return true;
 }
@@ -128,13 +173,13 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, const IrInst& call
     if (v.op == OP_PARAM && v.reg_class == REG_CLASS_MEM) continue;
     if (is_stack_store(fn, v) && (check_all_stores || stores_saved_value(fn, v))) {
       int64_t off = 0, end = 0;
-      if (!v.mem_bytes || !resolve_sp_relative_offset(fn, v.src0, snap->sp, &off) ||
+      if (!v.mem_bytes || !resolve_sp_relative_offset(fn, v.src0, snap->sp, &off, true) ||
           __builtin_add_overflow(off, static_cast<int64_t>(v.mem_bytes), &end)) return true;
       if (end > 0 && memory_store_may_reach(
               fn.insts, fn.num_insts, fn.phi_args, fn.num_phi_args, call.mem_token, id,
               off < 0 ? 0 : off, end,
               [&](uint32_t addr, int64_t* offset) {
-                return resolve_sp_relative_offset(fn, addr, snap->sp, offset);
+                return resolve_sp_relative_offset(fn, addr, snap->sp, offset, true);
               })) return true;
     }
     if (v.op == OP_PHI) {
