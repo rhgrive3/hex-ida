@@ -1614,6 +1614,40 @@ static void test_saved_value_reloaded_after_call_is_not_stack_arg() {
     build_unproto(b, prog, 8u, true);
     CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
+  // Counterexample: the caller rewrites the saved x20 slot after the call, so
+  // the later reload does not read memory as the call left it.
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(20u, 19u, 31u, -32),  // 0
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1
+        enc_add_x_sp(29u, 16u),             // 2
+        ldr_x20_x20,                        // 3
+        enc_bl(16),                         // 4
+        enc_str_x_sp(31u, 0u),              // 5 str xzr, [sp]
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 6
+        enc_ldp_x_post(20u, 19u, 31u, 32),  // 7
+        enc_ret(),                          // 8
+    };
+    Built b;
+    build_unproto(b, prog, 9u, true);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Counterexample: the saved x20 slot is reloaded into a different register.
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(20u, 19u, 31u, -32),  // 0
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1
+        enc_add_x_sp(29u, 16u),             // 2
+        ldr_x20_x20,                        // 3
+        enc_bl(16),                         // 4
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 5
+        enc_ldp_x_post(19u, 20u, 31u, 32),  // 6
+        enc_ret(),                          // 7
+    };
+    Built b;
+    build_unproto(b, prog, 8u, true);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
 }
 
 int main() {

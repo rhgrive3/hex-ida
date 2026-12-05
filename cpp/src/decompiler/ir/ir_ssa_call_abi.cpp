@@ -127,7 +127,8 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     // A machine reload proves the caller reads the slot after the call even
-    // when the loaded value is unused in IR (e.g. a restore into x20).
+    // when the loaded value is unused in IR (e.g. a restore into x20). Only
+    // the saved-value proof uses dead reloads, with a stricter path check.
     if (ins.dead && ins.op != OP_MEM_LOAD) continue;
     if (fn.cfg.reachable_mask && ins.block < fn.num_blocks && !fn.cfg.reachable_mask[ins.block]) {
       continue;
@@ -154,7 +155,8 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     // A machine reload proves the caller reads the slot after the call even
-    // when the loaded value is unused in IR (e.g. a restore into x20).
+    // when the loaded value is unused in IR (e.g. a restore into x20). Only
+    // the saved-value proof uses dead reloads, with a stricter path check.
     if (ins.dead && ins.op != OP_MEM_LOAD) continue;
     if (fn.cfg.reachable_mask && ins.block < fn.num_blocks && !fn.cfg.reachable_mask[ins.block]) {
       continue;
@@ -285,6 +287,61 @@ uint32_t sp_load_dest_slot(const SsaFunction& fn, const SpLoadEntry& rd) {
   return ((d.flags & DEC_FLAG_FP_SIMD) != 0u) ? reg_slot_vec(reg) : reg_slot_gp(reg);
 }
 
+// Existential clean-path proof for a reload that is dead in IR: some
+// memory-SSA path from the reload's token reaches the call without a store
+// that covers the range. Unlike memory_store_may_reach_fast, dead writers
+// (e.g. stores removed because only this dead reload read them) block the
+// path instead of being assumed to reach, so a removed write cannot fake the
+// proof. Dead memory PHIs and COPYs write nothing and are traversed.
+template <typename ResolveOffset>
+bool dead_reload_reads_call_memory(const SsaFunction& fn, uint32_t token, uint32_t call_id,
+                                   int64_t lo, int64_t hi, ResolveOffset&& resolve_offset,
+                                   MemSsaScratch& ms) {
+  const uint32_t ni = fn.num_insts;
+  if (token >= ni || call_id >= ni) return false;
+  if (!ms.stamp || !ms.worklist || ms.cap < ni) return false;
+  const uint32_t st = ms.next_stamp();
+  uint32_t np = 0u;
+  ms.stamp[token] = st;
+  ms.worklist[np++] = token;
+  auto push = [&](uint32_t next) {
+    if (next < ni && ms.stamp[next] != st) {
+      ms.stamp[next] = st;
+      ms.worklist[np++] = next;
+    }
+  };
+  while (np != 0u) {
+    const uint32_t id = ms.worklist[--np];
+    if (id == call_id) return true;
+    const IrInst& ins = fn.insts[id];
+    // A dead PHI or COPY only merges or forwards tokens and writes nothing;
+    // any other dead node may be a removed write and ends the path.
+    if (ins.dead && ins.op != OP_PHI && ins.op != OP_COPY) continue;
+    if (ins.op == OP_COPY) {
+      push(ins.src0);
+    } else if (ins.op == OP_PHI) {
+      if (!fn.phi_args || ins.phi_cnt == 0u || ins.phi_off > fn.num_phi_args ||
+          ins.phi_cnt > fn.num_phi_args - ins.phi_off) {
+        continue;
+      }
+      for (uint32_t k = 0u; k < ins.phi_cnt; ++k) push(fn.phi_args[ins.phi_off + k].val);
+    } else {
+      // Same traversal as memory_store_may_reach_fast: only a resolved store
+      // that covers the range ends the path.
+      if (ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
+        int64_t start = 0LL, end = 0LL;
+        if (resolve_offset(ins.src0, &start) && start <= lo &&
+            !__builtin_add_overflow(start, static_cast<int64_t>(ins.mem_bytes), &end) &&
+            end >= hi) {
+          continue;
+        }
+      }
+      push(ins.mem_token);
+    }
+  }
+  return false;
+}
+
 // Inspect the actual incoming memory SSA graph, not instruction order.
 // Missing snapshots or malformed tokens cannot prove that a potentially
 // observable stack argument is absent.
@@ -371,6 +428,12 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                   const int64_t ov_hi = (rd.hi < entry_hi) ? rd.hi : entry_hi;
                   const IrInst& r_ins = fn.insts[rd.inst_id];
                   if (r_ins.mem_token >= ni) continue;
+                  if (r_ins.dead &&
+                      (!saved_value ||
+                       !dead_reload_reads_call_memory(fn, r_ins.mem_token, call_inst_id, ov_lo,
+                                                      ov_hi, entry_sp_lambda, scratch.ms_kill))) {
+                    continue;
+                  }
                   if (memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
                                                   call.mem_token, id, ov_lo, ov_hi,
                                                   entry_sp_lambda, scratch.ms_kill) &&
