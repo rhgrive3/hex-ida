@@ -37,6 +37,7 @@ import {
 import { crc16Ccitt } from './hex-sig-extractor.js';
 import { HSIG1_MAX_SLOT4_BYTES, decodeHsig1Pack } from './hex-sig-pack.js';
 import { gunzipWithLimit, computeSha256Hex } from './hexsig-hub-loader.js';
+import { recordFallback } from '../../core/wasm-telemetry.js';
 
 const HEX_SIG_CAND_MATCH_FULL = 1;
 const HEX_SIG_CAND_MATCH_PROLOGUE = 2;
@@ -135,7 +136,7 @@ async function getNodeFs() {
       cachedNodeFs = builtin;
       return cachedNodeFs;
     }
-  } catch { /* fallback below */ }
+  } catch { recordFallback('hexsig-wasm-runner:catch_L138'); /* fallback below */ }
   try {
     // Avoid static literal 'node:fs' so esbuild browser bundling does not fail.
     const modName = ['node', 'fs'].join(':');
@@ -171,7 +172,7 @@ async function fetchBytesBrowser(url, fetchImpl, maxBytes = MAX_STRUCT_DB_RAW_BY
   const fn = fetchImpl || globalThis.fetch;
   if (typeof fn !== 'function') return null;
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { /* ignore */ } }, FETCH_TIMEOUT_MS) : null;
+  const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch { recordFallback('hexsig-wasm-runner:catch_L174'); /* ignore */ } }, FETCH_TIMEOUT_MS) : null;
   try {
     const res = ctrl ? await fn(url, { signal: ctrl.signal }) : await fn(url);
     if (!res || !res.ok) return null;
@@ -190,7 +191,7 @@ async function fetchBytesBrowser(url, fetchImpl, maxBytes = MAX_STRUCT_DB_RAW_BY
         if (!(value instanceof Uint8Array)) continue;
         total += value.byteLength;
         if (total > maxBytes) {
-          try { await reader.cancel(); } catch { /* ignore */ }
+          try { await reader.cancel(); } catch { recordFallback('hexsig-wasm-runner:catch_L193'); /* ignore */ }
           return null;
         }
         chunks.push(value);
@@ -303,7 +304,7 @@ export async function loadLocalArm64Packs(opts = {}) {
           decoded,
         });
         for (const e of decoded.entries) entries.push(e);
-      } catch {
+      } catch { recordFallback('hexsig-wasm-runner:catch_L306');
         /* fail-closed per pack */
       }
     }
@@ -352,7 +353,7 @@ export async function loadGlibcStructDb(opts = {}) {
             expectedRawSha = manifest.structDb.rawSha256.toLowerCase();
           }
         }
-      } catch { /* ignore */ }
+      } catch { recordFallback('hexsig-wasm-runner:catch_L355'); /* ignore */ }
     }
     if (!isSafeFilename(structFile, SAFE_STRUCT_FILE_RE)) return null;
 
@@ -417,7 +418,7 @@ async function readBoundedBytes(backend, va, len) {
     if (r?.found && r.bytes instanceof Uint8Array && r.bytes.length > 0) {
       return r.bytes;
     }
-  } catch { /* ignore */ }
+  } catch { recordFallback('hexsig-wasm-runner:catch_L420'); /* ignore */ }
   return null;
 }
 

@@ -1,5 +1,6 @@
 import { markELFMetadataPartial } from './elf-budget.js';
 import { sectionHasMappedAddress } from './model.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 
 const ELF_MAPPING_SYMBOL_RE = /^\$[xadtn](?:\..+)?$/;
 const LINK_VISIBLE_BINDINGS = new Set(['weak', 'global', 'gnu-unique']);
@@ -28,7 +29,7 @@ function symbolOutranksMappingMarker(symbol) {
   if (LINK_VISIBLE_BINDINGS.has(symbol.binding)) return true;
   try {
     if (BigInt(symbol.size ?? 0) > 0n) return true;
-  } catch {}
+  } catch { recordFallback('elf-aarch64-mapping:catch_L31'); }
   return false;
 }
 
@@ -41,7 +42,7 @@ export function suppressElfMappingSymbolFunctionNames(image) {
     if (seed?.address == null) continue;
     try {
       functionAddresses.add(BigInt(seed.address));
-    } catch {}
+    } catch { recordFallback('elf-aarch64-mapping:catch_L44'); }
   }
   if (!functionAddresses.size) return image;
 
@@ -51,14 +52,14 @@ export function suppressElfMappingSymbolFunctionNames(image) {
     try {
       const addr = BigInt(symbol.address);
       if (functionAddresses.has(addr)) strongNamedAddresses.add(addr);
-    } catch {}
+    } catch { recordFallback('elf-aarch64-mapping:catch_L54'); }
   }
   for (const exp of image.exports || []) {
     if (exp?.address == null || typeof exp.name !== 'string' || !exp.name || ELF_MAPPING_SYMBOL_RE.test(exp.name)) continue;
     try {
       const addr = BigInt(exp.address);
       if (functionAddresses.has(addr)) strongNamedAddresses.add(addr);
-    } catch {}
+    } catch { recordFallback('elf-aarch64-mapping:catch_L61'); }
   }
   for (const imp of image.imports || []) {
     if (typeof imp?.name !== 'string' || !imp.name || ELF_MAPPING_SYMBOL_RE.test(imp.name)) continue;
@@ -67,7 +68,7 @@ export function suppressElfMappingSymbolFunctionNames(image) {
       try {
         const addr = BigInt(site.address);
         if (functionAddresses.has(addr)) strongNamedAddresses.add(addr);
-      } catch {}
+      } catch { recordFallback('elf-aarch64-mapping:catch_L70'); }
     }
   }
 
