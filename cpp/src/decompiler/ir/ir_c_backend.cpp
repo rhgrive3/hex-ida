@@ -2372,6 +2372,26 @@ static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint3
     seen[visited++] = id;
     const IrInst& ins = input.insts[id];
     if (ins.op == OP_ADDR_GLOBAL && ins.imm >= begin && ins.imm < end) return true;
+    if (ins.op == OP_ADD && ins.width == 64u && ins.reg_class == REG_CLASS_GP) {
+      // AArch64 ADRP names the containing page, which can start before this
+      // function. Match only a proven page and its exact in-page constant.
+      const auto local_page_address = [&](uint32_t page, uint32_t offset) {
+        page = follow_copies(input.insts, count, page);
+        offset = follow_copies(input.insts, count, offset);
+        if (page >= count || offset >= count) return false;
+        const IrInst& p = input.insts[page];
+        const IrInst& o = input.insts[offset];
+        constexpr uint64_t page_mask = 0xfffu;
+        if (p.dead || o.dead || p.op != OP_ADDR_GLOBAL || p.subop != 1u ||
+            p.width != 64u || p.reg_class != REG_CLASS_GP || (p.imm & page_mask) != 0u ||
+            o.op != OP_CONST || o.imm > page_mask) return false;
+        // Alignment and a 12-bit offset prove this addition cannot overflow.
+        const uint64_t address = p.imm + o.imm;
+        return address >= begin && address < end;
+      };
+      if (local_page_address(ins.src0, ins.src1) ||
+          local_page_address(ins.src1, ins.src0)) return true;
+    }
     if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED || ins.op == OP_CALL ||
         ins.op == OP_ICALL || ins.op == OP_CALL_CLOBBER) continue;
     auto push = [&](uint32_t v) {

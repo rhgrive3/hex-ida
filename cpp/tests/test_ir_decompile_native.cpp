@@ -1,11 +1,13 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
 
 #include "abi/arm64_abi_classifier.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/decomp_session.hpp"
+#include "decompiler/passes/arm64_ir_pipeline.hpp"
 
 using namespace hex::decompiler::ir;
 using hex::abi::Arm64AbiVariant;
@@ -363,6 +365,72 @@ static void test_wide_wrapper_return_requires_both_ret_pieces() {
         CHECK(!str_contains(ret.text, ret.text_len, "unsigned __int128 wide_wrapper("));
       }
     }
+  }
+}
+
+static void test_indirect_branch_to_local_page_address() {
+  constexpr uint64_t base = 0x1010u;
+  // Target 0x101c is inside this instruction range, but ADRP's page
+  // 0x1000 is below its start. The direct B form is a known CFG edge.
+  const uint32_t adr[] = {0x10000069u, 0xd61f0120u, 0xd503201fu, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t adrp[] = {0x90000009u, 0x91007129u, 0xd61f0120u, enc_movz_w(0, 42), enc_ret()};
+  // ADRP x9,page; mov x10,#32; add x9,x10,x9; br x9; local:
+  const uint32_t adrp_reversed[] = {0x90000009u, 0xd280040au, 0x8b090149u, 0xd61f0120u,
+                                   enc_movz_w(0, 42), enc_ret()};
+  // Same page, but target == end of the five-word range (0x1024).
+  const uint32_t external[] = {0x90000009u, 0x91009129u, 0xd61f0120u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t direct[] = {0x14000002u, 0xd503201fu, enc_movz_w(0, 42), enc_ret()};
+  const struct Case {
+    const char* label;
+    const uint32_t* words;
+    uint32_t count;
+    bool reject;
+    bool complete;
+  } cases[] = {
+      {"local ADR", adr, 5u, true, false},
+      {"local ADRP+ADD", adrp, 5u, true, false},
+      {"local ADRP+ADD reversed", adrp_reversed, 6u, true, false},
+      {"external exact end", external, 5u, false, false},
+      {"direct local B", direct, 4u, false, true},
+  };
+  for (const auto& c : cases) {
+    const auto require = [&](bool ok, const char* detail) {
+      ++g_checks;
+      if (ok) return;
+      std::fprintf(stderr, "[FAIL] %s: %s\n", c.label, detail);
+      std::abort();
+    };
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = c.words;
+    in.word_count = c.count;
+    in.base_addr = base;
+    in.name = "local_branch";
+    in.name_len = 12u;
+    IrV2Result res{};
+    const HexStatus status = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+    require(status == (c.reject ? HEX_ERR_UNSUPPORTED : HEX_OK), "unexpected decompile status");
+    if (c.reject) {
+      require(res.failed_stage == IRV2_VALIDATE, "wrong failure stage");
+      require((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u, "missing unsupported loss");
+    } else if (c.complete) {
+      require(res.loss_flags == HEX_DECOMP_LOSS_NONE, "unexpected direct-branch loss");
+      require(str_contains(res.text, res.text_len, "return 42;"), "lost direct return value");
+    } else {
+      require((res.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL) != 0u, "missing external-call loss");
+    }
+    out_arena.reset();
+    scratch_arena.reset();
+    hex::decompiler::DecompSession session{};
+    session.emit = &out_arena;
+    session.scratch = &scratch_arena;
+    const HexStatus published = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, c.words, c.count, base, in.name, in.name_len);
+    require(published == status, "unexpected publication status");
+    require((session.result.text == nullptr) == c.reject, "unexpected published C pointer");
+    require((session.result.text_len == 0u) == c.reject, "unexpected published C length");
   }
 }
 
@@ -741,6 +809,7 @@ int main() {
   test_gpr2_return_pieces_use_one_proven_call();
   test_wide_wrapper_return_requires_both_ret_pieces();
   test_tail_call_return_contract();
+  test_indirect_branch_to_local_page_address();
   test_no_proto_clobber_g14();
   test_double_proto_call_arg();
   test_budget_and_empty_inputs();
