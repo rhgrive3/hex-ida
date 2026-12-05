@@ -3194,6 +3194,58 @@ HexStatus build_arm64_ssa(
   return HEX_OK;
 }
 
+// Walk the COPY/PHI sources of a register value at an unprototyped call.
+// `wide`: true if some source is a non-parameter definition wider than 64 bits
+// (a q-register value, not a scalar FP argument).
+// Otherwise: true if some source is missing, dead or call-clobbered, that is,
+// the caller did not set the register up on every path.
+static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool wide) {
+  const uint32_t ni = fn.num_insts;
+  uint32_t work[64], seen[64], nwork = 1u, nseen = 0u;
+  work[0] = root;
+  while (nwork) {
+    const uint32_t id = work[--nwork];
+    if (id >= ni) return true;
+    const IrInst& v = fn.insts[id];
+    if (!wide && (v.dead || v.op == OP_CALL_CLOBBER)) return true;
+    bool visited = false;
+    for (uint32_t j = 0u; j < nseen; ++j) if (seen[j] == id) { visited = true; break; }
+    if (visited) continue;
+    if (nseen == 64u) return true;
+    seen[nseen++] = id;
+    if (v.op == OP_COPY) {
+      if (nwork == 64u) return true;
+      work[nwork++] = v.src0;
+    } else if (v.op == OP_PHI) {
+      if (!fn.phi_args || v.phi_cnt == 0u || v.phi_off > fn.num_phi_args ||
+          v.phi_cnt > fn.num_phi_args - v.phi_off) return true;
+      for (uint32_t p = 0u; p < v.phi_cnt; ++p) {
+        if (nwork == 64u) return true;
+        work[nwork++] = fn.phi_args[v.phi_off + p].val;
+      }
+    } else if (wide && v.op != OP_PARAM && v.op != OP_CALL_CLOBBER && v.width > 64u) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Without a prototype the argument count is a guess: x0..x7 and v0..v7 up to
+// the highest written register. The guessed list of each bank ends before the
+// first register that the caller did not set up for this call (missing or
+// call-clobbered on some path), and the FP list also ends before a 128-bit
+// q value: neither is a proven argument of a C call. Shrinks *gp / *fp.
+static void trim_unproto_arg_prefix(const SsaFunction& fn, const SsaCallRegSnapshot& sn,
+                                    uint32_t* gp, uint32_t* fp) {
+  for (uint32_t r = 0u; r < *gp; ++r) {
+    if (unproto_arg_source_fails(fn, sn.gp[r], false)) { *gp = r; break; }
+  }
+  for (uint32_t r = 0u; r < *fp; ++r) {
+    if (unproto_arg_source_fails(fn, sn.vec[r], false) ||
+        unproto_arg_source_fails(fn, sn.vec[r], true)) { *fp = r; break; }
+  }
+}
+
 HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
   const uint32_t ni = fn.num_insts;
   const uint32_t nb = fn.num_blocks;
@@ -3721,6 +3773,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
             if (is_written_unproto_arg(sn.gp[r], REG_CLASS_GP, r)) gp_count = r + 1u;
           for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v)
             if (is_written_unproto_arg(sn.vec[v], REG_CLASS_VEC, v)) fp_count = v + 1u;
+          // Keep alive exactly the prefix that becomes the call's argument list.
+          trim_unproto_arg_prefix(fn, sn, &gp_count, &fp_count);
           // Include unchanged forwarded values in the inferred prefix.
           for (uint32_t r = 0u; r < gp_count; ++r) mark_live(sn.gp[r]);
           for (uint32_t v = 0u; v < fp_count; ++v) mark_live(sn.vec[v]);
@@ -3881,8 +3935,10 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         if (is_written_live_arg(sn.gp[r], REG_CLASS_GP, r)) gp_count = r + 1u;
       for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r)
         if (is_written_live_arg(sn.vec[r], REG_CLASS_VEC, r)) fp_count = r + 1u;
-      if ((call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u)) &&
-          call_ins.imm == fn.base_addr) {
+      const bool self_call =
+          (call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u)) &&
+          call_ins.imm == fn.base_addr;
+      if (self_call) {
         gp_count = fp_count = 0u;
         for (uint32_t i = 0u; i < ni; ++i) {
           const IrInst& v = fn.insts[i];
@@ -3896,36 +3952,11 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         fn.insts[sn.call_inst].src1 = kNoVal;
         fn.insts[sn.call_inst].src2 = kNoVal;
       }
-      // An inferred argument list is positional within each register bank.
-      // Missing or call-clobbered values must stay explicit unknowns.
-      auto has_unknown_path = [&](uint32_t root) {
-        uint32_t work[64], seen[64], nwork = 1u, nseen = 0u;
-        work[0] = root;
-        while (nwork) {
-          const uint32_t id = work[--nwork];
-          if (id >= ni || fn.insts[id].dead || fn.insts[id].op == OP_CALL_CLOBBER) return true;
-          bool visited = false;
-          for (uint32_t j = 0u; j < nseen; ++j) if (seen[j] == id) { visited = true; break; }
-          if (visited) continue;
-          if (nseen == 64u) return true;
-          seen[nseen++] = id;
-          const IrInst& v = fn.insts[id];
-          if (v.op == OP_COPY) {
-            if (nwork == 64u) return true;
-            work[nwork++] = v.src0;
-          } else if (v.op == OP_PHI) {
-            if (!fn.phi_args || v.phi_cnt == 0u || v.phi_off > fn.num_phi_args ||
-                v.phi_cnt > fn.num_phi_args - v.phi_off) return true;
-            for (uint32_t p = 0u; p < v.phi_cnt; ++p) {
-              if (nwork == 64u) return true;
-              work[nwork++] = fn.phi_args[v.phi_off + p].val;
-            }
-          }
-        }
-        return false;
-      };
+      // A recursive call takes the enclosing function's parameters, so its list
+      // is positional: a missing or call-clobbered value stays an explicit unknown.
+      if (!self_call) trim_unproto_arg_prefix(fn, sn, &gp_count, &fp_count);
       auto append = [&](uint32_t id) {
-        uargs[ucnt++] = has_unknown_path(id) ? kNoVal : id;
+        uargs[ucnt++] = unproto_arg_source_fails(fn, id, false) ? kNoVal : id;
       };
       for (uint32_t r = 0u; r < gp_count; ++r) append(sn.gp[r]);
       for (uint32_t r = 0u; r < fp_count; ++r) append(sn.vec[r]);

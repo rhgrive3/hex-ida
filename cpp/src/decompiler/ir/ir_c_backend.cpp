@@ -3072,6 +3072,24 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           callee_saved_spill_only[sv] && is_proven_stack_addr(ins.src0)) {
         continue;
       }
+      // Stage 3b gives callee-saved stores no promoted slot. With a promoted
+      // frame the SP never escapes and every live SP-relative load has a slot,
+      // so a store that overlaps no slot is never read: it is a dead store.
+      if (sv != kNoVal && sv < inst_count && input.insts[sv].op == OP_CALLEE_SAVED &&
+          promote_sp && stack_slots && has_sp_off && sp_off) {
+        const uint32_t a = follow_copies(input.insts, inst_count, ins.src0);
+        if (a != kNoVal && a < inst_count && has_sp_off[a] != 0u) {
+          const uint32_t bytes = mem_bytes_of(ins);
+          const int64_t b0 = sp_off[a];
+          bool read_back = (bytes == 0u || bytes > 16u);
+          for (uint32_t k = 0u; k < stack_slot_count && !read_back; ++k) {
+            const int64_t a0 = stack_slots[k].offset;
+            const int64_t a1 = a0 + static_cast<int64_t>(stack_slots[k].mem_bytes);
+            if (a0 < b0 + static_cast<int64_t>(bytes) && b0 < a1) read_back = true;
+          }
+          if (!read_back) continue;
+        }
+      }
     }
     if (ins.op == OP_EXCLUSIVE_CLEAR && llsc_drop_clrex) {
       const uint32_t monitor = follow_copies(input.insts, inst_count, ins.mem_token);
