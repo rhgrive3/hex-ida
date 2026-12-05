@@ -15285,7 +15285,8 @@
     {
       "path": "tests/phase8/corpus/no-op-equivalence.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "serial": true
     },
     {
       "path": "tests/phase8/corpus/provenance.test.mjs",
