@@ -211,6 +211,21 @@ test('T5-M3: zeroExtendRange, signExtendRange, and truncateRange return range: n
 });
 
 // T5-M4: js/expr.js — unwrapShift refuses mixed shr/sar chains
+test('sign-corrected 32-bit product with a negative magic constant recovers division', () => {
+  const input = { k: 'un', op: 'sxt64', a: { k: 'un', op: 'sxt32', a: regNode('x0') } };
+  const product = bin('mul', input, constNode(-0x66666667n), 64);
+  const shift = bin('sar', product, constNode(34n), 64);
+  const fix = bin('shr', product, constNode(63n), 64);
+  const folded = foldMagic(bin('add', shift, fix, 32));
+  assert.equal(folded.op, 'neg');
+  assert.equal(folded.a.op, 'sdiv');
+  assert.equal(folded.a.b.v, 10n);
+  for (const n of [-0x80000000n, -11n, -10n, -9n, -1n, 0n, 1n, 9n, 10n, 11n, 0x7fffffffn]) {
+    const m = -0x66666667n * n;
+    assert.equal((m >> 34n) + (BigInt.asUintN(64, m) >> 63n), -(n / 10n));
+  }
+});
+
 test('T5-M4: foldMagic does not merge mixed shr/sar shift chains into a single magic division', () => {
   // Construct `( (x * 0x51eb851f) >> 32 ) >>> 5` (mixed sar + shr)
   const x = regNode('w0', 0);

@@ -1604,6 +1604,16 @@ function signFix(shifted, signBit) {
   if (chain) { inner = chain.inner; shift += chain.shift; }
   if (!same(dropSignExt(inner), dropSignExt(signBit.a))) return null;
 
+  const product = w === 63n && shift >= 32n ? magicProduct(inner) : null;
+  if (product && product.m < 0n && product.n?.op === 'sxt64' && product.n.a?.op === 'sxt32') {
+    const magnitude = -product.m;
+    const divisor = divisorFromMagic(magnitude, shift - 32n, 32);
+    const scale = 1n << shift;
+    // The approximation must not cross the next integer anywhere in the signed input range.
+    if (divisor && (magnitude * divisor - scale) * (1n << 31n) < scale) {
+      return un('neg', bin('sdiv', product.n, constNode(divisor), 64));
+    }
+  }
   const div = asMagicDivision(inner, shift);
   if (div) return div;
   /* Post-shift sign-bit addition `(x >> shift) + (x >>> 63)` is not equivalent
