@@ -330,35 +330,6 @@ bool try_lookup_with_priority_flags(
   return false;
 }
 
-// Lookup full 32-bit byte_size and member_count from ExtChunk structLayouts (fixes 31B clamp & CGRect 256-bit)
-bool lookup_ext_layout_info(
-    const MountedTilSlot& slot,
-    uint16_t tid,
-    uint32_t* out_byte_size,
-    uint16_t* out_member_count) {
-  if ((slot.header.flags & HEX_TIL_FLAG_HAS_EXT_CHUNK) == 0u) return false;
-  const uint32_t ext_off = slot.header.ext_chunk_off;
-  if (ext_off == 0u || ext_off > slot.len || slot.len - ext_off < 8u) return false;
-  const uint32_t enum_count = read_u32_le(slot.data + ext_off);
-  const uint32_t layout_count = read_u32_le(slot.data + ext_off + 4u);
-  uint32_t enum_bytes = 0u, layout_defs_off = 0u, layout_bytes = 0u, defs_end = 0u;
-  if (!checked_mul_u32(enum_count, 8u, &enum_bytes)) return false;
-  if (!checked_add_u32(ext_off + 8u, enum_bytes, &layout_defs_off)) return false;
-  if (!checked_mul_u32(layout_count, 12u, &layout_bytes)) return false;
-  if (!checked_add_u32(layout_defs_off, layout_bytes, &defs_end) || defs_end > slot.len) return false;
-  for (uint32_t i = 0u; i < layout_count; ++i) {
-    const uint8_t* lp = slot.data + layout_defs_off + i * 12u;
-    const uint16_t raw_tid = read_u16_le(lp + 0u);
-    const uint16_t resolved = remap_tid(slot, raw_tid);
-    if (resolved == tid) {
-      if (out_member_count != nullptr) *out_member_count = read_u16_le(lp + 2u);
-      if (out_byte_size != nullptr) *out_byte_size = read_u32_le(lp + 4u);
-      return true;
-    }
-  }
-  return false;
-}
-
 // Locate TypeDesc entry matching `tid` inside a live slot.
 // Supports both implicit dense indexing (local_tid == 0 -> tid_base + i)
 // and explicit/sparse TIDs (local_tid != 0 -> remap_tid(slot, local_tid)).
@@ -630,52 +601,6 @@ HexStatus hex_til_mount(
     const uint32_t name_off = read_u32_le(tp + 8u);
     if (!validate_nul_string(blob, hdr.str_pool_off, str_pool_end, name_off)) {
       return HEX_ERR_INVALID_ARG;
-    }
-  }
-
-  // 6b. Validate ExtChunk (enum defs, layout defs, item/member bounds, NUL-terminated names)
-  if ((hdr.flags & HEX_TIL_FLAG_HAS_EXT_CHUNK) != 0u) {
-    const uint32_t ext_off = hdr.ext_chunk_off;
-    const uint32_t ext_enum_count = read_u32_le(blob + ext_off);
-    const uint32_t ext_layout_count = read_u32_le(blob + ext_off + 4u);
-    uint32_t enum_defs_bytes = 0u, layout_defs_off = 0u, layout_defs_bytes = 0u, ext_defs_end = 0u;
-    if (!checked_mul_u32(ext_enum_count, 8u, &enum_defs_bytes)) return HEX_ERR_INVALID_ARG;
-    if (!checked_add_u32(ext_off + 8u, enum_defs_bytes, &layout_defs_off)) return HEX_ERR_INVALID_ARG;
-    if (!checked_mul_u32(ext_layout_count, 12u, &layout_defs_bytes)) return HEX_ERR_INVALID_ARG;
-    if (!checked_add_u32(layout_defs_off, layout_defs_bytes, &ext_defs_end) || ext_defs_end > len) {
-      return HEX_ERR_INVALID_ARG;
-    }
-    for (uint32_t i = 0u; i < ext_enum_count; ++i) {
-      const uint8_t* ep = blob + ext_off + 8u + i * 8u;
-      const uint16_t item_count = read_u16_le(ep + 2u);
-      const uint32_t rel_items_off = read_u32_le(ep + 4u);
-      uint32_t items_off = 0u, items_bytes = 0u, items_end = 0u;
-      if (!checked_add_u32(ext_off, rel_items_off, &items_off)) return HEX_ERR_INVALID_ARG;
-      if (!checked_mul_u32(static_cast<uint32_t>(item_count), 16u, &items_bytes)) return HEX_ERR_INVALID_ARG;
-      if (!checked_add_u32(items_off, items_bytes, &items_end)) return HEX_ERR_INVALID_ARG;
-      if (items_off < ext_defs_end || items_end > len) return HEX_ERR_INVALID_ARG;
-      for (uint32_t j = 0u; j < item_count; ++j) {
-        const uint32_t name_off = read_u32_le(blob + items_off + j * 16u + 8u);
-        if (!validate_nul_string(blob, hdr.str_pool_off, str_pool_end, name_off)) {
-          return HEX_ERR_INVALID_ARG;
-        }
-      }
-    }
-    for (uint32_t i = 0u; i < ext_layout_count; ++i) {
-      const uint8_t* lp = blob + layout_defs_off + i * 12u;
-      const uint16_t member_count = read_u16_le(lp + 2u);
-      const uint32_t rel_members_off = read_u32_le(lp + 8u);
-      uint32_t members_off = 0u, members_bytes = 0u, members_end = 0u;
-      if (!checked_add_u32(ext_off, rel_members_off, &members_off)) return HEX_ERR_INVALID_ARG;
-      if (!checked_mul_u32(static_cast<uint32_t>(member_count), 16u, &members_bytes)) return HEX_ERR_INVALID_ARG;
-      if (!checked_add_u32(members_off, members_bytes, &members_end)) return HEX_ERR_INVALID_ARG;
-      if (members_off < ext_defs_end || members_end > len) return HEX_ERR_INVALID_ARG;
-      for (uint32_t j = 0u; j < member_count; ++j) {
-        const uint32_t name_off = read_u32_le(blob + members_off + j * 16u + 8u);
-        if (!validate_nul_string(blob, hdr.str_pool_off, str_pool_end, name_off)) {
-          return HEX_ERR_INVALID_ARG;
-        }
-      }
     }
   }
 

@@ -185,8 +185,6 @@ bool ensure_committed(uint32_t end_offset) {
       } else {
         return false;
       }
-    } else {
-      return false;
     }
     if (static_cast<uint64_t>(prev_pages) != cur_pages) {
       return false;
