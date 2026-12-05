@@ -4292,6 +4292,349 @@ export function rewriteUniformGlobalBuffers(text, { fileBytes = null, sections =
   return { text: out, changed };
 }
 
+function parseElf64LoadSegments(fileBytes) {
+  if (!(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
+  if (fileBytes[0] !== 0x7f || fileBytes[1] !== 0x45 || fileBytes[2] !== 0x4c || fileBytes[3] !== 0x46) return null;
+  if (fileBytes[4] !== 2 || fileBytes[5] !== 1) return null;
+  const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
+  const phoff = Number(dv.getBigUint64(32, true));
+  const phentsize = dv.getUint16(54, true);
+  const phnum = dv.getUint16(56, true);
+  if (phoff <= 0 || phentsize < 56 || phnum <= 0 || phoff + phnum * phentsize > fileBytes.length) {
+    return null;
+  }
+  const segs = [];
+  for (let i = 0; i < phnum; i += 1) {
+    const off = phoff + i * phentsize;
+    const pType = dv.getUint32(off, true);
+    if (pType !== 1) continue; // PT_LOAD
+    const pFlags = dv.getUint32(off + 4, true);
+    const pOffset = dv.getBigUint64(off + 8, true);
+    const pVaddr = dv.getBigUint64(off + 16, true);
+    const pFilesz = dv.getBigUint64(off + 32, true);
+    const pMemsz = dv.getBigUint64(off + 40, true);
+    if (pMemsz > 0n) {
+      segs.push({ vaddr: pVaddr, offset: pOffset, filesz: pFilesz, memsz: pMemsz, flags: pFlags });
+    }
+  }
+  return segs;
+}
+
+function cElemByteSizeForUnkCast(typeText) {
+  const norm = String(typeText || '').replace(/\b(?:const|volatile)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  if (/^(?:u?int8_t|uint8|int8|char|signed char|unsigned char)$/.test(norm)) return 1;
+  if (/^(?:u?int16_t|uint16|int16|short|unsigned short|signed short)$/.test(norm)) return 2;
+  if (/^(?:u?int32_t|uint32|int32|int|unsigned int|signed int|float)$/.test(norm)) return 4;
+  if (/^(?:u?int64_t|uint64|int64|long|unsigned long|signed long|double|void|uintptr_t|size_t)$/.test(norm)) return 8;
+  if (/^(?:u?int128_t|uint128|int128|__int128|unsigned __int128)$/.test(norm)) return 16;
+  return 8;
+}
+
+function escapeCStringLiteral(bytes) {
+  let out = '"';
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i];
+    if (b === 0x22) out += '\\"';
+    else if (b === 0x5c) out += '\\\\';
+    else if (b === 0x0a) out += '\\n';
+    else if (b === 0x0d) out += '\\r';
+    else if (b === 0x09) out += '\\t';
+    else if (b >= 0x20 && b <= 0x7e) out += String.fromCharCode(b);
+    else out += '\\' + b.toString(8).padStart(3, '0');
+  }
+  out += '"';
+  return out;
+}
+
+function materializeIrV2UnkGlobals(text, { fileBytes, sections, readBytes } = {}) {
+  if (typeof text !== 'string' || !/\bunk_[0-9a-fA-F]+\b/.test(text)) {
+    return { text, addedLines: 0 };
+  }
+  if (!fileBytes && !Array.isArray(sections) && typeof readBytes !== 'function') {
+    return { text, addedLines: 0 };
+  }
+
+  const unkMap = new Map();
+  const unkRe = /\bunk_([0-9a-fA-F]+)\b/g;
+  let m;
+  while ((m = unkRe.exec(text)) !== null) {
+    const ident = m[0];
+    if (!unkMap.has(ident)) {
+      unkMap.set(ident, BigInt('0x' + m[1]));
+    }
+  }
+  if (unkMap.size === 0) return { text, addedLines: 0 };
+
+  const loadSegs = fileBytes ? parseElf64LoadSegments(fileBytes) : null;
+  const elfInfo = fileBytes ? parseElf64SectionsAndSyms(fileBytes) : null;
+
+  const readByteAtVa = (va) => {
+    if (loadSegs && fileBytes) {
+      for (let i = 0; i < loadSegs.length; i += 1) {
+        const seg = loadSegs[i];
+        if (va >= seg.vaddr && va < seg.vaddr + seg.memsz) {
+          const delta = va - seg.vaddr;
+          if (delta < seg.filesz) {
+            const foff = Number(seg.offset + delta);
+            if (foff >= 0 && foff < fileBytes.length) return { mapped: true, byte: fileBytes[foff], writable: (seg.flags & 2) !== 0 };
+          }
+          return { mapped: true, byte: 0, writable: (seg.flags & 2) !== 0 };
+        }
+      }
+    }
+    if (elfInfo && fileBytes) {
+      for (let i = 0; i < elfInfo.secs.length; i += 1) {
+        const sec = elfInfo.secs[i];
+        if (sec.size > 0n && va >= sec.addr && va < sec.addr + sec.size) {
+          const wr = (sec.flags & 1n) !== 0n || sec.type === 8;
+          if (sec.type === 8) return { mapped: true, byte: 0, writable: wr };
+          const foff = Number(sec.offset + (va - sec.addr));
+          if (foff >= 0 && foff < fileBytes.length) return { mapped: true, byte: fileBytes[foff], writable: wr };
+        }
+      }
+    }
+    return { mapped: false, byte: 0, writable: false };
+  };
+
+  const rangeIsWritable = (pageVa, len) => {
+    const endVa = pageVa + BigInt(len);
+    if (loadSegs) {
+      for (let i = 0; i < loadSegs.length; i += 1) {
+        const seg = loadSegs[i];
+        if ((seg.flags & 2) !== 0 && seg.vaddr < endVa && seg.vaddr + seg.memsz > pageVa) {
+          return true;
+        }
+      }
+    }
+    if (elfInfo) {
+      for (let i = 0; i < elfInfo.secs.length; i += 1) {
+        const sec = elfInfo.secs[i];
+        if (sec.size > 0n && ((sec.flags & 1n) !== 0n || sec.type === 8)) {
+          if (sec.addr < endVa && sec.addr + sec.size > pageVa) return true;
+        }
+      }
+    }
+    if (Array.isArray(sections)) {
+      for (let i = 0; i < sections.length; i += 1) {
+        const sec = sections[i];
+        if (!sec) continue;
+        const sAddrRaw = sec.address ?? sec.vmAddr ?? sec.addr;
+        const sSizeRaw = sec.size;
+        if (sAddrRaw == null || sSizeRaw == null) continue;
+        const sStart = BigInt(sAddrRaw);
+        const sSize = BigInt(sSizeRaw);
+        if (sSize <= 0n) continue;
+        if (sStart < endVa && sStart + sSize > pageVa) {
+          const sname = String(sec.name ?? sec.sectname ?? '');
+          if (sec.writable === true || sec.isWritable === true || sec.perms?.write === true ||
+              sec.nobits || sec.type === 'SHT_NOBITS' ||
+              (typeof sec.permissions === 'string' && sec.permissions.includes('w')) ||
+              sname === '.data' || sname === '.bss' || sname === '__data' || sname === '__bss') {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  const writableSpanEnd = (pageVa) => {
+    let maxEnd = 0;
+    if (loadSegs) {
+      for (let i = 0; i < loadSegs.length; i += 1) {
+        const seg = loadSegs[i];
+        if ((seg.flags & 2) === 0) continue;
+        const segEnd = seg.vaddr + seg.memsz;
+        if (segEnd > pageVa && seg.vaddr <= pageVa + 65536n) {
+          const span = Number(segEnd - pageVa);
+          if (span > maxEnd) maxEnd = span;
+        }
+      }
+    }
+    if (elfInfo) {
+      for (let i = 0; i < elfInfo.secs.length; i += 1) {
+        const sec = elfInfo.secs[i];
+        if (sec.size <= 0n || ((sec.flags & 1n) === 0n && sec.type !== 8)) continue;
+        const secEnd = sec.addr + sec.size;
+        if (secEnd > pageVa && sec.addr <= pageVa + 65536n) {
+          const span = Number(secEnd - pageVa);
+          if (span > maxEnd) maxEnd = span;
+        }
+      }
+    }
+    return maxEnd;
+  };
+
+  const readCStringAtVa = (va) => {
+    const out = [];
+    for (let k = 0; k < 4096; k += 1) {
+      const r = readByteAtVa(va + BigInt(k));
+      if (!r.mapped || r.writable) return null;
+      if (r.byte === 0) return out;
+      out.push(r.byte);
+    }
+    return null;
+  };
+
+  const declLines = [];
+  const ctorLines = [];
+  for (const [ident, pageVa] of unkMap.entries()) {
+    if (new RegExp(`\\b${ident}\\s*(?:\\[|=)`).test(text)) continue;
+
+    let maxNeeded = 64;
+    const idxRe = new RegExp(`\\(\\s*\\(\\s*([^)*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[\\s*(0x[0-9a-fA-F]+|\\d+)\\s*\\]`, 'g');
+    let im;
+    while ((im = idxRe.exec(text)) !== null) {
+      const esz = cElemByteSizeForUnkCast(im[1]);
+      const idx = im[2].startsWith('0x') || im[2].startsWith('0X') ? parseInt(im[2], 16) : parseInt(im[2], 10);
+      if (Number.isFinite(idx) && idx >= 0) {
+        const need = (idx + 1) * esz;
+        if (need > maxNeeded) maxNeeded = need;
+      }
+    }
+    const castAddRe = new RegExp(`\\(\\s*([^)*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
+    let cm;
+    while ((cm = castAddRe.exec(text)) !== null) {
+      const esz = cElemByteSizeForUnkCast(cm[1]);
+      const off = cm[2].startsWith('0x') || cm[2].startsWith('0X') ? parseInt(cm[2], 16) : parseInt(cm[2], 10);
+      if (Number.isFinite(off) && off >= 0) {
+        const need = (off + 1) * esz + 64;
+        if (need > maxNeeded) maxNeeded = need;
+      }
+    }
+    const rawAddRe = new RegExp(`\\b${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
+    let rm;
+    while ((rm = rawAddRe.exec(text)) !== null) {
+      const off = rm[1].startsWith('0x') || rm[1].startsWith('0X') ? parseInt(rm[1], 16) : parseInt(rm[1], 10);
+      if (Number.isFinite(off) && off >= 0) {
+        let strTail = 64;
+        for (let k = 0; k < 4096; k += 1) {
+          const probe = readByteAtVa(pageVa + BigInt(off + k));
+          if (!probe.mapped) break;
+          if (probe.byte === 0) {
+            strTail = k + 1;
+            break;
+          }
+          strTail = k + 2;
+        }
+        const need = off + strTail;
+        if (need > maxNeeded) maxNeeded = need;
+      }
+    }
+
+    const wrSpan = writableSpanEnd(pageVa);
+    if (wrSpan > maxNeeded) {
+      maxNeeded = wrSpan;
+    }
+
+    const boundedNeeded = Math.min(65536, Math.max(16, maxNeeded));
+    const cappedLen = Math.min(65536, (boundedNeeded + 15) & ~15);
+    const buf = new Uint8Array(cappedLen);
+    let anyMapped = false;
+
+    if (loadSegs || elfInfo) {
+      for (let k = 0; k < cappedLen; k += 1) {
+        const r = readByteAtVa(pageVa + BigInt(k));
+        if (r.mapped) {
+          buf[k] = r.byte;
+          anyMapped = true;
+        }
+      }
+    } else if (typeof readBytes === 'function' && Array.isArray(sections)) {
+      const endVa = pageVa + BigInt(cappedLen);
+      for (let i = 0; i < sections.length; i += 1) {
+        const sec = sections[i];
+        if (!sec) continue;
+        const sAddrRaw = sec.address ?? sec.vmAddr ?? sec.addr;
+        const sSizeRaw = sec.size;
+        if (sAddrRaw == null || sSizeRaw == null) continue;
+        const sStart = BigInt(sAddrRaw);
+        const sSize = BigInt(sSizeRaw);
+        if (sSize <= 0n) continue;
+        const sEnd = sStart + sSize;
+        if (sEnd <= pageVa || sStart >= endVa) continue;
+        const lo = sStart > pageVa ? sStart : pageVa;
+        const hi = sEnd < endVa ? sEnd : endVa;
+        const readLen = Number(hi - lo);
+        if (readLen <= 0) continue;
+        const slice = readBytes(lo, readLen);
+        if (slice && slice.length > 0) {
+          const dstOff = Number(lo - pageVa);
+          const copyLen = Math.min(slice.length, cappedLen - dstOff);
+          for (let j = 0; j < copyLen; j += 1) buf[dstOff + j] = slice[j];
+          anyMapped = true;
+        }
+      }
+    }
+
+    if (!anyMapped) continue;
+
+    // Collect R_AARCH64_RELATIVE pointer-to-string relocations inside [pageVa, pageVa + cappedLen)
+    const relocPatches = [];
+    if (elfInfo && Array.isArray(elfInfo.relativeRelocs) && elfInfo.relativeRelocs.length > 0) {
+      const endVa = pageVa + BigInt(cappedLen);
+      for (let i = 0; i < elfInfo.relativeRelocs.length; i += 1) {
+        const rel = elfInfo.relativeRelocs[i];
+        if (rel.offset >= pageVa && rel.offset + 8n <= endVa && rel.addend > 0n) {
+          const targetVa = BigInt.asUintN(64, rel.addend);
+          const strBytes = readCStringAtVa(targetVa);
+          if (strBytes !== null) {
+            relocPatches.push({ off: Number(rel.offset - pageVa), lit: escapeCStringLiteral(strBytes) });
+          }
+        }
+      }
+    }
+
+    const isWritable = rangeIsWritable(pageVa, cappedLen) || relocPatches.length > 0;
+    const qual = isWritable ? 'static uint8_t' : 'static const uint8_t';
+    const hexBytes = [];
+    for (let k = 0; k < cappedLen; k += 1) {
+      hexBytes.push('0x' + buf[k].toString(16).padStart(2, '0'));
+    }
+    if (cappedLen <= 16) {
+      declLines.push(`_Alignas(16) ${qual} ${ident}[${cappedLen}] = { ${hexBytes.join(', ')} };`);
+    } else {
+      declLines.push(`_Alignas(16) ${qual} ${ident}[${cappedLen}] = {`);
+      for (let k = 0; k < cappedLen; k += 16) {
+        const row = hexBytes.slice(k, k + 16).join(', ');
+        declLines.push(`    ${row}${k + 16 < cappedLen ? ',' : ''}`);
+      }
+      declLines.push('};');
+    }
+    if (relocPatches.length > 0) {
+      ctorLines.push(`static __attribute__((constructor)) void __hex_reloc_${ident}(void) {`);
+      for (let i = 0; i < relocPatches.length; i += 1) {
+        const rp = relocPatches[i];
+        ctorLines.push(`    const char *p${i} = ${rp.lit};`);
+        ctorLines.push(`    __builtin_memcpy(${ident} + ${rp.off}, &p${i}, sizeof(p${i}));`);
+      }
+      ctorLines.push('}');
+    }
+  }
+
+  const allLines = [...declLines, ...ctorLines];
+  if (allLines.length === 0) return { text, addedLines: 0 };
+  const textLines = text.split('\n');
+  let insertAt = 0;
+  while (insertAt < textLines.length) {
+    const trimmed = textLines[insertAt].trim();
+    if (trimmed === '' || trimmed.startsWith('#include ') || trimmed.startsWith('#define ') || trimmed.startsWith('typedef ')) {
+      insertAt += 1;
+      continue;
+    }
+    break;
+  }
+  const outLines = [
+    ...textLines.slice(0, insertAt),
+    ...allLines,
+    ...textLines.slice(insertAt),
+  ];
+  return {
+    text: outLines.join('\n'),
+    addedLines: allLines.length,
+  };
+}
+
 export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false, isGeneralOutput = null, emitterKind = null, emitterId = 0, emitMeta = null } = {}) {
   // WO-1 E17 (P6-2): IR v2 output (emitter_id === 1) must bypass legacy JS
   // text post-processing completely and pass through verbatim.
@@ -6700,6 +7043,14 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
       : null;
     const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
+    if (post.bypassedForIrV2 && /\bunk_[0-9a-fA-F]+\b/.test(post.text)) {
+      const mat = materializeIrV2UnkGlobals(post.text, { fileBytes, sections, readBytes });
+      if (mat.addedLines > 0) {
+        post.text = mat.text;
+        post.lines = mat.text.split('\n');
+        post.addedLines += mat.addedLines;
+      }
+    }
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {
       return noteFallback('decompile', 'unsupported_objc_name');

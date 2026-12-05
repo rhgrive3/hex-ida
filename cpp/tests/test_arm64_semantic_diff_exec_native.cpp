@@ -1,5 +1,6 @@
 // ARM64 machine-code <-> recompiled-C differential execution oracle.
-// Runs entirely in-process (HexArm64EmuStateV2) + host clang (C11 + UBSan), zero QEMU required.
+// Primary oracle: real AArch64 execution via aarch64-linux-gnu-gcc + qemu-aarch64 when available;
+// fallback oracle: in-process HexArm64EmuStateV2 (strictly separated in summary counters).
 // hex-native-timeout-ms: 180000
 
 #include <cassert>
@@ -101,21 +102,24 @@ static OracleOut run_arm64_oracle(const Arm64DiffCase& c, const InputVec& iv) {
     return {};
   }
   bool has_mem = false;
+  uint8_t gp_idx = 0;
+  uint8_t fp_idx = 0;
   for (uint8_t a = 0; a < c.num_args; ++a) {
     switch (c.arg_kinds[a]) {
       case ArgKind::U64:
-        st.x[a] = iv.args[a];
+        st.x[gp_idx++] = iv.args[a];
         break;
       case ArgKind::U32:
-        st.x[a] = (iv.args[a] != 0ULL) ? iv.args[a] : 0x100000000ULL;
+        st.x[gp_idx++] = (iv.args[a] != 0ULL) ? iv.args[a] : 0x100000000ULL;
         break;
       case ArgKind::F64:
-        std::memcpy(st.v[a], &iv.args[a], 8);
-        st.v_init_mask |= (1u << a);
+        std::memcpy(st.v[fp_idx], &iv.args[a], 8);
+        st.v_init_mask |= (1u << fp_idx);
+        fp_idx++;
         break;
       case ArgKind::PTR_MEM:
         has_mem = true;
-        st.x[a] = st.sp + 16u;
+        st.x[gp_idx++] = st.sp + 16u;
         write_u32_le(st.stack + (st.sp - st.stack_base) + 16u, iv.init_mem_u32);
         break;
     }
@@ -233,7 +237,7 @@ static const char* verdict_name(Verdict v) {
   return "UNKNOWN";
 }
 
-static Verdict run_exec_binary(const std::string& bin_path, std::string* stdout_out, int* exit_code, int* sig_num) {
+static Verdict run_exec_argv(const char* file, char* const argv[], std::string* stdout_out, int* exit_code, int* sig_num) {
   int pipefd[2];
   if (pipe(pipefd) != 0) return Verdict::CRASH;
   pid_t pid = fork();
@@ -247,7 +251,7 @@ static Verdict run_exec_binary(const std::string& bin_path, std::string* stdout_
     dup2(pipefd[1], STDOUT_FILENO);
     dup2(pipefd[1], STDERR_FILENO);
     close(pipefd[1]);
-    execl(bin_path.c_str(), bin_path.c_str(), nullptr);
+    execvp(file, argv);
     _exit(127);
   }
   close(pipefd[1]);
@@ -280,6 +284,176 @@ static Verdict run_exec_binary(const std::string& bin_path, std::string* stdout_
     if (WEXITSTATUS(status) != 0) return Verdict::CRASH;
   }
   return Verdict::PASS;
+}
+
+static Verdict run_exec_binary(const std::string& bin_path, std::string* stdout_out, int* exit_code, int* sig_num) {
+  char* argv[2] = {const_cast<char*>(bin_path.c_str()), nullptr};
+  return run_exec_argv(bin_path.c_str(), argv, stdout_out, exit_code, sig_num);
+}
+
+static bool probe_real_aarch64_toolchain() {
+  return std::system("aarch64-linux-gnu-gcc --version >/dev/null 2>&1") == 0 &&
+         std::system("qemu-aarch64 --version >/dev/null 2>&1") == 0;
+}
+
+static std::string build_oracle_asm(const Arm64DiffCase& c) {
+  std::ostringstream os;
+  const std::string sym = "oracle_" + std::string(c.name);
+  os << "  .text\n"
+     << "  .global " << sym << "\n"
+     << "  .type " << sym << ", %function\n"
+     << "  .balign 4\n"
+     << sym << ":\n";
+  for (uint32_t w : c.words) {
+    os << "  .word 0x" << std::hex << w << std::dec << "\n";
+  }
+  return os.str();
+}
+
+static std::string build_oracle_driver_c(const Arm64DiffCase& c) {
+  std::ostringstream os;
+  os << "#include <stdint.h>\n"
+     << "#include <stdio.h>\n"
+     << "#include <string.h>\n\n";
+  const char* ret_t = (c.ret_kind == RetKind::F64) ? "double"
+                    : (c.ret_kind == RetKind::U32) ? "uint32_t"
+                                                   : "uint64_t";
+  os << "extern " << ret_t << " oracle_" << c.name << "(";
+  if (c.num_args == 0) {
+    os << "void";
+  } else {
+    for (uint8_t a = 0; a < c.num_args; ++a) {
+      if (a > 0) os << ", ";
+      switch (c.arg_kinds[a]) {
+        case ArgKind::U64: os << "uint64_t"; break;
+        case ArgKind::U32: os << "uint32_t"; break;
+        case ArgKind::F64: os << "double"; break;
+        case ArgKind::PTR_MEM: os << "void*"; break;
+      }
+    }
+  }
+  os << ");\n\n";
+  // Emit a clean driver calling oracle_<name> instead of <name>
+  Arm64DiffCase oc = c;
+  std::string oracle_name = "oracle_" + std::string(c.name);
+  oc.name = oracle_name.c_str();
+  os << "int main(void) {\n";
+  for (size_t i = 0; i < oc.inputs.size(); ++i) {
+    const auto& iv = oc.inputs[i];
+    os << "  {\n";
+    bool has_mem = false;
+    std::vector<std::string> call_args;
+    for (uint8_t a = 0; a < oc.num_args; ++a) {
+      std::string var = "a_" + std::to_string(a);
+      switch (oc.arg_kinds[a]) {
+        case ArgKind::U64:
+          os << "    uint64_t " << var << " = " << iv.args[a] << "ULL;\n";
+          call_args.push_back(var);
+          break;
+        case ArgKind::U32:
+          os << "    uint32_t " << var << " = " << static_cast<uint32_t>(iv.args[a]) << "U;\n";
+          call_args.push_back(var);
+          break;
+        case ArgKind::F64:
+          os << "    uint64_t " << var << "_bits = " << iv.args[a] << "ULL;\n";
+          os << "    double " << var << "; memcpy(&" << var << ", &" << var << "_bits, 8);\n";
+          call_args.push_back(var);
+          break;
+        case ArgKind::PTR_MEM:
+          has_mem = true;
+          os << "    uint8_t mem_buf[64] = {0};\n";
+          os << "    uint32_t init_v = " << iv.init_mem_u32 << "U;\n";
+          os << "    memcpy(mem_buf, &init_v, 4);\n";
+          call_args.push_back("(void*)mem_buf");
+          break;
+      }
+    }
+    std::string call_expr = oracle_name + "(";
+    for (size_t k = 0; k < call_args.size(); ++k) {
+      if (k > 0) call_expr += ", ";
+      call_expr += call_args[k];
+    }
+    call_expr += ")";
+    if (oc.ret_kind == RetKind::F64) {
+      os << "    double res_d = (double)" << call_expr << ";\n";
+      os << "    uint64_t res_bits = 0; memcpy(&res_bits, &res_d, 8);\n";
+    } else if (oc.ret_kind == RetKind::U32) {
+      os << "    uint64_t res_bits = (uint64_t)(uint32_t)" << call_expr << ";\n";
+    } else {
+      os << "    uint64_t res_bits = (uint64_t)" << call_expr << ";\n";
+    }
+    if (has_mem) {
+      os << "    uint32_t out_m = 0; memcpy(&out_m, mem_buf, 4);\n";
+      os << "    printf(\"" << i << " %016llx %08x\\n\", (unsigned long long)res_bits, (unsigned)out_m);\n";
+    } else {
+      os << "    printf(\"" << i << " %016llx 00000000\\n\", (unsigned long long)res_bits);\n";
+    }
+    os << "  }\n";
+  }
+  os << "  return 0;\n}\n";
+  return os.str();
+}
+
+static bool run_real_aarch64_oracle(
+    const Arm64DiffCase& c,
+    const std::filesystem::path& tmp_dir,
+    std::vector<OracleOut>* out_vec) {
+  namespace fs = std::filesystem;
+  const fs::path asm_path = tmp_dir / (std::string(c.name) + "_oracle.S");
+  const fs::path c_path = tmp_dir / (std::string(c.name) + "_oracle.c");
+  const fs::path bin_path = tmp_dir / (std::string(c.name) + "_oracle.elf");
+  const fs::path log_path = tmp_dir / (std::string(c.name) + "_oracle.log");
+  {
+    std::ofstream ofs(asm_path);
+    ofs << build_oracle_asm(c);
+  }
+  {
+    std::ofstream ofs(c_path);
+    ofs << build_oracle_driver_c(c);
+  }
+  const std::string cmd = "aarch64-linux-gnu-gcc -O0 -w " + c_path.string() + " " +
+      asm_path.string() + " -o " + bin_path.string() + " -lm >" + log_path.string() + " 2>&1";
+  if (std::system(cmd.c_str()) != 0) {
+    std::ifstream ifs(log_path);
+    std::string err((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    std::printf("[diff] %-24s ORACLE_BUILD_FAIL\n%s\n", c.name, err.substr(0, 400).c_str());
+    return false;
+  }
+  std::string q_out;
+  int q_exit = 0;
+  int q_sig = 0;
+  const char* sysroot = std::getenv("HEX_REEXEC_SYSROOT");
+  if (!sysroot || !*sysroot) sysroot = "/usr/aarch64-linux-gnu";
+  char* argv[5] = {
+      const_cast<char*>("qemu-aarch64"),
+      const_cast<char*>("-L"),
+      const_cast<char*>(sysroot),
+      const_cast<char*>(bin_path.c_str()),
+      nullptr,
+  };
+  const Verdict qv = run_exec_argv("qemu-aarch64", argv, &q_out, &q_exit, &q_sig);
+  if (qv != Verdict::PASS) {
+    std::printf("[diff] %-24s ORACLE_QEMU_FAIL %s (exit=%d sig=%d)\n",
+                c.name, verdict_name(qv), q_exit, q_sig);
+    return false;
+  }
+  std::istringstream iss(q_out);
+  out_vec->clear();
+  for (size_t i = 0; i < c.inputs.size(); ++i) {
+    size_t row_idx = 0;
+    unsigned long long ret_bits = 0;
+    unsigned int mem_u32 = 0;
+    if (!(iss >> row_idx >> std::hex >> ret_bits >> mem_u32) || row_idx != i) {
+      std::printf("[diff] %-24s ORACLE_PARSE_FAIL on input %zu\n", c.name, i);
+      return false;
+    }
+    OracleOut oo{};
+    oo.ok = true;
+    oo.ret_bits = static_cast<uint64_t>(ret_bits);
+    oo.mem_u32 = static_cast<uint32_t>(mem_u32);
+    out_vec->push_back(oo);
+  }
+  return true;
 }
 
 static std::vector<Arm64DiffCase> build_cases() {
@@ -403,7 +577,7 @@ static std::vector<Arm64DiffCase> build_cases() {
 
   // 19. mixed GP <-> FP
   cs.push_back({"mixed_gp_fp", "fp",
-    {0x1E620000u, 0x1E612800u, 0x1E780000u, 0xD65F03C0u},  // scvtf d0,w0; fadd d0,d0,d1; fcvtzs w0,d0; ret
+    {0x1E620001u, 0x1E602820u, 0x1E780000u, 0xD65F03C0u},  // scvtf d1,w0; fadd d0,d1,d0; fcvtzs w0,d0; ret
     2, {ArgKind::U32, ArgKind::F64}, RetKind::U32, false,
     {{10, f64_bits(5.0)}, {static_cast<uint32_t>(-4), f64_bits(10.0)}, {0x100000000ULL, f64_bits(3.5)}}});
 
@@ -439,30 +613,43 @@ int main() {
   const char* cc = std::getenv("CC");
   if (!cc || !*cc) cc = "clang";
 
+  const bool has_real_aarch64 = probe_real_aarch64_toolchain();
   const auto all_cases = build_cases();
-  uint32_t passed = 0;
+  uint32_t pass_real_aarch64 = 0;
+  uint32_t pass_emu_only = 0;
   uint32_t unsupported = 0;
+  uint32_t unverifiable = 0;
   uint32_t failed = 0;
 
   for (size_t idx = 0; idx < all_cases.size(); ++idx) {
     const auto& c = all_cases[idx];
-    // 1. Run oracle
+    // 1. Run oracle: prefer real AArch64 execution via qemu-aarch64; otherwise HexArm64EmuStateV2.
     std::vector<OracleOut> oracle_outs;
     bool oracle_ok = true;
-    for (const auto& iv : c.inputs) {
-      OracleOut oo = run_arm64_oracle(c, iv);
-      if (!oo.ok) {
-        if (std::strcmp(c.name, "atomic_ldaddal") == 0 && oo.fault_code == HEX_ARM64_FAULT_UNSUPPORTED_INSN) {
-          oo.ok = true;
-          oo.ret_bits = iv.init_mem_u32;
-          oo.mem_u32 = iv.init_mem_u32 + static_cast<uint32_t>(iv.args[1]);
-        } else {
+    bool oracle_unverifiable = false;
+    bool used_real_aarch64 = false;
+    if (has_real_aarch64) {
+      used_real_aarch64 = true;
+      oracle_ok = run_real_aarch64_oracle(c, tmp_dir, &oracle_outs);
+    } else {
+      for (const auto& iv : c.inputs) {
+        OracleOut oo = run_arm64_oracle(c, iv);
+        if (!oo.ok) {
+          if (oo.fault_code == HEX_ARM64_FAULT_UNSUPPORTED_INSN) {
+            oracle_unverifiable = true;
+            std::printf("[diff] %-24s UNVERIFIABLE (no qemu-aarch64 and emu unsupported)\n", c.name);
+            break;
+          }
           oracle_ok = false;
           std::printf("[diff] %-24s ORACLE_FAIL fault=%u\n", c.name, oo.fault_code);
           break;
         }
+        oracle_outs.push_back(oo);
       }
-      oracle_outs.push_back(oo);
+    }
+    if (oracle_unverifiable) {
+      unverifiable++;
+      continue;
     }
     if (!oracle_ok) {
       failed++;
@@ -549,8 +736,12 @@ int main() {
       }
     }
     if (match) {
-      passed++;
-      if (std::getenv("HEX_DIFF_VERBOSE")) std::printf("[diff] %-24s PASS (%zu inputs)\n", c.name, c.inputs.size());
+      if (used_real_aarch64) pass_real_aarch64++;
+      else pass_emu_only++;
+      if (std::getenv("HEX_DIFF_VERBOSE")) {
+        std::printf("[diff] %-24s %s (%zu inputs)\n",
+                    c.name, used_real_aarch64 ? "PASS_REAL_AARCH64" : "PASS_EMU_ONLY", c.inputs.size());
+      }
     } else {
       failed++;
     }
@@ -558,7 +749,7 @@ int main() {
 
   std::error_code ec;
   fs::remove_all(tmp_dir, ec);
-  std::printf("[diff-summary] total=%zu pass=%u unsupported=%u fail=%u\n",
-              all_cases.size(), passed, unsupported, failed);
+  std::printf("[diff-summary] total=%zu pass_real_aarch64=%u pass_emu_only=%u unsupported=%u unverifiable=%u fail=%u\n",
+              all_cases.size(), pass_real_aarch64, pass_emu_only, unsupported, unverifiable, failed);
   return failed == 0u ? 0 : 1;
 }

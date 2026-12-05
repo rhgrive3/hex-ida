@@ -356,9 +356,18 @@ int main(void) {
   rows.push(row);
 }
 const summary = Object.fromEntries([...new Set(rows.map(r=>r.result))].map(key=>[key,rows.filter(r=>r.result===key).length]));
-const output = {root,work,summary,rows};
+const executedMatch = rows.filter(r => r.result === 'match').length;
+const failClosed = rows.filter(r => r.result === 'fail-closed').length;
+const explicitLoss = rows.filter(r => r.result === 'explicit-loss').length;
+const unverifiable = rows.filter(r => r.result === 'unverifiable').length;
+const nonExecutable = new Set(['fail-closed', 'explicit-loss', 'unqualified-exclusive', 'unqualified-architectural-state', 'unverifiable']);
+const executableTotal = rows.filter(r => !nonExecutable.has(r.result)).length;
+const failureResults = new Set(['mismatch', 'compile-or-execute-failed', 'not-emitted', 'inferred-spurious-return', 'unexpected-failure', 'unqualified-exclusive', 'unqualified-architectural-state']);
+const failures = rows.filter(r => failureResults.has(r.result)).length;
+const strictBreakdown = { executedMatch, executableTotal, failClosed, explicitLoss, failures, unverifiable };
+const output = {root,work,summary:{...summary,...strictBreakdown},...strictBreakdown,rows};
 fs.writeFileSync(join(result,'report.json'), JSON.stringify(output,null,2)+'\n');
-console.log(JSON.stringify({root,work,summary}));
+console.log(JSON.stringify({root,work,summary,...strictBreakdown}));
 
 if (process.env.HEX_ORACLE_REQUIRE_PASS === '1') {
   const accepted = new Set(['match','fail-closed','explicit-loss']);

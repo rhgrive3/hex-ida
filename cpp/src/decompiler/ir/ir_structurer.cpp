@@ -1113,13 +1113,13 @@ class CfgStructurer {
 
       if (blk.term_op == TERM_BR) {
         const int32_t nxt = blk.succ_true;
-        if (nxt == stop_block) return true;
         if (loop_exit >= 0 && nxt == loop_exit) {
           CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
           if (!brk || !out.push_back(brk)) return false;
           ++stats_.num_break;
           return true;
         }
+        if (nxt == stop_block) return true;
         if (loop_header >= 0 && nxt == loop_header) {
           CStmt* cont = builder_.make_continue(effective_term_addr(blk), blk.id);
           if (!cont || !out.push_back(cont)) return false;
@@ -1210,6 +1210,12 @@ class CfgStructurer {
           CStmt* ifs = builder_.make_if(ncond, then_blk, nullptr, effective_term_addr(blk), blk.id);
           if (!ifs || !out.push_back(ifs)) return false;
           ++stats_.num_if;
+          if (loop_exit >= 0 && merge == loop_exit && merge == stop_block) {
+            CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
+            if (!brk || !out.push_back(brk)) return false;
+            ++stats_.num_break;
+            return true;
+          }
           cur = merge;
           continue;
         }
@@ -1226,6 +1232,12 @@ class CfgStructurer {
           CStmt* ifs = builder_.make_if(blk.cond, then_blk, nullptr, effective_term_addr(blk), blk.id);
           if (!ifs || !out.push_back(ifs)) return false;
           ++stats_.num_if;
+          if (loop_exit >= 0 && merge == loop_exit && merge == stop_block) {
+            CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
+            if (!brk || !out.push_back(brk)) return false;
+            ++stats_.num_break;
+            return true;
+          }
           cur = merge;
           continue;
         }
@@ -1254,6 +1266,13 @@ class CfgStructurer {
         CStmt* ifs = builder_.make_if(blk.cond, then_blk, else_blk, effective_term_addr(blk), blk.id);
         if (!ifs || !out.push_back(ifs)) return false;
         ++stats_.num_if;
+        if (loop_exit >= 0 && merge == loop_exit && merge == stop_block &&
+            (then_stmts.empty() || !else_blk)) {
+          CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
+          if (!brk || !out.push_back(brk)) return false;
+          ++stats_.num_break;
+          return true;
+        }
         cur = merge;
         continue;
       }

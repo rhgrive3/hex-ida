@@ -394,13 +394,21 @@ test('Independent AAPCS64 & Darwin ARM64 specification oracle checks (long doubl
   assert.equal(sret24.hiddenResultPointer, 'x8');
 });
 
-test('WASM === JS 166/166 conformance (fail-closed, requires WASM ABI classifier export)', () => {
+test('WASM === JS 166/166 conformance (fail-closed, requires WASM ABI classifier export)', (t) => {
   let wasmExports = loadWasmExports();
   let classifierExport = findWasmClassifierExport(wasmExports);
+  let sourceKind = process.env.HEX_TEST_STANDALONE_WASM ? 'standalone-env-wasm' : 'bundled-hex-engine-wasm';
   if (!classifierExport && !process.env.HEX_TEST_STANDALONE_WASM) {
+    if (process.env.HEX_REQUIRE_BUNDLED_ABI_WASM === '1') {
+      assert.fail(
+        `Bundled hex_engine.wasm missing ABI classifier export (expected one of: ${WASM_ABI_CLASSIFIER_EXPORT_CANDIDATES.join(', ')})`,
+      );
+    }
+    sourceKind = 'standalone-compiled-abi-wasm';
     wasmExports = compileStandaloneAbiWasmExports();
     classifierExport = findWasmClassifierExport(wasmExports);
   }
+  t.diagnostic(`WASM ABI conformance source=${sourceKind} export=${classifierExport?.name ?? 'none'}`);
 
   assert.ok(wasmExports, 'Bundled hex_engine.wasm exports must be loaded for WASM === JS conformance');
   assert.ok(

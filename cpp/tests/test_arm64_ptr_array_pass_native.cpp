@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace {
 
@@ -195,6 +196,45 @@ int main() {
   test_array_subscript_and_deref_rewrites();
   test_c11_and_gcc14_safety_protections();
   test_ida_pseudo_types_safe_skip();
+  // Swapped integer + pointer operands must NEVER emit `((T *)int_var)[ptr_var]`
+  {
+    char out_buf[4096];
+    uint32_t olen = 0u;
+    const char* s1 =
+        "void f(void *t7, uint64_t t6) {\n"
+        "    *(uint8_t *)(t6 + t7) = 0;\n"
+        "}\n";
+    const auto st1 = rewrite_typed_pointers_c_ex(
+        s1, static_cast<uint32_t>(std::strlen(s1)), out_buf, sizeof(out_buf), &olen, true);
+    if (st1 == PtrArrayRewriteStatus::Rewritten) {
+      const std::string res1(out_buf, olen);
+      assert(res1.find("((uint8_t *)t6)[t7]") == std::string::npos);
+      assert(res1.find("((uint8_t *)t7)[t6]") != std::string::npos);
+    }
+    const char* s1_multi =
+        "void f_multi(void) {\n"
+        "    void *v1, *t1, *t5, *t7, *t9;\n"
+        "    uint64_t t6, t8;\n"
+        "    *(uint8_t *)((uintptr_t)t6 + t7) = 0;\n"
+        "}\n";
+    const auto st1m = rewrite_typed_pointers_c_ex(
+        s1_multi, static_cast<uint32_t>(std::strlen(s1_multi)), out_buf, sizeof(out_buf), &olen, true);
+    if (st1m == PtrArrayRewriteStatus::Rewritten) {
+      const std::string res1m(out_buf, olen);
+      assert(res1m.find("((uint8_t *)t6)[t7]") == std::string::npos);
+      assert(res1m.find("((uint8_t *)t7)[t6]") != std::string::npos);
+    }
+    const char* s2 =
+        "void g(void *v34, int64_t v36) {\n"
+        "    *(uint8_t *)((uintptr_t)v36 + v34) = 1;\n"
+        "}\n";
+    const auto st2 = rewrite_typed_pointers_c_ex(
+        s2, static_cast<uint32_t>(std::strlen(s2)), out_buf, sizeof(out_buf), &olen, true);
+    if (st2 == PtrArrayRewriteStatus::Rewritten) {
+      const std::string res2(out_buf, olen);
+      assert(res2.find("((uint8_t *)v36)[v34]") == std::string::npos);
+    }
+  }
   test_status_codes_and_error_handling();
   std::puts("test_arm64_ptr_array_pass_native: PASS");
   return 0;

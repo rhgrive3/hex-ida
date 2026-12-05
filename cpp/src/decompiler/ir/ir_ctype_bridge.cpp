@@ -37,6 +37,8 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
     case TypeKind::DOUBLE:
       if (t.bit_width == 64u || t.bit_width == 0u) {
         out = CType::f(64u);
+      } else if (t.bit_width == 128u) {
+        out = CType::custom(builder.clone_str(hex::StringView("long double", 11u)), 128u);
       } else {
         return CType::unknown();
       }
@@ -92,6 +94,15 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
     }
 
     case TypeKind::VEC:
+      if (t.bit_width == 128u) {
+        out = CType::u(128u);
+      } else if (t.bit_width == 64u) {
+        out = CType::u(64u);
+      } else {
+        return CType::unknown();
+      }
+      break;
+
     default:
       return CType::unknown();
   }

@@ -1219,7 +1219,35 @@ HexStatus propagate_ssa_types(
         const HexTypeId param_hid = sig.param_hex_types[k];
         if (param_hid == 0u || hex_type_is_none(param_hid) != 0u) continue;
         const IrType pty = from_hex_type_id(param_hid, env.til_view);
-        if (!pty.is_unknown() && ctx.valid_val(meta->arg_ssa_ids[k])) {
+        if (pty.is_unknown()) continue;
+        const uint32_t pc = meta->arg_piece_counts[k] < kIrCallMaxPieces
+                                ? meta->arg_piece_counts[k]
+                                : kIrCallMaxPieces;
+        if (pc > 1u) {
+          if ((pty.kind == TypeKind::INT_N || pty.kind == TypeKind::UINT_N) &&
+              pty.bit_width == 128u && pc == 2u) {
+            for (uint32_t p = 0u; p < 2u; ++p) {
+              const IrType half_ty = (p == 1u && pty.kind == TypeKind::INT_N)
+                                         ? IrType::int_n(64u)
+                                         : IrType::uint_n(64u);
+              if (ctx.valid_val(meta->arg_piece_ssa_ids[k][p]) &&
+                  ctx.constrain(meta->arg_piece_ssa_ids[k][p], half_ty, TypeSource::TIL)) {
+                ++ctx.stats.seeds_applied;
+              }
+            }
+          } else if (is_float_like(pty) || pty.kind == TypeKind::VEC) {
+            for (uint32_t p = 0u; p < pc; ++p) {
+              if (ctx.valid_val(meta->arg_piece_ssa_ids[k][p]) &&
+                  ctx.constrain(meta->arg_piece_ssa_ids[k][p], pty, TypeSource::TIL)) {
+                ++ctx.stats.seeds_applied;
+              }
+            }
+          } else if (ctx.valid_val(meta->arg_ssa_ids[k])) {
+            if (ctx.constrain(meta->arg_ssa_ids[k], pty, TypeSource::TIL)) {
+              ++ctx.stats.seeds_applied;
+            }
+          }
+        } else if (ctx.valid_val(meta->arg_ssa_ids[k])) {
           if (ctx.constrain(meta->arg_ssa_ids[k], pty, TypeSource::TIL)) {
             ++ctx.stats.seeds_applied;
           }
@@ -1252,14 +1280,47 @@ HexStatus propagate_ssa_types(
             ca.location == hex::abi::ArgLocation::UNSUPPORTED || ca.partial) {
           break;  // Fail closed: cannot reliably map subsequent register slots.
         }
-        if (ca.location == hex::abi::ArgLocation::REGISTER && ca.reg_count == 1u) {
-          uint32_t val_id = snap_reg_val(snap, ca.regs[0]);
-          if (val_id == kNoVal && snap == nullptr && ca.regs[0].bank == hex::abi::RegBank::GP) {
-            val_id = inline_gp_arg(ins, ca.regs[0].index);
-          }
-          const IrType& pty = param_types[ca.index];
-          if (!pty.is_unknown() && ctx.valid_val(val_id)) {
-            if (ctx.constrain(val_id, pty, TypeSource::TIL)) ++ctx.stats.seeds_applied;
+        const IrType& pty = param_types[ca.index];
+        if (!pty.is_unknown() &&
+            (ca.location == hex::abi::ArgLocation::REGISTER ||
+             ca.location == hex::abi::ArgLocation::REGISTERS)) {
+          if (ca.reg_count == 1u) {
+            uint32_t val_id = snap_reg_val(snap, ca.regs[0]);
+            if (val_id == kNoVal && snap == nullptr && ca.regs[0].bank == hex::abi::RegBank::GP) {
+              val_id = inline_gp_arg(ins, ca.regs[0].index);
+            }
+            if (ctx.valid_val(val_id) && ctx.constrain(val_id, pty, TypeSource::TIL)) {
+              ++ctx.stats.seeds_applied;
+            }
+          } else if (ca.reg_count == 2u && ca.regs[0].bank == hex::abi::RegBank::GP &&
+                     ca.regs[1].bank == hex::abi::RegBank::GP &&
+                     (pty.kind == TypeKind::INT_N || pty.kind == TypeKind::UINT_N) &&
+                     pty.bit_width == 128u) {
+            for (uint32_t p = 0u; p < 2u; ++p) {
+              const uint32_t val_id = snap_reg_val(snap, ca.regs[p]);
+              const IrType half_ty = (p == 1u && pty.kind == TypeKind::INT_N)
+                                         ? IrType::int_n(64u)
+                                         : IrType::uint_n(64u);
+              if (ctx.valid_val(val_id) && ctx.constrain(val_id, half_ty, TypeSource::TIL)) {
+                ++ctx.stats.seeds_applied;
+              }
+            }
+          } else if (ca.abi_class == hex::abi::AbiClass::HFA ||
+                     ca.abi_class == hex::abi::AbiClass::HVA) {
+            IrType elem_ty = pty;
+            if (!is_float_like(elem_ty) && elem_ty.kind != TypeKind::VEC) {
+              if (ca.abi_class == hex::abi::AbiClass::HFA) {
+                elem_ty = (ca.element_bits == 32u) ? IrType::float32(32u) : IrType::float64();
+              } else {
+                elem_ty = IrType::vec(ca.element_bits > 0u ? static_cast<uint16_t>(ca.element_bits) : 128u);
+              }
+            }
+            for (uint32_t p = 0u; p < ca.reg_count && p < hex::abi::kMaxClassifierPieces; ++p) {
+              const uint32_t val_id = snap_reg_val(snap, ca.regs[p]);
+              if (ctx.valid_val(val_id) && ctx.constrain(val_id, elem_ty, TypeSource::TIL)) {
+                ++ctx.stats.seeds_applied;
+              }
+            }
           }
         }
       }

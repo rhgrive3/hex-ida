@@ -1,0 +1,383 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "decompiler/ir/ir_c_backend.hpp"
+#include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/ir/ir_ssa_call_abi.hpp"
+
+using namespace hex::decompiler::ir;
+
+namespace {
+
+static uint32_t g_checks = 0u;
+
+#define CHECK(cond)                                                              \
+  do {                                                                           \
+    ++g_checks;                                                                  \
+    if (!(cond)) {                                                               \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
+      std::exit(1);                                                              \
+    }                                                                            \
+  } while (0)
+
+static bool contains_str(const char* hay, const char* needle) {
+  return hay != nullptr && std::strstr(hay, needle) != nullptr;
+}
+
+static uint32_t count_substr(const char* hay, const char* needle) {
+  const size_t nlen = std::strlen(needle);
+  if (!hay || nlen == 0u) return 0u;
+  uint32_t cnt = 0u;
+  const char* p = hay;
+  while ((p = std::strstr(p, needle)) != nullptr) {
+    ++cnt;
+    p += nlen;
+  }
+  return cnt;
+}
+
+static IrInst make_inst(IrOp op, uint32_t blk, uint64_t pc, uint8_t reg_class,
+                        uint8_t slot, uint8_t width) {
+  IrInst ins{};
+  ins.op = op;
+  ins.block = blk;
+  ins.pc = pc;
+  ins.reg_class = reg_class;
+  ins.slot = slot;
+  ins.width = width;
+  ins.src0 = kNoVal;
+  ins.src1 = kNoVal;
+  ins.src2 = kNoVal;
+  ins.mem_token = kNoVal;
+  return ins;
+}
+
+static void test_hfa_and_struct_packed_call_args_and_sret_x8() {
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  // Synthetic SSA function calling sub_2000(x8_sret_buf, float4_hfa(v0..v3), struct16(x0, x1))
+  IrInst insts[16]{};
+  insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 8u, 64u);
+  insts[1] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0 + 0u, 32u);
+  insts[2] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0 + 1u, 32u);
+  insts[3] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0 + 2u, 32u);
+  insts[4] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0 + 3u, 32u);
+  insts[5] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 0u, 64u);
+  insts[6] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 1u, 64u);
+  insts[7] = make_inst(OP_CALL, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[7].imm = 0x2000ULL;
+  insts[8] = make_inst(OP_CONST, 0u, 0x1008ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[8].imm = 0ULL;
+  uint32_t inst_count = 9u;
+
+  uint64_t block_addrs[1] = {0x1000ULL};
+  BlockTerm terms[1]{};
+  terms[0].op = TERM_RET;
+  terms[0].val = 8u;
+  terms[0].succ_true = -1;
+  terms[0].succ_false = -1;
+
+  SsaCallSite site{};
+  site.call_inst_id = 7u;
+  site.target = 0x2000ULL;
+  site.has_proto = true;
+  site.abi.uses_x8_sret = true;
+  site.sret_value_id = 0u;
+  site.arg_count = 2u;
+  site.abi.arg_count = 2u;
+
+  // Arg 0: HFA float[4] in v0..v3
+  site.abi.args[0].kind = hex::decomp::ir::CallArgBindingKind::REG_MULTI;
+  site.abi.args[0].reg_count = 4u;
+  site.abi.args[0].bits = 128u;
+  site.abi.args[0].bytes = 16u;
+  site.abi.args[0].is_hfa = true;
+  site.abi.args[0].is_aggregate = true;
+  site.abi.args[0].is_fp = true;
+  site.abi.args[0].elem_count = 4u;
+  site.abi.args[0].elem_bits = 32u;
+  for (uint8_t p = 0u; p < 4u; ++p) {
+    site.abi.args[0].regs[p] = hex::abi::RegRef{hex::abi::RegBank::FP, p};
+    site.arg_piece_value_ids[0][p] = 1u + p;
+  }
+  site.arg_value_ids[0] = 1u;
+
+  // Arg 1: 16B struct in x0..x1
+  site.abi.args[1].kind = hex::decomp::ir::CallArgBindingKind::REG_PAIR;
+  site.abi.args[1].reg_count = 2u;
+  site.abi.args[1].bits = 128u;
+  site.abi.args[1].bytes = 16u;
+  site.abi.args[1].is_aggregate = true;
+  site.abi.args[1].regs[0] = hex::abi::RegRef{hex::abi::RegBank::GP, 0u};
+  site.abi.args[1].regs[1] = hex::abi::RegRef{hex::abi::RegBank::GP, 1u};
+  site.arg_piece_value_ids[1][0] = 5u;
+  site.arg_piece_value_ids[1][1] = 6u;
+  site.arg_value_ids[1] = 5u;
+
+  site.abi.ret.kind = hex::decomp::ir::CallReturnKind::SRET_X8;
+  site.abi.ret.sret_reg = 8u;
+
+  SsaCallAbiTable abi_table{};
+  abi_table.sites = &site;
+  abi_table.count = 1u;
+
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &inst_count;
+  in.inst_cap = 16u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = block_addrs;
+  in.call_abi = &abi_table;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = 0x1000ULL;
+  cfg.ret_type = CType::u(64u);
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  const char* c = res.printed.text;
+  CHECK(c != nullptr && res.printed.text_len > 0u);
+  CHECK(contains_str(c, "__hex_pack_hfa("));
+  CHECK(contains_str(c, "__hex_pack_struct("));
+  CHECK(contains_str(c, "sub_2000("));
+  CHECK(contains_str(c, ", __hex_pack_hfa("));
+  CHECK(contains_str(c, ", __hex_pack_struct("));
+}
+
+static void test_gpr2_and_hfa_return_types() {
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  IrInst insts[8]{};
+  insts[0] = make_inst(OP_CALL, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[0].imm = 0x3000ULL;
+  insts[1] = make_inst(OP_CALL, 0u, 0x1004ULL, REG_CLASS_VEC, kSlotV0, 64u);
+  insts[1].imm = 0x4000ULL;
+  uint32_t inst_count = 2u;
+
+  uint64_t block_addrs[1] = {0x1000ULL};
+  BlockTerm terms[1] = {{TERM_RET, 64u, 0u, 0u, 0u, -1, -1, 0x1008ULL}};
+
+  SsaCallSite sites[2]{};
+  sites[0].call_inst_id = 0u;
+  sites[0].target = 0x3000ULL;
+  sites[0].has_proto = true;
+  sites[0].abi.ret.kind = hex::decomp::ir::CallReturnKind::GPR2;
+  sites[0].abi.ret.bits = 128u;
+  sites[0].abi.ret.is_signed = false;
+
+  sites[1].call_inst_id = 1u;
+  sites[1].target = 0x4000ULL;
+  sites[1].has_proto = true;
+  sites[1].abi.ret.kind = hex::decomp::ir::CallReturnKind::HFA_HVA;
+  sites[1].abi.ret.bits = 128u;
+  sites[1].abi.ret.is_hfa = true;
+  sites[1].abi.ret.is_aggregate = true;
+  sites[1].abi.ret.elem_count = 4u;
+  sites[1].abi.ret.elem_bits = 32u;
+
+  SsaCallAbiTable abi_table{};
+  abi_table.sites = sites;
+  abi_table.count = 2u;
+
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &inst_count;
+  in.inst_cap = 8u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = block_addrs;
+  in.call_abi = &abi_table;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = 0x1000ULL;
+  cfg.ret_type = CType::u(128u);
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  const char* c = res.printed.text;
+  CHECK(c != nullptr && res.printed.text_len > 0u);
+  CHECK(contains_str(c, "unsigned __int128"));
+  CHECK(contains_str(c, "hex_hfa_f32x4_t"));
+}
+
+static void test_ccmp_flags_and_shrink_wrapped_callee_saved() {
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  // Block 0:
+  //   0: OP_PARAM x0
+  //   1: OP_CALLEE_SAVED x27 (spill-only into stack_frame)
+  //   2: OP_PARAM sp
+  //   3: OP_CONST 0
+  //   4: OP_CONST 1
+  //   5: OP_FLAG_SUB(x0, 0)
+  //   6: OP_FLAG_SUB(x0, 1)
+  //   7: OP_CONST 4 (nzcv Z=1 fallback -> false for NE)
+  //   8: OP_SELECT(flags=5, true_flags=6, false_nzcv=7, subop=NE)  // CCMP
+  //   9: OP_MEM_STORE(sp, x27)
+  //  10: OP_CONST 42 (ret)
+  IrInst insts[16]{};
+  insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[1] = make_inst(OP_CALLEE_SAVED, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 27u, 64u);
+  insts[2] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_SP, kSlotSP, 64u);
+  insts[3] = make_inst(OP_CONST, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+  insts[3].imm = 0ULL;
+  insts[4] = make_inst(OP_CONST, 0u, 0x1008ULL, REG_CLASS_GP, kSlotX0 + 10u, 64u);
+  insts[4].imm = 1ULL;
+  insts[5] = make_inst(OP_FLAG_SUB, 0u, 0x100CULL, REG_CLASS_FLAGS, kSlotFlags, 32u);
+  insts[5].src0 = 0u;
+  insts[5].src1 = 3u;
+  insts[6] = make_inst(OP_FLAG_SUB, 0u, 0x1010ULL, REG_CLASS_FLAGS, kSlotFlags, 32u);
+  insts[6].src0 = 0u;
+  insts[6].src1 = 4u;
+  insts[7] = make_inst(OP_CONST, 0u, 0x1014ULL, REG_CLASS_GP, kSlotX0 + 11u, 32u);
+  insts[7].imm = 4ULL;
+  insts[8] = make_inst(OP_SELECT, 0u, 0x1018ULL, REG_CLASS_FLAGS, kSlotFlags, 32u);
+  insts[8].src0 = 5u;
+  insts[8].src1 = 6u;
+  insts[8].src2 = 7u;
+  insts[8].subop = 1u;  // NE
+  insts[9] = make_inst(OP_MEM_STORE, 0u, 0x101CULL, REG_CLASS_MEM, 0u, 64u);
+  insts[9].src0 = 2u;
+  insts[9].src1 = 1u;
+  insts[9].mem_bytes = 8u;
+  insts[10] = make_inst(OP_CONST, 1u, 0x1020ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[10].imm = 42ULL;
+  uint32_t inst_count = 11u;
+
+  uint64_t block_addrs[3] = {0x1000ULL, 0x1020ULL, 0x1024ULL};
+  BlockTerm terms[3]{};
+  terms[0].op = TERM_COND_FLAG;
+  terms[0].val = 8u;
+  terms[0].cond = 1u;  // NE
+  terms[0].succ_true = 1;
+  terms[0].succ_false = 2;
+  terms[1].op = TERM_RET;
+  terms[1].val = 10u;
+  terms[1].succ_true = -1;
+  terms[1].succ_false = -1;
+  terms[2].op = TERM_RET;
+  terms[2].val = 3u;
+  terms[2].succ_true = -1;
+  terms[2].succ_false = -1;
+
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &inst_count;
+  in.inst_cap = 16u;
+  in.block_terms = terms;
+  in.block_count = 3u;
+  in.entry_block = 0u;
+  in.block_addrs = block_addrs;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = 0x1000ULL;
+  cfg.ret_type = CType::u(64u);
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  CHECK(res.unhandled_op_count == 0u);
+  CHECK(res.undeclared_ref_count == 0u);
+  const char* c = res.printed.text;
+  CHECK(c != nullptr && res.printed.text_len > 0u);
+  CHECK(!contains_str(c, "in_x27"));
+  CHECK(contains_str(c, "&&"));
+}
+
+
+static void test_128bit_q_reg_ldp_stp_ldr_str_no_double_truncation() {
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  // Simulate: ldp q0, q1, [x1]; stp q0, q1, [x0]; ldr q0, [x1, #32]; str q0, [x0, #32]
+  IrInst insts[16]{};
+  insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 0u, 64u);
+  insts[1] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 1u, 64u);
+  insts[2] = make_inst(OP_CONST, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+  insts[2].imm = 16ULL;
+  insts[3] = make_inst(OP_ADD, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0 + 9u, 64u);
+  insts[3].src0 = 1u;
+  insts[3].src1 = 2u;
+  insts[4] = make_inst(OP_ADD, 0u, 0x1008ULL, REG_CLASS_GP, kSlotX0 + 10u, 64u);
+  insts[4].src0 = 0u;
+  insts[4].src1 = 2u;
+  insts[5] = make_inst(OP_CONST, 0u, 0x100CULL, REG_CLASS_GP, kSlotX0 + 11u, 64u);
+  insts[5].imm = 32ULL;
+  insts[6] = make_inst(OP_ADD, 0u, 0x100CULL, REG_CLASS_GP, kSlotX0 + 11u, 64u);
+  insts[6].src0 = 1u;
+  insts[6].src1 = 5u;
+  insts[7] = make_inst(OP_ADD, 0u, 0x1010ULL, REG_CLASS_GP, kSlotX0 + 12u, 64u);
+  insts[7].src0 = 0u;
+  insts[7].src1 = 5u;
+
+  auto make_q_load = [&](uint64_t pc, uint32_t addr) {
+    IrInst ld = make_inst(OP_MEM_LOAD, 0u, pc, REG_CLASS_VEC, kSlotV0, 128u);
+    ld.src0 = addr;
+    ld.mem_bytes = 16u;
+    ld.mem_flags = IR_MEM_FP_SIMD;
+    ld.vec_subview = VEC_SUB_Q;
+    return ld;
+  };
+  auto make_q_store = [&](uint64_t pc, uint32_t addr, uint32_t val) {
+    IrInst st = make_inst(OP_MEM_STORE, 0u, pc, REG_CLASS_MEM, 0u, 128u);
+    st.src0 = addr;
+    st.src1 = val;
+    st.mem_bytes = 16u;
+    st.mem_flags = IR_MEM_FP_SIMD;
+    st.vec_subview = VEC_SUB_Q;
+    return st;
+  };
+
+  insts[8] = make_q_load(0x1004ULL, 1u);   // ldp q0
+  insts[9] = make_q_load(0x1004ULL, 3u);   // ldp q1
+  insts[10] = make_q_store(0x1008ULL, 0u, 8u);   // stp q0
+  insts[11] = make_q_store(0x1008ULL, 4u, 9u);   // stp q1
+  insts[12] = make_q_load(0x100CULL, 6u);        // ldr q0, [x1, #32]
+  insts[13] = make_q_store(0x1010ULL, 7u, 12u);  // str q0, [x0, #32]
+  uint32_t inst_count = 14u;
+
+  uint64_t block_addrs[1] = {0x1000ULL};
+  BlockTerm terms[1] = {{TERM_RET, 64u, 0u, 0u, 0u, -1, -1, 0x1014ULL}};
+
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &inst_count;
+  in.inst_cap = 16u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = block_addrs;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = 0x1000ULL;
+  cfg.ret_type = CType::void_t();
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  const char* c = res.printed.text;
+  CHECK(c != nullptr && res.printed.text_len > 0u);
+  CHECK(!contains_str(c, "double"));
+  CHECK(count_substr(c, "unsigned __int128") >= 6u);
+}
+
+}  // namespace
+
+int main() {
+  test_hfa_and_struct_packed_call_args_and_sret_x8();
+  test_gpr2_and_hfa_return_types();
+  test_ccmp_flags_and_shrink_wrapped_callee_saved();
+  test_128bit_q_reg_ldp_stp_ldr_str_no_double_truncation();
+
+  std::printf("[PASS] test_ir_c_abi_restoration_native (%u checks)\n", g_checks);
+  return 0;
+}

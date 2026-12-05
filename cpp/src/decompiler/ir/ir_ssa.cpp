@@ -567,7 +567,8 @@ static void collect_block_slot_defs(
         mark_vec(d.rd);
         break;
       case DEC_FP_CVT_INT:
-        if (d.subop == FP_SCVTF || d.subop == FP_UCVTF) mark_vec(d.rd);
+        if (d.subop == FP_SCVTF || d.subop == FP_UCVTF ||
+            d.subop >= FP_SCVTF_VEC) mark_vec(d.rd);
         else mark_gp(d.rd);
         break;
       case DEC_FP_MOV:
@@ -649,6 +650,7 @@ HexStatus build_arm64_ssa(
   // Do not add a definition or PHI budget to functions without exclusives.
   out->num_slots = kSlotExclusiveMonitor;
   out->call_arg_roots = opts.call_arg_roots;
+  out->call_arg_roots_v2 = opts.call_arg_roots_v2;
   out->call_arg_roots_user = opts.call_arg_roots_user;
   out->preserve_unprototyped_call_args = opts.preserve_unprototyped_call_args;
 
@@ -2372,6 +2374,23 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_FP_BINOP: {
+              if (d.subop == FP_FABD) {
+                IrInst diff = make_base_inst(OP_FP_SUB, d.width, b, d.pc);
+                diff.reg_class = REG_CLASS_VEC;
+                diff.vec_subview = d.vec_subview;
+                diff.src0 = read_vec(d.rn, 64u);
+                diff.src1 = read_vec(d.rm, 64u);
+                const uint32_t diff_id = add_inst(*out, diff);
+                if (diff_id == kNoVal) return HEX_ERR_OOM;
+                IrInst abs_ins = make_base_inst(OP_FP_ABS, d.width, b, d.pc);
+                abs_ins.reg_class = REG_CLASS_VEC;
+                abs_ins.vec_subview = d.vec_subview;
+                abs_ins.src0 = diff_id;
+                const uint32_t res = add_inst(*out, abs_ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+                break;
+              }
               const IrOp fop = (d.subop == FP_MUL) ? OP_FP_MUL
                              : (d.subop == FP_DIV) ? OP_FP_DIV
                              : (d.subop == FP_ADD) ? OP_FP_ADD : OP_FP_SUB;
@@ -2428,6 +2447,50 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_FP_CVT_INT: {
+              if (d.subop >= FP_SCVTF_VEC) {
+                const bool to_fp_vec = (d.subop == FP_SCVTF_VEC || d.subop == FP_UCVTF_VEC);
+                if (to_fp_vec) {
+                  IrInst to_gp = make_base_inst(OP_FP_MOV, d.width, b, d.pc);
+                  to_gp.subop = FP_MOV_TO_GP;
+                  to_gp.reg_class = REG_CLASS_GP;
+                  to_gp.vec_subview = d.vec_subview;
+                  to_gp.imm = d.aux;
+                  to_gp.src0 = read_vec(d.rn, d.aux);
+                  const uint32_t gp_bits = add_inst(*out, to_gp);
+                  if (gp_bits == kNoVal) return HEX_ERR_OOM;
+
+                  const IrOp cvt_op = (d.subop == FP_SCVTF_VEC) ? OP_FP_SCVTF : OP_FP_UCVTF;
+                  IrInst cvt = make_base_inst(cvt_op, d.width, b, d.pc);
+                  cvt.reg_class = REG_CLASS_VEC;
+                  cvt.vec_subview = d.vec_subview;
+                  cvt.imm = d.aux;
+                  cvt.src0 = gp_bits;
+                  const uint32_t res = add_inst(*out, cvt);
+                  if (res == kNoVal) return HEX_ERR_OOM;
+                  if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+                } else {
+                  const IrOp cvt_op = (d.subop == FP_FCVTZS_VEC) ? OP_FP_FCVTZS : OP_FP_FCVTZU;
+                  IrInst cvt = make_base_inst(cvt_op, d.width, b, d.pc);
+                  cvt.reg_class = REG_CLASS_GP;
+                  cvt.vec_subview = d.vec_subview;
+                  cvt.imm = d.aux;
+                  cvt.subop = 0u;  // toward-zero truncation
+                  cvt.src0 = read_vec(d.rn, d.aux);
+                  const uint32_t gp_bits = add_inst(*out, cvt);
+                  if (gp_bits == kNoVal) return HEX_ERR_OOM;
+
+                  IrInst from_gp = make_base_inst(OP_FP_MOV, d.width, b, d.pc);
+                  from_gp.subop = FP_MOV_FROM_GP;
+                  from_gp.reg_class = REG_CLASS_VEC;
+                  from_gp.vec_subview = d.vec_subview;
+                  from_gp.imm = d.width;
+                  from_gp.src0 = gp_bits;
+                  const uint32_t res = add_inst(*out, from_gp);
+                  if (res == kNoVal) return HEX_ERR_OOM;
+                  if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+                }
+                break;
+              }
               const bool to_fp = (d.subop == FP_SCVTF || d.subop == FP_UCVTF);
               const IrOp fop = (d.subop == FP_SCVTF) ? OP_FP_SCVTF
                              : (d.subop == FP_UCVTF) ? OP_FP_UCVTF
@@ -2567,6 +2630,19 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_SIMD_MOVI: {
+              if (d.imm_u == 0ULL) {
+                const bool is_64 = (d.vec_arrangement == ARR_1D || d.vec_arrangement == ARR_2D);
+                const uint8_t fp_w = is_64 ? 64u : 32u;
+                IrInst ins = make_base_inst(OP_FP_MOV, fp_w, b, d.pc);
+                ins.subop = FP_MOV_IMM;
+                ins.reg_class = REG_CLASS_VEC;
+                ins.vec_subview = is_64 ? VEC_SUB_D : VEC_SUB_S;
+                ins.imm = 0ULL;
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+                break;
+              }
               IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
               ins.reg_class = REG_CLASS_VEC;
               ins.vec_subview = d.vec_subview;
@@ -2863,9 +2939,53 @@ HexStatus build_arm64_ssa(
     // an untouched incoming v0, a clobber, and a vector result are not evidence.
     // A value already consumed by a store might merely be a scratch value of a
     // void routine; do not infer a return from that ambiguous register residue.
-    if (!any_x0_written) {
-      hex::ArenaScope ret_scope(arena);
-      const size_t store_words = (static_cast<size_t>(out->num_insts) + 31u) / 32u;
+    hex::ArenaScope ret_scope(arena);
+    const size_t ret_words = (static_cast<size_t>(out->num_insts) + 31u) / 32u;
+    uint32_t* non_ret_used = any_x0_written
+        ? hex::arena_alloc_zeroed<uint32_t>(arena, ret_words)
+        : nullptr;
+    bool try_fp_ret = !any_x0_written;
+    if (any_x0_written && non_ret_used) {
+      auto mark_used = [&](uint32_t id) {
+        for (uint32_t hop = 0u; id < out->num_insts && hop < 64u; ++hop) {
+          non_ret_used[id >> 5u] |= 1u << (id & 31u);
+          if (out->insts[id].op != OP_COPY) break;
+          id = out->insts[id].src0;
+        }
+      };
+      for (uint32_t i = 0u; i < out->num_insts; ++i) {
+        const IrInst& ins = out->insts[i];
+        if (!out->cfg.reachable_mask[ins.block] || ins.op == OP_PHI) continue;
+        if (ins.src0 != kNoVal) mark_used(ins.src0);
+        if (ins.src1 != kNoVal) mark_used(ins.src1);
+        if (ins.src2 != kNoVal) mark_used(ins.src2);
+        if ((ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) && out->call_args) {
+          for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+            const uint32_t a = ins.call_arg_off + k;
+            if (a < out->num_call_args) mark_used(out->call_args[a]);
+          }
+        }
+      }
+      bool all_x0_scratch = true;
+      bool has_ret = false;
+      for (uint32_t b = 0u; b < nb && all_x0_scratch; ++b) {
+        if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+        has_ret = true;
+        uint32_t x0_id = out->terms[b].val;
+        for (uint32_t hop = 0u; x0_id < out->num_insts && hop < 64u; ++hop) {
+          if (out->insts[x0_id].op != OP_COPY) break;
+          x0_id = out->insts[x0_id].src0;
+        }
+        const bool is_scratch = (x0_id >= out->num_insts) ||
+            (out->insts[x0_id].op == OP_PARAM) ||
+            (out->insts[x0_id].op == OP_CALL_CLOBBER) ||
+            (((non_ret_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) != 0u);
+        if (!is_scratch) all_x0_scratch = false;
+      }
+      try_fp_ret = has_ret && all_x0_scratch;
+    }
+    if (try_fp_ret) {
+      const size_t store_words = ret_words;
       uint32_t* stored = hex::arena_alloc_zeroed<uint32_t>(arena, store_words);
       if (stored) {
         for (uint32_t i = 0u; i < out->num_insts; ++i) {
@@ -2883,6 +3003,11 @@ HexStatus build_arm64_ssa(
       bool consistent = stored != nullptr;
       for (uint32_t b = 0u; b < nb && consistent; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+        if (any_x0_written && ret_vec[b] < out->num_insts &&
+            ((non_ret_used[ret_vec[b] >> 5u] >> (ret_vec[b] & 31u)) & 1u) != 0u) {
+          consistent = false;
+          break;
+        }
         // Bounded graph walk: unusual long/large PHI networks stay ambiguous.
         uint32_t defs[128] = {ret_vec[b]};
         uint32_t count = 1u;
@@ -3374,36 +3499,96 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         mark_live(i);
       }
     }
-    auto is_written_unproto_arg = [&](uint32_t v, uint8_t reg_cls, uint32_t reg_idx) -> bool {
-      if (v == kNoVal || v >= ni) return false;
-      const IrInst& def = fn.insts[v];
-      if (def.op == OP_CALL_CLOBBER) return false;
-      if (def.op == OP_PARAM && def.reg_class == reg_cls && def.imm == static_cast<uint64_t>(reg_idx)) {
-        return false;
+    auto resolve_call_root_info = [&](uint32_t cid, const IrInst& call_ins) -> SsaBuildOptions::SsaCallArgRootInfo {
+      SsaBuildOptions::SsaCallArgRootInfo info{};
+      const uint64_t target =
+          (call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u))
+              ? call_ins.imm
+              : 0ULL;
+      if (fn.call_arg_roots_v2 != nullptr &&
+          fn.call_arg_roots_v2(fn.call_arg_roots_user, cid, target, &info)) {
+        return info;
       }
-      return true;
+      if (fn.call_arg_roots != nullptr) {
+        const uint64_t m = fn.call_arg_roots(fn.call_arg_roots_user, cid, target);
+        info.proto_known = (m != 0ULL);
+        info.is_variadic = false;
+        info.reg_mask = m;
+      }
+      return info;
     };
-    if (fn.call_arg_roots != nullptr || fn.preserve_unprototyped_call_args) {
+    auto is_written_unproto_arg = [&](uint32_t root, uint8_t reg_cls, uint32_t reg_idx) -> bool {
+      if (root == kNoVal || root >= ni) return false;
+      uint32_t stack[32];
+      uint32_t visited[32];
+      uint32_t sp = 0u, nvis = 0u;
+      stack[sp++] = root;
+      while (sp > 0u) {
+        const uint32_t v = stack[--sp];
+        if (v == kNoVal || v >= ni) continue;
+        bool seen = false;
+        for (uint32_t j = 0u; j < nvis; ++j) {
+          if (visited[j] == v) { seen = true; break; }
+        }
+        if (seen) continue;
+        if (nvis < 32u) visited[nvis++] = v;
+        const IrInst& def = fn.insts[v];
+        if (def.op == OP_CALL_CLOBBER) continue;
+        if (def.op == OP_PARAM && def.reg_class == reg_cls &&
+            def.imm == static_cast<uint64_t>(reg_idx)) {
+          continue;
+        }
+        if (def.op == OP_COPY && def.src0 != kNoVal) {
+          if (sp >= 32u) return true;
+          stack[sp++] = def.src0;
+          continue;
+        }
+        if (def.op == OP_PHI) {
+          for (uint32_t k = 0u; k < def.phi_cnt; ++k) {
+            const uint32_t pv = fn.phi_args[def.phi_off + k].val;
+            if (pv != kNoVal) {
+              if (sp >= 32u) return true;
+              stack[sp++] = pv;
+            }
+          }
+          continue;
+        }
+        return true;
+      }
+      return false;
+    };
+    if (fn.call_arg_roots_v2 != nullptr || fn.call_arg_roots != nullptr ||
+        fn.preserve_unprototyped_call_args) {
       for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
         const SsaCallRegSnapshot& sn = fn.call_snaps[c];
         if (sn.call_inst >= ni) continue;
         const IrInst& call_ins = fn.insts[sn.call_inst];
         if (call_ins.dead) continue;
         if (!fn.cfg.reachable_mask[call_ins.block]) continue;
-        uint64_t mask = 0ULL;
-        if (fn.call_arg_roots != nullptr) {
-          const uint64_t target =
-              (call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u))
-                  ? call_ins.imm
-                  : 0ULL;
-          mask = fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target);
-        }
-        if (mask != 0ULL) {
+        const SsaBuildOptions::SsaCallArgRootInfo info =
+            resolve_call_root_info(sn.call_inst, call_ins);
+        if (info.proto_known) {
           for (uint32_t i = 0u; i < kCallSnapGpRegs; ++i) {
-            if (mask & (1ULL << i)) mark_live(sn.gp[i]);
+            if (info.reg_mask & (1ULL << i)) mark_live(sn.gp[i]);
           }
           for (uint32_t j = 0u; j < kCallSnapVecRegs; ++j) {
-            if (mask & (1ULL << (SsaBuildOptions::kCallArgRootVecShift + j))) mark_live(sn.vec[j]);
+            if (info.reg_mask & (1ULL << (SsaBuildOptions::kCallArgRootVecShift + j))) {
+              mark_live(sn.vec[j]);
+            }
+          }
+          if (info.is_variadic) {
+            for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
+              if (!(info.reg_mask & (1ULL << r)) &&
+                  is_written_unproto_arg(sn.gp[r], REG_CLASS_GP, r)) {
+                mark_live(sn.gp[r]);
+              }
+            }
+            for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
+              if (!(info.reg_mask & (1ULL << (SsaBuildOptions::kCallArgRootVecShift + v))) &&
+                  is_written_unproto_arg(sn.vec[v], REG_CLASS_VEC, v)) {
+                mark_live(sn.vec[v]);
+              }
+            }
           }
         } else if (fn.preserve_unprototyped_call_args && call_ins.call_arg_cnt == 0u) {
           for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
@@ -3416,23 +3601,18 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       }
     }
 
-    auto call_has_proto_mask = [&](uint32_t cid, const IrInst& ins) -> bool {
-      if (fn.call_arg_roots == nullptr) return false;
-      const uint64_t target =
-          (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) ? ins.imm : 0ULL;
-      return fn.call_arg_roots(fn.call_arg_roots_user, cid, target) != 0ULL;
-    };
     uint32_t wh = 0u;
     while (wh < wt) {
       const uint32_t id = work[wh++];
       const IrInst& ins = fn.insts[id];
-      if (ins.op == OP_CALL && call_has_proto_mask(id, ins)) {
-        // Prototyped call arguments are rooted via call_arg_roots / fn.call_args;
-        // do not unconditionally root legacy src0..src2, which can retain unwritten
-        // entry OP_PARAM(x0..x2) values for 0/1-arg callees (e.g. strlen/malloc).
-      } else if (ins.op == OP_ICALL && call_has_proto_mask(id, ins)) {
-        // Keep indirect call target (src0) live; arguments are rooted via call_arg_roots.
-        mark_live(ins.src0);
+      const bool is_call = (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL);
+      const bool proto_known = is_call && resolve_call_root_info(id, ins).proto_known;
+      if (proto_known) {
+        const bool is_indirect =
+            (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u));
+        if (is_indirect) {
+          mark_live(ins.src0);
+        }
       } else {
         mark_live(ins.src0);
         mark_live(ins.src1);
@@ -3474,42 +3654,85 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     sn.sp = resolve(sn.sp);
   }
 
+  // Clear dead legacy src0..src2 slots on prototyped calls after DCE.
+  for (uint32_t i = 0u; i < ni; ++i) {
+    IrInst& ins = fn.insts[i];
+    if (ins.dead) continue;
+    if (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) {
+      if (ins.src0 != kNoVal && ins.src0 < ni && fn.insts[ins.src0].dead) ins.src0 = kNoVal;
+      if (ins.src1 != kNoVal && ins.src1 < ni && fn.insts[ins.src1].dead) ins.src1 = kNoVal;
+      if (ins.src2 != kNoVal && ins.src2 < ni && fn.insts[ins.src2].dead) ins.src2 = kNoVal;
+    }
+  }
+
   // If preserve_unprototyped_call_args is enabled, materialize written x0..x7 / v0..v7
-  // into fn.call_args for any call that does not already have attached call_args.
+  // into fn.call_args for any call whose prototype is unknown.
   if (fn.preserve_unprototyped_call_args) {
+    auto is_written_live_arg = [&](uint32_t root, uint8_t reg_cls, uint32_t reg_idx) -> bool {
+      if (root == kNoVal || root >= ni || fn.insts[root].dead) return false;
+      uint32_t stack[32];
+      uint32_t visited[32];
+      uint32_t sp = 0u, nvis = 0u;
+      stack[sp++] = root;
+      while (sp > 0u) {
+        const uint32_t v = stack[--sp];
+        if (v == kNoVal || v >= ni) continue;
+        bool seen = false;
+        for (uint32_t j = 0u; j < nvis; ++j) {
+          if (visited[j] == v) { seen = true; break; }
+        }
+        if (seen) continue;
+        if (nvis < 32u) visited[nvis++] = v;
+        const IrInst& def = fn.insts[v];
+        if (def.op == OP_CALL_CLOBBER) continue;
+        if (def.op == OP_PARAM && def.reg_class == reg_cls &&
+            def.imm == static_cast<uint64_t>(reg_idx)) {
+          continue;
+        }
+        if (def.op == OP_COPY && def.src0 != kNoVal) {
+          if (sp >= 32u) return true;
+          stack[sp++] = def.src0;
+          continue;
+        }
+        if (def.op == OP_PHI) {
+          for (uint32_t k = 0u; k < def.phi_cnt; ++k) {
+            const uint32_t pv = fn.phi_args[def.phi_off + k].val;
+            if (pv != kNoVal) {
+              if (sp >= 32u) return true;
+              stack[sp++] = pv;
+            }
+          }
+          continue;
+        }
+        return true;
+      }
+      return false;
+    };
     for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
       const SsaCallRegSnapshot& sn = fn.call_snaps[c];
       if (sn.call_inst >= ni) continue;
       const IrInst& call_ins = fn.insts[sn.call_inst];
       if (call_ins.dead || call_ins.call_arg_cnt > 0u) continue;
-      uint64_t mask = 0ULL;
-      if (fn.call_arg_roots != nullptr) {
-        const uint64_t target =
-            (call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u))
-                ? call_ins.imm
-                : 0ULL;
-        mask = fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target);
+      SsaBuildOptions::SsaCallArgRootInfo info{};
+      const uint64_t target =
+          (call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u))
+              ? call_ins.imm
+              : 0ULL;
+      if (fn.call_arg_roots_v2 != nullptr &&
+          fn.call_arg_roots_v2(fn.call_arg_roots_user, sn.call_inst, target, &info)) {
+        if (info.proto_known) continue;
+      } else if (fn.call_arg_roots != nullptr) {
+        if (fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target) != 0ULL) continue;
       }
-      if (mask != 0ULL) continue;
       uint32_t uargs[16];
       uint32_t ucnt = 0u;
       for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
         const uint32_t v = sn.gp[r];
-        if (v != kNoVal && v < ni && !fn.insts[v].dead &&
-            fn.insts[v].op != OP_CALL_CLOBBER &&
-            !(fn.insts[v].op == OP_PARAM && fn.insts[v].reg_class == REG_CLASS_GP &&
-              fn.insts[v].imm == static_cast<uint64_t>(r))) {
-          uargs[ucnt++] = v;
-        }
+        if (is_written_live_arg(v, REG_CLASS_GP, r)) uargs[ucnt++] = v;
       }
       for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
         const uint32_t id = sn.vec[v];
-        if (id != kNoVal && id < ni && !fn.insts[id].dead &&
-            fn.insts[id].op != OP_CALL_CLOBBER &&
-            !(fn.insts[id].op == OP_PARAM && fn.insts[id].reg_class == REG_CLASS_VEC &&
-              fn.insts[id].imm == static_cast<uint64_t>(v))) {
-          uargs[ucnt++] = id;
-        }
+        if (is_written_live_arg(id, REG_CLASS_VEC, v)) uargs[ucnt++] = id;
       }
       if (ucnt > 0u) {
         const HexStatus st = set_ssa_call_args(arena, fn, sn.call_inst, uargs, ucnt);

@@ -67,6 +67,16 @@ void materialize_call_abi(
   out.ret.sret_reg = classified_ret.hidden_result_ptr_reg;
   out.ret.swift_throws = classified_ret.swift_throws;
   out.ret.swift_error_reg = classified_ret.swift_error_reg;
+  out.ret.is_hfa = (classified_ret.abi_class == hex::abi::AbiClass::HFA);
+  out.ret.is_hva = (classified_ret.abi_class == hex::abi::AbiClass::HVA);
+  out.ret.is_aggregate = classified_ret.aggregate;
+  out.ret.is_fp = (classified_ret.abi_class == hex::abi::AbiClass::FP ||
+                   classified_ret.abi_class == hex::abi::AbiClass::HFA ||
+                   classified_ret.abi_class == hex::abi::AbiClass::HVA ||
+                   classified_ret.abi_class == hex::abi::AbiClass::VECTOR);
+  out.ret.is_signed = (proto.ret.is_signed == hex::abi::TriBool::TRUE_VAL);
+  out.ret.elem_count = classified_ret.members;
+  out.ret.elem_bits = classified_ret.element_bits;
 
   for (uint8_t i = 0u; i < classified_ret.reg_count && i < hex::abi::kMaxClassifierPieces; ++i) {
     out.ret.regs[i] = classified_ret.regs[i];
@@ -100,6 +110,17 @@ void materialize_call_abi(
     b.extension = a.extension;
     b.swift_role = a.swift_role;
     b.ir_value_id = HEX_IR_NONE;
+    b.is_hfa = (a.abi_class == hex::abi::AbiClass::HFA);
+    b.is_hva = (a.abi_class == hex::abi::AbiClass::HVA);
+    b.is_aggregate = a.aggregate;
+    b.is_fp = (a.abi_class == hex::abi::AbiClass::FP ||
+               a.abi_class == hex::abi::AbiClass::HFA ||
+               a.abi_class == hex::abi::AbiClass::HVA ||
+               a.abi_class == hex::abi::AbiClass::VECTOR);
+    b.is_signed = (a.index >= 0 && static_cast<uint32_t>(a.index) < proto.arg_count &&
+                   proto.args != nullptr && proto.args[a.index].is_signed == hex::abi::TriBool::TRUE_VAL);
+    b.elem_count = a.members;
+    b.elem_bits = a.element_bits;
 
     for (uint8_t r = 0u; r < a.reg_count && r < hex::abi::kMaxClassifierPieces; ++r) {
       b.regs[r] = a.regs[r];

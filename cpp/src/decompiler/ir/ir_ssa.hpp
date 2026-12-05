@@ -56,8 +56,16 @@ struct SsaBuildOptions {
   // Called once per OP_CALL / OP_ICALL with a snapshot; target = 0 for OP_ICALL.
   // null (default) = old behavior (snapshots are not roots).
   static constexpr uint32_t kCallArgRootVecShift = 32u;
+  struct SsaCallArgRootInfo {
+    bool proto_known = false;
+    bool is_variadic = false;
+    uint64_t reg_mask = 0ULL;
+  };
   using SsaCallArgRootFn = uint64_t (*)(void* user, uint32_t call_inst_id, uint64_t target);
+  using SsaCallArgRootInfoFn = bool (*)(void* user, uint32_t call_inst_id, uint64_t target,
+                                        SsaCallArgRootInfo* out);
   SsaCallArgRootFn call_arg_roots = nullptr;
+  SsaCallArgRootInfoFn call_arg_roots_v2 = nullptr;
   void* call_arg_roots_user = nullptr;
   // When true, unprototyped calls (no call_arg_roots bits) keep live/written
   // GP (x0..x7) and FP (v0..v7) arguments alive across DCE and attach them
@@ -147,6 +155,7 @@ struct SsaFunction {
 
   // W3a: copied from SsaBuildOptions by build_arm64_ssa() for optimize_arm64_ssa().
   SsaBuildOptions::SsaCallArgRootFn call_arg_roots = nullptr;
+  SsaBuildOptions::SsaCallArgRootInfoFn call_arg_roots_v2 = nullptr;
   void* call_arg_roots_user = nullptr;
   bool preserve_unprototyped_call_args = false;
 

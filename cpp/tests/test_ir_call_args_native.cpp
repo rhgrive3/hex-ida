@@ -608,6 +608,110 @@ static void test_spilled_array_base_load_typed_ptr() {
   CHECK(str_contains(res.text, res.text_len, "float"));
 }
 
+
+// 9. End-to-end decompile_arm64_ir_v2: 0-arg prototyped callee emits target() with 0 args and void caller.
+static void test_decompile_zero_arg_proto_no_spurious_params() {
+  const uint32_t prog[] = {
+      enc_movz_x(0u, 11u),
+      enc_movz_x(1u, 22u),
+      enc_bl(16),
+      enc_ret(),
+  };
+
+  CallPrototype proto{};
+  proto.has_args = true;
+  proto.arg_count = 0u;
+  proto.fixed_param_count = -1;
+  proto.ret = t_int("int32_t", 32u);
+
+  SsaCallProtoLookup lookup{resolve_fixed, &proto};
+
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = 4u;
+  in.base_addr = kBase;
+  in.name = "zero_arg_caller";
+  in.name_len = 15u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.protos = &lookup;
+  in.callee_name = fixed_callee_name;
+
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  CHECK(res.validate.unknown_arg_count == 0u);
+  CHECK(str_contains(res.text, res.text_len, "zero_arg_caller(void)"));
+  CHECK(str_contains(res.text, res.text_len, "target()"));
+  CHECK(!str_contains(res.text, res.text_len, "a1"));
+  CHECK(!str_contains(res.text, res.text_len, "11"));
+  CHECK(!str_contains(res.text, res.text_len, "22"));
+}
+
+// 10. Variadic prototype binds fixed arg (x0) + written variadic args (x1, x2).
+static void test_variadic_proto_binding_and_call_args() {
+  const uint32_t prog[] = {
+      enc_movz_x(0u, 1u),
+      enc_movz_x(1u, 2u),
+      enc_movz_x(2u, 3u),
+      enc_bl(16),
+      enc_ret(),
+  };
+
+  TypeDesc ptr_t{};
+  ptr_t.type_name = "const char *";
+  ptr_t.bits = 64u;
+  ptr_t.bytes = 8u;
+  ptr_t.is_pointer = TriBool::TRUE_VAL;
+
+  const TypeDesc args[1] = {ptr_t};
+  CallPrototype proto{};
+  proto.has_args = true;
+  proto.args = args;
+  proto.arg_count = 1u;
+  proto.variadic = true;
+  proto.fixed_param_count = 1;
+  proto.ret = t_int("int32_t", 32u);
+
+  hex::Arena ssa_arena, site_arena;
+  ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  auto v2_cb = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+    out->proto_known = true;
+    out->is_variadic = true;
+    out->reg_mask = 1ULL;
+    return true;
+  };
+  opts.call_arg_roots_v2 = v2_cb;
+  CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, 5u, kBase, &opts, &fn) == HEX_OK);
+
+  SsaCallProtoLookup lookup{resolve_fixed, &proto};
+  SsaCallAbiTable table{};
+  CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, &lookup, site_arena, &table) == HEX_OK);
+  CHECK(table.count == 1u);
+  const SsaCallSite& s = table.sites[0];
+  CHECK(s.has_proto);
+  CHECK(s.arg_count == 1u);
+  CHECK(s.arg_value_ids[0] == def_at(fn, 0u));
+  CHECK(s.variadic_arg_count == 2u);
+  CHECK(s.variadic_arg_ids[0] == def_at(fn, 1u));
+  CHECK(s.variadic_arg_ids[1] == def_at(fn, 2u));
+
+  CHECK(attach_call_args_to_ssa(ssa_arena, fn, table) == HEX_OK);
+  const IrInst& call = fn.insts[s.call_inst_id];
+  CHECK(call.call_arg_cnt == 3u);
+  CHECK(fn.call_args[call.call_arg_off + 0u] == def_at(fn, 0u));
+  CHECK(fn.call_args[call.call_arg_off + 1u] == def_at(fn, 1u));
+  CHECK(fn.call_args[call.call_arg_off + 2u] == def_at(fn, 2u));
+}
+
 int main() {
   test_unprototyped_6_gp_args();
   test_mixed_gp_fp_8_args();
@@ -617,6 +721,8 @@ int main() {
   test_decompile_int128_c_output();
   test_decompile_stack_arg_9th_c_output();
   test_decompile_unprototyped_5_gp_args_c_output();
+  test_decompile_zero_arg_proto_no_spurious_params();
+  test_variadic_proto_binding_and_call_args();
   test_prototyped_1arg_no_spurious_params_and_stdint_header();
   test_spilled_array_base_load_typed_ptr();
   std::printf("test_ir_call_args_native: %u checks passed\n", g_checks);

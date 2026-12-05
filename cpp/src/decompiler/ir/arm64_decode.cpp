@@ -1241,6 +1241,55 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return false;
   }
 
+  // AdvSIMD scalar three same: FABD Sd, Sn, Sm / Dd, Dn, Dm
+  if ((w & 0xFFA0FC00u) == 0x7EA0D400u) {
+    const uint32_t sz = (w >> 22u) & 1u;
+    const uint8_t bits = sz ? 64u : 32u;
+    d->kind = DEC_FP_BINOP;
+    d->subop = FP_FABD;
+    d->width = bits;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->rm = static_cast<uint8_t>((w >> 16u) & 31u);
+    d->vec_subview = sz ? VEC_SUB_D : VEC_SUB_S;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
+  // AdvSIMD scalar two-register misc: SCVTF / UCVTF (vector-reg to vector-reg)
+  if ((w & 0xDFBFFC00u) == 0x5E21D800u) {
+    const uint32_t U = (w >> 29u) & 1u;
+    const uint32_t sz = (w >> 22u) & 1u;
+    const uint8_t bits = sz ? 64u : 32u;
+    d->kind = DEC_FP_CVT_INT;
+    d->subop = U ? FP_UCVTF_VEC : FP_SCVTF_VEC;
+    d->width = bits;
+    d->aux = bits;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->vec_subview = sz ? VEC_SUB_D : VEC_SUB_S;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    if (U == 0u) d->flags |= DEC_FLAG_SIGNED;
+    return true;
+  }
+
+  // AdvSIMD scalar two-register misc: FCVTZS / FCVTZU (vector-reg to vector-reg)
+  if ((w & 0xDFBFFC00u) == 0x5EA1B800u) {
+    const uint32_t U = (w >> 29u) & 1u;
+    const uint32_t sz = (w >> 22u) & 1u;
+    const uint8_t bits = sz ? 64u : 32u;
+    d->kind = DEC_FP_CVT_INT;
+    d->subop = U ? FP_FCVTZU_VEC : FP_FCVTZS_VEC;
+    d->width = bits;
+    d->aux = bits;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->vec_subview = sz ? VEC_SUB_D : VEC_SUB_S;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    if (U == 0u) d->flags |= DEC_FLAG_SIGNED;
+    return true;
+  }
+
   // ---------------------------------------------------------------------------
   // SIMD Basic (Typed Vector with Arrangement)
   // ---------------------------------------------------------------------------

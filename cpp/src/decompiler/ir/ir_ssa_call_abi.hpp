@@ -48,6 +48,8 @@ struct SsaCallSite {
   // per-arg register piece values (multi-register args: HFA / 128-bit ints / composites).
   uint32_t arg_piece_value_ids[hex::abi::kMaxClassifierArgs][hex::abi::kMaxClassifierPieces];
   uint32_t sret_value_id;              // value in x8 before the call when abi.uses_x8_sret, else kNoVal
+  uint32_t variadic_arg_count;
+  uint32_t variadic_arg_ids[16];
 };
 
 struct SsaCallAbiTable {

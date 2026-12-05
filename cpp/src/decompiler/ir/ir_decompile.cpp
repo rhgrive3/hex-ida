@@ -53,6 +53,36 @@ static uint64_t resolve_call_arg_roots(void* user, uint32_t call_inst_id, uint64
   return gp_bits | fp_bits;
 }
 
+static bool resolve_call_arg_roots_v2(void* user,
+                                      uint32_t call_inst_id,
+                                      uint64_t target,
+                                      SsaBuildOptions::SsaCallArgRootInfo* out) {
+  if (!out) return false;
+  *out = SsaBuildOptions::SsaCallArgRootInfo{};
+  const CallArgRootCtx* ctx = static_cast<const CallArgRootCtx*>(user);
+  if (!ctx || !ctx->protos || !ctx->protos->resolve) return true;
+
+  hex::abi::CallPrototype proto{};
+  if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto) || !proto.has_args) {
+    return true;
+  }
+
+  out->proto_known = true;
+  out->is_variadic = proto.variadic;
+
+  hex::decomp::ir::IrCallSiteMaterialization mat{};
+  hex::decomp::ir::materialize_call_abi(ctx->abi_variant, target, proto, mat);
+
+  uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
+  if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+    gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
+  }
+  const uint64_t fp_bits =
+      static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
+  out->reg_mask = gp_bits | fp_bits;
+  return true;
+}
+
 static uint32_t cstr_len_bounded(const char* s, uint32_t cap) {
   if (!s) return 0u;
   uint32_t n = 0u;
@@ -191,6 +221,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   ssa_opts.run_optimize = true;
   ssa_opts.preserve_unprototyped_call_args = true;
   ssa_opts.call_arg_roots = resolve_call_arg_roots;
+  ssa_opts.call_arg_roots_v2 = resolve_call_arg_roots_v2;
   ssa_opts.call_arg_roots_user = &root_ctx;
 
   SsaFunction fn{};

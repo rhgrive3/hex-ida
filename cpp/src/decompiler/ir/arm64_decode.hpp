@@ -213,6 +213,7 @@ enum DecFpBinOp : uint8_t {
   FP_DIV = 1,
   FP_ADD = 2,
   FP_SUB = 3,
+  FP_FABD = 4,
 };
 
 enum DecFpMaddOp : uint8_t {
@@ -233,6 +234,10 @@ enum DecFpCvtIntOp : uint8_t {
   FP_UCVTF = 1,
   FP_FCVTZS = 2,
   FP_FCVTZU = 3,
+  FP_SCVTF_VEC = 4,
+  FP_UCVTF_VEC = 5,
+  FP_FCVTZS_VEC = 6,
+  FP_FCVTZU_VEC = 7,
 };
 
 enum DecFpMovOp : uint8_t {

@@ -930,9 +930,28 @@ static void parse_local_decls(
         while (fid_start > first_lhs.off && is_ident_char(src[fid_start - 1u])) --fid_start;
         Slice first_name = {fid_start, fend - fid_start};
         Slice base_ty = trim_slice(src, first_lhs.off, fid_start);
-        if (is_simple_ident(src, first_name) && is_u64_int_type(src, base_ty)) {
+        const bool is_u64_base = is_u64_int_type(src, base_ty);
+        bool is_ptr_base = false;
+        bool ptr_is_void = false;
+        bool ptr_is_const = false;
+        ElemTypeInfo ptr_elem{};
+        if (!is_u64_base && base_ty.len >= 2u && src[base_ty.off + base_ty.len - 1u] == '*') {
+          Slice before_star = trim_slice(src, base_ty.off, base_ty.off + base_ty.len - 1u);
+          if (before_star.len > 0u && src[before_star.off + before_star.len - 1u] != '*') {
+            if (parse_elem_type(src, before_star, &ptr_elem)) {
+              is_ptr_base = true;
+              ptr_is_const = ptr_elem.is_const;
+            } else if (norm_type_eq(src, before_star, "void") || norm_type_eq(src, before_star, "const void")) {
+              is_ptr_base = true;
+              ptr_is_void = true;
+              ptr_is_const = norm_type_eq(src, before_star, "const void");
+            }
+          }
+        }
+        if (is_simple_ident(src, first_name) && (is_u64_base || is_ptr_base)) {
           uint32_t p = first_lhs.off + base_ty.len;
           uint32_t send = stmt.off + stmt.len;
+          bool first_item = true;
           while (p < send && *var_count < kMaxVars) {
             uint32_t seg = p;
             uint32_t d = 0u;
@@ -950,6 +969,13 @@ static void parse_local_decls(
               if (src[j] == '=') { eq = j; break; }
             }
             Slice nm = trim_slice(src, item.off, eq);
+            bool item_has_star = first_item && is_ptr_base;
+            first_item = false;
+            if (is_ptr_base && nm.len > 0u && src[nm.off] == '*') {
+              item_has_star = true;
+              nm = trim_slice(src, nm.off + 1u, nm.off + nm.len);
+            }
+            if (is_ptr_base && !item_has_star) continue;
             if (is_simple_ident(src, nm) && !slice_starts_with(src, nm, "__hex_") &&
                 find_var(src, vars, *var_count, nm) < 0) {
               VarEntry entry{};
@@ -957,8 +983,19 @@ static void parse_local_decls(
               entry.type_span = base_ty;
               entry.decl_line_start = line_start;
               entry.decl_line_end = line_end;
-              entry.is_u64_int = true;
-              entry.is_u64_candidate = false;
+              if (is_u64_base) {
+                entry.is_u64_int = true;
+                entry.is_u64_candidate = false;
+              } else if (ptr_is_void) {
+                entry.is_void_ptr = true;
+                entry.is_const = ptr_is_const;
+              } else {
+                entry.is_typed_ptr = true;
+                entry.is_const = ptr_is_const;
+                entry.elem_size = ptr_elem.size;
+                entry.elem_is_float = ptr_elem.is_float;
+                entry.elem_sign_kind = ptr_elem.sign_kind;
+              }
               vars[(*var_count)++] = entry;
             }
           }
@@ -1244,6 +1281,17 @@ static bool is_byte_unit_expr(const char* src, uint32_t preamble_end, Slice s, c
 }
 
 // Parse `offset_expr` as a scaled byte offset (`byte_unit == true`) or element offset (`byte_unit == false`).
+static bool is_pointer_or_array_ident(
+    const char* src,
+    Slice s,
+    const VarEntry* vars,
+    uint32_t var_count) {
+  Slice inner = unwrap_index_casts(src, strip_outer_parens(src, s));
+  if (!is_simple_ident(src, inner)) return false;
+  const int32_t vi = find_var(src, vars, var_count, inner);
+  return vi >= 0 && (vars[vi].is_typed_ptr || vars[vi].is_void_ptr || vars[vi].is_typed_array);
+}
+
 static bool match_offset_expr(
     const char* src,
     Slice offset_expr,
@@ -1527,6 +1575,19 @@ static bool try_parse_deref_at(
   int32_t vidx = match_base_var(src, add_lhs, vars, var_count, &vpos, &is_addr_of, &had_byte_cast);
   if (vidx >= 0) {
     off_expr = add_rhs;
+    if (!is_sub_op && !vars[vidx].is_typed_ptr && !vars[vidx].is_void_ptr && !vars[vidx].is_typed_array) {
+      uint32_t rhs_vpos = 0u;
+      bool rhs_addr_of = false;
+      bool rhs_byte_cast = false;
+      const int32_t rhs_vidx = match_base_var(src, add_rhs, vars, var_count, &rhs_vpos, &rhs_addr_of, &rhs_byte_cast);
+      if (rhs_vidx >= 0 && (vars[rhs_vidx].is_typed_ptr || vars[rhs_vidx].is_void_ptr || vars[rhs_vidx].is_typed_array)) {
+        vidx = rhs_vidx;
+        vpos = rhs_vpos;
+        is_addr_of = rhs_addr_of;
+        had_byte_cast = rhs_byte_cast;
+        off_expr = add_lhs;
+      }
+    }
   } else if (!is_sub_op) {
     vidx = match_base_var(src, add_rhs, vars, var_count, &vpos, &is_addr_of, &had_byte_cast);
     if (vidx >= 0) off_expr = add_lhs;
@@ -1547,6 +1608,10 @@ static bool try_parse_deref_at(
     uint64_t num_val = 0ULL;
     Slice idx_expr{0u, 0u};
     if (!match_offset_expr(src, off_expr, elem.size, byte_unit, readable_mode, v.is_typed_array, is_sub_op, &kind, &num_val, &idx_expr)) {
+      return false;
+    }
+    if ((kind == EditKind::DEREF_EXPR_IDX || kind == EditKind::DEREF_SHIFT_IDX || kind == EditKind::DEREF_MUL_IDX) &&
+        is_pointer_or_array_ident(src, idx_expr, vars, var_count)) {
       return false;
     }
 
@@ -1628,6 +1693,10 @@ static bool try_parse_deref_at(
     uint64_t num_val = 0ULL;
     Slice idx_expr{0u, 0u};
     if (!match_offset_expr(src, add_rhs, elem.size, true, readable_mode, false, is_sub_op, &kind, &num_val, &idx_expr)) {
+      return false;
+    }
+    if ((kind == EditKind::DEREF_EXPR_IDX || kind == EditKind::DEREF_SHIFT_IDX || kind == EditKind::DEREF_MUL_IDX) &&
+        is_pointer_or_array_ident(src, idx_expr, vars, var_count)) {
       return false;
     }
     out->span_start = star_pos;
