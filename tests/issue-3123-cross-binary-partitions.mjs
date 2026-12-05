@@ -105,8 +105,8 @@ assert.match(aggregate,/node tests\/accuracy-gate\.mjs/);
 assert.match(aggregate,/name:\s*Matcher scaling regression[\s\S]*issue-500-matcher-budget\.mjs/);
 assert.match(aggregate,/name:\s*Core tests for standalone manual validation[\s\S]*github\.event_name == 'workflow_dispatch'[\s\S]*npm test/,
   'manual release validation must retain the broad core test suite');
-assert.match(aggregate,/name:\s*Install dependencies for standalone manual validation[\s\S]*github\.event_name == 'workflow_dispatch'[\s\S]*npm ci[\s\S]*playwright install --with-deps chromium[\s\S]*name:\s*Core tests for standalone manual validation/,
-  'manual release validation must install dependencies (esbuild) and Chromium before npm test');
+assert.match(aggregate,/name:\s*Install dependencies for standalone manual validation[\s\S]*github\.event_name == 'workflow_dispatch'[\s\S]*npm ci[\s\S]*playwright install --with-deps chromium webkit[\s\S]*name:\s*Core tests for standalone manual validation/,
+  'manual release validation must install dependencies (esbuild) and the Chromium/WebKit browsers before npm test');
 assert.match(aggregate,/name:\s*Syntax lint[\s\S]*npm run lint/);
 assert.doesNotMatch(workflow,/^  pull_request:/m,'cross-binary accuracy stays manual/push-only under CI development-mode policy');
 assert.match(workflow,/cancel-in-progress:\s*true/);

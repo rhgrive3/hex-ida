@@ -538,7 +538,7 @@ jobs:
         if: needs.reuse.outputs.run-id == '' && (github.event_name == 'workflow_dispatch' && inputs.pr_exact_head != true)
         run: |
           npm ci --no-audit --no-fund
-          npx --no-install playwright install --with-deps chromium
+          npx --no-install playwright install --with-deps chromium webkit
       - name: Core tests for standalone manual validation
         if: needs.reuse.outputs.run-id == '' && (github.event_name == 'workflow_dispatch' && inputs.pr_exact_head != true)
         run: npm test
