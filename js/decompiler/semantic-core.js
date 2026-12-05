@@ -5176,7 +5176,7 @@ function emitNonlocalBranch(term, out, ctx, indent) {
   const target = term.extra?.opaqueExternalTarget;
   if (target != null) {
     const hint = target.address == null ? 'target unverified' : `to 0x${hex(target.address)}`;
-    out.push(line('comment', indent, `/* external branch ${hint}; behavior unknown */`, term.row, term.address, { source:controlSource(term, ctx) }));
+    out.push(line('stmt', indent, `__hex_unresolved_external_branch(); /* external branch ${hint}; behavior unknown; no fallthrough */`, term.row, term.address, { source:controlSource(term, ctx) }));
     return true;
   }
   if (!term.extra?.isTailCall || (!term.extra?.name && term.extra?.target == null)) return false;

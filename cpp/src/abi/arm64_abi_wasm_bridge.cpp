@@ -359,7 +359,10 @@ bool parse_members_array(int32_t arr_id, const MemberDesc*& out_ptr, uint32_t& o
   const uint32_t start = g_ws.member_count;
   uint32_t count = 0u;
   for (int32_t c = g_ws.nodes[arr_id].first_child; c >= 0; c = g_ws.nodes[c].next_sibling) {
-    if (g_ws.nodes[c].kind != JsonNode::OBJ || g_ws.member_count >= kMaxMembers) break;
+    if (g_ws.nodes[c].kind != JsonNode::OBJ || g_ws.member_count >= kMaxMembers) {
+      g_ws.member_count = start;
+      return false;
+    }
     MemberDesc& md = g_ws.members[g_ws.member_count++];
     mem_zero(&md, sizeof(md));
     get_str(c, "type", md.type_name);
@@ -372,6 +375,7 @@ bool parse_members_array(int32_t arr_id, const MemberDesc*& out_ptr, uint32_t& o
     }
     ++count;
   }
+  if (!count) return false;
   out_ptr = g_ws.members + start;
   out_count = count;
   return true;
@@ -404,6 +408,47 @@ ScalarMemberKind known_scalar_member_kind(const char* type) {
   return ScalarMemberKind::Unknown;
 }
 
+// Compare alternate layout spellings structurally. Object key order is irrelevant,
+// array order is physical member order. Bound work and fail closed on ambiguity.
+bool same_layout_json(int32_t lhs, int32_t rhs, uint32_t depth, uint32_t& budget) {
+  if (!budget || depth > 32u || lhs < 0 || rhs < 0) return false;
+  --budget;
+  const JsonNode& a = g_ws.nodes[lhs];
+  const JsonNode& b = g_ws.nodes[rhs];
+  if (a.kind != b.kind) return false;
+  switch (a.kind) {
+    case JsonNode::NUL: return true;
+    case JsonNode::BOOL: return a.bool_val == b.bool_val;
+    case JsonNode::NUM: return a.int_val == b.int_val;
+    case JsonNode::STR: return cstr_eq(a.str_val, b.str_val);
+    case JsonNode::ARR: {
+      int32_t x = a.first_child, y = b.first_child;
+      while (x >= 0 && y >= 0) {
+        if (!same_layout_json(x, y, depth + 1u, budget)) return false;
+        x = g_ws.nodes[x].next_sibling;
+        y = g_ws.nodes[y].next_sibling;
+      }
+      return x < 0 && y < 0;
+    }
+    case JsonNode::OBJ: {
+      uint32_t count_a = 0u, count_b = 0u;
+      for (int32_t x = a.first_child; x >= 0; x = g_ws.nodes[x].next_sibling) {
+        const char* key = g_ws.nodes[x].key_str;
+        if (!key || obj_get(lhs, key) != x) return false;
+        if (!same_layout_json(x, obj_get(rhs, key), depth + 1u, budget)) return false;
+        ++count_a;
+      }
+      for (int32_t y = b.first_child; y >= 0; y = g_ws.nodes[y].next_sibling) {
+        const char* key = g_ws.nodes[y].key_str;
+        if (!key || obj_get(rhs, key) != y) return false;
+        ++count_b;
+      }
+      return count_a == count_b;
+    }
+  }
+  return false;
+}
+
 // A returnAggregate record is an alternative spelling of physical return
 // evidence, not authority to replace a conflicting top-level width/layout.
 void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d) {
@@ -411,6 +456,7 @@ void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d
   bool consistent = g_ws.nodes[aggregate].kind == JsonNode::OBJ;
   int32_t members = -1;
   int32_t padding = -1;
+  int64_t member_count_hint = -1;
   const int32_t owners[] = {proto, obj_get(proto, "layout"), aggregate, obj_get(aggregate, "layout")};
   for (int32_t owner : owners) {
     if (owner < 0) continue;
@@ -441,19 +487,35 @@ void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d
     };
     merge_flag("hfa", d.is_hfa);
     merge_flag("hva", d.is_hva);
-    auto choose_list = [&](const char* key, int32_t& dest) {
+    auto choose_list = [&](const char* key, int32_t& dest, bool allow_count) {
       const int32_t id = obj_get(owner, key);
       if (id < 0) return;
-      if (dest >= 0 || g_ws.nodes[id].kind != JsonNode::ARR) {
+      const JsonNode& value = g_ws.nodes[id];
+      if (allow_count && value.kind == JsonNode::NUM && value.int_val >= 0) {
+        if (member_count_hint >= 0 && member_count_hint != value.int_val) consistent = false;
+        member_count_hint = value.int_val;
+        return;
+      }
+      if (value.kind != JsonNode::ARR) {
         consistent = false;
-      } else {
+      } else if (dest < 0) {
         dest = id;
+      } else {
+        uint32_t budget = kMaxJsonNodes;
+        if (!same_layout_json(dest, id, 0u, budget)) consistent = false;
       }
     };
-    choose_list("members", members);
-    choose_list("padding", padding);
+    choose_list("members", members, true);
+    choose_list("fields", members, true);
+    choose_list("elements", members, true);
+    choose_list("padding", padding, false);
   }
   if (!consistent || !parse_members_array(members, d.members, d.member_count)) return;
+  if (member_count_hint >= 0 && member_count_hint != static_cast<int64_t>(d.member_count)) {
+    d.members = nullptr;
+    d.member_count = 0u;
+    return;
+  }
   const bool hfa = d.is_hfa == TriBool::TRUE_VAL || cstr_eq_ci(d.abi_class_hint, "hfa") ||
                    cstr_eq_ci(d.abi_class_hint, "homogeneous");
   if (hfa) {

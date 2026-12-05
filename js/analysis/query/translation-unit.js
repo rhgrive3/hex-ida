@@ -1443,6 +1443,9 @@ function bodyEligibilityContext({ prototypes, globals, fallbackDeclarations, sel
 function faithfulBodyEligibility(fn, context) {
   const original = String(fn?.pseudocode ?? fn?.source ?? '');
   if (!original.trim()) return { eligible:false, reason:'body-empty' };
+  if (fn?.lossReasons?.includes('opaque-external-branch') || /\b__hex_unresolved_external_branch\s*\(/.test(original)) {
+    return { eligible:false, reason:'opaque-external-branch' };
+  }
   const signature = safeSignatureDeclaration(fn?.originalSignature ?? fn?.signature, context.synthesizedStructNames);
   if (!signature) return { eligible:false, reason:'signature-unprovable' };
   const name = String(fn?.renderedName ?? fn?.name ?? '');

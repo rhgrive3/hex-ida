@@ -5,6 +5,7 @@ import { buildSemanticModel, makeInstruction } from '../../js/blocks.js';
 import { decompile } from '../../js/decompile.js';
 import { analyzeSemanticFunction } from '../../js/analysis/semantic-function.js';
 import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
+import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.js';
 import { resetHexEngineForTest } from '../../js/core/hex-engine-bridge.js';
 
 function makeArm64Fixture(entries, extra = {}) {
@@ -207,10 +208,12 @@ test('JS selector-stub tail fallback with unbound method ABI cannot publish as c
   const publish = (value) => createAppAnalysisQueryAdapter({ getDecompile: async () => value })
     .decompile(null, baseAddr);
 
-  for (const forceLegacyDecompiler of [false, true]) {
-    const { model, opts } = fixture(stub);
+  for (const prefix of ['_objc_msgSend', '_objc_msgSendSuper', '_objc_msgSendSuper2']) {
+    const name = stub.replace('_objc_msgSend', prefix);
+    for (const forceLegacyDecompiler of [false, true]) {
+    const { model, opts } = fixture(name);
     assert.equal(model.calls[0]?.target, target);
-    assert.equal(model.calls[0]?.name, stub);
+    assert.equal(model.calls[0]?.name, name);
     const res = decompile(model, { ...opts, _engine: 'js', forceLegacyDecompiler });
     assert.equal(res.engine, 'js');
     assert.match(res.pseudocode, /generateNumberWithMajor:/);
@@ -218,6 +221,8 @@ test('JS selector-stub tail fallback with unbound method ABI cannot publish as c
     assert.equal(out.status.completeness, 'partial');
     assert.ok(out.status.lossReasons.includes('unknown-call-arguments'));
     assert.equal(out.value.pseudocode, res.pseudocode);
+  }
+
   }
 
   // The same machine word is not evidence of ObjC dispatch in a different image.
@@ -257,8 +262,9 @@ test('JS keeps an opaque ARM64 direct branch visible and partial', async () => {
   const bare = [{ mn: 'b', ops: '#0x101aebd00', word: 0x1408c22f }];
   const conditional = [
     { mn: 'cbz', ops: 'x0, #0x1018bb44c', word: 0xb4000040 },
+    { mn: 'b', ops: '#0x101aebd00', word: 0x1408c22e },
+    { mn: 'mov', ops: 'x0, #5', word: 0xd28000a0 },
     { mn: 'ret', word: 0xd65f03c0 },
-    { mn: 'b', ops: '#0x101aebd00', word: 0x1408c22d },
   ];
   for (const [name, entries] of [['opaque_b', bare], ['opaque_arm', conditional]]) {
     const { model, opts } = makeArm64Fixture(entries, { baseAddr, name });
@@ -286,6 +292,10 @@ test('JS keeps an opaque ARM64 direct branch visible and partial', async () => {
     assert.equal(canonical.completeness, 'partial');
     assert.ok(canonical.lossReasons.includes('opaque-external-branch'));
     assert.match(canonical.pseudocode, /external branch to 0x101aebd00/i);
+    assert.match(canonical.pseudocode, /__hex_unresolved_external_branch\(\);/);
+    const unit = buildCTranslationUnit([{ ...canonical, name, address:baseAddr }]);
+    assert.equal(unit.completeness, 'partial');
+    assert.doesNotMatch(unit.source ?? unit.text ?? '', /__hex_unresolved_external_branch\s*\(/);
   }
 });
 

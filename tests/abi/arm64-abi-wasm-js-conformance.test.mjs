@@ -484,6 +484,12 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       for (const proto of [
         { ...type, returnAggregate:{ ...abi, ...pairLayout(member) } },
         { ...type, returnAggregate:{ ...abi, layout:pairLayout(member) } },
+        ...['fields', 'elements'].map(alias => {
+          const { members, ...layout } = pairLayout(member);
+          return { ...type, returnAggregate:{ ...abi, ...layout, [alias]:members } };
+        }),
+        { ...type, returnAggregate:{ ...abi, ...pairLayout(member), fields:pairLayout(member).members } },
+        { ...type, returnAggregate:{ ...abi, members:2, layout:pairLayout(member) } },
       ]) {
         for (const [operation, input] of [
           ['classifyCallReturn', { callPrototype:proto }],
@@ -546,6 +552,16 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       const wasmMixed = executeWasmClassifier(wasmExports, classifierExport, suite.target, heterogeneous);
       assert.equal(wasmMixed.partial, true);
       assert.deepEqual(wasmMixed.regs, []);
+    }
+    for (const aggregate of [
+      { ...pairLayout(u64), fields:pairLayout(f64).members },
+      { ...pairLayout(u64), layout:{ members:3 } },
+    ]) {
+      const vec = { id:'structured-aggregate-conflicting-aliases', operation:'classifyCallReturn',
+        input:{ callPrototype:{ returnType:'struct Pair', returnBits:128, returnAggregate:aggregate } } };
+      const expected = executeJsClassifier(suite.plugin, vec);
+      assert.equal(expected.partial, true);
+      assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected);
     }
     const conflict = {
       id:'structured-aggregate-conflicting-width', operation:'classifyCallReturn',

@@ -703,7 +703,7 @@ function isArm64Model(model, opts) {
 }
 
 function isSelectorStub(name) {
-  return typeof name === 'string' && /^_?objc_msgSend\$[A-Za-z_][A-Za-z0-9_:]*$/.test(name);
+  return typeof name === 'string' && /^_?objc_msgSend(?:Super2?)?\$[A-Za-z_][A-Za-z0-9_:]*$/.test(name);
 }
 
 // Selector labels/arity are navigation evidence, not a bound method ABI.
