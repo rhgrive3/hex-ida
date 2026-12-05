@@ -415,6 +415,7 @@ function num(v) { return typeof v === 'bigint' ? Number(v) : v; }
 
 async function readRange(offset, length) {
   const start = num(offset);
+  if (!Number.isFinite(start) || start < 0) throw new RangeError('Invalid negative read offset.');
   if (length <= 0) return new Uint8Array(0);
   const out = new Uint8Array(length);
   let written = 0;
@@ -433,6 +434,7 @@ async function readRange(offset, length) {
 }
 
 async function getBlock(bi) {
+  if (!Number.isSafeInteger(bi) || bi < 0) throw new RangeError('Invalid negative block index.');
   const hit = blocks.get(bi);
   if (hit) { blocks.delete(bi); blocks.set(bi, hit); return hit; }
   const epoch = currentEpoch;
@@ -656,7 +658,11 @@ function setRegions(list) {
 async function getChunk({ regionId, chunk, wantAsm }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
-  const start = region.fileOffset + BigInt(chunk) * BigInt(CHUNK_BYTES);
+  const chunkIndex = typeof chunk === 'bigint'
+    ? chunk
+    : (typeof chunk === 'number' && Number.isSafeInteger(chunk) ? BigInt(chunk) : null);
+  if (chunkIndex === null || chunkIndex < 0n) throw new RangeError('Invalid chunk index.');
+  const start = region.fileOffset + chunkIndex * BigInt(CHUNK_BYTES);
   const remaining = region.size - BigInt(chunk) * BigInt(CHUNK_BYTES);
   if (remaining <= 0n) return { regionId, chunk, bytes: new Uint8Array(0), mn: '', ops: '', rows: 0 };
   const len = Number(remaining < BigInt(CHUNK_BYTES) ? remaining : BigInt(CHUNK_BYTES));
@@ -2089,10 +2095,12 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   // Attempt C++/WASM single-pass streaming scan (falls back cleanly to JS when
   // HEX_ENGINE=js, unavailable, external branchEntries exist, or entryKills exceed WASM cap).
   let wasmSession = null;
+  let wasmBridgeRef = null;
   if (words > 0 && !hasExternalBranchEntries) {
     try {
       const bridge = (typeof globalThis !== 'undefined' && globalThis.__HEX_ENGINE_BRIDGE__)
         || (typeof Words.initWasmBridge === 'function' ? await Words.initWasmBridge() : null);
+      wasmBridgeRef = bridge || null;
       if (bridge && typeof bridge.wasmCreateArm64ProgramScanSession === 'function') {
         wasmSession = bridge.wasmCreateArm64ProgramScanSession({
           rangeStart: region.vmAddr,
@@ -2111,6 +2119,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   let index = 0;
   let pos = 0;
   let wasmFailed = false;
+  let wasmFallbackReason = null;
 
   if (wasmSession) {
     const filterMemWriteStrings = inlineStringRefFilter && stringRanges && stringRanges.length > 0;
@@ -2194,8 +2203,17 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
               }
             },
           );
-        } catch {
+        } catch (err) {
           wasmFailed = true;
+          wasmFallbackReason = errText(err);
+          try {
+            if (wasmBridgeRef && typeof wasmBridgeRef.recordFallback === 'function') {
+              wasmBridgeRef.recordFallback('program_scan:scan_chunk_failed');
+            }
+          } catch (telErr) { if (typeof console !== 'undefined' && typeof console.warn === 'function') console.warn('[worker-legacy] fallback telemetry error:', errText(telErr)); }
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('[worker-legacy] WASM scanChunk failed, falling back to JS:', wasmFallbackReason);
+          }
           break;
         }
 
@@ -2337,6 +2355,7 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
     regionId,
     vmAddr: region.vmAddr,
     words,
+    ...(wasmFailed ? { wasmFallback: true, wasmFallbackReason } : {}),
     callFrom:outCallFrom, callTo:outCallTo, callCount: nCalls,
     refFrom:outRefFrom, refTo:outRefTo, refKind:outRefKind, refCount: nRefs,
     kinds:outKinds,

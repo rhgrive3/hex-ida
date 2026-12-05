@@ -58,7 +58,9 @@ const STANDARD_C_TYPE_SIZES = Object.freeze({
 });
 
 export function sizeOfType(name) {
-  const t = BY_NAME.get(name);
+  if (typeof name !== 'string') return 8;
+  const trimmed = name.trim().replace(/^const\s+/, '').trim();
+  const t = BY_NAME.get(trimmed);
   if (t) return t.size;
   const clean = typeof name === 'string' ? name.trim().replace(/^(?:const|volatile)\s+/, '') : '';
   if (Object.hasOwn(STANDARD_C_TYPE_SIZES, clean)) return STANDARD_C_TYPE_SIZES[clean];
@@ -275,7 +277,7 @@ export function inferTypes(model) {
           e.notes.push({ row: insn.row, why: 'objc_msgSend の第 1 引数 → Objective-C のオブジェクト' });
         }
       }
-      if (name && /str(len|cmp|cpy|cat)|printf|puts|NSLog/.test(name)) {
+      if (name && /(?:^|_)(?:str(?:len|cmp|cpy|cat)|printf|puts|NSLog)(?:\b|$)/.test(name)) {
         const owner = alias.get('x0');
         if (owner) {
           const e = argEvi(owner);
@@ -313,7 +315,13 @@ export function inferTypes(model) {
         else if (w.float) retEvi.float++;
       }
     } else noteSize(retEvi, 8);
-    if (insn.isCall) retEvi.pointer++;
+    if (insn.isCall) {
+      const callName = insn.callTarget != null && model.calls
+        ? (model.calls.find((c) => c.row === insn.row) || {}).name : null;
+      if (callName && /(?:^|_)(?:malloc|calloc|realloc|strdup|strndup|fopen|mmap|objc_msgSend)(?:\b|$)/.test(callName)) {
+        retEvi.pointer++;
+      }
+    }
     retEvi.notes.push({ row: insn.row, why: '帰る直前に x0 を作っている行' });
     break;
   }

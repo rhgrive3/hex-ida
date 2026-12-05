@@ -272,6 +272,13 @@ export class WasmPageBroker {
         broker._activeLeases.delete(record);
         if (broker._activeLeases.size === 0) {
           broker._cursor = broker._heapBase;
+        } else {
+          let maxEnd = broker._heapBase;
+          for (const active of broker._activeLeases) {
+            const activeEnd = active.ptr + active.len;
+            if (activeEnd > maxEnd) maxEnd = activeEnd;
+          }
+          broker._cursor = maxEnd;
         }
       },
     };

@@ -18,8 +18,8 @@ struct TypeArenaState {
 TypeArenaState g_type_arena = {};
 
 #if !defined(__wasm__)
-// Host-build fallback backing store (only used when compiled natively, not wasm32).
-alignas(16) uint8_t g_host_arena_backing[HEX_MOBILE_TYPE_ARENA_BYTES];
+// Host-build fallback backing store (sized for Desktop profile in .bss; lazy-committed by OS).
+alignas(64) uint8_t g_host_arena_backing[HEX_DESKTOP_TYPE_ARENA_BYTES];
 #endif
 
 constexpr uint32_t kFixedSlotOffsets[5] = {
@@ -109,7 +109,7 @@ void ensure_initialized() {
   g_type_arena.committed_bytes = 0u;
 #else
   g_type_arena.base_addr = reinterpret_cast<uintptr_t>(g_host_arena_backing);
-  g_type_arena.committed_bytes = sizeof(g_host_arena_backing);
+  g_type_arena.committed_bytes = g_type_arena.limits.type_arena_max_bytes;
 #endif
   configure_fixed_slots(true);
   configure_dynamic_slots(g_type_arena.limits, true);
@@ -185,6 +185,8 @@ bool ensure_committed(uint32_t end_offset) {
       } else {
         return false;
       }
+    } else {
+      return false;
     }
     if (static_cast<uint64_t>(prev_pages) != cur_pages) {
       return false;
@@ -218,9 +220,13 @@ HexStatus hex_set_runtime_profile(uint32_t tier) {
   }
   g_type_arena.limits = hex::runtime_limits_for_tier(tier);
   configure_dynamic_slots(g_type_arena.limits, false);
+#if !defined(__wasm__)
+  g_type_arena.committed_bytes = g_type_arena.limits.type_arena_max_bytes;
+#else
   if (g_type_arena.committed_bytes > g_type_arena.limits.type_arena_max_bytes) {
     g_type_arena.committed_bytes = g_type_arena.limits.type_arena_max_bytes;
   }
+#endif
   return HEX_OK;
 }
 

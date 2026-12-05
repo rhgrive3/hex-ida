@@ -135,6 +135,19 @@ uint32_t hex_infer_arm64_abi(const uint8_t* code_ptr, uint32_t code_len, uint8_t
     uint32_t sub_bytes = 0u;
     if (hex::arm64::is_sub_sp_imm(w, sub_bytes)) {
       stack_frame_bytes += sub_bytes;
+    } else {
+      const hex::arm64::MemOp mem_pre = hex::arm64::decode_imm_mem(w);
+      if (mem_pre.valid && mem_pre.is_store && mem_pre.rn == 31u && mem_pre.idx_mode == 3u && mem_pre.disp < 0) {
+        stack_frame_bytes += static_cast<uint32_t>(-mem_pre.disp);
+      } else {
+        bool p_load = false, p_fp = false;
+        uint8_t p_rn = 0u, p_rt = 0u, p_rt2 = 0u, p_bytes = 0u, p_mode = 0u;
+        int32_t p_disp = 0;
+        if (decode_ldp_stp_stack_disp(w, p_load, p_fp, p_rn, p_rt, p_rt2, p_disp, p_bytes, &p_mode) &&
+            !p_load && p_rn == 31u && p_mode == 3u && p_disp < 0) {
+          stack_frame_bytes += static_cast<uint32_t>(-p_disp);
+        }
+      }
     }
 
     const hex::arm64::RegUsage ru = hex::arm64::decode_reg_usage(w);
@@ -280,6 +293,9 @@ uint32_t hex_infer_arm64_abi_v2(
     bool is_stack_spill_store = false;
     const hex::arm64::MemOp mem = hex::arm64::decode_imm_mem(w);
     if (mem.valid) {
+      if (mem.is_store && mem.rn == 31u && mem.idx_mode == 3u && mem.disp < 0) {
+        stack_frame_bytes += static_cast<uint32_t>(-mem.disp);
+      }
       if (!mem.is_store) {
         record_stack_arg_load(mem.rn, mem.disp, mem.width);
       } else {

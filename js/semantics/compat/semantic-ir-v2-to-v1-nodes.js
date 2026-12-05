@@ -1062,7 +1062,12 @@ export function projectNode(node, context) {
       if (isAddressConst) {
         inst.extra = { ...(inst.extra || {}), addressDerived: true };
       }
-      if (primaryOutput && c.value != null) primaryOutput.const = BigInt.asUintN(primaryOutput.bits || 64, c.value);
+      if (primaryOutput && c.value != null) {
+        const constBits = primaryOutput.bits || 64;
+        if (Number.isSafeInteger(constBits) && constBits > 0 && constBits <= 4096) {
+          primaryOutput.const = BigInt.asUintN(constBits, c.value);
+        }
+      }
       if (primaryOutput && c.float != null) { primaryOutput.float = c.float; primaryOutput.floatConst = c.float; primaryOutput.constKind = c.constKind || 'float'; }
       break;
     }
@@ -1214,7 +1219,12 @@ export function projectNode(node, context) {
         setBasic(V1_OP.ADDR, node.operator || 'address', []);
         inst.extra.value = c.value;
         inst.extra = { ...(inst.extra || {}), addressDerived: true };
-        if (primaryOutput) primaryOutput.const = BigInt.asUintN(primaryOutput.bits || 64, c.value);
+        if (primaryOutput) {
+          const addrBits = primaryOutput.bits || 64;
+          if (Number.isSafeInteger(addrBits) && addrBits > 0 && addrBits <= 4096) {
+            primaryOutput.const = BigInt.asUintN(addrBits, c.value);
+          }
+        }
       } else if (['add', 'sub'].includes(node.operator) && inputValues.length === 2
         && inputValues.every(value => value.bits === primaryOutput?.bits)) {
         // The canonical address already contains the shift/extension nodes.

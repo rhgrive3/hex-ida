@@ -563,13 +563,13 @@ function isStackPointerOrFrameRegisterId(registerId, allowNumberedFp = false) {
 const X86_64_ARGUMENT_REGISTER_SLOTS = new Map([
   ['rdi', 'arg0'], ['edi', 'arg0'], ['di', 'arg0'], ['dil', 'arg0'],
   ['rsi', 'arg1'], ['esi', 'arg1'], ['si', 'arg1'], ['sil', 'arg1'],
-  ['rdx', 'arg2'], ['edx', 'arg2'], ['dx', 'arg2'], ['dl', 'arg2'],
-  ['rcx', 'arg3'], ['ecx', 'arg3'], ['cx', 'arg3'], ['cl', 'arg3'],
+  ['rdx', 'arg2'], ['edx', 'arg2'], ['dx', 'arg2'], ['dl', 'arg2'], ['dh', 'arg2'],
+  ['rcx', 'arg3'], ['ecx', 'arg3'], ['cx', 'arg3'], ['cl', 'arg3'], ['ch', 'arg3'],
   ['r8', 'arg4'], ['r8d', 'arg4'], ['r8w', 'arg4'], ['r8b', 'arg4'],
   ['r9', 'arg5'], ['r9d', 'arg5'], ['r9w', 'arg5'], ['r9b', 'arg5'],
 ]);
 const X86_64_PARTIAL_ARGUMENT_REGISTERS = new Set([
-  'di', 'dil', 'si', 'sil', 'dx', 'dl', 'cx', 'cl', 'r8w', 'r8b', 'r9w', 'r9b',
+  'di', 'dil', 'si', 'sil', 'dx', 'dl', 'dh', 'cx', 'cl', 'ch', 'r8w', 'r8b', 'r9w', 'r9b',
 ]);
 const RISCV_INT_ARGUMENT_REGISTER_SLOTS = new Map([
   ['x10', 'arg0'], ['x11', 'arg1'], ['x12', 'arg2'], ['x13', 'arg3'],
@@ -1891,6 +1891,36 @@ export function buildMemorySsa(irFunction, cfg, options = {}) {
         nextDirty = [];
       }
       if (!converged) fail('memory-ssa-build-did-not-converge');
+    }
+    // Collapse any remaining trivial/cyclic self-referential phis (e.g. nested read-only loops).
+    let simplifiedPhi = true;
+    while (simplifiedPhi) {
+      simplifiedPhi = false;
+      for (let b = 0; b < blockCount; b += 1) {
+        const selfPhi = phiSentinels[b];
+        if (inDefs[b] !== selfPhi) continue;
+        const preds = predIndices[b];
+        let uniqueVal = null;
+        let trivial = true;
+        for (let p = 0; p < preds.length; p += 1) {
+          const val = outDefs[preds[p]];
+          if (val === selfPhi) continue;
+          if (uniqueVal === null) uniqueVal = val;
+          else if (val !== uniqueVal) { trivial = false; break; }
+        }
+        if (trivial && (isSyntheticRoot[b] || preds.length === 0)) {
+          const seed = seedDefForIndex(b, rIdx);
+          if (uniqueVal === null) uniqueVal = seed;
+          else if (seed !== uniqueVal) trivial = false;
+        }
+        if (trivial && uniqueVal !== null) {
+          for (let k = 0; k < blockCount; k += 1) {
+            if (inDefs[k] === selfPhi) inDefs[k] = uniqueVal;
+            if (outDefs[k] === selfPhi) outDefs[k] = uniqueVal;
+          }
+          simplifiedPhi = true;
+        }
+      }
     }
     const phiIdBySentinel = new Map();
     for (let b = 0; b < blockCount; b += 1) {

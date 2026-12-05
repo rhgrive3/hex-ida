@@ -11,6 +11,7 @@ export const MACHINE_EFFECT_DEFAULT_BUDGET = Object.freeze({
   maxIntrinsicRegisters: 4096,
   maxIntrinsicControlEffects: 256,
   maxIntrinsicMemoryAccesses: 4096,
+  maxControlTargets: 4096,
 });
 
 export const MACHINE_EFFECT_COMPLETENESS = Object.freeze([
@@ -538,7 +539,7 @@ function normalizeControlEffect(input, options = {}) {
   assertAllowedKeys(input, CONTROL_FIELDS_BY_KIND[kind], 'machine-effects-control-field-not-allowed');
   const out = { kind };
   if (input.target != null) out.target = serializable(input.target, 'machine-effects-invalid-control-target');
-  if (input.targets != null) out.targets = array(input.targets, 'machine-effects-invalid-control-targets').map((value) => serializable(value, 'machine-effects-invalid-control-target'));
+  if (input.targets != null) out.targets = boundedArray(input.targets, 'machine-effects-invalid-control-targets', options, 'maxControlTargets').map((value) => serializable(value, 'machine-effects-invalid-control-target'));
   if (input.condition != null) out.condition = serializable(input.condition, 'machine-effects-invalid-control-condition');
   if (input.fallthrough != null) out.fallthrough = serializable(input.fallthrough, 'machine-effects-invalid-control-fallthrough');
   if (input.reason != null) out.reason = nonEmpty(input.reason, 'machine-effects-invalid-control-reason');

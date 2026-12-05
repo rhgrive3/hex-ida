@@ -241,15 +241,22 @@ export function predecessorsOf(cfg, blockId) {
 }
 
 function sortedSuccessorTargets(block) {
+  if (!block || typeof block !== 'object') fail('semantic-cfg-invalid-successor');
   const succs = block.successors;
+  if (!Array.isArray(succs)) fail('semantic-cfg-invalid-successors');
   const len = succs.length;
   if (len === 0) return [];
-  if (len === 1) return [succs[0].to];
+  if (len === 1) {
+    if (!succs[0] || typeof succs[0].to !== 'string') fail('semantic-cfg-invalid-successor');
+    return [succs[0].to];
+  }
   const targets = new Array(len);
   let needsSort = false;
+  if (!succs[0] || typeof succs[0].to !== 'string') fail('semantic-cfg-invalid-successor');
   let prev = succs[0].to;
   targets[0] = prev;
   for (let i = 1; i < len; i += 1) {
+    if (!succs[i] || typeof succs[i].to !== 'string') fail('semantic-cfg-invalid-successor');
     const cur = succs[i].to;
     targets[i] = cur;
     if (cur < prev) needsSort = true;
@@ -366,7 +373,9 @@ export function analyzeSemanticDominance(cfg, options = {}) {
   }
   const reachablePredIndices = new Array(rpoCount);
   for (let index = 0; index < rpoCount; index += 1) {
-    const preds = byId.get(rpo[index]).predecessors;
+    const block = byId.get(rpo[index]);
+    if (!block || !Array.isArray(block.predecessors)) fail('semantic-cfg-invalid-predecessors');
+    const preds = block.predecessors;
     const list = [];
     for (let p = 0; p < preds.length; p += 1) {
       const pIdx = order.get(preds[p]);

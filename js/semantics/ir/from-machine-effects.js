@@ -166,7 +166,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
     });
   }
 
-  function machineAttributes(effect, extra = {}) {
+  function machineAttributes(effect, extra = {}, { includeUndefinedResult = true } = {}) {
     const operation = effect.operation ?? null;
     return {
       machineEffects: {
@@ -176,7 +176,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
         bundleCompleteness: bundle.completeness,
         sourceEffectId: effect.sourceEffectId,
         ...(operation == null ? {} : { operationKind: operation.kind }),
-        ...(operation?.undefinedResult == null ? {} : { undefinedResult: operation.undefinedResult }),
+        ...(includeUndefinedResult && operation?.undefinedResult != null ? { undefinedResult: operation.undefinedResult } : {}),
         ...(operation?.metadata == null ? {} : { operationMetadata: operation.metadata }),
         ...(bundle.metadata == null ? {} : { bundleMetadata: bundle.metadata }),
         ...(bundle.possibleFaults.length ? { possibleFaults: bundle.possibleFaults } : {}),
@@ -290,7 +290,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
       kind: 'const',
       blockId,
       outputs: [valueId],
-      attributes: machineAttributes(effect, { constant: machineValue }),
+      attributes: machineAttributes(effect, { constant: machineValue }, { includeUndefinedResult: false }),
       sourceEffectIds: [effect.sourceEffectId],
       origin,
     });
@@ -320,7 +320,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
       blockId,
       outputs: [valueId],
       variable,
-      attributes: machineAttributes(effect, { implicitFromMachineValue: true }),
+      attributes: machineAttributes(effect, { implicitFromMachineValue: true }, { includeUndefinedResult: false }),
       sourceEffectIds: [effect.sourceEffectId],
       origin,
     });
@@ -1117,6 +1117,10 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
         return;
       }
       if (rawTargets.length !== 1) {
+        emitUnknownEffects(effect, 'branch-target-cardinality', ['control'], { control, rawTargets });
+        return;
+      }
+      if (rawTargets.length !== 1) {
         emitUnknownEffects(effect, 'branch-target-not-single', ['control'], { control });
         return;
       }
@@ -1147,7 +1151,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
       const conditionId = resolveControlCondition(effect, control.condition);
       if (rawTargets.length < 2) {
         if (control.fallthrough != null) rawTargets.push(control.fallthrough);
-        else rawTargets.push({ kind: 'fallthrough-continuation', instructionId: bundle.instructionId });
+        else if (rawTargets.length < 2) rawTargets.push({ kind: 'fallthrough-continuation', instructionId: bundle.instructionId });
       }
       if (!conditionId || rawTargets.length !== 2) {
         emitUnknownEffects(effect, 'conditional-branch-not-fully-representable', ['control'], { control });

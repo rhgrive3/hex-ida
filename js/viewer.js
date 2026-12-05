@@ -174,6 +174,7 @@ export class CodeViewer {
     return this.fixedInstructionSize() == null && decode !== 'unsupported' && this.architectureId() !== 'unknown';
   }
 
+  _fixedWidth() { return this.mode === 'hex' ? HEX_ROW_BYTES : (this.fixedInstructionSize() || HEX_ROW_BYTES); }
   _bigRows() { return this.totalRowsBig > MAX_SAFE_ROW; }
 
   _setTotalRows(totalBig) {
@@ -813,7 +814,13 @@ export class CodeViewer {
     this.goToRow(this._rowPlus(this.topRow(), n), 'top');
   }
   scrollByPages(n) { this.scrollByRows(n * Math.max(1, this.visibleRows() - 2)); }
-  _rowPlus(row, n) { return typeof row === 'bigint' ? row + BigInt(n) : row + n; }
+  _rowPlus(row, n) {
+    if (typeof row === 'bigint' || this._bigRows()) {
+      const delta = Number(n);
+      return toRowBig(row) + BigInt(Number.isFinite(delta) ? Math.trunc(delta) : 0);
+    }
+    return row + n;
+  }
   _chunkOf(row) { return typeof row === 'bigint' ? Number(row / BigInt(CHUNK_ROWS)) : Math.floor(row / CHUNK_ROWS); }
   revealRow(row) {
     if (!this.totalRows) return;
@@ -885,7 +892,8 @@ export class CodeViewer {
     const { chunk, idx } = this._rowChunk(row);
     const entry=this.backend.peek(this.region.id,chunk,false);
     const out={ row, address:this.rowAddress(row), bytes:null, mnemonic:null, operands:null };
-    if (entry?.bytes) { const off=idx*4, n=Math.min(4,entry.bytes.length-off); if(n>0) out.bytes=bytesHex(entry.bytes,off,n,true); }
+    const width = this._fixedWidth();
+    if (entry?.bytes) { const off=idx*width, n=Math.min(width,entry.bytes.length-off); if(n>0) out.bytes=bytesHex(entry.bytes,off,n,true); }
     const asm=this.backend.peek(this.region.id,chunk,true);
     if (asm?.mn) { out.mnemonic=asm.mn[idx]||''; out.operands=asm.ops[idx]||''; }
     const patch = out.address != null && this.patchFor ? this.patchFor(out.address) : null;
@@ -1074,7 +1082,8 @@ export class CodeViewer {
   }
 
   _paintFixedRow(el,row,entry,asmEntry,top) {
-    const { idx } = this._rowChunk(row),off=idx*4,avail=entry?.bytes?Math.min(4,entry.bytes.length-off):0;
+    const width = this._fixedWidth();
+    const { idx } = this._rowChunk(row),off=idx*width,avail=entry?.bytes?Math.min(width,entry.bytes.length-off):0;
     const bytes=avail>0?entry.bytes.subarray(off,off+avail):null;
     let mn='',ops='';if(this.mode==='asm'){if(asmEntry?.mn){mn=asmEntry.mn[idx]||'';ops=asmEntry.ops[idx]||'';}else if(entry?.error)mn='???';else mn='…';}
     this._paintBase(el,row,top,this.rowAddress(row),bytes,mn,ops,{idx,asmEntry});
@@ -1173,7 +1182,7 @@ export class CodeViewer {
     const thumbH=this._thumbHeight(trackH,visible);let frac=0;
     if(this.isVariableAsm()){const address=this.rowAddress(top)??this.region.vmAddr;frac=this.region.size>0n?Number(((address-this.region.vmAddr)*1_000_000n)/this.region.size)/1_000_000:0;}
     else if(this.totalRows){if(this._bigRows()){const address=this.rowAddress(top);frac=address!=null&&this.region.size>0n?Number(((address-this.region.vmAddr)*1_000_000n)/this.region.size)/1_000_000:0;}else{const span=Math.max(1,this.totalRows-visible);frac=Math.max(0,Math.min(1,top/span));}}
-    const y=Math.round(Math.max(0,Math.min(1,frac))*(trackH-thumbH)),style=this.thumb.style,h=thumbH+'px',t=y+'px';if(style.height!==h)style.height=h;if(style.top!==t)style.top=t;
+    const y=Math.round(Math.max(0,Math.min(1,frac))*Math.max(0,trackH-thumbH)),style=this.thumb.style,h=thumbH+'px',t=y+'px';if(style.height!==h)style.height=h;if(style.top!==t)style.top=t;
   }
 
   _bindPointer() {
@@ -1373,6 +1382,21 @@ export class CodeViewer {
       suppressTargetJumpUntil = Date.now() + 450;
       reset();
     }, plainOpts);
+    this.vp.addEventListener('pointerleave', (e) => {
+      if (!gesture || (e?.pointerId != null && e.pointerId !== gesture.pointerId)) return;
+      clearTimer();
+    }, passiveOpts);
+    const outsideTarget = typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+      ? window
+      : (typeof document !== 'undefined' && typeof document.addEventListener === 'function' ? document : null);
+    if (outsideTarget) {
+      const onOutsideEnd = (e) => {
+        if (!gesture || (e?.pointerId != null && e.pointerId !== gesture.pointerId)) return;
+        reset({ suppressClick: gesture.moved || gesture.longFired });
+      };
+      outsideTarget.addEventListener('pointerup', onOutsideEnd, passiveOpts);
+      outsideTarget.addEventListener('pointercancel', onOutsideEnd, passiveOpts);
+    }
     // ダブルクリックで、その行をその場で書き換える（行内エディタ）
     this.vp.addEventListener('dblclick', (e) => {
       if (typeof this.onEditRow !== 'function' || this.mode !== 'asm') return;

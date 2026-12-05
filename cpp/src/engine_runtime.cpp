@@ -555,6 +555,7 @@ HexStatus hex_engine_rewrite_typed_pointers_c(
     uint32_t readable_mode) {
   ensure_initialized();
   if (!src || !dst || dst_cap == 0u || !out_len) {
+    if (out_len) *out_len = 0u;
     return HEX_ERR_INVALID_ARG;
   }
   const uintptr_t s_lo = reinterpret_cast<uintptr_t>(src);

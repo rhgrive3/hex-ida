@@ -270,16 +270,89 @@ bool lookup_selector_in_slot(
   return false;
 }
 
-bool try_lookup_with_priority(
-    const uint8_t* key,
-    uint32_t key_len,
-    uint32_t slot_mask,
+bool lookup_symbol_in_slot_with_flags(
+    uint32_t slot_id,
+    const uint8_t* sym,
+    uint32_t len,
+    uint32_t eff_flags,
     HexTilSigRecord64* out_rec) {
-  // Strict priority: Slot 3 (User Header) > Slot 2 (Pack B) > Slot 1 (Pack A) > Slot 0 (Core TIL)
+  // Stage 1: Exact raw match in this slot
+  if (lookup_symbol_in_slot(slot_id, sym, len, out_rec)) {
+    return true;
+  }
+
+  // Stage 2: Mangled Darwin prefix normalization (__Z -> _Z, ___Z -> _Z, _$s -> $s, _$S -> $S)
+  if (is_mangled_prefix(sym, len)) {
+    if (len > 3u && sym[0] == '_' && sym[1] == '_' && sym[2] == '_' && sym[3] == 'Z') {
+      if (lookup_symbol_in_slot(slot_id, sym + 2u, len - 2u, out_rec)) return true;
+    } else if (len > 2u && sym[0] == '_' && sym[1] == '_' && sym[2] == 'Z') {
+      if (lookup_symbol_in_slot(slot_id, sym + 1u, len - 1u, out_rec)) return true;
+    } else if (len > 2u && sym[0] == '_' && sym[1] == '$' && (sym[2] == 's' || sym[2] == 'S')) {
+      if (lookup_symbol_in_slot(slot_id, sym + 1u, len - 1u, out_rec)) return true;
+    }
+    return false;
+  }
+
+  // Stage 3: Underscore stripping for non-mangled C symbols (strict RAW_ONLY)
+  if ((eff_flags & HEX_TIL_LOOKUP_RAW_ONLY) == 0u) {
+    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP1) != 0u && len > 1u && sym[0] == '_') {
+      if (lookup_symbol_in_slot(slot_id, sym + 1u, len - 1u, out_rec)) {
+        return true;
+      }
+    }
+    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP_ALL) != 0u) {
+      uint32_t skip = 0u;
+      while (skip < len && sym[skip] == '_') skip += 1u;
+      if (skip > 1u && skip < len) {
+        if (lookup_symbol_in_slot(slot_id, sym + skip, len - skip, out_rec)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool try_lookup_with_priority_flags(
+    const uint8_t* sym,
+    uint32_t len,
+    uint32_t slot_mask,
+    uint32_t eff_flags,
+    HexTilSigRecord64* out_rec) {
+  // Strict slot-first priority: Slot 3 (User Header) > Slot 2 (Pack B) > Slot 1 (Pack A) > Slot 0 (Core TIL)
   for (int32_t s = 3; s >= 0; --s) {
     const uint32_t sid = static_cast<uint32_t>(s);
     if ((slot_mask & (1u << sid)) == 0u) continue;
-    if (lookup_symbol_in_slot(sid, key, key_len, out_rec)) {
+    if (lookup_symbol_in_slot_with_flags(sid, sym, len, eff_flags, out_rec)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Lookup full 32-bit byte_size and member_count from ExtChunk structLayouts (fixes 31B clamp & CGRect 256-bit)
+bool lookup_ext_layout_info(
+    const MountedTilSlot& slot,
+    uint16_t tid,
+    uint32_t* out_byte_size,
+    uint16_t* out_member_count) {
+  if ((slot.header.flags & HEX_TIL_FLAG_HAS_EXT_CHUNK) == 0u) return false;
+  const uint32_t ext_off = slot.header.ext_chunk_off;
+  if (ext_off == 0u || ext_off > slot.len || slot.len - ext_off < 8u) return false;
+  const uint32_t enum_count = read_u32_le(slot.data + ext_off);
+  const uint32_t layout_count = read_u32_le(slot.data + ext_off + 4u);
+  uint32_t enum_bytes = 0u, layout_defs_off = 0u, layout_bytes = 0u, defs_end = 0u;
+  if (!checked_mul_u32(enum_count, 8u, &enum_bytes)) return false;
+  if (!checked_add_u32(ext_off + 8u, enum_bytes, &layout_defs_off)) return false;
+  if (!checked_mul_u32(layout_count, 12u, &layout_bytes)) return false;
+  if (!checked_add_u32(layout_defs_off, layout_bytes, &defs_end) || defs_end > slot.len) return false;
+  for (uint32_t i = 0u; i < layout_count; ++i) {
+    const uint8_t* lp = slot.data + layout_defs_off + i * 12u;
+    const uint16_t raw_tid = read_u16_le(lp + 0u);
+    const uint16_t resolved = remap_tid(slot, raw_tid);
+    if (resolved == tid) {
+      if (out_member_count != nullptr) *out_member_count = read_u16_le(lp + 2u);
+      if (out_byte_size != nullptr) *out_byte_size = read_u32_le(lp + 4u);
       return true;
     }
   }
@@ -560,6 +633,52 @@ HexStatus hex_til_mount(
     }
   }
 
+  // 6b. Validate ExtChunk (enum defs, layout defs, item/member bounds, NUL-terminated names)
+  if ((hdr.flags & HEX_TIL_FLAG_HAS_EXT_CHUNK) != 0u) {
+    const uint32_t ext_off = hdr.ext_chunk_off;
+    const uint32_t ext_enum_count = read_u32_le(blob + ext_off);
+    const uint32_t ext_layout_count = read_u32_le(blob + ext_off + 4u);
+    uint32_t enum_defs_bytes = 0u, layout_defs_off = 0u, layout_defs_bytes = 0u, ext_defs_end = 0u;
+    if (!checked_mul_u32(ext_enum_count, 8u, &enum_defs_bytes)) return HEX_ERR_INVALID_ARG;
+    if (!checked_add_u32(ext_off + 8u, enum_defs_bytes, &layout_defs_off)) return HEX_ERR_INVALID_ARG;
+    if (!checked_mul_u32(ext_layout_count, 12u, &layout_defs_bytes)) return HEX_ERR_INVALID_ARG;
+    if (!checked_add_u32(layout_defs_off, layout_defs_bytes, &ext_defs_end) || ext_defs_end > len) {
+      return HEX_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < ext_enum_count; ++i) {
+      const uint8_t* ep = blob + ext_off + 8u + i * 8u;
+      const uint16_t item_count = read_u16_le(ep + 2u);
+      const uint32_t rel_items_off = read_u32_le(ep + 4u);
+      uint32_t items_off = 0u, items_bytes = 0u, items_end = 0u;
+      if (!checked_add_u32(ext_off, rel_items_off, &items_off)) return HEX_ERR_INVALID_ARG;
+      if (!checked_mul_u32(static_cast<uint32_t>(item_count), 16u, &items_bytes)) return HEX_ERR_INVALID_ARG;
+      if (!checked_add_u32(items_off, items_bytes, &items_end)) return HEX_ERR_INVALID_ARG;
+      if (items_off < ext_defs_end || items_end > len) return HEX_ERR_INVALID_ARG;
+      for (uint32_t j = 0u; j < item_count; ++j) {
+        const uint32_t name_off = read_u32_le(blob + items_off + j * 16u + 8u);
+        if (!validate_nul_string(blob, hdr.str_pool_off, str_pool_end, name_off)) {
+          return HEX_ERR_INVALID_ARG;
+        }
+      }
+    }
+    for (uint32_t i = 0u; i < ext_layout_count; ++i) {
+      const uint8_t* lp = blob + layout_defs_off + i * 12u;
+      const uint16_t member_count = read_u16_le(lp + 2u);
+      const uint32_t rel_members_off = read_u32_le(lp + 8u);
+      uint32_t members_off = 0u, members_bytes = 0u, members_end = 0u;
+      if (!checked_add_u32(ext_off, rel_members_off, &members_off)) return HEX_ERR_INVALID_ARG;
+      if (!checked_mul_u32(static_cast<uint32_t>(member_count), 16u, &members_bytes)) return HEX_ERR_INVALID_ARG;
+      if (!checked_add_u32(members_off, members_bytes, &members_end)) return HEX_ERR_INVALID_ARG;
+      if (members_off < ext_defs_end || members_end > len) return HEX_ERR_INVALID_ARG;
+      for (uint32_t j = 0u; j < member_count; ++j) {
+        const uint32_t name_off = read_u32_le(blob + members_off + j * 16u + 8u);
+        if (!validate_nul_string(blob, hdr.str_pool_off, str_pool_end, name_off)) {
+          return HEX_ERR_INVALID_ARG;
+        }
+      }
+    }
+  }
+
   // 7. Allocate arena slot, copy blob, and capture slot generation
   uint8_t* dst = hex_type_arena_alloc_slot(slot_id, len);
   if (dst == nullptr) return HEX_ERR_OOM;
@@ -632,30 +751,9 @@ HexStatus hex_til_lookup_symbol(
   const uint32_t eff_mask = (slot_mask == 0u) ? 0x0Fu : (slot_mask & 0x0Fu);
   const uint32_t eff_flags = (lookup_flags == 0u) ? HEX_TIL_LOOKUP_DEFAULT : lookup_flags;
 
-  // Stage 1: Exact raw match (User Header > Pack B > Pack A > Core TIL)
-  if (try_lookup_with_priority(sym, len, eff_mask, out_rec64)) {
+  if (try_lookup_with_priority_flags(sym, len, eff_mask, eff_flags, out_rec64)) {
     g_til.lookup_hits += 1u;
     return HEX_OK;
-  }
-
-  // Stage 2 & 3: Underscore stripping for non-mangled C symbols (§3.2)
-  if ((eff_flags & HEX_TIL_LOOKUP_RAW_ONLY) == 0u && !is_mangled_prefix(sym, len)) {
-    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP1) != 0u && len > 1u && sym[0] == '_') {
-      if (try_lookup_with_priority(sym + 1u, len - 1u, eff_mask, out_rec64)) {
-        g_til.lookup_hits += 1u;
-        return HEX_OK;
-      }
-    }
-    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP_ALL) != 0u) {
-      uint32_t skip = 0u;
-      while (skip < len && sym[skip] == '_') skip += 1u;
-      if (skip > 1u && skip < len) {
-        if (try_lookup_with_priority(sym + skip, len - skip, eff_mask, out_rec64)) {
-          g_til.lookup_hits += 1u;
-          return HEX_OK;
-        }
-      }
-    }
   }
 
   g_til.lookup_misses += 1u;
@@ -866,28 +964,9 @@ bool lookup_symbol_impl(
   if (eff_mask == 0u) return false;
   const uint32_t eff_flags = (lookup_flags == 0u) ? HEX_TIL_LOOKUP_DEFAULT : lookup_flags;
 
-  if (try_lookup_with_priority(sym, len, eff_mask, out_rec)) {
+  if (try_lookup_with_priority_flags(sym, len, eff_mask, eff_flags, out_rec)) {
     g_til.lookup_hits += 1u;
     return true;
-  }
-
-  if ((eff_flags & HEX_TIL_LOOKUP_RAW_ONLY) == 0u && !is_mangled_prefix(sym, len)) {
-    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP1) != 0u && len > 1u && sym[0] == '_') {
-      if (try_lookup_with_priority(sym + 1u, len - 1u, eff_mask, out_rec)) {
-        g_til.lookup_hits += 1u;
-        return true;
-      }
-    }
-    if ((eff_flags & HEX_TIL_LOOKUP_ALLOW_STRIP_ALL) != 0u) {
-      uint32_t skip = 0u;
-      while (skip < len && sym[skip] == '_') skip += 1u;
-      if (skip > 1u && skip < len) {
-        if (try_lookup_with_priority(sym + skip, len - skip, eff_mask, out_rec)) {
-          g_til.lookup_hits += 1u;
-          return true;
-        }
-      }
-    }
   }
 
   g_til.lookup_misses += 1u;

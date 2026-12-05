@@ -168,6 +168,7 @@
   /** ldr (literal) — 手近に置かれた定数を読む形。 */
   function literalTarget(w, pc) {
     if (masked(w, 0x3b000000) !== 0x18000000) return null;
+    if (masked(w, 0xff000000) === 0xdc000000) return null;
     return canonical64(pc + BigInt(signExtend32((w >>> 5) & 0x7ffff, 19) * 4));
   }
 
@@ -540,15 +541,28 @@ acquire, release,
   /* ── 計算 ───────────────────────────────────────────────── */
 
   function isAddSubImm(w) { return masked(w, 0x1f800000) === 0x11000000; }
-  function isAddSubShifted(w) { return masked(w, 0x1f200000) === 0x0b000000; }
-  function isAddSubExtended(w) { return masked(w, 0x1f200000) === 0x0b200000; }
+  function isAddSubShifted(w) {
+    if (masked(w, 0x1f200000) !== 0x0b000000) return false;
+    if (((w >>> 22) & 3) === 3) return false;
+    if (((w >>> 31) & 1) === 0 && ((w >>> 15) & 1) !== 0) return false;
+    return true;
+  }
+  function isAddSubExtended(w) {
+    if (masked(w, 0x1fe00000) !== 0x0b200000) return false;
+    if (((w >>> 10) & 7) > 4) return false;
+    return true;
+  }
   function isLogicImm(w) { return masked(w, 0x1f800000) === 0x12000000; }
   // ORR (immediate) with ZR as the source is the architectural MOV #imm alias.
   // Capstone prints the alias, so semantic kind statistics must do the same.
   function isLogicalImmediateMove(w) {
     return isLogicImm(w) && ((w >>> 29) & 3) === 1 && rn(w) === 31;
   }
-  function isLogicShifted(w) { return masked(w, 0x1f000000) === 0x0a000000; }
+  function isLogicShifted(w) {
+    if (masked(w, 0x1f000000) !== 0x0a000000) return false;
+    if (((w >>> 31) & 1) === 0 && ((w >>> 15) & 1) !== 0) return false;
+    return true;
+  }
   function isMoveWide(w) {
     if (masked(w, 0x1f800000) !== 0x12800000) return false;
     const opc = (w >>> 29) & 3;
@@ -558,25 +572,57 @@ acquire, release,
     return is64 || hw < 2;
   }
   function isBitfield(w) { return masked(w, 0x1f800000) === 0x13000000; }
-  function isDp3(w) { return masked(w, 0x1f000000) === 0x1b000000; }      // madd / msub / smull …
-  function isDp2(w) { return masked(w, 0x5fe00000) === 0x1ac00000; }      // udiv / sdiv / lslv …
-  function isCondSelect(w) { return masked(w, 0x1fe00000) === 0x1a800000; }
-  function isFpCondSelect(w) { return masked(w, 0x5f200c00) === 0x1e200c00; }
-  function isCondCompare(w) { return masked(w, 0x1fe00000) === 0x1a400000; }
-  function isFpDp2(w) { return masked(w, 0x5f200c00) === 0x1e200800; }
-  function isFpDp3(w) { return masked(w, 0x5f200000) === 0x1f000000; }
-  function isFpDp1(w) { return masked(w, 0x5f207c00) === 0x1e204000; }
-  function isFpCompare(w) { return masked(w, 0x5f203c00) === 0x1e202000; }
-  function isFpToInt(w) { return masked(w, 0x5f20fc00) === 0x1e200000; }
-  function isFpImm(w) { return masked(w, 0x5f201c00) === 0x1e201000; }
+  function isDp3(w) {
+    if (masked(w, 0x7f000000) !== 0x1b000000) return false;
+    const sf = ((w >>> 31) & 1) !== 0;
+    const op31 = (w >>> 21) & 7;
+    return sf || op31 === 0;
+  }
+  function isDp2(w) { return masked(w, 0x7fe00000) === 0x1ac00000; }      // udiv / sdiv / lslv …
+  function isCondSelect(w) { return masked(w, 0x3fe00000) === 0x1a800000; }
+  function isFpCondSelect(w) { return masked(w, 0xff200c00) === 0x1e200c00; }
+  function isCondCompare(w) { return masked(w, 0x3fe00000) === 0x3a400000; }
+  function isFpDp2(w) { return masked(w, 0xff200c00) === 0x1e200800; }
+  function isFpDp3(w) { return masked(w, 0xff200000) === 0x1f000000; }
+  function isFpDp1(w) { return masked(w, 0xff207c00) === 0x1e204000; }
+  function isFpCompare(w) { return masked(w, 0xff203c00) === 0x1e202000; }
+  function isFpToInt(w) { return masked(w, 0x7f20fc00) === 0x1e200000; }
+  function isFpImm(w) { return masked(w, 0xff201c00) === 0x1e201000; }
   // Fixed-point scalar SCVTF/UCVTF/FCVT* forms use the same conversion family
   // but keep the scale in imm6, so the ordinary scalar mask does not match.
-  function isFpFixedConvert(w) { return masked(w, 0x5f200000) === 0x1e000000; }
+  function isFpFixedConvert(w) { return masked(w, 0x7f200000) === 0x1e000000; }
   // Advanced-SIMD scalar SCVTF/UCVTF (e.g. scvtf s0, s0).  Ignore the U
   // (signed/unsigned) and precision bits while retaining the opcode family.
   function isSimdScalarIntFloatConvert(w) { return masked(w, 0xdf3ffc00) === 0x5e21d800; }
   // RBIT/REV*/CLZ/CLS are integer one-source bit transforms.
-  function isIntegerOneSourceBitOp(w) { return masked(w, 0x5fe00000) === 0x5ac00000; }
+  function isIntegerOneSourceBitOp(w) { return masked(w, 0x7fe00000) === 0x5ac00000; }
+  function isSvc(w) { return masked(w, 0xffe0001f) === 0xd4000001; }
+  function isAdcSbc(w) { return masked(w, 0x1fe0fc00) === 0x1a000000; }
+  function isExtr(w) {
+    if (masked(w, 0x7fa00000) !== 0x13800000) return false;
+    const sf = (w >>> 31) & 1;
+    if (sf !== ((w >>> 22) & 1)) return false;
+    return sf !== 0 || ((w >>> 10) & 0x3f) < 32;
+  }
+  function isPacWord(w) {
+    if (masked(w, 0xffffe000) === 0xdac10000) return true;
+    if (masked(w, 0xffffe3e0) === 0xdac123e0) return true;
+    if (masked(w, 0xfffffbe0) === 0xdac143e0) return true;
+    if (masked(w, 0xfffffbff) === 0xdac1a3fe) return true;
+    if (masked(w, 0xffe0fc00) === 0x9ac03000) return true;
+    if (masked(w, 0xffffff1f) === 0xd503231f) return true;
+    if (masked(w, 0xffffff3f) === 0xd503211f) return true;
+    if (w === 0xd50320ff || w === 0xd50324ff) return true;
+    if (masked(w, 0xfffffbe0) === 0xd65f0be0) return true;
+    if (masked(w, 0xffc0001f) === 0x5500001f) return true;
+    if (masked(w, 0xfffffbff) === 0xd69f0bff) return true;
+    if (masked(w, 0xfffff81f) === 0xd61f081f) return true;
+    if (masked(w, 0xfffff81f) === 0xd63f081f) return true;
+    if (masked(w, 0xfffff800) === 0xd71f0800) return true;
+    if (masked(w, 0xfffff800) === 0xd73f0800) return true;
+    if (masked(w, 0xff200400) === 0xf8200400) return true;
+    return false;
+  }
 
   /** cmp / cmn / tst — 「比較して、そのあと分岐する」形。 */
   function isCompare(w) {
@@ -603,10 +649,10 @@ acquire, release,
   function isMultiply(w) {
     if (!isDp3(w)) return false;
     const op31 = (w >>> 21) & 7;
-    // 000 = madd/msub, 001/010 = smaddl/smsubl, 101/110 = umaddl/umsubl,
-    // 011 = smulh, 111 = umulh
-    return op31 === 0 || op31 === 1 || op31 === 2 || op31 === 3 ||
-           op31 === 5 || op31 === 6 || op31 === 7;
+    const o0 = (w >>> 15) & 1;
+    if (op31 === 0 || op31 === 1 || op31 === 5) return true;
+    if (op31 === 2 || op31 === 6) return o0 === 0;
+    return false;
   }
 
   function isDivide(w) {
@@ -638,14 +684,14 @@ acquire, release,
   function isSimd(w) {
     if (masked(w, 0x9f000000) === 0x0e000000) return true;   // advanced SIMD (3 same など)
     if (masked(w, 0x9f000000) === 0x0f000000) return true;
-    if (masked(w, 0xbf000000) === 0x0c000000) return true;   // SIMD の load/store multiple
-    if (masked(w, 0xbf000000) === 0x0d000000) return true;
+    if (masked(w, 0xde000000) === 0x5e000000) return true;   // AdvSIMD scalar / SHA1 / SHA256
+    if (masked(w, 0xff000000) === 0xce000000) return true;   // Crypto SHA512 / SHA3 / SM3 / SM4
     return false;
   }
 
   function isNop(w) {
     if (w === 0xd503201f) return true;                       // nop
-    if (masked(w, 0xffffff1f) === 0xd503241f) return true;   // bti
+    if (masked(w, 0xffffff3f) === 0xd503241f) return true;   // bti
     if (masked(w, 0xfffff01f) === 0xd503201f) return true;   // hint 全般
     if (w === 0xd503233f || w === 0xd503237f) return true;   // paciasp / pacibsp
     if (w === 0xd50323bf || w === 0xd50323ff) return true;   // autiasp / autibsp
@@ -673,6 +719,8 @@ acquire, release,
     switch ((w >>> 25) & 0xf) {
       case 0:
         return masked(w, 0xffff0000) === 0x00000000 ? KIND.TRAP : KIND.OTHER;
+      case 2:
+        return KIND.SIMD;
       case 4:
         return classifyMemoryKind(w);
       case 5:
@@ -716,16 +764,17 @@ acquire, release,
           return KIND.LOGIC;
         }
         if (isMoveWide(w)) return KIND.MOVIMM;
-        if (isBitfield(w)) return KIND.SHIFT;
+        if (isBitfield(w) || isExtr(w)) return KIND.SHIFT;
         return KIND.OTHER;
       case 10:
         if (isNop(w)) return KIND.NOP;
         if (masked(w, 0xffe0001f) === 0xd4200000) return KIND.TRAP;
+        if (isRet(w)) return KIND.RET;
         if (isCallImm(w)) return KIND.CALL;
         if (isRet(w)) return KIND.RET;
         if (isBranchImm(w)) return KIND.BRANCH;
         if (masked(w, 0xff000010) === 0x54000000 || masked(w, 0x7e000000) === 0x34000000) return KIND.CONDBR;
-        if (isSystem(w)) return KIND.SYS;
+        if (isSvc(w) || isSystem(w)) return KIND.SYS;
         return KIND.OTHER;
       case 11:
         if (isCallImm(w)) return KIND.CALL;
@@ -736,7 +785,10 @@ acquire, release,
         return KIND.OTHER;
       case 12:
       case 14:
-        if (masked(w, 0x3b000000) === 0x18000000) return isPrefetchLiteral(w) ? KIND.OTHER : KIND.LITERAL;
+        if (masked(w, 0x3b000000) === 0x18000000) {
+          if (masked(w, 0xff000000) === 0xdc000000) return KIND.OTHER;
+          return isPrefetchLiteral(w) ? KIND.OTHER : KIND.LITERAL;
+        }
         return classifyMemoryKind(w);
       case 13:
         if (isPacWord(w)) return KIND.SYS;
@@ -760,6 +812,7 @@ acquire, release,
         }
         if (isFpImm(w)) return KIND.MOVIMM;
         if (isFpCondSelect(w)) return KIND.CSEL;
+        if (isSimd(w)) return KIND.SIMD;
         return KIND.OTHER;
       default:
         return KIND.OTHER;
@@ -890,11 +943,9 @@ acquire, release,
       compareWith: null,  // cmp の相手が定数ならその値
       rd: rd(w), rn: rn(w), rm: rm(w),
     };
-    if (kind === KIND.CALL || kind === KIND.BRANCH) out.target = branchImm26(w, pc);
-    else if (kind === KIND.CONDBR) out.target = condBranchTarget(w, pc);
-    else if (kind === KIND.LITERAL) out.target = literalTarget(w, pc);
+    out.target = wordTarget(w, pc);
     if (kind === KIND.ADRP) out.pcRel = pcRelTarget(w, pc);
-    if (kind === KIND.LOAD || kind === KIND.STORE || kind === KIND.ATOMIC) out.memory = memoryAccess(w);
+    out.memory = memoryAccess(w);
     if (kind === KIND.CMP) out.compareWith = compareImmediate(w);
     return out;
   }
@@ -1048,6 +1099,7 @@ acquire, release,
            ((w >>> 27) & 7) === 5 &&        // 組の読み書き
            ((w >>> 26) & 1) === 0 &&        // 整数（SIMD ではない）
            ((w >>> 25) & 1) === 0 &&        // ここが 1 なら別の命令
+           ((w >>> 23) & 3) !== 0 &&        // stnp を除外
            ((w >>> 22) & 1) === 0 &&        // 書き込み
            rn(w) === 31;                    // 土台が sp
   }
@@ -1059,7 +1111,7 @@ acquire, release,
 
   function looksLikePrologue(w) {
     return isStpToSp(w) || isSubSp(w) ||
-           w === 0xd503245f || w === 0xd50324df ||     // bti c / bti jc (exclude bti j and bare bti)
+           masked(w, 0xffffff3f) === 0xd503241f ||     // bti
            w === 0xd503233f || w === 0xd503237f;        // paciasp / pacibsp
   }
 
