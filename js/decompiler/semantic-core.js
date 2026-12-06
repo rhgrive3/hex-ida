@@ -606,44 +606,39 @@ export function isExactOperandForwardMove(def) {
     && Array.isArray(def.args) && def.args.length === 1;
 }
 
-function dependencySource(value, ctx, seen = null, depth = 0) {
-  if (!value || depth > MAX_EXPR_DEPTH) return sourceOf();
-  const isTopLevel = seen === null && depth === 0;
-  if (isTopLevel && ctx?.depSourceCache?.has(value.id)) {
-    return ctx.depSourceCache.get(value.id);
-  }
-  const visited = seen || new Set();
-  if (visited.has(value.id)) return sourceOf();
-  visited.add(value.id);
-  const d = value.def;
-  if (!d) {
-    const res = sourceOf({ ssaUse: value.id });
-    if (isTopLevel && ctx?.depSourceCache) ctx.depSourceCache.set(value.id, res);
-    return res;
-  }
-  const parts = [sourceForInst(d), sourceOf({ ssaDef: value.id })];
-  if (d.op === OP.PHI) {
-    for (const incoming of d.incoming || []) parts.push(dependencySource(incoming.value, ctx, visited, depth + 1));
-  } else if (d.op === OP.LOAD) {
-    // A fixed stack slot's SP/FP arithmetic is frame-construction provenance,
-    // not source provenance for the value loaded from that slot. Including it
-    // makes unrelated prologue instructions (for example 0x...490 STP) appear
-    // to own later C statements. Keep the load itself, but stop at the stack
-    // memory boundary. Non-stack addressing still retains its base/index defs.
-    if (d.loc?.kind !== MK.STACK) {
-      parts.push(dependencySource(d.addr?.base, ctx, visited, depth + 1));
-      parts.push(dependencySource(d.addr?.index, ctx, visited, depth + 1));
+// Bounded preorder walk of a value's SSA dependencies. Every visited node feeds
+// one deduplicating accumulator: re-merging each subtree's (already merged) list
+// at every level was O(closure x depth) per statement and dominated wide phi webs.
+function dependencySource(value, ctx, seen = null) {
+  const cache = seen === null && value ? ctx?.depSourceCache : null;
+  if (cache?.has(value.id)) return cache.get(value.id);
+  const visited = seen || new Set(), out = sourceOf(), index = {};
+  for (const k of ['addresses', 'rows', 'ir', 'ssaDefs', 'ssaUses']) index[k] = new Set();
+  const add = (src) => { for (const k in index) for (const v of src[k]) if (!index[k].has(v)) { index[k].add(v); out[k].push(v); } };
+  const walk = (v, depth) => {
+    if (!v || depth > MAX_EXPR_DEPTH || visited.has(v.id)) return;
+    visited.add(v.id);
+    const d = v.def;
+    if (!d) return add(sourceOf({ ssaUse: v.id }));
+    add(sourceForInst(d)); add(sourceOf({ ssaDef: v.id }));
+    if (d.op === OP.PHI) {
+      for (const incoming of d.incoming || []) walk(incoming.value, depth + 1);
+    } else if (d.op === OP.LOAD) {
+      // A fixed stack slot's SP/FP arithmetic is frame-construction provenance,
+      // not source provenance for the value loaded from that slot. Including it
+      // makes unrelated prologue instructions (for example 0x...490 STP) appear
+      // to own later C statements. Keep the load itself, but stop at the stack
+      // memory boundary. Non-stack addressing still retains its base/index defs.
+      if (d.loc?.kind !== MK.STACK) { walk(d.addr?.base, depth + 1); walk(d.addr?.index, depth + 1); }
+    } else if (!isExactOperandForwardMove(d)) {
+      // An exact operand-forward move is the stored identity behind the replaced
+      // fixed-stack load; like the stack-load boundary above, provenance stops there.
+      for (const arg of d.args || []) walk(valueOf(arg), depth + 1);
     }
-  } else if (isExactOperandForwardMove(d)) {
-    // The forwarded operand is the exact stored identity behind the replaced
-    // fixed-stack load. Provenance stops here exactly like the stack-load
-    // boundary above: the spill/reload plumbing is not source provenance.
-  } else {
-    for (const arg of d.args || []) parts.push(dependencySource(valueOf(arg), ctx, visited, depth + 1));
-  }
-  const merged = mergeSource(...parts);
-  if (isTopLevel && ctx?.depSourceCache) ctx.depSourceCache.set(value.id, merged);
-  return merged;
+  };
+  walk(value, 0);
+  cache?.set(value.id, out);
+  return out;
 }
 
 /**

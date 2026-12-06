@@ -17,6 +17,7 @@ import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architectu
 import { ANALYSIS_COMPLETENESS, weakestCompleteness } from '../status.js';
 import { proveFunctionEnd, trimModelToProvenEnd } from '../function-end-proof.js';
 import { overlayFilePatches, overlayVirtualPatches, patchedBackendFor } from '../../patch.js';
+import { recordFallback } from '../../core/wasm-telemetry.js';
 
 const QUERY_ROUTED_FETCH = Symbol('analysis-query-routed-fetch');
 const QUERY_ROUTED_ANALYZE = Symbol('analysis-query-routed-analyze');
@@ -895,7 +896,7 @@ function parseElfRelativeRelocations(fileBytes) {
         }
       }
     }
-  } catch {
+  } catch { recordFallback('app-adapter:catch_L898');
     // Fail closed on malformed ELF bytes.
   }
   ELF_RELATIVE_RELOCATIONS_CACHE.set(fileBytes, relocations);
@@ -1091,9 +1092,9 @@ function abortError(signal, fallback = 'Analysis query aborted') {
   const reason = signal?.reason;
   let message = fallback;
   if (reason instanceof Error) {
-    try { message = reason.message || String(reason) || fallback; } catch { /* use fallback */ }
+    try { message = reason.message || String(reason) || fallback; } catch { recordFallback('app-adapter:catch_L1094'); /* use fallback */ }
   } else if (reason != null) {
-    try { message = String(reason) || fallback; } catch { /* use fallback */ }
+    try { message = String(reason) || fallback; } catch { recordFallback('app-adapter:catch_L1096'); /* use fallback */ }
   }
   // Never mutate signal.reason: it can be frozen, shared, or otherwise
   // caller-owned. A fresh normalized error also prevents one consumer's
@@ -1118,7 +1119,7 @@ async function requestWithSignal(request, signal) {
   // cancelable request exists, observe it and cancel it before normalizing the
   // consumer abort; the pre-abort search check still prevents new work.
   if (signal?.aborted) {
-    try { request.cancel?.(); } catch { /* best effort */ }
+    try { request.cancel?.(); } catch { recordFallback('app-adapter:catch_L1121'); /* best effort */ }
     void task.catch(() => {});
     throw abortError(signal);
   }
@@ -1133,7 +1134,7 @@ async function requestWithSignal(request, signal) {
     };
     const onAbort = () => {
       if (settled) return;
-      try { request.cancel?.(); } catch { /* best effort */ }
+      try { request.cancel?.(); } catch { recordFallback('app-adapter:catch_L1136'); /* best effort */ }
       finish(reject, abortError(signal));
     };
     signal.addEventListener('abort', onAbort, { once:true });
@@ -1287,7 +1288,7 @@ function rangeFor(app, id) {
           : live;
       }
       if (live) return live;
-    } catch { /* derive below */ }
+    } catch { recordFallback('app-adapter:catch_L1290'); /* derive below */ }
   }
   const fn = app?.symbols?.functionAt?.(address);
   if (!fn) return { ok:false, reason:'function-symbol-missing' };
@@ -1541,7 +1542,7 @@ function applyLegacyPresentation(app, value) {
   const model = legacyPresentationModel(value.model);
   app.semantic = { regionId:region.id, model, result:value };
   if (storeValue(app, 'currentRegion') === region) {
-    try { app.viewer?.setBlockOverlay?.(region.id, buildOverlay(model)); } catch { /* presentation only */ }
+    try { app.viewer?.setBlockOverlay?.(region.id, buildOverlay(model)); } catch { recordFallback('app-adapter:catch_L1544'); /* presentation only */ }
   }
 }
 
@@ -1868,7 +1869,7 @@ export function createAppAnalysisQueryAdapter(app) {
         catch (error) { if (options.signal?.aborted || error?.name === 'AbortError' || error?.stale) throw error; }
       }
       if (!binaryId && typeof app?.ensureAnalysisIdentity === 'function') {
-        try { binaryId = await app.ensureAnalysisIdentity(); } catch { /* fail below */ }
+        try { binaryId = await app.ensureAnalysisIdentity(); } catch { recordFallback('app-adapter:catch_L1871'); /* fail below */ }
       }
       if (typeof binaryId !== 'string' || binaryId.trim() === '') {
         const error = new Error('analysis-query-binary-unbound');

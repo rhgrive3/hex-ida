@@ -64,7 +64,8 @@ assert.match(prepare,/name: cross-binary-input-\$\{\{ matrix\.target\.name \}\}/
 
 // --- Measure: misses only, heavy first (LPT), shared light runner -----------
 assert.match(measure,/needs:\s*\[plan, prepare\]/);
-assert.match(measure,/needs\.plan\.outputs\.misses != '0'/);
+assert.match(measure,/^\s*if: \$\{\{ !cancelled\(\) && needs\.plan\.result == 'success' && needs\.prepare\.result == 'success' && needs\.plan\.outputs\.misses != '0' \}\}/m,
+  'cache misses must run after successful planning and preparation even when an earlier reuse job was skipped');
 assert.match(measure,/matrix: \$\{\{ fromJSON\(needs\.plan\.outputs\.matrix\) \}\}/);
 assert.match(measure,/max-parallel:\s*6/);
 assert.match(measure,/timeout-minutes: \$\{\{ matrix\.kind == 'heavy' && 45 \|\| 60 \}\}/,'per-partition budget is not reduced');
@@ -104,6 +105,8 @@ assert.match(aggregate,/node tests\/accuracy-gate\.mjs/);
 assert.match(aggregate,/name:\s*Matcher scaling regression[\s\S]*issue-500-matcher-budget\.mjs/);
 assert.match(aggregate,/name:\s*Core tests for standalone manual validation[\s\S]*github\.event_name == 'workflow_dispatch'[\s\S]*npm test/,
   'manual release validation must retain the broad core test suite');
+assert.match(aggregate,/name:\s*Install dependencies for standalone manual validation[\s\S]*github\.event_name == 'workflow_dispatch'[\s\S]*npm ci[\s\S]*playwright install --with-deps chromium webkit[\s\S]*clang-18 lld-18 llvm-18[\s\S]*LD_LLD=\/usr\/bin\/ld\.lld-18[\s\S]*name:\s*Core tests for standalone manual validation/,
+  'manual release validation must install dependencies (esbuild) the Chromium/WebKit browsers and the frozen LLVM 18 toolchain before npm test');
 assert.match(aggregate,/name:\s*Syntax lint[\s\S]*npm run lint/);
 assert.doesNotMatch(workflow,/^  pull_request:/m,'cross-binary accuracy stays manual/push-only under CI development-mode policy');
 assert.match(workflow,/cancel-in-progress:\s*true/);

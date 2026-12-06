@@ -352,7 +352,9 @@ jobs:
   measure:
     name: accuracy-${{ matrix.target.name }}-${{ matrix.label }}
     needs: [plan, prepare]
-    if: ${{ needs.plan.result == 'success' && needs.prepare.result == 'success' && needs.plan.outputs.misses != '0' }}
+    # Dispatch intentionally skips reuse. An explicit status check prevents
+    # the implicit success() from skipping measurement through that ancestor.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.prepare.result == 'success' && needs.plan.outputs.misses != '0' }}
     runs-on: ubuntu-24.04
     # Unchanged 45 min budget per heavy partition; the light job runs up to
     # five former single-partition jobs back to back.
@@ -532,6 +534,19 @@ jobs:
       - name: Matcher scaling regression
         if: needs.reuse.outputs.run-id == ''
         run: node tests/issue-500-matcher-budget.mjs
+      - name: Install dependencies for standalone manual validation
+        if: needs.reuse.outputs.run-id == '' && (github.event_name == 'workflow_dispatch' && inputs.pr_exact_head != true)
+        run: |
+          npm ci --no-audit --no-fund
+          npx --no-install playwright install --with-deps chromium webkit
+          # Same frozen LLVM 18 toolchain as the invariant-gates lane: Phase 7
+          # C++ fixtures and compiler-truth tests in npm test need it.
+          sudo apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends clang-18 lld-18 llvm-18
+          {
+            echo "CLANG=/usr/bin/clang-18"
+            echo "CLANGXX=/usr/bin/clang++-18"
+            echo "LD_LLD=/usr/bin/ld.lld-18"
+          } >> "$GITHUB_ENV"
       - name: Core tests for standalone manual validation
         if: needs.reuse.outputs.run-id == '' && (github.event_name == 'workflow_dispatch' && inputs.pr_exact_head != true)
         run: npm test

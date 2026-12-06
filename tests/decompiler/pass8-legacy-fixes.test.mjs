@@ -198,7 +198,9 @@ test('Group 2A: condSymbol mi/pl emits valid C ternary (fixes 1286 recomp & 730)
     ], { name: 'branch_mi_rhs' });
     const res = decompileLegacy(model, opts);
     const code = decompiledText(res);
-    assert.match(code, /-\s*\(int32\)\(\(int32\)\(a2\)\)\)\s*<\s*0/, `expected b.mi to subtract rhs:\n${code}`);
+    // MI is the sign of the wrapped 32-bit difference: subtract as uint32
+    // (no signed-overflow UB), then reinterpret the result as int32.
+    assert.match(code, /\(int32\)\(\(uint32\)\(\(int32\)\(a1\)\)\s*-\s*\(uint32\)\(\(int32\)\(a2\)\)\)\s*<\s*0/, `expected b.mi to subtract rhs:\n${code}`);
     const closed = { ...res, pseudocode: code };
     closeFunctionOutput(closed);
     checkGccSyntax(closed.pseudocode, 'Group 2A branch_mi_rhs');
