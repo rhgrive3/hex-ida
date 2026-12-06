@@ -91,8 +91,8 @@ test('candidate sheet separates field evidence from navigable function candidate
 
   sheet = await show({ kind:'location', verdict:'likely', top:{ kind:'location', base:'x19', offset:0x20n, functions:[{ addr:null }, { addr:0x1000n }] } }, [{ addr:0x20n }]);
   await sheet.getByText('Memory location result', { exact:true }).waitFor();
-  assert.match(await sheet.innerText(), /x19.*0x20/i);
-  assert.match(await sheet.innerText(), /Access function:.*0x1000/i);
+  assert.match(await sheet.innerText(), /x19.*0x0*20/i);
+  assert.match(await sheet.innerText(), /Access function:.*0x0*1000/i);
   await sheet.getByRole('button', { name:'Pseudo-C' }).click();
   assert.equal(await page.evaluate(() => window.__openedCandidate), 0x1000n);
 
