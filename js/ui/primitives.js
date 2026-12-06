@@ -529,6 +529,13 @@ export class VirtualList {
     this.root.addEventListener('scroll', this.onScroll, { passive: true });
     this._lastTranslateY = null;
     this.setItems(items);
+    // The viewport can grow (e.g. after rotation) without a scroll event.
+    this.resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+      if (this.resizeObserver && this.root.isConnected && this.root.clientHeight !== this._renderedHeight) {
+        this.render();
+      }
+    }) : null;
+    this.resizeObserver?.observe(this.root);
   }
 
   setItems(items) {
@@ -558,7 +565,8 @@ export class VirtualList {
       ? [...activeRow.querySelectorAll(focusableSel)].indexOf(active)
       : -1;
     if (reset) this.root.scrollTop = 0;
-    const height = this.root.clientHeight || 480;
+    this._renderedHeight = this.root.clientHeight;
+    const height = this._renderedHeight || 480;
     const length = sourceLength(this.items);
     const overscan = Number.isFinite(Number(this.overscan)) ? Math.max(0, Math.min(100, Math.floor(Number(this.overscan)))) : 0;
     const totalHeight = length * this.rowHeight;
@@ -640,5 +648,9 @@ export class VirtualList {
     if (state.activeIndex != null) this.root.dataset.activeVirtualIndex = String(state.activeIndex);
     this.render();
   }
-  dispose() { this.root.removeEventListener('scroll', this.onScroll); }
+  dispose() {
+    this.root.removeEventListener('scroll', this.onScroll);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+  }
 }
