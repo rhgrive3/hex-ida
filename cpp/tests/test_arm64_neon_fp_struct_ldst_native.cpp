@@ -182,9 +182,9 @@ int main() {
     const uint32_t w_str_b0[] = {kLdrQ0_X0, 0x3d000020u, kRet};
     decompile_check(w_str_b0, "reject_q_load_1b_store_b0", false);
 
-    // 128-bit vector value passed to unlowered BL call must fail closed
+    // A proven Q candidate uses the FP/SIMD bank, not an integer register pair.
     const uint32_t w_call_q0[] = {kLdrQ0_X0, 0x94000040u, kRet};
-    decompile_check(w_call_q0, "reject_q_load_unlowered_call", false);
+    decompile_check(w_call_q0, "q_load_vector_call", true, "hex_vec128_t");
   }
 
   std::printf("test_arm64_neon_fp_struct_ldst_native: all 15 tests passed\n");
