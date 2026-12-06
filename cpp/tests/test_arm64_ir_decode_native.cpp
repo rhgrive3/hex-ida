@@ -728,7 +728,21 @@ static void test_advsimd_copy_reserved_sizes() {
     check(word, true);
 }
 
+static void test_fixed_point_inverse_decode() {
+  const DecInsn s = must_decode(0x1E18E000u);
+  const DecInsn u = must_decode(0x9E598000u);
+  const DecInsn edge = must_decode(0x9E580000u);
+  if (s.kind != DEC_FP_CVT_INT || s.subop != FP_FCVTZS || s.width != 32u ||
+      s.aux != 32u || s.imm_u != 8u ||
+      u.kind != DEC_FP_CVT_INT || u.subop != FP_FCVTZU || u.width != 64u ||
+      u.aux != 64u || u.imm_u != 32u ||
+      edge.kind != DEC_FP_CVT_INT || edge.subop != FP_FCVTZS ||
+      edge.imm_u != 64u) std::abort();
+  must_reject(0x1E184000u);
+}
+
 int main() {
+  test_fixed_point_inverse_decode();
   test_advsimd_copy_reserved_sizes();
   test_ir_core_definitions();
   test_calls_branches_and_tailcalls();

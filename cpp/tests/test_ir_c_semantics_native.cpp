@@ -208,7 +208,9 @@ int main() {
   const uint32_t fixed_s64_s[] = {0x9e020000u, 0xd65f03c0u};  // scvtf s0,x0,#64
   const uint32_t fixed_u64_d[] = {0x9e43fc00u, 0xd65f03c0u};  // ucvtf d0,x0,#1
   const uint32_t fixed_invalid_w[] = {0x1e024000u, 0xd65f03c0u}; // W permits only 1–32 fractional bits
-  const uint32_t fixed_inverse[] = {0x1e18e000u, 0xd65f03c0u}; // FP→fixed remains unsupported
+  const uint32_t fixed_inverse[] = {0x1e18e000u, 0xd65f03c0u}; // fcvtzs w0,s0,#8
+  const uint32_t fixed_inverse_u64[] = {0x9e598000u, 0xd65f03c0u}; // fcvtzu x0,d0,#32
+  const uint32_t fixed_inverse_s64[] = {0x9e580000u, 0xd65f03c0u}; // fcvtzs x0,d0,#64
   const uint32_t smov_x[] = {0x9e670000u, 0x4e072c00u, 0xd65f03c0u};  // fmov d0,x0; smov x0,v0.b[3]
   const uint32_t smov_w_to_x[] = {0x9e670000u, 0x0e072c00u, 0x91000400u, 0xd65f03c0u};  // smov w0; add x0,#1
   const uint32_t smov_livein[] = {0x4e072c00u, 0xd65f03c0u};
@@ -216,7 +218,7 @@ int main() {
   decompile(smov_livein, "smov_livein", false);
   decompile(smov_q_load, "smov_q_load", false);
   decompile(fixed_invalid_w, "fixed_invalid_w", false);
-  decompile(fixed_inverse, "fixed_inverse", false);
+
   decompile(unknown_carry, "unknown_carry", false);
   decompile(adcs, "adcs", false);
   decompile(q_mix, "q_mix", false);
@@ -404,6 +406,9 @@ static uint64_t rbit_ref(uint64_t x, unsigned width) {
   text += decompile(fixed_s32_d, "fixed_s32_d");
   text += decompile(fixed_s64_s, "fixed_s64_s");
   text += decompile(fixed_u64_d, "fixed_u64_d");
+  text += decompile(fixed_inverse, "fixed_inverse");
+  text += decompile(fixed_inverse_u64, "fixed_inverse_u64");
+  text += decompile(fixed_inverse_s64, "fixed_inverse_s64");
   text += lower_fp_register_zero(32u, "fp_register_zero32");
   text += lower_fp_register_zero(64u, "fp_register_zero64");
   text += decompile(bfm_w_nonwrap, "bfm_w_nonwrap");
@@ -603,6 +608,17 @@ int main(void) {
     assert(bits32(fixed_u64_s(UINT64_MAX)) == UINT32_C(0x3f800000)); // nearest 1
     assert(bits64(fixed_s64_d(INT64_MIN)) == UINT64_C(0xbff0000000000000)); // -1
     assert(bits64(fixed_s32_d(0)) == 0);
+    if ((int32_t)fixed_inverse(1.25f) != 320 ||
+        (int32_t)fixed_inverse(-1.251f) != -320 ||
+        (int32_t)fixed_inverse(__builtin_inff()) != INT32_MAX ||
+        (int32_t)fixed_inverse(-__builtin_inff()) != INT32_MIN ||
+        (int32_t)fixed_inverse(__builtin_nanf("")) != 0 ||
+        (uint64_t)fixed_inverse_u64(0.5) != UINT64_C(2147483648) ||
+        (uint64_t)fixed_inverse_u64(-1.0) != 0 ||
+        (uint64_t)fixed_inverse_u64(0x1p32) != UINT64_MAX ||
+        (int64_t)fixed_inverse_s64(0.25) != INT64_C(4611686018427387904) ||
+        (int64_t)fixed_inverse_s64(-0.5) != INT64_MIN ||
+        (int64_t)fixed_inverse_s64(0.5) != INT64_MAX) return 1;
     const uint32_t w[] = {0, UINT32_C(0x80000000), 1, UINT32_C(0x7f800000),
                           UINT32_C(0x7fc00042), UINT32_C(0x7f800001)};
     const uint64_t x[] = {0, UINT64_C(0x8000000000000000), 1, UINT64_C(0x7ff0000000000000),

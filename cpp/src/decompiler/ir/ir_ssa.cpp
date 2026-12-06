@@ -3541,6 +3541,33 @@ HexStatus build_arm64_ssa(
               } else {
                 ins.reg_class = REG_CLASS_GP;
                 ins.src0 = read_vec(d.rn, d.aux);
+                if (ins.src0 == kNoVal) return HEX_ERR_OOM;
+                if (d.imm_u != 0u) {
+                  // Value semantics under the existing default FP environment
+                  // contract. Power-of-two scaling is exact until overflow,
+                  // which saturates to the same integer endpoint.
+                  if (d.imm_u > d.width || (d.aux != 32u && d.aux != 64u))
+                    return HEX_ERR_UNSUPPORTED;
+                  const IrInst& source = out->insts[ins.src0];
+                  // Mixed-width scalar reads need an explicit bit bridge.
+                  if ((source.width == 32u || source.width == 64u) &&
+                      source.width != d.aux) return HEX_ERR_UNSUPPORTED;
+                  IrInst factor = make_base_inst(OP_FP_MOV, d.aux, b, d.pc);
+                  factor.reg_class = REG_CLASS_VEC;
+                  factor.vec_subview = d.vec_subview;
+                  factor.subop = FP_MOV_IMM;
+                  factor.imm = d.aux == 32u ? (127ULL + d.imm_u) << 23u
+                                             : (1023ULL + d.imm_u) << 52u;
+                  const uint32_t factor_id = add_inst(*out, factor);
+                  if (factor_id == kNoVal) return HEX_ERR_OOM;
+                  IrInst scaled = make_base_inst(OP_FP_MUL, d.aux, b, d.pc);
+                  scaled.reg_class = REG_CLASS_VEC;
+                  scaled.vec_subview = d.vec_subview;
+                  scaled.src0 = ins.src0;
+                  scaled.src1 = factor_id;
+                  ins.src0 = add_inst(*out, scaled);
+                  if (ins.src0 == kNoVal) return HEX_ERR_OOM;
+                }
                 if (d.rd < kNumGpRegs) {
                   const uint32_t res = add_inst(*out, ins);
                   if (res == kNoVal) return HEX_ERR_OOM;
