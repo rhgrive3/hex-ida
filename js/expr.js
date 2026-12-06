@@ -1624,6 +1624,8 @@ function signFix(shifted, signBit, addBits) {
     if (inner.op !== shifted.op || (inner.bits || 64) !== (shifted.bits || 64)) {
       if (inner.op !== 'shr' || (inner.bits || 64) !== 64 || shifted.bits !== 32 ||
           constOf(inner.b) !== 32n || chain.shift !== 32n) return null;
+      // ASR W zero-extends into X; only a 32-bit add ignores that upper half.
+      if (addBits !== 32) return null;
     } else if (shifted.bits === 32) return null;
     inner = chain.inner; shift += chain.shift;
   } else if (shifted.bits === 32) return null;
@@ -1716,12 +1718,17 @@ function asMagicDivision(inner, shift, op) {
       if (m < 0n) m = BigInt.asUintN(64, m);
     } else if (m < 0n) return null;
     const d = divisorFromMagic(m, shift, 64);
+    // The signed bound holds only for a signed high product.
+    if (d && !plusSelf && kind === 'sdiv' && core.op !== 'smulh') return null;
     if (d && !plusSelf && !signedRoundingOk(m, d, 64, shift)) return null;
     return d ? bin(kind, hi.n, constNode(d), 64) : null;
   }
 
   // 64 ビットの積を s だけずらしている（smull の結果）
   if (core.k === 'bin' && core.op === 'mul' && shift >= 32n) {
+    // A signed fold needs a dividend proven to be a sign-extended 32-bit value (SMULL, not UMULL or MUL).
+    const sext32 = (x) => x?.k === 'un' && (x.op === 'sxt32' || (x.op === 'sxt64' && x.a?.k === 'un' && x.a.op === 'sxt32'));
+    if (kind === 'sdiv' && !sext32(core.a) && !sext32(core.b)) return null;
     const c = constOf(core.b);
     const n = core.a;
     if (c != null && c > 0n) {

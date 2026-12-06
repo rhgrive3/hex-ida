@@ -110,3 +110,32 @@ test('a signed /12 whose rounding error reaches the bound still folds', () => {
   const t64 = render(buildValues(m64).defs.get(6).x0);
   assert.match(t64, /\/ 12\b/, t64);
 });
+
+test('an unsigned or wide product with the bound-equal magic is not a signed /12', () => {
+  // UMULL: for w0 = 0x80000003 the code gives 178956971, but a signed /12 gives 178956970.
+  const umull = modelOf([
+    'mov w10, #0xaaab', 'movk w10, #0x2aaa, lsl #16', 'umull x9, w0, w10',
+    'lsr x10, x9, #63', 'asr x9, x9, #33', 'add w0, w9, w10', 'ret',
+  ]);
+  const t1 = render(buildValues(umull).defs.get(5).x0);
+  assert.doesNotMatch(t1, /\/ 12\b/, t1);
+  // UMULH with the 64-bit magic.
+  const umulh = modelOf([
+    'mov x10, #0xaaab', 'movk x10, #0xaaaa, lsl #16', 'movk x10, #0xaaaa, lsl #32', 'movk x10, #0x2aaa, lsl #48',
+    'umulh x9, x0, x10', 'asr x8, x9, #1', 'add x0, x8, x9, lsr #63', 'ret',
+  ]);
+  const t2 = render(buildValues(umulh).defs.get(6).x0);
+  assert.doesNotMatch(t2, /\/ 12\b/, t2);
+});
+
+test('a split LSR X/ASR W shift folds only under a 32-bit add', () => {
+  const seq = (add) => modelOf([
+    'mov w10, #0xaaab', 'movk w10, #0x2aaa, lsl #16', 'smull x9, w0, w10',
+    'lsr x10, x9, #63', 'lsr x9, x9, #32', 'asr w9, w9, #1', add, 'ret',
+  ]);
+  const w = render(buildValues(seq('add w0, w9, w10')).defs.get(6).x0);
+  assert.match(w, /\/ 12\b/, w);
+  // ADD X reads the zero-extended ASR W result: for -1 it gives 2^32, not -1 / 12.
+  const x = render(buildValues(seq('add x0, x9, x10')).defs.get(6).x0);
+  assert.doesNotMatch(x, /\/ 12\b/, x);
+});
