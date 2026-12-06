@@ -2048,14 +2048,17 @@ struct LoweringCtx {
       case OP_ATOMIC_CAS:
       case OP_NEON_INTRINSIC:
       case OP_SYS_INTRINSIC: {
-        if (ins.op == OP_NEON_INTRINSIC && ins.subop == IR_NEON_SMOV_PROVEN_GP) {
+        if (ins.op == OP_NEON_INTRINSIC &&
+            (ins.subop == IR_NEON_SMOV_PROVEN_GP || ins.subop == IR_NEON_UMOV_PROVEN_GP)) {
+          const bool sign_extend = ins.subop == IR_NEON_SMOV_PROVEN_GP;
           const uint32_t shift = static_cast<uint32_t>(ins.imm & 0xffu);
           const uint32_t element = static_cast<uint32_t>((ins.imm >> 8u) & 0xffu);
           const uint8_t raw_width = static_cast<uint8_t>((ins.imm >> 16u) & 0xffu);
           const uint32_t raw = ins.src0;
           if ((ins.imm >> 24u) != 0u || ins.reg_class != REG_CLASS_GP ||
               (ins.width != 32u && ins.width != 64u) || (raw_width != 32u && raw_width != 64u) ||
-              (element != 8u && element != 16u && element != 32u) || element >= ins.width ||
+              (element != 8u && element != 16u && element != 32u && element != 64u) ||
+              element > ins.width || (sign_extend && element == ins.width) ||
               shift % element != 0u || shift + element > raw_width ||
               raw >= inst_count || insts[raw].dead || insts[raw].reg_class != REG_CLASS_GP ||
               (insts[raw].op != OP_PARAM && insts[raw].op != OP_CONST)) {
@@ -2068,8 +2071,10 @@ struct LoweringCtx {
           const uint64_t sign = uint64_t{1u} << (element - 1u);
           CExpr* bits = required_cast(u64, gp_word_operand(raw, raw_width, pc, blk, depth + 1u), pc, blk);
           if (shift) bits = builder->make_binary(CBIN_SHR, bits, k(shift), u64, pc, blk);
-          CExpr* low = builder->make_binary(CBIN_BIT_AND, bits, k((uint64_t{1u} << element) - 1u),
-                                            u64, pc, blk);
+          CExpr* low = element == 64u ? bits :
+              builder->make_binary(CBIN_BIT_AND, bits, k((uint64_t{1u} << element) - 1u),
+                                   u64, pc, blk);
+          if (!sign_extend) return required_cast(CType::u(ins.width), low, pc, blk);
           // Both operands and the difference fit in int64_t, with no signed narrowing.
           CExpr* sign_value = builder->make_const_int(sign, i64, true, false, pc, blk);
           CExpr* biased = builder->make_binary(CBIN_BIT_XOR, required_cast(i64, low, pc, blk),

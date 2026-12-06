@@ -1206,6 +1206,18 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
+  // FMOV Xd,Vn.D[1] / FMOV Vd.D[1],Xn are upper-lane copy operations.
+  if ((w & 0xFFFFFC00u) == 0x9EAE0000u || (w & 0xFFFFFC00u) == 0x9EAF0000u) {
+    d->kind = ((w >> 16u) & 1u) ? DEC_SIMD_INS_GP : DEC_SIMD_UMOV;
+    d->width = 64u;
+    d->aux = 64u;
+    d->aux2 = 64u;
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
+  }
+
   // FP <-> Integer conversion & FMOV (GP <-> FP)
   if ((w & 0x7F20FC00u) == 0x1E200000u) {
     const uint32_t sf = (w >> 31u) & 1u;
@@ -1507,9 +1519,8 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return false;
   }
 
-  // Reject reserved lane sizes before the opaque AdvSIMD copy fallback.
-  // Valid lane operations remain unsupported by SSA; INS element's low
-  // imm4 bits are ignored by the architecture, not reserved.
+  // Validate the lane size and preserve both lane offsets. INS element's
+  // low imm4 bits are ignored by the architecture, not reserved.
   const bool ins_element = (w & 0xFFE08400u) == 0x6E000400u;
   const bool ins_gp = (w & 0xFFE0FC00u) == 0x4E001C00u;
   const bool umov = (w & 0xBFE0FC00u) == 0x0E003C00u;
@@ -1518,6 +1529,18 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     if (!size_bits) return false;
     // UMOV's Q bit selects X for a D element, W for B/H/S.
     if (umov && (((w >> 30u) & 1u) != (size_bits == 8u))) return false;
+    const uint32_t imm5 = (w >> 16u) & 31u;
+    const uint8_t size = (imm5 & 1u) ? 0u : (imm5 & 2u) ? 1u : (imm5 & 4u) ? 2u : 3u;
+    const uint8_t element = uint8_t{8u} << size;
+    d->kind = umov ? DEC_SIMD_UMOV : ins_gp ? DEC_SIMD_INS_GP : DEC_SIMD_INS_ELEM;
+    d->width = element == 64u ? 64u : 32u;
+    d->aux = element;
+    d->aux2 = static_cast<uint8_t>((imm5 >> (size + 1u)) * element);
+    d->rd = static_cast<uint8_t>(w & 31u);
+    d->rn = static_cast<uint8_t>((w >> 5u) & 31u);
+    if (ins_element) d->imm_u = (((w >> 11u) & 15u) >> size) * element;
+    d->flags |= DEC_FLAG_FP_SIMD;
+    return true;
   }
 
   if ((w & 0xBFE0FC00u) == 0x0E002C00u) {  // SMOV (signed element to GP)

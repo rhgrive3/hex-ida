@@ -28,6 +28,9 @@ enum IrNeonSubop : uint8_t {
   IR_NEON_MOVI = 32,
   // Scalar SMOV with proven GP-backed storage: imm=[raw width:element width:bit offset].
   IR_NEON_SMOV_PROVEN_GP = 33,
+  IR_NEON_UMOV_PROVEN_GP = 34,
+  IR_NEON_INS_GP = 35,  // full vector carrier; src0=old Q, src1=GP, imm=lane metadata
+  IR_NEON_INS_ELEM = 36,// full vector carrier; src0=old Q, src1=source Q, imm=lane metadata
 };
 
 // Subop encodings for OP_SYS_INTRINSIC

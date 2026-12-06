@@ -716,7 +716,8 @@ static void test_advsimd_copy_reserved_sizes() {
   const auto check = [](uint32_t word, bool expected) {
     DecInsn d{};
     const bool got = decode_arm64_word(word, kBase, kBase, kWords, &d);
-    if (got != expected || (got && (d.kind != DEC_NEON_OPAQUE || d.subop != 0u))) {
+    if (got != expected || (got && d.kind != DEC_SIMD_UMOV &&
+                            d.kind != DEC_SIMD_INS_GP && d.kind != DEC_SIMD_INS_ELEM)) {
       std::fprintf(stderr, "unexpected AdvSIMD copy classification: %08x\n", word);
       std::abort();
     }

@@ -576,7 +576,12 @@ static void collect_block_slot_defs(
         else mark_gp(d.rd);
         break;
       case DEC_SIMD_SMOV:
+      case DEC_SIMD_UMOV:
         mark_gp(d.rd);
+        break;
+      case DEC_SIMD_INS_GP:
+      case DEC_SIMD_INS_ELEM:
+        mark_vec(d.rd);
         break;
       case DEC_FP_MOV:
         if (d.subop == FP_MOV_TO_GP) mark_gp(d.rd);
@@ -3575,6 +3580,85 @@ HexStatus build_arm64_ssa(
                   if (d.rd == 0u) any_x0_written = true;
                 }
               }
+              break;
+            }
+
+            case DEC_SIMD_INS_GP:
+            case DEC_SIMD_INS_ELEM: {
+              // Preserve the whole architectural destination. Only a later
+              // proven scalar extraction can eliminate this carrier; any
+              // remaining live carrier is rejected by the C backend.
+              const bool gp = d.kind == DEC_SIMD_INS_GP;
+              IrInst lane = make_base_inst(OP_NEON_INTRINSIC, 128u, b, d.pc);
+              lane.reg_class = REG_CLASS_VEC;
+              lane.vec_subview = VEC_SUB_Q;
+              lane.subop = gp ? IR_NEON_INS_GP : IR_NEON_INS_ELEM;
+              lane.src0 = read_vec(d.rd, 128u);
+              lane.src1 = gp ? read_gp(b, d.rn, d.width, d.pc, false) : read_vec(d.rn, 128u);
+              lane.imm = static_cast<uint64_t>(d.aux2) |
+                         (static_cast<uint64_t>(d.aux) << 8u) |
+                         (static_cast<uint64_t>(gp ? d.width : d.imm_u) << 16u);
+              if (lane.src0 == kNoVal || lane.src1 == kNoVal) return HEX_ERR_OOM;
+              const uint32_t result = add_inst(*out, lane);
+              if (result == kNoVal || !set_slot(reg_slot_vec(d.rd), result)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_SIMD_UMOV: {
+              struct LaneProof { uint32_t raw = kNoVal; uint8_t width = 0u; uint8_t shift = 0u; bool zero = false; };
+              const auto prove = [&](auto&& self, uint32_t id, uint32_t shift, uint32_t elem,
+                                     uint32_t depth, LaneProof* proof) -> bool {
+                if (depth >= 32u || id >= out->num_insts || shift + elem > 128u) return false;
+                const IrInst& def = out->insts[id];
+                if (def.dead || def.reg_class != REG_CLASS_VEC) return false;
+                auto raw_proof = [&](uint32_t raw, uint32_t width, uint32_t offset) -> bool {
+                  if (raw >= out->num_insts || (width != 32u && width != 64u) || offset + elem > width)
+                    return false;
+                  const IrInst& value = out->insts[raw];
+                  if (value.dead || value.reg_class != REG_CLASS_GP ||
+                      (value.op != OP_PARAM && value.op != OP_CONST)) return false;
+                  proof->raw = raw;
+                  proof->width = static_cast<uint8_t>(width);
+                  proof->shift = static_cast<uint8_t>(offset);
+                  return true;
+                };
+                if (def.op == OP_FP_MOV && def.subop == FP_MOV_FROM_GP &&
+                    (def.width == 32u || def.width == 64u) && def.imm == def.width &&
+                    def.vec_subview == (def.width == 32u ? VEC_SUB_S : VEC_SUB_D)) {
+                  if (shift >= def.width) { proof->zero = true; return true; }
+                  return raw_proof(def.src0, def.width, shift);
+                }
+                if (def.op == OP_NEON_INTRINSIC &&
+                    (def.subop == IR_NEON_INS_GP || def.subop == IR_NEON_INS_ELEM)) {
+                  const uint32_t dst = static_cast<uint32_t>(def.imm & 0xffu);
+                  const uint32_t size = static_cast<uint32_t>((def.imm >> 8u) & 0xffu);
+                  const uint32_t source = static_cast<uint32_t>((def.imm >> 16u) & 0xffu);
+                  if (shift + elem <= dst || shift >= dst + size)
+                    return self(self, def.src0, shift, elem, depth + 1u, proof);
+                  if (shift < dst || shift + elem > dst + size) return false;
+                  if (def.subop == IR_NEON_INS_GP) return raw_proof(def.src1, source, shift - dst);
+                  return self(self, def.src1, source + shift - dst, elem, depth + 1u, proof);
+                }
+                return false;
+              };
+              const uint32_t vector = read_vec(d.rn, d.aux2 + d.aux <= 64u ? 64u : 128u);
+              LaneProof proof;
+              if (!prove(prove, vector, d.aux2, d.aux, 0u, &proof)) return HEX_ERR_UNSUPPORTED;
+              if (d.rd >= kNumGpRegs) break;
+              uint32_t result = kNoVal;
+              if (proof.zero) {
+                result = make_const(b, d.width, 0ULL, d.pc);
+              } else {
+                IrInst lane = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                lane.reg_class = REG_CLASS_GP;
+                lane.subop = IR_NEON_UMOV_PROVEN_GP;
+                lane.src0 = proof.raw;
+                lane.imm = (static_cast<uint64_t>(proof.width) << 16u) |
+                           (static_cast<uint64_t>(d.aux) << 8u) | proof.shift;
+                result = add_inst(*out, lane);
+              }
+              if (result == kNoVal || !set_slot(reg_slot_gp(d.rd), result)) return HEX_ERR_OOM;
+              if (d.rd == 0u) any_x0_written = true;
               break;
             }
 

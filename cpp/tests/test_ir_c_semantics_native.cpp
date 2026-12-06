@@ -211,6 +211,12 @@ int main() {
   const uint32_t fixed_inverse[] = {0x1e18e000u, 0xd65f03c0u}; // fcvtzs w0,s0,#8
   const uint32_t fixed_inverse_u64[] = {0x9e598000u, 0xd65f03c0u}; // fcvtzu x0,d0,#32
   const uint32_t fixed_inverse_s64[] = {0x9e580000u, 0xd65f03c0u}; // fcvtzs x0,d0,#64
+  const uint32_t umov_w[] = {0x9e670000u, 0x0e0c3c00u, 0xd65f03c0u}; // fmov d0,x0; umov w0,v0.s[1]
+  const uint32_t ins_extract[] = {0x4e0a1c00u, 0x0e0a3c00u, 0xd65f03c0u}; // ins v0.h[2],w0; umov w0,v0.h[2]
+  const uint32_t ins_element_extract[] = {0x9e670001u, 0x6e0c0420u, 0x0e0c3c00u, 0xd65f03c0u};
+  const uint32_t upper_move[] = {0x9eaf0000u, 0x9eae0000u, 0xd65f03c0u}; // fmov v0.d[1],x0; fmov x0,v0.d[1]
+  const uint32_t umov_livein[] = {0x4e183c00u, 0xd65f03c0u};
+  decompile(umov_livein, "umov_livein", false);
   const uint32_t smov_x[] = {0x9e670000u, 0x4e072c00u, 0xd65f03c0u};  // fmov d0,x0; smov x0,v0.b[3]
   const uint32_t smov_w_to_x[] = {0x9e670000u, 0x0e072c00u, 0x91000400u, 0xd65f03c0u};  // smov w0; add x0,#1
   const uint32_t smov_livein[] = {0x4e072c00u, 0xd65f03c0u};
@@ -417,6 +423,10 @@ static uint64_t rbit_ref(uint64_t x, unsigned width) {
   text += decompile(bfm_x_nonwrap, "bfm_x_nonwrap");
   text += decompile(bfm_x_wrap, "bfm_x_wrap");
   text += decompile(bfm_x_full, "bfm_x_full");
+  text += decompile(umov_w, "umov_w");
+  text += decompile(ins_extract, "ins_extract");
+  text += decompile(ins_element_extract, "ins_element_extract");
+  text += decompile(upper_move, "upper_move");
   text += decompile(smov_x, "smov_x");
   text += decompile(smov_w_to_x, "smov_w_to_x");
   text += R"c(
@@ -432,6 +442,10 @@ static uint64_t bfm_reference(unsigned width, uint64_t dst, uint64_t src, unsign
     return result;
 }
 int main(void) {
+    if ((uint32_t)umov_w(UINT64_C(0x89abcdef12345678)) != UINT32_C(0x89abcdef) ||
+        (uint32_t)ins_extract(UINT32_C(0xabcd9876)) != UINT32_C(0x9876) ||
+        (uint32_t)ins_element_extract(UINT64_C(0x98765432abcdef01)) != UINT32_C(0xabcdef01) ||
+        (uint64_t)upper_move(UINT64_C(0xfedcba9876543210)) != UINT64_C(0xfedcba9876543210)) return 1;
     for (uint32_t b = 0u; b < 256u; ++b) {
         const uint64_t x = UINT64_C(0xaabbccdd00112233) | ((uint64_t)b << 24);
         const int64_t expected = b < 128u ? (int64_t)b : (int64_t)b - 256;
