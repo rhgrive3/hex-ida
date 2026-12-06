@@ -2930,6 +2930,7 @@ function structureGuardedCountdownLoops(out) {
     if (m2) return Number(m2[1]);
     return null;
   };
+
   for (let w = 3; w < out.length; w++) {
     const head = out[w];
     if (head.blank || head.removed) continue;
@@ -2937,6 +2938,7 @@ function structureGuardedCountdownLoops(out) {
     const isDo = head.code === 'do {';
     if (!isWhile1 && !isDo) continue;
     const ind = head.indent;
+
     // Find matching closing brace at the same indent
     let cl = -1;
     for (let k = w + 1; k < out.length; k++) {
@@ -2948,6 +2950,7 @@ function structureGuardedCountdownLoops(out) {
       }
     }
     if (cl < 0) continue;
+
     // Preceding init: `v = x + C;` (or `v = (x + C);`)
     const initRec = out[w - 1];
     if (!initRec || initRec.blank || initRec.removed || initRec.indent !== ind) continue;
@@ -2961,6 +2964,7 @@ function structureGuardedCountdownLoops(out) {
     const X = addM[1];
     const C = Number(addM[2]);
     if (!(C > 0)) continue;
+
     // Preceding guard: `if ((int32_t)? X < G) return ...;`
     const guardRet = out[w - 2];
     const guardIf = out[w - 3];
@@ -2969,11 +2973,13 @@ function structureGuardedCountdownLoops(out) {
     const guardM = /^if\s*\(\s*(?:\(\s*(?:int32_t|int)\s*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(<|<=)\s*(-?\d+)\s*\)$/.exec(guardIf.code);
     if (!guardM || guardM[1] !== X) continue;
     const G = guardM[2] === '<' ? Number(guardM[3]) : Number(guardM[3]) + 1;
+
     let step = null;
     let castPrefix = '';
     let B = null;
     let innerEnd = -1;
     let exitRetRec = null;
+
     if (isWhile1) {
       if (cl - w < 4) continue;
       const decRec = out[cl - 3];
@@ -3001,7 +3007,9 @@ function structureGuardedCountdownLoops(out) {
       B = whileM[2] === '>=' ? Number(whileM[3]) : Number(whileM[3]) + 1;
       innerEnd = cl - 1;
     }
+
     if (B == null || B > G + C) continue;
+
     // Ensure inner body has no continue/break/goto and never writes V
     let safe = true;
     for (let k = w + 1; k < innerEnd; k++) {
@@ -3013,6 +3021,7 @@ function structureGuardedCountdownLoops(out) {
       }
     }
     if (!safe) continue;
+
     initRec.removed = true;
     head.code = `for (${V} = ${initRaw}; ${castPrefix}${V} >= ${B}; ${V} -= ${step}) {`;
     if (isWhile1) {
@@ -3028,6 +3037,7 @@ function structureGuardedCountdownLoops(out) {
   }
   return out.filter((r) => !r.removed);
 }
+
 /**
  * Reconcile helper definitions whose header was mistakenly overwritten with the
  * target function's signature when a translation unit contains `static` helpers

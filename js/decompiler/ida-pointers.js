@@ -6706,6 +6706,7 @@ export function inferParamStructsOnLines(lines, options = {}) {
       if (anyModRe.test(t)) modLines.push(i);
     }
     if (addrTaken || modLines.length === 0) continue;
+
     // Partition into independent live segments [modLines[k], modLines[k+1] || closeIdx)
     for (let k = 0; k < modLines.length; k++) {
       const defIdx = modLines[k];

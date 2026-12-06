@@ -86,13 +86,6 @@ function canonicalAbsoluteTarget64(value) {
   return BigInt.asUintN(64, target);
 }
 
-// Direct branch/call records may carry redundant target evidence: the
-// encoding word (signed imm26/imm19/imm14 from PC), operand target(s), and
-// the structured `branchTarget`/`callTarget` field all describe the SAME
-// destination. The former explicit-field priority let one contradictory
-// field silently relocate an exact control edge. Every present evidence must
-// agree after canonical uint64 address normalization; `null` means
-// contradictory, out of the architectural address domain, or non-literal-class.
 const ARM64_COND_BRANCH_CODE = Object.freeze({
   eq: 0, ne: 1, cs: 2, hs: 2, cc: 3, lo: 3, mi: 4, pl: 5, vs: 6, vc: 7,
   hi: 8, ls: 9, ge: 10, lt: 11, gt: 12, le: 13, al: 14, nv: 15,
@@ -106,10 +99,16 @@ function arm64CondBranchWordMatchesMnemonic(word, mnemonic) {
   return condCode != null && (word & 0xf) === condCode;
 }
 
-function directTargetEvidenceCoherence(instruction, target, mnemonic) {
+// Direct branch/call records may carry redundant target evidence: the
+// encoding word (signed imm26/imm19/imm14 from PC), operand target(s), and
+// the structured `branchTarget`/`callTarget` field all describe the SAME
+// destination. The former explicit-field priority let one contradictory
+// field silently relocate an exact control edge. Every present evidence must
+// agree after canonical uint64 address normalization; `null` means
+// contradictory, out of the architectural address domain, or non-literal-class.
+function directTargetEvidenceCoherence(instruction, target, mnemonic, word) {
   const canonicalTarget = canonicalAbsoluteTarget64(target);
   if (canonicalTarget == null) return null;
-  const word = arm64DecodedEncodingWord(instruction);
   if (word != null) {
     // Direct-branch words: `opc 0101010 imm26` (B=000101 / BL=100101),
     // `0101010 0 imm19 cond` (B.cond), `sf 011010 op imm19 Rt` (CBZ/CBNZ),
@@ -162,7 +161,7 @@ function directBranchEncodingStatus(instruction, target, mnemonic) {
   if (word != null && /^bc?\./.test(mnemonic) && !arm64CondBranchWordMatchesMnemonic(word, mnemonic)) {
     return { valid:false, reason:'arm64-instruction-word-decode-mismatch' };
   }
-  const coherent = directTargetEvidenceCoherence(instruction, destination, mnemonic);
+  const coherent = directTargetEvidenceCoherence(instruction, destination, mnemonic, word);
   if (coherent == null) return { valid:false, reason:`arm64-${mnemonic}-target-evidence-mismatch` };
   const bits = directBranchDisplacementBits(mnemonic);
   if (!bits) return { valid:true };

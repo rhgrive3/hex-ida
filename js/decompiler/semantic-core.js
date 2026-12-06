@@ -2701,6 +2701,7 @@ function callRecord(inst, ctx) {
       }
     }
   }
+
   const objcCMode = ctx.opts?.objcSyntax === 'c';
   const objcCallee = /objc_msgSendSuper2/.test(name || '') ? 'objc_msgSendSuper2' : 'objc_msgSend';
   const info = {
@@ -4925,6 +4926,7 @@ export function hasUnbalancedBracesInLines(nodes) {
   }
   return depth !== 0;
 }
+
 function emitTailCallBranch(term, out, ctx, indent) {
   const c = callRecord(term, ctx);
   const callText = renderCall(term, ctx);
@@ -5361,6 +5363,7 @@ export function decompileSemantic(model, rawOpts = {}) {
   if (graph.loopAnalysis && graph.loopAnalysis.complete === false) {
     warnings.push(`Natural-loop analysis stopped at the graph resource budget (${graph.loopAnalysis.stopReason}); loop structure is not proven and this result is not loop-structured.`);
   }
+
   const summary = summarize(body, ctx);
   const result = bindConditionalRegionHistory(bindStatementRenderHistory(bindStatementRenderHistory(bindStoreRenderHistory(bindSuppressionHistory({
     lines, signature, types, summary, pseudocode: pseudocode(lines),

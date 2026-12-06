@@ -816,16 +816,16 @@
           {
             "index": 0,
             "location": "register",
+            "regs": [
+              "v0"
+            ],
             "reg": "v0",
             "abiClass": "fp",
             "pointer": false,
             "bits": 64,
             "bytes": 8,
             "possible": false,
-            "mustUse": true,
-            "regs": [
-              "v0"
-            ]
+            "mustUse": true
           }
         ],
         "stackArguments": [],
@@ -868,16 +868,16 @@
           {
             "index": 0,
             "location": "register",
+            "regs": [
+              "v0"
+            ],
             "reg": "v0",
             "abiClass": "fp",
             "pointer": false,
             "bits": 128,
             "bytes": 16,
             "possible": false,
-            "mustUse": true,
-            "regs": [
-              "v0"
-            ]
+            "mustUse": true
           }
         ],
         "stackArguments": [],

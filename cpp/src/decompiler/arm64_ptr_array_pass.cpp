@@ -1154,6 +1154,38 @@ static bool has_unsafe_left_context(const char* src, uint32_t body_start, uint32
   return false;
 }
 
+static bool is_shift_lhs_64bit(
+    const char* src,
+    Slice raw,
+    const VarEntry* vars,
+    uint32_t var_count) {
+  Slice s = strip_outer_parens(src, raw);
+  if (s.len == 0u) return false;
+  if (src[s.off] == '(') {
+    uint32_t close = match_delim(src, s.off + s.len, s.off, '(', ')');
+    if (close < s.off + s.len - 1u) {
+      Slice cast_ty = trim_slice(src, s.off + 1u, close);
+      if (is_cast_int64_prefix(src, cast_ty)) return true;
+    }
+  }
+  if (is_simple_ident(src, s)) {
+    for (uint32_t i = 0u; i < var_count; ++i) {
+      if (slice_eq(src, vars[i].name, s)) {
+        return vars[i].is_u64_int || is_cast_int64_prefix(src, vars[i].type_span);
+      }
+    }
+    return false;
+  }
+  if (is_digit(src[s.off])) {
+    for (uint32_t i = s.off + s.len; i > s.off; --i) {
+      char c = src[i - 1u];
+      if (c == 'l' || c == 'L') return true;
+      if (c != 'u' && c != 'U') break;
+    }
+  }
+  return false;
+}
+
 static bool is_byte_global_addr(const char* src, uint32_t preamble_end, Slice s) {
   s = strip_outer_parens(src, s);
   if (s.len < 2u || src[s.off] != '&') return false;
@@ -1244,38 +1276,6 @@ static bool is_byte_unit_expr(const char* src, uint32_t preamble_end, Slice s, c
 }
 
 // Parse `offset_expr` as a scaled byte offset (`byte_unit == true`) or element offset (`byte_unit == false`).
-static bool is_shift_lhs_64bit(
-    const char* src,
-    Slice raw,
-    const VarEntry* vars,
-    uint32_t var_count) {
-  Slice s = strip_outer_parens(src, raw);
-  if (s.len == 0u) return false;
-  if (src[s.off] == '(') {
-    uint32_t close = match_delim(src, s.off + s.len, s.off, '(', ')');
-    if (close < s.off + s.len - 1u) {
-      Slice cast_ty = trim_slice(src, s.off + 1u, close);
-      if (is_cast_int64_prefix(src, cast_ty)) return true;
-    }
-  }
-  if (is_simple_ident(src, s)) {
-    for (uint32_t i = 0u; i < var_count; ++i) {
-      if (slice_eq(src, vars[i].name, s)) {
-        return vars[i].is_u64_int || is_cast_int64_prefix(src, vars[i].type_span);
-      }
-    }
-    return false;
-  }
-  if (is_digit(src[s.off])) {
-    for (uint32_t i = s.off + s.len; i > s.off; --i) {
-      char c = src[i - 1u];
-      if (c == 'l' || c == 'L') return true;
-      if (c != 'u' && c != 'U') break;
-    }
-  }
-  return false;
-}
-
 static bool match_offset_expr(
     const char* src,
     Slice offset_expr,
