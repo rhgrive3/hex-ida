@@ -10,6 +10,7 @@
 #include "decompiler/ir/ir_ssa_types.hpp"
 #include "decompiler/ir/ir_type_env.hpp"
 #include "decompiler/ir/ir_types.hpp"
+#include "decompiler/ir/ir_c_backend.hpp"
 
 using namespace hex::decompiler::ir;
 
@@ -199,6 +200,74 @@ void test_sparse_inst_map_sticky_oom() {
   (void)sparse_b;
 }
 
+
+void test_c_backend_90k_inst_within_36mib_scratch() {
+  constexpr uint32_t kN = 90000u;
+  static uint8_t out_buf[4u * 1024u * 1024u];
+  static uint8_t scr_buf[36u * 1024u * 1024u];
+  hex::Arena out_arena, scr_arena;
+  out_arena.init_fixed(out_buf, sizeof(out_buf));
+  scr_arena.init_fixed(scr_buf, sizeof(scr_buf));
+
+  IrInst* insts = scr_arena.alloc<IrInst>(kN);
+  assert(insts != nullptr);
+  for (uint32_t i = 0u; i < kN; ++i) {
+    insts[i] = IrInst{};
+    insts[i].block = 0u;
+    insts[i].op = OP_CONST;
+    insts[i].width = 64u;
+    insts[i].imm = i;
+    insts[i].pc = 0x10000ULL + i * 4ULL;
+  }
+  insts[0].op = OP_PARAM;
+  insts[0].reg_class = REG_CLASS_GP;
+  insts[0].slot = reg_slot_gp(0u);
+  insts[0].imm = 0u;
+
+  BlockTerm term{};
+  term.op = TERM_RET;
+  term.val = 0u;
+  term.succ_true = term.succ_false = -1;
+  term.pc = 0x10000ULL + kN * 4ULL;
+  uint64_t baddr = 0x10000ULL;
+
+  uint32_t cnt = kN;
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &cnt;
+  in.inst_cap = kN;
+  in.block_terms = &term;
+  in.block_count = 1u;
+  in.block_addrs = &baddr;
+  IrCBackendConfig cfg{};
+  cfg.ret_type = CType::u(64u);
+
+  const IrCBackendResult res = run_ir_c_backend(out_arena, scr_arena, in, cfg);
+  assert(!res.arena_oom);
+  assert(res.ok);
+  // Previously dense CType[90k] alone took 2.88 MiB; total scratch used should stay well under 36 MiB.
+  assert(scr_arena.used() < 36u * 1024u * 1024u);
+}
+
+void test_sparse_ctype_map_sticky_oom() {
+  static uint8_t small_buf[3600u];
+  hex::Arena arena;
+  arena.init_fixed(small_buf, sizeof(small_buf));
+
+  constexpr uint32_t kCap = 200u;
+  SparseInstMap<CType> sparse_ct{};
+  assert(sparse_ct.init(arena, kCap));
+  bool sticky_oom = false;
+  for (uint32_t i = 0u; i < 63u; ++i) {
+    assert(sparse_ct.set(arena, i, CType::u(64u), &sticky_oom));
+    assert(!sticky_oom);
+  }
+  assert(!sparse_ct.set(arena, 63u, CType::u(64u), &sticky_oom));
+  assert(sticky_oom);
+  assert(sparse_ct.set(arena, 0u, CType::u(32u), &sticky_oom));
+  assert(sticky_oom);
+}
+
 }  // namespace
 
 int main() {
@@ -206,6 +275,8 @@ int main() {
   test_sparse_inst_map_multi_chunk_and_oob();
   test_simplify_sparse_matches_dense();
   test_sparse_inst_map_sticky_oom();
+  test_c_backend_90k_inst_within_36mib_scratch();
+  test_sparse_ctype_map_sticky_oom();
   std::printf("test_ir_status2_memory_native: ALL PASSED\n");
   return 0;
 }
