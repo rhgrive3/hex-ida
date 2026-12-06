@@ -309,15 +309,11 @@ test('wasmDecompileArm64Function Track A: clears lossFlags & 2 when all call sit
     symbolFor: (addr) => (addr === 0x2008n ? 'puts@plt' : null),
   });
   assert.ok(resResolved && typeof resResolved.pseudocode === 'string');
-  if (resResolved.emitterId === 1) {
-    // IR v2 (WO-1 E17) bypasses legacy JS postprocessWasmGeneralC; without native call prototype table,
-    // guessed call args stay fail-closed (lossFlags & 2 !== 0, completeness === 'partial').
-    assert.equal((resResolved.lossFlags & 2) !== 0, true, 'IR v2 without native protos must remain fail-closed on guessed call args');
-    assert.equal(resResolved.completeness, 'partial');
-  } else {
-    assert.equal((resResolved.lossFlags & 2), 0, 'resolved libc call must clear lossFlags & 2');
-    assert.equal(resResolved.completeness, 'complete');
-  }
+  // `puts` is in the native known-signature table, so both emitters bind its
+  // one argument from a declared prototype rather than a guess.
+  assert.equal((resResolved.lossFlags & 2), 0, 'resolved libc call must clear lossFlags & 2');
+  assert.equal(resResolved.completeness, 'complete');
+  if (resResolved.emitterId === 1) assert.match(resResolved.pseudocode, /\bputs\(1\)/);
 
   // Resolved external symbol with concrete caller arg setup (Stage 1c Priority 3 with cName && foundCaller)
   const resExtWithArgs = wasmDecompileArm64Function({
@@ -328,6 +324,8 @@ test('wasmDecompileArm64Function Track A: clears lossFlags & 2 when all call sit
   });
   assert.ok(resExtWithArgs && typeof resExtWithArgs.pseudocode === 'string');
   if (resExtWithArgs.emitterId === 1) {
+    // IR v2 bypasses postprocessWasmGeneralC; an arity inferred from the caller's
+    // register setup is a guess, so the call stays fail-closed.
     assert.equal((resExtWithArgs.lossFlags & 2) !== 0, true, 'IR v2 without native protos must remain fail-closed on guessed call args');
     assert.equal(resExtWithArgs.completeness, 'partial');
   } else {

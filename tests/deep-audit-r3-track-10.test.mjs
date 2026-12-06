@@ -23,7 +23,7 @@ function decompileArm64Words(ex, words) {
   const codePtr = ex.hex_engine_scratch_alloc(byteLen) >>> 0;
   assert.ok(codePtr > 0);
   writeU32s(new Uint8Array(ex.memory.buffer), codePtr, words);
-  const st = ex.hex_engine_decompile_arm64(codePtr, byteLen, 0x1000n, 0, 0, 0);
+  const st = ex.hex_engine_decompile_arm64(codePtr, words.length, 0x1000n, 0, 0, 0);
   assert.equal(st, HEX_OK, 'hex_engine_decompile_arm64 must succeed');
   const textPtr = ex.hex_engine_decompile_get_text_ptr() >>> 0;
   const textLen = ex.hex_engine_decompile_get_text_len() >>> 0;

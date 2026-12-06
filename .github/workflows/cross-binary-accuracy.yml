@@ -37,7 +37,11 @@ on:
       - 'scripts/fetch-real-fixtures.mjs'
       - 'scripts/accuracy-partition-cache-key.mjs'
       - 'tests/accuracy-partitions.json'
+      - 'wasm/**'
       - 'wasm/hex_engine.wasm'
+      - 'cpp/**'
+      - 'third_party/**'
+      - 'scripts/build-wasm.mjs'
       - 'package.json'
       - '.github/workflows/cross-binary-accuracy.yml'
 
@@ -86,8 +90,9 @@ jobs:
     needs: reuse
     if: ${{ !cancelled() && (needs.reuse.result == 'skipped' || (needs.reuse.result == 'success' && needs.reuse.outputs.run-id == '')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     outputs:
+      projection-sha: ${{ steps.projection.outputs.sha }}
       keys: ${{ steps.keys.outputs.keys }}
       node: ${{ steps.keys.outputs.node }}
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -100,6 +105,37 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
+      # Measure the current source projection, not a previously committed WASM.
+      - name: Install exact WASM toolchain
+        run: |
+          set -euo pipefail
+          if [[ ! -x /usr/lib/llvm-18/bin/clang++ || ! -x /usr/lib/llvm-18/bin/wasm-ld ]] || ! command -v wasm-opt >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen
+          fi
+          /usr/lib/llvm-18/bin/clang++ --version | grep -E 'clang version 18[.]'
+          echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
+      - name: Build and fingerprint exact source WASM
+        id: projection
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node scripts/build-wasm.mjs
+          test -s wasm/hex_engine.wasm
+          test -s js/core/hex-engine-wasm.js
+          sha256sum wasm/hex_engine.wasm js/core/hex-engine-wasm.js > accuracy-wasm.sha256
+          cat accuracy-wasm.sha256
+          echo "sha=$(sha256sum accuracy-wasm.sha256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Publish exact source WASM projection
+        uses: actions/upload-artifact@v7
+        with:
+          name: accuracy-source-wasm
+          path: |
+            wasm/hex_engine.wasm
+            js/core/hex-engine-wasm.js
+            accuracy-wasm.sha256
+          if-no-files-found: error
+          retention-days: 1
       - name: Compute exact partition result keys
         id: keys
         env:
@@ -352,7 +388,9 @@ jobs:
   measure:
     name: accuracy-${{ matrix.target.name }}-${{ matrix.label }}
     needs: [plan, prepare]
-    if: ${{ needs.plan.result == 'success' && needs.prepare.result == 'success' && needs.plan.outputs.misses != '0' }}
+    # Dispatch intentionally skips reuse. An explicit status check prevents
+    # the implicit success() from skipping measurement through that ancestor.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.prepare.result == 'success' && needs.plan.outputs.misses != '0' }}
     runs-on: ubuntu-24.04
     # Unchanged 45 min budget per heavy partition; the light job runs up to
     # five former single-partition jobs back to back.
@@ -372,6 +410,20 @@ jobs:
         env:
           PLANNED_NODE: ${{ needs.plan.outputs.node }}
         run: test "$(node -p process.version)" = "$PLANNED_NODE"
+      - name: Download exact source WASM projection
+        uses: actions/download-artifact@v8
+        with:
+          name: accuracy-source-wasm
+          path: .
+      - name: Verify exact source WASM projection
+        env:
+          PROJECTION_SHA: ${{ needs.plan.outputs.projection-sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$PROJECTION_SHA" =~ ^[0-9a-f]{64}$ ]]
+          echo "$PROJECTION_SHA  accuracy-wasm.sha256" | sha256sum -c -
+          sha256sum -c accuracy-wasm.sha256
       - name: Download prepared target inputs
         uses: actions/download-artifact@v8
         with:
@@ -532,6 +584,19 @@ jobs:
       - name: Matcher scaling regression
         if: needs.reuse.outputs.run-id == ''
         run: node tests/issue-500-matcher-budget.mjs
+      - name: Install dependencies for standalone manual validation
+        if: needs.reuse.outputs.run-id == '' && (github.event_name == 'workflow_dispatch' && inputs.pr_exact_head != true)
+        run: |
+          npm ci --no-audit --no-fund
+          npx --no-install playwright install --with-deps chromium webkit
+          # Same frozen LLVM 18 toolchain as the invariant-gates lane: Phase 7
+          # C++ fixtures and compiler-truth tests in npm test need it.
+          sudo apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends clang-18 lld-18 llvm-18
+          {
+            echo "CLANG=/usr/bin/clang-18"
+            echo "CLANGXX=/usr/bin/clang++-18"
+            echo "LD_LLD=/usr/bin/ld.lld-18"
+          } >> "$GITHUB_ENV"
       - name: Core tests for standalone manual validation
         if: needs.reuse.outputs.run-id == '' && (github.event_name == 'workflow_dispatch' && inputs.pr_exact_head != true)
         run: npm test
@@ -541,6 +606,14 @@ jobs:
         with:
           pattern: accuracy-*
           merge-multiple: true
+      - name: Verify source projection proof
+        if: needs.reuse.outputs.run-id == ''
+        env:
+          PROJECTION_SHA: ${{ needs.plan.outputs.projection-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PROJECTION_SHA" =~ ^[0-9a-f]{64}$ ]]
+          printf 'source_projection_sha256=%s\n' "$PROJECTION_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Validate all 24 raw partition results
         if: needs.reuse.outputs.run-id == ''
         shell: bash
@@ -600,6 +673,15 @@ jobs:
             test -s "$file"
           done
           echo "Reused exact-tree PR accuracy proof from run $SOURCE_RUN" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload failure diagnostics
+        if: failure() && needs.reuse.outputs.run-id == ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: accuracy-failure-diagnostics
+          path: |
+            accuracy-*.json
+          if-no-files-found: warn
+          retention-days: 7
       - name: Upload combined results
         if: success()
         uses: actions/upload-artifact@v7

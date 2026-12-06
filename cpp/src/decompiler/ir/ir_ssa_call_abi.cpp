@@ -22,6 +22,957 @@ uint32_t snapshot_value(const SsaCallRegSnapshot* snap, hex::abi::RegRef reg) {
   return kNoVal;
 }
 
+struct SpLoadEntry {
+  uint32_t inst_id;
+  int64_t lo;
+  int64_t hi;
+};
+
+struct WalkScratch {
+  uint32_t* stack_node = nullptr;
+  uint32_t* stack_child = nullptr;
+  uint32_t* stack_merged = nullptr;
+  uint8_t* stack_merged_wb = nullptr;
+  uint8_t* stack_merged_st = nullptr;
+  uint32_t* stamp = nullptr;
+  uint32_t* memo_val = nullptr;
+  uint8_t* memo_wb = nullptr;
+  uint32_t cap = 0u;
+  uint32_t cur_stamp = 0u;
+
+  bool init(hex::Arena& arena, uint32_t inst_count) {
+    const uint32_t alloc_n = (inst_count > 0u) ? inst_count : 1u;
+    stack_node = arena.alloc<uint32_t>(alloc_n + 1u);
+    stack_child = arena.alloc<uint32_t>(alloc_n + 1u);
+    stack_merged = arena.alloc<uint32_t>(alloc_n + 1u);
+    stack_merged_wb = arena.alloc<uint8_t>(alloc_n + 1u);
+    stack_merged_st = arena.alloc<uint8_t>(alloc_n + 1u);
+    stamp = hex::arena_alloc_zeroed<uint32_t>(arena, alloc_n);
+    memo_val = arena.alloc<uint32_t>(alloc_n);
+    memo_wb = arena.alloc<uint8_t>(alloc_n);
+    if (!stack_node || !stack_child || !stack_merged || !stack_merged_wb ||
+        !stack_merged_st || !stamp || !memo_val || !memo_wb) {
+      return false;
+    }
+    cap = inst_count;
+    cur_stamp = 0u;
+    return true;
+  }
+
+  uint32_t next_base() {
+    if (cur_stamp > UINT32_MAX - 5u) {
+      if (stamp && cap > 0u) hex::mem_set(stamp, 0, sizeof(uint32_t) * cap);
+      cur_stamp = 0u;
+    }
+    const uint32_t base = cur_stamp + 1u;
+    cur_stamp += 4u;
+    return base;
+  }
+};
+
+struct CleanWalkScratch {
+  uint32_t* stack_node = nullptr;
+  uint32_t* stack_child = nullptr;
+  uint32_t* stamp = nullptr;
+  uint32_t cap = 0u;
+  uint32_t cur_stamp = 0u;
+
+  bool init(hex::Arena& arena, uint32_t inst_count) {
+    const uint32_t alloc_n = (inst_count > 0u) ? inst_count : 1u;
+    stack_node = arena.alloc<uint32_t>(alloc_n + 1u);
+    stack_child = arena.alloc<uint32_t>(alloc_n + 1u);
+    stamp = hex::arena_alloc_zeroed<uint32_t>(arena, alloc_n);
+    if (!stack_node || !stack_child || !stamp) return false;
+    cap = inst_count;
+    cur_stamp = 0u;
+    return true;
+  }
+
+  uint32_t next_base() {
+    if (cur_stamp > UINT32_MAX - 4u) {
+      if (stamp && cap > 0u) hex::mem_set(stamp, 0, sizeof(uint32_t) * cap);
+      cur_stamp = 0u;
+    }
+    const uint32_t base = cur_stamp + 1u;
+    cur_stamp += 3u;
+    return base;
+  }
+};
+
+struct CallAbiScratch {
+  SpOffsetTable sp_table;
+  MemSsaScratch ms;
+  MemSsaScratch ms_kill;
+  WalkScratch walk;
+  CleanWalkScratch clean_walk;
+  SpLoadEntry* sp_loads = nullptr;
+  uint32_t num_sp_loads = 0u;
+};
+
+bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScratch* out) {
+  if (!out) return false;
+  *out = CallAbiScratch{};
+  if (!compute_sp_offsets(arena, arena, fn.insts, fn.num_insts, fn.phi_args, fn.num_phi_args,
+                          &out->sp_table)) {
+    return false;
+  }
+  if (!out->ms.init(arena, fn.num_insts) ||
+      !out->ms_kill.init(arena, fn.num_insts) ||
+      !out->walk.init(arena, fn.num_insts) ||
+      !out->clean_walk.init(arena, fn.num_insts)) {
+    return false;
+  }
+
+  uint32_t load_cnt = 0u;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    // A machine reload proves the caller reads the slot after the call even
+    // when the loaded value is unused in IR (e.g. a restore into x20). Only
+    // the saved-value proof uses dead reloads, with a stricter path check.
+    if (ins.dead && ins.op != OP_MEM_LOAD) continue;
+    if (fn.cfg.reachable_mask && ins.block < fn.num_blocks && !fn.cfg.reachable_mask[ins.block]) {
+      continue;
+    }
+    if (ins.op != OP_MEM_LOAD && ins.op != OP_ATOMIC_LOAD &&
+        !(ins.op == OP_NEON_INTRINSIC && ins.subop == 0xFDu)) {
+      continue;
+    }
+    if ((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u) continue;
+    if (ins.mem_bytes == 0u || ins.mem_token >= fn.num_insts) continue;
+    if (!out->sp_table.has_offset(ins.src0)) continue;
+    int64_t rlo = out->sp_table.offset_of(ins.src0);
+    if (ins.op == OP_ATOMIC_LOAD && ins.src1 != kNoVal) {
+      if (__builtin_add_overflow(rlo, static_cast<int64_t>(ins.imm), &rlo)) continue;
+    }
+    int64_t rhi = 0LL;
+    if (__builtin_add_overflow(rlo, static_cast<int64_t>(ins.mem_bytes), &rhi)) continue;
+    ++load_cnt;
+  }
+
+  out->sp_loads = arena.alloc<SpLoadEntry>(load_cnt > 0u ? load_cnt : 1u);
+  if (!out->sp_loads) return false;
+  out->num_sp_loads = 0u;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    // A machine reload proves the caller reads the slot after the call even
+    // when the loaded value is unused in IR (e.g. a restore into x20). Only
+    // the saved-value proof uses dead reloads, with a stricter path check.
+    if (ins.dead && ins.op != OP_MEM_LOAD) continue;
+    if (fn.cfg.reachable_mask && ins.block < fn.num_blocks && !fn.cfg.reachable_mask[ins.block]) {
+      continue;
+    }
+    if (ins.op != OP_MEM_LOAD && ins.op != OP_ATOMIC_LOAD &&
+        !(ins.op == OP_NEON_INTRINSIC && ins.subop == 0xFDu)) {
+      continue;
+    }
+    if ((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u) continue;
+    if (ins.mem_bytes == 0u || ins.mem_token >= fn.num_insts) continue;
+    if (!out->sp_table.has_offset(ins.src0)) continue;
+    int64_t rlo = out->sp_table.offset_of(ins.src0);
+    if (ins.op == OP_ATOMIC_LOAD && ins.src1 != kNoVal) {
+      if (__builtin_add_overflow(rlo, static_cast<int64_t>(ins.imm), &rlo)) continue;
+    }
+    int64_t rhi = 0LL;
+    if (__builtin_add_overflow(rlo, static_cast<int64_t>(ins.mem_bytes), &rhi)) continue;
+    out->sp_loads[out->num_sp_loads++] = SpLoadEntry{i, rlo, rhi};
+  }
+  return true;
+}
+
+// A saved register's entry value is not necessarily a prologue-only spill:
+// it may be passed as an outgoing stack argument to an untyped call.
+bool is_stack_store(const SpOffsetTable& sp_table, const IrInst& ins) {
+  if (ins.op != OP_MEM_STORE || ins.dead ||
+      (ins.mem_flags & (IR_MEM_FRAME_RECORD | IR_MEM_CALLEE_SPILL)) != 0u) {
+    return false;
+  }
+  return sp_table.is_derived(ins.src0);
+}
+
+bool stores_saved_value(const SsaFunction& fn, const IrInst& ins, MemSsaScratch& ms) {
+  const uint32_t root = ins.src1;
+  const uint32_t ni = fn.num_insts;
+  if (root == kNoVal || root >= ni) return false;
+  if (!ms.stamp || !ms.worklist || ms.cap < ni) return true;
+  const uint32_t st = ms.next_stamp();
+  uint32_t sp = 0u;
+  ms.stamp[root] = st;
+  ms.worklist[sp++] = root;
+  while (sp > 0u) {
+    const uint32_t id = ms.worklist[--sp];
+    const IrInst& v = fn.insts[id];
+    if (v.op == OP_CALLEE_SAVED) return true;
+    if (v.op == OP_COPY && v.src0 < ni) {
+      if (ms.stamp[v.src0] != st) {
+        ms.stamp[v.src0] = st;
+        ms.worklist[sp++] = v.src0;
+      }
+    } else if (v.op == OP_PHI && fn.phi_args && v.phi_cnt > 0u &&
+               v.phi_off <= fn.num_phi_args && v.phi_cnt <= fn.num_phi_args - v.phi_off) {
+      for (uint32_t k = 0u; k < v.phi_cnt; ++k) {
+        const uint32_t pv = fn.phi_args[v.phi_off + k].val;
+        if (pv < ni && ms.stamp[pv] != st) {
+          ms.stamp[pv] = st;
+          ms.worklist[sp++] = pv;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Architectural slot of the single callee-saved register whose entry value
+// the store writes, or kNoVal when the value has no single such root.
+uint32_t saved_value_reg_slot(const SsaFunction& fn, const IrInst& ins, MemSsaScratch& ms) {
+  const uint32_t root = ins.src1;
+  const uint32_t ni = fn.num_insts;
+  if (root == kNoVal || root >= ni) return kNoVal;
+  if (!ms.stamp || !ms.worklist || ms.cap < ni) return kNoVal;
+  const uint32_t st = ms.next_stamp();
+  uint32_t sp = 0u;
+  uint32_t found = kNoVal;
+  ms.stamp[root] = st;
+  ms.worklist[sp++] = root;
+  while (sp > 0u) {
+    const uint32_t id = ms.worklist[--sp];
+    const IrInst& v = fn.insts[id];
+    if (v.op == OP_CALLEE_SAVED) {
+      if (found != kNoVal && found != v.slot) return kNoVal;
+      found = v.slot;
+    } else if (v.op == OP_COPY && v.src0 < ni) {
+      if (ms.stamp[v.src0] != st) {
+        ms.stamp[v.src0] = st;
+        ms.worklist[sp++] = v.src0;
+      }
+    } else if (v.op == OP_PHI && fn.phi_args && v.phi_cnt > 0u &&
+               v.phi_off <= fn.num_phi_args && v.phi_cnt <= fn.num_phi_args - v.phi_off) {
+      for (uint32_t k = 0u; k < v.phi_cnt; ++k) {
+        const uint32_t pv = fn.phi_args[v.phi_off + k].val;
+        if (pv < ni && ms.stamp[pv] != st) {
+          ms.stamp[pv] = st;
+          ms.worklist[sp++] = pv;
+        }
+      }
+    } else {
+      return kNoVal;
+    }
+  }
+  return found;
+}
+
+// Architectural destination slot of a stack reload, decoded from the
+// machine instruction. A pair load picks the half by lift order.
+uint32_t sp_load_dest_slot(const SsaFunction& fn, const SpLoadEntry& rd) {
+  const IrInst& ins = fn.insts[rd.inst_id];
+  if (!fn.dec || ins.pc < fn.base_addr) return kNoVal;
+  const uint64_t diff = ins.pc - fn.base_addr;
+  if ((diff & 3ULL) != 0ULL || (diff >> 2u) >= fn.word_count) return kNoVal;
+  const DecInsn& d = fn.dec[diff >> 2u];
+  uint8_t reg = 0u;
+  if (d.kind == DEC_MEM_LOAD) {
+    reg = d.rd;
+  } else if (d.kind == DEC_LDP) {
+    // The lifter emits the Rt load first and the Rt2 load right after it,
+    // at the same pc; dead halves stay in place, so adjacency is reliable.
+    const auto same_pair = [&](uint32_t id) -> bool {
+      return id < fn.num_insts && fn.insts[id].op == OP_MEM_LOAD && fn.insts[id].pc == ins.pc;
+    };
+    const bool prev = rd.inst_id > 0u && same_pair(rd.inst_id - 1u);
+    const bool next = same_pair(rd.inst_id + 1u);
+    if (prev == next) return kNoVal;
+    reg = next ? d.rd : d.rm;
+  } else {
+    return kNoVal;
+  }
+  return ((d.flags & DEC_FLAG_FP_SIMD) != 0u) ? reg_slot_vec(reg) : reg_slot_gp(reg);
+}
+
+// Existential clean-path proof for a reload that is dead in IR: some
+// memory-SSA path from the reload's token reaches the call without a store
+// that covers the range. Unlike memory_store_may_reach_fast, dead writers
+// (e.g. stores removed because only this dead reload read them) block the
+// path instead of being assumed to reach, so a removed write cannot fake the
+// proof. Dead memory PHIs and COPYs write nothing and are traversed.
+template <typename ResolveOffset>
+bool dead_reload_reads_call_memory(const SsaFunction& fn, uint32_t token, uint32_t call_id,
+                                   int64_t lo, int64_t hi, ResolveOffset&& resolve_offset,
+                                   MemSsaScratch& ms) {
+  const uint32_t ni = fn.num_insts;
+  if (token >= ni || call_id >= ni) return false;
+  if (!ms.stamp || !ms.worklist || ms.cap < ni) return false;
+  const uint32_t st = ms.next_stamp();
+  uint32_t np = 0u;
+  ms.stamp[token] = st;
+  ms.worklist[np++] = token;
+  auto push = [&](uint32_t next) {
+    if (next < ni && ms.stamp[next] != st) {
+      ms.stamp[next] = st;
+      ms.worklist[np++] = next;
+    }
+  };
+  while (np != 0u) {
+    const uint32_t id = ms.worklist[--np];
+    if (id == call_id) return true;
+    const IrInst& ins = fn.insts[id];
+    // A dead PHI or COPY only merges or forwards tokens and writes nothing;
+    // any other dead node may be a removed write and ends the path.
+    if (ins.dead && ins.op != OP_PHI && ins.op != OP_COPY) continue;
+    if (ins.op == OP_COPY) {
+      push(ins.src0);
+    } else if (ins.op == OP_PHI) {
+      if (!fn.phi_args || ins.phi_cnt == 0u || ins.phi_off > fn.num_phi_args ||
+          ins.phi_cnt > fn.num_phi_args - ins.phi_off) {
+        continue;
+      }
+      for (uint32_t k = 0u; k < ins.phi_cnt; ++k) push(fn.phi_args[ins.phi_off + k].val);
+    } else {
+      // Same traversal as memory_store_may_reach_fast: only a resolved store
+      // that covers the range ends the path.
+      if (ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
+        int64_t start = 0LL, end = 0LL;
+        if (resolve_offset(ins.src0, &start) && start <= lo &&
+            !__builtin_add_overflow(start, static_cast<int64_t>(ins.mem_bytes), &end) &&
+            end >= hi) {
+          continue;
+        }
+      }
+      push(ins.mem_token);
+    }
+  }
+  return false;
+}
+
+// Inspect the actual incoming memory SSA graph, not instruction order.
+// Missing snapshots or malformed tokens cannot prove that a potentially
+// observable stack argument is absent.
+bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst_id,
+                                        const SsaCallRegSnapshot* snap, bool check_all_stores,
+                                        CallAbiScratch& scratch) {
+  const uint32_t ni = fn.num_insts;
+  if (call_inst_id >= ni || !snap || snap->sp >= ni) return true;
+  const IrInst& call = fn.insts[call_inst_id];
+  if (call.mem_token >= ni) return true;
+  if (!scratch.ms.stamp || !scratch.ms.worklist || scratch.ms.cap < ni) return true;
+
+  auto sp_rel_lambda = [&](uint32_t addr, int64_t* out_off) -> bool {
+    return scratch.sp_table.relative_offset(fn.insts, addr, snap->sp, out_off);
+  };
+  auto entry_sp_lambda = [&](uint32_t addr, int64_t* out_off) -> bool {
+    if (!scratch.sp_table.has_offset(addr)) return false;
+    if (out_off) *out_off = scratch.sp_table.offset_of(addr);
+    return true;
+  };
+
+  const uint32_t st = scratch.ms.next_stamp();
+  uint32_t np = 0u;
+  scratch.ms.stamp[call.mem_token] = st;
+  scratch.ms.worklist[np++] = call.mem_token;
+  bool has_high_unexplained = false;
+
+  while (np != 0u) {
+    const uint32_t id = scratch.ms.worklist[--np];
+    if (id >= ni) return true;
+    const IrInst& v = fn.insts[id];
+    if (v.dead) return true;
+    if (v.op == OP_PARAM && v.reg_class == REG_CLASS_MEM) continue;
+    if (is_stack_store(scratch.sp_table, v) &&
+        (check_all_stores || stores_saved_value(fn, v, scratch.ms_kill))) {
+      int64_t off = 0LL, end = 0LL;
+      if (v.mem_bytes == 0u ||
+          !scratch.sp_table.relative_offset(fn.insts, v.src0, snap->sp, &off) ||
+          __builtin_add_overflow(off, static_cast<int64_t>(v.mem_bytes), &end)) {
+        return true;
+      }
+      if (end > 0LL) {
+        if (memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                        call.mem_token, id, (off < 0LL) ? 0LL : off, end,
+                                        sp_rel_lambda, scratch.ms_kill)) {
+          // A saved callee-saved value is not automatically an outgoing
+          // argument. AAPCS64 lets a callee overwrite its stack arguments,
+          // so a slot the caller reloads in full after the call cannot be one.
+          // Saved values need that full reload; locals keep the overlap rule.
+          const bool saved_value = stores_saved_value(fn, v, scratch.ms_kill);
+          const uint32_t saved_slot =
+              saved_value ? saved_value_reg_slot(fn, v, scratch.ms_kill) : kNoVal;
+
+          // Distinguish caller-owned slots from outgoing args.
+          bool proven_local = false;
+          int64_t entry_lo = 0LL, entry_hi = 0LL;
+          if (scratch.sp_table.has_offset(v.src0)) {
+            entry_lo = scratch.sp_table.offset_of(v.src0);
+            if (!__builtin_add_overflow(entry_lo, static_cast<int64_t>(v.mem_bytes), &entry_hi) &&
+                entry_hi <= 0LL) {
+              // (L-escaped-ptr): address-taken local passed via GP arg register x0..x7.
+              for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs && !saved_value; ++r) {
+                const uint32_t gp_val = snap->gp[r];
+                if (scratch.sp_table.has_offset(gp_val) &&
+                    scratch.sp_table.offset_of(gp_val) == entry_lo) {
+                  proven_local = true;
+                  break;
+                }
+              }
+              // (L-after): caller reloads overlapping bytes after the call cleanly.
+              if (!proven_local && scratch.num_sp_loads > 0u) {
+                for (uint32_t li = 0u; li < scratch.num_sp_loads; ++li) {
+                  const SpLoadEntry& rd = scratch.sp_loads[li];
+                  if (rd.hi <= entry_lo || rd.lo >= entry_hi) continue;
+                  // A saved value needs an exact restore-shaped reload of the
+                  // slot, not the frame record or a wider/narrower read.
+                  if (saved_value &&
+                      (saved_slot == kNoVal || rd.lo != entry_lo || rd.hi != entry_hi ||
+                       (fn.insts[rd.inst_id].mem_flags & IR_MEM_FRAME_RECORD) != 0u ||
+                       sp_load_dest_slot(fn, rd) != saved_slot)) {
+                    continue;
+                  }
+                  const int64_t ov_lo = (rd.lo > entry_lo) ? rd.lo : entry_lo;
+                  const int64_t ov_hi = (rd.hi < entry_hi) ? rd.hi : entry_hi;
+                  const IrInst& r_ins = fn.insts[rd.inst_id];
+                  if (r_ins.mem_token >= ni) continue;
+                  if (r_ins.dead &&
+                      (!saved_value ||
+                       !dead_reload_reads_call_memory(fn, r_ins.mem_token, call_inst_id, ov_lo,
+                                                      ov_hi, entry_sp_lambda, scratch.ms_kill))) {
+                    continue;
+                  }
+                  if (memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                                  call.mem_token, id, ov_lo, ov_hi,
+                                                  entry_sp_lambda, scratch.ms_kill) &&
+                      memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                                  r_ins.mem_token, call_inst_id, ov_lo, ov_hi,
+                                                  entry_sp_lambda, scratch.ms_kill)) {
+                    proven_local = true;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          if (!proven_local) {
+            if (saved_value || off < 8LL) return true;
+            has_high_unexplained = true;
+          }
+        }
+      }
+    }
+    if (v.op == OP_PHI) {
+      if (!fn.phi_args || !v.phi_cnt || v.phi_off > fn.num_phi_args ||
+          v.phi_cnt > fn.num_phi_args - v.phi_off) {
+        return true;
+      }
+      for (uint32_t k = 0u; k < v.phi_cnt; ++k) {
+        const uint32_t pv = fn.phi_args[v.phi_off + k].val;
+        if (pv >= ni) return true;
+        if (scratch.ms.stamp[pv] != st) {
+          scratch.ms.stamp[pv] = st;
+          scratch.ms.worklist[np++] = pv;
+        }
+      }
+    } else {
+      const uint32_t next = (v.op == OP_COPY) ? v.src0 : v.mem_token;
+      if (next >= ni) return true;
+      if (scratch.ms.stamp[next] != st) {
+        scratch.ms.stamp[next] = st;
+        scratch.ms.worklist[np++] = next;
+      }
+    }
+  }
+  if (has_high_unexplained) return false;
+  return false;
+}
+
+uint32_t resolve_stack_arg_from_token(const SsaFunction& fn, const SpOffsetTable& sp_table,
+                                      uint32_t start_tok, uint32_t snap_sp,
+                                      int64_t arg_lo, int64_t arg_hi, uint32_t expected_bytes,
+                                      WalkScratch& ws) {
+  const uint32_t ni = fn.num_insts;
+  if (start_tok >= ni || !ws.stamp || ws.cap < ni) return kNoVal;
+  const uint32_t st_base = ws.next_base();
+  const uint32_t st_visit = st_base;
+  const uint32_t st_fail = st_base + 1u;
+  const uint32_t st_val = st_base + 3u;
+
+  uint32_t sp = 0u;
+  ws.stamp[start_tok] = st_visit;
+  ws.stack_node[sp] = start_tok;
+  ws.stack_child[sp] = 0u;
+  ws.stack_merged[sp] = kNoVal;
+  ++sp;
+
+  while (sp > 0u) {
+    const uint32_t top = sp - 1u;
+    const uint32_t tok = ws.stack_node[top];
+    const IrInst& ins = fn.insts[tok];
+    auto finish_fail = [&]() {
+      ws.stamp[tok] = st_fail;
+      ws.memo_val[tok] = kNoVal;
+      --sp;
+    };
+    auto finish_val = [&](uint32_t val) {
+      ws.stamp[tok] = (val == kNoVal) ? st_fail : st_val;
+      ws.memo_val[tok] = val;
+      --sp;
+    };
+
+    if (ins.dead != 0u || ins.op == OP_PARAM) {
+      finish_fail();
+      continue;
+    }
+
+    if (ins.op == OP_PHI) {
+      if (ins.phi_cnt == 0u || fn.phi_args == nullptr ||
+          ins.phi_off > fn.num_phi_args || ins.phi_cnt > fn.num_phi_args - ins.phi_off) {
+        finish_fail();
+        continue;
+      }
+      const uint32_t k = ws.stack_child[top];
+      if (k < ins.phi_cnt) {
+        const uint32_t pv = fn.phi_args[ins.phi_off + k].val;
+        if (pv >= ni) {
+          finish_fail();
+          continue;
+        }
+        const uint32_t pst = ws.stamp[pv];
+        if (pst == st_visit) {
+          finish_fail();
+          continue;
+        }
+        if (pst < st_base) {
+          ws.stamp[pv] = st_visit;
+          ws.stack_node[sp] = pv;
+          ws.stack_child[sp] = 0u;
+          ws.stack_merged[sp] = kNoVal;
+          ++sp;
+          continue;
+        }
+        const uint32_t bv = (pst == st_val) ? ws.memo_val[pv] : kNoVal;
+        if (bv == kNoVal) {
+          finish_fail();
+          continue;
+        }
+        if (k == 0u) ws.stack_merged[top] = bv;
+        else if (bv != ws.stack_merged[top]) {
+          finish_fail();
+          continue;
+        }
+        ws.stack_child[top] = k + 1u;
+        continue;
+      }
+      finish_val(ws.stack_merged[top]);
+      continue;
+    }
+
+    uint32_t next_tok = kNoVal;
+    if (ins.op == OP_COPY) {
+      next_tok = ins.src0;
+    } else if (ins.op == OP_ATOMIC_LOAD || ins.op == OP_EXCLUSIVE_CLEAR ||
+               (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_MRS)) {
+      next_tok = ins.mem_token;
+    } else if (ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_RMW || ins.op == OP_ATOMIC_CAS) {
+      const uint32_t abytes = ins.mem_bytes;
+      int64_t alo = 0LL, ahi = 0LL;
+      if (abytes == 0u || !sp_table.relative_offset(fn.insts, ins.src0, snap_sp, &alo) ||
+          __builtin_add_overflow(alo, static_cast<int64_t>(abytes), &ahi) ||
+          !(ahi <= arg_lo || alo >= arg_hi)) {
+        finish_fail();
+        continue;
+      }
+      next_tok = ins.mem_token;
+    } else if (ins.op == OP_MEM_STORE) {
+      const uint32_t store_bytes = ins.mem_bytes;
+      int64_t store_lo = 0LL, store_hi = 0LL;
+      if (store_bytes == 0u || !sp_table.relative_offset(fn.insts, ins.src0, snap_sp, &store_lo) ||
+          __builtin_add_overflow(store_lo, static_cast<int64_t>(store_bytes), &store_hi)) {
+        finish_fail();
+        continue;
+      }
+      if (store_hi <= arg_lo || store_lo >= arg_hi) {
+        next_tok = ins.mem_token;
+      } else if (store_lo == arg_lo && store_bytes == expected_bytes) {
+        finish_val(ins.src1);
+        continue;
+      } else {
+        finish_fail();
+        continue;
+      }
+    } else {
+      finish_fail();
+      continue;
+    }
+
+    if (next_tok >= ni) {
+      finish_fail();
+      continue;
+    }
+    const uint32_t nst = ws.stamp[next_tok];
+    if (nst == st_visit) {
+      finish_fail();
+      continue;
+    }
+    if (nst < st_base) {
+      ws.stamp[next_tok] = st_visit;
+      ws.stack_node[sp] = next_tok;
+      ws.stack_child[sp] = 0u;
+      ws.stack_merged[sp] = kNoVal;
+      ++sp;
+      continue;
+    }
+    finish_val((nst == st_val) ? ws.memo_val[next_tok] : kNoVal);
+  }
+
+  return (ws.stamp[start_tok] == st_val) ? ws.memo_val[start_tok] : kNoVal;
+}
+
+bool is_range_clean_unwritten_from_token(const SsaFunction& fn, const SpOffsetTable& sp_table,
+                                         uint32_t start_tok, uint32_t snap_sp,
+                                         int64_t range_lo, int64_t range_hi,
+                                         CleanWalkScratch& ws) {
+  const uint32_t ni = fn.num_insts;
+  if (start_tok >= ni || !ws.stamp || ws.cap < ni) return false;
+  const uint32_t st_base = ws.next_base();
+  const uint32_t st_visit = st_base;
+  const uint32_t st_false = st_base + 1u;
+  const uint32_t st_true = st_base + 2u;
+
+  uint32_t sp = 0u;
+  ws.stamp[start_tok] = st_visit;
+  ws.stack_node[sp] = start_tok;
+  ws.stack_child[sp] = 0u;
+  ++sp;
+
+  while (sp > 0u) {
+    const uint32_t top = sp - 1u;
+    const uint32_t tok = ws.stack_node[top];
+    const IrInst& ins = fn.insts[tok];
+    auto finish_false = [&]() {
+      ws.stamp[tok] = st_false;
+      --sp;
+    };
+    auto finish_true = [&]() {
+      ws.stamp[tok] = st_true;
+      --sp;
+    };
+
+    if (ins.dead != 0u) {
+      finish_false();
+      continue;
+    }
+    if (ins.op == OP_PARAM) {
+      finish_true();
+      continue;
+    }
+    if (ins.op == OP_PHI) {
+      if (ins.phi_cnt == 0u || fn.phi_args == nullptr ||
+          ins.phi_off > fn.num_phi_args || ins.phi_cnt > fn.num_phi_args - ins.phi_off) {
+        finish_false();
+        continue;
+      }
+      const uint32_t k = ws.stack_child[top];
+      if (k < ins.phi_cnt) {
+        const uint32_t pv = fn.phi_args[ins.phi_off + k].val;
+        if (pv >= ni) {
+          finish_false();
+          continue;
+        }
+        const uint32_t pst = ws.stamp[pv];
+        if (pst == st_visit || pst == st_false) {
+          finish_false();
+          continue;
+        }
+        if (pst < st_base) {
+          ws.stamp[pv] = st_visit;
+          ws.stack_node[sp] = pv;
+          ws.stack_child[sp] = 0u;
+          ++sp;
+          continue;
+        }
+        ws.stack_child[top] = k + 1u;
+        continue;
+      }
+      finish_true();
+      continue;
+    }
+
+    uint32_t next_tok = kNoVal;
+    if (ins.op == OP_COPY) {
+      next_tok = ins.src0;
+    } else if (ins.op == OP_ATOMIC_LOAD || ins.op == OP_EXCLUSIVE_CLEAR ||
+               (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_MRS)) {
+      next_tok = ins.mem_token;
+    } else if (ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_RMW || ins.op == OP_ATOMIC_CAS) {
+      const uint32_t abytes = ins.mem_bytes;
+      int64_t alo = 0LL, ahi = 0LL;
+      if (abytes == 0u || !sp_table.relative_offset(fn.insts, ins.src0, snap_sp, &alo) ||
+          __builtin_add_overflow(alo, static_cast<int64_t>(abytes), &ahi) ||
+          !(ahi <= range_lo || alo >= range_hi)) {
+        finish_false();
+        continue;
+      }
+      next_tok = ins.mem_token;
+    } else if (ins.op == OP_MEM_STORE) {
+      const uint32_t store_bytes = ins.mem_bytes;
+      int64_t store_lo = 0LL, store_hi = 0LL;
+      if (store_bytes == 0u || !sp_table.relative_offset(fn.insts, ins.src0, snap_sp, &store_lo) ||
+          __builtin_add_overflow(store_lo, static_cast<int64_t>(store_bytes), &store_hi) ||
+          !(store_hi <= range_lo || store_lo >= range_hi)) {
+        finish_false();
+        continue;
+      }
+      next_tok = ins.mem_token;
+    } else {
+      finish_false();
+      continue;
+    }
+
+    if (next_tok >= ni) {
+      finish_false();
+      continue;
+    }
+    const uint32_t nst = ws.stamp[next_tok];
+    if (nst == st_visit || nst == st_false) {
+      finish_false();
+      continue;
+    }
+    if (nst < st_base) {
+      ws.stamp[next_tok] = st_visit;
+      ws.stack_node[sp] = next_tok;
+      ws.stack_child[sp] = 0u;
+      ++sp;
+      continue;
+    }
+    finish_true();
+  }
+
+  return ws.stamp[start_tok] == st_true;
+}
+
+enum class DarwinSlotStatus : uint8_t {
+  CLEAN_NONE = 0,
+  VALUE = 1,
+  AMBIGUOUS = 2,
+};
+
+struct DarwinSlotResult {
+  DarwinSlotStatus status;
+  uint32_t val;
+  uint8_t width_bytes;
+};
+
+DarwinSlotResult resolve_darwin_variadic_slot_from_token(const SsaFunction& fn,
+                                                         const SpOffsetTable& sp_table,
+                                                         uint32_t start_tok, uint32_t snap_sp,
+                                                         int64_t slot_lo, int64_t slot_hi,
+                                                         WalkScratch& ws,
+                                                         CleanWalkScratch& cws) {
+  const uint32_t ni = fn.num_insts;
+  if (start_tok >= ni || !ws.stamp || ws.cap < ni) {
+    return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+  }
+  const uint32_t st_base = ws.next_base();
+  const uint32_t st_visit = st_base;
+  const uint32_t st_ambig = st_base + 1u;
+  const uint32_t st_clean = st_base + 2u;
+  const uint32_t st_val = st_base + 3u;
+
+  uint32_t sp = 0u;
+  ws.stamp[start_tok] = st_visit;
+  ws.stack_node[sp] = start_tok;
+  ws.stack_child[sp] = 0u;
+  ws.stack_merged[sp] = kNoVal;
+  ws.stack_merged_wb[sp] = 0u;
+  ws.stack_merged_st[sp] = static_cast<uint8_t>(DarwinSlotStatus::AMBIGUOUS);
+  ++sp;
+
+  while (sp > 0u) {
+    const uint32_t top = sp - 1u;
+    const uint32_t tok = ws.stack_node[top];
+    const IrInst& ins = fn.insts[tok];
+    auto finish_ambig = [&]() {
+      ws.stamp[tok] = st_ambig;
+      ws.memo_val[tok] = kNoVal;
+      ws.memo_wb[tok] = 0u;
+      --sp;
+    };
+    auto finish_clean = [&]() {
+      ws.stamp[tok] = st_clean;
+      ws.memo_val[tok] = kNoVal;
+      ws.memo_wb[tok] = 0u;
+      --sp;
+    };
+    auto finish_val = [&](uint32_t val, uint8_t wb) {
+      ws.stamp[tok] = st_val;
+      ws.memo_val[tok] = val;
+      ws.memo_wb[tok] = wb;
+      --sp;
+    };
+
+    if (ins.dead != 0u) {
+      finish_ambig();
+      continue;
+    }
+    if (ins.op == OP_PARAM || ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) {
+      finish_clean();
+      continue;
+    }
+
+    if (ins.op == OP_PHI) {
+      if (ins.phi_cnt == 0u || fn.phi_args == nullptr ||
+          ins.phi_off > fn.num_phi_args || ins.phi_cnt > fn.num_phi_args - ins.phi_off) {
+        finish_ambig();
+        continue;
+      }
+      const uint32_t k = ws.stack_child[top];
+      if (k < ins.phi_cnt) {
+        const uint32_t pv = fn.phi_args[ins.phi_off + k].val;
+        if (pv >= ni) {
+          finish_ambig();
+          continue;
+        }
+        const uint32_t pst = ws.stamp[pv];
+        if (pst == st_visit || pst == st_ambig) {
+          finish_ambig();
+          continue;
+        }
+        if (pst < st_base) {
+          ws.stamp[pv] = st_visit;
+          ws.stack_node[sp] = pv;
+          ws.stack_child[sp] = 0u;
+          ws.stack_merged[sp] = kNoVal;
+          ws.stack_merged_wb[sp] = 0u;
+          ws.stack_merged_st[sp] = static_cast<uint8_t>(DarwinSlotStatus::AMBIGUOUS);
+          ++sp;
+          continue;
+        }
+        const DarwinSlotStatus bst = (pst == st_clean)
+                                         ? DarwinSlotStatus::CLEAN_NONE
+                                         : DarwinSlotStatus::VALUE;
+        const uint32_t bval = (bst == DarwinSlotStatus::VALUE) ? ws.memo_val[pv] : kNoVal;
+        const uint8_t bwb = (bst == DarwinSlotStatus::VALUE) ? ws.memo_wb[pv] : 0u;
+        if (k == 0u) {
+          ws.stack_merged_st[top] = static_cast<uint8_t>(bst);
+          ws.stack_merged[top] = bval;
+          ws.stack_merged_wb[top] = bwb;
+        } else if (static_cast<uint8_t>(bst) != ws.stack_merged_st[top] ||
+                   bval != ws.stack_merged[top] || bwb != ws.stack_merged_wb[top]) {
+          finish_ambig();
+          continue;
+        }
+        ws.stack_child[top] = k + 1u;
+        continue;
+      }
+      if (ws.stack_merged_st[top] == static_cast<uint8_t>(DarwinSlotStatus::CLEAN_NONE)) {
+        finish_clean();
+      } else if (ws.stack_merged_st[top] == static_cast<uint8_t>(DarwinSlotStatus::VALUE)) {
+        finish_val(ws.stack_merged[top], ws.stack_merged_wb[top]);
+      } else {
+        finish_ambig();
+      }
+      continue;
+    }
+
+    uint32_t next_tok = kNoVal;
+    if (ins.op == OP_COPY) {
+      next_tok = ins.src0;
+    } else if (ins.op == OP_ATOMIC_LOAD || ins.op == OP_EXCLUSIVE_CLEAR ||
+               (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_MRS)) {
+      next_tok = ins.mem_token;
+    } else if (ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_RMW || ins.op == OP_ATOMIC_CAS) {
+      const uint32_t abytes = ins.mem_bytes;
+      int64_t alo = 0LL, ahi = 0LL;
+      if (abytes == 0u || !sp_table.relative_offset(fn.insts, ins.src0, snap_sp, &alo) ||
+          __builtin_add_overflow(alo, static_cast<int64_t>(abytes), &ahi) ||
+          !(ahi <= slot_lo || alo >= slot_hi)) {
+        finish_ambig();
+        continue;
+      }
+      next_tok = ins.mem_token;
+    } else if (ins.op == OP_MEM_STORE) {
+      const uint32_t store_bytes = ins.mem_bytes;
+      int64_t store_lo = 0LL, store_hi = 0LL;
+      if (store_bytes == 0u || !sp_table.relative_offset(fn.insts, ins.src0, snap_sp, &store_lo) ||
+          __builtin_add_overflow(store_lo, static_cast<int64_t>(store_bytes), &store_hi)) {
+        finish_ambig();
+        continue;
+      }
+      if (store_hi <= slot_lo || store_lo >= slot_hi) {
+        next_tok = ins.mem_token;
+      } else if (store_lo == slot_lo && store_bytes == 8u) {
+        finish_val(ins.src1, 8u);
+        continue;
+      } else if (store_lo == slot_lo && store_bytes == 4u) {
+        if (is_range_clean_unwritten_from_token(fn, sp_table, ins.mem_token, snap_sp,
+                                                slot_lo + 4LL, slot_hi, cws)) {
+          finish_val(ins.src1, 4u);
+        } else {
+          finish_ambig();
+        }
+        continue;
+      } else {
+        finish_ambig();
+        continue;
+      }
+    } else {
+      finish_ambig();
+      continue;
+    }
+
+    if (next_tok >= ni) {
+      finish_ambig();
+      continue;
+    }
+    const uint32_t nst = ws.stamp[next_tok];
+    if (nst == st_visit || nst == st_ambig) {
+      finish_ambig();
+      continue;
+    }
+    if (nst < st_base) {
+      ws.stamp[next_tok] = st_visit;
+      ws.stack_node[sp] = next_tok;
+      ws.stack_child[sp] = 0u;
+      ws.stack_merged[sp] = kNoVal;
+      ws.stack_merged_wb[sp] = 0u;
+      ws.stack_merged_st[sp] = static_cast<uint8_t>(DarwinSlotStatus::AMBIGUOUS);
+      ++sp;
+      continue;
+    }
+    if (nst == st_clean) finish_clean();
+    else finish_val(ws.memo_val[next_tok], ws.memo_wb[next_tok]);
+  }
+
+  const uint32_t final_st = ws.stamp[start_tok];
+  if (final_st == st_clean) return {DarwinSlotStatus::CLEAN_NONE, kNoVal, 0u};
+  if (final_st == st_val) return {DarwinSlotStatus::VALUE, ws.memo_val[start_tok], ws.memo_wb[start_tok]};
+  return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+}
+
+DarwinSlotResult resolve_darwin_variadic_slot(const SsaFunction& fn, uint32_t call_id,
+                                              uint32_t snap_sp, uint32_t slot_offset,
+                                              CallAbiScratch& scratch) {
+  if (call_id >= fn.num_insts || snap_sp == kNoVal) {
+    return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+  }
+  const int64_t slot_lo = static_cast<int64_t>(slot_offset);
+  int64_t slot_hi = 0LL;
+  if (__builtin_add_overflow(slot_lo, 8LL, &slot_hi)) {
+    return {DarwinSlotStatus::AMBIGUOUS, kNoVal, 0u};
+  }
+  return resolve_darwin_variadic_slot_from_token(fn, scratch.sp_table,
+                                                 fn.insts[call_id].mem_token, snap_sp,
+                                                 slot_lo, slot_hi,
+                                                 scratch.walk, scratch.clean_walk);
+}
+
+uint32_t resolve_stack_arg_value(const SsaFunction& fn, uint32_t call_id, uint32_t snap_sp,
+                                 uint32_t stack_offset, uint32_t expected_bytes,
+                                 CallAbiScratch& scratch) {
+  if (call_id >= fn.num_insts || snap_sp == kNoVal) return kNoVal;
+  if (expected_bytes == 0u || expected_bytes > 16u) return kNoVal;
+  const int64_t arg_lo = static_cast<int64_t>(stack_offset);
+  int64_t arg_hi = 0LL;
+  if (__builtin_add_overflow(arg_lo, static_cast<int64_t>(expected_bytes), &arg_hi)) return kNoVal;
+  return resolve_stack_arg_from_token(fn, scratch.sp_table, fn.insts[call_id].mem_token, snap_sp,
+                                      arg_lo, arg_hi, expected_bytes, scratch.walk);
+}
+
 void clear_site(SsaCallSite& s) {
   __builtin_memset(&s, 0, sizeof(s));
   s.call_inst_id = kNoVal;
@@ -31,6 +982,53 @@ void clear_site(SsaCallSite& s) {
     for (uint32_t p = 0u; p < hex::abi::kMaxClassifierPieces; ++p) s.arg_piece_value_ids[i][p] = kNoVal;
   }
   for (uint32_t p = 0u; p < hex::abi::kMaxClassifierPieces; ++p) s.ret_value_ids[p] = kNoVal;
+  for (uint32_t v = 0u; v < 16u; ++v) s.variadic_arg_ids[v] = kNoVal;
+}
+
+bool is_written_variadic_arg(const SsaFunction& fn, uint32_t root, uint8_t reg_cls, uint32_t reg_idx,
+                             MemSsaScratch& ms) {
+  const uint32_t ni = fn.num_insts;
+  if (root == kNoVal || root >= ni || fn.insts[root].dead != 0u) return false;
+  if (!ms.stamp || !ms.worklist || ms.cap < ni) return true;
+  const uint32_t st = ms.next_stamp();
+  uint32_t sp = 0u;
+  ms.stamp[root] = st;
+  ms.worklist[sp++] = root;
+  while (sp > 0u) {
+    const uint32_t v = ms.worklist[--sp];
+    const IrInst& def = fn.insts[v];
+    if (def.op == OP_CALL_CLOBBER) continue;
+    if (def.op == OP_PARAM && def.reg_class == reg_cls &&
+        def.imm == static_cast<uint64_t>(reg_idx)) {
+      continue;
+    }
+    if (def.op == OP_COPY && def.src0 != kNoVal) {
+      if (def.src0 < ni && ms.stamp[def.src0] != st) {
+        ms.stamp[def.src0] = st;
+        ms.worklist[sp++] = def.src0;
+      }
+      continue;
+    }
+    if (def.op == OP_PHI) {
+      if (fn.phi_args == nullptr || def.phi_off > fn.num_phi_args ||
+          def.phi_cnt > fn.num_phi_args - def.phi_off) {
+        return true;
+      }
+      for (uint32_t k = 0u; k < def.phi_cnt; ++k) {
+        const uint32_t pv = fn.phi_args[def.phi_off + k].val;
+        if (pv != kNoVal) {
+          if (pv >= ni) return true;
+          if (ms.stamp[pv] != st) {
+            ms.stamp[pv] = st;
+            ms.worklist[sp++] = pv;
+          }
+        }
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -68,21 +1066,38 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   uint32_t n = 0u;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
-    if (!ins.dead && (ins.op == OP_CALL || ins.op == OP_ICALL)) ++n;
+    if (!ins.dead && (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL)) ++n;
   }
   if (n == 0u) return HEX_OK;
 
   SsaCallSite* sites = out_arena.alloc<SsaCallSite>(n);
   if (!sites) return HEX_ERR_OOM;
 
+  hex::ArenaScope sc(out_arena);
+  CallAbiScratch scratch{};
+  if (!init_call_abi_scratch(fn, out_arena, &scratch)) return HEX_ERR_OOM;
+
+  bool has_stack_store = false;
+  bool has_saved_stack_store = false;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (is_stack_store(scratch.sp_table, ins)) {
+      has_stack_store = true;
+      if (stores_saved_value(fn, ins, scratch.ms)) {
+        has_saved_stack_store = true;
+        break;
+      }
+    }
+  }
+
   uint32_t k = 0u;
   for (uint32_t i = 0u; i < fn.num_insts && k < n; ++i) {
     const IrInst& ins = fn.insts[i];
-    if (ins.dead || (ins.op != OP_CALL && ins.op != OP_ICALL)) continue;
+    if (ins.dead || (ins.op != OP_CALL && ins.op != OP_ICALL && ins.op != OP_TAILCALL)) continue;
     SsaCallSite& s = sites[k++];
     clear_site(s);
     s.call_inst_id = i;
-    s.target = (ins.op == OP_CALL) ? ins.imm : 0ULL;
+    s.target = (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) ? ins.imm : 0ULL;
 
     hex::abi::CallPrototype proto{};
     const bool have = lookup && lookup->resolve &&
@@ -91,10 +1106,22 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // G9: do not invent an argument count or return shape.
       s.has_proto = false;
       s.partial = true;
+      // A full GP argument prefix can spill subsequent arguments to the stack.
+      // In that case a replacement store is itself an outgoing candidate.
+      const SsaCallRegSnapshot* snap = find_snapshot(fn, i);
+      bool full_gp_prefix = snap && fn.call_args && ins.call_arg_cnt >= 8u &&
+          ins.call_arg_off <= fn.num_call_args && 8u <= fn.num_call_args - ins.call_arg_off;
+      for (uint32_t r = 0u; full_gp_prefix && r < 8u; ++r) {
+        const uint32_t value = fn.call_args[ins.call_arg_off + r];
+        full_gp_prefix = value < fn.num_insts && value == snap->gp[r];
+      }
+      s.unprototyped_stack_args_unknown = (has_saved_stack_store || (has_stack_store && full_gp_prefix)) &&
+          unknown_stack_args_may_read_store(fn, i, snap, full_gp_prefix, scratch);
       continue;
     }
 
     s.has_proto = true;
+    s.proto_inferred = proto.caller_inferred;
     hex::decomp::ir::materialize_call_abi(variant, s.target, proto, s.abi);
     s.abi.call_inst_id = i;
     bool partial = s.abi.partial;
@@ -109,8 +1136,20 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       using Kind = hex::decomp::ir::CallArgBindingKind;
       const bool reg_kind = (b.kind == Kind::REG || b.kind == Kind::REG_PAIR || b.kind == Kind::REG_MULTI ||
                              b.kind == Kind::INDIRECT_REG || b.kind == Kind::SWIFT_DEDICATED);
+      if (b.kind == Kind::STACK || b.kind == Kind::INDIRECT_STACK) {
+        const uint32_t expected_bytes = (b.kind == Kind::INDIRECT_STACK)
+                                            ? 8u
+                                            : (b.bytes > 0u ? b.bytes : ((b.bits + 7u) / 8u));
+        const uint32_t sv =
+            snap ? resolve_stack_arg_value(fn, i, snap->sp, b.stack_offset, expected_bytes, scratch)
+                 : kNoVal;
+        s.arg_piece_value_ids[a][0] = sv;
+        s.arg_value_ids[a] = sv;
+        s.abi.args[a].ir_value_id = sv;
+        if (sv == kNoVal) partial = true;
+        continue;
+      }
       if (!reg_kind || b.reg_count == 0u) {
-        // Stack / indirect-stack / unknown: not resolved here.
         partial = true;
         continue;
       }
@@ -125,15 +1164,64 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (!all) partial = true;
     }
 
+    // Variadic tail arguments:
+    //   * Darwin ARM64: anonymous variadic args are passed on the stack in 8-byte slots
+    //     starting at s.abi.stack_arg_bytes (never in x0..x7 / v0..v7).
+    //   * AAPCS64: anonymous variadic args use written GP x0..x7 / FP v0..v7 not in fixed masks.
+    if (proto.variadic && snap) {
+      const bool darwin_varargs =
+          (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
+           variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+      if (darwin_varargs) {
+        // Bind explicitly classified anonymous arguments above. Adjacent
+        // stores may be locals; a reaching store never proves another arg.
+        const uint32_t slot_off = (s.abi.stack_arg_bytes + 7u) & ~7u;
+        const DarwinSlotResult dr =
+            resolve_darwin_variadic_slot(fn, i, snap->sp, slot_off, scratch);
+        const bool adjacent_store = (dr.status != DarwinSlotStatus::CLEAN_NONE);
+        bool explicit_tail = false;
+        for (uint32_t a = 0u; a < s.abi.arg_count; ++a)
+          if (s.abi.args[a].is_variadic_anonymous) explicit_tail = true;
+        s.variadic_extent_unknown = !explicit_tail || adjacent_store;
+        if (s.variadic_extent_unknown) partial = true;
+      } else {
+        for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
+          if ((s.abi.gp_arg_mask & (1u << r)) == 0u &&
+              is_written_variadic_arg(fn, snap->gp[r], REG_CLASS_GP, r, scratch.ms)) {
+            if (s.variadic_arg_count < 16u) {
+              s.variadic_arg_ids[s.variadic_arg_count++] = snap->gp[r];
+            }
+          }
+        }
+        const uint32_t gp_tail_count = s.variadic_arg_count;
+        for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
+          if ((s.abi.fp_arg_mask & (1u << v)) == 0u &&
+              is_written_variadic_arg(fn, snap->vec[v], REG_CLASS_VEC, v, scratch.ms)) {
+            if (s.variadic_arg_count < 16u) {
+              s.variadic_arg_ids[s.variadic_arg_count++] = snap->vec[v];
+            }
+          }
+        }
+        // Register assignment preserves order within each bank, not between banks.
+        // Keep both banks for SSA liveness/diagnostics, but never certify this
+        // guessed concatenation as the original source argument order.
+        if (gp_tail_count != 0u && s.variadic_arg_count > gp_tail_count) {
+          s.variadic_order_unknown = true;
+          partial = true;
+        }
+      }
+    }
+
     // Indirect result pointer (x8).
     if (s.abi.uses_x8_sret) {
       s.sret_value_id = snapshot_value(snap, hex::abi::RegRef{hex::abi::RegBank::GP, 8u});
       if (s.sret_value_id == kNoVal) partial = true;
     }
 
-    // Return pieces.
+    // Return pieces (OP_TAILCALL has no post-call return value in the caller).
     s.ret_value_count = 0u;
-    if (s.abi.ret.kind != hex::decomp::ir::CallReturnKind::VOID &&
+    if (ins.op != OP_TAILCALL &&
+        s.abi.ret.kind != hex::decomp::ir::CallReturnKind::VOID &&
         s.abi.ret.kind != hex::decomp::ir::CallReturnKind::SRET_X8) {
       if (s.abi.ret.kind == hex::decomp::ir::CallReturnKind::UNKNOWN) partial = true;
       for (uint32_t p = 0u; p < s.abi.ret.reg_count && p < hex::abi::kMaxClassifierPieces; ++p) {
@@ -152,6 +1240,57 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
 
   out->sites = sites;
   out->count = k;
+  return HEX_OK;
+}
+
+HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaCallAbiTable& table) {
+  if (!table.sites || table.count == 0u) return HEX_OK;
+  for (uint32_t i = 0u; i < table.count; ++i) {
+    const SsaCallSite& s = table.sites[i];
+    if (!s.has_proto || s.call_inst_id >= fn.num_insts) continue;
+    uint32_t max_needed = (s.abi.uses_x8_sret ? 1u : 0u) + s.variadic_arg_count;
+    for (uint32_t a = 0u; a < s.arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
+      const uint32_t rc = s.abi.args[a].reg_count;
+      max_needed += (rc > 0u) ? rc : 1u;
+    }
+    if (max_needed == 0u) continue;
+    constexpr uint32_t kInlineBufCap =
+        1u + hex::abi::kMaxClassifierArgs * hex::abi::kMaxClassifierPieces;
+    uint32_t inline_buf[kInlineBufCap];
+    uint32_t* buf = (max_needed <= kInlineBufCap)
+                        ? inline_buf
+                        : arena.alloc<uint32_t>(max_needed);
+    if (!buf) return HEX_ERR_OOM;
+    uint32_t cnt = 0u;
+    if (s.abi.uses_x8_sret && s.sret_value_id != kNoVal) {
+      buf[cnt++] = s.sret_value_id;
+    }
+    for (uint32_t a = 0u; a < s.arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
+      const auto& b = s.abi.args[a];
+      using Kind = hex::decomp::ir::CallArgBindingKind;
+      if (b.kind == Kind::STACK || b.kind == Kind::INDIRECT_STACK) {
+        if (s.arg_value_ids[a] != kNoVal) buf[cnt++] = s.arg_value_ids[a];
+      } else {
+        const uint32_t rc = (b.reg_count <= hex::abi::kMaxClassifierPieces)
+                                ? b.reg_count
+                                : hex::abi::kMaxClassifierPieces;
+        for (uint32_t p = 0u; p < rc; ++p) {
+          if (s.arg_piece_value_ids[a][p] != kNoVal) {
+            buf[cnt++] = s.arg_piece_value_ids[a][p];
+          }
+        }
+      }
+    }
+    for (uint32_t v = 0u; v < s.variadic_arg_count && v < 16u; ++v) {
+      if (s.variadic_arg_ids[v] != kNoVal) {
+        buf[cnt++] = s.variadic_arg_ids[v];
+      }
+    }
+    if (cnt > 0u) {
+      const HexStatus st = set_ssa_call_args(arena, fn, s.call_inst_id, buf, cnt);
+      if (st != HEX_OK) return st;
+    }
+  }
   return HEX_OK;
 }
 

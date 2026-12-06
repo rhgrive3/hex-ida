@@ -93,10 +93,9 @@ function canonicalAbsoluteTarget64(value) {
 // field silently relocate an exact control edge. Every present evidence must
 // agree after canonical uint64 address normalization; `null` means
 // contradictory, out of the architectural address domain, or non-literal-class.
-function directTargetEvidenceCoherence(instruction, target, mnemonic) {
+function directTargetEvidenceCoherence(instruction, target, mnemonic, word) {
   const canonicalTarget = canonicalAbsoluteTarget64(target);
   if (canonicalTarget == null) return null;
-  const word = arm64DecodedEncodingWord(instruction);
   if (word != null) {
     // Direct-branch words: `opc 0101010 imm26` (B=000101 / BL=100101),
     // `0101010 0 imm19 cond` (B.cond), `sf 011010 op imm19 Rt` (CBZ/CBNZ),
@@ -145,7 +144,8 @@ function directBranchEncodingStatus(instruction, target, mnemonic) {
   const destination = strictTargetInteger(target);
   if (destination == null) return { valid:false, reason:`arm64-${mnemonic}-target-unavailable` };
   if ((destination & 3n) !== 0n) return { valid:false, reason:`arm64-${mnemonic}-target-misaligned-encoding` };
-  const coherent = directTargetEvidenceCoherence(instruction, destination, mnemonic);
+  const word = arm64DecodedEncodingWord(instruction);
+  const coherent = directTargetEvidenceCoherence(instruction, destination, mnemonic, word);
   if (coherent == null) return { valid:false, reason:`arm64-${mnemonic}-target-evidence-mismatch` };
   const bits = directBranchDisplacementBits(mnemonic);
   if (!bits) return { valid:true };
@@ -158,7 +158,9 @@ function directBranchEncodingStatus(instruction, target, mnemonic) {
   if (displacement < minimum || displacement > maximum) {
     return { valid:false, reason:`arm64-${mnemonic}-target-out-of-range-encoding` };
   }
-  return { valid:true };
+  const hasEncoding = instruction.word != null || instruction.encodingWord != null
+    || instruction.rawBytes != null || instruction.bytes != null;
+  return { valid:true, encodingVerified:hasEncoding ? word != null : undefined };
 }
 
 /**
@@ -287,7 +289,8 @@ function liftArm64ControlEffectsCore(instruction, options = {}) {
     if (!encoding.valid) return ctx.partial(encoding.reason, ['control'], undefined, { kind:'unknown', reason:encoding.reason });
     return ctx.finish({
       controlEffect: { kind: 'branch', target: addressRef(target) },
-      metadata: { family: 'control', operation: 'b', direct: true },
+      metadata: { family: 'control', operation: 'b', direct: true,
+        ...(encoding.encodingVerified !== undefined ? { targetEncodingVerified:encoding.encodingVerified } : {}) },
     });
   }
 

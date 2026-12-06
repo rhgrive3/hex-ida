@@ -627,11 +627,31 @@ function projectedAbiArgumentValue(argument, inst, projected, valuesByReg) {
   return null;
 }
 
+// The branch's machine address survives canonical lowering even if the
+// synthetic destination has no decodable node or callable symbol. Preserve
+// the target as opaque; the address alone is not proof of a sibling call.
+function unresolvedArm64BranchTarget(inst, projected) {
+  const attrs = inst.extra?.attributes;
+  const arch = attrs?.machineEffects?.architectureId;
+  if (arch !== 'arm64' && arch !== 'arm64e' && arch !== 'arm64_32') return null;
+  const control = attrs?.machineControlEffect;
+  if (control?.kind !== 'branch' || control.target?.kind !== 'absolute-address') return null;
+  const next = projected.blocks?.[inst.extra?.targetBlock];
+  if (!next || next.semanticNodeIds?.length !== 0 || inst.extra.target != null) return null;
+  const address = safeBigInt(control.target);
+  return address == null ? null : {
+    address:attrs.machineEffects.bundleMetadata?.targetEncodingVerified === true ? address : null,
+  };
+}
+
 function resolveTailCallBranchTarget(inst, projected, options) {
   const targetBlock = inst.extra?.targetBlock;
   const isExternalTarget = targetBlock == null || (projected.blocks?.[targetBlock]?.insts?.length ?? 0) === 0;
   if (!isExternalTarget) return null;
-  const machineTarget = inst.extra?.attributes?.machineControlEffect?.target ?? null;
+  const attrs = inst.extra?.attributes;
+  // A symbol can name a target, but cannot make malformed machine bytes authoritative.
+  if (attrs?.machineEffects?.bundleMetadata?.targetEncodingVerified === false) return null;
+  const machineTarget = attrs?.machineControlEffect?.target ?? null;
   const symbolicTarget = machineTarget?.kind === 'symbolic-code-reference'
     && typeof machineTarget.name === 'string'
     && /^[A-Za-z_.$][A-Za-z0-9_.$@]{0,255}$/.test(machineTarget.name)
@@ -666,7 +686,11 @@ function attachAbiProjectedArguments(projected, ir = null, valuesById = null, bl
       targets.push({ inst, callArguments: inst.callArguments });
     } else if (inst.op === V1_OP.BR) {
       const tailTarget = resolveTailCallBranchTarget(inst, projected, options);
-      if (!tailTarget) continue;
+      if (!tailTarget) {
+        const target = unresolvedArm64BranchTarget(inst, projected);
+        if (target != null) inst.extra.opaqueExternalTarget = target;
+        continue;
+      }
       inst.extra = inst.extra || {};
       inst.extra.name = tailTarget.symbolName;
       inst.extra.isTailCall = true;

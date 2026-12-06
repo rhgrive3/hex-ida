@@ -1375,8 +1375,11 @@ bool decompile_and_run_u64(const char* name, const uint8_t* code, uint32_t len,
                   static_cast<unsigned long long>(args[i]));
     call += buf;
   }
-  char dir_tmpl[] = "/tmp/hex-x86-run-XXXXXX";
-  if (mkdtemp(dir_tmpl) == nullptr) return false;
+  const char* env_tmp = std::getenv("TMPDIR");
+  std::string base_tmp = (env_tmp && env_tmp[0] != '\0') ? env_tmp : "/tmp";
+  while (base_tmp.size() > 1u && base_tmp.back() == '/') base_tmp.pop_back();
+  std::string dir_tmpl = base_tmp + "/hex-x86-run-XXXXXX";
+  if (mkdtemp(dir_tmpl.data()) == nullptr) return false;
   const std::string dir = dir_tmpl;
   const std::string src_path = dir + "/emitted.c";
   const std::string bin_path = dir + "/emitted";

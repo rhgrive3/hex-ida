@@ -125,22 +125,35 @@ struct VolatileArena {
 
   explicit VolatileArena(uint32_t slot = HEX_ARENA_SLOT_VOLATILE_A)
       : slot_id(slot), oom(false) {
-    if (hex_type_arena_slot_cap(slot_id) == 0u) {
-      hex_type_arena_init();
+    if (slot_id >= HEX_ARENA_SLOT_COUNT) {
+      oom = true;
+      return;
     }
-    hex_type_arena_reset_slot(slot_id);
+    if (hex_type_arena_slot_cap(slot_id) == 0u) {
+      if (hex_type_arena_init() != HEX_OK) {
+        oom = true;
+        return;
+      }
+    }
+    if (hex_type_arena_reset_slot(slot_id) != HEX_OK) {
+      oom = true;
+    }
   }
   VolatileArena(const VolatileArena&) = delete;
   VolatileArena& operator=(const VolatileArena&) = delete;
   ~VolatileArena() {
-    hex_type_arena_reset_slot(slot_id);
+    if (slot_id < HEX_ARENA_SLOT_COUNT) {
+      (void)hex_type_arena_reset_slot(slot_id);
+    }
   }
 
   uint32_t mark() const {
+    if (slot_id >= HEX_ARENA_SLOT_COUNT) return 0u;
     return hex_type_arena_slot_used(slot_id);
   }
 
   void rewind(uint32_t m) {
+    if (slot_id >= HEX_ARENA_SLOT_COUNT) return;
     hex_type_arena_rewind_slot(slot_id, m);
     oom = false;
   }

@@ -806,7 +806,7 @@
         "srcs": [
           {
             "t": "reg",
-            "reg": "x0",
+            "reg": "v0",
             "bits": 64,
             "possible": false,
             "mustUse": true
@@ -816,8 +816,11 @@
           {
             "index": 0,
             "location": "register",
-            "reg": "x0",
-            "abiClass": "integer",
+            "regs": [
+              "v0"
+            ],
+            "reg": "v0",
+            "abiClass": "fp",
             "pointer": false,
             "bits": 64,
             "bytes": 8,
@@ -855,17 +858,8 @@
         "srcs": [
           {
             "t": "reg",
-            "reg": "x0",
-            "bits": 64,
-            "purpose": "wide-integral-piece",
-            "possible": false,
-            "mustUse": true
-          },
-          {
-            "t": "reg",
-            "reg": "x1",
-            "bits": 64,
-            "purpose": "wide-integral-piece",
+            "reg": "v0",
+            "bits": 128,
             "possible": false,
             "mustUse": true
           }
@@ -873,37 +867,15 @@
         "arguments": [
           {
             "index": 0,
-            "location": "registers",
+            "location": "register",
             "regs": [
-              "x0",
-              "x1"
+              "v0"
             ],
-            "reg": "x0",
-            "abiClass": "wide-integer",
+            "reg": "v0",
+            "abiClass": "fp",
             "pointer": false,
             "bits": 128,
-            "alignment": 16,
             "bytes": 16,
-            "pieces": [
-              {
-                "pieceIndex": 0,
-                "order": 0,
-                "reg": "x0",
-                "bits": 64,
-                "bytes": 8,
-                "byteOffset": 0,
-                "abiClass": "wide-integer"
-              },
-              {
-                "pieceIndex": 1,
-                "order": 1,
-                "reg": "x1",
-                "bits": 64,
-                "bytes": 8,
-                "byteOffset": 8,
-                "abiClass": "wide-integer"
-              }
-            ],
             "possible": false,
             "mustUse": true
           }

@@ -202,9 +202,21 @@ static hex::abi::TypeDesc make_ret_type_desc(uint8_t rk) {
   return t;
 }
 
+static bool has_prefix_at(const char* s, uint32_t pos, const char* pfx, uint32_t pfx_len) {
+  for (uint32_t i = 0u; i < pfx_len; ++i) {
+    if (s[pos + i] == '\0' || s[pos + i] != pfx[i]) return false;
+  }
+  return true;
+}
+
 static const hex_known_sigs::KnownSig* lookup_known_sig_by_name(const char* raw) {
   if (!raw || raw[0] == '\0') return nullptr;
   uint32_t start = 0u;
+  if (has_prefix_at(raw, start, "sym.imp.", 8u)) start += 8u;
+  else if (has_prefix_at(raw, start, "imp.", 4u)) start += 4u;
+  else if (has_prefix_at(raw, start, "plt.", 4u)) start += 4u;
+  else if (has_prefix_at(raw, start, "__imp_", 6u)) start += 6u;
+  else if (has_prefix_at(raw, start, "j_", 2u)) start += 2u;
   while (raw[start] == '_') ++start;
   uint32_t end = start;
   while (raw[end] != '\0' && raw[end] != '@') ++end;
@@ -260,6 +272,7 @@ static bool fill_proto_from_entry(
   out->args = (clamped_arg_count > 0u) ? st->arg_buf : nullptr;
   out->has_return = true;
   out->ret = make_ret_type_desc(pe->ret_kind);
+  out->caller_inferred = (pe->proto_flags & 2u) != 0u;
   return true;
 }
 
@@ -276,22 +289,9 @@ static bool resolve_user_ctx_call_proto(
 
   // Known C/POSIX/ObjC/Swift library signatures override caller-inferred prototypes.
   const char* sym = st->uctx->lookup_name(target);
-  if (sym && sym[0] != '\0') {
-    const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(sym);
-    if (ks && ks->param_count <= HEX_USER_CTX_MAX_CALL_PROTO_ARGS) {
-      *out = hex::abi::CallPrototype{};
-      out->has_args = true;
-      out->arg_count = ks->param_count;
-      out->variadic = (ks->flags & 1u) != 0u;
-      out->fixed_param_count = out->variadic ? static_cast<int32_t>(ks->param_count) : -1;
-      for (uint32_t i = 0u; i < ks->param_count; ++i) {
-        st->arg_buf[i] = make_param_type_desc(ks->params[i]);
-      }
-      out->args = (ks->param_count > 0u) ? st->arg_buf : nullptr;
-      out->has_return = true;
-      out->ret = make_ret_type_desc(ks->ret);
-      return true;
-    }
+  if (resolve_known_library_call_proto(
+          sym, out, st->arg_buf, static_cast<uint32_t>(HEX_USER_CTX_MAX_CALL_PROTO_ARGS))) {
+    return true;
   }
 
   // Fallback to caller-inferred prototype (proto_flags bit 1 set).
@@ -380,6 +380,8 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.user_ctx = uctx_ptr;
   v2_in.til = session_til;
   v2_in.budget = session_budget;
+  v2_in.emit_stdint_header = true;
+  v2_in.emit_unk_extern_decls = true;
 
   const size_t emit_mark = emit_arena.used();
   hex::decompiler::ir::IrV2Result v2_res{};
@@ -426,6 +428,29 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
 }
 
 }  // namespace
+
+bool resolve_known_library_call_proto(
+    const char* sym_name,
+    hex::abi::CallPrototype* out,
+    hex::abi::TypeDesc* arg_buf,
+    uint32_t max_args) {
+  if (!sym_name || sym_name[0] == '\0' || !out) return false;
+  const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(sym_name);
+  if (!ks || ks->param_count > max_args) return false;
+  if (ks->param_count > 0u && !arg_buf) return false;
+  *out = hex::abi::CallPrototype{};
+  out->has_args = true;
+  out->arg_count = ks->param_count;
+  out->variadic = (ks->flags & 1u) != 0u;
+  out->fixed_param_count = out->variadic ? static_cast<int32_t>(ks->param_count) : -1;
+  for (uint32_t i = 0u; i < ks->param_count; ++i) {
+    arg_buf[i] = make_param_type_desc(ks->params[i]);
+  }
+  out->args = (ks->param_count > 0u) ? arg_buf : nullptr;
+  out->has_return = true;
+  out->ret = make_ret_type_desc(ks->ret);
+  return true;
+}
 
 void set_ir_pipeline_scratch_arena(hex::Arena* scratch) {
   g_ir_scratch_arena = scratch;

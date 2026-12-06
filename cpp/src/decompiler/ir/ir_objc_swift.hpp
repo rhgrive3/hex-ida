@@ -2,12 +2,15 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <hex_core/string_view.hpp>
 
 #include "decompiler/ir/ir_core.hpp"
 #include "decompiler/ir/ir_naming.hpp"
 #include "decompiler/user_context.hpp"
 
 namespace hex::decompiler::ir {
+
+struct SsaCallRegSnapshot;
 
 static constexpr uint32_t kMaxObjcMsgArgs = 8u;
 static constexpr uint32_t kObjcSelectorCap = 128u;
@@ -54,6 +57,7 @@ struct LoweredCallInfo {
   uint8_t is_arc_op = 0u;
   uint8_t selector_resolved = 0u;
   uint8_t msg_arg_count = 0u;
+  uint8_t expected_arg_count = 0u;
   uint16_t selector_len = 0u;
   uint32_t receiver_val = kNoVal;
   uint32_t selector_val = kNoVal;
@@ -79,6 +83,8 @@ struct ObjcSwiftConfig {
   bool force_swift_abi = false;
   const char* func_name = nullptr;
   uint32_t func_name_len = 0u;
+  const SsaCallRegSnapshot* call_snaps = nullptr;
+  uint32_t call_snap_count = 0u;
 };
 
 // Returns true if `name[0..len)` has a Swift mangled prefix ($s, _$s, $S, _$S, _T0, _TF).
@@ -123,6 +129,7 @@ uint32_t format_lowered_objc_call(
     const IrNameTable* name_table,
     bool objc_c_syntax,
     char* out_buf,
-    uint32_t out_cap);
+    uint32_t out_cap,
+    const hex::StringView* operand_text = nullptr);
 
 }  // namespace hex::decompiler::ir

@@ -483,6 +483,8 @@ function isAddressMath(n) {
 /** 復元した式が「計算に使っている定数」。比較や添字の定数は入らない。 */
 function arithConstants(n) {
   const out = [];
+  // A definition cut for size still names its own computation; read it once, at the root only.
+  if (n?.k === 'reg' && n.cutDef) n = n.cutDef;
   walk(n, (x) => {
     if (!x || x.k !== 'bin') return;
     const c = constOf(x.b);

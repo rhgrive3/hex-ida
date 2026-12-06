@@ -1224,9 +1224,9 @@ function c11ElemType(elem) {
   if (elem === '__int16' || elem === 'short') return 'int16_t';
   if (elem === '_DWORD' || elem === 'unsigned __int32' || elem === 'uint32' || elem === 'unsigned int') return 'uint32_t';
   if (elem === '__int32' || elem === 'int32' || elem === 'int') return 'int32_t';
-  if (elem === '_QWORD' || elem === 'unsigned __int64' || elem === 'uint64_t'
+  if (elem === '_QWORD' || elem === 'unsigned __int64' || elem === 'uint64_t' || elem === 'uint64'
       || elem === 'unsigned long' || elem === 'unsigned long long'
-      || elem === 'uintptr_t' || elem === 'size_t') return 'uint64';
+      || elem === 'uintptr_t' || elem === 'size_t') return 'uint64_t';
   if (elem === '__int64' || elem === 'long' || elem === 'long long') return 'int64_t';
   if (elem === '_OWORD' || elem === 'unsigned __int128' || elem === '__int128'
       || elem === 'uint128_t' || elem === 'int128' || elem === 'int128_t') return 'uint128';
@@ -7059,8 +7059,8 @@ export function inferParamStructsOnLines(lines, options = {}) {
       if (anyModRe.test(t)) modLines.push(i);
     }
     if (addrTaken || modLines.length === 0) continue;
-
-    // Partition into independent live segments [modLines[k], modLines[k+1] || closeIdx)
+    // Partition into independent live segments [modLines[k], modLines[k+1] || closeIdx); text order is control flow only without loops/goto (a back edge would leave an earlier alias stale)
+    if (modLines.length > 1 && lines.slice(openIdx + 1, closeIdx).some((l) => /\b(?:while|for|do|goto)\b|^\s*[A-Za-z_]\w*\s*:(?!:)/.test(getText(l).replace(/\s*\/\/.*$/, '')))) continue;
     for (let k = 0; k < modLines.length; k++) {
       const defIdx = modLines[k];
       const endIdx = k + 1 < modLines.length ? modLines[k + 1] : closeIdx;

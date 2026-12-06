@@ -4,6 +4,8 @@
  * the already-produced decompiler snapshot; never re-decompile that snapshot
  * through the legacy architecture path. */
 import { decompile as baseDecompile } from './decompile-base.js';
+import { markUnprovenArm64WideReturn } from './analysis/arm64-wide-return-publication.js';
+import { withholdUnmodeledArm64SimdConversion } from './analysis/arm64-simd-conversion-publication.js';
 import { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 import {
   getEngineMode,
@@ -16,6 +18,8 @@ import { recordWasmCall } from './core/wasm-telemetry.js';
 import { liftReexecutableLines } from './decompiler/ida-style.js';
 import { extractInferredParamStructs, mergeInferredStructLayouts } from './decompiler/ida-pointers.js';
 import { applyWasmUserOverlay, hasOverlayWork } from './decompiler/wasm-user-overlay.js';
+import { knownCallSignature } from './decompiler/call-prototypes.js';
+import { liftArm64ControlEffects } from './targets/architecture/arm64/effects/control.js';
 export { optimizeSemanticDecompilation } from './decompiler/pipeline.js';
 
 export * from './decompile-base.js';
@@ -83,6 +87,7 @@ function detectModelArchitecture(model, opts) {
     ?? model?.arch
     ?? model?.architecture
     ?? model?.profile?.architecture
+    ?? model?.__canonicalArchitectureId
     ?? null;
   if (typeof raw === 'string' && raw.trim()) {
     const norm = raw.trim().toLowerCase();
@@ -695,6 +700,65 @@ function applyFallbackStackFrameLift(res, model, opts) {
   }
 }
 
+function isArm64Model(model, opts) {
+  const arch = detectModelArchitecture(model, opts);
+  return arch === 'arm64' || arch === 'arm64e' || arch === 'arm64_32';
+}
+
+function isSelectorStub(name) {
+  return typeof name === 'string' && /^_?objc_msgSend(?:Super2?)?\$[A-Za-z_][A-Za-z0-9_:]*$/.test(name);
+}
+
+// Selector labels/arity are navigation evidence, not a bound method ABI.
+function jsSelectorStubAbiUnproven(model, opts) {
+  return isArm64Model(model, opts) && Array.isArray(model?.calls) && model.calls.some((call) =>
+    call?.indirect !== true && toBigIntSafe(call?.target) != null && isSelectorStub(call?.name));
+}
+
+function hasExplicitTailAbi(insn, target, opts) {
+  let proto = insn.callPrototype ?? null;
+  if (!proto && typeof opts.callPrototypeFor === 'function') {
+    try {
+      proto = opts.callPrototypeFor(target, insn);
+    } catch {
+      recordFallback('decompile:legacy_tail_prototype_unavailable');
+    }
+  }
+  if (!proto || typeof proto !== 'object' || proto.variadic === true) return false;
+  const args = proto.args ?? proto.parameters ?? proto.params ?? proto.arguments;
+  const declaredType = (t) => typeof t === 'string' && !/^(?:unknown|auto|\?)?$/i.test(t.trim());
+  const typedArgs = Array.isArray(args)
+    ? (proto.arity == null || proto.arity === args.length) &&
+      args.every((arg) => declaredType(typeof arg === 'string' ? arg : arg?.type))
+    : proto.arity === 0;
+  const typedReturn = proto.returnsValue === false || declaredType(proto.returnType);
+  return typedArgs && typedReturn;
+}
+
+function jsLegacyTailAbiUnproven(model, opts) {
+  if ((opts.forceLegacyDecompiler !== true && opts.semanticIR !== false) || !isArm64Model(model, opts) ||
+      !Array.isArray(model?.instructions) || !Array.isArray(model?.calls)) return false;
+  const byRow = new Map(model.calls.map((call) => [call?.row, call]));
+  return model.instructions.some((insn) => {
+    // Only B already classified as outgoing, never BL or an indirect transfer.
+    if (insn?.mnemonic !== 'b' || insn.isTailCall !== true) return false;
+    const target = toBigIntSafe(insn.callTarget);
+    const call = byRow.get(insn.row);
+    if (!call || call.indirect === true) return false;
+    if (target == null || target < 0n || target !== toBigIntSafe(call.target)) return true;
+    // Names and prototypes cannot repair contradictory bytes; preserve text-only compatibility.
+    if ([insn.word, insn.encodingWord, insn.rawBytes, insn.bytes].some((item) => item != null)) {
+      const effects = liftArm64ControlEffects({ ...insn, instructionId: `legacy-tail:${insn.row}` });
+      if (effects?.metadata?.targetEncodingVerified !== true ||
+          toBigIntSafe(effects.controlEffect?.target?.value) !== target) return true;
+    }
+    if (isSelectorStub(call.name)) return false;
+    const signature = knownCallSignature(call.name);
+    if (signature?.retType && !signature.variadic && Array.isArray(signature.paramTypes)) return false;
+    return !hasExplicitTailAbi(insn, target, opts);
+  });
+}
+
 // Final-result engine provenance (telemetry counters plus DTO `engine` and
 // `fallbackReason` fields):
 // `decompile_result_wasm` counts results produced by the unified WASM engine,
@@ -705,7 +769,10 @@ export function decompile(model, opts = {}) {
   const canonical = canonicalSnapshot(model);
   if (canonical) {
     recordFallback('decompile_result:canonical');
-    return { ...canonical, engine: 'canonical' };
+    const arch = detectModelArchitecture(model, opts);
+    const result = withholdUnmodeledArm64SimdConversion(canonical, model?.instructions, arch);
+    return markUnprovenArm64WideReturn({ ...result, engine: 'canonical' },
+      opts.functionPrototype ?? model?.functionPrototype, arch);
   }
   const { result: wasmRes, fallbackReason } = tryWasmDecompile(model, opts);
   if (wasmRes) {
@@ -729,16 +796,31 @@ export function decompile(model, opts = {}) {
   } else {
     jsRes = applyFallbackStackFrameLift(baseDecompile(model, opts), model, opts);
   }
-  if (jsRes && typeof jsRes === 'object' && !Object.isFrozen(jsRes)) {
-    jsRes.engine = 'js';
-    jsRes.fallbackReason = fallbackReason ?? 'wasm_rejected';
-    return jsRes;
-  }
-  return {
-    ...jsRes,
+  const publication = {
     engine: 'js',
     fallbackReason: fallbackReason ?? 'wasm_rejected',
   };
+  const arch = detectModelArchitecture(model, opts);
+  jsRes = withholdUnmodeledArm64SimdConversion(jsRes, model?.instructions, arch);
+  jsRes = markUnprovenArm64WideReturn(jsRes, opts.functionPrototype ?? model?.functionPrototype, arch);
+  const reasons = [];
+  if (jsSelectorStubAbiUnproven(model, opts)) reasons.push('unknown-call-arguments');
+  if (jsLegacyTailAbiUnproven(model, opts)) reasons.push('opaque-external-branch');
+  if (reasons.length) {
+    publication.partial = true;
+    // Keep existing stronger statuses, regardless of the producer's schema.
+    const prior = jsRes?.completeness ?? jsRes?.status?.completeness;
+    if ((prior == null || prior === 'complete') && !jsRes?.unsupported && !jsRes?.truncated &&
+        jsRes?.status?.completeness !== 'unsupported' && jsRes?.status?.completeness !== 'truncated') {
+      publication.completeness = 'partial';
+    }
+    const lossReasons = Array.isArray(jsRes?.lossReasons) ? jsRes.lossReasons : [];
+    publication.lossReasons = [...new Set([...lossReasons, ...reasons])];
+  }
+  if (jsRes && typeof jsRes === 'object' && !Object.isFrozen(jsRes)) {
+    return Object.assign(jsRes, publication);
+  }
+  return { ...jsRes, ...publication };
 }
 
 /** Explicit asynchronous optimization; the default decompile stays synchronous. */

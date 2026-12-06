@@ -155,4 +155,34 @@ const makeBackend=(hash,{fail=false}={})=>({
   ws.dispose();
   assert.equal(owned.disposed,1);
 }
+
+// Mach-O transports exact bigint file positions while slice offsets are
+// numbers. Both the requested and speculatively cached page must keep that
+// position exact; failing the worker read must also settle the caller.
+{
+  const b = new Backend();
+  const page = 65536;
+  const addr = 0x100000000n;
+  const position = 0x20000000000011n;
+  const bytes = new Uint8Array(4 * page);
+  bytes[page] = 17;
+  bytes[2 * page] = 23;
+  let calls = 0;
+  let reply = Promise.resolve({ found: true, fileOffset: position, bytes });
+  b.call = () => { calls++; return reply; };
+  const first = await b.readAt(addr + BigInt(page), page, false, { readAhead: true });
+  const next = await b.readAt(addr + BigInt(2 * page), page, false, { readAhead: true });
+  assert.equal(first.fileOffset, position + BigInt(page));
+  assert.equal(next.fileOffset, position + BigInt(2 * page));
+  assert.equal(first.bytes[0], 17);
+  assert.equal(next.bytes[0], 23);
+  assert.equal(calls, 1, 'adjacent page uses the prefetched block');
+  reply = Promise.resolve({ found: true, fileOffset: 0, bytes });
+  const numberOffset = await b.readAt(addr + BigInt(5 * page), page, false, { readAhead: true });
+  assert.equal(numberOffset.fileOffset, page);
+  reply = Promise.reject(new Error('prefetch failed'));
+  await assert.rejects(b.readAt(addr + BigInt(8 * page), page, false, { readAhead: true }), /prefetch failed/);
+  b.dispose();
+}
+
 console.log('backend/workspace disposal regressions: PASS');

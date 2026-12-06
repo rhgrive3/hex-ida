@@ -10,7 +10,7 @@ function completeList(page, field) {
   return rows;
 }
 const proofSteps = ['Require complete plan, prepare and measurement of every cache miss',
-  'Validate all 24 raw partition results', 'Recombine canonical pseudoc samples and merge targets',
+  'Verify source projection proof', 'Validate all 24 raw partition results', 'Recombine canonical pseudoc samples and merge targets',
   'Accuracy regression gate', 'Current-main baseline regression gate', 'Upload combined results'];
 export async function findReuseCandidate(api, { mainSha, currentRunId }) {
   if (!sha(mainSha) || !id(currentRunId)) return null;

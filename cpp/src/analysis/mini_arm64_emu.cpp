@@ -2534,6 +2534,23 @@ void hex_arm64_emu_mark_gpr_init(const HexArm64EmuState* state, uint32_t reg_mas
   }
 }
 
+// Native callers must be able to seed zero-valued registers and bytes without
+// relying on the change-detection heuristic. No public WASM ABI change.
+void hex_arm64_emu_mark_inputs_v2(const HexArm64EmuStateV2* state, uint32_t reg_mask,
+                                  uint32_t stack_off, uint32_t stack_len) {
+  if (!state || stack_off > HEX_ARM64_EMU_STACK_SIZE ||
+      stack_len > HEX_ARM64_EMU_STACK_SIZE - stack_off) return;
+  EmuInitShadow* sh = find_shadow(state);
+  if (!sh) sh = alloc_shadow(state);
+  sh->gpr_init_mask |= reg_mask & 0x7fffffffu;
+  for (uint32_t i = 0u; i < 31u; ++i)
+    if (reg_mask & (1u << i)) sh->shadow_x[i] = state->x[i];
+  for (uint32_t i = stack_off; i < stack_off + stack_len; ++i) {
+    sh->shadow_stack[i] = state->stack[i];
+    sh->stack_init[i >> 3u] |= static_cast<uint8_t>(1u << (i & 7u));
+  }
+}
+
 HEX_WASM_EXPORT("hex_arm64_emu_init")
 HexStatus hex_arm64_emu_init(
     HexArm64EmuState* state, uint64_t entry_pc, uint64_t code_va,
