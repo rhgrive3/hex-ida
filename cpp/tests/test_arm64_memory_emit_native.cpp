@@ -112,6 +112,36 @@ int main() {
     const std::string c = decompile_ir(w, 2u, 0x1000ULL, "store_only_byte");
     assert(c.find("uint8_t a2") != std::string::npos);
   }
+  // A full-width promoted spill stores raw bits even if the reloaded
+  // register is then used as a pointer. C must type only that load.
+  {
+    // sub sp,#16; cbz x2,.else; str x0,[sp,#8]; b .join;
+    // .else: str x1,[sp,#8]; .join: ldr x8,[sp,#8]; ldr w0,[x8]; add sp,#16; ret
+    const uint32_t w[] = {0xD10043FFu, 0xB4000062u, 0xF90007E0u,
+                          0x14000002u, 0xF90007E1u, 0xF94007E8u,
+                          0xB9400100u, 0x910043FFu, 0xD65F03C0u};
+    const std::string c = decompile_ir(w, 9u, 0x1000ULL, "stack_reload_pointer");
+    assert(c.find("uint64_t sv_8;") != std::string::npos);
+    assert(c.find(" = (void*)sv_8;") != std::string::npos);
+  }
+  // The same 64-bit slot feeding integer arithmetic stays integer.
+  {
+    const uint32_t w[] = {0xD10043FFu, 0xB4000062u, 0xF90007E0u,
+                          0x14000002u, 0xF90007E1u, 0xF94007E8u,
+                          0x91000500u, 0x910043FFu, 0xD65F03C0u};
+    const std::string c = decompile_ir(w, 9u, 0x1000ULL, "stack_reload_integer");
+    assert(c.find("uint64_t sv_8;") != std::string::npos);
+    assert(c.find(" = sv_8;") != std::string::npos);
+    assert(c.find("(void*)sv_8") == std::string::npos);
+  }
+  // Partial overwrite invalidates promotion of the overlapping 64-bit slot.
+  {
+    const uint32_t w[] = {0xD10043FFu, 0xF90003E0u, 0xB90003E1u,
+                          0xF94003E0u, 0x910043FFu, 0xD65F03C0u};
+    const std::string c = decompile_ir(w, 6u, 0x1000ULL, "stack_reload_partial");
+    assert(c.find("uint64_t sv_16;") == std::string::npos);
+    assert(c.find("return") != std::string::npos);
+  }
   std::printf("test_arm64_memory_emit_native (unified IR): ALL PASS\n");
   return 0;
 }

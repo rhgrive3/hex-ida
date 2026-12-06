@@ -68,9 +68,9 @@ enum IrNeonSubop : uint8_t {
   IR_NEON_SXTL = 56,
   IR_NEON_UADDLV = 57,
   IR_NEON_ADDV = 58,
-  IR_NEON_INS_ELEM = 60,
-  IR_NEON_INS_GEN = 61,
-  IR_NEON_UMOV = 62,
+  IR_NEON_LANE_INS_ELEM = 60,
+  IR_NEON_LANE_INS_GEN = 61,
+  IR_NEON_LANE_UMOV = 62,
   IR_NEON_SMOV = 63,
   IR_NEON_DUP_SCALAR = 64,
   IR_NEON_TBL = 65,
@@ -100,14 +100,15 @@ enum IrNeonSubop : uint8_t {
   IR_NEON_TAIL_UNOP = 102,
   IR_NEON_TAIL_SHIFT = 103,
   IR_NEON_TAIL_SHIFT_ACC = 104,
+  IR_NEON_UMOV_PROVEN_GP = 37,
 };
 
 // Subop encodings for OP_SYS_INTRINSIC
 enum IrSysSubop : uint8_t {
   IR_SYS_MRS = 0,
   IR_SYS_MSR = 1,
-  IR_SYS_SVC = 2,
-  IR_SYS_BARRIER = 3,
+  IR_SYS_BARRIER = 2,  // ordered effect, imm=full A64 encoding; no portable C lowering
+  IR_SYS_SVC = 3,
 };
 
 // Optional external switch-table target hint for indirect branch (DEC_BR -> OP_SWITCH / TERM_SWITCH).

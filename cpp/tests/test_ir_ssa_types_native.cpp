@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <vector>
+#include <cstdlib>
 
 #include "../include/hex_abi.hpp"
 #include "../src/analysis/til_engine.hpp"
@@ -779,6 +780,50 @@ void test_work_budget_cap() {
 // ---------------------------------------------------------------------------
 // 8. Loads through x0, pointer chasing, FP ops, globals, indirect calls
 // ---------------------------------------------------------------------------
+void test_atomic_address_is_not_narrowed_by_w_view() {
+  for (IrOp atomic : {sir::OP_ATOMIC_STORE, sir::OP_ATOMIC_RMW, sir::OP_ATOMIC_CAS}) {
+    for (IrOp extension : {sir::OP_ZEXT, sir::OP_SEXT}) {
+      SsaHarness h;
+      h.fn = SsaFunction{};
+      IrInst insts[5]{};
+      for (IrInst& ins : insts) {
+        ins.width = 64u;
+        ins.reg_class = sir::REG_CLASS_GP;
+        ins.src0 = ins.src1 = ins.src2 = ins.mem_token = kNoVal;
+      }
+      insts[0].op = sir::OP_PARAM;
+      insts[0].imm = 0u;
+      insts[1].op = extension;
+      insts[1].src0 = 0u;
+      insts[1].imm = 32u;
+      insts[2].op = sir::OP_CONST;
+      insts[2].width = 32u;
+      insts[2].imm = 7u;
+      insts[3].op = sir::OP_CONST;
+      insts[3].width = 32u;
+      insts[3].imm = 9u;
+      insts[4].op = atomic;
+      insts[4].width = 32u;
+      insts[4].mem_bytes = 4u;
+      insts[4].src0 = 0u;
+      insts[4].src1 = 2u;
+      if (atomic == sir::OP_ATOMIC_CAS) insts[4].src2 = 3u;
+      h.fn.insts = insts;
+      h.fn.num_insts = 5u;
+      TypeEnv env;
+      env.reset();
+      IrTypeMap map{};
+      const HexStatus status = propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, nullptr, nullptr);
+      if (status != HEX_OK || !is_kind(map, 0u, TypeKind::PTR) || env.get_conflict_count() != 0u) {
+        fprintf(stderr, "atomic address narrowed by W view: op=%u extension=%u\n",
+                     static_cast<unsigned>(atomic), static_cast<unsigned>(extension));
+        std::abort();
+      }
+      ++g_checks;
+    }
+  }
+}
+
 void test_load_makes_base_pointer() {
   const uint32_t prog[] = {
       enc_ldr_x(1u, 0u),       // x1 = *x0            -> x0 pointer
@@ -1370,6 +1415,7 @@ void test_invalid_and_empty() {
 }  // namespace
 
 int main(void) {
+  test_atomic_address_is_not_narrowed_by_w_view();
   test_user_context_seed_propagation();
   test_fp_return_type_not_applied_to_x0();
   test_til_call_from_call_site_meta();

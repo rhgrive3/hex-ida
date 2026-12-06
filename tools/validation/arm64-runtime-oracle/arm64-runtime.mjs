@@ -413,7 +413,7 @@ if (process.env.HEX_ORACLE_REQUIRE_PASS === '1') {
   if (!rows.length || failures > 0 || unverifiable > 0 || rows.some(row => !accepted.has(row.result))) {
     process.exitCode = 1;
   }
-  if (filtered && process.env.HEX_ORACLE_ALLOW_FILTERED !== '1' && process.env.HEX_ORACLE_REQUIRE_FULL_SUITE === '1') {
+  if (filtered && (process.env.HEX_ORACLE_ALLOW_FILTERED !== '1' || process.env.HEX_ORACLE_REQUIRE_FULL_SUITE === '1')) {
     process.exitCode = 1;
   }
 }

@@ -1,13 +1,19 @@
+// @ts-check
 const LOSS = 'unmodeled-arm64-simd-int-to-fp';
 
 function isScalarSimdIntegerToFp(word) {
-  // A64 scalar AdvSIMD SCVTF/UCVTF (S/D source and result register views).
-  // The GP-source scalar instructions have a different encoding.
-  return word != null && ((word & 0xdfbffc00) >>> 0) === 0x5e21d800;
+  if (word == null) return false;
+  // A64 scalar AdvSIMD SCVTF/UCVTF, including FP16 and fixed-point forms.
+  // The GP-source scalar instructions have different encodings.
+  const integer = ((word & 0xdfbffc00) >>> 0) === 0x5e21d800 ||
+    ((word & 0xdffffc00) >>> 0) === 0x5e79d800;
+  const fixed = ((word & 0xdf80fc00) >>> 0) === 0x5f00e400 &&
+    ((word >>> 19) & 15) >= 2; // immh=000x is reserved
+  return integer || fixed;
 }
 
 function usesScalarSimdIntegerToFp(insn) {
-  const word = insn?.word;
+  const word = insn?.word ?? insn?.encodingWord;
   const encoded = Number.isInteger(word) && word >= 0 && word <= 0xffffffff;
   const bytes = insn?.rawBytes ?? insn?.bytes;
   const hasBytes = (bytes instanceof Uint8Array || Array.isArray(bytes)) &&
@@ -21,14 +27,14 @@ function usesScalarSimdIntegerToFp(insn) {
   // GP form or guess from the mnemonic in the absence of operand evidence.
   const mnemonic = insn?.mn ?? insn?.mnemonic;
   if (typeof mnemonic !== 'string' || !/^(?:scvtf|ucvtf)$/i.test(mnemonic) || insn?.parseError) return false;
-  if (Array.isArray(insn?.ops) && insn.ops.length === 2) {
+  if (Array.isArray(insn?.ops) && (insn.ops.length === 2 || insn.ops.length === 3)) {
     const [dst, src] = insn.ops;
     return dst?.k === 'reg' && dst.cls === 'fp' && src?.k === 'reg' && src.cls === 'fp' &&
-      (dst.bits === 32 || dst.bits === 64) && src.bits === dst.bits;
+      [16, 32, 64].includes(dst.bits) && src.bits === dst.bits;
   }
   const operands = [insn?.operands, insn?.ops, insn?.opStr].find(value => typeof value === 'string');
   return operands !== undefined &&
-    /^\s*([sd])(?:[0-9]|[12][0-9]|3[01])\s*,\s*\1(?:[0-9]|[12][0-9]|3[01])\s*$/i.test(operands);
+    /^\s*([hsd])(?:[0-9]|[12][0-9]|3[01])\s*,\s*\1(?:[0-9]|[12][0-9]|3[01])(?:\s*,\s*#(?:0x[0-9a-f]+|[0-9]+))?\s*$/i.test(operands);
 }
 
 // The JS scalar renderer cannot yet recover the integer view of a SIMD

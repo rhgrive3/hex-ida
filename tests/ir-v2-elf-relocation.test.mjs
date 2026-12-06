@@ -81,3 +81,54 @@ test('unreferenced relocation does not reject a proven fixed scalar load', () =>
     'uintptr_t f(void) { return (uintptr_t)unk_1000; }',
     { fileBytes: bytes }).unresolvedRelocations, true);
 });
+
+test('byte-pointer cast offset inside a nested cast is sized as bytes, not as the outer element', () => {
+  const nested = 'uint64_t f(void) { return *(uint64_t*)((uint8_t*)unk_2000 + 0x30); }';
+  const out = materializeIrV2UnkGlobals(nested, { fileBytes: makeElf() });
+  assert.equal(out.unresolvedUnkCount, 0);
+  assert.ok(out.addedLines > 0);
+});
+
+test('bare page value outside every mapped section fails closed instead of escaping a copy address', () => {
+  const escaped = 'uintptr_t f(void) { if (*(uint64_t*)((uint8_t*)unk_0 + 0x2000)) return 0; return (uintptr_t)unk_0; }';
+  const bytes = makeElf();
+  const dv = new DataView(bytes.buffer);
+  // One read-only PT_LOAD maps the headers (page 0) and the .rodata at 0x2000.
+  dv.setBigUint64(32, 0x80n, true);
+  dv.setUint16(54, 56, true);
+  dv.setUint16(56, 1, true);
+  dv.setUint32(0x80, 1, true);
+  dv.setUint32(0x84, 4, true);
+  dv.setBigUint64(0x80 + 32, 0x500n, true);
+  dv.setBigUint64(0x80 + 40, 0x3000n, true);
+  const out = materializeIrV2UnkGlobals(escaped, { fileBytes: bytes });
+  assert.ok(out.unresolvedUnkCount > 0);
+  assert.equal(out.text, escaped);
+});
+
+test('GLOB_DAT slot inside the copied range fails closed instead of copying its zero file bytes', () => {
+  const bytes = makeElf();
+  const dv = new DataView(bytes.buffer);
+  // Section 3 holds one R_AARCH64_GLOB_DAT at 0x2008 (symbol 1); sections 4/5 give it a name.
+  dv.setUint16(60, 6, true);
+  dv.setUint32(0x100 + 3 * 64 + 40, 4, true);
+  dv.setBigUint64(0x400, 0x2008n, true);
+  dv.setBigUint64(0x408, (1n << 32n) | 1025n, true);
+  dv.setBigInt64(0x410, 0n, true);
+  const sh4 = 0x100 + 4 * 64;
+  dv.setUint32(sh4 + 4, 11, true);
+  dv.setBigUint64(sh4 + 24, 0x440n, true);
+  dv.setBigUint64(sh4 + 32, 48n, true);
+  dv.setUint32(sh4 + 40, 5, true);
+  dv.setBigUint64(sh4 + 56, 24n, true);
+  const sh5 = 0x100 + 5 * 64;
+  dv.setUint32(sh5 + 4, 3, true);
+  dv.setBigUint64(sh5 + 24, 0x480n, true);
+  dv.setBigUint64(sh5 + 32, 32n, true);
+  dv.setUint32(0x458, 1, true);
+  bytes.set([...'guard'].map((ch) => ch.charCodeAt(0)), 0x481);
+  const got = 'uint64_t f(void) { return *(uint64_t *)*(void **)((uint8_t *)unk_2000 + 0x8); }';
+  const out = materializeIrV2UnkGlobals(got, { fileBytes: bytes });
+  assert.equal(out.unresolvedRelocations, true);
+  assert.equal(out.text, got);
+});

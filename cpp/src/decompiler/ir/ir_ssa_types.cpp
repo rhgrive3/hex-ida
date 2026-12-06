@@ -229,7 +229,7 @@ struct SsaSolverCtx {
     return true;
   }
 
-  bool value_read_wider(uint32_t v, uint32_t bits) const {
+  bool value_read_wider(uint32_t v, uint32_t bits, bool phi_neutral = false) const {
     if (!valid_val(v)) return false;
     if (fn->terms) for (uint32_t b = 0; b < fn->num_blocks; ++b)
       if (fn->terms[b].val == v && (fn->terms[b].op != TERM_RET || fn->has_ret_val)) return true;
@@ -239,7 +239,10 @@ struct SsaSolverCtx {
         case OP_ZEXT: case OP_SEXT:
           if (u.imm > bits) return true;
           break;
-        case OP_PHI: case OP_CALL: case OP_ICALL: case OP_TAILCALL:
+        case OP_PHI:
+          if (phi_neutral) break;
+          return true;
+        case OP_CALL: case OP_ICALL: case OP_TAILCALL:
           return true;
         case OP_LOAD: case OP_MEM_LOAD: case OP_MEM_STORE:
         case OP_ATOMIC_LOAD: case OP_ATOMIC_STORE: case OP_ATOMIC_RMW: case OP_ATOMIC_CAS:
@@ -668,6 +671,15 @@ struct SsaSolverCtx {
       for (uint32_t k = 0u; k < cnt; ++k) {
         const uint32_t iv = fn->phi_args[off + k].val;
         if (!valid_val(iv) || iv == dst || is_const(iv)) continue;
+        // A narrow sibling of a PHI is not evidence for an entry register that
+        // other uses read at full width (e.g. an address base that returns
+        // unchanged next to a 32-bit counter): do not narrow that parameter.
+        const IrInst& arg = fn->insts[iv];
+        if (arg.op == OP_PARAM && arg.reg_class == REG_CLASS_GP && is_scalar_int(type_at(dst)) &&
+            type_at(dst).bit_width < arg.width &&
+            value_read_wider(iv, type_at(dst).bit_width, true)) {
+          continue;
+        }
         constrain(iv, type_at(dst), TypeSource::INFERRED);
       }
     }
@@ -968,7 +980,7 @@ struct SsaSolverCtx {
             constrain_q_vec_op(a0);
             constrain_q_vec_op(a1);
             constrain_q_vec_op(a2);
-          } else if (ins.subop == IR_NEON_INS_ELEM || ins.subop == IR_NEON_INS_GEN) {
+          } else if (ins.subop == IR_NEON_LANE_INS_ELEM || ins.subop == IR_NEON_LANE_INS_GEN) {
             // src0 is the read-modify-write 128-bit destination vector Vd.
             constrain_q_vec_op(a0);
           }

@@ -108,11 +108,14 @@ enum DecKind : uint8_t {
   DEC_ADD_CARRY,    // subop: 0=ADC, 1=SBC; carry is read from NZCV; DEC_FLAG_SETS_FLAGS for ADCS/SBCS
   DEC_SIMD_SMOV,    // GP result width; aux=element width, aux2=bit offset in Vn.
   DEC_FP_CCMP,      // FCCMP / FCCMPE (subop=cond, aux=nzcv, aux2=signaling)
-  DEC_BARRIER,      // DMB / DSB / ISB (subop=CRm, aux=opc)
   DEC_SVC,          // SVC #imm16
   DEC_SIMD_UNOP,    // NEG/ABS/MVN/CNT/REV*/CM*0/SHL/USHR/SSHR/XTN/UXTL/SXTL/UADDLV/ADDV
-  DEC_SIMD_LANE,    // INS (elem/gen), UMOV, DUP (scalar)
+  DEC_SIMD_LANE,    // DUP (scalar); INS/UMOV/FMOV D[1] decode as DEC_SIMD_INS_*/UMOV
   DEC_SIMD_TBL,     // TBL (table lookup)
+  DEC_SIMD_UMOV,    // same fields as SMOV, but unsigned extraction
+  DEC_SIMD_INS_GP,  // width=GP source width; aux=element width, aux2=destination bit offset
+  DEC_SIMD_INS_ELEM,// aux=element width, aux2=destination bit offset, imm_u=source bit offset
+  DEC_BARRIER,      // DSB/DMB/ISB: subop=class, aux=option, imm_u=encoding
   DEC_SIMD_TAIL = 100, // Clusters 2D/2E/2F NEON integer/widening/saturating/shift ops
 
   // Compatibility aliases matching arm64_ir_pipeline.cpp naming

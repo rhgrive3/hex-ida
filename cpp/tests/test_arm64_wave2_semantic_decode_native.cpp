@@ -111,15 +111,14 @@ int main() {
     assert(c_fp.find("round(") != std::string::npos);
   }
 
-  // Cluster 6: DMB ishld, CLREX
+  // Cluster 6: DMB ishld / DMB sy. A64 barriers have no portable C fence
+  // equivalent (DMB ISHLD is not a C11 acquire fence), so they fail closed.
   {
     const uint32_t dmb_fn[] = {0xD50339BFu, kRet};  // dmb ishld; ret
-    const std::string c_dmb = decompile_ok(dmb_fn, "test_dmb_ishld");
-    assert(c_dmb.find("__atomic_thread_fence(__ATOMIC_ACQUIRE)") != std::string::npos);
+    decompile_unsupported(dmb_fn, "test_dmb_ishld");
 
     const uint32_t dmb_sy[] = {0xD5033FBFu, kRet};  // dmb sy; ret
-    const std::string c_sy = decompile_ok(dmb_sy, "test_dmb_sy");
-    assert(c_sy.find("__atomic_thread_fence(__ATOMIC_SEQ_CST)") != std::string::npos);
+    decompile_unsupported(dmb_sy, "test_dmb_sy");
   }
 
   // Cluster 7: SVC (with extern decl), while PAC/FPCR remain fail-closed

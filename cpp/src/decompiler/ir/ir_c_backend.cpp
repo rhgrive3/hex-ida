@@ -344,8 +344,8 @@ static inline bool is_lowered_neon_int_subop(uint8_t subop) {
     case IR_NEON_SHL_IMM: case IR_NEON_USHR_IMM: case IR_NEON_SSHR_IMM:
     case IR_NEON_XTN: case IR_NEON_UXTL: case IR_NEON_SXTL:
     case IR_NEON_UADDLV: case IR_NEON_ADDV:
-    case IR_NEON_INS_ELEM: case IR_NEON_INS_GEN:
-    case IR_NEON_UMOV: case IR_NEON_SMOV: case IR_NEON_DUP_SCALAR:
+    case IR_NEON_LANE_INS_ELEM: case IR_NEON_LANE_INS_GEN:
+    case IR_NEON_LANE_UMOV: case IR_NEON_SMOV: case IR_NEON_DUP_SCALAR:
     case IR_NEON_TBL:
     case IR_NEON_TBL_STEP:
       return true;
@@ -1226,11 +1226,21 @@ struct LoweringCtx {
       char nb[32];
       const uint32_t nn = format_llsc_old_name(name_table, static_cast<uint32_t>(ins.imm), nb, sizeof(nb));
       CExpr* expected = builder->make_addr_of(builder->make_var(hex::StringView(nb, nn), elem_ty, pc, blk), pc, blk);
+      // The successful weak CAS can observe a same-valued release write
+      // that occurred after the exclusive load. Carry the paired load's
+      // acquire order into the CAS instead of losing that synchronization.
+      const IrInst& paired_load = insts[static_cast<uint32_t>(ins.imm)];
+      const bool pair_acquire = paired_load.subop == ATOMIC_LDAXR ||
+                                (paired_load.mem_flags & IR_MEM_ACQUIRE) != 0u;
+      const char* success_order = pair_acquire
+          ? (release ? "__ATOMIC_ACQ_REL" : "__ATOMIC_ACQUIRE")
+          : (release ? "__ATOMIC_RELEASE" : "__ATOMIC_RELAXED");
+      const char* failure_order = pair_acquire ? "__ATOMIC_ACQUIRE" : "__ATOMIC_RELAXED";
       CExpr* args[6] = {
           ptr, expected, builder->make_cast(elem_ty, build_val_expr(ins.src1, depth + 1u), pc, blk),
           builder->make_const_int(1u, CType::u(32u), false, false, pc, blk),
-          builder->make_var(hex::StringView(release ? "__ATOMIC_RELEASE" : "__ATOMIC_RELAXED", 16u), CType::u(32u), pc, blk),
-          builder->make_var(hex::StringView("__ATOMIC_RELAXED", 16u), CType::u(32u), pc, blk)};
+          builder->make_var(hex::StringView(success_order, 16u), CType::u(32u), pc, blk),
+          builder->make_var(hex::StringView(failure_order, 16u), CType::u(32u), pc, blk)};
       CExpr* cas = builder->make_call(hex::StringView("__atomic_compare_exchange_n", 27u), args, 6u,
                                       CType::bool_t(), pc, blk);
       return builder->make_unary(CUN_LOG_NOT, cas, CType::u(32u), pc, blk);
@@ -1521,6 +1531,7 @@ struct LoweringCtx {
       if (saw_partial && partial_call_count) {
         ++(*partial_call_count);
       }
+      if (site->proto_inferred && guessed_call_count) ++(*guessed_call_count);
     } else {
       if ((!site || !site->has_proto) && guessed_call_count) {
         ++(*guessed_call_count);
@@ -2403,6 +2414,18 @@ struct LoweringCtx {
                                  : ty;
         const CType* ptr_override =
             (bytes == 8u && !is_fp && eff_ty.ptr_depth > 0u) ? &eff_ty : nullptr;
+        if (ptr_override) {
+          const PromotedStackSlot* slot = find_stack_slot(ins.src0);
+          if (slot && slot->mem_bytes == bytes && slot->type.ptr_depth == 0u &&
+              slot->type.width_bits == 64u &&
+              (slot->type.kind == CTYPE_UINT || slot->type.kind == CTYPE_INT)) {
+            // Keep the stack slot as raw bits; only convert this typed load.
+            CExpr* bits = builder->make_var(hex::StringView(slot->name, slot->name_len),
+                                            slot->type, pc, blk);
+            if (slot->type.kind == CTYPE_INT) bits = required_cast(CType::u(64u), bits, pc, blk);
+            return required_cast(*ptr_override, bits, pc, blk);
+          }
+        }
         return build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk, depth + 1u, ptr_override);
       }
 
@@ -2420,26 +2443,22 @@ struct LoweringCtx {
       case OP_ATOMIC_CAS:
       case OP_NEON_INTRINSIC:
       case OP_SYS_INTRINSIC: {
-        if (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_BARRIER) {
-          const uint32_t opc = static_cast<uint32_t>((ins.imm >> 4u) & 7u);
-          const uint32_t crm = static_cast<uint32_t>(ins.imm & 0xFu);
-          const char* mo = (opc == 5u && (crm & 3u) == 1u) ? "__ATOMIC_ACQUIRE" : "__ATOMIC_SEQ_CST";
-          CExpr* args[1] = {builder->make_var(hex::StringView(mo, cstr_len_bounded(mo, 24u)), CType::u(32u), pc, blk)};
-          return builder->make_call(hex::StringView("__atomic_thread_fence", 21u), args, 1u, CType::void_t(), pc, blk);
-        }
         if (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_SVC) {
           if (uses_arm64_svc) *uses_arm64_svc = true;
           CExpr* args[1] = {builder->make_const_int(ins.imm, CType::u(32u), false, true, pc, blk)};
           return builder->make_call(hex::StringView("__hex_a64_svc", 13u), args, 1u, CType::i(64u), pc, blk);
         }
-        if (ins.op == OP_NEON_INTRINSIC && ins.subop == IR_NEON_SMOV_PROVEN_GP) {
+        if (ins.op == OP_NEON_INTRINSIC &&
+            (ins.subop == IR_NEON_SMOV_PROVEN_GP || ins.subop == IR_NEON_UMOV_PROVEN_GP)) {
+          const bool sign_extend = ins.subop == IR_NEON_SMOV_PROVEN_GP;
           const uint32_t shift = static_cast<uint32_t>(ins.imm & 0xffu);
           const uint32_t element = static_cast<uint32_t>((ins.imm >> 8u) & 0xffu);
           const uint8_t raw_width = static_cast<uint8_t>((ins.imm >> 16u) & 0xffu);
           const uint32_t raw = ins.src0;
           if ((ins.imm >> 24u) != 0u || ins.reg_class != REG_CLASS_GP ||
               (ins.width != 32u && ins.width != 64u) || (raw_width != 32u && raw_width != 64u) ||
-              (element != 8u && element != 16u && element != 32u) || element >= ins.width ||
+              (element != 8u && element != 16u && element != 32u && element != 64u) ||
+              element > ins.width || (sign_extend && element == ins.width) ||
               shift % element != 0u || shift + element > raw_width ||
               raw >= inst_count || insts[raw].dead || insts[raw].reg_class != REG_CLASS_GP ||
               (insts[raw].op != OP_PARAM && insts[raw].op != OP_CONST)) {
@@ -2452,8 +2471,10 @@ struct LoweringCtx {
           const uint64_t sign = uint64_t{1u} << (element - 1u);
           CExpr* bits = required_cast(u64, gp_word_operand(raw, raw_width, pc, blk, depth + 1u), pc, blk);
           if (shift) bits = builder->make_binary(CBIN_SHR, bits, k(shift), u64, pc, blk);
-          CExpr* low = builder->make_binary(CBIN_BIT_AND, bits, k((uint64_t{1u} << element) - 1u),
-                                            u64, pc, blk);
+          CExpr* low = element == 64u ? bits :
+              builder->make_binary(CBIN_BIT_AND, bits, k((uint64_t{1u} << element) - 1u),
+                                   u64, pc, blk);
+          if (!sign_extend) return required_cast(CType::u(ins.width), low, pc, blk);
           // Both operands and the difference fit in int64_t, with no signed narrowing.
           CExpr* sign_value = builder->make_const_int(sign, i64, true, false, pc, blk);
           CExpr* biased = builder->make_binary(CBIN_BIT_XOR, required_cast(i64, low, pc, blk),
@@ -2595,13 +2616,13 @@ struct LoweringCtx {
               return required_cast(u128, val_u64, pc, blk);
             }
           }
-          if (ins.subop == IR_NEON_INS_ELEM || ins.subop == IR_NEON_INS_GEN) {
+          if (ins.subop == IR_NEON_LANE_INS_ELEM || ins.subop == IR_NEON_LANE_INS_GEN) {
             const uint8_t esize = static_cast<uint8_t>((ins.imm >> 16u) & 0xFFu);
             const uint32_t dst_lane = static_cast<uint32_t>(ins.imm & 0xFFu);
             if (esize != 0u) {
               if (neon_helper_mask) *neon_helper_mask |= kNeonHelperLane;
               CExpr* val_u64 = nullptr;
-              if (ins.subop == IR_NEON_INS_GEN) {
+              if (ins.subop == IR_NEON_LANE_INS_GEN) {
                 val_u64 = required_cast(CType::u(64u), integer_register_bits(build_val_expr(ins.src1, depth + 1u), pc, blk), pc, blk);
               } else {
                 const uint32_t src_lane = static_cast<uint32_t>((ins.imm >> 8u) & 0xFFu);
@@ -2612,14 +2633,14 @@ struct LoweringCtx {
               return builder->make_call(hex::StringView("__hex_a64_neon_lane_set", 23u), sargs, 4u, u128, pc, blk);
             }
           }
-          if (ins.subop == IR_NEON_UMOV || ins.subop == IR_NEON_SMOV) {
+          if (ins.subop == IR_NEON_LANE_UMOV || ins.subop == IR_NEON_SMOV) {
             const uint8_t esize = static_cast<uint8_t>((ins.imm >> 8u) & 0xFFu);
             const uint32_t lidx = static_cast<uint32_t>(ins.imm & 0xFFu);
             if (esize == 8u || esize == 16u || esize == 32u || esize == 64u) {
               if (neon_helper_mask) *neon_helper_mask |= kNeonHelperLane;
               CExpr* gargs[3] = {ku32(esize), ku32(lidx), vec_u128_operand(ins.src0, pc, blk, depth + 1u)};
               CExpr* val_u64 = builder->make_call(hex::StringView("__hex_a64_neon_lane_get", 23u), gargs, 3u, CType::u(64u), pc, blk);
-              if (ins.subop == IR_NEON_UMOV) {
+              if (ins.subop == IR_NEON_LANE_UMOV) {
                 return required_cast(ins.width == 32u ? CType::u(32u) : CType::u(64u), val_u64, pc, blk);
               }
               CExpr* s_narrow = required_cast(CType::i(esize), val_u64, pc, blk);
@@ -3247,6 +3268,69 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
 
 }  // namespace
 
+// A select condition is not a branch destination. Prune only arms proved
+// unreachable for every operand value. A64 logical flag-setting instructions
+// set C=V=0, independently of N/Z.
+static int known_branch_select_arm(const IrCBackendInput& input, uint32_t count,
+                                   const IrInst& ins) {
+  const uint32_t flag = follow_copies(input.insts, count, ins.src0);
+  if (flag >= count || input.insts[flag].op != OP_FLAG_TST) return 0;
+  switch (ins.subop & 15u) {
+    case 2u: case 6u: case 8u: return 2;  // CS, VS, HI: false
+    case 3u: case 7u: case 9u: return 1;  // CC, VC, LS: true
+    default: return 0;
+  }
+}
+
+// This is only an additional positive proof. Keep unknown operands and the
+// budget of the ordinary indirect-branch traversal unchanged.
+static bool w_select_may_target_local_literal(const IrCBackendInput& input, uint32_t count,
+                                              uint32_t root, uint64_t begin, uint64_t end) {
+  struct Candidate {
+    uint32_t id;
+    bool low32;
+  };
+  Candidate work[128], seen[128];
+  uint32_t pending = 0u, visited = 0u;
+  auto push = [&](uint32_t id, bool low32) {
+    if (id < count && pending < 128u) work[pending++] = {id, low32};
+  };
+  push(root, false);
+  while (pending != 0u && visited < 128u) {
+    const Candidate value = work[--pending];
+    bool duplicate = false;
+    for (uint32_t i = 0u; i < visited; ++i) {
+      if (seen[i].id == value.id && seen[i].low32 == value.low32) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+    seen[visited++] = value;
+    const IrInst& ins = input.insts[value.id];
+    if (ins.op == OP_CONST && value.low32) {
+      const uint64_t dest = static_cast<uint32_t>(ins.imm);
+      if (dest >= begin && dest < end) return true;
+    } else if (ins.op == OP_SELECT &&
+               (ins.width == 64u || (ins.width == 32u && ins.reg_class == REG_CLASS_GP))) {
+      // Writing Wd zero-extends the selected low word. Never follow flags
+      // through src0 as they are not part of either destination.
+      const bool low32 = value.low32 || ins.width == 32u;
+      const int arm = known_branch_select_arm(input, count, ins);
+      if (arm != 2) push(ins.src1, low32);
+      if (arm != 1) push(ins.src2, low32);
+    } else if (ins.op == OP_COPY && ins.width == 64u) {
+      push(ins.src0, value.low32);
+    } else if (ins.op == OP_PHI && ins.width == 64u && input.phi_args &&
+               ins.phi_off <= input.phi_arg_count &&
+               ins.phi_cnt <= input.phi_arg_count - ins.phi_off) {
+      for (uint32_t k = 0u; k < ins.phi_cnt && pending < 128u; ++k)
+        push(input.phi_args[ins.phi_off + k].val, value.low32);
+    }
+  }
+  return false;
+}
+
 // A computed branch derived from a local code label is not an external tail call.
 // Follow PHIs as well as arithmetic; exhaustion is not proof of an external target.
 static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint32_t count,
@@ -3265,18 +3349,33 @@ static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint3
     }
     if (end <= begin) return true;
   }
-  uint32_t work[128], seen[128];
+  struct TraceValue {
+    uint32_t id;
+    bool whole_target;
+  };
+  TraceValue work[128], seen[128];
   uint32_t pending = 0u, visited = 0u;
+  bool saw_w_select = false;
   if (root == kNoVal || root >= count) return true;
-  work[pending++] = root;
+  work[pending++] = {root, true};
   while (pending != 0u) {
-    const uint32_t id = work[--pending];
-    bool done = false;
-    for (uint32_t k = 0u; k < visited; ++k) if (seen[k] == id) { done = true; break; }
-    if (done) continue;
-    if (visited == 128u) return true;
-    seen[visited++] = id;
+    const TraceValue value = work[--pending];
+    const uint32_t id = value.id;
+    uint32_t previous = 0u;
+    while (previous < visited && seen[previous].id != id) ++previous;
+    if (previous == visited) {
+      if (visited == 128u) return true;
+      seen[visited++] = value;
+    } else {
+      if (seen[previous].whole_target || !value.whole_target) continue;
+      seen[previous].whole_target = true;
+    }
     const IrInst& ins = input.insts[id];
+    saw_w_select |= ins.op == OP_SELECT && ins.width == 32u && ins.reg_class == REG_CLASS_GP;
+    // A literal destination may come from MOVZ/MOVK or constant folding.
+    // A literal used as an arithmetic operand or condition isn't a target.
+    if (value.whole_target && ins.op == OP_CONST &&
+        ins.imm >= begin && ins.imm < end) return true;
     if (ins.op == OP_ADDR_GLOBAL && ins.imm >= begin && ins.imm < end) return true;
     if (ins.op == OP_ADD && ins.width == 64u && ins.reg_class == REG_CLASS_GP) {
       // AArch64 ADRP names the containing page, which can start before this
@@ -3300,22 +3399,28 @@ static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint3
     }
     if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED || ins.op == OP_CALL ||
         ins.op == OP_ICALL || ins.op == OP_CALL_CLOBBER) continue;
-    auto push = [&](uint32_t v) {
+    const bool forwards_target = value.whole_target && ins.width == 64u;
+    auto push = [&](uint32_t v, bool whole_target) {
       if (v == kNoVal) return true;
       if (v >= count || pending >= 128u) return false;
-      work[pending++] = v;
+      work[pending++] = {v, whole_target};
       return true;
     };
     if (ins.op == OP_PHI) {
       if (!input.phi_args || ins.phi_off > input.phi_arg_count ||
           ins.phi_cnt > input.phi_arg_count - ins.phi_off) return true;
       for (uint32_t k = 0u; k < ins.phi_cnt; ++k)
-        if (!push(input.phi_args[ins.phi_off + k].val)) return true;
-    } else if (!push(ins.src0) || !push(ins.src1) || !push(ins.src2)) {
+        if (!push(input.phi_args[ins.phi_off + k].val, forwards_target)) return true;
+    } else if (ins.op == OP_SELECT) {
+      const int arm = known_branch_select_arm(input, count, ins);
+      if ((arm != 2 && !push(ins.src1, forwards_target)) ||
+          (arm != 1 && !push(ins.src2, forwards_target))) return true;
+    } else if (!push(ins.src0, forwards_target && ins.op == OP_COPY) ||
+               !push(ins.src1, false) || !push(ins.src2, false)) {
       return true;
     }
   }
-  return false;
+  return saw_w_select && w_select_may_target_local_literal(input, count, root, begin, end);
 }
 
 IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
@@ -4691,6 +4796,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u) continue;
+    // DSB/DMB/ISB are not interchangeable with a portable C fence.
+    // Count the ordered effect even when no C expression consumes its token.
+    if (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_BARRIER) ++res.unhandled_op_count;
     if (ins.op == OP_NEON_INTRINSIC) {
       if (is_lowered_neon_tail_subop(ins.subop)) neon_tail_helpers = true;
       if (is_lowered_neon_fp_subop(ins.subop)) {

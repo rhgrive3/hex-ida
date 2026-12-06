@@ -730,6 +730,17 @@ static void test_call_abi_four_arg_prototype_and_partial() {
   CHECK(res.guessed_call_count == 0u);
   CHECK(std::strstr(res.printed.text, "f(a1, a2, a3, a4);") != nullptr);
 
+  // An arity inferred from the caller's register setup prints the same call
+  // but is a guess, so it is counted as one.
+  site.proto_inferred = true;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+  const IrCBackendResult res_inferred = run_ir_c_backend(arena, in, cfg);
+  CHECK(res_inferred.ok);
+  CHECK(res_inferred.partial_call_count == 0u);
+  CHECK(res_inferred.guessed_call_count == 1u);
+  CHECK(std::strstr(res_inferred.printed.text, "f(a1, a2, a3, a4);") != nullptr);
+  site.proto_inferred = false;
+
   // Also test partial call argument (kNoVal -> "?" and partial_call_count == 1).
   site.arg_value_ids[3] = kNoVal;
   site.partial = true;
@@ -1928,11 +1939,11 @@ static void test_neon_cluster2_int_bitwise_lane_permute_and_fail_closed() {
     const uint32_t m_cmhi = mk_neon(IR_NEON_CMHI, 64u, ARR_8B, m_shl, v0, kNoVal, 0ULL);
     const uint32_t m_cnt = mk_neon(IR_NEON_CNT, 64u, ARR_8B, m_cmhi, kNoVal, kNoVal, (8ULL << 8u) | 0ULL);
     const uint32_t m_tbl = mk_neon(IR_NEON_TBL, 64u, ARR_8B, v1, m_cnt, kNoVal, 0ULL);
-    const uint32_t m_ins = mk_neon(IR_NEON_INS_GEN, 128u, ARR_NONE, m_tbl, gp0, kNoVal, (32ULL << 16u) | 1ULL);
+    const uint32_t m_ins = mk_neon(IR_NEON_LANE_INS_GEN, 128u, ARR_NONE, m_tbl, gp0, kNoVal, (32ULL << 16u) | 1ULL);
     const uint32_t m_red = mk_neon(IR_NEON_UADDLV, 64u, ARR_8B, m_ins, kNoVal, kNoVal, (8ULL << 8u) | 0ULL);
     const uint32_t umov = b.add(OP_NEON_INTRINSIC, 64u, m_red, kNoVal, kNoVal, (64ULL << 8u) | 0ULL, addr + 8u);
     b.insts[umov].reg_class = REG_CLASS_GP;
-    b.insts[umov].subop = IR_NEON_UMOV;
+    b.insts[umov].subop = IR_NEON_LANE_UMOV;
     term.val = umov;
     term.pc = addr + 12u;
 

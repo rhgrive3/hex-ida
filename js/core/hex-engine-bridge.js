@@ -1961,6 +1961,10 @@ function isStringDataSectionName(name) {
   );
 }
 
+/**
+ * @param {bigint} addr
+ * @param {{ fileBytes?: any, elfInfo?: any, sections?: any, readBytes?: any, escape?: boolean }} [opts]
+ */
 function readCStringFromBinary(addr, { fileBytes, elfInfo, sections, readBytes, escape = true } = {}) {
   if (addr <= 0n) return null;
   if (elfInfo && fileBytes instanceof Uint8Array) {
@@ -2922,6 +2926,7 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
   const targetVas = extractIndirectBranchTableVas(words, baseAddr);
   const elfInfo = parseElf64SectionsAndSyms(fileBytes);
   if (elfInfo && fileBytes instanceof Uint8Array) {
+    /** @param {any} sec @param {bigint | null | undefined} focusVa */
     const buildElfSlice = (sec, focusVa) => {
       if (!sec || sec.type === 8 || sec.size <= 0n || sec.addr <= 0n) return null;
       let baseDelta = 0n;
@@ -2974,6 +2979,7 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
     }
   }
   if (Array.isArray(sections)) {
+    /** @param {any} sec @param {bigint | null | undefined} focusVa */
     const readGenericSec = (sec, focusVa) => {
       if (!sec) return null;
       let start, size, foff;
@@ -4644,7 +4650,7 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
     let maxConstNeeded = 64;
     let hasDynamicAccess = false;
     const referencedOffs = new Set();
-    const idxRe = new RegExp(`\\(\\s*\\(\\s*([^)*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[\\s*(0x[0-9a-fA-F]+|\\d+)\\s*\\]`, 'g');
+    const idxRe = new RegExp(`\\(\\s*\\(\\s*([^()*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[\\s*(0x[0-9a-fA-F]+|\\d+)\\s*\\]`, 'g');
     let im;
     while ((im = idxRe.exec(text)) !== null) {
       const esz = cElemByteSizeForUnkCast(im[1]);
@@ -4656,7 +4662,7 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
         if (need > maxConstNeeded) maxConstNeeded = need;
       }
     }
-    const dynIdxRe = new RegExp(`\\(\\s*\\(\\s*[^)*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[([^\\]]+)\\]`, 'g');
+    const dynIdxRe = new RegExp(`\\(\\s*\\(\\s*[^()*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[([^\\]]+)\\]`, 'g');
     let dim;
     while ((dim = dynIdxRe.exec(text)) !== null) {
       if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(dim[1].trim())) {
@@ -4664,7 +4670,7 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
         break;
       }
     }
-    const castAddRe = new RegExp(`\\(\\s*([^)*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
+    const castAddRe = new RegExp(`\\(\\s*([^()*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
     let cm;
     while ((cm = castAddRe.exec(text)) !== null) {
       const esz = cElemByteSizeForUnkCast(cm[1]);
@@ -4677,7 +4683,7 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
         if (need > maxConstNeeded) maxConstNeeded = need;
       }
     }
-    const dynCastAddRe = new RegExp(`\\(\\s*[^)*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*([^\\s;),\\]]+)`, 'g');
+    const dynCastAddRe = new RegExp(`\\(\\s*[^()*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*([^\\s;),\\]]+)`, 'g');
     let dcm;
     while ((dcm = dynCastAddRe.exec(text)) !== null) {
       if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(dcm[1].trim())) {
@@ -4718,6 +4724,17 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
       }
     }
     if (referencedOffs.size === 0) referencedOffs.add(0);
+
+    // A bare use of the page value (not indexed, not offset) escapes the address
+    // itself. A materialized copy only stands in for it when the page base lies
+    // in a non-code section; an adrp page base in headers or code is not data.
+    const allUses = text.match(new RegExp(`\\b${ident}\\b`, 'g'))?.length ?? 0;
+    const accessUses = text.match(new RegExp(`\\b${ident}\\s*(?:\\[|\\+|\\)\\s*\\[)`, 'g'))?.length ?? 0;
+    const mappedSecs = elfInfo ? elfInfo.secs.filter((sec) => sec.size > 0n && sec.addr > 0n) : [];
+    if (allUses > accessUses && (isExecutableCodeVa(pageVa) || (mappedSecs.length > 0 && !mappedSecs.some((sec) => pageVa >= sec.addr && pageVa < sec.addr + sec.size)))) {
+      unresolvedUnkCount += 1;
+      continue;
+    }
 
     // #49: fail closed if any constant referenced offset exceeds 64 KiB rather than truncating.
     if (maxExactNeeded > 65536 || maxConstNeeded > 65536) {
@@ -4892,6 +4909,20 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
         } else {
           g.relocPatches = patches;
         }
+      }
+    }
+  }
+
+  // A symbol relocation (GLOB_DAT, JUMP_SLOT, ABS64) fills its slot at load time;
+  // the file bytes are not the value a copy would need, so fail closed.
+  if (elfInfo && elfInfo.symbolRelocs instanceof Map && elfInfo.symbolRelocs.size > 0) {
+    for (const g of groups) {
+      if (!g.alive || unresolvedRelocations) continue;
+      for (const off of elfInfo.symbolRelocs.keys()) {
+        if (off >= g.endVa || off + 8n <= g.startVa) continue;
+        if (scalarAccess && (off >= scalarAccess.start + BigInt(scalarAccess.bytes) || off + 8n <= scalarAccess.start)) continue;
+        unresolvedRelocations = true;
+        break;
       }
     }
   }

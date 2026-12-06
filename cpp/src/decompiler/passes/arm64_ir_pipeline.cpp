@@ -272,6 +272,7 @@ static bool fill_proto_from_entry(
   out->args = (clamped_arg_count > 0u) ? st->arg_buf : nullptr;
   out->has_return = true;
   out->ret = make_ret_type_desc(pe->ret_kind);
+  out->caller_inferred = (pe->proto_flags & 2u) != 0u;
   return true;
 }
 

@@ -146,6 +146,13 @@ bool launch(const char* file, char* const argv[]) {
 }  // namespace
 
 int main() {
+  // Barriers must never disappear into successful executable C.
+  const uint32_t dmb[] = {0xd50339bfu, 0xf9400020u, 0xd65f03c0u};
+  const uint32_t dsb[] = {0xd5033f9fu, 0xd65f03c0u};
+  const uint32_t isb[] = {0xd5033fdfu, 0xd65f03c0u};
+  decompile(dmb, "dmb_ordered_effect", false);
+  decompile(dsb, "dsb_ordered_effect", false);
+  decompile(isb, "isb_ordered_effect", false);
   const uint32_t adc[] = {0xeb01001fu, 0x9a030040u, 0xd65f03c0u};  // cmp x0,x1; adc x0,x2,x3
   const uint32_t sbc[] = {0xeb01001fu, 0xda030040u, 0xd65f03c0u};  // cmp x0,x1; sbc x0,x2,x3
   const uint32_t adc_w[] = {0x6b01001fu, 0x1a030040u, 0xd65f03c0u};  // cmp w0,w1; adc w0,w2,w3
@@ -208,7 +215,15 @@ int main() {
   const uint32_t fixed_s64_s[] = {0x9e020000u, 0xd65f03c0u};  // scvtf s0,x0,#64
   const uint32_t fixed_u64_d[] = {0x9e43fc00u, 0xd65f03c0u};  // ucvtf d0,x0,#1
   const uint32_t fixed_invalid_w[] = {0x1e024000u, 0xd65f03c0u}; // W permits only 1–32 fractional bits
-  const uint32_t fixed_inverse[] = {0x1e18e000u, 0xd65f03c0u}; // FP→fixed remains unsupported
+  const uint32_t fixed_inverse[] = {0x1e18e000u, 0xd65f03c0u}; // fcvtzs w0,s0,#8
+  const uint32_t fixed_inverse_u64[] = {0x9e598000u, 0xd65f03c0u}; // fcvtzu x0,d0,#32
+  const uint32_t fixed_inverse_s64[] = {0x9e580000u, 0xd65f03c0u}; // fcvtzs x0,d0,#64
+  const uint32_t umov_w[] = {0x9e670000u, 0x0e0c3c00u, 0xd65f03c0u}; // fmov d0,x0; umov w0,v0.s[1]
+  const uint32_t ins_extract[] = {0x4e0a1c00u, 0x0e0a3c00u, 0xd65f03c0u}; // ins v0.h[2],w0; umov w0,v0.h[2]
+  const uint32_t ins_element_extract[] = {0x9e670001u, 0x6e0c0420u, 0x0e0c3c00u, 0xd65f03c0u};
+  const uint32_t upper_move[] = {0x9eaf0000u, 0x9eae0000u, 0xd65f03c0u}; // fmov v0.d[1],x0; fmov x0,v0.d[1]
+  const uint32_t umov_livein[] = {0x4e183c00u, 0xd65f03c0u};
+  decompile(umov_livein, "umov_livein", false);
   const uint32_t smov_x[] = {0x9e670000u, 0x4e072c00u, 0xd65f03c0u};  // fmov d0,x0; smov x0,v0.b[3]
   const uint32_t smov_w_to_x[] = {0x9e670000u, 0x0e072c00u, 0x91000400u, 0xd65f03c0u};  // smov w0; add x0,#1
   const uint32_t smov_livein[] = {0x4e072c00u, 0xd65f03c0u};
@@ -216,7 +231,7 @@ int main() {
   decompile(smov_livein, "smov_livein", false);
   decompile(smov_q_load, "smov_q_load", false);
   decompile(fixed_invalid_w, "fixed_invalid_w", false);
-  decompile(fixed_inverse, "fixed_inverse", false);
+
   decompile(unknown_carry, "unknown_carry", false);
   decompile(adcs, "adcs", true);
   decompile(q_mix, "q_mix", true);
@@ -406,6 +421,9 @@ static uint64_t rbit_ref(uint64_t x, unsigned width) {
   text += decompile(fixed_s32_d, "fixed_s32_d");
   text += decompile(fixed_s64_s, "fixed_s64_s");
   text += decompile(fixed_u64_d, "fixed_u64_d");
+  text += decompile(fixed_inverse, "fixed_inverse");
+  text += decompile(fixed_inverse_u64, "fixed_inverse_u64");
+  text += decompile(fixed_inverse_s64, "fixed_inverse_s64");
   text += lower_fp_register_zero(32u, "fp_register_zero32");
   text += lower_fp_register_zero(64u, "fp_register_zero64");
   text += decompile(bfm_w_nonwrap, "bfm_w_nonwrap");
@@ -414,6 +432,10 @@ static uint64_t rbit_ref(uint64_t x, unsigned width) {
   text += decompile(bfm_x_nonwrap, "bfm_x_nonwrap");
   text += decompile(bfm_x_wrap, "bfm_x_wrap");
   text += decompile(bfm_x_full, "bfm_x_full");
+  text += decompile(umov_w, "umov_w");
+  text += decompile(ins_extract, "ins_extract");
+  text += decompile(ins_element_extract, "ins_element_extract");
+  text += decompile(upper_move, "upper_move");
   text += decompile(smov_x, "smov_x");
   text += decompile(smov_w_to_x, "smov_w_to_x");
   text += R"c(
@@ -429,6 +451,10 @@ static uint64_t bfm_reference(unsigned width, uint64_t dst, uint64_t src, unsign
     return result;
 }
 int main(void) {
+    if ((uint32_t)umov_w(UINT64_C(0x89abcdef12345678)) != UINT32_C(0x89abcdef) ||
+        (uint32_t)ins_extract(UINT32_C(0xabcd9876)) != UINT32_C(0x9876) ||
+        (uint32_t)ins_element_extract(UINT64_C(0x98765432abcdef01)) != UINT32_C(0xabcdef01) ||
+        (uint64_t)upper_move(UINT64_C(0xfedcba9876543210)) != UINT64_C(0xfedcba9876543210)) return 1;
     for (uint32_t b = 0u; b < 256u; ++b) {
         const uint64_t x = UINT64_C(0xaabbccdd00112233) | ((uint64_t)b << 24);
         const int64_t expected = b < 128u ? (int64_t)b : (int64_t)b - 256;
@@ -605,6 +631,17 @@ int main(void) {
     assert(bits32(fixed_u64_s(UINT64_MAX)) == UINT32_C(0x3f800000)); // nearest 1
     assert(bits64(fixed_s64_d(INT64_MIN)) == UINT64_C(0xbff0000000000000)); // -1
     assert(bits64(fixed_s32_d(0)) == 0);
+    if ((int32_t)fixed_inverse(1.25f) != 320 ||
+        (int32_t)fixed_inverse(-1.251f) != -320 ||
+        (int32_t)fixed_inverse(__builtin_inff()) != INT32_MAX ||
+        (int32_t)fixed_inverse(-__builtin_inff()) != INT32_MIN ||
+        (int32_t)fixed_inverse(__builtin_nanf("")) != 0 ||
+        (uint64_t)fixed_inverse_u64(0.5) != UINT64_C(2147483648) ||
+        (uint64_t)fixed_inverse_u64(-1.0) != 0 ||
+        (uint64_t)fixed_inverse_u64(0x1p32) != UINT64_MAX ||
+        (int64_t)fixed_inverse_s64(0.25) != INT64_C(4611686018427387904) ||
+        (int64_t)fixed_inverse_s64(-0.5) != INT64_MIN ||
+        (int64_t)fixed_inverse_s64(0.5) != INT64_MAX) return 1;
     const uint32_t w[] = {0, UINT32_C(0x80000000), 1, UINT32_C(0x7f800000),
                           UINT32_C(0x7fc00042), UINT32_C(0x7f800001)};
     const uint64_t x[] = {0, UINT64_C(0x8000000000000000), 1, UINT64_C(0x7ff0000000000000),

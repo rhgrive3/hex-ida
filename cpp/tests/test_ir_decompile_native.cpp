@@ -380,6 +380,15 @@ static void test_indirect_branch_to_local_page_address() {
                                    enc_movz_w(0, 42), enc_ret()};
   // Same page, but target == end of the five-word range (0x1024).
   const uint32_t external[] = {0x90000009u, 0x91009129u, 0xd61f0120u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t absolute[] = {0xd2820310u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t absolute_end[] = {0xd2820410u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  // PHI and SELECT each choose local 0x1024 or exact-end 0x102c.
+  const uint32_t absolute_phi[] = {0x34000060u, 0xd2820490u, 0x14000002u, 0xd2820590u,
+                                   0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t absolute_select[] = {0xf100001fu, 0xd2820490u, 0xd2820591u, 0x9a910210u,
+                                      0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  // 0x1018 is a local-looking constant operand, not the computed destination.
+  const uint32_t incidental[] = {0xd2820309u, 0xca090010u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
   const uint32_t direct[] = {0x14000002u, 0xd503201fu, enc_movz_w(0, 42), enc_ret()};
   const struct Case {
     const char* label;
@@ -392,6 +401,11 @@ static void test_indirect_branch_to_local_page_address() {
       {"local ADRP+ADD", adrp, 5u, false, true},
       {"local ADRP+ADD reversed", adrp_reversed, 6u, false, true},
       {"external exact end", external, 5u, false, false},
+      {"local absolute constant", absolute, 4u, false, true},
+      {"local absolute constant via PHI", absolute_phi, 7u, true, false},
+      {"local absolute constant via SELECT", absolute_select, 7u, true, false},
+      {"external absolute exact end", absolute_end, 4u, false, false},
+      {"incidental local-looking integer", incidental, 5u, false, false},
       {"direct local B", direct, 4u, false, true},
   };
   for (const auto& c : cases) {
@@ -432,6 +446,74 @@ static void test_indirect_branch_to_local_page_address() {
     require(published == status, "unexpected publication status");
     require((session.result.text == nullptr) == c.reject, "unexpected published C pointer");
     require((session.result.text_len == 0u) == c.reject, "unexpected published C length");
+  }
+}
+
+// The same immediates denote different destinations in a W versus X CSEL.
+// Keep these separate from the full-width-only branch tests: these fixtures
+// exercise the additional zero-extension proof, not rendering of external calls.
+static void test_indirect_branch_uses_select_register_width() {
+  constexpr uint64_t low = 0x1010u;
+  constexpr uint64_t high = 0x100001010ULL;
+  // cmp x0,#0; x16=0x100001028; x17=0x1030; csel w16,w16,w17,eq; br x16.
+  // At low base 0x1028 is local; 0x1030 is the excluded end.
+  const uint32_t w_sel[] = {0xf100001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
+                             0x1a910210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t x_sel[] = {0xf100001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
+                             0x9a910210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  // TST clears C: CS chooses the external second arm, CC the local first arm.
+  const uint32_t w_tst_cs[] = {0xea00001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
+                                0x1a912210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t w_tst_cc[] = {0xea00001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
+                                0x1a913210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t w_low[] = {0xf100001fu, 0xd2820390u, 0xd2820491u, 0x1a910210u,
+                             0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+
+  // W CSEL is then moved through a full-width copy, or merged into a
+  // full-width PHI whose other predecessor selects a different external PC.
+  const uint32_t w_copy[] = {0xf100001fu, 0xd2820590u, 0xf2c00030u, 0xd2820691u,
+                              0x1a910210u, 0xaa1003f2u, 0xd61f0240u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t w_phi[] = {0xf100001fu, 0xd2820710u, 0xf2c00030u, 0xd2820811u,
+                             0x1a910210u, 0xb4000061u, 0xaa1003f2u, 0x14000002u,
+                             0xd2820892u, 0xd61f0240u, enc_movz_w(0, 42), enc_ret()};
+
+  const struct Case {
+    const char* label;
+    const uint32_t* words;
+    uint32_t count;
+    uint64_t base;
+    bool local;
+  } cases[] = {
+      {"TST CS ignores unreachable local W arm", w_tst_cs, 8u, low, false},
+      {"TST CC retains reachable local W arm", w_tst_cc, 8u, low, true},
+      {"W truncates into low local range", w_sel, 8u, low, true},
+      {"W truncates out of high local range", w_sel, 8u, high, false},
+      {"X preserves high target outside low range", x_sel, 8u, low, false},
+      {"X preserves high target inside high range", x_sel, 8u, high, true},
+      {"W forwards constants already in low range", w_low, 7u, low, true},
+      {"X COPY preserves W SELECT into low local range", w_copy, 9u, low, true},
+      {"X COPY preserves W SELECT outside high local range", w_copy, 9u, high, false},
+      {"X PHI preserves W SELECT into low local range", w_phi, 12u, low, true},
+      {"X PHI preserves W SELECT outside high local range", w_phi, 12u, high, false},
+  };
+  for (const auto& c : cases) {
+    const auto require = [&](bool ok, const char* detail) {
+      ++g_checks;
+      if (ok) return;
+      std::fprintf(stderr, "[FAIL] %s: %s\n", c.label, detail);
+      std::abort();
+    };
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    const auto status = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, c.words, c.count, c.base, "select_branch", 13u);
+    require(status == (c.local ? HEX_ERR_UNSUPPORTED : HEX_OK), "unexpected publication status");
+    require((session.result.text == nullptr) == c.local, "unexpected published C pointer");
+    require((session.result.text_len == 0u) == c.local, "unexpected published C length");
   }
 }
 
@@ -1051,7 +1133,80 @@ static void test_post_callargs_dce_dead_vs_live_x8_loop() {
   }
 }
 
+// `bl free; ret` leaves the argument register as residue, not a result. A void
+// callee must not turn the caller into `return free(p);` (does not compile).
+static void test_void_callee_residue_is_not_a_return_value() {
+  // mov x0, x1 ; bl target ; ret   (x0 after the call is residue)
+  const uint32_t words[] = {0xAA0103E0u, enc_bl(15), enc_ret()};
+  for (uint32_t mode = 0u; mode < 2u; ++mode) {
+    TypeDesc ret_type{};
+    if (mode == 0u) {
+      ret_type.type_name = "void";
+      ret_type.is_void = true;
+    } else {
+      ret_type.type_name = "int";
+      ret_type.bits = 32u;
+      ret_type.bytes = 4u;
+      ret_type.is_signed = TriBool::TRUE_VAL;
+    }
+    TailProtoCtx ctx{kBase + 64u, &ret_type};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words; in.word_count = 3u; in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    IrV2Result ret{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) == HEX_OK);
+    CHECK(ret.validate.ok);
+    CHECK(ret.text != nullptr);
+    CHECK(str_contains(ret.text, ret.text_len, "target("));
+    if (mode == 0u) {
+      CHECK(!str_contains(ret.text, ret.text_len, "return target("));
+      CHECK(!str_contains(ret.text, ret.text_len, "= target("));
+      CHECK(str_contains(ret.text, ret.text_len, "void "));
+    } else {
+      CHECK(str_contains(ret.text, ret.text_len, "return target(") ||
+            str_contains(ret.text, ret.text_len, "= target("));
+    }
+  }
+}
+
+// he-116-O1: `void f(int *arr, int size)` keeps x0 live as a stray return value
+// next to a 32-bit loop counter. The PHI joining them must not narrow the
+// pointer parameter to 32 bits (the truncated base address crashed at run time).
+static void test_phi_with_narrow_counter_keeps_pointer_param_wide() {
+  static const uint32_t words[] = {
+      0xaa0003e8u, 0x2a0103eau, 0x7100003fu, 0x5400066du, 0x93407c2bu, 0xd2800027u, 0xd1001009u, 0x14000026u,
+      0x52800002u, 0x1400001au, 0xb8277926u, 0xb8247905u, 0x91000484u, 0x6b04015fu, 0x5400036du, 0xb8677925u,
+      0xb8647906u, 0x710000bfu, 0x540003edu, 0x2a0503e0u, 0x52800001u, 0x12000002u, 0x0b020021u, 0x13017c00u,
+      0x7100001fu, 0x54ffff8cu, 0x710000dfu, 0x54fffdadu, 0x2a0603e0u, 0x52800002u, 0x12000003u, 0x0b030042u,
+      0x13017c00u, 0x7100001fu, 0x54ffff8cu, 0x6b02003fu, 0x54fffcccu, 0x6b0600bfu, 0x7a41c040u, 0x54fffca1u,
+      0x17ffffe2u, 0x910004e0u, 0xeb07017fu, 0x54000160u, 0xaa0003e7u, 0x6b07015fu, 0x5400010du, 0xaa0703e4u,
+      0x17ffffdfu, 0x52800001u, 0x52800002u, 0x710000dfu, 0x54fffd0cu, 0x17fffff0u, 0xd65f03c0u,
+  };
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words; in.word_count = sizeof(words) / sizeof(words[0]); in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.name = "func0";
+  in.name_len = 5u;
+  IrV2Result ret{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) == HEX_OK);
+  CHECK(ret.text != nullptr);
+  CHECK(str_contains(ret.text, ret.text_len, "func0(uint64_t a1,"));
+  CHECK(!str_contains(ret.text, ret.text_len, "int32_t a1"));
+  CHECK(!str_contains(ret.text, ret.text_len, "uint32_t a1"));
+}
+
 int main() {
+  test_phi_with_narrow_counter_keeps_pointer_param_wide();
+  test_void_callee_residue_is_not_a_return_value();
   test_outgoing_stack_at_equal_or_distinct_sp_join();
   test_post_callargs_dce_dead_vs_live_x8_loop();
   test_recursive_call_uses_enclosing_arity();
@@ -1059,6 +1214,7 @@ int main() {
   test_gpr2_return_pieces_use_one_proven_call();
   test_wide_wrapper_return_requires_both_ret_pieces();
   test_tail_call_return_contract();
+  test_indirect_branch_uses_select_register_width();
   test_indirect_branch_to_local_page_address();
   test_jump_table_and_unresolvable_local_branch();
   test_no_proto_clobber_g14();

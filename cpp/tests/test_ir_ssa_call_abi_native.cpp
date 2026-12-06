@@ -15,6 +15,7 @@
 #include "../src/decompiler/ir/ir_core.hpp"
 #include "../src/decompiler/ir/ir_ssa.hpp"
 #include "../src/decompiler/ir/ir_ssa_call_abi.hpp"
+#include "../src/decompiler/ir/ir_sp_analysis.hpp"
 #include "../src/decompiler/ir/ir_types.hpp"
 
 using namespace hex::decompiler::ir;
@@ -1272,7 +1273,10 @@ static void test_callee_saved_spill_marking() {
     build_unproto(b, prog, 7u, true);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL) == 0u);
-    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    // Not a proven spill, but the full reload of [sp, #0] after the call
+    // proves the slot is not an outgoing argument: AAPCS64 callees may
+    // overwrite their stack arguments, so the caller could not reload x19.
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 2d. Counterexample: data-read of spill slot -> NOT callee spill.
@@ -1307,7 +1311,9 @@ static void test_callee_saved_spill_marking() {
     build_unproto(b, prog, 7u, true);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL) == 0u);
-    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    // The slot escapes as a pointer argument (x0), so it is not a spill; the
+    // full reload after the call still proves it is not a stack argument.
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 2f. Counterexample: loop memory cycle with store overwriting spill slot -> NOT callee spill.
@@ -1739,8 +1745,8 @@ static void test_wp2_cold_frame_record_and_prologue_callee_save() {
     CHECK(saw_bl_ok);
   }
 
-  // 2. Positive: Prologue stp x20, x19, [sp, #-32]! preceding stp x29, x30, [sp, #16]
-  //    in block 0 is a prologue callee save, not an outgoing stack arg.
+  // 2. Negative: Prologue stp x20, x19, [sp, #-32]! is never reloaded, so the
+  //    saved slot is not proven to be a callee save and may be a stack argument.
   {
     const uint32_t prog[] = {
         0xA9BE4FF4u,                      // 0: stp x20, x19, [sp, #-32]!
@@ -1753,7 +1759,7 @@ static void test_wp2_cold_frame_record_and_prologue_callee_save() {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
     CHECK(b.table.count >= 1u);
-    CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 3. Negative (MUST REJECT): stp x20, x19, [sp, #0] AFTER stp x29, x30 (e.g. stack arg push)
@@ -1863,7 +1869,8 @@ static void test_prototyped_wide_return_clobber_into_unproto_call() {
 
 
 static void test_sound_prologue_fp_simd_str_shrinkwrap_and_darwin_variadic() {
-  // 1. Positive: Prologue FP/SIMD stp d9, d8, [sp, #-48]! before stp x29, x30, [sp, #32].
+  // 1. Negative: Prologue FP/SIMD stp d9, d8, [sp, #-48]! before stp x29, x30, [sp, #32].
+  //    The saves are never reloaded, so they are not proven callee saves.
   {
     const uint32_t prog[] = {
         0x6DBD23E9u,                      // 0: stp d9, d8, [sp, #-48]!
@@ -1877,10 +1884,11 @@ static void test_sound_prologue_fp_simd_str_shrinkwrap_and_darwin_variadic() {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
     CHECK(b.table.count >= 1u);
-    CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
-  // 2. Positive: sub sp, sp, #48; str x20, [sp, #16]; stp x29, x30, [sp, #32]; add x29, sp, #32.
+  // 2. Negative: sub sp, sp, #48; str x20, [sp, #16]; stp x29, x30, [sp, #32]; add x29, sp, #32.
+  //    x20 is never reloaded, so its slot is not proven to be a callee save.
   {
     const uint32_t prog[] = {
         0xD100C3FFu,                      // 0: sub sp, sp, #48
@@ -1894,10 +1902,11 @@ static void test_sound_prologue_fp_simd_str_shrinkwrap_and_darwin_variadic() {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
     CHECK(b.table.count >= 1u);
-    CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
-  // 3. Positive: Shrink-wrapped cold-block prologue (block > 0) with stp x20, x19 before stp x29, x30.
+  // 3. Negative: Shrink-wrapped cold-block prologue (block > 0) with stp x20, x19 before stp x29, x30.
+  //    The saves are never reloaded, so the call may read them as stack arguments.
   {
     const uint32_t prog[] = {
         0xB4000080u,                      // 0: cbz x0, +0x10 (to block 1 at idx 4)
@@ -1914,7 +1923,7 @@ static void test_sound_prologue_fp_simd_str_shrinkwrap_and_darwin_variadic() {
     bool saw_cold = false;
     for (uint32_t i = 0u; i < b.table.count; ++i) {
       if (b.table.sites[i].target == kBase + 7u * 4u + 64u) {
-        CHECK(!b.table.sites[i].unprototyped_stack_args_unknown);
+        CHECK(b.table.sites[i].unprototyped_stack_args_unknown);
         saw_cold = true;
       }
     }
@@ -2151,7 +2160,192 @@ static void test_trailing_nonreturn_clobber_phi_trimming() {
   }
 }
 
+// A saved register whose entry value is also read (Swift x20 context) is not a
+// proven spill, but a full reload of its slot after the call still proves the
+// slot is not an outgoing stack argument (AAPCS64: callees may overwrite them).
+static void test_saved_value_reloaded_after_call_is_not_stack_arg() {
+  const uint32_t ldr_x20_x20 = 0xF9400000u | (20u << 5u) | 20u;  // ldr x20, [x20]
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(20u, 19u, 31u, -32),  // 0
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1
+        enc_add_x_sp(29u, 16u),             // 2
+        ldr_x20_x20,                        // 3
+        enc_bl(16),                         // 4
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 5
+        enc_ldp_x_post(20u, 19u, 31u, 32),  // 6
+        enc_ret(),                          // 7
+    };
+    Built b;
+    build_unproto(b, prog, 8u, true);
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Counterexample: the saved x20 slot at [sp, #0] is never reloaded.
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(20u, 19u, 31u, -32),  // 0
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1
+        enc_add_x_sp(29u, 16u),             // 2
+        ldr_x20_x20,                        // 3
+        enc_bl(16),                         // 4
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 5
+        enc_add_sp(32u),                    // 6
+        enc_ret(),                          // 7
+    };
+    Built b;
+    build_unproto(b, prog, 8u, true);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Counterexample: the caller rewrites the saved x20 slot after the call, so
+  // the later reload does not read memory as the call left it.
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(20u, 19u, 31u, -32),  // 0
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1
+        enc_add_x_sp(29u, 16u),             // 2
+        ldr_x20_x20,                        // 3
+        enc_bl(16),                         // 4
+        enc_str_x_sp(31u, 0u),              // 5 str xzr, [sp]
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 6
+        enc_ldp_x_post(20u, 19u, 31u, 32),  // 7
+        enc_ret(),                          // 8
+    };
+    Built b;
+    build_unproto(b, prog, 9u, true);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Counterexample: the saved x20 slot is reloaded into a different register.
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(20u, 19u, 31u, -32),  // 0
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1
+        enc_add_x_sp(29u, 16u),             // 2
+        ldr_x20_x20,                        // 3
+        enc_bl(16),                         // 4
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 5
+        enc_ldp_x_post(19u, 20u, 31u, 32),  // 6
+        enc_ret(),                          // 7
+    };
+    Built b;
+    build_unproto(b, prog, 8u, true);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+}
+
+
+static void test_dynamic_sp_relative_offsets() {
+  IrInst inst[20]{};
+  for (auto& i : inst) {
+    i.op = OP_PARAM;
+    i.width = 64u;
+    i.reg_class = REG_CLASS_GP;
+    i.src0 = i.src1 = kNoVal;
+  }
+  uint8_t state[20]{};
+  int64_t offsets[20]{};
+  uint8_t is_const[20]{};
+  uint64_t values[20]{};
+  SpOffsetTable table{};
+  table.inst_count = 20u;
+  table.state = state;
+  table.offset = offsets;
+  table.is_const = is_const;
+  table.const_val = values;
+  // Two independent opaque dynamic bases, plus known immediates.
+  for (uint32_t i = 2u; i <= 5u; ++i) {
+    inst[i].op = OP_CONST;
+    is_const[i] = 1u;
+  }
+  values[2] = 16u;
+  values[3] = 8u;
+  values[4] = INT64_MAX;
+  values[5] = 1u;
+  auto set = [&](uint32_t i, IrOp op, uint32_t a, uint32_t b, uint8_t width = 64u) {
+    inst[i].op = op;
+    inst[i].src0 = a;
+    inst[i].src1 = b;
+    inst[i].width = width;
+  };
+  set(6u, OP_SUB, 0u, 2u);       // dynamic base - 16
+  set(7u, OP_ADD, 3u, 0u);       // dynamic base + 8 (commuted)
+  set(8u, OP_COPY, 7u, kNoVal);
+  set(9u, OP_ADD, 1u, 3u);       // different dynamic base
+  set(10u, OP_COPY, 10u, kNoVal); // malformed cycle
+  set(11u, OP_ADD, 0u, 4u);
+  set(12u, OP_ADD, 11u, 5u);     // offset overflow
+  set(13u, OP_COPY, 0u, kNoVal, 32u); // narrowing is not transparent
+  set(14u, OP_ADD, 6u, 3u);      // direct ancestor
+  set(15u, OP_ADD, 0u, 2u);      // dynamic full-width store address
+  set(16u, OP_ADD, 0u, 2u);      // full-width sibling call SP
+  inst[16u].reg_class = REG_CLASS_SP;
+  set(17u, OP_ADD, 0u, 2u, 32u); // WSP loses the high half of the base
+  inst[17u].reg_class = REG_CLASS_SP;
+  set(18u, OP_ADD, 17u, 3u);     // same already-truncated base
+  set(19u, OP_ADD, 17u, 3u);
+  inst[19u].reg_class = REG_CLASS_SP;
+  struct Case { uint32_t a, b; bool ok; int64_t delta; };
+  const Case cases[] = {
+      {8u, 6u, true, 24}, {6u, 8u, true, -24},
+      {7u, 9u, false, 0}, {10u, 0u, false, 0},
+      {12u, 0u, false, 0}, {13u, 0u, false, 0},
+      {14u, 6u, true, 8}, {0u, 0u, true, 0},
+      {11u, 6u, false, 0}, {6u, 0u, true, -16}, {0u, 6u, true, 16},
+      {15u, 16u, true, 0}, {15u, 17u, false, 0}, {17u, 15u, false, 0},
+      {18u, 19u, true, 0}, {18u, 17u, true, 8},
+  };
+  for (const auto& c : cases) {
+    int64_t delta = 123;
+    const bool ok = table.relative_offset(inst, c.a, c.b, &delta);
+    if (ok != c.ok || (ok ? delta != c.delta : delta != 123)) {
+      std::fprintf(stderr, "dynamic SP relative offset failed: %u vs %u\n", c.a, c.b);
+      std::abort();
+    }
+    ++g_checks;
+  }
+}
+
+static void test_entry_sp_narrowing_offsets() {
+  IrInst inst[7]{};
+  for (auto& i : inst) {
+    i.op = OP_PARAM;
+    i.width = 64u;
+    i.reg_class = REG_CLASS_GP;
+    i.src0 = i.src1 = i.src2 = kNoVal;
+  }
+  inst[0].reg_class = REG_CLASS_SP;
+  inst[0].slot = kSlotSP;
+  inst[1].op = OP_CONST;
+  inst[1].imm = 16u;
+  inst[2].op = OP_SUB; inst[2].src0 = 0u; inst[2].src1 = 1u;
+  inst[2].reg_class = REG_CLASS_SP;
+  inst[3] = inst[2]; inst[3].width = 32u;
+  inst[4].op = OP_COPY; inst[4].src0 = 0u;
+  inst[4].reg_class = REG_CLASS_SP; inst[4].width = 32u;
+  inst[5].op = OP_ADD; inst[5].src0 = 3u; inst[5].src1 = 1u;
+  inst[5].reg_class = REG_CLASS_SP;
+  inst[6].op = OP_ADD; inst[6].src0 = 2u; inst[6].src1 = 1u;
+  inst[6].reg_class = REG_CLASS_SP;
+  hex::Arena out, scratch;
+  out.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  SpOffsetTable table{};
+  int64_t delta = 123;
+  if (!compute_sp_offsets(out, scratch, inst, 7u, nullptr, 0u, &table) ||
+      !table.has_offset(2u) || table.offset[2u] != -16 ||
+      !table.has_offset(6u) || table.offset[6u] != 0 ||
+      table.has_offset(3u) || table.has_offset(4u) || table.has_offset(5u) ||
+      table.relative_offset(inst, 2u, 3u, &delta) || delta != 123 ||
+      !table.relative_offset(inst, 5u, 3u, &delta) || delta != 16) {
+    std::fprintf(stderr, "entry SP narrowing offset regression\n");
+    std::abort();
+  }
+  ++g_checks;
+}
+
 int main() {
+  test_entry_sp_narrowing_offsets();
+  test_dynamic_sp_relative_offsets();
+  test_saved_value_reloaded_after_call_is_not_stack_arg();
   test_callee_saved_spill_marking();
   test_full_gp_prefix_local_vs_outgoing_stack_args();
   test_deep_unbounded_sp_and_memory_ssa();

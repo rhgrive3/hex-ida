@@ -156,6 +156,8 @@ struct CallPrototype {
   bool swift_async;
   bool has_return;
   TypeDesc ret;
+  // Arity inferred from the caller's register setup, not a declared prototype.
+  bool caller_inferred = false;
 };
 
 struct AbiPiece {

@@ -1378,7 +1378,7 @@ export function stackOffsetFromName(name) {
   return null;
 }
 
-const REGISTER_CLASSES = Object.freeze([
+/** @type {ReadonlyArray<[RegExp, string]>} */ const REGISTER_CLASSES = Object.freeze([
   [/^[xX]\d+(?:_\d+)?$/, 'uint64'], [/^[wW]\d+(?:_\d+)?$/, 'uint32'],
   [/^[dD]\d+(?:_\d+)?$/, 'uint64'], [/^[sS]\d+(?:_\d+)?$/, 'uint32'],
   [/^[qQvV]\d+(?:_\d+)?$/, 'uint128'],
@@ -1715,7 +1715,7 @@ export function localDeclarationTypeFor(name, result, prebuiltEvidence = null) {
   return 'uint64';
 }
 
-const POSIX_MACRO_HEADERS = new Map([
+/** @type {Map<string, string>} */ const POSIX_MACRO_HEADERS = new Map([
   ...['O_RDONLY', 'O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TRUNC', 'O_APPEND', 'O_NONBLOCK', 'O_CLOEXEC'].map((m) => [m, '<fcntl.h>']),
   ...['PROT_NONE', 'PROT_READ', 'PROT_WRITE', 'PROT_EXEC', 'MAP_SHARED', 'MAP_PRIVATE', 'MAP_ANONYMOUS', 'MAP_ANON', 'MAP_FIXED', 'MAP_FAILED'].map((m) => [m, '<sys/mman.h>']),
   ...['SEEK_SET', 'SEEK_CUR', 'SEEK_END', 'STDIN_FILENO', 'STDOUT_FILENO', 'STDERR_FILENO'].map((m) => [m, '<unistd.h>']),
@@ -1726,7 +1726,7 @@ const POSIX_MACRO_HEADERS = new Map([
 function isDeclarableLocal(entry, declared, declaredMemberBases = null, existingTypes = null) {
   const name = entry?.name;
   if (!name || !entry.value || declared.has(name)) return false;
-  if (KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name) || POSIX_MACRO_HEADERS.has(name) || (name === 'id' && existingTypes?.has('id')) || name === '__HEX_ANY_ARGS') return false;
+  if (name === 'stack_chk_guard' || name === '__stack_chk_guard' || KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name) || POSIX_MACRO_HEADERS.has(name) || (name === 'id' && existingTypes?.has('id')) || name === '__HEX_ANY_ARGS') return false;
   const handledAsMemberBase = declaredMemberBases ? declaredMemberBases.has(name) : entry.memberBase;
   if (entry.callTarget || handledAsMemberBase || entry.castType) return false;
   // External symbols and pseudo-intrinsics are never fabricated as function-local variables.

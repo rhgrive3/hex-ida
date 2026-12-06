@@ -50,9 +50,9 @@ struct SpOffsetTable {
   }
 
   // O(1) resolution when both `addr_id` and `ref_sp_id` have entry-SP offsets;
-  // falls back to walking single-def COPY/ADD/SUB chains back to `ref_sp_id`
-  // when `ref_sp_id` itself is SP_OVERDEFINED (e.g. post-VLA or post-join SP
-  // followed by `str x, [sp, #off]`), with zero fixed hop limits.
+  // falls back to walking full-width COPY/ADD/SUB chains from both values
+  // to a common SSA base when the reference SP has no entry-SP offset
+  // (e.g. post-VLA or post-join SP). No fixed hop limits.
   bool relative_offset(const IrInst* insts, uint32_t addr_id, uint32_t ref_sp_id,
                        int64_t* out_off) const {
     if (addr_id == kNoVal || ref_sp_id == kNoVal ||
@@ -71,40 +71,51 @@ struct SpOffsetTable {
     }
     if (!insts || has_offset(ref_sp_id)) return false;
 
-    int64_t acc = 0LL;
-    uint32_t cur = addr_id;
-    for (uint32_t step = 0u; step < inst_count; ++step) {
-      if (cur == ref_sp_id) {
-        if (out_off) *out_off = acc;
-        return true;
-      }
-      if (cur >= inst_count) return false;
-      const IrInst& ins = insts[cur];
-      if (ins.op == OP_COPY && (ins.width == 64u || ins.reg_class == REG_CLASS_SP)) {
-        cur = ins.src0;
-        continue;
-      }
-      if ((ins.op == OP_ADD || ins.op == OP_SUB) &&
-          (ins.width == 64u || ins.reg_class == REG_CLASS_SP)) {
-        uint64_t imm = 0ULL;
-        if (has_const(ins.src1, &imm)) {
-          const int64_t delta = static_cast<int64_t>(imm);
-          const bool ovf = (ins.op == OP_ADD)
-                               ? __builtin_add_overflow(acc, delta, &acc)
-                               : __builtin_sub_overflow(acc, delta, &acc);
-          if (ovf) return false;
+    // Each traversable definition has one non-constant base. Normalize both
+    // chains to a shared SSA value, not necessarily the architectural entry SP.
+    // A direct ancestor match remains a fast path and needs only one walk.
+    auto walk = [&](uint32_t cur, uint32_t stop, uint32_t& root, int64_t& acc) {
+      for (uint32_t step = 0u; step < inst_count; ++step) {
+        if (cur >= inst_count) return false;
+        if (cur == stop) { root = cur; return true; }
+        const IrInst& ins = insts[cur];
+        const bool full_width = ins.width == 64u;
+        if (full_width && ins.op == OP_COPY) {
           cur = ins.src0;
           continue;
         }
-        if (ins.op == OP_ADD && has_const(ins.src0, &imm)) {
-          if (__builtin_add_overflow(acc, static_cast<int64_t>(imm), &acc)) return false;
-          cur = ins.src1;
-          continue;
+        if (full_width && (ins.op == OP_ADD || ins.op == OP_SUB)) {
+          uint64_t imm = 0ULL;
+          if (has_const(ins.src1, &imm)) {
+            const int64_t delta = static_cast<int64_t>(imm);
+            const bool ovf = ins.op == OP_ADD
+                ? __builtin_add_overflow(acc, delta, &acc)
+                : __builtin_sub_overflow(acc, delta, &acc);
+            if (ovf) return false;
+            cur = ins.src0;
+            continue;
+          }
+          if (ins.op == OP_ADD && has_const(ins.src0, &imm)) {
+            if (__builtin_add_overflow(acc, static_cast<int64_t>(imm), &acc)) return false;
+            cur = ins.src1;
+            continue;
+          }
         }
+        root = cur;
+        return true;
       }
       return false;
+    };
+    uint32_t addr_root = kNoVal, ref_root = kNoVal;
+    int64_t addr_delta = 0LL, ref_delta = 0LL;
+    if (!walk(addr_id, ref_sp_id, addr_root, addr_delta)) return false;
+    if (addr_root != ref_sp_id) {
+      if (!walk(ref_sp_id, addr_root, ref_root, ref_delta) || addr_root != ref_root) return false;
     }
-    return false;
+    int64_t diff = 0LL;
+    if (__builtin_sub_overflow(addr_delta, ref_delta, &diff)) return false;
+    if (out_off) *out_off = diff;
+    return true;
   }
 };
 
@@ -148,7 +159,9 @@ inline uint64_t mask_bits_u64(uint64_t v, uint8_t width) {
 }
 
 inline bool is_sp_phi_or_copy_width(const IrInst& ins) {
-  return ins.width == 64u || ins.reg_class == REG_CLASS_SP;
+  // WSP zero-extends the 32-bit result and cannot preserve an affine
+  // relationship to the 64-bit entry SP, even for a zero immediate.
+  return ins.width == 64u;
 }
 
 inline bool sp_addsub_shape(const IrInst& ins,

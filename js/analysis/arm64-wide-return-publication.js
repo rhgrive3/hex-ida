@@ -1,3 +1,4 @@
+// @ts-check
 // A declared 128-bit integer result spans more than the one GP return value
 // modeled by the JS projections. A wide-looking C type alone proves nothing
 // about preservation of the upper bits. The native path owns its own proof.

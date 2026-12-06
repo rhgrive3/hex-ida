@@ -355,7 +355,10 @@ export function fingerprintArm64Func(bytes, opts = {}) {
     }
   }
 
-  return fingerprintArm64FuncJs(slice, truncated, resolveJsSimhashVersion(opts));
+  // When the selected WASM instance failed during execution, preserve its
+  // algorithm version rather than returning a different fingerprint.
+  return fingerprintArm64FuncJs(slice, truncated, explicitVer ??
+    (wasm ? getWasmSimhashVersion(wasm.ex) : resolveJsSimhashVersion(opts)));
 }
 
 function assertSimhashVersionsMatch(verA, verB, optVer) {
