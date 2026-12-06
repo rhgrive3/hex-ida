@@ -1896,7 +1896,7 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
                     elem_bytes > 0u && elem_bytes * 8u == elem_bits &&
                     return_bits == members * elem_bits &&
                     !(is_hfa && is_hva) &&
-                    ret.is_hfa != TriBool::INVALID && ret.is_hva != TriBool::INVALID &&
+                    !ret_meta_invalid &&
                     (!layout.valid || layout.members_homogeneous);
     if (!ok) {
       out.is_void = false;

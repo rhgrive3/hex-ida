@@ -47,15 +47,6 @@ inline bool starts_with_lit(const char* s, uint32_t len, const char* lit) {
   return hex::mem_cmp(s, lit, l) == 0;
 }
 
-inline bool contains_lit(const char* s, uint32_t len, const char* lit) {
-  const uint32_t l = cstr_len(lit);
-  if (l == 0u || len < l) return false;
-  for (uint32_t i = 0u; i + l <= len; ++i) {
-    if (hex::mem_cmp(s + i, lit, l) == 0) return true;
-  }
-  return false;
-}
-
 inline void copy_bounded(
     char* dst,
     uint32_t dst_cap,

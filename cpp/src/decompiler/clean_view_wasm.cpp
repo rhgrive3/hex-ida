@@ -402,16 +402,6 @@ static bool match_braceless_ctrl(Str trimmed) {
   return (p < trimmed.n && trimmed.p[p] == '(' && trimmed.p[trimmed.n - 1] == ')' && trimmed.n - p >= 3);
 }
 
-static bool match_label_line_simple(Str cur) {
-  // /^[A-Za-z_][A-Za-z0-9_]*:$/
-  if (cur.n < 2 || cur.p[cur.n - 1] != ':') return false;
-  if (!is_ident_start(cur.p[0])) return false;
-  for (uint32_t i = 1; i + 1 < cur.n; ++i) {
-    if (!is_word(cur.p[i])) return false;
-  }
-  return true;
-}
-
 static bool match_apple_label_line(Str trimmed) {
   // /^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:|case\b[^:]*:|default\s*:)\s*$/
   if (trimmed.n < 2 || trimmed.p[trimmed.n - 1] != ':') return false;
