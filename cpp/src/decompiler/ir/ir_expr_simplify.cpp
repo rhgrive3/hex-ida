@@ -1419,8 +1419,13 @@ bool match_magic_div_mod(
       const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, &was_sext, &was_zext);
       if (mul_subop == kMulSubopNormal && !is_asr && total_shift >= 32u && total_shift <= 63u) {
         const uint32_t r_id = resolve_copy(insts, inst_count, raw_var);
+        // A ZEXT records its source width in imm (e.g. UMULL/UMADDL zero-extend
+        // the low 32 bits of a 64-bit register), which bounds the dividend.
+        const bool zext_from_u32 = r_id != kNoVal && r_id < inst_count &&
+            insts[r_id].op == OP_ZEXT && insts[r_id].imm >= 1ULL && insts[r_id].imm <= 32ULL;
         const bool proven_u32 = !was_sext &&
-            ((was_zext && base_x != kNoVal && base_x < inst_count && insts[base_x].width <= 32u) ||
+            (zext_from_u32 ||
+             (was_zext && base_x != kNoVal && base_x < inst_count && insts[base_x].width <= 32u) ||
              (r_id != kNoVal && r_id < inst_count && insts[r_id].width <= 32u));
         if (proven_u32) {
           const uint64_t C = ceil_pow2_div(total_shift, magic);
