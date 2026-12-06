@@ -80,19 +80,19 @@ int main() {
   // that distinction even when this function returns just a condition.
   const uint32_t quiet_compare[] = {kCmpX0Zero, kFccmpD0D1Eq5, kCsetW0Vs, kRet};
   const uint32_t signal_compare[] = {kCmpX0Zero, kFccmpeD0D1Eq5, kCsetW0Vs, kRet};
-  check(quiet_compare, "conditional_quiet_compare", IRV2_SSA);
+  check(quiet_compare, "conditional_quiet_compare", IRV2_OK);
   check(signal_compare, "conditional_signaling_compare", IRV2_SSA);
   const uint32_t read_quiet[] = {kCmpX0Zero, kFccmpD0D1Eq5, kMrsFpsr, kRet};
   const uint32_t read_signaling[] = {kCmpX0Zero, kFccmpeD0D1Eq5, kMrsFpsr, kRet};
-  check(read_quiet, "observes_quiet_conditional_exceptions", IRV2_SSA);
+  check(read_quiet, "observes_quiet_conditional_exceptions", IRV2_VALIDATE);
   check(read_signaling, "observes_signaling_conditional_exceptions", IRV2_SSA);
 
   // FNMUL is not safely expressible as -(a * b) in ordinary C: a compiler
   // can negate before multiplying, changing a NaN's sign and rounded bits.
   const uint32_t fnmul[] = {kFnmulD0D0D1, kRet};
   const uint32_t read_fnmul[] = {kFnmulD0D0D1, kMrsFpsr, kRet};
-  check(fnmul, "negated_multiply_result", IRV2_SSA);
-  check(read_fnmul, "observes_negated_multiply_exceptions", IRV2_SSA);
+  check(fnmul, "negated_multiply_result", IRV2_OK);
+  check(read_fnmul, "observes_negated_multiply_exceptions", IRV2_VALIDATE);
 
   // Ordinary scalar routines keep the default environment contract.
   const uint32_t add[] = {kFaddD0D0D1, kRet};

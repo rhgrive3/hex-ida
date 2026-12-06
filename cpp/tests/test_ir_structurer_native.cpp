@@ -613,6 +613,68 @@ static void test_nested_while_inf_inner_term_br_exit() {
   assert(contains(pr.text, "found = 0;\n        break;\n") || contains(pr.text, "found = 0;\n          break;\n"));
 }
 
+static void test_empty_if_blocks_eliminated_and_side_effects_preserved() {
+  static uint8_t buf[128 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  CExpr* x = b.make_var("x", CType::i(32u), 0xb000ULL, 0u);
+  CExpr* c0 = b.make_const_int(0ULL, CType::i(32u));
+  CExpr* c1 = b.make_const_int(1ULL, CType::i(32u));
+  CExpr* cond = b.make_compare(CCMP_EQ, x, c0, 0xb000ULL, 0u);
+  CStmt* else_s[] = {b.make_assign(x, c1, CASSIGN_EQ, 0xb008ULL, 2u)};
+
+  // Case A: if (x == 0) {} else { x = 1; } -> if (x != 0) { x = 1; }
+  {
+    StructurerBlock blks[] = {
+        {0u, 0xb000ULL, 0xb004ULL, nullptr, 0u, TERM_COND_FLAG, cond, nullptr, 1, 2},
+        {1u, 0xb004ULL, 0xb008ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 3, -1},
+        {2u, 0xb008ULL, 0xb00cULL, else_s, 1u, TERM_BR, nullptr, nullptr, 3, -1},
+        {3u, 0xb00cULL, 0xb010ULL, nullptr, 0u, TERM_RET, nullptr, x, -1, -1},
+    };
+    const StructurerResult sr = structure_cfg(b, {blks, 4u, 0u});
+    assert(sr.ok && !sr.degraded_to_goto);
+    CPrintResult pr = print_c_stmt(arena, sr.root_block);
+    assert(pr.ok);
+    assert(!contains(pr.text, "{}") && !contains(pr.text, "{\n}"));
+    assert(contains(pr.text, "x != 0"));
+    assert(contains(pr.text, "x = 1;"));
+  }
+
+  // Case B: pure if (x == 0) {} -> omitted completely
+  {
+    StructurerBlock blks[] = {
+        {0u, 0xb100ULL, 0xb104ULL, nullptr, 0u, TERM_COND_FLAG, cond, nullptr, 1, 2},
+        {1u, 0xb104ULL, 0xb108ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 2, -1},
+        {2u, 0xb108ULL, 0xb10cULL, nullptr, 0u, TERM_RET, nullptr, x, -1, -1},
+    };
+    const StructurerResult sr = structure_cfg(b, {blks, 3u, 0u});
+    assert(sr.ok && !sr.degraded_to_goto);
+    assert(sr.num_if == 0u);
+    CPrintResult pr = print_c_stmt(arena, sr.root_block);
+    assert(pr.ok);
+    assert(!contains(pr.text, "if ("));
+  }
+
+  // Case C: side-effecting if (foo() == 0) {} -> preserves foo() == 0; without empty {}
+  {
+    CExpr* call_e = b.make_call("foo", nullptr, 0u, CType::i(32u), 0xb200ULL, 0u);
+    CExpr* se_cond = b.make_compare(CCMP_EQ, call_e, c0, 0xb200ULL, 0u);
+    StructurerBlock blks[] = {
+        {0u, 0xb200ULL, 0xb204ULL, nullptr, 0u, TERM_COND_FLAG, se_cond, nullptr, 1, 2},
+        {1u, 0xb204ULL, 0xb208ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 2, -1},
+        {2u, 0xb208ULL, 0xb20cULL, nullptr, 0u, TERM_RET, nullptr, x, -1, -1},
+    };
+    const StructurerResult sr = structure_cfg(b, {blks, 3u, 0u});
+    assert(sr.ok && !sr.degraded_to_goto);
+    CPrintResult pr = print_c_stmt(arena, sr.root_block);
+    assert(pr.ok);
+    assert(contains(pr.text, "foo()"));
+    assert(!contains(pr.text, "{\n}"));
+  }
+}
+
 int main() {
   test_if_else_and_single_branch();
   test_while_with_break_and_continue();
@@ -628,6 +690,7 @@ int main() {
   test_two_run_byte_determinism();
   test_while_inf_two_term_br_exits();
   test_nested_while_inf_inner_term_br_exit();
+  test_empty_if_blocks_eliminated_and_side_effects_preserved();
   std::printf("test_ir_structurer_native: ALL PASS\n");
   return 0;
 }

@@ -1,0 +1,368 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "decompiler/ir/ir_decompile.hpp"
+
+using namespace hex::decompiler::ir;
+
+namespace {
+
+static uint32_t g_checks = 0u;
+
+#define CHECK(cond)                                                              \
+  do {                                                                           \
+    ++g_checks;                                                                  \
+    if (!(cond)) {                                                               \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
+      std::exit(1);                                                              \
+    }                                                                            \
+  } while (0)
+
+static void test_func_ptr_ctype_and_printer() {
+  static uint8_t arena_buf[64 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+  CAstBuilder builder(&arena);
+
+  const CType fn0 = builder.make_func_ptr_type(CType::void_t(), nullptr, 0u);
+  CHECK(fn0.kind == CTYPE_FUNC_PTR);
+  CHECK(fn0.equals(builder.make_func_ptr_type(CType::void_t(), nullptr, 0u)));
+
+  const CType params[3] = {CType::ptr_to(CType::void_t()), CType::u(32u), CType::f(64u)};
+  const CType fn3 = builder.make_func_ptr_type(CType::i(64u), params, 3u);
+  CHECK(!fn0.equals(fn3));
+  CHECK(fn3.equals(builder.make_func_ptr_type(CType::i(64u), params, 3u)));
+
+  CExpr* callee = builder.make_var(hex::StringView("fp", 2u), CType::ptr_to(CType::void_t()));
+  CExpr* cast0 = builder.make_cast(fn0, callee);
+  CExpr* call0 = builder.make_indirect_call(cast0, nullptr, 0u, CType::void_t());
+
+  CExpr* args[3] = {
+      builder.make_var(hex::StringView("p", 1u), params[0]),
+      builder.make_const_int(7ULL, CType::u(32u)),
+      builder.make_var(hex::StringView("d", 1u), params[2]),
+  };
+  CExpr* cast3 = builder.make_cast(fn3, callee);
+  CExpr* call3 = builder.make_indirect_call(cast3, args, 3u, CType::i(64u));
+
+  CStmt* stmts[2] = {
+      builder.make_expr_stmt(call0),
+      builder.make_return(call3),
+  };
+  CFuncAst func{};
+  func.name = hex::StringView("test_fn", 7u);
+  func.ret_type = CType::i(64u);
+  func.body = builder.make_block(stmts, 2u);
+
+  const CPrintResult pr = print_c_function(arena, func);
+  CHECK(pr.ok && pr.text != nullptr);
+  CHECK(std::strstr(pr.text, "((void (*)(void))fp)();") != nullptr);
+  CHECK(std::strstr(pr.text, "return ((int64_t (*)(void*, uint32_t, double))fp)(p, 7, d);") != nullptr);
+}
+
+static void run_decompile(const uint32_t* words, uint32_t word_count, uint64_t base_addr,
+                          const char* name, IrV2Result* out_res,
+                          hex::Arena& out_arena, hex::Arena& scratch_arena) {
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = word_count;
+  in.base_addr = base_addr;
+  in.name = name;
+  in.name_len = static_cast<uint32_t>(std::strlen(name));
+  const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, out_res);
+  CHECK(st == HEX_OK);
+  CHECK(out_res->status == HEX_OK);
+  CHECK(out_res->text != nullptr);
+}
+
+static void test_decompile_arm64_blr_vtable_and_zero_arg() {
+  static uint8_t out_buf[512 * 1024];
+  static uint8_t scratch_buf[2 * 1024 * 1024];
+
+  // virtual_call:
+  //   ldr x8, [x0]
+  //   ldr x8, [x8]
+  //   mov w1, #7
+  //   blr x8
+  //   ret
+  const uint32_t words_vtable[] = {
+      0xf9400008u,  // ldr x8, [x0]
+      0xf9400108u,  // ldr x8, [x8]
+      0x528000e1u,  // mov w1, #7
+      0xd63f0100u,  // blr x8
+      0xd65f03c0u,  // ret
+  };
+  hex::Arena out_arena;
+  hex::Arena scratch_arena;
+  out_arena.init_fixed(out_buf, sizeof(out_buf));
+  scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+
+  IrV2Result res{};
+  run_decompile(words_vtable, 5u, 0x100000ULL, "virtual_call", &res, out_arena, scratch_arena);
+  CHECK(std::strstr(res.text, "(*)(void*, uint32_t))") != nullptr);
+
+  // zero_arg_icall:
+  //   blr x0
+  //   ret
+  const uint32_t words_zero[] = {
+      0xd63f0000u,  // blr x0
+      0xd65f03c0u,  // ret
+  };
+  out_arena.init_fixed(out_buf, sizeof(out_buf));
+  scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+
+  IrV2Result res0{};
+  run_decompile(words_zero, 2u, 0x100100ULL, "zero_arg_icall", &res0, out_arena, scratch_arena);
+  CHECK(std::strstr(res0.text, "(*)") != nullptr);
+}
+
+static void test_decompile_arm64_indirect_tailcall() {
+  static uint8_t out_buf[512 * 1024];
+  static uint8_t scratch_buf[2 * 1024 * 1024];
+
+  // indirect_tailcall:
+  //   ldr x8, [x0]
+  //   br x8
+  const uint32_t words_tail[] = {
+      0xf9400008u,  // ldr x8, [x0]
+      0xd61f0100u,  // br x8
+  };
+  hex::Arena out_arena;
+  hex::Arena scratch_arena;
+  out_arena.init_fixed(out_buf, sizeof(out_buf));
+  scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+
+  IrV2Result res{};
+  run_decompile(words_tail, 2u, 0x100200ULL, "indirect_tailcall", &res, out_arena, scratch_arena);
+  CHECK(std::strstr(res.text, "(*)") != nullptr);
+}
+
+
+static void test_unprototyped_float32_direct_call() {
+  static uint8_t out_buf[512 * 1024];
+  static uint8_t scratch_buf[2 * 1024 * 1024];
+
+  // ldr s0, [x0]
+  // bl +0x100
+  // ret
+  const uint32_t words[] = {
+      0xbd400000u,  // ldr s0, [x0]
+      0x94000040u,  // bl +0x100
+      0xd65f03c0u,  // ret
+  };
+  hex::Arena out_arena;
+  hex::Arena scratch_arena;
+  out_arena.init_fixed(out_buf, sizeof(out_buf));
+  scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = 3u;
+  in.base_addr = 0x100300ULL;
+  in.name = "caller_f32";
+  in.name_len = 10u;
+  in.emit_unk_extern_decls = true;
+
+  IrV2Result res{};
+  const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+  CHECK(st == HEX_OK);
+  CHECK(res.status == HEX_OK);
+  CHECK(res.validate.unknown_arg_count == 0u);
+  CHECK(res.text != nullptr);
+  CHECK(std::strstr(res.text, "extern uint64_t sub_100404();") != nullptr);
+  CHECK(std::strstr(res.text, "(*)(float))sub_100404)") != nullptr);
+}
+
+static void test_unprototyped_wide128_and_fail_closed() {
+  // 1) Positive: OP_CALL with IR_CALL_ARG_UNPROTOTYPED_WIDE and hex_vec128_t arg
+  {
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[4];
+    std::memset(insts, 0, sizeof(insts));
+    insts[0].op = OP_PARAM;
+    insts[0].width = 128u;
+    insts[0].reg_class = REG_CLASS_VEC;
+    insts[0].slot = kSlotV0;
+    insts[0].imm = 0ULL;
+    insts[0].block = 0u;
+
+    insts[1].op = OP_CALL;
+    insts[1].width = 64u;
+    insts[1].reg_class = REG_CLASS_GP;
+    insts[1].src0 = 0u;
+    insts[1].src1 = kNoVal;
+    insts[1].src2 = kNoVal;
+    insts[1].imm = 0x200000ULL;
+    insts[1].call_arg_flags = IR_CALL_ARG_UNPROTOTYPED_WIDE;
+    insts[1].block = 0u;
+
+    IrTypeMap tmap{};
+    IrType itypes[4]{};
+    itypes[0] = IrType::vec(128u);
+    tmap.types = itypes;
+    TypeSource isources[4]{};
+    isources[0] = TypeSource::INFERRED;
+    tmap.sources = isources;
+    tmap.value_count = 4u;
+
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.val = 1u;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    uint64_t baddr = 0x100400ULL;
+    uint32_t ic = 2u;
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &ic;
+    in.inst_cap = 4u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &baddr;
+    in.types = &tmap;
+
+    IrCBackendConfig cfg{};
+    cfg.printer.emit_unk_extern_decls = true;
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.unknown_arg_count == 0u);
+    CHECK(res.printed.ok && res.printed.text != nullptr);
+    CHECK(std::strstr(res.printed.text, "unsigned __int128") != nullptr);
+    CHECK(std::strstr(res.printed.text, "(*)(unsigned __int128))sub_200000)") != nullptr);
+  }
+
+  // 2) Negative fail-closed: IR_CALL_ARG_UNPROTOTYPED_WIDE with 64-bit narrowed arg
+  {
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[4];
+    std::memset(insts, 0, sizeof(insts));
+    insts[0].op = OP_PARAM;
+    insts[0].width = 64u;
+    insts[0].reg_class = REG_CLASS_GP;
+    insts[0].slot = kSlotX0;
+    insts[0].imm = 0ULL;
+    insts[0].block = 0u;
+
+    insts[1].op = OP_CALL;
+    insts[1].width = 64u;
+    insts[1].reg_class = REG_CLASS_GP;
+    insts[1].src0 = 0u;
+    insts[1].src1 = kNoVal;
+    insts[1].src2 = kNoVal;
+    insts[1].imm = 0x200100ULL;
+    insts[1].call_arg_flags = IR_CALL_ARG_UNPROTOTYPED_WIDE;
+    insts[1].block = 0u;
+
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.val = 1u;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    uint64_t baddr = 0x100500ULL;
+    uint32_t ic = 2u;
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &ic;
+    in.inst_cap = 4u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &baddr;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, {});
+    CHECK(res.ok);
+    CHECK(res.unknown_arg_count > 0u);
+  }
+
+  // 3) Negative fail-closed: positional kNoVal hole in call_args
+  {
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrInst insts[4];
+    std::memset(insts, 0, sizeof(insts));
+    insts[0].op = OP_PARAM;
+    insts[0].width = 32u;
+    insts[0].reg_class = REG_CLASS_VEC;
+    insts[0].slot = kSlotV0;
+    insts[0].imm = 0ULL;
+    insts[0].block = 0u;
+
+    uint32_t call_args[2] = {kNoVal, 0u};
+    insts[1].op = OP_CALL;
+    insts[1].width = 64u;
+    insts[1].reg_class = REG_CLASS_GP;
+    insts[1].src0 = kNoVal;
+    insts[1].src1 = kNoVal;
+    insts[1].src2 = kNoVal;
+    insts[1].call_arg_off = 0u;
+    insts[1].call_arg_cnt = 2u;
+    insts[1].imm = 0x200200ULL;
+    insts[1].block = 0u;
+
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.val = 1u;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    uint64_t baddr = 0x100600ULL;
+    uint32_t ic = 2u;
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &ic;
+    in.inst_cap = 4u;
+    in.call_args = call_args;
+    in.call_arg_count = 2u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &baddr;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, {});
+    CHECK(res.ok);
+    CHECK(res.unknown_arg_count > 0u);
+  }
+}
+
+}  // namespace
+
+static void test_void_ptr_icall_emits_func_ptr_cast() {
+  static uint8_t out_buf[512 * 1024];
+  static uint8_t scratch_buf[2 * 1024 * 1024];
+
+  // x0 is void* (from TypeKind::FUNC/void*); ldr x8, [x0]; blr x8; ret
+  const uint32_t words[] = {
+      0xf9400008u,  // ldr x8, [x0]
+      0xd63f0100u,  // blr x8
+      0xd65f03c0u,  // ret
+  };
+  hex::Arena out_arena;
+  hex::Arena scratch_arena;
+  out_arena.init_fixed(out_buf, sizeof(out_buf));
+  scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+
+  IrV2Result res{};
+  run_decompile(words, 3u, 0x100300ULL, "void_ptr_icall", &res, out_arena, scratch_arena);
+  CHECK(std::strstr(res.text, "(*)") != nullptr);
+  CHECK(std::strstr(res.text, "x8(") == nullptr);
+}
+
+int main() {
+  test_func_ptr_ctype_and_printer();
+  test_decompile_arm64_blr_vtable_and_zero_arg();
+  test_decompile_arm64_indirect_tailcall();
+  test_unprototyped_float32_direct_call();
+  test_unprototyped_wide128_and_fail_closed();
+  test_void_ptr_icall_emits_func_ptr_cast();
+  std::printf("[PASS] test_ir_indirect_call_native (%u checks)\n", g_checks);
+  return 0;
+}

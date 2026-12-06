@@ -572,6 +572,243 @@ static void test_max_text_bytes_uint32_max_and_real_oom() {
   }
 }
 
+static void test_headers_math_stdbool_g_externs_and_trailing_label() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  CDecl locals[1] = {b.make_decl("flag", CType::bool_t(), nullptr, {}, 0x50000ULL, 0u)};
+  CExpr* arg = b.make_var("x", CType::f(64u), 0x50004ULL, 0u);
+  CExpr* call_args[1] = {arg};
+  CExpr* sqrt_call = b.make_call("sqrt", call_args, 1u, CType::f(64u), 0x50004ULL, 0u);
+  CExpr* gvar = b.make_var("g_40", CType::ptr_to(CType::void_t()), 0x50008ULL, 0u);
+  CStmt* stmts[4] = {
+      b.make_assign(b.make_var("flag", CType::bool_t()), b.make_const_int(1ULL, CType::bool_t(), false), CASSIGN_EQ, 0x50004ULL, 0u),
+      b.make_expr_stmt(sqrt_call, 0x50004ULL, 0u),
+      b.make_expr_stmt(gvar, 0x50008ULL, 0u),
+      b.make_label("L_end", 0x5000CULL, 0u),
+  };
+  CDecl params[1] = {b.make_decl("x", CType::f(64u), nullptr, {}, 0x50000ULL, 0u, true)};
+  CFuncAst fn{};
+  fn.name = "test_fn";
+  fn.ret_type = CType::void_t();
+  fn.params = params;
+  fn.param_count = 1u;
+  fn.locals = locals;
+  fn.local_count = 1u;
+  fn.body = b.make_block(stmts, 4u, 0x50000ULL, 0u);
+  fn.entry_addr = 0x50000ULL;
+  fn.arm64_math_header = true;
+
+  CPrinterOptions opts{};
+  opts.emit_stdint_header = true;
+  opts.emit_g_extern_decls = true;
+  CPrintResult pr = print_c_function(arena, fn, opts);
+  assert(pr.ok && !pr.truncated);
+  assert(contains(pr.text, "#include <stdint.h>\n"));
+  assert(contains(pr.text, "#include <stdbool.h>\n"));
+  assert(contains(pr.text, "#include <math.h>\n"));
+  assert(contains(pr.text, "extern unsigned char g_40[];\n"));
+  assert(contains(pr.text, "L_end: ;\n"));
+}
+
+void test_index_and_field_preserve_pointer_casts() {
+  uint8_t mem[65536];
+  hex::Arena arena;
+  init_arena(mem, sizeof(mem), arena);
+  CAstBuilder b(&arena);
+
+  // 1) Integer (uint64_t) base cast to (float *) for CEXPR_INDEX must NOT be stripped.
+  CExpr* u64_slot = b.make_var(hex::StringView("stack_slot"), CType::u(64u), 0x1000ULL, 0u);
+  CExpr* cast_f32_ptr = b.make_cast(CType::ptr_to(CType::f(32u)), u64_slot, 0x1000ULL, 0u);
+  CExpr* idx = b.make_var(hex::StringView("i"), CType::i(32u), 0x1000ULL, 0u);
+  CExpr* idx_expr = b.make_index(cast_f32_ptr, idx, CType::f(32u), 0x1000ULL, 0u);
+
+  CPrinterOptions opts{};
+  opts.elide_redundant_casts = true;
+  opts.minimal_parens = true;
+  CPrintResult pr1 = print_c_expr(arena, idx_expr, opts);
+  assert(pr1.ok);
+  assert(std::strcmp(pr1.text, "((float*)stack_slot)[i]") == 0);
+
+  // 2) void * base cast to (uint32_t *) for CEXPR_INDEX must NOT be stripped.
+  CExpr* void_ptr = b.make_var(hex::StringView("vp"), CType::ptr_to(CType::void_t()), 0x1004ULL, 0u);
+  CExpr* cast_u32_ptr = b.make_cast(CType::ptr_to(CType::u(32u)), void_ptr, 0x1004ULL, 0u);
+  CExpr* idx_expr2 = b.make_index(cast_u32_ptr, idx, CType::u(32u), 0x1004ULL, 0u);
+  CPrintResult pr2 = print_c_expr(arena, idx_expr2, opts);
+  assert(pr2.ok);
+  assert(std::strcmp(pr2.text, "((uint32_t*)vp)[i]") == 0);
+
+  // 3) Truly redundant cast on an already-typed (float *) base IS still elided.
+  CExpr* f32_ptr = b.make_var(hex::StringView("fp"), CType::ptr_to(CType::f(32u)), 0x1008ULL, 0u);
+  CExpr* redundant_cast = b.make_cast(CType::ptr_to(CType::f(32u)), f32_ptr, 0x1008ULL, 0u);
+  CExpr* idx_expr3 = b.make_index(redundant_cast, idx, CType::f(32u), 0x1008ULL, 0u);
+  CPrintResult pr3 = print_c_expr(arena, idx_expr3, opts);
+  assert(pr3.ok);
+  assert(std::strcmp(pr3.text, "fp[i]") == 0);
+
+  // 4) Integer (uint64_t) base cast to (MyStruct *) for CEXPR_FIELD must NOT be stripped.
+  CExpr* cast_st = b.make_cast(CType::struct_t(hex::StringView("MyStruct"), 1u), u64_slot, 0x100CULL, 0u);
+  CExpr* fld_expr = b.make_field(cast_st, hex::StringView("field_0"), true, CType::u(32u), 0x100CULL, 0u);
+  CPrintResult pr4 = print_c_expr(arena, fld_expr, opts);
+  assert(pr4.ok);
+  assert(std::strcmp(pr4.text, "((struct MyStruct*)stack_slot)->field_0") == 0);
+}
+
+
+static void test_call_extern_chained_cast_and_global_local_filters() {
+  static uint8_t buf[64 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  CAstBuilder b(&arena);
+
+  const CType fn_ty = b.make_func_ptr_type(CType::u(64u), nullptr, 0u);
+  const CType vp_ty = CType::ptr_to(CType::void_t());
+
+  // 1) Chained cast ((uint64_t (*)(void))(void*)sub_1234)() -> emits extern uint64_t sub_1234();
+  CExpr* sub1234 = b.make_var(hex::StringView("sub_1234"), CType::u(64u), 0x1000ULL, 0u);
+  CExpr* c1 = b.make_cast(vp_ty, sub1234, 0x1000ULL, 0u);
+  CExpr* c2 = b.make_cast(fn_ty, c1, 0x1000ULL, 0u);
+  c2->flags |= kCExprFlagKeepCast;
+  CExpr* call1 = b.make_indirect_call(c2, nullptr, 0u, CType::u(64u), 0x1000ULL, 0u);
+
+  // 2) g_1000 and unk_2000 inside casted calls must NOT emit extern uint64_t g_1000()/unk_2000();
+  CExpr* g1000 = b.make_var(hex::StringView("g_1000"), CType::u(64u), 0x1004ULL, 0u);
+  CExpr* cg = b.make_cast(fn_ty, g1000, 0x1004ULL, 0u);
+  cg->flags |= kCExprFlagKeepCast;
+  CExpr* call_g = b.make_indirect_call(cg, nullptr, 0u, CType::u(64u), 0x1004ULL, 0u);
+
+  CExpr* unk2000 = b.make_var(hex::StringView("unk_2000"), CType::u(64u), 0x1008ULL, 0u);
+  CExpr* cu = b.make_cast(fn_ty, unk2000, 0x1008ULL, 0u);
+  cu->flags |= kCExprFlagKeepCast;
+  CExpr* call_u = b.make_indirect_call(cu, nullptr, 0u, CType::u(64u), 0x1008ULL, 0u);
+
+  // 3) Shadowed local variable sub_5678 must NOT emit extern uint64_t sub_5678();
+  CExpr* sub5678 = b.make_var(hex::StringView("sub_5678"), CType::u(64u), 0x100CULL, 0u);
+  CExpr* cs = b.make_cast(fn_ty, sub5678, 0x100CULL, 0u);
+  cs->flags |= kCExprFlagKeepCast;
+  CExpr* call_s = b.make_indirect_call(cs, nullptr, 0u, CType::u(64u), 0x100CULL, 0u);
+
+  CStmt* stmts[4] = {
+      b.make_expr_stmt(call1, 0x1000ULL, 0u),
+      b.make_expr_stmt(call_g, 0x1004ULL, 0u),
+      b.make_expr_stmt(call_u, 0x1008ULL, 0u),
+      b.make_expr_stmt(call_s, 0x100CULL, 0u),
+  };
+  CDecl locals[1] = {b.make_decl(hex::StringView("sub_5678"), CType::u(64u), nullptr, {}, 0x1000ULL, 0u, false)};
+  CFuncAst fn{};
+  fn.name = hex::StringView("test_fn");
+  fn.ret_type = CType::void_t();
+  fn.locals = locals;
+  fn.local_count = 1u;
+  fn.body = b.make_block(stmts, 4u, 0x1000ULL, 0u);
+
+  CPrinterOptions opts{};
+  opts.emit_function_header = true;
+  opts.emit_unk_extern_decls = true;
+  CPrintResult pr = print_c_function(arena, fn, opts);
+  assert(pr.ok && pr.text != nullptr);
+  assert(std::strstr(pr.text, "extern uint64_t sub_1234();") != nullptr);
+  assert(std::strstr(pr.text, "extern uint64_t g_1000();") == nullptr);
+  assert(std::strstr(pr.text, "extern uint64_t unk_2000();") == nullptr);
+  assert(std::strstr(pr.text, "extern uint64_t sub_5678();") == nullptr);
+}
+
+
+static void test_non_c11_main_signature_renamed_and_valid_main_preserved() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  // 1. Positive: non-C11 main with 5 uint64_t params (plus recursive self-call) -> _main with all 5 params intact.
+  {
+    CDecl params[5] = {
+        b.make_decl(hex::StringView("a1"), CType::u(64u), nullptr, {}, 0ULL, 0u, false),
+        b.make_decl(hex::StringView("a2"), CType::u(64u), nullptr, {}, 0ULL, 0u, false),
+        b.make_decl(hex::StringView("a3"), CType::u(64u), nullptr, {}, 0ULL, 0u, false),
+        b.make_decl(hex::StringView("in_x29"), CType::u(64u), nullptr, {}, 0ULL, 0u, false),
+        b.make_decl(hex::StringView("in_x30"), CType::u(64u), nullptr, {}, 0ULL, 0u, false),
+    };
+    CExpr* call_args[5] = {
+        b.make_var("a1", CType::u(64u)),
+        b.make_var("a2", CType::u(64u)),
+        b.make_var("a3", CType::u(64u)),
+        b.make_var("in_x29", CType::u(64u)),
+        b.make_var("in_x30", CType::u(64u)),
+    };
+    CExpr* self_call = b.make_call(hex::StringView("main"), call_args, 5u, CType::u(32u));
+    CStmt* ret_stmt = b.make_return(self_call);
+    CStmt* stmts[1] = {ret_stmt};
+    CFuncAst fn{};
+    fn.name = hex::StringView("main");
+    fn.ret_type = CType::u(32u);
+    fn.params = params;
+    fn.param_count = 5u;
+    fn.body = b.make_block(stmts, 1u);
+
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    opts.emit_unk_extern_decls = true;
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && pr.text != nullptr);
+    assert(contains(pr.text, "uint32_t _main(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t in_x29, uint64_t in_x30)"));
+    assert(contains(pr.text, "return _main(a1, a2, a3, in_x29, in_x30);"));
+    assert(!contains(pr.text, "uint32_t main("));
+    assert(!contains(pr.text, "extern uint64_t _main();"));
+  }
+
+  // 2. Positive: collision on _main falls back to fn_main.
+  {
+    CDecl params[1] = {b.make_decl(hex::StringView("_main"), CType::u(64u), nullptr, {}, 0ULL, 0u, false)};
+    CStmt* stmts[1] = {b.make_return(b.make_const_int(0ULL))};
+    CFuncAst fn{};
+    fn.name = hex::StringView("main");
+    fn.ret_type = CType::i(32u);
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.body = b.make_block(stmts, 1u);
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && pr.text != nullptr);
+    assert(contains(pr.text, "int32_t fn_main(uint64_t _main)"));
+  }
+
+  // 3. Negative: valid C11 int main(void) and int main(int argc, char **argv) stay main.
+  {
+    CStmt* stmts[1] = {b.make_return(b.make_const_int(0ULL))};
+    CFuncAst fn{};
+    fn.name = hex::StringView("main");
+    fn.ret_type = CType::i(32u);
+    fn.body = b.make_block(stmts, 1u);
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && pr.text != nullptr);
+    assert(contains(pr.text, "int32_t main(void)"));
+  }
+  {
+    CDecl params[2] = {
+        b.make_decl(hex::StringView("argc"), CType::custom("int", 32u), nullptr, {}, 0ULL, 0u, false),
+        b.make_decl(hex::StringView("argv"), CType::custom("char", 8u, 2u), nullptr, {}, 0ULL, 0u, false),
+    };
+    CStmt* stmts[1] = {b.make_return(b.make_const_int(0ULL))};
+    CFuncAst fn{};
+    fn.name = hex::StringView("main");
+    fn.ret_type = CType::custom("int", 32u);
+    fn.params = params;
+    fn.param_count = 2u;
+    fn.body = b.make_block(stmts, 1u);
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && pr.text != nullptr);
+    assert(contains(pr.text, "int main(int argc, char** argv)"));
+  }
+}
+
 int main() {
   test_minimal_parens_and_casts();
   test_decl_aggregation_indent_and_linemap();
@@ -580,6 +817,10 @@ int main() {
   test_truncation_and_exact_fit_boundaries();
   test_tight_arena_1mib_truncation_no_nul_realloc_oom();
   test_max_text_bytes_uint32_max_and_real_oom();
+  test_headers_math_stdbool_g_externs_and_trailing_label();
+  test_index_and_field_preserve_pointer_casts();
+  test_call_extern_chained_cast_and_global_local_filters();
+  test_non_c11_main_signature_renamed_and_valid_main_preserved();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;
 }

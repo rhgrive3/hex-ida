@@ -367,7 +367,7 @@ export function wasmInspectBinary(bytes) {
     return noteFallback('binary', 'wasm_exception', err);
   } finally {
     if (handle) {
-      try { ex.hex_image_close(handle); } catch { /* ignore */ }
+      try { ex.hex_image_close(handle); } catch { recordFallback('hex-engine-bridge:catch_L370'); /* ignore */ }
     }
   }
 }
@@ -1358,7 +1358,7 @@ export function classifySectionWasm(sec, hasElfMeta = false) {
   const hasInlineBytes = (sec.bytes && sec.bytes.length > 0) || (sec.data && sec.data.length > 0);
   let hasEmptySize = false;
   if (sec.size != null) {
-    try { hasEmptySize = BigInt(sec.size) <= 0n; } catch {}
+    try { hasEmptySize = BigInt(sec.size) <= 0n; } catch { recordFallback('hex-engine-bridge:catch_L1361'); }
   }
   let hasFileSize = false;
   let fileSize = 0n;
@@ -1856,7 +1856,7 @@ function readBinaryBytesAt(addr, len, { readBytes, fileBytes, sections }) {
         }
         if (size <= 0n) continue;
         const nobits = (classifySectionWasm(sec, false) & HEX_SEC_CLASS_ZEROFILL) !== 0;
-        let fsize = null; if (sec.fileSize != null) { try { fsize = BigInt(sec.fileSize); } catch {} }
+        let fsize = null; if (sec.fileSize != null) { try { fsize = BigInt(sec.fileSize); } catch { recordFallback('hex-engine-bridge:catch_L1859'); } }
         norm.push({ start, end: start + size, size, foff, fsize, nobits });
       }
       NORMALIZED_SECTIONS_CACHE.set(sections, norm);
@@ -1880,7 +1880,7 @@ function readBinaryBytesAt(addr, len, { readBytes, fileBytes, sections }) {
     try {
       const b = readBytes(addr, len);
       if (b && b.length > 0) return b instanceof Uint8Array ? b : new Uint8Array(b);
-    } catch {}
+    } catch { recordFallback('hex-engine-bridge:catch_L1883'); }
   }
   return null;
 }
@@ -2008,7 +2008,7 @@ function readCStringFromBinary(addr, { fileBytes, elfInfo, sections, readBytes, 
         const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
         return formatCStringBytes(u8, 0, u8.length, escape);
       }
-    } catch {}
+    } catch { recordFallback('hex-engine-bridge:catch_L2007'); }
   }
   return null;
 }
@@ -2309,7 +2309,7 @@ export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
             };
           }
         }
-      } catch {
+      } catch { recordFallback('hex-engine-bridge:catch_L2308');
         // Fall through to JS fallback
       }
     }
@@ -2458,7 +2458,7 @@ export function scanArm64EntryArgRegs(bytes) {
             isTailThunk: ((packed >>> 17) & 1) !== 0,
           };
         }
-      } catch {
+      } catch { recordFallback('hex-engine-bridge:catch_L2457');
         // Fall through to JS fallback
       }
     }
@@ -2797,7 +2797,7 @@ function resolveThinWrapperArgSpec(startAddr, initialBytes, { symbolFor, readByt
     visited.add(next.target);
     let nextSym = null;
     if (typeof symbolFor === 'function') {
-      try { nextSym = symbolFor(next.target) || null; } catch {}
+      try { nextSym = symbolFor(next.target) || null; } catch { recordFallback('hex-engine-bridge:catch_L2796'); }
     }
     if (nextSym && !resolvedTargetSym) resolvedTargetSym = nextSym;
     if (nextSym) {
@@ -3012,7 +3012,7 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
             const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
             return { vaLo: sliceStart, vaHi: sliceStart + BigInt(u8.length), bytes: u8 };
           }
-        } catch {}
+        } catch { recordFallback('hex-engine-bridge:catch_L3009'); }
       }
       return null;
     };
@@ -3065,7 +3065,7 @@ function resolveObjcIvarGlobals(text, symbolFor) {
     const hex = m[1];
     if (replacements.has(hex)) continue;
     let rawSym = null;
-    try { rawSym = symbolFor(BigInt(`0x${hex}`)); } catch {}
+    try { rawSym = symbolFor(BigInt(`0x${hex}`)); } catch { recordFallback('hex-engine-bridge:catch_L3062'); }
     const ivar = extractObjcIvarLabel(rawSym);
     if (ivar) replacements.set(hex, ivar);
   }
@@ -3690,7 +3690,7 @@ export function replaceVoidTailReturn(text, oldCall, newCall, tailRetStmt) {
             }
           }
         }
-      } catch {
+      } catch { recordFallback('hex-engine-bridge:catch_L3687');
         // Fall through to JS fallback
       }
     }
@@ -4356,7 +4356,52 @@ function escapeCStringLiteral(bytes) {
 // `extern unsigned char unk_<hex>[];` on its own line above the signature.
 const IR_V2_UNK_EXTERN_LINE_RE = /^extern unsigned char (unk_[0-9a-fA-F]+)\[\];$/;
 
-export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, readBytes } = {}) {
+// The stack-protector prologue/epilogue loads the canary through a GOT slot:
+// `*(void**)((uint8_t*)unk_<page> + <off>)`. A GLOB_DAT slot is filled by the
+// loader, so its file bytes are not its value and the page cannot be copied.
+// For the one libc symbol whose slot value is simply `&__stack_chk_guard`,
+// name the symbol instead of materializing the page. Any other slot, or a
+// slot whose relocation is not an addend-0 GLOB_DAT of that symbol, is left
+// for the caller to reject.
+const IR_V2_GOT_SLOT_LOAD_RE = /\*\(void\*\*\)\(\(uint8_t\*\)(unk_[0-9a-fA-F]+) \+ (0x[0-9a-fA-F]+|\d+)\)/g;
+const IR_V2_STACK_GUARD_SYMBOL = '__stack_chk_guard';
+const R_AARCH64_GLOB_DAT = 1025;
+
+function rewriteIrV2StackGuardGotLoads(inputText, fileBytes) {
+  if (!fileBytes || !inputText.includes('unk_')) return null;
+  const relocs = parseElf64SectionsAndSyms(fileBytes)?.symbolRelocs;
+  if (!(relocs instanceof Map) || relocs.size === 0) return null;
+  let replaced = 0;
+  const rewritten = inputText.replace(IR_V2_GOT_SLOT_LOAD_RE, (whole, ident, off) => {
+    const slot = BigInt('0x' + ident.slice(4)) + BigInt(off);
+    const rel = relocs.get(slot);
+    if (!rel || rel.name !== IR_V2_STACK_GUARD_SYMBOL || rel.type !== R_AARCH64_GLOB_DAT || rel.addend !== 0n) return whole;
+    replaced += 1;
+    return `(void*)&${IR_V2_STACK_GUARD_SYMBOL}`;
+  });
+  if (replaced === 0) return null;
+  const lines = rewritten.split('\n');
+  let insertAt = 0;
+  while (insertAt < lines.length) {
+    const trimmed = lines[insertAt].trim();
+    if (trimmed === '' || trimmed.startsWith('#include ') || trimmed.startsWith('#define ') || trimmed.startsWith('typedef ')) {
+      insertAt += 1;
+      continue;
+    }
+    break;
+  }
+  lines.splice(insertAt, 0, `extern unsigned long ${IR_V2_STACK_GUARD_SYMBOL};`);
+  return { text: lines.join('\n'), addedLines: 1 };
+}
+
+export function materializeIrV2UnkGlobals(inputText, opts = {}) {
+  const guard = typeof inputText === 'string' ? rewriteIrV2StackGuardGotLoads(inputText, opts?.fileBytes) : null;
+  if (!guard) return materializeIrV2UnkGlobalsCore(inputText, opts);
+  const mat = materializeIrV2UnkGlobalsCore(guard.text, opts);
+  return { ...mat, addedLines: (mat.addedLines || 0) + guard.addedLines };
+}
+
+function materializeIrV2UnkGlobalsCore(inputText, { fileBytes, sections, readBytes } = {}) {
   if (typeof inputText !== 'string' || !/\bunk_[0-9a-fA-F]+\b/.test(inputText)) {
     return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
   }
@@ -5038,6 +5083,19 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
   };
 }
 
+// A callee-saved register (x19..x30, d8..d15) is never an argument. IR v2
+// prints one as an `in_x<N>` / `in_v<N>` parameter when it could not prove
+// that the entry value is only spilled and reloaded (for example when a
+// pointer into the frame reaches a call). Such a signature does not match the
+// original function: callers pass fewer arguments, so the result is not a
+// faithful replacement and the JS engine decides instead.
+const IR_V2_CALLEE_SAVED_INPUT_RE = /\bin_(?:x(?:19|2\d|30)|v(?:8|9|1[0-5]))\b/;
+export function irV2SignatureLeaksCalleeSavedInputs(text) {
+  if (typeof text !== 'string') return false;
+  const sig = /^[^\n]*\([^\n]*\)[ \t]*\n\{/m.exec(text);
+  return Boolean(sig) && IR_V2_CALLEE_SAVED_INPUT_RE.test(sig[0]);
+}
+
 // Applies a materializeIrV2UnkGlobals() result to an IR v2 postprocess
 // result. Every line the materializer adds or removes is above the signature
 // line, so the linemap shifts uniformly by the net `addedLines`, which can be
@@ -5167,7 +5225,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       const hex = m[1];
       if (resolvedHexes.has(hex)) continue;
       let rawSym = null;
-      try { rawSym = symbolFor(BigInt(`0x${hex}`)); } catch {}
+      try { rawSym = symbolFor(BigInt(`0x${hex}`)); } catch { recordFallback('hex-engine-bridge:catch_L4412'); }
       const norm = normalizeLibcSymbolName(rawSym);
       if (norm) resolvedHexes.set(hex, WASM_GENERAL_LIBC_SPECS[norm]);
     }
@@ -5683,7 +5741,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
         const isSelfCall = baseAddr > 0n && callAddr === baseAddr && Boolean(outerName);
         let rawSym = null;
         if (!isSelfCall && typeof symbolFor === 'function') {
-          try { rawSym = symbolFor(callAddr); } catch {}
+          try { rawSym = symbolFor(callAddr); } catch { recordFallback('hex-engine-bridge:catch_L4928'); }
         }
         if (!isSelfCall && !rawSym && elfInfoShared?.globalFuncSyms?.has(callAddr)) {
           rawSym = elfInfoShared.globalFuncSyms.get(callAddr);
@@ -6086,7 +6144,7 @@ export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBy
       const gAddr = BigInt(`0x${hex}`);
       let rawSym = null;
       if (typeof symbolFor === 'function') {
-        try { rawSym = symbolFor(gAddr); } catch {}
+        try { rawSym = symbolFor(gAddr); } catch { recordFallback('hex-engine-bridge:catch_L5331'); }
       }
       const inExecSec = isCodeSectionAddr(gAddr);
       const isElfFuncSym = Boolean(elfInfoShared && elfInfoShared.syms.has(gAddr));
@@ -6900,7 +6958,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
       try {
         const n = sanitizeSymbol(notes.nameOf(addrBig) ?? notes.nameOf(addrFallbackKey));
         if (n) funcNameOverride = n;
-      } catch {}
+      } catch { recordFallback('hex-engine-bridge:catch_L6145'); }
     }
     if (notes.names instanceof Map) {
       for (const [k, v] of notes.names.entries()) {
@@ -6921,7 +6979,7 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
       try {
         const rt = sanitizeType(notes.typeOf(addrBig, 'ret') ?? notes.typeOf(addrFallbackKey, 'ret'));
         if (rt) retTypeOverride = rt;
-      } catch {}
+      } catch { recordFallback('hex-engine-bridge:catch_L6166'); }
     }
     if (notes.types instanceof Map) {
       const addrKeys = new Set([String(addrBig), `0x${addrBig.toString(16)}`, addrBig.toString(16)]);
@@ -7458,6 +7516,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
       : null;
     const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
+    if (post.bypassedForIrV2 && irV2SignatureLeaksCalleeSavedInputs(post.text)) return noteFallback('decompile', 'ir_v2_callee_saved_input');
     if (post.bypassedForIrV2 && /\bunk_[0-9a-fA-F]+\b/.test(post.text)) {
       const mat = materializeIrV2UnkGlobals(post.text, { fileBytes, sections, readBytes });
       if (mat.unresolvedRelocations || mat.unresolvedUnkCount > 0) return noteFallback('decompile', mat.unresolvedRelocations ? 'ir_v2_unresolved_global_relocation' : 'ir_v2_unresolved_unk_global');
@@ -8202,7 +8261,7 @@ export function wasmRunResidentIrAndOptimize({
     if (handle) {
       try {
         ex.hex_ir_release(handle);
-      } catch {
+      } catch { recordFallback('hex-engine-bridge:catch_L7442');
         // Ignore cleanup failure
       }
     }
@@ -9322,7 +9381,7 @@ export function wasmCreateArm64ProgramScanSession(opts = {}) {
             } finally {
               try {
                 ex.hex_engine_scratch_reset();
-              } catch {
+              } catch { recordFallback('hex-engine-bridge:catch_L8562');
                 // ignore scratch reset failure after trap
               }
             }
@@ -9458,7 +9517,7 @@ export function rewriteTypedPointersWasm(text, readableMode = false) {
   } finally {
     try {
       ex.hex_engine_scratch_reset();
-    } catch {
+    } catch { recordFallback('hex-engine-bridge:catch_L8698');
       // ignore scratch reset failure during cleanup
     }
   }

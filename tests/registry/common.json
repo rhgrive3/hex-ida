@@ -1004,6 +1004,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/expr-magic-division-evicted.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/fe-sweep-r1-track-01.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -19376,6 +19381,11 @@
     },
     {
       "path": "tests/wasm-phase9-ida-expr-full-parity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-reexec-ptr-shadow-uint64.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

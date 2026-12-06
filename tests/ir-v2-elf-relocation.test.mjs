@@ -132,3 +132,54 @@ test('GLOB_DAT slot inside the copied range fails closed instead of copying its 
   assert.equal(out.unresolvedRelocations, true);
   assert.equal(out.text, got);
 });
+
+function makeGuardGotElf({ symbolName = '__stack_chk_guard', relocType = 1025, addend = 0 } = {}) {
+  const bytes = makeElf();
+  const dv = new DataView(bytes.buffer);
+  // One R_AARCH64 symbol relocation at 0x2008 (symbol 1), named through sections 4/5.
+  dv.setUint16(60, 6, true);
+  dv.setUint32(0x100 + 3 * 64 + 40, 4, true);
+  dv.setBigUint64(0x400, 0x2008n, true);
+  dv.setBigUint64(0x408, (1n << 32n) | BigInt(relocType), true);
+  dv.setBigInt64(0x410, BigInt(addend), true);
+  const sh4 = 0x100 + 4 * 64;
+  dv.setUint32(sh4 + 4, 11, true);
+  dv.setBigUint64(sh4 + 24, 0x440n, true);
+  dv.setBigUint64(sh4 + 32, 48n, true);
+  dv.setUint32(sh4 + 40, 5, true);
+  dv.setBigUint64(sh4 + 56, 24n, true);
+  const sh5 = 0x100 + 5 * 64;
+  dv.setUint32(sh5 + 4, 3, true);
+  dv.setBigUint64(sh5 + 24, 0x480n, true);
+  dv.setBigUint64(sh5 + 32, 32n, true);
+  dv.setUint32(0x458, 1, true);
+  bytes.set([...symbolName].map((ch) => ch.charCodeAt(0)), 0x481);
+  return bytes;
+}
+const guardGot = 'uint64_t f(void) { void* g = *(void**)((uint8_t*)unk_2000 + 0x8); return *(uint64_t*)g; }';
+
+test('stack-protector GOT slot load names __stack_chk_guard instead of copying the GLOB_DAT page', () => {
+  const out = materializeIrV2UnkGlobals(guardGot, { fileBytes: makeGuardGotElf() });
+  assert.notEqual(out.unresolvedRelocations, true);
+  assert.equal(out.unresolvedUnkCount, 0);
+  assert.equal(out.addedLines, 1);
+  assert.match(out.text, /^extern unsigned long __stack_chk_guard;\n/);
+  assert.match(out.text, /void\* g = \(void\*\)&__stack_chk_guard;/);
+  assert.doesNotMatch(out.text, /unk_2000 \+ 0x8/);
+});
+
+test('only an addend-0 GLOB_DAT of __stack_chk_guard is rewritten; every other GOT slot stays fail-closed', () => {
+  for (const options of [
+    { symbolName: 'guard' },
+    { symbolName: '__stack_chk_guard', addend: 8 },
+    { symbolName: '__stack_chk_guard', relocType: 1026 },
+  ]) {
+    const out = materializeIrV2UnkGlobals(guardGot, { fileBytes: makeGuardGotElf(options) });
+    assert.equal(out.unresolvedRelocations, true, JSON.stringify(options));
+    assert.equal(out.text, guardGot);
+  }
+  // A different slot of the same page is not the guard slot.
+  const other = 'uint64_t f(void) { void* g = *(void**)((uint8_t*)unk_2000 + 0x10); return *(uint64_t*)g; }';
+  const out = materializeIrV2UnkGlobals(other, { fileBytes: makeGuardGotElf() });
+  assert.doesNotMatch(out.text, /__stack_chk_guard/);
+});

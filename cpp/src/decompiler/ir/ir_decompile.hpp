@@ -51,6 +51,8 @@ struct IrV2Inputs {
   const char* raw_name = nullptr;
   uint32_t raw_name_len = 0u;
   const hex::til::TilView* til = nullptr;
+  bool (*read_mem)(void* user, uint64_t addr, uint32_t size, uint8_t* out) = nullptr;
+  void* read_mem_user = nullptr;
 };
 
 struct IrV2Result {

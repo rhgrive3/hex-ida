@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 #include "../include/hex_abi.hpp"
 #include "../src/decompiler/ir/arm64_decode.hpp"
@@ -656,6 +657,39 @@ static void test_large_function_over_512_words() {
 }
 
 
+static void test_float_return_with_x0_residue_ssa() {
+  // he-035-O2: running float max over a pointer cursor in x0; the -10000.0f
+  // constant is built in w0/w2 by MOVZ/MOVK and moved to s0. x0 is residue.
+  {
+    const uint32_t prog[19] = {
+        0x7100003fu, 0x540001cdu, 0x52880002u, 0x8b21c801u, 0x72b8c382u, 0x1e270040u, 0xbd400001u,
+        0x1e212010u, 0x540000a4u, 0x91001000u, 0xeb00003fu, 0x54ffff61u, 0xd65f03c0u, 0x1e204020u,
+        0x17fffffbu, 0x52880000u, 0x72b8c380u, 0x1e270000u, 0xd65f03c0u};
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 19u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 32u);
+    ++g_checks;
+  }
+  // he-035-O0: x0 reloads the loop index for a compare; s0 is reloaded before ret.
+  {
+    const uint32_t prog[34] = {
+        0xd10083ffu, 0xf90007e0u, 0xb90007e1u, 0x52880000u, 0x72b8c380u, 0x1e270000u, 0xbd001be0u,
+        0xb9001fffu, 0x14000013u, 0xb9801fe0u, 0xd37ef400u, 0xf94007e1u, 0x8b000020u, 0xbd400000u,
+        0xbd401be1u, 0x1e202030u, 0x54000044u, 0x14000007u, 0xb9801fe0u, 0xd37ef400u, 0xf94007e1u,
+        0x8b000020u, 0xbd400000u, 0xbd001be0u, 0xb9401fe0u, 0x11000400u, 0xb9001fe0u, 0xb9401fe1u,
+        0xb94007e0u, 0x6b00003fu, 0x54fffd6bu, 0xbd401be0u, 0x910083ffu, 0xd65f03c0u};
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 34u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 32u);
+    ++g_checks;
+  }
+  // Negative: a pointer cursor with an untouched v0 stays an integer return.
+  {
+    const uint32_t prog[2] = {enc_add_imm(true, false, 0u, 0u, 4u), enc_ret()};
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 2u);
+    assert(fn.has_ret_val && !fn.ret_is_fp);
+    ++g_checks;
+  }
+}
+
 static void test_scalar_advsimd_fabd_and_cvt_ssa() {
   // 1. fabd s0, s1, s0; ret -> OP_FP_SUB + OP_FP_ABS, ret_is_fp=true, width=32
   {
@@ -790,7 +824,113 @@ static void test_scalar_advsimd_fabd_and_cvt_ssa() {
   }
 }
 
+// Adapted from #9995: exercise semantics rather than obsolete decoder enums
+// or exact optimized expression shapes. Keep checks active under NDEBUG.
+static void test_rescued_instruction_ssa() {
+  const auto require = [](bool ok) {
+    if (!ok) {
+      std::fputs("rescued instruction SSA regression failed\n", stderr);
+      std::abort();
+    }
+  };
+  const auto build = [&](const uint32_t* words, uint32_t count, bool optimize) {
+    hex::Arena arena;
+    arena.init_fixed(g_buf1, sizeof(g_buf1));
+    SsaBuildOptions opts{};
+    opts.run_optimize = optimize;
+    SsaFunction fn{};
+    require(build_and_optimize_arm64_ssa(arena, words, count, kBase, &opts, &fn) == HEX_OK);
+    return fn;
+  };
+  const auto has = [](const SsaFunction& fn, IrOp op, int subop = -1) {
+    for (uint32_t i = 0; i < fn.num_insts; ++i)
+      if (!fn.insts[i].dead && fn.insts[i].op == op &&
+          (subop < 0 || fn.insts[i].subop == subop)) return true;
+    return false;
+  };
+  const uint32_t ret = enc_ret();
+  {
+    // Conditional comparison consumes previous flags and supplies its own NZCV fallback.
+    const uint32_t words[] = {0xeb01001fu, 0xfa430044u, 0x54000061u,
+                              0xd2800020u, ret, 0xd2800040u, ret};
+    const SsaFunction fn = build(words, 7u, false);
+    bool found = false;
+    for (uint32_t i = 0; i < fn.num_insts; ++i) {
+      const IrInst& cc = fn.insts[i];
+      if (cc.op != OP_FLAG_CCMP || cc.dead) continue;
+      require(cc.src0 < fn.num_insts && cc.src1 < fn.num_insts && cc.src2 < fn.num_insts);
+      require(fn.insts[cc.src0].op == OP_FLAG_SUB && fn.insts[cc.src1].op == OP_FLAG_SUB);
+      require(fn.insts[cc.src2].op == OP_CONST && fn.insts[cc.src2].imm == 4u);
+      found = true;
+    }
+    require(found);
+  }
+  {
+    // The flag slot must merge the comparison on only one incoming path.
+    const uint32_t words[] = {0xeb01001fu, 0x54000042u, 0xfa433848u, 0x54000060u,
+                              0xd2800020u, ret, 0xd2800040u, ret};
+    const SsaFunction fn = build(words, 8u, false);
+    bool found = false;
+    for (uint32_t i = 0; i < fn.num_insts; ++i) {
+      const IrInst& phi = fn.insts[i];
+      if (phi.op != OP_PHI || phi.slot != kSlotFlags || phi.phi_cnt != 2u) continue;
+      require(phi.phi_off + phi.phi_cnt <= fn.num_phi_args);
+      bool comparison = false, conditional = false;
+      for (uint32_t j = 0; j < phi.phi_cnt; ++j) {
+        const uint32_t value = fn.phi_args[phi.phi_off + j].val;
+        require(value < fn.num_insts);
+        comparison |= fn.insts[value].op == OP_FLAG_SUB;
+        conditional |= fn.insts[value].op == OP_FLAG_CCMP;
+      }
+      found |= comparison && conditional;
+    }
+    require(found);
+  }
+  {
+    const uint32_t words[] = {0x9b227c20u, ret};
+    const SsaFunction fn = build(words, 2u, false);
+    require(has(fn, OP_MUL) && has(fn, OP_SEXT));
+  }
+  {
+    const uint32_t words[] = {0x9ba20c20u, ret};
+    const SsaFunction fn = build(words, 2u, false);
+    require(has(fn, OP_MUL) && has(fn, OP_ZEXT) && has(fn, OP_ADD));
+  }
+  {
+    const uint32_t words[] = {0x9b427c20u, ret};
+    require(has(build(words, 2u, false), OP_MULH, 2));
+    const uint32_t unsigned_words[] = {0x9bc27c20u, ret};
+    require(has(build(unsigned_words, 2u, false), OP_MULH, 1));
+  }
+  {
+    const uint32_t words[] = {0x9eaf0000u, 0x9eae0000u, ret};
+    const SsaFunction fn = build(words, 3u, true);
+    require(has(fn, OP_NEON_INTRINSIC, IR_NEON_UMOV_PROVEN_GP));
+    require(!has(fn, OP_NEON_INTRINSIC, IR_NEON_LANE_INS_GEN));
+  }
+  {
+    const uint32_t words[] = {0x1e18e000u, ret};
+    const SsaFunction fn = build(words, 2u, false);
+    require(has(fn, OP_FP_MUL) && has(fn, OP_FP_FCVTZS));
+  }
+  {
+    const uint32_t words[] = {0xd50339bfu, 0xf9400020u, ret};
+    const SsaFunction fn = build(words, 3u, false);
+    bool found = false;
+    for (uint32_t i = 0; i < fn.num_insts; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (ins.op != OP_MEM_LOAD || ins.mem_token >= fn.num_insts) continue;
+      const IrInst& barrier = fn.insts[ins.mem_token];
+      found |= barrier.op == OP_SYS_INTRINSIC && barrier.subop == IR_SYS_BARRIER &&
+               barrier.imm == 0xd50339bfULL;
+    }
+    require(found);
+  }
+  ++g_checks;
+}
+
 int main() {
+  test_rescued_instruction_ssa();
   test_straightline_alu_and_opt();
   test_branch_and_loop();
   test_irreducible_cfg_two_entry_loop();
@@ -799,6 +939,7 @@ int main() {
   test_simd_pac_atomic_sys_trap_switch();
   test_large_function_over_512_words();
   test_scalar_advsimd_fabd_and_cvt_ssa();
+  test_float_return_with_x0_residue_ssa();
   // P1-2 regression 1: exact counterexample add x0, x1, #1; cbz x0, L; fmov d0, d1; ret; L: fmov d0, d2; ret
   {
     const uint32_t prog[] = {
@@ -871,6 +1012,128 @@ int main() {
     };
     const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 2u);
     assert(!fn.has_ret_val && !fn.ret_is_fp);
+    ++g_checks;
+  }
+
+  // CFG-diamond OP_PHI verification for DEC_SIMD_UNOP, DEC_SIMD_LANE (UMOV & INS), and DEC_SIMD_TBL
+  {
+    auto has_phi_slot = [](const SsaFunction& fn, uint32_t slot) {
+      for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+        if (!fn.insts[i].dead && fn.insts[i].op == OP_PHI && fn.insts[i].slot == slot) return true;
+      }
+      return false;
+    };
+
+    // (a) DEC_SIMD_UNOP diamond: cbz x0, +2; neg v0.4s, v0.4s; b +2; abs v0.4s, v0.4s; umov w0, v0.s[0]; ret
+    const uint32_t unop_diamond[] = {
+        0xB4000060u,  // cbz x0, +12 (word 3)
+        0x6EA0B800u,  // neg v0.4s, v0.4s
+        0x14000002u,  // b +8 (word 4)
+        0x4EA0B800u,  // abs v0.4s, v0.4s
+        0x0E043C00u,  // umov w0, v0.s[0]
+        enc_ret(),
+    };
+    const SsaFunction fn_unop = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), unop_diamond, 6u);
+    assert(has_phi_slot(fn_unop, reg_slot_vec(0u)));
+    ++g_checks;
+
+    // (b) DEC_SIMD_LANE (UMOV -> GP PHI, INS -> VEC PHI). The UMOV source is a
+    // computed vector: a UMOV straight from a live-in Q register fails closed.
+    const uint32_t lane_diamond[] = {
+        0xB4000080u,  // cbz x0, +16 (word 4)
+        0x6EA0B821u,  // neg v1.4s, v1.4s
+        0x0E043C20u,  // umov w0, v1.s[0]
+        0x14000002u,  // b +8 (word 5 -> ret)
+        0x52800020u,  // mov w0, #1
+        enc_ret(),
+    };
+    const SsaFunction fn_umov = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), lane_diamond, 6u);
+    assert(has_phi_slot(fn_umov, reg_slot_gp(0u)));
+    ++g_checks;
+
+    const uint32_t ins_diamond[] = {
+        0xB4000060u,  // cbz x0, +12 (word 3)
+        0x4E0C1C20u,  // ins v0.s[1], w1
+        0x14000002u,  // b +8 (word 4)
+        0x4E0C1C40u,  // ins v0.s[1], w2
+        0x0E043C00u,  // umov w0, v0.s[0]
+        enc_ret(),
+    };
+    const SsaFunction fn_ins = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), ins_diamond, 6u);
+    assert(has_phi_slot(fn_ins, reg_slot_vec(0u)));
+    ++g_checks;
+
+    // (c) DEC_SIMD_TBL diamond: cbz x0, +2; tbl v0.16b, {v1.16b}, v2.16b; b +2; tbl v0.16b, {v1.16b}, v3.16b; umov w0, v0.s[0]; ret
+    const uint32_t tbl_diamond[] = {
+        0xB4000060u,  // cbz x0, +12 (word 3)
+        0x4E020020u,  // tbl v0.16b, {v1.16b}, v2.16b
+        0x14000002u,  // b +8 (word 4)
+        0x4E030020u,  // tbl v0.16b, {v1.16b}, v3.16b
+        0x0E043C00u,  // umov w0, v0.s[0]
+        enc_ret(),
+    };
+    const SsaFunction fn_tbl = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), tbl_diamond, 6u);
+    assert(has_phi_slot(fn_tbl, reg_slot_vec(0u)));
+    ++g_checks;
+  }
+
+  // Out-of-range conditional branch materializes synthetic TERM_TAILCALL exit block.
+  {
+    const uint32_t prog[] = {
+        enc_cbz(true, 0u, 20),   // 0: cbz x0, +0x50 (out of range!)
+        enc_movz(true, 0u, 1u),  // 1: x0 = 1
+        enc_ret(),               // 2: ret
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 3u);
+    assert(fn.num_blocks == 3u);
+    assert(fn.terms[0].op == TERM_COND_ZERO);
+    assert(fn.terms[0].succ_true == 2);
+    assert(fn.terms[0].succ_false == 1);
+    assert(fn.terms[2].op == TERM_TAILCALL);
+    assert(fn.insts[fn.terms[2].val].op == OP_TAILCALL);
+    assert(fn.insts[fn.terms[2].val].imm == fn.base_addr + 20ULL * 4ULL);
+    ++g_checks;
+  }
+
+  // Inline .text AArch64 PIC jump table recovers TERM_SWITCH; invalid out-of-range entry fails closed.
+  {
+    // Layout at 0x1000:
+    //  0: cmp w0, #2          (0x7100081f)
+    //  1: b.hi #10 (-> 11)    (0x54000148)
+    //  2: adr x9, #24 (-> 8)  (0x100000c9)  [table at word 8 = 0x1020]
+    //  3: adr x10, #12 (-> 6) (0x1000006a)  [base_pc at word 6 = 0x1018]
+    //  4: ldrb w11, [x9, x0]  (0x3860692b)
+    //  5: add x10, x10, x11, lsl #2 (0x8b0b094a)
+    //  6: br x10              (0xd61f0140)
+    //  7: nop                 (0xd503201f)
+    //  8: .byte 2, 4, 6, 0    (0x00060402)  -> targets: 6+2=8? Wait: 6+3=9, 6+5=11, 6+7=13
+    // Let's use targets 9, 11, 13 from base_pc=word 6: offsets 3, 5, 7 -> 0x00070503!
+    const uint32_t jtbl_ok[] = {
+        0x7100081Fu,  // 0: cmp w0, #2
+        0x540001C8u,  // 1: b.hi +14 (-> 15: default)
+        0x100000C9u,  // 2: adr x9, +24 (-> 8: table)
+        0x1000006Au,  // 3: adr x10, +12 (-> 6: base_pc = word 6)
+        0x3860692Bu,  // 4: ldrb w11, [x9, x0]
+        0x8B0B094Au,  // 5: add x10, x10, x11, lsl #2
+        0xD61F0140u,  // 6: br x10
+        0xD503201Fu,  // 7: nop
+        0x14070503u,  // 8: .byte 3, 5, 7, 0 -> words 9, 11, 13
+        enc_movz(false, 0u, 10u), enc_ret(),  // 9..10: case 0
+        enc_movz(false, 0u, 20u), enc_ret(),  // 11..12: case 1
+        enc_movz(false, 0u, 30u), enc_ret(),  // 13..14: case 2
+        enc_movz(false, 0u, 99u), enc_ret(),  // 15..16: default
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), jtbl_ok, 17u);
+    assert(fn.terms[1].op == TERM_SWITCH);
+    assert(fn.switch_target_counts && fn.switch_target_counts[1] == 3u);
+    ++g_checks;
+
+    // Negative fail-closed: corrupt entry 2 to point past word_count -> must NOT recover TERM_SWITCH.
+    uint32_t jtbl_bad[17];
+    for (uint32_t i = 0u; i < 17u; ++i) jtbl_bad[i] = jtbl_ok[i];
+    jtbl_bad[8] = 0x14400503u;  // entry 2 = 0x40 -> out of range!
+    const SsaFunction fn_bad = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), jtbl_bad, 17u);
+    assert(fn_bad.terms[1].op == TERM_TAILCALL);
     ++g_checks;
   }
 

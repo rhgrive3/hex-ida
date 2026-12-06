@@ -41,9 +41,12 @@ void emit(std::ostream& generated, const char* name, uint32_t extend) {
 }  // namespace
 
 int main() {
-  char tmp[] = "/tmp/hex-pointer-sext-XXXXXX";
-  if (!mkdtemp(tmp)) return 1;
-  const std::string root(tmp);
+  const char* env_tmp = std::getenv("TMPDIR");
+  std::string base_tmp = (env_tmp && env_tmp[0] != '\0') ? env_tmp : "/tmp";
+  while (base_tmp.size() > 1u && base_tmp.back() == '/') base_tmp.pop_back();
+  std::string tmp_tmpl = base_tmp + "/hex-pointer-sext-XXXXXX";
+  if (!mkdtemp(tmp_tmpl.data())) return 1;
+  const std::string root(tmp_tmpl);
   const std::string source = root + "/generated.c";
   const std::string binary = root + "/test";
   std::ofstream generated(source);

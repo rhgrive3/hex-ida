@@ -156,7 +156,7 @@ export async function buildRecognitionState({
       const propagated = await knowledge?.propagate?.(ranked[i].function, { threshold: 0.84, ambiguityWindow: 0.035 });
       if (propagated?.propagated) { ranked[i].knowledge = propagated; knowledgeMatches++; }
       else if (propagated?.ambiguous || propagated?.truncated) knowledgeAmbiguous++;
-    } catch { /* local knowledge must never block binary analysis */ }
+    } catch { recordFallback('app:catch_L159'); /* local knowledge must never block binary analysis */ }
     if ((i & 63) === 63) await Promise.resolve();
   }
   const records = ranked.map((x) => {
@@ -201,7 +201,7 @@ export async function ensureRecognitionState(app, options = {}) {
   const producerController = new AbortController();
   const producerState = { controller: producerController, waiters: 0, settled: false, promise: null };
   const pending = (async () => {
-    try { await app.ensureSwift(); } catch { /* Swift metadata is optional */ }
+    try { await app.ensureSwift(); } catch { recordFallback('app:catch_L204'); /* Swift metadata is optional */ }
     if (producerController.signal.aborted || epoch !== app.backend.gen || sym !== app.symbols || !knowledgeIsCurrent()) return null;
     // Symbol metadata can change while the async state build yields. Pin the
     // generation after optional metadata producers finish and reject any
@@ -332,7 +332,7 @@ export class App {
       }
       // 関数探し（自動解析の前段）が始まった・終わったら、左下の表示も合わせる。
       if (patch && ('symbolsReady' in patch || 'fileInfo' in patch || 'fileLoading' in patch) && this.dom?.stAuto) {
-        try { this._renderAutoAnalysisStatus(); } catch { /* non-fatal */ }
+        try { this._renderAutoAnalysisStatus(); } catch { recordFallback('app:catch_L335'); /* non-fatal */ }
       }
     });
     /* 命令の書き換え（patch.js）。保存を選ぶまでファイルには触らない。 */
@@ -883,7 +883,7 @@ export class App {
     }
     if (replace && this.symbols.renames instanceof Map) {
       for (const k of [...this.symbols.renames.keys()]) {
-        try { this.symbols.rename(BigInt(k), ''); } catch { /* ignore */ }
+        try { this.symbols.rename(BigInt(k), ''); } catch { recordFallback('app:catch_L886'); /* ignore */ }
       }
     }
     let count = 0;
@@ -891,7 +891,7 @@ export class App {
       const addr = Array.isArray(item) ? item[0] : item?.addr;
       const name = Array.isArray(item) ? item[1] : item?.name;
       if (addr == null) continue;
-      try { this.symbols.rename(typeof addr === 'bigint' ? addr : BigInt(addr), name || ''); count++; } catch { /* ignore */ }
+      try { this.symbols.rename(typeof addr === 'bigint' ? addr : BigInt(addr), name || ''); count++; } catch { recordFallback('app:catch_L894'); /* ignore */ }
     }
     return count;
   }
@@ -1375,7 +1375,7 @@ export class App {
    * exact seedの正確さと一覧の網羅性は分離し、全region走査済みの時だけcompleteにする。
    */
   async ensureFunctions(region, onProgress) {
-    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
+    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { recordFallback('app:catch_L1378'); /* best effort */ } }
     // A non-function progress observer must never reach the backend callback:
     // truthy junk (true, {}, []) would be invoked by the backend at the first
     // progress tick and abort discovery with a raw TypeError. Normalize the
@@ -1386,7 +1386,7 @@ export class App {
     const signal = (onProgress && typeof onProgress === 'object' && onProgress.signal) ? onProgress.signal : null;
     if (signal?.aborted) throw appProducerAbortError(signal);
     const epoch=this.backend.gen;
-    if(this.symbolsReady){try{await this.symbolsReady;}catch{/* names are optional */}}
+    if(this.symbolsReady){try{await this.symbolsReady;}catch{ recordFallback('app:catch_L1389');/* names are optional */}}
     if(signal?.aborted) throw appProducerAbortError(signal);
     if(epoch!==this.backend.gen)return null;
     if(this.symbols===EMPTY_INDEX){this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });this.viewer.setSymbols(this.symbols);this.syncSymbolsStore();}
@@ -1482,7 +1482,7 @@ export class App {
 
   /** Build one global ProgramIndex from every executable region. */
   async ensureProgram(onProgress) {
-    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
+    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { recordFallback('app:catch_L1485'); /* best effort */ } }
     const options = (onProgress && typeof onProgress === 'object') ? onProgress : {};
     const progressFn = typeof onProgress === 'function' ? onProgress : (typeof options.onProgress === 'function' ? options.onProgress : null);
     const signal = options.signal || null;
@@ -1522,7 +1522,7 @@ export class App {
     const awaitScanWithSignal = (req) => {
       if (controller.signal.aborted) {
         if (req && typeof req.then === 'function') Promise.resolve(req).catch(() => {});
-        try { req?.cancel?.(); } catch { /* best effort */ }
+        try { req?.cancel?.(); } catch { recordFallback('app:catch_L1525'); /* best effort */ }
         return Promise.reject(makeAbortError(controller.signal));
       }
       if (!req || typeof req.then !== 'function') return Promise.resolve(req);
@@ -1536,7 +1536,7 @@ export class App {
           fn(value);
         };
         const onAbort = () => {
-          try { req.cancel?.(); } catch { /* best effort */ }
+          try { req.cancel?.(); } catch { recordFallback('app:catch_L1539'); /* best effort */ }
           finish(reject, makeAbortError(controller.signal));
         };
         if (controller.signal.aborted) { onAbort(); return; }
@@ -1605,7 +1605,7 @@ export class App {
               if (!controller.signal.aborted && epoch === this.backend.gen) {
                 this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
               }
-            }catch{/* optional signature pack */}
+            }catch{ recordFallback('app:catch_L1608');/* optional signature pack */}
           }
         }
       }
@@ -1632,7 +1632,7 @@ export class App {
    * ファイル単位でキャッシュする。
    */
   async ensureShapes(onProgress) {
-    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
+    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { recordFallback('app:catch_L1635'); /* best effort */ } }
     const progressFn = typeof onProgress === 'function'
       ? onProgress
       : (onProgress && typeof onProgress === 'object' && typeof onProgress.onProgress === 'function' ? onProgress.onProgress : null);
@@ -1671,7 +1671,7 @@ export class App {
    * 文字列と呼び出し関係が要るので、先にそちらを用意してから走る。
    */
   async ensureSchemas(onProgress) {
-    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
+    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { recordFallback('app:catch_L1674'); /* best effort */ } }
     const epoch = this.backend.gen;
     const maxSchemas = normalizeSchemaRecoveryLimit();
     const generation = schemaDependencyGeneration(this);
@@ -1767,7 +1767,7 @@ export class App {
   }
 
   async ensureStrings(onProgress) {
-    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
+    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { recordFallback('app:catch_L1770'); /* best effort */ } }
     // Positional `(onProgress)` is the canonical signature; an options object
     // with an `onProgress` field is tolerated exactly like ensureProgram so a
     // legacy caller can never register a non-function as the backend progress
@@ -1838,7 +1838,7 @@ export class App {
   }
 
   async continueStrings(onProgress) {
-    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
+    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { recordFallback('app:catch_L1841'); /* best effort */ } }
     const progressFn = typeof onProgress === 'function'
       ? onProgress
       : (typeof onProgress === 'object' && typeof onProgress?.onProgress === 'function' ? onProgress.onProgress : null);
@@ -2004,12 +2004,12 @@ export class App {
     const wa = report && typeof report === 'object' ? report.wasmAnalysis : null;
     if (wa && (wa !== this._lastIngestedWasmAnalysis || !this.v6Workbench?._wasmAnalysis)) {
       this._lastIngestedWasmAnalysis = wa;
-      try { this.v6Workbench?.ingestWasmAnalysis?.(wa); } catch { /* non-fatal */ }
+      try { this.v6Workbench?.ingestWasmAnalysis?.(wa); } catch { recordFallback('app:catch_L2007'); /* non-fatal */ }
       try {
         if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
           document.dispatchEvent(new CustomEvent('hex:wasm-analysis-updated'));
         }
-      } catch { /* non-fatal */ }
+      } catch { recordFallback('app:catch_L2012'); /* non-fatal */ }
     }
   }
 
@@ -2029,7 +2029,7 @@ export class App {
       if (funcVa != null && typeof this.v6Workbench.notifyAutoAnalysisUpdate === 'function') {
         this.v6Workbench.notifyAutoAnalysisUpdate();
       }
-    } catch {
+    } catch { recordFallback('app:catch_L2032');
       // Best-effort non-fatal UI refresh.
     }
   }
@@ -2153,7 +2153,7 @@ export class App {
 
   _renderAutoAnalysisStatus(state = this.getAutoAnalysisState()) {
     const model = formatStagedAutoAnalysisStatus(state);
-    try { this.store?.set?.({ autoAnalysisStatus: model }); } catch { /* non-fatal */ }
+    try { this.store?.set?.({ autoAnalysisStatus: model }); } catch { recordFallback('app:catch_L2156'); /* non-fatal */ }
     const wrap = this._ensureAutoAnalysisStatusDom();
     if (!wrap) return model;
     const hasFile = Boolean(this.store?.get?.('fileInfo'));
@@ -2193,7 +2193,7 @@ export class App {
         clearTimeout(this._autoHudPrepareTimer);
         this._autoHudPrepareTimer = setTimeout(() => {
           this._autoHudPrepareTimer = null;
-          try { this._renderAutoAnalysisStatus(); } catch { /* non-fatal */ }
+          try { this._renderAutoAnalysisStatus(); } catch { recordFallback('app:catch_L2196'); /* non-fatal */ }
         }, PREPARE_WINDOW_MS - (Date.now() - this._autoHudOpenedAt) + 50);
         this._autoHudPrepareTimer?.unref?.();
       }
@@ -2499,13 +2499,13 @@ export class App {
               try {
                 const candidateEnd = BigInt(fnObj.end);
                 if (candidateEnd > vaBig) end = candidateEnd;
-              } catch { /* ignore */ }
+              } catch { recordFallback('app:catch_L2502'); /* ignore */ }
             }
             if (end === null && fnObj?.size != null) {
               try {
                 const sz = BigInt(fnObj.size);
                 if (sz > 0n) end = vaBig + sz;
-              } catch { /* ignore */ }
+              } catch { recordFallback('app:catch_L2508'); /* ignore */ }
             }
             if (end === null && typeof this.symbols?.functionAt === 'function') {
               const symFn = this.symbols.functionAt(vaBig);
@@ -2669,9 +2669,9 @@ export class App {
         if (toAdd.length > 0 && typeof this.symbols.addNames === 'function') {
           const added = this.symbols.addNames(toAdd, { source: 'hexsig', confidence: 0.9, confirmed: false });
           if (added > 0) {
-            try { this.viewer?.setSymbols?.(this.symbols); } catch { /* non-fatal */ }
-            try { this.viewer?.invalidate?.(); } catch { /* non-fatal */ }
-            try { this.syncSymbolsStore?.(); } catch { /* non-fatal */ }
+            try { this.viewer?.setSymbols?.(this.symbols); } catch { recordFallback('app:catch_L2672'); /* non-fatal */ }
+            try { this.viewer?.invalidate?.(); } catch { recordFallback('app:catch_L2673'); /* non-fatal */ }
+            try { this.syncSymbolsStore?.(); } catch { recordFallback('app:catch_L2674'); /* non-fatal */ }
           }
         }
         // Only return entries actually reflected in SymbolIndex so _autoNamedFunctions stays consistent.
@@ -2705,7 +2705,7 @@ export class App {
             } else if (typeof this.ensureObjc === 'function') {
               await this.ensureObjc(sliceIndex, { priority: 'background', signal });
             }
-          } catch { /* fail-soft */ }
+          } catch { recordFallback('app:catch_L2708'); /* fail-soft */ }
         }
         if (!isCurrent() || signal?.aborted) return null;
         reportProgress();
@@ -2714,13 +2714,13 @@ export class App {
         if ((regions.length > 0 || hasCustomSwift) && !signal?.aborted && isCurrent()) {
           try {
             await this.ensureSwift?.({ priority: 'background', signal });
-          } catch { /* fail-soft */ }
+          } catch { recordFallback('app:catch_L2717'); /* fail-soft */ }
         }
         if (!isCurrent() || signal?.aborted) return null;
 
-        try { this.viewer?.setSymbols?.(this.symbols); } catch { /* non-fatal */ }
-        try { this.syncSymbolsStore?.(true); } catch { /* non-fatal */ }
-        try { this.updateChrome?.(); } catch { /* non-fatal */ }
+        try { this.viewer?.setSymbols?.(this.symbols); } catch { recordFallback('app:catch_L2721'); /* non-fatal */ }
+        try { this.syncSymbolsStore?.(true); } catch { recordFallback('app:catch_L2722'); /* non-fatal */ }
+        try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2723'); /* non-fatal */ }
         return reportProgress();
       },
       indexStrings: async ({ signal, onProgress } = {}) => {
@@ -2740,8 +2740,8 @@ export class App {
         }
         if (!isCurrent() || signal?.aborted) return null;
         const count = Array.isArray(strings) ? strings.length : 0;
-        try { this.store?.set?.({ stringsReady: true, stringsCount: count }); } catch { /* non-fatal */ }
-        try { this.updateChrome?.(); } catch { /* non-fatal */ }
+        try { this.store?.set?.({ stringsReady: true, stringsCount: count }); } catch { recordFallback('app:catch_L2743'); /* non-fatal */ }
+        try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2744'); /* non-fatal */ }
         return { count };
       },
       indexCallGraph: async ({ signal, onProgress } = {}) => {
@@ -2766,8 +2766,8 @@ export class App {
         const functionCount = this.symbols?.functionCount ?? 0;
         const callCount = program?.callCount ?? this.programScan?.callCount ?? 0;
         const refCount = program?.refCount ?? this.programScan?.refCount ?? 0;
-        try { this.store?.set?.({ programReady: Boolean(program) }); } catch { /* non-fatal */ }
-        try { this.updateChrome?.(); } catch { /* non-fatal */ }
+        try { this.store?.set?.({ programReady: Boolean(program) }); } catch { recordFallback('app:catch_L2769'); /* non-fatal */ }
+        try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2770'); /* non-fatal */ }
         return { functionCount, callCount, refCount };
       },
       rankGoalCandidates: async ({ signal } = {}) => {
@@ -2788,23 +2788,23 @@ export class App {
         }
         if (!isCurrent() || signal?.aborted) return null;
         this.stagedGoalCandidates = candidates;
-        try { this.store?.set?.({ goalCandidates: candidates }); } catch { /* non-fatal */ }
-        try { this.updateChrome?.(); } catch { /* non-fatal */ }
+        try { this.store?.set?.({ goalCandidates: candidates }); } catch { recordFallback('app:catch_L2791'); /* non-fatal */ }
+        try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2792'); /* non-fatal */ }
         return { count: candidates.length, candidates };
       },
       onStageComplete: (stageId, result) => {
         if (!isCurrent()) return;
-        try { this.updateChrome?.(); } catch { /* non-fatal */ }
+        try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2797'); /* non-fatal */ }
         if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
           try {
             document.dispatchEvent(new CustomEvent('hex:auto-analysis-stage', {
               detail: { stage: stageId, result },
             }));
-          } catch { /* non-fatal */ }
+          } catch { recordFallback('app:catch_L2803'); /* non-fatal */ }
         }
-        try { this.scheduleDeltaSave?.(); } catch { /* non-fatal */ }
+        try { this.scheduleDeltaSave?.(); } catch { recordFallback('app:catch_L2805'); /* non-fatal */ }
         if (stageId === 'names' || stageId === 'goals') {
-          try { void this.persistAnalysisSession?.(); } catch { /* non-fatal */ }
+          try { void this.persistAnalysisSession?.(); } catch { recordFallback('app:catch_L2807'); /* non-fatal */ }
         }
       },
     };
@@ -2817,7 +2817,7 @@ export class App {
         this._currentDeltaFingerprint?.(),
         this._buildV6AutoProviders(epoch, sliceIndex),
       );
-    } catch {
+    } catch { recordFallback('app:catch_L2820');
       /* non-fatal */
     }
   }
@@ -2946,7 +2946,7 @@ export class App {
         if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
           document.dispatchEvent(new CustomEvent('hex:symbol-renamed', { detail: { addr } }));
         }
-      } catch { /* non-fatal */ }
+      } catch { recordFallback('app:catch_L2949'); /* non-fatal */ }
       toast(isUndo ? pick('名前の変更を元に戻しました', 'Undid rename') : pick('名前の変更をやり直しました', 'Redid rename'));
       return true;
     }
@@ -3351,7 +3351,7 @@ export class App {
             } else {
               this.patches.add(BigInt(entry.offset), entry.before || [], entry.after || [], meta);
             }
-          } catch { /* ignore invalid/overlapping patch entries */ }
+          } catch { recordFallback('app:catch_L3354'); /* ignore invalid/overlapping patch entries */ }
         }
         this.store.set({ patches: this.patches.list().length });
       }
@@ -3378,7 +3378,7 @@ export class App {
         this.stagedGoalCandidates = Array.isArray(resume.stagedAutoAnalysis.goalCandidatesSummary)
           ? resume.stagedAutoAnalysis.goalCandidatesSummary.slice()
           : [];
-        try { this.store?.set?.({ goalCandidates: this.stagedGoalCandidates }); } catch { /* non-fatal */ }
+        try { this.store?.set?.({ goalCandidates: this.stagedGoalCandidates }); } catch { recordFallback('app:catch_L3381'); /* non-fatal */ }
         const cachedEntries = resume.stagedAutoAnalysis.recoveredNamesSummary?.entries;
         if (Array.isArray(cachedEntries) && cachedEntries.length > 0 && this.symbols && this.symbols !== EMPTY_INDEX && typeof this.symbols.addNames === 'function') {
           const toAdd = [];
@@ -3548,7 +3548,7 @@ export class App {
       this.lastDeltaRestore = restoreInfo;
       this.store.set({ deltaRestored: restoreInfo });
       if (typeof this.onDeltaRestored === 'function') {
-        try { this.onDeltaRestored(restoreInfo); } catch { /* observer isolation */ }
+        try { this.onDeltaRestored(restoreInfo); } catch { recordFallback('app:catch_L3551'); /* observer isolation */ }
       }
       return restoreInfo;
     } catch (error) {
@@ -3621,7 +3621,7 @@ export class App {
     this._deltaReadySlice = sliceIndex;
     const deltaKey = this._currentDeltaKey();
     if (deltaKey) {
-      try { await this.deltaSession.remove(deltaKey); } catch { /* best effort */ }
+      try { await this.deltaSession.remove(deltaKey); } catch { recordFallback('app:catch_L3624'); /* best effort */ }
     }
     if (epoch !== this.backend.gen || sliceIndex !== this.store.get('sliceIndex')) return false;
     this._applyingDelta = true;
@@ -4065,7 +4065,7 @@ export class App {
       const activeRequests = new Set();
       const onProducerAbort = () => {
         for (const req of activeRequests) {
-          try { req?.cancel?.(); } catch { /* ignore */ }
+          try { req?.cancel?.(); } catch { recordFallback('app:catch_L4068'); /* ignore */ }
         }
         activeRequests.clear();
       };
@@ -4096,7 +4096,7 @@ export class App {
         const architecture=sl?.name||sl?.info?.arch||sl?.info?.architecture||null;
         const pointerFormat = sl?.info?.pointerFormat ?? sl?.pointerFormat ?? null;
         const model = await buildObjcRuntimeModel(read, list, { protocolList, categoryList, executableRanges, architecture }, null, imageBase, pointerFormat, { ...producerOptions, executableRanges });
-        if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
+        if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { recordFallback('app:catch_L4099'); /* best effort */ } }
         if (!isCurrent()) throw appProducerAbortError(producerController.signal, 'stale Objective-C metadata');
         model.runtimeIndex = model.runtimeIndex || buildObjcRuntimeIndex(model);
         this.objcModel = model;
@@ -4153,7 +4153,7 @@ export class App {
     const sourceMatches = () => this.backend === capturedBackend && capturedBackend.gen === epoch
       && this.store.get('sliceIndex') === slice && this.store.get('file') === capturedFile
       && this.patches === patches && this.patches?.version === patchVersion;
-    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { /* best effort */ } }
+    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { recordFallback('app:catch_L4156'); /* best effort */ } }
     if (opts.signal?.aborted || !sourceMatches()) throw appProducerAbortError(opts.signal, 'stale Swift source');
     const stamp = this.swiftModelSource;
     if (this.swiftModel && this.swiftRuntime && (stamp?.model !== this.swiftModel || stamp.sourceMatches())) return this.swiftModel;
@@ -4198,7 +4198,7 @@ export class App {
               if (size <= 0n) continue;
               const vmAddr = BigInt(r.vmAddr);
               localRegions.push({ vmAddr, vmEnd: vmAddr + size, fileOffset: BigInt(r.fileOffset) });
-            } catch { /* skip malformed region */ }
+            } catch { recordFallback('app:catch_L4201'); /* skip malformed region */ }
           }
         }
         /** @param {any} addr @param {any} len */
@@ -4254,7 +4254,7 @@ export class App {
           architecture:this.store.get('architecture'),
           execRanges:this.executableRegions(),
         });
-        if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { /* best effort */ } }
+        if (this.analysisBaseSymbolsReady) { try { await this.analysisBaseSymbolsReady; } catch { recordFallback('app:catch_L4257'); /* best effort */ } }
         if (!isCurrent()) throw appProducerAbortError(controller.signal, 'stale Swift metadata');
         const exec = this.executableRegions();
         let names = [];
@@ -4360,7 +4360,7 @@ export class App {
         if (sp.get('ephemeral') === '1' || sp.get('noLocalSave') === '1') return true;
       }
       if (typeof localStorage !== 'undefined' && localStorage.getItem('hex:no-local-save') === '1') return true;
-    } catch { /* ignore storage/URL errors */ }
+    } catch { recordFallback('app:catch_L4363'); /* ignore storage/URL errors */ }
     return false;
   }
 
@@ -4430,9 +4430,9 @@ export class App {
       }
       if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return false;
       let restored = false;
-      try { restored = await this.restoreAnalysisSession(binaryId, index, epoch); } catch { /* non-fatal */ }
+      try { restored = await this.restoreAnalysisSession(binaryId, index, epoch); } catch { recordFallback('app:catch_L4433'); /* non-fatal */ }
       if (!this.sampleOpen) {
-        try { await this.restoreDeltaSession(epoch, index); } catch { /* non-fatal */ }
+        try { await this.restoreDeltaSession(epoch, index); } catch { recordFallback('app:catch_L4435'); /* non-fatal */ }
       }
       if (epoch !== this.backend.gen || this.store.get('sliceIndex') !== index) return false;
       this._startV6AutoAnalysis(epoch, index);

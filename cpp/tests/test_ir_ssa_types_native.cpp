@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <vector>
+#include <cstdlib>
 
 #include "../include/hex_abi.hpp"
 #include "../src/analysis/til_engine.hpp"
@@ -779,6 +780,50 @@ void test_work_budget_cap() {
 // ---------------------------------------------------------------------------
 // 8. Loads through x0, pointer chasing, FP ops, globals, indirect calls
 // ---------------------------------------------------------------------------
+void test_atomic_address_is_not_narrowed_by_w_view() {
+  for (IrOp atomic : {sir::OP_ATOMIC_STORE, sir::OP_ATOMIC_RMW, sir::OP_ATOMIC_CAS}) {
+    for (IrOp extension : {sir::OP_ZEXT, sir::OP_SEXT}) {
+      SsaHarness h;
+      h.fn = SsaFunction{};
+      IrInst insts[5]{};
+      for (IrInst& ins : insts) {
+        ins.width = 64u;
+        ins.reg_class = sir::REG_CLASS_GP;
+        ins.src0 = ins.src1 = ins.src2 = ins.mem_token = kNoVal;
+      }
+      insts[0].op = sir::OP_PARAM;
+      insts[0].imm = 0u;
+      insts[1].op = extension;
+      insts[1].src0 = 0u;
+      insts[1].imm = 32u;
+      insts[2].op = sir::OP_CONST;
+      insts[2].width = 32u;
+      insts[2].imm = 7u;
+      insts[3].op = sir::OP_CONST;
+      insts[3].width = 32u;
+      insts[3].imm = 9u;
+      insts[4].op = atomic;
+      insts[4].width = 32u;
+      insts[4].mem_bytes = 4u;
+      insts[4].src0 = 0u;
+      insts[4].src1 = 2u;
+      if (atomic == sir::OP_ATOMIC_CAS) insts[4].src2 = 3u;
+      h.fn.insts = insts;
+      h.fn.num_insts = 5u;
+      TypeEnv env;
+      env.reset();
+      IrTypeMap map{};
+      const HexStatus status = propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, nullptr, nullptr);
+      if (status != HEX_OK || !is_kind(map, 0u, TypeKind::PTR) || env.get_conflict_count() != 0u) {
+        fprintf(stderr, "atomic address narrowed by W view: op=%u extension=%u\n",
+                     static_cast<unsigned>(atomic), static_cast<unsigned>(extension));
+        std::abort();
+      }
+      ++g_checks;
+    }
+  }
+}
+
 void test_load_makes_base_pointer() {
   const uint32_t prog[] = {
       enc_ldr_x(1u, 0u),       // x1 = *x0            -> x0 pointer
@@ -1306,6 +1351,54 @@ void test_til_mixed_abi_frexp_and_returns() {
   }
 }
 
+void test_neon_vec128_param_and_negative_guards() {
+  TypeEnv env;
+  env.reset();
+  // 1) Positive: ADD V0.4S, V0.4S, V1.4S constrains v0/v1 OP_PARAMs and result to VEC(128).
+  {
+    SsaHarness h;
+    const uint32_t words[] = {0x4EA18400u, enc_str_q(0u, 0u), enc_ret()};
+    h.build(words, 3u);
+    const uint32_t v0 = h.vec_param(0u);
+    const uint32_t v1 = h.vec_param(1u);
+    const uint32_t vadd = h.nth(sir::OP_NEON_INTRINSIC);
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+    assert(is_kind(map, v0, TypeKind::VEC) && map.type_of(v0).bit_width == 128u);
+    assert(is_kind(map, v1, TypeKind::VEC) && map.type_of(v1).bit_width == 128u);
+    assert(is_kind(map, vadd, TypeKind::VEC) && map.type_of(vadd).bit_width == 128u);
+    ++g_checks;
+  }
+
+  // 2) Negative: FADD D0, D0, D1 stays DOUBLE(64), never promoted to VEC(128).
+  {
+    SsaHarness h;
+    const uint32_t words[] = {enc_fadd_d(0u, 0u, 1u), enc_ret()};
+    h.build(words, 2u);
+    const uint32_t d0 = h.vec_param(0u);
+    const uint32_t d1 = h.vec_param(1u);
+    const uint32_t fadd = h.nth(sir::OP_FP_ADD);
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+    assert(is_kind(map, d0, TypeKind::DOUBLE) && map.type_of(d0).bit_width == 64u);
+    assert(is_kind(map, d1, TypeKind::DOUBLE) && map.type_of(d1).bit_width == 64u);
+    assert(is_kind(map, fadd, TypeKind::DOUBLE) && map.type_of(fadd).bit_width == 64u);
+    ++g_checks;
+  }
+
+  // 3) Negative: LD1 {v0.16b}, [x0] does NOT constrain GP pointer x0 to VEC.
+  {
+    SsaHarness h;
+    const uint32_t words[] = {0x4C407000u, enc_str_q(0u, 1u), enc_ret()};
+    h.build(words, 3u);
+    const uint32_t x0 = h.gp_param(0u);
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+    assert(!is_kind(map, x0, TypeKind::VEC));
+    ++g_checks;
+  }
+}
+
 void test_invalid_and_empty() {
   TypeEnv env;
   env.reset();
@@ -1322,6 +1415,7 @@ void test_invalid_and_empty() {
 }  // namespace
 
 int main(void) {
+  test_atomic_address_is_not_narrowed_by_w_view();
   test_user_context_seed_propagation();
   test_fp_return_type_not_applied_to_x0();
   test_til_call_from_call_site_meta();
@@ -1337,6 +1431,7 @@ int main(void) {
   test_call_clobber_stays_unknown();
   test_two_run_determinism();
   test_til_mixed_abi_frexp_and_returns();
+  test_neon_vec128_param_and_negative_guards();
   test_invalid_and_empty();
   printf("test_ir_ssa_types_native: ALL PASS (%u checks)\n", g_checks);
   return 0;

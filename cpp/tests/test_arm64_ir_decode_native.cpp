@@ -593,7 +593,7 @@ static void test_fail_closed_invalid() {
     assert(d_fcvtau.rd == 3u && d_fcvtau.rn == 0u && d_fcvtau.width == 32u);
   }
   must_reject(0x1EA22820u);  // FP FADD with invalid ftype=2
-  must_reject(0x1E224820u);  // FP 2-src unsupported opcode=4
+  must_reject(0x1E229820u);  // FP 2-src unallocated opcode=9
   must_reject(0x1E224020u);  // FCVT S->S (same type invalid)
   must_reject(0x0EE28420u);  // SIMD ADD with Q=0, size=3 (invalid 1D)
   must_reject(0x4E000C20u);  // SIMD DUP with imm5=0 (invalid)
@@ -716,7 +716,8 @@ static void test_advsimd_copy_reserved_sizes() {
   const auto check = [](uint32_t word, bool expected) {
     DecInsn d{};
     const bool got = decode_arm64_word(word, kBase, kBase, kWords, &d);
-    if (got != expected || (got && (d.kind != DEC_NEON_OPAQUE || d.subop != 0u))) {
+    if (got != expected || (got && d.kind != DEC_SIMD_LANE && d.kind != DEC_SIMD_UMOV &&
+                            d.kind != DEC_SIMD_INS_GP && d.kind != DEC_SIMD_INS_ELEM)) {
       std::fprintf(stderr, "unexpected AdvSIMD copy classification: %08x\n", word);
       std::abort();
     }
@@ -728,7 +729,55 @@ static void test_advsimd_copy_reserved_sizes() {
     check(word, true);
 }
 
+static void test_rescued_decode_fields() {
+  const DecInsn cc = must_decode(0xFA490140u);
+  const DecInsn cm = must_decode(0x3A451824u);
+  const DecInsn um = must_decode(0x0E0C3C08u);
+  const DecInsn ins = must_decode(0x4E0A1D20u);
+  const DecInsn ie = must_decode(0x6E0C6441u);
+  const DecInsn ie_ignored_bits = must_decode(0x6E0C6C41u);
+  const DecInsn upper_in = must_decode(0x9EAF00A0u);
+  const DecInsn upper_out = must_decode(0x9EAE0066u);
+  if (cc.kind != DEC_CCMP_REG || cc.width != 64u || cc.rn != 10u || cc.rm != 9u ||
+      cc.subop != 0u || cc.aux != 0u ||
+      cm.kind != DEC_CCMP_IMM || cm.width != 32u || cm.imm_u != 5u ||
+      cm.subop != 1u || cm.aux != 4u || !(cm.flags & DEC_FLAG_INVERT_RM) ||
+      um.kind != DEC_SIMD_UMOV || um.aux != 32u || um.aux2 != 32u ||
+      ins.kind != DEC_SIMD_INS_GP || ins.aux != 16u || ins.aux2 != 32u ||
+      ie.kind != DEC_SIMD_INS_ELEM || ie.aux != 32u || ie.aux2 != 32u || ie.imm_u != 96u ||
+      ie_ignored_bits.imm_u != ie.imm_u ||
+      upper_in.kind != DEC_SIMD_INS_GP || upper_in.aux2 != 64u || upper_in.rn != 5u ||
+      upper_out.kind != DEC_SIMD_UMOV || upper_out.aux2 != 64u || upper_out.rn != 3u)
+    std::abort();
+  must_reject(0xFA490150u);
+}
+
+static void test_barrier_decode() {
+  const DecInsn dmb = must_decode(0xD50339BFu);
+  const DecInsn dsb = must_decode(0xD5033F9Fu);
+  const DecInsn isb = must_decode(0xD5033FDFu);
+  if (dmb.kind != DEC_BARRIER || dmb.subop != 1u || dmb.aux != 9u ||
+      dsb.kind != DEC_BARRIER || dsb.subop != 0u || dsb.aux != 15u ||
+      isb.kind != DEC_BARRIER || isb.subop != 2u || isb.aux != 15u) std::abort();
+}
+
+static void test_fixed_point_inverse_decode() {
+  const DecInsn s = must_decode(0x1E18E000u);
+  const DecInsn u = must_decode(0x9E598000u);
+  const DecInsn edge = must_decode(0x9E580000u);
+  if (s.kind != DEC_FP_CVT_INT || s.subop != FP_FCVTZS || s.width != 32u ||
+      s.aux != 32u || s.imm_u != 8u ||
+      u.kind != DEC_FP_CVT_INT || u.subop != FP_FCVTZU || u.width != 64u ||
+      u.aux != 64u || u.imm_u != 32u ||
+      edge.kind != DEC_FP_CVT_INT || edge.subop != FP_FCVTZS ||
+      edge.imm_u != 64u) std::abort();
+  must_reject(0x1E184000u);
+}
+
 int main() {
+  test_rescued_decode_fields();
+  test_barrier_decode();
+  test_fixed_point_inverse_decode();
   test_advsimd_copy_reserved_sizes();
   test_ir_core_definitions();
   test_calls_branches_and_tailcalls();

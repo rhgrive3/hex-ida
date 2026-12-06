@@ -20,6 +20,7 @@
  */
 
 import { EMPTY_NOTES } from '../../names.js';
+import { recordFallback } from '../../core/wasm-telemetry.js';
 
 export const SESSION_SHARD = 'session_state';
 export const SESSION_SCHEMA_VERSION = 1;
@@ -379,20 +380,20 @@ export class HexDbSessionPersistence {
       this._eventsBound = false;
       return;
     }
-    try { this._eventTarget.removeEventListener('hex:type-changed', this._onTypeChanged); } catch { /* ignore */ }
-    try { this._eventTarget.removeEventListener('hex:notes-attached', this._onNotesAttached); } catch { /* ignore */ }
+    try { this._eventTarget.removeEventListener('hex:type-changed', this._onTypeChanged); } catch { recordFallback('session-persistence:catch_L382'); /* ignore */ }
+    try { this._eventTarget.removeEventListener('hex:notes-attached', this._onNotesAttached); } catch { recordFallback('session-persistence:catch_L383'); /* ignore */ }
     this._eventsBound = false;
   }
 
   _detachStoreSubscriptions() {
     if (typeof this._unsubNotes === 'function') {
-      try { this._unsubNotes(); } catch { /* ignore */ }
+      try { this._unsubNotes(); } catch { recordFallback('session-persistence:catch_L389'); /* ignore */ }
     }
     this._unsubNotes = null;
     this._subscribedNotesRef = null;
 
     if (typeof this._unsubBookmarks === 'function') {
-      try { this._unsubBookmarks(); } catch { /* ignore */ }
+      try { this._unsubBookmarks(); } catch { recordFallback('session-persistence:catch_L395'); /* ignore */ }
     }
     this._unsubBookmarks = null;
     this._subscribedBookmarksRef = null;
@@ -402,7 +403,7 @@ export class HexDbSessionPersistence {
     const notes = this._app?.notes;
     if (notes === this._subscribedNotesRef) return;
     if (typeof this._unsubNotes === 'function') {
-      try { this._unsubNotes(); } catch { /* ignore */ }
+      try { this._unsubNotes(); } catch { recordFallback('session-persistence:catch_L405'); /* ignore */ }
       this._unsubNotes = null;
       this._subscribedNotesRef = null;
     }
@@ -415,7 +416,7 @@ export class HexDbSessionPersistence {
     const bookmarks = this._app?.bookmarks;
     if (bookmarks === this._subscribedBookmarksRef) return;
     if (typeof this._unsubBookmarks === 'function') {
-      try { this._unsubBookmarks(); } catch { /* ignore */ }
+      try { this._unsubBookmarks(); } catch { recordFallback('session-persistence:catch_L418'); /* ignore */ }
       this._unsubBookmarks = null;
       this._subscribedBookmarksRef = null;
     }
@@ -544,7 +545,7 @@ export class HexDbSessionPersistence {
   _emitRestoredEvent(binaryKey, counts) {
     const detail = { binaryKey, counts: { ...counts } };
     if (this._dispatchEventImpl) {
-      try { this._dispatchEventImpl('hex:session-restored', detail); } catch { /* ignore */ }
+      try { this._dispatchEventImpl('hex:session-restored', detail); } catch { recordFallback('session-persistence:catch_L547'); /* ignore */ }
       return;
     }
     if (this._eventTarget && typeof this._eventTarget.dispatchEvent === 'function') {
@@ -552,7 +553,7 @@ export class HexDbSessionPersistence {
         const EvCtor = typeof globalThis.CustomEvent === 'function' ? globalThis.CustomEvent : null;
         const ev = EvCtor ? new EvCtor('hex:session-restored', { detail }) : { type: 'hex:session-restored', detail };
         this._eventTarget.dispatchEvent(ev);
-      } catch { /* ignore */ }
+      } catch { recordFallback('session-persistence:catch_L555'); /* ignore */ }
     }
   }
 
@@ -871,7 +872,7 @@ export class HexDbSessionPersistence {
 
       // Lightweight analysis metadata restore
       if (isPlainObject(snapshot.meta) && this._onRestoreMeta) {
-        try { this._onRestoreMeta(snapshot.meta); } catch { /* ignore */ }
+        try { this._onRestoreMeta(snapshot.meta); } catch { recordFallback('session-persistence:catch_L874'); /* ignore */ }
       }
 
       // Sync restored names to app.symbols and app.viewer
@@ -881,12 +882,12 @@ export class HexDbSessionPersistence {
           for (const [k, name] of restoredNames) {
             const addr = toBigIntSafe(k);
             if (addr != null) {
-              try { symbols.rename(addr, name); } catch { /* ignore */ }
+              try { symbols.rename(addr, name); } catch { recordFallback('session-persistence:catch_L884'); /* ignore */ }
             }
           }
         }
         if (typeof this._app.viewer?.setSymbols === 'function' && symbols) {
-          try { this._app.viewer.setSymbols(symbols); } catch { /* ignore */ }
+          try { this._app.viewer.setSymbols(symbols); } catch { recordFallback('session-persistence:catch_L889'); /* ignore */ }
         }
       }
     } finally {
