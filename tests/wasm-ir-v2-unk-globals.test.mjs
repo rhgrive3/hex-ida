@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyIrV2UnkMaterialization,
+  irV2SignatureLeaksCalleeSavedInputs,
   materializeIrV2UnkGlobals,
   postprocessWasmGeneralC,
 } from '../js/core/hex-engine-bridge.js';
@@ -339,4 +340,19 @@ test('12. applyIrV2UnkMaterialization leaves unchanged text alone', () => {
   applyIrV2UnkMaterialization(post, { text: raw, addedLines: 0 });
   assert.equal(post.text, raw);
   assert.equal(post.addedLines, 0);
+});
+
+test('IR v2 signature that exposes a callee-saved register as an input is detected', () => {
+  const sig = (params) => `#include <stdint.h>\nuint32_t func0(${params})\n{\n    return 0;\n}\n`;
+  assert.equal(irV2SignatureLeaksCalleeSavedInputs(sig('uint64_t a1, uint64_t in_x29, uint64_t in_x30')), true);
+  assert.equal(irV2SignatureLeaksCalleeSavedInputs(sig('void* a1, uint64_t in_x19')), true);
+  assert.equal(irV2SignatureLeaksCalleeSavedInputs(sig('double fa1, double in_v8')), true);
+  // Arguments, and caller-saved registers read before written, are not callee-saved inputs.
+  assert.equal(irV2SignatureLeaksCalleeSavedInputs(sig('uint64_t a1, uint64_t a2')), false);
+  assert.equal(irV2SignatureLeaksCalleeSavedInputs(sig('uint64_t a1, uint64_t in_x9')), false);
+  assert.equal(irV2SignatureLeaksCalleeSavedInputs(sig('double fa1, double in_v16')), false);
+  // Only the signature counts, not a body that happens to mention the name.
+  assert.equal(irV2SignatureLeaksCalleeSavedInputs(
+    '#include <stdint.h>\nuint32_t func0(uint64_t a1)\n{\n    uint64_t in_x29 = 0;\n    return 0;\n}\n'), false);
+  assert.equal(irV2SignatureLeaksCalleeSavedInputs(null), false);
 });

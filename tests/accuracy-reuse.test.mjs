@@ -9,7 +9,7 @@ const current={...run,id:currentRunId,event:'push',head_sha:mainSha,head_branch:
 const pr={merged_at:'2026-12-04',merge_commit_sha:mainSha,base:{ref:'main',repo},
   head:{sha:headSha,ref:'feature',repo}};
 const steps=['Require complete plan, prepare and measurement of every cache miss',
-  'Validate all 24 raw partition results','Recombine canonical pseudoc samples and merge targets',
+  'Verify source projection proof', 'Validate all 24 raw partition results','Recombine canonical pseudoc samples and merge targets',
   'Accuracy regression gate','Current-main baseline regression gate','Upload combined results'].map(name=>({name,conclusion:'success'}));
 const job={id:9,name:'accuracy',status:'completed',conclusion:'success',steps};
 const artifact={id:8,name:'accuracy-results',expired:false,size_in_bytes:100,workflow_run:{head_sha:headSha}};

@@ -179,6 +179,8 @@ test('Phase 3 parity: direct WASM kernels (countIdent, writesAnywhere, replaceId
   assert.equal(writesAnywhereWasm('x0 += 1;', 'x0'), true);
   assert.equal(writesAnywhereWasm('foo(&x0);', 'x0'), true);
   assert.equal(replaceIdentsWasm('x0 = p->x0 + s.x0 + x0;', new Map([['x0', 'v1']])), 'v1 = p->x0 + s.x0 + v1;');
+  const largeMap = new Map([['d0', 'v1'], ...Array.from({ length: 16 }, (_, i) => [`x${i}`, `v${i}`])]);
+  assert.equal(replaceIdentsWasm('return 0xd0;', largeMap), 'return 0xd0;');
   assert.equal(dropRedundantParensWasm('if (((a) + (b)) == (1)) return (x);'), 'if ((a + b) == 1) return x;');
   // Regression (Lane 2): negative literal must NOT be treated as atom (prevents `x-(-1)` -> `x--1`)
   assert.equal(dropRedundantParensWasm('x-(-1)'), 'x-(-1)');

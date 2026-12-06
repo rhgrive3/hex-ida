@@ -593,7 +593,7 @@ static void test_fail_closed_invalid() {
     assert(d_fcvtau.rd == 3u && d_fcvtau.rn == 0u && d_fcvtau.width == 32u);
   }
   must_reject(0x1EA22820u);  // FP FADD with invalid ftype=2
-  must_reject(0x1E224820u);  // FP 2-src unsupported opcode=4
+  must_reject(0x1E229820u);  // FP 2-src unallocated opcode=9
   must_reject(0x1E224020u);  // FCVT S->S (same type invalid)
   must_reject(0x0EE28420u);  // SIMD ADD with Q=0, size=3 (invalid 1D)
   must_reject(0x4E000C20u);  // SIMD DUP with imm5=0 (invalid)
@@ -716,7 +716,7 @@ static void test_advsimd_copy_reserved_sizes() {
   const auto check = [](uint32_t word, bool expected) {
     DecInsn d{};
     const bool got = decode_arm64_word(word, kBase, kBase, kWords, &d);
-    if (got != expected || (got && d.kind != DEC_SIMD_UMOV &&
+    if (got != expected || (got && d.kind != DEC_SIMD_LANE && d.kind != DEC_SIMD_UMOV &&
                             d.kind != DEC_SIMD_INS_GP && d.kind != DEC_SIMD_INS_ELEM)) {
       std::fprintf(stderr, "unexpected AdvSIMD copy classification: %08x\n", word);
       std::abort();

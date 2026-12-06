@@ -104,11 +104,11 @@ function regionForAddress(app, address) {
   try {
     const direct = app?.executableRegionFor?.(BigInt(address));
     if (direct) return direct;
-  } catch { /* derive below */ }
+  } catch { recordFallback('investigation-service:catch_L48'); /* derive below */ }
   const value = BigInt(address);
   return execRegions(app).find((r) => value >= BigInt(r.vmAddr) && value < BigInt(r.vmAddr) + BigInt(r.size)) ?? null;
 }
-function progress(options, value) { try { options?.onProgress?.(value); } catch { /* observer only */ } }
+function progress(options, value) { try { options?.onProgress?.(value); } catch { recordFallback('investigation-service:catch_L52'); /* observer only */ } }
 function priorityOf(options) {
   const value = typeof options?.priority === 'string' ? options.priority : 'user-visible';
   return SCHEDULER_PRIORITIES.has(value) ? value : 'user-visible';
@@ -191,9 +191,9 @@ function waitShared(entry, signal, onLastWaiterAbort = null) {
 
 function requestWithSignal(request, signal) {
   if (!request || typeof request.then !== 'function') return Promise.resolve(request);
-  if (signal?.aborted) { Promise.resolve(request).catch(() => {}); try { request.cancel?.(); } catch { /* best effort */ } return Promise.reject(abortError(signal)); }
+  if (signal?.aborted) { Promise.resolve(request).catch(() => {}); try { request.cancel?.(); } catch { recordFallback('investigation-service:catch_L135'); /* best effort */ } return Promise.reject(abortError(signal)); }
   return new Promise((resolve, reject) => {
-    const onAbort = () => { try { request.cancel?.(); } catch { /* best effort */ } reject(abortError(signal)); };
+    const onAbort = () => { try { request.cancel?.(); } catch { recordFallback('investigation-service:catch_L137'); /* best effort */ } reject(abortError(signal)); };
     signal?.addEventListener('abort', onAbort, { once:true });
     if (signal?.aborted) onAbort();
     Promise.resolve(request).then(resolve, reject).finally(() => signal?.removeEventListener('abort', onAbort));
@@ -876,7 +876,7 @@ export class InvestigationService {
     };
     fn.dispose = () => {
       for (const analyzer of cache.values()) {
-        try { analyzer?.dispose?.(); } catch { /* best-effort cleanup */ }
+        try { analyzer?.dispose?.(); } catch { recordFallback('investigation-service:catch_L752'); /* best-effort cleanup */ }
       }
       cache.clear();
     };
@@ -1169,7 +1169,7 @@ export class InvestigationService {
           candidates: storeCandidates,
         });
       }
-    } catch { /* best-effort evidence store sync */ }
+    } catch { recordFallback('investigation-service:catch_L946'); /* best-effort evidence store sync */ }
     abortIfNeeded(options.signal);
     this.#syncEpoch();
     assertAnalysisBinding(this.app, context.binding);

@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "decompiler/ir/ir_core.hpp"
+#include "hex_abi.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -170,6 +171,65 @@ struct ExprSimplifyConfig {
 };
 
 // Side-table outputs populated by `simplify_ir_expressions` (all optional / nullable).
+template <typename T>
+struct SparseInstMap {
+  static constexpr uint32_t kChunkShift = 6u;
+  static constexpr uint32_t kChunkSize = 1u << kChunkShift;
+
+  uint32_t* idx = nullptr;
+  T** chunks = nullptr;
+  uint32_t count = 0u;
+  uint32_t cap = 0u;
+  uint32_t chunk_cap = 0u;
+
+  bool init(hex::Arena& arena, uint32_t inst_cap) {
+    idx = nullptr;
+    chunks = nullptr;
+    count = 0u;
+    cap = 0u;
+    chunk_cap = 0u;
+    const uint32_t n = inst_cap > 0u ? inst_cap : 1u;
+    const uint32_t cc = (n + kChunkSize - 1u) / kChunkSize + 1u;
+    idx = arena.alloc<uint32_t>(n);
+    chunks = arena.alloc<T*>(cc);
+    T* c0 = arena.alloc<T>(kChunkSize);
+    if (!idx || !chunks || !c0) return false;
+    for (uint32_t i = 0u; i < n; ++i) idx[i] = 0u;
+    for (uint32_t i = 0u; i < cc; ++i) chunks[i] = nullptr;
+    for (uint32_t i = 0u; i < kChunkSize; ++i) c0[i] = T{};
+    chunks[0] = c0;
+    count = 1u;
+    cap = n;
+    chunk_cap = cc;
+    return true;
+  }
+
+  bool set(hex::Arena& arena, uint32_t i, const T& val, bool* out_oom = nullptr) {
+    if (!idx || i >= cap) return true;
+    uint32_t id = idx[i];
+    if (id == 0u) {
+      id = count;
+      const uint32_t ci = id >> kChunkShift;
+      if (ci >= chunk_cap) return false;
+      if (!chunks[ci]) {
+        T* c = arena.alloc<T>(kChunkSize);
+        if (!c) { if (out_oom) *out_oom = true; return false; }
+        for (uint32_t k = 0u; k < kChunkSize; ++k) c[k] = T{};
+        chunks[ci] = c;
+      }
+      ++count;
+      idx[i] = id;
+    }
+    chunks[id >> kChunkShift][id & (kChunkSize - 1u)] = val;
+    return true;
+  }
+
+  const T& get(uint32_t i) const {
+    const uint32_t id = (idx && i < cap) ? idx[i] : 0u;
+    return chunks[id >> kChunkShift][id & (kChunkSize - 1u)];
+  }
+};
+
 struct ExprSimplifyOutputs {
   // Per-block folded terminator comparison (size >= block_count when non-null).
   FoldedCmp* block_cmps = nullptr;
@@ -186,6 +246,16 @@ struct ExprSimplifyOutputs {
   // Per-instruction recovered magic div/mod metadata (including modulo `x % C`).
   MagicDivMatch* magic_divs = nullptr;
   uint32_t magic_div_cap = 0u;
+
+  // Optional sparse storage (used when dense arrays are null).
+  hex::Arena* sparse_arena = nullptr;
+  SparseInstMap<FoldedCmp>* select_cmps_sparse = nullptr;
+  SparseInstMap<PtrAccessInfo>* ptr_accesses_sparse = nullptr;
+  SparseInstMap<MagicDivMatch>* magic_divs_sparse = nullptr;
+  bool sparse_oom = false;
+  // Optional exact discarded successors; caller initializes entries to -1.
+  int32_t* pruned_conditional_targets = nullptr;
+  uint32_t pruned_conditional_cap = 0u;
 };
 
 // Runs the complete freestanding IR expression simplification pipeline:

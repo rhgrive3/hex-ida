@@ -223,18 +223,28 @@ int main() {
   const uint32_t ins_element_extract[] = {0x9e670001u, 0x6e0c0420u, 0x0e0c3c00u, 0xd65f03c0u};
   const uint32_t upper_move[] = {0x9eaf0000u, 0x9eae0000u, 0xd65f03c0u}; // fmov v0.d[1],x0; fmov x0,v0.d[1]
   const uint32_t umov_livein[] = {0x4e183c00u, 0xd65f03c0u};
-  decompile(umov_livein, "umov_livein", false);
+  // umov x0, v0.d[1] of the live-in q0: the parameter is hex_vec128_t, which
+  // AAPCS64 passes in q0. unsigned __int128 would be passed in x0/x1.
+  const std::string umov_livein_c = decompile(umov_livein, "umov_livein");
+  if (umov_livein_c.find("umov_livein(hex_vec128_t ") == std::string::npos ||
+      umov_livein_c.find("(unsigned __int128 ") != std::string::npos) {
+    std::fprintf(stderr, "umov_livein: Q parameter is not hex_vec128_t\n%s\n", umov_livein_c.c_str());
+    std::abort();
+  }
   const uint32_t smov_x[] = {0x9e670000u, 0x4e072c00u, 0xd65f03c0u};  // fmov d0,x0; smov x0,v0.b[3]
   const uint32_t smov_w_to_x[] = {0x9e670000u, 0x0e072c00u, 0x91000400u, 0xd65f03c0u};  // smov w0; add x0,#1
   const uint32_t smov_livein[] = {0x4e072c00u, 0xd65f03c0u};
   const uint32_t smov_q_load[] = {0x3dc00000u, 0x4e072c00u, 0xd65f03c0u};
-  decompile(smov_livein, "smov_livein", false);
-  decompile(smov_q_load, "smov_q_load", false);
+  decompile(smov_livein, "smov_livein", true);
+  // Execute the loaded Q case below for all possible signed byte values.
+  const std::string smov_q_load_c = decompile(smov_q_load, "smov_q_load");
   decompile(fixed_invalid_w, "fixed_invalid_w", false);
 
   decompile(unknown_carry, "unknown_carry", false);
-  decompile(adcs, "adcs", false);
-  decompile(q_mix, "q_mix", false);
+  decompile(adcs, "adcs", true);
+  decompile(q_mix, "q_mix", true);
+  const uint32_t q_mix_1b[] = {0x3dc00020u, 0x3d000000u, 0xd65f03c0u};
+  decompile(q_mix_1b, "q_mix_1b", false);
   decompile(jump_table, "jump_table", false);
 
   // BFM (Rd=0, Rn=1), preserving the old destination. Exercise BFXIL,
@@ -382,7 +392,7 @@ static uint64_t rev_lane_ref(uint64_t x, unsigned width, unsigned index_mask) {
   text += decompile(word_sub, "word_sub");
   text += decompile(word_mul, "word_mul");
   text += decompile(word_neg, "word_neg");
-  decompile(neon_add, "neon_add", false);
+  decompile(neon_add, "neon_add", true);
   text += R"c(
 static unsigned external_unary_bit_calls;
 uint32_t __hex_cls32(uint64_t x) { (void)x; ++external_unary_bit_calls; return 81; }
@@ -436,6 +446,7 @@ static uint64_t rbit_ref(uint64_t x, unsigned width) {
   text += decompile(upper_move, "upper_move");
   text += decompile(smov_x, "smov_x");
   text += decompile(smov_w_to_x, "smov_w_to_x");
+  text += smov_q_load_c;
   text += R"c(
 static uint32_t bits32(float x) { uint32_t b; memcpy(&b, &x, sizeof b); return b; }
 static uint64_t bits64(double x) { uint64_t b; memcpy(&b, &x, sizeof b); return b; }
@@ -457,6 +468,8 @@ int main(void) {
         const uint64_t x = UINT64_C(0xaabbccdd00112233) | ((uint64_t)b << 24);
         const int64_t expected = b < 128u ? (int64_t)b : (int64_t)b - 256;
         if (smov_x(x) != expected) return 1;
+        uint64_t qwords[2] = {x, UINT64_C(0xdeadbeefcafebabe)};
+        if ((int64_t)smov_q_load((void *)qwords) != expected) return 1;
         if ((uint64_t)smov_w_to_x(x) != (uint64_t)(uint32_t)expected + UINT64_C(1)) return 1;
     }
     const uint64_t v[] = {0, 1, 0x7fffffff, 0x80000000, 0xffffffff,

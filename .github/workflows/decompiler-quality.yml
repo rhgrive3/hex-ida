@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -53,7 +53,7 @@ jobs:
           echo "HEAD_SHA=$HEAD_SHA"
           test "$HEAD_SHA" = "$TARGET_SHA"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -89,7 +89,23 @@ jobs:
             PREV_RUN_ID="$(gh run list --repo "${{ github.repository }}" --workflow decompiler-quality.yml --branch main --commit "$BASE_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
             VERSION="$(node --input-type=module -e 'import {CORPUS_MEASUREMENT_VERSION as v} from "./tools/decompiler/quality/measure.mjs"; console.log(v)')"
             CORPUS_SHA="$(sha256sum tools/decompiler/corpus/corpus-v1.json | cut -d' ' -f1)"
-            if [ -n "$PREV_RUN_ID" ] && gh run download "$PREV_RUN_ID" --repo "${{ github.repository }}" --name decompiler-quality-report --dir reports/wo1-quality/baseline &&
+            # upload-artifact keeps paths relative to the common root of the uploaded
+            # files. Download into an isolated dir so a checkout file cannot pass as
+            # the baseline, and accept exactly one of the flat or nested layouts.
+            DOWNLOAD_DIR="$(mktemp -d)"
+            fetch_base_report() {
+              gh run download "$PREV_RUN_ID" --repo "${{ github.repository }}" --name decompiler-quality-report --dir "$DOWNLOAD_DIR" || return 1
+              local flat="$DOWNLOAD_DIR/decompiler-quality-report.json"
+              local nested="$DOWNLOAD_DIR/reports/wo1-quality/decompiler-quality-report.json"
+              if [ -f "$flat" ] && [ -f "$nested" ]; then
+                echo "::error::G-RECOMPILE ambiguous baseline artifact layout."
+                exit 1
+              elif [ -f "$nested" ]; then cp -- "$nested" "$BASE_REPORT"
+              elif [ -f "$flat" ]; then cp -- "$flat" "$BASE_REPORT"
+              else return 1
+              fi
+            }
+            if [ -n "$PREV_RUN_ID" ] && fetch_base_report &&
                node -e 'const fs=require("node:fs"); const p=JSON.parse(fs.readFileSync(process.argv[1])); if(p.commitSha!==process.argv[2] || p.measurementVersion!==Number(process.argv[3]) || p.corpusSha256!==process.argv[4]) process.exit(1)' "$BASE_REPORT" "$BASE_SHA" "$VERSION" "$CORPUS_SHA"; then
               echo "Using matching exact-base measurement $PREV_RUN_ID"
             else
@@ -133,7 +149,7 @@ jobs:
 
       - name: Upload G-RECOMPILE quality report artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: decompiler-quality-report
           path: |

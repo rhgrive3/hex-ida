@@ -98,8 +98,94 @@ struct SsaSolverCtx {
 
   uint32_t value_count;  // == fn->num_insts
 
-  IrType* types;        // [value_count] on result_arena
+  hex::Arena* result_arena;
+  hex::Arena* scratch_arena;
+  IrTypeMap* out_map;
+  uint32_t* type_ids;   // [value_count] on result_arena
   TypeSource* sources;  // [value_count] on result_arena
+  uint32_t* hash_buckets;
+  uint32_t hash_cap;
+  bool oom;
+
+  inline const IrType& type_at(uint32_t v) const {
+    const uint32_t tid = type_ids[v];
+    return out_map->type_chunks[tid >> IrTypeMap::kChunkShift][tid & (IrTypeMap::kChunkSize - 1u)];
+  }
+
+  static inline uint64_t hash_ir_type(const IrType& t) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t x) {
+      h ^= x;
+      h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(t.kind));
+    mix(static_cast<uint64_t>(t.ptr_depth));
+    mix(static_cast<uint64_t>(t.is_const));
+    mix(static_cast<uint64_t>(t.bit_width));
+    mix(static_cast<uint64_t>(t.til_tid));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(t.struct_offset)));
+    mix(static_cast<uint64_t>(t.name_len));
+    for (uint16_t i = 0u; i < t.name_len && i < HEX_USER_CTX_TYPE_CAP; ++i) {
+      mix(static_cast<uint64_t>(static_cast<uint8_t>(t.name[i])));
+    }
+    return h;
+  }
+
+  bool rehash_types(uint32_t new_cap) {
+    uint32_t* nb = scratch_arena->alloc<uint32_t>(new_cap);
+    if (!nb) { oom = true; return false; }
+    for (uint32_t i = 0u; i < new_cap; ++i) nb[i] = kNoVal;
+    const uint32_t mask = new_cap - 1u;
+    for (uint32_t tid = 0u; tid < out_map->unique_count; ++tid) {
+      const IrType& t = out_map->type_chunks[tid >> IrTypeMap::kChunkShift][tid & (IrTypeMap::kChunkSize - 1u)];
+      uint32_t slot = static_cast<uint32_t>(hash_ir_type(t)) & mask;
+      while (nb[slot] != kNoVal) slot = (slot + 1u) & mask;
+      nb[slot] = tid;
+    }
+    hash_buckets = nb;
+    hash_cap = new_cap;
+    return true;
+  }
+
+  uint32_t intern_type(const IrType& t) {
+    if (t.is_unknown()) return 0u;
+    if (static_cast<uint64_t>(out_map->unique_count) * 10u >= static_cast<uint64_t>(hash_cap) * 7u) {
+      if (hash_cap > UINT32_MAX / 2u) { oom = true; return kNoVal; }
+      if (!rehash_types(hash_cap * 2u)) return kNoVal;
+    }
+    const uint32_t mask = hash_cap - 1u;
+    uint32_t slot = static_cast<uint32_t>(hash_ir_type(t)) & mask;
+    while (hash_buckets[slot] != kNoVal) {
+      const uint32_t tid = hash_buckets[slot];
+      const IrType& existing = out_map->type_chunks[tid >> IrTypeMap::kChunkShift][tid & (IrTypeMap::kChunkSize - 1u)];
+      if (existing.equals(t)) return tid;
+      slot = (slot + 1u) & mask;
+    }
+    const uint32_t tid = out_map->unique_count;
+    const uint32_t cidx = tid >> IrTypeMap::kChunkShift;
+    if (cidx >= out_map->chunk_cap) {
+      // Interning retains intermediate types across refinement; the number
+      // of distinct types is not bounded by the number of SSA values.
+      const uint32_t old_cap = out_map->chunk_cap;
+      const uint32_t max_cap = (UINT32_MAX >> IrTypeMap::kChunkShift) + 1u;
+      if (old_cap >= max_cap) { oom = true; return kNoVal; }
+      const uint32_t new_cap = old_cap > max_cap / 2u ? max_cap : old_cap * 2u;
+      IrType** grown = result_arena->alloc<IrType*>(new_cap);
+      if (!grown) { oom = true; return kNoVal; }
+      hex::mem_copy(grown, out_map->type_chunks, sizeof(IrType*) * old_cap);
+      for (uint32_t c = old_cap; c < new_cap; ++c) grown[c] = nullptr;
+      out_map->type_chunks = grown;
+      out_map->chunk_cap = new_cap;
+    }
+    if (out_map->type_chunks[cidx] == nullptr) {
+      out_map->type_chunks[cidx] = result_arena->alloc<IrType>(IrTypeMap::kChunkSize);
+      if (out_map->type_chunks[cidx] == nullptr) { oom = true; return kNoVal; }
+    }
+    out_map->type_chunks[cidx][tid & (IrTypeMap::kChunkSize - 1u)] = t;
+    out_map->unique_count = tid + 1u;
+    hash_buckets[slot] = tid;
+    return tid;
+  }
 
   const char** val_names;   // [value_count]
   uint32_t* val_name_lens;  // [value_count]
@@ -228,21 +314,25 @@ struct SsaSolverCtx {
   // Same merge semantics as the Resident solver's SolverCtx::constrain, plus the
   // weak-u64 absorption rule (see is_weak_u64).
   bool constrain(uint32_t v, const IrType& cand_ty, TypeSource cand_src) {
-    if (!valid_val(v)) return false;
+    if (!valid_val(v) || oom) return false;
     if (cand_ty.is_unknown() || cand_src == TypeSource::NONE) return false;
 
-    IrType& cur_ty = types[v];
+    const IrType cur_ty = type_at(v);
     TypeSource& cur_src = sources[v];
 
     if (cur_ty.is_unknown() || cur_src == TypeSource::NONE) {
-      cur_ty = cand_ty;
+      const uint32_t tid = intern_type(cand_ty);
+      if (tid == kNoVal) return false;
+      type_ids[v] = tid;
       cur_src = cand_src;
       enqueue(v);
       return true;
     }
 
     if (is_pointer_or_func(cand_ty) && is_weak_u64(cur_ty, cur_src)) {
-      cur_ty = cand_ty;
+      const uint32_t tid = intern_type(cand_ty);
+      if (tid == kNoVal) return false;
+      type_ids[v] = tid;
       cur_src = cand_src;
       enqueue(v);
       return true;
@@ -259,7 +349,11 @@ struct SsaSolverCtx {
       if (!compatible) conflict(v, cand_src, cand_ty, cur_src, cur_ty);
       const IrType next_ty = compatible ? join_ir_types(cand_ty, cur_ty, nullptr) : cand_ty;
       const bool changed = !cur_ty.equals(next_ty) || cur_src != cand_src;
-      cur_ty = next_ty;
+      if (!cur_ty.equals(next_ty)) {
+        const uint32_t tid = intern_type(next_ty);
+        if (tid == kNoVal) return false;
+        type_ids[v] = tid;
+      }
       cur_src = cand_src;
       if (changed) enqueue(v);
       return changed;
@@ -273,7 +367,9 @@ struct SsaSolverCtx {
     // Lower or equal precedence: compatible refinement only when strictly more specific.
     const IrType joined = join_ir_types(cur_ty, cand_ty, nullptr);
     if (!cur_ty.equals(joined) && type_specificity(joined) > type_specificity(cur_ty)) {
-      cur_ty = joined;
+      const uint32_t tid = intern_type(joined);
+      if (tid == kNoVal) return false;
+      type_ids[v] = tid;
       enqueue(v);
       return true;
     }
@@ -288,16 +384,16 @@ struct SsaSolverCtx {
   // Bidirectional join between `a` and `b` (copy-like), skipping constants.
   void join_pair(uint32_t a, uint32_t b, const IrInst& ins) {
     if (!valid_val(a) || !valid_val(b)) return;
-    if (!types[a].is_unknown() && !is_const(b) && width_ok(types[a], ins)) {
-      constrain(b, types[a], TypeSource::INFERRED);
+    if (!type_at(a).is_unknown() && !is_const(b) && width_ok(type_at(a), ins)) {
+      constrain(b, type_at(a), TypeSource::INFERRED);
     }
-    if (!types[b].is_unknown() && !is_const(a) && width_ok(types[b], ins)) {
-      constrain(a, types[b], TypeSource::INFERRED);
+    if (!type_at(b).is_unknown() && !is_const(a) && width_ok(type_at(b), ins)) {
+      constrain(a, type_at(b), TypeSource::INFERRED);
     }
   }
 
   void constrain_pointer(uint32_t v) {
-    if (valid_val(v) && !is_pointer_like(types[v])) {
+    if (valid_val(v) && !is_pointer_like(type_at(v))) {
       constrain(v, IrType::ptr(1u), TypeSource::INFERRED);
     }
   }
@@ -314,7 +410,7 @@ struct SsaSolverCtx {
     *out_tid = TIL_TYPE_UNKNOWN;
     if (!valid_val(base_v)) return;
 
-    const IrType& bt = types[base_v];
+    const IrType& bt = type_at(base_v);
     if (bt.kind == TypeKind::STRUCT_OFFSET) {
       *out_base_offset = bt.struct_offset;
       *out_tid = bt.til_tid;
@@ -428,10 +524,10 @@ struct SsaSolverCtx {
       return;
     }
     if (!valid_val(val)) return;
-    const IrType deref_ty = valid_val(base) ? deref_pointer_type(types[base]) : IrType::unknown();
+    const IrType deref_ty = valid_val(base) ? deref_pointer_type(type_at(base)) : IrType::unknown();
     if (!deref_ty.is_unknown()) {
       constrain(val, deref_ty, TypeSource::INFERRED);
-    } else if (!is_store || types[val].is_unknown()) {
+    } else if (!is_store || type_at(val).is_unknown()) {
       const IrType access_ty = ssa_mem_value_type(ins);
       const IrInst& source = fn->insts[val];
       // A narrow store consumes only low bits. When another use reads
@@ -452,8 +548,8 @@ struct SsaSolverCtx {
     const uint32_t a1 = ins.src1;
     const bool is_add = ins.op == OP_ADD;
 
-    const bool a0_ptr = valid_val(a0) && is_pointer_like(types[a0]);
-    const bool a1_ptr = is_add && valid_val(a1) && is_pointer_like(types[a1]);
+    const bool a0_ptr = valid_val(a0) && is_pointer_like(type_at(a0));
+    const bool a1_ptr = is_add && valid_val(a1) && is_pointer_like(type_at(a1));
 
     uint32_t base_v = kNoVal;
     int64_t delta = 0;
@@ -468,8 +564,8 @@ struct SsaSolverCtx {
     if (base_v != kNoVal) {
       // ADRP page + low 12 bits: the address of a global, not a struct field.
       const IrInst& bdef = fn->insts[base_v];
-      if (bdef.op == OP_ADDR_GLOBAL && bdef.subop == 1u && types[base_v].kind == TypeKind::PTR &&
-          types[base_v].name_len == 0u) {
+      if (bdef.op == OP_ADDR_GLOBAL && bdef.subop == 1u && type_at(base_v).kind == TypeKind::PTR &&
+          type_at(base_v).name_len == 0u) {
         constrain(dst, IrType::ptr(1u), TypeSource::INFERRED);
         return;
       }
@@ -496,13 +592,13 @@ struct SsaSolverCtx {
     }
 
     // Backward: STRUCT_OFFSET dst with a constant operand => other operand is a pointer.
-    if (valid_val(dst) && types[dst].kind == TypeKind::STRUCT_OFFSET) {
-      const IrType& dt = types[dst];
+    if (valid_val(dst) && type_at(dst).kind == TypeKind::STRUCT_OFFSET) {
+      const IrType& dt = type_at(dst);
       const IrType pty =
           IrType::ptr(1u, dt.name_len > 0u ? dt.name : nullptr, dt.name_len, dt.til_tid);
-      if (valid_val(a0) && is_const(a1) && !is_pointer_like(types[a0])) {
+      if (valid_val(a0) && is_const(a1) && !is_pointer_like(type_at(a0))) {
         constrain(a0, pty, TypeSource::INFERRED);
-      } else if (is_add && valid_val(a1) && is_const(a0) && !is_pointer_like(types[a1])) {
+      } else if (is_add && valid_val(a1) && is_const(a0) && !is_pointer_like(type_at(a1))) {
         constrain(a1, pty, TypeSource::INFERRED);
       }
       return;
@@ -513,21 +609,21 @@ struct SsaSolverCtx {
 
   // General bidirectional scalar/float/vec propagation (Resident BIN fallback).
   void propagate_generic_bin(uint32_t dst, uint32_t a0, uint32_t a1, const IrInst& ins) {
-    const bool dst_known = valid_val(dst) && !types[dst].is_unknown();
-    const bool a0_known = valid_val(a0) && !types[a0].is_unknown();
-    const bool a1_known = valid_val(a1) && !types[a1].is_unknown();
+    const bool dst_known = valid_val(dst) && !type_at(dst).is_unknown();
+    const bool a0_known = valid_val(a0) && !type_at(a0).is_unknown();
+    const bool a1_known = valid_val(a1) && !type_at(a1).is_unknown();
 
-    if (a0_known && !is_pointer_like(types[a0]) && width_ok(types[a0], ins)) {
-      constrain(dst, types[a0], TypeSource::INFERRED);
-      if (!is_const(a1)) constrain(a1, types[a0], TypeSource::INFERRED);
+    if (a0_known && !is_pointer_like(type_at(a0)) && width_ok(type_at(a0), ins)) {
+      constrain(dst, type_at(a0), TypeSource::INFERRED);
+      if (!is_const(a1)) constrain(a1, type_at(a0), TypeSource::INFERRED);
     }
-    if (a1_known && !is_pointer_like(types[a1]) && width_ok(types[a1], ins)) {
-      constrain(dst, types[a1], TypeSource::INFERRED);
-      if (!is_const(a0)) constrain(a0, types[a1], TypeSource::INFERRED);
+    if (a1_known && !is_pointer_like(type_at(a1)) && width_ok(type_at(a1), ins)) {
+      constrain(dst, type_at(a1), TypeSource::INFERRED);
+      if (!is_const(a0)) constrain(a0, type_at(a1), TypeSource::INFERRED);
     }
-    if (dst_known && !is_pointer_like(types[dst]) && width_ok(types[dst], ins)) {
-      if (!is_const(a0)) constrain(a0, types[dst], TypeSource::INFERRED);
-      if (!is_const(a1)) constrain(a1, types[dst], TypeSource::INFERRED);
+    if (dst_known && !is_pointer_like(type_at(dst)) && width_ok(type_at(dst), ins)) {
+      if (!is_const(a0)) constrain(a0, type_at(dst), TypeSource::INFERRED);
+      if (!is_const(a1)) constrain(a1, type_at(dst), TypeSource::INFERRED);
     }
   }
 
@@ -552,32 +648,32 @@ struct SsaSolverCtx {
     for (uint32_t k = 0u; k < cnt; ++k) {
       const uint32_t iv = fn->phi_args[off + k].val;
       if (!valid_val(iv) || iv == dst) continue;
-      if (types[iv].is_unknown() || sources[iv] == TypeSource::NONE) continue;
+      if (type_at(iv).is_unknown() || sources[iv] == TypeSource::NONE) continue;
       if (joined_ty.is_unknown()) {
-        joined_ty = types[iv];
+        joined_ty = type_at(iv);
         joined_src = sources[iv];
         continue;
       }
-      if (is_pointer_or_func(types[iv]) && is_weak_u64(joined_ty, joined_src)) {
-        joined_ty = types[iv];
+      if (is_pointer_or_func(type_at(iv)) && is_weak_u64(joined_ty, joined_src)) {
+        joined_ty = type_at(iv);
         joined_src = sources[iv];
         continue;
       }
-      if (is_pointer_or_func(joined_ty) && is_weak_u64(types[iv], sources[iv])) continue;
+      if (is_pointer_or_func(joined_ty) && is_weak_u64(type_at(iv), sources[iv])) continue;
 
       bool has_conflict = false;
       const uint8_t cur_rank = static_cast<uint8_t>(joined_src);
       const uint8_t cand_rank = static_cast<uint8_t>(sources[iv]);
-      const IrType next = join_ir_types(joined_ty, types[iv], &has_conflict);
+      const IrType next = join_ir_types(joined_ty, type_at(iv), &has_conflict);
       if (!has_conflict) {
         joined_ty = next;
         if (cand_rank > cur_rank) joined_src = sources[iv];
       } else if (cand_rank > cur_rank) {
-        conflict(dst, sources[iv], types[iv], joined_src, joined_ty);
-        joined_ty = types[iv];
+        conflict(dst, sources[iv], type_at(iv), joined_src, joined_ty);
+        joined_ty = type_at(iv);
         joined_src = sources[iv];
       } else {
-        conflict(dst, joined_src, joined_ty, sources[iv], types[iv]);
+        conflict(dst, joined_src, joined_ty, sources[iv], type_at(iv));
       }
     }
 
@@ -585,7 +681,7 @@ struct SsaSolverCtx {
       constrain(dst, joined_ty, TypeSource::INFERRED);
     }
 
-    if (!types[dst].is_unknown()) {
+    if (!type_at(dst).is_unknown()) {
       for (uint32_t k = 0u; k < cnt; ++k) {
         const uint32_t iv = fn->phi_args[off + k].val;
         if (!valid_val(iv) || iv == dst || is_const(iv)) continue;
@@ -593,13 +689,76 @@ struct SsaSolverCtx {
         // other uses read at full width (e.g. an address base that returns
         // unchanged next to a 32-bit counter): do not narrow that parameter.
         const IrInst& arg = fn->insts[iv];
-        if (arg.op == OP_PARAM && arg.reg_class == REG_CLASS_GP && is_scalar_int(types[dst]) &&
-            types[dst].bit_width < arg.width &&
-            value_read_wider(iv, types[dst].bit_width, true)) {
+        if (arg.op == OP_PARAM && arg.reg_class == REG_CLASS_GP && is_scalar_int(type_at(dst)) &&
+            type_at(dst).bit_width < arg.width &&
+            value_read_wider(iv, type_at(dst).bit_width, true)) {
           continue;
         }
-        constrain(iv, types[dst], TypeSource::INFERRED);
+        constrain(iv, type_at(dst), TypeSource::INFERRED);
       }
+    }
+  }
+
+  static bool neon_all_vec_inputs_are_q128(uint8_t subop) {
+    switch (subop) {
+      case IR_NEON_ADD:
+      case IR_NEON_SUB:
+      case IR_NEON_AND:
+      case IR_NEON_ORR:
+      case IR_NEON_EOR:
+      case IR_NEON_FADD:
+      case IR_NEON_FMUL:
+      case IR_NEON_BIC:
+      case IR_NEON_ORN:
+      case IR_NEON_BSL:
+      case IR_NEON_BIT:
+      case IR_NEON_BIF:
+      case IR_NEON_USHL:
+      case IR_NEON_CMEQ:
+      case IR_NEON_CMHI:
+      case IR_NEON_CMHS:
+      case IR_NEON_CMGT:
+      case IR_NEON_CMGE:
+      case IR_NEON_UZP1:
+      case IR_NEON_UZP2:
+      case IR_NEON_ZIP1:
+      case IR_NEON_ZIP2:
+      case IR_NEON_TRN1:
+      case IR_NEON_TRN2:
+      case IR_NEON_EXT:
+      case IR_NEON_ORR_IMM:
+      case IR_NEON_BIC_IMM:
+      case IR_NEON_MVN:
+      case IR_NEON_NEG:
+      case IR_NEON_ABS:
+      case IR_NEON_CNT:
+      case IR_NEON_REV64:
+      case IR_NEON_REV32:
+      case IR_NEON_REV16:
+      case IR_NEON_CMEQ_ZERO:
+      case IR_NEON_CMLT_ZERO:
+      case IR_NEON_CMGT_ZERO:
+      case IR_NEON_CMGE_ZERO:
+      case IR_NEON_SHL_IMM:
+      case IR_NEON_USHR_IMM:
+      case IR_NEON_SSHR_IMM:
+      case IR_NEON_FSUB:
+      case IR_NEON_FDIV:
+      case IR_NEON_FMAX:
+      case IR_NEON_FMIN:
+      case IR_NEON_FMAXNM:
+      case IR_NEON_FMINNM:
+      case IR_NEON_FCMEQ:
+      case IR_NEON_FCMGT:
+      case IR_NEON_FCMGE:
+      case IR_NEON_FACGT:
+      case IR_NEON_FACGE:
+      case IR_NEON_FMLA:
+      case IR_NEON_FMLS:
+      case IR_NEON_FP_UNOP:
+        return true;
+      default:
+        return false;
     }
   }
 
@@ -694,7 +853,9 @@ struct SsaSolverCtx {
 
       case OP_FLAG_SUB:
       case OP_FLAG_ADD:
-        // Compare: operands share a type. The NZCV result is not typed.
+      case OP_FLAG_ADC:
+      case OP_FLAG_SBC:
+        // Compare / carry-flag arithmetic: operands share a type. The NZCV result is not typed.
         join_pair(a0, a1, ins);
         break;
 
@@ -726,13 +887,13 @@ struct SsaSolverCtx {
         break;
 
       case OP_ICALL:
-        if (valid_val(a0) && !is_pointer_like(types[a0])) {
+        if (valid_val(a0) && !is_pointer_like(type_at(a0))) {
           constrain(a0, IrType::func(), TypeSource::INFERRED);
         }
         break;
 
       case OP_TAILCALL:
-        if (ins.subop == 1u && valid_val(a0) && !is_pointer_like(types[a0])) {
+        if (ins.subop == 1u && valid_val(a0) && !is_pointer_like(type_at(a0))) {
           constrain(a0, IrType::func(), TypeSource::INFERRED);
         }
         break;
@@ -746,6 +907,11 @@ struct SsaSolverCtx {
       case OP_FP_NEG:
       case OP_FP_ABS:
       case OP_FP_SQRT:
+      case OP_FP_MAX:
+      case OP_FP_MIN:
+      case OP_FP_MAXNM:
+      case OP_FP_MINNM:
+      case OP_FP_RINT:
         propagate_fp_arith(dst, ins);
         break;
 
@@ -811,6 +977,28 @@ struct SsaSolverCtx {
         constrain(dst, fp_type_for_bits(fp_op_bits(ins)), TypeSource::INFERRED);
         join_pair(dst, a1, ins);
         join_pair(dst, a2, ins);
+        break;
+      }
+
+      case OP_NEON_INTRINSIC: {
+        if (ins.reg_class == REG_CLASS_VEC && ins.width == 128u) {
+          const IrType q128 = IrType::vec(128u);
+          constrain(dst, q128, TypeSource::INFERRED);
+          auto constrain_q_vec_op = [&](uint32_t op) {
+            if (valid_val(op) && fn->insts[op].reg_class == REG_CLASS_VEC &&
+                fn->insts[op].width == 128u) {
+              constrain(op, q128, TypeSource::INFERRED);
+            }
+          };
+          if (neon_all_vec_inputs_are_q128(ins.subop)) {
+            constrain_q_vec_op(a0);
+            constrain_q_vec_op(a1);
+            constrain_q_vec_op(a2);
+          } else if (ins.subop == IR_NEON_LANE_INS_ELEM || ins.subop == IR_NEON_LANE_INS_GEN) {
+            // src0 is the read-modify-write 128-bit destination vector Vd.
+            constrain_q_vec_op(a0);
+          }
+        }
         break;
       }
 
@@ -969,16 +1157,29 @@ HexStatus propagate_ssa_types(
     return HEX_OK;
   }
 
-  IrType* types = result_arena.alloc<IrType>(value_count);
+  const uint32_t chunk_cap = 1u + (value_count - 1u) / IrTypeMap::kChunkSize;
+  uint32_t* compact_ids = result_arena.alloc<uint32_t>(value_count);
   TypeSource* sources = result_arena.alloc<TypeSource>(value_count);
-  if (types == nullptr || sources == nullptr) return HEX_ERR_OOM;
+  IrType** type_chunks = result_arena.alloc<IrType*>(chunk_cap);
+  IrType* chunk0 = result_arena.alloc<IrType>(IrTypeMap::kChunkSize);
+  if (compact_ids == nullptr || sources == nullptr || type_chunks == nullptr || chunk0 == nullptr) {
+    return HEX_ERR_OOM;
+  }
   for (uint32_t v = 0u; v < value_count; ++v) {
-    types[v] = IrType::unknown();
+    compact_ids[v] = 0u;
     sources[v] = TypeSource::NONE;
   }
+  for (uint32_t c = 0u; c < chunk_cap; ++c) type_chunks[c] = nullptr;
+  chunk0[0] = IrType::unknown();
+  type_chunks[0] = chunk0;
+
   out_map->value_count = value_count;
-  out_map->types = types;
+  out_map->types = nullptr;
   out_map->sources = sources;
+  out_map->compact_ids = compact_ids;
+  out_map->type_chunks = type_chunks;
+  out_map->unique_count = 1u;
+  out_map->chunk_cap = chunk_cap;
 
   hex::ArenaScope scratch_scope(scratch_arena);
 
@@ -987,8 +1188,17 @@ HexStatus propagate_ssa_types(
   ctx.env = &env;
   ctx.config = config;
   ctx.value_count = value_count;
-  ctx.types = types;
+  ctx.result_arena = &result_arena;
+  ctx.scratch_arena = &scratch_arena;
+  ctx.out_map = out_map;
+  ctx.type_ids = compact_ids;
   ctx.sources = sources;
+  ctx.hash_cap = 512u;
+  ctx.hash_buckets = scratch_arena.alloc<uint32_t>(ctx.hash_cap);
+  if (ctx.hash_buckets == nullptr) return HEX_ERR_OOM;
+  for (uint32_t i = 0u; i < ctx.hash_cap; ++i) ctx.hash_buckets[i] = kNoVal;
+  ctx.hash_buckets[static_cast<uint32_t>(SsaSolverCtx::hash_ir_type(chunk0[0])) & (ctx.hash_cap - 1u)] = 0u;
+  ctx.oom = false;
   ctx.work_budget = (config != nullptr && config->work_budget > 0u)
                         ? config->work_budget
                         : kDefaultTypePropWorkBudget;
@@ -1495,12 +1705,14 @@ HexStatus propagate_ssa_types(
     }
   }
 
+  if (ctx.oom) return HEX_ERR_OOM;
+
   // Sync typed named values back into TypeEnv bindings.
   for (uint32_t v = 0u; v < value_count; ++v) {
-    if (!types[v].is_unknown() && sources[v] != TypeSource::NONE) {
+    if (!ctx.type_at(v).is_unknown() && sources[v] != TypeSource::NONE) {
       ++ctx.stats.typed_value_count;
       if (ctx.val_names[v] != nullptr && ctx.val_name_lens[v] > 0u) {
-        env.add_constraint(ctx.val_names[v], ctx.val_name_lens[v], types[v], sources[v], v);
+        env.add_constraint(ctx.val_names[v], ctx.val_name_lens[v], ctx.type_at(v), sources[v], v);
       }
     } else {
       ++ctx.stats.unknown_value_count;
