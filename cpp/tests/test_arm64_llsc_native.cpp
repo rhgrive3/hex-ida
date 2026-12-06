@@ -3,7 +3,7 @@
 // A single-register LDXR/LDAXR ... STXR/STLXR + CBNZ retry loop (an atomic
 // read-modify-write or compare-and-swap) is lowered to
 //   old = __atomic_load_n(p, ACQUIRE|RELAXED);
-//   status = !__atomic_compare_exchange_n(p, &old, new, weak, RELEASE|RELAXED, RELAXED);
+//   status = !__atomic_compare_exchange_n(p, &old, new, weak, combined_order, load_order);
 // Anything that is not exactly that idiom keeps the diagnostic lowering, which
 // the validator rejects (see analyze_llsc_loops in ir_c_backend.cpp).
 //
@@ -79,7 +79,7 @@ int main() {
     CHECK_LL(has(o, "do {") && has(o, "while ("));
     CHECK_LL(has(o, "(uint32_t*)"));
     CHECK_LL(has(o, "__ATOMIC_ACQUIRE"));   // LDAXR
-    CHECK_LL(has(o, "__ATOMIC_RELEASE"));   // STLXR
+    CHECK_LL(has(o, "__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE")); // paired LDAXR/STLXR
     CHECK_LL(!has(o, "__ATOMIC_SEQ_CST"));
   }
   {
@@ -87,7 +87,7 @@ int main() {
     const uint32_t w[] = {0x885f7c08u, 0x11000509u, 0x880a7c09u, 0x35ffffaau, 0x2a0803e0u, 0xd65f03c0u};
     const Out o = run(w);
     expect_lowered(o);
-    CHECK_LL(has(o, "__ATOMIC_RELAXED"));
+    CHECK_LL(has(o, "__ATOMIC_RELAXED, __ATOMIC_RELAXED"));
     CHECK_LL(!has(o, "__ATOMIC_ACQUIRE") && !has(o, "__ATOMIC_RELEASE"));
   }
   {
@@ -96,7 +96,7 @@ int main() {
     const uint32_t w[] = {0x085ffc08u, 0x2a010109u, 0x080a7c09u, 0x35ffffaau, 0x2a0803e0u, 0xd65f03c0u};
     const Out o = run(w);
     expect_lowered(o);
-    CHECK_LL(has(o, "(uint8_t*)") && has(o, "__ATOMIC_ACQUIRE") && !has(o, "__ATOMIC_RELEASE"));
+    CHECK_LL(has(o, "(uint8_t*)") && has(o, "__ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE") && !has(o, "__ATOMIC_RELEASE"));
   }
   {
     // uint16_t f(uint16_t* p, uint16_t v) { return __atomic_fetch_and(p, v, __ATOMIC_RELEASE); }
@@ -104,7 +104,7 @@ int main() {
     const uint32_t w[] = {0x485f7c08u, 0x0a010109u, 0x480afc09u, 0x35ffffaau, 0x2a0803e0u, 0xd65f03c0u};
     const Out o = run(w);
     expect_lowered(o);
-    CHECK_LL(has(o, "(uint16_t*)") && has(o, "__ATOMIC_RELEASE") && !has(o, "__ATOMIC_ACQUIRE"));
+    CHECK_LL(has(o, "(uint16_t*)") && has(o, "__ATOMIC_RELEASE, __ATOMIC_RELAXED") && !has(o, "__ATOMIC_ACQUIRE"));
   }
   {
     // uint64_t f(uint64_t* p, uint64_t v) { return __atomic_fetch_sub(p, v, __ATOMIC_ACQ_REL); }
@@ -112,7 +112,7 @@ int main() {
     const uint32_t w[] = {0xaa0003e8u, 0xc85ffd00u, 0xcb010009u, 0xc80afd09u, 0x35ffffaau, 0xd65f03c0u};
     const Out o = run(w);
     expect_lowered(o);
-    CHECK_LL(has(o, "(uint64_t*)") && has(o, "__ATOMIC_ACQUIRE") && has(o, "__ATOMIC_RELEASE"));
+    CHECK_LL(has(o, "(uint64_t*)") && has(o, "__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE"));
   }
   {
     // __atomic_exchange_n whose result is unused: ldaxr wzr,[x0]; stlxr w8,w1,[x0]; cbnz w8,loop.
@@ -120,7 +120,7 @@ int main() {
     const uint32_t w[] = {0x885ffc1fu, 0x8808fc01u, 0x35ffffc8u, 0xd65f03c0u};
     const Out o = run(w);
     expect_lowered(o);
-    CHECK_LL(has(o, "__ATOMIC_ACQUIRE") && has(o, "__ATOMIC_RELEASE"));
+    CHECK_LL(has(o, "__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE"));
   }
   {
     // int f(uint32_t* p, uint32_t e, uint32_t d) { return __atomic_compare_exchange_n(p,&e,d,0,SEQ,SEQ); }
@@ -131,7 +131,7 @@ int main() {
                           0x52800020u, 0xd65f03c0u, 0x2a1f03e0u, 0xd5033f5fu, 0xd65f03c0u};
     const Out o = run(w);
     expect_lowered(o);
-    CHECK_LL(has(o, "__ATOMIC_ACQUIRE") && has(o, "__ATOMIC_RELEASE"));
+    CHECK_LL(has(o, "__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE"));
     CHECK_LL(has(o, "return 0;") && has(o, "return 1;"));
     CHECK_LL(!has(o, "clrex"));  // no monitor state in C: the CLREX is dropped
   }

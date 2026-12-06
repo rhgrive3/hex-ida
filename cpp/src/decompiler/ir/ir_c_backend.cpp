@@ -1048,11 +1048,21 @@ struct LoweringCtx {
       char nb[32];
       const uint32_t nn = format_llsc_old_name(name_table, static_cast<uint32_t>(ins.imm), nb, sizeof(nb));
       CExpr* expected = builder->make_addr_of(builder->make_var(hex::StringView(nb, nn), elem_ty, pc, blk), pc, blk);
+      // The successful weak CAS can observe a same-valued release write
+      // that occurred after the exclusive load. Carry the paired load's
+      // acquire order into the CAS instead of losing that synchronization.
+      const IrInst& paired_load = insts[static_cast<uint32_t>(ins.imm)];
+      const bool pair_acquire = paired_load.subop == ATOMIC_LDAXR ||
+                                (paired_load.mem_flags & IR_MEM_ACQUIRE) != 0u;
+      const char* success_order = pair_acquire
+          ? (release ? "__ATOMIC_ACQ_REL" : "__ATOMIC_ACQUIRE")
+          : (release ? "__ATOMIC_RELEASE" : "__ATOMIC_RELAXED");
+      const char* failure_order = pair_acquire ? "__ATOMIC_ACQUIRE" : "__ATOMIC_RELAXED";
       CExpr* args[6] = {
           ptr, expected, builder->make_cast(elem_ty, build_val_expr(ins.src1, depth + 1u), pc, blk),
           builder->make_const_int(1u, CType::u(32u), false, false, pc, blk),
-          builder->make_var(hex::StringView(release ? "__ATOMIC_RELEASE" : "__ATOMIC_RELAXED", 16u), CType::u(32u), pc, blk),
-          builder->make_var(hex::StringView("__ATOMIC_RELAXED", 16u), CType::u(32u), pc, blk)};
+          builder->make_var(hex::StringView(success_order, 16u), CType::u(32u), pc, blk),
+          builder->make_var(hex::StringView(failure_order, 16u), CType::u(32u), pc, blk)};
       CExpr* cas = builder->make_call(hex::StringView("__atomic_compare_exchange_n", 27u), args, 6u,
                                       CType::bool_t(), pc, blk);
       return builder->make_unary(CUN_LOG_NOT, cas, CType::u(32u), pc, blk);
