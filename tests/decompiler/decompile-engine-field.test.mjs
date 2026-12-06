@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildSemanticModel } from '../../js/blocks.js';
+import { buildSemanticModel, makeInstruction } from '../../js/blocks.js';
 import { decompile } from '../../js/decompile.js';
+import { analyzeSemanticFunction } from '../../js/analysis/semantic-function.js';
+import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
+import { buildCTranslationUnit } from '../../js/analysis/query/translation-unit.js';
 import { resetHexEngineForTest } from '../../js/core/hex-engine-bridge.js';
 
 function makeArm64Fixture(entries, extra = {}) {
@@ -189,4 +192,422 @@ test('decompile() sets engine="js" with exact fallbackReason for wasm_disabled, 
   const unsupportedArchRes = decompile(riscvModel, riscvOpts);
   assert.equal(unsupportedArchRes.engine, 'js');
   assert.equal(unsupportedArchRes.fallbackReason, 'non_arm64_arch:riscv64');
+});
+
+test('JS selector-stub tail fallback with unbound method ABI cannot publish as complete', async () => {
+  // Real Mach-O wrapper's one-word direct tail and resolved selector stub.
+  const baseAddr = 0x1018bb444n;
+  const target = 0x101aebb60n;
+  const stub = '_objc_msgSend$generateNumberWithMajor:minor:micro:';
+  const fixture = (symbol) => makeArm64Fixture(
+    [{ mn: 'b', ops: '#0x101aebb60', word: 0x1408c1c7 }], {
+      baseAddr,
+      name: '-[LCNotificationVersion checkAndGenerateNumberWithMajor:minor:micro:]',
+      symbolFor: (address) => address === target ? symbol : null,
+    });
+  const publish = (value) => createAppAnalysisQueryAdapter({ getDecompile: async () => value })
+    .decompile(null, baseAddr);
+
+  for (const prefix of ['_objc_msgSend', '_objc_msgSendSuper', '_objc_msgSendSuper2']) {
+    const name = stub.replace('_objc_msgSend', prefix);
+    for (const forceLegacyDecompiler of [false, true]) {
+    const { model, opts } = fixture(name);
+    assert.equal(model.calls[0]?.target, target);
+    assert.equal(model.calls[0]?.name, name);
+    const res = decompile(model, { ...opts, _engine: 'js', forceLegacyDecompiler });
+    assert.equal(res.engine, 'js');
+    assert.match(res.pseudocode, /generateNumberWithMajor:/);
+    const out = await publish(res);
+    assert.equal(out.status.completeness, 'partial');
+    assert.ok(out.status.lossReasons.includes('unknown-call-arguments'));
+    assert.equal(out.value.pseudocode, res.pseudocode);
+  }
+
+  }
+
+  // The same machine word is not evidence of ObjC dispatch in a different image.
+  const { model, opts } = fixture('_ordinary_target');
+  const control = await publish(decompile(model, { ...opts, _engine: 'js' }));
+  assert.ok(!control.status.lossReasons?.includes('unknown-call-arguments'));
+});
+
+test('JS fallback also marks ordinary BL to a selector stub partial', async () => {
+  const target = 0x101aebb60n;
+  const stub = '_objc_msgSend$generateNumberWithMajor:minor:micro:';
+  // Real update-method LDP/LDR/BL sequence, with a local RET to bound
+  // this focused call-site fixture. It is not a whole-method substitute.
+  const { model, opts } = makeArm64Fixture([
+    { mn: 'ldp', ops: 'x2, x3, [x0, #8]', word: 0xa9408c02 },
+    { mn: 'ldr', ops: 'x4, [x0, #0x18]', word: 0xf9400c04 },
+    { mn: 'bl', ops: '#0x101aebb60', word: 0x9408c1ac },
+    { mn: 'ret', word: 0xd65f03c0 },
+  ], {
+    baseAddr: 0x1018bb4a8n,
+    symbolFor: (address) => address === target ? stub : null,
+  });
+  assert.equal(model.calls[0]?.target, target);
+  assert.equal(model.calls[0]?.name, stub);
+  const res = decompile(model, { ...opts, _engine: 'js' });
+  assert.equal(res.engine, 'js');
+  assert.match(res.pseudocode, /generateNumberWithMajor:/);
+  const out = await createAppAnalysisQueryAdapter({ getDecompile: async () => res }).decompile(null, opts.addr);
+  assert.equal(out.status.completeness, 'partial');
+  assert.ok(out.status.lossReasons.includes('unknown-call-arguments'));
+  assert.equal(out.value.pseudocode, res.pseudocode);
+});
+
+test('JS keeps an opaque ARM64 direct branch visible and partial', async () => {
+  const baseAddr = 0x1018bb444n;
+  const target = 0x101aebd00n;
+  const bare = [{ mn: 'b', ops: '#0x101aebd00', word: 0x1408c22f }];
+  const conditional = [
+    { mn: 'cbz', ops: 'x0, #0x1018bb44c', word: 0xb4000040 },
+    { mn: 'b', ops: '#0x101aebd00', word: 0x1408c22e },
+    { mn: 'mov', ops: 'x0, #5', word: 0xd28000a0 },
+    { mn: 'ret', word: 0xd65f03c0 },
+  ];
+  for (const [name, entries] of [['opaque_b', bare], ['opaque_arm', conditional]]) {
+    const { model, opts } = makeArm64Fixture(entries, { baseAddr, name });
+    assert.equal(model.calls[0]?.target, target);
+    assert.equal(model.calls[0]?.name, null);
+    const res = decompile(model, { ...opts, _engine: 'js' });
+    assert.equal(res.engine, 'js');
+    assert.match(res.pseudocode, /external branch to 0x101aebd00/i);
+    assert.doesNotMatch(res.pseudocode, /(?:return\s+)?sub_101aebd00\s*\(/i);
+    const out = await createAppAnalysisQueryAdapter({ getDecompile: async () => res }).decompile(null, baseAddr);
+    assert.equal(out.status.completeness, 'partial');
+    assert.ok(out.status.lossReasons.includes('opaque-external-branch'));
+    assert.equal(out.value.pseudocode, res.pseudocode);
+
+    const canonical = analyzeSemanticFunction({
+      architecture:'arm64', platform:'linux', abiId:'aapcs64', name,
+      binaryId:'opaque-branch-test', sliceId:'a64', decoderSemanticVersion:'legacy-model-decoder-v1',
+      dataEndianness:'little', instructionEndianness:'little',
+      instructions:entries.map((entry, row) => {
+        const address = baseAddr + 4n * BigInt(row);
+        return { ...makeInstruction({ ...entry, row, address }), word:entry.word, size:4, length:4,
+          origin:{ virtualRanges:[{ sliceId:'a64', start:address, length:4 }] } };
+      }),
+    }, { _engine:'js' }).decompiler;
+    assert.equal(canonical.completeness, 'partial');
+    assert.ok(canonical.lossReasons.includes('opaque-external-branch'));
+    assert.match(canonical.pseudocode, /external branch to 0x101aebd00/i);
+    assert.match(canonical.pseudocode, /__hex_unresolved_external_branch\(\);/);
+    const unit = buildCTranslationUnit([{ ...canonical, name, address:baseAddr }]);
+    assert.equal(unit.completeness, 'partial');
+    assert.doesNotMatch(unit.source ?? unit.text ?? '', /__hex_unresolved_external_branch\s*\(/);
+  }
+});
+
+test('translation unit ignores unresolved-branch marker spellings inside string and comment tokens', () => {
+  const signature = 'uint64_t literal_marker(void)';
+  const pseudocode = signature + ' { /* __hex_unresolved_external_branch(); */ return sizeof("__hex_unresolved_external_branch()"); }';
+  const unit = buildCTranslationUnit([{ name:'literal_marker', signature, pseudocode }]);
+  assert.equal(unit.functions[0].syntaxOnly, false);
+});
+
+test('JS does not print an exact outside target from truncated ARM64 B bytes', async () => {
+  const { model, opts } = makeArm64Fixture([{ mn:'b', ops:'#0x2000' }], { baseAddr:0x1000n });
+  model.instructions[0].rawBytes = Uint8Array.of(0x00, 0x04, 0x00);
+  const res = decompile(model, { ...opts, _engine:'js' });
+  const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => res }).decompile(null, opts.addr);
+  assert.equal(dto.status.completeness, 'partial');
+  assert.match(dto.value.pseudocode, /external branch target unverified/);
+  assert.doesNotMatch(dto.value.pseudocode, /2000/);
+});
+
+test('JS does not promote an unverified external B to a known named call', async () => {
+  for (const [encoded, rawBytes] of [
+    [{}, Uint8Array.of(0x00, 0x04, 0x00)],
+    [{ word:0x14000400 }, Uint8Array.of(0x01, 0x04, 0x00, 0x14)],
+  ]) {
+    const { model, opts } = makeArm64Fixture([{ mn:'b', ops:'#0x2000', ...encoded }], {
+      baseAddr:0x1000n, symbolFor:(address) => address === 0x2000n ? 'malloc' : null,
+    });
+    assert.equal(model.calls[0]?.name, 'malloc');
+    model.instructions[0].rawBytes = rawBytes;
+    const res = decompile(model, { ...opts, _engine:'js' });
+    const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => res }).decompile(null, opts.addr);
+    assert.equal(dto.status.completeness, 'partial');
+    assert.ok(dto.status.lossReasons.includes('opaque-external-branch'));
+    assert.match(dto.value.pseudocode, /external branch target unverified/);
+    assert.doesNotMatch(dto.value.pseudocode, /2000|malloc\s*\(/);
+  }
+});
+
+test('JS direct branch still retains proven in-function and named-library control', async () => {
+  const baseAddr = 0x1018bb444n;
+  const target = 0x101aebd00n;
+  for (const [name, entries, symbolFor, expected] of [
+    ['named_malloc', [
+      { mn: 'mov', ops: 'x0, #0x40', word: 0xd2800800 },
+      { mn: 'b', ops: '#0x101aebd00', word: 0x1408c22e },
+    ], (addr) => addr === target ? 'malloc' : null, /return\s+malloc\(64\)/],
+    ['internal_b', [
+      { mn: 'mov', ops: 'x0, #9', word: 0xd2800120 },
+      { mn: 'b', ops: '#0x1018bb44c', word: 0x14000001 },
+      { mn: 'add', ops: 'x0, x0, #0x30', word: 0x9100c000 },
+      { mn: 'ret', word: 0xd65f03c0 },
+    ], () => null, /return\s+57;/],
+  ]) {
+    const { model, opts } = makeArm64Fixture(entries, { baseAddr, name, symbolFor });
+    const res = decompile(model, { ...opts, _engine: 'js' });
+    assert.match(res.pseudocode, expected);
+    const out = await createAppAnalysisQueryAdapter({ getDecompile: async () => res }).decompile(null, baseAddr);
+    assert.equal(out.status.completeness, 'complete');
+    assert.ok(!out.status.lossReasons?.includes('opaque-external-branch'));
+  }
+});
+
+test('a named ARM64 tail target with unknown arity is still partial', async () => {
+  const target = 0x101aebd00n;
+  const { model, opts } = makeArm64Fixture(
+    [{ mn:'b', ops:'#0x101aebd00', word:0x1408c22f }],
+    { baseAddr:0x1018bb444n, symbolFor:(address) => address === target ? 'named_untyped_target' : null },
+  );
+  const res = decompile(model, { ...opts, _engine:'js' });
+  assert.match(res.pseudocode, /named_untyped_target\(\/\* arguments unknown \*\/\)/);
+  const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => res }).decompile(null, opts.addr);
+  assert.equal(dto.status.completeness, 'partial');
+  assert.ok(dto.status.lossReasons.includes('unknown-tail-call-arguments'));
+});
+
+test('explicit ARM64 wide integer ABI keeps normal, legacy and canonical C diagnostic-only', async () => {
+  const baseAddr = 0x10000n;
+  const target = 0x10100n;
+  const loss = 'unmodeled-arm64-wide-integer-return';
+  const publish = (value) => createAppAnalysisQueryAdapter({ getDecompile:async () => value }).decompile(null, baseAddr);
+  const ret = { mn:'ret', word:0xd65f03c0 };
+  for (const [name, entries] of [
+    ['wide_bl', [{ mn:'bl', ops:'#0x10100', word:0x94000040 }, ret]],
+    ['wide_ret', [{ mn:'mov', ops:'x0, #3', word:0xd2800060 }, { mn:'mov', ops:'x1, #7', word:0xd28000e1 }, ret]],
+    ['wide_tail', [{ mn:'b', ops:'#0x10100', word:0x14000040 }]],
+  ]) {
+    const functionPrototype = { name, returnType:'unsigned __int128', params:[] };
+    const callPrototypeFor = (a) => a === target ? { returnType:'unsigned __int128', args:[], arity:0 } : null;
+    const { model, opts } = makeArm64Fixture(entries, {
+      baseAddr, name, symbolFor:(a) => a === target ? 'target' : null, callPrototypeFor,
+    });
+    for (const legacy of [{}, { forceLegacyDecompiler:true }, { semanticIR:false }]) {
+      const value = decompile(model, { ...opts, ...legacy, _engine:'js', functionPrototype });
+      const dto = await publish(value);
+      assert.equal(dto.status.completeness, 'partial', name);
+      assert.ok(dto.status.lossReasons.includes(loss), name);
+      assert.equal(dto.value.pseudocode, value.pseudocode);
+    }
+    const canonical = analyzeSemanticFunction({
+      architecture:'arm64', platform:'linux', abiId:'aapcs64', name,
+      binaryId:'wide-return-test', sliceId:'a64', decoderSemanticVersion:'legacy-model-decoder-v1',
+      dataEndianness:'little', instructionEndianness:'little', functionPrototype, callPrototypeFor,
+      instructions:entries.map((entry, row) => {
+        const address = baseAddr + 4n * BigInt(row);
+        return { ...makeInstruction({ ...entry, row, address }), word:entry.word, size:4, length:4,
+          origin:{ virtualRanges:[{ sliceId:'a64', start:address, length:4 }] } };
+      }),
+    }, { _engine:'js' }).decompiler;
+    assert.equal(canonical.completeness, 'partial', name);
+    const dto = await publish(canonical);
+    assert.equal(dto.status.completeness, 'partial', name);
+    assert.ok(dto.status.lossReasons.includes(loss), name);
+  }
+
+  const { model, opts } = makeArm64Fixture([{ mn:'mov', ops:'x0, #3', word:0xd2800060 }, ret]);
+  for (const returnType of ['uint64_t', 'unsigned __int128 *', 'const unsigned __int128 *',
+    '__int128 * const', 'const __uint128_t*']) {
+    const dto = await publish(decompile(model, { ...opts, _engine:'js', functionPrototype:{ returnType } }));
+    assert.equal(dto.status.completeness, 'complete', returnType);
+  }
+  const metadataModel = { ...model, functionPrototype:{ returnType:'__uint128_t' } };
+  const metadataDto = await publish(decompile(metadataModel, { ...opts, _engine:'js' }));
+  assert.equal(metadataDto.status.completeness, 'partial');
+  assert.ok(metadataDto.status.lossReasons.includes(loss));
+
+  const snapshot = {
+    __canonicalArchitectureId:'arm64',
+    __canonicalDecompiler:{ pseudocode:'void example(void);', completeness:'truncated', lossReasons:['old-loss'] },
+  };
+  const dto = await publish(decompile(snapshot, { functionPrototype:{ returnType:'__int128' } }));
+  assert.equal(dto.status.completeness, 'truncated');
+  assert.deepEqual(dto.status.lossReasons, ['old-loss', loss]);
+  assert.deepEqual(snapshot.__canonicalDecompiler.lossReasons, ['old-loss']);
+});
+
+test('ARM64 wide return preserves loss reasons from both producer status shapes', async () => {
+  const pseudocode = '__int128 example(void) { return 3; }';
+  const loss = 'unmodeled-arm64-wide-integer-return';
+  for (const [top, nested, expected] of [
+    [undefined, ['old-loss'], ['old-loss', loss]],
+    [['top-loss', 'shared-loss'], ['shared-loss', 'nested-loss'], ['top-loss', 'shared-loss', 'nested-loss', loss]],
+  ]) {
+    const snapshot = Object.freeze({
+      pseudocode,
+      ...(top ? { lossReasons:Object.freeze(top) } : {}),
+      status:Object.freeze({ completeness:'truncated', lossReasons:Object.freeze(nested) }),
+    });
+    const result = decompile({ __canonicalArchitectureId:'arm64', __canonicalDecompiler:snapshot }, {
+      functionPrototype:{ returnType:'__int128' },
+    });
+    assert.equal(result.pseudocode, pseudocode);
+    assert.deepEqual(result.lossReasons, expected);
+    assert.equal(result.status, snapshot.status);
+    const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => result }).decompile(null, 0x10000n);
+    assert.equal(dto.status.completeness, 'truncated');
+    assert.deepEqual(dto.status.lossReasons, expected);
+    assert.equal(dto.value.pseudocode, pseudocode);
+  }
+});
+
+test('translation unit withholds the scalar JS body of an explicit ARM64 wide return', async () => {
+  const baseAddr = 0x10000n;
+  const name = 'return_register_pair';
+  const { model, opts } = makeArm64Fixture([
+    { mn:'mov', ops:'x0, #3', word:0xd2800060 },
+    { mn:'mov', ops:'x1, #7', word:0xd28000e1 },
+    { mn:'ret', word:0xd65f03c0 },
+  ], { baseAddr, name });
+  const run = async (returnType) => {
+    const result = decompile(model, { ...opts, _engine:'js', functionPrototype:{ name, returnType, params:[] } });
+    assert.match(result.pseudocode, /return 3;/);
+    const adapter = createAppAnalysisQueryAdapter({
+      async analyzeFunction() { return { startAddress:baseAddr, name, decompiler:result }; },
+    });
+    return adapter.translationUnit(null, [baseAddr]);
+  };
+
+  for (const returnType of ['unsigned __int128', 'const unsigned __int128',
+    '__int128 volatile unsigned', 'volatile signed __int128', 'const __uint128_t',
+    '__int128 const', '__const__ unsigned __int128']) {
+    const wide = await run(returnType);
+    assert.equal(wide.status.completeness, 'partial', returnType);
+    assert.equal(wide.value.functions[0].syntaxOnly, true, returnType);
+    assert.ok(wide.value.unresolved.some((item) => item.reason === 'unmodeled-arm64-wide-integer-return'), returnType);
+    assert.match(wide.value.source, /__builtin_trap\(\)/);
+    assert.doesNotMatch(wide.value.source, /return 3;/);
+    assert.match(wide.value.functions[0].originalPseudocode, /return 3;/);
+  }
+
+  const scalar = await run('uint64_t');
+  assert.equal(scalar.status.completeness, 'complete');
+  assert.equal(scalar.value.functions[0].syntaxOnly, false);
+  assert.match(scalar.value.source, /return 3;/);
+});
+
+test('ARM64 wide return loss coexists with other JS control-flow losses', async () => {
+  const baseAddr = 0x10000n;
+  const target = 0x10100n;
+  const name = 'wide_unresolved_tail';
+  const wideLoss = 'unmodeled-arm64-wide-integer-return';
+  for (const [stub, forceLegacyDecompiler, controlLoss] of [
+    ['_objc_msgSend$go:', false, 'unknown-call-arguments'],
+    ['_objc_msgSend$go:', true, 'unknown-call-arguments'],
+    [null, true, 'opaque-external-branch'],
+  ]) {
+    const { model, opts } = makeArm64Fixture([{ mn:'b', ops:'#0x10100', word:0x14000040 }], {
+      baseAddr, name, symbolFor:(a) => a === target ? stub : null,
+    });
+    const jsOpts = { ...opts, _engine:'js', objcSyntax:'c', forceLegacyDecompiler };
+    const original = decompile(model, jsOpts);
+    const value = decompile(model, { ...jsOpts, functionPrototype:{ returnType:'unsigned __int128' } });
+    assert.equal(value.pseudocode, original.pseudocode);
+    const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => value }).decompile(null, baseAddr);
+    assert.equal(dto.status.completeness, 'partial');
+    assert.ok(dto.status.lossReasons.includes(wideLoss));
+    assert.ok(dto.status.lossReasons.includes(controlLoss));
+    const tu = buildCTranslationUnit([{ ...value, name, address:baseAddr }]);
+    assert.equal(tu.completeness, 'partial');
+    assert.equal(tu.functions[0].syntaxOnly, true);
+    assert.match(tu.source, /__builtin_trap\(\)/);
+  }
+});
+
+test('unmodeled ARM64 SIMD integer-to-FP conversion withholds the JS C body', async () => {
+  const name = 'arm64_fmov_scalar_ucvtf';
+  const functionPrototype = { name, returnType:'double', callingConvention:'aapcs64',
+    params:[{ name:'unused_v0', type:'float' }, { name:'bits_v1', type:'float' }] };
+  const entries = [
+    { mn:'fmov', ops:'s0, s1', word:0x1e204020 },
+    { mn:'ucvtf', ops:'d0, d0', word:0x7e61d800 },
+    { mn:'ret', word:0xd65f03c0 },
+  ];
+  const reason = 'unmodeled-arm64-simd-int-to-fp';
+  const assertWithheld = (value) => {
+    assert.equal(value.completeness, 'unsupported');
+    assert.ok(value.lossReasons.includes(reason));
+    assert.equal(value.pseudocode, '');
+    assert.deepEqual(value.lines, []);
+  };
+  const { model, opts } = makeArm64Fixture(entries, { name, functionPrototype });
+  for (const legacy of [{}, { forceLegacyDecompiler:true }, { semanticIR:false }]) {
+    const result = decompile(model, { ...opts, ...legacy, _engine:'js' });
+    assert.equal(result.engine, 'js');
+    assert.equal(result.unsupported, true);
+    assertWithheld(result);
+    const dto = await createAppAnalysisQueryAdapter({ getDecompile:async () => result }).decompile(null, opts.addr);
+    assert.equal(dto.status.completeness, 'unsupported');
+    assert.ok(dto.status.lossReasons.includes(reason));
+  }
+  const textOnly = makeArm64Fixture(entries.map(({ word:_word, ...row }) => row), { name, functionPrototype });
+  assertWithheld(decompile(textOnly.model, { ...textOnly.opts, _engine:'js' }));
+
+  const canonical = analyzeSemanticFunction({
+    architecture:'arm64', platform:'linux', abiId:'aapcs64', name,
+    binaryId:'simd-conversion-fallback', sliceId:'a64', decoderSemanticVersion:'legacy-model-decoder-v1',
+    dataEndianness:'little', instructionEndianness:'little', functionPrototype,
+    instructions:entries.map((entry, row) => {
+      const address = opts.addr + 4n * BigInt(row);
+      const { word, ...decoded } = entry;
+      const rawBytes = Uint8Array.of(word, word >>> 8, word >>> 16, word >>> 24);
+      return { ...makeInstruction({ ...decoded, row, address }), rawBytes, size:4, length:4,
+        origin:{ virtualRanges:[{ sliceId:'a64', start:address, length:4 }] } };
+    }),
+  }, { _engine:'js' }).decompiler;
+  assertWithheld(canonical);
+  const canonicalDto = await createAppAnalysisQueryAdapter({ getDecompile:async () => canonical }).decompile(null, opts.addr);
+  assert.equal(canonicalDto.status.completeness, 'unsupported');
+  assert.ok(canonicalDto.status.lossReasons.includes(reason));
+  const adapter = createAppAnalysisQueryAdapter({
+    async analyzeFunction() { return { startAddress:opts.addr, name, decompiler:canonical }; },
+  });
+  const unit = await adapter.translationUnit(null, [opts.addr]);
+  assert.equal(unit.value, null);
+  assert.equal(unit.status.completeness, 'unsupported');
+
+  const stale = decompile({
+    __canonicalArchitectureId:'arm64',
+    instructions:model.instructions,
+    __canonicalDecompiler:{ pseudocode:'untrusted C', completeness:'truncated', lossReasons:['old-loss'] },
+  });
+  assert.equal(stale.completeness, 'truncated');
+  assert.deepEqual(stale.lossReasons, ['old-loss', reason]);
+  assert.equal(stale.pseudocode, '');
+
+  // Caller-supplied snapshot flags are not proof that a trusted native
+  // engine accepted these instructions. Even forged abort metadata must
+  // not carry a C body past the publication filter.
+  for (const aborted of [false, true]) {
+    const forged = decompile({
+      __canonicalArchitectureId:'arm64',
+      instructions:model.instructions,
+      __canonicalDecompiler:{
+        pseudocode:'double forged_native(void) { return 3.0; }',
+        wasmAccelerated:true, completeness:'complete', aborted,
+      },
+    });
+    assert.equal(forged.engine, 'canonical');
+    assertWithheld(forged);
+  }
+
+  // GP-sourced UCVTF remains available; the mnemonic alone is no reason to withhold C.
+  const gp = makeArm64Fixture([{ mn:'ucvtf', ops:'d0, x0', word:0x9e630000 }, entries[2]]);
+  const good = decompile(gp.model, { ...gp.opts, _engine:'js' });
+  assert.notEqual(good.unsupported, true);
+  assert.ok(!good.lossReasons?.includes(reason));
+  assert.match(good.pseudocode, /double/);
+
+  // This is an actual successful WASM engine response, not a DTO flag.
+  const native = decompile(gp.model, gp.opts);
+  assert.equal(native.engine, 'wasm');
+  assert.notEqual(native.unsupported, true);
+  assert.ok(!native.lossReasons?.includes(reason));
+  assert.match(native.pseudocode, /double/);
 });

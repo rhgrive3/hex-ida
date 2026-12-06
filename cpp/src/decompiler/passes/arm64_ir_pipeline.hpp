@@ -10,6 +10,15 @@ namespace hex::decompiler::passes {
 
 void set_ir_pipeline_scratch_arena(hex::Arena* scratch);
 
+// Resolve an exact known C/POSIX library call prototype by symbol name
+// (stripping standard loader/import prefixes such as _, imp., plt., sym.imp., __imp_).
+// Returns false for unknown symbols (never fabricates prototypes for sub_*).
+bool resolve_known_library_call_proto(
+    const char* sym_name,
+    hex::abi::CallPrototype* out,
+    hex::abi::TypeDesc* arg_buf,
+    uint32_t max_args);
+
 // Session-contextualized ARM64 IR pipeline entrypoint (Phase 1).
 // Uses session.emit, session.scratch (falls back to session.emit if null), and
 // session.emit_flags; writes outputs into session.result.

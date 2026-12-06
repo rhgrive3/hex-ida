@@ -15,6 +15,7 @@ import {
   stratumOf,
 } from '../../tools/decompiler/corpus/build-corpus.mjs';
 import {
+  analyzeDecompiledC,
   checkClangSyntaxC,
   checkClangSyntaxCAsync,
   classifyClangError,
@@ -287,6 +288,29 @@ test('WO1-Q: compareCorpusReports fails closed on every G-RECOMPILE regression a
   const r4 = compareCorpusReports({ overall: { ...base.overall, emptyBlocks: 17 } }, base);
   assert.equal(r4.ok, false);
   assert.equal(r4.regressions[0].metric, 'emptyBlocks');
+});
+
+test('WO1-Q: both clang pass count and pass rate are gated over the same corpus', () => {
+  const base = { overall: { total: 5000, successRate: 0.4352, successCount: 2176, clangCheckedCount: 2176,
+    clangPassCount: 827, clangPassRate: 0.380055, undeclaredNames: 0, emptyBlocks: 0 } };
+  // More functions decompile and pass clang, but the per-success rate drops: regression.
+  const grew = { overall: { ...base.overall, successRate: 0.687, successCount: 3435, clangCheckedCount: 3435,
+    clangPassCount: 918, clangPassRate: 0.267249 } };
+  const grewResult = compareCorpusReports(grew, base);
+  assert.equal(grewResult.ok, false);
+  assert.ok(grewResult.regressions.some((x) => x.metric === 'clangPassRate'));
+  const sameCount = { overall: { ...grew.overall, clangPassCount: 827, clangPassRate: 0.240757 } };
+  assert.ok(compareCorpusReports(sameCount, base).regressions.some((x) => x.metric === 'clangPassRate'));
+  assert.equal(compareCorpusReports({ overall: { ...base.overall, clangPassCount: 900, clangPassRate: 0.413603 } }, base).ok, true);
+  // Fewer functions pass clang: regression, even when the per-success rate rises.
+  const fewer = { overall: { ...base.overall, successRate: 0.3, successCount: 1500, clangCheckedCount: 1500,
+    clangPassCount: 826, clangPassRate: 0.550667 } };
+  const r = compareCorpusReports(fewer, base);
+  assert.equal(r.ok, false);
+  assert.ok(r.regressions.some((x) => x.metric === 'clangPassCount' && x.delta === -1));
+  // Different corpus totals: counts are not comparable, so the legacy rate gate applies.
+  const otherTotal = { overall: { ...grew.overall, total: 4999 } };
+  assert.ok(compareCorpusReports(otherTotal, base).regressions.some((x) => x.metric === 'clangPassRate'));
 });
 
 test('WO1-Q: G-RECOMPILE workflow checks exact SHA, verifies corpus SHA, fails closed on PR missing baseline, and uploads artifact', () => {
@@ -662,4 +686,40 @@ test('WO1-Q: build-corpus enforces Fat Mach-O and ELF64 bounds and deduplicates 
   const fns = extractElfFunctions(dupElf, 'elf:dup-addr');
   assert.equal(fns.length, 2, 'duplicate symbols sharing stValue must be deduplicated');
   assert.deepEqual(fns.map((f) => f.base), ['0x1000', '0x1008']);
+});
+
+test('WO1-Q: file-scope object declarations count as declared names', () => {
+  const declaredSrc = [
+    '#include <stdint.h>',
+    'extern unsigned char unk_1000[];',
+    'extern const uint8_t unk_2000;',
+    'void f(uint64_t a1)',
+    '{',
+    '    *(uint64_t*)((uint8_t*)unk_1000 + 8) = a1 + unk_2000;',
+    '}',
+  ].join('\n');
+  assert.equal(analyzeDecompiledC(declaredSrc).undeclaredCount, 0);
+  // A prototype or a reference without any declaration is still undeclared.
+  const undeclaredSrc = [
+    'int unk_1000(void);',
+    'void f(uint64_t a1)',
+    '{',
+    '    *(uint64_t*)((uint8_t*)unk_1000 + 8) = a1 + unk_2000;',
+    '}',
+  ].join('\n');
+  assert.deepEqual(analyzeDecompiledC(undeclaredSrc).undeclaredNames.sort(), ['unk_1000', 'unk_2000']);
+});
+
+test('WO1-Q: new metric extraction cannot compare against an older baseline', async () => {
+  const corpus = { version: 'v1-test', corpusSha256: 'a'.repeat(64),
+    functions: [{ idx: 0, stratum: 'tiny' }] };
+  const nativeResults = new Map([[0, { idx: 0, status: 0, text: 'int f(void) { return 1; }' }]]);
+  const current = await measureCorpus({ corpus, nativeResults, runClang: false });
+  assert.equal(current.measurementVersion, 3);
+  assert.equal(compareCorpusReports(current, { ...current }).ok, true);
+  for (const old of [undefined, 1, 2]) {
+    const cmp = compareCorpusReports(current, { ...current, measurementVersion: old });
+    assert.equal(cmp.ok, false);
+    assert.ok(cmp.regressions.some(r => r.metric === 'measurementVersion'));
+  }
 });

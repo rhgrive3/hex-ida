@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "decompiler/ir/ir_sp_analysis.hpp"
 #include "hex_core/arena.hpp"
 #include "hex_core/types.hpp"
 
@@ -55,6 +56,12 @@ static inline bool is_block_terminator(const DecInsn& d) {
   }
 }
 
+
+static inline bool is_noreturn_bl(const SsaBuildOptions& opts, const DecInsn& d) {
+  return d.kind == DEC_BL && opts.is_noreturn_target != nullptr &&
+         opts.is_noreturn_target(opts.is_noreturn_user, d.target_addr);
+}
+
 static inline const SsaSwitchHint* find_switch_hint(const SsaBuildOptions& opts, uint32_t word_idx) {
   if (!opts.switch_hints || opts.switch_hint_count == 0u) return nullptr;
   for (uint32_t i = 0u; i < opts.switch_hint_count; ++i) {
@@ -63,6 +70,354 @@ static inline const SsaSwitchHint* find_switch_hint(const SsaBuildOptions& opts,
     }
   }
   return nullptr;
+}
+
+static inline bool is_cond_branch_kind(DecKind k) {
+  return k == DEC_B_COND || k == DEC_CBZ || k == DEC_CBNZ || k == DEC_TBZ || k == DEC_TBNZ;
+}
+
+static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
+  if (reg >= 31u) return false;
+  if ((d.flags & DEC_FLAG_FP_SIMD) != 0u) return false;
+  switch (d.kind) {
+    case DEC_ADD_IMM:
+    case DEC_SUB_IMM:
+    case DEC_ADD_REG:
+    case DEC_SUB_REG:
+    case DEC_ADD_EXT:
+    case DEC_SUB_EXT:
+    case DEC_MADD:
+    case DEC_MSUB:
+    case DEC_SMADDL:
+    case DEC_SMSUBL:
+    case DEC_UMADDL:
+    case DEC_UMSUBL:
+    case DEC_SMULH:
+    case DEC_UMULH:
+    case DEC_UDIV:
+    case DEC_SDIV:
+    case DEC_LOGIC_IMM:
+    case DEC_LOGIC_REG:
+    case DEC_SHIFTV:
+    case DEC_UBFM:
+    case DEC_SBFM:
+    case DEC_BFM:
+    case DEC_EXTR:
+    case DEC_BITOP:
+    case DEC_MOVZ:
+    case DEC_MOVN:
+    case DEC_MOVK:
+    case DEC_COND_SEL:
+    case DEC_ADR:
+    case DEC_ADRP:
+    case DEC_LDR_LIT:
+    case DEC_MEM_LOAD:
+    case DEC_MRS:
+    case DEC_FP_FROM_SP:
+    case DEC_SP_FROM_FP:
+      return d.rd == reg;
+    case DEC_LDP:
+      return d.rd == reg || d.rm == reg;
+    default:
+      return false;
+  }
+}
+
+static bool resolve_straight_line_const_gp(const DecInsn* dec,
+                                           const uint8_t* is_branch_target,
+                                           uint32_t word_count,
+                                           uint32_t up_to,
+                                           uint8_t reg,
+                                           uint32_t depth,
+                                           uint64_t* out_val) {
+  if (reg >= 31u || depth > 12u || up_to > word_count) return false;
+  // The instruction being resolved can itself be a control-flow join.
+  // A preceding lexical definition does not dominate that join.
+  if (up_to < word_count && is_branch_target[up_to]) return false;
+  for (uint32_t idx = up_to; idx > 0u; --idx) {
+    const uint32_t k = idx - 1u;
+    const DecInsn& dk = dec[k];
+    if (is_block_terminator(dk) || dk.kind == DEC_BL || dk.kind == DEC_BLR) {
+      return false;
+    }
+    if (insn_writes_gp_reg(dk, reg)) {
+      if (dk.kind == DEC_ADR || dk.kind == DEC_ADRP) {
+        *out_val = dk.target_addr;
+        return true;
+      }
+      if (dk.kind == DEC_MOVZ && dk.width == 64u && dk.subop == 0u) {
+        *out_val = dk.imm_u;
+        return true;
+      }
+      if (dk.kind == DEC_ADD_IMM && dk.width == 64u && (dk.flags & DEC_FLAG_USES_SP) == 0u) {
+        uint64_t base = 0ULL;
+        if (!resolve_straight_line_const_gp(dec, is_branch_target, word_count, k, dk.rn, depth + 1u, &base)) {
+          return false;
+        }
+        *out_val = base + dk.imm_u;
+        return true;
+      }
+      if (dk.kind == DEC_LOGIC_REG && dk.width == 64u && dk.subop == 1u &&
+          dk.rn == 31u && dk.aux == 0u && (dk.flags & DEC_FLAG_INVERT_RM) == 0u) {
+        return resolve_straight_line_const_gp(dec, is_branch_target, word_count, k, dk.rm, depth + 1u, out_val);
+      }
+      if (dk.kind == DEC_ADD_REG && dk.width == 64u && dk.subop == 0u && dk.aux == 0u) {
+        uint64_t v0 = 0ULL, v1 = 0ULL;
+        if (resolve_straight_line_const_gp(dec, is_branch_target, word_count, k, dk.rn, depth + 1u, &v0) &&
+            resolve_straight_line_const_gp(dec, is_branch_target, word_count, k, dk.rm, depth + 1u, &v1)) {
+          *out_val = v0 + v1;
+          return true;
+        }
+        return false;
+      }
+      return false;
+    }
+    if (is_branch_target[k]) return false;
+  }
+  return false;
+}
+
+static bool read_target_bytes(const uint32_t* words,
+                              uint64_t base_addr,
+                              uint32_t word_count,
+                              const SsaBuildOptions& opts,
+                              uint64_t addr,
+                              uint32_t size,
+                              uint8_t* out_bytes) {
+  if (size == 0u || size > 8u) return false;
+  const uint64_t code_bytes = static_cast<uint64_t>(word_count) * 4ULL;
+  if (base_addr <= UINT64_MAX - code_bytes &&
+      addr >= base_addr &&
+      addr < base_addr + code_bytes &&
+      size <= (base_addr + code_bytes) - addr) {
+    const uint64_t off = addr - base_addr;
+    for (uint32_t b = 0u; b < size; ++b) {
+      const uint64_t boff = off + b;
+      const uint32_t w = words[boff >> 2u];
+      out_bytes[b] = static_cast<uint8_t>((w >> ((boff & 3ULL) * 8ULL)) & 0xFFu);
+    }
+    return true;
+  }
+  if (opts.read_mem) {
+    return opts.read_mem(opts.read_mem_user, addr, size, out_bytes);
+  }
+  return false;
+}
+
+static bool try_recover_pic_jump_table(hex::Arena& arena,
+                                       const uint32_t* words,
+                                       uint64_t base_addr,
+                                       uint32_t word_count,
+                                       const DecInsn* dec,
+                                       const uint8_t* is_branch_target,
+                                       const SsaBuildOptions& opts,
+                                       uint32_t br_idx,
+                                       SsaSwitchHint* out_hint) {
+  const DecInsn& br = dec[br_idx];
+  if (br.kind != DEC_BR || br.rn >= 31u) return false;
+
+  uint32_t run_start = br_idx;
+  while (run_start > 0u) {
+    if (is_branch_target[run_start]) break;
+    const DecInsn& prev = dec[run_start - 1u];
+    if (is_block_terminator(prev) || prev.kind == DEC_BL || prev.kind == DEC_BLR) break;
+    --run_start;
+  }
+
+  uint8_t cur_reg = br.rn;
+  uint32_t cursor = br_idx;
+  while (cursor > run_start) {
+    --cursor;
+    const DecInsn& dk = dec[cursor];
+    if (!insn_writes_gp_reg(dk, cur_reg)) continue;
+    if (dk.kind == DEC_LOGIC_REG && dk.width == 64u && dk.subop == 1u &&
+        dk.rn == 31u && dk.aux == 0u && (dk.flags & DEC_FLAG_INVERT_RM) == 0u) {
+      cur_reg = dk.rm;
+      continue;
+    }
+    break;
+  }
+  if (cursor < run_start || !insn_writes_gp_reg(dec[cursor], cur_reg)) return false;
+
+  bool has_base = false;
+  uint64_t base_pc = 0ULL;
+  uint8_t entry_shift = 0u;
+  uint32_t ld_idx = UINT32_MAX;
+
+  const DecInsn& def = dec[cursor];
+  if (def.kind == DEC_MEM_LOAD && def.aux == 8u && def.addr_mode == ADDR_REG_OFFSET) {
+    ld_idx = cursor;
+  } else if ((def.kind == DEC_ADD_REG || def.kind == DEC_ADD_EXT) && def.width == 64u) {
+    uint64_t bval = 0ULL;
+    uint8_t entry_reg = 0xFFu;
+    if (def.kind == DEC_ADD_REG && def.subop == 0u &&
+        resolve_straight_line_const_gp(dec, is_branch_target, word_count, cursor, def.rn, 0u, &bval)) {
+      has_base = true;
+      base_pc = bval;
+      entry_reg = def.rm;
+      entry_shift = def.aux;
+    } else if (def.kind == DEC_ADD_REG && def.subop == 0u && def.aux == 0u &&
+               resolve_straight_line_const_gp(dec, is_branch_target, word_count, cursor, def.rm, 0u, &bval)) {
+      has_base = true;
+      base_pc = bval;
+      entry_reg = def.rn;
+      entry_shift = 0u;
+    } else if (def.kind == DEC_ADD_EXT &&
+               resolve_straight_line_const_gp(dec, is_branch_target, word_count, cursor, def.rn, 0u, &bval)) {
+      has_base = true;
+      base_pc = bval;
+      entry_reg = def.rm;
+      entry_shift = def.aux;
+    }
+    if (entry_reg >= 31u || entry_shift > 4u) return false;
+    for (uint32_t k = cursor; k > run_start; --k) {
+      const DecInsn& dk = dec[k - 1u];
+      if (!insn_writes_gp_reg(dk, entry_reg)) continue;
+      if (dk.kind == DEC_MEM_LOAD && dk.addr_mode == ADDR_REG_OFFSET &&
+          (dk.aux == 1u || dk.aux == 2u || dk.aux == 4u || dk.aux == 8u)) {
+        ld_idx = k - 1u;
+      }
+      break;
+    }
+  } else {
+    return false;
+  }
+
+  if (ld_idx == UINT32_MAX) return false;
+  const DecInsn& ld = dec[ld_idx];
+  if (ld.rm >= 31u) return false;
+
+  uint64_t table_addr = 0ULL;
+  if (!resolve_straight_line_const_gp(dec, is_branch_target, word_count, ld_idx, ld.rn, 0u, &table_addr)) {
+    return false;
+  }
+
+  const uint8_t idx_reg = ld.rm;
+  bool found_bounds = false;
+  uint32_t case_count = 0u;
+  uint8_t sel_reg = idx_reg;
+  uint8_t sel_width = 32u;
+  int64_t min_case_val = 0;
+
+  auto check_cmp_before = [&](uint32_t bcond_idx, uint8_t reg_to_match) -> bool {
+    if (bcond_idx == 0u || dec[bcond_idx].kind != DEC_B_COND) return false;
+    const uint8_t cc = dec[bcond_idx].subop;
+    if (cc != 8u && cc != 2u && cc != 9u) return false;
+    const uint32_t lim = (bcond_idx > 8u) ? (bcond_idx - 8u) : 0u;
+    for (uint32_t k = bcond_idx; k > lim; --k) {
+      const DecInsn& dk = dec[k - 1u];
+      if (dk.kind == DEC_SUB_IMM && (dk.flags & DEC_FLAG_SETS_FLAGS) != 0u &&
+          dk.rd == 31u && dk.rn == reg_to_match) {
+        const uint64_t imm = dk.imm_u;
+        const uint64_t cnt64 = (cc == 2u) ? imm : (imm + 1ULL);
+        if (cnt64 == 0ULL || cnt64 > 4096ULL) return false;
+        case_count = static_cast<uint32_t>(cnt64);
+        sel_width = dk.width ? dk.width : 32u;
+        const uint32_t sub_lim = (k - 1u > 6u) ? (k - 7u) : 0u;
+        for (uint32_t m = k - 1u; m > sub_lim; --m) {
+          const DecInsn& dm = dec[m - 1u];
+          if (insn_writes_gp_reg(dm, reg_to_match)) {
+            if (dm.kind == DEC_SUB_IMM && (dm.flags & DEC_FLAG_USES_SP) == 0u &&
+                dm.rn < 31u && dm.imm_u <= 0x7FFFFFFFULL) {
+              // The selector is read at BR, not at SUB. If SUB overwrites
+              // its source (or the source is overwritten later), use the
+              // normalized index and zero-based cases instead.
+              bool original_live = dm.rn != reg_to_match;
+              for (uint32_t q = m; original_live && q < br_idx; ++q) {
+                if (insn_writes_gp_reg(dec[q], dm.rn) ||
+                    dec[q].kind == DEC_BL || dec[q].kind == DEC_BLR) original_live = false;
+              }
+              if (original_live) {
+                sel_reg = dm.rn;
+                sel_width = dm.width ? dm.width : sel_width;
+                min_case_val = static_cast<int64_t>(dm.imm_u);
+              }
+            }
+            break;
+          }
+        }
+        return true;
+      }
+      if ((dk.flags & DEC_FLAG_SETS_FLAGS) != 0u || is_block_terminator(dk)) break;
+    }
+    return false;
+  };
+
+  if (run_start > 0u && dec[run_start - 1u].kind == DEC_B_COND &&
+      (dec[run_start - 1u].subop == 8u || dec[run_start - 1u].subop == 2u) &&
+      dec[run_start - 1u].target_idx > br_idx) {
+    found_bounds = check_cmp_before(run_start - 1u, idx_reg);
+  }
+  if (!found_bounds) {
+    const uint32_t scan_lo = (run_start > 16u) ? (run_start - 16u) : 0u;
+    for (uint32_t k = run_start; k > scan_lo; --k) {
+      const DecInsn& dk = dec[k - 1u];
+      if (dk.kind == DEC_B_COND && dk.subop == 9u && dk.target_idx == run_start) {
+        if (check_cmp_before(k - 1u, idx_reg)) {
+          found_bounds = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!found_bounds || case_count == 0u) return false;
+  // A recovered selector must still contain the checked index at BR.
+  for (uint32_t q = ld_idx; q < br_idx; ++q) {
+    if (insn_writes_gp_reg(dec[q], sel_reg)) return false;
+  }
+
+  uint32_t* target_idxs = arena.alloc<uint32_t>(case_count);
+  int64_t* case_vals = arena.alloc<int64_t>(case_count);
+  if (!target_idxs || !case_vals) return false;
+
+  const uint64_t code_bytes = static_cast<uint64_t>(word_count) * 4ULL;
+  const uint64_t code_end = (base_addr <= UINT64_MAX - code_bytes) ? (base_addr + code_bytes) : UINT64_MAX;
+  const bool is_signed = (ld.flags & DEC_FLAG_SIGNED) != 0u;
+
+  for (uint32_t k = 0u; k < case_count; ++k) {
+    uint8_t raw[8] = {};
+    const uint64_t entry_addr = table_addr + static_cast<uint64_t>(k) * ld.aux;
+    if (!read_target_bytes(words, base_addr, word_count, opts, entry_addr, ld.aux, raw)) {
+      return false;
+    }
+    uint64_t uval = 0ULL;
+    for (uint32_t b = 0u; b < ld.aux; ++b) {
+      uval |= static_cast<uint64_t>(raw[b]) << (b * 8u);
+    }
+    int64_t offset = 0;
+    if (is_signed) {
+      if (ld.aux == 1u) offset = static_cast<int8_t>(uval);
+      else if (ld.aux == 2u) offset = static_cast<int16_t>(uval);
+      else if (ld.aux == 4u) offset = static_cast<int32_t>(uval);
+      else offset = static_cast<int64_t>(uval);
+    } else {
+      offset = static_cast<int64_t>(uval);
+    }
+
+    uint64_t target_pc = 0ULL;
+    if (has_base) {
+      const int64_t scaled = offset * (1LL << entry_shift);
+      if (scaled < 0 && static_cast<uint64_t>(-scaled) > base_pc) return false;
+      target_pc = static_cast<uint64_t>(static_cast<int64_t>(base_pc) + scaled);
+    } else {
+      target_pc = uval;
+    }
+
+    if (target_pc < base_addr || target_pc >= code_end || ((target_pc - base_addr) & 3ULL) != 0ULL) {
+      return false;
+    }
+    target_idxs[k] = static_cast<uint32_t>((target_pc - base_addr) / 4ULL);
+    case_vals[k] = min_case_val + static_cast<int64_t>(k);
+  }
+
+  out_hint->br_word_idx = br_idx;
+  out_hint->target_idxs = target_idxs;
+  out_hint->target_count = case_count;
+  out_hint->case_values = case_vals;
+  out_hint->default_idx = -1;
+  out_hint->selector_reg = sel_reg;
+  out_hint->selector_width = sel_width;
+  return true;
 }
 
 static inline bool ir_op_has_side_effect(const IrInst& ins) {
@@ -82,6 +437,8 @@ static inline bool ir_op_has_side_effect(const IrInst& ins) {
     case OP_TRAP:
     case OP_SWITCH:
       return true;
+    case OP_NEON_INTRINSIC:
+      return ins.reg_class == REG_CLASS_MEM;
     default:
       return false;
   }
@@ -446,8 +803,18 @@ static void collect_block_slot_defs(
         break;
       case DEC_ADD_REG:
       case DEC_SUB_REG:
+      case DEC_ADD_CARRY:
+        mark_gp(d.rd);
+        if ((d.flags & DEC_FLAG_SETS_FLAGS) != 0u) mark_def(kSlotFlags);
+        break;
       case DEC_MADD:
       case DEC_MSUB:
+      case DEC_SMADDL:
+      case DEC_SMSUBL:
+      case DEC_UMADDL:
+      case DEC_UMSUBL:
+      case DEC_SMULH:
+      case DEC_UMULH:
       case DEC_UDIV:
       case DEC_SDIV:
       case DEC_LOGIC_REG:
@@ -558,20 +925,74 @@ static void collect_block_slot_defs(
       case DEC_SIMD_BINOP:
       case DEC_SIMD_DUP:
       case DEC_SIMD_MOVI:
+      case DEC_SIMD_UNOP:
+      case DEC_SIMD_TBL:
+      case DEC_SIMD_TAIL:
         mark_vec(d.rd);
         break;
+      case DEC_SIMD_LANE:
+        if (d.subop == SIMD_LANE_UMOV) mark_gp(d.rd);
+        else mark_vec(d.rd);
+        break;
+      case DEC_SIMD_FP_UNOP:
+      case DEC_SIMD_FP_ELEM:
+        mark_vec(d.rd);
+        break;
+      case DEC_SIMD_STRUCT_LDST: {
+        const bool is_load = (d.aux & 0x80u) != 0u;
+        const uint32_t k = (d.aux >> 2u) & 7u;
+        if (is_load) {
+          for (uint32_t r = 0u; r < k; ++r) {
+            mark_vec(static_cast<uint8_t>((d.rd + r) & 31u));
+          }
+        } else {
+          mark_def(kSlotMemToken);
+        }
+        if (d.addr_mode == ADDR_POST_INDEX) {
+          if (d.rn == 31u) mark_def(kSlotSP);
+          else mark_gp(d.rn);
+        }
+        break;
+      }
       case DEC_FP_CVT_INT:
-        if (d.subop == FP_SCVTF || d.subop == FP_UCVTF) mark_vec(d.rd);
+        if (d.subop == FP_SCVTF || d.subop == FP_UCVTF ||
+            d.subop >= FP_SCVTF_VEC) mark_vec(d.rd);
         else mark_gp(d.rd);
+        break;
+      case DEC_SIMD_SMOV:
+      case DEC_SIMD_UMOV:
+        mark_gp(d.rd);
+        break;
+      case DEC_SIMD_INS_GP:
+      case DEC_SIMD_INS_ELEM:
+        mark_vec(d.rd);
         break;
       case DEC_FP_MOV:
         if (d.subop == FP_MOV_TO_GP) mark_gp(d.rd);
         else mark_vec(d.rd);
         break;
       case DEC_FP_CMP:
+      case DEC_FP_CCMP:
+      case DEC_CCMP_REG:
+      case DEC_CCMP_IMM:
         mark_def(kSlotFlags);
         break;
+      case DEC_NEON_OPAQUE: {
+        const uint32_t w = static_cast<uint32_t>(d.imm_u);
+        const bool is_ldst = (w & 0xBE000000u) == 0x0C000000u;
+        if (is_ldst && ((w >> 22u) & 1u) == 0u) {
+          mark_def(kSlotMemToken);
+        } else if ((w & 0x9FE08400u) == 0x0E000400u &&
+                   (((w >> 10u) & 0x1Fu) == 0x0Fu || ((w >> 10u) & 0x1Fu) == 0x0Bu)) {
+          mark_gp(d.rd);
+        } else {
+          mark_vec(d.rd);
+        }
+        break;
+      }
       case DEC_MSR:
+      case DEC_BARRIER:
+      case DEC_SVC:
         mark_def(kSlotMemToken);
         break;
       case DEC_PAC:
@@ -608,7 +1029,1081 @@ static inline uint8_t mem_flags_from_dec(const DecInsn& d) {
   return mf;
 }
 
+static constexpr uint32_t kMaxCalleeSlots = 20u;
+
+struct CalleeSlotSpec {
+  uint32_t slot;
+  uint8_t is_vec;
+  uint8_t reg_idx;
+};
+
+static uint32_t collect_callee_slots(const SsaBuildOptions& opts, CalleeSlotSpec out[kMaxCalleeSlots]) {
+  uint32_t n = 0u;
+  for (uint32_t r = 19u; r <= 30u; ++r) {
+    if (opts.is_swift_abi && (r == 20u || r == 21u || r == 22u)) continue;
+    out[n++] = CalleeSlotSpec{reg_slot_gp(static_cast<uint8_t>(r)), 0u, static_cast<uint8_t>(r)};
+  }
+  for (uint32_t v = 8u; v <= 15u; ++v) {
+    out[n++] = CalleeSlotSpec{reg_slot_vec(static_cast<uint8_t>(v)), 1u, static_cast<uint8_t>(v)};
+  }
+  return n;
+}
+
+static void sort_i64(int64_t* a, uint32_t n) {
+  if (n < 2u) return;
+  for (uint32_t start = n / 2u; start > 0u; ) {
+    --start;
+    uint32_t root = start;
+    while (root * 2u + 1u < n) {
+      uint32_t child = root * 2u + 1u;
+      if (child + 1u < n && a[child] < a[child + 1u]) ++child;
+      if (a[root] < a[child]) {
+        const int64_t tmp = a[root];
+        a[root] = a[child];
+        a[child] = tmp;
+        root = child;
+      } else {
+        break;
+      }
+    }
+  }
+  for (uint32_t end = n; end > 1u; ) {
+    --end;
+    const int64_t tmp = a[0];
+    a[0] = a[end];
+    a[end] = tmp;
+    uint32_t root = 0u;
+    while (root * 2u + 1u < end) {
+      uint32_t child = root * 2u + 1u;
+      if (child + 1u < end && a[child] < a[child + 1u]) ++child;
+      if (a[root] < a[child]) {
+        const int64_t t2 = a[root];
+        a[root] = a[child];
+        a[child] = t2;
+        root = child;
+      } else {
+        break;
+      }
+    }
+  }
+}
+
+static bool has_escaped_in_range(const int64_t* sorted, uint32_t n, int64_t lo, int64_t hi) {
+  uint32_t l = 0u, r = n;
+  while (l < r) {
+    const uint32_t mid = l + (r - l) / 2u;
+    if (sorted[mid] < lo) l = mid + 1u;
+    else r = mid;
+  }
+  return l < n && sorted[l] < hi;
+}
+
+static inline bool inst_dec_insn(const SsaFunction& fn, const IrInst& ins, const DecInsn** out_dec) {
+  if (!fn.dec || ins.pc < fn.base_addr) return false;
+  const uint64_t diff = ins.pc - fn.base_addr;
+  if ((diff & 3ULL) != 0ULL) return false;
+  const uint64_t idx = diff >> 2u;
+  if (idx >= fn.word_count) return false;
+  *out_dec = &fn.dec[idx];
+  return true;
+}
+
+static inline bool is_mem_write_inst(const IrInst& ins) {
+  return ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE ||
+         ins.op == OP_ATOMIC_RMW || ins.op == OP_ATOMIC_CAS ||
+         (ins.op == OP_NEON_INTRINSIC && (ins.subop == 0xFEu || ins.subop == IR_NEON_ST_LANE || ins.subop == IR_NEON_ST_STRUCT_REG));
+}
+
+static inline bool is_mem_read_inst(const IrInst& ins) {
+  return ins.op == OP_MEM_LOAD || ins.op == OP_LOAD || ins.op == OP_ATOMIC_LOAD ||
+         ins.op == OP_ATOMIC_RMW || ins.op == OP_ATOMIC_CAS ||
+         (ins.op == OP_NEON_INTRINSIC && (ins.subop == 0xFDu || ins.subop == IR_NEON_LD1R || ins.subop == IR_NEON_LD_LANE || ins.subop == IR_NEON_LD_STRUCT_LANE));
+}
+
+static HexStatus mark_proven_callee_saved_spills(
+    hex::Arena& arena,
+    SsaFunction& fn,
+    const SsaBuildOptions& opts,
+    const uint32_t* exit_callee_vals,
+    const uint8_t* exit_is_ret) {
+  const uint32_t ni = fn.num_insts;
+  const uint32_t nb = fn.num_blocks;
+  if (ni == 0u || nb == 0u || !exit_callee_vals || !exit_is_ret) return HEX_OK;
+
+  hex::ArenaScope sc(arena);
+
+  SpOffsetTable sp_table{};
+  if (!compute_sp_offsets(arena, arena, fn.insts, ni, fn.phi_args, fn.num_phi_args, &sp_table)) {
+    return HEX_ERR_OOM;
+  }
+  if (sp_table.entry_sp_id == kNoVal) return HEX_OK;
+
+  SpIntervalTable sp_iv{};
+  if (!compute_sp_intervals(arena, arena, fn.insts, ni, fn.phi_args, fn.num_phi_args, sp_table, &sp_iv)) {
+    return HEX_ERR_OOM;
+  }
+
+  MemSsaScratch ms{};
+  MemSsaScratch ms_exit{};
+  MemSsaScratch ms_fwd_l{};
+  if (!ms.init(arena, ni) || !ms_exit.init(arena, ni) || !ms_fwd_l.init(arena, ni)) {
+    return HEX_ERR_OOM;
+  }
+
+  uint32_t* use_off = hex::arena_alloc_zeroed<uint32_t>(arena, ni + 1u);
+  uint32_t* use_cur = arena.alloc<uint32_t>(ni);
+  uint8_t* has_external_use = hex::arena_alloc_zeroed<uint8_t>(arena, ni);
+  uint8_t* val_escaped = hex::arena_alloc_zeroed<uint8_t>(arena, ni);
+  int64_t* escaped_offs = arena.alloc<int64_t>(ni);
+  uint32_t* mem_writes = arena.alloc<uint32_t>(ni);
+  uint32_t* mem_reads = arena.alloc<uint32_t>(ni);
+  uint32_t* blk_stamp = hex::arena_alloc_zeroed<uint32_t>(arena, nb);
+  uint32_t* blk_queue = arena.alloc<uint32_t>(nb + 1u);
+  uint32_t* ret_blks = arena.alloc<uint32_t>(nb);
+  uint32_t* cand_ids = arena.alloc<uint32_t>(ni);
+  int64_t* cand_lo = arena.alloc<int64_t>(ni);
+  int64_t* cand_hi = arena.alloc<int64_t>(ni);
+  uint32_t* is_cand_stamp = hex::arena_alloc_zeroed<uint32_t>(arena, ni);
+  uint32_t* restore_stamp = hex::arena_alloc_zeroed<uint32_t>(arena, ni);
+  uint32_t* restore_list = arena.alloc<uint32_t>(ni);
+  int64_t* restore_lo = arena.alloc<int64_t>(ni);
+  int64_t* restore_hi = arena.alloc<int64_t>(ni);
+  uint8_t* proven_spill = hex::arena_alloc_zeroed<uint8_t>(arena, ni);
+  uint8_t* proven_frame = hex::arena_alloc_zeroed<uint8_t>(arena, ni);
+  uint32_t* store_fail_stamp = hex::arena_alloc_zeroed<uint32_t>(arena, ni);
+  uint8_t* mark_restore = hex::arena_alloc_zeroed<uint8_t>(arena, ni);
+  if (!use_off || !use_cur || !has_external_use || !val_escaped || !escaped_offs ||
+      !mem_writes || !mem_reads || !blk_stamp || !blk_queue || !ret_blks ||
+      !cand_ids || !cand_lo || !cand_hi || !is_cand_stamp || !restore_stamp ||
+      !restore_list || !restore_lo || !restore_hi || !proven_spill || !proven_frame ||
+      !store_fail_stamp || !mark_restore) {
+    return HEX_ERR_OOM;
+  }
+
+  bool has_dynamic_sp_escape = false;
+  uint32_t num_escaped_offs = 0u;
+  uint32_t num_mem_writes = 0u;
+  uint32_t num_mem_reads = 0u;
+
+  auto record_sp_escape = [&](uint32_t v) {
+    if (v == kNoVal || v >= ni) return;
+    if (sp_table.is_derived(v) && !sp_table.has_offset(v)) {
+      has_dynamic_sp_escape = true;
+    } else if (sp_table.has_offset(v) && !val_escaped[v]) {
+      val_escaped[v] = 1u;
+      escaped_offs[num_escaped_offs++] = sp_table.offset_of(v);
+    }
+  };
+  auto mark_external_and_escape = [&](uint32_t v) {
+    if (v == kNoVal || v >= ni) return;
+    has_external_use[v] = 1u;
+    record_sp_escape(v);
+  };
+  auto check_dynamic_addr = [&](uint32_t /*addr*/) {
+    // Dynamic SP-derived memory addresses (e.g. indexed local arrays, aligned SP)
+    // are checked per candidate spill slot [lo, hi) via SpIntervalTable::may_overlap().
+  };
+
+  auto count_edge = [&](uint32_t def_id) {
+    if (def_id < ni) ++use_off[def_id + 1u];
+  };
+
+  for (uint32_t i = 0u; i < ni; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.dead || ins.block >= nb || !fn.cfg.reachable_mask[ins.block]) continue;
+    if (is_mem_write_inst(ins)) mem_writes[num_mem_writes++] = i;
+    if (is_mem_read_inst(ins)) mem_reads[num_mem_reads++] = i;
+
+    if (ins.op == OP_NOP) continue;
+    if (ins.op == OP_PHI) {
+      if (fn.phi_args && ins.phi_cnt > 0u && ins.phi_off <= fn.num_phi_args &&
+          ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          const uint32_t pv = fn.phi_args[ins.phi_off + k].val;
+          if (pv != i) count_edge(pv);
+        }
+      }
+      continue;
+    }
+    if (ins.op == OP_CALL_CLOBBER) {
+      if (ins.subop == CLOBBER_KEEP_LO64 && ins.src1 != i) count_edge(ins.src1);
+      continue;
+    }
+
+    if (ins.src0 != i) count_edge(ins.src0);
+    if (ins.src1 != i && ins.src1 != ins.src0) count_edge(ins.src1);
+    if (ins.src2 != i && ins.src2 != ins.src0 && ins.src2 != ins.src1) count_edge(ins.src2);
+
+    if (fn.call_args && ins.call_arg_cnt > 0u &&
+        ins.call_arg_off <= fn.num_call_args &&
+        ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+      for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+        const uint32_t av = fn.call_args[ins.call_arg_off + k];
+        if (av != i) {
+          count_edge(av);
+          mark_external_and_escape(av);
+        }
+      }
+    }
+
+    if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED || ins.op == OP_CONST ||
+        ins.op == OP_ADDR_GLOBAL || ins.op == OP_TRAP || ins.op == OP_EXCLUSIVE_CLEAR ||
+        ins.op == OP_COPY || ins.op == OP_ADD || ins.op == OP_SUB ||
+        ins.op == OP_FLAG_SUB || ins.op == OP_FLAG_ADD || ins.op == OP_FLAG_TST) {
+      // Value propagation / non-escaping defs.
+    } else if (ins.op == OP_MEM_LOAD || ins.op == OP_LOAD || ins.op == OP_ATOMIC_LOAD ||
+               (ins.op == OP_NEON_INTRINSIC && ins.subop == 0xFDu)) {
+      check_dynamic_addr(ins.src0);
+    } else if (ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE ||
+               ins.op == OP_ATOMIC_RMW || ins.op == OP_ATOMIC_CAS ||
+               (ins.op == OP_NEON_INTRINSIC && ins.subop == 0xFEu)) {
+      check_dynamic_addr(ins.src0);
+      record_sp_escape(ins.src1);
+      if (ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_CAS) record_sp_escape(ins.src2);
+    } else {
+      // OP_CALL / OP_ICALL / OP_TAILCALL / OP_SWITCH and all non-pointer-arithmetic ops.
+      record_sp_escape(ins.src0);
+      record_sp_escape(ins.src1);
+      record_sp_escape(ins.src2);
+    }
+  }
+
+  for (uint32_t b = 0u; b < nb; ++b) {
+    if (!fn.cfg.reachable_mask[b]) continue;
+    const BlockTerm& tm = fn.terms[b];
+    if (tm.op == TERM_RET || tm.op == TERM_COND_ZERO || tm.op == TERM_COND_BIT ||
+        tm.op == TERM_COND_FLAG || tm.op == TERM_SWITCH) {
+      mark_external_and_escape(tm.val);
+    }
+  }
+
+  for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+    const SsaCallRegSnapshot& sn = fn.call_snaps[c];
+    if (sn.call_inst >= ni) continue;
+    const IrInst& ci = fn.insts[sn.call_inst];
+    if (ci.dead || ci.block >= nb || !fn.cfg.reachable_mask[ci.block]) continue;
+
+    uint64_t root_mask = 0ULL;
+    bool have_proto_mask = false;
+    const uint64_t target =
+        (ci.op == OP_CALL || (ci.op == OP_TAILCALL && ci.subop == 0u)) ? ci.imm : 0ULL;
+    if (fn.call_arg_roots_v2 != nullptr) {
+      SsaBuildOptions::SsaCallArgRootInfo info{};
+      if (fn.call_arg_roots_v2(fn.call_arg_roots_user, sn.call_inst, target, &info) &&
+          info.proto_known) {
+        have_proto_mask = true;
+        root_mask = info.reg_mask;
+      }
+    } else if (fn.call_arg_roots != nullptr) {
+      const uint64_t m = fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target);
+      if (m != 0ULL) {
+        have_proto_mask = true;
+        root_mask = m;
+      }
+    }
+
+    for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
+      mark_external_and_escape(sn.gp[r]);
+    }
+    if (opts.is_swift_abi) {
+      for (uint32_t r = 20u; r <= 22u && r < kCallSnapGpRegs; ++r) {
+        mark_external_and_escape(sn.gp[r]);
+      }
+    }
+    if (have_proto_mask) {
+      for (uint32_t r = 8u; r < kCallSnapGpRegs; ++r) {
+        if ((root_mask & (1ULL << r)) != 0ULL) mark_external_and_escape(sn.gp[r]);
+      }
+    }
+    for (uint32_t v = 0u; v < 8u && v < kCallSnapVecRegs; ++v) {
+      mark_external_and_escape(sn.vec[v]);
+    }
+  }
+
+  for (uint32_t i = 0u; i < ni; ++i) use_off[i + 1u] += use_off[i];
+  const uint32_t total_uses = use_off[ni];
+  uint32_t* use_dst = arena.alloc<uint32_t>(total_uses > 0u ? total_uses : 1u);
+  if (!use_dst) return HEX_ERR_OOM;
+  for (uint32_t i = 0u; i < ni; ++i) use_cur[i] = use_off[i];
+
+  auto add_edge = [&](uint32_t def_id, uint32_t user_id) {
+    if (def_id < ni) use_dst[use_cur[def_id]++] = user_id;
+  };
+  for (uint32_t i = 0u; i < ni; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.dead || ins.block >= nb || !fn.cfg.reachable_mask[ins.block]) continue;
+    if (ins.op == OP_NOP) continue;
+    if (ins.op == OP_PHI) {
+      if (fn.phi_args && ins.phi_cnt > 0u && ins.phi_off <= fn.num_phi_args &&
+          ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          const uint32_t pv = fn.phi_args[ins.phi_off + k].val;
+          if (pv != i) add_edge(pv, i);
+        }
+      }
+      continue;
+    }
+    if (ins.op == OP_CALL_CLOBBER) {
+      if (ins.subop == CLOBBER_KEEP_LO64 && ins.src1 != i) add_edge(ins.src1, i);
+      continue;
+    }
+    if (ins.src0 != i) add_edge(ins.src0, i);
+    if (ins.src1 != i && ins.src1 != ins.src0) add_edge(ins.src1, i);
+    if (ins.src2 != i && ins.src2 != ins.src0 && ins.src2 != ins.src1) add_edge(ins.src2, i);
+    if (fn.call_args && ins.call_arg_cnt > 0u &&
+        ins.call_arg_off <= fn.num_call_args &&
+        ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+      for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+        const uint32_t av = fn.call_args[ins.call_arg_off + k];
+        if (av != i) add_edge(av, i);
+      }
+    }
+  }
+
+  sort_i64(escaped_offs, num_escaped_offs);
+
+  auto follow_copies = [&](uint32_t v) -> uint32_t {
+    for (uint32_t step = 0u; step < ni && v != kNoVal && v < ni; ++step) {
+      const IrInst& ins = fn.insts[v];
+      if (ins.dead || ins.op != OP_COPY || ins.width < 64u) break;
+      v = ins.src0;
+    }
+    return v;
+  };
+
+  auto sp_abs_resolve = [&](uint32_t addr, int64_t* out_off) -> bool {
+    if (!sp_table.has_offset(addr)) return false;
+    if (out_off) *out_off = sp_table.offset_of(addr);
+    return true;
+  };
+
+  auto read_offset_bounds = [&](uint32_t rid, int64_t* out_lo, int64_t* out_hi) -> bool {
+    const IrInst& rins = fn.insts[rid];
+    if (rins.mem_bytes == 0u || !sp_table.has_offset(rins.src0)) return false;
+    int64_t rlo = sp_table.offset_of(rins.src0);
+    if (rins.op == OP_ATOMIC_LOAD && rins.src1 != kNoVal) {
+      if (__builtin_add_overflow(rlo, static_cast<int64_t>(rins.imm), &rlo)) return false;
+    }
+    int64_t rhi = 0LL;
+    if (__builtin_add_overflow(rlo, static_cast<int64_t>(rins.mem_bytes), &rhi)) return false;
+    *out_lo = rlo;
+    *out_hi = rhi;
+    return true;
+  };
+
+  CalleeSlotSpec specs[kMaxCalleeSlots]{};
+  const uint32_t num_specs = collect_callee_slots(opts, specs);
+
+  uint32_t cs_by_slot[kNumArchSlots];
+  for (uint32_t s = 0u; s < kNumArchSlots; ++s) cs_by_slot[s] = kNoVal;
+  for (uint32_t i = 0u; i < ni; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (!ins.dead && ins.op == OP_CALLEE_SAVED && ins.slot < kNumArchSlots) {
+      cs_by_slot[ins.slot] = i;
+    }
+  }
+
+  uint32_t cur_blk_stamp = 0u;
+  uint32_t cur_cand_stamp = 0u;
+  uint32_t cur_rest_stamp = 0u;
+  uint32_t cur_fail_stamp = 0u;
+
+  // Record whether cs_id has clean spill-only uses (computed per slot).
+  bool cs_step2_ok[kMaxCalleeSlots]{};
+  uint32_t cs_cand_stamp[kMaxCalleeSlots]{};
+
+  for (uint32_t s_idx = 0u; s_idx < num_specs; ++s_idx) {
+    const CalleeSlotSpec& sp = specs[s_idx];
+    const uint32_t cs_id = (sp.slot < kNumArchSlots) ? cs_by_slot[sp.slot] : kNoVal;
+    if (cs_id == kNoVal) continue;
+    const bool is_vec = (sp.is_vec != 0u);
+
+    if (++cur_cand_stamp == 0u) {
+      hex::mem_set(is_cand_stamp, 0, sizeof(uint32_t) * ni);
+      cur_cand_stamp = 1u;
+    }
+    const uint32_t cst = cur_cand_stamp;
+    cs_cand_stamp[s_idx] = cst;
+
+    // 1. Collect candidate spill stores S for cs_id.
+    uint32_t num_cands = 0u;
+    for (uint32_t i = 0u; i < ni; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (ins.dead || ins.op != OP_MEM_STORE || ins.block >= nb ||
+          !fn.cfg.reachable_mask[ins.block]) {
+        continue;
+      }
+      if ((ins.mem_flags & IR_MEM_VOLATILE) != 0u) continue;
+      if (!(ins.mem_bytes == 8u || (is_vec && ins.mem_bytes == 16u))) continue;
+      if (follow_copies(ins.src1) != cs_id) continue;
+      if (!sp_table.has_offset(ins.src0)) continue;
+      const int64_t lo = sp_table.offset_of(ins.src0);
+      int64_t hi = 0LL;
+      if (__builtin_add_overflow(lo, static_cast<int64_t>(ins.mem_bytes), &hi)) continue;
+      if (!(lo < 0LL && hi <= 0LL)) continue;
+      is_cand_stamp[i] = cst;
+      cand_lo[i] = lo;
+      cand_hi[i] = hi;
+      cand_ids[num_cands++] = i;
+    }
+    if (num_cands == 0u) continue;
+
+    // 2. Forward BFS from cs_id through OP_COPY / OP_PHI (/ CLOBBER_KEEP_LO64 for VEC).
+    bool bad_use = (has_external_use[cs_id] != 0u);
+    const uint32_t st_fwd = ms.next_stamp();
+    if (!bad_use) {
+      uint32_t qh = 0u, qt = 0u;
+      ms.stamp[cs_id] = st_fwd;
+      ms.worklist[qt++] = cs_id;
+      while (qh < qt && !bad_use) {
+        const uint32_t u = ms.worklist[qh++];
+        for (uint32_t e = use_off[u]; e < use_off[u + 1u]; ++e) {
+          const uint32_t user = use_dst[e];
+          const IrInst& ui = fn.insts[user];
+          if ((ui.op == OP_COPY && ui.width >= 64u) ||
+              (ui.op == OP_PHI && ui.width >= 64u) ||
+              (is_vec && ui.op == OP_CALL_CLOBBER && ui.subop == CLOBBER_KEEP_LO64 && ui.src1 == u)) {
+            if (has_external_use[user] != 0u) {
+              bad_use = true;
+              break;
+            }
+            if (ms.stamp[user] != st_fwd) {
+              ms.stamp[user] = st_fwd;
+              ms.worklist[qt++] = user;
+            }
+          } else if (is_cand_stamp[user] == cst) {
+            if (follow_copies(ui.src0) == cs_id) {
+              bad_use = true;
+              break;
+            }
+          } else {
+            bad_use = true;
+            break;
+          }
+        }
+      }
+      for (uint32_t ci = 0u; ci < num_cands && !bad_use; ++ci) {
+        const uint32_t sid = cand_ids[ci];
+        if (fn.insts[sid].src0 < ni && ms.stamp[fn.insts[sid].src0] == st_fwd) {
+          bad_use = true;
+        }
+      }
+    }
+    if (bad_use) continue;
+    cs_step2_ok[s_idx] = true;
+
+    if (has_dynamic_sp_escape) continue;
+
+    // 3. Validate each candidate spill store S.
+    if (++cur_fail_stamp == 0u) {
+      hex::mem_set(store_fail_stamp, 0, sizeof(uint32_t) * ni);
+      cur_fail_stamp = 1u;
+    }
+    const uint32_t fail_st = cur_fail_stamp;
+
+    for (uint32_t ci = 0u; ci < num_cands; ++ci) {
+      const uint32_t sid = cand_ids[ci];
+      const IrInst& s_ins = fn.insts[sid];
+      const int64_t lo = cand_lo[sid];
+      const int64_t hi = cand_hi[sid];
+      const uint32_t b_s = s_ins.block;
+
+      if (has_escaped_in_range(escaped_offs, num_escaped_offs, lo, hi)) {
+        store_fail_stamp[sid] = fail_st;
+        continue;
+      }
+
+      // Compute CFG blocks reachable from b_s.
+      if (++cur_blk_stamp == 0u) {
+        hex::mem_set(blk_stamp, 0, sizeof(uint32_t) * nb);
+        cur_blk_stamp = 1u;
+      }
+      const uint32_t bst = cur_blk_stamp;
+      uint32_t bqh = 0u, bqt = 0u;
+      uint32_t num_ret_blks = 0u;
+      blk_stamp[b_s] = bst;
+      blk_queue[bqt++] = b_s;
+      while (bqh < bqt) {
+        const uint32_t blk = blk_queue[bqh++];
+        if (exit_is_ret[blk] != 0u) ret_blks[num_ret_blks++] = blk;
+        for (uint32_t e = fn.succ_off[blk]; e < fn.succ_off[blk + 1u]; ++e) {
+          const int32_t dst = fn.succ_dst[e];
+          if (dst >= 0 && static_cast<uint32_t>(dst) < nb &&
+              fn.cfg.reachable_mask[static_cast<uint32_t>(dst)] &&
+              blk_stamp[static_cast<uint32_t>(dst)] != bst) {
+            blk_stamp[static_cast<uint32_t>(dst)] = bst;
+            blk_queue[bqt++] = static_cast<uint32_t>(dst);
+          }
+        }
+      }
+
+      if (num_ret_blks == 0u) {
+        // Special entry frame-record rule for non-returning functions.
+        store_fail_stamp[sid] = fail_st;
+        if (is_vec || (sp.reg_idx != 29u && sp.reg_idx != 30u)) continue;
+        const DecInsn* dec_s = nullptr;
+        if (!inst_dec_insn(fn, s_ins, &dec_s) || dec_s->kind != DEC_STP ||
+            (dec_s->flags & DEC_FLAG_FP_SIMD) != 0u ||
+            dec_s->rd != 29u || dec_s->rm != 30u || dec_s->aux != 8u) {
+          continue;
+        }
+        const uint32_t pid = (sp.reg_idx == 29u) ? (sid + 1u) : (sid > 0u ? sid - 1u : kNoVal);
+        if (pid >= ni) continue;
+        const IrInst& p_ins = fn.insts[pid];
+        if (p_ins.dead || p_ins.op != OP_MEM_STORE || p_ins.block != b_s || p_ins.pc != s_ins.pc ||
+            (p_ins.mem_flags & IR_MEM_VOLATILE) != 0u || p_ins.mem_bytes != 8u ||
+            !sp_table.has_offset(p_ins.src0)) {
+          continue;
+        }
+        const int64_t p_lo = sp_table.offset_of(p_ins.src0);
+        int64_t p_hi = 0LL;
+        if (__builtin_add_overflow(p_lo, 8LL, &p_hi)) continue;
+        if (sp.reg_idx == 29u) {
+          if (p_lo != hi) continue;
+        } else {
+          if (p_hi != lo) continue;
+        }
+        const uint8_t partner_reg = (sp.reg_idx == 29u) ? 30u : 29u;
+        const uint32_t partner_cs = cs_by_slot[reg_slot_gp(partner_reg)];
+        if (partner_cs == kNoVal || follow_copies(p_ins.src1) != partner_cs) continue;
+        if (has_escaped_in_range(escaped_offs, num_escaped_offs, p_lo, p_hi)) continue;
+
+        // Verify neither S nor partner is read or overwritten.
+        auto check_noreturn_clean = [&](uint32_t store_id, int64_t slo, int64_t shi) -> bool {
+          const IrInst& st_i = fn.insts[store_id];
+          if (st_i.mem_token < ni &&
+              memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                          st_i.mem_token, store_id, slo, shi, sp_abs_resolve, ms)) {
+            return false;
+          }
+          for (uint32_t wi = 0u; wi < num_mem_writes; ++wi) {
+            const uint32_t wid = mem_writes[wi];
+            if (wid == store_id) continue;
+            const IrInst& wi_ins = fn.insts[wid];
+            if (!sp_table.has_offset(wi_ins.src0)) {
+              if (sp_table.is_derived(wi_ins.src0) &&
+                  sp_iv.may_overlap(wi_ins.src0, wi_ins.mem_bytes, slo, shi)) {
+                if (wi_ins.mem_token >= ni ||
+                    memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                                wi_ins.mem_token, store_id, slo, shi,
+                                                sp_abs_resolve, ms)) {
+                  return false;
+                }
+              }
+              continue;
+            }
+            if (wi_ins.mem_bytes == 0u) return false;
+            const int64_t wlo = sp_table.offset_of(wi_ins.src0);
+            int64_t whi = 0LL;
+            if (__builtin_add_overflow(wlo, static_cast<int64_t>(wi_ins.mem_bytes), &whi)) return false;
+            if (whi <= slo || wlo >= shi) continue;
+            const int64_t ov_lo = (wlo > slo) ? wlo : slo;
+            const int64_t ov_hi = (whi < shi) ? whi : shi;
+            if (wi_ins.mem_token >= ni ||
+                memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                            wi_ins.mem_token, store_id, ov_lo, ov_hi,
+                                            sp_abs_resolve, ms)) {
+              return false;
+            }
+          }
+          for (uint32_t ri = 0u; ri < num_mem_reads; ++ri) {
+            const uint32_t rid = mem_reads[ri];
+            const IrInst& ri_ins = fn.insts[rid];
+            if (!sp_table.has_offset(ri_ins.src0)) {
+              if (sp_table.is_derived(ri_ins.src0) &&
+                  sp_iv.may_overlap(ri_ins.src0, ri_ins.mem_bytes, slo, shi)) {
+                if (ri_ins.mem_token >= ni ||
+                    memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                                ri_ins.mem_token, store_id, slo, shi,
+                                                sp_abs_resolve, ms)) {
+                  return false;
+                }
+              }
+              continue;
+            }
+            int64_t rlo = 0LL, rhi = 0LL;
+            if (!read_offset_bounds(rid, &rlo, &rhi)) return false;
+            if (rhi <= slo || rlo >= shi) continue;
+            const int64_t ov_lo = (rlo > slo) ? rlo : slo;
+            const int64_t ov_hi = (rhi < shi) ? rhi : shi;
+            if (ri_ins.mem_token >= ni ||
+                memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                            ri_ins.mem_token, store_id, ov_lo, ov_hi,
+                                            sp_abs_resolve, ms)) {
+              return false;
+            }
+          }
+          return true;
+        };
+        if (check_noreturn_clean(sid, lo, hi) && check_noreturn_clean(pid, p_lo, p_hi)) {
+          // Verify partner's CS register also has no non-spill uses.
+          bool partner_uses_ok = false;
+          for (uint32_t ps = 0u; ps < num_specs; ++ps) {
+            if (specs[ps].slot == reg_slot_gp(partner_reg)) {
+              // If partner hasn't been checked yet (e.g. x30 after x29), defer;
+              // if x29 already checked (when s_idx is x30), cs_step2_ok[ps] is known.
+              // Also check directly if partner_reg == 30 (since x29 runs before x30).
+              if (ps < s_idx) partner_uses_ok = cs_step2_ok[ps];
+              else {
+                // Quick forward check on partner_cs.
+                partner_uses_ok = (has_external_use[partner_cs] == 0u);
+                if (partner_uses_ok) {
+                  const uint32_t p_st = ms.next_stamp();
+                  uint32_t pqh = 0u, pqt = 0u;
+                  ms.stamp[partner_cs] = p_st;
+                  ms.worklist[pqt++] = partner_cs;
+                  while (pqh < pqt && partner_uses_ok) {
+                    const uint32_t u = ms.worklist[pqh++];
+                    for (uint32_t e = use_off[u]; e < use_off[u + 1u]; ++e) {
+                      const uint32_t user = use_dst[e];
+                      const IrInst& ui = fn.insts[user];
+                      if ((ui.op == OP_COPY && ui.width >= 64u) ||
+                          (ui.op == OP_PHI && ui.width >= 64u)) {
+                        if (has_external_use[user] != 0u) { partner_uses_ok = false; break; }
+                        if (ms.stamp[user] != p_st) {
+                          ms.stamp[user] = p_st;
+                          ms.worklist[pqt++] = user;
+                        }
+                      } else if (user == pid && follow_copies(ui.src1) == partner_cs &&
+                                 follow_copies(ui.src0) != partner_cs) {
+                        // ok
+                      } else if (ui.op == OP_MEM_STORE && !ui.dead &&
+                                 !(ui.mem_flags & IR_MEM_VOLATILE) && ui.mem_bytes == 8u &&
+                                 follow_copies(ui.src1) == partner_cs &&
+                                 sp_table.has_offset(ui.src0)) {
+                        // another spill candidate of partner_cs
+                      } else {
+                        partner_uses_ok = false;
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+              break;
+            }
+          }
+          if (partner_uses_ok) {
+            proven_frame[sid] = 1u;
+            proven_frame[pid] = 1u;
+          }
+        }
+        continue;
+      }
+
+      // >= 1 returning exits reachable from b_s.
+      bool s_ok = true;
+      if (++cur_rest_stamp == 0u) {
+        hex::mem_set(restore_stamp, 0, sizeof(uint32_t) * ni);
+        cur_rest_stamp = 1u;
+      }
+      const uint32_t rst = cur_rest_stamp;
+      uint32_t num_restores = 0u;
+      bool has_matching_slot_restore = false;
+
+      const uint32_t est = ms_exit.next_stamp();
+      uint32_t eqh = 0u, eqt = 0u;
+      for (uint32_t ri = 0u; ri < num_ret_blks && s_ok; ++ri) {
+        const uint32_t rb = ret_blks[ri];
+        const uint32_t ev = exit_callee_vals[static_cast<size_t>(rb) * kMaxCalleeSlots + s_idx];
+        if (ev >= ni) {
+          s_ok = false;
+          break;
+        }
+        if (ms_exit.stamp[ev] != est) {
+          ms_exit.stamp[ev] = est;
+          ms_exit.worklist[eqt++] = ev;
+        }
+      }
+
+      while (eqh < eqt && s_ok) {
+        const uint32_t val = ms_exit.worklist[eqh++];
+        if (val == cs_id) continue;
+        const IrInst& vi = fn.insts[val];
+        if (vi.dead || vi.block >= nb || !fn.cfg.reachable_mask[vi.block]) {
+          s_ok = false;
+          break;
+        }
+        if (vi.op == OP_COPY && vi.width >= 64u) {
+          if (vi.src0 >= ni) { s_ok = false; break; }
+          if (ms_exit.stamp[vi.src0] != est) {
+            ms_exit.stamp[vi.src0] = est;
+            ms_exit.worklist[eqt++] = vi.src0;
+          }
+        } else if (vi.op == OP_PHI && vi.width >= 64u) {
+          if (!fn.phi_args || vi.phi_cnt == 0u || vi.phi_off > fn.num_phi_args ||
+              vi.phi_cnt > fn.num_phi_args - vi.phi_off) {
+            s_ok = false;
+            break;
+          }
+          for (uint32_t k = 0u; k < vi.phi_cnt; ++k) {
+            const uint32_t pv = fn.phi_args[vi.phi_off + k].val;
+            if (pv >= ni) { s_ok = false; break; }
+            if (ms_exit.stamp[pv] != est) {
+              ms_exit.stamp[pv] = est;
+              ms_exit.worklist[eqt++] = pv;
+            }
+          }
+        } else if (is_vec && s_ins.mem_bytes == 8u &&
+                   vi.op == OP_CALL_CLOBBER && vi.subop == CLOBBER_KEEP_LO64) {
+          if (vi.src1 >= ni) { s_ok = false; break; }
+          if (ms_exit.stamp[vi.src1] != est) {
+            ms_exit.stamp[vi.src1] = est;
+            ms_exit.worklist[eqt++] = vi.src1;
+          }
+        } else if (vi.op == OP_MEM_LOAD && !vi.dead &&
+                   (vi.mem_flags & IR_MEM_VOLATILE) == 0u &&
+                   vi.mem_bytes == s_ins.mem_bytes &&
+                   sp_table.has_offset(vi.src0)) {
+          const int64_t l_lo = sp_table.offset_of(vi.src0);
+          int64_t l_hi = 0LL;
+          if (__builtin_add_overflow(l_lo, static_cast<int64_t>(vi.mem_bytes), &l_hi) ||
+              !(l_lo < 0LL && l_hi <= 0LL)) {
+            s_ok = false;
+            break;
+          }
+          if (restore_stamp[val] != rst) {
+            restore_stamp[val] = rst;
+            restore_lo[num_restores] = l_lo;
+            restore_hi[num_restores] = l_hi;
+            restore_list[num_restores++] = val;
+            if (l_lo == lo && l_hi == hi) has_matching_slot_restore = true;
+          }
+        } else {
+          s_ok = false;
+          break;
+        }
+      }
+
+      if (!s_ok || num_restores == 0u || !has_matching_slot_restore) {
+        store_fail_stamp[sid] = fail_st;
+        continue;
+      }
+
+      bool reached_self_S = false;
+      for (uint32_t rli = 0u; rli < num_restores && s_ok; ++rli) {
+        const uint32_t lid = restore_list[rli];
+        const int64_t l_lo = restore_lo[rli];
+        const int64_t l_hi = restore_hi[rli];
+
+        // Forward check from L: zero non-exit uses via COPY/PHI(/CLOBBER_KEEP_LO64).
+        if (has_external_use[lid] != 0u) {
+          s_ok = false;
+          break;
+        }
+        const uint32_t fl_st = ms_fwd_l.next_stamp();
+        uint32_t fqh = 0u, fqt = 0u;
+        ms_fwd_l.stamp[lid] = fl_st;
+        ms_fwd_l.worklist[fqt++] = lid;
+        while (fqh < fqt && s_ok) {
+          const uint32_t u = ms_fwd_l.worklist[fqh++];
+          for (uint32_t e = use_off[u]; e < use_off[u + 1u]; ++e) {
+            const uint32_t user = use_dst[e];
+            const IrInst& ui = fn.insts[user];
+            if ((ui.op == OP_COPY && ui.width >= 64u) ||
+                (ui.op == OP_PHI && ui.width >= 64u) ||
+                (is_vec && s_ins.mem_bytes == 8u &&
+                 ui.op == OP_CALL_CLOBBER && ui.subop == CLOBBER_KEEP_LO64 && ui.src1 == u)) {
+              if (has_external_use[user] != 0u) {
+                s_ok = false;
+                break;
+              }
+              if (ms_fwd_l.stamp[user] != fl_st) {
+                ms_fwd_l.stamp[user] = fl_st;
+                ms_fwd_l.worklist[fqt++] = user;
+              }
+            } else {
+              s_ok = false;
+              break;
+            }
+          }
+        }
+        if (!s_ok) break;
+
+        // Backward Memory SSA walk from L.mem_token (no cap).
+        const uint32_t ltok = fn.insts[lid].mem_token;
+        if (ltok >= ni) {
+          s_ok = false;
+          break;
+        }
+        const uint32_t m_st = ms.next_stamp();
+        uint32_t mqh = 0u, mqt = 0u;
+        ms.stamp[ltok] = m_st;
+        ms.worklist[mqt++] = ltok;
+        while (mqh < mqt && s_ok) {
+          const uint32_t tok = ms.worklist[mqh++];
+          if (tok >= ni) { s_ok = false; break; }
+          const IrInst& ti = fn.insts[tok];
+          if (ti.dead || ti.block >= nb || !fn.cfg.reachable_mask[ti.block]) {
+            s_ok = false;
+            break;
+          }
+          if (ti.op == OP_PARAM && ti.reg_class == REG_CLASS_MEM) {
+            s_ok = false;
+            break;
+          }
+          if (is_cand_stamp[tok] == cst && cand_lo[tok] == l_lo && cand_hi[tok] == l_hi) {
+            if (tok == sid) reached_self_S = true;
+            continue;
+          }
+          if (is_mem_write_inst(ti)) {
+            if (!sp_table.has_offset(ti.src0)) {
+              if (sp_table.is_derived(ti.src0) &&
+                  sp_iv.may_overlap(ti.src0, ti.mem_bytes, l_lo, l_hi)) {
+                s_ok = false;
+                break;
+              }
+            } else {
+              if (ti.mem_bytes == 0u) { s_ok = false; break; }
+              const int64_t wlo = sp_table.offset_of(ti.src0);
+              int64_t whi = 0LL;
+              if (__builtin_add_overflow(wlo, static_cast<int64_t>(ti.mem_bytes), &whi)) {
+                s_ok = false;
+                break;
+              }
+              if (whi > l_lo && wlo < l_hi) {
+                s_ok = false;
+                break;
+              }
+            }
+          }
+          if (ti.op == OP_PHI) {
+            if (!fn.phi_args || ti.phi_cnt == 0u || ti.phi_off > fn.num_phi_args ||
+                ti.phi_cnt > fn.num_phi_args - ti.phi_off) {
+              s_ok = false;
+              break;
+            }
+            for (uint32_t k = 0u; k < ti.phi_cnt; ++k) {
+              const uint32_t pv = fn.phi_args[ti.phi_off + k].val;
+              if (pv >= ni) { s_ok = false; break; }
+              if (ms.stamp[pv] != m_st) {
+                ms.stamp[pv] = m_st;
+                ms.worklist[mqt++] = pv;
+              }
+            }
+          } else {
+            const uint32_t next = (ti.op == OP_COPY) ? ti.src0 : ti.mem_token;
+            if (next >= ni) { s_ok = false; break; }
+            if (ms.stamp[next] != m_st) {
+              ms.stamp[next] = m_st;
+              ms.worklist[mqt++] = next;
+            }
+          }
+        }
+      }
+
+      if (!s_ok || !reached_self_S) {
+        store_fail_stamp[sid] = fail_st;
+        continue;
+      }
+
+      // Reject S if any non-restore live memory read R overlapping [lo, hi) may see S.
+      for (uint32_t ri = 0u; ri < num_mem_reads && s_ok; ++ri) {
+        const uint32_t rid = mem_reads[ri];
+        if (restore_stamp[rid] == rst) continue;
+        const IrInst& rins = fn.insts[rid];
+        if (!sp_table.has_offset(rins.src0)) {
+          if (sp_table.is_derived(rins.src0) &&
+              sp_iv.may_overlap(rins.src0, rins.mem_bytes, lo, hi)) {
+            if (rins.mem_token >= ni ||
+                memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                            rins.mem_token, sid, lo, hi,
+                                            sp_abs_resolve, ms)) {
+              s_ok = false;
+              break;
+            }
+          }
+          continue;
+        }
+        int64_t rlo = 0LL, rhi = 0LL;
+        if (!read_offset_bounds(rid, &rlo, &rhi)) {
+          s_ok = false;
+          break;
+        }
+        if (rhi <= lo || rlo >= hi) continue;
+        const int64_t ov_lo = (rlo > lo) ? rlo : lo;
+        const int64_t ov_hi = (rhi < hi) ? rhi : hi;
+        if (rins.mem_token >= ni ||
+            memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                        rins.mem_token, sid, ov_lo, ov_hi,
+                                        sp_abs_resolve, ms)) {
+          s_ok = false;
+          break;
+        }
+      }
+
+      if (!s_ok) {
+        store_fail_stamp[sid] = fail_st;
+        continue;
+      }
+
+      proven_spill[sid] = 1u;
+      for (uint32_t rli = 0u; rli < num_restores; ++rli) {
+        if (restore_lo[rli] == lo && restore_hi[rli] == hi) {
+          mark_restore[restore_list[rli]] = 1u;
+        }
+      }
+    }
+
+    // Ensure no restore load marked for this cs_id can be reached from a failed candidate store of cs_id.
+    for (uint32_t lid = 0u; lid < ni; ++lid) {
+      if (!mark_restore[lid]) continue;
+      const IrInst& lins = fn.insts[lid];
+      if (lins.op != OP_MEM_LOAD || lins.mem_token >= ni) {
+        mark_restore[lid] = 0u;
+        continue;
+      }
+      const int64_t l_lo = sp_table.offset_of(lins.src0);
+      const int64_t l_hi = l_lo + static_cast<int64_t>(lins.mem_bytes);
+      const uint32_t m_st = ms.next_stamp();
+      uint32_t mqh = 0u, mqt = 0u;
+      ms.stamp[lins.mem_token] = m_st;
+      ms.worklist[mqt++] = lins.mem_token;
+      bool all_proven = true;
+      while (mqh < mqt && all_proven) {
+        const uint32_t tok = ms.worklist[mqh++];
+        if (tok >= ni) { all_proven = false; break; }
+        const IrInst& ti = fn.insts[tok];
+        if (is_cand_stamp[tok] == cst && cand_lo[tok] == l_lo && cand_hi[tok] == l_hi) {
+          if (!proven_spill[tok]) all_proven = false;
+          continue;
+        }
+        if (ti.op == OP_PHI) {
+          if (!fn.phi_args || ti.phi_off > fn.num_phi_args ||
+              ti.phi_cnt > fn.num_phi_args - ti.phi_off) {
+            all_proven = false;
+            break;
+          }
+          for (uint32_t k = 0u; k < ti.phi_cnt; ++k) {
+            const uint32_t pv = fn.phi_args[ti.phi_off + k].val;
+            if (pv < ni && ms.stamp[pv] != m_st) {
+              ms.stamp[pv] = m_st;
+              ms.worklist[mqt++] = pv;
+            }
+          }
+        } else {
+          const uint32_t next = (ti.op == OP_COPY) ? ti.src0 : ti.mem_token;
+          if (next < ni && ms.stamp[next] != m_st) {
+            ms.stamp[next] = m_st;
+            ms.worklist[mqt++] = next;
+          }
+        }
+      }
+      if (!all_proven) mark_restore[lid] = 0u;
+    }
+  }
+
+  // Apply IR_MEM_CALLEE_SPILL and IR_MEM_FRAME_RECORD flags.
+  for (uint32_t i = 0u; i < ni; ++i) {
+    if (proven_spill[i] != 0u) {
+      fn.insts[i].mem_flags |= IR_MEM_CALLEE_SPILL;
+    }
+    if (mark_restore[i] != 0u) {
+      fn.insts[i].mem_flags |= IR_MEM_CALLEE_SPILL;
+    }
+    if (proven_frame[i] != 0u) {
+      fn.insts[i].mem_flags |= IR_MEM_FRAME_RECORD;
+    }
+  }
+
+  // Also set IR_MEM_FRAME_RECORD on proven returning x29/x30 DEC_STP pairs.
+  for (uint32_t i = 0u; i + 1u < ni; ++i) {
+    if (!proven_spill[i] || !proven_spill[i + 1u]) continue;
+    const IrInst& s0 = fn.insts[i];
+    const IrInst& s1 = fn.insts[i + 1u];
+    if (s0.op != OP_MEM_STORE || s1.op != OP_MEM_STORE || s0.pc != s1.pc || s0.block != s1.block) {
+      continue;
+    }
+    const DecInsn* dec_s = nullptr;
+    if (!inst_dec_insn(fn, s0, &dec_s) || dec_s->kind != DEC_STP ||
+        (dec_s->flags & DEC_FLAG_FP_SIMD) != 0u ||
+        dec_s->rd != 29u || dec_s->rm != 30u || dec_s->aux != 8u) {
+      continue;
+    }
+    fn.insts[i].mem_flags |= IR_MEM_FRAME_RECORD;
+    fn.insts[i + 1u].mem_flags |= IR_MEM_FRAME_RECORD;
+  }
+
+  return HEX_OK;
+}
+
 }  // namespace
+
+bool is_known_noreturn_symbol(const char* sym, uint32_t len) {
+  if (!sym || sym[0] == '\0') return false;
+  uint32_t n = 0u;
+  if (len > 0u) {
+    while (n < len && sym[n] != '\0') ++n;
+  } else {
+    while (n < 256u && sym[n] != '\0') ++n;
+  }
+  uint32_t start = 0u;
+  auto has_pfx = [&](const char* pfx, uint32_t plen) -> bool {
+    if (start + plen > n) return false;
+    for (uint32_t i = 0u; i < plen; ++i) {
+      if (sym[start + i] != pfx[i]) return false;
+    }
+    return true;
+  };
+  if (has_pfx("sym.imp.", 8u)) start += 8u;
+  else if (has_pfx("imp.", 4u)) start += 4u;
+  else if (has_pfx("plt.", 4u)) start += 4u;
+  else if (has_pfx("__imp_", 6u)) start += 6u;
+  else if (has_pfx("j_", 2u)) start += 2u;
+
+  uint32_t end = start;
+  while (end < n && sym[end] != '@') ++end;
+
+  // Check _Exit before stripping leading underscores so plain "Exit" is not matched.
+  if (end - start == 5u && sym[start] == '_' && sym[start + 1u] == 'E' &&
+      sym[start + 2u] == 'x' && sym[start + 3u] == 'i' && sym[start + 4u] == 't') {
+    return true;
+  }
+  while (start < end && sym[start] == '_') ++start;
+  const uint32_t slen = end - start;
+  if (slen == 0u) return false;
+
+  static const char* const kNoreturnNames[] = {
+      "abort",
+      "exit",
+      "quick_exit",
+      "thrd_exit",
+      "pthread_exit",
+      "longjmp",
+      "longjmp_chk",
+      "siglongjmp",
+      "stack_chk_fail",
+      "chk_fail",
+      "fortify_fail",
+      "assert_rtn",
+      "assert_fail",
+      "assert",
+      "wassert",
+      "cxa_throw",
+      "cxa_rethrow",
+      "cxa_throw_bad_array_new_length",
+      "cxa_bad_cast",
+      "cxa_bad_typeid",
+      "cxa_pure_virtual",
+      "cxa_deleted_virtual",
+      "Unwind_Resume",
+      "ZSt9terminatev",
+      "objc_exception_throw",
+      "objc_exception_rethrow",
+      "swift_stdlib_reportFatalError",
+      "swift_stdlib_reportFatalErrorInFile",
+      "swift_unexpectedError",
+      "swift_deletedMethodError",
+      "swift_errorInMain",
+  };
+  for (const char* k : kNoreturnNames) {
+    uint32_t i = 0u;
+    while (i < slen && k[i] != '\0' && sym[start + i] == k[i]) ++i;
+    if (i == slen && k[i] == '\0') return true;
+  }
+  return false;
+}
+
 
 HexStatus build_arm64_ssa(
     hex::Arena& arena,
@@ -628,7 +2123,9 @@ HexStatus build_arm64_ssa(
   // Do not add a definition or PHI budget to functions without exclusives.
   out->num_slots = kSlotExclusiveMonitor;
   out->call_arg_roots = opts.call_arg_roots;
+  out->call_arg_roots_v2 = opts.call_arg_roots_v2;
   out->call_arg_roots_user = opts.call_arg_roots_user;
+  out->preserve_unprototyped_call_args = opts.preserve_unprototyped_call_args;
 
   // Stage 1: Decode all words into arena-allocated DecInsn array
   out->dec = arena.alloc<DecInsn>(word_count);
@@ -636,14 +2133,71 @@ HexStatus build_arm64_ssa(
 
   for (uint32_t i = 0u; i < word_count; ++i) {
     const uint64_t pc = base_addr + static_cast<uint64_t>(i) * 4ULL;
-    if (!decode_arm64_word(words[i], pc, base_addr, word_count, &out->dec[i])) {
-      return HEX_ERR_UNSUPPORTED;
-    }
+    (void)decode_arm64_word(words[i], pc, base_addr, word_count, &out->dec[i]);
     const DecInsn& d = out->dec[i];
     if (d.kind == DEC_CLREX ||
         (d.kind == DEC_ATOMIC_LDXR && d.subop != ATOMIC_LDAR) ||
         (d.kind == DEC_ATOMIC_STXR && d.subop != ATOMIC_STLR)) {
       out->num_slots = kNumArchSlots;
+    }
+  }
+
+  // Stage 1b: Resolve direct intra-function ADR/ADRP+ADD indirect branches to DEC_B,
+  // and recover sound AArch64 PIC jump tables into SsaSwitchHint.
+  SsaBuildOptions eff_opts = opts;
+  {
+    uint8_t* is_branch_target = hex::arena_alloc_zeroed<uint8_t>(arena, word_count);
+    if (!is_branch_target) return HEX_ERR_OOM;
+    for (uint32_t i = 0u; i < word_count; ++i) {
+      const DecInsn& d = out->dec[i];
+      if ((d.kind == DEC_B || is_cond_branch_kind(d.kind)) && d.target_idx < word_count) {
+        is_branch_target[d.target_idx] = 1u;
+      }
+    }
+    if (opts.switch_hints) {
+      for (uint32_t i = 0u; i < opts.switch_hint_count; ++i) {
+        for (uint32_t k = 0u; k < opts.switch_hints[i].target_count; ++k) {
+          const uint32_t ti = opts.switch_hints[i].target_idxs ? opts.switch_hints[i].target_idxs[k] : word_count;
+          if (ti < word_count) is_branch_target[ti] = 1u;
+        }
+      }
+    }
+
+    uint32_t br_count = 0u;
+    for (uint32_t i = 0u; i < word_count; ++i) {
+      if (out->dec[i].kind == DEC_BR) ++br_count;
+    }
+    if (br_count > 0u) {
+      const uint32_t max_hints = opts.switch_hint_count + br_count;
+      SsaSwitchHint* combined = arena.alloc<SsaSwitchHint>(max_hints);
+      if (!combined) return HEX_ERR_OOM;
+      uint32_t hint_cnt = 0u;
+      if (opts.switch_hints && opts.switch_hint_count > 0u) {
+        hex::mem_copy(combined, opts.switch_hints, opts.switch_hint_count * sizeof(SsaSwitchHint));
+        hint_cnt = opts.switch_hint_count;
+      }
+      const uint64_t code_bytes = static_cast<uint64_t>(word_count) * 4ULL;
+      const uint64_t code_end = (base_addr <= UINT64_MAX - code_bytes) ? (base_addr + code_bytes) : UINT64_MAX;
+      for (uint32_t i = 0u; i < word_count; ++i) {
+        if (out->dec[i].kind != DEC_BR) continue;
+        if (find_switch_hint(eff_opts, i)) continue;
+        uint64_t direct_pc = 0ULL;
+        if (resolve_straight_line_const_gp(out->dec, is_branch_target, word_count, i, out->dec[i].rn, 0u, &direct_pc) &&
+            direct_pc >= base_addr && direct_pc < code_end && ((direct_pc - base_addr) & 3ULL) == 0ULL) {
+          const uint32_t tidx = static_cast<uint32_t>((direct_pc - base_addr) / 4ULL);
+          out->dec[i].kind = DEC_B;
+          out->dec[i].target_idx = tidx;
+          out->dec[i].target_addr = direct_pc;
+          is_branch_target[tidx] = 1u;
+          continue;
+        }
+        SsaSwitchHint rec{};
+        if (try_recover_pic_jump_table(arena, words, base_addr, word_count, out->dec, is_branch_target, opts, i, &rec)) {
+          combined[hint_cnt++] = rec;
+          eff_opts.switch_hints = combined;
+          eff_opts.switch_hint_count = hint_cnt;
+        }
+      }
     }
   }
 
@@ -663,7 +2217,7 @@ HexStatus build_arm64_ssa(
       if (d.target_idx < word_count) is_leader[d.target_idx] = 1u;
       if (i + 1u < word_count) is_leader[i + 1u] = 1u;
     } else if (d.kind == DEC_BR) {
-      const SsaSwitchHint* sh = find_switch_hint(opts, i);
+      const SsaSwitchHint* sh = find_switch_hint(eff_opts, i);
       if (sh && sh->target_idxs) {
         for (uint32_t k = 0u; k < sh->target_count; ++k) {
           if (sh->target_idxs[k] < word_count) {
@@ -672,7 +2226,7 @@ HexStatus build_arm64_ssa(
         }
       }
       if (i + 1u < word_count) is_leader[i + 1u] = 1u;
-    } else if (is_block_terminator(d)) {
+    } else if (is_block_terminator(d) || is_noreturn_bl(opts, d)) {
       if (i + 1u < word_count) is_leader[i + 1u] = 1u;
     }
   }
@@ -682,31 +2236,61 @@ HexStatus build_arm64_ssa(
     if (is_leader[i]) ++nb;
     out->insn_to_blk[i] = nb - 1u;
   }
+  const uint32_t real_nb = nb;
+  uint32_t* tmp_start = arena.alloc<uint32_t>(real_nb);
+  uint32_t* tmp_end = arena.alloc<uint32_t>(real_nb);
+  uint64_t* tmp_addr = arena.alloc<uint64_t>(real_nb);
+  int32_t* synth_tail_blk = arena.alloc<int32_t>(real_nb);
+  if (!tmp_start || !tmp_end || !tmp_addr || !synth_tail_blk) return HEX_ERR_OOM;
+  {
+    uint32_t b = 0u;
+    for (uint32_t i = 0u; i < word_count; ++i) {
+      if (is_leader[i]) {
+        if (b > 0u) tmp_end[b - 1u] = i;
+        tmp_start[b] = i;
+        tmp_addr[b] = out->dec[i].pc;
+        synth_tail_blk[b] = -1;
+        ++b;
+      }
+    }
+    tmp_end[real_nb - 1u] = word_count;
+  }
+
+  uint32_t synth_nb = 0u;
+  for (uint32_t b = 0u; b < real_nb; ++b) {
+    const DecInsn& last = out->dec[tmp_end[b] - 1u];
+    if (is_cond_branch_kind(last.kind) && last.target_idx >= word_count) {
+      synth_tail_blk[b] = static_cast<int32_t>(real_nb + synth_nb);
+      ++synth_nb;
+    }
+  }
+  nb = real_nb + synth_nb;
   out->num_blocks = nb;
 
   out->blk_start = arena.alloc<uint32_t>(nb);
   out->blk_end = arena.alloc<uint32_t>(nb);
   out->blk_addr = arena.alloc<uint64_t>(nb);
-  if (!out->blk_start || !out->blk_end || !out->blk_addr) return HEX_ERR_OOM;
+  uint64_t* synth_target_addr = hex::arena_alloc_zeroed<uint64_t>(arena, nb);
+  if (!out->blk_start || !out->blk_end || !out->blk_addr || !synth_target_addr) return HEX_ERR_OOM;
 
-  {
-    uint32_t b = 0u;
-    for (uint32_t i = 0u; i < word_count; ++i) {
-      if (is_leader[i]) {
-        if (b > 0u) out->blk_end[b - 1u] = i;
-        out->blk_start[b] = i;
-        out->blk_addr[b] = out->dec[i].pc;
-        ++b;
-      }
+  for (uint32_t b = 0u; b < real_nb; ++b) {
+    out->blk_start[b] = tmp_start[b];
+    out->blk_end[b] = tmp_end[b];
+    out->blk_addr[b] = tmp_addr[b];
+    if (synth_tail_blk[b] >= 0) {
+      const uint32_t sb = static_cast<uint32_t>(synth_tail_blk[b]);
+      out->blk_start[sb] = tmp_end[b];
+      out->blk_end[sb] = tmp_end[b];
+      out->blk_addr[sb] = out->dec[tmp_end[b] - 1u].pc;
+      synth_target_addr[sb] = out->dec[tmp_end[b] - 1u].target_addr;
     }
-    out->blk_end[nb - 1u] = word_count;
   }
 
   // Count maximum possible CFG edges (including switch hints) with overflow checks
   uint64_t max_edges_u64 = static_cast<uint64_t>(nb) * 2ULL + 1ULL;
-  if (opts.switch_hints) {
-    for (uint32_t i = 0u; i < opts.switch_hint_count; ++i) {
-      const uint32_t tc = opts.switch_hints[i].target_count;
+  if (eff_opts.switch_hints) {
+    for (uint32_t i = 0u; i < eff_opts.switch_hint_count; ++i) {
+      const uint32_t tc = eff_opts.switch_hints[i].target_count;
       if (tc > UINT16_MAX) return HEX_ERR_RESOURCE_LIMIT;
       if (tc > 0x0FFFFFFFULL - max_edges_u64) return HEX_ERR_RESOURCE_LIMIT;
       max_edges_u64 += tc;
@@ -722,6 +2306,11 @@ HexStatus build_arm64_ssa(
   uint32_t edge_cnt = 0u;
   out->succ_off[0] = 0u;
   for (uint32_t b = 0u; b < nb; ++b) {
+    if (b >= real_nb) {
+      term_mask[b] = 1u;
+      out->succ_off[b + 1u] = edge_cnt;
+      continue;
+    }
     const uint32_t last_idx = out->blk_end[b] - 1u;
     const DecInsn& last = out->dec[last_idx];
     const uint32_t edge_begin = edge_cnt;
@@ -742,13 +2331,15 @@ HexStatus build_arm64_ssa(
                last.kind == DEC_TBZ || last.kind == DEC_TBNZ) {
       if (last.target_idx < word_count) {
         push_unique_succ(static_cast<int32_t>(out->insn_to_blk[last.target_idx]));
+      } else if (synth_tail_blk[b] >= 0) {
+        push_unique_succ(synth_tail_blk[b]);
       }
       if (out->blk_end[b] < word_count) {
         push_unique_succ(static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]));
       }
       if (edge_cnt == edge_begin) term_mask[b] = 1u;
     } else if (last.kind == DEC_BR) {
-      const SsaSwitchHint* sh = find_switch_hint(opts, last_idx);
+      const SsaSwitchHint* sh = find_switch_hint(eff_opts, last_idx);
       if (sh && sh->target_idxs && sh->target_count > 0u) {
         for (uint32_t k = 0u; k < sh->target_count; ++k) {
           if (sh->target_idxs[k] < word_count) {
@@ -758,7 +2349,7 @@ HexStatus build_arm64_ssa(
       }
       if (edge_cnt == edge_begin) term_mask[b] = 1u;
     } else if (last.kind == DEC_RET || last.kind == DEC_B_TAIL || last.kind == DEC_TRAP ||
-               is_pac_terminator(last)) {
+               is_pac_terminator(last) || is_noreturn_bl(opts, last)) {
       term_mask[b] = 1u;
     } else {
       if (out->blk_end[b] < word_count) {
@@ -800,6 +2391,17 @@ HexStatus build_arm64_ssa(
   const HexStatus cfg_st = hex_cfg_analyze_arena(
       arena, nb, out->succ_off, edge_cnt ? out->succ_dst : nullptr, 0, term_mask, &out->cfg);
   if (cfg_st != HEX_OK) return cfg_st;
+
+  // Reject DEC_INVALID / unsupported DEC_NEON_OPAQUE(0) only on CFG-reachable blocks.
+  for (uint32_t b = 0u; b < nb; ++b) {
+    if (!out->cfg.reachable_mask[b]) continue;
+    for (uint32_t i = out->blk_start[b]; i < out->blk_end[b]; ++i) {
+      const DecInsn& d = out->dec[i];
+      if (d.kind == DEC_INVALID || (d.kind == DEC_NEON_OPAQUE && d.subop == 0u)) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+    }
+  }
 
   const HexStatus loop_st = hex_loop_analyze_arena(
       arena, nb, out->succ_off, edge_cnt ? out->succ_dst : nullptr, 0, term_mask, nullptr, &out->loops);
@@ -858,6 +2460,33 @@ HexStatus build_arm64_ssa(
   out->insts = arena.alloc<IrInst>(out->inst_cap);
   out->phi_args = arena.alloc<PhiArg>(out->phi_arg_cap);
   out->terms = hex::arena_alloc_zeroed<BlockTerm>(arena, nb);
+  const SsaSwitchTarget** sw_targets_arr = hex::arena_alloc_zeroed<const SsaSwitchTarget*>(arena, nb);
+  uint32_t* sw_counts_arr = hex::arena_alloc_zeroed<uint32_t>(arena, nb);
+  int32_t* sw_defaults_arr = arena.alloc<int32_t>(nb);
+  if (!sw_targets_arr || !sw_counts_arr || !sw_defaults_arr) return HEX_ERR_OOM;
+  for (uint32_t b = 0u; b < nb; ++b) sw_defaults_arr[b] = -1;
+  out->switch_targets = sw_targets_arr;
+  out->switch_target_counts = sw_counts_arr;
+  out->switch_defaults = sw_defaults_arr;
+  for (uint32_t b = 0u; b < real_nb; ++b) {
+    const uint32_t last_idx = out->blk_end[b] - 1u;
+    if (out->dec[last_idx].kind != DEC_BR) continue;
+    const SsaSwitchHint* sh = find_switch_hint(eff_opts, last_idx);
+    if (!sh || !sh->target_idxs || sh->target_count == 0u) continue;
+    SsaSwitchTarget* stgts = arena.alloc<SsaSwitchTarget>(sh->target_count);
+    if (!stgts) return HEX_ERR_OOM;
+    for (uint32_t k = 0u; k < sh->target_count; ++k) {
+      stgts[k].value = sh->case_values ? sh->case_values[k] : static_cast<int64_t>(k);
+      stgts[k].target_block = (sh->target_idxs[k] < word_count)
+                                  ? static_cast<int32_t>(out->insn_to_blk[sh->target_idxs[k]])
+                                  : -1;
+    }
+    sw_targets_arr[b] = stgts;
+    sw_counts_arr[b] = sh->target_count;
+    sw_defaults_arr[b] = (sh->default_idx >= 0 && static_cast<uint32_t>(sh->default_idx) < word_count)
+                             ? static_cast<int32_t>(out->insn_to_blk[static_cast<uint32_t>(sh->default_idx)])
+                             : -1;
+  }
   if (out->terms) {
     for (uint32_t b = 0u; b < nb; ++b) {
       out->terms[b].val = kNoVal;
@@ -871,19 +2500,30 @@ HexStatus build_arm64_ssa(
     return HEX_ERR_OOM;
   }
 
-  // W2a: one pre-call register snapshot per potential call word (BL / BLR / BLRA*).
+  // W2a: one pre-call register snapshot per potential call word (BL / BLR / B_TAIL / BR / PAC).
   {
     uint32_t call_words = 0u;
     for (uint32_t i = 0u; i < word_count; ++i) {
       const DecInsn& d = out->dec[i];
-      if (d.kind == DEC_BL || d.kind == DEC_BLR || d.kind == DEC_PAC) ++call_words;
+      if (d.kind == DEC_BL || d.kind == DEC_BLR || d.kind == DEC_B_TAIL ||
+          d.kind == DEC_BR || d.kind == DEC_PAC) {
+        ++call_words;
+      }
     }
+    call_words += synth_nb;
     out->num_call_snaps = 0u;
     out->call_snap_cap = call_words;
     out->call_snaps = nullptr;
+    out->num_call_args = 0u;
+    out->call_arg_cap = 0u;
+    out->call_args = nullptr;
     if (call_words > 0u) {
       out->call_snaps = arena.alloc<SsaCallRegSnapshot>(call_words);
       if (!out->call_snaps) return HEX_ERR_OOM;
+      const uint32_t init_arg_cap = call_words * 16u;
+      out->call_args = arena.alloc<uint32_t>(init_arg_cap);
+      if (!out->call_args) return HEX_ERR_OOM;
+      out->call_arg_cap = init_arg_cap;
     }
   }
 
@@ -1166,10 +2806,17 @@ HexStatus build_arm64_ssa(
 
     const uint32_t undo_cap = total_phis + word_count * 4u + nslots * 2u + 128u +
                               call_sites * kMaxCallClobberSlots;
+    CalleeSlotSpec callee_specs[kMaxCalleeSlots]{};
+    const uint32_t num_callee_slots = collect_callee_slots(opts, callee_specs);
+    uint32_t* exit_callee_vals = arena.alloc<uint32_t>(static_cast<size_t>(nb) * kMaxCalleeSlots);
+    uint8_t* exit_is_ret = hex::arena_alloc_zeroed<uint8_t>(arena, nb);
     DomFrame* dstack = arena.alloc<DomFrame>(nb + 1u);
     UndoEntry* undo_log = arena.alloc<UndoEntry>(undo_cap);
     uint32_t* ret_vec = arena.alloc<uint32_t>(nb);
-    if (!dstack || !undo_log || !ret_vec) return HEX_ERR_OOM;
+    if (!exit_callee_vals || !exit_is_ret || !dstack || !undo_log || !ret_vec) return HEX_ERR_OOM;
+    for (size_t idx = 0u; idx < static_cast<size_t>(nb) * kMaxCalleeSlots; ++idx) {
+      exit_callee_vals[idx] = kNoVal;
+    }
     uint32_t undo_top = 0u;
     bool oom_hit = false;
 
@@ -1212,12 +2859,30 @@ HexStatus build_arm64_ssa(
           ++hops;
         }
       }
+      if ((bits == 32u || bits == 64u) && val < out->num_insts &&
+          out->insts[val].op == OP_NEON_INTRINSIC &&
+          out->insts[val].subop == IR_NEON_MOVI && out->insts[val].imm == 0ULL) {
+        IrInst zero = make_base_inst(OP_FP_MOV, bits, out->insts[val].block, out->insts[val].pc);
+        zero.reg_class = REG_CLASS_VEC;
+        zero.vec_subview = bits == 32u ? VEC_SUB_S : VEC_SUB_D;
+        zero.subop = FP_MOV_IMM;
+        return add_inst(*out, zero);
+      }
       return val;
     };
 
     // Define a fresh OP_CALL_CLOBBER value for every register the call at
     // `call_id` does not preserve (see call_clobber_for_slot).
     auto emit_call_clobbers = [&](uint32_t blk, uint32_t call_id, uint64_t pc) -> bool {
+      uint64_t ret_reg_mask = 0ULL;
+      if (opts.call_arg_roots_v2 != nullptr && call_id < out->num_insts) {
+        const IrInst& call_ins = out->insts[call_id];
+        const uint64_t target = (call_ins.op == OP_CALL) ? call_ins.imm : 0ULL;
+        SsaBuildOptions::SsaCallArgRootInfo info{};
+        if (opts.call_arg_roots_v2(opts.call_arg_roots_user, call_id, target, &info)) {
+          ret_reg_mask = info.ret_reg_mask;
+        }
+      }
       for (uint32_t slot = 0u; slot < kNumArchSlots; ++slot) {
         const SlotClobber k = call_clobber_for_slot(slot, opts);
         if (k == SLOT_PRESERVED) continue;
@@ -1227,6 +2892,9 @@ HexStatus build_arm64_ssa(
         if (reg_slot_is_gp(slot)) {
           c.reg_class = REG_CLASS_GP;
           c.imm = slot - kSlotX0;
+          if (c.imm < 31ULL && (ret_reg_mask & (1ULL << c.imm)) != 0ULL) {
+            c.call_arg_flags |= IR_CALL_CLOBBER_RET_VAL;
+          }
         } else if (reg_slot_is_vec(slot)) {
           c.reg_class = REG_CLASS_VEC;
           c.width = 128u;
@@ -1353,7 +3021,8 @@ HexStatus build_arm64_ssa(
           // W2a: capture the register state reaching a potential call before it is lowered.
           const uint32_t pre_insn_inst_count = out->num_insts;
           SsaCallRegSnapshot* pending_snap = nullptr;
-          if ((d.kind == DEC_BL || d.kind == DEC_BLR || d.kind == DEC_PAC) &&
+          if ((d.kind == DEC_BL || d.kind == DEC_BLR || d.kind == DEC_B_TAIL ||
+               d.kind == DEC_BR || d.kind == DEC_PAC) &&
               out->call_snaps && out->num_call_snaps < out->call_snap_cap) {
             pending_snap = &out->call_snaps[out->num_call_snaps];
             pending_snap->call_inst = kNoVal;
@@ -1544,6 +3213,47 @@ HexStatus build_arm64_ssa(
               break;
             }
 
+            case DEC_ADD_CARRY: {
+              const bool sets_flags = (d.flags & DEC_FLAG_SETS_FLAGS) != 0u;
+              if (d.rd >= kNumGpRegs && !sets_flags) break;
+              const bool subtract = d.subop != 0u;
+              const uint32_t flags = cur_val[kSlotFlags];
+              const uint32_t lhs = read_gp(b, d.rn, d.width, d.pc, false);
+              const uint32_t rhs = read_gp(b, d.rm, d.width, d.pc, false);
+              if (flags == kNoVal || lhs == kNoVal || rhs == kNoVal) return HEX_ERR_OOM;
+              if (d.rd < kNumGpRegs) {
+                const uint32_t one = make_const(b, d.width, 1u, d.pc);
+                const uint32_t zero = make_const(b, d.width, 0u, d.pc);
+                if (one == kNoVal || zero == kNoVal) return HEX_ERR_OOM;
+                // ADC adds C; SBC subtracts (1 - C). Keep NZCV as an SSA
+                // dependency so a PHI or unknown flags cannot be treated as zero.
+                IrInst bit = make_base_inst(OP_SELECT, d.width, b, d.pc);
+                bit.reg_class = REG_CLASS_GP;
+                bit.subop = subtract ? 3u : 2u;  // CC (borrow) or CS (carry)
+                bit.src0 = flags;
+                bit.src1 = one;
+                bit.src2 = zero;
+                const uint32_t adjustment = add_inst(*out, bit);
+                if (adjustment == kNoVal) return HEX_ERR_OOM;
+                const IrOp op = subtract ? OP_SUB : OP_ADD;
+                const uint32_t pair = emit_bin(b, op, d.width, lhs, rhs, d.pc);
+                if (pair == kNoVal) return HEX_ERR_OOM;
+                const uint32_t result = emit_bin(b, op, d.width, pair, adjustment, d.pc);
+                if (result == kNoVal || !set_slot(reg_slot_gp(d.rd), result)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              if (sets_flags) {
+                IrInst fl = make_base_inst(subtract ? OP_FLAG_SBC : OP_FLAG_ADC, d.width, b, d.pc);
+                fl.reg_class = REG_CLASS_FLAGS;
+                fl.src0 = lhs;
+                fl.src1 = rhs;
+                fl.src2 = flags;
+                const uint32_t fid = add_inst(*out, fl);
+                if (fid == kNoVal || !set_slot(kSlotFlags, fid)) return HEX_ERR_OOM;
+              }
+              break;
+            }
+
             case DEC_MADD:
             case DEC_MSUB: {
               if (d.rd < kNumGpRegs) {
@@ -1558,6 +3268,55 @@ HexStatus build_arm64_ssa(
                   const uint32_t va = read_gp(b, d.ra, d.width, d.pc, false);
                   res = emit_bin(b, d.kind == DEC_MSUB ? OP_SUB : OP_ADD, d.width, va, prod, d.pc);
                 }
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_SMADDL:
+            case DEC_SMSUBL:
+            case DEC_UMADDL:
+            case DEC_UMSUBL: {
+              if (d.rd < kNumGpRegs) {
+                const bool is_signed = (d.kind == DEC_SMADDL || d.kind == DEC_SMSUBL);
+                const bool is_sub = (d.kind == DEC_SMSUBL || d.kind == DEC_UMSUBL);
+                const uint32_t vn32 = read_gp(b, d.rn, 32u, d.pc, false);
+                const uint32_t vm32 = read_gp(b, d.rm, 32u, d.pc, false);
+                const IrOp ext_op = is_signed ? OP_SEXT : OP_ZEXT;
+                const uint32_t vn64 = emit_un(b, ext_op, 64u, vn32, 32ULL, d.pc);
+                const uint32_t vm64 = emit_un(b, ext_op, 64u, vm32, 32ULL, d.pc);
+                if (vn64 == kNoVal || vm64 == kNoVal) return HEX_ERR_OOM;
+                const uint32_t prod = emit_bin(b, OP_MUL, 64u, vn64, vm64, d.pc);
+                if (prod == kNoVal) return HEX_ERR_OOM;
+                uint32_t res = prod;
+                if (d.ra == 31u) {
+                  if (is_sub) res = emit_un(b, OP_NEG, 64u, prod, 0ULL, d.pc);
+                } else {
+                  const uint32_t va = read_gp(b, d.ra, 64u, d.pc, false);
+                  res = emit_bin(b, is_sub ? OP_SUB : OP_ADD, 64u, va, prod, d.pc);
+                }
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+              }
+              break;
+            }
+
+            case DEC_SMULH:
+            case DEC_UMULH: {
+              if (d.rd < kNumGpRegs) {
+                const uint32_t vn = read_gp(b, d.rn, 64u, d.pc, false);
+                const uint32_t vm = read_gp(b, d.rm, 64u, d.pc, false);
+                if (vn == kNoVal || vm == kNoVal) return HEX_ERR_OOM;
+                IrInst ins = make_base_inst(OP_MULH, 64u, b, d.pc);
+                ins.reg_class = REG_CLASS_GP;
+                ins.subop = (d.kind == DEC_SMULH) ? 2u : 1u;
+                ins.src0 = vn;
+                ins.src1 = vm;
+                ins.imm = (d.kind == DEC_SMULH) ? 1ULL : 0ULL;
+                const uint32_t res = add_inst(*out, ins);
                 if (res == kNoVal) return HEX_ERR_OOM;
                 if (!set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
                 if (d.rd == 0u) any_x0_written = true;
@@ -1835,6 +3594,30 @@ HexStatus build_arm64_ssa(
               break;
             }
 
+            case DEC_CCMP_REG:
+            case DEC_CCMP_IMM: {
+              const uint32_t fl_prev = cur_val[kSlotFlags];
+              const uint32_t lhs = read_gp(b, d.rn, d.width, d.pc, false);
+              const uint32_t rhs = (d.kind == DEC_CCMP_IMM)
+                  ? make_const(b, d.width, d.imm_u, d.pc)
+                  : read_gp(b, d.rm, d.width, d.pc, false);
+              if (fl_prev == kNoVal || lhs == kNoVal || rhs == kNoVal) return HEX_ERR_OOM;
+              const bool is_ccmn = (d.flags & DEC_FLAG_INVERT_RM) != 0u;
+              const uint32_t fl_cmp = emit_bin(b, is_ccmn ? OP_FLAG_ADD : OP_FLAG_SUB, d.width, lhs, rhs, d.pc);
+              const uint32_t nzcv_c = make_const(b, 32u, static_cast<uint64_t>(d.aux & 15u), d.pc);
+              if (fl_cmp == kNoVal || nzcv_c == kNoVal) return HEX_ERR_OOM;
+              IrInst sel = make_base_inst(OP_FLAG_CCMP, 32u, b, d.pc);
+              sel.reg_class = REG_CLASS_FLAGS;
+              sel.subop = d.subop;
+              sel.src0 = fl_prev;
+              sel.src1 = fl_cmp;
+              sel.src2 = nzcv_c;
+              const uint32_t fl_res = add_inst(*out, sel);
+              if (fl_res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotFlags, fl_res)) return HEX_ERR_OOM;
+              break;
+            }
+
             case DEC_ADR:
             case DEC_ADRP: {
               if (d.rd < kNumGpRegs) {
@@ -2011,7 +3794,7 @@ HexStatus build_arm64_ssa(
               const uint32_t val0 = is_vec ? read_vec(d.rd, vec_bits) : read_gp(b, d.rd, d.width, d.pc, false);
               const uint32_t val1 = is_vec ? read_vec(d.rm, vec_bits) : read_gp(b, d.rm, d.width, d.pc, false);
               if (val0 == kNoVal || val1 == kNoVal) return HEX_ERR_OOM;
-              const uint8_t mf = mem_flags_from_dec(d);
+              uint8_t mf = mem_flags_from_dec(d);
 
               IrInst st0 = make_base_inst(OP_MEM_STORE, d.width, b, d.pc);
               st0.src0 = addr0;
@@ -2098,13 +3881,15 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_BR: {
-              const uint32_t tgt = read_gp(b, d.rn, 64u, d.pc, false);
+              const SsaSwitchHint* sh = find_switch_hint(eff_opts, i);
+              const uint8_t sel_r = (sh && sh->selector_reg < 31u) ? sh->selector_reg : d.rn;
+              const uint8_t sel_w = (sh && sh->selector_reg < 31u && sh->selector_width) ? sh->selector_width : 64u;
+              const uint32_t tgt = read_gp(b, sel_r, sel_w, d.pc, false);
               if (tgt == kNoVal) return HEX_ERR_OOM;
-              const SsaSwitchHint* sh = find_switch_hint(opts, i);
               if (sh && sh->target_idxs && sh->target_count > 0u) {
                 if (sh->target_count > UINT16_MAX) return HEX_ERR_RESOURCE_LIMIT;
                 if (out->num_phi_args + sh->target_count > out->phi_arg_cap) return HEX_ERR_OOM;
-                IrInst sw = make_base_inst(OP_SWITCH, 64u, b, d.pc);
+                IrInst sw = make_base_inst(OP_SWITCH, sel_w, b, d.pc);
                 sw.reg_class = REG_CLASS_GP;
                 sw.src0 = tgt;
                 sw.phi_off = out->num_phi_args;
@@ -2266,14 +4051,52 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_FP_BINOP: {
-              const IrOp fop = (d.subop == FP_MUL) ? OP_FP_MUL
-                             : (d.subop == FP_DIV) ? OP_FP_DIV
-                             : (d.subop == FP_ADD) ? OP_FP_ADD : OP_FP_SUB;
+              if (d.subop == FP_FABD) {
+                IrInst diff = make_base_inst(OP_FP_SUB, d.width, b, d.pc);
+                diff.reg_class = REG_CLASS_VEC;
+                diff.vec_subview = d.vec_subview;
+                diff.src0 = read_vec(d.rn, d.width);
+                diff.src1 = read_vec(d.rm, d.width);
+                const uint32_t diff_id = add_inst(*out, diff);
+                if (diff_id == kNoVal) return HEX_ERR_OOM;
+                IrInst abs_ins = make_base_inst(OP_FP_ABS, d.width, b, d.pc);
+                abs_ins.reg_class = REG_CLASS_VEC;
+                abs_ins.vec_subview = d.vec_subview;
+                abs_ins.src0 = diff_id;
+                const uint32_t res = add_inst(*out, abs_ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+                break;
+              }
+              if (d.subop == FP_NMUL) {
+                IrInst mul = make_base_inst(OP_FP_MUL, d.width, b, d.pc);
+                mul.reg_class = REG_CLASS_VEC;
+                mul.vec_subview = d.vec_subview;
+                mul.src0 = read_vec(d.rn, d.width);
+                mul.src1 = read_vec(d.rm, d.width);
+                const uint32_t prod = add_inst(*out, mul);
+                if (prod == kNoVal) return HEX_ERR_OOM;
+                IrInst neg = make_base_inst(OP_FP_NEG, d.width, b, d.pc);
+                neg.reg_class = REG_CLASS_VEC;
+                neg.vec_subview = d.vec_subview;
+                neg.src0 = prod;
+                const uint32_t res = add_inst(*out, neg);
+                if (res == kNoVal || !set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+                break;
+              }
+              const IrOp fop = (d.subop == FP_MUL)   ? OP_FP_MUL
+                             : (d.subop == FP_DIV)   ? OP_FP_DIV
+                             : (d.subop == FP_ADD)   ? OP_FP_ADD
+                             : (d.subop == FP_MAX)   ? OP_FP_MAX
+                             : (d.subop == FP_MIN)   ? OP_FP_MIN
+                             : (d.subop == FP_MAXNM) ? OP_FP_MAXNM
+                             : (d.subop == FP_MINNM) ? OP_FP_MINNM : OP_FP_SUB;
               IrInst ins = make_base_inst(fop, d.width, b, d.pc);
               ins.reg_class = REG_CLASS_VEC;
               ins.vec_subview = d.vec_subview;
-              ins.src0 = read_vec(d.rn, 64u);
-              ins.src1 = read_vec(d.rm, 64u);
+              ins.src0 = read_vec(d.rn, d.width);
+              ins.src1 = read_vec(d.rm, d.width);
+              if (ins.src0 == kNoVal || ins.src1 == kNoVal) return HEX_ERR_OOM;
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
@@ -2296,12 +4119,15 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_FP_UNOP: {
-              const IrOp fop = (d.subop == FP_ABS) ? OP_FP_ABS
+              const bool is_rint = (d.subop >= FP_RINTN && d.subop <= FP_RINTI);
+              const IrOp fop = is_rint ? OP_FP_RINT
+                             : (d.subop == FP_ABS) ? OP_FP_ABS
                              : (d.subop == FP_NEG) ? OP_FP_NEG : OP_FP_SQRT;
               IrInst ins = make_base_inst(fop, d.width, b, d.pc);
               ins.reg_class = REG_CLASS_VEC;
               ins.vec_subview = d.vec_subview;
-              ins.src0 = read_vec(d.rn, 64u);
+              if (is_rint) ins.subop = d.subop;
+              ins.src0 = read_vec(d.rn, d.width);
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
@@ -2322,6 +4148,50 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_FP_CVT_INT: {
+              if (d.subop >= FP_SCVTF_VEC) {
+                const bool to_fp_vec = (d.subop == FP_SCVTF_VEC || d.subop == FP_UCVTF_VEC);
+                if (to_fp_vec) {
+                  IrInst to_gp = make_base_inst(OP_FP_MOV, d.width, b, d.pc);
+                  to_gp.subop = FP_MOV_TO_GP;
+                  to_gp.reg_class = REG_CLASS_GP;
+                  to_gp.vec_subview = d.vec_subview;
+                  to_gp.imm = d.aux;
+                  to_gp.src0 = read_vec(d.rn, d.aux);
+                  const uint32_t gp_bits = add_inst(*out, to_gp);
+                  if (gp_bits == kNoVal) return HEX_ERR_OOM;
+
+                  const IrOp cvt_op = (d.subop == FP_SCVTF_VEC) ? OP_FP_SCVTF : OP_FP_UCVTF;
+                  IrInst cvt = make_base_inst(cvt_op, d.width, b, d.pc);
+                  cvt.reg_class = REG_CLASS_VEC;
+                  cvt.vec_subview = d.vec_subview;
+                  cvt.imm = d.aux;
+                  cvt.src0 = gp_bits;
+                  const uint32_t res = add_inst(*out, cvt);
+                  if (res == kNoVal) return HEX_ERR_OOM;
+                  if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+                } else {
+                  const IrOp cvt_op = (d.subop == FP_FCVTZS_VEC) ? OP_FP_FCVTZS : OP_FP_FCVTZU;
+                  IrInst cvt = make_base_inst(cvt_op, d.width, b, d.pc);
+                  cvt.reg_class = REG_CLASS_GP;
+                  cvt.vec_subview = d.vec_subview;
+                  cvt.imm = d.aux;
+                  cvt.subop = 0u;  // toward-zero truncation
+                  cvt.src0 = read_vec(d.rn, d.aux);
+                  const uint32_t gp_bits = add_inst(*out, cvt);
+                  if (gp_bits == kNoVal) return HEX_ERR_OOM;
+
+                  IrInst from_gp = make_base_inst(OP_FP_MOV, d.width, b, d.pc);
+                  from_gp.subop = FP_MOV_FROM_GP;
+                  from_gp.reg_class = REG_CLASS_VEC;
+                  from_gp.vec_subview = d.vec_subview;
+                  from_gp.imm = d.width;
+                  from_gp.src0 = gp_bits;
+                  const uint32_t res = add_inst(*out, from_gp);
+                  if (res == kNoVal) return HEX_ERR_OOM;
+                  if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+                }
+                break;
+              }
               const bool to_fp = (d.subop == FP_SCVTF || d.subop == FP_UCVTF);
               const IrOp fop = (d.subop == FP_SCVTF) ? OP_FP_SCVTF
                              : (d.subop == FP_UCVTF) ? OP_FP_UCVTF
@@ -2337,6 +4207,7 @@ HexStatus build_arm64_ssa(
               }
               if (to_fp) {
                 ins.reg_class = REG_CLASS_VEC;
+                ins.subop = static_cast<uint8_t>(d.imm_u);  // zero for unscaled conversions
                 ins.src0 = read_gp(b, d.rn, d.aux, d.pc, false);
                 if (ins.src0 == kNoVal) return HEX_ERR_OOM;
                 const uint32_t res = add_inst(*out, ins);
@@ -2345,6 +4216,33 @@ HexStatus build_arm64_ssa(
               } else {
                 ins.reg_class = REG_CLASS_GP;
                 ins.src0 = read_vec(d.rn, d.aux);
+                if (ins.src0 == kNoVal) return HEX_ERR_OOM;
+                if (d.imm_u != 0u) {
+                  // Value semantics under the existing default FP environment
+                  // contract. Power-of-two scaling is exact until overflow,
+                  // which saturates to the same integer endpoint.
+                  if (d.imm_u > d.width || (d.aux != 32u && d.aux != 64u))
+                    return HEX_ERR_UNSUPPORTED;
+                  const IrInst& source = out->insts[ins.src0];
+                  // Mixed-width scalar reads need an explicit bit bridge.
+                  if ((source.width == 32u || source.width == 64u) &&
+                      source.width != d.aux) return HEX_ERR_UNSUPPORTED;
+                  IrInst factor = make_base_inst(OP_FP_MOV, d.aux, b, d.pc);
+                  factor.reg_class = REG_CLASS_VEC;
+                  factor.vec_subview = d.vec_subview;
+                  factor.subop = FP_MOV_IMM;
+                  factor.imm = d.aux == 32u ? (127ULL + d.imm_u) << 23u
+                                             : (1023ULL + d.imm_u) << 52u;
+                  const uint32_t factor_id = add_inst(*out, factor);
+                  if (factor_id == kNoVal) return HEX_ERR_OOM;
+                  IrInst scaled = make_base_inst(OP_FP_MUL, d.aux, b, d.pc);
+                  scaled.reg_class = REG_CLASS_VEC;
+                  scaled.vec_subview = d.vec_subview;
+                  scaled.src0 = ins.src0;
+                  scaled.src1 = factor_id;
+                  ins.src0 = add_inst(*out, scaled);
+                  if (ins.src0 == kNoVal) return HEX_ERR_OOM;
+                }
                 if (d.rd < kNumGpRegs) {
                   const uint32_t res = add_inst(*out, ins);
                   if (res == kNoVal) return HEX_ERR_OOM;
@@ -2352,6 +4250,160 @@ HexStatus build_arm64_ssa(
                   if (d.rd == 0u) any_x0_written = true;
                 }
               }
+              break;
+            }
+
+            case DEC_SIMD_INS_GP:
+            case DEC_SIMD_INS_ELEM: {
+              // Preserve the whole architectural destination as a lane insert.
+              // A later proven scalar extraction can still read through it.
+              const bool gp = d.kind == DEC_SIMD_INS_GP;
+              const uint32_t esize = d.aux;
+              if (esize == 0u || (d.aux2 % esize) != 0u || (!gp && (d.imm_u % esize) != 0u))
+                return HEX_ERR_UNSUPPORTED;
+              IrInst lane = make_base_inst(OP_NEON_INTRINSIC, 128u, b, d.pc);
+              lane.reg_class = REG_CLASS_VEC;
+              lane.vec_subview = VEC_SUB_Q;
+              lane.subop = gp ? IR_NEON_LANE_INS_GEN : IR_NEON_LANE_INS_ELEM;
+              lane.src0 = read_vec(d.rd, 128u);
+              lane.src1 = gp ? read_gp(b, d.rn, 64u, d.pc, false) : read_vec(d.rn, 128u);
+              lane.imm = (static_cast<uint64_t>(esize) << 16u) |
+                         (gp ? 0u : static_cast<uint64_t>(d.imm_u / esize) << 8u) |
+                         static_cast<uint64_t>(d.aux2 / esize);
+              if (lane.src0 == kNoVal || lane.src1 == kNoVal) return HEX_ERR_OOM;
+              const uint32_t result = add_inst(*out, lane);
+              if (result == kNoVal || !set_slot(reg_slot_vec(d.rd), result)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_SIMD_UMOV: {
+              struct LaneProof { uint32_t raw = kNoVal; uint8_t width = 0u; uint8_t shift = 0u; bool zero = false; };
+              const auto prove = [&](auto&& self, uint32_t id, uint32_t shift, uint32_t elem,
+                                     uint32_t depth, LaneProof* proof) -> bool {
+                if (depth >= 32u || id >= out->num_insts || shift + elem > 128u) return false;
+                const IrInst& def = out->insts[id];
+                if (def.dead || def.reg_class != REG_CLASS_VEC) return false;
+                auto raw_proof = [&](uint32_t raw, uint32_t width, uint32_t offset) -> bool {
+                  if (raw >= out->num_insts || (width != 32u && width != 64u) || offset + elem > width)
+                    return false;
+                  const IrInst& value = out->insts[raw];
+                  if (value.dead || value.reg_class != REG_CLASS_GP ||
+                      (value.op != OP_PARAM && value.op != OP_CONST)) return false;
+                  proof->raw = raw;
+                  proof->width = static_cast<uint8_t>(width);
+                  proof->shift = static_cast<uint8_t>(offset);
+                  return true;
+                };
+                if (def.op == OP_FP_MOV && def.subop == FP_MOV_FROM_GP &&
+                    (def.width == 32u || def.width == 64u) && def.imm == def.width &&
+                    def.vec_subview == (def.width == 32u ? VEC_SUB_S : VEC_SUB_D)) {
+                  if (shift >= def.width) { proof->zero = true; return true; }
+                  return raw_proof(def.src0, def.width, shift);
+                }
+                if (def.op == OP_NEON_INTRINSIC &&
+                    (def.subop == IR_NEON_LANE_INS_GEN || def.subop == IR_NEON_LANE_INS_ELEM)) {
+                  const uint32_t size = static_cast<uint32_t>((def.imm >> 16u) & 0xffu);
+                  const uint32_t dst = static_cast<uint32_t>(def.imm & 0xffu) * size;
+                  const uint32_t source = static_cast<uint32_t>((def.imm >> 8u) & 0xffu) * size;
+                  if (shift + elem <= dst || shift >= dst + size)
+                    return self(self, def.src0, shift, elem, depth + 1u, proof);
+                  if (shift < dst || shift + elem > dst + size) return false;
+                  if (def.subop == IR_NEON_LANE_INS_GEN) return raw_proof(def.src1, 64u, shift - dst);
+                  return self(self, def.src1, source + shift - dst, elem, depth + 1u, proof);
+                }
+                return false;
+              };
+              const uint32_t vector = read_vec(d.rn, d.aux2 + d.aux <= 64u ? 64u : 128u);
+              LaneProof proof;
+              if (d.rd >= kNumGpRegs) break;
+              if (!prove(prove, vector, d.aux2, d.aux, 0u, &proof)) {
+                // No scalar origin: read the lane from the vector value itself.
+                if (d.aux == 0u || (d.aux2 % d.aux) != 0u || vector >= out->num_insts) return HEX_ERR_UNSUPPORTED;
+                IrInst lane = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                lane.reg_class = REG_CLASS_GP;
+                lane.subop = IR_NEON_LANE_UMOV;
+                lane.src0 = vector;
+                lane.imm = (static_cast<uint64_t>(d.aux) << 8u) | static_cast<uint64_t>(d.aux2 / d.aux);
+                const uint32_t res = add_inst(*out, lane);
+                if (res == kNoVal || !set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+                break;
+              }
+              uint32_t result = kNoVal;
+              if (proof.zero) {
+                result = make_const(b, d.width, 0ULL, d.pc);
+              } else {
+                IrInst lane = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                lane.reg_class = REG_CLASS_GP;
+                lane.subop = IR_NEON_UMOV_PROVEN_GP;
+                lane.src0 = proof.raw;
+                lane.imm = (static_cast<uint64_t>(proof.width) << 16u) |
+                           (static_cast<uint64_t>(d.aux) << 8u) | proof.shift;
+                result = add_inst(*out, lane);
+              }
+              if (result == kNoVal || !set_slot(reg_slot_gp(d.rd), result)) return HEX_ERR_OOM;
+              if (d.rd == 0u) any_x0_written = true;
+              break;
+            }
+
+            case DEC_SIMD_SMOV: {
+              const uint32_t end = static_cast<uint32_t>(d.aux2) + d.aux;
+              // Only D8–D15's low half can be proved live across an AAPCS64 call.
+              const uint32_t vector = read_vec(d.rn, end <= 64u ? 64u : 128u);
+              if (vector >= out->num_insts) return HEX_ERR_UNSUPPORTED;
+              const IrInst& def = out->insts[vector];
+              const uint8_t raw_width = def.width;
+              const bool gp_backed =
+                  (!def.dead && def.reg_class == REG_CLASS_VEC && def.op == OP_FP_MOV &&
+                   def.subop == FP_MOV_FROM_GP && (raw_width == 32u || raw_width == 64u) &&
+                   def.imm == raw_width &&
+                   def.vec_subview == (raw_width == 32u ? VEC_SUB_S : VEC_SUB_D) &&
+                   def.src0 < out->num_insts &&
+                   !out->insts[def.src0].dead && out->insts[def.src0].reg_class == REG_CLASS_GP &&
+                   (out->insts[def.src0].op == OP_PARAM || out->insts[def.src0].op == OP_CONST) &&
+                   !(d.aux2 < raw_width && end > raw_width));
+              if (!gp_backed) {
+                // The backend already lowers signed lane extraction from a
+                // vector value. Admit only proven Q loads/live-in Q values,
+                // not arbitrary scalar, PHI or call-clobbered definitions.
+                const bool q_load = def.op == OP_MEM_LOAD && def.mem_bytes == 16u &&
+                    (def.mem_flags & IR_MEM_FP_SIMD) != 0u;
+                const bool q_param = def.op == OP_PARAM && def.reg_class == REG_CLASS_VEC &&
+                    def.width == 128u;
+                if (def.dead || d.aux == 0u || (d.aux2 % d.aux) != 0u || end > 128u ||
+                    (def.op != OP_NEON_INTRINSIC && !q_load && !q_param)) {
+                  return HEX_ERR_UNSUPPORTED;
+                }
+                if (d.rd >= kNumGpRegs) break;
+                IrInst lane = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                lane.reg_class = REG_CLASS_GP;
+                lane.is_signed_hint = 1u;
+                lane.subop = IR_NEON_SMOV;
+                lane.src0 = vector;
+                lane.imm = (static_cast<uint64_t>(d.aux) << 8u) |
+                           static_cast<uint64_t>(d.aux2 / d.aux);
+                const uint32_t result = add_inst(*out, lane);
+                if (result == kNoVal || !set_slot(reg_slot_gp(d.rd), result)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+                break;
+              }
+              const uint32_t raw = def.src0;
+              if (d.rd >= kNumGpRegs) break;
+              uint32_t result = kNoVal;
+              if (d.aux2 >= raw_width) {
+                result = make_const(b, d.width, 0ULL, d.pc);
+              } else {
+                IrInst lane = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                lane.reg_class = REG_CLASS_GP;
+                lane.is_signed_hint = d.width == 64u ? 1u : 0u;
+                lane.subop = IR_NEON_SMOV_PROVEN_GP;
+                lane.src0 = raw;
+                lane.imm = (static_cast<uint64_t>(raw_width) << 16u) |
+                           (static_cast<uint64_t>(d.aux) << 8u) | d.aux2;
+                result = add_inst(*out, lane);
+              }
+              if (result == kNoVal || !set_slot(reg_slot_gp(d.rd), result)) return HEX_ERR_OOM;
+              if (d.rd == 0u) any_x0_written = true;
               break;
             }
 
@@ -2417,6 +4469,31 @@ HexStatus build_arm64_ssa(
               break;
             }
 
+            case DEC_FP_CCMP: {
+              if (d.aux2 != 0u) return HEX_ERR_UNSUPPORTED;  // signaling FCCMPE
+              const uint32_t incoming = cur_val[kSlotFlags];
+              const uint32_t imm_nzcv = make_const(b, 32u, d.aux, d.pc);
+              if (incoming == kNoVal || imm_nzcv == kNoVal) return HEX_ERR_OOM;
+              IrInst cmp = make_base_inst(OP_FP_CMP, d.width, b, d.pc);
+              cmp.reg_class = REG_CLASS_FLAGS;
+              cmp.vec_subview = d.vec_subview;
+              cmp.subop = d.aux2 ? 2u : 0u;
+              cmp.src0 = read_vec(d.rn, d.width);
+              cmp.src1 = read_vec(d.rm, d.width);
+              const uint32_t cmp_id = add_inst(*out, cmp);
+              if (cmp_id == kNoVal) return HEX_ERR_OOM;
+              IrInst cc = make_base_inst(OP_FLAG_CCMP, 32u, b, d.pc);
+              cc.reg_class = REG_CLASS_FLAGS;
+              cc.subop = d.subop;
+              cc.src0 = incoming;
+              cc.src1 = cmp_id;
+              cc.src2 = imm_nzcv;
+              const uint32_t res = add_inst(*out, cc);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotFlags, res)) return HEX_ERR_OOM;
+              break;
+            }
+
             case DEC_FP_CSEL: {
               IrInst ins = make_base_inst(OP_FP_SELECT, d.width, b, d.pc);
               ins.reg_class = REG_CLASS_VEC;
@@ -2436,12 +4513,223 @@ HexStatus build_arm64_ssa(
               ins.reg_class = REG_CLASS_VEC;
               ins.vec_subview = d.vec_subview;
               ins.vec_arrangement = d.vec_arrangement;
-              ins.subop = d.subop;  // IR_NEON_ADD..IR_NEON_FMUL
-              ins.src0 = read_vec(d.rn);
-              ins.src1 = read_vec(d.rm);
+              switch (d.subop) {
+                case SIMD_CMGT:   ins.subop = IR_NEON_CMGT; break;
+                case SIMD_CMGE:   ins.subop = IR_NEON_CMGE; break;
+                case SIMD_UZP1:   ins.subop = IR_NEON_UZP1; break;
+                case SIMD_UZP2:   ins.subop = IR_NEON_UZP2; break;
+                case SIMD_ZIP1:   ins.subop = IR_NEON_ZIP1; break;
+                case SIMD_ZIP2:   ins.subop = IR_NEON_ZIP2; break;
+                case SIMD_TRN1:   ins.subop = IR_NEON_TRN1; break;
+                case SIMD_TRN2:   ins.subop = IR_NEON_TRN2; break;
+                case SIMD_EXT:    ins.subop = IR_NEON_EXT; ins.imm = d.aux; break;
+                case SIMD_FSUB:   ins.subop = IR_NEON_FSUB; break;
+                case SIMD_FDIV:   ins.subop = IR_NEON_FDIV; break;
+                case SIMD_FMAX:   ins.subop = IR_NEON_FMAX; break;
+                case SIMD_FMIN:   ins.subop = IR_NEON_FMIN; break;
+                case SIMD_FMAXNM: ins.subop = IR_NEON_FMAXNM; break;
+                case SIMD_FMINNM: ins.subop = IR_NEON_FMINNM; break;
+                case SIMD_FCMEQ:  ins.subop = IR_NEON_FCMEQ; break;
+                case SIMD_FCMGT:  ins.subop = IR_NEON_FCMGT; break;
+                case SIMD_FCMGE:  ins.subop = IR_NEON_FCMGE; break;
+                case SIMD_FACGT:  ins.subop = IR_NEON_FACGT; break;
+                case SIMD_FACGE:  ins.subop = IR_NEON_FACGE; break;
+                case SIMD_FMLA:   ins.subop = IR_NEON_FMLA; break;
+                case SIMD_FMLS:   ins.subop = IR_NEON_FMLS; break;
+                default:          ins.subop = d.subop; break;
+              }
+              if (d.subop == SIMD_BSL || d.subop == SIMD_BIT || d.subop == SIMD_BIF) {
+                ins.src0 = read_vec(d.ra, d.width);
+                ins.src1 = read_vec(d.rn, d.width);
+                ins.src2 = read_vec(d.rm, d.width);
+              } else {
+                ins.src0 = read_vec(d.rn, d.width);
+                ins.src1 = read_vec(d.rm, d.width);
+                if (d.subop == SIMD_FMLA || d.subop == SIMD_FMLS) {
+                  ins.src2 = read_vec(d.rd, d.width);
+                }              }
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_SIMD_FP_UNOP: {
+              IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = d.vec_subview;
+              ins.vec_arrangement = d.vec_arrangement;
+              ins.subop = IR_NEON_FP_UNOP;
+              ins.imm = static_cast<uint64_t>(d.subop) |
+                        (static_cast<uint64_t>(d.vec_arrangement) << 8u);
+              const uint8_t src_w = (d.subop == SIMD_FP_FCVTN || d.subop == SIMD_FP_FCVTN2 ||
+                                     d.subop == SIMD_FP_FCVTL2) ? 128u : d.width;
+              ins.src0 = read_vec(d.rn, src_w);
+              if (d.subop == SIMD_FP_FCVTN2) {
+                ins.src1 = read_vec(d.rd, 128u);
+              }
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_SIMD_FP_ELEM: {
+              IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = d.vec_subview;
+              ins.vec_arrangement = d.vec_arrangement;
+              ins.subop = IR_NEON_FP_ELEM;
+              ins.imm = static_cast<uint64_t>(d.subop) |
+                        (static_cast<uint64_t>(d.aux) << 8u) |
+                        (static_cast<uint64_t>(d.vec_arrangement) << 16u);
+              ins.src0 = read_vec(d.rn, d.width);
+              ins.src1 = read_vec(d.rm, 128u);
+              if (d.subop == SIMD_ELEM_FMLA || d.subop == SIMD_ELEM_FMLS) {
+                ins.src2 = read_vec(d.rd, d.width);
+              }
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_SIMD_STRUCT_LDST: {
+              const uint32_t base_addr_id = read_gp(b, d.rn, 64u, d.pc, true);
+              if (base_addr_id == kNoVal) return HEX_ERR_OOM;
+              const bool is_load = (d.aux & 0x80u) != 0u;
+              const bool is_ld1_st1 = (d.aux & 0x40u) != 0u;
+              const uint32_t k = (d.aux >> 2u) & 7u;
+              const uint32_t esize_log2 = d.aux & 3u;
+              const uint8_t esize = static_cast<uint8_t>(1u << esize_log2);
+              const uint8_t reg_bytes = static_cast<uint8_t>(d.width / 8u);
+
+              if (d.subop == SIMD_STRUCT_MULTI && is_ld1_st1) {
+                for (uint32_t r = 0u; r < k; ++r) {
+                  uint32_t addr_r = base_addr_id;
+                  if (r > 0u) {
+                    const uint32_t off_k = make_const(b, 64u, static_cast<uint64_t>(r) * reg_bytes, d.pc);
+                    if (off_k == kNoVal) return HEX_ERR_OOM;
+                    { IrInst add = make_base_inst(OP_ADD, 64u, b, d.pc); add.reg_class = REG_CLASS_GP; add.src0 = base_addr_id; add.src1 = off_k; addr_r = add_inst(*out, add); }
+                    if (addr_r == kNoVal) return HEX_ERR_OOM;
+                  }
+                  const uint8_t vreg = static_cast<uint8_t>((d.rd + r) & 31u);
+                  if (is_load) {
+                    IrInst ld = make_base_inst(OP_MEM_LOAD, d.width, b, d.pc);
+                    ld.reg_class = REG_CLASS_VEC;
+                    ld.vec_subview = d.vec_subview;
+                    ld.src0 = addr_r;
+                    ld.mem_token = cur_val[kSlotMemToken];
+                    ld.mem_bytes = reg_bytes;
+                    ld.mem_flags = IR_MEM_FP_SIMD;
+                    const uint32_t lid = add_inst(*out, ld);
+                    if (lid == kNoVal) return HEX_ERR_OOM;
+                    if (!set_slot(reg_slot_vec(vreg), lid)) return HEX_ERR_OOM;
+                  } else {
+                    const uint32_t val = read_vec(vreg, d.width);
+                    if (val == kNoVal) return HEX_ERR_OOM;
+                    IrInst st = make_base_inst(OP_MEM_STORE, d.width, b, d.pc);
+                    st.reg_class = REG_CLASS_VEC;
+                    st.vec_subview = d.vec_subview;
+                    st.src0 = addr_r;
+                    st.src1 = val;
+                    st.mem_token = cur_val[kSlotMemToken];
+                    st.mem_bytes = reg_bytes;
+                    st.mem_flags = IR_MEM_FP_SIMD;
+                    const uint32_t sid = add_inst(*out, st);
+                    if (sid == kNoVal) return HEX_ERR_OOM;
+                    if (!set_slot(kSlotMemToken, sid)) return HEX_ERR_OOM;
+                  }
+                }
+              } else if (d.subop == SIMD_STRUCT_MULTI) {
+                for (uint32_t r = 0u; r < k; ++r) {
+                  const uint8_t vreg = static_cast<uint8_t>((d.rd + r) & 31u);
+                  if (is_load) {
+                    IrInst ld = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                    ld.reg_class = REG_CLASS_VEC;
+                    ld.vec_subview = d.vec_subview;
+                    ld.subop = IR_NEON_LD_STRUCT_LANE;
+                    ld.src0 = base_addr_id;
+                    ld.imm = (static_cast<uint64_t>(k) << 16u) |
+                             (static_cast<uint64_t>(r) << 8u) |
+                             (static_cast<uint64_t>(esize_log2) << 4u) |
+                             (d.width == 128u ? 1ULL : 0ULL);
+                    ld.mem_token = cur_val[kSlotMemToken];
+                    ld.mem_bytes = reg_bytes;
+                    const uint32_t lid = add_inst(*out, ld);
+                    if (lid == kNoVal) return HEX_ERR_OOM;
+                    if (!set_slot(reg_slot_vec(vreg), lid)) return HEX_ERR_OOM;
+                  } else {
+                    const uint32_t val = read_vec(vreg, d.width);
+                    if (val == kNoVal) return HEX_ERR_OOM;
+                    IrInst st = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                    st.reg_class = REG_CLASS_MEM;
+                    st.subop = IR_NEON_ST_STRUCT_REG;
+                    st.src0 = base_addr_id;
+                    st.src1 = val;
+                    st.imm = (static_cast<uint64_t>(k) << 16u) |
+                             (static_cast<uint64_t>(r) << 8u) |
+                             (static_cast<uint64_t>(esize_log2) << 4u) |
+                             (d.width == 128u ? 1ULL : 0ULL);
+                    st.mem_token = cur_val[kSlotMemToken];
+                    st.mem_bytes = reg_bytes;
+                    const uint32_t sid = add_inst(*out, st);
+                    if (sid == kNoVal) return HEX_ERR_OOM;
+                    if (!set_slot(kSlotMemToken, sid)) return HEX_ERR_OOM;
+                  }
+                }
+              } else if (d.subop == SIMD_STRUCT_LD1R) {
+                IrInst ld = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                ld.reg_class = REG_CLASS_VEC;
+                ld.vec_subview = d.vec_subview;
+                ld.subop = IR_NEON_LD1R;
+                ld.src0 = base_addr_id;
+                ld.imm = static_cast<uint64_t>(esize_log2) | (d.width == 128u ? 0x10ULL : 0ULL);
+                ld.mem_token = cur_val[kSlotMemToken];
+                ld.mem_bytes = esize;
+                const uint32_t lid = add_inst(*out, ld);
+                if (lid == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), lid)) return HEX_ERR_OOM;
+              } else if (d.subop == SIMD_STRUCT_SINGLE) {
+                const uint32_t vec_val = read_vec(d.rd, 128u);
+                if (vec_val == kNoVal) return HEX_ERR_OOM;
+                if (is_load) {
+                  IrInst ld = make_base_inst(OP_NEON_INTRINSIC, 128u, b, d.pc);
+                  ld.reg_class = REG_CLASS_VEC;
+                  ld.vec_subview = VEC_SUB_Q;
+                  ld.subop = IR_NEON_LD_LANE;
+                  ld.src0 = base_addr_id;
+                  ld.src1 = vec_val;
+                  ld.imm = static_cast<uint64_t>(d.aux2) | (static_cast<uint64_t>(esize_log2) << 8u);
+                  ld.mem_token = cur_val[kSlotMemToken];
+                  ld.mem_bytes = esize;
+                  const uint32_t lid = add_inst(*out, ld);
+                  if (lid == kNoVal) return HEX_ERR_OOM;
+                  if (!set_slot(reg_slot_vec(d.rd), lid)) return HEX_ERR_OOM;
+                } else {
+                  IrInst st = make_base_inst(OP_NEON_INTRINSIC, 128u, b, d.pc);
+                  st.reg_class = REG_CLASS_MEM;
+                  st.subop = IR_NEON_ST_LANE;
+                  st.src0 = base_addr_id;
+                  st.src1 = vec_val;
+                  st.imm = static_cast<uint64_t>(d.aux2) | (static_cast<uint64_t>(esize_log2) << 8u);
+                  st.mem_token = cur_val[kSlotMemToken];
+                  st.mem_bytes = esize;
+                  const uint32_t sid = add_inst(*out, st);
+                  if (sid == kNoVal) return HEX_ERR_OOM;
+                  if (!set_slot(kSlotMemToken, sid)) return HEX_ERR_OOM;
+                }
+              }
+
+              if (d.addr_mode == ADDR_POST_INDEX) {
+                const uint32_t off_id = (d.rm == 31u)
+                    ? make_const(b, 64u, d.imm_u, d.pc)
+                    : read_gp(b, d.rm, 64u, d.pc, false);
+                if (off_id == kNoVal) return HEX_ERR_OOM;
+                IrInst add = make_base_inst(OP_ADD, 64u, b, d.pc); add.reg_class = REG_CLASS_GP; add.src0 = base_addr_id; add.src1 = off_id; const uint32_t wb = add_inst(*out, add);
+                if (wb == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(d.rn == 31u ? kSlotSP : reg_slot_gp(d.rn), wb)) return HEX_ERR_OOM;
+              }
               break;
             }
 
@@ -2460,16 +4748,288 @@ HexStatus build_arm64_ssa(
               break;
             }
 
+            case DEC_SIMD_TAIL: {
+              IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = d.vec_subview;
+              ins.imm = static_cast<uint64_t>(d.subop) |
+                        (static_cast<uint64_t>(d.aux) << 8u) |
+                        (static_cast<uint64_t>(d.aux2) << 16u);
+              const uint32_t Q = (d.aux >> 2u) & 1u;
+              if (d.subop == TAIL_ADDP_SCALAR) {
+                ins.subop = IR_NEON_TAIL_UNOP;
+                ins.src0 = read_vec(d.rn, 128u);
+              } else if (d.subop == TAIL_SQDMULH_ELEM) {
+                const uint32_t sz_log2 = d.aux & 3u;
+                const uint32_t esize = 8u << sz_log2;
+                const uint32_t end_bit = (static_cast<uint32_t>(d.aux2) + 1u) * esize;
+                IrInst dup = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                dup.reg_class = REG_CLASS_VEC;
+                dup.vec_subview = d.vec_subview;
+                dup.subop = IR_NEON_DUP_SCALAR;
+                dup.src0 = read_vec(d.rm, end_bit <= 64u ? 64u : 128u);
+                dup.imm = (static_cast<uint64_t>(esize) << 8u) | static_cast<uint64_t>(d.aux2);
+                const uint32_t dup_id = add_inst(*out, dup);
+                if (dup_id == kNoVal) return HEX_ERR_OOM;
+                ins.subop = IR_NEON_TAIL_BINOP;
+                ins.imm = static_cast<uint64_t>(TAIL_SQDMULH) |
+                          (static_cast<uint64_t>(d.aux) << 8u);
+                ins.src0 = read_vec(d.rn, d.width);
+                ins.src1 = dup_id;
+              } else if (d.subop >= TAIL_SMAXV && d.subop <= TAIL_UMINV) {
+                ins.subop = IR_NEON_TAIL_UNOP;
+                ins.src0 = read_vec(d.rn, Q ? 128u : 64u);
+              } else if (d.subop >= TAIL_SHRN && d.subop <= TAIL_SRI) {
+                const bool needs_vd = (d.subop == TAIL_SSRA || d.subop == TAIL_USRA || d.subop == TAIL_SRI) ||
+                                      ((d.subop == TAIL_SHRN || d.subop == TAIL_SQSHRUN) && Q != 0u);
+                ins.subop = needs_vd ? IR_NEON_TAIL_SHIFT_ACC : IR_NEON_TAIL_SHIFT;
+                const uint8_t src_w = (d.subop == TAIL_SHRN || d.subop == TAIL_SQSHRUN) ? 128u
+                                    : ((d.subop == TAIL_SSHLL || d.subop == TAIL_USHLL) ? (Q ? 128u : 64u) : d.width);
+                ins.src0 = read_vec(d.rn, src_w);
+                if (needs_vd) ins.src1 = read_vec(d.rd, 128u);
+              } else if (d.subop >= TAIL_MLA && d.subop <= TAIL_ADDHN) {
+                const bool needs_vd = (d.subop != TAIL_ADDHN) || (Q != 0u);
+                ins.subop = needs_vd ? IR_NEON_TAIL_TEROP : IR_NEON_TAIL_BINOP;
+                const uint8_t src_w = (d.subop == TAIL_ADDHN) ? 128u
+                                    : (d.subop == TAIL_UMLAL ? (Q ? 128u : 64u) : d.width);
+                ins.src0 = read_vec(d.rn, src_w);
+                ins.src1 = read_vec(d.rm, src_w);
+                if (needs_vd) ins.src2 = read_vec(d.rd, 128u);
+              } else {
+                ins.subop = IR_NEON_TAIL_BINOP;
+                const bool is_widen = (d.subop == TAIL_UMULL || d.subop == TAIL_SMULL ||
+                                       d.subop == TAIL_UADDL || d.subop == TAIL_PMULL);
+                const uint8_t src_w = is_widen ? (Q ? 128u : 64u) : d.width;
+                ins.src0 = read_vec(d.rn, src_w);
+                ins.src1 = read_vec(d.rm, src_w);
+              }
+              if (ins.src0 == kNoVal) return HEX_ERR_OOM;
+              if ((ins.subop == IR_NEON_TAIL_BINOP || ins.subop == IR_NEON_TAIL_TEROP ||
+                   ins.subop == IR_NEON_TAIL_SHIFT_ACC) && ins.src1 == kNoVal) {
+                return HEX_ERR_OOM;
+              }
+              if (ins.subop == IR_NEON_TAIL_TEROP && ins.src2 == kNoVal) {
+                return HEX_ERR_OOM;
+              }
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
             case DEC_SIMD_MOVI: {
+              // Only the scalar D form is an FP zero at definition time.
+              // Keep multi-lane MOVI at its full width; read_vec projects scalar zeros on demand.
+              if (d.aux2 == 0u && d.imm_u == 0ULL && d.vec_arrangement == ARR_1D) {
+                IrInst ins = make_base_inst(OP_FP_MOV, 64u, b, d.pc);
+                ins.subop = FP_MOV_IMM;
+                ins.reg_class = REG_CLASS_VEC;
+                ins.vec_subview = VEC_SUB_D;
+                ins.vec_arrangement = d.vec_arrangement;
+                ins.imm = 0ULL;
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+                break;
+              }
               IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
               ins.reg_class = REG_CLASS_VEC;
               ins.vec_subview = d.vec_subview;
               ins.vec_arrangement = d.vec_arrangement;
-              ins.subop = IR_NEON_MOVI;
+              if (d.aux2 == 1u) ins.subop = IR_NEON_MVNI;
+              else if (d.aux2 == 2u) { ins.subop = IR_NEON_ORR_IMM; ins.src0 = read_vec(d.rd, d.width); }
+              else if (d.aux2 == 3u) { ins.subop = IR_NEON_BIC_IMM; ins.src0 = read_vec(d.rd, d.width); }
+              else ins.subop = IR_NEON_MOVI;
               ins.imm = d.imm_u;
               const uint32_t res = add_inst(*out, ins);
               if (res == kNoVal) return HEX_ERR_OOM;
               if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_SIMD_UNOP: {
+              IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = d.vec_subview;
+              ins.vec_arrangement = d.vec_arrangement;
+              const DecSimdUnOp uop = static_cast<DecSimdUnOp>(d.subop);
+              uint8_t src_w = d.width;
+              switch (uop) {
+                case SIMD_UN_MVN: ins.subop = IR_NEON_MVN; break;
+                case SIMD_UN_NEG: ins.subop = IR_NEON_NEG; break;
+                case SIMD_UN_ABS: ins.subop = IR_NEON_ABS; break;
+                case SIMD_UN_CNT: ins.subop = IR_NEON_CNT; break;
+                case SIMD_UN_REV64: ins.subop = IR_NEON_REV64; break;
+                case SIMD_UN_REV32: ins.subop = IR_NEON_REV32; break;
+                case SIMD_UN_REV16: ins.subop = IR_NEON_REV16; break;
+                case SIMD_UN_CMEQ_ZERO: ins.subop = IR_NEON_CMEQ_ZERO; break;
+                case SIMD_UN_CMLT_ZERO: ins.subop = IR_NEON_CMLT_ZERO; break;
+                case SIMD_UN_CMGT_ZERO: ins.subop = IR_NEON_CMGT_ZERO; break;
+                case SIMD_UN_CMGE_ZERO: ins.subop = IR_NEON_CMGE_ZERO; break;
+                case SIMD_UN_SHL_IMM: ins.subop = IR_NEON_SHL_IMM; break;
+                case SIMD_UN_USHR_IMM: ins.subop = IR_NEON_USHR_IMM; break;
+                case SIMD_UN_SSHR_IMM: ins.subop = IR_NEON_SSHR_IMM; break;
+                case SIMD_UN_XTN:
+                  ins.subop = IR_NEON_XTN;
+                  src_w = 128u;
+                  break;
+                case SIMD_UN_UXTL:
+                case SIMD_UN_SXTL:
+                  ins.subop = (uop == SIMD_UN_UXTL) ? IR_NEON_UXTL : IR_NEON_SXTL;
+                  src_w = (d.aux2 & 0x80u) ? 128u : 64u;
+                  break;
+                case SIMD_UN_UADDLV:
+                  ins.subop = IR_NEON_UADDLV;
+                  src_w = d.aux ? 128u : 64u;
+                  break;
+                case SIMD_UN_ADDV:
+                  ins.subop = IR_NEON_ADDV;
+                  src_w = d.aux ? 128u : 64u;
+                  break;
+              }
+              if (uop == SIMD_UN_XTN) {
+                ins.imm = (static_cast<uint64_t>(d.aux) << 8u) | static_cast<uint64_t>(d.aux2);
+                ins.src0 = (d.aux != 0u) ? read_vec(d.rd, 128u) : kNoVal;
+                ins.src1 = read_vec(d.rn, 128u);
+                if (d.aux != 0u) ins.width = 128u;
+              } else if (uop == SIMD_UN_UXTL || uop == SIMD_UN_SXTL) {
+                const uint64_t is_high = (d.aux2 >> 7u) & 1u;
+                const uint64_t esize = d.aux2 & 0x7Fu;
+                ins.imm = (is_high << 16u) | (esize << 8u) | static_cast<uint64_t>(d.aux);
+                ins.src0 = read_vec(d.rn, src_w);
+              } else {
+                ins.imm = (static_cast<uint64_t>(d.aux2) << 8u) | static_cast<uint64_t>(d.aux);
+                ins.src0 = read_vec(d.rn, src_w);
+              }
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_SIMD_LANE: {
+              const DecSimdLaneOp lop = static_cast<DecSimdLaneOp>(d.subop);
+              if (lop == SIMD_LANE_UMOV) {
+                if (d.rd >= kNumGpRegs) break;
+                IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                ins.reg_class = REG_CLASS_GP;
+                ins.subop = IR_NEON_LANE_UMOV;
+                const uint32_t end_bit = (static_cast<uint32_t>(d.aux) + 1u) * d.aux2;
+                ins.src0 = read_vec(d.rn, end_bit <= 64u ? 64u : 128u);
+                ins.imm = (static_cast<uint64_t>(d.aux2) << 8u) | static_cast<uint64_t>(d.aux);
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal || !set_slot(reg_slot_gp(d.rd), res)) return HEX_ERR_OOM;
+                if (d.rd == 0u) any_x0_written = true;
+                break;
+              }
+              IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+              ins.reg_class = REG_CLASS_VEC;
+              ins.vec_subview = (d.width == 128u) ? VEC_SUB_Q : VEC_SUB_D;
+              if (lop == SIMD_LANE_INS_ELEM) {
+                ins.subop = IR_NEON_LANE_INS_ELEM;
+                ins.src0 = read_vec(d.rd, 128u);
+                ins.src1 = read_vec(d.rn, 128u);
+                ins.imm = (static_cast<uint64_t>(d.aux2) << 16u) |
+                          (static_cast<uint64_t>(d.rm) << 8u) |
+                          static_cast<uint64_t>(d.aux);
+              } else if (lop == SIMD_LANE_INS_GEN) {
+                ins.subop = IR_NEON_LANE_INS_GEN;
+                ins.src0 = read_vec(d.rd, 128u);
+                ins.src1 = read_gp(b, d.rn, 64u, d.pc, false);
+                ins.imm = (static_cast<uint64_t>(d.aux2) << 16u) | static_cast<uint64_t>(d.aux);
+              } else {
+                ins.subop = IR_NEON_DUP_SCALAR;
+                const uint32_t end_bit = (static_cast<uint32_t>(d.aux) + 1u) * d.aux2;
+                ins.src0 = read_vec(d.rn, end_bit <= 64u ? 64u : 128u);
+                ins.imm = (static_cast<uint64_t>(d.aux2) << 8u) | static_cast<uint64_t>(d.aux);
+              }
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_SIMD_TBL: {
+              const uint32_t len = d.aux & 3u;
+              const bool is_tbx = (d.subop != 0u);
+              if (len == 0u && !is_tbx) {
+                IrInst ins = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                ins.reg_class = REG_CLASS_VEC;
+                ins.vec_subview = d.vec_subview;
+                ins.vec_arrangement = d.vec_arrangement;
+                ins.subop = IR_NEON_TBL;
+                ins.src0 = read_vec(d.rn, 128u);
+                ins.src1 = read_vec(d.rm, d.width);
+                ins.imm = 0ULL;
+                const uint32_t res = add_inst(*out, ins);
+                if (res == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), res)) return HEX_ERR_OOM;
+                break;
+              }
+              const uint32_t idx_val = read_vec(d.rm, d.width);
+              if (idx_val == kNoVal) return HEX_ERR_OOM;
+              uint32_t acc = is_tbx ? read_vec(d.rd, d.width) : kNoVal;
+              if (is_tbx && acc == kNoVal) return HEX_ERR_OOM;
+              for (uint32_t r = 0u; r <= len; ++r) {
+                const uint8_t tbl_reg = static_cast<uint8_t>((d.rn + r) & 31u);
+                IrInst step = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                step.reg_class = REG_CLASS_VEC;
+                step.vec_subview = d.vec_subview;
+                step.vec_arrangement = d.vec_arrangement;
+                step.subop = IR_NEON_TBL_STEP;
+                step.src0 = read_vec(tbl_reg, 128u);
+                step.src1 = idx_val;
+                step.src2 = acc;
+                step.imm = static_cast<uint64_t>(r * 16u);
+                acc = add_inst(*out, step);
+                if (acc == kNoVal) return HEX_ERR_OOM;
+              }
+              if (!set_slot(reg_slot_vec(d.rd), acc)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_NEON_OPAQUE: {
+              if (d.subop == 1u) {
+                const uint32_t addr = read_gp(b, d.rn, 64u, d.pc, true);
+                const uint32_t val = read_vec(d.rd, d.width);
+                if (addr == kNoVal || val == kNoVal) return HEX_ERR_OOM;
+                IrInst st = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                st.reg_class = REG_CLASS_MEM;
+                st.subop = 0xFEu;
+                st.src0 = addr;
+                st.src1 = val;
+                st.mem_token = cur_val[kSlotMemToken];
+                st.mem_bytes = static_cast<uint8_t>(d.width / 8u);
+                const uint32_t sid = add_inst(*out, st);
+                if (sid == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(kSlotMemToken, sid)) return HEX_ERR_OOM;
+                break;
+              }
+              if (d.subop == 2u) {
+                const uint32_t addr = read_gp(b, d.rn, 64u, d.pc, true);
+                if (addr == kNoVal) return HEX_ERR_OOM;
+                IrInst ld = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                ld.reg_class = REG_CLASS_VEC;
+                ld.subop = 0xFDu;
+                ld.src0 = addr;
+                ld.mem_token = cur_val[kSlotMemToken];
+                ld.mem_bytes = static_cast<uint8_t>(d.width / 8u);
+                const uint32_t lid = add_inst(*out, ld);
+                if (lid == kNoVal) return HEX_ERR_OOM;
+                if (!set_slot(reg_slot_vec(d.rd), lid)) return HEX_ERR_OOM;
+                break;
+              }
+              return HEX_ERR_UNSUPPORTED;
+            }
+
+            case DEC_BARRIER: {
+              IrInst ins = make_base_inst(OP_SYS_INTRINSIC, 64u, b, d.pc);
+              ins.reg_class = REG_CLASS_MEM;
+              ins.subop = IR_SYS_BARRIER;
+              ins.imm = d.imm_u;
+              ins.mem_token = cur_val[kSlotMemToken];
+              const uint32_t effect = add_inst(*out, ins);
+              if (effect == kNoVal || !set_slot(kSlotMemToken, effect)) return HEX_ERR_OOM;
               break;
             }
 
@@ -2495,6 +5055,18 @@ HexStatus build_arm64_ssa(
               ins.reg_class = REG_CLASS_MEM;
               ins.subop = IR_SYS_MSR;
               ins.src0 = val;
+              ins.imm = d.imm_u;
+              ins.mem_token = cur_val[kSlotMemToken];
+              const uint32_t res = add_inst(*out, ins);
+              if (res == kNoVal) return HEX_ERR_OOM;
+              if (!set_slot(kSlotMemToken, res)) return HEX_ERR_OOM;
+              break;
+            }
+
+            case DEC_SVC: {
+              IrInst ins = make_base_inst(OP_SYS_INTRINSIC, 64u, b, d.pc);
+              ins.reg_class = REG_CLASS_MEM;
+              ins.subop = IR_SYS_SVC;
               ins.imm = d.imm_u;
               ins.mem_token = cur_val[kSlotMemToken];
               const uint32_t res = add_inst(*out, ins);
@@ -2613,7 +5185,7 @@ HexStatus build_arm64_ssa(
           if (pending_snap) {
             for (uint32_t id = pre_insn_inst_count; id < out->num_insts; ++id) {
               const IrOp op = out->insts[id].op;
-              if (op == OP_CALL || op == OP_ICALL) {
+              if (op == OP_CALL || op == OP_ICALL || op == OP_TAILCALL) {
                 pending_snap->call_inst = id;
                 ++out->num_call_snaps;
                 break;
@@ -2623,13 +5195,41 @@ HexStatus build_arm64_ssa(
         }
 
         // Build block terminator
-        const uint32_t last_idx = out->blk_end[b] - 1u;
-        const DecInsn& last = out->dec[last_idx];
         BlockTerm& tm = out->terms[b];
-        tm.pc = last.pc;
         tm.succ_true = -1;
         tm.succ_false = -1;
         tm.val = kNoVal;
+
+        if (b >= real_nb) {
+          tm.pc = out->blk_addr[b];
+          tm.op = TERM_TAILCALL;
+          IrInst tc = make_base_inst(OP_TAILCALL, 64u, b, out->blk_addr[b]);
+          tc.reg_class = REG_CLASS_GP;
+          tc.imm = synth_target_addr[b];
+          tc.src0 = cur_val[reg_slot_gp(0u)];
+          tc.src1 = cur_val[reg_slot_gp(1u)];
+          tc.mem_token = cur_val[kSlotMemToken];
+          const uint32_t tid = add_inst(*out, tc);
+          if (tid == kNoVal) return HEX_ERR_OOM;
+          if (!set_slot(kSlotMemToken, tid)) return HEX_ERR_OOM;
+          if (out->call_snaps && out->num_call_snaps < out->call_snap_cap) {
+            SsaCallRegSnapshot& snap = out->call_snaps[out->num_call_snaps++];
+            snap.call_inst = tid;
+            for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) {
+              const uint32_t s = reg_slot_gp(static_cast<uint8_t>(r));
+              snap.gp[r] = (s < nslots) ? cur_val[s] : kNoVal;
+            }
+            for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
+              const uint32_t s = reg_slot_vec(static_cast<uint8_t>(v));
+              snap.vec[v] = (s < nslots) ? cur_val[s] : kNoVal;
+            }
+            snap.sp = (kSlotSP < nslots) ? cur_val[kSlotSP] : kNoVal;
+          }
+          tm.val = tid;
+        } else {
+        const uint32_t last_idx = out->blk_end[b] - 1u;
+        const DecInsn& last = out->dec[last_idx];
+        tm.pc = last.pc;
 
         if (last.kind == DEC_B) {
           tm.op = TERM_BR;
@@ -2638,7 +5238,7 @@ HexStatus build_arm64_ssa(
           tm.op = TERM_COND_FLAG;
           tm.cond = last.subop;
           tm.val = cur_val[kSlotFlags];
-          tm.succ_true = (last.target_idx < word_count) ? static_cast<int32_t>(out->insn_to_blk[last.target_idx]) : -1;
+          tm.succ_true = (last.target_idx < word_count) ? static_cast<int32_t>(out->insn_to_blk[last.target_idx]) : synth_tail_blk[b];
           tm.succ_false = (out->blk_end[b] < word_count) ? static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]) : -1;
         } else if (last.kind == DEC_CBZ || last.kind == DEC_CBNZ) {
           tm.op = TERM_COND_ZERO;
@@ -2646,7 +5246,7 @@ HexStatus build_arm64_ssa(
           tm.cond = static_cast<uint8_t>(last.kind == DEC_CBNZ ? 1u : 0u);
           tm.val = read_gp(b, last.rd, last.width, last.pc, false);
           if (tm.val == kNoVal) return HEX_ERR_OOM;
-          tm.succ_true = (last.target_idx < word_count) ? static_cast<int32_t>(out->insn_to_blk[last.target_idx]) : -1;
+          tm.succ_true = (last.target_idx < word_count) ? static_cast<int32_t>(out->insn_to_blk[last.target_idx]) : synth_tail_blk[b];
           tm.succ_false = (out->blk_end[b] < word_count) ? static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]) : -1;
         } else if (last.kind == DEC_TBZ || last.kind == DEC_TBNZ) {
           tm.op = TERM_COND_BIT;
@@ -2655,29 +5255,48 @@ HexStatus build_arm64_ssa(
           tm.bit_pos = last.aux;
           tm.val = read_gp(b, last.rd, last.width, last.pc, false);
           if (tm.val == kNoVal) return HEX_ERR_OOM;
-          tm.succ_true = (last.target_idx < word_count) ? static_cast<int32_t>(out->insn_to_blk[last.target_idx]) : -1;
+          tm.succ_true = (last.target_idx < word_count) ? static_cast<int32_t>(out->insn_to_blk[last.target_idx]) : synth_tail_blk[b];
           tm.succ_false = (out->blk_end[b] < word_count) ? static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]) : -1;
         } else if (last.kind == DEC_RET || (last.kind == DEC_PAC && (last.subop == PAC_RETAA || last.subop == PAC_RETAB))) {
           tm.op = TERM_RET;
           tm.val = cur_val[reg_slot_gp(0u)];
           ret_vec[b] = cur_val[reg_slot_vec(0u)];
+          if (ret_vec[b] < out->num_insts) {
+            const IrInst& v0 = out->insts[ret_vec[b]];
+            if (v0.reg_class == REG_CLASS_VEC && v0.op != OP_PARAM && v0.op != OP_CALL_CLOBBER) {
+              out->ret_v0_computed = true;
+            }
+          }
         } else if (last.kind == DEC_B_TAIL ||
                    (last.kind == DEC_PAC && (last.subop == PAC_BRAA || last.subop == PAC_BRAB || last.subop == PAC_BRAAZ || last.subop == PAC_BRABZ))) {
           tm.op = TERM_TAILCALL;
           tm.val = last_term_inst;
         } else if (last.kind == DEC_BR) {
-          const SsaSwitchHint* sh = find_switch_hint(opts, last_idx);
+          const SsaSwitchHint* sh = find_switch_hint(eff_opts, last_idx);
           tm.op = (sh && sh->target_idxs && sh->target_count > 0u) ? TERM_SWITCH : TERM_TAILCALL;
           tm.val = last_term_inst;
         } else if (last.kind == DEC_TRAP) {
           tm.op = TERM_TRAP;
           tm.val = last_term_inst;
+        } else if (is_noreturn_bl(opts, last)) {
+          tm.op = TERM_TRAP;
+          tm.val = kNoVal;
         } else {
           if (out->blk_end[b] < word_count) {
             tm.op = TERM_BR;
             tm.succ_true = static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]);
           } else {
             tm.op = TERM_NONE;
+          }
+        }
+        }
+
+        if (tm.op == TERM_RET || tm.op == TERM_TAILCALL) {
+          exit_is_ret[b] = 1u;
+          for (uint32_t s_idx = 0u; s_idx < num_callee_slots; ++s_idx) {
+            const uint32_t sl = callee_specs[s_idx].slot;
+            exit_callee_vals[static_cast<size_t>(b) * kMaxCalleeSlots + s_idx] =
+                (sl < nslots) ? cur_val[sl] : kNoVal;
           }
         }
 
@@ -2709,6 +5328,53 @@ HexStatus build_arm64_ssa(
       }
     }
 
+    // Project IR_NEON_MOVI(0) incoming arms of scalar FP OP_PHI nodes to scalar FP zero
+    // without shrinking the original MOVI definition (preserving 128-bit ARR_2D uses).
+    for (uint32_t pid = 0u; pid < out->num_insts; ++pid) {
+      IrInst& phi = out->insts[pid];
+      if (phi.op != OP_PHI || phi.reg_class != REG_CLASS_VEC || phi.phi_cnt == 0u) continue;
+      bool has_movi_zero = false;
+      uint8_t scalar_bits = 0u;
+      bool all_compat = true;
+      for (uint32_t a = 0u; a < phi.phi_cnt; ++a) {
+        const uint32_t aval = out->phi_args[phi.phi_off + a].val;
+        if (aval == pid) continue;
+        if (aval == kNoVal || aval >= out->num_insts) { all_compat = false; break; }
+        const IrInst& src = out->insts[aval];
+        if (src.op == OP_NEON_INTRINSIC && src.subop == IR_NEON_MOVI && src.imm == 0ULL) {
+          has_movi_zero = true;
+          continue;
+        }
+        const uint8_t sbits = (src.vec_subview == VEC_SUB_S) ? 32u
+                            : (src.vec_subview == VEC_SUB_D) ? 64u
+                            : 0u;
+        if (sbits == 0u) { all_compat = false; break; }
+        if (scalar_bits == 0u) scalar_bits = sbits;
+        else if (scalar_bits != sbits) { all_compat = false; break; }
+      }
+      if (!has_movi_zero || !all_compat || scalar_bits == 0u) continue;
+      for (uint32_t a = 0u; a < phi.phi_cnt; ++a) {
+        PhiArg& pa = out->phi_args[phi.phi_off + a];
+        if (pa.val == kNoVal || pa.val >= out->num_insts) continue;
+        const IrInst& src = out->insts[pa.val];
+        if (src.op == OP_NEON_INTRINSIC && src.subop == IR_NEON_MOVI && src.imm == 0ULL) {
+          IrInst zero = make_base_inst(OP_FP_MOV, scalar_bits, src.block, src.pc);
+          zero.reg_class = REG_CLASS_VEC;
+          zero.vec_subview = (scalar_bits == 32u) ? VEC_SUB_S : VEC_SUB_D;
+          zero.subop = FP_MOV_IMM;
+          const uint32_t zid = add_inst(*out, zero);
+          if (zid == kNoVal) return HEX_ERR_OOM;
+          pa.val = zid;
+        }
+      }
+      out->insts[pid].width = scalar_bits;
+      out->insts[pid].vec_subview = (scalar_bits == 32u) ? VEC_SUB_S : VEC_SUB_D;
+    }
+
+    const HexStatus spill_st =
+        mark_proven_callee_saved_spills(arena, *out, opts, exit_callee_vals, exit_is_ret);
+    if (spill_st != HEX_OK) return spill_st;
+
     out->has_ret_val = any_x0_written;
     // Without signature metadata, recover a scalar FP return only when
     // there is no competing x0 result and every return reaches a consistent
@@ -2716,9 +5382,232 @@ HexStatus build_arm64_ssa(
     // an untouched incoming v0, a clobber, and a vector result are not evidence.
     // A value already consumed by a store might merely be a scratch value of a
     // void routine; do not infer a return from that ambiguous register residue.
-    if (!any_x0_written) {
-      hex::ArenaScope ret_scope(arena);
-      const size_t store_words = (static_cast<size_t>(out->num_insts) + 31u) / 32u;
+    hex::ArenaScope ret_scope(arena);
+    const size_t ret_words = (static_cast<size_t>(out->num_insts) + 31u) / 32u;
+    uint32_t* non_ret_used = any_x0_written
+        ? hex::arena_alloc_zeroed<uint32_t>(arena, ret_words)
+        : nullptr;
+    uint32_t* flag_used = any_x0_written
+        ? hex::arena_alloc_zeroed<uint32_t>(arena, ret_words)
+        : nullptr;
+    uint32_t* non_flag_used = any_x0_written
+        ? hex::arena_alloc_zeroed<uint32_t>(arena, ret_words)
+        : nullptr;
+    bool try_fp_ret = !any_x0_written;
+    if (any_x0_written && non_ret_used && flag_used && non_flag_used) {
+      auto mark_bitset = [&](uint32_t* bs, uint32_t id) {
+        for (uint32_t hop = 0u; id < out->num_insts && hop < 64u; ++hop) {
+          bs[id >> 5u] |= 1u << (id & 31u);
+          if (out->insts[id].op != OP_COPY) break;
+          id = out->insts[id].src0;
+        }
+      };
+      for (uint32_t i = 0u; i < out->num_insts; ++i) {
+        const IrInst& ins = out->insts[i];
+        if (!out->cfg.reachable_mask[ins.block] || ins.op == OP_PHI) continue;
+        const bool is_flag_cmp = (ins.op == OP_FLAG_SUB || ins.op == OP_FLAG_ADD ||
+                                  ins.op == OP_FLAG_TST || ins.op == OP_FLAG_CCMP ||
+                                  ins.op == OP_FP_CMP);
+        auto mark_op = [&](uint32_t id) {
+          if (id == kNoVal) return;
+          mark_bitset(non_ret_used, id);
+          mark_bitset(is_flag_cmp ? flag_used : non_flag_used, id);
+        };
+        mark_op(ins.src0);
+        mark_op(ins.src1);
+        mark_op(ins.src2);
+        if ((ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) && out->call_args) {
+          for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+            const uint32_t a = ins.call_arg_off + k;
+            if (a < out->num_call_args) {
+              mark_bitset(non_ret_used, out->call_args[a]);
+              mark_bitset(non_flag_used, out->call_args[a]);
+            }
+          }
+        }
+      }
+      for (uint32_t b = 0u; b < nb; ++b) {
+        if (!out->cfg.reachable_mask[b]) continue;
+        if ((out->terms[b].op == TERM_COND_ZERO || out->terms[b].op == TERM_COND_BIT) &&
+            out->terms[b].val != kNoVal) {
+          // Branch-on-zero/bit-test consumes x0 as a real tested value, never as a flag-only compare.
+          mark_bitset(non_ret_used, out->terms[b].val);
+          mark_bitset(non_flag_used, out->terms[b].val);
+        }
+      }
+      auto is_scalar_fp_compute = [](IrOp op) -> bool {
+        switch (op) {
+          case OP_FP_ADD:
+          case OP_FP_SUB:
+          case OP_FP_MUL:
+          case OP_FP_DIV:
+          case OP_FP_MADD:
+          case OP_FP_MSUB:
+          case OP_FP_NEG:
+          case OP_FP_ABS:
+          case OP_FP_SQRT:
+          case OP_FP_CVT:
+          case OP_FP_SCVTF:
+          case OP_FP_UCVTF:
+          case OP_FP_SELECT:
+            return true;
+          default:
+            return false;
+        }
+      };
+      // x0 residue of a float routine: a constant only moved into a vector
+      // register, or the incoming x0 walked by constant steps (a pointer cursor).
+      auto x0_fp_residue_one = [&](uint32_t id, uint32_t via_phi) -> bool {
+        if (id >= out->num_insts) return false;
+        // MOVZ/MOVK build a constant as an AND/OR tree over constants.
+        auto is_const_tree = [&](uint32_t root) -> bool {
+          uint32_t stack[16] = {root};
+          uint32_t depth = 1u, visits = 0u;
+          while (depth > 0u) {
+            const uint32_t cur = stack[--depth];
+            if (cur >= out->num_insts || ++visits > 16u) return false;
+            const IrInst& c = out->insts[cur];
+            if (c.op == OP_CONST) continue;
+            if (c.op != OP_AND && c.op != OP_OR && c.op != OP_COPY) return false;
+            if (depth + 2u > 16u) return false;
+            stack[depth++] = c.src0;
+            if (c.op != OP_COPY) stack[depth++] = c.src1;
+          }
+          return true;
+        };
+        if (is_const_tree(id)) {
+          bool moved = false;
+          for (uint32_t i = 0u; i < out->num_insts; ++i) {
+            const IrInst& u = out->insts[i];
+            if (!out->cfg.reachable_mask[u.block]) continue;
+            const bool uses = u.src0 == id || u.src1 == id || u.src2 == id;
+            if (!uses) continue;
+            if (u.op != OP_FP_MOV || u.subop != FP_MOV_FROM_GP || u.src0 != id ||
+                u.src1 == id || u.src2 == id) return false;
+            moved = true;
+          }
+          for (uint32_t a = 0u; out->call_args && a < out->num_call_args; ++a) {
+            if (out->call_args[a] == id) return false;
+          }
+          for (uint32_t t = 0u; t < nb; ++t) {
+            if (out->terms[t].op != TERM_RET && out->terms[t].val == id) return false;
+          }
+          for (uint32_t i = 0u; i < out->num_insts; ++i) {
+            const IrInst& u = out->insts[i];
+            if (u.op != OP_PHI || i == via_phi || !out->cfg.reachable_mask[u.block]) continue;
+            for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
+              if (out->phi_args[u.phi_off + k].val == id) return false;
+            }
+          }
+          return moved;
+        }
+        {
+          // An address whose only uses are float loads (x0 = &l[i]; s0 = *x0).
+          bool fp_loads = false, other = false;
+          for (uint32_t i = 0u; i < out->num_insts && !other; ++i) {
+            const IrInst& u = out->insts[i];
+            if (!out->cfg.reachable_mask[u.block]) continue;
+            if (u.src0 != id && u.src1 != id && u.src2 != id) continue;
+            if (u.op == OP_MEM_LOAD && u.reg_class == REG_CLASS_VEC && u.src0 == id &&
+                u.src1 != id && u.src2 != id) fp_loads = true;
+            else other = true;
+          }
+          for (uint32_t a = 0u; !other && out->call_args && a < out->num_call_args; ++a) {
+            if (out->call_args[a] == id) other = true;
+          }
+          for (uint32_t t = 0u; !other && t < nb; ++t) {
+            if (out->terms[t].op != TERM_RET && out->terms[t].val == id) other = true;
+          }
+          for (uint32_t i = 0u; !other && i < out->num_insts; ++i) {
+            const IrInst& u = out->insts[i];
+            if (u.op != OP_PHI || !out->cfg.reachable_mask[u.block]) continue;
+            if (i == via_phi) continue;
+            for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
+              if (out->phi_args[u.phi_off + k].val == id) other = true;
+            }
+          }
+          if (fp_loads && !other) return true;
+        }
+        uint32_t walk[32] = {id};
+        uint32_t count = 1u;
+        bool reached_x0 = false;
+        for (uint32_t j = 0u; j < count; ++j) {
+          const IrInst& v = out->insts[walk[j]];
+          uint32_t next[8];
+          uint32_t n = 0u;
+          if (v.op == OP_PARAM && v.reg_class == REG_CLASS_GP && v.imm == 0u) {
+            reached_x0 = true;
+            continue;
+          } else if (v.op == OP_COPY) {
+            next[n++] = v.src0;
+          } else if ((v.op == OP_ADD || v.op == OP_SUB) && v.src1 < out->num_insts &&
+                     out->insts[v.src1].op == OP_CONST) {
+            next[n++] = v.src0;
+          } else if (v.op == OP_PHI && v.phi_cnt <= 8u) {
+            for (uint32_t k = 0u; k < v.phi_cnt; ++k) next[n++] = out->phi_args[v.phi_off + k].val;
+          } else {
+            return false;
+          }
+          for (uint32_t k = 0u; k < n; ++k) {
+            if (next[k] >= out->num_insts) return false;
+            uint32_t seen = 0u;
+            while (seen < count && walk[seen] != next[k]) ++seen;
+            if (seen < count) continue;
+            if (count == 32u) return false;
+            walk[count++] = next[k];
+          }
+        }
+        return reached_x0;
+      };
+      auto x0_fp_residue = [&](uint32_t id) -> bool {
+        if (x0_fp_residue_one(id, kNoVal)) return true;
+        if (id >= out->num_insts || out->insts[id].op != OP_PHI || out->insts[id].phi_cnt == 0u) return false;
+        // Each incoming value of a join is a float routine's residue on its own path.
+        const IrInst& phi = out->insts[id];
+        for (uint32_t k = 0u; k < phi.phi_cnt; ++k) {
+          if (!x0_fp_residue_one(out->phi_args[phi.phi_off + k].val, id)) return false;
+        }
+        return true;
+      };
+      bool all_x0_scratch = true;
+      bool has_ret = false;
+      for (uint32_t b = 0u; b < nb && all_x0_scratch; ++b) {
+        if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+        has_ret = true;
+        uint32_t x0_id = out->terms[b].val;
+        for (uint32_t hop = 0u; x0_id < out->num_insts && hop < 64u; ++hop) {
+          if (out->insts[x0_id].op != OP_COPY) break;
+          x0_id = out->insts[x0_id].src0;
+        }
+        const bool is_unwritten = (x0_id >= out->num_insts) ||
+            (out->insts[x0_id].op == OP_PARAM) ||
+            (out->insts[x0_id].op == OP_CALL_CLOBBER);
+        bool is_scratch = is_unwritten;
+        if (!is_scratch) {
+          const IrInst& x0_ins = out->insts[x0_id];
+          const bool is_reload_or_const = (x0_ins.op == OP_MEM_LOAD || x0_ins.op == OP_CONST);
+          const bool x0_flag_only =
+              (((flag_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) != 0u) &&
+              (((non_flag_used[x0_id >> 5u] >> (x0_id & 31u)) & 1u) == 0u);
+          const bool v0_after_x0 = (x0_ins.block != b) || (ret_vec[b] > x0_id);
+          const bool rv_ok = (ret_vec[b] < out->num_insts) &&
+              (out->insts[ret_vec[b]].block == b) &&
+              (is_scalar_fp_compute(out->insts[ret_vec[b]].op) ||
+               (x0_ins.op == OP_MEM_LOAD && out->insts[ret_vec[b]].op == OP_FP_MOV &&
+                out->insts[ret_vec[b]].subop == FP_MOV_REG) ||
+               // -O0 epilogue: the result is reloaded into s0/d0 after x0 served a loop compare.
+               (x0_ins.op == OP_MEM_LOAD && out->insts[ret_vec[b]].op == OP_MEM_LOAD &&
+                out->insts[ret_vec[b]].reg_class == REG_CLASS_VEC)) &&
+              (((non_ret_used[ret_vec[b] >> 5u] >> (ret_vec[b] & 31u)) & 1u) == 0u);
+          is_scratch = is_reload_or_const && x0_flag_only && v0_after_x0 && rv_ok;
+          if (!is_scratch) is_scratch = x0_fp_residue(x0_id);
+        }
+        if (!is_scratch) all_x0_scratch = false;
+      }
+      try_fp_ret = has_ret && all_x0_scratch;
+    }
+    if (try_fp_ret) {
+      const size_t store_words = ret_words;
       uint32_t* stored = hex::arena_alloc_zeroed<uint32_t>(arena, store_words);
       if (stored) {
         for (uint32_t i = 0u; i < out->num_insts; ++i) {
@@ -2736,6 +5625,12 @@ HexStatus build_arm64_ssa(
       bool consistent = stored != nullptr;
       for (uint32_t b = 0u; b < nb && consistent; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+        // A returned float may also feed comparisons (a running max); other uses stay ambiguous.
+        if (any_x0_written && ret_vec[b] < out->num_insts &&
+            ((non_flag_used[ret_vec[b] >> 5u] >> (ret_vec[b] & 31u)) & 1u) != 0u) {
+          consistent = false;
+          break;
+        }
         // Bounded graph walk: unusual long/large PHI networks stay ambiguous.
         uint32_t defs[128] = {ret_vec[b]};
         uint32_t count = 1u;
@@ -2765,6 +5660,7 @@ HexStatus build_arm64_ssa(
             continue;
           }
           if (value.reg_class != REG_CLASS_VEC ||
+              (value.vec_arrangement != ARR_NONE && value.vec_arrangement != ARR_1D) ||
               (value.vec_subview != VEC_SUB_S && value.vec_subview != VEC_SUB_D) ||
               (value.width != 32u && value.width != 64u) ||
               (fp_width != 0u && fp_width != value.width)) {
@@ -2809,6 +5705,128 @@ HexStatus build_arm64_ssa(
   return HEX_OK;
 }
 
+// Walk the COPY/PHI sources of a register value at an unprototyped call.
+// `wide`: true if some source is a non-parameter definition wider than 64 bits
+// (a q-register value, not a scalar FP argument).
+// Otherwise: true if some source is missing, dead or call-clobbered, that is,
+// the caller did not set the register up on every path.
+static bool is_aapcs64_ret_clobber_candidate(const SsaFunction& fn, const IrInst& v,
+                                            const uint8_t* call_x0_used) {
+  if (!call_x0_used || v.dead || v.op != OP_CALL_CLOBBER || v.subop != CLOBBER_FULL) return false;
+  if (v.src0 >= fn.num_insts) return false;
+  const IrInst& call_a = fn.insts[v.src0];
+  if (call_a.dead || (call_a.op != OP_CALL && call_a.op != OP_ICALL)) return false;
+  if (v.reg_class == REG_CLASS_GP) {
+    return v.imm >= 1ULL && v.imm <= 3ULL && call_x0_used[v.src0] != 0u;
+  }
+  if (v.reg_class == REG_CLASS_VEC) {
+    return v.imm <= 3ULL && call_x0_used[v.src0] == 0u;
+  }
+  return false;
+}
+
+static bool has_provably_nonreturn_clobber_arm(const SsaFunction& fn,
+                                               uint32_t root,
+                                               uint8_t reg_cls,
+                                               uint32_t reg_idx,
+                                               const uint8_t* call_x0_used,
+                                               MemSsaScratch& ms) {
+  const uint32_t ni = fn.num_insts;
+  if (root == kNoVal || root >= ni || fn.insts[root].dead || !call_x0_used) return false;
+  if (!ms.stamp || !ms.worklist || ms.cap < ni) return false;
+  // Follow OP_COPY to check that the reaching value is genuinely an OP_PHI.
+  uint32_t cur = root;
+  for (uint32_t step = 0u; step < ni && cur < ni; ++step) {
+    if (fn.insts[cur].op == OP_COPY && fn.insts[cur].src0 < ni) cur = fn.insts[cur].src0;
+    else break;
+  }
+  if (cur >= ni || fn.insts[cur].dead || fn.insts[cur].op != OP_PHI) return false;
+
+  const uint32_t st = ms.next_stamp();
+  uint32_t sp = 0u;
+  ms.stamp[cur] = st;
+  ms.worklist[sp++] = cur;
+  while (sp > 0u) {
+    const uint32_t id = ms.worklist[--sp];
+    if (id >= ni) continue;
+    const IrInst& ins = fn.insts[id];
+    if (ins.dead) continue;
+    if (ins.op == OP_CALL_CLOBBER) {
+      if (reg_cls == REG_CLASS_GP) {
+        if (reg_idx >= 4u) return true;  // x4..x7 are never AAPCS64/Darwin return regs.
+      } else if (reg_cls == REG_CLASS_VEC) {
+        if (reg_idx >= 4u) return true;  // v4..v7 are never AAPCS64/Darwin return regs.
+        if (ins.src0 < ni && call_x0_used[ins.src0] != 0u) {
+          // Prior call returned a GP value in x0 -> cannot also return in v0..v3.
+          return true;
+        }
+      }
+      continue;
+    }
+    if (ins.op == OP_COPY && ins.src0 < ni) {
+      if (ms.stamp[ins.src0] != st) {
+        ms.stamp[ins.src0] = st;
+        ms.worklist[sp++] = ins.src0;
+      }
+      continue;
+    }
+    if (ins.op == OP_PHI && fn.phi_args && ins.phi_off <= fn.num_phi_args &&
+        ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+      for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+        const uint32_t pv = fn.phi_args[ins.phi_off + k].val;
+        if (pv < ni && ms.stamp[pv] != st) {
+          ms.stamp[pv] = st;
+          ms.worklist[sp++] = pv;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool wide, MemSsaScratch& ms,
+                                     const uint8_t* call_x0_used = nullptr) {
+  const uint32_t ni = fn.num_insts;
+  if (root >= ni) return true;
+  if (!ms.stamp || !ms.worklist || ms.cap < ni) return true;
+  const uint32_t st = ms.next_stamp();
+  uint32_t nwork = 0u;
+  ms.stamp[root] = st;
+  ms.worklist[nwork++] = root;
+  while (nwork > 0u) {
+    const uint32_t id = ms.worklist[--nwork];
+    if (id >= ni) return true;
+    const IrInst& v = fn.insts[id];
+    const bool is_proto_ret_clobber =
+        (v.op == OP_CALL_CLOBBER) && ((v.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u);
+    if (!wide && (v.dead || (v.op == OP_CALL_CLOBBER && !is_proto_ret_clobber &&
+                             !is_aapcs64_ret_clobber_candidate(fn, v, call_x0_used)))) {
+      return true;
+    }
+    if (v.op == OP_COPY) {
+      if (v.src0 >= ni) return true;
+      if (ms.stamp[v.src0] != st) {
+        ms.stamp[v.src0] = st;
+        ms.worklist[nwork++] = v.src0;
+      }
+    } else if (v.op == OP_PHI) {
+      if (!fn.phi_args || v.phi_cnt == 0u || v.phi_off > fn.num_phi_args ||
+          v.phi_cnt > fn.num_phi_args - v.phi_off) return true;
+      for (uint32_t p = 0u; p < v.phi_cnt; ++p) {
+        const uint32_t pv = fn.phi_args[v.phi_off + p].val;
+        if (pv >= ni) return true;
+        if (ms.stamp[pv] != st) {
+          ms.stamp[pv] = st;
+          ms.worklist[nwork++] = pv;
+        }
+      }
+    } else if (wide && v.op != OP_PARAM && v.op != OP_CALL_CLOBBER && v.width > 64u) {
+      return true;
+    }
+  }
+  return false;
+}
+
 HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
   const uint32_t ni = fn.num_insts;
   const uint32_t nb = fn.num_blocks;
@@ -2819,6 +5837,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
   uint8_t* live = arena.alloc<uint8_t>(ni + 1u);
   uint32_t* work = arena.alloc<uint32_t>(ni + 1u);
   if (!repl || !live || !work) return HEX_ERR_OOM;
+  MemSsaScratch ms_arg{};
+  ms_arg.init(arena, ni);
 
   for (uint32_t i = 0u; i < ni; ++i) repl[i] = i;
 
@@ -2864,6 +5884,17 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           if (pa.val != kNoVal) {
             const uint32_t r = resolve(pa.val);
             if (r != pa.val) { pa.val = r; changed = true; }
+          }
+        }
+      }
+      if (fn.call_args && ins.call_arg_cnt > 0u &&
+          ins.call_arg_off <= fn.num_call_args &&
+          ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+        for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+          uint32_t& av = fn.call_args[ins.call_arg_off + k];
+          if (av != kNoVal) {
+            const uint32_t r = resolve(av);
+            if (r != av) { av = r; changed = true; }
           }
         }
       }
@@ -3169,6 +6200,17 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           }
         }
       }
+      if (fn.call_args && ins.call_arg_cnt > 0u &&
+          ins.call_arg_off <= fn.num_call_args &&
+          ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+        for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+          uint32_t& av = fn.call_args[ins.call_arg_off + k];
+          if (av != kNoVal) {
+            const uint32_t r = resolve(av);
+            if (r != av) { av = r; changed = true; }
+          }
+        }
+      }
     }
     for (uint32_t b = 0u; b < nb; ++b) {
       if (fn.terms[b].val != kNoVal) {
@@ -3205,31 +6247,156 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         mark_live(i);
       }
     }
-    if (fn.call_arg_roots != nullptr) {
+    auto resolve_call_root_info = [&](uint32_t cid, const IrInst& call_ins) -> SsaBuildOptions::SsaCallArgRootInfo {
+      SsaBuildOptions::SsaCallArgRootInfo info{};
+      const uint64_t target =
+          (call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u))
+              ? call_ins.imm
+              : 0ULL;
+      if (fn.call_arg_roots_v2 != nullptr &&
+          fn.call_arg_roots_v2(fn.call_arg_roots_user, cid, target, &info)) {
+        return info;
+      }
+      if (fn.call_arg_roots != nullptr) {
+        const uint64_t m = fn.call_arg_roots(fn.call_arg_roots_user, cid, target);
+        info.proto_known = (m != 0ULL);
+        info.is_variadic = false;
+        info.reg_mask = m;
+      }
+      return info;
+    };
+    // A direct recursive call has the same ABI inputs as the enclosing
+    // function. Do not infer extra parameters from unrelated register writes
+    // immediately before that call.
+    auto is_self_call = [&](const IrInst& ins) {
+      return fn.preserve_unprototyped_call_args && ins.call_arg_cnt == 0u &&
+             (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) &&
+             ins.imm == fn.base_addr;
+    };
+    bool has_unprototyped_self = false;
+    auto is_written_unproto_arg = [&](uint32_t root, uint8_t reg_cls, uint32_t reg_idx) -> bool {
+      if (root == kNoVal || root >= ni) return false;
+      if (!ms_arg.stamp || !ms_arg.worklist || ms_arg.cap < ni) return true;
+      const uint32_t st = ms_arg.next_stamp();
+      uint32_t sp = 0u;
+      ms_arg.stamp[root] = st;
+      ms_arg.worklist[sp++] = root;
+      while (sp > 0u) {
+        const uint32_t v = ms_arg.worklist[--sp];
+        const IrInst& def = fn.insts[v];
+        if (def.op == OP_CALL_CLOBBER) {
+          if ((def.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u) return true;
+          continue;
+        }
+        if (def.op == OP_PARAM && def.reg_class == reg_cls &&
+            def.imm == static_cast<uint64_t>(reg_idx)) {
+          continue;
+        }
+        if (def.op == OP_COPY && def.src0 != kNoVal) {
+          if (def.src0 < ni && ms_arg.stamp[def.src0] != st) {
+            ms_arg.stamp[def.src0] = st;
+            ms_arg.worklist[sp++] = def.src0;
+          }
+          continue;
+        }
+        if (def.op == OP_PHI) {
+          if (!fn.phi_args || def.phi_off > fn.num_phi_args ||
+              def.phi_cnt > fn.num_phi_args - def.phi_off) {
+            return true;
+          }
+          for (uint32_t k = 0u; k < def.phi_cnt; ++k) {
+            const uint32_t pv = fn.phi_args[def.phi_off + k].val;
+            if (pv != kNoVal && pv < ni && ms_arg.stamp[pv] != st) {
+              ms_arg.stamp[pv] = st;
+              ms_arg.worklist[sp++] = pv;
+            }
+          }
+          continue;
+        }
+        return true;
+      }
+      return false;
+    };
+    if (fn.call_arg_roots_v2 != nullptr || fn.call_arg_roots != nullptr ||
+        fn.preserve_unprototyped_call_args) {
       for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
         const SsaCallRegSnapshot& sn = fn.call_snaps[c];
         if (sn.call_inst >= ni) continue;
         const IrInst& call_ins = fn.insts[sn.call_inst];
         if (call_ins.dead) continue;
         if (!fn.cfg.reachable_mask[call_ins.block]) continue;
-        const uint64_t target = (call_ins.op == OP_CALL) ? call_ins.imm : 0ULL;
-        const uint64_t mask = fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target);
-        for (uint32_t i = 0u; i < kCallSnapGpRegs; ++i) {
-          if (mask & (1ULL << i)) mark_live(sn.gp[i]);
-        }
-        for (uint32_t j = 0u; j < kCallSnapVecRegs; ++j) {
-          if (mask & (1ULL << (SsaBuildOptions::kCallArgRootVecShift + j))) mark_live(sn.vec[j]);
+        const SsaBuildOptions::SsaCallArgRootInfo info =
+            resolve_call_root_info(sn.call_inst, call_ins);
+        if (info.proto_known) {
+          for (uint32_t i = 0u; i < kCallSnapGpRegs; ++i) {
+            if (info.reg_mask & (1ULL << i)) mark_live(sn.gp[i]);
+          }
+          for (uint32_t j = 0u; j < kCallSnapVecRegs; ++j) {
+            if (info.reg_mask & (1ULL << (SsaBuildOptions::kCallArgRootVecShift + j))) {
+              mark_live(sn.vec[j]);
+            }
+          }
+          if (info.is_variadic) {
+            for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
+              if (!(info.reg_mask & (1ULL << r)) &&
+                  is_written_unproto_arg(sn.gp[r], REG_CLASS_GP, r)) {
+                mark_live(sn.gp[r]);
+              }
+            }
+            for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) {
+              if (!(info.reg_mask & (1ULL << (SsaBuildOptions::kCallArgRootVecShift + v))) &&
+                  is_written_unproto_arg(sn.vec[v], REG_CLASS_VEC, v)) {
+                mark_live(sn.vec[v]);
+              }
+            }
+          }
+        } else if (is_self_call(call_ins)) {
+          has_unprototyped_self = true;
+        } else if (fn.preserve_unprototyped_call_args && call_ins.call_arg_cnt == 0u) {
+          uint32_t gp_count = 0u, fp_count = 0u;
+          for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r)
+            if (is_written_unproto_arg(sn.gp[r], REG_CLASS_GP, r)) gp_count = r + 1u;
+          for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v)
+            if (is_written_unproto_arg(sn.vec[v], REG_CLASS_VEC, v)) fp_count = v + 1u;
+          // Retain the complete candidate extent, including values after a hole.
+          // Missing positions are diagnosed later; a hole does not prove absence
+          // (e.g. AAPCS64's even-register alignment for a 128-bit integer).
+          // When no register is inferred, the inline operands (x0..x2) are the
+          // guessed list. It also ends before the first register the caller did
+          // not set up for this call.
+          IrInst& ci = fn.insts[sn.call_inst];
+          const bool indirect = ci.op == OP_ICALL || (ci.op == OP_TAILCALL && ci.subop == 1u);
+          uint32_t* const inline_srcs[3] = {&ci.src0, &ci.src1, &ci.src2};
+          bool cut = false;
+          for (uint32_t s = indirect ? 1u : 0u; s < 3u; ++s) {
+            if (!cut && unproto_arg_source_fails(fn, *inline_srcs[s], false, ms_arg)) cut = true;
+            if (cut) *inline_srcs[s] = kNoVal;
+          }
+          // Include unchanged forwarded values in the inferred prefix.
+          for (uint32_t r = 0u; r < gp_count; ++r) mark_live(sn.gp[r]);
+          for (uint32_t v = 0u; v < fp_count; ++v) mark_live(sn.vec[v]);
         }
       }
     }
 
     uint32_t wh = 0u;
+    for (;;) {
     while (wh < wt) {
       const uint32_t id = work[wh++];
       const IrInst& ins = fn.insts[id];
-      mark_live(ins.src0);
-      mark_live(ins.src1);
-      mark_live(ins.src2);
+      const bool is_call = (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL);
+      const bool proto_known = is_call && resolve_call_root_info(id, ins).proto_known;
+      if (proto_known || (is_call && is_self_call(ins))) {
+        const bool is_indirect =
+            (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u));
+        if (is_indirect) {
+          mark_live(ins.src0);
+        }
+      } else {
+        mark_live(ins.src0);
+        mark_live(ins.src1);
+        mark_live(ins.src2);
+      }
       mark_live(ins.mem_token);
       if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
         mark_live(static_cast<uint32_t>(ins.imm));
@@ -3239,6 +6406,34 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           mark_live(fn.phi_args[ins.phi_off + k].val);
         }
       }
+      if (fn.call_args && ins.call_arg_cnt > 0u &&
+          ins.call_arg_off <= fn.num_call_args &&
+          ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+        for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+          mark_live(fn.call_args[ins.call_arg_off + k]);
+        }
+      }
+    }
+    if (!has_unprototyped_self) break;
+    const uint32_t before = wt;
+    uint32_t gp_count = 0u, fp_count = 0u;
+    for (uint32_t i = 0u; i < ni; ++i) {
+      const IrInst& v = fn.insts[i];
+      if (!live[i] || v.op != OP_PARAM || v.imm >= 8u) continue;
+      const uint32_t end = static_cast<uint32_t>(v.imm) + 1u;
+      if (v.reg_class == REG_CLASS_GP && end > gp_count) gp_count = end;
+      if (v.reg_class == REG_CLASS_VEC && end > fp_count) fp_count = end;
+    }
+    for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+      const SsaCallRegSnapshot& sn = fn.call_snaps[c];
+      if (sn.call_inst >= ni || !live[sn.call_inst]) continue;
+      const IrInst& ins = fn.insts[sn.call_inst];
+      if (!is_self_call(ins) || resolve_call_root_info(sn.call_inst, ins).proto_known) continue;
+      for (uint32_t r = 0u; r < gp_count; ++r) mark_live(sn.gp[r]);
+      for (uint32_t r = 0u; r < fp_count && r < kCallSnapVecRegs; ++r) mark_live(sn.vec[r]);
+    }
+    // Every repeat adds at least one live SSA node: bounded by ni.
+    if (wt == before) break;
     }
 
     for (uint32_t i = 0u; i < ni; ++i) {
@@ -3257,6 +6452,189 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) sn.gp[r] = resolve(sn.gp[r]);
     for (uint32_t v = 0u; v < kCallSnapVecRegs; ++v) sn.vec[v] = resolve(sn.vec[v]);
     sn.sp = resolve(sn.sp);
+  }
+
+  // Clear dead legacy src0..src2 slots on prototyped calls after DCE.
+  for (uint32_t i = 0u; i < ni; ++i) {
+    IrInst& ins = fn.insts[i];
+    if (ins.dead) continue;
+    if (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) {
+      if (ins.src0 != kNoVal && ins.src0 < ni && fn.insts[ins.src0].dead) ins.src0 = kNoVal;
+      if (ins.src1 != kNoVal && ins.src1 < ni && fn.insts[ins.src1].dead) ins.src1 = kNoVal;
+      if (ins.src2 != kNoVal && ins.src2 < ni && fn.insts[ins.src2].dead) ins.src2 = kNoVal;
+    }
+  }
+
+  // If preserve_unprototyped_call_args is enabled, materialize written x0..x7 / v0..v7
+  // into fn.call_args for any call whose prototype is unknown.
+  if (fn.preserve_unprototyped_call_args) {
+    auto is_written_live_arg = [&](uint32_t root, uint8_t reg_cls, uint32_t reg_idx) -> bool {
+      if (root == kNoVal || root >= ni || fn.insts[root].dead) return false;
+      if (!ms_arg.stamp || !ms_arg.worklist || ms_arg.cap < ni) return true;
+      const uint32_t st = ms_arg.next_stamp();
+      uint32_t sp = 0u;
+      ms_arg.stamp[root] = st;
+      ms_arg.worklist[sp++] = root;
+      while (sp > 0u) {
+        const uint32_t v = ms_arg.worklist[--sp];
+        const IrInst& def = fn.insts[v];
+        if (def.op == OP_CALL_CLOBBER) {
+          if ((def.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u) return true;
+          continue;
+        }
+        if (def.op == OP_PARAM && def.reg_class == reg_cls &&
+            def.imm == static_cast<uint64_t>(reg_idx)) {
+          continue;
+        }
+        if (def.op == OP_COPY && def.src0 != kNoVal) {
+          if (def.src0 < ni && ms_arg.stamp[def.src0] != st) {
+            ms_arg.stamp[def.src0] = st;
+            ms_arg.worklist[sp++] = def.src0;
+          }
+          continue;
+        }
+        if (def.op == OP_PHI) {
+          if (!fn.phi_args || def.phi_off > fn.num_phi_args ||
+              def.phi_cnt > fn.num_phi_args - def.phi_off) {
+            return true;
+          }
+          for (uint32_t k = 0u; k < def.phi_cnt; ++k) {
+            const uint32_t pv = fn.phi_args[def.phi_off + k].val;
+            if (pv != kNoVal && pv < ni && ms_arg.stamp[pv] != st) {
+              ms_arg.stamp[pv] = st;
+              ms_arg.worklist[sp++] = pv;
+            }
+          }
+          continue;
+        }
+        return true;
+      }
+      return false;
+    };
+    uint8_t* call_x0_used = hex::arena_alloc_zeroed<uint8_t>(arena, ni > 0u ? ni : 1u);
+    if (!call_x0_used) return HEX_ERR_OOM;
+    auto mark_x0_use = [&](uint32_t id) {
+      if (id < ni && (fn.insts[id].op == OP_CALL || fn.insts[id].op == OP_ICALL)) {
+        call_x0_used[id] = 1u;
+      }
+    };
+    for (uint32_t i = 0u; i < ni; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (ins.dead || ins.op == OP_CALL_CLOBBER) continue;
+      mark_x0_use(ins.src0);
+      mark_x0_use(ins.src1);
+      mark_x0_use(ins.src2);
+      if (ins.op == OP_PHI && ins.reg_class != REG_CLASS_MEM && fn.phi_args &&
+          ins.phi_off <= fn.num_phi_args && ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) mark_x0_use(fn.phi_args[ins.phi_off + k].val);
+      }
+      if (fn.call_args && ins.call_arg_cnt > 0u && ins.call_arg_off <= fn.num_call_args &&
+          ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+        for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) mark_x0_use(fn.call_args[ins.call_arg_off + k]);
+      }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (fn.cfg.reachable_mask[b]) mark_x0_use(fn.terms[b].val);
+    }
+    for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+      const SsaCallRegSnapshot& sn = fn.call_snaps[c];
+      if (sn.call_inst < ni && !fn.insts[sn.call_inst].dead) {
+        for (uint32_t r = 0u; r < 8u; ++r) mark_x0_use(sn.gp[r]);
+      }
+    }
+    for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+      const SsaCallRegSnapshot& sn = fn.call_snaps[c];
+      if (sn.call_inst >= ni) continue;
+      const IrInst& call_ins = fn.insts[sn.call_inst];
+      if (call_ins.dead || call_ins.call_arg_cnt > 0u) continue;
+      SsaBuildOptions::SsaCallArgRootInfo info{};
+      const uint64_t target =
+          (call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u))
+              ? call_ins.imm
+              : 0ULL;
+      if (fn.call_arg_roots_v2 != nullptr &&
+          fn.call_arg_roots_v2(fn.call_arg_roots_user, sn.call_inst, target, &info)) {
+        if (info.proto_known) continue;
+      } else if (fn.call_arg_roots != nullptr) {
+        if (fn.call_arg_roots(fn.call_arg_roots_user, sn.call_inst, target) != 0ULL) continue;
+      }
+      uint32_t uargs[16];
+      uint32_t ucnt = 0u;
+      uint32_t gp_count = 0u, fp_count = 0u;
+      for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r)
+        if (is_written_live_arg(sn.gp[r], REG_CLASS_GP, r)) gp_count = r + 1u;
+      for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r)
+        if (is_written_live_arg(sn.vec[r], REG_CLASS_VEC, r)) fp_count = r + 1u;
+      const bool self_call =
+          (call_ins.op == OP_CALL || (call_ins.op == OP_TAILCALL && call_ins.subop == 0u)) &&
+          call_ins.imm == fn.base_addr;
+      if (self_call) {
+        gp_count = fp_count = 0u;
+        for (uint32_t i = 0u; i < ni; ++i) {
+          const IrInst& v = fn.insts[i];
+          if (v.dead || v.op != OP_PARAM || v.imm >= 8u) continue;
+          const uint32_t end = static_cast<uint32_t>(v.imm) + 1u;
+          if (v.reg_class == REG_CLASS_GP && end > gp_count) gp_count = end;
+          if (v.reg_class == REG_CLASS_VEC && end > fp_count) fp_count = end;
+        }
+        // No fallback to stale inline operands for a zero-argument self call.
+        fn.insts[sn.call_inst].src0 = kNoVal;
+        fn.insts[sn.call_inst].src1 = kNoVal;
+        fn.insts[sn.call_inst].src2 = kNoVal;
+      }
+      if (!self_call) {
+        while (fp_count > 0u &&
+               has_provably_nonreturn_clobber_arm(fn, sn.vec[fp_count - 1u], REG_CLASS_VEC,
+                                                  fp_count - 1u, call_x0_used, ms_arg)) {
+          --fp_count;
+        }
+        while (gp_count > 0u &&
+               has_provably_nonreturn_clobber_arm(fn, sn.gp[gp_count - 1u], REG_CLASS_GP,
+                                                  gp_count - 1u, call_x0_used, ms_arg)) {
+          --gp_count;
+        }
+      }
+      // Preserve positional holes and all later register candidates. A wide
+      // SIMD argument has no proven C type without a prototype: retain the SSA
+      // value for analysis and flag the call rather than shortening its list.
+      auto append = [&](uint32_t id, bool allow_ret_clobber) {
+        uargs[ucnt++] =
+            unproto_arg_source_fails(fn, id, false, ms_arg,
+                                     allow_ret_clobber ? call_x0_used : nullptr)
+                ? kNoVal
+                : id;
+      };
+      for (uint32_t r = 0u; r < gp_count; ++r) {
+        append(sn.gp[r], !self_call && (r + 1u < gp_count));
+      }
+      for (uint32_t r = 0u; r < fp_count; ++r) {
+        if (!self_call && unproto_arg_source_fails(fn, sn.vec[r], true, ms_arg)) {
+          fn.insts[sn.call_inst].call_arg_flags |= IR_CALL_ARG_UNPROTOTYPED_WIDE;
+        }
+        append(sn.vec[r], !self_call && (r + 1u < fp_count));
+      }
+      if (ucnt > 0u) {
+        const HexStatus st = set_ssa_call_args(arena, fn, sn.call_inst, uargs, ucnt);
+        if (st != HEX_OK) return st;
+      }
+    }
+  }
+
+  // Clear legacy OP_CALL/OP_ICALL arg slots that point to dead values (e.g. pruned OP_PARAMs)
+  // so downstream use_count and backend passes do not reference dead instructions.
+  if (fn.call_arg_roots != nullptr) {
+    for (uint32_t i = 0u; i < ni; ++i) {
+      IrInst& ins = fn.insts[i];
+      if (ins.dead) continue;
+      if (ins.op == OP_CALL) {
+        if (ins.src0 != kNoVal && ins.src0 < ni && fn.insts[ins.src0].dead) ins.src0 = kNoVal;
+        if (ins.src1 != kNoVal && ins.src1 < ni && fn.insts[ins.src1].dead) ins.src1 = kNoVal;
+        if (ins.src2 != kNoVal && ins.src2 < ni && fn.insts[ins.src2].dead) ins.src2 = kNoVal;
+      } else if (ins.op == OP_ICALL) {
+        if (ins.src1 != kNoVal && ins.src1 < ni && fn.insts[ins.src1].dead) ins.src1 = kNoVal;
+        if (ins.src2 != kNoVal && ins.src2 < ni && fn.insts[ins.src2].dead) ins.src2 = kNoVal;
+      }
+    }
   }
 
   // Recompute use_count, live_inst_count, max_param_count, and return width
@@ -3283,6 +6661,13 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     if (ins.op == OP_PHI) {
       for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
         add_use(fn.phi_args[ins.phi_off + k].val);
+      }
+    }
+    if (fn.call_args && ins.call_arg_cnt > 0u &&
+        ins.call_arg_off <= fn.num_call_args &&
+        ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+      for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+        add_use(fn.call_args[ins.call_arg_off + k]);
       }
     }
     if (ins.op == OP_PARAM && ins.reg_class == REG_CLASS_GP && ins.imm < 8ULL) {
@@ -3312,6 +6697,46 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     if (!found_ret) fn.has_ret_val = false;
   }
 
+  return HEX_OK;
+}
+
+HexStatus set_ssa_call_args(
+    hex::Arena& arena,
+    SsaFunction& fn,
+    uint32_t call_inst_id,
+    const uint32_t* arg_ids,
+    uint32_t arg_count) {
+  if (call_inst_id >= fn.num_insts) return HEX_ERR_INVALID_ARG;
+  if (arg_count > UINT16_MAX) return HEX_ERR_RESOURCE_LIMIT;
+  IrInst& ins = fn.insts[call_inst_id];
+  if (arg_count == 0u) {
+    ins.call_arg_off = 0u;
+    ins.call_arg_cnt = 0u;
+    return HEX_OK;
+  }
+  if (!arg_ids) return HEX_ERR_INVALID_ARG;
+  if (fn.num_call_args + arg_count > fn.call_arg_cap) {
+    uint32_t new_cap = (fn.call_arg_cap > 0u) ? (fn.call_arg_cap * 2u) : 64u;
+    while (new_cap < fn.num_call_args + arg_count) {
+      if (new_cap > (UINT32_MAX / 2u)) {
+        new_cap = fn.num_call_args + arg_count;
+        break;
+      }
+      new_cap *= 2u;
+    }
+    uint32_t* new_buf = arena.alloc<uint32_t>(new_cap);
+    if (!new_buf) return HEX_ERR_OOM;
+    if (fn.call_args && fn.num_call_args > 0u) {
+      hex::mem_copy(new_buf, fn.call_args, sizeof(uint32_t) * fn.num_call_args);
+    }
+    fn.call_args = new_buf;
+    fn.call_arg_cap = new_cap;
+  }
+  const uint32_t off = fn.num_call_args;
+  hex::mem_copy(fn.call_args + off, arg_ids, sizeof(uint32_t) * arg_count);
+  fn.num_call_args += arg_count;
+  ins.call_arg_off = off;
+  ins.call_arg_cnt = static_cast<uint16_t>(arg_count);
   return HEX_OK;
 }
 

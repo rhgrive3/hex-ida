@@ -109,6 +109,80 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node tools/validation/red-main-freeze.mjs --mode history
 
+  # Source PRs may not commit generated outputs. Build once at the exact head
+  # and share the ephemeral projection across registry shards; generated-only
+  # PRs deliberately exercise their committed outputs instead.
+  registry-wasm:
+    name: registry current-source WASM
+    if: ${{ !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      rebuilt: ${{ steps.detect.outputs.rebuild }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Detect source-only WASM changes at exact head
+        id: detect
+        env:
+          TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          # Cover all native build inputs, including bundled demanglers and legacy WASM C sources.
+          source_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs)"
+          generated_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- wasm/hex_engine.wasm js/core/hex-engine-wasm.js userscript/hex.user.template.js userscript/release-version.json)"
+          if [[ -n "$source_changes" && -z "$generated_changes" ]]; then
+            echo 'rebuild=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'rebuild=false' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v7
+        if: steps.detect.outputs.rebuild == 'true'
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install WASM build toolchain
+        if: steps.detect.outputs.rebuild == 'true'
+        run: |
+          set -euo pipefail
+          if [[ ! -x /usr/lib/llvm-18/bin/clang++ || ! -x /usr/lib/llvm-18/bin/wasm-ld ]] || ! command -v wasm-opt >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen
+          fi
+          /usr/lib/llvm-18/bin/clang++ --version | grep -E 'clang version 18[.]'
+          /usr/lib/llvm-18/bin/wasm-ld --version
+          wasm-opt --version
+          echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
+      - name: Rebuild exact-head generated projection (ephemeral)
+        if: steps.detect.outputs.rebuild == 'true'
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          node scripts/build-wasm.mjs
+          npm run userscript:build
+          git restore --source=HEAD --worktree -- js/userscript/deployment-identity.generated.js
+          node tools/docs/gen-facts.mjs
+      - name: Upload exact-head registry projection
+        if: steps.detect.outputs.rebuild == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: registry-current-source-wasm
+          path: |
+            wasm/hex_engine.wasm
+            js/core/hex-engine-wasm.js
+            userscript/hex.user.template.js
+            userscript/release-version.json
+            docs/generated/FACTS.md
+            docs/generated/facts.json
+          if-no-files-found: error
+          retention-days: 1
+
   # Test registry: G-REGISTERED makes every test appear in tests/registry/*.json;
   # this job makes the pr-fast lane actually run (4,555 entries, ~11 min on one
   # 4-vCPU runner, so it is split into shards to stay inside 15 minutes).
@@ -118,6 +192,7 @@ jobs:
     name: registry pr-fast (${{ matrix.shard }}/4)
     # Metadata-only events cannot change test results of the same head.
     if: ${{ !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
+    needs: registry-wasm
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -177,6 +252,12 @@ jobs:
             echo "LD_LLD=/usr/bin/ld.lld-18"
             echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
           } >> "$GITHUB_ENV"
+      - name: Restore exact-head ephemeral registry projection
+        if: needs.registry-wasm.outputs.rebuilt == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: registry-current-source-wasm
+          path: .
       - name: Run registry lane pr-fast (shard ${{ matrix.shard }})
         run: node tools/validation/run-registry.mjs --lane pr-fast --shard ${{ matrix.shard }}/${{ strategy.job-total }} --json-out .cache/registry/pr-fast-${{ matrix.shard }}.json
       - name: Upload registry summary

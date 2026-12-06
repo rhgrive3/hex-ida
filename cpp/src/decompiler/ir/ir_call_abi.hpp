@@ -60,6 +60,13 @@ struct IrCallArgBinding {
   hex::abi::CallerExtension extension;
   hex::abi::SwiftParamRole swift_role;
   uint32_t ir_value_id;
+  bool is_hfa = false;
+  bool is_hva = false;
+  bool is_aggregate = false;
+  bool is_fp = false;
+  bool is_signed = false;
+  uint8_t elem_count = 0u;
+  uint32_t elem_bits = 0u;
 };
 
 struct IrCallReturnBinding {
@@ -72,6 +79,13 @@ struct IrCallReturnBinding {
   uint32_t bits;
   uint32_t bytes;
   uint32_t ir_value_ids[hex::abi::kMaxClassifierPieces];
+  bool is_hfa = false;
+  bool is_hva = false;
+  bool is_aggregate = false;
+  bool is_fp = false;
+  bool is_signed = false;
+  uint8_t elem_count = 0u;
+  uint32_t elem_bits = 0u;
 };
 
 struct IrCallSiteMaterialization {

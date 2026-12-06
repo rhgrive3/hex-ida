@@ -108,30 +108,21 @@ inline bool has_pointer_spelling(const char* type, const char* cls) {
   return has_pointer_spelling_one(type) || has_pointer_spelling_one(cls);
 }
 
-inline bool is_apple_long_double_one(const char* s) {
+inline bool has_long_double_spelling(const char* s) {
   if (!s) return false;
-  const size_t n = cstr_len(s);
-  const char* needle = "long double";
-  constexpr size_t kLen = 11u;
-  if (n < kLen) return false;
-  for (size_t i = 0u; i + kLen <= n; ++i) {
+  for (size_t i = 0u; s[i] != '\0'; ++i) {
     if (i > 0u && !is_space(s[i - 1u])) continue;
-    if (i + kLen < n && !is_space(s[i + kLen])) continue;
-    bool ok = true;
-    for (size_t j = 0u; j < kLen; ++j) {
-      if (ascii_lower(s[i + j]) != needle[j]) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) return true;
+    if (!str_starts_with_ci(s + i, "long") || !is_space(s[i + 4u])) continue;
+    const char* p = s + i + 4u;
+    while (is_space(*p)) ++p;
+    if (str_starts_with_ci(p, "double") && (p[6] == '\0' || is_space(p[6]))) return true;
   }
   return false;
 }
 
 inline bool is_apple_long_double_scalar(const char* type, const char* cls) {
   if (has_pointer_spelling(type, cls)) return false;
-  return is_apple_long_double_one(type) || is_apple_long_double_one(cls);
+  return has_long_double_spelling(type) || has_long_double_spelling(cls);
 }
 
 inline bool has_aggregate_spelling(const char* type, const char* cls) {
@@ -142,10 +133,34 @@ inline bool has_aggregate_spelling(const char* type, const char* cls) {
   return false;
 }
 
+inline const char* skip_cv_qualifiers(const char* s) {
+  if (!s) return nullptr;
+  while (true) {
+    while (is_space(*s)) ++s;
+    if (str_starts_with_ci(s, "const") && (s[5] == '\0' || is_space(s[5]))) {
+      s += 5;
+    } else if (str_starts_with_ci(s, "volatile") && (s[8] == '\0' || is_space(s[8]))) {
+      s += 8;
+    } else if (str_starts_with_ci(s, "restrict") && (s[8] == '\0' || is_space(s[8]))) {
+      s += 8;
+    } else if (str_starts_with_ci(s, "__restrict__") && (s[12] == '\0' || is_space(s[12]))) {
+      s += 12;
+    } else if (str_starts_with_ci(s, "__restrict") && (s[10] == '\0' || is_space(s[10]))) {
+      s += 10;
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
 inline bool has_fp_prefix(const char* type) {
-  return str_starts_with_ci(type, "float") ||
-         str_starts_with_ci(type, "double") ||
-         str_starts_with_ci(type, "__fp16");
+  const char* t = skip_cv_qualifiers(type);
+  if (!t) return false;
+  return str_starts_with_ci(t, "float") ||
+         str_starts_with_ci(t, "double") ||
+         str_starts_with_ci(t, "__fp16") ||
+         has_long_double_spelling(t);
 }
 
 inline bool has_vector_spelling(const char* type, const char* cls) {
@@ -1729,9 +1744,13 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     return;
   }
 
+  // AAPCS64 long double is IEEE binary128; Darwin normalizes that spelling
+  // to double before entering this shared path. Explicit widths still win.
+  const uint32_t scalar_default =
+      (!is_ptr && !aggregate && has_long_double_spelling(type)) ? 128u : 64u;
   const uint32_t return_bits = aggregate
                                    ? (explicit_bits > 0u ? explicit_bits : (layout.valid ? layout.bits : 0u))
-                                   : (explicit_bits > 0u ? explicit_bits : 64u);
+                                   : (explicit_bits > 0u ? explicit_bits : scalar_default);
   if (aggregate && return_bits == 0u) {
     out.is_void = false;
     out.aggregate = true;

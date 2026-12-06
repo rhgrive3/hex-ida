@@ -17,6 +17,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ai/a6-error-history-safety.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/analysis-query-api.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
@@ -397,7 +402,7 @@
       "runner": "node-test",
       "lane": "pr-full",
       "knownFailing": {
-        "reason": "not ok 4 - §1.2 accepts uint128/int128/vector128 with FIXED_WIDTH_PRELUDE_COMMENT, rejects bare uint128 without leaking typedef, and hoists ",
+        "reason": "not ok 4 - \u00a71.2 accepts uint128/int128/vector128 with FIXED_WIDTH_PRELUDE_COMMENT, rejects bare uint128 without leaking typedef, and hoists ",
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
@@ -539,6 +544,11 @@
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
+    },
+    {
+      "path": "tests/codefuse-stack-guard-and-posix-proto.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/competitive-markdown-report.mjs",
@@ -938,7 +948,7 @@
       "runner": "node-test",
       "lane": "pr-full",
       "knownFailing": {
-        "reason": "not ok 2 - WS-1: ARM64 general emitter — LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL",
+        "reason": "not ok 2 - WS-1: ARM64 general emitter \u2014 LDR reg SXTW, LDRSB Wt, SDIV INT32_MIN/-1, RORV, LSE LDSMAX, NEON MUL V17, SYSL",
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
@@ -991,6 +1001,11 @@
     {
       "path": "tests/evidence-canonical-roundtrip.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/expr-magic-division-evicted.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     },
     {
@@ -1357,6 +1372,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ida-style-countdown-loop-soundness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ida-supremacy-completeness.test.mjs",
       "runner": "node-test",
       "lane": "pr-full",
@@ -1458,6 +1478,11 @@
     },
     {
       "path": "tests/ios-arm64-bench-fixes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ir-v2-elf-relocation.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -18535,6 +18560,11 @@
       "lane": "pr-full"
     },
     {
+      "path": "tests/simhash-version-determinism.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/stage1/a2-machine-effects-coverage.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
@@ -18879,7 +18909,42 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ux-a5-cancel-classtree-pinpoint.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-arch-symmetry-and-i18n.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ux-code-viewport-and-boot.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-lang-class-details.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-mobile-responsive-layout.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-mobile-touch-actions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-omnibox-offset-and-selection.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ux-persistence-recovery-interop.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -19215,6 +19280,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/wasm-ir-v2-unk-globals.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-jumptable-scanner.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -19233,6 +19303,11 @@
         "owner": "COMMON",
         "expires": "2026-12-31"
       }
+    },
+    {
+      "path": "tests/wasm-memory-detached-view-regression.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wasm-page-broker.test.mjs",
@@ -19326,6 +19401,11 @@
     },
     {
       "path": "tests/wasm-phase9-ida-expr-full-parity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/wasm-reexec-ptr-shadow-uint64.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -19629,46 +19709,6 @@
     },
     {
       "path": "tests/workspace-resilience.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-mobile-responsive-layout.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-lang-class-details.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-mobile-touch-actions.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-a5-cancel-classtree-pinpoint.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-arch-symmetry-and-i18n.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ai/a6-error-history-safety.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-omnibox-offset-and-selection.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ux-persistence-recovery-interop.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     }

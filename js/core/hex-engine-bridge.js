@@ -1961,6 +1961,10 @@ function isStringDataSectionName(name) {
   );
 }
 
+/**
+ * @param {bigint} addr
+ * @param {{ fileBytes?: any, elfInfo?: any, sections?: any, readBytes?: any, escape?: boolean }} [opts]
+ */
 function readCStringFromBinary(addr, { fileBytes, elfInfo, sections, readBytes, escape = true } = {}) {
   if (addr <= 0n) return null;
   if (elfInfo && fileBytes instanceof Uint8Array) {
@@ -2922,6 +2926,7 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
   const targetVas = extractIndirectBranchTableVas(words, baseAddr);
   const elfInfo = parseElf64SectionsAndSyms(fileBytes);
   if (elfInfo && fileBytes instanceof Uint8Array) {
+    /** @param {any} sec @param {bigint | null | undefined} focusVa */
     const buildElfSlice = (sec, focusVa) => {
       if (!sec || sec.type === 8 || sec.size <= 0n || sec.addr <= 0n) return null;
       let baseDelta = 0n;
@@ -2974,6 +2979,7 @@ function findRodataSlice({ fileBytes, sections, readBytes, words, baseAddr }) {
     }
   }
   if (Array.isArray(sections)) {
+    /** @param {any} sec @param {bigint | null | undefined} focusVa */
     const readGenericSec = (sec, focusVa) => {
       if (!sec) return null;
       let start, size, foff;
@@ -4290,6 +4296,816 @@ export function rewriteUniformGlobalBuffers(text, { fileBytes = null, sections =
     }
   }
   return { text: out, changed };
+}
+
+function parseElf64LoadSegments(fileBytes) {
+  if (!(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
+  if (fileBytes[0] !== 0x7f || fileBytes[1] !== 0x45 || fileBytes[2] !== 0x4c || fileBytes[3] !== 0x46) return null;
+  if (fileBytes[4] !== 2 || fileBytes[5] !== 1) return null;
+  const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
+  const phoff = Number(dv.getBigUint64(32, true));
+  const phentsize = dv.getUint16(54, true);
+  const phnum = dv.getUint16(56, true);
+  if (phoff <= 0 || phentsize < 56 || phnum <= 0 || phoff + phnum * phentsize > fileBytes.length) {
+    return null;
+  }
+  const segs = [];
+  for (let i = 0; i < phnum; i += 1) {
+    const off = phoff + i * phentsize;
+    const pType = dv.getUint32(off, true);
+    if (pType !== 1) continue; // PT_LOAD
+    const pFlags = dv.getUint32(off + 4, true);
+    const pOffset = dv.getBigUint64(off + 8, true);
+    const pVaddr = dv.getBigUint64(off + 16, true);
+    const pFilesz = dv.getBigUint64(off + 32, true);
+    const pMemsz = dv.getBigUint64(off + 40, true);
+    if (pMemsz > 0n) {
+      segs.push({ vaddr: pVaddr, offset: pOffset, filesz: pFilesz, memsz: pMemsz, flags: pFlags });
+    }
+  }
+  return segs;
+}
+
+function cElemByteSizeForUnkCast(typeText) {
+  const norm = String(typeText || '').replace(/\b(?:const|volatile)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  if (/^(?:u?int8_t|uint8|int8|char|signed char|unsigned char)$/.test(norm)) return 1;
+  if (/^(?:u?int16_t|uint16|int16|short|unsigned short|signed short)$/.test(norm)) return 2;
+  if (/^(?:u?int32_t|uint32|int32|int|unsigned int|signed int|float)$/.test(norm)) return 4;
+  if (/^(?:u?int64_t|uint64|int64|long|unsigned long|signed long|double|void|uintptr_t|size_t)$/.test(norm)) return 8;
+  if (/^(?:u?int128_t|uint128|int128|__int128|unsigned __int128)$/.test(norm)) return 16;
+  return 8;
+}
+
+function escapeCStringLiteral(bytes) {
+  let out = '"';
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i];
+    if (b === 0x22) out += '\\"';
+    else if (b === 0x5c) out += '\\\\';
+    else if (b === 0x0a) out += '\\n';
+    else if (b === 0x0d) out += '\\r';
+    else if (b === 0x09) out += '\\t';
+    else if (b >= 0x20 && b <= 0x7e) out += String.fromCharCode(b);
+    else out += '\\' + b.toString(8).padStart(3, '0');
+  }
+  out += '"';
+  return out;
+}
+
+// The IR v2 C printer declares each referenced fallback global as
+// `extern unsigned char unk_<hex>[];` on its own line above the signature.
+const IR_V2_UNK_EXTERN_LINE_RE = /^extern unsigned char (unk_[0-9a-fA-F]+)\[\];$/;
+
+// The stack-protector prologue/epilogue loads the canary through a GOT slot:
+// `*(void**)((uint8_t*)unk_<page> + <off>)`. A GLOB_DAT slot is filled by the
+// loader, so its file bytes are not its value and the page cannot be copied.
+// For the one libc symbol whose slot value is simply `&__stack_chk_guard`,
+// name the symbol instead of materializing the page. Any other slot, or a
+// slot whose relocation is not an addend-0 GLOB_DAT of that symbol, is left
+// for the caller to reject.
+const IR_V2_GOT_SLOT_LOAD_RE = /\*\(void\*\*\)\(\(uint8_t\*\)(unk_[0-9a-fA-F]+) \+ (0x[0-9a-fA-F]+|\d+)\)/g;
+const IR_V2_STACK_GUARD_SYMBOL = '__stack_chk_guard';
+const R_AARCH64_GLOB_DAT = 1025;
+
+function rewriteIrV2StackGuardGotLoads(inputText, fileBytes) {
+  if (!fileBytes || !inputText.includes('unk_')) return null;
+  const relocs = parseElf64SectionsAndSyms(fileBytes)?.symbolRelocs;
+  if (!(relocs instanceof Map) || relocs.size === 0) return null;
+  let replaced = 0;
+  const rewritten = inputText.replace(IR_V2_GOT_SLOT_LOAD_RE, (whole, ident, off) => {
+    const slot = BigInt('0x' + ident.slice(4)) + BigInt(off);
+    const rel = relocs.get(slot);
+    if (!rel || rel.name !== IR_V2_STACK_GUARD_SYMBOL || rel.type !== R_AARCH64_GLOB_DAT || rel.addend !== 0n) return whole;
+    replaced += 1;
+    return `(void*)&${IR_V2_STACK_GUARD_SYMBOL}`;
+  });
+  if (replaced === 0) return null;
+  const lines = rewritten.split('\n');
+  let insertAt = 0;
+  while (insertAt < lines.length) {
+    const trimmed = lines[insertAt].trim();
+    if (trimmed === '' || trimmed.startsWith('#include ') || trimmed.startsWith('#define ') || trimmed.startsWith('typedef ')) {
+      insertAt += 1;
+      continue;
+    }
+    break;
+  }
+  lines.splice(insertAt, 0, `extern unsigned long ${IR_V2_STACK_GUARD_SYMBOL};`);
+  return { text: lines.join('\n'), addedLines: 1 };
+}
+
+export function materializeIrV2UnkGlobals(inputText, opts = {}) {
+  const guard = typeof inputText === 'string' ? rewriteIrV2StackGuardGotLoads(inputText, opts?.fileBytes) : null;
+  if (!guard) return materializeIrV2UnkGlobalsCore(inputText, opts);
+  const mat = materializeIrV2UnkGlobalsCore(guard.text, opts);
+  return { ...mat, addedLines: (mat.addedLines || 0) + guard.addedLines };
+}
+
+function materializeIrV2UnkGlobalsCore(inputText, { fileBytes, sections, readBytes } = {}) {
+  if (typeof inputText !== 'string' || !/\bunk_[0-9a-fA-F]+\b/.test(inputText)) {
+    return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
+  }
+  if (!fileBytes && !Array.isArray(sections) && typeof readBytes !== 'function') {
+    return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
+  }
+  // Scan the text with the printer's extern declarations blanked: an extern
+  // line is neither a use of the global nor a definition of it. Every result
+  // that does not materialize anything returns `inputText` unchanged, so the
+  // extern declarations stay in place.
+  const inputLines = inputText.split('\n');
+  const text = inputLines.map((line) => (IR_V2_UNK_EXTERN_LINE_RE.test(line) ? '' : line)).join('\n');
+
+  const unkMap = new Map();
+  const unkRe = /\bunk_([0-9a-fA-F]+)\b/g;
+  let m;
+  while ((m = unkRe.exec(text)) !== null) {
+    const ident = m[0];
+    if (!unkMap.has(ident)) {
+      unkMap.set(ident, BigInt('0x' + m[1]));
+    }
+  }
+  if (unkMap.size === 0) {
+    return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
+  }
+
+  const loadSegs = fileBytes ? parseElf64LoadSegments(fileBytes) : null;
+  const elfInfo = fileBytes ? parseElf64SectionsAndSyms(fileBytes) : null;
+
+  const readByteAtVa = (va) => {
+    if (loadSegs && fileBytes) {
+      for (let i = 0; i < loadSegs.length; i += 1) {
+        const seg = loadSegs[i];
+        if (va >= seg.vaddr && va < seg.vaddr + seg.memsz) {
+          const delta = va - seg.vaddr;
+          if (delta < seg.filesz) {
+            const foff = Number(seg.offset + delta);
+            if (foff >= 0 && foff < fileBytes.length) {
+              return { mapped: true, unreadable: false, byte: fileBytes[foff], writable: (seg.flags & 2) !== 0 };
+            }
+            return { mapped: false, unreadable: true, byte: 0, writable: false };
+          }
+          return { mapped: true, unreadable: false, byte: 0, writable: (seg.flags & 2) !== 0 };
+        }
+      }
+    }
+    if (elfInfo && fileBytes) {
+      for (let i = 0; i < elfInfo.secs.length; i += 1) {
+        const sec = elfInfo.secs[i];
+        if (sec.size > 0n && va >= sec.addr && va < sec.addr + sec.size) {
+          const wr = (sec.flags & 1n) !== 0n || sec.type === 8;
+          if (sec.type === 8) return { mapped: true, unreadable: false, byte: 0, writable: wr };
+          const foff = Number(sec.offset + (va - sec.addr));
+          if (foff >= 0 && foff < fileBytes.length) {
+            return { mapped: true, unreadable: false, byte: fileBytes[foff], writable: wr };
+          }
+          return { mapped: false, unreadable: true, byte: 0, writable: false };
+        }
+      }
+    }
+    return { mapped: false, unreadable: false, byte: 0, writable: false };
+  };
+
+  const rangeIsWritable = (pageVa, len) => {
+    const endVa = pageVa + BigInt(len);
+    if (loadSegs) {
+      for (let i = 0; i < loadSegs.length; i += 1) {
+        const seg = loadSegs[i];
+        if ((seg.flags & 2) !== 0 && seg.vaddr < endVa && seg.vaddr + seg.memsz > pageVa) {
+          return true;
+        }
+      }
+    }
+    if (elfInfo) {
+      for (let i = 0; i < elfInfo.secs.length; i += 1) {
+        const sec = elfInfo.secs[i];
+        if (sec.size > 0n && ((sec.flags & 1n) !== 0n || sec.type === 8)) {
+          if (sec.addr < endVa && sec.addr + sec.size > pageVa) return true;
+        }
+      }
+    }
+    if (Array.isArray(sections)) {
+      for (let i = 0; i < sections.length; i += 1) {
+        const sec = sections[i];
+        if (!sec) continue;
+        const sAddrRaw = sec.address ?? sec.vmAddr ?? sec.addr;
+        const sSizeRaw = sec.size;
+        if (sAddrRaw == null || sSizeRaw == null) continue;
+        const sStart = BigInt(sAddrRaw);
+        const sSize = BigInt(sSizeRaw);
+        if (sSize <= 0n) continue;
+        if (sStart < endVa && sStart + sSize > pageVa) {
+          const sname = String(sec.name ?? sec.sectname ?? '');
+          if (sec.writable === true || sec.isWritable === true || sec.perms?.write === true ||
+              sec.nobits || sec.type === 'SHT_NOBITS' ||
+              (typeof sec.permissions === 'string' && sec.permissions.includes('w')) ||
+              sname === '.data' || sname === '.bss' || sname === '__data' || sname === '__bss') {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  const writableSpanEnd = (pageVa, requiredLen) => {
+    // A nearby writable mapping is not by itself evidence that it belongs
+    // to the same object. Extend only ranges connected to the actual access.
+    const ranges = [];
+    if (loadSegs) {
+      for (const seg of loadSegs) {
+        if ((seg.flags & 2) !== 0 && seg.memsz > 0n) {
+          ranges.push([seg.vaddr, seg.vaddr + seg.memsz]);
+        }
+      }
+    }
+    if (elfInfo) {
+      for (const sec of elfInfo.secs) {
+        if (sec.size > 0n && ((sec.flags & 1n) !== 0n || sec.type === 8)) {
+          ranges.push([sec.addr, sec.addr + sec.size]);
+        }
+      }
+    }
+    ranges.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+    let end = pageVa + BigInt(requiredLen);
+    let extended = false;
+    for (const [start, stop] of ranges) {
+      if (stop <= pageVa) continue;
+      if (start > end) break;
+      if (stop > end) {
+        end = stop;
+        extended = true;
+        if (end - pageVa > 65536n) return 65537;
+      }
+    }
+    return extended ? Number(end - pageVa) : 0;
+  };
+
+  const fullBackingSpanFrom = (pageVa) => {
+    let maxSpan = 0;
+    if (loadSegs) {
+      for (let i = 0; i < loadSegs.length; i += 1) {
+        const seg = loadSegs[i];
+        if (pageVa >= seg.vaddr && pageVa < seg.vaddr + seg.memsz) {
+          const span = seg.vaddr + seg.memsz - pageVa;
+          const n = span > 0x7FFFFFFFn ? 0x7FFFFFFF : Number(span);
+          if (n > maxSpan) maxSpan = n;
+        }
+      }
+    }
+    if (elfInfo) {
+      for (let i = 0; i < elfInfo.secs.length; i += 1) {
+        const sec = elfInfo.secs[i];
+        if (sec.size > 0n && pageVa >= sec.addr && pageVa < sec.addr + sec.size) {
+          const span = sec.addr + sec.size - pageVa;
+          const n = span > 0x7FFFFFFFn ? 0x7FFFFFFF : Number(span);
+          if (n > maxSpan) maxSpan = n;
+        }
+      }
+    }
+    if (Array.isArray(sections)) {
+      for (let i = 0; i < sections.length; i += 1) {
+        const sec = sections[i];
+        if (!sec) continue;
+        const sAddrRaw = sec.address ?? sec.vmAddr ?? sec.addr;
+        const sSizeRaw = sec.size;
+        if (sAddrRaw == null || sSizeRaw == null) continue;
+        const sStart = BigInt(sAddrRaw);
+        const sSize = BigInt(sSizeRaw);
+        if (sSize > 0n && pageVa >= sStart && pageVa < sStart + sSize) {
+          const span = sStart + sSize - pageVa;
+          const n = span > 0x7FFFFFFFn ? 0x7FFFFFFF : Number(span);
+          if (n > maxSpan) maxSpan = n;
+        }
+      }
+    }
+    return maxSpan;
+  };
+
+  const isExecutableCodeVa = (va) => {
+    if (elfInfo) {
+      for (let i = 0; i < elfInfo.secs.length; i += 1) {
+        const sec = elfInfo.secs[i];
+        if (sec.size > 0n && va >= sec.addr && va < sec.addr + sec.size && (sec.flags & 4n) !== 0n) {
+          return true;
+        }
+      }
+    }
+    if (Array.isArray(sections)) {
+      for (let i = 0; i < sections.length; i += 1) {
+        const sec = sections[i];
+        if (!sec) continue;
+        const sAddrRaw = sec.address ?? sec.vmAddr ?? sec.addr;
+        const sSizeRaw = sec.size;
+        if (sAddrRaw == null || sSizeRaw == null) continue;
+        const sStart = BigInt(sAddrRaw);
+        const sSize = BigInt(sSizeRaw);
+        if (sSize <= 0n || va < sStart || va >= sStart + sSize) continue;
+        const sname = String(sec.name ?? sec.sectname ?? '');
+        if (sec.executable === true || sec.perms?.exec === true
+            || (typeof sec.permissions === 'string' && sec.permissions.includes('x'))
+            || sname === '.text' || sname === '.plt' || sname === '__text') {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const readRangeBytes = (startVa, len) => {
+    const buf = new Uint8Array(len);
+    let anyMapped = false;
+    let hasUnmapped = false;
+    if (loadSegs || elfInfo) {
+      for (let k = 0; k < len; k += 1) {
+        const r = readByteAtVa(startVa + BigInt(k));
+        if (r.mapped && !r.unreadable) {
+          buf[k] = r.byte;
+          anyMapped = true;
+        } else {
+          hasUnmapped = true;
+        }
+      }
+    } else if (typeof readBytes === 'function' && Array.isArray(sections)) {
+      const covered = new Uint8Array(len);
+      const endVa = startVa + BigInt(len);
+      for (let i = 0; i < sections.length; i += 1) {
+        const sec = sections[i];
+        if (!sec) continue;
+        const sAddrRaw = sec.address ?? sec.vmAddr ?? sec.addr;
+        const sSizeRaw = sec.size;
+        if (sAddrRaw == null || sSizeRaw == null) continue;
+        const sStart = BigInt(sAddrRaw);
+        const sSize = BigInt(sSizeRaw);
+        if (sSize <= 0n) continue;
+        const sEnd = sStart + sSize;
+        if (sEnd <= startVa || sStart >= endVa) continue;
+        const lo = sStart > startVa ? sStart : startVa;
+        const hi = sEnd < endVa ? sEnd : endVa;
+        const readLen = Number(hi - lo);
+        if (readLen <= 0) continue;
+        const slice = readBytes(lo, readLen);
+        if (slice && slice.length >= readLen) {
+          const dstOff = Number(lo - startVa);
+          for (let j = 0; j < readLen; j += 1) {
+            buf[dstOff + j] = slice[j];
+            covered[dstOff + j] = 1;
+          }
+          anyMapped = true;
+        } else {
+          hasUnmapped = true;
+        }
+      }
+      for (let k = 0; k < len; k += 1) {
+        if (covered[k] === 0) {
+          hasUnmapped = true;
+          break;
+        }
+      }
+    } else {
+      hasUnmapped = true;
+    }
+    return { buf, anyMapped, hasUnmapped };
+  };
+
+  const readCStringAtVa = (va) => {
+    const sec = elfInfo?.secs.find((entry) =>
+      entry.type === 1 && (entry.flags & 2n) !== 0n && (entry.flags & 5n) === 0n &&
+      va >= entry.addr && va < entry.addr + entry.size);
+    if (!sec) return null;
+    const isShfStrings = (sec.flags & 0x20n) !== 0n && sec.entsize === 1;
+    const out = [];
+    for (let k = 0; k < 4096 && va + BigInt(k) < sec.addr + sec.size; k += 1) {
+      const r = readByteAtVa(va + BigInt(k));
+      if (!r.mapped || r.unreadable || r.writable) return null;
+      if (r.byte === 0) return (isShfStrings || out.length > 0) ? out : null;
+      if (!isShfStrings && r.byte !== 0x09 && r.byte !== 0x0a && r.byte !== 0x0d && (r.byte < 0x20 || r.byte > 0x7e)) {
+        return null;
+      }
+      out.push(r.byte);
+    }
+    return null;
+  };
+
+  let unresolvedUnkCount = 0;
+  const candidates = [];
+  for (const [ident, pageVa] of unkMap.entries()) {
+    if (new RegExp(`\\b${ident}\\s*(?:\\[|=)`).test(text)) continue;
+
+    let maxExactNeeded = 1;
+    let maxConstNeeded = 64;
+    let hasDynamicAccess = false;
+    const referencedOffs = new Set();
+    const idxRe = new RegExp(`\\(\\s*\\(\\s*([^()*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[\\s*(0x[0-9a-fA-F]+|\\d+)\\s*\\]`, 'g');
+    let im;
+    while ((im = idxRe.exec(text)) !== null) {
+      const esz = cElemByteSizeForUnkCast(im[1]);
+      const idx = im[2].startsWith('0x') || im[2].startsWith('0X') ? parseInt(im[2], 16) : parseInt(im[2], 10);
+      if (Number.isFinite(idx) && idx >= 0) {
+        referencedOffs.add(idx * esz);
+        const need = (idx + 1) * esz;
+        if (need > maxExactNeeded) maxExactNeeded = need;
+        if (need > maxConstNeeded) maxConstNeeded = need;
+      }
+    }
+    const dynIdxRe = new RegExp(`\\(\\s*\\(\\s*[^()*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\)\\s*\\[([^\\]]+)\\]`, 'g');
+    let dim;
+    while ((dim = dynIdxRe.exec(text)) !== null) {
+      if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(dim[1].trim())) {
+        hasDynamicAccess = true;
+        break;
+      }
+    }
+    const castAddRe = new RegExp(`\\(\\s*([^()*]+?)\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
+    let cm;
+    while ((cm = castAddRe.exec(text)) !== null) {
+      const esz = cElemByteSizeForUnkCast(cm[1]);
+      const off = cm[2].startsWith('0x') || cm[2].startsWith('0X') ? parseInt(cm[2], 16) : parseInt(cm[2], 10);
+      if (Number.isFinite(off) && off >= 0) {
+        referencedOffs.add(off * esz);
+        const exactNeed = (off + 1) * esz;
+        const need = exactNeed + 64;
+        if (exactNeed > maxExactNeeded) maxExactNeeded = exactNeed;
+        if (need > maxConstNeeded) maxConstNeeded = need;
+      }
+    }
+    const dynCastAddRe = new RegExp(`\\(\\s*[^()*]+?\\s*\\*\\s*\\)\\s*${ident}\\s*\\+\\s*([^\\s;),\\]]+)`, 'g');
+    let dcm;
+    while ((dcm = dynCastAddRe.exec(text)) !== null) {
+      if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(dcm[1].trim())) {
+        hasDynamicAccess = true;
+        break;
+      }
+    }
+    const rawAddRe = new RegExp(`\\b${ident}\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)`, 'g');
+    let rm;
+    while ((rm = rawAddRe.exec(text)) !== null) {
+      const off = rm[1].startsWith('0x') || rm[1].startsWith('0X') ? parseInt(rm[1], 16) : parseInt(rm[1], 10);
+      if (Number.isFinite(off) && off >= 0) {
+        referencedOffs.add(off);
+        let strTail = 1;
+        let foundNul = false;
+        for (let k = 0; k < 4096; k += 1) {
+          const probe = readByteAtVa(pageVa + BigInt(off + k));
+          if (!probe.mapped || probe.unreadable) break;
+          if (probe.byte === 0) {
+            strTail = k + 1;
+            foundNul = true;
+            break;
+          }
+          strTail = k + 1;
+        }
+        const exactNeed = off + strTail;
+        const need = foundNul ? exactNeed : Math.max(exactNeed, off + 64);
+        if (exactNeed > maxExactNeeded) maxExactNeeded = exactNeed;
+        if (need > maxConstNeeded) maxConstNeeded = need;
+      }
+    }
+    const dynRawAddRe = new RegExp(`\\b${ident}\\s*\\+\\s*([^\\s;),\\]]+)`, 'g');
+    let drm;
+    while ((drm = dynRawAddRe.exec(text)) !== null) {
+      if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(drm[1].trim())) {
+        hasDynamicAccess = true;
+        break;
+      }
+    }
+    if (referencedOffs.size === 0) referencedOffs.add(0);
+
+    // A bare use of the page value (not indexed, not offset) escapes the address
+    // itself. A materialized copy only stands in for it when the page base lies
+    // in a non-code section; an adrp page base in headers or code is not data.
+    const allUses = text.match(new RegExp(`\\b${ident}\\b`, 'g'))?.length ?? 0;
+    const accessUses = text.match(new RegExp(`\\b${ident}\\s*(?:\\[|\\+|\\)\\s*\\[)`, 'g'))?.length ?? 0;
+    const mappedSecs = elfInfo ? elfInfo.secs.filter((sec) => sec.size > 0n && sec.addr > 0n) : [];
+    if (allUses > accessUses && (isExecutableCodeVa(pageVa) || (mappedSecs.length > 0 && !mappedSecs.some((sec) => pageVa >= sec.addr && pageVa < sec.addr + sec.size)))) {
+      unresolvedUnkCount += 1;
+      continue;
+    }
+
+    // #49: fail closed if any constant referenced offset exceeds 64 KiB rather than truncating.
+    if (maxExactNeeded > 65536 || maxConstNeeded > 65536) {
+      unresolvedUnkCount += 1;
+      continue;
+    }
+
+    // Fail closed if dynamic indexing/arithmetic could access beyond 64 KiB (or unmapped span).
+    const backingSpan = fullBackingSpanFrom(pageVa);
+    let dynSpan = 0;
+    if (hasDynamicAccess) {
+      dynSpan = backingSpan;
+      if (dynSpan === 0 || dynSpan > 65536) {
+        unresolvedUnkCount += 1;
+        continue;
+      }
+    }
+
+    // #35: never materialize unk_<hex> when referenced addresses fall in executable code.
+    let hitsExec = false;
+    for (const refOff of referencedOffs) {
+      if (isExecutableCodeVa(pageVa + BigInt(refOff))) {
+        hitsExec = true;
+        break;
+      }
+    }
+    if (hitsExec) {
+      unresolvedUnkCount += 1;
+      continue;
+    }
+
+    const wrSpan = writableSpanEnd(pageVa, Math.max(maxExactNeeded, dynSpan));
+    if (wrSpan > 65536) {
+      unresolvedUnkCount += 1;
+      continue;
+    }
+    const exactRequired = Math.max(maxExactNeeded, wrSpan, dynSpan);
+    const maxNeeded = Math.max(maxConstNeeded, wrSpan, dynSpan);
+    const boundedNeeded = Math.min(65536, Math.max(16, maxNeeded));
+    let cappedLen = Math.min(65536, (boundedNeeded + 15) & ~15);
+    // Clamp speculative +64 / 16-byte alignment padding to the mapped backing span
+    // (never clamping genuine out-of-bounds references, which still fail closed below).
+    if (backingSpan > 0 && exactRequired <= backingSpan && cappedLen > backingSpan) {
+      cappedLen = Math.max(exactRequired, backingSpan);
+    }
+    const { anyMapped, hasUnmapped } = readRangeBytes(pageVa, cappedLen);
+    if (!anyMapped || hasUnmapped) {
+      unresolvedUnkCount += 1;
+      continue;
+    }
+
+    candidates.push({
+      ident,
+      pageVa,
+      endVa: pageVa + BigInt(cappedLen),
+      cappedLen,
+      isWritable: rangeIsWritable(pageVa, cappedLen),
+    });
+  }
+
+  // Give overlapping addresses a single backing array, even across permission boundaries.
+  candidates.sort((a, b) => (a.pageVa < b.pageVa ? -1 : a.pageVa > b.pageVa ? 1 : 0));
+  const groups = [];
+  for (const c of candidates) {
+    const last = groups.at(-1);
+    if (last && c.pageVa < last.endVa) {
+      const nextEnd = c.endVa > last.endVa ? c.endVa : last.endVa;
+      if (nextEnd - last.startVa > 65536n) {
+        unresolvedUnkCount += 1;
+        continue;
+      }
+      last.endVa = nextEnd;
+      last.isWritable ||= c.isWritable;
+      last.members.push(c);
+    } else {
+      groups.push({ startVa: c.pageVa, endVa: c.endVa, members: [c], isWritable: c.isWritable });
+    }
+  }
+  for (let i = 0; i < groups.length; i += 1) {
+    const g = groups[i];
+    const pfx = g.isWritable ? '__hex_unk_seg_' : '__hex_unk_ro_';
+    g.prefix = Number(g.startVa & 15n);
+    g.backingIdent = g.members.length > 1 || g.prefix
+      ? `${pfx}${g.startVa.toString(16)}` : g.members[0].ident;
+    g.alive = true;
+    g.relocPatches = [];
+  }
+
+  const directScalar = unkMap.size === 1
+    ? text.match(/\{\s*return\s+\*\s*\(\s*(u?int(8|16|32)_t)\s*\*\s*\)\s*(unk_[0-9a-fA-F]+)\s*;\s*\}\s*$/)
+    : null;
+  const scalarAccess = directScalar && unkMap.has(directScalar[3])
+    ? { start: unkMap.get(directScalar[3]), bytes: Number(directScalar[2]) / 8 }
+    : null;
+
+  let unresolvedRelocations = false;
+  const dedupStrs = new Map();
+  if (elfInfo && Array.isArray(elfInfo.relativeRelocs) && elfInfo.relativeRelocs.length > 0) {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (let gi = 0; gi < groups.length; gi += 1) {
+        const g = groups[gi];
+        if (!g.alive) continue;
+        const patches = [];
+        let unpatchable = false;
+        for (let i = 0; i < elfInfo.relativeRelocs.length; i += 1) {
+          const rel = elfInfo.relativeRelocs[i];
+          if (rel.offset < g.endVa && rel.offset + 8n > g.startVa) {
+            if (scalarAccess && (rel.offset >= scalarAccess.start + BigInt(scalarAccess.bytes) ||
+                rel.offset + 8n <= scalarAccess.start)) continue;
+            if (rel.offset < g.startVa || rel.offset + 8n > g.endVa) {
+              unpatchable = true;
+              break;
+            }
+            const targetVa = BigInt.asUintN(64, rel.addend);
+            let targetGroup = null;
+            for (let tj = 0; tj < groups.length; tj += 1) {
+              const tg = groups[tj];
+              if (tg.alive && targetVa >= tg.startVa && targetVa < tg.endVa) {
+                targetGroup = tg;
+                break;
+              }
+            }
+            const strBytes = readCStringAtVa(targetVa);
+            if (targetGroup) {
+              if (strBytes !== null) {
+                const stringEnd = targetVa + BigInt(strBytes.length + 1);
+                if (stringEnd > targetGroup.endVa) {
+                  if (stringEnd - targetGroup.startVa > 65536n ||
+                      groups.some(other => other !== targetGroup && other.alive &&
+                        other.startVa < stringEnd && other.endVa > targetGroup.startVa)) {
+                    unpatchable = true;
+                    break;
+                  }
+                  targetGroup.endVa = stringEnd;
+                  changed = true;
+                }
+              }
+              patches.push({
+                kind: 'unk',
+                off: Number(rel.offset - g.startVa),
+                targetExpr: targetGroup.backingIdent,
+                delta: targetGroup.prefix + Number(targetVa - targetGroup.startVa),
+              });
+              continue;
+            }
+            if (strBytes !== null) {
+              const strKey = targetVa.toString(16);
+              if (!dedupStrs.has(strKey)) {
+                dedupStrs.set(strKey, {
+                  ident: `__hex_reloc_str_${strKey}`,
+                  lit: escapeCStringLiteral(strBytes),
+                });
+              }
+              patches.push({
+                kind: 'dedup_str',
+                off: Number(rel.offset - g.startVa),
+                strIdent: dedupStrs.get(strKey).ident,
+              });
+              continue;
+            }
+            unpatchable = true;
+            break;
+          }
+        }
+        if (unpatchable) {
+          unresolvedRelocations = true;
+          g.alive = false;
+          g.relocPatches = [];
+          changed = true;
+        } else {
+          g.relocPatches = patches;
+        }
+      }
+    }
+  }
+
+  // A symbol relocation (GLOB_DAT, JUMP_SLOT, ABS64) fills its slot at load time;
+  // the file bytes are not the value a copy would need, so fail closed.
+  if (elfInfo && elfInfo.symbolRelocs instanceof Map && elfInfo.symbolRelocs.size > 0) {
+    for (const g of groups) {
+      if (!g.alive || unresolvedRelocations) continue;
+      for (const off of elfInfo.symbolRelocs.keys()) {
+        if (off >= g.endVa || off + 8n <= g.startVa) continue;
+        if (scalarAccess && (off >= scalarAccess.start + BigInt(scalarAccess.bytes) || off + 8n <= scalarAccess.start)) continue;
+        unresolvedRelocations = true;
+        break;
+      }
+    }
+  }
+
+  if (unresolvedRelocations || unresolvedUnkCount > 0) {
+    return { text: inputText, addedLines: 0, unresolvedRelocations, unresolvedUnkCount };
+  }
+
+  const declLines = [];
+  const usedStrIdents = new Set();
+  for (let gi = 0; gi < groups.length; gi += 1) {
+    const g = groups[gi];
+    if (!g.alive) continue;
+    for (let pi = 0; pi < g.relocPatches.length; pi += 1) {
+      if (g.relocPatches[pi].kind === 'dedup_str') {
+        usedStrIdents.add(g.relocPatches[pi].strIdent);
+      }
+    }
+  }
+  for (const entry of dedupStrs.values()) {
+    if (usedStrIdents.has(entry.ident)) {
+      declLines.push(`static const char ${entry.ident}[] = ${entry.lit};`);
+    }
+  }
+
+  const ctorLines = [];
+  for (let gi = 0; gi < groups.length; gi += 1) {
+    const g = groups[gi];
+    if (!g.alive) continue;
+    const segLen = Number(g.endVa - g.startVa);
+    const { buf, anyMapped, hasUnmapped } = readRangeBytes(g.startVa, segLen);
+    if (!anyMapped || hasUnmapped) {
+      return { text: inputText, addedLines: 0, unresolvedRelocations: false, unresolvedUnkCount: unresolvedUnkCount + 1 };
+    }
+
+    const isWritable = g.isWritable || g.relocPatches.length > 0;
+    const qual = isWritable ? 'static uint8_t' : 'static const uint8_t';
+    const hexBytes = Array(g.prefix).fill('0x00');
+    for (let k = 0; k < segLen; k += 1) {
+      hexBytes.push('0x' + buf[k].toString(16).padStart(2, '0'));
+    }
+    const decl = `_Alignas(16) ${qual} ${g.backingIdent}[${hexBytes.length}]`;
+    if (hexBytes.length <= 16) {
+      declLines.push(`${decl} = { ${hexBytes.join(', ')} };`);
+    } else {
+      declLines.push(`${decl} = {`);
+      for (let k = 0; k < hexBytes.length; k += 16) {
+        const row = hexBytes.slice(k, k + 16).join(', ');
+        declLines.push(`    ${row}${k + 16 < hexBytes.length ? ',' : ''}`);
+      }
+      declLines.push('};');
+    }
+    if (g.members.length > 1 || g.prefix) {
+      for (let mi = 0; mi < g.members.length; mi += 1) {
+        const m = g.members[mi];
+        const delta = g.prefix + Number(m.pageVa - g.startVa);
+        declLines.push(`#define ${m.ident} (${g.backingIdent} + ${delta})`);
+      }
+    }
+    if (g.relocPatches.length > 0) {
+      ctorLines.push(`static __attribute__((constructor)) void __hex_reloc_${g.backingIdent}(void) {`);
+      for (let i = 0; i < g.relocPatches.length; i += 1) {
+        const rp = g.relocPatches[i];
+        if (rp.kind === 'dedup_str') {
+          ctorLines.push(`    const char *p${i} = &${rp.strIdent}[0];`);
+        } else {
+          ctorLines.push(`    uintptr_t p${i} = (uintptr_t)(${rp.targetExpr} + ${rp.delta});`);
+        }
+        ctorLines.push(`    __builtin_memcpy(${g.backingIdent} + ${g.prefix + rp.off}, &p${i}, sizeof(p${i}));`);
+      }
+      ctorLines.push('}');
+    }
+  }
+
+  const allLines = [...declLines, ...ctorLines];
+  if (allLines.length === 0) return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
+  // A materialized global is now defined (array or #define) above; drop its
+  // extern declaration. Externs of globals that were not materialized stay.
+  const materializedIdents = new Set();
+  for (let gi = 0; gi < groups.length; gi += 1) {
+    if (!groups[gi].alive) continue;
+    for (const member of groups[gi].members) materializedIdents.add(member.ident);
+  }
+  let removedLines = 0;
+  const textLines = inputLines.filter((line) => {
+    const em = IR_V2_UNK_EXTERN_LINE_RE.exec(line);
+    if (em && materializedIdents.has(em[1])) {
+      removedLines += 1;
+      return false;
+    }
+    return true;
+  });
+  let insertAt = 0;
+  while (insertAt < textLines.length) {
+    const trimmed = textLines[insertAt].trim();
+    if (trimmed === '' || trimmed.startsWith('#include ') || trimmed.startsWith('#define ') || trimmed.startsWith('typedef ')) {
+      insertAt += 1;
+      continue;
+    }
+    break;
+  }
+  const outLines = [
+    ...textLines.slice(0, insertAt),
+    ...allLines,
+    ...textLines.slice(insertAt),
+  ];
+  return {
+    text: outLines.join('\n'),
+    // Net line shift above the signature line (may be zero or negative).
+    addedLines: allLines.length - removedLines,
+    unresolvedUnkCount: 0,
+    unresolvedRelocations: false,
+  };
+}
+
+// A callee-saved register (x19..x30, d8..d15) is never an argument. IR v2
+// prints one as an `in_x<N>` / `in_v<N>` parameter when it could not prove
+// that the entry value is only spilled and reloaded (for example when a
+// pointer into the frame reaches a call). Such a signature does not match the
+// original function: callers pass fewer arguments, so the result is not a
+// faithful replacement and the JS engine decides instead.
+const IR_V2_CALLEE_SAVED_INPUT_RE = /\bin_(?:x(?:19|2\d|30)|v(?:8|9|1[0-5]))\b/;
+export function irV2SignatureLeaksCalleeSavedInputs(text) {
+  if (typeof text !== 'string') return false;
+  const sig = /^[^\n]*\([^\n]*\)[ \t]*\n\{/m.exec(text);
+  return Boolean(sig) && IR_V2_CALLEE_SAVED_INPUT_RE.test(sig[0]);
+}
+
+// Applies a materializeIrV2UnkGlobals() result to an IR v2 postprocess
+// result. Every line the materializer adds or removes is above the signature
+// line, so the linemap shifts uniformly by the net `addedLines`, which can be
+// zero or negative when extern declarations are replaced.
+export function applyIrV2UnkMaterialization(post, mat) {
+  if (!post || !mat || typeof mat.text !== 'string' || mat.text === post.text) return post;
+  post.text = mat.text;
+  post.lines = mat.text.split('\n');
+  post.addedLines += mat.addedLines;
+  return post;
 }
 
 export function postprocessWasmGeneralC(text, { baseAddr = 0n, symbolFor, readBytes, fileBytes, sections, allowHelperInlining = true, functionPrototype = null, allowGeneralObjcWasm = false, rawName = '', preserveCustomObjcName = false, isGeneralOutput = null, emitterKind = null, emitterId = 0, emitMeta = null } = {}) {
@@ -6521,7 +7337,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
         const fnEndBig = baseBig + BigInt(count) * 4n;
         const registeredTargets = new Set(userCtxState.namedAddrs || []);
         for (let i = 0; i < count; i += 1) {
-          const w = freshWordsView[i];
+          const w = words[i] >>> 0;
           const top6 = (w & 0xFC000000) >>> 0;
           if (top6 !== 0x94000000 && top6 !== 0x14000000) continue;
           let imm26 = w & 0x03FFFFFF;
@@ -6557,7 +7373,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
             let fpMask = 0;
             const scanLo = Math.max(0, i - 16);
             for (let j = i - 1; j >= scanLo; j -= 1) {
-              const pw = freshWordsView[j];
+              const pw = words[j] >>> 0;
               const pTop6 = (pw & 0xFC000000) >>> 0;
               if (
                 pTop6 === 0x14000000 || pTop6 === 0x94000000
@@ -6700,6 +7516,12 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
       : null;
     const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
+    if (post.bypassedForIrV2 && irV2SignatureLeaksCalleeSavedInputs(post.text)) return noteFallback('decompile', 'ir_v2_callee_saved_input');
+    if (post.bypassedForIrV2 && /\bunk_[0-9a-fA-F]+\b/.test(post.text)) {
+      const mat = materializeIrV2UnkGlobals(post.text, { fileBytes, sections, readBytes });
+      if (mat.unresolvedRelocations || mat.unresolvedUnkCount > 0) return noteFallback('decompile', mat.unresolvedRelocations ? 'ir_v2_unresolved_global_relocation' : 'ir_v2_unresolved_unk_global');
+      applyIrV2UnkMaterialization(post, mat);
+    }
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {
       return noteFallback('decompile', 'unsupported_objc_name');

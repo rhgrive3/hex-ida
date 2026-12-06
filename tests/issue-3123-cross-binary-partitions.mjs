@@ -46,6 +46,11 @@ for(const target of targets) for(const partition of rawPartitions){
 assert.doesNotMatch(workflow,/restore-keys:/,'result and oracle caches are exact-key only');
 assert.match(plan,/Validate restored results[\s\S]*accuracy-result-validate\.mjs[\s\S]*rm -f "\$file"/,'invalid restored results are discarded and re-measured, never trusted');
 assert.match(plan,/node scripts\/accuracy-plan\.mjs matrix --dir \./);
+assert.match(plan,/Build and fingerprint exact source WASM[\s\S]*node scripts\/build-wasm\.mjs[\s\S]*sha256sum wasm\/hex_engine\.wasm js\/core\/hex-engine-wasm\.js[\s\S]*Compute exact partition result keys/,'cache identity must bind the rebuilt engine before restoring results');
+assert.match(measure,/Download exact source WASM projection[\s\S]*Verify exact source WASM projection[\s\S]*sha256sum -c accuracy-wasm\.sha256[\s\S]*Measure missing partitions/,'measure the exact bytes hashed by plan');
+assert.match(aggregate,/Verify source projection proof[\s\S]*Validate all 24 raw partition results/);
+assert.ok(matchesTrigger('cpp/src/decompiler/ir/ir_c_backend.cpp',accuracyTriggerPatterns()),'native source changes require accuracy');
+assert.ok(matchesTrigger('third_party/example.cpp',accuracyTriggerPatterns()),'vendor source changes require accuracy');
 const keys=resultKeys();
 assert.equal(Object.keys(keys).length,24);
 assert.equal(new Set(Object.values(keys)).size,24);
@@ -64,7 +69,8 @@ assert.match(prepare,/name: cross-binary-input-\$\{\{ matrix\.target\.name \}\}/
 
 // --- Measure: misses only, heavy first (LPT), shared light runner -----------
 assert.match(measure,/needs:\s*\[plan, prepare\]/);
-assert.match(measure,/needs\.plan\.outputs\.misses != '0'/);
+assert.match(measure,/^\s*if: \$\{\{ !cancelled\(\) && needs\.plan\.result == 'success' && needs\.prepare\.result == 'success' && needs\.plan\.outputs\.misses != '0' \}\}/m,
+  'cache misses must run after successful planning and preparation even when an earlier reuse job was skipped');
 assert.match(measure,/matrix: \$\{\{ fromJSON\(needs\.plan\.outputs\.matrix\) \}\}/);
 assert.match(measure,/max-parallel:\s*6/);
 assert.match(measure,/timeout-minutes: \$\{\{ matrix\.kind == 'heavy' && 45 \|\| 60 \}\}/,'per-partition budget is not reduced');
@@ -104,6 +110,8 @@ assert.match(aggregate,/node tests\/accuracy-gate\.mjs/);
 assert.match(aggregate,/name:\s*Matcher scaling regression[\s\S]*issue-500-matcher-budget\.mjs/);
 assert.match(aggregate,/name:\s*Core tests for standalone manual validation[\s\S]*github\.event_name == 'workflow_dispatch'[\s\S]*npm test/,
   'manual release validation must retain the broad core test suite');
+assert.match(aggregate,/name:\s*Install dependencies for standalone manual validation[\s\S]*github\.event_name == 'workflow_dispatch'[\s\S]*npm ci[\s\S]*playwright install --with-deps chromium webkit[\s\S]*clang-18 lld-18 llvm-18[\s\S]*LD_LLD=\/usr\/bin\/ld\.lld-18[\s\S]*name:\s*Core tests for standalone manual validation/,
+  'manual release validation must install dependencies (esbuild) the Chromium/WebKit browsers and the frozen LLVM 18 toolchain before npm test');
 assert.match(aggregate,/name:\s*Syntax lint[\s\S]*npm run lint/);
 assert.doesNotMatch(workflow,/^  pull_request:/m,'cross-binary accuracy stays manual/push-only under CI development-mode policy');
 assert.match(workflow,/cancel-in-progress:\s*true/);

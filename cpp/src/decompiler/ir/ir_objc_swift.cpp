@@ -1,4 +1,5 @@
 #include "decompiler/ir/ir_objc_swift.hpp"
+#include "decompiler/ir/ir_ssa.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -109,8 +110,10 @@ static uint32_t collect_call_args(
       return n;
     }
   }
-  if (call_ins.src0 != kNoVal) out_args[n++] = call_ins.src0;
-  if (call_ins.src1 != kNoVal) out_args[n++] = call_ins.src1;
+  // Legacy inline operands are positional too. Preserve internal holes.
+  if (call_ins.src0 != kNoVal || call_ins.src1 != kNoVal || call_ins.src2 != kNoVal)
+    out_args[n++] = call_ins.src0;
+  if (call_ins.src1 != kNoVal || call_ins.src2 != kNoVal) out_args[n++] = call_ins.src1;
   if (call_ins.src2 != kNoVal) out_args[n++] = call_ins.src2;
   return n;
 }
@@ -231,7 +234,7 @@ static void append_val_name(
     uint32_t out_cap,
     uint32_t& pos) {
   if (val == kNoVal) {
-    append_cstr(out_buf, out_cap, pos, "0");
+    append_cstr(out_buf, out_cap, pos, "?");
     return;
   }
   if (name_table) {
@@ -435,7 +438,7 @@ void lower_objc_swift_ir(
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = insts[i];
     if (ins.dead) continue;
-    if (ins.op != OP_CALL && ins.op != OP_TAILCALL) continue;
+    if (ins.op != OP_CALL && (ins.op != OP_TAILCALL || ins.subop != 0u)) continue;
 
     uint32_t sym_len = 0u;
     const char* sym_name = resolve_call_target_name(i, ins.imm, name_table, user_ctx, til_syms, &sym_len);
@@ -459,7 +462,26 @@ void lower_objc_swift_ir(
     info.selector[0] = '\0';
 
     uint32_t raw_args[16];
-    const uint32_t raw_argc = collect_call_args(ins, call_args, call_arg_count, raw_args);
+    // Method dispatch is a physical-register ABI. The generic call argument
+    // list can concatenate GP and FP candidates or flatten aggregate pieces;
+    // neither layout is an indexed array of x registers.
+    uint32_t raw_argc = 0u;
+    if (cfg.call_snaps) {
+      for (uint32_t n = 0u; n < cfg.call_snap_count; ++n) {
+        if (cfg.call_snaps[n].call_inst != i) continue;
+        raw_argc = 8u;  // AAPCS64 x0..x7; later arguments need stack/type evidence.
+        for (uint32_t r = 0u; r < raw_argc; ++r) {
+          const uint32_t v = resolve_copy_local(insts, inst_count, cfg.call_snaps[n].gp[r]);
+          raw_args[r] = v < inst_count && !insts[v].dead && insts[v].op != OP_CALL_CLOBBER
+                            ? v : kNoVal;
+        }
+        break;
+      }
+      // Unknown without a matching register snapshot; do not guess from a
+      // different encoding of call_args.
+    } else {
+      raw_argc = collect_call_args(ins, call_args, call_arg_count, raw_args);
+    }
 
     if (kind == CALL_KIND_OBJC_MSG_SEND ||
         kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
@@ -477,7 +499,9 @@ void lower_objc_swift_ir(
             copy_str(info.selector, kObjcSelectorCap, stub_sel, stub_sel_len));
         info.selector_resolved = (info.selector_len > 0u) ? 1u : 0u;
         info.selector_val = kNoVal;
-        first_msg_arg = 1u;  // objc_msgSend$sel takes receiver in x0 and msg args starting in x1
+        // Darwin arm64 selector stubs overwrite x1 with the selector and
+        // preserve x2 onward; they do not shift source arguments down.
+        first_msg_arg = 2u;
       } else {
         if (raw_argc > 1u) {
           info.selector_val = raw_args[1u];
@@ -503,6 +527,7 @@ void lower_objc_swift_ir(
         info.msg_args[bound++] = raw_args[first_msg_arg + a];
       }
       info.msg_arg_count = bound;
+      info.expected_arg_count = expected_args;
     } else if (kind == CALL_KIND_OBJC_ARC_RETAIN ||
                kind == CALL_KIND_OBJC_ARC_RELEASE ||
                kind == CALL_KIND_OBJC_ARC_STORE_STRONG) {
@@ -540,7 +565,8 @@ uint32_t format_lowered_objc_call(
     const IrNameTable* name_table,
     bool objc_c_syntax,
     char* out_buf,
-    uint32_t out_cap) {
+    uint32_t out_cap,
+    const hex::StringView* operand_text) {
   if (!out_buf || out_cap == 0u) return 0u;
   out_buf[0] = '\0';
   if (info.kind != CALL_KIND_OBJC_MSG_SEND &&
@@ -550,6 +576,14 @@ uint32_t format_lowered_objc_call(
   }
 
   uint32_t pos = 0u;
+  auto emit_operand = [&](uint32_t id, uint32_t pos_in_call) {
+    if (operand_text) {
+      const auto text = operand_text[pos_in_call];
+      append_str(out_buf, out_cap, pos, text.data(), static_cast<uint32_t>(text.size()));
+    } else {
+      append_val_name(id, name_table, out_buf, out_cap, pos);
+    }
+  };
 
   if (objc_c_syntax || !info.selector_resolved) {
     if (info.is_super2) {
@@ -559,7 +593,7 @@ uint32_t format_lowered_objc_call(
     } else {
       append_cstr(out_buf, out_cap, pos, "objc_msgSend(");
     }
-    append_val_name(info.receiver_val, name_table, out_buf, out_cap, pos);
+    emit_operand(info.receiver_val, 0u);
     append_cstr(out_buf, out_cap, pos, ", ");
     if (info.selector_resolved) {
       append_char(out_buf, out_cap, pos, '"');
@@ -570,7 +604,7 @@ uint32_t format_lowered_objc_call(
     }
     for (uint8_t i = 0u; i < info.msg_arg_count; ++i) {
       append_cstr(out_buf, out_cap, pos, ", ");
-      append_val_name(info.msg_args[i], name_table, out_buf, out_cap, pos);
+      emit_operand(info.msg_args[i], 1u + i);
     }
     append_char(out_buf, out_cap, pos, ')');
     return pos;
@@ -581,7 +615,7 @@ uint32_t format_lowered_objc_call(
   if (info.is_super) {
     append_cstr(out_buf, out_cap, pos, "super");
   } else {
-    append_val_name(info.receiver_val, name_table, out_buf, out_cap, pos);
+    emit_operand(info.receiver_val, 0u);
   }
   append_char(out_buf, out_cap, pos, ' ');
 
@@ -596,9 +630,9 @@ uint32_t format_lowered_objc_call(
         if (arg_idx > 0u) append_char(out_buf, out_cap, pos, ' ');
         append_str(out_buf, out_cap, pos, info.selector + part_start, (i - part_start) + 1u);
         if (arg_idx < info.msg_arg_count) {
-          append_val_name(info.msg_args[arg_idx], name_table, out_buf, out_cap, pos);
+          emit_operand(info.msg_args[arg_idx], 1u + arg_idx);
         } else {
-          append_cstr(out_buf, out_cap, pos, "0");
+          append_cstr(out_buf, out_cap, pos, "?");
         }
         ++arg_idx;
         part_start = i + 1u;

@@ -73,6 +73,16 @@ jobs:
           fi
           clang++ --version
 
+      - name: Install required AArch64 differential oracle
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || ! command -v qemu-aarch64 >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          fi
+          aarch64-linux-gnu-gcc --version
+          qemu-aarch64 --version
+
       - name: Run C++ native test suite
         if: steps.changes.outputs.run == 'true'
         run: npm run test:cpp-native
@@ -114,6 +124,16 @@ jobs:
             sudo apt-get install -y -qq clang
           fi
           clang++ --version
+
+      - name: Install required AArch64 differential oracle
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || ! command -v qemu-aarch64 >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          fi
+          aarch64-linux-gnu-gcc --version
+          qemu-aarch64 --version
 
       - name: Run C++ native test suite with ASan/UBSan
         if: steps.changes.outputs.run == 'true'

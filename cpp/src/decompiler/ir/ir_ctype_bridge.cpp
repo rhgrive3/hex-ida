@@ -37,6 +37,8 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
     case TypeKind::DOUBLE:
       if (t.bit_width == 64u || t.bit_width == 0u) {
         out = CType::f(64u);
+      } else if (t.bit_width == 128u) {
+        out = CType::custom(builder.clone_str(hex::StringView("long double", 11u)), 128u);
       } else {
         return CType::unknown();
       }
@@ -46,7 +48,9 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
       CType base = CType::void_t();
       if (t.name_len > 0u) {
         const uint32_t max_len = HEX_USER_CTX_TYPE_CAP - 1u;
-        uint32_t len = (t.name_len <= max_len) ? static_cast<uint32_t>(t.name_len) : max_len;
+        uint32_t cap = (t.name_len <= max_len) ? static_cast<uint32_t>(t.name_len) : max_len;
+        uint32_t len = 0u;
+        while (len < cap && t.name[len] != '\0') ++len;
         while (len > 0u && (t.name[len - 1u] == ' ' || t.name[len - 1u] == '\t' || t.name[len - 1u] == '*')) {
           --len;
         }
@@ -67,16 +71,49 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
       out = CType::ptr_to(CType::void_t());
       break;
 
-    case TypeKind::STRUCT_OFFSET:
-      if (t.bit_width == 8u || t.bit_width == 16u ||
-          t.bit_width == 32u || t.bit_width == 64u) {
-        out = CType::u(static_cast<uint8_t>(t.bit_width));
+    case TypeKind::STRUCT_OFFSET: {
+      if (t.struct_offset == 0 && t.name_len > 0u) {
+        CType base = CType::void_t();
+        const uint32_t max_len = HEX_USER_CTX_TYPE_CAP - 1u;
+        uint32_t cap = (t.name_len <= max_len) ? static_cast<uint32_t>(t.name_len) : max_len;
+        uint32_t len = 0u;
+        while (len < cap && t.name[len] != '\0') ++len;
+        while (len > 0u && (t.name[len - 1u] == ' ' || t.name[len - 1u] == '\t' || t.name[len - 1u] == '*')) {
+          --len;
+        }
+        const hex::StringView cloned = builder.clone_str(hex::StringView(t.name, len));
+        if (!cloned.empty()) {
+          base = CType::custom(cloned);
+        }
+        // Preserve by-value TIL structs (from_hex_type_id sets til_tid != 0, bit_width > 0,
+        // ptr_depth == 0) vs inferred struct base-address pointers.
+        if (t.til_tid != TIL_TYPE_UNKNOWN && t.bit_width > 0u && t.ptr_depth == 0u) {
+          out = base;
+          out.width_bits = t.bit_width;
+        } else {
+          out = CType::ptr_to(base);
+        }
+      } else if (t.bit_width == 8u || t.bit_width == 16u ||
+                 t.bit_width == 32u || t.bit_width == 64u) {
+        out = CType::ptr_to(CType::u(static_cast<uint8_t>(t.bit_width)));
+      } else if (t.bit_width == 0u) {
+        out = CType::ptr_to(CType::void_t());
+      } else {
+        return CType::unknown();
+      }
+      break;
+    }
+
+    case TypeKind::VEC:
+      if (t.bit_width == 128u) {
+        out = CType::custom(builder.clone_str(hex::StringView("hex_vec128_t", 12u)), 128u);
+      } else if (t.bit_width == 64u) {
+        out = CType::custom(builder.clone_str(hex::StringView("hex_vec64_t", 11u)), 64u);
       } else {
         return CType::unknown();
       }
       break;
 
-    case TypeKind::VEC:
     default:
       return CType::unknown();
   }

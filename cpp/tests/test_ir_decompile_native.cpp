@@ -1,10 +1,13 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "abi/arm64_abi_classifier.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/decomp_session.hpp"
+#include "decompiler/passes/arm64_ir_pipeline.hpp"
 
 using namespace hex::decompiler::ir;
 using hex::abi::Arm64AbiVariant;
@@ -121,11 +124,12 @@ static void test_no_proto_clobber_g14() {
   // `add x0, x0, x1` after the call reads x1, which the call clobbered. There
   // is no C value for it, so the fail-closed validator rejects the output
   // (IRV2_VALIDATE) instead of printing a guessed value.
-  CHECK(st == HEX_ERR_UNSUPPORTED);
-  CHECK(res.status == HEX_ERR_UNSUPPORTED);
-  CHECK(res.failed_stage == IRV2_VALIDATE);
-  CHECK(res.validate.unhandled_op_count >= 1u);
-  CHECK(res.text != nullptr);  // rejected text kept for diagnostics only
+  CHECK(st == HEX_OK);
+  CHECK(res.status == HEX_OK);
+  CHECK(res.validate.ok);
+  CHECK(res.validate.unhandled_op_count == 0u);
+  CHECK(res.text != nullptr);
+  CHECK(str_contains(res.text, res.text_len, "hex_ret_gp2_t"));
   // G14: bl f clobbers x1; x1 must not be propagated as literal 5 into add.
   CHECK(!str_contains(res.text, res.text_len, "+ 5"));
   CHECK(!str_contains(res.text, res.text_len, "5 +"));
@@ -207,6 +211,406 @@ static void test_double_proto_call_arg() {
     if (*p == ',') { has_comma = true; break; }
   }
   CHECK(!has_comma);
+}
+
+struct TailProtoCtx {
+  uint64_t target;
+  const TypeDesc* type;
+};
+
+static bool resolve_tail_proto(void* user, uint64_t target, uint32_t, CallPrototype* out) {
+  const TailProtoCtx& ctx = *static_cast<const TailProtoCtx*>(user);
+  if (target != ctx.target || !ctx.type) return false;
+  *out = CallPrototype{};
+  out->has_args = true;
+  out->has_return = true;
+  out->fixed_param_count = -1;
+  out->ret = *ctx.type;
+  return true;
+}
+
+static const char* resolve_tail_target(void*, uint64_t, uint32_t* len) {
+  *len = 6u;
+  return "target";
+}
+
+static void test_gpr2_return_pieces_use_one_proven_call() {
+  // x0 and x1 are separate register-width values even if C represents
+  // their producing call by one signed or unsigned __int128 temporary.
+  const uint32_t both[] = {
+      enc_bl(16), 0xCA010000u, enc_ret()  // bl target; eor x0,x0,x1; ret
+  };
+  const uint32_t high[] = {
+      enc_bl(16), 0xAA0103E0u, enc_ret()  // bl target; mov x0,x1; ret
+  };
+  const uint32_t low_zero[] = {
+      enc_bl(16), 0xB4000060u, enc_movz_x(0u, 1u), enc_ret(),  // cbz x0, done
+      enc_movz_x(0u, 0u), enc_ret(),
+  };
+  struct Case { const uint32_t* words; uint32_t count; bool need_high; bool is_signed; };
+  const Case tests[] = {{both, 3u, true, false}, {high, 3u, true, true},
+                        {low_zero, 6u, false, false}};
+  for (const Case& test : tests) {
+    TypeDesc wide{};
+    wide.type_name = test.is_signed ? "__int128" : "unsigned __int128";
+    wide.bits = 128u;
+    wide.bytes = 16u;
+    wide.is_signed = test.is_signed ? TriBool::TRUE_VAL : TriBool::FALSE_VAL;
+    TailProtoCtx ctx{kBase + 64u, &wide};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = test.words; in.word_count = test.count; in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    IrV2Result ret{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) == HEX_OK);
+    CHECK(ret.validate.ok);
+    CHECK(ret.loss_flags == HEX_DECOMP_LOSS_NONE);
+    CHECK(ret.text != nullptr);
+    const char* call = std::strstr(ret.text, "target()");
+    CHECK(call != nullptr && std::strstr(call + 1, "target()") == nullptr);
+    CHECK(str_contains(ret.text, ret.text_len, "(uint64_t)"));
+    CHECK(str_contains(ret.text, ret.text_len, ">> 64") == test.need_high);
+    if (test.is_signed) CHECK(str_contains(ret.text, ret.text_len, "(unsigned __int128)"));
+  }
+  // Identical code must not treat a narrower scalar, a two-register
+  // aggregate, or a caller-inferred wide prototype as the scalar ABI proof.
+  for (uint32_t mode = 0u; mode < 3u; ++mode) {
+    TypeDesc type{};
+    type.type_name = mode == 0u ? "uint64_t" : mode == 1u ? "struct word_pair" : "unsigned __int128";
+    type.bits = mode == 0u ? 64u : 128u;
+    type.bytes = type.bits / 8u;
+    type.is_aggregate = mode == 1u ? TriBool::TRUE_VAL : TriBool::FALSE_VAL;
+    TailProtoCtx ctx{kBase + 64u, &type};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = both; in.word_count = 3u; in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    static hex::decompiler::UserDecompileContext user{};
+    if (mode == 2u) {
+      user.reset();
+      CHECK(user.add_call_proto(ctx.target, 0u, 0u, 2u, nullptr, 0u) == HEX_OK);
+      in.user_ctx = &user;
+    }
+    IrV2Result ret{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) == HEX_ERR_UNSUPPORTED);
+    CHECK(!ret.validate.ok);
+    CHECK(ret.text == nullptr || !str_contains(ret.text, ret.text_len, ">> 64"));
+  }
+}
+
+static void test_wide_wrapper_return_requires_both_ret_pieces() {
+  const uint32_t normal[] = {enc_bl(16), enc_ret()};
+  const uint32_t replaced_hi[] = {enc_bl(16), enc_movz_x(1u, 7u), enc_ret()};
+  const uint32_t computed[] = {enc_movz_x(0u, 3u), enc_movz_x(1u, 7u), enc_ret()};
+  const uint32_t tail[] = {0x14000010u};  // b target
+  struct Case {
+    const uint32_t* words;
+    uint32_t count;
+    const char* return_type;
+    bool typed_target;
+    bool reject;
+  };
+  const Case cases[] = {
+      {normal, 2u, "unsigned __int128", true, true},
+      {normal, 2u, "__int128", true, true},
+      {replaced_hi, 3u, "unsigned __int128", true, true},
+      {computed, 3u, "__uint128_t", false, true},
+      {normal, 2u, nullptr, true, false},
+      {normal, 2u, "uint64_t", true, false},
+      {tail, 1u, "unsigned __int128", true, false},
+  };
+  for (const Case& c : cases) {
+    TypeDesc wide{};
+    wide.type_name = "unsigned __int128";
+    wide.bits = 128u;
+    wide.bytes = 16u;
+    wide.is_signed = TriBool::FALSE_VAL;
+    TailProtoCtx ctx{kBase + 64u, c.typed_target ? &wide : nullptr};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    static hex::decompiler::UserDecompileContext user{};
+    user.reset();
+    IrV2Inputs in{};
+    in.words = c.words; in.word_count = c.count; in.base_addr = kBase;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    if (c.return_type) {
+      CHECK(user.set_func("wide_wrapper", 12u, c.return_type, std::strlen(c.return_type)) == HEX_OK);
+      in.user_ctx = &user;
+    }
+    IrV2Result ret{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) ==
+          (c.reject ? HEX_ERR_UNSUPPORTED : HEX_OK));
+    if (c.reject) {
+      CHECK(!ret.validate.ok);
+      CHECK((ret.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+      CHECK(ret.text == nullptr);
+    } else {
+      CHECK(ret.validate.ok);
+      if (c.words == tail) {
+        CHECK(ret.loss_flags == HEX_DECOMP_LOSS_NONE);
+        CHECK(str_contains(ret.text, ret.text_len, "return target();"));
+      } else {
+        CHECK(!str_contains(ret.text, ret.text_len, "unsigned __int128 wide_wrapper("));
+      }
+    }
+  }
+}
+
+static void test_indirect_branch_to_local_page_address() {
+  constexpr uint64_t base = 0x1010u;
+  // Target 0x101c is inside this instruction range, but ADRP's page
+  // 0x1000 is below its start. The direct B form is a known CFG edge.
+  const uint32_t adr[] = {0x10000069u, 0xd61f0120u, 0xd503201fu, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t adrp[] = {0x90000009u, 0x91007129u, 0xd61f0120u, enc_movz_w(0, 42), enc_ret()};
+  // ADRP x9,page; mov x10,#32; add x9,x10,x9; br x9; local:
+  const uint32_t adrp_reversed[] = {0x90000009u, 0xd280040au, 0x8b090149u, 0xd61f0120u,
+                                   enc_movz_w(0, 42), enc_ret()};
+  // Same page, but target == end of the five-word range (0x1024).
+  const uint32_t external[] = {0x90000009u, 0x91009129u, 0xd61f0120u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t absolute[] = {0xd2820310u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t absolute_end[] = {0xd2820410u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  // PHI and SELECT each choose local 0x1024 or exact-end 0x102c.
+  const uint32_t absolute_phi[] = {0x34000060u, 0xd2820490u, 0x14000002u, 0xd2820590u,
+                                   0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  // Two distinct local destinations reach the same BR; the lexical last
+  // MOVZ must not turn this into an unconditional direct branch.
+  const uint32_t shared_local_br[] = {0x34000060u, 0xd2820490u, 0x14000002u, 0xd2820590u,
+                                     0xd61f0200u, enc_movz_w(0, 42), enc_ret(),
+                                     enc_movz_w(0, 99), enc_ret()};
+  const uint32_t absolute_select[] = {0xf100001fu, 0xd2820490u, 0xd2820591u, 0x9a910210u,
+                                      0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  // 0x1018 is a local-looking constant operand, not the computed destination.
+  const uint32_t incidental[] = {0xd2820309u, 0xca090010u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t direct[] = {0x14000002u, 0xd503201fu, enc_movz_w(0, 42), enc_ret()};
+  const struct Case {
+    const char* label;
+    const uint32_t* words;
+    uint32_t count;
+    bool reject;
+    bool complete;
+  } cases[] = {
+      {"local ADR", adr, 5u, false, true},
+      {"local ADRP+ADD", adrp, 5u, false, true},
+      {"local ADRP+ADD reversed", adrp_reversed, 6u, false, true},
+      {"external exact end", external, 5u, false, false},
+      {"local absolute constant", absolute, 4u, false, true},
+      {"local absolute constant via PHI", absolute_phi, 7u, true, false},
+      {"shared local indirect branch", shared_local_br, 9u, true, false},
+      {"local absolute constant via SELECT", absolute_select, 7u, true, false},
+      {"external absolute exact end", absolute_end, 4u, false, false},
+      {"incidental local-looking integer", incidental, 5u, false, false},
+      {"direct local B", direct, 4u, false, true},
+  };
+  for (const auto& c : cases) {
+    const auto require = [&](bool ok, const char* detail) {
+      ++g_checks;
+      if (ok) return;
+      std::fprintf(stderr, "[FAIL] %s: %s\n", c.label, detail);
+      std::abort();
+    };
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = c.words;
+    in.word_count = c.count;
+    in.base_addr = base;
+    in.name = "local_branch";
+    in.name_len = 12u;
+    IrV2Result res{};
+    const HexStatus status = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+    require(status == (c.reject ? HEX_ERR_UNSUPPORTED : HEX_OK), "unexpected decompile status");
+    if (c.reject) {
+      require(res.failed_stage == IRV2_VALIDATE, "wrong failure stage");
+      require((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u, "missing unsupported loss");
+    } else if (c.complete) {
+      require(res.loss_flags == HEX_DECOMP_LOSS_NONE, "unexpected direct-branch loss");
+      require(str_contains(res.text, res.text_len, "return 42;"), "lost direct return value");
+    } else {
+      require((res.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL) != 0u, "missing external-call loss");
+    }
+    out_arena.reset();
+    scratch_arena.reset();
+    hex::decompiler::DecompSession session{};
+    session.emit = &out_arena;
+    session.scratch = &scratch_arena;
+    const HexStatus published = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, c.words, c.count, base, in.name, in.name_len);
+    require(published == status, "unexpected publication status");
+    require((session.result.text == nullptr) == c.reject, "unexpected published C pointer");
+    require((session.result.text_len == 0u) == c.reject, "unexpected published C length");
+  }
+}
+
+// The same immediates denote different destinations in a W versus X CSEL.
+// Keep these separate from the full-width-only branch tests: these fixtures
+// exercise the additional zero-extension proof, not rendering of external calls.
+static void test_indirect_branch_uses_select_register_width() {
+  constexpr uint64_t low = 0x1010u;
+  constexpr uint64_t high = 0x100001010ULL;
+  // cmp x0,#0; x16=0x100001028; x17=0x1030; csel w16,w16,w17,eq; br x16.
+  // At low base 0x1028 is local; 0x1030 is the excluded end.
+  const uint32_t w_sel[] = {0xf100001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
+                             0x1a910210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t x_sel[] = {0xf100001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
+                             0x9a910210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  // TST clears C: CS chooses the external second arm, CC the local first arm.
+  const uint32_t w_tst_cs[] = {0xea00001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
+                                0x1a912210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t w_tst_cc[] = {0xea00001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
+                                0x1a913210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t w_low[] = {0xf100001fu, 0xd2820390u, 0xd2820491u, 0x1a910210u,
+                             0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+
+  // W CSEL is then moved through a full-width copy, or merged into a
+  // full-width PHI whose other predecessor selects a different external PC.
+  const uint32_t w_copy[] = {0xf100001fu, 0xd2820590u, 0xf2c00030u, 0xd2820691u,
+                              0x1a910210u, 0xaa1003f2u, 0xd61f0240u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t w_phi[] = {0xf100001fu, 0xd2820710u, 0xf2c00030u, 0xd2820811u,
+                             0x1a910210u, 0xb4000061u, 0xaa1003f2u, 0x14000002u,
+                             0xd2820892u, 0xd61f0240u, enc_movz_w(0, 42), enc_ret()};
+
+  const struct Case {
+    const char* label;
+    const uint32_t* words;
+    uint32_t count;
+    uint64_t base;
+    bool local;
+  } cases[] = {
+      {"TST CS ignores unreachable local W arm", w_tst_cs, 8u, low, false},
+      {"TST CC retains reachable local W arm", w_tst_cc, 8u, low, true},
+      {"W truncates into low local range", w_sel, 8u, low, true},
+      {"W truncates out of high local range", w_sel, 8u, high, false},
+      {"X preserves high target outside low range", x_sel, 8u, low, false},
+      {"X preserves high target inside high range", x_sel, 8u, high, true},
+      {"W forwards constants already in low range", w_low, 7u, low, true},
+      {"X COPY preserves W SELECT into low local range", w_copy, 9u, low, true},
+      {"X COPY preserves W SELECT outside high local range", w_copy, 9u, high, false},
+      {"X PHI preserves W SELECT into low local range", w_phi, 12u, low, true},
+      {"X PHI preserves W SELECT outside high local range", w_phi, 12u, high, false},
+  };
+  for (const auto& c : cases) {
+    const auto require = [&](bool ok, const char* detail) {
+      ++g_checks;
+      if (ok) return;
+      std::fprintf(stderr, "[FAIL] %s: %s\n", c.label, detail);
+      std::abort();
+    };
+    hex::Arena emit, scratch;
+    emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit;
+    session.scratch = &scratch;
+    const auto status = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, c.words, c.count, c.base, "select_branch", 13u);
+    require(status == (c.local ? HEX_ERR_UNSUPPORTED : HEX_OK), "unexpected publication status");
+    require((session.result.text == nullptr) == c.local, "unexpected published C pointer");
+    require((session.result.text_len == 0u) == c.local, "unexpected published C length");
+  }
+}
+
+static void test_tail_call_return_contract() {
+  const uint32_t plain[] = {0x14000040u};  // b target
+  const uint32_t framed[] = {0xA9BF7BFDu, 0x910003FDu, 0xA8C17BFDu, 0x14000040u};
+  // cbz x1, tail; mov x0, #1; ret; tail: b target
+  const uint32_t mixed[] = {0xB4000061u, enc_movz_x(0u, 1u), enc_ret(), 0x14000040u};
+  const TypeDesc i64 = []() {
+    TypeDesc t{};
+    t.type_name = "int64_t";
+    t.bits = 64u;
+    t.bytes = 8u;
+    t.is_signed = TriBool::TRUE_VAL;
+    return t;
+  }();
+  const TypeDesc f64 = []() {
+    TypeDesc t{};
+    t.type_name = "double";
+    t.bits = 64u;
+    t.bytes = 8u;
+    return t;
+  }();
+  const TypeDesc no_value = []() {
+    TypeDesc t{};
+    t.type_name = "void";
+    t.is_void = true;
+    return t;
+  }();
+  struct Case {
+    const uint32_t* words;
+    uint32_t count;
+    const TypeDesc* callee_type;
+    const char* signature;
+    const char* sequence;
+    bool unknown;
+    bool inferred = false;
+    const char* caller_ret = nullptr;
+  };
+  const Case cases[] = {
+      {plain, 1u, &i64, "int64_t wrapper(", "return target();", false},
+      {framed, 4u, &i64, "int64_t wrapper(", "return target();", false},
+      {plain, 1u, &f64, "double wrapper(", "return target();", false},
+      {plain, 1u, &no_value, "void wrapper(", "target();", false},
+      {plain, 1u, nullptr, "void wrapper(", "target(", true},
+      {plain, 1u, &i64, "void wrapper(", "target(", true, true},
+      {plain, 1u, &i64, "void wrapper(", "return;", false, false, "void"},
+      {plain, 1u, &i64, "void wrapper(", "return;", false, false, "void "},
+      {plain, 1u, &i64, "int64_t wrapper(", "return target();", false, false, "int64_t"},
+      {plain, 1u, &f64, "int64_t wrapper(", "target(", true, false, "int64_t"},
+      {plain, 1u, &no_value, "int64_t wrapper(", "target(", true, false, "int64_t"},
+      {mixed, 4u, &i64, "int64_t wrapper(", "return target();", false},
+      {mixed, 4u, &f64, "int64_t wrapper(", "target(", true},
+  };
+  for (const Case& test : cases) {
+    hex::Arena out_arena;
+    hex::Arena scratch_arena;
+    out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    TailProtoCtx ctx{kBase + (test.count - 1u) * 4u + 0x100u, test.callee_type};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    IrV2Inputs in{};
+    in.words = test.words;
+    in.word_count = test.count;
+    in.base_addr = kBase;
+    in.name = "wrapper";
+    in.name_len = 7u;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    if (test.inferred || test.caller_ret) {
+      static hex::decompiler::UserDecompileContext user_ctx{};
+      user_ctx.reset();
+      if (test.inferred) {
+        CHECK(user_ctx.add_call_proto(ctx.target, 0u, 0u, 2u, nullptr, 0u) == HEX_OK);
+      }
+      if (test.caller_ret) {
+        CHECK(user_ctx.set_func("wrapper", 7u, test.caller_ret, std::strlen(test.caller_ret)) == HEX_OK);
+      }
+      in.user_ctx = &user_ctx;
+    }
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, test.signature));
+    CHECK(str_contains(res.text, res.text_len, test.sequence));
+    CHECK(((res.loss_flags & HEX_DECOMP_LOSS_DROPPED_TAIL_CALL) != 0u) == test.unknown);
+    if ((test.callee_type == &no_value && !test.caller_ret) ||
+        (test.caller_ret && std::strncmp(test.caller_ret, "void", 4u) == 0)) {
+      CHECK(str_contains(res.text, res.text_len, "return;"));
+      CHECK(!str_contains(res.text, res.text_len, "return target();"));
+    }
+  }
 }
 
 static void test_budget_and_empty_inputs() {
@@ -428,13 +832,448 @@ static void test_work_budget_stages_and_equivalence() {
   }
 }
 
+static void test_recursive_call_uses_enclosing_arity() {
+  // x1 is written before the recursive BL but never consumed by f.
+  const uint32_t prog[] = {
+      0xb40000e0u, 0xa9bf7bfdu, 0xd1000400u, 0xd28000e1u,
+      0x97fffffcu, 0xa8c17bfdu, 0xd65f03c0u, 0xd2800000u, 0xd65f03c0u,
+  };
+  hex::Arena arena;
+  arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  SsaBuildOptions opts{};
+  opts.preserve_unprototyped_call_args = true;
+  opts.run_optimize = true;
+  SsaFunction fn{};
+  CHECK(build_and_optimize_arm64_ssa(arena, prog, 9u, kBase, &opts, &fn) == HEX_OK);
+  CHECK(fn.max_param_count == 1u);
+  uint32_t found = 0u;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.dead || ins.op != OP_CALL || ins.imm != kBase) continue;
+    ++found;
+    CHECK(ins.call_arg_cnt == 1u);
+    CHECK(ins.call_arg_off < fn.num_call_args);
+    CHECK(fn.call_args[ins.call_arg_off] < fn.num_insts);
+    CHECK(!fn.insts[fn.call_args[ins.call_arg_off]].dead);
+  }
+  CHECK(found == 1u);
+}
+
+static void test_outgoing_stack_at_equal_or_distinct_sp_join() {
+  const auto require = [](bool cond) {
+    if (!cond) { std::fputs("ARM64 outgoing-stack SP join regression\n", stderr); std::abort(); }
+  };
+  for (unsigned scenario = 0; scenario < 3; ++scenario) {
+    uint32_t words[] = {
+        0xa9bf7bfdu, 0x910003fdu, 0xd10083ffu, 0xf90007f3u, 0xb4000060u, 0x910083ffu,
+        0x14000003u, 0x910043ffu, 0x910043ffu, 0x94000037u, 0x910003bfu, 0xa8c17bfdu,
+        0xd65f03c0u,
+    };
+    if (scenario == 1u) words[8] = 0xd10043ffu; // The saved value can reach an outgoing slot.
+    if (scenario == 2u) words[4] = 0xd503201fu; // No branch: the original proven path.
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words; in.word_count = sizeof(words) / sizeof(words[0]); in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    // A matching SP does not supply a trusted prototype for the callee.
+    require((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    if (scenario == 1u) {
+      require(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE &&
+              res.validate.unknown_arg_count != 0u);
+    } else {
+      require(status == HEX_OK && res.validate.ok && res.validate.unknown_arg_count == 0u &&
+              res.guessed_call_count != 0u);
+    }
+  }
+}
+
+static void test_jump_table_and_unresolvable_local_branch() {
+  // 1. Inline .text PIC jump table lowers to real C switch(...) and passes validation.
+  const uint32_t jtbl_inline[] = {
+      0x7100081Fu,  // 0: cmp w0, #2
+      0x540001C8u,  // 1: b.hi +14 (-> 15)
+      0x100000C9u,  // 2: adr x9, +24 (-> 8)
+      0x1000006Au,  // 3: adr x10, +12 (-> 6)
+      0x3860692Bu,  // 4: ldrb w11, [x9, x0]
+      0x8B0B094Au,  // 5: add x10, x10, x11, lsl #2
+      0xD61F0140u,  // 6: br x10
+      0xD503201Fu,  // 7: nop
+      0x14070503u,  // 8: .byte 3, 5, 7, 0
+      enc_movz_w(0, 10), enc_ret(),
+      enc_movz_w(0, 20), enc_ret(),
+      enc_movz_w(0, 30), enc_ret(),
+      enc_movz_w(0, 99), enc_ret(),
+  };
+  {
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = jtbl_inline;
+    in.word_count = 17u;
+    in.base_addr = 0x1000u;
+    in.name = "jtbl_inline";
+    in.name_len = 11u;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+    assert(st == HEX_OK);
+    assert(str_contains(res.text, res.text_len, "switch ("));
+    assert(str_contains(res.text, res.text_len, "case 0:"));
+    assert(str_contains(res.text, res.text_len, "case 1:"));
+    assert(str_contains(res.text, res.text_len, "case 2:"));
+    ++g_checks;
+  }
+
+  // In-place index normalization must not pair normalized w0 with cases 10..12.
+  {
+    uint32_t normalized[18] = {0x51002800u};  // sub w0, w0, #10
+    for (uint32_t j = 0u; j < 17u; ++j) normalized[j + 1u] = jtbl_inline[j];
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = normalized;
+    in.word_count = 18u;
+    in.base_addr = 0x1000u;
+    in.name = "jtbl_normalized";
+    in.name_len = 15u;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, "case 0:"));
+    CHECK(str_contains(res.text, res.text_len, "case 1:"));
+    CHECK(str_contains(res.text, res.text_len, "case 2:"));
+    CHECK(!str_contains(res.text, res.text_len, "case 10:"));
+  }
+
+  // 2. External .rodata PIC jump table: fails closed without read_mem, succeeds with read_mem.
+  // adrp x9, 0x2000 (pc=0x1008 -> page delta +0x1000 -> imm21=1 -> 0xB0000009)
+  // add x9, x9, #0 (0x91000129)
+  const uint32_t jtbl_rodata[] = {
+      0x7100081Fu,  // 0: cmp w0, #2
+      0x540001A8u,  // 1: b.hi +13 (-> 14)
+      0xB0000009u,  // 2: adrp x9, 0x2000
+      0x91000129u,  // 3: add x9, x9, #0
+      0x1000006Au,  // 4: adr x10, +12 (-> 7)
+      0x3860692Bu,  // 5: ldrb w11, [x9, x0]
+      0x8B0B094Au,  // 6: add x10, x10, x11, lsl #2
+      0xD61F0140u,  // 7: br x10
+      enc_movz_w(0, 10), enc_ret(),  // 8..9  (offset 1 from word 7)
+      enc_movz_w(0, 20), enc_ret(),  // 10..11 (offset 3 from word 7)
+      enc_movz_w(0, 30), enc_ret(),  // 12..13 (offset 5 from word 7)
+      enc_movz_w(0, 99), enc_ret(),  // 14..15 (default)
+  };
+  {
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = jtbl_rodata;
+    in.word_count = 16u;
+    in.base_addr = 0x1000u;
+    in.name = "jtbl_rodata";
+    in.name_len = 11u;
+    IrV2Result res_no_mem{};
+    assert(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res_no_mem) == HEX_ERR_UNSUPPORTED);
+    assert(res_no_mem.failed_stage == IRV2_VALIDATE);
+    ++g_checks;
+
+    const uint8_t rodata[4] = {1u, 3u, 5u, 0u};
+    in.read_mem = [](void* user, uint64_t addr, uint32_t size, uint8_t* out) -> bool {
+      if (addr < 0x2000u || addr + size > 0x2004u) return false;
+      const uint8_t* p = static_cast<const uint8_t*>(user);
+      for (uint32_t i = 0u; i < size; ++i) out[i] = p[(addr - 0x2000u) + i];
+      return true;
+    };
+    in.read_mem_user = const_cast<uint8_t*>(rodata);
+    out_arena.reset();
+    scratch_arena.reset();
+    IrV2Result res_with_mem{};
+    assert(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res_with_mem) == HEX_OK);
+    assert(str_contains(res_with_mem.text, res_with_mem.text_len, "switch ("));
+    assert(str_contains(res_with_mem.text, res_with_mem.text_len, "case 2:"));
+    ++g_checks;
+  }
+
+  // 3. Unresolvable local computed branch (ADR + dynamic offset without valid jump table) still fails closed.
+  const uint32_t unres_local[] = {
+      0x10000069u,  // adr x9, +12
+      0x8B000129u,  // add x9, x9, x0
+      0xD61F0120u,  // br x9
+      enc_movz_w(0, 42),
+      enc_ret(),
+  };
+  {
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = unres_local;
+    in.word_count = 5u;
+    in.base_addr = 0x1010u;
+    in.name = "unres_local";
+    in.name_len = 11u;
+    IrV2Result res{};
+    assert(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_ERR_UNSUPPORTED);
+    assert(res.failed_stage == IRV2_VALIDATE);
+    ++g_checks;
+  }
+}
+
+
+static void test_known_noreturn_bl_cfg_termination() {
+  // Canonical noreturn symbol recognition (positive & negative).
+  CHECK(is_known_noreturn_symbol("___stack_chk_fail"));
+  CHECK(is_known_noreturn_symbol("sym.imp._abort"));
+  CHECK(is_known_noreturn_symbol("__imp_exit@PLT"));
+  CHECK(is_known_noreturn_symbol("_objc_exception_throw"));
+  CHECK(is_known_noreturn_symbol("_Exit"));
+  CHECK(!is_known_noreturn_symbol("Exit"));
+  CHECK(!is_known_noreturn_symbol("sub_1000"));
+  CHECK(!is_known_noreturn_symbol("imp.sub_1000"));
+  CHECK(!is_known_noreturn_symbol("my_custom_func"));
+
+  // Program:
+  //   0: mov w8, w0
+  //   1: cmp w1, #0
+  //   2: b.eq +2 (-> 4: ret_blk)
+  //   3: bl +0x100 (target = 0x10010c)
+  //   4: mov w0, w8
+  //   5: ret
+  // If BL is known noreturn (___stack_chk_fail), block 3 has NO fall-through to block 4,
+  // so w8 is NOT merged with OP_CALL_CLOBBER and decompilation succeeds with ___stack_chk_fail().
+  // If BL is unknown (sub_10010c), block 3 falls through to block 4 and MUST fail closed.
+  const uint32_t words[] = {
+      0x2A0003E8u,  // mov w8, w0
+      0x7100003Fu,  // cmp w1, #0
+      0x54000040u,  // b.eq +2 (-> 4)
+      0x94000040u,  // bl +0x100 (0x10000c + 0x100 = 0x10010c)
+      0x2A0803E0u,  // mov w0, w8
+      0xD65F03C0u,  // ret
+  };
+  constexpr uint64_t kBase = 0x100000ULL;
+
+  // 1) Positive: callee_name resolves target to "___stack_chk_fail"
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 6u;
+    in.base_addr = kBase;
+    in.name = "noreturn_guard";
+    in.name_len = 14u;
+    in.callee_name = [](void*, uint64_t target, uint32_t* out_len) -> const char* {
+      if (target == 0x10010cULL) {
+        if (out_len) *out_len = 17u;
+        return "___stack_chk_fail";
+      }
+      return nullptr;
+    };
+    IrV2Result res{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    CHECK(st == HEX_OK && res.validate.ok && res.validate.unhandled_op_count == 0u);
+    CHECK(str_contains(res.text, res.text_len, "___stack_chk_fail("));
+  }
+
+  // 2) Negative fail-closed: unknown sub_* target still falls through and rejects clobbered w8
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 6u;
+    in.base_addr = kBase;
+    in.name = "unknown_bl_fallthrough";
+    in.name_len = 22u;
+    in.callee_name = [](void*, uint64_t target, uint32_t* out_len) -> const char* {
+      if (target == 0x10010cULL) {
+        if (out_len) *out_len = 10u;
+        return "sub_10010c";
+      }
+      return nullptr;
+    };
+    IrV2Result res{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    CHECK(st == HEX_ERR_UNSUPPORTED && res.validate.unhandled_op_count > 0u);
+  }
+}
+
+
+
+static void test_post_callargs_dce_dead_vs_live_x8_loop() {
+  // Positive: loop with dead x8 across bl (never read after loop) decompiles cleanly.
+  {
+    const uint32_t words[] = {
+        0xa9bf7bfdu, // stp x29, x30, [sp, #-16]!
+        0x910003fdu, // mov x29, sp
+        0x52800028u, // mov w8, #1
+        0x94000040u, // bl +0x100
+        0x35ffffe0u, // cbnz w0, -4 (loop to bl)
+        0x52800000u, // mov w0, #0
+        0xa8c17bfdu, // ldp x29, x30, [sp], #16
+        0xd65f03c0u, // ret
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    CHECK(st == HEX_OK && res.validate.ok);
+    CHECK(res.validate.unhandled_op_count == 0u);
+  }
+
+  // Negative fail-closed: same loop where post-call x8 is read by return must fail closed.
+  {
+    const uint32_t words[] = {
+        0xa9bf7bfdu, // stp x29, x30, [sp, #-16]!
+        0x910003fdu, // mov x29, sp
+        0x52800028u, // mov w8, #1
+        0x94000040u, // bl +0x100
+        0x35ffffe0u, // cbnz w0, -4 (loop to bl)
+        0x2a0803e0u, // mov w0, w8
+        0xa8c17bfdu, // ldp x29, x30, [sp], #16
+        0xd65f03c0u, // ret
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    CHECK(st == HEX_ERR_UNSUPPORTED);
+    CHECK(res.validate.unhandled_op_count > 0u);
+  }
+}
+
+// `bl free; ret` leaves the argument register as residue, not a result. A void
+// callee must not turn the caller into `return free(p);` (does not compile).
+static void test_void_callee_residue_is_not_a_return_value() {
+  // mov x0, x1 ; bl target ; ret   (x0 after the call is residue)
+  const uint32_t words[] = {0xAA0103E0u, enc_bl(15), enc_ret()};
+  for (uint32_t mode = 0u; mode < 2u; ++mode) {
+    TypeDesc ret_type{};
+    if (mode == 0u) {
+      ret_type.type_name = "void";
+      ret_type.is_void = true;
+    } else {
+      ret_type.type_name = "int";
+      ret_type.bits = 32u;
+      ret_type.bytes = 4u;
+      ret_type.is_signed = TriBool::TRUE_VAL;
+    }
+    TailProtoCtx ctx{kBase + 64u, &ret_type};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words; in.word_count = 3u; in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    IrV2Result ret{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) == HEX_OK);
+    CHECK(ret.validate.ok);
+    CHECK(ret.text != nullptr);
+    CHECK(str_contains(ret.text, ret.text_len, "target("));
+    if (mode == 0u) {
+      CHECK(!str_contains(ret.text, ret.text_len, "return target("));
+      CHECK(!str_contains(ret.text, ret.text_len, "= target("));
+      CHECK(str_contains(ret.text, ret.text_len, "void "));
+    } else {
+      CHECK(str_contains(ret.text, ret.text_len, "return target(") ||
+            str_contains(ret.text, ret.text_len, "= target("));
+    }
+  }
+}
+
+// he-116-O1: `void f(int *arr, int size)` keeps x0 live as a stray return value
+// next to a 32-bit loop counter. The PHI joining them must not narrow the
+// pointer parameter to 32 bits (the truncated base address crashed at run time).
+static void test_phi_with_narrow_counter_keeps_pointer_param_wide() {
+  static const uint32_t words[] = {
+      0xaa0003e8u, 0x2a0103eau, 0x7100003fu, 0x5400066du, 0x93407c2bu, 0xd2800027u, 0xd1001009u, 0x14000026u,
+      0x52800002u, 0x1400001au, 0xb8277926u, 0xb8247905u, 0x91000484u, 0x6b04015fu, 0x5400036du, 0xb8677925u,
+      0xb8647906u, 0x710000bfu, 0x540003edu, 0x2a0503e0u, 0x52800001u, 0x12000002u, 0x0b020021u, 0x13017c00u,
+      0x7100001fu, 0x54ffff8cu, 0x710000dfu, 0x54fffdadu, 0x2a0603e0u, 0x52800002u, 0x12000003u, 0x0b030042u,
+      0x13017c00u, 0x7100001fu, 0x54ffff8cu, 0x6b02003fu, 0x54fffcccu, 0x6b0600bfu, 0x7a41c040u, 0x54fffca1u,
+      0x17ffffe2u, 0x910004e0u, 0xeb07017fu, 0x54000160u, 0xaa0003e7u, 0x6b07015fu, 0x5400010du, 0xaa0703e4u,
+      0x17ffffdfu, 0x52800001u, 0x52800002u, 0x710000dfu, 0x54fffd0cu, 0x17fffff0u, 0xd65f03c0u,
+  };
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words; in.word_count = sizeof(words) / sizeof(words[0]); in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.name = "func0";
+  in.name_len = 5u;
+  IrV2Result ret{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) == HEX_OK);
+  CHECK(ret.text != nullptr);
+  CHECK(str_contains(ret.text, ret.text_len, "func0(uint64_t a1,"));
+  CHECK(!str_contains(ret.text, ret.text_len, "int32_t a1"));
+  CHECK(!str_contains(ret.text, ret.text_len, "uint32_t a1"));
+}
+
+// An SVC without an OS-specific syscall register/flag contract must never
+// produce successful C that reuses the pre-syscall x0.
+static void test_svc_without_syscall_contract_is_rejected() {
+  const uint32_t words[] = {0xD28000E0u, 0xD4000001u, 0xD65F03C0u};
+  const Arm64AbiVariant variants[] = {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64};
+  for (auto abi : variants) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 3u;
+    in.base_addr = kBase;
+    in.abi_variant = abi;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(res.failed_stage == IRV2_VALIDATE);
+    CHECK(!res.validate.ok);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK(res.text == nullptr);
+  }
+}
+
 int main() {
+  test_svc_without_syscall_contract_is_rejected();
+  test_phi_with_narrow_counter_keeps_pointer_param_wide();
+  test_void_callee_residue_is_not_a_return_value();
+  test_outgoing_stack_at_equal_or_distinct_sp_join();
+  test_post_callargs_dce_dead_vs_live_x8_loop();
+  test_recursive_call_uses_enclosing_arity();
   test_return_42();
+  test_gpr2_return_pieces_use_one_proven_call();
+  test_wide_wrapper_return_requires_both_ret_pieces();
+  test_tail_call_return_contract();
+  test_indirect_branch_uses_select_register_width();
+  test_indirect_branch_to_local_page_address();
+  test_jump_table_and_unresolvable_local_branch();
   test_no_proto_clobber_g14();
   test_double_proto_call_arg();
   test_budget_and_empty_inputs();
   test_oom_1k_out_arena();
   test_determinism();
+  test_known_noreturn_bl_cfg_termination();
   std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   test_work_budget_stages_and_equivalence();
   return 0;

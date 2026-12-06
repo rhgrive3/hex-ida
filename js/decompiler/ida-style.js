@@ -2987,13 +2987,13 @@ function demoteAliasedStackSlots(body, bodyIndent) {
     if (/^sp\s*(?:=|\+=|-=)/.test(r.code) && !/^uint64\s+sp\s*=/.test(r.code)) {
       spMods.push(i);
     }
-    const sm0 = /^\*\(\s*((?:unsigned\s+|signed\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\s+__int\d+)?)\s*\*\s*\)\s*\(?\s*\(\s*uintptr_t\s*\)\s*\(?\s*sp\s*\)?\s*\)?\s*=/.exec(r.code);
+    const sm0 = /^\*\(\s*((?:unsigned\s+|signed\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\s+__int\d+)?)\s*\*\s*\)\s*\(?\s*(?:\(\s*uintptr_t\s*\)\s*)?\(?\s*sp\s*\)?\s*\)?\s*=/.exec(r.code);
     if (sm0) {
       const sz = STACK_SLOT_BYTES.get(sm0[1].trim());
       if (sz) stores.push({ idx: i, offset: 0, size: sz });
       continue;
     }
-    const smOff = /^\*\(\s*((?:unsigned\s+|signed\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\s+__int\d+)?)\s*\*\s*\)\s*\(\s*\(\s*uintptr_t\s*\)\s*\(?\s*sp\s*\)?\s*\+\s*(0[xX][0-9A-Fa-f]+|\d+)\s*\)\s*=/.exec(r.code);
+    const smOff = /^\*\(\s*((?:unsigned\s+|signed\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\s+__int\d+)?)\s*\*\s*\)\s*\(\s*(?:\(\s*uintptr_t\s*\)\s*)?\(?\s*sp\s*\)?\s*\+\s*(0[xX][0-9A-Fa-f]+|\d+)\s*\)\s*=/.exec(r.code);
     if (smOff) {
       const sz = STACK_SLOT_BYTES.get(smOff[1].trim());
       const off = Number(smOff[2]);
@@ -3059,110 +3059,91 @@ function structureGuardedCountdownLoops(out) {
     if (m2) return Number(m2[1]);
     return null;
   };
+  const parseTy = (t) => (!t || /\bvolatile\b/.test(t)) ? null : { signed: !/\b(?:unsigned|uint\d+_t|uint64|size_t|uintptr_t)\b/.test(t), bits: /\b(?:int64_t|uint64_t|uint64|int64|size_t|ssize_t|uintptr_t|intptr_t|long)\b/.test(t) ? 64 : /\b(?:int16_t|uint16_t|short)\b/.test(t) ? 16 : /\b(?:int8_t|uint8_t|char)\b/.test(t) ? 8 : 32 };
+  const fnTypesAt = (idx) => {
+    const map = new Map(); let sIdx = idx, eIdx = out.length;
+    while (sIdx > 0 && !(out[sIdx].indent === 0 && out[sIdx].code === '{')) sIdx--;
+    for (let k = idx + 1; k < out.length; k++) if (out[k].indent === 0 && out[k].code === '}') { eIdx = k; break; }
+    for (let k = Math.max(0, sIdx - 3); k < sIdx; k++) { const pm = /\(([^)]*)\)/.exec(out[k].code); if (pm) for (const a of pm[1].split(',')) { const am = /^\s*(.+?)\b([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(a.trim()); const ti = am && !am[1].includes('*') ? parseTy(am[1]) : null; if (ti) map.set(am[2], ti); } }
+    for (let k = sIdx + 1; k < idx; k++) { const dm = out[k].indent === 1 && !out[k].blank && !out[k].removed ? /^([A-Za-z_][A-Za-z0-9_\s]+?)\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*[^,;]+)?(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*[^,;]+)?)*)\s*;/.exec(out[k].code) : null; const ti = dm && !dm[1].includes('*') ? parseTy(dm[1]) : null; if (ti) for (const part of dm[2].split(',')) { const nm = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part); if (nm) map.set(nm[1], ti); } }
+    return { map, sIdx, eIdx };
+  };
 
   for (let w = 3; w < out.length; w++) {
     const head = out[w];
     if (head.blank || head.removed) continue;
-    const isWhile1 = head.code === 'while (1) {';
+    const isWhile1 = /^while\s*\(\s*1\s*\)\s*\{$/.test(head.code);
     const isDo = head.code === 'do {';
-    if (!isWhile1 && !isDo) continue;
-    const ind = head.indent;
-
-    // Find matching closing brace at the same indent
-    let cl = -1;
-    for (let k = w + 1; k < out.length; k++) {
+    const isAllmanDo = head.code === 'do' && w + 1 < out.length && out[w + 1].indent === head.indent && out[w + 1].code === '{';
+    if (!isWhile1 && !isDo && !isAllmanDo) continue;
+    const ind = head.indent, loopBodyStart = isAllmanDo ? w + 2 : w + 1;
+    let cl = -1, whileRecIdx = -1;
+    for (let k = loopBodyStart; k < out.length; k++) {
       if (out[k].blank || out[k].removed) continue;
       if (out[k].indent < ind) break;
-      if (out[k].indent === ind) {
-        if (isWhile1 && out[k].code === '}') { cl = k; break; }
-        if (isDo && /^\}\s*while\s*\(/.test(out[k].code)) { cl = k; break; }
-      }
+      if (out[k].indent !== ind) continue;
+      if (isWhile1 && out[k].code === '}') { cl = k; break; }
+      if (isDo && /^\}\s*while\s*\(/.test(out[k].code)) { cl = k; whileRecIdx = k; break; }
+      if (isAllmanDo && out[k].code === '}' && k + 1 < out.length && out[k + 1].indent === ind && /^while\s*\(/.test(out[k + 1].code)) { cl = k; whileRecIdx = k + 1; break; }
     }
     if (cl < 0) continue;
 
-    // Preceding init: `v = x + C;` (or `v = (x + C);`)
     const initRec = out[w - 1];
     if (!initRec || initRec.blank || initRec.removed || initRec.indent !== ind) continue;
     const initM = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+);$/.exec(initRec.code);
     if (!initM) continue;
-    const V = initM[1];
-    const initRaw = initM[2].trim();
+    const V = initM[1], initRaw = initM[2].trim();
     let initClean = initRaw; while (initClean.startsWith('(') && initClean.endsWith(')') && matchParen(initClean, 0) === initClean.length - 1) initClean = initClean.slice(1, -1).trim();
-    const addM = /^([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(\d+)$/.exec(initClean);
-    if (!addM) continue;
-    const X = addM[1];
-    const C = Number(addM[2]);
-    if (!(C > 0)) continue;
-
-    // Preceding guard: `if ((int32_t)? X < G) return ...;`
-    const guardRet = out[w - 2];
-    const guardIf = out[w - 3];
-    if (!guardIf || !guardRet || guardIf.blank || guardRet.blank) continue;
-    if (guardIf.indent !== ind || guardRet.indent !== ind + 1 || !/^return\b/.test(guardRet.code)) continue;
+    const addM = /^([A-Za-z_][A-Za-z0-9_]*)(?:\s*\+\s*(\d+))?$/.exec(initClean);
+    if (!addM || (addM[2] !== undefined && !(Number(addM[2]) > 0))) continue;
+    const X = addM[1], C = addM[2] ? Number(addM[2]) : 0, guardRet = out[w - 2], guardIf = out[w - 3];
+    if (!guardIf || !guardRet || guardIf.blank || guardRet.blank || guardIf.indent !== ind || guardRet.indent !== ind + 1 || !/^return\b/.test(guardRet.code)) continue;
     const guardM = /^if\s*\(\s*(?:\(\s*(?:int32_t|int)\s*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(<|<=)\s*(-?\d+)\s*\)$/.exec(guardIf.code);
     if (!guardM || guardM[1] !== X) continue;
     const G = guardM[2] === '<' ? Number(guardM[3]) : Number(guardM[3]) + 1;
-
-    let step = null;
-    let castPrefix = '';
-    let B = null;
-    let innerEnd = -1;
-    let exitRetRec = null;
-
+    let step = null, castPrefix = '', B = null, boundLiteral = null, innerEnd = -1, exitRetRec = null;
     if (isWhile1) {
       if (cl - w < 4) continue;
-      const decRec = out[cl - 3];
-      const exitIfRec = out[cl - 2];
-      const retRec = out[cl - 1];
-      if (decRec.indent !== ind + 1 || exitIfRec.indent !== ind + 1 || retRec.indent !== ind + 2) continue;
-      if (!/^return\b/.test(retRec.code)) continue;
-      step = parseDec(decRec.code, V);
-      if (!(step > 0)) continue;
+      const decRec = out[cl - 3], exitIfRec = out[cl - 2], retRec = out[cl - 1];
+      if (decRec.indent !== ind + 1 || exitIfRec.indent !== ind + 1 || retRec.indent !== ind + 2 || !/^return\b/.test(retRec.code)) continue;
+      step = parseDec(decRec.code, V); if (!(step > 0)) continue;
       const exitM = new RegExp(`^if\\s*\\(\\s*(\\(\\s*(?:int32_t|int)\\s*\\)\\s*)?${V}\\s*(<|<=)\\s*(-?\\d+)\\s*\\)$`).exec(exitIfRec.code);
       if (!exitM) continue;
       castPrefix = exitM[1] ? exitM[1].replace(/\s+/g, '') : '';
-      B = exitM[2] === '<' ? Number(exitM[3]) : Number(exitM[3]) + 1;
-      innerEnd = cl - 3;
-      exitRetRec = retRec;
+      boundLiteral = Number(exitM[3]); B = exitM[2] === '<' ? boundLiteral : boundLiteral + 1;
+      innerEnd = cl - 3; exitRetRec = retRec;
     } else {
-      if (cl - w < 2) continue;
-      const decRec = out[cl - 1];
-      if (decRec.indent !== ind + 1) continue;
-      step = parseDec(decRec.code, V);
-      if (!(step > 0)) continue;
-      const whileM = new RegExp(`^\\}\\s*while\\s*\\(\\s*(\\(\\s*(?:int32_t|int)\\s*\\)\\s*)?${V}\\s*(>=|>)\\s*(-?\\d+)\\s*\\);$`).exec(out[cl].code);
+      if (cl - loopBodyStart < 1) continue;
+      const decRec = out[cl - 1]; if (decRec.indent !== ind + 1) continue;
+      step = parseDec(decRec.code, V); if (!(step > 0)) continue;
+      const whileM = new RegExp(`^${isAllmanDo ? '' : '\\}\\s*'}while\\s*\\(\\s*(\\(\\s*(?:int32_t|int)\\s*\\)\\s*)?${V}\\s*(>=|>)\\s*(-?\\d+)\\s*\\);$`).exec(out[whileRecIdx].code);
       if (!whileM) continue;
       castPrefix = whileM[1] ? whileM[1].replace(/\s+/g, '') : '';
-      B = whileM[2] === '>=' ? Number(whileM[3]) : Number(whileM[3]) + 1;
+      boundLiteral = Number(whileM[3]); B = whileM[2] === '>=' ? boundLiteral : boundLiteral + 1;
       innerEnd = cl - 1;
     }
 
     if (B == null || B > G + C) continue;
-
-    // Ensure inner body has no continue/break/goto and never writes V
-    let safe = true;
-    for (let k = w + 1; k < innerEnd; k++) {
-      const r = out[k];
-      if (r.blank || r.removed) continue;
-      if (/\b(?:continue|break|goto)\b/.test(r.code) || writesAnywhere(r.code, V)) {
-        safe = false;
-        break;
-      }
-    }
+    const { map: tyMap, sIdx, eIdx } = fnTypesAt(w), tx = tyMap.get(X), tv = tyMap.get(V), gCast = /\(\s*(?:int32_t|int)\s*\)/.test(guardIf.code);
+    if (!tx || !tv || tx.signed !== tv.signed || tx.bits !== tv.bits || (C > 0 && !tx.signed) || (gCast || tx.signed) !== (Boolean(castPrefix) || tv.signed) || (gCast ? 32 : tx.bits) !== (castPrefix ? 32 : tv.bits)) continue;
+    // C's unsigned conversion makes > -1 inequivalent to >= 0.
+    const guardLiteral = Number(guardM[3]); if (![guardLiteral, boundLiteral, G, B, C, step].every(Number.isSafeInteger)) continue;
+    const effectiveUnsigned = !castPrefix && !tv.signed && tv.bits >= 32;
+    if (effectiveUnsigned && (guardLiteral < 0 || boundLiteral < 0 || [guardLiteral, boundLiteral, G, B].some((n) => n > 0x7fffffff))) continue;
+    const addrRe = new RegExp(`&\\s*${V}\\b`); let safe = true;
+    for (let k = sIdx; k < eIdx && safe; k++) if (!out[k].removed && addrRe.test(out[k].code)) safe = false;
+    for (let k = loopBodyStart; k < innerEnd && safe; k++) { const r = out[k]; if (!r.blank && !r.removed && (/\b(?:continue|break|goto)\b/.test(r.code) || writesAnywhere(r.code, V))) safe = false; }
     if (!safe) continue;
-
     initRec.removed = true;
-    head.code = `for (${V} = ${initRaw}; ${castPrefix}${V} >= ${B}; ${V} -= ${step}) {`;
-    if (isWhile1) {
-      out[cl - 3].removed = true;
-      out[cl - 2].removed = true;
-      out[cl - 1].removed = true;
-      out.splice(cl + 1, 0, { ...exitRetRec, indent: ind, removed: false });
+    const forHeader = /^if\s*\(\s/.test(guardIf.code) ? `for ( ${V} = ${initRaw}; ${castPrefix}${V} >= ${B}; ${V} -= ${step} )` : `for (${V} = ${initRaw}; ${castPrefix}${V} >= ${B}; ${V} -= ${step})`;
+    if (isAllmanDo) {
+      head.code = forHeader; out[cl - 1].removed = true; out[whileRecIdx].removed = true; w = whileRecIdx;
     } else {
-      out[cl - 1].removed = true;
-      out[cl].code = '}';
+      head.code = `${forHeader} {`;
+      if (isWhile1) { out[cl - 3].removed = true; out[cl - 2].removed = true; out[cl - 1].removed = true; out.splice(cl + 1, 0, { ...exitRetRec, indent: ind, removed: false }); }
+      else { out[cl - 1].removed = true; out[cl].code = '}'; }
+      w = cl;
     }
-    w = cl;
   }
   return out.filter((r) => !r.removed);
 }
@@ -3959,7 +3940,21 @@ function idaStyleCore(lines, options) {
   const wasmOpts = dwarfStackVars && !options?.dwarfStackVars
     ? { ...options, dwarfStackVars }
     : options;
-  const wasmRes = hasAllmanStateMachine ? undefined : idaStyleCoreWasm(lines, wasmOpts, {
+  let wasmInputLines = lines;
+  if (!hasAllmanStateMachine && rawLinesArr.some((l) => lineText(l).includes('__hex_stack_frame')) && rawLinesArr.some((l) => /\blocal_sp_[0-9A-Fa-f]+\b/.test(lineText(l)))) {
+    const preObj = lines.some((x) => x !== null && typeof x === 'object'), preIndent = preObj ? 4 : detectIndentUnit(lines);
+    const preRecs = lines.map((l) => recFromLine(l, preIndent));
+    const pSig = findSignature(preRecs);
+    let pOpen = pSig >= 0 ? (preRecs[pSig].code.trimEnd().endsWith('{') ? pSig : pSig + 1) : -1;
+    while (pOpen >= 0 && pOpen < preRecs.length && preRecs[pOpen].blank) pOpen++;
+    const pClose = pOpen >= 0 && preRecs[pOpen]?.code.trimEnd().endsWith('{') ? preRecs.findLastIndex((r, i) => i > pOpen && !r.blank && r.code === '}' && r.indent === preRecs[pSig].indent) : -1;
+    if (pClose >= 0) {
+      const preBody = preRecs.slice(pOpen + 1, pClose);
+      const demoted = demoteAliasedStackSlots(preBody, preRecs[pSig].indent + 1);
+      if (demoted !== preBody) wasmInputLines = [...preRecs.slice(0, pOpen + 1), ...demoted, ...preRecs.slice(pClose)].map((r) => recToLine(r, preObj));
+    }
+  }
+  const wasmRes = hasAllmanStateMachine ? undefined : idaStyleCoreWasm(wasmInputLines, wasmOpts, {
     applyStringAt: (body, opts) => {
       applyStringAtToBody(body, opts);
       return body;
@@ -3991,6 +3986,11 @@ function idaStyleCore(lines, options) {
     ) {
       const infOut = idaPointersMod.inferParamStructsOnLines(outWasm, wasmOpts);
       if (Array.isArray(infOut)) outWasm = infOut;
+    }
+    if (Array.isArray(outWasm) && options?.structure !== false && outWasm.some((l) => /^\s*do(?:\s*\{)?\s*$/.test(lineText(l)))) {
+      const postObj = outWasm.some((x) => x !== null && typeof x === 'object'), postIndent = postObj ? 4 : detectIndentUnit(outWasm);
+      const postRecs = outWasm.map((l) => recFromLine(l, postIndent)), structuredPost = structureGuardedCountdownLoops(postRecs);
+      if (structuredPost.length !== postRecs.length || structuredPost.some((r, idx) => r !== postRecs[idx])) outWasm = structuredPost.map((r) => recToLine(r, postObj));
     }
     return outWasm;
   }
