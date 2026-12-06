@@ -993,7 +993,7 @@ function instructionWordCoherenceFailure(instruction, mnemonic) {
 }
 
 function finalizeLiftedEffects(instruction, mnemonic, result, familyContext) {
-  if (result.completeness !== 'partial') {
+  if (result.completeness !== 'partial' && result.metadata?.targetEncodingVerified !== false) {
     const wordFailure = instructionWordCoherenceFailure(instruction, mnemonic);
     if (wordFailure) {
       return createArm64EffectContext(instruction, familyContext).partial(wordFailure, ['registers','flags','memory','other']);

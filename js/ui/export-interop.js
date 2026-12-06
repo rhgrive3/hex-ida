@@ -300,6 +300,8 @@ export function exportCHeader(model = {}, options = {}) {
     return `${typeStr} ${ident}`;
   };
   const naturalAlignOf = (typeStr, fallbackSize) => {
+    if (/\*/.test(typeStr)) return 8;
+    const base = typeStr.replace(/\[[^\]]*\]/g, '').trim();
     if (/\b(?:uint64_t|int64_t|double|uintptr_t|intptr_t|size_t|ssize_t|long)\b/.test(base)) return 8;
     if (/\b(?:uint16_t|int16_t|short)\b/.test(base)) return 2;
     if (/\b(?:uint8_t|int8_t|char|bool|_Bool)\b/.test(base)) return 1;
