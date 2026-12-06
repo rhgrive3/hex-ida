@@ -4269,13 +4269,10 @@ export function closeFunctionOutput(result, options = {}) {
   const render = typeof safeOptions.render === 'function' ? safeOptions.render : renderedText;
   const lines = result.lines.filter((item, idx) => {
     if (item?.kind !== 'decl' || !/\bstack_chk_guard\b/.test(String(item.text ?? '')) || /^\s*extern\b/.test(String(item.text ?? ''))) return true;
-    // Only remove an uninitialized, top-level scalar declarator.
-    // Commas in an initializer, call or array declarator are not separators.
+    // Only remove an uninitialized, top-level scalar declarator (commas in an initializer, call or array are not separators).
     const decl = String(item.text).match(/^(\s*(?:uint32_t|uint64_t|uint32|uint64|int32_t|int64_t|uintptr_t)\s+)([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*;\s*$/);
-    if (!decl) return true;
-    const names = decl[2].split(',').map((x) => x.trim()).filter((x) => x !== 'stack_chk_guard');
-    if (names.length === 0) return false;
-    if (names.length !== decl[2].split(',').length) item.text = decl[1] + names.join(', ') + ';';
+    if (!decl) return true; const names = decl[2].split(',').map((x) => x.trim()).filter((x) => x !== 'stack_chk_guard');
+    if (names.length === 0) return false; if (names.length !== decl[2].split(',').length) item.text = decl[1] + names.join(', ') + ';';
     return true;
   });
   const sigIndex = lines.findIndex((item) => item?.kind === 'sig');
