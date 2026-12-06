@@ -33,6 +33,7 @@ import {
   mergeChunkShapeScans,
   computeWaveConcurrency,
 } from './scan-planner.js';
+import { recordFallback } from './core/wasm-telemetry.js';
 
 /*
  * Per-architecture inputs to the shared semantic-function route.
@@ -176,7 +177,7 @@ function isPoolNonFallbackError(error) {
 
 function cancelJobList(jobs) {
   for (const job of jobs) {
-    try { job?.cancel?.(); } catch { /* best effort */ }
+    try { job?.cancel?.(); } catch { recordFallback('backend:catch_L179'); /* best effort */ }
   }
 }
 
@@ -374,7 +375,7 @@ export class Backend {
         worker.onmessage = null;
         worker.onerror = null;
         worker.onmessageerror = null;
-        try { worker.terminate(); } catch {}
+        try { worker.terminate(); } catch { recordFallback('backend:catch_L377'); }
         this._platformWorker = null;
         const error = workerFailureError('platform', event, 'The analysis worker failed.');
         this._rejectWorkerPending('platform', error);
@@ -427,7 +428,7 @@ export class Backend {
     worker.onmessage = null;
     worker.onerror = null;
     worker.onmessageerror = null;
-    try { worker.terminate(); } catch {}
+    try { worker.terminate(); } catch { recordFallback('backend:catch_L430'); }
     if (workerName === 'legacy') this._legacyWorker = null;
     else if (workerName === 'platform') this._platformWorker = null;
   }
@@ -648,7 +649,7 @@ export class Backend {
     };
     const cancelSpeculativeLegacy = () => {
       if (speculativeLegacyReq) {
-        try { speculativeLegacyReq.cancel?.(); } catch { /* best effort */ }
+        try { speculativeLegacyReq.cancel?.(); } catch { recordFallback('backend:catch_L651'); /* best effort */ }
         speculativeLegacyReq = null;
         speculativeLegacyOutcome = null;
       }
@@ -824,7 +825,7 @@ export class Backend {
         if (finished) return;
         finished = true;
         if (this._archProbeWorker === worker) this._archProbeWorker = null;
-        try { worker.terminate(); } catch { /* best effort */ }
+        try { worker.terminate(); } catch { recordFallback('backend:catch_L822'); /* best effort */ }
         resolve(value);
       };
       this._archProbeFinish = finish;
@@ -862,9 +863,9 @@ export class Backend {
     if (!pending) return false;
     this.pending.delete(requestId);
     if (typeof pending.onCancel === 'function') {
-      try { pending.onCancel(); } catch { /* local settlement is authoritative */ }
+      try { pending.onCancel(); } catch { recordFallback('backend:catch_L860'); /* local settlement is authoritative */ }
     } else {
-      try { this._worker(pending.workerName).postMessage({ t: 'cancel', requestId, epoch: pending.transportEpoch }); } catch { /* local settlement is authoritative */ }
+      try { this._worker(pending.workerName).postMessage({ t: 'cancel', requestId, epoch: pending.transportEpoch }); } catch { recordFallback('backend:catch_L862'); /* local settlement is authoritative */ }
     }
     pending.reject(cancelledRequestError());
     return true;
@@ -923,7 +924,7 @@ export class Backend {
       assertCurrent();
       if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
     } catch (error) {
-      try { platformReq?.cancel?.(); } catch { /* best effort */ }
+      try { platformReq?.cancel?.(); } catch { recordFallback('backend:catch_L921'); /* best effort */ }
       throw error;
     }
     if (!normalizedOutcome) {
@@ -1115,7 +1116,7 @@ export class Backend {
         signal:controller.signal,
         onProgress:(progress) => {
           for (const waiter of flight.waiters) {
-            try { waiter.onProgress?.(progress); } catch { /* progress observers cannot own the producer */ }
+            try { waiter.onProgress?.(progress); } catch { recordFallback('backend:catch_L1113'); /* progress observers cannot own the producer */ }
           }
         },
       }).then((result) => {
@@ -1258,7 +1259,7 @@ export class Backend {
         try {
           if (typeof child.cancel === 'function') child.cancel();
           else if (typeof child === 'function') child();
-        } catch { /* best effort */ }
+        } catch { recordFallback('backend:catch_L1256'); /* best effort */ }
       }
     };
 
@@ -1273,7 +1274,7 @@ export class Backend {
       try {
         if (typeof child.cancel === 'function') child.cancel();
         else if (typeof child === 'function') child();
-      } catch { /* best effort */ }
+      } catch { recordFallback('backend:catch_L1271'); /* best effort */ }
     };
 
     const finishResolve = (value) => {
@@ -1442,7 +1443,7 @@ export class Backend {
         const done = Math.min(totalBytes, Math.floor(stage1Done * 0.2 + stage2Done * 0.8));
         try {
           handler({ t: 'scanProgress', requestId: outerId, epoch: transportEpoch, done, all: totalBytes, hits });
-        } catch { /* progress observers cannot own the producer */ }
+        } catch { recordFallback('backend:catch_L1440'); /* progress observers cannot own the producer */ }
       };
 
       // Stage 1: parallel local backward loop kills + cross-chunk forward targets
@@ -1773,7 +1774,7 @@ export class Backend {
         }
         try {
           handler({ t: 'scanProgress', requestId: outerId, epoch: transportEpoch, done: Math.min(totalBytes, Math.floor(done)), all: totalBytes, hits });
-        } catch { /* progress observers cannot own the producer */ }
+        } catch { recordFallback('backend:catch_L1771'); /* progress observers cannot own the producer */ }
       };
 
       const shapeResults = new Array(chunks.length).fill(null);
@@ -2071,19 +2072,19 @@ export class Backend {
       pending.cleanup?.();
       try {
         this._disasmWorker?.postMessage({ t: 'cancel', id });
-      } catch {}
+      } catch { recordFallback('backend:catch_L2069'); }
       pending.reject(cancelledRequestError('disassembly cancelled'));
     };
     const signal = decodeContext.signal;
     if (signal && this._disasmPending.has(id)) {
       const onAbort = () => promise.cancel();
       cleanupSignal = () => {
-        try { signal.removeEventListener?.('abort', onAbort); } catch {}
+        try { signal.removeEventListener?.('abort', onAbort); } catch { recordFallback('backend:catch_L2076'); }
       };
       try {
         signal.addEventListener?.('abort', onAbort, { once: true });
         if (signal.aborted) onAbort();
-      } catch {}
+      } catch { recordFallback('backend:catch_L2081'); }
     }
     return promise;
   }
@@ -2129,11 +2130,11 @@ export class Backend {
       pending.reject(failure);
     }
     if (this._scanPool) {
-      try { this._scanPool.dispose(); } catch { /* best effort */ }
+      try { this._scanPool.dispose(); } catch { recordFallback('backend:catch_L2127'); /* best effort */ }
       this._scanPool = null;
     }
     for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (worker) { try { worker.terminate(); } catch { /* best effort */ } }
+      if (worker) { try { worker.terminate(); } catch { recordFallback('backend:catch_L2131'); /* best effort */ } }
     }
     this._legacyWorker = null;
     this._platformWorker = null;

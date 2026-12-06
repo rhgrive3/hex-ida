@@ -8,6 +8,8 @@
  * Never persists raw binary bytes or derived analysis caches.
  */
 
+import { recordFallback } from '../core/wasm-telemetry.js';
+
 export const DELTA_SESSION_FORMAT = 'hex-delta-session';
 export const DELTA_SESSION_VERSION = 2;
 export const SUPPORTED_DELTA_VERSIONS = new Set([1, 2]);
@@ -739,10 +741,10 @@ export class BookmarkStore {
 
   _notify(event) {
     if (typeof this.onChange === 'function') {
-      try { this.onChange(event); } catch { /* observer isolation */ }
+      try { this.onChange(event); } catch { recordFallback('delta-session:catch_L736'); /* observer isolation */ }
     }
     for (const fn of this._listeners) {
-      try { fn(event); } catch { /* observer isolation */ }
+      try { fn(event); } catch { recordFallback('delta-session:catch_L739'); /* observer isolation */ }
     }
   }
 
@@ -928,12 +930,12 @@ export class DeltaSessionStore {
       request.onsuccess = () => {
         const db = request.result;
         if (settled) {
-          try { db.close?.(); } catch { /* ignore */ }
+          try { db.close?.(); } catch { recordFallback('delta-session:catch_L925'); /* ignore */ }
           return;
         }
         settled = true;
         db.onversionchange = () => {
-          try { db.close?.(); } catch { /* ignore */ }
+          try { db.close?.(); } catch { recordFallback('delta-session:catch_L930'); /* ignore */ }
           this.dbPromise = null;
         };
         resolve(db);
@@ -999,7 +1001,7 @@ export class DeltaSessionStore {
         totalBytes += bytes;
         entries.push({ storageKey: k, deltaKey: k.slice(LS_PREFIX.length), bytes });
       }
-    } catch { /* ignore */ }
+    } catch { recordFallback('delta-session:catch_L996'); /* ignore */ }
     return { totalBytes, entries };
   }
 
@@ -1039,7 +1041,7 @@ export class DeltaSessionStore {
 
     while (currentTotal + bytes > this.maxTotalBytes && evictable.length > 0) {
       const victim = evictable.shift();
-      try { this.localStorage.removeItem(victim.storageKey); } catch { /* ignore */ }
+      try { this.localStorage.removeItem(victim.storageKey); } catch { recordFallback('delta-session:catch_L1036'); /* ignore */ }
       currentTotal -= victim.bytes;
       evictedKeys.add(victim.deltaKey);
     }
@@ -1067,7 +1069,7 @@ export class DeltaSessionStore {
           return false;
         }
         const victim = evictable.shift();
-        try { this.localStorage.removeItem(victim.storageKey); } catch { /* ignore */ }
+        try { this.localStorage.removeItem(victim.storageKey); } catch { recordFallback('delta-session:catch_L1064'); /* ignore */ }
         evictedKeys.add(victim.deltaKey);
       }
     }
@@ -1080,7 +1082,7 @@ export class DeltaSessionStore {
     if (nextRecents.length > this.maxRecents) {
       const overflow = nextRecents.splice(this.maxRecents);
       for (const old of overflow) {
-        try { this.localStorage.removeItem(this._lsKey(old.deltaKey)); } catch { /* ignore */ }
+        try { this.localStorage.removeItem(this._lsKey(old.deltaKey)); } catch { recordFallback('delta-session:catch_L1077'); /* ignore */ }
       }
     }
 
@@ -1123,7 +1125,7 @@ export class DeltaSessionStore {
         if (filtered.length !== lsRecents.length) {
           this._writeLsRecents(filtered);
         }
-      } catch { /* best-effort localStorage sync */ }
+      } catch { recordFallback('delta-session:catch_L1120'); /* best-effort localStorage sync */ }
     };
     dropLocalStorageKeys([deltaKey]);
 
@@ -1152,7 +1154,7 @@ export class DeltaSessionStore {
         await txDone(pruneTx);
         dropLocalStorageKeys(prunedKeys);
       }
-    } catch { /* best-effort pruning */ }
+    } catch { recordFallback('delta-session:catch_L1149'); /* best-effort pruning */ }
 
     this.lastError = null;
     return true;
@@ -1197,7 +1199,7 @@ export class DeltaSessionStore {
       if (db) {
         try {
           return await this._saveIndexedDB(db, cleanKey, storageRecord, recentEntry);
-        } catch {
+        } catch { recordFallback('delta-session:catch_L1194');
           // Fall back to localStorage if IDB transaction fails.
         }
       }
@@ -1225,7 +1227,7 @@ export class DeltaSessionStore {
         if (raw && raw.format === DELTA_SESSION_FORMAT && SUPPORTED_DELTA_VERSIONS.has(raw.version)) {
           idbRecord = hydrateDeltaRecord(raw);
         }
-      } catch {
+      } catch { recordFallback('delta-session:catch_L1222');
         // Fall through to localStorage fallback.
       }
     }
@@ -1240,11 +1242,11 @@ export class DeltaSessionStore {
           if (parsed && !hasForbiddenJsonKeys(parsed) && parsed.format === DELTA_SESSION_FORMAT && SUPPORTED_DELTA_VERSIONS.has(parsed.version)) {
             lsRecord = hydrateDeltaRecord(parsed);
           } else {
-            try { this.localStorage.removeItem(lsKey); } catch { /* ignore */ }
+            try { this.localStorage.removeItem(lsKey); } catch { recordFallback('delta-session:catch_L1237'); /* ignore */ }
           }
         }
       } catch {
-        try { this.localStorage.removeItem(lsKey); } catch { /* ignore */ }
+        try { this.localStorage.removeItem(lsKey); } catch { recordFallback('delta-session:catch_L1241'); /* ignore */ }
         lsRecord = null;
       }
     }
@@ -1268,7 +1270,7 @@ export class DeltaSessionStore {
           tx.objectStore(RECENTS_STORE).delete(cleanKey);
           await txDone(tx);
           removed = true;
-        } catch { /* fall through */ }
+        } catch { recordFallback('delta-session:catch_L1265'); /* fall through */ }
       }
       if (this.localStorage) {
         try {
@@ -1276,7 +1278,7 @@ export class DeltaSessionStore {
           const recents = this._readLsRecents().filter((r) => r.deltaKey !== cleanKey);
           this._writeLsRecents(recents);
           removed = true;
-        } catch { /* ignore */ }
+        } catch { recordFallback('delta-session:catch_L1273'); /* ignore */ }
       }
       return removed;
     };
@@ -1334,7 +1336,7 @@ export class DeltaSessionStore {
           tx.objectStore(RECENTS_STORE).clear();
           await txDone(tx);
           cleared = true;
-        } catch { /* fall through */ }
+        } catch { recordFallback('delta-session:catch_L1331'); /* fall through */ }
       }
       if (this.localStorage) {
         try {
@@ -1345,7 +1347,7 @@ export class DeltaSessionStore {
           }
           for (const k of toDelete) this.localStorage.removeItem(k);
           cleared = true;
-        } catch { /* ignore */ }
+        } catch { recordFallback('delta-session:catch_L1342'); /* ignore */ }
       }
       return cleared;
     };
