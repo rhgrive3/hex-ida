@@ -1,4 +1,5 @@
 import { GOALS, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
+import { createPeripheralOwnerCheck } from './purpose-scope.js';
 import { vendorOf, vendorInText, vendorConflicts, classFromSymbol } from './vendors.js';
 
 export const REASON = {
@@ -25,6 +26,35 @@ const SHORT_CMP_ASSERT_RE = /^[A-Za-z_][\w.()\[\]\s]*\s*(?:>=|<=|!=|==|<|>)\s*(?
 const STUB_LIBC_RE = /^_+(?:exp|exp2|exp10|expm1|frexp|ldexp|log|log2|log10|pow|sin|cos|tan|sqrt|floor|ceil|fabs|malloc|calloc|realloc|free|memcpy|memmove|memset|strlen|strcmp|printf|snprintf|abort|exit)$/;
 const STUB_RUNTIME_RE = /^_+(?:objc_|swift_)/;
 const STUB_SWIFT_META_RE = /^_?\$s.*(?:Ma|Md|Mn|Ml|vw|vM|WT|Wl)$/;
+
+function purposeScope(goal) {
+  const isPeripheralOwner = createPeripheralOwnerCheck(goal);
+  const symbolOwners = new Map();
+  const isPeripheralSymbol = (name) => {
+    if (!name) return false;
+    let peripheral = symbolOwners.get(name);
+    if (peripheral === undefined) {
+      peripheral = isPeripheralOwner(classFromSymbol(name));
+      symbolOwners.set(name, peripheral);
+    }
+    return peripheral;
+  };
+  const symbols = new Map();
+  const symbolRole = (name) => {
+    let role = symbols.get(name);
+    if (role === undefined) {
+      // numericSymbolRole parses ObjC and mangled C++; for an already
+      // demangled callable, isolate the leaf before evaluating its role.
+      const cxxHead = name.includes('::') ? name.split('(', 1)[0] : '';
+      const cxxLeaf = cxxHead.slice(cxxHead.lastIndexOf('::') + 2);
+      const leaf = /^[A-Za-z_][A-Za-z0-9_]*$/.test(cxxLeaf) ? cxxLeaf : name;
+      role = isPeripheralSymbol(name) ? 'non-value' : numericSymbolRole(goal, leaf);
+      symbols.set(name, role);
+    }
+    return role;
+  };
+  return { isPeripheralOwner, isPeripheralSymbol, symbolRole };
+}
 
 export function reasonKind(code) { return Object.hasOwn(KIND_OF, code) ? KIND_OF[code] : 'inference'; }
 export function scoreToConfidence(score) { return score > 0 ? 1 - Math.exp(-score / 45) : 0; }
@@ -543,6 +573,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     ? ctx.normalizedRenames
     : buildNormalizedRenames(symbols);
 
+  const { isPeripheralOwner, isPeripheralSymbol, symbolRole } = purposeScope(goal);
   const vendorCache = (ctx && ctx.vendors === vendors) ? ctx.vendorCache : new Map();
   const getVendor = (name) => {
     let v = vendorCache.get(name);
@@ -839,7 +870,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const m = matchName(goal, name, normName);
       if (!m) return;
       const isStub = STUB_LIBC_RE.test(name) || STUB_RUNTIME_RE.test(name) || STUB_SWIFT_META_RE.test(name);
-      const role = isStub ? 'non-value' : numericSymbolRole(goal, name);
+      const role = isStub ? 'non-value' : symbolRole(name);
       const roleRank = isStub ? 0 : (role === 'value' ? 2 : role === 'neutral' ? 1 : 0);
       const roleMult = isStub ? 0.2 : (role === 'value' ? 1.6 : role === 'non-value' ? 0.4 : 1);
       const mutInfo = symbolMutationKind(name);
@@ -961,7 +992,8 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         const v = getVendor(owner);
         const isVendor = !!v;
         const vendorConflict = !!(v && vendorConflicts(goal.id, v));
-        const hit = { owner, m, vendor: v, isVendor, vendorConflict, effScore: m.score, bucket };
+        const roleMult = isPeripheralOwner(owner) ? 0.4 : 1;
+        const hit = { owner, m, vendor: v, isVendor, vendorConflict, effScore: m.score * roleMult, bucket };
         matchedClassMap.set(owner, hit);
         if (bucket.primaryEntries.length > 0) primaryGroups.push(hit);
       }
@@ -982,7 +1014,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
             if (!ev) continue;
             // If primaryOwner is present, do not boost via a vendor-conflicting sharedOwner.
             if (entry.primaryOwner && ev.vendorConflict) continue;
-            const effScore = ev.m.score * 0.75;
+            const effScore = ev.effScore * 0.75;
             if (
               !bestMatch
               || (ev.vendorConflict ? 1 : 0) < (bestMatch.vendorConflict ? 1 : 0)
@@ -1175,7 +1207,8 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         const v = getVendor(owner);
         const isVendor = !!v;
         const vendorConflict = !!(v && vendorConflicts(goal.id, v));
-        cached = { m, isVendor, vendorConflict };
+        const roleMult = isPeripheralOwner(owner) ? 0.4 : 1;
+        cached = { m, isVendor, vendorConflict, effScore: m.score * roleMult };
         ownerEvalCache.set(owner, cached);
         return cached;
       };
@@ -1193,7 +1226,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
               owner: entry.primaryOwner,
               m: ev.m,
               matchKind: 'primary',
-              effScore: ev.m.score,
+              effScore: ev.effScore,
               isVendor: ev.isVendor,
               vendorConflict: ev.vendorConflict,
             };
@@ -1213,7 +1246,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
               if (!ev) continue;
               // If primaryOwner is present, do not boost via a vendor-conflicting sharedOwner.
               if (entry.primaryOwner && ev.vendorConflict) continue;
-              const effScore = ev.m.score * 0.75;
+              const effScore = ev.effScore * 0.75;
               if (
                 !bestMatch
                 || (ev.vendorConflict ? 1 : 0) < (bestMatch.vendorConflict ? 1 : 0)
@@ -1314,6 +1347,12 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     }
     return false;
   };
+  const hasPeripheralScope = (c) => isPeripheralOwner(c.classOwner) || isPeripheralSymbol(c.name);
+  const peripheral = (c) => {
+    if (hasPeripheralScope(c)) return true;
+    if (c.reasons.some((r) => r.code === REASON.NAME && r.detail?.role === 'non-value')) return true;
+    return !!(c.name && symbolRole(c.name) === 'non-value');
+  };
   const tainted = (c) => {
     if (!c) return false;
     const v = vendorChecked.has(c.addr.toString()) ? (c.vendor || null) : vendorOfCandidate(c, getVendor);
@@ -1327,6 +1366,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     for (const seed of seeds) {
       const seedBaseScore = baseScores.get(seed);
       const seedTainted = tainted(seed);
+      const seedWeight = hasPeripheralScope(seed) ? 0.25 : 1;
       if (seedTainted) continue;
       let calleeNameHits = 0;
       let callerNameHits = 0;
@@ -1339,17 +1379,18 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
           const name = symbolNameAt(callee.addr);
           const existingCallee = byAddr.get(callee.addr.toString());
           const calleeTainted = existingCallee ? tainted(existingCallee) : taintedName(name, callee.addr);
+          const calleeWeight = (existingCallee ? hasPeripheralScope(existingCallee) : isPeripheralSymbol(name)) ? 0.25 : 1;
           const m = name && !calleeTainted ? matchName(goal, name) : null;
           if (m) {
             const factor = calleeNameHits === 0 ? 1 : calleeNameHits === 1 ? 0.6 : calleeNameHits === 2 ? 0.35 : 0;
             calleeNameHits++;
-            if (factor > 0) addReason(seed, REASON.CALLEE_NAME, POINTS[REASON.CALLEE_NAME] * m.score * factor, { name, addr: callee.addr, site: callee.site });
+            if (factor > 0) addReason(seed, REASON.CALLEE_NAME, POINTS[REASON.CALLEE_NAME] * m.score * factor * calleeWeight * seedWeight, { name, addr: callee.addr, site: callee.site });
           }
           if (seedBaseScore >= 9) {
             const c = candidate(callee.addr, callee.site);
             if (c && c !== seed && !c.reasons.some((r) => r.code === REASON.CALLED_BY_MATCH)) {
               const scale = seedBaseScore >= 20 ? 1 : Math.max(0.45, seedBaseScore / 20);
-              addReason(c, REASON.CALLED_BY_MATCH, POINTS[REASON.CALLED_BY_MATCH] * scale, { from: seed.addr, fromName: seed.name, site: callee.site });
+              addReason(c, REASON.CALLED_BY_MATCH, POINTS[REASON.CALLED_BY_MATCH] * scale * seedWeight * calleeWeight, { from: seed.addr, fromName: seed.name, site: callee.site });
             }
           }
         }
@@ -1360,17 +1401,18 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         const name = symbolNameAt(caller.addr);
         const existingCaller = byAddr.get(caller.addr.toString());
         const callerTainted = existingCaller ? tainted(existingCaller) : taintedName(name, caller.addr);
+        const callerWeight = (existingCaller ? hasPeripheralScope(existingCaller) : isPeripheralSymbol(name)) ? 0.25 : 1;
         const m = name && !callerTainted ? matchName(goal, name) : null;
         if (m) {
           const factor = callerNameHits === 0 ? 1 : callerNameHits === 1 ? 0.6 : callerNameHits === 2 ? 0.35 : 0;
           callerNameHits++;
-          if (factor > 0) addReason(seed, REASON.CALLER_NAME, POINTS[REASON.CALLER_NAME] * m.score * factor, { name, addr: caller.addr, site: caller.site });
+          if (factor > 0) addReason(seed, REASON.CALLER_NAME, POINTS[REASON.CALLER_NAME] * m.score * factor * callerWeight * seedWeight, { name, addr: caller.addr, site: caller.site });
         }
         if (seedBaseScore >= 9) {
           const c = candidate(caller.addr, caller.site);
           if (c && c !== seed && !c.reasons.some((r) => r.code === REASON.CALLS_MATCH)) {
             const scale = seedBaseScore >= 20 ? 1 : Math.max(0.45, seedBaseScore / 20);
-            addReason(c, REASON.CALLS_MATCH, POINTS[REASON.CALLS_MATCH] * scale, { to: seed.addr, toName: seed.name, site: caller.site });
+            addReason(c, REASON.CALLS_MATCH, POINTS[REASON.CALLS_MATCH] * scale * seedWeight * callerWeight, { to: seed.addr, toName: seed.name, site: caller.site });
           }
         }
       }
@@ -1396,9 +1438,12 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     const stats = getStats(range.start, range.end);
     c.stats = stats; c.range = range;
     if (!stats.total) continue;
-    if (expects.numeric && stats.numeric > 0) addReason(c, REASON.NUMERIC, Math.min(POINTS[REASON.NUMERIC], 4 * stats.numeric), { mul: stats.mul, div: stats.div, fmul: stats.fmul, farith: stats.farith, complete: stats.covered !== false });
-    if (expects.store && stats.store > 0) addReason(c, REASON.STORE, POINTS[REASON.STORE], { n: stats.store, complete: stats.covered !== false });
-    if (expects.compare && stats.cmp > 0) addReason(c, REASON.COMPARE, POINTS[REASON.COMPARE], { n: stats.cmp, complete: stats.covered !== false });
+    // Preserve observations but do not let a formatter's/local SDK bookkeeping
+    // writes corroborate that it updates the requested domain value.
+    const shapeWeight = peripheral(c) ? 0.25 : 1;
+    if (expects.numeric && stats.numeric > 0) addReason(c, REASON.NUMERIC, shapeWeight * Math.min(POINTS[REASON.NUMERIC], 4 * stats.numeric), { mul: stats.mul, div: stats.div, fmul: stats.fmul, farith: stats.farith, complete: stats.covered !== false });
+    if (expects.store && stats.store > 0) addReason(c, REASON.STORE, shapeWeight * POINTS[REASON.STORE], { n: stats.store, complete: stats.covered !== false });
+    if (expects.compare && stats.cmp > 0) addReason(c, REASON.COMPARE, shapeWeight * POINTS[REASON.COMPARE], { n: stats.cmp, complete: stats.covered !== false });
     if (stats.total > 1500) addReason(c, REASON.SIZE_PENALTY, POINTS[REASON.SIZE_PENALTY], { n: stats.total, complete: stats.covered !== false });
   }
 
