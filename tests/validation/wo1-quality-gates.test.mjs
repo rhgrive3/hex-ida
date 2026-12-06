@@ -160,3 +160,25 @@ _caller:
   });
   assert.equal(noClangAllowed.ok, true);
 });
+
+test('Stage Q measures the function after helper and guarded typedef preambles', () => {
+  const code = `
+#include <stdint.h>
+#ifndef HEX_A64_Q_COPY
+#define HEX_A64_Q_COPY
+static void generated_helper(void) { }
+#endif
+#ifndef HEX_USER_STRUCT
+#define HEX_USER_STRUCT
+typedef struct { uint64_t x; } hex_s_example;
+#endif
+uint64_t f(hex_s_example *a1) {
+  hex_s_example *v1 = a1;
+  return v1->x + ghost_var;
+}
+`;
+  const broken = analyzeDecompiledC(code);
+  assert.deepEqual(broken.undeclaredNames, ['ghost_var']);
+  assert.equal(broken.emptyBlocks, 0);
+  assert.equal(analyzeDecompiledC(code.replace(' + ghost_var', '')).undeclaredCount, 0);
+});

@@ -712,7 +712,7 @@ static uint32_t mba_materialize_rec(
 
 static bool extract_scaled_term(
     const IrInst* insts, uint32_t inst_count, uint32_t term_id,
-    uint32_t* out_idx, uint64_t* out_scale, bool* out_idx_signed) {
+    uint32_t* out_idx, uint64_t* out_scale, bool* out_idx_signed, bool* out_idx_unwrapped) {
   term_id = resolve_copy(insts, inst_count, term_id);
   if (term_id == kNoVal || term_id >= inst_count) return false;
   const IrInst& t = insts[term_id];
@@ -727,6 +727,7 @@ static bool extract_scaled_term(
         *out_idx = idx;
         *out_scale = 1ULL << sh;
         *out_idx_signed = was_sext;
+        *out_idx_unwrapped = was_sext || was_zext;
         return true;
       }
     }
@@ -746,6 +747,7 @@ static bool extract_scaled_term(
         *out_idx = idx;
         *out_scale = scale;
         *out_idx_signed = was_sext;
+        *out_idx_unwrapped = was_sext || was_zext;
         return true;
       }
     }
@@ -1017,6 +1019,7 @@ bool analyze_pointer_expr(
   uint32_t found_idx = kNoVal;
   uint64_t found_scale = 0ULL;
   bool found_idx_signed = false;
+  bool found_idx_unwrapped = false;
 
   // Iteratively peel OP_ADD / OP_SUB layers (up to 8 deep to stay bounded & cycle-safe).
   for (uint32_t depth = 0u; depth < 8u; ++depth) {
@@ -1051,17 +1054,20 @@ bool analyze_pointer_expr(
       uint32_t idx = kNoVal;
       uint64_t scale = 0ULL;
       bool idx_signed = false;
-      if (extract_scaled_term(insts, inst_count, ins.src1, &idx, &scale, &idx_signed)) {
+      bool idx_unwrapped = false;
+      if (extract_scaled_term(insts, inst_count, ins.src1, &idx, &scale, &idx_signed, &idx_unwrapped)) {
         found_idx = idx;
         found_scale = scale;
         found_idx_signed = idx_signed;
+        found_idx_unwrapped = idx_unwrapped;
         cur = resolve_copy(insts, inst_count, ins.src0);
         continue;
       }
-      if (extract_scaled_term(insts, inst_count, ins.src0, &idx, &scale, &idx_signed)) {
+      if (extract_scaled_term(insts, inst_count, ins.src0, &idx, &scale, &idx_signed, &idx_unwrapped)) {
         found_idx = idx;
         found_scale = scale;
         found_idx_signed = idx_signed;
+        found_idx_unwrapped = idx_unwrapped;
         cur = resolve_copy(insts, inst_count, ins.src1);
         continue;
       }
@@ -1075,6 +1081,7 @@ bool analyze_pointer_expr(
           found_idx = u1;
           found_scale = 1ULL;
           found_idx_signed = s_sext;
+          found_idx_unwrapped = true;
           cur = resolve_copy(insts, inst_count, ins.src0);
           continue;
         }
@@ -1083,6 +1090,7 @@ bool analyze_pointer_expr(
           found_idx = u0;
           found_scale = 1ULL;
           found_idx_signed = s_sext;
+          found_idx_unwrapped = true;
           cur = resolve_copy(insts, inst_count, ins.src1);
           continue;
         }
@@ -1095,6 +1103,7 @@ bool analyze_pointer_expr(
   out->index_val = found_idx;
   out->scale = found_scale;
   out->index_signed = found_idx_signed ? 1u : 0u;
+  out->index_unwrapped = found_idx_unwrapped ? 1u : 0u;
   out->field_offset = total_const_off;
 
   if (found_idx != kNoVal && has_const_off && total_const_off != 0LL) {
@@ -1129,11 +1138,17 @@ bool match_magic_div_mod(
     const uint32_t prod_id = resolve_copy(insts, inst_count, ins.src1);
     uint32_t q_id = kNoVal;
     uint64_t C = 0ULL;
-    if (x != kNoVal && match_mul_const(insts, inst_count, prod_id, kMulSubopNormal, &q_id, &C, nullptr) && C >= 2ULL) {
+    uint8_t prod_width = 0u;
+    // A W quotient is zero-extended before an X multiply. That is not a
+    // same-width remainder, even when the dividend SSA ID is shared.
+    if (x != kNoVal &&
+        match_mul_const(insts, inst_count, prod_id, kMulSubopNormal, &q_id, &C, &prod_width) &&
+        prod_width == ins.width && C >= 2ULL) {
       q_id = resolve_copy(insts, inst_count, q_id);
       if (q_id != kNoVal && q_id < inst_count) {
         const IrInst& q_ins = insts[q_id];
         if ((q_ins.op == OP_UDIV || q_ins.op == OP_SDIV) &&
+            q_ins.width == ins.width &&
             resolve_copy(insts, inst_count, q_ins.src0) == x &&
             is_const_val(insts, inst_count, q_ins.src1, C, ins.width)) {
           out->matched = 1u;
@@ -1148,6 +1163,7 @@ bool match_magic_div_mod(
         MagicDivMatch sub{};
         if (match_magic_div_mod(insts, inst_count, q_id, &sub) &&
             sub.matched && !sub.is_modulo && sub.dividend == x &&
+            sub.width == ins.width &&
             mask_width(sub.divisor, ins.width) == mask_width(C, ins.width)) {
           out->matched = 1u;
           out->is_signed = sub.is_signed;
@@ -1197,6 +1213,7 @@ bool match_magic_div_mod(
       // Subcase B1: add-x fixup before final ASR: OP_ASR(OP_ADD(hi_mul, x), post_shift)
       //             or directly OP_ADD(hi_mul, x) with post_shift == 0
       uint32_t add_candidate = main_term;
+      uint32_t add_high = kNoVal;
       uint32_t extra_post_shift = 0u;
       if (insts[main_term].op == OP_ASR) {
         uint64_t ps = 0ULL;
@@ -1218,6 +1235,7 @@ bool match_magic_div_mod(
         if (hi_node != kNoVal &&
             match_mul_shift_chain(insts, inst_count, hi_node, &raw_var, &magic, &total_shift, &is_asr, &mul_subop)) {
           add_x_fixup = true;
+          add_high = hi_node;
           total_shift += extra_post_shift;
         }
       }
@@ -1233,14 +1251,58 @@ bool match_magic_div_mod(
         // Allow sign_var to be either base_x or main_term's operand (x >> 31 or t >> 31).
         const bool var_matches = (base_x == sign_var || raw_var == sign_var || main_term == sign_var);
         if (var_matches) {
-          if (sign_w == 32u && mul_subop == kMulSubopNormal && total_shift >= 32u && total_shift <= 63u) {
+          if (sign_w == 32u && ins.width == 32u &&
+              mul_subop == kMulSubopNormal && total_shift >= 32u && total_shift <= 63u &&
+              raw_var < inst_count && insts[raw_var].op == OP_SEXT &&
+              insts[raw_var].width == 64u && insts[raw_var].imm == 32u) {
+            // Require sign propagation for the width actually observed by the
+            // result. A total shift of 32 is bit-identical in the low word.
+            bool signed_shift = false;
+            if (add_x_fixup) {
+              // The add-x proof adds the high word of the product to x
+              // modulo 2^32, then shifts that signed low word. Moving part
+              // of the shift across the addition or shifting an X-width
+              // sum would give a different result.
+              const IrInst& hi = insts[add_high];
+              const IrInst& add = insts[add_candidate];
+              const uint32_t mul_id = resolve_copy(insts, inst_count, hi.src0);
+              const bool word_asr = extra_post_shift == 0u ||
+                                    insts[main_term].width == 32u;
+              signed_shift = word_asr &&
+                  (add.width == 32u || add.width == 64u) &&
+                  (hi.op == OP_ASR || hi.op == OP_LSR) && hi.width == 64u &&
+                  total_shift == 32u + extra_post_shift &&
+                  mul_id < inst_count && insts[mul_id].op == OP_MUL &&
+                  insts[mul_id].width == 64u;
+            } else {
+              const IrInst& outer = insts[main_term];
+              const uint32_t inner_id = resolve_copy(insts, inst_count, outer.src0);
+              if (inner_id < inst_count) {
+                const IrInst& inner = insts[inner_id];
+                if (inner.op == OP_MUL) {
+                  signed_shift = outer.width == 64u && inner.width == 64u &&
+                                 (total_shift == 32u || outer.op == OP_ASR);
+                } else if (inner.op == OP_ASR || inner.op == OP_LSR) {
+                  const uint32_t mul_id = resolve_copy(insts, inst_count, inner.src0);
+                  if (mul_id < inst_count && insts[mul_id].op == OP_MUL &&
+                      insts[mul_id].width == 64u && inner.width == 64u) {
+                    signed_shift =
+                        (outer.width == 32u && (total_shift == 32u || outer.op == OP_ASR)) ||
+                        (outer.width == 64u && (total_shift == 32u || inner.op == OP_ASR));
+                  }
+                }
+              }
+            }
             const uint32_t post_shift = total_shift - 32u;
             const int64_t magic_s = sext_width(magic, 32u);
             const uint64_t magic_eff =
                 add_x_fixup ? (static_cast<uint64_t>(static_cast<uint32_t>(magic)))
                             : static_cast<uint64_t>(magic_s > 0 ? magic_s : 0LL);
             const uint64_t C = ceil_pow2_div(total_shift, magic_eff);
-            if (C >= 2ULL && verify_sdiv32(magic_s, post_shift, add_x_fixup, C)) {
+            // The input has been sign-extended for a 64-bit product. The
+            // verifier models that product only for a sign-extended magic.
+            if (signed_shift && magic == static_cast<uint64_t>(magic_s) &&
+                C >= 2ULL && verify_sdiv32(magic_s, post_shift, add_x_fixup, C)) {
               out->matched = 1u;
               out->is_signed = 1u;
               out->is_modulo = 0u;
@@ -1709,6 +1771,8 @@ void simplify_ir_expressions(
             ins.is_signed_hint = md.is_signed;
             if (outputs && outputs->magic_divs && i < outputs->magic_div_cap) {
               outputs->magic_divs[i] = md;
+            } else if (outputs && outputs->magic_divs_sparse && outputs->sparse_arena) {
+              if (!outputs->magic_divs_sparse->set(*outputs->sparse_arena, i, md, &outputs->sparse_oom)) {}
             }
             stats.magic_div_recoveries++;
             changed = true;
@@ -1742,6 +1806,8 @@ void simplify_ir_expressions(
       if (match_magic_div_mod(insts, total, i, &md) && md.matched && md.is_modulo) {
         if (outputs && outputs->magic_divs && i < outputs->magic_div_cap) {
           outputs->magic_divs[i] = md;
+        } else if (outputs && outputs->magic_divs_sparse && outputs->sparse_arena) {
+          if (!outputs->magic_divs_sparse->set(*outputs->sparse_arena, i, md, &outputs->sparse_oom)) {}
         }
         stats.magic_mod_recoveries++;
       }
@@ -1752,6 +1818,8 @@ void simplify_ir_expressions(
       if (fold_nzcv_comparison(insts, total, ins.src0, ins.subop, &fc)) {
         if (outputs && outputs->select_cmps && i < outputs->select_cmp_cap) {
           outputs->select_cmps[i] = fc;
+        } else if (outputs && outputs->select_cmps_sparse && outputs->sparse_arena) {
+          if (!outputs->select_cmps_sparse->set(*outputs->sparse_arena, i, fc, &outputs->sparse_oom)) {}
         }
         if (fc.is_const) {
           // Constant-folded select -> OP_COPY of taken arm.
@@ -1770,6 +1838,8 @@ void simplify_ir_expressions(
       if (analyze_pointer_expr(insts, total, ins.src0, ins.mem_bytes, &pai)) {
         if (outputs && outputs->ptr_accesses && i < outputs->ptr_access_cap) {
           outputs->ptr_accesses[i] = pai;
+        } else if (outputs && outputs->ptr_accesses_sparse && outputs->sparse_arena) {
+          if (!outputs->ptr_accesses_sparse->set(*outputs->sparse_arena, i, pai, &outputs->sparse_oom)) {}
         }
         if (pai.kind == PTR_EXPR_ARRAY_INDEX || pai.kind == PTR_EXPR_ARRAY_STRUCT_FIELD) {
           stats.ptr_array_matches++;
@@ -1790,6 +1860,15 @@ void simplify_ir_expressions(
           outputs->block_cmps[b] = fc;
         }
         if (fc.is_const) {
+          if (outputs && outputs->pruned_conditional_targets &&
+              b < outputs->pruned_conditional_cap) {
+            const int32_t dropped = fc.const_val ? tm.succ_false : tm.succ_true;
+            const int32_t kept = fc.const_val ? tm.succ_true : tm.succ_false;
+            if (dropped != kept && dropped >= 0 &&
+                static_cast<uint32_t>(dropped) < block_count) {
+              outputs->pruned_conditional_targets[b] = dropped;
+            }
+          }
           tm.op = TERM_BR;
           tm.succ_true = fc.const_val ? tm.succ_true : tm.succ_false;
           tm.succ_false = -1;

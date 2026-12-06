@@ -955,15 +955,16 @@ static inline bool is_compile_prelude(Str code, Str cmt) {
     }
     if (all_d) return true;
   }
-  // /^extern\s+\w+\s+__stack_chk_guard;$/
-  if (code.starts_with_c("extern") && code.n > 6u && is_ws(code.p[6]) && code.ends_with_c("__stack_chk_guard;")) {
+  // /^extern\s+\w+\s+(?:__)?stack_chk_guard;$/
+  if (code.starts_with_c("extern") && code.n > 6u && is_ws(code.p[6]) && code.ends_with_c("stack_chk_guard;")) {
     uint32_t i = 6u;
     while (i < code.n && is_ws(code.p[i])) ++i;
     uint32_t w0 = i;
     while (i < code.n && is_word(code.p[i])) ++i;
     if (i > w0 && i < code.n && is_ws(code.p[i])) {
       while (i < code.n && is_ws(code.p[i])) ++i;
-      if (code.slice(i, code.n).eq_c("__stack_chk_guard;")) return true;
+      Str tail = code.slice(i, code.n);
+      if (tail.eq_c("__stack_chk_guard;") || tail.eq_c("stack_chk_guard;")) return true;
     }
   }
   // /^typedef\b/ && !/\b(?:struct|union|enum)\b|[{(]/

@@ -306,7 +306,7 @@ static void test_magic_division_and_modulo() {
   {
     IrBuilder b;
     const uint32_t x = b.param(reg_slot_gp(0u), 32u);
-    const uint32_t xs = b.add(OP_SEXT, 64u, x);
+    const uint32_t xs = b.add(OP_SEXT, 64u, x, kNoVal, kNoVal, 32ULL);
     const uint32_t m = b.konst(0x55555556ULL, 64u);
     const uint32_t prod = b.add(OP_MUL, 64u, xs, m);
     const uint32_t sh32 = b.konst(32ULL, 64u);
@@ -325,13 +325,16 @@ static void test_magic_division_and_modulo() {
 
     CHECK(match_magic_div_mod(b.insts, b.count, rem, &md));
     CHECK(md.matched && md.is_signed && md.is_modulo && md.divisor == 3ULL);
+    // A malformed extension without a source width cannot prove signed division.
+    b.insts[xs].imm = 0ULL;
+    CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
   }
 
   // 3e. Signed 32-bit with add-x fixup: x / 7 (M = 0x92492493, post_shift = 2)
   {
     IrBuilder b;
     const uint32_t x = b.param(reg_slot_gp(0u), 32u);
-    const uint32_t xs = b.add(OP_SEXT, 64u, x);
+    const uint32_t xs = b.add(OP_SEXT, 64u, x, kNoVal, kNoVal, 32ULL);
     const uint32_t m = b.konst(0xFFFFFFFF92492493ULL, 64u);
     const uint32_t prod = b.add(OP_MUL, 64u, xs, m);
     const uint32_t sh32 = b.konst(32ULL, 64u);
@@ -347,6 +350,9 @@ static void test_magic_division_and_modulo() {
     CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
     CHECK(md.matched && md.is_signed && !md.is_modulo && md.width == 32u);
     CHECK(md.dividend == x && md.divisor == 7ULL);
+    // A malformed extension without a source width cannot prove signed division.
+    b.insts[xs].imm = 0ULL;
+    CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
   }
 
   // 3f. Signed power-of-2 division: x / 8
@@ -554,8 +560,8 @@ static void test_objc_and_swift_lowering() {
     // Call 2: objc_msgSendSuper2(obj, sel_super_addr, arg1)
     const uint32_t c_sup = b.add(OP_CALL, 64u, obj, sel_super_addr, arg1, 0x30000200ULL);
 
-    // Call 3: _objc_msgSend$initWithCoder:(obj, arg1)
-    const uint32_t c_stub = b.add(OP_CALL, 64u, obj, arg1, kNoVal, 0x30000300ULL);
+    // Call 3: ARM64 stub reserves x1; source argument is in x2.
+    const uint32_t c_stub = b.add(OP_CALL, 64u, obj, kNoVal, arg2, 0x30000300ULL);
 
     const TilAddrSymbol syms[] = {
         {0x30000100ULL, "_objc_msgSend", 13u},
@@ -612,7 +618,7 @@ static void test_objc_and_swift_lowering() {
     CHECK(lowered[2].inst_idx == c_stub && lowered[2].kind == CALL_KIND_OBJC_MSG_SEND_STUB);
     CHECK(lowered[2].selector_resolved == 1u && lowered[2].msg_arg_count == 1u);
     format_lowered_objc_call(lowered[2], &ntbl, false, buf, sizeof(buf));
-    CHECK(std::strcmp(buf, "[a1 initWithCoder:a2]") == 0);
+    CHECK(std::strcmp(buf, "[a1 initWithCoder:a3]") == 0);
   }
 
   // 6b. Swift ABI (x20=self, x21=error, x22=async) + Swift ARC retain/release recognition

@@ -138,12 +138,12 @@ test('identical, similar, and distinct ARM64 functions produce expected SimHash 
   ]);
 
   const fpAWasm = fingerprintArm64Func(funcA, WASM_OPTS);
-  const fpAJs = fingerprintArm64Func(funcA, { engine: 'js' });
+  const fpAJs = fingerprintArm64Func(funcA, { engine: 'js', simhashVersion: fpAWasm.simhashVersion });
   const fpASameWasm = fingerprintArm64Func(funcAExactStruct, WASM_OPTS);
   const fpASimWasm = fingerprintArm64Func(funcASimilar, WASM_OPTS);
-  const fpASimJs = fingerprintArm64Func(funcASimilar, { engine: 'js' });
+  const fpASimJs = fingerprintArm64Func(funcASimilar, { engine: 'js', simhashVersion: fpASimWasm.simhashVersion });
   const fpBWasm = fingerprintArm64Func(funcB, WASM_OPTS);
-  const fpBJs = fingerprintArm64Func(funcB, { engine: 'js' });
+  const fpBJs = fingerprintArm64Func(funcB, { engine: 'js', simhashVersion: fpBWasm.simhashVersion });
 
   assert.equal(fpAWasm.engine, 'wasm');
   assert.equal(fpASimWasm.engine, 'wasm');
@@ -191,7 +191,7 @@ test('single instruction, empty/short input, non-ARM64 guard, and >SCRATCH_CHUNK
   // Single instruction (RET)
   const singleBytes = packWords([INSN_RET]);
   const singleWasm = fingerprintArm64Func(singleBytes, WASM_OPTS);
-  const singleJs = fingerprintArm64Func(singleBytes, { engine: 'js' });
+  const singleJs = fingerprintArm64Func(singleBytes, { engine: 'js', simhashVersion: singleWasm.simhashVersion });
   assert.equal(singleWasm.engine, 'wasm');
   assert.equal(singleWasm.valid, true);
   assert.equal(singleWasm.insnCount, 1);
@@ -240,7 +240,7 @@ test('single instruction, empty/short input, non-ARM64 guard, and >SCRATCH_CHUNK
     dv.setUint32(off, pattern[(off >>> 2) & 3], true);
   }
   const bigWasm = fingerprintArm64Func(big, WASM_OPTS);
-  const bigJs = fingerprintArm64Func(big, { engine: 'js' });
+  const bigJs = fingerprintArm64Func(big, { engine: 'js', simhashVersion: bigWasm.simhashVersion });
   assert.equal(bigWasm.engine, 'wasm');
   assert.equal(bigWasm.valid, true);
   assert.equal(bigWasm.truncated, true);
@@ -367,7 +367,7 @@ test('randomized instruction streams maintain 100% bit-exact WASM === JS parity'
       dv.setUint32(i * 4, nextU32(), true);
     }
     const w = fingerprintArm64Func(buf, WASM_OPTS);
-    const j = fingerprintArm64Func(buf, { engine: 'js' });
+    const j = fingerprintArm64Func(buf, { engine: 'js', simhashVersion: w.simhashVersion });
     assert.equal(w.engine, 'wasm');
     assert.equal(w.simhash, j.simhash, `trial ${trial} simhash mismatch`);
     assert.equal(w.simhashLo, j.simhashLo);

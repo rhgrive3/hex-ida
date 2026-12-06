@@ -1,6 +1,7 @@
 #include "ir_types.hpp"
 #include "ir_types_internal.hpp"
 
+#include "../../abi/arm64_abi_classifier.hpp"
 #include "../../../include/hex_core/types.hpp"
 
 namespace hex {
@@ -46,6 +47,66 @@ inline uint16_t decode_mem_bit_width(const IrInst& ins) {
   }
   if ((ins.flags & HEX_IR_FLAG_WIDTH32) != 0u) return 32u;
   return 64u;
+}
+
+inline hex::abi::TypeDesc til_type_to_abi_desc(HexTypeId hid, const IrType& ty) {
+  hex::abi::TypeDesc td{};
+  if (hid == 0u || hex_type_is_none(hid) != 0u) return td;
+  const TilTypeId base_tid = hex_type_base_til(hid);
+  const uint8_t ptr_depth = hex_type_ptr_depth(hid);
+  if (ptr_depth == 0u && base_tid == TIL_TYPE_VOID) {
+    td.is_void = true;
+    return td;
+  }
+  if (ty.kind == TypeKind::PTR || ty.kind == TypeKind::FUNC || ptr_depth > 0u) {
+    td.is_pointer = hex::abi::TriBool::TRUE_VAL;
+    td.bits = 64u;
+    td.bytes = 8u;
+    td.type_name = "void*";
+    td.returns_value = true;
+    return td;
+  }
+  if (ty.kind == TypeKind::STRUCT_OFFSET && ty.struct_offset == 0 && ty.bit_width > 0u) {
+    td.is_pointer = hex::abi::TriBool::FALSE_VAL;
+    td.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+    td.bits = ty.bit_width;
+    td.bytes = (ty.bit_width + 7u) / 8u;
+    td.returns_value = true;
+    return td;
+  }
+  if (ty.kind == TypeKind::FLOAT) {
+    const uint32_t b = (ty.bit_width == 16u) ? 16u : 32u;
+    td.bits = b;
+    td.bytes = b / 8u;
+    td.type_name = (b == 16u) ? "__fp16" : "float";
+    td.returns_value = true;
+    return td;
+  }
+  if (ty.kind == TypeKind::DOUBLE) {
+    td.bits = 64u;
+    td.bytes = 8u;
+    td.type_name = "double";
+    td.returns_value = true;
+    return td;
+  }
+  if (ty.kind == TypeKind::VEC) {
+    const uint32_t b = (ty.bit_width != 0u) ? ty.bit_width : 128u;
+    td.is_vector = hex::abi::TriBool::TRUE_VAL;
+    td.bits = b;
+    td.bytes = b / 8u;
+    td.returns_value = true;
+    return td;
+  }
+  if (ty.kind == TypeKind::INT_N || ty.kind == TypeKind::UINT_N) {
+    const uint32_t b = (ty.bit_width != 0u) ? ty.bit_width : 64u;
+    td.bits = b;
+    td.bytes = (b + 7u) / 8u;
+    td.is_signed = (ty.kind == TypeKind::INT_N) ? hex::abi::TriBool::TRUE_VAL
+                                               : hex::abi::TriBool::FALSE_VAL;
+    td.returns_value = true;
+    return td;
+  }
+  return td;
 }
 
 inline IrType infer_mem_value_type(const IrInst& ins) {
@@ -980,46 +1041,118 @@ HexStatus propagate_ir_types(
 
     ++ctx.stats.til_calls_resolved;
 
-    // Seed return value
-    const uint32_t dst = ctx.get_ssa_dst(i);
-    if (ctx.valid_val(dst) && !ret_ty.is_unknown()) {
-      if (ctx.constrain(dst, ret_ty, TypeSource::TIL)) {
-        ++ctx.stats.seeds_applied;
+    // Seed return value using ABI classification (never apply FP/HFA/SRET to x0).
+    if (meta != nullptr && meta->has_abi_ret != 0u) {
+      const IrCallRetKind rk = static_cast<IrCallRetKind>(meta->ret_kind);
+      if (rk == IrCallRetKind::SRET_X8) {
+        if (ctx.valid_val(meta->sret_value_id)) {
+          const IrType sret_ptr = IrType::ptr(
+              1u, ret_ty.name_len > 0u ? ret_ty.name : nullptr, ret_ty.name_len, ret_ty.til_tid);
+          if (ctx.constrain(meta->sret_value_id, sret_ptr, TypeSource::TIL)) {
+            ++ctx.stats.seeds_applied;
+          }
+        }
+      } else if (!ret_ty.is_unknown()) {
+        if (rk == IrCallRetKind::GPR1 || rk == IrCallRetKind::FP_SCALAR) {
+          if (meta->ret_value_count > 0u && ctx.valid_val(meta->ret_value_ids[0])) {
+            if (ctx.constrain(meta->ret_value_ids[0], ret_ty, TypeSource::TIL)) {
+              ++ctx.stats.seeds_applied;
+            }
+          }
+        } else if (rk == IrCallRetKind::HFA_HVA) {
+          if (is_float_like(ret_ty) || ret_ty.kind == TypeKind::VEC) {
+            const uint32_t rcnt = meta->ret_value_count < kIrCallMaxPieces
+                                      ? meta->ret_value_count
+                                      : kIrCallMaxPieces;
+            for (uint32_t p = 0u; p < rcnt; ++p) {
+              if (ctx.valid_val(meta->ret_value_ids[p]) &&
+                  ctx.constrain(meta->ret_value_ids[p], ret_ty, TypeSource::TIL)) {
+                ++ctx.stats.seeds_applied;
+              }
+            }
+          }
+        }
+      }
+    } else if (!ret_ty.is_unknown()) {
+      {
+        hex::abi::CallPrototype ret_proto{};
+        ret_proto.has_return = true;
+        ret_proto.ret = til_type_to_abi_desc(sig.ret_hex_type, ret_ty);
+        hex::abi::ClassifiedReturn cls_ret{};
+        hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::AAPCS64, ret_proto, cls_ret);
+        const bool ret_in_x0 = !cls_ret.is_void && !cls_ret.partial && !cls_ret.indirect &&
+                               cls_ret.reg_count == 1u &&
+                               cls_ret.regs[0].bank == hex::abi::RegBank::GP &&
+                               cls_ret.regs[0].index == 0u;
+        const uint32_t dst = ctx.get_ssa_dst(i);
+        if (ret_in_x0 && ctx.valid_val(dst)) {
+          if (ctx.constrain(dst, ret_ty, TypeSource::TIL)) {
+            ++ctx.stats.seeds_applied;
+          }
+        }
       }
     }
 
-    // Seed argument values
-    uint32_t arg_ids[HEX_TIL1_MAX_ARITY];
-    uint32_t arg_cnt = 0u;
-    if (meta != nullptr && meta->arg_count > 0u) {
-      arg_cnt = meta->arg_count < HEX_TIL1_MAX_ARITY ? meta->arg_count : HEX_TIL1_MAX_ARITY;
-      for (uint32_t k = 0u; k < arg_cnt; ++k) {
-        arg_ids[k] = meta->arg_ssa_ids[k];
+    // Seed argument values using ABI-classified register bindings.
+    const uint32_t arity =
+        (sig.arity < HEX_TIL1_MAX_ARITY) ? static_cast<uint32_t>(sig.arity) : HEX_TIL1_MAX_ARITY;
+    if (meta != nullptr && (meta->arg_count > 0u || meta->has_abi_args != 0u)) {
+      const uint32_t arg_cnt =
+          meta->arg_count < HEX_TIL1_MAX_ARITY ? meta->arg_count : HEX_TIL1_MAX_ARITY;
+      const uint32_t param_limit = (arity < arg_cnt) ? arity : arg_cnt;
+      for (uint32_t k = 0u; k < param_limit; ++k) {
+        const HexTypeId param_hid = sig.param_hex_types[k];
+        if (param_hid == 0u || hex_type_is_none(param_hid) != 0u) continue;
+        const IrType pty = from_hex_type_id(param_hid, env.til_view);
+        if (!pty.is_unknown() && ctx.valid_val(meta->arg_ssa_ids[k])) {
+          if (ctx.constrain(meta->arg_ssa_ids[k], pty, TypeSource::TIL)) {
+            ++ctx.stats.seeds_applied;
+          }
+        }
       }
-    } else {
-      const uint32_t a0 = ctx.get_ssa_arg0(i);
-      const uint32_t a1 = ctx.get_ssa_arg1(i);
-      const uint32_t a2 = ctx.get_ssa_arg2(i);
-      if (ctx.valid_val(a0)) arg_ids[arg_cnt++] = a0;
-      if (ctx.valid_val(a1)) arg_ids[arg_cnt++] = a1;
-      if (ctx.valid_val(a2)) arg_ids[arg_cnt++] = a2;
-    }
+    } else if (arity > 0u) {
+      hex::abi::TypeDesc arg_descs[HEX_TIL1_MAX_ARITY]{};
+      IrType param_types[HEX_TIL1_MAX_ARITY]{};
+      for (uint32_t k = 0u; k < arity; ++k) {
+        const HexTypeId param_hid = sig.param_hex_types[k];
+        param_types[k] = (param_hid != 0u && hex_type_is_none(param_hid) == 0u)
+                             ? from_hex_type_id(param_hid, env.til_view)
+                             : IrType::unknown();
+        arg_descs[k] = til_type_to_abi_desc(param_hid, param_types[k]);
+      }
+      hex::abi::CallPrototype arg_proto{};
+      arg_proto.has_args = true;
+      arg_proto.arg_count = arity;
+      arg_proto.fixed_param_count = static_cast<int32_t>(arity);
+      arg_proto.args = arg_descs;
 
-    const uint32_t param_limit =
-        (sig.arity < arg_cnt) ? static_cast<uint32_t>(sig.arity) : arg_cnt;
-    for (uint32_t k = 0u; k < param_limit; ++k) {
-      const HexTypeId param_hid = sig.param_hex_types[k];
-      if (param_hid == 0u || hex_type_is_none(param_hid) != 0u) continue;
-      const IrType pty = from_hex_type_id(param_hid, env.til_view);
-      if (!pty.is_unknown() && ctx.valid_val(arg_ids[k])) {
-        if (ctx.constrain(arg_ids[k], pty, TypeSource::TIL)) {
-          ++ctx.stats.seeds_applied;
+      hex::abi::ClassifiedCallArgs cls_args{};
+      hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::AAPCS64, arg_proto, cls_args);
+
+      const uint32_t gp_in[3] = {ctx.get_ssa_arg0(i), ctx.get_ssa_arg1(i), ctx.get_ssa_arg2(i)};
+      for (uint32_t a = 0u; a < cls_args.arg_count; ++a) {
+        const hex::abi::ClassifiedArg& ca = cls_args.args[a];
+        if (ca.index < 0 || static_cast<uint32_t>(ca.index) >= arity) continue;
+        if (ca.location == hex::abi::ArgLocation::UNKNOWN ||
+            ca.location == hex::abi::ArgLocation::UNSUPPORTED || ca.partial) {
+          break;  // Fail closed: cannot reliably map subsequent register slots.
+        }
+        if (ca.location == hex::abi::ArgLocation::REGISTER && ca.reg_count == 1u &&
+            ca.regs[0].bank == hex::abi::RegBank::GP && ca.regs[0].index < 3u) {
+          const uint32_t val_id = gp_in[ca.regs[0].index];
+          const IrType& pty = param_types[ca.index];
+          if (!pty.is_unknown() && ctx.valid_val(val_id)) {
+            if (ctx.constrain(val_id, pty, TypeSource::TIL)) {
+              ++ctx.stats.seeds_applied;
+            }
+          }
         }
       }
     }
   }
 
   // 1d. Seed RET operand from user_context function return type or ABI "return" hint.
+  //     FP / vector returns live in v0, not x0, so they are not applied here.
   for (uint32_t i = 0u; i < inst_count; ++i) {
     if (fn.insts[i].op != HEX_IR_OP_RET) continue;
     const uint32_t a0 = ctx.get_ssa_arg0(i);
@@ -1034,8 +1167,11 @@ HexStatus propagate_ir_types(
     }
     for (uint32_t h = 0u; h < env.abi_hint_count; ++h) {
       if (env.abi_hints[h].is_return != 0u && !env.abi_hints[h].type.is_unknown()) {
-        if (ctx.constrain(a0, env.abi_hints[h].type, TypeSource::ABI)) {
-          ++ctx.stats.seeds_applied;
+        const IrType& hty = env.abi_hints[h].type;
+        if (!is_float_like(hty) && hty.kind != TypeKind::VEC) {
+          if (ctx.constrain(a0, hty, TypeSource::ABI)) {
+            ++ctx.stats.seeds_applied;
+          }
         }
         break;
       }

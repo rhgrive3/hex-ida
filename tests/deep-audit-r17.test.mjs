@@ -116,7 +116,7 @@ test('R17-T03-1 & R17-T03-2: reject unallocated LDNPSW/STNPSW (mode==0, opc==1) 
     assert.equal(abiJs.retKind, abiWasm.retKind);
 
     const fpWasm = fingerprintArm64Func(bytes, { engine: 'wasm' });
-    const fpJs = fingerprintArm64Func(bytes, { engine: 'js' });
+    const fpJs = fingerprintArm64Func(bytes, { engine: 'js', simhashVersion: fpWasm.simhashVersion });
     assert.equal(fpWasm.simhash, fpJs.simhash);
   }
 

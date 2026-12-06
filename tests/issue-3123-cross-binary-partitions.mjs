@@ -46,6 +46,11 @@ for(const target of targets) for(const partition of rawPartitions){
 assert.doesNotMatch(workflow,/restore-keys:/,'result and oracle caches are exact-key only');
 assert.match(plan,/Validate restored results[\s\S]*accuracy-result-validate\.mjs[\s\S]*rm -f "\$file"/,'invalid restored results are discarded and re-measured, never trusted');
 assert.match(plan,/node scripts\/accuracy-plan\.mjs matrix --dir \./);
+assert.match(plan,/Build and fingerprint exact source WASM[\s\S]*node scripts\/build-wasm\.mjs[\s\S]*sha256sum wasm\/hex_engine\.wasm js\/core\/hex-engine-wasm\.js[\s\S]*Compute exact partition result keys/,'cache identity must bind the rebuilt engine before restoring results');
+assert.match(measure,/Download exact source WASM projection[\s\S]*Verify exact source WASM projection[\s\S]*sha256sum -c accuracy-wasm\.sha256[\s\S]*Measure missing partitions/,'measure the exact bytes hashed by plan');
+assert.match(aggregate,/Verify source projection proof[\s\S]*Validate all 24 raw partition results/);
+assert.ok(matchesTrigger('cpp/src/decompiler/ir/ir_c_backend.cpp',accuracyTriggerPatterns()),'native source changes require accuracy');
+assert.ok(matchesTrigger('third_party/example.cpp',accuracyTriggerPatterns()),'vendor source changes require accuracy');
 const keys=resultKeys();
 assert.equal(Object.keys(keys).length,24);
 assert.equal(new Set(Object.values(keys)).size,24);

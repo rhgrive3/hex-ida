@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "decompiler/ir/ir_ctype_bridge.hpp"
+#include "decompiler/ir/ir_call_abi.hpp"
 
 using namespace hex::decompiler::ir;
 
@@ -50,12 +51,24 @@ static void test_unknown_and_unsupported_widths() {
   // Unsupported float widths
   CHECK(!ctype_from_ir_type(builder, IrType::float32(16u)).is_known());
 
+  IrType ldbl = IrType::float64();
+  ldbl.bit_width = 128u;
+  const CType c_ldbl = ctype_from_ir_type(builder, ldbl);
+  CHECK(c_ldbl.is_known() && c_ldbl.kind == CTYPE_CUSTOM && c_ldbl.width_bits == 128u);
+  CHECK(c_ldbl.custom_name == hex::StringView("long double", 11u));
+
   IrType bad_dbl = IrType::float64();
-  bad_dbl.bit_width = 128u;
+  bad_dbl.bit_width = 256u;
   CHECK(!ctype_from_ir_type(builder, bad_dbl).is_known());
 
-  // VEC -> unknown
-  CHECK(!ctype_from_ir_type(builder, IrType::vec(128u)).is_known());
+  // VEC 128/64 -> u(128)/custom("hex_vec64_t", 64), unsupported width -> unknown
+  const CType v128 = ctype_from_ir_type(builder, IrType::vec(128u));
+  CHECK(v128.is_known() && v128.kind == CTYPE_CUSTOM && v128.width_bits == 128u);
+  CHECK(v128.custom_name == hex::StringView("hex_vec128_t", 12u));
+  const CType v64 = ctype_from_ir_type(builder, IrType::vec(64u));
+  CHECK(v64.is_known() && v64.kind == CTYPE_CUSTOM && v64.width_bits == 64u);
+  CHECK(v64.custom_name == hex::StringView("hex_vec64_t", 11u));
+  CHECK(!ctype_from_ir_type(builder, IrType::vec(256u)).is_known());
 }
 
 static void test_integers_and_floats() {
@@ -133,24 +146,34 @@ static void test_func_struct_offset_and_const() {
   CHECK(ft.kind == CTYPE_VOID);
   CHECK(ft.ptr_depth == 1u);
 
-  // STRUCT_OFFSET with valid bit_width -> integer of that width
+  // STRUCT_OFFSET at non-zero offset -> typed pointer (never integerized)
   const CType so32 = ctype_from_ir_type(
       builder, IrType::struct_offset_type("Node", 4u, 8, 32u));
   CHECK(so32.kind == CTYPE_UINT);
   CHECK(so32.width_bits == 32u);
+  CHECK(so32.ptr_depth == 1u);
 
   const CType so64 = ctype_from_ir_type(
       builder, IrType::struct_offset_type("Node", 4u, 16, 64u));
   CHECK(so64.kind == CTYPE_UINT);
   CHECK(so64.width_bits == 64u);
+  CHECK(so64.ptr_depth == 1u);
 
-  // STRUCT_OFFSET with bit_width == 0 or unsupported width -> unknown
+  // STRUCT_OFFSET at offset 0 with struct name -> struct pointer even if bit_width == 0
   const CType so0 = ctype_from_ir_type(
       builder, IrType::struct_offset_type("Node", 4u, 0, 0u));
-  CHECK(!so0.is_known());
+  CHECK(so0.kind == CTYPE_CUSTOM);
+  CHECK(so0.ptr_depth == 1u);
+  CHECK(so0.custom_name == hex::StringView("Node", 4u));
+
+  // STRUCT_OFFSET at non-zero offset with bit_width == 0 -> void *, unsupported width -> unknown
+  const CType so_off0 = ctype_from_ir_type(
+      builder, IrType::struct_offset_type("Node", 4u, 12, 0u));
+  CHECK(so_off0.kind == CTYPE_VOID);
+  CHECK(so_off0.ptr_depth == 1u);
 
   const CType so128 = ctype_from_ir_type(
-      builder, IrType::struct_offset_type("Node", 4u, 0, 128u));
+      builder, IrType::struct_offset_type("Node", 4u, 8, 128u));
   CHECK(!so128.is_known());
 
   // is_const preserved on scalar
@@ -162,6 +185,47 @@ static void test_func_struct_offset_and_const() {
   CHECK(c_ci.is_const == 1u);
 }
 
+
+static void test_call_abi_metadata_fields() {
+  hex::abi::MemberDesc m_hfa[3] = {
+      {"float", 32u, 4u, 0u, 4u, nullptr, 0u, 1u, 0u},
+      {"float", 32u, 4u, 4u, 4u, nullptr, 0u, 1u, 0u},
+      {"float", 32u, 4u, 8u, 4u, nullptr, 0u, 1u, 0u},
+  };
+  hex::abi::TypeDesc args[2]{};
+  args[0].type_name = "struct Vec3f";
+  args[0].is_hfa = hex::abi::TriBool::TRUE_VAL;
+  args[0].bits = 96u;
+  args[0].bytes = 12u;
+  args[0].element_bits = 32u;
+  args[0].has_layout = true;
+  args[0].members = m_hfa;
+  args[0].member_count = 3u;
+
+  args[1].type_name = "__int128";
+  args[1].bits = 128u;
+  args[1].bytes = 16u;
+  args[1].is_signed = hex::abi::TriBool::TRUE_VAL;
+
+  hex::abi::CallPrototype proto{};
+  proto.has_args = true;
+  proto.arg_count = 2u;
+  proto.fixed_param_count = 2;
+  proto.args = args;
+  proto.has_return = true;
+  proto.ret = args[0];
+
+  hex::decomp::ir::IrCallSiteMaterialization mat{};
+  hex::decomp::ir::materialize_call_abi(
+      hex::abi::Arm64AbiVariant::AAPCS64, 0x1000ULL, proto, mat);
+  CHECK(mat.arg_count == 2u);
+  CHECK(mat.args[0].is_hfa && !mat.args[0].is_hva && mat.args[0].is_aggregate && mat.args[0].is_fp);
+  CHECK(mat.args[0].elem_count == 3u && mat.args[0].elem_bits == 32u);
+  CHECK(!mat.args[1].is_hfa && !mat.args[1].is_fp && mat.args[1].is_signed);
+  CHECK(mat.ret.is_hfa && mat.ret.is_aggregate && mat.ret.is_fp);
+  CHECK(mat.ret.elem_count == 3u && mat.ret.elem_bits == 32u);
+}
+
 }  // namespace
 
 int main() {
@@ -169,6 +233,7 @@ int main() {
   test_integers_and_floats();
   test_pointers_and_arena_cloning();
   test_func_struct_offset_and_const();
+  test_call_abi_metadata_fields();
 
   std::printf("[PASS] test_ir_ctype_bridge_native (%u checks)\n", g_checks);
   return 0;

@@ -51,4 +51,28 @@ import { canonicalAggregateLayout } from '../../../js/targets/abi/aggregate-layo
   );
 }
 
+// Divisibility alone must not prove a physical alignment: offset zero is
+// divisible by every positive number, including values beyond JS bitwise width.
+{
+  for (const alias of ['alignment', 'align', 'alignmentBytes']) {
+    for (const nested of [false, true]) {
+      const withMemberAlignment = (value, totalBytes) => canonicalAggregateLayout({
+        bits:16,
+        bytes:totalBytes,
+        members:[
+          { bits:8, bytes:1, byteOffset:0, ...(nested ? { layout:{ [alias]:value } } : { [alias]:value }) },
+          { bits:8, bytes:1, byteOffset:1 },
+        ],
+        padding:[{ bytes:totalBytes - 2, byteOffset:2 }],
+      });
+      for (const invalid of [3, 2 ** 32 + 1, Number.MAX_SAFE_INTEGER]) {
+        assert.equal(withMemberAlignment(invalid, invalid), null,
+          `non-power-of-two ${alias} (${invalid}, nested=${nested}) cannot prove layout`);
+      }
+      assert.ok(withMemberAlignment(8, 8), 'ordinary power-of-two alignment remains accepted');
+      assert.ok(withMemberAlignment(2 ** 40, 2 ** 40), 'retain valid powers outside 32-bit range');
+    }
+  }
+}
+
 console.log('issue #5599 aggregate layout canonical immutability regression: ok');

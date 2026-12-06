@@ -24,15 +24,19 @@ enum CTypeKind : uint8_t {
   CTYPE_ARRAY,
   CTYPE_STRUCT,
   CTYPE_CUSTOM,
+  CTYPE_FUNC_PTR,
 };
+
+struct CFuncSig;
 
 struct CType {
   CTypeKind kind = CTYPE_UNKNOWN;
-  uint8_t width_bits = 0u;   // 8, 16, 32, 64, 128
+  uint16_t width_bits = 0u;  // scalar width or aggregate representation width
   uint8_t ptr_depth = 0u;    // pointer indirection level (0 for non-pointer)
   uint8_t is_const = 0u;     // 1 if const-qualified
   uint32_t array_len = 0u;   // element count for CTYPE_ARRAY (0 if unspecified)
   hex::StringView custom_name{};  // e.g. "MyStruct", "FILE", or typedef name
+  const CFuncSig* func_sig = nullptr;  // non-null for CTYPE_FUNC_PTR
 
   static constexpr CType unknown() { return CType{}; }
   static constexpr CType void_t() {
@@ -74,7 +78,7 @@ struct CType {
     }
     return t;
   }
-  static constexpr CType custom(hex::StringView name, uint8_t bits = 0u, uint8_t ptr = 0u) {
+  static constexpr CType custom(hex::StringView name, uint16_t bits = 0u, uint8_t ptr = 0u) {
     CType t{};
     t.kind = CTYPE_CUSTOM;
     t.width_bits = bits;
@@ -92,15 +96,35 @@ struct CType {
 
   bool is_known() const { return kind != CTYPE_UNKNOWN; }
 
-  bool equals(const CType& o) const {
-    return kind == o.kind &&
-           width_bits == o.width_bits &&
-           ptr_depth == o.ptr_depth &&
-           is_const == o.is_const &&
-           array_len == o.array_len &&
-           custom_name == o.custom_name;
-  }
+  inline bool equals(const CType& o) const;
 };
+
+struct CFuncSig {
+  CType ret_type{};
+  const CType* param_types = nullptr;
+  uint32_t param_count = 0u;
+};
+
+inline bool CType::equals(const CType& o) const {
+  if (kind != o.kind ||
+      width_bits != o.width_bits ||
+      ptr_depth != o.ptr_depth ||
+      is_const != o.is_const ||
+      array_len != o.array_len ||
+      custom_name != o.custom_name) {
+    return false;
+  }
+  if (kind == CTYPE_FUNC_PTR) {
+    if (func_sig == o.func_sig) return true;
+    if (!func_sig || !o.func_sig) return false;
+    if (func_sig->param_count != o.func_sig->param_count) return false;
+    if (!func_sig->ret_type.equals(o.func_sig->ret_type)) return false;
+    for (uint32_t i = 0u; i < func_sig->param_count; ++i) {
+      if (!func_sig->param_types[i].equals(o.func_sig->param_types[i])) return false;
+    }
+  }
+  return true;
+}
 
 // -----------------------------------------------------------------------------
 // C Expression AST Nodes
@@ -283,8 +307,40 @@ struct CFuncAst {
   uint8_t degraded_to_goto = 0u;
   uint8_t degrade_reason = 0u;
   bool arm64_fp_to_int_helper = false;
-  uint8_t reserved = 0u;
+  bool arm64_fp_minmax_helper = false;
+  bool arm64_svc_helper = false;
+  bool arm64_vec64_typedef = false;
+  bool arm64_vec128_typedef = false;
+  bool arm64_q_helpers = false;
+  bool arm64_neon_tail_helpers = false;
+  bool arm64_math_header = false;
+  uint16_t arm64_ret_typedef_mask = 0u;
+  uint32_t arm64_neon_helper_mask = 0u;
+  bool arm64_neon_fp_helpers = false;
+  bool arm64_neon_struct_helpers = false;
 };
+
+static constexpr uint16_t kRetTypedefF32x2 = 1u << 0u;
+static constexpr uint16_t kRetTypedefF32x3 = 1u << 1u;
+static constexpr uint16_t kRetTypedefF32x4 = 1u << 2u;
+static constexpr uint16_t kRetTypedefF64x2 = 1u << 3u;
+static constexpr uint16_t kRetTypedefF64x3 = 1u << 4u;
+static constexpr uint16_t kRetTypedefF64x4 = 1u << 5u;
+static constexpr uint16_t kRetTypedefGp2   = 1u << 6u;
+static constexpr uint16_t kRetTypedefGp3   = 1u << 7u;
+static constexpr uint16_t kRetTypedefGp4   = 1u << 8u;
+static constexpr uint16_t kRetTypedefV128x2 = 1u << 9u;
+static constexpr uint16_t kRetTypedefV128x3 = 1u << 10u;
+static constexpr uint16_t kRetTypedefV128x4 = 1u << 11u;
+
+static constexpr uint32_t kNeonHelperArith  = 1u << 0u;
+static constexpr uint32_t kNeonHelperUnary  = 1u << 1u;
+static constexpr uint32_t kNeonHelperLane   = 1u << 2u;
+static constexpr uint32_t kNeonHelperPerm   = 1u << 3u;
+static constexpr uint32_t kNeonHelperExt    = 1u << 4u;
+static constexpr uint32_t kNeonHelperWiden  = 1u << 5u;
+static constexpr uint32_t kNeonHelperReduce = 1u << 6u;
+static constexpr uint32_t kNeonHelperTbl    = 1u << 7u;
 
 // -----------------------------------------------------------------------------
 // Arena-Backed AST Builder (zero heap, freestanding C++20)
@@ -638,6 +694,26 @@ class CAstBuilder {
     e->source_addr = source_addr != 0ULL ? source_addr : (lhs ? lhs->source_addr : 0ULL);
     e->source_block = source_block != kNoVal ? source_block : (lhs ? lhs->source_block : kNoVal);
     return e;
+  }
+
+  CType make_func_ptr_type(CType ret_type, const CType* param_types, uint32_t param_count) {
+    CFuncSig* sig = alloc_zero<CFuncSig>();
+    if (!sig) return CType::ptr_to(CType::void_t());
+    sig->ret_type = ret_type.is_known() ? ret_type : CType::u(64u);
+    if (param_count > 0u && param_types) {
+      CType* pts = alloc_zero<CType>(param_count);
+      if (!pts) return CType::ptr_to(CType::void_t());
+      for (uint32_t i = 0u; i < param_count; ++i) {
+        pts[i] = param_types[i];
+      }
+      sig->param_types = pts;
+      sig->param_count = param_count;
+    }
+    CType t{};
+    t.kind = CTYPE_FUNC_PTR;
+    t.width_bits = 64u;
+    t.func_sig = sig;
+    return t;
   }
 
   // ---- Statements ----

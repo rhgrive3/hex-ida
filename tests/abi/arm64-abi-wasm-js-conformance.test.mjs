@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { AAPCS64_ABI, DARWIN_ARM64_ABI } from '../../js/targets/abi/index.js';
 import { getHexEngineExports } from '../../js/core/hex-engine-wasm.js';
@@ -87,18 +92,103 @@ function loadFixture(url, expectedTarget, expectedAbiId) {
   return doc;
 }
 
+function sha256Hex(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
 function loadWasmExports() {
   const wasmPath = process.env.HEX_TEST_STANDALONE_WASM;
   if (wasmPath) {
     const bytes = fs.readFileSync(wasmPath);
     const mod = new WebAssembly.Module(bytes);
     const inst = new WebAssembly.Instance(mod, {});
-    return inst.exports;
+    return { exports: inst.exports, wasmSha256: sha256Hex(bytes) };
   }
   try {
-    return getHexEngineExports();
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const bundledPath = path.join(repoRoot, 'wasm/hex_engine.wasm');
+    const wasmSha256 = fs.existsSync(bundledPath) ? sha256Hex(fs.readFileSync(bundledPath)) : null;
+    return { exports: getHexEngineExports(), wasmSha256 };
   } catch {
-    return null;
+    return { exports: null, wasmSha256: null };
+  }
+}
+
+
+function resolveLlvmTool(candidates) {
+  const extraDirs = ['/usr/lib/llvm-18/bin', '/usr/lib/llvm-14/bin', '/opt/homebrew/opt/llvm/bin', '/usr/local/opt/llvm/bin'];
+  const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const name of candidates) {
+    for (const dir of [...extraDirs, ...pathDirs]) {
+      const full = path.join(dir, name);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+  return candidates[0];
+}
+
+function compileStandaloneAbiWasmExports() {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-abi-wasm-'));
+  try {
+    const clangxx = resolveLlvmTool(['clang++-18', 'clang++']);
+    const clang = resolveLlvmTool(['clang-18', 'clang']);
+    const wasmLd = resolveLlvmTool(['wasm-ld-18', 'wasm-ld']);
+
+    const rtSrc = path.join(tmpDir, 'rt.c');
+    fs.writeFileSync(rtSrc, [
+      '#include <stdint.h>',
+      '#include <stddef.h>',
+      'void* memset(void* dst, int c, size_t n) {',
+      '  uint8_t* p = (uint8_t*)dst;',
+      '  for (size_t i = 0; i < n; ++i) p[i] = (uint8_t)c;',
+      '  return dst;',
+      '}',
+      'void* memcpy(void* dst, const void* src, size_t n) {',
+      '  uint8_t* d = (uint8_t*)dst;',
+      '  const uint8_t* s = (const uint8_t*)src;',
+      '  for (size_t i = 0; i < n; ++i) d[i] = s[i];',
+      '  return dst;',
+      '}',
+      'static uint8_t scratch_buf[256 * 1024];',
+      'static uint32_t scratch_off = 0;',
+      'void hex_engine_scratch_reset(void) { scratch_off = 0; }',
+      'uint32_t hex_engine_scratch_alloc(uint32_t n) {',
+      '  uint32_t a = (scratch_off + 7u) & ~7u;',
+      '  if (a + n > sizeof(scratch_buf)) return 0;',
+      '  scratch_off = a + n;',
+      '  return (uint32_t)(uintptr_t)(scratch_buf + a);',
+      '}',
+    ].join('\n'));
+
+    const rtObj = path.join(tmpDir, 'rt.o');
+    const clsObj = path.join(tmpDir, 'classifier.o');
+    const brgObj = path.join(tmpDir, 'bridge.o');
+    const outWasm = path.join(tmpDir, 'abi_test.wasm');
+
+    execFileSync(clang, ['--target=wasm32', '-O2', '-ffreestanding', '-c', rtSrc, '-o', rtObj], { stdio: 'pipe' });
+    const cxxFlags = [
+      '--target=wasm32', '-std=c++20', '-O2', '-fno-exceptions', '-fno-rtti', '-ffreestanding',
+      '-I' + path.join(repoRoot, 'cpp/include'),
+      '-I' + path.join(repoRoot, 'cpp/src/abi'),
+      '-c',
+    ];
+    execFileSync(clangxx, [...cxxFlags, path.join(repoRoot, 'cpp/src/abi/arm64_abi_classifier.cpp'), '-o', clsObj], { stdio: 'pipe' });
+    execFileSync(clangxx, [...cxxFlags, path.join(repoRoot, 'cpp/src/abi/arm64_abi_wasm_bridge.cpp'), '-o', brgObj], { stdio: 'pipe' });
+    execFileSync(wasmLd, [
+      '--no-entry', '--export=hex_classify_arm64_abi_vector',
+      '--export=hex_engine_scratch_reset', '--export=hex_engine_scratch_alloc',
+      '--initial-memory=1048576', '--max-memory=2097152',
+      '-z', 'stack-size=65536', '--stack-first',
+      rtObj, clsObj, brgObj, '-o', outWasm,
+    ], { stdio: 'pipe' });
+
+    const bytes = fs.readFileSync(outWasm);
+    const mod = new WebAssembly.Module(bytes);
+    assert.equal(WebAssembly.Module.imports(mod).length, 0, 'Standalone ABI WASM must have 0 external imports');
+    return { exports: new WebAssembly.Instance(mod, {}).exports, wasmSha256: sha256Hex(bytes) };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
@@ -248,47 +338,106 @@ test('Canonical JS ABI classifiers deterministically match all 166 vectors (2x r
   assert.equal(matched, EXPECTED_TOTAL_VECTORS);
 });
 
-test('WASM === JS 166/166 conformance when WASM ABI classifier export is present', () => {
-  const wasmExports = loadWasmExports();
-  const classifierExport = findWasmClassifierExport(wasmExports);
+test('Independent AAPCS64 & Darwin ARM64 specification oracle checks (long double, HFA/HVA, >16B x8 sret)', () => {
+  const ldArg = AAPCS64_ABI.classifyArguments({
+    callPrototype: { args: [{ type: 'long double', bits: 128, bytes: 16 }] },
+  });
+  assert.equal(ldArg.arguments[0].location, 'register');
+  assert.equal(ldArg.arguments[0].reg, 'v0');
+  assert.equal(ldArg.arguments[0].abiClass, 'fp');
+  assert.equal(ldArg.arguments[0].bits, 128);
 
-  if (!classifierExport) {
-    // Phase 3 C++ classifier WASM export not yet present in bundled hex_engine.wasm.
-    // Verify v1 scanner export remains present and matches JS on real ARM64 code.
-    if (wasmExports && typeof wasmExports.hex_infer_arm64_abi === 'function') {
-      const sample = packArm64([
-        0xA9BF7BFD, // stp x29, x30, [sp, #-16]!
-        0xD10083FF, // sub sp, sp, #32
-        0x1E612800, // fadd d0, d0, d1
-        0xD65F03C0, // ret
-      ]);
-      const wasmRes = inferArm64Abi(sample, { wasmExports });
-      const jsRes = inferArm64Abi(sample, { engine: 'js' });
-      assert.equal(wasmRes.engine, 'wasm');
-      assert.equal(jsRes.engine, 'js');
-      if (wasmRes.abiVersion === 2) {
-        assert.equal(wasmRes.magic, ABI_V2_MAGIC);
-        assert.equal(wasmRes.version, ABI_V2_VERSION);
-        assert.equal(wasmRes.size, ABI_V2_HEADER_BYTES);
-        assert.equal(wasmRes.completeness, ABI_V2_COMPLETENESS.EXACT);
-        assert.equal(wasmRes.retClass, ABI_V2_RET_CLASS.FP_SCALAR);
-        assert.equal(wasmRes.fpRetMask, 1);
-        for (const key of [
-          'valid', 'gpArgMask', 'fpArgMask', 'gpPtrMask',
-          'gpArgCount', 'fpArgCount', 'retKind',
-          'hasFrame', 'hasThis', 'hasX8Sret',
-          'stackFrameBytes', 'insnScanned', 'truncated', 'unsupportedArch',
-        ]) {
-          assert.equal(wasmRes[key], jsRes[key], `v2 WASM field ${key} must match JS parity`);
-        }
-      } else {
-        const { engine: _we, ...wRest } = wasmRes;
-        const { engine: _je, ...jRest } = jsRes;
-        assert.deepEqual(wRest, jRest);
-      }
+  const ldSpill = AAPCS64_ABI.classifyArguments({
+    callPrototype: {
+      args: [
+        ...Array.from({ length: 8 }, () => ({ type: 'uint64_t', bits: 64, bytes: 8 })),
+        ...Array.from({ length: 8 }, () => ({ type: 'double', bits: 64, bytes: 8 })),
+        { type: 'int8_t', bits: 8, bytes: 1 },
+        { type: 'long double', bits: 128, bytes: 16 },
+      ],
+    },
+  });
+  assert.equal(ldSpill.arguments[17].location, 'stack');
+  assert.equal(ldSpill.arguments[17].offset, 16);
+  assert.equal(ldSpill.arguments[17].bytes, 16);
+  assert.equal(ldSpill.arguments[17].alignment, 16);
+
+  const ldCallRet = AAPCS64_ABI.classifyCallReturn({
+    callPrototype: { returnType: 'long double', returnBits: 128 },
+  });
+  assert.equal(ldCallRet.reg, 'v0');
+  assert.equal(ldCallRet.bits, 128);
+
+  const ldFuncRet = AAPCS64_ABI.classifyFunctionReturn({
+    returnType: 'long double',
+    returnBits: 128,
+  });
+  assert.equal(ldFuncRet.reg, 'v0');
+  assert.equal(ldFuncRet.bits, 128);
+
+  const darwinLd128 = DARWIN_ARM64_ABI.classifyArguments({
+    callPrototype: { args: [{ type: 'long double', bits: 128, bytes: 16 }] },
+  });
+  assert.equal(darwinLd128.arguments[0].abiClass, 'darwin-long-double-width-conflict');
+  assert.equal(darwinLd128.partial, true);
+
+  const sret24 = AAPCS64_ABI.classifyCallReturn({
+    callPrototype: {
+      returnType: 'struct S24',
+      aggregate: true,
+      bits: 192,
+      bytes: 24,
+      layout: {
+        bits: 192,
+        bytes: 24,
+        members: [
+          { type: 'uint64_t', bits: 64, bytes: 8, byteOffset: 0 },
+          { type: 'uint64_t', bits: 64, bytes: 8, byteOffset: 8 },
+          { type: 'uint64_t', bits: 64, bytes: 8, byteOffset: 16 },
+        ],
+      },
+    },
+  });
+  assert.equal(sret24.indirect, true);
+  assert.equal(sret24.hiddenResultPointer, 'x8');
+});
+
+test('WASM === JS 166/166 conformance (fail-closed, requires WASM ABI classifier export)', (t) => {
+  const loaded = loadWasmExports();
+  let wasmExports = loaded.exports;
+  let wasmSha256 = loaded.wasmSha256;
+  let classifierExport = findWasmClassifierExport(wasmExports);
+  let sourceKind = process.env.HEX_TEST_STANDALONE_WASM ? 'standalone-env-wasm' : 'bundled-hex-engine-wasm';
+  if (!classifierExport && !process.env.HEX_TEST_STANDALONE_WASM) {
+    if (process.env.HEX_REQUIRE_BUNDLED_ABI_WASM === '1') {
+      assert.fail(
+        `Bundled hex_engine.wasm missing ABI classifier export (expected one of: ${WASM_ABI_CLASSIFIER_EXPORT_CANDIDATES.join(', ')})`,
+      );
     }
-    return;
+    sourceKind = 'standalone-compiled-abi-wasm';
+    const compiled = compileStandaloneAbiWasmExports();
+    wasmExports = compiled.exports;
+    wasmSha256 = compiled.wasmSha256;
+    classifierExport = findWasmClassifierExport(wasmExports);
   }
+  const integratedWasmVerified = sourceKind === 'bundled-hex-engine-wasm';
+  if (process.env.HEX_REQUIRE_BUNDLED_ABI_WASM === '1' && (!integratedWasmVerified || !classifierExport)) {
+    assert.fail(`HEX_REQUIRE_BUNDLED_ABI_WASM=1 requires bundled hex_engine.wasm (got source=${sourceKind})`);
+  }
+  if (!integratedWasmVerified) {
+    const warn = 'WARNING: standalone fallback used — NOT integrated wasm/hex_engine.wasm verification';
+    t.diagnostic(warn);
+    console.warn(warn);
+  }
+  t.diagnostic(
+    `WASM ABI conformance source=${sourceKind} integratedWasmVerified=${integratedWasmVerified} wasmSha256=${wasmSha256 ?? 'unknown'} export=${classifierExport?.name ?? 'none'}`,
+  );
+
+  assert.ok(wasmExports, 'Bundled hex_engine.wasm exports must be loaded for WASM === JS conformance');
+  assert.ok(
+    classifierExport,
+    `WASM ABI classifier export missing from hex_engine.wasm (expected one of: ${WASM_ABI_CLASSIFIER_EXPORT_CANDIDATES.join(', ')})`,
+  );
 
   let matched = 0;
   for (const suite of SUITES) {
@@ -304,6 +453,166 @@ test('WASM === JS 166/166 conformance when WASM ABI classifier export is present
     }
   }
   assert.equal(matched, EXPECTED_TOTAL_VECTORS);
+});
+
+test('source-built ARM64 ABI bridge preserves mixed register banks and structured aggregate returns', () => {
+  const { exports: wasmExports } = compileStandaloneAbiWasmExports();
+  const classifierExport = findWasmClassifierExport(wasmExports);
+  assert.ok(classifierExport);
+  const f64 = { type:'double', bits:64, bytes:8 };
+  const u64 = { type:'uint64_t', bits:64, bytes:8, alignment:8 };
+  const pairLayout = (member) => ({
+    bits:128, bytes:16, alignment:8,
+    members:[{ ...member, byteOffset:0 }, { ...member, byteOffset:8 }],
+  });
+  for (const suite of SUITES) {
+    const mixed = {
+      id:'mixed-banks-pointer-word-pair', operation:'classifyArguments',
+      input:{ callPrototype:{ args:[
+        { type:'double *', bits:64, bytes:8 }, f64,
+        { type:'struct IPair', aggregate:true, layout:pairLayout(u64) }, f64,
+      ] } },
+    };
+    const args = executeWasmClassifier(wasmExports, classifierExport, suite.target, mixed);
+    assert.deepEqual(args, executeJsClassifier(suite.plugin, mixed));
+    assert.deepEqual(args.srcs.map(({ reg }) => reg), ['x0', 'v0', 'x1', 'x2', 'v1']);
+    for (const [member, abi, regs] of [
+      [u64, {}, ['x0', 'x1']],
+      [f64, { hfa:true }, ['v0', 'v1']],
+    ]) {
+      const type = { returnType:'struct Pair', returnBits:128 };
+      for (const proto of [
+        { ...type, returnAggregate:{ ...abi, ...pairLayout(member) } },
+        { ...type, returnAggregate:{ ...abi, layout:pairLayout(member) } },
+        ...['fields', 'elements'].map(alias => {
+          const { members, ...layout } = pairLayout(member);
+          return { ...type, returnAggregate:{ ...abi, ...layout, [alias]:members } };
+        }),
+        { ...type, returnAggregate:{ ...abi, ...pairLayout(member), fields:pairLayout(member).members } },
+        { ...type, returnAggregate:{ ...abi, members:2, layout:pairLayout(member) } },
+      ]) {
+        for (const [operation, input] of [
+          ['classifyCallReturn', { callPrototype:proto }],
+          ['classifyFunctionReturn', { functionPrototype:proto }],
+        ]) {
+          const vec = { id:'structured-aggregate-return', operation, input };
+          const expected = executeJsClassifier(suite.plugin, vec);
+          assert.deepEqual(expected.regs, regs);
+          assert.equal(expected.partial, undefined);
+          assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected,
+            `${suite.target} ${operation} ${regs.join(',')}`);
+        }
+      }
+    }
+    const result = { returnType:'double', returnBits:64 };
+    for (const [input, opts, reg] of [
+      [{ ...result, returnsValue:false }, {}, null],
+      [{ ...result, returnsValue:false }, { returnsValue:true }, null],
+      [{ ...result, returnsValue:true }, { returnsValue:false }, 'v0'],
+      [{ functionPrototype:{ ...result, returnsValue:false }, returnsValue:true }, {}, null],
+      [{ functionPrototype:{ ...result, returnsValue:true } }, { returnsValue:false }, null],
+      [{ functionPrototype:result }, {}, 'v0'],
+    ]) {
+      const vec = { id:'explicit-no-return', operation:'classifyFunctionReturn', input, opts };
+      const expected = executeJsClassifier(suite.plugin, vec);
+      assert.deepEqual(expected, reg ? { reg, bits:64 } : null);
+      assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected);
+    }
+    for (const [operation, input] of [
+      ['classifyCallReturn', { callPrototype:{ returnType:'const long double' } }],
+      ['classifyFunctionReturn', { returnType:'const long double' }],
+    ]) {
+      const vec = { id:'implicit-long-double-width', operation, input };
+      const expected = { reg:'v0', bits:suite.target === 'arm64-darwin' ? 64 : 128 };
+      assert.deepEqual(executeJsClassifier(suite.plugin, vec), expected);
+      assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected);
+    }
+    const incompatible = {
+      id:'incompatible-long-double-no-return', operation:'classifyFunctionReturn',
+      input:{ returnType:'long double', returnBits:128, returnsValue:true },
+    };
+    const expectedIncompatible = executeJsClassifier(suite.plugin, incompatible);
+    if (suite.target === 'arm64-darwin') assert.equal(expectedIncompatible.unsupported, true);
+    else assert.deepEqual(expectedIncompatible, { reg:'v0', bits:128 });
+    assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, incompatible),
+      expectedIncompatible);
+    // An explicit HFA hint cannot override member base types. Equal widths
+    // alone don't turn a pair of double and uint64_t into an FP result.
+    for (const hfaDescriptor of [{ returnAggregate:{ hfa:true } }, { returnClass:'hfa' }]) {
+      const heterogeneous = {
+        id:'structured-aggregate-heterogeneous-hfa', operation:'classifyCallReturn',
+        input:{ callPrototype:{
+          returnType:'struct Mixed', returnBits:128, ...hfaDescriptor,
+          returnAggregate:{
+            ...hfaDescriptor.returnAggregate, bits:128, bytes:16,
+            members:[{ ...f64, byteOffset:0 }, { ...u64, byteOffset:8 }],
+          },
+        } },
+      };
+      const wasmMixed = executeWasmClassifier(wasmExports, classifierExport, suite.target, heterogeneous);
+      assert.equal(wasmMixed.partial, true);
+      assert.deepEqual(wasmMixed.regs, []);
+    }
+    for (const aggregate of [
+      { ...pairLayout(u64), fields:pairLayout(f64).members },
+      { ...pairLayout(u64), layout:{ members:3 } },
+      { ...pairLayout(u64), members:[{ ...u64, byteOffset:1.5 }, { ...u64, byteOffset:8 }] },
+      { ...pairLayout(u64), members:[{ ...u64 }, { ...u64, byteOffset:8 }] },
+      { ...pairLayout(u64), members:[{ ...u64, byteOffset:0, offset:1 }, { ...u64, byteOffset:8 }] },
+      { ...pairLayout(u64), members:[{ ...u64, byteOffset:0, alignment:1.5 }, { ...u64, byteOffset:8 }] },
+      { ...pairLayout(u64), members:[{ ...u64, byteOffset:0, alignment:3 }, { ...u64, byteOffset:8 }] },
+      { ...pairLayout(u64), members:[{ ...u64, byteOffset:0 }], paddingBytes:[{ byteOffset:8, offsetBytes:4, bytes:8 }] },
+      { ...pairLayout(u64), members:[{ ...u64, byteOffset:0 }], padding:[{ byteOffset:8, bytes:8, length:4 }] },
+      { ...pairLayout(u64), layout:{ members:2.5 } },
+      { ...pairLayout(u64), layout:{ members:4294967298 } },
+      { ...pairLayout(u64), layout:{ members:Number.MAX_SAFE_INTEGER } },
+      { ...pairLayout(u64), layout:{ members:Number.MAX_SAFE_INTEGER + 1 } },
+      { ...pairLayout(u64), padding:[], paddings:[{ byteOffset:8, bytes:8 }] },
+      { ...pairLayout(u64), paddingBytes:[{ byteOffset:8, bytes:8 }] },
+      { ...pairLayout(u64), paddings:[{ byteOffset:8, bytes:8 }] },
+    ]) {
+      const vec = { id:'structured-aggregate-conflicting-aliases', operation:'classifyCallReturn',
+        input:{ callPrototype:{ returnType:'struct Pair', returnBits:128, returnAggregate:aggregate } } };
+      const expected = executeJsClassifier(suite.plugin, vec);
+      assert.equal(expected.partial, true);
+      assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected);
+    }
+    if (suite.target === 'arm64-darwin') {
+      for (const [returnBits, expectedReason] of [
+        [64, null], [null, null], [1.5, 'abi-prototype-metadata-invalid'],
+      ]) {
+        const vec = {
+          id:'darwin-return-metadata-input-overrides-default', operation:'classifyFunctionReturn',
+          input:{ returnType:'double', returnBits }, opts:{ returnBits:2.5 },
+        };
+        const expected = executeJsClassifier(suite.plugin, vec);
+        assert.deepEqual(expected, expectedReason ? {
+          reg:null, partial:true, exact:false, certainty:'unknown', reason:expectedReason,
+        } : { reg:'v0', bits:64 });
+        assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected);
+      }
+    }
+    const padded = {
+      id:'structured-aggregate-valid-padding-alias', operation:'classifyCallReturn',
+      input:{ callPrototype:{ returnType:'struct Padded', returnBits:128, returnAggregate:{
+        ...pairLayout(u64), members:[{ ...u64, byteOffset:0 }],
+        paddingBytes:[{ offsetBytes:8, sizeBytes:8 }],
+      } } },
+    };
+    const paddedExpected = executeJsClassifier(suite.plugin, padded);
+    assert.equal(paddedExpected.partial, undefined);
+    assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, padded), paddedExpected);
+    const conflict = {
+      id:'structured-aggregate-conflicting-width', operation:'classifyCallReturn',
+      input:{ callPrototype:{ returnType:'struct Pair', returnBits:64, returnAggregate:pairLayout(u64) } },
+    };
+    const expectedConflict = executeJsClassifier(suite.plugin, conflict);
+    assert.equal(expectedConflict.partial, true);
+    const wasmConflict = executeWasmClassifier(wasmExports, classifierExport, suite.target, conflict);
+    assert.equal(wasmConflict.partial, true);
+    assert.equal(wasmConflict.reason, expectedConflict.reason);
+    assert.deepEqual(wasmConflict.regs, []);
+  }
 });
 
 test('wasm-abi-scanner v2 bridge decodes header, v2 fields, args, and all completeness states', () => {

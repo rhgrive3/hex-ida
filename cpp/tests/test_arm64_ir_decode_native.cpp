@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <initializer_list>
 
 #include "../src/decompiler/ir/arm64_decode.hpp"
 #include "../src/decompiler/ir/ir_core.hpp"
@@ -187,6 +189,27 @@ static void test_calls_branches_and_tailcalls() {
     const DecInsn d2 = must_decode(0xD65F0020u);
     assert(d2.kind == DEC_RET && d2.rn == 1u);
   }
+}
+
+static void test_scalar_multiply_high_requires_canonical_ra() {
+  constexpr uint32_t kSmulh = 0x9b427c20u;  // smulh x0, x1, x2
+  constexpr uint32_t kUmulh = 0x9bc27c20u;  // umulh x0, x1, x2
+  constexpr uint32_t kRaMask = 31u << 10u;
+  const DecInsn smulh = must_decode(kSmulh);
+  const DecInsn umulh = must_decode(kUmulh);
+  assert(smulh.kind == DEC_SMULH && smulh.ra == 31u &&
+         smulh.width == 64u && smulh.rd == 0u && smulh.rn == 1u && smulh.rm == 2u);
+  assert(umulh.kind == DEC_UMULH && umulh.ra == 31u &&
+         umulh.width == 64u && umulh.rd == 0u && umulh.rn == 1u && umulh.rm == 2u);
+  for (uint32_t ra = 0u; ra < 31u; ++ra) {
+    must_reject((kSmulh & ~kRaMask) | (ra << 10u));
+    must_reject((kUmulh & ~kRaMask) | (ra << 10u));
+  }
+  // Long multiply-add does use an accumulator field and still accepts x3.
+  const DecInsn smaddl = must_decode(0x9b220c20u);
+  const DecInsn umaddl = must_decode(0x9ba20c20u);
+  assert(smaddl.kind == DEC_SMADDL && smaddl.ra == 3u);
+  assert(umaddl.kind == DEC_UMADDL && umaddl.ra == 3u);
 }
 
 static void test_adr_adrp_and_ldr_literal() {
@@ -570,7 +593,7 @@ static void test_fail_closed_invalid() {
     assert(d_fcvtau.rd == 3u && d_fcvtau.rn == 0u && d_fcvtau.width == 32u);
   }
   must_reject(0x1EA22820u);  // FP FADD with invalid ftype=2
-  must_reject(0x1E224820u);  // FP 2-src unsupported opcode=4
+  must_reject(0x1E229820u);  // FP 2-src unallocated opcode=9
   must_reject(0x1E224020u);  // FCVT S->S (same type invalid)
   must_reject(0x0EE28420u);  // SIMD ADD with Q=0, size=3 (invalid 1D)
   must_reject(0x4E000C20u);  // SIMD DUP with imm5=0 (invalid)
@@ -594,9 +617,171 @@ static void test_fail_closed_invalid() {
   g_test_count += 2u;
 }
 
+
+static void test_scalar_advsimd_fabd_and_cvt() {
+  // Scalar AdvSIMD FABD: S (32-bit) and D (64-bit)
+  {
+    const DecInsn d = must_decode(0x7EA1D441u);  // fabd s1, s2, s1 (he-000-O2)
+    assert(d.kind == DEC_FP_BINOP && d.subop == FP_FABD && d.width == 32u);
+    assert(d.vec_subview == VEC_SUB_S && d.rd == 1u && d.rn == 2u && d.rm == 1u);
+    assert((d.flags & DEC_FLAG_FP_SIMD) != 0u);
+  }
+  {
+    const DecInsn d = must_decode(0x7EA2D421u);  // fabd s1, s1, s2 (he-004-O2)
+    assert(d.kind == DEC_FP_BINOP && d.subop == FP_FABD && d.width == 32u);
+    assert(d.rd == 1u && d.rn == 1u && d.rm == 2u);
+  }
+  {
+    const DecInsn d = must_decode(0x7EA0D420u);  // fabd s0, s1, s0 (he-020-O2)
+    assert(d.kind == DEC_FP_BINOP && d.subop == FP_FABD && d.width == 32u);
+    assert(d.rd == 0u && d.rn == 1u && d.rm == 0u);
+  }
+  {
+    const DecInsn d = must_decode(0x7EE0D420u);  // fabd d0, d1, d0
+    assert(d.kind == DEC_FP_BINOP && d.subop == FP_FABD && d.width == 64u);
+    assert(d.vec_subview == VEC_SUB_D && d.rd == 0u && d.rn == 1u && d.rm == 0u);
+  }
+  must_reject(0x5EA1D441u);  // U=0 in scalar three-same FABD slot is unallocated
+
+  // Scalar AdvSIMD SCVTF / UCVTF (vector-register to vector-register)
+  {
+    const DecInsn d = must_decode(0x5E21D800u);  // scvtf s0, s0 (he-002-O0, he-004-O0)
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_SCVTF_VEC && d.width == 32u && d.aux == 32u);
+    assert(d.vec_subview == VEC_SUB_S && d.rd == 0u && d.rn == 0u);
+    assert((d.flags & (DEC_FLAG_FP_SIMD | DEC_FLAG_SIGNED)) == (DEC_FLAG_FP_SIMD | DEC_FLAG_SIGNED));
+  }
+  {
+    const DecInsn d = must_decode(0x5E21D821u);  // scvtf s1, s1 (he-002-O2)
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_SCVTF_VEC && d.width == 32u && d.rd == 1u && d.rn == 1u);
+  }
+  {
+    const DecInsn d = must_decode(0x5E61D820u);  // scvtf d0, d1
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_SCVTF_VEC && d.width == 64u && d.aux == 64u);
+    assert(d.vec_subview == VEC_SUB_D && d.rd == 0u && d.rn == 1u);
+  }
+  {
+    const DecInsn d = must_decode(0x7E21D800u);  // ucvtf s0, s0
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_UCVTF_VEC && d.width == 32u && d.aux == 32u);
+    assert((d.flags & DEC_FLAG_SIGNED) == 0u);
+  }
+  {
+    const DecInsn d = must_decode(0x7E61D843u);  // ucvtf d3, d2
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_UCVTF_VEC && d.width == 64u && d.rd == 3u && d.rn == 2u);
+  }
+
+  // Scalar AdvSIMD FCVTZS / FCVTZU (vector-register to vector-register)
+  {
+    const DecInsn d = must_decode(0x5EA1B800u);  // fcvtzs s0, s0 (he-002-O0)
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_FCVTZS_VEC && d.width == 32u && d.aux == 32u);
+    assert(d.vec_subview == VEC_SUB_S && d.rd == 0u && d.rn == 0u);
+    assert((d.flags & (DEC_FLAG_FP_SIMD | DEC_FLAG_SIGNED)) == (DEC_FLAG_FP_SIMD | DEC_FLAG_SIGNED));
+  }
+  {
+    const DecInsn d = must_decode(0x5EA1B801u);  // fcvtzs s1, s0 (he-002-O2)
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_FCVTZS_VEC && d.width == 32u && d.rd == 1u && d.rn == 0u);
+  }
+  {
+    const DecInsn d = must_decode(0x5EE1B820u);  // fcvtzs d0, d1
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_FCVTZS_VEC && d.width == 64u && d.aux == 64u);
+    assert(d.vec_subview == VEC_SUB_D && d.rd == 0u && d.rn == 1u);
+  }
+  {
+    const DecInsn d = must_decode(0x7EA1B800u);  // fcvtzu s0, s0
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_FCVTZU_VEC && d.width == 32u && d.aux == 32u);
+    assert((d.flags & DEC_FLAG_SIGNED) == 0u);
+  }
+  {
+    const DecInsn d = must_decode(0x7EE1B843u);  // fcvtzu d3, d2
+    assert(d.kind == DEC_FP_CVT_INT && d.subop == FP_FCVTZU_VEC && d.width == 64u && d.rd == 3u && d.rn == 2u);
+  }
+  must_reject(0x5E21C800u);  // FRECPE (bit 12=0), must not match SCVTF_VEC
+  must_reject(0x5EA1A800u);  // bit 12=0, must not match FCVTZS_VEC
+
+  // AdvSIMD MOVI #0 (FP zero idioms: 2S, 4S, 1D, 2D, 16B)
+  {
+    const DecInsn d2s = must_decode(0x0F000401u);  // movi v1.2s, #0x0
+    assert(d2s.kind == DEC_SIMD_MOVI && d2s.vec_arrangement == ARR_2S && d2s.imm_u == 0ULL && d2s.rd == 1u);
+    const DecInsn d4s = must_decode(0x4F000400u);  // movi v0.4s, #0x0
+    assert(d4s.kind == DEC_SIMD_MOVI && d4s.vec_arrangement == ARR_4S && d4s.imm_u == 0ULL && d4s.rd == 0u);
+    const DecInsn d1d = must_decode(0x2F00E400u);  // movi d0, #0x0
+    assert(d1d.kind == DEC_SIMD_MOVI && d1d.vec_arrangement == ARR_1D && d1d.imm_u == 0ULL && d1d.rd == 0u);
+    const DecInsn d2d = must_decode(0x6F00E402u);  // movi v2.2d, #0x0
+    assert(d2d.kind == DEC_SIMD_MOVI && d2d.vec_arrangement == ARR_2D && d2d.imm_u == 0ULL && d2d.rd == 2u);
+    const DecInsn d16b = must_decode(0x4F00E403u); // movi v3.16b, #0x0
+    assert(d16b.kind == DEC_SIMD_MOVI && d16b.vec_arrangement == ARR_16B && d16b.imm_u == 0ULL && d16b.rd == 3u);
+  }
+}
+
+static void test_advsimd_copy_reserved_sizes() {
+  const auto check = [](uint32_t word, bool expected) {
+    DecInsn d{};
+    const bool got = decode_arm64_word(word, kBase, kBase, kWords, &d);
+    if (got != expected || (got && d.kind != DEC_SIMD_LANE && d.kind != DEC_SIMD_UMOV &&
+                            d.kind != DEC_SIMD_INS_GP && d.kind != DEC_SIMD_INS_ELEM)) {
+      std::fprintf(stderr, "unexpected AdvSIMD copy classification: %08x\n", word);
+      std::abort();
+    }
+    ++g_test_count;
+  };
+  for (uint32_t word : {0x6E006441u, 0x6E106441u, 0x4E001D20u, 0x0E083C08u, 0x4E0C3C08u})
+    check(word, false);
+  for (uint32_t word : {0x6E0C6441u, 0x6E0C6C41u, 0x4E0A1D20u, 0x4E083C08u, 0x0E0C3C08u})
+    check(word, true);
+}
+
+static void test_rescued_decode_fields() {
+  const DecInsn cc = must_decode(0xFA490140u);
+  const DecInsn cm = must_decode(0x3A451824u);
+  const DecInsn um = must_decode(0x0E0C3C08u);
+  const DecInsn ins = must_decode(0x4E0A1D20u);
+  const DecInsn ie = must_decode(0x6E0C6441u);
+  const DecInsn ie_ignored_bits = must_decode(0x6E0C6C41u);
+  const DecInsn upper_in = must_decode(0x9EAF00A0u);
+  const DecInsn upper_out = must_decode(0x9EAE0066u);
+  if (cc.kind != DEC_CCMP_REG || cc.width != 64u || cc.rn != 10u || cc.rm != 9u ||
+      cc.subop != 0u || cc.aux != 0u ||
+      cm.kind != DEC_CCMP_IMM || cm.width != 32u || cm.imm_u != 5u ||
+      cm.subop != 1u || cm.aux != 4u || !(cm.flags & DEC_FLAG_INVERT_RM) ||
+      um.kind != DEC_SIMD_UMOV || um.aux != 32u || um.aux2 != 32u ||
+      ins.kind != DEC_SIMD_INS_GP || ins.aux != 16u || ins.aux2 != 32u ||
+      ie.kind != DEC_SIMD_INS_ELEM || ie.aux != 32u || ie.aux2 != 32u || ie.imm_u != 96u ||
+      ie_ignored_bits.imm_u != ie.imm_u ||
+      upper_in.kind != DEC_SIMD_INS_GP || upper_in.aux2 != 64u || upper_in.rn != 5u ||
+      upper_out.kind != DEC_SIMD_UMOV || upper_out.aux2 != 64u || upper_out.rn != 3u)
+    std::abort();
+  must_reject(0xFA490150u);
+}
+
+static void test_barrier_decode() {
+  const DecInsn dmb = must_decode(0xD50339BFu);
+  const DecInsn dsb = must_decode(0xD5033F9Fu);
+  const DecInsn isb = must_decode(0xD5033FDFu);
+  if (dmb.kind != DEC_BARRIER || dmb.subop != 1u || dmb.aux != 9u ||
+      dsb.kind != DEC_BARRIER || dsb.subop != 0u || dsb.aux != 15u ||
+      isb.kind != DEC_BARRIER || isb.subop != 2u || isb.aux != 15u) std::abort();
+}
+
+static void test_fixed_point_inverse_decode() {
+  const DecInsn s = must_decode(0x1E18E000u);
+  const DecInsn u = must_decode(0x9E598000u);
+  const DecInsn edge = must_decode(0x9E580000u);
+  if (s.kind != DEC_FP_CVT_INT || s.subop != FP_FCVTZS || s.width != 32u ||
+      s.aux != 32u || s.imm_u != 8u ||
+      u.kind != DEC_FP_CVT_INT || u.subop != FP_FCVTZU || u.width != 64u ||
+      u.aux != 64u || u.imm_u != 32u ||
+      edge.kind != DEC_FP_CVT_INT || edge.subop != FP_FCVTZS ||
+      edge.imm_u != 64u) std::abort();
+  must_reject(0x1E184000u);
+}
+
 int main() {
+  test_rescued_decode_fields();
+  test_barrier_decode();
+  test_fixed_point_inverse_decode();
+  test_advsimd_copy_reserved_sizes();
   test_ir_core_definitions();
   test_calls_branches_and_tailcalls();
+  test_scalar_multiply_high_requires_canonical_ra();
   test_adr_adrp_and_ldr_literal();
   test_memory_load_store_nonstack_and_fp_simd();
   test_atomics();
@@ -605,6 +790,7 @@ int main() {
   test_bit_manipulation();
   test_system_pac_trap_nop();
   test_fail_closed_invalid();
+  test_scalar_advsimd_fabd_and_cvt();
   std::printf("test_arm64_ir_decode_native: PASS (%u checks)\n", g_test_count);
   return 0;
 }
