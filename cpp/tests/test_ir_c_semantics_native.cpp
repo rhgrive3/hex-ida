@@ -235,8 +235,9 @@ int main() {
   const uint32_t smov_w_to_x[] = {0x9e670000u, 0x0e072c00u, 0x91000400u, 0xd65f03c0u};  // smov w0; add x0,#1
   const uint32_t smov_livein[] = {0x4e072c00u, 0xd65f03c0u};
   const uint32_t smov_q_load[] = {0x3dc00000u, 0x4e072c00u, 0xd65f03c0u};
-  decompile(smov_livein, "smov_livein", false);
-  decompile(smov_q_load, "smov_q_load", false);
+  decompile(smov_livein, "smov_livein", true);
+  // Execute the loaded Q case below for all possible signed byte values.
+  const std::string smov_q_load_c = decompile(smov_q_load, "smov_q_load");
   decompile(fixed_invalid_w, "fixed_invalid_w", false);
 
   decompile(unknown_carry, "unknown_carry", false);
@@ -445,6 +446,7 @@ static uint64_t rbit_ref(uint64_t x, unsigned width) {
   text += decompile(upper_move, "upper_move");
   text += decompile(smov_x, "smov_x");
   text += decompile(smov_w_to_x, "smov_w_to_x");
+  text += smov_q_load_c;
   text += R"c(
 static uint32_t bits32(float x) { uint32_t b; memcpy(&b, &x, sizeof b); return b; }
 static uint64_t bits64(double x) { uint64_t b; memcpy(&b, &x, sizeof b); return b; }
@@ -466,6 +468,8 @@ int main(void) {
         const uint64_t x = UINT64_C(0xaabbccdd00112233) | ((uint64_t)b << 24);
         const int64_t expected = b < 128u ? (int64_t)b : (int64_t)b - 256;
         if (smov_x(x) != expected) return 1;
+        uint64_t qwords[2] = {x, UINT64_C(0xdeadbeefcafebabe)};
+        if ((int64_t)smov_q_load((void *)qwords) != expected) return 1;
         if ((uint64_t)smov_w_to_x(x) != (uint64_t)(uint32_t)expected + UINT64_C(1)) return 1;
     }
     const uint64_t v[] = {0, 1, 0x7fffffff, 0x80000000, 0xffffffff,

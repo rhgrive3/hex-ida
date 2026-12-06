@@ -4363,7 +4363,17 @@ HexStatus build_arm64_ssa(
                    (out->insts[def.src0].op == OP_PARAM || out->insts[def.src0].op == OP_CONST) &&
                    !(d.aux2 < raw_width && end > raw_width));
               if (!gp_backed) {
-                if (def.dead || def.op != OP_NEON_INTRINSIC) return HEX_ERR_UNSUPPORTED;
+                // The backend already lowers signed lane extraction from a
+                // vector value. Admit only proven Q loads/live-in Q values,
+                // not arbitrary scalar, PHI or call-clobbered definitions.
+                const bool q_load = def.op == OP_MEM_LOAD && def.mem_bytes == 16u &&
+                    (def.mem_flags & IR_MEM_FP_SIMD) != 0u;
+                const bool q_param = def.op == OP_PARAM && def.reg_class == REG_CLASS_VEC &&
+                    def.width == 128u;
+                if (def.dead || d.aux == 0u || (d.aux2 % d.aux) != 0u || end > 128u ||
+                    (def.op != OP_NEON_INTRINSIC && !q_load && !q_param)) {
+                  return HEX_ERR_UNSUPPORTED;
+                }
                 if (d.rd >= kNumGpRegs) break;
                 IrInst lane = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
                 lane.reg_class = REG_CLASS_GP;

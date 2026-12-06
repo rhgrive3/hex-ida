@@ -139,7 +139,7 @@ int main() {
     decompile_check(w_str_d0, "q_load_scalar_d_store_extract", true);
 
     const uint32_t w_call_q0[] = {kLdrQ0_X0, kBl4000, kRet};
-    decompile_check(w_call_q0, "reject_q_load_call_arg", false);
+    decompile_check(w_call_q0, "q_load_vector_call_arg", true, "hex_vec128_t");
 
     // Verify TERM_RET of a 128-bit vec128_wide load fails closed (unhandled_op_count > 0).
     {

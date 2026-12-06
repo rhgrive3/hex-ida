@@ -93,6 +93,15 @@ void decompile_check(const uint32_t (&words)[N], const char* name, bool expect_o
 }  // namespace
 
 int main() {
+  // Architectural upper-bit clearing after scalar SIMD loads.
+  {
+    const uint32_t words[] = {0xfd400000u, kStrQ0_X1, kRet}; // LDR D0, [X0]
+    decompile_check(words, "ldr_d_str_q_zero_extend", true, "__hex_a64_store_q");
+  }
+  {
+    const uint32_t words[] = {0xbd400000u, kStrQ0_X1, kRet}; // LDR S0, [X0]
+    decompile_check(words, "ldr_s_str_q_zero_extend", true, "__hex_a64_store_q");
+  }
   // 1. Positive: 128-bit MOVI -> __hex_a64_store_q with exact bit pattern.
   {
     const uint32_t words[] = {kMoviV0_16b_0x42, kStrQ0_X0, kRet};
@@ -123,6 +132,16 @@ int main() {
   {
     const uint32_t words[] = {kStrQ0_X0, kRet};
     decompile_check(words, "q_param_store", true, "unsigned __int128", nullptr);
+  }
+
+  // SMOV is a bit extraction followed by sign extension, not an FP conversion.
+  {
+    const uint32_t words[] = {kLdrQ0_X0, 0x4e042c00u, kRet}; // SMOV X0, V0.S[0]
+    decompile_check(words, "smov_q_load", true, "__hex_a64_neon_lane_get");
+  }
+  {
+    const uint32_t words[] = {0x4e142c00u, kRet}; // SMOV X0, V0.S[2]
+    decompile_check(words, "smov_high_q_param", true, "hex_vec128_t");
   }
 
   // 5. Positive: 128-bit Q load -> Q store.
@@ -170,6 +189,6 @@ int main() {
     decompile_check(words, "reject_v8_keep_lo64_128bit_use", false, nullptr, nullptr, &protos);
   }
 
-  std::printf("test_arm64_vec128_neon_movi_native: all 9 tests passed\n");
+  std::printf("test_arm64_vec128_neon_movi_native: all tests passed\n");
   return 0;
 }

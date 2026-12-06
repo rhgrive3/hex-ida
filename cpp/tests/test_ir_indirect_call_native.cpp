@@ -184,6 +184,8 @@ static void test_unprototyped_wide128_and_fail_closed() {
     IrInst insts[4];
     std::memset(insts, 0, sizeof(insts));
     insts[0].op = OP_PARAM;
+    insts[0].src0 = insts[0].src1 = insts[0].src2 = insts[0].mem_token = kNoVal;
+    insts[0].var_idx = -1;
     insts[0].width = 128u;
     insts[0].reg_class = REG_CLASS_VEC;
     insts[0].slot = kSlotV0;
@@ -191,6 +193,9 @@ static void test_unprototyped_wide128_and_fail_closed() {
     insts[0].block = 0u;
 
     insts[1].op = OP_CALL;
+    insts[1].mem_token = kNoVal;
+    insts[1].slot = kNoVal;
+    insts[1].var_idx = -1;
     insts[1].width = 64u;
     insts[1].reg_class = REG_CLASS_GP;
     insts[1].src0 = 0u;
@@ -233,7 +238,13 @@ static void test_unprototyped_wide128_and_fail_closed() {
     CHECK(res.unknown_arg_count == 0u);
     CHECK(res.printed.ok && res.printed.text != nullptr);
     CHECK(std::strstr(res.printed.text, "unsigned __int128") != nullptr);
-    CHECK(std::strstr(res.printed.text, "(*)(unsigned __int128))sub_200000)") != nullptr);
+    if (res.validate_failed()) {
+      std::fprintf(stderr, "vector call validation failed: unsupported=%u unknown_arg=%u\n",
+                   res.unhandled_op_count, res.unknown_arg_count);
+    }
+    CHECK(!res.validate_failed());
+    CHECK(std::strstr(res.printed.text, "(*)(hex_vec128_t))sub_200000)") != nullptr);
+    CHECK(std::strstr(res.printed.text, "(*)(unsigned __int128))") == nullptr);
   }
 
   // 2) Negative fail-closed: IR_CALL_ARG_UNPROTOTYPED_WIDE with 64-bit narrowed arg
