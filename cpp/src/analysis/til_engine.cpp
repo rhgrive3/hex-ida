@@ -116,6 +116,7 @@ inline bool string_equals_pool(const uint8_t* data, uint32_t str_start, uint32_t
 inline bool is_mangled_prefix(const uint8_t* sym, uint32_t len) {
   if (len >= 2u && sym[0] == '_' && sym[1] == 'Z') return true;
   if (len >= 3u && sym[0] == '_' && sym[1] == '_' && sym[2] == 'Z') return true;
+  if (len >= 4u && sym[0] == '_' && sym[1] == '_' && sym[2] == '_' && sym[3] == 'Z') return true;
   if (len >= 2u && sym[0] == '$' && (sym[1] == 's' || sym[1] == 'S')) return true;
   if (len >= 3u && sym[0] == '_' && sym[1] == '$' && (sym[2] == 's' || sym[2] == 'S')) return true;
   if (len >= 3u && sym[0] == '_' && sym[1] == 'T' && sym[2] == '0') return true;

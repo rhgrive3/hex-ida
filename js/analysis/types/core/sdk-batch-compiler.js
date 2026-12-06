@@ -415,8 +415,11 @@ export async function extractSdkZipFiles(zipBytes, {
       if (fileCount > maxFiles) {
         throw new Error(`ZIP contains too many files (${fileCount} > ${maxFiles})`);
       }
-      const origSize = file.originalSize >>> 0;
-      const compSize = file.size >>> 0;
+      const origSize = Number(file.originalSize ?? 0);
+      const compSize = Number(file.size ?? 0);
+      if (!Number.isFinite(origSize) || origSize < 0 || !Number.isFinite(compSize) || compSize < 0) {
+        throw new Error(`Invalid ZIP entry size for '${file.name}'`);
+      }
       if (origSize > maxSingleFileBytes) {
         throw new Error(`File '${file.name}' exceeds max single file size (${origSize} > ${maxSingleFileBytes})`);
       }
@@ -825,7 +828,7 @@ export async function compileSdkBatch(inputs, {
   const allLayoutsByTid = new Map(mergedLayouts.map((l) => [l.tid, l]));
 
   const chunks = [];
-  if (mergedTypes.length <= safeMaxTypesPerPack && allFuncs.length <= safeMaxEntriesPerPack) {
+  if (mergedTypes.length <= safeMaxTypesPerPack && allFuncs.length <= safeMaxEntriesPerPack && allSels.length <= safeMaxEntriesPerPack) {
     chunks.push(
       buildRebasedChunk({
         id: packId,
@@ -841,14 +844,16 @@ export async function compileSdkBatch(inputs, {
     const numChunks = Math.max(
       Math.ceil(mergedTypes.length / safeMaxTypesPerPack),
       Math.ceil(allFuncs.length / safeMaxEntriesPerPack),
+      Math.ceil(allSels.length / safeMaxEntriesPerPack),
       1
     );
     const funcsPerChunk = Math.max(1, Math.ceil(allFuncs.length / numChunks));
     const typesPerChunk = Math.max(1, Math.ceil(mergedTypes.length / numChunks));
+    const selsPerChunk = Math.max(1, Math.ceil(allSels.length / numChunks));
     for (let c = 0; c < numChunks; c++) {
       const tSlice = mergedTypes.slice(c * typesPerChunk, (c + 1) * typesPerChunk);
       const fSlice = allFuncs.slice(c * funcsPerChunk, (c + 1) * funcsPerChunk);
-      const sSlice = c === 0 ? allSels : [];
+      const sSlice = allSels.slice(c * selsPerChunk, (c + 1) * selsPerChunk);
       chunks.push(
         buildRebasedChunk({
           id: `${packId}-part${c + 1}`,

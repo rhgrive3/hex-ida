@@ -203,7 +203,7 @@ function findImportScriptsCalls(source) {
         const prevChar = i > start ? source[i - 1] : '';
         const afterIdent = i + 'importScripts'.length;
         const nextChar = source[afterIdent] || '';
-        if (!/[a-zA-Z0-9_$]/.test(prevChar) && lastSig !== '.' && !/[a-zA-Z0-9_$]/.test(nextChar)) {
+        if (!/[a-zA-Z0-9_$]/.test(prevChar) && lastSig !== '.' && lastWord !== 'function' && !/[a-zA-Z0-9_$]/.test(nextChar)) {
           let after = afterIdent;
           while (after < len && /\s/.test(source[after])) after++;
           if (source[after] === '(') {
@@ -241,6 +241,14 @@ function findImportScriptsCalls(source) {
             if (depth !== 0) throw new Error('Unterminated importScripts() call.');
             const argsEnd = after;
             after++;
+            let afterParen = after;
+            while (afterParen < len && /\s/.test(source[afterParen])) afterParen++;
+            if (source[afterParen] === '{') {
+              i = after;
+              lastSig = ')';
+              lastWord = '';
+              continue;
+            }
             let callEnd = after;
             while (callEnd < len && /[ \t\r\f\v]/.test(source[callEnd])) callEnd++;
             if (source[callEnd] === ';') callEnd++;
@@ -286,8 +294,9 @@ function inlineImportScripts(entryPath, sources, stack = []) {
   let cursor = 0;
   for (const call of calls) {
     out += text.slice(cursor, call.start);
-    const matches = [...String(call.args).matchAll(/(['"])([^'"]+)\1/g)];
-    const residue = String(call.args)
+    const strippedArgs = String(call.args).replace(/(['"])([^'"]+)\1|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (m, q) => (q ? m : ''));
+    const matches = [...strippedArgs.matchAll(/(['"])([^'"]+)\1/g)];
+    const residue = strippedArgs
       .replace(/(['"])([^'"]+)\1/g, '')
       .replace(/[\s,]/g, '');
     if (!matches.length || residue) {

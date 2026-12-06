@@ -168,7 +168,8 @@ function liftPtest(instruction, context, family) {
     if (bytes.length < cursor + 4 || bytes[cursor] !== 0x0f || bytes[cursor + 1] !== 0x38 || bytes[cursor + 2] !== 0x17) return null;
   } else {
     const vex = vexInfo(ctx.instruction);
-    if (!vex || vex.kind !== 'vex3' || vex.map !== 2 || vex.pp !== 1 || vex.width !== width) return null;
+    const vexByte2 = vex ? bytes[vex.prefixOffset + 2] : undefined;
+    if (!vex || vex.kind !== 'vex3' || vex.map !== 2 || vex.pp !== 1 || vex.width !== width || vex.vvvv !== 15 || vexByte2 == null || (vexByte2 & 0x80) !== 0) return null;
     const opcodeIndex = vex.prefixOffset + vex.prefixLength;
     if (opcodeIndex >= bytes.length || bytes[opcodeIndex] !== 0x17) return null;
   }

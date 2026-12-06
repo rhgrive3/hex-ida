@@ -938,7 +938,7 @@ function readRawMachOSymbolNames(r, symtabs, bits, budget = null, maxSymbols = 2
           const remStr = Math.floor(budget.remaining('stringBytes') / 2);
           maxLen = Math.min(maxLen, remIn, remStr + 1);
           if (maxLen <= 0) {
-            budget.take({ stringBytes: 1 }, 'raw-symbol-name');
+            budget.take(remIn <= 0 ? { inputBytes: 1 } : { stringBytes: 1 }, 'raw-symbol-name');
             break;
           }
         }

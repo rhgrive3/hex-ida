@@ -288,7 +288,7 @@ export class HexDbWorkerHost {
       }
 
       case 'close': {
-        this._converger.stop();
+        this._converger.reset();
         await this._converger.drain();
         this._converger._store = null;
         this._clearEvictor();

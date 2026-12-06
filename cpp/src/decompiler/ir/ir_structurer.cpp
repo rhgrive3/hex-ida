@@ -1092,7 +1092,7 @@ class CfgStructurer {
 
       hex::Vec<CStmt*> case_stmts(arena_);
       if (is_valid_block(target) && target != merge_block) {
-        if (!structure_region(target, merge_block, loop_header, merge_block, -1, depth + 1u, case_stmts)) {
+        if (!structure_region(target, merge_block, loop_header, merge_block, -1, depth + 1u, case_stmts, true)) {
           return false;
         }
       }
@@ -1119,7 +1119,7 @@ class CfgStructurer {
 
     if (has_default) {
       hex::Vec<CStmt*> def_stmts(arena_);
-      if (!structure_region(blk.switch_default, merge_block, loop_header, merge_block, -1, depth + 1u, def_stmts)) {
+      if (!structure_region(blk.switch_default, merge_block, loop_header, merge_block, -1, depth + 1u, def_stmts, true)) {
         return false;
       }
       if (def_stmts.empty() || !block_ends_with_terminator_stmt(def_stmts.back())) {
@@ -1177,7 +1177,8 @@ class CfgStructurer {
                         int32_t loop_exit,
                         int32_t skip_loop_header,
                         uint32_t depth,
-                        hex::Vec<CStmt*>& out) {
+                        hex::Vec<CStmt*>& out,
+                        bool emit_continue_on_loop_header = false) {
     if (depth >= opts_.max_recursion_depth) {
       abort_reason_ = STRUCT_DEGRADE_RECURSION_DEPTH;
       return false;
@@ -1192,8 +1193,23 @@ class CfgStructurer {
         return false;
       }
 
-      // Reaching the enclosing loop header from inside its body naturally ends the iteration.
+      // Reaching the enclosing loop header from inside its body ends the iteration.
+      // When nested inside a sub-region (e.g. switch case or if-branch where stop_block != loop_exit),
+      // emit an explicit continue (or degrade if a do-while latch would be bypassed).
       if (loop_header >= 0 && cur == loop_header && cur != skip_loop_header) {
+        if (emit_continue_on_loop_header || (stop_block >= 0 && stop_block != loop_exit)) {
+          const int32_t enc_lid = header_to_loop_[loop_header];
+          if (enc_lid >= 0) {
+            const LoopInfo& enc_lp = loops_[static_cast<size_t>(enc_lid)];
+            if (enc_lp.kind == LOOP_DO_WHILE && enc_lp.primary_latch != loop_header) {
+              abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
+              return false;
+            }
+          }
+          CStmt* cont = builder_.make_continue(cfg_.blocks[static_cast<uint32_t>(cur)].addr, cur);
+          if (!cont || !out.push_back(cont)) return false;
+          ++stats_.num_continue;
+        }
         return true;
       }
 

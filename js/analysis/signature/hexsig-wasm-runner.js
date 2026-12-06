@@ -1271,10 +1271,11 @@ export async function runLocalHexSigScan(app, opts = {}) {
     return emptyResult();
   }
 
+  const prevAppliedEpoch = app._hexsigPacksAppliedEpoch;
   if (currentEpoch != null) {
     app._hexsigPacksAppliedEpoch = currentEpoch;
   }
-
+  try {
   const rawFuncs = Array.from(new Set(symbols.funcs)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const regions = app.store?.get?.('regions') || [];
   const textRegions = regions.filter((r) => r && r.exec && r.size > 0n);
@@ -1459,4 +1460,10 @@ export async function runLocalHexSigScan(app, opts = {}) {
     totalMatched: matched + structMatched,
     packs: packs.length,
   };
+  } catch (err) {
+    if (currentEpoch != null && app._hexsigPacksAppliedEpoch === currentEpoch) {
+      app._hexsigPacksAppliedEpoch = prevAppliedEpoch;
+    }
+    throw err;
+  }
 }

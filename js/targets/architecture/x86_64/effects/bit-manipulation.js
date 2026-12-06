@@ -79,7 +79,8 @@ function liftPopcnt(ctx) {
   if (ctx.operands.length !== 2 || destination?.type !== 'register' || !VALID_WIDTHS.has(width)) return null;
   if (!['register', 'memory'].includes(sourceOperand?.type) || Number(sourceOperand.widthBits) !== width) return null;
   const { legacy, body } = stripPrefixes(ctx.instruction.rawBytes);
-  if (!legacy.includes(0xf3) || body.length < 3 || body[0] !== 0x0f || body[1] !== 0xb8) return null;
+  const lastRep = [...legacy].reverse().find((b) => b === 0xf2 || b === 0xf3);
+  if (lastRep !== 0xf3 || body.length < 3 || body[0] !== 0x0f || body[1] !== 0xb8) return null;
 
   const faults = [];
   const source = readSourceOperand(ctx, sourceOperand, width, faults, 'popcnt');
@@ -118,7 +119,8 @@ function liftZeroCount(ctx, family) {
   if (!['register', 'memory'].includes(sourceOperand?.type) || Number(sourceOperand.widthBits) !== width) return null;
   const expectedOpcode = family === 'lzcnt' ? 0xbd : 0xbc;
   const { legacy, body } = stripPrefixes(ctx.instruction.rawBytes);
-  if (!legacy.includes(0xf3) || body.length < 3 || body[0] !== 0x0f || body[1] !== expectedOpcode) return null;
+  const lastRep = [...legacy].reverse().find((b) => b === 0xf2 || b === 0xf3);
+  if (lastRep !== 0xf3 || body.length < 3 || body[0] !== 0x0f || body[1] !== expectedOpcode) return null;
 
   const faults = [];
   const source = readSourceOperand(ctx, sourceOperand, width, faults, family);

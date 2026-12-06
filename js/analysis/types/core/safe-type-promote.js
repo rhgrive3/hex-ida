@@ -125,8 +125,21 @@ export function resolveCanonicalTypeSize(typeStr, options = {}) {
     .trim();
   if (!trimmed || FORBIDDEN_TYPE_NAMES.has(trimmed)) return null;
 
-  // Function pointer or pointer-to-array: e.g. `void (*)(int)`, `int (*)[4]`
-  if (/\(\s*\*\s*\)/.test(trimmed)) {
+  // Array of function pointers / pointers-to-array: e.g. `void (*[4])(int)`
+  const arrFnPtrMatch = /\(\s*\*(?:\s*(?:const|volatile|restrict)\b)*\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*((?:\[\s*\d+\s*\])+)\s*\)/.exec(trimmed);
+  if (arrFnPtrMatch) {
+    let mult = 1;
+    for (const m of arrFnPtrMatch[1].matchAll(/\[\s*(\d+)\s*\]/g)) {
+      const count = Number(m[1]);
+      if (!Number.isSafeInteger(count) || count <= 0) return null;
+      mult *= count;
+      if (!Number.isSafeInteger(mult)) return null;
+    }
+    const total = archPtrBytes * mult;
+    return Number.isSafeInteger(total) ? total : null;
+  }
+  // Function pointer or pointer-to-array: e.g. `void (*)(int)`, `int (*const)[4]`, `int (*p)[4]`
+  if (/\(\s*\*(?:\s*(?:const|volatile|restrict)\b)*\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*\)/.test(trimmed)) {
     return archPtrBytes;
   }
 

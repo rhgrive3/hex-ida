@@ -321,6 +321,7 @@ export function preprocessC11Header(source) {
   const defines = new Map();
   const includes = [];
   const outLines = [];
+  const definedMacros = new Set(defines.keys());
   const condStack = [];
   const isCondActive = () => condStack.length === 0 || condStack[condStack.length - 1].active;
   const evalIfCond = (expr) => {
@@ -351,14 +352,15 @@ export function preprocessC11Header(source) {
     const ifdefMatch = /^#\s*ifdef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
     if (ifdefMatch) {
       const parentActive = isCondActive();
-      condStack.push({ parentActive, active: parentActive, branchTaken: true });
+      const cond = definedMacros.has(ifdefMatch[1]) || defines.has(ifdefMatch[1]);
+      condStack.push({ parentActive, active: parentActive && cond, branchTaken: cond });
       outLines.push('');
       continue;
     }
     const ifndefMatch = /^#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
     if (ifndefMatch) {
       const parentActive = isCondActive();
-      const cond = !defines.has(ifndefMatch[1]);
+      const cond = !(definedMacros.has(ifndefMatch[1]) || defines.has(ifndefMatch[1]));
       condStack.push({ parentActive, active: parentActive && cond, branchTaken: cond });
       outLines.push('');
       continue;
@@ -404,10 +406,23 @@ export function preprocessC11Header(source) {
       continue;
     }
 
+    const undefMatch = /^#\s*undef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
+    if (undefMatch) {
+      definedMacros.delete(undefMatch[1]);
+      defines.delete(undefMatch[1]);
+      outLines.push('');
+      continue;
+    }
+    const fnMacroMatch = /^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\(/.exec(trim);
+    if (fnMacroMatch) {
+      definedMacros.add(fnMacroMatch[1]);
+      continue;
+    }
     const defMatch = /^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.*))?$/.exec(trim);
-    if (defMatch && !/^#\s*define\s+[A-Za-z_][A-Za-z0-9_]*\(/.test(trim)) {
+    if (defMatch) {
       const name = defMatch[1];
       const rhs = (defMatch[2] || '').trim();
+      definedMacros.add(name);
       if (rhs) {
         const val = evalIntExpr(rhs, defines);
         if (val !== null) {
@@ -1730,25 +1745,26 @@ export function compileParsedHeaderToIr(parsed, {
     const longBits = (parsed.abi?.longSize ?? parsed.abi?.ptrSize ?? 8) * 8;
     const longDoubleBits = (parsed.abi?.longDoubleSize ?? 16) * 8;
     if (!typeRef || depth > 12) return ptrBits;
-    if ((typeRef.ptrDepth || 0) > 0 || typeRef.isFuncPtr) return ptrBits;
+    const scaleArr = (elemBits) => (typeRef.arrayLen != null && typeRef.arrayLen > 0 ? elemBits * typeRef.arrayLen : elemBits);
+    if ((typeRef.ptrDepth || 0) > 0 || typeRef.isFuncPtr) return scaleArr(ptrBits);
     if (typeRef.kind === 'primitive') {
-      if (typeRef.name === 'long double') return longDoubleBits;
+      if (typeRef.name === 'long double') return scaleArr(longDoubleBits);
       if (
         typeRef.name === 'long' || typeRef.name === 'long int' || typeRef.name === 'signed long'
         || typeRef.name === 'signed long int'
         || typeRef.name === 'unsigned long' || typeRef.name === 'unsigned long int'
-      ) return longBits;
+      ) return scaleArr(longBits);
       const prim = BUILTIN_PRIMITIVES.get(typeRef.name);
-      return prim ? prim.size * 8 : 32;
+      return scaleArr(prim ? prim.size * 8 : 32);
     }
     if (typeRef.kind === 'struct') {
-      return (parsed.structs.get(typeRef.name)?.size || 0) * 8;
+      return scaleArr((parsed.structs.get(typeRef.name)?.size || 0) * 8);
     }
     if (typeRef.kind === 'union') {
-      return (parsed.unions.get(typeRef.name)?.size || 0) * 8;
+      return scaleArr((parsed.unions.get(typeRef.name)?.size || 0) * 8);
     }
     if (typeRef.kind === 'enum') {
-      return (parsed.enums.get(typeRef.name)?.size || 4) * 8;
+      return scaleArr((parsed.enums.get(typeRef.name)?.size || 4) * 8);
     }
     if (typeRef.kind === 'named') {
       if (
@@ -1757,24 +1773,24 @@ export function compileParsedHeaderToIr(parsed, {
         || typeRef.name === 'id' || typeRef.name === 'SEL' || typeRef.name === 'Class'
         || typeRef.name === 'NSInteger' || typeRef.name === 'NSUInteger' || typeRef.name === 'CGFloat'
       ) {
-        return ptrBits;
+        return scaleArr(ptrBits);
       }
       const prim = BUILTIN_PRIMITIVES.get(typeRef.name);
-      if (prim) return prim.size * 8;
+      if (prim) return scaleArr(prim.size * 8);
       if (parsed.typedefs.has(typeRef.name)) {
-        return resolveTypeRefBits(parsed.typedefs.get(typeRef.name), depth + 1);
+        return scaleArr(resolveTypeRefBits(parsed.typedefs.get(typeRef.name), depth + 1));
       }
       if (parsed.structs.has(typeRef.name)) {
-        return (parsed.structs.get(typeRef.name)?.size || 0) * 8;
+        return scaleArr((parsed.structs.get(typeRef.name)?.size || 0) * 8);
       }
       if (parsed.unions.has(typeRef.name)) {
-        return (parsed.unions.get(typeRef.name)?.size || 0) * 8;
+        return scaleArr((parsed.unions.get(typeRef.name)?.size || 0) * 8);
       }
       if (parsed.enums.has(typeRef.name)) {
-        return (parsed.enums.get(typeRef.name)?.size || 4) * 8;
+        return scaleArr((parsed.enums.get(typeRef.name)?.size || 4) * 8);
       }
     }
-    return ptrBits;
+    return scaleArr(ptrBits);
   }
 
   for (const [name, td] of parsed.typedefs.entries()) {

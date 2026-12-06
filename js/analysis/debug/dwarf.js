@@ -1207,7 +1207,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
         unit.addrBase = base != null && sections.debug_addr && base <= sections.debug_addr.length
           ? base
           : null;
-        if (rawBig == null) {
+        if (base == null) {
           dieComplete = false;
           unitComplete = false;
           complete = false;

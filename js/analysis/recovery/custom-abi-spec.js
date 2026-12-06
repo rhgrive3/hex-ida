@@ -464,7 +464,8 @@ export function projectCustomAbiToSig16(spec, inoutSig16 = {}, inoutPinMask = 0,
 
   let gpArgMask = 0;
   let fpArgMask = 0;
-  for (let i = 0; i < spec.argCount; i++) {
+  const argCount = Number(spec.argCount ?? spec.argLocs?.length ?? 0);
+  for (let i = 0; i < argCount; i++) {
     const loc = spec.argLocs[i];
     if (loc.locKind === ABI_LOC_KIND.GPR && loc.regId < 8) gpArgMask |= 1 << loc.regId;
     if (loc.locKind === ABI_LOC_KIND.GPR_PAIR) {
@@ -528,7 +529,7 @@ export function exportCustomAbiWasm192(spec) {
   dv.setBigUint64(0x00, BigInt.asUintN(64, toBigIntVa(spec.funcVa ?? 0n)), true);
   dv.setUint32(0x08, (spec.abiFlags ?? 0) >>> 0, true);
   dv.setUint16(0x0c, (spec.spPurgeBytes ?? 0) & 0xffff, true);
-  dv.setUint8(0x0e, (spec.argCount ?? 0) & 0xff);
+  dv.setUint8(0x0e, Number(spec.argCount ?? spec.argLocs?.length ?? 0) & 0xff);
   dv.setUint8(0x0f, computeRetCount(spec.retLoc) & 0xff);
   writeAbiLoc(dv, 0x10, spec.retLoc);
   dv.setUint32(0x18, (spec.retHexType ?? 0) >>> 0, true);
@@ -552,7 +553,7 @@ export class CustomAbiStore {
 
   set(funcVa, spec) {
     const vaBig = toBigIntVa(funcVa);
-    const full = { ...spec, funcVa: vaBig, retCount: computeRetCount(spec.retLoc) };
+    const full = { ...spec, funcVa: vaBig, argCount: spec.argCount ?? spec.argLocs?.length ?? 0, retCount: computeRetCount(spec.retLoc) };
     const check = validateCustomAbiSpec(full, this.archAdapter);
     if (!check.ok) return { ok: false, reason: check.reason };
     this.specs.set(vaBig, full);

@@ -240,15 +240,15 @@ export function scoreHexSigPair(queryFp, entryFp) {
     sL2 = Math.min(sL2Cap, (wlEq && qBb >= 3 ? 180 : 0) + structScore);
   }
 
-  const qCrypto = (queryFp.l3CryptoMask ?? 0) & 0xffff;
-  const eCrypto = (entryFp.l3CryptoMask ?? 0) & 0xffff;
+  const qCrypto = (q.l3CryptoMask ?? 0) & 0xffff;
+  const eCrypto = (e.l3CryptoMask ?? 0) & 0xffff;
   const cryptoHit = (qCrypto & eCrypto) !== 0 ? 1 : 0;
   const reqCryptoMiss = eCrypto !== 0 && (qCrypto & eCrypto) === 0 ? 1 : 0;
-  const strEq = (BigInt(queryFp.l3StrHash64 ?? 0n) !== 0n)
-    && (BigInt(queryFp.l3StrHash64 ?? 0n) === BigInt(entryFp.l3StrHash64 ?? 0n)) ? 1 : 0;
-  const constEq = (BigInt(queryFp.l3ConstHash64 ?? 0n) !== 0n)
-    && (BigInt(queryFp.l3ConstHash64 ?? 0n) === BigInt(entryFp.l3ConstHash64 ?? 0n)) ? 1 : 0;
-  const hintHit = (((queryFp.l3LibHintMask ?? 0) & (entryFp.l3LibHintMask ?? 0)) !== 0) ? 1 : 0;
+  const strEq = (BigInt(q.l3StrHash64 ?? 0n) !== 0n)
+    && (BigInt(q.l3StrHash64 ?? 0n) === BigInt(e.l3StrHash64 ?? 0n)) ? 1 : 0;
+  const constEq = (BigInt(q.l3ConstHash64 ?? 0n) !== 0n)
+    && (BigInt(q.l3ConstHash64 ?? 0n) === BigInt(e.l3ConstHash64 ?? 0n)) ? 1 : 0;
+  const hintHit = (((q.l3LibHintMask ?? 0) & (e.l3LibHintMask ?? 0)) !== 0) ? 1 : 0;
   const rawL3 = 200 * cryptoHit - 150 * reqCryptoMiss + 180 * strEq + 150 * constEq + 60 * hintHit;
   const sL3 = Math.max(0, Math.min(350, rawL3));
 

@@ -581,6 +581,7 @@ function hasFpOrSimdOperand(instruction) {
   const ops = Array.isArray(instruction?.ops) ? instruction.ops : [];
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i];
+    if (op?.k === 'elem' || op?.k === 'list') return true;
     if (op?.k === 'reg') {
       const cls = typeof op.cls === 'string' ? op.cls.toLowerCase() : '';
       if (cls === 'fp' || cls === 'vec' || cls === 'simd') return true;
@@ -611,7 +612,7 @@ function matchesDataProcessingImmediateWord(word, mnemonic) {
     return mnemonic === 'subs' || (mnemonic === 'cmp' && rd === 31);
   }
   if (op === 3) {
-    if (((word >>> 29) & 1) !== 0) return false;
+    if (((word >>> 31) & 1) !== 1 || ((word >>> 29) & 1) !== 0 || ((word >>> 22) & 1) !== 0 || ((word >>> 14) & 3) !== 0) return false;
     return ((word >>> 30) & 1) === 0 ? mnemonic === 'addg' : mnemonic === 'subg';
   }
   if (op === 4) {
@@ -631,12 +632,14 @@ function matchesDataProcessingImmediateWord(word, mnemonic) {
     return false;
   }
   if (op === 6) {
+    if (((word >>> 22) & 1) !== ((word >>> 31) & 1)) return false;
     const opc = (word >>> 29) & 3;
     if (opc === 0) return mnemonic === 'sbfm' || mnemonic === 'asr' || mnemonic === 'sbfiz' || mnemonic === 'sbfx' || mnemonic === 'sxtb' || mnemonic === 'sxth' || mnemonic === 'sxtw';
     if (opc === 1) return mnemonic === 'bfm' || mnemonic === 'bfi' || mnemonic === 'bfxil' || mnemonic === 'bfc';
     if (opc === 2) return mnemonic === 'ubfm' || mnemonic === 'lsl' || mnemonic === 'lsr' || mnemonic === 'ubfiz' || mnemonic === 'ubfx' || mnemonic === 'uxtb' || mnemonic === 'uxth' || mnemonic === 'uxtw';
     return false;
   }
+  if (((word >>> 29) & 3) !== 0 || ((word >>> 21) & 1) !== 0 || ((word >>> 22) & 1) !== ((word >>> 31) & 1)) return false;
   return mnemonic === 'extr' || mnemonic === 'ror';
 }
 
@@ -690,7 +693,7 @@ function matchesBranchExceptionSystemWord(word, mnemonic) {
       if (op2 === 5) return mnemonic === 'dmb';
       if (op2 === 6) return mnemonic === 'isb';
       if (op2 === 7) return mnemonic === 'sb';
-      return mnemonic === 'msr';
+      return false;
     }
     if (L === 0 && op0Sys === 0 && crn === 4 && rt === 31) {
       return ARM64_PSTATE_MNEMONICS.has(mnemonic);
@@ -700,22 +703,44 @@ function matchesBranchExceptionSystemWord(word, mnemonic) {
     }
     if (L === 0 && op0Sys === 1) return ARM64_SYS_OP1_MNEMONICS.has(mnemonic);
     if (L === 1 && op0Sys === 1) return mnemonic === 'sysl';
-    if (L === 0) return mnemonic === 'msr';
-    return mnemonic === 'mrs';
+    if (op0Sys >= 2) return L === 0 ? mnemonic === 'msr' : mnemonic === 'mrs';
+    return false;
   }
   if (((word & 0xfe000000) >>> 0) === 0xd6000000) {
     const opc = (word >>> 21) & 0xf;
     const op2 = (word >>> 16) & 0x1f;
     const op3 = (word >>> 10) & 0x3f;
+    const rn = (word >>> 5) & 0x1f;
     const op4 = word & 0x1f;
     if (op2 !== 0x1f) return false;
-    if (opc === 0) return (op3 === 0 && op4 === 0) ? mnemonic === 'br' : (mnemonic === 'braaz' || mnemonic === 'brabz');
-    if (opc === 1) return (op3 === 0 && op4 === 0) ? mnemonic === 'blr' : (mnemonic === 'blraaz' || mnemonic === 'blrabz');
-    if (opc === 2) return (op3 === 0 && op4 === 0) ? mnemonic === 'ret' : (mnemonic === 'retaa' || mnemonic === 'retab');
-    if (opc === 4) return (op3 === 0 && op4 === 0) ? mnemonic === 'eret' : (mnemonic === 'eretaa' || mnemonic === 'eretab');
-    if (opc === 5) return mnemonic === 'drps';
-    if (opc === 8) return mnemonic === 'braa' || mnemonic === 'brab';
-    if (opc === 9) return mnemonic === 'blraa' || mnemonic === 'blrab';
+    if (opc === 0) {
+      if (op3 === 0 && op4 === 0) return mnemonic === 'br';
+      if (op4 === 31 && op3 === 2) return mnemonic === 'braaz';
+      if (op4 === 31 && op3 === 3) return mnemonic === 'brabz';
+      return false;
+    }
+    if (opc === 1) {
+      if (op3 === 0 && op4 === 0) return mnemonic === 'blr';
+      if (op4 === 31 && op3 === 2) return mnemonic === 'blraaz';
+      if (op4 === 31 && op3 === 3) return mnemonic === 'blrabz';
+      return false;
+    }
+    if (opc === 2) {
+      if (op3 === 0 && op4 === 0) return mnemonic === 'ret';
+      if (rn === 31 && op4 === 31 && op3 === 2) return mnemonic === 'retaa';
+      if (rn === 31 && op4 === 31 && op3 === 3) return mnemonic === 'retab';
+      return false;
+    }
+    if (opc === 4) {
+      if (rn !== 31) return false;
+      if (op3 === 0 && op4 === 0) return mnemonic === 'eret';
+      if (op4 === 31 && op3 === 2) return mnemonic === 'eretaa';
+      if (op4 === 31 && op3 === 3) return mnemonic === 'eretab';
+      return false;
+    }
+    if (opc === 5) return rn === 31 && op3 === 0 && op4 === 0 && mnemonic === 'drps';
+    if (opc === 8) return (op3 === 2 && mnemonic === 'braa') || (op3 === 3 && mnemonic === 'brab');
+    if (opc === 9) return (op3 === 2 && mnemonic === 'blraa') || (op3 === 3 && mnemonic === 'blrab');
     return false;
   }
   if (((word & 0x7c000000) >>> 0) === 0x14000000) {
@@ -744,9 +769,13 @@ function matchesLoadStoreWord(word, mnemonic) {
   if (((word & 0x3a000000) >>> 0) === 0x28000000) {
     const isLoad = ((word >>> 22) & 1) !== 0;
     const opc = (word >>> 30) & 3;
+    if (opc === 3) return false;
     const isFp = ((word >>> 26) & 1) !== 0;
     const mode = (word >>> 23) & 3;
-    if (mode === 0) return isLoad ? mnemonic === 'ldnp' : mnemonic === 'stnp';
+    if (mode === 0) {
+      if (!isFp && opc === 1) return false;
+      return isLoad ? mnemonic === 'ldnp' : mnemonic === 'stnp';
+    }
     if (isLoad) return (!isFp && opc === 1) ? mnemonic === 'ldpsw' : mnemonic === 'ldp';
     return (!isFp && opc === 1) ? mnemonic === 'stgp' : mnemonic === 'stp';
   }
@@ -771,7 +800,7 @@ function matchesLoadStoreWord(word, mnemonic) {
     return isLoad ? ARM64_SIMD_STRUCT_LOAD.has(mnemonic) : ARM64_SIMD_STRUCT_STORE.has(mnemonic);
   }
   // LDAPR
-  if (((word & 0x3fe0fc00) >>> 0) === 0x38a0c000) {
+  if (((word & 0x3ffffc00) >>> 0) === 0x38a0c000) {
     return mnemonic === 'ldapr' || mnemonic === 'ldaprb' || mnemonic === 'ldaprh';
   }
   // LDAPUR / STLUR
@@ -790,18 +819,19 @@ function matchesLoadStoreWord(word, mnemonic) {
       return (word & 31) === 31 && /^(stadd|stclr|steor|stset|stsmax|stsmin|stumax|stumin)/.test(mnemonic);
     }
     // PAC LDRAA / LDRAB
-    if (!isFp && ((word & 0x3b200400) >>> 0) === 0x38200400 && size === 3) {
-      return opc < 2 ? mnemonic === 'ldraa' : mnemonic === 'ldrab';
+    if (!isFp && ((word & 0x3b200400) >>> 0) === 0x38200400) {
+      return size === 3 && (opc < 2 ? mnemonic === 'ldraa' : mnemonic === 'ldrab');
     }
     if (isFp) {
+      if (size !== 0 && opc >= 2) return false;
       return (opc & 1) === 0 ? (mnemonic === 'str' || mnemonic === 'stur') : (mnemonic === 'ldr' || mnemonic === 'ldur');
     }
     if (opc === 0) return ARM64_STORE_SINGLE.has(mnemonic);
     if (opc === 1) return ARM64_LOAD_SINGLE_UNSIGNED.has(mnemonic);
     if (opc === 2) return size === 3 ? (mnemonic === 'prfm' || mnemonic === 'prfum') : ARM64_LOAD_SINGLE_SIGNED.has(mnemonic);
-    return ARM64_LOAD_SINGLE_SIGNED.has(mnemonic);
+    return size < 2 && ARM64_LOAD_SINGLE_SIGNED.has(mnemonic);
   }
-  return /^(ld|st|prf|cas|swp)/.test(mnemonic);
+  return false;
 }
 
 function matchesDataProcessingRegisterWord(word, mnemonic) {
@@ -846,10 +876,15 @@ function matchesDataProcessingRegisterWord(word, mnemonic) {
         if (isSub && !setFlags) return mnemonic === 'sbc' || (rn === 31 && mnemonic === 'ngc');
         return mnemonic === 'sbcs' || (rn === 31 && mnemonic === 'ngcs');
       }
+      if (((word >>> 30) & 1) !== 0 || ((word >>> 29) & 1) !== 1) return false;
       return mnemonic === 'rmif' || mnemonic === 'setf8' || mnemonic === 'setf16';
     }
-    if (op2 === 2) return ((word >>> 30) & 1) === 0 ? mnemonic === 'ccmn' : mnemonic === 'ccmp';
+    if (op2 === 2) {
+      if (((word >>> 29) & 1) !== 1 || ((word >>> 10) & 1) !== 0 || ((word >>> 4) & 1) !== 0) return false;
+      return ((word >>> 30) & 1) === 0 ? mnemonic === 'ccmn' : mnemonic === 'ccmp';
+    }
     if (op2 === 4) {
+      if (((word >>> 29) & 1) !== 0 || ((word >>> 11) & 1) !== 0) return false;
       const isInvOrNeg = ((word >>> 30) & 1) !== 0;
       const o2 = ((word >>> 10) & 1) !== 0;
       if (!isInvOrNeg && !o2) return mnemonic === 'csel';
@@ -892,17 +927,19 @@ function matchesDataProcessingRegisterWord(word, mnemonic) {
     return false;
   }
   if (op === 0x1b) {
+    if (((word >>> 29) & 3) !== 0) return false;
+    const is64 = ((word >>> 31) & 1) !== 0;
     const op31 = (word >>> 21) & 7;
     const o0 = (word >>> 15) & 1;
     const ra = (word >>> 10) & 31;
     if (op31 === 0 && o0 === 0) return mnemonic === 'madd' || (ra === 31 && mnemonic === 'mul');
     if (op31 === 0 && o0 === 1) return mnemonic === 'msub' || (ra === 31 && mnemonic === 'mneg');
-    if (op31 === 1 && o0 === 0) return mnemonic === 'smaddl' || (ra === 31 && mnemonic === 'smull');
-    if (op31 === 1 && o0 === 1) return mnemonic === 'smsubl' || (ra === 31 && mnemonic === 'smnegl');
-    if (op31 === 2 && o0 === 0) return mnemonic === 'smulh';
-    if (op31 === 5 && o0 === 0) return mnemonic === 'umaddl' || (ra === 31 && mnemonic === 'umull');
-    if (op31 === 5 && o0 === 1) return mnemonic === 'umsubl' || (ra === 31 && mnemonic === 'umnegl');
-    if (op31 === 6 && o0 === 0) return mnemonic === 'umulh';
+    if (op31 === 1 && o0 === 0) return is64 && (mnemonic === 'smaddl' || (ra === 31 && mnemonic === 'smull'));
+    if (op31 === 1 && o0 === 1) return is64 && (mnemonic === 'smsubl' || (ra === 31 && mnemonic === 'smnegl'));
+    if (op31 === 2 && o0 === 0) return is64 && mnemonic === 'smulh';
+    if (op31 === 5 && o0 === 0) return is64 && (mnemonic === 'umaddl' || (ra === 31 && mnemonic === 'umull'));
+    if (op31 === 5 && o0 === 1) return is64 && (mnemonic === 'umsubl' || (ra === 31 && mnemonic === 'umnegl'));
+    if (op31 === 6 && o0 === 0) return is64 && mnemonic === 'umulh';
     return false;
   }
   return false;
@@ -910,12 +947,16 @@ function matchesDataProcessingRegisterWord(word, mnemonic) {
 
 function matchesFpSimdWord(word, instruction, mnemonic) {
   if (((word & 0xff20fc07) >>> 0) === 0x1e202000) {
-    return mnemonic === 'fcmp' || mnemonic === 'fcmpe';
+    if (((word >>> 22) & 3) === 2) return false;
+    if ((word & 8) !== 0 && ((word >>> 16) & 31) !== 0) return false;
+    return ((word >>> 4) & 1) === 0 ? mnemonic === 'fcmp' : mnemonic === 'fcmpe';
   }
   if (((word & 0xff200c00) >>> 0) === 0x1e200400) {
-    return mnemonic === 'fccmp' || mnemonic === 'fccmpe';
+    if (((word >>> 22) & 3) === 2) return false;
+    return ((word >>> 4) & 1) === 0 ? mnemonic === 'fccmp' : mnemonic === 'fccmpe';
   }
   if (((word & 0xff200c00) >>> 0) === 0x1e200c00) {
+    if (((word >>> 22) & 3) === 2) return false;
     return mnemonic === 'fcsel';
   }
   const uniqueFamily = UNIQUE_FAMILY_BY_MNEMONIC.get(mnemonic);

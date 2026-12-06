@@ -607,7 +607,8 @@ function aggregateMembersConflict(aMembers, bMembers, { isUnion = false } = {}) 
       if ((!isUnion && member.offset == null) || member.sizeBytes == null) return null;
       const start = member.offset == null ? 0n : toBigInt(member.offset, null);
       const size = toBigInt(member.sizeBytes, null);
-      if (start == null || size == null || start < 0n || size <= 0n) return null;
+      const isFlexZero = size === 0n && member.memberType?.kind === 'array' && toBigInt(member.memberType?.length, null) === 0n;
+      if (start == null || size == null || start < 0n || (size <= 0n && !isFlexZero)) return null;
       prepared.push({ member, canonical, start, size, end: start + size });
     }
     prepared.sort((left, right) => {
@@ -623,7 +624,7 @@ function aggregateMembersConflict(aMembers, bMembers, { isUnion = false } = {}) 
       // internally-overlapping set without a union/overlay model. Exact-equal
       // sets returned above; otherwise keep the previous fail-closed behavior.
       for (let index = 1; index < prepared.length; index += 1) {
-        if (prepared[index - 1].end > prepared[index].start) return null;
+        if (prepared[index - 1].end > prepared[index].start || (prepared[index - 1].start === prepared[index].start && prepared[index - 1].size === 0n)) return null;
       }
     }
     return prepared;
@@ -674,11 +675,11 @@ function aggregateMembersConflict(aMembers, bMembers, { isUnion = false } = {}) 
   while (aIndex < aPrepared.length && bIndex < bPrepared.length) {
     const aEntry = aPrepared[aIndex];
     const bEntry = bPrepared[bIndex];
-    if (aEntry.end <= bEntry.start) {
+    if (aEntry.end < bEntry.start || (aEntry.end === bEntry.start && aEntry.size > 0n)) {
       aIndex += 1;
       continue;
     }
-    if (bEntry.end <= aEntry.start) {
+    if (bEntry.end < aEntry.start || (bEntry.end === aEntry.start && bEntry.size > 0n)) {
       bIndex += 1;
       continue;
     }

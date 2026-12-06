@@ -1250,6 +1250,22 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
                            (param.is_signed == TriBool::UNSET && has_signed_spelling(type));
     const bool apple_ld_conflict = apple_ld && explicit_bits_proven && bits != 64u;
 
+    if (!homogeneous && !aggregate && !apple_ld && !pointer && !vector &&
+        explicit_bits_proven && declared_bits > 128u) {
+      aggregate_partial = true;
+      allocation_uncertain = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = AbiClass::SCALAR_LAYOUT_UNPROVEN;
+      a.bits = declared_bits;
+      a.partial = true;
+      a.possible = true;
+      a.reason = "darwin-arm64-scalar-width-exceeds-128";
+      push_arg(out, a, false);
+      continue;
+    }
+
     if (!homogeneous && !aggregate && !apple_ld && explicit_bits_proven &&
         declared_bits > 64u && declared_bits != 128u) {
       aggregate_partial = true;
@@ -1281,20 +1297,6 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
       continue;
     }
 
-    if (!homogeneous && !aggregate && !pointer && !vector && explicit_bits_proven && declared_bits > 128u) {
-      aggregate_partial = true;
-      allocation_uncertain = true;
-      ClassifiedArg a{};
-      a.index = static_cast<int32_t>(index);
-      a.location = ArgLocation::UNKNOWN;
-      a.abi_class = AbiClass::SCALAR_LAYOUT_UNPROVEN;
-      a.bits = declared_bits;
-      a.partial = true;
-      a.possible = true;
-      a.reason = "darwin-arm64-scalar-width-exceeds-128";
-      push_arg(out, a, false);
-      continue;
-    }
 
     if (agg_meta_invalid) {
       aggregate_partial = true;

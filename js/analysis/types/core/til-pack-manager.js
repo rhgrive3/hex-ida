@@ -504,38 +504,50 @@ export class TilPackManager {
     const targetSlot = this._pickSlotForMount(preferredSlot);
     const evictedPackId = this.slots[targetSlot]?.packId || null;
 
+    const hadAssignedBefore = this._assignedTidBaseByPack.has(packId);
+    const wasReclaimableBefore = !hadAssignedBefore && this._reclaimableTidBases.has(packId);
     const tidBase = this._allocateTidBase(packId);
-    const view = new Til1View(tilBytes, {
-      tidBase,
-      tidCap: PACK_LIMITS.TID_STRIDE_PER_SLOT,
-      packId,
-    });
+    let view;
+    let entry;
+    try {
+      view = new Til1View(tilBytes, {
+        tidBase,
+        tidCap: PACK_LIMITS.TID_STRIDE_PER_SLOT,
+        packId,
+      });
+      entry = {
+        packId,
+        slot: targetSlot,
+        tidBase,
+        view,
+        compression,
+        mountedAt: Date.now(),
+        lastAccess: this._accessSeq + 1,
+        meta: { ...meta, packId, tidBase },
+      };
+      if (this.resolver) {
+        const resolverSlot = targetSlot === 'A' ? SLOT_ID.PACK_A : SLOT_ID.PACK_B;
+        this.resolver.mountPack(resolverSlot, view, entry.meta);
+      }
+    } catch (err) {
+      if (!hadAssignedBefore && this._assignedTidBaseByPack.get(packId) === tidBase) {
+        this._assignedTidBaseByPack.delete(packId);
+        if (wasReclaimableBefore) this._reclaimableTidBases.set(packId, tidBase);
+        else this._freeTidBases.unshift(tidBase);
+      }
+      throw err;
+    }
 
+    this._accessSeq += 1;
     if (evictedPackId) {
       this._evictionLog.push({
         evictedPackId,
         replacedBy: packId,
         slot: targetSlot,
-        seq: this._accessSeq,
+        seq: this._accessSeq - 1,
       });
     }
-
-    const entry = {
-      packId,
-      slot: targetSlot,
-      tidBase,
-      view,
-      compression,
-      mountedAt: Date.now(),
-      lastAccess: ++this._accessSeq,
-      meta: { ...meta, packId, tidBase },
-    };
     this.slots[targetSlot] = entry;
-
-    if (this.resolver) {
-      const resolverSlot = targetSlot === 'A' ? SLOT_ID.PACK_A : SLOT_ID.PACK_B;
-      this.resolver.mountPack(resolverSlot, view, entry.meta);
-    }
 
     return {
       slot: targetSlot,

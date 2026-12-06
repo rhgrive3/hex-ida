@@ -186,41 +186,40 @@ function deepStrictValueEqual(a, b, seen = new WeakMap()) {
   if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
   const prev = seen.get(a);
   if (prev !== undefined) return prev === b;
-  seen.set(a, b);
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!deepStrictValueEqual(a[i], b[i], seen)) return false;
+  seen.set(a, b); try {
+    if (Array.isArray(a)) {
+      if (!Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!deepStrictValueEqual(a[i], b[i], seen)) return false;
+      return true;
+    }
+    if (ArrayBuffer.isView(a)) {
+      if (!ArrayBuffer.isView(b) || a.byteLength !== b.byteLength) return false;
+      const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+      const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+      for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
+      return true;
+    }
+    if (a instanceof Map) {
+      if (!(b instanceof Map) || a.size !== b.size) return false;
+      for (const [k, v] of a) {
+        if (!b.has(k) || !deepStrictValueEqual(v, b.get(k), seen)) return false;
+      }
+      return true;
+    }
+    if (a instanceof Set) {
+      if (!(b instanceof Set) || a.size !== b.size) return false;
+      for (const v of a) if (!b.has(v)) return false;
+      return true;
+    }
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i++) {
+      const k = ka[i];
+      if (!Object.hasOwn(b, k) || !deepStrictValueEqual(a[k], b[k], seen)) return false;
     }
     return true;
-  }
-  if (ArrayBuffer.isView(a)) {
-    if (!ArrayBuffer.isView(b) || a.byteLength !== b.byteLength) return false;
-    const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-    const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
-    return true;
-  }
-  if (a instanceof Map) {
-    if (!(b instanceof Map) || a.size !== b.size) return false;
-    for (const [k, v] of a) {
-      if (!b.has(k) || !deepStrictValueEqual(v, b.get(k), seen)) return false;
-    }
-    return true;
-  }
-  if (a instanceof Set) {
-    if (!(b instanceof Set) || a.size !== b.size) return false;
-    for (const v of a) if (!b.has(v)) return false;
-    return true;
-  }
-  const ka = Object.keys(a);
-  const kb = Object.keys(b);
-  if (ka.length !== kb.length) return false;
-  for (let i = 0; i < ka.length; i++) {
-    const k = ka[i];
-    if (!Object.hasOwn(b, k) || !deepStrictValueEqual(a[k], b[k], seen)) return false;
-  }
-  return true;
+  } finally { seen.delete(a); }
 }
 
 export async function verifyWithFunctionSandbox(adapter, original, rewritten, cases = []) {

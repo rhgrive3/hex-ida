@@ -25,7 +25,7 @@ export function liftX86ImplicitSignExtensionEffects(instruction, context = {}) {
       for (let i = 0; i < raw.length; i += 1) {
         const b = raw[i];
         if (b === 0xf0) return true;
-        if (![0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf2, 0xf3].includes(b)) break;
+        if (![0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf2, 0xf3].includes(b) && !(b >= 0x40 && b <= 0x4f)) break;
       }
       return false;
     })();

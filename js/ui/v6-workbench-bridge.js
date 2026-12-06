@@ -1724,19 +1724,37 @@ export class V6Workbench {
     const teardownOverlay = () => {
       overlayAc.abort();
     };
+    const safeElContains = (rootEl, node) => {
+      if (!rootEl || !node || typeof rootEl.contains !== 'function') return false;
+      try { return Boolean(rootEl.contains(node)); } catch { return false; }
+    };
+    let prevFocus = null;
     let mounted = null;
+    const restorePopoverFocus = (activeBeforeClose, wasInsideOrLost) => {
+      const activeAfterClose = doc.activeElement;
+      const focusMovedExplicitly = activeAfterClose && activeAfterClose !== doc.body && activeAfterClose !== doc.documentElement
+        && activeAfterClose !== activeBeforeClose
+        && !safeElContains(mounted?.element, activeAfterClose);
+      if (options.restoreFocus !== false && wasInsideOrLost && !focusMovedExplicitly && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {
+        try { prevFocus.focus({ preventScroll: true }); } catch { recordFallback('v6-workbench-bridge:catch_L1758'); }
+      }
+    };
     try {
       mounted = renderFn(controller, {
         document: doc,
         container,
         ...options,
         onClose: () => {
+          const activeBeforeClose = doc.activeElement;
+          const wasInsideOrLost = !activeBeforeClose || activeBeforeClose === doc.body || activeBeforeClose === doc.documentElement
+            || safeElContains(mounted?.element, activeBeforeClose);
           teardownOverlay();
           if (this._activePopoverKind === kind) {
             this._activePopoverCleanup = null;
             this._activePopoverKind = null;
           }
           invokeUserOnClose();
+          restorePopoverFocus(activeBeforeClose, wasInsideOrLost);
         },
       });
       if (
@@ -1749,6 +1767,8 @@ export class V6Workbench {
       }
     } catch (err) {
       teardownOverlay();
+      try { mounted?.destroy?.(); } catch { recordFallback('v6-workbench-bridge:catch_mount_destroy'); }
+      try { controller?.close?.(); } catch { recordFallback('v6-workbench-bridge:catch_mount_close'); }
       if (this._activePopoverKind === kind) {
         this._activePopoverCleanup = null;
         this._activePopoverKind = null;
@@ -1773,11 +1793,7 @@ export class V6Workbench {
         this.closeActivePopover();
       }, { signal: overlayAc.signal, capture: true });
     }
-    const safeElContains = (rootEl, node) => {
-      if (!rootEl || !node || typeof rootEl.contains !== 'function') return false;
-      try { return Boolean(rootEl.contains(node)); } catch { return false; }
-    };
-    const prevFocus = previousFocus && !safeElContains(mounted?.element, previousFocus)
+    prevFocus = previousFocus && !safeElContains(mounted?.element, previousFocus)
       ? previousFocus
       : null;
     const focusTarget = mounted?.element?.querySelector?.('input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])')
@@ -1793,13 +1809,7 @@ export class V6Workbench {
       mounted?.destroy?.();
       controller?.close?.();
       invokeUserOnClose();
-      const activeAfterClose = doc.activeElement;
-      const focusMovedExplicitly = activeAfterClose && activeAfterClose !== doc.body && activeAfterClose !== doc.documentElement
-        && activeAfterClose !== activeBeforeClose
-        && !safeElContains(mounted?.element, activeAfterClose);
-      if (options.restoreFocus !== false && wasInsideOrLost && !focusMovedExplicitly && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {
-        try { prevFocus.focus({ preventScroll: true }); } catch { recordFallback('v6-workbench-bridge:catch_L1758'); }
-      }
+      restorePopoverFocus(activeBeforeClose, wasInsideOrLost);
     };
     return { kind, controller, mounted: true, view: mounted };
   }

@@ -89,14 +89,16 @@ function buildDefUseMaps(ssa) {
       if (!def) continue;
       const valId = def.valueId ?? def.dst ?? null;
       const id = def.definitionId ?? def.id ?? (valId != null ? String(valId) : `def${i}`);
-      if (def.sourceEntityId != null) defSourceEntities.add(def.sourceEntityId);
       let srcs;
       if (def.kind === 'phi' && Array.isArray(def.incoming)) {
         srcs = def.incoming.map((inc) => (inc && typeof inc === 'object' ? (inc.valueId ?? inc.value) : inc)).filter((sv) => sv !== undefined && sv !== null).map(String);
-      } else if (def.sourceEntityId != null && usesBySource.has(def.sourceEntityId)) {
-        srcs = usesBySource.get(def.sourceEntityId).slice();
       } else {
-        srcs = [];
+        if (def.sourceEntityId != null) defSourceEntities.add(def.sourceEntityId);
+        if (def.sourceEntityId != null && usesBySource.has(def.sourceEntityId)) {
+          srcs = usesBySource.get(def.sourceEntityId).slice();
+        } else {
+          srcs = [];
+        }
       }
       const norm = { ...def, id, op: def.op ?? def.kind ?? 'definition', dst: valId, srcs, blockId: def.blockId ?? null };
       if (!nodeById.has(id)) nodeById.set(id, norm);
@@ -112,10 +114,14 @@ function buildDefUseMaps(ssa) {
         const valKey = String(u.valueId);
         let consumer = nodeById.get(srcEntity);
         if (!consumer) {
-          consumer = { id: srcEntity, op: 'use', dst: null, srcs: [], blockId: u.blockId ?? null };
+          consumer = { id: srcEntity, op: 'use', dst: null, srcs: [valKey], blockId: u.blockId ?? null };
           nodeById.set(srcEntity, consumer);
+        } else {
+          const prevSrcs = Array.isArray(consumer.srcs) ? consumer.srcs : Array.isArray(consumer.inputs) ? consumer.inputs : [];
+          if (!prevSrcs.includes(valKey)) {
+            nodeById.set(srcEntity, { ...consumer, srcs: [...prevSrcs, valKey] });
+          }
         }
-        if (!consumer.srcs.includes(valKey)) consumer.srcs.push(valKey);
         pushUse(valKey, srcEntity);
       }
     }

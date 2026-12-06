@@ -12,6 +12,7 @@ struct TypeArenaState {
   HexRuntimeLimits limits;
   uintptr_t base_addr;
   uint32_t committed_bytes;
+  uint32_t reserved_max_bytes;
   HexTypeArenaSlotInfo slots[HEX_ARENA_SLOT_COUNT];
 };
 
@@ -118,23 +119,31 @@ void ensure_initialized() {
 }
 
 bool ensure_committed(uint32_t end_offset) {
-  if (end_offset > g_type_arena.limits.type_arena_max_bytes) return false;
+  const uint32_t effective_max_bytes =
+      (g_type_arena.reserved_max_bytes != 0u &&
+       g_type_arena.reserved_max_bytes < g_type_arena.limits.type_arena_max_bytes)
+          ? g_type_arena.reserved_max_bytes
+          : g_type_arena.limits.type_arena_max_bytes;
+  if (end_offset > effective_max_bytes) return false;
   if (end_offset <= g_type_arena.committed_bytes) return true;
 
 #if defined(__wasm__)
   const size_t max_size_t = static_cast<size_t>(-1);
-  const uint64_t max_bytes = static_cast<uint64_t>(g_type_arena.limits.type_arena_max_bytes);
+  const uint64_t max_bytes = static_cast<uint64_t>(effective_max_bytes);
   const uint64_t cur_pages = static_cast<uint64_t>(__builtin_wasm_memory_size(0));
   const uint64_t cur_mem = cur_pages * 65536ULL;
   uint64_t base = static_cast<uint64_t>(g_type_arena.base_addr);
   const uint64_t expected_frontier = base + static_cast<uint64_t>(g_type_arena.committed_bytes);
   if (cur_mem != expected_frontier) {
-    const uint64_t reserved_end_pages = (base + max_bytes + 65535ULL) / 65536ULL;
+    const uint64_t reserved_end_pages =
+        (base + static_cast<uint64_t>(effective_max_bytes) + 65535ULL) / 65536ULL;
     if (cur_pages >= reserved_end_pages) {
       // Another allocator (e.g. decompiler PageBroker) grew linear memory at
-      // or past hex_type_arena_reserved_end_page(); our reserved range
-      // [base, base + max_bytes) is already backed without overlap.
-      g_type_arena.committed_bytes = g_type_arena.limits.type_arena_max_bytes;
+      // or past hex_type_arena_reserved_end_page(); only the exposed reserved
+      // range [base, base + effective_max_bytes) is guaranteed overlap-free.
+      if (g_type_arena.committed_bytes < effective_max_bytes) {
+        g_type_arena.committed_bytes = effective_max_bytes;
+      }
       return end_offset <= g_type_arena.committed_bytes;
     }
     if (g_type_arena.committed_bytes == 0u) {
@@ -163,7 +172,7 @@ bool ensure_committed(uint32_t end_offset) {
   const uint64_t exact_arena_pages = (need_bytes + 65535ULL) / 65536ULL;
   const uint64_t chunk_arena_pages = ((exact_arena_pages + 15ULL) / 16ULL) * 16ULL;
   const uint64_t max_remaining =
-      static_cast<uint64_t>(g_type_arena.limits.type_arena_max_bytes - g_type_arena.committed_bytes);
+      static_cast<uint64_t>(effective_max_bytes - g_type_arena.committed_bytes);
   const uint64_t max_arena_pages = (max_remaining + 65535ULL) / 65536ULL;
   const uint64_t desired_arena_pages =
       (chunk_arena_pages <= max_arena_pages) ? chunk_arena_pages : exact_arena_pages;
@@ -402,9 +411,12 @@ void hex_type_arena_reset_all(void) {
 extern "C" uint32_t hex_type_arena_reserved_end_page(void) {
 #if defined(__wasm__)
   if (!g_type_arena.initialized) return 0u;
+  if (g_type_arena.reserved_max_bytes == 0u) {
+    g_type_arena.reserved_max_bytes = g_type_arena.limits.type_arena_max_bytes;
+  }
   const uint64_t end_bytes =
       static_cast<uint64_t>(g_type_arena.base_addr) +
-      static_cast<uint64_t>(g_type_arena.limits.type_arena_max_bytes);
+      static_cast<uint64_t>(g_type_arena.reserved_max_bytes);
   return static_cast<uint32_t>((end_bytes + 65535ULL) / 65536ULL);
 #else
   return 0u;

@@ -3231,7 +3231,7 @@ HexStatus try_emit_x86_64_general(
       if (insn_count > 0u) {
         GeneralInsn& prev = insns[insn_count - 1u];
         if (!prev.is_raw && !prev.is_xchg && !prev.is_leave &&
-            prev.d.kind == HEX_X86_KIND_NOP && prev.d.opcode != 0xc9u) {
+            prev.d.kind == HEX_X86_KIND_NOP && prev.d.opcode != 0xc9u && prev.d.opcode != 0xfcu) {
           const uint32_t room = 255u - static_cast<uint32_t>(prev.d.length);
           merged = (run < room) ? run : room;
           prev.d.length = static_cast<uint8_t>(prev.d.length + merged);
@@ -3322,7 +3322,7 @@ HexStatus try_emit_x86_64_general(
         // run no longer lands on a recorded boundary and is rejected in Pass 1.
         GeneralInsn& prev = insns[insn_count - 1u];
         if (!prev.is_raw && !prev.is_xchg && !prev.is_leave &&
-            prev.d.kind == HEX_X86_KIND_NOP && prev.d.opcode != 0xc9u &&
+            prev.d.kind == HEX_X86_KIND_NOP && prev.d.opcode != 0xc9u && prev.d.opcode != 0xfcu &&
             static_cast<uint32_t>(prev.d.length) + gi.d.length <= 255u) {
           prev.d.length = static_cast<uint8_t>(prev.d.length + gi.d.length);
           off += static_cast<uint32_t>(gi.d.length);

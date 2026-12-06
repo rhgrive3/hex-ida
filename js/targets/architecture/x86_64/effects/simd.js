@@ -32,7 +32,8 @@ export function x86VectorEncodingInfo(instruction){
     const hasMemoryOperand=Array.isArray(operands)&&operands.some((op)=>op?.type==='memory');
     const llValid=ll!==3||(broadcastOrRounding&&!hasMemoryOperand);
     const valid=bytes.length===4&&bytes[0]===0x62&&fixedBitsValid&&map!==0&&llValid&&!(zeroing&&aaa===0);
-    const vectorWidthBits=!valid?null:(broadcastOrRounding&&!hasMemoryOperand)?512:(ll===0?128:ll===1?256:ll===2?512:null);
+    const operandVecWidth=Array.isArray(operands)?operands.reduce((max,op)=>isVector(op)?Math.max(max,Number(op.widthBits??op.register?.viewBits)||0):max,0):0;
+    const vectorWidthBits=!valid?null:(broadcastOrRounding&&!hasMemoryOperand)?(operandVecWidth===128?128:512):(ll===0?128:ll===1?256:ll===2?512:null);
     return Object.freeze({kind:valid?'evex':'invalid',prefixKind:'evex',vectorWidthBits,valid,opcodeMap:map,mandatoryPrefixCode:p1&3,encodedVvvv:(p1>>>3)&15,maskRegister:aaa===0?null:`k${aaa}`,zeroing,broadcastOrRounding,evexLengthCode:ll});
   }
   return Object.freeze({kind:'invalid',prefixKind:kind||null,vectorWidthBits:null,valid:false,maskRegister:null,zeroing:false});

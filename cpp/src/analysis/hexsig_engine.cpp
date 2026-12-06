@@ -1223,7 +1223,7 @@ HexStatus hex_hexsig_normalize_arm64_ex(
   }
   uint32_t skipped = 0u;
   if ((flags & HEX_SIG_FLAG_STRIP_LANDING_PADS) != 0u) {
-    skipped = hex_hexsig_strip_arm64_landing_pads(code_ptr, code_len, 3u);
+    skipped = hex_hexsig_strip_arm64_landing_pads(code_ptr, code_len, kDefaultArm64MaxLandingPadSkip);
   }
   const uint8_t* eff_ptr = code_ptr + skipped;
   const uint32_t eff_len = code_len - skipped;

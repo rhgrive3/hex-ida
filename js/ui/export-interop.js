@@ -292,11 +292,32 @@ export function exportCHeader(model = {}, options = {}) {
     lines.push('');
   }
 
+  const formatCDeclarator = (typeStr, ident) => {
+    const fnPtrMatch = /^(.+?)\(\s*\*\s*\)\s*(\(.*\))$/.exec(typeStr);
+    if (fnPtrMatch) return `${fnPtrMatch[1]}(*${ident})${fnPtrMatch[2]}`;
+    const arrMatch = /^(.+?)\s*((?:\[[^\]]*\])+)$/.exec(typeStr);
+    if (arrMatch) return `${arrMatch[1].trim()} ${ident}${arrMatch[2]}`;
+    return `${typeStr} ${ident}`;
+  };
+  const naturalAlignOf = (typeStr, fallbackSize) => {
+    if (/\b(?:uint64_t|int64_t|double|uintptr_t|intptr_t|size_t|ssize_t|long)\b/.test(base)) return 8;
+    if (/\b(?:uint16_t|int16_t|short)\b/.test(base)) return 2;
+    if (/\b(?:uint8_t|int8_t|char|bool|_Bool)\b/.test(base)) return 1;
+    if (/\b(?:uint32_t|int32_t|float|int|unsigned)\b/.test(base)) return 4;
+    return Math.min(8, Math.max(1, fallbackSize));
+  };
+
   // Struct / Union definitions
   for (const st of sortedStructs) {
     const kw = st.kind === 'union' ? 'union' : 'struct';
     const members = Array.isArray(st.members)
-      ? [...st.members].filter((m) => m && typeof m === 'object').sort((a, b) => toSafeOffsetNumber(a.offset) - toSafeOffsetNumber(b.offset))
+      ? [...st.members].filter((m) => m && typeof m === 'object').sort((a, b) => {
+        const diff = toSafeOffsetNumber(a.offset) - toSafeOffsetNumber(b.offset);
+        if (diff !== 0) return diff;
+        const aLsb = Number.isSafeInteger(a.bfLsb) ? a.bfLsb : 0;
+        const bLsb = Number.isSafeInteger(b.bfLsb) ? b.bfLsb : 0;
+        return aLsb - bLsb;
+      })
       : [];
     const negMembers = members.filter((m) => toSafeOffsetNumber(m.offset) < 0);
     const posMembers = members.filter((m) => toSafeOffsetNumber(m.offset) >= 0);
@@ -309,7 +330,15 @@ export function exportCHeader(model = {}, options = {}) {
       lines.push(' */');
     }
 
-    lines.push(`${kw} ${st._cleanName} {`);
+    const needsPacked = kw === 'struct' && posMembers.some((m) => {
+      const off = toSafeOffsetNumber(m.offset, 0);
+      if (!Number.isSafeInteger(off) || off <= 0) return false;
+      const mType = sanitizeCTypeStrict(m.type, 'uint32_t');
+      const mSize = Number.isSafeInteger(m.size) && m.size > 0 ? m.size : 4;
+      const align = naturalAlignOf(mType, mSize);
+      return align > 1 && (off % align) !== 0;
+    });
+    lines.push(needsPacked ? `${kw} __attribute__((packed)) ${st._cleanName} {` : `${kw} ${st._cleanName} {`);
     let cursor = 0;
     let padIdx = 0;
     let bitfieldGroupOff = null;
@@ -326,10 +355,9 @@ export function exportCHeader(model = {}, options = {}) {
       const mType = sanitizeCTypeStrict(m.type, 'uint32_t');
       const mName = sanitizeCIdent(m.name, `field_0x${off.toString(16)}`);
       const isBitfield = Number.isSafeInteger(m.bfWidth) && m.bfWidth > 0 && m.bfWidth <= 64;
-      const arrMatch = !isBitfield ? /^(.+?)\s*((?:\[[^\]]*\])+)$/.exec(mType) : null;
       const decl = isBitfield
         ? `${mType} ${mName} : ${m.bfWidth}`
-        : (arrMatch ? `${arrMatch[1].trim()} ${mName}${arrMatch[2]}` : `${mType} ${mName}`);
+        : formatCDeclarator(mType, mName);
       const sameBitfieldUnit = isBitfield && bitfieldGroupOff === off;
       if (kw === 'struct' && off < cursor && !sameBitfieldUnit) {
         lines.push(`  /* overlapping member at +0x${off.toString(16)}: ${decl}; */`);
@@ -368,7 +396,7 @@ export function exportCHeader(model = {}, options = {}) {
     for (const g of globals) {
       const gType = sanitizeCTypeStrict(g?.type, 'uintptr_t');
       const gName = sanitizeCIdent(g?.name, `g_${formatHexVa(g?.va).slice(2)}`);
-      lines.push(`extern ${gType} ${gName}; /* VA: ${formatHexVa(g?.va)} */`);
+      lines.push(`extern ${formatCDeclarator(gType, gName)}; /* VA: ${formatHexVa(g?.va)} */`);
     }
     lines.push('');
   }
