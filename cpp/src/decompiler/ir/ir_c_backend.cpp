@@ -4014,7 +4014,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   bool bounded_frame_access = false;
   int64_t bounded_lo = 0, bounded_hi = 0;
 
-  auto classify_callee_spills = [&]() -> bool {
+  auto classify_callee_spills = [&](bool frame_record_only) -> bool {
     if (unresolved_saved_stack) return true;
     hex::ArenaScope spill_scope(scratch_arena);
     uint8_t* spill_vis = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_alloc_n);
@@ -4095,7 +4095,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             // Match the store-elision predicate below. A PHI may carry
             // a real input into a store that remains in the emitted C.
             if (follow_copies(input.insts, inst_count, ui.src1) != cs_idx ||
-                (ui.mem_flags & IR_MEM_VOLATILE) != 0u) {
+                (ui.mem_flags & IR_MEM_VOLATILE) != 0u ||
+                (frame_record_only && (ui.mem_flags & IR_MEM_FRAME_RECORD) == 0u)) {
               only_spills = false;
               break;
             }
@@ -4361,8 +4362,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
 
     // 5) Classify callee spills and matching elided restore loads BEFORE Q-reg checks.
-    if (!sp_exposed) {
-      if (!classify_callee_spills()) {
+    // An exposed stack address still cannot name the x29/x30 frame record
+    // as a C object, so only SSA-proven frame-record stores stay elidable.
+    {
+      if (!classify_callee_spills(sp_exposed)) {
         res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
       }
@@ -5873,6 +5876,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
     } else if (ins.op == OP_SYS_INTRINSIC &&
                (ins.subop == IR_SYS_BARRIER || ins.subop == IR_SYS_SVC)) {
+      // SVC reads x0..x8/x16 and writes x0 (and NZCV on Darwin) under an
+      // OS-specific ABI that the IR does not model. Fail closed.
+      if (ins.subop == IR_SYS_SVC) ++res.unhandled_op_count;
       CExpr* effect = lctx.build_inst_rhs(i, 0u);
       if (materialized[i] != 0u && use_counts[i] != 0u) {
         stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), effect, CASSIGN_EQ, ins.pc, b);

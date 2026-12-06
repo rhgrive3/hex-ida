@@ -121,7 +121,7 @@ int main() {
     decompile_unsupported(dmb_sy, "test_dmb_sy");
   }
 
-  // Cluster 7: SVC (with extern decl), while PAC/FPCR remain fail-closed
+  // Cluster 7: SVC, PAC and FPCR remain fail-closed (SVC register ABI is OS-specific)
   {
     const uint32_t pac_fn[] = {0xD503233Fu, 0xD2800020u, 0xD50323BFu, kRet};
     decompile_unsupported(pac_fn, "test_pac_fail_closed");
@@ -130,9 +130,19 @@ int main() {
     decompile_unsupported(mrs_fn, "test_mrs_fpcr_fail_closed");
 
     const uint32_t svc_fn[] = {0xD4001001u, 0xD2800020u, kRet};  // svc #0x80; mov x0, #1; ret
-    const std::string c_svc = decompile_ok(svc_fn, "test_svc");
-    assert(c_svc.find("extern int64_t __hex_a64_svc(uint32_t imm);") != std::string::npos);
-    assert(c_svc.find("__hex_a64_svc(") != std::string::npos);
+    decompile_unsupported(svc_fn, "test_svc_fail_closed");
+  }
+
+  // Cluster 7b: a frame record stays elided when a local address escapes
+  // to a callee (stp x29,x30,[sp,#-80]!; ...; add x0,sp,#16; bl; ldp; ret).
+  {
+    const uint32_t fr_fn[] = {0xA9BB7BFDu, 0x910003FDu, 0x52800060u, 0x52800081u, 0x97FFFFD4u,
+                              0xB90043E0u, 0x52800C80u, 0xB90033E0u, 0x910043E0u, 0x528000E1u,
+                              0x97FFFFDAu, 0xB94043E0u, 0xA8C57BFDu, kRet};
+    const std::string c_fr = decompile_ok(fr_fn, "test_frame_record_escape");
+    assert(c_fr.find("in_x29") == std::string::npos);
+    assert(c_fr.find("in_x30") == std::string::npos);
+    assert(c_fr.find("stack_frame") != std::string::npos);
   }
 
   // Cluster 8: ADCS, SBCS, NGCS (including XZR destination setting flags)
