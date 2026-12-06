@@ -1819,6 +1819,14 @@
       "path": "tests/wave4-decompile-cleanview-pretty.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "cpp/tests/test_ir_pruned_phi_edge_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
     }
   ]
 }

@@ -253,6 +253,9 @@ struct ExprSimplifyOutputs {
   SparseInstMap<PtrAccessInfo>* ptr_accesses_sparse = nullptr;
   SparseInstMap<MagicDivMatch>* magic_divs_sparse = nullptr;
   bool sparse_oom = false;
+  // Optional exact discarded successors; caller initializes entries to -1.
+  int32_t* pruned_conditional_targets = nullptr;
+  uint32_t pruned_conditional_cap = 0u;
 };
 
 // Runs the complete freestanding IR expression simplification pipeline:

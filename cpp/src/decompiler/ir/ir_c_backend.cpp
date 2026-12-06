@@ -3461,10 +3461,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   const uint32_t simp_cap =
       (inst_count + 256u < input.inst_cap) ? (inst_count + 256u) : input.inst_cap;
   FoldedCmp* block_cmps = hex::arena_alloc_zeroed<FoldedCmp>(scratch_arena, input.block_count);
+  int32_t* pruned_conditional_targets = scratch_arena.alloc<int32_t>(input.block_count);
   SparseInstMap<FoldedCmp> select_cmps_map{};
   SparseInstMap<PtrAccessInfo> ptr_accesses_map{};
   SparseInstMap<MagicDivMatch> magic_divs_map{};
-  const bool s1_ok = block_cmps &&
+  const bool s1_ok = block_cmps && pruned_conditional_targets &&
       select_cmps_map.init(scratch_arena, simp_cap) &&
       ptr_accesses_map.init(scratch_arena, simp_cap) &&
       magic_divs_map.init(scratch_arena, simp_cap);
@@ -3477,7 +3478,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   const SparseInstMap<PtrAccessInfo>* ptr_accesses = &ptr_accesses_map;
   const SparseInstMap<MagicDivMatch>* magic_divs = &magic_divs_map;
 
+  for (uint32_t b = 0u; b < input.block_count; ++b) pruned_conditional_targets[b] = -1;
   ExprSimplifyOutputs simp_out{};
+  simp_out.pruned_conditional_targets = pruned_conditional_targets;
+  simp_out.pruned_conditional_cap = input.block_count;
   simp_out.block_cmps = block_cmps;
   simp_out.block_cmp_cap = input.block_count;
   simp_out.sparse_arena = &scratch_arena;
@@ -6142,6 +6146,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           }
         }
         if (!is_edge) {
+          // Only ignore the exact edge actually removed by this simplification.
+          if (pred.term_op == TERM_BR &&
+              pruned_conditional_targets[arg.pred_blk] == static_cast<int32_t>(ph.block)) continue;
           ++res.unassigned_phi_count;
         } else {
           ++valid_pred_count;

@@ -1860,6 +1860,15 @@ void simplify_ir_expressions(
           outputs->block_cmps[b] = fc;
         }
         if (fc.is_const) {
+          if (outputs && outputs->pruned_conditional_targets &&
+              b < outputs->pruned_conditional_cap) {
+            const int32_t dropped = fc.const_val ? tm.succ_false : tm.succ_true;
+            const int32_t kept = fc.const_val ? tm.succ_true : tm.succ_false;
+            if (dropped != kept && dropped >= 0 &&
+                static_cast<uint32_t>(dropped) < block_count) {
+              outputs->pruned_conditional_targets[b] = dropped;
+            }
+          }
           tm.op = TERM_BR;
           tm.succ_true = fc.const_val ? tm.succ_true : tm.succ_false;
           tm.succ_false = -1;
