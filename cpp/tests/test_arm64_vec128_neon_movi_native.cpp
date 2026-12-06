@@ -93,6 +93,15 @@ void decompile_check(const uint32_t (&words)[N], const char* name, bool expect_o
 }  // namespace
 
 int main() {
+  // Architectural upper-bit clearing after scalar SIMD loads.
+  {
+    const uint32_t words[] = {0xfd400000u, kStrQ0_X1, kRet}; // LDR D0, [X0]
+    decompile_check(words, "ldr_d_str_q_zero_extend", true, "__hex_a64_store_q");
+  }
+  {
+    const uint32_t words[] = {0xbd400000u, kStrQ0_X1, kRet}; // LDR S0, [X0]
+    decompile_check(words, "ldr_s_str_q_zero_extend", true, "__hex_a64_store_q");
+  }
   // 1. Positive: 128-bit MOVI -> __hex_a64_store_q with exact bit pattern.
   {
     const uint32_t words[] = {kMoviV0_16b_0x42, kStrQ0_X0, kRet};
@@ -170,6 +179,6 @@ int main() {
     decompile_check(words, "reject_v8_keep_lo64_128bit_use", false, nullptr, nullptr, &protos);
   }
 
-  std::printf("test_arm64_vec128_neon_movi_native: all 9 tests passed\n");
+  std::printf("test_arm64_vec128_neon_movi_native: all tests passed\n");
   return 0;
 }

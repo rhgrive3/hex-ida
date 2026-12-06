@@ -1,4 +1,4 @@
-#include <cassert>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -18,8 +18,7 @@ static uint32_t g_checks = 0u;
     ++g_checks;                                                              \
     if (!(cond)) {                                                           \
       std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-      assert(cond);                                                          \
-      return;                                                                \
+      std::abort();                                                          \
     }                                                                        \
   } while (0)
 

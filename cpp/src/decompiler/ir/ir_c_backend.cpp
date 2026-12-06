@@ -5470,6 +5470,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
     }
   }
+  // A scalar SIMD/FP load into S/D clears the upper vector bits.
+  // Do not generalize to arbitrary FP arithmetic, PHIs, or call clobbers.
+  auto scalar_load_zero_ext_bits = [&](uint32_t id) -> uint8_t {
+    if (id >= inst_count) return 0u;
+    const IrInst& d = input.insts[id];
+    if (d.dead != 0u || d.op != OP_MEM_LOAD || d.reg_class != REG_CLASS_VEC ||
+        (d.mem_flags & IR_MEM_FP_SIMD) == 0u) return 0u;
+    const uint32_t bytes = mem_bytes_of(d);
+    if ((bytes != 4u && bytes != 8u) || d.width != bytes * 8u) return 0u;
+    return d.width;
+  };
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u || ins.op != OP_MEM_STORE || mem_bytes_of(ins) != 16u) continue;
@@ -5478,7 +5489,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const bool is_u128_ret =
         (v < inst_count && upgraded_var_types_map.get(v).kind == CTYPE_UINT &&
          upgraded_var_types_map.get(v).width_bits == 128u);
-    if (v >= inst_count || (!vec128_wide[v] && !is_lowered_neon_val(v) && !is_u128_ret)) ++res.unhandled_op_count;
+    if (v >= inst_count || (!vec128_wide[v] && !is_lowered_neon_val(v) && !is_u128_ret &&
+                            scalar_load_zero_ext_bits(v) == 0u)) ++res.unhandled_op_count;
     q_helpers = true;
   }
   LoweringCtx lctx{};
@@ -5816,9 +5828,25 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         stmt = builder.make_expr_stmt(cas_call, ins.pc, b);
       }
     } else if (ins.op == OP_MEM_STORE && mem_bytes_of(ins) == 16u) {
+      const uint32_t sid = follow_copies(input.insts, inst_count, ins.src1);
+      const uint8_t bits = scalar_load_zero_ext_bits(sid);
+      CExpr* value = lctx.build_val_expr(ins.src1);
+      if (bits != 0u) {
+        // Preserve the object representation (including signed zero and NaN
+        // payloads), rather than numerically converting float to integer.
+        if (!value || value->type.ptr_depth != 0u || value->type.width_bits != bits) {
+          ++res.unhandled_op_count;
+        } else if (value->type.kind == CTYPE_FLOAT) {
+          value = builder.make_bit_cast(CType::u(bits), value, ins.pc, b);
+        } else if (value->type.kind == CTYPE_UINT || value->type.kind == CTYPE_INT) {
+          value = lctx.required_cast(CType::u(bits), value, ins.pc, b);
+        } else {
+          ++res.unhandled_op_count;
+        }
+      }
       CExpr* args[2] = {
           lctx.required_cast(CType::ptr_to(CType::void_t()), lctx.build_val_expr(ins.src0), ins.pc, b),
-          lctx.required_cast(CType::u(128u), lctx.build_val_expr(ins.src1), ins.pc, b)};
+          lctx.required_cast(CType::u(128u), value, ins.pc, b)};
       stmt = builder.make_expr_stmt(builder.make_call(hex::StringView("__hex_a64_store_q", 17u),
           args, 2u, CType::void_t(), ins.pc, b), ins.pc, b);
     } else if (ins.op == OP_MEM_STORE) {
