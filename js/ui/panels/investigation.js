@@ -110,6 +110,9 @@ export function formatCandidateReason(reason) {
         ? pick(`値を比べる (${n}か所)`, `Comparisons (${n})`)
         : reasonLabel(code);
     }
+    case 'conditioned-state-check':
+      return pick('設定と対応する読み出しが分岐に使われる候補（用途未確認）',
+        'Candidate branch consumes a related state read (purpose unverified)');
     case 'virtual-update':
       return pick('同じ対象を読み直す更新の形（値の用途は未確認）',
         'Read–update–reread pattern on the same receiver (purpose unverified)');
@@ -535,10 +538,12 @@ export function showCandidates(app, goal) {
     }
     host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
     const rows = list();
-    functionCandidates.forEach((candidate, idx) => {
+    let semanticRank = 0;
+    functionCandidates.forEach((candidate) => {
       const reasons = formatCandidateReasons(candidate?.reasons, 2).join(' · ');
+      if (!candidate.structuralOnly) semanticRank++;
       const rankTag = candidate.structuralOnly
-        ? pick('構造候補', 'Structural lead') : idx < 3 ? `#${idx + 1}` : '';
+        ? pick('構造候補', 'Structural lead') : semanticRank <= 3 ? `#${semanticRank}` : '';
       rows.append(tapRow(`${rankTag ? `${rankTag} ` : ''}${functionLabel(app, candidate.addr)}`, {
         sub:[safeAddrHex(candidate.addr), reasons].filter(Boolean).join(' · '),
         right:'›',

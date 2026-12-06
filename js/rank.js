@@ -600,7 +600,8 @@ function executableBodyBounds(program) {
  * `windowEnd` must never replace a declared function end or establish extent
  * or semantic ownership. Keep the validator within the current index revision.
  */
-export function prepareBoundedIndexedBodyWindows(program, symbols) {
+export function prepareBoundedIndexedBodyWindows(program, symbols, {maxBytes = BODY_WINDOW_MAX_BYTES, allowExact = false} = {}) {
+  if (typeof maxBytes !== 'bigint' || maxBytes < 4n || maxBytes > 32768n) return () => null;
   if (!program || program.symbols !== symbols || typeof symbols?.nextFunctionStart !== 'function' ||
       typeof symbols?.isFunctionStart !== 'function') return () => null;
   const bounds = executableBodyBounds(program);
@@ -609,10 +610,12 @@ export function prepareBoundedIndexedBodyWindows(program, symbols) {
   const gen = symbols.gen;
   return (start, existingRange) => {
     if (symbols.gen !== gen || typeof start !== 'bigint' || start < 0n || existingRange?.start !== start ||
-        existingRange.end != null || !symbols.isFunctionStart(start) || overlaps.has(start)) return null;
-    const boundary = symbols.nextFunctionStart(start);
-    if (typeof boundary !== 'bigint' || boundary <= start || boundary - start > BODY_WINDOW_MAX_BYTES ||
-        !symbols.isFunctionStart(boundary)) return null;
+        (!allowExact && existingRange.end != null) || !symbols.isFunctionStart(start) || overlaps.has(start)) return null;
+    const exact = typeof existingRange.end === 'bigint';
+    const next = symbols.nextFunctionStart(start);
+    const boundary = exact ? existingRange.end : next;
+    if (typeof boundary !== 'bigint' || boundary <= start || boundary - start > maxBytes ||
+        (exact ? (next != null && next < boundary) : !symbols.isFunctionStart(boundary))) return null;
     // Include the boundary when checking region identity so the next executable
     // region (even if adjacent) can never supply a guessed end.
     const overlapping = bounds.filter((r) => r.start <= boundary && r.end > start);

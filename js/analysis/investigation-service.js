@@ -1,7 +1,8 @@
 import { recordPinpointEvidence } from './pinpoint-evidence-store.js';
 import { STRING_SCAN_BUDGET, CompactStringTable, computeStringBatchBudget, createStringCursor, isStringCursorStale, scanStringBatch } from '../string-budget.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
-import { rankCandidates } from '../rank.js';
+import { prepareBoundedIndexedBodyWindows, rankCandidates } from '../rank.js';
+import { findConditionedStateChecks } from './conditioned-state-check.js';
 import { vendorsOf } from '../vendors.js';
 import { DEFAULT_PER_FUNCTION_BUDGET_MS, pinpointField, pinpointFunction, pinpointLocation } from '../pinpoint.js';
 import { VERDICT, verdictRank } from '../evidence.js';
@@ -17,6 +18,8 @@ import { recordFallback } from '../core/wasm-telemetry.js';
 
 const SERVICES = new WeakMap();
 const THRESHOLD_LEAD_LIMIT = 2;
+// Same ranking weight as a body computation, distinct from semantic proof.
+const CONDITIONED_CHECK_PRIORITY = 12;
 
 // Mach-O can name a function's entry without declaring a source extent.
 // Use the next same-region start only as a bounded analysis window, never
@@ -975,7 +978,7 @@ export class InvestigationService {
     assertAnalysisBinding(this.app, context.binding);
     const rankingLimit = effectiveRankingLimit(options);
     let operationCode = null;
-    if (context.program && ['set','update'].includes(goal.query?.fixedOperation)) {
+    if (context.program && ['set','update','check'].includes(goal.query?.fixedOperation)) {
       try {
         const input = await buildWasmAnalysisInputs(this.app, { signal:options.signal, fileBackedOnly:true });
         if (/^arm64(?:e)?$/i.test(input.architecture ?? '') && input.codeBytes && input.textVa != null) {
@@ -1019,6 +1022,22 @@ export class InvestigationService {
       }
       this.#syncEpoch();
       assertAnalysisBinding(this.app, context.binding);
+    }
+    if (operationCode && goal.query?.fixedOperation === 'check') {
+      const validated = prepareBoundedIndexedBodyWindows(context.program, context.symbols, {maxBytes:32768n,allowExact:true});
+      const windowFor = addr => validated(addr, context.program.functionRange(addr))?.windowEnd;
+      const details = findConditionedStateChecks({ ...operationCode, program:context.program, windowFor, candidates:ranked.candidates });
+      if (details.length) {
+        const semanticCandidates = ranked.semanticCandidates ?? ranked.candidates.filter(c=>!c.structuralOnly);
+        const existing = new Set(ranked.candidates.map(c=>c.addr));
+        const structuralChecks = details.filter(d=>!existing.has(d.addr)).map(detail=>({
+          addr:detail.addr, firstSite:detail.site, name:context.symbols?.nameAt?.(detail.addr)??null,
+          score:CONDITIONED_CHECK_PRIORITY, confidence:0, stars:0, structuralOnly:true,
+          reasons:[{code:'conditioned-state-check',detail,points:0,kind:'inference'}],
+        }));
+        ranked={...ranked,semanticCandidates,total:ranked.total+structuralChecks.length,
+          candidates:[...ranked.candidates,...structuralChecks].sort((a,b)=>b.score-a.score) };
+      }
     }
     const semanticCandidates = ranked.semanticCandidates ?? ranked.candidates;
     abortIfNeeded(options.signal);

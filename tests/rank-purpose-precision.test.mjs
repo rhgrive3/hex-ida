@@ -279,3 +279,46 @@ test('bounded virtual update observes an argument flow and repeated receiver, no
   assert.equal(run(src,0x110n),false);
   assert.equal(run(src,0x200n),false);
 });
+
+test('conditioned indexed state leads require a keyed producer, relevant accessor result and local branch', async () => {
+  const {findConditionedStateChecks} = await import('../js/analysis/conditioned-state-check.js');
+  // Independent ELF/AArch64 assembly: different widths, extensions, slot
+  // offset, receiver registers and object displacement than the motivating
+  // binary. Fixture addresses are external labels, not analysis rules.
+  const hex='fd7bbfa9f70300aa9900009039330291e10319aa1c000094021c0011fb820b91e0031baa12000094fd7bc1a8c0035fd6fd7bbca9f80302aa09800b91e91300f9f61340f9e00316aae10318aa0b000094a0000034f91340f9e00319aae10318aa03000094fd7bc4a8c0035fd6084c218b020d00f9c0035fd6094c218b200d40f9c0035fd6400180d2c0035fd6';
+  const textVa=0x200000n,key=0x21008cn,init=textVa,check=textVa+0x30n,writer=textVa+0x6cn,reader=textVa+0x78n,lookup=textVa+0x84n;
+  const bounds=new Map([[init,check],[check,writer],[writer,reader],[reader,lookup],[lookup,textVa+0x8cn]]);
+  const run=({patches=[],anchor=key,edgeKind='direct',site=check+0x30n}={})=>{
+    const bytes=Buffer.from(hex,'hex');
+    for(const [at,w] of patches)bytes.writeUInt32LE(w,at);
+    return findConditionedStateChecks({ bytes,textVa, windowFor:a=>bounds.get(a),
+      program:{callersOf:a=>a===writer?[{addr:check,kind:edgeKind,site}]:[]},
+      candidates:[{addr:init,reasons:[{code:'string-ref',points:9,detail:{site:init+0xcn,addr:anchor,text:'actor_cooldown'}}]}],
+    });
+  };
+  assert.deepEqual(run(),[{addr:check,site:check+0x20n,anchor:init,purposeVerified:false,complete:false}]);
+  for(const options of [
+    {anchor:key+1n}, {edgeKind:'tail'}, {site:check+0x2cn},
+    {patches:[[0x18,0x52800002]]}, // independent constant, not keyed lookup
+    {patches:[[0x18,0x4a000002]]}, // x xor x produces an independent zero
+    {patches:[[0x18,0x4b000002]]}, // x - x produces an independent zero
+    {patches:[[0x70,0xf9000d1f]]}, // writer ignores numeric argument
+    {patches:[[0x7c,0xf9401120]]}, // read along different receiver field
+    {patches:[[0x80,0xd503201f]]}, // inspected read does not reach a RET
+    {patches:[[0x50,0x340000a1]]}, // condition uses a different register
+    {patches:[[0x3c,0x14000005]]}, // branch enters consumer and skips getter
+    {patches:[[0x54,0xf94017f9]]}, // writer uses a different local receiver spill
+    {patches:[[0x54,0xaa1703f8]]}, // index overwritten before writer
+  ]) assert.deepEqual(run(options),[],JSON.stringify(options,(_,v)=>typeof v==='bigint'?String(v):v));
+});
+
+
+test('indexed accessor footprints do not reuse spills across stack writes or SP changes', async () => {
+  const {indexedStateFootprint} = await import('../js/analysis/indexed-state-footprint.js');
+  const read=0xb9400120, addr=0x8b214809, spill=0xb90003e0, reload=0xb94003e0, ret=0xd65f03c0;
+  const normal=indexedStateFootprint([addr,read,spill,reload,ret]);
+  assert.equal(normal.length,1);
+  for(const clobber of [0xd10043ff,0xa9007fff]) {
+    assert.deepEqual(indexedStateFootprint([addr,read,spill,clobber,reload,ret]),[]);
+  }
+});
