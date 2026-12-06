@@ -704,8 +704,6 @@ struct LoweringCtx {
         } else if (ve->kind == IR_VAR_LOCAL) {
           declared = (materialized != nullptr && materialized[idx] != 0u &&
                       insts[idx].dead == 0u &&
-                      // Materialized FLAGS PHIs are declared like other PHI locals.
-                      !(insts[idx].reg_class == REG_CLASS_FLAGS && insts[idx].op != OP_PHI) &&
                       insts[idx].reg_class != REG_CLASS_MEM &&
                       !(insts[idx].op == OP_PHI && insts[idx].reg_class == REG_CLASS_SP && has_sp_off && has_sp_off[idx] != 0u));
         }
@@ -732,7 +730,8 @@ struct LoweringCtx {
       nb[n++] = static_cast<char>('0' + num % 10u);
       return builder->make_var(builder->clone_str(hex::StringView(nb, n)), ty, addr, blk);
     }
-    if (insts[idx].reg_class == REG_CLASS_FLAGS || insts[idx].reg_class == REG_CLASS_MEM) {
+    if ((insts[idx].reg_class == REG_CLASS_FLAGS && (!materialized || materialized[idx] == 0u)) ||
+        insts[idx].reg_class == REG_CLASS_MEM) {
       if (undeclared_ref_count) ++*undeclared_ref_count;
     } else if (referenced_unnamed && materialized && materialized[idx] != 0u &&
                insts[idx].dead == 0u && insts[idx].op != OP_PARAM &&
@@ -3803,9 +3802,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
   }
 
+  // Integer NZCV producers can be evaluated once at their SSA definition.
+  // FP comparisons are deliberately excluded: do not change FP exception timing.
+  auto is_flags_value_op = [](const IrInst& ins) -> bool {
+    if (ins.reg_class != REG_CLASS_FLAGS) return false;
+    switch (ins.op) {
+      case OP_FLAG_ADD: case OP_FLAG_SUB: case OP_FLAG_ADC: case OP_FLAG_SBC:
+      case OP_FLAG_TST: case OP_FLAG_CCMP:
+        return true;
+      default:
+        return false;
+    }
+  };
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
-    if (ins.dead != 0u || !ir_op_produces_value(ins)) continue;
+    const bool flags_val = is_flags_value_op(ins);
+    if (ins.dead != 0u || (!ir_op_produces_value(ins) && !flags_val)) continue;
     if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED ||
         (ins.op == OP_PHI && phi_live[i] != 0u)) {
       materialized[i] = 1u;
@@ -3814,7 +3826,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (ins.op == OP_CONST || ins.op == OP_ADDR_GLOBAL || ins.op == OP_COPY) {
       continue;
     }
-    if (ins.reg_class == REG_CLASS_MEM || ins.reg_class == REG_CLASS_FLAGS) continue;
+    if (ins.reg_class == REG_CLASS_MEM) continue;
+    if (ins.reg_class == REG_CLASS_FLAGS) {
+      if (flags_val && use_counts[i] > 0u &&
+          (use_counts[i] > 1u || ins.op == OP_FLAG_ADC || ins.op == OP_FLAG_SBC ||
+           ins.op == OP_FLAG_CCMP)) materialized[i] = 1u;
+      continue;
+    }
     const bool multi_use = use_counts[i] > 1u;
     const bool side_eff = ir_op_has_side_effect(ins.op);
     const bool is_user_renamed =
@@ -3862,22 +3880,37 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // rather than inventing an undeclared variable at the recursion limit.
   // Earlier definitions are processed in emission order. PHIs are already
   // materialized; unusual forward dependencies still go through validation.
+  {
+  hex::ArenaScope expr_scope(scratch_arena);
   uint8_t* expr_depth = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
-  if (!expr_depth) {
+  uint16_t* expr_weight = hex::arena_alloc_zeroed<uint16_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
+  if (!expr_depth || !expr_weight) {
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
   static constexpr uint8_t kMaterializeDepth = 12u;
+  static constexpr uint16_t kMaterializeWeight = 48u;
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
-    if (ins.dead != 0u || materialized[i] != 0u || !ir_op_produces_value(ins) ||
+    const bool flags_val = is_flags_value_op(ins);
+    if (ins.dead != 0u || materialized[i] != 0u ||
+        (!ir_op_produces_value(ins) && !flags_val) ||
         ins.op == OP_CONST || ins.op == OP_ADDR_GLOBAL || ins.op == OP_COPY ||
-        ins.reg_class == REG_CLASS_FLAGS || ins.reg_class == REG_CLASS_MEM ||
+        ins.reg_class == REG_CLASS_MEM ||
+        (ins.reg_class == REG_CLASS_FLAGS && (!flags_val || use_counts[i] == 0u)) ||
         ins.block >= input.block_count) continue;
     uint8_t max_depth = 0u;
+    uint32_t weight = 1u;
     auto observe = [&](uint32_t raw_id) {
+      if (raw_id == kNoVal) return;
       const uint32_t v = follow_copies(input.insts, inst_count, raw_id);
-      if (v < i && materialized[v] == 0u && expr_depth[v] > max_depth) max_depth = expr_depth[v];
+      uint32_t w = 1u;
+      if (v < i && materialized[v] == 0u) {
+        if (expr_depth[v] > max_depth) max_depth = expr_depth[v];
+        if (expr_weight[v] != 0u) w = expr_weight[v];
+      }
+      weight = (weight + w > 4096u) ? 4096u : weight + w;
     };
     observe(ins.src0);
     observe(ins.src1);
@@ -3891,9 +3924,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       observe(ptr_accesses->get(i).index_val);
     }
     if (magic_divs->get(i).matched != 0u && magic_divs->get(i).is_modulo != 0u) observe(magic_divs->get(i).dividend);
+    if (flags_val) weight = (weight * 6u > 4096u) ? 4096u : weight * 6u;
     expr_depth[i] = static_cast<uint8_t>(max_depth + 1u);
-    if (expr_depth[i] >= kMaterializeDepth) materialized[i] = 1u;
+    expr_weight[i] = static_cast<uint16_t>(weight);
+    if (expr_depth[i] >= kMaterializeDepth || expr_weight[i] >= kMaterializeWeight) materialized[i] = 1u;
   }
+  }  // release temporary expression analysis arrays
 
   // 1) Build llsc_role + effect_count + token_phi_uses + llsc_drop_clrex
   //    (deferred 16B Q-register checks run in Step 9 after spill elision).

@@ -442,6 +442,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_ir_expr_materialization_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_ir_c_pointer_sext_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
