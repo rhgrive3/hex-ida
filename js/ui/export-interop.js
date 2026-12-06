@@ -312,6 +312,7 @@ export function exportCHeader(model = {}, options = {}) {
     lines.push(`${kw} ${st._cleanName} {`);
     let cursor = 0;
     let padIdx = 0;
+    let bitfieldGroupOff = null;
     for (const m of posMembers) {
       const rawOff = toSafeOffsetNumber(m.offset, cursor);
       const off = Number.isSafeInteger(rawOff) ? rawOff : cursor;
@@ -329,7 +330,8 @@ export function exportCHeader(model = {}, options = {}) {
       const decl = isBitfield
         ? `${mType} ${mName} : ${m.bfWidth}`
         : (arrMatch ? `${arrMatch[1].trim()} ${mName}${arrMatch[2]}` : `${mType} ${mName}`);
-      if (kw === 'struct' && off < cursor) {
+      const sameBitfieldUnit = isBitfield && bitfieldGroupOff === off;
+      if (kw === 'struct' && off < cursor && !sameBitfieldUnit) {
         lines.push(`  /* overlapping member at +0x${off.toString(16)}: ${decl}; */`);
         if (off + mSize > cursor) {
           const tail = (off + mSize) - cursor;
@@ -337,12 +339,15 @@ export function exportCHeader(model = {}, options = {}) {
           padIdx += 1;
           cursor = off + mSize;
         }
+        bitfieldGroupOff = null;
       } else if (isBitfield) {
         lines.push(`  ${decl}; /* +0x${off.toString(16)} bit ${Number.isSafeInteger(m.bfLsb) ? m.bfLsb : 0} */`);
         if (kw === 'struct') cursor = Math.max(cursor, off + mSize);
+        bitfieldGroupOff = off;
       } else {
         lines.push(`  ${decl}; /* +0x${off.toString(16)} */`);
         if (kw === 'struct') cursor = Math.max(cursor, off + mSize);
+        bitfieldGroupOff = null;
       }
     }
     if (kw === 'struct' && Number.isSafeInteger(st.size) && st.size > cursor) {

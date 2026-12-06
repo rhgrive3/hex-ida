@@ -241,7 +241,7 @@ function rebuildDefUse(projected, aliases = new Map()) {
       if (addressValue) addUse(addressValue, inst);
     }
     if (inst.addr?.rawAddressValueId != null) {
-      const rawAddr = valueBySemanticId.get(resolveAlias(inst.addr.rawAddressValueId, aliases));
+      const rawAddr = resolveAlias(valueBySemanticId.get(inst.addr.rawAddressValueId), aliases);
       if (rawAddr) addUse(rawAddr, inst);
     }
     for (const incoming of inst.incoming || []) if (incoming?.value) addUse(incoming.value, inst);

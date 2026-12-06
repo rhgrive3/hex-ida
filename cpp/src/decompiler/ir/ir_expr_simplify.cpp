@@ -1522,8 +1522,13 @@ bool try_simplify_ir_mba(
       for (uint32_t j = 0u; j < extra; ++j) {
         staged[j] = insts[saved_count + j];
       }
+      auto remap_earlier = [&](uint32_t ref, uint32_t limit) -> uint32_t {
+        if (ref >= saved_count && ref < saved_count + limit) return remap[ref - saved_count];
+        return ref;
+      };
       uint32_t next_dead_scan = 0u;
-      auto next_dead_slot = [&]() -> uint32_t {
+      auto next_dead_slot = [&](uint32_t min_after) -> uint32_t {
+        if (next_dead_scan < min_after) next_dead_scan = min_after;
         while (next_dead_scan < root_idx) {
           const uint32_t s = next_dead_scan++;
           if (insts[s].dead && insts[s].block == root.block) return s;
@@ -1544,7 +1549,7 @@ bool try_simplify_ir_mba(
           if (reused != kNoVal) {
             remap[j] = reused;
           } else {
-            const uint32_t dead_s = next_dead_slot();
+            const uint32_t dead_s = next_dead_slot(0u);
             if (dead_s != kNoVal) {
               remap[j] = dead_s;
             } else {
@@ -1552,7 +1557,18 @@ bool try_simplify_ir_mba(
             }
           }
         } else {
-          const uint32_t dead_s = next_dead_slot();
+          uint32_t min_after = 0u;
+          const uint32_t ops[3] = {
+              remap_earlier(staged[j].src0, j),
+              remap_earlier(staged[j].src1, j),
+              remap_earlier(staged[j].src2, j),
+          };
+          for (uint32_t k = 0u; k < 3u; ++k) {
+            if (ops[k] < root_idx && insts[ops[k]].block == root.block && ops[k] + 1u > min_after) {
+              min_after = ops[k] + 1u;
+            }
+          }
+          const uint32_t dead_s = next_dead_slot(min_after);
           if (dead_s == kNoVal) {
             *io_inst_count = saved_count;
             return false;
@@ -1805,31 +1821,14 @@ void simplify_ir_expressions(
                 break;
               }
             }
-            if (c_id == kNoVal) {
-              const uint32_t cands[2] = {ins.src1, ins.src0};
-              for (uint32_t ci = 0u; ci < 2u && c_id == kNoVal; ++ci) {
-                const uint32_t cand = cands[ci];
-                if (cand == kNoVal || cand >= i || cand == md.dividend || insts[cand].block != ins.block) continue;
-                bool used_elsewhere = false;
-                for (uint32_t u = 0u; u < *io_inst_count; ++u) {
-                  if (u == i || insts[u].dead) continue;
-                  if (insts[u].src0 == cand || insts[u].src1 == cand || insts[u].src2 == cand) {
-                    used_elsewhere = true;
-                    break;
-                  }
-                }
-                if (!used_elsewhere && block_terms) {
-                  for (uint32_t b = 0u; b < block_count; ++b) {
-                    if (block_terms[b].val == cand) { used_elsewhere = true; break; }
-                  }
-                }
-                if (!used_elsewhere) c_id = cand;
-              }
-            }
             if (c_id != kNoVal) {
               IrInst c_ins = make_blank_inst(OP_CONST, md.width, ins.block, ins.pc);
               c_ins.imm = md.divisor;
               insts[c_id] = c_ins;
+            } else {
+              IrInst c_ins = make_blank_inst(OP_CONST, md.width, ins.block, ins.pc);
+              c_ins.imm = md.divisor;
+              c_id = append_inst(insts, io_inst_count, inst_cap, c_ins);
             }
           }
           if (c_id != kNoVal) {

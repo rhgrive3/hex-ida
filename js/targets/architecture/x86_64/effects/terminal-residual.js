@@ -161,8 +161,9 @@ function liftPtest(instruction, context, family) {
   if (family === 'ptest') {
     const legacy = [...(instruction.detail?.prefixes?.legacy || [])];
     if (!legacy.includes(0x66) || instruction.detail?.prefixes?.vector != null) return null;
+    if (legacy.some((p) => p === 0xf0 || p === 0xf2 || p === 0xf3)) return null;
     let cursor = 0;
-    while (cursor < bytes.length && [0x26,0x2e,0x36,0x3e,0x64,0x65,0x66,0x67,0xf0,0xf2,0xf3].includes(bytes[cursor])) cursor += 1;
+    while (cursor < bytes.length && [0x26,0x2e,0x36,0x3e,0x64,0x65,0x66,0x67].includes(bytes[cursor])) cursor += 1;
     if (cursor < bytes.length && bytes[cursor] >= 0x40 && bytes[cursor] <= 0x4f) cursor += 1;
     if (bytes.length < cursor + 4 || bytes[cursor] !== 0x0f || bytes[cursor + 1] !== 0x38 || bytes[cursor + 2] !== 0x17) return null;
   } else {

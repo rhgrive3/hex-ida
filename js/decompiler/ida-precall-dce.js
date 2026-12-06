@@ -151,7 +151,7 @@ function collectAddrTaken(body) {
         while (j < c.length && isWordChar(c[j])) j++;
         let after = j;
         while (after < c.length && (c[after] === ' ' || c[after] === '\t')) after++;
-        if (after < c.length && (c[after] === '&' || c[after] === '=')) continue;
+        if (after < c.length && c[after] === '=' && c[after + 1] !== '=') continue;
         taken.add(c.slice(s, j));
       }
     }

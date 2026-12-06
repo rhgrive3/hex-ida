@@ -19,9 +19,15 @@ function loadStandaloneWasmExports() {
   assert.equal(typeof ex.hex_scan_vtables_ext, 'function', 'hex_scan_vtables_ext export missing');
   assert.ok(ex.memory instanceof WebAssembly.Memory, 'memory export missing');
 
-  const rawHeapBase = ex.__heap_base && typeof ex.__heap_base === 'object' && 'value' in ex.__heap_base
-    ? Number(ex.__heap_base.value)
-    : Number(ex.__heap_base ?? 65536);
+  if (typeof ex.hex_engine_scratch_alloc === 'function' && typeof ex.hex_engine_scratch_reset === 'function') {
+    return ex;
+  }
+
+  const rawHeapBase = typeof ex.get_heap_base === 'function'
+    ? (ex.get_heap_base() >>> 0)
+    : (ex.__heap_base && typeof ex.__heap_base === 'object' && 'value' in ex.__heap_base
+      ? Number(ex.__heap_base.value)
+      : Number(ex.__heap_base ?? 65536));
   const heapBase = (rawHeapBase + 7) & ~7;
   let cursor = heapBase;
 

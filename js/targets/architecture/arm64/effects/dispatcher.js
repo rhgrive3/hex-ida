@@ -683,6 +683,7 @@ function matchesBranchExceptionSystemWord(word, mnemonic) {
       return ARM64_HINT_MNEMONICS.has(mnemonic);
     }
     if (L === 0 && op0Sys === 0 && op1 === 3 && crn === 3 && rt === 31) {
+      if (op2 === 1 && (crm & 3) === 2) return mnemonic === 'dsb';
       if (op2 === 2) return mnemonic === 'clrex';
       if (op2 === 3) return mnemonic === 'tcommit';
       if (op2 === 4) return mnemonic === 'dsb' || mnemonic === 'ssbb' || mnemonic === 'pssbb' || mnemonic === 'dfb';
@@ -754,7 +755,12 @@ function matchesLoadStoreWord(word, mnemonic) {
     const o2 = (word >>> 23) & 1;
     const isLoad = ((word >>> 22) & 1) !== 0;
     const o1 = (word >>> 21) & 1;
-    if (o1 === 1) return mnemonic.startsWith('cas');
+    if (o1 === 1) {
+      if (o2 === 0 && ((word >>> 31) & 1) === 1) {
+        return isLoad ? (mnemonic === 'ldxp' || mnemonic === 'ldaxp') : (mnemonic === 'stxp' || mnemonic === 'stlxp');
+      }
+      return mnemonic.startsWith('cas');
+    }
     if (o2 === 1) return isLoad ? (mnemonic.startsWith('ldar') || mnemonic.startsWith('ldlar')) : (mnemonic.startsWith('stlr') || mnemonic.startsWith('stllr'));
     return isLoad ? (mnemonic.startsWith('ldxr') || mnemonic.startsWith('ldaxr') || mnemonic === 'ldxp' || mnemonic === 'ldaxp')
       : (mnemonic.startsWith('stxr') || mnemonic.startsWith('stlxr') || mnemonic === 'stxp' || mnemonic === 'stlxp');
@@ -784,8 +790,8 @@ function matchesLoadStoreWord(word, mnemonic) {
       return (word & 31) === 31 && /^(stadd|stclr|steor|stset|stsmax|stsmin|stumax|stumin)/.test(mnemonic);
     }
     // PAC LDRAA / LDRAB
-    if (!isFp && ((word & 0x3b200400) >>> 0) === 0x38200400 && size === 3 && opc >= 2) {
-      return mnemonic === 'ldraa' || mnemonic === 'ldrab';
+    if (!isFp && ((word & 0x3b200400) >>> 0) === 0x38200400 && size === 3) {
+      return opc < 2 ? mnemonic === 'ldraa' : mnemonic === 'ldrab';
     }
     if (isFp) {
       return (opc & 1) === 0 ? (mnemonic === 'str' || mnemonic === 'stur') : (mnemonic === 'ldr' || mnemonic === 'ldur');

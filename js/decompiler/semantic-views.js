@@ -406,9 +406,7 @@ function projectCommittedPhiSnapshots(ir, writer) {
         || use?.returnTargetValue === phi.dst
         || use?.addr?.base === phi.dst
         || use?.addr?.index === phi.dst);
-      const directUses = uses.filter((u) => (Array.isArray(u?.args) && u.args.some((a) => a?.value === phi.dst)) || (Array.isArray(u?.incoming) && u.incoming.some((e) => e?.value === phi.dst)) || u?.addr?.base === phi.dst || u?.addr?.index === phi.dst);
-      const eff = directUses.length > 0 ? directUses : uses;
-      if (!eff.length || !eff.every((use) => use?.op === OP.MOV && use.sub === 'trunc' && Number(use.dst?.bits || 0) <= viewBits)) continue;
+      if (!uses.length || !uses.every((use) => use?.op === OP.MOV && use.sub === 'trunc' && Number(use.dst?.bits || 0) <= viewBits)) continue;
     }
     performView(ir, writer, phi, 'project-committed-phi-snapshot', phi.dst, phi.dst,
       [...phi.incoming.map(edge => edge.value), ...stores.map(store => store.args[0].value)], stores,

@@ -717,8 +717,8 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
 export function parseChainedBindingSites(r,dc,image,imports,segments=image.segments||[],sharedBudget=null){
   const internalIdentity = sharedBudget?.__machoResidentIdentity ?? null;
   const budget=ensureMachOMetadataBudget(image,sharedBudget);
-  const base = dc.offset;
-  const payloadEnd = base + dc.size;
+  const base = dc?.offset;
+  const payloadEnd = Number.isSafeInteger(base) && Number.isSafeInteger(dc?.size) ? base + dc.size : -1;
   image.metadata.chainedFixups ||= {};
   const status = image.metadata.chainedFixups;
   status.bindingSitesComplete = status.bindingSitesComplete !== false;
@@ -756,7 +756,7 @@ export function parseChainedBindingSites(r,dc,image,imports,segments=image.segme
       if (size > 0n) rememberChainedPointerCoverage(image, start, start + size);
     }
   };
-  if (!dc?.size || dc.offset + dc.size > r.length || dc.size < 28) {
+  if (!Number.isSafeInteger(base) || base < 0 || !Number.isSafeInteger(dc?.size) || dc.size < 28 || !Number.isSafeInteger(payloadEnd) || payloadEnd > r.length) {
     markSegmentsIncomplete();
     fail('chained-fixups payload is missing or truncated');
     status.bindingSites = decoded;
@@ -1828,7 +1828,20 @@ export function parseExportTrie(r,dc,image,sharedBudget=null){
                  const unit = (image.arch == null || (image.arch === 'unknown' && image.metadata?.cpu == null)) ? 1n : machoInstructionUnit(image.arch);
                  const sec = image.sectionAt(address);
                  const allowed = typeof image.isInstructionAllowed === 'function' ? image.isInstructionAllowed(address) : true;
-                 if (sec && sec.perms.execute && image.addressToOffset(address) != null && allowed) {
+                 const firstOff = sec && sec.perms.execute && unit != null ? image.addressToOffset(address) : null;
+                 const secBoundsOk = unit != null && sec != null && (sec.address == null || sec.size == null || (BigInt(sec.size) >= unit && address <= BigInt(sec.address) + BigInt(sec.size) - unit));
+                 let unitBacked = unit != null && firstOff != null && (unit === 1n || (address % unit) === 0n)
+                   && sec != null && sec.perms.execute && secBoundsOk;
+                 if (unitBacked && unit > 1n) {
+                   const firstOffBig = BigInt(firstOff);
+                   for (let d = 1n; d < unit; d++) {
+                     const nextOff = image.addressToOffset(address + d);
+                     if (nextOff == null || BigInt(nextOff) !== firstOffBig + d || (typeof image.isInstructionAllowed === 'function' && !image.isInstructionAllowed(address + d))) {
+                       unitBacked = false; break;
+                     }
+                   }
+                 }
+                 if (unitBacked && allowed) {
                    if(!budget.take({objects:1,operations:1,estimatedHeapBytes:128},'export-function')){markPartial('shared metadata function budget exceeded','budgetExceeded');return;}
                    image.functions.push(functionSeed(address, { name: prefix, source: 'export', confidence: 0.9 }));
                  }

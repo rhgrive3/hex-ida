@@ -915,6 +915,7 @@ inline HexSigEntry read_entry_le(const uint8_t* base, uint32_t off) {
 inline void build_bss_index() {
   g_index_count = 0u;
   g_masked_count = 0u;
+  g_len_span_count = 0u;
   if (g_pack.entry_count > kMaxIndexEntries) {
     g_index_complete = false;
     return;

@@ -270,6 +270,7 @@ export class ProductRouter {
     window.removeEventListener('popstate', this.onPop); window.removeEventListener('hashchange', this.onHash);
     this.routeController?.abort('router-stopped');
     this.routeController = null;
+    this._pendingRestore = false;
     this.disposeView(); this.started = false; this.renderGeneration++;
   }
 
@@ -324,7 +325,7 @@ export class ProductRouter {
   canBack() { return this.depth > 0; }
   canForward() { return this.depth < this.maxDepth; }
 
-  disposeView(view = this.view) { if (view && typeof view.dispose === 'function') { try { view.dispose(); } catch (error) { this._handleError(error, { phase: 'dispose' }); } } if (view === this.view) this.view = null; }
+  disposeView(view = this.view) { if (view && typeof view.dispose === 'function') { try { view.dispose(); } catch (error) { this._handleError(error, { phase: 'dispose' }); } } if (view === this.view) { this.view = null; this._pendingRestore = false; } }
   _handleError(error, meta = {}) { try { this.onError(error, meta); } catch { recordFallback('router:catch_L273'); } }
 
   _render(rawPath, meta = {}) {
@@ -380,8 +381,9 @@ export class ProductRouter {
     }
     this.routeController = controller;
     this.current = nextCurrent;
-    this._commitGeneration++;
+    const commitGeneration = ++this._commitGeneration;
     this.view = nextView;
+    this._pendingRestore = false;
     if (!meta.historyNavigation && !meta.replace) {
       for (const d of [...this._stack.keys()]) {
         if (d > this.depth) this._stack.delete(d);
@@ -393,8 +395,10 @@ export class ProductRouter {
     }
     if (previousView && previousView !== nextView) this.disposeView(previousView);
     if (state && nextView && typeof nextView.restoreState === 'function') {
+      this._pendingRestore = true;
       requestAnimationFrame(() => {
-        if (routeGeneration !== this.renderGeneration || this.view !== nextView) return;
+        if (commitGeneration !== this._commitGeneration || this.view !== nextView) return;
+        this._pendingRestore = false;
         try { nextView.restoreState(state); } catch (error) { this._handleError(error, { phase: 'restore', current: nextCurrent }); }
       });
     }
