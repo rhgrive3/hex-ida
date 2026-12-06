@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { goalFromPreset } from '../js/goals.js';
+import { prepareRankContext, rankCandidates, REASON } from '../js/rank.js';
+
+const LEDGER = 0x100n;
+const BRIDGE = 0x200n;
+const DISPLAY = 0x300n;
+const LOG = 0x400n;
+const HELPER = 0x500n;
+
+function fixture(goal, entries, options = {}) {
+  const names = new Map(entries);
+  const addrs = [...names.keys()];
+  const empty = Object.assign([], { complete: true });
+  const program = options.program === false ? null : {
+    callsCapped: false,
+    functionsReferencing: () => empty,
+    functionRange: (addr) => ({ start: addr, end: addr + 0x20n }),
+    calleesOf: () => [],
+    callersOf: () => [],
+    statsOf: () => ({ total: 12, store: 2, numeric: 3, cmp: 2, covered: true }),
+    callCountOf: () => 0,
+    ...options.program,
+  };
+  const input = {
+    goal,
+    strings: [],
+    symbols: {
+      symbolCount: addrs.length,
+      functionCount: addrs.length,
+      addrs,
+      names: [...names.values()],
+      nameAt: (addr) => names.get(addr),
+      isFunctionStart: () => true,
+    },
+    program,
+    classOwners: options.classOwners ?? null,
+  };
+  const result = rankCandidates(input);
+  const prepared = rankCandidates({ ...input, sharedContext: prepareRankContext(input) });
+  assert.deepEqual(prepared, result, 'batched and single-goal ranking agree');
+  return result.candidates;
+}
+
+test('domain owner and stores outrank SDK bridge, display, and logging lookalikes', () => {
+  const candidates = fixture(goalFromPreset('money'), [
+    [BRIDGE, '-[BillingPluginProxy setCurrency:]'],
+    [DISPLAY, 'CurrencyView::setCurrency(int)'],
+    [LOG, 'Demo::printCurrency()'],
+  ], {
+    classOwners: new Map([[LEDGER, { primaryOwner: 'Demo::WalletLedger' }]]),
+    program: {
+      calleesOf: (addr) => addr === BRIDGE ? [{ addr: HELPER, site: BRIDGE + 4n }] : [],
+    },
+  });
+  assert.equal(candidates[0].addr, LEDGER);
+  assert.ok(candidates[0].reasons.some((r) => r.code === REASON.CLASS_OWNER));
+  assert.ok(candidates[0].reasons.some((r) => r.code === REASON.STORE && r.detail.complete));
+
+  for (const addr of [BRIDGE, DISPLAY, LOG]) {
+    const c = candidates.find((item) => item.addr === addr);
+    assert.ok(c, 'peripheral routines can still be candidates');
+    assert.equal(c.reasons.find((r) => r.code === REASON.NAME).detail.role, 'non-value');
+    assert.ok(c.stats.store > 0);
+    assert.ok(c.reasons.find((r) => r.code === REASON.STORE).points < candidates[0].reasons.find((r) => r.code === REASON.STORE).points);
+    assert.equal(c.vendor, undefined, 'a structural owner role is not an attributed vendor');
+  }
+  const related = candidates.find((c) => c.addr === HELPER);
+  assert.ok(related?.reasons.some((r) => r.code === REASON.CALLED_BY_MATCH && r.points < 4));
+});
+
+test('wrapper scope is boundary-aware and does not suppress explicit integration goals', () => {
+  const goal = goalFromPreset('money');
+  const entries = [
+    [BRIDGE, '-[MarketingAdServiceProxy setCurrency:]'],
+    [LEDGER, '-[LoadCurrencyManager setCurrency:]'],
+    [DISPLAY, '-[BillingPluginProxyLedger setCurrency:]'],
+  ];
+  const ordinary = fixture(goal, entries, { program: false });
+  assert.equal(ordinary.find((c) => c.addr === BRIDGE).reasons[0].detail.role, 'non-value');
+  for (const addr of [LEDGER, DISPLAY]) {
+    assert.notEqual(ordinary.find((c) => c.addr === addr).reasons[0].detail.role, 'non-value');
+  }
+  const explicit = fixture({ ...goal, text: 'advertising currency' }, entries, { program: false });
+  assert.notEqual(explicit.find((c) => c.addr === BRIDGE).reasons[0].detail.role, 'non-value');
+});
+
+test('localized owner-only inventory matching retains the partial store marker', () => {
+  const candidates = fixture(goalFromPreset('item'), [], {
+    classOwners: new Map([
+      [LEDGER, { primaryOwner: 'Demo::InventoryLedger' }],
+      [DISPLAY, { primaryOwner: 'Demo::InventoryPanel' }],
+    ]),
+    program: {
+      statsOf: () => ({ total: 3, store: 1, numeric: 0, cmp: 0, covered: false }),
+    },
+  });
+  assert.equal(candidates[0].addr, LEDGER);
+  assert.equal(candidates[1].addr, DISPLAY);
+  for (const c of candidates) {
+    assert.equal(c.reasons.find((r) => r.code === REASON.STORE).detail.complete, false);
+  }
+});
