@@ -64,7 +64,12 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
       }
       if (!resolved_builtin && t.name_len > 0u) {
         const uint32_t max_len = HEX_USER_CTX_TYPE_CAP - 1u;
-        uint32_t len = (t.name_len <= max_len) ? static_cast<uint32_t>(t.name_len) : max_len;
+        uint32_t cap = (t.name_len <= max_len) ? static_cast<uint32_t>(t.name_len) : max_len;
+        uint32_t len = 0u;
+        while (len < cap && t.name[len] != '\0') ++len;
+        while (len > 0u && (t.name[len - 1u] == ' ' || t.name[len - 1u] == '\t' || t.name[len - 1u] == '*')) {
+          --len;
+        }
         auto is_ws = [](char c) -> bool {
           return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
         };

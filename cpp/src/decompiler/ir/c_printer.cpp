@@ -240,7 +240,14 @@ class CPrinter {
     }
 
     if (func.body) {
-      emit_block_body(func.body, body_indent, 0u);
+      if (func.body->kind == CSTMT_BLOCK) {
+        for (uint32_t i = 0u; i < func.body->stmt_count; ++i) {
+          emit_stmt(func.body->stmts[i], body_indent, 0u, i + 1u == func.body->stmt_count);
+          if (oom_ || truncated_) break;
+        }
+      } else {
+        emit_stmt(func.body, body_indent, 0u, true);
+      }
     }
 
     if (opts_.emit_function_header) {
@@ -874,21 +881,10 @@ class CPrinter {
     if (!body) return;
     if (body->kind == CSTMT_BLOCK) {
       for (uint32_t i = 0u; i < body->stmt_count; ++i) {
-        emit_stmt(body->stmts[i], indent, depth + 1u);
-      }
-      if (body->stmt_count > 0u) {
-        const CStmt* last = body->stmts[body->stmt_count - 1u];
-        if (last && last->kind == CSTMT_LABEL && last->body == nullptr) {
-          emit_indent(indent);
-          emit_c(";\n");
-        }
+        emit_stmt(body->stmts[i], indent, depth + 1u, i + 1u == body->stmt_count);
       }
     } else {
-      emit_stmt(body, indent, depth + 1u);
-      if (body->kind == CSTMT_LABEL && body->body == nullptr) {
-        emit_indent(indent);
-        emit_c(";\n");
-      }
+      emit_stmt(body, indent, depth + 1u, true);
     }
   }
 
@@ -905,7 +901,7 @@ class CPrinter {
     }
   }
 
-  void emit_stmt(const CStmt* s, uint32_t indent, uint32_t depth) {
+  void emit_stmt(const CStmt* s, uint32_t indent, uint32_t depth, bool trailing_in_block = true) {
     if (!s || oom_ || truncated_) return;
     if (depth >= kMaxPrintDepth) {
       emit_indent(indent);
@@ -918,14 +914,7 @@ class CPrinter {
         emit_indent(indent);
         emit_c("{\n");
         for (uint32_t i = 0u; i < s->stmt_count; ++i) {
-          emit_stmt(s->stmts[i], indent + 1u, depth + 1u);
-        }
-        if (s->stmt_count > 0u) {
-          const CStmt* last = s->stmts[s->stmt_count - 1u];
-          if (last && last->kind == CSTMT_LABEL && last->body == nullptr) {
-            emit_indent(indent + 1u);
-            emit_c(";\n");
-          }
+          emit_stmt(s->stmts[i], indent + 1u, depth + 1u, i + 1u == s->stmt_count);
         }
         emit_indent(indent);
         emit_c("}\n");
@@ -1070,9 +1059,13 @@ class CPrinter {
       case CSTMT_LABEL:
         record_line(s->source_addr, s->source_block);
         emit_sv(s->text);
-        emit_c(":\n");
         if (s->body) {
-          emit_stmt(s->body, indent, depth + 1u);
+          emit_c(":\n");
+          emit_stmt(s->body, indent, depth + 1u, trailing_in_block);
+        } else if (trailing_in_block) {
+          emit_c(": ;\n");
+        } else {
+          emit_c(":\n");
         }
         break;
 
