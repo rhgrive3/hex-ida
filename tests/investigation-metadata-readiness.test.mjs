@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InvestigationService } from '../js/analysis/investigation-service.js';
+import { InvestigationService, compiledPinGoalDigest } from '../js/analysis/investigation-service.js';
+import { compileGoal } from '../js/goalc.js';
 
 const textVa = 0x100010000n;
 const nameVa = 0x100020000n;
@@ -11,16 +12,24 @@ const goal = {
   strong:[/Widget/i], weak:[],
 };
 
-function fixture() {
+function fixture(architecture = 'arm64') {
+  const ilp32 = architecture === 'arm64_32';
+  const textVa = ilp32 ? 0x10000n : 0x100010000n;
+  const nameVa = ilp32 ? 0x20000n : 0x100020000n;
+  const dataVa = ilp32 ? 0x30000n : 0x100030000n;
+  const ptrSize = ilp32 ? 4 : 8;
   const namesOffset = SECTION_OFFSET;
   const dataOffset = namesOffset + 0x100;
   const bytes = new Uint8Array(dataOffset + 0x100);
   const view = new DataView(bytes.buffer);
   bytes.set(new TextEncoder().encode('6Widget'), namesOffset);
-  view.setBigUint64(dataOffset + 0x20, 0x8000000000000001n, true);
-  view.setBigUint64(dataOffset + 0x28, nameVa, true);
-  view.setBigUint64(dataOffset + 0x48, dataVa + 0x20n, true);
-  for (let i = 0; i < 3; i++) view.setBigUint64(dataOffset + 0x50 + i * 8, textVa + BigInt(i * 4), true);
+  const writePtr = (offset, value) => ilp32
+    ? view.setUint32(offset, Number(value), true)
+    : view.setBigUint64(offset, value, true);
+  writePtr(dataOffset + 0x20, ilp32 ? 0x80000001n : 0x8000000000000001n);
+  writePtr(dataOffset + 0x20 + ptrSize, nameVa);
+  writePtr(dataOffset + 0x50 - ptrSize, dataVa + 0x20n);
+  for (let i = 0; i < 3; i++) writePtr(dataOffset + 0x50 + i * ptrSize, textVa + BigInt(i * 4));
   const regions = [
     { id:'text', exec:true, vmAddr:textVa, size:0x100n, fileOffset:0n, segment:'__TEXT', section:'__text' },
     { id:'name', exec:false, vmAddr:nameVa, size:0x100n, fileOffset:BigInt(namesOffset), segment:'__TEXT', section:'__cstring' },
@@ -50,9 +59,9 @@ function fixture() {
   const app = {
     backend, symbols, program, fields:null,
     store:{ get(key) {
-      return ({ regions, sliceIndex, architecture:'arm64' })[key] ?? null;
+      return ({ regions, sliceIndex, architecture })[key] ?? null;
     } },
-    imageBase:0x100000000n,
+    imageBase:ilp32 ? 0n : 0x100000000n,
     codeRegion:() => regions[0],
     analysisQueries:{
       snapshot:async () => ({ snapshotId:`synthetic-${sliceIndex}` }),
@@ -130,3 +139,25 @@ test('an already published complete serialized owner index avoids any binary rea
   assert.strictEqual((await service.prepareGoal(goal)).cxxRtti, warmed);
   assert.deepEqual(reads, []);
 });
+
+
+test('pin identity distinguishes same text preset and free-form compiled goals', () => {
+  const phrase = 'where cooldown is checked';
+  const fixed = compileGoal(phrase, { presetId:'cooldown' }).goal;
+  const free = compileGoal(phrase).goal;
+  assert.equal(fixed.id, free.id);
+  assert.equal(fixed.text, free.text);
+  assert.notEqual(compiledPinGoalDigest(fixed), compiledPinGoalDigest(free));
+  assert.equal(compiledPinGoalDigest(fixed), compiledPinGoalDigest(compileGoal(phrase, { presetId:'cooldown' }).goal));
+  assert.notEqual(compiledPinGoalDigest({strong:[/one/i]}), compiledPinGoalDigest({strong:[/two/i]}));
+});
+
+
+test('arm64_32 recovers RTTI owners using four-byte pointer slots', async () => {
+  const { service } = fixture('arm64_32');
+  const context = await service.prepareGoal(goal);
+  for (const addr of [0x10000n, 0x10004n, 0x10008n])
+    assert.equal(context.cxxRtti?.byFunction?.get(addr)?.primaryOwner, 'Widget');
+});
+
+

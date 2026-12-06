@@ -89,6 +89,13 @@ test('candidate sheet separates field evidence from navigable function candidate
   await sheet.getByText('Ranked function candidates', { exact: true }).waitFor();
   assert.equal(await sheet.locator('.answer-summary').count(), 0, 'unrelated rank #1 cannot inherit the placeholder verdict');
 
+  sheet = await show({ kind:'location', verdict:'likely', top:{ kind:'location', base:'x19', offset:0x20n, functions:[{ addr:null }, { addr:0x1000n }] } }, [{ addr:0x20n }]);
+  await sheet.getByText('Memory location result', { exact:true }).waitFor();
+  assert.match(await sheet.innerText(), /x19.*0x0*20/i);
+  assert.match(await sheet.innerText(), /Access function:.*0x0*1000/i);
+  await sheet.getByRole('button', { name:'Pseudo-C' }).click();
+  assert.equal(await page.evaluate(() => window.__openedCandidate), 0x1000n);
+
   sheet = await show({ verdict: 'likely', top: { addr: 0x20n } });
   await sheet.getByText('Strongest answer', { exact: true }).waitFor();
   assert.equal(await sheet.getByRole('button', { name: 'Pseudo-C' }).count(), 1);
