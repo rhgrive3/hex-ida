@@ -280,7 +280,7 @@ test('A5-3b: investigation-analysis-binding-changed is registered in REASONS and
   });
 });
 
-test('A5-3c: Strongest answer with field target (address == null) provides representative function jump actions', async () => {
+test('A5-3c: field answer (address == null) links to field accesses, not to the rank-1 function; ranked functions stay navigable', async () => {
   setLang('en');
   await withMockDom(async ({ body }) => {
     const app = makeFakeApp();
@@ -306,12 +306,14 @@ test('A5-3c: Strongest answer with field target (address == null) provides repre
       });
     const sheet = showCandidates(app, { id: 'hp', en: 'HP', ja: 'HP' });
     await new Promise((r) => setTimeout(r, 20));
-    const actionsRow = body.querySelector('.inv-actions-row');
-    assert.ok(actionsRow, 'Strongest answer for field should include inv-actions-row');
-    const pseudoBtn = actionsRow.children[0];
-    assert.equal(pseudoBtn.textContent, 'Pseudo-C');
-    pseudoBtn.click();
-    assert.equal(jumpedTo, 0x100001000n);
+    const deepText = (n) => `${n.textContent || ''} ${(n.children || []).map(deepText).join(' ')}`;
+    const text = deepText(body);
+    assert.match(text, /Field result/, 'field answer must be labelled as a field result');
+    assert.match(text, /Where this field is used/, 'field answer must link to the field accesses');
+    assert.equal(body.querySelector('.inv-actions-row'), null,
+      'a field answer must not jump to an unrelated rank-1 function');
+    assert.equal(jumpedTo, null);
+    assert.match(text, /Ranked function candidates/, 'ranked function candidates stay listed');
     await new Promise((r) => setTimeout(r, 25));
   });
 });
