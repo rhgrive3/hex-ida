@@ -494,7 +494,11 @@ test('restore exclusions require an affirmative main clause and preserve resourc
   ['Restore the saved design – never load the preview', true, 'Restore the saved design '],
   ['If the app crashes then restore the backup', true, null],
   ['If the app crashes, then restore the backup', true, null],
-  ['If the app crashes then never restore the backup', false, null]
+  ['If the app crashes then never restore the backup', false, null],
+  ["If you can then restore the backup, show the settings", false, null],
+  ["If you can then preview the backup, restore it", true, null],
+  ["Never “automatically” restore the backup", false, null],
+  ["Do not \"automatically\" load the saved design", false, null]
 ]) {
     assert.equal(asksToRestore(phrase), expected, phrase);
     assert.equal(compileGoal(phrase).action === 'restore', expected, phrase);

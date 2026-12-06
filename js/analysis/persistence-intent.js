@@ -25,11 +25,12 @@ function hasAffirmativeRestore(text) {
   // in the main clause; an artifact may be named in either clause.
   let main = structural;
   if (CONDITIONAL_START.test(structural)) {
-    const boundary = /[,;]\s*(?:then\b\s*)?|\bthen\b/i.exec(structural);
+    // An explicit clause delimiter wins over a temporal "then" in the condition.
+    const boundary = /[,;]\s*(?:then\b\s*)?/i.exec(structural) ?? /\bthen\b/i.exec(structural);
     if (!boundary) return false;
     main = structural.slice(boundary.index + boundary[0].length);
   }
-  if (NEGATED_INPUT.test(main)) return false;
+  if (NEGATED_INPUT.test(main.replace(/\uFFFC/g, ' '))) return false;
   const action = INPUT.exec(main);
   if (!action || !ARTIFACT.test(text)) return false;
   const presentation = PRESENTATION_REQUEST.exec(main);
