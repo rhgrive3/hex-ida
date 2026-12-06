@@ -643,6 +643,11 @@ export function buildValues(model, opts) {
       if (otherKey === writtenKey) continue;
       if (dependsOnRegOrCall(otherVal, writtenKey)) {
         evictReg(otherKey, otherVal, row, writtenKey);
+      } else if (otherVal?.k === 'reg' && otherVal.cutDef && dependsOnRegOrCall(otherVal.cutDef, writtenKey)) {
+        // The cut definition reads a register that now holds another value.
+        const { cutDef, ...rest } = otherVal;
+        void cutDef;
+        regs.set(otherKey, rest);
       }
     }
   };
@@ -1582,9 +1587,9 @@ function stripPatternUxt32(n) {
 function signFix(shifted, signBit) {
   shifted = stripPatternUxt32(shifted);
   signBit = stripPatternUxt32(signBit);
-  // A sign-bit register whose source was clobbered later keeps its definition in prevDef.
-  if (signBit?.k === 'reg' && (signBit.prevDef || signBit.cutDef)) signBit = stripPatternUxt32(signBit.prevDef || signBit.cutDef);
-  if (shifted?.k === 'reg' && shifted.cutDef) shifted = stripPatternUxt32(shifted.cutDef);
+  // A register cut for size still holds its definition; keep width conversions intact.
+  if (signBit?.k === 'reg' && signBit.cutDef) signBit = signBit.cutDef;
+  if (shifted?.k === 'reg' && shifted.cutDef) shifted = shifted.cutDef;
   if (!shifted || !signBit) return null;
   if (shifted.k !== 'bin' || (shifted.op !== 'sar' && shifted.op !== 'mul')) return null;
   if (signBit.k !== 'bin' || signBit.op !== 'shr') return null;
@@ -1621,10 +1626,6 @@ function signFix(shifted, signBit) {
     } else if (shifted.bits === 32) return null;
     inner = chain.inner; shift += chain.shift;
   } else if (shifted.bits === 32) return null;
-  // The sign-bit source may be a register whose defining expression was evicted or cut.
-  const signSrc = signBit.a?.k === 'reg' && (signBit.a.prevDef || signBit.a.cutDef)
-    ? stripPatternUxt32(signBit.a.prevDef || signBit.a.cutDef) : null;
-  if (signSrc && !same(inner, signBit.a) && same(inner, signSrc)) signBit = { ...signBit, a: signSrc };
   const sameShiftSign = shifted.op === 'sar' &&
     (shifted.bits || 64) === (signBit.bits || 64) &&
     same(shifted, signBit.a);

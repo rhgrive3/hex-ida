@@ -22,22 +22,28 @@ function modelOf(lines) {
   });
 }
 
-test('sign fix folds when the sign-bit source register was redefined from itself', () => {
-  // smulh writes x23 from an expression that reads the old x23; the sign bit reads the new x23.
-  const model = modelOf([
-    'sxtw x8, w26',
-    'mul x8, x23, x8',
-    'mov x9, #0xf7cf',
-    'movk x9, #0xe353, lsl #16',
-    'movk x9, #0x9ba5, lsl #32',
-    'movk x9, #0x20c4, lsl #48',
-    'smulh x23, x8, x9',
-    'asr x26, x23, #7',
-    'add x23, x26, x23, lsr #63',
-  ]);
-  const text = render(buildValues(model).defs.get(8).x23);
-  assert.match(text, /\/ 1000\b/, text);
-  assert.doesNotMatch(text, />> 63/, text);
+const SMULH_1000 = [
+  'sxtw x8, w26',
+  'mul x8, x23, x8',
+  'mov x9, #0xf7cf',
+  'movk x9, #0xe353, lsl #16',
+  'movk x9, #0x9ba5, lsl #32',
+  'movk x9, #0x20c4, lsl #48',
+  'smulh x23, x8, x9',
+];
+
+test('sign fix does not fold when the dividend reads a register that was overwritten', () => {
+  // smulh overwrites x23, an input of its own product. A /1000 here would read the new x23.
+  const model = modelOf([...SMULH_1000, 'asr x26, x23, #7', 'add x0, x26, x23, lsr #63', 'ret']);
+  const text = render(buildValues(model).defs.get(8).x0);
+  assert.doesNotMatch(text, /\/ 1000\b/, text);
+});
+
+test('sign fix does not fold a sign bit read from a 32-bit copy', () => {
+  // mov w24, w23 zeroes bit 63, so `x24 lsr #63` is always 0 and is not a sign correction.
+  const model = modelOf([...SMULH_1000, 'mov w24, w23', 'asr x26, x23, #7', 'add x0, x26, x24, lsr #63', 'ret']);
+  const text = render(buildValues(model).defs.get(9).x0);
+  assert.doesNotMatch(text, /\/ 1000\b/, text);
 });
 
 test('a magic division cut for size still counts as a written divisor', () => {
