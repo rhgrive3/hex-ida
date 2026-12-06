@@ -391,3 +391,99 @@ test('restore exclusions cannot select the excluded goal or cancel affirmative r
   }
   assert.notEqual(compileGoal('do not load saved simulation').action, 'restore');
 });
+
+
+test('restore exclusions require an affirmative main clause and preserve resource names', async () => {
+  const { affirmativeRestorePhrase, asksToRestore } = await import('../js/analysis/persistence-intent.js');
+  for (const [phrase, expected, prefix] of [
+  [
+    "Restore the Never Ending Story backup",
+    true,
+    "Restore the Never Ending Story backup"
+  ],
+  [
+    "Restore the \"Do Not Load\" backup",
+    true,
+    "Restore the \"Do Not Load\" backup"
+  ],
+  [
+    "Restore the Without a Trace backup",
+    true,
+    "Restore the Without a Trace backup"
+  ],
+  [
+    "If a save file fails to load, do not restore the backup",
+    false,
+    null
+  ],
+  [
+    "Unless a backup is loaded, never restore the snapshot",
+    false,
+    null
+  ],
+  [
+    "If the save file fails to load",
+    false,
+    null
+  ],
+  [
+    "If a save file fails to load, restore the backup",
+    true,
+    null
+  ],
+  [
+    "If a save file fails to load, restore the backup; never load the preview",
+    true,
+    "If a save file fails to load, restore the backup"
+  ],
+  [
+    "Restore a saved design; do not load the preview",
+    true,
+    "Restore a saved design"
+  ],
+  [
+    "restore the saved design; not score or leaderboard",
+    true,
+    "restore the saved design"
+  ],
+  [
+    "restore a saved simulation from disk; not menu, preview, status text",
+    true,
+    "restore a saved simulation from disk"
+  ],
+  [
+    "restore the saved design; never restore the preview",
+    true,
+    "restore the saved design"
+  ],
+  [
+    "do not load saved simulation",
+    false,
+    null
+  ],
+  [
+    "show load error for a saved game",
+    false,
+    null
+  ],
+  [
+    "resume from checkpoint",
+    true,
+    null
+  ],
+  [
+    "バックアップから状態を復元",
+    true,
+    null
+  ],
+  [
+    "restore the window",
+    false,
+    null
+  ]
+]) {
+    assert.equal(asksToRestore(phrase), expected, phrase);
+    assert.equal(compileGoal(phrase).action === 'restore', expected, phrase);
+    if (prefix !== null) assert.equal(affirmativeRestorePhrase(phrase), prefix, phrase);
+  }
+});

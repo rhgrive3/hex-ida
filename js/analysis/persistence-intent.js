@@ -8,21 +8,48 @@ const SURFACE = /\b(?:dialog|modal|menu|button|widget|screen|status|label|toolti
 const NON_SUBJECT = /^(?:a|an|the|and|or|of|to|from|in|on|at|for|with|without|when|where|what|how|into|not|exclude|save|saved|store|persist|resume|restore|restores|loading|load|read|decode|apply|disk|file|files|セーブ)$/i;
 const PRESENTATION_REQUEST = /\b(?:show|display|report|list|preview|check|validate|verify|explain)\b|表示|一覧|プレビュー|検証|説明/i;
 const NEGATED_INPUT = /\b(?:do not|don't|never|avoid|without)\s+(?:load|restore|resume|reload|rehydrate|deserialize|deserialise|unmarshal)\b|(?:復元|ロード)(?:しない|せず)/i;
-const TAIL_EXCLUSION = /(?:[,;.]\s*|\s+)(?:not\b|without\b|exclud(?:e|es|ing)\b|rather than\b|do not\b|don't\b|never\b|avoid\b)|(?:、|。|\s)(?:ただし|除く)/i;
+const TAIL_EXCLUSION = /(?:[,;.!?]\s*|\s+(?:and|but)\s+)(?:not\b|without\b|exclud(?:e|es|ing)\b|rather than\b|do not\b|don't\b|never\b|avoid\b)|\s+(?:not\b|without\b|exclud(?:e|es|ing)\b|rather than\b)|(?:、|。|\s)(?:ただし|除く)/gi;
+const CONDITIONAL_START = /^\s*(?:if\b|unless\b|provided that\b|in case\b)/i;
 
 export const PERSISTENCE_INPUT_TERMS = Object.freeze([INPUT]);
 
-export function affirmativeRestorePhrase(text) {
-  return text.split(TAIL_EXCLUSION, 1)[0];
+/** @param {string} text */
+function maskQuotedNames(text) {
+  return text.replace(/"[^"\n]*"|“[^”\n]*”|「[^」\n]*」/gu, match => ' '.repeat(match.length));
 }
 
-export function asksToRestore(text) {
-  const phrase = affirmativeRestorePhrase(text);
-  if (NEGATED_INPUT.test(phrase)) return false;
-  const action = INPUT.exec(phrase);
-  if (!action || !ARTIFACT.test(phrase)) return false;
-  const presentation = PRESENTATION_REQUEST.exec(phrase);
+/** @param {string} text */
+function hasAffirmativeRestore(text) {
+  const structural = maskQuotedNames(text);
+  // A conditional preamble is not itself a request. Look for the action
+  // in the main clause; an artifact may be named in either clause.
+  let main = structural;
+  if (CONDITIONAL_START.test(structural)) {
+    const boundary = structural.search(/[,;]/);
+    if (boundary < 0) return false;
+    main = structural.slice(boundary + 1);
+  }
+  if (NEGATED_INPUT.test(main)) return false;
+  const action = INPUT.exec(main);
+  if (!action || !ARTIFACT.test(text)) return false;
+  const presentation = PRESENTATION_REQUEST.exec(main);
   return !presentation || presentation.index > action.index;
+}
+
+/** @param {string} text */
+export function affirmativeRestorePhrase(text) {
+  // Only remove an exclusion after a complete affirmative request.
+  // In particular, bare "never"/"do not" inside a name are not delimiters.
+  for (const match of maskQuotedNames(text).matchAll(TAIL_EXCLUSION)) {
+    const prefix = text.slice(0, match.index);
+    if (hasAffirmativeRestore(prefix)) return prefix;
+  }
+  return text;
+}
+
+/** @param {string} text */
+export function asksToRestore(text) {
+  return hasAffirmativeRestore(affirmativeRestorePhrase(text));
 }
 
 export function restoreQueryTerm(term) {
