@@ -1,5 +1,5 @@
 import { GOALS, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
-import { createPeripheralOwnerCheck } from './purpose-scope.js';
+import { createContextOnlyOwnerCheck, createPeripheralOwnerCheck } from './purpose-scope.js';
 import { vendorOf, vendorInText, vendorConflicts, classFromSymbol } from './vendors.js';
 import { collectIncreaseCandidates } from './shape-increase-candidates.js';
 
@@ -575,6 +575,8 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     : buildNormalizedRenames(symbols);
 
   const { isPeripheralOwner, isPeripheralSymbol, symbolRole } = purposeScope(goal);
+  const contextOnlyOwner = createContextOnlyOwnerCheck(goal);
+  const ownerRoleWeight = (owner) => isPeripheralOwner(owner) || contextOnlyOwner(owner) ? 0.4 : 1;
   const vendorCache = (ctx && ctx.vendors === vendors) ? ctx.vendorCache : new Map();
   const getVendor = (name) => {
     let v = vendorCache.get(name);
@@ -993,7 +995,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         const v = getVendor(owner);
         const isVendor = !!v;
         const vendorConflict = !!(v && vendorConflicts(goal.id, v));
-        const roleMult = isPeripheralOwner(owner) ? 0.4 : 1;
+        const roleMult = ownerRoleWeight(owner);
         const hit = { owner, m, vendor: v, isVendor, vendorConflict, effScore: m.score * roleMult, bucket };
         matchedClassMap.set(owner, hit);
         if (bucket.primaryEntries.length > 0) primaryGroups.push(hit);
@@ -1208,7 +1210,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         const v = getVendor(owner);
         const isVendor = !!v;
         const vendorConflict = !!(v && vendorConflicts(goal.id, v));
-        const roleMult = isPeripheralOwner(owner) ? 0.4 : 1;
+        const roleMult = ownerRoleWeight(owner);
         cached = { m, isVendor, vendorConflict, effScore: m.score * roleMult };
         ownerEvalCache.set(owner, cached);
         return cached;

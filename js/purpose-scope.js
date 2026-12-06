@@ -28,3 +28,16 @@ export function createPeripheralOwnerCheck(goal) {
     return peripheral;
   };
 }
+
+// Demanglers expose closure identities with local scopes in their names. A
+// term inside that scope names the context that created the callback, not what
+// the callback writes. Keep it as weak ownership evidence; true symbol, body,
+// and reference observations are independent. Do not damp a scoped callback
+// investigation or ordinary class names with coincidental substrings.
+const LEXICAL_CLOSURE_COMPONENT = /(?:^|::)(?:lambda|\{lambda[^}]*\}|[^:]*\$_\d+)(?=::|$)/;
+export function createContextOnlyOwnerCheck(goal) {
+  const valueGoal = VALUE_SCOPE_GOALS.has(goal?.id) || goal?.expects?.store;
+  const query = normalizeIdentifierBoundaries(typeof goal?.text === 'string' ? goal.text : '');
+  const explicitClosure = /\b(?:lambdas?|closures?|callbacks?)\b|ラムダ|クロージャ|コールバック/i.test(query);
+  return (owner) => !!(valueGoal && !explicitClosure && typeof owner === 'string' && LEXICAL_CLOSURE_COMPONENT.test(owner));
+}

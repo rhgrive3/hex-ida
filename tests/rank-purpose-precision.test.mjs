@@ -121,3 +121,26 @@ test('owner roles distinguish presentation and integration errors from domain va
   });
   assert.equal(scoreOf(explicit, DISPLAY), scoreOf(candidates, LEDGER));
 });
+
+test('lexical callback owner terms are weak, not equivalent to the storage owner', () => {
+  const goal = goalFromPreset('item');
+  const classOwners = new Map([
+    [LEDGER, {primaryOwner:'Warehouse::Inventory'}],
+    [DISPLAY, {primaryOwner:'InventoryBrowser::refresh::$_4'}],
+    [BRIDGE, {primaryOwner:'Workflow::Inventory::collect::lambda::Adapter'}],
+    [LOG, {primaryOwner:'Warehouse::Inventory::LambdaController'}],
+  ]);
+  const scores = (g) => {
+    const rows = fixture(g, [], { classOwners, program:false });
+    return new Map(rows.map(c => [c.addr, c.reasons.find(r=>r.code === REASON.CLASS_OWNER).points]));
+  };
+  const broad = scores(goal);
+  assert.ok(broad.get(DISPLAY) < broad.get(LEDGER));
+  assert.ok(broad.get(BRIDGE) < broad.get(LEDGER));
+  assert.equal(broad.get(LOG), broad.get(LEDGER));
+  for (const text of ['inventory callbacks','InventoryCallback']) {
+    const explicit = scores({...goal, text});
+    assert.equal(explicit.get(DISPLAY), explicit.get(LEDGER));
+    assert.equal(explicit.get(BRIDGE), explicit.get(LEDGER));
+  }
+});
