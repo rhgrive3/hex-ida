@@ -3246,6 +3246,58 @@ HexStatus try_emit_x86_64_general(
     }
   }
 
+  // Recover real instruction boundaries hidden by NOP coalescing before
+  // resolving control edges. Never accept targets inside a multi-byte NOP.
+  uint8_t* branch_targets = hex::arena_alloc_zeroed<uint8_t>(work_arena, byte_len);
+  if (!branch_targets) return HEX_ERR_OOM;
+  for (uint32_t i = 0u; i < insn_count; ++i) {
+    const GeneralInsn& gi = insns[i];
+    const auto& d = gi.d;
+    if (!gi.is_raw && !gi.is_xchg && !gi.is_leave &&
+        (d.kind == HEX_X86_KIND_JMP || d.kind == HEX_X86_KIND_JCC) &&
+        (d.flags & HEX_X86_FLAG_HAS_TARGET) != 0u && d.opcode != 0xffu &&
+        d.target >= base_addr && d.target - base_addr < byte_len) {
+      branch_targets[static_cast<uint32_t>(d.target - base_addr)] = 1u;
+    }
+  }
+  for (uint32_t i = 0u; i < insn_count; ++i) {
+    const auto& gi = insns[i];
+    if (gi.is_raw || gi.is_xchg || gi.is_leave || gi.d.kind != HEX_X86_KIND_NOP || gi.d.length <= 1u) continue;
+    const uint32_t begin = static_cast<uint32_t>(gi.d.pc - base_addr);
+    const uint32_t end = begin + gi.d.length;
+    bool needs_split = false;
+    for (uint32_t p = begin + 1u; p < end; ++p) {
+      if (branch_targets[p]) { needs_split = true; break; }
+    }
+    if (!needs_split) continue;
+    uint32_t p = begin;
+    while (p < end) {
+      uint32_t step = 1u;
+      if (bytes[p] != 0x90u) {
+        HexX86Decoded original{};
+        if (hex_x86_64_decode_one(bytes + p, end - p, base_addr + p, &original) != HEX_OK ||
+            !original.valid || original.kind != HEX_X86_KIND_NOP || !original.length ||
+            original.length > end - p ||
+            (original.flags & (HEX_X86_FLAG_TRUNCATED | HEX_X86_FLAG_INVALID)) != 0u) {
+          return HEX_ERR_UNSUPPORTED;
+        }
+        step = original.length;
+      }
+      if (p != begin && branch_targets[p]) {
+        if (insn_count == kMaxGeneralX86Insns) return HEX_ERR_UNSUPPORTED;
+        const GeneralInsn remainder = insns[i];
+        for (uint32_t j = insn_count; j > i + 1u; --j) insns[j] = insns[j - 1u];
+        insns[i].d.length = static_cast<uint8_t>(base_addr + p - insns[i].d.pc);
+        ++i;
+        insns[i] = remainder;
+        insns[i].d.pc = base_addr + p;
+        insns[i].d.length = static_cast<uint8_t>(end - p);
+        ++insn_count;
+      }
+      p += step;
+    }
+  }
+
   // Pass 1: Analyze targets, callees, globals, register usage, and flags.
   uint32_t callee_count = 0u;
   uint32_t global_count = 0u;

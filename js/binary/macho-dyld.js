@@ -698,15 +698,13 @@ export function parseChainedImports(r,dc,image,sharedBudget=null){
     if (ordinal < -3) {
       status.complete = false; status.importsComplete = false;
       status.importsPartialReason ||= 'invalid-dylib-ordinal';
-      image.warnings.push(`chained-fixups import ordinal ${ordinal} is an invalid negative library ordinal`);
+      budget.warn(`chained-fixups import ordinal ${ordinal} is an invalid negative library ordinal`);
       continue;
     }
     if (ordinal > 0 && ordinal > libraryCount) {
       status.complete = false; status.importsComplete = false;
-      status.importsPartialReason ||= ordinal < -3 ? 'invalid-special-dylib-ordinal' : 'dylib-ordinal-out-of-range';
-      budget.warn(ordinal < -3
-        ? `chained-fixups import special ordinal ${ordinal} is invalid`
-        : `chained-fixups import ordinal ${ordinal} exceeds dependency count ${libraryCount}`);
+      status.importsPartialReason ||= 'dylib-ordinal-out-of-range';
+      budget.warn(`chained-fixups import ordinal ${ordinal} exceeds dependency count ${libraryCount}`);
       continue;
     }
     const imp = { name, library: dylibForOrdinal(image, ordinal), ordinal, weak, addend, source: 'chained-fixups', sites: [], chainedIndex: i };

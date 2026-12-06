@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { DARWIN_ARM64_ABI, classifyDarwinArm64Arguments } from '../../../js/targets/abi/darwin-arm64.js';
-import { classifyAAPCS64FunctionReturn } from '../../../js/targets/abi/aapcs64.js';
+import { classifyAAPCS64Arguments, classifyAAPCS64FunctionReturn } from '../../../js/targets/abi/aapcs64.js';
 
 /* Issue #5603: Apple arm64 defines `long double` as IEEE754 binary64,
  * identical to `double`.  The Darwin classifier routed the type through the
@@ -97,4 +97,19 @@ test('#5603: explicit contradictory width evidence fails closed instead of being
     { callPrototype:{ returnType:'long double', returnBits:128, returnsValue:true } });
   assert.equal(callReturn.reg, null);
   assert.equal(callReturn.unsupported, true);
+});
+
+test('AAPCS64 complex scalars consume two FP argument registers', () => {
+  for (const [type,bits] of [['float _Complex',64],['double _Complex',128],['long double _Complex',256]]) {
+    const result = classifyAAPCS64Arguments({callPrototype:{args:[
+      {type,bits,bytes:bits/8},{type:'double',bits:64,bytes:8},
+    ]}});
+    assert.equal(result.partial,false,type);
+    assert.deepEqual(result.arguments[0].regs,['v0','v1'],type);
+    assert.equal(result.arguments[1].reg,'v2',type);
+    assert.deepEqual(result.arguments[0].pieces.map(p=>p.bits),[bits/2,bits/2],type);
+  }
+  const bad = classifyAAPCS64Arguments({callPrototype:{args:[{type:'double _Complex',bits:64,bytes:8}]}});
+  assert.equal(bad.partial,true);
+  assert.equal(bad.arguments[0].location,'unknown');
 });

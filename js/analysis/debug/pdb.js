@@ -984,7 +984,7 @@ function renderTypeIndex(index, types, depth, context) {
         ((pointerKind === 0x0a || pointerKind === 0x0b) && sizeBytes !== 4) ||
         (pointerKind === 0x0c && sizeBytes !== 8)
       );
-      const unsupportedMode = pointerMode > 4;
+      const unsupportedMode = pointerMode === 2 || pointerMode === 3 || pointerMode > 4;
       const isMalformed = widthBits == null || widthBits === 0 || isContradictory;
       const sigil = pointerMode === 1 ? '&' : (pointerMode === 4 ? '&&' : ' *');
       const qualifiers = [];

@@ -394,6 +394,9 @@ function inferArm64AbiJs(u8, outerTruncated) {
     let calleeSaveSpillMask = 0;
     const mem = decodeImmMem(w);
     if (mem) {
+      if (mem.isStore && mem.rn === 31 && mem.idxMode === 3 && mem.disp < 0) {
+        stackFrameBytes = (stackFrameBytes - mem.disp) >>> 0;
+      }
       if (!mem.isStore) {
         const effDisp = mem.isPostIndex ? 0 : mem.disp;
         recordStackArgLoad(mem.rn, effDisp, mem.width);
@@ -409,6 +412,9 @@ function inferArm64AbiJs(u8, outerTruncated) {
     } else {
       const ldp = decodeLdpStpStackDispJs(w);
       if (ldp) {
+        if (!ldp.isLoad && ldp.rn === 31 && ldp.mode === 3 && ldp.disp < 0) {
+          stackFrameBytes = (stackFrameBytes - ldp.disp) >>> 0;
+        }
         if (ldp.isLoad) {
           const effDisp = ldp.mode === 1 ? 0 : ldp.disp;
           recordStackArgLoad(ldp.rn, effDisp, ldp.pairBytes);

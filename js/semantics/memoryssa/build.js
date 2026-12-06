@@ -1501,7 +1501,9 @@ export function buildMemorySsa(irFunction, cfg, options = {}) {
 
   const regionAccessedBounds = new Map();
   for (const descriptor of descriptors) {
+    tick();
     for (const region of descriptor.regions) {
+      tick();
       let entry = regionAccessedBounds.get(region.id);
       if (!entry) {
         entry = { unbounded: false, minStart: null, maxEnd: null };
@@ -1895,14 +1897,17 @@ export function buildMemorySsa(irFunction, cfg, options = {}) {
     // Collapse any remaining trivial/cyclic self-referential phis (e.g. nested read-only loops).
     let simplifiedPhi = true;
     while (simplifiedPhi) {
+      tick();
       simplifiedPhi = false;
       for (let b = 0; b < blockCount; b += 1) {
+        tick();
         const selfPhi = phiSentinels[b];
         if (inDefs[b] !== selfPhi) continue;
         const preds = predIndices[b];
         let uniqueVal = null;
         let trivial = true;
         for (let p = 0; p < preds.length; p += 1) {
+          tick();
           const val = outDefs[preds[p]];
           if (val === selfPhi) continue;
           if (uniqueVal === null) uniqueVal = val;
@@ -1915,6 +1920,7 @@ export function buildMemorySsa(irFunction, cfg, options = {}) {
         }
         if (trivial && uniqueVal !== null) {
           for (let k = 0; k < blockCount; k += 1) {
+            tick();
             if (inDefs[k] === selfPhi) inDefs[k] = uniqueVal;
             if (outDefs[k] === selfPhi) outDefs[k] = uniqueVal;
           }
