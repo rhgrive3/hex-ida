@@ -199,8 +199,11 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
   );
   const topField = rawAddr == null ? fieldOf(pin?.top) : null;
   if (topField || isAddresslessLocationOrField) {
+    const locationOffset = !topField && pin?.top?.offset != null ? safeAddrHex(pin.top.offset) : '';
+    const locationName = locationOffset ? [pin.top.className || pin.top.identity || pin.top.base, locationOffset].filter(Boolean).join(' + ') : '';
     const title = pin?.top?.name
       || (topField ? fieldLabel(topField) : null)
+      || locationName
       || pin?.top?.field?.name
       || pin?.top?.label
       || goalLabel(goal);
@@ -482,13 +485,18 @@ export function showCandidates(app, goal) {
       ? describeStrongestAnswer(app, goal, pin, directAddress != null ? functionCandidates : [])
       : null;
     const answerField = strongest?.answerField ?? null;
+    const isLocation = pin?.kind === 'location' || top?.kind === 'location';
+    const locationAccess = isLocation && Array.isArray(top?.functions)
+      ? top.functions.map(fn => navigableAddress(fn?.addr)).find(addr => addr != null) ?? null
+      : null;
     const jumpAddress = strongest && !answerField
-      ? (directAddress ?? navigableAddress(top.representativeAddr) ?? navigableAddress(top.examples?.[0]?.fnVa))
+      ? (directAddress ?? locationAccess ?? navigableAddress(top.representativeAddr) ?? navigableAddress(top.examples?.[0]?.fnVa))
       : null;
     if (answerField || jumpAddress != null) {
       const answer = el('section', 'answer-summary');
       answer.append(el('h3', null, answerField
         ? pick('見つかったフィールド', 'Field result')
+        : isLocation ? pick('見つかったメモリ位置', 'Memory location result')
         : pick('最も強い答え', 'Strongest answer')));
       const { title, addrText, strongestReason } = strongest;
       const headingText = addrText && !title.includes(addrText) ? `${title} (${addrText})` : title;
@@ -503,6 +511,9 @@ export function showCandidates(app, goal) {
         answer.append(fieldRow);
       }
       if (jumpAddress != null) {
+        if (isLocation) {
+          answer.append(el('div', 'hint', pick('アクセス関数: ', 'Access function: ') + functionLabel(app, jumpAddress) + ' (' + safeAddrHex(jumpAddress) + ')'));
+        }
         const quick = el('div', 'inv-actions-row');
         const pseudoBtn = el('button', 'btn sm', pick('疑似C', 'Pseudo-C'));
         pseudoBtn.type = 'button';

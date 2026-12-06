@@ -119,3 +119,12 @@ test('explicit resource names are matched as phrases, not separate words or fuzz
   assert.equal(matchName(compileGoal('"charge.*"').goal,'chargeEverything'),null);
   assert.equal(compileGoal('"gold"').goal.id,'free','quotation takes priority over expanded currency aliases');
 });
+
+
+test('quoted field identifiers preserve exact spelling without substring matches', () => {
+  for (const name of ['medalCount', '_hp', 'HTTPStatus', 'm_resourceID']) {
+    const goal = compileGoal('"' + name + '"').goal;
+    assert.equal(matchField(goal, name)?.exact, true, name);
+    assert.equal(matchField(goal, 'unrelated' + name + 'suffix'), null, name);
+  }
+});

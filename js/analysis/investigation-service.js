@@ -263,6 +263,17 @@ function canonicalExpectsDigest(goal) {
   if (!expects || typeof expects !== 'object' || Array.isArray(expects)) return '';
   return Object.keys(expects).filter((name) => !!expects[name]).sort().join('|');
 }
+// Bind the compiled matching semantics as well as the visible goal text.
+// RegExp objects need explicit serialization; JSON otherwise maps them to {}.
+export function compiledPinGoalDigest(goal) {
+  return JSON.stringify(goal ?? null, (_key, value) => {
+    if (value instanceof RegExp) return { source:value.source, flags:value.flags };
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+    }
+    return typeof value === 'bigint' ? { bigint:String(value) } : value;
+  });
+}
 function effectiveRankingLimit(options) {
   const numeric = Number(options?.limit ?? 40);
   return Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : 0;
@@ -300,6 +311,7 @@ function effectivePerFunctionBudgetMs(options) {
 }
 function pinRequestIdentity(context, goal, options, rankingLimit = effectiveRankingLimit(options)) {
   return {
+    goalDigest: compiledPinGoalDigest(goal),
     expectsDigest: canonicalExpectsDigest(goal),
     pinpointBudget: boundedBudget(options?.budget?.pinpoint, 48),
     perFunctionBudgetMs: effectivePerFunctionBudgetMs(options),
@@ -310,7 +322,8 @@ function pinRequestIdentity(context, goal, options, rankingLimit = effectiveRank
 }
 function pinRequestMatches(cached, request) {
   if (!cached) return false;
-  return cached.expectsDigest === request.expectsDigest
+  return cached.goalDigest === request.goalDigest
+    && cached.expectsDigest === request.expectsDigest
     && cached.pinpointBudget === request.pinpointBudget
     && cached.perFunctionBudgetMs === request.perFunctionBudgetMs
     && cached.rankingLimit === request.rankingLimit

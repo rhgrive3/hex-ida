@@ -201,15 +201,17 @@ export function compileGoal(text, { presetId } = {}) {
   if (presetId != null && !preset) throw new RangeError('Unknown goal preset: ' + presetId);
   const raw = String(text || preset?.text || '').trim();
 
-  const parsedGoal = preset || parseGoal(raw);
-  const literal = parsedGoal?.literalLabel;
+  const originalGoal = preset || parseGoal(raw);
+  const literal = originalGoal?.literalLabel;
   const restoresState = !preset && !literal && asksToRestore(raw);
+  const searchPhrase = restoresState ? affirmativeRestorePhrase(raw) : raw;
+  const parsedGoal = restoresState ? parseGoal(searchPhrase) : originalGoal;
   const fixedOperation = FIXED_OPERATIONS.get(presetId);
   const action = fixedOperation === 'calculate' ? CALCULATE_ACTION
     : fixedOperation === 'update' ? UPDATE_ACTION
     : restoresState ? RESTORE_ACTION
     : literal ? null : ACTIONS.find((a) => fixedOperation ? a.id === fixedOperation : a.re.test(raw)) || null;
-  const event = fixedOperation || literal ? null : EVENTS.find((e) => e.re.test(raw)) || null;
+  const event = fixedOperation || literal ? null : EVENTS.find((e) => e.re.test(searchPhrase)) || null;
 
   /* ── 実体 ── */
   const entityTerms = [];
@@ -223,12 +225,12 @@ export function compileGoal(text, { presetId } = {}) {
     ? goalById(parsedGoal.id)
     : null;
   for (const extra of ENTITY_EXTRA) {
-    if (preset || literal || parsedGoal?.scopedTerms || !extra.re.test(raw)) continue;
+    if (preset || literal || parsedGoal?.scopedTerms || !extra.re.test(searchPhrase)) continue;
     for (const t of extra.terms) pushTerm(t);
     if (!entityGoal && extra.goal) entityGoal = goalById(extra.goal);
   }
   // A fixed button supplies its entity by ID, not by matching translated copy.
-  const expanded = preset || literal || parsedGoal?.scopedTerms ? [] : expandTerms(raw);
+  const expanded = preset || literal || parsedGoal?.scopedTerms ? [] : expandTerms(searchPhrase);
   if (literal) pushTerm(literal);
   for (const t of expanded) {
     if (t.weight >= 1) pushTerm(t.word);
@@ -311,6 +313,7 @@ export function compileGoal(text, { presetId } = {}) {
   if (restoresState && compiledGoal) {
     const affirmativeTerms = expandTerms(affirmativeRestorePhrase(raw)).filter(restoreQueryTerm);
     compiledGoal = { ...compiledGoal,
+      text:raw,
       persistenceDirection:'input',
       persistenceSubject:affirmativeTerms.filter(t => t.word.length >= 3).map(t => t.word.toLowerCase()).slice(0, 24),
       strong:[...compiledGoal.strong, ...PERSISTENCE_INPUT_TERMS],

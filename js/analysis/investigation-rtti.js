@@ -22,7 +22,7 @@ export async function collectInvestigationRtti(app, { signal, symbols } = {}) {
   ];
   const textLo = input.textLo;
   const textHi = input.textHi;
-  const ptrSize = /^(?:arm|armv[5-8](?:l)?|x86|i[3-6]86)$/i.test(input.architecture ?? '') ? 4 : 8;
+  const ptrSize = /^(?:arm|armv[5-8](?:l)?|arm64_32|x86|i[3-6]86)$/i.test(input.architecture ?? '') ? 4 : 8;
   let truncated = input.dataSectionsTruncated === true;
   const vtables = [];
   const scannedSections = [];

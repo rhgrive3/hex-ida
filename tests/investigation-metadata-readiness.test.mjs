@@ -2,7 +2,8 @@ import { parseGoal } from '../js/goals.js';
 import { searchInvestigationStrings } from '../js/analysis/investigation-string-search.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InvestigationService } from '../js/analysis/investigation-service.js';
+import { InvestigationService, compiledPinGoalDigest } from '../js/analysis/investigation-service.js';
+import { compileGoal } from '../js/goalc.js';
 
 const textVa = 0x100010000n;
 const nameVa = 0x100020000n;
@@ -226,4 +227,16 @@ test('an input-limited canonical prefix can leave more than an entire query budg
     },
   });
   assert.ok(out.some(row => row.addr === map.vmAddr + BigInt(prefix + 12)));
+});
+
+
+test('pin identity distinguishes same text preset and free-form compiled goals', () => {
+  const phrase = 'where cooldown is checked';
+  const fixed = compileGoal(phrase, { presetId:'cooldown' }).goal;
+  const free = compileGoal(phrase).goal;
+  assert.equal(fixed.id, free.id);
+  assert.equal(fixed.text, free.text);
+  assert.notEqual(compiledPinGoalDigest(fixed), compiledPinGoalDigest(free));
+  assert.equal(compiledPinGoalDigest(fixed), compiledPinGoalDigest(compileGoal(phrase, { presetId:'cooldown' }).goal));
+  assert.notEqual(compiledPinGoalDigest({strong:[/one/i]}), compiledPinGoalDigest({strong:[/two/i]}));
 });

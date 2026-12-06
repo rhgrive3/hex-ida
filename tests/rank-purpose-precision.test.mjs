@@ -377,3 +377,17 @@ test('ignores negated subjects, rejects unrelated word prefixes and does not rei
   assert.notEqual(compileGoal('show load error for a saved game').action, 'restore');
   assert.notEqual(compileGoal('do not load saved simulation').action, 'restore');
 });
+
+
+test('restore exclusions cannot select the excluded goal or cancel affirmative restoration', () => {
+  const baseline = compileGoal('restore the saved design');
+  for (const suffix of ['; not score or leaderboard', '; do not load the preview', '; never restore the preview']) {
+    const q = compileGoal('restore the saved design' + suffix);
+    assert.equal(q.action, 'restore');
+    assert.equal(q.goal.id, baseline.goal.id);
+    assert.deepEqual(q.entity.terms, baseline.entity.terms);
+    assert.deepEqual(q.goal.extraTerms, baseline.goal.extraTerms);
+    assert.deepEqual(q.goal.strong, baseline.goal.strong);
+  }
+  assert.notEqual(compileGoal('do not load saved simulation').action, 'restore');
+});

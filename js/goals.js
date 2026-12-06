@@ -566,9 +566,10 @@ export function matchField(goal, name) {
   if (!norm) return null;
   const role = fieldRole(name);
   if (goal.literalLabel) {
+    const rawExact = name.toLowerCase() === goal.literalLabel.toLowerCase();
     const m = goal.strong?.[0]?.exec(norm);
-    if (!m) return null;
-    const exact = m[0] === norm;
+    if (!rawExact && !m) return null;
+    const exact = rawExact || m?.[0] === norm;
     return { score:exact?1.2:1, term:goal.literalLabel, exact, role, literal:true, sequence:!exact,
       words:false, exactTier:exact?'normalized':null, isPluralMatch:false };
   }
