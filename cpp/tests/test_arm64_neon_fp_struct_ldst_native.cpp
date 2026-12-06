@@ -83,6 +83,15 @@ void decompile_check(const uint32_t (&words)[N], const char* name, bool expect_o
     assert(st == HEX_OK);
     assert(out.text != nullptr && out.text_len > 0u);
     assert(std::strstr(out.text, "__hex_neon_op") == nullptr);
+    // Every helper is declared before its first use (C has no implicit declarations).
+    if (const char* first_use = std::strstr(out.text, "__hex_a64_fp_to_int(")) {
+      const char* decl = std::strstr(out.text, "static inline uint64_t __hex_a64_fp_to_int(double x");
+      const char* defn = std::strstr(out.text, "#define HEX_A64_FP_TO_INT_VALUE");
+      if (!decl || !defn || decl > first_use) {
+        std::fprintf(stderr, "%s: __hex_a64_fp_to_int used before its declaration:\n%s\n", name, out.text);
+      }
+      assert(decl && defn && decl < first_use);
+    }
     if (must_contain) {
       if (std::strstr(out.text, must_contain) == nullptr) {
         std::fprintf(stderr, "%s: expected '%s' in:\n%s\n", name, must_contain, out.text);

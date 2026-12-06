@@ -648,6 +648,10 @@ class CPrinter {
             "#endif\n");
       }
       if (func.arm64_neon_fp_helpers) {
+        // The NEON FP helper calls __hex_a64_fp_to_int, which is defined below.
+        emit_c("static inline uint64_t __hex_a64_fp_to_int(double x, unsigned bits, unsigned sign, unsigned mode);\n");
+      }
+      if (func.arm64_neon_fp_helpers) {
         emit_c(
             "#ifndef HEX_A64_NEON_FP_HELPERS\n"
             "#define HEX_A64_NEON_FP_HELPERS\n"
@@ -1070,7 +1074,7 @@ class CPrinter {
       if (func.arm64_ret_typedef_mask & kRetTypedefV128x4) {
         emit_c("#ifndef HEX_A64_RET_V128X4\n#define HEX_A64_RET_V128X4\ntypedef struct { hex_vec128_t v0; hex_vec128_t v1; hex_vec128_t v2; hex_vec128_t v3; } hex_ret_v128x4_t;\n#endif\n");
       }
-      if (func.arm64_fp_to_int_helper) {
+      if (func.arm64_fp_to_int_helper || func.arm64_neon_fp_helpers) {
         // Value semantics only: FPSR/FPCR exception side effects are not
         // represented by this C backend. Never execute an out-of-range cast.
         emit_c(

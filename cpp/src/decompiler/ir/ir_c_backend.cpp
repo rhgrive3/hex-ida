@@ -6789,7 +6789,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
 
   CFuncAst func_ast{};
-  func_ast.arm64_fp_to_int_helper = uses_arm64_fp_to_int || neon_fp_to_int;
+  // The NEON FP helper body always calls __hex_a64_fp_to_int.
+  func_ast.arm64_fp_to_int_helper = uses_arm64_fp_to_int || neon_fp_to_int || neon_fp_helpers;
   func_ast.arm64_fp_minmax_helper = uses_arm64_fp_minmax;
   func_ast.arm64_svc_helper = uses_arm64_svc;
   func_ast.arm64_q_helpers = q_helpers;
