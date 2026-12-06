@@ -233,7 +233,8 @@ static void test_unprototyped_wide128_and_fail_closed() {
     CHECK(res.unknown_arg_count == 0u);
     CHECK(res.printed.ok && res.printed.text != nullptr);
     CHECK(std::strstr(res.printed.text, "unsigned __int128") != nullptr);
-    CHECK(std::strstr(res.printed.text, "(*)(unsigned __int128))sub_200000)") != nullptr);
+    CHECK(!res.validate_failed());
+    CHECK(std::strstr(res.printed.text, "(*)(hex_vec128_t))sub_200000)") != nullptr);
   }
 
   // 2) Negative fail-closed: IR_CALL_ARG_UNPROTOTYPED_WIDE with 64-bit narrowed arg

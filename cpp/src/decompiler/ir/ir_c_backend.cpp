@@ -1550,6 +1550,17 @@ struct LoweringCtx {
         ++*unknown_arg_count;
       }
       auto guessed_arg = [&](uint32_t id) {
+        const uint32_t resolved = follow_copies(insts, inst_count, id);
+        if (!self_call && (ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u &&
+            resolved < inst_count && insts[resolved].reg_class == REG_CLASS_VEC &&
+            vec128_wide && vec128_wide[resolved] != 0u) {
+          // The argument remains inferred, but its register bank and full
+          // payload are proven by the SSA candidate. Preserve the V-register
+          // ABI rather than passing unsigned __int128 in an X-register pair.
+          const CType vty = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
+          return builder->make_bit_cast(vty, vec_u128_operand(id, ins.pc, ins.block, depth + 1u),
+                                        ins.pc, ins.block);
+        }
         return build_val_expr(id, depth + 1u);
       };
       if (call_args && ins.call_arg_cnt > 0u &&
@@ -1641,6 +1652,7 @@ struct LoweringCtx {
     if (!self_call && (!site || !site->has_proto)) {
       bool has_f32_arg = false;
       bool has_wide128_arg = false;
+      bool has_vector128_arg = false;
       bool has_unknown_arg_type = false;
       for (uint32_t i = 0u; i < argc; ++i) {
         const CExpr* arg = arg_buf[i];
@@ -1652,16 +1664,18 @@ struct LoweringCtx {
           has_f32_arg = true;
         } else if (arg->type.ptr_depth == 0u && arg->type.width_bits == 128u) {
           has_wide128_arg = true;
+          if (arg->type.kind == CTYPE_CUSTOM &&
+              arg->type.custom_name == hex::StringView("hex_vec128_t", 12u)) has_vector128_arg = true;
         }
       }
       if ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u) {
-        if (!has_wide128_arg || has_unknown_arg_type) {
+        if (!has_vector128_arg || has_unknown_arg_type) {
           if (unknown_arg_count) ++*unknown_arg_count;
         }
       }
       if ((has_f32_arg || has_wide128_arg) && !has_unknown_arg_type) {
         need_typed_unproto_cast = true;
-      } else if (has_f32_arg && unknown_arg_count) {
+      } else if ((has_f32_arg || has_wide128_arg) && unknown_arg_count) {
         ++*unknown_arg_count;
       }
     }
@@ -5045,13 +5059,41 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       check_use(u.src0);
       continue;
     }
-    check_use(u.src0);
-    check_use(u.src1);
-    check_use(u.src2);
+    const bool call_op = u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL;
+    const SsaCallSite* wide_site = call_op ? find_call_site(input.call_abi, i) : nullptr;
+    const bool self_wide_call = input.code_end > input.code_begin &&
+        (u.op == OP_CALL || (u.op == OP_TAILCALL && u.subop == 0u)) &&
+        u.imm == input.code_begin;
+    bool objc_wide_call = false;
+    if (call_op && lowered_calls) {
+      for (uint32_t l = 0u; l < lowered_count; ++l) {
+        const LoweredCallInfo& lc = lowered_calls[l];
+        if (lc.inst_idx == i && lc.selector_resolved != 0u &&
+            (lc.kind == CALL_KIND_OBJC_MSG_SEND || lc.kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
+             lc.kind == CALL_KIND_OBJC_MSG_SEND_STUB)) {
+          objc_wide_call = true;
+          break;
+        }
+      }
+    }
+    auto proven_guessed_q_arg = [&](uint32_t raw_id) -> bool {
+      if (!call_op || self_wide_call || objc_wide_call ||
+          (wide_site && wide_site->has_proto) ||
+          (u.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) == 0u ||
+          raw_id >= inst_count) return false;
+      const uint32_t id = follow_copies(input.insts, inst_count, raw_id);
+      return id < inst_count && vec128_wide[id] != 0u &&
+             input.insts[id].reg_class == REG_CLASS_VEC;
+    };
+    const bool indirect = u.op == OP_ICALL || (u.op == OP_TAILCALL && u.subop == 1u);
+    if (indirect || !proven_guessed_q_arg(u.src0)) check_use(u.src0);
+    if (!proven_guessed_q_arg(u.src1)) check_use(u.src1);
+    if (!proven_guessed_q_arg(u.src2)) check_use(u.src2);
     if (input.phi_args && u.phi_cnt > 0u) {
       for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
         const uint32_t p = u.phi_off + k;
-        if (p < input.phi_arg_count) check_use(input.phi_args[p].val);
+        if (p < input.phi_arg_count && !proven_guessed_q_arg(input.phi_args[p].val))
+          check_use(input.phi_args[p].val);
       }
     }
     if (input.call_args && u.call_arg_cnt > 0u && u.call_arg_off <= input.call_arg_count &&
@@ -5077,7 +5119,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       };
       for (uint32_t k = 0u; k < u.call_arg_cnt; ++k) {
         const uint32_t raw_arg = input.call_args[u.call_arg_off + k];
-        if (is_proven_vec_call_arg(raw_arg)) continue;
+        if (is_proven_vec_call_arg(raw_arg) || proven_guessed_q_arg(raw_arg)) continue;
         check_use(raw_arg);
       }
     }
