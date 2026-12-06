@@ -188,7 +188,9 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
   const topField = rawAddr == null ? fieldOf(pin?.top) : null;
   if (topField || isAddresslessLocationOrField) {
     const locationOffset = !topField && pin?.top?.offset != null ? safeAddrHex(pin.top.offset) : '';
-    const locationName = locationOffset ? [pin.top.className || pin.top.identity || pin.top.base, locationOffset].filter(Boolean).join(' + ') : '';
+    // className/identity can describe the accessor method, not the object being accessed.
+    const locationBase = pin.top.base ?? (pin.top.fromShape && pin.top.shape?.identityKnown ? pin.top.shape.identity : null);
+    const locationName = locationOffset ? [locationBase, locationOffset].filter(Boolean).join(' + ') : '';
     const title = pin?.top?.name
       || (topField ? fieldLabel(topField) : null)
       || locationName
