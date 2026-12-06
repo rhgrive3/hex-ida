@@ -93,3 +93,20 @@ test('an exact power-of-two product is not read as a signed division', () => {
     assert.doesNotMatch(text, /\/ 8\b/, `adds=${n}: ${text}`);
   }
 });
+
+test('a signed /12 whose rounding error reaches the bound still folds', () => {
+  // 32-bit: 0x2AAAAAAB * 12 = 2^33 + 4, so delta * 2^31 == 2^33.
+  const m32 = modelOf([
+    'mov w10, #0xaaab', 'movk w10, #0x2aaa, lsl #16', 'smull x9, w0, w10',
+    'lsr x10, x9, #63', 'asr x9, x9, #33', 'add w0, w9, w10', 'ret',
+  ]);
+  const t32 = render(buildValues(m32).defs.get(5).x0);
+  assert.match(t32, /\/ 12\b/, t32);
+  // 64-bit: smulh by 0x2AAAAAAAAAAAAAAB then asr #1.
+  const m64 = modelOf([
+    'mov x10, #0xaaab', 'movk x10, #0xaaaa, lsl #16', 'movk x10, #0xaaaa, lsl #32', 'movk x10, #0x2aaa, lsl #48',
+    'smulh x9, x0, x10', 'asr x8, x9, #1', 'add x0, x8, x9, lsr #63', 'ret',
+  ]);
+  const t64 = render(buildValues(m64).defs.get(6).x0);
+  assert.match(t64, /\/ 12\b/, t64);
+});

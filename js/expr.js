@@ -1694,7 +1694,8 @@ function asMagicDivision(inner, shift, op) {
     if (kind !== 'sdiv') return true;
     const p = 1n << (BigInt(width) + BigInt(s));
     const delta = m * d - p;
-    return delta > 0n && delta * (1n << BigInt(width - 1)) < p;
+    // The bound is reached only at the minimum input, where the floor and the sign bit still give the quotient.
+    return delta > 0n && delta * (1n << BigInt(width - 1)) <= p;
   };
 
   // smulh(n, M) [+ n]
