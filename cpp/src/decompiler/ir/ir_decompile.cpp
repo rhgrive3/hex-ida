@@ -26,6 +26,35 @@ static bool accesses_fp_environment(const SsaFunction& fn) {
   return false;
 }
 
+// A call to a prototyped void callee defines no return value: x0 after it is
+// register residue. When every reachable RET only forwards such a call result
+// the function is void, and `return voidcall();` is not valid C. Mixed or PHI
+// merged returns stay untouched (they are not a proven void function).
+static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbiTable& table) {
+  bool any = false;
+  for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+    if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+    uint32_t v = fn.terms[b].val;
+    if (v == kNoVal) return false;
+    for (uint32_t hop = 0u; hop < 16u && v < fn.num_insts && fn.insts[v].op == OP_COPY; ++hop) {
+      v = fn.insts[v].src0;
+    }
+    if (v >= fn.num_insts || fn.insts[v].dead || fn.insts[v].op != OP_CALL) return false;
+    bool void_call = false;
+    for (uint32_t i = 0u; i < table.count; ++i) {
+      const SsaCallSite& site = table.sites[i];
+      if (site.call_inst_id == v) {
+        void_call = site.has_proto && !site.proto_inferred &&
+                    site.abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
+        break;
+      }
+    }
+    if (!void_call) return false;
+    any = true;
+  }
+  return any;
+}
+
 struct CallArgRootCtx {
   hex::abi::Arm64AbiVariant abi_variant;
   const SsaCallProtoLookup* protos;
@@ -332,6 +361,23 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->status = attach_st;
     out->failed_stage = (attach_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
     return attach_st;
+  }
+
+  if (fn.has_ret_val && !fn.ret_is_fp && !(in.user_ctx && in.user_ctx->has_ret_type()) &&
+      every_ret_forwards_void_call(fn, table)) {
+    // Drop the residue return root before type propagation and C lowering.
+    fn.has_ret_val = false;
+    fn.ret_width = 0u;
+    for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+      if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+      uint32_t v = fn.terms[b].val;
+      fn.terms[b].val = kNoVal;
+      for (uint32_t hop = 0u; hop < 16u && v < fn.num_insts; ++hop) {
+        if (fn.insts[v].use_count > 0u) --fn.insts[v].use_count;
+        if (fn.insts[v].op != OP_COPY) break;
+        v = fn.insts[v].src0;
+      }
+    }
   }
 
   // (4) Resolve callee names and build TypePropConfig::call_sites + merged TilSymbolTable.

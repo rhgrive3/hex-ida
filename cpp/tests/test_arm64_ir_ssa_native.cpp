@@ -656,6 +656,39 @@ static void test_large_function_over_512_words() {
 }
 
 
+static void test_float_return_with_x0_residue_ssa() {
+  // he-035-O2: running float max over a pointer cursor in x0; the -10000.0f
+  // constant is built in w0/w2 by MOVZ/MOVK and moved to s0. x0 is residue.
+  {
+    const uint32_t prog[19] = {
+        0x7100003fu, 0x540001cdu, 0x52880002u, 0x8b21c801u, 0x72b8c382u, 0x1e270040u, 0xbd400001u,
+        0x1e212010u, 0x540000a4u, 0x91001000u, 0xeb00003fu, 0x54ffff61u, 0xd65f03c0u, 0x1e204020u,
+        0x17fffffbu, 0x52880000u, 0x72b8c380u, 0x1e270000u, 0xd65f03c0u};
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 19u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 32u);
+    ++g_checks;
+  }
+  // he-035-O0: x0 reloads the loop index for a compare; s0 is reloaded before ret.
+  {
+    const uint32_t prog[34] = {
+        0xd10083ffu, 0xf90007e0u, 0xb90007e1u, 0x52880000u, 0x72b8c380u, 0x1e270000u, 0xbd001be0u,
+        0xb9001fffu, 0x14000013u, 0xb9801fe0u, 0xd37ef400u, 0xf94007e1u, 0x8b000020u, 0xbd400000u,
+        0xbd401be1u, 0x1e202030u, 0x54000044u, 0x14000007u, 0xb9801fe0u, 0xd37ef400u, 0xf94007e1u,
+        0x8b000020u, 0xbd400000u, 0xbd001be0u, 0xb9401fe0u, 0x11000400u, 0xb9001fe0u, 0xb9401fe1u,
+        0xb94007e0u, 0x6b00003fu, 0x54fffd6bu, 0xbd401be0u, 0x910083ffu, 0xd65f03c0u};
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 34u);
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 32u);
+    ++g_checks;
+  }
+  // Negative: a pointer cursor with an untouched v0 stays an integer return.
+  {
+    const uint32_t prog[2] = {enc_add_imm(true, false, 0u, 0u, 4u), enc_ret()};
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 2u);
+    assert(fn.has_ret_val && !fn.ret_is_fp);
+    ++g_checks;
+  }
+}
+
 static void test_scalar_advsimd_fabd_and_cvt_ssa() {
   // 1. fabd s0, s1, s0; ret -> OP_FP_SUB + OP_FP_ABS, ret_is_fp=true, width=32
   {
@@ -799,6 +832,7 @@ int main() {
   test_simd_pac_atomic_sys_trap_switch();
   test_large_function_over_512_words();
   test_scalar_advsimd_fabd_and_cvt_ssa();
+  test_float_return_with_x0_residue_ssa();
   // P1-2 regression 1: exact counterexample add x0, x1, #1; cbz x0, L; fmov d0, d1; ret; L: fmov d0, d2; ret
   {
     const uint32_t prog[] = {

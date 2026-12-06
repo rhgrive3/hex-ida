@@ -877,7 +877,80 @@ static void test_outgoing_stack_at_equal_or_distinct_sp_join() {
   }
 }
 
+// `bl free; ret` leaves the argument register as residue, not a result. A void
+// callee must not turn the caller into `return free(p);` (does not compile).
+static void test_void_callee_residue_is_not_a_return_value() {
+  // mov x0, x1 ; bl target ; ret   (x0 after the call is residue)
+  const uint32_t words[] = {0xAA0103E0u, enc_bl(15), enc_ret()};
+  for (uint32_t mode = 0u; mode < 2u; ++mode) {
+    TypeDesc ret_type{};
+    if (mode == 0u) {
+      ret_type.type_name = "void";
+      ret_type.is_void = true;
+    } else {
+      ret_type.type_name = "int";
+      ret_type.bits = 32u;
+      ret_type.bytes = 4u;
+      ret_type.is_signed = TriBool::TRUE_VAL;
+    }
+    TailProtoCtx ctx{kBase + 64u, &ret_type};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words; in.word_count = 3u; in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    IrV2Result ret{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) == HEX_OK);
+    CHECK(ret.validate.ok);
+    CHECK(ret.text != nullptr);
+    CHECK(str_contains(ret.text, ret.text_len, "target("));
+    if (mode == 0u) {
+      CHECK(!str_contains(ret.text, ret.text_len, "return target("));
+      CHECK(!str_contains(ret.text, ret.text_len, "= target("));
+      CHECK(str_contains(ret.text, ret.text_len, "void "));
+    } else {
+      CHECK(str_contains(ret.text, ret.text_len, "return target(") ||
+            str_contains(ret.text, ret.text_len, "= target("));
+    }
+  }
+}
+
+// he-116-O1: `void f(int *arr, int size)` keeps x0 live as a stray return value
+// next to a 32-bit loop counter. The PHI joining them must not narrow the
+// pointer parameter to 32 bits (the truncated base address crashed at run time).
+static void test_phi_with_narrow_counter_keeps_pointer_param_wide() {
+  static const uint32_t words[] = {
+      0xaa0003e8u, 0x2a0103eau, 0x7100003fu, 0x5400066du, 0x93407c2bu, 0xd2800027u, 0xd1001009u, 0x14000026u,
+      0x52800002u, 0x1400001au, 0xb8277926u, 0xb8247905u, 0x91000484u, 0x6b04015fu, 0x5400036du, 0xb8677925u,
+      0xb8647906u, 0x710000bfu, 0x540003edu, 0x2a0503e0u, 0x52800001u, 0x12000002u, 0x0b020021u, 0x13017c00u,
+      0x7100001fu, 0x54ffff8cu, 0x710000dfu, 0x54fffdadu, 0x2a0603e0u, 0x52800002u, 0x12000003u, 0x0b030042u,
+      0x13017c00u, 0x7100001fu, 0x54ffff8cu, 0x6b02003fu, 0x54fffcccu, 0x6b0600bfu, 0x7a41c040u, 0x54fffca1u,
+      0x17ffffe2u, 0x910004e0u, 0xeb07017fu, 0x54000160u, 0xaa0003e7u, 0x6b07015fu, 0x5400010du, 0xaa0703e4u,
+      0x17ffffdfu, 0x52800001u, 0x52800002u, 0x710000dfu, 0x54fffd0cu, 0x17fffff0u, 0xd65f03c0u,
+  };
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words; in.word_count = sizeof(words) / sizeof(words[0]); in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.name = "func0";
+  in.name_len = 5u;
+  IrV2Result ret{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) == HEX_OK);
+  CHECK(ret.text != nullptr);
+  CHECK(str_contains(ret.text, ret.text_len, "func0(uint64_t a1,"));
+  CHECK(!str_contains(ret.text, ret.text_len, "int32_t a1"));
+  CHECK(!str_contains(ret.text, ret.text_len, "uint32_t a1"));
+}
+
 int main() {
+  test_phi_with_narrow_counter_keeps_pointer_param_wide();
+  test_void_callee_residue_is_not_a_return_value();
   test_outgoing_stack_at_equal_or_distinct_sp_join();
   test_recursive_call_uses_enclosing_arity();
   test_return_42();

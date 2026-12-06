@@ -19380,6 +19380,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/wasm-reexec-ptr-shadow-uint64.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-refine-metrics.test.mjs",
       "runner": "node-test",
       "lane": "pr-full",

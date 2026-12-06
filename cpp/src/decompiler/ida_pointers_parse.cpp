@@ -1185,8 +1185,9 @@ Str c11_elem_type(Str elem) {
   }
   if (elem.eq_c("_QWORD") || elem.eq_c("unsigned __int64") || elem.eq_c("uint64_t") ||
       elem.eq_c("unsigned long") || elem.eq_c("unsigned long long") ||
-      elem.eq_c("uintptr_t") || elem.eq_c("size_t")) {
-    return str_c("uint64");
+      elem.eq_c("uintptr_t") || elem.eq_c("size_t") || elem.eq_c("uint64")) {
+    // Reexecutable output has only <stdint.h>; the IDA-style `uint64` typedef may be absent.
+    return str_c("uint64_t");
   }
   if (elem.eq_c("__int64") || elem.eq_c("long") || elem.eq_c("long long")) {
     return str_c("int64_t");

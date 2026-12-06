@@ -1224,9 +1224,9 @@ function c11ElemType(elem) {
   if (elem === '__int16' || elem === 'short') return 'int16_t';
   if (elem === '_DWORD' || elem === 'unsigned __int32' || elem === 'uint32' || elem === 'unsigned int') return 'uint32_t';
   if (elem === '__int32' || elem === 'int32' || elem === 'int') return 'int32_t';
-  if (elem === '_QWORD' || elem === 'unsigned __int64' || elem === 'uint64_t'
+  if (elem === '_QWORD' || elem === 'unsigned __int64' || elem === 'uint64_t' || elem === 'uint64'
       || elem === 'unsigned long' || elem === 'unsigned long long'
-      || elem === 'uintptr_t' || elem === 'size_t') return 'uint64';
+      || elem === 'uintptr_t' || elem === 'size_t') return 'uint64_t';
   if (elem === '__int64' || elem === 'long' || elem === 'long long') return 'int64_t';
   if (elem === '_OWORD' || elem === 'unsigned __int128' || elem === '__int128'
       || elem === 'uint128_t' || elem === 'int128' || elem === 'int128_t') return 'uint128';

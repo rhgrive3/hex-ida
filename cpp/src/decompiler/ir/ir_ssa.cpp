@@ -4200,7 +4200,8 @@ HexStatus build_arm64_ssa(
         const IrInst& ins = out->insts[i];
         if (!out->cfg.reachable_mask[ins.block] || ins.op == OP_PHI) continue;
         const bool is_flag_cmp = (ins.op == OP_FLAG_SUB || ins.op == OP_FLAG_ADD ||
-                                  ins.op == OP_FLAG_TST || ins.op == OP_FLAG_CCMP);
+                                  ins.op == OP_FLAG_TST || ins.op == OP_FLAG_CCMP ||
+                                  ins.op == OP_FP_CMP);
         auto mark_op = [&](uint32_t id) {
           if (id == kNoVal) return;
           mark_bitset(non_ret_used, id);
@@ -4248,6 +4249,120 @@ HexStatus build_arm64_ssa(
             return false;
         }
       };
+      // x0 residue of a float routine: a constant only moved into a vector
+      // register, or the incoming x0 walked by constant steps (a pointer cursor).
+      auto x0_fp_residue_one = [&](uint32_t id, uint32_t via_phi) -> bool {
+        if (id >= out->num_insts) return false;
+        // MOVZ/MOVK build a constant as an AND/OR tree over constants.
+        auto is_const_tree = [&](uint32_t root) -> bool {
+          uint32_t stack[16] = {root};
+          uint32_t depth = 1u, visits = 0u;
+          while (depth > 0u) {
+            const uint32_t cur = stack[--depth];
+            if (cur >= out->num_insts || ++visits > 16u) return false;
+            const IrInst& c = out->insts[cur];
+            if (c.op == OP_CONST) continue;
+            if (c.op != OP_AND && c.op != OP_OR && c.op != OP_COPY) return false;
+            if (depth + 2u > 16u) return false;
+            stack[depth++] = c.src0;
+            if (c.op != OP_COPY) stack[depth++] = c.src1;
+          }
+          return true;
+        };
+        if (is_const_tree(id)) {
+          bool moved = false;
+          for (uint32_t i = 0u; i < out->num_insts; ++i) {
+            const IrInst& u = out->insts[i];
+            if (!out->cfg.reachable_mask[u.block]) continue;
+            const bool uses = u.src0 == id || u.src1 == id || u.src2 == id;
+            if (!uses) continue;
+            if (u.op != OP_FP_MOV || u.subop != FP_MOV_FROM_GP || u.src0 != id ||
+                u.src1 == id || u.src2 == id) return false;
+            moved = true;
+          }
+          for (uint32_t a = 0u; out->call_args && a < out->num_call_args; ++a) {
+            if (out->call_args[a] == id) return false;
+          }
+          for (uint32_t t = 0u; t < nb; ++t) {
+            if (out->terms[t].op != TERM_RET && out->terms[t].val == id) return false;
+          }
+          for (uint32_t i = 0u; i < out->num_insts; ++i) {
+            const IrInst& u = out->insts[i];
+            if (u.op != OP_PHI || i == via_phi || !out->cfg.reachable_mask[u.block]) continue;
+            for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
+              if (out->phi_args[u.phi_off + k].val == id) return false;
+            }
+          }
+          return moved;
+        }
+        {
+          // An address whose only uses are float loads (x0 = &l[i]; s0 = *x0).
+          bool fp_loads = false, other = false;
+          for (uint32_t i = 0u; i < out->num_insts && !other; ++i) {
+            const IrInst& u = out->insts[i];
+            if (!out->cfg.reachable_mask[u.block]) continue;
+            if (u.src0 != id && u.src1 != id && u.src2 != id) continue;
+            if (u.op == OP_MEM_LOAD && u.reg_class == REG_CLASS_VEC && u.src0 == id &&
+                u.src1 != id && u.src2 != id) fp_loads = true;
+            else other = true;
+          }
+          for (uint32_t a = 0u; !other && out->call_args && a < out->num_call_args; ++a) {
+            if (out->call_args[a] == id) other = true;
+          }
+          for (uint32_t t = 0u; !other && t < nb; ++t) {
+            if (out->terms[t].op != TERM_RET && out->terms[t].val == id) other = true;
+          }
+          for (uint32_t i = 0u; !other && i < out->num_insts; ++i) {
+            const IrInst& u = out->insts[i];
+            if (u.op != OP_PHI || !out->cfg.reachable_mask[u.block]) continue;
+            if (i == via_phi) continue;
+            for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
+              if (out->phi_args[u.phi_off + k].val == id) other = true;
+            }
+          }
+          if (fp_loads && !other) return true;
+        }
+        uint32_t walk[32] = {id};
+        uint32_t count = 1u;
+        bool reached_x0 = false;
+        for (uint32_t j = 0u; j < count; ++j) {
+          const IrInst& v = out->insts[walk[j]];
+          uint32_t next[8];
+          uint32_t n = 0u;
+          if (v.op == OP_PARAM && v.reg_class == REG_CLASS_GP && v.imm == 0u) {
+            reached_x0 = true;
+            continue;
+          } else if (v.op == OP_COPY) {
+            next[n++] = v.src0;
+          } else if ((v.op == OP_ADD || v.op == OP_SUB) && v.src1 < out->num_insts &&
+                     out->insts[v.src1].op == OP_CONST) {
+            next[n++] = v.src0;
+          } else if (v.op == OP_PHI && v.phi_cnt <= 8u) {
+            for (uint32_t k = 0u; k < v.phi_cnt; ++k) next[n++] = out->phi_args[v.phi_off + k].val;
+          } else {
+            return false;
+          }
+          for (uint32_t k = 0u; k < n; ++k) {
+            if (next[k] >= out->num_insts) return false;
+            uint32_t seen = 0u;
+            while (seen < count && walk[seen] != next[k]) ++seen;
+            if (seen < count) continue;
+            if (count == 32u) return false;
+            walk[count++] = next[k];
+          }
+        }
+        return reached_x0;
+      };
+      auto x0_fp_residue = [&](uint32_t id) -> bool {
+        if (x0_fp_residue_one(id, kNoVal)) return true;
+        if (id >= out->num_insts || out->insts[id].op != OP_PHI || out->insts[id].phi_cnt == 0u) return false;
+        // Each incoming value of a join is a float routine's residue on its own path.
+        const IrInst& phi = out->insts[id];
+        for (uint32_t k = 0u; k < phi.phi_cnt; ++k) {
+          if (!x0_fp_residue_one(out->phi_args[phi.phi_off + k].val, id)) return false;
+        }
+        return true;
+      };
       bool all_x0_scratch = true;
       bool has_ret = false;
       for (uint32_t b = 0u; b < nb && all_x0_scratch; ++b) {
@@ -4273,9 +4388,13 @@ HexStatus build_arm64_ssa(
               (out->insts[ret_vec[b]].block == b) &&
               (is_scalar_fp_compute(out->insts[ret_vec[b]].op) ||
                (x0_ins.op == OP_MEM_LOAD && out->insts[ret_vec[b]].op == OP_FP_MOV &&
-                out->insts[ret_vec[b]].subop == FP_MOV_REG)) &&
+                out->insts[ret_vec[b]].subop == FP_MOV_REG) ||
+               // -O0 epilogue: the result is reloaded into s0/d0 after x0 served a loop compare.
+               (x0_ins.op == OP_MEM_LOAD && out->insts[ret_vec[b]].op == OP_MEM_LOAD &&
+                out->insts[ret_vec[b]].reg_class == REG_CLASS_VEC)) &&
               (((non_ret_used[ret_vec[b] >> 5u] >> (ret_vec[b] & 31u)) & 1u) == 0u);
           is_scratch = is_reload_or_const && x0_flag_only && v0_after_x0 && rv_ok;
+          if (!is_scratch) is_scratch = x0_fp_residue(x0_id);
         }
         if (!is_scratch) all_x0_scratch = false;
       }
@@ -4300,8 +4419,9 @@ HexStatus build_arm64_ssa(
       bool consistent = stored != nullptr;
       for (uint32_t b = 0u; b < nb && consistent; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+        // A returned float may also feed comparisons (a running max); other uses stay ambiguous.
         if (any_x0_written && ret_vec[b] < out->num_insts &&
-            ((non_ret_used[ret_vec[b] >> 5u] >> (ret_vec[b] & 31u)) & 1u) != 0u) {
+            ((non_flag_used[ret_vec[b] >> 5u] >> (ret_vec[b] & 31u)) & 1u) != 0u) {
           consistent = false;
           break;
         }
