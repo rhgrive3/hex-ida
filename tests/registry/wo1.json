@@ -90,6 +90,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_arm64_fp_round_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_arm64_frame_bl_emit_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -211,6 +219,14 @@
     },
     {
       "path": "cpp/tests/test_arm64_neon_tail_2def_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_noreturn_call_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [

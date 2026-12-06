@@ -4356,7 +4356,52 @@ function escapeCStringLiteral(bytes) {
 // `extern unsigned char unk_<hex>[];` on its own line above the signature.
 const IR_V2_UNK_EXTERN_LINE_RE = /^extern unsigned char (unk_[0-9a-fA-F]+)\[\];$/;
 
-export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, readBytes } = {}) {
+// The stack-protector prologue/epilogue loads the canary through a GOT slot:
+// `*(void**)((uint8_t*)unk_<page> + <off>)`. A GLOB_DAT slot is filled by the
+// loader, so its file bytes are not its value and the page cannot be copied.
+// For the one libc symbol whose slot value is simply `&__stack_chk_guard`,
+// name the symbol instead of materializing the page. Any other slot, or a
+// slot whose relocation is not an addend-0 GLOB_DAT of that symbol, is left
+// for the caller to reject.
+const IR_V2_GOT_SLOT_LOAD_RE = /\*\(void\*\*\)\(\(uint8_t\*\)(unk_[0-9a-fA-F]+) \+ (0x[0-9a-fA-F]+|\d+)\)/g;
+const IR_V2_STACK_GUARD_SYMBOL = '__stack_chk_guard';
+const R_AARCH64_GLOB_DAT = 1025;
+
+function rewriteIrV2StackGuardGotLoads(inputText, fileBytes) {
+  if (!fileBytes || !inputText.includes('unk_')) return null;
+  const relocs = parseElf64SectionsAndSyms(fileBytes)?.symbolRelocs;
+  if (!(relocs instanceof Map) || relocs.size === 0) return null;
+  let replaced = 0;
+  const rewritten = inputText.replace(IR_V2_GOT_SLOT_LOAD_RE, (whole, ident, off) => {
+    const slot = BigInt('0x' + ident.slice(4)) + BigInt(off);
+    const rel = relocs.get(slot);
+    if (!rel || rel.name !== IR_V2_STACK_GUARD_SYMBOL || rel.type !== R_AARCH64_GLOB_DAT || rel.addend !== 0n) return whole;
+    replaced += 1;
+    return `(void*)&${IR_V2_STACK_GUARD_SYMBOL}`;
+  });
+  if (replaced === 0) return null;
+  const lines = rewritten.split('\n');
+  let insertAt = 0;
+  while (insertAt < lines.length) {
+    const trimmed = lines[insertAt].trim();
+    if (trimmed === '' || trimmed.startsWith('#include ') || trimmed.startsWith('#define ') || trimmed.startsWith('typedef ')) {
+      insertAt += 1;
+      continue;
+    }
+    break;
+  }
+  lines.splice(insertAt, 0, `extern unsigned long ${IR_V2_STACK_GUARD_SYMBOL};`);
+  return { text: lines.join('\n'), addedLines: 1 };
+}
+
+export function materializeIrV2UnkGlobals(inputText, opts = {}) {
+  const guard = typeof inputText === 'string' ? rewriteIrV2StackGuardGotLoads(inputText, opts?.fileBytes) : null;
+  if (!guard) return materializeIrV2UnkGlobalsCore(inputText, opts);
+  const mat = materializeIrV2UnkGlobalsCore(guard.text, opts);
+  return { ...mat, addedLines: (mat.addedLines || 0) + guard.addedLines };
+}
+
+function materializeIrV2UnkGlobalsCore(inputText, { fileBytes, sections, readBytes } = {}) {
   if (typeof inputText !== 'string' || !/\bunk_[0-9a-fA-F]+\b/.test(inputText)) {
     return { text: inputText, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
   }
@@ -5036,6 +5081,19 @@ export function materializeIrV2UnkGlobals(inputText, { fileBytes, sections, read
     unresolvedUnkCount: 0,
     unresolvedRelocations: false,
   };
+}
+
+// A callee-saved register (x19..x30, d8..d15) is never an argument. IR v2
+// prints one as an `in_x<N>` / `in_v<N>` parameter when it could not prove
+// that the entry value is only spilled and reloaded (for example when a
+// pointer into the frame reaches a call). Such a signature does not match the
+// original function: callers pass fewer arguments, so the result is not a
+// faithful replacement and the JS engine decides instead.
+const IR_V2_CALLEE_SAVED_INPUT_RE = /\bin_(?:x(?:19|2\d|30)|v(?:8|9|1[0-5]))\b/;
+export function irV2SignatureLeaksCalleeSavedInputs(text) {
+  if (typeof text !== 'string') return false;
+  const sig = /^[^\n]*\([^\n]*\)[ \t]*\n\{/m.exec(text);
+  return Boolean(sig) && IR_V2_CALLEE_SAVED_INPUT_RE.test(sig[0]);
 }
 
 // Applies a materializeIrV2UnkGlobals() result to an IR v2 postprocess
@@ -7458,6 +7516,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       ? (ex.hex_engine_decompile_get_emitter_kind() === 1 ? 'general' : 'simple')
       : null;
     const post = postprocessWasmGeneralC(rawPseudocode, { baseAddr: BigInt(baseAddr), symbolFor, readBytes, fileBytes, sections, allowHelperInlining, functionPrototype, allowGeneralObjcWasm, rawName, preserveCustomObjcName: Boolean(userContextApplied && userCtxState.funcRenamed), emitterKind: wasmEmitterKind, emitterId: wasmEmitterId });
+    if (post.bypassedForIrV2 && irV2SignatureLeaksCalleeSavedInputs(post.text)) return noteFallback('decompile', 'ir_v2_callee_saved_input');
     if (post.bypassedForIrV2 && /\bunk_[0-9a-fA-F]+\b/.test(post.text)) {
       const mat = materializeIrV2UnkGlobals(post.text, { fileBytes, sections, readBytes });
       if (mat.unresolvedRelocations || mat.unresolvedUnkCount > 0) return noteFallback('decompile', mat.unresolvedRelocations ? 'ir_v2_unresolved_global_relocation' : 'ir_v2_unresolved_unk_global');

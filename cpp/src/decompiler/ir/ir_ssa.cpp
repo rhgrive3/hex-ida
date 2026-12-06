@@ -2051,7 +2051,9 @@ bool is_known_noreturn_symbol(const char* sym, uint32_t len) {
       "exit",
       "quick_exit",
       "thrd_exit",
+      "pthread_exit",
       "longjmp",
+      "longjmp_chk",
       "siglongjmp",
       "stack_chk_fail",
       "chk_fail",
@@ -2067,9 +2069,8 @@ bool is_known_noreturn_symbol(const char* sym, uint32_t len) {
       "cxa_bad_typeid",
       "cxa_pure_virtual",
       "cxa_deleted_virtual",
-      "cxa_guard_abort",
       "Unwind_Resume",
-      "Unwind_RaiseException",
+      "ZSt9terminatev",
       "objc_exception_throw",
       "objc_exception_rethrow",
       "swift_stdlib_reportFatalError",
@@ -4101,7 +4102,7 @@ HexStatus build_arm64_ssa(
             }
 
             case DEC_FP_UNOP: {
-              const bool is_rint = (d.subop >= FP_RINTN && d.subop <= FP_RINTA);
+              const bool is_rint = (d.subop >= FP_RINTN && d.subop <= FP_RINTI);
               const IrOp fop = is_rint ? OP_FP_RINT
                              : (d.subop == FP_ABS) ? OP_FP_ABS
                              : (d.subop == FP_NEG) ? OP_FP_NEG : OP_FP_SQRT;
@@ -5233,6 +5234,12 @@ HexStatus build_arm64_ssa(
           tm.op = TERM_RET;
           tm.val = cur_val[reg_slot_gp(0u)];
           ret_vec[b] = cur_val[reg_slot_vec(0u)];
+          if (ret_vec[b] < out->num_insts) {
+            const IrInst& v0 = out->insts[ret_vec[b]];
+            if (v0.reg_class == REG_CLASS_VEC && v0.op != OP_PARAM && v0.op != OP_CALL_CLOBBER) {
+              out->ret_v0_computed = true;
+            }
+          }
         } else if (last.kind == DEC_B_TAIL ||
                    (last.kind == DEC_PAC && (last.subop == PAC_BRAA || last.subop == PAC_BRAB || last.subop == PAC_BRAAZ || last.subop == PAC_BRABZ))) {
           tm.op = TERM_TAILCALL;

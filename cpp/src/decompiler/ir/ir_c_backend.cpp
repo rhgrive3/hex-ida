@@ -3117,13 +3117,19 @@ struct LoweringCtx {
       case OP_FP_RINT: {
         const bool f32 = (ins.width == 32u);
         const char* fn = nullptr;
+        // The default FP environment (round to nearest even) is a precondition
+        // of every scalar FP lowering; FPCR access is rejected before this point.
         switch (ins.subop) {
-          case FP_RINTN: fn = f32 ? "rintf" : "rint"; break;
           case FP_RINTP: fn = f32 ? "ceilf" : "ceil"; break;
           case FP_RINTM: fn = f32 ? "floorf" : "floor"; break;
           case FP_RINTZ: fn = f32 ? "truncf" : "trunc"; break;
           case FP_RINTA: fn = f32 ? "roundf" : "round"; break;
-          default:       fn = f32 ? "rintf" : "rint"; break;
+          case FP_RINTX: fn = f32 ? "rintf" : "rint"; break;  // signals inexact
+          case FP_RINTN:
+          case FP_RINTI: fn = f32 ? "nearbyintf" : "nearbyint"; break;
+          default:
+            if (unhandled_op_count) ++*unhandled_op_count;
+            return make_var_for_inst(idx, pc, blk);
         }
         CExpr* args[1] = {fp_scalar_operand(ins.src0, ins.width, pc, blk, depth)};
         return builder->make_call(hex::StringView(fn, cstr_len_bounded(fn, 32u)), args, 1u, ty, pc, blk);

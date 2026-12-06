@@ -534,6 +534,21 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return ssa_st;
   }
 
+  // Scalar FP rounding is lowered to libm calls, but return inference does not
+  // yet pick an FP return when x0 also holds a constant used as an FP operand.
+  // A computed v0 at RET with an integer return would publish a wrong value.
+  if (!fn.ret_is_fp && fn.ret_v0_computed) {
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      if (fn.insts[i].op != OP_FP_RINT || !fn.cfg.reachable_mask[fn.insts[i].block]) continue;
+      out->status = HEX_ERR_UNSUPPORTED;
+      out->failed_stage = IRV2_VALIDATE;
+      out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+      out->validate.ok = false;
+      out->validate.unhandled_op_count = 1u;
+      return out->status;
+    }
+  }
+
   // Scalar C lowering assumes the default ARM FP environment (round to
   // nearest/even, no flush-to-zero, default-NaN mode off and traps disabled).
   // It does not carry FPCR as an SSA input or model cumulative FPSR effects.

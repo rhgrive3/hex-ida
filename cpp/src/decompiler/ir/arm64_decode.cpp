@@ -1176,9 +1176,13 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
       d->vec_subview = src_sub;
       return true;
     }
-    if (opcode >= 8u && opcode <= 12u) {
+    // FRINTN/P/M/Z/A (opcodes 8..12), FRINTX/I (14, 15); opcode 13 is FRINT32/64 space.
+    // Half precision keeps its own decoding rules and is not accepted here.
+    if (opcode >= 8u && opcode <= 15u && opcode != 13u && ftype != 3u) {
+      static constexpr uint8_t kRintSubop[8] = {FP_RINTN, FP_RINTP, FP_RINTM, FP_RINTZ,
+                                                FP_RINTA, 0u,       FP_RINTX, FP_RINTI};
       d->kind = DEC_FP_UNOP;
-      d->subop = static_cast<uint8_t>(FP_RINTN + (opcode - 8u));
+      d->subop = kRintSubop[opcode - 8u];
       d->width = src_bits;
       d->vec_subview = src_sub;
       return true;

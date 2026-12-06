@@ -248,11 +248,14 @@ enum DecFpUnOp : uint8_t {
   FP_ABS = 0,
   FP_NEG = 1,
   FP_SQRT = 2,
-  FP_RINTN = 3,
-  FP_RINTP = 4,
-  FP_RINTM = 5,
-  FP_RINTZ = 6,
-  FP_RINTA = 7,
+  // FRINT<mode> (scalar S/D): round to an integral value in the same format.
+  FP_RINTN = 3,  // to nearest, ties to even
+  FP_RINTP = 4,  // toward +inf
+  FP_RINTM = 5,  // toward -inf
+  FP_RINTZ = 6,  // toward zero
+  FP_RINTA = 7,  // to nearest, ties away from zero
+  FP_RINTX = 8,  // current rounding mode, signals inexact
+  FP_RINTI = 9,  // current rounding mode
 };
 
 enum DecFpCvtIntOp : uint8_t {

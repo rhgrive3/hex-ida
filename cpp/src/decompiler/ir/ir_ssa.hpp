@@ -243,6 +243,9 @@ struct SsaFunction {
   uint8_t ret_width = 0u;
   bool has_ret_val = false;
   bool ret_is_fp = false;
+  // True when some reachable RET leaves a value computed in this function in v0.
+  // Return inference may still pick an integer return; callers use this to fail closed.
+  bool ret_v0_computed = false;
   uint32_t live_inst_count = 0u;
 
   // Pre-call register snapshots (one per emitted OP_CALL / OP_ICALL, dominator-walk order).
