@@ -1,0 +1,131 @@
+// @ts-check
+import { scanStrings } from '../binary/strings.js';
+import { restoreEvidenceWeight } from './persistence-intent.js';
+import { matchText, normalizeIdentifierBoundaries } from '../goals.js';
+
+const WINDOW = 64 * 1024;
+const MAX_BYTES = 4 * 1024 * 1024;
+const MAX_TEXT = 512;
+const OVERLAP = MAX_TEXT * 4 + 4;
+const MAX_HITS = 384;
+const MAX_READS = 128;
+const MAX_SAME_TEXT = 4;
+
+function toInteger(value) {
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+}
+
+function scanOrder(region) {
+  const section = String(region.section || region.name || '');
+  if (region.cstrings || /cstring|ustring|string|objc_methname|swift5_reflstr/i.test(section)) return 0;
+  if (/rodata|rdata|const/i.test(section)) return 1;
+  return 2;
+}
+
+// This is a query-local supplement, not a new canonical strings index. Existing
+// strings coverage and the resumable UI cursor must not be changed by this scan.
+export async function searchInvestigationStrings({ goal, rows, regions, read, checkCurrent, endian = 'little', covered = new Map() }) {
+  if (!Array.isArray(rows) || Reflect.get(rows, 'complete') === true || typeof read !== 'function') return rows;
+  const targets = [];
+  for (const region of regions ?? []) {
+    if (!region || region.exec || region.zerofill || region.nonAllocable || region.perms?.execute) continue;
+    const start = toInteger(region.vmAddr);
+    const offset = toInteger(region.fileOffset ?? region.foff);
+    const size = toInteger(region.size);
+    const pos = toInteger(covered.get(region)) ?? 0n;
+    if (start != null && offset != null && size != null && size > pos) targets.push({ region, start, offset, size, pos });
+  }
+  targets.sort((a, b) => scanOrder(a.region) - scanOrder(b.region));
+  const recorded = new Set(rows.map(row => `${row.addr}:${row.text}`));
+  let ranked = [];
+  let remaining = MAX_BYTES;
+  let remainingReads = MAX_READS;
+  let examinedBytes = 0;
+  let hitsCapped = false;
+  let readFailures = 0;
+  const retain = () => {
+    ranked.sort((a, b) => b.score - a.score || a.row.text.length - b.row.text.length
+      || (a.row.addr < b.row.addr ? -1 : a.row.addr > b.row.addr ? 1 : 0));
+    const textCounts = new Map();
+    const keys = new Set();
+    ranked = ranked.filter(({ row }) => {
+      const location = `${row.addr}:${row.text}`;
+      if (keys.has(location)) return false;
+      keys.add(location);
+      const key = row.text;
+      const count = textCounts.get(key) ?? 0;
+      textCounts.set(key, count + 1);
+      if (count >= MAX_SAME_TEXT) hitsCapped = true;
+      return count < MAX_SAME_TEXT;
+    });
+    if (ranked.length > MAX_HITS) {
+      ranked.length = MAX_HITS;
+      hitsCapped = true;
+    }
+  };
+  // Rotate regions so one dense early section does not own the byte budget.
+  while (remaining > 0 && remainingReads > 0 && targets.some(target => target.pos < target.size)) {
+    let advanced = false;
+    for (const target of targets) {
+      if (target.pos >= target.size || remaining <= 0 || remainingReads <= 0) continue;
+      const left = target.pos > BigInt(OVERLAP) ? target.pos - BigInt(OVERLAP) : 0n;
+      const end = target.pos + BigInt(WINDOW) < target.size ? target.pos + BigInt(WINDOW) : target.size;
+      const right = end + BigInt(OVERLAP) < target.size ? end + BigInt(OVERLAP) : target.size;
+      const length = Number(right - left);
+      if (length > remaining) continue;
+      checkCurrent();
+      advanced = true;
+      remaining -= length;
+      remainingReads--;
+      const begin = target.pos;
+      target.pos = end;
+      let result;
+      try { result = await read(target.start + left, length); }
+      catch (error) {
+        checkCurrent();
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+      }
+      checkCurrent();
+      const bytes = result?.bytes;
+      if (!(bytes instanceof Uint8Array) || bytes.length !== length
+        || toInteger(result.fileOffset) !== target.offset + left) {
+        readFailures++;
+        continue;
+      }
+      examinedBytes += length;
+      const start = target.start + left;
+      // The decoder uses the existing UTF-8/UTF-16 literal rules. The bound on
+      // this temporary result allows every possible 4+-character run here.
+      const decoded = scanStrings({ bytes, endian, offsetToAddress: off => start + off },
+        { _engine:'js', minLength:4, maxLength:MAX_TEXT+1, limit:length });
+      for (const entry of decoded) {
+        const off = left + entry.fileOffset;
+        if (off < begin || off >= end || entry.text.length > MAX_TEXT) continue;
+        if ((left > 0n && entry.fileOffset < 4n) || (right < target.size
+          && entry.fileOffset + BigInt(entry.byteLength + 3) >= BigInt(length))) continue;
+        const key = `${entry.address}:${entry.text}`;
+        if (recorded.has(key)) continue;
+        const match = matchText(goal, entry.text);
+        if (!match) continue;
+        const score = match.score * (goal.persistenceDirection === 'input'
+          ? restoreEvidenceWeight(goal, normalizeIdentifierBoundaries(entry.text)) : 1);
+        ranked.push({ score, row:{ addr:entry.address, text:entry.text,
+          byteLength:entry.byteLength, region:target.region } });
+      }
+      retain();
+    }
+    if (!advanced) break;
+  }
+  const result = [...rows, ...ranked.map(x => x.row)];
+  for (const key of Reflect.ownKeys(rows)) {
+    if (key === 'length' || (typeof key === 'string' && /^\d+$/.test(key))) continue;
+    Object.defineProperty(result, key, Object.getOwnPropertyDescriptor(rows, key));
+  }
+  Object.defineProperty(result, 'queryCoverage', { value:Object.freeze({
+    examinedBytes, matches:ranked.length, hitsCapped, readFailures,
+    budgetReached:targets.some(target => target.pos < target.size),
+    readBudgetExhausted:remainingReads === 0,
+  }), enumerable:false });
+  return result;
+}

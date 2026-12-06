@@ -135,6 +135,13 @@ function getShapeIndex(folded) {
  * backward compatibility, never full-strength cross-object evidence.
  * Returned Map carries `complete`/`capped` metadata from the worker scan.
  */
+export function addIncreaseSite(entry, site) {
+  const sites = entry.increaseSites ?? (entry.increaseSites = []);
+  if (sites.some((sample) => sample.addr === site.addr)) return;
+  if (sites.length < 8) sites.push(site);
+  else entry.increaseSitesCapped = true;
+}
+
 export function foldShapes(scan) {
   const out = new Map();
   const unsupported = scan?.unsupported === true;
@@ -174,6 +181,11 @@ export function foldShapes(scan) {
     }
     if (f & SHAPE.SCALED) e.scaled++;
     if (e.sites.length < 8) e.sites.push({ addr: addr[i], flags: f });
+    // An early run of decrements must not consume the entire sample for
+    // increase-specific lookups. Allocate the second sample only on demand.
+    if ((f & SHAPE.INCREASE) && !(f & SHAPE.CROSS)) {
+      addIncreaseSite(e, { addr:addr[i] });
+    }
     if (amtKind[i] === AMOUNT.FIELD) {
       const a = amtDisp[i];
       const amountIdentity = identityAt(amountBases, i);

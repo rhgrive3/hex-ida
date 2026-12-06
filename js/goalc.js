@@ -24,7 +24,8 @@
  *   3. ここで出す語は「手がかり」であって「正解」ではない。証明は命令が行う。
  */
 
-import { GOALS, parseGoal, expandTerms, SINGLE_CHAR_CJK_CONCEPTS, isIdentifierLikeQuery } from './goals.js';
+import { goalById, goalFromPreset, parseGoal, expandTerms, SINGLE_CHAR_CJK_CONCEPTS, isIdentifierLikeQuery } from './goals.js';
+import { affirmativeRestorePhrase, asksToRestore, PERSISTENCE_INPUT_TERMS, restoreQueryTerm } from './analysis/persistence-intent.js';
 import { pick } from './i18n.js';
 
 /* ── 動き（ACTION） ─────────────────────────────────────────
@@ -52,6 +53,15 @@ const ACTIONS = [
   { id: 'read', ja: '読み出す', en: 'reads',
     re: /読み|取得|取り出|参照し|\bget\b|\bread\b|fetch|load\b/i },
 ];
+
+// A button describes one operation regardless of the language of its label.
+const CALCULATE_ACTION = { id: 'calculate', ja: '計算する', en: 'calculates' };
+const RESTORE_ACTION = { id:'restore', ja:'復元する', en:'restores' };
+const UPDATE_ACTION = { id: 'update', ja: '増減する', en: 'changes' };
+const FIXED_OPERATIONS = new Map([
+  ['hp', 'set'], ['attack', 'calculate'], ['damage', 'calculate'],
+  ['item', 'update'], ['battle-money', 'update'], ['cooldown', 'check'], ['speed', 'set'],
+]);
 
 /* ── できごと（EVENT） ──────────────────────────────────────── */
 
@@ -121,6 +131,7 @@ function expectationOf(action, entityGoal) {
   switch (action) {
     case 'increase':
     case 'decrease':
+    case 'update':
       return Object.assign(base, {
         memory: ['load', 'store'],
         control: ['compare'],           // 上限・下限で丸めていることが多い
@@ -129,6 +140,8 @@ function expectationOf(action, entityGoal) {
       });
     case 'set':
       return Object.assign(base, { memory: ['store'], shape: SHAPES.WRITE, steps: ['value', 'store'] });
+    case 'calculate':
+      return Object.assign(base, { shape: SHAPES.PRODUCE, steps: ['read', 'arithmetic', 'result'] });
     case 'decide':
       return Object.assign(base, {
         calls: RANDOM_CALLS.slice(),
@@ -148,6 +161,8 @@ function expectationOf(action, entityGoal) {
       return Object.assign(base, { calls: NETWORK_CALLS.slice(), shape: SHAPES.TRANSFER, steps: ['collect', 'call'] });
     case 'save':
       return Object.assign(base, { calls: SAVE_CALLS.slice(), memory: ['load'], shape: SHAPES.TRANSFER, steps: ['read', 'call'] });
+    case 'restore':
+      return Object.assign(base, { shape: SHAPES.TRANSFER, steps: ['read', 'decode', 'apply'] });
     case 'read':
       return Object.assign(base, { memory: ['load'], shape: SHAPES.ANY, steps: ['read'] });
     default:
@@ -162,10 +177,11 @@ function expectationOf(action, entityGoal) {
 function sinkOf(action, entityGoal) {
   if (action === 'send') return 'network';
   if (action === 'save') return 'persistent-state';
-  if (action === 'decide') return 'produced-value';
+  if (action === 'restore') return 'restored-state';
+  if (action === 'decide' || action === 'calculate') return 'produced-value';
   if (action === 'detect' || action === 'check') return 'branch-decision';
   if (action === 'read') return 'display';
-  if (action === 'increase' || action === 'decrease' || action === 'set') {
+  if (action === 'increase' || action === 'decrease' || action === 'update' || action === 'set') {
     return entityGoal === 'network' ? 'network' : 'persistent-state';
   }
   return 'unknown';
@@ -177,13 +193,25 @@ function sinkOf(action, entityGoal) {
  * 自由入力を AnalysisQuery に翻訳する。
  *
  * @param {string} text
+ * @param {{presetId?: string}} options Explicit goal for a fixed purpose button.
  * @returns {object} AnalysisQuery
  */
-export function compileGoal(text) {
-  const raw = String(text || '').trim();
+export function compileGoal(text, { presetId } = {}) {
+  const preset = presetId == null ? null : goalFromPreset(presetId);
+  if (presetId != null && !preset) throw new RangeError('Unknown goal preset: ' + presetId);
+  const raw = String(text || preset?.text || '').trim();
 
-  const action = ACTIONS.find((a) => a.re.test(raw)) || null;
-  const event = EVENTS.find((e) => e.re.test(raw)) || null;
+  const originalGoal = preset || parseGoal(raw);
+  const literal = originalGoal?.literalLabel;
+  const restoresState = !preset && !literal && asksToRestore(raw);
+  const searchPhrase = restoresState ? affirmativeRestorePhrase(raw) : raw;
+  const parsedGoal = restoresState ? parseGoal(searchPhrase) : originalGoal;
+  const fixedOperation = FIXED_OPERATIONS.get(presetId);
+  const action = fixedOperation === 'calculate' ? CALCULATE_ACTION
+    : fixedOperation === 'update' ? UPDATE_ACTION
+    : restoresState ? RESTORE_ACTION
+    : literal ? null : ACTIONS.find((a) => fixedOperation ? a.id === fixedOperation : a.re.test(raw)) || null;
+  const event = fixedOperation || literal ? null : EVENTS.find((e) => e.re.test(searchPhrase)) || null;
 
   /* ── 実体 ── */
   const entityTerms = [];
@@ -193,16 +221,17 @@ export function compileGoal(text) {
     if (!entityTerms.some((x) => x.toLowerCase() === s.toLowerCase())) entityTerms.push(s);
   };
 
-  const parsedGoal = parseGoal(raw);
   let entityGoal = parsedGoal && !parsedGoal.free
-    ? (GOALS.find((g) => g.id === parsedGoal.id) || null)
+    ? goalById(parsedGoal.id)
     : null;
   for (const extra of ENTITY_EXTRA) {
-    if (!extra.re.test(raw)) continue;
+    if (preset || literal || parsedGoal?.scopedTerms || !extra.re.test(searchPhrase)) continue;
     for (const t of extra.terms) pushTerm(t);
-    if (!entityGoal && extra.goal) entityGoal = GOALS.find((g) => g.id === extra.goal) || null;
+    if (!entityGoal && extra.goal) entityGoal = goalById(extra.goal);
   }
-  const expanded = expandTerms(raw);
+  // A fixed button supplies its entity by ID, not by matching translated copy.
+  const expanded = preset || literal || parsedGoal?.scopedTerms ? [] : expandTerms(searchPhrase);
+  if (literal) pushTerm(literal);
   for (const t of expanded) {
     if (t.weight >= 1) pushTerm(t.word);
   }
@@ -227,7 +256,7 @@ export function compileGoal(text) {
   const missing = [];
   if (raw.length < 2 && !SINGLE_CHAR_CJK_CONCEPTS.has(raw)) missing.push('text');
   if (!entityTerms.length) missing.push('entity');
-  if (!action) missing.push('action');
+  if (!action && !literal) missing.push('action');
 
   const expect = expectationOf(action ? action.id : null, entityGoal ? entityGoal.id : null);
 
@@ -236,6 +265,7 @@ export function compileGoal(text) {
     entityGoal ? entityGoal.expects : (parsedGoal ? parsedGoal.expects : null),
   );
   if (expect.memory.includes('store')) mergedExpects.store = true;
+  if (action?.id === 'increase' && entityTerms.length > 0) mergedExpects.increase = true;
   if (expect.control.includes('compare')) mergedExpects.compare = true;
   if (expect.calls.length) mergedExpects.call = true;
   if (expect.steps && expect.steps.includes('arithmetic')) mergedExpects.numeric = true;
@@ -248,7 +278,7 @@ export function compileGoal(text) {
       const lower = String(mergedExtraTerms[i]?.word || '').toLowerCase();
       if (!seenTerm.has(lower)) seenTerm.set(lower, i);
     }
-    for (const term of entityTerms) {
+    for (const term of literal || parsedGoal?.scopedTerms || restoresState ? [] : entityTerms) {
       const lower = term.toLowerCase();
       if (seenTerm.has(lower)) {
         const idx = seenTerm.get(lower);
@@ -263,13 +293,13 @@ export function compileGoal(text) {
       seenTerm.set(lower, mergedExtraTerms.length);
       mergedExtraTerms.push({ word: term, weight: 1 });
     }
-    const queryMeta = { action: action ? action.id : null, event: event ? event.id : null };
+    const queryMeta = { action: action ? action.id : null, event: event ? event.id : null, ...(fixedOperation ? { fixedOperation } : {}) };
     compiledGoal = entityGoal
       ? Object.assign({}, entityGoal, {
           text: raw,
           extraTerms: mergedExtraTerms,
           free: false,
-          isPreset: !isIdentifierLikeQuery(raw),
+          isPreset: !!preset || !isIdentifierLikeQuery(raw),
           expects: mergedExpects,
           query: queryMeta,
         })
@@ -280,7 +310,18 @@ export function compileGoal(text) {
         });
   }
 
+  if (restoresState && compiledGoal) {
+    const affirmativeTerms = expandTerms(affirmativeRestorePhrase(raw)).filter(restoreQueryTerm);
+    compiledGoal = { ...compiledGoal,
+      text:raw,
+      persistenceDirection:'input',
+      persistenceSubject:affirmativeTerms.filter(t => t.word.length >= 3).map(t => t.word.toLowerCase()).slice(0, 24),
+      strong:[...compiledGoal.strong, ...PERSISTENCE_INPUT_TERMS],
+      extraTerms:affirmativeTerms,
+    };
+  }
   const query = {
+    ...(preset ? {} : {userPhrase:true}),
     text: raw,
     entity: {
       terms: entityTerms,
@@ -290,6 +331,7 @@ export function compileGoal(text) {
     },
     event: event ? { id: event.id, label: pick(event.ja, event.en), terms: event.terms } : null,
     action: action ? action.id : null,
+    ...(fixedOperation ? { fixedOperation } : {}),
     actionLabel: action ? pick(action.ja, action.en) : null,
     dataflow: { shape: expect.shape, steps: expect.steps || [] },
     context: { terms: contextTerms },
@@ -315,6 +357,7 @@ function plainWord(re) {
 /* プリセットごとの、確実に使える探し語。正規表現から取り出せないものを補う。 */
 const GOAL_TERMS = {
   hp: ['hp', 'health', 'life', '体力'],
+  'battle-money': ['battle money', 'combat funds', 'money', 'cash', 'お金', '所持金'],
   attack: ['attack', 'atk', 'power', '攻撃'],
   defense: ['defense', 'def', 'armor', '防御'],
   damage: ['damage', 'dmg', 'ダメージ'],
@@ -326,6 +369,7 @@ const GOAL_TERMS = {
   save: ['save', 'persist', 'userdefaults', 'セーブ'],
   network: ['http', 'api', 'request', 'session'],
   score: ['score', 'point', 'ranking', 'スコア'],
+  medal: ['medal', 'medals', 'medalCount', 'メダル'],
   level: ['level', 'exp', 'experience', 'xp', 'レベル'],
   stamina: ['stamina', 'energy', 'スタミナ'],
   item: ['item', 'inventory', 'equip', 'アイテム'],

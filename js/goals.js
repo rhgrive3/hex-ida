@@ -191,6 +191,12 @@ export const GOALS = [
     expects: { numeric: true, store: true, compare: true },
   },
   {
+    id: 'medal', ja: 'メダル', en: 'Medals', icon: '🏅',
+    strong: [/\bmedals?\b/i, /medal[\s_-]*(?:count|amount|total|balance)/i, /メダル/],
+    weak: [],
+    expects: { numeric: true, store: true },
+  },
+  {
     id: 'level', ja: 'レベル・経験値', en: 'Level and EXP', icon: '⬆️',
     strong: [/level_?up/i, /\blevel\b/i, /\bexp\b/i, /experience/i, /レベル/, /経験値/, /ランクアップ/],
     weak: [/upgrade/i, /\bgrow\b/i, /\brank\b/i, /強化/, /育成/],
@@ -262,6 +268,7 @@ export const GOALS = [
       /\b(?:device|type|user|item|error|err|status|state|area|country|lang|shop|store|stage|event|char|unit|card|kind|group|category|mode|result|ret|http|zip|postal|pref|currency|client|server|app|os|platform|model|vendor|media|ad|campaign|promo|coupon|serial|product|order)[\s_-]*cd\b/i,
       /(?:gcd|lcd|bcd|mcd|acd|icd|rcd|ucd)\b/i,
       /(?:retry|reconnect|poll|polling|flush|heartbeat|sync|refresh|ping|animation|debounce|throttle|timeout|date|reload|update|location|banner)[\s_-]*(?:interval|delay)/i,
+      /(?:render(?:ing)?|redraw|display|frame)[\s_-]*(?:interval|delay|timer)/i,
       /scheduleUpdateAfterInterval|onReloadInterval|viewability[\w\s-]*|anime[\s_-]*interval|animation[\s_-]*interval|cmtime\w*|repeatable[\s_-]*timer|block[\s_-]*queue|url[\s_-]*request|cache[\s_-]*policy/i,
       /reload[\s_-]*(?:data|table|section|row|view|page|url|webview|config|script)|\bpreload\b|package\.preload/i,
     ],
@@ -500,6 +507,11 @@ const FIELD_VOCAB = {
     weak: [/\bpoints?\b/, /\brecord\b/, /\bresult\b/],
     type: 'number', prefer: ['plain', 'current'],
   },
+  medal: {
+    strong: [/\bmedals?\b/, /メダル/],
+    weak: [],
+    type: 'number', prefer: ['plain', 'current', 'count'],
+  },
   level: {
     strong: [/\blevel\b/, /\blv\b/, /\blvl\b/, /\bexp\b/, /\bexperience\b/, /レベル/, /経験値/],
     weak: [/\brank\b/, /\bgrade\b/, /\bstage\b/],
@@ -553,6 +565,14 @@ export function matchField(goal, name) {
   const norm = normalizeFieldName(name);
   if (!norm) return null;
   const role = fieldRole(name);
+  if (goal.literalLabel) {
+    const rawExact = name.toLowerCase() === goal.literalLabel.toLowerCase();
+    const m = goal.strong?.[0]?.exec(norm);
+    if (!rawExact && !m) return null;
+    const exact = rawExact || m?.[0] === norm;
+    return { score:exact?1.2:1, term:goal.literalLabel, exact, role, literal:true, sequence:!exact,
+      words:false, exactTier:exact?'normalized':null, isPluralMatch:false };
+  }
   const vocab = Object.hasOwn(FIELD_VOCAB, goal.id) ? FIELD_VOCAB[goal.id] : null;
   let best = null;
   /*
@@ -754,7 +774,19 @@ export function accessorKind(sel, fieldName) {
   return null;
 }
 
-export function goalById(id) { return GOALS.find((g) => g.id === id) || null; }
+// Scoped presets are explicit investigations, not extra automatic categories.
+const BATTLE_FUNDS_GOAL = {
+    id: 'battle-money', ja: '戦闘中のお金', en: 'Battle funds', icon: '🪙',
+    scopedTerms: true,
+    strong: [/\b(?:battle|combat|in[ -]match) (?:funds?|cash|money|currency)\b/i,
+      /\b(?:defeat|kill|deploy|spawn|enemy|unit)\b[^.!?]{0,28}\b(?:money|cash|funds?)\b/i,
+      /(?:敵|撃破|出撃|配備|戦闘|バトル)[^。！？]{0,18}(?:所持金|お金|資金)|戦闘資金/],
+    weak: [/\bmoney\b/i, /\bcash\b/i, /\bcash[ -]?back\b/i, /\bafford\w*\b/i, /所持金|お金|キャッシュバック|資金/],
+    avoid: [/\b(?:premium|payment|billing|subscription|checkout|membership|telemetry)\b/i,
+      /課金|決済|プレミアム|会員/],
+    expects: { numeric:true, store:true, compare:true },
+  };
+export function goalById(id) { return id === BATTLE_FUNDS_GOAL.id ? BATTLE_FUNDS_GOAL : GOALS.find((g) => g.id === id) || null; }
 
 export function goalLabel(goal) {
   if (!goal) return '';
@@ -788,6 +820,7 @@ const SYNONYMS = [
   [/セーブ|保存|save/i, ['save', 'store', 'persist', 'セーブ']],
   [/通信|サーバ|server|network|\bapi\b/i, ['http', 'api', 'request', 'session', '通信']],
   [/スコア|score|得点/i, ['score', 'point', 'スコア']],
+  [/メダル|\bmedals?\b|medal[\s_-]*(?:count|amount|total|balance)/i, ['medal', 'medals', 'medalCount', 'メダル']],
   [/レベル|level|経験値|\bexp\b/i, ['level', 'exp', 'experience', 'レベル']],
   [/スタミナ|stamina|行動力/i, ['stamina', 'energy', 'スタミナ']],
   [/アイテム|item|装備/i, ['item', 'inventory', 'equip', 'アイテム']],
@@ -853,11 +886,31 @@ export function isIdentifierLikeQuery(raw) {
  * 自由入力から目的を組み立てる。
  * 既存のプリセットに強く当てはまるならそれを使い、なければ自由目的として扱う。
  */
+function quotedGoal(raw) {
+  const pair = /^(?:"([^"\n]+)"|「([^」\n]+)」|“([^”\n]+)”)$/u.exec(raw);
+  const literalLabel = pair?.slice(1).find(Boolean)?.trim();
+  if (!literalLabel || literalLabel.length < 2 || literalLabel.length > 96) return null;
+  const escape = (str) => str.replace(/[.*+?^$${}()|[\]\\]/g, '\\$&');
+  // Product or resource names must match as a unit. Let compiler separators
+  // (including camelCase normalization) differ without matching a substring
+  // of an unrelated English identifier. Don't widen CJK labels into tokens.
+  const asciiWords = /^[A-Za-z0-9]+(?:[ _-]+[A-Za-z0-9]+)*$/.test(literalLabel);
+  const strong = asciiWords
+    ? [new RegExp('\\b' + literalLabel.split(/[ _-]+/).map(escape).join('[ _-]*') + '\\b','i')]
+    : [new RegExp(escape(literalLabel),'iu')];
+  return { id:'free', text:raw, ja:literalLabel, en:literalLabel, literalLabel,
+    free:true, isPreset:false, strong, weak:[], extraTerms:[], expects:{} };
+}
+
 export function parseGoal(text) {
   const raw = String(text || '').trim();
   if (!raw) return null;
+  const literal = quotedGoal(raw);
+  if (literal) return literal;
 
   // プリセットの語が入っていれば、その目的として扱う（期待する命令の形まで使える）
+  const battleFunds = /(?:戦闘中|バトル中|試合中)[^。！？]{0,18}(?:お金|所持金|資金)|\b(?:battle|combat|in[ -]match) (?:funds?|cash|money|currency)\b/i.test(raw);
+  if (battleFunds) return { ...goalFromPreset('battle-money'), text:raw };
   let best = null;
   for (const g of GOALS) {
     const blocked = avoidSpans(g, raw);
@@ -1315,6 +1368,12 @@ function textQualityMultiplier(s, isNonAscii = undefined) {
 export function matchText(goal, text, precomputed = null) {
   if (!goal || typeof text !== 'string') return null;
   const s = text;
+  if (goal.id === 'battle-money') {
+    const subject = normalizeIdentifierBoundaries(s);
+    const accountRole = /\b(?:premium|payment|billing|subscription|checkout|membership|wallet|telemetry|login|shop|analytics|ads?)\b|課金|決済|プレミアム|会員/i;
+    const encounterRole = /\b(?:battle|combat|in[ -]match|deploy|spawn|enemy)\b|戦闘|バトル|撃破|出撃|配備/i;
+    if(accountRole.test(subject)&&!encounterRole.test(subject))return null;
+  }
   if (precomputed) {
     if (precomputed.excluded) return null;
   } else if (isExcludedText(s)) {

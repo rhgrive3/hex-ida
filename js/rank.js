@@ -1,9 +1,13 @@
+import { restoreEvidenceWeight } from './analysis/persistence-intent.js';
 import { GOALS, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
+import { createContextOnlyOwnerCheck, createPeripheralOwnerCheck } from './purpose-scope.js';
 import { vendorOf, vendorInText, vendorConflicts, classFromSymbol } from './vendors.js';
+import { boundedVirtualUpdate } from './analysis/bounded-virtual-update.js';
+import { collectIncreaseCandidates } from './shape-increase-candidates.js';
 
 export const REASON = {
   STRING_REF: 'string-ref', NAME: 'name-match', CLASS_OWNER: 'class-owner', CALLEE_NAME: 'callee-name', CALLER_NAME: 'caller-name',
-  CALLS_MATCH: 'calls-match', CALLED_BY_MATCH: 'called-by-match', NUMERIC: 'numeric', STORE: 'store',
+  CALLS_MATCH: 'calls-match', CALLED_BY_MATCH: 'called-by-match', NUMERIC: 'numeric', PARTIAL_NUMERIC: 'partial-numeric', VIRTUAL_UPDATE: 'virtual-update', STORE: 'store',
   COMPARE: 'compare', POPULAR: 'popular', SIZE_PENALTY: 'size-penalty', VENDOR: 'vendor', CRYPTO_CONST: 'crypto-const', NO_EVIDENCE: 'no-evidence',
 };
 const POINTS = {
@@ -13,7 +17,7 @@ const POINTS = {
 };
 const KIND_OF = {
   [REASON.STRING_REF]: 'fact', [REASON.NAME]: 'fact', [REASON.CLASS_OWNER]: 'fact', [REASON.CALLEE_NAME]: 'fact', [REASON.CALLER_NAME]: 'fact',
-  [REASON.CALLS_MATCH]: 'inference', [REASON.CALLED_BY_MATCH]: 'inference', [REASON.NUMERIC]: 'fact', [REASON.STORE]: 'fact',
+  [REASON.CALLS_MATCH]: 'inference', [REASON.CALLED_BY_MATCH]: 'inference', [REASON.NUMERIC]: 'fact', [REASON.PARTIAL_NUMERIC]: 'inference', [REASON.VIRTUAL_UPDATE]: 'inference', [REASON.STORE]: 'fact',
   [REASON.COMPARE]: 'fact', [REASON.POPULAR]: 'fact', [REASON.SIZE_PENALTY]: 'inference', [REASON.VENDOR]: 'fact', [REASON.CRYPTO_CONST]: 'fact',
 };
 const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
@@ -25,6 +29,35 @@ const SHORT_CMP_ASSERT_RE = /^[A-Za-z_][\w.()\[\]\s]*\s*(?:>=|<=|!=|==|<|>)\s*(?
 const STUB_LIBC_RE = /^_+(?:exp|exp2|exp10|expm1|frexp|ldexp|log|log2|log10|pow|sin|cos|tan|sqrt|floor|ceil|fabs|malloc|calloc|realloc|free|memcpy|memmove|memset|strlen|strcmp|printf|snprintf|abort|exit)$/;
 const STUB_RUNTIME_RE = /^_+(?:objc_|swift_)/;
 const STUB_SWIFT_META_RE = /^_?\$s.*(?:Ma|Md|Mn|Ml|vw|vM|WT|Wl)$/;
+
+function purposeScope(goal) {
+  const isPeripheralOwner = createPeripheralOwnerCheck(goal);
+  const symbolOwners = new Map();
+  const isPeripheralSymbol = (name) => {
+    if (!name) return false;
+    let peripheral = symbolOwners.get(name);
+    if (peripheral === undefined) {
+      peripheral = isPeripheralOwner(classFromSymbol(name));
+      symbolOwners.set(name, peripheral);
+    }
+    return peripheral;
+  };
+  const symbols = new Map();
+  const symbolRole = (name) => {
+    let role = symbols.get(name);
+    if (role === undefined) {
+      // numericSymbolRole parses ObjC and mangled C++; for an already
+      // demangled callable, isolate the leaf before evaluating its role.
+      const cxxHead = name.includes('::') ? name.split('(', 1)[0] : '';
+      const cxxLeaf = cxxHead.slice(cxxHead.lastIndexOf('::') + 2);
+      const leaf = /^[A-Za-z_][A-Za-z0-9_]*$/.test(cxxLeaf) ? cxxLeaf : name;
+      role = isPeripheralSymbol(name) ? 'non-value' : numericSymbolRole(goal, leaf);
+      symbols.set(name, role);
+    }
+    return role;
+  };
+  return { isPeripheralOwner, isPeripheralSymbol, symbolRole };
+}
 
 export function reasonKind(code) { return Object.hasOwn(KIND_OF, code) ? KIND_OF[code] : 'inference'; }
 export function scoreToConfidence(score) { return score > 0 ? 1 - Math.exp(-score / 45) : 0; }
@@ -307,6 +340,15 @@ function computeRegionBounds(region) {
   return { lo, hi };
 }
 
+// Qualified signature + a validation failure message is a diagnostic
+// reference, independent of which specific product or domain is loaded.
+const ROUTINE_DIAGNOSTIC_RE = /^[\w:$~]+(?:::[\w$~]+)+\(\)[ :]+[^\n]{0,120}\b(?:is (?:null(?:ptr)?|invalid|(?:too )?short|out of range)|(?:not found|has failed))\s*[!?.]*$/i;
+const BODY_OPERATIONS = new Set(['calculate', 'set', 'check', 'update']);
+function useOperationEvidence(goal) {
+  return goal?.isPreset === true && goal?.query?.fixedOperation === goal?.query?.action && BODY_OPERATIONS.has(goal?.query?.fixedOperation) &&
+    !/\b(?:logs?|diagnostics?|logging|assertions?)\b|ログ|診断/i.test(goal.text ?? '');
+}
+
 const ASSET_FILENAME_RE = /^[\w./\\%+-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|ktx|astc|mp3|wav|ogg|m4a|caf|aac|acb|awb|mp4|mov|webm|json|xml|plist|csv|dat|bin|pak|bundle|unity3d|asset|prefab|mat|anim|fnt|ttf|otf|shader|glsl|metal|spv|csb|csd|ccbi|skel|atlas)$/i;
 
 function computeDiagFactor(text) {
@@ -513,7 +555,78 @@ export function prepareRankContext({ strings = null, symbols = null, region = nu
   };
 }
 
-export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null }) {
+const BODY_WINDOW_MAX_BYTES = 1024n;
+
+function indexDeclaredOverlaps(symbols) {
+  const starts = symbols?.funcs;
+  if (!starts || !Number.isSafeInteger(starts.length)) return null;
+  const overlapping = new Set();
+  const topology = symbols.functionTopologyEnds;
+  // A start-only index needs no overlap pass, regardless of its size.
+  if (!symbols.funcEnds?.length && !topology?.size) return overlapping;
+  if (starts.length > 1_000_000) return null;
+  // Prefix maximum catches non-neighboring overlaps too, without an unbounded
+  // backward function lookup for every call target in stripped binaries.
+  let end = 0n;
+  for (let i = 0; i < starts.length; i++) {
+    const start = starts[i];
+    if (typeof start !== 'bigint' || start < 0n) return null;
+    if (end > start) overlapping.add(start);
+    const declared = symbols.funcEnds?.[i];
+    const refined = topology?.size ? topology.get(start.toString()) : null;
+    if (typeof declared === 'bigint' && declared > end) end = declared;
+    if (typeof refined === 'bigint' && refined > end) end = refined;
+  }
+  return overlapping;
+}
+
+function executableBodyBounds(program) {
+  const regions = program.regions;
+  const exec = program.symbols?.functionRegions;
+  if (!Array.isArray(regions) || regions.length > 64 || !Array.isArray(exec) || exec.length > 64) return [];
+  return regions.flatMap((r) => {
+    if (typeof r?.vmAddr !== 'bigint' || r.vmAddr < 0n ||
+        typeof r?.size !== 'bigint' || r.size <= 0n) return [];
+    const start = r.vmAddr, end = start + r.size;
+    // Merged ProgramIndex regions omit the executable flag. Confirm the same
+    // interval in the loader's executable symbol regions, not by address guess.
+    const enclosing = exec.filter((x) => x.start < end && x.end > start);
+    return [{ start, end, exec: r.exec !== false && enclosing.length === 1 &&
+      enclosing[0].start === start && enclosing[0].end === end }];
+  });
+}
+
+/**
+ * Prepare a validator for weak, bounded body observations. The result's
+ * `windowEnd` must never replace a declared function end or establish extent
+ * or semantic ownership. Keep the validator within the current index revision.
+ */
+export function prepareBoundedIndexedBodyWindows(program, symbols, {maxBytes = BODY_WINDOW_MAX_BYTES, allowExact = false} = {}) {
+  if (typeof maxBytes !== 'bigint' || maxBytes < 4n || maxBytes > 32768n) return () => null;
+  if (!program || program.symbols !== symbols || typeof symbols?.nextFunctionStart !== 'function' ||
+      typeof symbols?.isFunctionStart !== 'function') return () => null;
+  const bounds = executableBodyBounds(program);
+  const overlaps = bounds.some((r) => r.exec) ? indexDeclaredOverlaps(symbols) : null;
+  if (!overlaps) return () => null;
+  const gen = symbols.gen;
+  return (start, existingRange) => {
+    if (symbols.gen !== gen || typeof start !== 'bigint' || start < 0n || existingRange?.start !== start ||
+        (!allowExact && existingRange.end != null) || !symbols.isFunctionStart(start) || overlaps.has(start)) return null;
+    const exact = typeof existingRange.end === 'bigint';
+    const next = symbols.nextFunctionStart(start);
+    const boundary = exact ? existingRange.end : next;
+    if (typeof boundary !== 'bigint' || boundary <= start || boundary - start > maxBytes ||
+        (exact ? (next != null && next < boundary) : !symbols.isFunctionStart(boundary))) return null;
+    // Include the boundary when checking region identity so the next executable
+    // region (even if adjacent) can never supply a guessed end.
+    const overlapping = bounds.filter((r) => r.start <= boundary && r.end > start);
+    const region = overlapping[0];
+    if (overlapping.length !== 1 || !region?.exec || region.start > start || region.end <= boundary) return null;
+    return { start, windowEnd: boundary };
+  };
+}
+
+export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null }) {
   const notes = [], byAddr = new Map();
   if (!goal) return { candidates: [], matchedStrings: [], notes: ['no-goal'] };
   const resultLimit = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
@@ -543,6 +656,14 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     ? ctx.normalizedRenames
     : buildNormalizedRenames(symbols);
 
+  const { isPeripheralOwner, isPeripheralSymbol, symbolRole } = purposeScope(goal);
+  const restoresState = goal.persistenceDirection === 'input';
+  const directionalWeight = (text) => restoresState
+    ? restoreEvidenceWeight(goal, normalizeIdentifierBoundaries(text)) : 1;
+  const directionalNameWeight = (name, normalized) => restoresState
+    ? directionalWeight(normalized ?? normalizeCallableName(name) ?? name) : 1;
+  const contextOnlyOwner = createContextOnlyOwnerCheck(goal);
+  const ownerRoleWeight = (owner) => (isPeripheralOwner(owner) || contextOnlyOwner(owner) ? 0.4 : 1) * directionalWeight(owner);
   const vendorCache = (ctx && ctx.vendors === vendors) ? ctx.vendorCache : new Map();
   const getVendor = (name) => {
     let v = vendorCache.get(name);
@@ -677,6 +798,9 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     }
   }
 
+  const operationEvidence = useOperationEvidence(goal);
+  const adjustDiagnostic = (text, score) => (operationEvidence && ROUTINE_DIAGNOSTIC_RE.test(text.trim())
+    ? Math.min(0.18, score) : score) * directionalWeight(text);
   const matchedStrings = [];
   const seenStrings = new Set();
   if (isExactPreset && ctx && ctx.strings === strings && Array.isArray(ctx.presetStrings)) {
@@ -699,7 +823,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       if (m) {
         seenStrings.add(dedupKey);
         if (item.diagFactor === undefined) item.diagFactor = computeDiagFactor(text);
-        const diagFactor = item.diagFactor;
+        const diagFactor = adjustDiagnostic(text, item.diagFactor);
         matchedStrings.push({
           addr: s.addr,
           text,
@@ -729,7 +853,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         : matchText(goal, text, { nonAscii, excluded: isExcludedText(text) });
       if (m) {
         seenStrings.add(dedupKey);
-        const diagFactor = computeDiagFactor(text);
+        const diagFactor = adjustDiagnostic(text, computeDiagFactor(text));
         matchedStrings.push({
           addr: s.addr,
           text,
@@ -839,7 +963,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const m = matchName(goal, name, normName);
       if (!m) return;
       const isStub = STUB_LIBC_RE.test(name) || STUB_RUNTIME_RE.test(name) || STUB_SWIFT_META_RE.test(name);
-      const role = isStub ? 'non-value' : numericSymbolRole(goal, name);
+      const role = isStub ? 'non-value' : symbolRole(name);
       const roleRank = isStub ? 0 : (role === 'value' ? 2 : role === 'neutral' ? 1 : 0);
       const roleMult = isStub ? 0.2 : (role === 'value' ? 1.6 : role === 'non-value' ? 0.4 : 1);
       const mutInfo = symbolMutationKind(name);
@@ -852,13 +976,14 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const vendorConflict = !!(v && vendorConflicts(goal.id, v));
       const effectiveRoleMult = vendorConflict ? Math.min(roleMult, 1) : roleMult;
       const effectiveMutatorMult = vendorConflict ? 1 : mutatorMult;
-      const effScore = m.score * effectiveRoleMult * effectiveMutatorMult;
+      const directionMult = directionalNameWeight(name, normName);
+      const effScore = m.score * effectiveRoleMult * effectiveMutatorMult * directionMult;
       const leafLen = mutInfo.leafLen || name.length;
       const candAddr = resolveCandAddr(a);
       const candKey = candAddr.toString();
       const entry = {
         a, candAddr, candKey, name, m, role, roleRank, roleMult: effectiveRoleMult, mutatorRank, mutatorMult: effectiveMutatorMult,
-        effScore, isVendor, vendorConflict, leafLen,
+        effScore, directionMult, isVendor, vendorConflict, leafLen,
       };
       const prev = bestByCand.get(candKey);
       if (!prev || compareNameMatch(entry, prev) < 0) bestByCand.set(candKey, entry);
@@ -915,7 +1040,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       }
     }
     if (capped) notes.push('name-matches-capped');
-    for (const { candAddr, a, name, m, role, roleMult, mutatorMult } of kept) {
+    for (const { candAddr, a, name, m, role, roleMult, mutatorMult, directionMult } of kept) {
       const c = candidate(candAddr, a);
       if (!c) continue;
       c.name = c.name || name;
@@ -928,7 +1053,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
           r.points = reduced;
         }
       }
-      addReason(c, REASON.NAME, POINTS[REASON.NAME] * m.score * roleMult * mutatorMult, { name, term: m.term, role });
+      addReason(c, REASON.NAME, POINTS[REASON.NAME] * m.score * roleMult * mutatorMult * directionMult, { name, term: m.term, role });
     }
   }
 
@@ -961,7 +1086,8 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         const v = getVendor(owner);
         const isVendor = !!v;
         const vendorConflict = !!(v && vendorConflicts(goal.id, v));
-        const hit = { owner, m, vendor: v, isVendor, vendorConflict, effScore: m.score, bucket };
+        const roleMult = ownerRoleWeight(owner);
+        const hit = { owner, m, vendor: v, isVendor, vendorConflict, effScore: m.score * roleMult, bucket };
         matchedClassMap.set(owner, hit);
         if (bucket.primaryEntries.length > 0) primaryGroups.push(hit);
       }
@@ -982,7 +1108,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
             if (!ev) continue;
             // If primaryOwner is present, do not boost via a vendor-conflicting sharedOwner.
             if (entry.primaryOwner && ev.vendorConflict) continue;
-            const effScore = ev.m.score * 0.75;
+            const effScore = ev.effScore * 0.75;
             if (
               !bestMatch
               || (ev.vendorConflict ? 1 : 0) < (bestMatch.vendorConflict ? 1 : 0)
@@ -1175,7 +1301,8 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         const v = getVendor(owner);
         const isVendor = !!v;
         const vendorConflict = !!(v && vendorConflicts(goal.id, v));
-        cached = { m, isVendor, vendorConflict };
+        const roleMult = ownerRoleWeight(owner);
+        cached = { m, isVendor, vendorConflict, effScore: m.score * roleMult };
         ownerEvalCache.set(owner, cached);
         return cached;
       };
@@ -1193,7 +1320,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
               owner: entry.primaryOwner,
               m: ev.m,
               matchKind: 'primary',
-              effScore: ev.m.score,
+              effScore: ev.effScore,
               isVendor: ev.isVendor,
               vendorConflict: ev.vendorConflict,
             };
@@ -1213,7 +1340,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
               if (!ev) continue;
               // If primaryOwner is present, do not boost via a vendor-conflicting sharedOwner.
               if (entry.primaryOwner && ev.vendorConflict) continue;
-              const effScore = ev.m.score * 0.75;
+              const effScore = ev.effScore * 0.75;
               if (
                 !bestMatch
                 || (ev.vendorConflict ? 1 : 0) < (bestMatch.vendorConflict ? 1 : 0)
@@ -1314,6 +1441,12 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     }
     return false;
   };
+  const hasPeripheralScope = (c) => isPeripheralOwner(c.classOwner) || isPeripheralSymbol(c.name);
+  const peripheral = (c) => {
+    if (hasPeripheralScope(c)) return true;
+    if (c.reasons.some((r) => r.code === REASON.NAME && r.detail?.role === 'non-value')) return true;
+    return !!(c.name && symbolRole(c.name) === 'non-value');
+  };
   const tainted = (c) => {
     if (!c) return false;
     const v = vendorChecked.has(c.addr.toString()) ? (c.vendor || null) : vendorOfCandidate(c, getVendor);
@@ -1327,6 +1460,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     for (const seed of seeds) {
       const seedBaseScore = baseScores.get(seed);
       const seedTainted = tainted(seed);
+      const seedWeight = hasPeripheralScope(seed) ? 0.25 : 1;
       if (seedTainted) continue;
       let calleeNameHits = 0;
       let callerNameHits = 0;
@@ -1339,17 +1473,18 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
           const name = symbolNameAt(callee.addr);
           const existingCallee = byAddr.get(callee.addr.toString());
           const calleeTainted = existingCallee ? tainted(existingCallee) : taintedName(name, callee.addr);
+          const calleeWeight = (existingCallee ? hasPeripheralScope(existingCallee) : isPeripheralSymbol(name)) ? 0.25 : 1;
           const m = name && !calleeTainted ? matchName(goal, name) : null;
           if (m) {
             const factor = calleeNameHits === 0 ? 1 : calleeNameHits === 1 ? 0.6 : calleeNameHits === 2 ? 0.35 : 0;
             calleeNameHits++;
-            if (factor > 0) addReason(seed, REASON.CALLEE_NAME, POINTS[REASON.CALLEE_NAME] * m.score * factor, { name, addr: callee.addr, site: callee.site });
+            if (factor > 0) addReason(seed, REASON.CALLEE_NAME, POINTS[REASON.CALLEE_NAME] * m.score * factor * calleeWeight * seedWeight * directionalNameWeight(name), { name, addr: callee.addr, site: callee.site });
           }
           if (seedBaseScore >= 9) {
             const c = candidate(callee.addr, callee.site);
             if (c && c !== seed && !c.reasons.some((r) => r.code === REASON.CALLED_BY_MATCH)) {
               const scale = seedBaseScore >= 20 ? 1 : Math.max(0.45, seedBaseScore / 20);
-              addReason(c, REASON.CALLED_BY_MATCH, POINTS[REASON.CALLED_BY_MATCH] * scale, { from: seed.addr, fromName: seed.name, site: callee.site });
+              addReason(c, REASON.CALLED_BY_MATCH, POINTS[REASON.CALLED_BY_MATCH] * scale * seedWeight * calleeWeight, { from: seed.addr, fromName: seed.name, site: callee.site });
             }
           }
         }
@@ -1360,17 +1495,18 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         const name = symbolNameAt(caller.addr);
         const existingCaller = byAddr.get(caller.addr.toString());
         const callerTainted = existingCaller ? tainted(existingCaller) : taintedName(name, caller.addr);
+        const callerWeight = (existingCaller ? hasPeripheralScope(existingCaller) : isPeripheralSymbol(name)) ? 0.25 : 1;
         const m = name && !callerTainted ? matchName(goal, name) : null;
         if (m) {
           const factor = callerNameHits === 0 ? 1 : callerNameHits === 1 ? 0.6 : callerNameHits === 2 ? 0.35 : 0;
           callerNameHits++;
-          if (factor > 0) addReason(seed, REASON.CALLER_NAME, POINTS[REASON.CALLER_NAME] * m.score * factor, { name, addr: caller.addr, site: caller.site });
+          if (factor > 0) addReason(seed, REASON.CALLER_NAME, POINTS[REASON.CALLER_NAME] * m.score * factor * callerWeight * seedWeight * directionalNameWeight(name), { name, addr: caller.addr, site: caller.site });
         }
         if (seedBaseScore >= 9) {
           const c = candidate(caller.addr, caller.site);
           if (c && c !== seed && !c.reasons.some((r) => r.code === REASON.CALLS_MATCH)) {
             const scale = seedBaseScore >= 20 ? 1 : Math.max(0.45, seedBaseScore / 20);
-            addReason(c, REASON.CALLS_MATCH, POINTS[REASON.CALLS_MATCH] * scale, { to: seed.addr, toName: seed.name, site: caller.site });
+            addReason(c, REASON.CALLS_MATCH, POINTS[REASON.CALLS_MATCH] * scale * seedWeight * callerWeight, { to: seed.addr, toName: seed.name, site: caller.site });
           }
         }
       }
@@ -1380,7 +1516,12 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   for (const c of byAddr.values()) applyVendorPenalty(c);
 
   const expects = goal.expects || {};
-  for (const c of byAddr.values()) {
+  const calculateBody = operationEvidence && goal.query.action === 'calculate';
+  const updateBody = operationEvidence && !!operationCode && ['set','update'].includes(goal.query.action);
+  const bodyWindowFor = calculateBody || updateBody ? prepareBoundedIndexedBodyWindows(program, symbols) : null;
+  let approximateScans = 0;
+  const bodyCandidates = bodyWindowFor ? [...byAddr.values()].sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr)) : byAddr.values();
+  for (const c of bodyCandidates) {
     if (!hasProgram) break;
     if (c.score <= 10 && c.vendor && vendorConflicts(goal.id, c.vendor)) continue;
     const called = getCallCount(c.addr);
@@ -1392,25 +1533,82 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     }
     c.calledCount = called;
     const range = getFunctionRange(c.addr);
-    if (!range || range.start !== c.addr || range.end == null) continue;
+    if (!range || range.start !== c.addr) continue;
+    if (range.end == null) {
+      // An indexed prefix is weaker than a known function extent. Require
+      // independent semantic context, complete coverage, and multiple types
+      // of computation. Never award incidental stores, set extent on the
+      // candidate, or let bounded stats certify the requested computation.
+      if (!bodyWindowFor || approximateScans >= 512 || peripheral(c) ||
+          !c.reasons.some(r => (r.code === REASON.CLASS_OWNER || r.code === REASON.NAME) && r.points >= POINTS[REASON.CLASS_OWNER])) continue;
+      const window = bodyWindowFor(c.addr, range);
+      if (!window) continue;
+      approximateScans++;
+      const stats = getStats(window.start, window.windowEnd);
+      if (calculateBody && stats.covered && stats.ret > 0 && ((stats.fmul > 0 && stats.farith > 0) || (stats.mul > 0 && stats.div > 0))) {
+        addReason(c, REASON.PARTIAL_NUMERIC, POINTS[REASON.NUMERIC], { mul:stats.mul, div:stats.div, fmul:stats.fmul, farith:stats.farith, complete:false });
+      }
+      if (updateBody && stats.covered && stats.indcall >= 3 &&
+          boundedVirtualUpdate({ ...operationCode, ...window })) {
+        addReason(c, REASON.VIRTUAL_UPDATE, POINTS[REASON.NUMERIC], { purposeVerified:false, complete:false });
+      }
+      continue;
+    }
     const stats = getStats(range.start, range.end);
     c.stats = stats; c.range = range;
     if (!stats.total) continue;
-    if (expects.numeric && stats.numeric > 0) addReason(c, REASON.NUMERIC, Math.min(POINTS[REASON.NUMERIC], 4 * stats.numeric), { mul: stats.mul, div: stats.div, fmul: stats.fmul, farith: stats.farith, complete: stats.covered !== false });
-    if (expects.store && stats.store > 0) addReason(c, REASON.STORE, POINTS[REASON.STORE], { n: stats.store, complete: stats.covered !== false });
-    if (expects.compare && stats.cmp > 0) addReason(c, REASON.COMPARE, POINTS[REASON.COMPARE], { n: stats.cmp, complete: stats.covered !== false });
+    // Preserve observations but do not let a formatter's/local SDK bookkeeping
+    // writes corroborate that it updates the requested domain value.
+    const shapeWeight = peripheral(c) ? 0.25 : 1;
+    if (expects.numeric && stats.numeric > 0) addReason(c, REASON.NUMERIC, shapeWeight * Math.min(POINTS[REASON.NUMERIC], 4 * stats.numeric), { mul: stats.mul, div: stats.div, fmul: stats.fmul, farith: stats.farith, complete: stats.covered !== false });
+    if (expects.store && stats.store > 0) addReason(c, REASON.STORE, shapeWeight * POINTS[REASON.STORE], { n: stats.store, complete: stats.covered !== false });
+    if (expects.compare && stats.cmp > 0) addReason(c, REASON.COMPARE, shapeWeight * POINTS[REASON.COMPARE], { n: stats.cmp, complete: stats.covered !== false });
     if (stats.total > 1500) addReason(c, REASON.SIZE_PENALTY, POINTS[REASON.SIZE_PENALTY], { n: stats.total, complete: stats.covered !== false });
   }
 
+  // Statistical RMW shape is a weak lead, not proof of the requested value.
+  // Run after graph expansion and body bonuses so shape-only rows cannot seed
+  // more rows or amplify their own score with generic arithmetic/writes.
+  if (hasProgram && expects.increase === true && shapes?.size) {
+    const structural = collectIncreaseCandidates(shapes, program);
+    if (structural.limited) notes.push('increase-shapes-capped');
+    for (const detail of structural.candidates) {
+      const prior = byAddr.get(detail.addr.toString());
+      const name = prior?.name ?? symbolNameAt(detail.addr);
+      const owner = normalizedClassOwners?.get(detail.addr)?.primaryOwner ?? null;
+      if (peripheral(prior ?? { name, classOwner:owner, reasons:[] }) || taintedName(name, detail.addr)) continue;
+      if (prior && prior.score > 0) continue;
+      const c = candidate(detail.addr, detail.site);
+      c.structuralOnly = true;
+      addReason(c, 'increase-shape', detail.identityKnown ? 8 : 4, detail);
+    }
+  }
+
   const out = [];
+  const semantic = [];
   for (const c of byAddr.values()) {
     if (c.score <= 0) continue;
-    c.confidence = scoreToConfidence(c.score); c.stars = stars(c.confidence);
+    const rankingOnly = c.reasons.reduce((sum, r) =>
+      r.code === REASON.PARTIAL_NUMERIC || r.code === REASON.VIRTUAL_UPDATE ? sum + r.points : sum, 0);
+    c.confidence = scoreToConfidence(c.score - rankingOnly);
+    // Text direction and proximity do not establish that input was applied.
+    if (goal.persistenceDirection === 'input') c.confidence = Math.min(0.49, c.confidence);
+    c.stars = stars(c.confidence);
     c.reasons.sort((a, b) => b.points - a.points); out.push(c);
+    const semanticScore = c.score - rankingOnly;
+    if (!c.structuralOnly && semanticScore > 0) {
+      semantic.push(rankingOnly ? {
+        ...c, score:semanticScore,
+        reasons:c.reasons.filter(r => r.code !== REASON.PARTIAL_NUMERIC && r.code !== REASON.VIRTUAL_UPDATE),
+      } : c);
+    }
   }
   out.sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr));
+  semantic.sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr));
+  const semanticCandidates = semantic.slice(0, resultLimit);
   return {
     candidates: out.slice(0, resultLimit), matchedStrings, notes, total: out.length,
+    semanticCandidates,
     matchedStringsComplete: selectedStrings.complete,
   };
 }
