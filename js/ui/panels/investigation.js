@@ -110,6 +110,12 @@ export function formatCandidateReason(reason) {
         ? pick(`値を比べる (${n}か所)`, `Comparisons (${n})`)
         : reasonLabel(code);
     }
+    case 'virtual-update':
+      return pick('同じ対象を読み直す更新の形（値の用途は未確認）',
+        'Read–update–reread pattern on the same receiver (purpose unverified)');
+    case 'partial-numeric':
+      return pick('開始位置からの限られた範囲で数値計算を観測（用途未確認）',
+        'Arithmetic observed in a bounded window (purpose unverified)');
     case 'numeric': {
       const ops = [d.mul, d.div, d.fmul, d.farith].map(Number).filter((x) => Number.isFinite(x) && x > 0).reduce((a, b) => a + b, 0);
       return ops > 0

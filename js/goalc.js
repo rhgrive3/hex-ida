@@ -53,6 +53,14 @@ const ACTIONS = [
     re: /読み|取得|取り出|参照し|\bget\b|\bread\b|fetch|load\b/i },
 ];
 
+// A button describes one operation regardless of the language of its label.
+const CALCULATE_ACTION = { id: 'calculate', ja: '計算する', en: 'calculates' };
+const UPDATE_ACTION = { id: 'update', ja: '増減する', en: 'changes' };
+const FIXED_OPERATIONS = new Map([
+  ['hp', 'set'], ['attack', 'calculate'], ['damage', 'calculate'],
+  ['item', 'update'], ['cooldown', 'check'], ['speed', 'set'],
+]);
+
 /* ── できごと（EVENT） ──────────────────────────────────────── */
 
 const EVENTS = [
@@ -121,6 +129,7 @@ function expectationOf(action, entityGoal) {
   switch (action) {
     case 'increase':
     case 'decrease':
+    case 'update':
       return Object.assign(base, {
         memory: ['load', 'store'],
         control: ['compare'],           // 上限・下限で丸めていることが多い
@@ -129,6 +138,8 @@ function expectationOf(action, entityGoal) {
       });
     case 'set':
       return Object.assign(base, { memory: ['store'], shape: SHAPES.WRITE, steps: ['value', 'store'] });
+    case 'calculate':
+      return Object.assign(base, { shape: SHAPES.PRODUCE, steps: ['read', 'arithmetic', 'result'] });
     case 'decide':
       return Object.assign(base, {
         calls: RANDOM_CALLS.slice(),
@@ -162,10 +173,10 @@ function expectationOf(action, entityGoal) {
 function sinkOf(action, entityGoal) {
   if (action === 'send') return 'network';
   if (action === 'save') return 'persistent-state';
-  if (action === 'decide') return 'produced-value';
+  if (action === 'decide' || action === 'calculate') return 'produced-value';
   if (action === 'detect' || action === 'check') return 'branch-decision';
   if (action === 'read') return 'display';
-  if (action === 'increase' || action === 'decrease' || action === 'set') {
+  if (action === 'increase' || action === 'decrease' || action === 'update' || action === 'set') {
     return entityGoal === 'network' ? 'network' : 'persistent-state';
   }
   return 'unknown';
@@ -185,8 +196,11 @@ export function compileGoal(text, { presetId } = {}) {
   if (presetId != null && !preset) throw new RangeError('Unknown goal preset: ' + presetId);
   const raw = String(text || preset?.text || '').trim();
 
-  const action = ACTIONS.find((a) => a.re.test(raw)) || null;
-  const event = EVENTS.find((e) => e.re.test(raw)) || null;
+  const fixedOperation = FIXED_OPERATIONS.get(presetId);
+  const action = fixedOperation === 'calculate' ? CALCULATE_ACTION
+    : fixedOperation === 'update' ? UPDATE_ACTION
+    : ACTIONS.find((a) => fixedOperation ? a.id === fixedOperation : a.re.test(raw)) || null;
+  const event = fixedOperation ? null : EVENTS.find((e) => e.re.test(raw)) || null;
 
   /* ── 実体 ── */
   const entityTerms = [];
@@ -268,7 +282,7 @@ export function compileGoal(text, { presetId } = {}) {
       seenTerm.set(lower, mergedExtraTerms.length);
       mergedExtraTerms.push({ word: term, weight: 1 });
     }
-    const queryMeta = { action: action ? action.id : null, event: event ? event.id : null };
+    const queryMeta = { action: action ? action.id : null, event: event ? event.id : null, ...(fixedOperation ? { fixedOperation } : {}) };
     compiledGoal = entityGoal
       ? Object.assign({}, entityGoal, {
           text: raw,
@@ -295,6 +309,7 @@ export function compileGoal(text, { presetId } = {}) {
     },
     event: event ? { id: event.id, label: pick(event.ja, event.en), terms: event.terms } : null,
     action: action ? action.id : null,
+    ...(fixedOperation ? { fixedOperation } : {}),
     actionLabel: action ? pick(action.ja, action.en) : null,
     dataflow: { shape: expect.shape, steps: expect.steps || [] },
     context: { terms: contextTerms },

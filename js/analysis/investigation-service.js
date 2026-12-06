@@ -974,6 +974,21 @@ export class InvestigationService {
     const generation = this.cacheGeneration;
     assertAnalysisBinding(this.app, context.binding);
     const rankingLimit = effectiveRankingLimit(options);
+    let operationCode = null;
+    if (context.program && ['set','update'].includes(goal.query?.fixedOperation)) {
+      try {
+        const input = await buildWasmAnalysisInputs(this.app, { signal:options.signal, fileBackedOnly:true });
+        if (/^arm64(?:e)?$/i.test(input.architecture ?? '') && input.codeBytes && input.textVa != null) {
+          operationCode = { bytes:input.codeBytes, textVa:input.textVa };
+        }
+      } catch (error) {
+        abortIfNeeded(options.signal);
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+        recordFallback('investigation:bounded-operation-input');
+      }
+      this.#syncEpoch();
+      assertAnalysisBinding(this.app, context.binding);
+    }
     let ranked = rankCandidates({
       goal,
       strings:context.strings,
@@ -985,6 +1000,7 @@ export class InvestigationService {
       cryptoConstants:context.cryptoScan?.constants || null,
       classOwners:context.cxxRtti?.byFunction ?? null,
       shapes:context.shapes,
+      operationCode,
     });
     if (context.program && (goal?.id === 'level' || goal?.id === 'score')) {
       try {

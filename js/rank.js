@@ -1,11 +1,12 @@
 import { GOALS, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
 import { createContextOnlyOwnerCheck, createPeripheralOwnerCheck } from './purpose-scope.js';
 import { vendorOf, vendorInText, vendorConflicts, classFromSymbol } from './vendors.js';
+import { boundedVirtualUpdate } from './analysis/bounded-virtual-update.js';
 import { collectIncreaseCandidates } from './shape-increase-candidates.js';
 
 export const REASON = {
   STRING_REF: 'string-ref', NAME: 'name-match', CLASS_OWNER: 'class-owner', CALLEE_NAME: 'callee-name', CALLER_NAME: 'caller-name',
-  CALLS_MATCH: 'calls-match', CALLED_BY_MATCH: 'called-by-match', NUMERIC: 'numeric', STORE: 'store',
+  CALLS_MATCH: 'calls-match', CALLED_BY_MATCH: 'called-by-match', NUMERIC: 'numeric', PARTIAL_NUMERIC: 'partial-numeric', VIRTUAL_UPDATE: 'virtual-update', STORE: 'store',
   COMPARE: 'compare', POPULAR: 'popular', SIZE_PENALTY: 'size-penalty', VENDOR: 'vendor', CRYPTO_CONST: 'crypto-const', NO_EVIDENCE: 'no-evidence',
 };
 const POINTS = {
@@ -15,7 +16,7 @@ const POINTS = {
 };
 const KIND_OF = {
   [REASON.STRING_REF]: 'fact', [REASON.NAME]: 'fact', [REASON.CLASS_OWNER]: 'fact', [REASON.CALLEE_NAME]: 'fact', [REASON.CALLER_NAME]: 'fact',
-  [REASON.CALLS_MATCH]: 'inference', [REASON.CALLED_BY_MATCH]: 'inference', [REASON.NUMERIC]: 'fact', [REASON.STORE]: 'fact',
+  [REASON.CALLS_MATCH]: 'inference', [REASON.CALLED_BY_MATCH]: 'inference', [REASON.NUMERIC]: 'fact', [REASON.PARTIAL_NUMERIC]: 'inference', [REASON.VIRTUAL_UPDATE]: 'inference', [REASON.STORE]: 'fact',
   [REASON.COMPARE]: 'fact', [REASON.POPULAR]: 'fact', [REASON.SIZE_PENALTY]: 'inference', [REASON.VENDOR]: 'fact', [REASON.CRYPTO_CONST]: 'fact',
 };
 const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
@@ -338,6 +339,15 @@ function computeRegionBounds(region) {
   return { lo, hi };
 }
 
+// Qualified signature + a validation failure message is a diagnostic
+// reference, independent of which specific product or domain is loaded.
+const ROUTINE_DIAGNOSTIC_RE = /^[\w:$~]+(?:::[\w$~]+)+\(\)[ :]+[^\n]{0,120}\b(?:is (?:null(?:ptr)?|invalid|(?:too )?short|out of range)|(?:not found|has failed))\s*[!?.]*$/i;
+const BODY_OPERATIONS = new Set(['calculate', 'set', 'check', 'update']);
+function useOperationEvidence(goal) {
+  return goal?.isPreset === true && goal?.query?.fixedOperation === goal?.query?.action && BODY_OPERATIONS.has(goal?.query?.fixedOperation) &&
+    !/\b(?:logs?|diagnostics?|logging|assertions?)\b|ログ|診断/i.test(goal.text ?? '');
+}
+
 const ASSET_FILENAME_RE = /^[\w./\\%+-]+\.(?:png|jpe?g|webp|gif|svg|bmp|tga|dds|pvr|ktx|astc|mp3|wav|ogg|m4a|caf|aac|acb|awb|mp4|mov|webm|json|xml|plist|csv|dat|bin|pak|bundle|unity3d|asset|prefab|mat|anim|fnt|ttf|otf|shader|glsl|metal|spv|csb|csd|ccbi|skel|atlas)$/i;
 
 function computeDiagFactor(text) {
@@ -544,7 +554,75 @@ export function prepareRankContext({ strings = null, symbols = null, region = nu
   };
 }
 
-export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null }) {
+const BODY_WINDOW_MAX_BYTES = 1024n;
+
+function indexDeclaredOverlaps(symbols) {
+  const starts = symbols?.funcs;
+  if (!starts || !Number.isSafeInteger(starts.length)) return null;
+  const overlapping = new Set();
+  const topology = symbols.functionTopologyEnds;
+  // A start-only index needs no overlap pass, regardless of its size.
+  if (!symbols.funcEnds?.length && !topology?.size) return overlapping;
+  if (starts.length > 1_000_000) return null;
+  // Prefix maximum catches non-neighboring overlaps too, without an unbounded
+  // backward function lookup for every call target in stripped binaries.
+  let end = 0n;
+  for (let i = 0; i < starts.length; i++) {
+    const start = starts[i];
+    if (typeof start !== 'bigint' || start < 0n) return null;
+    if (end > start) overlapping.add(start);
+    const declared = symbols.funcEnds?.[i];
+    const refined = topology?.size ? topology.get(start.toString()) : null;
+    if (typeof declared === 'bigint' && declared > end) end = declared;
+    if (typeof refined === 'bigint' && refined > end) end = refined;
+  }
+  return overlapping;
+}
+
+function executableBodyBounds(program) {
+  const regions = program.regions;
+  const exec = program.symbols?.functionRegions;
+  if (!Array.isArray(regions) || regions.length > 64 || !Array.isArray(exec) || exec.length > 64) return [];
+  return regions.flatMap((r) => {
+    if (typeof r?.vmAddr !== 'bigint' || r.vmAddr < 0n ||
+        typeof r?.size !== 'bigint' || r.size <= 0n) return [];
+    const start = r.vmAddr, end = start + r.size;
+    // Merged ProgramIndex regions omit the executable flag. Confirm the same
+    // interval in the loader's executable symbol regions, not by address guess.
+    const enclosing = exec.filter((x) => x.start < end && x.end > start);
+    return [{ start, end, exec: r.exec !== false && enclosing.length === 1 &&
+      enclosing[0].start === start && enclosing[0].end === end }];
+  });
+}
+
+/**
+ * Prepare a validator for weak, bounded body observations. The result's
+ * `windowEnd` must never replace a declared function end or establish extent
+ * or semantic ownership. Keep the validator within the current index revision.
+ */
+export function prepareBoundedIndexedBodyWindows(program, symbols) {
+  if (!program || program.symbols !== symbols || typeof symbols?.nextFunctionStart !== 'function' ||
+      typeof symbols?.isFunctionStart !== 'function') return () => null;
+  const bounds = executableBodyBounds(program);
+  const overlaps = bounds.some((r) => r.exec) ? indexDeclaredOverlaps(symbols) : null;
+  if (!overlaps) return () => null;
+  const gen = symbols.gen;
+  return (start, existingRange) => {
+    if (symbols.gen !== gen || typeof start !== 'bigint' || start < 0n || existingRange?.start !== start ||
+        existingRange.end != null || !symbols.isFunctionStart(start) || overlaps.has(start)) return null;
+    const boundary = symbols.nextFunctionStart(start);
+    if (typeof boundary !== 'bigint' || boundary <= start || boundary - start > BODY_WINDOW_MAX_BYTES ||
+        !symbols.isFunctionStart(boundary)) return null;
+    // Include the boundary when checking region identity so the next executable
+    // region (even if adjacent) can never supply a guessed end.
+    const overlapping = bounds.filter((r) => r.start <= boundary && r.end > start);
+    const region = overlapping[0];
+    if (overlapping.length !== 1 || !region?.exec || region.start > start || region.end <= boundary) return null;
+    return { start, windowEnd: boundary };
+  };
+}
+
+export function rankCandidates({ goal, strings, program, symbols, region, limit = 40, vendors = null, cryptoConstants = null, classOwners = null, sharedContext = null, shapes = null, operationCode = null }) {
   const notes = [], byAddr = new Map();
   if (!goal) return { candidates: [], matchedStrings: [], notes: ['no-goal'] };
   const resultLimit = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
@@ -711,6 +789,8 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     }
   }
 
+  const operationEvidence = useOperationEvidence(goal);
+  const adjustDiagnostic = (text, score) => operationEvidence && ROUTINE_DIAGNOSTIC_RE.test(text.trim()) ? Math.min(0.18, score) : score;
   const matchedStrings = [];
   const seenStrings = new Set();
   if (isExactPreset && ctx && ctx.strings === strings && Array.isArray(ctx.presetStrings)) {
@@ -733,7 +813,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       if (m) {
         seenStrings.add(dedupKey);
         if (item.diagFactor === undefined) item.diagFactor = computeDiagFactor(text);
-        const diagFactor = item.diagFactor;
+        const diagFactor = adjustDiagnostic(text, item.diagFactor);
         matchedStrings.push({
           addr: s.addr,
           text,
@@ -763,7 +843,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         : matchText(goal, text, { nonAscii, excluded: isExcludedText(text) });
       if (m) {
         seenStrings.add(dedupKey);
-        const diagFactor = computeDiagFactor(text);
+        const diagFactor = adjustDiagnostic(text, computeDiagFactor(text));
         matchedStrings.push({
           addr: s.addr,
           text,
@@ -1425,7 +1505,12 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   for (const c of byAddr.values()) applyVendorPenalty(c);
 
   const expects = goal.expects || {};
-  for (const c of byAddr.values()) {
+  const calculateBody = operationEvidence && goal.query.action === 'calculate';
+  const updateBody = operationEvidence && !!operationCode && ['set','update'].includes(goal.query.action);
+  const bodyWindowFor = calculateBody || updateBody ? prepareBoundedIndexedBodyWindows(program, symbols) : null;
+  let approximateScans = 0;
+  const bodyCandidates = bodyWindowFor ? [...byAddr.values()].sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr)) : byAddr.values();
+  for (const c of bodyCandidates) {
     if (!hasProgram) break;
     if (c.score <= 10 && c.vendor && vendorConflicts(goal.id, c.vendor)) continue;
     const called = getCallCount(c.addr);
@@ -1437,7 +1522,27 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     }
     c.calledCount = called;
     const range = getFunctionRange(c.addr);
-    if (!range || range.start !== c.addr || range.end == null) continue;
+    if (!range || range.start !== c.addr) continue;
+    if (range.end == null) {
+      // An indexed prefix is weaker than a known function extent. Require
+      // independent semantic context, complete coverage, and multiple types
+      // of computation. Never award incidental stores, set extent on the
+      // candidate, or let bounded stats certify the requested computation.
+      if (!bodyWindowFor || approximateScans >= 512 || peripheral(c) ||
+          !c.reasons.some(r => (r.code === REASON.CLASS_OWNER || r.code === REASON.NAME) && r.points >= POINTS[REASON.CLASS_OWNER])) continue;
+      const window = bodyWindowFor(c.addr, range);
+      if (!window) continue;
+      approximateScans++;
+      const stats = getStats(window.start, window.windowEnd);
+      if (calculateBody && stats.covered && stats.ret > 0 && ((stats.fmul > 0 && stats.farith > 0) || (stats.mul > 0 && stats.div > 0))) {
+        addReason(c, REASON.PARTIAL_NUMERIC, POINTS[REASON.NUMERIC], { mul:stats.mul, div:stats.div, fmul:stats.fmul, farith:stats.farith, complete:false });
+      }
+      if (updateBody && stats.covered && stats.indcall >= 3 &&
+          boundedVirtualUpdate({ ...operationCode, ...window })) {
+        addReason(c, REASON.VIRTUAL_UPDATE, POINTS[REASON.NUMERIC], { purposeVerified:false, complete:false });
+      }
+      continue;
+    }
     const stats = getStats(range.start, range.end);
     c.stats = stats; c.range = range;
     if (!stats.total) continue;
@@ -1472,7 +1577,9 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   const out = [];
   for (const c of byAddr.values()) {
     if (c.score <= 0) continue;
-    c.confidence = scoreToConfidence(c.score); c.stars = stars(c.confidence);
+    const rankingOnly = c.reasons.reduce((sum, r) =>
+      r.code === REASON.PARTIAL_NUMERIC || r.code === REASON.VIRTUAL_UPDATE ? sum + r.points : sum, 0);
+    c.confidence = scoreToConfidence(c.score - rankingOnly); c.stars = stars(c.confidence);
     c.reasons.sort((a, b) => b.points - a.points); out.push(c);
   }
   out.sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr));

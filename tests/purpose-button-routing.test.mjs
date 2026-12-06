@@ -57,3 +57,28 @@ test('Investigate and Quickstart purpose clicks preserve their preset id through
   assert.match(ui, /compileGoal\(investigation\.query, \{ presetId: investigation\.id \}\)/);
   assert.match(ui, /onClick: \(\) => \{ input\.value = item\.query; runInvestigation\(app, item\); \}/);
 });
+
+test('fixed gameplay operations are independent of translated button text', () => {
+  for (const [id, operation, ja, en] of [
+    ['hp', 'set', 'HPを書き換える処理', 'where HP is written'],
+    ['attack', 'calculate', '攻撃力を決める・書き換える処理', 'where attack power is calculated or written'],
+    ['damage', 'calculate', 'ダメージを計算して適用する処理', 'where damage is calculated and applied'],
+    ['item', 'update', 'アイテム・所持品を増減する処理', 'where inventory items are changed'],
+    ['cooldown', 'check', 'クールダウンを判定する処理', 'where cooldown is checked'],
+    ['speed', 'set', '移動速度を設定する処理', 'where movement speed is set'],
+  ]) {
+    const left = compileGoal(ja, { presetId:id });
+    const right = compileGoal(en, { presetId:id });
+    assert.equal(left.action, operation);
+    assert.equal(right.action, operation);
+    assert.deepEqual(left.goal.expects, right.goal.expects);
+    assert.deepEqual(left.expect, right.expect);
+    assert.deepEqual(left.dataflow, right.dataflow);
+    assert.deepEqual(left.context, right.context);
+    assert.equal(left.event, right.event);
+    assert.equal(left.fixedOperation, operation);
+    assert.equal(compileGoal(ja).fixedOperation, undefined);
+    if (operation === 'calculate') assert.deepEqual(left.expect.calls, []);
+  }
+  assert.equal(compileGoal('ガチャの結果を決める処理', { presetId:'gacha' }).action, 'decide');
+});

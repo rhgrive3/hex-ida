@@ -207,3 +207,75 @@ test('currency-specific expansion leaves unrelated investigation presets unchang
   assert.equal(medal('Wallet::RequestCreditToken'), true);
   assert.equal(medal('Market::LayerTokenMenu'), true);
 });
+
+test('fixed body questions downweight diagnostics without dropping their function', async () => {
+  const {compileGoal} = await import('../js/goalc.js');
+  const region = { vmAddr:0x100n, size:0x1000n };
+  const strings = [{addr:0x8000n,text:'HealthMonitor::getHealth() player is nullptr!'}];
+  const program = {
+    callsCapped:false, refsCapped:false, functionRange:(addr)=>({start:addr,end:null}),
+    callCountOf:()=>0, callersOf:()=>[], calleesOf:()=>[],
+    functionsReferencing:()=>Object.assign([{addr:0x100n,site:0x104n}],{complete:true}),
+  };
+  const run = (goal) => rankCandidates({goal,strings,program,region});
+  const fixed = compileGoal('where HP is written',{presetId:'hp'}).goal;
+  const free = compileGoal('where HP is written').goal;
+  const a = run(fixed).matchedStrings[0];
+  const b = run(free).matchedStrings[0];
+  assert.equal(a.diagFactor, .18);
+  assert.ok(a.effectiveScore < b.effectiveScore);
+  assert.equal(run({...fixed,text:'Check HP LOGS'}).matchedStrings[0].diagFactor,b.diagFactor);
+});
+
+test('a bounded arithmetic observation helps only independently named calculation bodies', async () => {
+  const {compileGoal} = await import('../js/goalc.js');
+  const {KIND,ProgramIndex} = await import('../js/program.js');
+  const {SymbolIndex} = await import('../js/symbols.js');
+  const region = {id:'code',vmAddr:0x100n,size:0x100n,exec:true};
+  const body=0x100n, neighbor=0x140n, unrelated=0x180n, end=0x1c0n;
+  const symbols=new SymbolIndex({
+    funcs:BigUint64Array.of(body,neighbor,unrelated,end),regions:[region],
+  });
+  const kinds=new Uint8Array(64);
+  kinds.set([KIND.FMUL,KIND.FARITH,KIND.RET],0);
+  kinds.set([KIND.FMUL,KIND.LOAD,KIND.RET],16);
+  kinds.set([KIND.FMUL,KIND.FARITH,KIND.RET],32);
+  const makeProgram=(kindsCovered)=>new ProgramIndex({regions:[region],vmAddr:body,kinds,words:kinds.length,kindsCovered},symbols,region);
+  const classOwners=new Map([[body,{primaryOwner:'RangedDamage'}],[neighbor,{primaryOwner:'RangedDamage'}]]);
+  const goal=compileGoal('where damage is calculated and applied',{presetId:'damage'}).goal;
+  const run=(goal,covered=64)=>rankCandidates({goal,symbols,region,program:makeProgram(covered),classOwners,strings:[]}).candidates;
+  const partial=(c)=>c?.reasons.find(r=>r.code==='partial-numeric');
+  const ranked=run(goal);
+  assert.equal(ranked[0].addr,body);
+  assert.equal(partial(ranked[0]).kind,'inference');
+  assert.equal(partial(ranked[0]).detail.complete,false);
+  assert.equal(ranked[0].range,undefined);
+  assert.equal(ranked[0].confidence,run(compileGoal('damage').goal).find(c=>c.addr===body).confidence);
+  assert.equal(partial(ranked.find(c=>c.addr===neighbor)),undefined);
+  assert.ok(!ranked.some(c=>c.addr===unrelated),'arithmetic alone must not create a domain candidate');
+  assert.ok(!run(goal,4).some(partial),'incomplete coverage does not create a body hint');
+  assert.ok(!run(compileGoal('damage').goal).some(partial),'free text is not opted into fixed operations');
+});
+
+test('bounded virtual update observes an argument flow and repeated receiver, not names or fixed slots', async () => {
+  const {boundedVirtualUpdate} = await import('../js/analysis/bounded-virtual-update.js');
+  // Assembled independently with clang AArch64; x24 receiver, slots 104/128.
+  const src=Buffer.from('098f44f82a3540f9e00318aa40013fd60b0340f96c4140f90100194be00318aa80013fd60d0340f9ae3540f9e00318aac0013fd6c0035fd6','hex');
+  const run=(bytes,windowEnd=0x100n+BigInt(src.length))=>boundedVirtualUpdate({bytes,textVa:0x100n,start:0x100n,windowEnd});
+  assert.equal(run(src),true);
+  const replace=(index,word)=>{const b=Buffer.from(src);b.writeUInt32LE(word,index*4);return b;};
+  for (const [index,word] of [
+    [6,0x4b190021], // update uses w1, not the getter's result in w0
+    [6,0x4b000001], // the subtraction always produces zero
+    [6,0x4b0c0001], // the second operand is the just-loaded method pointer
+    [6,0x4bd90001], // reserved shift type
+    [6,0x4b198001], // invalid W-register shift amount
+    [6,0x4b180001], // the second operand aliases the receiver
+    [7,0xaa1903e0], // setter receives a different object
+    [8,0xd63f0181], // unrecognized call
+    [10,0xf94041ae], // rereads another slot
+    [12,0x14000000], // control-flow break in lieu of call
+  ]) assert.equal(run(replace(index,word)),false);
+  assert.equal(run(src,0x110n),false);
+  assert.equal(run(src,0x200n),false);
+});
