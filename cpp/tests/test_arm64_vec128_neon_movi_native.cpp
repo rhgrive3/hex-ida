@@ -134,6 +134,16 @@ int main() {
     decompile_check(words, "q_param_store", true, "unsigned __int128", nullptr);
   }
 
+  // SMOV is a bit extraction followed by sign extension, not an FP conversion.
+  {
+    const uint32_t words[] = {kLdrQ0_X0, 0x4e042c00u, kRet}; // SMOV X0, V0.S[0]
+    decompile_check(words, "smov_q_load", true, "__hex_a64_neon_lane_get");
+  }
+  {
+    const uint32_t words[] = {0x4e142c00u, kRet}; // SMOV X0, V0.S[2]
+    decompile_check(words, "smov_high_q_param", true, "hex_vec128_t");
+  }
+
   // 5. Positive: 128-bit Q load -> Q store.
   {
     const uint32_t words[] = {kLdrQ0_X0, kStrQ0_X1, kRet};

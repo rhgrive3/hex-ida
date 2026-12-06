@@ -1461,8 +1461,15 @@ struct LoweringCtx {
                      vec128_wide[follow_copies(insts, inst_count, val_id)] != 0u) {
             if (b.bits == 32u || b.bits == 64u) {
               arg_buf[argc++] = vec128_extract_scalar_fp(val_id, static_cast<uint8_t>(b.bits), ins.pc, ins.block, depth);
+            } else if (b.bits == 128u && !b.is_aggregate && !b.is_hfa && !b.is_hva) {
+              // AAPCS64 short vectors occupy V registers, not the GP pair
+              // used for unsigned __int128. Preserve the exact payload.
+              const CType vector_ty = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
+              arg_buf[argc++] = builder->make_bit_cast(
+                  vector_ty, vec_u128_operand(val_id, ins.pc, ins.block, depth + 1u), ins.pc, ins.block);
             } else {
-              arg_buf[argc++] = vec_u128_operand(val_id, ins.pc, ins.block, depth + 1u);
+              if (unknown_arg_count) ++*unknown_arg_count;
+              arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
             }
           } else {
             arg_buf[argc++] = build_val_expr(val_id, depth + 1u);
@@ -4843,6 +4850,38 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const IrInst& ins = input.insts[i];
     return ins.dead == 0u && ins.op == OP_NEON_INTRINSIC && is_lowered_neon_tail_subop(ins.subop);
   };
+  // A full Q store or lane read above bit 63 is architectural evidence
+  // that the incoming value cannot be represented by a scalar D parameter.
+  // Never override explicit ABI/TIL/DWARF/user type evidence.
+  uint8_t* q_param_consumer = hex::arena_alloc_zeroed<uint8_t>(
+      scratch_arena, inst_count > 0u ? inst_count : 1u);
+  if (!q_param_consumer) {
+    res.arena_oom = true;
+    res.arena_bytes_used = out_arena.used() - arena_start;
+    return res;
+  }
+  auto mark_q_param = [&](uint32_t raw_id) {
+    const uint32_t id = follow_copies(input.insts, inst_count, raw_id);
+    if (id < inst_count && !input.insts[id].dead &&
+        input.insts[id].op == OP_PARAM &&
+        input.insts[id].reg_class == REG_CLASS_VEC &&
+        input.insts[id].width == 128u) q_param_consumer[id] = 1u;
+  };
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    const IrInst& u = input.insts[i];
+    if (u.dead) continue;
+    if (u.op == OP_MEM_STORE && mem_bytes_of(u) == 16u && !is_elided_callee_store(u)) {
+      mark_q_param(u.src1);
+    } else if (u.op == OP_NEON_INTRINSIC &&
+               (u.subop == IR_NEON_LANE_UMOV || u.subop == IR_NEON_SMOV)) {
+      const uint32_t elem = static_cast<uint32_t>((u.imm >> 8u) & 0xffu);
+      const uint32_t lane = static_cast<uint32_t>(u.imm & 0xffu);
+      if ((elem == 8u || elem == 16u || elem == 32u || elem == 64u) &&
+          (lane + 1u) * elem > 64u && (lane + 1u) * elem <= 128u) {
+        mark_q_param(u.src0);
+      }
+    }
+  }
   auto is_q_param = [&](uint32_t i) -> bool {
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u || ins.op != OP_PARAM || ins.reg_class != REG_CLASS_VEC ||
@@ -4850,7 +4889,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       return false;
     }
     const IrType t = input.types->type_of(i);
-    return t.kind == TypeKind::VEC && t.bit_width == 128u;
+    return (t.kind == TypeKind::VEC && t.bit_width == 128u) ||
+           (q_param_consumer[i] != 0u &&
+            (input.types->source_of(i) == TypeSource::NONE ||
+             input.types->source_of(i) == TypeSource::INFERRED));
   };
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
@@ -4985,6 +5027,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       continue;
     }
 
+    if (u.op == OP_NEON_INTRINSIC &&
+        (u.subop == IR_NEON_LANE_UMOV || u.subop == IR_NEON_SMOV)) {
+      const uint32_t elem = static_cast<uint32_t>((u.imm >> 8u) & 0xffu);
+      const uint32_t lane = static_cast<uint32_t>(u.imm & 0xffu);
+      const uint32_t id = follow_copies(input.insts, inst_count, u.src0);
+      if (!(elem == 8u || elem == 16u || elem == 32u || elem == 64u) ||
+          (lane + 1u) * elem > 128u || id >= inst_count ||
+          ((lane + 1u) * elem > 64u && !vec128_wide[id] && !is_lowered_neon_val(id))) {
+        ++res.unhandled_op_count;
+      }
+    }
     if (u.op == OP_NEON_INTRINSIC &&
         (is_lowered_neon_value_subop(u.subop) || is_lowered_neon_store_subop(u.subop))) {
       if (is_lowered_neon_fp_subop(u.subop) || is_lowered_neon_int_subop(u.subop) || is_lowered_neon_tail_subop(u.subop)) continue;
