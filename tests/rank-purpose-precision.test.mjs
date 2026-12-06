@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { goalFromPreset } from '../js/goals.js';
+import { createContextOnlyOwnerCheck } from '../js/purpose-scope.js';
 import { prepareRankContext, rankCandidates, REASON } from '../js/rank.js';
 
 const LEDGER = 0x100n;
@@ -143,4 +144,66 @@ test('lexical callback owner terms are weak, not equivalent to the storage owner
     assert.equal(explicit.get(DISPLAY), explicit.get(LEDGER));
     assert.equal(explicit.get(BRIDGE), explicit.get(LEDGER));
   }
+});
+
+test('transport frames and presentation layers supply context, not a storage owner identity', () => {
+  const goal = goalFromPreset('money');
+  const entries = [[HELPER, 'WalletLedger::setCurrency(int)']];
+  const classOwners = new Map([
+    [LEDGER, {primaryOwner:'Budget::CurrencyLedger'}],
+    [BRIDGE, {primaryOwner:'Api::RequestCreditCurrency'}],
+    [DISPLAY, {primaryOwner:'Market::LayerCurrencyMenu'}],
+    [LOG, {primaryOwner:'Budget::LayerCurrencyLedger'}],
+    [HELPER, {primaryOwner:'Api::CreditCurrencyResponse'}],
+  ]);
+  const result = (g) => fixture(g, entries, {classOwners});
+  const get = (rows, address, code=REASON.CLASS_OWNER) => rows.find(c => c.addr === address).reasons.find(r => r.code === code);
+  const general = result(goal);
+  assert.ok(get(general, BRIDGE).points < get(general, LEDGER).points);
+  assert.ok(get(general, DISPLAY).points < get(general, LEDGER).points);
+  assert.equal(get(general, LOG).points, get(general, LEDGER).points, 'a layer may simply be a storage layer');
+  assert.equal(get(general, BRIDGE, REASON.STORE).points, get(general, LEDGER, REASON.STORE).points, 'independent body evidence is preserved');
+  assert.ok(get(general, HELPER, REASON.NAME).points > 0, 'a named body operation remains evidence inside a response class');
+  for (const text of ['API request for currency', 'currency serialization', '通貨パケット']) {
+    const request = result({...goal, text});
+    assert.equal(get(request, BRIDGE).points, get(request, LEDGER).points);
+  }
+  for (const text of ['display currency', 'render currency', '通貨メニュー']) {
+    const presentation = result({...goal, text});
+    assert.equal(get(presentation, DISPLAY).points, get(presentation, LEDGER).points);
+  }
+});
+
+test('advertising inventory is integration scope but ordinary inventory is not', () => {
+  const goal = goalFromPreset('money');
+  const entries = [[BRIDGE,'-[AdInventory onRevenue:currency:]'],[LEDGER,'-[RewardInventory setCurrency:]']];
+  const result = fixture(goal,entries,{program:false});
+  assert.equal(result.find(x=>x.addr===BRIDGE).reasons[0].detail.role,'non-value');
+  assert.notEqual(result.find(x=>x.addr===LEDGER).reasons[0].detail.role,'non-value');
+  const explicit = fixture({...goal,text:'advertising inventory currency'},entries,{program:false});
+  assert.notEqual(explicit.find(x=>x.addr===BRIDGE).reasons[0].detail.role,'non-value');
+});
+
+test('a domain response is not a wire frame, while a wire DTO may describe state', () => {
+  const goal = goalFromPreset('money');
+  const candidates = fixture(goal, [], {program:false, classOwners:new Map([
+    [LEDGER, {primaryOwner:'Physics::CurrencyCollisionResponse'}],
+    [BRIDGE, {primaryOwner:'Service::ResponseCurrencyState'}],
+    [DISPLAY, {primaryOwner:'Wallet::RequestCurrencyBalance'}],
+    [HELPER, {primaryOwner:'Transport::CurrentCurrencyResponse'}],
+  ])});
+  const score = addr => candidates.find(c => c.addr === addr).reasons.find(r => r.code === REASON.CLASS_OWNER).points;
+  assert.ok(score(LEDGER) > score(BRIDGE));
+  assert.ok(score(LEDGER) > score(DISPLAY));
+  assert.ok(score(LEDGER) > score(HELPER));
+});
+
+test('currency-specific expansion leaves unrelated investigation presets unchanged', () => {
+  const score = createContextOnlyOwnerCheck(goalFromPreset('score'));
+  assert.equal(score('Transport::GetScoreResponse'), false);
+  assert.equal(score('Display::LayerScorePopup'), false);
+  assert.equal(score('Game::Score::collect::lambda::Adapter'), true);
+  const medal = createContextOnlyOwnerCheck(goalFromPreset('medal'));
+  assert.equal(medal('Wallet::RequestCreditToken'), true);
+  assert.equal(medal('Market::LayerTokenMenu'), true);
 });
