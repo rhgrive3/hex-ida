@@ -62,3 +62,19 @@ test('a magic division cut for size still counts as a written divisor', () => {
   assert.ok(def, 'a cut definition keeps its expression');
   assert.match(render(def), /\/ 1000\b/, render(def));
 });
+
+test('a 32-bit sign fix folds when the W-register shift was cut for size', () => {
+  // Eight adds make the `asr w9` definition too large, so it is cut and keeps uxt32 outside.
+  const pre = Array.from({ length: 8 }, (_, i) => `add w8, w8, w${1 + (i % 7)}`);
+  const model = modelOf([
+    ...pre,
+    'mov w10, #0x4dd3', 'movk w10, #0x1062, lsl #16', 'smull x9, w8, w10',
+    'lsr x10, x9, #63', 'lsr x9, x9, #32', 'asr w9, w9, #6', 'add w0, w9, w10', 'ret',
+  ]);
+  const vg = buildValues(model);
+  const asr = vg.defs.get(13).x9;
+  assert.ok(asr.k === 'reg' && asr.cutDef, 'the asr definition is cut for size');
+  const out = vg.defs.get(14).x0;
+  const text = render(out.k === 'reg' && out.cutDef ? out.cutDef : out);
+  assert.match(text, /\/ 1000\b/, text);
+});

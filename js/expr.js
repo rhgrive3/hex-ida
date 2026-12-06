@@ -1526,7 +1526,7 @@ export function foldMagic(n, depth, memo = new Map()) {
 
   if (n.k === 'bin') {
     if (n.op === 'add') {
-      const fixed = signFix(n.a, n.b) || signFix(n.b, n.a);
+      const fixed = signFix(n.a, n.b, n.bits) || signFix(n.b, n.a, n.bits);
       if (fixed) { memo.set(n, fixed); return fixed; }
     }
     const a = foldMagic(n.a, d, memo), b = foldMagic(n.b, d, memo);
@@ -1584,12 +1584,13 @@ function stripPatternUxt32(n) {
 }
 
 /** `(X >> s) + (X >>> 63)` の形なら、X を割り算として読み直す。 */
-function signFix(shifted, signBit) {
+function signFix(shifted, signBit, addBits) {
   shifted = stripPatternUxt32(shifted);
   signBit = stripPatternUxt32(signBit);
   // A register cut for size still holds its definition; keep width conversions intact.
   if (signBit?.k === 'reg' && signBit.cutDef) signBit = signBit.cutDef;
-  if (shifted?.k === 'reg' && shifted.cutDef) shifted = shifted.cutDef;
+  // A 32-bit add ignores the upper half, so the zero extension of a W-register write does not matter there.
+  if (shifted?.k === 'reg' && shifted.cutDef) shifted = addBits === 32 ? stripPatternUxt32(shifted.cutDef) : shifted.cutDef;
   if (!shifted || !signBit) return null;
   if (shifted.k !== 'bin' || (shifted.op !== 'sar' && shifted.op !== 'mul')) return null;
   if (signBit.k !== 'bin' || signBit.op !== 'shr') return null;
