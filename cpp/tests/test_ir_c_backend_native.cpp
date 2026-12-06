@@ -2930,7 +2930,9 @@ static void test_call_ret_vec128_and_hva_positive_and_fail_closed() {
     CHECK(res.ok);
     CHECK(res.unhandled_op_count == 0u);
     CHECK(std::strstr(res.printed.text, "extern uint64_t sub_40000();") != nullptr);
-    CHECK(std::strstr(res.printed.text, "((unsigned __int128 (*)(void))sub_40000)()") != nullptr);
+    // The callee returns in q0, so it is called as returning hex_vec128_t, not an X pair.
+    CHECK(std::strstr(res.printed.text, "((hex_vec128_t (*)(void))sub_40000)()") != nullptr);
+    CHECK(std::strstr(res.printed.text, "unsigned __int128 (*)") == nullptr);
     CHECK(std::strstr(res.printed.text, "__hex_a64_store_q(") != nullptr);
   }
 
@@ -2983,8 +2985,8 @@ static void test_call_ret_vec128_and_hva_positive_and_fail_closed() {
     CHECK(res.unhandled_op_count == 0u);
     CHECK(std::strstr(res.printed.text, "hex_ret_v128x2_t") != nullptr);
     CHECK(std::strstr(res.printed.text, "((hex_ret_v128x2_t (*)(void))sub_40100)()") != nullptr);
-    CHECK(std::strstr(res.printed.text, ".v0;") != nullptr);
-    CHECK(std::strstr(res.printed.text, ".v1;") != nullptr);
+    CHECK(std::strstr(res.printed.text, "__ret_1.v0 }") != nullptr);
+    CHECK(std::strstr(res.printed.text, "__ret_1.v1 }") != nullptr);
   }
 
   // 3) Negative fail-closed: BL; STR Q4, [X0] (v4 outside v0..v3) must fail closed.

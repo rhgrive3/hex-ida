@@ -1062,13 +1062,13 @@ class CPrinter {
             "#endif\n");
       }
       if (func.arm64_ret_typedef_mask & kRetTypedefV128x2) {
-        emit_c("#ifndef HEX_A64_RET_V128X2\n#define HEX_A64_RET_V128X2\ntypedef struct { unsigned __int128 v0; unsigned __int128 v1; } hex_ret_v128x2_t;\n#endif\n");
+        emit_c("#ifndef HEX_A64_RET_V128X2\n#define HEX_A64_RET_V128X2\ntypedef struct { hex_vec128_t v0; hex_vec128_t v1; } hex_ret_v128x2_t;\n#endif\n");
       }
       if (func.arm64_ret_typedef_mask & kRetTypedefV128x3) {
-        emit_c("#ifndef HEX_A64_RET_V128X3\n#define HEX_A64_RET_V128X3\ntypedef struct { unsigned __int128 v0; unsigned __int128 v1; unsigned __int128 v2; } hex_ret_v128x3_t;\n#endif\n");
+        emit_c("#ifndef HEX_A64_RET_V128X3\n#define HEX_A64_RET_V128X3\ntypedef struct { hex_vec128_t v0; hex_vec128_t v1; hex_vec128_t v2; } hex_ret_v128x3_t;\n#endif\n");
       }
       if (func.arm64_ret_typedef_mask & kRetTypedefV128x4) {
-        emit_c("#ifndef HEX_A64_RET_V128X4\n#define HEX_A64_RET_V128X4\ntypedef struct { unsigned __int128 v0; unsigned __int128 v1; unsigned __int128 v2; unsigned __int128 v3; } hex_ret_v128x4_t;\n#endif\n");
+        emit_c("#ifndef HEX_A64_RET_V128X4\n#define HEX_A64_RET_V128X4\ntypedef struct { hex_vec128_t v0; hex_vec128_t v1; hex_vec128_t v2; hex_vec128_t v3; } hex_ret_v128x4_t;\n#endif\n");
       }
       if (func.arm64_fp_to_int_helper) {
         // Value semantics only: FPSR/FPCR exception side effects are not

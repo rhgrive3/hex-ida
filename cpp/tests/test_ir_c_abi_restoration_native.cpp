@@ -803,7 +803,7 @@ static void test_hex_vec128_typedef_and_aarch64_q0_abi() {
   const char* c = res.printed.text;
   CHECK(c != nullptr && res.printed.text_len > 0u);
   CHECK(contains_str(c, "typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));"));
-  CHECK(contains_str(c, "hex_vec128_t sub_1000(unsigned __int128"));
+  CHECK(contains_str(c, "hex_vec128_t sub_1000(hex_vec128_t"));
 
   // Real AArch64 GCC ABI verification: hex_vec128_t returns in q0 (not x0/x1)
   AbiTempFiles tmp;
@@ -1183,7 +1183,9 @@ static void test_128bit_q_callee_spill_elided_before_q_validation() {
     CHECK(res.ok);
     CHECK(res.unhandled_op_count == 0u);
     CHECK(validate_ir_v2_c_output(res).ok);
-    CHECK(contains_str(res.printed.text, "unsigned __int128 fa1"));
+    // q0 crosses the boundary as hex_vec128_t; the body keeps the bits as unsigned __int128.
+    CHECK(contains_str(res.printed.text, "hex_vec128_t fa1_q"));
+    CHECK(contains_str(res.printed.text, "unsigned __int128 fa1 = "));
     CHECK(contains_str(res.printed.text, "__hex_a64_store_q("));
   }
 }

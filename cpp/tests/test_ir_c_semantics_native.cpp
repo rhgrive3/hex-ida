@@ -223,7 +223,14 @@ int main() {
   const uint32_t ins_element_extract[] = {0x9e670001u, 0x6e0c0420u, 0x0e0c3c00u, 0xd65f03c0u};
   const uint32_t upper_move[] = {0x9eaf0000u, 0x9eae0000u, 0xd65f03c0u}; // fmov v0.d[1],x0; fmov x0,v0.d[1]
   const uint32_t umov_livein[] = {0x4e183c00u, 0xd65f03c0u};
-  decompile(umov_livein, "umov_livein", false);
+  // umov x0, v0.d[1] of the live-in q0: the parameter is hex_vec128_t, which
+  // AAPCS64 passes in q0. unsigned __int128 would be passed in x0/x1.
+  const std::string umov_livein_c = decompile(umov_livein, "umov_livein");
+  if (umov_livein_c.find("umov_livein(hex_vec128_t ") == std::string::npos ||
+      umov_livein_c.find("(unsigned __int128 ") != std::string::npos) {
+    std::fprintf(stderr, "umov_livein: Q parameter is not hex_vec128_t\n%s\n", umov_livein_c.c_str());
+    std::abort();
+  }
   const uint32_t smov_x[] = {0x9e670000u, 0x4e072c00u, 0xd65f03c0u};  // fmov d0,x0; smov x0,v0.b[3]
   const uint32_t smov_w_to_x[] = {0x9e670000u, 0x0e072c00u, 0x91000400u, 0xd65f03c0u};  // smov w0; add x0,#1
   const uint32_t smov_livein[] = {0x4e072c00u, 0xd65f03c0u};

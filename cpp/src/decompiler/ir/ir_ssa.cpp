@@ -4301,8 +4301,6 @@ HexStatus build_arm64_ssa(
               if (!prove(prove, vector, d.aux2, d.aux, 0u, &proof)) {
                 // No scalar origin: read the lane from the vector value itself.
                 if (d.aux == 0u || (d.aux2 % d.aux) != 0u || vector >= out->num_insts) return HEX_ERR_UNSUPPORTED;
-                // A live-in Q register has no C parameter type with the AAPCS64 vector ABI.
-                if (out->insts[vector].op == OP_PARAM) return HEX_ERR_UNSUPPORTED;
                 IrInst lane = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
                 lane.reg_class = REG_CLASS_GP;
                 lane.subop = IR_NEON_LANE_UMOV;

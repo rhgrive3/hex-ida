@@ -1714,6 +1714,11 @@ struct LoweringCtx {
             uint8_t& known = self_fp_widths[k];
             if (known == 0u) known = width;
             else if (known != width) known = 255u;
+            // A Q parameter is declared hex_vec128_t; pass the body's bits as that type.
+            if (width == 128u && arg->type.kind == CTYPE_UINT) {
+              arg_buf[gp + k] = builder->make_bit_cast(
+                  CType::custom(hex::StringView("hex_vec128_t", 12u), 128u), arg_buf[gp + k], ins.pc, ins.block);
+            }
           }
         }
       }
@@ -5312,7 +5317,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               plan.piece_count = 1u;
               plan.elem_bits = 128u;
               plan.elem_type = CType::u(128u);
-              plan.call_ret_type = plan.elem_type;
+              // The callee returns in q0: declare it with a vector type, not an X pair.
+              plan.call_ret_type = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
               plan.piece_ids[0] = fp_ids[0];
               materialized[fp_ids[0]] = 1u;
               upgraded_var_types[fp_ids[0]] = plan.elem_type;
@@ -5809,7 +5815,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         stmt = builder.make_assign(lhs, call_e, CASSIGN_EQ, ins.pc, b);
       } else if (rp.kind == kRetPlanSingleFp || rp.kind == kRetPlanVec128) {
         CExpr* lhs = lctx.make_var_for_inst(rp.piece_ids[0], ins.pc, b);
-        stmt = builder.make_assign(lhs, call_e, CASSIGN_EQ, ins.pc, b);
+        CExpr* rhs = (rp.kind == kRetPlanVec128) ? builder.make_bit_cast(rp.elem_type, call_e, ins.pc, b) : call_e;
+        stmt = builder.make_assign(lhs, rhs, CASSIGN_EQ, ins.pc, b);
       } else if (rp.kind != kRetPlanNone) {
         char rnb[32];
         const char* rpre = "__ret_";
@@ -5831,9 +5838,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           char fnb[4];
           fnb[0] = (rp.kind == kRetPlanGpMulti) ? 'r' : ((rp.kind == kRetPlanHvaV128) ? 'v' : 'f');
           fnb[1] = static_cast<char>('0' + p);
+          // HVA members are hex_vec128_t (q0..q3); the body keeps unsigned __int128.
+          const bool hva_v128 = rp.kind == kRetPlanHvaV128;
+          const CType fty = hva_v128 ? CType::custom(hex::StringView("hex_vec128_t", 12u), 128u) : rp.elem_type;
           CExpr* fld = builder.make_field(
               builder.make_var(ret_nm, rp.call_ret_type, ins.pc, b),
-              builder.clone_str(hex::StringView(fnb, 2u)), false, rp.elem_type, ins.pc, b);
+              builder.clone_str(hex::StringView(fnb, 2u)), false, fty, ins.pc, b);
+          if (hva_v128) fld = builder.make_bit_cast(rp.elem_type, fld, ins.pc, b);
           blk_stmts[b][blk_stmt_written[b]++] = builder.make_assign(
               lctx.make_var_for_inst(pid, ins.pc, b), fld, CASSIGN_EQ, ins.pc, b);
         }
@@ -6503,6 +6514,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
   }
 
+  // A Q-register parameter crosses the function boundary as hex_vec128_t, which
+  // AAPCS64 passes in q0..q7. unsigned __int128 would be passed in an X pair.
+  // The body keeps its unsigned __int128 view in a local copy of the bits.
+  auto is_vec128_param = [&](uint32_t idx) -> bool {
+    return idx < inst_count && input.insts[idx].op == OP_PARAM &&
+           input.insts[idx].reg_class == REG_CLASS_VEC && input.insts[idx].width == 128u;
+  };
+  for (uint32_t i = 0u; i < name_table.var_count; ++i) {
+    const IrVarNameEntry& ve = name_table.vars[i];
+    if (ve.kind == IR_VAR_PARAM && is_vec128_param(ve.inst_idx)) ++local_count;
+  }
   CDecl* params = (param_count > 0u) ? builder.alloc_zero<CDecl>(param_count) : nullptr;
   CDecl* locals = (local_count > 0u) ? builder.alloc_zero<CDecl>(local_count) : nullptr;
   if ((param_count > 0u && !params) || (local_count > 0u && !locals)) {
@@ -6526,7 +6548,23 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const uint32_t blk = (idx < inst_count) ? input.insts[idx].block : kNoVal;
     const hex::StringView nm(ve.final_name, ve.final_name_len);
 
-    if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
+    if (ve.kind == IR_VAR_PARAM && is_vec128_param(idx) &&
+        ty.ptr_depth == 0u && ty.kind == CTYPE_UINT && ty.width_bits == 128u) {
+      const CType vty = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
+      char qb[96];
+      uint32_t qn = 0u;
+      for (; qn < nm.size() && qn + 3u < sizeof(qb); ++qn) qb[qn] = nm.data()[qn];
+      qb[qn++] = '_'; qb[qn++] = 'q';
+      if (name_table_has_name(&name_table, qb, qn)) {
+        ++res.unhandled_op_count;
+        params[pi++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, true);
+        continue;
+      }
+      const hex::StringView qname = builder.clone_str(hex::StringView(qb, qn));
+      params[pi++] = builder.make_decl(qname, vty, nullptr, {}, pc, blk, true);
+      CExpr* bits = builder.make_bit_cast(ty, builder.make_var(qname, vty, pc, blk), pc, blk);
+      locals[li++] = builder.make_decl(nm, ty, bits, {}, pc, blk, false);
+    } else if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
       params[pi++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, true);
     } else if (ve.kind == IR_VAR_LOCAL && idx < inst_count &&
                materialized[idx] != 0u) {
@@ -6841,7 +6879,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       scan_stmt(scan_stmt, res.structurer.root_block, 0u, need_vec64, need_vec128);
     }
     func_ast.arm64_vec64_typedef = need_vec64;
-    func_ast.arm64_vec128_typedef = need_vec128;
+    func_ast.arm64_vec128_typedef =
+        need_vec128 || (ret_typedef_mask & (kRetTypedefV128x2 | kRetTypedefV128x3 | kRetTypedefV128x4)) != 0u;
   }
   func_ast.name = builder.clone_str(hex::StringView(name_table.func_name, name_table.func_name_len));
   if (ret_is_void) {
