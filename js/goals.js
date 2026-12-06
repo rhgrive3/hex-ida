@@ -565,6 +565,13 @@ export function matchField(goal, name) {
   const norm = normalizeFieldName(name);
   if (!norm) return null;
   const role = fieldRole(name);
+  if (goal.literalLabel) {
+    const m = goal.strong?.[0]?.exec(norm);
+    if (!m) return null;
+    const exact = m[0] === norm;
+    return { score:exact?1.2:1, term:goal.literalLabel, exact, role, literal:true, sequence:!exact,
+      words:false, exactTier:exact?'normalized':null, isPluralMatch:false };
+  }
   const vocab = Object.hasOwn(FIELD_VOCAB, goal.id) ? FIELD_VOCAB[goal.id] : null;
   let best = null;
   /*
@@ -766,7 +773,19 @@ export function accessorKind(sel, fieldName) {
   return null;
 }
 
-export function goalById(id) { return GOALS.find((g) => g.id === id) || null; }
+// Scoped presets are explicit investigations, not extra automatic categories.
+const BATTLE_FUNDS_GOAL = {
+    id: 'battle-money', ja: '戦闘中のお金', en: 'Battle funds', icon: '🪙',
+    scopedTerms: true,
+    strong: [/\b(?:battle|combat|in[ -]match) (?:funds?|cash|money|currency)\b/i,
+      /\b(?:defeat|kill|deploy|spawn|enemy|unit)\b[^.!?]{0,28}\b(?:money|cash|funds?)\b/i,
+      /(?:敵|撃破|出撃|配備|戦闘|バトル)[^。！？]{0,18}(?:所持金|お金|資金)|戦闘資金/],
+    weak: [/\bmoney\b/i, /\bcash\b/i, /\bcash[ -]?back\b/i, /\bafford\w*\b/i, /所持金|お金|キャッシュバック|資金/],
+    avoid: [/\b(?:premium|payment|billing|subscription|checkout|membership|telemetry)\b/i,
+      /課金|決済|プレミアム|会員/],
+    expects: { numeric:true, store:true, compare:true },
+  };
+export function goalById(id) { return id === BATTLE_FUNDS_GOAL.id ? BATTLE_FUNDS_GOAL : GOALS.find((g) => g.id === id) || null; }
 
 export function goalLabel(goal) {
   if (!goal) return '';
@@ -866,11 +885,31 @@ export function isIdentifierLikeQuery(raw) {
  * 自由入力から目的を組み立てる。
  * 既存のプリセットに強く当てはまるならそれを使い、なければ自由目的として扱う。
  */
+function quotedGoal(raw) {
+  const pair = /^(?:"([^"\n]+)"|「([^」\n]+)」|“([^”\n]+)”)$/u.exec(raw);
+  const literalLabel = pair?.slice(1).find(Boolean)?.trim();
+  if (!literalLabel || literalLabel.length < 2 || literalLabel.length > 96) return null;
+  const escape = (str) => str.replace(/[.*+?^$${}()|[\]\\]/g, '\\$&');
+  // Product or resource names must match as a unit. Let compiler separators
+  // (including camelCase normalization) differ without matching a substring
+  // of an unrelated English identifier. Don't widen CJK labels into tokens.
+  const asciiWords = /^[A-Za-z0-9]+(?:[ _-]+[A-Za-z0-9]+)*$/.test(literalLabel);
+  const strong = asciiWords
+    ? [new RegExp('\\b' + literalLabel.split(/[ _-]+/).map(escape).join('[ _-]*') + '\\b','i')]
+    : [new RegExp(escape(literalLabel),'iu')];
+  return { id:'free', text:raw, ja:literalLabel, en:literalLabel, literalLabel,
+    free:true, isPreset:false, strong, weak:[], extraTerms:[], expects:{} };
+}
+
 export function parseGoal(text) {
   const raw = String(text || '').trim();
   if (!raw) return null;
+  const literal = quotedGoal(raw);
+  if (literal) return literal;
 
   // プリセットの語が入っていれば、その目的として扱う（期待する命令の形まで使える）
+  const battleFunds = /(?:戦闘中|バトル中|試合中)[^。！？]{0,18}(?:お金|所持金|資金)|\b(?:battle|combat|in[ -]match) (?:funds?|cash|money|currency)\b/i.test(raw);
+  if (battleFunds) return { ...goalFromPreset('battle-money'), text:raw };
   let best = null;
   for (const g of GOALS) {
     const blocked = avoidSpans(g, raw);
@@ -1328,6 +1367,12 @@ function textQualityMultiplier(s, isNonAscii = undefined) {
 export function matchText(goal, text, precomputed = null) {
   if (!goal || typeof text !== 'string') return null;
   const s = text;
+  if (goal.id === 'battle-money') {
+    const subject = normalizeIdentifierBoundaries(s);
+    const accountRole = /\b(?:premium|payment|billing|subscription|checkout|membership|wallet|telemetry|login|shop|analytics|ads?)\b|課金|決済|プレミアム|会員/i;
+    const encounterRole = /\b(?:battle|combat|in[ -]match|deploy|spawn|enemy)\b|戦闘|バトル|撃破|出撃|配備/i;
+    if(accountRole.test(subject)&&!encounterRole.test(subject))return null;
+  }
   if (precomputed) {
     if (precomputed.excluded) return null;
   } else if (isExcludedText(s)) {

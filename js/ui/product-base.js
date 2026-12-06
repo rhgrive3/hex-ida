@@ -1235,7 +1235,7 @@ function renderInvestigate(app, router, route = null, routeContext = {}) {
   const form = h('form', 'ui-goal-form');
   const input = h('input', 'ui-command-input');
   input.type = 'search';
-  input.placeholder = text('例: 戦闘終了時に経験値が増える場所', 'e.g. where experience increases after a battle');
+  input.placeholder = text('例: 経験値が増える場所、または「名前」', 'e.g. where experience increases, or “name in quotes”');
   input.autocomplete = 'off'; input.autocapitalize = 'off'; input.spellcheck = false;
   const submit = uiButton(text('調べる', 'Investigate'), { cls: 'ui-primary-action' });
   submit.type = 'submit';
@@ -1267,6 +1267,7 @@ function renderInvestigate(app, router, route = null, routeContext = {}) {
     { id: 'attack', label: text('攻撃力', 'Attack power'), query: text('攻撃力を決める・書き換える処理', 'where attack power is calculated or written') },
     { id: 'damage', label: text('ダメージ計算', 'Damage calculation'), query: text('ダメージを計算して適用する処理', 'where damage is calculated and applied') },
     { id: 'money', label: text('所持金・コイン', 'Money / coins'), query: text('所持金・コインを増減する処理', 'where money or coins are changed') },
+    { id: 'battle-money', label: text('戦闘中のお金', 'Battle funds'), query: text('戦闘中のお金を増減する処理', 'where battle funds are changed') },
     { id: 'item', label: text('アイテム・所持品', 'Items / inventory'), query: text('アイテム・所持品を増減する処理', 'where inventory items are changed') },
     { id: 'score', label: text('スコア', 'Score'), query: text('スコアが増える処理', 'where score increases') },
     { id: 'medal', label: text('メダル', 'Medals'), query: text('メダルの所持数が増える処理', 'where the medal count increases') },

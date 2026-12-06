@@ -11,7 +11,7 @@ const TRANSPORT_TAIL_RE = / (?:request|response)$/;
 const TRANSPORT_VERB_RE = /^(?:get|set|update|fetch|post|send|receive|submit|delete|create) /;
 const TRANSPORT_NAMESPACE_RE = /\b(?:api|network|protocol|transport|wire|rpc|http)\b/;
 const DISPLAY_LAYER_SCOPE_RE = /^layer (?:list|menu|screen|popup) [a-z]|^layer .+ (?:shop|menu|screen|popup|hud|view)$/;
-const CURRENCY_GOALS = new Set(['money', 'medal']);
+const CURRENCY_GOALS = new Set(['money', 'medal', 'battle-money']);
 const STORAGE_SCOPE_RE = / (?:ledger|repository|storage|database)$/;
 const EXTERNAL_ERROR_SCOPE_RE = /^(?:marketing ads?|ad network|advertising|ads?|billing|in app purchase) (?:error|exception|diagnostic)(?: |$)/;
 

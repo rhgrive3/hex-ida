@@ -24,7 +24,7 @@
  *   3. ここで出す語は「手がかり」であって「正解」ではない。証明は命令が行う。
  */
 
-import { GOALS, goalFromPreset, parseGoal, expandTerms, SINGLE_CHAR_CJK_CONCEPTS, isIdentifierLikeQuery } from './goals.js';
+import { goalById, goalFromPreset, parseGoal, expandTerms, SINGLE_CHAR_CJK_CONCEPTS, isIdentifierLikeQuery } from './goals.js';
 import { pick } from './i18n.js';
 
 /* ── 動き（ACTION） ─────────────────────────────────────────
@@ -58,7 +58,7 @@ const CALCULATE_ACTION = { id: 'calculate', ja: '計算する', en: 'calculates'
 const UPDATE_ACTION = { id: 'update', ja: '増減する', en: 'changes' };
 const FIXED_OPERATIONS = new Map([
   ['hp', 'set'], ['attack', 'calculate'], ['damage', 'calculate'],
-  ['item', 'update'], ['cooldown', 'check'], ['speed', 'set'],
+  ['item', 'update'], ['battle-money', 'update'], ['cooldown', 'check'], ['speed', 'set'],
 ]);
 
 /* ── できごと（EVENT） ──────────────────────────────────────── */
@@ -196,11 +196,13 @@ export function compileGoal(text, { presetId } = {}) {
   if (presetId != null && !preset) throw new RangeError('Unknown goal preset: ' + presetId);
   const raw = String(text || preset?.text || '').trim();
 
+  const parsedGoal = preset || parseGoal(raw);
+  const literal = parsedGoal?.literalLabel;
   const fixedOperation = FIXED_OPERATIONS.get(presetId);
   const action = fixedOperation === 'calculate' ? CALCULATE_ACTION
     : fixedOperation === 'update' ? UPDATE_ACTION
-    : ACTIONS.find((a) => fixedOperation ? a.id === fixedOperation : a.re.test(raw)) || null;
-  const event = fixedOperation ? null : EVENTS.find((e) => e.re.test(raw)) || null;
+    : literal ? null : ACTIONS.find((a) => fixedOperation ? a.id === fixedOperation : a.re.test(raw)) || null;
+  const event = fixedOperation || literal ? null : EVENTS.find((e) => e.re.test(raw)) || null;
 
   /* ── 実体 ── */
   const entityTerms = [];
@@ -210,17 +212,17 @@ export function compileGoal(text, { presetId } = {}) {
     if (!entityTerms.some((x) => x.toLowerCase() === s.toLowerCase())) entityTerms.push(s);
   };
 
-  const parsedGoal = preset || parseGoal(raw);
   let entityGoal = parsedGoal && !parsedGoal.free
-    ? (GOALS.find((g) => g.id === parsedGoal.id) || null)
+    ? goalById(parsedGoal.id)
     : null;
   for (const extra of ENTITY_EXTRA) {
-    if (preset || !extra.re.test(raw)) continue;
+    if (preset || literal || parsedGoal?.scopedTerms || !extra.re.test(raw)) continue;
     for (const t of extra.terms) pushTerm(t);
-    if (!entityGoal && extra.goal) entityGoal = GOALS.find((g) => g.id === extra.goal) || null;
+    if (!entityGoal && extra.goal) entityGoal = goalById(extra.goal);
   }
   // A fixed button supplies its entity by ID, not by matching translated copy.
-  const expanded = preset ? [] : expandTerms(raw);
+  const expanded = preset || literal || parsedGoal?.scopedTerms ? [] : expandTerms(raw);
+  if (literal) pushTerm(literal);
   for (const t of expanded) {
     if (t.weight >= 1) pushTerm(t.word);
   }
@@ -245,7 +247,7 @@ export function compileGoal(text, { presetId } = {}) {
   const missing = [];
   if (raw.length < 2 && !SINGLE_CHAR_CJK_CONCEPTS.has(raw)) missing.push('text');
   if (!entityTerms.length) missing.push('entity');
-  if (!action) missing.push('action');
+  if (!action && !literal) missing.push('action');
 
   const expect = expectationOf(action ? action.id : null, entityGoal ? entityGoal.id : null);
 
@@ -267,7 +269,7 @@ export function compileGoal(text, { presetId } = {}) {
       const lower = String(mergedExtraTerms[i]?.word || '').toLowerCase();
       if (!seenTerm.has(lower)) seenTerm.set(lower, i);
     }
-    for (const term of entityTerms) {
+    for (const term of literal || parsedGoal?.scopedTerms ? [] : entityTerms) {
       const lower = term.toLowerCase();
       if (seenTerm.has(lower)) {
         const idx = seenTerm.get(lower);
@@ -335,6 +337,7 @@ function plainWord(re) {
 /* プリセットごとの、確実に使える探し語。正規表現から取り出せないものを補う。 */
 const GOAL_TERMS = {
   hp: ['hp', 'health', 'life', '体力'],
+  'battle-money': ['battle money', 'combat funds', 'money', 'cash', 'お金', '所持金'],
   attack: ['attack', 'atk', 'power', '攻撃'],
   defense: ['defense', 'def', 'armor', '防御'],
   damage: ['damage', 'dmg', 'ダメージ'],

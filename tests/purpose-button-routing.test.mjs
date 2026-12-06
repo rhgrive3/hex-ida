@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { compileGoal } from '../js/goalc.js';
-import { matchField, matchName } from '../js/goals.js';
+import { GOALS, matchField, matchName } from '../js/goals.js';
 
 test('a fixed purpose chooses its entity by id, not competing translated words', () => {
   const ambiguous = 'クールダウン・移動速度を判定する処理';
@@ -81,4 +81,41 @@ test('fixed gameplay operations are independent of translated button text', () =
     if (operation === 'calculate') assert.deepEqual(left.expect.calls, []);
   }
   assert.equal(compileGoal('ガチャの結果を決める処理', { presetId:'gacha' }).action, 'decide');
+});
+
+test('battle funds is an explicit scope, without importing general wallet vocabulary', () => {
+  assert.ok(!GOALS.some(g=>g.id==='battle-money'),'scoped goals must not participate in automatic overview budgets');
+  for (const text of ['戦闘中のお金','where battle funds are changed','in-match cash']) {
+    const q=compileGoal(text);
+    assert.equal(q.goal.id,'battle-money');
+    assert.equal(q.goal.extraTerms.length,0);
+    assert.equal(matchName(q.goal,'GoldMembershipResult'),null);
+    assert.equal(matchName(q.goal,'PremiumWalletAmount'),null);
+    assert.ok(matchName(q.goal,'combatMoneyBalance'));
+    for (const name of ['loginMoneyCheck','Shop::walletMoney','Telemetry::getMoney','PremiumMoneyCheckout'])
+      assert.equal(matchName(q.goal,name),null,name);
+    assert.ok(matchName(q.goal,'combatMoneyBalance').score>matchName(q.goal,'formatMoneyForLocale').score);
+    assert.ok(matchName(q.goal,'grantCashback'));
+  }
+  for (const text of ['money','coins','wallet']) assert.equal(compileGoal(text).goal.id,'money');
+  const fixed=compileGoal('where battle funds are changed',{presetId:'battle-money'});
+  assert.equal(fixed.action,'update');
+});
+
+test('explicit resource names are matched as phrases, not separate words or fuzzy fields', () => {
+  const q=compileGoal('"Supply Shard"');
+  assert.deepEqual(q.entity.terms,['Supply Shard']);
+  assert.equal(q.goal.id,'free');
+  assert.deepEqual(q.goal.extraTerms,[]);
+  assert.equal(q.missing.includes('action'),false);
+  for(const name of ['SupplyShardAmount','supply_shard','supplyShardCounter','readSupplyshard']) assert.ok(matchName(q.goal,name),name);
+  for(const name of ['supplyCount','shardCount','oversupplyShard','supplyshardprobe']) {
+    assert.equal(matchName(q.goal,name),null,name);
+    assert.equal(matchField(q.goal,name),null,name);
+  }
+  assert.ok(matchField(q.goal,'supplyShardAmount'));
+  assert.ok(matchName(compileGoal('「星のかけら」').goal,'特別な星のかけらの残り'));
+  assert.equal(matchName(compileGoal('「星のかけら」').goal,'星くずの残り'),null);
+  assert.equal(matchName(compileGoal('"charge.*"').goal,'chargeEverything'),null);
+  assert.equal(compileGoal('"gold"').goal.id,'free','quotation takes priority over expanded currency aliases');
 });
