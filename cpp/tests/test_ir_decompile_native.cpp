@@ -460,6 +460,11 @@ static void test_indirect_branch_uses_select_register_width() {
                              0x1a910210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
   const uint32_t x_sel[] = {0xf100001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
                              0x9a910210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  // TST clears C: CS chooses the external second arm, CC the local first arm.
+  const uint32_t w_tst_cs[] = {0xea00001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
+                                0x1a912210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  const uint32_t w_tst_cc[] = {0xea00001fu, 0xd2820510u, 0xf2c00030u, 0xd2820611u,
+                                0x1a913210u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
   const uint32_t w_low[] = {0xf100001fu, 0xd2820390u, 0xd2820491u, 0x1a910210u,
                              0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
 
@@ -478,6 +483,8 @@ static void test_indirect_branch_uses_select_register_width() {
     uint64_t base;
     bool local;
   } cases[] = {
+      {"TST CS ignores unreachable local W arm", w_tst_cs, 8u, low, false},
+      {"TST CC retains reachable local W arm", w_tst_cc, 8u, low, true},
       {"W truncates into low local range", w_sel, 8u, low, true},
       {"W truncates out of high local range", w_sel, 8u, high, false},
       {"X preserves high target outside low range", x_sel, 8u, low, false},

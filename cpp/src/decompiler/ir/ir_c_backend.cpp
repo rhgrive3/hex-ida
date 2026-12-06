@@ -2462,6 +2462,20 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
 
 }  // namespace
 
+// A select condition is not a branch destination. Prune only arms proved
+// unreachable for every operand value. A64 logical flag-setting instructions
+// set C=V=0, independently of N/Z.
+static int known_branch_select_arm(const IrCBackendInput& input, uint32_t count,
+                                   const IrInst& ins) {
+  const uint32_t flag = follow_copies(input.insts, count, ins.src0);
+  if (flag >= count || input.insts[flag].op != OP_FLAG_TST) return 0;
+  switch (ins.subop & 15u) {
+    case 2u: case 6u: case 8u: return 2;  // CS, VS, HI: false
+    case 3u: case 7u: case 9u: return 1;  // CC, VC, LS: true
+    default: return 0;
+  }
+}
+
 // This is only an additional positive proof. Keep unknown operands and the
 // budget of the ordinary indirect-branch traversal unchanged.
 static bool w_select_may_target_local_literal(const IrCBackendInput& input, uint32_t count,
@@ -2496,8 +2510,9 @@ static bool w_select_may_target_local_literal(const IrCBackendInput& input, uint
       // Writing Wd zero-extends the selected low word. Never follow flags
       // through src0 as they are not part of either destination.
       const bool low32 = value.low32 || ins.width == 32u;
-      push(ins.src1, low32);
-      push(ins.src2, low32);
+      const int arm = known_branch_select_arm(input, count, ins);
+      if (arm != 2) push(ins.src1, low32);
+      if (arm != 1) push(ins.src2, low32);
     } else if (ins.op == OP_COPY && ins.width == 64u) {
       push(ins.src0, value.low32);
     } else if (ins.op == OP_PHI && ins.width == 64u && input.phi_args &&
@@ -2590,9 +2605,12 @@ static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint3
           ins.phi_cnt > input.phi_arg_count - ins.phi_off) return true;
       for (uint32_t k = 0u; k < ins.phi_cnt; ++k)
         if (!push(input.phi_args[ins.phi_off + k].val, forwards_target)) return true;
+    } else if (ins.op == OP_SELECT) {
+      const int arm = known_branch_select_arm(input, count, ins);
+      if ((arm != 2 && !push(ins.src1, forwards_target)) ||
+          (arm != 1 && !push(ins.src2, forwards_target))) return true;
     } else if (!push(ins.src0, forwards_target && ins.op == OP_COPY) ||
-               !push(ins.src1, forwards_target && ins.op == OP_SELECT) ||
-               !push(ins.src2, forwards_target && ins.op == OP_SELECT)) {
+               !push(ins.src1, false) || !push(ins.src2, false)) {
       return true;
     }
   }
