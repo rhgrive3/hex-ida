@@ -1836,7 +1836,7 @@ export function parseExportTrie(r,dc,image,sharedBudget=null){
                    const firstOffBig = BigInt(firstOff);
                    for (let d = 1n; d < unit; d++) {
                      const nextOff = image.addressToOffset(address + d);
-                     if (nextOff == null || BigInt(nextOff) !== firstOffBig + d || (typeof image.isInstructionAllowed === 'function' && !image.isInstructionAllowed(address + d))) {
+                     if (nextOff == null || BigInt(nextOff) !== firstOffBig + d) {
                        unitBacked = false; break;
                      }
                    }
