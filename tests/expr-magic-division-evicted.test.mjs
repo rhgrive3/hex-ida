@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import '../js/words.js';
+import { buildSemanticModel } from '../js/blocks.js';
+import { buildValues, render } from '../js/expr.js';
+
+function modelOf(lines) {
+  const base = 0x100000n;
+  const raw = lines.map((t, row) => {
+    const i = t.indexOf(' ');
+    return { row, address: base + BigInt(row * 4), mn: i < 0 ? t : t.slice(0, i), ops: i < 0 ? '' : t.slice(i + 1) };
+  });
+  const rowByAddr = new Map(raw.map((r) => [r.address.toString(), r.row]));
+  return buildSemanticModel(raw, {
+    startRow: 0,
+    endRow: raw.length - 1,
+    rowOfAddress: (a) => rowByAddr.get(BigInt(a).toString()) ?? null,
+    addrOfRow: (row) => raw[row]?.address ?? null,
+    symbolFor: () => null,
+    name: 'magic_div_test',
+  });
+}
+
+const SMULH_1000 = [
+  'sxtw x8, w26',
+  'mul x8, x23, x8',
+  'mov x9, #0xf7cf',
+  'movk x9, #0xe353, lsl #16',
+  'movk x9, #0x9ba5, lsl #32',
+  'movk x9, #0x20c4, lsl #48',
+  'smulh x23, x8, x9',
+];
+
+test('sign fix does not fold when the dividend reads a register that was overwritten', () => {
+  // smulh overwrites x23, an input of its own product. A /1000 here would read the new x23.
+  const model = modelOf([...SMULH_1000, 'asr x26, x23, #7', 'add x0, x26, x23, lsr #63', 'ret']);
+  const text = render(buildValues(model).defs.get(8).x0);
+  assert.doesNotMatch(text, /\/ 1000\b/, text);
+});
+
+test('sign fix does not fold a sign bit read from a 32-bit copy', () => {
+  // mov w24, w23 zeroes bit 63, so `x24 lsr #63` is always 0 and is not a sign correction.
+  const model = modelOf([...SMULH_1000, 'mov w24, w23', 'asr x26, x23, #7', 'add x0, x26, x24, lsr #63', 'ret']);
+  const text = render(buildValues(model).defs.get(9).x0);
+  assert.doesNotMatch(text, /\/ 1000\b/, text);
+});
+
+test('a magic division cut for size still counts as a written divisor', () => {
+  // Rows 14-17 fold to a /1000 that is too large to keep inline.
+  const lines = [
+    'mov w11, #0xc', 'sub w8, w11, w24', 'mov w9, #0xaaab', 'movk w9, #0x2aaa, lsl #16',
+    'smull x9, w8, w9', 'lsr x10, x9, #63', 'lsr x9, x9, #33', 'add w9, w9, w10',
+    'msub w8, w9, w11, w8', 'add w8, w8, w8, lsl #2', 'lsl w9, w8, #1', 'mul w9, w9, w21',
+    'mov w10, #0x4dd3', 'movk w10, #0x1062, lsl #16', 'smull x9, w9, w10',
+    'lsr x10, x9, #63', 'asr x9, x9, #38', 'add w9, w9, w10',
+  ];
+  const model = modelOf(lines);
+  const made = buildValues(model).defs.get(17).x9;
+  assert.ok(made, 'row 17 defines x9');
+  const def = made.k === 'reg' ? made.cutDef : made;
+  assert.ok(def, 'a cut definition keeps its expression');
+  assert.match(render(def), /\/ 1000\b/, render(def));
+});
+
+test('a 32-bit sign fix folds when the W-register shift was cut for size', () => {
+  // Eight adds make the `asr w9` definition too large, so it is cut and keeps uxt32 outside.
+  const pre = Array.from({ length: 8 }, (_, i) => `add w8, w8, w${1 + (i % 7)}`);
+  const model = modelOf([
+    ...pre,
+    'mov w10, #0x4dd3', 'movk w10, #0x1062, lsl #16', 'smull x9, w8, w10',
+    'lsr x10, x9, #63', 'lsr x9, x9, #32', 'asr w9, w9, #6', 'add w0, w9, w10', 'ret',
+  ]);
+  const vg = buildValues(model);
+  const asr = vg.defs.get(13).x9;
+  assert.ok(asr.k === 'reg' && asr.cutDef, 'the asr definition is cut for size');
+  const out = vg.defs.get(14).x0;
+  const text = render(out.k === 'reg' && out.cutDef ? out.cutDef : out);
+  assert.match(text, /\/ 1000\b/, text);
+});
+
+test('an exact power-of-two product is not read as a signed division', () => {
+  // 0x40000000 with total shift 33: for w8 = -8 the code gives 0, but w8 / 8 is -1.
+  for (const n of [0, 8]) {
+    const pre = Array.from({ length: n }, (_, i) => `add w8, w8, w${1 + (i % 7)}`);
+    const model = modelOf([
+      ...pre,
+      'mov w10, #0x40000000', 'smull x9, w8, w10',
+      'lsr x10, x9, #63', 'lsr x9, x9, #32', 'asr w9, w9, #1', 'add w0, w9, w10', 'ret',
+    ]);
+    const out = buildValues(model).defs.get(n + 5).x0;
+    const text = render(out.k === 'reg' && out.cutDef ? out.cutDef : out);
+    assert.doesNotMatch(text, /\/ 8\b/, `adds=${n}: ${text}`);
+  }
+});
+
+test('a signed /12 whose rounding error reaches the bound still folds', () => {
+  // 32-bit: 0x2AAAAAAB * 12 = 2^33 + 4, so delta * 2^31 == 2^33.
+  const m32 = modelOf([
+    'mov w10, #0xaaab', 'movk w10, #0x2aaa, lsl #16', 'smull x9, w0, w10',
+    'lsr x10, x9, #63', 'asr x9, x9, #33', 'add w0, w9, w10', 'ret',
+  ]);
+  const t32 = render(buildValues(m32).defs.get(5).x0);
+  assert.match(t32, /\/ 12\b/, t32);
+  // 64-bit: smulh by 0x2AAAAAAAAAAAAAAB then asr #1.
+  const m64 = modelOf([
+    'mov x10, #0xaaab', 'movk x10, #0xaaaa, lsl #16', 'movk x10, #0xaaaa, lsl #32', 'movk x10, #0x2aaa, lsl #48',
+    'smulh x9, x0, x10', 'asr x8, x9, #1', 'add x0, x8, x9, lsr #63', 'ret',
+  ]);
+  const t64 = render(buildValues(m64).defs.get(6).x0);
+  assert.match(t64, /\/ 12\b/, t64);
+});
+
+test('an unsigned or wide product with the bound-equal magic is not a signed /12', () => {
+  // UMULL: for w0 = 0x80000003 the code gives 178956971, but a signed /12 gives 178956970.
+  const umull = modelOf([
+    'mov w10, #0xaaab', 'movk w10, #0x2aaa, lsl #16', 'umull x9, w0, w10',
+    'lsr x10, x9, #63', 'asr x9, x9, #33', 'add w0, w9, w10', 'ret',
+  ]);
+  const t1 = render(buildValues(umull).defs.get(5).x0);
+  assert.doesNotMatch(t1, /\/ 12\b/, t1);
+  // UMULH with the 64-bit magic.
+  const umulh = modelOf([
+    'mov x10, #0xaaab', 'movk x10, #0xaaaa, lsl #16', 'movk x10, #0xaaaa, lsl #32', 'movk x10, #0x2aaa, lsl #48',
+    'umulh x9, x0, x10', 'asr x8, x9, #1', 'add x0, x8, x9, lsr #63', 'ret',
+  ]);
+  const t2 = render(buildValues(umulh).defs.get(6).x0);
+  assert.doesNotMatch(t2, /\/ 12\b/, t2);
+});
+
+test('a split LSR X/ASR W shift folds only under a 32-bit add', () => {
+  const seq = (add) => modelOf([
+    'mov w10, #0xaaab', 'movk w10, #0x2aaa, lsl #16', 'smull x9, w0, w10',
+    'lsr x10, x9, #63', 'lsr x9, x9, #32', 'asr w9, w9, #1', add, 'ret',
+  ]);
+  const w = render(buildValues(seq('add w0, w9, w10')).defs.get(6).x0);
+  assert.match(w, /\/ 12\b/, w);
+  // ADD X reads the zero-extended ASR W result: for -1 it gives 2^32, not -1 / 12.
+  const x = render(buildValues(seq('add x0, x9, x10')).defs.get(6).x0);
+  assert.doesNotMatch(x, /\/ 12\b/, x);
+});

@@ -12,7 +12,7 @@ import { constantComparisons } from '../js/dataflow.js';
 import { findIrConstantComparisons } from '../js/dataflow-ir-compare.js';
 import { OP } from '../js/ir.js';
 import { rangeOf, zeroExtendRange, signExtendRange, truncateRange } from '../js/decompiler/phase8/range.js';
-import { foldMagic, constNode, regNode, bin } from '../js/expr.js';
+import { buildValues, foldMagic, constNode, regNode, bin , render} from '../js/expr.js';
 import { eliminateAvoidableGotos } from '../js/decompiler/goto-closure.js';
 import { refineAppleSwiftDecompile } from '../js/decompiler/apple-arc-swift-pass.js';
 import { buildCfg } from '../js/cfg.js';
@@ -211,6 +211,125 @@ test('T5-M3: zeroExtendRange, signExtendRange, and truncateRange return range: n
 });
 
 // T5-M4: js/expr.js — unwrapShift refuses mixed shr/sar chains
+test('sign-corrected 32-bit product with a negative magic constant recovers division', () => {
+  const input = { k: 'un', op: 'sxt64', a: { k: 'un', op: 'sxt32', a: regNode('x0') } };
+  const product = bin('mul', input, constNode(-0x66666667n), 64);
+  const shift = bin('sar', product, constNode(34n), 64);
+  const fix = bin('shr', product, constNode(63n), 64);
+  const folded = foldMagic(bin('add', shift, fix, 32));
+  assert.equal(folded.op, 'neg');
+  assert.equal(folded.a.op, 'sdiv');
+  assert.equal(folded.a.b.v, 10n);
+  for (const n of [-0x80000000n, -11n, -10n, -9n, -1n, 0n, 1n, 9n, 10n, 11n, 0x7fffffffn]) {
+    const m = -0x66666667n * n;
+    assert.equal((m >> 34n) + (BigInt.asUintN(64, m) >> 63n), -(n / 10n));
+  }
+  const wide = bin('mul', input, constNode(-5726623062n), 64);
+  const unproved = foldMagic(bin('add', bin('sar', wide, constNode(34n), 64),
+    bin('shr', wide, constNode(63n), 64), 32));
+  assert.equal(unproved.op, 'add');
+});
+
+test('post-shift sign correction retains signed division and logical shifts are unsigned', () => {
+  const input = { k:'un', op:'sxt64', a:{ k:'un', op:'sxt32', a:regNode('x0') } };
+  const p = bin('mul', input, constNode(0x66666667n), 64);
+  const q = bin('sar', p, constNode(34n), 64);
+  const folded = foldMagic(bin('add', q, bin('shr', q, constNode(63n), 64), 64));
+  assert.equal(folded.op, 'sdiv');
+  assert.equal(folded.b.v, 10n);
+  const raw = bin('shr', regNode('x0'), constNode(63n), 64);
+  assert.match(render(raw), /uint64_t/);
+  for (const n of [-2147483648n, -11n, -10n, -1n, 0n, 1n, 2147483647n]) {
+    const q = (n * 0x66666667n) >> 34n;
+    assert.equal(q + (BigInt.asUintN(64, q) >> 63n), n / 10n);
+  }
+});
+
+test('integer signed operations cast complete logical-shift operands at the architectural width', () => {
+  const a = regNode('x0'), b = regNode('x1');
+  for (const bits of [32, 64]) {
+    const q = bin('shr', b, constNode(1n), bits);
+    for (const op of ['sdiv', 'srem', 'smod']) {
+      const rendered = render(bin(op, a, q, bits));
+      assert.ok(rendered.includes('(int' + bits + '_t)(x0)'), rendered);
+      assert.ok(rendered.includes('(int' + bits + '_t)((uint' + bits + '_t)(x1) >> 1)'), rendered);
+    }
+    const comparison = render({ k:'sel', cc:'lt', cmp:{ op:'cmp', bits, a, b:q },
+      a:constNode(1n), b:constNode(0n) });
+    assert.ok(comparison.includes('(int' + bits + '_t)(x0) < (int' + bits + '_t)((uint' + bits + '_t)(x1) >> 1)'), comparison);
+    assert.equal(BigInt.asIntN(bits, -8n) / BigInt.asIntN(bits, BigInt.asUintN(bits, 4n) >> 1n), -4n);
+  }
+});
+
+test('left shifts and small-shift multiplication keep modular unsigned C operands', () => {
+  const input = regNode('x0');
+  for (const bits of [32, 64]) {
+    const logical = bin('shr', input, constNode(1n), bits);
+    const signed = bin('sar', logical, constNode(1n), bits);
+    const large = bin('shl', signed, constNode(BigInt(bits - 1)), bits);
+    const small = bin('shl', signed, constNode(1n), bits);
+    assert.equal(large.op, 'shl');
+    assert.equal(small.op, 'mul');
+    for (const expression of [large, small]) {
+      assert.ok(render(expression).startsWith('(uint' + bits + '_t)('), render(expression));
+    }
+    assert.equal(BigInt.asUintN(bits, 2n << BigInt(bits - 1)), 0n);
+    const divide = bin('sdiv', input, constNode(2n), bits);
+    assert.ok(render(bin('shl', divide, constNode(1n), bits)).startsWith('(uint' + bits + '_t)('));
+    const add = bin('add', divide, constNode(1n), bits);
+    assert.ok(render(add).startsWith('(uint' + bits + '_t)('), render(add));
+  }
+});
+
+test('negative magic: exact factors, mixed shifts and repeated sign additions retain their semantics', () => {
+  const input = { k: 'un', op: 'sxt64', a: { k: 'un', op: 'sxt32', a: regNode('x0') } };
+  const exact = bin('mul', input, constNode(-0x40000000n), 64);
+  const sign = p => bin('shr', p, constNode(63n), 64);
+  const exactAdd = foldMagic(bin('add', bin('sar', exact, constNode(32n), 64), sign(exact), 64));
+  assert.equal(exactAdd.op, 'add');
+  const p = bin('mul', input, constNode(-0x66666667n), 64);
+  const mixed = bin('sar', bin('shr', p, constNode(32n), 64), constNode(2n), 64);
+  assert.equal(foldMagic(bin('add', mixed, sign(p), 64)).op, 'add');
+  const first = foldMagic(bin('add', bin('sar', p, constNode(34n), 64), sign(p), 64));
+  assert.equal(first.op, 'neg');
+  const twice = foldMagic(bin('add', first, sign(p), 64));
+  assert.equal(twice.op, 'add');
+  assert.equal(twice.a.op === 'neg' || twice.b.op === 'neg', true);
+});
+
+test('negative high-half multiplier with add-self retains the signed /7 correction across instructions', () => {
+  const x = num => ({ k:'reg', cls:'gp', num, bits:64 });
+  const imm = value => ({ k:'imm', value });
+  const instructions = [
+    ['mov', [x(9), imm(BigInt.asIntN(64, 0x924924924924924An))]],
+    ['smulh', [x(8), x(0), x(9)]],
+    ['add', [x(8), x(8), x(0)]],
+    ['asr', [x(10), x(8), imm(2n)]],
+    ['lsr', [x(11), x(8), imm(63n)]],
+    ['add', [x(0), x(10), x(11)]],
+    ['add', [x(0), x(0), x(11)]],
+  ].map(([mnemonic, ops], row) => ({
+    mnemonic, ops, row, address:0x1000n + 4n * BigInt(row),
+    reads:ops.slice(1).filter(o => o.k === 'reg').map(o => 'x' + o.num),
+    writes:['x' + ops[0].num],
+  }));
+  const graph = buildValues({ instructions, calls:[] });
+  assert.equal(graph.defAt(3, 'x10').op, 'sar');
+  const result = graph.defAt(5, 'x0');
+  assert.equal(result.op, 'sdiv');
+  assert.equal(result.b.v, 7n);
+  assert.equal(graph.defAt(6, 'x0').op, 'add');
+  const input = regNode('x0');
+  const product = bin('add', bin('smulh', input, constNode(BigInt.asIntN(64, 0x924924924924924An)), 64), input, 64);
+  const sign = bin('shr', product, constNode(63n), 64);
+  assert.equal(foldMagic(bin('add', bin('sdiv', input, constNode(7n), 64), sign, 64)).op, 'add');
+  const magic = BigInt.asIntN(64, 0x924924924924924An);
+  for (const n of [-(1n << 63n), -15n, -7n, -1n, 0n, 1n, 7n, 15n, (1n << 63n) - 1n]) {
+    const t = ((n * magic) >> 64n) + n;
+    assert.equal((t >> 2n) + (BigInt.asUintN(64, t) >> 63n), n / 7n);
+  }
+});
+
 test('T5-M4: foldMagic does not merge mixed shr/sar shift chains into a single magic division', () => {
   // Construct `( (x * 0x51eb851f) >> 32 ) >>> 5` (mixed sar + shr)
   const x = regNode('w0', 0);
