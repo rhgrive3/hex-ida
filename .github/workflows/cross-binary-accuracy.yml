@@ -38,6 +38,7 @@ on:
       - 'scripts/accuracy-partition-cache-key.mjs'
       - 'tests/accuracy-partitions.json'
       - 'wasm/**'
+      - 'wasm/hex_engine.wasm'
       - 'cpp/**'
       - 'third_party/**'
       - 'scripts/build-wasm.mjs'
