@@ -174,7 +174,9 @@ function directBranchEncodingStatus(instruction, target, mnemonic) {
   if (displacement < minimum || displacement > maximum) {
     return { valid:false, reason:`arm64-${mnemonic}-target-out-of-range-encoding` };
   }
-  return { valid:true };
+  const hasEncoding = instruction.word != null || instruction.encodingWord != null
+    || instruction.rawBytes != null || instruction.bytes != null;
+  return { valid:true, encodingVerified:hasEncoding ? word != null : undefined };
 }
 
 /**
@@ -303,7 +305,8 @@ function liftArm64ControlEffectsCore(instruction, options = {}) {
     if (!encoding.valid) return ctx.partial(encoding.reason, ['control'], undefined, { kind:'unknown', reason:encoding.reason });
     return ctx.finish({
       controlEffect: { kind: 'branch', target: addressRef(target) },
-      metadata: { family: 'control', operation: 'b', direct: true },
+      metadata: { family: 'control', operation: 'b', direct: true,
+        ...(encoding.encodingVerified !== undefined ? { targetEncodingVerified:encoding.encodingVerified } : {}) },
     });
   }
 

@@ -606,9 +606,10 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
   }
   if (proto.indirectResult === true || cls === 'indirect') return indirectReturnResult(pointerBits);
   if (!isPointer && scalableReturnClass(proto,type,cls)) return null;
+  const isLongDouble = !isPointer && !aggregate && /\blong\s+double\b/.test(type);
   const returnBits = aggregate
     ? explicitReturnBits ?? aggregateLayout?.bits ?? null
-    : returnBitsOf(proto.returnBits, proto.bits, isPointer ? pointerBits : null);
+    : returnBitsOf(proto.returnBits, proto.bits, isPointer ? pointerBits : (isLongDouble ? 128 : null));
   if (aggregate && returnBits == null) {
     return { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true,
       reason:'aapcs64-aggregate-return-size-not-proven' };
@@ -689,9 +690,10 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
   }
   if (proto?.indirectResult === true || cls === 'indirect') return indirectReturnResult(pointerBits);
   if (!isPointer && scalableReturnClass(proto,type,cls)) return null;
+  const isLongDouble = !isPointer && !aggregate && /\blong\s+double\b/.test(type);
   const returnBits = aggregate
     ? explicitReturnBits ?? aggregateLayout?.bits ?? null
-    : returnBitsOf(opts?.returnBits, proto?.returnBits, proto?.bits, isPointer ? pointerBits : null);
+    : returnBitsOf(opts?.returnBits, proto?.returnBits, proto?.bits, isPointer ? pointerBits : (isLongDouble ? 128 : null));
   if (aggregate && returnBits == null) {
     return { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true,
       reason:'aapcs64-aggregate-return-size-not-proven' };

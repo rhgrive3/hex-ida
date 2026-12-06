@@ -1855,9 +1855,13 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     return;
   }
 
+  // AAPCS64 long double is IEEE binary128; Darwin normalizes that spelling
+  // to double before entering this shared path. Explicit widths still win.
+  const uint32_t scalar_default =
+      (!is_ptr && !aggregate && has_long_double_spelling(type)) ? 128u : 64u;
   const uint32_t return_bits = aggregate
                                    ? (explicit_bits > 0u ? explicit_bits : (layout.valid ? layout.bits : 0u))
-                                   : (explicit_bits > 0u ? explicit_bits : 64u);
+                                   : (explicit_bits > 0u ? explicit_bits : scalar_default);
   if (aggregate && return_bits == 0u) {
     out.is_void = false;
     out.aggregate = true;

@@ -6,6 +6,259 @@ namespace {
 
 static constexpr uint32_t kMaxPrintDepth = 128u;
 
+// Fallback global names (`unk_<hex>`) referenced by a function, sorted by
+// address. Bounded: past the cap the highest addresses stay undeclared.
+struct UnkExternSet {
+  static constexpr uint32_t kCap = 256u;
+  static constexpr uint32_t kMaxDepth = 1024u;
+  hex::StringView names[kCap];
+  uint64_t addrs[kCap];
+  uint32_t count = 0u;
+};
+
+static bool parse_prefixed_hex_ident(hex::StringView s, const char* prefix, size_t plen, uint64_t* out_addr) {
+  if (s.size() <= plen || s.size() > plen + 16u) return false;
+  for (size_t i = 0u; i < plen; ++i) {
+    if (s[i] != prefix[i]) return false;
+  }
+  uint64_t v = 0ULL;
+  for (size_t i = plen; i < s.size(); ++i) {
+    const char c = s[i];
+    uint64_t d;
+    if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+    else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(c - 'A' + 10);
+    else return false;
+    v = (v << 4u) | d;
+  }
+  *out_addr = v;
+  return true;
+}
+
+static bool func_declares_name(const CFuncAst& func, hex::StringView name) {
+  for (uint32_t i = 0u; func.params && i < func.param_count; ++i) {
+    if (func.params[i].name == name) return true;
+  }
+  for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
+    if (func.locals[i].name == name) return true;
+  }
+  return false;
+}
+
+static bool is_c11_main_int_type(const CType& t) {
+  if (t.ptr_depth != 0u || t.is_const) return false;
+  if (t.kind == CTYPE_INT && (t.width_bits == 32u || t.width_bits == 0u)) return true;
+  return t.kind == CTYPE_CUSTOM && t.custom_name == hex::StringView("int", 3u);
+}
+
+static bool is_c11_main_char_pp(const CType& t) {
+  return !t.is_const && t.ptr_depth == 2u && t.kind == CTYPE_CUSTOM &&
+         t.custom_name == hex::StringView("char", 4u);
+}
+
+static bool is_valid_c11_main_signature(const CFuncAst& func) {
+  if (!is_c11_main_int_type(func.ret_type)) return false;
+  if (func.param_count == 0u) return true;
+  if (!func.params) return false;
+  if (func.param_count != 2u && func.param_count != 3u) return false;
+  if (!is_c11_main_int_type(func.params[0].type)) return false;
+  if (!is_c11_main_char_pp(func.params[1].type)) return false;
+  if (func.param_count == 3u && !is_c11_main_char_pp(func.params[2].type)) return false;
+  return true;
+}
+
+static hex::StringView resolve_emitted_func_name(const CFuncAst& func) {
+  if (func.name.empty()) return hex::StringView("sub_func", 8u);
+  if (func.name == hex::StringView("main", 4u) && !is_valid_c11_main_signature(func)) {
+    const hex::StringView alt("_main", 5u);
+    if (!func_declares_name(func, alt)) return alt;
+    return hex::StringView("fn_main", 7u);
+  }
+  return func.name;
+}
+
+
+static void unk_extern_add(UnkExternSet& set, const CFuncAst& func, hex::StringView name,
+                           bool allow_unk, bool allow_g) {
+  uint64_t addr = 0ULL;
+  const bool matched =
+      (allow_unk && parse_prefixed_hex_ident(name, "unk_", 4u, &addr)) ||
+      (allow_g && parse_prefixed_hex_ident(name, "g_", 2u, &addr));
+  if (!matched) return;
+  uint32_t pos = 0u;
+  while (pos < set.count && (set.addrs[pos] < addr ||
+                             (set.addrs[pos] == addr && set.names[pos] < name))) {
+    ++pos;
+  }
+  if (pos < set.count && set.addrs[pos] == addr && set.names[pos] == name) return;
+  if (pos >= UnkExternSet::kCap) return;
+  if (func_declares_name(func, name)) return;
+  const uint32_t last = set.count < UnkExternSet::kCap ? set.count : UnkExternSet::kCap - 1u;
+  for (uint32_t i = last; i > pos; --i) {
+    set.names[i] = set.names[i - 1u];
+    set.addrs[i] = set.addrs[i - 1u];
+  }
+  set.names[pos] = name;
+  set.addrs[pos] = addr;
+  if (set.count < UnkExternSet::kCap) ++set.count;
+}
+
+
+struct ExprVisitGuard {
+  static constexpr uint32_t kCap = 2048u;
+  static constexpr uint32_t kMaxSteps = 65536u;
+  const CExpr* slots[kCap]{};
+  uint32_t count = 0u;
+  uint32_t steps = 0u;
+
+  bool enter(const CExpr* e) {
+    if (!e || ++steps > kMaxSteps) return false;
+    if (count >= (kCap * 3u) / 4u) return true;
+    uintptr_t h = reinterpret_cast<uintptr_t>(e) >> 4u;
+    h ^= h >> 16u;
+    uint32_t idx = static_cast<uint32_t>(h) & (kCap - 1u);
+    for (uint32_t p = 0u; p < kCap; ++p) {
+      const CExpr* cur = slots[idx];
+      if (cur == e) return false;
+      if (!cur) { slots[idx] = e; ++count; return true; }
+      idx = (idx + 1u) & (kCap - 1u);
+    }
+    return true;
+  }
+};
+
+static void collect_unk_expr(UnkExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
+                             const CExpr* e, uint32_t depth, bool allow_unk, bool allow_g) {
+  if (!e || depth >= UnkExternSet::kMaxDepth || !guard.enter(e)) return;
+  if (e->kind == CEXPR_VAR) unk_extern_add(set, func, e->text, allow_unk, allow_g);
+  collect_unk_expr(set, guard, func, e->lhs, depth + 1u, allow_unk, allow_g);
+  collect_unk_expr(set, guard, func, e->rhs, depth + 1u, allow_unk, allow_g);
+  collect_unk_expr(set, guard, func, e->third, depth + 1u, allow_unk, allow_g);
+  for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) {
+    collect_unk_expr(set, guard, func, e->args[i], depth + 1u, allow_unk, allow_g);
+  }
+}
+
+struct CallExternSet {
+  static constexpr uint32_t kCap = 256u;
+  static constexpr uint32_t kMaxDepth = 96u;
+  hex::StringView names[kCap]{};
+  uint32_t count = 0u;
+};
+
+static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::StringView name) {
+  if (name.empty()) return;
+  uint64_t dummy = 0ULL;
+  if (parse_prefixed_hex_ident(name, "unk_", 4u, &dummy) ||
+      parse_prefixed_hex_ident(name, "g_", 2u, &dummy)) {
+    return;
+  }
+  if (name == func.name || name == resolve_emitted_func_name(func) || func_declares_name(func, name)) return;
+  for (uint32_t i = 0u; i < set.count; ++i) {
+    if (set.names[i] == name) return;
+  }
+  if (set.count < CallExternSet::kCap) {
+    set.names[set.count++] = name;
+  }
+}
+
+static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
+                                     const CExpr* e, uint32_t depth) {
+  if (!e || depth >= CallExternSet::kMaxDepth || !guard.enter(e)) return;
+  if (e->kind == CEXPR_CALL && e->lhs && e->lhs->kind == CEXPR_CAST) {
+    const CExpr* c = e->lhs;
+    uint32_t cd = 0u;
+    while (c && c->kind == CEXPR_CAST && cd < 16u) {
+      c = c->lhs;
+      ++cd;
+    }
+    if (c && c->kind == CEXPR_VAR) {
+      call_extern_add(set, func, c->text);
+    }
+  }
+  collect_call_extern_expr(set, guard, func, e->lhs, depth + 1u);
+  collect_call_extern_expr(set, guard, func, e->rhs, depth + 1u);
+  collect_call_extern_expr(set, guard, func, e->third, depth + 1u);
+  for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) {
+    collect_call_extern_expr(set, guard, func, e->args[i], depth + 1u);
+  }
+}
+
+static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
+                                     const CStmt* s, uint32_t depth) {
+  if (!s || depth >= CallExternSet::kMaxDepth) return;
+  collect_call_extern_expr(set, guard, func, s->cond, 0u);
+  collect_call_extern_expr(set, guard, func, s->expr, 0u);
+  collect_call_extern_expr(set, guard, func, s->rhs, 0u);
+  for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) {
+    collect_call_extern_stmt(set, guard, func, s->stmts[i], depth + 1u);
+  }
+  collect_call_extern_stmt(set, guard, func, s->body, depth + 1u);
+  collect_call_extern_stmt(set, guard, func, s->else_body, depth + 1u);
+  for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) {
+    collect_call_extern_stmt(set, guard, func, s->cases[i].body, depth + 1u);
+  }
+}
+
+static void collect_unk_stmt(UnkExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
+                             const CStmt* s, uint32_t depth, bool allow_unk, bool allow_g) {
+  if (!s || depth >= UnkExternSet::kMaxDepth) return;
+  collect_unk_expr(set, guard, func, s->cond, 0u, allow_unk, allow_g);
+  collect_unk_expr(set, guard, func, s->expr, 0u, allow_unk, allow_g);
+  collect_unk_expr(set, guard, func, s->rhs, 0u, allow_unk, allow_g);
+  for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) {
+    collect_unk_stmt(set, guard, func, s->stmts[i], depth + 1u, allow_unk, allow_g);
+  }
+  collect_unk_stmt(set, guard, func, s->body, depth + 1u, allow_unk, allow_g);
+  collect_unk_stmt(set, guard, func, s->else_body, depth + 1u, allow_unk, allow_g);
+  for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) {
+    collect_unk_stmt(set, guard, func, s->cases[i].body, depth + 1u, allow_unk, allow_g);
+  }
+}
+
+static bool expr_uses_bool_type(ExprVisitGuard& guard, const CExpr* e, uint32_t depth) {
+  if (!e || depth >= UnkExternSet::kMaxDepth || !guard.enter(e)) return false;
+  if ((e->kind == CEXPR_CAST || e->kind == CEXPR_BIT_CAST) && e->type.kind == CTYPE_BOOL) return true;
+  if (e->kind == CEXPR_BIT_CAST && e->lhs && e->lhs->type.kind == CTYPE_BOOL) return true;
+  if (expr_uses_bool_type(guard, e->lhs, depth + 1u)) return true;
+  if (expr_uses_bool_type(guard, e->rhs, depth + 1u)) return true;
+  if (expr_uses_bool_type(guard, e->third, depth + 1u)) return true;
+  for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) {
+    if (expr_uses_bool_type(guard, e->args[i], depth + 1u)) return true;
+  }
+  return false;
+}
+
+static bool stmt_uses_bool_type(ExprVisitGuard& guard, const CStmt* s, uint32_t depth) {
+  if (!s || depth >= UnkExternSet::kMaxDepth) return false;
+  if (expr_uses_bool_type(guard, s->cond, 0u) || expr_uses_bool_type(guard, s->expr, 0u) ||
+      expr_uses_bool_type(guard, s->rhs, 0u)) {
+    return true;
+  }
+  for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) {
+    if (stmt_uses_bool_type(guard, s->stmts[i], depth + 1u)) return true;
+  }
+  if (stmt_uses_bool_type(guard, s->body, depth + 1u)) return true;
+  if (stmt_uses_bool_type(guard, s->else_body, depth + 1u)) return true;
+  for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) {
+    if (stmt_uses_bool_type(guard, s->cases[i].body, depth + 1u)) return true;
+  }
+  return false;
+}
+
+static bool func_uses_bool_type(const CFuncAst& func) {
+  if (func.ret_type.kind == CTYPE_BOOL) return true;
+  for (uint32_t i = 0u; func.params && i < func.param_count; ++i) {
+    if (func.params[i].type.kind == CTYPE_BOOL) return true;
+  }
+  ExprVisitGuard guard;
+  for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
+    if (func.locals[i].type.kind == CTYPE_BOOL) return true;
+    if (expr_uses_bool_type(guard, func.locals[i].init, 0u)) return true;
+  }
+  return stmt_uses_bool_type(guard, func.body, 0u);
+}
+
 // C operator precedence (higher = binds tighter).
 static inline uint8_t expr_precedence(const CExpr* e) {
   if (!e) return 15u;
@@ -145,7 +398,13 @@ static inline const char* cmp_op_str(CCmpOp op) {
 class CPrinter {
  public:
   CPrinter(hex::Arena& arena, const CPrinterOptions& opts)
-      : opts_(opts), buf_(&arena), linemap_(&arena) {}
+      : arena_(arena), opts_(opts), linemap_(&arena) {
+    const size_t raw_max = static_cast<size_t>(opts.max_text_bytes);
+    const size_t max_safe = (SIZE_MAX - 1u) < static_cast<size_t>(UINT32_MAX)
+                                ? (SIZE_MAX - 1u)
+                                : static_cast<size_t>(UINT32_MAX);
+    max_text_bytes_ = (raw_max <= max_safe) ? raw_max : max_safe;
+  }
 
   CPrintResult finish() {
     CPrintResult res{};
@@ -153,13 +412,20 @@ class CPrinter {
       res.ok = false;
       return res;
     }
-    // NUL-terminate output buffer.
-    if (!buf_.push_back('\0')) {
-      res.ok = false;
-      return res;
+    if (!buf_) {
+      buf_ = arena_.alloc<char>(1u);
+      if (!buf_) {
+        oom_ = true;
+        res.ok = false;
+        return res;
+      }
+      cap_ = 1u;
     }
-    res.text = buf_.data();
-    res.text_len = static_cast<uint32_t>(buf_.size() - 1u);
+    // Capacity always includes the trailing NUL byte (len_ < cap_),
+    // so NUL-termination writes in-place with zero reallocation.
+    buf_[len_] = '\0';
+    res.text = buf_;
+    res.text_len = static_cast<uint32_t>(len_);
     res.linemap = linemap_.empty() ? nullptr : linemap_.data();
     res.linemap_count = static_cast<uint32_t>(linemap_.size());
     res.line_count = (res.text_len > 0u && res.text[res.text_len - 1u] == '\n')
@@ -172,7 +438,643 @@ class CPrinter {
 
   void print_function(const CFuncAst& func) {
     if (opts_.emit_function_header) {
-      if (func.arm64_fp_to_int_helper) {
+      if (opts_.emit_stdint_header) {
+        emit_c("#include <stdint.h>\n");
+      }
+      if (func_uses_bool_type(func)) {
+        emit_c("#include <stdbool.h>\n");
+      }
+      if (func.arm64_math_header) {
+        emit_c("#include <math.h>\n");
+      }
+      if (func.arm64_q_helpers) {
+        emit_c(
+            "#ifndef HEX_A64_Q_COPY\n"
+            "#define HEX_A64_Q_COPY\n"
+            "static inline unsigned __int128 __hex_a64_load_q(const void* p) {\n"
+            "    unsigned __int128 v; __builtin_memcpy(&v, p, 16); return v;\n"
+            "}\n"
+            "static inline void __hex_a64_store_q(void* p, unsigned __int128 v) {\n"
+            "    __builtin_memcpy(p, &v, 16);\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_vec64_typedef) {
+        emit_c(
+            "#ifndef HEX_A64_VEC64_TYPEDEF\n"
+            "#define HEX_A64_VEC64_TYPEDEF\n"
+            "typedef unsigned char hex_vec64_t __attribute__((vector_size(8)));\n"
+            "#endif\n");
+      }
+      if (func.arm64_vec128_typedef) {
+        emit_c(
+            "#ifndef HEX_A64_VEC128_TYPEDEF\n"
+            "#define HEX_A64_VEC128_TYPEDEF\n"
+            "typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));\n"
+            "#endif\n");
+      }
+      if (func.arm64_ret_typedef_mask & kRetTypedefF32x2) {
+        emit_c("#ifndef HEX_A64_RET_F32X2\n#define HEX_A64_RET_F32X2\ntypedef struct { float f0; float f1; } hex_ret_f32x2_t;\n#endif\n");
+      }
+      if (func.arm64_ret_typedef_mask & kRetTypedefF32x3) {
+        emit_c("#ifndef HEX_A64_RET_F32X3\n#define HEX_A64_RET_F32X3\ntypedef struct { float f0; float f1; float f2; } hex_ret_f32x3_t;\n#endif\n");
+      }
+      if (func.arm64_ret_typedef_mask & kRetTypedefF32x4) {
+        emit_c("#ifndef HEX_A64_RET_F32X4\n#define HEX_A64_RET_F32X4\ntypedef struct { float f0; float f1; float f2; float f3; } hex_ret_f32x4_t;\n#endif\n");
+      }
+      if (func.arm64_ret_typedef_mask & kRetTypedefF64x2) {
+        emit_c("#ifndef HEX_A64_RET_F64X2\n#define HEX_A64_RET_F64X2\ntypedef struct { double f0; double f1; } hex_ret_f64x2_t;\n#endif\n");
+      }
+      if (func.arm64_ret_typedef_mask & kRetTypedefF64x3) {
+        emit_c("#ifndef HEX_A64_RET_F64X3\n#define HEX_A64_RET_F64X3\ntypedef struct { double f0; double f1; double f2; } hex_ret_f64x3_t;\n#endif\n");
+      }
+      if (func.arm64_ret_typedef_mask & kRetTypedefF64x4) {
+        emit_c("#ifndef HEX_A64_RET_F64X4\n#define HEX_A64_RET_F64X4\ntypedef struct { double f0; double f1; double f2; double f3; } hex_ret_f64x4_t;\n#endif\n");
+      }
+      if (func.arm64_ret_typedef_mask & kRetTypedefGp2) {
+        emit_c("#ifndef HEX_A64_RET_GP2\n#define HEX_A64_RET_GP2\ntypedef struct { uint64_t r0; uint64_t r1; } hex_ret_gp2_t;\n#endif\n");
+      }
+      if (func.arm64_ret_typedef_mask & kRetTypedefGp3) {
+        emit_c("#ifndef HEX_A64_RET_GP3\n#define HEX_A64_RET_GP3\ntypedef struct { uint64_t r0; uint64_t r1; uint64_t r2; } hex_ret_gp3_t;\n#endif\n");
+      }
+      if (func.arm64_ret_typedef_mask & kRetTypedefGp4) {
+        emit_c("#ifndef HEX_A64_RET_GP4\n#define HEX_A64_RET_GP4\ntypedef struct { uint64_t r0; uint64_t r1; uint64_t r2; uint64_t r3; } hex_ret_gp4_t;\n#endif\n");
+      }
+      if (func.arm64_svc_helper) {
+        emit_c(
+            "#ifndef HEX_A64_SVC_DECL\n"
+            "#define HEX_A64_SVC_DECL\n"
+            "extern int64_t __hex_a64_svc(uint32_t imm);\n"
+            "#endif\n");
+      }
+      if (func.arm64_fp_minmax_helper) {
+        emit_c(
+            "#ifndef HEX_A64_FP_MINMAX\n"
+            "#define HEX_A64_FP_MINMAX\n"
+            "static inline float __hex_a64_fmaxf(float a, float b) { if (a != a || b != b) return a + b; return (a > b || (a == b && !__builtin_signbitf(a))) ? a : b; }\n"
+            "static inline double __hex_a64_fmax(double a, double b) { if (a != a || b != b) return a + b; return (a > b || (a == b && !__builtin_signbit(a))) ? a : b; }\n"
+            "static inline float __hex_a64_fminf(float a, float b) { if (a != a || b != b) return a + b; return (a < b || (a == b && __builtin_signbitf(a))) ? a : b; }\n"
+            "static inline double __hex_a64_fmin(double a, double b) { if (a != a || b != b) return a + b; return (a < b || (a == b && __builtin_signbit(a))) ? a : b; }\n"
+            "#endif\n");
+      }
+      if (func.arm64_neon_helper_mask & kNeonHelperArith) {
+        emit_c(
+            "#ifndef HEX_A64_NEON_ARITH\n"
+            "#define HEX_A64_NEON_ARITH\n"
+            "static inline unsigned __int128 __hex_a64_neon_bin(unsigned op, unsigned esize, unsigned w, unsigned __int128 a, unsigned __int128 b) {\n"
+            "    unsigned __int128 out = 0;\n"
+            "    uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);\n"
+            "    uint64_t sign = 1ULL << (esize - 1u);\n"
+            "    unsigned lanes = w / esize;\n"
+            "    for (unsigned i = 0u; i < lanes; ++i) {\n"
+            "        unsigned sh = i * esize;\n"
+            "        uint64_t ua = (uint64_t)(a >> sh) & mask;\n"
+            "        uint64_t ub = (uint64_t)(b >> sh) & mask;\n"
+            "        uint64_t r = 0;\n"
+            "        if (op == 0u) r = (ua + ub) & mask;\n"
+            "        else if (op == 1u) r = (ua - ub) & mask;\n"
+            "        else if (op == 2u) r = (ua == ub) ? mask : 0ULL;\n"
+            "        else if (op == 3u) r = (ua > ub) ? mask : 0ULL;\n"
+            "        else if (op == 4u) r = (ua >= ub) ? mask : 0ULL;\n"
+            "        else if (op == 5u || op == 6u) {\n"
+            "            int64_t sa = (int64_t)((ua ^ sign) - sign);\n"
+            "            int64_t sb = (int64_t)((ub ^ sign) - sign);\n"
+            "            r = ((op == 5u) ? (sa > sb) : (sa >= sb)) ? mask : 0ULL;\n"
+            "        } else if (op == 7u) {\n"
+            "            int32_t s = (int32_t)(int8_t)(ub & 0xFFu);\n"
+            "            if (s >= 0) r = ((unsigned)s < esize) ? ((ua << s) & mask) : 0ULL;\n"
+            "            else r = ((unsigned)(-s) < esize) ? (ua >> (-s)) : 0ULL;\n"
+            "        }\n"
+            "        out |= ((unsigned __int128)r) << sh;\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_neon_helper_mask & kNeonHelperUnary) {
+        emit_c(
+            "#ifndef HEX_A64_NEON_UNARY\n"
+            "#define HEX_A64_NEON_UNARY\n"
+            "static inline unsigned __int128 __hex_a64_neon_un(unsigned op, unsigned esize, unsigned w, unsigned __int128 a, unsigned imm) {\n"
+            "    unsigned __int128 out = 0;\n"
+            "    uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);\n"
+            "    uint64_t sign = 1ULL << (esize - 1u);\n"
+            "    unsigned lanes = w / esize;\n"
+            "    if (op >= 10u && op <= 12u) {\n"
+            "        unsigned grp = (op == 10u) ? (64u / esize) : (op == 11u ? (32u / esize) : (16u / esize));\n"
+            "        for (unsigned i = 0u; i < lanes; ++i) {\n"
+            "            unsigned dst_i = (i / grp) * grp + (grp - 1u - (i % grp));\n"
+            "            uint64_t v = (uint64_t)(a >> (i * esize)) & mask;\n"
+            "            out |= ((unsigned __int128)v) << (dst_i * esize);\n"
+            "        }\n"
+            "        return out;\n"
+            "    }\n"
+            "    for (unsigned i = 0u; i < lanes; ++i) {\n"
+            "        unsigned sh = i * esize;\n"
+            "        uint64_t ua = (uint64_t)(a >> sh) & mask;\n"
+            "        int64_t sa = (int64_t)((ua ^ sign) - sign);\n"
+            "        uint64_t r = 0;\n"
+            "        if (op == 0u) r = (0ULL - ua) & mask;\n"
+            "        else if (op == 1u) r = (sa < 0 ? (0ULL - ua) : ua) & mask;\n"
+            "        else if (op == 2u) { for (unsigned b = 0u; b < 8u; ++b) r += (ua >> b) & 1ULL; }\n"
+            "        else if (op == 3u) r = (ua == 0ULL) ? mask : 0ULL;\n"
+            "        else if (op == 4u) r = (sa < 0) ? mask : 0ULL;\n"
+            "        else if (op == 5u) r = (sa > 0) ? mask : 0ULL;\n"
+            "        else if (op == 6u) r = (sa >= 0) ? mask : 0ULL;\n"
+            "        else if (op == 7u) r = (imm < esize) ? ((ua << imm) & mask) : 0ULL;\n"
+            "        else if (op == 8u) r = (imm < esize) ? (ua >> imm) : 0ULL;\n"
+            "        else if (op == 9u) {\n"
+            "            if (imm >= esize) r = (sa < 0) ? mask : 0ULL;\n"
+            "            else r = (sa < 0) ? ((~((~ua) >> imm)) & mask) : (ua >> imm);\n"
+            "        }\n"
+            "        out |= ((unsigned __int128)r) << sh;\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_neon_helper_mask & kNeonHelperLane) {
+        emit_c(
+            "#ifndef HEX_A64_NEON_LANE\n"
+            "#define HEX_A64_NEON_LANE\n"
+            "static inline unsigned __int128 __hex_a64_neon_dup(unsigned esize, unsigned w, uint64_t val) {\n"
+            "    unsigned __int128 out = 0;\n"
+            "    uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);\n"
+            "    uint64_t v = val & mask;\n"
+            "    unsigned lanes = w / esize;\n"
+            "    for (unsigned i = 0u; i < lanes; ++i) out |= ((unsigned __int128)v) << (i * esize);\n"
+            "    return out;\n"
+            "}\n"
+            "static inline uint64_t __hex_a64_neon_lane_get(unsigned esize, unsigned idx, unsigned __int128 a) {\n"
+            "    uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);\n"
+            "    return (uint64_t)(a >> (idx * esize)) & mask;\n"
+            "}\n"
+            "static inline unsigned __int128 __hex_a64_neon_lane_set(unsigned esize, unsigned idx, unsigned __int128 d, uint64_t val) {\n"
+            "    unsigned __int128 mask = (esize == 64u) ? (unsigned __int128)~0ULL : (((unsigned __int128)1 << esize) - 1);\n"
+            "    unsigned sh = idx * esize;\n"
+            "    return (d & ~(mask << sh)) | (((unsigned __int128)val & mask) << sh);\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_neon_helper_mask & kNeonHelperPerm) {
+        emit_c(
+            "#ifndef HEX_A64_NEON_PERM\n"
+            "#define HEX_A64_NEON_PERM\n"
+            "static inline unsigned __int128 __hex_a64_neon_perm(unsigned op, unsigned esize, unsigned w, unsigned __int128 a, unsigned __int128 b) {\n"
+            "    unsigned __int128 out = 0;\n"
+            "    uint64_t mask = (esize == 64u) ? ~0ULL : ((1ULL << esize) - 1ULL);\n"
+            "    unsigned lanes = w / esize;\n"
+            "    unsigned half = lanes / 2u;\n"
+            "    for (unsigned i = 0u; i < lanes; ++i) {\n"
+            "        uint64_t v = 0;\n"
+            "        if (op == 0u || op == 1u) {\n"
+            "            unsigned idx = 2u * i + (op == 1u ? 1u : 0u);\n"
+            "            unsigned __int128 src = (idx < lanes) ? a : b;\n"
+            "            unsigned sidx = (idx < lanes) ? idx : (idx - lanes);\n"
+            "            v = (uint64_t)(src >> (sidx * esize)) & mask;\n"
+            "        } else if (op == 2u || op == 3u) {\n"
+            "            unsigned base = (op == 3u) ? half : 0u;\n"
+            "            unsigned __int128 src = (i & 1u) ? b : a;\n"
+            "            v = (uint64_t)(src >> ((base + (i >> 1u)) * esize)) & mask;\n"
+            "        } else {\n"
+            "            unsigned idx = (i & ~1u) + (op == 5u ? 1u : 0u);\n"
+            "            unsigned __int128 src = (i & 1u) ? b : a;\n"
+            "            v = (uint64_t)(src >> (idx * esize)) & mask;\n"
+            "        }\n"
+            "        out |= ((unsigned __int128)v) << (i * esize);\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_neon_fp_helpers) {
+        // The NEON FP helper calls __hex_a64_fp_to_int, which is defined below.
+        emit_c("static inline uint64_t __hex_a64_fp_to_int(double x, unsigned bits, unsigned sign, unsigned mode);\n");
+      }
+      if (func.arm64_neon_fp_helpers) {
+        emit_c(
+            "#ifndef HEX_A64_NEON_FP_HELPERS\n"
+            "#define HEX_A64_NEON_FP_HELPERS\n"
+            "static inline unsigned __int128 __hex_neon_fp_binop(unsigned op, unsigned sz, unsigned lanes, unsigned __int128 a, unsigned __int128 b, unsigned __int128 c) {\n"
+            "    unsigned __int128 out = 0;\n"
+            "    for (unsigned i = 0; i < lanes; ++i) {\n"
+            "        if (sz == 32u) {\n"
+            "            uint32_t ua = (uint32_t)(a >> (i * 32u)), ub = (uint32_t)(b >> (i * 32u)), uc = (uint32_t)(c >> (i * 32u)), ur = 0;\n"
+            "            float fa, fb, fc, fr;\n"
+            "            __builtin_memcpy(&fa, &ua, 4); __builtin_memcpy(&fb, &ub, 4); __builtin_memcpy(&fc, &uc, 4);\n"
+            "            if (op == 5u) { fr = fa + fb; __builtin_memcpy(&ur, &fr, 4); }\n"
+            "            else if (op == 6u) { fr = fa * fb; __builtin_memcpy(&ur, &fr, 4); }\n"
+            "            else if (op == 7u) { fr = fa - fb; __builtin_memcpy(&ur, &fr, 4); }\n"
+            "            else if (op == 8u) { fr = fa / fb; __builtin_memcpy(&ur, &fr, 4); }\n"
+            "            else if (op == 9u) { if (fa != fa) ur = ua; else if (fb != fb) ur = ub; else if (fa == 0.0f && fb == 0.0f) ur = (ua & 0x80000000u) == 0 ? ua : ub; else { fr = fa > fb ? fa : fb; __builtin_memcpy(&ur, &fr, 4); } }\n"
+            "            else if (op == 10u) { if (fa != fa) ur = ua; else if (fb != fb) ur = ub; else if (fa == 0.0f && fb == 0.0f) ur = (ua & 0x80000000u) != 0 ? ua : ub; else { fr = fa < fb ? fa : fb; __builtin_memcpy(&ur, &fr, 4); } }\n"
+            "            else if (op == 11u) { fr = __builtin_fmaxf(fa, fb); __builtin_memcpy(&ur, &fr, 4); }\n"
+            "            else if (op == 12u) { fr = __builtin_fminf(fa, fb); __builtin_memcpy(&ur, &fr, 4); }\n"
+            "            else if (op == 13u) ur = (fa == fb) ? 0xFFFFFFFFu : 0u;\n"
+            "            else if (op == 14u) ur = (fa > fb) ? 0xFFFFFFFFu : 0u;\n"
+            "            else if (op == 15u) ur = (fa >= fb) ? 0xFFFFFFFFu : 0u;\n"
+            "            else if (op == 18u) ur = (__builtin_fabsf(fa) > __builtin_fabsf(fb)) ? 0xFFFFFFFFu : 0u;\n"
+            "            else if (op == 19u) ur = (__builtin_fabsf(fa) >= __builtin_fabsf(fb)) ? 0xFFFFFFFFu : 0u;\n"
+            "            else if (op == 20u) { fr = __builtin_fmaf(fa, fb, fc); __builtin_memcpy(&ur, &fr, 4); }\n"
+            "            else if (op == 21u) { fr = __builtin_fmaf(-fa, fb, fc); __builtin_memcpy(&ur, &fr, 4); }\n"
+            "            out |= ((unsigned __int128)ur) << (i * 32u);\n"
+            "        } else {\n"
+            "            uint64_t ua = (uint64_t)(a >> (i * 64u)), ub = (uint64_t)(b >> (i * 64u)), uc = (uint64_t)(c >> (i * 64u)), ur = 0;\n"
+            "            double fa, fb, fc, fr;\n"
+            "            __builtin_memcpy(&fa, &ua, 8); __builtin_memcpy(&fb, &ub, 8); __builtin_memcpy(&fc, &uc, 8);\n"
+            "            if (op == 5u) { fr = fa + fb; __builtin_memcpy(&ur, &fr, 8); }\n"
+            "            else if (op == 6u) { fr = fa * fb; __builtin_memcpy(&ur, &fr, 8); }\n"
+            "            else if (op == 7u) { fr = fa - fb; __builtin_memcpy(&ur, &fr, 8); }\n"
+            "            else if (op == 8u) { fr = fa / fb; __builtin_memcpy(&ur, &fr, 8); }\n"
+            "            else if (op == 9u) { if (fa != fa) ur = ua; else if (fb != fb) ur = ub; else if (fa == 0.0 && fb == 0.0) ur = (ua & 0x8000000000000000ULL) == 0 ? ua : ub; else { fr = fa > fb ? fa : fb; __builtin_memcpy(&ur, &fr, 8); } }\n"
+            "            else if (op == 10u) { if (fa != fa) ur = ua; else if (fb != fb) ur = ub; else if (fa == 0.0 && fb == 0.0) ur = (ua & 0x8000000000000000ULL) != 0 ? ua : ub; else { fr = fa < fb ? fa : fb; __builtin_memcpy(&ur, &fr, 8); } }\n"
+            "            else if (op == 11u) { fr = __builtin_fmax(fa, fb); __builtin_memcpy(&ur, &fr, 8); }\n"
+            "            else if (op == 12u) { fr = __builtin_fmin(fa, fb); __builtin_memcpy(&ur, &fr, 8); }\n"
+            "            else if (op == 13u) ur = (fa == fb) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+            "            else if (op == 14u) ur = (fa > fb) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+            "            else if (op == 15u) ur = (fa >= fb) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+            "            else if (op == 18u) ur = (__builtin_fabs(fa) > __builtin_fabs(fb)) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+            "            else if (op == 19u) ur = (__builtin_fabs(fa) >= __builtin_fabs(fb)) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+            "            else if (op == 20u) { fr = __builtin_fma(fa, fb, fc); __builtin_memcpy(&ur, &fr, 8); }\n"
+            "            else if (op == 21u) { fr = __builtin_fma(-fa, fb, fc); __builtin_memcpy(&ur, &fr, 8); }\n"
+            "            out |= ((unsigned __int128)ur) << (i * 64u);\n"
+            "        }\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "static inline unsigned __int128 __hex_neon_fp_elem(unsigned op, unsigned sz, unsigned lanes, unsigned lane, unsigned __int128 a, unsigned __int128 b, unsigned __int128 c) {\n"
+            "    unsigned __int128 bcast = 0;\n"
+            "    if (sz == 32u) {\n"
+            "        uint32_t eb = (uint32_t)(b >> (lane * 32u));\n"
+            "        for (unsigned i = 0; i < lanes; ++i) bcast |= ((unsigned __int128)eb) << (i * 32u);\n"
+            "    } else {\n"
+            "        uint64_t eb = (uint64_t)(b >> (lane * 64u));\n"
+            "        for (unsigned i = 0; i < lanes; ++i) bcast |= ((unsigned __int128)eb) << (i * 64u);\n"
+            "    }\n"
+            "    unsigned bop = (op == 0u) ? 6u : ((op == 1u) ? 20u : 21u);\n"
+            "    return __hex_neon_fp_binop(bop, sz, lanes, a, bcast, c);\n"
+            "}\n"
+            "static inline unsigned __int128 __hex_neon_fp_unop(unsigned op, unsigned sz, unsigned lanes, unsigned __int128 a, unsigned __int128 d) {\n"
+            "    if (op == 7u || op == 8u) {\n"
+            "        uint64_t lo = 0;\n"
+            "        for (unsigned i = 0; i < 2u; ++i) {\n"
+            "            uint64_t ua = (uint64_t)(a >> (i * 64u)); double da; __builtin_memcpy(&da, &ua, 8);\n"
+            "            float f = (float)da; uint32_t uf; __builtin_memcpy(&uf, &f, 4);\n"
+            "            lo |= ((uint64_t)uf) << (i * 32u);\n"
+            "        }\n"
+            "        return (op == 8u) ? ((((unsigned __int128)lo) << 64u) | (uint64_t)d) : (unsigned __int128)lo;\n"
+            "    }\n"
+            "    if (op == 9u || op == 10u) {\n"
+            "        unsigned __int128 out = 0; unsigned base = (op == 10u) ? 2u : 0u;\n"
+            "        for (unsigned i = 0; i < 2u; ++i) {\n"
+            "            uint32_t ua = (uint32_t)(a >> ((base + i) * 32u)); float fa; __builtin_memcpy(&fa, &ua, 4);\n"
+            "            double dd = (double)fa; uint64_t ud; __builtin_memcpy(&ud, &dd, 8);\n"
+            "            out |= ((unsigned __int128)ud) << (i * 64u);\n"
+            "        }\n"
+            "        return out;\n"
+            "    }\n"
+            "    unsigned __int128 out = 0;\n"
+            "    for (unsigned i = 0; i < lanes; ++i) {\n"
+            "        if (sz == 32u) {\n"
+            "            uint32_t ua = (uint32_t)(a >> (i * 32u)), ur = 0; float fa, fr;\n"
+            "            __builtin_memcpy(&fa, &ua, 4);\n"
+            "            if (op == 0u) ur = ua ^ 0x80000000u;\n"
+            "            else if (op == 1u) ur = ua & 0x7FFFFFFFu;\n"
+            "            else if (op == 2u) { fr = __builtin_sqrtf(fa); __builtin_memcpy(&ur, &fr, 4); }\n"
+            "            else if (op == 3u) { fr = (float)(int32_t)ua; __builtin_memcpy(&ur, &fr, 4); }\n"
+            "            else if (op == 4u) { fr = (float)ua; __builtin_memcpy(&ur, &fr, 4); }\n"
+            "            else if (op == 5u) ur = (uint32_t)__hex_a64_fp_to_int((double)fa, 32u, 1u, 3u);\n"
+            "            else if (op == 6u) ur = (uint32_t)__hex_a64_fp_to_int((double)fa, 32u, 0u, 3u);\n"
+            "            else if (op == 11u) ur = (fa == 0.0f) ? 0xFFFFFFFFu : 0u;\n"
+            "            else if (op == 12u) ur = (fa > 0.0f) ? 0xFFFFFFFFu : 0u;\n"
+            "            else if (op == 13u) ur = (fa >= 0.0f) ? 0xFFFFFFFFu : 0u;\n"
+            "            else if (op == 14u) ur = (fa <= 0.0f) ? 0xFFFFFFFFu : 0u;\n"
+            "            else if (op == 15u) ur = (fa < 0.0f) ? 0xFFFFFFFFu : 0u;\n"
+            "            out |= ((unsigned __int128)ur) << (i * 32u);\n"
+            "        } else {\n"
+            "            uint64_t ua = (uint64_t)(a >> (i * 64u)), ur = 0; double fa, fr;\n"
+            "            __builtin_memcpy(&fa, &ua, 8);\n"
+            "            if (op == 0u) ur = ua ^ 0x8000000000000000ULL;\n"
+            "            else if (op == 1u) ur = ua & 0x7FFFFFFFFFFFFFFFULL;\n"
+            "            else if (op == 2u) { fr = __builtin_sqrt(fa); __builtin_memcpy(&ur, &fr, 8); }\n"
+            "            else if (op == 3u) { fr = (double)(int64_t)ua; __builtin_memcpy(&ur, &fr, 8); }\n"
+            "            else if (op == 4u) { fr = (double)ua; __builtin_memcpy(&ur, &fr, 8); }\n"
+            "            else if (op == 5u) ur = __hex_a64_fp_to_int(fa, 64u, 1u, 3u);\n"
+            "            else if (op == 6u) ur = __hex_a64_fp_to_int(fa, 64u, 0u, 3u);\n"
+            "            else if (op == 11u) ur = (fa == 0.0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+            "            else if (op == 12u) ur = (fa > 0.0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+            "            else if (op == 13u) ur = (fa >= 0.0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+            "            else if (op == 14u) ur = (fa <= 0.0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+            "            else if (op == 15u) ur = (fa < 0.0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+            "            out |= ((unsigned __int128)ur) << (i * 64u);\n"
+            "        }\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_neon_helper_mask & kNeonHelperExt) {
+        emit_c(
+            "#ifndef HEX_A64_NEON_EXT\n"
+            "#define HEX_A64_NEON_EXT\n"
+            "static inline unsigned __int128 __hex_a64_neon_ext(unsigned w, unsigned imm, unsigned __int128 a, unsigned __int128 b) {\n"
+            "    unsigned __int128 out = 0;\n"
+            "    unsigned bytes = w / 8u;\n"
+            "    for (unsigned i = 0u; i < bytes; ++i) {\n"
+            "        unsigned pos = i + imm;\n"
+            "        uint64_t byte = (pos < bytes) ? ((uint64_t)(a >> (pos * 8u)) & 0xFFu) : ((uint64_t)(b >> ((pos - bytes) * 8u)) & 0xFFu);\n"
+            "        out |= ((unsigned __int128)byte) << (i * 8u);\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_neon_helper_mask & kNeonHelperWiden) {
+        emit_c(
+            "#ifndef HEX_A64_NEON_WIDEN\n"
+            "#define HEX_A64_NEON_WIDEN\n"
+            "static inline unsigned __int128 __hex_a64_neon_widen(unsigned is_signed, unsigned is_high, unsigned esize, unsigned sh, unsigned __int128 a) {\n"
+            "    unsigned __int128 out = 0;\n"
+            "    uint64_t smask = (1ULL << esize) - 1ULL;\n"
+            "    uint64_t ssign = 1ULL << (esize - 1u);\n"
+            "    unsigned desize = esize * 2u;\n"
+            "    uint64_t dmask = (desize == 64u) ? ~0ULL : ((1ULL << desize) - 1ULL);\n"
+            "    unsigned lanes = 64u / esize;\n"
+            "    unsigned base = is_high ? lanes : 0u;\n"
+            "    for (unsigned i = 0u; i < lanes; ++i) {\n"
+            "        uint64_t u = (uint64_t)(a >> ((base + i) * esize)) & smask;\n"
+            "        uint64_t wide = is_signed ? (uint64_t)((int64_t)((u ^ ssign) - ssign)) : u;\n"
+            "        uint64_t r = (wide << sh) & dmask;\n"
+            "        out |= ((unsigned __int128)r) << (i * desize);\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "static inline unsigned __int128 __hex_a64_neon_xtn(unsigned is_high, unsigned esize, unsigned __int128 d, unsigned __int128 a) {\n"
+            "    unsigned __int128 out = is_high ? (d & (unsigned __int128)0xFFFFFFFFFFFFFFFFULL) : 0;\n"
+            "    uint64_t mask = (1ULL << esize) - 1ULL;\n"
+            "    unsigned lanes = 64u / esize;\n"
+            "    unsigned base_sh = is_high ? 64u : 0u;\n"
+            "    for (unsigned i = 0u; i < lanes; ++i) {\n"
+            "        uint64_t v = (uint64_t)(a >> (i * esize * 2u)) & mask;\n"
+            "        out |= ((unsigned __int128)v) << (base_sh + i * esize);\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_neon_helper_mask & kNeonHelperReduce) {
+        emit_c(
+            "#ifndef HEX_A64_NEON_REDUCE\n"
+            "#define HEX_A64_NEON_REDUCE\n"
+            "static inline unsigned __int128 __hex_a64_neon_reduce(unsigned widen, unsigned esize, unsigned w, unsigned __int128 a) {\n"
+            "    uint64_t mask = (1ULL << esize) - 1ULL;\n"
+            "    uint64_t sum = 0;\n"
+            "    unsigned lanes = w / esize;\n"
+            "    for (unsigned i = 0u; i < lanes; ++i) sum += (uint64_t)(a >> (i * esize)) & mask;\n"
+            "    if (!widen) sum &= mask;\n"
+            "    return (unsigned __int128)sum;\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_neon_helper_mask & kNeonHelperTbl) {
+        emit_c(
+            "#ifndef HEX_A64_NEON_TBL\n"
+            "#define HEX_A64_NEON_TBL\n"
+            "static inline unsigned __int128 __hex_a64_neon_tbl1(unsigned w, unsigned __int128 tbl, unsigned __int128 idx) {\n"
+            "    unsigned __int128 out = 0;\n"
+            "    unsigned bytes = w / 8u;\n"
+            "    for (unsigned i = 0u; i < bytes; ++i) {\n"
+            "        unsigned k = (unsigned)((idx >> (i * 8u)) & 0xFFu);\n"
+            "        if (k < 16u) out |= ((tbl >> (k * 8u)) & (unsigned __int128)0xFFu) << (i * 8u);\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "static inline unsigned __int128 __hex_a64_neon_tbl_step(unsigned w, unsigned base, unsigned __int128 tbl, unsigned __int128 idx, unsigned __int128 acc) {\n"
+            "    unsigned __int128 out = acc;\n"
+            "    unsigned bytes = w / 8u;\n"
+            "    for (unsigned i = 0u; i < bytes; ++i) {\n"
+            "        unsigned k = (unsigned)((idx >> (i * 8u)) & 0xFFu);\n"
+            "        if (k >= base && k < base + 16u) {\n"
+            "            unsigned __int128 mask = (unsigned __int128)0xFFu << (i * 8u);\n"
+            "            out = (out & ~mask) | (((tbl >> ((k - base) * 8u)) & (unsigned __int128)0xFFu) << (i * 8u));\n"
+            "        }\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_neon_struct_helpers) {
+        emit_c(
+            "#ifndef HEX_A64_NEON_STRUCT_HELPERS\n"
+            "#define HEX_A64_NEON_STRUCT_HELPERS\n"
+            "static inline unsigned __int128 __hex_neon_ld1r(const void* p, unsigned esize, unsigned lanes) {\n"
+            "    uint64_t elem = 0; __builtin_memcpy(&elem, p, esize);\n"
+            "    unsigned __int128 out = 0;\n"
+            "    for (unsigned i = 0; i < lanes; ++i) out |= ((unsigned __int128)elem) << (i * esize * 8u);\n"
+            "    return out;\n"
+            "}\n"
+            "static inline unsigned __int128 __hex_neon_ld_lane(const void* p, unsigned __int128 v, unsigned esize, unsigned lane) {\n"
+            "    uint64_t elem = 0; __builtin_memcpy(&elem, p, esize);\n"
+            "    unsigned sh = lane * esize * 8u;\n"
+            "    unsigned __int128 mask = (esize == 8u) ? (unsigned __int128)0xFFFFFFFFFFFFFFFFULL : (((unsigned __int128)1 << (esize * 8u)) - 1u);\n"
+            "    return (v & ~(mask << sh)) | (((unsigned __int128)elem) << sh);\n"
+            "}\n"
+            "static inline void __hex_neon_st_lane(void* p, unsigned __int128 v, unsigned esize, unsigned lane) {\n"
+            "    uint64_t elem = (uint64_t)(v >> (lane * esize * 8u));\n"
+            "    __builtin_memcpy(p, &elem, esize);\n"
+            "}\n"
+            "static inline unsigned __int128 __hex_neon_ld_struct_reg(const void* p, unsigned k, unsigned r, unsigned esize, unsigned lanes) {\n"
+            "    const unsigned char* bp = (const unsigned char*)p;\n"
+            "    unsigned __int128 out = 0;\n"
+            "    for (unsigned i = 0; i < lanes; ++i) {\n"
+            "        uint64_t elem = 0; __builtin_memcpy(&elem, bp + (i * k + r) * esize, esize);\n"
+            "        out |= ((unsigned __int128)elem) << (i * esize * 8u);\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "static inline void __hex_neon_st_struct_reg(void* p, unsigned __int128 v, unsigned k, unsigned r, unsigned esize, unsigned lanes) {\n"
+            "    unsigned char* bp = (unsigned char*)p;\n"
+            "    for (unsigned i = 0; i < lanes; ++i) {\n"
+            "        uint64_t elem = (uint64_t)(v >> (i * esize * 8u));\n"
+            "        __builtin_memcpy(bp + (i * k + r) * esize, &elem, esize);\n"
+            "    }\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_neon_tail_helpers) {
+        emit_c(
+            "#ifndef HEX_A64_NEON_TAIL_HELPERS\n"
+            "#define HEX_A64_NEON_TAIL_HELPERS\n"
+            "static inline int64_t __hex_sext_u64(uint64_t v, unsigned bits) {\n"
+            "    if (bits >= 64u) return (int64_t)v;\n"
+            "    uint64_t m = 1ULL << (bits - 1u);\n"
+            "    return (int64_t)((v ^ m) - m);\n"
+            "}\n"
+            "static inline uint64_t __hex_mask_u64(unsigned bits) {\n"
+            "    return (bits >= 64u) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << bits) - 1ULL);\n"
+            "}\n"
+            "static inline unsigned __int128 __hex_neon_tail_binop(unsigned op, unsigned sz_log2, unsigned q, unsigned __int128 a, unsigned __int128 b, unsigned __int128 c) {\n"
+            "    unsigned esize = 8u << sz_log2;\n"
+            "    unsigned reg_bits = q ? 128u : 64u;\n"
+            "    unsigned lanes = reg_bits / esize;\n"
+            "    uint64_t mask = __hex_mask_u64(esize);\n"
+            "    if (op == 105u && esize == 64u) {\n"
+            "        uint64_t ua = (uint64_t)(q ? (a >> 64u) : a), ub = (uint64_t)(q ? (b >> 64u) : b);\n"
+            "        unsigned __int128 r = 0;\n"
+            "        for (unsigned k = 0; k < 64u; ++k) if ((ua >> k) & 1ULL) r ^= ((unsigned __int128)ub << k);\n"
+            "        return r;\n"
+            "    }\n"
+            "    if (op == 102u || op == 103u || op == 104u || op == 105u || op == 122u) {\n"
+            "        unsigned w2 = esize * 2u;\n"
+            "        uint64_t mask2 = __hex_mask_u64(w2);\n"
+            "        unsigned nlanes = 64u / esize;\n"
+            "        unsigned src_sh = q ? 64u : 0u;\n"
+            "        unsigned __int128 out = 0;\n"
+            "        for (unsigned i = 0; i < nlanes; ++i) {\n"
+            "            uint64_t ua = (uint64_t)(a >> (src_sh + i * esize)) & mask;\n"
+            "            uint64_t ub = (uint64_t)(b >> (src_sh + i * esize)) & mask;\n"
+            "            uint64_t uc = (uint64_t)(c >> (i * w2)) & mask2;\n"
+            "            uint64_t r = 0;\n"
+            "            if (op == 102u) r = (ua * ub) & mask2;\n"
+            "            else if (op == 103u) r = (uint64_t)(__hex_sext_u64(ua, esize) * __hex_sext_u64(ub, esize)) & mask2;\n"
+            "            else if (op == 104u) r = (ua + ub) & mask2;\n"
+            "            else if (op == 105u) { for (unsigned k = 0; k < esize; ++k) if ((ua >> k) & 1ULL) r ^= (ub << k); r &= mask2; }\n"
+            "            else if (op == 122u) r = (uc + ua * ub) & mask2;\n"
+            "            out |= ((unsigned __int128)r) << (i * w2);\n"
+            "        }\n"
+            "        return out;\n"
+            "    }\n"
+            "    if (op == 123u) {\n"
+            "        unsigned w2 = esize * 2u;\n"
+            "        uint64_t mask2 = __hex_mask_u64(w2);\n"
+            "        unsigned nlanes = 64u / esize;\n"
+            "        uint64_t lo = 0;\n"
+            "        for (unsigned i = 0; i < nlanes; ++i) {\n"
+            "            uint64_t ua = (uint64_t)(a >> (i * w2)) & mask2;\n"
+            "            uint64_t ub = (uint64_t)(b >> (i * w2)) & mask2;\n"
+            "            uint64_t r = ((ua + ub) >> esize) & mask;\n"
+            "            lo |= r << (i * esize);\n"
+            "        }\n"
+            "        return q ? ((((unsigned __int128)lo) << 64u) | (uint64_t)c) : (unsigned __int128)lo;\n"
+            "    }\n"
+            "    if (op == 119u) {\n"
+            "        unsigned __int128 out = 0;\n"
+            "        unsigned half = lanes / 2u;\n"
+            "        for (unsigned i = 0; i < lanes; ++i) {\n"
+            "            unsigned __int128 src = (i < half) ? a : b;\n"
+            "            unsigned idx = (i < half) ? (i * 2u) : ((i - half) * 2u);\n"
+            "            uint64_t u0 = (uint64_t)(src >> (idx * esize)) & mask;\n"
+            "            uint64_t u1 = (uint64_t)(src >> ((idx + 1u) * esize)) & mask;\n"
+            "            uint64_t r = (u0 + u1) & mask;\n"
+            "            out |= ((unsigned __int128)r) << (i * esize);\n"
+            "        }\n"
+            "        return out;\n"
+            "    }\n"
+            "    unsigned __int128 out = 0;\n"
+            "    for (unsigned i = 0; i < lanes; ++i) {\n"
+            "        uint64_t ua = (uint64_t)(a >> (i * esize)) & mask;\n"
+            "        uint64_t ub = (uint64_t)(b >> (i * esize)) & mask;\n"
+            "        uint64_t uc = (uint64_t)(c >> (i * esize)) & mask;\n"
+            "        int64_t sa = __hex_sext_u64(ua, esize), sb = __hex_sext_u64(ub, esize);\n"
+            "        uint64_t r = 0;\n"
+            "        if (op == 100u) r = (ua * ub) & mask;\n"
+            "        else if (op == 120u) r = (uc + ua * ub) & mask;\n"
+            "        else if (op == 121u) r = (uc - ua * ub) & mask;\n"
+            "        else if (op == 101u) {\n"
+            "            __int128 p = ((__int128)sa * (__int128)sb) * 2;\n"
+            "            __int128 smin = -((__int128)1 << (esize - 1u)), smax = ((__int128)1 << (esize - 1u)) - 1;\n"
+            "            __int128 v = p >> esize;\n"
+            "            if (v < smin) v = smin; else if (v > smax) v = smax;\n"
+            "            r = (uint64_t)v & mask;\n"
+            "        }\n"
+            "        else if (op == 106u) r = (uint64_t)((sa + sb) >> 1) & mask;\n"
+            "        else if (op == 107u) r = ((ua + ub) >> 1u) & mask;\n"
+            "        else if (op == 108u) r = (uint64_t)((sa + sb + 1) >> 1) & mask;\n"
+            "        else if (op == 109u) r = ((ua + ub + 1ULL) >> 1u) & mask;\n"
+            "        else if (op == 110u || op == 112u) {\n"
+            "            __int128 smin = -((__int128)1 << (esize - 1u)), smax = ((__int128)1 << (esize - 1u)) - 1;\n"
+            "            __int128 v = (op == 110u) ? ((__int128)sa + (__int128)sb) : ((__int128)sa - (__int128)sb);\n"
+            "            if (v < smin) v = smin; else if (v > smax) v = smax;\n"
+            "            r = (uint64_t)v & mask;\n"
+            "        }\n"
+            "        else if (op == 111u) { unsigned __int128 v = (unsigned __int128)ua + ub; r = (v > mask) ? mask : (uint64_t)v; }\n"
+            "        else if (op == 113u) { r = (ua < ub) ? 0ULL : (ua - ub); }\n"
+            "        else if (op == 114u) r = (uint64_t)(sa > sb ? sa : sb) & mask;\n"
+            "        else if (op == 115u) r = (ua > ub ? ua : ub);\n"
+            "        else if (op == 116u) r = (uint64_t)(sa < sb ? sa : sb) & mask;\n"
+            "        else if (op == 117u) r = (ua < ub ? ua : ub);\n"
+            "        else if (op == 118u) r = ((ua & ub) != 0ULL) ? mask : 0ULL;\n"
+            "        out |= ((unsigned __int128)r) << (i * esize);\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "static inline unsigned __int128 __hex_neon_tail_unop(unsigned op, unsigned sz_log2, unsigned q, unsigned __int128 a) {\n"
+            "    if (op == 135u) return (unsigned __int128)((uint64_t)a + (uint64_t)(a >> 64u));\n" 
+            "    unsigned esize = 8u << sz_log2;\n"
+            "    unsigned lanes = (q ? 128u : 64u) / esize;\n"
+            "    uint64_t mask = __hex_mask_u64(esize);\n"
+            "    uint64_t acc = (uint64_t)a & mask;\n"
+            "    for (unsigned i = 1; i < lanes; ++i) {\n"
+            "        uint64_t u = (uint64_t)(a >> (i * esize)) & mask;\n"
+            "        int64_t su = __hex_sext_u64(u, esize), sa = __hex_sext_u64(acc, esize);\n"
+            "        if (op == 124u && su > sa) acc = u;\n"
+            "        else if (op == 125u && u > acc) acc = u;\n"
+            "        else if (op == 126u && su < sa) acc = u;\n"
+            "        else if (op == 127u && u < acc) acc = u;\n"
+            "    }\n"
+            "    return (unsigned __int128)acc;\n"
+            "}\n"
+            "static inline unsigned __int128 __hex_neon_tail_shift(unsigned op, unsigned sz_log2, unsigned q, unsigned sh, unsigned __int128 a, unsigned __int128 d) {\n"
+            "    unsigned esize = 8u << sz_log2;\n"
+            "    uint64_t mask = __hex_mask_u64(esize);\n"
+            "    if (op == 128u || op == 129u) {\n"
+            "        unsigned w2 = esize * 2u; uint64_t mask2 = __hex_mask_u64(w2);\n"
+            "        unsigned nlanes = 64u / esize; uint64_t lo = 0;\n"
+            "        for (unsigned i = 0; i < nlanes; ++i) {\n"
+            "            uint64_t ua = (uint64_t)(a >> (i * w2)) & mask2;\n"
+            "            uint64_t r = 0;\n"
+            "            if (op == 128u) r = (ua >> sh) & mask;\n"
+            "            else { int64_t v = __hex_sext_u64(ua, w2) >> sh; r = (v < 0) ? 0ULL : ((uint64_t)v > mask ? mask : (uint64_t)v); }\n"
+            "            lo |= r << (i * esize);\n"
+            "        }\n"
+            "        return q ? ((((unsigned __int128)lo) << 64u) | (uint64_t)d) : (unsigned __int128)lo;\n"
+            "    }\n"
+            "    if (op == 130u || op == 131u) {\n"
+            "        unsigned w2 = esize * 2u; uint64_t mask2 = __hex_mask_u64(w2);\n"
+            "        unsigned nlanes = 64u / esize; unsigned src_sh = q ? 64u : 0u;\n"
+            "        unsigned __int128 out = 0;\n"
+            "        for (unsigned i = 0; i < nlanes; ++i) {\n"
+            "            uint64_t ua = (uint64_t)(a >> (src_sh + i * esize)) & mask;\n"
+            "            uint64_t r = (op == 130u) ? (((uint64_t)__hex_sext_u64(ua, esize) << sh) & mask2) : ((ua << sh) & mask2);\n"
+            "            out |= ((unsigned __int128)r) << (i * w2);\n"
+            "        }\n"
+            "        return out;\n"
+            "    }\n"
+            "    unsigned lanes = (q ? 128u : 64u) / esize;\n"
+            "    unsigned __int128 out = 0;\n"
+            "    for (unsigned i = 0; i < lanes; ++i) {\n"
+            "        uint64_t ua = (uint64_t)(a >> (i * esize)) & mask;\n"
+            "        uint64_t ud = (uint64_t)(d >> (i * esize)) & mask;\n"
+            "        uint64_t r = 0;\n"
+            "        if (op == 132u) { int64_t sa = __hex_sext_u64(ua, esize); int64_t s = (sh >= esize) ? (sa < 0 ? -1 : 0) : (sa >> sh); r = (ud + (uint64_t)s) & mask; }\n"
+            "        else if (op == 133u) { uint64_t s = (sh >= esize) ? 0ULL : (ua >> sh); r = (ud + s) & mask; }\n"
+            "        else if (op == 134u) { uint64_t s = (sh >= esize) ? 0ULL : (ua >> sh); uint64_t keep = (sh >= esize) ? 0ULL : (mask >> sh); r = (ud & ~keep) | s; }\n"
+            "        out |= ((unsigned __int128)r) << (i * esize);\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n"
+            "#endif\n");
+      }
+      if (func.arm64_ret_typedef_mask & kRetTypedefV128x2) {
+        emit_c("#ifndef HEX_A64_RET_V128X2\n#define HEX_A64_RET_V128X2\ntypedef struct { hex_vec128_t v0; hex_vec128_t v1; } hex_ret_v128x2_t;\n#endif\n");
+      }
+      if (func.arm64_ret_typedef_mask & kRetTypedefV128x3) {
+        emit_c("#ifndef HEX_A64_RET_V128X3\n#define HEX_A64_RET_V128X3\ntypedef struct { hex_vec128_t v0; hex_vec128_t v1; hex_vec128_t v2; } hex_ret_v128x3_t;\n#endif\n");
+      }
+      if (func.arm64_ret_typedef_mask & kRetTypedefV128x4) {
+        emit_c("#ifndef HEX_A64_RET_V128X4\n#define HEX_A64_RET_V128X4\ntypedef struct { hex_vec128_t v0; hex_vec128_t v1; hex_vec128_t v2; hex_vec128_t v3; } hex_ret_v128x4_t;\n#endif\n");
+      }
+      if (func.arm64_fp_to_int_helper || func.arm64_neon_fp_helpers) {
         // Value semantics only: FPSR/FPCR exception side effects are not
         // represented by this C backend. Never execute an out-of-range cast.
         emit_c(
@@ -200,14 +1102,21 @@ class CPrinter {
             "}\n"
             "#endif\n");
       }
+      if (opts_.emit_unk_extern_decls || opts_.emit_g_extern_decls) {
+        emit_unk_extern_decls(func);
+      }
+      emit_call_extern_decls(func);
       record_line(func.entry_addr, func.entry_block);
+      const hex::StringView emitted_name = resolve_emitted_func_name(func);
+      if (func.name == hex::StringView("main", 4u) && emitted_name != func.name &&
+          !func_declares_name(func, func.name)) {
+        renamed_main_ = emitted_name;
+      } else {
+        renamed_main_ = hex::StringView{};
+      }
       emit_type(func.ret_type);
       emit_ch(' ');
-      if (func.name.empty()) {
-        emit_c("sub_func");
-      } else {
-        emit_sv(func.name);
-      }
+      emit_sv(emitted_name);
       emit_ch('(');
       if (func.param_count == 0u || !func.params) {
         emit_c("void");
@@ -267,16 +1176,76 @@ class CPrinter {
   }
 
  private:
+  void emit_unk_extern_decls(const CFuncAst& func) {
+    UnkExternSet set;
+    const bool allow_unk = opts_.emit_unk_extern_decls;
+    const bool allow_g = opts_.emit_g_extern_decls;
+    ExprVisitGuard unk_guard;
+    for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
+      collect_unk_expr(set, unk_guard, func, func.locals[i].init, 0u, allow_unk, allow_g);
+    }
+    collect_unk_stmt(set, unk_guard, func, func.body, 0u, allow_unk, allow_g);
+    for (uint32_t i = 0u; i < set.count; ++i) {
+      emit_c("extern unsigned char ");
+      emit_sv(set.names[i]);
+      emit_c("[];\n");
+    }
+  }
+
+  void emit_call_extern_decls(const CFuncAst& func) {
+    CallExternSet set;
+    ExprVisitGuard call_guard;
+    for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
+      collect_call_extern_expr(set, call_guard, func, func.locals[i].init, 0u);
+    }
+    collect_call_extern_stmt(set, call_guard, func, func.body, 0u);
+    for (uint32_t i = 0u; i < set.count; ++i) {
+      emit_c("extern uint64_t ");
+      emit_sv(set.names[i]);
+      emit_c("();\n");
+    }
+  }
+
+  bool ensure_capacity_for_text(size_t needed_text_len) {
+    if (needed_text_len > max_text_bytes_) {
+      oom_ = true;
+      return false;
+    }
+    const size_t needed_total = needed_text_len + 1u;
+    if (needed_total <= cap_) return true;
+    const size_t max_total = max_text_bytes_ + 1u;
+    size_t new_cap = (cap_ == 0u) ? 256u : cap_;
+    if (new_cap > max_total) new_cap = max_total;
+    while (new_cap < needed_total) {
+      if (new_cap >= (max_total >> 1u)) {
+        new_cap = max_total;
+        break;
+      }
+      new_cap <<= 1u;
+    }
+    char* next = arena_.alloc<char>(new_cap);
+    if (!next) {
+      oom_ = true;
+      return false;
+    }
+    if (len_ > 0u && buf_) {
+      hex::mem_copy(next, buf_, len_);
+    }
+    buf_ = next;
+    cap_ = new_cap;
+    return true;
+  }
+
   void emit_ch(char c) {
     if (oom_ || truncated_) return;
-    if (buf_.size() >= opts_.max_text_bytes) {
+    if (len_ >= max_text_bytes_) {
       truncated_ = true;
       return;
     }
-    if (!buf_.push_back(c)) {
-      oom_ = true;
+    if (len_ + 1u >= cap_ && !ensure_capacity_for_text(len_ + 1u)) {
       return;
     }
+    buf_[len_++] = c;
     if (c == '\n') {
       ++current_line_;
     }
@@ -299,7 +1268,10 @@ class CPrinter {
 
   void emit_indent(uint32_t level) {
     const uint32_t spaces = level * opts_.indent_spaces;
-    for (uint32_t i = 0u; i < spaces; ++i) emit_ch(' ');
+    for (uint32_t i = 0u; i < spaces; ++i) {
+      emit_ch(' ');
+      if (oom_ || truncated_) return;
+    }
   }
 
   void record_line(uint64_t addr, uint32_t block_id) {
@@ -388,13 +1360,17 @@ class CPrinter {
       mant = bits & 0x000FFFFFFFFFFFFFULL;
     }
 
+    if (exp == static_cast<int32_t>(exp_mask) && mant != 0ULL) {
+      // A NaN keeps its exact bits (sign, quiet bit, payload): no header
+      // macro is needed and no payload is lost.
+      emit_c(is_f32 ? "((union { uint32_t u; float f; }){ .u = " : "((union { uint64_t u; double f; }){ .u = ");
+      emit_u64_hex(is_f32 ? (bits & 0xFFFFFFFFULL) : bits);
+      emit_c(is_f32 ? "u }).f" : "ULL }).f");
+      return;
+    }
     if (sign) emit_ch('-');
     if (exp == static_cast<int32_t>(exp_mask)) {
-      if (mant == 0ULL) {
-        emit_c("INFINITY");
-      } else {
-        emit_c("NAN");
-      }
+      emit_c(is_f32 ? "__builtin_inff()" : "__builtin_inf()");
       return;
     }
     if (exp == 0 && mant == 0ULL) {
@@ -403,7 +1379,10 @@ class CPrinter {
     }
 
     const int32_t unbiased = exp - bias;
-    // Exact integer/simple binary fraction formatting for moderate exponents [-10, 40].
+    // Exact decimal for moderate exponents [-10, 40] when the binary fraction
+    // ends within 12 decimal digits (e.g. 0.5, 0.00390625). Every other value takes
+    // the lossless hex-float form below: a rounded decimal would change the
+    // constant (0.00390625 must not print as 0.003906).
     if (exp != 0 && unbiased >= -10 && unbiased <= 40) {
       const uint64_t sig = (1ULL << mant_bits) | mant;
       uint64_t int_part = 0ULL;
@@ -423,36 +1402,41 @@ class CPrinter {
         frac_shift = mant_bits + static_cast<uint32_t>(-unbiased);
       }
 
-      emit_u64_dec(int_part);
-      emit_ch('.');
-      if (frac_bits == 0ULL) {
-        emit_ch('0');
-      } else {
-        // Emit up to 6 decimal fractional digits via pure integer multiplication.
-        char digs[8];
-        uint32_t len = 0u;
+      char digs[16];
+      uint32_t len = 0u;
+      bool exact = true;
+      if (frac_bits != 0ULL) {
         uint64_t rem = frac_bits;
-        // Normalize shift to <= 56 so rem * 10 never overflows uint64_t.
+        // rem * 10 must not overflow: drop only zero low bits, else give up.
+        while (frac_shift > 56u && (rem & 1ULL) == 0ULL) {
+          rem >>= 1u;
+          --frac_shift;
+        }
         if (frac_shift > 56u) {
-          rem >>= (frac_shift - 56u);
-          frac_shift = 56u;
+          exact = false;
+        } else {
+          const uint64_t denom = 1ULL << frac_shift;
+          for (uint32_t d = 0u; d < 12u && rem != 0ULL; ++d) {
+            rem *= 10ULL;
+            const uint64_t digit = rem / denom;
+            rem %= denom;
+            digs[len++] = static_cast<char>('0' + digit);
+          }
+          if (rem != 0ULL) exact = false;
         }
-        const uint64_t denom = 1ULL << frac_shift;
-        for (uint32_t d = 0u; d < 6u && rem != 0ULL; ++d) {
-          rem *= 10ULL;
-          const uint64_t digit = rem / denom;
-          rem %= denom;
-          digs[len++] = static_cast<char>('0' + digit);
-        }
+      }
+      if (exact) {
+        emit_u64_dec(int_part);
+        emit_ch('.');
         if (len == 0u) {
           emit_ch('0');
         } else {
           while (len > 1u && digs[len - 1u] == '0') --len;
           for (uint32_t i = 0u; i < len; ++i) emit_ch(digs[i]);
         }
+        if (is_f32) emit_ch('f');
+        return;
       }
-      if (is_f32) emit_ch('f');
-      return;
     }
 
     // Fallback: exact C99 hex-float literal 0x1.<hex>p<+/-exp> (lossless, zero libm).
@@ -476,7 +1460,30 @@ class CPrinter {
     if (is_f32) emit_ch('f');
   }
 
-  void emit_type(const CType& t) {
+  void emit_type(const CType& t, uint32_t depth = 0u) {
+    if (t.kind == CTYPE_FUNC_PTR) {
+      if (t.func_sig && depth < kMaxPrintDepth) {
+        emit_type(t.func_sig->ret_type, depth + 1u);
+        emit_c(" (*");
+        for (uint8_t i = 0u; i < t.ptr_depth; ++i) {
+          emit_ch('*');
+        }
+        if (t.is_const) emit_c(" const");
+        emit_c(")(");
+        if (t.func_sig->param_count == 0u || !t.func_sig->param_types) {
+          emit_c("void");
+        } else {
+          for (uint32_t i = 0u; i < t.func_sig->param_count; ++i) {
+            if (i > 0u) emit_c(", ");
+            emit_type(t.func_sig->param_types[i], depth + 1u);
+          }
+        }
+        emit_ch(')');
+      } else {
+        emit_c("void (*)(void)");
+      }
+      return;
+    }
     if (t.is_const) emit_c("const ");
     switch (t.kind) {
       case CTYPE_VOID:
@@ -588,6 +1595,32 @@ class CPrinter {
     return e;
   }
 
+  // Preserve explicit pointer casts on CEXPR_INDEX / CEXPR_FIELD bases unless
+  // the inner expression already has a matching non-void pointer/array type.
+  const CExpr* unwrap_base_cast(const CExpr* e, uint32_t depth) const {
+    if (!opts_.elide_redundant_casts || !e) return e;
+    while (e && e->kind == CEXPR_CAST && e->lhs && depth < kMaxPrintDepth) {
+      if ((e->flags & kCExprFlagKeepCast) != 0u) break;
+      const CType& outer = e->type;
+      const CType& inner = e->lhs->type;
+      const bool inner_is_nonvoid_ptr =
+          inner.is_known() && (inner.ptr_depth > 0u || inner.kind == CTYPE_ARRAY) &&
+          inner.kind != CTYPE_VOID;
+      if (outer.is_known() && inner_is_nonvoid_ptr && outer.equals(inner)) {
+        e = e->lhs;
+        ++depth;
+        continue;
+      }
+      if (e->lhs->kind == CEXPR_CAST && outer.equals(e->lhs->type)) {
+        e = e->lhs;
+        ++depth;
+        continue;
+      }
+      break;
+    }
+    return e;
+  }
+
   void emit_child_expr(const CExpr* child, bool need_parens, uint32_t depth) {
     if (!child) {
       emit_ch('0');
@@ -599,6 +1632,7 @@ class CPrinter {
   }
 
   void emit_expr(const CExpr* raw_e, uint32_t depth) {
+    if (truncated_) return;
     if (!raw_e) {
       emit_ch('0');
       return;
@@ -666,7 +1700,11 @@ class CPrinter {
         break;
 
       case CEXPR_VAR:
-        emit_sv(e->text);
+        if (!renamed_main_.empty() && e->text == hex::StringView("main", 4u)) {
+          emit_sv(renamed_main_);
+        } else {
+          emit_sv(e->text);
+        }
         break;
 
       case CEXPR_UNARY: {
@@ -804,6 +1842,8 @@ class CPrinter {
           const CExpr* callee = unwrap_cast(e->lhs, depth + 1u);
           const bool need_p = expr_precedence(callee) < 15u;
           emit_child_expr(callee, need_p, depth);
+        } else if (!renamed_main_.empty() && e->text == hex::StringView("main", 4u)) {
+          emit_sv(renamed_main_);
         } else {
           emit_sv(e->text);
         }
@@ -818,7 +1858,7 @@ class CPrinter {
       }
 
       case CEXPR_INDEX: {
-        const CExpr* base = unwrap_cast(e->lhs, depth + 1u);
+        const CExpr* base = unwrap_base_cast(e->lhs, depth + 1u);
         const bool need_p = expr_precedence(base) < 15u;
         emit_child_expr(base, need_p, depth);
         emit_ch('[');
@@ -828,7 +1868,7 @@ class CPrinter {
       }
 
       case CEXPR_FIELD: {
-        const CExpr* base = unwrap_cast(e->lhs, depth + 1u);
+        const CExpr* base = unwrap_base_cast(e->lhs, depth + 1u);
         const bool need_p = expr_precedence(base) < 15u;
         emit_child_expr(base, need_p, depth);
         emit_c((e->flags & kCExprFlagArrow) != 0u ? "->" : ".");
@@ -867,6 +1907,7 @@ class CPrinter {
       const char ch = sv[i];
       if (ch == '\n' || ch == '\r') emit_ch(' ');
       else emit_ch(ch);
+      if (oom_ || truncated_) return;
     }
   }
 
@@ -1106,6 +2147,7 @@ class CPrinter {
           } else {
             emit_ch(ch);
           }
+          if (oom_ || truncated_) break;
         }
         emit_ch('\n');
         break;
@@ -1146,11 +2188,16 @@ class CPrinter {
     emit_c("}\n");
   }
 
+  hex::Arena& arena_;
   CPrinterOptions opts_{};
-  hex::Vec<char> buf_;
+  char* buf_ = nullptr;
+  size_t len_ = 0u;
+  size_t cap_ = 0u;
+  size_t max_text_bytes_ = 0u;
   hex::Vec<HexLineMapEntry> linemap_;
   uint32_t current_line_ = 1u;
   bool oom_ = false;
+  hex::StringView renamed_main_{};
   bool truncated_ = false;
 };
 

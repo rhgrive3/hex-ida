@@ -189,13 +189,13 @@ describe('R8-T05-1: ARM64 register-offset option<1> and PRFM/unallocated validat
     const validLdrBuf = encodeWords([VALID_LDR_X2, NOP, NOP, RET]);
 
     const nopWasm = fingerprintArm64Func(nopBuf, { engine: 'wasm' });
-    const nopJs = fingerprintArm64Func(nopBuf, { engine: 'js' });
+    const nopJs = fingerprintArm64Func(nopBuf, { engine: 'js', simhashVersion: nopWasm.simhashVersion });
     const unallocWasm = fingerprintArm64Func(unallocBuf, { engine: 'wasm' });
-    const unallocJs = fingerprintArm64Func(unallocBuf, { engine: 'js' });
+    const unallocJs = fingerprintArm64Func(unallocBuf, { engine: 'js', simhashVersion: unallocWasm.simhashVersion });
     const prfmWasm = fingerprintArm64Func(prfmBuf, { engine: 'wasm' });
-    const prfmJs = fingerprintArm64Func(prfmBuf, { engine: 'js' });
+    const prfmJs = fingerprintArm64Func(prfmBuf, { engine: 'js', simhashVersion: prfmWasm.simhashVersion });
     const validWasm = fingerprintArm64Func(validLdrBuf, { engine: 'wasm' });
-    const validJs = fingerprintArm64Func(validLdrBuf, { engine: 'js' });
+    const validJs = fingerprintArm64Func(validLdrBuf, { engine: 'js', simhashVersion: validWasm.simhashVersion });
 
     assert.strictEqual(nopWasm.engine, 'wasm');
     assert.strictEqual(unallocWasm.engine, 'wasm');

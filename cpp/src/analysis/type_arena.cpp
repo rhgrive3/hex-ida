@@ -18,8 +18,9 @@ struct TypeArenaState {
 TypeArenaState g_type_arena = {};
 
 #if !defined(__wasm__)
-// Host-build fallback backing store (sized for Desktop profile in .bss; lazy-committed by OS).
-alignas(64) uint8_t g_host_arena_backing[HEX_DESKTOP_TYPE_ARENA_BYTES];
+// Host-build fallback backing store (only used when compiled natively, not wasm32).
+// Desktop-tier switches fail closed here (see test_wasm_memory_ownership_native).
+alignas(64) uint8_t g_host_arena_backing[HEX_MOBILE_TYPE_ARENA_BYTES];
 #endif
 
 constexpr uint32_t kFixedSlotOffsets[5] = {
@@ -216,7 +217,23 @@ HexStatus hex_set_runtime_profile(uint32_t tier) {
   if (g_type_arena.limits.profile_tier == tier) {
     return HEX_OK;
   }
-  g_type_arena.limits = hex::runtime_limits_for_tier(tier);
+  const HexRuntimeLimits next_limits = hex::runtime_limits_for_tier(tier);
+#if defined(__wasm__)
+  // Default unified WASM builds cap linear memory at 64 MiB (--max-memory=67108864).
+  // Reject profile switches that cannot fit within the 64 MiB ceiling instead of
+  // returning HEX_OK and failing silently later on slot 8.
+  constexpr uint64_t kWasmMaxMemoryBytes = 64ULL * 1024ULL * 1024ULL;
+  if (static_cast<uint64_t>(g_type_arena.base_addr) +
+          static_cast<uint64_t>(next_limits.type_arena_max_bytes) >
+      kWasmMaxMemoryBytes) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+#else
+  if (next_limits.type_arena_max_bytes > sizeof(g_host_arena_backing)) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
+#endif
+  g_type_arena.limits = next_limits;
   configure_dynamic_slots(g_type_arena.limits, false);
 #if !defined(__wasm__)
   g_type_arena.committed_bytes = g_type_arena.limits.type_arena_max_bytes;

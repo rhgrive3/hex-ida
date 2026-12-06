@@ -316,6 +316,7 @@ inline void rewrite_to_nop(IrFunction& fn, uint32_t inst_id) {
   ins.arg1 = kNone;
   ins.arg2 = kNone;
   ins.imm64_or_sym = 0ULL;
+  ins.aux_offset = kNone;
   fn.inst_ssa_dst[inst_id] = kNone;
   fn.inst_ssa_arg0[inst_id] = kNone;
   fn.inst_ssa_arg1[inst_id] = kNone;
@@ -323,7 +324,7 @@ inline void rewrite_to_nop(IrFunction& fn, uint32_t inst_id) {
 }
 
 // Rebuild CSR Def-Use chains on fn.use_off / fn.uses after optimization.
-HexStatus rebuild_def_use(IrFunction& fn, Arena& scratch) {
+HexStatus rebuild_def_use(IrFunction& fn, Arena& scratch, const uint8_t* call_cont) {
   ArenaScope scope(scratch);
   const uint32_t val_count = fn.header.value_count;
   const uint32_t inst_count = fn.header.inst_count;
@@ -339,7 +340,7 @@ HexStatus rebuild_def_use(IrFunction& fn, Arena& scratch) {
   };
 
   for (uint32_t i = 0; i < inst_count; ++i) {
-    if (fn.insts[i].op == HEX_IR_OP_NOP) continue;
+    if (fn.insts[i].op == HEX_IR_OP_NOP && !call_cont[i]) continue;
     HexStatus st = add_use(fn.inst_ssa_arg0[i], i, HEX_IR_USER_INST, 0u);
     if (st != HEX_OK) return st;
     st = add_use(fn.inst_ssa_arg1[i], i, HEX_IR_USER_INST, 1u);
@@ -417,6 +418,22 @@ HexStatus optimize_ir(
   }
 
   ArenaScope top_scope(scratch);
+  uint8_t* call_cont = arena_alloc_zeroed<uint8_t>(scratch, inst_count ? inst_count : 1u);
+  if (!call_cont) return HEX_ERR_OOM;
+  for (uint32_t i = 0u; i < inst_count; ++i) {
+    if (fn.insts[i].op != HEX_IR_OP_CALL || fn.insts[i].aux_offset == kNone) continue;
+    uint32_t prev = i, cur = fn.insts[i].aux_offset;
+    while (cur != kNone) {
+      if (cur <= prev || cur >= inst_count || call_cont[cur] ||
+          fn.insts[cur].op != HEX_IR_OP_NOP ||
+          fn.insts[cur].imm64_or_sym != i || fn.inst_block[cur] != fn.inst_block[i] ||
+          fn.insts[cur].dst_val != kNone || fn.insts[cur].arg0 == kNone)
+        return HEX_ERR_INVALID_ARG;
+      call_cont[cur] = 1u;
+      prev = cur;
+      cur = fn.insts[cur].aux_offset;
+    }
+  }
 
   // Pre-build dominator tree children CSR on scratch (constant across optimization iterations).
   uint32_t* dom_child_off = arena_alloc_zeroed<uint32_t>(scratch, static_cast<size_t>(n) + 1u);
@@ -549,7 +566,7 @@ HexStatus optimize_ir(
 
       // Rewrite instruction operands.
       for (uint32_t i = 0; i < inst_count; ++i) {
-        if (fn.insts[i].op == HEX_IR_OP_NOP) continue;
+        if (fn.insts[i].op == HEX_IR_OP_NOP && !call_cont[i]) continue;
         auto rewrite_op = [&](uint32_t& slot) {
           if (slot != kNone && slot < val_count && rep[slot] != slot) {
             slot = rep[slot];
@@ -921,8 +938,8 @@ HexStatus optimize_ir(
 
       // Seed roots: all side-effecting instructions (STORE, LOAD, CALL, BR, CBR, RET, STATE_WRITE, UNKNOWN).
       for (uint32_t i = 0; i < inst_count; ++i) {
-        if (fn.insts[i].op == HEX_IR_OP_NOP) continue;
-        if (!has_side_effects(fn.insts[i].op)) continue;
+        if (fn.insts[i].op == HEX_IR_OP_NOP && !call_cont[i]) continue;
+        if (!call_cont[i] && !has_side_effects(fn.insts[i].op)) continue;
         live_inst[i] = 1u;
         if (!push_live_val(fn.inst_ssa_arg0[i])) return HEX_ERR_OOM;
         if (!push_live_val(fn.inst_ssa_arg1[i])) return HEX_ERR_OOM;
@@ -978,7 +995,7 @@ HexStatus optimize_ir(
     }
   }
 
-  const HexStatus du_st = rebuild_def_use(fn, scratch);
+  const HexStatus du_st = rebuild_def_use(fn, scratch, call_cont);
   if (du_st != HEX_OK) return du_st;
   recompute_digest(fn);
 

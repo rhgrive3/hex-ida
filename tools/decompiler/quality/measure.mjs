@@ -42,6 +42,8 @@ export const DEFAULT_NATIVE_CHUNK_TIMEOUT_MS = 120_000;
 export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
+// Increment when metric extraction or comparison semantics change.
+export const CORPUS_MEASUREMENT_VERSION = 3;
 
 const C_TYPE_KEYWORDS = new Set([
   'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
@@ -120,7 +122,7 @@ export function lexC(source) {
   return tokens;
 }
 
-function consumeTypeSpecifiers(tokens, startIdx) {
+function consumeTypeSpecifiers(tokens, startIdx, typeKeywords) {
   let j = startIdx;
   let sawType = false;
   while (j < tokens.length) {
@@ -133,7 +135,7 @@ function consumeTypeSpecifiers(tokens, startIdx) {
       }
       continue;
     }
-    if (tok.kind === 'ident' && C_TYPE_KEYWORDS.has(tok.text)) {
+    if (tok.kind === 'ident' && typeKeywords.has(tok.text)) {
       sawType = true;
       j++;
       continue;
@@ -147,28 +149,83 @@ function consumeTypeSpecifiers(tokens, startIdx) {
   return { endIdx: j, sawType };
 }
 
+// Remove only generated helper bodies, never arbitrary HEX_* type guards.
+function metricTokens(src) {
+  const lines = [];
+  let helperDepth = 0;
+  for (const line of src.split('\n')) {
+    if (helperDepth) {
+      if (/^\s*#\s*if(?:n?def)?\b/.test(line)) helperDepth++;
+      else if (/^\s*#\s*endif\b/.test(line)) helperDepth--;
+      continue;
+    }
+    if (/^\s*#\s*ifndef\s+(?:HEX_A64_Q_COPY|HEX_A64_FP_TO_INT_VALUE)\s*$/.test(line)) {
+      helperDepth = 1;
+      continue;
+    }
+    if (!/^\s*#/.test(line)) lines.push(line);
+  }
+  return lexC(lines.join('\n'));
+}
+
 export function analyzeDecompiledC(text, { runClang = false } = {}) {
   const src = String(text || '');
-  const tokens = lexC(src);
+  const tokens = metricTokens(src);
+  const typeKeywords = new Set(C_TYPE_KEYWORDS);
   const declared = new Set();
   let gotoCount = 0;
   let emptyBlocks = 0;
   let castCount = 0;
 
-  // Locate opening `{` of function body and collect parameter names before it.
+  // Find the actual function definition, not the first aggregate declaration
+  // or prototype in its preamble. Recognize generated typedef names.
   let bodyStart = -1;
+  let headerStart = 0;
+  let braceDepth = 0;
   let parenDepth = 0;
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
+    if (t.kind !== 'punct') continue;
+    if (t.text === '(') parenDepth++;
+    else if (t.text === ')') parenDepth--;
+    else if (t.text === '{') {
+      if (braceDepth === 0 && parenDepth === 0 &&
+          tokens[i - 1]?.text === ')' &&
+          !tokens.slice(headerStart, i).some(tok => tok.text === 'typedef')) {
+        bodyStart = i;
+        break;
+      }
+      braceDepth++;
+    } else if (t.text === '}') braceDepth--;
+    else if (t.text === ';' && braceDepth === 0 && parenDepth === 0) {
+      if (tokens[headerStart]?.text === 'typedef' &&
+          tokens[i - 1]?.kind === 'ident') {
+        typeKeywords.add(tokens[i - 1].text);
+      } else {
+        // File-scope object declaration, e.g. `extern unsigned char unk_1000[];`.
+        let j = headerStart;
+        while (j < i && tokens[j].kind === 'ident' &&
+               (tokens[j].text === 'extern' || tokens[j].text === 'static' || C_QUALIFIERS.has(tokens[j].text))) j++;
+        const { endIdx, sawType } = consumeTypeSpecifiers(tokens, j, typeKeywords);
+        const name = tokens[endIdx];
+        const after = tokens[endIdx + 1];
+        if (sawType && endIdx < i && name?.kind === 'ident' && !C_KEYWORDS.has(name.text) &&
+            after?.kind === 'punct' && ['[', ';', '=', ','].includes(after.text)) {
+          declared.add(name.text);
+        }
+      }
+      headerStart = i + 1;
+    }
+  }
+  parenDepth = 0;
+  for (let i = headerStart; i < bodyStart; i++) {
+    const t = tokens[i];
     if (t.kind === 'punct' && t.text === '(') parenDepth++;
     else if (t.kind === 'punct' && t.text === ')') parenDepth--;
-    else if (t.kind === 'punct' && t.text === '{' && parenDepth === 0) {
-      bodyStart = i;
-      break;
-    }
-    if (parenDepth === 1 && t.kind === 'ident' && !C_KEYWORDS.has(t.text)) {
+    if (parenDepth === 1 && t.kind === 'ident' &&
+        !C_KEYWORDS.has(t.text) && !typeKeywords.has(t.text)) {
       const next = tokens[i + 1];
-      if (next && next.kind === 'punct' && (next.text === ',' || next.text === ')' || next.text === '[')) {
+      if (next?.kind === 'punct' && [',', ')', '['].includes(next.text)) {
         declared.add(t.text);
       }
     }
@@ -187,8 +244,8 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
       if (t.kind === 'punct' && t.text === '(') {
         const prev = tokens[i - 1];
         const isNonCastPrefix = prev?.kind === 'ident' && C_NON_CAST_PREFIXES.has(prev.text);
-        if (!isNonCastPrefix && tokens[i + 1]?.kind === 'ident' && C_TYPE_KEYWORDS.has(tokens[i + 1].text)) {
-          const { endIdx, sawType } = consumeTypeSpecifiers(tokens, i + 1);
+        if (!isNonCastPrefix && tokens[i + 1]?.kind === 'ident' && typeKeywords.has(tokens[i + 1].text)) {
+          const { endIdx, sawType } = consumeTypeSpecifiers(tokens, i + 1, typeKeywords);
           const close = tokens[endIdx];
           const afterClose = tokens[endIdx + 1];
           const followedByExpr = Boolean(afterClose)
@@ -205,11 +262,11 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
       }
 
       // Local declaration(s): `<type-specifier>+ [*]* <ident> [;|=|[|,] ... ;`
-      if (t.kind === 'ident' && C_TYPE_KEYWORDS.has(t.text)) {
+      if (t.kind === 'ident' && typeKeywords.has(t.text)) {
         const prev = tokens[i - 1];
-        const prevIsType = prev?.kind === 'ident' && C_TYPE_KEYWORDS.has(prev.text);
+        const prevIsType = prev?.kind === 'ident' && typeKeywords.has(prev.text);
         if (!prevIsType) {
-          const { endIdx } = consumeTypeSpecifiers(tokens, i);
+          const { endIdx } = consumeTypeSpecifiers(tokens, i, typeKeywords);
           if (tokens[endIdx]?.kind === 'ident' && !C_KEYWORDS.has(tokens[endIdx].text)) {
             const after = tokens[endIdx + 1];
             if (after && after.kind === 'punct' && (after.text === ';' || after.text === '=' || after.text === '[' || after.text === ',')) {
@@ -257,7 +314,7 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
     for (let i = bodyStart + 1; i < tokens.length; i++) {
       const t = tokens[i];
       if (t.kind !== 'ident') continue;
-      if (C_KEYWORDS.has(t.text) || declared.has(t.text)) continue;
+      if (C_KEYWORDS.has(t.text) || typeKeywords.has(t.text) || declared.has(t.text)) continue;
       if (t.text.startsWith('__') || t.text.startsWith('sub_') || t.text.startsWith('loc_')) continue;
       const prev = tokens[i - 1];
       const next = tokens[i + 1];
@@ -777,6 +834,7 @@ export async function measureCorpus({
 
   return {
     schemaVersion: 1,
+    measurementVersion: CORPUS_MEASUREMENT_VERSION,
     commitSha,
     corpusVersion: loadedCorpus.version || 'v1',
     corpusSha256: computedCorpusSha256,
@@ -828,6 +886,15 @@ export function compareCorpusReports(current, baseline) {
   const eps = 1e-9;
   const regressions = [];
 
+  if (current?.measurementVersion !== baseline?.measurementVersion) {
+    regressions.push({
+      metric: 'measurementVersion',
+      baseline: baseline?.measurementVersion ?? null,
+      current: current?.measurementVersion ?? null,
+      reason: 'different metric extraction contracts; remeasure the baseline',
+    });
+  }
+
   // 1. Corpus SHA-256 identity check
   const curSha = current?.corpusSha256 ?? null;
   const baseSha = baseline?.corpusSha256 ?? null;
@@ -878,6 +945,21 @@ export function compareCorpusReports(current, baseline) {
       current: cur.successRate,
       delta: Number((cur.successRate - base.successRate).toFixed(6)),
     });
+  }
+  // The WO1 gate requires a non-decreasing Clang pass rate. On an identical
+  // corpus also reject a lower absolute pass count; neither can mask the other.
+  const countsComparable = Number.isInteger(cur.clangPassCount) && Number.isInteger(base.clangPassCount)
+    && Number.isInteger(cur.total) && cur.total === base.total
+    && cur.clangPassRate !== null && base.clangPassRate !== null;
+  if (countsComparable) {
+    if (cur.clangPassCount < base.clangPassCount) {
+      regressions.push({
+        metric: 'clangPassCount',
+        baseline: base.clangPassCount,
+        current: cur.clangPassCount,
+        delta: cur.clangPassCount - base.clangPassCount,
+      });
+    }
   }
   if (cur.clangPassRate !== null && base.clangPassRate !== null && cur.clangPassRate + eps < base.clangPassRate) {
     regressions.push({

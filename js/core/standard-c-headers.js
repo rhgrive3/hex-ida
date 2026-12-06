@@ -137,7 +137,8 @@ export const STANDARD_POSIX_LIBRARY_HEADERS = Object.freeze(new Map([
   ['getopt', '<unistd.h>'], ['fork', '<unistd.h>'], ['execvp', '<unistd.h>'], ['execl', '<unistd.h>'],
   ['execlp', '<unistd.h>'], ['execv', '<unistd.h>'], ['execve', '<unistd.h>'],
   ['pipe', '<unistd.h>'], ['dup', '<unistd.h>'], ['dup2', '<unistd.h>'], ['_exit', '<unistd.h>'],
-  // <sys/stat.h> / <sys/wait.h>
+  // <sys/mman.h> / <sys/stat.h> / <sys/wait.h>
+  ['mmap', '<sys/mman.h>'], ['munmap', '<sys/mman.h>'], ['mprotect', '<sys/mman.h>'],
   ['stat', '<sys/stat.h>'], ['fstat', '<sys/stat.h>'], ['waitpid', '<sys/wait.h>'],
   // <regex.h>
   ['regcomp', '<regex.h>'], ['regexec', '<regex.h>'], ['regfree', '<regex.h>'], ['regerror', '<regex.h>'],

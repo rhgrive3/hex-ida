@@ -412,7 +412,11 @@ static void test_e3_explicit_ops_zero_unhandled() {
       OP_FP_ABS, OP_FP_SQRT, OP_FP_MADD, OP_FP_MSUB,
       OP_ATOMIC_RMW, OP_ATOMIC_CAS, OP_NEON_INTRINSIC, OP_SYS_INTRINSIC, OP_PAC_INTRINSIC,
   };
-  for (IrOp op : ops) {
+  const size_t valid_count = sizeof(ops) / sizeof(ops[0]);
+  for (size_t op_idx = 0; op_idx <= valid_count + 1; ++op_idx) {
+    const bool malformed_rev = op_idx == valid_count;
+    const bool malformed_clz = op_idx == valid_count + 1;
+    const IrOp op = malformed_rev ? OP_REV : malformed_clz ? OP_CLZ : ops[op_idx];
     hex::Arena arena;
     arena.init_fixed(g_val_arena, sizeof(g_val_arena));
 
@@ -428,6 +432,23 @@ static void test_e3_explicit_ops_zero_unhandled() {
     insts[3].src1 = 1;
     insts[3].src2 = 2;
     insts[3].imm = 4;
+    if (op == OP_CLZ) {
+      insts[3].reg_class = REG_CLASS_GP;
+      insts[3].subop = malformed_clz ? BITOP_RBIT : BITOP_CLZ;
+      insts[3].src1 = insts[3].src2 = kNoVal;
+    }
+    if (op == OP_REV) {
+      insts[3].reg_class = REG_CLASS_GP;
+      insts[3].subop = malformed_rev ? BITOP_CLZ : BITOP_REV;
+      insts[3].src1 = insts[3].src2 = kNoVal;
+    }
+    if (op == OP_NEON_INTRINSIC) {
+      insts[0].reg_class = insts[1].reg_class = insts[3].reg_class = REG_CLASS_VEC;
+      insts[0].width = insts[1].width = insts[3].width = 128u;
+      insts[3].vec_arrangement = ARR_4S;
+      insts[3].subop = IR_NEON_FADD;
+      insts[3].src2 = kNoVal;
+    }
 
     BlockTerm terms[1]{};
     terms[0] = {TERM_RET, 64, 0, 0, 3, -1, -1, 0x5010};
@@ -446,6 +467,9 @@ static void test_e3_explicit_ops_zero_unhandled() {
     if (op == OP_PAC_INTRINSIC) {
       assert(res.unhandled_op_count == 1u);
       assert(contains(res.printed, "__hex_pac_op"));
+      assert(!validate_ir_v2_c_output(res).ok);
+    } else if (op == OP_NEON_INTRINSIC || malformed_rev || malformed_clz) {
+      assert(res.unhandled_op_count != 0u);
       assert(!validate_ir_v2_c_output(res).ok);
     } else {
       assert(res.unhandled_op_count == 0u);

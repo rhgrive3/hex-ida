@@ -128,7 +128,8 @@ test('final C AST preserves the declared stack identity through expression rewri
   ], { name: 'declared_stack_identity' });
   const result = decompile(model, opts);
   assert.match(result.pseudocode, /int64 var_10;/);
-  assert.match(result.pseudocode, /var_10 = \(int64_t\)\(a2 == 0 \? 0 : a1 \/ a2\);/);
+  assert.match(result.pseudocode, /var_10 = .*\(int64_t\)a1 \/ \(int64_t\)a2/);
+  assert.match(result.pseudocode, /var_10 = .*a2 == 0 \? 0 : .*a1 == INT64_MIN && .*a2 == -1 \? INT64_MIN/);
   assert.doesNotMatch(result.pseudocode, /local_p10/);
   assert.equal(result.types.locals[0]?.type, 'unknown');
 });
@@ -147,7 +148,12 @@ test('local declarations do not change emitted executable statements', () => {
     .filter((line) => line.kind !== 'sig' && line.kind !== 'decl' && !(line.kind === 'ctrl' && (line.text === '{' || line.text === '}')))
     .map((line) => line.text);
 
-  assert.deepEqual(executable, ['var_m10 = a1 / a2;', 'return 0;']);
+  assert.deepEqual(executable, ['var_m10 = a1 / a2;', 'return a1 / a2;']);
+
+  const emitted = decompile(model, opts);
+  assert.match(emitted.pseudocode, /return .*a2 == 0 \? 0 : .*a1 == INT64_MIN && .*a2 == -1 \? INT64_MIN/);
+  assert.match(emitted.pseudocode, /return .*\(int64_t\)a1 \/ \(int64_t\)a2/);
+  assert.doesNotMatch(emitted.pseudocode, /return a1 \/ a2;/);
 });
 
 

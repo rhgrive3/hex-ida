@@ -1905,9 +1905,10 @@ export class Backend {
           const req = this.call('readAt', { addr: blockBase, len: blockSize, text: false, priority });
           shared = { req, refCount: 0 };
           cache.inflight.set(blockKey, shared);
-          req.finally(() => {
+          const clearInflight = () => {
             if (cache.inflight.get(blockKey) === shared) cache.inflight.delete(blockKey);
-          });
+          };
+          req.then(clearInflight, clearInflight);
         }
         shared.refCount++;
         const offset = Number(at - blockBase);
@@ -1922,11 +1923,14 @@ export class Backend {
               this.call('readAt', { addr: at, len, text: false, priority }).then(resolve, reject);
               return;
             }
+            const fileOffset = res.fileOffset;
+            const offsetAt = (delta) => typeof fileOffset === 'bigint'
+              ? fileOffset + BigInt(delta) : fileOffset != null ? fileOffset + delta : undefined;
             const sliceEnd = Math.min(offset + len, res.bytes.length);
             const out = {
               found: true,
               region: res.region,
-              fileOffset: res.fileOffset != null ? res.fileOffset + offset : undefined,
+              fileOffset: offsetAt(offset),
               bytes: res.bytes.subarray(offset, sliceEnd),
             };
             for (let off = 0; off < res.bytes.length; off += len) {
@@ -1935,13 +1939,13 @@ export class Backend {
               cache.entries.set(k, {
                 found: true,
                 region: res.region,
-                fileOffset: res.fileOffset != null ? res.fileOffset + off : undefined,
+                fileOffset: offsetAt(off),
                 bytes: res.bytes.subarray(off, end),
               });
             }
             while (cache.entries.size > 64) cache.entries.delete(cache.entries.keys().next().value);
             resolve(out);
-          }, (err) => {
+          }).catch((err) => {
             if (!callerCancelled) reject(err);
           });
         });

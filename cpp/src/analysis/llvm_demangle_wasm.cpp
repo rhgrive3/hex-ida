@@ -9,6 +9,13 @@
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#if !defined(__wasm__) && !defined(HEX_DEMANGLE_FREESTANDING_STD)
+#include <cctype>
+#include <cstring>
+#include <limits>
+#include <string_view>
+#include <utility>
+#endif
 
 // ============================================================================
 // 1. Bounded Static Arenas & Dedicated Fixed I/O Buffers (Zero WASM Imports)
@@ -23,6 +30,7 @@ constexpr uint32_t kIoOutBufCap         = 8192u;
 constexpr uint32_t kMaxItaniumDepth     = 32u;
 constexpr uint32_t kMaxItaniumSubstRefs = 64u;
 constexpr uint32_t kMaxRustV0Depth      = 40u;
+constexpr uint32_t kMaxRustV0PrintSteps = 32768u;
 
 alignas(8) static char     g_out_buf[kOutputBufCap];
 alignas(8) static uint8_t  g_ast_arena[kAstArenaCap];
@@ -31,18 +39,24 @@ alignas(8) static uint8_t  g_io_in_buf[kMaxInputLen];
 alignas(8) static uint8_t  g_io_out_buf[kIoOutBufCap];
 alignas(4) static uint32_t g_io_out_len = 0u;
 
-static size_t g_ast_cursor = 0u;
-static size_t g_heap_cursor = 0u;
-static bool   g_arena_oom = false;
-static bool   g_out_overflowed = false;
+static size_t   g_ast_cursor = 0u;
+static size_t   g_heap_cursor = 0u;
+static uint32_t g_rust_v0_steps = 0u;
+static bool     g_in_rust_v0 = false;
+static bool     g_arena_oom = false;
+static bool     g_out_overflowed = false;
+static bool     g_out_budget_exceeded = false;
 
 extern "C" __attribute__((weak)) void hex_demangle_reset_swift_arena(void);
 
 inline void reset_arenas() {
   g_ast_cursor = 0u;
   g_heap_cursor = 0u;
+  g_rust_v0_steps = 0u;
+  g_in_rust_v0 = false;
   g_arena_oom = false;
   g_out_overflowed = false;
+  g_out_budget_exceeded = false;
   if (hex_demangle_reset_swift_arena) {
     hex_demangle_reset_swift_arena();
   }
@@ -442,10 +456,13 @@ inline bool starts_with(std::string_view haystack, std::string_view needle) noex
 // Bounds-checked, zero-malloc OutputBuffer backed by hex_demangle_detail::g_out_buf.
 // Never calls realloc() or abort(); records truncation in both Overflowed and g_out_overflowed.
 class OutputBuffer {
+  static constexpr uint32_t kMaxPrintSteps = 32768u;
   char* Buffer = hex_demangle_detail::g_out_buf;
   size_t CurrentPosition = 0;
   size_t BufferCapacity = hex_demangle_detail::kOutputBufCap - 1u;
+  uint32_t PrintSteps = 0u;
   bool Overflowed = false;
+  bool PrintBudgetExceeded = false;
 
   void markOverflow() {
     Overflowed = true;
@@ -499,6 +516,13 @@ class OutputBuffer {
 
   OutputBuffer& operator+=(std::string_view R) {
     if (Overflowed) return *this;
+    if (hex_demangle_detail::g_in_rust_v0) {
+      if (++hex_demangle_detail::g_rust_v0_steps > hex_demangle_detail::kMaxRustV0PrintSteps) {
+        hex_demangle_detail::g_out_budget_exceeded = true;
+        PrintBudgetExceeded = true;
+        return *this;
+      }
+    }
     const size_t Size = R.size();
     if (Size == 0u) return *this;
     const size_t avail = (CurrentPosition < BufferCapacity) ? (BufferCapacity - CurrentPosition) : 0u;
@@ -517,6 +541,13 @@ class OutputBuffer {
 
   OutputBuffer& operator+=(char C) {
     if (Overflowed) return *this;
+    if (hex_demangle_detail::g_in_rust_v0) {
+      if (++hex_demangle_detail::g_rust_v0_steps > hex_demangle_detail::kMaxRustV0PrintSteps) {
+        hex_demangle_detail::g_out_budget_exceeded = true;
+        PrintBudgetExceeded = true;
+        return *this;
+      }
+    }
     if (CurrentPosition < BufferCapacity) {
       Buffer[CurrentPosition++] = C;
     } else if (C != '\0') {
@@ -582,12 +613,30 @@ class OutputBuffer {
   char back() const { return CurrentPosition > 0u ? Buffer[CurrentPosition - 1u] : '\0'; }
   bool empty() const { return CurrentPosition == 0u; }
   bool isOverflowed() const { return Overflowed; }
+  bool isBudgetExceeded() const { return PrintBudgetExceeded; }
+  bool consumePrintStep() {
+    if (Overflowed || PrintBudgetExceeded) return false;
+    if (++PrintSteps > kMaxPrintSteps) {
+      PrintBudgetExceeded = true;
+      return false;
+    }
+    return true;
+  }
   char* getBuffer() {
     Buffer[CurrentPosition] = '\0';
     return Buffer;
   }
   char* getBufferEnd() { return CurrentPosition > 0u ? (Buffer + CurrentPosition - 1u) : Buffer; }
   size_t getBufferCapacity() const { return BufferCapacity; }
+};
+
+template <class A, class B>
+struct is_same_ty {
+  static constexpr bool value = false;
+};
+template <class A>
+struct is_same_ty<A, A> {
+  static constexpr bool value = true;
 };
 
 template <class T>
@@ -597,7 +646,17 @@ class ScopedOverride {
 
  public:
   ScopedOverride(T& Loc_) : ScopedOverride(Loc_, Loc_) {}
-  ScopedOverride(T& Loc_, T NewVal) : Loc(Loc_), Original(Loc_) { Loc_ = std::move(NewVal); }
+  ScopedOverride(T& Loc_, T NewVal) : Loc(Loc_), Original(Loc_) {
+    Loc_ = std::move(NewVal);
+    if constexpr (is_same_ty<T, size_t>::value) {
+      if (hex_demangle_detail::g_in_rust_v0) {
+        if (++hex_demangle_detail::g_rust_v0_steps > hex_demangle_detail::kMaxRustV0PrintSteps) {
+          hex_demangle_detail::g_out_budget_exceeded = true;
+          Loc_ = static_cast<T>(1000000u);
+        }
+      }
+    }
+  }
   ~ScopedOverride() { Loc = std::move(Original); }
   ScopedOverride(const ScopedOverride&) = delete;
   ScopedOverride& operator=(const ScopedOverride&) = delete;
@@ -608,6 +667,7 @@ DEMANGLE_NAMESPACE_END
 // ============================================================================
 // 4. Include Upstream LLVM ItaniumDemangle.h and RustDemangle.cpp
 // ============================================================================
+#define HEX_DEMANGLE_OUTPUT_BUDGET 1
 #include "../../third_party/llvm-demangle/ItaniumDemangle.h"
 
 namespace llvm::itanium_demangle {
@@ -1229,7 +1289,12 @@ int32_t hex_demangle_symbol(
     if (!is_rust_v0_nesting_safe(sym, sym_len)) {
       return HEX_ERR_RESOURCE_LIMIT;
     }
+    hex_demangle_detail::g_in_rust_v0 = true;
     char* demangled = llvm::rustDemangle(std::string_view(sym, sym_len));
+    hex_demangle_detail::g_in_rust_v0 = false;
+    if (hex_demangle_detail::g_out_budget_exceeded) {
+      return HEX_ERR_RESOURCE_LIMIT;
+    }
     if (hex_demangle_detail::g_arena_oom) {
       return HEX_ERR_OOM;
     }
@@ -1265,6 +1330,9 @@ int32_t hex_demangle_symbol(
   ast->print(ob);
   if (hex_demangle_detail::g_arena_oom) {
     return HEX_ERR_OOM;
+  }
+  if (ob.isBudgetExceeded()) {
+    return HEX_ERR_RESOURCE_LIMIT;
   }
 
   if (kind == HEX_DEMANGLE_RUST_LEGACY) {

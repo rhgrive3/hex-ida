@@ -23,15 +23,92 @@ enum IrNeonSubop : uint8_t {
   IR_NEON_EOR = 4,
   IR_NEON_FADD = 5,
   IR_NEON_FMUL = 6,
+  IR_NEON_BIC = 7,
+  IR_NEON_ORN = 8,
+  IR_NEON_BSL = 9,
+  IR_NEON_BIT = 10,
+  IR_NEON_BIF = 11,
+  IR_NEON_USHL = 12,
+  IR_NEON_CMEQ = 13,
+  IR_NEON_CMHI = 14,
+  IR_NEON_CMHS = 15,
   IR_NEON_DUP_GEN = 16,
   IR_NEON_DUP_ELEM = 17,
+  IR_NEON_CMGT = 18,
+  IR_NEON_CMGE = 19,
+  IR_NEON_UZP1 = 20,
+  IR_NEON_UZP2 = 21,
+  IR_NEON_ZIP1 = 22,
+  IR_NEON_ZIP2 = 23,
+  IR_NEON_TRN1 = 24,
+  IR_NEON_TRN2 = 25,
+  IR_NEON_EXT = 26,
   IR_NEON_MOVI = 32,
+  // Scalar SMOV with proven GP-backed storage: imm=[raw width:element width:bit offset].
+  IR_NEON_SMOV_PROVEN_GP = 33,
+  IR_NEON_MVNI = 34,
+  IR_NEON_ORR_IMM = 35,
+  IR_NEON_BIC_IMM = 36,
+  IR_NEON_MVN = 40,
+  IR_NEON_NEG = 41,
+  IR_NEON_ABS = 42,
+  IR_NEON_CNT = 43,
+  IR_NEON_REV64 = 44,
+  IR_NEON_REV32 = 45,
+  IR_NEON_REV16 = 46,
+  IR_NEON_CMEQ_ZERO = 47,
+  IR_NEON_CMLT_ZERO = 48,
+  IR_NEON_CMGT_ZERO = 49,
+  IR_NEON_CMGE_ZERO = 50,
+  IR_NEON_SHL_IMM = 51,
+  IR_NEON_USHR_IMM = 52,
+  IR_NEON_SSHR_IMM = 53,
+  IR_NEON_XTN = 54,
+  IR_NEON_UXTL = 55,
+  IR_NEON_SXTL = 56,
+  IR_NEON_UADDLV = 57,
+  IR_NEON_ADDV = 58,
+  IR_NEON_LANE_INS_ELEM = 60,
+  IR_NEON_LANE_INS_GEN = 61,
+  IR_NEON_LANE_UMOV = 62,
+  IR_NEON_SMOV = 63,
+  IR_NEON_DUP_SCALAR = 64,
+  IR_NEON_TBL = 65,
+  IR_NEON_TBL_STEP = 66,
+  IR_NEON_FSUB = 70,
+  IR_NEON_FDIV = 71,
+  IR_NEON_FMAX = 72,
+  IR_NEON_FMIN = 73,
+  IR_NEON_FMAXNM = 74,
+  IR_NEON_FMINNM = 75,
+  IR_NEON_FCMEQ = 76,
+  IR_NEON_FCMGT = 77,
+  IR_NEON_FCMGE = 78,
+  IR_NEON_FACGT = 79,
+  IR_NEON_FACGE = 80,
+  IR_NEON_FMLA = 81,
+  IR_NEON_FMLS = 82,
+  IR_NEON_FP_UNOP = 83,
+  IR_NEON_FP_ELEM = 84,
+  IR_NEON_LD1R = 85,
+  IR_NEON_LD_LANE = 86,
+  IR_NEON_ST_LANE = 87,
+  IR_NEON_LD_STRUCT_LANE = 88,
+  IR_NEON_ST_STRUCT_REG = 89,
+  IR_NEON_TAIL_BINOP = 100,
+  IR_NEON_TAIL_TEROP = 101,
+  IR_NEON_TAIL_UNOP = 102,
+  IR_NEON_TAIL_SHIFT = 103,
+  IR_NEON_TAIL_SHIFT_ACC = 104,
+  IR_NEON_UMOV_PROVEN_GP = 37,
 };
 
 // Subop encodings for OP_SYS_INTRINSIC
 enum IrSysSubop : uint8_t {
   IR_SYS_MRS = 0,
   IR_SYS_MSR = 1,
+  IR_SYS_BARRIER = 2,  // ordered effect, imm=full A64 encoding; no portable C lowering
+  IR_SYS_SVC = 3,
 };
 
 // Optional external switch-table target hint for indirect branch (DEC_BR -> OP_SWITCH / TERM_SWITCH).
@@ -39,6 +116,15 @@ struct SsaSwitchHint {
   uint32_t br_word_idx = 0u;
   const uint32_t* target_idxs = nullptr;
   uint32_t target_count = 0u;
+  const int64_t* case_values = nullptr;  // optional; defaults to 0..target_count-1
+  int32_t default_idx = -1;              // optional; -1 if bounds check is in pred block
+  uint8_t selector_reg = 0xFFu;          // optional GP reg for switch(selector); 0xFF = use BR reg
+  uint8_t selector_width = 64u;
+};
+
+struct SsaSwitchTarget {
+  int64_t value = 0;
+  int32_t target_block = -1;
 };
 
 struct SsaBuildOptions {
@@ -49,16 +135,35 @@ struct SsaBuildOptions {
   // platform and never modified by user code, so it survives calls.
   bool darwin_abi = false;
   bool run_optimize = true;
+  // Optional callback returning true iff `target` is a provably noreturn callee.
+  bool (*is_noreturn_target)(void* user, uint64_t target) = nullptr;
+  void* is_noreturn_user = nullptr;
   const SsaSwitchHint* switch_hints = nullptr;
   uint32_t switch_hint_count = 0u;
+  // Optional read-only image/section memory reader for external jump tables (.rodata).
+  bool (*read_mem)(void* user, uint64_t addr, uint32_t size, uint8_t* out) = nullptr;
+  void* read_mem_user = nullptr;
   // W3a/E13: which pre-call registers are real call arguments and must stay live through DCE.
   // Bits 0..30 = x0..x30 (x0..x8 + Swift x20..x22), bits 32..39 = v0..v7.
   // Called once per OP_CALL / OP_ICALL with a snapshot; target = 0 for OP_ICALL.
   // null (default) = old behavior (snapshots are not roots).
   static constexpr uint32_t kCallArgRootVecShift = 32u;
+  struct SsaCallArgRootInfo {
+    bool proto_known = false;
+    bool is_variadic = false;
+    uint64_t reg_mask = 0ULL;
+    uint64_t ret_reg_mask = 0ULL;
+  };
   using SsaCallArgRootFn = uint64_t (*)(void* user, uint32_t call_inst_id, uint64_t target);
+  using SsaCallArgRootInfoFn = bool (*)(void* user, uint32_t call_inst_id, uint64_t target,
+                                        SsaCallArgRootInfo* out);
   SsaCallArgRootFn call_arg_roots = nullptr;
+  SsaCallArgRootInfoFn call_arg_roots_v2 = nullptr;
   void* call_arg_roots_user = nullptr;
+  // When true, unprototyped calls (no call_arg_roots bits) keep live/written
+  // GP (x0..x7) and FP (v0..v7) arguments alive across DCE and attach them
+  // to SsaFunction::call_args[].
+  bool preserve_unprototyped_call_args = false;
 };
 
 // Register state reaching a call, captured immediately before each OP_CALL / OP_ICALL
@@ -71,7 +176,7 @@ struct SsaBuildOptions {
 static constexpr uint32_t kCallSnapGpRegs = 31u;   // x0..x30
 static constexpr uint32_t kCallSnapVecRegs = 8u;   // v0..v7
 struct SsaCallRegSnapshot {
-  uint32_t call_inst;                 // OP_CALL / OP_ICALL instruction id
+  uint32_t call_inst;                 // OP_CALL / OP_ICALL / OP_TAILCALL instruction id
   uint32_t gp[kCallSnapGpRegs];       // value in x0..x30 before the call (kNoVal if none)
   uint32_t vec[kCallSnapVecRegs];     // value in v0..v7 before the call
   uint32_t sp;                        // value in sp before the call
@@ -111,7 +216,16 @@ struct SsaFunction {
   uint32_t num_phi_args = 0u;
   uint32_t phi_arg_cap = 0u;
 
+  // Variable-length CALL / ICALL / TAILCALL argument SSA value pool.
+  uint32_t* call_args = nullptr;     // [call_arg_cap]
+  uint32_t num_call_args = 0u;
+  uint32_t call_arg_cap = 0u;
+
   BlockTerm* terms = nullptr;        // [num_blocks]
+  // Optional per-block switch metadata for TERM_SWITCH blocks [num_blocks].
+  const SsaSwitchTarget* const* switch_targets = nullptr;
+  const uint32_t* switch_target_counts = nullptr;
+  const int32_t* switch_defaults = nullptr;
 
   // Per-block instruction index arrays (PHIs first, then program order)
   uint32_t* blk_ir_off = nullptr;    // [num_blocks + 1]
@@ -129,6 +243,9 @@ struct SsaFunction {
   uint8_t ret_width = 0u;
   bool has_ret_val = false;
   bool ret_is_fp = false;
+  // True when some reachable RET leaves a value computed in this function in v0.
+  // Return inference may still pick an integer return; callers use this to fail closed.
+  bool ret_v0_computed = false;
   uint32_t live_inst_count = 0u;
 
   // Pre-call register snapshots (one per emitted OP_CALL / OP_ICALL, dominator-walk order).
@@ -138,7 +255,9 @@ struct SsaFunction {
 
   // W3a: copied from SsaBuildOptions by build_arm64_ssa() for optimize_arm64_ssa().
   SsaBuildOptions::SsaCallArgRootFn call_arg_roots = nullptr;
+  SsaBuildOptions::SsaCallArgRootInfoFn call_arg_roots_v2 = nullptr;
   void* call_arg_roots_user = nullptr;
+  bool preserve_unprototyped_call_args = false;
 
   bool dominates(int32_t d, int32_t n) const {
     if (d < 0 || n < 0) return false;
@@ -154,6 +273,8 @@ struct SsaFunction {
 // Build CFG, dominators, loops, irreducibility flag, and full register-space SSA IR
 // (x0..x30, sp, flags, v0..v31, mem_token) using dynamic allocations from `arena`.
 // Irreducible CFGs are accepted (sets out->irreducible_cfg = true).
+bool is_known_noreturn_symbol(const char* sym, uint32_t len = 0u);
+
 HexStatus build_arm64_ssa(
     hex::Arena& arena,
     const uint32_t* words,
@@ -168,6 +289,15 @@ HexStatus build_arm64_ssa(
 HexStatus optimize_arm64_ssa(
     hex::Arena& arena,
     SsaFunction& fn);
+
+// Appends variable-length call argument SSA value IDs to `fn.call_args`
+// (growing from `arena` if needed) and updates `fn.insts[call_inst_id]`.
+HexStatus set_ssa_call_args(
+    hex::Arena& arena,
+    SsaFunction& fn,
+    uint32_t call_inst_id,
+    const uint32_t* arg_ids,
+    uint32_t arg_count);
 
 // Convenience entrypoint: build_arm64_ssa followed by optimize_arm64_ssa (if opts->run_optimize).
 HexStatus build_and_optimize_arm64_ssa(

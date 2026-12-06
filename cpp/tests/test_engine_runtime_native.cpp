@@ -262,12 +262,12 @@ void test_wave7_expanded_arm64_lifting() {
   // 3. SUB (shifted register): sub w0, w0, w1; ret
   {
     const uint32_t w[2] = {0x4b010000u, 0xd65f03c0u};
-    expect_ok_contains(w, 2u, "fn", "a1 - a2", "return");
+    expect_ok_contains(w, 2u, "fn", "(uint32_t)a1 - (uint32_t)a2", "return");
   }
   // 4. AND (register): and w0, w0, w1; ret
   {
     const uint32_t w[2] = {0x0a010000u, 0xd65f03c0u};
-    expect_ok_contains(w, 2u, "fn", "a1 & a2", "return");
+    expect_ok_contains(w, 2u, "fn", "(uint32_t)a1 & (uint32_t)a2", "return");
   }
   // 5. EOR (register): eor x0, x0, x1; ret
   {
@@ -277,7 +277,7 @@ void test_wave7_expanded_arm64_lifting() {
   // 6. NOP skip: nop; add w0, w0, w1; ret
   {
     const uint32_t w[3] = {0xd503201fu, 0x0b010000u, 0xd65f03c0u};
-    expect_ok_contains(w, 3u, "fn", "a1 + a2", "return");
+    expect_ok_contains(w, 3u, "fn", "(uint32_t)a1 + (uint32_t)a2", "return");
   }
   // 7. MOVZ simple constants
   {
@@ -294,7 +294,7 @@ void test_wave7_expanded_arm64_lifting() {
   {
     const uint32_t frame_fn[5] = {
         0xa9bf7bfdu, 0x910003fdu, 0x0b010000u, 0xa8c17bfdu, 0xd65f03c0u};
-    expect_ok_contains(frame_fn, 5u, "fn", "a1 + a2", "return");
+    expect_ok_contains(frame_fn, 5u, "fn", "(uint32_t)a1 + (uint32_t)a2", "return");
 
     const uint32_t movz_255[2] = {0x52801fe0u, 0xd65f03c0u};
     expect_ok_contains(movz_255, 2u, "fn", "fn(void)", "return");

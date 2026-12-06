@@ -126,6 +126,36 @@ struct LoopInfo {
   BitVec body{};
 };
 
+static bool expr_has_side_effects(const CExpr* e, uint32_t depth = 0u) {
+  if (!e) return false;
+  if (depth >= 64u) return true;
+  switch (e->kind) {
+    case CEXPR_CALL:
+    case CEXPR_ASSIGN:
+    case CEXPR_DEREF:
+      return true;
+    case CEXPR_UNARY:
+      if (e->op == CUN_PRE_INC || e->op == CUN_PRE_DEC ||
+          e->op == CUN_POST_INC || e->op == CUN_POST_DEC) {
+        return true;
+      }
+      return expr_has_side_effects(e->lhs, depth + 1u);
+    default:
+      break;
+  }
+  if (expr_has_side_effects(e->lhs, depth + 1u) ||
+      expr_has_side_effects(e->rhs, depth + 1u) ||
+      expr_has_side_effects(e->third, depth + 1u)) {
+    return true;
+  }
+  if (e->args) {
+    for (uint32_t i = 0u; i < e->arg_count; ++i) {
+      if (expr_has_side_effects(e->args[i], depth + 1u)) return true;
+    }
+  }
+  return false;
+}
+
 class CfgStructurer {
  public:
   CfgStructurer(CAstBuilder& builder, const StructurerCfg& cfg, const StructurerOptions& opts)
@@ -1115,6 +1145,32 @@ class CfgStructurer {
     return true;
   }
 
+  bool switch_targets_reach_loop_header(const StructurerBlock& blk, int32_t header) {
+    const int32_t lid = header_to_loop_[header];
+    if (lid < 0) return false;
+    const LoopInfo& lp = loops_[static_cast<size_t>(lid)];
+    // In a do-while, C continue targets the latch, not the machine header.
+    if (lp.kind != LOOP_WHILE_INF) return false;
+
+    auto reaches_header = [&](int32_t target) {
+      for (uint32_t steps = 0u; steps < n_; ++steps) {
+        if (!charge_work() || !is_valid_block(target)) return false;
+        if (target == header) return true;
+        const StructurerBlock& next = cfg_.blocks[static_cast<uint32_t>(target)];
+        if (!lp.body.has(static_cast<uint32_t>(target)) || header_to_loop_[target] >= 0 ||
+            next.term_op != TERM_BR) return false;
+        target = next.succ_true;
+      }
+      return false;
+    };
+
+    if (!reaches_header(blk.switch_default)) return false;
+    for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
+      if (!reaches_header(blk.switch_targets[i].target_block)) return false;
+    }
+    return true;
+  }
+
   bool structure_region(int32_t cur,
                         int32_t stop_block,
                         int32_t loop_header,
@@ -1162,13 +1218,13 @@ class CfgStructurer {
 
       if (blk.term_op == TERM_BR) {
         const int32_t nxt = blk.succ_true;
-        if (nxt == stop_block) return true;
         if (loop_exit >= 0 && nxt == loop_exit) {
           CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
           if (!brk || !out.push_back(brk)) return false;
           ++stats_.num_break;
           return true;
         }
+        if (nxt == stop_block) return true;
         if (loop_header >= 0 && nxt == loop_header) {
           CStmt* cont = builder_.make_continue(effective_term_addr(blk), blk.id);
           if (!cont || !out.push_back(cont)) return false;
@@ -1183,11 +1239,24 @@ class CfgStructurer {
         int32_t merge = ipdom_[cur];
         if (merge < 0) merge = stop_block;
         if (!structure_switch(blk, merge, loop_header, loop_exit, depth + 1u, out)) return false;
-        if (loop_exit >= 0 && merge == loop_exit && stop_block != loop_exit) {
+        if (loop_exit >= 0 && merge == loop_exit && merge == stop_block) {
+          // Case breaks leave only the switch. Fallthrough from this switch
+          // reaches the enclosing loop's exit, not its next iteration.
           CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
           if (!brk || !out.push_back(brk)) return false;
           ++stats_.num_break;
           return true;
+        }
+        if (is_valid_block(loop_header) && ipdom_[cur] == loop_header && merge != stop_block) {
+          if (switch_targets_reach_loop_header(blk, loop_header)) {
+            // After the case-local breaks, re-enter the active loop without
+            // recursively structuring its header again.
+            CStmt* cont = builder_.make_continue(effective_term_addr(blk), blk.id);
+            if (!cont || !out.push_back(cont)) return false;
+            ++stats_.num_continue;
+            return true;
+          }
+          if (abort_reason_ != STRUCT_DEGRADE_NONE) return false;
         }
         cur = merge;
         continue;
@@ -1256,17 +1325,30 @@ class CfgStructurer {
 
         if (t == merge && f != merge) {
           // Single-branch inverted if: if (!cond) { f... }
-          CExpr* ncond = builder_.negate_cond(blk.cond, effective_term_addr(blk), blk.id);
           hex::Vec<CStmt*> then_stmts(arena_);
           if (!structure_region(f, merge, loop_header, loop_exit, -1, depth + 1u, then_stmts)) {
             return false;
           }
-          CStmt* then_blk = builder_.make_block(then_stmts.data(), static_cast<uint32_t>(then_stmts.size()),
-                                                is_valid_block(f) ? cfg_.blocks[f].addr : effective_term_addr(blk),
-                                                is_valid_block(f) ? static_cast<uint32_t>(f) : blk.id);
-          CStmt* ifs = builder_.make_if(ncond, then_blk, nullptr, effective_term_addr(blk), blk.id);
-          if (!ifs || !out.push_back(ifs)) return false;
-          ++stats_.num_if;
+          if (then_stmts.empty()) {
+            if (expr_has_side_effects(blk.cond)) {
+              CStmt* es = builder_.make_expr_stmt(blk.cond, effective_term_addr(blk), blk.id);
+              if (!es || !out.push_back(es)) return false;
+            }
+          } else {
+            CExpr* ncond = builder_.negate_cond(blk.cond, effective_term_addr(blk), blk.id);
+            CStmt* then_blk = builder_.make_block(then_stmts.data(), static_cast<uint32_t>(then_stmts.size()),
+                                                  is_valid_block(f) ? cfg_.blocks[f].addr : effective_term_addr(blk),
+                                                  is_valid_block(f) ? static_cast<uint32_t>(f) : blk.id);
+            CStmt* ifs = builder_.make_if(ncond, then_blk, nullptr, effective_term_addr(blk), blk.id);
+            if (!ifs || !out.push_back(ifs)) return false;
+            ++stats_.num_if;
+          }
+          if (loop_exit >= 0 && merge == loop_exit && merge == stop_block) {
+            CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
+            if (!brk || !out.push_back(brk)) return false;
+            ++stats_.num_break;
+            return true;
+          }
           cur = merge;
           continue;
         }
@@ -1277,12 +1359,25 @@ class CfgStructurer {
           if (!structure_region(t, merge, loop_header, loop_exit, -1, depth + 1u, then_stmts)) {
             return false;
           }
-          CStmt* then_blk = builder_.make_block(then_stmts.data(), static_cast<uint32_t>(then_stmts.size()),
-                                                is_valid_block(t) ? cfg_.blocks[t].addr : effective_term_addr(blk),
-                                                is_valid_block(t) ? static_cast<uint32_t>(t) : blk.id);
-          CStmt* ifs = builder_.make_if(blk.cond, then_blk, nullptr, effective_term_addr(blk), blk.id);
-          if (!ifs || !out.push_back(ifs)) return false;
-          ++stats_.num_if;
+          if (then_stmts.empty()) {
+            if (expr_has_side_effects(blk.cond)) {
+              CStmt* es = builder_.make_expr_stmt(blk.cond, effective_term_addr(blk), blk.id);
+              if (!es || !out.push_back(es)) return false;
+            }
+          } else {
+            CStmt* then_blk = builder_.make_block(then_stmts.data(), static_cast<uint32_t>(then_stmts.size()),
+                                                  is_valid_block(t) ? cfg_.blocks[t].addr : effective_term_addr(blk),
+                                                  is_valid_block(t) ? static_cast<uint32_t>(t) : blk.id);
+            CStmt* ifs = builder_.make_if(blk.cond, then_blk, nullptr, effective_term_addr(blk), blk.id);
+            if (!ifs || !out.push_back(ifs)) return false;
+            ++stats_.num_if;
+          }
+          if (loop_exit >= 0 && merge == loop_exit && merge == stop_block) {
+            CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
+            if (!brk || !out.push_back(brk)) return false;
+            ++stats_.num_break;
+            return true;
+          }
           cur = merge;
           continue;
         }
@@ -1300,7 +1395,12 @@ class CfgStructurer {
             return false;
           }
         }
-        if (then_stmts.empty() && !else_stmts.empty()) {
+        if (then_stmts.empty() && else_stmts.empty()) {
+          if (expr_has_side_effects(blk.cond)) {
+            CStmt* es = builder_.make_expr_stmt(blk.cond, effective_term_addr(blk), blk.id);
+            if (!es || !out.push_back(es)) return false;
+          }
+        } else if (then_stmts.empty()) {
           CExpr* ncond = builder_.negate_cond(blk.cond, effective_term_addr(blk), blk.id);
           CStmt* then_blk = builder_.make_block(else_stmts.data(), static_cast<uint32_t>(else_stmts.size()),
                                                 is_valid_block(f) ? cfg_.blocks[f].addr : effective_term_addr(blk),
@@ -1308,20 +1408,25 @@ class CfgStructurer {
           CStmt* ifs = builder_.make_if(ncond, then_blk, nullptr, effective_term_addr(blk), blk.id);
           if (!ifs || !out.push_back(ifs)) return false;
           ++stats_.num_if;
-          cur = merge;
-          continue;
+        } else {
+          CStmt* then_blk = builder_.make_block(then_stmts.data(), static_cast<uint32_t>(then_stmts.size()),
+                                                is_valid_block(t) ? cfg_.blocks[t].addr : effective_term_addr(blk),
+                                                is_valid_block(t) ? static_cast<uint32_t>(t) : blk.id);
+          CStmt* else_blk = else_stmts.empty()
+                                ? nullptr
+                                : builder_.make_block(else_stmts.data(), static_cast<uint32_t>(else_stmts.size()),
+                                                      is_valid_block(f) ? cfg_.blocks[f].addr : effective_term_addr(blk),
+                                                      is_valid_block(f) ? static_cast<uint32_t>(f) : blk.id);
+          CStmt* ifs = builder_.make_if(blk.cond, then_blk, else_blk, effective_term_addr(blk), blk.id);
+          if (!ifs || !out.push_back(ifs)) return false;
+          ++stats_.num_if;
         }
-        CStmt* then_blk = builder_.make_block(then_stmts.data(), static_cast<uint32_t>(then_stmts.size()),
-                                              is_valid_block(t) ? cfg_.blocks[t].addr : effective_term_addr(blk),
-                                              is_valid_block(t) ? static_cast<uint32_t>(t) : blk.id);
-        CStmt* else_blk = else_stmts.empty()
-                              ? nullptr
-                              : builder_.make_block(else_stmts.data(), static_cast<uint32_t>(else_stmts.size()),
-                                                    is_valid_block(f) ? cfg_.blocks[f].addr : effective_term_addr(blk),
-                                                    is_valid_block(f) ? static_cast<uint32_t>(f) : blk.id);
-        CStmt* ifs = builder_.make_if(blk.cond, then_blk, else_blk, effective_term_addr(blk), blk.id);
-        if (!ifs || !out.push_back(ifs)) return false;
-        ++stats_.num_if;
+        if (loop_exit >= 0 && merge == loop_exit && merge == stop_block) {
+          CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
+          if (!brk || !out.push_back(brk)) return false;
+          ++stats_.num_break;
+          return true;
+        }
         cur = merge;
         continue;
       }

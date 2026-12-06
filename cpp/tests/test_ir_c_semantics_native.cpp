@@ -1,0 +1,718 @@
+// C differential regressions adapted from #9995. Test executed behavior, not
+// old pretty-printing (e.g. Q loads/stores are now alignment-safe copies).
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "decompiler/ir/ir_c_backend.hpp"
+#include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/decomp_session.hpp"
+#include "decompiler/passes/arm64_ir_pipeline.hpp"
+
+namespace {
+using namespace hex::decompiler::ir;
+alignas(64) uint8_t scratch[8u * 1024u * 1024u];
+alignas(64) uint8_t output[4u * 1024u * 1024u];
+
+template <size_t N>
+std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_success = true,
+                      const char* declared_return = nullptr,
+                      const hex::decompiler::UserDecompileContext* ctx = nullptr) {
+  hex::Arena sa, oa;
+  sa.init_fixed(scratch, sizeof(scratch));
+  oa.init_fixed(output, sizeof(output));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = N;
+  in.base_addr = 0x1000;
+  in.name = name;
+  in.name_len = std::strlen(name);
+  in.emit_stdint_header = true;
+  in.user_ctx = ctx;
+  static hex::decompiler::UserDecompileContext user{};
+  if (declared_return) {
+    user.reset();
+    if (user.set_func(name, in.name_len, declared_return, std::strlen(declared_return)) != HEX_OK) {
+      std::fprintf(stderr, "%s: could not set return type\n", name);
+      std::abort();
+    }
+    in.user_ctx = &user;
+  }
+  IrV2Result res{};
+  const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
+  if (!expect_success) {
+    if (status != HEX_ERR_UNSUPPORTED || res.status != status) {
+      std::fprintf(stderr, "%s: expected unsupported, got status %d (result %d) stage %d loss %u\n",
+                   name, status, res.status, res.failed_stage, res.loss_flags);
+      std::abort();
+    }
+
+    // The raw IR result can retain rejected text for diagnostics. Ensure the
+    // IR publication boundary never exposes it as the decompiled function.
+    oa.reset();
+    sa.reset();
+    hex::decompiler::DecompSession session{};
+    session.emit = &oa;
+    session.scratch = &sa;
+    session.uctx = in.user_ctx;
+    const auto published = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, words, N, in.base_addr, name, in.name_len);
+    if (published != HEX_ERR_UNSUPPORTED || session.result.text != nullptr || session.result.text_len != 0u) {
+      std::fprintf(stderr, "%s: expected unsupported without published C, got status %d and %u bytes\n",
+                   name, published, session.result.text_len);
+      std::abort();
+    }
+    return {};
+  }
+  if (status != HEX_OK || res.loss_flags != 0 || !res.text || !res.text_len ||
+      (ctx && !res.user_ctx_applied)) {
+    std::fprintf(stderr, "%s: status %d stage %d loss %u\n", name, status,
+                 res.failed_stage, res.loss_flags);
+    std::abort();
+  }
+  return std::string(res.text, res.text_len);
+}
+
+// Exercise a recovered floating C type whose consumer is an integer zero
+// test. Construct typed IR explicitly so the fixture reaches the register-bit
+// coercion, rather than the separate lowering for a decoded FMOV.
+std::string lower_fp_register_zero(uint8_t width, const char* name) {
+  hex::Arena sa, oa;
+  sa.init_fixed(scratch, sizeof(scratch));
+  oa.init_fixed(output, sizeof(output));
+  IrInst insts[3]{};
+  for (IrInst& ins : insts) {
+    ins.src0 = ins.src1 = ins.src2 = ins.mem_token = ins.slot = kNoVal;
+    ins.var_idx = -1;
+  }
+  insts[0].op = OP_PARAM;
+  insts[0].width = width;
+  insts[0].slot = reg_slot_vec(0u);
+  insts[0].reg_class = REG_CLASS_VEC;
+  for (uint32_t i = 1u; i < 3u; ++i) {
+    insts[i].op = OP_CONST;
+    insts[i].width = 64u;
+    insts[i].block = i;
+    insts[i].imm = i == 1u;
+  }
+  BlockTerm terms[3]{};
+  terms[0].op = TERM_COND_ZERO;
+  terms[0].val = 0u;
+  terms[0].width = width;
+  terms[0].succ_true = 1;
+  terms[0].succ_false = 2;
+  for (uint32_t i = 1u; i < 3u; ++i) {
+    terms[i].op = TERM_RET;
+    terms[i].val = i;
+    terms[i].succ_true = terms[i].succ_false = -1;
+  }
+  uint64_t block_addrs[3] = {0x1000u, 0x1004u, 0x1008u};
+  IrType value_types[3] = {
+      width == 32u ? IrType::float32() : IrType::float64(), IrType::unknown(), IrType::unknown()};
+  TypeSource sources[3] = {TypeSource::ABI, TypeSource::NONE, TypeSource::NONE};
+  IrTypeMap types{3u, value_types, sources};
+  uint32_t count = 3u;
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &count;
+  in.inst_cap = 3u;
+  in.block_terms = terms;
+  in.block_count = 3u;
+  in.block_addrs = block_addrs;
+  in.types = &types;
+  IrCBackendConfig cfg{};
+  cfg.naming.default_func_name = name;
+  cfg.naming.default_func_name_len = std::strlen(name);
+  const auto res = run_ir_c_backend(oa, sa, in, cfg);
+  if (!res.ok || res.validate_failed() || !res.printed.text || !res.printed.text_len) std::abort();
+  return {res.printed.text, res.printed.text_len};
+}
+
+bool launch(const char* file, char* const argv[]) {
+  const pid_t pid = fork();
+  if (pid == 0) {
+    execvp(file, argv);
+    _exit(127);
+  }
+  int status = 0;
+  return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+}  // namespace
+
+int main() {
+  // Barriers must never disappear into successful executable C.
+  const uint32_t dmb[] = {0xd50339bfu, 0xf9400020u, 0xd65f03c0u};
+  const uint32_t dsb[] = {0xd5033f9fu, 0xd65f03c0u};
+  const uint32_t isb[] = {0xd5033fdfu, 0xd65f03c0u};
+  decompile(dmb, "dmb_ordered_effect", false);
+  decompile(dsb, "dsb_ordered_effect", false);
+  decompile(isb, "isb_ordered_effect", false);
+  const uint32_t adc[] = {0xeb01001fu, 0x9a030040u, 0xd65f03c0u};  // cmp x0,x1; adc x0,x2,x3
+  const uint32_t sbc[] = {0xeb01001fu, 0xda030040u, 0xd65f03c0u};  // cmp x0,x1; sbc x0,x2,x3
+  const uint32_t adc_w[] = {0x6b01001fu, 0x1a030040u, 0xd65f03c0u};  // cmp w0,w1; adc w0,w2,w3
+  const uint32_t ngc[] = {0xeb01001fu, 0xda0303e0u, 0xd65f03c0u};  // cmp x0,x1; ngc x0,x3
+  const uint32_t unknown_carry[] = {0x9a010000u, 0xd65f03c0u};  // carry not defined by this function
+  const uint32_t adcs[] = {0xeb01001fu, 0xba030040u, 0xd65f03c0u};
+  const uint32_t q_copy[] = {0xad400420u, 0xad000400u, 0xd65f03c0u};  // two 16-byte lanes
+  const uint32_t q_zero[] = {0x6f00e400u, 0xad000000u, 0xd65f03c0u};
+  const uint32_t q_mix[] = {0x3dc00020u, 0x3d800000u, 0x9e660000u, 0xd65f03c0u};
+  const uint32_t word_wrap[] = {0x0b020449u, 0x8b090000u, 0xd65f03c0u};
+  const uint32_t ror_w[] = {0x1ac12c00u, 0xd65f03c0u}; // ror w0,w0,w1
+  const uint32_t ror_x[] = {0x9ac12c00u, 0xd65f03c0u}; // ror x0,x0,x1
+  const uint32_t ror_load[] = {0xf9400000u, 0xf9400021u, 0x9ac12c00u, 0xd65f03c0u};
+  // The live value in x0 is an address even though the untyped function's
+  // recovered prototype is a GP return. Do not rely on implicit C conversion.
+  const uint32_t store_return_address[] = {0x91002000u, 0xf9000001u, 0xd65f03c0u};
+  // add x0,x0,#8; str x1,[x0]; mov w0,w0; ret
+  const uint32_t store_return_low_address[] = {0x91002000u, 0xf9000001u, 0x2a0003e0u, 0xd65f03c0u};
+  const uint32_t jump_table[] = {0x10000049u, 0x3860692au, 0x8b0a0929u, 0xd61f0120u};
+  const uint32_t rev_whole_w[] = {0x5ac00800u, 0xd65f03c0u};
+  const uint32_t rev_whole_x[] = {0xdac00c00u, 0xd65f03c0u};
+  const uint32_t rev_whole_load[] = {0xf9400000u, 0xdac00c00u, 0xd65f03c0u};
+  const uint32_t rev_whole_w_to_x[] = {0x5ac00800u, 0x8b010000u, 0xd65f03c0u};
+  const uint32_t clz_w[] = {0x5ac01000u, 0xd65f03c0u};
+  const uint32_t clz_x[] = {0xdac01000u, 0xd65f03c0u};
+  const uint32_t clz_mem[] = {0xf9400000u, 0xdac01000u, 0xd65f03c0u};
+  const uint32_t clz_shift[] = {0xdac01000u, 0xd3585c00u, 0xd65f03c0u};
+  const uint32_t clz_stack[] = {0xd10043ffu, 0xb4000062u, 0xf90007e0u, 0x14000002u,
+      0xf90007e1u, 0xf94007e2u, 0xf90007e3u, 0xf94007e4u, 0xdac01040u, 0x8b040000u,
+      0x910043ffu, 0xd65f03c0u};
+  const uint32_t rev16_w[] = {0x5ac00400u, 0xd65f03c0u};
+  const uint32_t rev16_x[] = {0xdac00400u, 0xd65f03c0u};
+  const uint32_t rev16_mem[] = {0xf9400000u, 0xdac00400u, 0xd65f03c0u};
+  const uint32_t rev16_add[] = {0x8b010000u, 0xdac00400u, 0xd65f03c0u};
+  const uint32_t rev_lane32_x[] = {0xdac00800u, 0xd65f03c0u};
+  const uint32_t rev_lane32_mem[] = {0xf9400000u, 0xdac00800u, 0xd65f03c0u};
+  const uint32_t rev_lane32_add[] = {0x8b010000u, 0xdac00800u, 0xd65f03c0u};
+  const uint32_t word_sub[] = {0x4b020029u, 0x8b090000u, 0xd65f03c0u};
+  const uint32_t word_mul[] = {0x1b027c29u, 0x8b090000u, 0xd65f03c0u};
+  const uint32_t word_neg[] = {0x4b0103e9u, 0x8b090000u, 0xd65f03c0u};
+  const uint32_t neon_add[] = {0x3dc00020u, 0x4ea08400u, 0x3d800000u, 0xd65f03c0u};
+  const uint32_t cls_w[] = {0x5ac01400u, 0xd65f03c0u};
+  const uint32_t cls_x[] = {0xdac01400u, 0xd65f03c0u};
+  const uint32_t cls_mem[] = {0xf9400000u, 0xdac01400u, 0xd65f03c0u};
+  const uint32_t cls_add[] = {0x8b010000u, 0xdac01400u, 0xd65f03c0u};
+  const uint32_t rbit_w[] = {0x5ac00000u, 0xd65f03c0u};
+  const uint32_t rbit_x[] = {0xdac00000u, 0xd65f03c0u};
+  const uint32_t rbit_w_or[] = {0x5ac00000u, 0xaa010000u, 0xd65f03c0u};
+  const uint32_t rbit_load_w[] = {0xb9400001u, 0x5ac00020u, 0xd65f03c0u};
+  const uint32_t rbit_load_x[] = {0xf9400001u, 0xdac00020u, 0xd65f03c0u};
+  const uint32_t fp_const[] = {0xd2933348u, 0xf2b33328u, 0xf2d33328u, 0xf2e7f728u,
+                               0x9e670101u, 0x1e610800u, 0xd65f03c0u};  // fmul d0,d0,0.1
+  // Integer→S/D fixed point, including the smallest and largest legal scales.
+  const uint32_t fixed_s32_s[] = {0x1e02fc00u, 0xd65f03c0u};  // scvtf s0,w0,#1
+  const uint32_t fixed_u32_d[] = {0x1e438000u, 0xd65f03c0u};  // ucvtf d0,w0,#32
+  const uint32_t fixed_u64_s[] = {0x9e030000u, 0xd65f03c0u};  // ucvtf s0,x0,#64
+  const uint32_t fixed_s64_d[] = {0x9e420400u, 0xd65f03c0u};  // scvtf d0,x0,#63
+  const uint32_t fixed_u32_s[] = {0x1e038400u, 0xd65f03c0u};  // ucvtf s0,w0,#31
+  const uint32_t fixed_s32_d[] = {0x1e428000u, 0xd65f03c0u};  // scvtf d0,w0,#32
+  const uint32_t fixed_s64_s[] = {0x9e020000u, 0xd65f03c0u};  // scvtf s0,x0,#64
+  const uint32_t fixed_u64_d[] = {0x9e43fc00u, 0xd65f03c0u};  // ucvtf d0,x0,#1
+  const uint32_t fixed_invalid_w[] = {0x1e024000u, 0xd65f03c0u}; // W permits only 1–32 fractional bits
+  const uint32_t fixed_inverse[] = {0x1e18e000u, 0xd65f03c0u}; // fcvtzs w0,s0,#8
+  const uint32_t fixed_inverse_u64[] = {0x9e598000u, 0xd65f03c0u}; // fcvtzu x0,d0,#32
+  const uint32_t fixed_inverse_s64[] = {0x9e580000u, 0xd65f03c0u}; // fcvtzs x0,d0,#64
+  const uint32_t umov_w[] = {0x9e670000u, 0x0e0c3c00u, 0xd65f03c0u}; // fmov d0,x0; umov w0,v0.s[1]
+  const uint32_t ins_extract[] = {0x4e0a1c00u, 0x0e0a3c00u, 0xd65f03c0u}; // ins v0.h[2],w0; umov w0,v0.h[2]
+  const uint32_t ins_element_extract[] = {0x9e670001u, 0x6e0c0420u, 0x0e0c3c00u, 0xd65f03c0u};
+  const uint32_t upper_move[] = {0x9eaf0000u, 0x9eae0000u, 0xd65f03c0u}; // fmov v0.d[1],x0; fmov x0,v0.d[1]
+  const uint32_t umov_livein[] = {0x4e183c00u, 0xd65f03c0u};
+  // umov x0, v0.d[1] of the live-in q0: the parameter is hex_vec128_t, which
+  // AAPCS64 passes in q0. unsigned __int128 would be passed in x0/x1.
+  const std::string umov_livein_c = decompile(umov_livein, "umov_livein");
+  if (umov_livein_c.find("umov_livein(hex_vec128_t ") == std::string::npos ||
+      umov_livein_c.find("(unsigned __int128 ") != std::string::npos) {
+    std::fprintf(stderr, "umov_livein: Q parameter is not hex_vec128_t\n%s\n", umov_livein_c.c_str());
+    std::abort();
+  }
+  const uint32_t smov_x[] = {0x9e670000u, 0x4e072c00u, 0xd65f03c0u};  // fmov d0,x0; smov x0,v0.b[3]
+  const uint32_t smov_w_to_x[] = {0x9e670000u, 0x0e072c00u, 0x91000400u, 0xd65f03c0u};  // smov w0; add x0,#1
+  const uint32_t smov_livein[] = {0x4e072c00u, 0xd65f03c0u};
+  const uint32_t smov_q_load[] = {0x3dc00000u, 0x4e072c00u, 0xd65f03c0u};
+  decompile(smov_livein, "smov_livein", true);
+  // Execute the loaded Q case below for all possible signed byte values.
+  const std::string smov_q_load_c = decompile(smov_q_load, "smov_q_load");
+  decompile(fixed_invalid_w, "fixed_invalid_w", false);
+
+  decompile(unknown_carry, "unknown_carry", false);
+  decompile(adcs, "adcs", true);
+  decompile(q_mix, "q_mix", true);
+  const uint32_t q_mix_1b[] = {0x3dc00020u, 0x3d000000u, 0xd65f03c0u};
+  decompile(q_mix_1b, "q_mix_1b", false);
+  decompile(jump_table, "jump_table", false);
+
+  // BFM (Rd=0, Rn=1), preserving the old destination. Exercise BFXIL,
+  // wrapped BFI, and the full-width masks on both register widths.
+  const uint32_t bfm_w_nonwrap[] = {0x33093820u, 0xd65f03c0u}; // r=9, s=14
+  const uint32_t bfm_w_wrap[] = {0x331d0820u, 0xd65f03c0u};    // r=29, s=2
+  const uint32_t bfm_w_full[] = {0x33007c20u, 0xd65f03c0u};    // r=0, s=31
+  const uint32_t bfm_x_nonwrap[] = {0xb3493820u, 0xd65f03c0u}; // r=9, s=14
+  const uint32_t bfm_x_wrap[] = {0xb3791c20u, 0xd65f03c0u};    // r=57, s=7
+  const uint32_t bfm_x_full[] = {0xb340fc20u, 0xd65f03c0u};    // r=0, s=63
+
+  std::string text = "#include <assert.h>\n#include <stdint.h>\n#include <string.h>\n";
+  // Real source symbols with the former synthesized spellings must still be
+  // callable as authored, without being invoked by lowered BFM instructions.
+  text += R"c(
+static unsigned external_bfm_calls;
+uint32_t __hex_bfm32(uint64_t d, uint64_t n, unsigned r, unsigned s) {
+    (void)d; (void)n; (void)r; (void)s;
+    ++external_bfm_calls;
+    return UINT32_C(0x11223344);
+}
+uint64_t __hex_bfm64(uint64_t d, uint64_t n, unsigned r, unsigned s) {
+    (void)d; (void)n; (void)r; (void)s;
+    ++external_bfm_calls;
+    return UINT64_C(0x5566778899aabbcc);
+}
+)c";
+  text += decompile(adc, "adc");
+  text += decompile(sbc, "sbc");
+  text += decompile(adc_w, "adc_w");
+  text += decompile(ngc, "ngc");
+  text += decompile(q_copy, "q_copy");
+  text += decompile(q_zero, "q_zero");
+  text += decompile(word_wrap, "word_wrap");
+  // The real source symbols must not supply the semantics of an instruction.
+  text += R"c(
+static unsigned external_ror_calls;
+uint32_t __hex_ror32(uint64_t x, uint64_t n) {
+    (void)x; (void)n;
+    ++external_ror_calls;
+    return UINT32_C(0x12345678);
+}
+uint64_t __hex_ror64(uint64_t x, uint64_t n) {
+    (void)x; (void)n;
+    ++external_ror_calls;
+    return UINT64_C(0x123456789abcdef0);
+}
+)c";
+  text += decompile(ror_w, "ror_w");
+  text += decompile(ror_x, "ror_x");
+  text += decompile(ror_load, "ror_load");
+  text += decompile(store_return_address, "store_return_address");
+  text += decompile(store_return_address, "store_return_pointer", true, "void *");
+  text += decompile(store_return_low_address, "store_return_low_address");
+  // STR keeps the full X1 live, while the LDR/byte LDR uses the W1 view.
+  const uint32_t scaled_sxtw[] = {0xf9000041u, 0xf861d800u, 0xd65f03c0u};
+  const uint32_t scaled_uxtw[] = {0xf9000041u, 0xf8615800u, 0xd65f03c0u};
+  const uint32_t scaled_lslx[] = {0xf9000041u, 0xf8617800u, 0xd65f03c0u};
+  const uint32_t byte_sxtw[] = {0xf9000041u, 0x3861c800u, 0xd65f03c0u};
+  const uint32_t byte_uxtw[] = {0xf9000041u, 0x38614800u, 0xd65f03c0u};
+  const auto append_indexed = [&](const auto& words, const char* name, bool extends) {
+    const auto c = decompile(words, name);
+    // Do not execute the old, potentially out-of-bounds C as a control.
+    if (extends && c.find("a1[a2]") != std::string::npos) {
+      std::fprintf(stderr, "dropped register-index extension: %s\n", name);
+      std::abort();
+    }
+    text += c;
+  };
+  append_indexed(scaled_sxtw, "scaled_sxtw", true);
+  append_indexed(scaled_uxtw, "scaled_uxtw", true);
+  append_indexed(scaled_lslx, "scaled_lslx", false);
+  append_indexed(byte_sxtw, "byte_sxtw", true);
+  append_indexed(byte_uxtw, "byte_uxtw", true);
+  // Both operands can be inferred as pointers from their other uses.
+  // These controls compile as standalone C; arbitrary pointer sums are not executed.
+  const uint32_t dual_ptr[] = {0xf9400023u, 0xf8617800u, 0xca030000u, 0xd65f03c0u};
+  const uint32_t dual_ptr_base[] = {0xf9400023u, 0xf9400004u, 0xf8617800u, 0xca030000u,
+                                    0xca040000u, 0xd65f03c0u};
+  text += decompile(dual_ptr, "dual_ptr");
+  text += decompile(dual_ptr_base, "dual_ptr_base");
+  // A named field is no reason to turn a pointer-valued machine index
+  // into a C array subscript. Compile this fixture, but do not invoke it.
+  const uint32_t dual_named[] = {0xf9400023u, 0x8b011004u, 0xf9400480u, 0xca030000u, 0xd65f03c0u};
+  static hex::decompiler::UserDecompileContext field_ctx{};
+  field_ctx.reset();
+  if (field_ctx.add_struct_field("Record", 6u, 8u, "payload", 7u, "uint64_t", 8u, 8u) != HEX_OK ||
+      field_ctx.bind_var_struct("a1", 2u, "Record", 6u) != HEX_OK) {
+    std::fputs("could not install named-index fixture metadata\n", stderr);
+    std::abort();
+  }
+  text += R"c(
+#include <stddef.h>
+typedef struct { uint64_t reserved; uint64_t payload; } Record;
+_Static_assert(sizeof(Record) == 16 && offsetof(Record, payload) == 8, "Record ABI layout");
+)c";
+  text += decompile(dual_named, "dual_named", true, nullptr, &field_ctx);
+  // Existing source symbols must not act as the semantics of raw REV.
+  text += R"c(
+static unsigned rev_whole_external_calls;
+uint32_t __hex_rev32(uint64_t x) { (void)x; ++rev_whole_external_calls; return 71; }
+uint64_t __hex_rev64(uint64_t x) { (void)x; ++rev_whole_external_calls; return 72; }
+static uint64_t rev_whole_ref(uint64_t x, unsigned width) {
+    uint64_t r = 0;
+    for (unsigned shift = 0; shift < width; shift += 8)
+        r = (r << 8) | ((x >> shift) & UINT64_C(255));
+    return r;
+}
+)c";
+  text += decompile(rev_whole_w, "rev_whole_w");
+  text += decompile(rev_whole_x, "rev_whole_x");
+  text += decompile(rev_whole_load, "rev_whole_load");
+  text += decompile(rev_whole_w_to_x, "rev_whole_w_to_x");
+  text += R"c(
+static unsigned external_bit_calls;
+uint32_t __hex_clz32(uint64_t x) { (void)x; ++external_bit_calls; return 71; }
+uint64_t __hex_clz64(uint64_t x) { (void)x; ++external_bit_calls; return 72; }
+uint32_t __hex_rev16_32(uint64_t x) { (void)x; ++external_bit_calls; return 73; }
+uint64_t __hex_rev16_64(uint64_t x) { (void)x; ++external_bit_calls; return 74; }
+uint64_t __hex_rev32_64(uint64_t x) { (void)x; ++external_bit_calls; return 75; }
+static unsigned clz_ref(uint64_t x, unsigned width) {
+    unsigned n = 0;
+    for (uint64_t mask = UINT64_C(1) << (width - 1); mask && !(x & mask); mask >>= 1) ++n;
+    return n;
+}
+static uint64_t rev_lane_ref(uint64_t x, unsigned width, unsigned index_mask) {
+    uint64_t r = 0;
+    for (unsigned i = 0; i < width / 8; ++i)
+        r |= ((x >> (8 * (i ^ index_mask))) & UINT64_C(255)) << (8 * i);
+    return r;
+}
+)c";
+  text += decompile(clz_w, "clz_w");
+  text += decompile(clz_x, "clz_x");
+  text += decompile(clz_mem, "clz_mem");
+  text += decompile(clz_shift, "clz_shift");
+  text += decompile(clz_stack, "clz_stack");
+  text += decompile(rev16_w, "rev16_w");
+  text += decompile(rev16_x, "rev16_x");
+  text += decompile(rev16_mem, "rev16_mem");
+  text += decompile(rev16_add, "rev16_add");
+  text += decompile(rev_lane32_x, "rev_lane32_x");
+  text += decompile(rev_lane32_mem, "rev_lane32_mem");
+  text += decompile(rev_lane32_add, "rev_lane32_add");
+  text += decompile(word_sub, "word_sub");
+  text += decompile(word_mul, "word_mul");
+  text += decompile(word_neg, "word_neg");
+  decompile(neon_add, "neon_add", true);
+  text += R"c(
+static unsigned external_unary_bit_calls;
+uint32_t __hex_cls32(uint64_t x) { (void)x; ++external_unary_bit_calls; return 81; }
+uint64_t __hex_cls64(uint64_t x) { (void)x; ++external_unary_bit_calls; return 82; }
+uint32_t __hex_rbit32(uint64_t x) { (void)x; ++external_unary_bit_calls; return 83; }
+uint64_t __hex_rbit64(uint64_t x) { (void)x; ++external_unary_bit_calls; return 84; }
+static unsigned cls_ref(uint64_t x, unsigned width) {
+    const uint64_t sign = (x >> (width - 1)) & 1;
+    unsigned n = 0;
+    while (n + 1 < width && ((x >> (width - 2 - n)) & 1) == sign) ++n;
+    return n;
+}
+static uint64_t rbit_ref(uint64_t x, unsigned width) {
+    uint64_t y = 0;
+    for (unsigned i = 0; i < width; ++i) y = (y << 1) | ((x >> i) & 1);
+    return y;
+}
+)c";
+  text += decompile(cls_w, "cls_w");
+  text += decompile(cls_x, "cls_x");
+  text += decompile(cls_mem, "cls_mem");
+  text += decompile(cls_add, "cls_add");
+  text += decompile(rbit_w, "rbit_w");
+  text += decompile(rbit_x, "rbit_x");
+  text += decompile(rbit_w_or, "rbit_w_or");
+  text += decompile(rbit_load_w, "rbit_load_w");
+  text += decompile(rbit_load_x, "rbit_load_x");
+  text += decompile(fp_const, "fp_const");
+  text += decompile(fixed_s32_s, "fixed_s32_s");
+  text += decompile(fixed_u32_d, "fixed_u32_d");
+  text += decompile(fixed_u64_s, "fixed_u64_s");
+  text += decompile(fixed_s64_d, "fixed_s64_d");
+  text += decompile(fixed_u32_s, "fixed_u32_s");
+  text += decompile(fixed_s32_d, "fixed_s32_d");
+  text += decompile(fixed_s64_s, "fixed_s64_s");
+  text += decompile(fixed_u64_d, "fixed_u64_d");
+  text += decompile(fixed_inverse, "fixed_inverse");
+  text += decompile(fixed_inverse_u64, "fixed_inverse_u64");
+  text += decompile(fixed_inverse_s64, "fixed_inverse_s64");
+  text += lower_fp_register_zero(32u, "fp_register_zero32");
+  text += lower_fp_register_zero(64u, "fp_register_zero64");
+  text += decompile(bfm_w_nonwrap, "bfm_w_nonwrap");
+  text += decompile(bfm_w_wrap, "bfm_w_wrap");
+  text += decompile(bfm_w_full, "bfm_w_full");
+  text += decompile(bfm_x_nonwrap, "bfm_x_nonwrap");
+  text += decompile(bfm_x_wrap, "bfm_x_wrap");
+  text += decompile(bfm_x_full, "bfm_x_full");
+  text += decompile(umov_w, "umov_w");
+  text += decompile(ins_extract, "ins_extract");
+  text += decompile(ins_element_extract, "ins_element_extract");
+  text += decompile(upper_move, "upper_move");
+  text += decompile(smov_x, "smov_x");
+  text += decompile(smov_w_to_x, "smov_w_to_x");
+  text += smov_q_load_c;
+  text += R"c(
+static uint32_t bits32(float x) { uint32_t b; memcpy(&b, &x, sizeof b); return b; }
+static uint64_t bits64(double x) { uint64_t b; memcpy(&b, &x, sizeof b); return b; }
+static uint64_t bfm_reference(unsigned width, uint64_t dst, uint64_t src, unsigned r, unsigned s) {
+    uint64_t result = 0;
+    for (unsigned i = 0; i < width; ++i) {
+        const unsigned j = (i + r) % width;
+        const int inserted = r <= s ? i <= s - r : i >= width - r && j <= s;
+        result |= (((inserted ? src >> j : dst >> i) & 1) << i);
+    }
+    return result;
+}
+int main(void) {
+    if ((uint32_t)umov_w(UINT64_C(0x89abcdef12345678)) != UINT32_C(0x89abcdef) ||
+        (uint32_t)ins_extract(UINT32_C(0xabcd9876)) != UINT32_C(0x9876) ||
+        (uint32_t)ins_element_extract(UINT64_C(0x98765432abcdef01)) != UINT32_C(0xabcdef01) ||
+        (uint64_t)upper_move(UINT64_C(0xfedcba9876543210)) != UINT64_C(0xfedcba9876543210)) return 1;
+    for (uint32_t b = 0u; b < 256u; ++b) {
+        const uint64_t x = UINT64_C(0xaabbccdd00112233) | ((uint64_t)b << 24);
+        const int64_t expected = b < 128u ? (int64_t)b : (int64_t)b - 256;
+        if (smov_x(x) != expected) return 1;
+        uint64_t qwords[2] = {x, UINT64_C(0xdeadbeefcafebabe)};
+        if ((int64_t)smov_q_load((void *)qwords) != expected) return 1;
+        if ((uint64_t)smov_w_to_x(x) != (uint64_t)(uint32_t)expected + UINT64_C(1)) return 1;
+    }
+    const uint64_t v[] = {0, 1, 0x7fffffff, 0x80000000, 0xffffffff,
+                          0x100000000, 0x7fffffffffffffff, 0x8000000000000000ull, UINT64_MAX};
+    const unsigned n = sizeof(v) / sizeof(v[0]);
+    for (unsigned i = 0; i < n; ++i) for (unsigned j = 0; j < n; ++j)
+    for (unsigned k = 0; k < n; ++k) for (unsigned l = 0; l < n; ++l) {
+        uint64_t a = v[i], b = v[j], x = v[k], y = v[l];
+        assert((uint64_t)adc(a, b, x, y) == x + y + (a >= b));
+        assert((uint64_t)sbc(a, b, x, y) == x - y - (a < b));
+        assert((uint32_t)adc_w(a, b, x, y) == (uint32_t)x + (uint32_t)y + ((uint32_t)a >= (uint32_t)b));
+        assert((uint64_t)ngc(a, b, x, y) == 0 - y - (a < b));
+        assert((uint64_t)word_wrap(a, b, x) == a + (uint32_t)((uint32_t)x * 3u));
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        for (unsigned j = 0; j < 128 + n; ++j) {
+            uint64_t count = j < 128 ? j : v[j - 128];
+            const unsigned cw = count & 31, cx = count & 63;
+            const uint32_t w = (uint32_t)v[i];
+            uint64_t x = v[i];
+            const uint32_t rw = cw ? (w >> cw) | (w << (32 - cw)) : w;
+            const uint64_t rx = cx ? (x >> cx) | (x << (64 - cx)) : x;
+            assert((uint32_t)ror_w(x, count) == rw);
+            assert((uint64_t)ror_x(x, count) == rx);
+            assert((uint64_t)ror_load(&x, &count) == rx);
+        }
+    }
+    assert(external_ror_calls == 0);
+    assert(__hex_ror32(0, 0) == UINT32_C(0x12345678));
+    assert(__hex_ror64(0, 0) == UINT64_C(0x123456789abcdef0));
+    assert(external_ror_calls == 2);
+    unsigned char src[35], dst[35], expected[35];
+    for (unsigned i = 0; i < sizeof(src); ++i) src[i] = i + 1;
+    memset(dst, 0xcc, sizeof(dst));
+    memcpy(expected, dst, sizeof(dst));
+    memcpy(expected + 1, src + 2, 32);
+    q_copy(dst + 1, src + 2);
+    assert(memcmp(dst, expected, sizeof(dst)) == 0);
+    memset(expected + 1, 0, 32);
+    q_zero(dst + 1);
+    assert(memcmp(dst, expected, sizeof(dst)) == 0);
+    uint64_t slots[2] = {UINT64_C(0x0123456789abcdef), 0};
+    const uint64_t stored = UINT64_C(0xfedcba9876543210);
+    const uint64_t address = (uint64_t)store_return_address(slots, stored);
+    assert(address == (uint64_t)(uintptr_t)&slots[1]);
+    assert(slots[0] == UINT64_C(0x0123456789abcdef) && slots[1] == stored);
+    uint64_t ptr_slots[2] = {UINT64_C(0x0123456789abcdef), 0};
+    void *ptr = store_return_pointer(ptr_slots, stored);
+    assert(ptr == &ptr_slots[1]);
+    assert(ptr_slots[0] == UINT64_C(0x0123456789abcdef) && ptr_slots[1] == stored);
+    const uint64_t wneg = UINT64_C(0x00000000ffffffff);
+    const uint64_t upper_dirty = UINT64_C(0x0000000100000001);
+    uint64_t sink = 0;
+    uint64_t access_words[] = {17, 34, 51};
+    uint8_t bytes_sp[] = {4, 9, 16};
+    assert(scaled_sxtw(&access_words[1], wneg, &sink) == 17 && sink == wneg);
+    assert(scaled_uxtw(&access_words[1], upper_dirty, &sink) == 51 && sink == upper_dirty);
+    assert(scaled_lslx(&access_words[1], 1, &sink) == 51 && sink == 1);
+    assert(byte_sxtw(&bytes_sp[1], wneg, &sink) == 4 && sink == wneg);
+    assert(byte_uxtw(&bytes_sp[1], upper_dirty, &sink) == 16 && sink == upper_dirty);
+    const uint64_t low_store_values[] = {0, 1, UINT64_C(0x8000000000000000), UINT64_MAX};
+    for (unsigned i = 0; i < sizeof(low_store_values) / sizeof(low_store_values[0]); ++i) {
+        uint64_t low_slots[2] = {UINT64_C(0x0123456789abcdef), 0};
+        assert(store_return_low_address(low_slots, low_store_values[i]) ==
+               (uint32_t)(uintptr_t)&low_slots[1]);
+        assert(low_slots[0] == UINT64_C(0x0123456789abcdef) &&
+               low_slots[1] == low_store_values[i]);
+    }
+    const uint64_t sample = UINT64_C(0x0102030405060708);
+    assert((uint64_t)rev_whole_x(sample) == UINT64_C(0x0807060504030201));
+    assert((uint32_t)rev_whole_w(sample) == UINT32_C(0x08070605));
+    for (unsigned i = 0; i < 64u; ++i) {
+        uint64_t probes[] = {0, UINT64_C(1) << i, sample, UINT64_MAX};
+        for (unsigned j = 0; j < sizeof(probes) / sizeof(probes[0]); ++j) {
+            const uint64_t x = probes[j];
+            assert((uint32_t)rev_whole_w(x) == rev_whole_ref(x, 32));
+            assert((uint64_t)rev_whole_x(x) == rev_whole_ref(x, 64));
+            assert((uint64_t)rev_whole_load(&probes[j]) == rev_whole_ref(x, 64));
+            assert(probes[j] == x);
+            assert((uint64_t)rev_whole_w_to_x(x, UINT64_C(1) << 32) ==
+                   rev_whole_ref(x, 32) + (UINT64_C(1) << 32));
+        }
+    }
+    assert(rev_whole_external_calls == 0);
+    assert(__hex_rev32(0) == 71 && __hex_rev64(0) == 72);
+    assert(rev_whole_external_calls == 2);
+    for (unsigned i = 0; i < 64u; ++i) {
+        const uint64_t bit = UINT64_C(1) << i;
+        uint64_t probes[] = {0, bit - 1, bit, bit + 1, UINT64_MAX, UINT64_C(0x0102030405060708)};
+        for (unsigned j = 0; j < sizeof(probes) / sizeof(probes[0]); ++j) {
+            const uint64_t x = probes[j];
+            assert(clz_w(x) == clz_ref((uint32_t)x, 32));
+            assert((uint64_t)clz_x(x) == clz_ref(x, 64));
+            assert((uint64_t)clz_mem(&probes[j]) == clz_ref(x, 64));
+            assert((uint64_t)clz_shift(x) == ((uint64_t)clz_ref(x, 64) << 40));
+            assert((uint32_t)rev16_w(x) == rev_lane_ref(x, 32, 1));
+            assert((uint64_t)rev16_x(x) == rev_lane_ref(x, 64, 1));
+            assert((uint64_t)rev16_mem(&probes[j]) == rev_lane_ref(x, 64, 1));
+            assert((uint64_t)rev16_add(x, 1) == rev_lane_ref(x + 1, 64, 1));
+            assert((uint64_t)rev_lane32_x(x) == rev_lane_ref(x, 64, 3));
+            assert((uint64_t)rev_lane32_mem(&probes[j]) == rev_lane_ref(x, 64, 3));
+            assert((uint64_t)rev_lane32_add(x, 1) == rev_lane_ref(x + 1, 64, 3));
+            assert(probes[j] == x);
+        }
+    }
+    const uint64_t sign64 = UINT64_C(0x8000000000000000);
+    assert((uint64_t)clz_stack(0, sign64, 1, sign64) == sign64 + 64u);
+    assert((uint64_t)clz_stack(0, sign64, 0, sign64) == sign64);
+    for (unsigned acc = 0; acc < n; ++acc) for (unsigned i = 0; i < n; ++i) {
+        const uint64_t x = v[i];
+        assert((uint64_t)word_neg(v[acc], x) == v[acc] + (uint32_t)(0u - (uint32_t)x));
+        for (unsigned j = 0; j < n; ++j) {
+            const uint64_t y = v[j];
+            assert((uint64_t)word_sub(v[acc], x, y) == v[acc] + (uint32_t)((uint32_t)x - (uint32_t)y));
+            assert((uint64_t)word_mul(v[acc], x, y) == v[acc] + (uint32_t)((uint32_t)x * (uint32_t)y));
+        }
+    }
+    assert(external_bit_calls == 0);
+    assert(__hex_clz32(0) == 71 && __hex_clz64(0) == 72);
+    assert(__hex_rev16_32(0) == 73 && __hex_rev16_64(0) == 74 && __hex_rev32_64(0) == 75);
+    assert(external_bit_calls == 5);
+    for (unsigned i = 0; i < 64u; ++i) {
+        const uint64_t bit = UINT64_C(1) << i;
+        uint64_t probes[] = {0, UINT64_MAX, bit, ~bit, bit - 1, ~(bit - 1), UINT64_C(0x0123456789abcdef)};
+        for (unsigned j = 0; j < sizeof(probes) / sizeof(probes[0]); ++j) {
+            const uint64_t x = probes[j];
+            uint32_t w = (uint32_t)x;
+            uint64_t high = UINT64_C(0x1234567800000000);
+            assert(cls_w(x) == cls_ref(w, 32));
+            assert((uint64_t)cls_x(x) == cls_ref(x, 64));
+            assert((uint64_t)cls_mem(&probes[j]) == cls_ref(x, 64));
+            assert((uint64_t)cls_add(x, 1) == cls_ref(x + 1, 64));
+            assert((uint32_t)rbit_w(x) == rbit_ref(w, 32));
+            assert((uint64_t)rbit_x(x) == rbit_ref(x, 64));
+            assert((uint64_t)rbit_w_or(x, high) == (high | rbit_ref(w, 32)));
+            assert((uint32_t)rbit_load_w(&w) == rbit_ref((uint32_t)x, 32));
+            assert((uint64_t)rbit_load_x(&probes[j]) == rbit_ref(x, 64));
+            assert(probes[j] == x && w == (uint32_t)x);
+        }
+    }
+    assert(external_unary_bit_calls == 0);
+    assert(__hex_cls32(0) == 81 && __hex_cls64(0) == 82);
+    assert(__hex_rbit32(0) == 83 && __hex_rbit64(0) == 84);
+    assert(external_unary_bit_calls == 4);
+    const double f = fp_const(1.0);
+    uint64_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    assert(bits == UINT64_C(0x3fb999999999999a));
+    const uint64_t fx[] = {
+        0, 1, 3, 0x7fffff, 0x800001, 0xffffff, 0x1000000, 0x1000001, 0x1000003,
+        0x7fffffff, 0x80000000, 0x80000001, 0xffffffff, 0x100000000,
+        0x1fffffffffffffull, 0x20000000000000ull, 0x20000000000001ull, 0x20000000000003ull,
+        0x7fffffffffffffffull, 0x8000000000000000ull, 0x8000000000000001ull, UINT64_MAX,
+    };
+    for (unsigned i = 0; i < sizeof(fx) / sizeof(fx[0]); ++i) {
+        const uint64_t u64 = fx[i];
+        const int64_t s64 = (int64_t)u64;
+        const uint32_t u32 = (uint32_t)u64;
+        const int32_t s32 = (int32_t)u32;
+        assert(bits32(fixed_s32_s(s32)) == bits32((float)s32 * 0x1p-1f));
+        assert(bits64(fixed_u32_d(u32)) == bits64((double)u32 * 0x1p-32));
+        assert(bits32(fixed_u64_s(u64)) == bits32((float)u64 * 0x1p-64f));
+        assert(bits64(fixed_s64_d(s64)) == bits64((double)s64 * 0x1p-63));
+        assert(bits32(fixed_u32_s(u32)) == bits32((float)u32 * 0x1p-31f));
+        assert(bits64(fixed_s32_d(s32)) == bits64((double)s32 * 0x1p-32));
+        assert(bits32(fixed_s64_s(s64)) == bits32((float)s64 * 0x1p-64f));
+        assert(bits64(fixed_u64_d(u64)) == bits64((double)u64 * 0x1p-1));
+    }
+    assert(bits32(fixed_s32_s(INT32_MIN)) == UINT32_C(0xce800000));  // -2^30
+    assert(bits32(fixed_u64_s(UINT64_MAX)) == UINT32_C(0x3f800000)); // nearest 1
+    assert(bits64(fixed_s64_d(INT64_MIN)) == UINT64_C(0xbff0000000000000)); // -1
+    assert(bits64(fixed_s32_d(0)) == 0);
+    if ((int32_t)fixed_inverse(1.25f) != 320 ||
+        (int32_t)fixed_inverse(-1.251f) != -320 ||
+        (int32_t)fixed_inverse(__builtin_inff()) != INT32_MAX ||
+        (int32_t)fixed_inverse(-__builtin_inff()) != INT32_MIN ||
+        (int32_t)fixed_inverse(__builtin_nanf("")) != 0 ||
+        (uint64_t)fixed_inverse_u64(0.5) != UINT64_C(2147483648) ||
+        (uint64_t)fixed_inverse_u64(-1.0) != 0 ||
+        (uint64_t)fixed_inverse_u64(0x1p32) != UINT64_MAX ||
+        (int64_t)fixed_inverse_s64(0.25) != INT64_C(4611686018427387904) ||
+        (int64_t)fixed_inverse_s64(-0.5) != INT64_MIN ||
+        (int64_t)fixed_inverse_s64(0.5) != INT64_MAX) return 1;
+    const uint32_t w[] = {0, UINT32_C(0x80000000), 1, UINT32_C(0x7f800000),
+                          UINT32_C(0x7fc00042), UINT32_C(0x7f800001)};
+    const uint64_t x[] = {0, UINT64_C(0x8000000000000000), 1, UINT64_C(0x7ff0000000000000),
+                          UINT64_C(0x7ff8000000000042), UINT64_C(0x7ff0000000000001)};
+    for (unsigned i = 0; i < sizeof(w) / sizeof(w[0]); ++i) {
+        float f;
+        double d;
+        memcpy(&f, &w[i], sizeof(f));
+        memcpy(&d, &x[i], sizeof(d));
+        assert(fp_register_zero32(f) == (w[i] == 0));
+        assert(fp_register_zero64(d) == (x[i] == 0));
+    }
+    for (unsigned i = 0; i < n; ++i) for (unsigned j = 0; j < n; ++j) {
+        const uint64_t d = v[i], s = v[j];
+        assert(bfm_w_nonwrap(d, s) == bfm_reference(32, d, s, 9, 14));
+        assert(bfm_w_wrap(d, s) == bfm_reference(32, d, s, 29, 2));
+        assert(bfm_w_full(d, s) == (uint32_t)s);
+        assert((uint64_t)bfm_x_nonwrap(d, s) == bfm_reference(64, d, s, 9, 14));
+        assert((uint64_t)bfm_x_wrap(d, s) == bfm_reference(64, d, s, 57, 7));
+        assert((uint64_t)bfm_x_full(d, s) == s);
+    }
+    assert(external_bfm_calls == 0);
+    assert(__hex_bfm32(0, 0, 0, 0) == UINT32_C(0x11223344));
+    assert(__hex_bfm64(0, 0, 0, 0) == UINT64_C(0x5566778899aabbcc));
+    assert(external_bfm_calls == 2);
+    return 0;
+}
+)c";
+  // Run from the repository, which is executable even on hosts with noexec /tmp.
+  char dir[] = "./.hex-ir-semantics-XXXXXX";
+  if (!mkdtemp(dir)) {
+    std::perror("cannot create native semantics test workspace");
+    return 1;
+  }
+  const std::string source = std::string(dir) + "/run.c";
+  const std::string binary = std::string(dir) + "/run";
+  {
+    std::ofstream file(source);
+    file << text;
+    file.close();
+    if (!file) {
+      std::fprintf(stderr, "Cannot write generated C fixture: %s\n", source.c_str());
+      return 1;
+    }
+  }
+  char cc[] = "cc", std[] = "-std=gnu11", opt[] = "-O2", san[] = "-fsanitize=undefined",
+       fatal[] = "-fno-sanitize-recover=undefined", strict[] = "-Werror=int-conversion",
+       strict_ptr[] = "-Werror=pointer-to-int-cast",
+       strict_decl[] = "-Werror=implicit-function-declaration", out[] = "-o";
+  char* compile[] = {cc, std, opt, san, fatal, strict, strict_ptr, strict_decl, out, const_cast<char*>(binary.c_str()),
+                     const_cast<char*>(source.c_str()), nullptr};
+  char* run[] = {const_cast<char*>(binary.c_str()), nullptr};
+  if (!launch(cc, compile) || !launch(run[0], run)) {
+    std::fprintf(stderr, "Generated C did not compile or disagreed with the ISA reference (see %s)\n",
+                 source.c_str());
+    return 1;
+  }
+  unlink(source.c_str());
+  unlink(binary.c_str());
+  rmdir(dir);
+  std::puts("test_ir_c_semantics_native: carry, word wrap, 32-byte Q effects, FP constant, FP register-bit branch, and bitfield merge PASS");
+  return 0;
+}

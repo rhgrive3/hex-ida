@@ -37,7 +37,7 @@ jobs:
   g-recompile:
     name: G-RECOMPILE corpus quality gate
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -75,65 +75,58 @@ jobs:
           npm run fixtures:large
           node tools/decompiler/corpus/build-corpus.mjs --verify-sha
 
-      - name: Fetch previous main baseline artifact
+      - name: Obtain comparable exact-base measurement
         id: baseline
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           mkdir -p reports/wo1-quality/baseline
-          PREV_RUN_ID="$(gh run list \
-            --repo "${{ github.repository }}" \
-            --workflow decompiler-quality.yml \
-            --branch main \
-            --status success \
-            --limit 1 \
-            --json databaseId \
-            --jq '.[0].databaseId // empty' 2>/dev/null || true)"
-          if [ -n "$PREV_RUN_ID" ]; then
-            echo "Found previous main run: $PREV_RUN_ID"
-            # upload-artifact preserves paths relative to the common ancestor
-            # when the quality report and corpus checksum are uploaded together.
-            # Keep the download isolated so an existing checkout file cannot
-            # satisfy the baseline gate.
+          BASE_REPORT=reports/wo1-quality/baseline/decompiler-quality-report.json
+          # Reuse only a report for the exact base with the same measurement contract.
+          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && [[ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+            PREV_RUN_ID="$(gh run list --repo "${{ github.repository }}" --workflow decompiler-quality.yml --branch main --commit "$BASE_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
+            VERSION="$(node --input-type=module -e 'import {CORPUS_MEASUREMENT_VERSION as v} from "./tools/decompiler/quality/measure.mjs"; console.log(v)')"
+            CORPUS_SHA="$(sha256sum tools/decompiler/corpus/corpus-v1.json | cut -d' ' -f1)"
+            # upload-artifact keeps paths relative to the common root of the uploaded
+            # files. Download into an isolated dir so a checkout file cannot pass as
+            # the baseline, and accept exactly one of the flat or nested layouts.
             DOWNLOAD_DIR="$(mktemp -d)"
-            trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
-            if gh run download "$PREV_RUN_ID" \
-              --repo "${{ github.repository }}" \
-              --name decompiler-quality-report \
-              --dir "$DOWNLOAD_DIR"; then
-              FLAT="$DOWNLOAD_DIR/decompiler-quality-report.json"
-              NESTED="$DOWNLOAD_DIR/reports/wo1-quality/decompiler-quality-report.json"
-              if [ -f "$FLAT" ] && [ -f "$NESTED" ]; then
+            fetch_base_report() {
+              gh run download "$PREV_RUN_ID" --repo "${{ github.repository }}" --name decompiler-quality-report --dir "$DOWNLOAD_DIR" || return 1
+              local flat="$DOWNLOAD_DIR/decompiler-quality-report.json"
+              local nested="$DOWNLOAD_DIR/reports/wo1-quality/decompiler-quality-report.json"
+              if [ -f "$flat" ] && [ -f "$nested" ]; then
                 echo "::error::G-RECOMPILE ambiguous baseline artifact layout."
                 exit 1
-              elif [ -f "$NESTED" ]; then
-                BASELINE="$NESTED"
-              elif [ -f "$FLAT" ]; then
-                BASELINE="$FLAT"
-              else
-                BASELINE=""
+              elif [ -f "$nested" ]; then cp -- "$nested" "$BASE_REPORT"
+              elif [ -f "$flat" ]; then cp -- "$flat" "$BASE_REPORT"
+              else return 1
               fi
-              if [ -n "$BASELINE" ]; then
-                cp -- "$BASELINE" reports/wo1-quality/baseline/decompiler-quality-report.json
-                echo "has_baseline=true" >> "$GITHUB_OUTPUT"
-                echo "baseline_run_id=$PREV_RUN_ID" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
+            }
+            if [ -n "$PREV_RUN_ID" ] && fetch_base_report &&
+               node -e 'const fs=require("node:fs"); const p=JSON.parse(fs.readFileSync(process.argv[1])); if(p.commitSha!==process.argv[2] || p.measurementVersion!==Number(process.argv[3]) || p.corpusSha256!==process.argv[4]) process.exit(1)' "$BASE_REPORT" "$BASE_SHA" "$VERSION" "$CORPUS_SHA"; then
+              echo "Using matching exact-base measurement $PREV_RUN_ID"
+            else
+              # Execute the base's implementation using THIS revision's meter,
+              # the same verified corpus, and the same compiler.
+              rm -f "$BASE_REPORT"
+              BASE_DIR="$RUNNER_TEMP/hex-quality-base"
+              git worktree add --detach "$BASE_DIR" "$BASE_SHA"
+              trap 'git worktree remove --force "$BASE_DIR"' EXIT
+              BASE_BIN="$RUNNER_TEMP/hex-quality-base-runner"
+              BASE_DIR="$BASE_DIR" BASE_BIN="$BASE_BIN" node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({repoRoot:process.env.BASE_DIR,outBin:process.env.BASE_BIN})'
+              node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin "$BASE_BIN" --out "$BASE_REPORT" --sha "$BASE_SHA"
+              test -s "$BASE_REPORT"
             fi
-          fi
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            echo "::error::G-RECOMPILE fail-closed: failed to fetch prior main baseline artifact on pull_request event."
+            echo "has_baseline=true" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "::error::G-RECOMPILE fail-closed: missing exact PR base SHA."
             exit 1
-          fi
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] || { [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" = "main" ]; }; then
-            echo "No prior main baseline artifact found; explicitly bootstrapping baseline for ${EVENT_NAME} (${REF_NAME})."
+          else
             echo "has_baseline=false" >> "$GITHUB_OUTPUT"
-            exit 0
           fi
-          echo "::error::G-RECOMPILE fail-closed: baseline artifact unavailable for event ${EVENT_NAME}."
-          exit 1
 
       - name: Run native decompiler and clang quality measurement (G-RECOMPILE)
         env:

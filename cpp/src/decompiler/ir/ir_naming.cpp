@@ -163,6 +163,7 @@ static bool inst_produces_local_var(const IrInst& ins) {
     case OP_FLAG_SUB:
     case OP_FLAG_ADD:
     case OP_FLAG_TST:
+    case OP_FLAG_CCMP:
     case OP_FP_CMP:
     case OP_MEM_STORE:
     case OP_EXCLUSIVE_CLEAR:

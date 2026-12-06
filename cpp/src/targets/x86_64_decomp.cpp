@@ -127,13 +127,84 @@ bool map_x86_cc_to_cemit_cmp(uint8_t cc, uint8_t& out_cmp) {
   }
 }
 
-// Frame prologue/epilogue recognizers.
-bool is_frame_prologue_or_epilogue(const HexX86Decoded& d, int64_t& rbp_delta_from_rsp) {
+// Per-block frame state relative to entry RSP.
+struct FrameState {
+  int64_t sp_delta;
+  bool fp_valid;
+  int64_t fp_delta;
+
+  bool operator==(const FrameState& o) const {
+    return sp_delta == o.sp_delta && fp_valid == o.fp_valid && (!fp_valid || fp_delta == o.fp_delta);
+  }
+  bool operator!=(const FrameState& o) const { return !(*this == o); }
+};
+
+enum FrameStepKind : uint8_t {
+  FRAME_NOT_FRAME = 0u,
+  FRAME_OK = 1u,
+  FRAME_BAIL = 2u,
+};
+
+uint8_t instruction_dst_gpr_if_mod3_or_imm(const HexX86Decoded& d) {
+  const uint8_t mod = static_cast<uint8_t>((d.modrm >> 6) & 3u);
+  if (d.kind == HEX_X86_KIND_MOV) {
+    if (d.opcode >= 0xb0u && d.opcode <= 0xb7u) {
+      if (d.rex == 0u && d.rm >= 4u && d.rm <= 7u) return kRegNone;
+      return d.rm;
+    }
+    if (d.opcode >= 0xb8u && d.opcode <= 0xbfu) return d.rm;
+    if ((d.opcode == 0xc6u || d.opcode == 0xc7u) && mod == 3u) return d.rm;
+    if ((d.opcode == 0x88u || d.opcode == 0x89u) && mod == 3u) return d.rm;
+    if (d.opcode == 0x8au || d.opcode == 0x8bu) return d.reg;
+  } else if (d.kind == HEX_X86_KIND_MOVZX || d.kind == HEX_X86_KIND_LEA || d.kind == HEX_X86_KIND_MUL) {
+    return d.reg;
+  } else if (d.kind == HEX_X86_KIND_ALU) {
+    if (d.opcode < 0x40u) {
+      const uint8_t sub = static_cast<uint8_t>(d.opcode & 7u);
+      if (sub == 1u && mod == 3u) return d.rm;
+      if (sub == 3u) return d.reg;
+      if (sub == 5u) return 0u;
+    } else if ((d.opcode == 0x80u || d.opcode == 0x81u || d.opcode == 0x83u) && mod == 3u) {
+      return d.rm;
+    } else if ((d.opcode == 0xc0u || d.opcode == 0xc1u ||
+                (d.opcode >= 0xd0u && d.opcode <= 0xd3u)) && mod == 3u) {
+      return d.rm;
+    } else if ((d.opcode == 0xf6u || d.opcode == 0xf7u) && mod == 3u) {
+      const uint8_t grp = static_cast<uint8_t>((d.modrm >> 3) & 7u);
+      if (grp == 2u || grp == 3u) return d.rm;
+    } else if ((d.opcode == 0xfeu || d.opcode == 0xffu) && mod == 3u) {
+      const uint8_t grp = static_cast<uint8_t>((d.modrm >> 3) & 7u);
+      if (grp == 0u || grp == 1u) return d.rm;
+    }
+  }
+  return kRegNone;
+}
+
+// Frame prologue/epilogue recognizers + entry-RSP-relative state transition.
+FrameStepKind step_frame_state(const HexX86Decoded& d, FrameState& st) {
   // push rbp (0x55) / pop rbp (0x5d)
-  if (d.kind == HEX_X86_KIND_PUSH && d.opcode == 0x55u && d.rm == 5u) return true;
-  if (d.kind == HEX_X86_KIND_POP && d.opcode == 0x5du && d.rm == 5u) return true;
+  if (d.kind == HEX_X86_KIND_PUSH && d.opcode == 0x55u && d.rm == 5u) {
+    if (d.op_size != 64u) return FRAME_BAIL;
+    st.sp_delta -= 8;
+    return FRAME_OK;
+  }
+  if (d.kind == HEX_X86_KIND_POP && d.opcode == 0x5du && d.rm == 5u) {
+    if (d.op_size != 64u) return FRAME_BAIL;
+    st.sp_delta += 8;
+    st.fp_valid = false;
+    return FRAME_OK;
+  }
+  // Any other push/pop modifies RSP dynamically/outside frame prologue -> bail to general.
+  if (d.kind == HEX_X86_KIND_PUSH || d.kind == HEX_X86_KIND_POP) {
+    return FRAME_BAIL;
+  }
   // leave (0xc9, tagged as NOP in decode loop)
-  if (d.opcode == 0xc9u && d.kind == HEX_X86_KIND_NOP) return true;
+  if (d.opcode == 0xc9u && d.kind == HEX_X86_KIND_NOP) {
+    if (!st.fp_valid) return FRAME_BAIL;
+    st.sp_delta = st.fp_delta + 8;
+    st.fp_valid = false;
+    return FRAME_OK;
+  }
   const uint8_t mod = static_cast<uint8_t>((d.modrm >> 6) & 3u);
   // mov rbp, rsp
   if (d.kind == HEX_X86_KIND_MOV && (d.opcode == 0x89u || d.opcode == 0x8bu) &&
@@ -141,27 +212,47 @@ bool is_frame_prologue_or_epilogue(const HexX86Decoded& d, int64_t& rbp_delta_fr
     const uint8_t dst = (d.opcode == 0x89u) ? d.rm : d.reg;
     const uint8_t src = (d.opcode == 0x89u) ? d.reg : d.rm;
     if (dst == 5u && src == 4u) {
-      rbp_delta_from_rsp = 0;
-      return true;
+      if (d.op_size != 64u) return FRAME_BAIL;
+      st.fp_valid = true;
+      st.fp_delta = st.sp_delta;
+      return FRAME_OK;
     }
   }
   // lea rbp, [rsp + disp]
   if (d.kind == HEX_X86_KIND_LEA && (d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u &&
       mod != 3u && (d.flags & HEX_X86_FLAG_RIP_REL) == 0u &&
       d.reg == 5u && d.rm == 4u && d.index_reg == kRegNone) {
-    rbp_delta_from_rsp = (d.flags & HEX_X86_FLAG_HAS_DISP) != 0u ? d.disp : 0;
-    return true;
+    if (d.op_size != 64u) return FRAME_BAIL;
+    const int64_t disp = (d.flags & HEX_X86_FLAG_HAS_DISP) != 0u ? d.disp : 0;
+    st.fp_valid = true;
+    st.fp_delta = st.sp_delta + disp;
+    return FRAME_OK;
   }
-  // sub rsp, imm / add rsp, imm
+  // sub rsp, imm / add rsp, imm (and fail-closed on other RSP ALU like `and rsp, -16`)
   if (d.kind == HEX_X86_KIND_ALU && (d.opcode == 0x81u || d.opcode == 0x83u) &&
       (d.flags & HEX_X86_FLAG_HAS_MODRM) != 0u && mod == 3u && d.rm == 4u) {
+    if (d.op_size != 64u) return FRAME_BAIL;
     const uint8_t grp = static_cast<uint8_t>((d.modrm >> 3) & 7u);
-    if (grp == 0u || grp == 5u) return true;
+    if (grp == 0u) {
+      st.sp_delta += d.imm;
+      return FRAME_OK;
+    }
+    if (grp == 5u) {
+      st.sp_delta -= d.imm;
+      return FRAME_OK;
+    }
+    return FRAME_BAIL;
   }
-  return false;
+  // Any other instruction writing RSP (dynamic allocation/stack pivot) must bail to general.
+  const uint8_t dst = instruction_dst_gpr_if_mod3_or_imm(d);
+  if (dst == 4u) return FRAME_BAIL;
+  if (dst == 5u) st.fp_valid = false;
+  return FRAME_NOT_FRAME;
 }
 
-bool is_stack_mem_operand(const HexX86Decoded& d, int64_t rbp_delta, int64_t& out_slot_key) {
+bool is_stack_mem_operand(const HexX86Decoded& d, const FrameState& st,
+                          int64_t& out_slot_key, bool& out_invalid_fp) {
+  out_invalid_fp = false;
   if ((d.flags & HEX_X86_FLAG_HAS_MODRM) == 0u) return false;
   const uint8_t mod = static_cast<uint8_t>((d.modrm >> 6) & 3u);
   if (mod == 3u) return false;
@@ -169,11 +260,15 @@ bool is_stack_mem_operand(const HexX86Decoded& d, int64_t rbp_delta, int64_t& ou
   if (d.index_reg != kRegNone) return false;
   const int64_t disp = (d.flags & HEX_X86_FLAG_HAS_DISP) != 0u ? d.disp : 0;
   if (d.rm == 5u) {
-    out_slot_key = disp;
+    if (!st.fp_valid) {
+      out_invalid_fp = true;
+      return false;
+    }
+    out_slot_key = st.fp_delta + disp;
     return true;
   }
   if (d.rm == 4u) {
-    out_slot_key = disp - rbp_delta;
+    out_slot_key = st.sp_delta + disp;
     return true;
   }
   return false;
@@ -188,13 +283,14 @@ struct LiftBuilder {
   int64_t slot_keys[kMaxStackSlots];
   uint32_t slot_val[kMaxStackSlots];
   uint32_t slot_fixed_var[kMaxStackSlots];
+  uint16_t slot_width[kMaxStackSlots];
   uint32_t num_slots;
 
   uint32_t next_ssa;
   uint32_t num_params;
   uint32_t abi_id;
   uint64_t base_addr;
-  int64_t rbp_delta;
+  FrameState frame;
   bool multi_block;
   bool wrote_rax;
   uint8_t ret_width;
@@ -216,7 +312,7 @@ struct LiftBuilder {
         num_params(0u),
         abi_id(abi),
         base_addr(base),
-        rbp_delta(0),
+        frame{0, false, 0},
         multi_block(is_multi),
         wrote_rax(false),
         ret_width(0u),
@@ -236,6 +332,7 @@ struct LiftBuilder {
       slot_keys[i] = 0;
       slot_val[i] = CEMIT_IR_NO_VAL;
       slot_fixed_var[i] = CEMIT_IR_NO_VAL;
+      slot_width[i] = 0u;
     }
   }
 
@@ -270,6 +367,19 @@ struct LiftBuilder {
     return emit_inst(CEMIT_IR_CONST, 0u, width, CEMIT_IR_NO_VAL, CEMIT_IR_NO_VAL, val, addr, true);
   }
 
+  bool has_overlapping_other_slot(int64_t key, uint16_t width) const {
+    const int64_t byte_w = static_cast<int64_t>(width / 8u);
+    if (byte_w <= 0) return true;
+    const int64_t end = key + byte_w;
+    for (uint32_t i = 0u; i < num_slots; ++i) {
+      if (slot_keys[i] == key || slot_width[i] == 0u) continue;
+      const int64_t o_start = slot_keys[i];
+      const int64_t o_end = o_start + static_cast<int64_t>(slot_width[i] / 8u);
+      if (key < o_end && end > o_start) return true;
+    }
+    return false;
+  }
+
   int32_t find_or_add_slot(int64_t key) {
     for (uint32_t i = 0u; i < num_slots; ++i) {
       if (slot_keys[i] == key) return static_cast<int32_t>(i);
@@ -279,12 +389,15 @@ struct LiftBuilder {
     slot_keys[idx] = key;
     slot_val[idx] = CEMIT_IR_NO_VAL;
     slot_fixed_var[idx] = multi_block ? next_ssa++ : CEMIT_IR_NO_VAL;
+    slot_width[idx] = 0u;
     return static_cast<int32_t>(idx);
   }
 
-  uint32_t read_slot(int64_t key) {
+  uint32_t read_slot(int64_t key, uint16_t width) {
     const int32_t idx = find_or_add_slot(key);
     if (idx < 0) return CEMIT_IR_NO_VAL;
+    if (slot_width[idx] == 0u || slot_width[idx] != width) return CEMIT_IR_NO_VAL;
+    if (has_overlapping_other_slot(key, width)) return CEMIT_IR_NO_VAL;
     if (multi_block) {
       return slot_val[idx] != CEMIT_IR_NO_VAL ? slot_val[idx] : CEMIT_IR_NO_VAL;
     }
@@ -292,8 +405,11 @@ struct LiftBuilder {
   }
 
   bool write_slot(int64_t key, uint32_t val, uint16_t width, uint64_t addr) {
+    if (has_overlapping_other_slot(key, width)) return false;
     const int32_t idx = find_or_add_slot(key);
     if (idx < 0) return false;
+    if (slot_width[idx] != 0u && slot_width[idx] != width) return false;
+    slot_width[idx] = width;
     if (multi_block) {
       const uint32_t fv = slot_fixed_var[idx];
       emit_inst_dst(CEMIT_IR_COPY, 0u, width, fv, val, CEMIT_IR_NO_VAL, 0u, addr);
@@ -439,9 +555,11 @@ struct LiftBuilder {
   // Read either a stack slot or a general memory operand into an SSA value.
   uint32_t read_mem_operand(const HexX86Decoded& d, uint16_t width) {
     int64_t slot_key = 0;
-    if (is_stack_mem_operand(d, rbp_delta, slot_key)) {
-      return read_slot(slot_key);
+    bool invalid_fp = false;
+    if (is_stack_mem_operand(d, frame, slot_key, invalid_fp)) {
+      return read_slot(slot_key, width);
     }
+    if (invalid_fp) return CEMIT_IR_NO_VAL;
     const uint32_t addr_v = emit_mem_addr(d);
     if (addr_v == CEMIT_IR_NO_VAL) return CEMIT_IR_NO_VAL;
     return emit_inst(CEMIT_IR_LOAD, 0u, width, addr_v, CEMIT_IR_NO_VAL, 0u, d.pc, true);
@@ -450,9 +568,11 @@ struct LiftBuilder {
   // Write an SSA value to either a stack slot or a general memory operand.
   bool write_mem_operand(const HexX86Decoded& d, uint32_t val, uint16_t width) {
     int64_t slot_key = 0;
-    if (is_stack_mem_operand(d, rbp_delta, slot_key)) {
+    bool invalid_fp = false;
+    if (is_stack_mem_operand(d, frame, slot_key, invalid_fp)) {
       return write_slot(slot_key, val, width, d.pc);
     }
+    if (invalid_fp) return false;
     const uint32_t addr_v = emit_mem_addr(d);
     if (addr_v == CEMIT_IR_NO_VAL) return false;
     emit_inst(CEMIT_IR_STORE, 0u, width, addr_v, val, 0u, d.pc, false);
@@ -472,11 +592,21 @@ static inline uint8_t phys_gpr_index(const HexX86Decoded& d, uint8_t reg, uint8_
 
 bool lift_one_x86_insn(LiftBuilder& b, const HexX86Decoded& d) {
   b.cur_pc = d.pc;
-  if (d.kind == HEX_X86_KIND_NOP) return true;
-  if (is_frame_prologue_or_epilogue(d, b.rbp_delta)) {
+  const FrameStepKind fstep = step_frame_state(d, b.frame);
+  if (fstep == FRAME_BAIL) return false;
+  if (fstep == FRAME_OK) {
+    if (d.kind == HEX_X86_KIND_PUSH && d.opcode == 0x55u && d.rm == 5u) {
+      // The implicit push store overwrites bytes at the new RSP.
+      const int64_t start = b.frame.sp_delta;
+      for (uint32_t i = 0u; i < b.num_slots; ++i) {
+        if (b.slot_width[i] != 0u && b.slot_keys[i] < start + 8 &&
+            b.slot_keys[i] + b.slot_width[i] / 8u > start) return false;
+      }
+    }
     if (d.kind == HEX_X86_KIND_ALU) b.has_cmp = false;
     return true;
   }
+  if (d.kind == HEX_X86_KIND_NOP) return true;
 
   if (d.op_size != 8u && d.op_size != 16u && d.op_size != 32u && d.op_size != 64u) {
     return false;
@@ -1256,8 +1386,9 @@ HexStatus try_emit_x86_64_strict(
     for (uint32_t b = 0u; b < num_blocks; ++b) {
       for (uint32_t i = block_start[b]; i < block_end[b]; ++i) {
         const HexX86Decoded& d = decoded[i];
-        int64_t dummy_delta = 0;
-        if (d.kind == HEX_X86_KIND_NOP || is_frame_prologue_or_epilogue(d, dummy_delta)) continue;
+        if (d.kind == HEX_X86_KIND_NOP) continue;
+        FrameState dummy_frame{0, false, 0};
+        if (step_frame_state(d, dummy_frame) != FRAME_NOT_FRAME) continue;
         uint8_t dst = kRegNone;
         const uint8_t mod = static_cast<uint8_t>((d.modrm >> 6) & 3u);
         if (d.kind == HEX_X86_KIND_MOV) {
@@ -1294,10 +1425,43 @@ HexStatus try_emit_x86_64_strict(
     }
   }
 
+  // Forward CFG dataflow pass for (sp_delta, fp_valid, fp_delta) relative to entry RSP.
+  FrameState block_in_frame[kMaxX86Blocks];
+  bool block_visited[kMaxX86Blocks];
+  uint32_t wl[kMaxX86Blocks];
+  for (uint32_t b = 0u; b < num_blocks; ++b) {
+    block_in_frame[b] = FrameState{0, false, 0};
+    block_visited[b] = false;
+  }
+  uint32_t wl_head = 0u;
+  uint32_t wl_tail = 0u;
+  block_visited[0] = true;
+  wl[wl_tail++] = 0u;
+  while (wl_head < wl_tail) {
+    const uint32_t b = wl[wl_head++];
+    FrameState cur = block_in_frame[b];
+    for (uint32_t i = block_start[b]; i < block_end[b]; ++i) {
+      if (step_frame_state(decoded[i], cur) == FRAME_BAIL) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+    }
+    for (uint32_t e = succ_off[b]; e < succ_off[b + 1u]; ++e) {
+      const uint32_t succ = succ_dst_u32[e];
+      if (!block_visited[succ]) {
+        block_visited[succ] = true;
+        block_in_frame[succ] = cur;
+        wl[wl_tail++] = succ;
+      } else if (block_in_frame[succ] != cur) {
+        return HEX_ERR_UNSUPPORTED;
+      }
+    }
+  }
+
   uint32_t block_inst_off[kMaxX86Blocks + 1u];
   for (uint32_t b = 0u; b < num_blocks; ++b) {
     block_inst_off[b] = static_cast<uint32_t>(builder.insts.size());
     builder.has_cmp = false;
+    builder.frame = block_visited[b] ? block_in_frame[b] : FrameState{0, false, 0};
 
     // Pre-declare multi-block fixed vars not written in entry bb0 at function scope
     // so C11 branch scopes (if/else) never leave them undeclared in sibling blocks.
