@@ -534,6 +534,23 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return ssa_st;
   }
 
+  // SVC is an exception instruction, not an ordinary AAPCS64 call. Its
+  // argument, return, and NZCV contract depends on the target OS and syscall
+  // convention. The current SSA does not model those register effects.
+  // Reject reachable SVC before type/return inference and C rendering rather
+  // than construct diagnostic C with a stale pre-SVC result.
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const IrInst& ins = fn.insts[i];
+    if (ins.op != OP_SYS_INTRINSIC || ins.subop != IR_SYS_SVC ||
+        ins.block >= fn.num_blocks || !fn.cfg.reachable_mask[ins.block]) continue;
+    out->status = HEX_ERR_UNSUPPORTED;
+    out->failed_stage = IRV2_VALIDATE;
+    out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+    out->validate.ok = false;
+    out->validate.unhandled_op_count = 1u;
+    return out->status;
+  }
+
   // Scalar FP rounding is lowered to libm calls, but return inference does not
   // yet pick an FP return when x0 also holds a constant used as an FP operand.
   // A computed v0 at RET with an integer return would publish a wrong value.

@@ -1231,7 +1231,31 @@ static void test_phi_with_narrow_counter_keeps_pointer_param_wide() {
   CHECK(!str_contains(ret.text, ret.text_len, "uint32_t a1"));
 }
 
+// An SVC without an OS-specific syscall register/flag contract must never
+// produce successful C that reuses the pre-syscall x0.
+static void test_svc_without_syscall_contract_is_rejected() {
+  const uint32_t words[] = {0xD28000E0u, 0xD4000001u, 0xD65F03C0u};
+  const Arm64AbiVariant variants[] = {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64};
+  for (auto abi : variants) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 3u;
+    in.base_addr = kBase;
+    in.abi_variant = abi;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(res.failed_stage == IRV2_VALIDATE);
+    CHECK(!res.validate.ok);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK(res.text == nullptr);
+  }
+}
+
 int main() {
+  test_svc_without_syscall_contract_is_rejected();
   test_phi_with_narrow_counter_keeps_pointer_param_wide();
   test_void_callee_residue_is_not_a_return_value();
   test_outgoing_stack_at_equal_or_distinct_sp_join();

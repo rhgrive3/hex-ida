@@ -1399,6 +1399,39 @@ void test_neon_vec128_param_and_negative_guards() {
   }
 }
 
+void test_interned_types_grow_beyond_value_count() {
+  // Exactly one chunk's worth of distinct concrete types plus the mandatory
+  // unknown sentinel used to exceed the fixed pointer-array capacity.
+  static TypeEnv env;
+  env.reset();
+  SsaHarness h;
+  constexpr uint32_t count = IrTypeMap::kChunkSize;
+  IrInst values[count]{};
+  SsaFunction fn{};
+  fn.insts = values;
+  fn.num_insts = count;
+  for (uint32_t i = 0u; i < count; ++i) {
+    values[i].op = sir::OP_CONST;
+    values[i].width = 64u;
+    values[i].src0 = values[i].src1 = values[i].src2 = values[i].mem_token = kNoVal;
+    char name[32];
+    const int len = snprintf(name, sizeof(name), "type_%u", i);
+    assert(len > 0);
+    const IrType type = IrType::ptr(1u, name, static_cast<uint32_t>(len));
+    assert(env.add_constraint(name, type, TypeSource::USER_CONTEXT, i));
+  }
+  IrTypeMap map{};
+  assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+  assert(map.unique_count == count + 1u);
+  assert(map.chunk_cap >= 2u);
+  for (uint32_t i = 0u; i < count; ++i) {
+    char name[32];
+    const int len = snprintf(name, sizeof(name), "type_%u", i);
+    assert(map.type_of(i).equals(IrType::ptr(1u, name, static_cast<uint32_t>(len))));
+  }
+  ++g_checks;
+}
+
 void test_invalid_and_empty() {
   TypeEnv env;
   env.reset();
@@ -1432,6 +1465,7 @@ int main(void) {
   test_two_run_determinism();
   test_til_mixed_abi_frexp_and_returns();
   test_neon_vec128_param_and_negative_guards();
+  test_interned_types_grow_beyond_value_count();
   test_invalid_and_empty();
   printf("test_ir_ssa_types_native: ALL PASS (%u checks)\n", g_checks);
   return 0;
