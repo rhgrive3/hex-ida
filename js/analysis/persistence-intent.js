@@ -1,0 +1,47 @@
+// @ts-check
+// Lexical evidence about data direction, not a claim about runtime effects.
+// Restrict this to requests that explicitly mention a persisted representation.
+const INPUT = /\b(?:(?:re)?load(?:s|ed|ing)?|restor(?:e|es|ed|ing)|resum(?:e|es|ed|ing)|rehydrat(?:e|es|ed|ing)|deseriali[sz](?:e|es|ed|ing)|unmarshal(?:s|led|ling)?)\b|復元|復旧|読み込|ロード/i;
+const OUTPUT = /\b(?:sav(?:e|es|ing)|seriali[sz](?:e|es|ing)|persist(?:s|ing)?|writ(?:e|es|ing))\b|保存|書き込|セーブ/i;
+const ARTIFACT = /\b(?:saved|save[ -]?(?:file|data|state|game)|serialized|serialised|snapshot|checkpoint|archive(?:d)?|backup|backed up|on[ -]disk|from disk|from (?:a |the )?file)\b|保存済|保存データ|セーブ|スナップショット|バックアップ|ファイルから/i;
+const SURFACE = /\b(?:dialog|modal|menu|button|widget|screen|status|label|tooltip|caption|viewport|preview|validat(?:e|es|ed|ion|ing)|error|debug|report|log|format|printer)\b|ダイアログ|ボタン|プレビュー|検証|エラー|ログ/i;
+const NON_SUBJECT = /^(?:a|an|the|and|or|of|to|from|in|on|at|for|with|without|when|where|what|how|into|not|exclude|save|saved|store|persist|resume|restore|restores|loading|load|read|decode|apply|disk|file|files|セーブ)$/i;
+const PRESENTATION_REQUEST = /\b(?:show|display|report|list|preview|check|validate|verify|explain)\b|表示|一覧|プレビュー|検証|説明/i;
+const NEGATED_INPUT = /\b(?:do not|don't|never|avoid|without)\s+(?:load|restore|resume|reload|rehydrate|deserialize|deserialise|unmarshal)\b|(?:復元|ロード)(?:しない|せず)/i;
+const TAIL_EXCLUSION = /(?:[,;.]\s*|\s+)(?:not\b|without\b|exclud(?:e|es|ing)\b|rather than\b)|(?:、|。|\s)(?:ただし|除く)/i;
+
+export const PERSISTENCE_INPUT_TERMS = Object.freeze([INPUT]);
+
+export function affirmativeRestorePhrase(text) {
+  return text.split(TAIL_EXCLUSION, 1)[0];
+}
+
+export function asksToRestore(text) {
+  if (NEGATED_INPUT.test(text)) return false;
+  const phrase = affirmativeRestorePhrase(text);
+  const action = INPUT.exec(phrase);
+  if (!action || !ARTIFACT.test(phrase)) return false;
+  const presentation = PRESENTATION_REQUEST.exec(phrase);
+  return !presentation || presentation.index > action.index;
+}
+
+export function restoreQueryTerm(term) {
+  return !NON_SUBJECT.test(term?.word ?? '');
+}
+
+export function restoreEvidenceWeight(goal, normalizedText) {
+  if (goal?.persistenceDirection !== 'input') return 1;
+  const input = INPUT.test(normalizedText);
+  if (SURFACE.test(normalizedText)) return 0.32;
+  if (OUTPUT.test(normalizedText)) return input ? 0.65 : 0.18;
+  if (!input) return 0.38;
+  const terms = goal.persistenceSubject ?? [];
+  if (terms.length === 0) return 1;
+  const lowered = normalizedText.toLowerCase();
+  const words = lowered.split(/[^\p{L}\p{N}]+/u);
+  const hasSubject = terms.some(term => {
+    if (/[^\x00-\x7f]/.test(term) || term.includes(' ')) return lowered.includes(term);
+    return words.some(word => word === term || word === term + 's' || word === 'save' + term || word === 'saved' + term);
+  });
+  return hasSubject ? 1 : 0.42;
+}

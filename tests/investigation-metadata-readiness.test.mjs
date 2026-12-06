@@ -1,3 +1,5 @@
+import { parseGoal } from '../js/goals.js';
+import { searchInvestigationStrings } from '../js/analysis/investigation-string-search.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { InvestigationService } from '../js/analysis/investigation-service.js';
@@ -129,4 +131,99 @@ test('an already published complete serialized owner index avoids any binary rea
   app.autoReport = { report:{ wasmAnalysis:{ cxxRtti:warmed } } };
   assert.strictEqual((await service.prepareGoal(goal)).cxxRtti, warmed);
   assert.deepEqual(reads, []);
+});
+
+// Query-local recovery must not alter canonical scan coverage.
+const literalGoal = parseGoal('"spectral envelope"');
+const region = (vmAddr, fileOffset, size, section) => ({ vmAddr, fileOffset, size, section });
+const queryStringFixture = (spec = []) => {
+  const map = region(0x400000n, 0x21000n, 196608, '.rodata');
+  const data = new Uint8Array(map.size);
+  for (const [offset, value] of spec) data.set(typeof value === 'string' ? Buffer.from(value) : value, offset);
+  const read = async (addr, length) => {
+    const offset = addr - map.vmAddr;
+    return { fileOffset:map.fileOffset + offset, bytes:data.slice(Number(offset), Number(offset) + length) };
+  };
+  return { map, read };
+};
+const run = (ctx, rows = Object.assign([], { complete:false, truncationReason:'result-limit' })) =>
+  searchInvestigationStrings({ goal:literalGoal, rows, regions:[ctx.map], read:ctx.read, checkCurrent() {} });
+
+test('looks beyond the canonical prefix and preserves the exact address of a literal spanning two windows', async () => {
+  const str = 'spectral envelope generated';
+  const ctx = queryStringFixture([[65528, str], [140001, Buffer.from('spectral envelope configured', 'utf16le')]]);
+  const rows = Object.assign([{ addr:0x400000n, text:'unrelated row' }], { complete:false, cursor:{ regionIndex:0, byteOffset:22 } });
+  Object.defineProperty(rows, 'budgetProfile', { value:{resultLimit:1}, enumerable:false });
+  const out = await run(ctx, rows);
+  assert.deepEqual(out.filter(row => row.text.startsWith('spectral')).map(row => [row.addr, row.text]), [
+    [ctx.map.vmAddr + 65528n, str], [ctx.map.vmAddr + 140001n, 'spectral envelope configured'],
+  ]);
+  assert.equal(rows.length, 1);
+  assert.equal(out.cursor, rows.cursor);
+  assert.equal(out.budgetProfile, rows.budgetProfile);
+  assert.equal(out.complete, false);
+  assert.equal(out.queryCoverage.matches, 2);
+});
+
+test('keeps distinct matches despite repeats and does not modify canonical coverage', async () => {
+  const repeats = Array.from({length:40}, (_, k) => [k * 1000, 'spectral envelope']);
+  const ctx = queryStringFixture([...repeats, [150000, 'apply spectral envelope coefficients']]);
+  const rows = Object.assign([{ addr:ctx.map.vmAddr, text:'spectral envelope' }], { complete:false });
+  const out = await run(ctx, rows);
+  assert.equal(out.filter(row => row.text === 'spectral envelope').length, 5);
+  assert.equal(out.filter(row => row.addr === ctx.map.vmAddr).length, 1);
+  assert.ok(out.some(row => row.addr === ctx.map.vmAddr + 150000n));
+  assert.equal(out.complete, false);
+});
+
+test('never trusts bytes read from a different mapping, and skips complete indexes and zero-fill', async () => {
+  const ctx = queryStringFixture([[75, 'spectral envelope']]);
+  const wrong = async (addr, length) => ({ ...await ctx.read(addr, length), fileOffset:0n });
+  assert.equal((await run({...ctx, read:wrong})).length, 0);
+  const rows = Object.assign([], { complete:true });
+  assert.equal(await run({...ctx, read:() => assert.fail('must not read')}, rows), rows);
+  assert.equal((await run({...ctx, map:{...ctx.map, zerofill:true}, read:() => assert.fail('must not read')})).length, 0);
+});
+
+test('checks cancellation / changed snapshot after IO, before publishing any result', async () => {
+  const ctx = queryStringFixture([[75, 'spectral envelope']]);
+  let reads = 0;
+  const changed = new Error('snapshot changed');
+  await assert.rejects(searchInvestigationStrings({
+    goal:literalGoal, rows:[], regions:[ctx.map],
+    read:async (...args) => { reads++; return ctx.read(...args); },
+    checkCurrent() { if (reads) throw changed; },
+  }), error => error === changed);
+  assert.equal(reads, 1);
+});
+
+test('byte budget reports an incomplete query scan rather than absence', async () => {
+  const size = 120 * 1024 * 1024;
+  const map = region(0x10000n, 0x400n, size, '.rodata');
+  let bytesRead = 0;
+  const out = await run({map, read: async (address, length) => {
+    bytesRead += length;
+    return {fileOffset:map.fileOffset + address - map.vmAddr, bytes:new Uint8Array(length)};
+  }});
+  assert.ok(bytesRead <= 4 * 1024 * 1024);
+  assert.ok(bytesRead > 0);
+  assert.equal(out.queryCoverage.budgetReached, true);
+  assert.equal(out.complete, false);
+});
+
+test('an input-limited canonical prefix can leave more than an entire query budget before the first unread byte', async () => {
+  const prefix = 6 * 1024 * 1024;
+  const map = region(0x10000n, 0x400n, prefix + 64 * 1024, '.rodata');
+  const coverage = new Map([[map, BigInt(prefix)]]);
+  const literal = 'spectral envelope';
+  const out = await searchInvestigationStrings({ goal:literalGoal, rows:[], regions:[map], covered:coverage, checkCurrent() {},
+    read:async (addr, length) => {
+      const from = addr - map.vmAddr;
+      assert.ok(from >= BigInt(prefix - 4096));
+      const bytes = new Uint8Array(length);
+      bytes.set(Buffer.from(literal), Number(BigInt(prefix + 12) - from));
+      return { fileOffset:map.fileOffset + from, bytes };
+    },
+  });
+  assert.ok(out.some(row => row.addr === map.vmAddr + BigInt(prefix + 12)));
 });

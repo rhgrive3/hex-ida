@@ -1,3 +1,4 @@
+import { restoreEvidenceWeight } from './analysis/persistence-intent.js';
 import { GOALS, matchText, matchName, numericSymbolRole, isDiagnosticString, isExcludedText, normalizeCallableName, normalizeIdentifierBoundaries, symbolMutationKind } from './goals.js';
 import { createContextOnlyOwnerCheck, createPeripheralOwnerCheck } from './purpose-scope.js';
 import { vendorOf, vendorInText, vendorConflicts, classFromSymbol } from './vendors.js';
@@ -656,8 +657,13 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     : buildNormalizedRenames(symbols);
 
   const { isPeripheralOwner, isPeripheralSymbol, symbolRole } = purposeScope(goal);
+  const restoresState = goal.persistenceDirection === 'input';
+  const directionalWeight = (text) => restoresState
+    ? restoreEvidenceWeight(goal, normalizeIdentifierBoundaries(text)) : 1;
+  const directionalNameWeight = (name, normalized) => restoresState
+    ? directionalWeight(normalized ?? normalizeCallableName(name) ?? name) : 1;
   const contextOnlyOwner = createContextOnlyOwnerCheck(goal);
-  const ownerRoleWeight = (owner) => isPeripheralOwner(owner) || contextOnlyOwner(owner) ? 0.4 : 1;
+  const ownerRoleWeight = (owner) => (isPeripheralOwner(owner) || contextOnlyOwner(owner) ? 0.4 : 1) * directionalWeight(owner);
   const vendorCache = (ctx && ctx.vendors === vendors) ? ctx.vendorCache : new Map();
   const getVendor = (name) => {
     let v = vendorCache.get(name);
@@ -793,7 +799,8 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   }
 
   const operationEvidence = useOperationEvidence(goal);
-  const adjustDiagnostic = (text, score) => operationEvidence && ROUTINE_DIAGNOSTIC_RE.test(text.trim()) ? Math.min(0.18, score) : score;
+  const adjustDiagnostic = (text, score) => (operationEvidence && ROUTINE_DIAGNOSTIC_RE.test(text.trim())
+    ? Math.min(0.18, score) : score) * directionalWeight(text);
   const matchedStrings = [];
   const seenStrings = new Set();
   if (isExactPreset && ctx && ctx.strings === strings && Array.isArray(ctx.presetStrings)) {
@@ -969,13 +976,14 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       const vendorConflict = !!(v && vendorConflicts(goal.id, v));
       const effectiveRoleMult = vendorConflict ? Math.min(roleMult, 1) : roleMult;
       const effectiveMutatorMult = vendorConflict ? 1 : mutatorMult;
-      const effScore = m.score * effectiveRoleMult * effectiveMutatorMult;
+      const directionMult = directionalNameWeight(name, normName);
+      const effScore = m.score * effectiveRoleMult * effectiveMutatorMult * directionMult;
       const leafLen = mutInfo.leafLen || name.length;
       const candAddr = resolveCandAddr(a);
       const candKey = candAddr.toString();
       const entry = {
         a, candAddr, candKey, name, m, role, roleRank, roleMult: effectiveRoleMult, mutatorRank, mutatorMult: effectiveMutatorMult,
-        effScore, isVendor, vendorConflict, leafLen,
+        effScore, directionMult, isVendor, vendorConflict, leafLen,
       };
       const prev = bestByCand.get(candKey);
       if (!prev || compareNameMatch(entry, prev) < 0) bestByCand.set(candKey, entry);
@@ -1032,7 +1040,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
       }
     }
     if (capped) notes.push('name-matches-capped');
-    for (const { candAddr, a, name, m, role, roleMult, mutatorMult } of kept) {
+    for (const { candAddr, a, name, m, role, roleMult, mutatorMult, directionMult } of kept) {
       const c = candidate(candAddr, a);
       if (!c) continue;
       c.name = c.name || name;
@@ -1045,7 +1053,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
           r.points = reduced;
         }
       }
-      addReason(c, REASON.NAME, POINTS[REASON.NAME] * m.score * roleMult * mutatorMult, { name, term: m.term, role });
+      addReason(c, REASON.NAME, POINTS[REASON.NAME] * m.score * roleMult * mutatorMult * directionMult, { name, term: m.term, role });
     }
   }
 
@@ -1470,7 +1478,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
           if (m) {
             const factor = calleeNameHits === 0 ? 1 : calleeNameHits === 1 ? 0.6 : calleeNameHits === 2 ? 0.35 : 0;
             calleeNameHits++;
-            if (factor > 0) addReason(seed, REASON.CALLEE_NAME, POINTS[REASON.CALLEE_NAME] * m.score * factor * calleeWeight * seedWeight, { name, addr: callee.addr, site: callee.site });
+            if (factor > 0) addReason(seed, REASON.CALLEE_NAME, POINTS[REASON.CALLEE_NAME] * m.score * factor * calleeWeight * seedWeight * directionalNameWeight(name), { name, addr: callee.addr, site: callee.site });
           }
           if (seedBaseScore >= 9) {
             const c = candidate(callee.addr, callee.site);
@@ -1492,7 +1500,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
         if (m) {
           const factor = callerNameHits === 0 ? 1 : callerNameHits === 1 ? 0.6 : callerNameHits === 2 ? 0.35 : 0;
           callerNameHits++;
-          if (factor > 0) addReason(seed, REASON.CALLER_NAME, POINTS[REASON.CALLER_NAME] * m.score * factor * callerWeight * seedWeight, { name, addr: caller.addr, site: caller.site });
+          if (factor > 0) addReason(seed, REASON.CALLER_NAME, POINTS[REASON.CALLER_NAME] * m.score * factor * callerWeight * seedWeight * directionalNameWeight(name), { name, addr: caller.addr, site: caller.site });
         }
         if (seedBaseScore >= 9) {
           const c = candidate(caller.addr, caller.site);
@@ -1582,7 +1590,10 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     if (c.score <= 0) continue;
     const rankingOnly = c.reasons.reduce((sum, r) =>
       r.code === REASON.PARTIAL_NUMERIC || r.code === REASON.VIRTUAL_UPDATE ? sum + r.points : sum, 0);
-    c.confidence = scoreToConfidence(c.score - rankingOnly); c.stars = stars(c.confidence);
+    c.confidence = scoreToConfidence(c.score - rankingOnly);
+    // Text direction and proximity do not establish that input was applied.
+    if (goal.persistenceDirection === 'input') c.confidence = Math.min(0.49, c.confidence);
+    c.stars = stars(c.confidence);
     c.reasons.sort((a, b) => b.points - a.points); out.push(c);
   }
   out.sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr));

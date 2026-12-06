@@ -25,6 +25,7 @@
  */
 
 import { goalById, goalFromPreset, parseGoal, expandTerms, SINGLE_CHAR_CJK_CONCEPTS, isIdentifierLikeQuery } from './goals.js';
+import { affirmativeRestorePhrase, asksToRestore, PERSISTENCE_INPUT_TERMS, restoreQueryTerm } from './analysis/persistence-intent.js';
 import { pick } from './i18n.js';
 
 /* ── 動き（ACTION） ─────────────────────────────────────────
@@ -55,6 +56,7 @@ const ACTIONS = [
 
 // A button describes one operation regardless of the language of its label.
 const CALCULATE_ACTION = { id: 'calculate', ja: '計算する', en: 'calculates' };
+const RESTORE_ACTION = { id:'restore', ja:'復元する', en:'restores' };
 const UPDATE_ACTION = { id: 'update', ja: '増減する', en: 'changes' };
 const FIXED_OPERATIONS = new Map([
   ['hp', 'set'], ['attack', 'calculate'], ['damage', 'calculate'],
@@ -159,6 +161,8 @@ function expectationOf(action, entityGoal) {
       return Object.assign(base, { calls: NETWORK_CALLS.slice(), shape: SHAPES.TRANSFER, steps: ['collect', 'call'] });
     case 'save':
       return Object.assign(base, { calls: SAVE_CALLS.slice(), memory: ['load'], shape: SHAPES.TRANSFER, steps: ['read', 'call'] });
+    case 'restore':
+      return Object.assign(base, { shape: SHAPES.TRANSFER, steps: ['read', 'decode', 'apply'] });
     case 'read':
       return Object.assign(base, { memory: ['load'], shape: SHAPES.ANY, steps: ['read'] });
     default:
@@ -173,6 +177,7 @@ function expectationOf(action, entityGoal) {
 function sinkOf(action, entityGoal) {
   if (action === 'send') return 'network';
   if (action === 'save') return 'persistent-state';
+  if (action === 'restore') return 'restored-state';
   if (action === 'decide' || action === 'calculate') return 'produced-value';
   if (action === 'detect' || action === 'check') return 'branch-decision';
   if (action === 'read') return 'display';
@@ -198,9 +203,11 @@ export function compileGoal(text, { presetId } = {}) {
 
   const parsedGoal = preset || parseGoal(raw);
   const literal = parsedGoal?.literalLabel;
+  const restoresState = !preset && !literal && asksToRestore(raw);
   const fixedOperation = FIXED_OPERATIONS.get(presetId);
   const action = fixedOperation === 'calculate' ? CALCULATE_ACTION
     : fixedOperation === 'update' ? UPDATE_ACTION
+    : restoresState ? RESTORE_ACTION
     : literal ? null : ACTIONS.find((a) => fixedOperation ? a.id === fixedOperation : a.re.test(raw)) || null;
   const event = fixedOperation || literal ? null : EVENTS.find((e) => e.re.test(raw)) || null;
 
@@ -269,7 +276,7 @@ export function compileGoal(text, { presetId } = {}) {
       const lower = String(mergedExtraTerms[i]?.word || '').toLowerCase();
       if (!seenTerm.has(lower)) seenTerm.set(lower, i);
     }
-    for (const term of literal || parsedGoal?.scopedTerms ? [] : entityTerms) {
+    for (const term of literal || parsedGoal?.scopedTerms || restoresState ? [] : entityTerms) {
       const lower = term.toLowerCase();
       if (seenTerm.has(lower)) {
         const idx = seenTerm.get(lower);
@@ -301,7 +308,17 @@ export function compileGoal(text, { presetId } = {}) {
         });
   }
 
+  if (restoresState && compiledGoal) {
+    const affirmativeTerms = expandTerms(affirmativeRestorePhrase(raw)).filter(restoreQueryTerm);
+    compiledGoal = { ...compiledGoal,
+      persistenceDirection:'input',
+      persistenceSubject:affirmativeTerms.filter(t => t.word.length >= 3).map(t => t.word.toLowerCase()).slice(0, 24),
+      strong:[...compiledGoal.strong, ...PERSISTENCE_INPUT_TERMS],
+      extraTerms:affirmativeTerms,
+    };
+  }
   const query = {
+    ...(preset ? {} : {userPhrase:true}),
     text: raw,
     entity: {
       terms: entityTerms,

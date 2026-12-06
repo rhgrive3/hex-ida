@@ -1,3 +1,5 @@
+import { compileGoal } from '../js/goalc.js';
+import { restoreEvidenceWeight } from '../js/analysis/persistence-intent.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { goalFromPreset } from '../js/goals.js';
@@ -321,4 +323,57 @@ test('indexed accessor footprints do not reuse spills across stack writes or SP 
   for(const clobber of [0xd10043ff,0xa9007fff]) {
     assert.deepEqual(indexedStateFootprint([addr,read,spill,clobber,reload,ret]),[]);
   }
+});
+
+// Persistence direction is candidate ranking, not implementation proof.
+test('persisted input is not treated as saving, reading to display, or a fixed preset', () => {
+  for (const text of ['restore the saved design', 'load an archived schedule', 'バックアップから状態を復元']) {
+    const q = compileGoal(text);
+    assert.equal(q.action, 'restore', text);
+    assert.equal(q.sink, 'restored-state');
+    assert.deepEqual(q.dataflow.steps, ['read', 'decode', 'apply']);
+    assert.equal(q.goal.persistenceDirection, 'input');
+    assert.equal(q.goal.extraTerms.some(term => term.word === 'persist'), false);
+  }
+  assert.equal(compileGoal('write the snapshot to disk').action, 'save');
+  assert.equal(compileGoal('read the current counter').action, 'read');
+  assert.equal(compileGoal('load an archived schedule', { presetId:'hp' }).action, 'set');
+  assert.equal(compileGoal('"load an archived schedule"').goal.persistenceDirection, undefined);
+  assert.equal(compileGoal('restore the window').goal.persistenceDirection, undefined);
+});
+
+test('read direction and bare literals rank candidate functions but do not prove implementation', () => {
+  const { goal } = compileGoal('restore the saved design');
+  const strings = [
+    { addr:0x1000n, text:'Restoring design layers' },
+    { addr:0x1020n, text:'Saving design layers' },
+    { addr:0x1040n, text:'Load design preview' },
+  ];
+  const program = {
+    functionsReferencing: addr => [{ addr:addr + 0x1000n, site:addr + 0x1008n, kind:'adrp' }],
+    functionRange: addr => ({ start:addr, end:addr + 0x10n }),
+    calleesOf: () => [],
+    callersOf: () => [],
+    statsOf: () => ({ total:4 }),
+    callCountOf: () => 0,
+  };
+  const symbols = { addrs:[0x2040n], names:['Design::restorePreview'], nameAt:() => null };
+  const {candidates} = rankCandidates({ goal, strings, program, symbols });
+  assert.equal(candidates[0].addr, 0x2000n);
+  assert.ok(candidates[0].reasons.some(reason => reason.code === 'string-ref'));
+  assert.ok(candidates.every(row => row.confidence <= 0.49));
+  assert.ok(candidates.every(row => !row.reasons.some(reason => reason.code === 'restore-verified')));
+});
+
+test('ignores negated subjects, rejects unrelated word prefixes and does not reinterpret a display request', () => {
+  const q = compileGoal('restore a saved simulation from disk; not menu, preview, status text');
+  assert.equal(q.action, 'restore');
+  assert.deepEqual(q.goal.persistenceSubject, ['simulation']);
+  assert.ok(restoreEvidenceWeight(q.goal, 'loading texture') < 1);
+  assert.ok(restoreEvidenceWeight(q.goal, 'loading from disk') < 1);
+  assert.equal(restoreEvidenceWeight(q.goal, 'loading simulation') , 1);
+  assert.equal(compileGoal('resume from checkpoint').action, 'restore');
+  assert.equal(compileGoal('restore savegame state').action, 'restore');
+  assert.notEqual(compileGoal('show load error for a saved game').action, 'restore');
+  assert.notEqual(compileGoal('do not load saved simulation').action, 'restore');
 });

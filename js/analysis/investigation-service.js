@@ -14,6 +14,7 @@ import { buildWasmAnalysisInputs } from './wasm-input-builder.js';
 import { collectInvestigationRtti } from './investigation-rtti.js';
 import { findThresholdCoefficients } from './threshold-coefficient.js';
 import { traceThresholdSources } from './threshold-source.js';
+import { searchInvestigationStrings } from './investigation-string-search.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 
 const SERVICES = new WeakMap();
@@ -926,7 +927,42 @@ export class InvestigationService {
     const epoch = this.#syncEpoch();
     const sliceIndex = strictInteger(storeValue(this.app, 'sliceIndex'), -1);
     const shapeNeeded = needsShapeEvidence(goal);
-    const stringsP = this.collectStrings(options);
+    const query = goal?.query;
+    const backend = this.app.backend;
+    const file = backend?.file;
+    const stringsP = this.collectStrings(options).then((rows) => {
+      // Manual phrases can seek extra labels without growing the global index.
+      // Fixed preset buttons and explicit caller-supplied budgets retain their
+      // existing evidence and work guarantees.
+      if (query?.userPhrase !== true || !query?.entity?.terms?.length || options.budget
+        || !file || typeof backend.readAt !== 'function') return rows;
+      const checkCurrent = () => {
+        abortIfNeeded(options.signal);
+        if (epoch !== this.#syncEpoch() || file !== backend.file
+          || sliceIndex !== strictInteger(storeValue(this.app, 'sliceIndex'), -1)) {
+          throw Object.assign(new Error('investigation-analysis-binding-changed'), {
+            code:'ANALYSIS_SNAPSHOT_STALE', stale:true,
+          });
+        }
+      };
+      const cursor = rows.cursor;
+      const state = this._stringScanState;
+      const covered = new Map();
+      if (rows.truncationReason === 'input-budget' && cursor && state?.rows === rows
+        && !state.backendIncomplete) {
+        for (const region of state.ordered.slice(0, cursor.regionIndex)) {
+          covered.set(region, BigInt(region.size));
+        }
+        const pending = state.ordered[cursor.regionIndex];
+        if (pending && cursor.byteOffset > 0) covered.set(pending, BigInt(cursor.byteOffset));
+      }
+      return searchInvestigationStrings({
+        covered, goal, rows, regions:storeValue(this.app, 'regions'),
+        endian:backend.platformInfo?.capability?.endianness,
+        read:(addr, length) => requestWithSignal(backend.readAt(addr, length, false), options.signal),
+        checkCurrent,
+      });
+    });
     const shapesP = shapeNeeded ? this.collectShapes(options) : Promise.resolve(null);
     const metadataP = shapeNeeded ? this.ensureMetadata(options) : Promise.resolve({ fields:this.app.fields });
     const programP = metadataP.then(() => this.buildProgram(options));
@@ -1052,7 +1088,11 @@ export class InvestigationService {
     const cached = this.pinCache.get(cacheKey) || null;
     const cachedIdentity = this.pinRequestIdentityCache.get(cacheKey) || null;
     let pin = cached && pinRequestMatches(cachedIdentity, request) ? cached : null;
-    if (!pin) {
+    // Existing pinpoint solvers have no persisted-input-to-applied-state
+    // proof contract. Keep these rows navigable, but do not promote a
+    // display, preview, or unrelated writer to a verified restoration.
+    if (goal.persistenceDirection === 'input') pin = null;
+    if (!pin && goal.persistenceDirection !== 'input') {
       const analyzer = this.#addressAwareAnalyzer(options.signal || null, this.functionModelCache);
       const common = {
         goal,
