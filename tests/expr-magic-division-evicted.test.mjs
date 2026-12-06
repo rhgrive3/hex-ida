@@ -139,3 +139,25 @@ test('a split LSR X/ASR W shift folds only under a 32-bit add', () => {
   const x = render(buildValues(seq('add x0, x9, x10')).defs.get(6).x0);
   assert.doesNotMatch(x, /\/ 12\b/, x);
 });
+
+// The source pointer chain remains expressible after the product register is reused.
+test('signed magic division survives reuse of an already captured memory base', () => {
+  const model = modelOf([
+    'mov w27, #0x6667', 'movk w27, #0x6666, lsl #16',
+    'ldr x8, [x22]', 'ldr x8, [x8, x23, lsl #3]',
+    'ldr w9, [x20, x24]', 'ldr w8, [x8]', 'sub w8, w8, w9',
+    'smull x8, w8, w27', 'lsr x9, x8, #63', 'asr x8, x8, #34',
+    'add w28, w8, w9', 'ret',
+  ]);
+  const out = buildValues(model).defs.get(10).x28;
+  assert.match(render(out), /\/ 10\b/, render(out));
+});
+
+test('an uncaptured memory base overwritten between load and use still evicts its expression', () => {
+  const model = modelOf([
+    'ldr w8, [x22]', 'mov x22, x23', 'add w0, w8, #1', 'ret',
+  ]);
+  const out = render(buildValues(model).defs.get(2).x0);
+  assert.doesNotMatch(out, /\*\(/, out);
+  assert.match(out, /\bx8\b/, out);
+});
