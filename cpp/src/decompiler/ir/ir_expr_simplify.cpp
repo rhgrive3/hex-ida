@@ -1718,6 +1718,8 @@ void simplify_ir_expressions(
             ins.is_signed_hint = md.is_signed;
             if (outputs && outputs->magic_divs && i < outputs->magic_div_cap) {
               outputs->magic_divs[i] = md;
+            } else if (outputs && outputs->magic_divs_sparse && outputs->sparse_arena) {
+              if (!outputs->magic_divs_sparse->set(*outputs->sparse_arena, i, md, &outputs->sparse_oom)) {}
             }
             stats.magic_div_recoveries++;
             changed = true;
@@ -1751,6 +1753,8 @@ void simplify_ir_expressions(
       if (match_magic_div_mod(insts, total, i, &md) && md.matched && md.is_modulo) {
         if (outputs && outputs->magic_divs && i < outputs->magic_div_cap) {
           outputs->magic_divs[i] = md;
+        } else if (outputs && outputs->magic_divs_sparse && outputs->sparse_arena) {
+          if (!outputs->magic_divs_sparse->set(*outputs->sparse_arena, i, md, &outputs->sparse_oom)) {}
         }
         stats.magic_mod_recoveries++;
       }
@@ -1761,6 +1765,8 @@ void simplify_ir_expressions(
       if (fold_nzcv_comparison(insts, total, ins.src0, ins.subop, &fc)) {
         if (outputs && outputs->select_cmps && i < outputs->select_cmp_cap) {
           outputs->select_cmps[i] = fc;
+        } else if (outputs && outputs->select_cmps_sparse && outputs->sparse_arena) {
+          if (!outputs->select_cmps_sparse->set(*outputs->sparse_arena, i, fc, &outputs->sparse_oom)) {}
         }
         if (fc.is_const) {
           // Constant-folded select -> OP_COPY of taken arm.
@@ -1779,6 +1785,8 @@ void simplify_ir_expressions(
       if (analyze_pointer_expr(insts, total, ins.src0, ins.mem_bytes, &pai)) {
         if (outputs && outputs->ptr_accesses && i < outputs->ptr_access_cap) {
           outputs->ptr_accesses[i] = pai;
+        } else if (outputs && outputs->ptr_accesses_sparse && outputs->sparse_arena) {
+          if (!outputs->ptr_accesses_sparse->set(*outputs->sparse_arena, i, pai, &outputs->sparse_oom)) {}
         }
         if (pai.kind == PTR_EXPR_ARRAY_INDEX || pai.kind == PTR_EXPR_ARRAY_STRUCT_FIELD) {
           stats.ptr_array_matches++;

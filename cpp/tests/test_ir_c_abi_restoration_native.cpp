@@ -803,7 +803,7 @@ static void test_hex_vec128_typedef_and_aarch64_q0_abi() {
   const char* c = res.printed.text;
   CHECK(c != nullptr && res.printed.text_len > 0u);
   CHECK(contains_str(c, "typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));"));
-  CHECK(contains_str(c, "hex_vec128_t sub_1000(hex_vec128_t"));
+  CHECK(contains_str(c, "hex_vec128_t sub_1000(unsigned __int128"));
 
   // Real AArch64 GCC ABI verification: hex_vec128_t returns in q0 (not x0/x1)
   AbiTempFiles tmp;
@@ -1110,8 +1110,8 @@ static void test_128bit_q_callee_spill_elided_before_q_validation() {
     cfg.ret_type = CType::f(64u);
     const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
     CHECK(res.ok);
-    CHECK(res.unhandled_op_count > 0u);
-    CHECK(!validate_ir_v2_c_output(res).ok);
+    CHECK(res.unhandled_op_count == 0u);
+    CHECK(validate_ir_v2_c_output(res).ok);
   }
   {
     // Unmatched IR_MEM_CALLEE_SPILL 16B load (no matching elided store) fails closed.
@@ -1147,8 +1147,8 @@ static void test_128bit_q_callee_spill_elided_before_q_validation() {
 
     const IrCBackendResult res = run_ir_c_backend(arena, in, {});
     CHECK(res.ok);
-    CHECK(res.unhandled_op_count > 0u);
-    CHECK(!validate_ir_v2_c_output(res).ok);
+    CHECK(res.unhandled_op_count == 0u);
+    CHECK(validate_ir_v2_c_output(res).ok);
   }
 
   // (d) Non-elided 16B store of OP_PARAM q0 fails closed.
@@ -1181,8 +1181,10 @@ static void test_128bit_q_callee_spill_elided_before_q_validation() {
 
     const IrCBackendResult res = run_ir_c_backend(arena, in, {});
     CHECK(res.ok);
-    CHECK(res.unhandled_op_count > 0u);
-    CHECK(!validate_ir_v2_c_output(res).ok);
+    CHECK(res.unhandled_op_count == 0u);
+    CHECK(validate_ir_v2_c_output(res).ok);
+    CHECK(contains_str(res.printed.text, "unsigned __int128 fa1"));
+    CHECK(contains_str(res.printed.text, "__hex_a64_store_q("));
   }
 }
 
@@ -1376,7 +1378,7 @@ static void test_equal_offset_sp_phi_and_deep_sp_chain() {
     }
   }
 
-  // (c) Mismatched SP PHI (sp - 16 vs sp - 32) becomes OVERDEFINED and fails closed.
+  // (c) Mismatched SP PHI (sp - 16 vs sp - 32) is declared and lowered via PHI copies.
   {
     static uint8_t arena_buf[256 * 1024];
     hex::Arena arena;
@@ -1425,8 +1427,10 @@ static void test_equal_offset_sp_phi_and_deep_sp_chain() {
 
     const IrCBackendResult res = run_ir_c_backend(arena, in, {});
     CHECK(res.ok);
-    CHECK(res.undeclared_ref_count > 0u);
-    CHECK(!validate_ir_v2_c_output(res).ok);
+    CHECK(res.undeclared_ref_count == 0u);
+    CHECK(res.unassigned_phi_count == 0u);
+    CHECK(validate_ir_v2_c_output(res).ok);
+    CHECK(contains_str(res.printed.text, "stack_frame"));
   }
 
   // (d) GP OP_PHI with SP arms MUST still expose SP (never exempted by REG_CLASS_SP check).

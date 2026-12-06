@@ -248,7 +248,61 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
     const IrInst& v = fn.insts[id];
     if (v.dead) return true;
     if (v.op == OP_PARAM && v.reg_class == REG_CLASS_MEM) continue;
+    auto is_prologue_callee_save_with_frame_record = [&](const IrInst& st) -> bool {
+      if (st.op != OP_MEM_STORE || st.dead) return false;
+      if (!fn.dec || !fn.insn_to_blk || !fn.word_count) return false;
+      if (!stores_saved_value(fn, st, scratch.ms_kill)) return false;
+      if (!scratch.sp_table.has_offset(st.src0)) return false;
+      const int64_t soff = scratch.sp_table.offset_of(st.src0);
+      if (soff >= 0LL) return false;
+      const uint64_t word_off = (st.pc >= fn.base_addr) ? (st.pc - fn.base_addr) / 4ULL : UINT64_MAX;
+      if (word_off >= fn.word_count) return false;
+      const DecInsn& d = fn.dec[word_off];
+      const bool valid_sp_save =
+          (d.kind == DEC_STP || d.kind == DEC_MEM_STORE) &&
+          d.rn == 31u && d.aux == 8u &&
+          (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_SIGNED_OFFSET ||
+           d.addr_mode == ADDR_UNSIGNED_OFFSET);
+      if (!valid_sp_save) return false;
+
+      // Case A: block-0 x29/x30 frame record pair itself.
+      if (st.block == 0u && d.kind == DEC_STP && (d.flags & DEC_FLAG_FP_SIMD) == 0u &&
+          d.rd == 29u && d.rm == 30u) {
+        return true;
+      }
+
+      uint64_t first_call_pc = UINT64_MAX;
+      bool saw_valid_frame_record = false;
+      for (uint32_t j = 0u; j < ni; ++j) {
+        const IrInst& ji = fn.insts[j];
+        if (ji.dead || ji.block != st.block) continue;
+        if ((ji.op == OP_CALL || ji.op == OP_ICALL || ji.op == OP_TAILCALL) && ji.pc < first_call_pc) {
+          first_call_pc = ji.pc;
+        }
+        if (ji.op != OP_MEM_STORE) continue;
+        bool is_fr = (ji.mem_flags & IR_MEM_FRAME_RECORD) != 0u;
+        if (!is_fr && st.block == 0u) {
+          const uint64_t jw = (ji.pc >= fn.base_addr) ? (ji.pc - fn.base_addr) / 4ULL : UINT64_MAX;
+          if (jw < fn.word_count) {
+            const DecInsn& jd = fn.dec[jw];
+            if (jd.kind == DEC_STP && (jd.flags & DEC_FLAG_FP_SIMD) == 0u &&
+                jd.rn == 31u && jd.aux == 8u && jd.rd == 29u && jd.rm == 30u) {
+              is_fr = true;
+            }
+          }
+        }
+        if (!is_fr) continue;
+        if (st.pc <= ji.pc) {
+          saw_valid_frame_record = true;
+        } else if (st.block == 0u && scratch.sp_table.has_offset(ji.src0) &&
+                   soff >= scratch.sp_table.offset_of(ji.src0)) {
+          saw_valid_frame_record = true;
+        }
+      }
+      return saw_valid_frame_record && st.pc < first_call_pc;
+    };
     if (is_stack_store(scratch.sp_table, v) &&
+        !is_prologue_callee_save_with_frame_record(v) &&
         (check_all_stores || stores_saved_value(fn, v, scratch.ms_kill))) {
       int64_t off = 0LL, end = 0LL;
       if (v.mem_bytes == 0u ||

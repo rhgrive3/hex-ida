@@ -218,8 +218,10 @@ int main() {
   decompile(fixed_invalid_w, "fixed_invalid_w", false);
   decompile(fixed_inverse, "fixed_inverse", false);
   decompile(unknown_carry, "unknown_carry", false);
-  decompile(adcs, "adcs", false);
-  decompile(q_mix, "q_mix", false);
+  decompile(adcs, "adcs", true);
+  decompile(q_mix, "q_mix", true);
+  const uint32_t q_mix_1b[] = {0x3dc00020u, 0x3d000000u, 0xd65f03c0u};
+  decompile(q_mix_1b, "q_mix_1b", false);
   decompile(jump_table, "jump_table", false);
 
   // BFM (Rd=0, Rn=1), preserving the old destination. Exercise BFXIL,
@@ -367,7 +369,7 @@ static uint64_t rev_lane_ref(uint64_t x, unsigned width, unsigned index_mask) {
   text += decompile(word_sub, "word_sub");
   text += decompile(word_mul, "word_mul");
   text += decompile(word_neg, "word_neg");
-  decompile(neon_add, "neon_add", false);
+  decompile(neon_add, "neon_add", true);
   text += R"c(
 static unsigned external_unary_bit_calls;
 uint32_t __hex_cls32(uint64_t x) { (void)x; ++external_unary_bit_calls; return 81; }

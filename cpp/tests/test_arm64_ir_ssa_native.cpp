@@ -874,6 +874,126 @@ int main() {
     ++g_checks;
   }
 
+  // CFG-diamond OP_PHI verification for DEC_SIMD_UNOP, DEC_SIMD_LANE (UMOV & INS), and DEC_SIMD_TBL
+  {
+    auto has_phi_slot = [](const SsaFunction& fn, uint32_t slot) {
+      for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+        if (!fn.insts[i].dead && fn.insts[i].op == OP_PHI && fn.insts[i].slot == slot) return true;
+      }
+      return false;
+    };
+
+    // (a) DEC_SIMD_UNOP diamond: cbz x0, +2; neg v0.4s, v0.4s; b +2; abs v0.4s, v0.4s; umov w0, v0.s[0]; ret
+    const uint32_t unop_diamond[] = {
+        0xB4000060u,  // cbz x0, +12 (word 3)
+        0x6EA0B800u,  // neg v0.4s, v0.4s
+        0x14000002u,  // b +8 (word 4)
+        0x4EA0B800u,  // abs v0.4s, v0.4s
+        0x0E043C00u,  // umov w0, v0.s[0]
+        enc_ret(),
+    };
+    const SsaFunction fn_unop = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), unop_diamond, 6u);
+    assert(has_phi_slot(fn_unop, reg_slot_vec(0u)));
+    ++g_checks;
+
+    // (b) DEC_SIMD_LANE (UMOV -> GP PHI, INS -> VEC PHI)
+    const uint32_t lane_diamond[] = {
+        0xB4000060u,  // cbz x0, +12 (word 3)
+        0x0E043C20u,  // umov w0, v1.s[0]
+        0x14000002u,  // b +8 (word 4)
+        0x52800020u,  // mov w0, #1
+        enc_ret(),
+    };
+    const SsaFunction fn_umov = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), lane_diamond, 5u);
+    assert(has_phi_slot(fn_umov, reg_slot_gp(0u)));
+    ++g_checks;
+
+    const uint32_t ins_diamond[] = {
+        0xB4000060u,  // cbz x0, +12 (word 3)
+        0x4E0C1C20u,  // ins v0.s[1], w1
+        0x14000002u,  // b +8 (word 4)
+        0x4E0C1C40u,  // ins v0.s[1], w2
+        0x0E043C00u,  // umov w0, v0.s[0]
+        enc_ret(),
+    };
+    const SsaFunction fn_ins = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), ins_diamond, 6u);
+    assert(has_phi_slot(fn_ins, reg_slot_vec(0u)));
+    ++g_checks;
+
+    // (c) DEC_SIMD_TBL diamond: cbz x0, +2; tbl v0.16b, {v1.16b}, v2.16b; b +2; tbl v0.16b, {v1.16b}, v3.16b; umov w0, v0.s[0]; ret
+    const uint32_t tbl_diamond[] = {
+        0xB4000060u,  // cbz x0, +12 (word 3)
+        0x4E020020u,  // tbl v0.16b, {v1.16b}, v2.16b
+        0x14000002u,  // b +8 (word 4)
+        0x4E030020u,  // tbl v0.16b, {v1.16b}, v3.16b
+        0x0E043C00u,  // umov w0, v0.s[0]
+        enc_ret(),
+    };
+    const SsaFunction fn_tbl = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), tbl_diamond, 6u);
+    assert(has_phi_slot(fn_tbl, reg_slot_vec(0u)));
+    ++g_checks;
+  }
+
+  // Out-of-range conditional branch materializes synthetic TERM_TAILCALL exit block.
+  {
+    const uint32_t prog[] = {
+        enc_cbz(true, 0u, 20),   // 0: cbz x0, +0x50 (out of range!)
+        enc_movz(true, 0u, 1u),  // 1: x0 = 1
+        enc_ret(),               // 2: ret
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 3u);
+    assert(fn.num_blocks == 3u);
+    assert(fn.terms[0].op == TERM_COND_ZERO);
+    assert(fn.terms[0].succ_true == 2);
+    assert(fn.terms[0].succ_false == 1);
+    assert(fn.terms[2].op == TERM_TAILCALL);
+    assert(fn.insts[fn.terms[2].val].op == OP_TAILCALL);
+    assert(fn.insts[fn.terms[2].val].imm == fn.base_addr + 20ULL * 4ULL);
+    ++g_checks;
+  }
+
+  // Inline .text AArch64 PIC jump table recovers TERM_SWITCH; invalid out-of-range entry fails closed.
+  {
+    // Layout at 0x1000:
+    //  0: cmp w0, #2          (0x7100081f)
+    //  1: b.hi #10 (-> 11)    (0x54000148)
+    //  2: adr x9, #24 (-> 8)  (0x100000c9)  [table at word 8 = 0x1020]
+    //  3: adr x10, #12 (-> 6) (0x1000006a)  [base_pc at word 6 = 0x1018]
+    //  4: ldrb w11, [x9, x0]  (0x3860692b)
+    //  5: add x10, x10, x11, lsl #2 (0x8b0b094a)
+    //  6: br x10              (0xd61f0140)
+    //  7: nop                 (0xd503201f)
+    //  8: .byte 2, 4, 6, 0    (0x00060402)  -> targets: 6+2=8? Wait: 6+3=9, 6+5=11, 6+7=13
+    // Let's use targets 9, 11, 13 from base_pc=word 6: offsets 3, 5, 7 -> 0x00070503!
+    const uint32_t jtbl_ok[] = {
+        0x7100081Fu,  // 0: cmp w0, #2
+        0x540001C8u,  // 1: b.hi +14 (-> 15: default)
+        0x100000C9u,  // 2: adr x9, +24 (-> 8: table)
+        0x1000006Au,  // 3: adr x10, +12 (-> 6: base_pc = word 6)
+        0x3860692Bu,  // 4: ldrb w11, [x9, x0]
+        0x8B0B094Au,  // 5: add x10, x10, x11, lsl #2
+        0xD61F0140u,  // 6: br x10
+        0xD503201Fu,  // 7: nop
+        0x14070503u,  // 8: .byte 3, 5, 7, 0 -> words 9, 11, 13
+        enc_movz(false, 0u, 10u), enc_ret(),  // 9..10: case 0
+        enc_movz(false, 0u, 20u), enc_ret(),  // 11..12: case 1
+        enc_movz(false, 0u, 30u), enc_ret(),  // 13..14: case 2
+        enc_movz(false, 0u, 99u), enc_ret(),  // 15..16: default
+    };
+    const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), jtbl_ok, 17u);
+    assert(fn.terms[1].op == TERM_SWITCH);
+    assert(fn.switch_target_counts && fn.switch_target_counts[1] == 3u);
+    ++g_checks;
+
+    // Negative fail-closed: corrupt entry 2 to point past word_count -> must NOT recover TERM_SWITCH.
+    uint32_t jtbl_bad[17];
+    for (uint32_t i = 0u; i < 17u; ++i) jtbl_bad[i] = jtbl_ok[i];
+    jtbl_bad[8] = 0x14400503u;  // entry 2 = 0x40 -> out of range!
+    const SsaFunction fn_bad = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), jtbl_bad, 17u);
+    assert(fn_bad.terms[1].op == TERM_TAILCALL);
+    ++g_checks;
+  }
+
   std::printf("[PASS] test_arm64_ir_ssa_native (%u check groups, >512 words & irreducible CFG verified)\n", g_checks);
   return 0;
 }

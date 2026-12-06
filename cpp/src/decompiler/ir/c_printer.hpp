@@ -24,6 +24,7 @@ struct CPrinterOptions {
   // before the function, sorted by address. The array only names the bytes at
   // that address; every use the backend prints stays valid C.
   bool emit_unk_extern_decls = false;
+  bool emit_g_extern_decls = false;
 };
 
 struct CPrintResult {

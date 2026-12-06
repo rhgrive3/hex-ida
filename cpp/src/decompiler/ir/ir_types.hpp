@@ -142,17 +142,35 @@ struct TypePropStats {
 
 // Persistent per-SSA-value type map allocated on caller's `result_arena`.
 struct IrTypeMap {
+  static constexpr uint32_t kChunkShift = 6u;
+  static constexpr uint32_t kChunkSize = 1u << kChunkShift;
+
   uint32_t value_count;
   IrType* types;
   TypeSource* sources;
+  uint32_t* compact_ids = nullptr;
+  IrType** type_chunks = nullptr;
+  uint32_t unique_count = 0u;
+  uint32_t chunk_cap = 0u;
 
   void reset() {
     value_count = 0u;
     types = nullptr;
     sources = nullptr;
+    compact_ids = nullptr;
+    type_chunks = nullptr;
+    unique_count = 0u;
+    chunk_cap = 0u;
   }
 
   IrType type_of(uint32_t ssa_value_id) const {
+    if (compact_ids != nullptr && ssa_value_id < value_count) {
+      const uint32_t tid = compact_ids[ssa_value_id];
+      if (tid < unique_count && type_chunks != nullptr) {
+        return type_chunks[tid >> kChunkShift][tid & (kChunkSize - 1u)];
+      }
+      return IrType::unknown();
+    }
     if (types == nullptr || ssa_value_id >= value_count) {
       return IrType::unknown();
     }

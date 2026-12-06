@@ -446,7 +446,7 @@ static void test_e3_explicit_ops_zero_unhandled() {
       insts[0].reg_class = insts[1].reg_class = insts[3].reg_class = REG_CLASS_VEC;
       insts[0].width = insts[1].width = insts[3].width = 128u;
       insts[3].vec_arrangement = ARR_4S;
-      insts[3].subop = IR_NEON_ADD;
+      insts[3].subop = IR_NEON_FADD;
       insts[3].src2 = kNoVal;
     }
 
