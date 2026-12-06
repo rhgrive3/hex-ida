@@ -149,7 +149,8 @@ struct SsaSolverCtx {
 
   uint32_t intern_type(const IrType& t) {
     if (t.is_unknown()) return 0u;
-    if (out_map->unique_count * 10u >= hash_cap * 7u) {
+    if (static_cast<uint64_t>(out_map->unique_count) * 10u >= static_cast<uint64_t>(hash_cap) * 7u) {
+      if (hash_cap > UINT32_MAX / 2u) { oom = true; return kNoVal; }
       if (!rehash_types(hash_cap * 2u)) return kNoVal;
     }
     const uint32_t mask = hash_cap - 1u;
@@ -162,7 +163,20 @@ struct SsaSolverCtx {
     }
     const uint32_t tid = out_map->unique_count;
     const uint32_t cidx = tid >> IrTypeMap::kChunkShift;
-    if (cidx >= out_map->chunk_cap) { oom = true; return kNoVal; }
+    if (cidx >= out_map->chunk_cap) {
+      // Interning retains intermediate types across refinement; the number
+      // of distinct types is not bounded by the number of SSA values.
+      const uint32_t old_cap = out_map->chunk_cap;
+      const uint32_t max_cap = (UINT32_MAX >> IrTypeMap::kChunkShift) + 1u;
+      if (old_cap >= max_cap) { oom = true; return kNoVal; }
+      const uint32_t new_cap = old_cap > max_cap / 2u ? max_cap : old_cap * 2u;
+      IrType** grown = result_arena->alloc<IrType*>(new_cap);
+      if (!grown) { oom = true; return kNoVal; }
+      hex::mem_copy(grown, out_map->type_chunks, sizeof(IrType*) * old_cap);
+      for (uint32_t c = old_cap; c < new_cap; ++c) grown[c] = nullptr;
+      out_map->type_chunks = grown;
+      out_map->chunk_cap = new_cap;
+    }
     if (out_map->type_chunks[cidx] == nullptr) {
       out_map->type_chunks[cidx] = result_arena->alloc<IrType>(IrTypeMap::kChunkSize);
       if (out_map->type_chunks[cidx] == nullptr) { oom = true; return kNoVal; }
@@ -1143,7 +1157,7 @@ HexStatus propagate_ssa_types(
     return HEX_OK;
   }
 
-  const uint32_t chunk_cap = (value_count + IrTypeMap::kChunkSize - 1u) / IrTypeMap::kChunkSize;
+  const uint32_t chunk_cap = 1u + (value_count - 1u) / IrTypeMap::kChunkSize;
   uint32_t* compact_ids = result_arena.alloc<uint32_t>(value_count);
   TypeSource* sources = result_arena.alloc<TypeSource>(value_count);
   IrType** type_chunks = result_arena.alloc<IrType*>(chunk_cap);

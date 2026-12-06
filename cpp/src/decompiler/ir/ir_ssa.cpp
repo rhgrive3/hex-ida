@@ -131,6 +131,9 @@ static bool resolve_straight_line_const_gp(const DecInsn* dec,
                                            uint32_t depth,
                                            uint64_t* out_val) {
   if (reg >= 31u || depth > 12u || up_to > word_count) return false;
+  // The instruction being resolved can itself be a control-flow join.
+  // A preceding lexical definition does not dominate that join.
+  if (up_to < word_count && is_branch_target[up_to]) return false;
   for (uint32_t idx = up_to; idx > 0u; --idx) {
     const uint32_t k = idx - 1u;
     const DecInsn& dk = dec[k];
@@ -316,9 +319,19 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
           if (insn_writes_gp_reg(dm, reg_to_match)) {
             if (dm.kind == DEC_SUB_IMM && (dm.flags & DEC_FLAG_USES_SP) == 0u &&
                 dm.rn < 31u && dm.imm_u <= 0x7FFFFFFFULL) {
-              sel_reg = dm.rn;
-              sel_width = dm.width ? dm.width : sel_width;
-              min_case_val = static_cast<int64_t>(dm.imm_u);
+              // The selector is read at BR, not at SUB. If SUB overwrites
+              // its source (or the source is overwritten later), use the
+              // normalized index and zero-based cases instead.
+              bool original_live = dm.rn != reg_to_match;
+              for (uint32_t q = m; original_live && q < br_idx; ++q) {
+                if (insn_writes_gp_reg(dec[q], dm.rn) ||
+                    dec[q].kind == DEC_BL || dec[q].kind == DEC_BLR) original_live = false;
+              }
+              if (original_live) {
+                sel_reg = dm.rn;
+                sel_width = dm.width ? dm.width : sel_width;
+                min_case_val = static_cast<int64_t>(dm.imm_u);
+              }
             }
             break;
           }
@@ -348,6 +361,10 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
     }
   }
   if (!found_bounds || case_count == 0u) return false;
+  // A recovered selector must still contain the checked index at BR.
+  for (uint32_t q = ld_idx; q < br_idx; ++q) {
+    if (insn_writes_gp_reg(dec[q], sel_reg)) return false;
+  }
 
   uint32_t* target_idxs = arena.alloc<uint32_t>(case_count);
   int64_t* case_vals = arena.alloc<int64_t>(case_count);

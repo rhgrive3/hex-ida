@@ -31,7 +31,7 @@ struct CFuncSig;
 
 struct CType {
   CTypeKind kind = CTYPE_UNKNOWN;
-  uint8_t width_bits = 0u;   // 8, 16, 32, 64, 128
+  uint16_t width_bits = 0u;  // scalar width or aggregate representation width
   uint8_t ptr_depth = 0u;    // pointer indirection level (0 for non-pointer)
   uint8_t is_const = 0u;     // 1 if const-qualified
   uint32_t array_len = 0u;   // element count for CTYPE_ARRAY (0 if unspecified)
@@ -78,7 +78,7 @@ struct CType {
     }
     return t;
   }
-  static constexpr CType custom(hex::StringView name, uint8_t bits = 0u, uint8_t ptr = 0u) {
+  static constexpr CType custom(hex::StringView name, uint16_t bits = 0u, uint8_t ptr = 0u) {
     CType t{};
     t.kind = CTYPE_CUSTOM;
     t.width_bits = bits;

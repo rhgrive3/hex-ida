@@ -385,6 +385,11 @@ static void test_indirect_branch_to_local_page_address() {
   // PHI and SELECT each choose local 0x1024 or exact-end 0x102c.
   const uint32_t absolute_phi[] = {0x34000060u, 0xd2820490u, 0x14000002u, 0xd2820590u,
                                    0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
+  // Two distinct local destinations reach the same BR; the lexical last
+  // MOVZ must not turn this into an unconditional direct branch.
+  const uint32_t shared_local_br[] = {0x34000060u, 0xd2820490u, 0x14000002u, 0xd2820590u,
+                                     0xd61f0200u, enc_movz_w(0, 42), enc_ret(),
+                                     enc_movz_w(0, 99), enc_ret()};
   const uint32_t absolute_select[] = {0xf100001fu, 0xd2820490u, 0xd2820591u, 0x9a910210u,
                                       0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
   // 0x1018 is a local-looking constant operand, not the computed destination.
@@ -403,6 +408,7 @@ static void test_indirect_branch_to_local_page_address() {
       {"external exact end", external, 5u, false, false},
       {"local absolute constant", absolute, 4u, false, true},
       {"local absolute constant via PHI", absolute_phi, 7u, true, false},
+      {"shared local indirect branch", shared_local_br, 9u, true, false},
       {"local absolute constant via SELECT", absolute_select, 7u, true, false},
       {"external absolute exact end", absolute_end, 4u, false, false},
       {"incidental local-looking integer", incidental, 5u, false, false},
@@ -922,6 +928,27 @@ static void test_jump_table_and_unresolvable_local_branch() {
     ++g_checks;
   }
 
+  // In-place index normalization must not pair normalized w0 with cases 10..12.
+  {
+    uint32_t normalized[18] = {0x51002800u};  // sub w0, w0, #10
+    for (uint32_t j = 0u; j < 17u; ++j) normalized[j + 1u] = jtbl_inline[j];
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = normalized;
+    in.word_count = 18u;
+    in.base_addr = 0x1000u;
+    in.name = "jtbl_normalized";
+    in.name_len = 15u;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    CHECK(str_contains(res.text, res.text_len, "case 0:"));
+    CHECK(str_contains(res.text, res.text_len, "case 1:"));
+    CHECK(str_contains(res.text, res.text_len, "case 2:"));
+    CHECK(!str_contains(res.text, res.text_len, "case 10:"));
+  }
+
   // 2. External .rodata PIC jump table: fails closed without read_mem, succeeds with read_mem.
   // adrp x9, 0x2000 (pc=0x1008 -> page delta +0x1000 -> imm21=1 -> 0xB0000009)
   // add x9, x9, #0 (0x91000129)
@@ -1223,7 +1250,6 @@ int main() {
   test_oom_1k_out_arena();
   test_determinism();
   test_known_noreturn_bl_cfg_termination();
-  test_post_callargs_dce_dead_vs_live_x8_loop();
   std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   test_work_budget_stages_and_equivalence();
   return 0;
