@@ -332,7 +332,7 @@ function buildContext(model, o) {
    * どの値を変数として残し、どの値を式に埋め込むかは decideMaterial が決める。
    */
   let values = null;
-  try { values = buildValues(model, { symbolFor: o.symbolFor, knownCallSignature }); } catch { values = null; }
+  try { values = buildValues(model, { symbolFor: o.symbolFor, knownCallSignature, mutableMemoryBases: true }); } catch { values = null; }
 
   /*
    * 持ち回っている値には `result` という名前を付ける。

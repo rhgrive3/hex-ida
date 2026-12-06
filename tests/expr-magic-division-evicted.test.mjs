@@ -4,6 +4,7 @@ import test from 'node:test';
 import '../js/words.js';
 import { buildSemanticModel } from '../js/blocks.js';
 import { buildValues, render } from '../js/expr.js';
+import { decompile as decompileLegacy, decompiledText } from '../js/decompile-legacy.js';
 
 function modelOf(lines) {
   const base = 0x100000n;
@@ -160,4 +161,31 @@ test('an uncaptured memory base overwritten between load and use still evicts it
   const out = render(buildValues(model).defs.get(2).x0);
   assert.doesNotMatch(out, /\*\(/, out);
   assert.match(out, /\bx8\b/, out);
+});
+
+// The legacy renderer must still materialize a load before a raw asm operand's
+// physical register name is reused, even though the analytical graph is immutable.
+test('legacy rendering snapshots the load before an opaque input register is reused', () => {
+  const model = modelOf([
+    'add x8, x0, #8', 'crc32x w10, w1, x8', 'ldr w9, [x8]',
+    'add x8, x0, #16', 'crc32x w10, w10, x8', 'add w0, w9, w10', 'ret',
+  ]);
+  const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'capture_test' }));
+  const initial = code.indexOf('x8 = a1 + 8;');
+  const load = code.indexOf('x9 = *(uint32 *)(x8);');
+  const reused = code.indexOf('x8 = a1 + 16;');
+  assert.ok(initial >= 0 && load > initial && reused > load, code);
+  assert.doesNotMatch(code.slice(reused), /\*\(uint32 \*\)\(x8\)/, code);
+});
+
+test('captured call-derived memory base survives split-shift sign correction', () => {
+  const model = modelOf([
+    'bl #0x1001181e0', 'mov w24, #0xc', 'smaddl x8, w20, w24, x0',
+    'ldr w8, [x8, #0x24]', 'mov w9, #-0xa', 'neg w8, w8',
+    'madd w8, w19, w9, w8', 'add w8, w8, #0x64', 'mul w8, w8, w25',
+    'mov w9, #0x851f', 'movk w9, #0x51eb, lsl #16', 'smull x8, w8, w9',
+    'lsr x9, x8, #32', 'lsr x8, x8, #63', 'add w0, w8, w9, asr #5', 'ret',
+  ]);
+  const out = buildValues(model).defs.get(14).x0;
+  assert.match(render(out), /\/ 100\b/, render(out));
 });
