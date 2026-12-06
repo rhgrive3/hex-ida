@@ -146,6 +146,13 @@ bool launch(const char* file, char* const argv[]) {
 }  // namespace
 
 int main() {
+  // Barriers must never disappear into successful executable C.
+  const uint32_t dmb[] = {0xd50339bfu, 0xf9400020u, 0xd65f03c0u};
+  const uint32_t dsb[] = {0xd5033f9fu, 0xd65f03c0u};
+  const uint32_t isb[] = {0xd5033fdfu, 0xd65f03c0u};
+  decompile(dmb, "dmb_ordered_effect", false);
+  decompile(dsb, "dsb_ordered_effect", false);
+  decompile(isb, "isb_ordered_effect", false);
   const uint32_t adc[] = {0xeb01001fu, 0x9a030040u, 0xd65f03c0u};  // cmp x0,x1; adc x0,x2,x3
   const uint32_t sbc[] = {0xeb01001fu, 0xda030040u, 0xd65f03c0u};  // cmp x0,x1; sbc x0,x2,x3
   const uint32_t adc_w[] = {0x6b01001fu, 0x1a030040u, 0xd65f03c0u};  // cmp w0,w1; adc w0,w2,w3

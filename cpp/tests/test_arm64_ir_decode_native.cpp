@@ -729,6 +729,15 @@ static void test_advsimd_copy_reserved_sizes() {
     check(word, true);
 }
 
+static void test_barrier_decode() {
+  const DecInsn dmb = must_decode(0xD50339BFu);
+  const DecInsn dsb = must_decode(0xD5033F9Fu);
+  const DecInsn isb = must_decode(0xD5033FDFu);
+  if (dmb.kind != DEC_BARRIER || dmb.subop != 1u || dmb.aux != 9u ||
+      dsb.kind != DEC_BARRIER || dsb.subop != 0u || dsb.aux != 15u ||
+      isb.kind != DEC_BARRIER || isb.subop != 2u || isb.aux != 15u) std::abort();
+}
+
 static void test_fixed_point_inverse_decode() {
   const DecInsn s = must_decode(0x1E18E000u);
   const DecInsn u = must_decode(0x9E598000u);
@@ -743,6 +752,7 @@ static void test_fixed_point_inverse_decode() {
 }
 
 int main() {
+  test_barrier_decode();
   test_fixed_point_inverse_decode();
   test_advsimd_copy_reserved_sizes();
   test_ir_core_definitions();

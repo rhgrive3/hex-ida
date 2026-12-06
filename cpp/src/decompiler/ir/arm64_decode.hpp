@@ -107,6 +107,7 @@ enum DecKind : uint8_t {
   DEC_SIMD_UMOV,    // same fields as SMOV, but unsigned extraction
   DEC_SIMD_INS_GP,  // width=GP source width; aux=element width, aux2=destination bit offset
   DEC_SIMD_INS_ELEM,// aux=element width, aux2=destination bit offset, imm_u=source bit offset
+  DEC_BARRIER,      // DSB/DMB/ISB: subop=class, aux=option, imm_u=encoding
 
   // Compatibility aliases matching arm64_ir_pipeline.cpp naming
   DK_INVALID = DEC_INVALID,

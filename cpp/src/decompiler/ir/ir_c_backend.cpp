@@ -3640,6 +3640,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u) continue;
     if (elided_restore_load[i] != 0u) continue;
+    // DSB/DMB/ISB are not interchangeable with a portable C fence.
+    // Count the ordered effect even when no C expression consumes its token.
+    if (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_BARRIER) ++res.unhandled_op_count;
     const bool q_load = (ins.op == OP_MEM_LOAD || ins.op == OP_LOAD) && mem_bytes_of(ins) == 16u;
     const bool q_movi = ins.op == OP_NEON_INTRINSIC && ins.subop == IR_NEON_MOVI;
     if ((q_load || q_movi) && use_counts[i] != 0u && vec128_store_uses[i] == use_counts[i]) {

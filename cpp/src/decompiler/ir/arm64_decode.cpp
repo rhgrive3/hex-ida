@@ -307,6 +307,20 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
+  // DSB / DMB / ISB. Restrict to the ordinary architectural barrier
+  // options; the overlapping SSBB/PSSBB encodings are distinct operations.
+  const uint32_t barrier_kind = w & 0xFFFFF0FFu;
+  if (barrier_kind == 0xD503309Fu || barrier_kind == 0xD50330BFu ||
+      barrier_kind == 0xD50330DFu) {
+    const uint8_t option = static_cast<uint8_t>((w >> 8u) & 15u);
+    if (barrier_kind == 0xD50330DFu ? option != 15u : (option & 3u) == 0u) return false;
+    d->kind = DEC_BARRIER;
+    d->subop = barrier_kind == 0xD503309Fu ? 0u : barrier_kind == 0xD50330BFu ? 1u : 2u;
+    d->aux = option;
+    d->imm_u = w;
+    return true;
+  }
+
   // MRS Xt, <sysreg> / MSR <sysreg>, Xt
   if ((w & 0xFFD00000u) == 0xD5100000u) {
     const bool is_mrs = ((w >> 21u) & 1u) != 0u;

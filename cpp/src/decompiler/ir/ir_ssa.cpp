@@ -606,6 +606,7 @@ static void collect_block_slot_defs(
         break;
       }
       case DEC_MSR:
+      case DEC_BARRIER:
         mark_def(kSlotMemToken);
         break;
       case DEC_PAC:
@@ -3863,6 +3864,17 @@ HexStatus build_arm64_ssa(
                 break;
               }
               return HEX_ERR_UNSUPPORTED;
+            }
+
+            case DEC_BARRIER: {
+              IrInst ins = make_base_inst(OP_SYS_INTRINSIC, 64u, b, d.pc);
+              ins.reg_class = REG_CLASS_MEM;
+              ins.subop = IR_SYS_BARRIER;
+              ins.imm = d.imm_u;
+              ins.mem_token = cur_val[kSlotMemToken];
+              const uint32_t effect = add_inst(*out, ins);
+              if (effect == kNoVal || !set_slot(kSlotMemToken, effect)) return HEX_ERR_OOM;
+              break;
             }
 
             case DEC_MRS: {

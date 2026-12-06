@@ -37,6 +37,7 @@ enum IrNeonSubop : uint8_t {
 enum IrSysSubop : uint8_t {
   IR_SYS_MRS = 0,
   IR_SYS_MSR = 1,
+  IR_SYS_BARRIER = 2,  // ordered effect, imm=full A64 encoding; no portable C lowering
 };
 
 // Optional external switch-table target hint for indirect branch (DEC_BR -> OP_SWITCH / TERM_SWITCH).
