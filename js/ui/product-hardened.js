@@ -145,7 +145,7 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
     }
     const next = page.next;
     if (next === null) {
-      if (result?.completeness === 'complete' && total !== expectedNext) {
+      if (result?.completeness === 'complete' && total !== null && total !== expectedNext) {
         return { value, completeness:'partial', status };
       }
       return { value, completeness, status };

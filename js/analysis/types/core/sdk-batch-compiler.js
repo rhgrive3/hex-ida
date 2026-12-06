@@ -29,7 +29,7 @@ export const BATCH_SECURITY_LIMITS = Object.freeze({
   MAX_SINGLE_FILE_BYTES: 16 * 1024 * 1024,
   MAX_TOTAL_BYTES: 128 * 1024 * 1024,
   MAX_ZIP_RATIO: 100,
-  ZIP_BOMB_MIN_BYTES: 32 * 1024 * 1024,
+  ZIP_BOMB_MIN_BYTES: 1 * 1024 * 1024,
   MAX_INCLUDE_DEPTH: 32,
   MAX_TYPES_PER_PACK: 2560,
   MAX_ENTRIES_PER_PACK: 65535,
@@ -252,13 +252,32 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
     });
   }
 
+  const pendingTypedefs = [];
   for (const td of (doc.typedefs || [])) {
     if (!td || !td.name || typeNameToTid.has(td.name)) continue;
     const tid = nextTid++;
+    typeNameToTid.set(td.name, tid);
+    typeNameToMeta.set(td.name, { kind: HEX_KIND.SCALAR, auxMeta: 0 });
+    pendingTypedefs.push({ td, tid });
+  }
+  const maxPasses = pendingTypedefs.length + 1;
+  for (let pass = 0; pass < maxPasses; pass++) {
+    let changed = false;
+    for (const { td } of pendingTypedefs) {
+      const targetHex = parseTypeStringToHex(td.target || td.type || 'void', typeNameToTid, typeNameToMeta);
+      const tdKind = (targetHex >>> 21) & 0x07;
+      const tdAux = (targetHex >>> 24) & 0xFF;
+      const prev = typeNameToMeta.get(td.name);
+      if (!prev || prev.kind !== tdKind || prev.auxMeta !== tdAux) {
+        typeNameToMeta.set(td.name, { kind: tdKind, auxMeta: tdAux });
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  for (const { td, tid } of pendingTypedefs) {
     const targetHex = parseTypeStringToHex(td.target || td.type || 'void', typeNameToTid, typeNameToMeta);
     const tdKind = (targetHex >>> 21) & 0x07;
-    typeNameToTid.set(td.name, tid);
-    typeNameToMeta.set(td.name, { kind: tdKind, auxMeta: 0 });
     types.push({
       tid,
       name: td.name,
@@ -389,12 +408,18 @@ export async function extractSdkZipFiles(zipBytes, {
       if (!pathCheck.ok) {
         throw new Error(`Security violation in ZIP: ${pathCheck.error}`);
       }
+      if (file.name === '__proto__' || pathCheck.normalized.split('/').includes('__proto__')) {
+        throw new Error(`Security violation in ZIP: unsafe entry name '${file.name}' rejected`);
+      }
       fileCount++;
       if (fileCount > maxFiles) {
         throw new Error(`ZIP contains too many files (${fileCount} > ${maxFiles})`);
       }
-      const origSize = file.originalSize >>> 0;
-      const compSize = file.size >>> 0;
+      const origSize = Number(file.originalSize ?? 0);
+      const compSize = Number(file.size ?? 0);
+      if (!Number.isFinite(origSize) || origSize < 0 || !Number.isFinite(compSize) || compSize < 0) {
+        throw new Error(`Invalid ZIP entry size for '${file.name}'`);
+      }
       if (origSize > maxSingleFileBytes) {
         throw new Error(`File '${file.name}' exceeds max single file size (${origSize} > ${maxSingleFileBytes})`);
       }
@@ -403,7 +428,7 @@ export async function extractSdkZipFiles(zipBytes, {
         throw new Error(`ZIP extracted size exceeds limit (${totalOriginalBytes} > ${maxTotalBytes})`);
       }
       if (
-        (origSize > zipBombMinBytes && compSize > 0 && origSize / compSize > maxZipRatio) ||
+        (origSize > zipBombMinBytes && (compSize === 0 || origSize / compSize > maxZipRatio)) ||
         (totalOriginalBytes > zipBombMinBytes && bytes.byteLength > 0 && totalOriginalBytes / bytes.byteLength > maxZipRatio)
       ) {
         throw new Error(`Zip Bomb detected before inflation for '${file.name}' (ratio > ${maxZipRatio}:1)`);
@@ -428,6 +453,9 @@ export async function extractSdkZipFiles(zipBytes, {
     if (actualTotal > maxTotalBytes) {
       throw new Error(`ZIP actual extracted size exceeds ${maxTotalBytes} bytes`);
     }
+    if (actualTotal > zipBombMinBytes && bytes.byteLength > 0 && actualTotal / bytes.byteLength > maxZipRatio) {
+      throw new Error(`Zip Bomb detected after inflation (ratio > ${maxZipRatio}:1)`);
+    }
     files.push({
       path: pathCheck.normalized,
       content: decoder.decode(contentBytes),
@@ -441,8 +469,7 @@ export async function extractSdkZipFiles(zipBytes, {
 // Multi-chunk splitting with transitive dependency closure & 0x1000 TID rebasing
 // ---------------------------------------------------------------------------
 function isPackLocalTid(tid) {
-  const t = tid & 0xFFFF;
-  return t >= TIL_NS.PACK_MIN && t < 0xFFFF;
+  return typeof tid === 'number' && Number.isFinite(tid) && tid >= TIL_NS.PACK_MIN;
 }
 
 function buildRebasedChunk({
@@ -459,21 +486,28 @@ function buildRebasedChunk({
   const queue = [];
 
   const enqueueTid = (tid) => {
-    const t = tid & 0xFFFF;
-    if (isPackLocalTid(t) && !neededTids.has(t) && allTypesByTid.has(t)) {
-      neededTids.add(t);
-      queue.push(t);
+    if (isPackLocalTid(tid) && !neededTids.has(tid) && allTypesByTid.has(tid)) {
+      neededTids.add(tid);
+      queue.push(tid);
     }
   };
 
   for (const t of seedTypes) enqueueTid(t.tid);
   for (const f of functions) {
-    enqueueTid(f.retHexType & 0xFFFF);
-    for (const p of (f.paramHexTypes || [])) enqueueTid(p & 0xFFFF);
+    enqueueTid(f._retRefTid ?? (f.retHexType & 0xFFFF));
+    const params = f.paramHexTypes || [];
+    const pRefs = f._paramRefTids;
+    for (let idx = 0; idx < params.length; idx++) {
+      enqueueTid((pRefs && pRefs[idx] != null) ? pRefs[idx] : (params[idx] & 0xFFFF));
+    }
   }
   for (const s of selectors) {
-    enqueueTid(s.retHexType & 0xFFFF);
-    for (const p of (s.paramHexTypes || [])) enqueueTid(p & 0xFFFF);
+    enqueueTid(s._retRefTid ?? (s.retHexType & 0xFFFF));
+    const params = s.paramHexTypes || [];
+    const pRefs = s._paramRefTids;
+    for (let idx = 0; idx < params.length; idx++) {
+      enqueueTid((pRefs && pRefs[idx] != null) ? pRefs[idx] : (params[idx] & 0xFFFF));
+    }
   }
 
   // Transitive closure over pointeeTid and structLayout member types
@@ -486,7 +520,7 @@ function buildRebasedChunk({
     const layout = allLayoutsByTid.get(curTid);
     if (layout) {
       for (const m of (layout.members || [])) {
-        enqueueTid(m.hexType & 0xFFFF);
+        enqueueTid(m._refTid ?? (m.hexType & 0xFFFF));
       }
     }
   }
@@ -500,14 +534,14 @@ function buildRebasedChunk({
   }
 
   const remapTid = (tid) => {
-    const t = tid & 0xFFFF;
-    return tidMap.has(t) ? tidMap.get(t) : t;
+    if (tidMap.has(tid)) return tidMap.get(tid);
+    return tid & 0xFFFF;
   };
-  const remapHex = (hex) => {
+  const remapHex = (hex, refTid = null) => {
     const v = hex >>> 0;
-    const base = v & 0xFFFF;
-    if (tidMap.has(base)) {
-      return ((v & 0xFFFF0000) | tidMap.get(base)) >>> 0;
+    const key = refTid != null ? refTid : (v & 0xFFFF);
+    if (tidMap.has(key)) {
+      return ((v & 0xFFFF0000) | (tidMap.get(key) & 0xFFFF)) >>> 0;
     }
     return v;
   };
@@ -522,17 +556,27 @@ function buildRebasedChunk({
     };
   });
 
-  const rebasedFunctions = functions.map((f) => ({
-    ...f,
-    retHexType: remapHex(f.retHexType),
-    paramHexTypes: (f.paramHexTypes || []).map(remapHex),
-  }));
+  const rebasedFunctions = functions.map((f) => {
+    const { _retRefTid, _paramRefTids, ...rest } = f;
+    return {
+      ...rest,
+      retHexType: remapHex(f.retHexType, _retRefTid),
+      paramHexTypes: (f.paramHexTypes || []).map((p, idx) =>
+        remapHex(p, _paramRefTids ? _paramRefTids[idx] : null)
+      ),
+    };
+  });
 
-  const rebasedSelectors = selectors.map((s) => ({
-    ...s,
-    retHexType: remapHex(s.retHexType),
-    paramHexTypes: (s.paramHexTypes || []).map(remapHex),
-  }));
+  const rebasedSelectors = selectors.map((s) => {
+    const { _retRefTid, _paramRefTids, ...rest } = s;
+    return {
+      ...rest,
+      retHexType: remapHex(s.retHexType, _retRefTid),
+      paramHexTypes: (s.paramHexTypes || []).map((p, idx) =>
+        remapHex(p, _paramRefTids ? _paramRefTids[idx] : null)
+      ),
+    };
+  });
 
   const rebasedEnums = [];
   const rebasedLayouts = [];
@@ -546,10 +590,13 @@ function buildRebasedChunk({
       rebasedLayouts.push({
         ...l,
         tid: tidMap.get(oldTid),
-        members: (l.members || []).map((m) => ({
-          ...m,
-          hexType: remapHex(m.hexType),
-        })),
+        members: (l.members || []).map((m) => {
+          const { _refTid, ...mRest } = m;
+          return {
+            ...mRest,
+            hexType: remapHex(m.hexType, _refTid),
+          };
+        }),
       });
     }
   }
@@ -578,6 +625,15 @@ export async function compileSdkBatch(inputs, {
   maxEntriesPerPack = BATCH_SECURITY_LIMITS.MAX_ENTRIES_PER_PACK,
   matchRules = null,
 } = {}) {
+  const rawMaxTypes = Number(maxTypesPerPack);
+  const safeMaxTypesPerPack = Number.isFinite(rawMaxTypes) && rawMaxTypes >= 1
+    ? Math.min(BATCH_SECURITY_LIMITS.MAX_TYPES_PER_PACK, Math.floor(rawMaxTypes))
+    : BATCH_SECURITY_LIMITS.MAX_TYPES_PER_PACK;
+  const rawMaxEntries = Number(maxEntriesPerPack);
+  const safeMaxEntriesPerPack = Number.isFinite(rawMaxEntries) && rawMaxEntries >= 1
+    ? Math.min(BATCH_SECURITY_LIMITS.MAX_ENTRIES_PER_PACK, Math.floor(rawMaxEntries))
+    : BATCH_SECURITY_LIMITS.MAX_ENTRIES_PER_PACK;
+
   const fileList = Array.isArray(inputs) ? inputs : [];
   if (fileList.length > BATCH_SECURITY_LIMITS.MAX_FILES) {
     throw new Error(`Too many input files (${fileList.length} > ${BATCH_SECURITY_LIMITS.MAX_FILES})`);
@@ -653,7 +709,8 @@ export async function compileSdkBatch(inputs, {
   for (const p of ordered) {
     const u = parsedUnits.get(p);
     if (u.kind === 'c-header') {
-      cHeaderSources.push(`/* ${p} */\n${byPath.get(p).content}`);
+      const safeCommentPath = p.replace(/\*\//g, '* /');
+      cHeaderSources.push(`/* ${safeCommentPath} */\n${byPath.get(p).content}`);
     } else if (u.kind === 'tbd') {
       otherUnits.push(tbdToSdkIrUnit(u.parsed));
       tbdMetadata.push({
@@ -693,27 +750,46 @@ export async function compileSdkBatch(inputs, {
         : t.pointeeTid;
       mergedTypes.push({ ...t, tid: newTid, pointeeTid: remappedPointee });
     }
-    const remapHex = (hex) => {
-      const base = hex & 0xFFFF;
-      if (tidMap.has(base)) return ((hex & 0xFFFF0000) | tidMap.get(base)) >>> 0;
-      return hex >>> 0;
+    const remapHexWithRef = (hex) => {
+      const v = hex >>> 0;
+      const base = v & 0xFFFF;
+      if (tidMap.has(base)) {
+        const mapped = tidMap.get(base);
+        return { hex: ((v & 0xFFFF0000) | (mapped & 0xFFFF)) >>> 0, refTid: mapped };
+      }
+      return { hex: v, refTid: null };
     };
+    const voidRetHex = makeHexTypeId({ baseTilId: TIL_PRIM.VOID });
     for (const f of (irUnit.functions || [])) {
       const existing = mergedFunctions.get(f.name);
-      if (existing && existing.paramHexTypes.length > 0 && f.paramHexTypes.length === 0) {
+      const retMapped = remapHexWithRef(f.retHexType);
+      const paramMapped = (f.paramHexTypes || []).map(remapHexWithRef);
+      const remappedRet = retMapped.hex;
+      const remappedParams = paramMapped.map((p) => p.hex);
+      if (
+        existing &&
+        remappedParams.length === 0 &&
+        (existing.paramHexTypes.length > 0 || (remappedRet === voidRetHex && existing.retHexType !== voidRetHex))
+      ) {
         continue;
       }
       mergedFunctions.set(f.name, {
         ...f,
-        retHexType: remapHex(f.retHexType),
-        paramHexTypes: (f.paramHexTypes || []).map(remapHex),
+        retHexType: remappedRet,
+        _retRefTid: retMapped.refTid,
+        paramHexTypes: remappedParams,
+        _paramRefTids: paramMapped.map((p) => p.refTid),
       });
     }
     for (const s of (irUnit.selectors || [])) {
+      const retMapped = remapHexWithRef(s.retHexType);
+      const paramMapped = (s.paramHexTypes || []).map(remapHexWithRef);
       mergedSelectors.set(s.name, {
         ...s,
-        retHexType: remapHex(s.retHexType),
-        paramHexTypes: (s.paramHexTypes || []).map(remapHex),
+        retHexType: retMapped.hex,
+        _retRefTid: retMapped.refTid,
+        paramHexTypes: paramMapped.map((p) => p.hex),
+        _paramRefTids: paramMapped.map((p) => p.refTid),
       });
     }
     for (const e of (irUnit.enums || [])) {
@@ -723,7 +799,10 @@ export async function compileSdkBatch(inputs, {
       mergedLayouts.push({
         ...l,
         tid: tidMap.get(l.tid) ?? l.tid,
-        members: (l.members || []).map((m) => ({ ...m, hexType: remapHex(m.hexType) })),
+        members: (l.members || []).map((m) => {
+          const mapped = remapHexWithRef(m.hexType);
+          return { ...m, hexType: mapped.hex, _refTid: mapped.refTid };
+        }),
       });
     }
   }
@@ -749,7 +828,7 @@ export async function compileSdkBatch(inputs, {
   const allLayoutsByTid = new Map(mergedLayouts.map((l) => [l.tid, l]));
 
   const chunks = [];
-  if (mergedTypes.length <= maxTypesPerPack && allFuncs.length <= maxEntriesPerPack) {
+  if (mergedTypes.length <= safeMaxTypesPerPack && allFuncs.length <= safeMaxEntriesPerPack && allSels.length <= safeMaxEntriesPerPack) {
     chunks.push(
       buildRebasedChunk({
         id: packId,
@@ -763,16 +842,18 @@ export async function compileSdkBatch(inputs, {
     );
   } else {
     const numChunks = Math.max(
-      Math.ceil(mergedTypes.length / maxTypesPerPack),
-      Math.ceil(allFuncs.length / maxEntriesPerPack),
+      Math.ceil(mergedTypes.length / safeMaxTypesPerPack),
+      Math.ceil(allFuncs.length / safeMaxEntriesPerPack),
+      Math.ceil(allSels.length / safeMaxEntriesPerPack),
       1
     );
     const funcsPerChunk = Math.max(1, Math.ceil(allFuncs.length / numChunks));
     const typesPerChunk = Math.max(1, Math.ceil(mergedTypes.length / numChunks));
+    const selsPerChunk = Math.max(1, Math.ceil(allSels.length / numChunks));
     for (let c = 0; c < numChunks; c++) {
       const tSlice = mergedTypes.slice(c * typesPerChunk, (c + 1) * typesPerChunk);
       const fSlice = allFuncs.slice(c * funcsPerChunk, (c + 1) * funcsPerChunk);
-      const sSlice = c === 0 ? allSels : [];
+      const sSlice = allSels.slice(c * selsPerChunk, (c + 1) * selsPerChunk);
       chunks.push(
         buildRebasedChunk({
           id: `${packId}-part${c + 1}`,

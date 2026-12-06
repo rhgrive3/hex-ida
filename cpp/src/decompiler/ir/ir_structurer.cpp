@@ -117,6 +117,7 @@ enum LoopKind : uint8_t {
 struct LoopInfo {
   uint32_t header = kNoVal;
   int32_t primary_latch = -1;
+  uint32_t latch_count = 0u;
   int32_t exit_block = -1;
   int32_t body_entry = -1;
   bool invert_header_cond = false;
@@ -690,12 +691,14 @@ class CfgStructurer {
           LoopInfo info{};
           info.header = h;
           info.primary_latch = static_cast<int32_t>(u);
+          info.latch_count = 1u;
           if (!info.body.init(arena_, n_)) return false;
           info.body.set(h);
           lid = static_cast<int32_t>(loops_.size());
           if (!loops_.push_back(info)) return false;
           header_to_loop_[h] = lid;
         } else {
+          ++loops_[static_cast<size_t>(lid)].latch_count;
           // Prefer latch with conditional exit if present.
           const StructurerBlock& cand = cfg_.blocks[u];
           const StructurerBlock& prev = cfg_.blocks[loops_[static_cast<size_t>(lid)].primary_latch];
@@ -1034,6 +1037,48 @@ class CfgStructurer {
 
     const bool has_default = is_valid_block(blk.switch_default) && blk.switch_default != merge_block;
     const uint32_t total_cases = static_cast<uint32_t>(unique_targets.size()) + (has_default ? 1u : 0u);
+
+    // Inside an enclosing loop, a switch case that exits directly to outer loop_exit
+    // (when loop_exit != merge_block) cannot use C `break;` (which only breaks the switch)
+    // and would otherwise duplicate loop_exit inside and outside the loop.
+    if (loop_exit >= 0 && loop_exit != merge_block) {
+      auto case_reaches_outer_exit = [&](int32_t start) -> bool {
+        if (!is_valid_block(start) || start == merge_block) return false;
+        if (start == loop_exit) return true;
+        uint8_t* vis = hex::arena_alloc_zeroed<uint8_t>(*arena_, n_);
+        uint32_t* q = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+        if (!vis || !q) return true;  // conservative on OOM
+        uint32_t qh = 0u;
+        uint32_t qt = 0u;
+        vis[static_cast<uint32_t>(start)] = 1u;
+        q[qt++] = static_cast<uint32_t>(start);
+        while (qh < qt) {
+          const uint32_t u = q[qh++];
+          for (uint32_t e = succ_off_[u]; e < succ_off_[u + 1u]; ++e) {
+            const uint32_t v = succ_dst_[e];
+            const int32_t vi = static_cast<int32_t>(v);
+            if (vi == loop_exit) return true;
+            if (vi == merge_block || vi == loop_header) continue;
+            if (!vis[v]) {
+              vis[v] = 1u;
+              q[qt++] = v;
+            }
+          }
+        }
+        return false;
+      };
+      for (size_t gi = 0u; gi < unique_targets.size(); ++gi) {
+        if (case_reaches_outer_exit(unique_targets[gi])) {
+          abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
+          return false;
+        }
+      }
+      if (has_default && case_reaches_outer_exit(blk.switch_default)) {
+        abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
+        return false;
+      }
+    }
+
     hex::Vec<CSwitchCase> cases(arena_);
 
     for (size_t gi = 0u; gi < unique_targets.size(); ++gi) {
@@ -1047,7 +1092,7 @@ class CfgStructurer {
 
       hex::Vec<CStmt*> case_stmts(arena_);
       if (is_valid_block(target) && target != merge_block) {
-        if (!structure_region(target, merge_block, loop_header, merge_block, -1, depth + 1u, case_stmts)) {
+        if (!structure_region(target, merge_block, loop_header, merge_block, -1, depth + 1u, case_stmts, true)) {
           return false;
         }
       }
@@ -1074,7 +1119,7 @@ class CfgStructurer {
 
     if (has_default) {
       hex::Vec<CStmt*> def_stmts(arena_);
-      if (!structure_region(blk.switch_default, merge_block, loop_header, merge_block, -1, depth + 1u, def_stmts)) {
+      if (!structure_region(blk.switch_default, merge_block, loop_header, merge_block, -1, depth + 1u, def_stmts, true)) {
         return false;
       }
       if (def_stmts.empty() || !block_ends_with_terminator_stmt(def_stmts.back())) {
@@ -1093,7 +1138,6 @@ class CfgStructurer {
     }
 
     (void)total_cases;
-    (void)loop_exit;
     CStmt* sw = builder_.make_switch(blk.cond, cases.data(), static_cast<uint32_t>(cases.size()),
                                      effective_term_addr(blk), blk.id);
     if (!sw || !out.push_back(sw)) return false;
@@ -1133,7 +1177,8 @@ class CfgStructurer {
                         int32_t loop_exit,
                         int32_t skip_loop_header,
                         uint32_t depth,
-                        hex::Vec<CStmt*>& out) {
+                        hex::Vec<CStmt*>& out,
+                        bool emit_continue_on_loop_header = false) {
     if (depth >= opts_.max_recursion_depth) {
       abort_reason_ = STRUCT_DEGRADE_RECURSION_DEPTH;
       return false;
@@ -1146,6 +1191,26 @@ class CfgStructurer {
       if (++step_guard > n_ * 4u + 16u) {
         abort_reason_ = STRUCT_DEGRADE_WORK_BUDGET;
         return false;
+      }
+
+      // Reaching the enclosing loop header from inside its body ends the iteration.
+      // When nested inside a sub-region (e.g. switch case or if-branch where stop_block != loop_exit),
+      // emit an explicit continue (or degrade if a do-while latch would be bypassed).
+      if (loop_header >= 0 && cur == loop_header && cur != skip_loop_header) {
+        if (emit_continue_on_loop_header || (stop_block >= 0 && stop_block != loop_exit)) {
+          const int32_t enc_lid = header_to_loop_[loop_header];
+          if (enc_lid >= 0) {
+            const LoopInfo& enc_lp = loops_[static_cast<size_t>(enc_lid)];
+            if (enc_lp.kind == LOOP_DO_WHILE && enc_lp.primary_latch != loop_header) {
+              abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
+              return false;
+            }
+          }
+          CStmt* cont = builder_.make_continue(cfg_.blocks[static_cast<uint32_t>(cur)].addr, cur);
+          if (!cont || !out.push_back(cont)) return false;
+          ++stats_.num_continue;
+        }
+        return true;
       }
 
       // Check if cur is a loop header (and not the header we are currently expanding).
@@ -1265,9 +1330,11 @@ class CfgStructurer {
         // General if / if-else with merge = ipdom[cur] (or stop_block).
         int32_t merge = ipdom_[cur];
         if (merge < 0) merge = stop_block;
-        // If merge is outside current stop_block (e.g. loop exit), clamp to stop_block.
+        // If merge is outside current stop_block (e.g. loop exit), clamp to stop_block,
+        // but only when stop_block follows cur in RPO (not a dominating loop header).
         if (stop_block >= 0 && merge != stop_block && t != merge && f != merge &&
             is_valid_block(merge) && is_valid_block(stop_block) &&
+            rpo_index_[stop_block] > rpo_index_[cur] &&
             rpo_index_[merge] > rpo_index_[stop_block]) {
           merge = stop_block;
         }
@@ -1477,7 +1544,11 @@ class CfgStructurer {
       } else if (is_cond_term(blk.term_op)) {
         const bool t_valid = is_valid_block(blk.succ_true);
         const bool f_valid = is_valid_block(blk.succ_false);
-        if (t_valid && (!f_valid || blk.succ_false == next_b)) {
+        const bool t_fall = t_valid && blk.succ_true == next_b;
+        const bool f_fall = f_valid && blk.succ_false == next_b;
+        if ((t_fall || !t_valid) && (f_fall || !f_valid)) {
+          // Both targets fall through to next_b (or invalid); no goto needed.
+        } else if (t_valid && !t_fall && (!f_valid || f_fall)) {
           CStmt* gt = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.succ_true].id), taddr, blk.id);
           CStmt* tb = builder_.make_block(&gt, 1u, taddr, blk.id);
           CStmt* ifs = builder_.make_if(blk.cond, tb, nullptr, taddr, blk.id);
@@ -1488,7 +1559,7 @@ class CfgStructurer {
           }
           ++res.num_if;
           ++res.num_goto;
-        } else if (f_valid && (!t_valid || blk.succ_true == next_b)) {
+        } else if (f_valid && !f_fall && (!t_valid || t_fall)) {
           CExpr* nc = builder_.negate_cond(blk.cond, taddr, blk.id);
           CStmt* gf = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.succ_false].id), taddr, blk.id);
           CStmt* tb = builder_.make_block(&gf, 1u, taddr, blk.id);
@@ -1564,6 +1635,18 @@ class CfgStructurer {
       }
     }
 
+    // C99/C11/C17 forbids a trailing label before '}' without a statement.
+    if (!stmts.empty() && stmts[stmts.size() - 1u] &&
+        stmts[stmts.size() - 1u]->kind == CSTMT_LABEL &&
+        stmts[stmts.size() - 1u]->body == nullptr) {
+      const CStmt* last_lbl = stmts[stmts.size() - 1u];
+      CStmt* empty_st = builder_.make_expr_stmt(nullptr, last_lbl->source_addr, last_lbl->source_block);
+      if (!empty_st || !stmts.push_back(empty_st)) {
+        res.ok = false;
+        res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
+        return res;
+      }
+    }
     res.root_block = builder_.make_block(stmts.data(), static_cast<uint32_t>(stmts.size()),
                                          cfg_.blocks[cfg_.entry_block].addr, cfg_.entry_block);
     res.ok = (res.root_block != nullptr && !builder_.oom());

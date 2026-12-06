@@ -262,7 +262,13 @@ function fingerprintImageResult(state, total, executableOnly) {
 export function fingerprintImage(image, opts = {}) {
   const executableOnly = opts.executableOnly !== false;
   const signal = opts.signal ?? null;
-  const maxBytes = opts.maxBytes == null ? null : byteCountOption(opts.maxBytes, Number.MAX_SAFE_INTEGER, 1);
+  let maxBytes = null;
+  if (opts.maxBytes != null) {
+    if (typeof opts.maxBytes !== 'number' || !Number.isSafeInteger(opts.maxBytes) || opts.maxBytes <= 0) {
+      throw new RangeError('binary-fingerprint-invalid-max-bytes');
+    }
+    maxBytes = opts.maxBytes;
+  }
   const chunkBytes = Math.min(1 << 20, byteCountOption(opts.chunkBytes, 256 * 1024, 4096));
   const ranges = fingerprintRanges(image, executableOnly);
 

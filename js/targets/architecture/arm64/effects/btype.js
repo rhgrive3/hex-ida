@@ -25,6 +25,7 @@ function registerIdFromOperand(operand) {
   if (operand?.k === 'reg') {
     if (operand.cls === 'gp' && Number.isInteger(operand.num) && operand.num >= 0 && operand.num <= 30) return `x${operand.num}`;
     if (operand.cls === 'sp') return 'sp';
+    if (operand.cls === 'zr' && (operand.bits == null || operand.bits === 64)) return 'xzr';
   }
   const raw = typeof operand === 'string'
     ? operand

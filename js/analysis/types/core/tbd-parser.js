@@ -16,7 +16,7 @@ function unquote(s) {
   return t;
 }
 
-function hasUnquotedCloseBracket(str) {
+function findUnquotedClosingBracket(str) {
   let quote = null;
   for (let i = 0; i < str.length; i++) {
     const ch = str[i];
@@ -32,9 +32,13 @@ function hasUnquotedCloseBracket(str) {
       quote = ch;
       continue;
     }
-    if (ch === ']') return true;
+    if (ch === ']') return i;
   }
-  return false;
+  return -1;
+}
+
+function hasUnquotedCloseBracket(str) {
+  return findUnquotedClosingBracket(str) >= 0;
 }
 
 function stripYamlLineComment(rawLine) {
@@ -56,7 +60,10 @@ function stripYamlLineComment(rawLine) {
 }
 
 function parseInlineArray(str) {
-  const inner = str.trim().replace(/^\[/, '').replace(/\]$/, '').trim();
+  const trimmed = str.trim();
+  const startIdx = trimmed.startsWith('[') ? 1 : 0;
+  const closeIdx = findUnquotedClosingBracket(trimmed.slice(startIdx));
+  const inner = (closeIdx >= 0 ? trimmed.slice(startIdx, startIdx + closeIdx) : trimmed.slice(startIdx)).trim();
   if (!inner) return [];
   const items = [];
   let cur = '';
@@ -64,6 +71,15 @@ function parseInlineArray(str) {
   for (let i = 0; i < inner.length; i++) {
     const ch = inner[i];
     if (quote) {
+      if (quote === '"' && ch === '\\' && i + 1 < inner.length) {
+        cur += inner[++i];
+        continue;
+      }
+      if (quote === "'" && ch === "'" && inner[i + 1] === "'") {
+        cur += "'";
+        i++;
+        continue;
+      }
       if (ch === quote) quote = null;
       else cur += ch;
       continue;
@@ -92,7 +108,7 @@ function parseTbdV5Json(text) {
   } catch {
     return finalizeTbdResult({ tbdVersion: 0, installName: '', exportSlices: [] });
   }
-  if (!doc || typeof doc !== 'object') {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
     return finalizeTbdResult({ tbdVersion: 0, installName: '', exportSlices: [] });
   }
   const main = (doc.main_library && typeof doc.main_library === 'object') ? doc.main_library : doc;
@@ -125,7 +141,10 @@ function parseTbdV5Json(text) {
         ...(Array.isArray(textSec.weak) ? textSec.weak : []),
         ...(Array.isArray(data.weak) ? data.weak : []),
       ],
-      threadLocalSymbols: Array.isArray(textSec.thread_local) ? textSec.thread_local : [],
+      threadLocalSymbols: [
+        ...(Array.isArray(textSec.thread_local) ? textSec.thread_local : []),
+        ...(Array.isArray(data.thread_local) ? data.thread_local : []),
+      ],
     });
   }
 
@@ -141,7 +160,9 @@ function parseTbdV5Json(text) {
     currentVersion,
     compatibilityVersion,
     parentUmbrella: '',
-    swiftAbiVersion: main.swift_abi?.[0]?.abi ?? null,
+    swiftAbiVersion: (Array.isArray(main.swift_abi) && main.swift_abi[0] && typeof main.swift_abi[0] === 'object')
+      ? (main.swift_abi[0].abi ?? null)
+      : null,
     flags: [],
     targets,
     archs,
@@ -393,7 +414,7 @@ function finalizeTbdResult(raw) {
   }
 
   return {
-    tbdVersion: raw.tbdVersion || 4,
+    tbdVersion: raw.tbdVersion ?? 4,
     installName: raw.installName || '',
     currentVersion: raw.currentVersion || '1.0.0',
     compatibilityVersion: raw.compatibilityVersion || '1.0.0',

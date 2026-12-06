@@ -175,6 +175,7 @@ test('SessionPersistence saves to dedicated session_state shard and auto-restore
     renames: 1,
     types: 2,
     comments: 1,
+    vars: 1,
     bookmarks: 1,
     v2Delta: 3,
   });

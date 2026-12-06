@@ -210,7 +210,8 @@ export function rangeRelation(a, sizeA, b, sizeB) {
   const wb = big(sizeB);
   if (wa == null || wb == null || wa <= 0n || wb <= 0n) return 'unknown';
   if (rangeIsUnbounded(a) || rangeIsUnbounded(b)) return 'may';
-  if (a.exact && b.exact) {
+  if (a.min > a.max || b.min > b.max) return 'may';
+  if (a.exact === true && b.exact === true && a.min === a.max && b.min === b.max) {
     if (a.min === b.min && wa === wb) return 'must';
     if (a.min + wa <= b.min || b.min + wb <= a.min) return 'no';
     return 'may';

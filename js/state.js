@@ -46,7 +46,7 @@ export class Store {
   }
   get(key) { return Object.hasOwn(this.state, key) ? this.state[key] : undefined; }
   set(patch) {
-    if (!patch || typeof patch !== 'object') return;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return;
     const keys = Object.keys(patch);
     for (const k of keys) {
       if (FORBIDDEN_STATE_KEYS.has(k)) throw new TypeError('state-key-invalid');
@@ -56,7 +56,12 @@ export class Store {
     for (const k of keys) {
       if (!Object.is(this.state[k], patch[k])) { this.state[k] = patch[k]; changed = true; }
     }
-    if (changed) for (const fn of this.listeners) invokeListener(fn, this.state, patch);
+    if (changed) {
+      const snapshot = [...this.listeners];
+      for (const fn of snapshot) {
+        if (this.listeners.has(fn)) invokeListener(fn, this.state, patch);
+      }
+    }
   }
   subscribe(fn) {
     if (typeof fn !== 'function') throw new TypeError('state-listener-invalid');

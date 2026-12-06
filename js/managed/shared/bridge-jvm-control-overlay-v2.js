@@ -146,7 +146,7 @@ export function overlayJvmControlLowering(fn, lowered, options = {}) {
     const condition = normalizeJvmBranchCondition(control, node.inputs.length);
     if (!condition) {
       unresolved = true;
-      replacements.set(node.id, partialBranch(node));
+      replacements.set(node.id, partialBranch(replacements.get(node.id) ?? node));
       continue;
     }
 
@@ -218,8 +218,9 @@ export function overlayJvmControlLowering(fn, lowered, options = {}) {
       origin: node.origin,
     });
     additionsBefore.set(node.id, before);
+    const baseNode = replacements.get(node.id) ?? node;
     replacements.set(node.id, {
-      ...node,
+      ...baseNode,
       inputs: [predicateValueId],
       attributes: {
         ...node.attributes,

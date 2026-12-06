@@ -94,9 +94,9 @@ function requireMethodOwnerType(descriptor) {
 // for other roles, so the definer role resolves through its own contract —
 // a non-array object descriptor (L...;) — or the role violation is lost
 // after parsing and a primitive masquerades as a defined class (#7436).
-function requireClassType(types, idx, code) {
+function requireClassType(types, idx, code, dexVersion = 35) {
   const descriptor = requireIndex(types, idx, code);
-  const info = dexTypeInfo(descriptor);
+  const info = dexTypeInfo(descriptor, { dexVersion });
   if (info.category !== 'object' || !descriptor.startsWith('L')) fail(code);
   return descriptor;
 }
@@ -133,12 +133,18 @@ function requireDexMemberName(name, dexVersion, code) {
 
 const SUPPORTED_DEX_VERSIONS = new Set(['035', '037', '038', '039', '040']);
 
+function normalizeDexBytes(bytes) {
+  if (!bytes) return null;
+  if (bytes instanceof Uint8Array) return bytes;
+  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  if (Array.isArray(bytes)) return Uint8Array.from(bytes);
+  return null;
+}
+
 export function probeDex(bytes) {
-  if (!bytes) return { supported: false, confidence: 0, reason: 'too-small' };
-  const u8 = bytes instanceof Uint8Array
-    ? bytes
-    : (ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes));
-  if (u8.length < 40) return { supported: false, confidence: 0, reason: 'too-small' };
+  const u8 = normalizeDexBytes(bytes);
+  if (!u8 || u8.length < 40) return { supported: false, confidence: 0, reason: 'too-small' };
   if (u8[0] !== 0x64 || u8[1] !== 0x65 || u8[2] !== 0x78 || u8[3] !== 0x0a || u8[7] !== 0x00) {
     return { supported: false, confidence: 0, reason: 'invalid-magic' };
   }
@@ -220,9 +226,7 @@ export function parseDex(bytes, options = {}) {
   const probe = probeDex(bytes);
   if (!probe.supported) fail('dex-unsupported-binary');
   const dexVersion = Number(probe.formatVersion.slice(4));
-  const u8 = bytes instanceof Uint8Array
-    ? bytes
-    : (ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes));
+  const u8 = normalizeDexBytes(bytes);
   const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
 
   if (u8.length < 0x70) fail('dex-truncated-header');
@@ -325,7 +329,7 @@ export function parseDex(bytes, options = {}) {
     if (off+4>u8.length) fail('dex-truncated-type-ids');
     const descriptorIdx=view.getUint32(off,true);
     const descriptor = requireIndex(strings, descriptorIdx, 'dex-invalid-type-descriptor-index');
-    dexTypeInfo(descriptor, { allowVoid:true });
+    dexTypeInfo(descriptor, { allowVoid:true, dexVersion });
     if (descriptorIdx <= previousDescriptorIdx) fail('dex-type-ids-order-invalid');
     previousDescriptorIdx = descriptorIdx;
     types.push(descriptor);
@@ -372,7 +376,7 @@ export function parseDex(bytes, options = {}) {
   }
   function typeListShortySuffix(list) {
     if (list.shortySuffix === null) {
-      list.shortySuffix = list.descriptors.map((type) => dexTypeInfo(type).shorty).join('');
+      list.shortySuffix = list.descriptors.map((type) => dexTypeInfo(type, { dexVersion }).shorty).join('');
     }
     return list.shortySuffix;
   }
@@ -414,7 +418,7 @@ export function parseDex(bytes, options = {}) {
     }
     const shorty = requireIndex(strings,shortyIdx,'dex-invalid-proto-shorty-index');
     const returnType = requireIndex(types,returnTypeIdx,'dex-invalid-proto-return-type-index');
-    if (shorty !== dexTypeInfo(returnType,{allowVoid:true}).shorty + paramsShorty) fail('dex-invalid-proto-shorty');
+    if (shorty !== dexTypeInfo(returnType,{allowVoid:true,dexVersion}).shorty + paramsShorty) fail('dex-invalid-proto-shorty');
     const protoKey = { returnTypeIdx, parameterTypeIndices };
     if (previousProtoKey !== null && compareDexProtoKeys(previousProtoKey, protoKey) >= 0) {
       fail('dex-proto-ids-order-invalid');
@@ -432,7 +436,7 @@ export function parseDex(bytes, options = {}) {
     const classType = requireFieldOwnerType(requireIndex(types,classIdx,'dex-invalid-field-class-index'));
     const name = requireDexMemberName(requireIndex(strings,nameIdx,'dex-invalid-field-name-index'),dexVersion,'dex-invalid-field-name');
     const fieldType = requireIndex(types,typeIdx,'dex-invalid-field-type-index');
-    dexTypeInfo(fieldType);
+    dexTypeInfo(fieldType, { dexVersion });
     const fieldKey = [classIdx,nameIdx,typeIdx];
     if (previousFieldKey !== null && compareDexIndexTuples(previousFieldKey, fieldKey) >= 0) {
       fail('dex-field-ids-order-invalid');
@@ -486,7 +490,7 @@ export function parseDex(bytes, options = {}) {
       }
     }
     dataRange(staticValuesOff,1,'dex-invalid-static-values-offset',1,true);
-    const classType = requireClassType(types, classIdx, 'dex-invalid-class-definer-type');
+    const classType = requireClassType(types, classIdx, 'dex-invalid-class-definer-type', dexVersion);
     if (definedClassIndex.has(classIdx)) fail('dex-class-defs-order-invalid');
     definedClassIndex.set(classIdx, i);
     const directMethods=[],virtualMethods=[],staticFields=[],instanceFields=[];
@@ -570,7 +574,7 @@ export function parseDex(bytes, options = {}) {
       interfaceTypeIndices = list.typeIndices;
     }
     classDeps.push({ index: i, superclassIdx, interfaceTypeIndices });
-    classes.push({classType,accessFlags,superType:superclassIdx!==0xffffffff?requireClassType(types,superclassIdx,'dex-invalid-superclass-type'):null,sourceFile:sourceFileIdx!==0xffffffff?requireIndex(strings,sourceFileIdx,'dex-invalid-source-file-index'):null,interfaceTypes,staticFields,instanceFields,directMethods,virtualMethods});
+    classes.push({classType,accessFlags,superType:superclassIdx!==0xffffffff?requireClassType(types,superclassIdx,'dex-invalid-superclass-type',dexVersion):null,sourceFile:sourceFileIdx!==0xffffffff?requireIndex(strings,sourceFileIdx,'dex-invalid-source-file-index'):null,interfaceTypes,staticFields,instanceFields,directMethods,virtualMethods});
   }
 
   for (const dep of classDeps) {

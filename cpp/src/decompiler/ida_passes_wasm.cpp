@@ -15,6 +15,23 @@ struct Str {
 static inline bool is_ws(char c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
 }
+static inline bool has_non_ascii_ws(const char* p, uint32_t n) {
+  for (uint32_t i = 0; i < n; ++i) {
+    uint8_t b0 = static_cast<uint8_t>(p[i]);
+    if (b0 < 0x80u) continue;
+    if (b0 == 0xC2u && i + 1u < n && static_cast<uint8_t>(p[i + 1u]) == 0xA0u) return true;
+    if (b0 == 0xE1u && i + 2u < n && static_cast<uint8_t>(p[i + 1u]) == 0x9Au && static_cast<uint8_t>(p[i + 2u]) == 0x80u) return true;
+    if (b0 == 0xE2u && i + 2u < n) {
+      uint8_t b1 = static_cast<uint8_t>(p[i + 1u]);
+      uint8_t b2 = static_cast<uint8_t>(p[i + 2u]);
+      if (b1 == 0x80u && ((b2 >= 0x80u && b2 <= 0x8Au) || b2 == 0xA8u || b2 == 0xA9u || b2 == 0xAFu)) return true;
+      if (b1 == 0x81u && b2 == 0x9Fu) return true;
+    }
+    if (b0 == 0xE3u && i + 2u < n && static_cast<uint8_t>(p[i + 1u]) == 0x80u && static_cast<uint8_t>(p[i + 2u]) == 0x80u) return true;
+    if (b0 == 0xEFu && i + 2u < n && static_cast<uint8_t>(p[i + 1u]) == 0xBBu && static_cast<uint8_t>(p[i + 2u]) == 0xBFu) return true;
+  }
+  return false;
+}
 static inline bool is_alpha(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
@@ -690,7 +707,8 @@ static bool has_i32_of_u64_cast(Str expanded) {
 }
 
 static int32_t match_magic_division_impl(Str expanded, char* out_buf, uint32_t out_cap, uint32_t* out_len, uint32_t depth) {
-  if (expanded.n == 0 || expanded.n > 1024u || depth > 2u) return 0;
+  if (expanded.n == 0 || depth > 2u) return 0;
+  if (expanded.n > 1024u) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
   char flat_buf[1024];
   uint32_t fn = strip_for_division(expanded, flat_buf, sizeof(flat_buf));
   Str flat{flat_buf, fn};
@@ -1033,6 +1051,16 @@ static int32_t drop_redundant_parens_impl(Str code, char* out_buf, uint32_t out_
         }
       }
 
+      if (unwrap && i > 0u) {
+        char raw_prev = s.p[i - 1u];
+        char first_in = inner.p[0];
+        if ((raw_prev == '/' && (first_in == '*' || first_in == '/')) ||
+            (raw_prev == '+' && first_in == '+') ||
+            (raw_prev == '-' && first_in == '-')) {
+          unwrap = false;
+        }
+      }
+
       if (unwrap) {
         uint32_t tail_len = s.n - static_cast<uint32_t>(close + 1);
         uint32_t new_len = i + inner.n + tail_len;
@@ -1061,8 +1089,40 @@ static int32_t drop_redundant_parens_impl(Str code, char* out_buf, uint32_t out_
 
 static bool inner_has_float_literal_or_type(Str inner) {
   if (str_contains_word(inner, "double") || str_contains_word(inner, "float")) return true;
-  for (uint32_t i = 1; i + 1 < inner.n; ++i) {
-    if (inner.p[i] == '.' && is_digit(inner.p[i - 1]) && is_digit(inner.p[i + 1])) return true;
+  for (uint32_t i = 0; i < inner.n; ++i) {
+    char c = inner.p[i];
+    if (c == '"' || c == '\'') {
+      ++i;
+      while (i < inner.n && inner.p[i] != c) {
+        if (inner.p[i] == '\\' && i + 1 < inner.n) ++i;
+        ++i;
+      }
+      continue;
+    }
+    if (c == '.') {
+      if (i + 1 < inner.n && is_digit(inner.p[i + 1]) && (i == 0 || !is_word(inner.p[i - 1]))) {
+        return true;
+      }
+      if (i > 0 && is_digit(inner.p[i - 1])) {
+        uint32_t s = i;
+        while (s > 0 && is_word(inner.p[s - 1])) --s;
+        if (is_digit(inner.p[s])) return true;
+      }
+    } else if (is_digit(c) && (i == 0 || !is_word(inner.p[i - 1]))) {
+      bool is_hex = (c == '0' && i + 1 < inner.n && (inner.p[i + 1] == 'x' || inner.p[i + 1] == 'X'));
+      uint32_t j = i + (is_hex ? 2u : 1u);
+      while (j < inner.n && (is_word(inner.p[j]) || inner.p[j] == '.')) {
+        char cj = inner.p[j];
+        if (cj == '.') return true;
+        if ((!is_hex && (cj == 'e' || cj == 'E')) || (is_hex && (cj == 'p' || cj == 'P'))) {
+          uint32_t k = j + 1u;
+          if (k < inner.n && (inner.p[k] == '+' || inner.p[k] == '-')) ++k;
+          if (k < inner.n && is_digit(inner.p[k])) return true;
+        }
+        ++j;
+      }
+      i = j - 1u;
+    }
   }
   return false;
 }
@@ -1099,25 +1159,60 @@ static int32_t simplify_negations_impl(Str code, bool has_float_var, char* out_b
       uint32_t op_k = 0;
       uint32_t op_len = 0;
       const char* inv_op = nullptr;
+      bool lower_prec = false;
       int32_t depth = 0;
       for (uint32_t k = 0; k < inner.n; ++k) {
         char c = inner.p[k];
+        if (c == '"' || c == '\'') {
+          char q = c;
+          ++k;
+          while (k < inner.n) {
+            if (inner.p[k] == '\\' && k + 1 < inner.n) { k += 2; continue; }
+            if (inner.p[k] == q) break;
+            ++k;
+          }
+          continue;
+        }
         if (c == '(' || c == '[') ++depth;
         else if (c == ')' || c == ']') --depth;
         else if (depth == 0) {
-          if (k + 1 < inner.n && inner.p[k + 1] == '=' && (c == '>' || c == '<' || c == '=' || c == '!') &&
+          char nxt = (k + 1 < inner.n) ? inner.p[k + 1] : '\0';
+          if (c == ',' || c == '?' || c == ':' || c == '|' || c == '^') {
+            lower_prec = true;
+            break;
+          }
+          if (c == '&') {
+            if (nxt == '&' || nxt == '=') { lower_prec = true; break; }
+            int32_t p = static_cast<int32_t>(k) - 1;
+            while (p >= 0 && is_ws(inner.p[p])) --p;
+            if (p >= 0 && (is_word(inner.p[p]) || inner.p[p] == ')' || inner.p[p] == ']' || inner.p[p] == '"' || inner.p[p] == '\'')) {
+              lower_prec = true;
+              break;
+            }
+          } else if (k + 1 < inner.n && nxt == '=' && (c == '>' || c == '<' || c == '=' || c == '!') &&
               !((c == '<' || c == '>') && k > 0 && inner.p[k - 1] == c)) {
             op_k = k; op_len = 2; ++op_count;
             inv_op = (c == '>') ? "<" : (c == '<') ? ">" : (c == '=') ? "!=" : "==";
             ++k;
-          } else if ((c == '<' || c == '>') && (k + 1 >= inner.n || inner.p[k + 1] != c) && (k == 0 || inner.p[k - 1] != c) && !(c == '>' && k > 0 && inner.p[k - 1] == '-')) {
+          } else if (c == '=' && nxt != '=') {
+            lower_prec = true;
+            break;
+          } else if ((c == '+' || c == '-' || c == '*' || c == '/' || c == '%') && nxt == '=') {
+            lower_prec = true;
+            break;
+          } else if ((c == '<' && nxt == '<') || (c == '>' && nxt == '>')) {
+            if (k + 2 < inner.n && inner.p[k + 2] == '=') { lower_prec = true; break; }
+            ++k;
+          } else if (c == '-' && nxt == '>') {
+            ++k;
+          } else if (c == '<' || c == '>') {
             op_k = k; op_len = 1; ++op_count;
             inv_op = (c == '>') ? "<=" : ">=";
           }
         }
       }
 
-      if (op_count != 1 || inner_has_float_literal_or_type(inner)) {
+      if (lower_prec || op_count != 1 || inner_has_float_literal_or_type(inner)) {
         pos = str_find_c(s, "!(", i + 1);
         continue;
       }
@@ -1447,7 +1542,10 @@ __attribute__((noinline)) static int32_t mask_impl(
       break;
     }
   }
-  if (!special) return 0;
+  if (!special) {
+    if (has_non_ascii_ws(text.p, text.n)) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+    return 0;
+  }
 
   uint32_t cn = 0;
   uint32_t lit_cnt = 0;
@@ -1511,6 +1609,8 @@ __attribute__((noinline)) static int32_t mask_impl(
     out_code[cn++] = c;
     ++i;
   }
+
+  if (has_non_ascii_ws(out_code, cn)) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
 
   uint32_t s = 0;
   while (s < cn && is_ws(out_code[s])) ++s;

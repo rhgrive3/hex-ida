@@ -17821,6 +17821,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/semantic-v2/arm64-encoding-word-coherence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/arm64-fp-nzcv-ssa.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/semantic-v2/arm64-generalization-holdout.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -17938,6 +17948,11 @@
     {
       "path": "tests/semantic-v2/differential-harness.test.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/flag-alias-value-preservation.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     },
     {
@@ -18527,6 +18542,26 @@
     {
       "path": "tests/semantic-v2/verification-unknowns.test.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/x86-abi-floating-scalar.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/x86-abi-type-clobber.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/x86-evex-43-independent-audit.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/x86-flags-ssa-continuity.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     },
     {

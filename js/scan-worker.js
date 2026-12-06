@@ -5,11 +5,19 @@ importScripts('./words.js', './worker-budget.js', './address-provenance.js', './
 const MAX_CANCELLED_REQUESTS = 4096;
 let currentEpoch = 0;
 const cancelledRequests = new Set();
-const activeJobIds = new Set();
-const cancelledJobIds = new Set();
+const activeJobsById = new Map();
+
+function isWasmEngineRequested() {
+  const g = globalThis.HEX_ENGINE ?? globalThis.__HEX_ENGINE_MODE__;
+  if (g != null) return String(g).trim().toLowerCase() === 'wasm';
+  if (typeof process !== 'undefined' && process && process.env && process.env.HEX_ENGINE != null) {
+    return String(process.env.HEX_ENGINE).trim().toLowerCase() === 'wasm';
+  }
+  return false;
+}
 
 function requestKey(epoch, requestId) {
-  return `${epoch ?? 0}:${requestId ?? ''}`;
+  return `${epoch == null ? '*' : epoch}:${requestId ?? ''}`;
 }
 
 function addCancelledRequest(epoch, requestId) {
@@ -26,17 +34,22 @@ function addCancelledRequest(epoch, requestId) {
 function pruneCancelledRequestsBefore(minEpoch) {
   for (const key of [...cancelledRequests]) {
     const sep = key.indexOf(':');
-    const keyEpoch = sep >= 0 ? Number(key.slice(0, sep)) : NaN;
+    const prefix = sep >= 0 ? key.slice(0, sep) : '';
+    if (prefix === '*') continue;
+    const keyEpoch = Number(prefix);
     if (!Number.isFinite(keyEpoch) || keyEpoch < minEpoch) {
       cancelledRequests.delete(key);
     }
   }
 }
 
-function isCancelled(requestId, epoch, id) {
+function isCancelled(requestId, epoch, jobEntry) {
   if (epoch != null && (!Number.isSafeInteger(epoch) || epoch < currentEpoch)) return true;
-  if (id != null && cancelledJobIds.has(id)) return true;
-  if (requestId != null && cancelledRequests.has(requestKey(epoch, requestId))) return true;
+  if (jobEntry && jobEntry.cancelled) return true;
+  if (requestId != null) {
+    if (cancelledRequests.has(requestKey(epoch, requestId))) return true;
+    if (epoch != null && cancelledRequests.has(requestKey(null, requestId))) return true;
+  }
   return false;
 }
 
@@ -48,11 +61,18 @@ async function handleTask(msg) {
   if (epoch != null && epoch > currentEpoch) {
     currentEpoch = epoch;
     pruneCancelledRequestsBefore(currentEpoch);
-    cancelledJobIds.clear();
   }
-  if (id != null) activeJobIds.add(id);
+  const jobEntry = id != null ? { id, cancelled: false } : null;
+  if (jobEntry != null) {
+    let bucket = activeJobsById.get(id);
+    if (!bucket) {
+      bucket = new Set();
+      activeJobsById.set(id, bucket);
+    }
+    bucket.add(jobEntry);
+  }
   try {
-  const checkCancelled = () => isCancelled(requestId, epoch, id);
+  const checkCancelled = () => isCancelled(requestId, epoch, jobEntry);
   if (checkCancelled()) {
     self.postMessage({ t: 'res', id, epoch, requestId, ok: true, result: { cancelled: true } });
     return;
@@ -76,6 +96,13 @@ async function handleTask(msg) {
       onProgress,
     });
   } else if (t === 'scanProgramChunk') {
+    if (isWasmEngineRequested() && globalThis.Words && typeof globalThis.Words.initWasmBridge === 'function') {
+      await Promise.resolve(globalThis.Words.initWasmBridge()).catch(() => null);
+      if (checkCancelled()) {
+        self.postMessage({ t: 'res', id, epoch, requestId, ok: true, result: { cancelled: true } });
+        return;
+      }
+    }
     result = await globalThis.HexScanCore.scanProgramChunk({
       file: msg.file,
       region: msg.region,
@@ -115,9 +142,12 @@ async function handleTask(msg) {
   }
   self.postMessage({ t: 'res', id, epoch, requestId, ok: true, result }, transfer);
   } finally {
-    if (id != null) {
-      activeJobIds.delete(id);
-      cancelledJobIds.delete(id);
+    if (jobEntry != null) {
+      const bucket = activeJobsById.get(id);
+      if (bucket) {
+        bucket.delete(jobEntry);
+        if (bucket.size === 0) activeJobsById.delete(id);
+      }
     }
   }
 }
@@ -128,8 +158,9 @@ self.onmessage = function onScanWorkerMessage(event) {
 
   if (msg.t === 'cancel') {
     if (msg.id != null) {
-      if (activeJobIds.has(msg.id)) {
-        cancelledJobIds.add(msg.id);
+      const bucket = activeJobsById.get(msg.id);
+      if (bucket) {
+        for (const entry of bucket) entry.cancelled = true;
       }
     } else if (msg.requestId != null) {
       addCancelledRequest(msg.epoch, msg.requestId);
@@ -138,13 +169,11 @@ self.onmessage = function onScanWorkerMessage(event) {
         if (msg.epoch + 1 > currentEpoch) {
           currentEpoch = msg.epoch + 1;
           pruneCancelledRequestsBefore(currentEpoch);
-          cancelledJobIds.clear();
         }
       }
     } else {
       currentEpoch++;
       pruneCancelledRequestsBefore(currentEpoch);
-      cancelledJobIds.clear();
     }
     return;
   }

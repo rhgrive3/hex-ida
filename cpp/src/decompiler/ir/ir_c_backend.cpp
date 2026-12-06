@@ -264,6 +264,9 @@ static inline CType resolve_inst_ctype(CAstBuilder& builder,
       if (ct.is_known()) {
         return ct;
       }
+      if (it.kind == TypeKind::STRUCT_OFFSET && it.ptr_depth > 0u) {
+        return CType::ptr_to(CType::void_t());
+      }
     }
   }
   if (call_abi != nullptr &&
@@ -6150,6 +6153,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   //     another PHI variable of the same batch, all values go through temps.
   // ---------------------------------------------------------------------------
   uint32_t total_blocks = input.block_count;
+  uint32_t effective_entry_block = input.entry_block;
   struct PhiTemp {
     char name[24];
     uint16_t name_len;
@@ -6241,10 +6245,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         continue;
       }
       bool has_definition = false;
+      bool seen_virtual_entry = false;
       uint32_t valid_pred_count = 0u;
       for (uint32_t k = 0u; k < ph.phi_cnt; ++k) {
         const PhiArg& arg = input.phi_args[ph.phi_off + k];
         const uint32_t v = follow_copies(input.insts, inst_count, arg.val);
+        if (ph.block == input.entry_block && arg.pred_blk == kNoVal) {
+          if (seen_virtual_entry || v == kNoVal || v >= inst_count || input.insts[v].dead != 0u) {
+            ++res.unassigned_phi_count;
+          } else {
+            seen_virtual_entry = true;
+            if (v != i) has_definition = true;
+          }
+          continue;
+        }
         if (arg.pred_blk >= bc || v == kNoVal || v >= inst_count || input.insts[v].dead != 0u) {
           ++res.unassigned_phi_count;
           continue;
@@ -6306,6 +6320,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
 
     // Pass A: count split blocks.
     uint32_t split_needed = 0u;
+    const bool entry_has_virtual_copies =
+        (phi_total > 0u && input.entry_block < bc && blk_has_phi[input.entry_block] &&
+         edge_copy_count(kNoVal, input.entry_block) > 0u);
+    if (entry_has_virtual_copies) ++split_needed;
     if (phi_total > 0u) {
       for (uint32_t p = 0u; p < bc; ++p) {
         const StructurerBlock& sb = sblocks[p];
@@ -6461,7 +6479,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         StructurerBlock& eb = sblocks[e];
         eb = StructurerBlock{};
         eb.id = e;
-        const uint64_t pc = sblocks[p].term_addr != 0ULL ? sblocks[p].term_addr : sblocks[p].addr;
+        const uint64_t pc = (p < bc)
+                                ? (sblocks[p].term_addr != 0ULL ? sblocks[p].term_addr : sblocks[p].addr)
+                                : sblocks[s].addr;
         eb.addr = pc;
         eb.term_addr = pc;
         eb.term_op = TERM_BR;
@@ -6476,6 +6496,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       };
 
       bool oom = false;
+      if (entry_has_virtual_copies) {
+        const int32_t pre = split_edge(kNoVal, input.entry_block);
+        if (pre == -2) {
+          oom = true;
+        } else if (pre >= 0) {
+          effective_entry_block = static_cast<uint32_t>(pre);
+        } else {
+          ++res.unassigned_phi_count;
+        }
+      }
       for (uint32_t p = 0u; p < bc && !oom; ++p) {
         StructurerBlock& sb = sblocks[p];
         if (sb.term_op == TERM_BR) {
@@ -6672,7 +6702,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   StructurerCfg scfg{};
   scfg.blocks = sblocks;
   scfg.block_count = total_blocks;
-  scfg.entry_block = input.entry_block;
+  scfg.entry_block = effective_entry_block;
 
   res.structurer = structure_cfg(builder, scfg, config.structurer);
   if (builder.oom() || !res.structurer.ok) {

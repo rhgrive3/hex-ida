@@ -787,12 +787,12 @@ export function joinFacts(left, right, options = {}) {
     knownZero: left.knownZero & right.knownZero,
     knownOne: left.knownOne & right.knownOne,
     congruence: commonCongruence(left.congruence, right.congruence, left.bits),
-    alignment: left.alignment != null && right.alignment != null && sameEvidence(left.alignment, right.alignment)
+    alignment: options.provenance === false ? null : (left.alignment != null && right.alignment != null && sameEvidence(left.alignment, right.alignment)
       && sameCanonicalPointerEvidence(left.provenance, right.provenance, left.valueId, right.valueId)
-      ? left.alignment : null,
-    pointerOffset: left.pointerOffset != null && right.pointerOffset != null && sameEvidence(left.pointerOffset, right.pointerOffset)
+      ? left.alignment : null),
+    pointerOffset: options.provenance === false ? null : (left.pointerOffset != null && right.pointerOffset != null && sameEvidence(left.pointerOffset, right.pointerOffset)
       && sameCanonicalPointerEvidence(left.provenance, right.provenance, left.valueId, right.valueId)
-      ? left.pointerOffset : null,
+      ? left.pointerOffset : null),
     status: combinedFactStatus(left, right),
     reason: left.reason === right.reason ? left.reason : 'joined scalar facts',
     deriveKnownBits: false,
@@ -878,8 +878,8 @@ function canonicalFactSnapshot(value, options = {}) {
     knownZero: fact.knownZero,
     knownOne: fact.knownOne,
     congruence: fact.congruence,
-    alignment: fact.alignment,
-    pointerOffset: fact.pointerOffset,
+    alignment: null,
+    pointerOffset: null,
     constant: fact.constant,
     deriveKnownBits: false,
     provenance: null,

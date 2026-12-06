@@ -462,13 +462,21 @@ export function selectHexSigPacksForBinary(manifest, {
   platform = '',
 } = {}) {
   const packs = Array.isArray(manifest?.packs) ? manifest.packs : [];
-  const normArch = String(arch || '').toLowerCase().replace(/^aarch64$/, 'arm64').replace(/^arm64e$/, 'arm64').replace(/^x86_64$/, 'x64');
+  const normalizePackArch = (raw) => {
+    const a = String(raw || '').trim().toLowerCase();
+    if (a === 'x86_64' || a === 'x86-64' || a === 'amd64' || a === 'x64') return 'x64';
+    if (a === 'aarch64' || a === 'arm64' || a === 'arm64e' || a === 'arm64_32') return 'arm64';
+    if (a === 'i386' || a === 'i686' || a === 'x86') return 'x86';
+    if (a === 'armv7' || a === 'armv7a' || a === 'armv7s' || a === 'armv8' || a === 'arm' || a === 'arm32') return 'arm32';
+    return a;
+  };
+  const normArch = normalizePackArch(arch);
   const normFmt = String(format || '').toLowerCase();
   const normPlat = String(platform || '').toLowerCase();
 
   const scored = [];
   for (const p of packs) {
-    const pArch = String(p.arch || '').toLowerCase().replace(/^aarch64$/, 'arm64').replace(/^arm64e$/, 'arm64').replace(/^x86_64$/, 'x64');
+    const pArch = normalizePackArch(p.arch);
     if (normArch && pArch && pArch !== normArch) continue;
     let score = 100;
     const pFmt = String(p.format || 'elf').toLowerCase();

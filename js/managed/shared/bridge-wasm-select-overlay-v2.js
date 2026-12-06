@@ -5,20 +5,21 @@ import { buildSemanticSsa } from '../../semantics/ssa/build.js';
 const WASM_SELECT_OPCODE = 0x1b;
 
 function isWasmSelectBundle(bundle) {
-  return bundle?.opcode === WASM_SELECT_OPCODE && bundle?.mnemonic === 'select';
+  return bundle?.completeness !== 'unknown' && bundle?.opcode === WASM_SELECT_OPCODE && bundle?.mnemonic === 'select';
 }
 
 export function overlayWasmSelect(fn, lowered, options = {}) {
-  if (fn?.frontendId !== 'wasm') return lowered;
+  if (fn?.frontendId !== 'wasm' || !lowered?.semanticIr) return lowered;
   const selectByEffect = new Map((fn.bundles ?? [])
-    .filter(isWasmSelectBundle)
+    .filter((bundle) => bundle?.operationId != null && isWasmSelectBundle(bundle))
     .map((bundle) => [bundle.operationId, bundle]));
   if (!selectByEffect.size) return lowered;
 
   const old = lowered.semanticIr;
   const replacements = new Map();
   const matchedEffects = new Set();
-  for (const node of old.nodes) {
+  for (const node of old.nodes ?? []) {
+    if (!node) continue;
     const effectId = node.sourceEffectIds?.find((id) => selectByEffect.has(id));
     if (effectId == null) continue;
     const bundle = selectByEffect.get(effectId);
@@ -53,8 +54,8 @@ export function overlayWasmSelect(fn, lowered, options = {}) {
 export function projectWasmSelectView(lowered) {
   if (lowered?.frontendId !== 'wasm') return lowered;
   const old = lowered?.semanticIr;
-  if (!old?.nodes?.some((node) => node.kind === 'select')) return lowered;
-  const nodes = old.nodes.map((node) => node.kind === 'select'
+  if (!old?.nodes?.some((node) => node?.kind === 'select')) return lowered;
+  const nodes = old.nodes.map((node) => node?.kind === 'select'
     ? { ...node, kind: 'intrinsic', metadata: { ...node.metadata, mnemonic: 'select' } }
     : node);
   return { ...lowered, semanticIr: { ...old, nodes } };

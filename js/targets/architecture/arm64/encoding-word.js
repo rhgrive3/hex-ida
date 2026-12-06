@@ -36,6 +36,18 @@ function directWord(value) {
   return null;
 }
 
+/**
+ * Report whether a decoded instruction record carries any encoding-word
+ * evidence (`word`, `encodingWord`, `rawBytes`, or `bytes`), valid or not.
+ */
+export function hasArm64EncodingWordEvidence(decoded) {
+  if (!decoded || typeof decoded !== 'object') return false;
+  return decoded.word != null
+    || decoded.encodingWord != null
+    || decoded.rawBytes != null
+    || decoded.bytes != null;
+}
+
 /** Read the A64 word at instruction index `index` of a fixed-width byte run. */
 export function arm64EncodingWord(bytes, index) {
   if (!bytes || typeof bytes.length !== 'number') return null;

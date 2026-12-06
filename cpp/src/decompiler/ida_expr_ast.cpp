@@ -834,6 +834,15 @@ bool parse_u64_lit(Str text, uint64_t* out_val, bool* out_ovf) {
       if (val > (0xFFFFFFFFFFFFFFFFULL >> 4)) ovf = true;
       else val = (val << 4) | d;
     }
+  } else if (text.p[0] == '0' && text.n > 1u && is_digit(text.p[1])) {
+    i = 1u;
+    while (i < text.n && is_digit(text.p[i])) {
+      char c = text.p[i++];
+      if (c > '7') return false;
+      uint64_t d = static_cast<uint64_t>(c - '0');
+      if (val > (0xFFFFFFFFFFFFFFFFULL >> 3)) ovf = true;
+      else val = (val << 3) | d;
+    }
   } else if (is_digit(text.p[0])) {
     while (i < text.n && is_digit(text.p[i])) {
       uint64_t d = static_cast<uint64_t>(text.p[i++] - '0');
@@ -868,6 +877,15 @@ NumVal parse_num_val(Str text) {
                  : static_cast<uint64_t>(10 + c - 'A');
       if (val > (0xFFFFFFFFFFFFFFFFULL >> 4)) ovf = true;
       else val = (val << 4) | d;
+    }
+  } else if (text.p[0] == '0' && text.n > 1u && is_digit(text.p[1])) {
+    i = 1u;
+    while (i < text.n && is_digit(text.p[i])) {
+      char c = text.p[i++];
+      if (c > '7') return nv;
+      uint64_t d = static_cast<uint64_t>(c - '0');
+      if (val > (0xFFFFFFFFFFFFFFFFULL >> 3)) ovf = true;
+      else val = (val << 3) | d;
     }
   } else if (is_digit(text.p[0])) {
     while (i < text.n && is_digit(text.p[i])) {
@@ -993,42 +1011,54 @@ uint32_t parse_expr(AstPool& pool, Str text, IsVarFn is_var, void* ctx) {
   return root;
 }
 
-static bool is_unsigned_lit_str(Str s) {
-  if (s.empty() || (!is_digit(s.p[0]) && s.p[0] != '\'')) return false;
+static uint8_t unsigned_lit_width_str(Str s) {
+  if (s.empty() || (!is_digit(s.p[0]) && s.p[0] != '\'')) return 0u;
+  bool has_u = false;
+  uint32_t l_cnt = 0u;
   for (uint32_t i = s.n; i > 0u; --i) {
     char c = s.p[i - 1u];
-    if (c == 'u' || c == 'U') return true;
-    if (c != 'l' && c != 'L') break;
+    if (c == 'u' || c == 'U') has_u = true;
+    else if (c == 'l' || c == 'L') ++l_cnt;
+    else break;
   }
-  return false;
+  if (!has_u) return 0u;
+  if (l_cnt > 0u) return 64u;
+  uint64_t val = 0ULL;
+  bool ovf = false;
+  if (parse_u64_lit(s, &val, &ovf) && (ovf || val > 0xFFFFFFFFULL)) return 64u;
+  return 32u;
 }
 
-static bool is_unsigned_cast_type_str(Str t) {
+static uint8_t unsigned_cast_width_str(Str t) {
   Str s = t.trim();
-  return s.eq_c("unsigned") || s.eq_c("unsigned int") || s.eq_c("unsigned long") ||
-         s.eq_c("unsigned long long") || s.eq_c("unsigned __int64") ||
-         s.eq_c("unsigned __int32") || s.eq_c("unsigned __int16") ||
-         s.eq_c("unsigned __int8") || s.eq_c("unsigned __int128") ||
-         s.eq_c("uint8_t") || s.eq_c("uint16_t") || s.eq_c("uint32_t") ||
-         s.eq_c("uint64_t") || s.eq_c("uint128") || s.eq_c("uint64") ||
-         s.eq_c("uint32") || s.eq_c("size_t") || s.eq_c("uintptr_t") ||
-         s.eq_c("_DWORD") || s.eq_c("_QWORD") || s.eq_c("_WORD") || s.eq_c("_BYTE");
+  if (s.eq_c("unsigned __int128") || s.eq_c("uint128")) return 128u;
+  if (s.eq_c("unsigned long") || s.eq_c("unsigned long long") ||
+      s.eq_c("unsigned __int64") || s.eq_c("uint64_t") || s.eq_c("uint64") ||
+      s.eq_c("size_t") || s.eq_c("uintptr_t") || s.eq_c("_QWORD")) {
+    return 64u;
+  }
+  if (s.eq_c("unsigned") || s.eq_c("unsigned int") || s.eq_c("unsigned __int32") ||
+      s.eq_c("uint32_t") || s.eq_c("uint32") || s.eq_c("_DWORD")) {
+    return 32u;
+  }
+  return 0u;
 }
 
-static bool expr_is_explicit_unsigned_int(const AstPool& pool, uint32_t id, uint32_t depth = 0u) {
-  if (id == kNoNode || id >= pool.nodes.len || depth > 16u) return false;
+static uint8_t expr_uniform_unsigned_width(const AstPool& pool, uint32_t id, uint32_t depth = 0u) {
+  if (id == kNoNode || id >= pool.nodes.len || depth > 16u) return 0u;
   const ExprNode& n = pool.nodes[id];
-  if (n.kind == NK_NUM) return is_unsigned_lit_str(n.text);
-  if (n.kind == NK_CAST) return is_unsigned_cast_type_str(n.text);
+  if (n.kind == NK_NUM) return unsigned_lit_width_str(n.text);
+  if (n.kind == NK_CAST) return unsigned_cast_width_str(n.text);
   if (n.kind == NK_BIN) {
     if (n.text.eq_c("+") || n.text.eq_c("*") || n.text.eq_c("-") ||
         n.text.eq_c("&") || n.text.eq_c("|") || n.text.eq_c("^") ||
         n.text.eq_c("<<") || n.text.eq_c(">>")) {
-      return expr_is_explicit_unsigned_int(pool, n.a, depth + 1u) &&
-             expr_is_explicit_unsigned_int(pool, n.b, depth + 1u);
+      uint8_t wa = expr_uniform_unsigned_width(pool, n.a, depth + 1u);
+      uint8_t wb = expr_uniform_unsigned_width(pool, n.b, depth + 1u);
+      return (wa != 0u && wa == wb) ? wa : 0u;
     }
   }
-  return false;
+  return 0u;
 }
 
 static bool is_bit_or_logic_assoc_op(Str op) {
@@ -1042,10 +1072,10 @@ static bool bin_child_needs_paren(const AstPool& pool, const ExprNode& parent, c
   if (right && cp == p) {
     if (child.kind == NK_BIN && child.text.eq(parent.text)) {
       if (is_bit_or_logic_assoc_op(parent.text)) return false;
-      if ((parent.text.eq_c("+") || parent.text.eq_c("*")) &&
-          expr_is_explicit_unsigned_int(pool, parent.a) &&
-          expr_is_explicit_unsigned_int(pool, parent.b)) {
-        return false;
+      if (parent.text.eq_c("+") || parent.text.eq_c("*")) {
+        uint8_t wa = expr_uniform_unsigned_width(pool, parent.a);
+        uint8_t wb = expr_uniform_unsigned_width(pool, parent.b);
+        if (wa != 0u && wa == wb) return false;
       }
     }
     return true;

@@ -192,16 +192,25 @@ export class AnalysisCache {
       return;
     }
     const fingerprint = (record) => {
+      const fields = [
+        record?.schemaVersion ?? null,
+        record?.analysisIdentity ?? null,
+        record?.binaryHash ?? null,
+        record?.canonicalArtifactId ?? null,
+        record?.updatedAt ?? null,
+      ];
+      const seen = new WeakSet();
       try {
-        return JSON.stringify([
-          record?.schemaVersion ?? null,
-          record?.analysisIdentity ?? null,
-          record?.binaryHash ?? null,
-          record?.canonicalArtifactId ?? null,
-          record?.updatedAt ?? null,
-        ], (_k, v) => (typeof v === 'bigint' ? `bigint:${v.toString()}` : v));
+        return JSON.stringify(fields, (_k, v) => {
+          if (typeof v === 'bigint') return `bigint:${v.toString()}`;
+          if (typeof v === 'object' && v !== null) {
+            if (seen.has(v)) return '[Circular]';
+            seen.add(v);
+          }
+          return v;
+        });
       } catch {
-        return '';
+        return fields.map((v) => `${typeof v}:${String(v)}`).join('|');
       }
     };
     const expected = fingerprint(observed);

@@ -49,7 +49,8 @@ void PageBroker::clear_tracking_tables() {
     regions_[i].start_page = 0u;
     regions_[i].page_count = 0u;
     regions_[i].tag_id = 0u;
-    regions_[i].generation = 1u;
+    regions_[i].generation += 1u;
+    if (regions_[i].generation == 0u) regions_[i].generation = 1u;
     regions_[i].kind = RegionKind::LEASE;
     regions_[i].active = 0u;
   }
@@ -332,7 +333,7 @@ HexStatus PageBroker::alloc_pages(RegionKind kind,
 
   uint32_t start_page = 0u;
   bool reused_lease = false;
-  if (kind == RegionKind::LEASE) {
+  if (kind == RegionKind::LEASE || kind == RegionKind::PROFILE) {
     reused_lease = pop_free_lease_range(page_count, &start_page);
   }
 
@@ -404,7 +405,29 @@ HexStatus PageBroker::release_lease(PageSpan* span) {
   }
 
   if (!push_free_lease_range(rec.start_page, rec.page_count)) {
-    return HEX_ERR_RESOURCE_LIMIT;
+    if (rec.start_page + rec.page_count == next_page_) {
+      next_page_ = rec.start_page;
+      while (free_lease_count_ > 0u) {
+        const FreeRange& tail = free_leases_[free_lease_count_ - 1u];
+        if (tail.start_page + tail.page_count != next_page_) break;
+        next_page_ = tail.start_page;
+        free_lease_count_ -= 1u;
+        free_leases_[free_lease_count_].start_page = 0u;
+        free_leases_[free_lease_count_].page_count = 0u;
+      }
+    } else if (free_lease_count_ > 0u &&
+               free_leases_[free_lease_count_ - 1u].start_page +
+                   free_leases_[free_lease_count_ - 1u].page_count == next_page_) {
+      next_page_ = free_leases_[free_lease_count_ - 1u].start_page;
+      free_lease_count_ -= 1u;
+      free_leases_[free_lease_count_].start_page = 0u;
+      free_leases_[free_lease_count_].page_count = 0u;
+      if (!push_free_lease_range(rec.start_page, rec.page_count)) {
+        return HEX_ERR_RESOURCE_LIMIT;
+      }
+    } else {
+      return HEX_ERR_RESOURCE_LIMIT;
+    }
   }
 
   rec.active = 0u;

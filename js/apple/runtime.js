@@ -151,8 +151,10 @@ export function resolveAppleCall(index, call = {}) {
   const explicitMessage = call.kind === 'message';
   const hasDispatchEvidence = msgSendEntry || explicitMessage || selector != null
     || (selectorResolution?.candidates?.length ?? 0) > 0 || (imp?.candidates?.length ?? 0) > 0;
+  const explicitImpEvidence = call.impTarget != null || call.functionPointer != null
+    || call.kind === 'imp' || call.kind === 'function-pointer';
   if ((origin === 'objc' || msgSendEntry || explicitMessage) && hasDispatchEvidence) {
-    if (imp && !msgSendEntry && (imp.candidates?.length || call.classMethod != null)) {
+    if (imp && !msgSendEntry && (imp.candidates?.length || (!explicitMessage && explicitImpEvidence))) {
       let text = null;
       if (imp.resolved) {
         if (call.style === 'c') {

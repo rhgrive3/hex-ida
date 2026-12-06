@@ -223,7 +223,10 @@ export class HexDbWorkerHost {
 
       case 'open': {
         this._clearEvictor();
+        this._converger.reset();
+        await this._converger.drain();
         this._converger._store = null;
+        this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
         if (this._backend) {
           try {
             await this._backend.close();
@@ -285,8 +288,11 @@ export class HexDbWorkerHost {
       }
 
       case 'close': {
-        this._converger.stop();
+        this._converger.reset();
+        await this._converger.drain();
+        this._converger._store = null;
         this._clearEvictor();
+        this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
         try {
           if (this._backend) {
             await this._backend.close();

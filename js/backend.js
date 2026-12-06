@@ -787,6 +787,11 @@ export class Backend {
     this._binaryIdFlight=null;
     this._binaryIdPromise=null;
     return result;
+    } catch (openError) {
+      if (this.transportEpoch === openTransportEpoch && !this.disposed) {
+        this.transportEpoch = previousTransportEpoch;
+      }
+      throw openError;
     } finally {
       cancelSpeculativeLegacy();
     }
@@ -2075,7 +2080,7 @@ export class Backend {
       pending.reject(cancelledRequestError('disassembly cancelled'));
     };
     const signal = decodeContext.signal;
-    if (signal) {
+    if (signal && this._disasmPending.has(id)) {
       const onAbort = () => promise.cancel();
       cleanupSignal = () => {
         try { signal.removeEventListener?.('abort', onAbort); } catch { recordFallback('backend:catch_L2076'); }

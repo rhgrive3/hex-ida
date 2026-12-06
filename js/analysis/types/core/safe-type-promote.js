@@ -125,55 +125,83 @@ export function resolveCanonicalTypeSize(typeStr, options = {}) {
     .trim();
   if (!trimmed || FORBIDDEN_TYPE_NAMES.has(trimmed)) return null;
 
-  // Fixed-size array: e.g. `uint32_t[4]`, `char *[10]` (must run BEFORE pointer check, except `T (*)[N]`)
-  const arrMatch = /^(.+?)\s*\[\s*(\d+)\s*\]$/.exec(trimmed);
-  if (arrMatch && !/\(\s*\*/.test(arrMatch[1])) {
-    const elemSize = resolveCanonicalTypeSize(arrMatch[1], options);
-    const count = Number(arrMatch[2]);
-    if (elemSize && Number.isInteger(count) && count > 0) {
-      return elemSize * count;
+  // Array of function pointers / pointers-to-array: e.g. `void (*[4])(int)`
+  const arrFnPtrMatch = /\(\s*\*(?:\s*(?:const|volatile|restrict)\b)*\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*((?:\[\s*\d+\s*\])+)\s*\)/.exec(trimmed);
+  if (arrFnPtrMatch) {
+    let mult = 1;
+    for (const m of arrFnPtrMatch[1].matchAll(/\[\s*(\d+)\s*\]/g)) {
+      const count = Number(m[1]);
+      if (!Number.isSafeInteger(count) || count <= 0) return null;
+      mult *= count;
+      if (!Number.isSafeInteger(mult)) return null;
     }
-    return null;
+    const total = archPtrBytes * mult;
+    return Number.isSafeInteger(total) ? total : null;
+  }
+  // Function pointer or pointer-to-array: e.g. `void (*)(int)`, `int (*const)[4]`, `int (*p)[4]`
+  if (/\(\s*\*(?:\s*(?:const|volatile|restrict)\b)*\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*\)/.test(trimmed)) {
+    return archPtrBytes;
+  }
+
+  // Strip trailing fixed-size array dimensions iteratively before checking pointers
+  let base = trimmed;
+  let totalMultiplier = 1;
+  while (base.endsWith(']')) {
+    const openIdx = base.lastIndexOf('[');
+    if (openIdx <= 0) return null;
+    const countStr = base.slice(openIdx + 1, -1).trim();
+    if (!/^\d+$/.test(countStr)) return null;
+    const count = Number(countStr);
+    if (!Number.isSafeInteger(count) || count <= 0) return null;
+    totalMultiplier *= count;
+    if (!Number.isSafeInteger(totalMultiplier)) return null;
+    base = base
+      .slice(0, openIdx)
+      .trim()
+      .replace(/^(?:(?:const|volatile|restrict)\s+)+/, '')
+      .replace(/(?:\s+(?:const|volatile|restrict))+$/, '')
+      .trim();
+    if (!base || FORBIDDEN_TYPE_NAMES.has(base)) return null;
   }
 
   // Pointer type: e.g. `void *`, `const char *`, `Player *`
-  if (trimmed.includes('*')) {
-    const basePart = trimmed
+  if (base.includes('*')) {
+    const basePart = base
       .replace(/\*/g, '')
       .replace(/\b(?:const|volatile|restrict)\b/g, '')
       .trim();
     if (!basePart || FORBIDDEN_TYPE_NAMES.has(basePart)) return null;
-    return archPtrBytes;
+    const total = archPtrBytes * totalMultiplier;
+    return Number.isSafeInteger(total) ? total : null;
   }
+  const lookupName = base;
 
+  let elemSize = null;
   // Pointer-width integer typedefs respect archPtrBytes
   if (
-    trimmed === 'size_t' || trimmed === 'ssize_t' ||
-    trimmed === 'uintptr_t' || trimmed === 'intptr_t' || trimmed === 'ptrdiff_t'
+    lookupName === 'size_t' || lookupName === 'ssize_t' ||
+    lookupName === 'uintptr_t' || lookupName === 'intptr_t' || lookupName === 'ptrdiff_t'
   ) {
-    return archPtrBytes;
-  }
-
-  if (Object.hasOwn(CANONICAL_TYPE_SIZES, trimmed)) {
-    return CANONICAL_TYPE_SIZES[trimmed];
-  }
-
-  // Known struct lookup (Map or plain object with Object.hasOwn)
-  if (knownStructs) {
-    const cleanName = trimmed.replace(/^struct\s+/, '').trim();
-    if (!cleanName || FORBIDDEN_TYPE_NAMES.has(cleanName)) return null;
+    elemSize = archPtrBytes;
+  } else if (Object.hasOwn(CANONICAL_TYPE_SIZES, lookupName)) {
+    elemSize = CANONICAL_TYPE_SIZES[lookupName];
+  } else if (knownStructs) {
+    const cleanName = lookupName.replace(/^struct\s+/, '').trim();
     let rec = null;
     if (knownStructs instanceof Map) {
-      rec = knownStructs.get(cleanName);
-    } else if (typeof knownStructs === 'object' && Object.hasOwn(knownStructs, cleanName)) {
-      rec = knownStructs[cleanName];
+      rec = knownStructs.get(cleanName) || knownStructs.get(lookupName);
+    } else if (typeof knownStructs === 'object') {
+      if (Object.hasOwn(knownStructs, cleanName)) rec = knownStructs[cleanName];
+      else if (Object.hasOwn(knownStructs, lookupName)) rec = knownStructs[lookupName];
     }
     if (rec && Number.isFinite(rec.byteSize) && rec.byteSize > 0) {
-      return rec.byteSize;
+      elemSize = rec.byteSize;
     }
   }
 
-  return null;
+  if (elemSize === null) return null;
+  const totalSize = elemSize * totalMultiplier;
+  return Number.isSafeInteger(totalSize) ? totalSize : null;
 }
 
 /**
@@ -330,7 +358,7 @@ export function promoteStructMemberSafe(notesStructs, structKey, memberSpec, opt
         : `uint8_t[${size}]`;
   const newMember = {
     name: memberSpec.name || existingAtExact?.name || `field_${offset.toString(16)}`,
-    type: memberSpec.type || existingAtExact?.type || fallbackType,
+    type: memberSpec.type || (existingAtExact?.size === size ? existingAtExact.type : null) || fallbackType,
     offset,
     size,
     confidence: incomingConf,

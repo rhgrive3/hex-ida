@@ -47,7 +47,7 @@ export function mapDyldRuntimeAddress(image, value, slideValue = null) {
   const unslidAddress = runtimeAddress >= slide ? runtimeAddress - slide : null;
   const lookupAddress = slide === imageSlide
     ? runtimeAddress
-    : (unslidAddress != null ? unslidAddress + imageSlide : null);
+    : (unslidAddress != null && unslidAddress <= MAX_U64 - imageSlide ? unslidAddress + imageSlide : null);
   const segment = lookupAddress == null ? null : ((image.segments || []).find((entry) => {
     const start = BigInt(entry.address ?? 0n);
     const size = BigInt(entry.fileSize ?? entry.size ?? 0n);

@@ -51,6 +51,80 @@ function createAbortError(signal) {
  * Validates a community mirror URL (§18.1):
  * Requires https:, rejects localhost / loopback / private IPv4/IPv6 ranges.
  */
+function isPrivateIpv4Octets(a, b, c, d) {
+  if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return true;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function parseIpv6Groups(raw) {
+  const ip = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  const zoneIdx = ip.indexOf('%');
+  const clean = zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip;
+  const halves = clean.split('::');
+  if (halves.length > 2) return null;
+
+  const parsePart = (part) => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(tok);
+        if (!m) return null;
+        const octs = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+        if (octs.some((o) => o < 0 || o > 255)) return null;
+        out.push((octs[0] << 8) | octs[1]);
+        out.push((octs[2] << 8) | octs[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+        out.push(parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  const left = parsePart(halves[0]);
+  if (!left) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parsePart(halves[1]);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
+function isPrivateIpv6(host) {
+  const groups = parseIpv6Groups(host);
+  if (!groups) return true;
+  const allZeroFirst5 = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0;
+  const allZeroFirst6 = allZeroFirst5 && groups[5] === 0;
+  const allZeroFirst7 = allZeroFirst6 && groups[6] === 0;
+  if (allZeroFirst7 && (groups[7] === 0 || groups[7] === 1)) return true;
+  if ((allZeroFirst5 && groups[5] === 0xffff) || allZeroFirst6) {
+    const a = (groups[6] >>> 8) & 0xff;
+    const b = groups[6] & 0xff;
+    const c = (groups[7] >>> 8) & 0xff;
+    const d = groups[7] & 0xff;
+    return isPrivateIpv4Octets(a, b, c, d);
+  }
+  const g0 = groups[0];
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  if ((g0 & 0xffc0) === 0xfec0) return true;
+  if ((g0 & 0xff00) === 0xff00) return true;
+  return false;
+}
+
 export function validateCommunityMirrorUrl(urlStr) {
   let parsed;
   try {
@@ -62,45 +136,28 @@ export function validateCommunityMirrorUrl(urlStr) {
     return { ok: false, error: 'Community mirror must use https:' };
   }
   const rawHost = parsed.hostname.toLowerCase();
-  const host = rawHost.replace(/\.+$/, '');
-  const unwrapped = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-  const isPrivateIpv4 = (ip) => (
-    ip === '0.0.0.0' ||
-    /^0\./.test(ip) ||
-    /^127\./.test(ip) ||
-    /^10\./.test(ip) ||
-    /^192\.168\./.test(ip) ||
-    /^172\.(?:1[6-9]|2\d|3[0-1])\./.test(ip) ||
-    /^169\.254\./.test(ip)
-  );
-  const extractMappedIpv4 = (v6) => {
-    const dotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(v6);
-    if (dotted) return dotted[1];
-    const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v6);
-    if (hex) {
-      const hi = parseInt(hex[1], 16);
-      const lo = parseInt(hex[2], 16);
-      return `${(hi >> 8) & 0xFF}.${hi & 0xFF}.${(lo >> 8) & 0xFF}.${lo & 0xFF}`;
-    }
-    return null;
-  };
-  const mappedV4 = extractMappedIpv4(unwrapped);
-  const isPrivateIpv6 = (
-    unwrapped === '::' ||
-    unwrapped === '::1' ||
-    /^fe[89ab][0-9a-f]?:/.test(unwrapped) ||
-    /^f[cd][0-9a-f]{2}:/.test(unwrapped) ||
-    (mappedV4 !== null && isPrivateIpv4(mappedV4))
-  );
+  const cleanHost = rawHost.replace(/\.+$/, '');
   if (
-    !unwrapped ||
-    unwrapped === 'localhost' ||
-    unwrapped.endsWith('.localhost') ||
-    unwrapped.endsWith('.local') ||
-    isPrivateIpv4(unwrapped) ||
-    isPrivateIpv6
+    !cleanHost ||
+    cleanHost === 'localhost' ||
+    cleanHost.endsWith('.localhost') ||
+    cleanHost.endsWith('.local') ||
+    cleanHost.endsWith('.internal')
   ) {
     return { ok: false, error: `Private or local host '${rawHost}' is rejected` };
+  }
+  const ipv4Match = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(cleanHost);
+  if (ipv4Match) {
+    if (isPrivateIpv4Octets(Number(ipv4Match[1]), Number(ipv4Match[2]), Number(ipv4Match[3]), Number(ipv4Match[4]))) {
+      return { ok: false, error: `Private or local host '${rawHost}' is rejected` };
+    }
+    return { ok: true, url: parsed.toString() };
+  }
+  if (cleanHost.startsWith('[') || cleanHost.includes(':')) {
+    if (isPrivateIpv6(cleanHost)) {
+      return { ok: false, error: `Private or local host '${rawHost}' is rejected` };
+    }
+    return { ok: true, url: parsed.toString() };
   }
   return { ok: true, url: parsed.toString() };
 }
@@ -286,6 +343,7 @@ export class TilPackManager {
     }
     this._assignedTidBaseByPack = new Map(); // packId -> tidBase (currently pinned/referenced)
     this._reclaimableTidBases = new Map(); // packId -> tidBase (explicitly released/unreferenced)
+    this._mountChain = Promise.resolve();
   }
 
   _isTidBaseMounted(tidBase) {
@@ -356,7 +414,14 @@ export class TilPackManager {
    * and mounts a Tier-1 pack into Pack A or Pack B with LRU eviction.
    * Re-mounting the same packId updates its view and resolver in place.
    */
-  async mountPack(packId, rawPayload, {
+  async mountPack(packId, rawPayload, opts = {}) {
+    const run = () => this._mountPackSerialized(packId, rawPayload, opts);
+    const next = this._mountChain.then(run, run);
+    this._mountChain = next.catch(() => {});
+    return next;
+  }
+
+  async _mountPackSerialized(packId, rawPayload, {
     expectedSha256 = null,
     expectedRawSha256 = null,
     preferredSlot = null,
@@ -390,12 +455,17 @@ export class TilPackManager {
     }
 
     if (cache && this.storage) {
-      await this.storage.put(packId, tilBytes, {
-        ...meta,
-        packId,
-        compression,
-        checksumFnv32: validation.header.checksumFnv32,
-      });
+      try {
+        await this.storage.put(packId, tilBytes, {
+          ...meta,
+          packId,
+          compression,
+          checksumFnv32: validation.header.checksumFnv32,
+        });
+      } catch (cacheErr) {
+        // Best-effort cache write: storage failure must not prevent mounting a verified pack
+        console.warn?.('[til-pack-manager] cache write failed:', cacheErr);
+      }
     }
 
     // Check if already mounted in A or B -> refresh view & resolver with the new payload!
@@ -434,38 +504,50 @@ export class TilPackManager {
     const targetSlot = this._pickSlotForMount(preferredSlot);
     const evictedPackId = this.slots[targetSlot]?.packId || null;
 
+    const hadAssignedBefore = this._assignedTidBaseByPack.has(packId);
+    const wasReclaimableBefore = !hadAssignedBefore && this._reclaimableTidBases.has(packId);
     const tidBase = this._allocateTidBase(packId);
-    const view = new Til1View(tilBytes, {
-      tidBase,
-      tidCap: PACK_LIMITS.TID_STRIDE_PER_SLOT,
-      packId,
-    });
+    let view;
+    let entry;
+    try {
+      view = new Til1View(tilBytes, {
+        tidBase,
+        tidCap: PACK_LIMITS.TID_STRIDE_PER_SLOT,
+        packId,
+      });
+      entry = {
+        packId,
+        slot: targetSlot,
+        tidBase,
+        view,
+        compression,
+        mountedAt: Date.now(),
+        lastAccess: this._accessSeq + 1,
+        meta: { ...meta, packId, tidBase },
+      };
+      if (this.resolver) {
+        const resolverSlot = targetSlot === 'A' ? SLOT_ID.PACK_A : SLOT_ID.PACK_B;
+        this.resolver.mountPack(resolverSlot, view, entry.meta);
+      }
+    } catch (err) {
+      if (!hadAssignedBefore && this._assignedTidBaseByPack.get(packId) === tidBase) {
+        this._assignedTidBaseByPack.delete(packId);
+        if (wasReclaimableBefore) this._reclaimableTidBases.set(packId, tidBase);
+        else this._freeTidBases.unshift(tidBase);
+      }
+      throw err;
+    }
 
+    this._accessSeq += 1;
     if (evictedPackId) {
       this._evictionLog.push({
         evictedPackId,
         replacedBy: packId,
         slot: targetSlot,
-        seq: this._accessSeq,
+        seq: this._accessSeq - 1,
       });
     }
-
-    const entry = {
-      packId,
-      slot: targetSlot,
-      tidBase,
-      view,
-      compression,
-      mountedAt: Date.now(),
-      lastAccess: ++this._accessSeq,
-      meta: { ...meta, packId, tidBase },
-    };
     this.slots[targetSlot] = entry;
-
-    if (this.resolver) {
-      const resolverSlot = targetSlot === 'A' ? SLOT_ID.PACK_A : SLOT_ID.PACK_B;
-      this.resolver.mountPack(resolverSlot, view, entry.meta);
-    }
 
     return {
       slot: targetSlot,

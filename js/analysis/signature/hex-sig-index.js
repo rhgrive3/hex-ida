@@ -371,10 +371,16 @@ export class HexSigIndex {
         && maskedPatternMatches(query.pattern, entry.pattern, entry.mask, entryPrologueLen, query.length)
       );
       const entryTailLen = entry.tailLen ?? 0;
+      const requiresTailCrc = Boolean(
+        (entryTailLen > 0)
+        || (((entry.flags ?? 0) & HEXSIG_ENTRY_FLAGS.HAS_TAIL_CRC) !== 0)
+      );
       const entryCrc16 = entry.crc16 ?? entry.tailCrc16;
+      const hasQueryCrc = typeof query.crc16 === 'number' && Number.isInteger(query.crc16);
       const crcMatched = patternMatched && (
-        !(entryTailLen > 0)
-        || (query.crc16 !== undefined && entryCrc16 !== undefined && query.crc16 === entryCrc16)
+        !requiresTailCrc
+        || (hasQueryCrc && typeof entryCrc16 === 'number' && Number.isInteger(entryCrc16)
+            && (query.crc16 & 0xffff) === (entryCrc16 & 0xffff))
       );
       const verifiedPatternMatched = patternMatched && crcMatched;
 

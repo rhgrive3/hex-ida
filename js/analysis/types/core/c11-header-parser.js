@@ -31,6 +31,17 @@ export const PARSER_MAX_DEPTH = 64;
 
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_INT_EXPR_MAG = 1n << 128n;
+const MAX_HEX_LITERAL_DIGITS = 64;
+const MAX_DEC_LITERAL_DIGITS = 80;
+const MAX_BIN_LITERAL_DIGITS = 256;
+
+function assertBoundedBigInt(v) {
+  if (v > MAX_INT_EXPR_MAG || v < -MAX_INT_EXPR_MAG) {
+    throw new Error('integer constant overflow');
+  }
+  return v;
+}
 
 // Built-in C11/POSIX primitive & implicit standard types
 const BUILTIN_PRIMITIVES = new Map([
@@ -115,7 +126,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
       let j = i + 2;
       while (j < s.length && /[0-9a-fA-F_]/.test(s[j])) j++;
       const digits = s.slice(i + 2, j).replace(/_/g, '');
-      if (!digits) return null;
+      if (!digits || digits.length > MAX_HEX_LITERAL_DIGITS) return null;
       const num = BigInt('0x' + digits);
       while (j < s.length && /[uUlL]/.test(s[j])) j++;
       tokens.push({ type: 'num', value: num });
@@ -126,7 +137,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
       let j = i + 2;
       while (j < s.length && /[01_]/.test(s[j])) j++;
       const digits = s.slice(i + 2, j).replace(/_/g, '');
-      if (!digits) return null;
+      if (!digits || digits.length > MAX_BIN_LITERAL_DIGITS) return null;
       const num = BigInt('0b' + digits);
       while (j < s.length && /[uUlL]/.test(s[j])) j++;
       tokens.push({ type: 'num', value: num });
@@ -138,6 +149,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
       while (j < s.length && /[0-9]/.test(s[j])) j++;
       if (s[j] === '.' || s[j] === 'e' || s[j] === 'E') return null; // float, not int
       const raw = s.slice(i, j);
+      if (raw.length > MAX_DEC_LITERAL_DIGITS) return null;
       const num = raw.length > 1 && raw[0] === '0' && /^[0-7]+$/.test(raw)
         ? BigInt('0o' + raw)
         : BigInt(raw);
@@ -205,7 +217,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
       const op = consume().value;
       const right = parseAdd(depth);
       if (right < 0n || right > 128n) throw new Error('shift out of range');
-      left = op === '<<' ? (left << right) : (left >> right);
+      left = assertBoundedBigInt(op === '<<' ? (left << right) : (left >> right));
     }
     return left;
   }
@@ -214,7 +226,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
     while (peek()?.value === '+' || peek()?.value === '-') {
       const op = consume().value;
       const right = parseMul(depth);
-      left = op === '+' ? left + right : left - right;
+      left = assertBoundedBigInt(op === '+' ? left + right : left - right);
     }
     return left;
   }
@@ -223,7 +235,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
     while (peek()?.value === '*' || peek()?.value === '/' || peek()?.value === '%') {
       const op = consume().value;
       const right = parseUnary(depth);
-      if (op === '*') left *= right;
+      if (op === '*') left = assertBoundedBigInt(left * right);
       else if (op === '/') left = right === 0n ? 0n : left / right;
       else left = right === 0n ? 0n : left % right;
     }
@@ -309,6 +321,14 @@ export function preprocessC11Header(source) {
   const defines = new Map();
   const includes = [];
   const outLines = [];
+  const definedMacros = new Set(defines.keys());
+  const condStack = [];
+  const isCondActive = () => condStack.length === 0 || condStack[condStack.length - 1].active;
+  const evalIfCond = (expr) => {
+    const v = evalIntExpr(expr, defines);
+    if (v === null) return true;
+    return v !== 0 && v !== 0n;
+  };
 
   for (let ln = 0; ln < rawLines.length; ln++) {
     let line = rawLines[ln];
@@ -317,7 +337,65 @@ export function preprocessC11Header(source) {
     }
     const trim = line.trim();
     if (!trim.startsWith('#')) {
-      outLines.push(line);
+      outLines.push(isCondActive() ? line : '');
+      continue;
+    }
+
+    const ifMatch = /^#\s*if\b(.*)$/.exec(trim);
+    if (ifMatch) {
+      const parentActive = isCondActive();
+      const cond = parentActive ? evalIfCond(ifMatch[1].trim()) : false;
+      condStack.push({ parentActive, active: parentActive && cond, branchTaken: cond });
+      outLines.push('');
+      continue;
+    }
+    const ifdefMatch = /^#\s*ifdef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
+    if (ifdefMatch) {
+      const parentActive = isCondActive();
+      const cond = definedMacros.has(ifdefMatch[1]) || defines.has(ifdefMatch[1]);
+      condStack.push({ parentActive, active: parentActive && cond, branchTaken: cond });
+      outLines.push('');
+      continue;
+    }
+    const ifndefMatch = /^#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
+    if (ifndefMatch) {
+      const parentActive = isCondActive();
+      const cond = !(definedMacros.has(ifndefMatch[1]) || defines.has(ifndefMatch[1]));
+      condStack.push({ parentActive, active: parentActive && cond, branchTaken: cond });
+      outLines.push('');
+      continue;
+    }
+    const elifMatch = /^#\s*elif\b(.*)$/.exec(trim);
+    if (elifMatch) {
+      if (condStack.length > 0) {
+        const top = condStack[condStack.length - 1];
+        if (!top.parentActive || top.branchTaken) {
+          top.active = false;
+        } else {
+          const cond = evalIfCond(elifMatch[1].trim());
+          top.active = cond;
+          if (cond) top.branchTaken = true;
+        }
+      }
+      outLines.push('');
+      continue;
+    }
+    if (/^#\s*else\b/.test(trim)) {
+      if (condStack.length > 0) {
+        const top = condStack[condStack.length - 1];
+        top.active = top.parentActive && !top.branchTaken;
+        top.branchTaken = true;
+      }
+      outLines.push('');
+      continue;
+    }
+    if (/^#\s*endif\b/.test(trim)) {
+      if (condStack.length > 0) condStack.pop();
+      outLines.push('');
+      continue;
+    }
+    if (!isCondActive()) {
+      outLines.push('');
       continue;
     }
 
@@ -328,10 +406,23 @@ export function preprocessC11Header(source) {
       continue;
     }
 
+    const undefMatch = /^#\s*undef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
+    if (undefMatch) {
+      definedMacros.delete(undefMatch[1]);
+      defines.delete(undefMatch[1]);
+      outLines.push('');
+      continue;
+    }
+    const fnMacroMatch = /^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\(/.exec(trim);
+    if (fnMacroMatch) {
+      definedMacros.add(fnMacroMatch[1]);
+      continue;
+    }
     const defMatch = /^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.*))?$/.exec(trim);
-    if (defMatch && !/^#\s*define\s+[A-Za-z_][A-Za-z0-9_]*\(/.test(trim)) {
+    if (defMatch) {
       const name = defMatch[1];
       const rhs = (defMatch[2] || '').trim();
+      definedMacros.add(name);
       if (rhs) {
         const val = evalIntExpr(rhs, defines);
         if (val !== null) {
@@ -543,6 +634,9 @@ export function parseLocalTypesHeader(source, options = {}) {
         }
         continue;
       }
+      if (t.value === 'extern' && peek(1)?.type === 'str') {
+        break;
+      }
       if (SKIP_QUALIFIERS.has(t.value)) {
         consume();
         if (t.value === 'API_AVAILABLE' && peek()?.value === '(') skipBalanced('(', ')');
@@ -705,7 +799,20 @@ export function parseLocalTypesHeader(source, options = {}) {
           if (match(':')) {
             const expr = collectExprUntil(new Set([',', ';']));
             const w = evalIntExpr(expr, enumValueEnv, maxDepth);
-            bitWidth = w !== null ? Number(w) : 1;
+            if (w !== null) {
+              const nw = Number(w);
+              if (!Number.isFinite(nw) || nw < 0) {
+                diagnostics.push({
+                  line: peek()?.line || startTok?.line || 0,
+                  message: `Invalid negative bitfield width (${nw})`,
+                });
+                bitWidth = 0;
+              } else {
+                bitWidth = nw;
+              }
+            } else {
+              bitWidth = 1;
+            }
           }
           fields.push({
             name: decl.name || '',
@@ -804,6 +911,10 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
 
   function parseTypeSpecifier(depth = 0) {
+    if (depth > maxDepth) {
+      diagnostics.push({ line: peek()?.line || 0, message: `Max parser recursion depth (${maxDepth}) exceeded` });
+      return null;
+    }
     let explicitAlign = skipAttributes().alignAs || 0;
     let isConst = false;
     const specWords = [];
@@ -858,6 +969,10 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
 
   function parseDeclarator(baseType, depth = 0) {
+    if (depth > maxDepth) {
+      diagnostics.push({ line: peek()?.line || 0, message: `Max parser recursion depth (${maxDepth}) exceeded` });
+      return { name: '', type: { ...baseType }, arrayLen: null };
+    }
     let ptrDepth = baseType.ptrDepth || 0;
     let isConst = Boolean(baseType.isConst);
     let isFuncPtr = false;
@@ -884,6 +999,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     let name = '';
     let arrayLen = null;
     let fpPtrDepth = 0;
+    let isPtrToArray = false;
     if (peek()?.value === '(' && (peek(1)?.value === '*' || peek(1)?.value === '^')) {
       consume(); // '('
       while (pos < tokens.length && (peek()?.value === '*' || peek()?.value === '^')) {
@@ -919,17 +1035,33 @@ export function parseLocalTypesHeader(source, options = {}) {
           arrayLen = arrayLen === null ? dim : arrayLen * dim;
         }
       }
-      while (pos < tokens.length && peek()?.value !== ')') consume();
+      let innerParenDepth = 0;
+      while (pos < tokens.length) {
+        const v = peek()?.value;
+        if (v === ')' && innerParenDepth === 0) break;
+        if (v === '(') innerParenDepth++;
+        else if (v === ')') innerParenDepth--;
+        consume();
+      }
       match(')');
-      isFuncPtr = true;
       if (peek()?.value === '(') {
+        isFuncPtr = true;
         funcParams = parseParamList(depth + 1);
+      } else if (peek()?.value === '[') {
+        isPtrToArray = true;
+        while (peek()?.value === '[') {
+          consume();
+          if (peek()?.value === ']') consume();
+          else { collectExprUntil(new Set([']'])); match(']'); }
+        }
+      } else {
+        isFuncPtr = true;
       }
     } else if (peek()?.type === 'ident') {
       name = consume().value;
     }
 
-    while (peek()?.value === '[') {
+    while (!isPtrToArray && peek()?.value === '[') {
       consume();
       if (peek()?.value === ']') {
         consume();
@@ -945,7 +1077,7 @@ export function parseLocalTypesHeader(source, options = {}) {
 
     const finalType = {
       ...baseType,
-      ptrDepth: isFuncPtr ? Math.max(1, fpPtrDepth) : ptrDepth,
+      ptrDepth: (isFuncPtr || isPtrToArray) ? Math.max(1, fpPtrDepth) : ptrDepth,
       isConst,
       isFuncPtr,
       funcParams,
@@ -954,6 +1086,11 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
 
   function parseParamList(depth = 0) {
+    if (depth > maxDepth) {
+      diagnostics.push({ line: peek()?.line || 0, message: `Max parser recursion depth (${maxDepth}) exceeded` });
+      if (peek()?.value === '(') skipBalanced('(', ')');
+      return { params: [], isVariadic: false };
+    }
     match('(');
     const params = [];
     let isVariadic = false;
@@ -1332,7 +1469,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (f.bitWidth !== null && f.bitWidth !== undefined) {
         const unitSize = Math.max(1, elemSize || 4);
         const unitBits = unitSize * 8;
-        if (f.bitWidth === 0) {
+        if (f.bitWidth <= 0) {
           bfActive = false;
           offset = alignUp(offset, effAlign);
           continue;
@@ -1608,43 +1745,52 @@ export function compileParsedHeaderToIr(parsed, {
     const longBits = (parsed.abi?.longSize ?? parsed.abi?.ptrSize ?? 8) * 8;
     const longDoubleBits = (parsed.abi?.longDoubleSize ?? 16) * 8;
     if (!typeRef || depth > 12) return ptrBits;
-    if ((typeRef.ptrDepth || 0) > 0 || typeRef.isFuncPtr) return ptrBits;
+    const scaleArr = (elemBits) => (typeRef.arrayLen != null && typeRef.arrayLen > 0 ? elemBits * typeRef.arrayLen : elemBits);
+    if ((typeRef.ptrDepth || 0) > 0 || typeRef.isFuncPtr) return scaleArr(ptrBits);
     if (typeRef.kind === 'primitive') {
-      if (typeRef.name === 'long double') return longDoubleBits;
+      if (typeRef.name === 'long double') return scaleArr(longDoubleBits);
       if (
         typeRef.name === 'long' || typeRef.name === 'long int' || typeRef.name === 'signed long'
         || typeRef.name === 'signed long int'
         || typeRef.name === 'unsigned long' || typeRef.name === 'unsigned long int'
-      ) return longBits;
+      ) return scaleArr(longBits);
       const prim = BUILTIN_PRIMITIVES.get(typeRef.name);
-      return prim ? prim.size * 8 : 32;
+      return scaleArr(prim ? prim.size * 8 : 32);
     }
     if (typeRef.kind === 'struct') {
-      return (parsed.structs.get(typeRef.name)?.size || 0) * 8;
+      return scaleArr((parsed.structs.get(typeRef.name)?.size || 0) * 8);
     }
     if (typeRef.kind === 'union') {
-      return (parsed.unions.get(typeRef.name)?.size || 0) * 8;
+      return scaleArr((parsed.unions.get(typeRef.name)?.size || 0) * 8);
     }
     if (typeRef.kind === 'enum') {
-      return (parsed.enums.get(typeRef.name)?.size || 4) * 8;
+      return scaleArr((parsed.enums.get(typeRef.name)?.size || 4) * 8);
     }
     if (typeRef.kind === 'named') {
+      if (
+        typeRef.name === 'size_t' || typeRef.name === 'ssize_t' || typeRef.name === 'ptrdiff_t'
+        || typeRef.name === 'intptr_t' || typeRef.name === 'uintptr_t'
+        || typeRef.name === 'id' || typeRef.name === 'SEL' || typeRef.name === 'Class'
+        || typeRef.name === 'NSInteger' || typeRef.name === 'NSUInteger' || typeRef.name === 'CGFloat'
+      ) {
+        return scaleArr(ptrBits);
+      }
       const prim = BUILTIN_PRIMITIVES.get(typeRef.name);
-      if (prim) return prim.size * 8;
+      if (prim) return scaleArr(prim.size * 8);
       if (parsed.typedefs.has(typeRef.name)) {
-        return resolveTypeRefBits(parsed.typedefs.get(typeRef.name), depth + 1);
+        return scaleArr(resolveTypeRefBits(parsed.typedefs.get(typeRef.name), depth + 1));
       }
       if (parsed.structs.has(typeRef.name)) {
-        return (parsed.structs.get(typeRef.name)?.size || 0) * 8;
+        return scaleArr((parsed.structs.get(typeRef.name)?.size || 0) * 8);
       }
       if (parsed.unions.has(typeRef.name)) {
-        return (parsed.unions.get(typeRef.name)?.size || 0) * 8;
+        return scaleArr((parsed.unions.get(typeRef.name)?.size || 0) * 8);
       }
       if (parsed.enums.has(typeRef.name)) {
-        return (parsed.enums.get(typeRef.name)?.size || 4) * 8;
+        return scaleArr((parsed.enums.get(typeRef.name)?.size || 4) * 8);
       }
     }
-    return ptrBits;
+    return scaleArr(ptrBits);
   }
 
   for (const [name, td] of parsed.typedefs.entries()) {

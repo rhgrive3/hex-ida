@@ -19,6 +19,7 @@ const NARROW_LOADS = Object.freeze({
 function fail(code) { throw new TypeError(code); }
 
 function narrowLoadContract(bundle) {
+  if (bundle?.completeness === 'unknown') return null;
   const expected = NARROW_LOADS[bundle?.opcode];
   if (!expected) return null;
   const memory = bundle.memoryEffects?.[0];

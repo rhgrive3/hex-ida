@@ -63,17 +63,17 @@ bool decode_bitmask_imm(bool is64, uint32_t N, uint32_t immr, uint32_t imms, uin
 
 bool decode_cond_branch_target(uint32_t insn, uint64_t branch_va, uint64_t& out_target) {
   if ((insn & 0xFF000010u) == 0x54000000u) {
-    const int64_t delta = sign_extend((insn >> 5) & 0x7FFFFu, 19u) << 2;
+    const int64_t delta = static_cast<int64_t>(static_cast<uint64_t>(sign_extend((insn >> 5) & 0x7FFFFu, 19u)) << 2);
     out_target = static_cast<uint64_t>(static_cast<int64_t>(branch_va) + delta);
     return true;
   }
   if ((insn & 0x7E000000u) == 0x34000000u) {
-    const int64_t delta = sign_extend((insn >> 5) & 0x7FFFFu, 19u) << 2;
+    const int64_t delta = static_cast<int64_t>(static_cast<uint64_t>(sign_extend((insn >> 5) & 0x7FFFFu, 19u)) << 2);
     out_target = static_cast<uint64_t>(static_cast<int64_t>(branch_va) + delta);
     return true;
   }
   if ((insn & 0x7E000000u) == 0x36000000u) {
-    const int64_t delta = sign_extend((insn >> 5) & 0x3FFFu, 14u) << 2;
+    const int64_t delta = static_cast<int64_t>(static_cast<uint64_t>(sign_extend((insn >> 5) & 0x3FFFu, 14u)) << 2);
     out_target = static_cast<uint64_t>(static_cast<int64_t>(branch_va) + delta);
     return true;
   }
@@ -308,7 +308,7 @@ void extract_adversarial_seeds(
     // LDR literal
     if ((insn & 0x3F000000u) == 0x18000000u) {
       const uint32_t opc = (insn >> 30) & 3u;
-      const int64_t delta = sign_extend((insn >> 5) & 0x7FFFFu, 19u) << 2;
+      const int64_t delta = static_cast<int64_t>(static_cast<uint64_t>(sign_extend((insn >> 5) & 0x7FFFFu, 19u)) << 2);
       const uint64_t cur_va = code_va + off;
       const uint64_t addr = cur_va + static_cast<uint64_t>(delta);
       const uint32_t width = (opc == 1u) ? 8u : 4u;
@@ -483,7 +483,7 @@ bool prove_opaque_branch(
     }
     // Unconditional B
     if ((insn & 0xFC000000u) == 0x14000000u) {
-      const int64_t delta = sign_extend(insn & 0x03FFFFFFu, 26u) << 2;
+      const int64_t delta = static_cast<int64_t>(static_cast<uint64_t>(sign_extend(insn & 0x03FFFFFFu, 26u)) << 2);
       pc = pc + static_cast<uint64_t>(delta);
       continue;
     }
@@ -491,7 +491,7 @@ bool prove_opaque_branch(
     if ((insn & 0x1F000000u) == 0x10000000u) {
       const bool is_adrp = ((insn >> 31) & 1u) != 0u;
       const int64_t imm21 = sign_extend((((insn >> 5) & 0x7FFFFu) << 2) | ((insn >> 29) & 3u), 21u);
-      const uint64_t res = is_adrp ? ((pc & ~0xFFFULL) + static_cast<uint64_t>(imm21 << 12))
+      const uint64_t res = is_adrp ? ((pc & ~0xFFFULL) + (static_cast<uint64_t>(imm21) << 12))
                                    : (pc + static_cast<uint64_t>(imm21));
       set_reg(insn & 31u, AbsVal::constant(res, true), true);
       pc = next_pc;
@@ -718,7 +718,7 @@ bool prove_opaque_branch(
     // LDR Literal
     if ((insn & 0x3F000000u) == 0x18000000u) {
       const uint32_t opc = (insn >> 30) & 3u;
-      const int64_t delta = sign_extend((insn >> 5) & 0x7FFFFu, 19u) << 2;
+      const int64_t delta = static_cast<int64_t>(static_cast<uint64_t>(sign_extend((insn >> 5) & 0x7FFFFu, 19u)) << 2);
       const uint64_t addr = pc + static_cast<uint64_t>(delta);
       const uint32_t rt = insn & 31u;
       const uint32_t width = (opc == 1u) ? 8u : 4u;

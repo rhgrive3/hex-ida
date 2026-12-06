@@ -4,7 +4,7 @@ import { liftArm64MachineEffects } from '../../js/targets/architecture/arm64/eff
 import { isArm64ControlEffectMnemonic } from '../../js/targets/architecture/arm64/effects/control.js';
 
 let sequence = 0;
-function bcBranch({ condition = 'eq', branchTarget = 0x1008n, rawBytes = [0x40, 0x00, 0x00, 0x54], address = 0x1000n, ops } = {}) {
+function bcBranch({ condition = 'eq', branchTarget = 0x1008n, rawBytes = [0x50, 0x00, 0x00, 0x54], address = 0x1000n, ops } = {}) {
   const instructionId = `issue-5575-bc-${++sequence}`;
   return liftArm64MachineEffects({
     instructionId,
@@ -57,7 +57,7 @@ assert.equal(isArm64ControlEffectMnemonic('b.eq'), true);
 // The condition is read from the NZCV predicate named by the mnemonic:
 // `bc.ne` inverts Z instead of reusing `b.`'s slice(2) text ('.ne').
 {
-  const bundle = bcBranch({ condition: 'ne', rawBytes: [0x41, 0x00, 0x00, 0x54] });
+  const bundle = bcBranch({ condition: 'ne', rawBytes: [0x51, 0x00, 0x00, 0x54] });
   assert.equal(bundle?.completeness, 'exact');
   assert.equal(bundle.metadata?.conditionCode, 'ne');
   assert.match(String(bundle.controlEffect?.condition?.temporaryId ?? ''), /not-bool/);

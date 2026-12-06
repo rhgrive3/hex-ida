@@ -190,15 +190,101 @@ function normalizeAnchorConstants(rawConstants) {
   return out;
 }
 
+function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32) {
+  const limit = Math.min(maxBytes, bytes.length);
+  if (limit <= 0) return new Uint8Array(0);
+  if (archId === HEXSIG_ARCH_ARM64) {
+    const aligned = limit & ~3;
+    const out = new Uint8Array(limit);
+    let adrpRegMask = 0;
+    for (let off = 0; off < aligned; off += 4) {
+      const w = (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0;
+      let m = 0xffffffff;
+      if ((w & 0x1f000000) === 0x10000000) {
+        m = 0x9f00001f;
+        const rd = w & 31;
+        if (rd < 31) adrpRegMask = (adrpRegMask | (1 << rd)) >>> 0;
+      } else if ((w & 0x7c000000) === 0x14000000) {
+        m = 0xfc000000;
+        if (((w & 0x80000000) >>> 0) !== 0) adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
+      } else if (((w & 0xfffffc1f) >>> 0) === 0xd63f0000) {
+        adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
+      } else if (((w & 0xff000010) >>> 0) === 0x54000000 || (w & 0x7e000000) === 0x34000000) {
+        m = 0xff00001f;
+      } else if ((w & 0x7e000000) === 0x36000000) {
+        m = 0xfff8001f;
+      } else if ((w & 0x3b000000) === 0x18000000) {
+        m = 0xff00001f;
+        const isFp = (w & 0x04000000) !== 0;
+        const isPrfm = !isFp && ((w >>> 30) === 3);
+        if (!isFp && !isPrfm) {
+          const rt = w & 31;
+          if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+        }
+      } else if ((w & 0x7f800000) === 0x11000000) {
+        const rn = (w >>> 5) & 31;
+        const rd = w & 31;
+        if (rn < 31 && ((adrpRegMask & (1 << rn)) !== 0)) m = 0xff8003ff;
+        if (rd < 31) adrpRegMask = (adrpRegMask & ~(1 << rd)) >>> 0;
+      } else if ((w & 0x3b000000) === 0x39000000) {
+        const rn = (w >>> 5) & 31;
+        const rt = w & 31;
+        if (rn < 31 && ((adrpRegMask & (1 << rn)) !== 0)) m = 0xffc003ff;
+        const opc = (w >>> 22) & 3;
+        const isFp = (w & 0x04000000) !== 0;
+        const isPrfm = !isFp && ((w >>> 30) === 3) && (opc === 2);
+        if (!isFp && !isPrfm && opc !== 0 && rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+      } else if ((w & 0x3a000000) === 0x28000000) {
+        const isFp = (w & 0x04000000) !== 0;
+        const isLoad = (w & 0x00400000) !== 0;
+        if (!isFp && isLoad) {
+          const rt = w & 31;
+          const rt2 = (w >>> 10) & 31;
+          if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+          if (rt2 < 31) adrpRegMask = (adrpRegMask & ~(1 << rt2)) >>> 0;
+        }
+        const wbMode = (w >>> 23) & 3;
+        if (wbMode === 1 || wbMode === 3) {
+          const rn = (w >>> 5) & 31;
+          if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
+        }
+      } else if ((w & 0x3b000000) === 0x38000000) {
+        const opc = (w >>> 22) & 3;
+        const isFp = (w & 0x04000000) !== 0;
+        const isPrfm = !isFp && ((w >>> 30) === 3) && (opc === 2);
+        if (!isFp && !isPrfm && opc !== 0) {
+          const rt = w & 31;
+          if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+        }
+      } else {
+        const rd = w & 31;
+        if (rd < 31) adrpRegMask = (adrpRegMask & ~(1 << rd)) >>> 0;
+      }
+      const nw = (w & m) >>> 0;
+      out[off] = nw & 0xff;
+      out[off + 1] = (nw >>> 8) & 0xff;
+      out[off + 2] = (nw >>> 16) & 0xff;
+      out[off + 3] = (nw >>> 24) & 0xff;
+    }
+    for (let k = aligned; k < limit; k++) out[k] = bytes[k];
+    return out;
+  }
+  return bytes.subarray(0, limit);
+}
+
 function countMaskedPrefixMatches(codeBytes, entry) {
   if (!codeBytes || !entry?.pattern || !entry?.mask) return { matchedBytes: 0, totalBytes: 0, fullMatch: false };
   const len = Math.min(entry.prologueLen ?? entry.length ?? 0, entry.pattern.length, entry.mask.length, codeBytes.length);
   if (len <= 0) return { matchedBytes: 0, totalBytes: 0, fullMatch: false };
+  const entryArch = entry.arch ?? entry.archId ?? HEXSIG_ARCH_NONE;
+  const cmpBytes = entryArch === HEXSIG_ARCH_ARM64
+    ? normalizePrologueBytesForArch(codeBytes, HEXSIG_ARCH_ARM64, len)
+    : codeBytes;
   let matchedBytes = 0;
   let allMatch = true;
   for (let i = 0; i < len; i++) {
     const m = entry.mask[i] & 0xff;
-    if ((codeBytes[i] & m) === (entry.pattern[i] & m)) {
+    if ((cmpBytes[i] & m) === (entry.pattern[i] & m)) {
       if (allMatch) matchedBytes++;
     } else {
       allMatch = false;
@@ -727,12 +813,12 @@ export function buildHexSigMatchQuery(codeBytes, archId, extractQuery = null, an
     ? archId
     : resolveHexSigArchId(archId);
 
-  const pattern = bytes.subarray(0, Math.min(32, bytes.length));
+  const pattern = normalizePrologueBytesForArch(bytes, resolvedArch, 32);
   const normPattern = normalizePrologueBytesForHash(bytes, resolvedArch);
   const patternHash64 = fnv1a64(normPattern);
   const tailLen = Math.min(32, Math.max(0, bytes.length - pattern.length));
   const crc16 = tailLen > 0
-    ? crc16Ccitt(bytes, pattern.length, pattern.length + tailLen)
+    ? crc16Ccitt(normalizePrologueBytesForArch(bytes.subarray(pattern.length, pattern.length + tailLen), resolvedArch, tailLen))
     : crc16Ccitt(pattern, pattern.length > 16 ? 16 : 0, pattern.length);
 
   const baseQuery = {

@@ -81,6 +81,34 @@ function parameterAbiClass(param, options = {}) {
   const cls = String(param?.abiClass || param?.class || param?.kind || '').toLowerCase();
   const scalableClass = scalableAAPCS64Class(type, cls);
   const pointer = param?.pointer === true || param?.isPointer === true || /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(type + ' ' + cls);
+  // C complex values are homogeneous two-element FP aggregates, not scalars.
+  // Without a canonical member layout, admit only standard spellings with
+  // non-contradictory explicit size and no competing aggregate evidence.
+  const complex = !pointer && /(?:^|[^a-z0-9_])(?:_complex|complex)(?![a-z0-9_])/.test(type + ' ' + cls);
+  if (complex && !aggregateLayoutDescriptorPresent(param)) {
+    const scalar = type.replace(/\b(?:const|volatile|restrict|_complex|complex)\b/g, '').trim().replace(/\s+/g, ' ');
+    const elem = scalar === 'float' ? 32 : scalar === 'double' ? 64 : scalar === 'long double' ? 128 : 0;
+    const width = elem * 2;
+    const widths = ['bits','sizeBits'].filter(k => Object.hasOwn(param,k)).map(k => param[k]);
+    const sizes = ['bytes','sizeBytes'].filter(k => Object.hasOwn(param,k)).map(k => param[k]);
+    const alignment = aggregateAlignmentEvidence(param);
+    const proven = elem > 0 && widths.length + sizes.length > 0
+      && widths.every(v => v === width) && sizes.every(v => v === width / 8)
+      && alignment !== null && (alignment === undefined || alignment === elem / 8)
+      && !Object.hasOwn(param,'hfa') && !Object.hasOwn(param,'hva')
+      && !Object.hasOwn(param,'members') && !Object.hasOwn(param,'elements')
+      && !Object.hasOwn(param,'count') && !Object.hasOwn(param,'elementBits')
+      && !Object.hasOwn(param,'memberBits');
+    if (proven) return {
+      pointer:false, hfa:true, hva:false, homogeneous:true, homogeneousLayoutProven:true,
+      aggregateLayoutProven:true, vector:false, aggregate:false, fp:true,
+      members:2, elementBits:elem, elementBytes:elem/8, bits:width, wideIntegral:false,
+      alignment:elem/8, alignmentInvalid:false, aggregateLayout:null, aggregateBytes:null,
+      aggregateMetadataInvalid:false, scalarLayoutProven:true, scalarBytes:null,
+      mayContainPointers:false, scalableClass:null,
+    };
+    return { pointer:false, scalarLayoutProven:false, alignmentInvalid:false, scalableClass:null };
+  }
   const hfaMeta = aggregateBoolean(param, 'hfa');
   const hvaMeta = aggregateBoolean(param, 'hva');
   const aggregateMetadataInvalid = (hfaMeta.present && hfaMeta.value === null)
@@ -91,8 +119,8 @@ function parameterAbiClass(param, options = {}) {
   const aggregateDescriptorPresent = aggregateLayoutDescriptorPresent(param);
   const vector = !scalableClass && !pointer && (cls.includes('vector') || /vector|simd/.test(type));
   const aggregate = !scalableClass && !pointer && !homogeneous && (param?.aggregate === true || param?.isAggregate === true
-    || aggregateDescriptorPresent || /aggregate|struct|union|record|array|composite/.test(type + ' ' + cls));
-  const fp = !scalableClass && !aggregate && !pointer && (homogeneous || vector || cls.includes('float') || cls.includes('fp') || /^(?:(?:const|volatile|restrict)\s+)*(float|double|__fp16|long\s+double\b)/.test(type));
+    || complex || aggregateDescriptorPresent || /aggregate|struct|union|record|array|composite/.test(type + ' ' + cls));
+  const fp = !scalableClass && !aggregate && !pointer && (homogeneous || vector || cls.includes('float') || cls.includes('fp') || /^(?:(?:const|volatile|restrict)\s+)*(?:float|double|long\s+double|__fp16|_float128|__float128)/.test(type));
   // `layout` is the canonical aggregate descriptor when present.  Classifier
   // fields are only aliases; consuming a top-level width/member list here
   // would create a second truth and can turn a nested exact layout into bits=0
@@ -133,7 +161,7 @@ function parameterAbiClass(param, options = {}) {
   // A plain aggregate has no ABI placement until its logical size is proven.
   // Do not let the scalar fallback below turn an un-sized struct/union into a
   // one-register exact argument.
-  const aggregateLayoutProven = !aggregateMetadataInvalid && (!aggregate || !!layoutEvidence);
+  const aggregateLayoutProven = !aggregateMetadataInvalid && (!aggregate || (!!layoutEvidence && !complex));
   const pointerBits = Number(options?.pointerBits) || (options?.dataModel === 'ilp32' ? 32 : 64);
   const scalar = !homogeneous && !aggregate ? scalarLayout(param, pointer ? pointerBits : null) : null;
   const rawBits = homogeneous
@@ -560,9 +588,11 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
   const malformedReturnAggregate = Object.hasOwn(proto, 'returnAggregate')
     && proto.returnAggregate != null && typeof proto.returnAggregate !== 'boolean'
     && !returnAggregate;
+  const isComplex = /(?:^|[^a-z0-9_])(?:_complex|complex)(?![a-z0-9_])/.test(type + ' ' + cls);
   const aggregate=!isPointer&&(proto.aggregate===true||proto.isAggregate===true||!!returnAggregate
     || aggregateLayoutDescriptorPresent(proto)
     || malformedReturnAggregate
+    || isComplex
     ||/aggregate|struct|union|record|array|composite/.test(type+' '+cls));
   const explicitReturnBits = explicitReturnBitsOf(proto.returnBits, proto.bits);
   const aggregateLayout = aggregate ? aggregateReturnLayout(proto, explicitReturnBits) : null;
@@ -604,8 +634,9 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
       elementBits:homogeneous.elementBits, homogeneousLayoutProven:true,
     };
   }
-  if (!isPointer && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(?:(?:const|volatile|restrict)\s+)*(float|double|__fp16|long\s+double\b)/.test(type))) {
-    return { reg:'v0', bits:returnBits };
+  if (!isPointer && !isComplex && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(?:(?:const|volatile|restrict)\s+)*(?:float|double|long\s+double|__fp16|_float128|__float128)/.test(type))) {
+    const fpBits = (explicitReturnBits == null && /^(?:(?:const|volatile|restrict)\s+)*(?:long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
+    return { reg:'v0', bits:fpBits };
   }
   const wideInteger=!aggregate&&(/(?:unsigned\s+)?__int128|int128_t|uint128_t/.test(type+' '+cls)||returnBits===128);
   if (aggregate && returnBits>128) return indirectReturnResult(pointerBits);
@@ -641,9 +672,11 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
   const malformedReturnAggregate = Object.hasOwn(proto || {}, 'returnAggregate')
     && proto?.returnAggregate != null && typeof proto.returnAggregate !== 'boolean'
     && !returnAggregate;
+  const isComplex = /(?:^|[^a-z0-9_])(?:_complex|complex)(?![a-z0-9_])/.test(type + ' ' + cls);
   const aggregate=!isPointer&&(proto?.aggregate===true||proto?.isAggregate===true||!!returnAggregate
     || aggregateLayoutDescriptorPresent(proto)
     || malformedReturnAggregate
+    || isComplex
     ||/aggregate|struct|union|record|array|composite/.test(type+' '+cls));
   const explicitReturnBits = explicitReturnBitsOf(opts?.returnBits, proto?.returnBits, proto?.bits);
   const aggregateLayout = aggregate ? aggregateReturnLayout(proto, explicitReturnBits) : null;
@@ -682,8 +715,9 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
       elementBits:homogeneous.elementBits, homogeneousLayoutProven:true,
     };
   }
-  if (!isPointer && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(?:(?:const|volatile|restrict)\s+)*(float|double|__fp16|long\s+double\b)/.test(type))) {
-    return { reg:'v0', bits:returnBits };
+  if (!isPointer && !isComplex && (cls.includes('fp') || cls.includes('float') || cls.includes('vector') || /^(?:(?:const|volatile|restrict)\s+)*(?:float|double|long\s+double|__fp16|_float128|__float128)/.test(type))) {
+    const fpBits = (explicitReturnBits == null && /^(?:(?:const|volatile|restrict)\s+)*(?:long\s+double|_float128|__float128)\b/.test(type)) ? 128 : returnBits;
+    return { reg:'v0', bits:fpBits };
   }
   if (type || cls || opts?.returnsValue === true || proto?.returnsValue === true) {
     const wideInteger=!aggregate&&(/(?:unsigned\s+)?__int128|int128_t|uint128_t/.test(type+' '+cls)||returnBits===128);

@@ -1,50 +1,50 @@
 {
   "version": 1,
   "targetDir": "js/decompiler",
-  "totalLines": 103314,
+  "totalLines": 102758,
   "totalFiles": 99,
   "files": {
     "js/decompiler/address-semantics.js": 87,
-    "js/decompiler/apple-arc-swift-pass.js": 681,
+    "js/decompiler/apple-arc-swift-pass.js": 734,
     "js/decompiler/arm64-extra-semantics.js": 1070,
     "js/decompiler/ast/nodes.js": 252,
     "js/decompiler/c-output-closure.js": 5194,
-    "js/decompiler/call-prototypes.js": 776,
-    "js/decompiler/clean-view-wasm-bridge.js": 264,
-    "js/decompiler/clean-view.js": 1439,
+    "js/decompiler/call-prototypes.js": 778,
+    "js/decompiler/clean-view-wasm-bridge.js": 290,
+    "js/decompiler/clean-view.js": 1524,
     "js/decompiler/cxx-evidence.js": 268,
     "js/decompiler/explain.js": 34,
     "js/decompiler/flag-semantics.js": 333,
-    "js/decompiler/goto-closure.js": 1172,
-    "js/decompiler/ida-expr-wasm-bridge.js": 443,
-    "js/decompiler/ida-expr.js": 4048,
-    "js/decompiler/ida-frame-wasm-bridge.js": 487,
+    "js/decompiler/goto-closure.js": 1205,
+    "js/decompiler/ida-expr-wasm-bridge.js": 455,
+    "js/decompiler/ida-expr.js": 4054,
+    "js/decompiler/ida-frame-wasm-bridge.js": 498,
     "js/decompiler/ida-frame.js": 3590,
-    "js/decompiler/ida-layout-wasm-bridge.js": 343,
+    "js/decompiler/ida-layout-wasm-bridge.js": 356,
     "js/decompiler/ida-layout.js": 2353,
-    "js/decompiler/ida-names.js": 1784,
-    "js/decompiler/ida-passes-wasm-bridge.js": 710,
+    "js/decompiler/ida-names.js": 1833,
+    "js/decompiler/ida-passes-wasm-bridge.js": 723,
     "js/decompiler/ida-pointers-wasm-bridge.js": 315,
-    "js/decompiler/ida-pointers.js": 7265,
-    "js/decompiler/ida-precall-dce.js": 377,
+    "js/decompiler/ida-pointers.js": 6897,
+    "js/decompiler/ida-precall-dce.js": 392,
     "js/decompiler/ida-ptr-array-wasm-bridge.js": 59,
-    "js/decompiler/ida-stages-wasm-bridge.js": 441,
-    "js/decompiler/ida-structure-wasm-bridge.js": 582,
-    "js/decompiler/ida-structure.js": 6904,
-    "js/decompiler/ida-style-wasm-bridge.js": 1013,
-    "js/decompiler/ida-style.js": 18171,
-    "js/decompiler/ida-webs-wasm-bridge.js": 288,
+    "js/decompiler/ida-stages-wasm-bridge.js": 465,
+    "js/decompiler/ida-structure-wasm-bridge.js": 587,
+    "js/decompiler/ida-structure.js": 6609,
+    "js/decompiler/ida-style-wasm-bridge.js": 1040,
+    "js/decompiler/ida-style.js": 17717,
+    "js/decompiler/ida-webs-wasm-bridge.js": 295,
     "js/decompiler/ida-webs.js": 1962,
     "js/decompiler/idioms/arm64-clang.js": 118,
     "js/decompiler/legacy-exact-return-repair.js": 150,
-    "js/decompiler/line-notes.js": 497,
-    "js/decompiler/loop-repair.js": 242,
+    "js/decompiler/line-notes.js": 535,
+    "js/decompiler/loop-repair.js": 244,
     "js/decompiler/passes/legacy-stack-recovery.js": 246,
     "js/decompiler/passes/manager.js": 560,
     "js/decompiler/passes/stack-join-arm-proof.js": 337,
     "js/decompiler/passes/stack-phi-recovery.js": 570,
     "js/decompiler/passes/stack-return-recovery.js": 726,
-    "js/decompiler/phase8/aggregates.js": 691,
+    "js/decompiler/phase8/aggregates.js": 693,
     "js/decompiler/phase8/analysis-identity.js": 1362,
     "js/decompiler/phase8/artifact-identity.js": 373,
     "js/decompiler/phase8/bitvector.js": 195,
@@ -65,44 +65,290 @@
     "js/decompiler/phase8/pass-validation-core.js": 344,
     "js/decompiler/phase8/pass-validation.js": 611,
     "js/decompiler/phase8/projection-origin.js": 215,
-    "js/decompiler/phase8/projection.js": 1319,
-    "js/decompiler/phase8/proof-expression.js": 163,
+    "js/decompiler/phase8/projection.js": 1357,
+    "js/decompiler/phase8/proof-expression.js": 174,
     "js/decompiler/phase8/proof-plan.js": 11,
     "js/decompiler/phase8/providers.js": 505,
     "js/decompiler/phase8/range.js": 1622,
     "js/decompiler/phase8/readonly-map.js": 18,
     "js/decompiler/phase8/region-erasure-pass.js": 61,
-    "js/decompiler/phase8/render-provenance.js": 1367,
+    "js/decompiler/phase8/render-provenance.js": 1405,
     "js/decompiler/phase8/representation-candidates.js": 340,
     "js/decompiler/phase8/rewrite-registry.js": 72,
-    "js/decompiler/phase8/sccp.js": 1472,
+    "js/decompiler/phase8/sccp.js": 1488,
     "js/decompiler/phase8/scoped-transform-capture.js": 62,
-    "js/decompiler/phase8/structured-control-projection.js": 1072,
-    "js/decompiler/phase8/structuring.js": 686,
+    "js/decompiler/phase8/structured-control-projection.js": 1112,
+    "js/decompiler/phase8/structuring.js": 690,
     "js/decompiler/phase8/transaction-core.js": 573,
     "js/decompiler/phase8/transaction.js": 9,
     "js/decompiler/phase8/valuenumber.js": 596,
     "js/decompiler/pipeline-core.js": 3732,
     "js/decompiler/pipeline.js": 858,
-    "js/decompiler/pretty/c.js": 825,
+    "js/decompiler/pretty/c.js": 827,
     "js/decompiler/profiles.js": 94,
     "js/decompiler/provenance.js": 87,
     "js/decompiler/rewrite/engine.js": 375,
-    "js/decompiler/rewrite/rules.js": 505,
-    "js/decompiler/semantic-core.js": 5640,
-    "js/decompiler/semantic-views.js": 560,
+    "js/decompiler/rewrite/rules.js": 510,
+    "js/decompiler/semantic-core.js": 5384,
+    "js/decompiler/semantic-views.js": 574,
     "js/decompiler/semantic.js": 126,
-    "js/decompiler/string-literals.js": 272,
+    "js/decompiler/string-literals.js": 273,
     "js/decompiler/switch.js": 499,
     "js/decompiler/truth/integer.js": 147,
-    "js/decompiler/type-recovery.js": 1406,
-    "js/decompiler/types/high-variables.js": 267,
+    "js/decompiler/type-recovery.js": 1419,
+    "js/decompiler/types/high-variables.js": 273,
     "js/decompiler/types/layout.js": 107,
-    "js/decompiler/types/prototype.js": 1156,
+    "js/decompiler/types/prototype.js": 1168,
     "js/decompiler/value-dependency.js": 28,
-    "js/decompiler/verify/equivalence.js": 141,
-    "js/decompiler/verify/sandbox-adapter.js": 42,
-    "js/decompiler/wasm-user-overlay.js": 1617
+    "js/decompiler/verify/equivalence.js": 236,
+    "js/decompiler/verify/sandbox-adapter.js": 57,
+    "js/decompiler/wasm-user-overlay.js": 1701
   },
-  "exceptions": []
+  "exceptions": [
+    {
+      "target": "js/decompiler/apple-arc-swift-pass.js",
+      "maxLines": 734,
+      "previousLines": 681,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/call-prototypes.js",
+      "maxLines": 778,
+      "previousLines": 776,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/clean-view-wasm-bridge.js",
+      "maxLines": 290,
+      "previousLines": 264,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/clean-view.js",
+      "maxLines": 1524,
+      "previousLines": 1439,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/goto-closure.js",
+      "maxLines": 1205,
+      "previousLines": 1172,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/ida-expr-wasm-bridge.js",
+      "maxLines": 455,
+      "previousLines": 443,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/ida-expr.js",
+      "maxLines": 4054,
+      "previousLines": 4048,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/ida-frame-wasm-bridge.js",
+      "maxLines": 498,
+      "previousLines": 487,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/ida-layout-wasm-bridge.js",
+      "maxLines": 356,
+      "previousLines": 343,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/ida-names.js",
+      "maxLines": 1833,
+      "previousLines": 1784,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/ida-passes-wasm-bridge.js",
+      "maxLines": 723,
+      "previousLines": 710,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/ida-precall-dce.js",
+      "maxLines": 392,
+      "previousLines": 377,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/ida-stages-wasm-bridge.js",
+      "maxLines": 465,
+      "previousLines": 441,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/ida-structure-wasm-bridge.js",
+      "maxLines": 587,
+      "previousLines": 582,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/ida-style-wasm-bridge.js",
+      "maxLines": 1040,
+      "previousLines": 1013,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/ida-webs-wasm-bridge.js",
+      "maxLines": 295,
+      "previousLines": 288,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/line-notes.js",
+      "maxLines": 535,
+      "previousLines": 497,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/loop-repair.js",
+      "maxLines": 244,
+      "previousLines": 242,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/phase8/aggregates.js",
+      "maxLines": 693,
+      "previousLines": 691,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/phase8/projection.js",
+      "maxLines": 1357,
+      "previousLines": 1319,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/phase8/proof-expression.js",
+      "maxLines": 174,
+      "previousLines": 163,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/phase8/render-provenance.js",
+      "maxLines": 1405,
+      "previousLines": 1367,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/phase8/sccp.js",
+      "maxLines": 1488,
+      "previousLines": 1472,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/phase8/structured-control-projection.js",
+      "maxLines": 1112,
+      "previousLines": 1072,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/phase8/structuring.js",
+      "maxLines": 690,
+      "previousLines": 686,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/pretty/c.js",
+      "maxLines": 827,
+      "previousLines": 825,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/rewrite/rules.js",
+      "maxLines": 510,
+      "previousLines": 505,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/semantic-views.js",
+      "maxLines": 574,
+      "previousLines": 560,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/string-literals.js",
+      "maxLines": 273,
+      "previousLines": 272,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/type-recovery.js",
+      "maxLines": 1419,
+      "previousLines": 1406,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/types/high-variables.js",
+      "maxLines": 273,
+      "previousLines": 267,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/types/prototype.js",
+      "maxLines": 1168,
+      "previousLines": 1156,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/verify/equivalence.js",
+      "maxLines": 236,
+      "previousLines": 141,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/verify/sandbox-adapter.js",
+      "maxLines": 57,
+      "previousLines": 42,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    },
+    {
+      "target": "js/decompiler/wasm-user-overlay.js",
+      "maxLines": 1701,
+      "previousLines": 1617,
+      "reason": "PR #9993 pre-D-5 ABI scalar and HEX audit safety fixes (net -556 lines across js/decompiler/)",
+      "owner": "rhgrive3"
+    }
+  ]
 }

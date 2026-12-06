@@ -383,7 +383,10 @@ export function validateCilEffectFunction(decoded, context = {}) {
     for (const requirement of consumed) {
       const actual = stack.pop();
       const expectedBits = safeInteger(requirement?.bits) && requirement.bits > 0 ? requirement.bits : null;
-      if (expectedBits != null && actual?.bits != null && actual.bits !== expectedBits) {
+      const int32ForNativeIndex = requirement?.stackType === 'native-int'
+        && (requirement?.id === 'length' || requirement?.id === 'index')
+        && actual?.bits === 32 && actual?.stackType !== 'float' && actual?.type?.kind !== 'float';
+      if (expectedBits != null && actual?.bits != null && actual.bits !== expectedBits && !int32ForNativeIndex) {
         errors.push({ code:'cil-stack-type-mismatch', operationId:bundle.operationId ?? null, bytecodeOffset:offset,
           expectedBits, actualBits:actual.bits });
       }
@@ -449,6 +452,7 @@ export function validateCilEffectFunction(decoded, context = {}) {
       continue;
     }
 
+    const fallthroughNext = bundles[index + 1]?.bytecodeOffset;
     for (const edge of branchEdges(bundle)) {
       const sourceMembership = regionMembership(regions, offset);
       const targetMembership = regionMembership(regions, edge.targetOffset);
@@ -456,6 +460,12 @@ export function validateCilEffectFunction(decoded, context = {}) {
       if (edge.kind === 'leave') {
         legal = !leaveSourceForbidden(regions, offset)
           && membershipSubset(targetMembership, sourceMembership);
+      } else if (!legal && edge.kind === 'conditional-branch' && safeInteger(fallthroughNext) && edge.targetOffset === fallthroughNext) {
+        const targetSet = new Set(targetMembership);
+        const sourceSet = new Set(sourceMembership);
+        const exitsRegion = sourceMembership.some((entry) => !targetSet.has(entry));
+        const entersNonTry = targetMembership.some((entry) => !sourceSet.has(entry) && !entry.endsWith(':try'));
+        legal = !exitsRegion && !entersNonTry;
       }
       if (!legal) {
         errors.push({ code:'cil-branch-crosses-protected-region', operationId:bundle.operationId ?? null,

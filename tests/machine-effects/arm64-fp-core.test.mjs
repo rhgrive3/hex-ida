@@ -66,7 +66,11 @@ const immFloat = (value, text = `#${value}`) => ({ k:'imm', value:null, float:va
   const intrinsic = effect.operations.find((op) => op.kind === 'intrinsic');
   assert.ok(intrinsic.effectSummary.registersWritten.includes('nzcv'));
   assert.ok(intrinsic.effectSummary.registersWritten.includes('fpsr'));
-  assert.ok(effect.operations.some((op) => op.kind === 'register-write' && op.register.registerId === 'nzcv'));
+  assert.deepEqual(
+    effect.operations.filter((op) => op.kind === 'flag-write').map((op) => op.flag?.flagId),
+    ['NZCV.N', 'NZCV.Z', 'NZCV.C', 'NZCV.V'],
+  );
+  assert.equal(effect.operations.some((op) => op.kind === 'register-write' && op.register?.registerId === 'nzcv'), false);
 }
 
 {

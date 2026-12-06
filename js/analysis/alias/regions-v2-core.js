@@ -581,6 +581,9 @@ export function canonicalMemoryPointerRegionEvidence(ir, node, options = {}) {
     const rootOffset = rootProof.offset;
     if (rootOffset == null) continue;
     const offset = rootOffset + addressOffset;
+    const offsetWidth = Number.isSafeInteger(rootProof.widthBits) && rootProof.widthBits > 0
+      ? rootProof.widthBits : 64;
+    if (BigInt.asIntN(offsetWidth, offset) !== offset) continue;
     if (rootKind === 'stack-like') {
       candidates.push({
         kind: 'stack-fixed',
@@ -593,9 +596,6 @@ export function canonicalMemoryPointerRegionEvidence(ir, node, options = {}) {
         kind: 'rooted-offset',
         rootEntityId: String(rootProof.rootEntityId),
         offset: offset.toString(),
-        // Keep the proof's non-memory storage domain (#5901), compared on the
-        // canonical token so a case drift of flat memory cannot masquerade as a
-        // genuine non-memory domain (#8879).
         ...(rootProofSpace && rootProofSpace !== FLAT_MEMORY_SPACE
           ? { addressSpace: rootProofSpace } : {}),
         metadata: {

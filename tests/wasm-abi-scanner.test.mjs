@@ -94,7 +94,7 @@ test('1. C++ method: stp fp/lr + sub sp + ldr [x0, #0x10] + add w0, w8, w1 + ret
   assert.equal(wasmRes.fpArgMask, 0);
   assert.equal(wasmRes.fpArgCount, 0);
   assert.equal(wasmRes.retKind, ABI_RET_KIND.I32);
-  assert.equal(wasmRes.stackFrameBytes, 32);
+  assert.equal(wasmRes.stackFrameBytes, 48);
   assert.equal(wasmRes.insnScanned, 5);
   assert.equal(wasmRes.truncated, false);
   assert.equal(wasmRes.unsupportedArch, false);

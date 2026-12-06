@@ -173,9 +173,11 @@ export function rangeOnBranch(ir, branch, taken = true) {
       : comparison.lhs.signed === true ? 'signed'
         : comparison.lhs.signed === false ? 'unsigned' : 'unknown';
   const compareBits = comparison.bits || comparison.lhs.bits || 64;
+  const valueBits = comparison.lhs?.bits || compareBits;
+  const narrowerCompare = compareBits < valueBits;
   const rhs = normalizeIntegerValue(comparison.rhs, compareBits, signedForBounds);
-  const range = constrainedRange(comparison.lhs, relation, rhs, signedForBounds, compareBits);
-  const zero = zeroFactOnEdge(relation, rhs);
+  const range = narrowerCompare ? null : constrainedRange(comparison.lhs, relation, rhs, signedForBounds, compareBits);
+  const zero = narrowerCompare ? 'unknown' : zeroFactOnEdge(relation, rhs);
   return {
     value:comparison.lhs,
     condition:relation,

@@ -249,6 +249,7 @@ class string_view {
   friend constexpr bool operator!=(string_view a, string_view b) noexcept { return !(a == b); }
 };
 
+inline namespace hex_msvc_abi {
 class string {
   char* data_ = nullptr;
   size_t size_ = 0u;
@@ -283,6 +284,7 @@ class string {
   }
   operator string_view() const noexcept { return string_view(data(), size()); }
 };
+}  // inline namespace hex_msvc_abi
 
 }  // namespace std
 
@@ -470,27 +472,55 @@ extern "C" __attribute__((weak)) void hex_demangle_reset_swift_arena(void);
 extern "C" __attribute__((weak)) bool hex_demangle_swift_arena_oom(void);
 
 static bool is_msvc_nesting_safe(const uint8_t* p, uint32_t len) {
+  constexpr uint32_t kMaxMsvcDepth = 32u;
+  constexpr uint32_t kMaxMsvcTemplateTotal = 64u;
+  constexpr uint32_t kMaxMsvcPrefixTotal = 64u;
   uint32_t tmpl_depth = 0u;
   uint32_t tmpl_total = 0u;
-  uint32_t ptr_chain = 0u;
+  uint32_t prefix_chain = 0u;
+  uint32_t prefix_total = 0u;
+  uint32_t ptr_total = 0u;
+  bool after_sep = false;
+
   for (uint32_t i = 0u; i < len; ++i) {
     const uint8_t c = p[i];
     if (c == '?' && i + 1u < len && p[i + 1u] == '$') {
       ++tmpl_depth;
       ++tmpl_total;
-      if (tmpl_depth > 40u || tmpl_total > 64u) return false;
+      if (tmpl_depth > kMaxMsvcDepth || tmpl_total > kMaxMsvcTemplateTotal) return false;
       ++i;
       continue;
     }
     if (c == '@' && i + 1u < len && p[i + 1u] == '@') {
       if (tmpl_depth > 0u) --tmpl_depth;
+      after_sep = true;
+      prefix_chain = 0u;
       ++i;
       continue;
     }
     if (c == 'P' || c == 'Q' || c == 'R' || c == 'S' || c == 'A' || c == 'B') {
-      ++ptr_chain;
-      if (ptr_chain > 128u) return false;
+      if (++ptr_total > 128u) return false;
     }
+    if (!after_sep) continue;
+    if (c == '$' && i + 2u < len && p[i + 1u] == '$' &&
+        (p[i + 2u] == 'Q' || p[i + 2u] == 'R' || p[i + 2u] == 'A' || p[i + 2u] == 'B' || p[i + 2u] == 'C')) {
+      if (++prefix_chain > kMaxMsvcDepth || ++prefix_total > kMaxMsvcPrefixTotal) return false;
+      i += 2u;
+      continue;
+    }
+    if ((c == 'P' || c == 'Q' || c == 'R' || c == 'S' || c == 'A' || c == 'B') && i + 1u < len) {
+      const uint8_t n = p[i + 1u];
+      if ((n >= 'A' && n <= 'I') || n == '6' || n == '8') {
+        if (++prefix_chain > kMaxMsvcDepth || ++prefix_total > kMaxMsvcPrefixTotal) return false;
+        ++i;
+        continue;
+      }
+    }
+    if (c == 'Y') {
+      if (++prefix_chain > kMaxMsvcDepth || ++prefix_total > kMaxMsvcPrefixTotal) return false;
+      continue;
+    }
+    prefix_chain = 0u;
   }
   return true;
 }

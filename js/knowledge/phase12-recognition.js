@@ -92,6 +92,20 @@ export function recognitionCanClaimUnique(result) {
   return !!result && result.unique === true && result.candidateSearchTruncated !== true && result.completeness === 'complete' && result.conflictingFeatures.length === 0;
 }
 
+function normalizeRecognitionEntityId(input) {
+  for (const value of [input?.sourceEntityId, input?.entityId, input?.address]) {
+    if (value === undefined || value === null || value === '') continue;
+    if (typeof value === 'bigint') return value.toString(10);
+    if (typeof value === 'number') {
+      if (Number.isFinite(value)) return String(value);
+      continue;
+    }
+    const text = String(value).trim();
+    if (text) return text;
+  }
+  return 'unknown-entity';
+}
+
 export async function recognizeWithKnowledgeDB({ db, input, packageEnvelope = null, options = {} } = {}) {
   if (!db || typeof db.findMatches !== 'function') throw new TypeError('knowledge database is required');
   const packageHash = packageEnvelope?.contentHash || null;

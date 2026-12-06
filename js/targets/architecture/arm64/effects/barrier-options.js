@@ -64,7 +64,9 @@ export function arm64BarrierOptionFromText(mnemonic, raw) {
   if (mnemonic === 'dmb') return arm64BarrierScope(option) && Object.prototype.hasOwnProperty.call(DATA_BARRIER_SCOPES, option)
     ? { option, crm:null, reservedEncoding:false }
     : null;
-  if (mnemonic === 'dsb') return Object.prototype.hasOwnProperty.call(DATA_BARRIER_SCOPES, option) || Object.prototype.hasOwnProperty.call(ARM64_DSB_NXS_OPTIONS, option)
+  if (mnemonic === 'dsb') return option === 'ssbb' || option === 'pssbb'
+    || Object.prototype.hasOwnProperty.call(DATA_BARRIER_SCOPES, option)
+    || Object.prototype.hasOwnProperty.call(ARM64_DSB_NXS_OPTIONS, option)
     ? { option, crm:null, reservedEncoding:false }
     : null;
   return null;
@@ -75,7 +77,7 @@ export function arm64BarrierOptionFromImmediate(mnemonic, immediate) {
   const crm = Number(immediate);
   if (mnemonic === 'dmb') {
     if (immediate > 15n) return null;
-    return { option:DMB_OPTION_BY_CRM[crm], crm, reservedEncoding:false };
+    return { option:DMB_OPTION_BY_CRM[crm], crm, reservedEncoding:(crm & 3) === 0 };
   }
   if (mnemonic === 'dsb') {
     if (immediate <= 15n) {

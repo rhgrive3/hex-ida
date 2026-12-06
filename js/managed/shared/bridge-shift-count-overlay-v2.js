@@ -30,9 +30,9 @@ function shiftMaskFor(frontendId, mnemonic) {
 // dynamic count is not later interpreted with host/target shift semantics
 // (#8999). Signedness of the shifted value remains solely in the shift opcode.
 export function overlayManagedI32ShiftCounts(fn, lowered, options = {}) {
-  if (fn?.frontendId !== 'jvm' && fn?.frontendId !== 'wasm' && fn?.frontendId !== 'dex') return lowered;
+  if ((fn?.frontendId !== 'jvm' && fn?.frontendId !== 'wasm' && fn?.frontendId !== 'dex') || !lowered?.semanticIr) return lowered;
   const shiftEffects = new Map((fn.bundles ?? [])
-    .filter((bundle) => bundle?.completeness !== 'unknown' && shiftMaskFor(fn.frontendId, bundle?.mnemonic) != null)
+    .filter((bundle) => bundle?.operationId != null && bundle?.completeness !== 'unknown' && shiftMaskFor(fn.frontendId, bundle?.mnemonic) != null)
     .map((bundle) => [bundle.operationId, bundle]));
   if (!shiftEffects.size) return lowered;
 
@@ -43,6 +43,7 @@ export function overlayManagedI32ShiftCounts(fn, lowered, options = {}) {
   const matched = new Set();
 
   for (const node of old.nodes ?? []) {
+    if (!node) continue;
     const effectId = node.sourceEffectIds?.find((id) => shiftEffects.has(id));
     if (effectId == null) continue;
     if (node.kind === 'state-read' || node.kind === 'state-write' || node.kind === 'barrier' || node.kind === 'const') continue;
@@ -63,12 +64,18 @@ export function overlayManagedI32ShiftCounts(fn, lowered, options = {}) {
     // the source VM's low-bit rule rather than host shift behavior.
     if (rhs.metadata?.constant != null) {
       const rawConst = rhs.metadata.constant;
-      if (typeof rawConst === 'string' && !/^[+-]?(?:0x[0-9a-f]+|\d+)$/i.test(rawConst.trim())) {
+      let parsedConst = null;
+      if (typeof rawConst === 'bigint') {
+        parsedConst = rawConst;
+      } else if (typeof rawConst === 'number' && Number.isSafeInteger(rawConst)) {
+        parsedConst = BigInt(rawConst);
+      } else if (typeof rawConst === 'string' && /^[+-]?(?:0x[0-9a-fA-F]+|\d+)$/.test(rawConst.trim())) {
+        try { parsedConst = BigInt(rawConst.trim()); } catch { parsedConst = null; }
+      }
+      if (parsedConst === null) {
         throw new TypeError('managed-bridge-invalid-i32-shift-count-constant');
       }
-      let normalized;
-      try { normalized = (BigInt(typeof rawConst === 'string' ? rawConst.trim() : rawConst) & spec.mask).toString(); }
-      catch { throw new TypeError('managed-bridge-invalid-i32-shift-count-constant'); }
+      const normalized = (parsedConst & spec.mask).toString();
       const normalizedNodeId = `${node.id}_shift_count_normalized_const`;
       const normalizedValueId = `${normalizedNodeId}_value`;
       const normalizedValue = createSemanticValue({
