@@ -999,6 +999,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/expr-magic-division-evicted.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/fe-sweep-r1-track-01.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
