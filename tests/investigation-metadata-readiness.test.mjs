@@ -256,3 +256,26 @@ test('arm64_32 recovers RTTI owners using four-byte pointer slots', async () => 
   for (const addr of [0x10000n, 0x10004n, 0x10008n])
     assert.equal(context.cxxRtti?.byFunction?.get(addr)?.primaryOwner, 'Widget');
 });
+
+
+test('cold RTTI recovery reads metadata despite a resident image and preserves that image', async () => {
+  const { app, service, reads } = fixture();
+  const resident = { bytes:new Uint8Array(8), sections:[], imageBase:app.imageBase };
+  app.image = resident;
+  const { buildWasmAnalysisInputs } = await import('../js/analysis/wasm-input-builder.js');
+  const input = await buildWasmAnalysisInputs(app, { rttiOnly:true });
+  assert.strictEqual(input.image, resident);
+  assert.ok(input.dataSections?.length);
+  const result = await service.prepareGoal(goal);
+  assert.equal(result.cxxRtti?.byFunction?.get(textVa)?.primaryOwner, 'Widget');
+  assert.ok(reads.length && reads.every(([start]) => start >= SECTION_OFFSET));
+});
+
+test('attempted RTTI recovery without scan input reports incomplete evidence', async () => {
+  const { app, service } = fixture();
+  app.store.get('regions').splice(1);
+  app.image = { bytes:new Uint8Array(8), sections:[] };
+  const result = await service.prepareGoal(goal);
+  assert.equal(result.completeness.complete, false);
+  assert.ok(result.completeness.reasons.includes('cxx-rtti-unavailable'));
+});

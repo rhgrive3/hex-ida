@@ -334,6 +334,9 @@ function pinRequestMatches(cached, request) {
 function beats(next, current) {
   if (!next?.top) return false;
   if (!current?.top) return true;
+  // The fallback solvers cannot prove independent domain ownership yet.
+  // Retain the scope guard even across equal-verdict replacement.
+  if (current.missing?.includes('scope-unverified')) return false;
   const rank = verdictRank(next.verdict) - verdictRank(current.verdict);
   if (rank !== 0) return rank > 0;
   return Number(next.top?.fusion?.probability || 0) > Number(current.top?.fusion?.probability || 0);
@@ -829,9 +832,9 @@ export class InvestigationService {
     }
     const key = `cxx-rtti:${epoch}:${this.cxxInputRevision}`;
     return this.#shared(key, (signal) => collectInvestigationRtti(app, { signal, symbols:inputs.symbols }), options)
-      .then(({ rtti, truncated }) => ({
+      .then(({ rtti, truncated, unavailable }) => ({
         rtti:hasClassOwnerEntries(rtti) ? rtti : warm ?? rtti,
-        reason:truncated || (!hasClassOwnerEntries(rtti) && warmPartial) ? 'cxx-rtti-budget-limited' : null,
+        reason:truncated || (!hasClassOwnerEntries(rtti) && warmPartial) ? 'cxx-rtti-budget-limited' : unavailable ? 'cxx-rtti-unavailable' : null,
         inputs,
       }))
       .catch((error) => {

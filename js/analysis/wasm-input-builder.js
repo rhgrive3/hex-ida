@@ -242,6 +242,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
   const rttiOnly = o.rttiOnly === true;
   const fileBackedOnly = o.fileBackedOnly === true;
   let dataSectionsTruncated = false;
+  let rttiImage = null;
 
   const slice = typeof app?.currentSlice === 'function' ? app.currentSlice() : null;
   const sliceInfo = slice?.info ?? null;
@@ -332,7 +333,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
       apisByFunc,
       architecture,
       pointerFormat,
-      ...(rttiOnly ? { dataSectionsTruncated } : {}),
+      ...(rttiOnly ? { dataSectionsTruncated, rttiImage } : {}),
     };
   }
 
@@ -355,7 +356,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
       (!fileBackedOnly || liesInSelectedSlice(foff, sz));
   });
 
-  if (!image && fileBackedRegions.length > 0 && sliceSizeBig > 0n) {
+  if ((!image || (rttiOnly && !dataSections)) && fileBackedRegions.length > 0 && sliceSizeBig > 0n) {
     if (!rttiOnly && sliceSizeBig <= BigInt(WHOLE_SLICE_LIMIT)) {
       const sliceStart = toSafeNonNegInt(sliceOffsetBig);
       const sliceLen = toSafeNonNegInt(sliceSizeBig);
@@ -489,12 +490,14 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
             });
           }
         }
-        image = {
+        const packedImage = {
           bytes: packed,
           sections,
           imageBase,
           pointerFormat,
         };
+        if (rttiOnly) rttiImage = packedImage;
+        if (!image) image = packedImage;
         if (!dataSections && builtDataSections.length > 0) {
           dataSections = builtDataSections;
         }
@@ -526,6 +529,6 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     apisByFunc,
     architecture,
     pointerFormat,
-    ...(rttiOnly ? { dataSectionsTruncated } : {}),
+    ...(rttiOnly ? { dataSectionsTruncated, rttiImage } : {}),
   };
 }

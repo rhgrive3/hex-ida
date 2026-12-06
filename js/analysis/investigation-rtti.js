@@ -54,10 +54,10 @@ export async function collectInvestigationRtti(app, { signal, symbols } = {}) {
   }
   signal?.throwIfAborted();
   const rtti = vtables.length ? /** @type {any} */ (resolveStrippedCxxRtti({
-    vtables, image:input.image, sections:scannedSections, symbols,
+    vtables, image:input.rttiImage ?? input.image, sections:scannedSections, symbols,
     imageBase:input.imageBase, pointerFormat:input.pointerFormat, textLo, textHi, ptrSize,
     maxClasses:MAX_CLASSES, maxSlotsPerVtable:MAX_SLOTS_PER_VTABLE,
   })) : null;
   signal?.throwIfAborted();
-  return { rtti, truncated:truncated || rtti?.truncated === true };
+  return { rtti, unavailable:scannedSections.length === 0, truncated:truncated || rtti?.truncated === true };
 }

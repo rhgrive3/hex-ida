@@ -1569,7 +1569,6 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   // Statistical RMW shape is a weak lead, not proof of the requested value.
   // Run after graph expansion and body bonuses so shape-only rows cannot seed
   // more rows or amplify their own score with generic arithmetic/writes.
-  let semanticCandidates = null;
   if (hasProgram && expects.increase === true && shapes?.size) {
     const structural = collectIncreaseCandidates(shapes, program);
     if (structural.limited) notes.push('increase-shapes-capped');
@@ -1586,6 +1585,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   }
 
   const out = [];
+  const semantic = [];
   for (const c of byAddr.values()) {
     if (c.score <= 0) continue;
     const rankingOnly = c.reasons.reduce((sum, r) =>
@@ -1595,14 +1595,20 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
     if (goal.persistenceDirection === 'input') c.confidence = Math.min(0.49, c.confidence);
     c.stars = stars(c.confidence);
     c.reasons.sort((a, b) => b.points - a.points); out.push(c);
+    const semanticScore = c.score - rankingOnly;
+    if (!c.structuralOnly && semanticScore > 0) {
+      semantic.push(rankingOnly ? {
+        ...c, score:semanticScore,
+        reasons:c.reasons.filter(r => r.code !== REASON.PARTIAL_NUMERIC && r.code !== REASON.VIRTUAL_UPDATE),
+      } : c);
+    }
   }
   out.sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr));
-  if (out.some((candidate) => candidate.structuralOnly)) {
-    semanticCandidates = out.filter((candidate) => !candidate.structuralOnly).slice(0, resultLimit);
-  }
+  semantic.sort((a, b) => b.score - a.score || compareAddr(a.addr, b.addr));
+  const semanticCandidates = semantic.slice(0, resultLimit);
   return {
     candidates: out.slice(0, resultLimit), matchedStrings, notes, total: out.length,
-    ...(semanticCandidates ? { semanticCandidates } : {}),
+    semanticCandidates,
     matchedStringsComplete: selectedStrings.complete,
   };
 }

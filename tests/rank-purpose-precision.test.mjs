@@ -257,6 +257,12 @@ test('a bounded arithmetic observation helps only independently named calculatio
   assert.ok(!ranked.some(c=>c.addr===unrelated),'arithmetic alone must not create a domain candidate');
   assert.ok(!run(goal,4).some(partial),'incomplete coverage does not create a body hint');
   assert.ok(!run(compileGoal('damage').goal).some(partial),'free text is not opted into fixed operations');
+  kinds.set([KIND.FMUL,KIND.LOAD,KIND.RET],0);
+  kinds.set([KIND.FMUL,KIND.FARITH,KIND.RET],16);
+  const cutoff = rankCandidates({goal,symbols,region,program:makeProgram(64),classOwners,strings:[],limit:1});
+  assert.equal(cutoff.candidates[0].addr,neighbor);
+  assert.equal(cutoff.semanticCandidates[0].addr,body);
+  assert.ok(!cutoff.semanticCandidates[0].reasons.some(r=>r.code==='partial-numeric'));
 });
 
 test('bounded virtual update observes an argument flow and repeated receiver, not names or fixed slots', async () => {
@@ -480,7 +486,15 @@ test('restore exclusions require an affirmative main clause and preserve resourc
     "restore the window",
     false,
     null
-  ]
+  ],
+  ['Restore the saved design "Blue Harbor" rather than the template', true, 'Restore the saved design "Blue Harbor"'],
+  ['Restore the saved design “Blue Harbor” rather than the template', true, 'Restore the saved design “Blue Harbor”'],
+  ['Restore the saved design 「Blue Harbor」 rather than the template', true, 'Restore the saved design 「Blue Harbor」'],
+  ['Restore the saved design — never load the preview', true, 'Restore the saved design '],
+  ['Restore the saved design – never load the preview', true, 'Restore the saved design '],
+  ['If the app crashes then restore the backup', true, null],
+  ['If the app crashes, then restore the backup', true, null],
+  ['If the app crashes then never restore the backup', false, null]
 ]) {
     assert.equal(asksToRestore(phrase), expected, phrase);
     assert.equal(compileGoal(phrase).action === 'restore', expected, phrase);

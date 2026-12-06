@@ -41,3 +41,14 @@ test('field confidence guard retains peripheral evidence but requires requested 
   assert.equal(wallet.verdict, 'likely');
   assert.ok(!wallet.missing.includes('scope-unverified'));
 });
+
+
+test('fallback verdict cannot discard an unresolved peripheral purpose scope', async () => {
+  const { __investigationInternalsForTests:{ beats } } = await import('../js/analysis/investigation-service.js');
+  const capped = { verdict:'ambiguous', missing:['scope-unverified'], top:{ fusion:{ probability:0.85 } } };
+  for (const verdict of ['ambiguous','likely','confirmed']) {
+    const fallback = { verdict, top:{ fusion:{ probability:0.99 } } };
+    assert.equal(beats(fallback,capped),false);
+  }
+  assert.equal(beats({ verdict:'confirmed', top:{} },{ ...capped, missing:[] }),true);
+});
