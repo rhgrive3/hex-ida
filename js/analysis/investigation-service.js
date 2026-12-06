@@ -11,9 +11,62 @@ import { autoAnalyze } from '../auto.js';
 import { cxxMemberIndexForApp } from './query/app-adapter.js';
 import { buildWasmAnalysisInputs } from './wasm-input-builder.js';
 import { collectInvestigationRtti } from './investigation-rtti.js';
+import { findThresholdCoefficients } from './threshold-coefficient.js';
+import { traceThresholdSources } from './threshold-source.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 
 const SERVICES = new WeakMap();
+const THRESHOLD_LEAD_LIMIT = 2;
+
+// Mach-O can name a function's entry without declaring a source extent.
+// Use the next same-region start only as a bounded analysis window, never
+// to publish a new function end or promote semantic evidence.
+function numericLeadProgram(program) {
+  return {
+    functionRange(addr) {
+      const exact = program.functionRange(addr);
+      if (exact && typeof exact.end === 'bigint') return exact;
+      const start = program.functionStartOf?.(addr);
+      if (typeof start !== 'bigint' || start > addr) return null;
+      const end = program.symbols?.nextFunctionStart?.(start);
+      return typeof end === 'bigint' && end > addr ? { start, end } : null;
+    },
+    callersOf(addr, options) { return program.callersOf(addr, options); },
+  };
+}
+
+// A numeric relationship is not a domain label. Give verified shape leads
+// separate visibility, without promoting them to semantic pinning evidence.
+function withNumericLeads(ranked, goal, details, limit, symbols) {
+  if (limit <= 0 || (goal?.id !== 'level' && goal?.id !== 'score')) return ranked;
+  const code = goal.id === 'level' ? 'threshold-coefficient' : 'threshold-input-return';
+  const rows = Array.from(ranked.candidates || []);
+  const originalSemantic = ranked.semanticCandidates ?? rows.filter((row) => !row.structuralOnly);
+  const newLeads = [];
+  const used = new Set();
+  for (const detail of details ?? []) {
+    if (typeof detail?.addr !== 'bigint' || detail.addr < 0n || used.has(detail.addr)) continue;
+    used.add(detail.addr);
+    const reason = { code, detail, points:0 };
+    const index = rows.findIndex((candidate) => candidate.addr === detail.addr);
+    if (index >= 0) {
+      const candidate = rows[index];
+      rows[index] = { ...candidate, reasons:[reason, ...(candidate.reasons || [])] };
+      continue;
+    }
+    newLeads.push({
+      addr:detail.addr, site:detail.site, name:symbols?.nameAt?.(detail.addr) ?? null,
+      score:0, stars:0, confidence:0, reasons:[reason], structuralOnly:true,
+    });
+    if (newLeads.length >= THRESHOLD_LEAD_LIMIT) break;
+  }
+  if (!used.size) return ranked;
+  const candidates = [...rows, ...newLeads];
+  return {
+    ...ranked, candidates, semanticCandidates:originalSemantic,
+    numericLeadCount:newLeads.length,
+  };
+}
 const SCHEDULER_PRIORITIES = new Set(['user-blocking', 'user-visible', 'background']);
 
 function abortError(signal, message = 'Investigation cancelled') {
@@ -921,7 +974,7 @@ export class InvestigationService {
     const generation = this.cacheGeneration;
     assertAnalysisBinding(this.app, context.binding);
     const rankingLimit = effectiveRankingLimit(options);
-    const ranked = rankCandidates({
+    let ranked = rankCandidates({
       goal,
       strings:context.strings,
       program:context.program,
@@ -933,6 +986,24 @@ export class InvestigationService {
       classOwners:context.cxxRtti?.byFunction ?? null,
       shapes:context.shapes,
     });
+    if (context.program && (goal?.id === 'level' || goal?.id === 'score')) {
+      try {
+        const input = await buildWasmAnalysisInputs(this.app, { signal:options.signal, fileBackedOnly:true });
+        if (/^arm64(?:e)?$/i.test(input.architecture ?? '') && input.codeBytes && input.textVa != null) {
+          const scan = { ...input, textLo:input.textVa, program:numericLeadProgram(context.program), signal:options.signal };
+          const anchors = await findThresholdCoefficients(scan);
+          abortIfNeeded(options.signal);
+          const details = goal.id === 'level' ? anchors : traceThresholdSources({ ...scan, anchors });
+          ranked = withNumericLeads(ranked, goal, details, rankingLimit, context.symbols);
+        }
+      } catch (error) {
+        recordFallback('investigation:threshold-shape-failed');
+        abortIfNeeded(options.signal);
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+      }
+      this.#syncEpoch();
+      assertAnalysisBinding(this.app, context.binding);
+    }
     const semanticCandidates = ranked.semanticCandidates ?? ranked.candidates;
     abortIfNeeded(options.signal);
     this.#syncPinSnapshot(context.snapshotId);
@@ -1146,4 +1217,4 @@ export function investigationServiceFor(app) {
   return service;
 }
 
-export const __investigationInternalsForTests = Object.freeze({ needsShapeEvidence, completenessFor, beats, regionForAddress, priorityOf, budgetConfig, budgetProfileCovers, captureAnalysisBinding, analysisBindingCurrent, typedRankedCandidates, pinCacheKey, pinRequestIdentity, pinRequestMatches });
+export const __investigationInternalsForTests = Object.freeze({ needsShapeEvidence, completenessFor, beats, regionForAddress, priorityOf, budgetConfig, budgetProfileCovers, captureAnalysisBinding, analysisBindingCurrent, typedRankedCandidates, pinCacheKey, pinRequestIdentity, pinRequestMatches, withNumericLeads, numericLeadProgram });

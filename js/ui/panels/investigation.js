@@ -35,6 +35,8 @@ const REASON_LABELS = {
   'caller-name':['呼び元の名前が一致', 'Caller name match'],
   'calls-match':['有力候補を呼ぶ', 'Calls a candidate'],
   'called-by-match':['有力候補から呼ばれる', 'Called by a candidate'],
+  'threshold-coefficient':['閾値表の係数から整数を計算（用途は未確認）', 'Computes an integer using a threshold-table coefficient (purpose unverified)'],
+  'threshold-input-return':['呼び出し後の結果レジスタが閾値表の検索キーになる（用途は未確認）', 'Result register after call feeds a threshold-table lookup (purpose unverified)'],
   'increase-shape':['加算して書き戻す形（対象は未特定）', 'Adds and writes back (target not identified)'],
   'crypto-const':['暗号定数を参照', 'References crypto constant'],
   'size-penalty':['関数が大きい', 'Large function'],
@@ -529,7 +531,8 @@ export function showCandidates(app, goal) {
     const rows = list();
     functionCandidates.forEach((candidate, idx) => {
       const reasons = formatCandidateReasons(candidate?.reasons, 2).join(' · ');
-      const rankTag = idx < 3 ? `#${idx + 1}` : '';
+      const rankTag = candidate.structuralOnly
+        ? pick('構造候補', 'Structural lead') : idx < 3 ? `#${idx + 1}` : '';
       rows.append(tapRow(`${rankTag ? `${rankTag} ` : ''}${functionLabel(app, candidate.addr)}`, {
         sub:[safeAddrHex(candidate.addr), reasons].filter(Boolean).join(' · '),
         right:'›',

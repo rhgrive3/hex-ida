@@ -1467,6 +1467,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/investigation-numeric-leads.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/io-probe.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -18891,6 +18896,16 @@
     {
       "path": "tests/test-viewer-priority-cancellation.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/threshold-coefficient.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/threshold-source.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     },
     {

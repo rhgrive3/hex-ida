@@ -221,7 +221,7 @@ function collectApisByFunc(program, symbols) {
  * Build WASM structural analysis inputs from `app` and optional overrides.
  *
  * @param {object} app
- * @param {{rttiOnly?: boolean, signal?: AbortSignal, region?: any, program?: any, symbols?: any, pointerFormat?: any}} [opts]
+ * @param {{rttiOnly?: boolean, fileBackedOnly?: boolean, signal?: AbortSignal, region?: any, program?: any, symbols?: any, pointerFormat?: any}} [opts]
  * @returns {Promise<{
  *   image: object | null,
  *   dataSections: Array<{ name: string, bytes: Uint8Array, va: bigint | null, scanVtables?: boolean }> | null,
@@ -240,6 +240,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
   const o = opts && typeof opts === 'object' ? opts : {};
   const signal = o.signal ?? null;
   const rttiOnly = o.rttiOnly === true;
+  const fileBackedOnly = o.fileBackedOnly === true;
   let dataSectionsTruncated = false;
 
   const slice = typeof app?.currentSlice === 'function' ? app.currentSlice() : null;
@@ -303,18 +304,18 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
   if (textHi == null && primaryVm != null && primarySz != null && primarySz > 0n) {
     textHi = primaryVm + primarySz;
   }
-  const textVa = primaryVm ?? textLo ?? null;
+  const textVa = fileBackedOnly ? primaryVm : (primaryVm ?? textLo ?? null);
 
   const apisByFunc = rttiOnly ? null : collectApisByFunc(o.program ?? app?.program ?? null, o.symbols ?? app?.symbols ?? null);
 
-  let image = app?.image ?? app?.backend?.image ?? null;
+  let image = fileBackedOnly ? null : (app?.image ?? app?.backend?.image ?? null);
   if (image && typeof image === 'object' && pointerFormat != null && toPositiveSafeInt(image.pointerFormat) == null) {
     image = { ...image, pointerFormat };
   }
-  let dataSections = Array.isArray(app?.dataSections) && app.dataSections.length > 0
+  let dataSections = !fileBackedOnly && Array.isArray(app?.dataSections) && app.dataSections.length > 0
     ? app.dataSections
     : null;
-  let codeBytes = rttiOnly ? null : (app?.codeBytes instanceof Uint8Array
+  let codeBytes = rttiOnly || fileBackedOnly ? null : (app?.codeBytes instanceof Uint8Array
     ? app.codeBytes
     : (primaryExec?.bytes instanceof Uint8Array ? primaryExec.bytes : null));
 
@@ -342,11 +343,16 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     sliceSizeBig = fileSizeBig > sliceOffsetBig ? (fileSizeBig - sliceOffsetBig) : 0n;
   }
 
+  const selectedSliceEnd = sliceOffsetBig + sliceSizeBig;
+  const liesInSelectedSlice = (offset, length) => offset >= sliceOffsetBig &&
+    offset + length <= selectedSliceEnd && offset + length <= fileSizeBig;
+
   const fileBackedRegions = regions.filter((r) => {
     if (!r || r.zerofill === true) return false;
     const sz = toBigIntOrNull(r.size);
     const foff = toBigIntOrNull(r.fileOffset ?? r.foff);
-    return sz != null && sz > 0n && foff != null;
+    return sz != null && sz > 0n && foff != null &&
+      (!fileBackedOnly || liesInSelectedSlice(foff, sz));
   });
 
   if (!image && fileBackedRegions.length > 0 && sliceSizeBig > 0n) {
@@ -381,7 +387,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
               fileSize: byteLen,
             });
 
-            if (isConstOrVtableDataSection(seg, sec) && byteLen >= 16) {
+            if (isConstOrVtableDataSection(seg, sec) && byteLen >= 16 && (!fileBackedOnly || r.write !== true)) {
               const cappedLen = Math.min(byteLen, MAX_SECTION_BYTES);
               builtDataSections.push({
                 name: displayName || sec,
@@ -401,7 +407,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
             dataSections = builtDataSections;
           }
 
-          if (!codeBytes && primaryExec) {
+          if (!codeBytes && primaryExec && (!fileBackedOnly || (primaryVm != null && fileBackedRegions.includes(primaryExec)))) {
             const absOff = toBigIntOrNull(primaryExec.fileOffset ?? primaryExec.foff);
             const szBig = toBigIntOrNull(primaryExec.size);
             if (absOff != null && szBig != null && absOff >= sliceOffsetBig) {
@@ -423,7 +429,7 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
       for (const r of fileBackedRegions) {
         const { seg, sec, displayName } = sectionNamesOf(r);
         const priority = sectionPackPriority(seg, sec);
-        if (priority < 0 || (rttiOnly && (sec.startsWith('__objc_') || sec.startsWith('__swift5_')))) continue;
+        if (priority < 0 || (fileBackedOnly && r.write === true) || (rttiOnly && (sec.startsWith('__objc_') || sec.startsWith('__swift5_')))) continue;
         const absOff = toSafeNonNegInt(toBigIntOrNull(r.fileOffset ?? r.foff));
         const rawLen = toSafeNonNegInt(toBigIntOrNull(r.size));
         if (absOff == null || rawLen == null || rawLen <= 0) continue;
@@ -496,7 +502,8 @@ export async function buildWasmAnalysisInputs(app, opts = {}) {
     }
   }
 
-  if (!rttiOnly && !codeBytes && primaryExec && !signal?.aborted) {
+  if (!rttiOnly && !codeBytes && primaryExec && !signal?.aborted &&
+      (!fileBackedOnly || (primaryVm != null && fileBackedRegions.includes(primaryExec)))) {
     const absOff = toSafeNonNegInt(toBigIntOrNull(primaryExec.fileOffset ?? primaryExec.foff));
     const rawLen = toSafeNonNegInt(toBigIntOrNull(primaryExec.size));
     if (absOff != null && rawLen != null && rawLen > 0) {
