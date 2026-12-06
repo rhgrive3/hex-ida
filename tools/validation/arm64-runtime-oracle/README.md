@@ -24,7 +24,10 @@ HEX_ORACLE_REQUIRE_PASS=1 node "$oracle" "$candidate" "$evidence"
 # The generated WASM and embedded JS remain in the disposable worktree.
 ```
 
-Set `HEX_ORACLE_PATTERN='^combo_'` to select a case-name regex and
+Set `HEX_ORACLE_PATTERN='^combo_'` to select a case-name regex (strict mode
+rejects filtered runs unless `HEX_ORACLE_ALLOW_FILTERED=1` is explicitly set;
+`HEX_ORACLE_REQUIRE_FULL_SUITE=1` always rejects filtered runs). Filtered
+runs never report `fullSuitePass=true`. Set
 `CC=clang` to override the host compiler. The ABI fixture wrapper compares
 raw 64-bit results, preserving integer sign/zero extension, signed zero and
 FMOV NaN payloads. Arithmetic-generated NaNs without a required payload
