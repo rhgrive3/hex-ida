@@ -148,10 +148,10 @@ jobs:
   # known-failing entries are reported but do not fail the job until their
   # `expires` date has passed; then they fail it.
   registry-pr-fast:
-    needs: registry-wasm
     name: registry pr-fast (${{ matrix.shard }}/4)
     # Metadata-only events cannot change test results of the same head.
     if: ${{ !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
+    needs: registry-wasm
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:

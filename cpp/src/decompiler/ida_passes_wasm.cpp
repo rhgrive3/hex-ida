@@ -1091,7 +1091,7 @@ static bool inner_has_float_literal_or_type(Str inner) {
   if (str_contains_word(inner, "double") || str_contains_word(inner, "float")) return true;
   for (uint32_t i = 0; i < inner.n; ++i) {
     char c = inner.p[i];
-    if (c == '"' || c == ''') {
+    if (c == '"' || c == '\'') {
       ++i;
       while (i < inner.n && inner.p[i] != c) {
         if (inner.p[i] == '\\' && i + 1 < inner.n) ++i;
@@ -1163,7 +1163,7 @@ static int32_t simplify_negations_impl(Str code, bool has_float_var, char* out_b
       int32_t depth = 0;
       for (uint32_t k = 0; k < inner.n; ++k) {
         char c = inner.p[k];
-        if (c == '"' || c == ''') {
+        if (c == '"' || c == '\'') {
           char q = c;
           ++k;
           while (k < inner.n) {
@@ -1185,7 +1185,7 @@ static int32_t simplify_negations_impl(Str code, bool has_float_var, char* out_b
             if (nxt == '&' || nxt == '=') { lower_prec = true; break; }
             int32_t p = static_cast<int32_t>(k) - 1;
             while (p >= 0 && is_ws(inner.p[p])) --p;
-            if (p >= 0 && (is_word(inner.p[p]) || inner.p[p] == ')' || inner.p[p] == ']' || inner.p[p] == '"' || inner.p[p] == ''')) {
+            if (p >= 0 && (is_word(inner.p[p]) || inner.p[p] == ')' || inner.p[p] == ']' || inner.p[p] == '"' || inner.p[p] == '\'')) {
               lower_prec = true;
               break;
             }
