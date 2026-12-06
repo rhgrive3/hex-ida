@@ -109,12 +109,46 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node tools/validation/red-main-freeze.mjs --mode history
 
+  # Source PRs cannot commit generated WASM (G-GENERATED). Build it once
+  # from the exact tested SHA so registry parity tests do not compare current
+  # JS against a stale embedded engine. The artifact is ephemeral.
+  registry-wasm:
+    name: Build exact-head registry WASM
+    if: ${{ !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Assert exact target SHA
+        env:
+          TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install WASM compiler and optimizer
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen
+      - name: Build current source WASM
+        run: PATH="/usr/lib/llvm-18/bin:$PATH" node scripts/build-wasm.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: registry-exact-head-wasm
+          path: wasm/hex_engine.wasm
+          if-no-files-found: error
+          retention-days: 1
+
   # Test registry: G-REGISTERED makes every test appear in tests/registry/*.json;
   # this job makes the pr-fast lane actually run (4,555 entries, ~11 min on one
   # 4-vCPU runner, so it is split into shards to stay inside 15 minutes).
   # known-failing entries are reported but do not fail the job until their
   # `expires` date has passed; then they fail it.
   registry-pr-fast:
+    needs: registry-wasm
     name: registry pr-fast (${{ matrix.shard }}/4)
     # Metadata-only events cannot change test results of the same head.
     if: ${{ !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
@@ -177,7 +211,13 @@ jobs:
             echo "LD_LLD=/usr/bin/ld.lld-18"
             echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
           } >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          name: registry-exact-head-wasm
+          path: ${{ runner.temp }}/registry-exact-head-wasm
       - name: Run registry lane pr-fast (shard ${{ matrix.shard }})
+        env:
+          HEX_TEST_STANDALONE_WASM: ${{ runner.temp }}/registry-exact-head-wasm/hex_engine.wasm
         run: node tools/validation/run-registry.mjs --lane pr-fast --shard ${{ matrix.shard }}/${{ strategy.job-total }} --json-out .cache/registry/pr-fast-${{ matrix.shard }}.json
       - name: Upload registry summary
         if: always()
