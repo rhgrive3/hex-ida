@@ -560,7 +560,10 @@ test('T5-01 & T5-14: investigation.js resolves report.goals (pinned/best) and fo
   const invSrc = fs.readFileSync(new URL('../js/ui/panels/investigation.js', import.meta.url), 'utf8');
   assert.match(invSrc, /const pin = item\?\.pinned \?\? item;/, 'T5-01 must unwrap item.pinned');
   assert.match(invSrc, /top\?\.addr \?\? item\?\.best\?\.addr/, 'T5-01 must fall back to item.best.addr');
-  assert.match(invSrc, /safeAddrHex\(candidate\?\.addr\)/, 'T5-14 must use safeAddrHex(candidate?.addr)');
+  // Candidate rows now reject invalid addresses before rendering, so the
+  // formatter can safely use the validated candidate's non-optional address.
+  assert.match(invSrc, /const functionCandidates = candidates\.filter\(\(candidate\) => navigableAddress\(candidate\?\.addr\) != null\);/, 'T5-14 must filter invalid candidate addresses');
+  assert.match(invSrc, /functionCandidates\.forEach\(\(candidate\) => \{[\s\S]*?sub:\[safeAddrHex\(candidate\.addr\), reasons\]/, 'T5-14 must format the validated candidate address safely');
   assert.ok(typeof showCandidates === 'function' && typeof showOverview === 'function');
   closeAllSheets();
 });
