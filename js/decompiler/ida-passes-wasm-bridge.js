@@ -20,7 +20,7 @@ export const HEX_IDA_INT_SIGNED               = 1 << 8;
 export const HEX_IDA_SUBST_SKIP_MEMBER = 1 << 0;
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+const textDecoder = new TextDecoder(), nameBytes = new Map(), encodeName = (s) => nameBytes.get(s) ?? (nameBytes.size > 65536 && nameBytes.clear(), nameBytes.set(s, textEncoder.encode(s)).get(s)); // reuse local-name bytes
 
 const getWasmExports = (opts = null, exportName = 'hex_ida_classify_expr') => sharedGetWasmExports('ida_passes', exportName, opts);
 
@@ -178,22 +178,22 @@ export function replaceIdentsWasm(code, map, opts = null) {
   const ex = getWasmExports(opts, 'hex_ida_subst_ident');
   if (!ex) return null;
   if (!code || !map || map.size === 0) return code;
+  if (map.size > 16) {
+    map = new Map([...new Set(String(code).match(/\w+/g))].filter((word) => map.has(word)).map((word) => [word, map.get(word)]));
+    if (map.size === 0) return code;
+  }
   try {
     const cb = textEncoder.encode(code);
     const pairCount = map.size;
-    const encPairs = new Array(pairCount);
+    const encPairs = [];
     let pairsBytes = 0;
     let maxGrowth = 1;
-    let idx = 0;
     for (const [from, to] of map.entries()) {
       const fb = textEncoder.encode(String(from));
       const tb = textEncoder.encode(String(to));
-      encPairs[idx++] = [fb, tb];
+      encPairs.push([fb, tb]);
       pairsBytes += fb.length + tb.length;
-      if (fb.length > 0) {
-        const g = Math.ceil(tb.length / fb.length);
-        if (g > maxGrowth) maxGrowth = g;
-      }
+      if (fb.length > 0) maxGrowth = Math.max(maxGrowth, Math.ceil(tb.length / fb.length));
     }
     const outCap = Math.min(512 * 1024, Math.max(cb.length * maxGrowth + 256, 512));
     ex.hex_engine_scratch_reset();
@@ -644,7 +644,7 @@ export function simplifyStatementWasm(code, ctx, opts = null) {
     let namesTotal = 0;
     if (ctx && ctx.types && typeof ctx.types.entries === 'function') {
       for (const [k, v] of ctx.types.entries()) {
-        const kb = textEncoder.encode(String(k));
+        const kb = encodeName(String(k));
         const ii = packIntInfoFast(v);
         const isFloat = v === 'float' || v === 'double';
         entries.push({ kb, ii, isFloat });

@@ -24,6 +24,7 @@ import {
   MAX_COMMENT_LENGTH,
   MAX_TYPE_LENGTH,
 } from './project/limits.js';
+import { recordFallback } from './core/wasm-telemetry.js';
 
 const PREFIX = 'hex.notes.';
 export const MAX_NOTES_BYTES = MAX_PROJECT_BYTES;   // 16 MiB（MAX_PROJECT_BYTES と統一）
@@ -50,7 +51,7 @@ function safeLocalStorage() {
 function nextNoteGeneration() {
   try {
     if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
-  } catch { /* deterministic fallback below keeps old browsers usable */ }
+  } catch { recordFallback('names:catch_L53'); /* deterministic fallback below keeps old browsers usable */ }
   noteGenerationCounter += 1;
   return `${Date.now().toString(36)}-${noteGenerationCounter.toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
@@ -97,7 +98,7 @@ function key(addr) {
         const parsed = BigInt(negative ? text.slice(1) : text);
         return (negative ? -parsed : parsed).toString();
       }
-    } catch { /* fall through: not an address */ }
+    } catch { recordFallback('names:catch_L100'); /* fall through: not an address */ }
     return '';
   }
   return '';
@@ -184,7 +185,7 @@ function noteSliceIdentityParts(file, fileInfo, sliceIndex) {
       if (offset >= 0n && size >= 0n && offset <= source.size && size <= source.size - offset) {
         sliceOffset = offset; sliceSize = size;
       }
-    } catch { /* invalid coordinates remain explicitly unbound */ }
+    } catch { recordFallback('names:catch_L187'); /* invalid coordinates remain explicitly unbound */ }
   }
   return {
     sourceSize:source.size.toString(),
@@ -391,16 +392,16 @@ export class NoteStore {
     if (this._disposed) return;
     this._disposed = true;
     if (this._windowObj && this._onStorage && typeof this._windowObj.removeEventListener === 'function') {
-      try { this._windowObj.removeEventListener('storage', this._onStorage); } catch { /* ignore */ }
+      try { this._windowObj.removeEventListener('storage', this._onStorage); } catch { recordFallback('names:catch_L394'); /* ignore */ }
     }
     if (this._channel) {
       if (this._onBroadcast && typeof this._channel.removeEventListener === 'function') {
-        try { this._channel.removeEventListener('message', this._onBroadcast); } catch { /* ignore */ }
+        try { this._channel.removeEventListener('message', this._onBroadcast); } catch { recordFallback('names:catch_L398'); /* ignore */ }
       } else if (this._channel.onmessage === this._onBroadcast) {
-        try { this._channel.onmessage = null; } catch { /* ignore */ }
+        try { this._channel.onmessage = null; } catch { recordFallback('names:catch_L400'); /* ignore */ }
       }
       if (this._ownsChannel && typeof this._channel.close === 'function') {
-        try { this._channel.close(); } catch { /* ignore */ }
+        try { this._channel.close(); } catch { recordFallback('names:catch_L403'); /* ignore */ }
       }
     }
     this._onStorage = null;
@@ -423,11 +424,11 @@ export class NoteStore {
     const event = { kind, detail, count: this.count, remote: kind === 'remote-sync' };
     if (typeof this.onChange === 'function') {
       try { this.onChange(event); }
-      catch { /* observer isolation */ }
+      catch { recordFallback('names:catch_L426'); /* observer isolation */ }
     }
     for (const fn of this._listeners) {
       try { fn(event); }
-      catch { /* observer isolation */ }
+      catch { recordFallback('names:catch_L430'); /* observer isolation */ }
     }
   }
 
@@ -465,7 +466,7 @@ export class NoteStore {
         storeId: this.id,
         ...payload,
       });
-    } catch { /* ignore cross-tab broadcast failure */ }
+    } catch { recordFallback('names:catch_L468'); /* ignore cross-tab broadcast failure */ }
   }
 
   _writePing(rev, idbRev = null) {
@@ -478,7 +479,7 @@ export class NoteStore {
         ...(Number.isFinite(idbRev) ? { idbRev } : {}),
         ts: Date.now(),
       }));
-    } catch { /* ping is best effort */ }
+    } catch { recordFallback('names:catch_L481'); /* ping is best effort */ }
   }
 
   _updateIdbRevision(revision) {
@@ -672,7 +673,7 @@ export class NoteStore {
       try {
         ping = JSON.parse(event.newValue);
         if (ping?.tabId === this._tabId) return;
-      } catch { /* treat as external ping */ }
+      } catch { recordFallback('names:catch_L675'); /* treat as external ping */ }
       if (this._useIdb) {
         if (ping && ping.idbRev != null && Number.isFinite(ping.idbRev) && ping.idbRev <= this._idbRevision) {
           return;
@@ -697,7 +698,7 @@ export class NoteStore {
         if (o.cleared === true && this._localDirty.size === 0) this.dirty = false;
         this._snapshotBytes = new TextEncoder().encode(event.newValue).byteLength;
         this._notifyChange('remote-sync', { op: o.cleared ? 'clear' : 'save', generation: o.generation || null });
-      } catch { /* ignore malformed remote event */ }
+      } catch { recordFallback('names:catch_L700'); /* ignore malformed remote event */ }
       return;
     }
     if (this._deltaPrefix && typeof changedKey === 'string' && changedKey.startsWith(this._deltaPrefix)) {
@@ -722,7 +723,7 @@ export class NoteStore {
           key: delta.key,
           value: delta.deleted ? null : String(delta.value ?? ''),
         });
-      } catch { /* ignore malformed remote delta */ }
+      } catch { recordFallback('names:catch_L725'); /* ignore malformed remote delta */ }
     }
   }
 
@@ -797,7 +798,7 @@ export class NoteStore {
             this._validatePayload(o);
             this._mergeRemoteSnapshot(o, { replace: Boolean(msg.replace) });
           }
-        } catch { /* ignore */ }
+        } catch { recordFallback('names:catch_L800'); /* ignore */ }
       }
       if (this._snapshotGeneration !== prevGeneration) {
         this._deltaBytes.clear();
@@ -1081,7 +1082,7 @@ export class NoteStore {
           const bytes = new TextEncoder().encode(raw).byteLength;
           this._deltaBytes.set(sk, bytes);
           this._deltaTotalBytes += bytes;
-        } catch { /* ignore */ }
+        } catch { recordFallback('names:catch_L1084'); /* ignore */ }
       }
       try {
         const delta = JSON.parse(raw);
@@ -1097,7 +1098,7 @@ export class NoteStore {
         } else {
           map.set(delta.key, String(delta.value ?? ''));
         }
-      } catch { /* ignore */ }
+      } catch { recordFallback('names:catch_L1100'); /* ignore */ }
     }
   }
 
@@ -1251,7 +1252,7 @@ export class NoteStore {
         for (const sk of discovered) {
           if (!keysToDelete.has(sk)) keysToDelete.set(sk, 0);
         }
-      } catch { /* fallback to tracked delta keys */ }
+      } catch { recordFallback('names:catch_L1254'); /* fallback to tracked delta keys */ }
     }
     for (const [storageKey, bytes] of keysToDelete) {
       try { storage?.removeItem(storageKey); }
@@ -1532,7 +1533,7 @@ export class NoteStore {
   nameEntries() {
     const out = [];
     for (const [k, v] of this.names) {
-      try { out.push({ addr: BigInt(k), name: v }); } catch { /* skip */ }
+      try { out.push({ addr: BigInt(k), name: v }); } catch { recordFallback('names:catch_L1535'); /* skip */ }
     }
     return out;
   }
