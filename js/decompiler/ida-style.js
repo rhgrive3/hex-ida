@@ -3061,8 +3061,7 @@ function structureGuardedCountdownLoops(out) {
   };
   const parseTy = (t) => (!t || /\bvolatile\b/.test(t)) ? null : { signed: !/\b(?:unsigned|uint\d+_t|uint64|size_t|uintptr_t)\b/.test(t), bits: /\b(?:int64_t|uint64_t|uint64|int64|size_t|ssize_t|uintptr_t|intptr_t|long)\b/.test(t) ? 64 : /\b(?:int16_t|uint16_t|short)\b/.test(t) ? 16 : /\b(?:int8_t|uint8_t|char)\b/.test(t) ? 8 : 32 };
   const fnTypesAt = (idx) => {
-    const map = new Map();
-    let sIdx = idx, eIdx = out.length;
+    const map = new Map(); let sIdx = idx, eIdx = out.length;
     while (sIdx > 0 && !(out[sIdx].indent === 0 && out[sIdx].code === '{')) sIdx--;
     for (let k = idx + 1; k < out.length; k++) if (out[k].indent === 0 && out[k].code === '}') { eIdx = k; break; }
     for (let k = Math.max(0, sIdx - 3); k < sIdx; k++) { const pm = /\(([^)]*)\)/.exec(out[k].code); if (pm) for (const a of pm[1].split(',')) { const am = /^\s*(.+?)\b([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(a.trim()); const ti = am && !am[1].includes('*') ? parseTy(am[1]) : null; if (ti) map.set(am[2], ti); } }
@@ -3107,28 +3106,20 @@ function structureGuardedCountdownLoops(out) {
       if (cl - w < 4) continue;
       const decRec = out[cl - 3], exitIfRec = out[cl - 2], retRec = out[cl - 1];
       if (decRec.indent !== ind + 1 || exitIfRec.indent !== ind + 1 || retRec.indent !== ind + 2 || !/^return\b/.test(retRec.code)) continue;
-      step = parseDec(decRec.code, V);
-      if (!(step > 0)) continue;
+      step = parseDec(decRec.code, V); if (!(step > 0)) continue;
       const exitM = new RegExp(`^if\\s*\\(\\s*(\\(\\s*(?:int32_t|int)\\s*\\)\\s*)?${V}\\s*(<|<=)\\s*(-?\\d+)\\s*\\)$`).exec(exitIfRec.code);
       if (!exitM) continue;
       castPrefix = exitM[1] ? exitM[1].replace(/\s+/g, '') : '';
-      boundLiteral = Number(exitM[3]);
-      B = exitM[2] === '<' ? boundLiteral : boundLiteral + 1;
+      boundLiteral = Number(exitM[3]); B = exitM[2] === '<' ? boundLiteral : boundLiteral + 1;
       innerEnd = cl - 3; exitRetRec = retRec;
     } else {
       if (cl - loopBodyStart < 1) continue;
-      const decRec = out[cl - 1];
-      if (decRec.indent !== ind + 1) continue;
-      step = parseDec(decRec.code, V);
-      if (!(step > 0)) continue;
-      const whileRe = isAllmanDo
-        ? new RegExp(`^while\\s*\\(\\s*(\\(\\s*(?:int32_t|int)\\s*\\)\\s*)?${V}\\s*(>=|>)\\s*(-?\\d+)\\s*\\);$`)
-        : new RegExp(`^\\}\\s*while\\s*\\(\\s*(\\(\\s*(?:int32_t|int)\\s*\\)\\s*)?${V}\\s*(>=|>)\\s*(-?\\d+)\\s*\\);$`);
-      const whileM = whileRe.exec(out[whileRecIdx].code);
+      const decRec = out[cl - 1]; if (decRec.indent !== ind + 1) continue;
+      step = parseDec(decRec.code, V); if (!(step > 0)) continue;
+      const whileM = new RegExp(`^${isAllmanDo ? '' : '\\}\\s*'}while\\s*\\(\\s*(\\(\\s*(?:int32_t|int)\\s*\\)\\s*)?${V}\\s*(>=|>)\\s*(-?\\d+)\\s*\\);$`).exec(out[whileRecIdx].code);
       if (!whileM) continue;
       castPrefix = whileM[1] ? whileM[1].replace(/\s+/g, '') : '';
-      boundLiteral = Number(whileM[3]);
-      B = whileM[2] === '>=' ? boundLiteral : boundLiteral + 1;
+      boundLiteral = Number(whileM[3]); B = whileM[2] === '>=' ? boundLiteral : boundLiteral + 1;
       innerEnd = cl - 1;
     }
 
@@ -3136,21 +3127,15 @@ function structureGuardedCountdownLoops(out) {
     const { map: tyMap, sIdx, eIdx } = fnTypesAt(w), tx = tyMap.get(X), tv = tyMap.get(V), gCast = /\(\s*(?:int32_t|int)\s*\)/.test(guardIf.code);
     if (!tx || !tv || tx.signed !== tv.signed || tx.bits !== tv.bits || (C > 0 && !tx.signed) || (gCast || tx.signed) !== (Boolean(castPrefix) || tv.signed) || (gCast ? 32 : tx.bits) !== (castPrefix ? 32 : tv.bits)) continue;
     // C's unsigned conversion makes > -1 inequivalent to >= 0.
-    const guardLiteral = Number(guardM[3]);
-    if (![guardLiteral, boundLiteral, G, B, C, step].every(Number.isSafeInteger)) continue;
+    const guardLiteral = Number(guardM[3]); if (![guardLiteral, boundLiteral, G, B, C, step].every(Number.isSafeInteger)) continue;
     const effectiveUnsigned = !castPrefix && !tv.signed && tv.bits >= 32;
-    if (effectiveUnsigned && (guardLiteral < 0 || boundLiteral < 0 ||
-        guardLiteral > 0x7fffffff || boundLiteral > 0x7fffffff ||
-        G > 0x7fffffff || B > 0x7fffffff)) continue;
-    const addrRe = new RegExp(`&\\s*${V}\\b`);
-    let safe = true;
+    if (effectiveUnsigned && (guardLiteral < 0 || boundLiteral < 0 || [guardLiteral, boundLiteral, G, B].some((n) => n > 0x7fffffff))) continue;
+    const addrRe = new RegExp(`&\\s*${V}\\b`); let safe = true;
     for (let k = sIdx; k < eIdx && safe; k++) if (!out[k].removed && addrRe.test(out[k].code)) safe = false;
     for (let k = loopBodyStart; k < innerEnd && safe; k++) { const r = out[k]; if (!r.blank && !r.removed && (/\b(?:continue|break|goto)\b/.test(r.code) || writesAnywhere(r.code, V))) safe = false; }
     if (!safe) continue;
-
     initRec.removed = true;
-    const spaced = /^if\s*\(\s/.test(guardIf.code);
-    const forHeader = spaced ? `for ( ${V} = ${initRaw}; ${castPrefix}${V} >= ${B}; ${V} -= ${step} )` : `for (${V} = ${initRaw}; ${castPrefix}${V} >= ${B}; ${V} -= ${step})`;
+    const forHeader = /^if\s*\(\s/.test(guardIf.code) ? `for ( ${V} = ${initRaw}; ${castPrefix}${V} >= ${B}; ${V} -= ${step} )` : `for (${V} = ${initRaw}; ${castPrefix}${V} >= ${B}; ${V} -= ${step})`;
     if (isAllmanDo) {
       head.code = forHeader; out[cl - 1].removed = true; out[whileRecIdx].removed = true; w = whileRecIdx;
     } else {
@@ -3957,8 +3942,7 @@ function idaStyleCore(lines, options) {
     : options;
   let wasmInputLines = lines;
   if (!hasAllmanStateMachine && rawLinesArr.some((l) => lineText(l).includes('__hex_stack_frame')) && rawLinesArr.some((l) => /\blocal_sp_[0-9A-Fa-f]+\b/.test(lineText(l)))) {
-    const preObj = lines.some((x) => x !== null && typeof x === 'object');
-    const preIndent = preObj ? 4 : detectIndentUnit(lines);
+    const preObj = lines.some((x) => x !== null && typeof x === 'object'), preIndent = preObj ? 4 : detectIndentUnit(lines);
     const preRecs = lines.map((l) => recFromLine(l, preIndent));
     const pSig = findSignature(preRecs);
     let pOpen = pSig >= 0 ? (preRecs[pSig].code.trimEnd().endsWith('{') ? pSig : pSig + 1) : -1;
@@ -4004,10 +3988,8 @@ function idaStyleCore(lines, options) {
       if (Array.isArray(infOut)) outWasm = infOut;
     }
     if (Array.isArray(outWasm) && options?.structure !== false && outWasm.some((l) => /^\s*do(?:\s*\{)?\s*$/.test(lineText(l)))) {
-      const postObj = outWasm.some((x) => x !== null && typeof x === 'object');
-      const postIndent = postObj ? 4 : detectIndentUnit(outWasm);
-      const postRecs = outWasm.map((l) => recFromLine(l, postIndent));
-      const structuredPost = structureGuardedCountdownLoops(postRecs);
+      const postObj = outWasm.some((x) => x !== null && typeof x === 'object'), postIndent = postObj ? 4 : detectIndentUnit(outWasm);
+      const postRecs = outWasm.map((l) => recFromLine(l, postIndent)), structuredPost = structureGuardedCountdownLoops(postRecs);
       if (structuredPost.length !== postRecs.length || structuredPost.some((r, idx) => r !== postRecs[idx])) outWasm = structuredPost.map((r) => recToLine(r, postObj));
     }
     return outWasm;
