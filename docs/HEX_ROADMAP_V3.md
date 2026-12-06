@@ -15,6 +15,8 @@
 
 ## 0. 何が起きたか（確認済みの事実）
 
+> 2026-12-05 の時点で、どの指摘が直ったか: [`docs/HEX_ROADMAP_V3_AUDIT_STATUS.md`](HEX_ROADMAP_V3_AUDIT_STATUS.md)（main @ `9714513d0`）。
+
 監査は 6 体のサブエージェント（並列）と、親による再確認で行った。数字は再現できる（スクリプトとデータは §8）。
 
 ### 0.1 ARM64 デコンパイラの本番出力が壊れた
@@ -128,6 +130,7 @@
 ### D-5: `js/decompiler/` を凍結する
 
 - 行数を増やさない（ラチェット）。新しい型推論やテキスト書き換えは C++（SSA の段）に入れる。例外は WO-1 のリードが台帳に理由を書いたものだけ。
+- `npm run decompiler-freeze:test`（`tools/validation/decompiler-freeze.mjs`）で強制する: 合計・ファイルごとの行数の増加と新しいファイルで失敗。例外は `tools/validation/decompiler-freeze-baseline.json` の `exceptions`（理由と owner が必須）。
 
 ### D-6: main が赤い間は、main を直す PR だけをマージする
 
