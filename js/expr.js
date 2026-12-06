@@ -1685,6 +1685,17 @@ function dropSignExt(n) {
 function asMagicDivision(inner, shift, op) {
   const kind = op || 'sdiv';
   if (!inner) return null;
+  /*
+   * A signed sign-fixed quotient equals truncating division only if the magic
+   * overshoots 2^(width+shift) by a small positive amount. An exact product
+   * (delta 0) adds 1 for negative multiples; a large delta crosses the next integer.
+   */
+  const signedRoundingOk = (m, d, width, s) => {
+    if (kind !== 'sdiv') return true;
+    const p = 1n << (BigInt(width) + BigInt(s));
+    const delta = m * d - p;
+    return delta > 0n && delta * (1n << BigInt(width - 1)) < p;
+  };
 
   // smulh(n, M) [+ n]
   let core = inner, plusSelf = false;
@@ -1704,6 +1715,7 @@ function asMagicDivision(inner, shift, op) {
       if (m < 0n) m = BigInt.asUintN(64, m);
     } else if (m < 0n) return null;
     const d = divisorFromMagic(m, shift, 64);
+    if (d && !plusSelf && !signedRoundingOk(m, d, 64, shift)) return null;
     return d ? bin(kind, hi.n, constNode(d), 64) : null;
   }
 
@@ -1713,12 +1725,12 @@ function asMagicDivision(inner, shift, op) {
     const n = core.a;
     if (c != null && c > 0n) {
       const d = divisorFromMagic(c, shift - 32n, 32);
-      if (d) return bin(kind, n, constNode(d), 64);
+      if (d && signedRoundingOk(c, d, 32, shift - 32n)) return bin(kind, n, constNode(d), 64);
     }
     const c2 = constOf(core.a);
     if (c2 != null && c2 > 0n) {
       const d = divisorFromMagic(c2, shift - 32n, 32);
-      if (d) return bin(kind, core.b, constNode(d), 64);
+      if (d && signedRoundingOk(c2, d, 32, shift - 32n)) return bin(kind, core.b, constNode(d), 64);
     }
   }
   return null;

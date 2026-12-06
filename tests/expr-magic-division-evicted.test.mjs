@@ -78,3 +78,18 @@ test('a 32-bit sign fix folds when the W-register shift was cut for size', () =>
   const text = render(out.k === 'reg' && out.cutDef ? out.cutDef : out);
   assert.match(text, /\/ 1000\b/, text);
 });
+
+test('an exact power-of-two product is not read as a signed division', () => {
+  // 0x40000000 with total shift 33: for w8 = -8 the code gives 0, but w8 / 8 is -1.
+  for (const n of [0, 8]) {
+    const pre = Array.from({ length: n }, (_, i) => `add w8, w8, w${1 + (i % 7)}`);
+    const model = modelOf([
+      ...pre,
+      'mov w10, #0x40000000', 'smull x9, w8, w10',
+      'lsr x10, x9, #63', 'lsr x9, x9, #32', 'asr w9, w9, #1', 'add w0, w9, w10', 'ret',
+    ]);
+    const out = buildValues(model).defs.get(n + 5).x0;
+    const text = render(out.k === 'reg' && out.cutDef ? out.cutDef : out);
+    assert.doesNotMatch(text, /\/ 8\b/, `adds=${n}: ${text}`);
+  }
+});
