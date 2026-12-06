@@ -729,6 +729,29 @@ static void test_advsimd_copy_reserved_sizes() {
     check(word, true);
 }
 
+static void test_rescued_decode_fields() {
+  const DecInsn cc = must_decode(0xFA490140u);
+  const DecInsn cm = must_decode(0x3A451824u);
+  const DecInsn um = must_decode(0x0E0C3C08u);
+  const DecInsn ins = must_decode(0x4E0A1D20u);
+  const DecInsn ie = must_decode(0x6E0C6441u);
+  const DecInsn ie_ignored_bits = must_decode(0x6E0C6C41u);
+  const DecInsn upper_in = must_decode(0x9EAF00A0u);
+  const DecInsn upper_out = must_decode(0x9EAE0066u);
+  if (cc.kind != DEC_CCMP_REG || cc.width != 64u || cc.rn != 10u || cc.rm != 9u ||
+      cc.subop != 0u || cc.aux != 0u ||
+      cm.kind != DEC_CCMP_IMM || cm.width != 32u || cm.imm_u != 5u ||
+      cm.subop != 1u || cm.aux != 4u || !(cm.flags & DEC_FLAG_INVERT_RM) ||
+      um.kind != DEC_SIMD_UMOV || um.aux != 32u || um.aux2 != 32u ||
+      ins.kind != DEC_SIMD_INS_GP || ins.aux != 16u || ins.aux2 != 32u ||
+      ie.kind != DEC_SIMD_INS_ELEM || ie.aux != 32u || ie.aux2 != 32u || ie.imm_u != 96u ||
+      ie_ignored_bits.imm_u != ie.imm_u ||
+      upper_in.kind != DEC_SIMD_INS_GP || upper_in.aux2 != 64u || upper_in.rn != 5u ||
+      upper_out.kind != DEC_SIMD_UMOV || upper_out.aux2 != 64u || upper_out.rn != 3u)
+    std::abort();
+  must_reject(0xFA490150u);
+}
+
 static void test_barrier_decode() {
   const DecInsn dmb = must_decode(0xD50339BFu);
   const DecInsn dsb = must_decode(0xD5033F9Fu);
@@ -752,6 +775,7 @@ static void test_fixed_point_inverse_decode() {
 }
 
 int main() {
+  test_rescued_decode_fields();
   test_barrier_decode();
   test_fixed_point_inverse_decode();
   test_advsimd_copy_reserved_sizes();

@@ -153,7 +153,9 @@ inline uint64_t mask_bits_u64(uint64_t v, uint8_t width) {
 }
 
 inline bool is_sp_phi_or_copy_width(const IrInst& ins) {
-  return ins.width == 64u || ins.reg_class == REG_CLASS_SP;
+  // WSP zero-extends the 32-bit result and cannot preserve an affine
+  // relationship to the 64-bit entry SP, even for a zero immediate.
+  return ins.width == 64u;
 }
 
 inline bool sp_addsub_shape(const IrInst& ins,

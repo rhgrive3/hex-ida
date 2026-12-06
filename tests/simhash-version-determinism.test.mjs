@@ -54,11 +54,13 @@ test('JS engine mode is 100% deterministic regardless of prior WASM loads or ins
   assert.equal(jsPure.valid, true);
   assert.equal(jsPure.simhashVersion, DEFAULT_JS_SIMHASH_VERSION);
 
-  // 2. Load bundled WASM (v0) and run WASM fingerprint
+  // 2. Load the bundled WASM (legacy or regenerated) and compare its version.
   await initHexEngineWasmAsync();
   const wasmReal = fingerprintArm64Func(bytes, { engine: 'wasm' });
   assert.equal(wasmReal.engine, 'wasm');
-  assert.equal(wasmReal.simhashVersion, 0);
+  assert.ok([0, 1].includes(wasmReal.simhashVersion));
+  const jsMatching = fingerprintArm64Func(bytes, { engine: 'js', simhashVersion: wasmReal.simhashVersion });
+  assert.equal(wasmReal.simhash, jsMatching.simhash);
 
   const jsAfterRealWasm = fingerprintArm64Func(bytes, { engine: 'js' });
   assert.equal(jsAfterRealWasm.simhash, jsPure.simhash);
@@ -69,6 +71,13 @@ test('JS engine mode is 100% deterministic regardless of prior WASM loads or ins
   const wasmMockV1 = fingerprintArm64Func(bytes, { engine: 'wasm', wasmExports: mockV1 });
   assert.equal(wasmMockV1.engine, 'wasm');
   assert.equal(wasmMockV1.simhashVersion, 1);
+
+  const failingV1 = makeMockWasmExports({ versionExport: 2 });
+  failingV1.hex_fingerprint_arm64_func = () => 0;
+  const fallbackV1 = fingerprintArm64Func(bytes, { engine: 'wasm', wasmExports: failingV1 });
+  assert.equal(fallbackV1.engine, 'js');
+  assert.equal(fallbackV1.simhashVersion, 1);
+  assert.equal(fallbackV1.simhash, fingerprintArm64Func(bytes, { engine: 'js', simhashVersion: 1 }).simhash);
 
   // JS mode MUST NOT change after v1 WASM was loaded!
   const jsAfterMockV1 = fingerprintArm64Func(bytes, { engine: 'js' });

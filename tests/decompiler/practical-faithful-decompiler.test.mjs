@@ -11,6 +11,7 @@ import { decompile as legacyDecompile } from '../../js/decompile-legacy.js';
 import { lowerArm64RawAssembly } from '../../js/decompiler/arm64-extra-semantics.js';
 import { decompileSemantic } from '../../js/decompiler/semantic.js';
 import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
+import { withholdUnmodeledArm64SimdConversion } from '../../js/analysis/arm64-simd-conversion-publication.js';
 
 function modelOf(rows, { name = 'fixture', base = 0x10000n } = {}) {
   const raw = rows.map((entry, row) => ({
@@ -402,4 +403,26 @@ test('6. decompile-legacy upgrades stack slots used in pointer dereferences from
   const text = out.lines.map((l) => l.text).join('\n');
   assert.doesNotMatch(text, /^\s*double\s+.*var_0\b/m);
   assert.match(text, /\buint64\b.*var_0\b/);
+});
+
+// A64 words independently assembled with Clang; preserve the GP-source path.
+test('JS publication rejects fixed-point and half-precision scalar SIMD integer conversions', () => {
+  const result = { pseudocode: 'float f(void) { return 1; }', completeness: 'complete' };
+  const reject = (row) => {
+    const out = withholdUnmodeledArm64SimdConversion(result, [row], 'arm64');
+    assert.equal(out.completeness, 'unsupported');
+    assert.equal(out.pseudocode, '');
+    assert.ok(out.lossReasons.includes('unmodeled-arm64-simd-int-to-fp'));
+  };
+  for (const word of [0x5e21d820, 0x7e61d820, 0x5f3fe420, 0x7f60e420, 0x5e79d820, 0x7f10e420]) {
+    reject({ word });
+    reject({ encodingWord: word });
+    reject({ rawBytes: [word & 255, (word >>> 8) & 255, (word >>> 16) & 255, word >>> 24] });
+  }
+  reject({ mn: 'scvtf', ops: 's0, s1, #1' });
+  reject({ mn: 'ucvtf', ops: 'h0, h1, #0x10' });
+  reject({ mn: 'scvtf', ops: [{ k:'reg', cls:'fp', bits:32 }, { k:'reg', cls:'fp', bits:32 }, { k:'imm', value:1 }] });
+  for (const row of [{word:0x1e02fc20}, {word:0x9e438020}, {word:0x5f00e420}, {mn:'scvtf',ops:'s0, w1, #1'}]) {
+    assert.equal(withholdUnmodeledArm64SimdConversion(result, [row], 'arm64'), result);
+  }
 });

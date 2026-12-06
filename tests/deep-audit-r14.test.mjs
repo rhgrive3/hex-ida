@@ -94,7 +94,7 @@ test('R14-T03-1: WASM C++ abi_param_scanner & func_fingerprint parity on unalloc
 
   // Fingerprint histogram: unallocated opc=3 must NOT increment LOAD bucket (WASM & JS parity)
   const fpUnallocWasm = fingerprintArm64Func(bytesUnalloc, { engine: 'wasm' });
-  const fpUnallocJs = fingerprintArm64Func(bytesUnalloc, { engine: 'js' });
+  const fpUnallocJs = fingerprintArm64Func(bytesUnalloc, { engine: 'js', simhashVersion: fpUnallocWasm.simhashVersion });
   const fpValidWasm = fingerprintArm64Func(bytesValid, { engine: 'wasm' });
   assert.equal(fpUnallocWasm.engine, 'wasm');
   assert.equal(fpUnallocWasm.simhash, fpUnallocJs.simhash);

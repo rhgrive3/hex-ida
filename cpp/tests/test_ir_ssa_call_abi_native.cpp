@@ -1723,7 +1723,46 @@ static void test_dynamic_sp_relative_offsets() {
   }
 }
 
+static void test_entry_sp_narrowing_offsets() {
+  IrInst inst[7]{};
+  for (auto& i : inst) {
+    i.op = OP_PARAM;
+    i.width = 64u;
+    i.reg_class = REG_CLASS_GP;
+    i.src0 = i.src1 = i.src2 = kNoVal;
+  }
+  inst[0].reg_class = REG_CLASS_SP;
+  inst[0].slot = kSlotSP;
+  inst[1].op = OP_CONST;
+  inst[1].imm = 16u;
+  inst[2].op = OP_SUB; inst[2].src0 = 0u; inst[2].src1 = 1u;
+  inst[2].reg_class = REG_CLASS_SP;
+  inst[3] = inst[2]; inst[3].width = 32u;
+  inst[4].op = OP_COPY; inst[4].src0 = 0u;
+  inst[4].reg_class = REG_CLASS_SP; inst[4].width = 32u;
+  inst[5].op = OP_ADD; inst[5].src0 = 3u; inst[5].src1 = 1u;
+  inst[5].reg_class = REG_CLASS_SP;
+  inst[6].op = OP_ADD; inst[6].src0 = 2u; inst[6].src1 = 1u;
+  inst[6].reg_class = REG_CLASS_SP;
+  hex::Arena out, scratch;
+  out.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  SpOffsetTable table{};
+  int64_t delta = 123;
+  if (!compute_sp_offsets(out, scratch, inst, 7u, nullptr, 0u, &table) ||
+      !table.has_offset(2u) || table.offset[2u] != -16 ||
+      !table.has_offset(6u) || table.offset[6u] != 0 ||
+      table.has_offset(3u) || table.has_offset(4u) || table.has_offset(5u) ||
+      table.relative_offset(inst, 2u, 3u, &delta) || delta != 123 ||
+      !table.relative_offset(inst, 5u, 3u, &delta) || delta != 16) {
+    std::fprintf(stderr, "entry SP narrowing offset regression\n");
+    std::abort();
+  }
+  ++g_checks;
+}
+
 int main() {
+  test_entry_sp_narrowing_offsets();
   test_dynamic_sp_relative_offsets();
   test_saved_value_reloaded_after_call_is_not_stack_arg();
   test_callee_saved_spill_marking();

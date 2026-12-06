@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 #include "../include/hex_abi.hpp"
 #include "../src/decompiler/ir/arm64_decode.hpp"
@@ -823,7 +824,113 @@ static void test_scalar_advsimd_fabd_and_cvt_ssa() {
   }
 }
 
+// Adapted from #9995: exercise semantics rather than obsolete decoder enums
+// or exact optimized expression shapes. Keep checks active under NDEBUG.
+static void test_rescued_instruction_ssa() {
+  const auto require = [](bool ok) {
+    if (!ok) {
+      std::fputs("rescued instruction SSA regression failed\n", stderr);
+      std::abort();
+    }
+  };
+  const auto build = [&](const uint32_t* words, uint32_t count, bool optimize) {
+    hex::Arena arena;
+    arena.init_fixed(g_buf1, sizeof(g_buf1));
+    SsaBuildOptions opts{};
+    opts.run_optimize = optimize;
+    SsaFunction fn{};
+    require(build_and_optimize_arm64_ssa(arena, words, count, kBase, &opts, &fn) == HEX_OK);
+    return fn;
+  };
+  const auto has = [](const SsaFunction& fn, IrOp op, int subop = -1) {
+    for (uint32_t i = 0; i < fn.num_insts; ++i)
+      if (!fn.insts[i].dead && fn.insts[i].op == op &&
+          (subop < 0 || fn.insts[i].subop == subop)) return true;
+    return false;
+  };
+  const uint32_t ret = enc_ret();
+  {
+    // Conditional comparison consumes previous flags and supplies its own NZCV fallback.
+    const uint32_t words[] = {0xeb01001fu, 0xfa430044u, 0x54000061u,
+                              0xd2800020u, ret, 0xd2800040u, ret};
+    const SsaFunction fn = build(words, 7u, false);
+    bool found = false;
+    for (uint32_t i = 0; i < fn.num_insts; ++i) {
+      const IrInst& cc = fn.insts[i];
+      if (cc.op != OP_FLAG_CCMP || cc.dead) continue;
+      require(cc.src0 < fn.num_insts && cc.src1 < fn.num_insts && cc.src2 < fn.num_insts);
+      require(fn.insts[cc.src0].op == OP_FLAG_SUB && fn.insts[cc.src1].op == OP_FLAG_SUB);
+      require(fn.insts[cc.src2].op == OP_CONST && fn.insts[cc.src2].imm == 4u);
+      found = true;
+    }
+    require(found);
+  }
+  {
+    // The flag slot must merge the comparison on only one incoming path.
+    const uint32_t words[] = {0xeb01001fu, 0x54000042u, 0xfa433848u, 0x54000060u,
+                              0xd2800020u, ret, 0xd2800040u, ret};
+    const SsaFunction fn = build(words, 8u, false);
+    bool found = false;
+    for (uint32_t i = 0; i < fn.num_insts; ++i) {
+      const IrInst& phi = fn.insts[i];
+      if (phi.op != OP_PHI || phi.slot != kSlotFlags || phi.phi_cnt != 2u) continue;
+      require(phi.phi_off + phi.phi_cnt <= fn.num_phi_args);
+      bool comparison = false, conditional = false;
+      for (uint32_t j = 0; j < phi.phi_cnt; ++j) {
+        const uint32_t value = fn.phi_args[phi.phi_off + j].val;
+        require(value < fn.num_insts);
+        comparison |= fn.insts[value].op == OP_FLAG_SUB;
+        conditional |= fn.insts[value].op == OP_FLAG_CCMP;
+      }
+      found |= comparison && conditional;
+    }
+    require(found);
+  }
+  {
+    const uint32_t words[] = {0x9b227c20u, ret};
+    const SsaFunction fn = build(words, 2u, false);
+    require(has(fn, OP_MUL) && has(fn, OP_SEXT));
+  }
+  {
+    const uint32_t words[] = {0x9ba20c20u, ret};
+    const SsaFunction fn = build(words, 2u, false);
+    require(has(fn, OP_MUL) && has(fn, OP_ZEXT) && has(fn, OP_ADD));
+  }
+  {
+    const uint32_t words[] = {0x9b427c20u, ret};
+    require(has(build(words, 2u, false), OP_MULH, 2));
+    const uint32_t unsigned_words[] = {0x9bc27c20u, ret};
+    require(has(build(unsigned_words, 2u, false), OP_MULH, 1));
+  }
+  {
+    const uint32_t words[] = {0x9eaf0000u, 0x9eae0000u, ret};
+    const SsaFunction fn = build(words, 3u, true);
+    require(has(fn, OP_NEON_INTRINSIC, IR_NEON_UMOV_PROVEN_GP));
+    require(!has(fn, OP_NEON_INTRINSIC, IR_NEON_INS_GP));
+  }
+  {
+    const uint32_t words[] = {0x1e18e000u, ret};
+    const SsaFunction fn = build(words, 2u, false);
+    require(has(fn, OP_FP_MUL) && has(fn, OP_FP_FCVTZS));
+  }
+  {
+    const uint32_t words[] = {0xd50339bfu, 0xf9400020u, ret};
+    const SsaFunction fn = build(words, 3u, false);
+    bool found = false;
+    for (uint32_t i = 0; i < fn.num_insts; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (ins.op != OP_MEM_LOAD || ins.mem_token >= fn.num_insts) continue;
+      const IrInst& barrier = fn.insts[ins.mem_token];
+      found |= barrier.op == OP_SYS_INTRINSIC && barrier.subop == IR_SYS_BARRIER &&
+               barrier.imm == 0xd50339bfULL;
+    }
+    require(found);
+  }
+  ++g_checks;
+}
+
 int main() {
+  test_rescued_instruction_ssa();
   test_straightline_alu_and_opt();
   test_branch_and_loop();
   test_irreducible_cfg_two_entry_loop();
