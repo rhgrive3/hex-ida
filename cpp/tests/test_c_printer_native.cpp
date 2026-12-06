@@ -810,6 +810,11 @@ static void test_non_c11_main_signature_renamed_and_valid_main_preserved() {
 }
 
 int main() {
+  // Aggregate widths must not truncate to 8 bits.
+  static_assert(CType::custom(hex::StringView("ret"), 192u).width_bits == 192u);
+  static_assert(CType::custom(hex::StringView("ret"), 256u).width_bits == 256u);
+  static_assert(CType::custom(hex::StringView("ret"), 384u).width_bits == 384u);
+  static_assert(CType::custom(hex::StringView("ret"), 512u).width_bits == 512u);
   test_minimal_parens_and_casts();
   test_decl_aggregation_indent_and_linemap();
   test_two_run_byte_determinism();

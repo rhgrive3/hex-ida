@@ -489,16 +489,16 @@ static inline CType ret_struct_ctype(CallReturnPlanKind kind, uint8_t count, uin
     if (count == 4u) { *out_bit = kRetTypedefF32x4; return CType::custom(hex::StringView("hex_ret_f32x4_t", 15u), 128u); }
   } else if (kind == kRetPlanHfaF64) {
     if (count == 2u) { *out_bit = kRetTypedefF64x2; return CType::custom(hex::StringView("hex_ret_f64x2_t", 15u), 128u); }
-    if (count == 3u) { *out_bit = kRetTypedefF64x3; return CType::custom(hex::StringView("hex_ret_f64x3_t", 15u), 128u); }
-    if (count == 4u) { *out_bit = kRetTypedefF64x4; return CType::custom(hex::StringView("hex_ret_f64x4_t", 15u), 128u); }
+    if (count == 3u) { *out_bit = kRetTypedefF64x3; return CType::custom(hex::StringView("hex_ret_f64x3_t", 15u), 192u); }
+    if (count == 4u) { *out_bit = kRetTypedefF64x4; return CType::custom(hex::StringView("hex_ret_f64x4_t", 15u), 256u); }
   } else if (kind == kRetPlanGpMulti) {
     if (count == 2u) { *out_bit = kRetTypedefGp2; return CType::custom(hex::StringView("hex_ret_gp2_t", 13u), 128u); }
-    if (count == 3u) { *out_bit = kRetTypedefGp3; return CType::custom(hex::StringView("hex_ret_gp3_t", 13u), 128u); }
-    if (count == 4u) { *out_bit = kRetTypedefGp4; return CType::custom(hex::StringView("hex_ret_gp4_t", 13u), 128u); }
+    if (count == 3u) { *out_bit = kRetTypedefGp3; return CType::custom(hex::StringView("hex_ret_gp3_t", 13u), 192u); }
+    if (count == 4u) { *out_bit = kRetTypedefGp4; return CType::custom(hex::StringView("hex_ret_gp4_t", 13u), 256u); }
   } else if (kind == kRetPlanHvaV128) {
-    if (count == 2u) { *out_bit = kRetTypedefV128x2; return CType::custom(hex::StringView("hex_ret_v128x2_t", 16u), 128u); }
-    if (count == 3u) { *out_bit = kRetTypedefV128x3; return CType::custom(hex::StringView("hex_ret_v128x3_t", 16u), 128u); }
-    if (count == 4u) { *out_bit = kRetTypedefV128x4; return CType::custom(hex::StringView("hex_ret_v128x4_t", 16u), 128u); }
+    if (count == 2u) { *out_bit = kRetTypedefV128x2; return CType::custom(hex::StringView("hex_ret_v128x2_t", 16u), 256u); }
+    if (count == 3u) { *out_bit = kRetTypedefV128x3; return CType::custom(hex::StringView("hex_ret_v128x3_t", 16u), 384u); }
+    if (count == 4u) { *out_bit = kRetTypedefV128x4; return CType::custom(hex::StringView("hex_ret_v128x4_t", 16u), 512u); }
   }
   *out_bit = 0u;
   return CType::unknown();
