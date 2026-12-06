@@ -10,6 +10,8 @@ import { makePinpointAnalyzer } from '../ui/pinpoint-runtime.js';
 import { autoAnalyze } from '../auto.js';
 import { cxxMemberIndexForApp } from './query/app-adapter.js';
 import { buildWasmAnalysisInputs } from './wasm-input-builder.js';
+import { collectInvestigationRtti } from './investigation-rtti.js';
+import { recordFallback } from '../core/wasm-telemetry.js';
 
 const SERVICES = new WeakMap();
 const SCHEDULER_PRIORITIES = new Set(['user-blocking', 'user-visible', 'background']);
@@ -169,7 +171,7 @@ function programComplete(program) {
 function programIndexComplete(program) {
   return program?.completeness?.complete === true;
 }
-function completenessFor({ strings, program, shapes, metadata, goal }) {
+function completenessFor({ strings, program, shapes, metadata, cxxEvidence, goal }) {
   const reasons = [];
   if (strings?.complete !== true) reasons.push(strings?.truncationReason || 'strings-partial');
   if (!programComplete(program)) reasons.push(program?.queryIncompleteReason || 'program-partial');
@@ -177,6 +179,7 @@ function completenessFor({ strings, program, shapes, metadata, goal }) {
   if (metadata && metadata.complete === false && needsShapeEvidence(goal)) {
     reasons.push(...(metadata.reasons?.length ? metadata.reasons : ['metadata-partial']));
   }
+  if (cxxEvidence?.reason) reasons.push(cxxEvidence.reason);
   return { complete:reasons.length === 0, reasons:[...new Set(reasons.filter(Boolean))] };
 }
 function needsShapeEvidence(goal) {
@@ -212,6 +215,7 @@ function pinEvidenceCoverage(context) {
     fields:context?.fields ?? null,
     cxxFields:context?.cxxFields ?? null,
     cxxRevision:context?.cxxRevision ?? 0,
+    cxxRtti:context?.cxxRtti ?? null,
     shapes:context?.shapes ?? null,
     program:context?.program ?? null,
     symbols:context?.symbols ?? null,
@@ -224,6 +228,7 @@ function pinEvidenceCoverageMatches(cached, request) {
   return Object.is(cached.fields, request.fields)
     && Object.is(cached.cxxFields, request.cxxFields)
     && cached.cxxRevision === request.cxxRevision
+    && Object.is(cached.cxxRtti, request.cxxRtti)
     && Object.is(cached.shapes, request.shapes)
     && Object.is(cached.program, request.program)
     && Object.is(cached.symbols, request.symbols)
@@ -264,6 +269,27 @@ function beats(next, current) {
   return Number(next.top?.fusion?.probability || 0) > Number(current.top?.fusion?.probability || 0);
 }
 
+function hasClassOwnerEntries(rtti) {
+  const owners = rtti?.byFunction;
+  if (owners instanceof Map) return owners.size > 0;
+  if (!owners || typeof owners !== 'object' || Array.isArray(owners) || owners instanceof Set) return false;
+  for (const key in owners) {
+    if (Object.hasOwn(owners, key)) return true;
+  }
+  return false;
+}
+function classOwnerInputs(app) {
+  return {
+    sliceIndex:strictInteger(storeValue(app, 'sliceIndex'), -1),
+    symbols:app.symbols,
+    symbolsGen:app.symbols?.gen,
+    regions:storeValue(app, 'regions'),
+  };
+}
+function classOwnerInputsMatch(left, right) {
+  return left && left.sliceIndex === right.sliceIndex && left.symbols === right.symbols
+    && left.symbolsGen === right.symbolsGen && left.regions === right.regions;
+}
 function sameBoundArtifact(captured, current) { return (captured ?? null) === (current ?? null); }
 function captureAnalysisBinding(app, resolved = {}) {
   const symbols = app?.symbols ?? null;
@@ -280,6 +306,7 @@ function captureAnalysisBinding(app, resolved = {}) {
     fields:resolved.fields ?? app?.fields ?? null,
     cxxFields:cxxMemberIndexForApp(app),
     cxxRevision:cxxMemberIndexForApp(app)?.revision ?? 0,
+    cxxRttiInput:resolved.cxxRttiInput ?? null,
     program,
     programPublished:program != null && app?.program === program,
     programRegionKey:program == null ? null : execRegions(app).map((item) => item.id).join('|'),
@@ -292,6 +319,7 @@ function analysisBindingCurrent(app, binding) {
   if (!binding) return false;
   const currentEpoch = epochOf(app);
   if (currentEpoch == null || currentEpoch !== binding.epoch) return false;
+  if (binding.cxxRttiInput && !classOwnerInputsMatch(binding.cxxRttiInput, classOwnerInputs(app))) return false;
   const currentSlice = strictInteger(storeValue(app, 'sliceIndex'), -1);
   if (currentSlice == null || currentSlice !== binding.sliceIndex) return false;
   if (app?.symbols !== binding.symbols) return false;
@@ -358,7 +386,8 @@ function typedRankedCandidates(ranked, context) {
       snapshotId:context.snapshotId,
     });
   });
-  return Object.freeze({ ...(ranked || {}), candidates });
+  const { semanticCandidates:_semanticCandidates, ...published } = ranked || {};
+  return Object.freeze({ ...published, candidates });
 }
 
 export class InvestigationService {
@@ -374,6 +403,8 @@ export class InvestigationService {
     this.cacheEpoch = epochOf(app);
     this.cacheGeneration = 0;
     this.pinSnapshotId = undefined;
+    this.cxxInputKey = null;
+    this.cxxInputRevision = 0;
   }
 
   #invalidateCaches(reason) {
@@ -387,6 +418,8 @@ export class InvestigationService {
     this.pinRequestIdentityCache.clear();
     this.functionModelCache = new Map();
     this.pinSnapshotId = undefined;
+    this.cxxInputKey = null;
+    this.cxxInputRevision = 0;
     this.cacheGeneration++;
   }
 
@@ -701,6 +734,43 @@ export class InvestigationService {
     }, options);
   }
 
+  #ensureClassOwnerEvidence(options) {
+    const app = this.app;
+    const epoch = this.#syncEpoch();
+    const inputs = classOwnerInputs(app);
+    const warm = app.v6Workbench?.getCxxRtti?.()
+      ?? app.autoReport?.report?.wasmAnalysis?.cxxRtti ?? null;
+    const warmPartial = warm?.truncated === true || warm?.completeness === 'partial';
+    if (hasClassOwnerEntries(warm) && !warmPartial) {
+      return Promise.resolve({ rtti:warm, reason:null, inputs });
+    }
+    const canRecover = (Array.isArray(inputs.regions) && inputs.regions.length > 0 && app.backend?.file)
+      || app.dataSections?.length > 0 || app.dataBytes instanceof Uint8Array || app.textConstBytes instanceof Uint8Array;
+    if (!canRecover) return Promise.resolve({ rtti:warm, reason:warmPartial ? 'cxx-rtti-budget-limited' : null, inputs:null });
+    const previous = this.cxxInputKey;
+    if (!classOwnerInputsMatch(previous, inputs)) {
+      if (previous) {
+        const entry = this.shared.get(`cxx-rtti:${epoch}:${this.cxxInputRevision}`);
+        if (!entry?.settled) entry?.controller.abort(abortError(null, 'C++ metadata inputs changed'));
+        this.shared.delete(`cxx-rtti:${epoch}:${this.cxxInputRevision}`);
+      }
+      this.cxxInputKey = inputs;
+      this.cxxInputRevision++;
+    }
+    const key = `cxx-rtti:${epoch}:${this.cxxInputRevision}`;
+    return this.#shared(key, (signal) => collectInvestigationRtti(app, { signal, symbols:inputs.symbols }), options)
+      .then(({ rtti, truncated }) => ({
+        rtti:hasClassOwnerEntries(rtti) ? rtti : warm ?? rtti,
+        reason:truncated || (!hasClassOwnerEntries(rtti) && warmPartial) ? 'cxx-rtti-budget-limited' : null,
+        inputs,
+      }))
+      .catch((error) => {
+        if (options.signal?.aborted || error?.name === 'AbortError' || error?.stale) throw error;
+        recordFallback('investigation-service:cxx-rtti-producer');
+        return { rtti:warm, reason:'cxx-rtti-unavailable', inputs };
+      });
+  }
+
   #addressAwareAnalyzer(signal, sharedModelCache = null) {
     const cache = new Map();
     const LRU_LIMIT = 256;
@@ -797,7 +867,8 @@ export class InvestigationService {
 
   async prepareGoal(goal, options = {}) {
     abortIfNeeded(options.signal);
-    this.#syncEpoch();
+    const epoch = this.#syncEpoch();
+    const sliceIndex = strictInteger(storeValue(this.app, 'sliceIndex'), -1);
     const shapeNeeded = needsShapeEvidence(goal);
     const stringsP = this.collectStrings(options);
     const shapesP = shapeNeeded ? this.collectShapes(options) : Promise.resolve(null);
@@ -806,10 +877,17 @@ export class InvestigationService {
     const cryptoScanP = typeof this.app.ensureCryptoScan === 'function'
       ? this.app.ensureCryptoScan().catch(() => null)
       : Promise.resolve(null);
-    const [strings, program, shapes, cryptoScan] = await Promise.all([stringsP, programP, shapesP, cryptoScanP]);
-    const metadata = await metadataP;
+    const cxxEvidenceP = options.includeCxxRtti !== false
+      ? programP.then(() => this.#ensureClassOwnerEvidence(options)) : Promise.resolve(null);
+    const [strings, program, shapes, cryptoScan, metadata, cxxEvidence] =
+      await Promise.all([stringsP, programP, shapesP, cryptoScanP, metadataP, cxxEvidenceP]);
     abortIfNeeded(options.signal);
-    const binding = captureAnalysisBinding(this.app, { program, shapes, fields:metadata?.fields ?? this.app.fields });
+    if (epoch !== this.#syncEpoch() || sliceIndex !== strictInteger(storeValue(this.app, 'sliceIndex'), -1)) {
+      throw Object.assign(new Error('investigation-analysis-binding-changed'), { code:'ANALYSIS_SNAPSHOT_STALE', stale:true });
+    }
+    const binding = captureAnalysisBinding(this.app, {
+      program, shapes, fields:metadata?.fields ?? this.app.fields, cxxRttiInput:cxxEvidence?.inputs,
+    });
     const queryOptions = { signal:options.signal, priority:priorityOf(options), budget:options.budget ?? null };
     const snapshot = await this.app.analysisQueries.snapshot(queryOptions);
     abortIfNeeded(options.signal);
@@ -826,6 +904,8 @@ export class InvestigationService {
       fields:binding.fields,
       cxxFields:binding.cxxFields,
       cxxRevision:binding.cxxRevision,
+      cxxRtti:cxxEvidence?.rtti ?? null,
+      cxxEvidence,
       region:binding.region,
       metadata,
       goal,
@@ -850,10 +930,10 @@ export class InvestigationService {
       limit:rankingLimit,
       vendors:vendorsOf(context.fields),
       cryptoConstants:context.cryptoScan?.constants || null,
-      classOwners:this.app.v6Workbench?.getCxxRtti?.()?.byFunction
-        ?? this.app.autoReport?.report?.wasmAnalysis?.cxxRtti?.byFunction
-        ?? null,
+      classOwners:context.cxxRtti?.byFunction ?? null,
+      shapes:context.shapes,
     });
+    const semanticCandidates = ranked.semanticCandidates ?? ranked.candidates;
     abortIfNeeded(options.signal);
     this.#syncPinSnapshot(context.snapshotId);
     // Pin cache identity must encode the goal tuple without delimiter
@@ -873,7 +953,7 @@ export class InvestigationService {
         fields:context.fields,
         cxxFields:context.cxxFields,
         wasmAnalysis:/** @type {any} */ (context).wasmAnalysis || null,
-        cxxRtti:/** @type {any} */ (context).cxxRtti || /** @type {any} */ (context).wasmAnalysis?.cxxRtti || null,
+        cxxRtti:context.cxxRtti ?? null,
         binaryContextPreference:true,
         shapes:context.shapes,
         program:context.program,
@@ -900,13 +980,13 @@ export class InvestigationService {
         if (context.fields?.classCount || context.cxxFields?.fieldCount) candidate = await attempt(() => pinpointField(common));
         abortIfNeeded(options.signal);
         const undecided = (value) => !value?.top || verdictRank(value.verdict) <= verdictRank(VERDICT.AMBIGUOUS);
-        if (undecided(candidate) && (ranked.candidates.length || context.shapes?.size)) {
-          const location = await attempt(() => pinpointLocation({ ...common, ranked:ranked.candidates }));
+        if (undecided(candidate) && (semanticCandidates.length || context.shapes?.size)) {
+          const location = await attempt(() => pinpointLocation({ ...common, ranked:semanticCandidates }));
           if (beats(location, candidate)) candidate = location;
         }
         abortIfNeeded(options.signal);
-        if (undecided(candidate) && (ranked.candidates.length || common.cxxRtti?.classes?.length)) {
-          const fn = await attempt(() => pinpointFunction({ ...common, ranked:ranked.candidates }));
+        if (undecided(candidate) && (semanticCandidates.length || common.cxxRtti?.classes?.length)) {
+          const fn = await attempt(() => pinpointFunction({ ...common, ranked:semanticCandidates }));
           if (beats(fn, candidate)) candidate = fn;
         }
       } finally {
@@ -934,7 +1014,7 @@ export class InvestigationService {
     try {
       const storeCandidates = Array.isArray(pin?.candidates) && pin.candidates.length
         ? pin.candidates
-        : (Array.isArray(ranked?.candidates) ? ranked.candidates : []);
+        : semanticCandidates;
       if (storeCandidates.length && this.app?.pinpointEvidence) {
         recordPinpointEvidence(this.app, {
           goal,
@@ -951,7 +1031,9 @@ export class InvestigationService {
     return Object.freeze({
       snapshotId:context.snapshotId,
       snapshot:context.snapshot,
-      completeness:context.completeness,
+      completeness:ranked.notes.includes('increase-shapes-capped')
+        ? { complete:false, reasons:[...context.completeness.reasons, 'increase-shapes-capped'] }
+        : context.completeness,
       ranked:typedRanked,
       candidates:typedRanked.candidates,
       pin,
@@ -961,7 +1043,7 @@ export class InvestigationService {
 
   async overview(options = {}) {
     const goal = { id:'overview', expects:{ numeric:true, store:true, call:true, compare:true } };
-    const context = await this.prepareGoal(goal, options);
+    const context = await this.prepareGoal(goal, { ...options, includeCxxRtti:false });
     let recognition = null;
     try {
       recognition = await this.app.ensureRecognition({

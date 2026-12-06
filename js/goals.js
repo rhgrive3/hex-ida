@@ -191,6 +191,12 @@ export const GOALS = [
     expects: { numeric: true, store: true, compare: true },
   },
   {
+    id: 'medal', ja: 'メダル', en: 'Medals', icon: '🏅',
+    strong: [/\bmedals?\b/i, /medal[\s_-]*(?:count|amount|total|balance)/i, /メダル/],
+    weak: [],
+    expects: { numeric: true, store: true },
+  },
+  {
     id: 'level', ja: 'レベル・経験値', en: 'Level and EXP', icon: '⬆️',
     strong: [/level_?up/i, /\blevel\b/i, /\bexp\b/i, /experience/i, /レベル/, /経験値/, /ランクアップ/],
     weak: [/upgrade/i, /\bgrow\b/i, /\brank\b/i, /強化/, /育成/],
@@ -262,6 +268,7 @@ export const GOALS = [
       /\b(?:device|type|user|item|error|err|status|state|area|country|lang|shop|store|stage|event|char|unit|card|kind|group|category|mode|result|ret|http|zip|postal|pref|currency|client|server|app|os|platform|model|vendor|media|ad|campaign|promo|coupon|serial|product|order)[\s_-]*cd\b/i,
       /(?:gcd|lcd|bcd|mcd|acd|icd|rcd|ucd)\b/i,
       /(?:retry|reconnect|poll|polling|flush|heartbeat|sync|refresh|ping|animation|debounce|throttle|timeout|date|reload|update|location|banner)[\s_-]*(?:interval|delay)/i,
+      /(?:render(?:ing)?|redraw|display|frame)[\s_-]*(?:interval|delay|timer)/i,
       /scheduleUpdateAfterInterval|onReloadInterval|viewability[\w\s-]*|anime[\s_-]*interval|animation[\s_-]*interval|cmtime\w*|repeatable[\s_-]*timer|block[\s_-]*queue|url[\s_-]*request|cache[\s_-]*policy/i,
       /reload[\s_-]*(?:data|table|section|row|view|page|url|webview|config|script)|\bpreload\b|package\.preload/i,
     ],
@@ -499,6 +506,11 @@ const FIELD_VOCAB = {
     strong: [/\bscore\b/, /\bhigh ?score\b/, /\branking\b/, /\brank\b/, /スコア/, /得点/],
     weak: [/\bpoints?\b/, /\brecord\b/, /\bresult\b/],
     type: 'number', prefer: ['plain', 'current'],
+  },
+  medal: {
+    strong: [/\bmedals?\b/, /メダル/],
+    weak: [],
+    type: 'number', prefer: ['plain', 'current', 'count'],
   },
   level: {
     strong: [/\blevel\b/, /\blv\b/, /\blvl\b/, /\bexp\b/, /\bexperience\b/, /レベル/, /経験値/],
@@ -788,6 +800,7 @@ const SYNONYMS = [
   [/セーブ|保存|save/i, ['save', 'store', 'persist', 'セーブ']],
   [/通信|サーバ|server|network|\bapi\b/i, ['http', 'api', 'request', 'session', '通信']],
   [/スコア|score|得点/i, ['score', 'point', 'スコア']],
+  [/メダル|\bmedals?\b|medal[\s_-]*(?:count|amount|total|balance)/i, ['medal', 'medals', 'medalCount', 'メダル']],
   [/レベル|level|経験値|\bexp\b/i, ['level', 'exp', 'experience', 'レベル']],
   [/スタミナ|stamina|行動力/i, ['stamina', 'energy', 'スタミナ']],
   [/アイテム|item|装備/i, ['item', 'inventory', 'equip', 'アイテム']],

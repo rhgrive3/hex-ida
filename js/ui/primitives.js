@@ -99,6 +99,10 @@ const REASONS = {
     '探索の上限に達したため、ここまでの結果を表示しています。',
     'Reached the search budget; showing results found so far.',
   ],
+  'increase-shapes-capped': [
+    '加算の形が見つかった箇所の一部を表示しています。',
+    'Showing a sample of locations with an add-and-write-back pattern.',
+  ],
   'scan-budget': [
     'スキャン上限に達したため、途中までの結果を表示しています。',
     'Reached the scan budget; showing partial results.',

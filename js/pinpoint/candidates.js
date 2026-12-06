@@ -27,6 +27,7 @@ import {
 import { plainFieldName } from '../fields.js';
 import { isCxxMemberField } from '../analysis/cxx/member-index.js';
 import { composePinpointFields } from '../pinpoint-fields.js';
+import { createPeripheralOwnerCheck } from '../purpose-scope.js';
 import { vendorsOf, vendorOf, vendorConflicts } from '../vendors.js';
 
 /** 目的 ID → アプリ地図カテゴリの対応。 */
@@ -639,7 +640,7 @@ export function classesReferencingGoalStrings(goal, opts) {
  * 1 クラス分の独立文脈（カテゴリ、クラス名一致、兄弟フィールド数、セレクタ数、
  * 文字列参照数、SDK ベンダ情報）を構築する。
  */
-export function buildClassContext(cls, goal, categoryOf, classStringHits, vendors, precomputedSiblings = null) {
+export function buildClassContext(cls, goal, categoryOf, classStringHits, vendors, precomputedSiblings = null, isPeripheralOwner = createPeripheralOwnerCheck(goal)) {
   const cxx = cls.source === 'cxx';
   const info = cxx ? null : (categoryOf ? categoryOf.get(cls.name) || null : null);
   const wanted = goal && Object.hasOwn(GOAL_TO_CATEGORY, goal.id) ? GOAL_TO_CATEGORY[goal.id] : [];
@@ -674,6 +675,7 @@ export function buildClassContext(cls, goal, categoryOf, classStringHits, vendor
     strings: cxx ? 0 : ((classStringHits && classStringHits.get(cls.name)) || 0),
     vendor,
     vendorConflict: vendorConflicts(goal?.id, vendor),
+    peripheralPurposeScope: isPeripheralOwner(cls.name),
   };
 }
 
@@ -871,6 +873,7 @@ export function collectFieldCandidates(goal, opts) {
     matchedStrings: o.matchedStrings,
   });
   const vendors = vendorsOf(fields);
+  const isPeripheralOwner = createPeripheralOwnerCheck(goal);
 
   const indexedSelection = selectCandidateClassesForGoal(goal, fields, categoryOf);
   let universe = indexedSelection ? indexedSelection.totalIvars : 0;
@@ -900,7 +903,7 @@ export function collectFieldCandidates(goal, opts) {
         continue;
       }
     }
-    const ctx = buildClassContext(cls, goal, categoryOf, classStringHits, vendors, siblings);
+    const ctx = buildClassContext(cls, goal, categoryOf, classStringHits, vendors, siblings, isPeripheralOwner);
     for (let i = 0; i < ivars.length; i++) {
       const iv = ivars[i];
       if (countUniverseInLoop) universe++;

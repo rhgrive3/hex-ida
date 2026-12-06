@@ -3,7 +3,7 @@ import { createAppAnalysisQueryAdapter as createBaseQueryAdapter } from './query
 import { createBinaryIdFromDigest } from '../core/identity/index.js';
 import { canonicalContentDigest, canonicalSha256DigestOrNull } from './binary-identity-digest.js';
 import { ProgramIndex, mergeProgramScans, PROGRAM_MERGE_LIMITS } from '../program.js';
-import { foldShapes } from '../shapes.js';
+import { addIncreaseSite, foldShapes } from '../shapes.js';
 import { executableByteCoverage } from './discovery/executable-coverage.js';
 
 const RUNTIME_VERSION = 'demand-driven-analysis/v1';
@@ -263,7 +263,8 @@ function waitForShared(entry, signal, onDetach = null) {
 }
 function mergeMapCounts(target, source) { for (const [key, value] of source || []) target.set(key, (target.get(key) || 0) + Number(value || 0)); }
 function cloneShapeEntry(entry) {
-  return { ...entry, amountFrom: new Map(entry.amountFrom || []), usedAgainst: new Map(entry.usedAgainst || []), sites: Array.from(entry.sites || []).slice(0, 8) };
+  return { ...entry, amountFrom: new Map(entry.amountFrom || []), usedAgainst: new Map(entry.usedAgainst || []), sites: Array.from(entry.sites || []).slice(0, 8),
+    ...(entry.increaseSites ? { increaseSites:entry.increaseSites.slice() } : {}) };
 }
 function mergeShapeMaps(maps, reasons = []) {
   const out = new Map(); let capped = false; let allUnsupported = maps.length > 0; let complete = maps.length > 0;
@@ -277,6 +278,8 @@ function mergeShapeMaps(maps, reasons = []) {
       target.size ||= entry.size; target.objectSpan = Math.max(Number(target.objectSpan || 0), Number(entry.objectSpan || 0));
       mergeMapCounts(target.amountFrom, entry.amountFrom); mergeMapCounts(target.usedAgainst, entry.usedAgainst);
       for (const site of entry.sites || []) if (target.sites.length < 8) target.sites.push(site);
+      for (const site of entry.increaseSites || []) addIncreaseSite(target, site);
+      if (entry.increaseSitesCapped) target.increaseSitesCapped = true;
     }
   }
   const uniqueReasons = [...new Set(reasons.filter(Boolean))];

@@ -24,7 +24,7 @@
  *   3. ここで出す語は「手がかり」であって「正解」ではない。証明は命令が行う。
  */
 
-import { GOALS, parseGoal, expandTerms, SINGLE_CHAR_CJK_CONCEPTS, isIdentifierLikeQuery } from './goals.js';
+import { GOALS, goalFromPreset, parseGoal, expandTerms, SINGLE_CHAR_CJK_CONCEPTS, isIdentifierLikeQuery } from './goals.js';
 import { pick } from './i18n.js';
 
 /* ── 動き（ACTION） ─────────────────────────────────────────
@@ -177,10 +177,13 @@ function sinkOf(action, entityGoal) {
  * 自由入力を AnalysisQuery に翻訳する。
  *
  * @param {string} text
+ * @param {{presetId?: string}} options Explicit goal for a fixed purpose button.
  * @returns {object} AnalysisQuery
  */
-export function compileGoal(text) {
-  const raw = String(text || '').trim();
+export function compileGoal(text, { presetId } = {}) {
+  const preset = presetId == null ? null : goalFromPreset(presetId);
+  if (presetId != null && !preset) throw new RangeError('Unknown goal preset: ' + presetId);
+  const raw = String(text || preset?.text || '').trim();
 
   const action = ACTIONS.find((a) => a.re.test(raw)) || null;
   const event = EVENTS.find((e) => e.re.test(raw)) || null;
@@ -193,16 +196,17 @@ export function compileGoal(text) {
     if (!entityTerms.some((x) => x.toLowerCase() === s.toLowerCase())) entityTerms.push(s);
   };
 
-  const parsedGoal = parseGoal(raw);
+  const parsedGoal = preset || parseGoal(raw);
   let entityGoal = parsedGoal && !parsedGoal.free
     ? (GOALS.find((g) => g.id === parsedGoal.id) || null)
     : null;
   for (const extra of ENTITY_EXTRA) {
-    if (!extra.re.test(raw)) continue;
+    if (preset || !extra.re.test(raw)) continue;
     for (const t of extra.terms) pushTerm(t);
     if (!entityGoal && extra.goal) entityGoal = GOALS.find((g) => g.id === extra.goal) || null;
   }
-  const expanded = expandTerms(raw);
+  // A fixed button supplies its entity by ID, not by matching translated copy.
+  const expanded = preset ? [] : expandTerms(raw);
   for (const t of expanded) {
     if (t.weight >= 1) pushTerm(t.word);
   }
@@ -236,6 +240,7 @@ export function compileGoal(text) {
     entityGoal ? entityGoal.expects : (parsedGoal ? parsedGoal.expects : null),
   );
   if (expect.memory.includes('store')) mergedExpects.store = true;
+  if (action?.id === 'increase' && entityTerms.length > 0) mergedExpects.increase = true;
   if (expect.control.includes('compare')) mergedExpects.compare = true;
   if (expect.calls.length) mergedExpects.call = true;
   if (expect.steps && expect.steps.includes('arithmetic')) mergedExpects.numeric = true;
@@ -269,7 +274,7 @@ export function compileGoal(text) {
           text: raw,
           extraTerms: mergedExtraTerms,
           free: false,
-          isPreset: !isIdentifierLikeQuery(raw),
+          isPreset: !!preset || !isIdentifierLikeQuery(raw),
           expects: mergedExpects,
           query: queryMeta,
         })
@@ -326,6 +331,7 @@ const GOAL_TERMS = {
   save: ['save', 'persist', 'userdefaults', 'セーブ'],
   network: ['http', 'api', 'request', 'session'],
   score: ['score', 'point', 'ranking', 'スコア'],
+  medal: ['medal', 'medals', 'medalCount', 'メダル'],
   level: ['level', 'exp', 'experience', 'xp', 'レベル'],
   stamina: ['stamina', 'energy', 'スタミナ'],
   item: ['item', 'inventory', 'equip', 'アイテム'],
