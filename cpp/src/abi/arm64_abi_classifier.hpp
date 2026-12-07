@@ -272,7 +272,8 @@ bool flatten_homogeneous_aggregate(
     bool* out_is_hfa,
     bool* out_is_hva,
     uint32_t* out_elem_bits,
-    uint32_t* out_elem_bytes);
+    uint32_t* out_elem_bytes,
+    bool long_double_64 = false);
 
 void classify_arguments(
     Arm64AbiVariant variant,

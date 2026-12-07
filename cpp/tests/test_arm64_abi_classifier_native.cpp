@@ -1256,6 +1256,64 @@ int main() {
   assert(darwin_passed == 83u);
 
   test_qualified_long_double_spelling();
+  {
+    // Darwin 64-bit long double[2] array HFA must be accepted, while 128-bit must be rejected.
+    hex::abi::MemberDesc arr64{};
+    arr64.type_name = "long double";
+    arr64.bits = 64u;
+    arr64.bytes = 8u;
+    arr64.alignment = 8u;
+    arr64.byte_offset = 0u;
+    arr64.array_count = 2u;
+    arr64.element_stride = 8u;
+
+    hex::abi::TypeDesc td64{};
+    td64.type_name = "struct DarwinLdArr64";
+    td64.bits = 128u;
+    td64.bytes = 16u;
+    td64.alignment = 8u;
+    td64.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+    td64.is_hfa = hex::abi::TriBool::TRUE_VAL;
+    td64.members = &arr64;
+    td64.member_count = 1u;
+
+    hex::abi::CallPrototype proto64{};
+    proto64.args = &td64;
+    proto64.arg_count = 1u;
+    hex::abi::ClassifiedCallArgs args64{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto64, args64);
+    assert(args64.partial == 0u && args64.arg_count == 1u);
+    assert(args64.args[0].abi_class == hex::abi::AbiClass::HFA);
+    assert(args64.args[0].reg_count == 2u);
+
+    proto64.return_type = &td64;
+    hex::abi::ClassifiedReturn ret64{};
+    hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto64, ret64);
+    assert(ret64.partial == 0u && ret64.abi_class == hex::abi::AbiClass::HFA && ret64.reg_count == 2u);
+
+    hex::abi::MemberDesc arr128 = arr64;
+    arr128.bits = 128u;
+    arr128.bytes = 16u;
+    arr128.alignment = 16u;
+    arr128.element_stride = 16u;
+    hex::abi::TypeDesc td128 = td64;
+    td128.bits = 256u;
+    td128.bytes = 32u;
+    td128.alignment = 16u;
+    td128.members = &arr128;
+
+    hex::abi::CallPrototype proto128{};
+    proto128.args = &td128;
+    proto128.arg_count = 1u;
+    hex::abi::ClassifiedCallArgs args128{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto128, args128);
+    assert(args128.partial != 0u);
+
+    proto128.return_type = &td128;
+    hex::abi::ClassifiedReturn ret128{};
+    hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto128, ret128);
+    assert(ret128.partial != 0u);
+  }
   test_recursive_hfa_hva_flattening();
   test_swift_multi_value_abi();
   test_scanner_v1_invariance_and_v2();

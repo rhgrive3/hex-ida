@@ -406,7 +406,7 @@ function canonicalAggregateLayoutWithAlign(parameter, depth = 0) {
   }
   if (cursor !== totalBytes) return null;
   if (memberBitsTotal > bits) return null;
-  if (paramAlignNum != null && maxMemberAlignment > paramAlignNum) return null;
+  if (depth > 0 && paramAlignNum != null && maxMemberAlignment > paramAlignNum) return null;
 
   return {
     layout: Object.freeze({

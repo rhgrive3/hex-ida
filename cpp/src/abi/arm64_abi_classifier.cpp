@@ -331,7 +331,8 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
     uint32_t elem_bytes = 0u;
     if (flatten_homogeneous_aggregate(
             desc.members, desc.member_count, total_bytes, leaves, 4u,
-            &leaf_count, &is_hfa_flat, &is_hva_flat, &elem_bits, &elem_bytes)) {
+            &leaf_count, &is_hfa_flat, &is_hva_flat, &elem_bits, &elem_bytes,
+            long_double_64)) {
       if (leaf_count >= 1u && leaf_count <= 4u && elem_bits > 0u &&
           static_cast<uint64_t>(leaf_count) * static_cast<uint64_t>(elem_bits) <= bits) {
         const uint32_t natural_align = elem_bytes > 0u ? elem_bytes : 1u;
@@ -2360,7 +2361,8 @@ bool flatten_homogeneous_aggregate(
     bool* out_is_hfa,
     bool* out_is_hva,
     uint32_t* out_elem_bits,
-    uint32_t* out_elem_bytes) {
+    uint32_t* out_elem_bytes,
+    bool long_double_64) {
   if (out_leaf_count) *out_leaf_count = 0u;
   if (out_is_hfa) *out_is_hfa = false;
   if (out_is_hva) *out_is_hva = false;
@@ -2376,7 +2378,7 @@ bool flatten_homogeneous_aggregate(
   }
   if (count < 1u || count > 4u) return false;
 
-  const bool first_fp = is_fp_leaf_type(out_leaves[0]);
+  const bool first_fp = is_fp_leaf_type(out_leaves[0], long_double_64);
   const bool first_vec = !first_fp && is_vec_leaf_type(out_leaves[0]);
   if (!first_fp && !first_vec) return false;
 
@@ -2386,7 +2388,7 @@ bool flatten_homogeneous_aggregate(
 
   for (uint32_t i = 0u; i < count; ++i) {
     const MemberDesc& leaf = out_leaves[i];
-    if (first_fp && !is_fp_leaf_type(leaf)) return false;
+    if (first_fp && !is_fp_leaf_type(leaf, long_double_64)) return false;
     if (first_vec && !is_vec_leaf_type(leaf)) return false;
     if (leaf.bits != elem_bits || leaf.bytes != elem_bytes) return false;
     if (leaf.byte_offset != i * elem_bytes) return false;
