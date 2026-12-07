@@ -1352,6 +1352,31 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     const CPrintResult rejected = print_c_function(arena, fn, opts);
     assert(!rejected.ok && rejected.declaration_conflict && rejected.text == nullptr);
 
+    // Suppressed top-level initializers must not participate in declarations.
+    CDecl hidden[3] = {
+        b.make_decl("hidden_indirect", CType::u(64u)),
+        b.make_decl("hidden_fp", CType::f(32u)),
+        b.make_decl("hidden_gp", vp),
+    };
+    hidden[0].init = b.make_indirect_call(c_conf, nullptr, 0u, CType::u(64u));
+    hidden[1].init = b.make_call("fn_fp_x0_cast", nullptr, 0u, CType::f(32u));
+    hidden[2].init = b.make_call("fn_fp_x0_cast", nullptr, 0u, vp);
+    CStmt* empty_body[1] = {b.make_return(nullptr)};
+    CFuncAst hidden_fn{};
+    hidden_fn.name = "hidden_conflict";
+    hidden_fn.ret_type = CType::void_t();
+    hidden_fn.locals = hidden;
+    hidden_fn.local_count = 3u;
+    hidden_fn.body = b.make_block(empty_body, 1u);
+    auto hidden_opts = opts;
+    hidden_opts.emit_decls_at_top = true;
+    const auto visible_conflict = print_c_function(arena, hidden_fn, hidden_opts);
+    assert(!visible_conflict.ok && visible_conflict.declaration_conflict);
+    hidden_opts.emit_decls_at_top = false;
+    const auto hidden_ok = print_c_function(arena, hidden_fn, hidden_opts);
+    assert(hidden_ok.ok && !hidden_ok.declaration_conflict);
+    assert(!contains(hidden_ok.text, "fn_fp_x0_cast"));
+
     // Also verify __hex_* helper prefix is never extern-declared.
     CStmt* hs[1] = {b.make_expr_stmt(b.make_call("__hex_a64_fmax", nullptr, 0u, CType::f(64u)))};
     CFuncAst hfn{};

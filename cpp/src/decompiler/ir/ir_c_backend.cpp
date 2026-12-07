@@ -1669,6 +1669,16 @@ struct LoweringCtx {
               insts[root].op != OP_PARAM && insts[root].op != OP_PHI &&
               insts[root].op != OP_CALL && insts[root].op != OP_ICALL &&
               insts[root].op != OP_CALL_CLOBBER && insts[root].op != OP_CALLEE_SAVED;
+          // Unsigned byte/halfword loads write a zero-extended GP result.
+          // Require the defining memory operation, not merely a narrow C type.
+          const bool narrow_load_zero_extended = gp && value->type.kind == CTYPE_UINT &&
+              (value->type.width_bits == 8u || value->type.width_bits == 16u) &&
+              binding.reg_count == 1u && binding.regs[0].bank == hex::abi::RegBank::GP &&
+              root < inst_count && insts[root].reg_class == REG_CLASS_GP &&
+              (insts[root].op == OP_MEM_LOAD || insts[root].op == OP_LOAD) &&
+              insts[root].mem_bytes * 8u == value->type.width_bits &&
+              (insts[root].mem_flags & (IR_MEM_SIGNED | IR_MEM_FP_SIMD)) == 0u &&
+              insts[root].is_signed_hint == 0u;
           if (w_zero_extended) value = required_cast(CType::u(32u), value, ins.pc, ins.block);
           if (exact_pos && binding.abi_class == Class::FP &&
               (binding.bits == 32u || binding.bits == 64u) &&
@@ -1682,7 +1692,8 @@ struct LoweringCtx {
                      (binding.abi_class == Class::INTEGER || binding.abi_class == Class::WIDE_INTEGER) &&
                      (binding.bits == 8u || binding.bits == 16u || binding.bits == 32u ||
                       binding.bits == 64u || binding.bits == 128u) &&
-                     ((gp && (value->type.width_bits >= binding.bits || w_zero_extended)) || (ptr && binding.bits <= 64u))) {
+                     ((gp && (value->type.width_bits >= binding.bits || w_zero_extended ||
+                              (narrow_load_zero_extended && binding.bits <= 64u))) || (ptr && binding.bits <= 64u))) {
             target = binding.is_signed ? CType::i(static_cast<uint8_t>(binding.bits))
                                        : CType::u(static_cast<uint8_t>(binding.bits));
             if (ptr) value = required_cast(CType::custom(hex::StringView("uintptr_t", 9u), 64u), value, ins.pc, ins.block);

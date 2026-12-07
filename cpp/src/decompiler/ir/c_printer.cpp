@@ -1703,14 +1703,14 @@ class CPrinter {
     // exhaust CallExternSet::kCap and drop a cast target's declaration.
     {
       ExprVisitGuard cast_guard;
-      for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
+      for (uint32_t i = 0u; opts_.emit_decls_at_top && func.locals && i < func.local_count; ++i) {
         collect_call_extern_expr(set, cast_guard, func, func.locals[i].init, 0u, true);
       }
       collect_call_extern_stmt(set, cast_guard, func, func.body, 0u, true);
     }
     {
       ExprVisitGuard direct_guard;
-      for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
+      for (uint32_t i = 0u; opts_.emit_decls_at_top && func.locals && i < func.local_count; ++i) {
         collect_call_extern_expr(set, direct_guard, func, func.locals[i].init, 0u, false);
       }
       collect_call_extern_stmt(set, direct_guard, func, func.body, 0u, false);

@@ -1009,6 +1009,21 @@ int main(void) {
       std::fprintf(stderr, "mismatched fixed FP view was not rejected\n");
       return 1;
     }
+    // Unsigned narrow loads also zero-extend into the fixed int register.
+    for (uint32_t load : {0x39400040u, 0x79400040u}) { // ldrb/ldrh w0,[x2]
+      uint32_t load_words[sizeof(call_var_f32_words) / sizeof(call_var_f32_words[0])];
+      for (uint32_t i = 0; i < in.word_count; ++i) load_words[i] = call_var_f32_words[i];
+      load_words[1] = load;
+      sa.reset(); oa.reset();
+      IrV2Inputs narrow = in;
+      narrow.words = load_words;
+      IrV2Result loaded{};
+      if (decompile_arm64_ir_v2(oa, sa, narrow, &loaded) != HEX_OK || !loaded.text ||
+          std::string(loaded.text, loaded.text_len).find("extern float var_f32(float, int32_t, ...);") == std::string::npos) {
+        std::fprintf(stderr, "unsigned narrow-load fixed argument was not preserved\n");
+        return 1;
+      }
+    }
     // MOV W0,#5 is an actual zero-extending architectural write, so the
     // same instruction sequence also supplies a fixed uint64_t parameter.
     arg_descs[1].type_name = "uint64_t";
