@@ -538,7 +538,8 @@ function decideMaterial(model, vg) {
   const uses = new Map();          // ノード → 使われた回数
   const crossed = new Set();       // 別ブロックから使われたノード
   const firstUse = new Map();      // ノード → いちばん早く使われた行
-  const pinnedPrevDefs = new Set();
+  const highProductPinnedDefs = vg.highProductPinnedDefs || new Set();
+  const pinnedPrevDefs = new Set(highProductPinnedDefs);
   const childNodes = (cur) => {
     if (!cur) return [];
     if (cur.k === 'reg') return cur.prevDef ? [cur.prevDef] : [];
@@ -649,6 +650,13 @@ function decideMaterial(model, vg) {
      * （実際 `x26 = f(...)` が 2 回続けて出ていた）。
      */
     if (nodeValue.k === 'call') { canonical.set(nodeValue, list[0]); continue; }
+    // Use the recorded original definition of a captured value, not a
+    // later aliasing MOV that could re-evaluate the same load or call.
+    if (highProductPinnedDefs.has(nodeValue)) {
+      const origin = vg.nodeDef.get(nodeValue);
+      const actual = origin && list.find(d => d.row === origin.row && d.reg === origin.reg);
+      if (actual) { canonical.set(nodeValue, actual); continue; }
+    }
     const limit = firstUse.has(nodeValue) ? firstUse.get(nodeValue) : Infinity;
     let pick = list[0];
     for (const d of list) {
@@ -4346,6 +4354,9 @@ function inlineTemporaries(stmts, ctx, blockInfo = {}) {
   for (let i = 0; i < stmts.length; i++) {
     const st = stmts[i];
     if (!st.dst || st.dropped) continue;
+    // A graph-pinned producer has an observable original evaluation point.
+    // Inlining it here can move a captured read after an aliasing store.
+    if (st.row != null && ctx.values?.highProductPinnedDefs?.has(ctx.values.defAt(st.row, st.dst))) continue;
     if (!st.pure && !st.call) continue;
     const reg = st.dst;
     /*

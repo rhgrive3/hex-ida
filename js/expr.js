@@ -544,6 +544,7 @@ export function buildValues(model, opts) {
   const reads = new Map();         // row -> {reg: ノード}
   const defs = new Map();          // row -> {reg: ノード}
   const nodeDef = new Map();       // ノード -> {row, reg} どの命令が作った値か
+  const highProductPinnedDefs = new Set(); // effectful producers stay at their first actual definition
   const memWrites = [];            // 場所への書き込み（あとで「何を保存したか」に使う）
   const returns = [];              // ret 時点の x0
 
@@ -1118,30 +1119,49 @@ export function buildValues(model, opts) {
       // A distinct physical source retains the captured value even if writing
       // the high half destroys one of the source expression's dependencies.
       // Pin its own reaching definition instead of substituting a stale input.
+      const retained = [];
       const highOperand = (op, value) => {
         if (base !== 'smulh' || op?.k !== 'reg' || op.cls !== 'gp' || op.bits !== 64 ||
             op.shift || !dst || dst === 'zr') return value;
         const key = regKeyOf(op);
         if (!key || key === 'zr' || key === dst || value?.k === 'reg' || nodeDef.get(value)?.reg !== key ||
             !dependsOnRegOrCall(value, dst)) return value;
-        // A snapshot pins this producer before changing how its consumers
-        // render. Do not pin loads, calls, or hidden prior definitions: a
-        // copy of those values must not cause a second evaluation.
-        let hasDeferredEvaluation = false;
+        const effects = new Set();
+        let unproven = false;
+        const retainEffect = (producer) => {
+          const origin = nodeDef.get(producer);
+          if (!origin || (producer.k === 'mem' && producer.row != null && producer.row !== origin.row)) {
+            unproven = true;
+          } else effects.add(producer);
+        };
         walk(value, n => {
-          if (n.k === 'mem' || n.k === 'call' || (n.k === 'reg' && (n.prevDef || n.cutDef))) {
-            hasDeferredEvaluation = true;
+          if (n.k === 'mem' || n.k === 'call') retainEffect(n);
+          if (n.k === 'reg' && (n.prevDef || n.cutDef)) {
+            // A store may seal an earlier load in a real carrier. Its
+            // recorded producer still precedes that store. Do not look
+            // through a cut or through a register/call-clobber eviction.
+            if (!n.cutDef && !n.clobberedReg && n.prevDef?.k === 'mem') retainEffect(n.prevDef);
+            else unproven = true;
           }
         });
-        if (hasDeferredEvaluation) return value;
+        if (unproven) return value;
         const snapshot = regNode(key, row);
         snapshot.prevDef = value;
         snapshot.clobberedReg = dst;
         snapshot.highProductSnapshot = true;
+        if (effects.size) {
+          highProductPinnedDefs.add(value);
+          for (const producer of effects) highProductPinnedDefs.add(producer);
+          retained.push([key, snapshot]);
+        }
         return snapshot;
       };
       emit(dst, node('bin', { op: base === 'smulh' ? 'smulh' : 'umulh',
         a: highOperand(insn.ops[1], A()), b: highOperand(insn.ops[2], B()) }));
+      // SMULH did not write these source registers. Keep their original
+      // producer attached even when an overwritten address dependency would
+      // otherwise evict a load and discard its provenance.
+      for (const [key, snapshot] of retained) regs.set(key, snapshot);
     } else if (base === 'sxtb' || base === 'sxth' || base === 'sxtw' ||
                base === 'uxtb' || base === 'uxth' || base === 'uxtw') {
       const map = { sxtb: 'sxt8', sxth: 'sxt16', sxtw: 'sxt32', uxtb: 'uxt8', uxth: 'uxt16', uxtw: 'uxt32' };
@@ -1214,7 +1234,7 @@ export function buildValues(model, opts) {
   for (const insn of insns) if (insn.address != null) rowAddress.set(insn.row, insn.address);
 
   return {
-    reads, defs, memWrites, returns, nodeDef, rowAddress, joins,
+    reads, defs, memWrites, returns, nodeDef, rowAddress, joins, highProductPinnedDefs,
     /** その行に入る時点での reg の値。 */
     at(row, reg) {
       const s = reads.get(row);

@@ -291,3 +291,86 @@ test('legacy high-multiply use keeps a copied memory value at one load', () => {
   // Model a read with side effects only by counting evaluations of the load.
   assert.equal([...code.matchAll(/\*\s*\(uint64\s*\*\)/g)].length, 1, code);
 });
+
+const SIGNED_19 = [
+  'mov x9, #0x286c', 'movk x9, #0xa1af, lsl #16',
+  'movk x9, #0x86bc, lsl #32', 'movk x9, #0x1af2, lsl #48',
+];
+
+test('stored high product and quotient share the original loaded dividend', () => {
+  const model = modelOf([
+    'ldr x10, [x0]', 'add x8, x10, x23', ...SIGNED_19,
+    'smulh x23, x8, x9', 'asr x26, x23, #1', 'add x12, x26, x23, lsr #63',
+    'str x23, [x1]', 'str x23, [x2]', 'mov x0, x12', 'ret',
+  ]);
+  const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'loaded_dividend_test' }));
+  const load = code.indexOf('*(uint64 *)(a1)');
+  const capture = code.search(/^\s*x8 = .*x23;/m);
+  const high = code.indexOf('x23 = smulh(x8,');
+  const quotient = code.indexOf('return (int64_t)(x8) / 19;');
+  assert.ok(load >= 0 && capture >= 0 && high > load && high > capture && quotient > high, code);
+  assert.equal([...code.matchAll(/\*\(uint64 \*\)\(a1\)/g)].length, 1, code);
+  assert.equal([...code.matchAll(/= x23;/g)].length, 2, code);
+  assert.equal((19n + 19n) / 19n, 2n);
+});
+
+test('a direct load used beside its high product retains its original assignment', () => {
+  const model = modelOf([
+    'ldr x8, [x23]', ...SIGNED_19, 'smulh x23, x8, x9', 'add x0, x23, x8', 'ret',
+  ]);
+  const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'direct_load_test' }));
+  const load = code.indexOf('x8 = *(uint64 *)(x23);');
+  const use = code.indexOf('return smulh(x8,');
+  assert.ok(load >= 0 && use > load, code);
+  assert.match(code, /return smulh\(x8, [^)]+\) \+ x8;/, code);
+  assert.equal([...code.matchAll(/\*\s*\(uint64\s*\*\)/g)].length, 1, code);
+});
+
+test('a call-derived quotient consumes one original call result before overwriting its other input', () => {
+  const model = modelOf([
+    'bl #0x100080', 'str x26, [x25]', 'add x8, x0, x23', ...SIGNED_19,
+    'smulh x23, x8, x9', 'asr x26, x23, #1', 'add x12, x26, x23, lsr #63',
+    'str x23, [x1]', 'str x23, [x2]', 'mov x0, x12', 'ret',
+  ]);
+  const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'call_dividend_test' }));
+  const call = code.indexOf('sub_100080()');
+  const barrier = code.indexOf('*(uint64 *)(x25) = x26;');
+  const capture = code.indexOf('x8 = x0_1 + x23;');
+  const high = code.indexOf('x23 = smulh(x8,');
+  const quotient = code.indexOf('return (int64_t)(x8) / 19;');
+  assert.ok(call >= 0 && barrier > call && capture > barrier && high > capture && quotient > high, code);
+  assert.equal([...code.matchAll(/sub_100080\(/g)].length, 1, code);
+});
+
+test('a sealed prior load stays before an intervening store and still shares the quotient', () => {
+  const model = modelOf([
+    'ldr x10, [x0]', 'str x26, [x0]', 'add x8, x10, x23', ...SIGNED_19,
+    'smulh x23, x8, x9', 'asr x26, x23, #1', 'add x12, x26, x23, lsr #63',
+    'str x23, [x1]', 'str x23, [x2]', 'mov x0, x12', 'ret',
+  ]);
+  const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'load_before_store_test' }));
+  const load = code.indexOf('x10 = *(uint64 *)(a1);');
+  const barrier = code.indexOf('*(uint64 *)(a1) = x26;');
+  const capture = code.indexOf('x8 = x10 + x23;');
+  const high = code.indexOf('x23 = smulh(x8,');
+  const quotient = code.indexOf('return (int64_t)(x8) / 19;');
+  assert.ok(load >= 0 && barrier > load && capture > barrier && high > capture && quotient > high, code);
+  assert.equal([...code.matchAll(/= \*\(uint64 \*\)\(a1\)/g)].length, 1, code);
+  // In this fixture the store aliases the load. Moving the read after
+  // the store changes (19 + 19) / 19 into (57 + 19) / 19.
+});
+
+test('a W write kills the loaded carrier after a high product has been computed', () => {
+  const model = modelOf([
+    'ldr x8, [x23]', ...SIGNED_19, 'smulh x23, x8, x9',
+    'mov x24, x23', 'mov w8, w17', 'add x0, x24, x11', 'ret',
+  ]);
+  const graph = buildValues(model);
+  const text = render(graph.defs.get(8).x0);
+  const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'overwritten_load_test' }));
+  assert.equal(text, 'x24 + x11');
+  const load = code.indexOf('x8_1 = *(uint64 *)(x23);');
+  const high = code.indexOf('x24 = smulh(x8_1,');
+  assert.ok(load >= 0 && high > load && code.indexOf('return x24 + x11;') > high, code);
+  assert.equal([...code.matchAll(/\*\s*\(uint64\s*\*\)/g)].length, 1, code);
+});
