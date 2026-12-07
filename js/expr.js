@@ -1115,7 +1115,21 @@ export function buildValues(model, opts) {
         bin('mul', un(wide, un(ext, valueOf(insn.ops[1], row, 32))), un(wide, un(ext, valueOf(insn.ops[2], row, 32))), 64), 64));
     } else if (base === 'smulh' || base === 'umulh') {
       // 積の上位 64 ビット。単体では意味を持たないので、印を付けて持ち回る。
-      emit(dst, node('bin', { op: base === 'smulh' ? 'smulh' : 'umulh', a: A(), b: B() }));
+      // A distinct physical source retains the captured value even if writing
+      // the high half destroys one of the source expression's dependencies.
+      // Pin its own reaching definition instead of substituting a stale input.
+      const highOperand = (op, value) => {
+        if (op?.k !== 'reg' || op.cls !== 'gp' || op.bits !== 64 || op.shift || !dst || dst === 'zr') return value;
+        const key = regKeyOf(op);
+        if (!key || key === 'zr' || key === dst || value?.k === 'reg' || nodeDef.get(value)?.reg !== key ||
+            !dependsOnRegOrCall(value, dst)) return value;
+        const snapshot = regNode(key, row);
+        snapshot.prevDef = value;
+        snapshot.clobberedReg = dst;
+        return snapshot;
+      };
+      emit(dst, node('bin', { op: base === 'smulh' ? 'smulh' : 'umulh',
+        a: highOperand(insn.ops[1], A()), b: highOperand(insn.ops[2], B()) }));
     } else if (base === 'sxtb' || base === 'sxth' || base === 'sxtw' ||
                base === 'uxtb' || base === 'uxth' || base === 'uxtw') {
       const map = { sxtb: 'sxt8', sxth: 'sxt16', sxtw: 'sxt32', uxtb: 'uxt8', uxth: 'uxt16', uxtw: 'uxt32' };

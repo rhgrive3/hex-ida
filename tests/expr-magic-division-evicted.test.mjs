@@ -33,11 +33,35 @@ const SMULH_1000 = [
   'smulh x23, x8, x9',
 ];
 
-test('sign fix does not fold when the dividend reads a register that was overwritten', () => {
-  // smulh overwrites x23, an input of its own product. A /1000 here would read the new x23.
-  const model = modelOf([...SMULH_1000, 'asr x26, x23, #7', 'add x0, x26, x23, lsr #63', 'ret']);
-  const text = render(buildValues(model).defs.get(8).x0);
+test('sign fix does not fold after a W write destroys the captured X dividend', () => {
+  const model = modelOf([...SMULH_1000, 'mov w8, w17', 'asr x26, x23, #7', 'add x0, x26, x23, lsr #63', 'ret']);
+  const text = render(buildValues(model).defs.get(9).x0);
   assert.doesNotMatch(text, /\/ 1000\b/, text);
+});
+
+test('SMULH can recover a quotient from a surviving full-width dividend snapshot', () => {
+  const model = modelOf([
+    'sxtw x8, w26', 'mul x8, x23, x8',
+    'mov x9, #0x286c', 'movk x9, #0xa1af, lsl #16',
+    'movk x9, #0x86bc, lsl #32', 'movk x9, #0x1af2, lsl #48',
+    'smulh x23, x8, x9', 'asr x26, x23, #1', 'add x0, x26, x23, lsr #63', 'ret',
+  ]);
+  const out = buildValues(model).defs.get(8).x0;
+  const text = render(out);
+  assert.match(text, /\bx8\b.*\/ 19\b/, text);
+  assert.doesNotMatch(text, /\bx(?:23|26)\b/, 'do not reread either stale input: ' + text);
+  // Independent signed-64 arithmetic oracle for the instruction sequence.
+  const M = 0x1af286bca1af286cn, limit = 1n << 63n;
+  let seed = 17n;
+  const dividends = [-limit, -limit + 1n, -20n, -19n, -18n, 0n, 18n, 19n, 20n, limit - 1n];
+  for (let i = 0; i < 1024; ++i) {
+    seed = BigInt.asIntN(64, seed * 6364136223846793005n + 1442695040888963407n);
+    dividends.push(seed);
+  }
+  for (const x of dividends) {
+    const hi = x * M >> 64n;
+    assert.equal((hi >> 1n) + (BigInt.asUintN(64, hi) >> 63n), x / 19n);
+  }
 });
 
 test('sign fix does not fold a sign bit read from a 32-bit copy', () => {
