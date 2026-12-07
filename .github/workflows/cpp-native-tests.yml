@@ -33,8 +33,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: cpp-native-tests-${{ github.event.pull_request.number || github.ref }}
-  # Prioritize main health & cache warming: never cancel push-to-main runs.
+  # Every main push and manual run owns a distinct group; pending runs cannot
+  # be replaced by later pushes or dispatches. PRs retain latest-head coalescing.
+  group: cpp-native-tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -60,8 +61,10 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          changed="$(git diff --name-only "$BASE_SHA" HEAD)"
-          if grep -E '^(cpp/|third_party/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)' <<< "$changed" >/dev/null; then
+          changed="$(mktemp)"
+          trap 'rm -f "$changed"' EXIT
+          git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$changed"
+          if grep -zE '^(cpp/|third_party/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)' < "$changed" >/dev/null; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             result=$?

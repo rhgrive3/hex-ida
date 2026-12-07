@@ -181,3 +181,81 @@ test('batch-push preserves the net effect of an ordered replay stack, including 
     }
   }
 });
+
+
+test('verified deletion can be skipped when target reuses the path as a directory', () => {
+  const {root,work}=setupRepos();
+  try {
+    git(['checkout','-b','agent/delete','feat/pr'],work);
+    git(['rm','base.txt'],work);
+    git(['commit','-m','delete file'],work);
+    git(['checkout','feat/pr'],work);
+    fs.writeFileSync(path.join(work,'target.txt'),'target');
+    git(['add','target.txt'],work);
+    git(['commit','-m','independent target'],work);
+    git(['push','origin','feat/pr'],work);
+    const config={repoRoot:work,branch:'feat/pr',sources:['agent/delete']};
+    const first=runBatchPush(config);
+    git(['fetch','origin'],work);
+    git(['reset','--hard',first.headSha],work);
+    fs.mkdirSync(path.join(work,'base.txt'));
+    fs.writeFileSync(path.join(work,'base.txt','child'),'preserve');
+    git(['add','base.txt'],work);
+    git(['commit','-m','reuse deleted path'],work);
+    git(['push','origin','feat/pr'],work);
+    git(['checkout','agent/delete'],work);
+    fs.writeFileSync(path.join(work,'later.txt'),'later');
+    git(['add','later.txt'],work);
+    git(['commit','-m','later source change'],work);
+    const later=git(['rev-parse','HEAD'],work);
+    const result=runBatchPush({...config,dryRun:true});
+    assert.deepEqual(result.coalescedCommits.map(c=>c.sha),[later]);
+    assert.equal(git(['show',result.headSha+':base.txt/child'],work),'preserve');
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('batch-push plans against a live remote and does not report stale noop', () => {
+  const {root,bare,work}=setupRepos();
+  try {
+    git(['checkout','-b','agent/live','feat/pr'],work);
+    fs.writeFileSync(path.join(work,'feature.txt'),'feature');
+    git(['add','feature.txt'],work);
+    git(['commit','-m','feature'],work);
+    const source=git(['rev-parse','HEAD'],work);
+    const config={repoRoot:work,branch:'feat/pr',sources:['agent/live']};
+    const first=runBatchPush(config);
+    git(['fetch','origin'],work);
+    const other=path.join(root,'other');
+    git(['clone','--branch','feat/pr',bare,other],root);
+    git(['config','user.email','test@example.com'],other);
+    git(['config','user.name','Test'],other);
+    git(['revert','--no-edit',first.headSha],other);
+    git(['push','origin','feat/pr'],other);
+    assert.equal(git(['rev-parse','origin/feat/pr'],work),first.headSha);
+    const result=runBatchPush({...config,dryRun:true});
+    assert.equal(result.status,'dry-run-ok');
+    assert.deepEqual(result.coalescedCommits.map(c=>c.sha),[source]);
+    assert.equal(git(['show',result.headSha+':feature.txt'],work),'feature');
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('batch-push rejects successful verifiers which mutate tracked files, index or HEAD', () => {
+  const {root,work}=setupRepos();
+  try {
+    git(['checkout','-b','agent/verify','feat/pr'],work);
+    fs.writeFileSync(path.join(work,'broken.txt'),'broken');
+    git(['add','broken.txt'],work);
+    git(['commit','-m','candidate'],work);
+    const base=git(['rev-parse','origin/feat/pr'],work);
+    const config={repoRoot:work,branch:'feat/pr',sources:['agent/verify']};
+    for (const cmd of [
+      [process.execPath,'-e','require("fs").writeFileSync("broken.txt","fixed")'],
+      ['git','rm','--cached','broken.txt'],
+      ['git','reset','--hard','HEAD^'],
+      ['git','update-index','--assume-unchanged','broken.txt'],
+    ]) {
+      assert.throws(()=>runBatchPush({...config,verifyCommands:[cmd]}),/preflight modified/);
+      assert.equal(git(['ls-remote','origin','refs/heads/feat/pr'],work).split('\t')[0],base);
+    }
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});

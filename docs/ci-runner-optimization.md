@@ -24,7 +24,7 @@ This document records the production CI architecture integrated with PR #10021's
 
 ## 4. Runner Efficiency, Shadow Separation, CircleCI Deduplication & Free Compute
 - **Pinned toolchain image**: `.github/workflows/toolchain-image.yml` builds, offline smoke-tests (including ASan+UBSan, AArch64/QEMU, WASM/Binaryen, `ar`, `ccache`), and publishes `ghcr.io/rhgrive3/hex-ida-toolchain` with full `dpkg` closure verification.
-- **`main` priority**: `test-registry.yml`, `cpp-native-tests.yml`, and `decompiler-quality.yml` set `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`, ensuring `main` health verification and cache warming are never cancelled while stale PR runs yield immediately.
+- **`main` run preservation**: the three workflows use event-specific groups with unique run IDs for non-PR events. This prevents default pending-run replacement within a shared concurrency group, including manual dispatches; PR runs still coalesce by PR number. It does not promise unlimited hosted-runner capacity, protection from manual cancellation, or ordered completion.
 - **Shadow CI separation**: `.github/workflows/ci-optimization-shadow.yml` runs on `workflow_dispatch` and weekly `schedule` only (removed `on.pull_request`), eliminating ~21.6 minutes of duplicate comparison runs on normal PRs.
 - **GitHub Actions vs CircleCI**:
   - Kept on CircleCI (independent PR owners required by `final-head-admission.mjs`): `migration-guardrails`, `agent-loop-resilience`, `issue-2528-canonical-claims`, `ai-eval-contract`, plus `universal-platform-benchmark`.
@@ -33,3 +33,12 @@ This document records the production CI architecture integrated with PR #10021's
   - **GitHub-hosted `ubuntu-24.04-arm` (4-vCPU ARM64, free for public repos)**: Viable future candidate for native AArch64 differential oracle runs without `qemu-aarch64` emulation overhead, with identical GitHub isolation guarantees.
   - **CircleCI free tier**: Already actively offloads 5 independent verification jobs (`cimg/node:22.23`).
   - **Self-hosted / third-party community runners**: Rejected for public-repository PR execution due to fork-PR persistence, secret-exfiltration, and supply-chain isolation risks.
+
+## 5. Production acceptance and remaining work
+
+- The current production shard counts are fixed (1 and 3), selected from measured timings; dynamic runtime selection and wall-clock benefit at other queue loads are not proven.
+- The current production jobs still use Ubuntu-hosted runners and conditional apt installation. The published toolchain image is not yet consumed by those jobs; pin the verified, public GHCR digest only after main publication succeeds. A moving tag is not a substitute for a digest.
+- The shared exact-head WASM producer still builds without the experimental split/ccache path. Do not count Shadow cache hits as production acceleration. Native and quality PRs restore trusted main caches; cold and warm cross-run savings require measurements after main warming.
+- Acceptance requires exact-head reference/cold/warm runs with full registered test denominators, matching WASM projection and quality results, setup/transfer time, queue P50/P95, total runner-seconds, E2E wall clock and cancellation counts. Compare repeated runs under comparable queue load; do not infer a latency win solely from lower runner consumption.
+- Batch-push verifies the live push endpoint even on dry-run/noop; offline planning is unsupported. Each successful verifier must leave the candidate HEAD, index and nonignored worktree unchanged. A single historically verified replay can be skipped only when forward application is a no-op; multi-commit ranges still require the reverse/forward proof.
+- G-RECOMPILE CLI selects the syntax oracle via HEX_QUALITY_CLANG rather than generic CC and rejects non-Clang commands.

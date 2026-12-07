@@ -1260,6 +1260,16 @@ function parseCliArgs(argv) {
   return opts;
 }
 
+// CC is the generic C compiler used by builds, not the syntax oracle.
+export function selectQualityClang(env = process.env) {
+  const clang = env.HEX_QUALITY_CLANG || 'clang';
+  const probe = spawnSync(clang, ['--version'], {encoding:'utf8',timeout:10000});
+  if (probe.error || probe.status !== 0 || !/\bclang version\s+\d+/i.test(probe.stdout || '')) {
+    throw new Error('G-RECOMPILE requires a Clang syntax oracle: ' + clang);
+  }
+  return clang;
+}
+
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const opts = parseCliArgs(process.argv.slice(2));
@@ -1274,7 +1284,7 @@ if (isMain) {
       corpusPath: opts.corpusPath,
       nativeBin: opts.nativeBin,
       runClang: !opts.noClang,
-      clangBin: process.env.CC || 'clang',
+      clangBin: opts.noClang ? 'clang' : selectQualityClang(),
       cxx: process.env.CXX || 'clang++',
       concurrency: opts.concurrency,
       chunkSize: opts.chunkSize,

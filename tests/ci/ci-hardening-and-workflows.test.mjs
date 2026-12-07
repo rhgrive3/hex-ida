@@ -179,11 +179,33 @@ test('native impact detection reports true for early match in a large diff and f
       const result = spawnSync('bash', ['-c', stub + body], { encoding: 'utf8', env: { ...process.env, TARGET_SHA: 'target', BASE_SHA: 'base', GITHUB_OUTPUT: output, DIFF_FILE: diff } });
       return { status: result.status, output: fs.readFileSync(output, 'utf8').trim() };
     };
-    const large = Array.from({length: 20000}, (_, i) => 'docs/file-' + i + '.md').join('\n');
-    assert.deepEqual(run('cpp/src/test.cpp\n' + large), { status: 0, output: 'run=true' });
+    const large = Array.from({length: 20000}, (_, i) => 'docs/file-' + i + '.md').join('\0')+'\0';
+    assert.deepEqual(run('cpp/src/test.cpp\0' + large), { status: 0, output: 'run=true' });
     assert.deepEqual(run(large), { status: 0, output: 'run=false' });
-    assert.deepEqual(run('cpp/src/test.cpp', true), { status: 2, output: '' });
+    assert.deepEqual(run('cpp/新規.cpp\0'), { status: 0, output: 'run=true' });
+    assert.deepEqual(run('cpp/line\nbreak.cpp\0'), { status: 0, output: 'run=true' });
+    assert.deepEqual(run('docs/file\ncpp/fake.cpp\0'), { status: 0, output: 'run=false' });
+    // With --no-renames a move out of cpp includes both the removed and added paths.
+    assert.deepEqual(run('cpp/old.cpp\0docs/new.cpp\0'), { status: 0, output: 'run=true' });
+    assert.match(body,/git diff --name-only --no-renames -z/);
+    assert.deepEqual(run('cpp/src/test.cpp\0', true), { status: 2, output: '' });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+
+test('non-PR CI runs cannot replace pending main checks or manual dispatches', () => {
+  for (const file of ['cpp-native-tests','decompiler-quality','test-registry']) {
+    const yaml=fs.readFileSync(new URL('../../.github/workflows/'+file+'.yml',import.meta.url),'utf8');
+    assert.match(yaml, /group: [^\n]+\$\{\{ github\.event_name \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.run_id \}\}/);
+  }
+});
+
+test('quality CLI syntax oracle rejects non-Clang independently of generic CC', async () => {
+  const {selectQualityClang}=await import('../../tools/decompiler/quality/measure.mjs');
+  assert.throws(()=>selectQualityClang({CC:'clang-18',HEX_QUALITY_CLANG:process.execPath}), /requires a Clang syntax oracle/);
+  assert.throws(()=>selectQualityClang({HEX_QUALITY_CLANG:'/nonexistent/clang'}), /requires a Clang syntax oracle/);
+  const yaml=fs.readFileSync(new URL('../../.github/workflows/decompiler-quality.yml',import.meta.url),'utf8');
+  assert.equal((yaml.match(/HEX_QUALITY_CLANG: clang-18/g)||[]).length,2);
 });

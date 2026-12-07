@@ -129,7 +129,7 @@ function virtualCommit(tree, parent, opts) {
     'commit-tree', tree, '-p', parent, '-m', 'virtual replay plan'], opts);
 }
 
-// A net-zero range is not enough: if a later source change canceled an
+// A net-zero multi-commit range is not enough: if a later source change canceled an
 // earlier one, a target-side revert can resurrect the intermediate state.
 // Reverse every source step from the current tree, then replay forward.
 // Each step must really change the tree; the round trip must restore every
@@ -200,7 +200,7 @@ export function collectPendingCommits({ repoRoot, baseRef, sources }) {
     let skipEnd = i;
     for (let j = verifiedEnd; j > i; j--) {
       if (replayTree(first.parent, planned, range[j - 1].sha, opts) === currentTree &&
-          rangeAlreadyPresent(range, i, j, planned, opts)) {
+          (j === i + 1 || rangeAlreadyPresent(range, i, j, planned, opts))) {
         skipEnd = j;
         break;
       }
@@ -217,6 +217,42 @@ export function collectPendingCommits({ repoRoot, baseRef, sources }) {
   return commits;
 }
 
+// Resolve the actual push endpoint, not a stale remote-tracking ref. Refuse
+// multiple push URLs: a lease cannot make independent repositories atomic.
+function pushEndpoint(cfg) {
+  const urls = mustGit(['remote', 'get-url', '--push', '--all', cfg.remote], {cwd:cfg.repoRoot}).split('\n');
+  if (urls.length !== 1 || !urls[0] || urls[0].startsWith('-')) {
+    throw new Error('batch-push requires exactly one valid remote push URL');
+  }
+  return urls[0];
+}
+
+function liveTarget(cfg, endpoint) {
+  const name = 'refs/heads/' + cfg.branch;
+  const result = git(['ls-remote', '--refs', '--exit-code', endpoint, name], {cwd:cfg.repoRoot});
+  if (result.status === 2 && !result.stdout.trim()) return null;
+  if (result.status !== 0) throw new Error('unable to verify live target ref: ' + (result.stderr || result.stdout));
+  const fields = result.stdout.trim().split('\t');
+  if (fields.length !== 2 || fields[1] !== name || !/^[0-9a-f]{40,64}$/.test(fields[0])) {
+    throw new Error('invalid live target ref response');
+  }
+  return fields[0];
+}
+
+function assertVerifiedTree(cwd, headSha) {
+  const opts = {cwd};
+  if (mustGit(['rev-parse','HEAD'], opts) !== headSha ||
+      mustGit(['write-tree'], opts) !== mustGit(['rev-parse',headSha+'^{tree}'],opts) ||
+      mustGit(['status','--porcelain','--untracked-files=all','--ignore-submodules=none'],opts)) {
+    throw new Error('preflight modified verified HEAD, index, or worktree');
+  }
+  // Do not let assume-unchanged / skip-worktree hide tracked modifications.
+  const flags = mustGit(['ls-files','-v'],opts).split('\n');
+  if (flags.some(line => /^[a-zS] /.test(line))) {
+    throw new Error('preflight modified tracked-file visibility flags');
+  }
+}
+
 export function runBatchPush(rawConfig) {
   const cfg = validateBatchPushConfig(rawConfig);
   const status = mustGit(['status', '--porcelain'], { cwd: cfg.repoRoot });
@@ -224,14 +260,20 @@ export function runBatchPush(rawConfig) {
     throw new Error('working tree is dirty; commit or stash changes before batch-push');
   }
 
-  // Resolve target base ref (prefer remote tracking ref if present, else local branch)
-  const remoteRef = `refs/remotes/${cfg.remote}/${cfg.branch}`;
-  const hasRemote = git(['rev-parse', '--verify', '--quiet', remoteRef], { cwd: cfg.repoRoot }).status === 0;
-  const baseRef = hasRemote ? remoteRef : cfg.branch;
-  const baseSha = mustGit(['rev-parse', baseRef], { cwd: cfg.repoRoot });
+  // Dry-run is also online: planning against an unverified offline ref is
+  // intentionally unsupported. Fetch the exact advertised commit by SHA.
+  const endpoint = pushEndpoint(cfg);
+  const remoteSha = liveTarget(cfg, endpoint);
+  if (remoteSha) {
+    mustGit(['fetch','--no-tags','--no-write-fetch-head',endpoint,remoteSha],{cwd:cfg.repoRoot});
+    if (liveTarget(cfg, endpoint) !== remoteSha) throw new Error('remote target moved during fetch');
+  }
+  const baseSha = mustGit(['rev-parse', remoteSha || 'refs/heads/' + cfg.branch], { cwd: cfg.repoRoot });
 
   const commits = collectPendingCommits({ repoRoot: cfg.repoRoot, baseRef: baseSha, sources: cfg.sources });
   if (commits.length === 0) {
+    if (!remoteSha) throw new Error('target branch is absent remotely; cannot report noop');
+    if (liveTarget(cfg, endpoint) !== remoteSha) throw new Error('remote target moved during noop planning');
     return {
       status: 'noop',
       branch: cfg.branch,
@@ -262,16 +304,22 @@ export function runBatchPush(rawConfig) {
 
     const headSha = mustGit(['rev-parse', 'HEAD'], { cwd: tmpDir });
 
+    assertVerifiedTree(tmpDir, headSha);
     for (const cmd of cfg.verifyCommands) {
+      assertVerifiedTree(tmpDir, headSha);
       const vr = spawnSync(cmd[0], cmd.slice(1), { cwd: tmpDir, encoding: 'utf8', stdio: 'pipe', maxBuffer: 32 * 1024 * 1024 });
       if (vr.error || vr.status !== 0) {
         throw new Error(`preflight verification failed (${cmd.join(' ')}): ${(vr.stderr || vr.stdout || vr.error?.message || '').trim()}`);
       }
+      assertVerifiedTree(tmpDir, headSha);
     }
+    assertVerifiedTree(tmpDir, headSha);
+    if (liveTarget(cfg, endpoint) !== remoteSha) throw new Error('remote target moved during verification');
 
     if (!cfg.dryRun) {
-      const leaseArg = hasRemote ? `--force-with-lease=refs/heads/${cfg.branch}:${baseSha}` : '--force-with-lease';
-      mustGit(['push', leaseArg, cfg.remote, `${headSha}:refs/heads/${cfg.branch}`], { cwd: tmpDir });
+      const leaseArg = `--force-with-lease=refs/heads/${cfg.branch}:${remoteSha || ''}`;
+      mustGit(['push', leaseArg, endpoint, `${headSha}:refs/heads/${cfg.branch}`], { cwd: tmpDir });
+      if (liveTarget(cfg, endpoint) !== headSha) throw new Error('remote target differs after push');
     }
 
     return {

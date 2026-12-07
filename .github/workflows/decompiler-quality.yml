@@ -46,8 +46,9 @@ permissions:
   actions: read
 
 concurrency:
-  group: decompiler-quality-${{ github.event.pull_request.number || github.ref }}
-  # Prioritize main baseline generation & cache warming: never cancel push-to-main runs.
+  # Do not share main push/dispatch groups: even cancel-in-progress=false
+  # otherwise replaces pending runs before their baseline has been checked.
+  group: decompiler-quality-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -127,6 +128,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           CXX: clang++-18
           CC: clang-18
+          HEX_QUALITY_CLANG: clang-18
           HEX_CI_CCACHE: '1'
           HEX_CI_SPLIT_NATIVE: '1'
           HEX_CI_QUALITY_PROVENANCE: '1'
@@ -161,6 +163,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           CXX: clang++-18
           CC: clang-18
+          HEX_QUALITY_CLANG: clang-18
           HEX_CI_CCACHE: '1'
           HEX_CI_SPLIT_NATIVE: '1'
           HEX_CI_QUALITY_PROVENANCE: '1'
