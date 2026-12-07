@@ -3,21 +3,10 @@ name: Generated userscript main sync
 on:
   push:
     branches: [main]
-    paths:
-      - 'js/userscript/**'
-      - 'scripts/build-userscript.mjs'
-      - 'scripts/userscript-release-version.mjs'
-      - 'scripts/sync-generated-userscript.mjs'
-      - 'tools/validation/generated-output-policy.mjs'
-      - 'tests/dev-agent/sync-generated-userscript.mjs'
-      - 'userscript/**'
-      - 'package.json'
-      - 'package-lock.json'
-      - '.github/workflows/generated-sync.yml'
-      - '.github/workflows/generated-userscript-autofix.yml'
-      - '.github/workflows/generated-userscript-main-sync.yml'
   workflow_dispatch:
 
+# No main bypass, no write permission for the build token. A dedicated
+# credential is used only to publish a separate protected generated-train PR.
 permissions:
   contents: read
 
@@ -27,60 +16,96 @@ concurrency:
 
 jobs:
   sync:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - name: Harden Runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: audit
       - name: Checkout exact main push
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 1
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci --no-audit --no-fund
-      - name: Prove protected-main generated-output boundaries
-        run: node tests/dev-agent/sync-generated-userscript.mjs
-      - name: Rebuild canonical userscript outputs
-        run: npm run userscript:build
-      - name: Restore deployment-only build identity
-        run: git restore --source=HEAD --worktree -- js/userscript/deployment-identity.generated.js
-      - name: Require canonical generated outputs to remain tracked
+      - name: Verify ownership and determine whether main changed source
+        id: plan
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          node tools/validation/generated-train.test.mjs
+          node tests/dev-agent/sync-generated-userscript.mjs
+          # Generated-only merges terminate here: no rebuild, no self-loop.
+          if [[ "$EVENT" == workflow_dispatch || "$BEFORE" =~ ^0+$ ]]; then
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          else
+            [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]]
+            git cat-file -e "$BEFORE^{commit}" 2>/dev/null || git fetch --depth=1 origin "$BEFORE"
+            echo "build=$(node tools/validation/generated-train.mjs plan "$BEFORE")" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install frozen WASM toolchain
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen
+          /usr/lib/llvm-18/bin/clang++ --version | grep -E 'clang version 18[.]'
+          /usr/lib/llvm-18/bin/wasm-ld --version
+          wasm-opt --version
+          echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
+      - name: Rebuild canonical projection once
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          node scripts/build-wasm.mjs
+          npm run userscript:build
+          git restore --source=HEAD --worktree -- js/userscript/deployment-identity.generated.js
+          node scripts/generate-manifest.mjs
+          node tools/docs/gen-facts.mjs
+      - name: Stage only canonical tracked outputs
+        if: steps.plan.outputs.build == 'true'
+        id: projection
+        run: echo "changed=$(node tools/validation/generated-train.mjs stage)" >> "$GITHUB_OUTPUT"
+      - name: Publish exact-source generated-only PR
+        if: steps.projection.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GENERATED_TRAIN_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          git ls-files --error-unmatch -- \
-            userscript/hex.user.template.js \
-            userscript/release-version.json >/dev/null
-      - name: Require main generated outputs to be canonical
-        shell: bash
-        run: |
-          set -euo pipefail
-          unexpected=()
-          while IFS= read -r -d '' entry; do
-            [[ -z "$entry" ]] && continue
-            status="${entry:0:2}"
-            path="${entry:3}"
-            case "$path" in
-              userscript/hex.user.template.js|userscript/release-version.json) ;;
-              *) unexpected+=("$path") ;;
-            esac
-            if [[ "$status" =~ [RC] ]]; then
-              IFS= read -r -d '' orig_path || true
-              case "$orig_path" in
-                userscript/hex.user.template.js|userscript/release-version.json) ;;
-                *) unexpected+=("$orig_path") ;;
-              esac
-            fi
-          done < <(git status --porcelain=v1 -z --untracked-files=all)
-          if [[ ${#unexpected[@]} -gt 0 ]]; then
-            echo 'userscript:build changed files outside the generated-output allowlist:' >&2
-            printf '%s\n' "${unexpected[@]}" >&2
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo '::error::Configure GENERATED_TRAIN_TOKEN for a dedicated publisher (contents and pull requests write, issue label access). Do not bypass main.' 
             exit 1
           fi
-          git diff --exit-code -- userscript/hex.user.template.js userscript/release-version.json
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          remote_main="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [[ "$remote_main" != "$GITHUB_SHA" ]]; then
+            echo 'Main advanced; the newer main push owns regeneration.'
+            exit 0
+          fi
+          branch="automation/generated-$GITHUB_SHA"
+          git config user.name 'hex-generated[bot]'
+          git config user.email 'hex-generated[bot]@users.noreply.github.com'
+          git commit -m "chore(generated): publish projection of $GITHUB_SHA"
+          gh auth setup-git
+          remote_branch="$(git ls-remote origin "refs/heads/$branch" | cut -f1)"
+          if [[ -n "$remote_branch" ]]; then
+            # A rerun may reuse a completed publish, never force-push it.
+            git fetch --depth=2 origin "refs/heads/$branch"
+            [[ "$(git rev-parse FETCH_HEAD^)" == "$GITHUB_SHA" ]]
+            [[ "$(git rev-parse FETCH_HEAD^{tree})" == "$(git rev-parse HEAD^{tree})" ]]
+          else
+            git -c core.hooksPath=/dev/null push origin "HEAD:refs/heads/$branch"
+          fi
+          if [[ -n "$(gh pr list --state open --base main --head "$branch" --json number --jq '.[].number')" ]]; then
+            echo 'Exact-source generated PR already exists.'
+            exit 0
+          fi
+          [[ "$(git ls-remote origin refs/heads/main | cut -f1)" == "$GITHUB_SHA" ]] || exit 0
+          gh pr create --base main --head "$branch" --label generated-train \
+            --title "chore(generated): sync ${GITHUB_SHA:0:12}" \
+            --body "Bot-built projection of exact main $GITHUB_SHA. Generated-only; normal protected-main checks remain required. Never rebase or hand-edit; regenerate from newer main instead."

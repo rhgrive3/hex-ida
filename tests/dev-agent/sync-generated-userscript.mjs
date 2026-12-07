@@ -40,8 +40,12 @@ assert.match(mainSyncWorkflow, /^permissions:\n  contents: read$/m);
 assert.doesNotMatch(mainSyncWorkflow, /^permissions:\n  contents: write$/m);
 assert.match(mainSyncWorkflow, /persist-credentials: false/);
 assert.match(mainSyncWorkflow, /npm run userscript:build/);
-assert.match(mainSyncWorkflow, /git ls-files --error-unmatch --[\s\\]+userscript\/hex\.user\.template\.js[\s\\]+userscript\/release-version\.json/);
-assert.match(mainSyncWorkflow, /git diff --exit-code -- userscript\/hex\.user\.template\.js userscript\/release-version\.json/);
+assert.match(mainSyncWorkflow, /generated-train\.mjs plan/);
+assert.match(mainSyncWorkflow, /generated-train\.mjs stage/);
+assert.match(mainSyncWorkflow, /gh pr create --base main --head "\$branch" --label generated-train/);
+assert.match(mainSyncWorkflow, /git .*push origin "HEAD:refs\/heads\/\$branch"/);
+assert.doesNotMatch(mainSyncWorkflow, /push origin ["']?HEAD:refs\/heads\/main/);
+assert.match(mainSyncWorkflow, /secrets\.GENERATED_TRAIN_TOKEN/);
 assert.doesNotMatch(mainSyncWorkflow, /sync-generated-userscript\.mjs --rebuild/, 'main workflow must never direct-push generated output');
 
 const readOnlySyncWorkflow = fs.readFileSync(path.join(ROOT, '.github/workflows/generated-sync.yml'), 'utf8');
