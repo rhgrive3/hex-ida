@@ -242,12 +242,24 @@ static bool resolve_call_arg_roots_v2(void* user,
       static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
   out->reg_mask = gp_bits | fp_bits;
   if (proto.has_return && !mat.partial && !mat.uses_x8_sret &&
-      !mat.ret.is_aggregate && !mat.ret.swift_throws &&
-      mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR2 &&
-      mat.ret.reg_count == 2u &&
-      mat.ret.regs[1].bank == hex::abi::RegBank::GP &&
-      mat.ret.regs[1].index == 1u) {
-    out->ret_reg_mask |= (1ULL << 1u);
+      !mat.ret.is_aggregate && !mat.ret.swift_throws) {
+    if (mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR2 &&
+        mat.ret.reg_count == 2u &&
+        mat.ret.regs[1].bank == hex::abi::RegBank::GP &&
+        mat.ret.regs[1].index == 1u) {
+      out->ret_reg_mask |= (1ULL << 1u);
+    } else if (mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR1 &&
+               mat.ret.reg_count >= 1u &&
+               mat.ret.regs[0].bank == hex::abi::RegBank::GP) {
+      out->ret_reg_mask |= (1ULL << mat.ret.regs[0].index);
+    } else if ((mat.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR ||
+                mat.ret.kind == hex::decomp::ir::CallReturnKind::HFA_HVA)) {
+      for (uint32_t r = 0u; r < mat.ret.reg_count && r < 4u; ++r) {
+        if (mat.ret.regs[r].bank == hex::abi::RegBank::FP && mat.ret.regs[r].index < 8u) {
+          out->ret_reg_mask |= (1ULL << (SsaBuildOptions::kCallArgRootVecShift + mat.ret.regs[r].index));
+        }
+      }
+    }
   }
   return true;
 }
@@ -543,6 +555,15 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     const IrInst& ins = fn.insts[i];
     if (ins.op != OP_SYS_INTRINSIC || ins.subop != IR_SYS_SVC ||
         ins.block >= fn.num_blocks || !fn.cfg.reachable_mask[ins.block]) continue;
+    out->status = HEX_ERR_UNSUPPORTED;
+    out->failed_stage = IRV2_VALIDATE;
+    out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+    out->validate.ok = false;
+    out->validate.unhandled_op_count = 1u;
+    return out->status;
+  }
+
+  if (fn.ret_abi_ambiguous && !(in.user_ctx && in.user_ctx->has_ret_type())) {
     out->status = HEX_ERR_UNSUPPORTED;
     out->failed_stage = IRV2_VALIDATE;
     out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;

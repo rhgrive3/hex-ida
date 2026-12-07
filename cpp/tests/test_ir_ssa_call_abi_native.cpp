@@ -2587,7 +2587,8 @@ static void test_fp_return_excludes_clobbered_x0() {
   }
 
   // 6. Negative (MUST FAIL CLOSED): GP-returning wrapper with dead FP scratch (`bl g; fabs d0, d0; ret`)
-  //    must NOT erase x0 or select d0 as the function result!
+  //    with unprototyped g must NOT erase x0 or select d0 as the function result (marks ambiguous).
+  //    With a GP prototype for g, it resolves cleanly to x0 without ambiguity.
   {
     const uint32_t prog[] = {
         enc_bl(16),   // 0: bl g
@@ -2597,6 +2598,51 @@ static void test_fp_return_excludes_clobbered_x0() {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
     CHECK(b.fn.has_ret_val && !b.fn.ret_is_fp);
+    CHECK(b.fn.ret_abi_ambiguous);
+
+    Built b_gp;
+    b_gp.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_reg_mask = 1ULL;  // x0 GP return
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b_gp.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b_gp.fn) == HEX_OK);
+    CHECK(b_gp.fn.has_ret_val && !b_gp.fn.ret_is_fp && !b_gp.fn.ret_abi_ambiguous);
+  }
+
+  // 7. Negative/Positive: `bl g; fadd d0, d0, d0; ret` with unprototyped g must fail closed
+  //    (ret_abi_ambiguous = true) rather than silently picking x0 and deleting fadd;
+  //    with an FP prototype for g, it resolves cleanly to d0!
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // 0: bl g
+        0x1E602800u,  // 1: fadd d0, d0, d0
+        enc_ret(),    // 2: ret
+    };
+    Built b_unproto;
+    build_unproto(b_unproto, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b_unproto.fn.ret_abi_ambiguous);
+    CHECK(!b_unproto.fn.ret_is_fp);
+
+    Built b_fp;
+    b_fp.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_reg_mask = (1ULL << SsaBuildOptions::kCallArgRootVecShift);  // d0 FP return
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b_fp.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b_fp.fn) == HEX_OK);
+    CHECK(b_fp.fn.has_ret_val && b_fp.fn.ret_is_fp && b_fp.fn.ret_width == 64u);
+    CHECK(!b_fp.fn.ret_abi_ambiguous);
   }
 }
 

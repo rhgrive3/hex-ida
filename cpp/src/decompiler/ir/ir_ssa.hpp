@@ -246,6 +246,9 @@ struct SsaFunction {
   // True when some reachable RET leaves a value computed in this function in v0.
   // Return inference may still pick an integer return; callers use this to fail closed.
   bool ret_v0_computed = false;
+  // True when an unprototyped call's x0 and v0..v3 (or ops derived from them)
+  // both reach TERM_RET without live non-RET uses, making GP vs FP return ambiguous.
+  bool ret_abi_ambiguous = false;
   uint32_t live_inst_count = 0u;
 
   // Pre-call register snapshots (one per emitted OP_CALL / OP_ICALL, dominator-walk order).

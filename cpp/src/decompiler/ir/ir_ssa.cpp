@@ -5621,9 +5621,14 @@ HexStatus build_arm64_ssa(
       // evidence, and shared calls are never re-scanned per TERM_RET block.
       uint8_t* call_fp_ret_clobbered_x0 =
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+      uint8_t* call_proto_known =
+          hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+      uint8_t* call_has_gp_use_arr =
+          hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       uint32_t* live_non_ret = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
       uint32_t* live_work = arena.alloc<uint32_t>(out->num_insts > 0u ? out->num_insts : 1u);
-      if (call_fp_ret_clobbered_x0 && live_non_ret && live_work) {
+      if (call_fp_ret_clobbered_x0 && call_proto_known && call_has_gp_use_arr &&
+          live_non_ret && live_work) {
         uint32_t lw_head = 0u, lw_tail = 0u;
         auto push_live = [&](uint32_t id) {
           if (id >= out->num_insts) return;
@@ -5678,9 +5683,8 @@ HexStatus build_arm64_ssa(
         }
         uint8_t* call_has_live_fp =
             hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
-        uint8_t* call_has_gp_use =
-            hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
-        if (call_has_live_fp && call_has_gp_use) {
+        uint8_t* call_has_gp_use = call_has_gp_use_arr;
+        if (call_has_live_fp) {
           for (uint32_t i = 0u; i < out->num_insts; ++i) {
             const IrInst& u = out->insts[i];
             if (!out->cfg.reachable_mask[u.block] || u.op == OP_NOP) continue;
@@ -5724,13 +5728,60 @@ HexStatus build_arm64_ssa(
           }
           for (uint32_t i = 0u; i < out->num_insts; ++i) {
             const IrInst& ci = out->insts[i];
-            if ((ci.op == OP_CALL || ci.op == OP_ICALL) &&
-                call_has_live_fp[i] != 0u && call_has_gp_use[i] == 0u) {
+            if (ci.op != OP_CALL && ci.op != OP_ICALL) continue;
+            if (out->call_arg_roots_v2 != nullptr) {
+              SsaBuildOptions::SsaCallArgRootInfo info{};
+              const uint64_t target = (ci.op == OP_CALL) ? ci.imm : 0ULL;
+              if (out->call_arg_roots_v2(out->call_arg_roots_user, i, target, &info) &&
+                  info.proto_known) {
+                call_proto_known[i] = 1u;
+                const bool has_fp_ret =
+                    ((info.ret_reg_mask >> SsaBuildOptions::kCallArgRootVecShift) & 0xFULL) != 0ULL;
+                const bool has_gp_ret = (info.ret_reg_mask & 1ULL) != 0ULL;
+                if (has_fp_ret && !has_gp_ret && call_has_gp_use[i] == 0u) {
+                  call_fp_ret_clobbered_x0[i] = 1u;
+                }
+                continue;
+              }
+            }
+            if (call_has_live_fp[i] != 0u && call_has_gp_use[i] == 0u) {
               call_fp_ret_clobbered_x0[i] = 1u;
             }
           }
         }
       }
+      auto uses_call_fp_clobber = [&](uint32_t root, uint32_t cid) -> bool {
+        uint32_t walk[64] = {root};
+        uint32_t count = 1u;
+        for (uint32_t j = 0u; j < count; ++j) {
+          const uint32_t id = walk[j];
+          if (id >= out->num_insts) continue;
+          const IrInst& ins = out->insts[id];
+          if (ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_FULL &&
+              ins.reg_class == REG_CLASS_VEC && ins.imm <= 3u && ins.src0 == cid) {
+            return j > 0u;
+          }
+          if (ins.op == OP_CALL_CLOBBER) continue;
+          auto push_u = [&](uint32_t v) {
+            if (v >= out->num_insts) return;
+            for (uint32_t s = 0u; s < count; ++s) {
+              if (walk[s] == v) return;
+            }
+            if (count < 64u) walk[count++] = v;
+          };
+          if (ins.op == OP_PHI && out->phi_args && ins.phi_cnt > 0u &&
+              ins.phi_off <= out->num_phi_args && ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
+            for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+              push_u(out->phi_args[ins.phi_off + k].val);
+            }
+          } else {
+            push_u(ins.src0);
+            push_u(ins.src1);
+            push_u(ins.src2);
+          }
+        }
+        return false;
+      };
       for (uint32_t b = 0u; b < nb && all_x0_scratch; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
         has_ret = true;
@@ -5738,6 +5789,19 @@ HexStatus build_arm64_ssa(
         for (uint32_t hop = 0u; x0_id < out->num_insts && hop < 64u; ++hop) {
           if (out->insts[x0_id].op != OP_COPY) break;
           x0_id = out->insts[x0_id].src0;
+        }
+        if (x0_id < out->num_insts &&
+            (out->insts[x0_id].op == OP_CALL || out->insts[x0_id].op == OP_ICALL) &&
+            call_fp_ret_clobbered_x0 && call_fp_ret_clobbered_x0[x0_id] == 0u &&
+            (!call_proto_known || call_proto_known[x0_id] == 0u) &&
+            (!call_has_gp_use_arr || call_has_gp_use_arr[x0_id] == 0u)) {
+          bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[b], x0_id);
+          for (uint32_t k = 0u; k < 3u && !fp_reaches_ret; ++k) {
+            fp_reaches_ret = uses_call_fp_clobber(ret_vec_hi[b * 3u + k], x0_id);
+          }
+          if (fp_reaches_ret) {
+            out->ret_abi_ambiguous = true;
+          }
         }
         const bool is_unwritten = (x0_id >= out->num_insts) ||
             (out->insts[x0_id].op == OP_PARAM) ||
