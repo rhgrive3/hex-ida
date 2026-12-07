@@ -16,7 +16,7 @@ workflow identity and independent artifact verification are deployed and tested.
   HEX_CI_SPLIT_WASM=1 additionally enables the corresponding split build experiment. Unset these
   switches for the original commands. No shared remote cache or CI result reuse is enabled.
 - toolchains: image recipe requires an immutable Ubuntu base digest, signed apt snapshot and exact
-  package versions. Build and publish only in protected workflow; verify full package closure and
+  package versions plus a complete installed-package inventory digest. The image recipe covers native/WASM tooling; Node setup remains separate and pinned. Build and publish only in protected workflow; verify full package closure and
   actual installed compiler binaries, image digest, runtime, oracle and fixture hashes.
 - shadow-plan: estimates shard schedules from the existing timing table; not real p95 and not an
   execution manifest. It does not change current four-shard workflows.

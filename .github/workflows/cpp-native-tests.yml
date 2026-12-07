@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'cpp/**'
+      - 'third_party/**'
       - 'wasm/**'
       - 'scripts/run-cpp-native-tests.mjs'
       - 'tools/ci/compiler-cache.mjs'
@@ -53,7 +54,7 @@ jobs:
           fi
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           changed="$(git diff --name-only "$BASE_SHA" HEAD)"
-          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|third_party/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -105,7 +106,7 @@ jobs:
           fi
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           changed="$(git diff --name-only "$BASE_SHA" HEAD)"
-          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|third_party/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

@@ -2,6 +2,8 @@
 set -euo pipefail
 snapshot="$1"
 lock="$2"
+closure="$3"
+[[ "$closure" =~ ^[a-f0-9]{64}$ ]]
 # Ubuntu snapshot date (UTC), not an arbitrary URL.
 [[ "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
 read -r -a packages <<< "$lock"
@@ -17,4 +19,10 @@ printf 'deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/%s noble-s
 apt-get update
 apt-get install -y --no-install-recommends "${packages[@]}"
 dpkg-query -W -f='${Package}=${Version}\n' | LC_ALL=C sort > /hex-toolchain-packages.lock
+printf '%s  %s\n' "$closure" /hex-toolchain-packages.lock | sha256sum -c -
+for tool in clang-18 clang++-18 ld.lld-18 llvm-objdump-18 llvm-mc-18 llvm-objcopy-18 wasm-opt qemu-aarch64 aarch64-linux-gnu-gcc ccache ninja git; do
+  command -v "$tool" >/dev/null
+  "$tool" --version >/dev/null
+done
+clang-18 --version | grep -Eq 'clang version 18[.]'
 rm -rf /var/lib/apt/lists/*
