@@ -51,17 +51,57 @@ test('SMULH can recover a quotient from a surviving full-width dividend snapshot
   assert.match(text, /\bx8\b.*\/ 19\b/, text);
   assert.doesNotMatch(text, /\bx(?:23|26)\b/, 'do not reread either stale input: ' + text);
   // Independent signed-64 arithmetic oracle for the instruction sequence.
-  const M = 0x1af286bca1af286cn, limit = 1n << 63n;
+  const limit = 1n << 63n;
+  const magics = [
+    [0x1af286bca1af286cn, 1n, 19n],
+    // This valid magic's rounding error reaches the conservative bound.
+    [0x2aaaaaaaaaaaaaabn, 1n, 12n],
+  ];
   let seed = 17n;
   const dividends = [-limit, -limit + 1n, -20n, -19n, -18n, 0n, 18n, 19n, 20n, limit - 1n];
   for (let i = 0; i < 1024; ++i) {
     seed = BigInt.asIntN(64, seed * 6364136223846793005n + 1442695040888963407n);
     dividends.push(seed);
   }
-  for (const x of dividends) {
-    const hi = x * M >> 64n;
-    assert.equal((hi >> 1n) + (BigInt.asUintN(64, hi) >> 63n), x / 19n);
+  for (const [M, shift, divisor] of magics) {
+    const boundaries = [-limit, -limit + 1n, limit - 1n];
+    for (const x of boundaries)
+      dividends.push(x / divisor * divisor - 1n, x / divisor * divisor, x / divisor * divisor + 1n);
+    for (const x of dividends) {
+      if (x < -limit || x >= limit) continue;
+      const hi = x * M >> 64n;
+      assert.equal((hi >> shift) + (BigInt.asUintN(64, hi) >> 63n), x / divisor);
+    }
   }
+});
+
+test('a high-half unsigned approximation is not made reachable by a signed snapshot', () => {
+  const model = modelOf([
+    'mul x8, x23, x26',
+    'mov x9, #0x6667', 'movk x9, #0x6666, lsl #16',
+    'movk x9, #0x6666, lsl #32', 'movk x9, #0x6666, lsl #48',
+    'umulh x23, x8, x9', 'mov x26, #123', 'lsr x0, x23, #1', 'ret',
+  ]);
+  const text = render(buildValues(model).defs.get(7).x0);
+  assert.doesNotMatch(text, /\/.*\b5\b/, text);
+  assert.match(text, />> 1\b/, text);
+  const n = (1n << 64n) - 2n;
+  assert.notEqual((n * 0x6666666666666667n) >> 65n, n / 5n);
+});
+
+test('a signed multiply-high snapshot cannot enable an unproved add-self quotient', () => {
+  const model = modelOf([
+    'mul x8, x23, x26', 'mov x9, #0x8000000000000000',
+    'smulh x23, x8, x9', 'mov x26, #123', 'add x25, x23, x8',
+    'asr x27, x25, #1', 'add x0, x27, x25, lsr #63', 'ret',
+  ]);
+  const text = render(buildValues(model).defs.get(6).x0);
+  assert.doesNotMatch(text, /\/ 4\b/, text);
+  assert.match(text, />> 1\b/, text);
+  const n = -4n, hi = BigInt.asIntN(64, (n * -(1n << 63n)) >> 64n);
+  const adjusted = BigInt.asIntN(64, hi + n);
+  assert.equal((adjusted >> 1n) + (BigInt.asUintN(64, adjusted) >> 63n), 0n);
+  assert.notEqual(0n, n / 4n);
 });
 
 test('sign fix does not fold a sign bit read from a 32-bit copy', () => {

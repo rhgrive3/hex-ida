@@ -1119,13 +1119,15 @@ export function buildValues(model, opts) {
       // the high half destroys one of the source expression's dependencies.
       // Pin its own reaching definition instead of substituting a stale input.
       const highOperand = (op, value) => {
-        if (op?.k !== 'reg' || op.cls !== 'gp' || op.bits !== 64 || op.shift || !dst || dst === 'zr') return value;
+        if (base !== 'smulh' || op?.k !== 'reg' || op.cls !== 'gp' || op.bits !== 64 ||
+            op.shift || !dst || dst === 'zr') return value;
         const key = regKeyOf(op);
         if (!key || key === 'zr' || key === dst || value?.k === 'reg' || nodeDef.get(value)?.reg !== key ||
             !dependsOnRegOrCall(value, dst)) return value;
         const snapshot = regNode(key, row);
         snapshot.prevDef = value;
         snapshot.clobberedReg = dst;
+        snapshot.highProductSnapshot = true;
         return snapshot;
       };
       emit(dst, node('bin', { op: base === 'smulh' ? 'smulh' : 'umulh',
@@ -1729,6 +1731,10 @@ function asMagicDivision(inner, shift, op) {
   }
   const hi = magicHigh(core);
   if (hi) {
+    // New full-width snapshots only admit the direct signed path below,
+    // whose width and rounding are proved. Do not extend the weaker
+    // unsigned or add-self recognizers to a previously unreachable shape.
+    if (hi.n?.highProductSnapshot && (kind !== 'sdiv' || plusSelf || core.op !== 'smulh')) return null;
     let m = hi.m;
     if (plusSelf || kind === 'udiv') {
       // 補正つき・または符号なし umulh ＝ 魔法数は符号なしで読む
