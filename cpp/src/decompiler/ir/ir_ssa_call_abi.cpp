@@ -1211,20 +1211,26 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // G9: do not invent an argument count or return shape.
       s.has_proto = false;
       s.partial = true;
-      // A full GP argument prefix can spill subsequent arguments to the stack.
-      // In that case a replacement store is itself an outgoing candidate.
+      // AAPCS64 GP and FP/SIMD allocation banks overflow independently.
+      // Guessed arguments are materialized as a GP prefix followed by an FP
+      // prefix; test each full bank at its corresponding position.
       const SsaCallRegSnapshot* snap = find_snapshot(fn, i);
-      bool full_gp_prefix = snap && fn.call_args && ins.call_arg_cnt >= 8u &&
-          ins.call_arg_off <= fn.num_call_args && 8u <= fn.num_call_args - ins.call_arg_off;
+      const bool valid_args = snap && fn.call_args && ins.call_arg_cnt >= 8u &&
+          ins.call_arg_off <= fn.num_call_args &&
+          ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off;
+      bool full_gp_prefix = valid_args;
       for (uint32_t r = 0u; full_gp_prefix && r < 8u; ++r) {
         const uint32_t value = fn.call_args[ins.call_arg_off + r];
         full_gp_prefix = value < fn.num_insts && value == snap->gp[r];
       }
-      // When all 8 GP argument registers are live (full_gp_prefix), any stack
-      // store at or above SP can be an outgoing argument (check_all_stores=true);
-      // otherwise only saved callee-register stores are checked.
-      s.unprototyped_stack_args_unknown = (has_saved_stack_store || (has_stack_store && full_gp_prefix)) &&
-          unknown_stack_args_may_read_store(fn, i, snap, /*check_all_stores=*/full_gp_prefix, scratch);
+      bool full_fp_prefix = valid_args && kCallSnapVecRegs >= 8u;
+      for (uint32_t r = 0u; full_fp_prefix && r < 8u; ++r) {
+        const uint32_t value = fn.call_args[ins.call_arg_off + ins.call_arg_cnt - 8u + r];
+        full_fp_prefix = value < fn.num_insts && value == snap->vec[r];
+      }
+      const bool full_arg_bank = full_gp_prefix || full_fp_prefix;
+      s.unprototyped_stack_args_unknown = (has_saved_stack_store || (has_stack_store && full_arg_bank)) &&
+          unknown_stack_args_may_read_store(fn, i, snap, /*check_all_stores=*/full_arg_bank, scratch);
       continue;
     }
 

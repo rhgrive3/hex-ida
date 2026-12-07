@@ -1350,6 +1350,39 @@ static void test_callee_saved_spill_marking() {
   }
 }
 
+static void test_full_fp_prefix_local_vs_outgoing_stack_args() {
+  // Load nine independent doubles; v0..v7 exhaust the FP bank while
+  // the ordinary v16 store occupies the first outgoing stack slot.
+  const uint32_t prog[] = {
+      enc_sub_sp(16u),
+      0xFD400260u, 0xFD400661u, 0xFD400A62u, 0xFD400E63u,
+      0xFD401264u, 0xFD401665u, 0xFD401A66u, 0xFD401E67u,
+      0xFD402270u, // ldr d16, [x19, #64]
+      0xFD0003F0u, // str d16, [sp]
+      enc_bl(16),
+      enc_add_sp(16u),
+      enc_ret(),
+  };
+  Built b;
+  build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+  CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+
+  // Same FP register prefix, but the ordinary spill occurs after the call:
+  // it cannot be an outgoing argument to that earlier call.
+  const uint32_t local[] = {
+      enc_sub_sp(16u),
+      0xFD400260u, 0xFD400661u, 0xFD400A62u, 0xFD400E63u,
+      0xFD401264u, 0xFD401665u, 0xFD401A66u, 0xFD401E67u,
+      enc_bl(16),
+      0xFD402270u, 0xFD0003F0u, 0xFD4003E0u,
+      enc_add_sp(16u),
+      enc_ret(),
+  };
+  Built b_local;
+  build_unproto(b_local, local, sizeof(local) / sizeof(local[0]), true, Arm64AbiVariant::AAPCS64);
+  CHECK(b_local.table.count == 1u && !b_local.table.sites[0].unprototyped_stack_args_unknown);
+}
+
 static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
   // 1. L-after: full x0..x7 prefix, local at [sp, #0] stored before call and reloaded after call -> safe!
   {
@@ -2576,6 +2609,41 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
   }
 }
 
+static void test_known_fp_return_is_not_proof_of_opaque_arg() {
+  const uint32_t prog[] = {
+      enc_bl(16),              // known double g(void)
+      enc_movz(0u, 42u),
+      enc_bl(32),              // opaque sink
+      enc_movz(0u, 7u),
+      enc_ret(),
+  };
+  Built b;
+  b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  SsaBuildOptions opts{};
+  opts.run_optimize = true;
+  opts.preserve_unprototyped_call_args = true;
+  opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t target,
+                             SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+    if (target != kBase + 64u) return false;
+    out->proto_known = true;
+    out->ret_proto_known = true;
+    out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+    out->ret_fp_bits = 64u;
+    return true;
+  };
+  CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                     kBase, &opts, &b.fn) == HEX_OK);
+  uint32_t sink = kNoVal;
+  for (uint32_t i = 0u; i < b.fn.num_insts; ++i)
+    if (!b.fn.insts[i].dead && b.fn.insts[i].op == OP_CALL &&
+        b.fn.insts[i].pc == kBase + 8u) sink = i;
+  CHECK(sink != kNoVal);
+  const IrInst& call = b.fn.insts[sink];
+  CHECK(call.call_arg_cnt == 2u);
+  CHECK(b.fn.call_args[call.call_arg_off] != kNoVal);
+  CHECK(b.fn.call_args[call.call_arg_off + 1u] == kNoVal);
+}
+
 static void test_fp_return_excludes_clobbered_x0() {
   // 1. Positive: two consecutive unprototyped FP-returning calls (sincosf_stret pattern);
   //    the second call must NOT steal the first call's clobbered x0 as a GP argument.
@@ -2889,6 +2957,8 @@ int main() {
   test_saved_value_reloaded_after_call_is_not_stack_arg();
   test_sp_escape_select_and_cold_noreturn_saves();
   test_fp_return_excludes_clobbered_x0();
+  test_known_fp_return_is_not_proof_of_opaque_arg();
+  test_full_fp_prefix_local_vs_outgoing_stack_args();
   test_callee_saved_spill_marking();
   test_full_gp_prefix_local_vs_outgoing_stack_args();
   test_deep_unbounded_sp_and_memory_ssa();

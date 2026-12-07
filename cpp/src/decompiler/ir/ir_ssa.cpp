@@ -6119,7 +6119,8 @@ static bool has_provably_nonreturn_clobber_arm(const SsaFunction& fn,
 
 static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool wide, MemSsaScratch& ms,
                                      const uint8_t* call_x0_used = nullptr,
-                                     const uint8_t* call_fp_ret_used = nullptr) {
+                                     const uint8_t* call_fp_ret_used = nullptr,
+                                     bool reject_fp_ret_residue = false) {
   const uint32_t ni = fn.num_insts;
   if (root >= ni) return true;
   if (!ms.stamp || !ms.worklist || ms.cap < ni) return true;
@@ -6133,6 +6134,11 @@ static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool 
     const IrInst& v = fn.insts[id];
     const bool is_proto_ret_clobber =
         (v.op == OP_CALL_CLOBBER) && ((v.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u);
+    // A known return register proves where the earlier call returned a value,
+    // not whether an opaque later call consumes it. Preserve uncertainty for
+    // unchanged or copy/phi-forwarded FP results instead of inventing an arg.
+    if (reject_fp_ret_residue && is_proto_ret_clobber && v.reg_class == REG_CLASS_VEC)
+      return true;
     if (!wide && (v.dead ||
                   (v.op == OP_CALL_CLOBBER && !is_proto_ret_clobber &&
                    !is_aapcs64_ret_clobber_candidate(fn, v, call_x0_used)) ||
@@ -7124,11 +7130,11 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       // Preserve positional holes and all later register candidates. A wide
       // SIMD argument has no proven C type without a prototype: retain the SSA
       // value for analysis and flag the call rather than shortening its list.
-      auto append = [&](uint32_t id, bool allow_ret_clobber) {
+      auto append = [&](uint32_t id, bool allow_ret_clobber, bool reject_fp_ret_residue = false) {
         uargs[ucnt++] =
             unproto_arg_source_fails(fn, id, false, ms_arg,
                                      allow_ret_clobber ? call_x0_used : nullptr,
-                                     call_fp_ret_used)
+                                     call_fp_ret_used, reject_fp_ret_residue)
                 ? kNoVal
                 : id;
       };
@@ -7139,7 +7145,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         if (!self_call && unproto_arg_source_fails(fn, sn.vec[r], true, ms_arg)) {
           fn.insts[sn.call_inst].call_arg_flags |= IR_CALL_ARG_UNPROTOTYPED_WIDE;
         }
-        append(sn.vec[r], !self_call && (r + 1u < fp_count));
+        append(sn.vec[r], !self_call && (r + 1u < fp_count), !self_call);
       }
       if (ucnt > 0u) {
         const HexStatus st = set_ssa_call_args(arena, fn, sn.call_inst, uargs, ucnt);
