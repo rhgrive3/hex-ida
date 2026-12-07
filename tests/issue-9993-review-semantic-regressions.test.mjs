@@ -790,8 +790,10 @@ test('C11 target-only preprocessing and layout share one effective ABI', async (
     'int long4_ptr4(void);',
     '#elif __SIZEOF_LONG__ == 4 && __SIZEOF_POINTER__ == 2',
     'int long4_ptr2(void);',
-    '#else',
+    '#elif __SIZEOF_LONG__ == 8 && __SIZEOF_POINTER__ == 8',
     'int long8_ptr8(void);',
+    '#else',
+    'int unexpected_abi_widths(void);',
     '#endif',
     'struct layout_probe { char tag; unsigned long width; void *ptr; };',
   ].join('\n');
