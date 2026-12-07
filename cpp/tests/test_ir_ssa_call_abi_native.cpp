@@ -3019,6 +3019,21 @@ static void test_fp_return_excludes_clobbered_x0() {
     CHECK(mixed.fn.ret_abi_ambiguous);
   }
 
+  // A single opaque X0 definition and a D0-only PHI merging the callee
+  // value with a literal are competing return-bank evidence.
+  {
+    const uint32_t prog[] = {
+        0xAA0003F3u,  // mov x19, x0
+        enc_bl(16),
+        0xB4000053u,  // cbz x19, -> 4
+        0x1E6E1000u,  // fmov d0, #1.0
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+
   // A known double return and a same-width literal converge at one RET.
   // The literal arm's untouched X0 parameter is not a GP return definition.
   {

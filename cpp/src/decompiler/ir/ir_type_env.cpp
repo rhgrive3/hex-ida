@@ -364,6 +364,10 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
     return IrType::ptr(ptr_depth, p, n, TIL_TYPE_UNKNOWN, is_const_flag);
   }
 
+  // Nonpointer types also allow trailing const/volatile qualifiers.
+  p = base_p;
+  n = base_n;
+
   // Floating-point types.
   if (str_eq_lit(p, n, "float") || str_eq_lit(p, n, "float32_t")) {
     return IrType::float32(32u);

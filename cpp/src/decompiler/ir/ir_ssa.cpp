@@ -5835,11 +5835,50 @@ HexStatus build_arm64_ssa(
         }
         return false;
       };
+      // A D0-only join after a call can merge the untouched callee result
+      // with an explicit scalar definition while X0 remains one SSA value.
+      // Unlike a join of unused clobbers, this is competing return evidence.
+      auto fp_join_has_explicit_alternative = [&](uint32_t root, uint32_t cid) -> bool {
+        uint32_t walk[128] = {root};
+        uint32_t count = 1u;
+        bool saw_phi = false, saw_call = false, saw_scalar = false;
+        for (uint32_t j = 0u; j < count; ++j) {
+          const uint32_t id = walk[j];
+          if (id >= out->num_insts) continue;
+          const IrInst& v = out->insts[id];
+          auto push = [&](uint32_t arg) {
+            if (arg >= out->num_insts) return;
+            for (uint32_t k = 0u; k < count; ++k) if (walk[k] == arg) return;
+            if (count < 128u) walk[count++] = arg;
+          };
+          if (v.op == OP_COPY) { push(v.src0); continue; }
+          if (v.op == OP_PHI) {
+            saw_phi = true;
+            if (!out->phi_args || v.phi_off > out->num_phi_args ||
+                v.phi_cnt > out->num_phi_args - v.phi_off) continue;
+            for (uint32_t k = 0u; k < v.phi_cnt; ++k) {
+              const PhiArg& arm = out->phi_args[v.phi_off + k];
+              if (arm.pred_blk < nb && out->cfg.reachable_mask[arm.pred_blk]) push(arm.val);
+            }
+            continue;
+          }
+          if (v.op == OP_CALL_CLOBBER) {
+            if (v.subop == CLOBBER_FULL && v.reg_class == REG_CLASS_VEC &&
+                v.imm == 0u && v.src0 == cid) saw_call = true;
+            continue;
+          }
+          if (v.op != OP_PARAM && v.reg_class == REG_CLASS_VEC &&
+              (v.vec_subview == VEC_SUB_S || v.vec_subview == VEC_SUB_D) &&
+              (v.width == 32u || v.width == 64u) &&
+              (non_flag_used[id >> 5u] & (1u << (id & 31u))) == 0u) saw_scalar = true;
+        }
+        return saw_phi && saw_call && saw_scalar;
+      };
       // Classify the return-only COPY/PHI graph before discarding either
       // architectural return bank. Unknown or mixed call-return evidence
       // must not be hidden by a shared epilogue.
       auto classify_joined_x0 = [&](uint32_t root, uint32_t b) -> uint8_t {
-        constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u, kUnwrittenFp = 8u;
+        constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u, kUnwrittenFp = 8u, kOpaqueForward = 16u;
         // Track the corresponding D0 value through each predecessor, not
         // just the set of X0 leaves. An untouched entry parameter is not a
         // competing GP result when its own path explicitly defines D0.
@@ -5932,15 +5971,22 @@ HexStatus build_arm64_ssa(
               // A matching D0 clobber on this predecessor can be either
               // volatile residue or a forwarded FP return. With no independent
               // GP evidence or return prototype, the two are indistinguishable.
-              bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[b], id);
-              if (peer < out->num_insts) {
-                const IrInst& fp = out->insts[peer];
-                fp_reaches_ret |= fp.op == OP_CALL_CLOBBER && fp.subop == CLOBBER_FULL &&
-                    fp.reg_class == REG_CLASS_VEC && fp.imm == 0u && fp.src0 == id;
-              }
+              bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[b], id) ||
+                  fp_join_has_explicit_alternative(ret_vec[b], id);
               for (uint32_t k = 0u; k < 3u && !fp_reaches_ret; ++k)
                 fp_reaches_ret = uses_call_fp_clobber(ret_vec_hi[b * 3u + k], id);
               if (fp_reaches_ret) { evidence |= kAmbiguous; continue; }
+              if (peer < out->num_insts) {
+                const IrInst& fp = out->insts[peer];
+                if (fp.op == OP_CALL_CLOBBER && fp.subop == CLOBBER_FULL &&
+                    fp.reg_class == REG_CLASS_VEC && fp.imm == 0u && fp.src0 == id) {
+                  // Forwarding residue alone is not an independent FP
+                  // definition. A concrete GP result on another arm can
+                  // establish the shared return convention.
+                  evidence |= kOpaqueForward;
+                  continue;
+                }
+              }
             }
           }
           evidence |= kGp;
@@ -5948,6 +5994,7 @@ HexStatus build_arm64_ssa(
         // Existing non-joined rules still handle local scalar scratch.
         if (!saw_phi) return 0u;
         if ((evidence & kAmbiguous) || (evidence & (kGp | kFp)) == (kGp | kFp) ||
+            ((evidence & kOpaqueForward) && !(evidence & kGp)) ||
             !evidence) return kAmbiguous;
         if (evidence & kFp) return kFp;
         if (evidence & kGp) return kGp;
@@ -5974,7 +6021,8 @@ HexStatus build_arm64_ssa(
             call_fp_ret_clobbered_x0 && call_fp_ret_clobbered_x0[x0_id] == 0u &&
             (!call_ret_proto_known || call_ret_proto_known[x0_id] == 0u) &&
             (!call_has_gp_use_arr || call_has_gp_use_arr[x0_id] == 0u)) {
-          bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[b], x0_id);
+          bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[b], x0_id) ||
+              fp_join_has_explicit_alternative(ret_vec[b], x0_id);
           for (uint32_t k = 0u; k < 3u && !fp_reaches_ret; ++k) {
             fp_reaches_ret = uses_call_fp_clobber(ret_vec_hi[b * 3u + k], x0_id);
           }

@@ -1307,6 +1307,8 @@ static void test_explicit_fp_return_view_requires_matching_width() {
   struct Case { const uint32_t* words; uint32_t count; const char* hint; bool ok; bool gp = false; };
   const Case cases[] = {
     {forwarded, 4u, "double", true},
+    {forwarded, 4u, "const double", true},
+    {forwarded, 4u, "double const", true},
     {forwarded, 4u, "void", true},
     {forwarded, 4u, "float", false},
     {forwarded, 4u, "int", false},
