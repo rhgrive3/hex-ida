@@ -162,6 +162,7 @@ struct CallExternSet {
   // any prototyped call_sig on the same symbol, regardless of visit order).
   bool has_unproto_void[kCap]{};
   uint32_t count = 0u;
+  bool incomplete = false;
 };
 
 static CType normalize_decl_type(const CType& t) {
@@ -245,8 +246,7 @@ static bool sv_starts_with(hex::StringView sv, const char* pfx) {
 }
 
 // Functions and type-generic macros guaranteed by C99/C11 <math.h>.
-static bool is_math_header_name(hex::StringView name) {
-  if (name.empty()) return false;
+static bool is_math_macro_name(hex::StringView name) {
   static constexpr const char* kExact[] = {
       "fpclassify", "isfinite", "isinf", "isnan", "isnormal", "signbit",
       "isgreater", "isgreaterequal", "isless", "islessequal",
@@ -254,6 +254,11 @@ static bool is_math_header_name(hex::StringView name) {
   for (const char* m : kExact) {
     if (sv_equals_cstr(name, m)) return true;
   }
+  return false;
+}
+
+static bool is_math_header_name(hex::StringView name) {
+  if (name.empty()) return false;
   const char last = name[name.size() - 1u];
   const bool has_fl = (name.size() > 1u) && (last == 'f' || last == 'l');
   const hex::StringView trimmed = has_fl ? hex::StringView(name.data(), name.size() - 1u) : name;
@@ -343,6 +348,11 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     return;
   }
   if (name == func.name || name == resolve_emitted_func_name(func) || func_declares_name(func, name)) return;
+  if (func.arm64_math_header && is_math_macro_name(name)) {
+    // Function-like macros do not promise an addressable C identifier.
+    if (!direct_ret) set.incomplete = true;
+    return;
+  }
   if (func.arm64_math_header && is_math_header_name(name)) return;
   if (sv_starts_with(name, "__builtin_") || sv_starts_with(name, "__atomic_") ||
       sv_starts_with(name, "__sync_") || sv_starts_with(name, "__hex_")) {
@@ -356,7 +366,7 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
   uint32_t i = 0u;
   while (i < set.count && set.names[i] != name) ++i;
   if (i == set.count) {
-    if (set.count >= CallExternSet::kCap) return;
+    if (set.count >= CallExternSet::kCap) { set.incomplete = true; return; }
     set.names[i] = name;
     set.ret_types[i] = CType::unknown();
     set.sigs[i] = nullptr;
@@ -418,7 +428,9 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
         }
         return;
       }
-      if (is_x0_castable_ret(set.ret_types[i]) && is_x0_castable_ret(site) &&
+      // A narrow ABI bool result does not define the whole X0 register.
+      if (set.ret_types[i].kind != CTYPE_BOOL && site.kind != CTYPE_BOOL &&
+          is_x0_castable_ret(set.ret_types[i]) && is_x0_castable_ret(site) &&
           !sig_requires_proto(set.sigs[i]) && !sig_requires_proto(call_sig)) {
         set.state[i] = CallExternState::DirectX0Widened;
         set.ret_types[i] = CType::unknown();
@@ -430,7 +442,7 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
       return;
     }
     case CallExternState::DirectX0Widened:
-      if (!is_x0_castable_ret(site) || sig_requires_proto(call_sig)) {
+      if (site.kind == CTYPE_BOOL || !is_x0_castable_ret(site) || sig_requires_proto(call_sig)) {
         set.state[i] = CallExternState::Conflict;
         set.sigs[i] = nullptr;
       }
@@ -440,7 +452,12 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
 
 static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
                                      const CExpr* e, uint32_t depth, bool cast_targets_only) {
-  if (!e || depth >= CallExternSet::kMaxDepth || !guard.enter(e)) return;
+  if (!e) return;
+  if (depth >= CallExternSet::kMaxDepth) { set.incomplete = true; return; }
+  if (!guard.enter(e)) {
+    if (guard.steps > ExprVisitGuard::kMaxSteps) set.incomplete = true;
+    return;
+  }
   if (e->kind == CEXPR_CALL && e->lhs && e->lhs->kind == CEXPR_CAST) {
     if (cast_targets_only) {
       const CExpr* c = e->lhs;
@@ -467,7 +484,8 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, 
 
 static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
                                      const CStmt* s, uint32_t depth, bool cast_targets_only) {
-  if (!s || depth >= CallExternSet::kMaxDepth) return;
+  if (!s) return;
+  if (depth >= CallExternSet::kMaxDepth) { set.incomplete = true; return; }
   collect_call_extern_expr(set, guard, func, s->cond, 0u, cast_targets_only);
   collect_call_extern_expr(set, guard, func, s->expr, 0u, cast_targets_only);
   collect_call_extern_expr(set, guard, func, s->rhs, 0u, cast_targets_only);
@@ -1529,7 +1547,7 @@ class CPrinter {
           *out = CType::u(64u);
           return true;
         case CallExternState::DirectAgreed: {
-          const CType& t = call_decls_->ret_types[i];
+          const CType& t = call_decls_->sigs[i] ? call_decls_->sigs[i]->ret_type : call_decls_->ret_types[i];
           *out = t.is_known() ? t : CType::u(64u);
           return true;
         }
@@ -1721,14 +1739,12 @@ class CPrinter {
       }
       collect_call_extern_stmt(set, direct_guard, func, func.body, 0u, false);
     }
+    if (set.incomplete) { declaration_conflict_ = true; return; }
     call_decls_ = &set;
     for (uint32_t i = 0u; i < set.count; ++i) {
       if (set.state[i] == CallExternState::Conflict) {
-        if (set.is_cast_target[i]) {
-          declaration_conflict_ = true;
-          return;
-        }
-        continue;
+        declaration_conflict_ = true;
+        return;
       }
       const MathExtGuard guard = func.arm64_math_header ? math_ext_guard(set.names[i]) : MathExtGuard::None;
       switch (guard) {

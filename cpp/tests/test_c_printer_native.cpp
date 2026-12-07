@@ -783,11 +783,6 @@ static void test_direct_call_extern_decls_and_x0_casts() {
       b.make_assign(var("q", u32p), call("sub_A", u32p, b.make_const_int(2u, CType::i(32u)))),
       // sub_F: one FP site -> declared float.
       b.make_assign(var("f", CType::f(32u)), call("sub_F", CType::f(32u))),
-      // sub_V: FP and X0 sites disagree -> no declaration would read both registers.
-      b.make_assign(var("n", CType::u(64u)), call("sub_V", CType::u(64u))),
-      b.make_assign(var("f", CType::f(32u)), call("sub_V", CType::f(32u))),
-      // sub_Q: a vector return cannot be declared from the site.
-      b.make_assign(var("v", vec), call("sub_Q", vec)),
       b.make_expr_stmt(call("use_only", CType::void_t())),
       b.make_expr_stmt(call("__builtin_trap", CType::void_t())),
       // Register copies between pointer and X0 integer types.
@@ -825,19 +820,27 @@ static void test_direct_call_extern_decls_and_x0_casts() {
   assert(contains(t, "extern uint64_t sub_A();\n") && declared("sub_A"));
   assert(contains(t, "extern float sub_F();\n"));
   assert(contains(t, "extern void use_only();\n"));
-  assert(!declared("sub_V"));
-  assert(!declared("sub_Q"));
   assert(!declared("__builtin_trap"));
   assert(!declared("self_fn"));
   assert(contains(t, "p = (void*)sub_A(1);"));
   assert(contains(t, "q = ((uint32_t*)sub_A(2));"));
   assert(contains(t, "f = sub_F();"));
-  assert(contains(t, "v = sub_Q();"));
   assert(contains(t, "p = (void*)n;"));
   assert(contains(t, "n = (uint64_t)q;"));
   assert(contains(t, "p = (void*)1;"));
   assert(contains(t, "p = s;"));
   assert(contains(t, "self_fn((void*)n);"));
+  CStmt* conflict[] = {
+      b.make_assign(var("n", CType::u(64u)), call("sub_V", CType::u(64u))),
+      b.make_assign(var("f", CType::f(32u)), call("sub_V", CType::f(32u))),
+  };
+  fn.body = b.make_block(conflict, 2u);
+  const auto rejected = print_c_function(arena, fn, opts);
+  assert(!rejected.ok && rejected.declaration_conflict);
+  CStmt* vector_only[] = {b.make_assign(var("v", vec), call("sub_Q", vec))};
+  fn.body = b.make_block(vector_only, 1u);
+  const auto vector_rejected = print_c_function(arena, fn, opts);
+  assert(!vector_rejected.ok && vector_rejected.declaration_conflict);
 }
 
 static void test_non_c11_main_signature_renamed_and_valid_main_preserved() {
@@ -972,6 +975,18 @@ static void test_call_extern_math_header_cast_priority_and_custom_ptr() {
     assert(pr_nomath.ok && !pr_nomath.truncated);
     assert(!contains(pr_nomath.text, "#include <math.h>\n"));
     assert(contains(pr_nomath.text, "extern float sinf();\n"));
+    const CType dp = CType::f(64u);
+    auto fp = b.make_func_ptr_type(CType::i(32u), &dp, 1u);
+    for (const char* macro : {"isnan", "isfinite"}) {
+      CExpr* callee = b.make_cast(fp, b.make_var(macro, CType::u(64u)));
+      CExpr* margs[] = {b.make_const_int(0u, CType::u(32u))};
+      CStmt* body[] = {b.make_return(b.make_indirect_call(callee, margs, 1u, CType::i(32u)))};
+      fn.ret_type = CType::i(32u);
+      fn.arm64_math_header = true;
+      fn.body = b.make_block(body, 1u);
+      const auto invalid = print_c_function(arena, fn, opts);
+      assert(!invalid.ok && invalid.declaration_conflict);
+    }
   }
 
   // 2. More than CallExternSet::kCap (256) distinct direct callees must not
@@ -1011,8 +1026,15 @@ static void test_call_extern_math_header_cast_priority_and_custom_ptr() {
     opts.emit_function_header = true;
     opts.emit_stdint_header = true;
     CPrintResult pr = print_c_function(arena, fn, opts);
-    assert(pr.ok && !pr.truncated);
-    assert(contains(pr.text, "extern uint64_t sub_cast_tail();\n"));
+    assert(!pr.ok && pr.declaration_conflict);
+    // Exactly 255 direct names + one cast name fits the bounded table.
+    stmts[255] = stmts[260];
+    stmts[256] = stmts[261];
+    fn.body = b.make_block(stmts, 257u);
+    const auto fits = print_c_function(arena, fn, opts);
+    assert(fits.ok && !fits.truncated);
+    assert(contains(fits.text, "extern uint64_t sub_cast_tail();\n"));
+    assert(contains(fits.text, "extern uint64_t sub_d_254();\n"));
   }
 
   // 3. Data pointers to custom/struct types are valid X0-castable return types.
@@ -1455,12 +1477,15 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     fn.local_count = 2u;
     fn.body = b.make_block(stmts, 4u);
     CPrintResult pr = print_c_function(arena, fn, opts);
-    assert(pr.ok && !pr.truncated);
-    assert(contains(pr.text, "#include <stdbool.h>\n"));
-    assert(contains(pr.text, "extern uint64_t sub_narrow_x0();\n"));
-    assert(contains(pr.text, "p = (void*)(uintptr_t)((uint32_t)sub_narrow_x0());"));
-    assert(contains(pr.text, "q = (void*)(uintptr_t)((bool)sub_narrow_x0());"));
-    assert(check_c_syntax_gnu11(pr.text));
+    assert(!pr.ok && pr.declaration_conflict);
+    // A u32/u64 join remains valid without the ambiguous bool observation.
+    stmts[2] = stmts[3];
+    fn.body = b.make_block(stmts, 3u);
+    const auto fits = print_c_function(arena, fn, opts);
+    assert(fits.ok && !fits.truncated);
+    assert(contains(fits.text, "extern uint64_t sub_narrow_x0();\n"));
+    assert(contains(fits.text, "p = (void*)(uintptr_t)((uint32_t)sub_narrow_x0());"));
+    assert(check_c_syntax_gnu11(fits.text));
   }
 
   //   2) glibc internal <math.h> helpers (__isnanf, __signbit) must not be
@@ -1532,8 +1557,7 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
       fn.param_count = 1u;
       fn.body = b.make_block(stmts, 2u);
       CPrintResult pr = print_c_function(arena, fn, opts);
-      assert(pr.ok && !pr.truncated);
-      assert(!contains(pr.text, "extern void mixed_vfn("));
+      assert(!pr.ok && pr.declaration_conflict);
     }
   }
 
@@ -1607,6 +1631,7 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
         CExpr* d1 = b.make_call(cname, a1, 1u, u64);
         d1->call_sig = sig;
         CExpr* d2 = b.make_call(cname, a1, 1u, u64);
+        d2->call_sig = sig;
         CExpr* u = b.make_call(cname, nullptr, 0u, CType::void_t());
         CStmt* stmts[3];
         if (perm == 0) {
@@ -1624,12 +1649,12 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
         fn.param_count = 1u;
         fn.body = b.make_block(stmts, 3u);
         CPrintResult pr = print_c_function(arena, fn, opts);
-        assert(pr.ok && !pr.truncated);
         if (mode == 0) {
+          assert(pr.ok && !pr.truncated);
           assert(contains(pr.text, "extern uint64_t sym_opt_fn();\n"));
           assert(check_c_syntax_gnu11(pr.text));
         } else {
-          assert(!contains(pr.text, "extern uint64_t sym_req_fn"));
+          assert(!pr.ok && pr.declaration_conflict);
         }
       }
     }

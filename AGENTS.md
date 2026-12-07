@@ -15,9 +15,10 @@ own sake.
 | Registry membership | `npm run registry:check` |
 | Lint | `node tests/check.mjs` |
 
-CI's `pr-fast` lane runs against the committed WASM. A change to `cpp/src`
-that alters engine output must be checked locally against a rebuilt WASM:
-generated-sync rebuilds it after merge, and main turns red otherwise.
+For source-only changes, `pr-fast-gate.yml` rebuilds WASM before the registry
+lane. Also validate locally against rebuilt WASM when changing engine output.
+`generated-sync` is a manually dispatched userscript workflow, not an automatic
+WASM rebuild; publish updated WASM separately when required.
 
 ## G-RECOMPILE (5,000-function corpus)
 
@@ -27,7 +28,7 @@ generated-sync rebuilds it after merge, and main turns red otherwise.
    each `cpp/src/**/*.cpp` (excluding `*_wasm.cpp` and `ida_*`) plus
    `tools/decompiler/quality/native-decompile-runner.cpp` with
    `sccache clang++-18 -std=c++20 -O2 -Icpp/include -Icpp/src`.
-3. `node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin <runner> --out <report>`.
+3. `PATH=/usr/lib/llvm-18/bin:$PATH node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin <runner> --out <report>`.
    Measure with **clang 18**: clang 14 accepts `-Wint-conversion`
    errors that CI rejects.
 

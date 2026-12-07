@@ -46,10 +46,11 @@ test('wasmDecompileArm64Function does not lose BL symbols when scratch alloc tri
   // Callees are declared before the function; count the calls in its body.
   const header = res.pseudocode.search(/\bdetached_view_regression_test\s*\(/);
   const body = res.pseudocode.slice(header).replace(/^[^\n]*\n/, '');
-  const callMatches = body.match(/\b(?:sym|sub)_[0-9A-Fa-f]+\s*\(/g) || [];
+  const callMatches = [...body.matchAll(/\b((?:sym|sub)_[0-9A-Fa-f]+(?:_A+)?)\s*\(/g)].map(m => m[1]);
   assert.equal(callMatches.length, blCount, `all ${blCount} BL calls must appear in decompiled pseudocode`);
-  const declared = res.pseudocode.slice(0, header).match(/^extern \S+ (?:sym|sub)_[0-9A-Fa-f]+(?:_A+)?\(\);$/gm) || [];
+  const declared = [...res.pseudocode.slice(0, header).matchAll(/^extern \S+ ((?:sym|sub)_[0-9A-Fa-f]+(?:_A+)?)\(\);$/gm)].map(m => m[1]);
   assert.equal(declared.length, blCount, `each of the ${blCount} callees is declared once`);
+  assert.deepEqual([...declared].sort(), [...new Set(callMatches)].sort());
 });
 
 test('BL symbol names survive forced memory growth within the resolver', () => {
