@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import {compilerCommand} from '../../tools/ci/compiler-cache.mjs';
 import {canonical,digestRecord,qualityKeys,clangKey,reuseDecision,planShards} from '../../tools/ci/cache-contract.mjs';
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const d=n=>String(n).repeat(64);
@@ -63,4 +64,21 @@ test('duplicate or reordered test evidence and cross-attempt receipts',()=>{
   const ids=Array.from({length:10000},(_,i)=>'t'+i);
   assert.equal(decide({testIds:ids},{passedTestIds:ids.slice().reverse()}).reuse,true);
   assert.equal(decide({testIds:ids},{passedTestIds:[...ids.slice(1),ids[1]]}).reuse,false);
+});
+
+test('compiler cache is opt-in, restricted to compilation and strips unsafe configuration',()=>{
+  const args=['-O1','-fsanitize=address,undefined','-c','a.cpp','-o','a.o'];
+  assert.equal(compilerCommand('clang++',args,{}).command,'clang++');
+  const env={HEX_CI_CCACHE:'1',CCACHE_SLOPPINESS:'time_macros',CCACHE_REMOTE_STORAGE:'https://untrusted',CCACHE_DIR:'/cache',CCACHE_IGNOREOPTIONS:'-fsanitize=*'};
+  const invocation=compilerCommand('clang++',args,env);
+  assert.equal(invocation.command,'ccache');
+  assert.deepEqual(invocation.args,['clang++',...args]);
+  assert.equal(invocation.env.CCACHE_SLOPPINESS,'');
+  assert.equal(invocation.env.CCACHE_COMPILERCHECK,'content');
+  assert.equal(invocation.env.CCACHE_NODIRECT,'1');
+  assert.equal(invocation.env.CCACHE_DIR,'/cache');
+  assert.equal(invocation.env.CCACHE_REMOTE_STORAGE,undefined);
+  assert.equal(invocation.env.CCACHE_IGNOREOPTIONS,undefined);
+  assert.equal(compilerCommand('clang++',['a.o','-o','a'],env).command,'clang++');
+  assert.equal(env.CCACHE_SLOPPINESS,'time_macros');
 });

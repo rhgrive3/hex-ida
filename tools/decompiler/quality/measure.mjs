@@ -25,6 +25,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { compilerCommand } from '../../ci/compiler-cache.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -587,7 +588,24 @@ export function compileNativeRunner({
     '-o',
     tmpBin,
   ];
-  const r = spawnSync(cxx, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  const run = (command,argv,env=process.env) => spawnSync(command,argv,{encoding:'utf8',maxBuffer:16*1024*1024,env});
+  let r;
+  if (process.env.HEX_CI_CCACHE === '1' && process.env.HEX_CI_SPLIT_NATIVE === '1') {
+    const objectDir=fs.mkdtempSync(path.join(path.dirname(outBin),'quality-objects-'));
+    try{
+      const flags=args.slice(0,4);
+      const objects=[runnerSrc,...sources].map((source,index)=>{
+        const obj=path.join(objectDir,index+'.o');
+        const invocation=compilerCommand(cxx,[...flags,'-c',source,'-o',obj]);
+        const result=run(invocation.command,invocation.args,invocation.env);
+        if(result.error||result.status!==0)throw Error('Native object compile failed: '+(result.stderr||result.error?.message||result.status));
+        return obj;
+      });
+      r=run(cxx,[...flags,...objects,'-o',tmpBin]);
+    }finally{fs.rmSync(objectDir,{recursive:true,force:true});}
+  }else{
+    r=run(cxx,args);
+  }
   if (r.error || r.status !== 0) {
     fs.rmSync(tmpBin, { force: true });
     throw new Error(`Native runner compile failed (exit ${r.status}): ${r.stderr || r.error?.message || ''}`);

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { compilerCommand } from '../tools/ci/compiler-cache.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -31,6 +32,13 @@ const TOOL_ENV = (() => {
   const extras = LLVM_FALLBACK_DIRS.filter((dir) => fs.existsSync(dir) && !current.includes(dir));
   return extras.length ? { ...process.env, PATH: [...current, ...extras].join(path.delimiter) } : process.env;
 })();
+
+// Cache explicit single-TU compilations only. Keep the existing combined
+// link invocation unless the separate-object experiment is explicitly enabled.
+function runWasmCompiler(compiler,args,options){
+  const invocation=compilerCommand(compiler,args,options.env);
+  return execFileSync(invocation.command,invocation.args,{...options,env:invocation.env});
+}
 
 // Legacy C WASM targets (built automatically when source files are present).
 const LEGACY_C_TARGETS = [
@@ -310,7 +318,7 @@ function buildHexEngineUnified(tmpDir) {
       fs.writeFileSync(path.join(stubInc, rel), '#pragma once\n', 'utf8');
     }
     const demangleObj = path.join(tmpDir, 'llvm_demangle_wasm.o');
-    execFileSync(CLANGXX, [
+    runWasmCompiler(CLANGXX, [
       '--target=wasm32',
       '-std=c++20',
       '-Os',
@@ -382,7 +390,7 @@ function buildHexEngineUnified(tmpDir) {
     ].join('\n'), 'utf8');
 
     const swiftObj = path.join(tmpDir, 'swift_demangle_wasm.o');
-    execFileSync(CLANGXX, [
+    runWasmCompiler(CLANGXX, [
       '--target=wasm32',
       '-std=c++20',
       '-Os',
@@ -430,7 +438,7 @@ function buildHexEngineUnified(tmpDir) {
       'utf8'
     );
     const msvcObj = path.join(tmpDir, 'msvc_demangle_wasm.o');
-    execFileSync(CLANGXX, [
+    runWasmCompiler(CLANGXX, [
       '--target=wasm32',
       '-std=c++20',
       '-Os',
@@ -486,7 +494,7 @@ function buildHexEngineUnified(tmpDir) {
     const srcAbs = path.join(ROOT, rel);
     if (!fs.existsSync(srcAbs)) continue;
     const objOut = path.join(tmpDir, path.basename(rel, '.cpp') + '.o');
-    execFileSync(CLANGXX, [
+    runWasmCompiler(CLANGXX, [
       '--target=wasm32',
       '-std=c++20',
       '-Oz',
@@ -535,7 +543,20 @@ function buildHexEngineUnified(tmpDir) {
     ...srcs,
     ...extraObjs,
   ];
-  execFileSync(CLANGXX, clangArgs, { stdio: 'inherit', env: TOOL_ENV });
+  if (TOOL_ENV.HEX_CI_CCACHE === '1' && TOOL_ENV.HEX_CI_SPLIT_WASM === '1') {
+    // Preserve all compiler options and source order, separating only linker
+    // flags. No production activation until binary/export equivalence is proven.
+    const compileFlags=clangArgs.slice(0,clangArgs.indexOf('-Wl,--no-entry'));
+    const linkFlags=clangArgs.slice(compileFlags.length,clangArgs.indexOf(srcs[0]));
+    const objects=srcs.map((source,index)=>{
+      const object=path.join(tmpDir,'hex-unified-'+index+'.o');
+      runWasmCompiler(CLANGXX,[...compileFlags,'-c',source,'-o',object],{stdio:'inherit',env:TOOL_ENV});
+      return object;
+    });
+    execFileSync(CLANGXX,[...compileFlags,...linkFlags,...objects,...extraObjs],{stdio:'inherit',env:TOOL_ENV});
+  } else {
+    execFileSync(CLANGXX, clangArgs, { stdio: 'inherit', env: TOOL_ENV });
+  }
 
   fs.mkdirSync(path.dirname(optWasm), { recursive: true });
   execFileSync(

@@ -1,0 +1,44 @@
+# CI optimization candidate (shadow only)
+
+No production gate, required-check name, waiver, quality threshold, or test denominator is removed.
+The shadow workflow cannot issue admission evidence. Do not activate result reuse until protected
+workflow identity and independent artifact verification are deployed and tested.
+
+## Components
+
+- cache-contract: domain-separated digest keys; stage-specific G-RECOMPILE invalidation; receipt
+  decision with trust, expiry, attempt, coverage and revocation requirements; adaptive shard planner.
+- input-manifest: hashes real checkout bytes, validates Git object identity, tracks path and mode,
+  rejects dirty, unresolved LFS, symlink/gitlink and untracked input roots. Caller must establish
+  complete closure, immutable execution environment and actual external input digests.
+- compiler-cache: opt-in local compiler caching, strict preprocessor mode and compiler-content check.
+  HEX_CI_CCACHE=1 enables explicit single-object invocations; HEX_CI_SPLIT_NATIVE=1 or
+  HEX_CI_SPLIT_WASM=1 additionally enables the corresponding split build experiment. Unset these
+  switches for the original commands. No shared remote cache or CI result reuse is enabled.
+- toolchains: image recipe requires an immutable Ubuntu base digest, signed apt snapshot and exact
+  package versions. Build and publish only in protected workflow; verify full package closure and
+  actual installed compiler binaries, image digest, runtime, oracle and fixture hashes.
+- shadow-plan: estimates shard schedules from the existing timing table; not real p95 and not an
+  execution manifest. It does not change current four-shard workflows.
+
+## Deployment gates (not yet satisfied)
+
+1. Run Node tests and full registry; cold/warm builds and artifact equivalence for native and WASM,
+   including ASan/UBSan; verify flags, linker ordering, exports, bytes, differential oracle and failure behavior.
+2. Establish protected producer and verifier identities; validate GitHub run/attempt/check status,
+   artifact digest, exact test coverage, policy, expiry and revocation independently. No PR-controlled
+   source may mint trusted receipts. Do not read executable cache from untrusted PR into main.
+3. Resolve and record the toolchain base digest, signed snapshot, complete package versions, image
+   digest, and measure startup cost. Do not invent these values.
+4. Integrate quality keys with the actual G-RECOMPILE native/chunk/Clang/report storage, including
+   exact output bytes, full dependency closure, fixture and toolchain digests, and exact current
+   base comparison. Existing measurement and baseline policy remains unchanged until then.
+5. Integrate shard plans with the current registry selector (including waiver/time-dependent rules,
+   isolated serial entries, dynamic dependency discovery and exact manifest coverage), keep stable
+   protected checks, and compare against real queue/runner telemetry.
+6. Run independent adversarial review and cold-vs-warm CI in shadow, then enable features separately.
+   Any missing or ambiguous evidence reruns the original check. Cancellation and final-head
+   admission stay fail closed.
+
+Do not treat the presence of the prototype policy functions or this document as evidence that
+production CI is already accelerated or that independent review has passed.
