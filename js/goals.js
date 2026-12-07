@@ -558,7 +558,8 @@ export function fieldVocab(goalId) { return Object.hasOwn(FIELD_VOCAB, goalId) ?
 /**
  * 変数の名前が、その目的にどれだけ当てはまるか。
  *
- * @returns {{score:number, term:string, exact:boolean, role:string}|null}
+ * @returns {{score:number, term:string, exact:boolean, role:string, literal?:boolean,
+ *   sequence?:boolean, words?:boolean, exactTier?:string|null, isPluralMatch?:boolean}|null}
  */
 export function matchField(goal, name) {
   if (!goal || !name) return null;

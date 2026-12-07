@@ -1,3 +1,4 @@
+// @ts-check
 import { normalizeIdentifierBoundaries } from './goals.js';
 
 // These are likely integration roles, not proof of SDK/vendor identity. Match a

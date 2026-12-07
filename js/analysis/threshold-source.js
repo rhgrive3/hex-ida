@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Conservative ARM64 register-origin witnesses for an integer coefficient lookup.
  * A witness proves a register dependence at one call site, not a business label

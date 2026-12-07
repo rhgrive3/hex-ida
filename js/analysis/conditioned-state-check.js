@@ -1,3 +1,4 @@
+// @ts-check
 /* Rank hints only. A labeled scalar initialization, an independently matched
  * accessor footprint, and a local conditional use are separate observations.
  * Never infer a type, call target, or field identity from an offset alone. */

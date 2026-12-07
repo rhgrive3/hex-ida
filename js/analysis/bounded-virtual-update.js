@@ -1,3 +1,4 @@
+// @ts-check
 // Classifies a local AAPCS64 call sequence, not the identity of the value or a
 // resolved virtual call. The caller must supply a bounded executable byte view.
 const u = (w, mask, value) => ((w & mask) >>> 0) === value;

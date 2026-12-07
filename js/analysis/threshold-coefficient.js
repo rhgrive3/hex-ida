@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Structural discovery of a scalar, native constant-section threshold/coefficient
  * lookup. This reports a likely numeric processing body, never a domain label

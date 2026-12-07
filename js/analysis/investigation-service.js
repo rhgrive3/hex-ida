@@ -1083,6 +1083,8 @@ export class InvestigationService {
       this.#syncEpoch();
       assertAnalysisBinding(this.app, context.binding);
     }
+    /** @type {{candidates:any[], matchedStrings:any[], notes:string[], total?:number,
+     *   semanticCandidates?:any[], leadSampling?:object, matchedStringsComplete?:boolean}} */
     let ranked = rankCandidates({
       goal,
       strings:context.strings,

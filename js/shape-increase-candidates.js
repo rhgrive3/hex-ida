@@ -1,3 +1,4 @@
+// @ts-check
 import { SHAPE } from './shapes.js';
 
 export const MAX_FIELDS = 8;

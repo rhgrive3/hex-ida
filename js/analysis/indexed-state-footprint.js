@@ -1,3 +1,4 @@
+// @ts-check
 /* Small, bounded ARM64 accessor footprints. An argument-relative location is
  * comparable only inside a receiver context; it is not a global field ID. */
 import { decodeImmMem, decodeRegUsage, isCondBranch, isUncondBranch } from './arm64-insn-bits.js';
