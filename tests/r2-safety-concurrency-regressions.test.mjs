@@ -178,7 +178,7 @@ test('HexDbWorkerHost.dispose() waits for active converger slice before closing 
 });
 
 test('scan-worker: epoch-less wildcard cancel is pruned when epoch advances', async () => {
-  const workerSrc = fs.readFileSync(path.resolve('js/scan-worker.js'), 'utf8');
+  const workerSrc = fs.readFileSync(new URL('../js/scan-worker.js', import.meta.url), 'utf8');
   const posted = [];
   const sandbox = {
     importScripts: () => {},
@@ -220,4 +220,143 @@ test('scan-worker: epoch-less wildcard cancel is pruned when epoch advances', as
   sandbox.self.onmessage({ data: { t: 'scanStage1', id: 3, epoch: 2, requestId: 'shared-req' } });
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(posted.at(-1)?.result?.cancelled, false);
+});
+
+test('HexDbWorkerHost: dispose() during in-flight open() closes newly opened backend without leak', async () => {
+  let resolveOpen;
+  const openGate = new Promise((r) => { resolveOpen = r; });
+  let markSelectStarted;
+  const selectStarted = new Promise((r) => { markSelectStarted = r; });
+  let closedCount = 0;
+  const host = new HexDbWorkerHost({ postMessage() {} });
+  host._selectAndOpenBackend = async () => {
+    markSelectStarted();
+    await openGate;
+    const fakeBackend = {
+      tier: 'memory',
+      async stats() { return { totalBytes: 64, walBytes: 0 }; },
+      async close() { closedCount += 1; },
+    };
+    host._backend = fakeBackend;
+    host._converger._store = fakeBackend;
+    return { tier: 'memory', opened: true };
+  };
+
+  const openPromise = host._executeMethod('open', { binaryKey: 'bin1' }, 1);
+  await selectStarted;
+  await host.dispose();
+  resolveOpen();
+  await assert.rejects(openPromise, /HEXDB_HOST_DISPOSED/);
+  assert.equal(host._disposed, true);
+  assert.equal(host._backend, null);
+  assert.equal(host._converger._store, null);
+  assert.equal(closedCount, 1);
+});
+
+test('HexDbWorkerHost: concurrent open() and close() preserve _lifecycleBusy via depth counter', async () => {
+  let resolveOpen;
+  const openGate = new Promise((r) => { resolveOpen = r; });
+  const host = new HexDbWorkerHost({ postMessage() {} });
+  host._selectAndOpenBackend = async () => {
+    await openGate;
+    return { tier: 'memory', opened: true };
+  };
+
+  const openPromise = host._executeMethod('open', { binaryKey: 'bin1' }, 1);
+  await host._executeMethod('close', {}, 2);
+  assert.equal(host._lifecycleBusy, true);
+  resolveOpen();
+  await openPromise;
+  assert.equal(host._lifecycleBusy, false);
+});
+
+test('TilPackManager: unmountSlot(A) does not cancel slot B mount and cancelled mount skips storage.put()', async () => {
+  const putCalls = [];
+  let releasePutA;
+  const putAGate = new Promise((r) => { releasePutA = r; });
+  const storage = {
+    async put(key) {
+      putCalls.push(key);
+      if (key === 'packA') await putAGate;
+      return true;
+    },
+    async get() { return null; },
+  };
+  const mgr = new TilPackManager({ storage });
+  const bytesA = compileTil1({ packId: 'packA', isCore: false, types: [], functions: [], selectors: [], enums: [], structLayouts: [] });
+  const bytesB = compileTil1({ packId: 'packB', isCore: false, types: [], functions: [], selectors: [], enums: [], structLayouts: [] });
+
+  const pA = mgr.mountPack('packA', bytesA, { preferredSlot: 'A' });
+  const pB = mgr.mountPack('packB', bytesB, { preferredSlot: 'B' });
+  mgr.unmountSlot('A');
+  releasePutA();
+  const [resA, resB] = await Promise.all([pA, pB]);
+  assert.equal(Boolean(resA.cancelled), true);
+  assert.equal(Boolean(resB.cancelled), false);
+  assert.equal(mgr.slots.A, null);
+  assert.equal(mgr.slots.B?.packId, 'packB');
+
+  // Cancelled queued mount before storage.put() must not write to storage
+  putCalls.length = 0;
+  let releasePutC;
+  const putCGate = new Promise((r) => { releasePutC = r; });
+  let markPutCStarted;
+  const putCStarted = new Promise((r) => { markPutCStarted = r; });
+  storage.put = async (key) => {
+    putCalls.push(key);
+    if (key === 'packC') {
+      markPutCStarted();
+      await putCGate;
+    }
+    return true;
+  };
+  const bytesC = compileTil1({ packId: 'packC', isCore: false, types: [], functions: [], selectors: [], enums: [], structLayouts: [] });
+  const bytesD = compileTil1({ packId: 'packD', isCore: false, types: [], functions: [], selectors: [], enums: [], structLayouts: [] });
+  const pC = mgr.mountPack('packC', bytesC, { preferredSlot: 'A' });
+  const pD = mgr.mountPack('packD', bytesD, { preferredSlot: 'A' });
+  await putCStarted;
+  mgr.purgeAllSlots();
+  releasePutC();
+  const [resC, resD] = await Promise.all([pC, pD]);
+  assert.equal(Boolean(resC.cancelled), true);
+  assert.equal(Boolean(resD.cancelled), true);
+  assert.deepEqual(putCalls, ['packC']);
+});
+
+test('IndexedDbTilStorage: _keyMutationEpoch does not leak unboundedly across evictions', async () => {
+  const records = new Map();
+  const fakeDb = {
+    objectStoreNames: { contains: () => true },
+    transaction() {
+      const tx = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        objectStore() {
+          return {
+            getAll() {
+              const req = { result: Array.from(records.values()), onsuccess: null, onerror: null };
+              queueMicrotask(() => req.onsuccess?.());
+              return req;
+            },
+            put(rec) {
+              records.set(rec.key, rec);
+              queueMicrotask(() => tx.oncomplete?.());
+            },
+            delete(k) {
+              records.delete(k);
+            },
+          };
+        },
+      };
+      return tx;
+    },
+  };
+  const store = new IndexedDbTilStorage({ maxBytes: 100 });
+  store._open = async () => fakeDb;
+  for (let i = 0; i < 40; i++) {
+    await store.put(`pack-${i}`, new Uint8Array(40));
+  }
+  assert.equal(store._keyMutationEpoch.size, 0);
+  assert.equal(store._activeGetsByKey.size, 0);
 });

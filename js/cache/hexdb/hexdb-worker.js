@@ -51,7 +51,8 @@ export class HexDbWorkerHost {
     this._writeQueue = Promise.resolve();
     this._postMessage = options.postMessage ?? null;
     this._disposed = false;
-    this._lifecycleBusy = false;
+    this._lifecycleDepth = 0;
+    this._lastDisposeError = null;
 
     this._unsubscribePressure = this._memoryBudget.onPressureChange((ev) => {
       if (ev.pauseBackground) {
@@ -191,6 +192,10 @@ export class HexDbWorkerHost {
     throw lastErr || new Error('HEXDB_NO_BACKEND_AVAILABLE');
   }
 
+  get _lifecycleBusy() {
+    return this._lifecycleDepth > 0;
+  }
+
   _requireBackend() {
     if (!this._backend) {
       throw new Error('HEXDB_NOT_OPEN: call open() before storage operations');
@@ -223,7 +228,7 @@ export class HexDbWorkerHost {
         return { pong: true, tier: this._backend?.tier ?? null };
 
       case 'open': {
-        this._lifecycleBusy = true;
+        this._lifecycleDepth += 1;
         try {
           this._clearEvictor();
           this._converger.reset();
@@ -237,11 +242,25 @@ export class HexDbWorkerHost {
               this._backend = null;
             }
           }
+          if (this._disposed) {
+            throw new Error('HEXDB_HOST_DISPOSED');
+          }
           const res = await this._selectAndOpenBackend(params);
+          if (this._disposed) {
+            this._clearEvictor();
+            const leaked = this._backend;
+            this._backend = null;
+            this._converger._store = null;
+            this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
+            if (leaked) {
+              await leaked.close();
+            }
+            throw new Error('HEXDB_HOST_DISPOSED');
+          }
           await this._syncMemoryAccounting();
           return res;
         } finally {
-          this._lifecycleBusy = false;
+          this._lifecycleDepth = Math.max(0, this._lifecycleDepth - 1);
         }
       }
 
@@ -294,7 +313,7 @@ export class HexDbWorkerHost {
       }
 
       case 'close': {
-        this._lifecycleBusy = true;
+        this._lifecycleDepth += 1;
         try {
           this._converger.reset();
           await this._converger.drain();
@@ -312,7 +331,7 @@ export class HexDbWorkerHost {
           }
           return { closed: true };
         } finally {
-          this._lifecycleBusy = false;
+          this._lifecycleDepth = Math.max(0, this._lifecycleDepth - 1);
         }
       }
 
@@ -443,28 +462,28 @@ export class HexDbWorkerHost {
   async dispose() {
     if (this._disposed) return;
     this._disposed = true;
-    this._lifecycleBusy = true;
+    this._lifecycleDepth += 1;
     this._unsubscribePressure?.();
     this._clearEvictor();
     this._converger.dispose();
     try {
-      await this._converger.drain();
-    } catch {
-      // Ignore converger slice errors during dispose
-    }
-    try {
-      await this._writeQueue;
-    } catch {
-      // Ignore pending write rejections during dispose
-    }
-    try {
+      try {
+        await this._converger.drain();
+      } catch (err) {
+        this._lastDisposeError = err;
+      }
+      try {
+        await this._writeQueue;
+      } catch (err) {
+        this._lastDisposeError = err;
+      }
       if (this._backend) {
         await this._backend.close();
       }
     } finally {
       this._backend = null;
       this._converger._store = null;
-      this._lifecycleBusy = false;
+      this._lifecycleDepth = Math.max(0, this._lifecycleDepth - 1);
       this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
     }
     this._inFlightIds.clear();

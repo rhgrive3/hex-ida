@@ -344,7 +344,8 @@ export class TilPackManager {
     this._assignedTidBaseByPack = new Map(); // packId -> tidBase (currently pinned/referenced)
     this._reclaimableTidBases = new Map(); // packId -> tidBase (explicitly released/unreferenced)
     this._mountChain = Promise.resolve();
-    this._slotMutationEpoch = 0;
+    this._purgeEpoch = 0;
+    this._slotEpoch = { A: 0, B: 0 };
   }
 
   _isTidBaseMounted(tidBase) {
@@ -415,9 +416,28 @@ export class TilPackManager {
    * and mounts a Tier-1 pack into Pack A or Pack B with LRU eviction.
    * Re-mounting the same packId updates its view and resolver in place.
    */
+  _isMountCancelled(enqueueEpochs, preferredSlot, packId) {
+    if (!enqueueEpochs) return false;
+    if (this._purgeEpoch !== enqueueEpochs.purge) return true;
+    if (preferredSlot === 'A' || preferredSlot === 'B') {
+      return this._slotEpoch[preferredSlot] !== enqueueEpochs[preferredSlot];
+    }
+    for (const slotKey of ['A', 'B']) {
+      if (this.slots[slotKey]?.packId === packId) {
+        return this._slotEpoch[slotKey] !== enqueueEpochs[slotKey];
+      }
+    }
+    const targetSlot = this._pickSlotForMount(preferredSlot);
+    return this._slotEpoch[targetSlot] !== enqueueEpochs[targetSlot];
+  }
+
   async mountPack(packId, rawPayload, opts = {}) {
-    const enqueueEpoch = this._slotMutationEpoch;
-    const run = () => this._mountPackSerialized(packId, rawPayload, opts, enqueueEpoch);
+    const enqueueEpochs = {
+      purge: this._purgeEpoch,
+      A: this._slotEpoch.A,
+      B: this._slotEpoch.B,
+    };
+    const run = () => this._mountPackSerialized(packId, rawPayload, opts, enqueueEpochs);
     const next = this._mountChain.then(run, run);
     this._mountChain = next.catch(() => {});
     return next;
@@ -429,7 +449,7 @@ export class TilPackManager {
     preferredSlot = null,
     cache = true,
     meta = {},
-  } = {}, enqueueEpoch = this._slotMutationEpoch) {
+  } = {}, enqueueEpochs = null) {
     if (!packId) throw new Error('TilPackManager.mountPack: packId is required');
     const payloadBytes = rawPayload instanceof Uint8Array ? rawPayload : new Uint8Array(rawPayload);
 
@@ -456,6 +476,19 @@ export class TilPackManager {
       throw new Error(`Invalid TIL1 pack '${packId}': ${validation.error}`);
     }
 
+    const cancelledResult = () => ({
+      slot: null,
+      evictedPackId: null,
+      reloaded: false,
+      cancelled: true,
+      entry: null,
+    });
+
+    // Abort before persisting to storage if this mount was already invalidated.
+    if (this._isMountCancelled(enqueueEpochs, preferredSlot, packId)) {
+      return cancelledResult();
+    }
+
     if (cache && this.storage) {
       try {
         await this.storage.put(packId, tilBytes, {
@@ -470,16 +503,9 @@ export class TilPackManager {
       }
     }
 
-    // If unmountSlot() or purgeAllSlots() occurred while this mount was queued
-    // or awaiting verification/storage, abort cleanly to prevent ghost mounts.
-    if (this._slotMutationEpoch !== enqueueEpoch) {
-      return {
-        slot: null,
-        evictedPackId: null,
-        reloaded: false,
-        cancelled: true,
-        entry: null,
-      };
+    // Re-check after awaiting storage.put() to prevent ghost mounts.
+    if (this._isMountCancelled(enqueueEpochs, preferredSlot, packId)) {
+      return cancelledResult();
     }
 
     // Check if already mounted in A or B -> refresh view & resolver with the new payload!
@@ -684,7 +710,7 @@ export class TilPackManager {
 
   unmountSlot(slotKey, { releaseTidBase = false } = {}) {
     if (slotKey !== 'A' && slotKey !== 'B') return false;
-    this._slotMutationEpoch += 1;
+    this._slotEpoch[slotKey] += 1;
     const prev = this.slots[slotKey];
     this.slots[slotKey] = null;
     if (this.resolver) {
@@ -697,7 +723,9 @@ export class TilPackManager {
   }
 
   purgeAllSlots({ releaseTidBases = false } = {}) {
-    this._slotMutationEpoch += 1;
+    this._purgeEpoch += 1;
+    this._slotEpoch.A += 1;
+    this._slotEpoch.B += 1;
     const prevA = this.slots.A?.packId;
     const prevB = this.slots.B?.packId;
     this.slots.A = null;

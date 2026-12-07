@@ -247,6 +247,7 @@ export class IndexedDbTilStorage {
     this._lastAccessCache = new Map();
     this._mutationEpoch = 0;
     this._keyMutationEpoch = new Map();
+    this._activeGetsByKey = new Map();
   }
 
   isAvailable() {
@@ -297,32 +298,43 @@ export class IndexedDbTilStorage {
   async get(key) {
     const startGlobalEpoch = this._mutationEpoch;
     const startKeyEpoch = this._keyMutationEpoch.get(key) ?? 0;
-    const db = await this._open();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(this.storeName, 'readonly');
-      const req = tx.objectStore(this.storeName).get(key);
-      req.onsuccess = () => {
-        const rec = req.result;
-        if (
-          !rec ||
-          !rec.bytes ||
-          (!(rec.bytes instanceof Uint8Array) && !(rec.bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(rec.bytes))
-        ) {
-          return resolve(null);
-        }
-        if (
-          this._mutationEpoch === startGlobalEpoch &&
-          (this._keyMutationEpoch.get(key) ?? 0) === startKeyEpoch
-        ) {
-          this._lastAccessCache.set(key, this._nextAccessStamp());
-        }
-        const u8 = rec.bytes instanceof ArrayBuffer
-          ? new Uint8Array(rec.bytes)
-          : new Uint8Array(rec.bytes.buffer, rec.bytes.byteOffset, rec.bytes.byteLength);
-        resolve({ bytes: u8, meta: rec.meta || {} });
-      };
-      req.onerror = () => reject(req.error);
-    });
+    this._activeGetsByKey.set(key, (this._activeGetsByKey.get(key) ?? 0) + 1);
+    try {
+      const db = await this._open();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(this.storeName, 'readonly');
+        const req = tx.objectStore(this.storeName).get(key);
+        req.onsuccess = () => {
+          const rec = req.result;
+          if (
+            !rec ||
+            !rec.bytes ||
+            (!(rec.bytes instanceof Uint8Array) && !(rec.bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(rec.bytes))
+          ) {
+            return resolve(null);
+          }
+          if (
+            this._mutationEpoch === startGlobalEpoch &&
+            (this._keyMutationEpoch.get(key) ?? 0) === startKeyEpoch
+          ) {
+            this._lastAccessCache.set(key, this._nextAccessStamp());
+          }
+          const u8 = rec.bytes instanceof ArrayBuffer
+            ? new Uint8Array(rec.bytes)
+            : new Uint8Array(rec.bytes.buffer, rec.bytes.byteOffset, rec.bytes.byteLength);
+          resolve({ bytes: u8, meta: rec.meta || {} });
+        };
+        req.onerror = () => reject(req.error);
+      });
+    } finally {
+      const remaining = (this._activeGetsByKey.get(key) ?? 1) - 1;
+      if (remaining <= 0) {
+        this._activeGetsByKey.delete(key);
+        this._keyMutationEpoch.delete(key);
+      } else {
+        this._activeGetsByKey.set(key, remaining);
+      }
+    }
   }
 
   async put(key, bytes, meta = {}) {
@@ -377,7 +389,9 @@ export class IndexedDbTilStorage {
       getAllReq.onerror = () => reject(getAllReq.error || new Error('IndexedDB getAll failed'));
       tx.oncomplete = () => {
         for (const vk of evictedKeys) {
-          this._keyMutationEpoch.set(vk, (this._keyMutationEpoch.get(vk) ?? 0) + 1);
+          if ((this._activeGetsByKey.get(vk) ?? 0) > 0) {
+            this._keyMutationEpoch.set(vk, (this._keyMutationEpoch.get(vk) ?? 0) + 1);
+          }
           this._lastAccessCache.delete(vk);
         }
         this._lastAccessCache.set(key, stamp);
@@ -409,7 +423,9 @@ export class IndexedDbTilStorage {
       }
       tx.oncomplete = () => {
         if (existed) {
-          this._keyMutationEpoch.set(key, (this._keyMutationEpoch.get(key) ?? 0) + 1);
+          if ((this._activeGetsByKey.get(key) ?? 0) > 0) {
+            this._keyMutationEpoch.set(key, (this._keyMutationEpoch.get(key) ?? 0) + 1);
+          }
           this._lastAccessCache.delete(key);
         }
         resolve(existed);
