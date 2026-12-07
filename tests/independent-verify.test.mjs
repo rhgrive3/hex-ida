@@ -146,7 +146,7 @@ test('registry retains other results on independent verifier preflight failure',
     const iv = path.join(root, 'tools/validation/independent-verify/iv');
     fs.mkdirSync(iv, { recursive: true });
     fs.writeFileSync(path.join(iv, '__init__.py'), '');
-    fs.writeFileSync(path.join(iv, 'selftest.py'), 'def _missing_tools():\\n    raise RuntimeError("broken preflight")\\n');
+    fs.writeFileSync(path.join(iv, 'selftest.py'), 'def _missing_tools():\n    raise RuntimeError("broken preflight")\n');
     fs.writeFileSync(path.join(root, 'ok.test.mjs'), 'import {test} from "node:test"; test("ok", () => {});');
     for (const serial of [true, false]) {
       const result = await runRegistry({ repoRoot: root, batch: true, registries: [{owner: 'probe', file: 'probe.json', tests: [
