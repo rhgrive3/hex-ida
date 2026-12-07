@@ -1328,29 +1328,28 @@ function parseElf64SectionsAndSyms(fileBytes) {
   return info;
 }
 
-// Authenticate the ordinary ELF PLT tail against its actual JUMP_SLOT
-// relocation. A user-defined function with the same spelling is not evidence.
-function hasVerifiedElfPltImport(fileBytes, target, name) {
-  const info = parseElf64SectionsAndSyms(fileBytes);
-  if (!info || fileBytes[18] !== 183 || fileBytes[19] !== 0) return false;
-  const sec = info.secs.find(s => (s.flags & 4n) !== 0n &&
-    target >= s.addr && target + 16n <= s.addr + s.size && /^\.plt(?:\.|$)/.test(s.name));
-  if (!sec || sec.type !== 1 || (target & 3n) !== 0n) return false;
-  const offset = Number(sec.offset + target - sec.addr);
-  if (!Number.isSafeInteger(offset) || offset < 0 || offset + 16 > fileBytes.length) return false;
-  const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset + offset, 16);
-  const a = dv.getUint32(0, true), l = dv.getUint32(4, true);
-  const add = dv.getUint32(8, true), br = dv.getUint32(12, true);
-  if (((a & 0x9f00001f) >>> 0) !== 0x90000010 ||
-      ((l & 0xffc003ff) >>> 0) !== 0xf9400211 ||
-      ((add & 0xffc003ff) >>> 0) !== 0x91000210 || br !== 0xd61f0220) return false;
-  let pageImm = ((a >>> 29) & 3) | (((a >>> 5) & 0x7ffff) << 2);
-  if (pageImm & 0x100000) pageImm -= 0x200000;
-  const loadOff = ((l >>> 10) & 0xfff) * 8;
-  if (((add >>> 10) & 0xfff) !== loadOff) return false;
-  const slot = (target & ~0xfffn) + BigInt(pageImm) * 4096n + BigInt(loadOff);
-  const reloc = info.symbolRelocs.get(slot);
-  return reloc?.type === 1026 && reloc.name === name;
+// Loader-proven PLT identities are scoped to the same binary backing, not
+// merely a symbol spelling. Weak keys avoid keeping a closed binary alive.
+const VERIFIED_ELF_PLT_IMPORTS = new WeakMap();
+export function rememberVerifiedElfPltImports(bytes, symbols) {
+  if (!bytes || typeof bytes !== 'object') return;
+  const imports = new Map();
+  for (const sym of symbols || []) {
+    if (sym?.source !== 'elf-plt-structure' || sym.stub !== true ||
+        sym.kind !== 'stub' || sym.defined !== true ||
+        typeof sym.address !== 'bigint' || typeof sym.name !== 'string') continue;
+    const name = sym.name.split('@')[0];
+    if (!/^(?:lgammaf_r|[jy][01]f)$/.test(name)) continue;
+    if (imports.has(sym.address) && imports.get(sym.address) !== name) {
+      imports.set(sym.address, null);
+    } else {
+      imports.set(sym.address, name);
+    }
+  }
+  VERIFIED_ELF_PLT_IMPORTS.set(bytes, imports);
+}
+function hasVerifiedElfPltImport(bytes, target, name) {
+  return !!bytes && VERIFIED_ELF_PLT_IMPORTS.get(bytes)?.get(target) === name;
 }
 
 const NORMALIZED_SECTIONS_CACHE = new WeakMap();
@@ -7401,6 +7400,14 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
             continue;
           }
           if (typeof ex.hex_engine_user_ctx_add_call_proto === 'function') {
+            // The native resolver consumes the import-evidence flag before
+            // any caller-inferred signature. Do not gate verified imports on
+            // the speculative register scan or its scratch allocation.
+            if (hasVerifiedElfPltImport(fileBytes, target, baseSym)) {
+              const st = ex.hex_engine_user_ctx_add_call_proto(target, 0, 9, 6, 0, 0);
+              if (st !== HEX_OK) recordFallback('decompile:import_proto_registration_failed');
+              continue;
+            }
             let gpMask = 0;
             let fpMask = 0;
             const scanLo = Math.max(0, i - 16);
@@ -7458,9 +7465,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
                 }
               }
               if (totalArgs === 0 || kindsPtr) {
-                const verifiedImport = /^(?:lgammaf_r|[jy][01]f)$/.test(baseSym) &&
-                  hasVerifiedElfPltImport(fileBytes, target, baseSym);
-                ex.hex_engine_user_ctx_add_call_proto(target, totalArgs, 9, verifiedImport ? 6 : 2, kindsPtr, totalArgs);
+                ex.hex_engine_user_ctx_add_call_proto(target, totalArgs, 9, 2, kindsPtr, totalArgs);
                 userCtxState.dirty = true;
               }
             }

@@ -274,6 +274,19 @@ void *__wrap_malloc(size_t n) {
   execFileSync(exe, [], { timeout: 5000, stdio: 'pipe' });
 }
 
+test('allocation execution oracle rejects wrong success and failure returns', { skip: !CC }, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-malloc-oracle-'));
+  const pre = '#include <stdlib.h>\\nchar *func_strdup_upper(char *s) { char *p = malloc(4); ';
+  try {
+    assertMallocPathsExecute(pre + 'if (!p) return 0; return p; }', tmp);
+    assert.throws(() => assertMallocPathsExecute(pre + 'if (!p) return 0; return 0; }', tmp));
+    assert.throws(() => assertMallocPathsExecute(pre + 'char *phi_0; if (p) phi_0 = 0; else phi_0 = p; return phi_0; }', tmp));
+    assert.throws(() => assertMallocPathsExecute(pre + 'if (!p) return s; return p; }', tmp));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 function stripCComments(code) {
   return code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
 }

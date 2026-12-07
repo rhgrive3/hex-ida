@@ -7,6 +7,7 @@ import { analysisFromBinaryImage } from '../../js/platform/analysis-result.js';
 import { SymbolIndex } from '../../js/symbols.js';
 import { buildSemanticModel } from '../../js/blocks.js';
 import { decompile } from '../../js/decompile.js';
+import { wasmDecompileArm64Function, resetHexEngineForTest } from '../../js/core/hex-engine-bridge.js';
 
 const BASE = 0x400000n;
 const EM_AARCH64 = 183;
@@ -308,4 +309,25 @@ test('real codefuse-arm64 ELF resolves all PLT thunks and decompile uses real na
   const output = dec.lines ? dec.lines.map((l) => l.text).join('\n') : String(dec.code || '');
   assert.match(output, /\bstrlen\s*\(/, 'decompile output should call strlen by name');
   assert.doesNotMatch(output, new RegExp(`sub_${strlenThunk.toString(16)}`, 'i'), 'decompile output must not fall back to sub_<HEX>');
+});
+
+test('verified ELF math imports preserve fixed float prototypes with or without section headers', () => {
+  for (const sectionless of [false, true]) {
+    resetHexEngineForTest();
+    const { bytes } = buildAarch64PltElf({ sectionless, symbolNames: ['j0f', 'lgammaf_r'] });
+    const image = parseELF(bytes);
+    const index = new SymbolIndex({ ...analysisFromBinaryImage(image) });
+    const baseAddr = 0x1000n;
+    for (const [i, name] of ['j0f', 'lgammaf_r'].entries()) {
+      const target = RESOLVER + 32n + BigInt(i) * 16n;
+      assert.equal(index.nameAt(target), name);
+      const bl = Number(((target - (baseAddr + 8n)) / 4n) & 0x03ffffffn);
+      const words = [0xa9bf7bfd, 0x1e204000, (0x94000000 | bl) >>> 0, 0xa8c17bfd, 0xd65f03c0];
+      const result = wasmDecompileArm64Function({ words, baseAddr, funcName: 'call_' + name,
+        fileBytes: bytes, symbolFor: addr => index.nameAt(addr) || null, allowHelperInlining: false });
+      assert.ok(result?.pseudocode, 'WASM must emit a typed caller for ' + name);
+      const expected = name === 'j0f' ? /extern float j0f\(float\);/ : /extern float lgammaf_r\(float, int32_t\s*\*\);/;
+      assert.match(result.pseudocode, expected);
+    }
+  }
 });
