@@ -9,6 +9,7 @@ import {
   createSemanticIrFunction,
   lowerMachineEffectBundleToSemanticIrFragment,
 } from '../../js/semantics/ir/index.js';
+import { createPhysicalStateVariable, createPhysicalStateVariableFromId } from '../../js/semantics/ir/normalize-effects.js';
 import { buildSemanticSsa } from '../../js/semantics/ssa/build.js';
 import { getDefinitionForUse } from '../../js/semantics/ssa/queries.js';
 import { validateSemanticSsa } from '../../js/semantics/ssa/validate.js';
@@ -713,4 +714,15 @@ test('Scenario 4 (Parent-only clobber control case): parent register write witho
     assert.equal(cfDef.kind, 'unknown', 'unwritten child flag must still receive unknown from parent register write');
     assert.equal(cfDef.sourceEntityId, 'restore_rflags');
   }
+});
+
+test('x87 condition flags from legacy intrinsic summaries use the canonical flag identity', () => {
+  for (const condition of ['C0', 'C1', 'C2', 'C3']) {
+    const canonical = createPhysicalStateVariable({ kind: 'flag', flagId: `FPSW.${condition}` });
+    assert.deepEqual(createPhysicalStateVariableFromId(`fpsw.${condition.toLowerCase()}`), canonical);
+    assert.deepEqual(createPhysicalStateVariableFromId(`FPSW.${condition}`), canonical);
+    assert.notEqual(createPhysicalStateVariableFromId('fpsw').key, canonical.key);
+  }
+  assert.deepEqual(createPhysicalStateVariableFromId('cr4.pvi').physicalIdentity,
+    { kind: 'register', registerId: 'cr4.pvi' });
 });

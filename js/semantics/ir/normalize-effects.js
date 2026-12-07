@@ -191,7 +191,7 @@ export function createPhysicalStateVariable(value) {
 }
 
 const KNOWN_FLAG_NAMESPACES = new Set([
-  'rflags', 'eflags', 'flags', 'nzcv', 'cpsr', 'apsr', 'fpsr',
+  'rflags', 'eflags', 'flags', 'nzcv', 'cpsr', 'apsr', 'fpsr', 'fpsw',
 ]);
 const TWO_SEGMENT_FLAG_ID_PATTERN = /^([a-z][a-z0-9_]*)\.[a-z][a-z0-9]{0,3}$/i;
 
