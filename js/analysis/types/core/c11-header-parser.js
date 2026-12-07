@@ -345,7 +345,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signed
       consume();
       return v;
     }
-    if (t.type === 'num') { consume(); return active ? (signedPreprocessor ? bounded(t.value) : t.value) : 0n; }
+    if (t.type === 'num') { consume(); if (signedPreprocessor) bounded(t.value); return active ? t.value : 0n; }
     throw new Error('bad token');
   }
 
@@ -439,6 +439,10 @@ export function preprocessC11Header(source) {
     if (parts.length === 1 && parts[0] === 'show') return true;
     const numeric = v => /^\d+$/.test(v) && Number.isSafeInteger(Number(v));
     const validPack = v => numeric(v) && isValidPackAlignment(Number(v));
+    const validIdent = v => /^[A-Za-z_][A-Za-z0-9_]*$/.test(v);
+    if (parts.length === 1 && parts[0] === 'show') {
+      return true;
+    }
     let invalidPackArg = false;
     packStates = mergePackStates(packStates.map(state => {
       if (!state) return null;
@@ -446,15 +450,31 @@ export function preprocessC11Header(source) {
       const top = () => next[next.length - 1];
       if (parts[0] === 'push') {
         if (next.length >= PARSER_MAX_DEPTH || parts.length > 3) { invalidPackArg = true; return null; }
-        const label = parts[1] && !numeric(parts[1]) ? parts[1] : null;
-        const num = parts[2] ?? (label ? undefined : parts[1]);
-        if (num !== undefined && !validPack(num)) { invalidPackArg = true; return null; }
+        let label = null;
+        let num = undefined;
+        if (parts.length === 2) {
+          if (validPack(parts[1])) num = parts[1];
+          else if (validIdent(parts[1])) label = parts[1];
+          else { invalidPackArg = true; return null; }
+        } else if (parts.length === 3) {
+          if (!validIdent(parts[1]) || !validPack(parts[2])) { invalidPackArg = true; return null; }
+          label = parts[1];
+          num = parts[2];
+        }
         next.push({pack:num !== undefined ? Number(num) : top().pack, label});
       } else if (parts[0] === 'pop') {
         if (parts.length > 3) { invalidPackArg = true; return null; }
-        const label = parts[1] && !numeric(parts[1]) ? parts[1] : null;
-        const num = parts[2] ?? (label ? undefined : parts[1]);
-        if (num !== undefined && !validPack(num)) { invalidPackArg = true; return null; }
+        let label = null;
+        let num = undefined;
+        if (parts.length === 2) {
+          if (validPack(parts[1])) num = parts[1];
+          else if (validIdent(parts[1])) label = parts[1];
+          else { invalidPackArg = true; return null; }
+        } else if (parts.length === 3) {
+          if (!validIdent(parts[1]) || !validPack(parts[2])) { invalidPackArg = true; return null; }
+          label = parts[1];
+          num = parts[2];
+        }
         let index = -1;
         if (label) for (let k = next.length - 1; k >= 1; k--) {
           if (next[k].label === label) { index = k; break; }

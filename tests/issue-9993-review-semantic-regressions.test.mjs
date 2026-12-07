@@ -223,4 +223,49 @@ test('pack(show) preserves the exact active stack and labelled restore in TIL IR
   const ir = compileParsedHeaderToIr(parsed);
   assert.deepEqual(ir.structLayouts.map(l => [l.name,l.totalSize,l.members[1].offset]), [['Wire',5,1],['Reset',8,4]]);
   assert.ok(!parsed.diagnostics.some(d => d.message.includes('Unsupported #pragma pack(show)')));
+
+test('C11 ternary inactive branch with unsigned intmax literal fails closed to both branches', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const parsed = parseLocalTypesHeader([
+    '#if (1 ? -1 : 0xffffffffffffffff) > 0', 'int t1_true(void);', '#else', 'int t1_false(void);', '#endif',
+    '#if (1 ? -1 : 0x8000000000000000) < 0', 'int t2_true(void);', '#else', 'int t2_false(void);', '#endif',
+    '#if (0 ? 0xffffffffffffffff : -1) > 0', 'int t3_true(void);', '#else', 'int t3_false(void);', '#endif',
+  ].join('\n'));
+  assert.deepEqual(
+    parsed.functions.map(fn => fn.name),
+    ['t1_true', 't1_false', 't2_true', 't2_false', 't3_true', 't3_false'],
+  );
+  assert.equal(parsed.diagnostics.filter(d => /Unresolved preprocessor condition/.test(d.message)).length, 3);
+});
+
+test('C11 pragma pack rejects malformed push/pop arguments and non-identifier labels', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+  for (const dir of [
+    '#pragma pack(push, 1, 2)',
+    '#pragma pack(pop, 1, 2)',
+    '#pragma pack(push, 123abc)',
+    '#pragma pack(push, my-label, 2)',
+    '#pragma pack(push, )',
+  ]) {
+    const parsed = parseLocalTypesHeader(`${dir}\nstruct BadPack { char a; int b; };\n`);
+    assert.equal(parsed.structs.get('BadPack').layoutUnknown, true, `layoutUnknown expected for ${dir}`);
+    assert.ok(parsed.diagnostics.some(d => /Unsupported #pragma pack/.test(d.message)), `diagnostic expected for ${dir}`);
+  }
+});
+
+test('C11 pragma pack(show) is a no-op alongside labeled push/pop', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const parsed = parseLocalTypesHeader([
+    '#pragma pack(push, lbl, 1)',
+    '#pragma pack(show)',
+    'struct PackedShow { char a; int b; };',
+    '#pragma pack(pop, lbl)',
+    '#pragma pack(show)',
+    'struct RestoredShow { char a; int b; };',
+  ].join('\n'));
+  assert.equal(parsed.diagnostics.length, 0);
+  assert.equal(parsed.structs.get('PackedShow').layoutState, 'defined');
+  assert.equal(parsed.structs.get('PackedShow').size, 5);
+  assert.equal(parsed.structs.get('RestoredShow').layoutState, 'defined');
+  assert.equal(parsed.structs.get('RestoredShow').size, 8);
 });
