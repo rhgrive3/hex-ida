@@ -822,10 +822,12 @@ int main(void) {
   // of the 128-bit return are not truncated by an implicit int return.
   {
     static const uint32_t call_i128_words[] = {
+        0xA9BF7BFDu,  // stp x29,x30,[sp,#-16]!
         0xD2800540u,  // mov x0, #42
         0xD28000E1u,  // mov x1, #7
-        0x940003FEu,  // bl 0x2000 (from base 0x1000 + 8)
+        0x940003FDu,  // bl 0x2000 (from base 0x1000 + 12)
         0xCA010000u,  // eor x0, x0, x1
+        0xA8C17BFDu,  // ldp x29,x30,[sp],#16
         0xD65F03C0u,  // ret
     };
     hex::abi::TypeDesc arg_desc{};
@@ -927,10 +929,12 @@ int main(void) {
   // is not default-promoted to `double` at -O0.
   {
     static const uint32_t call_var_f32_words[] = {
+        0xA9BF7BFDu,  // stp x29,x30,[sp,#-16]!
         0x1E204000u,  // fmov s0, s0 (establish 32-bit float parameter type)
         0x528000A0u,  // mov w0, #5
         0xD2800141u,  // mov x1, #10
-        0x940003FDu,  // bl 0x2000 (from base 0x1000 + 12)
+        0x940003FCu,  // bl 0x2000 (from base 0x1000 + 16)
+        0xA8C17BFDu,  // ldp x29,x30,[sp],#16
         0xD65F03C0u,  // ret
     };
     hex::abi::TypeDesc arg_descs[2]{};
@@ -1000,7 +1004,7 @@ int main(void) {
     // A numeric cast from double would be wrong; refuse this lowering.
     uint32_t mismatched_words[sizeof(call_var_f32_words) / sizeof(call_var_f32_words[0])];
     for (uint32_t i = 0; i < in.word_count; ++i) mismatched_words[i] = call_var_f32_words[i];
-    mismatched_words[0] = 0x1E604000u; // fmov d0,d0
+    mismatched_words[1] = 0x1E604000u; // fmov d0,d0
     sa.reset(); oa.reset();
     IrV2Inputs mismatched = in;
     mismatched.words = mismatched_words;
@@ -1013,7 +1017,7 @@ int main(void) {
     for (uint32_t load : {0x39400040u, 0x79400040u}) { // ldrb/ldrh w0,[x2]
       uint32_t load_words[sizeof(call_var_f32_words) / sizeof(call_var_f32_words[0])];
       for (uint32_t i = 0; i < in.word_count; ++i) load_words[i] = call_var_f32_words[i];
-      load_words[1] = load;
+      load_words[2] = load;
       sa.reset(); oa.reset();
       IrV2Inputs narrow = in;
       narrow.words = load_words;
@@ -1035,6 +1039,18 @@ int main(void) {
     if (decompile_arm64_ir_v2(oa, sa, in, &wide_tag) != HEX_OK || !wide_tag.text ||
         std::string(wide_tag.text, wide_tag.text_len).find("extern float var_f32(float, uint64_t, ...);") == std::string::npos) {
       std::fprintf(stderr, "proven W-to-X fixed argument was not preserved\n");
+      return 1;
+    }
+    uint32_t zext_words[sizeof(call_var_f32_words) / sizeof(call_var_f32_words[0])];
+    for (uint32_t i = 0; i < in.word_count; ++i) zext_words[i] = call_var_f32_words[i];
+    zext_words[2] = 0x53001C40u; // uxtb w0,w2
+    sa.reset(); oa.reset();
+    IrV2Inputs zext_in = in;
+    zext_in.words = zext_words;
+    IrV2Result zext{};
+    if (decompile_arm64_ir_v2(oa, sa, zext_in, &zext) != HEX_OK || !zext.text ||
+        std::string(zext.text, zext.text_len).find("extern float var_f32(float, uint64_t, ...);") == std::string::npos) {
+      std::fprintf(stderr, "proven narrow OP_ZEXT W-to-X fixed argument was not preserved\n");
       return 1;
     }
     if (emitted.find("extern float var_f32(float, ") == std::string::npos ||
@@ -1090,8 +1106,10 @@ int main(void) {
   // (b1) Zero-argument function returning unsigned __int128 must preserve upper 64 bits.
   {
     static const uint32_t call_zero_i128_words[] = {
-        0x94000400u,  // bl 0x2000 (from base 0x1000 + 0)
+        0xA9BF7BFDu,  // stp x29,x30,[sp,#-16]!
+        0x940003FFu,  // bl 0x2000 (from base 0x1000 + 4)
         0xCA010000u,  // eor x0, x0, x1
+        0xA8C17BFDu,  // ldp x29,x30,[sp],#16
         0xD65F03C0u,  // ret
     };
     hex::abi::CallPrototype zero_proto{};

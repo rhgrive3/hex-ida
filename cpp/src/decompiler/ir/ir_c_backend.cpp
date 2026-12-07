@@ -1667,7 +1667,11 @@ struct LoweringCtx {
           // alone (especially a parameter, PHI or call result) cannot prove this.
           const uint32_t raw = site->arg_value_ids[i];
           const uint32_t root = follow_copies(insts, inst_count, raw);
-          const bool w_zero_extended = gp && value->type.width_bits == 32u &&
+          const bool narrow_zext = root < inst_count && insts[root].op == OP_ZEXT &&
+              value->type.kind == CTYPE_UINT &&
+              (value->type.width_bits == 8u || value->type.width_bits == 16u) &&
+              insts[root].imm == value->type.width_bits;
+          const bool w_zero_extended = gp && (value->type.width_bits == 32u || narrow_zext) &&
               binding.reg_count == 1u && binding.regs[0].bank == hex::abi::RegBank::GP &&
               binding.bits == 64u && root < inst_count &&
               insts[root].reg_class == REG_CLASS_GP && insts[root].width == 32u &&

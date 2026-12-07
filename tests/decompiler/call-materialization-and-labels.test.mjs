@@ -206,7 +206,7 @@ char *func_strdup_upper(const char *s) {
     const plusOne = `${strlenVar}\\s*\\+\\s*1`;
     const sumVar = body.match(new RegExp(`\\b([A-Za-z_]\\w*)\\s*=\\s*${plusOne}\\s*;`))?.[1];
     const mallocArg = sumVar ? `(?:${plusOne}|${sumVar})` : plusOne;
-    const castPrefix = '(?:\\([^)]*\\)\\s*)*';
+    const castPrefix = '(?:\\(\\s*(?:(?:const\\s+)?(?:void|char|uint8_t|int8_t)\\s*\\*|uintptr_t|uint64_t|int64_t)\\s*\\)\\s*)*';
     const mallocMatch = body.match(new RegExp(
       `\\b([A-Za-z_]\\w*)\\s*=\\s*(?:${castPrefix}malloc\\(${mallocArg}\\)|\\(\\s*${castPrefix}malloc\\(${mallocArg}\\)\\s*\\))\\s*;`,
     ));
@@ -270,7 +270,7 @@ function isExactMallocCall(rhs) {
     if (!wrapsAll) break;
     s = s.slice(1, -1).trim();
   }
-  s = s.replace(/^(?:\([^)]*\)\s*)+/, '').trim();
+  s = s.replace(/^(?:\(\s*(?:(?:const\s+)?(?:void|char|uint8_t|int8_t)\s*\*|uintptr_t|uint64_t|int64_t)\s*\)\s*)+/, '').trim();
   if (!s.startsWith('malloc(') || !s.endsWith(')')) return false;
   let depth = 0;
   for (let i = 'malloc'.length; i < s.length - 1; i++) {
@@ -306,10 +306,11 @@ function assertReturnsMallocOrNull(code, mallocVar) {
   );
   const returns = [...stripped.matchAll(/\breturn\b([^;]*);/g)].map((m) => m[1]);
   assert.ok(returns.length > 0, `expected a return:\n${code}`);
-  const castPrefix = '(?:\\([^)]*\\)\\s*)*';
+  const castPrefix = '(?:\\(\\s*(?:(?:const\\s+)?(?:void|char|uint8_t|int8_t)\\s*\\*|uintptr_t|uint64_t|int64_t)\\s*\\)\\s*)*';
   const exactMalloc = new RegExp(`^\\s*${castPrefix}${mallocVar}\\s*$`);
   const exactMallocOrNull = new RegExp(`^\\s*${castPrefix}(?:${mallocVar}|0|NULL)\\s*$`);
   const exactPhi = new RegExp(`^\\s*${castPrefix}(phi_\\d+)\\s*$`);
+  let returnsAllocation = false;
   for (const value of returns) {
     const phi = value.match(exactPhi)?.[1];
     if (phi) {
@@ -329,6 +330,7 @@ function assertReturnsMallocOrNull(code, mallocVar) {
         writes.some((rhs) => exactMalloc.test(rhs)),
         `expected ${phi} = ${mallocVar}:\n${code}`,
       );
+      returnsAllocation = true;
       for (const rhs of writes) {
         assert.match(
           rhs,
@@ -337,14 +339,19 @@ function assertReturnsMallocOrNull(code, mallocVar) {
         );
       }
     } else {
+      if (exactMalloc.test(value)) returnsAllocation = true;
       assert.match(value, exactMallocOrNull,
         `return must yield the malloc result or NULL:\n${code}`);
     }
   }
+  assert.ok(returnsAllocation, `at least one return must yield the allocation:\n${code}`);
 }
 
 test('3b. assertReturnsMallocOrNull accepts exact malloc/NULL and rejects pointer arithmetic', () => {
   assertReturnsMallocOrNull('void *f(void) { void *p = malloc(4); if (!p) return 0; return p; }', 'p');
+  assert.throws(() => assertReturnsMallocOrNull('void *f(void) { void *p = malloc(4); if (!p) return 0; return 0; }', 'p'), /at least one return/);
+  assert.throws(() => assertReturnsMallocOrNull('void *f(void) { void *p = malloc(4); return (void *)(uint32_t)(uintptr_t)p; }', 'p'), /return must yield/);
+  assert.throws(() => assertReturnsMallocOrNull('void *f(void) { void *p = (void *)(uint32_t)(uintptr_t)malloc(4); return p; }', 'p'), /initial write/);
   assertReturnsMallocOrNull('void *f(void) { void *p = malloc(4); if (!p) return (void *)0; return (void *)p; }', 'p');
   assertReturnsMallocOrNull('void *f(void) { void *p = malloc(4); void *phi_0; if (p) { phi_0 = p; } else { phi_0 = 0; } return phi_0; }', 'p');
   assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); char *phi_0; if (c) { phi_0 = p; } else { phi_0 = 0; } return (char *)phi_0; }', 'p');

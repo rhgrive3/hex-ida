@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <initializer_list>
 
 #include "../src/decompiler/ir/c_ast.hpp"
 #include "../src/decompiler/ir/c_printer.hpp"
@@ -32,6 +34,11 @@ static bool linemap_has(const HexLineMapEntry* lm, uint32_t cnt, uint32_t line_n
 static bool check_c_syntax_cc(const char* cc, const char* code, const char* std_flag,
                               const char* extra_flags = "") {
   char cmd[512];
+  std::snprintf(cmd, sizeof(cmd), "command -v %s >/dev/null 2>&1", cc);
+  if (std::system(cmd) != 0) {
+    std::fprintf(stderr, "C syntax check skipped: %s unavailable\n", cc);
+    return true;
+  }
   std::snprintf(cmd, sizeof(cmd),
                 "%s -fsyntax-only -x c %s -Werror=int-conversion -Werror=pointer-to-int-cast "
                 "-Werror=implicit-function-declaration %s -",
@@ -1269,7 +1276,7 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     CPrintResult pr_with = print_c_function(arena, fn, opts);
     assert(pr_with.ok && !pr_with.truncated);
     assert(contains(pr_with.text, "#include <math.h>\n"));
-    assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE)))\nextern float lgammaf_r();\n#endif\n"));
+    assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE)))\nextern float lgammaf_r(float, int*);\n#endif\n"));
     assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE) || defined(_XOPEN_SOURCE)))\nextern double j0();\n#endif\n"));
     assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE) || (defined(_XOPEN_SOURCE) && (_XOPEN_SOURCE + 0) < 600)))\nextern double gamma();\n#endif\n"));
     assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE) || (defined(_XOPEN_SOURCE) && ((_XOPEN_SOURCE + 0) >= 500 || defined(_XOPEN_SOURCE_EXTENDED)) && (_XOPEN_SOURCE + 0) < 700)))\nextern double scalb();\n#endif\n"));
@@ -1283,9 +1290,9 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     assert(!contains(pr_without.text, "#include <math.h>\n"));
     assert(!contains(pr_without.text, "defined(__GLIBC__)"));
     assert(contains(pr_without.text, "extern double lgamma_r();\n"));
-    assert(contains(pr_without.text, "extern float lgammaf_r();\n"));
+    assert(contains(pr_without.text, "extern float lgammaf_r(float, int*);\n"));
     assert(contains(pr_without.text, "extern double j0();\n"));
-    assert(contains(pr_without.text, "extern float j0f();\n"));
+    assert(contains(pr_without.text, "extern float j0f(float);\n"));
     assert(contains(pr_without.text, "extern double scalb();\n"));
     assert(contains(pr_without.text, "extern double gamma();\n"));
     assert(contains(pr_without.text, "extern double pow10();\n"));
@@ -1751,7 +1758,39 @@ static void test_hidden_locals_do_not_exhaust_global_externs() {
   assert(check_c_syntax_gnu11(shown.text));
 }
 
+static void test_call_declaration_visit_budget() {
+  static uint8_t buf[2u * 1024u * 1024u];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  CStmt* stmts[2537];
+  for (uint32_t i = 0; i < 1536u; ++i)
+    stmts[i] = b.make_expr_stmt(b.make_const_int(i, CType::u(64u)));
+  CExpr* shared = b.make_const_int(0u, CType::u(64u));
+  for (uint32_t i = 1; i < 64u; ++i)
+    shared = b.make_cast(CType::u(64u), shared);
+  for (uint32_t i = 1536; i < 2536u; ++i) stmts[i] = b.make_expr_stmt(shared);
+  CStmt* last = b.make_return(b.make_call("late_callee", nullptr, 0u, CType::u(64u)));
+  CFuncAst fn{};
+  fn.name = "budget_test";
+  fn.ret_type = CType::u(64u);
+  CPrinterOptions opts{};
+  opts.emit_stdint_header = true;
+  CStmt* saved = stmts[2535];
+  stmts[2535] = last;
+  fn.body = b.make_block(stmts, 2536u);
+  const auto below = print_c_function(arena, fn, opts);
+  assert(below.ok && contains(below.text, "extern uint64_t late_callee();"));
+  stmts[2535] = saved;
+  stmts[2536] = last;
+  fn.body = b.make_block(stmts, 2537u);
+  const auto over = print_c_function(arena, fn, opts);
+  assert(!over.ok && over.declaration_conflict);
+}
+
 int main() {
+  test_call_declaration_visit_budget();
+  assert(std::system("command -v clang >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1") == 0);
   // Aggregate widths must not truncate to 8 bits.
   static_assert(CType::custom(hex::StringView("ret"), 192u).width_bits == 192u);
   static_assert(CType::custom(hex::StringView("ret"), 256u).width_bits == 256u);
