@@ -303,7 +303,7 @@ int main() {
   // 16. Positive: mixed zero-extending scalar LDR D0 + 128-bit MOVI across OP_PHI -> STR Q0.
   {
     const uint32_t words[] = {
-        kCbzX1_Plus8,
+        0xB4000061u,  // cbz x1, +12 -> scalar load
         kMoviV0_16b_0x55,
         kB_Plus8,
         0xFD400000u,  // ldr d0, [x0]

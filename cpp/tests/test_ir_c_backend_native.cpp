@@ -1517,6 +1517,39 @@ static void test_fp_math_emits_math_header_and_shift_masking() {
   CHECK(std::strstr(res.printed.text, "& 31") != nullptr);
 }
 
+// No unrelated sqrt/fma is present to accidentally enable the header.
+static void test_fp_minmaxnm_requests_math_header() {
+  for (IrOp op : {OP_FP_MAXNM, OP_FP_MINNM}) {
+    for (uint32_t width : {32u, 64u}) {
+      MiniIrBuilder b;
+      const uint64_t addr = 0xA000ULL;
+      const uint32_t x = b.param(reg_slot_vec(0u), width, addr);
+      const uint32_t y = b.param(reg_slot_vec(1u), width, addr);
+      b.insts[x].reg_class = REG_CLASS_VEC;
+      b.insts[y].reg_class = REG_CLASS_VEC;
+      const uint32_t val = b.add(op, width, x, y, kNoVal, 0ULL, addr + 4u);
+      b.insts[val].reg_class = REG_CLASS_VEC;
+      BlockTerm term{};
+      term.op = TERM_RET; term.succ_true = term.succ_false = -1;
+      term.val = val; term.pc = addr + 8u;
+      uint32_t count = b.count;
+      static uint8_t buf[512 * 1024];
+      hex::Arena arena; arena.init_fixed(buf, sizeof(buf));
+      IrCBackendInput in{};
+      in.insts = b.insts; in.io_inst_count = &count; in.inst_cap = 128u;
+      in.block_terms = &term; in.block_count = 1u; in.block_addrs = &addr;
+      IrCBackendConfig cfg{};
+      const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+      CHECK(res.ok && !res.validate_failed());
+      CHECK(res.func_ast.arm64_math_header);
+      CHECK(std::strstr(res.printed.text, "#include <math.h>\n") != nullptr);
+      const char* name = op == OP_FP_MAXNM ? (width == 32u ? "fmaxf(" : "fmax(")
+                                         : (width == 32u ? "fminf(" : "fmin(");
+      CHECK(std::strstr(res.printed.text, name) != nullptr);
+    }
+  }
+}
+
 static void test_unnamed_vec128_wide_decl_uses_u128() {
   MiniIrBuilder b;
   BlockTerm term{};
@@ -3762,6 +3795,7 @@ int main() {
   test_self_recursion_fp_gap_uses_operand_width();
   test_vector64_typedef_is_emitted();
   test_fp_math_emits_math_header_and_shift_masking();
+  test_fp_minmaxnm_requests_math_header();
   test_unnamed_vec128_wide_decl_uses_u128();
   test_deep_ptr_access_chain_materializes();
   test_unequal_offset_sp_phi_materializes_and_declares();

@@ -1072,6 +1072,7 @@ static void build_unproto(Built& b, const uint32_t* words, uint32_t n, bool opti
   opts.preserve_unprototyped_call_args = true;
   opts.darwin_abi = (variant == Arm64AbiVariant::DARWIN_ARM64 ||
                      variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+  opts.is_swift_abi = (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64);
   CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, words, n, kBase, &opts, &b.fn) == HEX_OK);
   b.table = SsaCallAbiTable{};
   CHECK(materialize_ssa_call_sites(b.fn, variant, nullptr, b.site_arena, &b.table) == HEX_OK);

@@ -362,6 +362,11 @@ void test_type_lattice_and_c_parsing(void) {
   assert(d_const.kind == TypeKind::DOUBLE && d_const.bit_width == 64u);
   const IrType c_double = parse_c_type("const double");
   assert(c_double.kind == TypeKind::DOUBLE && c_double.bit_width == 64u);
+  const IrType tab_double = parse_c_type("const\tdouble");
+  assert(tab_double.kind == TypeKind::DOUBLE && tab_double.bit_width == 64u);
+  const IrType mixed_qualifiers = parse_c_type("volatile\tconst\tfloat");
+  assert(mixed_qualifiers.kind == TypeKind::FLOAT && mixed_qualifiers.bit_width == 32u);
+  assert(parse_c_type("constdouble").is_unknown());
   const IrType f_const = parse_c_type("float const");
   assert(f_const.kind == TypeKind::FLOAT && f_const.bit_width == 32u);
   const IrType c_float = parse_c_type("const float");

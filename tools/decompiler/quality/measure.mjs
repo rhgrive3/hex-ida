@@ -876,6 +876,21 @@ export async function measureCorpus({
     });
   }
 
+  // Precomputed results must satisfy the same provenance contract as
+  // live runner output; never relabel legacy AAPCS64 results as accurate.
+  if (nativeResults && resolvedAbiMode === ABI_MODE_CORPUS_ACCURATE) {
+    const expectedByIdx = new Map(fns.map((fn, i) => [fn.idx ?? i, resolveFunctionAbi(fn, resolvedAbiMode)]));
+    for (const [idx, rec] of resultsByIdx) {
+      const expected = expectedByIdx.get(idx);
+      if (!expected || rec?.abi !== expected || rec.idx !== idx) {
+        throw new Error(`Native result ABI protocol mismatch for idx ${idx}: expected abi '${expected ?? '(unexpected idx)'}', got '${rec?.abi ?? '(missing)'}'`);
+      }
+    }
+    for (const idx of expectedByIdx.keys()) {
+      if (!resultsByIdx.has(idx)) throw new Error(`Native result ABI protocol mismatch: missing idx ${idx}`);
+    }
+  }
+
   const overallAcc = createAccumulator();
   const stratumAccs = new Map();
   const clangJobs = [];

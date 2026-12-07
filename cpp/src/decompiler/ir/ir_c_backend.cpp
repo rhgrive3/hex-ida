@@ -3210,8 +3210,11 @@ struct LoweringCtx {
       case OP_FP_MINNM: {
         const bool f32 = (ins.width == 32u);
         const char* fn = nullptr;
-        if (ins.op == OP_FP_MAXNM)      fn = f32 ? "fmaxf" : "fmax";
-        else if (ins.op == OP_FP_MINNM) fn = f32 ? "fminf" : "fmin";
+        if (ins.op == OP_FP_MAXNM || ins.op == OP_FP_MINNM) {
+          if (uses_math_header) *uses_math_header = true;
+          fn = (ins.op == OP_FP_MAXNM) ? (f32 ? "fmaxf" : "fmax")
+                                     : (f32 ? "fminf" : "fmin");
+        }
         else {
           if (uses_arm64_fp_minmax) *uses_arm64_fp_minmax = true;
           fn = (ins.op == OP_FP_MAX) ? (f32 ? "__hex_a64_fmaxf" : "__hex_a64_fmax")

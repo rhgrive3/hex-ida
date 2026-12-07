@@ -168,9 +168,9 @@ struct SsaBuildOptions {
   // to SsaFunction::call_args[].
   bool preserve_unprototyped_call_args = false;
   // Authoritative return-bank declaration from user metadata, if any.
-  // VOID suppresses local X0/V0 return roots; GP/FP disambiguate opaque call
-  // joins in favor of the declared bank while preserving downstream mismatch
-  // validation (declared_return_bank_mismatch).
+  // VOID suppresses local X0/V0 return roots. A scalar declaration can
+  // constrain local return-bank inference but does not prove an opaque
+  // callee's return ABI; downstream mismatch validation remains mandatory.
   enum class ExplicitRetBank : uint8_t {
     NONE = 0,
     VOID = 1,

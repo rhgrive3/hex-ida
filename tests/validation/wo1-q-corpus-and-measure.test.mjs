@@ -845,7 +845,15 @@ test('WO1-Q: compareCorpusReports preserves legacy baseline compatibility and fa
   ]);
 
   const legacyReport = await measureCorpus({ corpus, nativeResults, runClang: false, abiMode: ABI_MODE_LEGACY_AAPCS64 });
-  const accurateReport = await measureCorpus({ corpus, nativeResults, runClang: false, abiMode: ABI_MODE_CORPUS_ACCURATE });
+  await assert.rejects(measureCorpus({ corpus, nativeResults, runClang: false, abiMode: ABI_MODE_CORPUS_ACCURATE }), /ABI protocol mismatch/);
+  const accurateResults = new Map([
+    [0, { ...nativeResults.get(0), abi: 'darwin' }],
+    [1, { ...nativeResults.get(1), abi: 'aapcs64' }],
+  ]);
+  const accurateReport = await measureCorpus({ corpus, nativeResults: accurateResults, runClang: false, abiMode: ABI_MODE_CORPUS_ACCURATE });
+  const wrongResults = new Map(accurateResults);
+  wrongResults.set(0, { ...accurateResults.get(0), abi: 'aapcs64' });
+  await assert.rejects(measureCorpus({ corpus, nativeResults: wrongResults, runClang: false, abiMode: ABI_MODE_CORPUS_ACCURATE }), /ABI protocol mismatch/);
 
   assert.equal(legacyReport.abiMode, ABI_MODE_LEGACY_AAPCS64);
   assert.deepEqual(legacyReport.abiCounts, { aapcs64: 2 });

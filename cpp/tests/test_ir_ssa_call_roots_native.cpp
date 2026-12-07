@@ -396,7 +396,8 @@ static void test_zero_arg_proto_known_kills_unused_regs() {
   hex::Arena a;
   a.init_fixed(g_buf1, sizeof(g_buf1));
   SsaFunction fn{};
-  SsaBuildOptions::SsaCallArgRootInfo info{true, false, 0ULL};
+  SsaBuildOptions::SsaCallArgRootInfo info{};
+  info.proto_known = true;
   SsaBuildOptions opts{};
   opts.preserve_unprototyped_call_args = true;
   opts.call_arg_roots_v2 = cb_v2_fixed;
@@ -422,7 +423,8 @@ static void test_tailcall_direct_and_indirect_proto_known() {
     hex::Arena a;
     a.init_fixed(g_buf1, sizeof(g_buf1));
     SsaFunction fn{};
-    SsaBuildOptions::SsaCallArgRootInfo info{true, false, 0ULL};
+    SsaBuildOptions::SsaCallArgRootInfo info{};
+    info.proto_known = true;
     SsaBuildOptions opts{};
     opts.preserve_unprototyped_call_args = true;
     opts.call_arg_roots_v2 = cb_v2_fixed;
@@ -440,7 +442,8 @@ static void test_tailcall_direct_and_indirect_proto_known() {
     hex::Arena a;
     a.init_fixed(g_buf2, sizeof(g_buf2));
     SsaFunction fn{};
-    SsaBuildOptions::SsaCallArgRootInfo info{true, false, 0ULL};
+    SsaBuildOptions::SsaCallArgRootInfo info{};
+    info.proto_known = true;
     SsaBuildOptions opts{};
     opts.preserve_unprototyped_call_args = true;
     opts.call_arg_roots_v2 = cb_v2_fixed;
@@ -463,7 +466,10 @@ static void test_variadic_proto_keeps_written_variadic_args_only() {
   hex::Arena a;
   a.init_fixed(g_buf1, sizeof(g_buf1));
   SsaFunction fn{};
-  SsaBuildOptions::SsaCallArgRootInfo info{true, true, 1ULL};  // x0 fixed, variadic
+  SsaBuildOptions::SsaCallArgRootInfo info{};
+  info.proto_known = true;
+  info.is_variadic = true;
+  info.reg_mask = 1ULL;  // x0 fixed, variadic
   SsaBuildOptions opts{};
   opts.preserve_unprototyped_call_args = true;
   opts.call_arg_roots_v2 = cb_v2_fixed;

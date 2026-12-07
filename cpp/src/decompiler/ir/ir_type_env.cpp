@@ -307,14 +307,14 @@ IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bit
   // Strip leading `const ` / `volatile ` qualifiers while tracking constness.
   uint8_t is_const_flag = 0u;
   for (;;) {
-    if (starts_with_lit(p, n, "const ")) {
+    if (n > 5u && starts_with_lit(p, n, "const") && ascii_is_space(p[5])) {
       is_const_flag = 1u;
-      p += 6u;
-      n -= 6u;
+      p += 5u;
+      n -= 5u;
       trim_span(p, n);
-    } else if (starts_with_lit(p, n, "volatile ")) {
-      p += 9u;
-      n -= 9u;
+    } else if (n > 8u && starts_with_lit(p, n, "volatile") && ascii_is_space(p[8])) {
+      p += 8u;
+      n -= 8u;
       trim_span(p, n);
     } else {
       break;
