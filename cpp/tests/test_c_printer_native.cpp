@@ -1296,7 +1296,7 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
 
   // (e) CallExternSet state machine:
   //   - cast_target + direct uint32_t + void* + uint32_t stays uint64_t (no regression)
-  //   - cast_target + direct float + void* -> Conflict -> uint64_t (not float!)
+  //   - cast_target + direct float + void* -> Conflict -> refuse unsafe output
   //   - non-cast + direct float + void* -> Conflict -> skipped
   //   - __errno_location IS declared, __builtin_trap / __hex_a64_fmax are NOT
   {
@@ -1313,16 +1313,13 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
         b.make_decl("f", CType::f(32u)),
         b.make_decl("u64", CType::u(64u)),
     };
-    CStmt* stmts[11] = {
+    CStmt* stmts[8] = {
         b.make_expr_stmt(b.make_indirect_call(c_mix, nullptr, 0u, CType::u(64u))),
         b.make_assign(b.make_var("u32", CType::u(32u)), b.make_call("fn_mix3", nullptr, 0u, CType::u(32u))),
         b.make_assign(b.make_var("p", vp), b.make_call("fn_mix3", nullptr, 0u, vp)),
         b.make_assign(b.make_var("u32", CType::u(32u)), b.make_call("fn_mix3", nullptr, 0u, CType::u(32u))),
         // Also check no double cast when assigning X0-widened call to uint64_t
         b.make_assign(b.make_var("u64", CType::u(64u)), b.make_call("fn_mix3", nullptr, 0u, vp)),
-        b.make_expr_stmt(b.make_indirect_call(c_conf, nullptr, 0u, CType::u(64u))),
-        b.make_assign(b.make_var("f", CType::f(32u)), b.make_call("fn_fp_x0_cast", nullptr, 0u, CType::f(32u))),
-        b.make_assign(b.make_var("p", vp), b.make_call("fn_fp_x0_cast", nullptr, 0u, vp)),
         b.make_assign(b.make_var("p", vp), b.make_call("__errno_location", nullptr, 0u, vp)),
         b.make_expr_stmt(b.make_call("__builtin_trap", nullptr, 0u, CType::void_t())),
         b.make_return(nullptr),
@@ -1332,18 +1329,28 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     fn.ret_type = CType::void_t();
     fn.locals = locals;
     fn.local_count = 4u;
-    fn.body = b.make_block(stmts, 11u);
+    fn.body = b.make_block(stmts, 8u);
     CPrintResult pr = print_c_function(arena, fn, opts);
     assert(pr.ok && !pr.truncated);
     assert(contains(pr.text, "extern uint64_t fn_mix3();\n"));
     assert(!contains(pr.text, "extern uint32_t fn_mix3();\n"));
-    assert(contains(pr.text, "extern uint64_t fn_fp_x0_cast();\n"));
-    assert(!contains(pr.text, "extern float fn_fp_x0_cast();\n"));
     assert(contains(pr.text, "extern void* __errno_location();\n"));
     assert(!contains(pr.text, "extern void __builtin_trap"));
     assert(contains(pr.text, "u64 = fn_mix3();"));
     assert(!contains(pr.text, "(uint64_t)((void*)fn_mix3())"));
     assert(check_c_syntax_gnu11(pr.text));
+
+    // Conflicting direct FP and GP return observations cannot be reconciled
+    // with a generic declaration just because a typed indirect use exists.
+    CStmt* conflict[4] = {
+        b.make_expr_stmt(b.make_indirect_call(c_conf, nullptr, 0u, CType::u(64u))),
+        b.make_assign(b.make_var("f", CType::f(32u)), b.make_call("fn_fp_x0_cast", nullptr, 0u, CType::f(32u))),
+        b.make_assign(b.make_var("p", vp), b.make_call("fn_fp_x0_cast", nullptr, 0u, vp)),
+        b.make_return(nullptr),
+    };
+    fn.body = b.make_block(conflict, 4u);
+    const CPrintResult rejected = print_c_function(arena, fn, opts);
+    assert(!rejected.ok && rejected.declaration_conflict && rejected.text == nullptr);
 
     // Also verify __hex_* helper prefix is never extern-declared.
     CStmt* hs[1] = {b.make_expr_stmt(b.make_call("__hex_a64_fmax", nullptr, 0u, CType::f(64u)))};

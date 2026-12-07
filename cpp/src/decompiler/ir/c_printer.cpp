@@ -710,6 +710,10 @@ class CPrinter {
 
   CPrintResult finish() {
     CPrintResult res{};
+    if (declaration_conflict_) {
+      res.declaration_conflict = true;
+      return res;
+    }
     if (oom_) {
       res.ok = false;
       return res;
@@ -1413,6 +1417,7 @@ class CPrinter {
         emit_unk_extern_decls(func);
       }
       emit_call_extern_decls(func, call_decls);
+      if (declaration_conflict_) return;
       record_line(func.entry_addr, func.entry_block);
       const hex::StringView emitted_name = resolve_emitted_func_name(func);
       if (func.name == hex::StringView("main", 4u) && emitted_name != func.name &&
@@ -1509,10 +1514,6 @@ class CPrinter {
       if (call_decls_->names[i] != e->text) continue;
       switch (call_decls_->state[i]) {
         case CallExternState::Conflict:
-          if (call_decls_->is_cast_target[i]) {
-            *out = CType::u(64u);
-            return true;
-          }
           return false;
         case CallExternState::Empty:
           *out = CType::void_t();
@@ -1716,7 +1717,13 @@ class CPrinter {
     }
     call_decls_ = &set;
     for (uint32_t i = 0u; i < set.count; ++i) {
-      if (set.state[i] == CallExternState::Conflict && !set.is_cast_target[i]) continue;
+      if (set.state[i] == CallExternState::Conflict) {
+        if (set.is_cast_target[i]) {
+          declaration_conflict_ = true;
+          return;
+        }
+        continue;
+      }
       const MathExtGuard guard = func.arm64_math_header ? math_ext_guard(set.names[i]) : MathExtGuard::None;
       switch (guard) {
         case MathExtGuard::None:
@@ -2800,6 +2807,7 @@ class CPrinter {
   hex::Vec<HexLineMapEntry> linemap_;
   uint32_t current_line_ = 1u;
   bool oom_ = false;
+  bool declaration_conflict_ = false;
   hex::StringView renamed_main_{};
   const CallExternSet* call_decls_ = nullptr;
   const CExpr* suppress_call_site_cast_expr_ = nullptr;

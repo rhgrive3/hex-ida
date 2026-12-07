@@ -35,6 +35,9 @@ struct CPrintResult {
   uint32_t line_count = 0u;
   bool ok = false;
   bool truncated = false;
+  // Conflicting direct-call evidence cannot safely use a generic cast target
+  // declaration (e.g. an FP result would be read from the GP bank).
+  bool declaration_conflict = false;
 };
 
 // Prints a complete CFuncAst (header + aggregated top declarations + 2-space indented body)

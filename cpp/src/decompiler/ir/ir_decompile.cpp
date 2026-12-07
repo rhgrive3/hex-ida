@@ -953,6 +953,14 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->failed_stage = IRV2_STRUCTURE;
     return HEX_ERR_INTERNAL;
   }
+  if (res.printed.declaration_conflict) {
+    out->status = HEX_ERR_UNSUPPORTED;
+    out->failed_stage = IRV2_VALIDATE;
+    out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+    out->validate.ok = false;
+    out->validate.unhandled_op_count = 1u;
+    return HEX_ERR_UNSUPPORTED;
+  }
   if (!res.printed.ok) {
     out->status = HEX_ERR_INTERNAL;
     out->failed_stage = IRV2_PRINT;

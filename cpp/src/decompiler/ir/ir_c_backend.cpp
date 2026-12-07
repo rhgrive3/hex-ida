@@ -7245,7 +7245,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   res.func_ast = func_ast;
   res.printed = print_c_function(out_arena, func_ast, config.printer);
   res.ok = res.printed.ok;
-  res.arena_oom = !res.printed.ok;
+  res.arena_oom = !res.printed.ok && !res.printed.declaration_conflict;
   res.arena_bytes_used = out_arena.used() - arena_start;
   return res;
 }
