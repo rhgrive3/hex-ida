@@ -513,13 +513,15 @@ export class HexSigIndex {
       const entryCrc16 = entry.crc16 ?? entry.tailCrc16;
       let queryCrc = null;
       if (patternMatched && requiresTailCrc) {
-        const offset = entry.tailOffset ?? entryPrologueLen;
-        if (query.codeBytes instanceof Uint8Array) {
-          const key = `${archId}:${entryVersion}:${entryMode}:${offset}:${entryTailLen}`;
-          if (!windowCrcs.has(key)) windowCrcs.set(key, computeSignatureWindowCRC(query.codeBytes, archId, entryVersion, offset, entryTailLen, entryMode));
-          queryCrc = windowCrcs.get(key);
-        } else if ((patternQuery?.tailOffset ?? entryPrologueLen) === offset && patternQuery?.tailLen === entryTailLen) {
-          queryCrc = patternQuery.crc16;
+        const offset = Number.isInteger(entry.tailOffset) && entry.tailOffset >= 0 ? entry.tailOffset : null;
+        if (offset !== null) {
+          if (query.codeBytes instanceof Uint8Array) {
+            const key = `${archId}:${entryVersion}:${entryMode}:${offset}:${entryTailLen}`;
+            if (!windowCrcs.has(key)) windowCrcs.set(key, computeSignatureWindowCRC(query.codeBytes, archId, entryVersion, offset, entryTailLen, entryMode));
+            queryCrc = windowCrcs.get(key);
+          } else if (Number.isInteger(patternQuery?.tailOffset) && patternQuery.tailOffset === offset && patternQuery?.tailLen === entryTailLen) {
+            queryCrc = patternQuery.crc16;
+          }
         }
       }
       const crcMatched = patternMatched && (
