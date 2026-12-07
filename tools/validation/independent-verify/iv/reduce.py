@@ -422,6 +422,16 @@ def _job(args):
             dec.close()
 
 
+def _save_reduction_result(f, fxdir, failures):
+    name = f["id"].replace("@", "_") + ".json"
+    reproduced = bool(f.get("minimized") and f.get("inputs"))
+    target = (fxdir if reproduced else failures) / name
+    from .__main__ import _atomic_text
+    _atomic_text(target, json.dumps(f, indent=1) + "\n")
+    if reproduced:
+        (failures / name).unlink(missing_ok=True)
+
+
 def run_reduce(a):
     run = Path(a.run)
     reps = [json.loads(l) for l in open(run / "results.jsonl")]
@@ -443,11 +453,7 @@ def run_reduce(a):
     failures = out / "unreproduced"
     failures.mkdir(exist_ok=True)
     for f in fixtures:
-        name = f["id"].replace("@", "_") + ".json"
-        target_dir = fxdir if f.get("minimized") and f.get("inputs") else failures
-        other = failures if target_dir == fxdir else fxdir
-        (target_dir / name).write_text(json.dumps(f, indent=1) + "\n")
-        (other / name).unlink(missing_ok=True)
+        _save_reduction_result(f, fxdir, failures)
     ok = [f for f in fixtures if f.get("minimized")]
     summary = {"counterexamples": len(fixtures), "minimized": len(ok),
                "minimizationSuccessRate": round(len(ok) / max(1, len(fixtures)), 3),

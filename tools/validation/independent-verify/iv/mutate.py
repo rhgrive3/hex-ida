@@ -338,21 +338,23 @@ def run_mutation_campaign(a):
                 "tools": tc.tool_versions(),
                 "verifier": tc.verifier_source_hash()}
     manifest = out / "mutation-manifest.json"
-    if manifest.exists():
+    has_manifest = manifest.exists()
+    if has_manifest:
         if json.loads(manifest.read_text()) != identity:
             raise ValueError("incompatible mutation resume; choose a new output directory")
     elif path.exists():
         raise ValueError("unbound legacy mutation checkpoint; choose a new output directory")
-    else:
-        _atomic_text(manifest, json.dumps(identity, sort_keys=True))
-    if not path.exists():
-        _atomic_text(path, "")
-    rows = [json.loads(l) for l in path.read_text().splitlines()]
+    rows = [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
     if any(r["subject"] not in {s["id"] for s in base} for r in rows):
         raise ValueError("mutation checkpoint contains an unselected subject")
     tc.runtime_objects(opts.build_dir)
     from .verify import original_exe
     original_exe(opts.build_dir)
+    # Do not bind a new output directory to a failed toolchain setup.
+    if not has_manifest:
+        _atomic_text(manifest, json.dumps(identity, sort_keys=True))
+    if not path.exists():
+        _atomic_text(path, "")
     done = {r["subject"] for r in rows}
     jobs = [(r, asdict(opts), str(out / "work" / r["id"].replace("@", "_")), a.seed + i, 3)
             for i, r in enumerate(base) if r["id"] not in done]

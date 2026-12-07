@@ -258,9 +258,10 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
         mism, nan_only, exc_div, unk_proto, skipped = [], [], 0, [], []
         for i in normal:
             ok_all, soft = True, False
+            if any(res[j].status in (4, 9) for j in (i, n + i)):
+                skipped.append(i)
             for j in (i, n + i):
                 if res[j].status in (4, 9):
-                    skipped.append(i)
                     continue
                 ob = observe.observe(res[j], subject, plan.vectors[j].regs)
                 ex = orig_a[i] if j == i else orig_b[i]
@@ -416,8 +417,6 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
             # ambiguous under C's FP_CONTRACT, not silently wrong.
             return "fp-contraction-dependent"
         return "mismatch" if not dec.get("loss") else "mismatch-declared-loss"
-    if any(sem_bad.values()) or ub_bad:
-        return "ub-sensitive"
     if report["ordering"]["weakened"]:
         return "ordering-weakened"
     if incomplete:
@@ -426,14 +425,16 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
     if starved:
         report["reason"] = "timeout-budget:" + ",".join(starved)
         return "inconclusive"
-    if any(configs[c].get("unknownProtoArgDiffs") for c in built):
-        report["reason"] = "call arguments differ for a callee with unknown prototype"
-        return "abi-ambiguous"
     missing = [cfg for cfg in opts.configs if cfg not in built]
     if missing:
         # Matching evidence from a subset is not agreement across requested regimes.
         report["reason"] = "config-not-tested:" + ",".join(missing)
         return "inconclusive"
+    if any(sem_bad.values()) or ub_bad:
+        return "ub-sensitive"
+    if any(configs[c].get("unknownProtoArgDiffs") for c in built):
+        report["reason"] = "call arguments differ for a callee with unknown prototype"
+        return "abi-ambiguous"
     if any(configs[c].get("nanPayloadOnly") for c in built):
         return "pass-modulo-nan-payload"
     return "pass"
