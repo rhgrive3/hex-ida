@@ -57,10 +57,16 @@ export function liftEmms(instruction, context) {
   if (family === 'femms' || raw[raw.length - 1] === 0x0e) {
     const fptw = x86RegisterOperand('fptw');
     if (!fptw || !ctx.writeRegister(fptw, ctx.constant(16, 0xffffn))) return ctx.partial('x86-femms-tag-write-failed', ['registers']);
-    ctx.intrinsic('x86.femms.clear_x87_mmx_undefined', [], [], {
-      determinism: 'input-dependent',
+    // FEMMS makes all eight fixed 80-bit slots undefined. Their MMX
+    // aliases share the same physical 640-bit backing store.
+    const stack = x86RegisterOperand('x87-stack');
+    if (!stack) return ctx.partial('x86-femms-data-state-unavailable', ['registers']);
+    const [undefinedStack] = ctx.intrinsic('x86.femms.clear_x87_mmx_undefined', [], [640], {
+      determinism: 'nondeterministic', registersWritten: ['x87-stack'],
+      undefinedResult: { widthBits:640, mask:(1n << 640n) - 1n, class:'fully', reason:'FEMMS leaves x87/MMX register contents undefined' },
       metadata: { x87TagWord: 'all-empty', mmxDataPreserved: false, requires3DNowFeature: true },
     });
+    if (!ctx.writeRegister(stack, undefinedStack)) return ctx.partial('x86-femms-data-write-failed', ['registers']);
     return ctx.finish({
       family: 'simd',
       possibleFaults: [possibleFeatureFault('invalid-opcode'), possibleFeatureFault('device-not-available')],

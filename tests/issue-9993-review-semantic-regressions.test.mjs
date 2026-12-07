@@ -90,3 +90,24 @@ test('AAPCS64 complex return uses two FP lanes without redundant HFA flag', asyn
     assert.equal(classifyAAPCS64CallReturn({callPrototype:{...prototype,hfa:false}}).partial,true);
   }
 });
+
+
+test('FEMMS explicitly invalidates physical x87/MMX data; EMMS preserves it', async () => {
+  const session = await createCapstoneX86Session();
+  try {
+    for (const opcode of [0x0e,0x77]) {
+      const [row] = session.decode(Uint8Array.of(0x0f,opcode),0x401000n);
+      const {result} = dispatchX86MachineEffects({...row,instructionId:'mmx-state:'+opcode});
+      const writes = result.operations.filter(o => o.kind === 'register-write').map(o=>o.register.registerId);
+      assert.ok(writes.includes('fptw'));
+      assert.equal(writes.includes('x87-stack'),opcode===0x0e);
+      if (opcode===0x0e) {
+        const op = result.operations.find(o=>o.intrinsicId==='x86.femms.clear_x87_mmx_undefined');
+        assert.ok(op.effectSummary.registersWritten.includes('x87-stack'));
+        assert.equal(op.effectSummary.outputs.length,1);
+        assert.equal(op.undefinedResult.widthBits,640);
+        assert.equal(op.undefinedResult.class,'fully');
+      }
+    }
+  } finally { session.dispose?.(); }
+});

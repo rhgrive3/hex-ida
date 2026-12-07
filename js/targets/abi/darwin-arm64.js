@@ -418,6 +418,15 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
      * the anonymous variadic area follows the Stage C word-slot cursor.  Once
      * an argument is proven anonymous, round its start to at least one LP64
      * word without changing the fixed-argument packing before the boundary. */
+    // Do not invent stack offsets for unsupported over-alignment.
+    if (naturalStackAlignmentBytes > 16) {
+      aggregatePartial = true;
+      allocationUncertain = true;
+      arguments_.push({ index, location:'unknown', abiClass:'argument-layout-unproven',
+        partial:true, possible:true, mustUse:false, exact:false, certainty:'unknown',
+        reason:'darwin-arm64-stack-overalignment-not-proven' });
+      continue;
+    }
     const stackAlignmentBytes = forceStack
       ? Math.max(DARWIN_VARIADIC_STACK_SLOT_ALIGNMENT, naturalStackAlignmentBytes)
       : naturalStackAlignmentBytes;

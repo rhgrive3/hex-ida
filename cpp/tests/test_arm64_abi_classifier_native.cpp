@@ -942,9 +942,37 @@ void test_ir_call_abi_materialization() {
   }
 }
 
+void test_darwin_variadic_stack_overalignment() {
+  const uint32_t alignments[] = {8u,16u,32u};
+  for (uint32_t alignment : alignments) {
+    hex::abi::TypeDesc args[4]{};
+    args[0].type_name = "int"; args[0].bits = 32u; args[0].bytes = 4u;
+    for (uint32_t i = 1; i < 4; ++i) {
+      args[i].type_name = i == 3 ? "void*" : "u64";
+      args[i].bits = 64u; args[i].bytes = 8u;
+    }
+    args[2].alignment = alignment;
+    hex::abi::CallPrototype proto{};
+    proto.args = args; proto.arg_count = 4u; proto.has_args = true;
+    proto.variadic = true; proto.fixed_param_count = 1;
+    hex::abi::ClassifiedCallArgs out{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto, out);
+    assert(out.arg_count == 4u && out.args[1].stack_offset == 0u);
+    if (alignment == 32u) {
+      assert(out.args[2].location == hex::abi::ArgLocation::UNKNOWN);
+      assert(out.args[2].reason && std::string(out.args[2].reason) == "darwin-arm64-stack-overalignment-not-proven");
+      assert(out.args[3].location == hex::abi::ArgLocation::UNKNOWN);
+    } else {
+      assert(out.args[2].stack_offset == alignment);
+      assert(out.args[3].stack_offset == alignment + 8u);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
+  test_darwin_variadic_stack_overalignment();
   const uint32_t aapcs_passed = run_abi_vector_file(
       "tests/fixtures/abi-vectors/arm64-aapcs64.json",
       hex::abi::Arm64AbiVariant::AAPCS64);

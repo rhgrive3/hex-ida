@@ -1541,14 +1541,23 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
     }
 
     // Darwin ARM64 stack allocation (compact <8B for fixed args; 8B-aligned for anonymous variadic args).
-    const uint32_t natural_stack_align = u32_min(
-        16u,
-        homogeneous
-            ? u32_max(elem_bytes > 0u ? elem_bytes : 1u, explicit_align_bytes)
-            : (aggregate ? u32_max(8u, align_bytes) : align_bytes));
-    const uint32_t stack_align = u32_min(
-        16u,
-        force_stack ? u32_max(kDarwinVariadicSlotAlign, natural_stack_align) : natural_stack_align);
+    const uint32_t natural_stack_align = homogeneous
+        ? u32_max(elem_bytes > 0u ? elem_bytes : 1u, explicit_align_bytes)
+        : (aggregate ? u32_max(8u, align_bytes) : align_bytes);
+    if (natural_stack_align > 16u) {
+      aggregate_partial = true;
+      allocation_uncertain = true;
+      ClassifiedArg a{};
+      a.index = static_cast<int32_t>(index);
+      a.location = ArgLocation::UNKNOWN;
+      a.abi_class = AbiClass::ARGUMENT_LAYOUT_UNPROVEN;
+      a.partial = true;
+      a.possible = true;
+      a.reason = "darwin-arm64-stack-overalignment-not-proven";
+      push_arg(out, a, false);
+      continue;
+    }
+    const uint32_t stack_align = force_stack ? u32_max(kDarwinVariadicSlotAlign, natural_stack_align) : natural_stack_align;
     stack_offset = align_up(stack_offset, stack_align);
     const uint32_t stack_bytes = homogeneous
                                      ? u32_max(bytes, elem_bytes * members)
