@@ -1293,38 +1293,60 @@ static void test_known_fp_callee_return_forwarded_from_d0() {
   }
 }
 
-static void test_known_fp_callee_result_passed_to_unprototyped_call() {
-  // stp x29, x30, [sp, #-16]!; bl g; bl sink; mov w0, #7; ldp x29, x30, [sp], #16; ret
+static void test_known_fp_callee_result_at_opaque_or_proven_call() {
+  // Identical machine code can either forward g's D0 result or discard it.
+  // Without a sink prototype, claiming either arity is unsound.
   const uint32_t words[] = {
-      0xA9BF7BFDu,          // stp x29, x30, [sp, #-16]!
-      enc_bl(16),           // bl g (at kBase + 4 -> target kBase + 4 + 64)
-      enc_bl(32),           // bl sink (unprototyped)
-      enc_movz_w(0u, 7u),   // mov w0, #7
-      0xA8C17BFDu,          // ldp x29, x30, [sp], #16
-      enc_ret(),            // ret
+      0xA9BF7BFDu, enc_bl(16), enc_bl(32), enc_movz_w(0u, 7u), 0xA8C17BFDu, enc_ret(),
   };
   TypeDesc ret_type{};
   ret_type.type_name = "double";
   ret_type.bits = 64u;
   ret_type.bytes = 8u;
-  TailProtoCtx ctx{kBase + 4u + 16u * 4u, &ret_type};
-  const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
-  hex::Arena out, scratch;
-  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
-  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-  IrV2Inputs in{};
-  in.words = words;
-  in.word_count = 6u;
-  in.base_addr = kBase;
-  in.abi_variant = Arm64AbiVariant::AAPCS64;
-  in.protos = &lookup;
-  IrV2Result res{};
-  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
-  CHECK(res.validate.ok);
-  CHECK(res.text != nullptr);
-  CHECK(str_contains(res.text, res.text_len, "= sub_100044("));
-  CHECK(!str_contains(res.text, res.text_len, "sub_100088()"));
-  CHECK(str_contains(res.text, res.text_len, "sub_100088("));
+  struct Context { TypeDesc* type; bool prove_sink; };
+  for (bool prove_sink : {false, true}) {
+    Context ctx{&ret_type, prove_sink};
+    auto resolve = [](void* user, uint64_t target, uint32_t, CallPrototype* out) -> bool {
+      const auto& ctx = *static_cast<Context*>(user);
+      *out = CallPrototype{};
+      out->has_args = true;
+      out->has_return = true;
+      out->fixed_param_count = -1;
+      if (target == kBase + 4u + 16u * 4u) {
+        out->ret = *ctx.type;
+        return true;
+      }
+      if (target == kBase + 8u + 32u * 4u && ctx.prove_sink) {
+        out->arg_count = 1u;
+        out->args = ctx.type;
+        out->ret.type_name = "void";
+        return true;
+      }
+      return false;
+    };
+    const SsaCallProtoLookup lookup{resolve, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 6u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!prove_sink) {
+      CHECK(status == HEX_ERR_UNSUPPORTED);
+      continue;
+    }
+    CHECK(status == HEX_OK);
+    CHECK(res.validate.ok);
+    CHECK(res.text != nullptr);
+    CHECK(str_contains(res.text, res.text_len, "= sub_100044("));
+    CHECK(!str_contains(res.text, res.text_len, "sub_100088()"));
+    CHECK(str_contains(res.text, res.text_len, "sub_100088("));
+  }
 }
 
 static void test_known_ptr_callee_followed_by_double_load_returns_double() {
@@ -1406,7 +1428,7 @@ static void test_ret_abi_ambiguous_rejects_even_with_user_ret_hint() {
 int main() {
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();
-  test_known_fp_callee_result_passed_to_unprototyped_call();
+  test_known_fp_callee_result_at_opaque_or_proven_call();
   test_known_fp_callee_return_forwarded_from_d0();
   test_svc_without_syscall_contract_is_rejected();
   test_phi_with_narrow_counter_keeps_pointer_param_wide();
