@@ -87,3 +87,49 @@ test('numeric evidence never borrows bytes from a neighboring slice or uses an u
   assert.equal(unbound.codeBytes, null);
   assert.equal(unbound.textVa, null);
 });
+
+test('preset scans reuse the bound file bytes until the file, slice, or regions change', async () => {
+  const { InvestigationService } = await import('../js/analysis/investigation-service.js');
+  const { compileGoal } = await import('../js/goalc.js');
+  const { ProgramIndex } = await import('../js/program.js');
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const text = {id:'text', section:'__text', segment:'__TEXT', exec:true, fileOffset:0, size:0x40, vmAddr:0x2000n};
+  const symbols = new SymbolIndex({ funcs:[0x2000n], regions:[text] });
+  const program = new ProgramIndex({ regions:[text] }, symbols, text);
+  const reads = [];
+  const fileOf = (length) => {
+    const blob = new Blob([new Uint8Array(length)]);
+    return { size:blob.size, slice(start, end) { reads.push([start, end]); return blob.slice(start, end); } };
+  };
+  const state = { regions:[text], architecture:'arm64', sliceIndex:0 };
+  const app = {
+    backend:{ gen:1, file:fileOf(0x40) }, symbols, program,
+    store:{ get:(key) => state[key] ?? null }, codeRegion:() => text,
+    analysisQueries:{ binaryInfo:async () => ({}) },
+  };
+  const investigation = new InvestigationService(app);
+  const { captureAnalysisBinding, completenessFor } = service;
+  investigation.prepareGoal = async (goal) => {
+    const context = { snapshotId:'s', snapshot:{ snapshotId:'s' }, strings:Object.assign([], { complete:true }),
+      program, symbols, region:text, shapes:null, fields:null, goal,
+      binding:captureAnalysisBinding(app, { program }) };
+    context.completeness = completenessFor(context);
+    return Object.freeze(context);
+  };
+  const run = (presetId) => investigation.investigate(compileGoal('', { presetId }).goal, { budget:{ pinpoint:0 } });
+
+  await run('score');
+  const first = reads.length;
+  assert.ok(first > 0, 'the first threshold scan reads the bound file');
+  await run('score');
+  await run('hp');
+  assert.equal(reads.length, first, 'later presets for the same binding do not re-read the file');
+
+  state.regions = [{ ...text }];
+  await run('score');
+  assert.ok(reads.length > first, 'a new region table is a cache miss');
+  const second = reads.length;
+  app.backend.file = fileOf(0x40);
+  await run('score');
+  assert.ok(reads.length > second, 'a different file is a cache miss');
+});

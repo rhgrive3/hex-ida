@@ -363,6 +363,23 @@ function classOwnerInputsMatch(left, right) {
   return left && left.sliceIndex === right.sliceIndex && left.symbols === right.symbols
     && left.symbolsGen === right.symbolsGen && left.regions === right.regions;
 }
+// Everything that decides which file bytes a file-backed operation input
+// holds. Identity, not contents: a new file, slice, or region table is a miss.
+function fileBackedInputKey(app) {
+  const slice = typeof app?.currentSlice === 'function' ? app.currentSlice() : null;
+  return {
+    epoch:epochOf(app),
+    file:app?.backend?.file ?? null,
+    sliceIndex:strictInteger(storeValue(app, 'sliceIndex'), -1),
+    sliceOffset:slice?.offset ?? slice?.info?.sliceOffset ?? null,
+    sliceSize:slice?.size ?? slice?.info?.sliceSize ?? null,
+    regions:storeValue(app, 'regions'),
+    architecture:storeValue(app, 'architecture') ?? slice?.capability?.architecture ?? slice?.info?.architecture ?? null,
+  };
+}
+function sameFileBackedInputKey(left, right) {
+  return !!left && !!right && Object.keys(left).every((name) => Object.is(left[name], right[name]));
+}
 function sameBoundArtifact(captured, current) { return (captured ?? null) === (current ?? null); }
 function captureAnalysisBinding(app, resolved = {}) {
   const symbols = app?.symbols ?? null;
@@ -478,6 +495,7 @@ export class InvestigationService {
     this.pinSnapshotId = undefined;
     this.cxxInputKey = null;
     this.cxxInputRevision = 0;
+    this.fileBackedInput = null;
   }
 
   #invalidateCaches(reason) {
@@ -493,6 +511,7 @@ export class InvestigationService {
     this.pinSnapshotId = undefined;
     this.cxxInputKey = null;
     this.cxxInputRevision = 0;
+    this.fileBackedInput = null;
     this.cacheGeneration++;
   }
 
@@ -502,6 +521,26 @@ export class InvestigationService {
     this.#invalidateCaches('Investigation epoch changed');
     this.cacheEpoch = epoch;
     return epoch;
+  }
+
+  // Bounded operation/threshold scans need the bound file's code bytes. Each
+  // build re-reads up to a whole slice, so keep the most recent projection
+  // for the same file, slice, and region table instead of re-reading it on
+  // every preset. Only a successful read is kept.
+  async #fileBackedCodeInput(signal) {
+    const key = fileBackedInputKey(this.app);
+    const cached = this.fileBackedInput;
+    if (cached && sameFileBackedInputKey(cached.key, key)) return cached.input;
+    const built = await buildWasmAnalysisInputs(this.app, { signal, fileBackedOnly:true });
+    const input = Object.freeze({
+      architecture:built.architecture, codeBytes:built.codeBytes,
+      textVa:built.textVa, dataSections:built.dataSections,
+    });
+    if (key.file && input.codeBytes && !signal?.aborted
+      && sameFileBackedInputKey(key, fileBackedInputKey(this.app))) {
+      this.fileBackedInput = { key, input };
+    }
+    return input;
   }
 
   #syncPinSnapshot(snapshotId) {
@@ -1032,7 +1071,7 @@ export class InvestigationService {
     let operationCode = null;
     if (context.program && ['set','update','check'].includes(goal.query?.fixedOperation)) {
       try {
-        const input = await buildWasmAnalysisInputs(this.app, { signal:options.signal, fileBackedOnly:true });
+        const input = await this.#fileBackedCodeInput(options.signal);
         if (/^arm64(?:e)?$/i.test(input.architecture ?? '') && input.codeBytes && input.textVa != null) {
           operationCode = { bytes:input.codeBytes, textVa:input.textVa };
         }
@@ -1059,7 +1098,7 @@ export class InvestigationService {
     });
     if (context.program && (goal?.id === 'level' || goal?.id === 'score')) {
       try {
-        const input = await buildWasmAnalysisInputs(this.app, { signal:options.signal, fileBackedOnly:true });
+        const input = await this.#fileBackedCodeInput(options.signal);
         if (/^arm64(?:e)?$/i.test(input.architecture ?? '') && input.codeBytes && input.textVa != null) {
           const scan = { ...input, textLo:input.textVa, program:numericLeadProgram(context.program), signal:options.signal };
           const anchors = await findThresholdCoefficients(scan);
