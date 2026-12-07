@@ -1575,7 +1575,6 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
         CExpr* d1 = b.make_call(cname, a1, 1u, u64);
         d1->call_sig = sig;
         CExpr* d2 = b.make_call(cname, a1, 1u, u64);
-        d2->call_sig = sig;
         CExpr* u = b.make_call(cname, nullptr, 0u, CType::void_t());
         CStmt* stmts[3];
         if (perm == 0) {
