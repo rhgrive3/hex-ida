@@ -16,8 +16,8 @@ export function createFormulaEvidence() {
       result.retainedShapes[key] = (result.retainedShapes[key] || 0) + value;
     }
   }
-  return { observe, report: () => result.failingSamples
-    ? '[formula-shape-summary] ' + JSON.stringify(result) + '\n' : '' };
+  return { observe, report: (failed = false) => result.failingSamples || failed
+    ? '[formula-shape-summary] ' + JSON.stringify(failed ? { ...result, observationFailed: true } : result) + '\n' : '' };
 }
 
 // accuracy-base.mjs is the pinned benchmark scorer. Add the observation only
@@ -27,8 +27,9 @@ export function instrumentFormulaEvidence(source) {
   const end = "  const base = opt('base', null);";
   if (source.split(call).length !== 2 || source.split(end).length !== 2) return source;
   const setup = "import { createFormulaEvidence } from './accuracy-formula-evidence.mjs';\n" +
+    "import { formulaEvidenceObserverFailed } from '../js/comprehend.js';\n" +
     'const formulaShapeEvidence = createFormulaEvidence();\n';
   return setup + source
     .replace(call, call.replace('nameAt(x) });', 'nameAt(x), onFormulaEvidence: formulaShapeEvidence.observe });'))
-    .replace(end, '  try { process.stderr.write(formulaShapeEvidence.report()); } catch {}\n' + end);
+    .replace(end, '  try { process.stderr.write(formulaShapeEvidence.report(formulaEvidenceObserverFailed(formulaShapeEvidence.observe))); } catch {}\n' + end);
 }

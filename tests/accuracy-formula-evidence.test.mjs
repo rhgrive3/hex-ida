@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { matchFormulas } from '../js/comprehend.js';
+import { matchFormulas, formulaEvidenceObserverFailed } from '../js/comprehend.js';
 import { bin, constNode, regNode } from '../js/expr.js';
 import { createFormulaEvidence, formulaEvidenceEnabled, instrumentFormulaEvidence } from './accuracy-formula-evidence.mjs';
 
@@ -23,7 +23,7 @@ test('the optional driver hook changes neither the ratio expression nor JSON out
   const changed = instrumentFormulaEvidence(source);
   assert.notEqual(changed, source);
   assert.match(changed, /onFormulaEvidence: formulaShapeEvidence\.observe/);
-  assert.match(changed, /process\.stderr\.write\(formulaShapeEvidence\.report\(\)\)/);
+  assert.match(changed, /process\.stderr\.write\(formulaShapeEvidence\.report\(formulaEvidenceObserverFailed\(formulaShapeEvidence\.observe\)\)\)/);
   assert.ok(changed.includes(source.split('\n')[1]));
   assert.ok(changed.includes(source.split('\n')[3]));
   assert.equal(instrumentFormulaEvidence(source + source), source + source);
@@ -48,7 +48,14 @@ test('aggregate evidence does not change matches and excludes strings, widths ot
       assert.throws(() => { snapshot.missing.div = 999; }, TypeError);
       evidence.observe(snapshot);
     }), base);
-    assert.deepEqual(matchFormulas(steps, labels, vg, () => { throw new Error(secret); }), base);
+    const broken = () => { throw new Error(secret); };
+    assert.deepEqual(matchFormulas(steps, labels, vg, broken), base);
+    assert.equal(formulaEvidenceObserverFailed(evidence.observe), false);
+    assert.equal(formulaEvidenceObserverFailed(broken), true);
+    const failed = createFormulaEvidence().report(formulaEvidenceObserverFailed(broken));
+    assert.equal(failed.split('\n').filter(Boolean).length, 1);
+    assert.equal(JSON.parse(failed.slice(failed.indexOf('{'))).observationFailed, true);
+    assert.doesNotMatch(failed, /TOPSECRET|12345|920339|87923|4294967296/);
     const report = evidence.report();
     assert.doesNotMatch(report, /TOPSECRET|12345|920339|87923|4294967296/);
     assert.deepEqual(JSON.parse(report.slice(report.indexOf('{'))), {
@@ -104,9 +111,9 @@ test('instrumented and uninstrumented driver emit byte-identical result rows at 
     const comprehend = ({ onFormulaEvidence }) => ({ formula: matchFormulas(
       [{ expr: bin('mul', regNode('private-a'), constNode(7n), 64), row: 0 }],
       [{ text: 'private-b × 7 ÷ 12345' }], null, onFormulaEvidence) });
-    const noImport = code.replace(/^import[^\n]*\n/, '');
-    Function('comprehend', 'createFormulaEvidence', 'model', 'w', 'opt', 'process', noImport)(
-      comprehend, createFormulaEvidence, {}, { symbols: { nameAt: () => null } }, () => null, proc);
+    const noImport = code.replace(/^import[^\n]*\n/gm, '');
+    Function('comprehend', 'createFormulaEvidence', 'formulaEvidenceObserverFailed', 'model', 'w', 'opt', 'process', noImport)(
+      comprehend, createFormulaEvidence, formulaEvidenceObserverFailed, {}, { symbols: { nameAt: () => null } }, () => null, proc);
     return output;
   };
   const plain = run(source), instrumented = run(instrumentFormulaEvidence(source));

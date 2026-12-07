@@ -387,6 +387,11 @@ const EVIDENCE_OPS = Object.freeze({
   add: 'add', sub: 'subtract',
 });
 const EVIDENCE_LIMIT = 4096;
+const failedFormulaObservers = new WeakSet();
+
+export function formulaEvidenceObserverFailed(observer) {
+  return failedFormulaObservers.has(observer);
+}
 const evidenceWidth = n => n.bits === 32 ? 32 : n.bits == null || n.bits === 64 ? 64 : 'other';
 const evidenceOp = n => n?.k === 'bin' && Object.hasOwn(EVIDENCE_OPS, n.op) ? EVIDENCE_OPS[n.op] : null;
 const isRightShift = n => n?.k === 'bin' && (n.op === 'sar' || n.op === 'shr');
@@ -490,7 +495,10 @@ export function matchFormulas(steps, labels, vg, onFormulaEvidence) {
   if (typeof onFormulaEvidence === 'function' && found.size < claimed.size) {
     const missing = { mul: 0, div: 0 };
     for (const [key, claim] of claimed) if (!found.has(key)) missing[claim.kind]++;
-    try { onFormulaEvidence(formulaEvidenceSnapshot(missing, vg)); } catch { /* evidence must never affect scoring */ }
+    try { onFormulaEvidence(formulaEvidenceSnapshot(missing, vg)); } catch {
+      // Record only that the optional observation failed, never the error data.
+      failedFormulaObservers.add(onFormulaEvidence);
+    }
   }
   if (!found.size) return null;
 
