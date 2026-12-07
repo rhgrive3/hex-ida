@@ -142,7 +142,7 @@ jobs:
           sha="$(git rev-parse HEAD)"
           unset HEX_CI_CCACHE HEX_CI_SPLIT_NATIVE HEX_CI_MEMO_CLANG HEX_CI_QUALITY_CACHE_DIR HEX_CI_QUALITY_CACHE_SCOPE
           time node tools/decompiler/quality/measure.mjs --function-evidence --corpus "$corpus" --sha "$sha" --out "$RUNNER_TEMP/quality-reference.json" > /dev/null
-          export HEX_CI_CCACHE=1 HEX_CI_SPLIT_NATIVE=1 HEX_CI_MEMO_CLANG=1
+          export HEX_CI_CCACHE=1 HEX_CI_SPLIT_NATIVE=1
           export HEX_CI_QUALITY_CACHE_DIR="$RUNNER_TEMP/quality-results" HEX_CI_QUALITY_CACHE_SCOPE="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB"
           time node tools/decompiler/quality/measure.mjs --function-evidence --corpus "$corpus" --sha "$sha" --out "$RUNNER_TEMP/quality-cold.json" > /dev/null
           ccache --zero-stats

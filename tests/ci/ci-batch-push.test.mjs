@@ -139,3 +139,44 @@ test('batch-push coalesces parallel agent branches into one atomic push and fail
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('batch-push preserves the net effect of an ordered replay stack, including source cancellation and target revert', () => {
+  for (const finalValue of ['final\n', 'base\n']) {
+    const { root, work } = setupRepos();
+    try {
+      git(['checkout', '-b', 'agent/stack', 'feat/pr'], work);
+      const edit = (name, value, message) => {
+        fs.writeFileSync(path.join(work, name), value);
+        git(['add', name], work);
+        git(['commit', '-m', message], work);
+        return git(['rev-parse', 'HEAD'], work);
+      };
+      edit('base.txt', 'intermediate\n', 'stack first');
+      const second = edit('base.txt', finalValue, 'stack second');
+      git(['checkout', 'feat/pr'], work);
+      const config = { repoRoot: work, branch: 'feat/pr', sources: ['agent/stack'] };
+      // Ensure at least one replay SHA differs from the original source.
+      edit('target-only.txt', 'target\n', 'target independent change');
+      git(['push', 'origin', 'feat/pr'], work);
+      const first = runBatchPush({...config, verifyCommands:[[process.execPath, '-e', 'process.stdout.write("x".repeat(2*1024*1024))']]});
+      assert.equal(first.coalescedCommits.length, 2);
+      git(['fetch', 'origin'], work);
+      assert.equal(runBatchPush(config).status, 'noop');
+      git(['checkout', 'agent/stack'], work);
+      const third = edit('later.txt', 'later\n', 'stack third');
+      git(['checkout', 'feat/pr'], work);
+      const appended = runBatchPush({...config, dryRun:true});
+      assert.deepEqual(appended.coalescedCommits.map(c => c.sha), [third]);
+      assert.equal(git(['show', appended.headSha + ':base.txt'], work), finalValue.trim());
+      git(['reset', '--hard', 'origin/feat/pr'], work);
+      git(['revert', '--no-edit', first.headSha], work);
+      git(['push', 'origin', 'feat/pr'], work);
+      const recovered = runBatchPush({...config, dryRun:true});
+      assert.deepEqual(recovered.coalescedCommits.map(c => c.sha), [second, third]);
+      assert.equal(git(['show', recovered.headSha + ':base.txt'], work), finalValue.trim());
+      assert.equal(git(['show', recovered.headSha + ':later.txt'], work), 'later');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});

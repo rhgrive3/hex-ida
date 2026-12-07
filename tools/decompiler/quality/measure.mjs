@@ -26,8 +26,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compilerCommand } from '../../ci/compiler-cache.mjs';
-import { createExactMemo } from '../../ci/exact-memo.mjs';
-import { createLocalQualityCache, executableDigest, bytesDigest, cacheableClangText, writeCacheBestEffort } from '../../ci/local-quality-cache.mjs';
+import { createLocalQualityCache, executableDigest, bytesDigest, writeCacheBestEffort } from '../../ci/local-quality-cache.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -40,6 +39,29 @@ export const CLANG_CORPUS_ARGS = [
   '-Wno-implicit-function-declaration',
   '-',
 ];
+const NATIVE_LANGUAGE_FLAGS = ['-std=c++20', '-O2'];
+const nativeBuildFlags = root => [...NATIVE_LANGUAGE_FLAGS, `-I${path.join(root, 'cpp/include')}`, `-I${path.join(root, 'cpp/src')}`];
+
+export function qualityToolchainContract({ clangBin, cxx, runClang, clangTimeoutMs, chunkSize, chunkTimeoutMs }) {
+  // A report describes the actual compiler commands and the normalized build
+  // contract. It is not a proof of immutable headers or a reusable receipt.
+  const compileFlags = nativeBuildFlags('<repo>');
+  const compiler = command => ({ command, sha256: executableDigest(command) });
+  return {
+    schema: 'hex-quality-toolchain-v1',
+    nativeCompiler: compiler(cxx),
+    syntaxCompiler: runClang ? compiler(clangBin) : null,
+    nativeCompileFlags: compileFlags,
+    nativeLinkFlags: compileFlags,
+    nativeBuildMode: process.env.HEX_CI_CCACHE === '1' && process.env.HEX_CI_SPLIT_NATIVE === '1' ? 'split-objects' : 'single-command',
+    clangArgs: [...CLANG_CORPUS_ARGS],
+    clangPrelude: CLANG_CORPUS_PRELUDE,
+    clangTimeoutMs, chunkSize, chunkTimeoutMs,
+    platform: process.platform,
+    arch: process.arch,
+  };
+}
+
 export const DEFAULT_NATIVE_CHUNK_SIZE = 250;
 export const DEFAULT_NATIVE_CHUNK_TIMEOUT_MS = 120_000;
 export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
@@ -580,12 +602,7 @@ export function compileNativeRunner({
   const sources = collectCppSources(cppSrcDir).sort();
   fs.mkdirSync(path.dirname(outBin), { recursive: true });
   const tmpBin = `${outBin}.tmp.${process.pid}`;
-  const compileFlags = [
-    '-std=c++20',
-    '-O2',
-    `-I${path.join(repoRoot, 'cpp/include')}`,
-    `-I${cppSrcDir}`,
-  ];
+  const compileFlags = nativeBuildFlags(repoRoot);
   const args = [
     ...compileFlags,
     runnerSrc,
@@ -767,6 +784,7 @@ export async function measureCorpus({
   repoRoot = DEFAULT_ROOT,
   runClang = true,
   clangBin = 'clang',
+  cxx = 'clang++',
   clangTimeoutMs = DEFAULT_CLANG_TIMEOUT_MS,
   chunkSize = DEFAULT_NATIVE_CHUNK_SIZE,
   chunkTimeoutMs = DEFAULT_NATIVE_CHUNK_TIMEOUT_MS,
@@ -786,6 +804,8 @@ export async function measureCorpus({
     computedCorpusSha256 = crypto.createHash('sha256').update(`${JSON.stringify(loadedCorpus)}\n`).digest('hex');
   }
   const fns = loadedCorpus.functions || [];
+  const toolchainContract = process.env.HEX_CI_QUALITY_PROVENANCE === '1'
+    ? qualityToolchainContract({clangBin,cxx,runClang,clangTimeoutMs,chunkSize,chunkTimeoutMs}) : null;
   const localCache=process.env.HEX_CI_QUALITY_CACHE_DIR?createLocalQualityCache({
     root:process.env.HEX_CI_QUALITY_CACHE_DIR,scope:process.env.HEX_CI_QUALITY_CACHE_SCOPE,
   }):null;
@@ -796,6 +816,7 @@ export async function measureCorpus({
     if (!binPath || !fs.existsSync(binPath)) {
       binPath = compileNativeRunner({
         repoRoot,
+        cxx,
         outBin: binPath || path.join(repoRoot, 'tools/decompiler/quality/native-decompile-runner'),
       });
     }
@@ -864,22 +885,11 @@ export async function measureCorpus({
   }
 
   if (runClang && clangJobs.length > 0) {
-    const clangCompilerDigest=localCache?executableDigest(clangBin):null;
-    const validClangResult=v=>v&&typeof v.ok==='boolean'&&(v.ok?v.errorKind===null:typeof v.errorKind==='string');
-    const clangEval = async text => {
-      const key=localCache&&cacheableClangText(text)?localCache.key('clang-syntax',{
-        compilerDigest:clangCompilerDigest,inputDigest:bytesDigest(CLANG_CORPUS_PRELUDE+text),
-        args:CLANG_CORPUS_ARGS,timeoutMs:clangTimeoutMs,
-      }):null;
-      const cached=key?localCache.read(key,raw=>validClangResult(JSON.parse(raw))):null;
-      if(cached!==null)return JSON.parse(cached);
-      const result=await checkClangSyntaxCAsync(text,{clangBin,timeoutMs:clangTimeoutMs});
-      if(key&&validClangResult(result))writeCacheBestEffort(localCache,key,JSON.stringify(result));
-      return result;
-    };
-    // Opt-in within this measurement only. The shadow job compares the entire
-    // resulting report against an uncached measurement before any deployment.
-    const memo = process.env.HEX_CI_MEMO_CLANG === '1' ? createExactMemo(clangEval) : null;
+    // Even the fixed stdint prelude resolves mutable compiler/system headers.
+    // Executable identity and environment strings do not bind their bytes.
+    // Always run Clang; neither disk nor process-local memo can certify syntax
+    // until a complete, immutable dependency closure is established.
+    const clangEval = text => checkClangSyntaxCAsync(text, {clangBin, timeoutMs:clangTimeoutMs});
     let cursor = 0;
     const workerCount = Math.max(1, Math.min(concurrency, clangJobs.length));
     const workers = Array.from({ length: workerCount }, async () => {
@@ -887,7 +897,7 @@ export async function measureCorpus({
         const jobIdx = cursor++;
         if (jobIdx >= clangJobs.length) break;
         const job = clangJobs[jobIdx];
-        const res = await (memo && cacheableClangText(job.text) ? memo.run(job.text) : clangEval(job.text));
+        const res = await clangEval(job.text);
         if(functionEvidence)functionEvidence.get(job.idx).clang={ok:res.ok,errorKind:res.ok?null:(res.errorKind||'other_error')};
         const sAcc = stratumAccs.get(job.stratum);
         overallAcc.clangCheckedCount++;
@@ -903,7 +913,6 @@ export async function measureCorpus({
       }
     });
     await Promise.all(workers);
-    if(memo)console.error('[quality shadow] '+JSON.stringify(memo.stats()));
   }
 
   if(localCache)console.error('[quality local cache] '+JSON.stringify(localCache.stats()));
@@ -916,6 +925,7 @@ export async function measureCorpus({
   return {
     schemaVersion: 1,
     measurementVersion: CORPUS_MEASUREMENT_VERSION,
+    ...(toolchainContract ? {toolchainContract} : {}),
     commitSha,
     corpusVersion: loadedCorpus.version || 'v1',
     corpusSha256: computedCorpusSha256,
@@ -975,6 +985,21 @@ export function compareCorpusReports(current, baseline) {
       current: current?.measurementVersion ?? null,
       reason: 'different metric extraction contracts; remeasure the baseline',
     });
+  }
+
+  // Production comparisons require a matching, explicitly recorded compiler
+  // contract. Legacy/offline callers with neither contract retain their API.
+  if (process.env.HEX_CI_QUALITY_PROVENANCE === '1' || current?.toolchainContract || baseline?.toolchainContract) {
+    if (!current?.toolchainContract || !baseline?.toolchainContract ||
+        current.toolchainContract.schema !== 'hex-quality-toolchain-v1' ||
+        JSON.stringify(current.toolchainContract) !== JSON.stringify(baseline.toolchainContract)) {
+      regressions.push({
+        metric: 'toolchainContract',
+        baseline: baseline?.toolchainContract ?? null,
+        current: current?.toolchainContract ?? null,
+        reason: 'missing or different compiler/build contract; remeasure both sides',
+      });
+    }
   }
 
   // 1. Corpus SHA-256 identity check
@@ -1249,6 +1274,8 @@ if (isMain) {
       corpusPath: opts.corpusPath,
       nativeBin: opts.nativeBin,
       runClang: !opts.noClang,
+      clangBin: process.env.CC || 'clang',
+      cxx: process.env.CXX || 'clang++',
       concurrency: opts.concurrency,
       chunkSize: opts.chunkSize,
       chunkTimeoutMs: opts.chunkTimeoutMs,

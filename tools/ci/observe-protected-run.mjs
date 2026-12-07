@@ -45,12 +45,10 @@ export async function observeProtectedRun({api,policy,receipt,nowMs}){
       artifact.name!==policy.artifactName||artifact.workflow_run?.id!==run.id||
       artifact.workflow_run?.head_sha!==run.head_sha||
       !/^sha256:[a-f0-9]{64}$/.test(artifact.digest??''))return null;
-    if(typeof attempt.run_started_at==='string'||typeof artifact.created_at==='string'){
-      if(typeof attempt.run_started_at!=='string'||typeof artifact.created_at!=='string')return null;
-      const attemptStartMs=time(attempt.run_started_at), artCreatedMs=time(artifact.created_at);
-      if(!Number.isSafeInteger(attemptStartMs)||!Number.isSafeInteger(artCreatedMs)||
-        artCreatedMs<attemptStartMs||artCreatedMs>completedAtMs+60000)return null;
-    }
+    const attemptStartMs=time(attempt.run_started_at), artCreatedMs=time(artifact.created_at);
+    if(!Number.isSafeInteger(attemptStartMs)||!Number.isSafeInteger(artCreatedMs)||
+      attemptStartMs<0||attemptStartMs>completedAtMs||artCreatedMs<attemptStartMs||
+      artCreatedMs>completedAtMs+60000||artCreatedMs>nowMs)return null;
     // A protected policy additionally pins the artifact digest after download.
     // The caller must compare it to the actual ZIP bytes, and independently
     // verify the signed receipt and exact result file. No executable is loaded.

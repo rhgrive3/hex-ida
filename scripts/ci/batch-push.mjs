@@ -99,49 +99,93 @@ function replayTree(sourceParent, target, source, opts) {
   return tree;
 }
 
-// An exact source SHA in a cherry-pick trailer is only a candidate identity.
-// Reconstruct the clean three-way replay and compare its complete tree, so a
-// forged or edited trailer alone can never silently discard a source commit.
-function alreadyReplayed(source, baseRef, repoRoot) {
-  const opts = { cwd: repoRoot };
+// A trailer is only a candidate identity. Reconstruct each historical clean
+// replay and compare its complete tree before allowing it into a range proof.
+function historicalReplays(source, baseRef, opts) {
   const marker = `(cherry picked from commit ${source})`;
-  const candidates = mustGit(['log', '--format=%H', '--fixed-strings', '--grep=' + marker, baseRef], opts);
-  for (const replay of candidates.split('\n').filter(Boolean)) {
+  const candidates = mustGit(['log', '--topo-order', '--reverse', '--format=%H', '--fixed-strings', '--grep=' + marker, baseRef], opts);
+  const parent = mustGit(['rev-parse', source + '^'], opts);
+  return candidates.split('\n').filter(Boolean).filter(replay => {
     const message = mustGit(['log', '-1', '--format=%B', replay], opts);
-    if (!message.split('\n').includes(marker)) continue;
-    const sourceParents = mustGit(['rev-list', '--parents', '-n', '1', source], opts).split(' ');
-    const replayParents = mustGit(['rev-list', '--parents', '-n', '1', replay], opts).split(' ');
-    if (sourceParents.length !== 2 || replayParents.length !== 2) continue;
-    const historical = replayTree(sourceParents[1], replayParents[1], source, opts);
-    if (historical !== mustGit(['rev-parse', replay + '^{tree}'], opts)) continue;
-    // History alone is not proof: the target may have reverted this replay.
-    // Skip only if reapplying the source to today's exact target is a no-op.
-    const current = replayTree(sourceParents[1], baseRef, source, opts);
-    return current === mustGit(['rev-parse', baseRef + '^{tree}'], opts);
-  }
-  return false;
+    if (!message.split('\n').includes(marker)) return false;
+    const parents = mustGit(['rev-list', '--parents', '-n', '1', replay], opts).split(' ');
+    if (parents.length !== 2) return false;
+    return replayTree(parent, parents[1], source, opts) === mustGit(['rev-parse', replay + '^{tree}'], opts);
+  });
+}
+
+function strictAncestor(ancestor, descendant, opts) {
+  if (ancestor === descendant) return false;
+  const result = git(['merge-base', '--is-ancestor', ancestor, descendant], opts);
+  if (result.status === 0) return true;
+  if (result.status === 1) return false;
+  throw new Error('replay ancestry verification failed: ' + (result.stderr || result.stdout || 'unknown error'));
+}
+
+// Planning uses unreachable Git objects, never updates refs, and models pending
+// changes in order. A later no-op proof must see earlier pending changes too.
+function virtualCommit(tree, parent, opts) {
+  return mustGit(['-c', 'user.name=HEX replay planner', '-c', 'user.email=hex-planner@example.invalid',
+    'commit-tree', tree, '-p', parent, '-m', 'virtual replay plan'], opts);
 }
 
 export function collectPendingCommits({ repoRoot, baseRef, sources }) {
   requireReplayGit(repoRoot);
+  const opts = { cwd: repoRoot };
   const seen = new Set();
   const commits = [];
+  const replayCache = new Map();
+  const replays = sha => {
+    if (!replayCache.has(sha)) replayCache.set(sha, historicalReplays(sha, baseRef, opts));
+    return replayCache.get(sha);
+  };
+  let planned = mustGit(['rev-parse', baseRef], opts);
   for (const src of sources) {
-    const merges = mustGit(['rev-list', '--merges', `${baseRef}..${src}`], { cwd: repoRoot });
-    if (merges) {
-      throw new Error(`refusing merge commit(s) in ${src}: ${merges.split('\n')[0]}`);
-    }
-    const revList = mustGit(['rev-list', '--reverse', `${baseRef}..${src}`], { cwd: repoRoot });
+    const merges = mustGit(['rev-list', '--merges', `${baseRef}..${src}`], opts);
+    if (merges) throw new Error('refusing merge commit(s) in ' + src + ': ' + merges.split('\n')[0]);
+    const revList = mustGit(['rev-list', '--reverse', `${baseRef}..${src}`], opts);
     if (!revList) continue;
+    const range = [];
     for (const sha of revList.split('\n').filter(Boolean)) {
+      const msg = mustGit(['log', '-1', '--format=%B', sha], opts);
+      if (SKIP_CI_RE.test(msg)) throw new Error('refusing commit ' + sha + ': commit message contains forbidden CI-skip directive');
       if (seen.has(sha)) continue;
-      const msg = mustGit(['log', '-1', '--format=%B', sha], { cwd: repoRoot });
-      if (SKIP_CI_RE.test(msg)) {
-        throw new Error(`refusing commit ${sha}: commit message contains forbidden CI-skip directive`);
-      }
       seen.add(sha);
-      if (alreadyReplayed(sha, baseRef, repoRoot)) continue;
-      commits.push({ sha, source: src, subject: msg.split('\n')[0] || '' });
+      range.push({ sha, source: src, subject: msg.split('\n')[0] || '', parent: mustGit(['rev-parse', sha + '^'], opts) });
+    }
+    for (let i = 0; i < range.length;) {
+      const first = range[i];
+      const currentTree = mustGit(['rev-parse', planned + '^{tree}'], opts);
+      // Establish an ordered, contiguous source prefix with verified replay
+      // provenance. The target may contain unrelated commits between replays.
+      let lastReplay = null;
+      let verifiedEnd = i;
+      for (let j = i; j < range.length; j++) {
+        if (j > i && range[j].parent !== range[j - 1].sha) break;
+        const replay = replays(range[j].sha).find(candidate => lastReplay === null || strictAncestor(lastReplay, candidate, opts));
+        if (!replay) break;
+        lastReplay = replay;
+        verifiedEnd = j + 1;
+      }
+      // Compare the *net* source range, longest first. This preserves
+      // superseded intermediate edits and cancellation within the stack.
+      // A target-side revert makes the full range non-noop; a still-present
+      // prefix may be skipped, and only the remaining commits are replayed.
+      let skipEnd = i;
+      for (let j = verifiedEnd; j > i; j--) {
+        if (replayTree(first.parent, planned, range[j - 1].sha, opts) === currentTree) {
+          skipEnd = j;
+          break;
+        }
+      }
+      if (skipEnd > i) { i = skipEnd; continue; }
+      const tree = replayTree(first.parent, planned, first.sha, opts);
+      if (tree === null) throw new Error('cherry-pick conflict on ' + first.sha + ' (' + first.subject + '): replay planning conflict');
+      if (tree === currentTree) throw new Error('unverified empty cherry-pick on ' + first.sha + ': refusing to drop a commit without replay evidence');
+      planned = virtualCommit(tree, planned, opts);
+      const {parent, ...commit} = first;
+      commits.push(commit);
+      i++;
     }
   }
   return commits;
@@ -190,7 +234,7 @@ export function runBatchPush(rawConfig) {
     const headSha = mustGit(['rev-parse', 'HEAD'], { cwd: tmpDir });
 
     for (const cmd of cfg.verifyCommands) {
-      const vr = spawnSync(cmd[0], cmd.slice(1), { cwd: tmpDir, encoding: 'utf8', stdio: 'pipe' });
+      const vr = spawnSync(cmd[0], cmd.slice(1), { cwd: tmpDir, encoding: 'utf8', stdio: 'pipe', maxBuffer: 32 * 1024 * 1024 });
       if (vr.error || vr.status !== 0) {
         throw new Error(`preflight verification failed (${cmd.join(' ')}): ${(vr.stderr || vr.stdout || vr.error?.message || '').trim()}`);
       }

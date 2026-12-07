@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {createLocalQualityCache,cacheableClangText,writeCacheBestEffort} from '../../tools/ci/local-quality-cache.mjs';
-import {runNativeCorpus,measureCorpus} from '../../tools/decompiler/quality/measure.mjs';
+import {runNativeCorpus,measureCorpus,compareCorpusReports} from '../../tools/decompiler/quality/measure.mjs';
 test('local store isolates scope and keys, rejects corrupt and oversized records',()=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-quality-store-'));
  try{
@@ -59,7 +59,7 @@ test('real Clang local-cache warm report preserves per-function evidence',async(
   process.env[keys[0]]=root;process.env[keys[1]]='scope-clang-123456789';
   assert.deepEqual(await measureCorpus(opts),reference);
   assert.deepEqual(await measureCorpus(opts),reference);
-  assert.equal(fs.readdirSync(root).filter(f=>f.endsWith('.record')).length,2);
+  assert.equal(fs.readdirSync(root).filter(f=>f.endsWith('.record')).length,0, 'syntax outcomes must not be stored without verified header closure');
  }finally{keys.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i];});fs.rmSync(root,{recursive:true,force:true});}
 });
 
@@ -83,4 +83,41 @@ test('fresh native result survives a storage failure, but actual runner failure 
   result={status:null,signal:null,error:Object.assign(Error('cannot start fixture'),{code:'ENOENT'})};
   assert.throws(()=>runNativeCorpus({...opts,localCache}),/could not start runner \(ENOENT\): cannot start fixture/);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('warm syntax measurement observes changed stdint.h, even when memo is requested',async()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-quality-header-'));
+ const keys=['HEX_CI_QUALITY_CACHE_DIR','HEX_CI_QUALITY_CACHE_SCOPE','HEX_CI_MEMO_CLANG','CPATH','HEX_CI_QUALITY_PROVENANCE'];
+ const old=keys.map(k=>process.env[k]);
+ try{
+  const include=path.join(root,'include'), cache=path.join(root,'cache');
+  fs.mkdirSync(include);fs.mkdirSync(cache);
+  const header=path.join(include,'stdint.h');
+  fs.writeFileSync(header,'typedef unsigned int uint32_t;\n');
+  process.env.CPATH=include;
+  process.env.HEX_CI_QUALITY_CACHE_DIR=cache;
+  process.env.HEX_CI_QUALITY_CACHE_SCOPE='scope-header-123456789';
+  process.env.HEX_CI_MEMO_CLANG='1';
+  process.env.HEX_CI_QUALITY_PROVENANCE='1';
+  const corpus={functions:[{idx:0,stratum:'a'},{idx:1,stratum:'a'}]};
+  const text='uint32_t f(void){return 1;}';
+  const nativeResults=new Map([0,1].map(idx=>[idx,{idx,status:0,tier:1,text}]));
+  const opts={corpus,nativeResults,includeFunctionEvidence:true};
+  const before=await measureCorpus(opts);
+  assert.equal(before.overall.clangPassCount,2);
+  assert.equal(before.toolchainContract.schema,'hex-quality-toolchain-v1');
+  const altered=JSON.parse(JSON.stringify(before));
+  altered.toolchainContract.syntaxCompiler.sha256='0'.repeat(64);
+  assert.ok(compareCorpusReports(before,altered).regressions.some(r=>r.metric==='toolchainContract'));
+  const legacy={...before};delete legacy.toolchainContract;
+  assert.ok(compareCorpusReports(before,legacy).regressions.some(r=>r.metric==='toolchainContract'));
+  const flags=JSON.parse(JSON.stringify(before));flags.toolchainContract.nativeCompileFlags.push('-O0');
+  assert.ok(compareCorpusReports(before,flags).regressions.some(r=>r.metric==='toolchainContract'));
+  fs.writeFileSync(header,'/* uint32_t no longer defined */\n');
+  const warm=await measureCorpus(opts);
+  assert.equal(warm.overall.clangPassCount,0);
+  delete process.env.HEX_CI_QUALITY_CACHE_DIR;delete process.env.HEX_CI_QUALITY_CACHE_SCOPE;delete process.env.HEX_CI_MEMO_CLANG;
+  assert.deepEqual(await measureCorpus(opts),warm);
+  assert.equal(fs.readdirSync(cache).filter(f=>f.endsWith('.record')).length,0);
+ }finally{keys.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i];});fs.rmSync(root,{recursive:true,force:true});}
 });

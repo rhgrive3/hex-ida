@@ -139,7 +139,12 @@ test('consolidated CI workflows preserve required checks, shadow separation, and
   assert.match(cpp, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
 
   const quality = read('.github/workflows/decompiler-quality.yml');
-  assert.match(quality, /HEX_CI_MEMO_CLANG:\s*'1'/);
+  assert.doesNotMatch(quality, /HEX_CI_MEMO_CLANG:\s*'1'/);
+  assert.equal((quality.match(/HEX_CI_QUALITY_PROVENANCE:\s*'1'/g)||[]).length,2);
+  assert.doesNotMatch(quality,/gh run download/);
+  assert.match(quality,/git worktree add --detach "\$BASE_DIR" "\$BASE_SHA"/);
+  assert.match(quality,/--native-bin "\$BASE_BIN"/);
+  assert.match(quality,/--native-bin "\$HEAD_BIN"/);
   assert.match(quality, /clang-18/);
   assert.match(quality, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
 

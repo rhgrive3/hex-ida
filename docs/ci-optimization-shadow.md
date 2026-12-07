@@ -49,7 +49,7 @@ production CI is already accelerated or that independent review has passed.
 
 The signer must issue a detached receipt after upload, outside the artifact it authenticates; the artifact ID is signed and the API-reported archive digest must match actual bytes. The protected caller still needs a bounded archive reader and trust-policy provisioning. No production reuse is enabled.
 
-Process-local exact-input Clang memo is available in the actual corpus meter behind HEX_CI_MEMO_CLANG=1. It is bounded, retries rejected executions, and preserves per-function accounting. It is experimental because timing-sensitive output, mutable compiler environment and preprocessing may invalidate assumptions; compare full reports cold/warm before enabling. No persistent result reuse.
+Clang syntax memoization (both process-local and persistent) is disabled in the corpus meter: the fixed stdint prelude resolves mutable headers, and compiler/executable identity alone does not bind them. Native chunk storage and compiler-object caching remain available. A complete immutable header closure must be demonstrated before restoring syntax reuse.
 
 The shadow workflow now runs uncached/cold/warm native and sanitizer suites, byte equality for known generated WASM projections, and exact comparison of G-RECOMPILE report fields over the full 5,000-function corpus. These jobs are not required production gates and intentionally do not share cache across runs. Runner time and cache stats must be inspected before activation.
 
@@ -61,7 +61,7 @@ WASM equivalence now consumes a producer-emitted inventory (explicit optional gr
 
 Every inventory-enabled shadow build removes declared generated outputs before invoking the compiler and refuses a pre-existing inventory file. A successful no-op build cannot inherit reference output bytes. Default production builds do not remove outputs in advance.
 
-Actual G-RECOMPILE native chunk and Clang outcome storage is now wired behind a same-job ephemeral cache directory/scope. Keys bind executable bytes, exact input, timeout and runner environment; cached native records are parsed and coverage-checked again, corrupt entries rerun, and dynamic preprocessing text is not memoized. The cold/warm shadow job exercises the actual store. This is not a cross-job trust boundary: no result store is restored from PRs or used to admit a protected check.
+G-RECOMPILE native chunk storage is wired behind a same-job ephemeral cache directory/scope. Keys bind executable bytes, exact input, timeout and runner environment; cached native records are parsed and coverage-checked again, corrupt entries rerun. Clang outcomes are always evaluated fresh. The shadow job exercises the native store. No result store is restored from PRs or used to admit a protected check. The production gate rebuilds and remeasures exact base and head in one job, records matching compiler/flags provenance, and does not reuse historical reports without immutable toolchain/header evidence.
 
 Protected-result reader implementation: read-only gh API transport, strict bounded single-result ZIP extraction, detached signature and archive-byte verification, and post-download run-attempt recheck. It returns only authenticated result bytes, never executes an artifact. Protected issuer configuration and deployment into admission remain outstanding.
 

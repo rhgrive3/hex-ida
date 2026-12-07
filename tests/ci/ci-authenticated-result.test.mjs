@@ -36,11 +36,11 @@ test('actual detached signature, artifact extraction, API identity and post-down
  const receipt={...f,schema:'hex-ci-evidence-v1',complete:true,result:'PASS',resultDigest:hash(payload),sourceHead:head,producerRunId:123,producerAttempt:2,artifactId:9,expiresAtMs:nowMs+1000,passedTestIds:['x']};
  const signature=sign(null,Buffer.from(canonical({domain:'hex-ci-signed-receipt-v1',receipt})),privateKey).toString('base64');
  const expected={...f,cacheable:true,closedInputs:true,repository:'r/repo',workflowIdentity:policy.workflowPath+'@'+blob,targetHead:'d'.repeat(40),validUntilMs:nowMs+1000,testIds:['x']};
- const run={id:123,run_attempt:2,repository:{id:42,full_name:'r/repo'},head_repository:{id:42},workflow_id:7,path:policy.workflowPath,event:'push',head_branch:'main',head_sha:head,status:'completed',conclusion:'success',updated_at:'2026-01-01T00:00:00Z'};
+ const run={id:123,run_attempt:2,repository:{id:42,full_name:'r/repo'},head_repository:{id:42},workflow_id:7,path:policy.workflowPath,event:'push',head_branch:'main',head_sha:head,status:'completed',conclusion:'success',run_started_at:'2025-12-31T23:50:00Z',updated_at:'2026-01-01T00:00:00Z'};
  let changed=false;
  const api=async p=>{
   if(p.includes('/contents/'))return {type:'file',path:policy.workflowPath,sha:blob};
-  if(p.includes('/artifacts/'))return {id:9,expired:false,name:'evidence',workflow_run:{id:123,head_sha:head},digest:'sha256:'+hash(archive)};
+  if(p.includes('/artifacts/'))return {id:9,created_at:'2025-12-31T23:55:00Z',expired:false,name:'evidence',workflow_run:{id:123,head_sha:head},digest:'sha256:'+hash(archive)};
   return changed?{...run,run_attempt:3}:run;
  };
  const args={api,download:async()=>archive,policy,expected,receipt,signature,publicKey:pem,publicKeyDigest,clock:()=>nowMs};
