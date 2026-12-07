@@ -210,6 +210,31 @@ test('reconciles canonical rows appended while a query read is pending', async (
   assert.equal(rows.length, 2);
 });
 
+test('retention caps use the final canonical snapshot even across pending reads', async () => {
+  const text = 'spectral envelope';
+  const offsets = [75, 1000, 2000, 3000, 70000, 140000, 150000, 160000, 170000, 180000];
+  const ctx = queryStringFixture(offsets.map(offset => [offset, text]));
+  for (const count of [4, 6]) {
+    const canonical = offsets.slice(0, count).map(offset => ({ addr:ctx.map.vmAddr + BigInt(offset), text }));
+    const baseline = await run(ctx, Object.assign([...canonical], { complete:false }));
+    const rows = Object.assign([], { complete:false });
+    let release, started;
+    const waiting = new Promise(resolve => { started = resolve; });
+    const blocked = new Promise(resolve => { release = resolve; });
+    const pending = run({ ...ctx, read:async (addr, length) => {
+      if (addr > ctx.map.vmAddr) { started(); await blocked; }
+      return ctx.read(addr, length);
+    } }, rows);
+    await waiting;
+    rows.push(...canonical);
+    release();
+    const out = await pending;
+    assert.deepEqual(out.map(row => [row.addr, row.text]), baseline.map(row => [row.addr, row.text]));
+    assert.equal(out.queryCoverage.matches, 4);
+    assert.equal(out.queryCoverage.hitsCapped, offsets.length - count > 4);
+  }
+});
+
 test('never trusts bytes read from a different mapping, and skips complete indexes and zero-fill', async () => {
   const ctx = queryStringFixture([[75, 'spectral envelope']]);
   const wrong = async (addr, length) => ({ ...await ctx.read(addr, length), fileOffset:0n });

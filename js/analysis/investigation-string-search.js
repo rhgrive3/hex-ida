@@ -48,7 +48,9 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
     }
   }
   targets.sort((a, b) => scanOrder(a.region) - scanOrder(b.region));
-  const recorded = new Set(rows.map(row => `${row.addr}:${row.text}`));
+  // Retain bounded raw windows, not an unbounded collection of decoded hits.
+  // Ranking starts after all asynchronous reads, against one canonical view.
+  const windows = [];
   let ranked = [];
   let remaining = MAX_BYTES;
   let remainingReads = MAX_READS;
@@ -128,32 +130,7 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       target.windowFailures = 0;
       target.failedWindow = null;
       examinedBytes += length;
-      const start = target.start + left;
-      // The decoder uses the existing UTF-8/UTF-16 literal rules. The bound on
-      // this temporary result allows every possible 4+-character run here.
-      const decoded = scanStrings({ bytes, endian, offsetToAddress: off => start + off },
-        { _engine:'js', minLength:4, maxLength:MAX_TEXT+1, limit:length });
-      for (const entry of decoded) {
-        const off = left + entry.fileOffset;
-        if (off < windowStart || off >= end || entry.text.length > MAX_TEXT) continue;
-        if ((left > 0n && entry.fileOffset < 4n) || (right < target.size
-          && entry.fileOffset + BigInt(entry.byteLength + 3) >= BigInt(length))) continue;
-        const key = `${entry.address}:${entry.text}`;
-        if (recorded.has(key)) continue;
-        const match = matchText(goal, entry.text);
-        if (!match) continue;
-        const score = match.score * (goal.persistenceDirection === 'input'
-          ? restoreEvidenceWeight(goal, normalizeIdentifierBoundaries(entry.text)) : 1);
-        const clippedByBoundary = target.initialPos != null
-          && off < target.initialPos
-          && off + BigInt(entry.byteLength) > target.initialPos;
-        ranked.push({
-          score,
-          clippedByBoundary,
-          row:{ addr:entry.address, text:entry.text, byteLength:entry.byteLength, region:target.region },
-        });
-      }
-      retain();
+      windows.push({ target, left, end, right, length, windowStart, bytes:bytes.slice() });
     }
     if (!advanced) break;
   }
@@ -164,10 +141,39 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       recordFailedWindow(target, target.failedWindow.begin, target.failedWindow.end);
     }
   }
-  // Canonical continuation may append rows while a supplemental read is pending.
-  // Reconcile against the same canonical rows used below, including coverage counts.
-  const currentKeys = new Set(rows.map(row => `${row.addr}:${row.text}`));
-  ranked = ranked.filter(({ row }) => !currentKeys.has(`${row.addr}:${row.text}`));
+  // No await from this point through publication. Both retention limits and
+  // coverage use the same canonical rows, including concurrent continuation.
+  checkCurrent();
+  const recorded = new Set(rows.map(row => `${row.addr}:${row.text}`));
+  for (const { target, left, end, right, length, windowStart, bytes } of windows) {
+    checkCurrent();
+    const start = target.start + left;
+    // The decoder uses the existing UTF-8/UTF-16 literal rules. The bound on
+    // this temporary result allows every possible 4+-character run here.
+    const decoded = scanStrings({ bytes, endian, offsetToAddress: off => start + off },
+      { _engine:'js', minLength:4, maxLength:MAX_TEXT+1, limit:length });
+    for (const entry of decoded) {
+      const off = left + entry.fileOffset;
+      if (off < windowStart || off >= end || entry.text.length > MAX_TEXT) continue;
+      if ((left > 0n && entry.fileOffset < 4n) || (right < target.size
+        && entry.fileOffset + BigInt(entry.byteLength + 3) >= BigInt(length))) continue;
+      const key = `${entry.address}:${entry.text}`;
+      if (recorded.has(key)) continue;
+      const match = matchText(goal, entry.text);
+      if (!match) continue;
+      const score = match.score * (goal.persistenceDirection === 'input'
+        ? restoreEvidenceWeight(goal, normalizeIdentifierBoundaries(entry.text)) : 1);
+      const clippedByBoundary = target.initialPos != null
+        && off < target.initialPos
+        && off + BigInt(entry.byteLength) > target.initialPos;
+      ranked.push({
+        score,
+        clippedByBoundary,
+        row:{ addr:entry.address, text:entry.text, byteLength:entry.byteLength, region:target.region },
+      });
+    }
+    retain();
+  }
   const recoveredByAddr = new Map();
   for (const { row, clippedByBoundary } of ranked) {
     if (!clippedByBoundary || row.addr == null) continue;
