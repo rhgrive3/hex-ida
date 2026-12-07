@@ -624,8 +624,7 @@ inline bool is_vec_leaf_type(const MemberDesc& m) {
   for (size_t i = 0u; i < len; ++i) {
     const char c = p[i];
     if (c == '&' || c == '[' || c == ']' || c == '(' || c == ')' ||
-        c == '*' || c == ' ' || c == '\t' || c == '
-' || c == '\n' || c == '\r') {
+        c == '*' || c == ' ' || c == '\t' || c == '\n' || c == '\r') {
       return false;
     }
   }
