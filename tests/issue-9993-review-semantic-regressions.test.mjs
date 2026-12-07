@@ -3,6 +3,8 @@ import test from 'node:test';
 
 import { MiniArm64Emu } from '../js/targets/architecture/arm64/mini-arm64-emu.js';
 import { dispatchX86MachineEffects } from '../js/targets/architecture/x86_64/effects/index.js';
+import { closeTrustedX86Partial } from '../js/targets/architecture/x86_64/effects/trusted-decoder-terminal.js';
+import { createX86DecodedInstruction } from '../js/targets/architecture/x86_64/decoded-instruction.js';
 import { createCapstoneX86Session } from './phase5/helpers/capstone-session.mjs';
 
 // ARM ARM FPMulAdd: after FPProcessNaNs3, a quiet-NaN addend with an
@@ -46,5 +48,32 @@ test('SHLD/SHRD r32 with an effective count of 0 still zero-extends the destinat
     assert.equal(result.operations.filter((o) => o.kind === 'register-write').length, 0);
   } finally {
     session.dispose?.();
+  }
+});
+
+// The decoder is not the authority for architectural encoding validity.
+// Start from real decoder metadata, then deliberately pair it with rejected
+// prefix bytes so both the owner and direct terminal projection are tested.
+test('EMMS/FEMMS rejected prefixes cannot become exact decoder summaries', async () => {
+  const session = await createCapstoneX86Session();
+  try {
+    for (const [opcode, prefixes] of [[0x77, [0xf0, 0x66, 0xf2, 0xf3]], [0x0e, [0xf0]]]) {
+      const [row] = session.decode(Uint8Array.of(0x0f, opcode), 0x401000n);
+      const good = createX86DecodedInstruction({ ...row, instructionId: 'valid-emms:' + opcode });
+      assert.ok(['exact', 'exact-with-intrinsic'].includes(dispatchX86MachineEffects(good).result.completeness));
+      for (const prefix of prefixes) {
+        const bad = createX86DecodedInstruction({
+          ...row, instructionId: 'invalid-emms:' + opcode + ':' + prefix,
+          length: 3, rawBytes: Uint8Array.of(prefix, 0x0f, opcode),
+          detail: { ...row.detail, prefixes: { ...row.detail.prefixes, legacy: [prefix] } },
+        });
+        const { ownerId, result } = dispatchX86MachineEffects(bad);
+        assert.equal(result.completeness, 'partial');
+        assert.equal(result.metadata.encodingValidated, false);
+        assert.strictEqual(closeTrustedX86Partial(bad, ownerId, result), result);
+      }
+    }
+  } finally {
+    session.close();
   }
 });

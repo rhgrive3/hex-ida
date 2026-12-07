@@ -35,7 +35,7 @@ export function liftEmms(instruction, context) {
       return false;
     })();
   if (hasLock) {
-    return ctx.partial(`x86-${family === 'femms' ? 'femms' : 'emms'}-lock-prefix-invalid`, ['registers', 'other']);
+    return ctx.partial(`x86-${family === 'femms' ? 'femms' : 'emms'}-lock-prefix-invalid`, ['registers', 'other'], { metadata:{ encodingValidated:false } });
   }
   const isFemms = family === 'femms' || raw[raw.length - 1] === 0x0e;
   if (!isFemms) {
@@ -51,7 +51,7 @@ export function liftEmms(instruction, context) {
         return false;
       })();
     if (hasInvalidPrefix) {
-      return ctx.partial('x86-emms-prefix-invalid', ['registers', 'other']);
+      return ctx.partial('x86-emms-prefix-invalid', ['registers', 'other'], { metadata:{ encodingValidated:false } });
     }
   }
   if (family === 'femms' || raw[raw.length - 1] === 0x0e) {

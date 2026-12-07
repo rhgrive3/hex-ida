@@ -341,7 +341,10 @@ function possibleFaults(partial, memory, ownerId, family) {
  * as ordinary operands.
  */
 export function closeTrustedX86Partial(instruction, ownerId, partial, context = {}, provenanceSource = null) {
-  if (!partial || partial.completeness !== 'partial' || !trusted(instruction)) return partial;
+  // Decoder acceptance cannot override an architectural encoding rejection.
+  // Keep this invariant here as well as in the dispatcher: callers can use
+  // the summary projection directly, and no such caller may erase it.
+  if (!partial || partial.completeness !== 'partial' || partial.metadata?.encodingValidated === false || !trusted(instruction)) return partial;
   const receiverAuthorized = hasReceiverRevalidatedX86Row(provenanceSource);
 
   const family = String(instruction.instructionFamily || '').toLowerCase();
