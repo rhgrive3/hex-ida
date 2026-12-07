@@ -5997,6 +5997,9 @@ HexStatus build_arm64_ssa(
         }
         // Existing non-joined rules still handle local scalar scratch.
         if (!saw_phi) return 0u;
+        // A concrete result on one predecessor cannot establish the ABI of
+        // an opaque call on another. Reject unresolved forwarding even when
+        // another predecessor contributes a definite GP value.
         if ((evidence & kAmbiguous) || (evidence & (kGp | kFp)) == (kGp | kFp) ||
             (evidence & kOpaqueForward) ||
             !evidence) return kAmbiguous;

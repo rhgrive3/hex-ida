@@ -372,8 +372,7 @@ IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bit
   if (str_eq_lit(p, n, "long double")) {
     if (long_double_bits == 64u) return IrType::float64();
     if (long_double_bits == 128u) {
-      IrType t = IrType::unknown();
-      t.kind = TypeKind::FLOAT;
+      IrType t = IrType::float64();
       t.bit_width = 128u;
       return t;
     }

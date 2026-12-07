@@ -329,8 +329,13 @@ static bool same_return_type(const CType& a, const CType& b) {
 }
 
 static uint16_t arm64_long_double_bits(hex::abi::Arm64AbiVariant abi) {
-  return (abi == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
-          abi == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) ? 64u : 128u;
+  switch (abi) {
+    case hex::abi::Arm64AbiVariant::AAPCS64: return 128u;
+    case hex::abi::Arm64AbiVariant::DARWIN_ARM64:
+    case hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64: return 64u;
+  }
+  // Unknown ABI: do not infer a long-double width without a known layout.
+  return 0u;
 }
 
 static bool explicit_tail_return_matches(

@@ -351,6 +351,14 @@ void test_type_lattice_and_c_parsing(void) {
 
   const IrType t_f64 = parse_c_type("double");
   assert(t_f64.kind == TypeKind::DOUBLE && t_f64.bit_width == 64u);
+  const IrType ld128 = parse_c_type("long double", 11u, 128u);
+  assert(ld128.kind == TypeKind::DOUBLE && ld128.bit_width == 128u);
+  const IrType ld64 = parse_c_type("long double", 11u, 64u);
+  assert(ld64.kind == TypeKind::DOUBLE && ld64.bit_width == 64u);
+  assert(parse_c_type("long double", 11u, 0u).is_unknown());
+  const IrType qualified = parse_c_type("double const volatile");
+  assert(qualified.kind == TypeKind::DOUBLE && qualified.bit_width == 64u);
+  assert(parse_c_type("unknown_opaque_ident const").is_unknown());
 
   const IrType t_vec = parse_c_type("float32x4_t");
   assert(t_vec.kind == TypeKind::VEC && t_vec.bit_width == 128u);
