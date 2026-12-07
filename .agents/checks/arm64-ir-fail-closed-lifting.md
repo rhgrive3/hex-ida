@@ -27,13 +27,18 @@ files:
 
 ## 例
 
-誤り（BSL/BIT/BIF も通るが旧 `Vd` を読まない）:
+誤り（SSA 側で未対応の BSL/BIT/BIF を成功扱いし、旧 `Vd` を読まない架空の実装）:
 
 ```cpp
-if ((w & 0x9F200400u) == 0x0E200400u) {  // AdvSIMD three same
-  kind = DEC_NEON_OPAQUE;                // SSA 側は Vn/Vm だけを読む
+case DEC_NEON_OPAQUE: {
+  // 誤り: subop == 0 を含む全形式を Vn/Vm の二入力だけで lift する。
+  // BSL/BIT/BIF に必要な旧 Vd が欠落したまま IR を生成してしまう。
+  emitTwoInputVectorOp(d.vn, d.vm, d.vd); // 説明用の擬似コード
+  break;
 }
 ```
+
+広いデコードマスク `(w & 0x9F200400u) == 0x0E200400u` で `DEC_NEON_OPAQUE` / `subop=0` として認識し、SSA 側で `HEX_ERR_UNSUPPORTED` を返す現行の拒否経路は正しい。安全なデコード認識自体を削除する必要はない。
 
 正しい（モデル化できる形だけを受け付け、残りは fail-closed）:
 
