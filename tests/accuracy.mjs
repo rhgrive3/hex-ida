@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { formulaEvidenceEnabled, instrumentFormulaEvidence } from './accuracy-formula-evidence.mjs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -55,6 +56,7 @@ let source = fs.readFileSync(basePath, 'utf8');
 if (!source.includes(oldCheck)) throw new Error('accuracy-summary-scorer-anchor-missing');
 source = `import { summaryNamesCall } from './accuracy-short-selector.mjs';\n` +
   source.replace(oldCheck, newCheck);
+if (formulaEvidenceEnabled(process.env, process.argv.slice(2))) source = instrumentFormulaEvidence(source);
 
 try {
   fs.writeFileSync(activePath, source);
