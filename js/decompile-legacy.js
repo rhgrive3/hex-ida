@@ -3549,8 +3549,22 @@ function valueStatement(insn, ctx, mk) {
       const matName = ctx.material.names.get(value);
       const matClobbered = !!(matName && isClobberedMatName(ctx, matName, value, insn.row));
       const canUseMatName = !!(matName && (!can || insn.row > can.row) && !matClobbered);
+      // Identity operations, like ADD #0, can create a physical copy that
+      // raw asm subsequently reads. When the original producer's name is
+      // clobbered, use the exact same graph value in a register actually
+      // read by this instruction instead of re-evaluating the producer.
+      const fullDst = insn.ops?.[0]?.k === 'reg' && insn.ops[0].cls === 'gp' && insn.ops[0].bits === 64;
+      const aliasOp = matClobbered && fullDst && ctx.values?.highProductPinnedDefs?.has(value)
+        ? insn.ops.slice(1).find(op => {
+          if (op?.k !== 'reg' || op.cls !== 'gp' || op.bits !== 64 || op.shift) return false;
+          const reg = regOf(op);
+          return (insn.reads || []).includes(reg) && ctx.values.at(insn.row, reg) === value;
+        })
+        : null;
+      const exactAlias = aliasOp ? regOf(aliasOp) : null;
       const rhs = canUseMatName
         ? matName
+        : exactAlias ? varOf(exactAlias, ctx)
         : (matClobbered && base === 'mov' && insn.ops?.[1]?.k === 'reg'
           ? varOf(regOf(insn.ops[1]), ctx)
           : exprText(ctx, value, value, insn.row));

@@ -408,3 +408,24 @@ for (const before of [true, false]) {
     assert.equal([...code.matchAll(/\*\(uint64 \*\)\(x23\)/g)].length, 1, code);
   });
 }
+
+for (const {instruction, emitted} of [
+  {instruction: 'mov x24, x21', emitted: /x24 = x21;/},
+  {instruction: 'add x24, x21, #0', emitted: /x24 = x21;/},
+  {instruction: 'orr x24, x21, xzr', emitted: /x24 = x21;/},
+  {instruction: 'add x24, x21, #1', emitted: /x24 = x(?:8|21) \+ 1;/},
+  {instruction: 'add w24, w21, #0', emitted: /x24 = \(uint32\)x(?:8|21);/},
+]) {
+  test(`opaque source after clobber uses the exact copy value: ${instruction}`, () => {
+    const model = modelOf([
+      'ldr x8, [x23]', 'mov x21, x8', 'add x11, x8, x23', 'mov x8, x5',
+      instruction, 'crc32x w10, w1, x24', 'smulh x23, x11, x9', 'add x0, x23, x10', 'ret',
+    ]);
+    const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'reaching_copy_test' }));
+    const source = code.indexOf('x21 = x8;');
+    const alias = code.search(emitted);
+    const asm = code.indexOf('__asm("crc32x w10, w1, x24")');
+    assert.ok(source >= 0 && alias > source && asm > alias, code);
+    assert.equal([...code.matchAll(/\*\(uint64 \*\)\(x23\)/g)].length, 1, code);
+  });
+}
