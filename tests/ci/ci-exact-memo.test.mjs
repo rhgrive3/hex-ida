@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createExactMemo} from '../../tools/ci/exact-memo.mjs';
-import {measureCorpus} from '../../tools/decompiler/quality/measure.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {measureCorpus,runNativeCorpus} from '../../tools/decompiler/quality/measure.mjs';
 test('memo shares in-flight exact inputs, bounds memory and retries failures',async()=>{
  let calls=0;const memo=createExactMemo(async s=>{calls++;if(s==='bad')throw Error('failed');return s+'!';},{maxEntries:2,maxBytes:5});
  assert.deepEqual(await Promise.all([memo.run('a'),memo.run('a')]),['a!','a!']);
@@ -36,4 +39,24 @@ test('equal aggregate metrics cannot hide changed function text or swapped failu
  assert.deepEqual(a.functionEvidence[0].clang,{ok:true,errorKind:null});
  assert.equal(a.functionEvidence[1].clang,null);
  await assert.rejects(calc(new Map([[0,{idx:0,status:0,text:'int f(void) {return 1;}'}]])),/incomplete/);
+});
+
+test('native chunk parser rejects missing, duplicate and foreign function records',()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-ci-chunk-'));
+ try{
+  const corpus={functions:[{idx:0},{idx:1}]};
+  const good={idx:0,status:0,tier:1,text:'int f(void){return 1;}'};
+  const other={...good,idx:1};
+  const run=records=>{
+   const p=path.join(root,'runner.sh');
+   fs.writeFileSync(p,"#!/bin/sh\ncat <<'HEX_RECORDS'\n"+records.map(r=>JSON.stringify(r)).join('\n')+"\nHEX_RECORDS\n",{mode:0o755});
+   return runNativeCorpus({corpus,nativeBin:p,chunkSize:2});
+  };
+  assert.equal(run([good,other]).size,2);
+  assert.throws(()=>run([good]),/missing native results/);
+  assert.throws(()=>run([good,good]),/unexpected, duplicate or malformed/);
+  assert.throws(()=>run([good,{...other,idx:2}]),/unexpected, duplicate or malformed/);
+  assert.throws(()=>run([good,{...other,text:null}]),/unexpected, duplicate or malformed/);
+  assert.throws(()=>runNativeCorpus({corpus:{functions:[{idx:0},{idx:0}]},nativeBin:'unused'}),/duplicate corpus/);
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
