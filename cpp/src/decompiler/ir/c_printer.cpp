@@ -143,10 +143,70 @@ struct CallExternSet {
   static constexpr uint32_t kCap = 256u;
   static constexpr uint32_t kMaxDepth = 96u;
   hex::StringView names[kCap]{};
+  // Declared return type. Unknown means `uint64_t`, X0's full width.
+  CType ret_types[kCap]{};
+  // Some direct site constrains the return type (a void site does not).
+  bool typed[kCap]{};
+  // No sound declaration exists (see call_extern_add): the name stays as is.
+  bool skip[kCap]{};
   uint32_t count = 0u;
 };
 
-static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::StringView name) {
+static bool same_decl_type(const CType& a, const CType& b) {
+  return a.kind == b.kind && a.width_bits == b.width_bits && a.ptr_depth == b.ptr_depth &&
+         a.is_const == b.is_const && a.array_len == b.array_len && a.custom_name == b.custom_name &&
+         a.func_sig == b.func_sig;
+}
+
+// A value the callee returns in X0 and that C can convert exactly: a data
+// pointer is the 64-bit X value, a narrower integer is its low bits.
+static bool is_x0_castable_ret(const CType& t) {
+  if (t.ptr_depth > 0u) {
+    return t.kind == CTYPE_VOID || t.kind == CTYPE_INT || t.kind == CTYPE_UINT ||
+           t.kind == CTYPE_FLOAT || t.kind == CTYPE_BOOL;
+  }
+  return (t.kind == CTYPE_INT || t.kind == CTYPE_UINT) &&
+         (t.width_bits == 8u || t.width_bits == 16u || t.width_bits == 32u || t.width_bits == 64u);
+}
+
+// A return type a site may declare when every site agrees on it.
+static bool is_declarable_call_ret(const CType& t) {
+  if (is_x0_castable_ret(t)) return true;
+  if (t.ptr_depth == 0u && t.kind == CTYPE_VOID) return true;
+  return t.ptr_depth == 0u && t.kind == CTYPE_FLOAT && (t.width_bits == 32u || t.width_bits == 64u);
+}
+
+// Names that are compiler builtins, Hex helpers defined in the emitted header,
+// or declared by an emitted standard header must keep their own declaration.
+static bool is_reserved_call_name(hex::StringView name, bool math_header) {
+  if (name.size() >= 2u && name[0] == '_' && name[1] == '_') return true;
+  if (!math_header) return false;
+  static constexpr const char* kMath[] = {
+      "ceil", "ceilf", "copysign", "copysignf", "fabs", "fabsf", "floor", "floorf",
+      "fma", "fmaf", "fmax", "fmaxf", "fmin", "fminf", "llrint", "llrintf", "lrint",
+      "lrintf", "nearbyint", "nearbyintf", "rint", "rintf", "round", "roundf", "sqrt",
+      "sqrtf", "trunc", "truncf"};
+  for (const char* m : kMath) {
+    size_t n = 0u;
+    while (m[n] != '\0') ++n;
+    if (name == hex::StringView(m, n)) return true;
+  }
+  return false;
+}
+
+// Records a callee that needs a declaration. `direct_ret` is the return type
+// of a direct call site; nullptr marks a name used as a cast call target,
+// which is declared `uint64_t` as before.
+//
+// A direct call to an undeclared name gets C's implicit `int` return: clang
+// rejects assigning it to a pointer, and it truncates the 64-bit X0. One
+// declaration serves every site. Sites that agree declare their type. Sites
+// that disagree but all return in X0 declare `uint64_t` and convert at each
+// site (exact, see is_x0_castable_ret). Any other disagreement, or a return
+// type C cannot declare from the site (vector, aggregate, 128-bit), would
+// read the wrong register: such a name is not declared.
+static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::StringView name,
+                            const CType* direct_ret = nullptr) {
   if (name.empty()) return;
   uint64_t dummy = 0ULL;
   if (parse_prefixed_hex_ident(name, "unk_", 4u, &dummy) ||
@@ -154,12 +214,46 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     return;
   }
   if (name == func.name || name == resolve_emitted_func_name(func) || func_declares_name(func, name)) return;
-  for (uint32_t i = 0u; i < set.count; ++i) {
-    if (set.names[i] == name) return;
+  if (direct_ret && is_reserved_call_name(name, func.arm64_math_header)) return;
+  // A site without a C type still receives X0.
+  const CType site = !direct_ret ? CType::unknown()
+                     : (direct_ret->is_known() ? *direct_ret : CType::u(64u));
+  const bool constrains = !direct_ret || site.ptr_depth > 0u || site.kind != CTYPE_VOID;
+  uint32_t i = 0u;
+  while (i < set.count && set.names[i] != name) ++i;
+  if (i == set.count) {
+    if (set.count >= CallExternSet::kCap) return;
+    set.names[i] = name;
+    set.ret_types[i] = CType::unknown();
+    set.typed[i] = false;
+    set.skip[i] = false;
+    ++set.count;
   }
-  if (set.count < CallExternSet::kCap) {
-    set.names[set.count++] = name;
+  if (!constrains) return;
+  const CType declared = set.ret_types[i];
+  if (!direct_ret) {
+    // A cast call target must stay declared; it is declared `uint64_t`.
+    set.skip[i] = false;
+    set.ret_types[i] = CType::unknown();
+    set.typed[i] = true;
+    return;
   }
+  if (!is_declarable_call_ret(site)) {
+    set.skip[i] = true;
+    return;
+  }
+  if (!set.typed[i]) {
+    set.ret_types[i] = site;
+    set.typed[i] = true;
+    return;
+  }
+  const CType have = declared.is_known() ? declared : CType::u(64u);
+  if (same_decl_type(have, site)) return;
+  if (is_x0_castable_ret(have) && is_x0_castable_ret(site)) {
+    set.ret_types[i] = CType::unknown();
+    return;
+  }
+  set.skip[i] = true;
 }
 
 static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
@@ -175,6 +269,8 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, 
     if (c && c->kind == CEXPR_VAR) {
       call_extern_add(set, func, c->text);
     }
+  } else if (e->kind == CEXPR_CALL && !e->lhs && !e->text.empty()) {
+    call_extern_add(set, func, e->text, &e->type);
   }
   collect_call_extern_expr(set, guard, func, e->lhs, depth + 1u);
   collect_call_extern_expr(set, guard, func, e->rhs, depth + 1u);
@@ -437,6 +533,11 @@ class CPrinter {
   }
 
   void print_function(const CFuncAst& func) {
+    // Kept on the stack, not in the output arena, so declaring callees never
+    // consumes the arena budget of a large function's text.
+    CallExternSet call_decls;
+    call_decls_ = nullptr;
+    cur_func_ = &func;
     if (opts_.emit_function_header) {
       if (opts_.emit_stdint_header) {
         emit_c("#include <stdint.h>\n");
@@ -1105,7 +1206,7 @@ class CPrinter {
       if (opts_.emit_unk_extern_decls || opts_.emit_g_extern_decls) {
         emit_unk_extern_decls(func);
       }
-      emit_call_extern_decls(func);
+      emit_call_extern_decls(func, call_decls);
       record_line(func.entry_addr, func.entry_block);
       const hex::StringView emitted_name = resolve_emitted_func_name(func);
       if (func.name == hex::StringView("main", 4u) && emitted_name != func.name &&
@@ -1162,6 +1263,8 @@ class CPrinter {
     if (opts_.emit_function_header) {
       emit_c("}\n");
     }
+    call_decls_ = nullptr;
+    cur_func_ = nullptr;
   }
 
   void print_standalone_stmt(const CStmt* stmt) {
@@ -1192,15 +1295,121 @@ class CPrinter {
     }
   }
 
-  void emit_call_extern_decls(const CFuncAst& func) {
-    CallExternSet set;
+  // The declaration emitted for a direct callee, or nullptr when none was
+  // emitted (no header, a reserved name, or no sound declaration).
+  bool declared_call_type(const CExpr* e, CType* out) const {
+    if (!call_decls_ || !e || e->kind != CEXPR_CALL || e->lhs || e->text.empty()) return false;
+    for (uint32_t i = 0u; i < call_decls_->count; ++i) {
+      if (call_decls_->names[i] != e->text) continue;
+      if (call_decls_->skip[i]) return false;
+      const CType& t = call_decls_->ret_types[i];
+      *out = !call_decls_->typed[i] ? CType::void_t() : (t.is_known() ? t : CType::u(64u));
+      return true;
+    }
+    return false;
+  }
+
+  // A site whose X0 type differs from the shared `uint64_t` declaration is
+  // converted where it is printed (exact, see is_x0_castable_ret).
+  bool call_site_needs_cast(const CExpr* e) const {
+    CType declared{};
+    if (!declared_call_type(e, &declared)) return false;
+    return is_x0_castable_ret(e->type) && is_x0_castable_ret(declared) &&
+           !same_decl_type(declared, e->type);
+  }
+
+  // The C type a direct call has where it is printed.
+  bool printed_call_type(const CExpr* e, CType* out) const {
+    CType declared{};
+    if (!declared_call_type(e, &declared)) return false;
+    *out = call_site_needs_cast(e) ? e->type : declared;
+    return true;
+  }
+
+  static bool is_gp_int(const CType& t) {
+    return t.ptr_depth == 0u && (t.kind == CTYPE_INT || t.kind == CTYPE_UINT) &&
+           (t.width_bits == 8u || t.width_bits == 16u || t.width_bits == 32u || t.width_bits == 64u);
+  }
+  static bool is_data_ptr(const CType& t) {
+    return t.ptr_depth > 0u && t.kind != CTYPE_FUNC_PTR && t.kind != CTYPE_ARRAY;
+  }
+
+  // The C type `e` has where it is printed. A variable reference without a
+  // type takes its declared type; a direct call takes its printed type.
+  CType printed_type(const CExpr* e) const {
+    if (!e) return CType::unknown();
+    CType printed{};
+    if (printed_call_type(e, &printed)) return printed;
+    if (e->kind != CEXPR_VAR || !cur_func_) return e->type;
+    // Parameters are few, and their declaration is authoritative even when
+    // a reference node carries a refined type.
+    const CFuncAst& f = *cur_func_;
+    for (uint32_t i = 0u; f.params && i < f.param_count; ++i) {
+      if (f.params[i].name == e->text) return f.params[i].type;
+    }
+    if (e->type.is_known()) return e->type;
+    for (uint32_t i = 0u; f.locals && i < f.local_count; ++i) {
+      if (f.locals[i].name == e->text) return f.locals[i].type;
+    }
+    return e->type;
+  }
+
+  // Register copies between pointer-typed and integer-typed values. C
+  // rejects the implicit conversion, but on LP64 the explicit one is the
+  // machine's: a pointer is the 64-bit X value, an unsigned narrower value
+  // zero-extends like a W write, and a narrower destination keeps the low
+  // bits. A signed narrower source is not converted: its extension is not
+  // known. Returns true when `rhs` must be converted to `dst`.
+  bool assignment_needs_x0_cast(const CType& dst, const CExpr* rhs) const {
+    if (!rhs || !dst.is_known()) return false;
+    const CType src = printed_type(rhs);
+    if (!src.is_known()) return false;
+    if (is_data_ptr(dst) && is_gp_int(src)) {
+      return rhs->kind == CEXPR_CONST_INT || src.kind == CTYPE_UINT || src.width_bits == 64u;
+    }
+    return is_gp_int(dst) && is_data_ptr(src);
+  }
+
+  // A self-recursive call is checked against the definition's prototype.
+  void emit_call_arg(const CExpr* call, uint32_t index, const CExpr* arg, uint32_t depth) {
+    if (cur_func_ && !call->lhs && index < cur_func_->param_count && cur_func_->params &&
+        (call->text == cur_func_->name || call->text == resolve_emitted_func_name(*cur_func_))) {
+      emit_assigned_value(cur_func_->params[index].type, arg, depth);
+      return;
+    }
+    emit_child_expr(arg, expr_precedence(arg) < 2u, depth);
+  }
+
+  void emit_assigned_value(const CType& dst, const CExpr* rhs, uint32_t depth) {
+    if (assignment_needs_x0_cast(dst, rhs)) {
+      emit_ch('(');
+      emit_type(dst);
+      emit_ch(')');
+      emit_child_expr(rhs, expr_precedence(rhs) < 14u, depth);
+      return;
+    }
+    emit_child_expr(rhs, expr_precedence(rhs) < 2u, depth);
+  }
+
+  // `set` must outlive printing of the function body (see print_function).
+  void emit_call_extern_decls(const CFuncAst& func, CallExternSet& set) {
     ExprVisitGuard call_guard;
     for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
       collect_call_extern_expr(set, call_guard, func, func.locals[i].init, 0u);
     }
     collect_call_extern_stmt(set, call_guard, func, func.body, 0u);
+    call_decls_ = &set;
     for (uint32_t i = 0u; i < set.count; ++i) {
-      emit_c("extern uint64_t ");
+      if (set.skip[i]) continue;
+      emit_c("extern ");
+      if (!set.typed[i]) {
+        emit_c("void");
+      } else if (set.ret_types[i].kind == CTYPE_UNKNOWN) {
+        emit_c("uint64_t");
+      } else {
+        emit_type(set.ret_types[i]);
+      }
+      emit_ch(' ');
       emit_sv(set.names[i]);
       emit_c("();\n");
     }
@@ -1565,7 +1774,7 @@ class CPrinter {
     if (d.init) {
       emit_c(" = ");
       const CExpr* init_e = unwrap_cast(d.init, 0u);
-      emit_child_expr(init_e, expr_precedence(init_e) < 2u, 0u);
+      emit_assigned_value(d.type, init_e, 0u);
     }
     emit_ch(';');
     if (!d.comment.empty()) {
@@ -1838,6 +2047,12 @@ class CPrinter {
       }
 
       case CEXPR_CALL: {
+        const bool site_cast = call_site_needs_cast(e);
+        if (site_cast) {
+          emit_c("((");
+          emit_type(e->type);
+          emit_ch(')');
+        }
         if (e->lhs) {
           const CExpr* callee = unwrap_cast(e->lhs, depth + 1u);
           const bool need_p = expr_precedence(callee) < 15u;
@@ -1851,9 +2066,10 @@ class CPrinter {
         for (uint32_t i = 0u; i < e->arg_count; ++i) {
           if (i > 0u) emit_c(", ");
           const CExpr* arg = unwrap_cast(e->args[i], depth + 1u);
-          emit_child_expr(arg, expr_precedence(arg) < 2u, depth);
+          emit_call_arg(e, i, arg, depth);
         }
         emit_ch(')');
+        if (site_cast) emit_ch(')');
         break;
       }
 
@@ -1896,7 +2112,11 @@ class CPrinter {
         const CExpr* r = unwrap_cast(e->rhs, depth + 1u);
         emit_child_expr(l, expr_precedence(l) < 14u, depth);
         emit_c(assign_op_str(static_cast<CAssignOp>(e->op)));
-        emit_child_expr(r, expr_precedence(r) < 2u, depth);
+        if (l && e->op == CASSIGN_EQ) {
+          emit_assigned_value(printed_type(l), r, depth);
+        } else {
+          emit_child_expr(r, expr_precedence(r) < 2u, depth);
+        }
         break;
       }
     }
@@ -1936,7 +2156,11 @@ class CPrinter {
       const CExpr* r = unwrap_cast(init->rhs, depth + 1u);
       emit_child_expr(l, expr_precedence(l) < 14u, depth);
       emit_c(assign_op_str(static_cast<CAssignOp>(init->assign_op)));
-      emit_child_expr(r, expr_precedence(r) < 2u, depth);
+      if (l && init->assign_op == CASSIGN_EQ) {
+        emit_assigned_value(printed_type(l), r, depth);
+      } else {
+        emit_child_expr(r, expr_precedence(r) < 2u, depth);
+      }
     } else if (init->kind == CSTMT_EXPR && init->expr) {
       emit_expr(init->expr, depth + 1u);
     }
@@ -2117,7 +2341,11 @@ class CPrinter {
         const CExpr* r = unwrap_cast(s->rhs, depth + 1u);
         emit_child_expr(l, expr_precedence(l) < 14u, depth);
         emit_c(assign_op_str(static_cast<CAssignOp>(s->assign_op)));
-        emit_child_expr(r, expr_precedence(r) < 2u, depth);
+        if (l && s->assign_op == CASSIGN_EQ) {
+          emit_assigned_value(printed_type(l), r, depth);
+        } else {
+          emit_child_expr(r, expr_precedence(r) < 2u, depth);
+        }
         emit_ch(';');
         emit_trailing_comment(s);
         emit_ch('\n');
@@ -2198,6 +2426,8 @@ class CPrinter {
   uint32_t current_line_ = 1u;
   bool oom_ = false;
   hex::StringView renamed_main_{};
+  const CallExternSet* call_decls_ = nullptr;
+  const CFuncAst* cur_func_ = nullptr;
   bool truncated_ = false;
 };
 

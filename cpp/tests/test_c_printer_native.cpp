@@ -296,20 +296,22 @@ static void test_unk_extern_decls_sorted_by_address() {
       "#include <stdint.h>\n"
       "extern unsigned char unk_FF00[];\n"
       "extern unsigned char unk_10000[];\n"
+      "extern void use();\n"
       "void* uses_globals(void* unk_2000)\n";
   assert(std::strncmp(pr.text, expected_head, std::strlen(expected_head)) == 0);
   assert(!contains(pr.text, "extern unsigned char unk_2000"));
   assert(!contains(pr.text, "extern unsigned char g_40"));
   assert(!contains(pr.text, "extern unsigned char unk_zz"));
-  // The linemap counts the extern lines: the header maps to line 4.
+  // The linemap counts the extern lines: the header maps to line 5.
   const uint32_t ln_hdr = find_line_no(pr.text, "void* uses_globals");
-  assert(ln_hdr == 4u);
+  assert(ln_hdr == 5u);
   assert(linemap_has(pr.linemap, pr.linemap_count, ln_hdr, 0x30000ULL, 0u));
 
-  // Disabled by default: no extern lines.
+  // Disabled by default: no global extern lines. Callees are still declared.
   CPrinterOptions plain;
   CPrintResult pr2 = print_c_function(arena, fn, plain);
-  assert(pr2.ok && !contains(pr2.text, "extern "));
+  assert(pr2.ok && !contains(pr2.text, "extern unsigned char"));
+  assert(contains(pr2.text, "extern void use();\n"));
 }
 
 static void test_truncation_and_exact_fit_boundaries() {
@@ -716,6 +718,91 @@ static void test_call_extern_chained_cast_and_global_local_filters() {
 }
 
 
+// A direct callee is declared from its sites so it never gets C's implicit
+// `int` return; values are converted only where the conversion is exact.
+static void test_direct_call_extern_decls_and_x0_casts() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  const CType vp = CType::ptr_to(CType::void_t());
+  const CType u32p = CType::ptr_to(CType::u(32u));
+  const CType vec = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
+  auto var = [&](const char* n, CType t) { return b.make_var(hex::StringView(n), t); };
+  auto call = [&](const char* n, CType ret, CExpr* arg = nullptr) {
+    CExpr* args[1] = {arg};
+    return b.make_call(hex::StringView(n), arg ? args : nullptr, arg ? 1u : 0u, ret);
+  };
+
+  CDecl params[1] = {b.make_decl("a1", vp, nullptr, {}, 0x4000ULL, 0u, true)};
+  CDecl locals[6] = {
+      b.make_decl("p", vp), b.make_decl("q", u32p), b.make_decl("n", CType::u(64u)),
+      b.make_decl("f", CType::f(32u)), b.make_decl("v", vec), b.make_decl("s", CType::i(32u)),
+  };
+  CStmt* stmts[] = {
+      // sub_A: X0 sites that disagree -> one uint64_t declaration, converted per site.
+      b.make_assign(var("p", vp), call("sub_A", CType::u(64u), b.make_const_int(1u, CType::i(32u)))),
+      b.make_assign(var("q", u32p), call("sub_A", u32p, b.make_const_int(2u, CType::i(32u)))),
+      // sub_F: one FP site -> declared float.
+      b.make_assign(var("f", CType::f(32u)), call("sub_F", CType::f(32u))),
+      // sub_V: FP and X0 sites disagree -> no declaration would read both registers.
+      b.make_assign(var("n", CType::u(64u)), call("sub_V", CType::u(64u))),
+      b.make_assign(var("f", CType::f(32u)), call("sub_V", CType::f(32u))),
+      // sub_Q: a vector return cannot be declared from the site.
+      b.make_assign(var("v", vec), call("sub_Q", vec)),
+      b.make_expr_stmt(call("use_only", CType::void_t())),
+      b.make_expr_stmt(call("__builtin_trap", CType::void_t())),
+      // Register copies between pointer and X0 integer types.
+      b.make_assign(var("p", vp), var("n", CType::u(64u))),
+      b.make_assign(var("n", CType::u(64u)), var("q", u32p)),
+      b.make_assign(var("p", vp), b.make_const_int(1u, CType::i(32u))),
+      // A signed narrower source has no known extension: left unconverted.
+      b.make_assign(var("p", vp), var("s", CType::i(32u))),
+      // A self call is checked against the definition.
+      b.make_expr_stmt(call("self_fn", CType::void_t(), var("n", CType::u(64u)))),
+      b.make_return(nullptr),
+  };
+  CFuncAst fn{};
+  fn.name = "self_fn";
+  fn.ret_type = CType::void_t();
+  fn.params = params;
+  fn.param_count = 1u;
+  fn.locals = locals;
+  fn.local_count = 6u;
+  fn.body = b.make_block(stmts, static_cast<uint32_t>(sizeof(stmts) / sizeof(stmts[0])), 0x4000ULL, 0u);
+
+  CPrinterOptions opts;
+  opts.emit_stdint_header = true;
+  opts.indent_spaces = 4u;
+  CPrintResult pr = print_c_function(arena, fn, opts);
+  assert(pr.ok && !pr.truncated);
+  const char* t = pr.text;
+  // Declarations precede the definition.
+  const char* def = std::strstr(t, "void self_fn(void* a1)\n");
+  assert(def != nullptr);
+  auto declared = [&](const char* name) {
+    const char* hit = std::strstr(t, name);
+    return hit != nullptr && hit < def;
+  };
+  assert(contains(t, "extern uint64_t sub_A();\n") && declared("sub_A"));
+  assert(contains(t, "extern float sub_F();\n"));
+  assert(contains(t, "extern void use_only();\n"));
+  assert(!declared("sub_V"));
+  assert(!declared("sub_Q"));
+  assert(!declared("__builtin_trap"));
+  assert(!declared("extern void self_fn"));
+  assert(contains(t, "p = (void*)sub_A(1);"));
+  assert(contains(t, "q = ((uint32_t*)sub_A(2));"));
+  assert(contains(t, "f = sub_F();"));
+  assert(contains(t, "v = sub_Q();"));
+  assert(contains(t, "p = (void*)n;"));
+  assert(contains(t, "n = (uint64_t)q;"));
+  assert(contains(t, "p = (void*)1;"));
+  assert(contains(t, "p = s;"));
+  assert(contains(t, "self_fn((void*)n);"));
+}
+
 static void test_non_c11_main_signature_renamed_and_valid_main_preserved() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -825,6 +912,7 @@ int main() {
   test_headers_math_stdbool_g_externs_and_trailing_label();
   test_index_and_field_preserve_pointer_casts();
   test_call_extern_chained_cast_and_global_local_filters();
+  test_direct_call_extern_decls_and_x0_casts();
   test_non_c11_main_signature_renamed_and_valid_main_preserved();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;

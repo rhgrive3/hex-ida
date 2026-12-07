@@ -31,6 +31,12 @@ static uint32_t g_checks = 0u;
 
 static constexpr uint64_t kBase = 0x100000ULL;
 
+// The function body, after the header's callee declarations and signature.
+static const char* body_text(const char* text) {
+  const char* open = text ? std::strstr(text, "\n{\n") : nullptr;
+  return open ? open + 3 : nullptr;
+}
+
 static uint8_t g_out_buf1[1024u * 1024u];
 static uint8_t g_out_buf2[1024u * 1024u];
 static uint8_t g_scratch_buf1[2u * 1024u * 1024u];
@@ -201,7 +207,11 @@ static void test_double_proto_call_arg() {
   CHECK(res.text != nullptr);
   CHECK(res.partial_call_count == 0u);
   // Expect call to g(...) with 1 argument (not empty g() and no comma inside g(...)).
-  const char* call_pos = std::strstr(res.text, "g(");
+  const char* body = body_text(res.text);
+  CHECK(body != nullptr);
+  // The direct callee is declared before the function; the call is in the body.
+  CHECK(std::strstr(res.text, "extern ") != nullptr && std::strstr(res.text, " g();\n") != nullptr);
+  const char* call_pos = std::strstr(body, "g(");
   CHECK(call_pos != nullptr);
   const char* close_pos = std::strchr(call_pos, ')');
   CHECK(close_pos != nullptr);
@@ -271,7 +281,9 @@ static void test_gpr2_return_pieces_use_one_proven_call() {
     CHECK(ret.validate.ok);
     CHECK(ret.loss_flags == HEX_DECOMP_LOSS_NONE);
     CHECK(ret.text != nullptr);
-    const char* call = std::strstr(ret.text, "target()");
+    const char* body = body_text(ret.text);
+    CHECK(body != nullptr);
+    const char* call = std::strstr(body, "target()");
     CHECK(call != nullptr && std::strstr(call + 1, "target()") == nullptr);
     CHECK(str_contains(ret.text, ret.text_len, "(uint64_t)"));
     CHECK(str_contains(ret.text, ret.text_len, ">> 64") == test.need_high);
