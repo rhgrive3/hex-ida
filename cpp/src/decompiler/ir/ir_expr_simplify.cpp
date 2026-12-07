@@ -451,6 +451,30 @@ static bool match_mul_shift_chain(
   return false;
 }
 
+static bool has_widened_64bit_mul_chain(const IrInst* insts, uint32_t inst_count,
+                                        uint32_t root,
+                                        bool allow_32bit_outer_second_shift) {
+  const uint32_t r = resolve_copy(insts, inst_count, root);
+  if (r == kNoVal || r >= inst_count) return false;
+  const IrInst& outer = insts[r];
+  if (outer.op != OP_LSR && outer.op != OP_ASR) return false;
+  const uint32_t inner = resolve_copy(insts, inst_count, outer.src0);
+  if (inner == kNoVal || inner >= inst_count) return false;
+  if (insts[inner].op == OP_MUL) {
+    return outer.width == 64u && insts[inner].width == 64u;
+  }
+  if (insts[inner].op == OP_LSR || insts[inner].op == OP_ASR) {
+    const uint32_t mul_id = resolve_copy(insts, inst_count, insts[inner].src0);
+    if (mul_id == kNoVal || mul_id >= inst_count || insts[mul_id].op != OP_MUL) {
+      return false;
+    }
+    const bool outer_ok =
+        outer.width == 64u || (allow_32bit_outer_second_shift && outer.width == 32u);
+    return outer_ok && insts[inner].width == 64u && insts[mul_id].width == 64u;
+  }
+  return false;
+}
+
 // -----------------------------------------------------------------------------
 // MBA Sub-DAG Extraction & Materialization
 // -----------------------------------------------------------------------------
@@ -1232,6 +1256,7 @@ bool match_magic_div_mod(
       //             or directly OP_ADD(hi_mul, x) with post_shift == 0
       uint32_t add_candidate = main_term;
       uint32_t add_high = kNoVal;
+      uint32_t add_other = kNoVal;
       uint32_t extra_post_shift = 0u;
       if (insts[main_term].op == OP_ASR) {
         uint64_t ps = 0ULL;
@@ -1248,12 +1273,19 @@ bool match_magic_div_mod(
         const uint32_t a0 = resolve_copy(insts, inst_count, insts[add_candidate].src0);
         const uint32_t a1 = resolve_copy(insts, inst_count, insts[add_candidate].src1);
         uint32_t hi_node = kNoVal;
-        if (a1 == sign_var) hi_node = a0;
-        else if (a0 == sign_var) hi_node = a1;
+        uint32_t other_node = kNoVal;
+        if (a1 == sign_var) {
+          hi_node = a0;
+          other_node = a1;
+        } else if (a0 == sign_var) {
+          hi_node = a1;
+          other_node = a0;
+        }
         if (hi_node != kNoVal &&
             match_mul_shift_chain(insts, inst_count, hi_node, &raw_var, &magic, &total_shift, &is_asr, &mul_subop)) {
           add_x_fixup = true;
           add_high = hi_node;
+          add_other = other_node;
           total_shift += extra_post_shift;
         }
       }
@@ -1334,23 +1366,40 @@ bool match_magic_div_mod(
             }
           } else if (sign_w == 64u && ins.width == 64u &&
                      mul_subop == kMulSubopSmulh && total_shift <= 63u) {
+            const uint32_t raw_id = resolve_copy(insts, inst_count, raw_var);
+            const bool sext_operand_ok = !was_sext ||
+                (add_x_fixup
+                     ? (sign_var == raw_id && add_other == raw_id)
+                     : (sign_var == raw_id || sign_var == main_term));
             bool valid_smulh_shift = false;
-            if (add_x_fixup) {
-              // The add-x proof requires adding SMULH(x, M) directly to x (zero
-              // pre-add shift) and then applying an arithmetic right shift.
-              valid_smulh_shift =
-                  total_shift == extra_post_shift &&
-                  add_high < inst_count &&
-                  insts[add_high].op == OP_MUL &&
-                  insts[add_high].subop == kMulSubopSmulh &&
-                  insts[add_high].width == 64u &&
-                  insts[add_candidate].width == 64u &&
-                  (extra_post_shift == 0u ||
-                   (insts[main_term].op == OP_ASR && insts[main_term].width == 64u));
-            } else {
-              valid_smulh_shift =
-                  insts[main_term].width == 64u &&
-                  (total_shift == 0u || (is_asr && insts[main_term].op == OP_ASR));
+            if (sext_operand_ok) {
+              if (add_x_fixup) {
+                // The add-x proof requires adding SMULH(x, M) directly to x (zero
+                // pre-add shift) and then applying an arithmetic right shift.
+                valid_smulh_shift =
+                    total_shift == extra_post_shift &&
+                    add_high < inst_count &&
+                    insts[add_high].op == OP_MUL &&
+                    insts[add_high].subop == kMulSubopSmulh &&
+                    insts[add_high].width == 64u &&
+                    insts[add_candidate].width == 64u &&
+                    (extra_post_shift == 0u ||
+                     (insts[main_term].op == OP_ASR && insts[main_term].width == 64u));
+              } else if (total_shift == 0u) {
+                valid_smulh_shift =
+                    insts[main_term].op == OP_MUL &&
+                    insts[main_term].subop == kMulSubopSmulh &&
+                    insts[main_term].width == 64u;
+              } else {
+                const uint32_t smulh_id = resolve_copy(insts, inst_count, insts[main_term].src0);
+                valid_smulh_shift =
+                    insts[main_term].width == 64u &&
+                    is_asr && insts[main_term].op == OP_ASR &&
+                    smulh_id != kNoVal && smulh_id < inst_count &&
+                    insts[smulh_id].op == OP_MUL &&
+                    insts[smulh_id].subop == kMulSubopSmulh &&
+                    insts[smulh_id].width == 64u;
+              }
             }
             const int64_t magic_s = static_cast<int64_t>(magic);
             uint64_t C = 0ULL;
@@ -1415,16 +1464,20 @@ bool match_magic_div_mod(
           return false;
         }
         if (ins.width != 32u || insts[add_id].width != 32u ||
-            half.width != 32u || insts[diff_id].width != 32u) {
+            half.width != 32u || insts[diff_id].width != 32u ||
+            !has_widened_64bit_mul_chain(insts, inst_count, t_node, false)) {
           return false;
         }
         bool was_sext = false;
         bool was_zext = false;
         const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, &was_sext, &was_zext);
-        if (base_x != x_node && raw_var != x_node) return false;
         const uint32_t r_id = resolve_copy(insts, inst_count, raw_var);
         const bool zext_from_u32 = r_id != kNoVal && r_id < inst_count &&
             insts[r_id].op == OP_ZEXT && insts[r_id].imm >= 1ULL && insts[r_id].imm <= 32ULL;
+        const bool narrow_zext = zext_from_u32 && insts[r_id].imm < 32ULL;
+        if (narrow_zext ? (r_id != x_node) : (base_x != x_node && r_id != x_node && raw_var != x_node)) {
+          return false;
+        }
         const bool proven_u32 = !was_sext &&
             (zext_from_u32 ||
              (was_zext && base_x != kNoVal && base_x < inst_count && insts[base_x].width <= 32u) ||
@@ -1464,7 +1517,8 @@ bool match_magic_div_mod(
       bool was_sext = false;
       bool was_zext = false;
       const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, &was_sext, &was_zext);
-      if (mul_subop == kMulSubopNormal && !is_asr && total_shift >= 32u && total_shift <= 63u) {
+      if (mul_subop == kMulSubopNormal && !is_asr && total_shift >= 32u && total_shift <= 63u &&
+          has_widened_64bit_mul_chain(insts, inst_count, inst_idx, true)) {
         const uint32_t r_id = resolve_copy(insts, inst_count, raw_var);
         // A ZEXT records its source width in imm (e.g. UMULL/UMADDL zero-extend
         // the low 32 bits of a 64-bit register), which bounds the dividend.
