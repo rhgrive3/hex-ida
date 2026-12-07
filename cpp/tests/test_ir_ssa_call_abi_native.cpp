@@ -3004,6 +3004,60 @@ static void test_fp_return_excludes_clobbered_x0() {
     CHECK(!b.fn.ret_abi_ambiguous);
   }
 
+  // A common post-join D0 definition is not a missing predecessor value.
+  {
+    const uint32_t prog[] = {
+        0xB4000040u,  // cbz x0, -> 2
+        enc_bl(16),   // optional known double g()
+        0x1E6E1000u,  // shared fmov d0, #1.0
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+      out->ret_fp_bits = 64u;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.has_ret_val && b.fn.ret_is_fp && b.fn.ret_width == 64u);
+    CHECK(!b.fn.ret_abi_ambiguous);
+  }
+
+  // An untouched entry X0 on one arm may genuinely return the integer
+  // parameter. A D0 store on that arm is observable scratch, not a mixed
+  // FP return, and must not invalidate the authoritative GP-return arm.
+  {
+    const uint32_t prog[] = {
+        0xB4000060u,  // cbz x0, -> 3
+        enc_bl(16),   // known int g()
+        0x14000003u,  // b -> 5
+        0x1E6E1000u,  // fmov d0, #1.0
+        0xFD000020u,  // str d0, [x1]
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.has_ret_val && !b.fn.ret_is_fp && !b.fn.ret_abi_ambiguous);
+  }
+
   // 11. Positive (PRRT_kwDOTzQT387Ai9U1): variadic prototype `double g(int, ...)` where
   //     wrapper stores d0 and returns d0 + d0 (must keep fadd d0, d0, d0 in final C, NOT x0).
   //     Also test return-only prototype (has_args=false, has_return=true) and Swift-throws

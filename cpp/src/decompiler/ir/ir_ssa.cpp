@@ -5833,7 +5833,7 @@ HexStatus build_arm64_ssa(
       // architectural return bank. Unknown or mixed call-return evidence
       // must not be hidden by a shared epilogue.
       auto classify_joined_x0 = [&](uint32_t root, uint32_t b) -> uint8_t {
-        constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u;
+        constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u, kUnwrittenFp = 8u;
         // Track the corresponding D0 value through each predecessor, not
         // just the set of X0 leaves. An untouched entry parameter is not a
         // competing GP result when its own path explicitly defines D0.
@@ -5858,6 +5858,9 @@ HexStatus build_arm64_ssa(
               (fp.width != 32u && fp.width != 64u) ||
               (fp.vec_arrangement != ARR_NONE && fp.vec_arrangement != ARR_1D)) return false;
           if (fp.op == OP_PARAM || fp.op == OP_PHI) return false;
+          // A scalar used as store/call/other observable scratch is not
+          // independent evidence of a return on this predecessor.
+          if ((non_flag_used[id >> 5u] & (1u << (id & 31u))) != 0u) return false;
           if (fp.op == OP_CALL_CLOBBER)
             return fp.src0 < out->num_insts && call_ret_is_scalar_fp &&
                    call_ret_is_scalar_fp[fp.src0] != 0u && fp.imm == 0u;
@@ -5896,6 +5899,10 @@ HexStatus build_arm64_ssa(
                     const PhiArg& p = out->phi_args[fp.phi_off + n];
                     if (p.pred_blk == arm.pred_blk) { fp_arm = p.val; break; }
                   }
+                } else if (fp.op != OP_PHI) {
+                  // A non-PHI definition reaching the shared RET is common
+                  // to these arms (including a new epilogue definition).
+                  fp_arm = peer;
                 }
               }
               push(arm.val, fp_arm);
@@ -5904,7 +5911,9 @@ HexStatus build_arm64_ssa(
           }
           if (v.op == OP_PARAM && v.reg_class == REG_CLASS_GP && v.imm == 0u &&
               explicit_fp(peer)) {
-            evidence |= kFp;
+            // An unchanged incoming X0 plus scalar D0 is merely compatible
+            // with FP. It is not proof against a known GP-returning arm.
+            evidence |= kUnwrittenFp;
             continue;
           }
           if (v.op == OP_CALL || v.op == OP_ICALL) {
@@ -5924,8 +5933,12 @@ HexStatus build_arm64_ssa(
         }
         // Existing non-joined rules still handle local scalar scratch.
         if (!saw_phi) return 0u;
-        if ((evidence & kAmbiguous) || evidence == (kGp | kFp) || !evidence) return kAmbiguous;
-        return evidence;
+        if ((evidence & kAmbiguous) || (evidence & (kGp | kFp)) == (kGp | kFp) ||
+            !evidence) return kAmbiguous;
+        if (evidence & kFp) return kFp;
+        if (evidence & kGp) return kGp;
+        // Only tentative evidence: retain existing local scratch heuristics.
+        return 0u;
       };
       // Check all reachable TERM_RET blocks for ambiguous unprototyped call GP/FP
       // returns independently of all_x0_scratch, so an earlier definite X0 return
