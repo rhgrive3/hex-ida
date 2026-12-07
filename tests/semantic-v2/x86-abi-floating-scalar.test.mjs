@@ -165,3 +165,15 @@ test('Microsoft x64 keeps pointers and integer spellings in integer registers an
   }
   assert.deepEqual(classifyMicrosoftX64CallReturn({ callPrototype: { returnType:'f64 *' } }), { reg:'rax', bits:64 });
 });
+
+
+test('explicit scalar return metadata overrides inherited floating hint', () => {
+  for (const [call, fn] of [[classifySysVAMD64CallReturn, classifySysVAMD64FunctionReturn], [classifyMicrosoftX64CallReturn, classifyMicrosoftX64FunctionReturn]]) {
+    const prototype = { returnType:'double', floating:true };
+    for (const options of [{returnType:'int',returnClass:'integer',returnBits:32}, {returnType:'int',returnClass:'integer',returnBits:32,floating:false}]) {
+      assert.equal(call({callPrototype:prototype}, options).reg, 'rax');
+      assert.equal(fn({functionPrototype:prototype,...options}).reg, 'rax');
+    }
+    assert.equal(call({callPrototype:prototype}).reg, 'xmm0');
+  }
+});

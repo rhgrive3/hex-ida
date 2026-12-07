@@ -77,3 +77,16 @@ test('EMMS/FEMMS rejected prefixes cannot become exact decoder summaries', async
     session.close();
   }
 });
+
+
+test('AAPCS64 complex return uses two FP lanes without redundant HFA flag', async () => {
+  const { classifyAAPCS64CallReturn, classifyAAPCS64FunctionReturn } = await import('../js/targets/abi/aapcs64-core.js');
+  for (const [type, bits] of [['float',32], ['double',64], ['long double',128]]) {
+    const prototype = { returnType:type+' _Complex', returnBits:bits*2, returnAggregate:{ bits:bits*2, bytes:bits/4, members:[{type,bits,bytes:bits/8,byteOffset:0},{type,bits,bytes:bits/8,byteOffset:bits/8}] } };
+    for (const result of [classifyAAPCS64CallReturn({callPrototype:prototype}), classifyAAPCS64FunctionReturn({functionPrototype:prototype})]) {
+      assert.deepEqual(result.regs, ['v0','v1']);
+      assert.equal(result.elementBits, bits);
+    }
+    assert.equal(classifyAAPCS64CallReturn({callPrototype:{...prototype,hfa:false}}).partial,true);
+  }
+});

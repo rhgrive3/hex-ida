@@ -335,7 +335,10 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   // `__m256*` spellings are 256-bit vectors, not 128-bit or integer scalars.
   const typeAndClass = `${type} ${abiClass}`;
   const vector = !isPointerType && (prototype?.vector === true || /vector|simd|sse|__m128|__m256|__m512/.test(typeAndClass));
-  const floating = !isPointerType && (vector || prototype.floating === true || options.floating === true || FLOATING_SCALAR_TYPE_RE.test(typeAndClass));
+  const overrideTypeClass = [options.returnType, options.returnClass].filter(value => typeof value === 'string' && value.trim()).join(' ').toLowerCase();
+  const floating = !isPointerType && (vector || options.floating === true
+    || FLOATING_SCALAR_TYPE_RE.test(overrideTypeClass || `${type} ${abiClass}`)
+    || (!overrideTypeClass && options.floating !== false && prototype.floating === true));
   // A call-site options.returnBits is a return-width override with the same
   // authority as options.returnType/returnClass (#5636): it must outrank the
   // prototype's own (possibly stale/coarser) width metadata, matching the

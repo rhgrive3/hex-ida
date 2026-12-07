@@ -754,7 +754,10 @@ function classifyReturn(prototype, options = {}) {
     return { reg:pieces[0]?.reg || null, regs:Array.from(new Set(pieces.map((piece) => piece.reg))), pieces, bits:returnBits, bytes:physicalBytes, aggregate:true };
   }
   const vector = !isPointerType && (prototype.vector === true || options.vector === true || /vector|simd|sse|__m(?:128|256|512)/.test(`${type} ${abiClass}`));
-  const floating = !isPointerType && (vector || prototype.floating === true || options.floating === true || FLOATING_SCALAR_TYPE_RE.test(`${type} ${abiClass}`));
+  const overrideTypeClass = [options.returnType, options.returnClass].filter(value => typeof value === 'string' && value.trim()).join(' ').toLowerCase();
+  const floating = !isPointerType && (vector || options.floating === true
+    || FLOATING_SCALAR_TYPE_RE.test(overrideTypeClass || `${type} ${abiClass}`)
+    || (!overrideTypeClass && options.floating !== false && prototype.floating === true));
   const rawBits = Number(options.returnBits ?? prototype.returnBits ?? prototype.bits ?? (isPointerType ? pointerBits : typeBits(type, vector ? 128 : 64, pointerBits)));
   const saneBits = Number.isSafeInteger(rawBits) && rawBits > 0 ? rawBits : 64;
   if (vector && saneBits > 128) {
