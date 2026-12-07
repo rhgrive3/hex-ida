@@ -1171,8 +1171,14 @@ export function buildValues(model, opts) {
         }
         return snapshot;
       };
-      emit(dst, node('bin', { op: base === 'smulh' ? 'smulh' : 'umulh',
-        a: highOperand(insn.ops[1], A()), b: highOperand(insn.ops[2], B()) }));
+      const mulHighA = highOperand(insn.ops[1], A());
+      const mulHighB = highOperand(insn.ops[2], B());
+      const mulHigh = node('bin', { op: base === 'smulh' ? 'smulh' : 'umulh', a: mulHighA, b: mulHighB });
+      if (dst && dst !== 'zr' &&
+          (dependsOnRegOrCall(mulHighA, dst) || dependsOnRegOrCall(mulHighB, dst))) {
+        mulHigh.selfClobberedInput = true;
+      }
+      emit(dst, mulHigh);
       // SMULH did not write these source registers. Keep their original
       // producer attached even when an overwritten address dependency would
       // otherwise evict a load and discard its provenance.
@@ -1660,6 +1666,7 @@ function soloMagic(n) {
   // here when the full signed dividend is proven nonnegative by UXTW.
   if (n.op === 'sar') {
     const u = (n.bits || 64) === 64 ? unwrapShift(n) : null;
+    if (u?.inner?.selfClobberedInput) return null;
     const hi = u && directPositiveSignedHigh(u.inner);
     if (!hi) return null;
     // An eager rewrite may make both the quotient and a later correction
@@ -1941,6 +1948,7 @@ function asMagicDivision(inner, shift, op) {
   }
   const hi = magicHigh(core);
   if (hi) {
+    if (core.selfClobberedInput) return null;
     // New full-width snapshots only admit the direct signed path below,
     // whose width and rounding are proved. Do not extend the weaker
     // unsigned or add-self recognizers to a previously unreachable shape.
