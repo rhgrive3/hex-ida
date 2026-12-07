@@ -299,6 +299,58 @@ async function checkExplorerRestoration(page, browserName, viewportName) {
   }
 }
 
+async function checkVirtualListResize(page, prefix) {
+  const candidates = await page.evaluate(async () => {
+    const { VirtualList, h } = await import('/js/ui/primitives.js');
+    const settleLayout = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const results = [];
+    for (const length of [500, 20000]) {
+      const list = new VirtualList({
+        items: { length, itemAt: index => index },
+        rowHeight: 64,
+        renderRow: item => h('button', '', String(item)),
+      });
+      try {
+        list.root.style.minHeight = '0';
+        list.root.style.height = '240px';
+        document.querySelector('.product-ui-ready').append(list.root);
+        list.root.scrollTop = 6400;
+        // Render at the original size; resizing must not require another scroll.
+        list.render();
+        await settleLayout();
+        const beforeScroll = list.root.scrollTop;
+        const beforeTopRow = Number(list.window.children[0]?.dataset.virtualIndex);
+        list.root.style.height = '720px';
+        await settleLayout();
+        const viewportBottom = list.root.getBoundingClientRect().top + list.root.clientTop + list.root.clientHeight;
+        const rowBottom = list.window.lastElementChild.getBoundingClientRect().bottom;
+        const afterTopRow = Number(list.window.children[0]?.dataset.virtualIndex);
+        const scrollPreserved = length * 64 <= 1_000_000
+          ? list.root.scrollTop === beforeScroll && beforeScroll > 0
+          : Math.abs(list.root.scrollTop - beforeScroll) <= 2 && list.root.scrollTop > 0;
+        const topRowPreserved = Number.isInteger(beforeTopRow)
+          && Math.abs(afterTopRow - beforeTopRow) <= (length * 64 <= 1_000_000 ? 0 : 1);
+        results.push({
+          length,
+          gap: Math.max(0, viewportBottom - rowBottom),
+          scrollPreserved,
+          topRowPreserved,
+          mountedRows: list.window.childElementCount,
+        });
+      } finally {
+        list.dispose();
+        list.root.remove();
+      }
+    }
+    return results;
+  });
+  for (const { length, gap, scrollPreserved, topRowPreserved, mountedRows } of candidates) {
+    check(`${prefix}: resized ${length}-row virtual list fills viewport without scrolling`,
+      gap <= 1 && scrollPreserved && topRowPreserved && mountedRows <= 25,
+      `gap=${gap}px, scrollPreserved=${scrollPreserved}, topRowPreserved=${topRowPreserved}, mountedRows=${mountedRows}`);
+  }
+}
+
 async function checkViewport(browserType, browserName, viewportName, width, height, baseUrl, screenshots = false) {
   const browser = await launchableOr(browserName, () => browserType.launch({ args: browserName === 'chromium' ? ['--no-sandbox'] : [] }));
   if (!browser) return;
@@ -341,6 +393,7 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
     await page.waitForTimeout(350);
     await closeTransient(page);
     await checkUiRootContract(page, browserName, viewportName);
+    if (viewportName === 'desktop') await checkVirtualListResize(page, browserName + '/' + viewportName);
 
     /*
      * Code first. The landing state is the workbench with its compact
