@@ -150,6 +150,7 @@ struct SsaBuildOptions {
   static constexpr uint32_t kCallArgRootVecShift = 32u;
   struct SsaCallArgRootInfo {
     bool proto_known = false;
+    bool ret_proto_known = false;
     bool is_variadic = false;
     uint64_t reg_mask = 0ULL;
     uint64_t ret_reg_mask = 0ULL;

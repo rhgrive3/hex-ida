@@ -1188,6 +1188,9 @@ static HexStatus mark_proven_callee_saved_spills(
     if (sp_table.has_offset(root)) {
       val_escaped[root] = 1u;
       escaped_offs[num_escaped_offs++] = sp_table.offset_of(root);
+      // An escaped stack pointer with unknown access extent can be an interior
+      // pointer used with negative or positive displacement; keep all slots observable.
+      has_dynamic_sp_escape = true;
       return;
     }
     // Unwrap pure value-forwarding nodes (COPY, SELECT, PHI) so a union of a
@@ -1201,6 +1204,7 @@ static HexStatus mark_proven_callee_saved_spills(
       const uint32_t v = ms.worklist[--sp_w];
       if (sp_table.has_offset(v)) {
         escaped_offs[num_escaped_offs++] = sp_table.offset_of(v);
+        has_dynamic_sp_escape = true;
         continue;
       }
       const IrInst& vi = fn.insts[v];
@@ -5621,14 +5625,16 @@ HexStatus build_arm64_ssa(
       // evidence, and shared calls are never re-scanned per TERM_RET block.
       uint8_t* call_fp_ret_clobbered_x0 =
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
-      uint8_t* call_proto_known =
+      uint8_t* call_ret_proto_known =
+          hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+      uint8_t* call_ret_is_scalar_fp =
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       uint8_t* call_has_gp_use_arr =
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       uint32_t* live_non_ret = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
       uint32_t* live_work = arena.alloc<uint32_t>(out->num_insts > 0u ? out->num_insts : 1u);
-      if (call_fp_ret_clobbered_x0 && call_proto_known && call_has_gp_use_arr &&
-          live_non_ret && live_work) {
+      if (call_fp_ret_clobbered_x0 && call_ret_proto_known && call_ret_is_scalar_fp &&
+          call_has_gp_use_arr && live_non_ret && live_work) {
         uint32_t lw_head = 0u, lw_tail = 0u;
         auto push_live = [&](uint32_t id) {
           if (id >= out->num_insts) return;
@@ -5733,13 +5739,17 @@ HexStatus build_arm64_ssa(
               SsaBuildOptions::SsaCallArgRootInfo info{};
               const uint64_t target = (ci.op == OP_CALL) ? ci.imm : 0ULL;
               if (out->call_arg_roots_v2(out->call_arg_roots_user, i, target, &info) &&
-                  info.proto_known) {
-                call_proto_known[i] = 1u;
-                const bool has_fp_ret =
-                    ((info.ret_reg_mask >> SsaBuildOptions::kCallArgRootVecShift) & 0xFULL) != 0ULL;
+                  info.ret_proto_known) {
+                call_ret_proto_known[i] = 1u;
+                const uint64_t fp_ret_mask =
+                    (info.ret_reg_mask >> SsaBuildOptions::kCallArgRootVecShift) & 0xFFULL;
+                const bool has_fp_ret = (fp_ret_mask & 0xFULL) != 0ULL;
                 const bool has_gp_ret = (info.ret_reg_mask & 1ULL) != 0ULL;
                 if (has_fp_ret && !has_gp_ret && call_has_gp_use[i] == 0u) {
                   call_fp_ret_clobbered_x0[i] = 1u;
+                }
+                if (fp_ret_mask == 1ULL && !has_gp_ret) {
+                  call_ret_is_scalar_fp[i] = 1u;
                 }
                 continue;
               }
@@ -5782,9 +5792,11 @@ HexStatus build_arm64_ssa(
         }
         return false;
       };
-      for (uint32_t b = 0u; b < nb && all_x0_scratch; ++b) {
+      // Check all reachable TERM_RET blocks for ambiguous unprototyped call GP/FP
+      // returns independently of all_x0_scratch, so an earlier definite X0 return
+      // never hides ambiguity in a later return block.
+      for (uint32_t b = 0u; b < nb; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
-        has_ret = true;
         uint32_t x0_id = out->terms[b].val;
         for (uint32_t hop = 0u; x0_id < out->num_insts && hop < 64u; ++hop) {
           if (out->insts[x0_id].op != OP_COPY) break;
@@ -5793,7 +5805,7 @@ HexStatus build_arm64_ssa(
         if (x0_id < out->num_insts &&
             (out->insts[x0_id].op == OP_CALL || out->insts[x0_id].op == OP_ICALL) &&
             call_fp_ret_clobbered_x0 && call_fp_ret_clobbered_x0[x0_id] == 0u &&
-            (!call_proto_known || call_proto_known[x0_id] == 0u) &&
+            (!call_ret_proto_known || call_ret_proto_known[x0_id] == 0u) &&
             (!call_has_gp_use_arr || call_has_gp_use_arr[x0_id] == 0u)) {
           bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[b], x0_id);
           for (uint32_t k = 0u; k < 3u && !fp_reaches_ret; ++k) {
@@ -5801,7 +5813,18 @@ HexStatus build_arm64_ssa(
           }
           if (fp_reaches_ret) {
             out->ret_abi_ambiguous = true;
+            all_x0_scratch = false;
+            break;
           }
+        }
+      }
+      for (uint32_t b = 0u; b < nb && all_x0_scratch; ++b) {
+        if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+        has_ret = true;
+        uint32_t x0_id = out->terms[b].val;
+        for (uint32_t hop = 0u; x0_id < out->num_insts && hop < 64u; ++hop) {
+          if (out->insts[x0_id].op != OP_COPY) break;
+          x0_id = out->insts[x0_id].src0;
         }
         const bool is_unwritten = (x0_id >= out->num_insts) ||
             (out->insts[x0_id].op == OP_PARAM) ||
@@ -5840,9 +5863,10 @@ HexStatus build_arm64_ssa(
             const IrInst& ins = out->insts[id];
             if (ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_FULL &&
                 ins.reg_class == REG_CLASS_VEC && ins.imm >= 1u && ins.imm <= 3u) {
-              const bool used = (((non_ret_used[id >> 5u] >> (id & 31u)) & 1u) != 0u) ||
-                                (((flag_used[id >> 5u] >> (id & 31u)) & 1u) != 0u);
-              if (used) return true;
+              if (!call_ret_is_scalar_fp || ins.src0 >= out->num_insts ||
+                  call_ret_is_scalar_fp[ins.src0] == 0u) {
+                return true;
+              }
               continue;
             }
             if (ins.op == OP_COPY) {

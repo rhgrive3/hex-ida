@@ -2344,9 +2344,9 @@ static void test_entry_sp_narrowing_offsets() {
 
 static void test_sp_escape_select_and_cold_noreturn_saves() {
   const uint32_t ldr_x20_x20 = 0xF9400000u | (20u << 5u) | 20u;  // ldr x20, [x20]
-  // 1. Positive: std::string SSO csel(non_sp, sp+32) must NOT trigger global
-  //    has_dynamic_sp_escape; prologue stp x20, x19 at [sp, #0] (strictly below sp+32)
-  //    still gets IR_MEM_CALLEE_SPILL.
+  // 1. Negative (MUST FAIL CLOSED - interior pointer / backwards access):
+  //    [sp, #0] spill + CSEL(x0, sp + 32) passed to BL helper must keep [sp, #0]
+  //    observable because the callee may access earlier bytes via negative displacement.
   {
     const uint32_t prog[] = {
         0xD10103FFu,                        // 0: sub sp, sp, #64
@@ -2364,7 +2364,9 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
-    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 2u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_FRAME_RECORD) == 0u);
     CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
@@ -2545,7 +2547,7 @@ static void test_fp_return_excludes_clobbered_x0() {
     CHECK(!b.fn.has_ret_val);
   }
 
-  // 3. Positive: double caller with FP-returning bl followed by live fmov x8, d0; str x8, [x19]; fadd d0, d0, d0; ret.
+  // 3. Positive: double caller with scalar FP-returning bl followed by live fmov x8, d0; str x8, [x19]; fadd d0, d0, d0; ret.
   {
     const uint32_t prog[] = {
         enc_bl(16),   // 0: bl fp_fn
@@ -2555,7 +2557,18 @@ static void test_fp_return_excludes_clobbered_x0() {
         enc_ret(),    // 4: ret
     };
     Built b;
-    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = (1ULL << SsaBuildOptions::kCallArgRootVecShift);  // scalar d0
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
     CHECK(b.fn.ret_is_fp && b.fn.ret_width == 64u);
   }
 
@@ -2607,6 +2620,7 @@ static void test_fp_return_excludes_clobbered_x0() {
     opts.preserve_unprototyped_call_args = true;
     opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
       out->proto_known = true;
+      out->ret_proto_known = true;
       out->ret_reg_mask = 1ULL;  // x0 GP return
       return true;
     };
@@ -2636,6 +2650,7 @@ static void test_fp_return_excludes_clobbered_x0() {
     opts.preserve_unprototyped_call_args = true;
     opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
       out->proto_known = true;
+      out->ret_proto_known = true;
       out->ret_reg_mask = (1ULL << SsaBuildOptions::kCallArgRootVecShift);  // d0 FP return
       return true;
     };
@@ -2643,6 +2658,85 @@ static void test_fp_return_excludes_clobbered_x0() {
                                        kBase, &opts, &b_fp.fn) == HEX_OK);
     CHECK(b_fp.fn.has_ret_val && b_fp.fn.ret_is_fp && b_fp.fn.ret_width == 64u);
     CHECK(!b_fp.fn.ret_abi_ambiguous);
+  }
+
+  // 8. Negative (MUST FAIL CLOSED): HFA forwarding wrapper using only s0 while preserving s1
+  //    untouched (`bl pair; fmov s8, s0; str s8, [x19]; fadd s0, s0, s0; ret`) must NOT
+  //    collapse to scalar float when pair's return is not known to be scalar!
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // 0: bl pair
+        0x1E204008u,  // 1: fmov s8, s0
+        0xBD000268u,  // 2: str s8, [x19]
+        0x1E202800u,  // 3: fadd s0, s0, s0
+        enc_ret(),    // 4: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(!b.fn.ret_is_fp);
+  }
+
+  // 9. Negative (MUST FAIL CLOSED): args-only prototype (has_args=true, has_return=false)
+  //    with `BL g; FADD D0, D0, D0; RET` through actual decompile_arm64_ir_v2 resolver
+  //    must NOT bypass the ambiguous-return guard!
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // 0: bl g
+        0x1E602800u,  // 1: fadd d0, d0, d0
+        enc_ret(),    // 2: ret
+    };
+    TypeDesc arg0 = t_int("int64_t", 64u);
+    ProtoEntry pe{};
+    pe.target = bl_target(0u, 16);
+    pe.proto = make_proto(&arg0, 1u);
+    pe.proto.has_return = false;  // args-only declaration!
+    ProtoTable pt{&pe, 1u, 0u};
+    SsaCallProtoLookup lookup{resolve_proto, &pt};
+
+    hex::Arena out_arena, scratch_arena;
+    static uint8_t out_buf[262144];
+    out_arena.init_fixed(out_buf, sizeof(out_buf));
+    scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+    IrV2Inputs in{};
+    in.words = prog;
+    in.word_count = sizeof(prog) / sizeof(prog[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+    CHECK(st == HEX_ERR_UNSUPPORTED);
+  }
+
+  // 10. Negative (MUST FAIL CLOSED): definite X0 return block + ambiguous call-FP return block
+  //     must report ret_abi_ambiguous in BOTH block orders!
+  {
+    // Order A: definite X0 return first, ambiguous call-FP return second.
+    const uint32_t prog_a[] = {
+        0xB4000060u,  // 0: cbz x0, +12 (-> 3: ambig)
+        enc_movz(0u, 1u),  // 1: mov x0, #1
+        enc_ret(),    // 2: ret (definite X0)
+        enc_bl(16),   // 3: bl g
+        0x1E602800u,  // 4: fadd d0, d0, d0
+        enc_ret(),    // 5: ret (ambiguous)
+    };
+    Built ba;
+    build_unproto(ba, prog_a, sizeof(prog_a) / sizeof(prog_a[0]), true);
+    CHECK(ba.fn.ret_abi_ambiguous);
+
+    // Order B: ambiguous call-FP return first, definite X0 return second.
+    const uint32_t prog_b[] = {
+        0xB4000080u,  // 0: cbz x0, +16 (-> 4: def)
+        enc_bl(16),   // 1: bl g
+        0x1E602800u,  // 2: fadd d0, d0, d0
+        enc_ret(),    // 3: ret (ambiguous)
+        enc_movz(0u, 1u),  // 4: mov x0, #1
+        enc_ret(),    // 5: ret (definite X0)
+    };
+    Built bb;
+    build_unproto(bb, prog_b, sizeof(prog_b) / sizeof(prog_b[0]), true);
+    CHECK(bb.fn.ret_abi_ambiguous);
   }
 }
 

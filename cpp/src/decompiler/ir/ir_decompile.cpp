@@ -241,8 +241,10 @@ static bool resolve_call_arg_roots_v2(void* user,
   const uint64_t fp_bits =
       static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
   out->reg_mask = gp_bits | fp_bits;
-  if (proto.has_return && !mat.partial && !mat.uses_x8_sret &&
-      !mat.ret.is_aggregate && !mat.ret.swift_throws) {
+  if (proto.has_return && !proto.caller_inferred && !mat.partial && !mat.uses_x8_sret &&
+      !mat.ret.is_aggregate && !mat.ret.swift_throws &&
+      mat.ret.kind != hex::decomp::ir::CallReturnKind::UNKNOWN) {
+    out->ret_proto_known = true;
     if (mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR2 &&
         mat.ret.reg_count == 2u &&
         mat.ret.regs[1].bank == hex::abi::RegBank::GP &&
