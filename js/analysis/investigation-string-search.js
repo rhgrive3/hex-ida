@@ -16,6 +16,14 @@ function toInteger(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
 }
 
+function sameRegion(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return toInteger(a.vmAddr) === toInteger(b.vmAddr)
+    && toInteger(a.fileOffset ?? a.foff) === toInteger(b.fileOffset ?? b.foff)
+    && toInteger(a.size) === toInteger(b.size);
+}
+
 function scanOrder(region) {
   const section = String(region.section || region.name || '');
   if (region.cstrings || /cstring|ustring|string|objc_methname|swift5_reflstr/i.test(section)) return 0;
@@ -34,7 +42,9 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
     const offset = toInteger(region.fileOffset ?? region.foff);
     const size = toInteger(region.size);
     const pos = toInteger(covered.get(region)) ?? 0n;
-    if (start != null && offset != null && size != null && size > pos) targets.push({ region, start, offset, size, pos, resumed: pos > 0n });
+    if (start != null && offset != null && size != null && size > pos) {
+      targets.push({ region, start, offset, size, pos, initialPos: pos > 0n ? pos : null, resumed: pos > 0n });
+    }
   }
   targets.sort((a, b) => scanOrder(a.region) - scanOrder(b.region));
   const recorded = new Set(rows.map(row => `${row.addr}:${row.text}`));
@@ -112,16 +122,22 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
         if (!match) continue;
         const score = match.score * (goal.persistenceDirection === 'input'
           ? restoreEvidenceWeight(goal, normalizeIdentifierBoundaries(entry.text)) : 1);
-        ranked.push({ score, row:{ addr:entry.address, text:entry.text,
-          byteLength:entry.byteLength, region:target.region } });
+        const clippedByBoundary = target.initialPos != null
+          && off < target.initialPos
+          && off + BigInt(entry.byteLength) > target.initialPos;
+        ranked.push({
+          score,
+          clippedByBoundary,
+          row:{ addr:entry.address, text:entry.text, byteLength:entry.byteLength, region:target.region },
+        });
       }
       retain();
     }
     if (!advanced) break;
   }
   const recoveredByAddr = new Map();
-  for (const { row } of ranked) {
-    if (row.addr == null) continue;
+  for (const { row, clippedByBoundary } of ranked) {
+    if (!clippedByBoundary || row.addr == null) continue;
     const list = recoveredByAddr.get(row.addr);
     if (list) list.push(row);
     else recoveredByAddr.set(row.addr, [row]);
@@ -130,7 +146,10 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
     if (!prev || prev.addr == null || typeof prev.text !== 'string') return true;
     const replacements = recoveredByAddr.get(prev.addr);
     if (!replacements) return true;
-    return !replacements.some((full) => full.text.length > prev.text.length && full.text.startsWith(prev.text));
+    return !replacements.some((full) =>
+      sameRegion(prev.region, full.region)
+      && full.text.length > prev.text.length
+      && full.text.startsWith(prev.text));
   });
   const result = [...baseRows, ...ranked.map(x => x.row)];
   for (const key of Reflect.ownKeys(rows)) {

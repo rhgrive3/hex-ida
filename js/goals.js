@@ -1152,26 +1152,90 @@ export function normalizeIdentifierBoundaries(text) {
     .replace(IDENT_ACRONYM_RE, '$1 $2');
 }
 
-function mapAvoidSpansToNormalized(s, rawSpans) {
-  if (!rawSpans || !rawSpans.length) return [];
-  const posMap = new Array(s.length);
+const UNICODE_MARK_OR_JAMO_RE = /[\p{M}\u1160-\u11FF\uD7B0-\uD7FF]/u;
+const UNICODE_LOWER_OR_NUM_RE = /[\p{Ll}\p{N}]/u;
+const UNICODE_UPPER_RE = /\p{Lu}/u;
+const UNICODE_LOWER_RE = /\p{Ll}/u;
+
+function mapSpansToNfc(s, rawSpans) {
+  const nfc = s.normalize('NFC');
+  if (nfc === s) return { nfc, spans: rawSpans };
+  const startMap = new Array(s.length);
+  const endMap = new Array(s.length);
   let outLen = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (i > 0 && c >= 65 && c <= 90) {
-      const prev = s.charCodeAt(i - 1);
-      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
-      const prevLowerOrDigit = (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57);
-      const prevUpper = prev >= 65 && prev <= 90;
-      const nextLower = next >= 97 && next <= 122;
-      if (prevLowerOrDigit || (prevUpper && nextLower)) outLen++;
+  let i = 0;
+  while (i < s.length) {
+    let j = i + ((s.codePointAt(i) ?? 0) > 0xffff ? 2 : 1);
+    while (j < s.length) {
+      const cp = s.codePointAt(j) ?? 0;
+      const step = cp > 0xffff ? 2 : 1;
+      const ch = s.slice(j, j + step);
+      if (!UNICODE_MARK_OR_JAMO_RE.test(ch)) break;
+      j += step;
     }
-    posMap[i] = outLen;
-    outLen++;
+    const clusterNfcLen = s.slice(i, j).normalize('NFC').length;
+    for (let k = i; k < j; k++) {
+      startMap[k] = outLen;
+      endMap[k] = outLen + clusterNfcLen;
+    }
+    outLen += clusterNfcLen;
+    i = j;
   }
-  const mapped = [];
+  const spans = [];
   for (const [lo, hi] of rawSpans) {
     if (lo < hi && lo >= 0 && hi <= s.length) {
+      spans.push([startMap[lo], endMap[hi - 1]]);
+    }
+  }
+  return { nfc, spans };
+}
+
+function mapAvoidSpansToNormalized(s, rawSpans) {
+  if (!rawSpans || !rawSpans.length) return [];
+  const isNonAscii = NON_ASCII_RE.test(s);
+  const { nfc: base, spans: baseSpans } = isNonAscii ? mapSpansToNfc(s, rawSpans) : { nfc: s, spans: rawSpans };
+  if (!baseSpans.length) return [];
+  const posMap = new Array(base.length);
+  let outLen = 0;
+  if (isNonAscii) {
+    let i = 0;
+    let prevCh = '';
+    while (i < base.length) {
+      const cp = base.codePointAt(i) ?? 0;
+      const step = cp > 0xffff ? 2 : 1;
+      const ch = base.slice(i, i + step);
+      if (i > 0 && UNICODE_UPPER_RE.test(ch)) {
+        const nextIdx = i + step;
+        const nextCh = nextIdx < base.length
+          ? base.slice(nextIdx, nextIdx + ((base.codePointAt(nextIdx) ?? 0) > 0xffff ? 2 : 1))
+          : '';
+        if (UNICODE_LOWER_OR_NUM_RE.test(prevCh) || (UNICODE_UPPER_RE.test(prevCh) && UNICODE_LOWER_RE.test(nextCh))) {
+          outLen++;
+        }
+      }
+      for (let k = 0; k < step; k++) posMap[i + k] = outLen + k;
+      outLen += step;
+      prevCh = ch;
+      i += step;
+    }
+  } else {
+    for (let i = 0; i < base.length; i++) {
+      const c = base.charCodeAt(i);
+      if (i > 0 && c >= 65 && c <= 90) {
+        const prev = base.charCodeAt(i - 1);
+        const next = i + 1 < base.length ? base.charCodeAt(i + 1) : 0;
+        const prevLowerOrDigit = (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57);
+        const prevUpper = prev >= 65 && prev <= 90;
+        const nextLower = next >= 97 && next <= 122;
+        if (prevLowerOrDigit || (prevUpper && nextLower)) outLen++;
+      }
+      posMap[i] = outLen;
+      outLen++;
+    }
+  }
+  const mapped = [];
+  for (const [lo, hi] of baseSpans) {
+    if (lo < hi && lo >= 0 && hi <= base.length) {
       mapped.push([posMap[lo], posMap[hi - 1] + 1]);
     }
   }

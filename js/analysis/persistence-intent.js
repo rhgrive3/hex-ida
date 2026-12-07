@@ -7,13 +7,16 @@ const ARTIFACT = /\b(?:saved|save[ -]?(?:file|data|state|game)|serialized|serial
 const SURFACE = /\b(?:dialog|modal|menu|button|widget|screen|status|label|tooltip|caption|viewport|preview|validat(?:e|es|ed|ion|ing)|error|debug|report|log|format|printer)\b|ダイアログ|ボタン|プレビュー|検証|エラー|ログ/i;
 const NON_SUBJECT = /^(?:a|an|the|and|or|of|to|from|in|on|at|for|with|without|when|where|what|how|into|not|exclude|save|saved|store|persist|resume|restore|restores|loading|load|read|decode|apply|disk|file|files|セーブ)$/i;
 const PRESENTATION_REQUEST = /\b(?:show|display|report|list|preview|check|validate|verify|explain)\b|表示|一覧|プレビュー|検証|説明/i;
-const NEGATED_AUX = /(?:(?:do|does|did|is|are|was|were|has|have|had|can|could|will|would|shall|should|may|might|must|need)\s+not|cannot|(?:do|does|did|is|are|was|were|has|have|had|could|would|should|might|must|need)n['\u2019]t|(?:can|won|shan)['\u2019]t|never|avoid|without)/i;
+const NEGATED_AUX = /(?:(?:do|does|did|is|are|was|were|has|have|had|can|could|will|would|shall|should|may|might|must|need)\s+not|cannot|(?:do|does|did|is|are|was|were|has|have|had|could|would|should|might|must|need)n't|(?:can|won|shan)'t|never|avoid|without)/i;
 const INPUT_ACTION_WORD = /(?:(?:re)?load(?:ed|ing)?|restor(?:e|ed|ing)|resum(?:e|ed|ing)|rehydrat(?:e|ed|ing)|deseriali[sz](?:e|ed|ing)|unmarshal(?:led|ling)?)/i;
 const NEGATED_INPUT = new RegExp(
-  `\\b${NEGATED_AUX.source}\\s+(?:[a-z]+\\s+){0,2}${INPUT_ACTION_WORD.source}\\b|(?:復元|ロード)(?:しない|せず)`,
+  `\\b${NEGATED_AUX.source}\\s+(?:[a-z]+\\s+){0,4}${INPUT_ACTION_WORD.source}\\b|(?:復元|ロード)(?:しない|せず)`,
   'i',
 );
-const TAIL_EXCLUSION = /(?:[,;.!?–—]\s*|\s+(?:and|but)\s+)(?:not\b|without\b|exclud(?:e|es|ing)\b|rather than\b|do not\b|don't\b|never\b|avoid\b)|\s+(?:not\b|without\b|exclud(?:e|es|ing)\b|rather than\b)|(?:、|。|\s)(?:ただし|除く)/gi;
+const TAIL_EXCLUSION = new RegExp(
+  `(?:[,;.!?–—]\\s*|\\s+(?:and|but)\\s+)(?:not\\b|exclud(?:e|es|ing)\\b|rather than\\b|(?:${NEGATED_AUX.source})\\b)|\\s+(?:not\\b|without\\b|exclud(?:e|es|ing)\\b|rather than\\b)|(?:、|。|\\s)(?:ただし|除く)`,
+  'gi',
+);
 const CONDITIONAL_START = /^\s*(?:if\b|unless\b|provided that\b|in case\b)/i;
 
 export const PERSISTENCE_INPUT_TERMS = Object.freeze([INPUT]);
@@ -24,8 +27,14 @@ function maskQuotedNames(text) {
 }
 
 /** @param {string} text */
+function normalizeStructuralText(text) {
+  return maskQuotedNames(text).replace(/\u2019/g, "'");
+}
+
+/** @param {string} text */
 function hasAffirmativeRestore(text) {
-  const structural = maskQuotedNames(text);
+  if (!ARTIFACT.test(text)) return false;
+  const structural = normalizeStructuralText(text);
   // A conditional preamble is not itself a request. Look for the action
   // in the main clause; an artifact may be named in either clause.
   let main = structural;
@@ -40,18 +49,23 @@ function hasAffirmativeRestore(text) {
       main = main.slice(0, trailingConditional.index);
     }
   }
-  if (NEGATED_INPUT.test(main.replace(/\uFFFC/g, ' '))) return false;
-  const action = INPUT.exec(main);
-  if (!action || !ARTIFACT.test(text)) return false;
-  const presentation = PRESENTATION_REQUEST.exec(main);
-  return !presentation || presentation.index > action.index;
+  const withoutParentheticals = main.replace(/,[^,;\n]{1,40},/g, ' ');
+  const clauses = withoutParentheticals.split(/[;,]+|\b(?:but|yet|however|whereas)\b/i);
+  for (const clause of clauses) {
+    if (NEGATED_INPUT.test(clause.replace(/\uFFFC/g, ' '))) continue;
+    const action = INPUT.exec(clause);
+    if (!action) continue;
+    const presentation = PRESENTATION_REQUEST.exec(clause);
+    if (!presentation || presentation.index > action.index) return true;
+  }
+  return false;
 }
 
 /** @param {string} text */
 export function affirmativeRestorePhrase(text) {
   // Only remove an exclusion after a complete affirmative request.
   // In particular, bare "never"/"do not" inside a name are not delimiters.
-  for (const match of maskQuotedNames(text).matchAll(TAIL_EXCLUSION)) {
+  for (const match of normalizeStructuralText(text).matchAll(TAIL_EXCLUSION)) {
     const prefix = text.slice(0, match.index);
     if (hasAffirmativeRestore(prefix)) return prefix;
   }

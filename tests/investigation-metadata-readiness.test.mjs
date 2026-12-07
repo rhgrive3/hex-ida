@@ -264,6 +264,35 @@ test('resumed string search recovers strings straddling the initial coverage bou
   assert.ok(out.some(row => row.addr === map.vmAddr + 35n && row.text === 'alt-encoding'));
 });
 
+test('resumed string search only replaces clipped prefix in the same mapped region', async () => {
+  const regionA = region(0x10000n, 0x400n, 128, '.rodata');
+  const regionB = region(0x10000n, 0x800n, 128, '.rodata');
+  const literal = 'calibration receipt';
+  const bufA = new Uint8Array(128);
+  bufA.set(Buffer.from(literal), 35);
+  const bufB = new Uint8Array(128);
+  bufB.set(Buffer.from('calib\0'), 35);
+  const coverage = new Map([[regionA, 40n], [regionB, 128n]]);
+  const rows = [
+    { addr: regionA.vmAddr + 35n, text: 'calib', byteLength: 5, region: regionA },
+    { addr: regionB.vmAddr + 35n, text: 'calib', byteLength: 5, region: regionB },
+  ];
+  const out = await searchInvestigationStrings({
+    goal: compileGoal('"calibration receipt"').goal,
+    rows,
+    regions: [regionA, regionB],
+    covered: coverage,
+    checkCurrent() {},
+    read: async (addr, length) => {
+      const from = Number(addr - regionA.vmAddr);
+      return { fileOffset: regionA.fileOffset + BigInt(from), bytes: bufA.slice(from, from + length) };
+    },
+  });
+  assert.ok(out.some(row => row.region === regionA && row.addr === regionA.vmAddr + 35n && row.text === literal));
+  assert.ok(!out.some(row => row.region === regionA && row.text === 'calib'));
+  assert.ok(out.some(row => row.region === regionB && row.addr === regionB.vmAddr + 35n && row.text === 'calib'));
+});
+
 
 test('pin identity distinguishes same text preset and free-form compiled goals', () => {
   const phrase = 'where cooldown is checked';

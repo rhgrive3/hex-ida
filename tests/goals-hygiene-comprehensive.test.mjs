@@ -299,3 +299,14 @@ test('#9927: 5-char token boundary in findExtraTermMatches accepts -es plurals w
   assert.ok(matchText(matchGoal, 'matches'), '5-char ch-stem + -es plural must match');
   assert.equal(matchText(matchGoal, 'matchesup'), null, 'non-boundary suffix after matches must not match');
 });
+
+test('NFC and NFD inputs produce identical matchText results when valid terms follow avoided spans', () => {
+  const hp = goalFromPreset('hp');
+  const nfcText = 'R\u00e9sum\u00e9 healthCheckHP';
+  const nfdText = 'Re\u0301sume\u0301 healthCheckHP';
+  assert.equal(nfcText.normalize('NFC'), nfdText.normalize('NFC'));
+  const nfcHit = matchText(hp, nfcText);
+  const nfdHit = matchText(hp, nfdText);
+  assert.ok(nfcHit, 'NFC input must match trailing HP');
+  assert.deepEqual(nfdHit, nfcHit, 'NFD input must produce identical matchText result to NFC');
+});

@@ -471,3 +471,48 @@ test('Bug #10.5: ARM64 Japanese memText has no double から and no extra space 
   assert.doesNotMatch(res.summary, /から.*から/);
   assert.doesNotMatch(res.summary, /） 読み込み/);
 });
+
+test('groupSites + shared validator preserve multi-site function membership and exclude unrelated changeSites', async () => {
+  const { groupSites } = await import('../js/pinpoint/location-function.js');
+  const { validatedLocationSiteAddresses } = await import('../js/ui/function-analysis-presentation.js');
+  const program = {
+    functionStartOf(addr) {
+      if (addr >= 0x1000n && addr < 0x1100n) return 0x1000n;
+      if (addr >= 0x2000n && addr < 0x2100n) return 0x2000n;
+      return null;
+    },
+  };
+  const grouped = groupSites([
+    { addr: 0x1004n, kind: 'load' },
+    { addr: 0x1008n, kind: 'store' },
+    { addr: 0x2004n, kind: 'store' },
+  ], program, null, null);
+  const top = {
+    kind: 'location',
+    sites: grouped,
+    shapeSites: [0x1008n],
+  };
+  assert.deepEqual(validatedLocationSiteAddresses(top), [0x1000n]);
+  const pin = {
+    kind: 'location',
+    verdict: 'ambiguous',
+    top,
+    changeSites: grouped,
+  };
+  assert.equal(pinpointMatchesAddress(pin, 0x1000n), true);
+  assert.equal(pinpointMatchesAddress(pin, 0x2000n), false);
+  const matched = buildGoalCandidateSummary({
+    program: {},
+    functionAddr: 0x1000n,
+    goal: { id: 'hp', label: 'HP' },
+    pinpoint: pin,
+  });
+  const unrelated = buildGoalCandidateSummary({
+    program: {},
+    functionAddr: 0x2000n,
+    goal: { id: 'hp', label: 'HP' },
+    pinpoint: pin,
+  });
+  assert.equal(matched.verdict, 'ambiguous');
+  assert.equal(unrelated.verdict, null);
+});
