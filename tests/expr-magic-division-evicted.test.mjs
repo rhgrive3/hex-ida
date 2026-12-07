@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import '../js/words.js';
 import { buildSemanticModel } from '../js/blocks.js';
-import { buildValues, render } from '../js/expr.js';
+import { buildValues, diagnoseDirectSignedDivision, render } from '../js/expr.js';
 import { decompile as decompileLegacy, decompiledText } from '../js/decompile-legacy.js';
 
 function modelOf(lines) {
@@ -716,4 +716,81 @@ test('pure 64-bit arithmetic over sealed call or load carriers pins once and fol
   ]);
   assert.equal((sealedLoad.match(/\*\(uint64 \*\)\(x19\)/g) || []).length, 1, sealedLoad);
   assert.match(sealedLoad, /\*\(uint64 \*\)\(x19\);[\s\S]*\*\(uint64 \*\)\(x21\) = x20;[\s\S]*\/ 19\b.*-.*>> 63\b/, sealedLoad);
+});
+
+test('self-overwriting SMULH over a mutable register does not fold subsequent ASR/sign-fix to divide the overwritten result', () => {
+  const c = (lines, name = 'synthetic_self_clobber_smulh') =>
+    decompiledText(decompileLegacy(modelOf([...lines, 'ret']), { addr: 0x100000n, name }));
+
+  // After a branch join, x8 is a mutable register (not an immutable arg).
+  // `smulh x8, x8, x9` overwrites x8 with the high product (20 for input 190).
+  // Folding the trailing shift(s) to `(int64_t)(x8) / 19` would divide 20/19 = 1 instead of 10.
+  const joinSelfAsr = c([
+    'cbz x1, #0x10000c', 'mov x8, x0', 'b #0x100010', 'add x8, x0, #1',
+    ...SIGNED_19, 'smulh x8, x8, x9', 'str x8, [x1]', 'str x8, [x2]', 'asr x0, x8, #1',
+  ]);
+  assert.doesNotMatch(joinSelfAsr, /\/ 19\b/, joinSelfAsr);
+  assert.match(joinSelfAsr, /x8 = smulh\(x8,[\s\S]*return \(int64_t\)\(x8\) >> 1;/, joinSelfAsr);
+
+  const joinSelfSignFix = c([
+    'cbz x1, #0x10000c', 'mov x8, x0', 'b #0x100010', 'add x8, x0, #1',
+    ...SIGNED_19, 'smulh x8, x8, x9', 'str x8, [x1]', 'str x8, [x2]',
+    'asr x26, x8, #1', 'add x0, x26, x8, lsr #63',
+  ]);
+  assert.doesNotMatch(joinSelfSignFix, /\/ 19\b/, joinSelfSignFix);
+  assert.match(joinSelfSignFix, /x8 = smulh\(x8,[\s\S]*>> 1[\s\S]*>> 63/, joinSelfSignFix);
+
+  const joinAddSelfSignFix = c([
+    'cbz x1, #0x10000c', 'mov x8, x0', 'b #0x100010', 'add x8, x0, #2',
+    'add x8, x8, #1', ...SIGNED_19, 'smulh x8, x8, x9', 'str x8, [x1]', 'str x8, [x2]',
+    'asr x26, x8, #1', 'add x0, x26, x8, lsr #63',
+  ]);
+  assert.doesNotMatch(joinAddSelfSignFix, /\/ 19\b/, joinAddSelfSignFix);
+
+  // Immutable parameter `a1` (`x0`) is still safe when `smulh x0, x0, x9` writes `x0`.
+  const argSelfSignFix = c([
+    ...SIGNED_19, 'smulh x0, x0, x9', 'str x0, [x1]', 'str x0, [x2]',
+    'asr x26, x0, #1', 'add x0, x26, x0, lsr #63',
+  ]);
+  assert.match(argSelfSignFix, /return \(int64_t\)\(a1\) \/ 19;/, argSelfSignFix);
+});
+
+test('diagnoseDirectSignedDivision distinguishes self-clobbered SMULH from rounding-bound failures', () => {
+  const mkNode = (selfClobberedInput) => {
+    const smulh = {
+      k: 'bin',
+      op: 'smulh',
+      a: { k: 'reg', reg: 'x8', bits: 64 },
+      b: { k: 'const', v: 0x1af286bca1af286cn, bits: 64 },
+      bits: 64,
+      ...(selfClobberedInput ? { selfClobberedInput: true } : {}),
+    };
+    const sar = { k: 'bin', op: 'sar', a: smulh, b: { k: 'const', v: 1n, bits: 64 }, bits: 64 };
+    const signFixAdd = {
+      k: 'bin',
+      op: 'add',
+      a: sar,
+      b: { k: 'bin', op: 'shr', a: smulh, b: { k: 'const', v: 63n, bits: 64 }, bits: 64 },
+      bits: 64,
+    };
+    return { sar, signFixAdd };
+  };
+
+  const unmarked = mkNode(false);
+  assert.equal(diagnoseDirectSignedDivision(unmarked.sar), null);
+  assert.equal(diagnoseDirectSignedDivision(unmarked.signFixAdd), null);
+
+  const marked = mkNode(true);
+  assert.doesNotMatch(render(marked.sar), /\/ 19\b/);
+  assert.doesNotMatch(render(marked.signFixAdd), /\/ 19\b/);
+  assert.deepEqual(diagnoseDirectSignedDivision(marked.sar), {
+    divisor: 19n,
+    reason: 'self-clobbered-input',
+    carrierKind: 'opaque/effectful',
+  });
+  assert.deepEqual(diagnoseDirectSignedDivision(marked.signFixAdd), {
+    divisor: 19n,
+    reason: 'self-clobbered-input',
+    carrierKind: 'opaque/effectful',
+  });
 });
