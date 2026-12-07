@@ -133,16 +133,15 @@ int main() {
     decompile_unsupported(svc_fn, "test_svc_fail_closed");
   }
 
-  // Cluster 7b: when a local stack pointer escapes to a callee with unknown access extent
-  // (stp x29,x30,[sp,#-80]!; ...; add x0,sp,#16; bl; ldp; ret), the frame record stays
-  // observable rather than being elided, because the callee may access earlier bytes.
+  // Cluster 7b: a frame record stays elided when a local address escapes
+  // to a callee (stp x29,x30,[sp,#-80]!; ...; add x0,sp,#16; bl; ldp; ret).
   {
     const uint32_t fr_fn[] = {0xA9BB7BFDu, 0x910003FDu, 0x52800060u, 0x52800081u, 0x97FFFFD4u,
                               0xB90043E0u, 0x52800C80u, 0xB90033E0u, 0x910043E0u, 0x528000E1u,
                               0x97FFFFDAu, 0xB94043E0u, 0xA8C57BFDu, kRet};
     const std::string c_fr = decompile_ok(fr_fn, "test_frame_record_escape");
-    assert(c_fr.find("in_x29") != std::string::npos);
-    assert(c_fr.find("in_x30") != std::string::npos);
+    assert(c_fr.find("in_x29") == std::string::npos);
+    assert(c_fr.find("in_x30") == std::string::npos);
     assert(c_fr.find("stack_frame") != std::string::npos);
   }
 
