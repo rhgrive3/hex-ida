@@ -153,13 +153,13 @@ WO-2 の統合列車でだけコミットします（R0 だけは WO-2 の統合
 
 - **G-GOLDEN**（`tools/validation/golden-rebaseline-gate.mjs`）: `tests/fixtures/decomp-golden/manifest.json` が変わった PR は、`tests/fixtures/decomp-golden/CHANGE.json`（変更前と変更後の指標、関数ごとの理由）が必須。全体のバイト数が 15% 以上減る、`clang` の通過数が減る、どれかの関数に宣言のない名前が増える、のどれかなら失敗。
 - **G-RECOMPILE**（`.github/workflows/decompiler-quality.yml`、ファイルの追加は WO-2 経由）: exact SHA でコーパスを測り、前回の main より、成功率・`clang` 通過率・宣言のない名前・空の本体・re-exec 一致率のどれかが悪くなったら失敗。結果を artifact に出し、run ID を台帳に書く。
-- **G-JSDECOMP**（`tools/validation/js-decompiler-freeze.mjs`）: `js/decompiler/**` の行数の合計を基準値と比べ、増えたら失敗。
+- JS の行数制限は 2026-12-07 に廃止。行数による実装制約は設けず、G-GOLDEN・G-RECOMPILE による品質評価を維持する。
 - `golden-snapshot --verify` と `tests/decompiler/ir-shadow-gate.test.mjs` を、WO-2 のテスト登録表 `tests/registry/wo1.json` に入れる。
 
 ### 4.5 Q 段の受け入れ
 
 - 5,000 関数のコーパスで、旧経路（R 段の後の main）の数字が台帳にある（run ID 付き）。
-- G-GOLDEN、G-RECOMPILE、G-JSDECOMP が PR の前に走り、わざと悪くした PR（テスト用）で失敗することを確かめた記録がある。
+- G-GOLDEN、G-RECOMPILE が PR の前に走り、わざと悪くした PR（テスト用）で失敗することを確かめた記録がある。
 
 ---
 
