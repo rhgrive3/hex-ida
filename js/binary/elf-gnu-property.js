@@ -1,6 +1,5 @@
 import { ByteView } from './reader.js';
-import { ELF_MAX_PARTIAL_WARNINGS } from './elf-budget.js';
-import { markELFMetadataPartial } from './elf-budget.js';
+import { ELF_MAX_PARTIAL_WARNINGS, markELFMetadataPartial } from './elf-budget.js';
 
 export const PT_GNU_PROPERTY = 0x6474e553;
 export const NT_GNU_PROPERTY_TYPE_0 = 5;

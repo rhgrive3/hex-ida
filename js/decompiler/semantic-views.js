@@ -356,15 +356,16 @@ function sameCommittedFieldLocation(left, right) {
   return sameLocationBase(left.base, right.base);
 }
 
+const isMemoryBarrier = (inst) => inst.op === OP.STORE || inst.op === OP.CALL || inst.op === OP.UNKNOWN;
+
 function hasBarrierAfterStore(block, store) {
   const insts = block?.insts || [];
   const storeIdx = insts.indexOf(store);
   const storeRow = Number(store.row);
   return insts.some((inst, idx) => {
-    if (inst === store) return false;
+    if (inst === store || !isMemoryBarrier(inst)) return false;
     const instRow = Number(inst.row);
-    const isAfter = instRow > storeRow || (instRow === storeRow && storeIdx >= 0 && idx > storeIdx);
-    return isAfter && (inst.op === OP.CALL || inst.op === OP.UNKNOWN || inst.op === OP.STORE);
+    return instRow > storeRow || (instRow === storeRow && storeIdx >= 0 && idx > storeIdx);
   });
 }
 
@@ -399,14 +400,10 @@ function projectCommittedPhiSnapshots(ir, writer) {
       || Number(first.args?.[0]?.value?.bits ?? 0) || null;
     const phiBits = Number(phi.dst.bits || 0);
     if (viewBits && phiBits > viewBits) {
-      const uses = (Array.isArray(phi.dst.uses) ? phi.dst.uses : []).filter((use) =>
-        (use?.args || []).some((arg) => arg?.value === phi.dst)
-        || (use?.incoming || []).some((edge) => edge?.value === phi.dst)
-        || use?.conditionValue === phi.dst
-        || use?.returnTargetValue === phi.dst
-        || use?.addr?.base === phi.dst
-        || use?.addr?.index === phi.dst);
-      if (!uses.length || !uses.every((use) => use?.op === OP.MOV && use.sub === 'trunc' && Number(use.dst?.bits || 0) <= viewBits)) continue;
+      const uses = (Array.isArray(phi.dst.uses) ? phi.dst.uses : []).filter((u) =>
+        (u?.args || []).some((a) => a?.value === phi.dst) || (u?.incoming || []).some((e) => e?.value === phi.dst)
+        || u?.conditionValue === phi.dst || u?.returnTargetValue === phi.dst || u?.addr?.base === phi.dst || u?.addr?.index === phi.dst);
+      if (!uses.length || !uses.every((u) => u?.op === OP.MOV && u.sub === 'trunc' && Number(u.dst?.bits || 0) <= viewBits)) continue;
     }
     performView(ir, writer, phi, 'project-committed-phi-snapshot', phi.dst, phi.dst,
       [...phi.incoming.map(edge => edge.value), ...stores.map(store => store.args[0].value)], stores,
@@ -419,19 +416,8 @@ function projectCommittedPhiSnapshots(ir, writer) {
       committedLocationKey: first.loc.key,
       committedViewBits: viewBits,
     };
-    for (const incoming of phi.incoming || []) {
-      const uses = incoming?.value?.uses;
-      if (Array.isArray(uses) && uses.includes(phi)) {
-        incoming.value.uses = uses.filter((use) => use !== phi);
-      }
-    }
-    phi.incoming = [];
-    phi.op = OP.LOAD;
-    phi.sub = null;
-    phi.loc = first.loc;
-    phi.addr = first.addr ?? null;
-    phi.reachingStore = null;
-    phi.memUse = null;
+    for (const incoming of phi.incoming || []) detachUse(incoming?.value, phi);
+    Object.assign(phi, { incoming: [], op: OP.LOAD, sub: null, loc: first.loc, addr: first.addr ?? null, reachingStore: null, memUse: null });
     });
   }
   return ir;
@@ -455,13 +441,7 @@ function projectCommittedSnapshotViews(ir, writer) {
     performView(ir, writer, inst, 'project-committed-snapshot-view', source, inst.dst,
       [source], [snapshot], [ir.blocks[inst.block]], () => {
     detachUse(source, inst);
-    inst.op = OP.LOAD;
-    inst.sub = null;
-    inst.args = [];
-    inst.loc = snapshot.loc;
-    inst.addr = snapshot.addr ?? null;
-    inst.reachingStore = null;
-    inst.memUse = null;
+    Object.assign(inst, { op: OP.LOAD, sub: null, args: [], loc: snapshot.loc, addr: snapshot.addr ?? null, reachingStore: null, memUse: null });
     inst.extra = {
       ...(inst.extra ?? {}),
       compatOriginalOp: OP.MOV,
@@ -483,54 +463,45 @@ function projectCommittedSnapshotViews(ir, writer) {
  * collapsing register/cast provenance (which would break threshold evidence).
  */
 function projectCommittedComparisonViews(ir, writer) {
-  // The last preceding memory barrier is the only possible attached-store
-  // witness. Index once per block instead of walking every comparison prefix.
+  // Index the last preceding memory barrier once per block (O(N) per block).
   const blockIndices = new Map();
   const indexBlock = (block) => {
     let entry = blockIndices.get(block);
     if (entry) return entry;
-    const positions = new Map();
-    const preceding = [];
+    const positions = new Map(), preceding = [];
     let barrier = null;
     for (const inst of block.insts || []) {
       if (!positions.has(inst)) positions.set(inst, preceding.length);
       preceding.push(barrier);
-      if (inst.op === OP.STORE || inst.op === OP.CALL || inst.op === OP.UNKNOWN) barrier = inst;
+      if (isMemoryBarrier(inst)) barrier = inst;
     }
-    entry = {positions, preceding};
-    blockIndices.set(block, entry);
+    blockIndices.set(block, entry = { positions, preceding });
     return entry;
   };
   for (const cmp of ir?.instructions || []) {
     if (cmp.op !== OP.CMP || cmp.row == null) continue;
     const block = ir.blocks?.[cmp.block];
     if (!block) continue;
-    const insts = block.insts || [];
-    const {positions, preceding} = indexBlock(block);
+    const insts = block.insts || [], cmpRow = Number(cmp.row);
+    const { positions, preceding } = indexBlock(block);
     const cmpPos = positions.get(cmp) ?? -1;
     for (let index = 0; index < (cmp.args?.length ?? 0); index++) {
       const value = cmp.args[index]?.value;
       if (!value) continue;
+      const matchesStore = (s) => s?.op === OP.STORE && s.loc?.kind !== MK.UNKNOWN
+        && s.row != null && Number(s.row) < cmpRow && sameExactView(s.args?.[0]?.value, value);
       let store = null;
       if (cmpPos >= 0) {
-        const candidate = preceding[cmpPos];
-        if (candidate?.op === OP.STORE && candidate.loc?.kind !== MK.UNKNOWN &&
-            candidate.row != null && sameExactView(candidate.args?.[0]?.value, value)) store = candidate;
-      } else for (let pos = insts.length - 1; pos >= 0; pos--) {
-        const inst = insts[pos];
-        if (cmpPos < 0 && !(Number(inst.row) < Number(cmp.row))) continue;
-        if (inst.op === OP.STORE && inst.loc?.kind !== MK.UNKNOWN
-            && inst.row != null && sameExactView(inst.args?.[0]?.value, value)) {
-          store = inst;
-          break;
+        if (matchesStore(preceding[cmpPos])) store = preceding[cmpPos];
+      } else {
+        for (const inst of insts) {
+          if (matchesStore(inst) && (!store || Number(inst.row) > Number(store.row))) store = inst;
         }
-        if (cmpPos >= 0 && (inst.op === OP.STORE || inst.op === OP.CALL || inst.op === OP.UNKNOWN)) break;
+        if (store && insts.some((c) => Number(c.row) > Number(store.row) && Number(c.row) < cmpRow && isMemoryBarrier(c))) {
+          store = null;
+        }
       }
       if (!store) continue;
-      // Detached comparison records retain the original row-based barrier rule.
-      if (cmpPos < 0 && insts.some((candidate) =>
-        Number(candidate.row) > Number(store.row) && Number(candidate.row) < Number(cmp.row)
-        && (candidate.op === OP.STORE || candidate.op === OP.CALL || candidate.op === OP.UNKNOWN))) continue;
       performView(ir, writer, cmp, 'project-committed-comparison-view', value, store.args[0].value,
         [value, store.args[0].value], [store], [block], () => {
         replaceArgValue(cmp, index, store.args[0].value);

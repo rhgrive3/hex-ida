@@ -8,6 +8,22 @@
  */
 
 const BRACELESS_HEAD_RE = /^\s*(?:\}\s*)?(?:else\s+if|if|while|for)\s*\(.*\)\s*$|^\s*(?:\}\s*)?(?:else|do)\s*$/;
+function isCommentOnlyText(t) {
+  let i = 0;
+  while (i < t.length) {
+    while (i < t.length && t.charCodeAt(i) <= 32) i++;
+    if (i >= t.length) return true;
+    if (t[i] === '/' && t[i + 1] === '/') return true;
+    if (t[i] === '/' && t[i + 1] === '*') {
+      const end = t.indexOf('*/', i + 2);
+      if (end < 0) return false;
+      i = end + 2;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
 // Path compression skips monotonically removed/blank/comment records without
 // rescanning long dead prefixes. Each cached link points strictly backwards.
 function makeBracelessHeadCheck(list) {
@@ -16,24 +32,17 @@ function makeBracelessHeadCheck(list) {
     let p = idx - 1;
     while (p >= 0) {
       if (links[p] !== -2) { p = links[p]; continue; }
-      const prev = list[p];
-      const t = (prev?.code || '').trim();
-      if (prev && !prev.removed && !prev.blank && t && !t.startsWith('//') && !/^\/\*[\s\S]*\*\/$/.test(t)) break;
+      const prev = list[p], t = (prev?.code || '').trim();
+      if (prev && !prev.removed && !prev.blank && !isCommentOnlyText(t)) break;
       links[p] = p - 1;
       p--;
     }
-    let q = idx - 1;
-    while (q > p) {
-      const next = links[q];
-      links[q] = p;
-      q = next;
-    }
+    for (let q = idx - 1; q > p; ) { const next = links[q]; links[q] = p; q = next; }
     return p >= 0 && BRACELESS_HEAD_RE.test((list[p].code || '').trim());
   };
 }
 const LABEL_RE = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*)\s*:\s*$/;
 const CONTROL_KW_RE = /^\s*(?:goto|break|continue|case|default|return)\b/;
-const RETURN_KW_RE = /^return\b/;
 const CALL_SKIP_KWS = new Set([
   'if', 'else', 'while', 'for', 'switch', 'return', 'sizeof', 'typeof', '_Alignof',
 ]);
@@ -199,37 +208,24 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
   let isPureExpr = isPureExprFallback;
   let overBudgetStep = null;
 
+  const declMap = locals instanceof Map ? locals : (locals?.decls instanceof Map ? locals.decls : null);
   if (locals instanceof Set) {
     isLocal = (name) => locals.has(name);
-  } else if (locals instanceof Map) {
-    declRecs = new Set();
-    for (const d of locals.values()) {
-      if (d && d.rec) declRecs.add(d.rec);
-    }
-    isLocal = (name) => locals.has(name) && !locals.get(name)?.removed;
+  } else if (declMap) {
+    declRecs = locals?.declRecs instanceof Set ? locals.declRecs : new Set([...declMap.values()].map((d) => d?.rec).filter(Boolean));
+    isLocal = typeof locals?.isLocal === 'function' ? locals.isLocal : (name) => declMap.has(name) && !declMap.get(name)?.removed;
   } else if (locals && typeof locals === 'object') {
-    if (locals.declRecs instanceof Set) {
-      declRecs = locals.declRecs;
-    } else if (locals.decls instanceof Map) {
-      declRecs = new Set();
-      for (const d of locals.decls.values()) {
-        if (d && d.rec) declRecs.add(d.rec);
-      }
-    }
-    if (typeof locals.isLocal === 'function') {
-      isLocal = locals.isLocal;
-    } else if (locals.decls instanceof Map) {
-      isLocal = (name) => locals.decls.has(name) && !locals.decls.get(name)?.removed;
-    } else if (locals.locals instanceof Set) {
-      isLocal = (name) => locals.locals.has(name);
-    } else {
-      return false;
-    }
+    if (locals.declRecs instanceof Set) declRecs = locals.declRecs;
+    if (typeof locals.isLocal === 'function') isLocal = locals.isLocal;
+    else if (locals.locals instanceof Set) isLocal = (name) => locals.locals.has(name);
+    else return false;
+  } else {
+    return false;
+  }
+  if (locals && typeof locals === 'object' && !(locals instanceof Set) && !(locals instanceof Map)) {
     if (typeof locals.markRecRemoved === 'function') markRemoved = locals.markRecRemoved;
     if (typeof locals.isPureExpr === 'function') isPureExpr = locals.isPureExpr;
     if (typeof locals.overBudgetStep === 'function') overBudgetStep = locals.overBudgetStep;
-  } else {
-    return false;
   }
 
   if (overBudgetStep && overBudgetStep()) return false;
@@ -283,11 +279,7 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
           const sub = inner.slice(start, pos).trim();
           if (!sub) continue;
           const sa = parseSimpleAssign(sub);
-          if (sa && !CTRL_KW_RE.test(sub)) {
-            addReadIdents(sa.rhs, isLocal, readSet);
-          } else {
-            addReadIdents(sub, isLocal, readSet);
-          }
+          addReadIdents(sa && !CTRL_KW_RE.test(sub) ? sa.rhs : sub, isLocal, readSet);
         }
         continue;
       }
@@ -300,23 +292,21 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
 
   const precededInStatements = makeBracelessHeadCheck(ss);
   const precededInBody = ss === body ? precededInStatements : makeBracelessHeadCheck(body);
+  const bodyIdxMap = new Map();
+  for (let bi = 0; bi < body.length; bi++) if (body[bi]) bodyIdxMap.set(body[bi], bi);
+  const isAfterBraceless = (i, r) => {
+    if (precededInStatements(i)) return true;
+    const bi = bodyIdxMap.get(r);
+    return bi !== undefined && precededInBody(bi);
+  };
 
   // Pass A: Function-wide zero-read pure local store DCE (CFG-sound across loops/branches)
-  const bodyIdxMap = new Map();
-  for (let bi = 0; bi < body.length; bi++) {
-    if (body[bi]) bodyIdxMap.set(body[bi], bi);
-  }
   for (let i = 0; i < ss.length; i++) {
     const r = ss[i];
-    if (!r || r.removed) continue;
-    if (!isSimpleStmtRec(r, declRecs) || CTRL_KW_RE.test(r.code)) continue;
-    if (precededInStatements(i)) continue;
-    const bi = bodyIdxMap.get(r);
-    if (bi !== undefined && precededInBody(bi)) continue;
+    if (!r || r.removed || !isSimpleStmtRec(r, declRecs) || CTRL_KW_RE.test(r.code)) continue;
+    if (isAfterBraceless(i, r)) continue;
     const a = parseSimpleAssign(r.code);
-    if (!a) continue;
-    if (!isLocal(a.lhs) || addrTakenSet.has(a.lhs)) continue;
-    if (readSet.has(a.lhs)) continue;
+    if (!a || !isLocal(a.lhs) || addrTakenSet.has(a.lhs) || readSet.has(a.lhs)) continue;
     if (!isPureExpr(a.rhs) || hasAtomicBuiltinCall(a.rhs)) continue;
     markRemoved(r);
     changed = true;
@@ -344,9 +334,7 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
       if (!a) break;
 
       // Mandatory safety guards
-      if (precededInStatements(i)) continue;
-      const rbi = bodyIdxMap.get(r);
-      if (rbi !== undefined && precededInBody(rbi)) continue;
+      if (isAfterBraceless(i, r)) continue;
       if (!isLocal(a.lhs) || addrTakenSet.has(a.lhs)) continue;
       if (!isPureExpr(a.rhs) || hasAtomicBuiltinCall(a.rhs)) continue;
 
@@ -379,11 +367,7 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
               if (countIdent(fa.rhs, a.lhs) === 0) isDead = true;
               break;
             }
-            if (fa) {
-              if (countIdent(fa.rhs, a.lhs) > 0) break;
-            } else if (countIdent(fr.code, a.lhs) > 0) {
-              break;
-            }
+            if (countIdent(fa ? fa.rhs : fr.code, a.lhs) > 0) break;
           }
         }
       }
@@ -398,9 +382,7 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
   // Filter `cur` in-place cleanly if a separate statement array was provided
   if (changed && Array.isArray(cur) && cur !== body) {
     let w = 0;
-    for (let i = 0; i < cur.length; i++) {
-      if (cur[i] && !cur[i].removed) cur[w++] = cur[i];
-    }
+    for (let i = 0; i < cur.length; i++) if (cur[i] && !cur[i].removed) cur[w++] = cur[i];
     cur.length = w;
   }
 
