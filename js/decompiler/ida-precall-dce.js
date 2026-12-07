@@ -13,7 +13,12 @@ function isCommentOnlyText(t) {
   while (i < t.length) {
     while (i < t.length && t.charCodeAt(i) <= 32) i++;
     if (i >= t.length) return true;
-    if (t[i] === '/' && t[i + 1] === '/') return true;
+    if (t[i] === '/' && t[i + 1] === '/') {
+      const nl = t.indexOf('\n', i + 2);
+      if (nl < 0) return true;
+      i = nl + 1;
+      continue;
+    }
     if (t[i] === '/' && t[i + 1] === '*') {
       const end = t.indexOf('*/', i + 2);
       if (end < 0) return false;

@@ -469,13 +469,18 @@ function projectCommittedComparisonViews(ir, writer) {
     let entry = blockIndices.get(block);
     if (entry) return entry;
     const positions = new Map(), preceding = [];
-    let barrier = null;
+    let barrier = null, rowMonotonic = true, prevRow = -Infinity;
     for (const inst of block.insts || []) {
       if (!positions.has(inst)) positions.set(inst, preceding.length);
+      if (inst.row != null) {
+        const r = Number(inst.row);
+        if (r < prevRow) rowMonotonic = false;
+        prevRow = r;
+      }
       preceding.push(barrier);
       if (isMemoryBarrier(inst)) barrier = inst;
     }
-    blockIndices.set(block, entry = { positions, preceding });
+    blockIndices.set(block, entry = { positions, preceding, rowMonotonic });
     return entry;
   };
   for (const cmp of ir?.instructions || []) {
@@ -483,24 +488,27 @@ function projectCommittedComparisonViews(ir, writer) {
     const block = ir.blocks?.[cmp.block];
     if (!block) continue;
     const insts = block.insts || [], cmpRow = Number(cmp.row);
-    const { positions, preceding } = indexBlock(block);
+    const { positions, preceding, rowMonotonic } = indexBlock(block);
     const cmpPos = positions.get(cmp) ?? -1;
+    let lastBarrier = null;
+    if (rowMonotonic && cmpPos >= 0) {
+      lastBarrier = preceding[cmpPos];
+    } else {
+      let bestRow = -Infinity;
+      for (let i = 0; i < insts.length; i++) {
+        const inst = insts[i];
+        if (!isMemoryBarrier(inst) || inst.row == null) continue;
+        const r = Number(inst.row);
+        if (r > cmpRow || (r === cmpRow && !(cmpPos >= 0 && i < cmpPos))) continue;
+        if (r >= bestRow) { bestRow = r; lastBarrier = inst; }
+      }
+    }
     for (let index = 0; index < (cmp.args?.length ?? 0); index++) {
       const value = cmp.args[index]?.value;
       if (!value) continue;
-      const matchesStore = (s) => s?.op === OP.STORE && s.loc?.kind !== MK.UNKNOWN
-        && s.row != null && Number(s.row) < cmpRow && sameExactView(s.args?.[0]?.value, value);
-      let store = null;
-      if (cmpPos >= 0) {
-        if (matchesStore(preceding[cmpPos])) store = preceding[cmpPos];
-      } else {
-        for (const inst of insts) {
-          if (matchesStore(inst) && (!store || Number(inst.row) > Number(store.row))) store = inst;
-        }
-        if (store && insts.some((c) => Number(c.row) > Number(store.row) && Number(c.row) < cmpRow && isMemoryBarrier(c))) {
-          store = null;
-        }
-      }
+      const store = (lastBarrier?.op === OP.STORE && lastBarrier.loc?.kind !== MK.UNKNOWN
+        && lastBarrier.row != null && Number(lastBarrier.row) < cmpRow
+        && sameExactView(lastBarrier.args?.[0]?.value, value)) ? lastBarrier : null;
       if (!store) continue;
       performView(ir, writer, cmp, 'project-committed-comparison-view', value, store.args[0].value,
         [value, store.args[0].value], [store], [block], () => {
