@@ -658,6 +658,59 @@ test('[T9-P2-4] VirtualList caps spacer height at 1_000_000, scales proportional
   });
 });
 
+test('[PR-10008] VirtualList resize preserves logical top row for capped lists and clamps at end', async () => {
+  const prevRO = globalThis.ResizeObserver;
+  const observers = [];
+  globalThis.ResizeObserver = class {
+    constructor(cb) { this.cb = cb; this.disconnected = false; observers.push(this); }
+    observe() {}
+    disconnect() { this.disconnected = true; }
+    trigger() { if (!this.disconnected) this.cb(); }
+  };
+  try {
+    await withMiniDom(async ({ MiniElement }) => {
+      const { VirtualList } = await import('../js/ui/primitives.js');
+      const vl = new VirtualList({
+        items: { length: 300_000, itemAt: (i) => ({ id: i }) },
+        rowHeight: 64,
+        overscan: 0,
+        renderRow: (item) => {
+          const el = new MiniElement('div');
+          el.textContent = String(item.id);
+          return el;
+        },
+      });
+      vl.root.clientHeight = 240;
+      vl.root.scrollTop = 500_000;
+      vl.render();
+      const beforeTop = Number(vl.window.children[0].dataset.virtualIndex);
+      assert.equal(beforeTop, 150_034);
+
+      vl.root.clientHeight = 720;
+      for (const ro of observers) ro.trigger();
+
+      const afterTop = Number(vl.window.children[0].dataset.virtualIndex);
+      assert.equal(afterTop, beforeTop, 'top visible row must remain stable across capped resize');
+      assert.ok(vl.root.scrollTop < 500_000 && vl.root.scrollTop > 499_000, `expected adjusted scrollTop, got ${vl.root.scrollTop}`);
+
+      // Clamps cleanly at the end when growing from the bottom of a capped list,
+      // even when the browser synchronously pre-clamps scrollTop before ResizeObserver fires.
+      vl.root.clientHeight = 240;
+      vl.root.scrollTop = 1_000_000 - 240;
+      vl.render();
+      vl.root.clientHeight = 720;
+      vl.root.scrollTop = 1_000_000 - 720;
+      for (const ro of observers) ro.trigger();
+      assert.equal(vl.root.scrollTop, 1_000_000 - 720, 'bottom resize must clamp scrollTop to new maxScroll');
+      const bottomIndices = vl.window.children.map((c) => Number(c.dataset.virtualIndex));
+      assert.equal(bottomIndices[bottomIndices.length - 1], 299_999, 'bottom resize must reach final item');
+      vl.dispose();
+    });
+  } finally {
+    globalThis.ResizeObserver = prevRO;
+  }
+});
+
 /* ── [T9-P2-5] patch.js BigInt.asUintN(64, ...) ── */
 test('[T9-P2-5] decodeArm64PatchWord wraps 64-bit PC-relative branch targets with BigInt.asUintN(64, ...)', () => {
   // Backward branch by -4 bytes from pc = 0n -> 0xfffffffffffffffc (not -0x4)
