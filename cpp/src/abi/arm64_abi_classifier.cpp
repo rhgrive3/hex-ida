@@ -2276,8 +2276,14 @@ void classify_darwin_swift_return_impl(const CallPrototype& proto, ClassifiedRet
   if (out.unsupported) return;
 
   const TypeDesc& ret = proto.ret;
+  const char* cls = ret.abi_class_hint ? ret.abi_class_hint : "";
+  // A failed homogeneous proof is not evidence for a Swift integer tuple.
+  // Treat textual class hints like their corresponding boolean metadata.
   const bool is_hom = (out.abi_class == AbiClass::HFA || out.abi_class == AbiClass::HVA ||
-                       ret.is_hfa == TriBool::TRUE_VAL || ret.is_hva == TriBool::TRUE_VAL);
+                       out.abi_class == AbiClass::HFA_UNPROVEN || out.abi_class == AbiClass::HVA_UNPROVEN ||
+                       ret.is_hfa == TriBool::TRUE_VAL || ret.is_hva == TriBool::TRUE_VAL ||
+                       str_contains_ci(cls, "hfa") || str_contains_ci(cls, "homogeneous") ||
+                       str_contains_ci(cls, "hva"));
   if (is_hom) {
     if (throws_err) {
       out.swift_throws = true;

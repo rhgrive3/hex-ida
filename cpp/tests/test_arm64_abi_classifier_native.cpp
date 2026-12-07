@@ -1331,6 +1331,50 @@ int main() {
     check_flat_kind(tdvec, false, false);
     check_flat_kind(tdvec, true, true);
 
+    // Swift's four-GPR aggregate fallback must not erase a failed HFA/HVA proof.
+    for (uint32_t count : {2u, 4u}) {
+      hex::abi::MemberDesc array = arr64;
+      array.array_count = count;
+      for (bool textual : {false, true}) {
+        for (bool hfa : {false, true}) {
+          hex::abi::TypeDesc td = td64;
+          td.bits = count * 64u;
+          td.bytes = count * 8u;
+          td.members = &array;
+          td.is_hfa = textual ? hex::abi::TriBool::UNSET :
+              (hfa ? hex::abi::TriBool::TRUE_VAL : hex::abi::TriBool::FALSE_VAL);
+          td.is_hva = textual ? hex::abi::TriBool::UNSET :
+              (hfa ? hex::abi::TriBool::FALSE_VAL : hex::abi::TriBool::TRUE_VAL);
+          td.abi_class_hint = textual ? (hfa ? "hfa" : "hva") : nullptr;
+          hex::abi::CallPrototype p{};
+          p.args = &td;
+          p.arg_count = 1u;
+          p.has_args = true;
+          p.ret = td;
+          p.has_return = true;
+          for (const auto variant : {hex::abi::Arm64AbiVariant::DARWIN_ARM64,
+                                     hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+            hex::abi::ClassifiedCallArgs a{};
+            hex::abi::ClassifiedReturn r{};
+            hex::abi::classify_arguments(variant, p, a);
+            hex::abi::classify_call_return(variant, p, r);
+            assert(a.partial == !hfa);
+            assert(r.partial == !hfa);
+            if (hfa) {
+              assert(a.src_count == count && a.srcs[0].abi_class == hex::abi::AbiClass::HFA);
+              assert(r.abi_class == hex::abi::AbiClass::HFA);
+              assert(r.reg_count == count && r.piece_count == count);
+              for (uint32_t k = 0u; k < count; ++k) {
+                assert(r.regs[k].bank == hex::abi::RegBank::FP && r.regs[k].index == k);
+              }
+            } else {
+              assert(r.reg_count == 0u && r.piece_count == 0u);
+            }
+          }
+        }
+      }
+    }
+
     hex::abi::MemberDesc arr128 = arr64;
     arr128.bits = 128u;
     arr128.bytes = 16u;

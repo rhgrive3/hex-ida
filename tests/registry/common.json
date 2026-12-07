@@ -17816,6 +17816,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/sdk-fingerprint-crt-regression.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/search-class-tree-entry.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"

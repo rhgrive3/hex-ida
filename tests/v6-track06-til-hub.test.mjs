@@ -54,7 +54,7 @@ import {
 import { parseTbd, tbdToSdkIrUnit } from '../js/analysis/types/core/tbd-parser.js';
 import { parseSwiftInterface, swiftInterfaceToSdkIrUnit } from '../js/analysis/types/core/swiftinterface-parser.js';
 import { fingerprintBinarySdk } from '../js/analysis/types/core/sdk-fingerprint.js';
-import { matchSdkPacks, scorePackAgainstFingerprint } from '../js/analysis/types/core/sdk-matcher.js';
+import { matchSdkPacks } from '../js/analysis/types/core/sdk-matcher.js';
 import {
   MemoryTilStorage,
   IndexedDbTilStorage,
@@ -930,20 +930,3 @@ await test('scripts/build-til-hub.mjs produces deterministic manifest.json & val
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===`);
 if (failed > 0) process.exit(1);
-
-await test('Windows CRT fingerprint uses recognized DLL basenames, not substrings', () => {
-  const fp = (dlls) => fingerprintBinarySdk({ format:'pe', arch:'x86_64', dlls });
-  const pack = { id:'msvcrt-control', category:'runtime', matchRules:{ platforms:['windows'], libc:'msvcrt', dylibs:['msvcrt.dll'] } };
-  const original = scorePackAgainstFingerprint(pack, fp(['msvcrt.dll']));
-  assert.equal(original.qualified, true);
-  for (const name of ['myucrtbase.dll','ucrtbase.dll.backup','my-api-ms-win-crt-runtime-l1-1-0.dll','ucrtbase-helper.dll','C:/ucrtbase.dll/other.dll']) {
-    const candidate = fp(['msvcrt.dll',name]);
-    assert.equal(candidate.libc,'msvcrt',name);
-    assert.equal(scorePackAgainstFingerprint(pack,candidate).score,original.score,name);
-  }
-  for (const name of ['UCRTBASE.DLL','ucrtbased.dll','C:/Windows/System32/api-ms-win-crt-runtime-l1-1-0.dll']) {
-    assert.equal(fp(['msvcrt.dll',name]).libc,'ucrt',name);
-  }
-  assert.equal(fp(['C:/Windows/System32/VCRUNTIME140_1.DLL']).libc,'msvcrt');
-  assert.equal(fp(['mymsvcrt.dll','vcruntime-helper.dll']).libc,'');
-});
