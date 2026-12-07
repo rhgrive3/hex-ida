@@ -1124,6 +1124,16 @@ export function buildValues(model, opts) {
         const key = regKeyOf(op);
         if (!key || key === 'zr' || key === dst || value?.k === 'reg' || nodeDef.get(value)?.reg !== key ||
             !dependsOnRegOrCall(value, dst)) return value;
+        // A snapshot pins this producer before changing how its consumers
+        // render. Do not pin loads, calls, or hidden prior definitions: a
+        // copy of those values must not cause a second evaluation.
+        let hasDeferredEvaluation = false;
+        walk(value, n => {
+          if (n.k === 'mem' || n.k === 'call' || (n.k === 'reg' && (n.prevDef || n.cutDef))) {
+            hasDeferredEvaluation = true;
+          }
+        });
+        if (hasDeferredEvaluation) return value;
         const snapshot = regNode(key, row);
         snapshot.prevDef = value;
         snapshot.clobberedReg = dst;

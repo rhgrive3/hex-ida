@@ -253,3 +253,41 @@ test('captured call-derived memory base survives split-shift sign correction', (
   const out = buildValues(model).defs.get(14).x0;
   assert.match(render(out), /\/ 100\b/, render(out));
 });
+
+test('positive signed magic with an explicit add-self keeps its addition', () => {
+  const model = modelOf([
+    'mul x8, x23, x26',
+    'mov x9, #0x286c', 'movk x9, #0xa1af, lsl #16',
+    'movk x9, #0x86bc, lsl #32', 'movk x9, #0x1af2, lsl #48',
+    'smulh x23, x8, x9', 'add x23, x23, x8',
+    'asr x26, x23, #1', 'add x0, x26, x23, lsr #63', 'ret',
+  ]);
+  const text = render(buildValues(model).defs.get(8).x0);
+  assert.doesNotMatch(text, /\/ 19\b/, text);
+  assert.match(text, />> 1\b/, text);
+});
+
+test('a truncated add-self value is not the saved signed full-width dividend', () => {
+  const model = modelOf([
+    'mul x8, x23, x26',
+    'mov x9, #0x924a', 'movk x9, #0x2492, lsl #16',
+    'movk x9, #0x4924, lsl #32', 'movk x9, #0x9249, lsl #48',
+    'smulh x23, x8, x9', 'add x23, x23, w8, uxtw',
+    'asr x26, x23, #2', 'add x0, x26, x23, lsr #63', 'ret',
+  ]);
+  const text = render(buildValues(model).defs.get(8).x0);
+  assert.doesNotMatch(text, /\/ 7\b/, text);
+  assert.match(text, />> 2\b/, text);
+});
+
+test('legacy high-multiply use keeps a copied memory value at one load', () => {
+  const model = modelOf([
+    'ldr x8, [x23]', 'mov x10, x8',
+    'mov x9, #0x286c', 'movk x9, #0xa1af, lsl #16',
+    'movk x9, #0x86bc, lsl #32', 'movk x9, #0x1af2, lsl #48',
+    'smulh x23, x8, x9', 'asr x26, x23, #1', 'add x0, x26, x23, lsr #63', 'ret',
+  ]);
+  const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'read_once_test' }));
+  // Model a read with side effects only by counting evaluations of the load.
+  assert.equal([...code.matchAll(/\*\s*\(uint64\s*\*\)/g)].length, 1, code);
+});
