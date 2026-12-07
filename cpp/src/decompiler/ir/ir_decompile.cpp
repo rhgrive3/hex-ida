@@ -328,13 +328,19 @@ static bool same_return_type(const CType& a, const CType& b) {
   return a.kind == b.kind && a.width_bits == b.width_bits && a.ptr_depth == b.ptr_depth;
 }
 
+static uint16_t arm64_long_double_bits(hex::abi::Arm64AbiVariant abi) {
+  return (abi == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
+          abi == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) ? 64u : 128u;
+}
+
 static bool explicit_tail_return_matches(
-    const hex::decompiler::UserDecompileContext* ctx, const CType& callee) {
+    const hex::decompiler::UserDecompileContext* ctx, const CType& callee,
+    hex::abi::Arm64AbiVariant abi) {
   // A declared void wrapper can discard a result; a non-void wrapper cannot
   // gain a C conversion that the machine's sibling branch does not execute.
   if (user_declares_void_return(ctx)) return true;
   if (!ctx || !ctx->has_ret_type() || callee.ptr_depth != 0u) return false;
-  const IrType declared = parse_c_type(ctx->ret_type, ctx->ret_type_len);
+  const IrType declared = parse_c_type(ctx->ret_type, ctx->ret_type_len, arm64_long_double_bits(abi));
   if (declared.bit_width != callee.width_bits) return false;
   switch (declared.kind) {
     case TypeKind::INT_N: return callee.kind == CTYPE_INT;
@@ -930,7 +936,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
   const bool explicit_return = in.user_ctx && in.user_ctx->has_ret_type();
   if (explicit_return && has_local_return) {
-    const IrType declared = parse_c_type(in.user_ctx->ret_type, in.user_ctx->ret_type_len);
+    const IrType declared = parse_c_type(in.user_ctx->ret_type, in.user_ctx->ret_type_len,
+                                         arm64_long_double_bits(in.abi_variant));
     // A user declaration must not turn the selected architectural FP return
     // view into an implicit C numeric conversion. An unchanged D0 result
     // observed as S0 is a bit view, not a double-to-float conversion.
@@ -969,7 +976,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     if (call.op != OP_TAILCALL || !fn.cfg.reachable_mask[call.block]) continue;
     const CType type = tail_return_type(in, site);
     if (!type.is_known() ||
-        (explicit_return && !explicit_tail_return_matches(in.user_ctx, type))) {
+        (explicit_return && !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant))) {
       unproven_tail_return = true;
     } else if (!explicit_return && has_local_return &&
                !same_return_type(backend_cfg.ret_type, type)) {

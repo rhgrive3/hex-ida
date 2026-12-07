@@ -292,7 +292,7 @@ bool IrType::compatible_with(const IrType& other) const {
 // Converters: C Type String / HexTypeId / HexArgClass -> IrType
 // ============================================================================
 
-IrType parse_c_type(const char* type_str, uint32_t len) {
+IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bits) {
   if (type_str == nullptr || len == 0u) return IrType::unknown();
   const char* p = type_str;
   uint32_t n = len;
@@ -369,6 +369,15 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   n = base_n;
 
   // Floating-point types.
+  if (str_eq_lit(p, n, "long double")) {
+    if (long_double_bits == 64u) return IrType::float64();
+    if (long_double_bits == 128u) {
+      IrType t = IrType::unknown();
+      t.kind = TypeKind::FLOAT;
+      t.bit_width = 128u;
+      return t;
+    }
+  }
   if (str_eq_lit(p, n, "float") || str_eq_lit(p, n, "float32_t")) {
     return IrType::float32(32u);
   }
@@ -458,6 +467,10 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
 
   // G9: Unrecognized string without evidence stays UNKNOWN.
   return IrType::unknown();
+}
+
+IrType parse_c_type(const char* type_str, uint32_t len) {
+  return parse_c_type(type_str, len, 0u);
 }
 
 IrType parse_c_type(const char* type_cstr) {

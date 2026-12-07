@@ -5878,8 +5878,7 @@ HexStatus build_arm64_ssa(
       // architectural return bank. Unknown or mixed call-return evidence
       // must not be hidden by a shared epilogue.
       auto classify_joined_x0 = [&](uint32_t root, uint32_t b) -> uint8_t {
-        constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u, kUnwrittenFp = 8u, kOpaqueForward = 16u,
-                          kConcreteGp = 32u, kCompetingFp = 64u;
+        constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u, kUnwrittenFp = 8u, kOpaqueForward = 16u;
         // Track the corresponding D0 value through each predecessor, not
         // just the set of X0 leaves. An untouched entry parameter is not a
         // competing GP result when its own path explicitly defines D0.
@@ -5967,8 +5966,7 @@ HexStatus build_arm64_ssa(
               evidence |= kFp;
               continue;
             }
-            if ((!call_ret_proto_known || !call_ret_proto_known[id]) &&
-                (!call_has_gp_use_arr || !call_has_gp_use_arr[id])) {
+            if (!call_ret_proto_known || !call_ret_proto_known[id]) {
               // A matching D0 clobber on this predecessor can be either
               // volatile residue or a forwarded FP return. With no independent
               // GP evidence or return prototype, the two are indistinguishable.
@@ -5981,9 +5979,9 @@ HexStatus build_arm64_ssa(
                 const IrInst& fp = out->insts[peer];
                 if (fp.op == OP_CALL_CLOBBER && fp.subop == CLOBBER_FULL &&
                     fp.reg_class == REG_CLASS_VEC && fp.imm == 0u && fp.src0 == id) {
-                  // Forwarding residue alone is not an independent FP
-                  // definition. A concrete GP result on another arm can
-                  // establish the shared return convention.
+                  // A local consumer, including a store of X0, cannot
+                  // prove the enclosing function returns that register.
+                  // An opaque arm forwarding both banks remains unresolved.
                   evidence |= kOpaqueForward;
                   continue;
                 }
@@ -5991,23 +5989,11 @@ HexStatus build_arm64_ssa(
             }
           }
           evidence |= kGp;
-          // The callee prototype establishes its own output bank, not the
-          // wrapper's use of that output. Unchanged input/clobber values
-          // likewise cannot settle an opaque forwarded return.
-          if (explicit_fp(peer)) {
-            evidence |= kCompetingFp;
-          } else if ((v.op != OP_PARAM && v.op != OP_CALL && v.op != OP_ICALL &&
-                      v.op != OP_CALL_CLOBBER) ||
-                     ((v.op == OP_CALL || v.op == OP_ICALL) &&
-                      call_has_gp_use_arr && call_has_gp_use_arr[id])) {
-            evidence |= kConcreteGp;
-          }
         }
         // Existing non-joined rules still handle local scalar scratch.
         if (!saw_phi) return 0u;
         if ((evidence & kAmbiguous) || (evidence & (kGp | kFp)) == (kGp | kFp) ||
-            ((evidence & kOpaqueForward) &&
-             (!(evidence & kConcreteGp) || (evidence & (kUnwrittenFp | kCompetingFp)))) ||
+            (evidence & kOpaqueForward) ||
             !evidence) return kAmbiguous;
         if (evidence & kFp) return kFp;
         if (evidence & kGp) return kGp;

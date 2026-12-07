@@ -1304,11 +1304,18 @@ static void test_explicit_fp_return_view_requires_matching_width() {
   ret_type.bytes = 8u;
   TailProtoCtx ctx{kBase + 4u + 16u * 4u, &ret_type};
   const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
-  struct Case { const uint32_t* words; uint32_t count; const char* hint; bool ok; bool gp = false; };
+  struct Case {
+    const uint32_t* words; uint32_t count; const char* hint; bool ok; bool gp = false;
+    Arm64AbiVariant abi = Arm64AbiVariant::AAPCS64;
+  };
   const Case cases[] = {
     {forwarded, 4u, "double", true},
     {forwarded, 4u, "const double", true},
     {forwarded, 4u, "double const", true},
+    {forwarded, 4u, "long double", true, false, Arm64AbiVariant::DARWIN_ARM64},
+    {forwarded, 4u, "long double const", true, false, Arm64AbiVariant::DARWIN_ARM64},
+    {forwarded, 4u, "const long double", true, false, Arm64AbiVariant::DARWIN_SWIFT_ARM64},
+    {forwarded, 4u, "long double", false},
     {forwarded, 4u, "void", true},
     {forwarded, 4u, "float", false},
     {forwarded, 4u, "int", false},
@@ -1328,7 +1335,7 @@ static void test_explicit_fp_return_view_requires_matching_width() {
     in.words = c.words;
     in.word_count = c.count;
     in.base_addr = kBase;
-    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.abi_variant = c.abi;
     in.protos = &lookup;
     in.callee_name = resolve_tail_target;
     in.user_ctx = &uctx;

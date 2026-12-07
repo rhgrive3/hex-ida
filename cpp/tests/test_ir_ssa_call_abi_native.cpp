@@ -3075,6 +3075,40 @@ static void test_fp_return_excludes_clobbered_x0() {
     CHECK(b.fn.ret_abi_ambiguous);
   }
 
+  // Both banks can have observable consumers without proving the caller's
+  // return bank. A known GP helper and two stores must not resolve an
+  // opaque forwarding arm to an integer return.
+  {
+    const uint32_t prog[] = {
+        0xAA0103F3u,  // mov x19, x1
+        0xAA0203F4u,  // mov x20, x2
+        0xB40000C0u,  // cbz x0, -> 8
+        enc_bl(16),   // known uint64_t helper
+        0xF9000260u,  // str x0, [x19]
+        0x1E6E1000u,  // fmov d0, #1.0
+        0xFD000280u,  // str d0, [x20]
+        0x14000002u,  // b -> 9
+        enc_bl(32),   // opaque helper
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t target,
+                               SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      if (target != kBase + 12u + 16u * 4u) return false;
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+
   // A known double return and a same-width literal converge at one RET.
   // The literal arm's untouched X0 parameter is not a GP return definition.
   {
