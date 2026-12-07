@@ -5616,6 +5616,121 @@ HexStatus build_arm64_ssa(
       };
       bool all_x0_scratch = true;
       bool has_ret = false;
+      // Precompute live non-RET uses once (O(N + B)) so dead/unused FP scratch
+      // (e.g. `bl g; fabs d0, d0; ret`) is not counted as positive FP-return
+      // evidence, and shared calls are never re-scanned per TERM_RET block.
+      uint8_t* call_fp_ret_clobbered_x0 =
+          hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+      uint32_t* live_non_ret = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
+      uint32_t* live_work = arena.alloc<uint32_t>(out->num_insts > 0u ? out->num_insts : 1u);
+      if (call_fp_ret_clobbered_x0 && live_non_ret && live_work) {
+        uint32_t lw_head = 0u, lw_tail = 0u;
+        auto push_live = [&](uint32_t id) {
+          if (id >= out->num_insts) return;
+          if ((live_non_ret[id >> 5u] >> (id & 31u)) & 1u) return;
+          live_non_ret[id >> 5u] |= 1u << (id & 31u);
+          live_work[lw_tail++] = id;
+        };
+        for (uint32_t i = 0u; i < out->num_insts; ++i) {
+          const IrInst& ins = out->insts[i];
+          if (!out->cfg.reachable_mask[ins.block] || ins.op == OP_NOP) continue;
+          const bool is_neon_store = (ins.op == OP_NEON_INTRINSIC &&
+              (ins.subop == 0xFEu || ins.subop == IR_NEON_ST_LANE || ins.subop == IR_NEON_ST_STRUCT_REG));
+          if (ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_RMW ||
+              ins.op == OP_ATOMIC_CAS || ins.op == OP_SYS_INTRINSIC || is_neon_store ||
+              ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) {
+            push_live(i);
+          }
+        }
+        for (uint32_t b = 0u; b < nb; ++b) {
+          if (!out->cfg.reachable_mask[b]) continue;
+          if (out->terms[b].op != TERM_RET && out->terms[b].val != kNoVal) {
+            push_live(out->terms[b].val);
+          }
+        }
+        while (lw_head < lw_tail) {
+          const uint32_t id = live_work[lw_head++];
+          const IrInst& ins = out->insts[id];
+          if (ins.op == OP_CALL_CLOBBER) {
+            if (ins.subop == CLOBBER_KEEP_LO64) push_live(ins.src1);
+            continue;
+          }
+          if (ins.op == OP_PHI && out->phi_args && ins.phi_off <= out->num_phi_args &&
+              ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
+            for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+              push_live(out->phi_args[ins.phi_off + k].val);
+            }
+          } else {
+            push_live(ins.src0);
+            push_live(ins.src1);
+            push_live(ins.src2);
+            if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
+              push_live(static_cast<uint32_t>(ins.imm));
+            }
+            if ((ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) && out->call_args &&
+                ins.call_arg_off <= out->num_call_args &&
+                ins.call_arg_cnt <= out->num_call_args - ins.call_arg_off) {
+              for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+                push_live(out->call_args[ins.call_arg_off + k]);
+              }
+            }
+          }
+        }
+        uint8_t* call_has_live_fp =
+            hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+        uint8_t* call_has_gp_use =
+            hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+        if (call_has_live_fp && call_has_gp_use) {
+          for (uint32_t i = 0u; i < out->num_insts; ++i) {
+            const IrInst& u = out->insts[i];
+            if (!out->cfg.reachable_mask[u.block] || u.op == OP_NOP) continue;
+            if (u.op == OP_CALL_CLOBBER) {
+              if (u.src0 < out->num_insts && u.subop == CLOBBER_FULL) {
+                const bool cl_live = (((live_non_ret[i >> 5u] >> (i & 31u)) & 1u) != 0u);
+                if (cl_live && u.reg_class == REG_CLASS_VEC && u.imm <= 3u) {
+                  call_has_live_fp[u.src0] = 1u;
+                }
+                if ((((non_ret_used[i >> 5u] >> (i & 31u)) & 1u) != 0u) &&
+                    u.reg_class == REG_CLASS_GP && u.imm >= 1u && u.imm <= 3u) {
+                  call_has_gp_use[u.src0] = 1u;
+                }
+              }
+              continue;
+            }
+            if (u.src0 < out->num_insts) call_has_gp_use[u.src0] = 1u;
+            if (u.src1 < out->num_insts) call_has_gp_use[u.src1] = 1u;
+            if (u.src2 < out->num_insts) call_has_gp_use[u.src2] = 1u;
+            if (u.op == OP_PHI && out->phi_args && u.phi_off <= out->num_phi_args &&
+                u.phi_cnt <= out->num_phi_args - u.phi_off) {
+              for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
+                const uint32_t pv = out->phi_args[u.phi_off + k].val;
+                if (pv < out->num_insts) call_has_gp_use[pv] = 1u;
+              }
+            }
+            if ((u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL) && out->call_args &&
+                u.call_arg_off <= out->num_call_args &&
+                u.call_arg_cnt <= out->num_call_args - u.call_arg_off) {
+              for (uint32_t k = 0u; k < u.call_arg_cnt; ++k) {
+                const uint32_t av = out->call_args[u.call_arg_off + k];
+                if (av < out->num_insts) call_has_gp_use[av] = 1u;
+              }
+            }
+          }
+          for (uint32_t tb = 0u; tb < nb; ++tb) {
+            if (out->cfg.reachable_mask[tb] && out->terms[tb].op != TERM_RET &&
+                out->terms[tb].val < out->num_insts) {
+              call_has_gp_use[out->terms[tb].val] = 1u;
+            }
+          }
+          for (uint32_t i = 0u; i < out->num_insts; ++i) {
+            const IrInst& ci = out->insts[i];
+            if ((ci.op == OP_CALL || ci.op == OP_ICALL) &&
+                call_has_live_fp[i] != 0u && call_has_gp_use[i] == 0u) {
+              call_fp_ret_clobbered_x0[i] = 1u;
+            }
+          }
+        }
+      }
       for (uint32_t b = 0u; b < nb && all_x0_scratch; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
         has_ret = true;
@@ -5624,48 +5739,10 @@ HexStatus build_arm64_ssa(
           if (out->insts[x0_id].op != OP_COPY) break;
           x0_id = out->insts[x0_id].src0;
         }
-        auto is_fp_ret_call_clobbered_x0 = [&](uint32_t cid) -> bool {
-          if (cid >= out->num_insts) return false;
-          const IrInst& ci = out->insts[cid];
-          if (ci.op != OP_CALL && ci.op != OP_ICALL) return false;
-          bool has_fp_ret_use = false;
-          for (uint32_t i = 0u; i < out->num_insts; ++i) {
-            const IrInst& u = out->insts[i];
-            if (!out->cfg.reachable_mask[u.block] || u.op == OP_NOP) continue;
-            if (u.op == OP_CALL_CLOBBER) {
-              if (u.src0 == cid && u.subop == CLOBBER_FULL) {
-                const bool cl_used = (((non_ret_used[i >> 5u] >> (i & 31u)) & 1u) != 0u);
-                if (cl_used && u.reg_class == REG_CLASS_VEC && u.imm <= 3u) has_fp_ret_use = true;
-                if (cl_used && u.reg_class == REG_CLASS_GP && u.imm >= 1u && u.imm <= 3u) return false;
-              }
-              continue;
-            }
-            if (u.src0 == cid || u.src1 == cid || u.src2 == cid) return false;
-            if (u.op == OP_PHI && out->phi_args && u.phi_off <= out->num_phi_args &&
-                u.phi_cnt <= out->num_phi_args - u.phi_off) {
-              for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
-                if (out->phi_args[u.phi_off + k].val == cid) return false;
-              }
-            }
-            if ((u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL) && out->call_args &&
-                u.call_arg_off <= out->num_call_args && u.call_arg_cnt <= out->num_call_args - u.call_arg_off) {
-              for (uint32_t k = 0u; k < u.call_arg_cnt; ++k) {
-                if (out->call_args[u.call_arg_off + k] == cid) return false;
-              }
-            }
-          }
-          for (uint32_t tb = 0u; tb < nb; ++tb) {
-            if (out->cfg.reachable_mask[tb] && out->terms[tb].op != TERM_RET &&
-                out->terms[tb].val == cid) {
-              return false;
-            }
-          }
-          return has_fp_ret_use;
-        };
         const bool is_unwritten = (x0_id >= out->num_insts) ||
             (out->insts[x0_id].op == OP_PARAM) ||
             (out->insts[x0_id].op == OP_CALL_CLOBBER) ||
-            is_fp_ret_call_clobbered_x0(x0_id);
+            (call_fp_ret_clobbered_x0 && call_fp_ret_clobbered_x0[x0_id] != 0u);
         bool is_scratch = is_unwritten;
         if (!is_scratch) {
           const IrInst& x0_ins = out->insts[x0_id];

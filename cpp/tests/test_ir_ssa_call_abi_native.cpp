@@ -2411,25 +2411,26 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
     CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
   }
 
-  // 3. Positive: cold non-returning call (e.g. __stack_chk_fail) without full GP prefix,
-  //    while saved x20 (Swift self at off=32 >= 8) has a proven returning-path restore.
+  // 3. Negative (MUST FAIL CLOSED): non-Darwin AAPCS64 cold non-returning call where
+  //    a shared warm-path save/restore at [sp, #8] is also a potential 10th double arg
+  //    (d0..d7 + [sp, #0] + [sp, #8]) with NO GP prefix (!full_gp_prefix).
   {
     const uint32_t prog[] = {
         0xD10103FFu,                        // 0: sub sp, sp, #64
-        enc_stp_x_off(20u, 19u, 31u, 32),   // 1: stp x20, x19, [sp, #32]
+        enc_stp_x_off(19u, 20u, 31u, 0),    // 1: stp x19, x20, [sp, #0] (x20 at [sp, #8])
         enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
         enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
         ldr_x20_x20,                        // 4: ldr x20, [x20]
         0xB40000A0u,                        // 5: cbz x0, +20 (-> 10: cold)
         enc_ldp_x_off(29u, 30u, 31u, 48),   // 6: ldp x29, x30, [sp, #48]
-        enc_ldp_x_off(20u, 19u, 31u, 32),   // 7: ldp x20, x19, [sp, #32]
+        enc_ldp_x_off(19u, 20u, 31u, 0),    // 7: ldp x19, x20, [sp, #0]
         0x910103FFu,                        // 8: add sp, sp, #64
         enc_ret(),                          // 9: ret
-        enc_bl(16),                         // 10: cold: bl __stack_chk_fail
+        enc_bl(16),                         // 10: cold: bl cold_fp10_overflow
     };
     Built b;
-    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 4. Positive: GCC-style frame record stp x29, x30 at [sp, #0] restored on returning path
@@ -2544,13 +2545,14 @@ static void test_fp_return_excludes_clobbered_x0() {
     CHECK(!b.fn.has_ret_val);
   }
 
-  // 3. Positive: double caller with FP-returning bl followed by fmov x8, d0; fadd d0, d0, d0; ret.
+  // 3. Positive: double caller with FP-returning bl followed by live fmov x8, d0; str x8, [x19]; fadd d0, d0, d0; ret.
   {
     const uint32_t prog[] = {
         enc_bl(16),   // 0: bl fp_fn
         0x9E660008u,  // 1: fmov x8, d0
-        0x1E602800u,  // 2: fadd d0, d0, d0
-        enc_ret(),    // 3: ret
+        0xF9000268u,  // 2: str x8, [x19]
+        0x1E602800u,  // 3: fadd d0, d0, d0
+        enc_ret(),    // 4: ret
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
@@ -2582,6 +2584,19 @@ static void test_fp_return_excludes_clobbered_x0() {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
     CHECK(!b.fn.ret_is_fp);
+  }
+
+  // 6. Negative (MUST FAIL CLOSED): GP-returning wrapper with dead FP scratch (`bl g; fabs d0, d0; ret`)
+  //    must NOT erase x0 or select d0 as the function result!
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // 0: bl g
+        0x1E60C000u,  // 1: fabs d0, d0
+        enc_ret(),    // 2: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.has_ret_val && !b.fn.ret_is_fp);
   }
 }
 

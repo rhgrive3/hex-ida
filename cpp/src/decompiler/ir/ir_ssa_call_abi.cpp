@@ -399,7 +399,6 @@ bool dead_reload_reads_call_memory(const SsaFunction& fn, uint32_t token, uint32
 // observable stack argument is absent.
 bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst_id,
                                         const SsaCallRegSnapshot* snap, bool check_all_stores,
-                                        hex::abi::Arm64AbiVariant variant,
                                         CallAbiScratch& scratch) {
   const uint32_t ni = fn.num_insts;
   if (call_inst_id >= ni || !snap || snap->sp >= ni) return true;
@@ -519,9 +518,11 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                                          d.rd == 29u && d.rm == 30u && d.aux == 8u);
                   }
                 }
-                const bool is_darwin = (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
-                                        variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
-                if ((!is_darwin && off >= 8LL) || is_frame_rec_pair) {
+                // On both Darwin (variadic [sp, #0..]) and non-Darwin AAPCS64
+                // (independent FP/SIMD overflow d0..d7 -> [sp, #0..]), !full_gp_prefix
+                // cannot prove a general saved slot is outside the outgoing stack arg
+                // area; only a DEC_STP x29, x30 frame record is proven non-outgoing.
+                if (is_frame_rec_pair) {
                   for (uint32_t li = 0u; li < scratch.num_sp_loads; ++li) {
                     const SpLoadEntry& rd = scratch.sp_loads[li];
                     if (rd.lo != entry_lo || rd.hi != entry_hi) continue;
@@ -1218,7 +1219,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         full_gp_prefix = value < fn.num_insts && value == snap->gp[r];
       }
       s.unprototyped_stack_args_unknown = (has_saved_stack_store || (has_stack_store && full_gp_prefix)) &&
-          unknown_stack_args_may_read_store(fn, i, snap, full_gp_prefix, variant, scratch);
+          unknown_stack_args_may_read_store(fn, i, snap, full_gp_prefix, scratch);
       continue;
     }
 
