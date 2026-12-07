@@ -557,6 +557,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ci/ci-shadow-integrity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ci/ci-signed-receipt.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

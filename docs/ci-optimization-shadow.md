@@ -56,3 +56,5 @@ The shadow workflow now runs uncached/cold/warm native and sanitizer suites, byt
 The advisory plan uses the real registry selector and validates the exact union of selected test identities against the existing lane. It reports executable --shard i/n arguments only when the actual partition satisfies the estimated budget. It still does not alter required check names or the production matrix.
 
 Shadow corpus equality includes one record per corpus function (native status, tier, SHA-256 of exact emitted C and Clang outcome). Native chunk parsing rejects missing, duplicate or foreign indexes. Aggregate metrics alone cannot certify equivalence. Every declared manifest root is mandatory; optional roots must be explicitly modeled in future policy, never silently ignored.
+
+WASM equivalence now consumes a producer-emitted inventory (explicit optional group presence and both binary/JS hashes); the registry planner evaluates every feasible actual runner partition, not just a hypothetical LPT recommendation. Docker recipe syntax has a preflight regression test; actual image build remains outstanding.

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { compilerCommand } from '../tools/ci/compiler-cache.mjs';
+import { createWasmInventory } from '../tools/ci/wasm-inventory.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -275,6 +276,7 @@ export function createWasmInstance() {
   fs.mkdirSync(path.dirname(outJsPath), { recursive: true });
   fs.writeFileSync(outJsPath, jsContent, 'utf8');
   console.log(`Built ${target.name}: ${wasmBytes.length} bytes -> ${target.outJs}`);
+  return true;
 }
 
 function buildHexEngineUnified(tmpDir) {
@@ -881,12 +883,20 @@ export function resetHexEngineForTest() {
 }
 
 const tmpDir = path.join(ROOT, '.wasm-build-tmp');
+const inventoryPath=process.env.HEX_CI_WASM_INVENTORY;
+if(inventoryPath){
+  if(!path.isAbsolute(inventoryPath))throw Error('inventory path must be absolute');
+  fs.rmSync(inventoryPath,{force:true});
+}
 fs.mkdirSync(tmpDir, { recursive: true });
 try {
+  const built=[];
   for (const target of LEGACY_C_TARGETS) {
-    buildLegacyCTarget(target, tmpDir);
+    if(buildLegacyCTarget(target, tmpDir))built.push(target.name);
   }
   buildHexEngineUnified(tmpDir);
+  built.push('hex-engine');
+  if(inventoryPath)fs.writeFileSync(inventoryPath,JSON.stringify(createWasmInventory(ROOT,built),null,2)+'\n',{flag:'wx'});
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

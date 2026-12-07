@@ -9,6 +9,7 @@ on:
       - 'tests/ci/ci-signed-receipt.test.mjs'
       - 'tests/ci/ci-protected-run.test.mjs'
       - 'tests/ci/ci-exact-memo.test.mjs'
+      - 'tests/ci/ci-shadow-integrity.test.mjs'
       - '.github/workflows/ci-optimization-shadow.yml'
   workflow_dispatch:
 
@@ -28,7 +29,7 @@ jobs:
         with:
           node-version: '22'
       - name: Adversarial policy and checkout tests
-        run: node --test tests/ci/ci-cache-contract.test.mjs tests/ci/ci-input-manifest.test.mjs tests/ci/ci-signed-receipt.test.mjs tests/ci/ci-protected-run.test.mjs tests/ci/ci-exact-memo.test.mjs
+        run: node --test tests/ci/ci-cache-contract.test.mjs tests/ci/ci-input-manifest.test.mjs tests/ci/ci-signed-receipt.test.mjs tests/ci/ci-protected-run.test.mjs tests/ci/ci-exact-memo.test.mjs tests/ci/ci-shadow-integrity.test.mjs
       - name: Generate advisory shard plan (not admission evidence)
         run: node tools/ci/shadow-plan.mjs > "$RUNNER_TEMP/hex-ci-plan.json"
       - uses: actions/upload-artifact@v7
@@ -104,22 +105,17 @@ jobs:
           CCACHE_DIR: ${{ runner.temp }}/wasm-ccache
         run: |
           set -euo pipefail
-          outputs=(wasm/hex_engine.wasm js/core/hex-engine-wasm.js)
-          # Legacy targets are intentionally absent in some source revisions.
-          # If the source exists, both generated projections must be compared.
-          for spec in 'byte_search.c:byte-search:js/platform/byte-search-wasm.js' 'string_scan.c:string-scan:js/bytesource/string-scan-wasm.js' 'sat_solver.c:sat-solver:js/symbolic/solver/sat-wasm.js' 'fnv64.c:fnv64:js/core/identity/fnv64-wasm.js'; do
-            IFS=: read -r src name js <<< "$spec"
-            if [[ -f "wasm/$src" ]]; then outputs+=("wasm/$name.wasm" "$js"); fi
-          done
           unset HEX_CI_CCACHE HEX_CI_SPLIT_WASM
+          export HEX_CI_WASM_INVENTORY="$RUNNER_TEMP/wasm-reference.json"
           time node scripts/build-wasm.mjs
-          sha256sum "${outputs[@]}" > "$RUNNER_TEMP/wasm-reference.sha256"
           export HEX_CI_CCACHE=1 HEX_CI_SPLIT_WASM=1
+          export HEX_CI_WASM_INVENTORY="$RUNNER_TEMP/wasm-cold.json"
           time node scripts/build-wasm.mjs
-          sha256sum -c "$RUNNER_TEMP/wasm-reference.sha256"
+          node tools/ci/wasm-inventory.mjs "$RUNNER_TEMP/wasm-reference.json" "$RUNNER_TEMP/wasm-cold.json"
           ccache --zero-stats
+          export HEX_CI_WASM_INVENTORY="$RUNNER_TEMP/wasm-warm.json"
           time node scripts/build-wasm.mjs
-          sha256sum -c "$RUNNER_TEMP/wasm-reference.sha256"
+          node tools/ci/wasm-inventory.mjs "$RUNNER_TEMP/wasm-reference.json" "$RUNNER_TEMP/wasm-cold.json" "$RUNNER_TEMP/wasm-warm.json"
           ccache --show-stats
 
   quality-equivalence:

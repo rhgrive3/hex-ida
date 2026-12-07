@@ -133,3 +133,34 @@ export function planShards(entries,{slots,queueMs,setupMs,maxShardMs,maxShards=8
   if(!sameSet(entries.map(e=>e.id),best.shards.flat()))throw Error('incomplete shard coverage');
   return best;
 }
+
+// Rank the partitions the existing runner will actually execute, not an
+// unrelated hypothetical LPT partition. A bad candidate never hides others.
+export function chooseActualPartition(entries,{slots,queueMs,setupMs,maxShardMs,maxShards=8,workerCount=4,runnerCostWeight=0.1},partition){
+ const bounded=(v,min,max)=>Number.isSafeInteger(v)&&v>=min&&v<=max;
+ if(!Array.isArray(entries)||!entries.length||typeof partition!=='function'||
+    !bounded(slots,1,64)||!bounded(queueMs,0,86400000)||!bounded(setupMs,0,86400000)||
+    !bounded(maxShardMs,1,86400000)||!bounded(maxShards,1,64)||!bounded(workerCount,1,64)||
+    !Number.isFinite(runnerCostWeight)||runnerCostWeight<0)throw Error('invalid actual planner options');
+ const weights=new Map();
+ for(const e of entries){
+  if(!plain(e)||!str(e.id)||weights.has(e.id)||!bounded(e.p95Ms,1,86400000)||(e.serial!==true&&e.serial!==false))throw Error('invalid actual planner entry');
+  weights.set(e.id,e);
+ }
+ let best=null;
+ for(let n=1;n<=Math.min(maxShards,entries.length);n++){
+  const shards=partition(n);
+  if(!Array.isArray(shards)||shards.length!==n||!shards.every(Array.isArray)||!sameSet([...weights.keys()],shards.flat()))throw Error('registry partition coverage mismatch');
+  const durations=shards.map(ids=>{
+   let serial=0,parallel=0,longest=0;
+   for(const id of ids){const e=weights.get(id);if(e.serial)serial+=e.p95Ms;else{parallel+=e.p95Ms;longest=Math.max(longest,e.p95Ms);}}
+   return setupMs+serial+Math.ceil(parallel/workerCount+longest*(1-1/workerCount));
+  });
+  if(durations.some(t=>t>maxShardMs))continue;
+  const waves=Array(Math.min(n,slots)).fill(0);
+  for(const t of durations.slice().sort((a,b)=>b-a)){const i=waves.indexOf(Math.min(...waves));waves[i]+=queueMs+t;}
+  const wallMs=Math.max(...waves),runnerMs=durations.reduce((a,b)=>a+b,0),score=wallMs+runnerMs*runnerCostWeight;
+  if(!best||score<best.score)best={shards,actualPredictedMs:durations,wallMs,runnerMs,score};
+ }
+ return best;
+}
