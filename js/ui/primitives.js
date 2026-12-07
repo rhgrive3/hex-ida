@@ -64,8 +64,8 @@ const REASONS = {
     'Reached the display limit, so only part of the results are shown. Narrow your query to find specific matches.',
   ],
   'function-discovery-incomplete': [
-    '関数をまだ全部は見つけていません。引き続き探索できます。',
-    'Not all functions have been discovered yet. You can continue scanning.',
+    '関数をまだ全部は見つけていません。',
+    'Not all functions have been discovered yet.',
   ],
   'function-scan-budget': [
     '一度に調べる関数数の上限に達したため、途中までの結果を表示しています。',

@@ -164,6 +164,10 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       recordFailedWindow(target, target.failedWindow.begin, target.failedWindow.end);
     }
   }
+  // Canonical continuation may append rows while a supplemental read is pending.
+  // Reconcile against the same canonical rows used below, including coverage counts.
+  const currentKeys = new Set(rows.map(row => `${row.addr}:${row.text}`));
+  ranked = ranked.filter(({ row }) => !currentKeys.has(`${row.addr}:${row.text}`));
   const recoveredByAddr = new Map();
   for (const { row, clippedByBoundary } of ranked) {
     if (!clippedByBoundary || row.addr == null) continue;

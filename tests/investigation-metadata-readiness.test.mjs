@@ -185,6 +185,31 @@ test('keeps distinct matches despite repeats and does not modify canonical cover
   assert.equal(out.complete, false);
 });
 
+test('reconciles canonical rows appended while a query read is pending', async () => {
+  const text = 'spectral envelope';
+  const ctx = queryStringFixture([[75, text], [1000, text]]);
+  const rows = Object.assign([], { complete:false });
+  let release;
+  let started;
+  const waiting = new Promise(resolve => { started = resolve; });
+  const blocked = new Promise(resolve => { release = resolve; });
+  const pending = run({ ...ctx, read:async (addr, length) => {
+    started();
+    await blocked;
+    return ctx.read(addr, length);
+  } }, rows);
+  await waiting;
+  rows.push({ addr:ctx.map.vmAddr + 75n, text });
+  rows.push({ addr:ctx.map.vmAddr + 75n, text:'different text' });
+  release();
+  const out = await pending;
+  assert.equal(out.filter(row => row.addr === ctx.map.vmAddr + 75n && row.text === text).length, 1);
+  assert.ok(out.some(row => row.addr === ctx.map.vmAddr + 75n && row.text === 'different text'));
+  assert.ok(out.some(row => row.addr === ctx.map.vmAddr + 1000n && row.text === text));
+  assert.equal(out.queryCoverage.matches, 1);
+  assert.equal(rows.length, 2);
+});
+
 test('never trusts bytes read from a different mapping, and skips complete indexes and zero-fill', async () => {
   const ctx = queryStringFixture([[75, 'spectral envelope']]);
   const wrong = async (addr, length) => ({ ...await ctx.read(addr, length), fileOffset:0n });
