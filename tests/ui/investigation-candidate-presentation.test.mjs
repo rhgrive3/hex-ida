@@ -35,6 +35,24 @@ test('candidate sheet separates field evidence from navigable function candidate
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
+  const resumeCases = await page.evaluate(async () => {
+    const { appendCompleteness } = await import('/js/ui/panels/investigation.js');
+    const host = document.createElement('div');
+    let invoked = 0;
+    const check = (complete, reasons) => {
+      host.replaceChildren();
+      appendCompleteness(host, {completeness:{complete:false,reasons}, context:{strings:{complete}}}, {onContinue:() => { invoked++; }});
+      const action = host.querySelector('.ui-status-action');
+      action?.click();
+      return {notice:host.children.length,action:!!action};
+    };
+    return {rtti:check(true,['cxx-rtti-budget-limited']),
+      both:check(false,['cxx-rtti-budget-limited','strings-partial']),
+      failed:check(true,['strings-read-failed']), invoked};
+  });
+  assert.deepEqual(resumeCases, {rtti:{notice:1,action:false},
+    both:{notice:1,action:true},failed:{notice:1,action:false},invoked:1});
+
   const show = async (pin, candidates = [], lang = 'en') => {
     await page.evaluate(async ({ pin, candidates, lang }) => {
       const { closeAllSheets } = await import('/js/ui.js');

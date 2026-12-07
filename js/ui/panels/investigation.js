@@ -373,7 +373,12 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
     return true;
   });
   if (initialReasons.length > 0 && rawReasons.length === 0) return null;
-  const hasIncompleteDiscovery = rawReasons.some((r) => r.includes('function-discovery-incomplete') || r === 'functions-partial');
+  // Both consumers resume only the string cursor, not RTTI or other evidence.
+  // A completed string scan (including recorded unreadable intervals) cannot advance.
+  const strings = result?.context?.strings;
+  const canContinueStrings = strings != null
+    ? strings.complete !== true
+    : rawReasons.some(r => r === 'strings-partial' || r === 'input-budget');
   const lead = rawReasons.length
     ? ''
     : pick('一部のみ確認済みです。未走査の範囲にも候補がある可能性があります。', 'Partial scan. Unscanned areas may still contain matches.');
