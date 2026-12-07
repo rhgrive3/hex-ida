@@ -18,24 +18,40 @@ import {
 const matrices=[];
 const proofPath=process.env.HEX_X86_CLOSURE_PROOF;
 const targetSha=process.env.HEX_X86_CLOSURE_TARGET_SHA;
-function publishProof(validated) {
+function publishProof(validated, failure = null) {
   if (!proofPath) return;
   assert.match(targetSha ?? '', /^[0-9a-f]{40}$/);
   mkdirSync(dirname(proofPath), {recursive:true});
-  writeFileSync(proofPath, JSON.stringify({
-    targetSha, validated, matrices,
-  })+'\n');
+  const payload = { targetSha, validated, matrices };
+  if (failure !== null) payload.failure = failure;
+  writeFileSync(proofPath, JSON.stringify(payload)+'\n');
 }
 assert.equal(X86_LONG64_DECODER_WITNESSES.length,1487);
 await forEachX86BrowserSession(async ({engine,browserVersion,decodeAndLift})=>{
   const decodedRows=[];
   const observed=new WeakMap();
-  for(const [id,name,hex] of X86_LONG64_DECODER_WITNESSES) {
-    const bytes=bytesFromX86Long64WitnessHex(hex);
-    const [{decoded:instruction,effects}]=await decodeAndLift(bytes,0x100000n+BigInt(id)*0x20n);
-    assert.equal(instruction.instructionCode,id,`${engine}: exact canonical witness ID: ${name}`);
-    observed.set(instruction,effects);
-    decodedRows.push({id,name,hex,instruction});
+  let currentWitnessId=null;
+  let currentWitnessName=null;
+  try {
+    for(const [id,name,hex] of X86_LONG64_DECODER_WITNESSES) {
+      currentWitnessId=id;
+      currentWitnessName=name;
+      const bytes=bytesFromX86Long64WitnessHex(hex);
+      const [{decoded:instruction,effects}]=await decodeAndLift(bytes,0x100000n+BigInt(id)*0x20n);
+      assert.equal(instruction.instructionCode,id,`${engine}: exact canonical witness ID: ${name}`);
+      observed.set(instruction,effects);
+      decodedRows.push({id,name,hex,instruction});
+    }
+  } catch (error) {
+    publishProof(false, {
+      engine,
+      browserVersion,
+      failingWitnessId: currentWitnessId,
+      failingWitnessName: currentWitnessName,
+      decodedCount: decodedRows.length,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
   }
   // Bundle metadata.family is diagnostic, not dispatcher ownership (e.g.
   // flags, bit-manipulation and foundation). Use the existing canonical
