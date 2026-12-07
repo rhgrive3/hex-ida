@@ -459,6 +459,59 @@ void test_wo5_large_function_scaled_arenas_zero_oom() {
   std::printf("  [PASS] WO-5 large functions (512/2048/4096 words) zero OOM & lease reuse\n");
 }
 
+void test_wo5_emit_retry_after_max_scratch_warmup() {
+  // Build a <= 512-word function (344 words) whose structured C + AST + linemap
+  // exceeds the 1 MiB fixed emit arena, requiring the 4 MiB dynamic emit retry.
+  std::vector<uint32_t> dense_med;
+  dense_med.push_back(0xa9bf7bfdu);  // stp x29, x30, [sp, #-16]!
+  dense_med.push_back(0x910003fdu);  // mov x29, sp
+  for (int k = 0; k < 80; ++k) {
+    dense_med.push_back(0x4c402000u);  // ld1 {v0.16b-v3.16b}, [x0]
+    dense_med.push_back(0x4c002000u);  // st1 {v0.16b-v3.16b}, [x0]
+  }
+  for (int c = 0; c < 6; ++c) {
+    for (int i = 0; i < 10; ++i) {
+      dense_med.push_back(0xdac00000u);  // rbit x0, x0
+      dense_med.push_back(0xf9000020u);  // str x0, [x1]
+      dense_med.push_back((i + 2 < 10) ? 0xb4000082u : 0x91000400u);
+    }
+  }
+  dense_med.push_back(0xa8c17bfdu);  // ldp x29, x30, [sp], #16
+  dense_med.push_back(0xd65f03c0u);  // ret
+  assert(dense_med.size() == 344u);
+
+  // Cold start reference.
+  assert(hex_engine_init() == HEX_OK);
+  assert(hex_engine_decompile_arm64(
+             dense_med.data(), static_cast<uint32_t>(dense_med.size()),
+             0x10000ULL, "emit_retry_fn", 13u, HEX_EMIT_FLAG_NONE) == HEX_OK);
+  const std::string cold_out(
+      hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  assert(cold_out.size() > 256u * 1024u);
+
+  // Warm up with a 4096-word function so the dynamic scratch lease is already at
+  // kMaxDynamicScratchBytes (36 MiB), then re-run the <= 512-word function.
+  std::vector<uint32_t> large_fn;
+  large_fn.push_back(0xa9bf7bfdu);
+  large_fn.push_back(0x910003fdu);
+  while (large_fn.size() + 2u < 4096u) large_fn.push_back(0x91000400u);
+  large_fn.push_back(0xa8c17bfdu);
+  large_fn.push_back(0xd65f03c0u);
+
+  assert(hex_engine_init() == HEX_OK);
+  assert(hex_engine_decompile_arm64(
+             large_fn.data(), static_cast<uint32_t>(large_fn.size()),
+             0x20000ULL, "warmup_large", 12u, HEX_EMIT_FLAG_NONE) == HEX_OK);
+  assert(hex_engine_decompile_arm64(
+             dense_med.data(), static_cast<uint32_t>(dense_med.size()),
+             0x10000ULL, "emit_retry_fn", 13u, HEX_EMIT_FLAG_NONE) == HEX_OK);
+  const std::string warm_out(
+      hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+  assert(warm_out == cold_out);
+
+  std::printf("  [PASS] WO-5 <=512-word emit retry succeeds after 36 MiB scratch warmup\n");
+}
+
 }  // namespace
 
 int main() {
@@ -471,6 +524,7 @@ int main() {
   test_wave7_expanded_arm64_lifting();
   test_wave8_shifts_and_mov_alias();
   test_wo5_large_function_scaled_arenas_zero_oom();
+  test_wo5_emit_retry_after_max_scratch_warmup();
   std::printf("test_engine_runtime_native (ASan+UBSan): ALL PASS\n");
   return 0;
 }

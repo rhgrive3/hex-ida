@@ -1181,7 +1181,21 @@ HexStatus propagate_ssa_types(
   out_map->unique_count = 1u;
   out_map->chunk_cap = chunk_cap;
 
-  hex::ArenaScope scratch_scope(scratch_arena);
+  // Reclaim temporary solver tables on exit; when result_arena aliases scratch_arena
+  // and intern_type() allocated extra type chunks (or grew type_chunks) inside this
+  // scope, compact those chunks down to scratch_mark before releasing the solver tables.
+  const bool aliased_arenas = (&result_arena == &scratch_arena);
+  const uint32_t initial_chunk_cap = chunk_cap;
+  IrType** const initial_type_chunks = type_chunks;
+  const size_t scratch_mark = scratch_arena.used();
+  struct ConditionalScratchScope {
+    hex::Arena& arena;
+    size_t mark;
+    bool rewind;
+    ~ConditionalScratchScope() {
+      if (rewind) arena.restore(mark);
+    }
+  } scratch_scope{scratch_arena, scratch_mark, true};
 
   SsaSolverCtx ctx{};
   ctx.fn = &fn;
@@ -1195,7 +1209,10 @@ HexStatus propagate_ssa_types(
   ctx.sources = sources;
   ctx.hash_cap = 512u;
   ctx.hash_buckets = scratch_arena.alloc<uint32_t>(ctx.hash_cap);
-  if (ctx.hash_buckets == nullptr) return HEX_ERR_OOM;
+  if (ctx.hash_buckets == nullptr) {
+    out_map->reset();
+    return HEX_ERR_OOM;
+  }
   for (uint32_t i = 0u; i < ctx.hash_cap; ++i) ctx.hash_buckets[i] = kNoVal;
   ctx.hash_buckets[static_cast<uint32_t>(SsaSolverCtx::hash_ir_type(chunk0[0])) & (ctx.hash_cap - 1u)] = 0u;
   ctx.oom = false;
@@ -1220,6 +1237,7 @@ HexStatus propagate_ssa_types(
   if (ctx.val_names == nullptr || ctx.val_name_lens == nullptr || ctx.is_const_val == nullptr ||
       ctx.const_val == nullptr || ctx.worklist == nullptr || ctx.in_worklist == nullptr ||
       ctx.use_off == nullptr || ctx.inst_call_meta == nullptr || use_deg == nullptr) {
+    out_map->reset();
     return HEX_ERR_OOM;
   }
 
@@ -1324,7 +1342,10 @@ HexStatus propagate_ssa_types(
   ctx.use_off[value_count] = total_uses;
   ctx.use_ids = (total_uses > 0u) ? scratch_arena.alloc<uint32_t>(total_uses) : nullptr;
   uint32_t* cursor = scratch_arena.alloc<uint32_t>(value_count);
-  if ((total_uses > 0u && ctx.use_ids == nullptr) || cursor == nullptr) return HEX_ERR_OOM;
+  if ((total_uses > 0u && ctx.use_ids == nullptr) || cursor == nullptr) {
+    out_map->reset();
+    return HEX_ERR_OOM;
+  }
   hex::mem_copy(cursor, ctx.use_off, sizeof(uint32_t) * value_count);
   for (uint32_t i = 0u; i < value_count; ++i) {
     if (fn.insts[i].dead != 0u) continue;
@@ -1705,7 +1726,10 @@ HexStatus propagate_ssa_types(
     }
   }
 
-  if (ctx.oom) return HEX_ERR_OOM;
+  if (ctx.oom) {
+    out_map->reset();
+    return HEX_ERR_OOM;
+  }
 
   // Sync typed named values back into TypeEnv bindings.
   for (uint32_t v = 0u; v < value_count; ++v) {
@@ -1723,6 +1747,85 @@ HexStatus propagate_ssa_types(
   ctx.stats.converged = budget_hit ? 0u : 1u;
   ctx.stats.budget_exhausted = budget_hit ? 1u : 0u;
   if (out_stats != nullptr) *out_stats = ctx.stats;
+
+  if (aliased_arenas &&
+      (out_map->unique_count > IrTypeMap::kChunkSize ||
+       out_map->type_chunks != initial_type_chunks)) {
+    const uint32_t num_chunks =
+        (out_map->unique_count + IrTypeMap::kChunkSize - 1u) >> IrTypeMap::kChunkShift;
+    const uint32_t extra_chunks = (num_chunks > 1u) ? (num_chunks - 1u) : 0u;
+    static constexpr uint32_t kStackChunkPtrCap = 64u;
+    IrType* stack_chunk_ptrs[kStackChunkPtrCap];
+    IrType** src_chunks = (num_chunks <= kStackChunkPtrCap)
+                              ? stack_chunk_ptrs
+                              : scratch_arena.alloc<IrType*>(num_chunks);
+    const uintptr_t arena_base = reinterpret_cast<uintptr_t>(result_arena.base());
+    constexpr size_t kAlign = alignof(IrType) < 8u ? 8u : alignof(IrType);
+    const uintptr_t cur_addr = arena_base + scratch_mark;
+    const uintptr_t aligned_addr = (cur_addr + (kAlign - 1u)) & ~(kAlign - 1u);
+    const size_t chunk_bytes = static_cast<size_t>(IrTypeMap::kChunkSize) * sizeof(IrType);
+    bool can_compact = (src_chunks != nullptr && aligned_addr >= cur_addr);
+    if (can_compact) {
+      for (uint32_t c = 0u; c < num_chunks; ++c) {
+        src_chunks[c] = out_map->type_chunks[c];
+      }
+      for (uint32_t c = 1u; c < num_chunks; ++c) {
+        const uintptr_t dst_addr = aligned_addr + static_cast<size_t>(c - 1u) * chunk_bytes;
+        const uintptr_t src_addr = reinterpret_cast<uintptr_t>(src_chunks[c]);
+        if (src_chunks[c] == nullptr || dst_addr > src_addr) {
+          can_compact = false;
+          break;
+        }
+      }
+      if (can_compact && src_chunks != stack_chunk_ptrs) {
+        const uintptr_t dst_end = aligned_addr + static_cast<size_t>(extra_chunks) * chunk_bytes;
+        if (dst_end > reinterpret_cast<uintptr_t>(src_chunks)) {
+          can_compact = false;
+        }
+      }
+    }
+
+    if (can_compact) {
+      scratch_arena.restore(scratch_mark);
+      IrType* dst_base = nullptr;
+      if (extra_chunks > 0u) {
+        dst_base = result_arena.alloc<IrType>(
+            static_cast<size_t>(extra_chunks) * IrTypeMap::kChunkSize);
+        if (dst_base == nullptr) {
+          out_map->reset();
+          return HEX_ERR_OOM;
+        }
+        for (uint32_t c = 1u; c < num_chunks; ++c) {
+          IrType* dst = dst_base + static_cast<size_t>(c - 1u) * IrTypeMap::kChunkSize;
+          hex::mem_move(dst, src_chunks[c], chunk_bytes);
+        }
+      }
+      if (num_chunks <= initial_chunk_cap) {
+        initial_type_chunks[0] = chunk0;
+        for (uint32_t c = 1u; c < num_chunks; ++c) {
+          initial_type_chunks[c] = dst_base + static_cast<size_t>(c - 1u) * IrTypeMap::kChunkSize;
+        }
+        for (uint32_t c = num_chunks; c < initial_chunk_cap; ++c) {
+          initial_type_chunks[c] = nullptr;
+        }
+        out_map->type_chunks = initial_type_chunks;
+        out_map->chunk_cap = initial_chunk_cap;
+      } else {
+        IrType** new_table = result_arena.alloc<IrType*>(num_chunks);
+        if (new_table == nullptr) {
+          out_map->reset();
+          return HEX_ERR_OOM;
+        }
+        new_table[0] = chunk0;
+        for (uint32_t c = 1u; c < num_chunks; ++c) {
+          new_table[c] = dst_base + static_cast<size_t>(c - 1u) * IrTypeMap::kChunkSize;
+        }
+        out_map->type_chunks = new_table;
+        out_map->chunk_cap = num_chunks;
+      }
+    }
+    scratch_scope.rewind = false;
+  }
 
   return budget_hit ? HEX_ERR_RESOURCE_LIMIT : HEX_OK;
 }
