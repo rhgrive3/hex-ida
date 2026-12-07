@@ -652,9 +652,11 @@ class CfgStructurer {
       if (last && last->kind == CSTMT_EXPR && last->expr && last->expr->kind == CEXPR_CALL &&
           last->expr->text == "__builtin_trap") return true;
       const uint64_t pc = effective_term_addr(blk);
-      // Trap instructions already have a builtin call in the lowered block.
-      // A known noreturn callee also ends the block, even without a C prototype.
-      CExpr* end = builder_.make_call(blk.stmt_count ? "__builtin_unreachable" : "__builtin_trap",
+      // A nonempty block is not proof of a noreturn callee. A real trap
+      // must remain observable after preceding side effects; unreachable
+      // would instead introduce undefined behavior on that path. For a
+      // genuinely noreturn call this conservative trap is never executed.
+      CExpr* end = builder_.make_call("__builtin_trap",
                                       nullptr, 0u, CType::void_t(), pc, blk.id);
       CStmt* stmt = builder_.make_expr_stmt(end, pc, blk.id);
       if (!end || !stmt || !out.push_back(stmt)) return false;

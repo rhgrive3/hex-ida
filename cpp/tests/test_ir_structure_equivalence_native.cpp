@@ -28,7 +28,7 @@ constexpr uint32_t kMaxBlocks = 12u;
   } \
 } while (false)
 
-enum class Outcome { Prefix, Fuel, Return, Falloff };
+enum class Outcome { Prefix, Fuel, SilentCycle, Return, Falloff };
 using Tape = std::array<int32_t, kMaxBlocks>;
 Tape empty_tape() {
   Tape tape{};
@@ -85,7 +85,11 @@ struct Input {
 
 Outcome run_cfg(const std::vector<Input>& graph, Trace& trace) {
   uint32_t block = 0u;
+  // Visits change only when an event is emitted, so revisiting a block at
+  // the same event count proves a deterministic silent cycle.
+  std::set<std::pair<uint32_t, size_t>> states;
   for (uint32_t i = 0u; i < kStepLimit && trace.events.size() < kTraceLimit; ++i) {
+    if (!states.emplace(block, trace.events.size()).second) return Outcome::SilentCycle;
     const Input& ins = graph[block];
     if (ins.mark) trace.events.push_back(block);
     if (ins.taken < 0) {
@@ -148,7 +152,7 @@ std::vector<Tape> coverage_tapes(const std::vector<Input>& graph) {
 bool equivalent(Trace& a, Outcome ao, Trace& b, Outcome bo) {
   if (a.events.size() > kTraceLimit) a.events.resize(kTraceLimit);
   if (b.events.size() > kTraceLimit) b.events.resize(kTraceLimit);
-  return a.events == b.events && ao == bo;
+  return ao != Outcome::Fuel && bo != Outcome::Fuel && a.events == b.events && ao == bo;
 }
 
 // Compile the emitted C AST into an independent small-step program. Labels
@@ -185,7 +189,9 @@ class AstMachine {
         Op dispatch{stmt, next, 0u, {}};
         dispatch.cases.resize(stmt->case_count);
         uint32_t fallthrough = next;
-        std::set<int64_t> values;
+        // The model's key() is signed int32_t (C integer promotion width 32).
+        // Distinct int64 literals can collide after conversion to that type.
+        std::set<uint32_t> values;
         bool has_default = false;
         for (uint32_t i = stmt->case_count; i; --i) {
           const CSwitchCase& c = stmt->cases[i - 1u];
@@ -198,7 +204,7 @@ class AstMachine {
           } else {
             if (!c.value_count || !c.values) valid_ = false;
             for (uint32_t k = 0; c.values && k < c.value_count; ++k) {
-              if (!values.insert(c.values[k]).second) valid_ = false;
+              if (!values.insert(static_cast<uint32_t>(c.values[k])).second) valid_ = false;
             }
           }
         }
@@ -219,7 +225,9 @@ class AstMachine {
   }
 
   Outcome run(uint32_t pc, Trace& trace) const {
+    std::set<std::pair<uint32_t, size_t>> states;
     for (uint32_t i = 0u; i < 8u * kStepLimit && pc && trace.events.size() < kTraceLimit; ++i) {
+      if (!states.emplace(pc, trace.events.size()).second) return Outcome::SilentCycle;
       const Op& op = ops_[pc];
       const CStmt* stmt = op.stmt;
       switch (stmt->kind) {
@@ -229,12 +237,12 @@ class AstMachine {
           pc = trace.eval(stmt->cond) ? op.next : op.other;
           break;
         case CSTMT_SWITCH: {
-          const int64_t key = trace.eval(stmt->cond);
+          const uint32_t key = trace.eval(stmt->cond);
           pc = op.next;
           for (uint32_t j = 0u; j < stmt->case_count; ++j) {
             const CSwitchCase& c = stmt->cases[j];
             for (uint32_t k = 0u; k < c.value_count; ++k) {
-              if (c.values[k] == key) pc = op.cases[j];
+              if (static_cast<uint32_t>(c.values[k]) == key) pc = op.cases[j];
             }
           }
           break;
@@ -378,8 +386,28 @@ void test_oracle_controls() {
   AstMachine empty;
   const Outcome ao = run_cfg({{0, -1, false}}, original);
   const Outcome bo = empty.run(0u, emitted);
-  CHECK(ao == Outcome::Fuel && bo == Outcome::Falloff);
+  CHECK(ao == Outcome::SilentCycle && bo == Outcome::Falloff);
   CHECK(!equivalent(original, ao, emitted, bo));
+  CHECK(!equivalent(original, Outcome::Fuel, emitted, Outcome::Fuel));
+  // A long finite path is not proof of divergence, even if its observable
+  // prefix is identical to that of the source self-loop.
+  {
+    Fixture f;
+    CStmt noop{};
+    noop.kind = CSTMT_EXPR;
+    CStmt* ret = f.builder.make_return(f.builder.make_const_int(0));
+    std::vector<CStmt*> stmts(8u * kStepLimit, &noop);
+    stmts.push_back(ret);
+    CStmt body{};
+    body.kind = CSTMT_BLOCK;
+    body.stmts = stmts.data();
+    body.stmt_count = static_cast<uint32_t>(stmts.size());
+    AstMachine finite;
+    Trace delayed{0u};
+    const auto outcome = finite.run(finite.compile(&body), delayed);
+    CHECK(outcome == Outcome::Fuel);
+    CHECK(!equivalent(original, ao, delayed, outcome));
+  }
 
   CStmt label{};
   label.kind = CSTMT_LABEL;
@@ -419,6 +447,11 @@ void test_oracle_controls() {
     AstMachine machine;
     machine.compile(&sw);
     CHECK(!machine.valid());
+    int64_t collision = 4294967297LL;
+    cases[1].values = &collision;
+    AstMachine converted;
+    converted.compile(&sw);
+    CHECK(!converted.valid());
     cases[0].value_count = cases[1].value_count = 0u;
     cases[0].is_default = cases[1].is_default = 1u;
     AstMachine defaults;
@@ -436,6 +469,29 @@ void test_oracle_controls() {
         trace.events.back() == 2u * kMaxBlocks + 3u) reaches_b3 = true;
   }
   CHECK(reaches_b3);
+}
+
+void test_trap_after_side_effect() {
+  for (bool force_layout : {false, true}) {
+    Fixture f;
+    CExpr* call = f.builder.make_call("side_effect", nullptr, 0u, CType::i(32u));
+    CStmt* stmts[] = {f.builder.make_expr_stmt(call)};
+    StructurerBlock block{};
+    block.term_op = TERM_TRAP;
+    block.stmts = stmts;
+    block.stmt_count = 1u;
+    StructurerOptions opts{};
+    if (force_layout) opts.max_work_steps = 0u;
+    const auto result = structure_cfg(f.builder, {&block, 1u, 0u}, opts);
+    CHECK(result.ok);
+    const auto printed = print_c_stmt(f.arena, result.root_block);
+    CHECK(printed.ok);
+    const std::string code(printed.text, printed.text_len);
+    const auto effect = code.find("side_effect();");
+    const auto trap = code.find("__builtin_trap();");
+    CHECK(effect != std::string::npos && trap != std::string::npos && effect < trap);
+    CHECK(code.find("__builtin_unreachable") == std::string::npos);
+  }
 }
 
 void test_boundaries() {
@@ -646,6 +702,7 @@ void test_generated_graphs() {
 
 int main() {
   test_oracle_controls();
+  test_trap_after_side_effect();
   test_boundaries();
   test_short_circuit();
   test_dominance_with_nonreturning_arm();
