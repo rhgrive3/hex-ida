@@ -9,7 +9,7 @@ workflow identity and independent artifact verification are deployed and tested.
 - cache-contract: domain-separated digest keys; stage-specific G-RECOMPILE invalidation; receipt (including an independently authenticated whole-receipt digest)
   decision with trust, expiry, attempt, coverage and revocation requirements; adaptive shard planner.
 - verify-receipt: Ed25519 verification against a pinned protected issuer, signed whole-receipt binding,
-  result-byte SHA-256 and independent observed-run status. Key provisioning, protected signer and
+  result-byte SHA-256, actual archive digest and independent observed-run status. Key provisioning, protected signer and
   GitHub run observer deployment are not included in this candidate.
 - observe-protected-run: read-only API contract for exact main push workflow, run attempt, artifact, revocation and recheck. The API transport, protected policy provisioning and verified artifact download remain deployment work.
 - input-manifest: hashes real checkout bytes, validates Git object identity, tracks path and mode,
@@ -46,3 +46,5 @@ workflow identity and independent artifact verification are deployed and tested.
 
 Do not treat the presence of the prototype policy functions or this document as evidence that
 production CI is already accelerated or that independent review has passed.
+
+The signer must issue a detached receipt after upload, outside the artifact it authenticates; the artifact ID is signed and the API-reported archive digest must match actual bytes. The protected caller still needs a bounded archive reader and trust-policy provisioning. No production reuse is enabled.
