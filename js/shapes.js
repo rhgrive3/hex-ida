@@ -130,10 +130,8 @@ function getShapeIndex(folded) {
 }
 
 /**
- * Aggregate by object-provenance + displacement when provenance is available.
- * Unknown-provenance scans retain low-confidence displacement aggregation for
- * backward compatibility, never full-strength cross-object evidence.
- * Returned Map carries `complete`/`capped` metadata from the worker scan.
+ * Record one add-and-write-back site in a field's bounded increase sample.
+ * Sets `increaseSitesCapped` once a distinct site no longer fits.
  */
 export function addIncreaseSite(entry, site) {
   const sites = entry.increaseSites ?? (entry.increaseSites = []);
@@ -142,6 +140,12 @@ export function addIncreaseSite(entry, site) {
   else entry.increaseSitesCapped = true;
 }
 
+/**
+ * Aggregate by object-provenance + displacement when provenance is available.
+ * Unknown-provenance scans retain low-confidence displacement aggregation for
+ * backward compatibility, never full-strength cross-object evidence.
+ * Returned Map carries `complete`/`capped` metadata from the worker scan.
+ */
 export function foldShapes(scan) {
   const out = new Map();
   const unsupported = scan?.unsupported === true;
