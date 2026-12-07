@@ -821,7 +821,7 @@ int main(void) {
   {
     static const uint32_t call_i128_words[] = {
         0xD2800540u,  // mov x0, #42
-        0xD2800001u,  // mov x1, #0
+        0xD28000E1u,  // mov x1, #7
         0x940003FEu,  // bl 0x2000 (from base 0x1000 + 8)
         0xCA010000u,  // eor x0, x0, x1
         0xD65F03C0u,  // ret
@@ -896,14 +896,18 @@ int main(void) {
       f << std::string(res.text, res.text_len)
         << "\n#include <assert.h>\n"
         << "int main(void) {\n"
-        << "  assert(call_i128_hi() == 43ULL);\n"
+        << "  assert(call_i128_hi() == 37ULL);\n"
         << "  return 0;\n"
         << "}\n";
     }
     {
       std::ofstream f(callee_c);
       f << "#include <stdint.h>\n"
-        << "unsigned __int128 transform(unsigned __int128 v) { return ((unsigned __int128)1 << 64) | (uint64_t)v; }\n";
+        << "unsigned __int128 transform(unsigned __int128 v) {\n"
+        << "  uint64_t lo = (uint64_t)v;\n"
+        << "  uint64_t hi = (uint64_t)(v >> 64);\n"
+        << "  return ((unsigned __int128)(hi + 1ULL) << 64) | (lo + 3ULL);\n"
+        << "}\n";
     }
     char opt0[] = "-O0";
     char* icompile[] = {cc, std, opt0, strict, strict_ptr, strict_decl, out,

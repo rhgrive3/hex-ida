@@ -175,7 +175,8 @@ static bool is_x0_castable_ret(const CType& t) {
 static bool is_declarable_call_ret(const CType& t) {
   if (is_x0_castable_ret(t)) return true;
   if (t.ptr_depth == 0u && t.kind == CTYPE_VOID) return true;
-  return t.ptr_depth == 0u && t.kind == CTYPE_FLOAT && (t.width_bits == 32u || t.width_bits == 64u);
+  if (t.ptr_depth == 0u && t.kind == CTYPE_FLOAT && (t.width_bits == 32u || t.width_bits == 64u)) return true;
+  return t.ptr_depth == 0u && (t.kind == CTYPE_INT || t.kind == CTYPE_UINT) && t.width_bits == 128u;
 }
 
 static bool sv_equals_cstr(hex::StringView sv, const char* s) {
@@ -255,24 +256,27 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
   }
   if (!constrains) return;
   if (!direct_ret) {
-    // A cast call target must stay declared; it is declared `uint64_t`.
+    // A cast call target must stay declared; default to `uint64_t` only if no
+    // direct call has already established a concrete return type.
     set.is_cast_target[i] = true;
     set.skip[i] = false;
-    set.ret_types[i] = CType::unknown();
-    set.typed[i] = true;
+    if (!set.typed[i]) {
+      set.ret_types[i] = CType::unknown();
+      set.typed[i] = true;
+    }
     return;
   }
-  if (set.is_cast_target[i]) return;
   const CType declared = set.ret_types[i];
   if (!is_declarable_call_ret(site)) {
-    set.skip[i] = true;
+    if (!set.is_cast_target[i]) set.skip[i] = true;
     return;
   }
-  if (!set.typed[i]) {
+  if (!set.typed[i] || (set.is_cast_target[i] && !declared.is_known())) {
     set.ret_types[i] = site;
     set.typed[i] = true;
     return;
   }
+  if (set.is_cast_target[i]) return;
   const CType have = declared.is_known() ? declared : CType::u(64u);
   if (same_decl_type(have, site)) return;
   if (is_x0_castable_ret(have) && is_x0_castable_ret(site)) {

@@ -1691,13 +1691,10 @@ struct LoweringCtx {
           ++*unknown_arg_count;
         }
       }
-      // Preserve a typed call when float or scalar 128-bit args/returns are
-      // used, because CPrinter emits unprototyped extern declarations (`extern ret fn();`)
-      // where default argument promotion would promote float -> double and
-      // 128-bit returns are omitted from extern declarations.
-      const bool ret_is_scalar128 = (argc > 0u && ret_ty.ptr_depth == 0u && ret_ty.width_bits == 128u &&
-                                     (ret_ty.kind == CTYPE_INT || ret_ty.kind == CTYPE_UINT));
-      if ((has_f32_arg || has_scalar128_arg || ret_is_scalar128 ||
+      // Preserve a typed call when float or scalar 128-bit args are passed,
+      // because CPrinter emits unprototyped extern declarations (`extern ret fn();`)
+      // where default argument promotion would promote float -> double.
+      if ((has_f32_arg || has_scalar128_arg ||
            ((!site || !site->has_proto) && has_wide128_arg)) &&
           !has_unknown_arg_type) {
         need_typed_unproto_cast = true;
