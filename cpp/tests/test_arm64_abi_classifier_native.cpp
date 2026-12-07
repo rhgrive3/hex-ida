@@ -1280,13 +1280,14 @@ int main() {
     hex::abi::CallPrototype proto64{};
     proto64.args = &td64;
     proto64.arg_count = 1u;
+    proto64.has_args = true;
+    proto64.ret = td64;
+    proto64.has_return = true;
     hex::abi::ClassifiedCallArgs args64{};
     hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto64, args64);
-    assert(args64.partial == 0u && args64.arg_count == 1u);
-    assert(args64.args[0].abi_class == hex::abi::AbiClass::HFA);
-    assert(args64.args[0].reg_count == 2u);
+    assert(args64.partial == 0u && args64.src_count == 2u);
+    assert(args64.srcs[0].abi_class == hex::abi::AbiClass::HFA);
 
-    proto64.return_type = &td64;
     hex::abi::ClassifiedReturn ret64{};
     hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto64, ret64);
     assert(ret64.partial == 0u && ret64.abi_class == hex::abi::AbiClass::HFA && ret64.reg_count == 2u);
@@ -1305,11 +1306,13 @@ int main() {
     hex::abi::CallPrototype proto128{};
     proto128.args = &td128;
     proto128.arg_count = 1u;
+    proto128.has_args = true;
+    proto128.ret = td128;
+    proto128.has_return = true;
     hex::abi::ClassifiedCallArgs args128{};
     hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto128, args128);
     assert(args128.partial != 0u);
 
-    proto128.return_type = &td128;
     hex::abi::ClassifiedReturn ret128{};
     hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto128, ret128);
     assert(ret128.partial != 0u);
