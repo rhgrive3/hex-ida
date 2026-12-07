@@ -3642,6 +3642,58 @@ static void test_stage4a_assign_ptr_int_coercion_positive_and_negative() {
   }
 }
 
+// The inferred field type is deliberately signed in all three fixtures.
+static void test_gp_load_pointer_coercion_preserves_architectural_width() {
+  struct LoadCase { uint8_t width; uint8_t bytes; bool sign; };
+  const LoadCase cases[] = {{64u, 4u, true}, {32u, 1u, true}, {32u, 1u, false}};
+  for (const auto& c : cases) {
+    MiniIrBuilder b;
+    const uint64_t addr = 0x2500ULL;
+    const uint32_t p = b.param(reg_slot_gp(0u), 64u, addr);
+    const uint32_t ld = b.add(OP_MEM_LOAD, c.width, p, kNoVal, kNoVal, 0ULL, addr + 4u);
+    b.insts[ld].reg_class = REG_CLASS_GP;
+    b.insts[ld].mem_bytes = c.bytes;
+    b.insts[ld].mem_flags = c.sign ? IR_MEM_SIGNED : IR_MEM_NONE;
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.succ_true = term.succ_false = -1;
+    term.val = ld;
+    term.pc = addr + 8u;
+    uint32_t count = b.count;
+    static uint8_t buf[512u * 1024u];
+    hex::Arena arena;
+    arena.init_fixed(buf, sizeof(buf));
+    IrTypeMap tmap{};
+    tmap.types = hex::arena_alloc_zeroed<IrType>(arena, count);
+    tmap.sources = hex::arena_alloc_zeroed<TypeSource>(arena, count);
+    tmap.value_count = count;
+    CHECK(tmap.types && tmap.sources);
+    tmap.types[p] = IrType::ptr(1u);
+    tmap.types[ld] = IrType::int_n(c.bytes * 8u);
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &count;
+    in.inst_cap = 128u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &addr;
+    in.types = &tmap;
+    IrCBackendConfig cfg{};
+    cfg.ret_type = CType::ptr_to(CType::void_t());
+    cfg.printer.emit_function_header = true;
+    cfg.printer.emit_stdint_header = true;
+    const IrCBackendResult result = run_ir_c_backend(arena, in, cfg);
+    CHECK(result.ok && result.printed.text != nullptr);
+    // Check the actual C cast chain, not just that a pointer cast exists.
+    const char* expected = c.width == 64u ? "(void*)(uint64_t)(int64_t)" :
+                           c.sign ? "(void*)(uint64_t)(uint32_t)(int32_t)" :
+                                    "(void*)(uint64_t)(uint32_t)(uint8_t)";
+    if (!std::strstr(result.printed.text, expected))
+      std::fprintf(stderr, "missing architectural load coercion %s in %s\n", expected, result.printed.text);
+    CHECK(std::strstr(result.printed.text, expected) != nullptr);
+  }
+}
+
 static void test_self_call_gp_arg_ptr_int_coercion_positive_and_negative() {
   // Positive: Self-recursive call passing uint64_t to a void* parameter
   // (a2) must insert an explicit `(void*)` cast.
@@ -3823,6 +3875,7 @@ int main() {
   test_deep_diamond_cexpr_dag_no_hang();
   test_callee_saved_in_x_decl_type_and_typed_icall_coercion();
   test_stage4a_assign_ptr_int_coercion_positive_and_negative();
+  test_gp_load_pointer_coercion_preserves_architectural_width();
   test_self_call_gp_arg_ptr_int_coercion_positive_and_negative();
   std::printf("[PASS] test_ir_c_backend_native (%u checks)\n", g_checks);
   return 0;

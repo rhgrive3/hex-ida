@@ -3065,7 +3065,90 @@ static void test_fp_return_excludes_clobbered_x0() {
       for (uint32_t block = 0u; block < b.fn.num_blocks; ++block)
         if (b.fn.cfg.reachable_mask[block] && b.fn.terms[block].op == TERM_RET)
           CHECK(b.fn.terms[block].val != kNoVal);
+
+      const SsaCallProtoLookup lookup{
+        [](void* user, uint64_t target, uint32_t, CallPrototype* out) -> bool {
+          const uint32_t mode = *static_cast<const uint32_t*>(user);
+          const bool first = target == kBase + 4u + 16u * 4u;
+          if (!first && mode == 0u) return false;
+          *out = make_proto(nullptr, 0u);
+          out->has_return = true;
+          out->ret = first || mode == 2u ? t_double() : t_int("int64_t", 64u);
+          return true;
+        }, &mode};
+      alignas(16) static uint8_t output[512u * 1024u];
+      alignas(16) static uint8_t scratch[1024u * 1024u];
+      hex::Arena oa, sa;
+      oa.init_fixed(output, sizeof(output));
+      sa.init_fixed(scratch, sizeof(scratch));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.protos = &lookup;
+      IrV2Result result{};
+      const HexStatus status = decompile_arm64_ir_v2(oa, sa, in, &result);
+      if (mode == 2u) {
+        CHECK(status == HEX_OK && result.text != nullptr);
+        CHECK(std::strstr(result.text, "return ") != nullptr);
+      } else {
+        CHECK(status == HEX_ERR_UNSUPPORTED);
+        CHECK(result.failed_stage == IRV2_VALIDATE);
+      }
     }
+  }
+
+  // A known zero-argument void call must not invent X0 consumption
+  // from its legacy inline operands on the other exit.
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // g: double(void)
+        0xB4000073u, // cbz x19, -> 4
+        enc_bl(32),   // h: void(void)
+        0x1E6E1000u, // fmov d0,#1.0
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t target,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      if (target == kBase + 16u * 4u) {
+        out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+        out->ret_fp_bits = 64u;
+      } else {
+        out->ret_is_void = true;
+      }
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                         kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.has_ret_val && b.fn.ret_is_fp && !b.fn.ret_abi_ambiguous);
+  }
+  // A declared GP wrapper and proven GP callee agree; an unused SCVTF
+  // must not replace the declared result.
+  {
+    const uint32_t prog[] = {enc_bl(16), 0x9E620000u, enc_ret()};
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.explicit_ret_bank = SsaBuildOptions::ExplicitRetBank::GP;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                         kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.has_ret_val && !b.fn.ret_is_fp && !b.fn.ret_abi_ambiguous);
   }
 
   // Shared epilogue: X0 and D0 each join two distinct call definitions.
