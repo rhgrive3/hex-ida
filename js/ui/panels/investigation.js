@@ -380,7 +380,11 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
   const notice = statusNotice(rawReasons, {
     lead,
     actionLabel: pick('続きを調べる', 'Continue scanning'),
-    onAction: typeof onContinue === 'function' && (hasIncompleteDiscovery || rawReasons.length > 0) ? onContinue : null,
+    // The continuation handler only advances strings (or rechecks function
+    // discovery). It cannot resume a bounded RTTI producer.
+    onAction: typeof onContinue === 'function' &&
+      (hasIncompleteDiscovery || (result?.context?.strings?.complete !== true &&
+        rawReasons.some(r => r !== 'cxx-rtti-budget-limited' && r !== 'cxx-rtti-unavailable'))) ? onContinue : null,
   });
   body.append(notice);
   return notice;

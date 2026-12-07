@@ -473,3 +473,17 @@ test('A5-1f: installSharedAppArtifacts production path preserves no-signal waite
   assert.equal(cancelCount, 1);
   assert.equal(app.programBusy, null);
 });
+
+
+test('RTTI-only incompleteness must not offer a string continuation', async () => {
+  setLang('en');
+  await withMockDom(({body}) => {
+    const onContinue = () => {};
+    const result = {completeness:{complete:false,reasons:['cxx-rtti-budget-limited']},context:{strings:{complete:true}}};
+    assert.ok(appendCompleteness(body,result,{onContinue}));
+    assert.equal(body.querySelectorAll('button').some(b => b.textContent === 'Continue scanning'),false);
+    const partial = {completeness:{complete:false,reasons:['strings-partial','cxx-rtti-budget-limited']},context:{strings:{complete:false}}};
+    assert.ok(appendCompleteness(body,partial,{onContinue}));
+    assert.equal(body.querySelectorAll('button').some(b => b.textContent === 'Continue scanning'),true);
+  });
+});
