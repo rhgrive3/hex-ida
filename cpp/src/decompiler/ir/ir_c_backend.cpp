@@ -1638,6 +1638,30 @@ struct LoweringCtx {
     }
     const bool known_variadic = site && site->has_proto && (site->is_variadic || has_variadic_arg);
     const bool variadic_fixed_short = known_variadic && site->fixed_param_count > argc;
+    // A proven nonvariadic scalar signature is a real declaration, not a
+    // guessed function-pointer cast with a fictitious uint64_t return.
+    bool known_scalar_proto = site && site->has_proto && !site->proto_inferred &&
+        !known_variadic && !site->abi.uses_x8_sret && !site->abi.ret.is_aggregate &&
+        argc == site->arg_count && argc <= hex::abi::kMaxClassifierArgs;
+    bool requires_scalar_proto = false;
+    if (known_scalar_proto) {
+      using Class = hex::abi::AbiClass;
+      for (uint32_t i = 0; i < argc; ++i) {
+        const auto& a = site->abi.args[i];
+        if (a.is_aggregate || a.is_variadic_anonymous ||
+            (a.abi_class != Class::FP && a.abi_class != Class::INTEGER &&
+             a.abi_class != Class::WIDE_INTEGER)) {
+          known_scalar_proto = false;
+          break;
+        }
+        if ((a.abi_class == Class::FP && a.bits == 32u) ||
+            (a.abi_class == Class::WIDE_INTEGER && a.bits == 128u) ||
+            (a.abi_class == Class::INTEGER && a.bits == 128u)) {
+          requires_scalar_proto = true;
+        }
+      }
+    }
+    known_scalar_proto = known_scalar_proto && requires_scalar_proto;
     const uint32_t sig_param_count =
         known_variadic
             ? (variadic_fixed_short ? argc : site->fixed_param_count)
@@ -1648,7 +1672,7 @@ struct LoweringCtx {
     // signed integer reached by a bitwise operation still has the callee's
     // signed fixed type, and S0 must not be numerically converted from D0.
     bool variadic_fixed_invalid = false;
-    if (known_variadic && !variadic_fixed_short && !self_call) {
+    if ((known_scalar_proto || (known_variadic && !variadic_fixed_short)) && !self_call) {
       using Class = hex::abi::AbiClass;
       const CType ptr_int_ty = emit_stdint_header
                                    ? CType::custom(hex::StringView("uintptr_t", 9u), 64u)
@@ -1789,8 +1813,8 @@ struct LoweringCtx {
           ++*unknown_arg_count;
         }
       }
-      if (known_variadic) {
-        // Keep one canonical variadic prototype (`extern ret fn(fixed..., ...);`)
+      if (known_variadic || known_scalar_proto) {
+        // Keep one canonical prototype (`extern ret fn(fixed..., ...);`)
         // across calls with 0 or >=1 anonymous args so fixed float / __int128
         // parameters never suffer default argument promotion or split lowering.
         if (!variadic_fixed_short && !variadic_fixed_invalid && sig_param_count > 0u && !has_unknown_arg_type) {
@@ -1799,7 +1823,7 @@ struct LoweringCtx {
             fixed_tys[i] = normalize_sig_type(arg_buf[i]->type, true);
           }
           const CType sig_ret = normalize_sig_type(effective_call_ret(), false);
-          direct_call_sig = builder->make_func_sig(sig_ret, fixed_tys, sig_param_count, true);
+          direct_call_sig = builder->make_func_sig(sig_ret, fixed_tys, sig_param_count, known_variadic);
         }
         if (!direct_call_sig) {
           // Unconditionally fail closed whenever a sound variadic prototype
@@ -1906,6 +1930,22 @@ struct LoweringCtx {
     if (direct_callee.empty()) {
       const uint32_t fn = format_prefixed_hex("sub_", ins.imm, fbuf, sizeof(fbuf));
       direct_callee = hex::StringView(fbuf, fn);
+    }
+    // Explicitly classified anonymous scalar operands have known promoted C
+    // types; inferred register-only tails intentionally retain the existing view.
+    if (known_variadic && site && !site->abi.uses_x8_sret) {
+      using Class = hex::abi::AbiClass;
+      for (uint32_t i = sig_param_count; i < argc && i < site->arg_count && i < hex::abi::kMaxClassifierArgs; ++i) {
+        const auto& a = site->abi.args[i];
+        CExpr* v = arg_buf[i];
+        if (!a.is_variadic_anonymous || !v || a.param_index != static_cast<int32_t>(i) || a.is_aggregate) continue;
+        const bool integer = v->type.ptr_depth == 0u && (v->type.kind == CTYPE_INT || v->type.kind == CTYPE_UINT);
+        if (integer && (a.abi_class == Class::INTEGER || a.abi_class == Class::WIDE_INTEGER) &&
+            (a.bits == 32u || a.bits == 64u || a.bits == 128u) && v->type.width_bits >= a.bits) {
+          const CType target = a.is_signed ? CType::i(static_cast<uint8_t>(a.bits)) : CType::u(static_cast<uint8_t>(a.bits));
+          arg_buf[i] = required_cast(target, v, ins.pc, ins.block);
+        }
+      }
     }
     const bool has_unproto_ret_plan =
         (!self_call && call_ret_plans &&

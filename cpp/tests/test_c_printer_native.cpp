@@ -848,6 +848,16 @@ static void test_direct_call_extern_decls_and_x0_casts() {
   fn.body = b.make_block(vector_only, 1u);
   const auto vector_rejected = print_c_function(arena, fn, opts);
   assert(!vector_rejected.ok && vector_rejected.declaration_conflict);
+  // bool* is a full-width pointer, unlike a scalar bool return.
+  const auto bp = CType::ptr_to(CType::bool_t());
+  CStmt* pointer_join[] = {
+      b.make_expr_stmt(call("sub_bp", CType::u(64u))),
+      b.make_expr_stmt(call("sub_bp", bp)),
+      b.make_return(nullptr),
+  };
+  fn.body = b.make_block(pointer_join, 3u);
+  const auto pointer_ok = print_c_function(arena, fn, opts);
+  assert(pointer_ok.ok && contains(pointer_ok.text, "extern uint64_t sub_bp();"));
 }
 
 static void test_non_c11_main_signature_renamed_and_valid_main_preserved() {

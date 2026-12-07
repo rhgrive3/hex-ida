@@ -201,6 +201,10 @@ static bool sig_requires_proto(const CFuncSig* sig) {
   return false;
 }
 
+static bool is_scalar_bool(const CType& t) {
+  return t.kind == CTYPE_BOOL && t.ptr_depth == 0u;
+}
+
 static bool is_gp_int_type(const CType& t) {
   if (t.ptr_depth != 0u) return false;
   if (t.kind == CTYPE_BOOL) return true;
@@ -429,7 +433,7 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
         return;
       }
       // A narrow ABI bool result does not define the whole X0 register.
-      if (set.ret_types[i].kind != CTYPE_BOOL && site.kind != CTYPE_BOOL &&
+      if (!is_scalar_bool(set.ret_types[i]) && !is_scalar_bool(site) &&
           is_x0_castable_ret(set.ret_types[i]) && is_x0_castable_ret(site) &&
           !sig_requires_proto(set.sigs[i]) && !sig_requires_proto(call_sig)) {
         set.state[i] = CallExternState::DirectX0Widened;
@@ -442,7 +446,7 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
       return;
     }
     case CallExternState::DirectX0Widened:
-      if (site.kind == CTYPE_BOOL || !is_x0_castable_ret(site) || sig_requires_proto(call_sig)) {
+      if (is_scalar_bool(site) || !is_x0_castable_ret(site) || sig_requires_proto(call_sig)) {
         set.state[i] = CallExternState::Conflict;
         set.sigs[i] = nullptr;
       }

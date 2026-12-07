@@ -789,7 +789,7 @@ int main(void) {
     const std::string fbin = std::string(fdir) + "/run";
     {
       std::ofstream f(caller_c);
-      f << std::string(res.text, res.text_len)
+      f << "extern float twice(float);\n" << std::string(res.text, res.text_len)
         << "\n#include <assert.h>\n"
         << "int main(void) {\n"
         << "  assert(call_twice(3.5f) == 7.0f);\n"
@@ -891,7 +891,7 @@ int main(void) {
     const std::string ibin = std::string(idir) + "/run";
     {
       std::ofstream f(caller_c);
-      f << std::string(res.text, res.text_len)
+      f << "extern unsigned __int128 transform(unsigned __int128);\n" << std::string(res.text, res.text_len)
         << "\n#include <assert.h>\n"
         << "int main(void) {\n"
         << "  assert(call_i128_hi() == 37ULL);\n"

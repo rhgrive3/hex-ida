@@ -204,7 +204,8 @@ char *func_strdup_upper(const char *s) {
     assert.equal((body.match(/\bstrlen\(/g) || []).length, 1, `strlen must be called once:\n${code}`);
 
     const plusOne = `${strlenVar}\\s*\\+\\s*1`;
-    const sumVar = body.match(new RegExp(`\\b([A-Za-z_]\\w*)\\s*=\\s*${plusOne}\\s*;`))?.[1];
+    const sumMatch = body.match(new RegExp(`\\b([A-Za-z_]\\w*)\\s*=\\s*${plusOne}\\s*;`));
+    const sumVar = sumMatch?.[1];
     const mallocArg = sumVar ? `(?:${plusOne}|${sumVar})` : plusOne;
     const castPrefix = '(?:\\(\\s*(?:(?:const\\s+)?(?:void|char|uint8_t|int8_t)\\s*\\*|uintptr_t|uint64_t|int64_t)\\s*\\)\\s*)*';
     const mallocMatch = body.match(new RegExp(
@@ -212,6 +213,15 @@ char *func_strdup_upper(const char *s) {
     ));
     assert.ok(mallocMatch, `expected p = malloc(${strlenVar} + 1):\n${code}`);
     const mallocVar = mallocMatch[1];
+    assert.ok(strlenMatch.index < mallocMatch.index, 'strlen must precede malloc');
+    const sizeViaTemp = sumVar && new RegExp(`malloc\\(\\s*${sumVar}\\s*\\)`).test(mallocMatch[0]);
+    if (sizeViaTemp) {
+      assert.ok(strlenMatch.index < sumMatch.index && sumMatch.index < mallocMatch.index, 'size temporary must be defined before malloc');
+      assertNoSizeMutation(body.slice(strlenMatch.index + strlenMatch[0].length, sumMatch.index), strlenVar);
+      assertNoSizeMutation(body.slice(sumMatch.index + sumMatch[0].length, mallocMatch.index), sumVar);
+    } else {
+      assertNoSizeMutation(body.slice(strlenMatch.index + strlenMatch[0].length, mallocMatch.index), strlenVar);
+    }
     assert.match(body, new RegExp(`\\b${mallocVar}\\s*[!=]=\\s*0\\b|\\b0\\s*[!=]=\\s*${mallocVar}\\b`),
       `expected null check on ${mallocVar}:\n${code}`);
 
@@ -227,6 +237,12 @@ char *func_strdup_upper(const char *s) {
 
 function stripCComments(code) {
   return code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+}
+
+function assertNoSizeMutation(code, name) {
+  const stripped = stripCComments(code);
+  assert.equal(extractAssignments(stripped, name).length, 0, `must not reassign size ${name}`);
+  assert.doesNotMatch(stripped, new RegExp(`\\b${name}\\s*(?:<<=|>>=|[+\\-*/%&^|]=|\\+\\+|--)|(?:\\+\\+|--)\\s*${name}\\b`));
 }
 
 function extractAssignments(code, varName) {
@@ -346,6 +362,13 @@ function assertReturnsMallocOrNull(code, mallocVar) {
   }
   assert.ok(returnsAllocation, `at least one return must yield the allocation:\n${code}`);
 }
+
+test('3a. size reaching definition rejects intervening mutation', () => {
+  assertNoSizeMutation('other = 1;', 'size');
+  for (const mutation of ['size--;', '++size;', 'size += 1;', 'size = 0;']) {
+    assert.throws(() => assertNoSizeMutation(mutation, 'size'));
+  }
+});
 
 test('3b. assertReturnsMallocOrNull accepts exact malloc/NULL and rejects pointer arithmetic', () => {
   assertReturnsMallocOrNull('void *f(void) { void *p = malloc(4); if (!p) return 0; return p; }', 'p');
