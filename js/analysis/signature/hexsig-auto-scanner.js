@@ -535,6 +535,50 @@ export function normalizeHexSigManifestForSelection(manifest) {
  * @param {object|null} [anchorContext=null]
  * @returns {object}
  */
+const lazyLegacyV1Cache = new WeakMap();
+const HEXSIG_QUERY_PROTO = Object.defineProperty({}, 'legacyV1', {
+  configurable: true,
+  enumerable: true,
+  get() {
+    if (lazyLegacyV1Cache.has(this)) {
+      return lazyLegacyV1Cache.get(this);
+    }
+    let val;
+    if (this.arch === HEXSIG_ARCH_ARM64 && this.codeBytes instanceof Uint8Array) {
+      const legacyPattern = normalizePrologueBytesForHash(this.codeBytes, this.arch, 1, 32, this.normalizationMode);
+      val = {
+        pattern: legacyPattern,
+        length: legacyPattern.length,
+        patternHash64: fnv1a64(legacyPattern),
+        crc16: this.tailLen > 0
+          ? computeSignatureWindowCRC(this.codeBytes, this.arch, 1, this.pattern.length, this.tailLen, this.normalizationMode)
+          : crc16Ccitt(legacyPattern, legacyPattern.length > 16 ? 16 : 0, legacyPattern.length),
+        tailOffset: this.tailOffset,
+        tailLen: this.tailLen,
+      };
+    } else if (this.arch === HEXSIG_ARCH_X86_64) {
+      val = {
+        pattern: this.pattern,
+        length: this.length,
+        patternHash64: this.patternHash64,
+        crc16: this.crc16,
+        tailOffset: this.tailOffset,
+        tailLen: this.tailLen,
+      };
+    }
+    lazyLegacyV1Cache.set(this, val);
+    return val;
+  },
+  set(val) {
+    Object.defineProperty(this, 'legacyV1', {
+      value: val,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  },
+});
+
 // Pure bit-pattern prologue normalizer for patternHash64 parity with .hsig1 (INV-005 compliant).
 export function buildHexSigMatchQuery(codeBytes, archId, extractQuery = null, anchorContext = null, normalizationMode = 'legacy') {
   const mode = assertNormalizationMode(normalizationMode);
@@ -552,44 +596,18 @@ export function buildHexSigMatchQuery(codeBytes, archId, extractQuery = null, an
     ? computeSignatureWindowCRC(bytes, resolvedArch, 2, pattern.length, tailLen, mode)
     : crc16Ccitt(pattern, pattern.length > 16 ? 16 : 0, pattern.length);
 
-  const normalizerVersion = 2;
-  let legacyV1;
-  if (resolvedArch === HEXSIG_ARCH_ARM64) {
-    const legacyPattern = normalizePrologueBytesForHash(bytes, resolvedArch, 1, 32, mode);
-    legacyV1 = {
-      pattern: legacyPattern,
-      length: legacyPattern.length,
-      patternHash64: fnv1a64(legacyPattern),
-      crc16: tailLen > 0
-        ? computeSignatureWindowCRC(bytes, resolvedArch, 1, pattern.length, tailLen, mode)
-        : crc16Ccitt(legacyPattern, legacyPattern.length > 16 ? 16 : 0, legacyPattern.length),
-      tailOffset: tailLen > 0 ? pattern.length : 0,
-      tailLen,
-    };
-  } else if (resolvedArch === HEXSIG_ARCH_X86_64) {
-    legacyV1 = {
-      pattern,
-      length: pattern.length,
-      patternHash64,
-      crc16,
-      tailOffset: tailLen > 0 ? pattern.length : 0,
-      tailLen,
-    };
-  }
-  const baseQuery = {
-    normalizerVersion,
-    normalizationMode: mode,
-    legacyV1,
-    arch: resolvedArch,
-    archId: resolvedArch,
-    codeBytes: bytes,
-    pattern,
-    length: pattern.length,
-    patternHash64,
-    crc16,
-    tailOffset: tailLen > 0 ? pattern.length : 0,
-    tailLen,
-  };
+  const baseQuery = Object.create(HEXSIG_QUERY_PROTO);
+  baseQuery.normalizerVersion = 2;
+  baseQuery.normalizationMode = mode;
+  baseQuery.arch = resolvedArch;
+  baseQuery.archId = resolvedArch;
+  baseQuery.codeBytes = bytes;
+  baseQuery.pattern = pattern;
+  baseQuery.length = pattern.length;
+  baseQuery.patternHash64 = patternHash64;
+  baseQuery.crc16 = crc16;
+  baseQuery.tailOffset = tailLen > 0 ? pattern.length : 0;
+  baseQuery.tailLen = tailLen;
 
   if (anchorContext && typeof anchorContext === 'object') {
     const strings = normalizeAnchorStrings(anchorContext.strings);
@@ -627,13 +645,11 @@ export function buildHexSigMatchQuery(codeBytes, archId, extractQuery = null, an
       const mergedFp = (baseQuery.fingerprint && custom.fingerprint)
         ? { ...baseQuery.fingerprint, ...custom.fingerprint }
         : (custom.fingerprint ?? baseQuery.fingerprint);
-      const merged = {
-        ...baseQuery,
-        ...custom,
+      const merged = Object.assign(Object.create(HEXSIG_QUERY_PROTO), baseQuery, custom, {
         arch: mergedArch,
         archId: custom.archId ?? mergedArch,
         codeBytes: custom.codeBytes ?? bytes,
-      };
+      });
       if (mergedFp !== undefined) {
         merged.fingerprint = mergedFp;
       }

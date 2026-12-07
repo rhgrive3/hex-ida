@@ -69,6 +69,7 @@ export class HexSigIndex {
     this.unindexedPatternByArch = new Map();
     this.hasCrossToolchainByArch = new Map();
     this.hasLegacyByArch = new Map();
+    this.versionsByArch = new Map();
     this._wasmPackCache = null;
 
     for (const entry of entries) {
@@ -89,6 +90,13 @@ export class HexSigIndex {
     } else {
       this.hasLegacyByArch.set(archId, true);
     }
+    const entryVersion = entry.normalizerVersion ?? 1;
+    let archVersions = this.versionsByArch.get(archId);
+    if (!archVersions) {
+      archVersions = new Set();
+      this.versionsByArch.set(archId, archVersions);
+    }
+    archVersions.add(entryVersion);
 
     let indexedByHash = false;
     if (typeof entry.patternHash64 === 'bigint' && entry.patternHash64 !== 0n) {
@@ -409,19 +417,38 @@ export class HexSigIndex {
       return cached;
     };
 
-    const lookupVariants = [query, query.legacyV1].filter(Boolean);
+    const archVersions = this.versionsByArch.get(archId);
+    const hasV1 = archVersions?.has(1) ?? false;
+    const hasV2 = archVersions?.has(2) ?? false;
+    const hasQueryMode = queryMode === 'cross-toolchain'
+      ? Boolean(this.hasCrossToolchainByArch.get(archId))
+      : Boolean(this.hasLegacyByArch.get(archId));
+    const lookupVariants = [];
+    const seenPatterns = new Set();
+    const pushVariant = (variant) => {
+      if (!variant) return;
+      if (variant.pattern && seenPatterns.has(variant.pattern)) return;
+      if (variant.pattern) seenPatterns.add(variant.pattern);
+      lookupVariants.push(variant);
+    };
+
+    if (hasQueryMode && (query.normalizerVersion == null || archVersions?.has(query.normalizerVersion))) {
+      pushVariant(query);
+    }
+    if (hasQueryMode && hasV1 && query.normalizerVersion !== 1) {
+      pushVariant(query.legacyV1 ?? getNormalizedQuery(1, queryMode));
+    }
+    if (hasQueryMode && hasV2 && query.normalizerVersion === 1 && query.codeBytes instanceof Uint8Array) {
+      pushVariant(getNormalizedQuery(2, queryMode));
+    }
     if (this.hasCrossToolchainByArch.get(archId) && queryMode !== 'cross-toolchain' && query.codeBytes instanceof Uint8Array) {
-      const c2 = getNormalizedQuery(2, 'cross-toolchain');
-      const c1 = getNormalizedQuery(1, 'cross-toolchain');
-      if (c2) lookupVariants.push(c2);
-      if (c1) lookupVariants.push(c1);
+      if (hasV2) pushVariant(getNormalizedQuery(2, 'cross-toolchain'));
+      if (hasV1) pushVariant(getNormalizedQuery(1, 'cross-toolchain'));
     }
 
     if (this.hasLegacyByArch.get(archId) && queryMode !== 'legacy' && query.codeBytes instanceof Uint8Array) {
-      const l2 = getNormalizedQuery(2, 'legacy');
-      const l1 = getNormalizedQuery(1, 'legacy');
-      if (l2) lookupVariants.push(l2);
-      if (l1) lookupVariants.push(l1);
+      if (hasV2) pushVariant(getNormalizedQuery(2, 'legacy'));
+      if (hasV1) pushVariant(getNormalizedQuery(1, 'legacy'));
     }
     for (const variant of lookupVariants) {
       if (typeof variant.patternHash64 === 'bigint' && variant.patternHash64 !== 0n) {
@@ -527,12 +554,16 @@ export class HexSigIndex {
       if (patternMatched && requiresTailCrc) {
         const offset = Number.isInteger(entry.tailOffset) && entry.tailOffset >= 0 ? entry.tailOffset : null;
         if (offset !== null) {
-          if (query.codeBytes instanceof Uint8Array) {
+          if (
+            Number.isInteger(patternQuery?.crc16)
+            && patternQuery.tailOffset === offset
+            && patternQuery.tailLen === entryTailLen
+          ) {
+            queryCrc = patternQuery.crc16;
+          } else if (query.codeBytes instanceof Uint8Array) {
             const key = `${archId}:${entryVersion}:${entryMode}:${offset}:${entryTailLen}`;
             if (!windowCrcs.has(key)) windowCrcs.set(key, computeSignatureWindowCRC(query.codeBytes, archId, entryVersion, offset, entryTailLen, entryMode));
             queryCrc = windowCrcs.get(key);
-          } else if (Number.isInteger(patternQuery?.tailOffset) && patternQuery.tailOffset === offset && patternQuery?.tailLen === entryTailLen) {
-            queryCrc = patternQuery.crc16;
           }
         }
       }
