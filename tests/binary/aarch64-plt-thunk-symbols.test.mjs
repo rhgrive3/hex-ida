@@ -7,7 +7,9 @@ import { analysisFromBinaryImage } from '../../js/platform/analysis-result.js';
 import { SymbolIndex } from '../../js/symbols.js';
 import { buildSemanticModel } from '../../js/blocks.js';
 import { decompile } from '../../js/decompile.js';
-import { wasmDecompileArm64Function, resetHexEngineForTest } from '../../js/core/hex-engine-bridge.js';
+import { wasmDecompileArm64Function, resetHexEngineForTest, registerDecompileTarget } from '../../js/core/hex-engine-bridge.js';
+import { parseSourceRanges } from '../../js/binary/source-reader.js';
+import { BlobByteSource } from '../../js/binary/source.js';
 
 const BASE = 0x400000n;
 const EM_AARCH64 = 183;
@@ -328,12 +330,10 @@ test('verified ELF math imports preserve fixed float prototypes with or without 
       assert.ok(result?.pseudocode, 'WASM must emit a typed caller for ' + name);
       const expected = name === 'j0f' ? /extern float j0f\(float\);/ : /extern float lgammaf_r\(float, int32_t\s*\*\);/;
       assert.match(result.pseudocode, expected);
-      // A name alone is not import evidence. A fresh unparsed backing with
-      // identical bytes has no loader provenance and must not gain the
-      // fixed-float prototype merely from the name callback.
-      const unverified = wasmDecompileArm64Function({ words, baseAddr, funcName: 'call_' + name,
+      // Byte identity is revalidated from the ELF itself, not JS object identity.
+      const copied = wasmDecompileArm64Function({ words, baseAddr, funcName: 'call_' + name,
         fileBytes: bytes.slice(), symbolFor: addr => index.nameAt(addr) || null, allowHelperInlining: false });
-      if (unverified?.pseudocode) assert.doesNotMatch(unverified.pseudocode, expected);
+      assert.match(copied?.pseudocode || '', expected);
       // Registration failure must be equivalent to the unresolved-symbol
       // control, even for an address that has authenticated PLT evidence.
       const common = { words, baseAddr, funcName: 'rejected_import', fileBytes: bytes,
@@ -344,4 +344,74 @@ test('verified ELF math imports preserve fixed float prototypes with or without 
       assert.equal(rejected?.pseudocode ?? null, unresolved?.pseudocode ?? null);
     }
   }
+});
+
+test('range-backed ELF math import evidence survives full read and structured clone; patched evidence is rejected', async () => {
+  for (const sectionless of [false, true]) {
+    const { bytes } = buildAarch64PltElf({ sectionless, symbolNames: ['j0f', 'lgammaf_r'] });
+    const blob = new Blob([bytes]);
+    const image = await parseSourceRanges(new BlobByteSource(blob), parseELF);
+    assert.equal(image.metadata.sourceBacked, true);
+    const index = new SymbolIndex({ ...analysisFromBinaryImage(image) });
+    const full = structuredClone(new Uint8Array(await blob.arrayBuffer()));
+    assert.notEqual(full, bytes);
+    const baseAddr = 0x1000n;
+    for (const [i, name] of ['j0f', 'lgammaf_r'].entries()) {
+      const target = RESOLVER + 32n + BigInt(i) * 16n;
+      assert.equal(index.nameAt(target), name);
+      const bl = Number(((target - (baseAddr + 8n)) / 4n) & 0x03ffffffn);
+      const words = [0xa9bf7bfd, 0x1e204000, (0x94000000 | bl) >>> 0, 0xa8c17bfd, 0xd65f03c0];
+      const expected = name === 'j0f' ? /extern float j0f\(float\);/ : /extern float lgammaf_r\(float, int32_t\s*\*\);/;
+      const run = fileBytes => {
+        resetHexEngineForTest();
+        return wasmDecompileArm64Function({ words, baseAddr, funcName:'call_'+name,
+          fileBytes, symbolFor:addr=>index.nameAt(addr)||null, allowHelperInlining:false });
+      };
+      const positive = run(full);
+      assert.ok(positive?.pseudocode);
+      assert.match(positive.pseudocode, expected);
+      // The same symbol callback may still contain the original loader's name.
+      // Neither an unrelated image nor an in-place patch may inherit its proof.
+      const unrelated = buildAarch64PltElf({sectionless, symbolNames:['strlen','malloc']}).bytes;
+      const wrong = run(unrelated);
+      assert.doesNotMatch(wrong?.pseudocode || '', expected);
+      const patched = full.slice();
+      new DataView(patched.buffer, patched.byteOffset, patched.byteLength).setUint32(RESOLVER_OFF+24,0xd503209f,true);
+      const broken = run(patched);
+      assert.doesNotMatch(broken?.pseudocode || '', expected);
+      const previous = patched.slice();
+      previous.set(full);
+      assert.match(run(previous)?.pseudocode || '',expected);
+      previous.set(patched);
+      assert.doesNotMatch(run(previous)?.pseudocode || '',expected);
+    }
+  }
+});
+
+test('name registration failure and rejected verified import never permit caller-local prototype inference', () => {
+  const calls=[];
+  let status=1,protoStatus=0;
+  const ex={
+    hex_engine_user_ctx_add_name(...args){calls.push(['name',...args]);return status;},
+    hex_engine_user_ctx_add_call_proto(...args){calls.push(['proto',...args]);return protoStatus;}
+  };
+  const buf={ptr:8,len:3};
+  let evidenceCalls=0;
+  const verified=()=>{evidenceCalls++;return true;};
+  assert.equal(registerDecompileTarget(ex,0x1000n,buf,verified),false);
+  assert.equal(evidenceCalls,0);
+  assert.deepEqual(calls.map(c=>c[0]),['name']);
+  status=0;calls.length=0;
+  assert.equal(registerDecompileTarget(ex,0x1000n,buf,()=>false),true);
+  assert.deepEqual(calls.map(c=>c[0]),['name']);
+  calls.length=0;
+  assert.equal(registerDecompileTarget(ex,0x1000n,buf,verified),false);
+  assert.deepEqual(calls.map(c=>c[0]),['name','proto']);
+  assert.deepEqual(calls[1],['proto',0x1000n,0,9,6,0,0]);
+  calls.length=0;protoStatus=1;
+  assert.equal(registerDecompileTarget(ex,0x1000n,buf,verified),false);
+  assert.deepEqual(calls.map(c=>c[0]),['name','proto']);
+  calls.length=0;
+  assert.equal(registerDecompileTarget(ex,0x1000n,null,verified),false);
+  assert.deepEqual(calls,[]);
 });

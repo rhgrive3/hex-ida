@@ -17,6 +17,7 @@ import {
   resetAllTelemetry,
 } from './wasm-telemetry.js';
 import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from './standard-c-headers.js';
+import { parseELF } from '../binary/elf.js';
 
 export {
   recordWasmCall,
@@ -1328,28 +1329,47 @@ function parseElf64SectionsAndSyms(fileBytes) {
   return info;
 }
 
-// Loader-proven PLT identities are scoped to the same binary backing, not
-// merely a symbol spelling. Weak keys avoid keeping a closed binary alive.
-const VERIFIED_ELF_PLT_IMPORTS = new WeakMap();
-export function rememberVerifiedElfPltImports(bytes, symbols) {
-  if (!bytes || typeof bytes !== 'object') return;
+// Revalidate the exact byte view used by decompilation, not the loader's
+// discarded sparse buffer, symbol spelling, or a previous mutable image.
+// This also works after structured-clone into an engine worker. Use the
+// JS-only loader to avoid resetting the active WASM scratch/ABI context.
+function verifiedElfMathImports(bytes) {
   const imports = new Map();
-  for (const sym of symbols || []) {
-    if (sym?.source !== 'elf-plt-structure' || sym.stub !== true ||
-        sym.kind !== 'stub' || sym.defined !== true ||
-        typeof sym.address !== 'bigint' || typeof sym.name !== 'string') continue;
-    const name = sym.name.split('@')[0];
-    if (!/^(?:lgammaf_r|[jy][01]f)$/.test(name)) continue;
-    if (imports.has(sym.address) && imports.get(sym.address) !== name) {
-      imports.set(sym.address, null);
-    } else {
-      imports.set(sym.address, name);
+  if (!(bytes instanceof Uint8Array) || bytes.length < 64 ||
+      bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46 ||
+      bytes[4] !== 2 || bytes[5] !== 1 || bytes[18] !== 183 || bytes[19] !== 0) return imports;
+  try {
+    const image = parseELF(bytes, { _engine: 'js' });
+    for (const sym of image.symbols || []) {
+      if (sym?.source !== 'elf-plt-structure' || sym.stub !== true ||
+          sym.kind !== 'stub' || sym.defined !== true ||
+          typeof sym.address !== 'bigint' || typeof sym.name !== 'string') continue;
+      const name = sym.name.split('@')[0];
+      if (imports.has(sym.address) && imports.get(sym.address) !== name) imports.set(sym.address, null);
+      else imports.set(sym.address, name);
     }
+  } catch {
+    recordFallback('decompile:elf_import_evidence_unavailable');
+    imports.clear();
   }
-  VERIFIED_ELF_PLT_IMPORTS.set(bytes, imports);
+  return imports;
 }
-function hasVerifiedElfPltImport(bytes, target, name) {
-  return !!bytes && VERIFIED_ELF_PLT_IMPORTS.get(bytes)?.get(target) === name;
+
+// Return true only when caller-local inference is allowed. Name registration
+// failure and verified import registration (including a rejected prototype)
+// must never fall through to speculative target-wide inference.
+export function registerDecompileTarget(ex, target, symBuf, isVerifiedImport) {
+  if (!symBuf || ex.hex_engine_user_ctx_add_name(target, symBuf.ptr, symBuf.len) !== HEX_OK) {
+    recordFallback('decompile:symbol_registration_failed');
+    return false;
+  }
+  if (typeof ex.hex_engine_user_ctx_add_call_proto !== 'function') return false;
+  if (isVerifiedImport()) {
+    const st = ex.hex_engine_user_ctx_add_call_proto(target, 0, 9, 6, 0, 0);
+    if (st !== HEX_OK) recordFallback('decompile:import_proto_registration_failed');
+    return false;
+  }
+  return true;
 }
 
 const NORMALIZED_SECTIONS_CACHE = new WeakMap();
@@ -7362,6 +7382,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
         // One inference attempt per target, independent of name-registration
         // success. Never let a later, weaker scan overwrite the first prototype.
         const processedTargets = new Set(userCtxState.namedAddrs || []);
+        let verifiedImports = null;
         for (let i = 0; i < count; i += 1) {
           const w = words[i] >>> 0;
           const top6 = (w & 0xFC000000) >>> 0;
@@ -7390,24 +7411,16 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
             userCtxState.dirty = true;
           }
           const symBuf = writeUtf8ToScratch(ex, baseSym);
-          if (symBuf && ex.hex_engine_user_ctx_add_name(target, symBuf.ptr, symBuf.len) === HEX_OK) {
-            userCtxState.dirty = true;
-          } else {
-            recordFallback('decompile:symbol_registration_failed');
-            // A rejected name must not install a target-wide signature from a
-            // single caller's local register writes. Leave call-site ABI inference
-            // to the native pipeline, exactly as for an unresolved symbol.
-            continue;
-          }
-          if (typeof ex.hex_engine_user_ctx_add_call_proto === 'function') {
-            // The native resolver consumes the import-evidence flag before
-            // any caller-inferred signature. Do not gate verified imports on
-            // the speculative register scan or its scratch allocation.
-            if (hasVerifiedElfPltImport(fileBytes, target, baseSym)) {
-              const st = ex.hex_engine_user_ctx_add_call_proto(target, 0, 9, 6, 0, 0);
-              if (st !== HEX_OK) recordFallback('decompile:import_proto_registration_failed');
-              continue;
-            }
+          // Registration may modify the user context even if it returns failure.
+          if (symBuf) userCtxState.dirty = true;
+          const infer = registerDecompileTarget(ex, target, symBuf, () => {
+            if (!/^(?:lgammaf_r|[jy][01]f)$/.test(baseSym)) return false;
+            verifiedImports ??= verifiedElfMathImports(fileBytes);
+            return verifiedImports.get(target) === baseSym;
+          });
+          // The context was reset before registration; only successful name
+          // registration can reach caller-inference (or a verified import).
+          if (infer) {
             let gpMask = 0;
             let fpMask = 0;
             const scanLo = Math.max(0, i - 16);

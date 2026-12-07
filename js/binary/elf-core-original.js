@@ -323,11 +323,7 @@ export function parseELF(input, options = {}) {
   }
   image.metadata.elfMetadata = metadataBudget.snapshot();
 
-  const finalized = image.finalize();
-  if (h.machine === EM_AARCH64 && bits === 64 && littleEndian) {
-    hexEngineBridge.rememberVerifiedElfPltImports(bytes, finalized.symbols);
-  }
-  return finalized;
+  return image.finalize();
 }
 
 function alignUp(value, alignment) {
