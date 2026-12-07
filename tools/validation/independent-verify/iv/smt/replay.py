@@ -149,6 +149,8 @@ def confirm(subject, m, orig_exe, dec_exe, workdir, predicted, execute, unicorn_
     # cannot validate a predicted normal return, even if execution differs.
     if od.get("term") != "return":
         return "candidate-not-normal", ev
+    if unicorn_run is None:
+        return "independent-oracle-unavailable", ev
     if unicorn_run is not None:
         u = unicorn_run(Plan(images, subject.ext_kinds(), [vec], subject.entry, 2000, 512, over))
         ou = observe.observe(u[0], subject, regs)

@@ -51,7 +51,7 @@ CLASSES = {
     "LDST_REG_V": [(0x3F200C00, 0x3C200800)],
     "LDSTP": [(0x3E000000, 0x28000000)],
     "LDSTP_V": [(0x3E000000, 0x2C000000)],
-    "LDR_LIT": [(0x3F000000, 0x18000000)],
+    "LDR_LIT": [(0xFF000000, v) for v in (0x18000000, 0x58000000, 0x98000000, 0x1C000000, 0x5C000000, 0x9C000000)],
     "LDAR": [(0x3FFFFC00, 0x08DFFC00)],
     "STLR": [(0x3FFFFC00, 0x089FFC00)],
     "FMOV_GP": [(0xFFFFFC00, 0x1E260000), (0xFFFFFC00, 0x1E270000), (0xFFFFFC00, 0x9E660000),
@@ -139,7 +139,7 @@ def _rand_state(rng, w):
     return xs, vs, nzcv
 
 
-def run_unicorn(w, xs, vs, nzcv, mem, spmem, codebytes):
+def run_unicorn(w, xs, vs, nzcv, mem, spmem, codebytes, exclusive=False):
     from unicorn import Uc, UcError, UC_ARCH_ARM64, UC_MODE_ARM
     from unicorn import arm64_const as A
     uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
@@ -162,7 +162,13 @@ def run_unicorn(w, xs, vs, nzcv, mem, spmem, codebytes):
     uc.reg_write(A.UC_ARM64_REG_SP, symex.SP0)
     uc.reg_write(A.UC_ARM64_REG_NZCV, nzcv)
     try:
-        uc.emu_start(CODE, CODE + 0x1000, count=1)
+        if exclusive:
+            # LDXR into ZR, then STXR without resetting the emulator monitor.
+            prep = (w & 0xC00003E0) | 0x085F7C1F
+            uc.mem_write(CODE + 0xff8, prep.to_bytes(4, 'little') + w.to_bytes(4, 'little'))
+            uc.emu_start(CODE + 0xff8, CODE + 0x1000, count=2)
+        else:
+            uc.emu_start(CODE, CODE + 0x1000, count=1)
     except UcError as e:
         return None, str(e)
     out = {
@@ -170,7 +176,7 @@ def run_unicorn(w, xs, vs, nzcv, mem, spmem, codebytes):
         "sp": uc.reg_read(A.UC_ARM64_REG_SP),
         "nzcv": uc.reg_read(A.UC_ARM64_REG_NZCV) & 0xF0000000,
         "v": [uc.reg_read(qr[i]) for i in range(32)],
-        "pc": uc.reg_read(A.UC_ARM64_REG_PC),
+        "pc": uc.reg_read(A.UC_ARM64_REG_PC) - (0xffc if exclusive else 0),
         "mem": bytes(uc.mem_read(WIN, WIN_SIZE)),
         "spmem": bytes(uc.mem_read(SPWIN, SPWIN_SIZE)),
     }
@@ -195,7 +201,7 @@ class _LazyStack(dict):
         return default
 
 
-def run_lifter(w, xs, vs, nzcv, mem, spmem, codebytes):
+def run_lifter(w, xs, vs, nzcv, mem, spmem, codebytes, exclusive=False):
     prog = symex.Program("validate", {CODE: w}, [(WIN, mem), (CODE, codebytes)], 0, 0, 32, CODE)
     ex = symex.Executor(prog, "val")
     st = symex.State([z3.BitVecVal(v, 64) for v in xs], [z3.BitVecVal(v, 128) for v in vs], symex.SP0,
@@ -203,6 +209,8 @@ def run_lifter(w, xs, vs, nzcv, mem, spmem, codebytes):
                      z3.BoolVal(bool(nzcv >> 29 & 1)), z3.BoolVal(bool(nzcv >> 28 & 1)),
                      z3.Array("val_heap", z3.BitVecSort(64), z3.BitVecSort(8)),
                      _LazyStack(SPWIN, spmem), CODE)
+    if exclusive:
+        st.excl = (ex.gx(st, (w >> 5) & 31, 64, sp=True), 1 << (w >> 30))
     symex.exec_insn(ex, st, w)
 
     def val(e):
@@ -244,19 +252,27 @@ def validate_class(name, samples=200, seed=1, min_valid=40):
     pats = CLASSES[name]
     covered = set()
     attempts = 0
-    while (stats["valid"] + stats["mismatch"] < samples or covered != set(pats)) and attempts < samples * 12:
+    monitor_states = set()
+    required_monitor = {False, True} if name == 'STXR' else set()
+    while (stats["valid"] + stats["mismatch"] < samples or covered != set(pats) or
+           monitor_states != required_monitor) and attempts < samples * 12:
         attempts += 1
         pending = [pat for pat in pats if pat not in covered]
         mask, value = rng.choice(pending or pats)
         w = value | (rng.getrandbits(32) & ~mask & 0xFFFFFFFF)
         w = _local_branch(w, rng)
+        if name == "LDR_LIT":
+            # Place all 4/8/16-byte literal operands inside the mapped page.
+            w = (w & ~(0x7FFFF << 5)) | (rng.randrange(4, 0x3FD) << 5)
         xs, vs, nzcv = _rand_state(rng, w)
         mem = rng.randbytes(WIN_SIZE)
         spmem = rng.randbytes(SPWIN_SIZE)
         codebytes = w.to_bytes(4, "little") + rng.randbytes(0x1000 - 4)
-        u, err = run_unicorn(w, xs, vs, nzcv, mem, spmem, codebytes)
+        exclusive = name == 'STXR' and (True not in monitor_states or
+                                            (False in monitor_states and rng.random() < 0.5))
+        u, err = run_unicorn(w, xs, vs, nzcv, mem, spmem, codebytes, exclusive=exclusive)
         try:
-            lf = run_lifter(w, xs, vs, nzcv, mem, spmem, codebytes)
+            lf = run_lifter(w, xs, vs, nzcv, mem, spmem, codebytes, exclusive=exclusive)
         except Unsupported:
             stats["lifterUnsupported"] += 1
             continue
@@ -308,12 +324,15 @@ def validate_class(name, samples=200, seed=1, min_valid=40):
         else:
             stats["valid"] += 1
             covered.add((mask, value))
+            if name == 'STXR':
+                monitor_states.add(exclusive)
+    stats["monitorStates"] = sorted(monitor_states)
     stats["attempts"] = attempts
     stats["coveredPatterns"] = len(covered)
     stats["requiredPatterns"] = len(set(pats))
     stats["validated"] = (stats["mismatch"] == 0 and stats["valid"] >= min_valid
                           and stats["lifterFailures"] == 0 and stats["lifterLimitations"] == 0
-                          and covered == set(pats))
+                          and covered == set(pats) and monitor_states == required_monitor)
     return stats
 
 

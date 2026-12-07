@@ -88,8 +88,12 @@ def _establish_common_domain(sol, orig, dec):
     # Check domain agreement before constraining the difference query.
     if not orig or not dec:
         return "no-returned-path"
-    od = z3.Or(*[_path_condition(p) for p in orig])
-    dd = z3.Or(*[_path_condition(p) for p in dec])
+    # Technical memory assumptions constrain the common environment, not
+    # whether a source-level control-flow branch exists on either side.
+    for p in orig + dec:
+        sol.add(z3.Implies(z3.And(*p.state.cond), z3.And(*p.state.assumptions)))
+    od = z3.Or(*[z3.And(*p.state.cond) for p in orig])
+    dd = z3.Or(*[z3.And(*p.state.cond) for p in dec])
     sol.push()
     sol.add(z3.Xor(od, dd))
     coverage = sol.check()

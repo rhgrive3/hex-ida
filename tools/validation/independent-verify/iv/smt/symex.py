@@ -77,7 +77,7 @@ class State:
     calls: list = field(default_factory=list)
     visits: dict = field(default_factory=dict)
     steps: int = 0
-    excl: object = None  # exclusive monitor address (expr) or None
+    excl: object = None  # exclusive monitor (address expression, byte width) or None
     classes: set = field(default_factory=set)
     assumptions: list = field(default_factory=list)
     ret_stack: list = field(default_factory=list)
@@ -144,18 +144,25 @@ class Executor:
         st.v[r] = z3.simplify(z3.ZeroExt(128 - w, val) if w < 128 else val)
 
     # --------------------------------------------------------------- memory
-    def _region(self, st, addr):
+    def _region(self, st, addr, nbytes):
         a = z3.simplify(addr)
         if z3.is_bv_value(a):
             v = a.as_long()
-            if STACK_LO <= v < STACK_HI:
+            end = v + nbytes
+            if end > 1 << 64:
+                raise Unsupported(0, "memory access wraps address space")
+            if STACK_LO <= v and end <= STACK_HI:
                 return "stack", v
+            if v < STACK_HI and end > STACK_LO:
+                raise Unsupported(0, "memory access crosses stack boundary")
             return "heap", a
-        st.assumptions.append(z3.Or(z3.ULT(a, bv(STACK_LO, 64)), z3.UGE(a, bv(STACK_HI, 64))))
+        last = a + nbytes - 1
+        st.assumptions.append(z3.And(z3.ULE(a, last),
+                                    z3.Or(z3.ULT(last, bv(STACK_LO, 64)), z3.UGE(a, bv(STACK_HI, 64)))))
         return "heap", a
 
     def load(self, st, addr, nbytes):
-        kind, a = self._region(st, addr)
+        kind, a = self._region(st, addr, nbytes)
         out = []
         for k in range(nbytes):
             if kind == "stack":
@@ -181,7 +188,7 @@ class Executor:
 
     def store(self, st, addr, val):
         nbytes = val.size() // 8
-        kind, a = self._region(st, addr)
+        kind, a = self._region(st, addr, nbytes)
         for k in range(nbytes):
             # Unsimplified byte extracts: a reload of the same bytes is then
             # rejoined into the original term (see _rejoin), which keeps
@@ -718,7 +725,7 @@ def _ldst(ex, st, w, pc, nxt):
             val = ex.load(st, addr, nb)
             ex.sx(st, rt, z3.ZeroExt(64 - 8 * nb, val) if nb < 8 else val)
             if not o2:
-                st.excl = addr
+                st.excl = (addr, nb)
             st.classes.add("LDAXR" if not o2 else "LDAR")
         else:
             data = ex.gx(st, rt, 8 * nb if nb < 8 else 64)
@@ -729,9 +736,10 @@ def _ldst(ex, st, w, pc, nxt):
                 if st.excl is None:
                     ex.sx(st, rs, bv(1, 32))
                 else:
-                    ok = z3.simplify(st.excl == addr)
-                    if not z3.is_true(ok):
-                        raise Unsupported(w, "exclusive store to possibly different address")
+                    reserved_addr, reserved_width = st.excl
+                    ok = z3.simplify(reserved_addr == addr)
+                    if reserved_width != nb or not z3.is_true(ok):
+                        raise Unsupported(w, "exclusive store to different or uncertain reservation")
                     ex.store(st, addr, data)
                     ex.sx(st, rs, bv(0, 32))
                 st.excl = None

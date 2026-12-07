@@ -1,5 +1,7 @@
 # Mis-decompilations found by the independent verifier
 
+> Historical measurements below predate the adversarial corrections to the generator, execution harness, replay and SMT validation. They are not measurements of the current revision. The fixed verifier must be rerun on the complete corpus before these figures can be treated as current.
+
 Decompiler: `wasm/hex_engine.wasm` at `69d8e43` (sha256 recorded in each
 fixture). Corpus: 672 generated functions (224 sources × -O0/-O1/-O2,
 `python3 -m iv corpus --per-category 16`). Every finding below is

@@ -1,5 +1,7 @@
 # Independent semantic-equivalence verifier (`iv`)
 
+> Historical measurements below predate the adversarial corrections to the generator, execution harness, replay and SMT validation. They are not measurements of the current revision. The fixed verifier must be rerun on the complete corpus before these figures can be treated as current.
+
 A verification system for HEX-IDA's ARM64 decompiler that is **independent of
 the decompiler**: it never trusts the decompiler's inferred signature, types,
 loss flags or IR. It answers one question for every function:
