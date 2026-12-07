@@ -1041,7 +1041,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     const bool declared_return_bank_mismatch = !user_declares_void_return(in.user_ctx) &&
         (declared_fp
           ? (!fn.has_ret_val || !fn.ret_is_fp || declared.bit_width != fn.ret_width)
-          : fn.ret_is_fp);
+          : (!declared.is_unknown() && fn.ret_is_fp));
     if (declared_return_bank_mismatch) {
       out->status = HEX_ERR_UNSUPPORTED;
       out->failed_stage = IRV2_VALIDATE;

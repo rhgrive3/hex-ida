@@ -3530,8 +3530,8 @@ static void test_stage4a_assign_ptr_int_coercion_positive_and_negative() {
     CHECK(std::strstr(res.printed.text, "sub_2300((uint32_t)(uint64_t)a2, a2)") != nullptr);
   }
 
-  // Positive D (F-3): bool -> void* (comparison expression returned as void*)
-  // routes through `(uint64_t)` before `(void*)`.
+  // Positive D (F-3): a uint32_t 0/1 select returned as void* routes
+  // through `(uint64_t)` before `(void*)`. This is not a CTYPE_BOOL AST test.
   {
     MiniIrBuilder b;
     BlockTerm term{};

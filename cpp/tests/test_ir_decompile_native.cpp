@@ -1649,7 +1649,7 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     return kSym;
   };
   // Positive: explicit "double", "double const", "const double" succeed as double.
-  for (const char* decl : {"double", "double const", "const double"}) {
+  for (const char* decl : {"double", "double const", "const double", "const\tdouble"}) {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
@@ -1760,6 +1760,27 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
     CHECK(res.failed_stage == IRV2_VALIDATE);
+  }
+  // An unresolved alias is not evidence for the GP bank. Keep the
+  // independently inferred FP result and the user's opaque type spelling.
+  {
+    const uint32_t pure_fp[] = {0x1E612800u, enc_ret()};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::UserDecompileContext uctx{};
+    CHECK(uctx.set_func("f", 1u, "CGFloat", 7u) == HEX_OK);
+    IrV2Inputs in{};
+    in.words = pure_fp;
+    in.word_count = 2u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.user_ctx = &uctx;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr);
+    CHECK(str_contains(res.text, res.text_len, "CGFloat"));
+    CHECK(str_contains(res.text, res.text_len, "return "));
   }
   // Negative: explicit "int64_t" on pure FP function still rejected by declared_return_bank_mismatch.
   {

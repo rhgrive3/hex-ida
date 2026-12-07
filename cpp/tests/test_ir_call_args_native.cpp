@@ -740,7 +740,13 @@ static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const ch
   in.name_len = static_cast<uint32_t>(std::strlen(name));
   in.abi_variant = Arm64AbiVariant::AAPCS64;
   IrV2Result res{};
-  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == expected);
+  const HexStatus actual = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+  if (actual != expected) {
+    std::fprintf(stderr, "%s: expected status %d, got %d (stage %d, unknown args %u)\n",
+                 name, static_cast<int>(expected), static_cast<int>(actual),
+                 static_cast<int>(res.failed_stage), res.validate.unknown_arg_count);
+  }
+  CHECK(actual == expected);
   return res;
 }
 
@@ -1051,7 +1057,8 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
     CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
   }
 
-  // L-escaped-ptr: x7 = &local at [sp, #0] -> safe.
+  // The pointer at x7 does not prove that the same bytes are absent
+  // from the opaque callee's outgoing stack argument area.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),
@@ -1064,8 +1071,8 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 14u, "l_escaped_caller");
-    CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+    const IrV2Result res = decompile_words(prog, 14u, "l_escaped_caller", HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
   }
 
   // L-gap: store only at [sp, #8] -> safe.

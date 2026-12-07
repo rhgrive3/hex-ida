@@ -1432,6 +1432,7 @@ static void test_darwin_opaque_sparse_vararg_stack_store() {
   {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+    CHECK(b.fn.is_swift_abi);
     CHECK(b.table.count == 1u);
     CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
   }
