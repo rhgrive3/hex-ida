@@ -149,6 +149,8 @@ struct CallExternSet {
   bool typed[kCap]{};
   // No sound declaration exists (see call_extern_add): the name stays as is.
   bool skip[kCap]{};
+  // Name is referenced as a cast-call target and must keep its declaration.
+  bool is_cast_target[kCap]{};
   uint32_t count = 0u;
 };
 
@@ -162,9 +164,9 @@ static bool same_decl_type(const CType& a, const CType& b) {
 // pointer is the 64-bit X value, a narrower integer is its low bits.
 static bool is_x0_castable_ret(const CType& t) {
   if (t.ptr_depth > 0u) {
-    return t.kind == CTYPE_VOID || t.kind == CTYPE_INT || t.kind == CTYPE_UINT ||
-           t.kind == CTYPE_FLOAT || t.kind == CTYPE_BOOL;
+    return t.kind != CTYPE_FUNC_PTR && t.kind != CTYPE_ARRAY && t.kind != CTYPE_UNKNOWN;
   }
+  if (t.kind == CTYPE_PTR) return true;
   return (t.kind == CTYPE_INT || t.kind == CTYPE_UINT) &&
          (t.width_bits == 8u || t.width_bits == 16u || t.width_bits == 32u || t.width_bits == 64u);
 }
@@ -176,20 +178,44 @@ static bool is_declarable_call_ret(const CType& t) {
   return t.ptr_depth == 0u && t.kind == CTYPE_FLOAT && (t.width_bits == 32u || t.width_bits == 64u);
 }
 
-// Names that are compiler builtins, Hex helpers defined in the emitted header,
-// or declared by an emitted standard header must keep their own declaration.
-static bool is_reserved_call_name(hex::StringView name, bool math_header) {
-  if (name.size() >= 2u && name[0] == '_' && name[1] == '_') return true;
-  if (!math_header) return false;
-  static constexpr const char* kMath[] = {
-      "ceil", "ceilf", "copysign", "copysignf", "fabs", "fabsf", "floor", "floorf",
-      "fma", "fmaf", "fmax", "fmaxf", "fmin", "fminf", "llrint", "llrintf", "lrint",
-      "lrintf", "nearbyint", "nearbyintf", "rint", "rintf", "round", "roundf", "sqrt",
-      "sqrtf", "trunc", "truncf"};
-  for (const char* m : kMath) {
-    size_t n = 0u;
-    while (m[n] != '\0') ++n;
-    if (name == hex::StringView(m, n)) return true;
+static bool sv_equals_cstr(hex::StringView sv, const char* s) {
+  size_t n = 0u;
+  while (s[n] != '\0') ++n;
+  return sv == hex::StringView(s, n);
+}
+
+// Functions and type-generic macros declared by <math.h> (C99/C11 + POSIX/GNU).
+static bool is_math_header_name(hex::StringView name) {
+  if (name.empty()) return false;
+  static constexpr const char* kExact[] = {
+      "fpclassify", "isfinite", "isnormal", "signbit",
+      "isgreater", "isgreaterequal", "isless", "islessequal",
+      "islessgreater", "isunordered",
+      "lgamma_r", "lgammaf_r", "lgammal_r",
+      "gamma_r", "gammaf_r", "gammal_r"};
+  for (const char* m : kExact) {
+    if (sv_equals_cstr(name, m)) return true;
+  }
+  const char last = name[name.size() - 1u];
+  const bool has_fl = (name.size() > 1u) && (last == 'f' || last == 'l');
+  const hex::StringView trimmed = has_fl ? hex::StringView(name.data(), name.size() - 1u) : name;
+  static constexpr const char* kBase[] = {
+      "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh",
+      "cbrt", "ceil", "copysign", "cos", "cosh", "drem",
+      "erf", "erfc", "exp", "exp10", "exp2", "expm1",
+      "fabs", "fdim", "finite", "floor", "fma", "fmax", "fmin", "fmod", "frexp",
+      "gamma", "hypot", "ilogb", "isinf", "isnan",
+      "j0", "j1", "jn",
+      "ldexp", "lgamma", "llrint", "llround", "log", "log10", "log1p", "log2", "logb",
+      "lrint", "lround",
+      "modf", "nan", "nearbyint", "nextafter", "nexttoward",
+      "pow", "pow10",
+      "remainder", "remquo", "rint", "round",
+      "scalb", "scalbln", "scalbn", "significand", "sin", "sincos", "sinh", "sqrt",
+      "tan", "tanh", "tgamma", "trunc",
+      "y0", "y1", "yn"};
+  for (const char* m : kBase) {
+    if (sv_equals_cstr(name, m) || (has_fl && sv_equals_cstr(trimmed, m))) return true;
   }
   return false;
 }
@@ -214,7 +240,8 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     return;
   }
   if (name == func.name || name == resolve_emitted_func_name(func) || func_declares_name(func, name)) return;
-  if (direct_ret && is_reserved_call_name(name, func.arm64_math_header)) return;
+  if (func.arm64_math_header && is_math_header_name(name)) return;
+  if (direct_ret && name.size() >= 2u && name[0] == '_' && name[1] == '_') return;
   // A site without a C type still receives X0.
   const CType site = !direct_ret ? CType::unknown()
                      : (direct_ret->is_known() ? *direct_ret : CType::u(64u));
@@ -227,17 +254,20 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     set.ret_types[i] = CType::unknown();
     set.typed[i] = false;
     set.skip[i] = false;
+    set.is_cast_target[i] = false;
     ++set.count;
   }
   if (!constrains) return;
-  const CType declared = set.ret_types[i];
   if (!direct_ret) {
     // A cast call target must stay declared; it is declared `uint64_t`.
+    set.is_cast_target[i] = true;
     set.skip[i] = false;
     set.ret_types[i] = CType::unknown();
     set.typed[i] = true;
     return;
   }
+  if (set.is_cast_target[i]) return;
+  const CType declared = set.ret_types[i];
   if (!is_declarable_call_ret(site)) {
     set.skip[i] = true;
     return;
@@ -257,42 +287,44 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
 }
 
 static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
-                                     const CExpr* e, uint32_t depth) {
+                                     const CExpr* e, uint32_t depth, bool cast_targets_only) {
   if (!e || depth >= CallExternSet::kMaxDepth || !guard.enter(e)) return;
   if (e->kind == CEXPR_CALL && e->lhs && e->lhs->kind == CEXPR_CAST) {
-    const CExpr* c = e->lhs;
-    uint32_t cd = 0u;
-    while (c && c->kind == CEXPR_CAST && cd < 16u) {
-      c = c->lhs;
-      ++cd;
+    if (cast_targets_only) {
+      const CExpr* c = e->lhs;
+      uint32_t cd = 0u;
+      while (c && c->kind == CEXPR_CAST && cd < 16u) {
+        c = c->lhs;
+        ++cd;
+      }
+      if (c && c->kind == CEXPR_VAR) {
+        call_extern_add(set, func, c->text);
+      }
     }
-    if (c && c->kind == CEXPR_VAR) {
-      call_extern_add(set, func, c->text);
-    }
-  } else if (e->kind == CEXPR_CALL && !e->lhs && !e->text.empty()) {
+  } else if (!cast_targets_only && e->kind == CEXPR_CALL && !e->lhs && !e->text.empty()) {
     call_extern_add(set, func, e->text, &e->type);
   }
-  collect_call_extern_expr(set, guard, func, e->lhs, depth + 1u);
-  collect_call_extern_expr(set, guard, func, e->rhs, depth + 1u);
-  collect_call_extern_expr(set, guard, func, e->third, depth + 1u);
+  collect_call_extern_expr(set, guard, func, e->lhs, depth + 1u, cast_targets_only);
+  collect_call_extern_expr(set, guard, func, e->rhs, depth + 1u, cast_targets_only);
+  collect_call_extern_expr(set, guard, func, e->third, depth + 1u, cast_targets_only);
   for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) {
-    collect_call_extern_expr(set, guard, func, e->args[i], depth + 1u);
+    collect_call_extern_expr(set, guard, func, e->args[i], depth + 1u, cast_targets_only);
   }
 }
 
 static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
-                                     const CStmt* s, uint32_t depth) {
+                                     const CStmt* s, uint32_t depth, bool cast_targets_only) {
   if (!s || depth >= CallExternSet::kMaxDepth) return;
-  collect_call_extern_expr(set, guard, func, s->cond, 0u);
-  collect_call_extern_expr(set, guard, func, s->expr, 0u);
-  collect_call_extern_expr(set, guard, func, s->rhs, 0u);
+  collect_call_extern_expr(set, guard, func, s->cond, 0u, cast_targets_only);
+  collect_call_extern_expr(set, guard, func, s->expr, 0u, cast_targets_only);
+  collect_call_extern_expr(set, guard, func, s->rhs, 0u, cast_targets_only);
   for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) {
-    collect_call_extern_stmt(set, guard, func, s->stmts[i], depth + 1u);
+    collect_call_extern_stmt(set, guard, func, s->stmts[i], depth + 1u, cast_targets_only);
   }
-  collect_call_extern_stmt(set, guard, func, s->body, depth + 1u);
-  collect_call_extern_stmt(set, guard, func, s->else_body, depth + 1u);
+  collect_call_extern_stmt(set, guard, func, s->body, depth + 1u, cast_targets_only);
+  collect_call_extern_stmt(set, guard, func, s->else_body, depth + 1u, cast_targets_only);
   for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) {
-    collect_call_extern_stmt(set, guard, func, s->cases[i].body, depth + 1u);
+    collect_call_extern_stmt(set, guard, func, s->cases[i].body, depth + 1u, cast_targets_only);
   }
 }
 
@@ -1331,7 +1363,9 @@ class CPrinter {
            (t.width_bits == 8u || t.width_bits == 16u || t.width_bits == 32u || t.width_bits == 64u);
   }
   static bool is_data_ptr(const CType& t) {
-    return t.ptr_depth > 0u && t.kind != CTYPE_FUNC_PTR && t.kind != CTYPE_ARRAY;
+    return (t.ptr_depth > 0u && t.kind != CTYPE_FUNC_PTR && t.kind != CTYPE_ARRAY &&
+            t.kind != CTYPE_UNKNOWN) ||
+           t.kind == CTYPE_PTR;
   }
 
   // The C type `e` has where it is printed. A variable reference without a
@@ -1393,11 +1427,22 @@ class CPrinter {
 
   // `set` must outlive printing of the function body (see print_function).
   void emit_call_extern_decls(const CFuncAst& func, CallExternSet& set) {
-    ExprVisitGuard call_guard;
-    for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
-      collect_call_extern_expr(set, call_guard, func, func.locals[i].init, 0u);
+    // Collect cast-call targets first so many distinct direct callees cannot
+    // exhaust CallExternSet::kCap and drop a cast target's declaration.
+    {
+      ExprVisitGuard cast_guard;
+      for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
+        collect_call_extern_expr(set, cast_guard, func, func.locals[i].init, 0u, true);
+      }
+      collect_call_extern_stmt(set, cast_guard, func, func.body, 0u, true);
     }
-    collect_call_extern_stmt(set, call_guard, func, func.body, 0u);
+    {
+      ExprVisitGuard direct_guard;
+      for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
+        collect_call_extern_expr(set, direct_guard, func, func.locals[i].init, 0u, false);
+      }
+      collect_call_extern_stmt(set, direct_guard, func, func.body, 0u, false);
+    }
     call_decls_ = &set;
     for (uint32_t i = 0u; i < set.count; ++i) {
       if (set.skip[i]) continue;

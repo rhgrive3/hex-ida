@@ -896,6 +896,123 @@ static void test_non_c11_main_signature_renamed_and_valid_main_preserved() {
   }
 }
 
+static void test_call_extern_math_header_cast_priority_and_custom_ptr() {
+  static uint8_t buf[512 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  // 1. Standard <math.h> function (e.g. sinf) must not be redeclared when
+  // <math.h> is emitted, avoiding C11 prototype incompatibility.
+  {
+    CDecl params[1] = {b.make_decl("x", CType::f(32u))};
+    CExpr* args[1] = {b.make_var("x", CType::f(32u))};
+    CExpr* call_sinf = b.make_call("sinf", args, 1u, CType::f(32u));
+    CExpr* sqrt_args[1] = {call_sinf};
+    CExpr* call_sqrtf = b.make_call("sqrtf", sqrt_args, 1u, CType::f(32u));
+    CStmt* stmts[1] = {b.make_return(call_sqrtf)};
+    CFuncAst fn{};
+    fn.name = "use_sinf_with_math";
+    fn.ret_type = CType::f(32u);
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.body = b.make_block(stmts, 1u);
+    fn.arm64_math_header = true;
+
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    opts.emit_stdint_header = true;
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "#include <math.h>\n"));
+    assert(!contains(pr.text, "extern float sinf();"));
+    assert(!contains(pr.text, "extern float sqrtf();"));
+    assert(contains(pr.text, "return sqrtf(sinf(x));"));
+
+    // Without <math.h>, sinf is not reserved and gets its direct declaration.
+    fn.arm64_math_header = false;
+    CPrintResult pr_nomath = print_c_function(arena, fn, opts);
+    assert(pr_nomath.ok && !pr_nomath.truncated);
+    assert(!contains(pr_nomath.text, "#include <math.h>\n"));
+    assert(contains(pr_nomath.text, "extern float sinf();\n"));
+  }
+
+  // 2. More than CallExternSet::kCap (256) distinct direct callees must not
+  // evict a subsequent cast-call target's extern declaration.
+  {
+    static char names[260][20];
+    CStmt* stmts[262];
+    uint32_t ns = 0u;
+    for (uint32_t i = 0u; i < 260u; ++i) {
+      std::snprintf(names[i], sizeof(names[i]), "sub_d_%u", i);
+      stmts[ns++] = b.make_expr_stmt(b.make_call(hex::StringView(names[i]), nullptr, 0u, CType::u(64u)));
+    }
+    CFuncSig* sig = arena.alloc<CFuncSig>(1u);
+    assert(sig != nullptr);
+    CType fp = CType::f(32u);
+    sig->ret_type = CType::void_t();
+    sig->param_types = &fp;
+    sig->param_count = 1u;
+    CType fptr{};
+    fptr.kind = CTYPE_FUNC_PTR;
+    fptr.ptr_depth = 1u;
+    fptr.func_sig = sig;
+    CExpr* cast_target = b.make_cast(fptr, b.make_var("sub_cast_tail", CType::u(64u)));
+    CExpr* cargs[1] = {b.make_var("a1", CType::f(32u))};
+    stmts[ns++] = b.make_expr_stmt(b.make_indirect_call(cast_target, cargs, 1u, CType::void_t()));
+    stmts[ns++] = b.make_return(nullptr);
+
+    CDecl params[1] = {b.make_decl("a1", CType::f(32u))};
+    CFuncAst fn{};
+    fn.name = "many_direct_then_cast";
+    fn.ret_type = CType::void_t();
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.body = b.make_block(stmts, ns);
+
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    opts.emit_stdint_header = true;
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "extern uint64_t sub_cast_tail();\n"));
+  }
+
+  // 3. Data pointers to custom/struct types are valid X0-castable return types.
+  {
+    const CType custom_ptr = CType::custom("MyStruct", 0u, 1u);
+    const CType struct_ptr = CType::struct_t("Foo", 1u);
+    CDecl locals[3] = {
+        b.make_decl("s", custom_ptr),
+        b.make_decl("f", struct_ptr),
+        b.make_decl("n", CType::u(64u)),
+    };
+    CStmt* stmts[5] = {
+        b.make_assign(b.make_var("s", custom_ptr), b.make_call("sub_custom_only", nullptr, 0u, custom_ptr)),
+        b.make_assign(b.make_var("f", struct_ptr), b.make_call("sub_struct_only", nullptr, 0u, struct_ptr)),
+        b.make_assign(b.make_var("s", custom_ptr), b.make_call("sub_custom_mix", nullptr, 0u, custom_ptr)),
+        b.make_assign(b.make_var("n", CType::u(64u)), b.make_call("sub_custom_mix", nullptr, 0u, CType::u(64u))),
+        b.make_return(nullptr),
+    };
+    CFuncAst fn{};
+    fn.name = "use_custom_ptr_ret";
+    fn.ret_type = CType::void_t();
+    fn.locals = locals;
+    fn.local_count = 3u;
+    fn.body = b.make_block(stmts, 5u);
+
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    opts.emit_stdint_header = true;
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "extern MyStruct* sub_custom_only();\n"));
+    assert(contains(pr.text, "extern struct Foo* sub_struct_only();\n"));
+    assert(contains(pr.text, "extern uint64_t sub_custom_mix();\n"));
+    assert(contains(pr.text, "s = ((MyStruct*)sub_custom_mix());"));
+  }
+}
+
 int main() {
   // Aggregate widths must not truncate to 8 bits.
   static_assert(CType::custom(hex::StringView("ret"), 192u).width_bits == 192u);
@@ -913,6 +1030,7 @@ int main() {
   test_index_and_field_preserve_pointer_casts();
   test_call_extern_chained_cast_and_global_local_filters();
   test_direct_call_extern_decls_and_x0_casts();
+  test_call_extern_math_header_cast_priority_and_custom_ptr();
   test_non_c11_main_signature_renamed_and_valid_main_preserved();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;
