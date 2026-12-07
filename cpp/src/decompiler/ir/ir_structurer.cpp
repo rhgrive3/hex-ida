@@ -1,5 +1,7 @@
 #include "decompiler/ir/ir_structurer.hpp"
 
+#include "decompiler/ir/ir_structure_loops.hpp"
+
 namespace hex::decompiler::ir {
 
 namespace {
@@ -81,49 +83,11 @@ static bool block_ends_with_terminator_stmt(const CStmt* s) {
   return false;
 }
 
-struct BitVec {
-  uint64_t* words = nullptr;
-  uint32_t nwords = 0u;
-
-  bool init(hex::Arena* arena, uint32_t nbits) {
-    nwords = (nbits + 63u) >> 6u;
-    if (nwords == 0u) nwords = 1u;
-    words = hex::arena_alloc_zeroed<uint64_t>(*arena, nwords);
-    if (!words) {
-      nwords = 0u;
-      return false;
-    }
-    return true;
-  }
-
-  void set(uint32_t idx) {
-    const uint32_t w = idx >> 6u;
-    if (w < nwords) words[w] |= (1ULL << (idx & 63u));
-  }
-
-  bool has(uint32_t idx) const {
-    const uint32_t w = idx >> 6u;
-    return w < nwords && ((words[w] >> (idx & 63u)) & 1ULL) != 0ULL;
-  }
-};
-
-enum LoopKind : uint8_t {
-  LOOP_NONE = 0,
-  LOOP_WHILE,
-  LOOP_DO_WHILE,
-  LOOP_WHILE_INF,
-};
-
-struct LoopInfo {
-  uint32_t header = kNoVal;
-  int32_t primary_latch = -1;
-  int32_t exit_block = -1;
-  int32_t body_entry = -1;
-  bool invert_header_cond = false;
-  bool invert_latch_cond = false;
-  LoopKind kind = LOOP_NONE;
-  BitVec body{};
-};
+using detail::kNoVertex;
+using detail::LoopInfo;
+using detail::LOOP_WHILE;
+using detail::LOOP_DO_WHILE;
+using detail::LOOP_WHILE_INF;
 
 static bool expr_has_side_effects(const CExpr* e, uint32_t depth = 0u) {
   if (!e) return false;
@@ -132,6 +96,8 @@ static bool expr_has_side_effects(const CExpr* e, uint32_t depth = 0u) {
     case CEXPR_CALL:
     case CEXPR_ASSIGN:
     case CEXPR_DEREF:
+    case CEXPR_INDEX:
+    case CEXPR_FIELD:
       return true;
     case CEXPR_UNARY:
       if (e->op == CUN_PRE_INC || e->op == CUN_PRE_DEC ||
@@ -162,20 +128,20 @@ class CfgStructurer {
 
   StructurerResult run() {
     StructurerResult res{};
-    if (!arena_ || !cfg_.blocks || cfg_.block_count == 0u || cfg_.entry_block >= cfg_.block_count) {
+    if (!arena_ || !cfg_.blocks || cfg_.block_count == 0u || cfg_.entry_block >= cfg_.block_count ||
+        cfg_.block_count > static_cast<uint32_t>(INT32_MAX)) {
       res.ok = false;
       res.degrade_reason = !arena_ ? STRUCT_DEGRADE_ARENA_OOM : STRUCT_DEGRADE_NONE;
       return res;
     }
 
     n_ = cfg_.block_count;
-    if (!build_graph()) {
-      res.ok = false;
-      res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-      return res;
+    const size_t fold_mark = arena_->used();
+    if (!fold_short_circuit()) {
+      arena_->restore(fold_mark);
+      builder_.clear_oom();
     }
-
-    if (!compute_rpo()) {
+    if (!build_graph()) {
       res.ok = false;
       res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
       return res;
@@ -195,21 +161,25 @@ class CfgStructurer {
       return res;
     }
 
+    const size_t loop_mark = arena_->used();
+    const detail::DominanceGraph graph{n_, cfg_.entry_block, succ_off_, succ_dst_, pred_off_, pred_src_};
+    if (!loop_forest_.build(*arena_, graph, rpo_order_, rpo_len_,
+                            [&](uint32_t a, uint32_t b) { return dominates(a, b); },
+                            [&](uint32_t b) { return is_cond_term(cfg_.blocks[b].term_op); })) {
+      arena_->restore(loop_mark);
+      loop_forest_ = {};
+      return emit_goto_fallback(irreducible ? STRUCT_DEGRADE_IRREDUCIBLE_CFG : STRUCT_DEGRADE_ARENA_OOM);
+    }
+
     if (irreducible) {
-      return emit_goto_fallback(STRUCT_DEGRADE_IRREDUCIBLE_CFG);
+      return emit_goto_fallback(STRUCT_DEGRADE_IRREDUCIBLE_CFG, layout_depth_fits());
     }
 
     if (!compute_post_dominators()) {
-      res.ok = false;
       res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
       return res;
     }
-
-    if (!detect_natural_loops()) {
-      res.ok = false;
-      res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-      return res;
-    }
+    classify_loops();
 
     // Compute a linear upper bound on emitted statements during region structuring
     // to stop exponential tail-duplication on diamond/early-exit CFGs before arena exhaustion.
@@ -240,7 +210,7 @@ class CfgStructurer {
       if (abort_reason_ != STRUCT_DEGRADE_NONE) {
         arena_->restore(region_mark);
         builder_.clear_oom();
-        return emit_goto_fallback(abort_reason_);
+        return emit_goto_fallback(abort_reason_, layout_depth_fits());
       }
       if (builder_.oom()) {
         arena_->restore(region_mark);
@@ -250,7 +220,7 @@ class CfgStructurer {
       }
       arena_->restore(region_mark);
       builder_.clear_oom();
-      return emit_goto_fallback(STRUCT_DEGRADE_WORK_BUDGET);
+      return emit_goto_fallback(STRUCT_DEGRADE_WORK_BUDGET, layout_depth_fits());
     }
 
     CStmt* root = builder_.make_block(root_stmts.data(),
@@ -299,14 +269,101 @@ class CfgStructurer {
     return b >= 0 && static_cast<uint32_t>(b) < n_;
   }
 
+  CExpr* negate_branch(CExpr* cond, uint64_t pc, uint32_t block) {
+    if (cond && cond->kind == CEXPR_COMPARE && cond->op != CCMP_EQ && cond->op != CCMP_NE &&
+        ((cond->lhs && cond->lhs->type.kind == CTYPE_FLOAT && !cond->lhs->type.ptr_depth) ||
+         (cond->rhs && cond->rhs->type.kind == CTYPE_FLOAT && !cond->rhs->type.ptr_depth))) {
+      // Ordered FP comparisons are not complements on unordered inputs.
+      return builder_.make_unary(CUN_LOG_NOT, cond, CType::bool_t(), pc, block);
+    }
+    return builder_.negate_cond(cond, pc, block);
+  }
+
+  bool fold_short_circuit() {
+    // A statement-free, single-entry RHS can be selected by C short circuit
+    // exactly when the machine CFG evaluates it. A PHI-copy block is never
+    // fused because its assignments belong to the original edge.
+    const size_t mark = arena_->used();
+    uint32_t* unique_pred = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    uint8_t* pred_count = hex::arena_alloc_zeroed<uint8_t>(*arena_, n_);
+    uint8_t* rewritten = hex::arena_alloc_zeroed<uint8_t>(*arena_, n_);
+    if (!unique_pred || !pred_count || !rewritten) return false;
+    const auto record_edge = [&](uint32_t src, int32_t dst) {
+      if (!is_valid_block(dst)) return;
+      if (!pred_count[dst]) {
+        unique_pred[dst] = src;
+        pred_count[dst] = 1u;
+      } else if (unique_pred[dst] != src) {
+        pred_count[dst] = 2u;
+      }
+    };
+    for (uint32_t b = 0u; b < n_; ++b) {
+      const StructurerBlock& blk = cfg_.blocks[b];
+      if (blk.term_op == TERM_BR || is_cond_term(blk.term_op)) record_edge(b, blk.succ_true);
+      if (is_cond_term(blk.term_op)) record_edge(b, blk.succ_false);
+      if (blk.term_op == TERM_SWITCH) {
+        if (blk.switch_target_count && !blk.switch_targets) return false;
+        for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
+          record_edge(b, blk.switch_targets[i].target_block);
+        }
+        record_edge(b, blk.switch_default);
+      }
+    }
+
+    StructurerBlock* copy = nullptr;
+    for (uint32_t b = 0u; b < n_; ++b) {
+      const StructurerBlock& lhs = cfg_.blocks[b];
+      if (rewritten[b] || (b == cfg_.entry_block && pred_count[b]) ||
+          !is_cond_term(lhs.term_op) || !lhs.cond ||
+          !is_valid_block(lhs.succ_true) || !is_valid_block(lhs.succ_false) ||
+          lhs.succ_true == lhs.succ_false) continue;
+      for (uint32_t arm = 0u; arm < 2u; ++arm) {
+        const bool on_true = arm == 0u;
+        const int32_t rhs_id = on_true ? lhs.succ_true : lhs.succ_false;
+        const int32_t skip = on_true ? lhs.succ_false : lhs.succ_true;
+        const uint32_t r = static_cast<uint32_t>(rhs_id);
+        if (r == cfg_.entry_block || r == b || rewritten[r] || pred_count[r] != 1u ||
+            unique_pred[r] != b) continue;
+        const StructurerBlock& rhs = cfg_.blocks[r];
+        if (!is_cond_term(rhs.term_op) || !rhs.cond || rhs.stmt_count ||
+            !is_valid_block(rhs.succ_true) || !is_valid_block(rhs.succ_false) ||
+            rhs.succ_true == rhs.succ_false) continue;
+        const bool shared_true = rhs.succ_true == skip;
+        const bool shared_false = rhs.succ_false == skip;
+        if (!shared_true && !shared_false) continue;
+        const int32_t other = shared_true ? rhs.succ_false : rhs.succ_true;
+        if (static_cast<uint32_t>(other) == b || other == rhs_id) continue;
+        if (!copy) {
+          copy = arena_->alloc<StructurerBlock>(n_);
+          if (!copy) return false;
+          hex::mem_copy(copy, cfg_.blocks, static_cast<size_t>(n_) * sizeof(StructurerBlock));
+        }
+        const uint64_t rhs_pc = effective_term_addr(rhs);
+        CExpr* tail = on_true == shared_false ? rhs.cond : negate_branch(rhs.cond, rhs_pc, rhs.id);
+        const CBinaryOp op = on_true ? CBIN_LOG_AND : CBIN_LOG_OR;
+        copy[b].cond = builder_.make_binary(op, lhs.cond, tail, CType::bool_t(),
+                                            effective_term_addr(lhs), lhs.id);
+        if (!tail || !copy[b].cond) return false;
+        copy[b].succ_true = on_true ? other : skip;
+        copy[b].succ_false = on_true ? skip : other;
+        copy[r].term_op = TERM_NONE;
+        rewritten[b] = rewritten[r] = 1u;
+        break;
+      }
+    }
+    if (copy) cfg_.blocks = copy;
+    else arena_->restore(mark);
+    return true;
+  }
+
   bool build_graph() {
     succ_off_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_ + 1u);
     pred_off_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_ + 1u);
     if (!succ_off_ || !pred_off_) return false;
 
     hex::Vec<uint32_t> tmp_succs(arena_);
-    uint32_t* pred_cnt = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
-    if (!pred_cnt) return false;
+    uint32_t* seen = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    if (!seen) return false;
 
     for (uint32_t b = 0u; b < n_; ++b) {
       succ_off_[b] = static_cast<uint32_t>(tmp_succs.size());
@@ -314,11 +371,10 @@ class CfgStructurer {
       auto add_unique = [&](int32_t dst) -> bool {
         if (!is_valid_block(dst)) return true;
         const uint32_t u = static_cast<uint32_t>(dst);
-        for (uint32_t k = succ_off_[b]; k < tmp_succs.size(); ++k) {
-          if (tmp_succs[k] == u) return true;
-        }
+        if (seen[u] == b + 1u) return true;
+        seen[u] = b + 1u;
         if (!tmp_succs.push_back(u)) return false;
-        ++pred_cnt[u];
+        ++pred_off_[u + 1u];
         return true;
       };
 
@@ -338,126 +394,38 @@ class CfgStructurer {
     succ_off_[n_] = static_cast<uint32_t>(tmp_succs.size());
 
     total_edges_ = static_cast<uint32_t>(tmp_succs.size());
+    succ_dst_ = tmp_succs.data();
     if (total_edges_ > 0u) {
-      succ_dst_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, total_edges_);
       pred_src_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, total_edges_);
-      if (!succ_dst_ || !pred_src_) return false;
-      hex::mem_copy(succ_dst_, tmp_succs.data(), total_edges_ * sizeof(uint32_t));
+      if (!pred_src_) return false;
     }
-
-    uint32_t acc = 0u;
     for (uint32_t b = 0u; b < n_; ++b) {
-      pred_off_[b] = acc;
-      acc += pred_cnt[b];
+      pred_off_[b + 1u] += pred_off_[b];
+      seen[b] = pred_off_[b];
     }
-    pred_off_[n_] = acc;
-
-    uint32_t* pred_cur = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
-    if (!pred_cur) return false;
-    for (uint32_t b = 0u; b < n_; ++b) pred_cur[b] = pred_off_[b];
     for (uint32_t b = 0u; b < n_; ++b) {
       for (uint32_t e = succ_off_[b]; e < succ_off_[b + 1u]; ++e) {
-        const uint32_t dst = succ_dst_[e];
-        pred_src_[pred_cur[dst]++] = b;
+        pred_src_[seen[succ_dst_[e]]++] = b;
       }
     }
     return true;
-  }
-
-  bool compute_rpo() {
-    rpo_order_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
-    rpo_index_ = hex::arena_alloc_zeroed<int32_t>(*arena_, n_);
-    uint8_t* visited = hex::arena_alloc_zeroed<uint8_t>(*arena_, n_);
-    uint32_t* stack_node = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
-    uint32_t* stack_edge = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
-    uint32_t* post_order = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
-    if (!rpo_order_ || !rpo_index_ || !visited || !stack_node || !stack_edge || !post_order) {
-      return false;
-    }
-
-    for (uint32_t i = 0u; i < n_; ++i) rpo_index_[i] = -1;
-
-    uint32_t sp = 0u;
-    uint32_t post_len = 0u;
-    visited[cfg_.entry_block] = 1u;
-    stack_node[sp] = cfg_.entry_block;
-    stack_edge[sp] = succ_off_[cfg_.entry_block];
-    ++sp;
-
-    while (sp > 0u) {
-      const uint32_t u = stack_node[sp - 1u];
-      uint32_t& e = stack_edge[sp - 1u];
-      if (e < succ_off_[u + 1u]) {
-        const uint32_t v = succ_dst_[e++];
-        if (!visited[v]) {
-          visited[v] = 1u;
-          stack_node[sp] = v;
-          stack_edge[sp] = succ_off_[v];
-          ++sp;
-        }
-      } else {
-        post_order[post_len++] = u;
-        --sp;
-      }
-    }
-
-    rpo_len_ = post_len;
-    for (uint32_t i = 0u; i < rpo_len_; ++i) {
-      const uint32_t b = post_order[rpo_len_ - 1u - i];
-      rpo_order_[i] = b;
-      rpo_index_[b] = static_cast<int32_t>(i);
-    }
-    return true;
-  }
-
-  int32_t intersect_dom(int32_t b1, int32_t b2, const int32_t* idom, const int32_t* order_idx) const {
-    uint32_t guard = 0u;
-    const uint32_t limit = (n_ + 2u) * 2u;
-    while (b1 != b2 && guard++ < limit) {
-      while (order_idx[b1] > order_idx[b2] && guard++ < limit) {
-        b1 = idom[b1];
-        if (b1 < 0) return -1;
-      }
-      while (order_idx[b2] > order_idx[b1] && guard++ < limit) {
-        b2 = idom[b2];
-        if (b2 < 0) return -1;
-      }
-    }
-    return b1;
   }
 
   bool compute_dominators() {
-    idom_ = hex::arena_alloc_zeroed<int32_t>(*arena_, n_);
-    if (!idom_) return false;
-    for (uint32_t i = 0u; i < n_; ++i) idom_[i] = -1;
-    idom_[cfg_.entry_block] = static_cast<int32_t>(cfg_.entry_block);
-
-    bool changed = true;
-    uint32_t iter = 0u;
-    const uint32_t max_iters = n_ * 4u + 16u;
-    while (changed && iter++ < max_iters) {
-      changed = false;
-      for (uint32_t ri = 1u; ri < rpo_len_; ++ri) {
-        const uint32_t b = rpo_order_[ri];
-        int32_t new_idom = -1;
-        for (uint32_t pe = pred_off_[b]; pe < pred_off_[b + 1u]; ++pe) {
-          const uint32_t p = pred_src_[pe];
-          if (rpo_index_[p] < 0 || idom_[p] < 0) continue;
-          if (new_idom < 0) {
-            new_idom = static_cast<int32_t>(p);
-          } else {
-            new_idom = intersect_dom(static_cast<int32_t>(p), new_idom, idom_, rpo_index_);
-          }
-        }
-        if (new_idom >= 0 && idom_[b] != new_idom) {
-          idom_[b] = new_idom;
-          changed = true;
-        }
-      }
-    }
-    // Build dominator tree Euler tour (tin/tout) for O(1) dominance queries.
+    rpo_order_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    rpo_index_ = hex::arena_alloc_zeroed<int32_t>(*arena_, n_);
     dom_tin_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
     dom_tout_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    if (!rpo_order_ || !rpo_index_ || !dom_tin_ || !dom_tout_) return false;
+
+    const size_t mark = arena_->used();
+    uint32_t* idom = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    const detail::DominanceGraph graph{n_, cfg_.entry_block, succ_off_, succ_dst_, pred_off_, pred_src_};
+    if (!idom || !detail::immediate_dominators(*arena_, graph, idom, rpo_order_, &rpo_len_)) return false;
+    for (uint32_t b = 0u; b < n_; ++b) rpo_index_[b] = -1;
+    for (uint32_t i = 0u; i < rpo_len_; ++i) rpo_index_[rpo_order_[i]] = static_cast<int32_t>(i);
+
+    // Index the dominator tree by Euler intervals for constant-time queries.
     uint32_t* d_off = hex::arena_alloc_zeroed<uint32_t>(*arena_, static_cast<size_t>(n_) + 1u);
     uint32_t* d_cur = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
     uint32_t* d_dst = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
@@ -466,10 +434,7 @@ class CfgStructurer {
     if (!dom_tin_ || !dom_tout_ || !d_off || !d_cur || !d_dst || !st_n || !st_e) return false;
     for (uint32_t ri = 1u; ri < rpo_len_; ++ri) {
       const uint32_t b = rpo_order_[ri];
-      const int32_t p = idom_[b];
-      if (p >= 0 && static_cast<uint32_t>(p) < n_ && static_cast<uint32_t>(p) != b) {
-        d_off[static_cast<uint32_t>(p) + 1u]++;
-      }
+      ++d_off[idom[b] + 1u];
     }
     for (uint32_t i = 0u; i < n_; ++i) {
       d_off[i + 1u] += d_off[i];
@@ -477,10 +442,7 @@ class CfgStructurer {
     }
     for (uint32_t ri = 1u; ri < rpo_len_; ++ri) {
       const uint32_t b = rpo_order_[ri];
-      const int32_t p = idom_[b];
-      if (p >= 0 && static_cast<uint32_t>(p) < n_ && static_cast<uint32_t>(p) != b) {
-        d_dst[d_cur[static_cast<uint32_t>(p)]++] = b;
-      }
+      d_dst[d_cur[idom[b]]++] = b;
     }
     uint32_t timer = 1u;
     uint32_t sp = 0u;
@@ -505,6 +467,7 @@ class CfgStructurer {
         --sp;
       }
     }
+    arena_->restore(mark);
     return true;
   }
 
@@ -517,6 +480,7 @@ class CfgStructurer {
   bool check_reducibility(bool& out_irreducible) {
     out_irreducible = false;
     // Kahn's topological sort on reachable subgraph excluding dominator back-edges.
+    const size_t mark = arena_->used();
     uint32_t* indeg = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
     uint32_t* queue = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
     if (!indeg || !queue) return false;
@@ -548,191 +512,64 @@ class CfgStructurer {
       }
     }
 
-    if (qt < rpo_len_) {
-      out_irreducible = true;
-    }
+    out_irreducible = qt < rpo_len_;
+    arena_->restore(mark);
     return true;
   }
 
   bool compute_post_dominators() {
-    const uint32_t vexit = n_;
-    const uint32_t total = n_ + 1u;
-
     ipdom_ = hex::arena_alloc_zeroed<int32_t>(*arena_, n_);
-    int32_t* pdom = hex::arena_alloc_zeroed<int32_t>(*arena_, total);
-    int32_t* rev_rpo_idx = hex::arena_alloc_zeroed<int32_t>(*arena_, total);
-    uint32_t* rev_rpo = hex::arena_alloc_zeroed<uint32_t>(*arena_, total);
-    uint8_t* vis = hex::arena_alloc_zeroed<uint8_t>(*arena_, total);
-    uint32_t* st_node = hex::arena_alloc_zeroed<uint32_t>(*arena_, total);
-    uint32_t* st_edge = hex::arena_alloc_zeroed<uint32_t>(*arena_, total);
-    uint32_t* post = hex::arena_alloc_zeroed<uint32_t>(*arena_, total);
-    if (!ipdom_ || !pdom || !rev_rpo_idx || !rev_rpo || !vis || !st_node || !st_edge || !post) {
-      return false;
-    }
+    if (!ipdom_) return false;
+    const size_t mark = arena_->used();
+    uint32_t* pdom = hex::arena_alloc_zeroed<uint32_t>(*arena_, static_cast<size_t>(n_) + 1u);
+    uint8_t* reaches_exit = hex::arena_alloc_zeroed<uint8_t>(*arena_, n_);
+    uint32_t* exits = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+    if (!pdom || !reaches_exit || !exits) return false;
 
-    for (uint32_t i = 0u; i < n_; ++i) ipdom_[i] = -1;
-    for (uint32_t i = 0u; i < total; ++i) {
-      pdom[i] = -1;
-      rev_rpo_idx[i] = -1;
-    }
-
-    // Collect exit nodes (reachable nodes with 0 successors).
-    hex::Vec<uint32_t> exits(arena_);
-    for (uint32_t ri = 0u; ri < rpo_len_; ++ri) {
-      const uint32_t b = rpo_order_[ri];
-      if (succ_off_[b] == succ_off_[b + 1u]) {
-        if (!exits.push_back(b)) return false;
-      }
-    }
-    if (exits.empty()) return true;
-
-    // Reverse iterative DFS from virtual exit node vexit.
-    uint32_t sp = 0u;
-    uint32_t post_len = 0u;
-    vis[vexit] = 1u;
-    st_node[sp] = vexit;
-    st_edge[sp] = 0u;
-    ++sp;
-
-    while (sp > 0u) {
-      const uint32_t u = st_node[sp - 1u];
-      uint32_t& ei = st_edge[sp - 1u];
-      if (u == vexit) {
-        if (ei < exits.size()) {
-          const uint32_t v = exits[ei++];
-          if (!vis[v]) {
-            vis[v] = 1u;
-            st_node[sp] = v;
-            st_edge[sp] = pred_off_[v];
-            ++sp;
-          }
-        } else {
-          post[post_len++] = u;
-          --sp;
-        }
-      } else {
-        if (ei < pred_off_[u + 1u]) {
-          const uint32_t v = pred_src_[ei++];
-          if (rpo_index_[v] >= 0 && !vis[v]) {
-            vis[v] = 1u;
-            st_node[sp] = v;
-            st_edge[sp] = pred_off_[v];
-            ++sp;
-          }
-        } else {
-          post[post_len++] = u;
-          --sp;
-        }
-      }
-    }
-
-    for (uint32_t i = 0u; i < post_len; ++i) {
-      const uint32_t b = post[post_len - 1u - i];
-      rev_rpo[i] = b;
-      rev_rpo_idx[b] = static_cast<int32_t>(i);
-    }
-
-    pdom[vexit] = static_cast<int32_t>(vexit);
-    bool changed = true;
-    uint32_t iter = 0u;
-    const uint32_t max_iters = total * 4u + 16u;
-    while (changed && iter++ < max_iters) {
-      changed = false;
-      for (uint32_t ri = 1u; ri < post_len; ++ri) {
-        const uint32_t b = rev_rpo[ri];
-        int32_t new_pdom = -1;
-        if (succ_off_[b] == succ_off_[b + 1u]) {
-          new_pdom = static_cast<int32_t>(vexit);
-        } else {
-          for (uint32_t se = succ_off_[b]; se < succ_off_[b + 1u]; ++se) {
-            const uint32_t s = succ_dst_[se];
-            if (rev_rpo_idx[s] < 0 || pdom[s] < 0) continue;
-            if (new_pdom < 0) {
-              new_pdom = static_cast<int32_t>(s);
-            } else {
-              new_pdom = intersect_dom(static_cast<int32_t>(s), new_pdom, pdom, rev_rpo_idx);
-            }
-          }
-        }
-        if (new_pdom >= 0 && pdom[b] != new_pdom) {
-          pdom[b] = new_pdom;
-          changed = true;
-        }
-      }
-    }
-
+    uint32_t exit_count = 0u;
     for (uint32_t b = 0u; b < n_; ++b) {
-      if (pdom[b] >= 0 && static_cast<uint32_t>(pdom[b]) != vexit) {
-        ipdom_[b] = pdom[b];
+      if (succ_off_[b] == succ_off_[b + 1u]) {
+        exits[exit_count++] = b;
+        reaches_exit[b] = 1u;
       }
     }
+    // Temporarily use pdom as a reverse-reachability queue. Give every
+    // non-returning vertex a conservative edge to the synthetic exit, so a
+    // branch into a sink cycle cannot make the returning arm a false join.
+    for (uint32_t i = 0u; i < exit_count; ++i) pdom[i] = exits[i];
+    uint32_t tail = exit_count;
+    for (uint32_t head = 0u; head < tail; ++head) {
+      const uint32_t b = pdom[head];
+      for (uint32_t e = pred_off_[b]; e < pred_off_[b + 1u]; ++e) {
+        const uint32_t pred = pred_src_[e];
+        if (reaches_exit[pred]) continue;
+        reaches_exit[pred] = 1u;
+        pdom[tail++] = pred;
+      }
+    }
+    for (uint32_t b = 0u; b < n_; ++b) {
+      if (!reaches_exit[b]) exits[exit_count++] = b;
+    }
+
+    const detail::DominanceGraph graph{n_, n_, pred_off_, pred_src_, succ_off_, succ_dst_, exits, exit_count};
+    if (!detail::immediate_dominators(*arena_, graph, pdom)) return false;
+    for (uint32_t b = 0u; b < n_; ++b) {
+      ipdom_[b] = pdom[b] < n_ ? static_cast<int32_t>(pdom[b]) : -1;
+    }
+    arena_->restore(mark);
     return true;
   }
 
-  bool detect_natural_loops() {
-    header_to_loop_ = hex::arena_alloc_zeroed<int32_t>(*arena_, n_);
-    if (!header_to_loop_) return false;
-    for (uint32_t i = 0u; i < n_; ++i) header_to_loop_[i] = -1;
-
-    loops_.init(arena_);
-
-    uint32_t* work = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
-    if (!work) return false;
-
-    for (uint32_t ri = 0u; ri < rpo_len_; ++ri) {
-      const uint32_t u = rpo_order_[ri];
-      for (uint32_t e = succ_off_[u]; e < succ_off_[u + 1u]; ++e) {
-        const uint32_t h = succ_dst_[e];
-        if (!dominates(h, u)) continue;
-
-        int32_t lid = header_to_loop_[h];
-        if (lid < 0) {
-          LoopInfo info{};
-          info.header = h;
-          info.primary_latch = static_cast<int32_t>(u);
-          if (!info.body.init(arena_, n_)) return false;
-          info.body.set(h);
-          lid = static_cast<int32_t>(loops_.size());
-          if (!loops_.push_back(info)) return false;
-          header_to_loop_[h] = lid;
-        } else {
-          // Prefer latch with conditional exit if present.
-          const StructurerBlock& cand = cfg_.blocks[u];
-          const StructurerBlock& prev = cfg_.blocks[loops_[static_cast<size_t>(lid)].primary_latch];
-          if (is_cond_term(cand.term_op) && !is_cond_term(prev.term_op)) {
-            loops_[static_cast<size_t>(lid)].primary_latch = static_cast<int32_t>(u);
-          }
-        }
-
-        LoopInfo& loop = loops_[static_cast<size_t>(lid)];
-        uint32_t wt = 0u;
-        if (!loop.body.has(u)) {
-          loop.body.set(u);
-          work[wt++] = u;
-        }
-        uint32_t wh = 0u;
-        while (wh < wt) {
-          const uint32_t cur = work[wh++];
-          for (uint32_t pe = pred_off_[cur]; pe < pred_off_[cur + 1u]; ++pe) {
-            const uint32_t p = pred_src_[pe];
-            if (rpo_index_[p] >= 0 && !loop.body.has(p)) {
-              loop.body.set(p);
-              work[wt++] = p;
-            }
-          }
-        }
-      }
-    }
-
-    // Classify each loop (while / do-while / while(1)) and find canonical exit.
-    for (size_t i = 0u; i < loops_.size(); ++i) {
-      LoopInfo& lp = loops_[i];
+  void classify_loops() {
+    // Classify each loop and choose its preferred normal continuation.
+    for (uint32_t i = 0u; i < loop_forest_.loops.size(); ++i) {
+      LoopInfo& lp = loop_forest_.loops[i];
       const StructurerBlock& hdr = cfg_.blocks[lp.header];
 
       // 1. Check top-tested while loop: header is conditional, one edge exits loop, one enters body.
       if (is_cond_term(hdr.term_op) && is_valid_block(hdr.succ_true) && is_valid_block(hdr.succ_false)) {
-        const bool t_in = lp.body.has(static_cast<uint32_t>(hdr.succ_true));
-        const bool f_in = lp.body.has(static_cast<uint32_t>(hdr.succ_false));
+        const bool t_in = loop_forest_.contains(i, static_cast<uint32_t>(hdr.succ_true));
+        const bool f_in = loop_forest_.contains(i, static_cast<uint32_t>(hdr.succ_false));
         if (t_in != f_in && hdr.stmt_count == 0u) {
           lp.kind = LOOP_WHILE;
           if (t_in) {
@@ -751,21 +588,13 @@ class CfgStructurer {
       // 2. Check bottom-tested do-while loop: primary latch is conditional, one edge back to header, one exits.
       // Only valid when no other block in the loop body branches directly back to header (otherwise
       // `continue;` in do-while would evaluate the latch condition instead of jumping to header).
-      bool has_other_backedge = false;
-      for (uint32_t pi = pred_off_[lp.header]; pi < pred_off_[lp.header + 1u]; ++pi) {
-        const uint32_t p = pred_src_[pi];
-        if (lp.body.has(p) && static_cast<int32_t>(p) != lp.primary_latch) {
-          has_other_backedge = true;
-          break;
-        }
-      }
-      if (lp.primary_latch >= 0 && !has_other_backedge) {
+      if (lp.latch_count == 1u) {
         const StructurerBlock& lat = cfg_.blocks[static_cast<uint32_t>(lp.primary_latch)];
         if (is_cond_term(lat.term_op) && is_valid_block(lat.succ_true) && is_valid_block(lat.succ_false)) {
           const bool t_hdr = static_cast<uint32_t>(lat.succ_true) == lp.header;
           const bool f_hdr = static_cast<uint32_t>(lat.succ_false) == lp.header;
-          const bool t_out = !lp.body.has(static_cast<uint32_t>(lat.succ_true));
-          const bool f_out = !lp.body.has(static_cast<uint32_t>(lat.succ_false));
+          const bool t_out = !loop_forest_.contains(i, static_cast<uint32_t>(lat.succ_true));
+          const bool f_out = !loop_forest_.contains(i, static_cast<uint32_t>(lat.succ_false));
           if (t_hdr && f_out) {
             lp.kind = LOOP_DO_WHILE;
             lp.exit_block = lat.succ_false;
@@ -783,26 +612,10 @@ class CfgStructurer {
 
       // 3. Fallback: while (1) loop with break/continue.
       lp.kind = LOOP_WHILE_INF;
-      if (ipdom_[lp.header] >= 0 && !lp.body.has(static_cast<uint32_t>(ipdom_[lp.header]))) {
+      if (ipdom_[lp.header] >= 0 && !loop_forest_.contains(i, static_cast<uint32_t>(ipdom_[lp.header]))) {
         lp.exit_block = ipdom_[lp.header];
-      } else {
-        int32_t best_exit = -1;
-        int32_t best_rpo = 0x7FFFFFFF;
-        for (uint32_t ri = 0u; ri < rpo_len_; ++ri) {
-          const uint32_t b = rpo_order_[ri];
-          if (!lp.body.has(b)) continue;
-          for (uint32_t e = succ_off_[b]; e < succ_off_[b + 1u]; ++e) {
-            const uint32_t s = succ_dst_[e];
-            if (!lp.body.has(s) && rpo_index_[s] >= 0 && rpo_index_[s] < best_rpo) {
-              best_rpo = rpo_index_[s];
-              best_exit = static_cast<int32_t>(s);
-            }
-          }
-        }
-        lp.exit_block = best_exit;
       }
     }
-    return true;
   }
 
   bool emit_block_stmts(const StructurerBlock& blk, hex::Vec<CStmt*>& out) {
@@ -829,9 +642,17 @@ class CfgStructurer {
         CStmt* r = builder_.make_return(blk.ret_expr, effective_term_addr(blk), blk.id);
         if (!r || !out.push_back(r)) return false;
       }
-    } else if (blk.term_op == TERM_TRAP && blk.stmt_count == 0u) {
-      CStmt* c = builder_.make_comment("trap", effective_term_addr(blk), blk.id);
-      if (!c || !out.push_back(c)) return false;
+    } else if (blk.term_op == TERM_TRAP) {
+      const CStmt* last = blk.stmt_count && blk.stmts ? blk.stmts[blk.stmt_count - 1u] : nullptr;
+      if (last && last->kind == CSTMT_EXPR && last->expr && last->expr->kind == CEXPR_CALL &&
+          last->expr->text == "__builtin_trap") return true;
+      const uint64_t pc = effective_term_addr(blk);
+      // Trap instructions already have a builtin call in the lowered block.
+      // A known noreturn callee also ends the block, even without a C prototype.
+      CExpr* end = builder_.make_call(blk.stmt_count ? "__builtin_unreachable" : "__builtin_trap",
+                                      nullptr, 0u, CType::void_t(), pc, blk.id);
+      CStmt* stmt = builder_.make_expr_stmt(end, pc, blk.id);
+      if (!end || !stmt || !out.push_back(stmt)) return false;
     }
     return true;
   }
@@ -915,7 +736,7 @@ class CfgStructurer {
 
     if (lp.kind == LOOP_WHILE) {
       CExpr* cond = lp.invert_header_cond
-                        ? builder_.negate_cond(hdr.cond, effective_term_addr(hdr), lp.header)
+                        ? negate_branch(hdr.cond, effective_term_addr(hdr), lp.header)
                         : hdr.cond;
       if (!cond) {
         cond = builder_.make_const_int(1ULL, CType::i(32u), true, false, effective_term_addr(hdr), lp.header);
@@ -951,7 +772,7 @@ class CfgStructurer {
     if (lp.kind == LOOP_DO_WHILE) {
       const StructurerBlock& lat = cfg_.blocks[static_cast<uint32_t>(lp.primary_latch)];
       CExpr* cond = lp.invert_latch_cond
-                        ? builder_.negate_cond(lat.cond, effective_term_addr(lat), lat.id)
+                        ? negate_branch(lat.cond, effective_term_addr(lat), lat.id)
                         : lat.cond;
       if (!cond) {
         cond = builder_.make_const_int(1ULL, CType::i(32u), true, false, effective_term_addr(lat), lat.id);
@@ -1007,6 +828,46 @@ class CfgStructurer {
     return true;
   }
 
+  struct SwitchGroup {
+    int32_t target;
+    uint32_t count;
+    int64_t* values;
+  };
+
+  bool group_switch(const StructurerBlock& blk, hex::Vec<SwitchGroup>& groups) {
+    if (!blk.switch_target_count) return true;
+    if (!blk.switch_targets) return false;
+    if (!switch_group_by_target_) {
+      switch_group_by_target_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, static_cast<size_t>(n_) + 1u);
+      if (!switch_group_by_target_) return false;
+    }
+    const auto index = [&](int32_t target) { return is_valid_block(target) ? static_cast<uint32_t>(target) : n_; };
+    for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
+      const int32_t target = blk.switch_targets[i].target_block;
+      uint32_t& slot = switch_group_by_target_[index(target)];
+      if (!slot) {
+        if (!groups.push_back({target, 0u, nullptr})) return false;
+        slot = static_cast<uint32_t>(groups.size());
+      }
+      ++groups[slot - 1u].count;
+    }
+
+    int64_t* values = builder_.alloc_zero<int64_t>(blk.switch_target_count);
+    if (!values) return false;
+    for (SwitchGroup& group : groups) {
+      group.values = values;
+      values += group.count;
+      group.count = 0u;
+    }
+    for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
+      const auto& target = blk.switch_targets[i];
+      SwitchGroup& group = groups[switch_group_by_target_[index(target.target_block)] - 1u];
+      group.values[group.count++] = target.value;
+    }
+    for (const SwitchGroup& group : groups) switch_group_by_target_[index(group.target)] = 0u;
+    return true;
+  }
+
   bool structure_switch(const StructurerBlock& blk,
                         int32_t merge_block,
                         int32_t loop_header,
@@ -1020,31 +881,13 @@ class CfgStructurer {
     }
     if (depth > max_depth_) max_depth_ = depth;
 
-    if (blk.switch_target_count > 0u && !blk.switch_targets) return false;
-    // Group case values targeting the same block in deterministic first-seen order.
-    hex::Vec<int32_t> unique_targets(arena_);
-    for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
-      const int32_t t = blk.switch_targets[i].target_block;
-      bool found = false;
-      for (size_t j = 0u; j < unique_targets.size(); ++j) {
-        if (unique_targets[j] == t) { found = true; break; }
-      }
-      if (!found && !unique_targets.push_back(t)) return false;
-    }
-
+    hex::Vec<SwitchGroup> groups(arena_);
+    if (!group_switch(blk, groups)) return false;
     const bool has_default = is_valid_block(blk.switch_default) && blk.switch_default != merge_block;
-    const uint32_t total_cases = static_cast<uint32_t>(unique_targets.size()) + (has_default ? 1u : 0u);
     hex::Vec<CSwitchCase> cases(arena_);
 
-    for (size_t gi = 0u; gi < unique_targets.size(); ++gi) {
-      const int32_t target = unique_targets[gi];
-      hex::Vec<int64_t> vals(arena_);
-      for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
-        if (blk.switch_targets[i].target_block == target) {
-          if (!vals.push_back(blk.switch_targets[i].value)) return false;
-        }
-      }
-
+    for (const SwitchGroup& group : groups) {
+      const int32_t target = group.target;
       hex::Vec<CStmt*> case_stmts(arena_);
       if (is_valid_block(target) && target != merge_block) {
         if (!structure_region(target, merge_block, loop_header, merge_block, -1, depth + 1u, case_stmts)) {
@@ -1060,10 +903,8 @@ class CfgStructurer {
       }
 
       CSwitchCase sc{};
-      sc.values = builder_.alloc_zero<int64_t>(vals.size());
-      if (!sc.values && !vals.empty()) return false;
-      for (size_t vi = 0u; vi < vals.size(); ++vi) sc.values[vi] = vals[vi];
-      sc.value_count = static_cast<uint32_t>(vals.size());
+      sc.values = group.values;
+      sc.value_count = group.count;
       sc.is_default = 0u;
       sc.source_addr = is_valid_block(target) ? cfg_.blocks[target].addr : effective_term_addr(blk);
       sc.source_block = is_valid_block(target) ? static_cast<uint32_t>(target) : blk.id;
@@ -1092,7 +933,6 @@ class CfgStructurer {
       if (!sc.body || !cases.push_back(sc)) return false;
     }
 
-    (void)total_cases;
     (void)loop_exit;
     CStmt* sw = builder_.make_switch(blk.cond, cases.data(), static_cast<uint32_t>(cases.size()),
                                      effective_term_addr(blk), blk.id);
@@ -1102,9 +942,9 @@ class CfgStructurer {
   }
 
   bool switch_targets_reach_loop_header(const StructurerBlock& blk, int32_t header) {
-    const int32_t lid = header_to_loop_[header];
-    if (lid < 0) return false;
-    const LoopInfo& lp = loops_[static_cast<size_t>(lid)];
+    const uint32_t lid = loop_forest_.header_loop[header];
+    if (lid == kNoVertex) return false;
+    const LoopInfo& lp = loop_forest_.loops[lid];
     // In a do-while, C continue targets the latch, not the machine header.
     if (lp.kind != LOOP_WHILE_INF) return false;
 
@@ -1113,7 +953,7 @@ class CfgStructurer {
         if (!charge_work() || !is_valid_block(target)) return false;
         if (target == header) return true;
         const StructurerBlock& next = cfg_.blocks[static_cast<uint32_t>(target)];
-        if (!lp.body.has(static_cast<uint32_t>(target)) || header_to_loop_[target] >= 0 ||
+        if (!loop_forest_.contains(lid, static_cast<uint32_t>(target)) || loop_forest_.header_loop[target] != kNoVertex ||
             next.term_op != TERM_BR) return false;
         target = next.succ_true;
       }
@@ -1140,6 +980,7 @@ class CfgStructurer {
     }
     if (depth > max_depth_) max_depth_ = depth;
 
+    const uint32_t active = loop_header >= 0 ? loop_forest_.header_loop[loop_header] : kNoVertex;
     uint32_t step_guard = 0u;
     while (is_valid_block(cur) && cur != stop_block) {
       if (!charge_work()) return false;
@@ -1148,12 +989,46 @@ class CfgStructurer {
         return false;
       }
 
+      if (active != kNoVertex) {
+        const LoopInfo& scope = loop_forest_.loops[active];
+        if ((cur == scope.exit_block && cur != loop_exit) ||
+            (scope.kind == LOOP_DO_WHILE && cur == scope.primary_latch && cur != skip_loop_header)) {
+          // A switch or nested branch reached a boundary it cannot express
+          // with its current stop target. Keep that machine edge explicit.
+          abort_reason_ = STRUCT_DEGRADE_REGION_BOUNDARY;
+          return false;
+        }
+        if (cur == loop_header && cur != skip_loop_header) {
+          if (scope.kind == LOOP_DO_WHILE) {
+            abort_reason_ = STRUCT_DEGRADE_REGION_BOUNDARY;
+            return false;
+          }
+          CStmt* cont = builder_.make_continue(cfg_.blocks[cur].addr, cfg_.blocks[cur].id);
+          if (!cont || !out.push_back(cont)) return false;
+          ++stats_.num_continue;
+          return true;
+        }
+      }
+
       // Check if cur is a loop header (and not the header we are currently expanding).
-      const int32_t lid = header_to_loop_[cur];
-      if (lid >= 0 && cur != skip_loop_header) {
-        const LoopInfo& lp = loops_[static_cast<size_t>(lid)];
+      const uint32_t lid = loop_forest_.header_loop[cur];
+      if (lid != kNoVertex && cur != skip_loop_header) {
+        if (active != kNoVertex && loop_forest_.contains(lid, static_cast<uint32_t>(loop_header))) {
+          // An edge out of this loop reaches an enclosing header. In C
+          // continue would bind to the wrong loop.
+          abort_reason_ = STRUCT_DEGRADE_REGION_BOUNDARY;
+          return false;
+        }
+        const LoopInfo& lp = loop_forest_.loops[lid];
         if (!structure_loop(lp, stop_block, depth + 1u, out)) return false;
         cur = lp.exit_block;
+        if (loop_exit >= 0 && cur == loop_exit) {
+          const StructurerBlock& header = cfg_.blocks[lp.header];
+          CStmt* brk = builder_.make_break(effective_term_addr(header), header.id);
+          if (!brk || !out.push_back(brk)) return false;
+          ++stats_.num_break;
+          return true;
+        }
         skip_loop_header = -1;
         continue;
       }
@@ -1230,7 +1105,7 @@ class CfgStructurer {
           continue;
         }
         if (loop_exit >= 0 && f == loop_exit && t != loop_exit) {
-          CExpr* ncond = builder_.negate_cond(blk.cond, effective_term_addr(blk), blk.id);
+          CExpr* ncond = negate_branch(blk.cond, effective_term_addr(blk), blk.id);
           CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
           CStmt* bblk = builder_.make_block(&brk, 1u, effective_term_addr(blk), blk.id);
           CStmt* ifs = builder_.make_if(ncond, bblk, nullptr, effective_term_addr(blk), blk.id);
@@ -1251,7 +1126,7 @@ class CfgStructurer {
           continue;
         }
         if (loop_header >= 0 && f == loop_header && t != loop_header) {
-          CExpr* ncond = builder_.negate_cond(blk.cond, effective_term_addr(blk), blk.id);
+          CExpr* ncond = negate_branch(blk.cond, effective_term_addr(blk), blk.id);
           CStmt* cont = builder_.make_continue(effective_term_addr(blk), blk.id);
           CStmt* cblk = builder_.make_block(&cont, 1u, effective_term_addr(blk), blk.id);
           CStmt* ifs = builder_.make_if(ncond, cblk, nullptr, effective_term_addr(blk), blk.id);
@@ -1284,7 +1159,7 @@ class CfgStructurer {
               if (!es || !out.push_back(es)) return false;
             }
           } else {
-            CExpr* ncond = builder_.negate_cond(blk.cond, effective_term_addr(blk), blk.id);
+            CExpr* ncond = negate_branch(blk.cond, effective_term_addr(blk), blk.id);
             CStmt* then_blk = builder_.make_block(then_stmts.data(), static_cast<uint32_t>(then_stmts.size()),
                                                   is_valid_block(f) ? cfg_.blocks[f].addr : effective_term_addr(blk),
                                                   is_valid_block(f) ? static_cast<uint32_t>(f) : blk.id);
@@ -1350,7 +1225,7 @@ class CfgStructurer {
             if (!es || !out.push_back(es)) return false;
           }
         } else if (then_stmts.empty()) {
-          CExpr* ncond = builder_.negate_cond(blk.cond, effective_term_addr(blk), blk.id);
+          CExpr* ncond = negate_branch(blk.cond, effective_term_addr(blk), blk.id);
           CStmt* then_blk = builder_.make_block(else_stmts.data(), static_cast<uint32_t>(else_stmts.size()),
                                                 is_valid_block(f) ? cfg_.blocks[f].addr : effective_term_addr(blk),
                                                 is_valid_block(f) ? static_cast<uint32_t>(f) : blk.id);
@@ -1388,192 +1263,320 @@ class CfgStructurer {
     return true;
   }
 
-  StructurerResult emit_goto_fallback(StructurerDegradeReason reason) {
+  bool layout_depth_fits() const {
+    return loop_forest_.max_depth < opts_.max_recursion_depth;
+  }
+
+  enum class Transfer : uint8_t { Fallthrough, Break, Continue, Goto };
+
+  struct LayoutBlock {
+    uint32_t next;
+    uint32_t owner;
+    uint32_t guard_first;
+    uint32_t guard_second;
+    bool absorbed;
+    bool needs_label;
+    bool while_test;
+  };
+
+  struct LayoutScope {
+    uint32_t first;
+    uint32_t last;
+  };
+
+  uint32_t layout_target(int32_t block) const {
+    return is_valid_block(block) ? static_cast<uint32_t>(block) : kNoVertex;
+  }
+
+  uint32_t layout_next(const LayoutBlock* layout, uint32_t block) const {
+    const uint32_t next = layout[block].next;
+    const uint32_t owner = layout[block].owner;
+    return next == kNoVertex && owner != kNoVertex ? loop_forest_.loops[owner].header : next;
+  }
+
+  bool layout_guard_arm(const LayoutBlock* layout, uint32_t source, uint32_t arm, uint32_t join) const {
+    if (arm == kNoVertex || pred_off_[arm + 1u] - pred_off_[arm] != 1u ||
+        pred_src_[pred_off_[arm]] != source ||
+        (layout[arm].owner != kNoVertex && loop_forest_.header_loop[arm] != kNoVertex)) return false;
+    const StructurerBlock& blk = cfg_.blocks[arm];
+    return (blk.term_op == TERM_BR && layout_target(blk.succ_true) == join) ||
+           blk.term_op == TERM_RET || blk.term_op == TERM_TAILCALL || blk.term_op == TERM_TRAP;
+  }
+
+  void plan_layout_guards(LayoutBlock* layout) const {
+    // A guard arm can move inside its conditional only if no other CFG
+    // edge enters it. Both arms must either terminate or reach the next
+    // sibling in their original lexical scope.
+    for (uint32_t i = 0u; i < rpo_len_; ++i) {
+      const uint32_t block = rpo_order_[i];
+      const StructurerBlock& blk = cfg_.blocks[block];
+      LayoutBlock& plan = layout[block];
+      if (!is_cond_term(blk.term_op) || !blk.cond || plan.absorbed ||
+          (plan.owner != kNoVertex && loop_forest_.header_loop[block] != kNoVertex)) continue;
+      const uint32_t first = plan.next;
+      const uint32_t t = layout_target(blk.succ_true);
+      const uint32_t f = layout_target(blk.succ_false);
+      if (first == kNoVertex || t == f || (first != t && first != f)) continue;
+      const uint32_t other = first == t ? f : t;
+      if (other == kNoVertex) continue;
+
+      const uint32_t second = layout[first].next;
+      if (other == layout_next(layout, first) && layout_guard_arm(layout, block, first, other)) {
+        plan.guard_first = first;
+        plan.next = second;
+        layout[first].absorbed = true;
+      } else if (other == second && layout_guard_arm(layout, block, second, layout_next(layout, second)) &&
+                 layout_guard_arm(layout, block, first, layout_next(layout, second))) {
+        plan.guard_first = first;
+        plan.guard_second = second;
+        plan.next = layout[second].next;
+        layout[first].absorbed = layout[second].absorbed = true;
+      }
+    }
+  }
+
+  bool emit_layout_guard(const LayoutBlock& plan, const StructurerBlock& blk, hex::Vec<CStmt*>& out) {
+    const uint64_t pc = effective_term_addr(blk);
+    const auto arm_body = [&](uint32_t block) -> CStmt* {
+      if (block == kNoVertex) return nullptr;
+      const StructurerBlock& arm = cfg_.blocks[block];
+      hex::Vec<CStmt*> stmts(arena_);
+      if (!emit_block_stmts(arm, stmts) || !emit_block_return_if_needed(arm, stmts)) return nullptr;
+      return builder_.make_block(stmts.data(), static_cast<uint32_t>(stmts.size()), arm.addr, arm.id);
+    };
+    CStmt* first = arm_body(plan.guard_first);
+    CStmt* second = arm_body(plan.guard_second);
+    if (!first || (plan.guard_second != kNoVertex && !second)) return false;
+    uint32_t first_block = plan.guard_first;
+    if (!first->stmt_count) {
+      if (!second || !second->stmt_count) {
+        if (!expr_has_side_effects(blk.cond)) return true;
+        CStmt* stmt = builder_.make_expr_stmt(blk.cond, pc, blk.id);
+        return stmt && out.push_back(stmt);
+      }
+      first = second;
+      first_block = plan.guard_second;
+      second = nullptr;
+    }
+    if (second && !second->stmt_count) second = nullptr;
+    CExpr* cond = layout_target(blk.succ_true) == first_block
+                     ? blk.cond : negate_branch(blk.cond, pc, blk.id);
+    CStmt* stmt = builder_.make_if(cond, first, second, pc, blk.id);
+    ++stats_.num_if;
+    return stmt && out.push_back(stmt);
+  }
+
+  Transfer layout_transfer(const LayoutBlock* layout, const LayoutScope* scopes,
+                           uint32_t block, int32_t dst, bool in_switch) const {
+    if (!is_valid_block(dst)) return Transfer::Fallthrough;
+    const uint32_t target = static_cast<uint32_t>(dst);
+    const uint32_t owner = layout[block].owner;
+    if (owner == kNoVertex) {
+      return target == layout[block].next ? Transfer::Fallthrough : Transfer::Goto;
+    }
+    const uint32_t header = loop_forest_.loops[owner].header;
+    const uint32_t next = block == header ? scopes[owner].first : layout[block].next;
+    if (target == (next == kNoVertex ? header : next)) return Transfer::Fallthrough;
+    if (target == header) return Transfer::Continue;
+    if (!in_switch && target == layout[header].next) return Transfer::Break;
+    return Transfer::Goto;
+  }
+
+  CStmt* emit_layout_transfer(Transfer transfer, int32_t target, const StructurerBlock& blk) {
+    const uint64_t pc = effective_term_addr(blk);
+    switch (transfer) {
+      case Transfer::Fallthrough: return nullptr;
+      case Transfer::Break:
+        ++stats_.num_break;
+        return builder_.make_break(pc, blk.id);
+      case Transfer::Continue:
+        ++stats_.num_continue;
+        return builder_.make_continue(pc, blk.id);
+      case Transfer::Goto:
+        ++stats_.num_goto;
+        return builder_.make_goto(make_label_name(builder_, cfg_.blocks[target].id), pc, blk.id);
+    }
+    return nullptr;
+  }
+
+  bool emit_layout_block(uint32_t block, const LayoutBlock* layout, const LayoutScope* scopes,
+                         hex::Vec<CStmt*>& out) {
+    const StructurerBlock& blk = cfg_.blocks[block];
+    const uint64_t pc = effective_term_addr(blk);
+    if (!emit_block_stmts(blk, out)) return false;
+    if (layout[block].guard_first != kNoVertex) return emit_layout_guard(layout[block], blk, out);
+    const auto edge = [&](int32_t dst, bool in_switch = false) {
+      return emit_layout_transfer(layout_transfer(layout, scopes, block, dst, in_switch), dst, blk);
+    };
+    if (blk.term_op == TERM_BR) {
+      CStmt* jump = edge(blk.succ_true);
+      return !jump || out.push_back(jump);
+    }
+    if (is_cond_term(blk.term_op)) {
+      if (blk.succ_true == blk.succ_false) {
+        if (expr_has_side_effects(blk.cond)) {
+          CStmt* eval = builder_.make_expr_stmt(blk.cond, pc, blk.id);
+          if (!eval || !out.push_back(eval)) return false;
+        }
+        CStmt* jump = edge(blk.succ_true);
+        return !jump || out.push_back(jump);
+      }
+      CStmt* t = edge(blk.succ_true);
+      CStmt* f = edge(blk.succ_false);
+      if (!t && !f) {
+        if (!expr_has_side_effects(blk.cond)) return true;
+        CStmt* eval = builder_.make_expr_stmt(blk.cond, pc, blk.id);
+        return eval && out.push_back(eval);
+      }
+      CExpr* cond = t ? blk.cond : negate_branch(blk.cond, pc, blk.id);
+      CStmt* primary = t ? t : f;
+      CStmt* then_body = builder_.make_block(&primary, 1u, pc, blk.id);
+      CStmt* else_body = t && f ? builder_.make_block(&f, 1u, pc, blk.id) : nullptr;
+      CStmt* branch = builder_.make_if(cond, then_body, else_body, pc, blk.id);
+      ++stats_.num_if;
+      return branch && out.push_back(branch);
+    }
+    if (blk.term_op == TERM_SWITCH) {
+      hex::Vec<SwitchGroup> groups(arena_);
+      if (!group_switch(blk, groups)) return false;
+      hex::Vec<CSwitchCase> cases(arena_);
+      const auto append_case = [&](int32_t target, int64_t* values, uint32_t value_count) {
+        if (!is_valid_block(target)) return true;
+        CStmt* jump = edge(target, true);
+        if (!jump) jump = emit_layout_transfer(Transfer::Break, -1, blk);
+        CSwitchCase c{};
+        c.is_default = values == nullptr;
+        c.values = values;
+        c.value_count = value_count;
+        c.source_addr = pc;
+        c.source_block = blk.id;
+        c.body = builder_.make_block(&jump, 1u, pc, blk.id);
+        return jump && c.body && cases.push_back(c);
+      };
+      for (const SwitchGroup& group : groups) {
+        if (!append_case(group.target, group.values, group.count)) return false;
+      }
+      if (!append_case(blk.switch_default, nullptr, 0u)) return false;
+      CStmt* branch = builder_.make_switch(blk.cond, cases.data(), static_cast<uint32_t>(cases.size()), pc, blk.id);
+      ++stats_.num_switch;
+      return branch && out.push_back(branch);
+    }
+    return emit_block_return_if_needed(blk, out);
+  }
+
+  bool emit_layout_scope(uint32_t scope, uint32_t depth, const LayoutBlock* layout,
+                         const LayoutScope* scopes, hex::Vec<CStmt*>& out) {
+    if (depth > max_depth_) max_depth_ = depth;
+    for (uint32_t block = scopes[scope].first; block != kNoVertex; block = layout[block].next) {
+      const StructurerBlock& blk = cfg_.blocks[block];
+      if (layout[block].needs_label) {
+        CStmt* label = builder_.make_label(make_label_name(builder_, blk.id), blk.addr, blk.id);
+        if (!label || !out.push_back(label)) return false;
+      }
+      const uint32_t owner = layout[block].owner;
+      const bool loop_header = owner != kNoVertex && loop_forest_.loops[owner].header == block;
+      if (!loop_header) {
+        if (!emit_layout_block(block, layout, scopes, out)) return false;
+        continue;
+      }
+
+      CExpr* cond = nullptr;
+      hex::Vec<CStmt*> body(arena_);
+      const uint64_t pc = effective_term_addr(blk);
+      if (layout[block].while_test) {
+        cond = layout_target(blk.succ_true) == layout[block].next
+                   ? negate_branch(blk.cond, pc, blk.id) : blk.cond;
+      } else {
+        cond = builder_.make_const_int(1ULL, CType::i(32u), true, false, pc, blk.id);
+        if (!emit_layout_block(block, layout, scopes, body)) return false;
+      }
+      if (!emit_layout_scope(owner, depth + 1u, layout, scopes, body)) return false;
+      CStmt* body_block = builder_.make_block(body.data(), static_cast<uint32_t>(body.size()), blk.addr, blk.id);
+      CStmt* loop = builder_.make_while(cond, body_block, pc, blk.id);
+      if (!cond || !body_block || !loop || !out.push_back(loop)) return false;
+      ++stats_.num_while;
+    }
+    return true;
+  }
+
+  // Give each block one lexical home, using the single-entry natural-loop
+  // forest as scopes. All other edges retain direct transfers. In particular,
+  // a residual cycle with multiple entries never receives a synthetic header.
+  StructurerResult emit_goto_fallback(StructurerDegradeReason reason, bool keep_loops = false) {
     emitted_stmts_ = 0u;
     max_emitted_stmts_ = UINT32_MAX;
     max_region_bytes_ = 0u;
-    StructurerResult res{};
-    res.degraded_to_goto = true;
-    res.degrade_reason = reason;
-    res.work_steps_used = work_steps_;
-    res.max_depth_reached = max_depth_;
+    stats_ = {};
+    // Region rollback may have invalidated the temporary index.
+    switch_group_by_target_ = nullptr;
+    StructurerResult failure{};
+    failure.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
 
-    uint8_t* needs_label = hex::arena_alloc_zeroed<uint8_t>(*arena_, n_);
-    if (!needs_label) {
-      res.ok = false;
-      res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-      return res;
+    const uint32_t loop_count = static_cast<uint32_t>(loop_forest_.loops.size());
+    const uint32_t root_scope = keep_loops ? loop_count : 0u;
+    LayoutBlock* layout = hex::arena_alloc_zeroed<LayoutBlock>(*arena_, n_);
+    LayoutScope* scopes = hex::arena_alloc_zeroed<LayoutScope>(*arena_, root_scope + 1u);
+    if (!layout || !scopes) return failure;
+    for (uint32_t i = 0u; i <= root_scope; ++i) scopes[i] = {kNoVertex, kNoVertex};
+    for (uint32_t i = 0u; i < rpo_len_; ++i) {
+      const uint32_t block = rpo_order_[i];
+      const uint32_t owner = keep_loops ? loop_forest_.owner[block] : kNoVertex;
+      uint32_t scope = root_scope;
+      if (owner != kNoVertex) {
+        scope = owner;
+        if (loop_forest_.loops[owner].header == block) scope = loop_forest_.loops[owner].parent;
+        if (scope == kNoVertex) scope = root_scope;
+      }
+      layout[block].owner = owner;
+      layout[block].next = kNoVertex;
+      layout[block].guard_first = kNoVertex;
+      layout[block].guard_second = kNoVertex;
+      LayoutScope& list = scopes[scope];
+      if (list.last == kNoVertex) list.first = block;
+      else layout[list.last].next = block;
+      list.last = block;
     }
 
-    // Pass 1: determine which blocks are explicit goto targets.
-    for (uint32_t ri = 0u; ri < rpo_len_; ++ri) {
-      const uint32_t b = rpo_order_[ri];
-      const int32_t next_b = (ri + 1u < rpo_len_) ? static_cast<int32_t>(rpo_order_[ri + 1u]) : -1;
-      const StructurerBlock& blk = cfg_.blocks[b];
-      if (blk.term_op == TERM_BR) {
-        if (is_valid_block(blk.succ_true) && blk.succ_true != next_b) {
-          needs_label[blk.succ_true] = 1u;
-        }
-      } else if (is_cond_term(blk.term_op)) {
-        if (is_valid_block(blk.succ_true) && blk.succ_true != next_b) {
-          needs_label[blk.succ_true] = 1u;
-        }
-        if (is_valid_block(blk.succ_false) && blk.succ_false != next_b) {
-          needs_label[blk.succ_false] = 1u;
-        }
-      } else if (blk.term_op == TERM_SWITCH) {
-        if (blk.switch_targets) {
-          for (uint32_t i = 0u; i < blk.switch_target_count; ++i) {
-              if (is_valid_block(blk.switch_targets[i].target_block)) {
-              needs_label[blk.switch_targets[i].target_block] = 1u;
-            }
-          }
-        }
-        if (is_valid_block(blk.switch_default)) {
-          needs_label[blk.switch_default] = 1u;
-        }
+    plan_layout_guards(layout);
+    for (uint32_t i = 0u; i < rpo_len_; ++i) {
+      const uint32_t block = rpo_order_[i];
+      const StructurerBlock& blk = cfg_.blocks[block];
+      if (layout[block].absorbed || layout[block].guard_first != kNoVertex) continue;
+      const uint32_t owner = layout[block].owner;
+      if (owner != kNoVertex && loop_forest_.loops[owner].header == block &&
+          is_cond_term(blk.term_op) && blk.cond && !blk.stmt_count && layout[block].next != kNoVertex) {
+        const uint32_t body = scopes[owner].first == kNoVertex ? block : scopes[owner].first;
+        const uint32_t t = layout_target(blk.succ_true);
+        const uint32_t f = layout_target(blk.succ_false);
+        layout[block].while_test = (t == body && f == layout[block].next) ||
+                                   (f == body && t == layout[block].next);
+        if (layout[block].while_test) continue;
       }
-    }
-
-    // Pass 2: emit all reachable blocks in deterministic RPO order with labels & gotos.
-    hex::Vec<CStmt*> stmts(arena_);
-    for (uint32_t ri = 0u; ri < rpo_len_; ++ri) {
-      const uint32_t b = rpo_order_[ri];
-      const int32_t next_b = (ri + 1u < rpo_len_) ? static_cast<int32_t>(rpo_order_[ri + 1u]) : -1;
-      const StructurerBlock& blk = cfg_.blocks[b];
-
-      if (needs_label[b]) {
-        CStmt* lbl = builder_.make_label(make_label_name(builder_, blk.id), blk.addr, blk.id);
-        if (!lbl || !stmts.push_back(lbl)) {
-          res.ok = false;
-          res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-          return res;
+      const bool in_switch = blk.term_op == TERM_SWITCH;
+      for (uint32_t e = succ_off_[block]; e < succ_off_[block + 1u]; ++e) {
+        const uint32_t target = succ_dst_[e];
+        if (layout_transfer(layout, scopes, block, static_cast<int32_t>(target), in_switch) == Transfer::Goto) {
+          layout[target].needs_label = true;
         }
-      }
-
-      if (!emit_block_stmts(blk, stmts)) {
-        res.ok = false;
-        res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-        return res;
-      }
-
-      const uint64_t taddr = effective_term_addr(blk);
-      if (blk.term_op == TERM_RET || blk.term_op == TERM_TRAP) {
-        if (!emit_block_return_if_needed(blk, stmts)) {
-          res.ok = false;
-          res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-          return res;
-        }
-      } else if (blk.term_op == TERM_BR) {
-        if (is_valid_block(blk.succ_true) && blk.succ_true != next_b) {
-          CStmt* g = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.succ_true].id), taddr, blk.id);
-          if (!g || !stmts.push_back(g)) {
-            res.ok = false;
-            res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-            return res;
-          }
-          ++res.num_goto;
-        }
-      } else if (is_cond_term(blk.term_op)) {
-        const bool t_valid = is_valid_block(blk.succ_true);
-        const bool f_valid = is_valid_block(blk.succ_false);
-        if (t_valid && (!f_valid || blk.succ_false == next_b)) {
-          CStmt* gt = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.succ_true].id), taddr, blk.id);
-          CStmt* tb = builder_.make_block(&gt, 1u, taddr, blk.id);
-          CStmt* ifs = builder_.make_if(blk.cond, tb, nullptr, taddr, blk.id);
-          if (!ifs || !stmts.push_back(ifs)) {
-            res.ok = false;
-            res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-            return res;
-          }
-          ++res.num_if;
-          ++res.num_goto;
-        } else if (f_valid && (!t_valid || blk.succ_true == next_b)) {
-          CExpr* nc = builder_.negate_cond(blk.cond, taddr, blk.id);
-          CStmt* gf = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.succ_false].id), taddr, blk.id);
-          CStmt* tb = builder_.make_block(&gf, 1u, taddr, blk.id);
-          CStmt* ifs = builder_.make_if(nc, tb, nullptr, taddr, blk.id);
-          if (!ifs || !stmts.push_back(ifs)) {
-            res.ok = false;
-            res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-            return res;
-          }
-          ++res.num_if;
-          ++res.num_goto;
-        } else if (t_valid && f_valid) {
-          CStmt* gt = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.succ_true].id), taddr, blk.id);
-          CStmt* gf = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.succ_false].id), taddr, blk.id);
-          CStmt* tb = builder_.make_block(&gt, 1u, taddr, blk.id);
-          CStmt* fb = builder_.make_block(&gf, 1u, taddr, blk.id);
-          CStmt* ifs = builder_.make_if(blk.cond, tb, fb, taddr, blk.id);
-          if (!ifs || !stmts.push_back(ifs)) {
-            res.ok = false;
-            res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-            return res;
-          }
-          ++res.num_if;
-          res.num_goto += 2u;
-        }
-      } else if (blk.term_op == TERM_SWITCH) {
-        hex::Vec<CSwitchCase> cases(arena_);
-        const uint32_t stc = blk.switch_targets ? blk.switch_target_count : 0u;
-        for (uint32_t i = 0u; i < stc; ++i) {
-          const int32_t tgt = blk.switch_targets[i].target_block;
-          if (!is_valid_block(tgt)) continue;
-          CSwitchCase sc{};
-          sc.values = builder_.alloc_zero<int64_t>(1u);
-          if (!sc.values) {
-            res.ok = false;
-            res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-            return res;
-          }
-          sc.values[0] = blk.switch_targets[i].value;
-          sc.value_count = 1u;
-          sc.source_addr = taddr;
-          sc.source_block = blk.id;
-          CStmt* g = builder_.make_goto(make_label_name(builder_, cfg_.blocks[tgt].id), taddr, blk.id);
-          sc.body = builder_.make_block(&g, 1u, taddr, blk.id);
-          if (!sc.body || !cases.push_back(sc)) {
-            res.ok = false;
-            res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-            return res;
-          }
-          ++res.num_goto;
-        }
-        if (is_valid_block(blk.switch_default)) {
-          CSwitchCase sc{};
-          sc.is_default = 1u;
-          sc.source_addr = taddr;
-          sc.source_block = blk.id;
-          CStmt* g = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.switch_default].id), taddr, blk.id);
-          sc.body = builder_.make_block(&g, 1u, taddr, blk.id);
-          if (!sc.body || !cases.push_back(sc)) {
-            res.ok = false;
-            res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-            return res;
-          }
-          ++res.num_goto;
-        }
-        CStmt* sw = builder_.make_switch(blk.cond, cases.data(), static_cast<uint32_t>(cases.size()), taddr, blk.id);
-        if (!sw || !stmts.push_back(sw)) {
-          res.ok = false;
-          res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-          return res;
-        }
-        ++res.num_switch;
       }
     }
 
-    res.root_block = builder_.make_block(stmts.data(), static_cast<uint32_t>(stmts.size()),
-                                         cfg_.blocks[cfg_.entry_block].addr, cfg_.entry_block);
-    res.ok = (res.root_block != nullptr && !builder_.oom());
-    if (!res.ok) res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
-    return res;
+    hex::Vec<CStmt*> out(arena_);
+    if (!emit_layout_scope(root_scope, 0u, layout, scopes, out)) return failure;
+    const StructurerBlock& entry = cfg_.blocks[cfg_.entry_block];
+    stats_.root_block = builder_.make_block(out.data(), static_cast<uint32_t>(out.size()), entry.addr, entry.id);
+    if (!stats_.root_block || builder_.oom()) return failure;
+    stats_.ok = true;
+    stats_.degraded_to_goto = true;
+    stats_.degrade_reason = reason;
+    stats_.work_steps_used = work_steps_;
+    stats_.max_depth_reached = max_depth_;
+    return stats_;
   }
 
   CAstBuilder& builder_;
   hex::Arena* arena_ = nullptr;
-  const StructurerCfg& cfg_;
+  StructurerCfg cfg_;
   StructurerOptions opts_{};
 
   uint32_t n_ = 0u;
@@ -1587,13 +1590,12 @@ class CfgStructurer {
   int32_t* rpo_index_ = nullptr;
   uint32_t rpo_len_ = 0u;
 
-  int32_t* idom_ = nullptr;
   uint32_t* dom_tin_ = nullptr;
   uint32_t* dom_tout_ = nullptr;
   int32_t* ipdom_ = nullptr;
 
-  int32_t* header_to_loop_ = nullptr;
-  hex::Vec<LoopInfo> loops_{};
+  detail::LoopForest loop_forest_{};
+  uint32_t* switch_group_by_target_ = nullptr;
 
   uint32_t work_steps_ = 0u;
   uint32_t emitted_stmts_ = 0u;

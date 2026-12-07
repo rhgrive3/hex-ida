@@ -51,6 +51,7 @@ enum StructurerDegradeReason : uint8_t {
   STRUCT_DEGRADE_WORK_BUDGET = 2,
   STRUCT_DEGRADE_RECURSION_DEPTH = 3,
   STRUCT_DEGRADE_ARENA_OOM = 4,
+  STRUCT_DEGRADE_REGION_BOUNDARY = 5,
 };
 
 struct StructurerResult {
@@ -72,8 +73,8 @@ struct StructurerResult {
 };
 
 // CFG region-based structurer (if/else, while, do-while, for, switch, break/continue).
-// Fail-safe: degrades cleanly to deterministic goto + label on irreducible CFGs or
-// when work budget / recursion depth limits are exceeded.
+// A scoped fallback keeps single-entry natural loops and emits explicit
+// transfers for residual edges when region recovery cannot complete.
 StructurerResult structure_cfg(CAstBuilder& builder,
                                const StructurerCfg& cfg,
                                const StructurerOptions& opts = {});
