@@ -17,8 +17,8 @@ using namespace hex::decompiler::ir;
 namespace {
 
 constexpr uint32_t kTraceLimit = 64u;
-constexpr uint32_t kStepLimit = 512u;
 constexpr uint32_t kMaxBlocks = 12u;
+constexpr uint32_t kStepLimit = kMaxBlocks * (kTraceLimit + 1u);
 
 // Checks must remain active under NDEBUG.
 #define CHECK(condition) do { \
@@ -224,9 +224,13 @@ class AstMachine {
     return true;
   }
 
-  Outcome run(uint32_t pc, Trace& trace) const {
+  Outcome run(uint32_t pc, Trace& trace, size_t fuel = 0u) const {
+    // There are at most ops_.size() distinct silent states per observable
+    // event count. Default fuel therefore cannot truncate a finite model run
+    // before the trace limit; an explicit smaller budget is only a test control.
+    if (!fuel) fuel = ops_.size() * (kTraceLimit + 1u);
     std::set<std::pair<uint32_t, size_t>> states;
-    for (uint32_t i = 0u; i < 8u * kStepLimit && pc && trace.events.size() < kTraceLimit; ++i) {
+    for (size_t i = 0u; i < fuel && pc && trace.events.size() < kTraceLimit; ++i) {
       if (!states.emplace(pc, trace.events.size()).second) return Outcome::SilentCycle;
       const Op& op = ops_[pc];
       const CStmt* stmt = op.stmt;
@@ -404,9 +408,12 @@ void test_oracle_controls() {
     body.stmt_count = static_cast<uint32_t>(stmts.size());
     AstMachine finite;
     Trace delayed{0u};
-    const auto outcome = finite.run(finite.compile(&body), delayed);
+    const uint32_t entry = finite.compile(&body);
+    const auto outcome = finite.run(entry, delayed, 8u * kStepLimit);
     CHECK(outcome == Outcome::Fuel);
     CHECK(!equivalent(original, ao, delayed, outcome));
+    Trace complete{0u};
+    CHECK(finite.run(entry, complete) == Outcome::Return);
   }
 
   CStmt label{};
