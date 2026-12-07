@@ -1512,6 +1512,64 @@ int main() {
     assert(out_darwin_32.partial != 0u);
     assert(out_darwin_32.args[17].location == hex::abi::ArgLocation::UNKNOWN);
   }
+  {
+    // Return classification must fail closed on TriBool::INVALID is_hfa/is_hva across
+    // AAPCS64, Darwin ARM64, and Darwin Swift ARM64 (never promoting to Swift 4-GPR direct return).
+    hex::abi::MemberDesc ints[3]{};
+    for (int i = 0; i < 3; ++i) {
+      ints[i].type_name = "uint64_t";
+      ints[i].bits = 64u;
+      ints[i].bytes = 8u;
+      ints[i].byte_offset = static_cast<uint32_t>(i * 8);
+      ints[i].alignment = 8u;
+    }
+    for (bool invalid_hfa : {true, false}) {
+      hex::abi::TypeDesc bad_ret{};
+      bad_ret.type_name = "struct BadReturnMeta";
+      bad_ret.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+      bad_ret.is_hfa = invalid_hfa ? hex::abi::TriBool::INVALID : hex::abi::TriBool::UNSET;
+      bad_ret.is_hva = invalid_hfa ? hex::abi::TriBool::UNSET : hex::abi::TriBool::INVALID;
+      bad_ret.has_layout = true;
+      bad_ret.bits = 192u;
+      bad_ret.bytes = 24u;
+      bad_ret.alignment = 8u;
+      bad_ret.members = ints;
+      bad_ret.member_count = 3u;
+
+      hex::abi::CallPrototype proto{};
+      proto.ret = bad_ret;
+      proto.has_return = true;
+      proto.swift_throws = true;
+
+      for (const auto variant : {hex::abi::Arm64AbiVariant::AAPCS64,
+                                 hex::abi::Arm64AbiVariant::DARWIN_ARM64,
+                                 hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+        hex::abi::ClassifiedReturn r{};
+        hex::abi::classify_call_return(variant, proto, r);
+        assert(r.partial != 0u);
+        assert(r.abi_class == hex::abi::AbiClass::AGGREGATE_METADATA_UNPROVEN);
+        assert(r.reg_count == 0u && r.piece_count == 0u);
+        assert(!r.indirect);
+        if (variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+          assert(r.swift_throws && r.swift_error_reg == 21u);
+        }
+      }
+
+      // Also ensure layout-less 24B aggregate with TriBool::INVALID does not promote on Swift.
+      hex::abi::TypeDesc no_layout_ret = bad_ret;
+      no_layout_ret.has_layout = false;
+      no_layout_ret.members = nullptr;
+      no_layout_ret.member_count = 0u;
+      hex::abi::CallPrototype proto_nl{};
+      proto_nl.ret = no_layout_ret;
+      proto_nl.has_return = true;
+      hex::abi::ClassifiedReturn r_nl{};
+      hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64, proto_nl, r_nl);
+      assert(r_nl.partial != 0u);
+      assert(r_nl.reg_count == 0u && r_nl.piece_count == 0u);
+      assert(!r_nl.indirect);
+    }
+  }
   test_recursive_hfa_hva_flattening();
   test_swift_multi_value_abi();
   test_scanner_v1_invariance_and_v2();

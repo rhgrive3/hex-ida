@@ -2123,6 +2123,16 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     return;
   }
 
+  if (!is_ptr && (ret.is_hfa == TriBool::INVALID || ret.is_hva == TriBool::INVALID)) {
+    out.is_void = false;
+    out.bits = return_bits;
+    out.aggregate = aggregate;
+    out.partial = true;
+    out.abi_class = AbiClass::AGGREGATE_METADATA_UNPROVEN;
+    out.reason = "aapcs64-return-hfa-hva-metadata-invalid";
+    return;
+  }
+
   // Homogeneous HFA/HVA return check.
   const bool is_hfa = !is_ptr && (ret.is_hfa == TriBool::TRUE_VAL || str_contains_ci(cls, "hfa") || str_contains_ci(cls, "homogeneous"));
   const bool is_hva = !is_ptr && (ret.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls, "hva"));
@@ -2284,7 +2294,9 @@ void classify_darwin_swift_return_impl(const CallPrototype& proto, ClassifiedRet
   // Treat textual class hints like their corresponding boolean metadata.
   const bool is_hom = (out.abi_class == AbiClass::HFA || out.abi_class == AbiClass::HVA ||
                        out.abi_class == AbiClass::HFA_UNPROVEN || out.abi_class == AbiClass::HVA_UNPROVEN ||
+                       out.abi_class == AbiClass::AGGREGATE_METADATA_UNPROVEN ||
                        ret.is_hfa == TriBool::TRUE_VAL || ret.is_hva == TriBool::TRUE_VAL ||
+                       ret.is_hfa == TriBool::INVALID || ret.is_hva == TriBool::INVALID ||
                        str_contains_ci(cls, "hfa") || str_contains_ci(cls, "homogeneous") ||
                        str_contains_ci(cls, "hva"));
   if (is_hom) {
