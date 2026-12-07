@@ -1,0 +1,35 @@
+# HEX-IDA CI Runner Latency & Efficiency Optimization
+
+This document records the production CI architecture integrated with PR #10021's verified caching contracts.
+
+## 1. Dynamic Test Sharding & LPT Balance
+- **`tools/validation/registry-timings.json`** is refreshed from real `ubuntu-24.04` CI shard artifacts (`run 47871973174`, `run 47871972077`, 4,840 entries).
+- **`pr-full` (228 entries, 0 serial, 344.9s total CPU)** is consolidated from **4 shards → 1 shard** (`--shard 1/1`), eliminating 3 runner allocations and ~85s of redundant checkout/npm/LLVM setup per PR/push while completing in ~1.5–2 minutes.
+- **`pr-fast` (4,604 entries, 7 serial, 3,287.8s total CPU)** is consolidated from **4 shards → 3 LPT-balanced shards** (`1/3..3/3`), reducing predicted shard wall-clock from the skewed 4-shard P50 (455.5s, up to 631s) to ~318s with ~0s LPT skew while removing 1 full runner allocation (-25%).
+- `tests/ci/ci-sharding-optimization.test.mjs` verifies zero missing tests, zero duplicates, determinism, and serial-entry preservation across shard counts `1..4`.
+
+## 2. CI Launch & Cancellation Waste Reduction
+- **Multi-agent push aggregation**: `scripts/ci/batch-push.mjs` coalesces commits from parallel agent staging branches/worktrees into a single atomic `--force-with-lease` push with zero artificial sleep, fail-closed preflight verification, and explicit `[skip ci]` rejection.
+- **Verified caching & receipt hardening**:
+  - `tools/ci/compiler-cache.mjs` enforces explicit absolute `CCACHE_DIR`, `CCACHE_COMPILERCHECK=content`, `CCACHE_NODIRECT=1`, and zero sloppiness.
+  - PR workflows restore `main`'s `ccache` read-only (`actions/cache/restore@v4`), preventing cross-PR cache poisoning and ensuring cancelled PR runs never corrupt shared caches.
+  - `tools/ci/local-quality-cache.mjs` blocks C digraphs (`%:`), trigraphs (`??=`), `__FILE__`, and `__BASE_FILE__` and binds `HEX_CI_TOOLCHAIN_DIGEST`, `ASAN_OPTIONS`, and `UBSAN_OPTIONS`.
+  - `tools/ci/cache-contract.mjs` enforces `minWaiverExpiryMs` so expired `known-failing` entries can never be falsely certified PASS.
+  - `tools/ci/observe-protected-run.mjs` and `tools/ci/read-authenticated-result.mjs` enforce per-attempt artifact time windows, optional job-level success checks, and isolated `gh` CLI environments.
+
+## 3. Dependent Job Consolidation & Re-Queue Elimination
+- **`pr-fast-gate.yml`**: Eliminates the separate `registry-wasm` job hop, its runner re-queue wait, duplicate checkout/npm/LLVM setup, and `registry-current-source-wasm` artifact transfer by conditionally rebuilding WASM inline on the same runner with read-only `ccache` (`HEX_CI_CCACHE=1 HEX_CI_SPLIT_WASM=1`) before executing `run-registry.mjs --lane pr-fast`.
+- **`cpp-native-tests.yml`**: Consolidates standard C++20 native tests and ASan+UBSan onto the same runner on `pull_request` (sharing exact-SHA checkout, `clang++-18`, QEMU/AArch64 GCC, and `ccache` in separate named steps), while preserving the separate `Run C++20 native unit tests (ASan + UBSan)` job on `push: main` for `G-RED-FREEZE` compatibility.
+- **Required checks preserved 100%**: `fast` and `Run C++20 native unit tests` (Branch Ruleset `22276485` and `final-head-admission.yml`) are unchanged in name, workflow identity, and fail-closed semantics.
+
+## 4. Runner Efficiency, Shadow Separation, CircleCI Deduplication & Free Compute
+- **Pinned toolchain image**: `.github/workflows/toolchain-image.yml` builds, offline smoke-tests (including ASan+UBSan, AArch64/QEMU, WASM/Binaryen, `ar`, `ccache`), and publishes `ghcr.io/rhgrive3/hex-ida-toolchain` with full `dpkg` closure verification.
+- **`main` priority**: `test-registry.yml`, `cpp-native-tests.yml`, and `decompiler-quality.yml` set `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`, ensuring `main` health verification and cache warming are never cancelled while stale PR runs yield immediately.
+- **Shadow CI separation**: `.github/workflows/ci-optimization-shadow.yml` runs on `workflow_dispatch` and weekly `schedule` only (removed `on.pull_request`), eliminating ~21.6 minutes of duplicate comparison runs on normal PRs.
+- **GitHub Actions vs CircleCI**:
+  - Kept on CircleCI (independent PR owners required by `final-head-admission.mjs`): `migration-guardrails`, `agent-loop-resilience`, `issue-2528-canonical-claims`, `ai-eval-contract`, plus `universal-platform-benchmark`.
+  - Deduplicated: `universal-platform-verify` in `.circleci/config.yml` changed from `main-and-branch` to `pr-only` because `universal-platform.yml` on GitHub Actions already owns the identical 5-command verification on `push` to `main`.
+- **Free additional runner evaluation**:
+  - **GitHub-hosted `ubuntu-24.04-arm` (4-vCPU ARM64, free for public repos)**: Viable future candidate for native AArch64 differential oracle runs without `qemu-aarch64` emulation overhead, with identical GitHub isolation guarantees.
+  - **CircleCI free tier**: Already actively offloads 5 independent verification jobs (`cimg/node:22.23`).
+  - **Self-hosted / third-party community runners**: Rejected for public-repository PR execution due to fork-PR persistence, secret-exfiltration, and supply-chain isolation risks.

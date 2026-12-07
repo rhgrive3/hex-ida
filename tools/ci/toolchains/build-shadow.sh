@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# One-time shadow build. Does not publish or configure production CI.
+# Reproducible snapshot-pinned toolchain image builder and offline smoke tester.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 out="$(realpath "$1")"
 snapshot="$2"
+tag="${3:-hex-ci-toolchain-shadow}"
 [[ "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
 [[ -d "$out" ]]
 [[ -s /etc/ssl/certs/ca-certificates.crt ]]
@@ -27,11 +28,13 @@ docker build --platform linux/amd64 --pull=false \
   --build-arg "BASE_IMAGE=$base" --build-arg "APT_SNAPSHOT=$snapshot" \
   --build-arg "PACKAGE_LOCK=$lock" --build-arg "PACKAGE_CLOSURE_SHA256=$closure" \
   --build-arg "APT_CA_SHA256=$ca" \
-  -f "$context/tools/ci/toolchains/Dockerfile" -t hex-ci-toolchain-shadow "$context"
-docker run --rm --network none hex-ci-toolchain-shadow /bin/bash -euc '
+  -f "$context/tools/ci/toolchains/Dockerfile" -t "$tag" "$context"
+docker run --rm --network none "$tag" /bin/bash -euc '
   printf "int main(void){return 0;}\n" > /tmp/native.cpp
   clang++-18 -std=c++20 /tmp/native.cpp -o /tmp/native
   /tmp/native
+  clang++-18 -std=c++20 -fsanitize=address,undefined /tmp/native.cpp -o /tmp/native-san
+  ASAN_OPTIONS=detect_leaks=0 /tmp/native-san
   printf "int main(void){return 0;}\n" > /tmp/arm.c
   aarch64-linux-gnu-gcc -static /tmp/arm.c -o /tmp/arm
   qemu-aarch64 /tmp/arm
@@ -39,9 +42,11 @@ docker run --rm --network none hex-ci-toolchain-shadow /bin/bash -euc '
   clang-18 --target=wasm32 -nostdlib -Wl,--no-entry -Wl,--export=f /tmp/wasm.c -o /tmp/test.wasm
   wasm-opt -O3 /tmp/test.wasm -o /tmp/test.opt.wasm
   test -s /tmp/test.opt.wasm
+  ar --version >/dev/null
+  ccache --version >/dev/null
   sha256sum /hex-toolchain-packages.lock
 '
-image="$(docker image inspect --format '{{.Id}}' hex-ci-toolchain-shadow)"
+image="$(docker image inspect --format '{{.Id}}' "$tag")"
 printf 'base=%s\nsnapshot=%s\npackageClosure=%s\ncaDigest=%s\nimageId=%s\n' "$base" "$snapshot" "$closure" "$ca" "$image" > "$out/image-lock.txt"
 cp "$context/tools/ci/toolchains/apt-ca.pem" "$out/apt-ca.pem"
 cat "$out/image-lock.txt"

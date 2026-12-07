@@ -109,16 +109,21 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node tools/validation/red-main-freeze.mjs --mode history
 
-  # Source PRs may not commit generated outputs. Build once at the exact head
-  # and share the ephemeral projection across registry shards; generated-only
-  # PRs deliberately exercise their committed outputs instead.
-  registry-wasm:
-    name: registry current-source WASM
+  # Test registry pr-fast lane (3 LPT-balanced shards) with inline same-runner
+  # WASM projection rebuild when C++/WASM sources changed. Eliminates the
+  # separate `registry-wasm` job hop, runner re-queue wait, duplicate setup,
+  # and artifact upload/download while preserving 100% test coverage and
+  # per-shard JSON receipts.
+  registry-pr-fast:
+    name: registry pr-fast (${{ matrix.shard }}/3)
+    # Metadata-only events cannot change test results of the same head.
     if: ${{ !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    outputs:
-      rebuilt: ${{ steps.detect.outputs.rebuild }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -126,7 +131,7 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
-      - name: Detect source-only WASM changes at exact head
+      - name: Assert exact target SHA and detect source-only WASM changes
         id: detect
         env:
           TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
@@ -143,74 +148,6 @@ jobs:
             echo 'rebuild=false' >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/setup-node@v7
-        if: steps.detect.outputs.rebuild == 'true'
-        with:
-          node-version: '22'
-          cache: npm
-      - name: Install WASM build toolchain
-        if: steps.detect.outputs.rebuild == 'true'
-        run: |
-          set -euo pipefail
-          if [[ ! -x /usr/lib/llvm-18/bin/clang++ || ! -x /usr/lib/llvm-18/bin/wasm-ld ]] || ! command -v wasm-opt >/dev/null 2>&1; then
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen
-          fi
-          /usr/lib/llvm-18/bin/clang++ --version | grep -E 'clang version 18[.]'
-          /usr/lib/llvm-18/bin/wasm-ld --version
-          wasm-opt --version
-          echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
-      - name: Rebuild exact-head generated projection (ephemeral)
-        if: steps.detect.outputs.rebuild == 'true'
-        run: |
-          set -euo pipefail
-          npm ci --no-audit --no-fund
-          node scripts/build-wasm.mjs
-          npm run userscript:build
-          git restore --source=HEAD --worktree -- js/userscript/deployment-identity.generated.js
-          node tools/docs/gen-facts.mjs
-      - name: Upload exact-head registry projection
-        if: steps.detect.outputs.rebuild == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: registry-current-source-wasm
-          path: |
-            wasm/hex_engine.wasm
-            js/core/hex-engine-wasm.js
-            userscript/hex.user.template.js
-            userscript/release-version.json
-            docs/generated/FACTS.md
-            docs/generated/facts.json
-          if-no-files-found: error
-          retention-days: 1
-
-  # Test registry: G-REGISTERED makes every test appear in tests/registry/*.json;
-  # this job makes the pr-fast lane actually run (4,555 entries, ~11 min on one
-  # 4-vCPU runner, so it is split into shards to stay inside 15 minutes).
-  # known-failing entries are reported but do not fail the job until their
-  # `expires` date has passed; then they fail it.
-  registry-pr-fast:
-    name: registry pr-fast (${{ matrix.shard }}/4)
-    # Metadata-only events cannot change test results of the same head.
-    if: ${{ !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
-    needs: registry-wasm
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
-      - name: Assert exact target SHA
-        env:
-          TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
-        run: test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -220,12 +157,10 @@ jobs:
       # Git-object prerequisites, so these jobs need a full checkout too.
       - name: Install the frozen native proof toolchain
         timeout-minutes: 8
+        env:
+          NEEDS_WASM: ${{ steps.detect.outputs.rebuild }}
         run: |
           set -euo pipefail
-          # Reuse the frozen LLVM 18 binaries when the runner already has them.
-          # Otherwise install only the exact packages, without recommends (no gate
-          # uses llvm-18-dev or the clang runtime). Every binary is then run and
-          # its version is checked before the job continues.
           frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
           frozen_present() {
             local tool out
@@ -235,29 +170,54 @@ jobs:
             out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
             grep -Eq 'clang version 18[.]' <<<"$out"
           }
-          if frozen_present; then
-            echo "Frozen LLVM 18 toolchain already present; skipping apt."
-          else
+          pkgs=()
+          if ! frozen_present; then
+            pkgs+=(clang-18 lld-18 llvm-18)
+          fi
+          if [[ "$NEEDS_WASM" == "true" ]]; then
+            if ! command -v wasm-opt >/dev/null 2>&1; then pkgs+=(binaryen); fi
+            if ! command -v ccache >/dev/null 2>&1; then pkgs+=(ccache); fi
+          fi
+          if (( ${#pkgs[@]} > 0 )); then
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18
+            sudo apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
+          else
+            echo "Frozen LLVM 18 toolchain already present; skipping apt."
           fi
           for tool in "${frozen_tools[@]}"; do
             out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
             grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
             echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
           done
+          echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
           {
             echo "CLANG=/usr/bin/clang-18"
             echo "CLANGXX=/usr/bin/clang++-18"
             echo "LD_LLD=/usr/bin/ld.lld-18"
             echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
           } >> "$GITHUB_ENV"
-      - name: Restore exact-head ephemeral registry projection
-        if: needs.registry-wasm.outputs.rebuilt == 'true'
-        uses: actions/download-artifact@v8
+      - name: Restore read-only WASM ccache
+        if: steps.detect.outputs.rebuild == 'true'
+        uses: actions/cache/restore@v4
         with:
-          name: registry-current-source-wasm
-          path: .
+          path: ${{ runner.temp }}/wasm-ccache
+          key: hex-ccache-wasm-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'wasm/**', 'scripts/build-wasm.mjs') }}
+          restore-keys: |
+            hex-ccache-wasm-ubuntu24-llvm18-
+      - name: Rebuild exact-head generated projection (ephemeral, same-runner)
+        if: steps.detect.outputs.rebuild == 'true'
+        env:
+          HEX_CI_CCACHE: '1'
+          HEX_CI_SPLIT_WASM: '1'
+          CCACHE_DIR: ${{ runner.temp }}/wasm-ccache
+        run: |
+          set -euo pipefail
+          mkdir -p "$CCACHE_DIR"
+          node scripts/build-wasm.mjs
+          ccache --show-stats || true
+          npm run userscript:build
+          git restore --source=HEAD --worktree -- js/userscript/deployment-identity.generated.js
+          node tools/docs/gen-facts.mjs
       - name: Run registry lane pr-fast (shard ${{ matrix.shard }})
         run: node tools/validation/run-registry.mjs --lane pr-fast --shard ${{ matrix.shard }}/${{ strategy.job-total }} --json-out .cache/registry/pr-fast-${{ matrix.shard }}.json
       - name: Upload registry summary

@@ -549,7 +549,9 @@
       "path": "tests/ci/ci-exact-memo.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast",
-      "needs": ["clang"]
+      "needs": [
+        "clang"
+      ]
     },
     {
       "path": "tests/ci/ci-input-manifest.test.mjs",
@@ -560,7 +562,9 @@
       "path": "tests/ci/ci-local-quality-cache.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast",
-      "needs": ["clang"]
+      "needs": [
+        "clang"
+      ]
     },
     {
       "path": "tests/ci/ci-protected-run.test.mjs",
@@ -19736,6 +19740,21 @@
     },
     {
       "path": "tests/workspace-resilience.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-sharding-optimization.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-batch-push.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-hardening-and-workflows.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     }

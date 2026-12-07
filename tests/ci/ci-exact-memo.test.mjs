@@ -47,11 +47,12 @@ test('native chunk parser rejects missing, duplicate and foreign function record
   const corpus={functions:[{idx:0},{idx:1}]};
   const good={idx:0,status:0,tier:1,text:'int f(void){return 1;}'};
   const other={...good,idx:1};
-  const run=records=>{
-   const p=path.join(root,'runner.sh');
-   fs.writeFileSync(p,"#!/bin/sh\ncat <<'HEX_RECORDS'\n"+records.map(r=>JSON.stringify(r)).join('\n')+"\nHEX_RECORDS\n",{mode:0o755});
-   return runNativeCorpus({corpus,nativeBin:p,chunkSize:2});
-  };
+  const run=records=>runNativeCorpus({
+   corpus,
+   nativeBin:'mock-native-bin',
+   chunkSize:2,
+   spawnNative:()=>({status:0,stdout:records.map(r=>JSON.stringify(r)).join('\n')+'\n',stderr:''}),
+  });
   assert.equal(run([good,other]).size,2);
   assert.throws(()=>run([good]),/missing native results/);
   assert.throws(()=>run([good,good]),/unexpected, duplicate or malformed/);

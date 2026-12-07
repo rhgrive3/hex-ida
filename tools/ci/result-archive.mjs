@@ -1,10 +1,13 @@
 // Strict non-executing artifact reader. A protected producer uploads exactly
 // result.json; ambiguity, Zip64, encryption and unexpected files are rejected.
-import {inflateRawSync} from 'node:zlib';
+import * as zlib from 'node:zlib';
+const {inflateRawSync} = zlib;
 const MAX_ARCHIVE=256*1024*1024, MAX_RESULT=128*1024*1024;
+const CRC_TABLE=(()=>{const t=new Uint32Array(256);for(let i=0;i<256;i++){let c=i;for(let k=0;k<8;k++)c=(c>>>1)^((c&1)?0xedb88320:0);t[i]=c>>>0;}return t;})();
 function crc32(bytes){
+ if(typeof zlib.crc32==='function')return zlib.crc32(bytes)>>>0;
  let c=0xffffffff;
- for(const b of bytes){c^=b;for(let i=0;i<8;i++)c=(c>>>1)^((c&1)?0xedb88320:0);}
+ for(let i=0;i<bytes.length;i++)c=CRC_TABLE[(c^bytes[i])&0xff]^(c>>>8);
  return (c^0xffffffff)>>>0;
 }
 export function extractResultArchive(zip,{maxResult=MAX_RESULT}={}){

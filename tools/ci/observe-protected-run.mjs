@@ -33,11 +33,21 @@ export async function observeProtectedRun({api,policy,receipt,nowMs}){
     // Verify the workflow at the actual producer SHA, not the mutable main ref.
     const workflow=await api(base+'/contents/'+policy.workflowPath+'?ref='+receipt.sourceHead);
     if(workflow.type!=='file'||workflow.path!==policy.workflowPath||workflow.sha!==policy.workflowBlobSha)return null;
+    if(typeof policy.jobName==='string'&&policy.jobName.length>0){
+      const jobsRes=await api(runPath+'/attempts/'+receipt.producerAttempt+'/jobs');
+      const jobs=Array.isArray(jobsRes?.jobs)?jobsRes.jobs:null;
+      if(!jobs||!jobs.some(j=>j&&j.name===policy.jobName&&j.status==='completed'&&j.conclusion==='success'))return null;
+    }
     const artifact=await api(base+'/actions/artifacts/'+receipt.artifactId);
     if(artifact.id!==receipt.artifactId||artifact.expired!==false||
       artifact.name!==policy.artifactName||artifact.workflow_run?.id!==run.id||
       artifact.workflow_run?.head_sha!==run.head_sha||
       !/^sha256:[a-f0-9]{64}$/.test(artifact.digest??''))return null;
+    if(typeof attempt.run_started_at==='string'&&typeof artifact.created_at==='string'){
+      const attemptStartMs=time(attempt.run_started_at), artCreatedMs=time(artifact.created_at);
+      if(!Number.isSafeInteger(attemptStartMs)||!Number.isSafeInteger(artCreatedMs)||
+        artCreatedMs<attemptStartMs||artCreatedMs>completedAtMs+60000)return null;
+    }
     // A protected policy additionally pins the artifact digest after download.
     // The caller must compare it to the actual ZIP bytes, and independently
     // verify the signed receipt and exact result file. No executable is loaded.

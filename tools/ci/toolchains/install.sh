@@ -14,7 +14,14 @@ configure_snapshot "$snapshot" /tmp/hex-apt-ca.pem
 apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${packages[@]}"
 installed_inventory > /hex-toolchain-packages.lock
 printf '%s  %s\n' "$closure" /hex-toolchain-packages.lock | sha256sum -c -
-for tool in clang-18 clang++-18 ld.lld-18 llvm-objdump-18 llvm-mc-18 llvm-objcopy-18 wasm-opt qemu-aarch64 aarch64-linux-gnu-gcc ccache ninja git; do
+ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+ln -sf /usr/lib/llvm-18/bin/wasm-ld /usr/local/bin/wasm-ld
+ln -sf /usr/bin/llvm-objdump-18 /usr/local/bin/llvm-objdump
+ln -sf /usr/bin/llvm-mc-18 /usr/local/bin/llvm-mc
+ln -sf /usr/bin/llvm-objcopy-18 /usr/local/bin/llvm-objcopy
+for tool in clang-18 clang++-18 ld.lld-18 llvm-objdump-18 llvm-mc-18 llvm-objcopy-18 wasm-opt qemu-aarch64 aarch64-linux-gnu-gcc ccache ninja git ar; do
   command -v "$tool" >/dev/null
   "$tool" --version >/dev/null
 done

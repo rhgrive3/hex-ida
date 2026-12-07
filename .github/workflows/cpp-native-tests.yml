@@ -33,22 +33,29 @@ permissions:
   contents: read
 
 concurrency:
-  group: cpp-native-tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: cpp-native-tests-${{ github.event.pull_request.number || github.ref }}
+  # Prioritize main health & cache warming: never cancel push-to-main runs.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   cpp-native-tests:
     name: Run C++20 native unit tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
-      - name: Detect C++ changes
+      - name: Assert exact target SHA and detect C++ changes
         id: changes
         env:
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           if [ "${{ github.event_name }}" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
@@ -66,77 +73,115 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install clang++
+      - name: Install clang++, ccache, and AArch64 differential oracle
         if: steps.changes.outputs.run == 'true'
         run: |
-          if ! command -v clang++ >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq clang
-          fi
-          clang++ --version
-
-      - name: Install required AArch64 differential oracle
-        if: steps.changes.outputs.run == 'true'
-        run: |
+          set -euo pipefail
+          pkgs=()
+          if ! command -v clang++-18 >/dev/null 2>&1; then pkgs+=(clang-18); fi
+          if ! command -v ccache >/dev/null 2>&1; then pkgs+=(ccache); fi
           if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || ! command -v qemu-aarch64 >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+            pkgs+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user)
           fi
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
+          fi
+          clang++-18 --version
+          ccache --version
           aarch64-linux-gnu-gcc --version
           qemu-aarch64 --version
 
+      - name: Restore read-only native ccache (PR)
+        if: steps.changes.outputs.run == 'true' && github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/native-ccache
+          key: hex-ccache-native-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          restore-keys: |
+            hex-ccache-native-ubuntu24-llvm18-
+
+      - name: Restore & warm native ccache (main)
+        if: steps.changes.outputs.run == 'true' && github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/native-ccache
+          key: hex-ccache-native-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          restore-keys: |
+            hex-ccache-native-ubuntu24-llvm18-
+
       - name: Run C++ native test suite
         if: steps.changes.outputs.run == 'true'
-        run: npm run test:cpp-native
+        env:
+          CXX: clang++-18
+          HEX_CI_CCACHE: '1'
+          CCACHE_DIR: ${{ runner.temp }}/native-ccache
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          npm run test:cpp-native
+
+      # On pull_request, run ASan + UBSan on the same runner as an independent
+      # step so we share checkout, clang-18, QEMU/AArch64 GCC, and ccache
+      # without paying a second runner allocation. On push to main, the
+      # dedicated `cpp-native-tests-sanitize` job below runs separately to
+      # preserve G-RED-FREEZE check names on main.
+      - name: Run C++ native test suite with ASan/UBSan (PR consolidated)
+        if: steps.changes.outputs.run == 'true' && github.event_name == 'pull_request'
+        env:
+          CXX: clang++-18
+          HEX_CI_CCACHE: '1'
+          CCACHE_DIR: ${{ runner.temp }}/native-ccache
+        run: |
+          node scripts/run-cpp-native-tests.mjs --sanitize
+          ccache --show-stats || true
 
   cpp-native-tests-sanitize:
     name: Run C++20 native unit tests (ASan + UBSan)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-
-      - name: Detect C++ changes
-        id: changes
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-        run: |
-          if [ "${{ github.event_name }}" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          changed="$(git diff --name-only "$BASE_SHA" HEAD)"
-          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|third_party/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "No C++ input changed in this PR; native tests skipped (check reports success)."
-          fi
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
-        if: steps.changes.outputs.run == 'true'
         with:
           node-version: '22'
 
-      - name: Install clang++
-        if: steps.changes.outputs.run == 'true'
+      - name: Install clang++, ccache, and AArch64 differential oracle
         run: |
-          if ! command -v clang++ >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq clang
-          fi
-          clang++ --version
-
-      - name: Install required AArch64 differential oracle
-        if: steps.changes.outputs.run == 'true'
-        run: |
+          set -euo pipefail
+          pkgs=()
+          if ! command -v clang++-18 >/dev/null 2>&1; then pkgs+=(clang-18); fi
+          if ! command -v ccache >/dev/null 2>&1; then pkgs+=(ccache); fi
           if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || ! command -v qemu-aarch64 >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+            pkgs+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user)
           fi
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
+          fi
+          clang++-18 --version
+          ccache --version
           aarch64-linux-gnu-gcc --version
           qemu-aarch64 --version
 
+      - name: Restore & warm sanitize ccache (main)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sanitize-ccache
+          key: hex-ccache-sanitize-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          restore-keys: |
+            hex-ccache-sanitize-ubuntu24-llvm18-
+
       - name: Run C++ native test suite with ASan/UBSan
-        if: steps.changes.outputs.run == 'true'
-        run: node scripts/run-cpp-native-tests.mjs --sanitize
+        env:
+          CXX: clang++-18
+          HEX_CI_CCACHE: '1'
+          CCACHE_DIR: ${{ runner.temp }}/sanitize-ccache
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          node scripts/run-cpp-native-tests.mjs --sanitize
+          ccache --show-stats || true

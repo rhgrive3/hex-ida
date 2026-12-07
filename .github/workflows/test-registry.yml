@@ -1,7 +1,7 @@
 name: Test registry
 
 # Runs the tests registered in tests/registry/*.json (WO-2 §4.1).
-#   pr-full  : every pull_request and push to main, 4 shards.
+#   pr-full  : every pull_request and push to main, consolidated 1 shard (228 entries, ~90s).
 #   nightly  : daily schedule + workflow_dispatch (large fixtures, clang).
 #   browser  : daily schedule + workflow_dispatch (Playwright).
 # pr-fast runs in pr-fast-gate.yml; cpp-native runs in cpp-native-tests.yml.
@@ -37,13 +37,9 @@ env:
 jobs:
   pr-full:
     if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    name: registry pr-full (${{ matrix.shard }}/4)
+    name: registry pr-full
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -67,10 +63,6 @@ jobs:
         timeout-minutes: 8
         run: |
           set -euo pipefail
-          # Reuse the frozen LLVM 18 binaries when the runner already has them.
-          # Otherwise install only the exact packages, without recommends (no gate
-          # uses llvm-18-dev or the clang runtime). Every binary is then run and
-          # its version is checked before the job continues.
           frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
           frozen_present() {
             local tool out
@@ -97,14 +89,14 @@ jobs:
             echo "LD_LLD=/usr/bin/ld.lld-18"
             echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
           } >> "$GITHUB_ENV"
-      - name: Run registry lane pr-full (shard ${{ matrix.shard }})
-        run: node tools/validation/run-registry.mjs --lane pr-full --shard ${{ matrix.shard }}/${{ strategy.job-total }} --json-out .cache/registry/pr-full-${{ matrix.shard }}.json
+      - name: Run registry lane pr-full (consolidated 1/1)
+        run: node tools/validation/run-registry.mjs --lane pr-full --shard 1/1 --json-out .cache/registry/pr-full-1.json
       - name: Upload registry summary
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: registry-pr-full-${{ matrix.shard }}
-          path: .cache/registry/pr-full-${{ matrix.shard }}.json
+          name: registry-pr-full-1
+          path: .cache/registry/pr-full-1.json
           if-no-files-found: warn
           retention-days: 14
 
@@ -125,17 +117,10 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci --no-audit --no-fund
-      # Registered tests include Phase 5 / MachineEffects native-oracle proofs
-      # pinned to LLVM/Clang 18 (same as invariant-gates.yml) and historical
-      # Git-object prerequisites, so these jobs need a full checkout too.
       - name: Install the frozen native proof toolchain
         timeout-minutes: 8
         run: |
           set -euo pipefail
-          # Reuse the frozen LLVM 18 binaries when the runner already has them.
-          # Otherwise install only the exact packages, without recommends (no gate
-          # uses llvm-18-dev or the clang runtime). Every binary is then run and
-          # its version is checked before the job continues.
           frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
           frozen_present() {
             local tool out

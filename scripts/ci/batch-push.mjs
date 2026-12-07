@@ -1,0 +1,185 @@
+#!/usr/bin/env node
+/**
+ * Safe Multi-Agent Push Aggregator (Zero-Sleep, Fail-Closed).
+ *
+ * Allows multiple parallel agents or local worktrees to commit independently to
+ * staging branches/refs, then coalesces those commits onto a target PR branch,
+ * runs fast local verification gates, checks remote ref drift, and performs a
+ * single atomic push — preventing rapid back-to-back pushes that trigger and
+ * cancel cascading GitHub Actions runs.
+ *
+ * Usage:
+ *   node scripts/ci/batch-push.mjs --branch <target-branch> --sources <ref1,ref2,...> \
+ *     [--remote origin] [--verify-cmd "npm run lint"] [--dry-run] [--json]
+ *
+ * Security & correctness invariants:
+ * - Zero artificial sleep/wait timers (never hides latency by delaying CI).
+ * - Never skips CI (no `[skip ci]` / `[ci skip]` trailers permitted).
+ * - Fail-closed on dirty working tree, merge/cherry-pick conflict, failed
+ *   local preflight verification, or concurrent remote ref movement
+ *   (`--force-with-lease` / fast-forward enforcement).
+ * - Never drops or reorders commits silently; outputs exact coalesced commit
+ *   list and target HEAD SHA.
+ */
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const SKIP_CI_RE = /\[(?:skip ci|ci skip|no ci|skip actions)\]/i;
+
+export function validateBatchPushConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object') throw new Error('invalid config');
+  if (typeof cfg.branch !== 'string' || !/^[A-Za-z0-9._/-]+$/.test(cfg.branch) || cfg.branch === 'main' || cfg.branch === 'master') {
+    throw new Error(`refusing invalid or protected target branch: ${cfg.branch}`);
+  }
+  if (!Array.isArray(cfg.sources) || cfg.sources.length === 0) {
+    throw new Error('at least one source ref is required');
+  }
+  for (const s of cfg.sources) {
+    if (typeof s !== 'string' || !/^[A-Za-z0-9._/^~-]+$/.test(s)) {
+      throw new Error(`invalid source ref: ${s}`);
+    }
+  }
+  const remote = cfg.remote || 'origin';
+  if (!/^[A-Za-z0-9._-]+$/.test(remote)) throw new Error(`invalid remote: ${remote}`);
+  return {
+    branch: cfg.branch,
+    sources: [...new Set(cfg.sources)],
+    remote,
+    verifyCommands: Array.isArray(cfg.verifyCommands) ? cfg.verifyCommands : [],
+    dryRun: Boolean(cfg.dryRun),
+    repoRoot: cfg.repoRoot || process.cwd(),
+  };
+}
+
+function git(args, { cwd, env = process.env } = {}) {
+  const res = spawnSync('git', args, { cwd, env, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  if (res.error) throw res.error;
+  return res;
+}
+
+function mustGit(args, opts) {
+  const res = git(args, opts);
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(' ')} failed (${res.status}): ${(res.stderr || res.stdout || '').trim()}`);
+  }
+  return res.stdout.trim();
+}
+
+export function collectPendingCommits({ repoRoot, baseRef, sources }) {
+  const seen = new Set();
+  const commits = [];
+  for (const src of sources) {
+    const revList = mustGit(['rev-list', '--reverse', `${baseRef}..${src}`], { cwd: repoRoot });
+    if (!revList) continue;
+    for (const sha of revList.split('\n').filter(Boolean)) {
+      if (seen.has(sha)) continue;
+      const msg = mustGit(['log', '-1', '--format=%B', sha], { cwd: repoRoot });
+      if (SKIP_CI_RE.test(msg)) {
+        throw new Error(`refusing commit ${sha}: commit message contains forbidden CI-skip directive`);
+      }
+      seen.add(sha);
+      commits.push({ sha, source: src, subject: msg.split('\n')[0] || '' });
+    }
+  }
+  return commits;
+}
+
+export function runBatchPush(rawConfig) {
+  const cfg = validateBatchPushConfig(rawConfig);
+  const status = mustGit(['status', '--porcelain'], { cwd: cfg.repoRoot });
+  if (status.length > 0) {
+    throw new Error('working tree is dirty; commit or stash changes before batch-push');
+  }
+
+  // Resolve target base ref (prefer remote tracking ref if present, else local branch)
+  const remoteRef = `refs/remotes/${cfg.remote}/${cfg.branch}`;
+  const hasRemote = git(['rev-parse', '--verify', '--quiet', remoteRef], { cwd: cfg.repoRoot }).status === 0;
+  const baseRef = hasRemote ? remoteRef : cfg.branch;
+  const baseSha = mustGit(['rev-parse', baseRef], { cwd: cfg.repoRoot });
+
+  const commits = collectPendingCommits({ repoRoot: cfg.repoRoot, baseRef: baseSha, sources: cfg.sources });
+  if (commits.length === 0) {
+    return {
+      status: 'noop',
+      branch: cfg.branch,
+      baseSha,
+      headSha: baseSha,
+      coalescedCommits: [],
+      pushed: false,
+    };
+  }
+
+  // Stage in an isolated temporary worktree so the caller's checkout is never corrupted on conflict.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-batch-push-'));
+  let worktreeAdded = false;
+  try {
+    mustGit(['worktree', 'add', '--detach', tmpDir, baseSha], { cwd: cfg.repoRoot });
+    worktreeAdded = true;
+
+    for (const c of commits) {
+      const cp = git(['cherry-pick', c.sha], { cwd: tmpDir });
+      if (cp.status !== 0) {
+        git(['cherry-pick', '--abort'], { cwd: tmpDir });
+        throw new Error(`cherry-pick conflict on ${c.sha} (${c.subject}): ${(cp.stderr || cp.stdout).trim()}`);
+      }
+    }
+
+    const headSha = mustGit(['rev-parse', 'HEAD'], { cwd: tmpDir });
+
+    for (const cmd of cfg.verifyCommands) {
+      const vr = spawnSync(cmd[0], cmd.slice(1), { cwd: tmpDir, encoding: 'utf8', stdio: 'pipe' });
+      if (vr.error || vr.status !== 0) {
+        throw new Error(`preflight verification failed (${cmd.join(' ')}): ${(vr.stderr || vr.stdout || vr.error?.message || '').trim()}`);
+      }
+    }
+
+    if (!cfg.dryRun) {
+      const leaseArg = hasRemote ? `--force-with-lease=refs/heads/${cfg.branch}:${baseSha}` : '--force-with-lease';
+      mustGit(['push', leaseArg, cfg.remote, `${headSha}:refs/heads/${cfg.branch}`], { cwd: tmpDir });
+    }
+
+    return {
+      status: cfg.dryRun ? 'dry-run-ok' : 'pushed',
+      branch: cfg.branch,
+      baseSha,
+      headSha,
+      coalescedCommits: commits,
+      pushed: !cfg.dryRun,
+    };
+  } finally {
+    if (worktreeAdded) git(['worktree', 'remove', '--force', tmpDir], { cwd: cfg.repoRoot });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  const args = process.argv.slice(2);
+  const getArg = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : null; };
+  const branch = getArg('--branch');
+  const sourcesRaw = getArg('--sources') || '';
+  const remote = getArg('--remote') || 'origin';
+  const dryRun = args.includes('--dry-run');
+  const asJson = args.includes('--json');
+  const verifyCommands = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--verify' && args[i + 1]) {
+      verifyCommands.push(args[++i].split(/\s+/).filter(Boolean));
+    }
+  }
+  const result = runBatchPush({
+    branch,
+    sources: sourcesRaw.split(',').map((s) => s.trim()).filter(Boolean),
+    remote,
+    verifyCommands,
+    dryRun,
+  });
+  if (asJson) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.log(`[batch-push] status=${result.status} branch=${result.branch} commits=${result.coalescedCommits.length} head=${result.headSha}`);
+  }
+}

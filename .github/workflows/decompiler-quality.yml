@@ -47,7 +47,8 @@ permissions:
 
 concurrency:
   group: decompiler-quality-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Prioritize main baseline generation & cache warming: never cancel push-to-main runs.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   g-recompile:
@@ -74,14 +75,42 @@ jobs:
           node-version: '22'
           cache: npm
 
-      - name: Install clang and clang++
+      - name: Ensure pinned clang-18 and ccache
         run: |
-          if ! command -v clang >/dev/null 2>&1 || ! command -v clang++ >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq clang
+          set -euo pipefail
+          pkgs=()
+          if ! command -v clang-18 >/dev/null 2>&1 || ! command -v clang++-18 >/dev/null 2>&1; then
+            pkgs+=(clang-18)
           fi
-          clang --version
-          clang++ --version
+          if ! command -v ccache >/dev/null 2>&1; then
+            pkgs+=(ccache)
+          fi
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
+          fi
+          echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
+          clang-18 --version
+          clang++-18 --version
+          ccache --version
+
+      - name: Restore read-only quality ccache (PR)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/quality-ccache
+          key: hex-ccache-quality-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'tools/decompiler/quality/**') }}
+          restore-keys: |
+            hex-ccache-quality-ubuntu24-llvm18-
+
+      - name: Restore & warm quality ccache (main)
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/quality-ccache
+          key: hex-ccache-quality-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'tools/decompiler/quality/**') }}
+          restore-keys: |
+            hex-ccache-quality-ubuntu24-llvm18-
 
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
@@ -97,17 +126,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CXX: clang++-18
+          CC: clang-18
+          HEX_CI_CCACHE: '1'
+          HEX_CI_SPLIT_NATIVE: '1'
+          HEX_CI_MEMO_CLANG: '1'
+          CCACHE_DIR: ${{ runner.temp }}/quality-ccache
+          HEX_CI_QUALITY_CACHE_DIR: ${{ runner.temp }}/quality-local-cache
+          HEX_CI_QUALITY_CACHE_SCOPE: g-recompile-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          mkdir -p reports/wo1-quality/baseline
+          mkdir -p reports/wo1-quality/baseline "$CCACHE_DIR" "$HEX_CI_QUALITY_CACHE_DIR"
           BASE_REPORT=reports/wo1-quality/baseline/decompiler-quality-report.json
           # Reuse only a report for the exact base with the same measurement contract.
           if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && [[ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
             PREV_RUN_ID="$(gh run list --repo "${{ github.repository }}" --workflow decompiler-quality.yml --branch main --commit "$BASE_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
             VERSION="$(node --input-type=module -e 'import {CORPUS_MEASUREMENT_VERSION as v} from "./tools/decompiler/quality/measure.mjs"; console.log(v)')"
             CORPUS_SHA="$(sha256sum tools/decompiler/corpus/corpus-v1.json | cut -d' ' -f1)"
-            # upload-artifact keeps paths relative to the common root of the uploaded
-            # files. Download into an isolated dir so a checkout file cannot pass as
-            # the baseline, and accept exactly one of the flat or nested layouts.
             DOWNLOAD_DIR="$(mktemp -d)"
             fetch_base_report() {
               gh run download "$PREV_RUN_ID" --repo "${{ github.repository }}" --name decompiler-quality-report --dir "$DOWNLOAD_DIR" || return 1
@@ -125,8 +159,6 @@ jobs:
                node -e 'const fs=require("node:fs"); const p=JSON.parse(fs.readFileSync(process.argv[1])); if(p.commitSha!==process.argv[2] || p.measurementVersion!==Number(process.argv[3]) || p.corpusSha256!==process.argv[4]) process.exit(1)' "$BASE_REPORT" "$BASE_SHA" "$VERSION" "$CORPUS_SHA"; then
               echo "Using matching exact-base measurement $PREV_RUN_ID"
             else
-              # Execute the base's implementation using THIS revision's meter,
-              # the same verified corpus, and the same compiler.
               rm -f "$BASE_REPORT"
               BASE_DIR="$RUNNER_TEMP/hex-quality-base"
               git worktree add --detach "$BASE_DIR" "$BASE_SHA"
@@ -148,8 +180,16 @@ jobs:
         env:
           TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           EVENT_NAME: ${{ github.event_name }}
+          CXX: clang++-18
+          CC: clang-18
+          HEX_CI_CCACHE: '1'
+          HEX_CI_SPLIT_NATIVE: '1'
+          HEX_CI_MEMO_CLANG: '1'
+          CCACHE_DIR: ${{ runner.temp }}/quality-ccache
+          HEX_CI_QUALITY_CACHE_DIR: ${{ runner.temp }}/quality-local-cache
+          HEX_CI_QUALITY_CACHE_SCOPE: g-recompile-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          mkdir -p reports/wo1-quality
+          mkdir -p reports/wo1-quality "$CCACHE_DIR" "$HEX_CI_QUALITY_CACHE_DIR"
           COMPARE_ARGS=()
           if [ "${{ steps.baseline.outputs.has_baseline }}" = "true" ]; then
             COMPARE_ARGS=(--compare reports/wo1-quality/baseline/decompiler-quality-report.json)
@@ -162,6 +202,7 @@ jobs:
             --out reports/wo1-quality/decompiler-quality-report.json \
             --sha "$TARGET_SHA" \
             "${COMPARE_ARGS[@]}"
+          ccache --show-stats || true
 
       - name: Upload G-RECOMPILE quality report artifact
         if: always()

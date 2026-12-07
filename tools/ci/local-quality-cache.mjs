@@ -22,7 +22,7 @@ export function createLocalQualityCache({root,scope,maxBytes=MAX_BYTES}){
     !Number.isSafeInteger(maxBytes)||maxBytes<1||maxBytes>MAX_BYTES)throw Error('invalid local quality cache configuration');
  fs.mkdirSync(root,{recursive:true,mode:0o700});
  if(fs.realpathSync(root)!==root||!fs.lstatSync(root).isDirectory())throw Error('noncanonical local quality cache directory');
- const envKeys=['PATH','LANG','LC_ALL','TZ','LD_LIBRARY_PATH','LD_PRELOAD','CPATH','C_INCLUDE_PATH','CPLUS_INCLUDE_PATH','LIBRARY_PATH','GCC_EXEC_PREFIX','COMPILER_PATH','SDKROOT','SOURCE_DATE_EPOCH','TMPDIR','CLANG_CONFIG_FILE_SYSTEM_DIR','CLANG_CONFIG_FILE_USER_DIR'];
+ const envKeys=['PATH','LANG','LC_ALL','TZ','LD_LIBRARY_PATH','LD_PRELOAD','CPATH','C_INCLUDE_PATH','CPLUS_INCLUDE_PATH','LIBRARY_PATH','GCC_EXEC_PREFIX','COMPILER_PATH','SDKROOT','SOURCE_DATE_EPOCH','TMPDIR','CLANG_CONFIG_FILE_SYSTEM_DIR','CLANG_CONFIG_FILE_USER_DIR','HEX_CI_TOOLCHAIN_DIGEST','ASAN_OPTIONS','UBSAN_OPTIONS'];
  const environment={platform:process.platform,arch:process.arch,release:os.release(),node:process.version,cwd:process.cwd(),
    values:Object.fromEntries(envKeys.map(k=>[k,process.env[k]??null]))};
  const environmentDigest=digestRecord(hash,'ephemeral-quality-environment',environment);
@@ -64,7 +64,7 @@ export function createLocalQualityCache({root,scope,maxBytes=MAX_BYTES}){
 export function cacheableClangText(text){
  // Do not reuse syntax outcomes for arbitrary preprocessing or time-sensitive
  // builtins, even within one job. The fixed stdint prelude is not user text.
- return typeof text==='string'&&!/#|__(?:DATE__|TIME__|TIMESTAMP__|has_include(?:_next)?|has_embed)|_Pragma/.test(text);
+ return typeof text==='string'&&!/#|%:|\?\?=|__(?:DATE__|TIME__|TIMESTAMP__|FILE__|BASE_FILE__|has_include(?:_next)?|has_embed)|_Pragma/.test(text);
 }
 
 // A cache is an optimization, not the verdict. Invalid API/configuration

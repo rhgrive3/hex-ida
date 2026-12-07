@@ -9,11 +9,11 @@ import { createWasmInventory, prepareWasmOutputs } from '../tools/ci/wasm-invent
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const LLVM_FALLBACK_DIRS = [
-  '/usr/lib/llvm-14/bin',
   '/usr/lib/llvm-18/bin',
   '/usr/lib/llvm-17/bin',
   '/usr/lib/llvm-16/bin',
   '/usr/lib/llvm-15/bin',
+  '/usr/lib/llvm-14/bin',
 ];
 
 function resolveWasmTool(name) {
@@ -522,7 +522,7 @@ function buildHexEngineUnified(tmpDir) {
   const optWasm = path.join(ROOT, 'wasm', 'hex_engine.wasm');
   const outJsPath = path.join(ROOT, 'js/core/hex-engine-wasm.js');
 
-  const clangArgs = [
+  const compileFlags = [
     '--target=wasm32',
     '-std=c++20',
     '-O3',
@@ -535,6 +535,8 @@ function buildHexEngineUnified(tmpDir) {
     ...(hasDecompPasses ? ['-DHEX_HAS_DECOMP_PASSES=1'] : []),
     `-I${path.join(ROOT, 'cpp/include')}`,
     `-I${path.join(ROOT, 'cpp/src')}`,
+  ];
+  const linkFlags = [
     '-Wl,--no-entry',
     '-Wl,--stack-first',
     '-Wl,-z,stack-size=1048576',
@@ -542,14 +544,16 @@ function buildHexEngineUnified(tmpDir) {
     '-o',
     rawWasm,
     '-Wl,--gc-sections',
+  ];
+  const clangArgs = [
+    ...compileFlags,
+    ...linkFlags,
     ...srcs,
     ...extraObjs,
   ];
   if (TOOL_ENV.HEX_CI_CCACHE === '1' && TOOL_ENV.HEX_CI_SPLIT_WASM === '1') {
     // Preserve all compiler options and source order, separating only linker
-    // flags. No production activation until binary/export equivalence is proven.
-    const compileFlags=clangArgs.slice(0,clangArgs.indexOf('-Wl,--no-entry'));
-    const linkFlags=clangArgs.slice(compileFlags.length,clangArgs.indexOf(srcs[0]));
+    // flags explicitly without positional index slicing.
     const objects=srcs.map((source,index)=>{
       const object=path.join(tmpDir,'hex-unified-'+index+'.o');
       runWasmCompiler(CLANGXX,[...compileFlags,'-c',source,'-o',object],{stdio:'inherit',env:TOOL_ENV});

@@ -1,0 +1,143 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { compilerCommand } from '../../tools/ci/compiler-cache.mjs';
+import { cacheableClangText } from '../../tools/ci/local-quality-cache.mjs';
+import { digestRecord, reuseDecision } from '../../tools/ci/cache-contract.mjs';
+import { observeProtectedRun } from '../../tools/ci/observe-protected-run.mjs';
+
+const hash = (s) => createHash('sha256').update(s).digest('hex');
+const H = (c) => c.repeat(64);
+const SHA = 'a'.repeat(40);
+
+test('compilerCommand fails closed when HEX_CI_CCACHE=1 lacks explicit absolute CCACHE_DIR', () => {
+  assert.throws(
+    () => compilerCommand('clang++-18', ['-c', 'a.cpp', '-o', 'a.o'], { HEX_CI_CCACHE: '1' }),
+    /explicit absolute CCACHE_DIR/,
+  );
+  assert.throws(
+    () => compilerCommand('clang++-18', ['-c', 'a.cpp', '-o', 'a.o'], { HEX_CI_CCACHE: '1', CCACHE_DIR: 'relative/cache' }),
+    /explicit absolute CCACHE_DIR/,
+  );
+  const ok = compilerCommand('clang++-18', ['-c', 'a.cpp', '-o', 'a.o'], { HEX_CI_CCACHE: '1', CCACHE_DIR: '/tmp/ccache' });
+  assert.equal(ok.command, 'ccache');
+  assert.equal(ok.env.CCACHE_DIR, '/tmp/ccache');
+});
+
+test('cacheableClangText blocks C digraphs, trigraphs, and file macros', () => {
+  assert.equal(cacheableClangText('int f(void) { return 42; }'), true);
+  assert.equal(cacheableClangText('%:include "/etc/passwd"\nint f(void){return 0;}'), false);
+  assert.equal(cacheableClangText('??=include "/etc/passwd"\nint f(void){return 0;}'), false);
+  assert.equal(cacheableClangText('const char *p = __FILE__;'), false);
+  assert.equal(cacheableClangText('const char *p = __BASE_FILE__;'), false);
+});
+
+test('reuseDecision enforces minWaiverExpiryMs for time-dependent known-failing waivers', () => {
+  const evidence = {
+    schema: 'hex-ci-evidence-v1',
+    policyEpoch: '2026-12',
+    check: 'registry pr-fast',
+    inputDigest: H('1'),
+    toolchainDigest: H('2'),
+    policyDigest: H('3'),
+    testManifestDigest: H('4'),
+    complete: true,
+    result: 'PASS',
+    resultDigest: H('5'),
+    sourceHead: SHA,
+    producerRunId: 100,
+    producerAttempt: 1,
+    expiresAtMs: 5000,
+    passedTestIds: ['t1'],
+  };
+  const verifiedEvidenceDigest = digestRecord(hash, 'verification-receipt', evidence);
+  const baseExpected = {
+    cacheable: true,
+    closedInputs: true,
+    policyEpoch: '2026-12',
+    check: 'registry pr-fast',
+    inputDigest: H('1'),
+    toolchainDigest: H('2'),
+    policyDigest: H('3'),
+    testManifestDigest: H('4'),
+    targetHead: 'b'.repeat(40),
+    repository: 'rhgrive3/hex-ida',
+    workflowIdentity: '.github/workflows/pr-fast-gate.yml@' + SHA,
+    validUntilMs: 10000,
+    testIds: ['t1'],
+  };
+  const observedRun = {
+    trusted: true,
+    revoked: false,
+    status: 'completed',
+    conclusion: 'success',
+    runId: 100,
+    attempt: 1,
+    headSha: SHA,
+    verifiedResultDigest: H('5'),
+    verifiedEvidenceDigest,
+    repository: 'rhgrive3/hex-ida',
+    workflowIdentity: baseExpected.workflowIdentity,
+    completedAtMs: 1000,
+  };
+  assert.equal(reuseDecision({ expected: { ...baseExpected, minWaiverExpiryMs: 6000 }, evidence, observedRun, nowMs: 2000, hash }).reuse, true);
+  assert.equal(reuseDecision({ expected: { ...baseExpected, minWaiverExpiryMs: 4000 }, evidence, observedRun, nowMs: 2000, hash }).reuse, false);
+  assert.equal(reuseDecision({ expected: { ...baseExpected, minWaiverExpiryMs: 1500 }, evidence, observedRun, nowMs: 2000, hash }).reuse, false);
+});
+
+test('observeProtectedRun enforces optional jobName success and attempt time window', async () => {
+  const policy = {
+    repository: 'rhgrive3/hex-ida',
+    repositoryId: 42,
+    workflowId: 7,
+    workflowPath: '.github/workflows/decompiler-quality.yml',
+    workflowBlobSha: SHA,
+    artifactName: 'decompiler-quality-report',
+    jobName: 'G-RECOMPILE corpus quality gate',
+    revokedRunIds: [],
+  };
+  const receipt = { producerRunId: 500, producerAttempt: 2, artifactId: 900, sourceHead: SHA };
+  const makeApi = ({ jobConclusion = 'success', artCreated = '2026-12-07T10:05:00Z' } = {}) => async (p) => {
+    if (p.endsWith('/runs/500')) return { id: 500, run_attempt: 2, repository: { id: 42, full_name: policy.repository }, head_repository: { id: 42 }, workflow_id: 7, path: policy.workflowPath, event: 'push', head_branch: 'main', head_sha: SHA, status: 'completed', conclusion: 'success' };
+    if (p.endsWith('/attempts/2')) return { id: 500, run_attempt: 2, head_sha: SHA, status: 'completed', conclusion: 'success', run_started_at: '2026-12-07T10:00:00Z', updated_at: '2026-12-07T10:10:00Z' };
+    if (p.endsWith('/attempts/2/jobs')) return { jobs: [{ name: policy.jobName, status: 'completed', conclusion: jobConclusion }] };
+    if (p.includes('/contents/')) return { type: 'file', path: policy.workflowPath, sha: SHA };
+    if (p.endsWith('/artifacts/900')) return { id: 900, expired: false, name: policy.artifactName, created_at: artCreated, workflow_run: { id: 500, head_sha: SHA }, digest: 'sha256:' + H('9') };
+    throw new Error('unexpected ' + p);
+  };
+  const nowMs = Date.parse('2026-12-07T10:20:00Z');
+  assert.ok(await observeProtectedRun({ api: makeApi(), policy, receipt, nowMs }));
+  assert.equal(await observeProtectedRun({ api: makeApi({ jobConclusion: 'skipped' }), policy, receipt, nowMs }), null);
+  // Artifact created during attempt 1 (before attempt 2 started) must be rejected
+  assert.equal(await observeProtectedRun({ api: makeApi({ artCreated: '2026-12-07T09:50:00Z' }), policy, receipt, nowMs }), null);
+});
+
+test('consolidated CI workflows preserve required checks, shadow separation, and CircleCI main deduplication', () => {
+  const read = (p) => fs.readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8');
+  const prFast = read('.github/workflows/pr-fast-gate.yml');
+  assert.match(prFast, /^\s{2}fast:/m);
+  assert.doesNotMatch(prFast, /^\s{2}registry-wasm:/m, 'separate registry-wasm job hop should be consolidated');
+  assert.match(prFast, /shard:\s*\[1,\s*2,\s*3\]/);
+  assert.match(prFast, /actions\/cache\/restore@v4/);
+
+  const reg = read('.github/workflows/test-registry.yml');
+  assert.match(reg, /run-registry\.mjs --lane pr-full --shard 1\/1/);
+  assert.match(reg, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
+
+  const cpp = read('.github/workflows/cpp-native-tests.yml');
+  assert.match(cpp, /name:\s*Run C\+\+20 native unit tests\b/);
+  assert.match(cpp, /if:\s*github\.event_name != 'pull_request'/);
+  assert.match(cpp, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
+
+  const quality = read('.github/workflows/decompiler-quality.yml');
+  assert.match(quality, /HEX_CI_MEMO_CLANG:\s*'1'/);
+  assert.match(quality, /clang-18/);
+  assert.match(quality, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
+
+  const shadow = read('.github/workflows/ci-optimization-shadow.yml');
+  assert.doesNotMatch(shadow, /^\s{2}pull_request:/m, 'shadow CI must be separated from normal pull_request runs');
+
+  const circle = read('.circleci/config.yml');
+  assert.match(circle, /universal-platform-verify:[\s\S]*?circleci-impact\.sh pr-only/);
+});

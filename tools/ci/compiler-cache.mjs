@@ -5,6 +5,7 @@ export function compilerCommand(compiler,args,env=process.env){
   if(env.HEX_CI_CCACHE!=='1'||!args.includes('-c'))return {command:compiler,args,env};
   // Do not enable direct mode or any sloppiness. Cache the compiler contents,
   // and do not use unreviewed per-user config or remote cache endpoints.
+  if(typeof env.CCACHE_DIR!=='string'||!env.CCACHE_DIR.startsWith('/'))throw Error('HEX_CI_CCACHE=1 requires an explicit absolute CCACHE_DIR');
   const clean={...env};
   for(const k of Object.keys(clean))if(k.startsWith('CCACHE_')&&k!=='CCACHE_DIR')delete clean[k];
   Object.assign(clean,{CCACHE_CONFIGPATH:'/dev/null',CCACHE_COMPILERCHECK:'content',CCACHE_NODIRECT:'1',CCACHE_SLOPPINESS:''});

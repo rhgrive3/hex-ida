@@ -92,6 +92,10 @@ export function reuseDecision({expected, evidence, observedRun, nowMs, hash}) {
       !Number.isSafeInteger(evidence.expiresAtMs) || nowMs >= evidence.expiresAtMs ||
       !Number.isSafeInteger(expected.validUntilMs) || nowMs >= expected.validUntilMs ||
       evidence.expiresAtMs > expected.validUntilMs) return deny('expired evidence');
+  if (own(expected, 'minWaiverExpiryMs') && expected.minWaiverExpiryMs !== null) {
+    if (!Number.isSafeInteger(expected.minWaiverExpiryMs) || nowMs >= expected.minWaiverExpiryMs ||
+        evidence.expiresAtMs > expected.minWaiverExpiryMs) return deny('waiver expiry exceeded');
+  }
   if (!sameSet(expected.testIds,evidence.passedTestIds) || expected.testIds.length === 0) return deny('missing or duplicate tests');
   return {reuse:true,reason:'verified same inputs'};
 }

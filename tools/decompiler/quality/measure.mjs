@@ -580,11 +580,14 @@ export function compileNativeRunner({
   const sources = collectCppSources(cppSrcDir).sort();
   fs.mkdirSync(path.dirname(outBin), { recursive: true });
   const tmpBin = `${outBin}.tmp.${process.pid}`;
-  const args = [
+  const compileFlags = [
     '-std=c++20',
     '-O2',
     `-I${path.join(repoRoot, 'cpp/include')}`,
     `-I${cppSrcDir}`,
+  ];
+  const args = [
+    ...compileFlags,
     runnerSrc,
     ...sources,
     '-o',
@@ -595,7 +598,7 @@ export function compileNativeRunner({
   if (process.env.HEX_CI_CCACHE === '1' && process.env.HEX_CI_SPLIT_NATIVE === '1') {
     const objectDir=fs.mkdtempSync(path.join(path.dirname(outBin),'quality-objects-'));
     try{
-      const flags=args.slice(0,4);
+      const flags=compileFlags;
       const objects=[runnerSrc,...sources].map((source,index)=>{
         const obj=path.join(objectDir,index+'.o');
         const invocation=compilerCommand(cxx,[...flags,'-c',source,'-o',obj]);
