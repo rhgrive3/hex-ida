@@ -94,6 +94,16 @@ function decoderRegisterSets(instruction) {
   // Older structured-v2 rows do not yet carry cs_regs_access output. Operand
   // access remains authoritative when present and fills the explicit surface.
   for (const operand of detail.operands || []) {
+    // Memory operands consume their address registers even for a store.
+    // Capstone's implicit register list is not sufficient evidence of those
+    // dependencies. NOP's syntactic memory operand is not evaluated.
+    if (operand?.type === 'memory' && instruction.instructionFamily !== 'nop') {
+      for (const component of [operand.memory?.base, operand.memory?.index]) {
+        const name = registerName(component);
+        if (name) reads.add(name);
+      }
+      continue;
+    }
     if (operand?.type !== 'register') continue;
     const name = registerName(operand.register);
     if (!name) continue;
