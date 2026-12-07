@@ -403,3 +403,28 @@ test('supplemental permanent I/O gaps are distinct from input caps and recovered
   assert.deepEqual(completenessFor({ strings:rows, program, goal:literalGoal }).reasons,
     ['input-budget']);
 });
+
+test('file-backed cache compacts unique sparse backing ranges but keeps dense buffers', () => {
+  const { compactFileBackedProjection } = __investigationInternalsForTests;
+  const image = new Uint8Array(32 * 1024 * 1024);
+  image[16] = 19;
+  image[1024] = 37;
+  const codeBytes = image.subarray(16, 80);
+  const data = image.subarray(1024, 1088);
+  const overlap = image.subarray(1040, 1088);
+  const built = { architecture:'arm64', codeBytes, textVa:16n,
+    dataSections:[{name:'data', va:1024n, bytes:data},
+      {name:'alias', va:1040n, bytes:overlap}] };
+  const full = compactFileBackedProjection(built, true);
+  assert.equal(full.codeBytes.buffer.byteLength, 64);
+  assert.equal(full.dataSections[0].bytes.buffer.byteLength, 64);
+  assert.strictEqual(full.dataSections[0].bytes.buffer, full.dataSections[1].bytes.buffer);
+  assert.equal(full.dataSections[1].bytes.byteOffset, 16);
+  assert.equal(full.codeBytes[0], 19);
+  assert.equal(full.dataSections[0].bytes[0], 37);
+  const codeOnly = compactFileBackedProjection(built, false);
+  assert.equal(codeOnly.dataSections, null);
+  assert.equal(codeOnly.codeBytes.buffer.byteLength, 64);
+  const dense = new Uint8Array(64);
+  assert.strictEqual(compactFileBackedProjection({codeBytes:dense}, false).codeBytes, dense);
+});

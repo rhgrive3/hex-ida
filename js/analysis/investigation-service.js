@@ -381,6 +381,55 @@ function fileBackedInputKey(app) {
 function sameFileBackedInputKey(left, right) {
   return !!left && !!right && Object.keys(left).every((name) => Object.is(left[name], right[name]));
 }
+// Compact only disproportionate backing allocations, preserving aliasing of
+// overlapping views and sharing each unique range once. Already compact or
+// densely covered buffers retain their original identity.
+function compactFileBackedProjection(built, includeData) {
+  const dataSections = includeData ? built.dataSections : null;
+  const views = [built.codeBytes, ...(dataSections ?? []).map(section => section.bytes)];
+  const groups = new Map();
+  for (const view of views) {
+    if (!(view instanceof Uint8Array)) continue;
+    const group = groups.get(view.buffer);
+    if (group) group.push(view);
+    else groups.set(view.buffer, [view]);
+  }
+  const replacements = new Map();
+  for (const [buffer, group] of groups) {
+    const ordered = [...new Set(group)].sort((a, b) => a.byteOffset - b.byteOffset);
+    const ranges = [];
+    for (const view of ordered) {
+      const start = view.byteOffset;
+      const end = start + view.byteLength;
+      const last = ranges.at(-1);
+      if (last && start <= last.end) {
+        last.end = Math.max(last.end, end);
+        last.views.push(view);
+      } else {
+        ranges.push({ start, end, views:[view] });
+      }
+    }
+    const retained = ranges.reduce((total, range) => total + range.end - range.start, 0);
+    if (retained * 2 >= buffer.byteLength) continue;
+    for (const range of ranges) {
+      const compact = new Uint8Array(buffer, range.start, range.end - range.start).slice();
+      for (const view of range.views) {
+        replacements.set(view, compact.subarray(view.byteOffset - range.start,
+          view.byteOffset - range.start + view.byteLength));
+      }
+    }
+  }
+  return Object.freeze({
+    architecture:built.architecture,
+    codeBytes:replacements.get(built.codeBytes) ?? built.codeBytes,
+    textVa:built.textVa,
+    dataSections:dataSections?.map(section => {
+      const bytes = replacements.get(section.bytes);
+      return bytes ? { ...section, bytes } : section;
+    }) ?? null,
+  });
+}
+
 function sameBoundArtifact(captured, current) { return (captured ?? null) === (current ?? null); }
 function captureAnalysisBinding(app, resolved = {}) {
   const symbols = app?.symbols ?? null;
@@ -528,18 +577,19 @@ export class InvestigationService {
   // build re-reads up to a whole slice, so keep the most recent projection
   // for the same file, slice, and region table instead of re-reading it on
   // every preset. Only a successful read is kept.
-  async #fileBackedCodeInput(signal) {
+  async #fileBackedCodeInput(signal, includeData = true) {
     const key = fileBackedInputKey(this.app);
     const cached = this.fileBackedInput;
-    if (cached && sameFileBackedInputKey(cached.key, key)) return cached.input;
+    if (cached && sameFileBackedInputKey(cached.key, key) && (!includeData || cached.includeData)) return cached.input;
     const built = await buildWasmAnalysisInputs(this.app, { signal, fileBackedOnly:true });
-    const input = Object.freeze({
-      architecture:built.architecture, codeBytes:built.codeBytes,
-      textVa:built.textVa, dataSections:built.dataSections,
-    });
+    const input = compactFileBackedProjection(built, includeData);
     if (key.file && input.codeBytes && !signal?.aborted
       && sameFileBackedInputKey(key, fileBackedInputKey(this.app))) {
-      this.fileBackedInput = { key, input };
+      // A concurrent code-only request must not downgrade a full projection.
+      const current = this.fileBackedInput;
+      if (includeData || !current?.includeData || !sameFileBackedInputKey(current.key, key)) {
+        this.fileBackedInput = { key, input, includeData };
+      }
     }
     return input;
   }
@@ -1072,7 +1122,7 @@ export class InvestigationService {
     let operationCode = null;
     if (context.program && ['set','update','check'].includes(goal.query?.fixedOperation)) {
       try {
-        const input = await this.#fileBackedCodeInput(options.signal);
+        const input = await this.#fileBackedCodeInput(options.signal, goal.id === 'level' || goal.id === 'score');
         if (/^arm64(?:e)?$/i.test(input.architecture ?? '') && input.codeBytes && input.textVa != null) {
           operationCode = { bytes:input.codeBytes, textVa:input.textVa };
         }
@@ -1353,4 +1403,4 @@ export function investigationServiceFor(app) {
   return service;
 }
 
-export const __investigationInternalsForTests = Object.freeze({ needsShapeEvidence, completenessFor, beats, regionForAddress, priorityOf, budgetConfig, budgetProfileCovers, captureAnalysisBinding, analysisBindingCurrent, typedRankedCandidates, pinCacheKey, pinRequestIdentity, pinRequestMatches, withNumericLeads, numericLeadProgram });
+export const __investigationInternalsForTests = Object.freeze({ compactFileBackedProjection, needsShapeEvidence, completenessFor, beats, regionForAddress, priorityOf, budgetConfig, budgetProfileCovers, captureAnalysisBinding, analysisBindingCurrent, typedRankedCandidates, pinCacheKey, pinRequestIdentity, pinRequestMatches, withNumericLeads, numericLeadProgram });
