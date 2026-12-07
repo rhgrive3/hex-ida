@@ -167,6 +167,7 @@ export class HexSigIndex {
    * Returns null and records telemetry fallback when `HEX_ENGINE=js` or WASM is unavailable.
    */
   matchWasm(codeBytes, archId, opts = {}) {
+    assertNormalizationMode(opts.normalizationMode);
     const ex = opts.wasmExports ?? getHexEngineExports(opts);
     if (!ex || typeof ex.hex_hexsig_mount !== 'function' || typeof ex.hex_hexsig_match_fn !== 'function') {
       recordFallback('HEXSIG_JS_FALLBACK');
@@ -377,15 +378,15 @@ export class HexSigIndex {
 
     const archId = query.arch ?? query.archId ?? HEXSIG_ARCH_ARM64;
 
+    const queryMode = assertNormalizationMode(query.normalizationMode);
     if (opts.preferWasm && query.codeBytes) {
-      const wasmHit = this.matchWasm(query.codeBytes, archId, { ...opts, normalizationMode: query.normalizationMode ?? 'legacy' });
+      const wasmHit = this.matchWasm(query.codeBytes, archId, { ...opts, normalizationMode: queryMode });
       if (wasmHit !== null) return wasmHit;
     }
 
     const candidateIndices = new Set();
     const windowCrcs = new Map();
     const normQueryCache = new Map();
-    const queryMode = assertNormalizationMode(query.normalizationMode);
     const getNormalizedQuery = (ver, mode) => {
       if ((query.normalizerVersion == null || query.normalizerVersion === ver) && queryMode === mode) {
         return query;
