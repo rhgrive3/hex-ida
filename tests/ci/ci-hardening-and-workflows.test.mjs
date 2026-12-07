@@ -117,9 +117,12 @@ test('consolidated CI workflows preserve required checks, shadow separation, and
   const read = (p) => fs.readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8');
   const prFast = read('.github/workflows/pr-fast-gate.yml');
   assert.match(prFast, /^\s{2}fast:/m);
-  assert.doesNotMatch(prFast, /^\s{2}registry-wasm:/m, 'separate registry-wasm job hop should be consolidated');
+  assert.match(prFast, /^\s{2}registry-wasm:/m, 'one shared exact-head projection is required');
+  assert.match(prFast, /needs: registry-wasm/);
+  assert.match(prFast, /name: registry-current-source-wasm/);
+  assert.match(prFast, /Restore exact-head ephemeral registry projection/);
   assert.match(prFast, /shard:\s*\[1,\s*2,\s*3\]/);
-  assert.match(prFast, /actions\/cache\/restore@v4/);
+  assert.equal((prFast.match(/node scripts\/build-wasm\.mjs/g) || []).length, 1);
 
   const reg = read('.github/workflows/test-registry.yml');
   assert.match(reg, /run-registry\.mjs --lane pr-full --shard 1\/1/);
@@ -140,4 +143,10 @@ test('consolidated CI workflows preserve required checks, shadow separation, and
 
   const circle = read('.circleci/config.yml');
   assert.match(circle, /universal-platform-verify:[\s\S]*?circleci-impact\.sh pr-only/);
+  const universal = read('.github/workflows/universal-platform.yml');
+  for (const path of ['package-lock.json', '.circleci/config.yml', 'scripts/ci/circleci-impact.sh', 'package.json', 'js/binary/**']) {
+    assert.ok(universal.includes(`      - '${path}'`), `main handoff must cover ${path}`);
+  }
+  assert.ok(!universal.includes("      - 'docs/**'"));
+  assert.match(quality, /Restore & warm quality ccache \(main\)\n\s+if: github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/);
 });

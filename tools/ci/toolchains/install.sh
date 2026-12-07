@@ -27,4 +27,8 @@ for tool in clang-18 clang++-18 ld.lld-18 llvm-objdump-18 llvm-mc-18 llvm-objcop
 done
 version="$(clang-18 --version)"
 grep -Eq 'clang version 18[.]' <<< "$version"
+for runtime in libclang_rt.asan-x86_64.a libclang_rt.asan_cxx-x86_64.a; do
+  runtime_path="$(clang++-18 --print-file-name="$runtime")"
+  [[ "$runtime_path" = /* && -s "$runtime_path" ]]
+done
 rm -rf /var/lib/apt/lists/*

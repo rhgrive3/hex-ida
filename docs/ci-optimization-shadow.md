@@ -1,6 +1,6 @@
 # CI optimization candidate (shadow only)
 
-No production gate, required-check name, waiver, quality threshold, or test denominator is removed.
+This document describes experimental result reuse and toolchain verification. Production runner and shard changes are documented separately in `ci-runner-optimization.md`; required coverage, waivers and quality thresholds remain in force.
 The shadow workflow cannot issue admission evidence. Do not activate result reuse until protected
 workflow identity and independent artifact verification are deployed and tested.
 
@@ -18,12 +18,12 @@ workflow identity and independent artifact verification are deployed and tested.
 - compiler-cache: opt-in local compiler caching, strict preprocessor mode and compiler-content check.
   HEX_CI_CCACHE=1 enables explicit single-object invocations; HEX_CI_SPLIT_NATIVE=1 or
   HEX_CI_SPLIT_WASM=1 additionally enables the corresponding split build experiment. Unset these
-  switches for the original commands. No shared remote cache or CI result reuse is enabled.
+  switches for the original commands. Production native and quality workflows now opt into compiler caching; PRs restore only and main push warms the shared cache. No trusted CI result reuse is enabled.
 - toolchains: image recipe requires an immutable Ubuntu base digest, signed apt snapshot and exact
   package versions plus a complete installed-package inventory digest. The image recipe covers native/WASM tooling; Node setup remains separate and pinned. Build and publish only in protected workflow; verify full package closure and
   actual installed compiler binaries, image digest, runtime, oracle and fixture hashes.
 - shadow-plan: estimates shard schedules from the existing timing table; not real p95 and not an
-  execution manifest. It does not change current four-shard workflows.
+  execution manifest. It is advisory; production uses three pr-fast shards and one pr-full shard.
 
 ## Deployment gates (not yet satisfied)
 
@@ -67,6 +67,6 @@ Protected-result reader implementation: read-only gh API transport, strict bound
 
 The toolchain-image shadow job resolves the real Ubuntu base digest, a signed dated Ubuntu archive snapshot, exact direct package versions and the complete dpkg inventory, then rebuilds the image from those pins and runs offline native, AArch64/QEMU and WASM smoke checks. It uploads the lock information and CA bundle for reproducibility, not an executable image or registry publication. The public CA bundle is hashed; APT signatures remain required. Reference: https://ubuntu.com/server/docs/how-to/software/snapshot-service/.
 
-Automatic shadow triggers cover optimization implementation, the native/WASM build entry points, quality meter/runner/corpus, fixture fetcher, registry selector and timing table, and shadow tests/workflow. This is intentionally not a second full CI on every ordinary cpp/, wasm/, third_party/, package-lock or registry data change: those remain covered by existing production gates; dispatch the shadow workflow for explicit equivalence/benchmarking of a changed workload or toolchain. No production matrix or admission check is replaced.
+Automatic shadow triggers cover optimization implementation, the native/WASM build entry points, quality meter/runner/corpus, fixture fetcher, registry selector and timing table, and shadow tests/workflow. This is intentionally not a second full CI on every ordinary cpp/, wasm/, third_party/, package-lock or registry data change: those remain covered by existing production gates; dispatch the shadow workflow for explicit equivalence/benchmarking of a changed workload or toolchain. Production matrix changes are separate from this shadow experiment.
 
 Observed toolchain build at 46bdc68: https://github.com/rhgrive3/hex-ida/actions/runs/47867632978/job/146798160163, lock artifact 16081551905. Base ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391, snapshot 20261205T000000Z, package closure ade277ee5dd272efd2b666918731edb679591e2b7828a2fcdeca7a688d159c0b. Image was built and offline smoke checks passed; this is not a registry-published image or a production runner deployment.

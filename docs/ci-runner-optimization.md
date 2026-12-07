@@ -18,7 +18,7 @@ This document records the production CI architecture integrated with PR #10021's
   - `tools/ci/observe-protected-run.mjs` and `tools/ci/read-authenticated-result.mjs` enforce per-attempt artifact time windows, optional job-level success checks, and isolated `gh` CLI environments.
 
 ## 3. Dependent Job Consolidation & Re-Queue Elimination
-- **`pr-fast-gate.yml`**: Eliminates the separate `registry-wasm` job hop, its runner re-queue wait, duplicate checkout/npm/LLVM setup, and `registry-current-source-wasm` artifact transfer by conditionally rebuilding WASM inline on the same runner with read-only `ccache` (`HEX_CI_CCACHE=1 HEX_CI_SPLIT_WASM=1`) before executing `run-registry.mjs --lane pr-fast`.
+- **`pr-fast-gate.yml`**: Retains a single exact-head `registry-wasm` producer and shares its generated projection with all three pr-fast shards. This avoids triple cold compilation and preserves byte-identical test inputs; the queue and transfer cost remains and must be measured.
 - **`cpp-native-tests.yml`**: Consolidates standard C++20 native tests and ASan+UBSan onto the same runner on `pull_request` (sharing exact-SHA checkout, `clang++-18`, QEMU/AArch64 GCC, and `ccache` in separate named steps), while preserving the separate `Run C++20 native unit tests (ASan + UBSan)` job on `push: main` for `G-RED-FREEZE` compatibility.
 - **Required checks preserved 100%**: `fast` and `Run C++20 native unit tests` (Branch Ruleset `22276485` and `final-head-admission.yml`) are unchanged in name, workflow identity, and fail-closed semantics.
 

@@ -17,7 +17,7 @@ on:
 
 permissions:
   contents: read
-  packages: write
+  packages: read
 
 concurrency:
   group: toolchain-image-${{ github.ref }}
@@ -25,6 +25,10 @@ concurrency:
 
 jobs:
   build-and-publish:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
     name: Build & publish pinned toolchain image
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -65,6 +69,34 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: hex-toolchain-lock-published
+          path: ${{ runner.temp }}/hex-toolchain-lock
+          if-no-files-found: error
+          retention-days: 90
+
+  build-shadow:
+    if: github.ref != 'refs/heads/main'
+    name: Build and smoke-test toolchain (no publication)
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build and smoke-test pinned toolchain image
+        env:
+          INPUT_SNAPSHOT: ${{ inputs.snapshot || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/hex-toolchain-lock"
+          snapshot="${INPUT_SNAPSHOT:-$(date -u -d '2 days ago' +%Y%m%dT000000Z)}"
+          bash tools/ci/toolchains/build-shadow.sh "$RUNNER_TEMP/hex-toolchain-lock" "$snapshot" hex-ci-toolchain-shadow
+      - name: Upload toolchain lock provenance
+        uses: actions/upload-artifact@v7
+        with:
+          name: hex-toolchain-lock-shadow
           path: ${{ runner.temp }}/hex-toolchain-lock
           if-no-files-found: error
           retention-days: 90
