@@ -370,6 +370,9 @@ void test_type_lattice_and_c_parsing(void) {
 
   const IrType atomic_ptr = parse_c_type("_Atomic(int) *");
   assert(atomic_ptr.kind == TypeKind::PTR && atomic_ptr.ptr_depth == 1u);
+  assert(parse_c_type("__typeof__('(') *").kind == TypeKind::PTR);
+  assert(parse_c_type("typeof(int /* ) */) *").kind == TypeKind::PTR);
+  assert(parse_c_type("typeof('(' *").is_unknown());
   assert(parse_c_type("int (*cb)(int)").kind == TypeKind::FUNC);
   assert(parse_c_type("int (*cb)(int (*nested)(int))").kind == TypeKind::FUNC);
   assert(parse_c_type("int (*table[2])(int (*cb)(int))").is_unknown());

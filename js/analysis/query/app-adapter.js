@@ -1904,6 +1904,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const rawNeedle = query.text ?? query.name ?? '';
       if (typeof rawNeedle !== 'string') return unsupported(null, 'function-query-text-invalid');
       const needle = rawNeedle.trim().toLowerCase();
+      const exactName = query.exactName === true;
       const hasAddress = Object.prototype.hasOwnProperty.call(query, 'address') && query.address != null;
       const exactAddress = addressOf(query.address);
       if (hasAddress && (exactAddress == null || exactAddress < 0n)) {
@@ -1945,7 +1946,9 @@ export function createAppAnalysisQueryAdapter(app) {
         const address = BigInt(symbols.funcs[i]);
         const name = symbols.nameAt?.(address) ?? null;
         if (exactAddress != null && address !== exactAddress) continue;
-        if (needle && !String(name ?? '').toLowerCase().includes(needle) && !address.toString(16).includes(needle.replace(/^0x/, ''))) continue;
+        if (needle && (exactName
+          ? String(name ?? '').toLowerCase() !== needle
+          : !String(name ?? '').toLowerCase().includes(needle) && !address.toString(16).includes(needle.replace(/^0x/, '')))) continue;
         if (matched++ < offset) continue;
         if (rows.length >= limit) {
           hasMore = true;

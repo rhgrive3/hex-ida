@@ -271,10 +271,21 @@ bool validate_member_extents(const MemberDesc* members, uint32_t count,
     if (start < cursor || (require_tiling && start != cursor) ||
         end > UINT32_MAX || (parent_bytes > 0u && end > parent_bytes)) return false;
     if ((m.sub_members == nullptr) != (m.sub_member_count == 0u)) return false;
+    // A missing intermediate alignment must not erase known ancestor or
+    // array-stride constraints. All repeats must satisfy descendants, not
+    // just element zero. Alignment values are powers of two.
+    uint32_t effective_alignment = parent_alignment;
+    auto constrain_alignment = [&](uint32_t bound) {
+      if (bound != 0u && (effective_alignment == 0u || bound < effective_alignment))
+        effective_alignment = bound;
+    };
+    constrain_alignment(m.alignment);
+    if (m.byte_offset != 0u) constrain_alignment(m.byte_offset & (0u - m.byte_offset));
+    if (repeat > 1u) constrain_alignment(stride & (0u - stride));
     if (m.sub_member_count > 0u &&
         !validate_member_extents(m.sub_members, m.sub_member_count, bytes,
                                  depth + 1u, require_tiling, parent_offset + start,
-                                 m.alignment)) return false;
+                                 effective_alignment)) return false;
     cursor = end;
   }
   return !require_tiling || parent_bytes == 0u || cursor == parent_bytes;

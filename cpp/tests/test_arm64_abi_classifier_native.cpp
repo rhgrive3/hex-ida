@@ -610,6 +610,15 @@ void test_recursive_hfa_hva_flattening() {
   assert(!hex::abi::flatten_homogeneous_aggregate(
       bad_outer, 1u, 16u, leaves, 4u, &count, &is_hfa, &is_hva, &elem_bits, &elem_bytes));
 
+  const hex::abi::MemberDesc over_aligned_child[1] = {
+      {"double", 64u, 8u, 0u, 16u, nullptr, 0u, 1u, 0u},
+  };
+  const hex::abi::MemberDesc bad_repeat[1] = {
+      {"struct Element", 64u, 8u, 0u, 0u, over_aligned_child, 1u, 2u, 8u},
+  };
+  assert(!hex::abi::flatten_homogeneous_aggregate(
+      bad_repeat, 1u, 16u, leaves, 4u, &count, &is_hfa, &is_hva, &elem_bits, &elem_bytes));
+
   // Mixed float + double MUST NOT be HFA
   const hex::abi::MemberDesc mixed[2] = {
       {"float", 32u, 4u, 0u, 4u, nullptr, 0u, 1u, 0u},

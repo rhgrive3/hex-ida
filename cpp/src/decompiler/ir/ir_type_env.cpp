@@ -296,8 +296,48 @@ bool is_ident_char(char c) {
 
 // Match both unnamed `ret (*)(args)` and named `ret (*cb)(args)` function pointers.
 uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
+  // Skip complete lexical tokens before balancing parentheses. A quote or
+  // comment containing ')' is not a declarator delimiter.
+  auto skip_token = [&](uint32_t& pos) -> bool {
+    if (p[pos] == '\'' || p[pos] == '"') {
+      const char quote = p[pos++];
+      while (pos < n) {
+        const char c = p[pos++];
+        if (c == quote) return true;
+        if (c == '\\') {
+          if (pos == n) return false;
+          ++pos;
+        }
+      }
+      return false;
+    }
+    if (p[pos] == '/' && pos + 1u < n && p[pos + 1u] == '*') {
+      pos += 2u;
+      while (pos + 1u < n && !(p[pos] == '*' && p[pos + 1u] == '/')) ++pos;
+      if (pos + 1u >= n) return false;
+      pos += 2u;
+      return true;
+    }
+    if (p[pos] == '/' && pos + 1u < n && p[pos + 1u] == '/') {
+      pos += 2u;
+      while (pos < n && p[pos] != '\n') ++pos;
+      return true;
+    }
+    ++pos;
+    return true;
+  };
+  auto skip_group = [&](uint32_t& pos) -> bool {
+    uint32_t depth = 1u;
+    ++pos;
+    while (pos < n && depth != 0u) {
+      if (p[pos] == '(') { ++depth; ++pos; }
+      else if (p[pos] == ')') { --depth; ++pos; }
+      else if (!skip_token(pos)) return false;
+    }
+    return depth == 0u;
+  };
   uint32_t i = 0u;
-  while (i < n && p[i] != '(') ++i;
+  while (i < n && p[i] != '(') if (!skip_token(i)) return 2u;
   if (i == n) return 0u;
   // Parenthesized type specifiers are not function declarators. Skip each
   // balanced group before inspecting the outer declarator.
@@ -313,13 +353,8 @@ uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
         !ends_with_specifier(prefix_end, "__typeof__", 10u) &&
         !ends_with_specifier(prefix_end, "__typeof", 8u) &&
         !ends_with_specifier(prefix_end, "typeof_unqual", 13u)) break;
-    uint32_t group_depth = 1u;
-    for (++i; i < n && group_depth != 0u; ++i) {
-      if (p[i] == '(') ++group_depth;
-      else if (p[i] == ')') --group_depth;
-    }
-    if (group_depth != 0u) return 2u;
-    while (i < n && p[i] != '(') ++i;
+    if (!skip_group(i)) return 2u;
+    while (i < n && p[i] != '(') if (!skip_token(i)) return 2u;
     if (i == n) return 0u;
   }
   // Never search inside a rejected outer declarator for a nested callback.
@@ -338,12 +373,7 @@ uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
   ++j;
   while (j < n && ascii_is_space(p[j])) ++j;
   if (j >= n || p[j] != '(') return 2u;
-  uint32_t parens = 1u;
-  for (++j; j < n && parens != 0u; ++j) {
-    if (p[j] == '(') ++parens;
-    else if (p[j] == ')') --parens;
-  }
-  if (parens != 0u) return 2u;
+  if (!skip_group(j)) return 2u;
   while (j < n && ascii_is_space(p[j])) ++j;
   if (j != n) return 2u;
   return depth;

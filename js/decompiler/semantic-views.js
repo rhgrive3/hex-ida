@@ -483,17 +483,40 @@ function projectCommittedSnapshotViews(ir, writer) {
  * collapsing register/cast provenance (which would break threshold evidence).
  */
 function projectCommittedComparisonViews(ir, writer) {
+  // The last preceding memory barrier is the only possible attached-store
+  // witness. Index once per block instead of walking every comparison prefix.
+  const blockIndices = new Map();
+  const indexBlock = (block) => {
+    let entry = blockIndices.get(block);
+    if (entry) return entry;
+    const positions = new Map();
+    const preceding = [];
+    let barrier = null;
+    for (const inst of block.insts || []) {
+      if (!positions.has(inst)) positions.set(inst, preceding.length);
+      preceding.push(barrier);
+      if (inst.op === OP.STORE || inst.op === OP.CALL || inst.op === OP.UNKNOWN) barrier = inst;
+    }
+    entry = {positions, preceding};
+    blockIndices.set(block, entry);
+    return entry;
+  };
   for (const cmp of ir?.instructions || []) {
     if (cmp.op !== OP.CMP || cmp.row == null) continue;
     const block = ir.blocks?.[cmp.block];
     if (!block) continue;
     const insts = block.insts || [];
-    const cmpPos = insts.indexOf(cmp);
+    const {positions, preceding} = indexBlock(block);
+    const cmpPos = positions.get(cmp) ?? -1;
     for (let index = 0; index < (cmp.args?.length ?? 0); index++) {
       const value = cmp.args[index]?.value;
       if (!value) continue;
       let store = null;
-      for (let pos = (cmpPos >= 0 ? cmpPos : insts.length) - 1; pos >= 0; pos--) {
+      if (cmpPos >= 0) {
+        const candidate = preceding[cmpPos];
+        if (candidate?.op === OP.STORE && candidate.loc?.kind !== MK.UNKNOWN &&
+            candidate.row != null && sameExactView(candidate.args?.[0]?.value, value)) store = candidate;
+      } else for (let pos = insts.length - 1; pos >= 0; pos--) {
         const inst = insts[pos];
         if (cmpPos < 0 && !(Number(inst.row) < Number(cmp.row))) continue;
         if (inst.op === OP.STORE && inst.loc?.kind !== MK.UNKNOWN

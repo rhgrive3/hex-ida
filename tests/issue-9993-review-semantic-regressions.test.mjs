@@ -124,28 +124,27 @@ test('precall DCE preserves a braceless body and removes long dead prefixes', as
   assert.ok(!rows.at(-1).removed);
 });
 
-test('Explorer resolves all-letter generated labels without hiding real symbol hits', async () => {
+test('Explorer resolves exact symbol before synthetic address independently of page', async () => {
   const { queryFunctions } = await import('../js/ui/explorer-index.js');
-  const filters = [];
   let named = false;
-  let substring = false;
   const app = { analysisQueries: {
     snapshot: async () => ({}),
-    functions: async (_snapshot, filter) => {
-      filters.push(filter);
-      return { completeness: 'exact', value: filter.text
-        ? (named ? [{ address: 0x100n, name: 'sub_abcd' }] : substring ? [{ address: 0x6000n, name: 'sub_abcde' }] : [])
-        : (filter.address === 0xabcdn ? [{ address: 0xabcdn }] : []) };
+    functions: async (_snapshot, filter, {offset, limit}) => {
+      const symbols = [{address:0x6000n,name:'sub_abcde'}, ...(named ? [{address:0x7000n,name:'sub_abcd'}] : [])];
+      const source = filter.text
+        ? symbols.filter(row => filter.exactName ? row.name === filter.text : row.name.includes(filter.text))
+        : filter.address === 0xabcdn ? [{address:0xabcdn}] : [];
+      const value = source.slice(offset, offset + limit);
+      return { completeness:'complete', value, page:{offset,limit,returned:value.length,total:source.length,next:offset+value.length<source.length?offset+value.length:null} };
     },
   } };
-  assert.equal((await queryFunctions(app, 'sub_ABCD'))[0].addr, 0xabcdn);
-  assert.deepEqual(filters, [{ text: 'sub_abcd' }, { address: 0xabcdn }]);
-  substring = true;
-  filters.length = 0;
-  assert.equal((await queryFunctions(app, 'sub_ABCD'))[0].addr, 0xabcdn);
-  assert.deepEqual(filters, [{ text: 'sub_abcd' }, { address: 0xabcdn }]);
+  assert.equal((await queryFunctions(app, 'sub_ABCD', {offset:0,limit:1}))[0].addr, 0xabcdn);
+  let page = await queryFunctions(app, 'sub_ABCD', {offset:1,limit:1});
+  assert.equal(page.length,0);
+  assert.deepEqual(page.queryPage,{offset:1,limit:1,returned:0,total:1,next:null});
   named = true;
-  filters.length = 0;
-  assert.equal((await queryFunctions(app, 'sub_ABCD'))[0].addr, 0x100n);
-  assert.deepEqual(filters, [{ text: 'sub_abcd' }]);
+  assert.equal((await queryFunctions(app, 'sub_ABCD', {offset:0,limit:1}))[0].addr, 0x7000n);
+  page = await queryFunctions(app, 'sub_ABCD', {offset:1,limit:1});
+  assert.equal(page.length,0);
+  assert.deepEqual(page.queryPage,{offset:1,limit:1,returned:0,total:1,next:null});
 });
