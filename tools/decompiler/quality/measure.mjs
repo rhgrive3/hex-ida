@@ -626,6 +626,7 @@ export function runNativeCorpus({
   chunkSize = DEFAULT_NATIVE_CHUNK_SIZE,
   chunkTimeoutMs = DEFAULT_NATIVE_CHUNK_TIMEOUT_MS,
   localCache = null,
+  spawnNative = spawnSync,
 }) {
   const fns = corpus.functions || [];
   const byIdx = new Map();
@@ -670,7 +671,7 @@ export function runNativeCorpus({
     if(cached!==null){
       records=parseRecords(cached);
     }else{
-      const r = spawnSync(nativeBin, [], {
+      const r = spawnNative(nativeBin, [], {
         input,
         encoding: 'utf8',
         maxBuffer: 64 * 1024 * 1024,
@@ -679,9 +680,11 @@ export function runNativeCorpus({
       if (r.error || (r.signal !== null && r.signal !== undefined) || r.status !== 0) {
         const detail = r.error?.code === 'ETIMEDOUT'
           ? `timed out after ${chunkTimeoutMs}ms`
-          : r.signal
-            ? `terminated by signal ${r.signal}`
-            : `exit ${r.status}: ${r.stderr || r.error?.message || ''}`;
+          : r.error
+            ? `could not start runner (${r.error.code || 'unknown error'}): ${r.error.message}`
+            : r.signal
+              ? `terminated by signal ${r.signal}`
+              : `exit ${r.status}: ${r.stderr || ''}`;
         throw new Error(
           `Native runner failed on chunk ${chunkIdx} (items ${startPos}..${endPos}, idx ${firstFnIdx}..${lastFnIdx}): ${detail}`,
         );

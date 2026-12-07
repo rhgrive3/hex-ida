@@ -22,19 +22,27 @@ test('local store isolates scope and keys, rejects corrupt and oversized records
   for(const s of ['#include "x.h"','__TIME__','__DATE__','__TIMESTAMP__','_Pragma("x")'])assert.equal(cacheableClangText(s),false);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
-test('real native execution is reused only for identical binary, input and timeout',()=>{
+// Unit tests inject process results; shadow CI still executes the real runner.
+const nativeRow = {idx:0,status:0,tier:1,text:'int f(void){return 1;}'};
+const goodNativeResult = () => ({status:0,signal:null,stdout:JSON.stringify(nativeRow)+'\n',stderr:''});
+test('native results are reused only for identical binary, input and timeout',()=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-quality-native-'));
  try{
   const cache=createLocalQualityCache({root:path.join(root,'cache'),scope:'scope-native-123456'});
-  const bin=path.join(root,'runner.sh'),count=path.join(root,'count');
-  const script="#!/bin/sh\nprintf x >> '"+count+"'\nprintf '%s\\n' '{\"idx\":0,\"status\":0,\"tier\":1,\"text\":\"int f(void){return 1;}\"}'\n";
-  fs.writeFileSync(bin,script,{mode:0o755});
+  const bin=path.join(root,'runner-fixture.bin'),calls=[];
+  fs.writeFileSync(bin,'test executable identity v1');
+  const spawnNative=(file,args,opts)=>{
+   assert.equal(file,bin);assert.deepEqual(args,[]);
+   calls.push({input:opts.input,timeout:opts.timeout});
+   return goodNativeResult();
+  };
   const corpus={functions:[{idx:0,name:'f',base:'0x1000',words_hex:'d65f03c0'}]};
-  const run=(extra={})=>runNativeCorpus({corpus,nativeBin:bin,localCache:cache,...extra});
-  assert.deepEqual(run(),run());assert.equal(fs.readFileSync(count,'utf8'),'x');
-  run({chunkTimeoutMs:99999});assert.equal(fs.readFileSync(count,'utf8'),'xx');
-  run({corpus:{functions:[{...corpus.functions[0],base:'0x2000'}]}});assert.equal(fs.readFileSync(count,'utf8'),'xxx');
-  fs.appendFileSync(bin,'# binary change\n');run();assert.equal(fs.readFileSync(count,'utf8'),'xxxx');
+  const run=(extra={})=>runNativeCorpus({corpus,nativeBin:bin,localCache:cache,spawnNative,...extra});
+  assert.deepEqual(run(),run());assert.equal(calls.length,1);
+  run({chunkTimeoutMs:99999});assert.equal(calls.length,2);assert.equal(calls[1].timeout,99999);
+  run({corpus:{functions:[{...corpus.functions[0],base:'0x2000'}]}});assert.equal(calls.length,3);
+  assert.notEqual(calls[0].input,calls[2].input);
+  fs.writeFileSync(bin,'test executable identity v2');run();assert.equal(calls.length,4);
   assert.equal(cache.stats().hits,1);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
@@ -58,17 +66,21 @@ test('real Clang local-cache warm report preserves per-function evidence',async(
 test('fresh native result survives a storage failure, but actual runner failure is fatal',()=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-quality-write-fail-'));
  try{
-  const bin=path.join(root,'runner.sh');
-  const row={idx:0,status:0,tier:1,text:'int f(void){return 1;}'};
-  fs.writeFileSync(bin,"#!/bin/sh\nprintf '%s\\n' '"+JSON.stringify(row)+"'\n",{mode:0o755});
+  const bin=path.join(root,'runner-fixture.bin');
+  fs.writeFileSync(bin,'test executable identity');
   const corpus={functions:[{idx:0}]};
   const base=createLocalQualityCache({root:path.join(root,'cache'),scope:'scope-write-fail-123456'});
   const localCache={...base,write(){throw Object.assign(Error('read-only'),{code:'EROFS'});}};
-  const reference=runNativeCorpus({corpus,nativeBin:bin});
-  assert.deepEqual(runNativeCorpus({corpus,nativeBin:bin,localCache}),reference);
+  let result=goodNativeResult(),calls=0;
+  const opts={corpus,nativeBin:bin,spawnNative:()=>{calls++;return result;}};
+  const reference=runNativeCorpus(opts);
+  assert.deepEqual(runNativeCorpus({...opts,localCache}),reference);
+  assert.equal(calls,2);
   assert.equal(writeCacheBestEffort(localCache,'key','result'),false);
   assert.throws(()=>writeCacheBestEffort({write(){throw Error('invalid configuration');}},'key','result'),/invalid configuration/);
-  fs.writeFileSync(bin,'#!/bin/sh\nexit 12\n',{mode:0o755});
-  assert.throws(()=>runNativeCorpus({corpus,nativeBin:bin,localCache}),/Native runner failed/);
+  result={status:12,signal:null,stdout:'',stderr:'fixture failed'};
+  assert.throws(()=>runNativeCorpus({...opts,localCache}),/exit 12: fixture failed/);
+  result={status:null,signal:null,error:Object.assign(Error('cannot start fixture'),{code:'ENOENT'})};
+  assert.throws(()=>runNativeCorpus({...opts,localCache}),/could not start runner \(ENOENT\): cannot start fixture/);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
