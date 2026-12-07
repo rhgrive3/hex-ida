@@ -200,6 +200,7 @@ const { showDataTables } = await import('../js/ui/panels/schema-recovery.js');
 const { showSettings } = await import('../js/ui/panels/settings.js');
 const { showFileInfo } = await import('../js/ui/panels/file.js');
 const { queryFunctionsFast } = await import('../js/ui/explorer-index.js');
+const { investigationServiceFor } = await import('../js/analysis/investigation-service.js');
 const { showCandidates, showOverview } = await import('../js/ui/panels/investigation.js');
 
 // T5-02: investigation-report reasonText must never emit "[object Object]"
@@ -548,22 +549,46 @@ test('T5-13: queryFunctionsFast sets complete=false when fallback page.next is n
   assert.equal(res.items[0].name, 'alpha');
 });
 
-// T5-01 & T5-14: investigation.js showOverview goals resolution + deduplication, and showCandidates safeAddrHex
-test('T5-01 & T5-14: investigation.js resolves report.goals (pinned/best) and formats candidate.addr safely', async () => {
-  closeAllSheets();
-  // Verify via source-level & runtime check of showCandidates/showOverview with mocked service?
-  // We can invoke showCandidates/showOverview directly on a minimal app where investigationServiceFor is not needed,
-  // or check via fake app with minimal analysisQueries + symbols.
-  // Here we test showOverview directly by providing a pre-wired app whose investigationServiceFor works, OR
-  // verify both T5-01 and T5-14 via direct invocation of showCandidates/showOverview with a stubbed analysisQueries.
+// T5-01: investigation.js showOverview goals resolution and deduplication
+test('T5-01: investigation.js showOverview resolves report.goals (pinned/best)', async () => {
   const fs = await import('node:fs');
   const invSrc = fs.readFileSync(new URL('../js/ui/panels/investigation.js', import.meta.url), 'utf8');
   assert.match(invSrc, /const pin = item\?\.pinned \?\? item;/, 'T5-01 must unwrap item.pinned');
   assert.match(invSrc, /top\?\.addr \?\? item\?\.best\?\.addr/, 'T5-01 must fall back to item.best.addr');
-  // Candidate rows now reject invalid addresses before rendering, so the
-  // formatter can safely use the validated candidate's non-optional address.
-  assert.match(invSrc, /const functionCandidates = candidates\.filter\(\(candidate\) => navigableAddress\(candidate\?\.addr\) != null\);/, 'T5-14 must filter invalid candidate addresses');
-  assert.match(invSrc, /functionCandidates\.forEach\(\(candidate\) => \{[\s\S]*?sub:\[safeAddrHex\(candidate\.addr\), reasons\]/, 'T5-14 must format the validated candidate address safely');
-  assert.ok(typeof showCandidates === 'function' && typeof showOverview === 'function');
+  assert.equal(typeof showOverview, 'function');
+});
+
+test('T5-14: candidate sheet rejects invalid addresses and formats navigable addresses', async (t) => {
   closeAllSheets();
+  t.after(closeAllSheets);
+  const opened = [];
+  const address = 0x12345n;
+  const app = {
+    backend: { gen: 1 },
+    symbols: { nameAt: (addr) => addr === address ? 'renderScore' : null },
+    goToFunction: (addr) => opened.push(addr),
+  };
+  investigationServiceFor(app).investigate = async () => ({
+    completeness: { complete: true, reasons: [] },
+    ranked: {
+      candidates: [
+        null,
+        {},
+        { addr: null },
+        { addr: '' },
+        { addr: 'unknown' },
+        { addr: address.toString(10) },
+      ],
+    },
+  });
+  const sheet = showCandidates(app, { en: 'Score', ja: 'スコア', text: 'score' });
+  await flushMicrotasks(8);
+
+  const rows = sheet.body.querySelectorAll('.tappable');
+  assert.equal(rows.length, 1, 'Only the navigable address should produce a row');
+  assert.match(rows[0].textContent, /#1 renderScore/);
+  assert.equal(rows[0].querySelector('.sub')?.textContent, '0x00012345');
+  assert.deepEqual(opened, []);
+  rows[0].click();
+  assert.deepEqual(opened, [address]);
 });
