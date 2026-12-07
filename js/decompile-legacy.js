@@ -710,6 +710,7 @@ function decideMaterial(model, vg) {
    */
   const opaqueInputs = new Set();
   const rawFallbackRegs = new Set();
+  const pinnedPhysicalCopies = new Set();
   const rawReadNodes = new Set();
   // A SUBS operand may feed both a result and a condition. Preserve original
   // GP loads (including wrapped W values) instead of repeating their read.
@@ -807,6 +808,18 @@ function decideMaterial(model, vg) {
       if (value && vg.nodeDef.has(value)) {
         opaqueInputs.add(value);
         rawReadNodes.add(value);
+        if (highProductPinnedDefs.has(value)) {
+          // Raw asm reads the physical name, not the canonical value name.
+          // Keep that register's reaching copy in this block.
+          const candidates = defRows.get(value) || [];
+          for (let i = candidates.length - 1; i >= 0; --i) {
+            const d = candidates[i];
+            if (d.row < insn.row && d.reg === reg && blockOf.get(d.row) === blockOf.get(insn.row)) {
+              pinnedPhysicalCopies.add(d.row + ':' + d.reg);
+              break;
+            }
+          }
+        }
       }
     }
   }
@@ -1139,7 +1152,8 @@ function decideMaterial(model, vg) {
     const matName = names.get(nodeValue);
     for (const d of list) {
       if (can && d.row === can.row && d.reg === can.reg) continue;
-      if (isDefLiveOut(d, nodeValue) || wbBaseRegs.has(d.reg) || copyReadAfterClobber(d, matName)) {
+      if (isDefLiveOut(d, nodeValue) || wbBaseRegs.has(d.reg) ||
+          pinnedPhysicalCopies.has(d.row + ':' + d.reg) || copyReadAfterClobber(d, matName)) {
         liveOutNonCanonical.add(d.row + ':' + d.reg);
       }
     }
@@ -3637,7 +3651,7 @@ function memoryStatement(insn, ctx, mk, base) {
       ? mem.writebackDisp.value
       : (wbMode === 'pre' ? (m.disp != null ? m.disp : (mem && mem.disp && mem.disp.value != null ? mem.disp.value : null)) : null));
   const hasWb = !!(wbMode && baseReg && baseReg !== 'sp' && !m.stack && rawWbDisp != null && rawWbDisp !== 0n);
-  let wbBaseName = null;
+  let wbBaseName = null, wbDestName = null;
   if (hasWb) {
     const bv = ctx.values ? ctx.values.at(insn.row, baseReg) : null;
     const bvTarget = bv && bv.k === 'reg' && bv.prevDef ? bv.prevDef : bv;
@@ -3653,6 +3667,9 @@ function memoryStatement(insn, ctx, mk, base) {
       ? rawMatBv
       : null;
     wbBaseName = matBv || varOf(baseReg, ctx);
+    // A multiply-high snapshot names the captured incoming value. The
+    // writeback updates the base register's new definition, not its aliases.
+    wbDestName = bv?.highProductSnapshot ? nameForDef(ctx, insn.row, baseReg) : wbBaseName;
     if (matBv) ctx.usedVars.add(matBv);
   }
   const wbPtrType = hasWb ? pointerTypeForReg(baseReg, ctx) : null;
@@ -3663,7 +3680,7 @@ function memoryStatement(insn, ctx, mk, base) {
     : wbBaseName + ' ' + wbSign + ' ' + wbAbsOff;
   const wbStmt = hasWb
     ? mk(
-        wbBaseName + ' = ' + wbExpr + ';',
+        wbDestName + ' = ' + wbExpr + ';',
         { dst: baseReg, reads: [baseReg], pure: false }
       )
     : null;
@@ -3673,7 +3690,7 @@ function memoryStatement(insn, ctx, mk, base) {
   };
 
   const accessMem = hasWb && wbMode === 'pre' && mem ? { ...mem, disp: null } : mem;
-  const baseOverride = hasWb ? wbBaseName : null;
+  const baseOverride = hasWb ? (wbMode === 'pre' ? wbDestName : wbBaseName) : null;
   const place = accessMem ? memText(accessMem, ctx, placeInsn, 0n, baseOverride) : '*(uint64 *)(uintptr_t)0 /* unknown */';
   const place2 = pair && accessMem ? memText(accessMem, ctx, placeInsn, BigInt(elemSize), baseOverride) : null;
 

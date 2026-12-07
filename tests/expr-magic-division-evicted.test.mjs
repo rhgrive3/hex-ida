@@ -374,3 +374,37 @@ test('a W write kills the loaded carrier after a high product has been computed'
   assert.ok(load >= 0 && high > load && code.indexOf('return x24 + x11;') > high, code);
   assert.equal([...code.matchAll(/\*\s*\(uint64\s*\*\)/g)].length, 1, code);
 });
+
+for (const mode of ['pre', 'post']) for (const copied of [true, false]) {
+  test(`multiply-high capture keeps ${mode}-indexed ${copied ? 'original copy' : 'updated base'} distinct`, () => {
+    const loadInsn = mode === 'pre' ? 'ldr x10, [x8, #8]!' : 'ldr x10, [x8], #8';
+    const model = modelOf([
+      'ldr x8, [x23]', 'smulh x23, x8, x9', ...(copied ? ['mov x24, x8'] : []),
+      loadInsn, copied ? 'add x0, x24, x10' : 'add x0, x8, x10', 'ret',
+    ]);
+    const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'writeback_snapshot_test' }));
+    const saved = code.indexOf('x8_1 = *(uint64 *)(x23);');
+    const update = code.indexOf('x8 = x8_1 + 8;');
+    const read = code.indexOf(mode === 'pre' ? 'x10 = *(uint64 *)(x8);' : 'x10 = *(uint64 *)(x8_1);');
+    assert.ok(saved >= 0 && update > saved && read > saved, code);
+    assert.equal(mode === 'pre' ? update < read : read < update, true, code);
+    assert.doesNotMatch(code, /x8_1 = x8_1 \+ 8;/, code);
+    assert.match(code, copied ? /return x8_1 \+ x10;/ : /return x8_1 \+ 8 \+ x10;/, code);
+  });
+}
+
+for (const before of [true, false]) {
+  test(`canonical pinned load initializes the opaque physical copy ${before ? 'before' : 'after'} multiply-high`, () => {
+    const opaque = ['mov x24, x8', 'crc32x w10, w1, x24'];
+    const model = modelOf([
+      'ldr x8, [x23]', ...(before ? opaque : []), 'smulh x23, x8, x9',
+      ...(before ? [] : opaque), 'add x0, x23, x10', 'ret',
+    ]);
+    const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'opaque_copy_test' }));
+    const load = code.indexOf('x8 = *(uint64 *)(x23);');
+    const alias = code.indexOf('x24 = x8;');
+    const asm = code.indexOf('__asm("crc32x w10, w1, x24")');
+    assert.ok(load >= 0 && alias > load && asm > alias, code);
+    assert.equal([...code.matchAll(/\*\(uint64 \*\)\(x23\)/g)].length, 1, code);
+  });
+}
