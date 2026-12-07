@@ -302,7 +302,7 @@ function explicitTotalBytes(parameter, bits) {
  * Return normalized aggregate layout evidence, or null when no complete
  * physical member layout is proven.
  */
-function canonicalAggregateLayoutWithAlign(parameter, depth = 0) {
+function canonicalAggregateLayoutWithAlign(parameter, depth = 0, allowLegacyHomogeneousPlacementAlignment = false) {
   if (depth > 16) return null;
   if (!record(parameter)) return null;
   if (Object.hasOwn(parameter, 'layout') && !record(parameter.layout)) return null;
@@ -408,7 +408,12 @@ function canonicalAggregateLayoutWithAlign(parameter, depth = 0) {
   if (memberBitsTotal > bits) return null;
   // Member alignment describes the effective field alignment, including packing.
   // A C object's storage size must be a multiple of its effective alignment.
-  if (paramAlignNum != null && (totalBytes % paramAlignNum !== 0 || (depth > 0 && maxMemberAlignment > paramAlignNum))) return null;
+  // AAPCS64's legacy homogeneous argument placement accepts a separate
+  // stack-alignment hint (#2111); it is not ordinary C object alignment.
+  // Only that caller can opt out of the root member-alignment comparison.
+  // Nested descriptors always retain their physical alignment constraints.
+  if (paramAlignNum != null && (totalBytes % paramAlignNum !== 0 ||
+      ((!allowLegacyHomogeneousPlacementAlignment || depth > 0) && maxMemberAlignment > paramAlignNum))) return null;
 
   return {
     layout: Object.freeze({
@@ -421,8 +426,8 @@ function canonicalAggregateLayoutWithAlign(parameter, depth = 0) {
   };
 }
 
-export function canonicalAggregateLayout(parameter, depth = 0) {
-  const res = canonicalAggregateLayoutWithAlign(parameter, depth);
+export function canonicalAggregateLayout(parameter, depth = 0, { allowLegacyHomogeneousPlacementAlignment = false } = {}) {
+  const res = canonicalAggregateLayoutWithAlign(parameter, depth, allowLegacyHomogeneousPlacementAlignment);
   return res ? res.layout : null;
 }
 

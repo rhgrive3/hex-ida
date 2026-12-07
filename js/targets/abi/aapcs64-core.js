@@ -126,7 +126,9 @@ function parameterAbiClass(param, options = {}) {
   // fields are only aliases; consuming a top-level width/member list here
   // would create a second truth and can turn a nested exact layout into bits=0
   // or an invented one-lane placement.
-  const layoutEvidence = homogeneous || aggregate ? canonicalAggregateLayout(param) : null;
+  const layoutEvidence = homogeneous || aggregate
+    ? canonicalAggregateLayout(param, 0, { allowLegacyHomogeneousPlacementAlignment: homogeneous && !aggregateMetadataInvalid && !(hfa && hva) })
+    : null;
   const canonicalMembers = layoutEvidence?.members ?? null;
   const rawMembers = param?.members ?? param?.elements ?? canonicalMembers ?? param?.count;
   const memberArray = Array.isArray(rawMembers) ? rawMembers : null;
