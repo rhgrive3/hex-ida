@@ -276,14 +276,13 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     set.typed[i] = true;
     return;
   }
-  if (set.is_cast_target[i]) return;
   const CType have = declared.is_known() ? declared : CType::u(64u);
   if (same_decl_type(have, site)) return;
   if (is_x0_castable_ret(have) && is_x0_castable_ret(site)) {
     set.ret_types[i] = CType::unknown();
     return;
   }
-  set.skip[i] = true;
+  if (!set.is_cast_target[i]) set.skip[i] = true;
 }
 
 static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
