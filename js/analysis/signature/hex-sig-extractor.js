@@ -439,3 +439,306 @@ export function extractHexSig(codeBytes, normalizer, opts = {}) {
     fingerprintBytes: encodeFingerprint64(fingerprint),
   };
 }
+
+
+// Shared byte normalization used by scanner and per-candidate signature matching.
+export function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32, normalizerVersion = 2) {
+  const limit = Math.min(maxBytes, bytes.length);
+  if (limit <= 0) return new Uint8Array(0);
+  if (archId === HEXSIG_ARCH_ARM64) {
+    const aligned = limit & ~3;
+    const out = new Uint8Array(limit);
+    let adrpRegMask = 0;
+    for (let off = 0; off < aligned; off += 4) {
+      const w = (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0;
+      let m = 0xffffffff;
+      if ((w & 0x1f000000) === 0x10000000) {
+        m = 0x9f00001f;
+        const rd = w & 31;
+        if (rd < 31) adrpRegMask = (adrpRegMask | (1 << rd)) >>> 0;
+      } else if ((w & 0x7c000000) === 0x14000000) {
+        m = 0xfc000000;
+        if (((w & 0x80000000) >>> 0) !== 0) adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
+      } else if (((w & 0xfffffc1f) >>> 0) === 0xd63f0000) {
+        adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
+      } else if (((w & 0xff000010) >>> 0) === 0x54000000 || (w & 0x7e000000) === 0x34000000) {
+        m = 0xff00001f;
+      } else if ((w & 0x7e000000) === 0x36000000) {
+        m = 0xfff8001f;
+      } else if ((w & 0x3b000000) === 0x18000000) {
+        m = 0xff00001f;
+        const isFp = (w & 0x04000000) !== 0;
+        const isPrfm = !isFp && ((w >>> 30) === 3);
+        if (!isFp && !isPrfm) {
+          const rt = w & 31;
+          if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+        }
+      } else if ((w & 0x7f800000) === 0x11000000) {
+        const rn = (w >>> 5) & 31;
+        const rd = w & 31;
+        if (rn < 31 && ((adrpRegMask & (1 << rn)) !== 0)) m = 0xff8003ff;
+        if (rd < 31) adrpRegMask = (adrpRegMask & ~(1 << rd)) >>> 0;
+      } else if ((w & 0x3b000000) === 0x39000000) {
+        const rn = (w >>> 5) & 31;
+        const rt = w & 31;
+        if (rn < 31 && ((adrpRegMask & (1 << rn)) !== 0)) m = 0xffc003ff;
+        const opc = (w >>> 22) & 3;
+        const isFp = (w & 0x04000000) !== 0;
+        const isPrfm = !isFp && ((w >>> 30) === 3) && (opc === 2);
+        if (!isFp && !isPrfm && opc !== 0 && rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+      } else if ((w & 0x3a000000) === 0x28000000) {
+        const isFp = (w & 0x04000000) !== 0;
+        const isLoad = (w & 0x00400000) !== 0;
+        if (!isFp && isLoad) {
+          const rt = w & 31;
+          const rt2 = (w >>> 10) & 31;
+          if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+          if (rt2 < 31) adrpRegMask = (adrpRegMask & ~(1 << rt2)) >>> 0;
+        }
+        const wbMode = (w >>> 23) & 3;
+        if (wbMode === 1 || wbMode === 3) {
+          const rn = (w >>> 5) & 31;
+          if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
+        }
+      } else if ((w & 0x3b000000) === 0x38000000) {
+        const opc = (w >>> 22) & 3;
+        const isFp = (w & 0x04000000) !== 0;
+        const isPrfm = !isFp && ((w >>> 30) === 3) && (opc === 2);
+        if (!isFp && !isPrfm && opc !== 0) {
+          const rt = w & 31;
+          if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+        }
+        // bit 21 == 0 and bit 10 == 1: immediate pre/post-index, not register offset.
+        if (normalizerVersion !== 1 && (w & 0x00200400) === 0x00000400) {
+          const rn = (w >>> 5) & 31;
+          if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
+        }
+      } else {
+        const rd = w & 31;
+        if (rd < 31) adrpRegMask = (adrpRegMask & ~(1 << rd)) >>> 0;
+      }
+      const nw = (w & m) >>> 0;
+      out[off] = nw & 0xff;
+      out[off + 1] = (nw >>> 8) & 0xff;
+      out[off + 2] = (nw >>> 16) & 0xff;
+      out[off + 3] = (nw >>> 24) & 0xff;
+    }
+    for (let k = aligned; k < limit; k++) out[k] = bytes[k];
+    return out;
+  }
+  return bytes.subarray(0, limit);
+}
+
+export function normalizePrologueBytesForHash(bytes, archId, normalizerVersion = 2, maxBytes = 32) {
+  if (!bytes || bytes.length === 0) return new Uint8Array(0);
+  if (archId === HEXSIG_ARCH_ARM64) {
+    const normLen = Math.min(32, bytes.length & ~3);
+    if (normLen === 0) return bytes.subarray(0, Math.min(32, bytes.length));
+    const out = new Uint8Array(normLen);
+    let adrpRegMask = 0;
+    for (let off = 0; off < normLen; off += 4) {
+      const w = (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0;
+      let m = 0xffffffff;
+      if ((w & 0x1f000000) === 0x10000000) {
+        m = 0x9f00001f;
+        const rd = w & 31;
+        if (rd < 31) adrpRegMask = (adrpRegMask | (1 << rd)) >>> 0;
+      } else if ((w & 0x7c000000) === 0x14000000) {
+        m = 0xfc000000;
+        if (((w & 0x80000000) >>> 0) !== 0) adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
+      } else if (((w & 0xfffffc1f) >>> 0) === 0xd63f0000) {
+        adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
+      } else if (((w & 0xff000010) >>> 0) === 0x54000000 || (w & 0x7e000000) === 0x34000000) {
+        m = 0xff00001f;
+      } else if ((w & 0x7e000000) === 0x36000000) {
+        m = 0xfff8001f;
+      } else if ((w & 0x3b000000) === 0x18000000) {
+        m = 0xff00001f;
+        const isFp = (w & 0x04000000) !== 0;
+        const isPrfm = !isFp && ((w >>> 30) === 3);
+        if (!isFp && !isPrfm) {
+          const rt = w & 31;
+          if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+        }
+      } else if ((w & 0x7f800000) === 0x11000000) {
+        const rn = (w >>> 5) & 31;
+        const rd = w & 31;
+        if (rn < 31 && ((adrpRegMask & (1 << rn)) !== 0)) m = 0xff8003ff;
+        if (rd < 31) adrpRegMask = (adrpRegMask & ~(1 << rd)) >>> 0;
+      } else if ((w & 0x3b000000) === 0x39000000) {
+        const rn = (w >>> 5) & 31;
+        const rt = w & 31;
+        if (rn < 31 && ((adrpRegMask & (1 << rn)) !== 0)) m = 0xffc003ff;
+        const opc = (w >>> 22) & 3;
+        const isFp = (w & 0x04000000) !== 0;
+        const isPrfm = !isFp && ((w >>> 30) === 3) && (opc === 2);
+        if (!isFp && !isPrfm && opc !== 0 && rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+      } else if ((w & 0x3a000000) === 0x28000000) {
+        const isFp = (w & 0x04000000) !== 0;
+        const isLoad = (w & 0x00400000) !== 0;
+        if (!isFp && isLoad) {
+          const rt = w & 31;
+          const rt2 = (w >>> 10) & 31;
+          if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+          if (rt2 < 31) adrpRegMask = (adrpRegMask & ~(1 << rt2)) >>> 0;
+        }
+        const wbMode = (w >>> 23) & 3;
+        if (wbMode === 1 || wbMode === 3) {
+          const rn = (w >>> 5) & 31;
+          if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
+        }
+      } else if ((w & 0x3b000000) === 0x38000000) {
+        const opc = (w >>> 22) & 3;
+        const isFp = (w & 0x04000000) !== 0;
+        const isPrfm = !isFp && ((w >>> 30) === 3) && (opc === 2);
+        if (!isFp && !isPrfm && opc !== 0) {
+          const rt = w & 31;
+          if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+        }
+        // bit 21 == 0 and bit 10 == 1: immediate pre/post-index, not register offset.
+        if (normalizerVersion !== 1 && (w & 0x00200400) === 0x00000400) {
+          const rn = (w >>> 5) & 31;
+          if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
+        }
+      } else {
+        const rd = w & 31;
+        if (rd < 31) adrpRegMask = (adrpRegMask & ~(1 << rd)) >>> 0;
+      }
+      const nw = (w & m) >>> 0;
+      out[off] = nw & 0xff;
+      out[off + 1] = (nw >>> 8) & 0xff;
+      out[off + 2] = (nw >>> 16) & 0xff;
+      out[off + 3] = (nw >>> 24) & 0xff;
+    }
+    return out;
+  }
+  if (archId === HEXSIG_ARCH_X86_64) {
+    const normLen = Math.min(maxBytes, bytes.length);
+    const out = bytes.slice(0, normLen);
+    const maskRange = (start, count) => {
+      for (let k = 0; k < count && (start + k) < normLen; k++) out[start + k] = 0;
+    };
+    const consumeModrm = (p) => {
+      if (p >= normLen) return normLen;
+      const modrm = bytes[p++];
+      const mod = (modrm >>> 6) & 3;
+      const rm = modrm & 7;
+      let sibDisp32 = false;
+      if (mod !== 3 && rm === 4) {
+        if (p >= normLen) return normLen;
+        const sib = bytes[p++];
+        if (mod === 0 && (sib & 7) === 5) sibDisp32 = true;
+      }
+      if (mod === 0 && rm === 5) {
+        maskRange(p, 4);
+        return (p + 4 <= normLen) ? (p + 4) : normLen;
+      }
+      if (sibDisp32 || mod === 2) return (p + 4 <= normLen) ? (p + 4) : normLen;
+      if (mod === 1) return (p + 1 <= normLen) ? (p + 1) : normLen;
+      return p;
+    };
+    const twoByteHasModrm = (op2) => (
+      (op2 >= 0x40 && op2 <= 0x4f) || (op2 >= 0x90 && op2 <= 0x9f)
+      || op2 === 0xb6 || op2 === 0xb7 || op2 === 0xbe || op2 === 0xbf || op2 === 0xaf || op2 === 0x1f
+      || op2 === 0xa3 || op2 === 0xab || op2 === 0xb3 || op2 === 0xbb || op2 === 0xbc || op2 === 0xbd
+      || (op2 >= 0x10 && op2 <= 0x17) || (op2 >= 0x28 && op2 <= 0x2f)
+    );
+    const modrmOps = new Set([
+      0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0a, 0x0b,
+      0x20, 0x21, 0x22, 0x23, 0x28, 0x29, 0x2a, 0x2b,
+      0x30, 0x31, 0x32, 0x33, 0x38, 0x39, 0x3a, 0x3b,
+      0x63, 0x69, 0x6b,
+      0x80, 0x81, 0x83, 0x84, 0x85, 0x86, 0x87,
+      0x88, 0x89, 0x8a, 0x8b, 0x8d,
+      0xc0, 0xc1, 0xc6, 0xc7,
+      0xd0, 0xd1, 0xd2, 0xd3,
+      0xf6, 0xf7, 0xfe, 0xff,
+    ]);
+    let pos = 0;
+    while (pos < normLen) {
+      if (pos + 4 <= normLen && bytes[pos] === 0xf3 && bytes[pos + 1] === 0x0f && bytes[pos + 2] === 0x1e && bytes[pos + 3] === 0xfa) {
+        pos += 4;
+        continue;
+      }
+      let p = pos;
+      let has66 = false;
+      while (p < normLen) {
+        const b = bytes[p];
+        if (b === 0x66) { has66 = true; p++; }
+        else if (b === 0x67 || b === 0xf0 || b === 0xf2 || b === 0xf3 || b === 0x2e || b === 0x3e || b === 0x26 || b === 0x64 || b === 0x65) p++;
+        else break;
+      }
+      let rex = 0;
+      if (p < normLen && (bytes[p] & 0xf0) === 0x40) { rex = bytes[p++]; }
+      if (p >= normLen) break;
+      const op = bytes[p++];
+      if (op === 0xe8 || op === 0xe9) {
+        maskRange(p, 4);
+        pos = (p + 4 <= normLen) ? (p + 4) : normLen;
+      } else if (op === 0xeb || (op >= 0x70 && op <= 0x7f)) {
+        maskRange(p, 1);
+        pos = (p + 1 <= normLen) ? (p + 1) : normLen;
+      } else if (op === 0x0f && p < normLen) {
+        const op2 = bytes[p++];
+        if (op2 >= 0x80 && op2 <= 0x8f) {
+          maskRange(p, 4);
+          pos = (p + 4 <= normLen) ? (p + 4) : normLen;
+        } else if (op2 === 0xba) {
+          p = consumeModrm(p);
+          pos = (p + 1 <= normLen) ? (p + 1) : normLen;
+        } else if (twoByteHasModrm(op2)) {
+          pos = consumeModrm(p);
+        } else {
+          pos = p;
+        }
+      } else if ((op >= 0x50 && op <= 0x5f) || op === 0x90 || op === 0xc3) {
+        pos = p;
+      } else if (op >= 0xb8 && op <= 0xbf) {
+        const immLen = ((rex & 0x08) !== 0) ? 8 : (has66 ? 2 : 4);
+        if (immLen >= 4) maskRange(p, immLen);
+        pos = (p + immLen <= normLen) ? (p + immLen) : normLen;
+      } else if (op === 0x6a || (op >= 0xb0 && op <= 0xb7) || op === 0x04 || op === 0x0c || op === 0x14 || op === 0x1c || op === 0x24 || op === 0x2c || op === 0x34 || op === 0x3c || op === 0xa8) {
+        pos = (p + 1 <= normLen) ? (p + 1) : normLen;
+      } else if (op === 0x68 || op === 0x05 || op === 0x0d || op === 0x15 || op === 0x1d || op === 0x25 || op === 0x2d || op === 0x35 || op === 0x3d || op === 0xa9) {
+        const ilen = has66 ? 2 : 4;
+        pos = (p + ilen <= normLen) ? (p + ilen) : normLen;
+      } else if (op === 0xc2) {
+        pos = (p + 2 <= normLen) ? (p + 2) : normLen;
+      } else if (modrmOps.has(op) && p < normLen) {
+        const modrm = bytes[p];
+        p = consumeModrm(p);
+        if (op === 0x80 || op === 0x83 || op === 0xc0 || op === 0xc1 || op === 0xc6 || op === 0x6b) {
+          p = (p + 1 <= normLen) ? (p + 1) : normLen;
+        } else if (op === 0x81 || op === 0xc7 || op === 0x69) {
+          const ilen = has66 ? 2 : 4;
+          p = (p + ilen <= normLen) ? (p + ilen) : normLen;
+        } else if (op === 0xf6 && (((modrm >>> 3) & 7) <= 1)) {
+          p = (p + 1 <= normLen) ? (p + 1) : normLen;
+        } else if (op === 0xf7 && (((modrm >>> 3) & 7) <= 1)) {
+          const ilen = has66 ? 2 : 4;
+          p = (p + ilen <= normLen) ? (p + ilen) : normLen;
+        }
+        pos = p;
+      } else {
+        pos = p;
+      }
+    }
+    return out;
+  }
+  return bytes.subarray(0, Math.min(32, bytes.length));
+}
+
+export function computeSignatureWindowCRC(bytes, archId, version, offset, length) {
+  if (!(bytes instanceof Uint8Array) || !Number.isInteger(offset) || !Number.isInteger(length) || offset < 0 || length <= 0 || length > 0xffff || offset > bytes.length || length > bytes.length - offset || (version !== 1 && version !== 2)) return null;
+  if (archId !== HEXSIG_ARCH_ARM64 && archId !== HEXSIG_ARCH_X86_64) return null;
+  const chunkSize = version === 1 ? 32 : length;
+  let crc = 0xffff;
+  for (let consumed = 0; consumed < length; consumed += chunkSize) {
+    const part = bytes.subarray(offset + consumed, offset + Math.min(length, consumed + chunkSize));
+    const norm = archId === HEXSIG_ARCH_ARM64
+      ? normalizePrologueBytesForArch(part, archId, part.length, version)
+      : normalizePrologueBytesForHash(part, archId, version, part.length);
+    crc = crc16Ccitt(norm, 0, norm.length, crc);
+  }
+  return crc;
+}

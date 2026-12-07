@@ -8,6 +8,7 @@ import {
   HEXSIG_ENTRY_FLAGS,
   fnv1a64,
   scoreHexSigPair,
+  computeSignatureWindowCRC,
 } from './hex-sig-extractor.js';
 import {
   encodeHsig1Pack,
@@ -282,6 +283,7 @@ export class HexSigIndex {
     }
 
     const candidateIndices = new Set();
+    const windowCrcs = new Map();
 
     for (const variant of [query, query.legacyV1].filter(Boolean)) {
       if (typeof variant.patternHash64 === 'bigint' && variant.patternHash64 !== 0n) {
@@ -380,11 +382,21 @@ export class HexSigIndex {
       // with an empty window. A nonempty window always requires verification.
       const requiresTailCrc = entryTailLen > 0;
       const entryCrc16 = entry.crc16 ?? entry.tailCrc16;
-      const hasQueryCrc = typeof patternQuery?.crc16 === 'number' && Number.isInteger(patternQuery.crc16);
+      let queryCrc = null;
+      if (patternMatched && requiresTailCrc) {
+        const offset = entry.tailOffset;
+        if (query.codeBytes instanceof Uint8Array) {
+          const key = `${archId}:${entryVersion}:${offset}:${entryTailLen}`;
+          if (!windowCrcs.has(key)) windowCrcs.set(key, computeSignatureWindowCRC(query.codeBytes, archId, entryVersion, offset, entryTailLen));
+          queryCrc = windowCrcs.get(key);
+        } else if (patternQuery?.tailOffset === offset && patternQuery?.tailLen === entryTailLen) {
+          queryCrc = patternQuery.crc16;
+        }
+      }
       const crcMatched = patternMatched && (
         !requiresTailCrc
-        || (hasQueryCrc && typeof entryCrc16 === 'number' && Number.isInteger(entryCrc16)
-            && (patternQuery.crc16 & 0xffff) === (entryCrc16 & 0xffff))
+        || (Number.isInteger(queryCrc) && Number.isInteger(entryCrc16)
+            && (queryCrc & 0xffff) === (entryCrc16 & 0xffff))
       );
       const verifiedPatternMatched = patternMatched && crcMatched;
 
