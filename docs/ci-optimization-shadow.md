@@ -54,3 +54,5 @@ Process-local exact-input Clang memo is available in the actual corpus meter beh
 The shadow workflow now runs uncached/cold/warm native and sanitizer suites, byte equality for known generated WASM projections, and exact comparison of G-RECOMPILE report fields over the full 5,000-function corpus. These jobs are not required production gates and intentionally do not share cache across runs. Runner time and cache stats must be inspected before activation.
 
 The advisory plan uses the real registry selector and validates the exact union of selected test identities against the existing lane. It reports executable --shard i/n arguments only when the actual partition satisfies the estimated budget. It still does not alter required check names or the production matrix.
+
+Shadow corpus equality includes one record per corpus function (native status, tier, SHA-256 of exact emitted C and Clang outcome). Native chunk parsing rejects missing, duplicate or foreign indexes. Aggregate metrics alone cannot certify equivalence. Every declared manifest root is mandatory; optional roots must be explicitly modeled in future policy, never silently ignored.

@@ -15,6 +15,8 @@ test('same input at different commits; changed, dirty, untracked or symlink inpu
   git('add','.');git('commit','-qm','first');
   const cfg=()=>({root,head:git('rev-parse','HEAD'),paths:['cpp'],external:[]});
   const first=await manifest(cfg());
+  await assert.rejects(manifest({...cfg(),paths:['cpp','missing']}),/missing required input root/);
+  assert.equal((await manifest({...cfg(),paths:['cpp','cpp/a.h']})).entries.length,1);
   fs.writeFileSync(path.join(root,'README'),'irrelevant');git('add','README');git('commit','-qm','other');
   assert.equal((await manifest(cfg())).inputDigest,first.inputDigest);
   fs.writeFileSync(path.join(root,'cpp','a.h'),'world');

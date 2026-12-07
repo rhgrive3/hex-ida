@@ -104,7 +104,13 @@ jobs:
           CCACHE_DIR: ${{ runner.temp }}/wasm-ccache
         run: |
           set -euo pipefail
-          outputs=(wasm/hex_engine.wasm js/core/hex-engine-wasm.js js/platform/byte-search-wasm.js js/bytesource/string-scan-wasm.js js/symbolic/solver/sat-wasm.js js/core/identity/fnv64-wasm.js)
+          outputs=(wasm/hex_engine.wasm js/core/hex-engine-wasm.js)
+          # Legacy targets are intentionally absent in some source revisions.
+          # If the source exists, both generated projections must be compared.
+          for spec in 'byte_search.c:byte-search:js/platform/byte-search-wasm.js' 'string_scan.c:string-scan:js/bytesource/string-scan-wasm.js' 'sat_solver.c:sat-solver:js/symbolic/solver/sat-wasm.js' 'fnv64.c:fnv64:js/core/identity/fnv64-wasm.js'; do
+            IFS=: read -r src name js <<< "$spec"
+            if [[ -f "wasm/$src" ]]; then outputs+=("wasm/$name.wasm" "$js"); fi
+          done
           unset HEX_CI_CCACHE HEX_CI_SPLIT_WASM
           time node scripts/build-wasm.mjs
           sha256sum "${outputs[@]}" > "$RUNNER_TEMP/wasm-reference.sha256"
@@ -145,13 +151,13 @@ jobs:
           corpus=tools/decompiler/corpus/corpus-v1.json
           sha="$(git rev-parse HEAD)"
           unset HEX_CI_CCACHE HEX_CI_SPLIT_NATIVE HEX_CI_MEMO_CLANG
-          time node tools/decompiler/quality/measure.mjs --corpus "$corpus" --sha "$sha" --out "$RUNNER_TEMP/quality-reference.json" > /dev/null
+          time node tools/decompiler/quality/measure.mjs --function-evidence --corpus "$corpus" --sha "$sha" --out "$RUNNER_TEMP/quality-reference.json" > /dev/null
           export HEX_CI_CCACHE=1 HEX_CI_SPLIT_NATIVE=1 HEX_CI_MEMO_CLANG=1
-          time node tools/decompiler/quality/measure.mjs --corpus "$corpus" --sha "$sha" --out "$RUNNER_TEMP/quality-cold.json" > /dev/null
+          time node tools/decompiler/quality/measure.mjs --function-evidence --corpus "$corpus" --sha "$sha" --out "$RUNNER_TEMP/quality-cold.json" > /dev/null
           ccache --zero-stats
-          time node tools/decompiler/quality/measure.mjs --corpus "$corpus" --sha "$sha" --out "$RUNNER_TEMP/quality-warm.json" > /dev/null
+          time node tools/decompiler/quality/measure.mjs --function-evidence --corpus "$corpus" --sha "$sha" --out "$RUNNER_TEMP/quality-warm.json" > /dev/null
           ccache --show-stats
-          node --input-type=module -e 'import fs from "node:fs"; import assert from "node:assert/strict"; const [a,b,c]=process.argv.slice(1).map(p=>JSON.parse(fs.readFileSync(p,"utf8"))); assert.equal(a.totalFunctions,5000); assert.deepEqual(b,a); assert.deepEqual(c,a);' "$RUNNER_TEMP/quality-reference.json" "$RUNNER_TEMP/quality-cold.json" "$RUNNER_TEMP/quality-warm.json"
+          node --input-type=module -e 'import fs from "node:fs"; import assert from "node:assert/strict"; const [a,b,c]=process.argv.slice(1).map(p=>JSON.parse(fs.readFileSync(p,"utf8"))); assert.equal(a.totalFunctions,5000); assert.equal(a.functionEvidence.length,5000); assert.equal(new Set(a.functionEvidence.map(f=>f.idx)).size,5000); assert.deepEqual(b,a); assert.deepEqual(c,a);' "$RUNNER_TEMP/quality-reference.json" "$RUNNER_TEMP/quality-cold.json" "$RUNNER_TEMP/quality-warm.json"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

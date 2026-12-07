@@ -624,6 +624,8 @@ export function runNativeCorpus({
   const fns = corpus.functions || [];
   const byIdx = new Map();
   if (fns.length === 0) return byIdx;
+  const allIds=fns.map((fn,i)=>fn.idx??i);
+  if(!allIds.every(Number.isSafeInteger)||new Set(allIds).size!==allIds.length)throw Error('invalid or duplicate corpus function index');
 
   const effectiveChunkSize = Math.max(1, Math.floor(Number(chunkSize) || DEFAULT_NATIVE_CHUNK_SIZE));
   for (let offset = 0, chunkIdx = 0; offset < fns.length; offset += effectiveChunkSize, chunkIdx++) {
@@ -659,11 +661,14 @@ export function runNativeCorpus({
         `Native runner failed on chunk ${chunkIdx} (items ${startPos}..${endPos}, idx ${firstFnIdx}..${lastFnIdx}): ${detail}`,
       );
     }
+    const expected = new Set(allIds.slice(offset,offset+slice.length));
     for (const line of r.stdout.split('\n')) {
       if (!line.trim()) continue;
       const rec = JSON.parse(line);
+      if(!expected.delete(rec?.idx)||!Number.isSafeInteger(rec.status)||typeof rec.text!=='string')throw Error('unexpected, duplicate or malformed native result in chunk '+chunkIdx);
       byIdx.set(rec.idx, rec);
     }
+    if(expected.size)throw Error('missing native results in chunk '+chunkIdx);
   }
   return byIdx;
 }
@@ -740,6 +745,7 @@ export async function measureCorpus({
   chunkTimeoutMs = DEFAULT_NATIVE_CHUNK_TIMEOUT_MS,
   concurrency = Math.max(1, Math.min(8, os.cpus().length || 4)),
   commitSha = null,
+  includeFunctionEvidence = false,
 } = {}) {
   let loadedCorpus = corpus;
   let computedCorpusSha256 = null;
@@ -775,6 +781,8 @@ export async function measureCorpus({
   const stratumAccs = new Map();
   const clangJobs = [];
   const functionMetrics = {};
+  const functionEvidence = includeFunctionEvidence ? new Map() : null;
+  if(functionEvidence && resultsByIdx.size!==fns.length)throw Error('incomplete native function evidence');
 
   for (let i = 0; i < fns.length; i++) {
     const fn = fns[i];
@@ -784,6 +792,10 @@ export async function measureCorpus({
     const sAcc = stratumAccs.get(stratum);
 
     const rec = resultsByIdx.get(idx) || { idx, status: -1, text: '' };
+    if(functionEvidence){
+      if(!Number.isSafeInteger(idx)||functionEvidence.has(idx)||!resultsByIdx.has(idx)||rec.idx!==idx||!Number.isSafeInteger(rec.status)||typeof rec.text!=='string')throw Error('invalid native function evidence for '+idx);
+      functionEvidence.set(idx,{idx,status:rec.status,tier:rec.tier??null,textSha256:crypto.createHash('sha256').update(rec.text,'utf8').digest('hex'),clang:null});
+    }
     const statusKey = String(rec.status);
     overallAcc.total++;
     sAcc.total++;
@@ -815,7 +827,7 @@ export async function measureCorpus({
       sAcc.totalLines += m.lines;
 
       if (runClang) {
-        clangJobs.push({ stratum, text });
+        clangJobs.push({ idx, stratum, text });
       }
     }
   }
@@ -833,6 +845,7 @@ export async function measureCorpus({
         if (jobIdx >= clangJobs.length) break;
         const job = clangJobs[jobIdx];
         const res = await (memo ? memo.run(job.text) : clangEval(job.text));
+        if(functionEvidence)functionEvidence.get(job.idx).clang={ok:res.ok,errorKind:res.ok?null:(res.errorKind||'other_error')};
         const sAcc = stratumAccs.get(job.stratum);
         overallAcc.clangCheckedCount++;
         sAcc.clangCheckedCount++;
@@ -867,6 +880,7 @@ export async function measureCorpus({
     overall,
     byStratum,
     functionMetrics,
+    ...(functionEvidence ? {functionEvidence:[...functionEvidence.values()]} : {}),
     errorKinds: overall.errorKinds,
   };
 }
@@ -1155,10 +1169,12 @@ function parseCliArgs(argv) {
     chunkSize: undefined,
     chunkTimeoutMs: undefined,
     commitSha: null,
+    includeFunctionEvidence: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--clang') opts.runClang = true;
+    if (a === '--function-evidence') opts.includeFunctionEvidence = true;
+    else if (a === '--clang') opts.runClang = true;
     else if (a === '--no-clang') opts.noClang = true;
     else if (a === '--corpus') opts.corpusPath = path.resolve(argv[++i]);
     else if (a === '--native-bin') opts.nativeBin = path.resolve(argv[++i]);
@@ -1193,6 +1209,7 @@ if (isMain) {
       chunkSize: opts.chunkSize,
       chunkTimeoutMs: opts.chunkTimeoutMs,
       commitSha: opts.commitSha,
+      includeFunctionEvidence: opts.includeFunctionEvidence,
     });
     if (opts.outPath) {
       writeJsonAtomic(opts.outPath, report);

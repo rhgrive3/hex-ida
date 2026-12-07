@@ -30,6 +30,7 @@ export async function manifest({root,head,paths,external}){
   const inScope=p=>roots.some(x=>p===x||p.startsWith(x+'/'));
   const selected=rows.filter(x=>inScope(x.path));
   if(!selected.length)throw Error('empty selection');
+  for(const required of roots)if(!selected.some(e=>e.path===required||e.path.startsWith(required+'/')))throw Error('missing required input root: '+required);
   const entries=[];
   for(const row of selected){
     if(!['100644','100755'].includes(row.mode))throw Error('symlink or gitlink requires explicit closure: '+row.path);
