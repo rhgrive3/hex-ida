@@ -1658,6 +1658,47 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
   }
 }
 
+static void test_hidden_locals_do_not_exhaust_global_externs() {
+  static uint8_t buf[512 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  const CType ptr = CType::ptr_to(CType::void_t());
+  CDecl locals[256];
+  char hidden_names[256][24];
+  char global_names[256][24];
+  for (unsigned i = 0; i < 256u; ++i) {
+    std::snprintf(hidden_names[i], sizeof(hidden_names[i]), "hidden_%u", i);
+    std::snprintf(global_names[i], sizeof(global_names[i]), "unk_%x", i + 1u);
+    locals[i] = b.make_decl(hex::StringView(hidden_names[i], std::strlen(hidden_names[i])), ptr,
+        b.make_var(hex::StringView(global_names[i], std::strlen(global_names[i])), ptr));
+  }
+  CStmt* body[1] = {b.make_return(b.make_var("unk_1000", ptr))};
+  CFuncAst fn{};
+  fn.name = "uses_visible_global";
+  fn.ret_type = ptr;
+  fn.locals = locals;
+  fn.local_count = 256u;
+  fn.body = b.make_block(body, 1u);
+  CPrinterOptions opts;
+  opts.emit_decls_at_top = false;
+  opts.emit_unk_extern_decls = true;
+  const auto out = print_c_function(arena, fn, opts);
+  assert(out.ok && !out.truncated);
+  assert(contains(out.text, "extern unsigned char unk_1000[];"));
+  assert(!contains(out.text, "extern unsigned char unk_1[];"));
+  assert(!contains(out.text, "hidden_0"));
+  assert(check_c_syntax_gnu11(out.text));
+
+  fn.local_count = 1u;
+  opts.emit_decls_at_top = true;
+  const auto shown = print_c_function(arena, fn, opts);
+  assert(shown.ok && !shown.truncated);
+  assert(contains(shown.text, "extern unsigned char unk_1[];\nextern unsigned char unk_1000[];"));
+  assert(contains(shown.text, "hidden_0"));
+  assert(check_c_syntax_gnu11(shown.text));
+}
+
 int main() {
   // Aggregate widths must not truncate to 8 bits.
   static_assert(CType::custom(hex::StringView("ret"), 192u).width_bits == 192u);
@@ -1668,6 +1709,7 @@ int main() {
   test_decl_aggregation_indent_and_linemap();
   test_two_run_byte_determinism();
   test_unk_extern_decls_sorted_by_address();
+  test_hidden_locals_do_not_exhaust_global_externs();
   test_truncation_and_exact_fit_boundaries();
   test_tight_arena_1mib_truncation_no_nul_realloc_oom();
   test_max_text_bytes_uint32_max_and_real_oom();

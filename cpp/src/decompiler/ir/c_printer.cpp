@@ -1495,7 +1495,7 @@ class CPrinter {
     const bool allow_unk = opts_.emit_unk_extern_decls;
     const bool allow_g = opts_.emit_g_extern_decls;
     ExprVisitGuard unk_guard;
-    for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
+    for (uint32_t i = 0u; opts_.emit_decls_at_top && func.locals && i < func.local_count; ++i) {
       collect_unk_expr(set, unk_guard, func, func.locals[i].init, 0u, allow_unk, allow_g);
     }
     collect_unk_stmt(set, unk_guard, func, func.body, 0u, allow_unk, allow_g);
