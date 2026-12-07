@@ -270,3 +270,128 @@ test('C11 pragma pack(show) is a no-op alongside labeled push/pop', async () => 
   assert.equal(parsed.structs.get('RestoredShow').layoutState, 'defined');
   assert.equal(parsed.structs.get('RestoredShow').size, 8);
 });
+
+test('AAPCS64/Darwin/Swift return classification fails closed on invalid or contradictory HFA/HVA metadata', async () => {
+  const {
+    AAPCS64_ABI,
+    classifyAAPCS64CallReturn,
+    classifyAAPCS64FunctionReturn,
+  } = await import('../js/targets/abi/aapcs64-core.js');
+  const {
+    DARWIN_ARM64_ABI,
+    DARWIN_SWIFT_ARM64_ABI,
+  } = await import('../js/targets/abi/darwin-arm64.js');
+
+  const dbl = (byteOffset) => ({ type: 'double', bits: 64, bytes: 8, byteOffset, alignment: 8 });
+  const conflicting16 = {
+    returnType: 'struct Pair',
+    returnBits: 128,
+    bytes: 16,
+    hfa: true,
+    returnAggregate: { hfa: false, bytes: 16, bits: 128, members: [dbl(0), dbl(8)] },
+  };
+  for (const res of [
+    AAPCS64_ABI.classifyCallReturn({ callPrototype: conflicting16 }),
+    AAPCS64_ABI.classifyFunctionReturn({ functionPrototype: conflicting16 }),
+    DARWIN_ARM64_ABI.classifyCallReturn({ callPrototype: conflicting16 }),
+    DARWIN_ARM64_ABI.classifyFunctionReturn({ functionPrototype: conflicting16 }),
+    DARWIN_SWIFT_ARM64_ABI.classifyCallReturn({ callPrototype: conflicting16 }),
+  ]) {
+    assert.equal(res.partial, true);
+    assert.equal(res.abiClass, 'aggregate-metadata-unproven');
+    assert.equal(res.reason, 'aapcs64-return-hfa-hva-metadata-invalid');
+    assert.equal(res.reg, null);
+    assert.deepEqual(res.regs, []);
+  }
+
+  const swift24 = {
+    returnType: 'struct Triple',
+    returnBits: 192,
+    bytes: 24,
+    hfa: true,
+    swiftThrows: true,
+    returnAggregate: { hfa: false, bytes: 24, bits: 192, members: [dbl(0), dbl(8), dbl(16)] },
+  };
+  const swiftRes = DARWIN_SWIFT_ARM64_ABI.classifyCallReturn({ callPrototype: swift24 });
+  assert.equal(swiftRes.partial, true);
+  assert.equal(swiftRes.abiClass, 'aggregate-metadata-unproven');
+  assert.equal(swiftRes.reason, 'aapcs64-return-hfa-hva-metadata-invalid');
+  assert.equal(swiftRes.indirect, undefined);
+  assert.equal(swiftRes.swiftThrows, true);
+  assert.equal(swiftRes.swiftErrorReg, 'x21');
+
+  const bogusAndPadded = [
+    { returnType: 'struct Bogus', returnBits: 128, bytes: 16, hfa: 'bogus', returnAggregate: { bytes: 16, bits: 128, members: [dbl(0), dbl(8)] } },
+    {
+      returnType: 'struct PaddedBad',
+      returnBits: 128,
+      hfa: 'bogus',
+      returnAggregate: {
+        bits: 128, bytes: 24,
+        members: [{ type: 'uint64_t', bits: 64, bytes: 8, byteOffset: 0, alignment: 8 }, { type: 'uint64_t', bits: 64, bytes: 8, byteOffset: 16, alignment: 8 }],
+        padding: [{ byteOffset: 8, bytes: 8 }],
+      },
+    },
+  ];
+  for (const proto of bogusAndPadded) {
+    for (const res of [
+      classifyAAPCS64CallReturn({ callPrototype: proto }),
+      classifyAAPCS64FunctionReturn({ functionPrototype: proto }),
+    ]) {
+      assert.equal(res.partial, true);
+      assert.equal(res.abiClass, 'aggregate-metadata-unproven');
+      assert.equal(res.reason, 'aapcs64-return-hfa-hva-metadata-invalid');
+    }
+  }
+});
+
+test('AAPCS64 and Darwin HFA stack spills inherit member-derived over-alignment and fail closed on Darwin >16B', async () => {
+  const { AAPCS64_ABI } = await import('../js/targets/abi/aapcs64-core.js');
+  const { DARWIN_ARM64_ABI } = await import('../js/targets/abi/darwin-arm64.js');
+
+  const eightDoubles = Array.from({ length: 8 }, () => ({ type: 'double', bits: 64, bytes: 8 }));
+  const eightInts = Array.from({ length: 8 }, () => ({ type: 'uint64_t', bits: 64, bytes: 8 }));
+  const leadStack = { type: 'uint64_t', bits: 64, bytes: 8 };
+
+  const hfaAlign16 = {
+    type: 'struct AlignedHfa16',
+    hfa: true,
+    bits: 128,
+    bytes: 16,
+    members: [
+      { type: 'double', bits: 64, bytes: 8, byteOffset: 0, alignment: 16 },
+      { type: 'double', bits: 64, bytes: 8, byteOffset: 8, alignment: 8 },
+    ],
+  };
+  const hfaAlign32 = {
+    type: 'struct AlignedHfa32',
+    hfa: true,
+    bits: 256,
+    bytes: 32,
+    members: [
+      { type: 'double', bits: 64, bytes: 8, byteOffset: 0, alignment: 32 },
+      { type: 'double', bits: 64, bytes: 8, byteOffset: 8, alignment: 8 },
+      { type: 'double', bits: 64, bytes: 8, byteOffset: 16, alignment: 8 },
+      { type: 'double', bits: 64, bytes: 8, byteOffset: 24, alignment: 8 },
+    ],
+  };
+
+  const aapcs16 = AAPCS64_ABI.classifyArguments({ callPrototype: { args: [...eightDoubles, ...eightInts, leadStack, hfaAlign16] } });
+  const aapcsSpilled = aapcs16.arguments[17];
+  assert.equal(aapcs16.partial, false);
+  assert.equal(aapcsSpilled.location, 'stack');
+  assert.equal(aapcsSpilled.offset, 16);
+  assert.equal(aapcsSpilled.alignment, 16);
+
+  const darwin16 = DARWIN_ARM64_ABI.classifyArguments({ callPrototype: { args: [...eightDoubles, ...eightInts, leadStack, hfaAlign16] } });
+  const darwinSpilled = darwin16.arguments[17];
+  assert.equal(darwin16.partial, false);
+  assert.equal(darwinSpilled.location, 'stack');
+  assert.equal(darwinSpilled.offset, 16);
+  assert.equal(darwinSpilled.alignmentBytes, 16);
+
+  const darwin32 = DARWIN_ARM64_ABI.classifyArguments({ callPrototype: { args: [...eightDoubles, ...eightInts, leadStack, hfaAlign32] } });
+  assert.equal(darwin32.partial, true);
+  assert.equal(darwin32.arguments[17].location, 'unknown');
+  assert.equal(darwin32.arguments[17].reason, 'darwin-arm64-stack-overalignment-not-proven');
+});

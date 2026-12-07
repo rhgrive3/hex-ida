@@ -2108,6 +2108,16 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     return;
   }
 
+  if (!is_ptr && (ret.is_hfa == TriBool::INVALID || ret.is_hva == TriBool::INVALID)) {
+    out.is_void = false;
+    out.bits = return_bits;
+    out.aggregate = aggregate;
+    out.partial = true;
+    out.abi_class = AbiClass::AGGREGATE_METADATA_UNPROVEN;
+    out.reason = "aapcs64-return-hfa-hva-metadata-invalid";
+    return;
+  }
+
   if (aggregate && layout.valid && layout.bytes > ceil_div(return_bits, 8u)) {
     if (layout.bytes > 16u) {
       make_indirect_return(out, 64u);
@@ -2120,16 +2130,6 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     out.partial = true;
     out.abi_class = AbiClass::AGGREGATE_PADDING_REGISTER_LAYOUT_UNPROVEN;
     out.reason = "aapcs64-padded-aggregate-return-layout-not-represented";
-    return;
-  }
-
-  if (!is_ptr && (ret.is_hfa == TriBool::INVALID || ret.is_hva == TriBool::INVALID)) {
-    out.is_void = false;
-    out.bits = return_bits;
-    out.aggregate = aggregate;
-    out.partial = true;
-    out.abi_class = AbiClass::AGGREGATE_METADATA_UNPROVEN;
-    out.reason = "aapcs64-return-hfa-hva-metadata-invalid";
     return;
   }
 

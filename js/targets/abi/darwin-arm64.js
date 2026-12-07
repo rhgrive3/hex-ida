@@ -486,7 +486,7 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
     }
 
     const naturalStackAlignmentBytes = c.homogeneous
-      ? Math.max(c.elementBytes ?? 1, c.explicitAlignmentBytes ?? 0)
+      ? Math.max(c.elementBytes ?? 1, c.explicitAlignmentBytes ?? 0, c.aggregateLayout?.maxMemberAlignment ?? 0)
       : (c.aggregate ? Math.max(8, c.alignmentBytes) : c.alignmentBytes);
     /* Apple ARM64 fixed stack arguments use compact natural alignment, but
      * the anonymous variadic area follows the Stage C word-slot cursor.  Once
@@ -902,6 +902,10 @@ function classifySwiftMultiRegReturn(proto, opts = {}, baseReturn) {
   const explicitNonAggregate = protoRetAgg === false || optsRetAgg === false;
   const isAggregate = !explicitNonAggregate
     && (Boolean(protoRetAgg || optsRetAgg) || proto?.aggregate === true || opts?.aggregate === true || retClassNorm === 'aggregate' || retClassNorm === 'tuple');
+  if (baseReturn?.partial === true && baseReturn?.abiClass === 'aggregate-metadata-unproven') {
+    if (throwsError) return { ...baseReturn, swiftThrows:true, swiftErrorReg:'x21' };
+    return baseReturn;
+  }
   if (isHomogeneousFpOrVec) {
     if (baseReturn && throwsError) return { ...baseReturn, swiftThrows:true, swiftErrorReg:'x21' };
     return baseReturn;

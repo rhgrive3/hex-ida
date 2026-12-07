@@ -1568,6 +1568,42 @@ int main() {
       assert(r_nl.partial != 0u);
       assert(r_nl.reg_count == 0u && r_nl.piece_count == 0u);
       assert(!r_nl.indirect);
+
+      // Padded >16B aggregate (bits=128, bytes=24 with 8B internal padding) with TriBool::INVALID
+      // must fail closed before the >16B padded indirect-return path across all 3 variants.
+      hex::abi::MemberDesc padded_mems[2]{};
+      padded_mems[0].type_name = "uint64_t";
+      padded_mems[0].bits = 64u;
+      padded_mems[0].bytes = 8u;
+      padded_mems[0].byte_offset = 0u;
+      padded_mems[0].alignment = 8u;
+      padded_mems[1].type_name = "uint64_t";
+      padded_mems[1].bits = 64u;
+      padded_mems[1].bytes = 8u;
+      padded_mems[1].byte_offset = 16u;
+      padded_mems[1].alignment = 8u;
+      hex::abi::PaddingSpan pad{8u, 8u};
+      hex::abi::TypeDesc padded_bad = bad_ret;
+      padded_bad.bits = 128u;
+      padded_bad.bytes = 24u;
+      padded_bad.members = padded_mems;
+      padded_bad.member_count = 2u;
+      padded_bad.padding = &pad;
+      padded_bad.padding_count = 1u;
+      hex::abi::CallPrototype proto_pad{};
+      proto_pad.ret = padded_bad;
+      proto_pad.has_return = true;
+      for (const auto variant : {hex::abi::Arm64AbiVariant::AAPCS64,
+                                 hex::abi::Arm64AbiVariant::DARWIN_ARM64,
+                                 hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+        hex::abi::ClassifiedReturn r_pad{};
+        hex::abi::classify_call_return(variant, proto_pad, r_pad);
+        assert(r_pad.partial != 0u);
+        assert(r_pad.abi_class == hex::abi::AbiClass::AGGREGATE_METADATA_UNPROVEN);
+        assert(r_pad.reason && std::string(r_pad.reason) == "aapcs64-return-hfa-hva-metadata-invalid");
+        assert(r_pad.reg_count == 0u && r_pad.piece_count == 0u);
+        assert(!r_pad.indirect);
+      }
     }
   }
   test_recursive_hfa_hva_flattening();

@@ -177,9 +177,12 @@ function parameterAbiClass(param, options = {}) {
   const declaredAlignment = homogeneous || aggregate ? aggregateAlignmentEvidence(param)
     : Number(param?.alignment ?? param?.align ?? param?.alignmentBytes);
   const alignmentInvalid = (homogeneous || aggregate) && declaredAlignment === null;
+  const layoutMaxMemberAlignment = layoutEvidence?.maxMemberAlignment ?? 0;
   const alignment = Number.isFinite(declaredAlignment) && declaredAlignment > 0
     ? Math.min(16, Math.max(1, Math.floor(declaredAlignment)))
-    : wideIntegral ? 16 : 8;
+    : layoutMaxMemberAlignment > 0
+      ? Math.min(16, Math.max(8, layoutMaxMemberAlignment))
+      : wideIntegral ? 16 : 8;
   const mayContainPointers = param?.mayContainPointers === true || param?.containsPointers === true;
   return {
     pointer, hfa, hva, homogeneous, homogeneousLayoutProven, aggregateLayoutProven, vector, aggregate, fp,
@@ -496,6 +499,7 @@ function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, co
   const returnAggregate = nestedRecord(proto?.returnAggregate) ? proto.returnAggregate : null;
   const hfaMeta = aggregateBoolean(proto, 'hfa');
   const hvaMeta = aggregateBoolean(proto, 'hva');
+  if (hfaMeta.value === null || hvaMeta.value === null) return { invalid:true, metadataInvalid:true };
   const homogeneous = hfaMeta.value === true || hvaMeta.value === true
     || cls.includes('hfa') || cls.includes('hva') || cls.includes('homogeneous');
   if (complexType !== null) {
@@ -633,6 +637,14 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
     return { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true,
       reason:'aapcs64-aggregate-return-size-not-proven' };
   }
+  if (!isPointer) {
+    const hfaMeta = aggregateBoolean(proto, 'hfa');
+    const hvaMeta = aggregateBoolean(proto, 'hva');
+    if (hfaMeta.value === null || hvaMeta.value === null) {
+      return { reg:null, regs:[], bits:returnBits, aggregate, partial:true,
+        abiClass:'aggregate-metadata-unproven', reason:'aapcs64-return-hfa-hva-metadata-invalid' };
+    }
+  }
   // Direct register-return pieces currently describe payload lanes, not a
   // padding-only lane.  Refuse a padded aggregate return rather than
   // collapsing its physical extent to the logical width.
@@ -643,6 +655,10 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
   }
   if (returnBits == null) return null;
   const homogeneous = !isPointer ? homogeneousReturnInfo(proto, cls, returnBits, aggregateLayout, isComplex ? type : null, opts?.longDoubleBits === 64 ? 64 : 128) : null;
+  if (homogeneous?.metadataInvalid) {
+    return { reg:null, regs:[], bits:returnBits, aggregate, partial:true,
+      abiClass:'aggregate-metadata-unproven', reason:'aapcs64-return-hfa-hva-metadata-invalid' };
+  }
   if (homogeneous?.invalid) return { reg:null, regs:[], bits:returnBits, aggregate:true, partial:true, reason:'aapcs64-homogeneous-return-layout-not-proven' };
   if (homogeneous) {
     const pieces = homogeneousReturnPieces(homogeneous);
@@ -717,6 +733,14 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
     return { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true,
       reason:'aapcs64-aggregate-return-size-not-proven' };
   }
+  if (!isPointer) {
+    const hfaMeta = aggregateBoolean(proto, 'hfa');
+    const hvaMeta = aggregateBoolean(proto, 'hva');
+    if (hfaMeta.value === null || hvaMeta.value === null) {
+      return { reg:null, regs:[], bits:returnBits, aggregate, partial:true,
+        abiClass:'aggregate-metadata-unproven', reason:'aapcs64-return-hfa-hva-metadata-invalid' };
+    }
+  }
   if (aggregate && aggregateLayout?.bytes > Math.ceil(returnBits / 8)) {
     if (aggregateLayout.bytes > 16) return indirectReturnResult(pointerBits);
     return { reg:null, regs:[], bits:returnBits, bytes:aggregateLayout.bytes, aggregate:true, partial:true,
@@ -724,6 +748,10 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
   }
   if (returnBits == null) return null;
   const homogeneous = !isPointer ? homogeneousReturnInfo(proto, cls, returnBits, aggregateLayout, isComplex ? type : null, opts?.longDoubleBits === 64 ? 64 : 128) : null;
+  if (homogeneous?.metadataInvalid) {
+    return { reg:null, regs:[], bits:returnBits, aggregate, partial:true,
+      abiClass:'aggregate-metadata-unproven', reason:'aapcs64-return-hfa-hva-metadata-invalid' };
+  }
   if (homogeneous?.invalid) return { reg:null, regs:[], bits:returnBits, aggregate:true, partial:true, reason:'aapcs64-homogeneous-return-layout-not-proven' };
   if (homogeneous) {
     const pieces = homogeneousReturnPieces(homogeneous);

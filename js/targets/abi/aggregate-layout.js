@@ -415,14 +415,16 @@ function canonicalAggregateLayoutWithAlign(parameter, depth = 0, allowLegacyHomo
   if (paramAlignNum != null && (totalBytes % paramAlignNum !== 0 ||
       ((!allowLegacyHomogeneousPlacementAlignment || depth > 0) && maxMemberAlignment > paramAlignNum))) return null;
 
+  const effectiveMaxMemberAlignment = Math.max(maxMemberAlignment, paramAlignNum ?? 0);
   return {
     layout: Object.freeze({
       bits,
       bytes:totalBytes,
       members:Object.freeze(normalizedMembers),
       padding:Object.freeze(paddings),
+      maxMemberAlignment:effectiveMaxMemberAlignment,
     }),
-    maxMemberAlignment: Math.max(maxMemberAlignment, paramAlignNum ?? 0),
+    maxMemberAlignment: effectiveMaxMemberAlignment,
   };
 }
 
