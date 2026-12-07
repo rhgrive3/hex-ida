@@ -153,9 +153,12 @@ function parameterClass(param) {
       }
       complexExplicitAlign = rawA;
     }
+    const naturalAlign = complexElemBits / 8;
+    if (complexExplicitAlign != null && complexExplicitAlign < naturalAlign) {
+      complexAlignValid = false;
+    }
     if (complexAlignValid && widthMatches && (hasExplicitBits || hasExplicitBytes) && !aggregateMetadataInvalid
       && !(hfaMeta.present && !hfaMeta.value) && hvaMeta.value !== true && !cls.includes('hva')) {
-      const naturalAlign = complexElemBits / 8;
       const effectiveAlign = complexExplicitAlign != null ? Math.max(naturalAlign, complexExplicitAlign) : naturalAlign;
       return {
         pointer: false,

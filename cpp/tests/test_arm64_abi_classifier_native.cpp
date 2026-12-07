@@ -1202,6 +1202,41 @@ void test_r4_abi_classifier_regressions() {
     classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
     assert(out.partial && out.src_count == 0u);
   }
+
+  // 6. R6 regression: reference-to-vector (`float32x4_t &`) and non-vector struct (`struct my_x4_t`)
+  //    must NEVER pass is_vec_leaf_type as HVA
+  for (const char* bad_vec : {"float32x4_t &", "struct my_x4_t", "float32x4_t[1]"}) {
+    MemberDesc mems[2]{};
+    const uint32_t bits = (bad_vec[11] == '[') ? 128u : 64u;
+    const uint32_t bytes = bits / 8u;
+    mems[0].bits = bits; mems[0].bytes = bytes; mems[0].byte_offset = 0u; mems[0].alignment = bytes; mems[0].type_name = bad_vec;
+    mems[1].bits = bits; mems[1].bytes = bytes; mems[1].byte_offset = bytes; mems[1].alignment = bytes; mems[1].type_name = bad_vec;
+    TypeDesc td{};
+    td.type_name = "struct BadVecLeaf";
+    td.bits = bits * 2u; td.bytes = bytes * 2u; td.alignment = bytes;
+    td.is_hva = TriBool::TRUE_VAL;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.partial && out.src_count == 0u);
+  }
+
+  // 7. R6 regression: cv-qualified legitimate 128-bit NEON leaf (`const float32x4_t`) still passes HVA
+  {
+    MemberDesc mems[2]{};
+    mems[0].bits = 128u; mems[0].bytes = 16u; mems[0].byte_offset = 0u; mems[0].alignment = 16u; mems[0].type_name = "const float32x4_t";
+    mems[1].bits = 128u; mems[1].bytes = 16u; mems[1].byte_offset = 16u; mems[1].alignment = 16u; mems[1].type_name = "float32x4_t const";
+    TypeDesc td{};
+    td.type_name = "struct ValidVecPair";
+    td.bits = 256u; td.bytes = 32u; td.alignment = 16u;
+    td.is_hva = TriBool::TRUE_VAL;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(!out.partial && out.src_count == 2u && out.srcs[0].abi_class == AbiClass::HVA);
+  }
 }
 
 }  // namespace

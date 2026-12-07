@@ -343,7 +343,6 @@ function canonicalAggregateLayoutWithAlign(parameter, depth = 0) {
   const spans = [];
   let memberBitsTotal = 0;
   let maxMemberAlignment = 0;
-  let maxNestedAlignment = 0;
   for (let index = 0; index < members.length; index += 1) {
     const member = members[index];
     if (!record(member)) return null;
@@ -379,9 +378,6 @@ function canonicalAggregateLayoutWithAlign(parameter, depth = 0) {
       if (subRes.maxMemberAlignment > effectiveMemberAlign) {
         effectiveMemberAlign = subRes.maxMemberAlignment;
       }
-      if (effectiveMemberAlign > maxNestedAlignment) {
-        maxNestedAlignment = effectiveMemberAlign;
-      }
     }
     if (effectiveMemberAlign > maxMemberAlignment) {
       maxMemberAlignment = effectiveMemberAlign;
@@ -409,8 +405,7 @@ function canonicalAggregateLayoutWithAlign(parameter, depth = 0) {
   }
   if (cursor !== totalBytes) return null;
   if (memberBitsTotal > bits) return null;
-  const checkAlign = depth > 0 ? maxMemberAlignment : maxNestedAlignment;
-  if (paramAlignNum != null && checkAlign > paramAlignNum) return null;
+  if (paramAlignNum != null && maxMemberAlignment > paramAlignNum) return null;
 
   return {
     layout: Object.freeze({

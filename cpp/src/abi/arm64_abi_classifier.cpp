@@ -618,12 +618,55 @@ inline bool is_vec_leaf_type(const MemberDesc& m) {
   if (m.bytes > 0u && m.bytes * 8u != m.bits) return false;
   if (!m.type_name) return false;
   if (has_pointer_spelling(m.type_name, "")) return false;
-  return str_contains_ci(m.type_name, "x2_t") ||
-         str_contains_ci(m.type_name, "x4_t") ||
-         str_contains_ci(m.type_name, "x8_t") ||
-         str_contains_ci(m.type_name, "x16_t") ||
-         str_contains_ci(m.type_name, "vector") ||
-         str_contains_ci(m.type_name, "simd");
+  const char* p = nullptr;
+  size_t len = 0u;
+  if (!strip_type_qualifiers_span(m.type_name, p, len)) return false;
+  for (size_t i = 0u; i < len; ++i) {
+    const char c = p[i];
+    if (c == '&' || c == '[' || c == ']' || c == '(' || c == ')' ||
+        c == '*' || c == ' ' || c == '\t' || c == '
+' || c == '\n' || c == '\r') {
+      return false;
+    }
+  }
+  if (m.bits == 64u) {
+    return span_eq_ci(p, len, "int8x8_t") || span_eq_ci(p, len, "uint8x8_t") ||
+           span_eq_ci(p, len, "poly8x8_t") ||
+           span_eq_ci(p, len, "int16x4_t") || span_eq_ci(p, len, "uint16x4_t") ||
+           span_eq_ci(p, len, "poly16x4_t") || span_eq_ci(p, len, "float16x4_t") ||
+           span_eq_ci(p, len, "bfloat16x4_t") ||
+           span_eq_ci(p, len, "int32x2_t") || span_eq_ci(p, len, "uint32x2_t") ||
+           span_eq_ci(p, len, "float32x2_t") ||
+           span_eq_ci(p, len, "int64x1_t") || span_eq_ci(p, len, "uint64x1_t") ||
+           span_eq_ci(p, len, "float64x1_t") || span_eq_ci(p, len, "poly64x1_t") ||
+           span_eq_ci(p, len, "simd_char8") || span_eq_ci(p, len, "simd_uchar8") ||
+           span_eq_ci(p, len, "simd_short4") || span_eq_ci(p, len, "simd_ushort4") ||
+           span_eq_ci(p, len, "simd_half4") || span_eq_ci(p, len, "simd_int2") ||
+           span_eq_ci(p, len, "simd_uint2") || span_eq_ci(p, len, "simd_float2") ||
+           span_eq_ci(p, len, "simd_long1") || span_eq_ci(p, len, "simd_ulong1") ||
+           span_eq_ci(p, len, "simd_double1") ||
+           span_eq_ci(p, len, "v64") || span_eq_ci(p, len, "vec64") ||
+           span_eq_ci(p, len, "vector64") || span_eq_ci(p, len, "__simd64_t");
+  }
+  // m.bits == 128u
+  return span_eq_ci(p, len, "int8x16_t") || span_eq_ci(p, len, "uint8x16_t") ||
+         span_eq_ci(p, len, "poly8x16_t") ||
+         span_eq_ci(p, len, "int16x8_t") || span_eq_ci(p, len, "uint16x8_t") ||
+         span_eq_ci(p, len, "poly16x8_t") || span_eq_ci(p, len, "float16x8_t") ||
+         span_eq_ci(p, len, "bfloat16x8_t") ||
+         span_eq_ci(p, len, "int32x4_t") || span_eq_ci(p, len, "uint32x4_t") ||
+         span_eq_ci(p, len, "float32x4_t") ||
+         span_eq_ci(p, len, "int64x2_t") || span_eq_ci(p, len, "uint64x2_t") ||
+         span_eq_ci(p, len, "float64x2_t") || span_eq_ci(p, len, "poly64x2_t") ||
+         span_eq_ci(p, len, "simd_char16") || span_eq_ci(p, len, "simd_uchar16") ||
+         span_eq_ci(p, len, "simd_short8") || span_eq_ci(p, len, "simd_ushort8") ||
+         span_eq_ci(p, len, "simd_half8") || span_eq_ci(p, len, "simd_int4") ||
+         span_eq_ci(p, len, "simd_uint4") || span_eq_ci(p, len, "simd_float4") ||
+         span_eq_ci(p, len, "simd_long2") || span_eq_ci(p, len, "simd_ulong2") ||
+         span_eq_ci(p, len, "simd_double2") ||
+         span_eq_ci(p, len, "v128") || span_eq_ci(p, len, "vec128") ||
+         span_eq_ci(p, len, "vector128") || span_eq_ci(p, len, "__n128") ||
+         span_eq_ci(p, len, "__simd128_t");
 }
 
 inline void push_src(ClassifiedCallArgs& out, const AbiRegSrc& src) {
