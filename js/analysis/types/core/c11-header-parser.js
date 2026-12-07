@@ -372,11 +372,8 @@ function isTargetPredefinedMacro(name) {
   return false;
 }
 
-function buildPredefinedMacroConfig(options = {}) {
+function resolveTargetAbi(options) {
   const abiInput = { ...(options.abi || {}), ...(options.abiAdapter || {}) };
-  const rawPtrSize = options.pointerSize ?? options.ptrSize ?? abiInput.pointerSize ?? abiInput.ptrSize ?? DEFAULT_ABI_ADAPTER.ptrSize;
-  const ptrSize = Number(rawPtrSize) === 4 ? 4 : 8;
-  const explicitLongSize = options.longSize ?? abiInput.longSize;
 
   const normalizeHint = (vals) => vals
     .filter(Boolean)
@@ -409,7 +406,7 @@ function buildPredefinedMacroConfig(options = {}) {
   let osKind = null;
   if (/\b(?:apple|darwin|macos|macosx|osx|ios|ipados|tvos|watchos|visionos|maccatalyst)\b/.test(targetHint)) {
     osKind = 'apple';
-  } else if (/\b(?:win64|win32|windows|msvc|mingw|cygwin)\b/.test(targetHint)) {
+  } else if (/\b(?:win64|win32|windows|msvc|mingw(?:32|64)?|cygwin)\b/.test(targetHint)) {
     osKind = 'windows';
   } else if (/\b(?:linux|android|gnu|musl)\b/.test(targetHint)) {
     osKind = 'linux';
@@ -432,10 +429,27 @@ function buildPredefinedMacroConfig(options = {}) {
     archKind = 'arm';
   }
 
+  const narrowArch = archKind === 'x86' || archKind === 'arm' || archKind === 'riscv32';
+  const rawPtrSize = options.pointerSize ?? options.ptrSize ?? abiInput.pointerSize ?? abiInput.ptrSize;
+  const ptrSize = rawPtrSize == null
+    ? (narrowArch ? 4 : DEFAULT_ABI_ADAPTER.ptrSize)
+    : (Number(rawPtrSize) === 4 ? 4 : 8);
+  const explicitLongSize = options.longSize ?? abiInput.longSize;
+  // Native Windows uses LLP64; 64-bit Cygwin keeps the LP64 data model.
+  const nativeWindows = osKind === 'windows' && !/\bcygwin\b/.test(targetHint);
   const longSize = explicitLongSize != null
     ? Number(explicitLongSize)
-    : (ptrSize === 4 || osKind === 'windows' ? 4 : DEFAULT_ABI_ADAPTER.longSize);
+    : (ptrSize === 4 || nativeWindows ? 4 : DEFAULT_ABI_ADAPTER.longSize);
+  const abi = {
+    ...DEFAULT_ABI_ADAPTER, ...abiInput,
+    ptrSize, ptrAlign: abiInput.ptrAlign ?? ptrSize,
+    longSize, longAlign: abiInput.longAlign ?? longSize,
+  };
+  return { abi, osKind, archKind, targetHint };
+}
 
+function buildPredefinedMacroConfig(options = {}) {
+  const { abi: { ptrSize, longSize }, osKind, archKind, targetHint } = resolveTargetAbi(options);
   const definedMacros = new Set(['__STDC__', '__STDC_VERSION__']);
   const macroBodies = new Map([['__STDC__', '1'], ['__STDC_VERSION__', '201112']]);
   const definitelyUndefined = new Set(['__cplusplus']);
@@ -455,7 +469,7 @@ function buildPredefinedMacroConfig(options = {}) {
   defineMacro('__SIZEOF_LONG__', String(longSize));
   defineMacro('__SIZEOF_INT__', '4');
 
-  if (ptrSize === 8 && longSize === 8 && osKind !== 'windows') {
+  if (ptrSize === 8 && longSize === 8) {
     defineMacro('__LP64__', '1');
     defineMacro('_LP64', '1');
     for (const m of ['__ILP32__', '_ILP32', '__LLP64__', '__i386__', '__i386', '_M_IX86', '__arm__', '_M_ARM']) {
@@ -504,13 +518,13 @@ function buildPredefinedMacroConfig(options = {}) {
       undefineMacro('WIN64');
     }
     if (/\bmsvc\b/.test(targetHint)) defineMacro('_MSC_VER', '1930');
-    if (/\bmingw\b/.test(targetHint)) {
+    if (/\bmingw(?:32|64)?\b/.test(targetHint)) {
       defineMacro('__MINGW32__', '1');
       if (ptrSize === 8) defineMacro('__MINGW64__', '1');
     }
     for (const m of [
       '__APPLE__', '__MACH__', '__linux__', '__linux', 'linux', '__unix__', '__unix', 'unix',
-      '__ANDROID__', '__FreeBSD__', '__OpenBSD__', '__NetBSD__', '__LP64__', '_LP64',
+      '__ANDROID__', '__FreeBSD__', '__OpenBSD__', '__NetBSD__',
     ]) undefineMacro(m);
   } else if (osKind === 'other-non-apple') {
     for (const m of [
@@ -1097,20 +1111,9 @@ const TYPE_SPEC_KEYWORDS = new Set([
 // Stage 3 & 4: Recursive-Descent Parser + 2-Pass Layout Calculation
 // ---------------------------------------------------------------------------
 export function parseLocalTypesHeader(source, options = {}) {
-  const abi = { ...DEFAULT_ABI_ADAPTER, ...(options.abi || {}), ...(options.abiAdapter || {}) };
-  if (options.pointerSize != null && options.abi?.ptrSize == null && options.abiAdapter?.ptrSize == null) {
-    const ps = Number(options.pointerSize);
-    if (ps === 4 || ps === 8) {
-      abi.ptrSize = ps;
-      abi.ptrAlign = ps;
-      if (ps === 4 && options.abi?.longSize == null && options.abiAdapter?.longSize == null && options.longSize == null) {
-        abi.longSize = 4;
-        abi.longAlign = 4;
-      }
-    }
-  }
+  const { abi } = resolveTargetAbi(options);
   const maxDepth = options.maxDepth ?? PARSER_MAX_DEPTH;
-  const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine } = preprocessC11Header(source, { ...options, abi });
+  const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine } = preprocessC11Header(source, options);
   const tokens = tokenizeC11(code);
 
   const structs = new Map();

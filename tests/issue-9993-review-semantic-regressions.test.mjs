@@ -780,3 +780,70 @@ test('C11 preprocessor fails closed on undefined external/target macros while pr
   assert.deepEqual(guarded.functions.map(fn => fn.name), ['once_plain', 'once_under', 'once_alt']);
   assert.equal(guarded.diagnostics.length, 0);
 });
+
+test('C11 target-only preprocessing and layout share one effective ABI', async () => {
+  const { preprocessC11Header, parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const source = [
+    '#if __SIZEOF_LONG__ == 4 && __SIZEOF_POINTER__ == 8',
+    'int long4_ptr8(void);',
+    '#elif __SIZEOF_LONG__ == 4 && __SIZEOF_POINTER__ == 4',
+    'int long4_ptr4(void);',
+    '#else',
+    'int long8_ptr8(void);',
+    '#endif',
+    'struct layout_probe { char tag; unsigned long width; void *ptr; };',
+  ].join('\n');
+  const cases = [
+    [{ target: 'x86_64-pc-windows-msvc' }, 'long4_ptr8', [4, 8], 16],
+    [{ target: 'i686-linux-gnu' }, 'long4_ptr4', [4, 4], 12],
+    [{ target: 'x86_64-linux-gnu' }, 'long8_ptr8', [8, 8], 24],
+    [{ target: 'x86_64-pc-cygwin' }, 'long8_ptr8', [8, 8], 24],
+    [{ target: 'x86_64-w64-mingw32' }, 'long4_ptr8', [4, 8], 16],
+    [{}, 'long8_ptr8', [8, 8], 24],
+    [{ target: 'x86_64-linux-gnu', abiAdapter: { ptrSize: 4, ptrAlign: 4, longSize: 4, longAlign: 4 } }, 'long4_ptr4', [4, 4], 12],
+    [{ target: 'x86_64-linux-gnu', longSize: 4 }, 'long4_ptr8', [4, 8], 16],
+    [{ target: 'x86_64-linux-gnu', ptrSize: 4 }, 'long4_ptr4', [4, 4], 12],
+  ];
+  for (const [options, expectedFn, sizes, size] of cases) {
+    const preprocessed = preprocessC11Header(source, options);
+    assert.ok(preprocessed.code.includes(`int ${expectedFn}(void);`));
+    const parsed = parseLocalTypesHeader(source, options);
+    assert.deepEqual(parsed.diagnostics, []);
+    assert.deepEqual(parsed.functions.map(fn => fn.name), [expectedFn]);
+    assert.deepEqual([parsed.abi.longSize, parsed.abi.ptrSize], sizes);
+    const layout = parsed.structs.get('layout_probe');
+    assert.equal(layout?.size, size);
+    assert.deepEqual(layout.members.map(member => member.offset), sizes[0] === 8 ? [0, 8, 16] : [0, 4, 8]);
+  }
+});
+
+test('SDK C11 target ABI reaches the serialized type layouts', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { TIL_NS } = await import('../js/analysis/types/core/til-lite-data.js');
+  const inputs = [
+    { path: 'model.h', content: [
+      '#if __SIZEOF_LONG__ == 4',
+      'int model_long4(void);',
+      '#else',
+      'int model_long8(void);',
+      '#endif',
+      'struct sdk_layout_probe { char tag; unsigned long width; void *ptr; };',
+    ].join('\n') },
+    { path: 'other.h', content: 'int extra_sdk_input(void);' },
+  ];
+  for (const [target, expected, size, offsets] of [
+    ['x86_64-pc-windows-msvc', 'model_long4', 16, [0, 4, 8]],
+    ['i686-linux-gnu', 'model_long4', 12, [0, 4, 8]],
+    ['x86_64-linux-gnu', 'model_long8', 24, [0, 8, 16]],
+  ]) {
+    const batch = await compileSdkBatch(inputs, { target, compress: false });
+    assert.equal(batch.packs.length, 1);
+    const pack = batch.packs[0];
+    const parsed = parseTil1Buffer(pack.tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: pack.typeCount });
+    assert.deepEqual(parsed.functions.map(fn => fn.name).sort(), ['extra_sdk_input', expected].sort());
+    const layout = parsed.structLayouts.find(entry => entry.name === 'sdk_layout_probe');
+    assert.equal(layout?.totalSize, size);
+    assert.deepEqual(layout.members.map(member => member.offset), offsets);
+  }
+});
