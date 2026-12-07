@@ -114,7 +114,7 @@ cpp-native-tests,cross-binary-accuracy,userscript-host,generated-sync}.yml、pac
 - **L1 phone layout**: Playwright の iPhone の設定（`devices['iPhone 14']` など、テストの設定に合わせる）で、3 件をローカルで再現する。スクリーンショットを撮り（自分で見るだけなので deviceScaleFactor 1）、どの CSS の規則が効いているかを見る。#9904 と #9906 の `css/` と `js/ui/` の差分を先に読む。
 - **L2 AI browser**: 「agent turn completes through core planner」のエラーの全文と、「investigation cost」が null になる経路を追う。`js/ai/**` の中で 20 行を超える修正が要るなら、原因と修正案を書いて止める（持ち主は WO-4 の `investigation-service.js` の可能性がある）。
 - **L3 32 MiB**: 選択肢は 2 つ。
-  - (a) 実行部を小さくする: 3.96 MB の base64 の WASM のコピーが 2 つ入っていないか（`js/core/hex-engine-wasm.js` と別の埋め込み）を確かめ、1 つにする。#9869 の `ida-style.js` の +10,000 行は WO-1 の G-JSDECOMP の対象（WO-1 に知らせる）。
+  - (a) 実行部を小さくする: 3.96 MB の base64 の WASM のコピーが 2 つ入っていないか（`js/core/hex-engine-wasm.js` と別の埋め込み）を確かめ、1 つにする。#9869 の `ida-style.js` の +10,000 行については WO-1 と実際のバンドルサイズ・性能への影響を調査する（行数制限は廃止済み）。
   - (b) `MAX_RUNTIME_BYTES` を上げる。上げるなら、iPad Safari のメモリで実行部を読み込めることを確かめ、新しい上限と理由を `docs/` に書く。
   - **(a) を先に試す**。(a) で 32 MiB 未満にできなければ (b)。どちらでも、`tools/validation/` に「実行部の大きさが上限の 95% を超えたら失敗」のゲートを足す。
 - **L3 userscript / sync**: `npm run userscript:build` の結果をコミットする（統合列車の最初の PR）。`sync` の README.md の件は、そのジョブが何を守っているかを読んでから直す。
