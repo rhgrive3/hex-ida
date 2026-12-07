@@ -10,6 +10,16 @@ const specs=[
  {id:'sat-solver',source:'wasm/sat_solver.c',outputs:['wasm/sat-solver.wasm','js/symbolic/solver/sat-wasm.js']},
  {id:'fnv64',source:'wasm/fnv64.c',outputs:['wasm/fnv64.wasm','js/core/identity/fnv64-wasm.js']},
 ];
+// Only called in isolated shadow builds; no production build clears outputs.
+export function prepareWasmOutputs(root){
+ root=fs.realpathSync(root);
+ for(const spec of specs)for(const rel of spec.outputs){
+  const p=path.join(root,rel),dir=path.dirname(p);
+  if(!fs.existsSync(dir))continue;
+  if(fs.realpathSync(dir)!==dir)throw Error('symlinked output parent: '+rel);
+  fs.rmSync(p,{force:true});
+ }
+}
 export function createWasmInventory(root,built){
  if(!Array.isArray(built)||new Set(built).size!==built.length||built.some(id=>!specs.some(s=>s.id===id)))throw Error('invalid build inventory');
  return {schema:'hex-wasm-build-inventory-v1',groups:specs.map(s=>{

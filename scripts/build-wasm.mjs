@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { compilerCommand } from '../tools/ci/compiler-cache.mjs';
-import { createWasmInventory } from '../tools/ci/wasm-inventory.mjs';
+import { createWasmInventory, prepareWasmOutputs } from '../tools/ci/wasm-inventory.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -886,7 +886,8 @@ const tmpDir = path.join(ROOT, '.wasm-build-tmp');
 const inventoryPath=process.env.HEX_CI_WASM_INVENTORY;
 if(inventoryPath){
   if(!path.isAbsolute(inventoryPath))throw Error('inventory path must be absolute');
-  fs.rmSync(inventoryPath,{force:true});
+  if(fs.existsSync(inventoryPath))throw Error('inventory output already exists');
+  prepareWasmOutputs(ROOT);
 }
 fs.mkdirSync(tmpDir, { recursive: true });
 try {

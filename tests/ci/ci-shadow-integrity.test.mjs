@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
-import {createWasmInventory,compareWasmInventories} from '../../tools/ci/wasm-inventory.mjs';
+import {createWasmInventory,compareWasmInventories,prepareWasmOutputs} from '../../tools/ci/wasm-inventory.mjs';
 import {chooseActualPartition} from '../../tools/ci/cache-contract.mjs';
 import {selectEntries} from '../../tools/validation/run-registry.mjs';
 test('Dockerfile shell-form RUN and installer syntax are valid and closure required',()=>{
@@ -36,6 +36,10 @@ test('producer inventory detects missing required and disappearing optional outp
   write('wasm/byte-search.wasm','new');assert.throws(()=>compareWasmInventories(optional,createWasmInventory(root,['hex-engine','byte-search'])));
   fs.rmSync(path.join(root,'wasm/byte_search.c'));
   assert.throws(()=>compareWasmInventories(optional,createWasmInventory(root,['hex-engine'])));
+  // A successful no-op builder cannot be certified from a previous stage.
+  prepareWasmOutputs(root);
+  assert.throws(()=>createWasmInventory(root,['hex-engine']),/missing generated output/);
+  assert.equal(fs.existsSync(path.join(root,'wasm/byte-search.wasm')),false);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 test('actual selector finds three feasible shards when two are overloaded',()=>{

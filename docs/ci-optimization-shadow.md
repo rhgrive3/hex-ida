@@ -58,3 +58,5 @@ The advisory plan uses the real registry selector and validates the exact union 
 Shadow corpus equality includes one record per corpus function (native status, tier, SHA-256 of exact emitted C and Clang outcome). Native chunk parsing rejects missing, duplicate or foreign indexes. Aggregate metrics alone cannot certify equivalence. Every declared manifest root is mandatory; optional roots must be explicitly modeled in future policy, never silently ignored.
 
 WASM equivalence now consumes a producer-emitted inventory (explicit optional group presence and both binary/JS hashes); the registry planner evaluates every feasible actual runner partition, not just a hypothetical LPT recommendation. Docker recipe syntax has a preflight regression test; actual image build remains outstanding.
+
+Every inventory-enabled shadow build removes declared generated outputs before invoking the compiler and refuses a pre-existing inventory file. A successful no-op build cannot inherit reference output bytes. Default production builds do not remove outputs in advance.
