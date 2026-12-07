@@ -1466,7 +1466,7 @@ static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
     CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
-  // 2. L-escaped-ptr: full x0..x7 prefix, local at [sp, #0], x7 = &local -> safe!
+  // 2. An opaque call can consume the same bytes both via x7 and on the stack.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),         // 0
@@ -1481,7 +1481,7 @@ static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
     };
     Built b;
     build_unproto(b, prog, 14u, true);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 3. L-gap: full x0..x7 prefix, store ONLY at [sp, #8] (nothing at [sp, #0]) -> safe!
@@ -2532,8 +2532,8 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
     CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
-  // 4. Positive: GCC-style frame record stp x29, x30 at [sp, #0] restored on returning path
-  //    with a cold non-returning __stack_chk_fail block (even under dynamic SP escape).
+  // 4. Warm-path frame restore does not exclude an opaque cold call
+  //    consuming those same stack slots. The symbol in the comment is not a prototype.
   {
     const uint32_t prog[] = {
         enc_stp_x_pre(29u, 30u, 31u, -32),  // 0: stp x29, x30, [sp, #-32]!
@@ -2549,13 +2549,13 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
     CHECK(b.table.count == 2u);
     CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
-    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+    CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
     for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
       Built darwin;
       build_unproto(darwin, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
       CHECK(darwin.table.count == 2u);
       CHECK(!darwin.table.sites[0].unprototyped_stack_args_unknown);
-      CHECK(!darwin.table.sites[1].unprototyped_stack_args_unknown);
+      CHECK(darwin.table.sites[1].unprototyped_stack_args_unknown);
     }
   }
 
@@ -2657,8 +2657,8 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
   }
 
   // 9. Negative (MUST FAIL CLOSED): non-Darwin AAPCS64 cold non-returning call where
-  //    v4..v7 are clobbered (!full_fp_prefix) and v0..v3 are live, so an HFA that does
-  //    not fit in remaining FP regs overflows to [sp, #0..] overlapping saved x20 at [sp, #8].
+  //    Five FP arguments are explicitly written after the prior call; only
+  //    v5..v7 remain, so a four-member HFA must overflow onto the stack.
   {
     const uint32_t prog[] = {
         0xD10103FFu,                        // 0: sub sp, sp, #64
@@ -2672,7 +2672,8 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
         enc_ldp_x_off(19u, 20u, 31u, 0),    // 8: ldp x19, x20, [sp, #0]
         0x910103FFu,                        // 9: add sp, sp, #64
         enc_ret(),                          // 10: ret
-        enc_bl(16),                         // 11: cold: bl cold_hfa_overflow
+        0x1E6E1000u, 0x1E6E1001u, 0x1E6E1002u, 0x1E6E1003u, 0x1E6E1004u, // fmov d0..d4,#1.0
+        enc_bl(16),                         // 16: cold: bl cold_hfa_overflow
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
@@ -3428,7 +3429,7 @@ static void test_swift_scvtf_x0_to_d0_preserves_gp_component() {
 }
 
 static void test_darwin_local_struct_vs_straddling_and_large_non_timeout() {
-  // Positive: Darwin local struct { int a, b; } at [sp, #0..7] with x0 = sp.
+  // Opaque Darwin call: pointer argument and anonymous stack argument may alias.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),         // sub sp, sp, #16
@@ -3444,7 +3445,16 @@ static void test_darwin_local_struct_vs_straddling_and_large_non_timeout() {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
     CHECK(b.table.count == 1u);
-    CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+    // Positive control: an authoritative fixed pointer-only prototype excludes
+    // anonymous stack arguments without guessing from the address.
+    const TypeDesc arg = t_ptr("void *");
+    ProtoEntry e{bl_target(6u, 16), make_proto(&arg, 1u)};
+    ProtoTable pt{&e, 1u, 0u};
+    Built known;
+    build(known, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64, &pt);
+    CHECK(known.table.count == 1u && known.table.sites[0].has_proto);
+    CHECK(!known.table.sites[0].unprototyped_stack_args_unknown);
   }
   // Negative A: Straddling 8-byte store stur x9, [sp, #4] (end = 12 > 8) must fail closed.
   {
@@ -3866,10 +3876,10 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
     return 0x9A801000u | ((rm & 31u) << 16u) | ((rn & 31u) << 5u) | (rd & 31u);
   };
 
-  // [POS-1] Clang top-of-frame stp x29,x30,[sp,#48] + stp x19,x20,[sp,#32]
+  // [NEG-10] Clang top-of-frame stp x29,x30,[sp,#48] + stp x19,x20,[sp,#32]
   //         + fixed-offset &local escape + cold noreturn bl __stack_chk_fail.
   //         Must keep C-elision flags (IR_MEM_CALLEE_SPILL / IR_MEM_FRAME_RECORD) == 0,
-  //         set IR_MEM_PROLOGUE_CALLEE_SAVE, and NOT falsely reject the cold call.
+  //         set IR_MEM_PROLOGUE_CALLEE_SAVE, but keep the opaque cold call uncertain.
   {
     const uint32_t prog[] = {
         enc_sub_sp(64u),                    // 0: sub sp, sp, #64
@@ -3895,11 +3905,11 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
       CHECK(count_call_arg_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_PROLOGUE_CALLEE_SAVE) == 2u);
       CHECK(b.table.count == 2u);
       CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
-      CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+      CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
     }
   }
 
-  // [POS-2] Prologue x19..x22 (4 callee-saved regs) + fixed-offset &local + cold noreturn.
+  // [NEG-11] Prologue x19..x22 (4 callee-saved regs) + fixed-offset &local + cold noreturn.
   {
     const uint32_t prog[] = {
         enc_sub_sp(80u),                    // 0: sub sp, sp, #80
@@ -3926,7 +3936,7 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
       CHECK(count_call_arg_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_PROLOGUE_CALLEE_SAVE) == 2u);
       CHECK(b.table.count == 2u);
       CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
-      CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+      CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
     }
   }
 
@@ -4050,7 +4060,7 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
     CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
   }
 
-  // [POS-3] Darwin [sp, #0..7] local struct fields when [sp, #0] is passed as an actual call arg.
+  // [NEG-13] The pointer and stack argument can alias in Darwin.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),       // 0: sub sp, sp, #16
@@ -4066,7 +4076,7 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
     CHECK(b.table.count == 1u);
-    CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // [NEG-5] Straddling 8-byte store stur x9, [sp, #4] (off=4, end=12 > 8):
@@ -4190,8 +4200,8 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
     CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
   }
 
-  // [POS-4] Non-SP-derived store to unrelated pointer [x21] when only [sp, #16] (>= 8) escapes:
-  //         [sp, #0..7] remains clean and cold noreturn call MUST still succeed.
+  // [NEG-12] Non-SP-derived store to unrelated pointer [x21] when only [sp, #16] (>= 8) escapes:
+  //         The earlier helper could access [sp, #0..7] through a negative offset.
   {
     const uint32_t prog[] = {
         enc_sub_sp(64u),                    // 0: sub sp, sp, #64
@@ -4213,7 +4223,7 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
       build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
       CHECK(b.table.count == 2u);
       CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
-      CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+      CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
     }
   }
 }
