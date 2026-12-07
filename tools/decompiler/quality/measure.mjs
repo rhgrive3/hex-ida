@@ -33,8 +33,9 @@ export const CLANG_CORPUS_ARGS = [
   '-fsyntax-only',
   '-x', 'c',
   '-std=gnu11',
-  '-Wno-everything',
+  '-w',
   '-Werror=int-conversion',
+  '-Werror=return-type',
   '-Wno-implicit-function-declaration',
   '-',
 ];
@@ -44,7 +45,7 @@ export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
 // Increment when metric extraction or comparison semantics change.
-export const CORPUS_MEASUREMENT_VERSION = 5;
+export const CORPUS_MEASUREMENT_VERSION = 6;
 
 export const ABI_MODE_LEGACY_AAPCS64 = 'legacy-aapcs64';
 export const ABI_MODE_CORPUS_ACCURATE = 'corpus-accurate';

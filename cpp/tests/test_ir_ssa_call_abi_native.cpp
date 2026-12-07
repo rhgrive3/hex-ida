@@ -1368,6 +1368,7 @@ static void test_full_fp_prefix_local_vs_outgoing_stack_args() {
   Built b;
   build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
   CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  CHECK(b.fn.insts[b.table.sites[0].call_inst_id].call_arg_cnt == 8u);
 
   // Same FP register prefix, but the ordinary spill occurs after the call:
   // it cannot be an outgoing argument to that earlier call.
@@ -2679,6 +2680,16 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
     CHECK(b.table.count == 2u && b.table.sites[1].unprototyped_stack_args_unknown);
+    const uint32_t cid = b.table.sites[1].call_inst_id;
+    const IrInst& call = b.fn.insts[cid];
+    // Check actual materialized FP values, not just the saved-store flag.
+    uint32_t matches = 0u;
+    for (uint32_t i = 0u; i < call.call_arg_cnt; ++i) {
+      const uint32_t arg = b.fn.call_args[call.call_arg_off + i];
+      if (arg < b.fn.num_insts && b.fn.insts[arg].reg_class == REG_CLASS_VEC &&
+          b.fn.insts[arg].op == OP_FP_MOV && b.fn.insts[arg].subop == FP_MOV_IMM) ++matches;
+    }
+    CHECK(matches == 5u);
   }
 }
 

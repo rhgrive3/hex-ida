@@ -719,9 +719,9 @@ test('WO1-Q: new metric extraction cannot compare against an older baseline', as
     functions: [{ idx: 0, stratum: 'tiny' }] };
   const nativeResults = new Map([[0, { idx: 0, status: 0, text: 'int f(void) { return 1; }' }]]);
   const current = await measureCorpus({ corpus, nativeResults, runClang: false });
-  assert.equal(current.measurementVersion, 5);
+  assert.equal(current.measurementVersion, 6);
   assert.equal(compareCorpusReports(current, { ...current }).ok, true);
-  for (const old of [undefined, 1, 2, 3, 4]) {
+  for (const old of [undefined, 1, 2, 3, 4, 5]) {
     const cmp = compareCorpusReports(current, { ...current, measurementVersion: old });
     assert.equal(cmp.ok, false);
     assert.ok(cmp.regressions.some(r => r.metric === 'measurementVersion'));
@@ -913,6 +913,10 @@ test('WO1-Q: checkClangSyntaxC enforces integer-to-pointer conversion policy', (
     assert.match(result.errorKind, /-Wint-conversion/);
   }
   assert.deepEqual(checkClangSyntaxC(valid, { clangBin }), { ok: true, errorKind: null });
+  // Suppressing unrelated diagnostics must not admit a valueless non-void return.
+  assert.equal(checkClangSyntaxC('int f(void) { return; }\n', { clangBin }).ok, false);
+  assert.equal(checkClangSyntaxC('int f(void) { return 1; }\n', { clangBin }).ok, true);
+  assert.equal(checkClangSyntaxC('void f(void) { return; }\n', { clangBin }).ok, true);
 });
 
 test('WO1-Q (R6-2): runNativeCorpus fails closed when runner omits or mismatches abi under corpus-accurate', () => {
