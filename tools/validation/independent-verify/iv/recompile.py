@@ -111,13 +111,17 @@ def classify_ordering(words) -> dict:
     """
     c = {"acquire": 0, "release": 0, "exclusive": 0, "barrier": 0, "lse": 0}
     for w in words:
-        if (w & 0x3F000000) == 0x08000000:  # load/store exclusive & ordered
+        if (w & 0x3FA07C00) == 0x08A07C00:  # CAS family
+            c["lse"] += 1
+            c["acquire"] += (w >> 22) & 1
+            c["release"] += (w >> 15) & 1
+        elif (w & 0x3F000000) == 0x08000000:  # load/store exclusive & ordered
             o2, l, o1, o0 = (w >> 23) & 1, (w >> 22) & 1, (w >> 21) & 1, (w >> 15) & 1
             if o2 == 0:
                 c["exclusive"] += 1
             if o0:
                 c["acquire" if l else "release"] += 1
-        elif (w & 0xFFFFF01F) in (0xD50330BF, 0xD503309F, 0xD50330DF):  # dmb/dsb/isb
+        elif (w & 0xFFFFF0FF) in (0xD50330BF, 0xD503309F, 0xD50330DF):  # dmb/dsb/isb
             c["barrier"] += 1
         elif (w & 0x3B200C00) == 0x38200000:  # LSE atomic memory ops
             c["lse"] += 1
@@ -125,10 +129,6 @@ def classify_ordering(words) -> dict:
                 c["acquire"] += 1
             if (w >> 22) & 1:
                 c["release"] += 1
-        elif (w & 0x3FA07C00) == 0x08A07C00:  # CAS family
-            c["lse"] += 1
-            c["acquire"] += (w >> 22) & 1
-            c["release"] += (w >> 15) & 1
     return c
 
 

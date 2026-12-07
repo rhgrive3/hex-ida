@@ -18,7 +18,7 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass, field
 
-GEN_VERSION = "cgen/2"
+GEN_VERSION = "cgen/3"
 
 INT_T = ["int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t"]
 WIDTH = {"int8_t": 8, "uint8_t": 8, "int16_t": 16, "uint16_t": 16, "int32_t": 32, "uint32_t": 32,
@@ -236,7 +236,7 @@ def gen_memory(rng, cid):
     elif kind == "struct":
         src = (f"struct S {{ uint8_t a; int16_t b; {t} c; uint32_t d : 5; uint32_t e : 11; int64_t f; }};\n"
                f"int64_t {cid}(struct S *s, {t} x) {{\n  s->c = ({t})(({u})s->c + ({u})x);\n  s->d = (uint32_t)x;\n"
-               f"  s->e = s->d + (uint32_t)s->b;\n  s->b = (int16_t)(s->a - 3);\n  return s->f + (int64_t)s->e - (int64_t)s->c;\n}}\n")
+               f"  s->e = s->d + (uint32_t)s->b;\n  s->b = (int16_t)(s->a - 3);\n  return (int64_t)((uint64_t)s->f + (uint64_t)s->e - (uint64_t)s->c);\n}}\n")
     elif kind == "rmw":
         src = (f"{t} {cid}({t} *p, uint32_t n) {{\n  {t} old = p[n & 3u];\n  p[n & 3u] = ({t})(({u})old << 1);\n"
                f"  p[(n + 1u) & 3u] |= old;\n  return old;\n}}\n")
@@ -256,11 +256,11 @@ def gen_calls(rng, cid):
     if kind == "order":
         src = ("extern int64_t ext_f(int64_t, int32_t);\nextern void ext_g(int64_t *, uint8_t);\n"
                f"int64_t {cid}(int64_t *p, int32_t a, uint8_t b) {{\n  int64_t x = ext_f(*p, a);\n  ext_g(p, b);\n"
-               f"  int64_t y = ext_f(*p + x, (int32_t)b);\n  *p = x - y;\n  return x ^ y;\n}}\n")
+               f"  int64_t y = ext_f((int64_t)((uint64_t)*p + (uint64_t)x), (int32_t)b);\n  *p = (int64_t)((uint64_t)x - (uint64_t)y);\n  return x ^ y;\n}}\n")
     elif kind == "cond":
         src = ("extern int32_t ext_c(int32_t);\nextern uint64_t ext_u(uint64_t, uint64_t);\n"
-               f"uint64_t {cid}(int32_t a, uint64_t b) {{\n  if (ext_c(a) > 0 && ext_c(a + 1) != 3) return ext_u(b, (uint64_t)a);\n"
-               f"  return b + (uint64_t)ext_c(-a);\n}}\n")
+               f"uint64_t {cid}(int32_t a, uint64_t b) {{\n  if (ext_c(a) > 0 && ext_c((int32_t)((uint32_t)a + 1u)) != 3) return ext_u(b, (uint64_t)a);\n"
+               f"  return b + (uint64_t)ext_c((int32_t)(0u - (uint32_t)a));\n}}\n")
     elif kind == "loop":
         src = ("extern int32_t ext_s(int32_t, int32_t);\n"
                f"int32_t {cid}(int32_t a, uint32_t n) {{\n  int32_t r = a;\n  for (uint32_t i = 0; i < (n & 7u); ++i) r = ext_s(r, (int32_t)i);\n  return r;\n}}\n")
@@ -269,13 +269,13 @@ def gen_calls(rng, cid):
                f"double {cid}(double x, float y, int32_t k) {{\n  double r = ext_d(x * 2.0, k);\n  float q = ext_fl(y + 1.0f);\n  return r + (double)q - 0.5;\n}}\n")
     elif kind == "ptr":
         src = ("extern int64_t *ext_p(int64_t);\n"
-               f"int64_t {cid}(int64_t a) {{\n  int64_t *p = ext_p(a);\n  p[1] = a;\n  return p[0] + p[1];\n}}\n")
+               f"int64_t {cid}(int64_t a) {{\n  int64_t *p = ext_p(a);\n  p[1] = a;\n  return (int64_t)((uint64_t)p[0] + (uint64_t)p[1]);\n}}\n")
     elif kind == "args8":
         src = ("extern uint64_t ext_8(uint64_t, uint32_t, int16_t, uint8_t, int64_t, uint64_t, int32_t, uint64_t);\n"
                f"uint64_t {cid}(uint64_t a, uint32_t b, int16_t c) {{\n  return ext_8(a, b + 1u, (int16_t)(c ^ 3), (uint8_t)a, (int64_t)c, a >> 3, (int32_t)b, 7u) + 1u;\n}}\n")
     else:
         src = ("extern int32_t ext_m(double, int64_t, float, uint8_t);\n"
-               f"int32_t {cid}(double d, int64_t x, float f, uint8_t c) {{\n  return ext_m(d - 1.0, x * 3, f, (uint8_t)(c + 1u)) * 2;\n}}\n")
+               f"int32_t {cid}(double d, int64_t x, float f, uint8_t c) {{\n  return (int32_t)((uint32_t)ext_m(d - 1.0, (int64_t)((uint64_t)x * 3u), f, (uint8_t)(c + 1u)) * 2u);\n}}\n")
     return HEADER + src
 
 
@@ -422,15 +422,15 @@ def gen_effects(rng, cid):
     kind = rng.choice(["store_call_store", "load_after_call", "two_ptr_order", "ret_struct_ptr"])
     if kind == "store_call_store":
         src = ("extern void ext_v(int32_t);\n"
-               f"void {cid}(int32_t *p, int32_t a) {{\n  p[0] = a;\n  ext_v(p[0] + 1);\n  p[0] = a * 2;\n  p[1] = p[0] - 1;\n}}\n")
+               f"void {cid}(int32_t *p, int32_t a) {{\n  p[0] = a;\n  ext_v((int32_t)((uint32_t)p[0] + 1u));\n  p[0] = (int32_t)((uint32_t)a * 2u);\n  p[1] = (int32_t)((uint32_t)p[0] - 1u);\n}}\n")
     elif kind == "load_after_call":
         src = ("extern void ext_w(int64_t *);\n"
-               f"int64_t {cid}(int64_t *p) {{\n  int64_t before = *p;\n  ext_w(p);\n  return *p - before;\n}}\n")
+               f"int64_t {cid}(int64_t *p) {{\n  int64_t before = *p;\n  ext_w(p);\n  return (int64_t)((uint64_t)*p - (uint64_t)before);\n}}\n")
     elif kind == "two_ptr_order":
-        src = (f"int32_t {cid}(int32_t *p, int32_t *q, int32_t v) {{\n  int32_t t = *q;\n  *p = v;\n  *q = t + *p;\n  return *p + *q;\n}}\n")
+        src = (f"int32_t {cid}(int32_t *p, int32_t *q, int32_t v) {{\n  int32_t t = *q;\n  *p = v;\n  *q = (int32_t)((uint32_t)t + (uint32_t)*p);\n  return (int32_t)((uint32_t)*p + (uint32_t)*q);\n}}\n")
     else:
         src = (f"struct P {{ int64_t a, b; }};\n"
-               f"void {cid}(struct P *o, int64_t x, int64_t y) {{\n  o->a = x + y;\n  o->b = x - y;\n  if (x > y) o->a ^= o->b;\n}}\n")
+               f"void {cid}(struct P *o, int64_t x, int64_t y) {{\n  o->a = (int64_t)((uint64_t)x + (uint64_t)y);\n  o->b = (int64_t)((uint64_t)x - (uint64_t)y);\n  if (x > y) o->a ^= o->b;\n}}\n")
     return HEADER + src
 
 

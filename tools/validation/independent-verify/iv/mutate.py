@@ -18,6 +18,9 @@ or as verifier blind spots.
 from __future__ import annotations
 
 import json
+import hashlib
+import os
+import tempfile
 import multiprocessing as mp
 import random
 import re
@@ -294,6 +297,19 @@ def _job(args):
     return rows
 
 
+def _atomic_text(path, content):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+            fh.close()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
 def run_mutation_campaign(a):
     run = Path(a.run)
     reps = [json.loads(l) for l in open(run / "results.jsonl")]
@@ -307,19 +323,33 @@ def run_mutation_campaign(a):
     tc.runtime_objects(opts.build_dir)
     from .verify import original_exe
     original_exe(opts.build_dir)
-    # Resumable: rows are appended per subject; finished subjects are skipped.
+    # Bind resume to the exact selected records, input data and experiment.
     path = out / "mutants.jsonl"
-    rows = [json.loads(l) for l in open(path)] if path.exists() else []
+    identity = {"seed": a.seed, "maxSubjects": a.max_subjects,
+                "cohort": hashlib.sha256(json.dumps(base, sort_keys=True).encode()).hexdigest(),
+                "input": hashlib.sha256((run / "results.jsonl").read_bytes()).hexdigest(),
+                "tools": tc.tool_versions(),
+                "verifier": hashlib.sha256(b"".join(
+                    q.read_bytes() for q in sorted(Path(__file__).parent.rglob("*.py")))).hexdigest()}
+    manifest = out / "mutation-manifest.json"
+    if manifest.exists():
+        if json.loads(manifest.read_text()) != identity:
+            raise ValueError("incompatible mutation resume; choose a new output directory")
+    elif path.exists():
+        raise ValueError("unbound legacy mutation checkpoint; choose a new output directory")
+    else:
+        _atomic_text(manifest, json.dumps(identity, sort_keys=True))
+    rows = [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+    if any(r["subject"] not in {s["id"] for s in base} for r in rows):
+        raise ValueError("mutation checkpoint contains an unselected subject")
     done = {r["subject"] for r in rows}
     jobs = [(r, asdict(opts), str(out / "work" / r["id"].replace("@", "_")), a.seed + i, 3)
             for i, r in enumerate(base) if r["id"] not in done]
     t0 = time.time()
-    with mp.get_context("fork").Pool(a.jobs) as pool, open(path, "a") as fh:
+    with mp.get_context("fork").Pool(a.jobs) as pool:
         for k, rs in enumerate(pool.imap_unordered(_job, jobs)):
             rows.extend(rs)
-            for r in rs:
-                fh.write(json.dumps(r) + "\n")
-            fh.flush()
+            _atomic_text(path, "".join(json.dumps(r) + "\n" for r in rows))
             if (k + 1) % 10 == 0:
                 print(f"  [{k + 1}/{len(jobs)}] {time.time() - t0:.0f}s mutants={len(rows)}", flush=True)
     summary = summarize_mutants(rows)

@@ -139,7 +139,12 @@ def summarize(results, fp=None, wall=None):
     by_cat = {}
     for r in results:
         by_cat.setdefault(r.get("category", "?"), Counter())[r["verdict"]] += 1
-    executed = [r for r in results if r.get("configs")]
+    executed = [r for r in results
+                if r.get("requestedConfigs") and all(
+                    r.get("configs", {}).get(c, {}).get("build") == "ok"
+                    and r["configs"][c].get("comparedVectors", 0) > 0
+                    and not r["configs"][c].get("budgetSkipped")
+                    for c in r["requestedConfigs"])]
     secs = [r.get("seconds", 0) for r in results]
     return {
         "subjects": len(results),

@@ -30,7 +30,7 @@ def lifter_hash():
 
 
 def validated_classes(build_dir: str, samples=200, jobs=4):
-    path = Path(build_dir) / f"lifter-validation-{lifter_hash()}.json"
+    path = Path(build_dir) / f"lifter-validation-{lifter_hash()}-{samples}.json"
     if path.exists():
         rep = json.loads(path.read_text())
     else:
@@ -57,7 +57,14 @@ def _job(args):
     try:
         w = Path(work)
         subj = build_from_source(sid, rep["source"], rep["function"], rep["opt"], w)
-        b = recompile.build(subj, rep["code"], rep["function"], "O2sem", w, build_dir)
+        decl_mode = rep.get("declMode")
+        if decl_mode not in ("neutral", "as-is"):
+            out.update(kind="unknown", reason="missing-declaration-mode")
+            return out
+        if rep.get("configs", {}).get("O2sem", {}).get("build") != "ok":
+            out.update(kind="out-of-scope", reason="execution-O2sem-not-built")
+            return out
+        b = recompile.build(subj, rep["code"], rep["function"], "O2sem", w, build_dir, decl_mode)
         if not b.ok:
             out.update(kind="out-of-scope", reason=f"recompile-{b.stage}")
             return out

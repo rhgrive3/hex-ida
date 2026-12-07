@@ -32,6 +32,7 @@ VERDICTS = (
     "pass-modulo-nan-payload", # only NaN payload bits differ (IEEE-unspecified)
     "mismatch",                # silent semantic difference (no loss flag declared)
     "mismatch-declared-loss",  # difference, but the decompiler raised a loss flag
+    "fp-contraction-dependent", # mismatch explained by permitted FP contraction
     "abi-profile-dependent",   # differs only when narrow args carry upper garbage
     "ub-sensitive",            # emitted C depends on undefined behaviour
     "ordering-weakened",       # acquire/release/exclusive semantics lost
@@ -73,9 +74,9 @@ def make_plan(subject, opts: Options, apple_extend=False, only=None):
         args_list.append(abi.param_values(subject.proto, cfg, rng, i))
     for vals, tags in opts.extra_vectors:
         args_list.append(abi.ArgValues(list(vals), list(tags)))
-    if only is not None:
-        args_list = [args_list[i] for i in only]
-    for i, args in enumerate(args_list):
+    indices = range(len(args_list)) if only is None else only
+    for i in indices:
+        args = args_list[i]
         if apple_extend:
             args = _apple_extend(subject.proto, args)
         pa = abi.poison_regs(random.Random(opts.seed * 7919 + i * 2))
@@ -119,7 +120,9 @@ def harvest_constants(words, code=""):
     for v in vals:
         for d in (-1, 0, 1):
             out.add((v + d) & ((1 << 64) - 1))
-    return tuple(sorted(out))[:96]
+    # Preserve both signed-boundary and positive-boundary literals.
+    ordered = sorted(out)
+    return tuple(ordered if len(ordered) <= 96 else ordered[:48] + ordered[-48:])
 
 
 def _apple_extend(proto, args):
@@ -182,6 +185,8 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
         "proto": subject.proto.to_json(), "opt": subject.opt,
         "decompile": {k: dec.get(k) for k in ("status", "tier", "emitter", "loss", "ms")},
         "externs": [n for n, _ in subject.externs],
+        "declMode": opts.decl_mode,
+        "requestedConfigs": list(opts.configs),
     }
     if dec.get("status") != 0:
         report["verdict"] = "decompile-refused"
@@ -210,10 +215,10 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
         uni = oracle_unicorn.run_plan(a_plan)
     for i in range(n):
         r = orig_res[i]
-        if r.status == 9:
+        if r.status == 9 or orig_res[n + i].status == 9:
             domain.append("harness-failure")
             continue
-        if r.status != 0:
+        if r.status != 0 or orig_res[n + i].status != 0:
             domain.append("exceptional")
             continue
         if uni is not None:
@@ -252,7 +257,7 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
         for i in normal:
             ok_all, soft = True, False
             for j in (i, n + i):
-                if res[j].status == 4:
+                if res[j].status in (4, 9):
                     skipped.append(i)
                     continue
                 ob = observe.observe(res[j], subject, plan.vectors[j].regs)
@@ -277,7 +282,8 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
         for i in range(n):
             if domain[i] == "exceptional" and res[i].status == 0:
                 exc_div += 1
-        configs[cfg] = {"build": "ok", "mismatches": len(mism), "mismatchVectors": mism[:16],
+        configs[cfg] = {"build": "ok", "mismatches": len(mism), "mismatchVectors": mism,
+                        "comparedVectors": len(normal) - len(set(skipped)),
                         "nanPayloadOnly": len(nan_only) - len(set(unk_proto)), "exceptionalDivergence": exc_div,
                         "unknownProtoArgDiffs": len(set(unk_proto)),
                         "budgetSkipped": len(set(skipped) - set(mism)),
@@ -388,10 +394,14 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
     sem_bad = {c: configs[c]["mismatches"] for c in sem}
     ub_bad = configs.get("O2ub", {}).get("mismatches", 0)
     if sem and all(sem_bad[c] > 0 for c in sem):
-        vecs = configs[sem[0]]["mismatchVectors"]
-        if _abi_profile_only(subject, dec, opts, workdir, vecs, sem[0]):
+        bad = [c for c in built if configs[c]["mismatches"]]
+        complete = (all(c in built for c in opts.configs)
+                    and not any(configs[c].get("budgetSkipped") for c in built))
+        if complete and all(_abi_profile_only(subject, dec, opts, workdir,
+                                              configs[c]["mismatchVectors"], c) for c in bad):
             return "abi-profile-dependent"
-        if _contraction_only(subject, dec, opts, workdir, vecs):
+        vecs = sorted({i for c in bad for i in configs[c]["mismatchVectors"]})
+        if complete and _contraction_only(subject, dec, opts, workdir, vecs):
             # The original contains fused multiply-adds and the decompiled C
             # matches once the compiler may contract a*b+c: the output is
             # ambiguous under C's FP_CONTRACT, not silently wrong.
@@ -426,7 +436,8 @@ def _contraction_only(subject, dec, opts, workdir, vecs):
         return False
     d, _ = execute(b.exe, plan, workdir, "dec_fc", linked_dut=True)
     for i in range(n):
-        if o[i].status != 0:
+        if (o[i].status != 0 or o[n + i].status != 0
+                or d[i].status in (4, 9) or d[n + i].status in (4, 9)):
             return False
         ex = observe.observe(o[i], subject, plan.vectors[i].regs)
         exb = observe.observe(o[n + i], subject, plan.vectors[n + i].regs)
@@ -452,7 +463,8 @@ def _abi_profile_only(subject, dec, opts, workdir, vecs, cfg):
         return False
     d, _ = execute(b.exe, plan, workdir, "dec_apple", linked_dut=True)
     for i in range(n):
-        if o[i].status != 0:
+        if (o[i].status != 0 or o[n + i].status != 0
+                or d[i].status in (4, 9) or d[n + i].status in (4, 9)):
             return False
         ex = observe.observe(o[i], subject, plan.vectors[i].regs)
         exb = observe.observe(o[n + i], subject, plan.vectors[n + i].regs)
@@ -467,6 +479,7 @@ def _cex(subject, plan, meta, i, j, cfg, expected, actual, diffs):
     args = meta[i]
     return {
         "vector": i, "poison": "A" if j == i else "B", "config": cfg, "tags": list(args.tags),
+        "regsHex": plan.vectors[j].regs.pack().hex(), "arenaSeed": plan.vectors[j].seed,
         "args": [{"type": t, "value": hex(v)} for t, v in zip(subject.proto.params, args.values)],
         "diffs": diffs[:8],
         "expected": {k: observe._fmt(v) for k, v in list(expected.items())[:24]},

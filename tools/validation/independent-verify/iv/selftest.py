@@ -27,6 +27,22 @@ from . import toolchain as tc
 
 HERE = Path(__file__).resolve().parent.parent
 FIXTURES = HERE / "regressions"
+REQUIRED_FIXTURES = frozenset(["f_calls_abi_0_O1.json","f_calls_abi_3_O0.json","f_calls_abi_7_O1.json","f_fp_10_O1.json","f_fp_12_O0.json","f_int_expr_9_O2.json","f_loop_phi_2_O1.json","f_memory_alias_5_O1.json","f_simd_13_O1.json","f_simd_1_O2.json","f_simd_2_O1.json","f_simd_6_O1.json"])
+
+def load_fixtures(directory):
+    files = sorted(directory.glob("*.json"))
+    missing = REQUIRED_FIXTURES - {f.name for f in files}
+    if missing:
+        raise ValueError("missing required fixtures: " + ", ".join(sorted(missing)))
+    seen = set()
+    loaded = []
+    for f in files:
+        fx = json.loads(f.read_text())
+        if fx["id"] in seen:
+            raise ValueError("duplicate fixture ID: " + fx["id"])
+        seen.add(fx["id"])
+        loaded.append((f, fx))
+    return loaded
 
 SUBJECTS = {
     "st_narrow": ("""#include <stdint.h>
@@ -153,14 +169,13 @@ def run_selftest(build_root: Path, with_smt=True):
     out["mutants"]["st_hang:loop-cond"] = verify_subject(hsubj, {"status": 0, "code": HANG_MUT}, hopts,
                                                          build_root / "st_hang" / "mut")["verdict"]
     out["budget"] = {"originalNonTerminatingVectors": hid.get("vectors", {}).get("exceptional", 0)}
-    for f in sorted(FIXTURES.glob("*.json")):
-        fx = json.loads(f.read_text())
+    for f, fx in load_fixtures(FIXTURES):
         r = check_fixture(fx, build_root / "fx" / f.stem, build_dir)
         out["fixtures"][fx["id"]] = r["frozenDetected"]
     from .smt import validate
     for cls in ("ADDSUB_REG", "BITFIELD", "CSEL", "LDST_REG", "LDSTP", "FP_DP2", "FCVT_INT"):
         s = validate.validate_class(cls, samples=60, seed=7, min_valid=20)
-        out["lifter"][cls] = {"valid": s["valid"], "mismatch": s["mismatch"]}
+        out["lifter"][cls] = {"valid": s["valid"], "mismatch": s["mismatch"], "validated": s["validated"]}
     if with_smt:
         from . import recompile
         from .smt import equiv
@@ -184,9 +199,9 @@ def run_selftest(build_root: Path, with_smt=True):
     detected = ("mismatch", "mismatch-declared-loss")
     out["ok"] = (all(v == "pass" for v in out["identity"].values())
                  and all(v in detected for v in out["mutants"].values())
-                 and all(out["fixtures"].values())
+                 and bool(out["fixtures"]) and all(out["fixtures"].values())
                  and out["budget"]["originalNonTerminatingVectors"] >= 3
-                 and all(v["mismatch"] == 0 and v["valid"] >= 20 for v in out["lifter"].values())
+                 and all(v["validated"] for v in out["lifter"].values())
                  and (not with_smt or (out["smt"]["identity"] == "equivalent"
                                        and out["smt"]["width-change"] == "nonequivalent-confirmed")))
     return out

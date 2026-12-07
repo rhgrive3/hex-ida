@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import random
+import zlib
 
 import z3
 
@@ -31,7 +32,7 @@ CLASSES = {
     "ADC": [(0x1FE0FC00, 0x1A000000)],
     "CCMP": [(0x3FE00410, 0x3A400000)],
     "CSEL": [(0x1FE00800, 0x1A800000)],
-    "DP2": [(0x5FE0FC00, 0x1AC00800 | (k << 10)) for k in (2, 3, 8, 9, 10, 11)],
+    "DP2": [(0x5FE0FC00, 0x1AC00000 | (k << 10)) for k in (2, 3, 8, 9, 10, 11)],
     "DP1": [(0x5FFFFC00, 0x5AC00000 | (k << 10)) for k in range(6)],
     "DP3": [(0x1F000000, 0x1B000000)],
     "ADR": [(0x1F000000, 0x10000000)],
@@ -235,10 +236,11 @@ def run_lifter(w, xs, vs, nzcv, mem, spmem, codebytes):
 
 
 def validate_class(name, samples=200, seed=1, min_valid=40):
-    rng = random.Random(seed * 7919 + hash(name) % 100000)
+    rng = random.Random(seed * 7919 + zlib.crc32(name.encode('utf-8')))
     stats = {"class": name, "valid": 0, "mismatch": 0, "unicornRejected": 0, "lifterUnsupported": 0,
-             "lifterAcceptsInvalid": 0, "examples": []}
+             "lifterAcceptsInvalid": 0, "lifterFailures": 0, "lifterLimitations": 0, "examples": []}
     pats = CLASSES[name]
+    covered = set()
     attempts = 0
     while stats["valid"] + stats["mismatch"] < samples and attempts < samples * 12:
         attempts += 1
@@ -256,14 +258,14 @@ def validate_class(name, samples=200, seed=1, min_valid=40):
             stats["lifterUnsupported"] += 1
             continue
         except z3.Z3Exception as e:
-            stats["mismatch"] += 1
+            stats["lifterFailures"] += 1
             stats["examples"].append({"word": f"{w:#010x}", "lifterCrash": str(e)[:200]})
             continue
         except AssertionError as e:
             if u is None:
                 stats["unicornRejected"] += 1
                 continue
-            stats["mismatch"] += 1
+            stats["lifterLimitations"] += 1
             stats["examples"].append({"word": f"{w:#010x}", "lifterError": str(e)[:200]})
             continue
         if u is None:
@@ -296,8 +298,13 @@ def validate_class(name, samples=200, seed=1, min_valid=40):
                 stats["examples"].append({"word": f"{w:#010x}", "diffs": diffs[:4]})
         else:
             stats["valid"] += 1
+            covered.add((mask, value))
     stats["attempts"] = attempts
-    stats["validated"] = stats["mismatch"] == 0 and stats["valid"] >= min_valid
+    stats["coveredPatterns"] = len(covered)
+    stats["requiredPatterns"] = len(set(pats))
+    stats["validated"] = (stats["mismatch"] == 0 and stats["valid"] >= min_valid
+                          and stats["lifterFailures"] == 0 and stats["lifterLimitations"] == 0
+                          and covered == set(pats))
     return stats
 
 

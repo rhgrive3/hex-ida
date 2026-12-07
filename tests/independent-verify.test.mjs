@@ -38,11 +38,13 @@ test('independent verifier self-test (identity, mutants, fixtures, lifter, SMT)'
     for (const [name, verdict] of Object.entries(res.mutants)) {
       assert.ok(['mismatch', 'mismatch-declared-loss'].includes(verdict), `mutant ${name} not detected: ${verdict}`);
     }
+    assert.ok(Object.keys(res.fixtures).length >= 12, 'required fixture inventory incomplete');
     for (const [id, detected] of Object.entries(res.fixtures)) {
       assert.equal(detected, true, `regression fixture ${id} no longer detected`);
     }
     for (const [cls, s] of Object.entries(res.lifter)) {
       assert.equal(s.mismatch, 0, `lifter class ${cls} disagrees with Unicorn`);
+      assert.equal(s.validated, true, `lifter class ${cls} lacks complete validation`);
       assert.ok(s.valid >= 20, `lifter class ${cls} has too few executed samples`);
     }
     assert.equal(res.smt.identity, 'equivalent');
@@ -121,4 +123,11 @@ int main(void) {
   } finally {
     fs.rmSync(out, { recursive: true, force: true });
   }
+});
+
+
+test('independent verifier review regressions: ordering, coverage, inventory', () => {
+  const probe = spawnSync('python3', ['-B', '-c', "from iv.recompile import classify_ordering\nfrom iv.corpus import summarize\nfrom iv.verify import VERDICTS, make_plan, Options\nfrom iv.selftest import load_fixtures\nfrom pathlib import Path\nimport tempfile\ndef eq(a,b):\n    if a != b:\n        raise AssertionError(f\"{a!r} != {b!r}\")\nfor word,a,r in [(0xc8a07c41,0,0),(0xc8e07c41,1,0),(0xc8a0fc41,0,1),(0xc8e0fc41,1,1)]:\n    c=classify_ordering([word])\n    eq((c[\"acquire\"],c[\"release\"],c[\"lse\"],c[\"exclusive\"]),(a,r,1,0))\neq(classify_ordering([0xd5033bbf,0xd5033f9f,0xd5033fdf])[\"barrier\"],3)\nbase={\"verdict\":\"inconclusive\",\"requestedConfigs\":[\"O0\",\"O2sem\"]}\nok={\"build\":\"ok\",\"comparedVectors\":8}\neq(summarize([{**base,\"configs\":{\"O0\":ok,\"O2sem\":{\"build\":\"compile\"}}}])[\"executionVerified\"],0)\neq(summarize([{**base,\"configs\":{\"O0\":ok,\"O2sem\":ok}}])[\"executionVerified\"],1)\neq(\"fp-contraction-dependent\" in VERDICTS,True)\nwith tempfile.TemporaryDirectory() as d:\n    try:\n        load_fixtures(Path(d))\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(\"empty fixture inventory accepted\")\n"], { cwd: TOOL, encoding: 'utf8', timeout: 10_000 });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
 });

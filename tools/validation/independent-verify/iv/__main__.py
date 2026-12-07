@@ -12,9 +12,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import tempfile
 import sys
 import time
 from pathlib import Path
+
+
+def _atomic_text(path, content):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+            fh.close()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def main(argv=None):
@@ -84,12 +99,10 @@ def main(argv=None):
         results, fp = run_corpus(cases, a.opts.split(","), opts, out / "work", a.jobs, a.wasm, a.cache)
         wall = round(time.time() - t0, 1)
         results.sort(key=lambda r: r["id"])
-        with open(out / "results.jsonl", "w") as fh:
-            for rep in results:
-                fh.write(json.dumps(rep) + "\n")
+        _atomic_text(out / "results.jsonl", "".join(json.dumps(rep) + "\n" for rep in results))
         summary = summarize(results, fp, wall)
         summary["generator"] = cgen.GEN_VERSION
-        (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        _atomic_text(out / "summary.json", json.dumps(summary, indent=2) + "\n")
         print(json.dumps({k: summary[k] for k in ("subjects", "verdicts", "wallSeconds")}, indent=1))
         return 0
     if a.cmd == "mutate":

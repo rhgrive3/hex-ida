@@ -418,7 +418,12 @@ export async function runRegistry({
 
   // The unbatched path: exactly what every entry went through before batching.
   const runOne = async (entry) => {
-    const needCheck = checkNeeds(entry.needs || [], repoRoot);
+    let needCheck;
+    try {
+      needCheck = checkNeeds(entry.needs || [], repoRoot);
+    } catch (error) {
+      return finish(entry, { status: 'failed', reason: String(error) });
+    }
     let detail;
     if (entry.knownFailing && isKnownFailingExpired(entry.knownFailing, now) && dryRun) {
       detail = { status: 'expired-known-failing', expires: entry.knownFailing.expires || '(missing)' };

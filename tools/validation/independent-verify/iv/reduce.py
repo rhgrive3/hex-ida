@@ -46,11 +46,11 @@ M64 = (1 << 64) - 1
 class ExecOracle:
     """Original vs recompiled decompilation on explicit register states."""
 
-    def __init__(self, subject, code, cfg, workdir: Path, build_dir: str):
+    def __init__(self, subject, code, cfg, workdir: Path, build_dir: str, decl_mode="neutral"):
         self.subject = subject
         self.workdir = workdir
         self.build_dir = build_dir
-        self.build = recompile.build(subject, code, subject.name, cfg, workdir, build_dir)
+        self.build = recompile.build(subject, code, subject.name, cfg, workdir, build_dir, decl_mode)
         self.runs = 0
         if not self.build.ok:
             raise RuntimeError(f"recompile failed: {self.build.stage}")
@@ -304,7 +304,7 @@ def _probe_source(args):
     dec = _probe_source.dec.decompile("probe", subj.words, subj.entry, subj.name)
     if dec.get("status") != 0 or (silent and dec.get("loss")):
         return None
-    opts = Options(vectors=32, configs=("O2sem",), unicorn=False, build_dir=build_dir)
+    opts = Options(vectors=32, configs=(cfg,), unicorn=False, decl_mode=decl_mode, build_dir=build_dir)
     rep = verify_subject(subj, dec, opts, Path(work) / "v")
     cex = rep.get("counterexample")
     if rep.get("verdict") not in ("mismatch", "mismatch-declared-loss") or not cex:
@@ -337,6 +337,9 @@ def minimize_source(src, fname, opt, target_kinds, silent, work: Path, build_dir
 # --------------------------------------------------------------- driver
 
 def _regs_for_cex(subject, rep_cex, opts_seed=1):
+    if "regsHex" in rep_cex and "arenaSeed" in rep_cex:
+        from .plan import Regs
+        return Regs.unpack(bytes.fromhex(rep_cex["regsHex"])), rep_cex["arenaSeed"]
     i = rep_cex["vector"]
     import random
     poison = abi.poison_regs(random.Random(opts_seed * 7919 + i * 2 + (0 if rep_cex["poison"] == "A" else 1)))
@@ -354,6 +357,7 @@ def reduce_one(rep, out: Path, build_dir: str, dec_client=None, do_source=True):
     sid = rep["id"]
     work = out / "work" / sid.replace("@", "_")
     cex = rep["counterexample"]
+    decl_mode = rep.get("declMode", "neutral")
     target = frozenset(d["kind"] for d in cex["diffs"])
     subj = build_from_source(sid, rep["source"], rep["function"], rep["opt"], work / "orig")
     fx = {"id": sid, "function": rep["function"], "opt": rep["opt"], "category": rep.get("category"),
@@ -362,7 +366,7 @@ def reduce_one(rep, out: Path, build_dir: str, dec_client=None, do_source=True):
     # 1. source
     src, code = rep["source"], rep["code"]
     tried = 0
-    if do_source and dec_client is not None:
+    if do_source and dec_client is not None and decl_mode == "neutral":
         silent = not (rep.get("decompile") or {}).get("loss")
         msrc, best, tried = minimize_source(rep["source"], rep["function"], rep["opt"], target, silent,
                                             work / "src", build_dir, dec_client)
@@ -375,8 +379,9 @@ def reduce_one(rep, out: Path, build_dir: str, dec_client=None, do_source=True):
     fx["sourceReduction"] = {"from": len(rep["source"]), "to": len(src), "candidatesTried": tried}
     fx["frozenDecompilation"] = code
     # 2. inputs
-    oracle = ExecOracle(subj, code, cex.get("config", "O2sem") if cex.get("config") != "O2ub" else "O2sem",
-                        work / "inp", build_dir)
+    fx["config"] = cex.get("config", "O2sem")
+    fx["declMode"] = decl_mode
+    oracle = ExecOracle(subj, code, fx["config"], work / "inp", build_dir, decl_mode)
     regs, seed = _regs_for_cex(subj, cex)
     got, trace = minimize_inputs(oracle, regs, seed, target)
     fx["inputReduction"] = trace
@@ -390,7 +395,7 @@ def reduce_one(rep, out: Path, build_dir: str, dec_client=None, do_source=True):
     fx["inputs"] = {"args": [{"type": t, "reg": f"{f}{n}", "value": hex(r.x[n] if f == "x" else r.v[n])}
                              for (i, f, n), t in zip(subj.proto.assign(), subj.proto.params)],
                     "x": [hex(v) for v in r.x], "v": [hex(v) for v in r.v], "nzcv": hex(r.nzcv),
-                    "arenaSeed": seed, "zeroArena": zero}
+                    "arenaSeed": seed, "zeroArena": zero, "sp": hex(r.sp), "fpsr": hex(r.fpsr)}
     fx["expected"] = _fmt_obs(eo)
     fx["actual"] = _fmt_obs(ad)
     fx["diffs"] = [d for d in observe.compare(eo, ad, frozenset(), subj) if d["kind"] not in observe.SOFT_KINDS][:6]
@@ -431,8 +436,12 @@ def run_reduce(a):
     fixtures.sort(key=lambda f: f["id"])
     fxdir = out / "fixtures"
     fxdir.mkdir(exist_ok=True)
+    failures = out / "unreproduced"
+    failures.mkdir(exist_ok=True)
     for f in fixtures:
-        (fxdir / (f["id"].replace("@", "_") + ".json")).write_text(json.dumps(f, indent=1) + "\n")
+        name = f["id"].replace("@", "_") + ".json"
+        target_dir = fxdir if f.get("minimized") and f.get("inputs") else failures
+        (target_dir / name).write_text(json.dumps(f, indent=1) + "\n")
     ok = [f for f in fixtures if f.get("minimized")]
     summary = {"counterexamples": len(fixtures), "minimized": len(ok),
                "minimizationSuccessRate": round(len(ok) / max(1, len(fixtures)), 3),
@@ -456,6 +465,8 @@ def _fixture_vector(fx, subj):
     r.x = [int(v, 16) for v in inp["x"]]
     r.v = [int(v, 16) for v in inp["v"]]
     r.nzcv = int(inp["nzcv"], 16)
+    r.sp = int(inp.get("sp", "0"), 16)
+    r.fpsr = int(inp.get("fpsr", "0"), 16)
     return r, inp["arenaSeed"], inp["zeroArena"]
 
 
@@ -464,7 +475,9 @@ def check_fixture(fx, work: Path, build_dir: str, dec_client=None):
     the minimal input. live: the current decompiler's status for the case."""
     subj = build_from_source(fx["id"], fx["source"], fx["function"], fx["opt"], work / "subj")
     out = {"id": fx["id"]}
-    oracle = ExecOracle(subj, fx["frozenDecompilation"], "O2sem", work / "frozen", build_dir)
+    cfg = fx.get("config", "O2sem")
+    decl_mode = fx.get("declMode", "neutral")
+    oracle = ExecOracle(subj, fx["frozenDecompilation"], cfg, work / "frozen", build_dir, decl_mode)
     kinds, _e, _a = oracle.run([_fixture_vector(fx, subj)])[0]
     out["frozenDetected"] = bool(kinds) and bool(set(kinds) & set(fx["diffKinds"]))
     if dec_client is not None:
@@ -473,7 +486,7 @@ def check_fixture(fx, work: Path, build_dir: str, dec_client=None):
             out["live"] = "decompile-refused"
         else:
             try:
-                lo = ExecOracle(subj, dec["code"], "O2sem", work / "live", build_dir)
+                lo = ExecOracle(subj, dec["code"], cfg, work / "live", build_dir, decl_mode)
                 k2, _e, _a = lo.run([_fixture_vector(fx, subj)])[0]
                 rep = verify_subject(subj, dec, Options(vectors=32, configs=("O2sem",), unicorn=False,
                                                         build_dir=build_dir), work / "livev")
