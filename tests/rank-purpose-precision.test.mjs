@@ -524,6 +524,8 @@ test('restore exclusions require an affirmative main clause and preserve resourc
   ["Show where the game, on startup, restores the backup", false, null],
   ["Show which tasks open the backup, restore the settings, and validate it", false, null],
   ["Copy the file, restore the backup, and validate it", true, null],
+  ["Check whether the backup exists, please restore the saved score", true, null],
+  ["Check whether the backup exists, and please restore the saved score", true, null],
   ["Show the file; restore the backup", true, null]
 ]) {
     assert.equal(asksToRestore(phrase), expected, phrase);

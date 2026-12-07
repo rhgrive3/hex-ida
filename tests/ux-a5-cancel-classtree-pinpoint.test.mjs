@@ -485,5 +485,12 @@ test('RTTI-only incompleteness must not offer a string continuation', async () =
     const partial = {completeness:{complete:false,reasons:['strings-partial','cxx-rtti-budget-limited']},context:{strings:{complete:false}}};
     assert.ok(appendCompleteness(body,partial,{onContinue}));
     assert.equal(body.querySelectorAll('button').some(b => b.textContent === 'Continue scanning'),true);
+    body.replaceChildren();
+    const readFailed = {completeness:{complete:false,reasons:['strings-read-failed']},context:{strings:{complete:true}}};
+    assert.ok(appendCompleteness(body,readFailed,{onContinue}));
+    assert.equal(body.querySelectorAll('button').some(b => b.textContent === 'Continue scanning'),false);
+    body.replaceChildren();
+    assert.ok(appendCompleteness(body,partial));
+    assert.equal(body.querySelectorAll('button').some(b => b.textContent === 'Continue scanning'),false);
   });
 });
