@@ -1697,7 +1697,7 @@ struct LoweringCtx {
               insts[root].imm == value->type.width_bits;
           const bool w_zero_extended = gp && (value->type.width_bits == 32u || narrow_zext) &&
               binding.reg_count == 1u && binding.regs[0].bank == hex::abi::RegBank::GP &&
-              binding.bits == 64u && root < inst_count &&
+              (binding.bits == 32u || binding.bits == 64u) && root < inst_count &&
               insts[root].reg_class == REG_CLASS_GP && insts[root].width == 32u &&
               insts[root].op != OP_PARAM && insts[root].op != OP_PHI &&
               insts[root].op != OP_CALL && insts[root].op != OP_ICALL &&
@@ -7302,6 +7302,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.entry_block = input.entry_block;
   func_ast.degraded_to_goto = res.structurer.degraded_to_goto ? 1u : 0u;
   func_ast.degrade_reason = static_cast<uint8_t>(res.structurer.degrade_reason);
+  func_ast.diagnostic_unsupported_calls = res.unhandled_op_count != 0u;
 
   if (builder.oom()) {
     res.arena_bytes_used = out_arena.used() - arena_start;

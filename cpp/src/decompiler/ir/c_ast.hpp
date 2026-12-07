@@ -324,6 +324,7 @@ struct CFuncAst {
   uint32_t arm64_neon_helper_mask = 0u;
   bool arm64_neon_fp_helpers = false;
   bool arm64_neon_struct_helpers = false;
+  bool diagnostic_unsupported_calls = false;  // backend validation must reject these diagnostics
 };
 
 static constexpr uint16_t kRetTypedefF32x2 = 1u << 0u;

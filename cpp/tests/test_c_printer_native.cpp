@@ -1826,7 +1826,12 @@ static void test_call_declaration_visit_budget() {
   stmts[2536] = last;
   fn.body = b.make_block(stmts, 2537u);
   const auto over = print_c_function(arena, fn, opts);
-  assert(!over.ok && over.declaration_conflict);
+  assert(over.ok && contains(over.text, "extern uint64_t late_callee();"));
+  // Shared non-call expressions must not cause a false unsupported result.
+  stmts[2536] = b.make_return(b.make_const_int(0u, CType::u(64u)));
+  fn.body = b.make_block(stmts, 2537u);
+  const auto no_calls = print_c_function(arena, fn, opts);
+  assert(no_calls.ok && !no_calls.declaration_conflict);
 }
 
 int main() {

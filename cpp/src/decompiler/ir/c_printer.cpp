@@ -112,18 +112,24 @@ struct ExprVisitGuard {
   uint32_t steps = 0u;
 
   bool enter(const CExpr* e) {
-    if (!e || ++steps > kMaxSteps) return false;
-    if (count >= (kCap * 3u) / 4u) return true;
+    if (!e) return false;
     uintptr_t h = reinterpret_cast<uintptr_t>(e) >> 4u;
     h ^= h >> 16u;
     uint32_t idx = static_cast<uint32_t>(h) & (kCap - 1u);
     for (uint32_t p = 0u; p < kCap; ++p) {
       const CExpr* cur = slots[idx];
       if (cur == e) return false;
-      if (!cur) { slots[idx] = e; ++count; return true; }
+      if (!cur) {
+        // Count actual new traversal work, not references to shared nodes.
+        // Leaves have no recursive expansion and cannot exhaust this budget.
+        if ((e->lhs || e->rhs || e->third || e->arg_count) && ++steps > kMaxSteps)
+          return false;
+        if (count < (kCap * 7u) / 8u) { slots[idx] = e; ++count; }
+        return true;
+      }
       idx = (idx + 1u) & (kCap - 1u);
     }
-    return true;
+    return false;
   }
 };
 
@@ -232,6 +238,12 @@ static bool is_declarable_call_ret(const CType& t, const CFuncAst& func) {
   if (t.ptr_depth == 0u && t.kind == CTYPE_VOID) return true;
   if (t.ptr_depth == 0u && t.kind == CTYPE_FLOAT && (t.width_bits == 32u || t.width_bits == 64u)) return true;
   if (t.ptr_depth == 0u && (t.kind == CTYPE_INT || t.kind == CTYPE_UINT) && t.width_bits == 128u) return true;
+  if (t.ptr_depth == 0u && t.kind == CTYPE_CUSTOM) {
+    if (func.arm64_vec64_typedef && t.width_bits == 64u &&
+        t.custom_name == hex::StringView("hex_vec64_t", 11u)) return true;
+    if (func.arm64_vec128_typedef && t.width_bits == 128u &&
+        t.custom_name == hex::StringView("hex_vec128_t", 12u)) return true;
+  }
   return func.arm64_ret_typedef_mask != 0u && t.ptr_depth == 0u && t.kind == CTYPE_CUSTOM &&
          t.custom_name.size() >= 8u &&
          hex::StringView(t.custom_name.data(), 8u) == hex::StringView("hex_ret_", 8u);
@@ -365,6 +377,11 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
   // A direct site without a C type still receives X0.
   const CType site = !direct_ret ? CType::unknown()
                      : (direct_ret->is_known() ? *direct_ret : CType::u(64u));
+  // Diagnostic HFA expressions are already marked unsupported by the backend.
+  // Retain the diagnostic text without inventing a source-level prototype.
+  if (direct_ret && !no_unproto_decl && func.diagnostic_unsupported_calls &&
+      site.kind == CTYPE_CUSTOM && site.ptr_depth == 0u &&
+      sv_starts_with(site.custom_name, "hex_hfa_")) return;
   const bool is_void_site = direct_ret && site.ptr_depth == 0u && site.kind == CTYPE_VOID;
   const bool constrains = !direct_ret || !is_void_site || call_sig != nullptr || no_unproto_decl;
   uint32_t i = 0u;
