@@ -1661,6 +1661,7 @@ struct LoweringCtx {
     if (!self_call && (!site || !site->has_proto || !has_variadic_arg)) {
       bool has_f32_arg = false;
       bool has_wide128_arg = false;
+      bool has_scalar128_arg = false;
       bool has_vector128_arg = false;
       bool has_unknown_arg_type = false;
       for (uint32_t i = 0u; i < argc; ++i) {
@@ -1673,6 +1674,9 @@ struct LoweringCtx {
           has_f32_arg = true;
         } else if (arg->type.ptr_depth == 0u && arg->type.width_bits == 128u) {
           has_wide128_arg = true;
+          if (arg->type.kind == CTYPE_INT || arg->type.kind == CTYPE_UINT) {
+            has_scalar128_arg = true;
+          }
           if (arg->type.kind == CTYPE_CUSTOM &&
               arg->type.custom_name == hex::StringView("hex_vec128_t", 12u)) has_vector128_arg = true;
         }
@@ -1687,10 +1691,15 @@ struct LoweringCtx {
           ++*unknown_arg_count;
         }
       }
-      // Preserve a typed call when float/128-bit args are passed, because
-      // CPrinter emits unprototyped extern declarations (`extern ret fn();`)
-      // where default argument promotion would promote float -> double.
-      if ((has_f32_arg || ((!site || !site->has_proto) && has_wide128_arg)) && !has_unknown_arg_type) {
+      // Preserve a typed call when float or scalar 128-bit args/returns are
+      // used, because CPrinter emits unprototyped extern declarations (`extern ret fn();`)
+      // where default argument promotion would promote float -> double and
+      // 128-bit returns are omitted from extern declarations.
+      const bool ret_is_scalar128 = (argc > 0u && ret_ty.ptr_depth == 0u && ret_ty.width_bits == 128u &&
+                                     (ret_ty.kind == CTYPE_INT || ret_ty.kind == CTYPE_UINT));
+      if ((has_f32_arg || has_scalar128_arg || ret_is_scalar128 ||
+           ((!site || !site->has_proto) && has_wide128_arg)) &&
+          !has_unknown_arg_type) {
         need_typed_unproto_cast = true;
       }
     }

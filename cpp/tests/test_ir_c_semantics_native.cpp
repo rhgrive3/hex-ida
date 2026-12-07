@@ -816,6 +816,110 @@ int main(void) {
     rmdir(fdir);
   }
 
+  // Known-prototype __int128 direct call must preserve typed call so upper 64 bits
+  // of the 128-bit return are not truncated by an implicit int return.
+  {
+    static const uint32_t call_i128_words[] = {
+        0xD2800540u,  // mov x0, #42
+        0xD2800001u,  // mov x1, #0
+        0x940003FEu,  // bl 0x2000 (from base 0x1000 + 8)
+        0xCA010000u,  // eor x0, x0, x1
+        0xD65F03C0u,  // ret
+    };
+    hex::abi::TypeDesc arg_desc{};
+    arg_desc.type_name = "unsigned __int128";
+    arg_desc.bits = 128u;
+    arg_desc.bytes = 16u;
+    arg_desc.is_signed = hex::abi::TriBool::FALSE_VAL;
+    hex::abi::CallPrototype i128_proto{};
+    i128_proto.args = &arg_desc;
+    i128_proto.arg_count = 1u;
+    i128_proto.has_args = true;
+    i128_proto.fixed_param_count = -1;
+    i128_proto.has_return = true;
+    i128_proto.ret.type_name = "unsigned __int128";
+    i128_proto.ret.bits = 128u;
+    i128_proto.ret.bytes = 16u;
+    i128_proto.ret.is_signed = hex::abi::TriBool::FALSE_VAL;
+    i128_proto.ret.returns_value = true;
+    SsaCallProtoLookup protos{};
+    protos.user = &i128_proto;
+    protos.resolve = [](void* user, uint64_t, uint32_t, hex::abi::CallPrototype* out) -> bool {
+      *out = *static_cast<const hex::abi::CallPrototype*>(user);
+      return true;
+    };
+    hex::decompiler::UserDecompileContext uctx{};
+    uctx.reset();
+    if (uctx.set_func("call_i128_hi", 12u, "uint64_t", 8u) != HEX_OK) {
+      std::fputs("call_i128_hi: could not set return type\n", stderr);
+      return 1;
+    }
+    hex::Arena sa, oa;
+    sa.init_fixed(scratch, sizeof(scratch));
+    oa.init_fixed(output, sizeof(output));
+    IrV2Inputs in{};
+    in.words = call_i128_words;
+    in.word_count = sizeof(call_i128_words) / sizeof(call_i128_words[0]);
+    in.base_addr = 0x1000;
+    in.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    in.name = "call_i128_hi";
+    in.name_len = 12u;
+    in.emit_stdint_header = true;
+    in.protos = &protos;
+    in.user_ctx = nullptr;
+    in.callee_name = [](void*, uint64_t target, uint32_t* out_len) -> const char* {
+      if (target == 0x2000ULL) {
+        *out_len = 9u;
+        return "transform";
+      }
+      return nullptr;
+    };
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
+    if (status != HEX_OK || !res.text || !res.text_len) {
+      std::fprintf(stderr, "call_i128_hi decompile failed: status=%d stage=%d loss=0x%llx text=%.*s\n",
+                   status, static_cast<int>(res.failed_stage),
+                   static_cast<unsigned long long>(res.loss_flags),
+                   static_cast<int>(res.text_len), res.text ? res.text : "");
+      return 1;
+    }
+    char idir[] = "./.hex-ir-i128call-XXXXXX";
+    if (!mkdtemp(idir)) {
+      std::perror("cannot create i128 call test workspace");
+      return 1;
+    }
+    const std::string caller_c = std::string(idir) + "/caller.c";
+    const std::string callee_c = std::string(idir) + "/callee.c";
+    const std::string ibin = std::string(idir) + "/run";
+    {
+      std::ofstream f(caller_c);
+      f << std::string(res.text, res.text_len)
+        << "\n#include <assert.h>\n"
+        << "int main(void) {\n"
+        << "  assert(call_i128_hi() == 43ULL);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    {
+      std::ofstream f(callee_c);
+      f << "#include <stdint.h>\n"
+        << "unsigned __int128 transform(unsigned __int128 v) { return ((unsigned __int128)1 << 64) | (uint64_t)v; }\n";
+    }
+    char opt0[] = "-O0";
+    char* icompile[] = {cc, std, opt0, strict, strict_ptr, strict_decl, out,
+                        const_cast<char*>(ibin.c_str()), const_cast<char*>(caller_c.c_str()),
+                        const_cast<char*>(callee_c.c_str()), nullptr};
+    char* irun[] = {const_cast<char*>(ibin.c_str()), nullptr};
+    if (!launch(cc, icompile) || !launch(irun[0], irun)) {
+      std::fprintf(stderr, "128-bit direct call failed at -O0 (see %s)\n", caller_c.c_str());
+      return 1;
+    }
+    unlink(caller_c.c_str());
+    unlink(callee_c.c_str());
+    unlink(ibin.c_str());
+    rmdir(idir);
+  }
+
   std::puts("test_ir_c_semantics_native: carry, word wrap, 32-byte Q effects, FP constant, FP register-bit branch, and bitfield merge PASS");
   return 0;
 }
