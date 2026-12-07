@@ -376,9 +376,9 @@ export function fingerprintBinarySdk(rawInput = {}) {
     } else if (uniqueDylibs.some((d) => d.includes('libc.so.6'))) {
       libc = 'glibc';
     } else if (platform === 'windows' || format === 'pe') {
-      const lowerDylibs = uniqueDylibs.map((d) => d.toLowerCase());
-      if (lowerDylibs.some((d) => d.includes('ucrtbase') || d.includes('api-ms-win-crt-'))) libc = 'ucrt';
-      else if (lowerDylibs.some((d) => d.includes('msvcrt') || d.includes('vcruntime'))) libc = 'msvcrt';
+      const lowerDylibs = dylibBasenames.map((d) => d.toLowerCase());
+      if (lowerDylibs.some((d) => /^(?:ucrtbase[d]?|api-ms-win-crt-[a-z0-9-]+-l\d+-\d+-\d+)\.dll$/.test(d))) libc = 'ucrt';
+      else if (lowerDylibs.some((d) => /^(?:msvcrt[d]?|msvcr\d{2,3}d?|vcruntime\d{3}(?:_\d+)?d?)\.dll$/.test(d))) libc = 'msvcrt';
     }
   }
 

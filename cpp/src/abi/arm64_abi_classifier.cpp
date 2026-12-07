@@ -344,7 +344,12 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
         out.first_member_bytes = elem_bytes;
         out.max_member_alignment = u32_max(natural_align, nested_max_align);
         out.all_members_have_alignment = true;
-        out.members_homogeneous = true;
+        const char* flat_hint = desc.abi_class_hint ? desc.abi_class_hint : "";
+        const bool wants_hfa = desc.is_hfa == TriBool::TRUE_VAL ||
+            str_contains_ci(flat_hint, "hfa") || str_contains_ci(flat_hint, "homogeneous");
+        const bool wants_hva = desc.is_hva == TriBool::TRUE_VAL ||
+            str_contains_ci(flat_hint, "hva");
+        out.members_homogeneous = (!wants_hfa || is_hfa_flat) && (!wants_hva || is_hva_flat);
         return out;
       }
     }

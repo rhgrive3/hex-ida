@@ -1292,6 +1292,45 @@ int main() {
     hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto64, ret64);
     assert(ret64.partial == 0u && ret64.abi_class == hex::abi::AbiClass::HFA && ret64.reg_count == 2u);
 
+    // Flattened physical leaf class must agree with explicit HFA/HVA metadata.
+    auto check_flat_kind = [](hex::abi::TypeDesc td, bool hfa, bool expected_partial) {
+      td.is_hfa = hfa ? hex::abi::TriBool::TRUE_VAL : hex::abi::TriBool::FALSE_VAL;
+      td.is_hva = hfa ? hex::abi::TriBool::FALSE_VAL : hex::abi::TriBool::TRUE_VAL;
+      hex::abi::CallPrototype p{};
+      p.args = &td;
+      p.arg_count = 1u;
+      p.has_args = true;
+      p.ret = td;
+      p.has_return = true;
+      hex::abi::ClassifiedCallArgs a{};
+      hex::abi::ClassifiedReturn r{};
+      hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, p, a);
+      hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_ARM64, p, r);
+      assert((a.partial != 0u) == expected_partial);
+      assert((r.partial != 0u) == expected_partial);
+      if (!expected_partial) {
+        const auto cls = hfa ? hex::abi::AbiClass::HFA : hex::abi::AbiClass::HVA;
+        assert(a.src_count == 2u && a.srcs[0].abi_class == cls);
+        assert(r.reg_count == 2u && r.abi_class == cls);
+      }
+    };
+    check_flat_kind(td64, true, false);
+    check_flat_kind(td64, false, true);
+    hex::abi::MemberDesc vec = arr64;
+    vec.type_name = "float32x4_t";
+    vec.bits = 128u;
+    vec.bytes = 16u;
+    vec.alignment = 16u;
+    vec.element_stride = 16u;
+    hex::abi::TypeDesc tdvec = td64;
+    tdvec.type_name = "struct DarwinVecArr";
+    tdvec.bits = 256u;
+    tdvec.bytes = 32u;
+    tdvec.alignment = 16u;
+    tdvec.members = &vec;
+    check_flat_kind(tdvec, false, false);
+    check_flat_kind(tdvec, true, true);
+
     hex::abi::MemberDesc arr128 = arr64;
     arr128.bits = 128u;
     arr128.bytes = 16u;
