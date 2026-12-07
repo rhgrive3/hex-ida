@@ -99,7 +99,8 @@ export function normalizeArm64Slice(bytes, maxBytes = 32) {
   };
 }
 
-export function computeArm64TailCrc16(bytes, tailOffset, tailLen) {
+export function computeArm64TailCrc16(bytes, tailOffset, tailLen, normalizerVersion = 2) {
+  if (normalizerVersion !== 1 && normalizerVersion !== 2) return null;
   if (
     !(bytes instanceof Uint8Array)
     || !Number.isSafeInteger(tailOffset) || tailOffset < 0
@@ -114,6 +115,7 @@ export function computeArm64TailCrc16(bytes, tailOffset, tailLen) {
   const aligned = tailLen & ~3;
   let adrpRegMask = 0;
   for (let off = 0; off < aligned; off += 4) {
+    if (normalizerVersion === 1 && (off & 31) === 0) adrpRegMask = 0;
     const srcOff = tailOffset + off;
     const w = (
       bytes[srcOff]
@@ -190,7 +192,7 @@ export function computeArm64TailCrc16(bytes, tailOffset, tailLen) {
         const rt = w & 31;
         if (rt < 31) adrpRegMask &= ~(1 << rt);
       }
-      if ((w & 0x00200400) === 0x00000400) {
+      if (normalizerVersion !== 1 && (w & 0x00200400) === 0x00000400) {
         const rn = (w >>> 5) & 31;
         if (rn < 31) adrpRegMask &= ~(1 << rn);
       }

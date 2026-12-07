@@ -12,6 +12,7 @@ import {
 
 export const HSIG1_MAGIC = 0x47495348; // "HSIG" in Little-Endian
 export const HSIG1_VERSION = 1;
+export const HSIG_NORMALIZER_VERSION = 2;
 export const HSIG1_HEADER_SIZE = 32; // HexSigHeader (32B, alignas(4))
 export const HSIG1_ENTRY_SIZE = 96;  // HexSigEntry  (96B, alignas(8))
 export const HSIG1_MATCH_RESULT_SIZE = 32; // HexSigMatchResult (32B, alignas(8))
@@ -45,7 +46,7 @@ function normalizeArchBit(arch) {
  * Encode `{ entries, archMask }` into an exact C++-compatible HSIG1 binary blob:
  *   - HexSigHeader (32B @ 0x00):
  *       +0x00 magic[4] ("HSIG")
- *       +0x04 version (u16 = 1)
+ *       +0x04 version (u16 = 1 or 2; normalization contract)
  *       +0x06 arch_mask (u16: 1=ARM64, 2=X64, 3=BOTH)
  *       +0x08 entry_count (u32)
  *       +0x0C entries_off (u32 = 32, 8B aligned)
@@ -71,7 +72,13 @@ function normalizeArchBit(arch) {
  *       +0x40 u8  wildcard_mask[32]
  *   - StringPool (UTF-8 NUL-terminated @ str_pool_off)
  */
-export function encodeHsig1Pack({ entries = [], archMask = 0 } = {}) {
+export function encodeHsig1Pack({ entries = [], archMask = 0, version: requestedVersion } = {}) {
+  const versions = new Set(entries.map(e => e.normalizerVersion ?? requestedVersion ?? HSIG1_VERSION));
+  const version = requestedVersion ?? (versions.size === 1 ? versions.values().next().value : HSIG1_VERSION);
+  if (![HSIG1_VERSION, HSIG_NORMALIZER_VERSION].includes(version)
+      || [...versions].some(v => v !== version)) {
+    throw new Error('HSIG1: mixed or unsupported normalizer versions; regenerate or separate packs');
+  }
   const encoder = new TextEncoder();
   const strMap = new Map();
   const strChunks = [];
@@ -122,7 +129,7 @@ export function encodeHsig1Pack({ entries = [], archMask = 0 } = {}) {
 
   // Header (32B)
   dv.setUint32(0x00, HSIG1_MAGIC, true);
-  dv.setUint16(0x04, HSIG1_VERSION, true);
+  dv.setUint16(0x04, version, true);
   dv.setUint16(0x06, computedArchMask & 0xffff, true);
   dv.setUint32(0x08, interned.length >>> 0, true);
   dv.setUint32(0x0c, entriesOff >>> 0, true);
@@ -220,7 +227,7 @@ export function decodeHsig1Pack(blob) {
     throw new Error(`HSIG1: invalid magic 0x${magic.toString(16)}`);
   }
   const version = dv.getUint16(0x04, true);
-  if (version !== HSIG1_VERSION) {
+  if (version !== HSIG1_VERSION && version !== HSIG_NORMALIZER_VERSION) {
     throw new Error(`HSIG1: unsupported version ${version}`);
   }
   const archMask = dv.getUint16(0x06, true);
@@ -295,6 +302,7 @@ export function decodeHsig1Pack(blob) {
     const mask = blob.slice(off + 0x40, off + 0x60);
 
     entries[i] = {
+      normalizerVersion: version,
       symbolName,
       nameOff,
       nameLen,

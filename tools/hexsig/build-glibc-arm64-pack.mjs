@@ -580,6 +580,7 @@ async function main() {
     const rawBlob = encodeHsig1Pack({
       entries: shardEntriesList.map((e) => ({ ...e, libId: i })),
       archMask: HEXSIG_ARCH_ARM64,
+      version: 2, // writeback-aware continuous-tail normalization
     });
     if (rawBlob.length > HSIG1_MAX_SLOT4_BYTES) {
       throw new Error(`Shard ${packId} exceeds Slot 4 limit: ${rawBlob.length} > ${HSIG1_MAX_SLOT4_BYTES}`);

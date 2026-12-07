@@ -27,6 +27,7 @@ struct MountedHsigPack {
   uint32_t entries_off;
   uint32_t str_pool_off;
   uint32_t str_pool_len;
+  uint16_t normalizer_version;
 };
 
 struct HsigIndexEntry {
@@ -45,7 +46,7 @@ struct HsigLenSpan {
   uint8_t pad[3];
 };
 
-MountedHsigPack g_pack{false, nullptr, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+MountedHsigPack g_pack{false, nullptr, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
 HsigIndexEntry g_index[kMaxIndexEntries];
 uint32_t g_index_count = 0u;
 HsigLenSpan g_len_spans[32];
@@ -214,7 +215,7 @@ inline bool is_arm64_landing_pad(uint32_t w) {
 }
 
 // Legacy ARM64 single-instruction mask (bit-for-bit parity with js/targets/architecture/arm64/hexsig-norm.js)
-inline uint32_t normalize_arm64_word_legacy(uint32_t w, uint32_t& adrp_reg_mask) {
+inline uint32_t normalize_arm64_word_legacy(uint32_t w, uint32_t& adrp_reg_mask, bool pack_v1 = false) {
   uint32_t mask = 0xFFFFFFFFu;
 
   if ((w & 0x1F000000u) == 0x10000000u) {
@@ -295,7 +296,7 @@ inline uint32_t normalize_arm64_word_legacy(uint32_t w, uint32_t& adrp_reg_mask)
       if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
     }
     // Immediate pre/post-index (bit 21 clear, bit 10 set) updates the base.
-    if ((w & 0x00200400u) == 0x00000400u) {
+    if (!pack_v1 && (w & 0x00200400u) == 0x00000400u) {
       const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
       if (rn < 31u) adrp_reg_mask &= ~(1u << rn);
     }
@@ -313,14 +314,15 @@ inline uint32_t normalize_arm64_slice_legacy(
     uint32_t code_len,
     uint8_t* out_norm,
     uint8_t* out_mask,
-    uint32_t max_bytes) {
+    uint32_t max_bytes,
+    bool pack_v1 = false) {
   const uint32_t avail = code_len & ~3u;
   const uint32_t norm_len = avail < max_bytes ? avail : max_bytes;
   uint32_t adrp_reg_mask = 0u;
 
   for (uint32_t off = 0u; off < norm_len; off += 4u) {
     const uint32_t w = read_u32_le(code_ptr, off);
-    const uint32_t mask = normalize_arm64_word_legacy(w, adrp_reg_mask);
+    const uint32_t mask = normalize_arm64_word_legacy(w, adrp_reg_mask, pack_v1);
     write_u32_le(out_norm, off, w & mask);
     write_u32_le(out_mask, off, mask);
   }
@@ -333,7 +335,7 @@ inline uint32_t normalize_arm64_slice_legacy(
 }
 
 // Cross-toolchain ARM64 single-instruction mask (exact match with glibc-arm64*.hsig1.gz builder)
-inline uint32_t normalize_arm64_word_cross_toolchain(uint32_t w, uint32_t& adrp_reg_mask) {
+inline uint32_t normalize_arm64_word_cross_toolchain(uint32_t w, uint32_t& adrp_reg_mask, bool pack_v1 = false) {
   uint32_t mask = 0xFFFFFFFFu;
 
   if ((w & 0x9F000000u) == 0x90000000u) {
@@ -419,7 +421,7 @@ inline uint32_t normalize_arm64_word_cross_toolchain(uint32_t w, uint32_t& adrp_
       if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
     }
     // Immediate pre/post-index (bit 21 clear, bit 10 set) updates the base.
-    if ((w & 0x00200400u) == 0x00000400u) {
+    if (!pack_v1 && (w & 0x00200400u) == 0x00000400u) {
       const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
       if (rn < 31u) adrp_reg_mask &= ~(1u << rn);
     }
@@ -440,14 +442,15 @@ inline uint32_t normalize_arm64_slice_cross_toolchain(
     uint32_t code_len,
     uint8_t* out_norm,
     uint8_t* out_mask,
-    uint32_t max_bytes) {
+    uint32_t max_bytes,
+    bool pack_v1 = false) {
   const uint32_t avail = code_len & ~3u;
   const uint32_t norm_len = avail < max_bytes ? avail : max_bytes;
   uint32_t adrp_reg_mask = 0u;
 
   for (uint32_t off = 0u; off < norm_len; off += 4u) {
     const uint32_t w = read_u32_le(code_ptr, off);
-    const uint32_t mask = normalize_arm64_word_cross_toolchain(w, adrp_reg_mask);
+    const uint32_t mask = normalize_arm64_word_cross_toolchain(w, adrp_reg_mask, pack_v1);
     write_u32_le(out_norm, off, w & mask);
     write_u32_le(out_mask, off, mask);
   }
@@ -465,11 +468,12 @@ inline uint32_t normalize_arm64_slice_with_flags(
     uint32_t flags,
     uint8_t* out_norm,
     uint8_t* out_mask,
-    uint32_t max_bytes) {
+    uint32_t max_bytes,
+    bool pack_v1 = false) {
   if ((flags & HEX_SIG_FLAG_CROSS_TOOLCHAIN) != 0u) {
-    return normalize_arm64_slice_cross_toolchain(code_ptr, code_len, out_norm, out_mask, max_bytes);
+    return normalize_arm64_slice_cross_toolchain(code_ptr, code_len, out_norm, out_mask, max_bytes, pack_v1);
   }
-  return normalize_arm64_slice_legacy(code_ptr, code_len, out_norm, out_mask, max_bytes);
+  return normalize_arm64_slice_legacy(code_ptr, code_len, out_norm, out_mask, max_bytes, pack_v1);
 }
 
 inline bool x64_two_byte_has_modrm(uint8_t op2) {
@@ -699,13 +703,26 @@ inline uint16_t compute_normalized_tail_crc16(
     uint32_t tail_offset,
     uint32_t tail_len,
     uint32_t arch,
-    uint32_t flags) {
+    uint32_t flags,
+    bool pack_v1 = false) {
   if (tail_len == 0u || tail_offset > code_len || tail_len > code_len - tail_offset) {
     return 0u;
   }
   const uint8_t* tail_ptr = code_ptr + tail_offset;
   if (arch != HEX_SIG_ARCH_ARM64) {
-    return compute_normalized_x64_tail_crc16(tail_ptr, tail_len);
+    if (!pack_v1) return compute_normalized_x64_tail_crc16(tail_ptr, tail_len);
+    // v1 signatures were computed in independent 32-byte windows.
+    uint16_t crc = 0xFFFFu;
+    for (uint32_t off = 0u; off < tail_len;) {
+      const uint32_t rem = tail_len - off;
+      const uint32_t chunk = rem < 32u ? rem : 32u;
+      uint8_t norm[32];
+      uint8_t mask[32];
+      const uint32_t nlen = normalize_x64_slice(tail_ptr + off, chunk, norm, mask, chunk);
+      crc = crc16_ccitt_update(crc, norm, nlen);
+      off += chunk;
+    }
+    return crc;
   }
   const bool cross_tc = (flags & HEX_SIG_FLAG_CROSS_TOOLCHAIN) != 0u;
   const uint32_t aligned = tail_len & ~3u;
@@ -715,9 +732,10 @@ inline uint16_t compute_normalized_tail_crc16(
 
   for (uint32_t off = 0u; off < aligned; off += 4u) {
     const uint32_t w = read_u32_le(tail_ptr, off);
+    if (pack_v1 && (off & 31u) == 0u) adrp_reg_mask = 0u;
     const uint32_t mask = cross_tc
-                              ? normalize_arm64_word_cross_toolchain(w, adrp_reg_mask)
-                              : normalize_arm64_word_legacy(w, adrp_reg_mask);
+                              ? normalize_arm64_word_cross_toolchain(w, adrp_reg_mask, pack_v1)
+                              : normalize_arm64_word_legacy(w, adrp_reg_mask, pack_v1);
     write_u32_le(norm_word, 0u, w & mask);
     crc = crc16_ccitt_update(crc, norm_word, 4u);
   }
@@ -907,7 +925,7 @@ HexStatus hex_hexsig_mount(const uint8_t* pack_ptr, uint32_t pack_len) {
     return HEX_ERR_INVALID_ARG;
   }
 
-  // Validate header magic "HSIG" and version == 1
+  // Validate header magic "HSIG" and supported normalization version.
   if (pack_ptr[0] != 'H' || pack_ptr[1] != 'S' || pack_ptr[2] != 'I' || pack_ptr[3] != 'G') {
     return HEX_ERR_INVALID_ARG;
   }
@@ -920,7 +938,7 @@ HexStatus hex_hexsig_mount(const uint8_t* pack_ptr, uint32_t pack_len) {
   const uint32_t total_size = read_u32_le(pack_ptr, 0x18u);
   const uint32_t expected_crc = read_u32_le(pack_ptr, 0x1Cu);
 
-  if (version != 1u) return HEX_ERR_UNSUPPORTED;
+  if (version != 1u && version != 2u) return HEX_ERR_UNSUPPORTED;
   if (arch_mask == 0u || (arch_mask & ~(HEX_SIG_ARCH_ARM64 | HEX_SIG_ARCH_X64)) != 0u) {
     return HEX_ERR_INVALID_ARG;
   }
@@ -995,6 +1013,7 @@ HexStatus hex_hexsig_mount(const uint8_t* pack_ptr, uint32_t pack_len) {
   g_pack.pack_len = pack_len;
   g_pack.arena_generation = slot_info.generation;
   g_pack.arch_mask = arch_mask;
+  g_pack.normalizer_version = version;
   g_pack.entry_count = entry_count;
   g_pack.entries_off = entries_off;
   g_pack.str_pool_off = str_pool_off;
@@ -1146,7 +1165,7 @@ HexStatus hex_hexsig_match_fn_ex(
   uint8_t q_mask[32];
   uint32_t q_len = 0u;
   if (arch == HEX_SIG_ARCH_ARM64) {
-    q_len = normalize_arm64_slice_with_flags(eff_ptr, eff_len, flags, q_norm, q_mask, 32u);
+    q_len = normalize_arm64_slice_with_flags(eff_ptr, eff_len, flags, q_norm, q_mask, 32u, g_pack.normalizer_version == 1u);
   } else {
     q_len = normalize_x64_slice(eff_ptr, eff_len, q_norm, q_mask, 32u);
   }
@@ -1206,7 +1225,7 @@ HexStatus hex_hexsig_match_fn_ex(
           static_cast<uint32_t>(e.tail_len) > eff_len - static_cast<uint32_t>(e.tail_offset)) {
         return;
       }
-      actual_crc = compute_normalized_tail_crc16(eff_ptr, eff_len, e.tail_offset, e.tail_len, arch, flags);
+      actual_crc = compute_normalized_tail_crc16(eff_ptr, eff_len, e.tail_offset, e.tail_len, arch, flags, g_pack.normalizer_version == 1u);
       if (actual_crc != e.tail_crc16) return;
       tail_matched = 1u;
     }
@@ -1774,7 +1793,7 @@ uint32_t hex_hexsig_match_fn_candidates(
   uint8_t q_mask[32];
   uint32_t q_len = 0u;
   if (arch == HEX_SIG_ARCH_ARM64) {
-    q_len = normalize_arm64_slice_with_flags(eff_ptr, eff_len, flags, q_norm, q_mask, 32u);
+    q_len = normalize_arm64_slice_with_flags(eff_ptr, eff_len, flags, q_norm, q_mask, 32u, g_pack.normalizer_version == 1u);
   } else {
     q_len = normalize_x64_slice(eff_ptr, eff_len, q_norm, q_mask, 32u);
   }
@@ -1830,7 +1849,7 @@ uint32_t hex_hexsig_match_fn_candidates(
           static_cast<uint32_t>(e.tail_len) > eff_len - static_cast<uint32_t>(e.tail_offset)) {
         return;
       }
-      const uint16_t actual_crc = compute_normalized_tail_crc16(eff_ptr, eff_len, e.tail_offset, e.tail_len, arch, flags);
+      const uint16_t actual_crc = compute_normalized_tail_crc16(eff_ptr, eff_len, e.tail_offset, e.tail_len, arch, flags, g_pack.normalizer_version == 1u);
       if (actual_crc != e.tail_crc16) return;
       tail_matched = 1u;
     }

@@ -431,7 +431,7 @@ std::vector<uint8_t> make_single_tail_pack(
   const uint32_t total_size = str_pool_off + str_pool_len;
   std::vector<uint8_t> buf(total_size, 0u);
   buf[0] = 'H'; buf[1] = 'S'; buf[2] = 'I'; buf[3] = 'G';
-  write_u16(buf.data(), 0x04, 1u);
+  write_u16(buf.data(), 0x04, 2u);
   write_u16(buf.data(), 0x06, HEX_SIG_ARCH_ARM64);
   write_u32(buf.data(), 0x08, 1u);
   write_u32(buf.data(), 0x0C, entries_off);
