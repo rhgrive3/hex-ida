@@ -494,14 +494,19 @@ function projectCommittedComparisonViews(ir, writer) {
     if (rowMonotonic && cmpPos >= 0) {
       lastBarrier = preceding[cmpPos];
     } else {
-      let bestRow = -Infinity;
+      let bestRow = -Infinity, bestPos = -1, lastNullBarrierPos = -1;
       for (let i = 0; i < insts.length; i++) {
         const inst = insts[i];
-        if (!isMemoryBarrier(inst) || inst.row == null) continue;
+        if (!isMemoryBarrier(inst)) continue;
+        if (inst.row == null) {
+          if (cmpPos < 0 || i < cmpPos) lastNullBarrierPos = i;
+          continue;
+        }
         const r = Number(inst.row);
         if (r > cmpRow || (r === cmpRow && !(cmpPos >= 0 && i < cmpPos))) continue;
-        if (r >= bestRow) { bestRow = r; lastBarrier = inst; }
+        if (r >= bestRow) { bestRow = r; bestPos = i; lastBarrier = inst; }
       }
+      if (lastBarrier && lastNullBarrierPos > bestPos) lastBarrier = null;
     }
     for (let index = 0; index < (cmp.args?.length ?? 0); index++) {
       const value = cmp.args[index]?.value;
