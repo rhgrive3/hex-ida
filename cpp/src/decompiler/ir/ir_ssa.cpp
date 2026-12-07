@@ -5332,8 +5332,8 @@ HexStatus build_arm64_ssa(
           tm.succ_false = (out->blk_end[b] < word_count) ? static_cast<int32_t>(out->insn_to_blk[out->blk_end[b]]) : -1;
         } else if (last.kind == DEC_RET || (last.kind == DEC_PAC && (last.subop == PAC_RETAA || last.subop == PAC_RETAB))) {
           tm.op = TERM_RET;
-          tm.val = cur_val[reg_slot_gp(0u)];
-          ret_vec[b] = cur_val[reg_slot_vec(0u)];
+          tm.val = eff_opts.explicit_void_return ? kNoVal : cur_val[reg_slot_gp(0u)];
+          ret_vec[b] = eff_opts.explicit_void_return ? kNoVal : cur_val[reg_slot_vec(0u)];
           for (uint32_t k = 0u; k < 3u; ++k) {
             ret_vec_hi[b * 3u + k] = cur_val[reg_slot_vec(1u + k)];
           }
@@ -5451,6 +5451,11 @@ HexStatus build_arm64_ssa(
         mark_proven_callee_saved_spills(arena, *out, opts, exit_callee_vals, exit_is_ret);
     if (spill_st != HEX_OK) return spill_st;
 
+    if (eff_opts.explicit_void_return) {
+      out->has_ret_val = false;
+      out->ret_is_fp = false;
+      out->ret_width = 0u;
+    } else {
     out->has_ret_val = any_x0_written;
     // Without signature metadata, recover a scalar FP return only when
     // there is no competing x0 result and every return reaches a consistent
@@ -6218,6 +6223,7 @@ HexStatus build_arm64_ssa(
         }
       }
     }
+    }  // Infer a return only when the enclosing function is not explicitly void.
   }
 
   // Build per-block instruction index arrays (PHIs first, then program order)

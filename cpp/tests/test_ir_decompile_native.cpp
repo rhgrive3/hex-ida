@@ -1489,7 +1489,45 @@ static void test_ret_abi_ambiguous_rejects_even_with_user_ret_hint() {
   }
 }
 
+static void test_explicit_void_shared_return_discards_bank_residue() {
+  const uint32_t words[] = {
+      0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+      0xB4000060u,  // cbz x0, -> 4
+      enc_bl(16),   // opaque call, both result banks unknown
+      0x14000003u,  // b -> 6
+      0xD2800020u,  // mov x0, #1
+      0xF9000020u,  // str x0, [x1]
+      0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+      enc_ret(),
+  };
+  for (bool declare_void : {false, true}) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::UserDecompileContext uctx{};
+    CHECK(uctx.set_func("f", 1u, declare_void ? "void" : "int", declare_void ? 4u : 3u) == HEX_OK);
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.callee_name = resolve_tail_target;
+    in.user_ctx = &uctx;
+    IrV2Result res{};
+    const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!declare_void) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+      continue;
+    }
+    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
+    CHECK(str_contains(res.text, res.text_len, "void f("));
+    CHECK(str_contains(res.text, res.text_len, "target("));
+    CHECK(!str_contains(res.text, res.text_len, "return "));
+  }
+}
+
 int main() {
+  test_explicit_void_shared_return_discards_bank_residue();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();
   test_known_fp_callee_result_at_opaque_or_proven_call();

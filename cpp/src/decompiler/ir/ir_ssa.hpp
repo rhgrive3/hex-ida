@@ -166,6 +166,9 @@ struct SsaBuildOptions {
   // GP (x0..x7) and FP (v0..v7) arguments alive across DCE and attach them
   // to SsaFunction::call_args[].
   bool preserve_unprototyped_call_args = false;
+  // An authoritative void declaration has no local architectural return value.
+  // Do not let unused X0/V0 residues become SSA return roots.
+  bool explicit_void_return = false;
 };
 
 // Register state reaching a call, captured immediately before each OP_CALL / OP_ICALL

@@ -529,6 +529,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
                          in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
   ssa_opts.is_swift_abi = in.swift_abi;
   ssa_opts.run_optimize = true;
+  ssa_opts.explicit_void_return = user_declares_void_return(in.user_ctx);
   ssa_opts.preserve_unprototyped_call_args = true;
   ssa_opts.call_arg_roots = resolve_call_arg_roots;
   ssa_opts.call_arg_roots_v2 = resolve_call_arg_roots_v2;
