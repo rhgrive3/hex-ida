@@ -1471,7 +1471,24 @@ void test_aliased_result_and_scratch_arena_compaction() {
     assert(map.unique_count == count + 1u);
     assert(map.chunk_cap >= 2u);
     const size_t after_used = aliased.used();
-    assert(after_used > before_used);
+    const uint32_t initial_chunk_cap = 1u + (count - 1u) / IrTypeMap::kChunkSize;
+    const uint32_t num_chunks =
+        (map.unique_count + IrTypeMap::kChunkSize - 1u) >> IrTypeMap::kChunkShift;
+    const size_t expected_persistent =
+        static_cast<size_t>(count) * sizeof(uint32_t) +
+        static_cast<size_t>(count) * sizeof(TypeSource) +
+        static_cast<size_t>(initial_chunk_cap) * sizeof(IrType*) +
+        static_cast<size_t>(num_chunks) * IrTypeMap::kChunkSize * sizeof(IrType) +
+        ((num_chunks > initial_chunk_cap)
+             ? (static_cast<size_t>(num_chunks) * sizeof(IrType*))
+             : 0u);
+    // Allow alignment padding for the persistent allocations, while strictly rejecting
+    // retention of solver scratch intermediates (hash_buckets alone is 2048 B, plus
+    // per-value tables > 5 KiB for both counts).
+    constexpr size_t kMaxAlignSlack = 256u;
+    const size_t retained = after_used - before_used;
+    assert(retained >= expected_persistent);
+    assert(retained <= expected_persistent + kMaxAlignSlack);
 
     // Simulate downstream run_ir_c_backend allocating and scribbling over the same arena.
     uint8_t* clobber = aliased.alloc<uint8_t>(256u * 1024u);

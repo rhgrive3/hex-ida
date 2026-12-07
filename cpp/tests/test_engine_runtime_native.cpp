@@ -460,6 +460,16 @@ void test_wo5_large_function_scaled_arenas_zero_oom() {
 }
 
 void test_wo5_emit_retry_after_max_scratch_warmup() {
+  // Directly distinguish the new retry predicate from the former
+  // `active_scratch_cap < 36 MiB`-only predicate: OOM with scratch already at
+  // 36 MiB but emit still at 1 MiB MUST trigger retry.
+  constexpr size_t kMiB = 1024u * 1024u;
+  assert(hex::runtime::should_retry_decomp_at_max_tier(HEX_ERR_OOM, false, 36u * kMiB, 1u * kMiB));
+  assert(hex::runtime::should_retry_decomp_at_max_tier(HEX_ERR_OOM, false, 8u * kMiB, 4u * kMiB));
+  assert(!hex::runtime::should_retry_decomp_at_max_tier(HEX_ERR_OOM, false, 36u * kMiB, 4u * kMiB));
+  assert(!hex::runtime::should_retry_decomp_at_max_tier(HEX_ERR_OOM, true, 1u * kMiB, 1u * kMiB));
+  assert(!hex::runtime::should_retry_decomp_at_max_tier(HEX_ERR_UNSUPPORTED, false, 1u * kMiB, 1u * kMiB));
+
   // Build a <= 512-word function (344 words) whose structured C + AST + linemap
   // exceeds the 1 MiB fixed emit arena, requiring the 4 MiB dynamic emit retry.
   std::vector<uint32_t> dense_med;

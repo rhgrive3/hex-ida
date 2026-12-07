@@ -187,7 +187,8 @@ test('WO-5: production JS bridge (wasmDecompileArm64Function) handles WASM memor
   assert.ok(ex.memory.buffer.byteLength <= MAX_WASM_BYTES);
 });
 
-test('WO-5: <=512-word >1MiB emit function retries cleanly after 36MiB scratch warmup (no state-dependent OOM)', () => {
+test('WO-5: <=512-word shared-scratch tier avoids premature PageBroker growth and retries >1MiB emit cleanly cold or warm', () => {
+  const medWords = makeArm64Fn(512);
   const denseMed = makeDenseEmitRetryFn();
   const largeWords = makeArm64Fn(4096);
   const runOn = (ex, words, baseAddr) => {
@@ -204,6 +205,20 @@ test('WO-5: <=512-word >1MiB emit function retries cleanly after 36MiB scratch w
     return crypto.createHash('sha256').update(new Uint8Array(ex.memory.buffer, tp, tl)).digest('hex');
   };
 
+  // A normal <=512-word function must stay on the 8 MiB shared scratch reservation
+  // rather than prematurely committing a 6 MiB PageBroker lease (~24.7 MiB).
+  const medEx = instantiateFreshWasm();
+  runOn(medEx, medWords, 0x10000n);
+  assert.ok(
+    medEx.memory.buffer.byteLength < 16 * 1024 * 1024,
+    `expected <=512-word function to stay under 16 MiB on shared scratch, got ${medEx.memory.buffer.byteLength} B`,
+  );
+
+  // Warm/cold parity for a <=512-word >1 MiB emit outlier: on the shared-scratch
+  // tier this exercises the 4 MiB dynamic-emit retry both cold and after a 4096-word
+  // warmup (with zero extra linear-memory growth on the warm instance). The standalone
+  // emit-below-cap retry predicate (36 MiB scratch + 1 MiB emit) is unit-tested in
+  // cpp/tests/test_engine_runtime_native.cpp.
   const coldEx = instantiateFreshWasm();
   const coldHash = runOn(coldEx, denseMed, 0x10000n);
 

@@ -367,6 +367,16 @@ HexEngineArenaStats get_arena_stats() {
   return st;
 }
 
+bool should_retry_decomp_at_max_tier(
+    HexStatus first_status,
+    bool external_arenas_bound,
+    size_t active_scratch_cap,
+    size_t active_emit_cap) {
+  return first_status == HEX_ERR_OOM && !external_arenas_bound &&
+         (active_scratch_cap < kMaxDynamicScratchBytes ||
+          active_emit_cap < kMaxDynamicEmitBytes);
+}
+
 }  // namespace runtime
 }  // namespace hex
 
@@ -462,9 +472,9 @@ static HexStatus hex_engine_decompile_arm64_core(
       words, word_count, base_addr, func_name_utf8, func_name_len);
   // Cold-start outlier retry: if a function hit OOM on a lower size tier, retry once
   // at the capped maximum tier so order-of-execution never causes a spurious OOM.
-  if (ir_st == HEX_ERR_OOM && !g_external_arenas_bound &&
-      (active_scratch->capacity() < kMaxDynamicScratchBytes ||
-       active_emit->capacity() < kMaxDynamicEmitBytes)) {
+  if (hex::runtime::should_retry_decomp_at_max_tier(
+          ir_st, g_external_arenas_bound,
+          active_scratch->capacity(), active_emit->capacity())) {
     bool retry_oom = false;
     hex::Arena* retry_emit = select_decomp_emit_arena(HEX_ENGINE_MAX_DECOMP_WORDS, &retry_oom);
     hex::Arena* retry_scratch = (!retry_oom && retry_emit)
