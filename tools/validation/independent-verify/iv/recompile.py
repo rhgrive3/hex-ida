@@ -111,7 +111,8 @@ def classify_ordering(words) -> dict:
     """
     c = {"acquire": 0, "release": 0, "exclusive": 0, "barrier": 0, "lse": 0}
     for w in words:
-        if (w & 0x3FA07C00) == 0x08A07C00:  # CAS family
+        if ((w & 0x3FA07C00) == 0x08A07C00
+                or (w & 0xBFA07C00) == 0x08207C00):  # CAS / CASP families
             c["lse"] += 1
             c["acquire"] += (w >> 22) & 1
             c["release"] += (w >> 15) & 1

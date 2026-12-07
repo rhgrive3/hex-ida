@@ -28,19 +28,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install AArch64 toolchain, QEMU and solvers
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user clang lld gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-          python3 -m pip install --user z3-solver==5.5.0.0 unicorn==2.1.4
+          sudo apt-get install -y -qq qemu-user clang lld gcc-aarch64-linux-gnu libc6-dev-arm64-cross python3-venv
+          python3 -m venv "$RUNNER_TEMP/iv-venv"
+          "$RUNNER_TEMP/iv-venv/bin/python" -m pip install z3-solver==5.5.0.0 unicorn==2.1.4
+          echo "$RUNNER_TEMP/iv-venv/bin" >> "$GITHUB_PATH"
 
       - name: Verifier self-test (gating)
         run: node --test tests/independent-verify.test.mjs
 
       - name: Corpus + regression report (non-gating)
-        if: always()
+        if: ${{ !cancelled() }}
         continue-on-error: true
         working-directory: tools/validation/independent-verify
         run: |
@@ -50,8 +52,8 @@ jobs:
           python3 -m iv regress --live --out "$RUNNER_TEMP/iv/regress"
 
       - name: Upload reports
-        if: always()
-        uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: independent-verify-reports
           path: |

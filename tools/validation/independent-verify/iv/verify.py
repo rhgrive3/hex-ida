@@ -42,6 +42,7 @@ VERDICTS = (
     "inconclusive",            # no normal-domain vector, oracle conflict, harness failure
     "abi-ambiguous",           # return channel undecidable from machine code (register passthrough)
 )
+# fp-contraction-dependent is a separate non-pass, non-hard-failure classification.
 FAILING = {"mismatch", "mismatch-declared-loss", "ub-sensitive", "ordering-weakened", "not-recompilable",
            "link-unresolved"}
 

@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkNeeds } from '../tools/validation/run-registry.mjs';
+import { checkNeeds, runRegistry } from '../tools/validation/run-registry.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOOL = path.join(ROOT, 'tools/validation/independent-verify');
@@ -127,7 +127,7 @@ int main(void) {
 
 
 test('independent verifier review regressions: ordering, coverage, inventory', () => {
-  const probe = spawnSync('python3', ['-B', '-c', "from iv.recompile import classify_ordering\nfrom iv.corpus import summarize\nfrom iv.verify import VERDICTS, make_plan, Options\nfrom iv.selftest import load_fixtures\nfrom pathlib import Path\nimport tempfile\ndef eq(a,b):\n    if a != b:\n        raise AssertionError(f\"{a!r} != {b!r}\")\nfor word,a,r in [(0xc8a07c41,0,0),(0xc8e07c41,1,0),(0xc8a0fc41,0,1),(0xc8e0fc41,1,1)]:\n    c=classify_ordering([word])\n    eq((c[\"acquire\"],c[\"release\"],c[\"lse\"],c[\"exclusive\"]),(a,r,1,0))\neq(classify_ordering([0xd5033bbf,0xd5033f9f,0xd5033fdf])[\"barrier\"],3)\nbase={\"verdict\":\"inconclusive\",\"requestedConfigs\":[\"O0\",\"O2sem\"]}\nok={\"build\":\"ok\",\"comparedVectors\":8}\neq(summarize([{**base,\"configs\":{\"O0\":ok,\"O2sem\":{\"build\":\"compile\"}}}])[\"executionVerified\"],0)\neq(summarize([{**base,\"configs\":{\"O0\":ok,\"O2sem\":ok}}])[\"executionVerified\"],1)\neq(\"fp-contraction-dependent\" in VERDICTS,True)\nwith tempfile.TemporaryDirectory() as d:\n    try:\n        load_fixtures(Path(d))\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(\"empty fixture inventory accepted\")\n"], { cwd: TOOL, encoding: 'utf8', timeout: 10_000 });
+  const probe = spawnSync('python3', ['-B', '-c', "from iv.recompile import classify_ordering\nfrom iv.corpus import summarize\nfrom iv.verify import VERDICTS, make_plan, Options\nfrom iv.selftest import load_fixtures\nfrom pathlib import Path\nimport tempfile\ndef eq(a,b):\n    if a != b:\n        raise AssertionError(f\"{a!r} != {b!r}\")\nfor word,a,r in [(0xc8a07c41,0,0),(0xc8e07c41,1,0),(0xc8a0fc41,0,1),(0xc8e0fc41,1,1),(0x48207c82,0,0),(0x48607c82,1,0),(0x4820fc82,0,1),(0x4860fc82,1,1)]:\n    c=classify_ordering([word])\n    eq((c[\"acquire\"],c[\"release\"],c[\"lse\"],c[\"exclusive\"]),(a,r,1,0))\neq(classify_ordering([0xd5033bbf,0xd5033f9f,0xd5033fdf])[\"barrier\"],3)\nbase={\"verdict\":\"inconclusive\",\"requestedConfigs\":[\"O0\",\"O2sem\"]}\nok={\"build\":\"ok\",\"comparedVectors\":8}\neq(summarize([{**base,\"configs\":{\"O0\":ok,\"O2sem\":{\"build\":\"compile\"}}}])[\"executionVerified\"],0)\neq(summarize([{**base,\"configs\":{\"O0\":ok,\"O2sem\":ok}}])[\"executionVerified\"],1)\neq(\"fp-contraction-dependent\" in VERDICTS,True)\nwith tempfile.TemporaryDirectory() as d:\n    try:\n        load_fixtures(Path(d))\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(\"empty fixture inventory accepted\")\n"], { cwd: TOOL, encoding: 'utf8', timeout: 10_000 });
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
 });
@@ -137,4 +137,28 @@ test('independent verifier reclassification covers every mismatch and restores e
   const probe = spawnSync('python3', ['-B', '-c', "from iv.verify import Options, _verdict, _cex\nfrom iv import verify\nfrom iv.reduce import _regs_for_cex\nfrom iv.plan import Regs\nfrom types import SimpleNamespace as NS\ndef eq(a,b):\n    if a != b: raise AssertionError((a,b))\nopts=Options()\nrows={c:{\"build\":\"ok\",\"mismatches\":0,\"mismatchVectors\":[]} for c in opts.configs}\nrows[\"O0\"].update(mismatches=17,mismatchVectors=list(range(17)))\nrows[\"O2sem\"].update(mismatches=1,mismatchVectors=[29])\nseen=[]\nverify._abi_profile_only=lambda subject,dec,opts,work,vecs,cfg: seen.append((cfg,vecs)) or cfg==\"O0\"\nverify._contraction_only=lambda subject,dec,opts,work,vecs: seen.append((\"fp\",vecs)) or False\nreport={\"abiContract\":{\"hard\":[]},\"ordering\":{\"weakened\":[]}}\neq(_verdict(report,rows,{},True,None,{},opts,None,None,None),\"mismatch\")\neq(seen,[(\"O0\",list(range(17))),(\"O2sem\",[29]),(\"fp\",list(range(17))+[29])])\nregs=Regs(); regs.x[0]=0x1234; regs.v[3]=(1<<127)+17; regs.nzcv=0xf0000000; regs.fpsr=0x10\ngot,seed=_regs_for_cex(None,{\"regsHex\":regs.pack().hex(),\"arenaSeed\":12345})\neq(got.pack(),regs.pack()); eq(seed,12345)\n"], { cwd: TOOL, encoding: 'utf8', timeout: 10_000 });
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
+});
+
+
+test('registry retains other results on independent verifier preflight failure', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-iv-preflight-report-'));
+  try {
+    const iv = path.join(root, 'tools/validation/independent-verify/iv');
+    fs.mkdirSync(iv, { recursive: true });
+    fs.writeFileSync(path.join(iv, '__init__.py'), '');
+    fs.writeFileSync(path.join(iv, 'selftest.py'), 'def _missing_tools():\\n    raise RuntimeError("broken preflight")\\n');
+    fs.writeFileSync(path.join(root, 'ok.test.mjs'), 'import {test} from "node:test"; test("ok", () => {});');
+    for (const serial of [true, false]) {
+      const result = await runRegistry({ repoRoot: root, batch: true, registries: [{owner: 'probe', file: 'probe.json', tests: [
+        {path: 'ok.test.mjs', runner: 'node-test'},
+        {path: 'verifier.test.mjs', runner: 'node-test', serial, needs: ['independent-verify-toolchain']},
+      ]}] });
+      assert.equal(result.passed, 1);
+      assert.equal(result.failed, 1);
+      assert.equal(result.details.length, 2);
+      assert.match(result.details.find(d => d.path === 'verifier.test.mjs').reason, /broken preflight/);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

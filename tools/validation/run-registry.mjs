@@ -521,9 +521,13 @@ export async function runRegistry({
   // Units of pool work: one entry, or a chunk of batch-eligible entries.
   const pathCounts = new Map();
   for (const e of parallelEntries) pathCounts.set(e.path, (pathCounts.get(e.path) || 0) + 1);
-  const eligible = (e) => batch && !dryRun && e.runner === 'node-test' && !e.knownFailing && !e.serial
-    && pathCounts.get(e.path) === 1 && checkNeeds(e.needs || [], repoRoot).ok
-    && (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) <= BATCH_MAX_ENTRY_MS;
+  const eligible = (e) => {
+    if (!batch || dryRun || e.runner !== 'node-test' || e.knownFailing || e.serial
+        || pathCounts.get(e.path) !== 1
+        || (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) > BATCH_MAX_ENTRY_MS) return false;
+    // Let runOne report preflight errors without aborting the whole registry.
+    try { return checkNeeds(e.needs || [], repoRoot).ok; } catch { return false; }
+  };
   const units = []; // { indices, weight }
   const candidates = [];
   parallelEntries.forEach((e, i) => { if (eligible(e)) candidates.push(i); else units.push({ indices: [i], weight: weightOf(e) }); });
