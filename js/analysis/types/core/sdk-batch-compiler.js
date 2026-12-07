@@ -621,6 +621,11 @@ export async function compileSdkBatch(inputs, {
   compress = true,
   fflate = null,
   abiAdapter = null,
+  target = null,
+  platform = null,
+  os = null,
+  arch = null,
+  predefinedMacros = null,
   maxTypesPerPack = BATCH_SECURITY_LIMITS.MAX_TYPES_PER_PACK,
   maxEntriesPerPack = BATCH_SECURITY_LIMITS.MAX_ENTRIES_PER_PACK,
   matchRules = null,
@@ -671,7 +676,7 @@ export async function compileSdkBatch(inputs, {
 
   for (const f of validatedFiles) {
     if (f.kind === 'c-header') {
-      const parsed = parseLocalTypesHeader(f.content, { abiAdapter });
+      const parsed = parseLocalTypesHeader(f.content, { abiAdapter, target, platform, os, arch, predefinedMacros });
       const deps = [];
       for (const inc of parsed.includes) {
         const incCheck = validateSdkFilePath(inc.path);
@@ -808,7 +813,7 @@ export async function compileSdkBatch(inputs, {
   }
 
   if (cHeaderSources.length > 0) {
-    const combinedParsed = parseLocalTypesHeader(cHeaderSources.join('\n\n'), { abiAdapter });
+    const combinedParsed = parseLocalTypesHeader(cHeaderSources.join('\n\n'), { abiAdapter, target, platform, os, arch, predefinedMacros });
     const cIr = compileParsedHeaderToIr(combinedParsed, {
       packId,
       baseTid: TIL_NS.PACK_MIN,

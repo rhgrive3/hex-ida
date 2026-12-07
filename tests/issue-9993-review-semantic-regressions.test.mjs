@@ -690,3 +690,93 @@ test('Win64 partialVectorClobbers enforces low-128 vs upper-128 extract boundari
   assert.notEqual(highExtract.extra.abiPreservedState, true);
   assert.equal(observer.count, 1);
 });
+
+test('C11 preprocessor derives target/ABI macros and does not hardcode __APPLE__ for non-Apple targets', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+
+  // Default 64-bit LP64 ABI defines __LP64__ deterministically.
+  const lp64 = parseLocalTypesHeader('#ifdef __LP64__\nint available_on_64bit(void);\n#else\nint only_32bit(void);\n#endif\n');
+  assert.deepEqual(lp64.functions.map(fn => fn.name), ['available_on_64bit']);
+  assert.equal(lp64.diagnostics.length, 0);
+
+  // 32-bit ABI excludes __LP64__ and selects __ILP32__.
+  const ilp32 = parseLocalTypesHeader(
+    '#ifdef __LP64__\nint only_64bit(void);\n#elif defined(__ILP32__)\nint available_on_32bit(void);\n#endif\n',
+    { pointerSize: 4 },
+  );
+  assert.deepEqual(ilp32.functions.map(fn => fn.name), ['available_on_32bit']);
+  assert.equal(ilp32.diagnostics.length, 0);
+
+  // Non-Apple Linux x86_64 target must not define __APPLE__.
+  const linux = parseLocalTypesHeader(
+    '#ifdef __APPLE__\nint apple_only(void);\n#else\nint non_apple(void);\n#endif\n' +
+    '#ifdef __x86_64__\nint on_x64(void);\n#endif\n' +
+    '#ifdef __aarch64__\nint on_arm64(void);\n#endif\n',
+    { target: 'x86_64-unknown-linux-gnu' },
+  );
+  assert.deepEqual(linux.functions.map(fn => fn.name), ['non_apple', 'on_x64']);
+  assert.equal(linux.diagnostics.length, 0);
+
+  // Windows 64-bit target defines _WIN64 and excludes __APPLE__ / __LP64__.
+  const win64 = parseLocalTypesHeader(
+    '#ifdef __APPLE__\nint apple_fn(void);\n#endif\n' +
+    '#ifdef __LP64__\nint lp64_fn(void);\n#endif\n' +
+    '#ifdef _WIN64\nint win64_fn(void);\n#endif\n',
+    { platform: 'win64' },
+  );
+  assert.deepEqual(win64.functions.map(fn => fn.name), ['win64_fn']);
+  assert.equal(win64.diagnostics.length, 0);
+
+  // Unspecified OS treats __APPLE__ as uncertain rather than silently selecting it.
+  const unknownOs = parseLocalTypesHeader('#ifdef __APPLE__\nint apple_branch(void);\n#else\nint other_branch(void);\n#endif\n');
+  assert.deepEqual(unknownOs.functions.map(fn => fn.name), ['apple_branch', 'other_branch']);
+  assert.ok(unknownOs.diagnostics.some(d => /Unresolved preprocessor condition/.test(d.message)));
+});
+
+test('C11 preprocessor fails closed on undefined external/target macros while preserving local include guards', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+
+  // Unresolved target and external macros in #ifdef / #if retain declarations with diagnostics.
+  const unresolved = parseLocalTypesHeader([
+    '#include <sdk_config.h>',
+    '#ifdef _WIN64', 'int maybe_win64(void);', '#endif',
+    '#if _MSC_VER >= 1900', 'int maybe_msvc(void);', '#endif',
+    '#ifdef EXTERNAL_SDK_FEATURE', 'int maybe_ext_ifdef(void);', '#endif',
+    '#if EXTERNAL_SDK_VERSION >= 2', 'int maybe_ext_if(void);', '#endif',
+  ].join('\n'));
+  assert.deepEqual(
+    unresolved.functions.map(fn => fn.name),
+    ['maybe_win64', 'maybe_msvc', 'maybe_ext_ifdef', 'maybe_ext_if'],
+  );
+  assert.equal(unresolved.diagnostics.filter(d => /Unresolved preprocessor condition/.test(d.message)).length, 4);
+
+  // Local include guards (plain, leading-underscore, and !defined) stay deterministic with 0 diagnostics.
+  const guarded = parseLocalTypesHeader([
+    '#ifndef MY_LOCAL_HDR_H',
+    '#define MY_LOCAL_HDR_H',
+    'int once_plain(void);',
+    '#endif',
+    '#ifndef MY_LOCAL_HDR_H',
+    '#define MY_LOCAL_HDR_H',
+    'int dup_plain(void);',
+    '#endif',
+    '#ifndef _UNDERSCORE_GUARD_H_',
+    '#define _UNDERSCORE_GUARD_H_',
+    'int once_under(void);',
+    '#endif',
+    '#ifndef _UNDERSCORE_GUARD_H_',
+    '#define _UNDERSCORE_GUARD_H_',
+    'int dup_under(void);',
+    '#endif',
+    '#if !defined(ALT_GUARD_H)',
+    '#define ALT_GUARD_H 1',
+    'int once_alt(void);',
+    '#endif',
+    '#if !defined(ALT_GUARD_H)',
+    '#define ALT_GUARD_H 1',
+    'int dup_alt(void);',
+    '#endif',
+  ].join('\n'));
+  assert.deepEqual(guarded.functions.map(fn => fn.name), ['once_plain', 'once_under', 'once_alt']);
+  assert.equal(guarded.diagnostics.length, 0);
+});

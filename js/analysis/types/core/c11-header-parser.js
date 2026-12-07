@@ -361,10 +361,216 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signed
   }
 }
 
+const KNOWN_TARGET_PREDEFINED_MACROS = new Set([
+  'WIN32', 'WIN64', 'linux', 'unix',
+]);
+
+function isTargetPredefinedMacro(name) {
+  if (/^_[A-Z_]/.test(name)) return true;
+  if (KNOWN_TARGET_PREDEFINED_MACROS.has(name)) return true;
+  if (/^TARGET_(?:OS|CPU|RT)_/.test(name)) return true;
+  return false;
+}
+
+function buildPredefinedMacroConfig(options = {}) {
+  const abiInput = { ...(options.abi || {}), ...(options.abiAdapter || {}) };
+  const rawPtrSize = options.pointerSize ?? options.ptrSize ?? abiInput.pointerSize ?? abiInput.ptrSize ?? DEFAULT_ABI_ADAPTER.ptrSize;
+  const ptrSize = Number(rawPtrSize) === 4 ? 4 : 8;
+  const explicitLongSize = options.longSize ?? abiInput.longSize;
+
+  const normalizeHint = (vals) => vals
+    .filter(Boolean)
+    .map(v => String(v).toLowerCase().replace(/[-/.:,;]+/g, ' '))
+    .join(' ');
+
+  const targetHint = normalizeHint([
+    options.target,
+    options.triple,
+    options.targetTriple,
+    options.platform,
+    options.os,
+    abiInput.target,
+    abiInput.triple,
+    abiInput.targetTriple,
+    abiInput.platform,
+    abiInput.os,
+  ]);
+
+  const archHint = normalizeHint([
+    options.arch,
+    options.architecture,
+    options.cpu,
+    abiInput.arch,
+    abiInput.architecture,
+    abiInput.cpu,
+    targetHint,
+  ]);
+
+  let osKind = null;
+  if (/\b(?:apple|darwin|macos|macosx|osx|ios|ipados|tvos|watchos|visionos|maccatalyst)\b/.test(targetHint)) {
+    osKind = 'apple';
+  } else if (/\b(?:win64|win32|windows|msvc|mingw|cygwin)\b/.test(targetHint)) {
+    osKind = 'windows';
+  } else if (/\b(?:linux|android|gnu|musl)\b/.test(targetHint)) {
+    osKind = 'linux';
+  } else if (/\b(?:freebsd|openbsd|netbsd|posix|unix|elf|baremetal|wasm|wasi|none)\b/.test(targetHint)) {
+    osKind = 'other-non-apple';
+  }
+
+  let archKind = null;
+  if (/\b(?:x86_64|amd64|x64)\b/.test(archHint)) {
+    archKind = 'x86_64';
+  } else if (/\b(?:aarch64|arm64)\b/.test(archHint)) {
+    archKind = 'arm64';
+  } else if (/\b(?:i386|i686|ia32|x86)\b/.test(archHint)) {
+    archKind = 'x86';
+  } else if (/\briscv64\b/.test(archHint)) {
+    archKind = 'riscv64';
+  } else if (/\briscv32\b/.test(archHint)) {
+    archKind = 'riscv32';
+  } else if (/\barm(?:v[0-9]+|hf|el)?\b/.test(archHint)) {
+    archKind = 'arm';
+  }
+
+  const longSize = explicitLongSize != null
+    ? Number(explicitLongSize)
+    : (ptrSize === 4 || osKind === 'windows' ? 4 : DEFAULT_ABI_ADAPTER.longSize);
+
+  const definedMacros = new Set(['__STDC__', '__STDC_VERSION__']);
+  const macroBodies = new Map([['__STDC__', '1'], ['__STDC_VERSION__', '201112']]);
+  const definitelyUndefined = new Set(['__cplusplus']);
+
+  const defineMacro = (name, val = '1') => {
+    definitelyUndefined.delete(name);
+    definedMacros.add(name);
+    macroBodies.set(name, String(val));
+  };
+  const undefineMacro = (name) => {
+    definedMacros.delete(name);
+    macroBodies.delete(name);
+    definitelyUndefined.add(name);
+  };
+
+  defineMacro('__SIZEOF_POINTER__', String(ptrSize));
+  defineMacro('__SIZEOF_LONG__', String(longSize));
+  defineMacro('__SIZEOF_INT__', '4');
+
+  if (ptrSize === 8 && longSize === 8 && osKind !== 'windows') {
+    defineMacro('__LP64__', '1');
+    defineMacro('_LP64', '1');
+    for (const m of ['__ILP32__', '_ILP32', '__LLP64__', '__i386__', '__i386', '_M_IX86', '__arm__', '_M_ARM']) {
+      undefineMacro(m);
+    }
+  } else if (ptrSize === 8 && longSize === 4) {
+    defineMacro('__LLP64__', '1');
+    for (const m of ['__LP64__', '_LP64', '__ILP32__', '_ILP32', '__i386__', '__i386', '_M_IX86', '__arm__', '_M_ARM']) {
+      undefineMacro(m);
+    }
+  } else if (ptrSize === 4) {
+    if (longSize === 4) {
+      defineMacro('__ILP32__', '1');
+      defineMacro('_ILP32', '1');
+    }
+    for (const m of [
+      '__LP64__', '_LP64', '__LLP64__', '_WIN64', 'WIN64', '__WIN64__',
+      '__x86_64__', '__x86_64', '__amd64__', '__amd64', '__aarch64__', '__arm64__', '__arm64',
+      '_M_X64', '_M_AMD64', '_M_ARM64',
+    ]) {
+      undefineMacro(m);
+    }
+  }
+
+  if (osKind === 'apple') {
+    for (const m of ['__APPLE__', '__MACH__', '__unix__', '__unix']) defineMacro(m, '1');
+    for (const m of [
+      '_WIN32', '_WIN64', 'WIN32', 'WIN64', '__WIN32__', '__WIN64__', '__MINGW32__', '__MINGW64__',
+      '_MSC_VER', '__linux__', '__linux', 'linux', '__ANDROID__', '__FreeBSD__', '__OpenBSD__', '__NetBSD__',
+    ]) undefineMacro(m);
+  } else if (osKind === 'linux') {
+    for (const m of ['__linux__', '__linux', 'linux', '__unix__', '__unix']) defineMacro(m, '1');
+    if (/\bandroid\b/.test(targetHint)) defineMacro('__ANDROID__', '1');
+    for (const m of [
+      '__APPLE__', '__MACH__', '_WIN32', '_WIN64', 'WIN32', 'WIN64', '__WIN32__', '__WIN64__',
+      '__MINGW32__', '__MINGW64__', '_MSC_VER', '__FreeBSD__', '__OpenBSD__', '__NetBSD__',
+    ]) undefineMacro(m);
+  } else if (osKind === 'windows') {
+    defineMacro('_WIN32', '1');
+    defineMacro('WIN32', '1');
+    if (ptrSize === 8 || /\bwin64\b/.test(targetHint)) {
+      defineMacro('_WIN64', '1');
+      defineMacro('WIN64', '1');
+    } else {
+      undefineMacro('_WIN64');
+      undefineMacro('WIN64');
+    }
+    if (/\bmsvc\b/.test(targetHint)) defineMacro('_MSC_VER', '1930');
+    if (/\bmingw\b/.test(targetHint)) {
+      defineMacro('__MINGW32__', '1');
+      if (ptrSize === 8) defineMacro('__MINGW64__', '1');
+    }
+    for (const m of [
+      '__APPLE__', '__MACH__', '__linux__', '__linux', 'linux', '__unix__', '__unix', 'unix',
+      '__ANDROID__', '__FreeBSD__', '__OpenBSD__', '__NetBSD__', '__LP64__', '_LP64',
+    ]) undefineMacro(m);
+  } else if (osKind === 'other-non-apple') {
+    for (const m of [
+      '__APPLE__', '__MACH__', '_WIN32', '_WIN64', 'WIN32', 'WIN64', '__WIN32__', '__WIN64__',
+      '_MSC_VER', '__linux__', '__linux', 'linux', '__ANDROID__',
+    ]) undefineMacro(m);
+    if (/\bfreebsd\b/.test(targetHint)) defineMacro('__FreeBSD__', '1');
+    if (/\bopenbsd\b/.test(targetHint)) defineMacro('__OpenBSD__', '1');
+    if (/\bnetbsd\b/.test(targetHint)) defineMacro('__NetBSD__', '1');
+    if (/\b(?:freebsd|openbsd|netbsd|posix|unix)\b/.test(targetHint)) {
+      defineMacro('__unix__', '1');
+      defineMacro('__unix', '1');
+    }
+    if (/\b(?:wasm|wasi)\b/.test(targetHint)) defineMacro('__wasm__', '1');
+  }
+
+  if (archKind === 'x86_64') {
+    for (const m of ['__x86_64__', '__x86_64', '__amd64__', '__amd64']) defineMacro(m, '1');
+    if (osKind === 'windows') { defineMacro('_M_X64', '100'); defineMacro('_M_AMD64', '100'); }
+    for (const m of ['__aarch64__', '__arm64__', '__arm64', '_M_ARM64', '__i386__', '__i386', '_M_IX86', '__arm__', '_M_ARM', '__riscv']) undefineMacro(m);
+  } else if (archKind === 'arm64') {
+    for (const m of ['__aarch64__', '__arm64__', '__arm64']) defineMacro(m, '1');
+    if (osKind === 'windows') defineMacro('_M_ARM64', '1');
+    for (const m of ['__x86_64__', '__x86_64', '__amd64__', '__amd64', '_M_X64', '_M_AMD64', '__i386__', '__i386', '_M_IX86', '__arm__', '_M_ARM', '__riscv']) undefineMacro(m);
+  } else if (archKind === 'x86') {
+    for (const m of ['__i386__', '__i386']) defineMacro(m, '1');
+    if (osKind === 'windows') defineMacro('_M_IX86', '600');
+    for (const m of ['__x86_64__', '__x86_64', '__amd64__', '__amd64', '_M_X64', '_M_AMD64', '__aarch64__', '__arm64__', '__arm64', '_M_ARM64', '__arm__', '__riscv']) undefineMacro(m);
+  } else if (archKind === 'riscv64' || archKind === 'riscv32') {
+    defineMacro('__riscv', '1');
+    defineMacro('__riscv_xlen', archKind === 'riscv64' ? '64' : '32');
+    for (const m of ['__x86_64__', '__x86_64', '__amd64__', '__amd64', '__aarch64__', '__arm64__', '__arm64', '__i386__', '__arm__']) undefineMacro(m);
+  } else if (archKind === 'arm') {
+    defineMacro('__arm__', '1');
+    for (const m of ['__x86_64__', '__x86_64', '__amd64__', '__amd64', '__aarch64__', '__arm64__', '__arm64', '__i386__', '__riscv']) undefineMacro(m);
+  }
+
+  const userDefines = options.predefinedMacros ?? options.defines ?? options.macros;
+  if (userDefines instanceof Map) {
+    for (const [k, v] of userDefines.entries()) {
+      if (v === false || v === null || v === undefined) undefineMacro(String(k));
+      else defineMacro(String(k), v === true ? '1' : String(v));
+    }
+  } else if (userDefines && typeof userDefines === 'object') {
+    for (const [k, v] of Object.entries(userDefines)) {
+      if (v === false || v === null || v === undefined) undefineMacro(k);
+      else defineMacro(k, v === true ? '1' : String(v));
+    }
+  }
+  if (Array.isArray(options.undefines) || options.undefines instanceof Set) {
+    for (const k of options.undefines) undefineMacro(String(k));
+  }
+
+  return { definedMacros, macroBodies, definitelyUndefined };
+}
+
 // ---------------------------------------------------------------------------
 // Stage 1: Comment Stripping & Preprocessor Handling
 // ---------------------------------------------------------------------------
-export function preprocessC11Header(source) {
+export function preprocessC11Header(source, options = {}) {
   // C translation phase 2 precedes comment stripping (phase 3).
   // Keep blank physical-line placeholders after each logical line for diagnostics.
   const physicalLines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
@@ -425,9 +631,11 @@ export function preprocessC11Header(source) {
   const defines = new Map();
   const includes = [];
   const outLines = [];
-  const definedMacros = new Set(['__APPLE__', '__STDC__']);
-  const macroBodies = new Map([['__APPLE__', '1'], ['__STDC__', '1']]);
+  const { definedMacros, macroBodies, definitelyUndefined } = buildPredefinedMacroConfig(options);
   const uncertainMacros = new Set();
+  const uncertainDefines = new Map();
+  const conflictedDefines = new Set();
+  let sawInclude = false;
   const diagnostics = [];
   const condStack = [];
   // Each branch owns its pack stack. Merge all feasible states at #endif;
@@ -515,11 +723,30 @@ export function preprocessC11Header(source) {
   };
   const isCondActive = () => condStack.length === 0 || condStack[condStack.length - 1].active;
   const isCondUncertain = () => condStack.some(frame => frame.active && frame.uncertain);
-  const macroDefined = name => uncertainMacros.has(name) ? null : definedMacros.has(name);
+  const isUnknownExternalMacro = (name) => {
+    if (definedMacros.has(name) || definitelyUndefined.has(name)) return false;
+    return isTargetPredefinedMacro(name) || sawInclude;
+  };
+  const findNextDirectiveGuard = (startLn, expectedName) => {
+    for (let k = startLn + 1; k < rawLines.length; k++) {
+      const t = rawLines[k].trim();
+      if (!t) continue;
+      const m = /^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s|$)/.exec(t);
+      return m && m[1] === expectedName ? expectedName : null;
+    }
+    return null;
+  };
+  const macroDefined = (name, guardName = null) => {
+    if (uncertainMacros.has(name)) return null;
+    if (definedMacros.has(name)) return true;
+    if (guardName === name) return false;
+    if (definitelyUndefined.has(name)) return false;
+    return null;
+  };
   // Expand object-like macros at use time, retaining their token precedence.
   // Unsupported expansion/expressions stay unknown; neither branch is
   // certified as selected in that case.
-  const evalIfCond = (expr) => {
+  const evalIfCond = (expr, guardName = null) => {
     const expanding = new Set();
     let budget = 16384;
     const expand = (input, depth = 0) => {
@@ -528,14 +755,17 @@ export function preprocessC11Header(source) {
       return input.replace(token, (word, paren, bare) => {
         const name = paren || bare;
         if (name) {
-          const defined = macroDefined(name);
+          const defined = macroDefined(name, guardName);
           if (defined === null) throw new Error('unknown macro definition');
           return defined ? '1' : '0';
         }
         if (!/^[A-Za-z_]/.test(word)) return word;
         if (word === 'defined' || uncertainMacros.has(word) || expanding.has(word))
           throw new Error('unsupported macro');
-        if (!macroBodies.has(word)) return '0';
+        if (!macroBodies.has(word)) {
+          if (isUnknownExternalMacro(word)) throw new Error('unknown external macro');
+          return '0';
+        }
         expanding.add(word);
         const replacement = expand(macroBodies.get(word), depth + 1);
         expanding.delete(word);
@@ -575,7 +805,11 @@ export function preprocessC11Header(source) {
 
     const ifMatch = /^#\s*if\b(.*)$/.exec(trim);
     if (ifMatch) {
-      pushCondition(isCondActive() ? evalIfCond(ifMatch[1].trim()) : false, ln + 1);
+      const expr = ifMatch[1].trim();
+      const negDefMatch = /^!\s*defined\b(?:\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)|\s+([A-Za-z_][A-Za-z0-9_]*))$/.exec(expr);
+      const guardCandidate = negDefMatch ? (negDefMatch[1] || negDefMatch[2]) : null;
+      const guardName = guardCandidate ? findNextDirectiveGuard(ln, guardCandidate) : null;
+      pushCondition(isCondActive() ? evalIfCond(expr, guardName) : false, ln + 1);
       outLines.push('');
       continue;
     }
@@ -587,7 +821,9 @@ export function preprocessC11Header(source) {
     }
     const ifndefMatch = /^#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
     if (ifndefMatch) {
-      const defined = macroDefined(ifndefMatch[1]);
+      const name = ifndefMatch[1];
+      const guardName = findNextDirectiveGuard(ln, name);
+      const defined = macroDefined(name, guardName);
       pushCondition(defined === null ? null : !defined, ln + 1);
       outLines.push('');
       continue;
@@ -643,6 +879,7 @@ export function preprocessC11Header(source) {
     const incMatch = /^#\s*include\s*([<"])([^>"]+)[>"]/i.exec(trim);
     if (incMatch) {
       includes.push({ path: incMatch[2], system: incMatch[1] === '<', line: ln + 1 });
+      sawInclude = true;
       outLines.push('');
       continue;
     }
@@ -650,8 +887,12 @@ export function preprocessC11Header(source) {
     const undefMatch = /^#\s*undef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
     if (undefMatch) {
       const name = undefMatch[1];
-      if (isCondUncertain()) uncertainMacros.add(name);
-      else uncertainMacros.delete(name);
+      if (isCondUncertain()) {
+        uncertainMacros.add(name);
+      } else {
+        uncertainMacros.delete(name);
+        definitelyUndefined.add(name);
+      }
       definedMacros.delete(name);
       macroBodies.delete(name);
       defines.delete(name);
@@ -663,8 +904,13 @@ export function preprocessC11Header(source) {
       const name = fnMacroMatch[1];
       defines.delete(name);
       macroBodies.delete(name);
-      if (isCondUncertain()) uncertainMacros.add(name);
-      else { uncertainMacros.delete(name); definedMacros.add(name); }
+      if (isCondUncertain()) {
+        uncertainMacros.add(name);
+      } else {
+        uncertainMacros.delete(name);
+        definitelyUndefined.delete(name);
+        definedMacros.add(name);
+      }
       outLines.push('');
       continue;
     }
@@ -672,14 +918,33 @@ export function preprocessC11Header(source) {
     if (defMatch) {
       const name = defMatch[1];
       const rhs = (defMatch[2] || '').trim();
-      defines.delete(name);
-      macroBodies.delete(name);
       if (isCondUncertain()) {
         uncertainMacros.add(name);
+        macroBodies.delete(name);
+        if (rhs && !conflictedDefines.has(name)) {
+          const val = evalIntExpr(rhs, defines);
+          if (val !== null) {
+            if (uncertainDefines.has(name) && uncertainDefines.get(name) !== val) {
+              conflictedDefines.add(name);
+              defines.delete(name);
+            } else if (!defines.has(name) || defines.get(name) === val) {
+              uncertainDefines.set(name, val);
+              defines.set(name, val);
+            } else {
+              conflictedDefines.add(name);
+              defines.delete(name);
+            }
+          }
+        }
         outLines.push('');
         continue;
       }
       uncertainMacros.delete(name);
+      definitelyUndefined.delete(name);
+      conflictedDefines.delete(name);
+      uncertainDefines.delete(name);
+      defines.delete(name);
+      macroBodies.delete(name);
       definedMacros.add(name);
       macroBodies.set(name, rhs);
       if (rhs) {
@@ -833,8 +1098,19 @@ const TYPE_SPEC_KEYWORDS = new Set([
 // ---------------------------------------------------------------------------
 export function parseLocalTypesHeader(source, options = {}) {
   const abi = { ...DEFAULT_ABI_ADAPTER, ...(options.abi || {}), ...(options.abiAdapter || {}) };
+  if (options.pointerSize != null && options.abi?.ptrSize == null && options.abiAdapter?.ptrSize == null) {
+    const ps = Number(options.pointerSize);
+    if (ps === 4 || ps === 8) {
+      abi.ptrSize = ps;
+      abi.ptrAlign = ps;
+      if (ps === 4 && options.abi?.longSize == null && options.abiAdapter?.longSize == null && options.longSize == null) {
+        abi.longSize = 4;
+        abi.longAlign = 4;
+      }
+    }
+  }
   const maxDepth = options.maxDepth ?? PARSER_MAX_DEPTH;
-  const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine } = preprocessC11Header(source);
+  const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine } = preprocessC11Header(source, { ...options, abi });
   const tokens = tokenizeC11(code);
 
   const structs = new Map();
