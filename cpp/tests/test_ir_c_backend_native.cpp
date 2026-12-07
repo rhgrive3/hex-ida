@@ -3205,6 +3205,71 @@ static void test_deep_diamond_cexpr_dag_no_hang() {
   CHECK(pr.text_len > 0u);
 }
 
+static void test_reused_dead_slot_clears_stale_type_map() {
+  MiniIrBuilder b;
+  b.cur_block = 0u;
+  const uint64_t addr = 0x20000ULL;
+  const uint32_t p0 = b.param(reg_slot_gp(0u), 32u, addr);
+  const uint32_t dead_slot = b.add(OP_NOP, 64u, kNoVal, kNoVal, kNoVal, 0ULL, addr + 4u);
+  b.insts[dead_slot].dead = 1u;
+  const uint32_t zx = b.add(OP_ZEXT, 64u, p0, kNoVal, kNoVal, 32ULL, addr + 8u);
+  const uint32_t km = b.konst(0xCCCCCCCDULL, 64u, addr + 12u);
+  const uint32_t ml = b.add(OP_MUL, 64u, zx, km, kNoVal, 0ULL, addr + 16u);
+  const uint32_t ks = b.konst(35ULL, 64u, addr + 20u);
+  const uint32_t q = b.add(OP_LSR, 64u, ml, ks, kNoVal, 0ULL, addr + 24u);
+
+  BlockTerm term{};
+  term.op = TERM_RET;
+  term.val = q;
+  term.pc = addr + 28u;
+  term.succ_true = term.succ_false = -1;
+
+  IrType type_arr[16];
+  TypeSource src_arr[16];
+  for (uint32_t i = 0u; i < 16u; ++i) {
+    type_arr[i] = IrType::unknown();
+    src_arr[i] = TypeSource::NONE;
+  }
+  type_arr[p0] = IrType::uint_n(32u);
+  src_arr[p0] = TypeSource::ABI;
+  // Stale unrelated type on the dead slot that magic-div will overwrite with OP_CONST(10).
+  type_arr[dead_slot] = IrType::vec(64u);
+  src_arr[dead_slot] = TypeSource::INFERRED;
+
+  IrTypeMap tmap{};
+  tmap.reset();
+  tmap.value_count = b.count;
+  tmap.types = type_arr;
+  tmap.sources = src_arr;
+
+  uint32_t count = b.count;
+  static uint8_t buf[512 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &count;
+  in.inst_cap = 128u;
+  in.block_terms = &term;
+  in.block_count = 1u;
+  in.block_addrs = &addr;
+  in.types = &tmap;
+  IrCBackendConfig cfg{};
+  cfg.ret_type = CType::u(32u);
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  CHECK(res.simplify_stats.magic_div_recoveries == 1u);
+  CHECK(b.insts[dead_slot].dead == 0u);
+  CHECK(b.insts[dead_slot].op == OP_CONST);
+  CHECK(b.insts[dead_slot].imm == 10ULL);
+  CHECK(res.typed_value_count == 1u);
+  CHECK(!res.func_ast.arm64_vec64_typedef);
+  CHECK(res.printed.text != nullptr);
+  CHECK(std::strstr(res.printed.text, "/ 10") != nullptr);
+  CHECK(std::strstr(res.printed.text, "hex_vec64_t") == nullptr);
+}
+
 int main() {
   test_end_to_end_single_arena_pipeline(false);
   test_end_to_end_single_arena_pipeline(true);
@@ -3249,6 +3314,7 @@ int main() {
   test_vec128_wide_consumers_positive_and_fail_closed();
   test_call_ret_vec128_and_hva_positive_and_fail_closed();
   test_deep_diamond_cexpr_dag_no_hang();
+  test_reused_dead_slot_clears_stale_type_map();
   std::printf("[PASS] test_ir_c_backend_native (%u checks)\n", g_checks);
   return 0;
 }

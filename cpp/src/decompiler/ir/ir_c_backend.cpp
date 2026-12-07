@@ -3513,6 +3513,53 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   simp_out.ptr_accesses_sparse = &ptr_accesses_map;
   simp_out.magic_divs_sparse = &magic_divs_map;
 
+  // Stage 1 may overwrite dead IR slots in place (MBA materialization / magic-div
+  // divisor constants) or append new instructions. Sanitize any caller-supplied
+  // slot-keyed type map so originally-dead slots (or trailing slots beyond
+  // inst_count) cannot leak unrelated types onto newly written instructions.
+  IrTypeMap sanitized_types{};
+  const IrTypeMap* effective_types = input.types;
+  if (input.types != nullptr) {
+    const uint32_t tlim =
+        (inst_count < input.types->value_count) ? inst_count : input.types->value_count;
+    bool stale_dead_type = false;
+    for (uint32_t i = 0u; i < tlim; ++i) {
+      if (input.insts[i].dead != 0u &&
+          (!input.types->type_of(i).is_unknown() ||
+           input.types->source_of(i) != TypeSource::NONE)) {
+        stale_dead_type = true;
+        break;
+      }
+    }
+    if (stale_dead_type) {
+      IrType* flat_types = scratch_arena.alloc<IrType>(tlim);
+      TypeSource* flat_sources = scratch_arena.alloc<TypeSource>(tlim);
+      if (!flat_types || !flat_sources) {
+        res.arena_oom = true;
+        res.arena_bytes_used = out_arena.used() - arena_start;
+        return res;
+      }
+      for (uint32_t i = 0u; i < tlim; ++i) {
+        if (input.insts[i].dead != 0u) {
+          flat_types[i] = IrType::unknown();
+          flat_sources[i] = TypeSource::NONE;
+        } else {
+          flat_types[i] = input.types->type_of(i);
+          flat_sources[i] = input.types->source_of(i);
+        }
+      }
+      sanitized_types.reset();
+      sanitized_types.value_count = tlim;
+      sanitized_types.types = flat_types;
+      sanitized_types.sources = flat_sources;
+      effective_types = &sanitized_types;
+    } else if (input.types->value_count > inst_count) {
+      sanitized_types = *input.types;
+      sanitized_types.value_count = inst_count;
+      effective_types = &sanitized_types;
+    }
+  }
+
   simplify_ir_expressions(input.insts, &inst_count, input.inst_cap,
                           input.block_terms, input.block_count,
                           &config.simplify, &simp_out, &res.simplify_stats);
@@ -4790,8 +4837,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                 }
                 return true;
               }
-              if (d.op == OP_PARAM && input.types) {
-                const IrType it = input.types->type_of(raw_id);
+              if (d.op == OP_PARAM && effective_types) {
+                const IrType it = effective_types->type_of(raw_id);
                 return it.kind == TypeKind::FLOAT || it.kind == TypeKind::DOUBLE;
               }
               return false;
@@ -4902,14 +4949,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   auto is_q_param = [&](uint32_t i) -> bool {
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u || ins.op != OP_PARAM || ins.reg_class != REG_CLASS_VEC ||
-        ins.width != 128u || !input.types) {
+        ins.width != 128u || !effective_types) {
       return false;
     }
-    const IrType t = input.types->type_of(i);
+    const IrType t = effective_types->type_of(i);
     return (t.kind == TypeKind::VEC && t.bit_width == 128u) ||
            (q_param_consumer[i] != 0u &&
-            (input.types->source_of(i) == TypeSource::NONE ||
-             input.types->source_of(i) == TypeSource::INFERRED));
+            (effective_types->source_of(i) == TypeSource::NONE ||
+             effective_types->source_of(i) == TypeSource::INFERRED));
   };
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
@@ -5312,7 +5359,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const IrVarNameEntry& ve = name_table.vars[i];
     if (ve.inst_idx < inst_count && vec128_wide[ve.inst_idx] == 0u) {
       const CType base_ty = resolve_inst_ctype(builder, input.insts, inst_count, ve.inst_idx,
-                                               input.types, input.call_abi, false);
+                                               effective_types, input.call_abi, false);
       const CType upg_ty = upgrade_array_base_type(ve.inst_idx, base_ty);
       if (upg_ty.kind != CTYPE_UNKNOWN) {
         if (!upgraded_var_types_map.set(scratch_arena, ve.inst_idx, upg_ty, &upgraded_oom)) upgraded_oom = true;
@@ -5460,7 +5507,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           for (uint8_t r = 0u; r <= max_v; ++r) {
             if (fp_ids[r] == kNoVal) continue;
             bool q16 = false;
-            const uint8_t eb = infer_vec_ret_elem_bits(input.insts, inst_count, input.types, fp_ids[r], &q16);
+            const uint8_t eb = infer_vec_ret_elem_bits(input.insts, inst_count, effective_types, fp_ids[r], &q16);
             if (q16) any_q16 = true;
             else all_q16 = false;
             if (eb != 32u) all_f32 = false;
@@ -5607,7 +5654,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.lowered_calls = lowered_calls;
   lctx.lowered_call_count = lowered_count;
   lctx.materialized = materialized;
-  lctx.types = input.types;
+  lctx.types = effective_types;
   lctx.call_abi = input.call_abi;
   lctx.partial_call_count = &res.partial_call_count;
   lctx.guessed_call_count = &res.guessed_call_count;
@@ -5992,7 +6039,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if (call_site && call_site->has_proto && call_site->abi.uses_x8_sret &&
           call_site->sret_value_id != kNoVal && call_site->sret_value_id < inst_count) {
         const CType sret_val_ty = resolve_inst_ctype(
-            builder, input.insts, inst_count, i, input.types, input.call_abi, true);
+            builder, input.insts, inst_count, i, effective_types, input.call_abi, true);
         const CType pointee_ty =
             (sret_val_ty.kind == CTYPE_VOID && sret_val_ty.ptr_depth == 0u)
                 ? CType::u(64u)
@@ -6452,7 +6499,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                            : ((dst_id < inst_count && vec128_wide[dst_id] != 0u &&
                                upgraded_var_types_map.idx[dst_id] == 0u)
                                   ? CType::u(128u)
-                                  : resolve_inst_ctype(builder, input.insts, inst_count, dst_id, input.types, input.call_abi, false));
+                                  : resolve_inst_ctype(builder, input.insts, inst_count, dst_id, effective_types, input.call_abi, false));
               phi_temp_for_inst[dst_id] = ti;
             }
             batch_tmp[k] = ti;
@@ -6772,7 +6819,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                          : ((idx < inst_count && vec128_wide[idx] != 0u &&
                              upgraded_var_types_map.idx[idx] == 0u)
                                 ? CType::u(128u)
-                                : resolve_inst_ctype(builder, input.insts, inst_count, idx, input.types, input.call_abi, false));
+                                : resolve_inst_ctype(builder, input.insts, inst_count, idx, effective_types, input.call_abi, false));
     const uint64_t pc = (idx < inst_count) ? input.insts[idx].pc : 0ULL;
     const uint32_t blk = (idx < inst_count) ? input.insts[idx].block : kNoVal;
     const hex::StringView nm(ve.final_name, ve.final_name_len);
@@ -6832,7 +6879,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                             ? i_upg
                             : ((vec128_wide[i] != 0u && upgraded_var_types_map.idx[i] == 0u)
                                    ? CType::u(128u)
-                                   : resolve_inst_ctype(builder, input.insts, inst_count, i, input.types, input.call_abi, false));
+                                   : resolve_inst_ctype(builder, input.insts, inst_count, i, effective_types, input.call_abi, false));
       locals[li++] = builder.make_decl(builder.clone_str(hex::StringView(ubuf, un)), uty, nullptr, {}, input.insts[i].pc, input.insts[i].block, false);
     }
   }
@@ -7026,10 +7073,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.arm64_neon_fp_helpers = neon_fp_helpers;
   func_ast.arm64_neon_struct_helpers = neon_struct_helpers;
   func_ast.arm64_neon_tail_helpers = neon_tail_helpers;
-  if (input.types != nullptr) {
+  if (effective_types != nullptr) {
     for (uint32_t i = 0u; i < inst_count; ++i) {
       if (input.insts[i].dead) continue;
-      const IrType t = input.types->type_of(i);
+      const IrType t = effective_types->type_of(i);
       if (t.kind == TypeKind::VEC && t.bit_width == 64u)
         func_ast.arm64_vec64_typedef = true;
       if (t.kind == TypeKind::VEC && t.bit_width == 128u &&
@@ -7140,9 +7187,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     return res;
   }
 
-  if (input.types != nullptr) {
+  if (effective_types != nullptr) {
     for (uint32_t i = 0u; i < inst_count; ++i) {
-      if (input.insts[i].dead == 0u && !input.types->type_of(i).is_unknown()) {
+      if (input.insts[i].dead == 0u && !effective_types->type_of(i).is_unknown()) {
         ++res.typed_value_count;
       }
     }

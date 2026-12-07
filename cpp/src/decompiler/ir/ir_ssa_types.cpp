@@ -1255,7 +1255,7 @@ HexStatus propagate_ssa_types(
   // Implicit names "a1".."a8" for unnamed GP entry params x0..x7.
   for (uint32_t i = 0u; i < value_count; ++i) {
     const IrInst& ins = fn.insts[i];
-    if (ins.op != OP_PARAM || ins.reg_class != REG_CLASS_GP || ins.block != 0u) continue;
+    if (ins.dead != 0u || ins.op != OP_PARAM || ins.reg_class != REG_CLASS_GP || ins.block != 0u) continue;
     if (ins.imm >= kImplicitParamRegs || ctx.val_names[i] != nullptr) continue;
     ctx.val_names[i] = kImplicitParamNames[ins.imm];
     ctx.val_name_lens[i] = 2u;

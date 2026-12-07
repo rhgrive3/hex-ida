@@ -213,6 +213,95 @@ inline bool is_arm64_landing_pad(uint32_t w) {
          w == 0xD503237Fu;    // pacibsp
 }
 
+// Legacy ARM64 single-instruction mask (bit-for-bit parity with js/targets/architecture/arm64/hexsig-norm.js)
+inline uint32_t normalize_arm64_word_legacy(uint32_t w, uint32_t& adrp_reg_mask) {
+  uint32_t mask = 0xFFFFFFFFu;
+
+  if ((w & 0x1F000000u) == 0x10000000u) {
+    // ADR / ADRP: mask immlo[30:29] and immhi[23:5]
+    mask = 0x9F00001Fu;
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    if (rd < 31u) adrp_reg_mask |= (1u << rd);
+  } else if ((w & 0x7C000000u) == 0x14000000u) {
+    // B / BL: mask imm26[25:0]; BL clobbers caller-saved x0..x18 and x30
+    mask = 0xFC000000u;
+    if ((w & 0x80000000u) != 0u) {
+      adrp_reg_mask &= ~0x4007FFFFu;
+    }
+  } else if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) {
+    // BLR Xn: indirect call clobbers caller-saved x0..x18 and x30
+    adrp_reg_mask &= ~0x4007FFFFu;
+  } else if ((w & 0xFF000010u) == 0x54000000u) {
+    // B.cond: mask imm19[23:5]
+    mask = 0xFF00001Fu;
+  } else if ((w & 0x7E000000u) == 0x34000000u) {
+    // CBZ / CBNZ: mask imm19[23:5]
+    mask = 0xFF00001Fu;
+  } else if ((w & 0x7E000000u) == 0x36000000u) {
+    // TBZ / TBNZ: mask imm14[18:5]
+    mask = 0xFFF8001Fu;
+  } else if ((w & 0x3B000000u) == 0x18000000u) {
+    // LDR (literal) / LDRSW (literal) / PRFM (literal): mask imm19[23:5]
+    mask = 0xFF00001Fu;
+    const bool is_fp = (w & 0x04000000u) != 0u;
+    const bool is_prfm = (!is_fp && ((w >> 30) == 3u));
+    if (!is_fp && !is_prfm) {
+      const uint8_t rt = static_cast<uint8_t>(w & 31u);
+      if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
+    }
+  } else if ((w & 0x7F800000u) == 0x11000000u) {
+    // ADD (immediate): if Rn came from ADRP, mask page-offset sh + imm12[22:10]
+    const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
+      mask = 0xFF8003FFu;
+    }
+    if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+  } else if ((w & 0x3B000000u) == 0x39000000u) {
+    // LDR/LDRSW/STR (unsigned imm): if Rn came from ADRP, mask page-offset imm12[21:10]
+    const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+    const uint8_t rt = static_cast<uint8_t>(w & 31u);
+    if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
+      mask = 0xFFC003FFu;
+    }
+    const uint32_t opc = (w >> 22) & 3u;
+    const bool is_fp = (w & 0x04000000u) != 0u;
+    const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
+    if (!is_fp && !is_prfm && opc != 0u && rt < 31u) {
+      adrp_reg_mask &= ~(1u << rt);
+    }
+  } else if ((w & 0x3A000000u) == 0x28000000u) {
+    // LDP / STP / LDNP / STNP: only GPR loads overwrite Rt/Rt2; writeback updates Rn
+    const bool is_fp = (w & 0x04000000u) != 0u;
+    const bool is_load = (w & 0x00400000u) != 0u;
+    if (!is_fp && is_load) {
+      const uint8_t rt = static_cast<uint8_t>(w & 31u);
+      const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
+      if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
+      if (rt2 < 31u) adrp_reg_mask &= ~(1u << rt2);
+    }
+    const uint32_t wb_mode = (w >> 23) & 3u;
+    if (wb_mode == 1u || wb_mode == 3u) {
+      const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+      if (rn < 31u) adrp_reg_mask &= ~(1u << rn);
+    }
+  } else if ((w & 0x3B000000u) == 0x38000000u) {
+    // Unscaled / pre- / post-index / reg-offset LDR/STR: only GPR loads overwrite Rt
+    const uint32_t opc = (w >> 22) & 3u;
+    const bool is_fp = (w & 0x04000000u) != 0u;
+    const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
+    if (!is_fp && !is_prfm && opc != 0u) {
+      const uint8_t rt = static_cast<uint8_t>(w & 31u);
+      if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
+    }
+  } else {
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+  }
+
+  return mask;
+}
+
 // Legacy ARM64 normalization (bit-for-bit parity with js/targets/architecture/arm64/hexsig-norm.js)
 inline uint32_t normalize_arm64_slice_legacy(
     const uint8_t* code_ptr,
@@ -226,90 +315,7 @@ inline uint32_t normalize_arm64_slice_legacy(
 
   for (uint32_t off = 0u; off < norm_len; off += 4u) {
     const uint32_t w = read_u32_le(code_ptr, off);
-    uint32_t mask = 0xFFFFFFFFu;
-
-    if ((w & 0x1F000000u) == 0x10000000u) {
-      // ADR / ADRP: mask immlo[30:29] and immhi[23:5]
-      mask = 0x9F00001Fu;
-      const uint8_t rd = static_cast<uint8_t>(w & 31u);
-      if (rd < 31u) adrp_reg_mask |= (1u << rd);
-    } else if ((w & 0x7C000000u) == 0x14000000u) {
-      // B / BL: mask imm26[25:0]; BL clobbers caller-saved x0..x18 and x30
-      mask = 0xFC000000u;
-      if ((w & 0x80000000u) != 0u) {
-        adrp_reg_mask &= ~0x4007FFFFu;
-      }
-    } else if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) {
-      // BLR Xn: indirect call clobbers caller-saved x0..x18 and x30
-      adrp_reg_mask &= ~0x4007FFFFu;
-    } else if ((w & 0xFF000010u) == 0x54000000u) {
-      // B.cond: mask imm19[23:5]
-      mask = 0xFF00001Fu;
-    } else if ((w & 0x7E000000u) == 0x34000000u) {
-      // CBZ / CBNZ: mask imm19[23:5]
-      mask = 0xFF00001Fu;
-    } else if ((w & 0x7E000000u) == 0x36000000u) {
-      // TBZ / TBNZ: mask imm14[18:5]
-      mask = 0xFFF8001Fu;
-    } else if ((w & 0x3B000000u) == 0x18000000u) {
-      // LDR (literal) / LDRSW (literal) / PRFM (literal): mask imm19[23:5]
-      mask = 0xFF00001Fu;
-      const bool is_fp = (w & 0x04000000u) != 0u;
-      const bool is_prfm = (!is_fp && ((w >> 30) == 3u));
-      if (!is_fp && !is_prfm) {
-        const uint8_t rt = static_cast<uint8_t>(w & 31u);
-        if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
-      }
-    } else if ((w & 0x7F800000u) == 0x11000000u) {
-      // ADD (immediate): if Rn came from ADRP, mask page-offset sh + imm12[22:10]
-      const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-      const uint8_t rd = static_cast<uint8_t>(w & 31u);
-      if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
-        mask = 0xFF8003FFu;
-      }
-      if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
-    } else if ((w & 0x3B000000u) == 0x39000000u) {
-      // LDR/LDRSW/STR (unsigned imm): if Rn came from ADRP, mask page-offset imm12[21:10]
-      const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-      const uint8_t rt = static_cast<uint8_t>(w & 31u);
-      if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
-        mask = 0xFFC003FFu;
-      }
-      const uint32_t opc = (w >> 22) & 3u;
-      const bool is_fp = (w & 0x04000000u) != 0u;
-      const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
-      if (!is_fp && !is_prfm && opc != 0u && rt < 31u) {
-        adrp_reg_mask &= ~(1u << rt);
-      }
-    } else if ((w & 0x3A000000u) == 0x28000000u) {
-      // LDP / STP / LDNP / STNP: only GPR loads overwrite Rt/Rt2; writeback updates Rn
-      const bool is_fp = (w & 0x04000000u) != 0u;
-      const bool is_load = (w & 0x00400000u) != 0u;
-      if (!is_fp && is_load) {
-        const uint8_t rt = static_cast<uint8_t>(w & 31u);
-        const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
-        if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
-        if (rt2 < 31u) adrp_reg_mask &= ~(1u << rt2);
-      }
-      const uint32_t wb_mode = (w >> 23) & 3u;
-      if (wb_mode == 1u || wb_mode == 3u) {
-        const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-        if (rn < 31u) adrp_reg_mask &= ~(1u << rn);
-      }
-    } else if ((w & 0x3B000000u) == 0x38000000u) {
-      // Unscaled / pre- / post-index / reg-offset LDR/STR: only GPR loads overwrite Rt
-      const uint32_t opc = (w >> 22) & 3u;
-      const bool is_fp = (w & 0x04000000u) != 0u;
-      const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
-      if (!is_fp && !is_prfm && opc != 0u) {
-        const uint8_t rt = static_cast<uint8_t>(w & 31u);
-        if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
-      }
-    } else {
-      const uint8_t rd = static_cast<uint8_t>(w & 31u);
-      if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
-    }
-
+    const uint32_t mask = normalize_arm64_word_legacy(w, adrp_reg_mask);
     write_u32_le(out_norm, off, w & mask);
     write_u32_le(out_mask, off, mask);
   }
@@ -319,6 +325,103 @@ inline uint32_t normalize_arm64_slice_legacy(
     out_mask[i] = 0u;
   }
   return norm_len;
+}
+
+// Cross-toolchain ARM64 single-instruction mask (exact match with glibc-arm64*.hsig1.gz builder)
+inline uint32_t normalize_arm64_word_cross_toolchain(uint32_t w, uint32_t& adrp_reg_mask) {
+  uint32_t mask = 0xFFFFFFFFu;
+
+  if ((w & 0x9F000000u) == 0x90000000u) {
+    // ADRP: mask immlo[30:29] and immhi[23:5], set adrp_reg_mask[rd]
+    mask = 0x9F00001Fu;
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    if (rd < 31u) adrp_reg_mask |= (1u << rd);
+  } else if ((w & 0x9F000000u) == 0x10000000u) {
+    // ADR: mask immlo/immhi, clear adrp_reg_mask[rd]
+    mask = 0x9F00001Fu;
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+  } else if ((w & 0x7C000000u) == 0x14000000u) {
+    // B / BL: mask imm26[25:0]; BL clobbers caller-saved x0..x18 and x30
+    mask = 0xFC000000u;
+    if ((w & 0x80000000u) != 0u) {
+      adrp_reg_mask &= ~0x4007FFFFu;
+    }
+  } else if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) {
+    // BLR Xn: indirect call clobbers caller-saved x0..x18 and x30
+    adrp_reg_mask &= ~0x4007FFFFu;
+  } else if ((w & 0xFF000010u) == 0x54000000u) {
+    // B.cond: mask imm19[23:5]
+    mask = 0xFF00001Fu;
+  } else if ((w & 0x7E000000u) == 0x34000000u) {
+    // CBZ / CBNZ: mask imm19[23:5]
+    mask = 0xFF00001Fu;
+  } else if ((w & 0x7E000000u) == 0x36000000u) {
+    // TBZ / TBNZ: mask imm14[18:5]
+    mask = 0xFFF8001Fu;
+  } else if ((w & 0x3B000000u) == 0x18000000u) {
+    // LDR (literal) / LDRSW (literal) / PRFM (literal): mask imm19[23:5], clear rd
+    mask = 0xFF00001Fu;
+    const bool is_fp = (w & 0x04000000u) != 0u;
+    const bool is_prfm = (!is_fp && ((w >> 30) == 3u));
+    if (!is_fp && !is_prfm) {
+      const uint8_t rd = static_cast<uint8_t>(w & 31u);
+      if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+    }
+  } else if ((w & 0x1F800000u) == 0x11000000u) {
+    // ADD / SUB (immediate): if Rn came from ADRP, mask sh + imm12[22:10]
+    const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
+      mask = 0xFF8003FFu;
+    }
+    if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+  } else if ((w & 0x3B000000u) == 0x39000000u) {
+    // LDR/LDRSW/STR (unsigned imm): if Rn came from ADRP, mask imm12[21:10]; GPR loads clear rt
+    const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+    const uint8_t rt = static_cast<uint8_t>(w & 31u);
+    if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
+      mask = 0xFFC003FFu;
+    }
+    const uint32_t opc = (w >> 22) & 3u;
+    const bool is_fp = (w & 0x04000000u) != 0u;
+    const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
+    if (!is_fp && !is_prfm && opc != 0u && rt < 31u) {
+      adrp_reg_mask &= ~(1u << rt);
+    }
+  } else if ((w & 0x3A000000u) == 0x28000000u) {
+    // LDP / STP: GPR loads overwrite Rt/Rt2; writeback updates Rn; STP preserves Rt
+    const bool is_fp = (w & 0x04000000u) != 0u;
+    const bool is_load = (w & 0x00400000u) != 0u;
+    if (!is_fp && is_load) {
+      const uint8_t rt = static_cast<uint8_t>(w & 31u);
+      const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
+      if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
+      if (rt2 < 31u) adrp_reg_mask &= ~(1u << rt2);
+    }
+    const uint32_t wb_mode = (w >> 23) & 3u;
+    if (wb_mode == 1u || wb_mode == 3u) {
+      const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+      if (rn < 31u) adrp_reg_mask &= ~(1u << rn);
+    }
+  } else if ((w & 0x3B000000u) == 0x38000000u) {
+    // Unscaled / pre- / post-index / reg-offset LDR/LDRSW: GPR loads clear rt
+    const uint32_t opc = (w >> 22) & 3u;
+    const bool is_fp = (w & 0x04000000u) != 0u;
+    const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
+    if (!is_fp && !is_prfm && opc != 0u) {
+      const uint8_t rt = static_cast<uint8_t>(w & 31u);
+      if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
+    }
+  } else if ((w & 0x1F800000u) == 0x12800000u ||
+             (w & 0x1F000000u) == 0x0A000000u ||
+             (w & 0x1F000000u) == 0x0B000000u) {
+    // MOVZ/MOVN/MOVK, Logical shifted reg, Add/Sub shifted reg: clear rd
+    const uint8_t rd = static_cast<uint8_t>(w & 31u);
+    if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
+  }
+
+  return mask;
 }
 
 // Cross-toolchain ARM64 normalization (exact match with glibc-arm64*.hsig1.gz builder)
@@ -334,98 +437,7 @@ inline uint32_t normalize_arm64_slice_cross_toolchain(
 
   for (uint32_t off = 0u; off < norm_len; off += 4u) {
     const uint32_t w = read_u32_le(code_ptr, off);
-    uint32_t mask = 0xFFFFFFFFu;
-
-    if ((w & 0x9F000000u) == 0x90000000u) {
-      // ADRP: mask immlo[30:29] and immhi[23:5], set adrp_reg_mask[rd]
-      mask = 0x9F00001Fu;
-      const uint8_t rd = static_cast<uint8_t>(w & 31u);
-      if (rd < 31u) adrp_reg_mask |= (1u << rd);
-    } else if ((w & 0x9F000000u) == 0x10000000u) {
-      // ADR: mask immlo/immhi, clear adrp_reg_mask[rd]
-      mask = 0x9F00001Fu;
-      const uint8_t rd = static_cast<uint8_t>(w & 31u);
-      if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
-    } else if ((w & 0x7C000000u) == 0x14000000u) {
-      // B / BL: mask imm26[25:0]; BL clobbers caller-saved x0..x18 and x30
-      mask = 0xFC000000u;
-      if ((w & 0x80000000u) != 0u) {
-        adrp_reg_mask &= ~0x4007FFFFu;
-      }
-    } else if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) {
-      // BLR Xn: indirect call clobbers caller-saved x0..x18 and x30
-      adrp_reg_mask &= ~0x4007FFFFu;
-    } else if ((w & 0xFF000010u) == 0x54000000u) {
-      // B.cond: mask imm19[23:5]
-      mask = 0xFF00001Fu;
-    } else if ((w & 0x7E000000u) == 0x34000000u) {
-      // CBZ / CBNZ: mask imm19[23:5]
-      mask = 0xFF00001Fu;
-    } else if ((w & 0x7E000000u) == 0x36000000u) {
-      // TBZ / TBNZ: mask imm14[18:5]
-      mask = 0xFFF8001Fu;
-    } else if ((w & 0x3B000000u) == 0x18000000u) {
-      // LDR (literal) / LDRSW (literal) / PRFM (literal): mask imm19[23:5], clear rd
-      mask = 0xFF00001Fu;
-      const bool is_fp = (w & 0x04000000u) != 0u;
-      const bool is_prfm = (!is_fp && ((w >> 30) == 3u));
-      if (!is_fp && !is_prfm) {
-        const uint8_t rd = static_cast<uint8_t>(w & 31u);
-        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
-      }
-    } else if ((w & 0x1F800000u) == 0x11000000u) {
-      // ADD / SUB (immediate): if Rn came from ADRP, mask sh + imm12[22:10]
-      const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-      const uint8_t rd = static_cast<uint8_t>(w & 31u);
-      if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
-        mask = 0xFF8003FFu;
-      }
-      if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
-    } else if ((w & 0x3B000000u) == 0x39000000u) {
-      // LDR/LDRSW/STR (unsigned imm): if Rn came from ADRP, mask imm12[21:10]; GPR loads clear rt
-      const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-      const uint8_t rt = static_cast<uint8_t>(w & 31u);
-      if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
-        mask = 0xFFC003FFu;
-      }
-      const uint32_t opc = (w >> 22) & 3u;
-      const bool is_fp = (w & 0x04000000u) != 0u;
-      const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
-      if (!is_fp && !is_prfm && opc != 0u && rt < 31u) {
-        adrp_reg_mask &= ~(1u << rt);
-      }
-    } else if ((w & 0x3A000000u) == 0x28000000u) {
-      // LDP / STP: GPR loads overwrite Rt/Rt2; writeback updates Rn; STP preserves Rt
-      const bool is_fp = (w & 0x04000000u) != 0u;
-      const bool is_load = (w & 0x00400000u) != 0u;
-      if (!is_fp && is_load) {
-        const uint8_t rt = static_cast<uint8_t>(w & 31u);
-        const uint8_t rt2 = static_cast<uint8_t>((w >> 10) & 31u);
-        if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
-        if (rt2 < 31u) adrp_reg_mask &= ~(1u << rt2);
-      }
-      const uint32_t wb_mode = (w >> 23) & 3u;
-      if (wb_mode == 1u || wb_mode == 3u) {
-        const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-        if (rn < 31u) adrp_reg_mask &= ~(1u << rn);
-      }
-    } else if ((w & 0x3B000000u) == 0x38000000u) {
-      // Unscaled / pre- / post-index / reg-offset LDR/LDRSW: GPR loads clear rt
-      const uint32_t opc = (w >> 22) & 3u;
-      const bool is_fp = (w & 0x04000000u) != 0u;
-      const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
-      if (!is_fp && !is_prfm && opc != 0u) {
-        const uint8_t rt = static_cast<uint8_t>(w & 31u);
-        if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
-      }
-    } else if ((w & 0x1F800000u) == 0x12800000u ||
-               (w & 0x1F000000u) == 0x0A000000u ||
-               (w & 0x1F000000u) == 0x0B000000u) {
-      // MOVZ/MOVN/MOVK, Logical shifted reg, Add/Sub shifted reg: clear rd
-      const uint8_t rd = static_cast<uint8_t>(w & 31u);
-      if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
-    }
-
+    const uint32_t mask = normalize_arm64_word_cross_toolchain(w, adrp_reg_mask);
     write_u32_le(out_norm, off, w & mask);
     write_u32_le(out_mask, off, mask);
   }
@@ -450,44 +462,6 @@ inline uint32_t normalize_arm64_slice_with_flags(
   return normalize_arm64_slice_legacy(code_ptr, code_len, out_norm, out_mask, max_bytes);
 }
 
-// Helper to consume x86-64 ModRM + optional SIB + displacement (including SIB mod==0 && base==5 disp32)
-inline void consume_x64_modrm(
-    const uint8_t* code_ptr,
-    uint32_t norm_len,
-    uint32_t& p,
-    uint8_t* out_norm,
-    uint8_t* out_mask) {
-  if (p >= norm_len) return;
-  const uint8_t modrm = code_ptr[p++];
-  const uint8_t mod = (modrm >> 6) & 3u;
-  const uint8_t rm = modrm & 7u;
-
-  bool sib_disp32 = false;
-  if (mod != 3u && rm == 4u) {
-    if (p >= norm_len) {
-      p = norm_len;
-      return;
-    }
-    const uint8_t sib = code_ptr[p++];
-    if (mod == 0u && (sib & 7u) == 5u) {
-      sib_disp32 = true;  // Mandatory 4-byte disp32 with no base register
-    }
-  }
-
-  if (mod == 0u && rm == 5u) {
-    // RIP-relative disp32 -> mask 4 bytes
-    for (uint32_t k = 0u; k < 4u && (p + k) < norm_len; ++k) {
-      out_norm[p + k] = 0u;
-      out_mask[p + k] = 0u;
-    }
-    p = (p + 4u <= norm_len) ? (p + 4u) : norm_len;
-  } else if (sib_disp32 || mod == 2u) {
-    p = (p + 4u <= norm_len) ? (p + 4u) : norm_len;
-  } else if (mod == 1u) {
-    p = (p + 1u <= norm_len) ? (p + 1u) : norm_len;
-  }
-}
-
 inline bool x64_two_byte_has_modrm(uint8_t op2) {
   if (op2 >= 0x40u && op2 <= 0x4Fu) return true;
   if (op2 >= 0x90u && op2 <= 0x9Fu) return true;
@@ -499,6 +473,171 @@ inline bool x64_two_byte_has_modrm(uint8_t op2) {
   }
   if ((op2 >= 0x10u && op2 <= 0x17u) || (op2 >= 0x28u && op2 <= 0x2Fu)) return true;
   return false;
+}
+
+// Decode one x86-64 instruction at `pos`, advancing `pos` and reporting any masked byte range.
+inline void decode_x64_insn_mask(
+    const uint8_t* ptr,
+    uint32_t len,
+    uint32_t& pos,
+    uint32_t& out_mask_start,
+    uint32_t& out_mask_count) {
+  out_mask_start = len;
+  out_mask_count = 0u;
+
+  // ENDBR64: F3 0F 1E FA
+  if (pos + 4u <= len && ptr[pos] == 0xF3u && ptr[pos + 1u] == 0x0Fu &&
+      ptr[pos + 2u] == 0x1Eu && ptr[pos + 3u] == 0xFAu) {
+    pos += 4u;
+    return;
+  }
+
+  uint32_t p = pos;
+  bool has_66 = false;
+  while (p < len) {
+    const uint8_t b = ptr[p];
+    if (b == 0x66u) {
+      has_66 = true;
+      ++p;
+    } else if (b == 0x67u || b == 0xF0u || b == 0xF2u || b == 0xF3u ||
+               b == 0x2Eu || b == 0x3Eu || b == 0x26u || b == 0x64u || b == 0x65u) {
+      ++p;
+    } else {
+      break;
+    }
+  }
+
+  uint8_t rex = 0u;
+  if (p < len && (ptr[p] & 0xF0u) == 0x40u) {
+    rex = ptr[p];
+    ++p;
+  }
+  if (p >= len) {
+    pos = len;
+    return;
+  }
+
+  const uint8_t op = ptr[p++];
+  auto parse_modrm = [&]() {
+    if (p >= len) return;
+    const uint8_t modrm = ptr[p++];
+    const uint8_t mod = (modrm >> 6) & 3u;
+    const uint8_t rm = modrm & 7u;
+    bool sib_disp32 = false;
+    if (mod != 3u && rm == 4u) {
+      if (p >= len) {
+        p = len;
+        return;
+      }
+      const uint8_t sib = ptr[p++];
+      if (mod == 0u && (sib & 7u) == 5u) sib_disp32 = true;
+    }
+    if (mod == 0u && rm == 5u) {
+      out_mask_start = p;
+      out_mask_count = 4u;
+      p = (p + 4u <= len) ? (p + 4u) : len;
+    } else if (sib_disp32 || mod == 2u) {
+      p = (p + 4u <= len) ? (p + 4u) : len;
+    } else if (mod == 1u) {
+      p = (p + 1u <= len) ? (p + 1u) : len;
+    }
+  };
+
+  if (op == 0xE8u || op == 0xE9u) {
+    out_mask_start = p;
+    out_mask_count = 4u;
+    pos = (p + 4u <= len) ? (p + 4u) : len;
+    return;
+  }
+  if (op == 0xEBu || (op >= 0x70u && op <= 0x7Fu)) {
+    out_mask_start = p;
+    out_mask_count = 1u;
+    pos = (p + 1u <= len) ? (p + 1u) : len;
+    return;
+  }
+  if (op == 0x0Fu && p < len) {
+    const uint8_t op2 = ptr[p++];
+    if (op2 >= 0x80u && op2 <= 0x8Fu) {
+      out_mask_start = p;
+      out_mask_count = 4u;
+      pos = (p + 4u <= len) ? (p + 4u) : len;
+    } else if (op2 == 0xBAu) {
+      parse_modrm();
+      p = (p + 1u <= len) ? (p + 1u) : len;
+      pos = p;
+    } else if (x64_two_byte_has_modrm(op2)) {
+      parse_modrm();
+      pos = p;
+    } else {
+      pos = p;
+    }
+    return;
+  }
+  if ((op >= 0x50u && op <= 0x5Fu) || op == 0x90u || op == 0xC3u) {
+    pos = p;
+    return;
+  }
+  if (op >= 0xB8u && op <= 0xBFu) {
+    const uint32_t imm_len = ((rex & 0x08u) != 0u) ? 8u : (has_66 ? 2u : 4u);
+    if (imm_len >= 4u) {
+      out_mask_start = p;
+      out_mask_count = imm_len;
+    }
+    pos = (p + imm_len <= len) ? (p + imm_len) : len;
+    return;
+  }
+  // Immediate-only non-ModRM instructions (PUSH imm, MOV r8 imm8, ALU AL/rAX imm, RET imm16)
+  if (op == 0x6Au || (op >= 0xB0u && op <= 0xB7u) ||
+      op == 0x04u || op == 0x0Cu || op == 0x14u || op == 0x1Cu ||
+      op == 0x24u || op == 0x2Cu || op == 0x34u || op == 0x3Cu || op == 0xA8u) {
+    pos = (p + 1u <= len) ? (p + 1u) : len;
+    return;
+  }
+  if (op == 0x68u ||
+      op == 0x05u || op == 0x0Du || op == 0x15u || op == 0x1Du ||
+      op == 0x25u || op == 0x2Du || op == 0x35u || op == 0x3Du || op == 0xA9u) {
+    const uint32_t ilen = has_66 ? 2u : 4u;
+    pos = (p + ilen <= len) ? (p + ilen) : len;
+    return;
+  }
+  if (op == 0xC2u) {
+    pos = (p + 2u <= len) ? (p + 2u) : len;
+    return;
+  }
+
+  const bool has_modrm =
+      (op == 0x00u || op == 0x01u || op == 0x02u || op == 0x03u ||
+       op == 0x08u || op == 0x09u || op == 0x0Au || op == 0x0Bu ||
+       op == 0x20u || op == 0x21u || op == 0x22u || op == 0x23u ||
+       op == 0x28u || op == 0x29u || op == 0x2Au || op == 0x2Bu ||
+       op == 0x30u || op == 0x31u || op == 0x32u || op == 0x33u ||
+       op == 0x38u || op == 0x39u || op == 0x3Au || op == 0x3Bu ||
+       op == 0x63u || op == 0x69u || op == 0x6Bu ||
+       op == 0x80u || op == 0x81u || op == 0x83u || op == 0x84u ||
+       op == 0x85u || op == 0x86u || op == 0x87u ||
+       op == 0x88u || op == 0x89u || op == 0x8Au || op == 0x8Bu || op == 0x8Du ||
+       op == 0xC0u || op == 0xC1u || op == 0xC6u || op == 0xC7u ||
+       op == 0xD0u || op == 0xD1u || op == 0xD2u || op == 0xD3u ||
+       op == 0xF6u || op == 0xF7u || op == 0xFEu || op == 0xFFu);
+  if (has_modrm && p < len) {
+    const uint8_t modrm = ptr[p];
+    parse_modrm();
+    if (op == 0x80u || op == 0x83u || op == 0xC0u || op == 0xC1u || op == 0xC6u || op == 0x6Bu) {
+      p = (p + 1u <= len) ? (p + 1u) : len;
+    } else if (op == 0x81u || op == 0xC7u || op == 0x69u) {
+      const uint32_t ilen = has_66 ? 2u : 4u;
+      p = (p + ilen <= len) ? (p + ilen) : len;
+    } else if (op == 0xF6u && (((modrm >> 3) & 7u) <= 1u)) {
+      p = (p + 1u <= len) ? (p + 1u) : len;
+    } else if (op == 0xF7u && (((modrm >> 3) & 7u) <= 1u)) {
+      const uint32_t ilen = has_66 ? 2u : 4u;
+      p = (p + ilen <= len) ? (p + ilen) : len;
+    }
+    pos = p;
+    return;
+  }
+
+  pos = p;
 }
 
 // Normalize x86-64 prologue bytes (masks PC-relative CALL/JMP/Jcc/RIP-rel disp32 & imm64)
@@ -514,144 +653,15 @@ inline uint32_t normalize_x64_slice(
     out_mask[i] = (i < norm_len) ? 0xFFu : 0u;
   }
 
-  auto mask_range = [&](uint32_t start, uint32_t count) {
-    for (uint32_t k = 0u; k < count && (start + k) < norm_len; ++k) {
-      out_norm[start + k] = 0u;
-      out_mask[start + k] = 0u;
-    }
-  };
-
   uint32_t pos = 0u;
   while (pos < norm_len) {
-    // ENDBR64: F3 0F 1E FA
-    if (pos + 4u <= norm_len && code_ptr[pos] == 0xF3u && code_ptr[pos + 1u] == 0x0Fu &&
-        code_ptr[pos + 2u] == 0x1Eu && code_ptr[pos + 3u] == 0xFAu) {
-      pos += 4u;
-      continue;
+    uint32_t mask_start = norm_len;
+    uint32_t mask_count = 0u;
+    decode_x64_insn_mask(code_ptr, norm_len, pos, mask_start, mask_count);
+    for (uint32_t k = 0u; k < mask_count && (mask_start + k) < norm_len; ++k) {
+      out_norm[mask_start + k] = 0u;
+      out_mask[mask_start + k] = 0u;
     }
-
-    uint32_t p = pos;
-    bool has_66 = false;
-    while (p < norm_len) {
-      const uint8_t b = code_ptr[p];
-      if (b == 0x66u) {
-        has_66 = true;
-        ++p;
-      } else if (b == 0x67u || b == 0xF0u || b == 0xF2u || b == 0xF3u ||
-                 b == 0x2Eu || b == 0x3Eu || b == 0x26u || b == 0x64u || b == 0x65u) {
-        ++p;
-      } else {
-        break;
-      }
-    }
-
-    uint8_t rex = 0u;
-    if (p < norm_len && (code_ptr[p] & 0xF0u) == 0x40u) {
-      rex = code_ptr[p];
-      ++p;
-    }
-    if (p >= norm_len) break;
-
-    const uint8_t op = code_ptr[p++];
-
-    if (op == 0xE8u || op == 0xE9u) {
-      mask_range(p, 4u);
-      pos = (p + 4u <= norm_len) ? (p + 4u) : norm_len;
-      continue;
-    }
-
-    if (op == 0xEBu || (op >= 0x70u && op <= 0x7Fu)) {
-      mask_range(p, 1u);
-      pos = (p + 1u <= norm_len) ? (p + 1u) : norm_len;
-      continue;
-    }
-
-    if (op == 0x0Fu && p < norm_len) {
-      const uint8_t op2 = code_ptr[p++];
-      if (op2 >= 0x80u && op2 <= 0x8Fu) {
-        mask_range(p, 4u);
-        pos = (p + 4u <= norm_len) ? (p + 4u) : norm_len;
-        continue;
-      }
-      if (op2 == 0xBAu) {
-        consume_x64_modrm(code_ptr, norm_len, p, out_norm, out_mask);
-        p = (p + 1u <= norm_len) ? (p + 1u) : norm_len;
-        pos = p;
-        continue;
-      }
-      if (x64_two_byte_has_modrm(op2)) {
-        consume_x64_modrm(code_ptr, norm_len, p, out_norm, out_mask);
-        pos = p;
-        continue;
-      }
-      pos = p;
-      continue;
-    }
-
-    if ((op >= 0x50u && op <= 0x5Fu) || op == 0x90u || op == 0xC3u) {
-      pos = p;
-      continue;
-    }
-
-    if (op >= 0xB8u && op <= 0xBFu) {
-      const uint32_t imm_len = ((rex & 0x08u) != 0u) ? 8u : (has_66 ? 2u : 4u);
-      if (imm_len >= 4u) mask_range(p, imm_len);
-      pos = (p + imm_len <= norm_len) ? (p + imm_len) : norm_len;
-      continue;
-    }
-
-    // Immediate-only non-ModRM instructions (PUSH imm, MOV r8 imm8, ALU AL/rAX imm, RET imm16)
-    if (op == 0x6Au || (op >= 0xB0u && op <= 0xB7u) ||
-        op == 0x04u || op == 0x0Cu || op == 0x14u || op == 0x1Cu ||
-        op == 0x24u || op == 0x2Cu || op == 0x34u || op == 0x3Cu || op == 0xA8u) {
-      pos = (p + 1u <= norm_len) ? (p + 1u) : norm_len;
-      continue;
-    }
-    if (op == 0x68u ||
-        op == 0x05u || op == 0x0Du || op == 0x15u || op == 0x1Du ||
-        op == 0x25u || op == 0x2Du || op == 0x35u || op == 0x3Du || op == 0xA9u) {
-      const uint32_t ilen = has_66 ? 2u : 4u;
-      pos = (p + ilen <= norm_len) ? (p + ilen) : norm_len;
-      continue;
-    }
-    if (op == 0xC2u) {
-      pos = (p + 2u <= norm_len) ? (p + 2u) : norm_len;
-      continue;
-    }
-
-    const bool has_modrm =
-        (op == 0x00u || op == 0x01u || op == 0x02u || op == 0x03u ||
-         op == 0x08u || op == 0x09u || op == 0x0Au || op == 0x0Bu ||
-         op == 0x20u || op == 0x21u || op == 0x22u || op == 0x23u ||
-         op == 0x28u || op == 0x29u || op == 0x2Au || op == 0x2Bu ||
-         op == 0x30u || op == 0x31u || op == 0x32u || op == 0x33u ||
-         op == 0x38u || op == 0x39u || op == 0x3Au || op == 0x3Bu ||
-         op == 0x63u || op == 0x69u || op == 0x6Bu ||
-         op == 0x80u || op == 0x81u || op == 0x83u || op == 0x84u ||
-         op == 0x85u || op == 0x86u || op == 0x87u ||
-         op == 0x88u || op == 0x89u || op == 0x8Au || op == 0x8Bu || op == 0x8Du ||
-         op == 0xC0u || op == 0xC1u || op == 0xC6u || op == 0xC7u ||
-         op == 0xD0u || op == 0xD1u || op == 0xD2u || op == 0xD3u ||
-         op == 0xF6u || op == 0xF7u || op == 0xFEu || op == 0xFFu);
-    if (has_modrm && p < norm_len) {
-      const uint8_t modrm = code_ptr[p];
-      consume_x64_modrm(code_ptr, norm_len, p, out_norm, out_mask);
-      if (op == 0x80u || op == 0x83u || op == 0xC0u || op == 0xC1u || op == 0xC6u || op == 0x6Bu) {
-        p = (p + 1u <= norm_len) ? (p + 1u) : norm_len;
-      } else if (op == 0x81u || op == 0xC7u || op == 0x69u) {
-        const uint32_t ilen = has_66 ? 2u : 4u;
-        p = (p + ilen <= norm_len) ? (p + ilen) : norm_len;
-      } else if (op == 0xF6u && (((modrm >> 3) & 7u) <= 1u)) {
-        p = (p + 1u <= norm_len) ? (p + 1u) : norm_len;
-      } else if (op == 0xF7u && (((modrm >> 3) & 7u) <= 1u)) {
-        const uint32_t ilen = has_66 ? 2u : 4u;
-        p = (p + ilen <= norm_len) ? (p + ilen) : norm_len;
-      }
-      pos = p;
-      continue;
-    }
-
-    pos = p;
   }
 
   return norm_len;
@@ -664,115 +674,7 @@ inline uint16_t compute_normalized_x64_tail_crc16(const uint8_t* ptr, uint32_t l
     const uint32_t insn_start = pos;
     uint32_t mask_start = len;
     uint32_t mask_count = 0u;
-
-    // ENDBR64: F3 0F 1E FA
-    if (pos + 4u <= len && ptr[pos] == 0xF3u && ptr[pos + 1u] == 0x0Fu &&
-        ptr[pos + 2u] == 0x1Eu && ptr[pos + 3u] == 0xFAu) {
-      pos += 4u;
-    } else {
-      uint32_t p = pos;
-      bool has_66 = false;
-      while (p < len) {
-        const uint8_t b = ptr[p];
-        if (b == 0x66u) {
-          has_66 = true;
-          ++p;
-        } else if (b == 0x67u || b == 0xF0u || b == 0xF2u || b == 0xF3u ||
-                   b == 0x2Eu || b == 0x3Eu || b == 0x26u || b == 0x64u || b == 0x65u) {
-          ++p;
-        } else {
-          break;
-        }
-      }
-      uint8_t rex = 0u;
-      if (p < len && (ptr[p] & 0xF0u) == 0x40u) {
-        rex = ptr[p];
-        ++p;
-      }
-      if (p >= len) {
-        pos = len;
-      } else {
-        const uint8_t op = ptr[p++];
-        auto parse_modrm = [&]() {
-          if (p >= len) return;
-          const uint8_t modrm = ptr[p++];
-          const uint8_t mod = (modrm >> 6) & 3u;
-          const uint8_t rm = modrm & 7u;
-          bool sib_disp32 = false;
-          if (mod != 3u && rm == 4u) {
-            if (p >= len) {
-              p = len;
-              return;
-            }
-            const uint8_t sib = ptr[p++];
-            if (mod == 0u && (sib & 7u) == 5u) sib_disp32 = true;
-          }
-          if (mod == 0u && rm == 5u) {
-            mask_start = p;
-            mask_count = 4u;
-            p = (p + 4u <= len) ? (p + 4u) : len;
-          } else if (sib_disp32 || mod == 2u) {
-            p = (p + 4u <= len) ? (p + 4u) : len;
-          } else if (mod == 1u) {
-            p = (p + 1u <= len) ? (p + 1u) : len;
-          }
-        };
-
-        if (op == 0xE8u || op == 0xE9u) {
-          mask_start = p;
-          mask_count = 4u;
-          pos = (p + 4u <= len) ? (p + 4u) : len;
-        } else if (op == 0xEBu || (op >= 0x70u && op <= 0x7Fu)) {
-          mask_start = p;
-          mask_count = 1u;
-          pos = (p + 1u <= len) ? (p + 1u) : len;
-        } else if (op == 0x0Fu && p < len) {
-          const uint8_t op2 = ptr[p++];
-          if (op2 >= 0x80u && op2 <= 0x8Fu) {
-            mask_start = p;
-            mask_count = 4u;
-            pos = (p + 4u <= len) ? (p + 4u) : len;
-          } else if (op2 == 0xBAu) {
-            parse_modrm();
-            p = (p + 1u <= len) ? (p + 1u) : len;
-            pos = p;
-          } else if (x64_two_byte_has_modrm(op2)) {
-            parse_modrm();
-            pos = p;
-          } else {
-            pos = p;
-          }
-        } else if ((op >= 0x50u && op <= 0x5Fu) || op == 0x90u || op == 0xC3u) {
-          pos = p;
-        } else if (op >= 0xB8u && op <= 0xBFu) {
-          const uint32_t imm_len = ((rex & 0x08u) != 0u) ? 8u : (has_66 ? 2u : 4u);
-          if (imm_len >= 4u) {
-            mask_start = p;
-            mask_count = imm_len;
-          }
-          pos = (p + imm_len <= len) ? (p + imm_len) : len;
-        } else {
-          const bool has_modrm =
-              (op == 0x88u || op == 0x89u || op == 0x8Au || op == 0x8Bu || op == 0x8Du ||
-               op == 0x81u || op == 0x83u || op == 0x85u || op == 0x01u || op == 0x03u ||
-               op == 0x29u || op == 0x2Bu || op == 0x31u || op == 0x33u || op == 0x39u ||
-               op == 0x3Bu || op == 0xC1u || op == 0xC7u || op == 0xFFu);
-          if (has_modrm && p < len) {
-            parse_modrm();
-            if (op == 0x83u || op == 0xC1u) {
-              p = (p + 1u <= len) ? (p + 1u) : len;
-            } else if (op == 0x81u || op == 0xC7u) {
-              const uint32_t ilen = has_66 ? 2u : 4u;
-              p = (p + ilen <= len) ? (p + ilen) : len;
-            }
-            pos = p;
-          } else {
-            pos = p;
-          }
-        }
-      }
-    }
-
+    decode_x64_insn_mask(ptr, len, pos, mask_start, mask_count);
     for (uint32_t k = insn_start; k < pos; ++k) {
       const uint8_t b = (k >= mask_start && (k - mask_start) < mask_count) ? 0u : ptr[k];
       crc = crc16_ccitt_update(crc, &b, 1u);
@@ -803,84 +705,9 @@ inline uint16_t compute_normalized_tail_crc16(
 
   for (uint32_t off = 0u; off < aligned; off += 4u) {
     const uint32_t w = read_u32_le(tail_ptr, off);
-    uint32_t mask = 0xFFFFFFFFu;
-    if (cross_tc) {
-      if ((w & 0x9F000000u) == 0x90000000u) {
-        mask = 0x9F00001Fu;
-        const uint8_t rd = static_cast<uint8_t>(w & 31u);
-        if (rd < 31u) adrp_reg_mask |= (1u << rd);
-      } else if ((w & 0x9F000000u) == 0x10000000u) {
-        mask = 0x9F00001Fu;
-        const uint8_t rd = static_cast<uint8_t>(w & 31u);
-        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
-      } else if ((w & 0x7C000000u) == 0x14000000u) {
-        mask = 0xFC000000u;
-      } else if ((w & 0xFF000010u) == 0x54000000u) {
-        mask = 0xFF00001Fu;
-      } else if ((w & 0x7E000000u) == 0x34000000u) {
-        mask = 0xFF00001Fu;
-      } else if ((w & 0x7E000000u) == 0x36000000u) {
-        mask = 0xFFF8001Fu;
-      } else if ((w & 0x3B000000u) == 0x18000000u) {
-        mask = 0xFF00001Fu;
-        const uint8_t rd = static_cast<uint8_t>(w & 31u);
-        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
-      } else if ((w & 0x1F800000u) == 0x11000000u) {
-        const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-        const uint8_t rd = static_cast<uint8_t>(w & 31u);
-        if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
-          mask = 0xFF8003FFu;
-        }
-        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
-      } else if ((w & 0x3B000000u) == 0x39000000u) {
-        const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-        const uint8_t rt = static_cast<uint8_t>(w & 31u);
-        if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
-          mask = 0xFFC003FFu;
-        }
-        if (rt < 31u && (((w >> 22) & 3u) != 0u)) {
-          adrp_reg_mask &= ~(1u << rt);
-        }
-      } else if ((w & 0x1F800000u) == 0x12800000u ||
-                 (w & 0x1F000000u) == 0x0A000000u ||
-                 (w & 0x1F000000u) == 0x0B000000u) {
-        const uint8_t rd = static_cast<uint8_t>(w & 31u);
-        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
-      }
-    } else {
-      if ((w & 0x1F000000u) == 0x10000000u) {
-        mask = 0x9F00001Fu;
-        const uint8_t rd = static_cast<uint8_t>(w & 31u);
-        if (rd < 31u) adrp_reg_mask |= (1u << rd);
-      } else if ((w & 0x7C000000u) == 0x14000000u) {
-        mask = 0xFC000000u;
-      } else if ((w & 0xFF000010u) == 0x54000000u) {
-        mask = 0xFF00001Fu;
-      } else if ((w & 0x7E000000u) == 0x34000000u) {
-        mask = 0xFF00001Fu;
-      } else if ((w & 0x7E000000u) == 0x36000000u) {
-        mask = 0xFFF8001Fu;
-      } else if ((w & 0x3B000000u) == 0x18000000u) {
-        mask = 0xFF00001Fu;
-      } else if ((w & 0x7F800000u) == 0x11000000u) {
-        const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-        const uint8_t rd = static_cast<uint8_t>(w & 31u);
-        if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
-          mask = 0xFFC003FFu;
-        }
-        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
-      } else if ((w & 0x3B000000u) == 0x39000000u) {
-        const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
-        const uint8_t rt = static_cast<uint8_t>(w & 31u);
-        if (rn < 31u && ((adrp_reg_mask & (1u << rn)) != 0u)) {
-          mask = 0xFFC003FFu;
-        }
-        if (rt < 31u && ((w & 0x00400000u) != 0u)) adrp_reg_mask &= ~(1u << rt);
-      } else {
-        const uint8_t rd = static_cast<uint8_t>(w & 31u);
-        if (rd < 31u) adrp_reg_mask &= ~(1u << rd);
-      }
-    }
+    const uint32_t mask = cross_tc
+                              ? normalize_arm64_word_cross_toolchain(w, adrp_reg_mask)
+                              : normalize_arm64_word_legacy(w, adrp_reg_mask);
     write_u32_le(norm_word, 0u, w & mask);
     crc = crc16_ccitt_update(crc, norm_word, 4u);
   }
