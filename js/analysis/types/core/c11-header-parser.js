@@ -440,9 +440,6 @@ export function preprocessC11Header(source) {
     const numeric = v => /^\d+$/.test(v) && Number.isSafeInteger(Number(v));
     const validPack = v => numeric(v) && isValidPackAlignment(Number(v));
     const validIdent = v => /^[A-Za-z_][A-Za-z0-9_]*$/.test(v);
-    if (parts.length === 1 && parts[0] === 'show') {
-      return true;
-    }
     let invalidPackArg = false;
     packStates = mergePackStates(packStates.map(state => {
       if (!state) return null;
