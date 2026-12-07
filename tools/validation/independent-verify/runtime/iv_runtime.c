@@ -80,7 +80,7 @@ static const uint8_t *g_over;
 static uint32_t g_max_calls;
 static volatile uint32_t g_signo;
 static volatile uint64_t g_fault_addr, g_fault_pc;
-static volatile int g_status;  // 1 signal, 2 timeout, 3 call limit
+static volatile int g_status;  // 1 signal, 2 timeout, 3 call limit (4 = skipped: timeout budget)
 static volatile int g_in_dut;
 
 static uint8_t *g_plan;
@@ -232,7 +232,7 @@ int main(int argc, char **argv) {
   if (fread(g_plan, 1, g_plan_len, f) != g_plan_len) die("short read");
   fclose(f);
 
-  if (memcmp(take(8), "IVPLAN02", 8) != 0) die("bad magic");
+  if (memcmp(take(8), "IVPLAN03", 8) != 0) die("bad magic");
   g_nimg = (uint32_t)take64();
   g_next = (uint32_t)take64();
   uint32_t nvec = (uint32_t)take64();
@@ -241,6 +241,12 @@ int main(int argc, char **argv) {
   uint64_t entry = take64();
   uint32_t timeout_ms = (uint32_t)take64();
   g_max_calls = (uint32_t)take64();
+  // Timeout budget (0 = unlimited): after this many timed-out vectors the
+  // remaining vectors are not run and are reported with status 4. A program
+  // that already diverged by non-termination is not re-run for seconds per
+  // vector; the verifier never counts a skipped vector as agreement.
+  uint32_t max_timeouts = (uint32_t)take64();
+  uint32_t ntimeouts = 0;
   if (g_nimg > IV_MAX_IMAGES || g_next > IV_MAX_EXT || g_max_calls > IV_MAX_CALLS_HARD) die("limits");
   if (!entry) entry = (uint64_t)(uintptr_t)iv_dut;
   if (!entry) die("no entry and no linked iv_dut");
@@ -307,6 +313,15 @@ int main(int argc, char **argv) {
         __builtin___clear_cache((char *)(uintptr_t)g_img[i].addr,
                                 (char *)(uintptr_t)(g_img[i].addr + g_img[i].size));
     g_ncalls = 0; g_status = 0; g_signo = 0; g_fault_addr = 0; g_fault_pc = 0;
+    if (max_timeouts && ntimeouts >= max_timeouts) {
+      uint32_t hdr[4] = {0x31525649u /* IVR1 */, 4u, 0u, 0u};
+      out(hdr, sizeof(hdr));
+      uint64_t used = entry_override ? entry_override : entry;
+      uint64_t fa[4] = {0, 0, 0, used};
+      out(fa, sizeof(fa));
+      out(&outr, sizeof(outr));
+      continue;
+    }
     struct itimerval it = {{0, 0}, {timeout_ms / 1000, (timeout_ms % 1000) * 1000}};
     setitimer(ITIMER_REAL, &it, 0);
     g_in_dut = 1;
@@ -316,6 +331,7 @@ int main(int argc, char **argv) {
     setitimer(ITIMER_REAL, &off, 0);
     uint32_t status = rc == 0 ? 0u : (uint32_t)(g_status ? g_status : 1);
     if (rc == 0 && g_status == 3) status = 3;
+    if (status == 2) ntimeouts++;
     // Count changed blocks.
     uint32_t nblocks = 0;
     for (uint32_t i = 0; i < g_nimg; ++i) {

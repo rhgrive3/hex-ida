@@ -21,6 +21,8 @@ python3 -m iv smt --run /tmp/iv/c --out /tmp/iv/s --jobs 4
 - `mismatch-declared-loss` = wrong output the decompiler flagged as lossy.
 - `ub-sensitive`, `fp-contraction-dependent`, `abi-profile-dependent`,
   `abi-ambiguous` are NOT silent bugs; report them separately.
+- `inconclusive` (e.g. `timeout-budget`, `no-normal-domain-vector`) is
+  neither pass nor bug.
 - SMT: only `equivalent` is a proof; `nonequivalent-confirmed` was replayed
   concretely; `unknown` / `nonequivalent-unconfirmed` are never success and
   never bugs.

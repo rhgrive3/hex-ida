@@ -1,6 +1,6 @@
 # Independent semantic-equivalence verifier (`iv`)
 
-An verification system for HEX-IDA's ARM64 decompiler that is **independent of
+A verification system for HEX-IDA's ARM64 decompiler that is **independent of
 the decompiler**: it never trusts the decompiler's inferred signature, types,
 loss flags or IR. It answers one question for every function:
 
@@ -11,7 +11,7 @@ and it answers it with three kinds of evidence that are kept separate:
 
 | evidence | engine | verdicts |
 |---|---|---|
-| differential execution | QEMU user-mode (+ Unicorn replay of the original) | `pass`, `mismatch`, `mismatch-declared-loss`, `ub-sensitive`, `abi-profile-dependent`, `abi-ambiguous`, `ordering-weakened`, `inconclusive`, … |
+| differential execution | QEMU user-mode (+ Unicorn replay of the original) | `pass`, `mismatch`, `mismatch-declared-loss`, `ub-sensitive`, `abi-profile-dependent`, `abi-ambiguous`, `fp-contraction-dependent`, `ordering-weakened`, `inconclusive`, … |
 | SMT proof | Z3 symbolic execution of *both* machine codes with a validated lifter | `equivalent`, `nonequivalent-confirmed`, `nonequivalent-unconfirmed`, `unknown`, `out-of-scope` |
 | counterexample | input minimiser + source delta reducer | minimal regression fixture (`regressions/*.json`) |
 
@@ -86,6 +86,17 @@ iv/selftest.py     self-test used by tests/independent-verify.test.mjs
 * **Memory ordering**: single-threaded execution cannot observe it; acquire /
   release / exclusive / barrier / LSE witnesses of the original must survive
   recompilation (`ordering-weakened` otherwise).
+* **FP contraction**: a mismatch in a function whose original contains fused
+  multiply-adds is rerun with `-ffp-contract=on`; if it disappears the
+  verdict is `fp-contraction-dependent` (C permits either rounding), not a
+  silent defect.
+* **Cost bound for non-terminating outputs**: the recompiled program runs the
+  compared (normal-domain) vectors first; after 2 timeouts the remaining
+  vectors are skipped (`status 4`). A skipped vector is never agreement: a
+  configuration with skipped vectors and no observed difference is
+  `inconclusive` (`timeout-budget`). Because compared vectors come first, a
+  hang only on inputs where the original itself does not return cannot
+  starve compared vectors (self-test `st_hang`).
 * **Self-checks**: the run aborts (`verifier-self-check-failed`) if the
   recompiled run executed the original image (the most dangerous verifier
   defect: comparing the original with itself).
@@ -170,6 +181,44 @@ bit-precise AArch64 semantics of *both* sides, including FP bit patterns:
   execution verifier that the hybrid closes.
 * `iv corpus --wasm identity` feeds the original source as its own
   "decompilation": every non-pass verdict is a false positive.
+
+## Measured results
+
+Corpus: 672 functions (224 generated sources × -O0/-O1/-O2, 14 semantic
+boundary categories), decompiler `wasm/hex_engine.wasm` at `69d8e43`,
+4 jobs on the session container. Commands as in *Usage*.
+
+| metric | existing gates (before) | `iv` (after) |
+|---|---|---|
+| functions verifiable per run | runtime oracle: 138 hand-written cases | 672 generated; 651 (96.9%) decided by execution (21 `decompile-refused`) |
+| proven equivalent (SMT) | none | 530 (78.9%) |
+| SMT `unknown` / `out-of-scope` | — | 69 (10.3%: solver-timeout 33, orig-incomplete 18, exploration-time 18) / 21 (3.1%) |
+| SMT vs execution contradictions | — | 0 (pass→equivalent 522, mismatch→confirmed 40, declared-loss→confirmed 12) |
+| new silent mis-decompilations (`loss = 0`) | 0 (all accepted by G-RECOMPILE) | 48 functions, 6 root causes (FINDINGS.md S1–S6) + 3 lossy-but-emitted (L1–L3) |
+| false positives (identity decompiler, 672) | — | 0 hard; 6 `pass-modulo-nan-payload`, 1 `fp-contraction-dependent` |
+| injected-defect detection, raw (762 mutants) | G-RECOMPILE 2.0%, runtime-oracle style return-only 38.1% | 55.6% |
+| injected-defect detection, excl. 292 SMT-proven equivalent mutants (470) | 2.3% / 61.7% | execution 90.2%, execution+SMT 92.6% |
+| survivors decided by SMT | — | 303 of 338 (equivalent 292, confirmed blind spots 11; 5 turned into execution kills by SMT-guided vectors) |
+| counterexample minimisation | — | 60/60 (100%); input complexity 35154 → 245 |
+| frozen regression fixtures | — | 12, all detected (`iv regress`, self-test) |
+| lifter validation vs Unicorn | — | 54 encoding classes × 200 samples, 0 disagreements |
+
+Per mutation operator (raw kill rate of the execution verifier / survivors
+proven equivalent): return-drop 92.5% / 1 of 4, cond-invert 86.6% / 6 of 9,
+const-perturb 84.3% / 14 of 21, store-drop 100%, call-arg-swap 66.7% / 3
+of 3, eval-order 56.2% / 12 of 14, width-change 45.5% / 37 of 48,
+arg-misclassify 43.8% / 85 of 95, cast-drop 21.6% / 63 of 69, signedness 14.8% / 71 of
+75. Low raw rates for cast/signedness/width mutants are dominated by mutants
+that do not change behaviour (proven by SMT), not by detection gaps. 35
+survivors stay undecided (SMT `unknown` 27, `nonequivalent-unconfirmed` 8):
+they are counted as neither detected nor equivalent.
+
+Cost (wall / CPU / peak RSS of the whole process tree):
+corpus 121 s / 425 s / 237 MB; identity probe 119 s / 424 s / 244 MB;
+SMT 616 s (4 jobs, 20 s solver budget); reduce 24 s; self-test 60 s / 108 s /
+174 MB. Mutation campaign (60 subjects, 762 mutants): 2166 s before the
+recompiled-side timeout budget, 333 s / 1171 CPU-s / 314 MB after (6.5×,
+identical result for every mutant); survivor SMT triage 254 s / 458 MB.
 
 ## Reproducibility and caching
 

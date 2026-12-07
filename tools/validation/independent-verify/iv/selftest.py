@@ -60,6 +60,13 @@ void st_mem(uint32_t *p, uint64_t *q, uint32_t n) {
   for (uint32_t i = 0; i <= (n & 7u); ++i) p[i] = p[i] * 3u + i;
   *q += n;
 }""",
+        # Non-termination: exercises the recompiled-side timeout budget
+        # (skipped vectors must never turn into a pass).
+        "loop-hang": """#include <stdint.h>
+void st_mem(uint32_t *p, uint64_t *q, uint32_t n) {
+  for (uint32_t i = 0; i < (n & 7u);) p[i] = p[i] * 3u + i;
+  *q += n;
+}""",
     }),
     "st_call": ("""#include <stdint.h>
 extern int64_t ext_a(int64_t, int32_t);
@@ -88,6 +95,19 @@ int64_t st_call(int64_t x, int32_t k, uint64_t *m) {
 }""",
     }),
 }
+
+
+# The original does not terminate on part of the input space (those vectors
+# are "exceptional" and never compared). Identity must still pass although the
+# recompiled side hangs there too (timeout budget must not starve compared
+# vectors); a mutant that hangs on more inputs must be detected.
+HANG_SRC = """#include <stdint.h>
+uint32_t st_hang(uint32_t n, uint32_t m) {
+  while ((n & 3u) == 3u) __asm__ volatile("");
+  return n * 3u + m;
+}
+"""
+HANG_MUT = HANG_SRC.replace("(n & 3u) == 3u", "(n & 1u) == 1u")
 
 
 def _missing_tools():
@@ -126,6 +146,13 @@ def run_selftest(build_root: Path, with_smt=True):
         for op, code in muts.items():
             r = verify_subject(subj, {"status": 0, "code": code}, opts, build_root / name / op)
             out["mutants"][f"{name}:{op}"] = r["verdict"]
+    hsubj = build_from_source("st_hang", HANG_SRC, "st_hang", "O1", build_root / "st_hang" / "subj")
+    hopts = Options(vectors=32, build_dir=build_dir, timeout_ms=250)
+    hid = verify_subject(hsubj, {"status": 0, "code": HANG_SRC}, hopts, build_root / "st_hang" / "identity")
+    out["identity"]["st_hang"] = hid["verdict"]
+    out["mutants"]["st_hang:loop-cond"] = verify_subject(hsubj, {"status": 0, "code": HANG_MUT}, hopts,
+                                                         build_root / "st_hang" / "mut")["verdict"]
+    out["budget"] = {"originalNonTerminatingVectors": hid.get("vectors", {}).get("exceptional", 0)}
     for f in sorted(FIXTURES.glob("*.json")):
         fx = json.loads(f.read_text())
         r = check_fixture(fx, build_root / "fx" / f.stem, build_dir)
@@ -158,6 +185,7 @@ def run_selftest(build_root: Path, with_smt=True):
     out["ok"] = (all(v == "pass" for v in out["identity"].values())
                  and all(v in detected for v in out["mutants"].values())
                  and all(out["fixtures"].values())
+                 and out["budget"]["originalNonTerminatingVectors"] >= 3
                  and all(v["mismatch"] == 0 and v["valid"] >= 20 for v in out["lifter"].values())
                  and (not with_smt or (out["smt"]["identity"] == "equivalent"
                                        and out["smt"]["width-change"] == "nonequivalent-confirmed")))

@@ -66,6 +66,9 @@ class Plan:
     max_calls: int = 512
     # [(call index k, [x0..x7], [q0..q7])]: results of the k-th external call
     ret_overrides: list = field(default_factory=list)
+    # Timeout budget: after this many timed-out vectors the rest are skipped
+    # (status 4). 0 = run every vector.
+    max_timeouts: int = 0
 
     def pack(self) -> bytes:
         def q(v):
@@ -73,8 +76,9 @@ class Plan:
 
         def pad(b):
             return b + b"\0" * ((-len(b)) % 8)
-        out = [b"IVPLAN02", q(len(self.images)), q(len(self.ext_kinds)), q(len(self.vectors)),
-               q(tc.EXT_BASE), q(tc.EXT_STRIDE), q(self.entry), q(self.timeout_ms), q(self.max_calls)]
+        out = [b"IVPLAN03", q(len(self.images)), q(len(self.ext_kinds)), q(len(self.vectors)),
+               q(tc.EXT_BASE), q(tc.EXT_STRIDE), q(self.entry), q(self.timeout_ms), q(self.max_calls),
+               q(self.max_timeouts)]
         for im in self.images:
             out += [q(im.addr), q(len(im.data)), q(im.kind), pad(im.data)]
         for kind, base in self.ext_kinds:
@@ -99,7 +103,7 @@ class Call:
 
 @dataclass
 class Result:
-    status: int  # 0 return, 1 signal, 2 timeout, 3 call limit, 9 runtime/harness failure
+    status: int  # 0 return, 1 signal, 2 timeout, 3 call limit, 4 skipped (budget), 9 harness failure
     signo: int
     fault_addr: int
     fault_pc: int
@@ -110,7 +114,8 @@ class Result:
 
     @property
     def status_name(self) -> str:
-        return {0: "return", 1: "signal", 2: "timeout", 3: "call-limit", 9: "harness-failure"}.get(
+        return {0: "return", 1: "signal", 2: "timeout", 3: "call-limit", 4: "skipped",
+                9: "harness-failure"}.get(
             self.status, f"status-{self.status}")
 
 

@@ -72,11 +72,13 @@ class ExecOracle:
             tag = f"r{self.runs}"
             self.runs += 1
             ro, _ = execute(original_exe(self.build_dir), plan, self.workdir, tag + "o")
-            rd, _ = execute(self.build.exe, plan, self.workdir, tag + "d", linked_dut=True)
+            # No timeout budget: every candidate must actually run (a
+            # termination counterexample times out on every candidate).
+            rd, _ = execute(self.build.exe, plan, self.workdir, tag + "d", linked_dut=True, timeout_budget=0)
             for k, i in enumerate(idx):
                 eo = observe.observe(ro[k], self.subject, states[i][0])
                 ad = observe.observe(rd[k], self.subject, states[i][0])
-                if eo.get("term") != "return":
+                if eo.get("term") != "return" or rd[k].status == 4:
                     out.append((i, None, eo, ad))
                     continue
                 d = [x for x in observe.compare(eo, ad, frozenset(), self.subject)

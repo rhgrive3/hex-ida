@@ -151,13 +151,21 @@ def original_exe(build_dir: str) -> Path:
     return _ORIG_EXE[build_dir]
 
 
-def execute(exe: Path, plan: Plan, workdir: Path, tag: str, linked_dut: bool = False):
+# A recompiled program that hangs on DEC_TIMEOUT_BUDGET vectors is not run on
+# the remaining ones (status 4, "skipped"). Skipped vectors are never counted
+# as agreement: a config with skipped vectors and no observed mismatch is
+# `inconclusive` (timeout-budget), see _verdict.
+DEC_TIMEOUT_BUDGET = 2
+
+
+def execute(exe: Path, plan: Plan, workdir: Path, tag: str, linked_dut: bool = False,
+            timeout_budget: int = DEC_TIMEOUT_BUDGET):
     """Run `plan` under QEMU. With linked_dut the header entry is cleared so
     the runtime calls the linked recompiled function (iv_dut) — never the
     original image that is also mapped for data references."""
     if linked_dut:
         plan = Plan(plan.images, plan.ext_kinds, plan.vectors, 0, plan.timeout_ms, plan.max_calls,
-                    plan.ret_overrides)
+                    plan.ret_overrides, timeout_budget)
     pf = workdir / f"plan_{tag}.bin"
     pf.write_bytes(plan.pack())
     n = len(plan.vectors)
@@ -238,12 +246,15 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
         if not b.ok:
             configs[cfg] = {"build": b.stage, "detail": b.detail[:600]}
             continue
-        res, _p = execute(b.exe, plan, workdir, f"dec_{cfg}", linked_dut=True)
+        res = _execute_normal_first(b.exe, plan, normal, workdir, f"dec_{cfg}")
         _assert_executed_recompiled(subject, res)
-        mism, nan_only, exc_div, unk_proto = [], [], 0, []
+        mism, nan_only, exc_div, unk_proto, skipped = [], [], 0, [], []
         for i in normal:
             ok_all, soft = True, False
             for j in (i, n + i):
+                if res[j].status == 4:
+                    skipped.append(i)
+                    continue
                 ob = observe.observe(res[j], subject, plan.vectors[j].regs)
                 ex = orig_a[i] if j == i else orig_b[i]
                 if opts.observation == "return-only":
@@ -269,6 +280,7 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
         configs[cfg] = {"build": "ok", "mismatches": len(mism), "mismatchVectors": mism[:16],
                         "nanPayloadOnly": len(nan_only) - len(set(unk_proto)), "exceptionalDivergence": exc_div,
                         "unknownProtoArgDiffs": len(set(unk_proto)),
+                        "budgetSkipped": len(set(skipped) - set(mism)),
                         "injectedDecls": list(b.injected_decls)}
     report["configs"] = configs
     report["injectedDecls"] = sorted({d for b in builds.values() for d in b.injected_decls})
@@ -292,6 +304,26 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
     report["verdict"] = _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan, meta)
     report["seconds"] = round(time.time() - t0, 3)
     return report
+
+
+def _execute_normal_first(exe, plan, normal, workdir, tag):
+    """Run the recompiled program with the compared (normal-domain) vectors
+    first. The timeout budget then can only skip a compared vector after the
+    recompiled program already hung on a compared vector (a termination
+    mismatch); hangs on vectors where the original itself does not return
+    normally only cut vectors that are never compared."""
+    total = len(plan.vectors)
+    n = total // 2
+    order = [i for i in normal] + [n + i for i in normal]
+    seen = set(order)
+    order += [j for j in range(total) if j not in seen]
+    p2 = Plan(plan.images, plan.ext_kinds, [plan.vectors[j] for j in order], plan.entry, plan.timeout_ms,
+              plan.max_calls, plan.ret_overrides)
+    r2, _p = execute(exe, p2, workdir, tag, linked_dut=True)
+    res = [None] * total
+    for k, j in enumerate(order):
+        res[j] = r2[k]
+    return res
 
 
 class VerifierSelfCheckError(AssertionError):
@@ -347,6 +379,12 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
             return "abi-ambiguous"
         return "mismatch" if not dec.get("loss") else "mismatch-declared-loss"
     sem = [c for c in ("O0", "O2sem") if c in built]
+    starved = [c for c in built if configs[c].get("budgetSkipped") and not configs[c].get("mismatches")]
+    if starved:
+        # Vectors were skipped after timeouts and nothing else differed: the
+        # skipped vectors were never compared, so this is not agreement.
+        report["reason"] = "timeout-budget:" + ",".join(starved)
+        return "inconclusive"
     sem_bad = {c: configs[c]["mismatches"] for c in sem}
     ub_bad = configs.get("O2ub", {}).get("mismatches", 0)
     if sem and all(sem_bad[c] > 0 for c in sem):
