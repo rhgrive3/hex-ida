@@ -114,6 +114,8 @@ const BUILTIN_PRIMITIVES = new Map([
 // ---------------------------------------------------------------------------
 // Safe 64-bit BigInt integer constant expression evaluator with recursion cap
 // ---------------------------------------------------------------------------
+const isValidPackAlignment = (n) => Number.isSafeInteger(n) && (n === 0 || (n > 0 && n <= 16 && (n & (n - 1)) === 0));
+
 export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signedPreprocessor = false) {
   // Preprocessor arithmetic uses intmax_t/uintmax_t. Until unsigned
   // promotions are modeled, reject any value outside signed intmax_t.
@@ -190,7 +192,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signed
       i += 2;
       continue;
     }
-    if ('+-*/%&|^~()!<>'.includes(ch)) {
+    if ('+-*/%&|^~()!<>?:'.includes(ch)) {
       tokens.push({ type: 'op', value: ch });
       i++;
       continue;
@@ -203,110 +205,152 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signed
   const peek = () => tokens[pos] || null;
   const consume = () => tokens[pos++];
 
-  function parseLogicalOr(depth) {
-    let left = parseLogicalAnd(depth);
+  function parseTernary(depth, active = true) {
+    if (depth > maxDepth) throw new Error('expr max depth exceeded');
+    const cond = parseLogicalOr(depth, active);
+    if (peek()?.value === '?') {
+      consume();
+      const thenVal = parseTernary(depth + 1, active && cond !== 0n);
+      if (peek()?.value !== ':') throw new Error('expected : in ternary');
+      consume();
+      const elseVal = parseTernary(depth + 1, active && cond === 0n);
+      return active ? (cond !== 0n ? thenVal : elseVal) : 0n;
+    }
+    return cond;
+  }
+  function parseLogicalOr(depth, active = true) {
+    let left = parseLogicalAnd(depth, active);
     while (peek()?.value === '||') {
       consume();
-      const right = parseLogicalAnd(depth);
-      left = left !== 0n || right !== 0n ? 1n : 0n;
+      const right = parseLogicalAnd(depth, active && left === 0n);
+      left = active ? (left !== 0n || right !== 0n ? 1n : 0n) : 0n;
     }
     return left;
   }
-  function parseLogicalAnd(depth) {
-    let left = parseBitOr(depth);
+  function parseLogicalAnd(depth, active = true) {
+    let left = parseBitOr(depth, active);
     while (peek()?.value === '&&') {
       consume();
-      const right = parseBitOr(depth);
-      left = left !== 0n && right !== 0n ? 1n : 0n;
+      const right = parseBitOr(depth, active && left !== 0n);
+      left = active ? (left !== 0n && right !== 0n ? 1n : 0n) : 0n;
     }
     return left;
   }
-  function parseBitOr(depth) {
+  function parseBitOr(depth, active = true) {
     if (depth > maxDepth) throw new Error('expr max depth exceeded');
-    let left = parseBitXor(depth);
-    while (peek()?.value === '|') { consume(); left = left | parseBitXor(depth); }
+    let left = parseBitXor(depth, active);
+    while (peek()?.value === '|') {
+      consume();
+      const right = parseBitXor(depth, active);
+      left = active ? (left | right) : 0n;
+    }
     return left;
   }
-  function parseBitXor(depth) {
-    let left = parseBitAnd(depth);
-    while (peek()?.value === '^') { consume(); left = left ^ parseBitAnd(depth); }
+  function parseBitXor(depth, active = true) {
+    let left = parseBitAnd(depth, active);
+    while (peek()?.value === '^') {
+      consume();
+      const right = parseBitAnd(depth, active);
+      left = active ? (left ^ right) : 0n;
+    }
     return left;
   }
-  function parseBitAnd(depth) {
-    let left = parseEquality(depth);
-    while (peek()?.value === '&') { consume(); left = left & parseEquality(depth); }
+  function parseBitAnd(depth, active = true) {
+    let left = parseEquality(depth, active);
+    while (peek()?.value === '&') {
+      consume();
+      const right = parseEquality(depth, active);
+      left = active ? (left & right) : 0n;
+    }
     return left;
   }
-  function parseEquality(depth) {
-    let left = parseRelational(depth);
+  function parseEquality(depth, active = true) {
+    let left = parseRelational(depth, active);
     while (peek()?.value === '==' || peek()?.value === '!=') {
       const op = consume().value;
-      const right = parseRelational(depth);
-      left = (op === '==' ? left === right : left !== right) ? 1n : 0n;
+      const right = parseRelational(depth, active);
+      left = active ? ((op === '==' ? left === right : left !== right) ? 1n : 0n) : 0n;
     }
     return left;
   }
-  function parseRelational(depth) {
-    let left = parseShift(depth);
+  function parseRelational(depth, active = true) {
+    let left = parseShift(depth, active);
     while (['<', '<=', '>', '>='].includes(peek()?.value)) {
       const op = consume().value;
-      const right = parseShift(depth);
+      const right = parseShift(depth, active);
+      if (!active) { left = 0n; continue; }
       left = (op === '<' ? left < right : op === '<=' ? left <= right :
         op === '>' ? left > right : left >= right) ? 1n : 0n;
     }
     return left;
   }
-  function parseShift(depth) {
-    let left = parseAdd(depth);
+  function parseShift(depth, active = true) {
+    let left = parseAdd(depth, active);
     while (peek()?.value === '<<' || peek()?.value === '>>') {
       const op = consume().value;
-      const right = parseAdd(depth);
+      const right = parseAdd(depth, active);
+      if (!active) { left = 0n; continue; }
       if (right < 0n || right > 128n || (signedPreprocessor && (right >= 64n || left < 0n))) throw new Error('shift out of range');
       left = bounded(op === '<<' ? (left << right) : (left >> right));
     }
     return left;
   }
-  function parseAdd(depth) {
-    let left = parseMul(depth);
+  function parseAdd(depth, active = true) {
+    let left = parseMul(depth, active);
     while (peek()?.value === '+' || peek()?.value === '-') {
       const op = consume().value;
-      const right = parseMul(depth);
+      const right = parseMul(depth, active);
+      if (!active) { left = 0n; continue; }
       left = bounded(op === '+' ? left + right : left - right);
     }
     return left;
   }
-  function parseMul(depth) {
-    let left = parseUnary(depth);
+  function parseMul(depth, active = true) {
+    let left = parseUnary(depth, active);
     while (peek()?.value === '*' || peek()?.value === '/' || peek()?.value === '%') {
       const op = consume().value;
-      const right = parseUnary(depth);
+      const right = parseUnary(depth, active);
+      if (!active) { left = 0n; continue; }
       if (op === '*') left = bounded(left * right);
-      else if (op === '/') left = right === 0n ? 0n : left / right;
-      else left = right === 0n ? 0n : left % right;
+      else if (op === '/') {
+        if (right === 0n) {
+          if (signedPreprocessor) throw new Error('division by zero');
+          left = 0n;
+        } else {
+          left = bounded(left / right);
+        }
+      } else {
+        if (right === 0n) {
+          if (signedPreprocessor) throw new Error('modulo by zero');
+          left = 0n;
+        } else {
+          left = bounded(left % right);
+        }
+      }
     }
     return left;
   }
-  function parseUnary(depth) {
+  function parseUnary(depth, active = true) {
     if (depth > maxDepth) throw new Error('expr max depth exceeded');
     const t = peek();
     if (!t) throw new Error('unexpected end');
-    if (t.value === '+') { consume(); return parseUnary(depth + 1); }
-    if (t.value === '-') { consume(); const v = -parseUnary(depth + 1); return signedPreprocessor ? bounded(v) : v; }
-    if (t.value === '~') { consume(); return ~parseUnary(depth + 1); }
-    if (t.value === '!') { consume(); return parseUnary(depth + 1) === 0n ? 1n : 0n; }
+    if (t.value === '+') { consume(); return parseUnary(depth + 1, active); }
+    if (t.value === '-') { consume(); const v = parseUnary(depth + 1, active); return active ? (signedPreprocessor ? bounded(-v) : -v) : 0n; }
+    if (t.value === '~') { consume(); const v = parseUnary(depth + 1, active); return active ? ~v : 0n; }
+    if (t.value === '!') { consume(); const v = parseUnary(depth + 1, active); return active ? (v === 0n ? 1n : 0n) : 0n; }
     if (t.value === '(') {
       consume();
-      const v = parseLogicalOr(depth + 1);
+      const v = parseTernary(depth + 1, active);
       if (peek()?.value !== ')') throw new Error('unclosed paren');
       consume();
       return v;
     }
-    if (t.type === 'num') { consume(); return signedPreprocessor ? bounded(t.value) : t.value; }
+    if (t.type === 'num') { consume(); return active ? (signedPreprocessor ? bounded(t.value) : t.value) : 0n; }
     throw new Error('bad token');
   }
 
   try {
-    const res = parseLogicalOr(0);
+    const res = parseTernary(0, true);
     if (pos !== tokens.length) return null;
     if (res >= MIN_SAFE_BIGINT && res <= MAX_SAFE_BIGINT) {
       return Number(res);
@@ -367,8 +411,8 @@ export function preprocessC11Header(source) {
   const defines = new Map();
   const includes = [];
   const outLines = [];
-  const definedMacros = new Set();
-  const macroBodies = new Map();
+  const definedMacros = new Set(['__APPLE__', '__STDC__']);
+  const macroBodies = new Map([['__APPLE__', '1'], ['__STDC__', '1']]);
   const uncertainMacros = new Set();
   const diagnostics = [];
   const condStack = [];
@@ -389,24 +433,26 @@ export function preprocessC11Header(source) {
     if (frame.active) frame.packOutcomes.push(...packStates);
     packStates = frame.packEntry;
   };
-  const applyPack = arg => {
+  const applyPack = (arg, lineNo = 0) => {
     const parts = arg.split(',').map(v => v.trim());
     const numeric = v => /^\d+$/.test(v) && Number.isSafeInteger(Number(v));
+    const validPack = v => numeric(v) && isValidPackAlignment(Number(v));
+    let invalidPackArg = false;
     packStates = mergePackStates(packStates.map(state => {
       if (!state) return null;
       const next = state.slice();
       const top = () => next[next.length - 1];
       if (parts[0] === 'push') {
-        if (next.length >= PARSER_MAX_DEPTH || parts.length > 3) return null;
+        if (next.length >= PARSER_MAX_DEPTH || parts.length > 3) { invalidPackArg = true; return null; }
         const label = parts[1] && !numeric(parts[1]) ? parts[1] : null;
         const num = parts[2] ?? (label ? undefined : parts[1]);
-        if (num !== undefined && !numeric(num)) return null;
-        next.push({pack:Number(num) || top().pack, label});
+        if (num !== undefined && !validPack(num)) { invalidPackArg = true; return null; }
+        next.push({pack:num !== undefined ? Number(num) : top().pack, label});
       } else if (parts[0] === 'pop') {
-        if (parts.length > 3) return null;
+        if (parts.length > 3) { invalidPackArg = true; return null; }
         const label = parts[1] && !numeric(parts[1]) ? parts[1] : null;
         const num = parts[2] ?? (label ? undefined : parts[1]);
-        if (num !== undefined && !numeric(num)) return null;
+        if (num !== undefined && !validPack(num)) { invalidPackArg = true; return null; }
         let index = -1;
         if (label) for (let k = next.length - 1; k >= 1; k--) {
           if (next[k].label === label) { index = k; break; }
@@ -414,11 +460,18 @@ export function preprocessC11Header(source) {
         if (index >= 1) next.length = index;
         else if (next.length > 1) next.pop();
         if (num !== undefined) next[next.length - 1] = {...top(), pack:Number(num)};
-      } else if (parts.length === 1 && (parts[0] === '' || numeric(parts[0]))) {
-        next[next.length - 1] = {...top(), pack:Number(parts[0]) || 0};
-      } else return null;
+      } else if (parts.length === 1 && (parts[0] === '' || validPack(parts[0]))) {
+        next[next.length - 1] = {...top(), pack:parts[0] === '' ? 0 : Number(parts[0])};
+      } else {
+        invalidPackArg = true;
+        return null;
+      }
       return next;
     }));
+    if (invalidPackArg) {
+      diagnostics.push({ line: lineNo, message: `Unsupported #pragma pack(${arg})` });
+    }
+    return !invalidPackArg;
   };
   const isCondActive = () => condStack.length === 0 || condStack[condStack.length - 1].active;
   const isCondUncertain = () => condStack.some(frame => frame.active && frame.uncertain);
@@ -605,8 +658,8 @@ export function preprocessC11Header(source) {
     const packMatch = /^#\s*pragma\s+pack\s*\(([^)]*)\)/.exec(trim);
     if (packMatch) {
       const arg = packMatch[1].trim();
-      applyPack(arg);
-      if (isCondUncertain()) {
+      const packValid = applyPack(arg, ln + 1);
+      if (isCondUncertain() || !packValid) {
         outLines.push('');
         continue;
       }
@@ -616,23 +669,23 @@ export function preprocessC11Header(source) {
       const popIdentNum = /^pop\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(\d+)$/.exec(arg);
       const popIdent = /^pop\s*,\s*([A-Za-z_][A-Za-z0-9_]*)$/.exec(arg);
       const popNum = /^pop\s*,\s*(\d+)$/.exec(arg);
-      if (pushIdentNum) {
+      if (pushIdentNum && isValidPackAlignment(Number(pushIdentNum[2]))) {
         outLines.push(`__hex_pragma_pack_push__(${pushIdentNum[2]}, ${pushIdentNum[1]});`);
-      } else if (pushNum) {
+      } else if (pushNum && isValidPackAlignment(Number(pushNum[1]))) {
         outLines.push(`__hex_pragma_pack_push__(${pushNum[1]});`);
       } else if (pushIdent) {
-        outLines.push(`__hex_pragma_pack_push__(0, ${pushIdent[1]});`);
+        outLines.push(`__hex_pragma_pack_push__(${pushIdent[1]});`);
       } else if (arg === 'push') {
-        outLines.push('__hex_pragma_pack_push__(0);');
-      } else if (popIdentNum) {
+        outLines.push('__hex_pragma_pack_push__();');
+      } else if (popIdentNum && isValidPackAlignment(Number(popIdentNum[2]))) {
         outLines.push(`__hex_pragma_pack_pop__(${popIdentNum[1]}); __hex_pragma_pack__(${popIdentNum[2]});`);
       } else if (popIdent) {
         outLines.push(`__hex_pragma_pack_pop__(${popIdent[1]});`);
-      } else if (popNum) {
+      } else if (popNum && isValidPackAlignment(Number(popNum[1]))) {
         outLines.push(`__hex_pragma_pack_pop__(); __hex_pragma_pack__(${popNum[1]});`);
       } else if (arg === 'pop') {
         outLines.push('__hex_pragma_pack_pop__();');
-      } else if (/^\d+$/.test(arg)) {
+      } else if (/^\d+$/.test(arg) && isValidPackAlignment(Number(arg))) {
         outLines.push(`__hex_pragma_pack__(${arg});`);
       } else if (arg === '') {
         outLines.push('__hex_pragma_pack__(0);');
@@ -1237,7 +1290,7 @@ export function parseLocalTypesHeader(source, options = {}) {
           else { collectExprUntil(new Set([']'])); match(']'); }
         }
       } else {
-        isFuncPtr = true;
+        ptrDepth += fpPtrDepth;
       }
     } else if (peek()?.type === 'ident') {
       name = consume().value;
@@ -1314,10 +1367,12 @@ export function parseLocalTypesHeader(source, options = {}) {
   function handlePragmaPackToken() {
     const cmd = consume().value;
     match('(');
+    let hasVal = false;
     let val = 0;
     let label = null;
     if (peek()?.type === 'num') {
-      val = parseInt(consume().value, 10) || 0;
+      hasVal = true;
+      val = parseInt(consume().value, 10);
       if (match(',') && peek()?.type === 'ident') {
         label = consume().value;
       }
@@ -1327,7 +1382,8 @@ export function parseLocalTypesHeader(source, options = {}) {
     match(')');
     match(';');
     if (cmd === '__hex_pragma_pack_push__') {
-      packStack.push({ pack: val || currentPack(), label });
+      if (hasVal && !isValidPackAlignment(val)) return;
+      packStack.push({ pack: hasVal ? val : currentPack(), label });
     } else if (cmd === '__hex_pragma_pack_pop__') {
       if (label) {
         let idx = -1;
@@ -1343,7 +1399,8 @@ export function parseLocalTypesHeader(source, options = {}) {
         packStack.pop();
       }
     } else if (cmd === '__hex_pragma_pack__') {
-      packStack[packStack.length - 1] = { pack: val, label: packStack[packStack.length - 1]?.label || null };
+      if (hasVal && !isValidPackAlignment(val)) return;
+      packStack[packStack.length - 1] = { pack: hasVal ? val : 0, label: packStack[packStack.length - 1]?.label || null };
     }
   }
 
