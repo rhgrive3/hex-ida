@@ -1294,6 +1294,55 @@ static void test_known_fp_callee_return_forwarded_from_d0() {
   }
 }
 
+static void test_explicit_fp_return_view_requires_matching_width() {
+  // Same known double call, with and without a real FCVT S0,D0.
+  const uint32_t forwarded[] = {0xA9BF7BFDu, enc_bl(16), 0xA8C17BFDu, enc_ret()};
+  const uint32_t converted[] = {0xA9BF7BFDu, enc_bl(16), 0x1E624000u, 0xA8C17BFDu, enc_ret()};
+  TypeDesc ret_type{};
+  ret_type.type_name = "double";
+  ret_type.bits = 64u;
+  ret_type.bytes = 8u;
+  TailProtoCtx ctx{kBase + 4u + 16u * 4u, &ret_type};
+  const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+  struct Case { const uint32_t* words; uint32_t count; const char* hint; bool ok; };
+  const Case cases[] = {
+    {forwarded, 4u, "double", true},
+    {forwarded, 4u, "void", true},
+    {forwarded, 4u, "float", false},
+    {converted, 5u, "float", true},
+  };
+  for (const auto& c : cases) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::UserDecompileContext uctx{};
+    CHECK(uctx.set_func("f", 1u, c.hint, std::strlen(c.hint)) == HEX_OK);
+    IrV2Inputs in{};
+    in.words = c.words;
+    in.word_count = c.count;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    in.user_ctx = &uctx;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!c.ok) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+      CHECK(!res.validate.ok && res.text == nullptr);
+      continue;
+    }
+    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
+    CHECK(str_contains(res.text, res.text_len, c.hint));
+    CHECK(str_contains(res.text, res.text_len, "target("));
+    if (std::strcmp(c.hint, "void") == 0) {
+      CHECK(!str_contains(res.text, res.text_len, "return "));
+    } else {
+      CHECK(str_contains(res.text, res.text_len, "return "));
+    }
+  }
+}
+
 static void test_known_fp_callee_result_at_opaque_or_proven_call() {
   // Identical machine code can either forward g's D0 result or discard it.
   // Without a sink prototype, claiming either arity is unsound.
@@ -1431,6 +1480,7 @@ int main() {
   test_known_ptr_callee_followed_by_double_load_returns_double();
   test_known_fp_callee_result_at_opaque_or_proven_call();
   test_known_fp_callee_return_forwarded_from_d0();
+  test_explicit_fp_return_view_requires_matching_width();
   test_svc_without_syscall_contract_is_rejected();
   test_phi_with_narrow_counter_keeps_pointer_param_wide();
   test_void_callee_residue_is_not_a_return_value();

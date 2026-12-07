@@ -931,6 +931,21 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   const bool explicit_return = in.user_ctx && in.user_ctx->has_ret_type();
   if (explicit_return && has_local_return) {
     const IrType declared = parse_c_type(in.user_ctx->ret_type, in.user_ctx->ret_type_len);
+    // A user declaration must not turn the selected architectural FP return
+    // view into an implicit C numeric conversion. An unchanged D0 result
+    // observed as S0 is a bit view, not a double-to-float conversion.
+    // Until a matching return root is available, reject the mismatch.
+    const bool declared_fp = declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE;
+    const bool declared_fp_width_mismatch = declared_fp &&
+        (!fn.has_ret_val || !fn.ret_is_fp || declared.bit_width != fn.ret_width);
+    if (declared_fp_width_mismatch) {
+      out->status = HEX_ERR_UNSUPPORTED;
+      out->failed_stage = IRV2_VALIDATE;
+      out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+      out->validate.ok = false;
+      out->validate.unhandled_op_count = 1u;
+      return out->status;
+    }
     if (declared.bit_width == 128u &&
         (declared.kind == TypeKind::INT_N || declared.kind == TypeKind::UINT_N)) {
       // A local RET only records one SSA value. Lowering a declared wide
