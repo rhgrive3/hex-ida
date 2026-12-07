@@ -329,8 +329,7 @@ def run_mutation_campaign(a):
                 "cohort": hashlib.sha256(json.dumps(base, sort_keys=True).encode()).hexdigest(),
                 "input": hashlib.sha256((run / "results.jsonl").read_bytes()).hexdigest(),
                 "tools": tc.tool_versions(),
-                "verifier": hashlib.sha256(b"".join(
-                    q.read_bytes() for q in sorted(Path(__file__).parent.rglob("*.py")))).hexdigest()}
+                "verifier": tc.verifier_source_hash()}
     manifest = out / "mutation-manifest.json"
     if manifest.exists():
         if json.loads(manifest.read_text()) != identity:
@@ -430,8 +429,14 @@ def classify_survivors(a):
     the execution verifier that the hybrid (exec + SMT) closes."""
     from .smt.campaign import validated_classes
     mdir = Path(a.out)
+    manifest = json.loads((mdir / "mutation-manifest.json").read_text())
+    source = Path(a.run) / "results.jsonl"
+    if (manifest.get("input") != hashlib.sha256(source.read_bytes()).hexdigest()
+            or manifest.get("tools") != tc.tool_versions()
+            or manifest.get("verifier") != tc.verifier_source_hash()):
+        raise ValueError("mutation checkpoint does not match current input or verifier")
     rows = [json.loads(l) for l in open(mdir / "mutants.jsonl")]
-    reps = {r["id"]: r for r in (json.loads(l) for l in open(Path(a.run) / "results.jsonl"))}
+    reps = {r["id"]: r for r in (json.loads(l) for l in open(source))}
     surv = [r for r in rows if r.get("survivor") and r["subject"] in reps]
     build_dir = str(mdir / "build")
     tc.runtime_objects(build_dir)

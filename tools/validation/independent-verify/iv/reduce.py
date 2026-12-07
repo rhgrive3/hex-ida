@@ -78,7 +78,7 @@ class ExecOracle:
             for k, i in enumerate(idx):
                 eo = observe.observe(ro[k], self.subject, states[i][0])
                 ad = observe.observe(rd[k], self.subject, states[i][0])
-                if eo.get("term") != "return" or rd[k].status == 4:
+                if eo.get("term") != "return" or rd[k].status in (4, 9):
                     out.append((i, None, eo, ad))
                     continue
                 d = [x for x in observe.compare(eo, ad, frozenset(), self.subject)
@@ -296,7 +296,7 @@ def source_candidates(src, fname):
 
 
 def _probe_source(args):
-    src, fname, opt, target_kinds, silent, work, build_dir, _unused = args
+    src, fname, opt, target_kinds, silent, work, build_dir, cfg, decl_mode = args
     try:
         subj = build_from_source("probe", src, fname, opt, Path(work))
     except (BuildError, ValueError):
@@ -315,7 +315,8 @@ def _probe_source(args):
     return dec, rep
 
 
-def minimize_source(src, fname, opt, target_kinds, silent, work: Path, build_dir, dec_client, budget=80):
+def minimize_source(src, fname, opt, target_kinds, silent, work: Path, build_dir, dec_client, budget=80,
+                    cfg="O2sem", decl_mode="neutral"):
     _probe_source.dec = dec_client
     cur, best = src, None
     tried = 0
@@ -326,7 +327,7 @@ def minimize_source(src, fname, opt, target_kinds, silent, work: Path, build_dir
             if len(cand) >= len(cur) or tried >= budget:
                 continue
             tried += 1
-            r = _probe_source((cand, fname, opt, target_kinds, silent, str(work / f"s{tried}"), build_dir, None))
+            r = _probe_source((cand, fname, opt, target_kinds, silent, str(work / f"s{tried}"), build_dir, cfg, decl_mode))
             if r:
                 cur, best = cand, r
                 improved = True
@@ -340,6 +341,8 @@ def _regs_for_cex(subject, rep_cex, opts_seed=1):
     if "regsHex" in rep_cex and "arenaSeed" in rep_cex:
         from .plan import Regs
         return Regs.unpack(bytes.fromhex(rep_cex["regsHex"])), rep_cex["arenaSeed"]
+    if opts_seed is None:
+        raise ValueError("legacy counterexample does not record verification seed; rerun corpus")
     i = rep_cex["vector"]
     import random
     poison = abi.poison_regs(random.Random(opts_seed * 7919 + i * 2 + (0 if rep_cex["poison"] == "A" else 1)))
@@ -366,10 +369,11 @@ def reduce_one(rep, out: Path, build_dir: str, dec_client=None, do_source=True):
     # 1. source
     src, code = rep["source"], rep["code"]
     tried = 0
-    if do_source and dec_client is not None and decl_mode == "neutral":
+    if do_source and dec_client is not None:
         silent = not (rep.get("decompile") or {}).get("loss")
         msrc, best, tried = minimize_source(rep["source"], rep["function"], rep["opt"], target, silent,
-                                            work / "src", build_dir, dec_client)
+                                            work / "src", build_dir, dec_client,
+                                            cfg=cex.get("config", "O2sem"), decl_mode=decl_mode)
         if best:
             src, code = msrc, best[0]["code"]
             subj = build_from_source(sid, src, rep["function"], rep["opt"], work / "min")
@@ -382,7 +386,7 @@ def reduce_one(rep, out: Path, build_dir: str, dec_client=None, do_source=True):
     fx["config"] = cex.get("config", "O2sem")
     fx["declMode"] = decl_mode
     oracle = ExecOracle(subj, code, fx["config"], work / "inp", build_dir, decl_mode)
-    regs, seed = _regs_for_cex(subj, cex)
+    regs, seed = _regs_for_cex(subj, cex, opts_seed=rep.get("verificationSeed"))
     got, trace = minimize_inputs(oracle, regs, seed, target)
     fx["inputReduction"] = trace
     if got is None:
@@ -488,7 +492,7 @@ def check_fixture(fx, work: Path, build_dir: str, dec_client=None):
             try:
                 lo = ExecOracle(subj, dec["code"], cfg, work / "live", build_dir, decl_mode)
                 k2, _e, _a = lo.run([_fixture_vector(fx, subj)])[0]
-                rep = verify_subject(subj, dec, Options(vectors=32, configs=("O2sem",), unicorn=False,
+                rep = verify_subject(subj, dec, Options(vectors=32, configs=(cfg,), unicorn=False, decl_mode=decl_mode,
                                                         build_dir=build_dir), work / "livev")
                 if k2 or rep.get("verdict", "").startswith("mismatch"):
                     out["live"] = "open"

@@ -131,3 +131,10 @@ test('independent verifier review regressions: ordering, coverage, inventory', (
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
 });
+
+
+test('independent verifier reclassification covers every mismatch and restores exact witness', () => {
+  const probe = spawnSync('python3', ['-B', '-c', "from iv.verify import Options, _verdict, _cex\nfrom iv import verify\nfrom iv.reduce import _regs_for_cex\nfrom iv.plan import Regs\nfrom types import SimpleNamespace as NS\ndef eq(a,b):\n    if a != b: raise AssertionError((a,b))\nopts=Options()\nrows={c:{\"build\":\"ok\",\"mismatches\":0,\"mismatchVectors\":[]} for c in opts.configs}\nrows[\"O0\"].update(mismatches=17,mismatchVectors=list(range(17)))\nrows[\"O2sem\"].update(mismatches=1,mismatchVectors=[29])\nseen=[]\nverify._abi_profile_only=lambda subject,dec,opts,work,vecs,cfg: seen.append((cfg,vecs)) or cfg==\"O0\"\nverify._contraction_only=lambda subject,dec,opts,work,vecs: seen.append((\"fp\",vecs)) or False\nreport={\"abiContract\":{\"hard\":[]},\"ordering\":{\"weakened\":[]}}\neq(_verdict(report,rows,{},True,None,{},opts,None,None,None),\"mismatch\")\neq(seen,[(\"O0\",list(range(17))),(\"O2sem\",[29]),(\"fp\",list(range(17))+[29])])\nregs=Regs(); regs.x[0]=0x1234; regs.v[3]=(1<<127)+17; regs.nzcv=0xf0000000; regs.fpsr=0x10\ngot,seed=_regs_for_cex(None,{\"regsHex\":regs.pack().hex(),\"arenaSeed\":12345})\neq(got.pack(),regs.pack()); eq(seed,12345)\n"], { cwd: TOOL, encoding: 'utf8', timeout: 10_000 });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+});

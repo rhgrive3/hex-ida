@@ -270,8 +270,14 @@ class Executor:
     def ext_call(self, st, idx):
         k = len(st.calls)
         st.calls.append(Call(idx, [st.x[i] for i in range(8)], [st.v[i] for i in range(8)], st.heap))
-        for a, _b in list(st.stack.items()):
-            pass
+        # Stack-passed arguments are not modelled. Conservatively refuse
+        # proof if a concrete frame pointer is present in a complete stack slot.
+        for a in sorted({addr & ~7 for addr in st.stack}):
+            if a < st.sp or not all(a + k in st.stack for k in range(8)):
+                continue
+            value = z3.simplify(z3.Concat(*[st.stack[a + k] for k in reversed(range(8))]))
+            if z3.is_bv_value(value) and STACK_LO <= value.as_long() < STACK_HI:
+                st.classes.add("STACK_ESCAPE")
         for i in range(8):
             if z3.is_bv_value(z3.simplify(st.x[i])):
                 v = z3.simplify(st.x[i]).as_long()

@@ -242,9 +242,10 @@ def validate_class(name, samples=200, seed=1, min_valid=40):
     pats = CLASSES[name]
     covered = set()
     attempts = 0
-    while stats["valid"] + stats["mismatch"] < samples and attempts < samples * 12:
+    while (stats["valid"] + stats["mismatch"] < samples or covered != set(pats)) and attempts < samples * 12:
         attempts += 1
-        mask, value = rng.choice(pats)
+        pending = [pat for pat in pats if pat not in covered]
+        mask, value = rng.choice(pending or pats)
         w = value | (rng.getrandbits(32) & ~mask & 0xFFFFFFFF)
         w = _local_branch(w, rng)
         xs, vs, nzcv = _rand_state(rng, w)

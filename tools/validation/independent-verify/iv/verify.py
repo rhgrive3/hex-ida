@@ -186,6 +186,7 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
         "decompile": {k: dec.get(k) for k in ("status", "tier", "emitter", "loss", "ms")},
         "externs": [n for n, _ in subject.externs],
         "declMode": opts.decl_mode,
+        "verificationSeed": opts.seed,
         "requestedConfigs": list(opts.configs),
     }
     if dec.get("status") != 0:
@@ -295,16 +296,25 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
 
     # Memory-ordering witnesses (structural; single-threaded runs cannot observe them).
     orig_ord = recompile.classify_ordering(subject.words)
-    dec_ord = next((b.ordering for b in builds.values() if b.ok and b.ordering), None)
-    report["ordering"] = {"original": orig_ord, "recompiled": dec_ord}
-    weakened = []
-    if dec_ord:
+    orders = {cfg: b.ordering for cfg, b in builds.items() if b.ok and b.ordering is not None}
+    report["ordering"] = {"original": orig_ord, "recompiled": next(iter(orders.values()), None),
+                          "byConfig": orders}
+    weakened = {}
+    for cfg, dec_ord in orders.items():
+        missing = []
         for k in ("acquire", "release"):
             if orig_ord[k] > 0 and dec_ord[k] == 0 and dec_ord["barrier"] == 0:
-                weakened.append(k)
+                missing.append(k)
         if orig_ord["exclusive"] and not (dec_ord["exclusive"] or dec_ord["lse"]):
-            weakened.append("exclusive")
-    report["ordering"]["weakened"] = weakened
+            missing.append("exclusive")
+        if orig_ord["lse"] and not (dec_ord["exclusive"] or dec_ord["lse"]):
+            missing.append("atomic")
+        if orig_ord["barrier"] and not dec_ord["barrier"]:
+            missing.append("barrier")
+        if missing:
+            weakened[cfg] = missing
+    report["ordering"]["weakenedByConfig"] = weakened
+    report["ordering"]["weakened"] = sorted({k for missing in weakened.values() for k in missing})
 
     report["abiContract"] = contract.check(dec["code"], subject_dut_name(subject, dec), subject.proto)
     report["verdict"] = _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan, meta)
