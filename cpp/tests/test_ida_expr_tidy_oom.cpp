@@ -107,6 +107,110 @@ int main() {
     if (rc2 == kOomErr) ++oom_cnt; else ++ok_cnt;
   }
   assert(ok_cnt > 0u && oom_cnt > 0u);
+  // 4. R10 regression: pinpoint node-boundary OOM sweeps for ==/!= strip_eq_side
+  //    and self-recursive NK_CALL strip_sink_cast (ternary make_tern).
+  struct PinpointSpec {
+    const char* name;
+    std::string sig;
+    std::vector<std::pair<std::string, std::string>> params;
+    std::vector<std::string> decls;
+    std::string payload;
+  };
+  auto run_pinpoint_case = [&](const PinpointSpec& sp, uint32_t target_nodes) -> int32_t {
+    std::string text_buf;
+    auto add_str = [&](const std::string& s, uint32_t* off, uint32_t* len) {
+      *off = static_cast<uint32_t>(text_buf.size());
+      *len = static_cast<uint32_t>(s.size());
+      text_buf += s;
+    };
+    uint32_t sig_off = 0u, sig_len = 0u, ret_off = 0u, ret_len = 0u;
+    add_str(sp.sig, &sig_off, &sig_len);
+    add_str("int", &ret_off, &ret_len);
+
+    std::vector<HexExprTidyKv> params;
+    for (const auto& kv : sp.params) {
+      HexExprTidyKv v{};
+      add_str(kv.first, &v.key_off, &v.key_len);
+      add_str(kv.second, &v.val_off, &v.val_len);
+      params.push_back(v);
+    }
+
+    std::vector<HexExprTidyRec> recs;
+    auto add_rec = [&](uint8_t flags, const std::string& s) {
+      HexExprTidyRec r{};
+      add_str(s, &r.code_off, &r.code_len);
+      r.flags = flags;
+      recs.push_back(r);
+    };
+    for (const auto& d : sp.decls) add_rec(HEX_EXPR_REC_IS_DECL, d);
+
+    std::string chunk = "y = a";
+    for (int i = 0; i < 31; ++i) chunk += " + b";
+    chunk += ";";
+    const uint32_t chunks = target_nodes / 129u;
+    const uint32_t rem = target_nodes % 129u;
+    for (uint32_t i = 0u; i < chunks; ++i) add_rec(0u, chunk);
+    for (uint32_t i = 0u; i < rem; ++i) add_rec(0u, "a;");
+    add_rec(0u, sp.payload);
+
+    std::vector<HexExprTidyEdit> out_edits(recs.size() + 32u);
+    std::vector<char> out_code(text_buf.size() * 4u + 65536u);
+    uint32_t out_edit_count = 0u;
+
+    HexExprTidyArgs args{};
+    args.text_buf = text_buf.data();
+    args.text_buf_len = static_cast<uint32_t>(text_buf.size());
+    args.sig_off = sig_off;
+    args.sig_len = sig_len;
+    args.ret_off = ret_off;
+    args.ret_len = ret_len;
+    args.params = params.empty() ? nullptr : params.data();
+    args.param_count = static_cast<uint32_t>(params.size());
+    args.recs = recs.data();
+    args.rec_count = static_cast<uint32_t>(recs.size());
+    args.out_edits = out_edits.data();
+    args.out_edits_cap = static_cast<uint32_t>(out_edits.size());
+    args.out_code_buf = out_code.data();
+    args.out_code_cap = static_cast<uint32_t>(out_code.size());
+    args.out_edit_count = &out_edit_count;
+
+    return hex_expr_tidy_function(&args);
+  };
+
+  const PinpointSpec specs[] = {
+      {"eq_mask_strip",
+       "int f(int a, int b)",
+       {{"a", "int"}, {"b", "int"}},
+       {"int x;", "int y;"},
+       "x = (((unsigned int)a & 255) == 0);"},
+      {"self_call_tern_sink",
+       "int f(unsigned int a, unsigned int b)",
+       {{"a", "unsigned int"}, {"b", "unsigned int"}},
+       {"int x;", "int y;", "int c;", "int d;"},
+       "x = f((a ? (unsigned int)c : d), b);"},
+  };
+  for (const auto& sp : specs) {
+    const int32_t rc0 = run_pinpoint_case(sp, 0u);
+    assert(rc0 > 0);
+    uint32_t plo = 1000u, phi = 80000u;
+    while (plo + 1u < phi) {
+      const uint32_t mid = (plo + phi) / 2u;
+      const int32_t rc = run_pinpoint_case(sp, mid);
+      assert(rc >= 0 || rc == kOomErr);
+      if (rc >= 0) plo = mid;
+      else phi = mid;
+    }
+    uint32_t p_ok = 0u, p_oom = 0u;
+    const uint32_t pstart = (plo > 15u) ? (plo - 15u) : 1u;
+    for (uint32_t n = pstart; n <= phi + 15u; ++n) {
+      const int32_t rc = run_pinpoint_case(sp, n);
+      assert(rc >= 0 || rc == kOomErr);
+      if (rc == kOomErr) ++p_oom; else ++p_ok;
+    }
+    assert(p_ok > 0u && p_oom > 0u);
+    std::printf("[%s] boundary lo=%u hi=%u ok=%u clean_oom=%u\n", sp.name, plo, phi, p_ok, p_oom);
+  }
+
   std::printf("[PASS] test_ida_expr_tidy_oom: ok=%u, clean_oom=%u\n", ok_cnt, oom_cnt);
   return 0;
 }
