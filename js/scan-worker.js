@@ -5,6 +5,7 @@ importScripts('./words.js', './worker-budget.js', './address-provenance.js', './
 const MAX_CANCELLED_REQUESTS = 4096;
 let currentEpoch = 0;
 const cancelledRequests = new Set();
+const cancelledWildcardEpochs = new Map();
 const activeJobsById = new Map();
 const pendingWasmInit = new Set();
 function notifyWasmCancellation() {
@@ -31,15 +32,26 @@ function addCancelledRequest(epoch, requestId) {
     const oldest = cancelledRequests.values().next().value;
     if (oldest === undefined) break;
     cancelledRequests.delete(oldest);
+    cancelledWildcardEpochs.delete(oldest);
   }
   cancelledRequests.add(key);
+  if (epoch == null) {
+    cancelledWildcardEpochs.set(key, currentEpoch);
+  }
 }
 
 function pruneCancelledRequestsBefore(minEpoch) {
   for (const key of [...cancelledRequests]) {
     const sep = key.indexOf(':');
     const prefix = sep >= 0 ? key.slice(0, sep) : '';
-    if (prefix === '*') continue;
+    if (prefix === '*') {
+      const recordedEpoch = cancelledWildcardEpochs.get(key);
+      if (recordedEpoch == null || recordedEpoch < minEpoch) {
+        cancelledRequests.delete(key);
+        cancelledWildcardEpochs.delete(key);
+      }
+      continue;
+    }
     const keyEpoch = Number(prefix);
     if (!Number.isFinite(keyEpoch) || keyEpoch < minEpoch) {
       cancelledRequests.delete(key);

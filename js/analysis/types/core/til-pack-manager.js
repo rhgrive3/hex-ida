@@ -344,6 +344,7 @@ export class TilPackManager {
     this._assignedTidBaseByPack = new Map(); // packId -> tidBase (currently pinned/referenced)
     this._reclaimableTidBases = new Map(); // packId -> tidBase (explicitly released/unreferenced)
     this._mountChain = Promise.resolve();
+    this._slotMutationEpoch = 0;
   }
 
   _isTidBaseMounted(tidBase) {
@@ -415,7 +416,8 @@ export class TilPackManager {
    * Re-mounting the same packId updates its view and resolver in place.
    */
   async mountPack(packId, rawPayload, opts = {}) {
-    const run = () => this._mountPackSerialized(packId, rawPayload, opts);
+    const enqueueEpoch = this._slotMutationEpoch;
+    const run = () => this._mountPackSerialized(packId, rawPayload, opts, enqueueEpoch);
     const next = this._mountChain.then(run, run);
     this._mountChain = next.catch(() => {});
     return next;
@@ -427,7 +429,7 @@ export class TilPackManager {
     preferredSlot = null,
     cache = true,
     meta = {},
-  } = {}) {
+  } = {}, enqueueEpoch = this._slotMutationEpoch) {
     if (!packId) throw new Error('TilPackManager.mountPack: packId is required');
     const payloadBytes = rawPayload instanceof Uint8Array ? rawPayload : new Uint8Array(rawPayload);
 
@@ -466,6 +468,18 @@ export class TilPackManager {
         // Best-effort cache write: storage failure must not prevent mounting a verified pack
         console.warn?.('[til-pack-manager] cache write failed:', cacheErr);
       }
+    }
+
+    // If unmountSlot() or purgeAllSlots() occurred while this mount was queued
+    // or awaiting verification/storage, abort cleanly to prevent ghost mounts.
+    if (this._slotMutationEpoch !== enqueueEpoch) {
+      return {
+        slot: null,
+        evictedPackId: null,
+        reloaded: false,
+        cancelled: true,
+        entry: null,
+      };
     }
 
     // Check if already mounted in A or B -> refresh view & resolver with the new payload!
@@ -617,6 +631,9 @@ export class TilPackManager {
           cache: true,
           meta,
         });
+        if (mounted?.cancelled) {
+          return { mounted: false, source: 'cancelled', packId, slot: null, cancelled: true };
+        }
         return { mounted: true, source: 'remote', ...mounted };
       } catch (err) {
         if (signal?.aborted || err?.name === 'AbortError') throw err;
@@ -632,6 +649,9 @@ export class TilPackManager {
         expectedRawSha256,
         preferredSlot,
       });
+      if (fromCache?.cancelled) {
+        return { mounted: false, source: 'cancelled', packId, slot: null, cancelled: true };
+      }
       if (fromCache) {
         return {
           mounted: true,
@@ -664,6 +684,7 @@ export class TilPackManager {
 
   unmountSlot(slotKey, { releaseTidBase = false } = {}) {
     if (slotKey !== 'A' && slotKey !== 'B') return false;
+    this._slotMutationEpoch += 1;
     const prev = this.slots[slotKey];
     this.slots[slotKey] = null;
     if (this.resolver) {
@@ -676,6 +697,7 @@ export class TilPackManager {
   }
 
   purgeAllSlots({ releaseTidBases = false } = {}) {
+    this._slotMutationEpoch += 1;
     const prevA = this.slots.A?.packId;
     const prevB = this.slots.B?.packId;
     this.slots.A = null;

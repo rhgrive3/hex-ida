@@ -119,7 +119,7 @@ void ensure_initialized() {
 }
 
 bool ensure_committed(uint32_t end_offset) {
-  const uint32_t effective_max_bytes =
+  uint32_t effective_max_bytes =
       (g_type_arena.reserved_max_bytes != 0u &&
        g_type_arena.reserved_max_bytes < g_type_arena.limits.type_arena_max_bytes)
           ? g_type_arena.reserved_max_bytes
@@ -129,35 +129,68 @@ bool ensure_committed(uint32_t end_offset) {
 
 #if defined(__wasm__)
   const size_t max_size_t = static_cast<size_t>(-1);
-  const uint64_t max_bytes = static_cast<uint64_t>(effective_max_bytes);
+  uint64_t max_bytes = static_cast<uint64_t>(effective_max_bytes);
   const uint64_t cur_pages = static_cast<uint64_t>(__builtin_wasm_memory_size(0));
   const uint64_t cur_mem = cur_pages * 65536ULL;
   uint64_t base = static_cast<uint64_t>(g_type_arena.base_addr);
   const uint64_t expected_frontier = base + static_cast<uint64_t>(g_type_arena.committed_bytes);
   if (cur_mem != expected_frontier) {
-    const uint64_t reserved_end_pages =
-        (base + static_cast<uint64_t>(effective_max_bytes) + 65535ULL) / 65536ULL;
-    if (cur_pages >= reserved_end_pages) {
-      // Another allocator (e.g. decompiler PageBroker) grew linear memory at
-      // or past hex_type_arena_reserved_end_page(); only the exposed reserved
-      // range [base, base + effective_max_bytes) is guaranteed overlap-free.
-      if (g_type_arena.committed_bytes < effective_max_bytes) {
-        g_type_arena.committed_bytes = effective_max_bytes;
+    if (g_type_arena.reserved_max_bytes != 0u) {
+      const uint64_t reserved_end_bytes =
+          base + static_cast<uint64_t>(g_type_arena.reserved_max_bytes);
+      const uint64_t reserved_end_pages = (reserved_end_bytes + 65535ULL) / 65536ULL;
+      if (cur_pages >= reserved_end_pages) {
+        // Another allocator (e.g. decompiler PageBroker) grew linear memory at
+        // or past hex_type_arena_reserved_end_page(); only the exposed reserved
+        // range [base, base + effective_max_bytes) is guaranteed overlap-free.
+        if (g_type_arena.committed_bytes < effective_max_bytes) {
+          g_type_arena.committed_bytes = effective_max_bytes;
+        }
+        return end_offset <= g_type_arena.committed_bytes;
       }
-      return end_offset <= g_type_arena.committed_bytes;
-    }
-    if (g_type_arena.committed_bytes == 0u) {
-      if (cur_mem > base) {
-        if (cur_mem > static_cast<uint64_t>(max_size_t)) return false;
-        g_type_arena.base_addr = static_cast<uintptr_t>(cur_mem);
-        base = cur_mem;
+      if (g_type_arena.committed_bytes == 0u) {
+        if (cur_mem > base) {
+          // Another allocator grew into [base, cur_mem) before our first commit
+          // while hex_type_arena_reserved_end_page() was already published.
+          // Preserve the published end boundary by shrinking reserved_max_bytes
+          // by (cur_mem - base); fail closed if no headroom remains.
+          if (cur_mem > static_cast<uint64_t>(max_size_t) || cur_mem >= reserved_end_bytes) {
+            return false;
+          }
+          const uint64_t remaining_reserved = reserved_end_bytes - cur_mem;
+          g_type_arena.base_addr = static_cast<uintptr_t>(cur_mem);
+          base = cur_mem;
+          g_type_arena.reserved_max_bytes = static_cast<uint32_t>(remaining_reserved);
+          effective_max_bytes =
+              (g_type_arena.reserved_max_bytes < g_type_arena.limits.type_arena_max_bytes)
+                  ? g_type_arena.reserved_max_bytes
+                  : g_type_arena.limits.type_arena_max_bytes;
+          max_bytes = static_cast<uint64_t>(effective_max_bytes);
+          if (end_offset > effective_max_bytes) return false;
+        }
+        // If cur_mem < base (e.g. reserved above shared scratch_end), preserve
+        // base_addr and include the gap when calculating pages to grow below.
+      } else {
+        // Another allocator grew linear memory into our uncommitted reserved
+        // range; fail closed instead of overlapping those pages.
+        return false;
       }
-      // If cur_mem < base (e.g. reserved above shared scratch_end), preserve
-      // base_addr and include the gap when calculating pages to grow below.
     } else {
-      // Another allocator grew linear memory into our uncommitted reserved
-      // range; fail closed instead of overlapping those pages.
-      return false;
+      // hex_type_arena_reserved_end_page() has not been published yet; no
+      // external allocator was instructed to skip [base, base + effective_max_bytes).
+      if (g_type_arena.committed_bytes == 0u) {
+        if (cur_mem > base) {
+          if (cur_mem > static_cast<uint64_t>(max_size_t)) return false;
+          g_type_arena.base_addr = static_cast<uintptr_t>(cur_mem);
+          base = cur_mem;
+        }
+        // If cur_mem < base (e.g. reserved above shared scratch_end), preserve
+        // base_addr and include the gap when calculating pages to grow below.
+      } else {
+        // Live allocations exist at base_addr and another allocator grew past
+        // our committed frontier; fail closed instead of overlapping.
+        return false;
+      }
     }
   }
   if (static_cast<uint64_t>(end_offset) > static_cast<uint64_t>(max_size_t) - base) {

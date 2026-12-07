@@ -51,6 +51,7 @@ export class HexDbWorkerHost {
     this._writeQueue = Promise.resolve();
     this._postMessage = options.postMessage ?? null;
     this._disposed = false;
+    this._lifecycleBusy = false;
 
     this._unsubscribePressure = this._memoryBudget.onPressureChange((ev) => {
       if (ev.pauseBackground) {
@@ -222,21 +223,26 @@ export class HexDbWorkerHost {
         return { pong: true, tier: this._backend?.tier ?? null };
 
       case 'open': {
-        this._clearEvictor();
-        this._converger.reset();
-        await this._converger.drain();
-        this._converger._store = null;
-        this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
-        if (this._backend) {
-          try {
-            await this._backend.close();
-          } finally {
-            this._backend = null;
+        this._lifecycleBusy = true;
+        try {
+          this._clearEvictor();
+          this._converger.reset();
+          await this._converger.drain();
+          this._converger._store = null;
+          this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
+          if (this._backend) {
+            try {
+              await this._backend.close();
+            } finally {
+              this._backend = null;
+            }
           }
+          const res = await this._selectAndOpenBackend(params);
+          await this._syncMemoryAccounting();
+          return res;
+        } finally {
+          this._lifecycleBusy = false;
         }
-        const res = await this._selectAndOpenBackend(params);
-        await this._syncMemoryAccounting();
-        return res;
       }
 
       case 'get': {
@@ -288,21 +294,26 @@ export class HexDbWorkerHost {
       }
 
       case 'close': {
-        this._converger.reset();
-        await this._converger.drain();
-        this._converger._store = null;
-        this._clearEvictor();
-        this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
+        this._lifecycleBusy = true;
         try {
-          if (this._backend) {
-            await this._backend.close();
-          }
-        } finally {
-          this._backend = null;
+          this._converger.reset();
+          await this._converger.drain();
           this._converger._store = null;
+          this._clearEvictor();
           this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
+          try {
+            if (this._backend) {
+              await this._backend.close();
+            }
+          } finally {
+            this._backend = null;
+            this._converger._store = null;
+            this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
+          }
+          return { closed: true };
+        } finally {
+          this._lifecycleBusy = false;
         }
-        return { closed: true };
       }
 
       case 'converger.enqueue': {
@@ -311,11 +322,17 @@ export class HexDbWorkerHost {
       }
 
       case 'converger.step': {
+        if (this._lifecycleBusy) {
+          const prog = this._converger.getProgress();
+          return { processed: 0, remaining: prog.queued, yielded: true, reason: 'lifecycle', state: prog.state };
+        }
         return await this._converger.runSlice(params.budgetMs, params.maxItems);
       }
 
       case 'converger.start': {
-        this._converger.start();
+        if (!this._lifecycleBusy) {
+          this._converger.start();
+        }
         return this._converger.getProgress();
       }
 
@@ -426,9 +443,20 @@ export class HexDbWorkerHost {
   async dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    this._lifecycleBusy = true;
     this._unsubscribePressure?.();
     this._clearEvictor();
     this._converger.dispose();
+    try {
+      await this._converger.drain();
+    } catch {
+      // Ignore converger slice errors during dispose
+    }
+    try {
+      await this._writeQueue;
+    } catch {
+      // Ignore pending write rejections during dispose
+    }
     try {
       if (this._backend) {
         await this._backend.close();
@@ -436,6 +464,7 @@ export class HexDbWorkerHost {
     } finally {
       this._backend = null;
       this._converger._store = null;
+      this._lifecycleBusy = false;
       this._memoryBudget.setUsage(MEMORY_CATEGORY_HEXDB, 0);
     }
     this._inFlightIds.clear();

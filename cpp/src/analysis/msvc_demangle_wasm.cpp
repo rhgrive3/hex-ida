@@ -12,15 +12,19 @@
 
 namespace hex_msvc_demangle_detail {
 
-constexpr size_t   kMsvcHeapArenaCap = 256u * 1024u;
-constexpr uint32_t kMaxMsvcInputLen  = 2048u;
-constexpr size_t   kOutBufCap        = 16384u;
+constexpr size_t   kMsvcHeapArenaCap  = 256u * 1024u;
+constexpr size_t   kMsvcOomDrainCap   = 256u * 1024u;
+constexpr size_t   kMsvcTotalArenaCap = kMsvcHeapArenaCap + kMsvcOomDrainCap;
+constexpr uint32_t kMaxMsvcInputLen   = 2048u;
+constexpr size_t   kOutBufCap         = 16384u;
 
-alignas(8) static uint8_t g_heap_arena[kMsvcHeapArenaCap];
-alignas(8) static char    g_out_buf[kOutBufCap];
-static size_t g_heap_cursor = 0u;
-static bool   g_arena_oom   = false;
-static bool   g_out_overflow = false;
+alignas(16) static uint8_t g_heap_arena[kMsvcTotalArenaCap];
+alignas(16) static uint8_t g_oom_fallback_slot[4096u];
+alignas(8)  static char    g_out_buf[kOutBufCap];
+static size_t      g_heap_cursor     = 0u;
+static size_t      g_soft_arena_cap  = kMsvcHeapArenaCap;
+static bool        g_arena_oom       = false;
+static bool        g_out_overflow    = false;
 
 inline void reset_arena() {
   g_heap_cursor = 0u;
@@ -28,18 +32,51 @@ inline void reset_arena() {
   g_out_overflow = false;
 }
 
+
 inline void* arena_alloc(size_t sz, size_t align = 8u) {
   if (sz == 0u) sz = 1u;
   if (align < 8u) align = 8u;
   const size_t mask = align - 1u;
+  if (g_heap_cursor > kMsvcTotalArenaCap - mask) {
+    g_arena_oom = true;
+    return nullptr;
+  }
   const size_t aligned = (g_heap_cursor + mask) & ~mask;
-  if (aligned > kMsvcHeapArenaCap || sz > kMsvcHeapArenaCap - aligned) {
+  const size_t soft_cap = (g_soft_arena_cap <= kMsvcHeapArenaCap) ? g_soft_arena_cap : kMsvcHeapArenaCap;
+  if (aligned > soft_cap || sz > soft_cap - aligned) {
     g_arena_oom = true;
     return nullptr;
   }
   void* p = g_heap_arena + aligned;
   g_heap_cursor = aligned + sz;
   return p;
+}
+
+// Never returns nullptr: on soft-cap OOM sets g_arena_oom (which immediately
+// aborts MangledName reads as EOF) and satisfies unwind allocations from the
+// dedicated OOM drain reserve so unchecked MicrosoftDemangle.cpp callers never
+// dereference nullptr or corrupt WASM address 0.
+inline void* arena_alloc_nonnull(size_t sz, size_t align = 8u) {
+  if (sz == 0u) sz = 1u;
+  if (align < 8u) align = 8u;
+  const size_t mask = align - 1u;
+  const size_t soft_cap = (g_soft_arena_cap <= kMsvcHeapArenaCap) ? g_soft_arena_cap : kMsvcHeapArenaCap;
+  if (g_heap_cursor <= kMsvcTotalArenaCap - mask) {
+    const size_t aligned = (g_heap_cursor + mask) & ~mask;
+    if (aligned > soft_cap || sz > soft_cap - aligned) {
+      g_arena_oom = true;
+    }
+    if (aligned <= kMsvcTotalArenaCap && sz <= kMsvcTotalArenaCap - aligned) {
+      void* p = g_heap_arena + aligned;
+      g_heap_cursor = aligned + sz;
+      return p;
+    }
+  }
+  g_arena_oom = true;
+  if (sz <= sizeof(g_oom_fallback_slot)) {
+    hex::mem_set(g_oom_fallback_slot, 0u, sz);
+  }
+  return g_oom_fallback_slot;
 }
 
 inline size_t c_strlen(const char* s) {
@@ -362,7 +399,7 @@ class OutputBuffer {
   }
 
   void append(std::string_view R) {
-    if (R.empty()) return;
+    if (Overflowed || hex_msvc_demangle_detail::g_arena_oom || R.empty()) return;
     if (!Buffer) {
       Buffer = hex_msvc_demangle_detail::g_out_buf;
       BufferCapacity = hex_msvc_demangle_detail::kOutBufCap;
@@ -410,7 +447,7 @@ class OutputBuffer {
   OutputBuffer& operator<<(unsigned int N) { return (*this << static_cast<unsigned long long>(N)); }
 
   OutputBuffer& prepend(std::string_view R) {
-    if (R.empty()) return *this;
+    if (Overflowed || hex_msvc_demangle_detail::g_arena_oom || R.empty()) return *this;
     const size_t max_len = BufferCapacity > 0u ? BufferCapacity - 1u : 0u;
     const size_t keep = (R.size() < max_len) ? std::min(CurrentPosition, max_len - R.size()) : 0u;
     if (R.size() + CurrentPosition > max_len) {
@@ -426,7 +463,7 @@ class OutputBuffer {
   }
 
   void insert(size_t Pos, const char* S, size_t N) {
-    if (N == 0u || Pos > CurrentPosition) return;
+    if (Overflowed || hex_msvc_demangle_detail::g_arena_oom || N == 0u || Pos > CurrentPosition) return;
     const size_t max_len = BufferCapacity > 0u ? BufferCapacity - 1u : 0u;
     const size_t tail = CurrentPosition - Pos;
     const bool pos_overflow = (Pos > max_len) || (N > max_len - Pos);
@@ -466,6 +503,167 @@ std::optional<size_t> getArm64ECInsertionPointInMangledName(std::string_view Man
 }  // namespace llvm
 
 #include "../../third_party/llvm-demangle/MicrosoftDemangleNodes.cpp"
+
+// Provide an OOM-safe ArenaAllocator for MicrosoftDemangle.cpp backed directly
+// by hex_msvc_demangle_detail::g_heap_arena + OOM drain reserve (zero global
+// operator new/delete dependency, zero nullptr returns to unchecked upstream
+// LLVM callers).
+#define LLVM_DEMANGLE_MICROSOFTDEMANGLE_H
+namespace llvm {
+namespace ms_demangle {
+
+constexpr size_t AllocUnit = 4096;
+
+class ArenaAllocator {
+public:
+  ArenaAllocator() = default;
+  ~ArenaAllocator() = default;
+  ArenaAllocator(const ArenaAllocator &) = delete;
+  ArenaAllocator &operator=(const ArenaAllocator &) = delete;
+
+  char *allocUnalignedBuffer(size_t Size) {
+    return reinterpret_cast<char *>(hex_msvc_demangle_detail::arena_alloc_nonnull(Size, 1u));
+  }
+
+  template <typename T, typename... Args> T *allocArray(size_t Count) {
+    if (Count == 0u) {
+      return reinterpret_cast<T *>(hex_msvc_demangle_detail::arena_alloc_nonnull(sizeof(T), alignof(T)));
+    }
+    if (Count > hex_msvc_demangle_detail::kMsvcTotalArenaCap / sizeof(T)) {
+      hex_msvc_demangle_detail::g_arena_oom = true;
+      Count = 1u;
+    }
+    const size_t Size = Count * sizeof(T);
+    void *Mem = hex_msvc_demangle_detail::arena_alloc_nonnull(Size, alignof(T));
+    if (Mem == hex_msvc_demangle_detail::g_oom_fallback_slot &&
+        Size > sizeof(hex_msvc_demangle_detail::g_oom_fallback_slot)) {
+      hex_msvc_demangle_detail::g_arena_oom = true;
+      const size_t SafeCount = sizeof(hex_msvc_demangle_detail::g_oom_fallback_slot) / sizeof(T);
+      return new (Mem) T[SafeCount > 0u ? SafeCount : 1u]();
+    }
+    return new (Mem) T[Count]();
+  }
+
+  template <typename T, typename... Args> T *alloc(Args &&... ConstructorArgs) {
+    static_assert(sizeof(T) <= sizeof(hex_msvc_demangle_detail::g_oom_fallback_slot));
+    void *Mem = hex_msvc_demangle_detail::arena_alloc_nonnull(sizeof(T), alignof(T));
+    return new (Mem) T(std::forward<Args>(ConstructorArgs)...);
+  }
+};
+
+struct BackrefContext {
+  static constexpr size_t Max = 10;
+  TypeNode *FunctionParams[Max];
+  size_t FunctionParamCount = 0;
+  NamedIdentifierNode *Names[Max];
+  size_t NamesCount = 0;
+};
+
+enum class QualifierMangleMode { Drop, Mangle, Result };
+
+enum NameBackrefBehavior : uint8_t {
+  NBB_None = 0,
+  NBB_Template = 1 << 0,
+  NBB_Simple = 1 << 1,
+};
+
+enum class FunctionIdentifierCodeGroup { Basic, Under, DoubleUnder };
+
+class Demangler {
+  friend std::optional<size_t>
+  llvm::getArm64ECInsertionPointInMangledName(std::string_view MangledName);
+
+public:
+  Demangler() = default;
+  virtual ~Demangler() = default;
+
+  DEMANGLE_ABI SymbolNode *parse(std::string_view &MangledName);
+  DEMANGLE_ABI TagTypeNode *parseTagUniqueName(std::string_view &MangledName);
+
+  bool Error = false;
+
+  DEMANGLE_ABI void dumpBackReferences();
+
+private:
+  SymbolNode *demangleEncodedSymbol(std::string_view &MangledName, QualifiedNameNode *QN);
+  SymbolNode *demangleDeclarator(std::string_view &MangledName);
+  SymbolNode *demangleMD5Name(std::string_view &MangledName);
+  SymbolNode *demangleTypeinfoName(std::string_view &MangledName);
+
+  VariableSymbolNode *demangleVariableEncoding(std::string_view &MangledName, StorageClass SC);
+  FunctionSymbolNode *demangleFunctionEncoding(std::string_view &MangledName);
+
+  Qualifiers demanglePointerExtQualifiers(std::string_view &MangledName);
+  bool isMemberPointer(std::string_view MangledName, bool &Error);
+
+  std::optional<PointerAuthQualifierNode::ArgArray>
+  demanglePointerAuthQualifier(std::string_view &MangledName);
+  PointerAuthQualifierNode *createPointerAuthQualifier(std::string_view &MangledName);
+
+  TypeNode *demangleType(std::string_view &MangledName, QualifierMangleMode QMM);
+  PrimitiveTypeNode *demanglePrimitiveType(std::string_view &MangledName);
+  CustomTypeNode *demangleCustomType(std::string_view &MangledName);
+  TagTypeNode *demangleClassType(std::string_view &MangledName);
+  PointerTypeNode *demanglePointerType(std::string_view &MangledName);
+  PointerTypeNode *demangleMemberPointerType(std::string_view &MangledName);
+  FunctionSignatureNode *demangleFunctionType(std::string_view &MangledName, bool HasThisQuals);
+  ArrayTypeNode *demangleArrayType(std::string_view &MangledName);
+
+  NodeArrayNode *demangleFunctionParameterList(std::string_view &MangledName, bool &IsVariadic);
+  NodeArrayNode *demangleTemplateParameterList(std::string_view &MangledName);
+
+  std::pair<uint64_t, bool> demangleNumber(std::string_view &MangledName);
+  uint64_t demangleUnsigned(std::string_view &MangledName);
+  int64_t demangleSigned(std::string_view &MangledName);
+
+  void memorizeString(std::string_view s);
+  void memorizeIdentifier(IdentifierNode *Identifier);
+  std::string_view copyString(std::string_view Borrowed);
+
+  QualifiedNameNode *demangleFullyQualifiedTypeName(std::string_view &MangledName);
+  QualifiedNameNode *demangleFullyQualifiedSymbolName(std::string_view &MangledName);
+  IdentifierNode *demangleUnqualifiedTypeName(std::string_view &MangledName, bool Memorize);
+  IdentifierNode *demangleUnqualifiedSymbolName(std::string_view &MangledName, NameBackrefBehavior NBB);
+  QualifiedNameNode *demangleNameScopeChain(std::string_view &MangledName, IdentifierNode *UnqualifiedName);
+  IdentifierNode *demangleNameScopePiece(std::string_view &MangledName);
+  NamedIdentifierNode *demangleBackRefName(std::string_view &MangledName);
+  IdentifierNode *demangleTemplateInstantiationName(std::string_view &MangledName, NameBackrefBehavior NBB);
+  IntrinsicFunctionKind translateIntrinsicFunctionCode(char CH, FunctionIdentifierCodeGroup Group);
+  IdentifierNode *demangleFunctionIdentifierCode(std::string_view &MangledName);
+  IdentifierNode *demangleFunctionIdentifierCode(std::string_view &MangledName, FunctionIdentifierCodeGroup Group);
+  StructorIdentifierNode *demangleStructorIdentifier(std::string_view &MangledName, bool IsDestructor);
+  ConversionOperatorIdentifierNode *demangleConversionOperatorIdentifier(std::string_view &MangledName);
+  LiteralOperatorIdentifierNode *demangleLiteralOperatorIdentifier(std::string_view &MangledName);
+
+  SymbolNode *demangleSpecialIntrinsic(std::string_view &MangledName);
+  SpecialTableSymbolNode *demangleSpecialTableSymbolNode(std::string_view &MangledName, SpecialIntrinsicKind SIK);
+  LocalStaticGuardVariableNode *demangleLocalStaticGuard(std::string_view &MangledName, bool IsThread);
+  VariableSymbolNode *demangleUntypedVariable(ArenaAllocator &Arena, std::string_view &MangledName, std::string_view VariableName);
+  VariableSymbolNode *demangleRttiBaseClassDescriptorNode(ArenaAllocator &Arena, std::string_view &MangledName);
+  FunctionSymbolNode *demangleInitFiniStub(std::string_view &MangledName, bool IsDestructor);
+
+  NamedIdentifierNode *demangleSimpleName(std::string_view &MangledName, bool Memorize);
+  NamedIdentifierNode *demangleAnonymousNamespaceName(std::string_view &MangledName);
+  NamedIdentifierNode *demangleLocallyScopedNamePiece(std::string_view &MangledName);
+  EncodedStringLiteralNode *demangleStringLiteral(std::string_view &MangledName);
+  FunctionSymbolNode *demangleVcallThunkNode(std::string_view &MangledName);
+
+  std::string_view demangleSimpleString(std::string_view &MangledName, bool Memorize);
+  FuncClass demangleFunctionClass(std::string_view &MangledName);
+  CallingConv demangleCallingConvention(std::string_view &MangledName);
+  StorageClass demangleVariableStorageClass(std::string_view &MangledName);
+  bool demangleThrowSpecification(std::string_view &MangledName);
+  wchar_t demangleWcharLiteral(std::string_view &MangledName);
+  uint8_t demangleCharLiteral(std::string_view &MangledName);
+  std::pair<Qualifiers, bool> demangleQualifiers(std::string_view &MangledName);
+
+  ArenaAllocator Arena;
+  BackrefContext Backrefs;
+};
+
+} // namespace ms_demangle
+} // namespace llvm
+
 #include "../../third_party/llvm-demangle/MicrosoftDemangle.cpp"
 
 extern "C" __attribute__((weak)) void hex_demangle_reset_swift_arena(void);
@@ -569,6 +767,8 @@ extern "C" int32_t hex_demangle_msvc_impl(
       llvm::MSDF_None);
   if (hex_msvc_demangle_detail::g_arena_oom ||
       (hex_demangle_swift_arena_oom && hex_demangle_swift_arena_oom())) {
+    *out_len = 0u;
+    out_ptr[0] = '\0';
     return HEX_ERR_OOM;
   }
   if (status != llvm::demangle_success || !res) {
@@ -583,3 +783,12 @@ extern "C" int32_t hex_demangle_msvc_impl(
   *out_len = static_cast<uint32_t>(copy_n);
   return (n > max_copy || hex_msvc_demangle_detail::g_out_overflow) ? HEX_ERR_OOM : HEX_OK;
 }
+
+#if !defined(__wasm__)
+extern "C" void hex_msvc_demangle_set_arena_cap_for_test(size_t cap) {
+  hex_msvc_demangle_detail::g_soft_arena_cap =
+      (cap == 0u || cap > hex_msvc_demangle_detail::kMsvcHeapArenaCap)
+          ? hex_msvc_demangle_detail::kMsvcHeapArenaCap
+          : cap;
+}
+#endif

@@ -245,6 +245,8 @@ export class IndexedDbTilStorage {
     this._dbPromise = null;
     this._accessSeq = 0;
     this._lastAccessCache = new Map();
+    this._mutationEpoch = 0;
+    this._keyMutationEpoch = new Map();
   }
 
   isAvailable() {
@@ -293,6 +295,8 @@ export class IndexedDbTilStorage {
   }
 
   async get(key) {
+    const startGlobalEpoch = this._mutationEpoch;
+    const startKeyEpoch = this._keyMutationEpoch.get(key) ?? 0;
     const db = await this._open();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(this.storeName, 'readonly');
@@ -306,7 +310,12 @@ export class IndexedDbTilStorage {
         ) {
           return resolve(null);
         }
-        this._lastAccessCache.set(key, this._nextAccessStamp());
+        if (
+          this._mutationEpoch === startGlobalEpoch &&
+          (this._keyMutationEpoch.get(key) ?? 0) === startKeyEpoch
+        ) {
+          this._lastAccessCache.set(key, this._nextAccessStamp());
+        }
         const u8 = rec.bytes instanceof ArrayBuffer
           ? new Uint8Array(rec.bytes)
           : new Uint8Array(rec.bytes.buffer, rec.bytes.byteOffset, rec.bytes.byteLength);
@@ -367,7 +376,10 @@ export class IndexedDbTilStorage {
 
       getAllReq.onerror = () => reject(getAllReq.error || new Error('IndexedDB getAll failed'));
       tx.oncomplete = () => {
-        for (const vk of evictedKeys) this._lastAccessCache.delete(vk);
+        for (const vk of evictedKeys) {
+          this._keyMutationEpoch.set(vk, (this._keyMutationEpoch.get(vk) ?? 0) + 1);
+          this._lastAccessCache.delete(vk);
+        }
         this._lastAccessCache.set(key, stamp);
         resolve(true);
       };
@@ -396,7 +408,10 @@ export class IndexedDbTilStorage {
         store.delete(key);
       }
       tx.oncomplete = () => {
-        if (existed) this._lastAccessCache.delete(key);
+        if (existed) {
+          this._keyMutationEpoch.set(key, (this._keyMutationEpoch.get(key) ?? 0) + 1);
+          this._lastAccessCache.delete(key);
+        }
         resolve(existed);
       };
       tx.onerror = () => reject(tx.error);
@@ -431,6 +446,8 @@ export class IndexedDbTilStorage {
       const tx = db.transaction(this.storeName, 'readwrite');
       tx.objectStore(this.storeName).clear();
       tx.oncomplete = () => {
+        this._mutationEpoch += 1;
+        this._keyMutationEpoch.clear();
         this._lastAccessCache.clear();
         resolve(true);
       };
