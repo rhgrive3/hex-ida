@@ -17,6 +17,7 @@ permissions:
   contents: read
   checks: read
   actions: read
+  packages: read
 
 concurrency:
   # Metadata events (label/body edits) get their own group so they never
@@ -135,7 +136,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           # Cover all native build inputs, including bundled demanglers and legacy WASM C sources.
-          source_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs tools/ci/compiler-cache.mjs tools/ci/wasm-inventory.mjs)"
+          source_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs tools/ci/compiler-cache.mjs tools/ci/wasm-inventory.mjs tools/ci/toolchains/ .github/workflows/toolchain-image.yml)"
           generated_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- wasm/hex_engine.wasm js/core/hex-engine-wasm.js userscript/hex.user.template.js userscript/release-version.json)"
           if [[ -n "$source_changes" && -z "$generated_changes" ]]; then
             echo 'rebuild=true' >> "$GITHUB_OUTPUT"
@@ -147,24 +148,42 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-      - name: Install WASM build toolchain
+      - name: Select verified production toolchain
         if: steps.detect.outputs.rebuild == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci/toolchains/select-production.sh
+      - name: Install WASM build toolchain
+        if: steps.detect.outputs.rebuild == 'true' && env.HEX_CI_TOOLCHAIN_PROVIDER != 'image'
         run: |
           set -euo pipefail
-          if [[ ! -x /usr/lib/llvm-18/bin/clang++ || ! -x /usr/lib/llvm-18/bin/wasm-ld ]] || ! command -v wasm-opt >/dev/null 2>&1; then
+          if [[ ! -x /usr/lib/llvm-18/bin/clang++ || ! -x /usr/lib/llvm-18/bin/wasm-ld ]] || ! command -v wasm-opt >/dev/null 2>&1 || ! command -v ccache >/dev/null 2>&1; then
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen ccache
           fi
           /usr/lib/llvm-18/bin/clang++ --version | grep -E 'clang version 18[.]'
           /usr/lib/llvm-18/bin/wasm-ld --version
           wasm-opt --version
           echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
+      - name: Restore read-only WASM compiler cache
+        if: steps.detect.outputs.rebuild == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
+          key: hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'wasm/**/*.c', 'wasm/**/*.h', 'scripts/build-wasm.mjs') }}
+          restore-keys: |
+            hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
       - name: Rebuild exact-head generated projection (ephemeral)
         if: steps.detect.outputs.rebuild == 'true'
+        env:
+          HEX_CI_CCACHE: '1'
+          HEX_CI_SPLIT_WASM: ${{ env.HEX_CI_TOOLCHAIN_PROVIDER == 'image' && '1' || '0' }}
+          CCACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
         run: |
           set -euo pipefail
+          mkdir -p "$CCACHE_DIR"
           npm ci --no-audit --no-fund
-          node scripts/build-wasm.mjs
+          bash tools/ci/toolchains/run-in-toolchain.sh node scripts/build-wasm.mjs
           npm run userscript:build
           git restore --source=HEAD --worktree -- js/userscript/deployment-identity.generated.js
           node tools/docs/gen-facts.mjs

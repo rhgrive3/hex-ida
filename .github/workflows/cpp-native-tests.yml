@@ -10,6 +10,8 @@ on:
       - 'wasm/**'
       - 'scripts/run-cpp-native-tests.mjs'
       - 'tools/ci/compiler-cache.mjs'
+      - 'tools/ci/toolchains/**'
+      - '.github/workflows/toolchain-image.yml'
       - '.github/workflows/cpp-native-tests.yml'
       - 'package.json'
       - 'package-lock.json'
@@ -31,6 +33,8 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  packages: read
 
 concurrency:
   # Every main push and manual run owns a distinct group; pending runs cannot
@@ -64,7 +68,7 @@ jobs:
           changed="$(mktemp)"
           trap 'rm -f "$changed"' EXIT
           git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$changed"
-          if grep -zE '^(cpp/|third_party/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)' < "$changed" >/dev/null; then
+          if grep -zE '^(cpp/|third_party/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|tools/ci/toolchains/|\.github/workflows/toolchain-image\.yml$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)' < "$changed" >/dev/null; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             result=$?
@@ -78,8 +82,14 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install clang++, ccache, and AArch64 differential oracle
+      - name: Select verified production toolchain
         if: steps.changes.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci/toolchains/select-production.sh
+
+      - name: Install clang++, ccache, and AArch64 differential oracle
+        if: steps.changes.outputs.run == 'true' && env.HEX_CI_TOOLCHAIN_PROVIDER != 'image'
         run: |
           set -euo pipefail
           pkgs=()
@@ -102,28 +112,28 @@ jobs:
         if: steps.changes.outputs.run == 'true' && (github.event_name != 'push' || github.ref != 'refs/heads/main')
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/native-ccache
-          key: hex-ccache-native-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          path: ${{ runner.temp }}/hex-toolchain-work/native-ccache
+          key: hex-ccache-native-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
           restore-keys: |
-            hex-ccache-native-ubuntu24-llvm18-
+            hex-ccache-native-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
 
       - name: Restore & warm native ccache (main)
         if: steps.changes.outputs.run == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/native-ccache
-          key: hex-ccache-native-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          path: ${{ runner.temp }}/hex-toolchain-work/native-ccache
+          key: hex-ccache-native-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
           restore-keys: |
-            hex-ccache-native-ubuntu24-llvm18-
+            hex-ccache-native-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
 
       - name: Restore read-only sanitize ccache (PR)
         if: steps.changes.outputs.run == 'true' && github.event_name == 'pull_request'
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/sanitize-ccache
-          key: hex-ccache-sanitize-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          path: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
+          key: hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
           restore-keys: |
-            hex-ccache-sanitize-ubuntu24-llvm18-
+            hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
 
       - name: Run C++ native test suite
         id: native
@@ -131,10 +141,10 @@ jobs:
         env:
           CXX: clang++-18
           HEX_CI_CCACHE: '1'
-          CCACHE_DIR: ${{ runner.temp }}/native-ccache
+          CCACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/native-ccache
         run: |
           mkdir -p "$CCACHE_DIR"
-          npm run test:cpp-native
+          bash tools/ci/toolchains/run-in-toolchain.sh npm run test:cpp-native
 
       # On pull_request, run ASan + UBSan on the same runner as an independent
       # step so we share checkout, clang-18, QEMU/AArch64 GCC, and ccache
@@ -146,11 +156,11 @@ jobs:
         env:
           CXX: clang++-18
           HEX_CI_CCACHE: '1'
-          CCACHE_DIR: ${{ runner.temp }}/sanitize-ccache
+          CCACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
         run: |
           mkdir -p "$CCACHE_DIR"
-          node scripts/run-cpp-native-tests.mjs --sanitize
-          ccache --show-stats || true
+          bash tools/ci/toolchains/run-in-toolchain.sh node scripts/run-cpp-native-tests.mjs --sanitize
+          bash tools/ci/toolchains/run-in-toolchain.sh ccache --show-stats || true
 
   cpp-native-tests-sanitize:
     name: Run C++20 native unit tests (ASan + UBSan)
@@ -167,7 +177,13 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Select verified production toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci/toolchains/select-production.sh
+
       - name: Install clang++, ccache, and AArch64 differential oracle
+        if: env.HEX_CI_TOOLCHAIN_PROVIDER != 'image'
         run: |
           set -euo pipefail
           pkgs=()
@@ -190,26 +206,26 @@ jobs:
         if: github.event_name != 'push' || github.ref != 'refs/heads/main'
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/sanitize-ccache
-          key: hex-ccache-sanitize-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          path: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
+          key: hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
           restore-keys: |
-            hex-ccache-sanitize-ubuntu24-llvm18-
+            hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
 
       - name: Restore & warm sanitize ccache (main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/sanitize-ccache
-          key: hex-ccache-sanitize-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          path: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
+          key: hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
           restore-keys: |
-            hex-ccache-sanitize-ubuntu24-llvm18-
+            hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
 
       - name: Run C++ native test suite with ASan/UBSan
         env:
           CXX: clang++-18
           HEX_CI_CCACHE: '1'
-          CCACHE_DIR: ${{ runner.temp }}/sanitize-ccache
+          CCACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
         run: |
           mkdir -p "$CCACHE_DIR"
-          node scripts/run-cpp-native-tests.mjs --sanitize
-          ccache --show-stats || true
+          bash tools/ci/toolchains/run-in-toolchain.sh node scripts/run-cpp-native-tests.mjs --sanitize
+          bash tools/ci/toolchains/run-in-toolchain.sh ccache --show-stats || true

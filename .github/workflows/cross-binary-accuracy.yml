@@ -44,6 +44,8 @@ on:
       - 'scripts/build-wasm.mjs'
       - 'tools/ci/compiler-cache.mjs'
       - 'tools/ci/wasm-inventory.mjs'
+      - 'tools/ci/toolchains/**'
+      - '.github/workflows/toolchain-image.yml'
       - 'package.json'
       - '.github/workflows/cross-binary-accuracy.yml'
 
@@ -51,6 +53,7 @@ permissions:
   contents: read
   actions: read
   pull-requests: read
+  packages: read
 
 concurrency:
   group: cross-binary-accuracy-${{ github.ref }}
@@ -108,21 +111,47 @@ jobs:
         with:
           node-version: '22'
       # Measure the current source projection, not a previously committed WASM.
+      - name: Select verified production toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci/toolchains/select-production.sh
       - name: Install exact WASM toolchain
+        if: env.HEX_CI_TOOLCHAIN_PROVIDER != 'image'
         run: |
           set -euo pipefail
-          if [[ ! -x /usr/lib/llvm-18/bin/clang++ || ! -x /usr/lib/llvm-18/bin/wasm-ld ]] || ! command -v wasm-opt >/dev/null 2>&1; then
+          if [[ ! -x /usr/lib/llvm-18/bin/clang++ || ! -x /usr/lib/llvm-18/bin/wasm-ld ]] || ! command -v wasm-opt >/dev/null 2>&1 || ! command -v ccache >/dev/null 2>&1; then
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen ccache
           fi
           /usr/lib/llvm-18/bin/clang++ --version | grep -E 'clang version 18[.]'
           echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
+      - name: Restore read-only WASM compiler cache
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
+          key: hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'wasm/**/*.c', 'wasm/**/*.h', 'scripts/build-wasm.mjs') }}
+          restore-keys: |
+            hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
+      - name: Restore & warm WASM compiler cache (main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
+          key: hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'wasm/**/*.c', 'wasm/**/*.h', 'scripts/build-wasm.mjs') }}
+          restore-keys: |
+            hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
       - name: Build and fingerprint exact source WASM
         id: projection
+        env:
+          HEX_CI_CCACHE: '1'
+          HEX_CI_SPLIT_WASM: ${{ env.HEX_CI_TOOLCHAIN_PROVIDER == 'image' && '1' || '0' }}
+          CCACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          node scripts/build-wasm.mjs
+          mkdir -p "$CCACHE_DIR"
+          bash tools/ci/toolchains/run-in-toolchain.sh node scripts/build-wasm.mjs
           test -s wasm/hex_engine.wasm
           test -s js/core/hex-engine-wasm.js
           sha256sum wasm/hex_engine.wasm js/core/hex-engine-wasm.js > accuracy-wasm.sha256

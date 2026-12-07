@@ -8,6 +8,8 @@ on:
       - 'cpp/**'
       - 'tools/decompiler/**'
       - 'tools/ci/compiler-cache.mjs'
+      - 'tools/ci/toolchains/**'
+      - '.github/workflows/toolchain-image.yml'
       - 'tools/ci/exact-memo.mjs'
       - 'tools/ci/local-quality-cache.mjs'
       - 'tools/ci/cache-contract.mjs'
@@ -24,6 +26,8 @@ on:
       - 'cpp/**'
       - 'tools/decompiler/**'
       - 'tools/ci/compiler-cache.mjs'
+      - 'tools/ci/toolchains/**'
+      - '.github/workflows/toolchain-image.yml'
       - 'tools/ci/exact-memo.mjs'
       - 'tools/ci/local-quality-cache.mjs'
       - 'tools/ci/cache-contract.mjs'
@@ -44,6 +48,7 @@ on:
 permissions:
   contents: read
   actions: read
+  packages: read
 
 concurrency:
   # Do not share main push/dispatch groups: even cancel-in-progress=false
@@ -76,7 +81,13 @@ jobs:
           node-version: '22'
           cache: npm
 
+      - name: Select verified production toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci/toolchains/select-production.sh
+
       - name: Ensure pinned clang-18 and ccache
+        if: env.HEX_CI_TOOLCHAIN_PROVIDER != 'image'
         run: |
           set -euo pipefail
           pkgs=()
@@ -99,19 +110,19 @@ jobs:
         if: github.event_name != 'push' || github.ref != 'refs/heads/main'
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/quality-ccache
-          key: hex-ccache-quality-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'tools/decompiler/quality/**') }}
+          path: ${{ runner.temp }}/hex-toolchain-work/quality-ccache
+          key: hex-ccache-quality-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'tools/decompiler/quality/**') }}
           restore-keys: |
-            hex-ccache-quality-ubuntu24-llvm18-
+            hex-ccache-quality-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
 
       - name: Restore & warm quality ccache (main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/quality-ccache
-          key: hex-ccache-quality-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'tools/decompiler/quality/**') }}
+          path: ${{ runner.temp }}/hex-toolchain-work/quality-ccache
+          key: hex-ccache-quality-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'tools/decompiler/quality/**') }}
           restore-keys: |
-            hex-ccache-quality-ubuntu24-llvm18-
+            hex-ccache-quality-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
 
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
@@ -132,8 +143,8 @@ jobs:
           HEX_CI_CCACHE: '1'
           HEX_CI_SPLIT_NATIVE: '1'
           HEX_CI_QUALITY_PROVENANCE: '1'
-          CCACHE_DIR: ${{ runner.temp }}/quality-ccache
-          HEX_CI_QUALITY_CACHE_DIR: ${{ runner.temp }}/quality-local-cache
+          CCACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/quality-ccache
+          HEX_CI_QUALITY_CACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/quality-local-cache
           HEX_CI_QUALITY_CACHE_SCOPE: g-recompile-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           mkdir -p reports/wo1-quality/baseline "$CCACHE_DIR" "$HEX_CI_QUALITY_CACHE_DIR"
@@ -142,12 +153,12 @@ jobs:
           # environment. Always rebuild and measure the exact base with the
           # same current meter, compiler paths and flags as the candidate.
           if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && [[ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
-            BASE_DIR="$RUNNER_TEMP/hex-quality-base"
+            BASE_DIR="$RUNNER_TEMP/hex-toolchain-work/hex-quality-base"
             git worktree add --detach "$BASE_DIR" "$BASE_SHA"
             trap 'git worktree remove --force "$BASE_DIR"' EXIT
-            BASE_BIN="$RUNNER_TEMP/hex-quality-base-runner"
-            BASE_DIR="$BASE_DIR" BASE_BIN="$BASE_BIN" node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({repoRoot:process.env.BASE_DIR,outBin:process.env.BASE_BIN,cxx:process.env.CXX})'
-            node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin "$BASE_BIN" --out "$BASE_REPORT" --sha "$BASE_SHA"
+            BASE_BIN="$RUNNER_TEMP/hex-toolchain-work/hex-quality-base-runner"
+            BASE_DIR="$BASE_DIR" BASE_BIN="$BASE_BIN" bash tools/ci/toolchains/run-in-toolchain.sh node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({repoRoot:process.env.BASE_DIR,outBin:process.env.BASE_BIN,cxx:process.env.CXX})'
+            bash tools/ci/toolchains/run-in-toolchain.sh node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin "$BASE_BIN" --out "$BASE_REPORT" --sha "$BASE_SHA"
             test -s "$BASE_REPORT"
             echo "has_baseline=true" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" = "pull_request" ]; then
@@ -167,14 +178,14 @@ jobs:
           HEX_CI_CCACHE: '1'
           HEX_CI_SPLIT_NATIVE: '1'
           HEX_CI_QUALITY_PROVENANCE: '1'
-          CCACHE_DIR: ${{ runner.temp }}/quality-ccache
-          HEX_CI_QUALITY_CACHE_DIR: ${{ runner.temp }}/quality-local-cache
+          CCACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/quality-ccache
+          HEX_CI_QUALITY_CACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/quality-local-cache
           HEX_CI_QUALITY_CACHE_SCOPE: g-recompile-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           mkdir -p reports/wo1-quality "$CCACHE_DIR" "$HEX_CI_QUALITY_CACHE_DIR"
-          HEAD_BIN="$RUNNER_TEMP/hex-quality-head-runner"
-          HEAD_BIN="$HEAD_BIN" node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({outBin:process.env.HEAD_BIN,cxx:process.env.CXX})'
+          HEAD_BIN="$RUNNER_TEMP/hex-toolchain-work/hex-quality-head-runner"
+          HEAD_BIN="$HEAD_BIN" bash tools/ci/toolchains/run-in-toolchain.sh node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({outBin:process.env.HEAD_BIN,cxx:process.env.CXX})'
           COMPARE_ARGS=()
           if [ "${{ steps.baseline.outputs.has_baseline }}" = "true" ]; then
             COMPARE_ARGS=(--compare reports/wo1-quality/baseline/decompiler-quality-report.json)
@@ -182,13 +193,13 @@ jobs:
             echo "::error::G-RECOMPILE fail-closed: refusing uncompared PASS on pull_request event."
             exit 1
           fi
-          node tools/decompiler/quality/measure.mjs \
+          bash tools/ci/toolchains/run-in-toolchain.sh node tools/decompiler/quality/measure.mjs \
             --corpus tools/decompiler/corpus/corpus-v1.json \
             --native-bin "$HEAD_BIN" \
             --out reports/wo1-quality/decompiler-quality-report.json \
             --sha "$TARGET_SHA" \
             "${COMPARE_ARGS[@]}"
-          ccache --show-stats || true
+          bash tools/ci/toolchains/run-in-toolchain.sh ccache --show-stats || true
 
       - name: Upload G-RECOMPILE quality report artifact
         if: always()
