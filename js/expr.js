@@ -544,6 +544,7 @@ export function buildValues(model, opts) {
   const reads = new Map();         // row -> {reg: ノード}
   const defs = new Map();          // row -> {reg: ノード}
   const nodeDef = new Map();       // ノード -> {row, reg} どの命令が作った値か
+  const highProductPinnedDefs = new Set(); // effectful producers stay at their first actual definition
   const memWrites = [];            // 場所への書き込み（あとで「何を保存したか」に使う）
   const returns = [];              // ret 時点の x0
 
@@ -596,7 +597,10 @@ export function buildValues(model, opts) {
     walk(val, (x) => {
       if (hit) return;
       if (x.k === 'reg' && x.reg === targetReg) { hit = true; return; }
-      if (x.k === 'mem' && x.baseReg === targetReg) { hit = true; return; }
+      // A captured base expression is authoritative; walk() checks its actual register dependencies.
+      // A legacy renderer can assign the same mutable name to different definitions;
+      // it must retain the old conservative invalidation until it versions those names.
+      if (x.k === 'mem' && (!x.base || o.mutableMemoryBases === true) && x.baseReg === targetReg) { hit = true; return; }
       if (x.k === 'call') {
         const d = nodeDef.get(x);
         if (d && d.reg === targetReg) hit = true;
@@ -1112,7 +1116,67 @@ export function buildValues(model, opts) {
         bin('mul', un(wide, un(ext, valueOf(insn.ops[1], row, 32))), un(wide, un(ext, valueOf(insn.ops[2], row, 32))), 64), 64));
     } else if (base === 'smulh' || base === 'umulh') {
       // 積の上位 64 ビット。単体では意味を持たないので、印を付けて持ち回る。
-      emit(dst, node('bin', { op: base === 'smulh' ? 'smulh' : 'umulh', a: A(), b: B() }));
+      // A distinct physical source retains the captured value even if writing
+      // the high half destroys one of the source expression's dependencies.
+      // Pin its own reaching definition instead of substituting a stale input.
+      const retained = [];
+      const highOperand = (op, value) => {
+        if (base !== 'smulh' || op?.k !== 'reg' || op.cls !== 'gp' || op.bits !== 64 ||
+            op.shift || !dst || dst === 'zr') return value;
+        const key = regKeyOf(op);
+        if (!key || key === 'zr' || key === dst || value?.k === 'reg' || nodeDef.get(value)?.reg !== key ||
+            !dependsOnRegOrCall(value, dst)) return value;
+        const effects = new Set();
+        let unproven = false;
+        let hasInlineEffect = false;
+        const retainEffect = (producer) => {
+          const origin = nodeDef.get(producer);
+          if (!origin || (producer.k === 'mem' && producer.row != null && producer.row !== origin.row)) {
+            unproven = true;
+          } else effects.add(producer);
+        };
+        walk(value, n => {
+          if (n.k === 'mem' || n.k === 'call') {
+            hasInlineEffect = true;
+            retainEffect(n);
+          }
+          if (n.k === 'reg' && (n.prevDef || n.cutDef)) {
+            // A store may seal an earlier load in a real carrier, and a call
+            // result saved into another register still carries that exact
+            // completed call value after caller-saved registers are clobbered.
+            if (!n.cutDef && ((!n.clobberedReg && n.prevDef?.k === 'mem') ||
+                (n.clobberedReg !== n.reg && n.prevDef?.k === 'call'))) {
+              retainEffect(n.prevDef);
+            } else {
+              unproven = true;
+            }
+          }
+        });
+        if (unproven) return value;
+        const snapshot = regNode(key, row);
+        snapshot.prevDef = value;
+        snapshot.clobberedReg = dst;
+        snapshot.highProductSnapshot = true;
+        if (effects.size) {
+          // Direct exact 64-bit loads/calls and pure 64-bit arithmetic whose
+          // only effectful dependencies are already sealed in live registers
+          // are materialized once in `key` and safe to reference twice.
+          if ((value.k === 'mem' && value.size === 8) || value.k === 'call' ||
+              (!hasInlineEffect && value.k === 'bin' && (value.bits || 64) === 64)) {
+            snapshot.highProductPinnedCarrier = true;
+          }
+          highProductPinnedDefs.add(value);
+          for (const producer of effects) highProductPinnedDefs.add(producer);
+          retained.push([key, snapshot]);
+        }
+        return snapshot;
+      };
+      emit(dst, node('bin', { op: base === 'smulh' ? 'smulh' : 'umulh',
+        a: highOperand(insn.ops[1], A()), b: highOperand(insn.ops[2], B()) }));
+      // SMULH did not write these source registers. Keep their original
+      // producer attached even when an overwritten address dependency would
+      // otherwise evict a load and discard its provenance.
+      for (const [key, snapshot] of retained) regs.set(key, snapshot);
     } else if (base === 'sxtb' || base === 'sxth' || base === 'sxtw' ||
                base === 'uxtb' || base === 'uxth' || base === 'uxtw') {
       const map = { sxtb: 'sxt8', sxth: 'sxt16', sxtw: 'sxt32', uxtb: 'uxt8', uxth: 'uxt16', uxtw: 'uxt32' };
@@ -1185,7 +1249,7 @@ export function buildValues(model, opts) {
   for (const insn of insns) if (insn.address != null) rowAddress.set(insn.row, insn.address);
 
   return {
-    reads, defs, memWrites, returns, nodeDef, rowAddress, joins,
+    reads, defs, memWrites, returns, nodeDef, rowAddress, joins, highProductPinnedDefs,
     /** その行に入る時点での reg の値。 */
     at(row, reg) {
       const s = reads.get(row);
@@ -1562,11 +1626,57 @@ function unwrapShift(n) {
   return shift > 0n ? { inner, shift } : null;
 }
 
+function directPositiveSignedHigh(n) {
+  if (!n || n.k !== 'bin' || n.op !== 'smulh' || (n.bits || 64) !== 64) return null;
+  const hi = magicHigh(n);
+  return hi && hi.m > 0n && hi.m < (1n << 63n) ? hi : null;
+}
+
+function plainIntegerLeaf(n) {
+  return (n?.k === 'arg' || n?.k === 'reg') &&
+    !n.prevDef && !n.cutDef && !n.clobberedReg && !n.highProductSnapshot;
+}
+
+function stableSignedDividend(n) {
+  return plainIntegerLeaf(n) || (n?.k === 'reg' && n.highProductSnapshot &&
+    n.highProductPinnedCarrier && !n.cutDef);
+}
+
+function stableNonnegativeSignedDividend(n) {
+  if (n?.k !== 'bin' || (n.bits || 64) !== 64) return false;
+  const stableInput = x => x?.k === 'arg' && plainIntegerLeaf(x);
+  const a = constOf(n.a), b = constOf(n.b);
+  const maskOK = mask => mask != null && mask >= 0n && mask <= 0x7fffffffffffffffn;
+  // A 64-bit AND with a cleared top bit, or a nonzero full-width
+  // logical right shift, is nonnegative without inspecting the argument.
+  if (n.op === 'and') return (stableInput(n.a) && maskOK(b)) || (stableInput(n.b) && maskOK(a));
+  return n.op === 'shr' && stableInput(n.a) && b != null && b >= 1n && b <= 63n;
+}
+
 /** 符号直しの付かない、素の「掛けてずらす」割り算。 */
 function soloMagic(n) {
   if (!n || n.k !== 'bin') return null;
-  // A signed arithmetic shift is a floor quotient, not a truncating C division.
-  // Preserve it until signFix sees the actual matching correction instruction.
+  // An arithmetic shift is floor division; it only agrees with truncation
+  // here when the full signed dividend is proven nonnegative by UXTW.
+  if (n.op === 'sar') {
+    const u = (n.bits || 64) === 64 ? unwrapShift(n) : null;
+    const hi = u && directPositiveSignedHigh(u.inner);
+    if (!hi) return null;
+    // An eager rewrite may make both the quotient and a later correction
+    // use the same dividend. Only re-read stable named storage; never
+    // expand a load, call, register cut, or other hidden producer.
+    if (hi.n?.k === 'un' && hi.n.op === 'uxt32') {
+      if (!plainIntegerLeaf(stripPatternUxt32(hi.n.a))) return null;
+      return asMagicDivision(u.inner, u.shift, 'sdiv');
+    }
+    if (stableNonnegativeSignedDividend(hi.n)) return asMagicDivision(u.inner, u.shift, 'sdiv');
+    if (!stableSignedDividend(hi.n)) return null;
+    const div = asMagicDivision(u.inner, u.shift, 'sdiv');
+    if (!div) return null;
+    // The proven reciprocal rounds down one more than truncation on every
+    // negative input, including exact negative multiples of the divisor.
+    return bin('sub', div, bin('shr', hi.n, constNode(63n), 64), 64);
+  }
   if (n.op !== 'shr') return null;
   const u = unwrapShift(n);
   if (!u) return null;
@@ -1577,6 +1687,82 @@ function soloMagic(n) {
   return asMagicDivision(u.inner, u.shift, 'udiv');
 }
 
+function boundedDiagnosticExtensions(n, all = false) {
+  let current = n, steps = 0;
+  while (current?.k === 'un' && (all ? /^(sxt|uxt)/.test(current.op) : current.op === 'uxt32')) {
+    if (steps++ >= MAX_NODES) return null;
+    current = current.a;
+  }
+  return current;
+}
+
+// Diagnostic classes describe retained expression shape, not permission
+// to evaluate a derived operand twice or to change its C arithmetic.
+function signedDivisionCarrierKind(n) {
+  if (n?.k === 'reg' && n.highProductSnapshot && n.highProductPinnedCarrier) return 'pinned-direct';
+  if (stableNonnegativeSignedDividend(n) || (n?.k === 'un' && n.op === 'uxt32' &&
+      plainIntegerLeaf(boundedDiagnosticExtensions(n.a)))) return 'known-nonnegative-pure';
+  const done = new Set(), active = new Set();
+  const isPure = x => {
+    if (!x || active.has(x) || x.prevDef || x.cutDef || x.clobberedReg) return false;
+    if (done.has(x)) return true;
+    if (done.size + active.size >= 32) return false;
+    if (x.k === 'const' || (x.k === 'arg' && plainIntegerLeaf(x))) {
+      done.add(x);
+      return true;
+    }
+    active.add(x);
+    let ok = false;
+    if (x.k === 'bin' && (x.bits || 64) === 64 &&
+        ['add', 'sub', 'mul', 'and', 'or', 'xor', 'shl', 'shr', 'sar'].includes(x.op)) {
+      ok = isPure(x.a) && isPure(x.b);
+    } else if (x.k === 'un' && ['sxt8', 'sxt16', 'sxt32', 'uxt8', 'uxt16', 'uxt32'].includes(x.op)) {
+      ok = isPure(x.a);
+    }
+    active.delete(x);
+    if (ok) done.add(x);
+    return ok;
+  };
+  return isPure(n) ? 'other-pure' : 'opaque/effectful';
+}
+
+// Optional diagnostic only: compare the historical direct signed shape on the
+// retained node, without marking it as a division or deciding what an input does.
+// The inferred literal only stays inside the matcher for correlation.
+export function diagnoseDirectSignedDivision(n) {
+  if (n?.k !== 'bin') return null;
+  const oldCandidate = shifted => {
+    if (shifted?.k !== 'bin' || shifted.op !== 'sar' || (shifted.bits || 64) !== 64) return null;
+    const unwrapped = unwrapShift(shifted);
+    const high = unwrapped && directPositiveSignedHigh(unwrapped.inner);
+    if (!high) return null;
+    const divisor = divisorFromMagic(high.m, unwrapped.shift, 64);
+    return divisor ? { ...unwrapped, high, divisor } : null;
+  };
+  const roundOK = candidate => asMagicDivision(candidate.inner, candidate.shift, 'sdiv') != null;
+  if (n.op === 'sar') {
+    const d = oldCandidate(n);
+    if (!d || !boundedDiagnosticExtensions(d.high.n) || soloMagic(n)) return null;
+    const reason = !roundOK(d) ? 'rounding-bound'
+      : d.high.n?.op === 'uxt32' ? 'nonnegative-derived'
+      : 'uncorrected-signed-floor';
+    return { divisor: d.divisor, reason, carrierKind: signedDivisionCarrierKind(d.high.n) };
+  }
+  if (n.op === 'add') {
+    for (const [rawShifted, rawSign] of [[n.a, n.b], [n.b, n.a]]) {
+      const shifted = boundedDiagnosticExtensions(rawShifted), sign = boundedDiagnosticExtensions(rawSign);
+      const d = oldCandidate(shifted);
+      if (!d || sign?.k !== 'bin' || sign.op !== 'shr' ||
+          ![31n, 63n].includes(constOf(sign.b)) ||
+          !same(d.inner, boundedDiagnosticExtensions(sign.a, true)) ||
+          signFix(rawShifted, rawSign, n.bits)) continue;
+      const reason = roundOK(d) ? 'correction-width-identity' : 'rounding-bound';
+      return { divisor: d.divisor, reason, carrierKind: signedDivisionCarrierKind(d.high.n) };
+    }
+  }
+  return null;
+}
+
 function stripPatternUxt32(n) {
   let cur = n;
   while (cur && cur.k === 'un' && cur.op === 'uxt32') cur = cur.a;
@@ -1585,6 +1771,42 @@ function stripPatternUxt32(n) {
 
 /** `(X >> s) + (X >>> 63)` の形なら、X を割り算として読み直す。 */
 function signFix(shifted, signBit, addBits) {
+  // These exact full-width subjects all have zero sign bit after a
+  // proved nonnegative dividend divided by a positive signed literal.
+  if ((addBits || 64) === 64 && shifted?.k === 'bin' && shifted.op === 'sdiv' &&
+      (shifted.bits || 64) === 64 && stableNonnegativeSignedDividend(shifted.a) &&
+      (constOf(shifted.b) || 0n) > 0n && constOf(shifted.b) <= 0x7fffffffffffffffn &&
+      signBit?.k === 'bin' && signBit.op === 'shr' && (signBit.bits || 64) === 64 &&
+      constOf(signBit.b) === 63n) {
+    const high = directPositiveSignedHigh(signBit.a);
+    if (signBit.a === shifted || signBit.a === shifted.a || high?.n === shifted.a) return shifted;
+  }
+  // A normalized full-width signed floor quotient already contains the
+  // negative adjustment. Cancel it only for the same captured sign bit.
+  if ((addBits || 64) === 64 && shifted?.k === 'bin' && shifted.op === 'sub' &&
+      (shifted.bits || 64) === 64 && signBit?.k === 'bin' && signBit.op === 'shr' &&
+      (signBit.bits || 64) === 64 && constOf(signBit.b) === 63n) {
+    const div = shifted.a, bias = shifted.b, d = constOf(shifted.a?.b);
+    if (div?.k === 'bin' && div.op === 'sdiv' && (div.bits || 64) === 64 &&
+        d != null && d >= 2n && d <= 0x7fffffffffffffffn && stableSignedDividend(div.a) &&
+        bias?.k === 'bin' && bias.op === 'shr' && (bias.bits || 64) === 64 &&
+        bias.a === div.a && constOf(bias.b) === 63n) {
+      const highWithSameSign = directPositiveSignedHigh(signBit.a);
+      if (signBit.a === div.a || signBit.a === shifted || highWithSameSign?.n === div.a) return div;
+    }
+  }
+  // The signed high product is already the floor when the reciprocal does
+  // not require an extra shift. Accept only correction from this exact,
+  // full-width high product and keep the same signed reciprocal proof.
+  if ((addBits || 64) === 64 && signBit?.k === 'bin' && signBit.op === 'shr' &&
+      (signBit.bits || 64) === 64 && constOf(signBit.b) === 63n && signBit.a === shifted) {
+    const high = directPositiveSignedHigh(shifted);
+    if (high && plainIntegerLeaf(high.n)) {
+      const div = asMagicDivision(shifted, 0n, 'sdiv');
+      if (div) return div;
+    }
+  }
+  const inputShifted = shifted, inputSignBit = signBit;
   shifted = stripPatternUxt32(shifted);
   signBit = stripPatternUxt32(signBit);
   // A register cut for size still holds its definition; keep width conversions intact.
@@ -1632,7 +1854,14 @@ function signFix(shifted, signBit, addBits) {
   const sameShiftSign = shifted.op === 'sar' &&
     (shifted.bits || 64) === (signBit.bits || 64) &&
     same(shifted, signBit.a);
-  if (!same(inner, signBit.a) && !sameShiftSign) return null;
+  // With a positive signed multiplier, the high half's sign is exactly
+  // the original signed dividend's sign. Accept that same full-width
+  // dividend as the correction source, but not a W alias or an add-self.
+  const hi = shifted === inputShifted && signBit === inputSignBit &&
+    shifted.a === inner && (addBits || 64) === 64 && (shifted.bits || 64) === 64 &&
+    (signBit.bits || 64) === 64 && w === 63n ? directPositiveSignedHigh(inner) : null;
+  const sameDividendSign = hi != null && hi.n === signBit.a;
+  if (!same(inner, signBit.a) && !sameShiftSign && !sameDividendSign) return null;
 
   const product = w === 63n && shift >= 32n && shift <= 63n ? magicProduct(inner) : null;
   if (product && product.m >= -0x80000000n && product.m < 0n
@@ -1712,6 +1941,10 @@ function asMagicDivision(inner, shift, op) {
   }
   const hi = magicHigh(core);
   if (hi) {
+    // New full-width snapshots only admit the direct signed path below,
+    // whose width and rounding are proved. Do not extend the weaker
+    // unsigned or add-self recognizers to a previously unreachable shape.
+    if (hi.n?.highProductSnapshot && (kind !== 'sdiv' || plusSelf || core.op !== 'smulh')) return null;
     let m = hi.m;
     if (plusSelf || kind === 'udiv') {
       // 補正つき・または符号なし umulh ＝ 魔法数は符号なしで読む
