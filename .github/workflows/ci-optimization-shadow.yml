@@ -4,6 +4,13 @@ on:
   pull_request:
     paths:
       - 'tools/ci/**'
+      - 'tools/decompiler/quality/**'
+      - 'tools/decompiler/corpus/**'
+      - 'tools/fetch-large-fixtures.mjs'
+      - 'scripts/build-wasm.mjs'
+      - 'scripts/run-cpp-native-tests.mjs'
+      - 'tools/validation/run-registry.mjs'
+      - 'tools/validation/registry-timings.json'
       - 'tests/ci/ci-cache-contract.test.mjs'
       - 'tests/ci/ci-input-manifest.test.mjs'
       - 'tests/ci/ci-signed-receipt.test.mjs'
