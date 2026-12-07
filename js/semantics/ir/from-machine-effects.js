@@ -1120,10 +1120,6 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
         emitUnknownEffects(effect, 'branch-target-cardinality', ['control'], { control, rawTargets });
         return;
       }
-      if (rawTargets.length !== 1) {
-        emitUnknownEffects(effect, 'branch-target-not-single', ['control'], { control });
-        return;
-      }
       const targets = rawTargets.map((target, index) => ensureControlTargetBlock(target, `branch-${index}`));
       const nodeId = nodeIdFor(effect, 'branch-control');
       addNode({
@@ -1151,7 +1147,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
       const conditionId = resolveControlCondition(effect, control.condition);
       if (rawTargets.length < 2) {
         if (control.fallthrough != null) rawTargets.push(control.fallthrough);
-        else if (rawTargets.length < 2) rawTargets.push({ kind: 'fallthrough-continuation', instructionId: bundle.instructionId });
+        else rawTargets.push({ kind: 'fallthrough-continuation', instructionId: bundle.instructionId });
       }
       if (!conditionId || rawTargets.length !== 2) {
         emitUnknownEffects(effect, 'conditional-branch-not-fully-representable', ['control'], { control });

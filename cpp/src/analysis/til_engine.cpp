@@ -281,6 +281,9 @@ bool lookup_symbol_in_slot_with_flags(
   if (lookup_symbol_in_slot(slot_id, sym, len, out_rec)) {
     return true;
   }
+  if ((eff_flags & HEX_TIL_LOOKUP_RAW_ONLY) != 0u) {
+    return false;
+  }
 
   // Stage 2: Mangled Darwin prefix normalization (__Z -> _Z, ___Z -> _Z, _$s -> $s, _$S -> $S)
   if (is_mangled_prefix(sym, len)) {
