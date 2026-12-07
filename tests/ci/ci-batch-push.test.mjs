@@ -162,6 +162,7 @@ test('batch-push preserves the net effect of an ordered replay stack, including 
       assert.equal(first.coalescedCommits.length, 2);
       git(['fetch', 'origin'], work);
       assert.equal(runBatchPush(config).status, 'noop');
+      assert.equal(runBatchPush({...config,sources:['agent/stack^','agent/stack']}).status, 'noop');
       git(['checkout', 'agent/stack'], work);
       const third = edit('later.txt', 'later\n', 'stack third');
       git(['checkout', 'feat/pr'], work);
