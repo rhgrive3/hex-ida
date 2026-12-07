@@ -1690,7 +1690,7 @@ struct LoweringCtx {
       // Preserve a typed call when float/128-bit args are passed, because
       // CPrinter emits unprototyped extern declarations (`extern ret fn();`)
       // where default argument promotion would promote float -> double.
-      if ((has_f32_arg || has_wide128_arg) && !has_unknown_arg_type) {
+      if ((has_f32_arg || ((!site || !site->has_proto) && has_wide128_arg)) && !has_unknown_arg_type) {
         need_typed_unproto_cast = true;
       }
     }
