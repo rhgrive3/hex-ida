@@ -13,6 +13,8 @@
 // recompiled C (entry = linked weak symbol iv_dut).
 #define _GNU_SOURCE
 #include <signal.h>
+#include <errno.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,7 +83,8 @@ static uint32_t g_max_calls;
 static volatile uint32_t g_signo;
 static volatile uint64_t g_fault_addr, g_fault_pc;
 static volatile int g_status;  // 1 signal, 2 timeout, 3 call limit (4 = skipped: timeout budget)
-static volatile int g_in_dut;
+static volatile sig_atomic_t g_in_dut;
+static uint32_t g_timeout_ms;
 
 static uint8_t *g_plan;
 static size_t g_plan_len, g_plan_off;
@@ -174,7 +177,10 @@ void iv_ext_record(uint64_t id, uint8_t *frame) {
 
 static void on_signal(int sig, siginfo_t *si, void *ctxp) {
   ucontext_t *uc = (ucontext_t *)ctxp;
-  if (!g_in_dut) _exit(71);
+  if (!g_in_dut) {
+    if (sig == SIGALRM) return;  // late expiration outside a completed vector
+    _exit(71);
+  }
   g_signo = (uint32_t)sig;
   g_fault_addr = (uint64_t)(uintptr_t)si->si_addr;
   g_fault_pc = uc->uc_mcontext.pc;
@@ -183,17 +189,44 @@ static void on_signal(int sig, siginfo_t *si, void *ctxp) {
   uc->uc_mcontext.pc = (uint64_t)(uintptr_t)&iv_recover;
 }
 
+// Invoked only after the assembly trampoline saved its recovery SP.
+// Both the normal and recovery exits call iv_finish_timer before restoring
+// the harness registers. No stale timer can escape into the next vector.
+void iv_arm_timer(void) {
+  struct itimerval it = {{0, 0}, {g_timeout_ms / 1000, (g_timeout_ms % 1000) * 1000}};
+  g_in_dut = 1;
+  if (setitimer(ITIMER_REAL, &it, 0)) die("arm timer failed");
+}
+
+void iv_finish_timer(void) {
+  sigset_t set, old;
+  sigemptyset(&set);
+  sigaddset(&set, SIGALRM);
+  if (sigprocmask(SIG_BLOCK, &set, &old)) die("block timer signal failed");
+  g_in_dut = 0;
+  struct itimerval off = {{0, 0}, {0, 0}};
+  if (setitimer(ITIMER_REAL, &off, 0)) die("disarm timer failed");
+  struct timespec zero = {0, 0};
+  int pending;
+  do {
+    pending = sigtimedwait(&set, 0, &zero);
+  } while (pending == SIGALRM || (pending < 0 && errno == EINTR));
+  if (pending < 0 && errno != EAGAIN) die("drain timer failed");
+  if (sigprocmask(SIG_SETMASK, &old, 0)) die("restore signal mask failed");
+}
+
 static void install_handlers(void) {
   static uint8_t altstack[1 << 16];
   stack_t ss = {.ss_sp = altstack, .ss_size = sizeof(altstack), .ss_flags = 0};
-  sigaltstack(&ss, 0);
+  if (sigaltstack(&ss, 0)) die("alternate signal stack failed");
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = on_signal;
-  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigemptyset(&sa.sa_mask);
   const int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGALRM, SIGUSR1, SIGABRT, SIGSYS};
-  for (unsigned i = 0; i < sizeof(sigs) / sizeof(sigs[0]); ++i) sigaction(sigs[i], &sa, 0);
+  for (unsigned i = 0; i < sizeof(sigs) / sizeof(sigs[0]); ++i)
+    if (sigaction(sigs[i], &sa, 0)) die("signal handler installation failed");
 }
 
 static void reset_images(uint64_t seed) {
@@ -239,7 +272,7 @@ int main(int argc, char **argv) {
   g_ext_base = take64();
   g_ext_stride = (uint32_t)take64();
   uint64_t entry = take64();
-  uint32_t timeout_ms = (uint32_t)take64();
+  g_timeout_ms = (uint32_t)take64();
   g_max_calls = (uint32_t)take64();
   // Timeout budget (0 = unlimited): after this many timed-out vectors the
   // remaining vectors are not run and are reported with status 4. A program
@@ -322,13 +355,7 @@ int main(int argc, char **argv) {
       out(&outr, sizeof(outr));
       continue;
     }
-    struct itimerval it = {{0, 0}, {timeout_ms / 1000, (timeout_ms % 1000) * 1000}};
-    setitimer(ITIMER_REAL, &it, 0);
-    g_in_dut = 1;
     int rc = iv_call(&in, &outr, entry_override ? entry_override : entry);
-    g_in_dut = 0;
-    struct itimerval off = {{0, 0}, {0, 0}};
-    setitimer(ITIMER_REAL, &off, 0);
     uint32_t status = rc == 0 ? 0u : (uint32_t)(g_status ? g_status : 1);
     if (rc == 0 && g_status == 3) status = 3;
     if (status == 2) ntimeouts++;

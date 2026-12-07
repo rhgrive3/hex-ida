@@ -38,6 +38,9 @@ iv_call:
         mov     x9, sp
         adrp    x10, iv_g_sp
         str     x9, [x10, :lo12:iv_g_sp]
+        str     x0, [sp, #168]
+        bl      iv_arm_timer
+        ldr     x0, [sp, #168]
         add     x9, x0, #272
         ldp     q0, q1, [x9, #0]
         ldp     q2, q3, [x9, #32]
@@ -140,6 +143,9 @@ iv_recover:
 iv_call_epilogue:
         msr     fpcr, xzr
         msr     fpsr, xzr
+        str     x0, [sp, #168]
+        bl      iv_finish_timer
+        ldr     x0, [sp, #168]
         ldr     x18, [sp, #160]
         ldp     x19, x20, [sp, #0]
         ldp     x21, x22, [sp, #16]

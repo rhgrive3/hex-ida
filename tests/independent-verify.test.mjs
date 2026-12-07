@@ -252,3 +252,10 @@ test('adversarial bridge deadlines, worker initialization and fixture inventory'
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
 });
+
+
+test('adversarial timer recovery keeps following vectors independent', () => {
+  const probe = spawnSync('python3', ['-B', '-c', "from pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom iv import abi,verify\nfrom iv.subject import build_from_asm\nfrom iv.plan import Plan,Vector,Regs\nwith TemporaryDirectory() as d:\n    root=Path(d)\n    subject=build_from_asm(\"timer\",\"cbz x0, 1f\\n0: b 0b\\n1: ret\",abi.Proto(\"u64\",[\"u64\"]),root/\"subject\")\n    vecs=[]\n    for i in range(8):\n        r=Regs();r.x[0]=i%2;vecs.append(Vector(r,i+1))\n    plan=Plan(subject.images,subject.ext_kinds(),vecs,entry=subject.entry,timeout_ms=50)\n    results,_=verify.execute(verify.original_exe(str(root/\"build\")),plan,root,\"timer\")\n    assert [r.status for r in results]==[0,2]*4,[r.status for r in results]\n"], { cwd: TOOL, encoding: 'utf8', timeout: 60_000 });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+});
