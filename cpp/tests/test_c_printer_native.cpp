@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #include "../src/decompiler/ir/c_ast.hpp"
 #include "../src/decompiler/ir/c_printer.hpp"
@@ -716,6 +717,49 @@ static void test_call_extern_chained_cast_and_global_local_filters() {
 }
 
 
+
+static void test_call_extern_uses_printed_statement_depth() {
+  for (const uint32_t depth : {47u, 48u, 63u, 80u}) {
+    static uint8_t buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(buf, sizeof(buf));
+    CAstBuilder b(&arena);
+    constexpr uint64_t kCallAddr = 0x60010ULL;
+    constexpr uint32_t kCallBlock = 3u;
+    const CType fn_ty = b.make_func_ptr_type(CType::u(64u), nullptr, 0u);
+    CExpr* symbol = b.make_var("sub_6000", CType::u(64u), kCallAddr, kCallBlock);
+    CExpr* cast = b.make_cast(fn_ty, symbol, kCallAddr, kCallBlock);
+    cast->flags |= kCExprFlagKeepCast;
+    CExpr* call = b.make_indirect_call(cast, nullptr, 0u, CType::u(64u), kCallAddr, kCallBlock);
+    CStmt* stmt = b.make_expr_stmt(call, kCallAddr, kCallBlock);
+    CExpr* cond = b.make_const_int(1);
+    for (uint32_t j = 0u; j < depth; ++j) {
+      stmt = b.make_while(cond, b.make_block(&stmt, 1u));
+      assert(stmt);
+    }
+    CFuncAst fn{};
+    fn.name = "deep_call";
+    fn.ret_type = CType::void_t();
+    fn.body = b.make_block(&stmt, 1u, 0x60000ULL, 0u);
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    opts.emit_stdint_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    const char* symbol_decl = "extern uint64_t sub_6000();";
+    const char* decl = std::strstr(pr.text, symbol_decl);
+    assert(decl && !std::strstr(decl + std::strlen(symbol_decl), symbol_decl));
+    assert(!contains(pr.text, "depth limit"));
+    const uint32_t source_line = find_line_no(pr.text, "sub_6000)(");
+    assert(source_line && linemap_has(pr.linemap, pr.linemap_count, source_line, kCallAddr, kCallBlock));
+    const uint32_t decl_line = find_line_no(pr.text, symbol_decl);
+    assert(decl_line && !linemap_has(pr.linemap, pr.linemap_count, decl_line, kCallAddr, kCallBlock));
+    opts.emit_function_header = false;
+    const auto snippet = print_c_function(arena, fn, opts);
+    assert(snippet.ok && contains(snippet.text, "sub_6000)(") && !contains(snippet.text, symbol_decl));
+  }
+}
+
 static void test_non_c11_main_signature_renamed_and_valid_main_preserved() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -825,6 +869,7 @@ int main() {
   test_headers_math_stdbool_g_externs_and_trailing_label();
   test_index_and_field_preserve_pointer_casts();
   test_call_extern_chained_cast_and_global_local_filters();
+  test_call_extern_uses_printed_statement_depth();
   test_non_c11_main_signature_renamed_and_valid_main_preserved();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;

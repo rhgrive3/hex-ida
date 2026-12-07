@@ -184,19 +184,60 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, 
   }
 }
 
+// A source-level body already owns its braces. Its AST block is a list
+// wrapper, not another printed statement. Share this with the body emitter.
+template <typename Visit>
+static void for_each_printed_body_stmt(const CStmt* body, Visit visit) {
+  if (!body) return;
+  if (body->kind != CSTMT_BLOCK) {
+    visit(body, true);
+    return;
+  }
+  for (uint32_t i = 0u; body->stmts && i < body->stmt_count; ++i) {
+    if (!visit(body->stmts[i], i + 1u == body->stmt_count)) break;
+  }
+}
+
 static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
                                      const CStmt* s, uint32_t depth) {
-  if (!s || depth >= CallExternSet::kMaxDepth) return;
+  if (!s || depth >= kMaxPrintDepth) return;
   collect_call_extern_expr(set, guard, func, s->cond, 0u);
   collect_call_extern_expr(set, guard, func, s->expr, 0u);
   collect_call_extern_expr(set, guard, func, s->rhs, 0u);
-  for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) {
-    collect_call_extern_stmt(set, guard, func, s->stmts[i], depth + 1u);
-  }
-  collect_call_extern_stmt(set, guard, func, s->body, depth + 1u);
-  collect_call_extern_stmt(set, guard, func, s->else_body, depth + 1u);
-  for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) {
-    collect_call_extern_stmt(set, guard, func, s->cases[i].body, depth + 1u);
+  const auto visit = [&](const CStmt* child, bool) {
+    collect_call_extern_stmt(set, guard, func, child, depth + 1u);
+    return true;
+  };
+  switch (s->kind) {
+    case CSTMT_BLOCK:
+      // Unlike an implicit body wrapper, a printed standalone block adds depth.
+      for_each_printed_body_stmt(s, visit);
+      break;
+    case CSTMT_IF:
+      for_each_printed_body_stmt(s->body, visit);
+      for_each_printed_body_stmt(s->else_body, visit);
+      break;
+    case CSTMT_WHILE:
+    case CSTMT_DO_WHILE:
+      for_each_printed_body_stmt(s->body, visit);
+      break;
+    case CSTMT_FOR:
+      // The initializer is an inline expression/assignment, not a body list.
+      if (const auto* init = s->else_body) {
+        if (init->kind == CSTMT_ASSIGN || init->kind == CSTMT_EXPR) visit(init, true);
+      }
+      for_each_printed_body_stmt(s->body, visit);
+      break;
+    case CSTMT_SWITCH:
+      for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) {
+        for_each_printed_body_stmt(s->cases[i].body, visit);
+      }
+      break;
+    case CSTMT_LABEL:
+      visit(s->body, true);
+      break;
+    default:
+      break;
   }
 }
 
@@ -1148,16 +1189,10 @@ class CPrinter {
       emit_ch('\n');
     }
 
-    if (func.body) {
-      if (func.body->kind == CSTMT_BLOCK) {
-        for (uint32_t i = 0u; i < func.body->stmt_count; ++i) {
-          emit_stmt(func.body->stmts[i], body_indent, 0u, i + 1u == func.body->stmt_count);
-          if (oom_ || truncated_) break;
-        }
-      } else {
-        emit_stmt(func.body, body_indent, 0u, true);
-      }
-    }
+    for_each_printed_body_stmt(func.body, [&](const CStmt* stmt, bool last) {
+      emit_stmt(stmt, body_indent, 0u, last);
+      return !oom_ && !truncated_;
+    });
 
     if (opts_.emit_function_header) {
       emit_c("}\n");
@@ -1198,7 +1233,10 @@ class CPrinter {
     for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
       collect_call_extern_expr(set, call_guard, func, func.locals[i].init, 0u);
     }
-    collect_call_extern_stmt(set, call_guard, func, func.body, 0u);
+    for_each_printed_body_stmt(func.body, [&](const CStmt* stmt, bool) {
+      collect_call_extern_stmt(set, call_guard, func, stmt, 0u);
+      return true;
+    });
     for (uint32_t i = 0u; i < set.count; ++i) {
       emit_c("extern uint64_t ");
       emit_sv(set.names[i]);
@@ -1919,14 +1957,10 @@ class CPrinter {
   }
 
   void emit_block_body(const CStmt* body, uint32_t indent, uint32_t depth) {
-    if (!body) return;
-    if (body->kind == CSTMT_BLOCK) {
-      for (uint32_t i = 0u; i < body->stmt_count; ++i) {
-        emit_stmt(body->stmts[i], indent, depth + 1u, i + 1u == body->stmt_count);
-      }
-    } else {
-      emit_stmt(body, indent, depth + 1u, true);
-    }
+    for_each_printed_body_stmt(body, [&](const CStmt* stmt, bool last) {
+      emit_stmt(stmt, indent, depth + 1u, last);
+      return !oom_ && !truncated_;
+    });
   }
 
   void emit_for_init(const CStmt* init, uint32_t depth) {
