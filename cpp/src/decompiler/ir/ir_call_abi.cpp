@@ -193,7 +193,14 @@ void materialize_call_abi(
     b.stack_offset = a.stack_offset;
     b.bits = a.bits;
     b.bytes = a.bytes;
-    b.is_variadic_anonymous = a.variadic_anonymous;
+    // Some classifiers use variadic_anonymous to describe Darwin's forced
+    // stack slots. Source-level anonymous status also follows the prototype
+    // on AAPCS64, where the same operands can occupy GP/FP registers.
+    const bool explicit_anonymous = proto.variadic && proto.args && a.index >= 0 &&
+        static_cast<uint32_t>(a.index) < proto.arg_count &&
+        (proto.args[a.index].variadic_param ||
+         (proto.fixed_param_count >= 0 && a.index >= proto.fixed_param_count));
+    b.is_variadic_anonymous = a.variadic_anonymous || explicit_anonymous;
     b.is_compact_darwin_slot = a.compact_darwin_slot;
     b.extension = a.extension;
     b.swift_role = a.swift_role;

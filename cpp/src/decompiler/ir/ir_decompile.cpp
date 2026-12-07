@@ -726,7 +726,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       effective_til = til_copy;
     }
 
-    meta_count = build_type_call_site_meta(table, callee_names, metas, table.count, callee_name_lens);
+    meta_count = build_type_call_site_meta(table, callee_names, metas, table.count, callee_name_lens, table.count);
     for (uint32_t i = 0u; i < meta_count; ++i) {
       const SsaCallSite& s = table.sites[i];
       if (!s.has_proto) continue;

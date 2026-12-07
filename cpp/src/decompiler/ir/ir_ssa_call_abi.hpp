@@ -145,6 +145,7 @@ HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaC
 // Returns the number of entries written (<= out_cap).
 uint32_t build_type_call_site_meta(const SsaCallAbiTable& table, const char* const* callee_names,
                                    IrCallSiteMeta* out, uint32_t out_cap,
-                                   const uint32_t* callee_name_lens = nullptr);
+                                   const uint32_t* callee_name_lens = nullptr,
+                                   uint32_t callee_name_lens_count = 0u);
 
 }  // namespace hex::decompiler::ir

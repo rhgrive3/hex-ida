@@ -62,6 +62,10 @@ int main() {
     assert(!resolve_known_library_call_proto("j0f", &proto, arg_buf, 16u));
     assert(resolve_known_library_call_proto("plt.j0f", &proto, arg_buf, 16u));
     assert(proto.arg_count == 1u && proto.args[0].bits == 32u);
+    assert(resolve_known_library_call_proto("j0f", &proto, arg_buf, 16u, true));
+    assert(proto.arg_count == 1u && proto.args[0].bits == 32u);
+    assert(resolve_known_library_call_proto("lgammaf_r", &proto, arg_buf, 16u, true));
+    assert(proto.arg_count == 2u && std::strcmp(proto.args[1].type_name, "int *") == 0);
   }
 
   // 3) Negative tests: unknown sub_* or user symbols must NEVER fabricate a prototype

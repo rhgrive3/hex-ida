@@ -1328,6 +1328,31 @@ function parseElf64SectionsAndSyms(fileBytes) {
   return info;
 }
 
+// Authenticate the ordinary ELF PLT tail against its actual JUMP_SLOT
+// relocation. A user-defined function with the same spelling is not evidence.
+function hasVerifiedElfPltImport(fileBytes, target, name) {
+  const info = parseElf64SectionsAndSyms(fileBytes);
+  if (!info || fileBytes[18] !== 183 || fileBytes[19] !== 0) return false;
+  const sec = info.secs.find(s => (s.flags & 4n) !== 0n &&
+    target >= s.addr && target + 16n <= s.addr + s.size && /^\.plt(?:\.|$)/.test(s.name));
+  if (!sec || sec.type !== 1 || (target & 3n) !== 0n) return false;
+  const offset = Number(sec.offset + target - sec.addr);
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset + 16 > fileBytes.length) return false;
+  const dv = new DataView(fileBytes.buffer, fileBytes.byteOffset + offset, 16);
+  const a = dv.getUint32(0, true), l = dv.getUint32(4, true);
+  const add = dv.getUint32(8, true), br = dv.getUint32(12, true);
+  if (((a & 0x9f00001f) >>> 0) !== 0x90000010 ||
+      ((l & 0xffc003ff) >>> 0) !== 0xf9400211 ||
+      ((add & 0xffc003ff) >>> 0) !== 0x91000210 || br !== 0xd61f0220) return false;
+  let pageImm = ((a >>> 29) & 3) | (((a >>> 5) & 0x7ffff) << 2);
+  if (pageImm & 0x100000) pageImm -= 0x200000;
+  const loadOff = ((l >>> 10) & 0xfff) * 8;
+  if (((add >>> 10) & 0xfff) !== loadOff) return false;
+  const slot = (target & ~0xfffn) + BigInt(pageImm) * 4096n + BigInt(loadOff);
+  const reloc = info.symbolRelocs.get(slot);
+  return reloc?.type === 1026 && reloc.name === name;
+}
+
 const NORMALIZED_SECTIONS_CACHE = new WeakMap();
 const HEX_BYTE_LUT = Array.from({ length: 256 }, (_, b) => `0x${b.toString(16).padStart(2, '0')}`);
 
@@ -7433,7 +7458,9 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
                 }
               }
               if (totalArgs === 0 || kindsPtr) {
-                ex.hex_engine_user_ctx_add_call_proto(target, totalArgs, 9, 2, kindsPtr, totalArgs);
+                const verifiedImport = /^(?:lgammaf_r|[jy][01]f)$/.test(baseSym) &&
+                  hasVerifiedElfPltImport(fileBytes, target, baseSym);
+                ex.hex_engine_user_ctx_add_call_proto(target, totalArgs, 9, verifiedImport ? 6 : 2, kindsPtr, totalArgs);
                 userCtxState.dirty = true;
               }
             }

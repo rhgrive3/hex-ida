@@ -227,6 +227,7 @@ char *func_strdup_upper(const char *s) {
 
     // Both paths return the malloc result (NULL on failure is that same value).
     assertReturnsMallocOrNull(code, mallocVar);
+    assertMallocPathsExecute(code, tmp);
 
     assertAllGotoTargetsDefined(code, 'func_strdup_upper');
   } finally {
@@ -234,6 +235,44 @@ char *func_strdup_upper(const char *s) {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// Run the emitted function itself with deterministic malloc outcomes. A
+// successful allocation must return exactly its address, not merely any
+// value allowed by a textual return/phi matcher. GNU ld's --wrap leaves the
+// generated declaration and body unchanged.
+function assertMallocPathsExecute(code, tmp) {
+  assert.ok(CC, 'a host C compiler is required for allocation-path verification');
+  const caller = path.join(tmp, 'generated-caller.c');
+  const driver = path.join(tmp, 'malloc-driver.c');
+  const exe = path.join(tmp, 'malloc-paths');
+  fs.writeFileSync(caller, '#include <stdint.h>\n' + code + `
+extern void hex_test_outcome(int);
+extern uintptr_t hex_test_address(void);
+int main(void) {
+  char input[] = "aBc";
+  hex_test_outcome(1);
+  if ((uintptr_t)func_strdup_upper(input) != hex_test_address()) return 1;
+  hex_test_outcome(0);
+  if ((uintptr_t)func_strdup_upper(input) != 0) return 2;
+  return 0;
+}
+`, 'utf8');
+  fs.writeFileSync(driver, `
+#include <stdint.h>
+#include <stddef.h>
+static unsigned char storage[64];
+static int succeed;
+void hex_test_outcome(int value) { succeed = value; }
+uintptr_t hex_test_address(void) { return (uintptr_t)storage; }
+void *__wrap_malloc(size_t n) {
+  if (n != 4) __builtin_trap();
+  return succeed ? storage : (void *)0;
+}
+`, 'utf8');
+  execFileSync(CC, ['-std=gnu11', '-O0', '-fno-builtin', '-Wno-int-conversion',
+    caller, driver, '-Wl,--wrap=malloc', '-o', exe], { stdio: 'pipe' });
+  execFileSync(exe, [], { timeout: 5000, stdio: 'pipe' });
+}
 
 function stripCComments(code) {
   return code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');

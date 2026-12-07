@@ -230,8 +230,10 @@ static void test_three_int_args(bool optimize) {
   long_name[180] = '\0';
   const char* long_names[] = {long_name};
   const uint32_t lengths[] = {180u};
-  CHECK(build_type_call_site_meta(b.table, long_names, meta, 2u, lengths) == 1u);
+  CHECK(build_type_call_site_meta(b.table, long_names, meta, 2u, lengths, 1u) == 1u);
   CHECK(meta[0].callee_name == long_name && meta[0].callee_name_len == 180u);
+  CHECK(build_type_call_site_meta(b.table, long_names, meta, 2u, lengths, 0u) == 1u);
+  CHECK(meta[0].callee_name == long_name && meta[0].callee_name_len == 0u);
 }
 
 // ---------------------------------------------------------------------------

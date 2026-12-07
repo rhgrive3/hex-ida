@@ -1651,7 +1651,8 @@ struct LoweringCtx {
         if (a.is_aggregate || a.is_variadic_anonymous ||
             (a.abi_class != Class::FP && a.abi_class != Class::INTEGER &&
              a.abi_class != Class::WIDE_INTEGER &&
-             !(a.abi_class == Class::POINTER && a.scalar_pointee != hex::decomp::ir::ScalarPointeeKind::NONE))) {
+             !(a.abi_class == Class::POINTER && a.bits == 64u &&
+               a.scalar_pointee != hex::decomp::ir::ScalarPointeeKind::NONE))) {
           known_scalar_proto = false;
           break;
         }
@@ -1961,10 +1962,25 @@ struct LoweringCtx {
         CExpr* v = arg_buf[i];
         if (!a.is_variadic_anonymous || !v || a.param_index != static_cast<int32_t>(i) || a.is_aggregate) continue;
         const bool integer = v->type.ptr_depth == 0u && (v->type.kind == CTYPE_INT || v->type.kind == CTYPE_UINT);
-        if (integer && (a.abi_class == Class::INTEGER || a.abi_class == Class::WIDE_INTEGER) &&
-            (a.bits == 32u || a.bits == 64u || a.bits == 128u) && v->type.width_bits >= a.bits) {
-          const CType target = a.is_signed ? CType::i(static_cast<uint8_t>(a.bits)) : CType::u(static_cast<uint8_t>(a.bits));
-          arg_buf[i] = required_cast(target, v, ins.pc, ins.block);
+        if (a.abi_class == Class::INTEGER || a.abi_class == Class::WIDE_INTEGER) {
+          const uint32_t promoted_bits = a.bits < 32u ? 32u : a.bits;
+          const bool promoted_signed = a.bits < 32u || a.is_signed;
+          // An X-register constant may have a narrow inferred C literal type,
+          // although its defining instruction proves the full register value.
+          const uint32_t raw = follow_copies(insts, inst_count, site->arg_value_ids[i]);
+          const bool proven_x_const = raw < inst_count && insts[raw].op == OP_CONST &&
+              insts[raw].reg_class == REG_CLASS_GP && insts[raw].width == 64u &&
+              a.reg_count == 1u && a.regs[0].bank == hex::abi::RegBank::GP &&
+              promoted_bits <= 64u && v->kind == CEXPR_CONST_INT;
+          if (integer && (promoted_bits == 32u || promoted_bits == 64u || promoted_bits == 128u) &&
+              (v->type.width_bits >= a.bits || proven_x_const)) {
+            const CType target = promoted_signed ? CType::i(static_cast<uint8_t>(promoted_bits))
+                                                 : CType::u(static_cast<uint8_t>(promoted_bits));
+            arg_buf[i] = required_cast(target, v, ins.pc, ins.block);
+            if (arg_buf[i]) continue;
+          }
+          fail_closed_unproto_decl = true;
+          if (unknown_arg_count) ++*unknown_arg_count;
         }
       }
     }

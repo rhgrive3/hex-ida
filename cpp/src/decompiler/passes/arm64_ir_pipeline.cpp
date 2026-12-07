@@ -290,7 +290,8 @@ static bool resolve_user_ctx_call_proto(
   // Known C/POSIX/ObjC/Swift library signatures override caller-inferred prototypes.
   const char* sym = st->uctx->lookup_name(target);
   if (resolve_known_library_call_proto(
-          sym, out, st->arg_buf, static_cast<uint32_t>(HEX_USER_CTX_MAX_CALL_PROTO_ARGS))) {
+          sym, out, st->arg_buf, static_cast<uint32_t>(HEX_USER_CTX_MAX_CALL_PROTO_ARGS),
+          pe && (pe->proto_flags & 4u) != 0u)) {
     return true;
   }
 
@@ -433,7 +434,7 @@ bool resolve_known_library_call_proto(
     const char* sym_name,
     hex::abi::CallPrototype* out,
     hex::abi::TypeDesc* arg_buf,
-    uint32_t max_args) {
+    uint32_t max_args, bool verified_import) {
   if (!sym_name || sym_name[0] == '\0' || !out) return false;
   const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(sym_name);
   if (!ks) {
@@ -442,7 +443,7 @@ bool resolve_known_library_call_proto(
     else if (has_prefix_at(sym_name, 0u, "imp.", 4u)) off = 4u;
     else if (has_prefix_at(sym_name, 0u, "plt.", 4u)) off = 4u;
     else if (has_prefix_at(sym_name, 0u, "__imp_", 6u)) off = 6u;
-    if (!off) return false;
+    if (!off && !verified_import) return false;
     const char* name = sym_name + off;
     auto equals = [&](const char* expected, uint32_t len) {
       return has_prefix_at(name, 0u, expected, len) && name[len] == '\0';
