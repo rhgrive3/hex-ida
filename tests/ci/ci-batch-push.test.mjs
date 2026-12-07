@@ -35,6 +35,9 @@ function setupRepos() {
 
 test('batch-push refuses protected target branches and invalid configs', () => {
   assert.throws(() => validateBatchPushConfig({ branch: 'main', sources: ['a'] }), /protected/);
+  assert.throws(() => validateBatchPushConfig({ branch: 'foo/../main', sources: ['a'] }), /protected/);
+  assert.throws(() => validateBatchPushConfig({ branch: '--all', sources: ['a'] }), /protected/);
+  assert.throws(() => validateBatchPushConfig({ branch: 'feat/x', sources: ['a'], remote: '--delete' }), /invalid remote/);
   assert.throws(() => validateBatchPushConfig({ branch: 'feat/x', sources: [] }), /at least one/);
 });
 

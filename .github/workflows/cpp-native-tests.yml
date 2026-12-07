@@ -95,8 +95,8 @@ jobs:
           aarch64-linux-gnu-gcc --version
           qemu-aarch64 --version
 
-      - name: Restore read-only native ccache (PR)
-        if: steps.changes.outputs.run == 'true' && github.event_name == 'pull_request'
+      - name: Restore read-only native ccache (non-main-push)
+        if: steps.changes.outputs.run == 'true' && (github.event_name != 'push' || github.ref != 'refs/heads/main')
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/native-ccache
@@ -105,7 +105,7 @@ jobs:
             hex-ccache-native-ubuntu24-llvm18-
 
       - name: Restore & warm native ccache (main)
-        if: steps.changes.outputs.run == 'true' && github.event_name != 'pull_request'
+        if: steps.changes.outputs.run == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/native-ccache
@@ -183,7 +183,17 @@ jobs:
           aarch64-linux-gnu-gcc --version
           qemu-aarch64 --version
 
+      - name: Restore read-only sanitize ccache (non-main-push)
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/sanitize-ccache
+          key: hex-ccache-sanitize-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          restore-keys: |
+            hex-ccache-sanitize-ubuntu24-llvm18-
+
       - name: Restore & warm sanitize ccache (main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/sanitize-ccache

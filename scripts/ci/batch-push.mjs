@@ -27,23 +27,33 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const SKIP_CI_RE = /\[(?:skip ci|ci skip|no ci|skip actions)\]/i;
+const SKIP_CI_RE = /\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]|(?:^|\n)\s*skip-checks\s*:\s*true\b/i;
 
 export function validateBatchPushConfig(cfg) {
   if (!cfg || typeof cfg !== 'object') throw new Error('invalid config');
-  if (typeof cfg.branch !== 'string' || !/^[A-Za-z0-9._/-]+$/.test(cfg.branch) || cfg.branch === 'main' || cfg.branch === 'master') {
+  if (
+    typeof cfg.branch !== 'string'
+    || !/^[A-Za-z0-9._/-]+$/.test(cfg.branch)
+    || cfg.branch.startsWith('-')
+    || cfg.branch.startsWith('/')
+    || cfg.branch.endsWith('/')
+    || cfg.branch.endsWith('.lock')
+    || cfg.branch.includes('..')
+    || cfg.branch.includes('//')
+    || ['main', 'master', 'head'].includes(cfg.branch.toLowerCase())
+  ) {
     throw new Error(`refusing invalid or protected target branch: ${cfg.branch}`);
   }
   if (!Array.isArray(cfg.sources) || cfg.sources.length === 0) {
     throw new Error('at least one source ref is required');
   }
   for (const s of cfg.sources) {
-    if (typeof s !== 'string' || !/^[A-Za-z0-9._/^~-]+$/.test(s)) {
+    if (typeof s !== 'string' || !/^[A-Za-z0-9._/^~-]+$/.test(s) || s.startsWith('-') || s.includes('..')) {
       throw new Error(`invalid source ref: ${s}`);
     }
   }
   const remote = cfg.remote || 'origin';
-  if (!/^[A-Za-z0-9._-]+$/.test(remote)) throw new Error(`invalid remote: ${remote}`);
+  if (!/^[A-Za-z0-9._-]+$/.test(remote) || remote.startsWith('-')) throw new Error(`invalid remote: ${remote}`);
   return {
     branch: cfg.branch,
     sources: [...new Set(cfg.sources)],
@@ -117,6 +127,10 @@ export function collectPendingCommits({ repoRoot, baseRef, sources }) {
   const seen = new Set();
   const commits = [];
   for (const src of sources) {
+    const merges = mustGit(['rev-list', '--merges', `${baseRef}..${src}`], { cwd: repoRoot });
+    if (merges) {
+      throw new Error(`refusing merge commit(s) in ${src}: ${merges.split('\n')[0]}`);
+    }
     const revList = mustGit(['rev-list', '--reverse', `${baseRef}..${src}`], { cwd: repoRoot });
     if (!revList) continue;
     for (const sha of revList.split('\n').filter(Boolean)) {

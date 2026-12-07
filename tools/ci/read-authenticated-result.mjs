@@ -9,7 +9,7 @@ export function createGhReadOnlyClient(repository){
  if(!validRepo(repository))throw Error('invalid repository');
  const base='repos/'+repository+'/';
  const get=(p,maxBuffer)=>{
-  if(!p.startsWith(base)||!(/^(?:actions\/runs\/[0-9]+(?:\/attempts\/[0-9]+(?:\/jobs)?)?|contents\/\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml\?ref=[a-f0-9]{40}|actions\/artifacts\/[0-9]+(?:\/zip)?)$/.test(p.slice(base.length))))throw Error('unsupported read-only endpoint');
+  if(!p.startsWith(base)||!(/^(?:actions\/runs\/[0-9]+(?:\/attempts\/[0-9]+(?:\/jobs(?:\?per_page=100)?)?)?|contents\/\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml\?ref=[a-f0-9]{40}|actions\/artifacts\/[0-9]+(?:\/zip)?)$/.test(p.slice(base.length))))throw Error('unsupported read-only endpoint');
   const safeEnv={PATH:process.env.PATH||'/usr/bin:/bin',GH_HOST:'github.com'};
   if(process.env.GH_TOKEN)safeEnv.GH_TOKEN=process.env.GH_TOKEN;
   if(process.env.GITHUB_TOKEN)safeEnv.GITHUB_TOKEN=process.env.GITHUB_TOKEN;
