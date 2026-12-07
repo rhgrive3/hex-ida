@@ -56,6 +56,19 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
   let hitsCapped = false;
   let readFailures = 0;
   const uncoveredIntervals = [];
+  const recordFailedWindow = (target, begin, end) => {
+    uncoveredIntervals.push(Object.freeze({
+      region: target.region,
+      vmAddr: target.start + begin,
+      fileOffset: target.offset + begin,
+      begin,
+      end,
+    }));
+    target.pos = end;
+    target.resumed = false;
+    target.windowFailures = 0;
+    target.failedWindow = null;
+  };
   const retain = () => {
     ranked.sort((a, b) => b.score - a.score || a.row.text.length - b.row.text.length
       || (a.row.addr < b.row.addr ? -1 : a.row.addr > b.row.addr ? 1 : 0));
@@ -104,23 +117,16 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
         || toInteger(result.fileOffset) !== target.offset + left) {
         readFailures++;
         target.windowFailures = (target.windowFailures || 0) + 1;
-        if (target.windowFailures > MAX_WINDOW_RETRIES || remaining <= 0 || remainingReads <= 0) {
-          uncoveredIntervals.push(Object.freeze({
-            region: target.region,
-            vmAddr: target.start + begin,
-            fileOffset: target.offset + begin,
-            begin,
-            end,
-          }));
-          target.pos = end;
-          target.resumed = false;
-          target.windowFailures = 0;
+        target.failedWindow = { begin:windowStart, end };
+        if (target.windowFailures > MAX_WINDOW_RETRIES || remaining < length || remainingReads <= 0) {
+          recordFailedWindow(target, windowStart, end);
         }
         continue;
       }
       target.pos = end;
       target.resumed = false;
       target.windowFailures = 0;
+      target.failedWindow = null;
       examinedBytes += length;
       const start = target.start + left;
       // The decoder uses the existing UTF-8/UTF-16 literal rules. The bound on
@@ -150,6 +156,13 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       retain();
     }
     if (!advanced) break;
+  }
+  // Other regions may consume the retry budget after a failed read. Report
+  // the known gap separately from any never-attempted tail.
+  for (const target of targets) {
+    if (target.failedWindow) {
+      recordFailedWindow(target, target.failedWindow.begin, target.failedWindow.end);
+    }
   }
   const recoveredByAddr = new Map();
   for (const { row, clippedByBoundary } of ranked) {

@@ -54,7 +54,12 @@ function hasAffirmativeRestore(text) {
   const normalizedNegations = main.replace(NEGATED_PARENTHETICAL_RE, '$1 ');
   const majorClauses = normalizedNegations.split(/;+|\b(?:but|yet|however|whereas)\b/i);
   for (const major of majorClauses) {
-    const subClauses = major.split(/,(?!\s*(?:or|and|then)\b)/i);
+    // A presentation request with an embedded question owns its subordinate
+    // clauses, including comma-separated actions and parenthetical modifiers.
+    // A comma alone is not evidence of a new imperative in that scope.
+    const embeddedQuestion = /\b(?:show|display|report|list|preview|check|validate|verify|explain)\s+(?:me\s+)?(?:where|which|what|how|when|why|whether|who)\b/i;
+    const subClauses = embeddedQuestion.test(major.split(',')[0])
+      ? [major] : major.split(/,(?!\s*(?:or|and|then)\b)/i);
     for (const clause of subClauses) {
       if (NEGATED_INPUT.test(clause.replace(/\uFFFC/g, ' '))) continue;
       const action = INPUT.exec(clause);

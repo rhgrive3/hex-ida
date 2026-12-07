@@ -231,6 +231,7 @@ function programIndexComplete(program) {
 function completenessFor({ strings, program, shapes, metadata, cxxEvidence, goal }) {
   const reasons = [];
   if (strings?.complete !== true) reasons.push(strings?.truncationReason || 'strings-partial');
+  if (Reflect.get(strings ?? [], 'queryCoverage')?.uncoveredIntervals?.length) reasons.push('strings-read-failed');
   if (!programComplete(program)) reasons.push(program?.queryIncompleteReason || 'program-partial');
   if (shapes && shapes.complete !== true) reasons.push(shapes.incompleteReason || 'shapes-partial');
   if (metadata && metadata.complete === false && needsShapeEvidence(goal)) {

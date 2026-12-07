@@ -2,7 +2,7 @@ import { parseGoal } from '../js/goals.js';
 import { searchInvestigationStrings } from '../js/analysis/investigation-string-search.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InvestigationService, compiledPinGoalDigest } from '../js/analysis/investigation-service.js';
+import { InvestigationService, compiledPinGoalDigest, __investigationInternalsForTests } from '../js/analysis/investigation-service.js';
 import { compileGoal } from '../js/goalc.js';
 
 const textVa = 0x100010000n;
@@ -333,7 +333,8 @@ test('transient read failure retries resumed window with overlap and persistent 
   assert.equal(persistentAttempts, 2);
   assert.equal(failed.queryCoverage.readFailures, 2);
   assert.equal(failed.queryCoverage.uncoveredIntervals.length, 1);
-  assert.equal(failed.queryCoverage.uncoveredIntervals[0].begin, 40n);
+  assert.equal(failed.queryCoverage.uncoveredIntervals[0].begin, 0n);
+  assert.equal(failed.queryCoverage.uncoveredIntervals[0].vmAddr, map.vmAddr);
   assert.equal(failed.queryCoverage.uncoveredIntervals[0].end, 128n);
 });
 
@@ -378,4 +379,27 @@ test('attempted RTTI recovery without scan input reports incomplete evidence', a
   const result = await service.prepareGoal(goal);
   assert.equal(result.completeness.complete, false);
   assert.ok(result.completeness.reasons.includes('cxx-rtti-unavailable'));
+});
+
+test('supplemental permanent I/O gaps are distinct from input caps and recovered retries', async () => {
+  const map = region(0x400000n, 0x21000n, 4 * 1024 * 1024 + 65536, '.rodata');
+  let attempts = 0;
+  const rows = Object.assign([], { complete:false, truncationReason:'input-budget' });
+  const out = await searchInvestigationStrings({
+    goal:literalGoal, rows, regions:[map], checkCurrent() {},
+    covered:new Map([[map, 3010n]]),
+    read:async () => { attempts++; throw new Error('read failure'); },
+  });
+  const gaps = out.queryCoverage.uncoveredIntervals;
+  assert.ok(attempts > 2);
+  assert.equal(gaps[0].begin, 958n);
+  assert.equal(gaps[0].fileOffset, map.fileOffset + 958n);
+  assert.equal(gaps.at(-1).end < BigInt(map.size), true);
+  assert.equal(out.queryCoverage.budgetReached, true);
+  const { completenessFor } = __investigationInternalsForTests;
+  const program = { graphCompleteness:{ complete:true } };
+  assert.deepEqual(completenessFor({ strings:out, program, goal:literalGoal }).reasons,
+    ['input-budget', 'strings-read-failed']);
+  assert.deepEqual(completenessFor({ strings:rows, program, goal:literalGoal }).reasons,
+    ['input-budget']);
 });
