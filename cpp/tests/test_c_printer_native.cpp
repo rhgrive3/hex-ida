@@ -760,6 +760,35 @@ static void test_call_extern_uses_printed_statement_depth() {
   }
 }
 
+static void test_for_header_externs() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  CAstBuilder b(&arena);
+  const CType fn_ty = b.make_func_ptr_type(CType::u(64u), nullptr, 0u);
+  const auto call = [&](const char* name) {
+    CExpr* symbol = b.make_var(hex::StringView(name), CType::u(64u));
+    CExpr* cast = b.make_cast(fn_ty, symbol);
+    cast->flags |= kCExprFlagKeepCast;
+    return b.make_indirect_call(cast, nullptr, 0u, CType::u(64u));
+  };
+  CStmt* loop = b.make_for(b.make_expr_stmt(call("sub_7000")),
+                          call("sub_7004"), call("sub_7008"),
+                          b.make_block(nullptr, 0u));
+  CFuncAst fn{};
+  fn.name = "for_header";
+  fn.ret_type = CType::void_t();
+  fn.body = b.make_block(&loop, 1u);
+  CPrinterOptions opts{};
+  opts.emit_function_header = true;
+  opts.emit_stdint_header = true;
+  const auto printed = print_c_function(arena, fn, opts);
+  assert(printed.ok && !printed.truncated);
+  assert(contains(printed.text, "extern uint64_t sub_7000();"));
+  assert(contains(printed.text, "extern uint64_t sub_7004();"));
+  assert(contains(printed.text, "extern uint64_t sub_7008();"));
+}
+
 static void test_non_c11_main_signature_renamed_and_valid_main_preserved() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -870,6 +899,7 @@ int main() {
   test_index_and_field_preserve_pointer_casts();
   test_call_extern_chained_cast_and_global_local_filters();
   test_call_extern_uses_printed_statement_depth();
+  test_for_header_externs();
   test_non_c11_main_signature_renamed_and_valid_main_preserved();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;

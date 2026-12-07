@@ -1,5 +1,8 @@
 #include <array>
-#include <cassert>
+#include <cstdlib>
+#include <map>
+#include <set>
+#include <string>
 #include <cstdio>
 #include <random>
 #include <utility>
@@ -17,35 +20,58 @@ constexpr uint32_t kTraceLimit = 64u;
 constexpr uint32_t kStepLimit = 512u;
 constexpr uint32_t kMaxBlocks = 12u;
 
+// Checks must remain active under NDEBUG.
+#define CHECK(condition) do { \
+  if (!(condition)) { \
+    std::fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #condition, __FILE__, __LINE__); \
+    std::abort(); \
+  } \
+} while (false)
+
+enum class Outcome { Prefix, Fuel, Return, Falloff };
+using Tape = std::array<int32_t, kMaxBlocks>;
+Tape empty_tape() {
+  Tape tape{};
+  tape.fill(-1);
+  return tape;
+}
+
 struct Trace {
   uint32_t seed;
   std::array<uint32_t, kMaxBlocks> visits{};
   std::vector<uint32_t> events;
+  Tape tape = empty_tape();
 
   uint32_t branch(uint32_t block, bool selector = false) {
     events.push_back(kMaxBlocks + block);
-    const uint32_t shift = (block + 5u * visits[block]++) % 32u;
+    CHECK(block < kMaxBlocks);
+    const uint32_t visit = visits[block]++;
+    if (visit == 0u && tape[block] >= 0) {
+      CHECK(static_cast<uint32_t>(tape[block]) <= (selector ? 3u : 1u));
+      return static_cast<uint32_t>(tape[block]);
+    }
+    const uint32_t shift = (block + 5u * visit) % 32u;
     return (seed >> shift) & (selector ? 3u : 1u);
   }
 
   uint32_t eval(const CExpr* expr) {
-    assert(expr);
+    CHECK(expr);
     switch (expr->kind) {
       case CEXPR_CONST_INT: return static_cast<uint32_t>(expr->int_val);
       case CEXPR_UNARY:
-        assert(expr->op == CUN_LOG_NOT);
+        CHECK(expr->op == CUN_LOG_NOT);
         return !eval(expr->lhs);
       case CEXPR_BINARY:
         if (expr->op == CBIN_LOG_AND) return eval(expr->lhs) && eval(expr->rhs);
-        assert(expr->op == CBIN_LOG_OR);
+        CHECK(expr->op == CBIN_LOG_OR);
         return eval(expr->lhs) || eval(expr->rhs);
       case CEXPR_CALL:
         if (expr->text == "branch") return branch(eval(expr->args[0]));
         if (expr->text == "key") return branch(eval(expr->args[0]), true);
-        assert(expr->text == "mark");
+        CHECK(expr->text == "mark");
         events.push_back(eval(expr->args[0]));
         return 0u;
-      default: assert(false); return 0u;
+      default: CHECK(false); return 0u;
     }
   }
 };
@@ -57,14 +83,14 @@ struct Input {
   int32_t default_case = -1;
 };
 
-void run_cfg(const std::vector<Input>& graph, Trace& trace) {
+Outcome run_cfg(const std::vector<Input>& graph, Trace& trace) {
   uint32_t block = 0u;
   for (uint32_t i = 0u; i < kStepLimit && trace.events.size() < kTraceLimit; ++i) {
     const Input& ins = graph[block];
     if (ins.mark) trace.events.push_back(block);
     if (ins.taken < 0) {
       trace.events.push_back(2u * kMaxBlocks + block);
-      return;
+      return trace.events.size() >= kTraceLimit ? Outcome::Prefix : Outcome::Return;
     }
     if (ins.default_case >= 0) {
       const uint32_t key = trace.branch(block, true);
@@ -75,6 +101,54 @@ void run_cfg(const std::vector<Input>& graph, Trace& trace) {
       block = static_cast<uint32_t>(ins.untaken < 0 || trace.branch(block) ? ins.taken : ins.untaken);
     }
   }
+  return trace.events.size() >= kTraceLimit ? Outcome::Prefix : Outcome::Fuel;
+}
+
+// A shortest simple path to every reachable branch, with each concrete
+// selector value at its first visit. Preserve seeded repeated visits too.
+std::vector<Tape> coverage_tapes(const std::vector<Input>& graph) {
+  std::vector<Tape> result;
+  std::array<Tape, kMaxBlocks> paths{};
+  std::array<bool, kMaxBlocks> seen{};
+  std::vector<uint32_t> queue{0u};
+  paths[0] = empty_tape();
+  seen[0] = true;
+  for (size_t i = 0; i < queue.size(); ++i) {
+    const uint32_t b = queue[i];
+    const Input& ins = graph[b];
+    if (ins.taken < 0) continue;
+    const auto edge = [&](uint32_t dest, int32_t value) {
+      Tape tape = paths[b];
+      if (value >= 0) {
+        tape[b] = value;
+        result.push_back(tape);
+      }
+      CHECK(dest < graph.size());
+      if (!seen[dest]) {
+        seen[dest] = true;
+        paths[dest] = tape;
+        queue.push_back(dest);
+      }
+    };
+    if (ins.default_case >= 0) {
+      edge(static_cast<uint32_t>(ins.default_case), 0);
+      edge(static_cast<uint32_t>(ins.taken), 1);
+      edge(static_cast<uint32_t>(ins.untaken), 2);
+      edge(static_cast<uint32_t>(ins.default_case), 3);
+    } else if (ins.untaken >= 0) {
+      edge(static_cast<uint32_t>(ins.untaken), 0);
+      edge(static_cast<uint32_t>(ins.taken), 1);
+    } else {
+      edge(static_cast<uint32_t>(ins.taken), -1);
+    }
+  }
+  return result;
+}
+
+bool equivalent(Trace& a, Outcome ao, Trace& b, Outcome bo) {
+  if (a.events.size() > kTraceLimit) a.events.resize(kTraceLimit);
+  if (b.events.size() > kTraceLimit) b.events.resize(kTraceLimit);
+  return a.events == b.events && ao == bo;
 }
 
 // Compile the emitted C AST into an independent small-step program. Labels
@@ -93,8 +167,7 @@ class AstMachine {
       case CSTMT_CONTINUE: return cont;
       case CSTMT_LABEL:
         next = compile(stmt->body, next, brk, cont);
-        assert(labels_[stmt->source_block] == UINT32_MAX);
-        labels_[stmt->source_block] = next;
+        if (!labels_.emplace(label_name(stmt), next).second) valid_ = false;
         return next;
       case CSTMT_IF: {
         const uint32_t t = compile(stmt->body, next, brk, cont);
@@ -112,11 +185,22 @@ class AstMachine {
         Op dispatch{stmt, next, 0u, {}};
         dispatch.cases.resize(stmt->case_count);
         uint32_t fallthrough = next;
+        std::set<int64_t> values;
+        bool has_default = false;
         for (uint32_t i = stmt->case_count; i; --i) {
           const CSwitchCase& c = stmt->cases[i - 1u];
           fallthrough = compile(c.body, fallthrough, next, cont);
           dispatch.cases[i - 1u] = fallthrough;
-          if (c.is_default) dispatch.next = fallthrough;
+          if (c.is_default) {
+            if (has_default || c.value_count != 0u) valid_ = false;
+            has_default = true;
+            dispatch.next = fallthrough;
+          } else {
+            if (!c.value_count || !c.values) valid_ = false;
+            for (uint32_t k = 0; c.values && k < c.value_count; ++k) {
+              if (!values.insert(c.values[k]).second) valid_ = false;
+            }
+          }
         }
         return append(std::move(dispatch));
       }
@@ -125,7 +209,16 @@ class AstMachine {
     }
   }
 
-  void run(uint32_t pc, Trace& trace) const {
+  bool valid() const {
+    if (!valid_) return false;
+    for (const auto& op : ops_) {
+      if (op.stmt && op.stmt->kind == CSTMT_GOTO &&
+          labels_.find(label_name(op.stmt)) == labels_.end()) return false;
+    }
+    return true;
+  }
+
+  Outcome run(uint32_t pc, Trace& trace) const {
     for (uint32_t i = 0u; i < 8u * kStepLimit && pc && trace.events.size() < kTraceLimit; ++i) {
       const Op& op = ops_[pc];
       const CStmt* stmt = op.stmt;
@@ -148,15 +241,11 @@ class AstMachine {
         }
         case CSTMT_RETURN:
           trace.events.push_back(2u * kMaxBlocks + trace.eval(stmt->expr));
-          return;
+          return trace.events.size() >= kTraceLimit ? Outcome::Prefix : Outcome::Return;
         case CSTMT_GOTO: {
-          uint32_t target = 0u;
-          assert(stmt->text.starts_with("L_"));
-          for (size_t j = 2u; j < stmt->text.size(); ++j) {
-            target = target * 10u + static_cast<uint32_t>(stmt->text[j] - '0');
-          }
-          assert(target < labels_.size() && labels_[target] != UINT32_MAX);
-          pc = labels_[target];
+          const auto it = labels_.find(label_name(stmt));
+          CHECK(it != labels_.end());
+          pc = it->second;
           break;
         }
         case CSTMT_EXPR:
@@ -164,14 +253,19 @@ class AstMachine {
           pc = op.next;
           break;
         default:
-          assert(false);
+          CHECK(false);
       }
     }
+    if (trace.events.size() >= kTraceLimit) return Outcome::Prefix;
+    return pc ? Outcome::Fuel : Outcome::Falloff;
   }
 
-  AstMachine() { labels_.fill(UINT32_MAX); }
-
  private:
+  static std::string label_name(const CStmt* stmt) {
+    std::string name;
+    for (size_t i = 0; i < stmt->text.size(); ++i) name.push_back(stmt->text[i]);
+    return name;
+  }
   struct Op {
     const CStmt* stmt;
     uint32_t next;
@@ -185,14 +279,15 @@ class AstMachine {
   }
 
   std::vector<Op> ops_{Op{}};
-  std::array<uint32_t, kMaxBlocks> labels_{};
+  std::map<std::string, uint32_t> labels_;
+  bool valid_ = true;
 };
 
 struct Fixture {
   Fixture() : builder(&arena) { arena.init_fixed(storage.data(), storage.size()); }
 
   StructurerResult run(const std::vector<Input>& graph, bool force_layout = false) {
-    assert(graph.size() <= kMaxBlocks);
+    CHECK(graph.size() <= kMaxBlocks);
     std::array<StructurerBlock, kMaxBlocks> blocks{};
     std::array<CStmt*, kMaxBlocks> statements{};
     std::array<StructurerSwitchTarget, 2u * kMaxBlocks> targets{};
@@ -235,32 +330,40 @@ struct Fixture {
     StructurerOptions opts{};
     if (force_layout) opts.max_work_steps = 0u;
     const auto result = structure_cfg(builder, {blocks.data(), static_cast<uint32_t>(graph.size()), 0u}, opts);
-    assert(result.ok);
+    CHECK(result.ok);
     AstMachine machine;
     const uint32_t start = machine.compile(result.root_block);
-    for (uint32_t seed : {0u, 1u, UINT32_MAX, 0xaaaaaaaau, 0x55555555u, 0x19816723u}) {
+    CHECK(machine.valid());
+    const auto compare = [&](uint32_t seed, const Tape& tape) {
       Trace original{seed};
       Trace emitted{seed};
-      run_cfg(graph, original);
-      machine.run(start, emitted);
-      if (original.events.size() > kTraceLimit) original.events.resize(kTraceLimit);
-      if (emitted.events.size() > kTraceLimit) emitted.events.resize(kTraceLimit);
-      if (original.events != emitted.events) {
-        std::fprintf(stderr, "Trace mismatch, seed=%u, layout=%d\n", seed, force_layout);
+      original.tape = emitted.tape = tape;
+      const Outcome ao = run_cfg(graph, original);
+      const Outcome bo = machine.run(start, emitted);
+      if (!equivalent(original, ao, emitted, bo)) {
+        std::fprintf(stderr, "Trace mismatch, seed=%u, layout=%d, outcome=%d/%d\n",
+                     seed, force_layout, static_cast<int>(ao), static_cast<int>(bo));
+        for (uint32_t b = 0; b < graph.size(); ++b) {
+          if (tape[b] >= 0) std::fprintf(stderr, "tape[%u]=%d\n", b, tape[b]);
+        }
         for (const Input& block : graph) {
           std::fprintf(stderr, "{%d,%d,%d,%d}\n", block.taken, block.untaken, block.mark, block.default_case);
         }
         const auto printed = print_c_stmt(arena, result.root_block);
         if (printed.ok) std::fprintf(stderr, "%s\n", printed.text);
-        assert(false);
+        CHECK(false);
       }
+    };
+    for (uint32_t seed : {0u, 1u, UINT32_MAX, 0xaaaaaaaau, 0x55555555u, 0x19816723u}) {
+      compare(seed, empty_tape());
     }
+    for (const Tape& tape : coverage_tapes(graph)) compare(0x19816723u, tape);
     return result;
   }
 
   bool contains(const StructurerResult& result, const char* text) {
     const auto printed = print_c_stmt(arena, result.root_block);
-    assert(printed.ok);
+    CHECK(printed.ok);
     return hex::StringView(printed.text, printed.text_len).find(text) != hex::StringView::npos;
   }
 
@@ -269,55 +372,121 @@ struct Fixture {
   CAstBuilder builder;
 };
 
+void test_oracle_controls() {
+  Trace original{0u};
+  Trace emitted{0u};
+  AstMachine empty;
+  const Outcome ao = run_cfg({{0, -1, false}}, original);
+  const Outcome bo = empty.run(0u, emitted);
+  CHECK(ao == Outcome::Fuel && bo == Outcome::Falloff);
+  CHECK(!equivalent(original, ao, emitted, bo));
+
+  CStmt label{};
+  label.kind = CSTMT_LABEL;
+  label.text = "L_1";
+  label.source_block = 1u;
+  CStmt jump{};
+  jump.kind = CSTMT_GOTO;
+  jump.text = "L_1";
+  {
+    AstMachine machine;
+    machine.compile(&label);
+    machine.compile(&jump);
+    CHECK(machine.valid());
+  }
+  {
+    AstMachine machine;
+    label.text = "L_2";  // Unchanged provenance; changed emitted name.
+    machine.compile(&label);
+    machine.compile(&jump);
+    CHECK(!machine.valid());
+  }
+  {
+    AstMachine machine;
+    machine.compile(&label);
+    machine.compile(&label);
+    CHECK(!machine.valid());
+  }
+  {
+    int64_t value = 1;
+    CSwitchCase cases[2]{};
+    cases[0].values = cases[1].values = &value;
+    cases[0].value_count = cases[1].value_count = 1u;
+    CStmt sw{};
+    sw.kind = CSTMT_SWITCH;
+    sw.cases = cases;
+    sw.case_count = 2u;
+    AstMachine machine;
+    machine.compile(&sw);
+    CHECK(!machine.valid());
+    cases[0].value_count = cases[1].value_count = 0u;
+    cases[0].is_default = cases[1].is_default = 1u;
+    AstMachine defaults;
+    defaults.compile(&sw);
+    CHECK(!defaults.valid());
+  }
+
+  const std::vector<Input> graph{{5,2,false,-1},{-1,-1,false,-1},
+      {3,1,false,-1},{-1,-1,false,-1},{4,5,false,-1},{1,5,false,-1}};
+  bool reaches_b3 = false;
+  for (const Tape& tape : coverage_tapes(graph)) {
+    Trace trace{0x19816723u};
+    trace.tape = tape;
+    if (run_cfg(graph, trace) == Outcome::Return &&
+        trace.events.back() == 2u * kMaxBlocks + 3u) reaches_b3 = true;
+  }
+  CHECK(reaches_b3);
+}
+
 void test_boundaries() {
   {
     Fixture f;
     // A residual two-entry cycle follows a natural loop with one entry.
     const auto result = f.run({{1, 2, false}, {0}, {3, 4}, {4, 5}, {3, 5}, {-1}});
-    assert(result.degraded_to_goto && result.num_while == 1u && result.num_goto > 0u);
-    assert(f.contains(result, "while (branch(0))"));
+    CHECK(result.degraded_to_goto && result.num_while == 1u && result.num_goto > 0u);
+    CHECK(f.contains(result, "while (branch(0))"));
   }
   {
     Fixture f;
     // B2 exits directly to the outer header, while B3 reaches it via a
     // distinct edge. Neither edge may repeat the outer loop inside B1.
     const auto result = f.run({{1}, {2, 3, false}, {0, 1, false}, {0, -1, false}});
-    assert(result.num_while == 2u);
+    CHECK(result.num_while == 2u);
   }
   {
     Fixture f;
     // Three independent targets, including two exits of the inner loop.
     // Switch-local break must never stand in for either enclosing transfer.
     const auto result = f.run({{1, 5}, {2, 3, false, 4}, {1}, {0}, {5}, {-1}});
-    assert(result.num_switch == 1u);
+    CHECK(result.num_switch == 1u);
   }
   {
     Fixture f;
     // Both edges fall through, but branch(0) must still execute exactly once.
     const auto result = f.run({{1, 1, false}, {-1}}, true);
-    assert(result.num_goto == 0u && result.num_if == 0u);
-    assert(f.contains(result, "branch(0);"));
+    CHECK(result.num_goto == 0u && result.num_if == 0u);
+    CHECK(f.contains(result, "branch(0);"));
   }
   {
     Fixture f;
     // Adjacent single-entry arms form an exact diamond even in the fallback.
     const auto result = f.run({{1, 2, false}, {3}, {3}, {-1}}, true);
-    assert(result.num_if == 1u && result.num_goto == 0u);
-    assert(f.contains(result, "else {"));
+    CHECK(result.num_if == 1u && result.num_goto == 0u);
+    CHECK(f.contains(result, "else {"));
   }
   {
     Fixture f;
     // Two arms share a loop, but one can return before reaching it. The
     // shared loop is therefore not a postdominator of their dispatch.
     const auto result = f.run({{1, 2}, {3, 4}, {3}, {5, 6, false}, {-1}, {3}, {-1}});
-    assert(result.num_while == 1u && result.num_goto > 0u);
+    CHECK(result.num_while == 1u && result.num_goto > 0u);
   }
   {
     Fixture f;
     // Block 1 also has an incoming edge from 3. Moving it into branch 0
     // would hide that entry and bypass its side effect.
     const auto result = f.run({{1, 2, false}, {4}, {3, 4}, {1}, {-1}}, true);
-    assert(result.num_goto > 0u);
+    CHECK(result.num_goto > 0u);
   }
 }
 
@@ -325,25 +494,25 @@ void test_short_circuit() {
   {
     Fixture f;
     const auto result = f.run({{1, 3, false}, {2, 3, false}, {-1}, {-1}});
-    assert(f.contains(result, "branch(0) && branch(1)"));
-    assert(result.num_if == 1u);
+    CHECK(f.contains(result, "branch(0) && branch(1)"));
+    CHECK(result.num_if == 1u);
   }
   {
     Fixture f;
     const auto result = f.run({{2, 1, false}, {3, 2, false}, {-1}, {-1}});
-    assert(f.contains(result, "branch(0) || !branch(1)"));
-    assert(result.num_if == 1u);
+    CHECK(f.contains(result, "branch(0) || !branch(1)"));
+    CHECK(result.num_if == 1u);
   }
   {
     Fixture f;
     // The statement stands in for a materialized value or PHI-edge copy.
     const auto result = f.run({{1, 3, false}, {2, 3}, {-1}, {-1}});
-    assert(!f.contains(result, " && "));
+    CHECK(!f.contains(result, " && "));
   }
   {
     Fixture f;
     const auto result = f.run({{1, 3, false}, {2, 3, false}, {-1}, {1, 4}, {-1}});
-    assert(!f.contains(result, " && "));
+    CHECK(!f.contains(result, " && "));
   }
 }
 
@@ -361,8 +530,9 @@ void test_dominance_with_nonreturning_arm() {
   uint32_t rpo[6]{};
   uint32_t reached = 0u;
   const DominanceGraph forward{6u, 0u, succ_off, succ_dst, pred_off, pred_src};
-  assert(immediate_dominators(f.arena, forward, idom, rpo, &reached));
-  assert(reached == 5u && idom[5] == kNoVertex && idom[3] == 1u && idom[4] == 3u);
+  const bool forward_ok = immediate_dominators(f.arena, forward, idom, rpo, &reached);
+  CHECK(forward_ok);
+  CHECK(reached == 5u && idom[5] == kNoVertex && idom[3] == 1u && idom[4] == 3u);
   const auto dominates = [&](uint32_t a, uint32_t b) {
     for (uint32_t v = b; idom[v] != kNoVertex; v = idom[v]) {
       if (v == a) return true;
@@ -371,14 +541,16 @@ void test_dominance_with_nonreturning_arm() {
     return false;
   };
   LoopForest forest{};
-  assert(forest.build(f.arena, forward, rpo, reached, dominates, [](uint32_t) { return false; }));
-  assert(forest.loops.size() == 1u && forest.loops[0].header == 2u &&
+  const bool forest_ok = forest.build(f.arena, forward, rpo, reached, dominates, [](uint32_t) { return false; });
+  CHECK(forest_ok);
+  CHECK(forest.loops.size() == 1u && forest.loops[0].header == 2u &&
          forest.loops[0].exit_block == -1 && forest.contains(0u, 2u) &&
          !forest.contains(0u, 1u));
 
   const DominanceGraph reverse{6u, 6u, pred_off, pred_src, succ_off, succ_dst, virtual_targets, 2u};
-  assert(immediate_dominators(f.arena, reverse, idom));
-  assert(idom[0] == 6u && idom[2] == 6u && idom[1] == 3u && idom[3] == 4u);
+  const bool reverse_ok = immediate_dominators(f.arena, reverse, idom);
+  CHECK(reverse_ok);
+  CHECK(idom[0] == 6u && idom[2] == 6u && idom[1] == 3u && idom[3] == 4u);
 }
 
 void test_large_independent_loops() {
@@ -401,8 +573,8 @@ void test_large_independent_loops() {
   StructurerOptions opts{};
   opts.max_work_steps = 0u;
   const auto result = structure_cfg(builder, {blocks.data(), count, 0u}, opts);
-  assert(result.ok && result.num_while == count - 1u && result.num_goto == 0u);
-  assert(arena.used() < 6u * 1024u * 1024u);
+  CHECK(result.ok && result.num_while == count - 1u && result.num_goto == 0u);
+  CHECK(arena.used() < 6u * 1024u * 1024u);
 }
 
 void test_grouped_cases_and_float_inversion() {
@@ -423,12 +595,12 @@ void test_grouped_cases_and_float_inversion() {
     StructurerOptions opts{};
     opts.max_work_steps = 0u;
     const auto result = structure_cfg(f.builder, {blocks, 4u, 0u}, opts);
-    assert(result.ok && result.num_switch == 1u);
+    CHECK(result.ok && result.num_switch == 1u);
     const CStmt* sw = result.root_block->stmts[0];
-    assert(sw->kind == CSTMT_SWITCH && sw->case_count == 3u);
-    assert(sw->cases[0].value_count == 2u && sw->cases[0].values[0] == 3 && sw->cases[0].values[1] == 5);
-    assert(sw->cases[1].value_count == 2u && sw->cases[1].values[0] == 7 && sw->cases[1].values[1] == 9);
-    assert(sw->cases[2].is_default);
+    CHECK(sw->kind == CSTMT_SWITCH && sw->case_count == 3u);
+    CHECK(sw->cases[0].value_count == 2u && sw->cases[0].values[0] == 3 && sw->cases[0].values[1] == 5);
+    CHECK(sw->cases[1].value_count == 2u && sw->cases[1].values[0] == 7 && sw->cases[1].values[1] == 9);
+    CHECK(sw->cases[2].is_default);
   }
   {
     Fixture f;
@@ -449,7 +621,7 @@ void test_grouped_cases_and_float_inversion() {
     blocks[2].term_op = TERM_RET;
     blocks[2].ret_expr = a;
     const auto result = structure_cfg(f.builder, {blocks, 3u, 0u});
-    assert(result.ok && f.contains(result, "!(a < b)") && !f.contains(result, "a >= b"));
+    CHECK(result.ok && f.contains(result, "!(a < b)") && !f.contains(result, "a >= b"));
   }
 }
 
@@ -473,6 +645,7 @@ void test_generated_graphs() {
 }  // namespace
 
 int main() {
+  test_oracle_controls();
   test_boundaries();
   test_short_circuit();
   test_dominance_with_nonreturning_arm();

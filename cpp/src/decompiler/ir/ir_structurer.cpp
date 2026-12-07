@@ -176,6 +176,7 @@ class CfgStructurer {
     }
 
     if (!compute_post_dominators()) {
+      res.ok = false;
       res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
       return res;
     }

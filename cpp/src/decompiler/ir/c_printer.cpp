@@ -224,7 +224,12 @@ static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard, 
     case CSTMT_FOR:
       // The initializer is an inline expression/assignment, not a body list.
       if (const auto* init = s->else_body) {
-        if (init->kind == CSTMT_ASSIGN || init->kind == CSTMT_EXPR) visit(init, true);
+        if (init->kind == CSTMT_ASSIGN || init->kind == CSTMT_EXPR) {
+          collect_call_extern_expr(set, guard, func, init->expr, 0u);
+          if (init->kind == CSTMT_ASSIGN) {
+            collect_call_extern_expr(set, guard, func, init->rhs, 0u);
+          }
+        }
       }
       for_each_printed_body_stmt(s->body, visit);
       break;
