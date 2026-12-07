@@ -26,14 +26,6 @@ static inline int64_t sext_width(uint64_t v, uint8_t width) {
   return static_cast<int64_t>(v);
 }
 
-static inline uint64_t splitmix64(uint64_t& state) {
-  state += 0x9E3779B97F4A7C15ULL;
-  uint64_t z = state;
-  z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
-  return z ^ (z >> 31u);
-}
-
 // Pure 64x64 -> high 64 bits unsigned multiply (zero compiler-rt / __uint128_t calls).
 static inline uint64_t mul64_hi_u(uint64_t a, uint64_t b) {
   const uint64_t a_lo = a & 0xFFFFFFFFULL;
@@ -202,24 +194,34 @@ static bool verify_udiv32_direct(uint64_t magic, uint32_t shift, uint64_t C) {
 }
 
 static bool verify_udiv32_add_fixup(uint64_t magic, uint32_t post_shift, uint64_t C) {
-  if (C < 2ULL || C > 0xFFFFFFFFULL || post_shift > 31u) return false;
+  // Exact necessary and sufficient condition (Granlund-Montgomery):
+  //   With M in [0, 2^32 - 1], t = floor(x * M / 2^32) <= x, so
+  //   (t + ((x - t) >> 1)) >> post_shift == floor(x * (2^32 + M) / 2^(33 + post_shift))
+  //   for all x in [0, 2^32 - 1] with no 32-bit underflow/overflow.
+  //   This equals floor(x / C) for all x in [0, 2^32 - 1] iff:
+  //     1) (2^32 + M) * C >= 2^(33 + post_shift)  (lower bound e >= 0)
+  //     2) Upper bound holds at both critical points maximizing q*e + M_eff*r:
+  //          x1 = 0xFFFFFFFFu,  x2 = floor(0xFFFFFFFFu / C) * C - 1u.
+  if (C < 2ULL || C > 0xFFFFFFFFULL || post_shift > 31u || magic > 0xFFFFFFFFULL) return false;
+  const uint64_t m_eff = (1ULL << 32u) + magic;
+  const uint64_t prod_hi = mul64_hi_u(m_eff, C);
+  const uint64_t prod_lo = m_eff * C;
+  if (post_shift == 31u) {
+    if (prod_hi == 0ULL) return false;
+  } else {
+    const uint64_t pow2 = 1ULL << (33u + post_shift);
+    if (prod_hi == 0ULL && prod_lo < pow2) return false;
+  }
   const uint32_t c32 = static_cast<uint32_t>(C);
-  const uint32_t boundaries[] = {
-      0u, 1u, 2u, c32 - 1u, c32, c32 + 1u,
-      0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFEu, 0xFFFFFFFFu,
+  const uint32_t x1 = 0xFFFFFFFFu;
+  const uint32_t q1 = x1 / c32;
+  const uint32_t x2 = q1 * c32 - 1u;
+  auto eval_one = [&](uint32_t x) -> uint32_t {
+    const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(x) * magic) >> 32u);
+    return (t + ((x - t) >> 1u)) >> post_shift;
   };
-  for (uint32_t x : boundaries) {
-    const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(x) * magic) >> 32u);
-    const uint32_t got = (t + ((x - t) >> 1u)) >> post_shift;
-    if (got != (x / c32)) return false;
-  }
-  uint64_t rng = 0xFEDCBA9876543210ULL ^ magic ^ C;
-  for (uint32_t i = 0u; i < 64u; ++i) {
-    const uint32_t x = static_cast<uint32_t>(splitmix64(rng));
-    const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(x) * magic) >> 32u);
-    const uint32_t got = (t + ((x - t) >> 1u)) >> post_shift;
-    if (got != (x / c32)) return false;
-  }
+  if (eval_one(x1) != q1) return false;
+  if (eval_one(x2) != (q1 - 1u)) return false;
   return true;
 }
 
@@ -241,16 +243,24 @@ static bool verify_udiv64_umulh(uint64_t magic, uint32_t post_shift, uint64_t C)
 }
 
 static bool verify_sdiv32(int64_t magic_s, uint32_t post_shift, bool add_x_fixup, uint64_t C) {
+  // Exact necessary and sufficient condition (Granlund-Montgomery):
+  //   With M_eff in (0, 2^32) (magic_s in [1, 2^31-1] without add_x_fixup, or
+  //   magic_s in [-2^31, -1] with M_eff = 2^32 + magic_s and add_x_fixup),
+  //   hi = floor(x * M_eff / 2^32) never overflows int32_t, and
+  //   eval(x) = trunc(x / C) for all x in [-2^31, 2^31 - 1] iff:
+  //     1) M_eff * C > 2^(32 + post_shift)  (strict lower bound e >= 1 for negative x = -C)
+  //     2) Upper bound holds at all 4 critical points maximizing q*e + M_eff*r:
+  //          x_pos1 =  2^31 - 1,  x_pos2 =  floor((2^31 - 1) / C) * C - 1,
+  //          x_neg1 = -2^31,      x_neg2 = -(floor(2^31 / C) * C - 1).
   if (C < 2ULL || C > 0x7FFFFFFFULL || post_shift > 31u) return false;
+  if (magic_s < -0x80000000LL || magic_s > 0x7FFFFFFFLL) return false;
+  if (add_x_fixup ? (magic_s >= 0LL) : (magic_s <= 0LL)) return false;
+  const uint64_t m_eff = add_x_fixup
+      ? static_cast<uint64_t>(static_cast<uint32_t>(magic_s))
+      : static_cast<uint64_t>(magic_s);
+  const uint64_t pow2 = 1ULL << (32u + post_shift);
+  if (m_eff * C <= pow2) return false;
   const int32_t c32 = static_cast<int32_t>(C);
-  const int32_t boundaries[] = {
-      0, 1, -1, 2, -2,
-      c32 - 1, c32, (c32 < 0x7FFFFFFF) ? (c32 + 1) : c32,
-      -c32 - 1, -c32, -c32 + 1,
-      0x7FFFFFFE, 0x7FFFFFFF,
-      static_cast<int32_t>(0x80000000u),
-      static_cast<int32_t>(0x80000001u),
-  };
   auto eval_one = [&](int32_t x) -> int32_t {
     const int64_t prod = static_cast<int64_t>(x) * magic_s;
     int32_t hi = static_cast<int32_t>(static_cast<uint64_t>(prod) >> 32u);
@@ -261,28 +271,37 @@ static bool verify_sdiv32(int64_t magic_s, uint32_t post_shift, bool add_x_fixup
     const uint32_t sign_bit = static_cast<uint32_t>(x) >> 31u;
     return static_cast<int32_t>(static_cast<uint32_t>(shifted) + sign_bit);
   };
-  for (int32_t x : boundaries) {
-    if (eval_one(x) != (x / c32)) return false;
-  }
-  uint64_t rng = 0x55AA55AA11223344ULL ^ static_cast<uint64_t>(magic_s) ^ C;
-  for (uint32_t i = 0u; i < 64u; ++i) {
-    const int32_t x = static_cast<int32_t>(static_cast<uint32_t>(splitmix64(rng)));
-    if (eval_one(x) != (x / c32)) return false;
-  }
+  const int32_t x_pos1 = 0x7FFFFFFF;
+  const int32_t q_pos = x_pos1 / c32;
+  const int32_t x_pos2 = q_pos * c32 - 1;
+  const int32_t x_neg1 = static_cast<int32_t>(0x80000000u);
+  const uint32_t q_neg_u = 0x80000000u / static_cast<uint32_t>(C);
+  const int32_t x_neg2 = -static_cast<int32_t>(q_neg_u * static_cast<uint32_t>(C) - 1u);
+  if (eval_one(x_pos1) != q_pos) return false;
+  if (eval_one(x_pos2) != (q_pos - 1)) return false;
+  if (eval_one(x_neg1) != (x_neg1 / c32)) return false;
+  if (eval_one(x_neg2) != (x_neg2 / c32)) return false;
   return true;
 }
 
 static bool verify_sdiv64_smulh(int64_t magic_s, uint32_t post_shift, bool add_x_fixup, uint64_t C) {
+  // Exact necessary and sufficient condition (Granlund-Montgomery):
+  //   With M_eff in (0, 2^64) (magic_s > 0 without add_x_fixup, or
+  //   magic_s < 0 with M_eff = 2^64 + magic_s = (uint64_t)magic_s and add_x_fixup),
+  //   hi = floor(x * M_eff / 2^64) never overflows int64_t, and
+  //   eval(x) = trunc(x / C) for all x in [-2^63, 2^63 - 1] iff:
+  //     1) M_eff * C > 2^(64 + post_shift)  (strict lower bound e >= 1 for negative x = -C)
+  //     2) Upper bound holds at all 4 critical points maximizing q*e + M_eff*r:
+  //          x_pos1 =  2^63 - 1,  x_pos2 =  floor((2^63 - 1) / C) * C - 1,
+  //          x_neg1 = -2^63,      x_neg2 = -(floor(2^63 / C) * C - 1).
   if (C < 2ULL || C > 0x7FFFFFFFFFFFFFFFULL || post_shift > 63u) return false;
+  if (add_x_fixup ? (magic_s >= 0LL) : (magic_s <= 0LL)) return false;
+  const uint64_t m_eff = static_cast<uint64_t>(magic_s);
+  const uint64_t prod_hi = mul64_hi_u(m_eff, C);
+  const uint64_t prod_lo = m_eff * C;
+  const uint64_t target_hi = 1ULL << post_shift;
+  if (prod_hi < target_hi || (prod_hi == target_hi && prod_lo == 0ULL)) return false;
   const int64_t c64 = static_cast<int64_t>(C);
-  const int64_t boundaries[] = {
-      0LL, 1LL, -1LL, 2LL, -2LL,
-      c64 - 1LL, c64, (c64 < 0x7FFFFFFFFFFFFFFFLL) ? (c64 + 1LL) : c64,
-      -c64, -c64 + 1LL,
-      0x7FFFFFFFFFFFFFFELL, 0x7FFFFFFFFFFFFFFFLL,
-      static_cast<int64_t>(0x8000000000000000ULL),
-      static_cast<int64_t>(0x8000000000000001ULL),
-  };
   auto eval_one = [&](int64_t x) -> int64_t {
     int64_t hi = mul64_hi_s(x, magic_s);
     if (add_x_fixup) {
@@ -292,14 +311,16 @@ static bool verify_sdiv64_smulh(int64_t magic_s, uint32_t post_shift, bool add_x
     const uint64_t sign_bit = static_cast<uint64_t>(x) >> 63u;
     return static_cast<int64_t>(static_cast<uint64_t>(shifted) + sign_bit);
   };
-  for (int64_t x : boundaries) {
-    if (eval_one(x) != (x / c64)) return false;
-  }
-  uint64_t rng = 0xDEADBEEFCAFE1234ULL ^ static_cast<uint64_t>(magic_s) ^ C;
-  for (uint32_t i = 0u; i < 64u; ++i) {
-    const int64_t x = static_cast<int64_t>(splitmix64(rng));
-    if (eval_one(x) != (x / c64)) return false;
-  }
+  const int64_t x_pos1 = 0x7FFFFFFFFFFFFFFFLL;
+  const int64_t q_pos = x_pos1 / c64;
+  const int64_t x_pos2 = q_pos * c64 - 1LL;
+  const int64_t x_neg1 = static_cast<int64_t>(0x8000000000000000ULL);
+  const uint64_t q_neg_u = 0x8000000000000000ULL / C;
+  const int64_t x_neg2 = -static_cast<int64_t>(q_neg_u * C - 1ULL);
+  if (eval_one(x_pos1) != q_pos) return false;
+  if (eval_one(x_pos2) != (q_pos - 1LL)) return false;
+  if (eval_one(x_neg1) != (x_neg1 / c64)) return false;
+  if (eval_one(x_neg2) != (x_neg2 / c64)) return false;
   return true;
 }
 
