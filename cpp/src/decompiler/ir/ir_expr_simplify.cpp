@@ -1332,21 +1332,41 @@ bool match_magic_div_mod(
               out->divisor = C;
               return true;
             }
-          } else if (sign_w == 64u && mul_subop == kMulSubopSmulh && total_shift <= 63u) {
+          } else if (sign_w == 64u && ins.width == 64u &&
+                     mul_subop == kMulSubopSmulh && total_shift <= 63u) {
+            bool valid_smulh_shift = false;
+            if (add_x_fixup) {
+              // The add-x proof requires adding SMULH(x, M) directly to x (zero
+              // pre-add shift) and then applying an arithmetic right shift.
+              valid_smulh_shift =
+                  total_shift == extra_post_shift &&
+                  add_high < inst_count &&
+                  insts[add_high].op == OP_MUL &&
+                  insts[add_high].subop == kMulSubopSmulh &&
+                  insts[add_high].width == 64u &&
+                  insts[add_candidate].width == 64u &&
+                  (extra_post_shift == 0u ||
+                   (insts[main_term].op == OP_ASR && insts[main_term].width == 64u));
+            } else {
+              valid_smulh_shift =
+                  insts[main_term].width == 64u &&
+                  (total_shift == 0u || (is_asr && insts[main_term].op == OP_ASR));
+            }
             const int64_t magic_s = static_cast<int64_t>(magic);
             uint64_t C = 0ULL;
-            if (!add_x_fixup && magic_s > 0) {
+            if (valid_smulh_shift && !add_x_fixup && magic_s > 0) {
               C = ceil_pow2_div(64u + total_shift, static_cast<uint64_t>(magic_s));
-            } else if (add_x_fixup && magic_s < 0) {
+            } else if (valid_smulh_shift && add_x_fixup && magic_s < 0) {
               // Effective unsigned magic = 2^64 + magic_s = (uint64_t)magic_s.
               C = ceil_pow2_div(64u + total_shift, static_cast<uint64_t>(magic_s));
             }
-            if (C >= 2ULL && verify_sdiv64_smulh(magic_s, total_shift, add_x_fixup, C)) {
+            if (valid_smulh_shift && C >= 2ULL &&
+                verify_sdiv64_smulh(magic_s, total_shift, add_x_fixup, C)) {
               out->matched = 1u;
               out->is_signed = 1u;
               out->is_modulo = 0u;
               out->width = 64u;
-              out->dividend = base_x;
+              out->dividend = was_sext ? raw_var : base_x;
               out->divisor = C;
               return true;
             }
@@ -1394,17 +1414,31 @@ bool match_magic_div_mod(
         if (!match_mul_shift_chain(insts, inst_count, t_node, &raw_var, &magic, &sh, &is_asr, &mul_subop)) {
           return false;
         }
-        const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, nullptr, nullptr);
+        if (ins.width != 32u || insts[add_id].width != 32u ||
+            half.width != 32u || insts[diff_id].width != 32u) {
+          return false;
+        }
+        bool was_sext = false;
+        bool was_zext = false;
+        const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, &was_sext, &was_zext);
         if (base_x != x_node && raw_var != x_node) return false;
-        if (mul_subop == kMulSubopNormal && sh == 32u && !is_asr) {
-          const uint64_t magic_eff = (1ULL << 32u) + (magic & 0xFFFFFFFFULL);
+        const uint32_t r_id = resolve_copy(insts, inst_count, raw_var);
+        const bool zext_from_u32 = r_id != kNoVal && r_id < inst_count &&
+            insts[r_id].op == OP_ZEXT && insts[r_id].imm >= 1ULL && insts[r_id].imm <= 32ULL;
+        const bool proven_u32 = !was_sext &&
+            (zext_from_u32 ||
+             (was_zext && base_x != kNoVal && base_x < inst_count && insts[base_x].width <= 32u) ||
+             (r_id != kNoVal && r_id < inst_count && insts[r_id].width <= 32u));
+        if (proven_u32 && mul_subop == kMulSubopNormal && sh == 32u && !is_asr &&
+            magic <= 0xFFFFFFFFULL) {
+          const uint64_t magic_eff = (1ULL << 32u) + magic;
           const uint64_t C = ceil_pow2_div(33u + post_shift, magic_eff);
-          if (C >= 2ULL && verify_udiv32_add_fixup(magic & 0xFFFFFFFFULL, post_shift, C)) {
+          if (C >= 2ULL && verify_udiv32_add_fixup(magic, post_shift, C)) {
             out->matched = 1u;
             out->is_signed = 0u;
             out->is_modulo = 0u;
             out->width = 32u;
-            out->dividend = base_x;
+            out->dividend = (zext_from_u32 && insts[r_id].imm < 32ULL) ? raw_var : base_x;
             out->divisor = C;
             return true;
           }
