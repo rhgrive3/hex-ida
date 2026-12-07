@@ -592,6 +592,7 @@ struct LoweringCtx {
   const uint8_t* callee_saved_spill_only = nullptr;
   uint8_t* callee_saved_local_used = nullptr;
   bool objc_c_syntax = false;
+  bool emit_stdint_header = false;
   bool promote_sp = false;
   const uint8_t* has_sp_off = nullptr;
   const int64_t* sp_off = nullptr;
@@ -1646,8 +1647,12 @@ struct LoweringCtx {
     // never from the expression used at one call site. In particular a
     // signed integer reached by a bitwise operation still has the callee's
     // signed fixed type, and S0 must not be numerically converted from D0.
+    bool variadic_fixed_invalid = false;
     if (known_variadic && !variadic_fixed_short && !self_call) {
       using Class = hex::abi::AbiClass;
+      const CType ptr_int_ty = emit_stdint_header
+                                   ? CType::custom(hex::StringView("uintptr_t", 9u), 64u)
+                                   : CType::u(64u);
       for (uint32_t i = 0u; i < sig_param_count; ++i) {
         CExpr* value = arg_buf[i];
         CType target = CType::unknown();
@@ -1687,7 +1692,7 @@ struct LoweringCtx {
           } else if (exact_pos && binding.abi_class == Class::POINTER && binding.bits == 64u &&
                      (ptr || (gp && (value->type.width_bits == 64u || w_zero_extended)))) {
             target = CType::ptr_to(CType::void_t());
-            if (!ptr) value = required_cast(CType::custom(hex::StringView("uintptr_t", 9u), 64u), value, ins.pc, ins.block);
+            if (!ptr) value = required_cast(ptr_int_ty, value, ins.pc, ins.block);
           } else if (exact_pos &&
                      (binding.abi_class == Class::INTEGER || binding.abi_class == Class::WIDE_INTEGER) &&
                      (binding.bits == 8u || binding.bits == 16u || binding.bits == 32u ||
@@ -1696,7 +1701,7 @@ struct LoweringCtx {
                               (narrow_load_zero_extended && binding.bits <= 64u))) || (ptr && binding.bits <= 64u))) {
             target = binding.is_signed ? CType::i(static_cast<uint8_t>(binding.bits))
                                        : CType::u(static_cast<uint8_t>(binding.bits));
-            if (ptr) value = required_cast(CType::custom(hex::StringView("uintptr_t", 9u), 64u), value, ins.pc, ins.block);
+            if (ptr) value = required_cast(ptr_int_ty, value, ins.pc, ins.block);
           } else if (exact_pos && binding.abi_class == Class::VECTOR && !ptr &&
                      value->type.width_bits == binding.bits && value->type.kind == CTYPE_CUSTOM &&
                      ((binding.bits == 64u && value->type.custom_name == hex::StringView("hex_vec64_t", 11u)) ||
@@ -1705,6 +1710,7 @@ struct LoweringCtx {
           }
         }
         if (!target.is_known() || !value) {
+          variadic_fixed_invalid = true;
           if (unknown_arg_count) ++*unknown_arg_count;
           continue;
         }
@@ -1783,7 +1789,7 @@ struct LoweringCtx {
         // Keep one canonical variadic prototype (`extern ret fn(fixed..., ...);`)
         // across calls with 0 or >=1 anonymous args so fixed float / __int128
         // parameters never suffer default argument promotion or split lowering.
-        if (!variadic_fixed_short && sig_param_count > 0u && !has_unknown_arg_type) {
+        if (!variadic_fixed_short && !variadic_fixed_invalid && sig_param_count > 0u && !has_unknown_arg_type) {
           CType fixed_tys[kMaxCArgBuf];
           for (uint32_t i = 0u; i < sig_param_count; ++i) {
             fixed_tys[i] = normalize_sig_type(arg_buf[i]->type, true);
@@ -5805,6 +5811,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.callee_saved_spill_only = callee_saved_spill_only;
   lctx.callee_saved_local_used = callee_saved_local_used;
   lctx.objc_c_syntax = config.objc_c_syntax || (input.user_ctx && input.user_ctx->objc_c_syntax);
+  lctx.emit_stdint_header = config.printer.emit_stdint_header;
   lctx.promote_sp = promote_sp;
   lctx.upgraded_var_types = upgraded_var_types;
   lctx.llsc_role = llsc_role;

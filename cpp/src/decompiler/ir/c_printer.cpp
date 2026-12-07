@@ -548,15 +548,17 @@ static bool stmt_uses_bool_type(ExprVisitGuard& guard, const CStmt* s, uint32_t 
   return false;
 }
 
-static bool func_uses_bool_type(const CFuncAst& func) {
+static bool func_uses_bool_type(const CFuncAst& func, bool include_locals) {
   if (type_uses_bool(func.ret_type)) return true;
   for (uint32_t i = 0u; func.params && i < func.param_count; ++i) {
     if (type_uses_bool(func.params[i].type)) return true;
   }
   ExprVisitGuard guard;
-  for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
-    if (type_uses_bool(func.locals[i].type)) return true;
-    if (expr_uses_bool_type(guard, func.locals[i].init, 0u)) return true;
+  if (include_locals) {
+    for (uint32_t i = 0u; func.locals && i < func.local_count; ++i) {
+      if (type_uses_bool(func.locals[i].type)) return true;
+      if (expr_uses_bool_type(guard, func.locals[i].init, 0u)) return true;
+    }
   }
   return stmt_uses_bool_type(guard, func.body, 0u);
 }
@@ -752,7 +754,7 @@ class CPrinter {
       if (opts_.emit_stdint_header) {
         emit_c("#include <stdint.h>\n");
       }
-      if (func_uses_bool_type(func)) {
+      if (func_uses_bool_type(func, opts_.emit_decls_at_top)) {
         emit_c("#include <stdbool.h>\n");
       }
       if (func.arm64_math_header) {
@@ -1417,7 +1419,11 @@ class CPrinter {
         emit_unk_extern_decls(func);
       }
       emit_call_extern_decls(func, call_decls);
-      if (declaration_conflict_) return;
+      if (declaration_conflict_) {
+        call_decls_ = nullptr;
+        cur_func_ = nullptr;
+        return;
+      }
       record_line(func.entry_addr, func.entry_block);
       const hex::StringView emitted_name = resolve_emitted_func_name(func);
       if (func.name == hex::StringView("main", 4u) && emitted_name != func.name &&

@@ -1493,6 +1493,169 @@ static void test_equal_offset_sp_phi_and_deep_sp_chain() {
 
 }  // namespace
 
+static void test_variadic_fixed_invalid_fail_closed_and_stdint_ptr_cast() {
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  // 1) Mismatched D0 (double) passed to variadic fixed `float` parameter must
+  //    set unknown_arg_count > 0 AND omit any `extern ... (double, ...)` decl.
+  {
+    IrInst insts[4]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_VEC, kSlotV0, 64u);
+    insts[1] = make_inst(OP_CONST, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0 + 1u, 64u);
+    insts[1].imm = 7ULL;
+    insts[2] = make_inst(OP_CALL, 0u, 0x1008ULL, REG_CLASS_VEC, kSlotV0, 32u);
+    insts[2].imm = 0x2000ULL;
+    insts[2].call_arg_off = 0u;
+    insts[2].call_arg_cnt = 2u;
+    uint32_t call_args[2] = {0u, 1u};
+    BlockTerm terms[1] = {{TERM_RET, 32u, 2u, 0u, 0u, -1, -1, 0x100CULL}};
+    uint64_t block_addrs[1] = {0x1000ULL};
+    uint32_t inst_count = 3u;
+
+    IrType t_arr[3]{};
+    t_arr[0] = IrType::float64();
+    t_arr[1] = IrType::uint_n(64u);
+    t_arr[2] = IrType::float32();
+    IrTypeMap tmap{};
+    tmap.types = t_arr;
+    tmap.value_count = 3u;
+
+    SsaCallSite site{};
+    site.call_inst_id = 2u;
+    site.target = 0x2000ULL;
+    site.has_proto = true;
+    site.is_variadic = true;
+    site.fixed_param_count = 1u;
+    site.arg_count = 1u;
+    site.arg_value_ids[0] = 0u;
+    site.arg_piece_value_ids[0][0] = 0u;
+    site.variadic_arg_count = 1u;
+    site.variadic_arg_ids[0] = 1u;
+    site.abi.arg_count = 1u;
+    site.abi.args[0].param_index = 0;
+    site.abi.args[0].kind = hex::decomp::ir::CallArgBindingKind::REG;
+    site.abi.args[0].reg_count = 1u;
+    site.abi.args[0].regs[0] = {hex::abi::RegBank::FP, 0u};
+    site.abi.args[0].abi_class = hex::abi::AbiClass::FP;
+    site.abi.args[0].bits = 32u;
+    site.abi.args[0].bytes = 4u;
+    site.abi.args[0].is_fp = true;
+    site.abi.ret.kind = hex::decomp::ir::CallReturnKind::FP_SCALAR;
+    site.abi.ret.bits = 32u;
+    site.abi.ret.bytes = 4u;
+    site.abi.ret.is_fp = true;
+
+    SsaCallAbiTable abi_table{};
+    abi_table.sites = &site;
+    abi_table.count = 1u;
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &inst_count;
+    in.inst_cap = 4u;
+    in.block_terms = terms;
+    in.block_count = 1u;
+    in.entry_block = 0u;
+    in.block_addrs = block_addrs;
+    in.call_args = call_args;
+    in.call_arg_count = 2u;
+    in.types = &tmap;
+    in.call_abi = &abi_table;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.func_addr = 0x1000ULL;
+    cfg.ret_type = CType::f(32u);
+    cfg.printer.emit_stdint_header = true;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.unknown_arg_count > 0u);
+    CHECK(res.printed.text != nullptr);
+    CHECK(!contains_str(res.printed.text, "extern float sub_2000(double"));
+    CHECK(!contains_str(res.printed.text, "extern float sub_2000("));
+  }
+
+  // 2) GP->pointer variadic fixed argument with emit_stdint_header == false
+  //    must use uint64_t instead of uintptr_t.
+  {
+    arena.reset();
+    IrInst insts[4]{};
+    insts[0] = make_inst(OP_PARAM, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[1] = make_inst(OP_CONST, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0 + 1u, 64u);
+    insts[1].imm = 9ULL;
+    insts[2] = make_inst(OP_CALL, 0u, 0x1008ULL, REG_CLASS_GP, kSlotX0, 64u);
+    insts[2].imm = 0x3000ULL;
+    insts[2].call_arg_off = 0u;
+    insts[2].call_arg_cnt = 2u;
+    uint32_t call_args[2] = {0u, 1u};
+    BlockTerm terms[1] = {{TERM_RET, 64u, 2u, 0u, 0u, -1, -1, 0x100CULL}};
+    uint64_t block_addrs[1] = {0x1000ULL};
+    uint32_t inst_count = 3u;
+
+    IrType t_arr[3]{};
+    t_arr[0] = IrType::uint_n(64u);
+    t_arr[1] = IrType::uint_n(64u);
+    t_arr[2] = IrType::uint_n(64u);
+    IrTypeMap tmap{};
+    tmap.types = t_arr;
+    tmap.value_count = 3u;
+
+    SsaCallSite site{};
+    site.call_inst_id = 2u;
+    site.target = 0x3000ULL;
+    site.has_proto = true;
+    site.is_variadic = true;
+    site.fixed_param_count = 1u;
+    site.arg_count = 1u;
+    site.arg_value_ids[0] = 0u;
+    site.arg_piece_value_ids[0][0] = 0u;
+    site.variadic_arg_count = 1u;
+    site.variadic_arg_ids[0] = 1u;
+    site.abi.arg_count = 1u;
+    site.abi.args[0].param_index = 0;
+    site.abi.args[0].kind = hex::decomp::ir::CallArgBindingKind::REG;
+    site.abi.args[0].reg_count = 1u;
+    site.abi.args[0].regs[0] = {hex::abi::RegBank::GP, 0u};
+    site.abi.args[0].abi_class = hex::abi::AbiClass::POINTER;
+    site.abi.args[0].bits = 64u;
+    site.abi.args[0].bytes = 8u;
+    site.abi.ret.kind = hex::decomp::ir::CallReturnKind::GPR1;
+    site.abi.ret.bits = 64u;
+    site.abi.ret.bytes = 8u;
+
+    SsaCallAbiTable abi_table{};
+    abi_table.sites = &site;
+    abi_table.count = 1u;
+
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &inst_count;
+    in.inst_cap = 4u;
+    in.block_terms = terms;
+    in.block_count = 1u;
+    in.entry_block = 0u;
+    in.block_addrs = block_addrs;
+    in.call_args = call_args;
+    in.call_arg_count = 2u;
+    in.types = &tmap;
+    in.call_abi = &abi_table;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.func_addr = 0x1000ULL;
+    cfg.ret_type = CType::u(64u);
+    cfg.printer.emit_stdint_header = false;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.unknown_arg_count == 0u);
+    CHECK(res.printed.text != nullptr);
+    CHECK(contains_str(res.printed.text, "extern uint64_t sub_3000(void*, ...);"));
+    CHECK(!contains_str(res.printed.text, "uintptr_t"));
+  }
+}
+
 int main() {
   test_hfa_and_struct_packed_call_args_and_sret_x8();
   test_gpr2_and_hfa_return_types();
@@ -1504,6 +1667,7 @@ int main() {
   test_fp_long_double_fp16_hva_and_single_vec64_returns();
   test_hex_vec64_typedef_and_aarch64_recompile();
   test_hex_vec128_typedef_and_aarch64_q0_abi();
+  test_variadic_fixed_invalid_fail_closed_and_stdint_ptr_cast();
   test_callee_saved_store_at_or_above_entry_sp_not_elided();
   test_128bit_q_callee_spill_elided_before_q_validation();
   test_equal_offset_sp_phi_and_deep_sp_chain();

@@ -1656,6 +1656,33 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     assert(contains(pr.text, "extern hex_ret_f32x2_t get_pair_f32();\n"));
     assert(check_c_syntax_gnu11(pr.text));
   }
+
+  //   9) Hidden bool local must not emit #include <stdbool.h> when
+  //      opts.emit_decls_at_top is false.
+  {
+    CDecl locals[1] = {b.make_decl("hidden_flag", CType::bool_t())};
+    CStmt* stmts[1] = {b.make_return(nullptr)};
+    CFuncAst fn{};
+    fn.name = "hidden_bool_local";
+    fn.ret_type = CType::void_t();
+    fn.locals = locals;
+    fn.local_count = 1u;
+    fn.body = b.make_block(stmts, 1u);
+
+    CPrinterOptions opts_off = opts;
+    opts_off.emit_decls_at_top = false;
+    CPrintResult pr_off = print_c_function(arena, fn, opts_off);
+    assert(pr_off.ok && !pr_off.truncated);
+    assert(!contains(pr_off.text, "#include <stdbool.h>"));
+    assert(check_c_syntax_gnu11(pr_off.text));
+
+    CPrinterOptions opts_on = opts;
+    opts_on.emit_decls_at_top = true;
+    CPrintResult pr_on = print_c_function(arena, fn, opts_on);
+    assert(pr_on.ok && !pr_on.truncated);
+    assert(contains(pr_on.text, "#include <stdbool.h>\n"));
+    assert(check_c_syntax_gnu11(pr_on.text));
+  }
 }
 
 static void test_hidden_locals_do_not_exhaust_global_externs() {
