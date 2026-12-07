@@ -445,7 +445,9 @@ def run_reduce(a):
     for f in fixtures:
         name = f["id"].replace("@", "_") + ".json"
         target_dir = fxdir if f.get("minimized") and f.get("inputs") else failures
+        other = failures if target_dir == fxdir else fxdir
         (target_dir / name).write_text(json.dumps(f, indent=1) + "\n")
+        (other / name).unlink(missing_ok=True)
     ok = [f for f in fixtures if f.get("minimized")]
     summary = {"counterexamples": len(fixtures), "minimized": len(ok),
                "minimizationSuccessRate": round(len(ok) / max(1, len(fixtures)), 3),
@@ -496,6 +498,8 @@ def check_fixture(fx, work: Path, build_dir: str, dec_client=None):
                                                         build_dir=build_dir), work / "livev")
                 if k2 or rep.get("verdict", "").startswith("mismatch"):
                     out["live"] = "open"
+                elif k2 is None:
+                    out["live"] = "inconclusive"
                 elif rep.get("verdict") == "pass":
                     out["live"] = "fixed"
                 else:
@@ -520,7 +524,11 @@ def run_regress(a):
     try:
         for f in fixtures:
             fx = json.loads(f.read_text())
-            rows.append(check_fixture(fx, out / "work" / f.stem, build_dir, dec))
+            try:
+                rows.append(check_fixture(fx, out / "work" / f.stem, build_dir, dec))
+            except Exception as e:  # malformed or unreproducible fixture is a recorded failure
+                rows.append({"id": fx.get("id", f.stem), "frozenDetected": False,
+                             "error": f"{type(e).__name__}: {e}"})
     finally:
         if dec:
             dec.close()

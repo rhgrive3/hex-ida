@@ -265,6 +265,7 @@ def validate_class(name, samples=200, seed=1, min_valid=40):
         except AssertionError as e:
             if u is None:
                 stats["unicornRejected"] += 1
+                stats["lifterRejectedLimitations"] = stats.get("lifterRejectedLimitations", 0) + 1
                 continue
             stats["lifterLimitations"] += 1
             stats["examples"].append({"word": f"{w:#010x}", "lifterError": str(e)[:200]})

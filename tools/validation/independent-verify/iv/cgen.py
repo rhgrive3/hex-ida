@@ -247,7 +247,7 @@ def gen_memory(rng, cid):
         src = (f"int64_t {cid}(const void *p, uint32_t o) {{\n  const uint8_t *b = (const uint8_t *)p + (o & 15u);\n"
                f"  return (int64_t)*(const int8_t *)b + (int64_t)*(const int16_t *)(const void *)(b + 2) + (int64_t)*(const uint16_t *)(const void *)(b + 4) + (int64_t)*(const int32_t *)(const void *)(b + 8);\n}}\n")
     else:
-        src = (f"{t} *{cid}({t} *p, {t} v, uint32_t n) {{\n  for (uint32_t i = 0; i < (n & 7u); ++i) *p++ = v++;\n  return p;\n}}\n")
+        src = (f"{t} *{cid}({t} *p, {t} v, uint32_t n) {{\n  for (uint32_t i = 0; i < (n & 7u); ++i) {{ *p++ = v; v = ({t})(({u})v + 1u); }}\n  return p;\n}}\n")
     return HEADER + src
 
 
@@ -396,7 +396,7 @@ def gen_mulhi(rng, cid):
     elif kind == "remconst":
         src = f"int32_t {cid}(int32_t a, uint32_t b) {{\n  return a % {d} + (int32_t)(b % {d}u);\n}}\n"
     else:
-        src = f"int64_t {cid}(int32_t a, int32_t b, uint32_t c) {{\n  return (int64_t)a * b + (int64_t)((uint64_t)c * c);\n}}\n"
+        src = f"int64_t {cid}(int32_t a, int32_t b, uint32_t c) {{\n  return (int64_t)((uint64_t)((int64_t)a * b) + (uint64_t)c * c);\n}}\n"
     return HEADER + src
 
 

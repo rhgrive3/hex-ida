@@ -320,9 +320,6 @@ def run_mutation_campaign(a):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     opts = Options(vectors=48, seed=a.seed, build_dir=str(out / "build"))
-    tc.runtime_objects(opts.build_dir)
-    from .verify import original_exe
-    original_exe(opts.build_dir)
     # Bind resume to the exact selected records, input data and experiment.
     path = out / "mutants.jsonl"
     identity = {"seed": a.seed, "maxSubjects": a.max_subjects,
@@ -341,6 +338,9 @@ def run_mutation_campaign(a):
     rows = [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
     if any(r["subject"] not in {s["id"] for s in base} for r in rows):
         raise ValueError("mutation checkpoint contains an unselected subject")
+    tc.runtime_objects(opts.build_dir)
+    from .verify import original_exe
+    original_exe(opts.build_dir)
     done = {r["subject"] for r in rows}
     jobs = [(r, asdict(opts), str(out / "work" / r["id"].replace("@", "_")), a.seed + i, 3)
             for i, r in enumerate(base) if r["id"] not in done]

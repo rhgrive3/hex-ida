@@ -68,6 +68,10 @@ def _job(args):
         if not b.ok:
             out.update(kind="out-of-scope", reason=f"recompile-{b.stage}")
             return out
+        if (rep.get("subjectDigest") != subj.digest()
+                or rep["configs"]["O2sem"].get("executableSha256") != tc.file_sha256(b.exe)):
+            out.update(kind="unknown", reason="execution-binary-identity-not-established")
+            return out
         po, pd = equiv.programs_for(subj, w / "orig.elf", b.exe, rep["function"])
         orig_exe = verify.original_exe(build_dir)
         uni = oracle_unicorn.run_plan if oracle_unicorn.available() else None

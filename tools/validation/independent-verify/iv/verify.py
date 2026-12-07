@@ -288,7 +288,8 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
                         "comparedVectors": len(normal) - len(set(skipped)),
                         "nanPayloadOnly": len(nan_only) - len(set(unk_proto)), "exceptionalDivergence": exc_div,
                         "unknownProtoArgDiffs": len(set(unk_proto)),
-                        "budgetSkipped": len(set(skipped) - set(mism)),
+                        "budgetSkipped": len(set(skipped)),
+                        "executableSha256": tc.file_sha256(b.exe),
                         "injectedDecls": list(b.injected_decls)}
     report["configs"] = configs
     report["injectedDecls"] = sorted({d for b in builds.values() for d in b.injected_decls})
@@ -396,18 +397,15 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
             return "abi-ambiguous"
         return "mismatch" if not dec.get("loss") else "mismatch-declared-loss"
     sem = [c for c in ("O0", "O2sem") if c in built]
-    starved = [c for c in built if configs[c].get("budgetSkipped") and not configs[c].get("mismatches")]
-    if starved:
-        # Vectors were skipped after timeouts and nothing else differed: the
-        # skipped vectors were never compared, so this is not agreement.
-        report["reason"] = "timeout-budget:" + ",".join(starved)
-        return "inconclusive"
+    starved = [c for c in built if configs[c].get("budgetSkipped")]
+    domain = report.get("vectors", {})
+    incomplete = domain.get("harnessFailure", 0) or domain.get("oracleConflict", 0)
     sem_bad = {c: configs[c]["mismatches"] for c in sem}
     ub_bad = configs.get("O2ub", {}).get("mismatches", 0)
     if sem and all(sem_bad[c] > 0 for c in sem):
         bad = [c for c in built if configs[c]["mismatches"]]
         complete = (all(c in built for c in opts.configs)
-                    and not any(configs[c].get("budgetSkipped") for c in built))
+                    and not starved and not incomplete)
         if complete and all(_abi_profile_only(subject, dec, opts, workdir,
                                               configs[c]["mismatchVectors"], c) for c in bad):
             return "abi-profile-dependent"
@@ -422,6 +420,12 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
         return "ub-sensitive"
     if report["ordering"]["weakened"]:
         return "ordering-weakened"
+    if incomplete:
+        report["reason"] = "incomplete-original-observations"
+        return "inconclusive"
+    if starved:
+        report["reason"] = "timeout-budget:" + ",".join(starved)
+        return "inconclusive"
     if any(configs[c].get("unknownProtoArgDiffs") for c in built):
         report["reason"] = "call arguments differ for a callee with unknown prototype"
         return "abi-ambiguous"
