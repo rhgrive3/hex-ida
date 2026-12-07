@@ -402,6 +402,7 @@ export function applyWorkspaceProject(app, project){
     autoReport:app.autoReport,
     projectAnnotations:app.projectAnnotations,
     lastGoal:app.lastGoal,
+    lastGoalContext:app.lastGoalContext,
     navEntries:app.navigation?app.navigation.entries:null,
     navIndex:app.navigation?app.navigation.index:null,
     navBookmarks:app.navigation?app.navigation.bookmarks:null,
@@ -484,6 +485,7 @@ export function applyWorkspaceProject(app, project){
     app.autoReport=previous.autoReport;
     app.projectAnnotations=previous.projectAnnotations;
     app.lastGoal=previous.lastGoal;
+    app.lastGoalContext=previous.lastGoalContext;
     if(app.navigation){
       if(previous.navEntries!==null)app.navigation.entries=previous.navEntries;
       if(previous.navIndex!==null)app.navigation.index=previous.navIndex;
@@ -552,6 +554,7 @@ export function applyWorkspaceProject(app, project){
     }
     // Restore last query (clear when absent)
     app.lastGoal = navigation.lastQuery ? { text: navigation.lastQuery } : null;
+    app.lastGoalContext = null;
     // Restore navigation history & cursor (empty history clears previous entries)
     const history=navigation.history||[];
     if(app.navigation){

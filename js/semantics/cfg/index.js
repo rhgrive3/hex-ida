@@ -439,9 +439,10 @@ export function analyzeSemanticDominance(cfg, options = {}) {
       else high = mid;
     }
     const chain = new Array(len + 1);
-    for (let k = 0; k < low; k += 1) { tick(); chain[k] = parentChain[k]; }
+    // The whole allocation and copy were already charged above.
+    for (let k = 0; k < low; k += 1) { chain[k] = parentChain[k]; }
     chain[low] = id;
-    for (let k = low; k < len; k += 1) { tick(); chain[k + 1] = parentChain[k]; }
+    for (let k = low; k < len; k += 1) { chain[k + 1] = parentChain[k]; }
     domChains[i] = chain;
   }
   idomIdx[0] = -1;

@@ -1434,7 +1434,9 @@ bool match_magic_div_mod(
             out->is_signed = 0u;
             out->is_modulo = 0u;
             out->width = 32u;
-            out->dividend = base_x;
+            // A narrow ZEXT may mask bits of a wider source. Keep that
+            // operand instead of recovering an unmasked u32 dividend.
+            out->dividend = zext_from_u32 && insts[r_id].imm < 32ULL ? raw_var : base_x;
             out->divisor = C;
             return true;
           }

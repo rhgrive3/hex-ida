@@ -45,7 +45,8 @@ test('SHLD/SHRD r32 with an effective count of 0 still zero-extends the destinat
     const bytes = Uint8Array.from([0x66, 0x0f, 0xa4, 0xc8, 0x00]);
     const [row] = session.decode(bytes, 0x401000n);
     const { result } = dispatchX86MachineEffects({ ...row, instructionId: 'i0' });
-    assert.equal(result.operations.filter((o) => o.kind === 'register-write').length, 0);
+    assert.equal(result.completeness, 'exact');
+    assert.equal(result.operations.filter((o) => o.kind === 'register-write' || o.kind === 'flag-write').length, 0);
   } finally {
     session.close();
   }

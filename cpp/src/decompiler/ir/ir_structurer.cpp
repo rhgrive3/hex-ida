@@ -1042,15 +1042,18 @@ class CfgStructurer {
     // (when loop_exit != merge_block) cannot use C `break;` (which only breaks the switch)
     // and would otherwise duplicate loop_exit inside and outside the loop.
     if (loop_exit >= 0 && loop_exit != merge_block) {
+      // Reuse one worklist and generation-stamped visited array for all cases.
+      uint32_t* vis = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+      uint32_t* q = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+      uint32_t stamp = 0u;
       auto case_reaches_outer_exit = [&](int32_t start) -> bool {
         if (!is_valid_block(start) || start == merge_block) return false;
         if (start == loop_exit) return true;
-        uint8_t* vis = hex::arena_alloc_zeroed<uint8_t>(*arena_, n_);
-        uint32_t* q = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
-        if (!vis || !q) return true;  // conservative on OOM
+        if (!vis || !q || stamp == UINT32_MAX) return true;  // conservative on OOM
+        ++stamp;
         uint32_t qh = 0u;
         uint32_t qt = 0u;
-        vis[static_cast<uint32_t>(start)] = 1u;
+        vis[static_cast<uint32_t>(start)] = stamp;
         q[qt++] = static_cast<uint32_t>(start);
         while (qh < qt) {
           const uint32_t u = q[qh++];
@@ -1059,8 +1062,8 @@ class CfgStructurer {
             const int32_t vi = static_cast<int32_t>(v);
             if (vi == loop_exit) return true;
             if (vi == merge_block || vi == loop_header) continue;
-            if (!vis[v]) {
-              vis[v] = 1u;
+            if (vis[v] != stamp) {
+              vis[v] = stamp;
               q[qt++] = v;
             }
           }
@@ -1548,6 +1551,15 @@ class CfgStructurer {
         const bool f_fall = f_valid && blk.succ_false == next_b;
         if ((t_fall || !t_valid) && (f_fall || !f_valid)) {
           // Both targets fall through to next_b (or invalid); no goto needed.
+          // The condition still has to be evaluated when it has side effects.
+          if (expr_has_side_effects(blk.cond)) {
+            CStmt* es = builder_.make_expr_stmt(blk.cond, taddr, blk.id);
+            if (!es || !stmts.push_back(es)) {
+              res.ok = false;
+              res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
+              return res;
+            }
+          }
         } else if (t_valid && !t_fall && (!f_valid || f_fall)) {
           CStmt* gt = builder_.make_goto(make_label_name(builder_, cfg_.blocks[blk.succ_true].id), taddr, blk.id);
           CStmt* tb = builder_.make_block(&gt, 1u, taddr, blk.id);

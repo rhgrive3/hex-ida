@@ -394,7 +394,8 @@ export class ProductRouter {
       this._setStackEntry(this.depth, fullPath, null);
     }
     if (previousView && previousView !== nextView) this.disposeView(previousView);
-    if (state && nextView && typeof nextView.restoreState === 'function') {
+    if (commitGeneration === this._commitGeneration && this.view === nextView &&
+        state && nextView && typeof nextView.restoreState === 'function') {
       this._pendingRestore = true;
       requestAnimationFrame(() => {
         if (commitGeneration !== this._commitGeneration || this.view !== nextView) return;
