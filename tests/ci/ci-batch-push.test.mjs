@@ -119,6 +119,19 @@ test('batch-push coalesces parallel agent branches into one atomic push and fail
     assert.equal(next.status, 'dry-run-ok');
     assert.deepEqual(next.coalescedCommits.map(c => c.sha), [nextSha]);
     assert.equal(git(['rev-parse', 'origin/feat/pr'], work), res.headSha);
+
+    // Reverting the prior replay must not make the original source disappear
+    // when the same staging branch is submitted with an appended change.
+    git(['reset', '--hard', 'origin/feat/pr'], work);
+    git(['revert', '--no-edit', res.headSha], work);
+    git(['push', 'origin', 'feat/pr'], work);
+    const revertedHead = git(['rev-parse', 'origin/feat/pr'], work);
+    const originalB = git(['rev-parse', 'agent/b^'], work);
+    const reapplied = runBatchPush({ repoRoot: work, branch: 'feat/pr', sources: ['agent/a', 'agent/b'], dryRun: true });
+    assert.deepEqual(reapplied.coalescedCommits.map(c => c.sha), [originalB, nextSha]);
+    assert.equal(git(['show', reapplied.headSha + ':b.txt'], work), 'agent b');
+    assert.equal(git(['show', reapplied.headSha + ':b2.txt'], work), 'agent b next');
+    assert.equal(git(['rev-parse', 'origin/feat/pr'], work), revertedHead);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

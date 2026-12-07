@@ -68,6 +68,27 @@ function mustGit(args, opts) {
   return res.stdout.trim();
 }
 
+// Requires Git 2.40+ (merge-tree --merge-base). Do not disguise unsupported
+// Git operations as an ordinary content conflict.
+function requireReplayGit(repoRoot) {
+  const version = mustGit(['--version'], { cwd: repoRoot });
+  const match = /^git version (\d+)\.(\d+)/.exec(version);
+  if (!match || Number(match[1]) < 2 || (Number(match[1]) === 2 && Number(match[2]) < 40)) {
+    throw new Error(`batch-push requires Git 2.40 or newer for replay verification; found ${version}`);
+  }
+}
+
+function replayTree(sourceParent, target, source, opts) {
+  const result = git(['merge-tree', '--write-tree', '--no-messages', '--merge-base=' + sourceParent, target, source], opts);
+  if (result.status === 1) return null; // content conflict, not proof of incorporation
+  if (result.status !== 0) {
+    throw new Error(`replay verification failed (Git 2.40+ required, exit ${result.status}): ${(result.stderr || result.stdout || '').trim()}`);
+  }
+  const tree = result.stdout.trim();
+  if (!/^[0-9a-f]{40,64}$/.test(tree)) throw new Error('invalid replay verification tree');
+  return tree;
+}
+
 // An exact source SHA in a cherry-pick trailer is only a candidate identity.
 // Reconstruct the clean three-way replay and compare its complete tree, so a
 // forged or edited trailer alone can never silently discard a source commit.
@@ -81,14 +102,18 @@ function alreadyReplayed(source, baseRef, repoRoot) {
     const sourceParents = mustGit(['rev-list', '--parents', '-n', '1', source], opts).split(' ');
     const replayParents = mustGit(['rev-list', '--parents', '-n', '1', replay], opts).split(' ');
     if (sourceParents.length !== 2 || replayParents.length !== 2) continue;
-    const result = git(['merge-tree', '--write-tree', '--no-messages', '--merge-base=' + sourceParents[1], replayParents[1], source], opts);
-    if (result.status !== 0) continue;
-    if (result.stdout.trim() === mustGit(['rev-parse', replay + '^{tree}'], opts)) return true;
+    const historical = replayTree(sourceParents[1], replayParents[1], source, opts);
+    if (historical !== mustGit(['rev-parse', replay + '^{tree}'], opts)) continue;
+    // History alone is not proof: the target may have reverted this replay.
+    // Skip only if reapplying the source to today's exact target is a no-op.
+    const current = replayTree(sourceParents[1], baseRef, source, opts);
+    return current === mustGit(['rev-parse', baseRef + '^{tree}'], opts);
   }
   return false;
 }
 
 export function collectPendingCommits({ repoRoot, baseRef, sources }) {
+  requireReplayGit(repoRoot);
   const seen = new Set();
   const commits = [];
   for (const src of sources) {
