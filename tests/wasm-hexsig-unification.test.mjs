@@ -548,3 +548,113 @@ test('signature producer and matcher use the same architecture, mode and version
     assert.equal(index.matchWasm(arm,HEXSIG_ARCH_ARM64,{normalizationMode:'cross-toolchain'})?.symbolName,'cross_mode');
   }
 });
+
+test('default public scanner and JS/WASM fallback preserve pack normalizationMode across v1/v2 x legacy/cross-toolchain x ARM64/x64', async () => {
+  const {
+    extractHexSig,
+    scoreHexSigPair,
+    HEXSIG_ARCH_X86_64,
+    HEXSIG_ENTRY_FLAGS,
+  } = await import('../js/analysis/signature/hex-sig-extractor.js');
+  const { x8664HexSigNormalizer } = await import('../js/targets/architecture/x86_64/hexsig-norm.js');
+  const { arm64HexSigNormalizer } = await import('../js/targets/architecture/arm64/hexsig-norm.js');
+  const { HexSigIndex } = await import('../js/analysis/signature/hex-sig-index.js');
+  const { createHexSigAutoScanner } = await import('../js/analysis/signature/hexsig-auto-scanner.js');
+
+  // 1) Empty symbol name rejected by both encode and decode (C++ parity)
+  assert.throws(() => encodeHsig1Pack({
+    entries: [{ symbolName: '', arch: HEXSIG_ARCH_ARM64, prologueLen: 4, pattern: wordsToBytes([0xd65f03c0]), mask: wordsToBytes([0xffffffff]) }],
+  }), /empty/i);
+
+  // 2) scoreHexSigPair does not false-positive when l1Simhash64 === 0n and MinHash is disjoint
+  const disjointScore = scoreHexSigPair(
+    { l1Simhash64: 0n, l1Minhash: new Uint32Array([1, 2, 3, 4]) },
+    { l1Simhash64: 0n, l1Minhash: new Uint32Array([5, 6, 7, 8]) },
+  );
+  assert.equal(disjointScore.simBits, 0);
+  assert.equal(disjointScore.sL1, 0);
+
+  // 3) ARM64 v1/v2 x legacy/cross-toolchain round-trip through default createHexSigAutoScanner (no explicit mode)
+  const armBase = wordsToBytes([
+    0xa9bf7bfd, 0x910003fd, 0xaa0003e1, 0x91000400,
+    0x91000800, 0x91000c00, 0xa8c17bfd, 0xd65f03c0,
+    0x10000014, 0xf9400681, 0xd503201f, 0xd65f03c0,
+  ]);
+  const armMutatedTail = wordsToBytes([
+    0xa9bf7bfd, 0x910003fd, 0xaa0003e1, 0x91000400,
+    0x91000800, 0x91000c00, 0xa8c17bfd, 0xd65f03c0,
+    0x10000014, 0xf9400a81, 0xd503201f, 0xd65f03c0,
+  ]);
+
+  for (const version of [1, 2]) {
+    for (const mode of ['legacy', 'cross-toolchain']) {
+      const sig = extractHexSig(armBase, arm64HexSigNormalizer, {
+        normalizerVersion: version,
+        normalizationMode: mode,
+        tailOffset: 32,
+        tailLen: 16,
+      });
+      const blob = encodeHsig1Pack({
+        entries: [{
+          ...sig,
+          symbolName: `arm_v${version}_${mode}`,
+          baseConfidence: 900,
+          minFuncLen: armBase.length,
+        }],
+        version,
+      });
+      const decoded = decodeHsig1Pack(blob);
+      assert.equal(decoded.normalizationMode, mode);
+      assert.equal(decoded.entries[0].normalizationMode, mode);
+      assert.equal(
+        (decoded.entries[0].flags & HEXSIG_ENTRY_FLAGS.CROSS_TOOLCHAIN) !== 0,
+        mode === 'cross-toolchain',
+      );
+
+      // Run through default public scanner (preferWasm: false -> JS fallback) WITHOUT passing normalizationMode
+      const idx = new HexSigIndex(decoded.entries);
+      const scanner = createHexSigAutoScanner({ hexSigIndex: idx, matchOpts: { preferWasm: false } });
+      const out = await scanner.run({
+        binaryMeta: { arch: 'arm64' },
+        functions: [
+          { vaHex: '0x1000', name: 'sub_1000', size: armBase.length },
+          { vaHex: '0x2000', name: 'sub_2000', size: armMutatedTail.length },
+        ],
+        readFunctionBytes: async (vaHex) => (vaHex === '0x1000' ? armBase : armMutatedTail),
+      });
+      // Exact bytes always match in both modes; mutated LDR imm12 after ADR matches in legacy (masked) and is rejected in cross-toolchain
+      assert.equal(out.results.some((r) => r.vaHex === '0x1000' && r.newName === `arm_v${version}_${mode}`), true);
+      assert.equal(
+        out.results.some((r) => r.vaHex === '0x2000'),
+        mode === 'legacy',
+      );
+    }
+  }
+
+  // 4) x86-64: extractHexSig(v2) matches v1 x86-64 pack; short-fn buildHexSigMatchQuery CRC16 matches extractHexSig; mixed v1+v2 index works
+  const x64Short = Uint8Array.from([0x55, 0x48, 0x89, 0xe5, 0xe8, 0x12, 0x34, 0x56, 0x78, 0x5d, 0xc3, 0x90]);
+  const x64SigV1 = extractHexSig(x64Short, x8664HexSigNormalizer, { normalizerVersion: 1 });
+  const x64SigV2 = extractHexSig(x64Short, x8664HexSigNormalizer, { normalizerVersion: 2 });
+  const x64ScanQ = buildHexSigMatchQuery(x64Short, HEXSIG_ARCH_X86_64);
+  assert.equal(x64ScanQ.crc16, x64SigV2.crc16, 'short x64 buildHexSigMatchQuery CRC16 must match normalized extractHexSig CRC16');
+
+  const x64PackV1 = decodeHsig1Pack(encodeHsig1Pack({
+    entries: [{ ...x64SigV1, symbolName: 'x64_v1_short', baseConfidence: 900, minFuncLen: x64Short.length }],
+    version: 1,
+  }));
+  const x64IdxV1 = new HexSigIndex(x64PackV1.entries);
+  assert.equal(x64IdxV1.match(x64SigV2).matched, true, 'x86-64 v2 extractHexSig query must match v1 x86-64 pack');
+
+  // Mixed v1 + v2 index must not throw in JS or WASM partition path
+  const mixedIdx = new HexSigIndex([
+    ...x64PackV1.entries,
+    {
+      ...extractHexSig(armBase, arm64HexSigNormalizer, { normalizerVersion: 2, normalizationMode: 'cross-toolchain', tailOffset: 32, tailLen: 16 }),
+      symbolName: 'arm_v2_cross',
+      baseConfidence: 900,
+      minFuncLen: armBase.length,
+    },
+  ]);
+  assert.equal(mixedIdx.match(x64ScanQ, { preferWasm: false }).symbolName, 'x64_v1_short');
+  assert.equal(mixedIdx.match(buildHexSigMatchQuery(armBase, HEXSIG_ARCH_ARM64), { preferWasm: false }).symbolName, 'arm_v2_cross');
+});

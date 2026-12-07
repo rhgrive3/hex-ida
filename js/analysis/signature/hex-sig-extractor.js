@@ -17,6 +17,7 @@ export const HEXSIG_ENTRY_FLAGS = Object.freeze({
   VENDOR_LIB: 1 << 2,
   CRYPTO_LIB: 1 << 3,
   VERSION_MASKED: 1 << 4,
+  CROSS_TOOLCHAIN: 1 << 5,
 });
 
 const FNV64_OFFSET = 0xcbf29ce484222325n;
@@ -198,18 +199,20 @@ export function scoreHexSigPair(queryFp, entryFp) {
   let sL1 = 0;
   const qSim = BigInt(q.l1Simhash64 ?? 0n) & MASK64;
   const eSim = BigInt(e.l1Simhash64 ?? 0n) & MASK64;
-  const hasMinhash = Boolean(q.l1Minhash && e.l1Minhash && q.l1Minhash.length >= 4 && e.l1Minhash.length >= 4);
-  const simBits = ((qSim !== 0n && eSim !== 0n) || hasMinhash) ? (64 - popcount64((qSim ^ eSim) & MASK64)) : 0;
+  const hasSimhash = qSim !== 0n && eSim !== 0n;
+  let mhHits = 0;
+  const qMh = q.l1Minhash;
+  const eMh = e.l1Minhash;
+  if (qMh && eMh && qMh.length >= 4 && eMh.length >= 4) {
+    for (let k = 0; k < 4; k++) {
+      if ((qMh[k] >>> 0) === (eMh[k] >>> 0) && (qMh[k] >>> 0) !== 0xffffffff) mhHits++;
+    }
+  }
+  const simBits = hasSimhash
+    ? (64 - popcount64((qSim ^ eSim) & MASK64))
+    : (mhHits > 0 ? Math.min(64, 40 + mhHits * 6) : 0);
   if (simBits >= 44) {
     const simPart = Math.floor((Math.max(0, simBits - 40) * 220) / 24);
-    let mhHits = 0;
-    const qMh = q.l1Minhash;
-    const eMh = e.l1Minhash;
-    if (qMh && eMh && qMh.length >= 4 && eMh.length >= 4) {
-      for (let k = 0; k < 4; k++) {
-        if ((qMh[k] >>> 0) === (eMh[k] >>> 0) && (qMh[k] >>> 0) !== 0xffffffff) mhHits++;
-      }
-    }
     const qProf = q.l1OpProfile32 >>> 0;
     const eProf = e.l1OpProfile32 >>> 0;
     let profDist = 0;
@@ -374,16 +377,28 @@ export function extractHexSig(codeBytes, normalizer, opts = {}) {
     ? computeNormalizedTailCrc16(bytes, normalizer, tailOffset, tailLen, normalizerVersion, normalizationMode)
     : crc16Ccitt(pattern, len > 16 ? 16 : 0, len);
 
-  const legacyNorm = normalizerVersion === 2 && normalizer.archId === HEXSIG_ARCH_ARM64
-    ? normalizer.normalizePrologue(bytes, { ...opts, normalizerVersion: 1, normalizationMode, tailOnly: true }) : null;
-  const legacyV1 = legacyNorm ? {
-    pattern: legacyNorm.pattern,
-    length: legacyNorm.length,
-    patternHash64: fnv1a64(legacyNorm.pattern.subarray(0, legacyNorm.length)),
-    crc16: tailLen > 0 ? computeNormalizedTailCrc16(bytes, normalizer, tailOffset, tailLen, 1, normalizationMode)
-      : crc16Ccitt(legacyNorm.pattern, len > 16 ? 16 : 0, len),
-    tailOffset, tailLen,
-  } : undefined;
+  let legacyV1;
+  if (normalizerVersion === 2 && normalizer.archId === HEXSIG_ARCH_ARM64) {
+    const legacyNorm = normalizer.normalizePrologue(bytes, { ...opts, normalizerVersion: 1, normalizationMode, tailOnly: true });
+    if (legacyNorm) {
+      legacyV1 = {
+        pattern: legacyNorm.pattern,
+        length: legacyNorm.length,
+        patternHash64: fnv1a64(legacyNorm.pattern.subarray(0, legacyNorm.length)),
+        crc16: tailLen > 0 ? computeNormalizedTailCrc16(bytes, normalizer, tailOffset, tailLen, 1, normalizationMode)
+          : crc16Ccitt(legacyNorm.pattern, len > 16 ? 16 : 0, len),
+        tailOffset, tailLen,
+      };
+    }
+  } else if (normalizerVersion === 2 && normalizer.archId === HEXSIG_ARCH_X86_64) {
+    legacyV1 = {
+      pattern,
+      length: len,
+      patternHash64,
+      crc16: tailLen > 0 ? computeNormalizedTailCrc16(bytes, normalizer, tailOffset, tailLen, 1, normalizationMode) : tailCrc16,
+      tailOffset, tailLen,
+    };
+  }
   const tokens = norm.tokens || Array.from(pattern.subarray(0, len), (b, i) => ((b << 8) | (mask[i] & 0xff)) & 0xffff);
   const l1Simhash64 = computeSimHash64(tokens);
   const l1Minhash = computeMinHash4(tokens);
@@ -536,6 +551,55 @@ export function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32, norm
   return bytes.subarray(0, limit);
 }
 
+const X64_MODRM_OP_LUT = new Uint8Array(256);
+for (const op of [
+  0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0a, 0x0b,
+  0x20, 0x21, 0x22, 0x23, 0x28, 0x29, 0x2a, 0x2b,
+  0x30, 0x31, 0x32, 0x33, 0x38, 0x39, 0x3a, 0x3b,
+  0x63, 0x69, 0x6b,
+  0x80, 0x81, 0x83, 0x84, 0x85, 0x86, 0x87,
+  0x88, 0x89, 0x8a, 0x8b, 0x8d,
+  0xc0, 0xc1, 0xc6, 0xc7,
+  0xd0, 0xd1, 0xd2, 0xd3,
+  0xf6, 0xf7, 0xfe, 0xff,
+]) {
+  X64_MODRM_OP_LUT[op] = 1;
+}
+
+function x64TwoByteHasModrm(op2) {
+  return (
+    (op2 >= 0x40 && op2 <= 0x4f) || (op2 >= 0x90 && op2 <= 0x9f)
+    || op2 === 0xb6 || op2 === 0xb7 || op2 === 0xbe || op2 === 0xbf || op2 === 0xaf || op2 === 0x1f
+    || op2 === 0xa3 || op2 === 0xab || op2 === 0xb3 || op2 === 0xbb || op2 === 0xbc || op2 === 0xbd
+    || (op2 >= 0x10 && op2 <= 0x17) || (op2 >= 0x28 && op2 <= 0x2f)
+  );
+}
+
+function x64MaskRange(out, normLen, start, count) {
+  const end = start + count < normLen ? start + count : normLen;
+  for (let k = start; k < end; k++) out[k] = 0;
+}
+
+function x64ConsumeModrm(bytes, out, normLen, p) {
+  if (p >= normLen) return normLen;
+  const modrm = bytes[p++];
+  const mod = (modrm >>> 6) & 3;
+  const rm = modrm & 7;
+  let sibDisp32 = false;
+  if (mod !== 3 && rm === 4) {
+    if (p >= normLen) return normLen;
+    const sib = bytes[p++];
+    if (mod === 0 && (sib & 7) === 5) sibDisp32 = true;
+  }
+  if (mod === 0 && rm === 5) {
+    x64MaskRange(out, normLen, p, 4);
+    return (p + 4 <= normLen) ? (p + 4) : normLen;
+  }
+  if (sibDisp32 || mod === 2) return (p + 4 <= normLen) ? (p + 4) : normLen;
+  if (mod === 1) return (p + 1 <= normLen) ? (p + 1) : normLen;
+  return p;
+}
+
 export function normalizePrologueBytesForHash(bytes, archId, normalizerVersion = 2, maxBytes = 32, normalizationMode = 'legacy') {
   if (!bytes || bytes.length === 0) return new Uint8Array(0);
   if (archId === HEXSIG_ARCH_ARM64) {
@@ -545,45 +609,6 @@ export function normalizePrologueBytesForHash(bytes, archId, normalizerVersion =
   if (archId === HEXSIG_ARCH_X86_64) {
     const normLen = Math.min(maxBytes, bytes.length);
     const out = bytes.slice(0, normLen);
-    const maskRange = (start, count) => {
-      for (let k = 0; k < count && (start + k) < normLen; k++) out[start + k] = 0;
-    };
-    const consumeModrm = (p) => {
-      if (p >= normLen) return normLen;
-      const modrm = bytes[p++];
-      const mod = (modrm >>> 6) & 3;
-      const rm = modrm & 7;
-      let sibDisp32 = false;
-      if (mod !== 3 && rm === 4) {
-        if (p >= normLen) return normLen;
-        const sib = bytes[p++];
-        if (mod === 0 && (sib & 7) === 5) sibDisp32 = true;
-      }
-      if (mod === 0 && rm === 5) {
-        maskRange(p, 4);
-        return (p + 4 <= normLen) ? (p + 4) : normLen;
-      }
-      if (sibDisp32 || mod === 2) return (p + 4 <= normLen) ? (p + 4) : normLen;
-      if (mod === 1) return (p + 1 <= normLen) ? (p + 1) : normLen;
-      return p;
-    };
-    const twoByteHasModrm = (op2) => (
-      (op2 >= 0x40 && op2 <= 0x4f) || (op2 >= 0x90 && op2 <= 0x9f)
-      || op2 === 0xb6 || op2 === 0xb7 || op2 === 0xbe || op2 === 0xbf || op2 === 0xaf || op2 === 0x1f
-      || op2 === 0xa3 || op2 === 0xab || op2 === 0xb3 || op2 === 0xbb || op2 === 0xbc || op2 === 0xbd
-      || (op2 >= 0x10 && op2 <= 0x17) || (op2 >= 0x28 && op2 <= 0x2f)
-    );
-    const modrmOps = new Set([
-      0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0a, 0x0b,
-      0x20, 0x21, 0x22, 0x23, 0x28, 0x29, 0x2a, 0x2b,
-      0x30, 0x31, 0x32, 0x33, 0x38, 0x39, 0x3a, 0x3b,
-      0x63, 0x69, 0x6b,
-      0x80, 0x81, 0x83, 0x84, 0x85, 0x86, 0x87,
-      0x88, 0x89, 0x8a, 0x8b, 0x8d,
-      0xc0, 0xc1, 0xc6, 0xc7,
-      0xd0, 0xd1, 0xd2, 0xd3,
-      0xf6, 0xf7, 0xfe, 0xff,
-    ]);
     let pos = 0;
     while (pos < normLen) {
       if (pos + 4 <= normLen && bytes[pos] === 0xf3 && bytes[pos + 1] === 0x0f && bytes[pos + 2] === 0x1e && bytes[pos + 3] === 0xfa) {
@@ -603,21 +628,21 @@ export function normalizePrologueBytesForHash(bytes, archId, normalizerVersion =
       if (p >= normLen) break;
       const op = bytes[p++];
       if (op === 0xe8 || op === 0xe9) {
-        maskRange(p, 4);
+        x64MaskRange(out, normLen, p, 4);
         pos = (p + 4 <= normLen) ? (p + 4) : normLen;
       } else if (op === 0xeb || (op >= 0x70 && op <= 0x7f)) {
-        maskRange(p, 1);
+        x64MaskRange(out, normLen, p, 1);
         pos = (p + 1 <= normLen) ? (p + 1) : normLen;
       } else if (op === 0x0f && p < normLen) {
         const op2 = bytes[p++];
         if (op2 >= 0x80 && op2 <= 0x8f) {
-          maskRange(p, 4);
+          x64MaskRange(out, normLen, p, 4);
           pos = (p + 4 <= normLen) ? (p + 4) : normLen;
         } else if (op2 === 0xba) {
-          p = consumeModrm(p);
+          p = x64ConsumeModrm(bytes, out, normLen, p);
           pos = (p + 1 <= normLen) ? (p + 1) : normLen;
-        } else if (twoByteHasModrm(op2)) {
-          pos = consumeModrm(p);
+        } else if (x64TwoByteHasModrm(op2)) {
+          pos = x64ConsumeModrm(bytes, out, normLen, p);
         } else {
           pos = p;
         }
@@ -625,7 +650,7 @@ export function normalizePrologueBytesForHash(bytes, archId, normalizerVersion =
         pos = p;
       } else if (op >= 0xb8 && op <= 0xbf) {
         const immLen = ((rex & 0x08) !== 0) ? 8 : (has66 ? 2 : 4);
-        if (immLen >= 4) maskRange(p, immLen);
+        if (immLen >= 4) x64MaskRange(out, normLen, p, immLen);
         pos = (p + immLen <= normLen) ? (p + immLen) : normLen;
       } else if (op === 0x6a || (op >= 0xb0 && op <= 0xb7) || op === 0x04 || op === 0x0c || op === 0x14 || op === 0x1c || op === 0x24 || op === 0x2c || op === 0x34 || op === 0x3c || op === 0xa8) {
         pos = (p + 1 <= normLen) ? (p + 1) : normLen;
@@ -634,9 +659,9 @@ export function normalizePrologueBytesForHash(bytes, archId, normalizerVersion =
         pos = (p + ilen <= normLen) ? (p + ilen) : normLen;
       } else if (op === 0xc2) {
         pos = (p + 2 <= normLen) ? (p + 2) : normLen;
-      } else if (modrmOps.has(op) && p < normLen) {
+      } else if (X64_MODRM_OP_LUT[op] && p < normLen) {
         const modrm = bytes[p];
-        p = consumeModrm(p);
+        p = x64ConsumeModrm(bytes, out, normLen, p);
         if (op === 0x80 || op === 0x83 || op === 0xc0 || op === 0xc1 || op === 0xc6 || op === 0x6b) {
           p = (p + 1 <= normLen) ? (p + 1) : normLen;
         } else if (op === 0x81 || op === 0xc7 || op === 0x69) {

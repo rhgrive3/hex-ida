@@ -588,6 +588,108 @@ void test_arm64_tail_crc_normalizer_parity() {
   }
 }
 
+void test_entry_cross_toolchain_flag_roundtrip() {
+  // ARM64 ADR x20, #0x0; LDR x1, [x20, #0x8] in tail (bytes 32..39):
+  // In legacy mode, ADR sets adrp_reg_mask[20]=1 so LDR imm12 is masked;
+  // in cross-toolchain mode, ADR clears adrp_reg_mask[20]=0 so LDR imm12 is preserved.
+  const std::vector<uint32_t> prol_legacy = {
+      0xA9BF7BFDu, 0x910003FDu, 0xD2800020u, 0x91000400u,
+      0x91000800u, 0x91000C00u, 0xA8C17BFDu, 0xD65F03C0u};
+  const std::vector<uint32_t> prol_cross = {
+      0xA9BF7BFDu, 0x910003FDu, 0xD2800040u, 0x91000400u,
+      0x91000800u, 0x91000C00u, 0xA8C17BFDu, 0xD65F03C0u};
+  const std::vector<uint32_t> tail = {0x10000014u, 0xF9400681u};
+  const std::vector<uint32_t> tail_alt = {0x10000014u, 0xF9400A81u};
+
+  auto concat = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+    std::vector<uint32_t> out = a;
+    out.insert(out.end(), b.begin(), b.end());
+    return words_to_bytes(out);
+  };
+  const auto code_legacy = concat(prol_legacy, tail);
+  const auto code_cross = concat(prol_cross, tail);
+  const auto code_cross_alt = concat(prol_cross, tail_alt);
+
+  for (uint16_t ver : {uint16_t{1u}, uint16_t{2u}}) {
+    // Build a single mixed pack containing both a legacy entry and a cross-toolchain entry (bit 5).
+    auto pack_leg_tmp = make_pack({{"fn_leg", prol_legacy}});
+    auto pack_crs_tmp = make_pack({{"fn_crs", prol_cross}});
+    assert(pack_leg_tmp.size() == pack_crs_tmp.size());
+
+    // Compute exact tail CRCs via native engine (first using dummy entries with known flags)
+    auto calc_crc = [&](const std::vector<uint8_t>& code, uint32_t flags) -> uint16_t {
+      auto p = make_pack({{"probe", prol_cross}});
+      write_u16(p.data(), 0x04u, ver);
+      write_u16(p.data(), 32u + 0x0Eu, 0x0000u);
+      write_u16(p.data(), 32u + 0x10u, 32u);
+      write_u16(p.data(), 32u + 0x12u, 8u);
+      write_u16(p.data(), 32u + 0x14u, HEX_SIG_ENTRY_HAS_TAIL_CRC);
+      write_u32(p.data(), 0x1Cu, fnv32_pack(p.data(), static_cast<uint32_t>(p.size())));
+      assert(hex_hexsig_mount(p.data(), static_cast<uint32_t>(p.size())) == HEX_OK);
+      // Probe via match_fn_ex with matching prologue: when CRC mismatches it doesn't write actual,
+      // so compute exact CRC using reference CCITT on normalized tail.
+      uint8_t norm[32]{};
+      uint8_t mask[32]{};
+      assert(hex_hexsig_normalize_arm64_ex(code.data() + 32u, 8u, flags, norm, mask, nullptr) == HEX_OK);
+      uint16_t crc = 0xFFFFu;
+      for (uint32_t i = 0u; i < 8u; ++i) {
+        crc ^= static_cast<uint16_t>(static_cast<uint16_t>(norm[i]) << 8);
+        for (uint32_t b = 0u; b < 8u; ++b) {
+          crc = (crc & 0x8000u) ? static_cast<uint16_t>((crc << 1) ^ 0x1021u) : static_cast<uint16_t>(crc << 1);
+        }
+      }
+      return crc;
+    };
+
+    const uint16_t crc_leg = calc_crc(code_legacy, 0u);
+    const uint16_t crc_crs = calc_crc(code_cross, HEX_SIG_FLAG_CROSS_TOOLCHAIN);
+    assert(crc_leg != crc_crs);
+
+    auto mixed = make_pack({{"fn_leg", prol_legacy}, {"fn_crs", prol_cross}});
+    write_u16(mixed.data(), 0x04u, ver);
+    // Entry 0: legacy
+    write_u16(mixed.data(), 32u + 0x0Eu, crc_leg);
+    write_u16(mixed.data(), 32u + 0x10u, 32u);
+    write_u16(mixed.data(), 32u + 0x12u, 8u);
+    write_u16(mixed.data(), 32u + 0x14u, HEX_SIG_ENTRY_HAS_TAIL_CRC);
+    // Entry 1: cross-toolchain (bit 5)
+    write_u16(mixed.data(), 32u + 96u + 0x0Eu, crc_crs);
+    write_u16(mixed.data(), 32u + 96u + 0x10u, 32u);
+    write_u16(mixed.data(), 32u + 96u + 0x12u, 8u);
+    write_u16(mixed.data(), 32u + 96u + 0x14u, HEX_SIG_ENTRY_HAS_TAIL_CRC | HEX_SIG_ENTRY_CROSS_TOOLCHAIN);
+    write_u32(mixed.data(), 0x1Cu, fnv32_pack(mixed.data(), static_cast<uint32_t>(mixed.size())));
+    assert(hex_hexsig_mount(mixed.data(), static_cast<uint32_t>(mixed.size())) == HEX_OK);
+
+    // Default hex_hexsig_match_fn (flags = 0) MUST match BOTH legacy and cross-toolchain entries!
+    HexSigMatchResult r_leg{};
+    assert(hex_hexsig_match_fn(code_legacy.data(), static_cast<uint32_t>(code_legacy.size()), HEX_SIG_ARCH_ARM64, &r_leg) == HEX_OK);
+    assert(r_leg.status == HEX_SIG_MATCH_FULL && r_leg.entry_index == 0u);
+
+    HexSigMatchResult r_crs{};
+    assert(hex_hexsig_match_fn(code_cross.data(), static_cast<uint32_t>(code_cross.size()), HEX_SIG_ARCH_ARM64, &r_crs) == HEX_OK);
+    assert(r_crs.status == HEX_SIG_MATCH_FULL && r_crs.entry_index == 1u);
+
+    // Mutated LDR imm12 after ADR MUST be rejected for cross-toolchain entry!
+    HexSigMatchResult r_alt{};
+    assert(hex_hexsig_match_fn(code_cross_alt.data(), static_cast<uint32_t>(code_cross_alt.size()), HEX_SIG_ARCH_ARM64, &r_alt) == HEX_OK);
+    assert(r_alt.status == HEX_SIG_MATCH_NONE);
+
+    // Also verify with HEX_SIG_FLAG_HASH_PREFILTER and hex_hexsig_match_fn_candidates (flags without CROSS_TOOLCHAIN).
+    HexSigMatchResult r_pre{};
+    assert(hex_hexsig_match_fn_ex(code_cross.data(), static_cast<uint32_t>(code_cross.size()),
+                                  static_cast<uint32_t>(code_cross.size()), HEX_SIG_ARCH_ARM64,
+                                  HEX_SIG_FLAG_HASH_PREFILTER, 0u, &r_pre) == HEX_OK);
+    assert(r_pre.status == HEX_SIG_MATCH_FULL && r_pre.entry_index == 1u);
+
+    HexSigCandidate cand{};
+    const uint32_t nc = hex_hexsig_match_fn_candidates(
+        code_cross.data(), static_cast<uint32_t>(code_cross.size()),
+        static_cast<uint32_t>(code_cross.size()), HEX_SIG_ARCH_ARM64,
+        HEX_SIG_FLAG_HASH_PREFILTER, 0u, 4u, &cand, 1u);
+    assert(nc == 1u && cand.entry_index == 1u && cand.match_kind == HEX_SIG_CAND_MATCH_FULL);
+  }
+}
+
 void test_empty_tail_flag_semantics() {
   const std::vector<uint32_t> words = {0xD2800020u,0xD65F03C0u};
   auto pack = make_pack({{"empty_tail",words}});
@@ -617,6 +719,7 @@ int main() {
   test_empty_tail_flag_semantics();
   test_unsigned_struct_insn_bins();
   test_arm64_tail_crc_normalizer_parity();
+  test_entry_cross_toolchain_flag_roundtrip();
   std::printf("test_hexsig_engine_native: ALL PASS\n");
   return 0;
 }

@@ -28,6 +28,8 @@ struct MountedHsigPack {
   uint32_t str_pool_off;
   uint32_t str_pool_len;
   uint16_t normalizer_version;
+  bool has_cross_entries;
+  bool has_legacy_entries;
 };
 
 struct HsigIndexEntry {
@@ -46,7 +48,7 @@ struct HsigLenSpan {
   uint8_t pad[3];
 };
 
-MountedHsigPack g_pack{false, nullptr, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+MountedHsigPack g_pack{false, nullptr, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, false, false};
 HsigIndexEntry g_index[kMaxIndexEntries];
 uint32_t g_index_count = 0u;
 HsigLenSpan g_len_spans[32];
@@ -965,9 +967,16 @@ HexStatus hex_hexsig_mount(const uint8_t* pack_ptr, uint32_t pack_len) {
 
   // Validate every entry's metadata and string pool bounds
   const uint8_t* str_pool = pack_ptr + str_pool_off;
+  bool has_cross_entries = false;
+  bool has_legacy_entries = false;
   for (uint32_t i = 0u; i < entry_count; ++i) {
     const uint32_t eoff = entries_off + i * static_cast<uint32_t>(sizeof(HexSigEntry));
     const HexSigEntry e = read_entry_le(pack_ptr, eoff);
+    if ((e.flags & HEX_SIG_ENTRY_CROSS_TOOLCHAIN) != 0u) {
+      has_cross_entries = true;
+    } else {
+      has_legacy_entries = true;
+    }
     if (e.arch != HEX_SIG_ARCH_ARM64 && e.arch != HEX_SIG_ARCH_X64) {
       return HEX_ERR_INVALID_ARG;
     }
@@ -1018,6 +1027,8 @@ HexStatus hex_hexsig_mount(const uint8_t* pack_ptr, uint32_t pack_len) {
   g_pack.entries_off = entries_off;
   g_pack.str_pool_off = str_pool_off;
   g_pack.str_pool_len = str_pool_len;
+  g_pack.has_cross_entries = has_cross_entries;
+  g_pack.has_legacy_entries = has_legacy_entries;
   build_bss_index();
   return HEX_OK;
 }
@@ -1161,19 +1172,35 @@ HexStatus hex_hexsig_match_fn_ex(
   const uint32_t raw_func_size = (func_size > 0u) ? func_size : bounded_len;
   const uint32_t effective_func_size = (raw_func_size > skipped) ? (raw_func_size - skipped) : 0u;
 
+  const bool caller_cross = (flags & HEX_SIG_FLAG_CROSS_TOOLCHAIN) != 0u;
+  const bool pack_v1 = (g_pack.normalizer_version == 1u);
+  const bool need_cross_norm =
+      (arch == HEX_SIG_ARCH_ARM64) && (caller_cross || g_pack.has_cross_entries);
+  const bool need_legacy_norm =
+      (arch != HEX_SIG_ARCH_ARM64) || (!caller_cross && (g_pack.has_legacy_entries || !g_pack.has_cross_entries));
+
   uint8_t q_norm[32];
   uint8_t q_mask[32];
+  uint8_t q_norm_cross[32];
+  uint8_t q_mask_cross[32];
   uint32_t q_len = 0u;
   if (arch == HEX_SIG_ARCH_ARM64) {
-    q_len = normalize_arm64_slice_with_flags(eff_ptr, eff_len, flags, q_norm, q_mask, 32u, g_pack.normalizer_version == 1u);
+    if (need_legacy_norm) {
+      q_len = normalize_arm64_slice_legacy(eff_ptr, eff_len, q_norm, q_mask, 32u, pack_v1);
+    }
+    if (need_cross_norm) {
+      const uint32_t clen = normalize_arm64_slice_cross_toolchain(eff_ptr, eff_len, q_norm_cross, q_mask_cross, 32u, pack_v1);
+      if (q_len == 0u) q_len = clen;
+    }
   } else {
     q_len = normalize_x64_slice(eff_ptr, eff_len, q_norm, q_mask, 32u);
   }
   if (q_len < 4u) {
     return HEX_OK;
   }
-  const uint64_t q_hash64 = fnv1a_64(q_norm, q_len);
-  out_result->query_hash64 = q_hash64;
+  const uint64_t q_hash64_legacy = need_legacy_norm ? fnv1a_64(q_norm, q_len) : 0ULL;
+  const uint64_t q_hash64_cross = need_cross_norm ? fnv1a_64(q_norm_cross, q_len) : 0ULL;
+  out_result->query_hash64 = (need_cross_norm && !need_legacy_norm) ? q_hash64_cross : q_hash64_legacy;
 
   const uint8_t* str_pool = g_pack.pack_ptr + g_pack.str_pool_off;
   const uint32_t str_pool_len = g_pack.str_pool_len;
@@ -1206,11 +1233,16 @@ HexStatus hex_hexsig_match_fn_ex(
       return;
     }
 
+    const bool entry_cross =
+        (arch == HEX_SIG_ARCH_ARM64) && (caller_cross || ((e.flags & HEX_SIG_ENTRY_CROSS_TOOLCHAIN) != 0u));
+    const uint8_t* q_bytes = entry_cross ? q_norm_cross : q_norm;
+    const uint32_t eff_flags = entry_cross ? (flags | HEX_SIG_FLAG_CROSS_TOOLCHAIN) : flags;
+
     bool bytes_ok = true;
     uint16_t fixed_bits = 0u;
     for (uint32_t b = 0u; b < e.prologue_len; ++b) {
       const uint8_t m = e.wildcard_mask[b];
-      if ((q_norm[b] & m) != (e.pattern[b] & m)) {
+      if ((q_bytes[b] & m) != (e.pattern[b] & m)) {
         bytes_ok = false;
         break;
       }
@@ -1225,7 +1257,7 @@ HexStatus hex_hexsig_match_fn_ex(
           static_cast<uint32_t>(e.tail_len) > eff_len - static_cast<uint32_t>(e.tail_offset)) {
         return;
       }
-      actual_crc = compute_normalized_tail_crc16(eff_ptr, eff_len, e.tail_offset, e.tail_len, arch, flags, g_pack.normalizer_version == 1u);
+      actual_crc = compute_normalized_tail_crc16(eff_ptr, eff_len, e.tail_offset, e.tail_len, arch, eff_flags, pack_v1);
       if (actual_crc != e.tail_crc16) return;
       tail_matched = 1u;
     }
@@ -1297,22 +1329,32 @@ HexStatus hex_hexsig_match_fn_ex(
       if (span.prologue_len > q_len) continue;
       if (best_plen > 0u && span.prologue_len < best_plen) break;
 
-      const uint64_t target_hash =
-          (span.prologue_len == q_len) ? q_hash64 : fnv1a_64(q_norm, span.prologue_len);
-
-      uint32_t lo = span.begin;
-      uint32_t hi = span.end;
-      while (lo < hi) {
-        const uint32_t mid = lo + ((hi - lo) >> 1);
-        if (g_index[mid].hash64 < target_hash) {
-          lo = mid + 1u;
-        } else {
-          hi = mid;
+      auto search_span = [&](uint64_t target_hash) {
+        uint32_t lo = span.begin;
+        uint32_t hi = span.end;
+        while (lo < hi) {
+          const uint32_t mid = lo + ((hi - lo) >> 1);
+          if (g_index[mid].hash64 < target_hash) {
+            lo = mid + 1u;
+          } else {
+            hi = mid;
+          }
         }
+        while (lo < span.end && g_index[lo].hash64 == target_hash) {
+          evaluate_entry(g_index[lo].entry_idx);
+          ++lo;
+        }
+      };
+
+      const uint64_t target_legacy =
+          need_legacy_norm ? ((span.prologue_len == q_len) ? q_hash64_legacy : fnv1a_64(q_norm, span.prologue_len)) : 0ULL;
+      const uint64_t target_cross =
+          need_cross_norm ? ((span.prologue_len == q_len) ? q_hash64_cross : fnv1a_64(q_norm_cross, span.prologue_len)) : 0ULL;
+      if (need_legacy_norm) {
+        search_span(target_legacy);
       }
-      while (lo < span.end && g_index[lo].hash64 == target_hash) {
-        evaluate_entry(g_index[lo].entry_idx);
-        ++lo;
+      if (need_cross_norm && (!need_legacy_norm || target_cross != target_legacy)) {
+        search_span(target_cross);
       }
     }
     if (g_masked_count > 0u) {
@@ -1789,18 +1831,34 @@ uint32_t hex_hexsig_match_fn_candidates(
   const uint32_t raw_func_size = (func_size > 0u) ? func_size : bounded_len;
   const uint32_t effective_func_size = (raw_func_size > skipped) ? (raw_func_size - skipped) : 0u;
 
+  const bool caller_cross = (flags & HEX_SIG_FLAG_CROSS_TOOLCHAIN) != 0u;
+  const bool pack_v1 = (g_pack.normalizer_version == 1u);
+  const bool need_cross_norm =
+      (arch == HEX_SIG_ARCH_ARM64) && (caller_cross || g_pack.has_cross_entries);
+  const bool need_legacy_norm =
+      (arch != HEX_SIG_ARCH_ARM64) || (!caller_cross && (g_pack.has_legacy_entries || !g_pack.has_cross_entries));
+
   uint8_t q_norm[32];
   uint8_t q_mask[32];
+  uint8_t q_norm_cross[32];
+  uint8_t q_mask_cross[32];
   uint32_t q_len = 0u;
   if (arch == HEX_SIG_ARCH_ARM64) {
-    q_len = normalize_arm64_slice_with_flags(eff_ptr, eff_len, flags, q_norm, q_mask, 32u, g_pack.normalizer_version == 1u);
+    if (need_legacy_norm) {
+      q_len = normalize_arm64_slice_legacy(eff_ptr, eff_len, q_norm, q_mask, 32u, pack_v1);
+    }
+    if (need_cross_norm) {
+      const uint32_t clen = normalize_arm64_slice_cross_toolchain(eff_ptr, eff_len, q_norm_cross, q_mask_cross, 32u, pack_v1);
+      if (q_len == 0u) q_len = clen;
+    }
   } else {
     q_len = normalize_x64_slice(eff_ptr, eff_len, q_norm, q_mask, 32u);
   }
   if (q_len < 4u) {
     return 0u;
   }
-  const uint64_t q_hash64 = fnv1a_64(q_norm, q_len);
+  const uint64_t q_hash64_legacy = need_legacy_norm ? fnv1a_64(q_norm, q_len) : 0ULL;
+  const uint64_t q_hash64_cross = need_cross_norm ? fnv1a_64(q_norm_cross, q_len) : 0ULL;
 
   const uint8_t* str_pool = g_pack.pack_ptr + g_pack.str_pool_off;
   const uint32_t str_pool_len = g_pack.str_pool_len;
@@ -1831,11 +1889,16 @@ uint32_t hex_hexsig_match_fn_candidates(
       return;
     }
 
+    const bool entry_cross =
+        (arch == HEX_SIG_ARCH_ARM64) && (caller_cross || ((e.flags & HEX_SIG_ENTRY_CROSS_TOOLCHAIN) != 0u));
+    const uint8_t* q_bytes = entry_cross ? q_norm_cross : q_norm;
+    const uint32_t eff_flags = entry_cross ? (flags | HEX_SIG_FLAG_CROSS_TOOLCHAIN) : flags;
+
     bool bytes_ok = true;
     uint16_t fixed_bits = 0u;
     for (uint32_t b = 0u; b < e.prologue_len; ++b) {
       const uint8_t m = e.wildcard_mask[b];
-      if ((q_norm[b] & m) != (e.pattern[b] & m)) {
+      if ((q_bytes[b] & m) != (e.pattern[b] & m)) {
         bytes_ok = false;
         break;
       }
@@ -1849,7 +1912,7 @@ uint32_t hex_hexsig_match_fn_candidates(
           static_cast<uint32_t>(e.tail_len) > eff_len - static_cast<uint32_t>(e.tail_offset)) {
         return;
       }
-      const uint16_t actual_crc = compute_normalized_tail_crc16(eff_ptr, eff_len, e.tail_offset, e.tail_len, arch, flags, g_pack.normalizer_version == 1u);
+      const uint16_t actual_crc = compute_normalized_tail_crc16(eff_ptr, eff_len, e.tail_offset, e.tail_len, arch, eff_flags, pack_v1);
       if (actual_crc != e.tail_crc16) return;
       tail_matched = 1u;
     }
@@ -1933,23 +1996,33 @@ uint32_t hex_hexsig_match_fn_candidates(
       if (span.prologue_len > q_len) continue;
       if (best_exact_plen > 0u && span.prologue_len < best_exact_plen) break;
 
-      const uint64_t target_hash =
-          (span.prologue_len == q_len) ? q_hash64 : fnv1a_64(q_norm, span.prologue_len);
-
-      uint32_t lo = span.begin;
-      uint32_t hi = span.end;
-      while (lo < hi) {
-        const uint32_t mid = lo + ((hi - lo) >> 1);
-        if (g_index[mid].hash64 < target_hash) {
-          lo = mid + 1u;
-        } else {
-          hi = mid;
-        }
-      }
       const uint32_t before_cnt = collected_count;
-      while (lo < span.end && g_index[lo].hash64 == target_hash) {
-        collect_entry(g_index[lo].entry_idx);
-        ++lo;
+      auto search_span = [&](uint64_t target_hash) {
+        uint32_t lo = span.begin;
+        uint32_t hi = span.end;
+        while (lo < hi) {
+          const uint32_t mid = lo + ((hi - lo) >> 1);
+          if (g_index[mid].hash64 < target_hash) {
+            lo = mid + 1u;
+          } else {
+            hi = mid;
+          }
+        }
+        while (lo < span.end && g_index[lo].hash64 == target_hash) {
+          collect_entry(g_index[lo].entry_idx);
+          ++lo;
+        }
+      };
+
+      const uint64_t target_legacy =
+          need_legacy_norm ? ((span.prologue_len == q_len) ? q_hash64_legacy : fnv1a_64(q_norm, span.prologue_len)) : 0ULL;
+      const uint64_t target_cross =
+          need_cross_norm ? ((span.prologue_len == q_len) ? q_hash64_cross : fnv1a_64(q_norm_cross, span.prologue_len)) : 0ULL;
+      if (need_legacy_norm) {
+        search_span(target_legacy);
+      }
+      if (need_cross_norm && (!need_legacy_norm || target_cross != target_legacy)) {
+        search_span(target_cross);
       }
       if (collected_count > before_cnt && best_exact_plen == 0u) {
         best_exact_plen = span.prologue_len;

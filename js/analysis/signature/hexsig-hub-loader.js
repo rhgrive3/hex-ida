@@ -323,7 +323,11 @@ export function mountHexSigPackToWasm(rawBytes, decoded = null, opts = {}) {
           return { matched: false, symbolName: null, confidence: 0, status: 0, entryIndex: -1 };
         }
         new Uint8Array(ex.memory.buffer).set(codeBytes, codePtr);
-        const st = ex.hex_hexsig_match_fn(codePtr, codeBytes.length, archId >>> 0, outPtr);
+        const useCross = (opts.normalizationMode === 'cross-toolchain' || parsed.normalizationMode === 'cross-toolchain')
+          && typeof ex.hex_hexsig_match_fn_ex === 'function';
+        const st = useCross
+          ? ex.hex_hexsig_match_fn_ex(codePtr, codeBytes.length, codeBytes.length, archId >>> 0, 1, 0, outPtr)
+          : ex.hex_hexsig_match_fn(codePtr, codeBytes.length, archId >>> 0, outPtr);
         if (st !== 0) {
           recordFallback(`hexsig:wasm_status_${st}`);
           return { matched: false, symbolName: null, confidence: 0, status: 0, entryIndex: -1 };

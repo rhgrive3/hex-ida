@@ -9,6 +9,7 @@ import {
   fnv1a64,
   scoreHexSigPair,
   computeSignatureWindowCRC,
+  normalizePrologueBytesForHash,
 } from './hex-sig-extractor.js';
 import {
   encodeHsig1Pack,
@@ -65,6 +66,7 @@ export class HexSigIndex {
     this.byArch = new Map();
     this.prologueLensByArch = new Map();
     this.unindexedPatternByArch = new Map();
+    this.hasCrossToolchainByArch = new Map();
     this._wasmPackCache = null;
 
     for (const entry of entries) {
@@ -80,6 +82,9 @@ export class HexSigIndex {
     const archId = entry.arch ?? entry.archId ?? HEXSIG_ARCH_ARM64;
     if (!this.byArch.has(archId)) this.byArch.set(archId, []);
     this.byArch.get(archId).push(idx);
+    if (((entry.flags ?? 0) & HEXSIG_ENTRY_FLAGS.CROSS_TOOLCHAIN) !== 0 || entry.normalizationMode === 'cross-toolchain') {
+      this.hasCrossToolchainByArch.set(archId, true);
+    }
 
     let indexedByHash = false;
     if (typeof entry.patternHash64 === 'bigint' && entry.patternHash64 !== 0n) {
@@ -167,43 +172,95 @@ export class HexSigIndex {
       return null;
     }
     try {
-      const pack = this._wasmPackCache || (this._wasmPackCache = encodeHsig1Pack({ entries: this.entries }));
-      if (typeof ex.hex_engine_scratch_reset === 'function') ex.hex_engine_scratch_reset();
-      const packPtr = ex.hex_engine_scratch_alloc(pack.length, 8);
-      if (!packPtr) {
-        recordFallback('HEXSIG_SCRATCH_OOM');
-        return null;
-      }
-      new Uint8Array(ex.memory.buffer).set(pack, packPtr);
-      const codePtr = ex.hex_engine_scratch_alloc(codeBytes.length, 8);
-      if (!codePtr) {
-        recordFallback('HEXSIG_SCRATCH_OOM');
-        return null;
-      }
-      new Uint8Array(ex.memory.buffer).set(codeBytes, codePtr);
-      const outPtr = ex.hex_engine_scratch_alloc(HSIG1_MATCH_RESULT_SIZE, 8);
-      if (!outPtr) {
-        recordFallback('HEXSIG_SCRATCH_OOM');
-        return null;
+      if (!this._wasmPackCache) {
+        const groups = new Map();
+        for (let i = 0; i < this.entries.length; i++) {
+          const e = this.entries[i];
+          const ver = e.normalizerVersion ?? 1;
+          const mode = (((e.flags ?? 0) & HEXSIG_ENTRY_FLAGS.CROSS_TOOLCHAIN) !== 0 || e.normalizationMode === 'cross-toolchain')
+            ? 'cross-toolchain'
+            : 'legacy';
+          const gk = `${ver}:${mode}`;
+          let g = groups.get(gk);
+          if (!g) {
+            g = { version: ver, mode, entries: [], origIndices: [] };
+            groups.set(gk, g);
+          }
+          g.entries.push(e);
+          g.origIndices.push(i);
+        }
+        const partitions = [];
+        for (const g of groups.values()) {
+          partitions.push({
+            version: g.version,
+            mode: g.mode,
+            origIndices: g.origIndices,
+            pack: encodeHsig1Pack({ entries: g.entries, version: g.version, normalizationMode: g.mode }),
+          });
+        }
+        this._wasmPackCache = partitions;
       }
 
-      const mStatus = ex.hex_hexsig_mount(packPtr, pack.length);
-      if (mStatus !== 0) {
-        recordFallback('HEXSIG_MOUNT_FAIL');
-        return null;
+      let best = null;
+      let lastRes = null;
+      for (const part of this._wasmPackCache) {
+        const { pack, origIndices, mode } = part;
+        const cross = opts.normalizationMode === 'cross-toolchain' || mode === 'cross-toolchain';
+        if (cross && typeof ex.hex_hexsig_match_fn_ex !== 'function') {
+          recordFallback('HEXSIG_JS_FALLBACK');
+          return null;
+        }
+        if (typeof ex.hex_engine_scratch_reset === 'function') ex.hex_engine_scratch_reset();
+        const packPtr = ex.hex_engine_scratch_alloc(pack.length, 8);
+        if (!packPtr) {
+          recordFallback('HEXSIG_SCRATCH_OOM');
+          return null;
+        }
+        new Uint8Array(ex.memory.buffer).set(pack, packPtr);
+        const codePtr = ex.hex_engine_scratch_alloc(codeBytes.length, 8);
+        if (!codePtr) {
+          recordFallback('HEXSIG_SCRATCH_OOM');
+          return null;
+        }
+        new Uint8Array(ex.memory.buffer).set(codeBytes, codePtr);
+        const outPtr = ex.hex_engine_scratch_alloc(HSIG1_MATCH_RESULT_SIZE, 8);
+        if (!outPtr) {
+          recordFallback('HEXSIG_SCRATCH_OOM');
+          return null;
+        }
+
+        const mStatus = ex.hex_hexsig_mount(packPtr, pack.length);
+        if (mStatus !== 0) {
+          recordFallback('HEXSIG_MOUNT_FAIL');
+          return null;
+        }
+        const rStatus = cross
+          ? ex.hex_hexsig_match_fn_ex(codePtr, codeBytes.length, codeBytes.length, archId >>> 0, 1, 0, outPtr)
+          : ex.hex_hexsig_match_fn(codePtr, codeBytes.length, archId >>> 0, outPtr);
+        if (rStatus !== 0) {
+          recordFallback('HEXSIG_MATCH_FAIL');
+          return null;
+        }
+        recordWasmCall('hexsig');
+        const res = decodeMatchResult32(new Uint8Array(ex.memory.buffer, outPtr, HSIG1_MATCH_RESULT_SIZE));
+        lastRes = res;
+        if (res.status === 0 || res.entryIndex >= origIndices.length) continue;
+
+        const origIdx = origIndices[res.entryIndex];
+        const candEntry = this.entries[origIdx];
+        const plen = candEntry ? (candEntry.prologueLen ?? candEntry.length ?? 0) : 0;
+        const mappedRes = { ...res, entryIndex: origIdx };
+        if (!best || plen > best.plen || (plen === best.plen && res.confidence > best.res.confidence)) {
+          best = { plen, origIdx, candEntry, res: mappedRes };
+        }
       }
-      const cross = opts.normalizationMode === 'cross-toolchain';
-      if (cross && typeof ex.hex_hexsig_match_fn_ex !== 'function') return null;
-      const rStatus = cross
-        ? ex.hex_hexsig_match_fn_ex(codePtr, codeBytes.length, codeBytes.length, archId >>> 0, 1, 0, outPtr)
-        : ex.hex_hexsig_match_fn(codePtr, codeBytes.length, archId >>> 0, outPtr);
-      if (rStatus !== 0) {
-        recordFallback('HEXSIG_MATCH_FAIL');
-        return null;
-      }
-      recordWasmCall('hexsig');
-      const res = decodeMatchResult32(new Uint8Array(ex.memory.buffer, outPtr, HSIG1_MATCH_RESULT_SIZE));
-      const hasCandidate = res.status !== 0 && res.entryIndex < this.entries.length;
+
+      const res = best ? best.res : (lastRes || {
+        queryHash64: 0n, entryIndex: 0xffffffff, nameOff: 0xffffffff, nameLen: 0,
+        libId: 0xffff, confidence: 0, runnerUpConf: 0, matchedBits: 0,
+        tailCrc16Actual: 0, status: 0, tailCrcMatched: 0, candidateCount: 0,
+      });
+      const hasCandidate = best !== null && res.status !== 0 && res.entryIndex < this.entries.length;
       const candEntry = hasCandidate ? this.entries[res.entryIndex] : null;
       const wasmMargin = Math.max(0, res.confidence - res.runnerUpConf);
       let verdict = HEXSIG_VERDICT.REJECT;
@@ -288,8 +345,39 @@ export class HexSigIndex {
 
     const candidateIndices = new Set();
     const windowCrcs = new Map();
+    const normQueryCache = new Map();
+    const queryMode = query.normalizationMode ?? 'legacy';
+    const getNormalizedQuery = (ver, mode) => {
+      if ((query.normalizerVersion == null || query.normalizerVersion === ver) && queryMode === mode) {
+        return query;
+      }
+      if (ver === 1 && queryMode === mode && query.legacyV1) {
+        return query.legacyV1;
+      }
+      if (!(query.codeBytes instanceof Uint8Array)) return null;
+      const key = `${ver}:${mode}`;
+      let cached = normQueryCache.get(key);
+      if (cached === undefined) {
+        const pat = normalizePrologueBytesForHash(query.codeBytes, archId, ver, HEXSIG_PATTERN_LEN, mode);
+        cached = {
+          pattern: pat,
+          length: pat.length,
+          patternHash64: fnv1a64(pat),
+        };
+        normQueryCache.set(key, cached);
+      }
+      return cached;
+    };
 
-    for (const variant of [query, query.legacyV1].filter(Boolean)) {
+    const lookupVariants = [query, query.legacyV1].filter(Boolean);
+    if (this.hasCrossToolchainByArch.get(archId) && queryMode !== 'cross-toolchain' && query.codeBytes instanceof Uint8Array) {
+      const c2 = getNormalizedQuery(2, 'cross-toolchain');
+      const c1 = getNormalizedQuery(1, 'cross-toolchain');
+      if (c2) lookupVariants.push(c2);
+      if (c1) lookupVariants.push(c1);
+    }
+
+    for (const variant of lookupVariants) {
       if (typeof variant.patternHash64 === 'bigint' && variant.patternHash64 !== 0n) {
         const exactBucket = this.byPatternHash.get(`${archId}:${variant.patternHash64}`);
         if (exactBucket) {
@@ -373,8 +461,11 @@ export class HexSigIndex {
 
       const entryPrologueLen = entry.prologueLen ?? entry.length ?? HEXSIG_PATTERN_LEN;
       const entryVersion = entry.normalizerVersion ?? 1;
-      const patternQuery = query.normalizerVersion == null || query.normalizerVersion === entryVersion
-        ? query : entryVersion === 1 ? query.legacyV1 : null;
+      const entryFlagCross = ((entry.flags ?? 0) & HEXSIG_ENTRY_FLAGS.CROSS_TOOLCHAIN) !== 0;
+      const entryMode = (entryFlagCross || entry.normalizationMode === 'cross-toolchain')
+        ? 'cross-toolchain'
+        : queryMode;
+      const patternQuery = getNormalizedQuery(entryVersion, entryMode);
       const patternMatched = Boolean(
         patternQuery?.pattern
         && entry.pattern
@@ -388,13 +479,12 @@ export class HexSigIndex {
       const entryCrc16 = entry.crc16 ?? entry.tailCrc16;
       let queryCrc = null;
       if (patternMatched && requiresTailCrc) {
-        const offset = entry.tailOffset;
+        const offset = entry.tailOffset ?? entryPrologueLen;
         if (query.codeBytes instanceof Uint8Array) {
-          const mode = query.normalizationMode ?? 'legacy';
-          const key = `${archId}:${entryVersion}:${mode}:${offset}:${entryTailLen}`;
-          if (!windowCrcs.has(key)) windowCrcs.set(key, computeSignatureWindowCRC(query.codeBytes, archId, entryVersion, offset, entryTailLen, mode));
+          const key = `${archId}:${entryVersion}:${entryMode}:${offset}:${entryTailLen}`;
+          if (!windowCrcs.has(key)) windowCrcs.set(key, computeSignatureWindowCRC(query.codeBytes, archId, entryVersion, offset, entryTailLen, entryMode));
           queryCrc = windowCrcs.get(key);
-        } else if (patternQuery?.tailOffset === offset && patternQuery?.tailLen === entryTailLen) {
+        } else if ((patternQuery?.tailOffset ?? entryPrologueLen) === offset && patternQuery?.tailLen === entryTailLen) {
           queryCrc = patternQuery.crc16;
         }
       }

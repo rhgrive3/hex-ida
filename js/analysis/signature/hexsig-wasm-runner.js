@@ -278,6 +278,10 @@ export async function loadLocalArm64Packs(opts = {}) {
           if (await computeSha256Hex(rawBytes) !== expectedRawSha) continue;
         }
         const decoded = decodeHsig1Pack(rawBytes);
+        decoded.normalizationMode = 'cross-toolchain';
+        for (const e of decoded.entries) {
+          e.normalizationMode = 'cross-toolchain';
+        }
         packs.push({
           packId: meta.packId || meta.file,
           meta,

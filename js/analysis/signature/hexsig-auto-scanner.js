@@ -198,8 +198,11 @@ function countMaskedPrefixMatches(codeBytes, entry) {
   const len = Math.min(entry.prologueLen ?? entry.length ?? 0, entry.pattern.length, entry.mask.length, codeBytes.length);
   if (len <= 0) return { matchedBytes: 0, totalBytes: 0, fullMatch: false };
   const entryArch = entry.arch ?? entry.archId ?? HEXSIG_ARCH_NONE;
-  const cmpBytes = entryArch === HEXSIG_ARCH_ARM64
-    ? normalizePrologueBytesForArch(codeBytes, HEXSIG_ARCH_ARM64, len, entry.normalizerVersion ?? 1)
+  const entryMode = (((entry.flags ?? 0) & HEXSIG_ENTRY_FLAGS.CROSS_TOOLCHAIN) !== 0 || entry.normalizationMode === 'cross-toolchain')
+    ? 'cross-toolchain'
+    : 'legacy';
+  const cmpBytes = (entryArch === HEXSIG_ARCH_ARM64 || entryArch === HEXSIG_ARCH_X86_64)
+    ? normalizePrologueBytesForHash(codeBytes, entryArch, entry.normalizerVersion ?? 1, len, entryMode)
     : codeBytes;
   let matchedBytes = 0;
   let allMatch = true;
@@ -540,26 +543,37 @@ export function buildHexSigMatchQuery(codeBytes, archId, extractQuery = null, an
     ? archId
     : resolveHexSigArchId(archId);
 
-  const pattern = normalizePrologueBytesForArch(bytes, resolvedArch, 32, 2, normalizationMode);
-  const normPattern = normalizePrologueBytesForHash(bytes, resolvedArch, 2, 32, normalizationMode);
-  const patternHash64 = fnv1a64(normPattern);
+  const pattern = normalizePrologueBytesForHash(bytes, resolvedArch, 2, 32, normalizationMode);
+  const patternHash64 = fnv1a64(pattern);
   const tailLen = Math.min(32, Math.max(0, bytes.length - pattern.length));
   const crc16 = tailLen > 0
     ? computeSignatureWindowCRC(bytes, resolvedArch, 2, pattern.length, tailLen, normalizationMode)
     : crc16Ccitt(pattern, pattern.length > 16 ? 16 : 0, pattern.length);
 
   const normalizerVersion = 2;
-  const legacyPattern = normalizerVersion === 2 ? normalizePrologueBytesForArch(bytes, resolvedArch, 32, 1, normalizationMode) : null;
-  const legacyV1 = legacyPattern ? {
-    pattern: legacyPattern,
-    length: legacyPattern.length,
-    patternHash64: fnv1a64(normalizePrologueBytesForHash(bytes, resolvedArch, 1, 32, normalizationMode)),
-    crc16: tailLen > 0
-      ? computeSignatureWindowCRC(bytes, resolvedArch, 1, pattern.length, tailLen, normalizationMode)
-      : crc16Ccitt(legacyPattern, legacyPattern.length > 16 ? 16 : 0, legacyPattern.length),
-    tailOffset: tailLen > 0 ? pattern.length : 0,
-    tailLen,
-  } : undefined;
+  let legacyV1;
+  if (resolvedArch === HEXSIG_ARCH_ARM64) {
+    const legacyPattern = normalizePrologueBytesForHash(bytes, resolvedArch, 1, 32, normalizationMode);
+    legacyV1 = {
+      pattern: legacyPattern,
+      length: legacyPattern.length,
+      patternHash64: fnv1a64(legacyPattern),
+      crc16: tailLen > 0
+        ? computeSignatureWindowCRC(bytes, resolvedArch, 1, pattern.length, tailLen, normalizationMode)
+        : crc16Ccitt(legacyPattern, legacyPattern.length > 16 ? 16 : 0, legacyPattern.length),
+      tailOffset: tailLen > 0 ? pattern.length : 0,
+      tailLen,
+    };
+  } else if (resolvedArch === HEXSIG_ARCH_X86_64) {
+    legacyV1 = {
+      pattern,
+      length: pattern.length,
+      patternHash64,
+      crc16,
+      tailOffset: tailLen > 0 ? pattern.length : 0,
+      tailLen,
+    };
+  }
   const baseQuery = {
     normalizerVersion,
     normalizationMode,
