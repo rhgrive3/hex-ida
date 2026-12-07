@@ -50,3 +50,5 @@ production CI is already accelerated or that independent review has passed.
 The signer must issue a detached receipt after upload, outside the artifact it authenticates; the artifact ID is signed and the API-reported archive digest must match actual bytes. The protected caller still needs a bounded archive reader and trust-policy provisioning. No production reuse is enabled.
 
 Process-local exact-input Clang memo is available in the actual corpus meter behind HEX_CI_MEMO_CLANG=1. It is bounded, retries rejected executions, and preserves per-function accounting. It is experimental because timing-sensitive output, mutable compiler environment and preprocessing may invalidate assumptions; compare full reports cold/warm before enabling. No persistent result reuse.
+
+The shadow workflow now runs uncached/cold/warm native and sanitizer suites, byte equality for known generated WASM projections, and exact comparison of G-RECOMPILE report fields over the full 5,000-function corpus. These jobs are not required production gates and intentionally do not share cache across runs. Runner time and cache stats must be inspected before activation.
