@@ -20,6 +20,11 @@ for(const lane of lanes){
     }
   }
   if(entries.length===0)throw Error('empty lane '+lane);
-  report.lanes[lane]=planShards(entries,{slots:2,queueMs:180000,setupMs:30000,maxShardMs:lane==='pr-fast'?840000:1740000});
+  try {
+    report.lanes[lane]={feasible:true,...planShards(entries,{slots:2,queueMs:180000,setupMs:30000,maxShardMs:lane==='pr-fast'?840000:1740000})};
+  } catch(e) {
+    if(e.message!=='no feasible plan: retain current CI and investigate')throw e;
+    report.lanes[lane]={feasible:false,reason:e.message,selected:entries.length};
+  }
 }
 console.log(JSON.stringify(report,null,2));

@@ -26,7 +26,8 @@ export async function manifest({root,head,paths,external}){
   // Include untracked and ignored files under input roots; a stale generated
   // or local header must not create an apparently identical input key.
   const rows=parseTree(git(root,['ls-tree','-r','-z',head]));
-  const inScope=p=>paths.some(x=>p===x||p.startsWith(x+'/'));
+  const roots=[...new Set(paths)].sort();
+  const inScope=p=>roots.some(x=>p===x||p.startsWith(x+'/'));
   const selected=rows.filter(x=>inScope(x.path));
   if(!selected.length)throw Error('empty selection');
   const entries=[];
@@ -55,7 +56,7 @@ export async function manifest({root,head,paths,external}){
     return {id:e.id,sha256:e.sha256};
   }).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
   if(new Set(ext.map(e=>e.id)).size!==ext.length)throw Error('duplicate external input');
-  return {head,entries,external:ext,inputDigest:digestRecord(sha256,'checkout-inputs',{entries,external:ext})};
+  return {head,entries,external:ext,inputDigest:digestRecord(sha256,'checkout-inputs',{roots,entries,external:ext})};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){
   const config=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));

@@ -6,10 +6,13 @@ import {canonical,digestRecord,qualityKeys,clangKey,reuseDecision,planShards} fr
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const d=n=>String(n).repeat(64);
 const head='a'.repeat(40);
-const expected={cacheable:true,closedInputs:true,policyEpoch:'1',check:'native',inputDigest:d(1),toolchainDigest:d(2),policyDigest:d(3),testManifestDigest:d(4),repository:'r/repo',workflowIdentity:'trusted@sha',validUntilMs:100,testIds:['a','b']};
+const expected={cacheable:true,closedInputs:true,policyEpoch:'1',check:'native',inputDigest:d(1),toolchainDigest:d(2),policyDigest:d(3),testManifestDigest:d(4),repository:'r/repo',workflowIdentity:'trusted@sha',targetHead:'c'.repeat(40),validUntilMs:100,testIds:['a','b']};
 const evidence={schema:'hex-ci-evidence-v1',policyEpoch:'1',check:'native',inputDigest:d(1),toolchainDigest:d(2),policyDigest:d(3),testManifestDigest:d(4),complete:true,result:'PASS',resultDigest:d(5),sourceHead:head,producerRunId:123,producerAttempt:2,expiresAtMs:99,passedTestIds:['b','a']};
-const observedRun={trusted:true,revoked:false,status:'completed',conclusion:'success',runId:123,attempt:2,headSha:head,verifiedResultDigest:d(5),repository:'r/repo',workflowIdentity:'trusted@sha'};
-const decide=(e={},v={},r={},nowMs=10)=>reuseDecision({expected:{...expected,...e},evidence:{...evidence,...v},observedRun:{...observedRun,...r},nowMs});
+const observedRun={trusted:true,revoked:false,status:'completed',conclusion:'success',runId:123,attempt:2,headSha:head,verifiedResultDigest:d(5),repository:'r/repo',workflowIdentity:'trusted@sha',completedAtMs:1};
+const decide=(e={},v={},r={},nowMs=10)=>{
+  const receipt={...evidence,...v};
+  return reuseDecision({expected:{...expected,...e},evidence:receipt,observedRun:{...observedRun,verifiedEvidenceDigest:digestRecord(hash,'verification-receipt',receipt),...r},nowMs,hash});
+};
 test('canonical structured keys are deterministic and domain separated',()=>{
   assert.equal(canonical({b:2,a:1}),canonical({a:1,b:2}));
   assert.notEqual(digestRecord(hash,'a',{x:1}),digestRecord(hash,'b',{x:1}));
@@ -20,11 +23,11 @@ test('canonical structured keys are deterministic and domain separated',()=>{
   assert.throws(()=>canonical({get x(){throw Error('executed getter')}}));
 });
 test('quality dependency invalidation is stage-specific',()=>{
-  const fields={nativeInputs:d(1),toolchain:d(2),runnerContract:d(3),corpusInputs:d(4),nativeOptions:d(5),clangToolchain:d(6),clangOptions:d(7),measureContract:d(8),comparisonContract:d(9)};
+  const fields={nativeInputs:d(1),toolchain:d(2),runnerContract:d(3),binaryDigest:d(1),nativeResultDigest:d(2),corpusInputs:d(4),nativeOptions:d(5),clangToolchain:d(6),clangOptions:d(7),measureContract:d(8),comparisonContract:d(9)};
   const k=qualityKeys(hash,fields);
   for(const field of ['nativeInputs','toolchain','runnerContract'])assert.notEqual(qualityKeys(hash,{...fields,[field]:d(0)}).binary,k.binary);
-  for(const field of ['corpusInputs','nativeOptions']){const v=qualityKeys(hash,{...fields,[field]:d(0)});assert.equal(v.binary,k.binary);assert.notEqual(v.corpus,k.corpus);}
-  for(const field of ['clangToolchain','clangOptions','measureContract']){const v=qualityKeys(hash,{...fields,[field]:d(0)});assert.equal(v.corpus,k.corpus);assert.notEqual(v.report,k.report);}
+  for(const field of ['corpusInputs','nativeOptions','binaryDigest']){const v=qualityKeys(hash,{...fields,[field]:d(0)});assert.equal(v.binary,k.binary);assert.notEqual(v.corpus,k.corpus);}
+  for(const field of ['clangToolchain','clangOptions','measureContract','nativeResultDigest']){const v=qualityKeys(hash,{...fields,[field]:d(0)});assert.equal(v.corpus,k.corpus);assert.notEqual(v.report,k.report);}
   assert.equal(qualityKeys(hash,{...fields,comparisonContract:d(0)}).report,k.report);
   assert.throws(()=>qualityKeys(hash,{...fields,toolchain:null}));
   const c={inputBytesDigest:d(1),compilerDigest:d(2),optionsDigest:d(3),environmentDigest:d(4)};
@@ -81,4 +84,13 @@ test('compiler cache is opt-in, restricted to compilation and strips unsafe conf
   assert.equal(invocation.env.CCACHE_IGNOREOPTIONS,undefined);
   assert.equal(compilerCommand('clang++',['a.o','-o','a'],env).command,'clang++');
   assert.equal(env.CCACHE_SLOPPINESS,'time_macros');
+});
+
+test('a valid result digest cannot authenticate forged receipt metadata',()=>{
+  const verifiedEvidenceDigest=digestRecord(hash,'verification-receipt',evidence);
+  assert.equal(decide({},{},{verifiedEvidenceDigest}).reuse,true);
+  assert.equal(decide({inputDigest:d(9)},{inputDigest:d(9)},{verifiedEvidenceDigest}).reuse,false);
+  assert.equal(decide({},{expiresAtMs:100},{verifiedEvidenceDigest}).reuse,false);
+  assert.equal(decide({},{},{completedAtMs:11}).reuse,false);
+  assert.equal(decide({targetHead:'wrong'}).reuse,false);
 });

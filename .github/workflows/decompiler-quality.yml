@@ -7,6 +7,10 @@ on:
     paths:
       - 'cpp/**'
       - 'tools/decompiler/**'
+      - 'tools/ci/compiler-cache.mjs'
+      - 'scripts/fetch-large-fixtures.mjs'
+      - 'package.json'
+      - 'package-lock.json'
       - 'tests/fixtures/decomp-golden/**'
       - 'benchmarks/public/codefuse-arm64/**'
       - '.github/workflows/decompiler-quality.yml'
@@ -15,6 +19,10 @@ on:
     paths:
       - 'cpp/**'
       - 'tools/decompiler/**'
+      - 'tools/ci/compiler-cache.mjs'
+      - 'scripts/fetch-large-fixtures.mjs'
+      - 'package.json'
+      - 'package-lock.json'
       - 'tests/fixtures/decomp-golden/**'
       - 'benchmarks/public/codefuse-arm64/**'
       - '.github/workflows/decompiler-quality.yml'

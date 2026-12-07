@@ -7,11 +7,6 @@
       "lane": "pr-fast"
     },
     {
-      "path": "tests/ci/ci-input-manifest.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
       "path": "tests/a3-type-var-edit-undo.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -544,6 +539,11 @@
       "path": "tests/ci-development-mode.mjs",
       "runner": "node-script",
       "lane": "pr-full"
+    },
+    {
+      "path": "tests/ci/ci-input-manifest.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/class-field-aggregator.test.mjs",

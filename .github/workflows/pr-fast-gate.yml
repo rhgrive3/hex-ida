@@ -135,7 +135,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           # Cover all native build inputs, including bundled demanglers and legacy WASM C sources.
-          source_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs)"
+          source_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs tools/ci/compiler-cache.mjs)"
           generated_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- wasm/hex_engine.wasm js/core/hex-engine-wasm.js userscript/hex.user.template.js userscript/release-version.json)"
           if [[ -n "$source_changes" && -z "$generated_changes" ]]; then
             echo 'rebuild=true' >> "$GITHUB_OUTPUT"

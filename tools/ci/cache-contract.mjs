@@ -36,11 +36,11 @@ export function digestRecord(hash, domain, value) {
   return digest;
 }
 
-export function qualityKeys(hash, {nativeInputs, toolchain, runnerContract, corpusInputs, nativeOptions, clangToolchain, clangOptions, measureContract, comparisonContract}) {
-  for (const v of [nativeInputs,toolchain,runnerContract,corpusInputs,nativeOptions,clangToolchain,clangOptions,measureContract,comparisonContract]) if (!sha(v)) throw Error('incomplete quality inputs');
+export function qualityKeys(hash, {nativeInputs, toolchain, runnerContract, binaryDigest, corpusInputs, nativeOptions, nativeResultDigest, clangToolchain, clangOptions, measureContract, comparisonContract}) {
+  for (const v of [nativeInputs,toolchain,runnerContract,binaryDigest,corpusInputs,nativeOptions,nativeResultDigest,clangToolchain,clangOptions,measureContract,comparisonContract]) if (!sha(v)) throw Error('incomplete quality inputs');
   const binary = digestRecord(hash,'native-binary',{nativeInputs,toolchain,runnerContract});
-  const corpus = digestRecord(hash,'native-corpus',{binary,corpusInputs,nativeOptions});
-  const report = digestRecord(hash,'quality-report',{corpus,clangToolchain,clangOptions,measureContract});
+  const corpus = digestRecord(hash,'native-corpus',{binary,binaryDigest,corpusInputs,nativeOptions});
+  const report = digestRecord(hash,'quality-report',{corpus,nativeResultDigest,clangToolchain,clangOptions,measureContract});
   return {binary,corpus,report,comparisonContract};
 }
 
@@ -60,9 +60,16 @@ function sameSet(a,b){
 
 // observedRun is supplied by an independent trusted API reader, not by the
 // candidate artifact. This function is advisory until that reader is deployed.
-export function reuseDecision({expected, evidence, observedRun, nowMs}) {
+export function reuseDecision({expected, evidence, observedRun, nowMs, hash}) {
   const deny = reason => ({reuse:false,reason});
-  if (![expected,evidence,observedRun].every(plain)) return deny('missing evidence');
+  if (![expected,evidence,observedRun].every(plain) || typeof hash!=='function') return deny('missing evidence');
+  // The independent reader must verify the entire original receipt, not
+  // just the result file. Otherwise metadata could be replaced around a
+  // valid result digest.
+  try {
+    if (!sha(observedRun.verifiedEvidenceDigest) ||
+        digestRecord(hash,'verification-receipt',evidence)!==observedRun.verifiedEvidenceDigest) return deny('receipt digest');
+  } catch { return deny('malformed receipt'); }
   if (!Number.isSafeInteger(nowMs) || nowMs < 0) return deny('invalid clock');
   if (expected.cacheable !== true || expected.closedInputs !== true) return deny('open or dynamic inputs');
   if (expected.policyEpoch !== evidence.policyEpoch || !str(expected.policyEpoch)) return deny('policy epoch');
@@ -77,9 +84,12 @@ export function reuseDecision({expected, evidence, observedRun, nowMs}) {
       observedRun.status !== 'completed' || observedRun.conclusion !== 'success' ||
       observedRun.runId !== evidence.producerRunId || observedRun.attempt !== evidence.producerAttempt ||
       observedRun.headSha !== evidence.sourceHead || observedRun.verifiedResultDigest !== evidence.resultDigest ||
+      !gitSha(expected.targetHead) ||
       !str(expected.repository) || observedRun.repository !== expected.repository ||
       !str(expected.workflowIdentity) || observedRun.workflowIdentity !== expected.workflowIdentity) return deny('untrusted producer');
-  if (!Number.isSafeInteger(evidence.expiresAtMs) || nowMs >= evidence.expiresAtMs ||
+  if (!Number.isSafeInteger(observedRun.completedAtMs) || observedRun.completedAtMs < 0 ||
+      observedRun.completedAtMs > nowMs ||
+      !Number.isSafeInteger(evidence.expiresAtMs) || nowMs >= evidence.expiresAtMs ||
       !Number.isSafeInteger(expected.validUntilMs) || nowMs >= expected.validUntilMs ||
       evidence.expiresAtMs > expected.validUntilMs) return deny('expired evidence');
   if (!sameSet(expected.testIds,evidence.passedTestIds) || expected.testIds.length === 0) return deny('missing or duplicate tests');
