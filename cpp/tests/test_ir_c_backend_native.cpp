@@ -1519,8 +1519,10 @@ static void test_fp_math_emits_math_header_and_shift_masking() {
 
 // No unrelated sqrt/fma is present to accidentally enable the header.
 static void test_fp_minmaxnm_requests_math_header() {
-  for (IrOp op : {OP_FP_MAXNM, OP_FP_MINNM}) {
-    for (uint32_t width : {32u, 64u}) {
+  const IrOp ops[] = {OP_FP_MAXNM, OP_FP_MINNM};
+  const uint32_t widths[] = {32u, 64u};
+  for (IrOp op : ops) {
+    for (uint32_t width : widths) {
       MiniIrBuilder b;
       const uint64_t addr = 0xA000ULL;
       const uint32_t x = b.param(reg_slot_vec(0u), width, addr);
