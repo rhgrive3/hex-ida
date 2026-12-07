@@ -5507,6 +5507,7 @@ HexStatus build_arm64_ssa(
         ? hex::arena_alloc_zeroed<uint32_t>(arena, ret_words)
         : nullptr;
     bool try_fp_ret = !any_x0_written;
+    if (any_x0_written && (!non_ret_used || !flag_used || !non_flag_used)) return HEX_ERR_OOM;
     if (any_x0_written && non_ret_used && flag_used && non_flag_used) {
       auto mark_bitset = [&](uint32_t* bs, uint32_t id) {
         for (uint32_t hop = 0u; id < out->num_insts && hop < 64u; ++hop) {
@@ -6298,6 +6299,7 @@ HexStatus build_arm64_ssa(
           // Swift ABI can return both GP (x0) and FP (d0) simultaneously in a
           // SWIFT_MULTI tuple, so never treat an x0->d0 conversion as scratch.
           if (!is_scratch && !eff_opts.is_swift_abi &&
+              eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::GP &&
               is_gp_only_for_fp_transfer(x0_id, kNoVal, /*allow_cvt=*/true, live_non_ret)) {
             const uint32_t rv_id = ret_vec[b];
             auto rv_depends_on_x0_fp_transfer = [&](uint32_t root_rv, uint32_t gp_id) -> bool {

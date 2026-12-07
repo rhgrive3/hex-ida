@@ -313,6 +313,20 @@ int main() {
     decompile_check(words, "mixed_scalar_d_and_movi_q_phi", true, "__hex_a64_store_q");
   }
 
+  // Cross-width FMOV S0,S1 reads the low 32 bits of loaded D1.
+  {
+    const uint32_t words[] = {
+        0xFD400001u,  // ldr d1, [x0]
+        0xB4000062u,  // cbz x2, +12
+        kMoviV0_16b_0x55,
+        kB_Plus8,
+        0x1E204020u,  // fmov s0, s1
+        kStrQ0_X1,
+        kRet,
+    };
+    decompile_check(words, "mixed_cross_width_fmov_q_phi", true, "__hex_a64_store_q");
+  }
+
   // 17. Positive: unprototyped HFA {float, float} return from BLR X8 in void function.
   {
     const uint32_t words[] = {
