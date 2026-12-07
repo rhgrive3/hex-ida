@@ -5509,6 +5509,35 @@ HexStatus build_arm64_ssa(
     bool try_fp_ret = !any_x0_written;
     if (any_x0_written && (!non_ret_used || !flag_used || !non_flag_used)) return HEX_ERR_OOM;
     if (any_x0_written && non_ret_used && flag_used && non_flag_used) {
+      // Known fixed prototypes define the actual call inputs. Legacy inline
+      // x0..x2 placeholders must not create spurious GP return evidence.
+      uint32_t* snap_by_inst = nullptr;
+      if (out->call_arg_roots_v2 && out->call_snaps && out->num_call_snaps > 0u) {
+        snap_by_inst = hex::arena_alloc_zeroed<uint32_t>(arena, out->num_insts);
+        if (!snap_by_inst) return HEX_ERR_OOM;
+        for (uint32_t c = 0u; c < out->num_call_snaps; ++c) {
+          const uint32_t id = out->call_snaps[c].call_inst;
+          if (id < out->num_insts) snap_by_inst[id] = c + 1u;
+        }
+      }
+      auto visit_known_call_inputs = [&](uint32_t id, auto&& visit) -> bool {
+        if (!snap_by_inst || id >= out->num_insts || snap_by_inst[id] == 0u) return false;
+        const IrInst& ci = out->insts[id];
+        if (ci.op != OP_CALL && ci.op != OP_ICALL && ci.op != OP_TAILCALL) return false;
+        const bool indirect = ci.op == OP_ICALL || (ci.op == OP_TAILCALL && ci.subop == 1u);
+        SsaBuildOptions::SsaCallArgRootInfo info{};
+        if (!out->call_arg_roots_v2(out->call_arg_roots_user, id,
+                                   indirect ? 0ULL : ci.imm, &info) ||
+            !info.proto_known || info.is_variadic) return false;
+        const SsaCallRegSnapshot& snap = out->call_snaps[snap_by_inst[id] - 1u];
+        if (indirect) visit(ci.src0);
+        for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r)
+          if ((info.reg_mask & (1ULL << r)) != 0ULL) visit(snap.gp[r]);
+        for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r)
+          if ((info.reg_mask & (1ULL << (SsaBuildOptions::kCallArgRootVecShift + r))) != 0ULL)
+            visit(snap.vec[r]);
+        return true;
+      };
       auto mark_bitset = [&](uint32_t* bs, uint32_t id) {
         for (uint32_t hop = 0u; id < out->num_insts && hop < 64u; ++hop) {
           bs[id >> 5u] |= 1u << (id & 31u);
@@ -5527,6 +5556,7 @@ HexStatus build_arm64_ssa(
           mark_bitset(non_ret_used, id);
           mark_bitset(is_flag_cmp ? flag_used : non_flag_used, id);
         };
+        if (visit_known_call_inputs(i, mark_op)) continue;
         mark_op(ins.src0);
         mark_op(ins.src1);
         mark_op(ins.src2);
@@ -5759,6 +5789,7 @@ HexStatus build_arm64_ssa(
             if (ins.subop == CLOBBER_KEEP_LO64) push_live(ins.src1);
             continue;
           }
+          if (visit_known_call_inputs(id, push_live)) continue;
           if (ins.op == OP_PHI && out->phi_args && ins.phi_off <= out->num_phi_args &&
               ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
             for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
@@ -5806,6 +5837,9 @@ HexStatus build_arm64_ssa(
             // return-only COPY/PHI forwarding must not fabricate GP use).
             const bool live_consumer = (((live_non_ret[i >> 5u] >> (i & 31u)) & 1u) != 0u);
             if (!live_consumer) continue;
+            if (visit_known_call_inputs(i, [&](uint32_t id) {
+                  if (id < out->num_insts) call_has_gp_use[id] = 1u;
+                })) continue;
             if (u.src0 < out->num_insts) call_has_gp_use[u.src0] = 1u;
             if (u.src1 < out->num_insts) call_has_gp_use[u.src1] = 1u;
             if (u.src2 < out->num_insts) call_has_gp_use[u.src2] = 1u;
@@ -6203,6 +6237,24 @@ HexStatus build_arm64_ssa(
             (call_fp_ret_clobbered_x0 && call_fp_ret_clobbered_x0[x0_id] != 0u) ||
             (call_ret_is_void && call_ret_is_void[x0_id] != 0u);
         bool is_scratch = is_unwritten;
+        // Swift may return both X0 and D0. Without a declaration, a local
+        // scalar FP computation alongside a written GP result is ambiguous,
+        // even when X0 was also used as a pointer or conversion input.
+        if (eff_opts.is_swift_abi &&
+            eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE &&
+            !is_unwritten && ret_vec[b] < out->num_insts) {
+          const uint32_t fp = ret_vec[b];
+          const IrInst& f = out->insts[fp];
+          if (f.reg_class == REG_CLASS_VEC && f.op != OP_PARAM &&
+              f.op != OP_CALL_CLOBBER &&
+              (f.vec_subview == VEC_SUB_S || f.vec_subview == VEC_SUB_D) &&
+              (f.width == 32u || f.width == 64u) &&
+              (((non_ret_used[fp >> 5u] >> (fp & 31u)) & 1u) == 0u)) {
+            out->ret_abi_ambiguous = true;
+            all_x0_scratch = false;
+            break;
+          }
+        }
         if (!is_scratch &&
             eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::FP &&
             ret_vec[b] < out->num_insts) {
@@ -6290,7 +6342,9 @@ HexStatus build_arm64_ssa(
                 out->insts[ret_vec[b]].reg_class == REG_CLASS_VEC)) &&
               (((non_ret_used[ret_vec[b] >> 5u] >> (ret_vec[b] & 31u)) & 1u) == 0u);
           is_scratch = is_reload_or_const && x0_flag_only && v0_after_x0 && rv_ok;
-          if (!is_scratch) is_scratch = x0_fp_residue(x0_id);
+          if (!is_scratch && (!eff_opts.is_swift_abi ||
+              eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::FP))
+            is_scratch = x0_fp_residue(x0_id);
           // BUG-1 / BUG-4: a non-constant GP value (e.g. unprototyped GP call
           // fed into ucvtf/scvtf, or sxtw scratch fed into fmov dN, x0) whose
           // sole use is a non-escaping FP transfer/conversion that actually
@@ -6483,7 +6537,8 @@ HexStatus build_arm64_ssa(
     if (try_fp_ret) {
       const size_t store_words = ret_words;
       uint32_t* stored = hex::arena_alloc_zeroed<uint32_t>(arena, store_words);
-      if (stored) {
+      if (!stored) return HEX_ERR_OOM;
+      {
         for (uint32_t i = 0u; i < out->num_insts; ++i) {
           const IrInst& ins = out->insts[i];
           if (ins.op != OP_MEM_STORE || !out->cfg.reachable_mask[ins.block]) continue;
@@ -6703,7 +6758,8 @@ static bool has_provably_nonreturn_clobber_arm(const SsaFunction& fn,
 static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool wide, MemSsaScratch& ms,
                                      const uint8_t* call_x0_used = nullptr,
                                      const uint8_t* call_fp_ret_used = nullptr,
-                                     bool reject_fp_ret_residue = false) {
+                                     bool reject_fp_ret_residue = false,
+                                     uint32_t fp_arg_reg = kNoVal) {
   const uint32_t ni = fn.num_insts;
   if (root >= ni) return true;
   if (!ms.stamp || !ms.worklist || ms.cap < ni) return true;
@@ -6720,8 +6776,12 @@ static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool 
     // A known return register proves where the earlier call returned a value,
     // not whether an opaque later call consumes it. Preserve uncertainty for
     // unchanged or copy/phi-forwarded FP results instead of inventing an arg.
-    if (reject_fp_ret_residue && is_proto_ret_clobber && v.reg_class == REG_CLASS_VEC)
+    if (reject_fp_ret_residue && is_proto_ret_clobber && v.reg_class == REG_CLASS_VEC &&
+        (fp_arg_reg == kNoVal || v.imm == fp_arg_reg))
       return true;
+    // A snapshot of vN containing a different physical return register's
+    // SSA clobber proves an explicit cross-register write, even after COPY
+    // folding; a same-register forwarded result still remains uncertain.
     if (!wide && (v.dead ||
                   (v.op == OP_CALL_CLOBBER && !is_proto_ret_clobber &&
                    !is_aapcs64_ret_clobber_candidate(fn, v, call_x0_used)) ||
@@ -7723,11 +7783,12 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       // Preserve positional holes and all later register candidates. A wide
       // SIMD argument has no proven C type without a prototype: retain the SSA
       // value for analysis and flag the call rather than shortening its list.
-      auto append = [&](uint32_t id, bool allow_ret_clobber, bool reject_fp_ret_residue = false) {
+      auto append = [&](uint32_t id, bool allow_ret_clobber, bool reject_fp_ret_residue = false,
+                        uint32_t fp_arg_reg = kNoVal) {
         uargs[ucnt++] =
             unproto_arg_source_fails(fn, id, false, ms_arg,
                                      allow_ret_clobber ? call_x0_used : nullptr,
-                                     call_fp_ret_used, reject_fp_ret_residue)
+                                     call_fp_ret_used, reject_fp_ret_residue, fp_arg_reg)
                 ? kNoVal
                 : id;
       };
@@ -7738,7 +7799,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         if (!self_call && unproto_arg_source_fails(fn, sn.vec[r], true, ms_arg)) {
           fn.insts[sn.call_inst].call_arg_flags |= IR_CALL_ARG_UNPROTOTYPED_WIDE;
         }
-        append(sn.vec[r], !self_call && (r + 1u < fp_count), !self_call);
+        append(sn.vec[r], !self_call && (r + 1u < fp_count), !self_call, r);
       }
       if (ucnt > 0u) {
         const HexStatus st = set_ssa_call_args(arena, fn, sn.call_inst, uargs, ucnt);

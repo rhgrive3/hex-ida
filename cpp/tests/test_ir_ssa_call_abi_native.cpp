@@ -2714,6 +2714,27 @@ static void test_known_fp_return_is_not_proof_of_opaque_arg() {
   CHECK(call.call_arg_cnt == 2u);
   CHECK(b.fn.call_args[call.call_arg_off] != kNoVal);
   CHECK(b.fn.call_args[call.call_arg_off + 1u] == kNoVal);
+
+  // Moving the proven D0 result into D1 is real setup of a distinct
+  // argument register, unlike leaving D0 untouched after g().
+  const uint32_t moved[] = {
+      enc_bl(16),
+      0x1E604001u, // fmov d1,d0
+      0x1E6E1000u, // fmov d0,#1.0
+      enc_bl(32),
+      enc_movz(0u, 7u),
+      enc_ret(),
+  };
+  Built explicit_move;
+  explicit_move.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  CHECK(build_and_optimize_arm64_ssa(explicit_move.ssa_arena, moved,
+      sizeof(moved) / sizeof(moved[0]), kBase, &opts, &explicit_move.fn) == HEX_OK);
+  const uint32_t moved_sink = call_at(explicit_move.fn, 3u);
+  CHECK(moved_sink < explicit_move.fn.num_insts);
+  const IrInst& moved_call = explicit_move.fn.insts[moved_sink];
+  CHECK(moved_call.call_arg_cnt == 2u);
+  CHECK(explicit_move.fn.call_args[moved_call.call_arg_off] != kNoVal);
+  CHECK(explicit_move.fn.call_args[moved_call.call_arg_off + 1u] != kNoVal);
 }
 
 static void test_fp_return_excludes_clobbered_x0() {
@@ -3409,8 +3430,8 @@ static void test_swift_multi_return_preserves_x0_alongside_d0() {
 
 static void test_swift_scvtf_x0_to_d0_preserves_gp_component() {
   // Swift ABI can return both GP (x0) and FP (d0) simultaneously.
-  // Computing x0 = a * b followed by scvtf d0, x0; ret MUST NOT discard x0
-  // as FP-only scratch (ret_is_fp must stay false under is_swift_abi).
+  // Computing X0 and D0 without a signature could mean a scalar or
+  // a Swift multi-register result. Do not publish either guess as proven.
   const uint32_t prog[] = {
       0x9B017C00u,  // 0: mul x0, x0, x1
       0x9E620000u,  // 1: scvtf d0, x0
@@ -3425,7 +3446,16 @@ static void test_swift_scvtf_x0_to_d0_preserves_gp_component() {
   opts.darwin_abi = true;
   opts.is_swift_abi = true;
   CHECK(build_and_optimize_arm64_ssa(a, prog, sizeof(prog) / sizeof(prog[0]), kBase, &opts, &fn) == HEX_OK);
-  CHECK(!fn.ret_is_fp);
+  CHECK(!fn.ret_is_fp && fn.ret_abi_ambiguous);
+  const uint32_t load[] = {
+      0x91002000u, // add x0,x0,#8
+      0xFD400000u, // ldr d0,[x0]
+      enc_ret(),
+  };
+  a.reset();
+  fn = SsaFunction{};
+  CHECK(build_and_optimize_arm64_ssa(a, load, sizeof(load) / sizeof(load[0]), kBase, &opts, &fn) == HEX_OK);
+  CHECK(!fn.ret_is_fp && fn.ret_abi_ambiguous);
 }
 
 static void test_darwin_local_struct_vs_straddling_and_large_non_timeout() {
