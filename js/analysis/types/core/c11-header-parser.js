@@ -430,11 +430,18 @@ function resolveTargetAbi(options) {
   }
 
   const narrowArch = archKind === 'x86' || archKind === 'arm' || archKind === 'riscv32';
-  const rawPtrSize = options.pointerSize ?? options.ptrSize ?? abiInput.pointerSize ?? abiInput.ptrSize;
+  // Explicit layout adapters take precedence over target hints and legacy aliases.
+  // Keep the same effective widths for the layout and predefined macros.
+  const rawPtrSize = options.abiAdapter?.ptrSize ?? options.abi?.ptrSize
+    ?? options.pointerSize ?? options.ptrSize ?? abiInput.pointerSize;
+  const explicitPtrSize = Number(rawPtrSize);
+  // A TIL member width must fit its unsigned 16-bit size field.
   const ptrSize = rawPtrSize == null
     ? (narrowArch ? 4 : DEFAULT_ABI_ADAPTER.ptrSize)
-    : (Number(rawPtrSize) === 4 ? 4 : 8);
-  const explicitLongSize = options.longSize ?? abiInput.longSize;
+    : (Number.isSafeInteger(explicitPtrSize) && explicitPtrSize > 0 && explicitPtrSize <= 0xffff
+      ? explicitPtrSize
+      : DEFAULT_ABI_ADAPTER.ptrSize);
+  const explicitLongSize = abiInput.longSize ?? options.longSize;
   // Native Windows uses LLP64; 64-bit Cygwin keeps the LP64 data model.
   const nativeWindows = osKind === 'windows' && !/\bcygwin\b/.test(targetHint);
   const longSize = explicitLongSize != null

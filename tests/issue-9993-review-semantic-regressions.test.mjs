@@ -788,6 +788,8 @@ test('C11 target-only preprocessing and layout share one effective ABI', async (
     'int long4_ptr8(void);',
     '#elif __SIZEOF_LONG__ == 4 && __SIZEOF_POINTER__ == 4',
     'int long4_ptr4(void);',
+    '#elif __SIZEOF_LONG__ == 4 && __SIZEOF_POINTER__ == 2',
+    'int long4_ptr2(void);',
     '#else',
     'int long8_ptr8(void);',
     '#endif',
@@ -800,11 +802,21 @@ test('C11 target-only preprocessing and layout share one effective ABI', async (
     [{ target: 'x86_64-pc-cygwin' }, 'long8_ptr8', [8, 8], 24],
     [{ target: 'x86_64-w64-mingw32' }, 'long4_ptr8', [4, 8], 16],
     [{}, 'long8_ptr8', [8, 8], 24],
+    [{ pointerSize: 0x10000 }, 'long8_ptr8', [8, 8], 24],
     [{ target: 'x86_64-linux-gnu', abiAdapter: { ptrSize: 4, ptrAlign: 4, longSize: 4, longAlign: 4 } }, 'long4_ptr4', [4, 4], 12],
     [{ target: 'x86_64-linux-gnu', longSize: 4 }, 'long4_ptr8', [4, 8], 16],
     [{ target: 'x86_64-linux-gnu', ptrSize: 4 }, 'long4_ptr4', [4, 4], 12],
+    [{ target: 'x86_64-linux-gnu', pointerSize: 8, longSize: 8,
+      abi: { ptrSize: 8, ptrAlign: 8, longSize: 8, longAlign: 8 },
+      abiAdapter: { ptrSize: 4, ptrAlign: 4, longSize: 4, longAlign: 4 } },
+    'long4_ptr4', [4, 4], 12],
+    [{ target: 'x86_64-linux-gnu', abi: { pointerSize: 8 },
+      abiAdapter: { ptrSize: 4, ptrAlign: 4, longSize: 4, longAlign: 4 } },
+    'long4_ptr4', [4, 4], 12],
+    [{ target: 'avr-none-elf', abiAdapter: { ptrSize: 2, ptrAlign: 1, longSize: 4, longAlign: 1 } },
+    'long4_ptr2', [4, 2], 7, [0, 1, 5], [1, 1]],
   ];
-  for (const [options, expectedFn, sizes, size] of cases) {
+  for (const [options, expectedFn, sizes, size, offsets, alignments] of cases) {
     const preprocessed = preprocessC11Header(source, options);
     assert.ok(preprocessed.code.includes(`int ${expectedFn}(void);`));
     const parsed = parseLocalTypesHeader(source, options);
@@ -813,7 +825,8 @@ test('C11 target-only preprocessing and layout share one effective ABI', async (
     assert.deepEqual([parsed.abi.longSize, parsed.abi.ptrSize], sizes);
     const layout = parsed.structs.get('layout_probe');
     assert.equal(layout?.size, size);
-    assert.deepEqual(layout.members.map(member => member.offset), sizes[0] === 8 ? [0, 8, 16] : [0, 4, 8]);
+    assert.deepEqual(layout.members.map(member => member.offset), offsets ?? (sizes[0] === 8 ? [0, 8, 16] : [0, 4, 8]));
+    assert.deepEqual([parsed.abi.longAlign, parsed.abi.ptrAlign], alignments ?? sizes);
   }
 });
 
@@ -823,7 +836,9 @@ test('SDK C11 target ABI reaches the serialized type layouts', async () => {
   const { TIL_NS } = await import('../js/analysis/types/core/til-lite-data.js');
   const inputs = [
     { path: 'model.h', content: [
-      '#if __SIZEOF_LONG__ == 4',
+      '#if __SIZEOF_POINTER__ == 2 && __SIZEOF_LONG__ == 4',
+      'int model_long4_ptr2(void);',
+      '#elif __SIZEOF_LONG__ == 4',
       'int model_long4(void);',
       '#else',
       'int model_long8(void);',
@@ -832,12 +847,14 @@ test('SDK C11 target ABI reaches the serialized type layouts', async () => {
     ].join('\n') },
     { path: 'other.h', content: 'int extra_sdk_input(void);' },
   ];
-  for (const [target, expected, size, offsets] of [
-    ['x86_64-pc-windows-msvc', 'model_long4', 16, [0, 4, 8]],
-    ['i686-linux-gnu', 'model_long4', 12, [0, 4, 8]],
-    ['x86_64-linux-gnu', 'model_long8', 24, [0, 8, 16]],
+  for (const [target, expected, size, offsets, ptrSize, abiAdapter] of [
+    ['x86_64-pc-windows-msvc', 'model_long4', 16, [0, 4, 8], 8],
+    ['i686-linux-gnu', 'model_long4', 12, [0, 4, 8], 4],
+    ['x86_64-linux-gnu', 'model_long8', 24, [0, 8, 16], 8],
+    ['avr-none-elf', 'model_long4_ptr2', 7, [0, 1, 5], 2,
+      { ptrSize: 2, ptrAlign: 1, longSize: 4, longAlign: 1 }],
   ]) {
-    const batch = await compileSdkBatch(inputs, { target, compress: false });
+    const batch = await compileSdkBatch(inputs, { target, compress: false, abiAdapter });
     assert.equal(batch.packs.length, 1);
     const pack = batch.packs[0];
     const parsed = parseTil1Buffer(pack.tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: pack.typeCount });
@@ -845,5 +862,6 @@ test('SDK C11 target ABI reaches the serialized type layouts', async () => {
     const layout = parsed.structLayouts.find(entry => entry.name === 'sdk_layout_probe');
     assert.equal(layout?.totalSize, size);
     assert.deepEqual(layout.members.map(member => member.offset), offsets);
+    assert.equal(layout.members[2].size, ptrSize);
   }
 });
