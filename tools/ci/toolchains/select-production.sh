@@ -27,10 +27,14 @@ while IFS= read -r id; do
   jq -e '.head_branch=="main" and .status=="completed" and .conclusion=="success" and (.event=="push" or .event=="workflow_dispatch") and .head_repository.full_name=="rhgrive3/hex-ida" and .repository.full_name=="rhgrive3/hex-ida" and (.path|split("@")[0])==".github/workflows/toolchain-image.yml"' "$tmp/run.json" >/dev/null || continue
   attempt="$(jq -er '.run_attempt' "$tmp/run.json")" || continue
   head="$(jq -er '.head_sha' "$tmp/run.json")" || continue
-  started="$(jq -er '.run_started_at' "$tmp/run.json")" || continue
-  [[ "$attempt" =~ ^[0-9]+$ && "$head" =~ ^[a-f0-9]{40}$ && "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]] || continue
+  [[ "$attempt" =~ ^[0-9]+$ && "$head" =~ ^[a-f0-9]{40}$ ]] || continue
+  api "repos/$GITHUB_REPOSITORY/actions/runs/$id/attempts/$attempt" > "$tmp/attempt.json" || continue
+  jq -e --argjson attempt "$attempt" --arg head "$head" '.run_attempt==$attempt and .head_sha==$head and .status=="completed" and .conclusion=="success"' "$tmp/attempt.json" >/dev/null || continue
+  started="$(jq -er '.run_started_at' "$tmp/attempt.json")" || continue
+  completed="$(jq -er '.updated_at' "$tmp/attempt.json")" || continue
+  [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T && "$completed" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T && "$completed" > "$started" ]] || continue
   api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts?per_page=100" > "$tmp/artifacts.json" || continue
-  jq -ec --arg head "$head" --arg started "$started" --argjson id "$id" '[.artifacts[] | select(.name=="hex-toolchain-lock-published" and .expired==false and .workflow_run.id==$id and .workflow_run.head_sha==$head and .created_at >= $started and (.digest|test("^sha256:[a-f0-9]{64}$")))] | select(length==1) | .[0]' "$tmp/artifacts.json" > "$tmp/artifact.json" || continue
+  jq -ec --arg head "$head" --arg started "$started" --arg completed "$completed" --argjson id "$id" '[.artifacts[] | select(.name=="hex-toolchain-lock-published" and .expired==false and .workflow_run.id==$id and .workflow_run.head_sha==$head and .created_at >= $started and .created_at <= $completed and (.digest|test("^sha256:[a-f0-9]{64}$")))] | select(length==1) | .[0]' "$tmp/artifacts.json" > "$tmp/artifact.json" || continue
   artifact="$(jq -er '.id' "$tmp/artifact.json")" || continue
   digest="$(jq -er '.digest' "$tmp/artifact.json")" || continue
   [[ "$artifact" =~ ^[0-9]+$ ]] || continue
@@ -43,15 +47,23 @@ while IFS= read -r id; do
   image="$(field publishedDigest)" || continue
   closure="$(field packageClosure)" || continue
   proof="$(field wasmEquivalence)" || continue
-  [[ "$image" =~ ^ghcr\.io/rhgrive3/hex-ida-toolchain@sha256:[a-f0-9]{64}$ && "$closure" =~ ^[a-f0-9]{64}$ && "$proof" =~ ^[a-f0-9]{64}$ ]] || continue
+  production="$(field productionProof)" || continue
+  [[ "$image" =~ ^ghcr\.io/rhgrive3/hex-ida-toolchain@sha256:[a-f0-9]{64}$ && "$closure" =~ ^[a-f0-9]{64}$ && "$proof" =~ ^[a-f0-9]{64}$ && "$production" =~ ^[a-f0-9]{64}$ ]] || continue
   unzip -p "$tmp/lock.zip" wasm-reference.json > "$tmp/wasm-reference.json" || continue
   printf '%s  %s\n' "$proof" "$tmp/wasm-reference.json" | sha256sum -c - >/dev/null || continue
+  for stage in cold warm; do
+    unzip -p "$tmp/lock.zip" "wasm-$stage.json" > "$tmp/wasm-$stage.json" || continue 2
+  done
+  node tools/ci/wasm-inventory.mjs "$tmp/wasm-reference.json" "$tmp/wasm-cold.json" "$tmp/wasm-warm.json" || continue
+  unzip -p "$tmp/lock.zip" production-proof.json > "$tmp/production-proof.json" || continue
+  printf '%s  %s\n' "$production" "$tmp/production-proof.json" | sha256sum -c - >/dev/null || continue
+  jq -e --arg head "$head" '.schema=="hex-toolchain-production-proof-v1" and .head==$head and .qualityCount==5000 and .nativeCount>0 and .sanitizeCount==.nativeCount and ([.nativeDigest,.sanitizeDigest,.qualityDigest]|all(test("^[a-f0-9]{64}$")))' "$tmp/production-proof.json" >/dev/null || continue
   api "repos/$GITHUB_REPOSITORY/actions/runs/$id" > "$tmp/final.json" || continue
   jq -e --argjson attempt "$attempt" --arg head "$head" '.run_attempt==$attempt and .head_sha==$head and .status=="completed" and .conclusion=="success"' "$tmp/final.json" >/dev/null || continue
   mkdir -p "$tmp/docker"
   if ! printf '%s' "$GH_TOKEN" | docker --config "$tmp/docker" login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null; then fallback 'registry authentication failed'; fi
   if ! timeout 180s docker --config "$tmp/docker" pull --platform linux/amd64 "$image"; then fallback 'registry pull failed'; fi
-  actual="$(docker run --rm --network none --pull never "$image" sha256sum /hex-toolchain-packages.lock | cut -d ' ' -f 1)"
+  actual="$(docker run --rm --network none --pull never "$image" /bin/bash -euc 'dpkg-query -W -f=\'\''${binary:Package}=${Version}\\n\'\'' | LC_ALL=C sort | sha256sum' | cut -d ' ' -f 1)"
   [[ "$actual" == "$closure" ]] || { echo '::error::Published toolchain package closure mismatch'; exit 1; }
   {
     echo "HEX_CI_TOOLCHAIN_IMAGE=$image"

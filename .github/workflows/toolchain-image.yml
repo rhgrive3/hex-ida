@@ -34,7 +34,7 @@ jobs:
       packages: write
     name: Build & publish pinned toolchain image
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
         with:
@@ -60,6 +60,7 @@ jobs:
           image_id="$(docker image inspect --format '{{.Id}}' hex-ci-toolchain-local)"
           [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]
           bash tools/ci/toolchains/prove-wasm.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$image_id"
+          bash tools/ci/toolchains/prove-production.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$image_id"
           tag="sha-$(git rev-parse HEAD)-${snapshot}-${image_id:7:12}"
           docker tag hex-ci-toolchain-local "${image_repo}:${tag}"
           echo "image_repo=$image_repo" >> "$GITHUB_OUTPUT"
@@ -119,6 +120,19 @@ jobs:
           path: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
           key: hex-ccache-wasm-ubuntu24-llvm18-${{ steps.candidate.outputs.digest }}-${{ steps.build.outputs.wasm_key }}
 
+      - name: Upload full toolchain equivalence evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: toolchain-production-proof
+          path: |
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.log
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.tests
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.json
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.tsv
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: Upload publication attempt diagnostics
         if: always()
         uses: actions/upload-artifact@v7
@@ -136,7 +150,7 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
         with:
@@ -156,6 +170,20 @@ jobs:
           bash tools/ci/toolchains/build-shadow.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$snapshot" hex-ci-toolchain-shadow
           image_id="$(docker image inspect --format '{{.Id}}' hex-ci-toolchain-shadow)"
           bash tools/ci/toolchains/prove-wasm.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$image_id"
+          bash tools/ci/toolchains/prove-production.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$image_id"
+      - name: Upload full toolchain equivalence evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: toolchain-production-proof
+          path: |
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.log
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.tests
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.json
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.tsv
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: Upload toolchain lock provenance
         uses: actions/upload-artifact@v7
         with:
