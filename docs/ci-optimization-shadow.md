@@ -8,6 +8,9 @@ workflow identity and independent artifact verification are deployed and tested.
 
 - cache-contract: domain-separated digest keys; stage-specific G-RECOMPILE invalidation; receipt (including an independently authenticated whole-receipt digest)
   decision with trust, expiry, attempt, coverage and revocation requirements; adaptive shard planner.
+- verify-receipt: Ed25519 verification against a pinned protected issuer, signed whole-receipt binding,
+  result-byte SHA-256 and independent observed-run status. Key provisioning, protected signer and
+  GitHub run observer deployment are not included in this candidate.
 - input-manifest: hashes real checkout bytes, validates Git object identity, tracks path and mode,
   rejects dirty, unresolved LFS, symlink/gitlink and untracked input roots. Caller must establish
   complete closure, immutable execution environment and actual external input digests.
