@@ -1611,11 +1611,24 @@ function unwrapShift(n) {
   return shift > 0n ? { inner, shift } : null;
 }
 
+function directPositiveSignedHigh(n) {
+  if (!n || n.k !== 'bin' || n.op !== 'smulh' || (n.bits || 64) !== 64) return null;
+  const hi = magicHigh(n);
+  return hi && hi.m > 0n && hi.m < (1n << 63n) ? hi : null;
+}
+
 /** 符号直しの付かない、素の「掛けてずらす」割り算。 */
 function soloMagic(n) {
   if (!n || n.k !== 'bin') return null;
-  // A signed arithmetic shift is a floor quotient, not a truncating C division.
-  // Preserve it until signFix sees the actual matching correction instruction.
+  // An arithmetic shift is floor division; it only agrees with truncation
+  // here when the full signed dividend is proven nonnegative by UXTW.
+  if (n.op === 'sar') {
+    const u = (n.bits || 64) === 64 ? unwrapShift(n) : null;
+    const hi = u && directPositiveSignedHigh(u.inner);
+    if (hi?.n?.k !== 'un' || hi.n.op !== 'uxt32') return null;
+    // Keep the existing exact signed reciprocal proof, even for this subset.
+    return asMagicDivision(u.inner, u.shift, 'sdiv');
+  }
   if (n.op !== 'shr') return null;
   const u = unwrapShift(n);
   if (!u) return null;
@@ -1634,6 +1647,7 @@ function stripPatternUxt32(n) {
 
 /** `(X >> s) + (X >>> 63)` の形なら、X を割り算として読み直す。 */
 function signFix(shifted, signBit, addBits) {
+  const inputShifted = shifted, inputSignBit = signBit;
   shifted = stripPatternUxt32(shifted);
   signBit = stripPatternUxt32(signBit);
   // A register cut for size still holds its definition; keep width conversions intact.
@@ -1681,7 +1695,14 @@ function signFix(shifted, signBit, addBits) {
   const sameShiftSign = shifted.op === 'sar' &&
     (shifted.bits || 64) === (signBit.bits || 64) &&
     same(shifted, signBit.a);
-  if (!same(inner, signBit.a) && !sameShiftSign) return null;
+  // With a positive signed multiplier, the high half's sign is exactly
+  // the original signed dividend's sign. Accept that same full-width
+  // dividend as the correction source, but not a W alias or an add-self.
+  const hi = shifted === inputShifted && signBit === inputSignBit &&
+    shifted.a === inner && (addBits || 64) === 64 && (shifted.bits || 64) === 64 &&
+    (signBit.bits || 64) === 64 && w === 63n ? directPositiveSignedHigh(inner) : null;
+  const sameDividendSign = hi != null && hi.n === signBit.a;
+  if (!same(inner, signBit.a) && !sameShiftSign && !sameDividendSign) return null;
 
   const product = w === 63n && shift >= 32n && shift <= 63n ? magicProduct(inner) : null;
   if (product && product.m >= -0x80000000n && product.m < 0n

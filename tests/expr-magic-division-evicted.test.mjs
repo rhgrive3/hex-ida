@@ -429,3 +429,56 @@ for (const {instruction, emitted} of [
     assert.equal([...code.matchAll(/\*\(uint64 \*\)\(x23\)/g)].length, 1, code);
   });
 }
+
+test('a direct signed high floor quotient is a truncating divide only after UXTW proves nonnegative input', () => {
+  const pattern = (first) => modelOf([
+    first, ...SIGNED_19, 'smulh x23, x8, x9', 'asr x0, x23, #1', 'ret',
+  ]);
+  const result = render(buildValues(pattern('uxtw x8, w0')).defs.get(6).x0);
+  assert.match(result, /\/ 19\b/, result);
+  for (const first of ['mov x8, x0', 'sxtw x8, w0']) {
+    const raw = render(buildValues(pattern(first)).defs.get(6).x0);
+    assert.doesNotMatch(raw, /\/ 19\b/, raw);
+  }
+  const M = 0x1af286bca1af286cn;
+  const edge = [0n, 1n, 18n, 19n, 20n, 0xffffffffn];
+  let seed = 1n;
+  for (let i = 0; i < 1024; ++i) {
+    seed = BigInt.asUintN(32, seed * 1664525n + 1013904223n);
+    edge.push(seed);
+  }
+  for (const n of edge) assert.equal(n * M >> 65n, n / 19n);
+  assert.equal(-19n * M >> 65n, -2n);
+  assert.equal(-19n / 19n, -1n);
+});
+
+test('full-width dividend sign can correct a direct positive signed high product', () => {
+  const prefix = ['mov x8, x0', ...SIGNED_19, 'smulh x23, x8, x9'];
+  const tail = ['asr x26, x23, #1', 'add x0, x26, x8, lsr #63'];
+  const graph = (insns) => render(buildValues(modelOf([...insns, 'ret'])).defs.get(insns.length-1).x0);
+  assert.match(graph([...prefix, ...tail]), /\/ 19\b/);
+  for (const negative of [
+    [...prefix, tail[0], 'add x0, x26, x1, lsr #63'],
+    [...prefix, 'mov x8, x17', ...tail],
+    [...prefix, tail[0], 'lsr w10, w8, #31', 'add x0, x26, x10'],
+    [...prefix, tail[0], 'lsr x10, x8, #63', 'add w0, w26, w10'],
+    [...prefix, tail[0], 'mov w25, w26', 'add x0, x25, x8, lsr #63'],
+    [...prefix, 'mov w24, w23', 'asr x26, x24, #1', tail[1]],
+    ['mov x8, x0', 'mov x9, #0x8000000000000000', 'smulh x23, x8, x9', ...tail],
+  ]) {
+    const raw = graph(negative);
+    assert.doesNotMatch(raw, /\s\/\s\d/, raw);
+  }
+  const M = 0x1af286bca1af286cn, limit = 1n << 63n;
+  const edge = [-limit, -limit+1n, -20n, -19n, -18n, -1n, 0n, 1n, 18n, 19n, 20n, limit-1n];
+  let seed = 17n;
+  for (let i = 0; i < 1024; ++i) {
+    seed = BigInt.asIntN(64, seed * 6364136223846793005n + 1442695040888963407n);
+    edge.push(seed);
+  }
+  for (const n of edge) {
+    const high = n*M >> 64n;
+    assert.equal((BigInt.asUintN(64, high) >> 63n), (BigInt.asUintN(64, n) >> 63n));
+    assert.equal((high >> 1n) + (BigInt.asUintN(64, n) >> 63n), n / 19n);
+  }
+});
