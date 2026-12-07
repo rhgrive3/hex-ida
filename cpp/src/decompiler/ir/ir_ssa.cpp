@@ -5798,23 +5798,29 @@ HexStatus build_arm64_ssa(
         }
       }
       auto uses_call_fp_clobber = [&](uint32_t root, uint32_t cid) -> bool {
-        uint32_t walk[64] = {root};
+        // COPY/PHI forwarding alone also exists for unused volatile SIMD
+        // registers in ordinary GP-returning functions. Require an actual
+        // value-consuming operation on the path from RET to the clobber.
+        struct FpPath { uint32_t id; bool consumed; };
+        FpPath walk[128] = {{root, false}};
         uint32_t count = 1u;
         for (uint32_t j = 0u; j < count; ++j) {
-          const uint32_t id = walk[j];
+          const uint32_t id = walk[j].id;
           if (id >= out->num_insts) continue;
           const IrInst& ins = out->insts[id];
           if (ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_FULL &&
               ins.reg_class == REG_CLASS_VEC && ins.imm <= 3u && ins.src0 == cid) {
-            return j > 0u;
+            if (walk[j].consumed) return true;
+            continue;
           }
           if (ins.op == OP_CALL_CLOBBER) continue;
+          const bool consumed = walk[j].consumed || (ins.op != OP_COPY && ins.op != OP_PHI);
           auto push_u = [&](uint32_t v) {
             if (v >= out->num_insts) return;
             for (uint32_t s = 0u; s < count; ++s) {
-              if (walk[s] == v) return;
+              if (walk[s].id == v && walk[s].consumed == consumed) return;
             }
-            if (count < 64u) walk[count++] = v;
+            if (count < 128u) walk[count++] = FpPath{v, consumed};
           };
           if (ins.op == OP_PHI && out->phi_args && ins.phi_cnt > 0u &&
               ins.phi_off <= out->num_phi_args && ins.phi_cnt <= out->num_phi_args - ins.phi_off) {

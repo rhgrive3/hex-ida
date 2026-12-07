@@ -2540,6 +2540,13 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
     CHECK(b.table.count == 2u);
     CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
     CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+    for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built darwin;
+      build_unproto(darwin, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(darwin.table.count == 2u);
+      CHECK(!darwin.table.sites[0].unprototyped_stack_args_unknown);
+      CHECK(!darwin.table.sites[1].unprototyped_stack_args_unknown);
+    }
   }
 
   // 5. Negative (MUST FAIL CLOSED): cold non-returning call when saved x20 sits at [sp, #0]
@@ -2938,6 +2945,20 @@ static void test_fp_return_excludes_clobbered_x0() {
     Built bb;
     build_unproto(bb, prog_b, sizeof(prog_b) / sizeof(prog_b[0]), true);
     CHECK(bb.fn.ret_abi_ambiguous);
+  }
+
+  // Shared GP epilogue: unused volatile vector PHIs are not FP consumption.
+  {
+    const uint32_t prog[] = {
+        0xB4000060u,  // cbz x0, -> 3
+        enc_bl(16),
+        0x14000002u,  // b -> 4
+        enc_bl(32),
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.has_ret_val && !b.fn.ret_is_fp && !b.fn.ret_abi_ambiguous);
   }
 
   // Shared epilogue: X0 and D0 each join two distinct call definitions.

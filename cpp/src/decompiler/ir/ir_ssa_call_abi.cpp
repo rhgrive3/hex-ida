@@ -497,14 +497,11 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                   }
                 }
               }
-              // (L-cold-noreturn-save): for an OP_CALL/OP_ICALL in a cold
-              // non-returning block (e.g. __stack_chk_fail, _Unwind_Resume,
-              // trap path) without a full GP arg prefix, a prologue callee-save
-              // slot that has an exact matching restore cleanly reading store
-              // `id` on a returning path is a caller spill, not a stack arg.
-              // Keep off < 8 fail-closed for general saves (Darwin variadic
-              // [sp, #0]); only a DEC_STP x29, x30 frame record may sit at 0.
-              if (!proven_local && saved_value && saved_slot != kNoVal && !check_all_stores &&
+              // A genuine frame record with a matching restore on a returning
+              // path is independent of the ordinary-store inspection policy.
+              // Do not extend this exception to generic callee-saved values:
+              // Darwin variadic or aggregate overflow may use those slots.
+              if (!proven_local && saved_value && saved_slot != kNoVal &&
                   call.op != OP_TAILCALL && scratch.can_reach_return &&
                   call.block < fn.num_blocks && scratch.can_reach_return[call.block] == 0u &&
                   scratch.num_sp_loads > 0u) {
