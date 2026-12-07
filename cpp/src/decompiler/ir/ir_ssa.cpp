@@ -1178,6 +1178,7 @@ static HexStatus mark_proven_callee_saved_spills(
   }
 
   bool has_dynamic_sp_escape = false;
+  bool has_unbounded_sp_escape = false;
   uint32_t num_escaped_offs = 0u;
   uint32_t num_mem_writes = 0u;
   uint32_t num_mem_reads = 0u;
@@ -1210,11 +1211,13 @@ static HexStatus mark_proven_callee_saved_spills(
       const IrInst& vi = fn.insts[v];
       if (vi.dead) {
         has_dynamic_sp_escape = true;
+        has_unbounded_sp_escape = true;
         continue;
       }
       auto push_arm = [&](uint32_t arm) {
         if (arm == kNoVal || arm >= ni) {
           has_dynamic_sp_escape = true;
+          has_unbounded_sp_escape = true;
           return;
         }
         if (!sp_table.is_derived(arm) || val_escaped[arm]) return;
@@ -1224,15 +1227,18 @@ static HexStatus mark_proven_callee_saved_spills(
       if (vi.op == OP_COPY && vi.width >= 64u) {
         push_arm(vi.src0);
       } else if (vi.op == OP_SELECT && vi.width >= 64u) {
+        has_unbounded_sp_escape = true;
         push_arm(vi.src1);
         push_arm(vi.src2);
       } else if (vi.op == OP_PHI && vi.width >= 64u && fn.phi_args && vi.phi_cnt > 0u &&
                  vi.phi_off <= fn.num_phi_args && vi.phi_cnt <= fn.num_phi_args - vi.phi_off) {
+        has_unbounded_sp_escape = true;
         for (uint32_t k = 0u; k < vi.phi_cnt; ++k) {
           push_arm(fn.phi_args[vi.phi_off + k].val);
         }
       } else {
         has_dynamic_sp_escape = true;
+        has_unbounded_sp_escape = true;
       }
     }
   };
@@ -1535,7 +1541,9 @@ static HexStatus mark_proven_callee_saved_spills(
     if (bad_use) continue;
     cs_step2_ok[s_idx] = true;
 
-    if (has_dynamic_sp_escape) continue;
+    const bool is_frame_reg = !has_unbounded_sp_escape &&
+        (specs[s_idx].slot == kSlotX0 + 29u || specs[s_idx].slot == kSlotX0 + 30u);
+    if (has_dynamic_sp_escape && !is_frame_reg) continue;
 
     // 3. Validate each candidate spill store S.
     if (++cur_fail_stamp == 0u) {
@@ -1551,7 +1559,17 @@ static HexStatus mark_proven_callee_saved_spills(
       const int64_t hi = cand_hi[sid];
       const uint32_t b_s = s_ins.block;
 
-      if (has_escaped_in_range(escaped_offs, num_escaped_offs, lo, hi)) {
+      bool is_frame_stp = false;
+      if (has_dynamic_sp_escape && is_frame_reg && fn.dec && s_ins.pc >= fn.base_addr) {
+        const uint64_t diff = s_ins.pc - fn.base_addr;
+        if ((diff & 3ULL) == 0ULL && (diff >> 2u) < fn.word_count) {
+          const DecInsn& d = fn.dec[diff >> 2u];
+          is_frame_stp = (d.kind == DEC_STP && (d.flags & DEC_FLAG_FP_SIMD) == 0u &&
+                          d.rd == 29u && d.rm == 30u && d.aux == 8u);
+        }
+      }
+      if ((has_dynamic_sp_escape && !is_frame_stp) ||
+          has_escaped_in_range(escaped_offs, num_escaped_offs, lo, hi)) {
         store_fail_stamp[sid] = fail_st;
         continue;
       }
