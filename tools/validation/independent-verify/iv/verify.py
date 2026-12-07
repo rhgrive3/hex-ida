@@ -68,7 +68,8 @@ def make_plan(subject, opts: Options, apple_extend=False, only=None):
     rng = random.Random(opts.seed * 1_000_003 + len(subject.words))
     dictionary = harvest_constants(subject.words, opts.hint_code) if opts.garbage else ()
     cfg = abi.InputConfig(count=opts.vectors, seed=opts.seed, upper_garbage=opts.garbage, aliasing=opts.garbage,
-                          dictionary=dictionary)
+                          dictionary=dictionary,
+                          pointer_alignment=8 if getattr(subject, "opt", None) is not None else 1)
     a_vecs, b_vecs, meta = [], [], []
     args_list = []
     for i in range(opts.vectors):
@@ -217,7 +218,7 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
         uni = oracle_unicorn.run_plan(a_plan)
     for i in range(n):
         r = orig_res[i]
-        if r.status == 9 or orig_res[n + i].status == 9:
+        if r.status in (4, 9) or orig_res[n + i].status in (4, 9):
             domain.append("harness-failure")
             continue
         if r.status != 0 or orig_res[n + i].status != 0:
@@ -255,11 +256,13 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
             continue
         res = _execute_normal_first(b.exe, plan, normal, workdir, f"dec_{cfg}")
         _assert_executed_recompiled(subject, res)
-        mism, nan_only, exc_div, unk_proto, skipped = [], [], 0, [], []
+        mism, nan_only, exc_div, unk_proto, skipped, failed = [], [], 0, [], [], []
         for i in normal:
             ok_all, soft = True, False
-            if any(res[j].status in (4, 9) for j in (i, n + i)):
+            if any(res[j].status == 4 for j in (i, n + i)):
                 skipped.append(i)
+            if any(res[j].status == 9 for j in (i, n + i)):
+                failed.append(i)
             for j in (i, n + i):
                 if res[j].status in (4, 9):
                     continue
@@ -286,10 +289,11 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
             if domain[i] == "exceptional" and res[i].status == 0:
                 exc_div += 1
         configs[cfg] = {"build": "ok", "mismatches": len(mism), "mismatchVectors": mism,
-                        "comparedVectors": len(normal) - len(set(skipped)),
+                        "comparedVectors": len(normal) - len(set(skipped) | set(failed)),
                         "nanPayloadOnly": len(nan_only) - len(set(unk_proto)), "exceptionalDivergence": exc_div,
                         "unknownProtoArgDiffs": len(set(unk_proto)),
                         "budgetSkipped": len(set(skipped)),
+                        "harnessFailure": len(set(failed)),
                         "executableSha256": tc.file_sha256(b.exe),
                         "injectedDecls": list(b.injected_decls)}
     report["configs"] = configs
@@ -399,6 +403,7 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
         return "mismatch" if not dec.get("loss") else "mismatch-declared-loss"
     sem = [c for c in ("O0", "O2sem") if c in built]
     starved = [c for c in built if configs[c].get("budgetSkipped")]
+    failed = [c for c in built if configs[c].get("harnessFailure")]
     domain = report.get("vectors", {})
     incomplete = domain.get("harnessFailure", 0) or domain.get("oracleConflict", 0)
     sem_bad = {c: configs[c]["mismatches"] for c in sem}
@@ -406,7 +411,7 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
     if sem and all(sem_bad[c] > 0 for c in sem):
         bad = [c for c in built if configs[c]["mismatches"]]
         complete = (all(c in built for c in opts.configs)
-                    and not starved and not incomplete)
+                    and not starved and not failed and not incomplete)
         if complete and all(_abi_profile_only(subject, dec, opts, workdir,
                                               configs[c]["mismatchVectors"], c) for c in bad):
             return "abi-profile-dependent"
@@ -421,6 +426,9 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
         return "ordering-weakened"
     if incomplete:
         report["reason"] = "incomplete-original-observations"
+        return "inconclusive"
+    if failed:
+        report["reason"] = "candidate-harness-failure:" + ",".join(failed)
         return "inconclusive"
     if starved:
         report["reason"] = "timeout-budget:" + ",".join(starved)

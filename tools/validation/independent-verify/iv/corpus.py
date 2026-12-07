@@ -147,6 +147,7 @@ def summarize(results, fp=None, wall=None):
                     r.get("configs", {}).get(c, {}).get("build") == "ok"
                     and r["configs"][c].get("comparedVectors", 0) > 0
                     and not r["configs"][c].get("budgetSkipped")
+                    and not r["configs"][c].get("harnessFailure")
                     for c in r["requestedConfigs"])]
     secs = [r.get("seconds", 0) for r in results]
     return {

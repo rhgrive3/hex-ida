@@ -171,6 +171,7 @@ class InputConfig:
     null_pointers: bool = False
     aliasing: bool = True
     dictionary: tuple = ()  # constants harvested from the subject (comparison immediates etc.)
+    pointer_alignment: int = 1  # source-backed corpus requires naturally aligned typed pointers
 
 
 def poison_regs(rng) -> Regs:
@@ -203,8 +204,10 @@ def param_values(proto: Proto, cfg: InputConfig, rng: random.Random, index: int)
                 tags.append("null")
             else:
                 v = tc.ARENA_PTR + rng.choice([0, 0, 0, 8, 16, 64, -64, 1, 3])
-                if v % 8:
-                    tags.append("misaligned")
+            if cfg.pointer_alignment > 1:
+                v -= v % cfg.pointer_alignment
+            if v % 8:
+                tags.append("misaligned")
             ptr_values.append(v)
             vals.append(v & M64)
         elif t in INT_TYPES:

@@ -49,6 +49,8 @@ def environment_constraints(subject, merged_target, ncalls):
                 x0 = z3.BitVec(f"call{k}_ret_x0", 64)
                 cs.append(z3.Implies(tgt == idx, z3.And(z3.UGE(x0, tc.ARENA_BASE + 0x200),
                                                        z3.ULT(x0, tc.ARENA_BASE + tc.ARENA_SIZE - 0x200))))
+                if getattr(subject, "opt", None) is not None:
+                    cs.append(z3.Implies(tgt == idx, (x0 & 7) == 0))
     return cs
 
 
@@ -71,6 +73,8 @@ def pointer_constraints(subject):
         if subject.proto.params[i] == "ptr" and f == "x":
             x = z3.BitVec(f"in_x{r}", 64)
             cs += [z3.UGE(x, lo), z3.ULT(x, hi)]
+            if getattr(subject, "opt", None) is not None:
+                cs.append((x & 7) == 0)
     return cs
 
 

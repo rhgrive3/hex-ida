@@ -128,14 +128,20 @@ def parse_results(blob: bytes, nvec: int) -> list[Result]:
     res = []
     off = 0
     for _ in range(nvec):
-        if off + 16 > len(blob):
+        # A process can die at any byte of a frame, not only between frames.
+        # Keep complete preceding observations and mark the unusable suffix
+        # as infrastructure failure, never as a program signal or return.
+        fixed = 16 + 32 + REGS_SIZE
+        if len(blob) - off < fixed:
             break
         magic, status, signo, ncalls = struct.unpack_from("<IIII", blob, off)
-        if magic != 0x31525649:
-            raise ValueError(f"bad result magic at {off}")
-        off += 16
-        fault_addr, fault_pc, nblocks, entry_used = struct.unpack_from("<QQQQ", blob, off)
-        off += 32
+        if magic != 0x31525649 or status not in (0, 1, 2, 3, 4, 9):
+            break
+        fault_addr, fault_pc, nblocks, entry_used = struct.unpack_from("<QQQQ", blob, off + 16)
+        frame_size = fixed + ncalls * CALLREC.size + nblocks * 72
+        if frame_size > len(blob) - off:
+            break
+        off += 48
         regs = Regs.unpack(blob[off:off + REGS_SIZE])
         off += REGS_SIZE
         calls = []

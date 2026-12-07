@@ -18,7 +18,7 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass, field
 
-GEN_VERSION = "cgen/4"
+GEN_VERSION = "cgen/5"
 
 INT_T = ["int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t"]
 WIDTH = {"int8_t": 8, "uint8_t": 8, "int16_t": 16, "uint16_t": 16, "int32_t": 32, "uint32_t": 32,
@@ -394,7 +394,7 @@ def gen_mulhi(rng, cid):
         t = rng.choice(["int32_t", "int64_t"])
         src = f"{t} {cid}({t} a) {{\n  return a / {d} - a % 9;\n}}\n"
     elif kind == "remconst":
-        src = f"int32_t {cid}(int32_t a, uint32_t b) {{\n  return a % {d} + (int32_t)(b % {d}u);\n}}\n"
+        src = f"int32_t {cid}(int32_t a, uint32_t b) {{\n  return (int32_t)((uint32_t)(a % {d}) + (b % {d}u));\n}}\n"
     else:
         src = f"int64_t {cid}(int32_t a, int32_t b, uint32_t c) {{\n  return (int64_t)((uint64_t)((int64_t)a * b) + (uint64_t)c * c);\n}}\n"
     return HEADER + src
