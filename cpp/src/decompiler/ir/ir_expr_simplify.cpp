@@ -26,14 +26,6 @@ static inline int64_t sext_width(uint64_t v, uint8_t width) {
   return static_cast<int64_t>(v);
 }
 
-static inline uint64_t splitmix64(uint64_t& state) {
-  state += 0x9E3779B97F4A7C15ULL;
-  uint64_t z = state;
-  z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
-  return z ^ (z >> 31u);
-}
-
 // Pure 64x64 -> high 64 bits unsigned multiply (zero compiler-rt / __uint128_t calls).
 static inline uint64_t mul64_hi_u(uint64_t a, uint64_t b) {
   const uint64_t a_lo = a & 0xFFFFFFFFULL;
@@ -214,8 +206,7 @@ static bool verify_udiv32_add_fixup(uint64_t magic, uint32_t post_shift, uint64_
   // #10026: t<=x for a u32 high product. Thus x-t and the average
   // cannot wrap. floor((x+t)/2) >> s equals
   // floor(x*(2^32+magic)/2^(33+s)), including odd x+t.
-  // Without the width guard, t>x is possible (magic=2^32+1, x=1
-  // is still safe, but magic=2^33, x=1 gives t=2).
+  // Without the width guard, t>x is possible (magic=2^33, x=1 gives t=2).
   return verify_unsigned_division_endpoints(0xFFFFFFFFULL, C,
       [=](uint64_t x) {
         const uint32_t t = static_cast<uint32_t>((x * magic) >> 32u);
@@ -231,18 +222,38 @@ static bool verify_udiv64_umulh(uint64_t magic, uint32_t post_shift, uint64_t C)
       [=](uint64_t x) { return mul64_hi_u(x, magic) >> post_shift; });
 }
 
+// #10026: for a negative dividend -y, the signed sign correction
+// gives magnitude ceil(y*M_eff/P)-1 (y>0). Its residual must satisfy
+// 0 < q*(M_eff*C-P)+r*M_eff <= P, not the unsigned [0,P) interval.
+// The first block excludes y=0; the intermediate full blocks and
+// final partial block are checked at their corners as before.
+template<class Eval>
+static bool verify_negative_division_endpoints(uint64_t max_y, uint64_t C, Eval eval) {
+  if (C < 2ULL || C > max_y) return false;
+  const uint64_t last = (max_y / C) * C;
+  const uint64_t points[] = {1ULL, C - 1ULL, last, max_y};
+  for (uint64_t y : points) {
+    if (eval(y) != y / C) return false;
+  }
+  if (last > C) {
+    const uint64_t full[] = {C, C + C - 1ULL, last - C, last - 1ULL};
+    for (uint64_t y : full) {
+      if (eval(y) != y / C) return false;
+    }
+  }
+  return true;
+}
+
 static bool verify_sdiv32(int64_t magic_s, uint32_t post_shift, bool add_x_fixup, uint64_t C) {
   if (C < 2ULL || C > 0x7FFFFFFFULL || post_shift > 31u) return false;
-  const int32_t c32 = static_cast<int32_t>(C);
-  const int32_t boundaries[] = {
-      0, 1, -1, 2, -2,
-      c32 - 1, c32, (c32 < 0x7FFFFFFF) ? (c32 + 1) : c32,
-      -c32 - 1, -c32, -c32 + 1,
-      0x7FFFFFFE, 0x7FFFFFFF,
-      static_cast<int32_t>(0x80000000u),
-      static_cast<int32_t>(0x80000001u),
-  };
-  auto eval_one = [&](int32_t x) -> int32_t {
+  // #10026: admit only the sign-extended 32-bit multiplier and its
+  // matching correction. A positive multiplier with add-x can wrap
+  // at INT_MIN (e.g. M=1, hi=-1); a negative one without add-x has
+  // the wrong sign for positive x. The effective multiplier is
+  // strictly between zero and 2^32, so corrected hi fits int32_t.
+  if (magic_s < -0x80000000LL || magic_s > 0x7FFFFFFFLL ||
+      (add_x_fixup ? magic_s >= 0 : magic_s <= 0)) return false;
+  auto eval_one = [=](int32_t x) -> int32_t {
     const int64_t prod = static_cast<int64_t>(x) * magic_s;
     int32_t hi = static_cast<int32_t>(static_cast<uint64_t>(prod) >> 32u);
     if (add_x_fixup) {
@@ -252,29 +263,22 @@ static bool verify_sdiv32(int64_t magic_s, uint32_t post_shift, bool add_x_fixup
     const uint32_t sign_bit = static_cast<uint32_t>(x) >> 31u;
     return static_cast<int32_t>(static_cast<uint32_t>(shifted) + sign_bit);
   };
-  for (int32_t x : boundaries) {
-    if (eval_one(x) != (x / c32)) return false;
-  }
-  uint64_t rng = 0x55AA55AA11223344ULL ^ static_cast<uint64_t>(magic_s) ^ C;
-  for (uint32_t i = 0u; i < 64u; ++i) {
-    const int32_t x = static_cast<int32_t>(static_cast<uint32_t>(splitmix64(rng)));
-    if (eval_one(x) != (x / c32)) return false;
-  }
-  return true;
+  return verify_unsigned_division_endpoints(0x7FFFFFFFULL, C,
+      [&](uint64_t x) { return static_cast<uint64_t>(eval_one(static_cast<int32_t>(x))); }) &&
+    verify_negative_division_endpoints(0x80000000ULL, C,
+      [&](uint64_t y) {
+        const int32_t x = static_cast<int32_t>(0u - static_cast<uint32_t>(y));
+        return static_cast<uint64_t>(0u - static_cast<uint32_t>(eval_one(x)));
+      });
 }
 
 static bool verify_sdiv64_smulh(int64_t magic_s, uint32_t post_shift, bool add_x_fixup, uint64_t C) {
   if (C < 2ULL || C > 0x7FFFFFFFFFFFFFFFULL || post_shift > 63u) return false;
-  const int64_t c64 = static_cast<int64_t>(C);
-  const int64_t boundaries[] = {
-      0LL, 1LL, -1LL, 2LL, -2LL,
-      c64 - 1LL, c64, (c64 < 0x7FFFFFFFFFFFFFFFLL) ? (c64 + 1LL) : c64,
-      -c64, -c64 + 1LL,
-      0x7FFFFFFFFFFFFFFELL, 0x7FFFFFFFFFFFFFFFLL,
-      static_cast<int64_t>(0x8000000000000000ULL),
-      static_cast<int64_t>(0x8000000000000001ULL),
-  };
-  auto eval_one = [&](int64_t x) -> int64_t {
+  // #10026: preserve the signed high-product domain. Positive magic
+  // plus add-x can wrap at INT64_MIN; negative magic without add-x
+  // has the wrong sign. The effective multiplier is in (0,2^64).
+  if (add_x_fixup ? magic_s >= 0 : magic_s <= 0) return false;
+  auto eval_one = [=](int64_t x) -> int64_t {
     int64_t hi = mul64_hi_s(x, magic_s);
     if (add_x_fixup) {
       hi = static_cast<int64_t>(static_cast<uint64_t>(hi) + static_cast<uint64_t>(x));
@@ -283,15 +287,13 @@ static bool verify_sdiv64_smulh(int64_t magic_s, uint32_t post_shift, bool add_x
     const uint64_t sign_bit = static_cast<uint64_t>(x) >> 63u;
     return static_cast<int64_t>(static_cast<uint64_t>(shifted) + sign_bit);
   };
-  for (int64_t x : boundaries) {
-    if (eval_one(x) != (x / c64)) return false;
-  }
-  uint64_t rng = 0xDEADBEEFCAFE1234ULL ^ static_cast<uint64_t>(magic_s) ^ C;
-  for (uint32_t i = 0u; i < 64u; ++i) {
-    const int64_t x = static_cast<int64_t>(splitmix64(rng));
-    if (eval_one(x) != (x / c64)) return false;
-  }
-  return true;
+  return verify_unsigned_division_endpoints(0x7FFFFFFFFFFFFFFFULL, C,
+      [&](uint64_t x) { return static_cast<uint64_t>(eval_one(static_cast<int64_t>(x))); }) &&
+    verify_negative_division_endpoints(0x8000000000000000ULL, C,
+      [&](uint64_t y) {
+        const int64_t x = static_cast<int64_t>(0ULL - y);
+        return 0ULL - static_cast<uint64_t>(eval_one(x));
+      });
 }
 
 // Unwrap OP_ZEXT / OP_SEXT around a 32-bit value if present.

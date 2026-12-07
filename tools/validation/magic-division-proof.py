@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Solver proof of the unsigned magic-division endpoint criterion.
+"""Solver proof of the signed and unsigned magic-division endpoint criteria.
 
 The solver proves the affine residual lemma over mathematical integers.
 The native harness compiles the actual repository helper (not a duplicate).
-It does not prove IR matcher provenance, signed rewrites or other passes.
+It does not prove IR matcher provenance or other passes.
 """
 import os
 from pathlib import Path
@@ -56,6 +56,50 @@ prove("partial quotient block", """
 (check-sat)
 """)
 
+# The same affine rectangle lemma with strict lower and closed upper
+# endpoints (signed-negative magnitudes).
+prove("signed negative rectangle", """
+(set-logic QF_LIA)
+(declare-const A Int)
+(declare-const B Int)
+(declare-const R Int)
+(declare-const P Int)
+(declare-const u Int)
+(declare-const v Int)
+(assert (> P 0))
+(assert (>= R 0))
+(assert (and (< 0 A) (<= A P) (< 0 B) (<= B P)))
+(assert (and (< 0 (+ A R)) (<= (+ A R) P)))
+(assert (and (< 0 (+ B R)) (<= (+ B R) P)))
+(assert (or (and (<= A u) (<= u B)) (and (<= B u) (<= u A))))
+(assert (and (<= 0 v) (<= v R)))
+(assert (or (<= (+ u v) 0) (> (+ u v) P)))
+(check-sat)
+""")
+
+# For negative y>0, floor(-y*M/P)+1 = -floor(y/D)
+# iff q*P < y*M <= (q+1)*P.
+for name, n, m, shift, d in [
+    ("s32 /3", 32, 0x55555556, 32, 3),
+    ("s32 add /7", 32, 0x92492493, 34, 7),
+    ("s64 /3", 64, 0x5555555555555556, 64, 3),
+]:
+    p = 1 << shift
+    for negative in (False, True):
+        lo, hi = (1, 1 << (n-1)) if negative else (0, (1 << (n-1))-1)
+        op1, op2 = ("<=", ">") if negative else ("<", ">=")
+        prove(f"{name} {'negative' if negative else 'positive'}", f"""
+(set-logic QF_LIA)
+(declare-const x Int)
+(declare-const q Int)
+(declare-const r Int)
+(assert (and (<= {lo} x) (<= x {hi})))
+(assert (= x (+ (* q {d}) r)))
+(assert (and (<= 0 r) (< r {d})))
+(assert (or ({op1} (* x {m}) (* q {p})) ({op2} (* x {m}) (* (+ q 1) {p}))))
+(check-sat)
+""")
+
 # For add-fixup, t=floor(x*M/2^32). Introduce remainder of the
 # high multiplication and prove the nested average+shift identity
 # using arbitrary t,x and the division quotient/remainder.
@@ -101,8 +145,8 @@ source = SOURCE.read_text()
 def section(begin, end):
     a = source.index(begin)
     return source[a:source.index(end, a)]
-hi = section("static inline uint64_t mul64_hi_u(", "// Pure 64x64 -> high 64 bits signed multiply.")
-helpers = section("template<class Eval>\nstatic bool verify_unsigned_division_endpoints", "static bool verify_sdiv32(")
+hi = section("static inline uint64_t mul64_hi_u(", "// Exact 128-bit by 64-bit unsigned division")
+helpers = section("template<class Eval>\nstatic bool verify_unsigned_division_endpoints", "// Unwrap OP_ZEXT")
 harness = r"""
 #include <cstdint>
 #include <cassert>
@@ -116,6 +160,11 @@ int main() {
   assert(verify_udiv32_add_fixup(0x24924925ULL, 2, 7));
   assert(!verify_udiv32_direct(1ULL << 33, 33, 2));
   assert(!verify_udiv32_add_fixup(1ULL << 33, 0, 2));
+  assert(verify_sdiv32(0x55555556LL, 0, false, 3));
+  assert(verify_sdiv32(static_cast<int32_t>(0x92492493u), 2, true, 7));
+  assert(verify_sdiv64_smulh(0x5555555555555556LL, 0, false, 3));
+  assert(!verify_sdiv32(1, 1, true, 2));
+  assert(!verify_sdiv64_smulh(-1, 0, false, 3));
   // Exhaust the actual generic endpoint helper on reduced widths,
   // including negative/zero/positive residual slopes and partial blocks.
   for (uint64_t max_x : {15ULL, 31ULL, 63ULL}) {
@@ -127,6 +176,12 @@ int main() {
           for(uint64_t x=0; x<=max_x; ++x)
             if(eval(x)!=x/d){exact=false;break;}
           assert(verify_unsigned_division_endpoints(max_x,d,eval)==exact);
+          const uint64_t p=1ULL<<sh;
+          auto neg=[=](uint64_t y){return (y*m+p-1)/p-1;};
+          bool neg_exact=true;
+          for(uint64_t y=1; y<=max_x; ++y)
+            if(neg(y)!=y/d){neg_exact=false;break;}
+          assert(verify_negative_division_endpoints(max_x,d,neg)==neg_exact);
         }
   }
 }
@@ -141,4 +196,4 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)],
                    check=True, timeout=60)
     subprocess.run([str(exe)], check=True, timeout=30)
-print("Actual unsigned helpers: PASS")
+print("Actual signed and unsigned helpers: PASS")

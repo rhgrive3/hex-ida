@@ -10,12 +10,12 @@ is sound. A solver timeout or unknown is a failure, not a pass.
 
 ## Initial proof coverage
 
-- #10026: unsigned IR direct 32-bit multiply/shift, 32-bit add-fixup and
-  64-bit UMULH. The full-domain endpoint criterion replaces sample-only
+- #10026: unsigned IR direct 32-bit multiply/shift, 32-bit add-fixup,
+  64-bit UMULH, signed 32-bit and 64-bit high product with sign correction. The full-domain endpoint criterion replaces sample-only
   checks; the solver checks the affine residual lemma and representative
   constant families. The harness compiles the actual implementation and
   cross-checks the generic criterion exhaustively at reduced widths.
-- Not yet covered: signed IR magic division, textual JS/WASM recognizer
+- Not yet covered: textual JS/WASM recognizer
   admission, modulo provenance, and matcher widths/extension provenance.
   Do not claim universal decompiler equivalence from this proof.
 
