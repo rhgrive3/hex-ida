@@ -228,6 +228,10 @@ function programComplete(program) {
 function programIndexComplete(program) {
   return program?.completeness?.complete === true;
 }
+function stringBackendFailureReason(res) {
+  return res.backendMalformed ? 'backend-malformed' : res.backendIncomplete ? 'backend-partial' : null;
+}
+
 function completenessFor({ strings, program, shapes, metadata, cxxEvidence, goal }) {
   const reasons = [];
   if (strings?.complete !== true) reasons.push(strings?.truncationReason || 'strings-partial');
@@ -685,6 +689,7 @@ export class InvestigationService {
       const rows = table.toArray();
       Object.assign(rows, {
         complete:res.complete,
+        canContinue:!res.complete && cursor.regionIndex < ordered.length,
         truncated:res.truncated,
         truncationReason:res.truncationReason,
         scannedBytes:res.scannedBytes,
@@ -705,6 +710,7 @@ export class InvestigationService {
         sliceIndex,
         scannedBytes:res.scannedBytes,
         backendIncomplete:res.backendIncomplete,
+        backendFailureReason:stringBackendFailureReason(res),
         rows,
         config,
       };
@@ -725,7 +731,7 @@ export class InvestigationService {
         return rows;
       });
     }
-    if (state.rows?.complete === true) return Promise.resolve(state.rows);
+    if (state.rows?.complete === true || state.rows?.canContinue === false) return Promise.resolve(state.rows);
     const profile = budgetProfileKey(state.config);
     const seq = `${state.cursor.regionIndex}:${state.cursor.byteOffset}`;
     return this.#shared(`strings-continue:${epoch}:${profile}:${seq}`, async (signal) => {
@@ -747,17 +753,24 @@ export class InvestigationService {
           onProgress: (p) => progress(options, { phase:'strings', region:p.region, done:p.regionIndex + (p.all ? Math.min(1, p.done / p.all) : 0), all:state.ordered.length }),
         });
         state.scannedBytes += res.scannedBytes;
-        if (res.backendIncomplete) state.backendIncomplete = true;
+        if (res.backendIncomplete) {
+          state.backendIncomplete = true;
+          state.backendFailureReason ||= stringBackendFailureReason(res);
+        }
         if (res.complete || state.table.length > prevLen || state.cursor.regionIndex > prevRegions) break;
       }
       if (state.table.length > prevLen) {
         state.rows.push(...state.table.sliceRows(prevLen));
       }
-      const complete = Boolean(res?.complete) && !state.backendIncomplete;
+      if (!res) return state.rows;
+      const complete = res.complete && !state.backendIncomplete;
+      const canContinue = !complete && state.cursor.regionIndex < state.ordered.length;
+      const backendFailure = !canContinue && state.backendIncomplete ? (state.backendFailureReason || 'backend-partial') : null;
       Object.assign(state.rows, {
         complete,
+        canContinue,
         truncated:!complete,
-        truncationReason:complete ? null : (res?.truncationReason || 'input-budget'),
+        truncationReason:complete ? null : (backendFailure || res.truncationReason || 'input-budget'),
         scannedBytes:state.scannedBytes,
         scannedRegions:Math.min(state.cursor.regionIndex, state.ordered.length),
         totalRegions:state.ordered.length,

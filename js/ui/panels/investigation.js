@@ -377,10 +377,15 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
   // A completed string scan (including recorded unreadable intervals) cannot advance.
   const strings = result?.context?.strings;
   const canContinueStrings = strings != null
-    ? strings.complete !== true
+    ? strings.complete !== true && strings.canContinue !== false
     : rawReasons.some(r => r === 'strings-partial' || r === 'input-budget');
+  const canonicalStatus = strings?.complete === false && typeof strings.canContinue === 'boolean'
+    ? (strings.canContinue
+      ? pick('文字列のスキャンはここで一時停止しています。', 'String scanning is paused.')
+      : pick('この画面では文字列のスキャンを再開できません。', 'String scanning cannot be resumed from this view.'))
+    : '';
   const lead = rawReasons.length
-    ? ''
+    ? canonicalStatus
     : pick('一部のみ確認済みです。未走査の範囲にも候補がある可能性があります。', 'Partial scan. Unscanned areas may still contain matches.');
   const notice = statusNotice(rawReasons, {
     lead,

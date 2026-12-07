@@ -142,6 +142,104 @@ test('an already published complete serialized owner index avoids any binary rea
   assert.deepEqual(reads, []);
 });
 
+test('canonical continuation is available only while its cursor can advance', async () => {
+  for (const mode of ['partial', 'malformed', 'paused', 'mixed']) {
+    const { app } = fixture();
+    const get = app.store.get.bind(app.store);
+    const regions = (mode === 'mixed' ? ['R', 'S'] : ['R']).map(id => ({ id, size:128n, vmAddr:0x4000n, section:'.rodata' }));
+    app.store.get = key => key === 'regions' ? regions : get(key);
+    let reads = 0;
+    app.backend.strings = async ({ regionId, maxBytes }) => {
+      reads++;
+      if (mode === 'partial') return { results:[], complete:false };
+      if (mode === 'malformed' || (mode === 'mixed' && regionId === 'R')) return { results:null };
+      return { results:[], complete:maxBytes >= 128, scannedBytes:maxBytes };
+    };
+    const service = new InvestigationService(app);
+    const rows = await service.collectStrings({ budget:{ strings:{ inputBytes:mode === 'paused' ? 64 : 128 } } });
+    const canResume = mode === 'paused' || mode === 'mixed';
+    assert.equal(rows.canContinue, canResume, mode);
+    assert.equal(reads, 1, mode);
+    assert.strictEqual(await service.continueStrings(), rows);
+    assert.equal(rows.canContinue, false, mode);
+    assert.equal(rows.truncationReason, mode === 'paused' ? null : mode === 'partial' ? 'backend-partial' : 'backend-malformed', mode);
+    assert.equal(reads, canResume ? 2 : 1, mode);
+  }
+});
+
+test('supplemental query preserves exhausted continuation and rejects a switched file', { timeout:3000 }, async () => {
+  const { app, service:stubbed, switchSlice } = fixture();
+  const service = new InvestigationService(app);
+  service.buildProgram = stubbed.buildProgram;
+  const get = app.store.get.bind(app.store);
+  const makeInput = (offset, address, label, complete) => {
+    const bytes = new Uint8Array(128);
+    bytes.set(Buffer.from(label), 16);
+    return { file:new Blob([bytes]), bytes, label, complete,
+      region:{ id:String(address), fileOffset:offset, vmAddr:address, size:128n, section:'.rodata' } };
+  };
+  const a = makeInput(0x200n, 0x4000n, 'spectral envelope first', false);
+  const b = makeInput(0x300n, 0x9000n, 'spectral envelope second', true);
+  let input = a;
+  const allRegions = new Map([[a,[a.region]],[b,[b.region]]]);
+  app.store.get = key => key === 'regions' ? allRegions.get(input) : get(key);
+  app.backend.file = a.file;
+  app.backend.strings = async () => ({
+    results:input.complete ? [{ addr:input.region.vmAddr + 16n, offset:16, text:input.label }] : [],
+    complete:input.complete, scannedBytes:128,
+  });
+  let hold = null;
+  let supplementalReads = 0;
+  app.backend.readAt = async (address, length) => {
+    const selected = input;
+    const offset = Number(address - selected.region.vmAddr);
+    const response = { bytes:selected.bytes.slice(offset, offset + length), fileOffset:selected.region.fileOffset + BigInt(offset) };
+    supplementalReads++;
+    if (hold) { hold.enter(); await hold.release; }
+    return response;
+  };
+  const compiled = compileGoal('"spectral envelope"');
+  assert.equal(compiled.userPhrase, true);
+  const goal = { ...compiled.goal, query:compiled };
+  const options = { includeCxxRtti:false };
+  const canonical = await service.collectStrings();
+  assert.equal(canonical.canContinue, false);
+  assert.equal(canonical.truncationReason, 'backend-partial');
+  const first = await service.prepareGoal(goal, options);
+  assert.notStrictEqual(first.strings, canonical);
+  assert.equal(first.strings.canContinue, false);
+  assert.equal(first.strings.complete, false);
+  assert.ok(first.strings.some(row => row.addr === a.region.vmAddr + 16n && row.text === a.label));
+  assert.ok(first.strings.queryCoverage.matches > 0);
+  assert.equal(canonical.length, 0);
+  assert.equal(supplementalReads, 1);
+
+  let enter, release;
+  const entered = new Promise(resolve => { enter = resolve; });
+  hold = { enter, release:new Promise(resolve => { release = resolve; }) };
+  const pending = service.prepareGoal(goal, options);
+  const stale = assert.rejects(pending, { code:'ANALYSIS_SNAPSHOT_STALE' });
+  await entered;
+  input = b;
+  app.backend.file = b.file;
+  app.stringIndex = null;
+  release();
+  hold = null;
+  await stale;
+  app.backend.gen++;
+  switchSlice();
+
+  const restarted = await service.continueStrings();
+  assert.notStrictEqual(restarted, canonical);
+  assert.equal(restarted.epochReset, true);
+  assert.equal(restarted.canContinue, false);
+  assert.equal(restarted.complete, true);
+  const second = await service.prepareGoal(goal, options);
+  assert.strictEqual(second.strings, restarted);
+  assert.deepEqual(second.strings.map(row => row.text), [b.label]);
+  assert.equal(supplementalReads, 2);
+});
+
 // Query-local recovery must not alter canonical scan coverage.
 const literalGoal = parseGoal('"spectral envelope"');
 const region = (vmAddr, fileOffset, size, section) => ({ vmAddr, fileOffset, size, section });
@@ -177,12 +275,13 @@ test('looks beyond the canonical prefix and preserves the exact address of a lit
 test('keeps distinct matches despite repeats and does not modify canonical coverage', async () => {
   const repeats = Array.from({length:40}, (_, k) => [k * 1000, 'spectral envelope']);
   const ctx = queryStringFixture([...repeats, [150000, 'apply spectral envelope coefficients']]);
-  const rows = Object.assign([{ addr:ctx.map.vmAddr, text:'spectral envelope' }], { complete:false });
+  const rows = Object.assign([{ addr:ctx.map.vmAddr, text:'spectral envelope' }], { complete:false, canContinue:false });
   const out = await run(ctx, rows);
   assert.equal(out.filter(row => row.text === 'spectral envelope').length, 5);
   assert.equal(out.filter(row => row.addr === ctx.map.vmAddr).length, 1);
   assert.ok(out.some(row => row.addr === ctx.map.vmAddr + 150000n));
   assert.equal(out.complete, false);
+  assert.equal(out.canContinue, false);
 });
 
 test('reconciles canonical rows appended while a query read is pending', async () => {

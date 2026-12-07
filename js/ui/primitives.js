@@ -84,8 +84,32 @@ const REASONS = {
     'This function is large and reached the per-function analysis budget. Partial results are shown.',
   ],
   'strings-partial': [
-    '文字列のスキャンが途中です。未走査の範囲にも候補がある可能性があります。',
-    'String scanning is still in progress. Unscanned regions may contain matches.',
+    '文字列のスキャンは未完了です。未走査の範囲にも候補がある可能性があります。',
+    'String scanning is incomplete. Unscanned regions may contain matches.',
+  ],
+  'input-budget': [
+    '今回の読み取り上限に達したため、ここまでの結果を表示しています。',
+    'Reached the input limit for this pass; showing results found so far.',
+  ],
+  'result-budget': [
+    '今回の収集件数の上限に達したため、一部の結果を表示しています。',
+    'Reached the collection limit for this pass; showing partial results.',
+  ],
+  'heap-budget': [
+    '今回のメモリ上限に達したため、一部の結果を表示しています。',
+    'Reached the memory limit for this pass; showing partial results.',
+  ],
+  'backend-partial': [
+    '読み取れなかった範囲があるため、一部の結果を表示しています。',
+    'Some ranges could not be read; showing partial results.',
+  ],
+  'backend-malformed': [
+    '一部の読み取り結果が無効だったため、確認できた結果だけを表示しています。',
+    'Some reads returned invalid data; showing only verified results.',
+  ],
+  'strings-read-failed': [
+    '補助の文字列検索で読み取れなかった範囲があります。',
+    'The supplemental string search could not read some ranges.',
   ],
   'program-partial': [
     '呼び出し関係の解析が途中です。',
