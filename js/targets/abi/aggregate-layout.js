@@ -408,7 +408,7 @@ function canonicalAggregateLayoutWithAlign(parameter, depth = 0) {
   if (memberBitsTotal > bits) return null;
   // Member alignment describes the effective field alignment, including packing.
   // A C object's storage size must be a multiple of its effective alignment.
-  if (paramAlignNum != null && (maxMemberAlignment > paramAlignNum || totalBytes % paramAlignNum !== 0)) return null;
+  if (paramAlignNum != null && (totalBytes % paramAlignNum !== 0 || (depth > 0 && maxMemberAlignment > paramAlignNum))) return null;
 
   return {
     layout: Object.freeze({
