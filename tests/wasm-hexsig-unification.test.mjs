@@ -471,3 +471,19 @@ test('CG contradiction gate rejects prologue-only HSIG1 false positive when call
   await runLocalHexSigScan(app, { enableStruct: true });
   assert.notEqual(names.get(0x400000n), targetEntry.symbolName, 'contradicting callee must block false-positive prologue match');
 });
+
+
+test('zero-length flagged signature tail has prologue-only semantics in JS and WASM', async () => {
+  const { HexSigIndex } = await import('../js/analysis/signature/hex-sig-index.js');
+  const code = wordsToBytes([0xd2800020,0xd65f03c0]);
+  const query = buildHexSigMatchQuery(code, HEXSIG_ARCH_ARM64);
+  const raw = encodeHsig1Pack({entries:[{...query,symbolName:'empty_tail',prologueLen:query.length,minFuncLen:query.length,tailLen:0,tailOffset:0,tailCrc16:(query.crc16 ^ 1),flags:HEXSIG_ENTRY_FLAGS.HAS_TAIL_CRC,baseConfidence:900}]});
+  const decoded=decodeHsig1Pack(raw);
+  assert.equal(decoded.entries[0].tailLen,0);
+  const index=new HexSigIndex(decoded.entries);
+  assert.equal(index.match(query).symbolName,'empty_tail');
+  assert.equal(index.match(query).exactPatternMatch,true);
+  assert.equal(await ensureHexSigWasmReady(),true);
+  const hit=index.matchWasm(code,HEXSIG_ARCH_ARM64);
+  assert.equal(hit.symbolName,'empty_tail');
+});

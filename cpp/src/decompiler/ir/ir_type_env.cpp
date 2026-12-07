@@ -295,20 +295,24 @@ bool is_ident_char(char c) {
 }
 
 // Match both unnamed `ret (*)(args)` and named `ret (*cb)(args)` function pointers.
-bool is_func_ptr_syntax(const char* p, uint32_t n) {
+uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
   for (uint32_t i = 0u; i + 2u < n; ++i) {
     if (p[i] != '(') continue;
     uint32_t j = i + 1u;
     while (j < n && ascii_is_space(p[j])) ++j;
     if (j >= n || p[j] != '*') continue;
     ++j;
-    while (j < n && (ascii_is_space(p[j]) || p[j] == '*' || is_ident_char(p[j]))) ++j;
+    uint32_t depth = 1u;
+    while (j < n && (ascii_is_space(p[j]) || p[j] == '*' || is_ident_char(p[j]))) {
+      if (p[j] == '*') ++depth;
+      ++j;
+    }
     if (j >= n || p[j] != ')') continue;
     ++j;
     while (j < n && ascii_is_space(p[j])) ++j;
-    if (j < n && p[j] == '(') return true;
+    if (j < n && p[j] == '(') return depth;
   }
-  return false;
+  return 0u;
 }
 
 const char* builtin_til_c_name(TilTypeId tid, uint32_t* out_len) {
@@ -344,9 +348,9 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   if (n == 0u) return IrType::unknown();
 
   // Function pointer syntax: `...(*)...` or `...(*name)(...)`
-  if (is_func_ptr_syntax(p, n)) {
-    return IrType::func(p, n);
-  }
+  const uint32_t function_pointer_depth = func_ptr_syntax_depth(p, n);
+  if (function_pointer_depth > 1u) return IrType::unknown();
+  if (function_pointer_depth == 1u) return IrType::func(p, n);
 
   // Strip leading `const ` / `volatile ` qualifiers while tracking constness.
   uint8_t is_const_flag = 0u;

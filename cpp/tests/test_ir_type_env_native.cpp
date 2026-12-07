@@ -368,6 +368,10 @@ void test_type_lattice_and_c_parsing(void) {
   const IrType t_vec = parse_c_type("float32x4_t");
   assert(t_vec.kind == TypeKind::VEC && t_vec.bit_width == 128u);
 
+  assert(parse_c_type("int (*cb)(int)").kind == TypeKind::FUNC);
+  assert(parse_c_type("int (**cb)(int)").is_unknown());
+  assert(parse_c_type("int (* const *cb)(int)").is_unknown());
+  assert(parse_c_type("struct Node (**cb)(int)").is_unknown());
   const IrType t_fn = parse_c_type("int (*)(int, int)");
   assert(t_fn.kind == TypeKind::FUNC);
 

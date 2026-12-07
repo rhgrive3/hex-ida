@@ -371,10 +371,9 @@ export class HexSigIndex {
         && maskedPatternMatches(query.pattern, entry.pattern, entry.mask, entryPrologueLen, query.length)
       );
       const entryTailLen = entry.tailLen ?? 0;
-      const requiresTailCrc = Boolean(
-        (entryTailLen > 0)
-        || (((entry.flags ?? 0) & HEXSIG_ENTRY_FLAGS.HAS_TAIL_CRC) !== 0)
-      );
+      // Tail length is the authority: legacy packs may carry the flag
+      // with an empty window. A nonempty window always requires verification.
+      const requiresTailCrc = entryTailLen > 0;
       const entryCrc16 = entry.crc16 ?? entry.tailCrc16;
       const hasQueryCrc = typeof query.crc16 === 'number' && Number.isInteger(query.crc16);
       const crcMatched = patternMatched && (

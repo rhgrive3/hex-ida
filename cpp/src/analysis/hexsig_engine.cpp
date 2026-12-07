@@ -1201,7 +1201,7 @@ HexStatus hex_hexsig_match_fn_ex(
 
     uint8_t tail_matched = 0u;
     uint16_t actual_crc = 0u;
-    if ((e.flags & HEX_SIG_ENTRY_HAS_TAIL_CRC) != 0u && e.tail_len > 0u) {
+    if (e.tail_len > 0u) {
       if (static_cast<uint32_t>(e.tail_offset) > eff_len ||
           static_cast<uint32_t>(e.tail_len) > eff_len - static_cast<uint32_t>(e.tail_offset)) {
         return;
@@ -1825,7 +1825,7 @@ uint32_t hex_hexsig_match_fn_candidates(
     if (!bytes_ok || fixed_bits == 0u || e.base_confidence > 1000u) return;
 
     uint8_t tail_matched = 0u;
-    if ((e.flags & HEX_SIG_ENTRY_HAS_TAIL_CRC) != 0u && e.tail_len > 0u) {
+    if (e.tail_len > 0u) {
       if (static_cast<uint32_t>(e.tail_offset) > eff_len ||
           static_cast<uint32_t>(e.tail_len) > eff_len - static_cast<uint32_t>(e.tail_offset)) {
         return;

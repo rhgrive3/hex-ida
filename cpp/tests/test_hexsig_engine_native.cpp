@@ -588,6 +588,23 @@ void test_arm64_tail_crc_normalizer_parity() {
   }
 }
 
+void test_empty_tail_flag_semantics() {
+  const std::vector<uint32_t> words = {0xD2800020u,0xD65F03C0u};
+  auto pack = make_pack({{"empty_tail",words}});
+  write_u16(pack.data(),32u+0x0Eu,0x1234u);
+  write_u16(pack.data(),32u+0x14u,HEX_SIG_ENTRY_HAS_WILDCARDS | HEX_SIG_ENTRY_HAS_TAIL_CRC);
+  write_u32(pack.data(),0x1Cu,fnv32_pack(pack.data(),static_cast<uint32_t>(pack.size())));
+  assert(hex_hexsig_mount(pack.data(),static_cast<uint32_t>(pack.size()))==HEX_OK);
+  auto code=words_to_bytes(words);
+  const uint32_t size=static_cast<uint32_t>(code.size());
+  HexSigMatchResult result{};
+  assert(hex_hexsig_match_fn_ex(code.data(),size,size,HEX_SIG_ARCH_ARM64,HEX_SIG_FLAG_CROSS_TOOLCHAIN,0u,&result)==HEX_OK);
+  assert(result.status==HEX_SIG_MATCH_PROLOGUE);
+  HexSigCandidate candidate{};
+  assert(hex_hexsig_match_fn_candidates(code.data(),size,size,HEX_SIG_ARCH_ARM64,HEX_SIG_FLAG_CROSS_TOOLCHAIN,0u,1u,&candidate,1u)==1u);
+  assert(candidate.match_kind==HEX_SIG_CAND_MATCH_PROLOGUE);
+}
+
 }  // namespace
 
 int main() {
@@ -597,6 +614,7 @@ int main() {
   test_struct_features_and_scoring_ub();
   test_extra_boundaries_and_hsig_verify();
   test_version_masked_and_candidates();
+  test_empty_tail_flag_semantics();
   test_unsigned_struct_insn_bins();
   test_arm64_tail_crc_normalizer_parity();
   std::printf("test_hexsig_engine_native: ALL PASS\n");

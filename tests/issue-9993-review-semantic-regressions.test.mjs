@@ -47,7 +47,7 @@ test('SHLD/SHRD r32 with an effective count of 0 still zero-extends the destinat
     const { result } = dispatchX86MachineEffects({ ...row, instructionId: 'i0' });
     assert.equal(result.operations.filter((o) => o.kind === 'register-write').length, 0);
   } finally {
-    session.dispose?.();
+    session.close();
   }
 });
 
@@ -109,5 +109,5 @@ test('FEMMS explicitly invalidates physical x87/MMX data; EMMS preserves it', as
         assert.equal(op.undefinedResult.class,'fully');
       }
     }
-  } finally { session.dispose?.(); }
+  } finally { session.close(); }
 });
