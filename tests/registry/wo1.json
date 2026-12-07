@@ -586,6 +586,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_ir_structure_equivalence_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_ir_structurer_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
