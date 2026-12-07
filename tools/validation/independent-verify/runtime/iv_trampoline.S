@@ -76,9 +76,12 @@ iv_call:
         ldr     x29, [x0, #232]
         ldp     x0, x1, [x0, #0]
         blr     x16
-        stp     x16, x17, [sp, #-16]!
-        adrp    x16, iv_g_out
-        ldr     x16, [x16, :lo12:iv_g_out]
+        // Do not write through the DUT's possibly corrupted SP. LR is
+        // scratch after the return; use it to recover the output pointer.
+        adrp    x30, iv_g_out
+        ldr     x30, [x30, :lo12:iv_g_out]
+        stp     x16, x17, [x30, #128]
+        mov     x16, x30
         stp     x0, x1, [x16, #0]
         stp     x2, x3, [x16, #16]
         stp     x4, x5, [x16, #32]
@@ -87,8 +90,6 @@ iv_call:
         stp     x10, x11, [x16, #80]
         stp     x12, x13, [x16, #96]
         stp     x14, x15, [x16, #112]
-        ldp     x0, x1, [sp], #16
-        stp     x0, x1, [x16, #128]
         stp     x19, x20, [x16, #152]
         stp     x21, x22, [x16, #168]
         stp     x23, x24, [x16, #184]
@@ -96,7 +97,11 @@ iv_call:
         stp     x27, x28, [x16, #216]
         str     x29, [x16, #232]
         mov     x0, sp
+        adrp    x1, iv_g_sp
+        ldr     x1, [x1, :lo12:iv_g_sp]
+        sub     x0, x0, x1
         str     x0, [x16, #248]
+        mov     sp, x1
         mrs     x0, nzcv
         str     x0, [x16, #256]
         mrs     x0, fpsr

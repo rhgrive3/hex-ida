@@ -264,8 +264,14 @@ def syntax_ok(code: str, work: Path) -> bool:
 def _job(args):
     rep, opts_d, work, seed, per_op = args
     rng = random.Random(seed)
+    decl_mode = rep.get("declMode")
+    if decl_mode not in ("neutral", "as-is"):
+        raise ValueError("mutation input missing declaration mode")
+    opts_d = {**opts_d, "decl_mode": decl_mode}
     opts = Options(**opts_d)
     subj = build_from_source(rep["id"], rep["source"], rep["function"], rep["opt"], Path(work) / "subj")
+    if subj.digest() != rep.get("subjectDigest"):
+        raise ValueError("mutation input binary identity not established")
     muts = mutants_for(rep["code"], rep["function"], rng, per_op)
     if subj.proto.ret == "void":
         muts = [m for m in muts if m[0] != "return-drop"]  # equivalent by construction
@@ -288,7 +294,12 @@ def _job(args):
                 rb = verify_subject(subj, dec, big, mw / "big")
                 row["full4x"] = rb["verdict"] in DETECTED
                 if not row["full4x"]:
+                    row["full4xVerdict"] = rb["verdict"]
                     row["survivor"] = code
+                    row["declMode"] = decl_mode
+                    row["subjectDigest"] = subj.digest()
+                    row["executableSha256"] = rb.get("configs", {}).get("O2sem", {}).get("executableSha256")
+                    row["executionPassed"] = rb["verdict"] in ("pass", "pass-modulo-nan-payload")
             if rf.get("counterexample"):
                 row["killKinds"] = sorted({d["kind"] for d in rf["counterexample"]["diffs"]})
         except Exception as e:  # noqa: BLE001
@@ -407,10 +418,18 @@ def _survivor_job(args):
     w = Path(work)
     try:
         subj = build_from_source(rep["id"], rep["source"], rep["function"], rep["opt"], w / "subj")
-        b = recompile.build(subj, row["survivor"], rep["function"], "O2sem", w, build_dir)
+        decl_mode = row.get("declMode")
+        if decl_mode not in ("neutral", "as-is") or subj.digest() != row.get("subjectDigest"):
+            out.update(smt="unknown", reason="mutation-source-identity-not-established")
+            return out
+        b = recompile.build(subj, row["survivor"], rep["function"], "O2sem", w, build_dir, decl_mode)
         if not b.ok:
             out["smt"] = "out-of-scope"
             return out
+        if row.get("executableSha256") != tc.file_sha256(b.exe):
+            out.update(smt="unknown", reason="mutation-binary-identity-not-established")
+            return out
+        out["executionPassed"] = bool(row.get("executionPassed"))
         po, pd = equiv.programs_for(subj, w / "subj" / "orig.elf", b.exe, rep["function"])
         uni = oracle_unicorn.run_plan if oracle_unicorn.available() else None
 
@@ -427,7 +446,7 @@ def _survivor_job(args):
             vals = []
             for i, f, n in subj.proto.assign():
                 vals.append(int(inp[f"{f}{n}"], 16))
-            opts = Options(vectors=8, build_dir=build_dir, extra_vectors=[(vals, ["smt-witness"])])
+            opts = Options(vectors=8, build_dir=build_dir, decl_mode=decl_mode, extra_vectors=[(vals, ["smt-witness"])])
             rv = verify_subject(subj, {"status": 0, "code": row["survivor"]}, opts, w / "guided")
             out["guidedExecVerdict"] = rv["verdict"]
             out["witness"] = {k: inp[k] for k in sorted(inp)}
@@ -483,7 +502,9 @@ def classify_survivors(a):
         "execKillRateRaw": round(killed / max(1, total), 3),
         "execKillRateExcludingProvenEquivalent": round(killed / max(1, total - eq), 3),
         "hybridKillRateExcludingProvenEquivalent": round((killed + conf) / max(1, total - eq), 3),
-        "confirmedExecBlindSpots": conf, "smtGuidedExecKills": guided,
+        "confirmedExecBlindSpots": sum(1 for r in res if r["smt"] == "nonequivalent-confirmed" and r.get("executionPassed")),
+        "confirmedPreviouslyInconclusive": sum(1 for r in res if r["smt"] == "nonequivalent-confirmed" and not r.get("executionPassed")),
+        "smtGuidedExecKills": guided,
         "undecidedSurvivors": len(surv) - eq - conf,
         "byOperator": {k: dict(v) for k, v in sorted(by_op.items())},
         "wallSeconds": round(time.time() - t0, 1),

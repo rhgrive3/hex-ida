@@ -52,6 +52,7 @@ def _init(wasm):
 def cache_key(subject, code, opts: Options, fp: dict) -> str:
     h = hashlib.sha256()
     h.update(subject.digest().encode())
+    h.update(json.dumps({"source": subject.source, "opt": subject.opt, "function": subject.name}, sort_keys=True).encode())
     h.update(code.encode())
     o = asdict(opts)
     o.pop("build_dir", None)
@@ -76,20 +77,34 @@ def run_case(job):
         return {**base, "verdict": "out-of-scope", "detail": str(e)[:300]}
     if isinstance(_DEC, _IdentityDecompiler):
         _DEC.sources[sid] = case["source"]
-    dec = _DEC.decompile(sid, subject.words, subject.entry, subject.name)
+    if _WASM != "identity" and _DEC.wasm_sha256 != fp["wasmSha256"]:
+        return {**base, "verdict": "inconclusive", "reason": "wasm-changed-during-campaign"}
+    try:
+        dec = _DEC.decompile(sid, subject.words, subject.entry, subject.name)
+    except Exception as e:
+        return {**base, "verdict": "inconclusive", "reason": "decompiler-bridge-failed", "detail": str(e)[:300]}
     key = cache_key(subject, dec.get("code", "") + json.dumps(
         {k: dec.get(k) for k in ("status", "tier", "loss")}), opts, fp) if cache_dir else None
     if key:
         cf = Path(cache_dir) / key[:2] / f"{key}.json"
         if cf.exists():
-            rep = json.loads(cf.read_text())
+            try:
+                rep = json.loads(cf.read_text())
+            except (OSError, ValueError):
+                rep = None
+            if not isinstance(rep, dict) or rep.get("cacheKey") != key:
+                rep = None
+        else:
+            rep = None
+        if rep is not None:
             # The verdict is a function of the cache key (identical machine
             # code, output text, options and environment); the job identity is
             # not, so it always comes from the current job.
             rep["cachedFrom"] = rep.get("id")
             rep.update(base)
             rep["cacheHit"] = True
-            shutil.rmtree(work, ignore_errors=True)
+            if not opts.keep:
+                shutil.rmtree(work, ignore_errors=True)
             return rep
     try:
         rep = verify_subject(subject, dec, opts, work)
@@ -106,7 +121,7 @@ def run_case(job):
     if key and rep.get("verdict") not in ("inconclusive", "verifier-self-check-failed"):
         cf.parent.mkdir(parents=True, exist_ok=True)
         from .__main__ import _atomic_text
-        _atomic_text(cf, json.dumps(rep))
+        _atomic_text(cf, json.dumps({**rep, "cacheKey": key}))
     if not opts.keep and rep.get("verdict") in ("pass", "decompile-refused"):
         shutil.rmtree(work, ignore_errors=True)
     return rep

@@ -217,3 +217,10 @@ test('adversarial SMT replay, proof domain, private build directory and prototyp
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
 });
+
+
+test('adversarial stack ABI, witness reproducibility and source cache identity', () => {
+  const probe = spawnSync('python3', ['-B', '-c', "from iv import abi,observe,verify,corpus\nfrom iv.plan import Regs,Result\nfrom iv.reduce import minimize_inputs\nfrom types import SimpleNamespace as NS\nfrom unittest.mock import patch\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\n\ndef eq(a,b):\n    if a!=b: raise AssertionError((a,b))\nregs=Regs()\nsub=NS(proto=abi.Proto(\"void\",[]),externs=[],images=[])\nres=Result(0,0,0,0,regs.copy(),[],{},0x2000)\nok=observe.observe(res,sub,regs)\nres.regs.sp=16\nbad=observe.observe(res,sub,regs)\neq([d[\"kind\"] for d in observe.compare(ok,bad,subject=sub)],[\"abi-violation\"])\nres.entry_used=0\ntry: verify._assert_executed_recompiled(sub,[res])\nexcept verify.VerifierSelfCheckError: pass\nelse: raise AssertionError(\"zero entry accepted\")\nclass Oracle:\n    subject=NS(proto=abi.Proto(\"void\",[]))\n    runs=0\n    def run(self,states):\n        self.runs+=1\n        return [(frozenset([\"memory\"]) if self.runs==1 else None,{}, {}) for st in states]\ngot,trace=minimize_inputs(Oracle(),regs,1,{\"memory\"},max_rounds=0)\neq(got,None);eq(trace[\"reproduced\"],False)\nsubject=NS(digest=lambda:\"same\",source=\"int f(){return 1;}\",opt=\"O2\",name=\"f\")\na=corpus.cache_key(subject,\"code\",verify.Options(),{})\nsubject.source=\"int f(){return 2-1;}\"\neq(a==corpus.cache_key(subject,\"code\",verify.Options(),{}),False)\n"], { cwd: TOOL, encoding: 'utf8', timeout: 30_000 });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+});

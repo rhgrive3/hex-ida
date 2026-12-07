@@ -59,6 +59,7 @@ def observe(res, subject, in_regs=None) -> dict:
         bad = [f"x{k}" for k in range(19, 30) if res.regs.x[k] != in_regs.x[k]]
         bad += [f"d{k}" for k in range(8, 16) if (res.regs.v[k] & ((1 << 64) - 1)) != (in_regs.v[k] & ((1 << 64) - 1))]
         o["abi.callee_saved"] = ",".join(bad) or "ok"
+        o["abi.sp"] = res.regs.sp
     return o
 
 

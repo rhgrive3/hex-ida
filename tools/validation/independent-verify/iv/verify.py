@@ -360,6 +360,8 @@ def _assert_executed_recompiled(subject, res):
     for r in res:
         if r.status == 9:
             continue
+        if not r.entry_used:
+            raise VerifierSelfCheckError("recompiled result has no entry address")
         for im in subject.images:
             if im.kind == 0 and im.addr <= r.entry_used < im.addr + len(im.data):
                 raise VerifierSelfCheckError(

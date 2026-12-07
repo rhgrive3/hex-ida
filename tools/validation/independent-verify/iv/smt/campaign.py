@@ -110,15 +110,14 @@ def run_smt_campaign(a):
             if (k + 1) % 25 == 0:
                 print(f"  [{k + 1}/{len(jobs)}] {time.time() - t0:.0f}s", flush=True)
     rows.sort(key=lambda r: r["id"])
-    with open(out / "smt.jsonl", "w") as fh:
-        for r in rows:
-            fh.write(json.dumps(r) + "\n")
+    from ..__main__ import _atomic_text
+    _atomic_text(out / "smt.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
     kinds = Counter(r["kind"] for r in rows)
     reasons = Counter((r.get("reason") or "").split(":")[0] for r in rows if r["kind"] == "unknown")
     cross = Counter(f"{r.get('execVerdict')}->{r['kind']}" for r in rows)
     summary = {"subjects": len(rows), "kinds": dict(kinds), "unknownReasons": dict(reasons),
                "execVsSmt": dict(cross), "validatedClasses": sorted(ok),
                "wallSeconds": round(time.time() - t0, 1)}
-    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    _atomic_text(out / "summary.json", json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=1))
     return 0

@@ -172,6 +172,24 @@ def check(subject, po, pd, validated_classes, timeout_s=20, max_visits=70, max_s
         else:
             diffs.append(a != b)
         labels.append("return-value")
+    # Compare ABI preservation, not the arbitrary values of caller-saved
+    # registers. The concrete oracle records the same preservation flags.
+    for reg in range(19, 30):
+        incoming = z3.BitVec(f"in_x{reg}", 64)
+        def preserved(st, reg=reg, incoming=incoming):
+            return st.x[reg] == incoming
+        diffs.append(_merge(O, preserved, z3.BoolVal(False)) != _merge(D, preserved, z3.BoolVal(False)))
+        labels.append(f"abi.x{reg}")
+    for reg in range(8, 16):
+        incoming = z3.Extract(63, 0, z3.BitVec(f"in_v{reg}", 128))
+        def preserved(st, reg=reg, incoming=incoming):
+            return z3.Extract(63, 0, st.v[reg]) == incoming
+        diffs.append(_merge(O, preserved, z3.BoolVal(False)) != _merge(D, preserved, z3.BoolVal(False)))
+        labels.append(f"abi.d{reg}")
+    def sp_delta(st):
+        return z3.BitVecVal((st.sp - symex.SP0) & ((1 << 64) - 1), 64)
+    diffs.append(_merge(O, sp_delta, z3.BitVecVal(0, 64)) != _merge(D, sp_delta, z3.BitVecVal(0, 64)))
+    labels.append("abi.sp")
     # final heap: two heaps built on the same base array can only differ at
     # an address one of them stored to, so compare exactly those bytes; with
     # different bases fall back to extensional array inequality.

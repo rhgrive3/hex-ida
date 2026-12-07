@@ -170,6 +170,10 @@ def minimize_inputs(oracle, regs, seed, target_kinds, max_rounds=80):
         ok.sort(key=lambda t: (t[0], t[1]))
         cur = ok[0][2]
     final = oracle.run([cur])[0]
+    if not final[0] or not (final[0] & target_kinds):
+        trace["reproduced"] = False
+        trace["reason"] = "final-witness-not-reproduced"
+        return None, trace
     trace["end"] = complexity(cur[0], proto, cur[2])
     trace["oracleRuns"] = oracle.runs
     return (cur, final), trace

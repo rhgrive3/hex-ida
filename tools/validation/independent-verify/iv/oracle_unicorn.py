@@ -162,7 +162,7 @@ def run_plan(plan, insn_limit=20_000_000):
         out = Regs()
         out.x = [uc.reg_read(xregs[i]) for i in range(31)]
         out.v = [uc.reg_read(qregs[i]) for i in range(32)]
-        out.sp = uc.reg_read(A.UC_ARM64_REG_SP)
+        out.sp = (uc.reg_read(A.UC_ARM64_REG_SP) - (STACK_TOP - 0x1000)) & M64
         blocks = {}
         for idx, im in enumerate(plan.images):
             if im.kind == 0:
