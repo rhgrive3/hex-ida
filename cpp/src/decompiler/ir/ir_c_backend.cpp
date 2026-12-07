@@ -4749,6 +4749,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                      ? 7u
                      : 0u;
         case IR_NEON_FP_UNOP: {
+          const uint8_t uop = static_cast<uint8_t>(u.imm & 0xFFu);
+          if (uop == SIMD_FP_FCVTN || uop == SIMD_FP_FCVTN2 || uop == SIMD_FP_FCVTL2) {
+            return 0u;
+          }
           const uint8_t arr = static_cast<uint8_t>((u.imm >> 8u) & 0xFFu);
           return (u.width > 0u && u.width <= 64u && (arr == ARR_2S || arr == ARR_NONE)) ? 3u : 0u;
         }

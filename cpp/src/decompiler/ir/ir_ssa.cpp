@@ -1088,14 +1088,11 @@ static void sort_i64(int64_t* a, uint32_t n) {
   }
 }
 
-static bool has_escaped_in_range(const int64_t* sorted, uint32_t n, int64_t lo, int64_t hi) {
-  uint32_t l = 0u, r = n;
-  while (l < r) {
-    const uint32_t mid = l + (r - l) / 2u;
-    if (sorted[mid] < lo) l = mid + 1u;
-    else r = mid;
-  }
-  return l < n && sorted[l] < hi;
+static bool has_escaped_in_range(const int64_t* sorted, uint32_t n, int64_t /*lo*/, int64_t hi) {
+  // An escaped stack pointer with unknown access extent (including a CSEL/PHI arm)
+  // can read or write forward from its base offset: any slot with hi > min_escaped_off
+  // is reachable via *(ptr + k) for k >= 0.
+  return n > 0u && sorted[0] < hi;
 }
 
 static inline bool inst_dec_insn(const SsaFunction& fn, const IrInst& ins, const DecInsn** out_dec) {
@@ -2855,7 +2852,10 @@ HexStatus build_arm64_ssa(
     DomFrame* dstack = arena.alloc<DomFrame>(nb + 1u);
     UndoEntry* undo_log = arena.alloc<UndoEntry>(undo_cap);
     uint32_t* ret_vec = arena.alloc<uint32_t>(nb);
-    if (!exit_callee_vals || !exit_is_ret || !dstack || !undo_log || !ret_vec) return HEX_ERR_OOM;
+    uint32_t* ret_vec_hi = arena.alloc<uint32_t>(nb * 3u);
+    if (!exit_callee_vals || !exit_is_ret || !dstack || !undo_log || !ret_vec || !ret_vec_hi) {
+      return HEX_ERR_OOM;
+    }
     for (size_t idx = 0u; idx < static_cast<size_t>(nb) * kMaxCalleeSlots; ++idx) {
       exit_callee_vals[idx] = kNoVal;
     }
@@ -5303,6 +5303,9 @@ HexStatus build_arm64_ssa(
           tm.op = TERM_RET;
           tm.val = cur_val[reg_slot_gp(0u)];
           ret_vec[b] = cur_val[reg_slot_vec(0u)];
+          for (uint32_t k = 0u; k < 3u; ++k) {
+            ret_vec_hi[b * 3u + k] = cur_val[reg_slot_vec(1u + k)];
+          }
           if (ret_vec[b] < out->num_insts) {
             const IrInst& v0 = out->insts[ret_vec[b]];
             if (v0.reg_class == REG_CLASS_VEC && v0.op != OP_PARAM && v0.op != OP_CALL_CLOBBER) {
@@ -5684,6 +5687,45 @@ HexStatus build_arm64_ssa(
           if (!is_scratch) is_scratch = x0_fp_residue(x0_id);
         }
         if (!is_scratch) all_x0_scratch = false;
+        // If a callee returned multiple FP pieces (e.g. HFA in s0, s1) and any
+        // upper piece (v1..v3) reaches TERM_RET live and used, do not collapse
+        // the caller's return to a single scalar v0.
+        auto has_live_fp_hi_piece = [&](uint32_t root) -> bool {
+          uint32_t walk[32] = {root};
+          uint32_t count = 1u;
+          for (uint32_t j = 0u; j < count; ++j) {
+            const uint32_t id = walk[j];
+            if (id >= out->num_insts) continue;
+            const IrInst& ins = out->insts[id];
+            if (ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_FULL &&
+                ins.reg_class == REG_CLASS_VEC && ins.imm >= 1u && ins.imm <= 3u) {
+              const bool used = (((non_ret_used[id >> 5u] >> (id & 31u)) & 1u) != 0u) ||
+                                (((flag_used[id >> 5u] >> (id & 31u)) & 1u) != 0u);
+              if (used) return true;
+              continue;
+            }
+            if (ins.op == OP_COPY) {
+              uint32_t seen = 0u;
+              while (seen < count && walk[seen] != ins.src0) ++seen;
+              if (seen == count && count < 32u) walk[count++] = ins.src0;
+            } else if (ins.op == OP_PHI && out->phi_args && ins.phi_cnt > 0u &&
+                       ins.phi_off <= out->num_phi_args &&
+                       ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
+              for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+                const uint32_t pv = out->phi_args[ins.phi_off + k].val;
+                uint32_t seen = 0u;
+                while (seen < count && walk[seen] != pv) ++seen;
+                if (seen == count && count < 32u) walk[count++] = pv;
+              }
+            }
+          }
+          return false;
+        };
+        for (uint32_t k = 0u; k < 3u && all_x0_scratch; ++k) {
+          if (has_live_fp_hi_piece(ret_vec_hi[b * 3u + k])) {
+            all_x0_scratch = false;
+          }
+        }
       }
       try_fp_ret = has_ret && all_x0_scratch;
     }

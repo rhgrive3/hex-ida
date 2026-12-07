@@ -272,6 +272,22 @@ int main() {
     decompile_check(words, "reject_v8_keep_lo64_neon_128bit_fsub", false, nullptr, nullptr, &protos);
   }
 
+  // 14b. Negative (fail-closed): v8 CLOBBER_KEEP_LO64 used by FCVTN V0.2S, V8.2D
+  //      (64-bit output, but 128-bit input!).
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_void_noargs_proto;
+    const uint32_t words[] = {
+        0xAA0003F3u,  // mov x19, x0
+        0x0E040428u,  // dup v8.2s, v1.s[0]
+        kBl_0x1000,   // bl
+        0x0E616900u,  // fcvtn v0.2s, v8.2d
+        0xFD000260u,  // str d0, [x19]
+        kRet,
+    };
+    decompile_check(words, "reject_v8_keep_lo64_neon_fcvtn_128bit_in", false, nullptr, nullptr, &protos);
+  }
+
   // 15. Positive: 64-bit NEON result (FMUL V0.2S) passed as unprototyped call arg.
   {
     const uint32_t words[] = {
