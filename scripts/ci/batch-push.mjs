@@ -129,6 +129,29 @@ function virtualCommit(tree, parent, opts) {
     'commit-tree', tree, '-p', parent, '-m', 'virtual replay plan'], opts);
 }
 
+// A net-zero range is not enough: if a later source change canceled an
+// earlier one, a target-side revert can resurrect the intermediate state.
+// Reverse every source step from the current tree, then replay forward.
+// Each step must really change the tree; the round trip must restore every
+// byte of the original target. Conflict or partial reversion is not proof.
+function rangeAlreadyPresent(range, start, end, target, opts) {
+  const original = mustGit(['rev-parse', target + '^{tree}'], opts);
+  let cursor = target;
+  for (let i = end - 1; i >= start; i--) {
+    const { sha, parent } = range[i];
+    const tree = replayTree(sha, cursor, parent, opts);
+    if (tree === null || tree === mustGit(['rev-parse', cursor + '^{tree}'], opts)) return false;
+    cursor = virtualCommit(tree, cursor, opts);
+  }
+  for (let i = start; i < end; i++) {
+    const { sha, parent } = range[i];
+    const tree = replayTree(parent, cursor, sha, opts);
+    if (tree === null || tree === mustGit(['rev-parse', cursor + '^{tree}'], opts)) return false;
+    cursor = virtualCommit(tree, cursor, opts);
+  }
+  return mustGit(['rev-parse', cursor + '^{tree}'], opts) === original;
+}
+
 export function collectPendingCommits({ repoRoot, baseRef, sources }) {
   requireReplayGit(repoRoot);
   const opts = { cwd: repoRoot };
@@ -173,7 +196,8 @@ export function collectPendingCommits({ repoRoot, baseRef, sources }) {
       // prefix may be skipped, and only the remaining commits are replayed.
       let skipEnd = i;
       for (let j = verifiedEnd; j > i; j--) {
-        if (replayTree(first.parent, planned, range[j - 1].sha, opts) === currentTree) {
+        if (replayTree(first.parent, planned, range[j - 1].sha, opts) === currentTree &&
+            rangeAlreadyPresent(range, i, j, planned, opts)) {
           skipEnd = j;
           break;
         }
