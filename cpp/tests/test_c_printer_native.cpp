@@ -1108,6 +1108,41 @@ static void test_call_extern_math_header_cast_priority_and_custom_ptr() {
     assert(contains(pr_same.text, "return external_ptr();"));
     assert(check_c_syntax_gnu11(pr_same.text));
   }
+
+  // 6. Cast-target callee with mixed 32/64-bit direct call return types must
+  // widen to `uint64_t` regardless of [u32, u64, u32] vs [u32, u32, u64] order.
+  {
+    auto run_perm = [&](bool u64_second) {
+      const CType t1 = CType::u(32u);
+      const CType t2 = u64_second ? CType::u(64u) : CType::u(32u);
+      const CType t3 = u64_second ? CType::u(32u) : CType::u(64u);
+      CExpr* fn_var = b.make_var("mix_fn", CType::u(64u));
+      CExpr* fn_cast = b.make_cast(
+          b.make_func_ptr_type(CType::u(64u), nullptr, 0u), fn_var);
+      CExpr* indirect_call = b.make_indirect_call(fn_cast, nullptr, 0u, CType::u(64u));
+      CStmt* stmts[4] = {
+          b.make_expr_stmt(b.make_call("mix_fn", nullptr, 0u, t1)),
+          b.make_expr_stmt(b.make_call("mix_fn", nullptr, 0u, t2)),
+          b.make_expr_stmt(b.make_call("mix_fn", nullptr, 0u, t3)),
+          b.make_return(indirect_call),
+      };
+      CFuncAst fn{};
+      fn.name = u64_second ? "perm_32_64_32" : "perm_32_32_64";
+      fn.ret_type = CType::u(64u);
+      fn.body = b.make_block(stmts, 4u);
+
+      CPrinterOptions opts{};
+      opts.emit_function_header = true;
+      opts.emit_stdint_header = true;
+      CPrintResult pr = print_c_function(arena, fn, opts);
+      assert(pr.ok && !pr.truncated);
+      assert(contains(pr.text, "extern uint64_t mix_fn();\n"));
+      assert(!contains(pr.text, "extern uint32_t mix_fn();\n"));
+      assert(check_c_syntax_gnu11(pr.text));
+    };
+    run_perm(true);
+    run_perm(false);
+  }
 }
 
 int main() {

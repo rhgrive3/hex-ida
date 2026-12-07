@@ -147,6 +147,9 @@ struct CallExternSet {
   CType ret_types[kCap]{};
   // Some direct site constrains the return type (a void site does not).
   bool typed[kCap]{};
+  // At least one direct call site has recorded a return type (distinguishes
+  // "no direct site yet" from "widened to CType::unknown() / uint64_t").
+  bool has_direct_ret[kCap]{};
   // No sound declaration exists (see call_extern_add): the name stays as is.
   bool skip[kCap]{};
   // Name is referenced as a cast-call target and must keep its declaration.
@@ -250,6 +253,7 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     set.names[i] = name;
     set.ret_types[i] = CType::unknown();
     set.typed[i] = false;
+    set.has_direct_ret[i] = false;
     set.skip[i] = false;
     set.is_cast_target[i] = false;
     ++set.count;
@@ -271,9 +275,10 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     if (!set.is_cast_target[i]) set.skip[i] = true;
     return;
   }
-  if (!set.typed[i] || (set.is_cast_target[i] && !declared.is_known())) {
+  if (!set.has_direct_ret[i]) {
     set.ret_types[i] = site;
     set.typed[i] = true;
+    set.has_direct_ret[i] = true;
     return;
   }
   const CType have = declared.is_known() ? declared : CType::u(64u);
