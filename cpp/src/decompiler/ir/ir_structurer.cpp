@@ -204,6 +204,10 @@ class CfgStructurer {
     // Attempt region-based structuring with work-step, recursion-depth, and arena-byte budgets.
     // Reclaim any aborted AST allocations before falling back to linear goto emission.
     const size_t region_mark = arena_->used();
+    if (!loop_forest_.loops.empty()) {
+      emitted_loop_ = hex::arena_alloc_zeroed<uint8_t>(*arena_, loop_forest_.loops.size());
+      if (!emitted_loop_) return emit_goto_fallback(STRUCT_DEGRADE_ARENA_OOM, layout_depth_fits());
+    }
     region_mark_ = region_mark;
     hex::Vec<CStmt*> root_stmts(arena_);
     if (!structure_region(static_cast<int32_t>(cfg_.entry_block), -1, -1, -1, -1, 0u, root_stmts)) {
@@ -1019,6 +1023,14 @@ class CfgStructurer {
           abort_reason_ = STRUCT_DEGRADE_REGION_BOUNDARY;
           return false;
         }
+        // A shared tail can contain a natural loop and be visited through
+        // several branches. Keep one lexical instance of that loop instead
+        // of recursively copying the region into each incoming path.
+        if (emitted_loop_[lid]) {
+          abort_reason_ = STRUCT_DEGRADE_REGION_BOUNDARY;
+          return false;
+        }
+        emitted_loop_[lid] = 1u;
         const LoopInfo& lp = loop_forest_.loops[lid];
         if (!structure_loop(lp, stop_block, depth + 1u, out)) return false;
         cur = lp.exit_block;
@@ -1596,6 +1608,7 @@ class CfgStructurer {
 
   detail::LoopForest loop_forest_{};
   uint32_t* switch_group_by_target_ = nullptr;
+  uint8_t* emitted_loop_ = nullptr;
 
   uint32_t work_steps_ = 0u;
   uint32_t emitted_stmts_ = 0u;

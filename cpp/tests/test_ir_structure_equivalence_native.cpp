@@ -307,6 +307,13 @@ void test_boundaries() {
   }
   {
     Fixture f;
+    // Two arms share a loop, but one can return before reaching it. The
+    // shared loop is therefore not a postdominator of their dispatch.
+    const auto result = f.run({{1, 2}, {3, 4}, {3}, {5, 6, false}, {-1}, {3}, {-1}});
+    assert(result.num_while == 1u && result.num_goto > 0u);
+  }
+  {
+    Fixture f;
     // Block 1 also has an incoming edge from 3. Moving it into branch 0
     // would hide that entry and bypass its side effect.
     const auto result = f.run({{1, 2, false}, {4}, {3, 4}, {1}, {-1}}, true);
