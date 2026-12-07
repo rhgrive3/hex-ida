@@ -243,7 +243,10 @@ test('resumed string search recovers strings straddling the initial coverage bou
   const buf = new Uint8Array(128);
   buf.set(Buffer.from(literal), 35);
   const coverage = new Map([[map, 40n]]);
-  const rows = [{ addr: map.vmAddr + 35n, text: 'calib', byteLength: 5, region: map }];
+  const rows = [
+    { addr: map.vmAddr + 35n, text: 'calib', byteLength: 5, region: map },
+    { addr: map.vmAddr + 35n, text: 'alt-encoding', byteLength: 12, region: map },
+  ];
   const out = await searchInvestigationStrings({
     goal: compileGoal('"calibration receipt"').goal,
     rows,
@@ -255,7 +258,10 @@ test('resumed string search recovers strings straddling the initial coverage bou
       return { fileOffset: map.fileOffset + BigInt(from), bytes: buf.slice(from, from + length) };
     },
   });
+  assert.equal(rows.length, 2, 'shared rows array must not be mutated');
   assert.ok(out.some(row => row.addr === map.vmAddr + 35n && row.text === literal));
+  assert.ok(!out.some(row => row.addr === map.vmAddr + 35n && row.text === 'calib'));
+  assert.ok(out.some(row => row.addr === map.vmAddr + 35n && row.text === 'alt-encoding'));
 });
 
 

@@ -1243,30 +1243,35 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   submit.type = 'submit';
   form.append(input, submit);
   let activePreset = null;
+  const setInvestigationInput = (value, preset = null) => {
+    input.value = value;
+    activePreset = preset && preset.id ? { id: preset.id, query: String(preset.query || value).trim() } : null;
+  };
   input.addEventListener('input', () => {
-    if (activePreset && input.value.trim() !== activePreset.query.trim()) activePreset = null;
+    if (activePreset && input.value.trim() !== activePreset.query) activePreset = null;
   });
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     const q = input.value.trim();
     if (!q) { input.focus(); return; }
-    const submission = activePreset && q === activePreset.query.trim() ? activePreset : q;
+    const submission = activePreset && q === activePreset.query ? activePreset : q;
     rememberQuery(submission, app);
     runInvestigation(app, submission);
   });
   hero.body.append(form);
   const selectPreset = (preset) => {
-    activePreset = preset;
-    input.value = preset.query;
+    setInvestigationInput(preset.query, preset);
     rememberQuery(preset, app);
     runInvestigation(app, preset);
   };
+  const presetLabels = new Map();
   const suggestions = h('div', 'ui-goal-suggestions');
   for (const preset of [
     { id: 'level', query: text('経験値が増える場所', 'where experience increases') },
     { id: 'network', query: text('通信している場所', 'network') },
     { id: 'gacha', query: text('ガチャの結果を決める処理', 'where gacha results are decided') },
   ]) {
+    presetLabels.set(preset.id, preset.label || preset.query);
     suggestions.append(goalPresetButton(preset, 'ui-suggestion', () => selectPreset(preset)));
   }
   const commonGoals = h('div', 'ui-goal-suggestions ui-purpose-presets');
@@ -1284,6 +1289,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
     { id: 'cooldown', label: text('クールダウン', 'Cooldown'), query: text('クールダウンを判定する処理', 'where cooldown is checked') },
     { id: 'speed', label: text('移動速度', 'Movement speed'), query: text('移動速度を設定する処理', 'where movement speed is set') },
   ]) {
+    presetLabels.set(preset.id, preset.label || preset.query);
     commonGoals.append(goalPresetButton(preset, 'ui-suggestion ui-purpose-chip', () => selectPreset(preset)));
   }
   if (isTruncatedWithoutFunctions(app)) hero.body.append(buildTruncatedGoalWarning());
@@ -1375,7 +1381,7 @@ if (app.store?.get?.('fileInfo')) {
 
   const initialQuery = route?.query?.get?.('q') || '';
   if (initialQuery) {
-    input.value = initialQuery;
+    setInvestigationInput(initialQuery, null);
     if (app.store?.get?.('fileInfo')) {
       rememberQuery(initialQuery, app);
       queueMicrotask(() => { if (!disposed) runInvestigation(app, initialQuery); });
@@ -1385,10 +1391,18 @@ if (app.store?.get?.('fileInfo')) {
   if (recent.length) {
     s.body.append(sectionTitle(text('最近の調査', 'Recent investigations')));
     const list = h('div', 'ui-list');
-    for (const item of recent) list.append(listRow({
-      title: item.query,
-      onClick: () => { input.value = item.query; runInvestigation(app, item); },
-    }));
+    for (const item of recent) {
+      const kindLabel = item.id
+        ? (presetLabels.get(item.id) ? `${text('プリセット', 'Preset')}: ${presetLabels.get(item.id)}` : text('プリセット', 'Preset'))
+        : text('自由入力', 'Free text');
+      const row = listRow({
+        title: item.query,
+        meta: kindLabel,
+        onClick: () => { setInvestigationInput(item.query, item.id ? item : null); runInvestigation(app, item); },
+      });
+      row.setAttribute('aria-label', `${item.query} (${kindLabel})`);
+      list.append(row);
+    }
     s.body.append(list);
   }
   return { root: s.root, focus: () => input.focus(), dispose: () => { disposed = true; missionSection?._cleanupMission?.(); } };

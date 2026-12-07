@@ -353,6 +353,26 @@ function normalizeAddressBigInt(value) {
   return null;
 }
 
+export function validatedLocationSiteAddresses(top) {
+  if (!top || typeof top !== 'object' || !Array.isArray(top.sites)) return [];
+  const hasShapeSites = Array.isArray(top.shapeSites);
+  const shapeSet = hasShapeSites
+    ? new Set(top.shapeSites.map(normalizeAddressBigInt).filter((a) => a != null))
+    : null;
+  const out = [];
+  for (const site of top.sites) {
+    if (!site || typeof site !== 'object') continue;
+    if (shapeSet) {
+      const first = normalizeAddressBigInt(site.first);
+      const addr = normalizeAddressBigInt(site.addr ?? site.function ?? site.address);
+      if ((first == null || !shapeSet.has(first)) && (addr == null || !shapeSet.has(addr))) continue;
+    }
+    const addr = normalizeAddressBigInt(site.addr ?? site.function ?? site.address);
+    if (addr != null) out.push(addr);
+  }
+  return out;
+}
+
 function collectPinpointAddresses(pin) {
   const out = [];
   if (!pin || typeof pin !== 'object') return out;
@@ -387,6 +407,7 @@ function collectPinpointAddresses(pin) {
         }
       }
     }
+    for (const siteAddr of validatedLocationSiteAddresses(top)) out.push(siteAddr);
   }
   if (Array.isArray(pin.changeSites)) {
     for (const site of pin.changeSites) {

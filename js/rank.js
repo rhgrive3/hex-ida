@@ -170,6 +170,7 @@ function testDualMatcher(matcher, text, nonAscii) {
 }
 
 function combinedMatcher(goal) {
+  if (goal?.literalLabel) return null;
   const parts = [];
   for (const re of goal.strong || []) parts.push(re.source);
   for (const re of goal.weak || []) parts.push(re.source);

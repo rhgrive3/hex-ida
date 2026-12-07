@@ -119,7 +119,20 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
     }
     if (!advanced) break;
   }
-  const result = [...rows, ...ranked.map(x => x.row)];
+  const recoveredByAddr = new Map();
+  for (const { row } of ranked) {
+    if (row.addr == null) continue;
+    const list = recoveredByAddr.get(row.addr);
+    if (list) list.push(row);
+    else recoveredByAddr.set(row.addr, [row]);
+  }
+  const baseRows = rows.filter((prev) => {
+    if (!prev || prev.addr == null || typeof prev.text !== 'string') return true;
+    const replacements = recoveredByAddr.get(prev.addr);
+    if (!replacements) return true;
+    return !replacements.some((full) => full.text.length > prev.text.length && full.text.startsWith(prev.text));
+  });
+  const result = [...baseRows, ...ranked.map(x => x.row)];
   for (const key of Reflect.ownKeys(rows)) {
     if (key === 'length' || (typeof key === 'string' && /^\d+$/.test(key))) continue;
     Object.defineProperty(result, key, Object.getOwnPropertyDescriptor(rows, key));

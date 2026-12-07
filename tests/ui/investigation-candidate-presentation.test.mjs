@@ -49,6 +49,7 @@ test('candidate sheet separates field evidence from navigable function candidate
         symbols: { nameAt: (addr) => addr === 0x20n ? 'Display::render' : null },
         goToFunction: (addr) => { window.__openedCandidate = addr; },
       };
+      window.__lastApp = app;
       investigationServiceFor(app).investigate = async () => ({
         completeness: { complete: true, reasons: [] },
         ranked: { candidates },
@@ -108,6 +109,32 @@ test('candidate sheet separates field evidence from navigable function candidate
   assert.match(await sheet.innerText(), /Access function:.*0x0*1000/i);
   await sheet.getByRole('button', { name:'Pseudo-C' }).click();
   assert.equal(await page.evaluate(() => window.__openedCandidate), 0x1000n);
+  assert.equal(await page.evaluate(() => window.__lastApp.lastGoalContext?.pinpoint?.verdict ?? null), 'ambiguous');
+
+  sheet = await show({
+    kind:'location',
+    verdict:'ambiguous',
+    top:{
+      kind:'location',
+      fromShape:true,
+      offset:0x20n,
+      functions:[],
+      shapeSites:[0x1004n],
+      sites:[{ addr:0x2000n, first:0x2004n, loads:0, stores:5 }, ...groupedSites],
+    },
+  }, [{ addr:0x20n }]);
+  await sheet.getByText('Memory location result', { exact:true }).waitFor();
+  assert.match(await sheet.innerText(), /Access function:.*0x0*1000/i);
+  await sheet.getByRole('button', { name:'Pseudo-C' }).click();
+  assert.equal(await page.evaluate(() => window.__openedCandidate), 0x1000n);
+
+  sheet = await show({
+    kind:'location',
+    verdict:'ambiguous',
+    top:{ kind:'location', fromShape:true, offset:0x20n, functions:[], shapeSites:[], sites:[{ addr:0x2000n, first:0x2004n, loads:0, stores:5 }] },
+  }, [{ addr:0x20n }]);
+  await sheet.getByText('Ranked function candidates', { exact:true }).waitFor();
+  assert.equal(await sheet.locator('.answer-summary').count(), 0);
 
   sheet = await show({ kind:'location', verdict:'ambiguous', top:{ kind:'location', fromShape:true, offset:0x20n, functions:[], sites:[{ addr:null, first:0x1004n, loads:0, stores:1 }] } }, [{ addr:0x20n }]);
   await sheet.getByText('Ranked function candidates', { exact:true }).waitFor();
@@ -152,15 +179,31 @@ test('candidate sheet separates field evidence from navigable function candidate
     await new Promise(r => setTimeout(r, 20));
     view.dispose();
     view = mount();
-    const historyRow = [...host.querySelectorAll('.ui-list .ui-list-row')].find(r => r.textContent.includes('where HP is written'));
-    historyRow.click();
+    const presetRow = [...host.querySelectorAll('.ui-list .ui-list-row')].find(r => r.textContent.includes('where HP is written'));
+    presetRow.click();
+    await new Promise(r => setTimeout(r, 20));
+    host.querySelector('form.ui-goal-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 20));
+    sessionStorage.setItem('hex.ui.recentQueries:sample.bin', JSON.stringify([
+      { query: 'where HP is written', id: 'hp' },
+      { query: 'where HP is written' },
+    ]));
+    view.dispose();
+    view = mount();
+    const rows = [...host.querySelectorAll('.ui-list .ui-list-row')];
+    const labels = rows.map(r => r.getAttribute('aria-label'));
+    const freeRow = rows.find(r => r.getAttribute('aria-label')?.includes('Free text'));
+    freeRow.click();
+    await new Promise(r => setTimeout(r, 20));
+    host.querySelector('form.ui-goal-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await new Promise(r => setTimeout(r, 20));
     view.dispose();
     host.remove();
     closeAllSheets();
-    return seen;
+    return { seen, labels };
   });
-  assert.equal(historyFixedOps.length, 3);
-  assert.deepEqual(historyFixedOps.map(x => x.fixedOperation), ['set', 'set', 'set']);
+  assert.equal(historyFixedOps.seen.length, 6);
+  assert.deepEqual(historyFixedOps.seen.map(x => x.fixedOperation), ['set', 'set', 'set', 'set', null, null]);
+  assert.equal(new Set(historyFixedOps.labels).size, 2);
   assert.deepEqual(errors, []);
 });

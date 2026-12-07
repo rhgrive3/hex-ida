@@ -10,7 +10,7 @@ import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
 import { showPatchEditor } from '../../tools.js';
 import { notifyMission } from '../mission.js';
-import { pinpointMatchesAddress } from '../function-analysis-presentation.js';
+import { pinpointMatchesAddress, validatedLocationSiteAddresses } from '../function-analysis-presentation.js';
 
 function isAbort(error) { return error?.name === 'AbortError' || error?.code === 'ABORT_ERR'; }
 function functionLabel(app, address) {
@@ -503,9 +503,7 @@ export function showCandidates(app, goal) {
       ? (Array.isArray(top?.functions)
           ? top.functions.map(fn => navigableAddress(fn?.addr)).find(addr => addr != null) ?? null
           : null)
-        ?? (Array.isArray(top?.sites)
-          ? top.sites.map(site => navigableAddress(site?.addr)).find(addr => addr != null) ?? null
-          : null)
+        ?? (validatedLocationSiteAddresses(top).map(navigableAddress).find(addr => addr != null) ?? null)
       : null;
     const jumpAddress = strongest && !answerField
       ? (directAddress ?? locationAccess ?? navigableAddress(top.representativeAddr) ?? navigableAddress(top.examples?.[0]?.fnVa))

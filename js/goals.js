@@ -330,13 +330,20 @@ export function normalizeFieldName(name) {
 }
 
 function normalizeFieldNameUncached(name) {
-  let s = name;
+  let s = NON_ASCII_RE.test(name) ? name.normalize('NFC') : name;
   s = s.replace(/^_+/, '').replace(/^m_/i, '').replace(/^s_/i, '').replace(/^g_/i, '');
   // camelCase / PascalCase を分ける。HPValue → HP Value のように連続大文字も守る。
-  s = s.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .replace(/[_\-.]+/g, ' ')
-    .replace(/([A-Za-z])([0-9])/g, '$1 $2');
+  if (NON_ASCII_RE.test(s)) {
+    s = s.replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, '$1 $2')
+      .replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, '$1 $2')
+      .replace(/[_\-.]+/g, ' ')
+      .replace(/([\p{L}])([\p{N}])/gu, '$1 $2');
+  } else {
+    s = s.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .replace(/[_\-.]+/g, ' ')
+      .replace(/([A-Za-z])([0-9])/g, '$1 $2');
+  }
   return s.replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
@@ -898,10 +905,10 @@ function quotedGoal(raw) {
   // Product or resource names must match as a unit. Let compiler separators
   // (including camelCase normalization) differ without matching a substring
   // of an unrelated identifier. Don't widen CJK/unsegmented labels into tokens.
-  const segmentedWords = /^[\p{L}\p{N}]+(?:[ _-]+[\p{L}\p{N}]+)*$/u.test(literalLabel)
+  const segmentedWords = /^[\p{L}\p{N}\p{M}]+(?:[ _-]+[\p{L}\p{N}\p{M}]+)*$/u.test(literalLabel)
     && !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u.test(literalLabel);
   const strong = segmentedWords
-    ? [new RegExp('(?<![\\p{L}\\p{N}_])' + literalLabel.split(/[ _-]+/).map(escape).join('[ _-]*') + '(?![\\p{L}\\p{N}_])','iu')]
+    ? [new RegExp('(?<![\\p{L}\\p{N}\\p{M}_])' + literalLabel.split(/[ _-]+/).map(escape).join('[ _-]*') + '(?![\\p{L}\\p{N}\\p{M}_])','iu')]
     : [new RegExp(escape(literalLabel),'iu')];
   return { id:'free', text:raw, ja:literalLabel, en:literalLabel, literalLabel,
     free:true, isPreset:false, strong, weak:[], extraTerms:[], expects:{} };
@@ -1132,6 +1139,12 @@ const IDENT_ACRONYM_RE = /([A-Z]+)([A-Z][a-z])/g;
 
 export function normalizeIdentifierBoundaries(text) {
   if (typeof text !== 'string' || text.length < 2) return text;
+  if (NON_ASCII_RE.test(text)) {
+    return text.normalize('NFC')
+      .replace(IDENT_UNDERSCORE_RE, ' ')
+      .replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, '$1 $2')
+      .replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, '$1 $2');
+  }
   if (!IDENT_BOUNDARY_CHECK_RE.test(text)) return text;
   return text
     .replace(IDENT_UNDERSCORE_RE, ' ')

@@ -7,10 +7,10 @@ const ARTIFACT = /\b(?:saved|save[ -]?(?:file|data|state|game)|serialized|serial
 const SURFACE = /\b(?:dialog|modal|menu|button|widget|screen|status|label|tooltip|caption|viewport|preview|validat(?:e|es|ed|ion|ing)|error|debug|report|log|format|printer)\b|ダイアログ|ボタン|プレビュー|検証|エラー|ログ/i;
 const NON_SUBJECT = /^(?:a|an|the|and|or|of|to|from|in|on|at|for|with|without|when|where|what|how|into|not|exclude|save|saved|store|persist|resume|restore|restores|loading|load|read|decode|apply|disk|file|files|セーブ)$/i;
 const PRESENTATION_REQUEST = /\b(?:show|display|report|list|preview|check|validate|verify|explain)\b|表示|一覧|プレビュー|検証|説明/i;
-const NEGATED_AUX = /(?:(?:do|does|did|is|are|was|were|has|have|had|can|could|will|would|shall|should|may|might|must|need)\s+not|cannot|(?:do|does|did|is|are|was|were|has|have|had|could|would|should|might|must|need)n't|can't|won't|shan't|never|avoid|without)/i;
+const NEGATED_AUX = /(?:(?:do|does|did|is|are|was|were|has|have|had|can|could|will|would|shall|should|may|might|must|need)\s+not|cannot|(?:do|does|did|is|are|was|were|has|have|had|could|would|should|might|must|need)n['\u2019]t|(?:can|won|shan)['\u2019]t|never|avoid|without)/i;
 const INPUT_ACTION_WORD = /(?:(?:re)?load(?:ed|ing)?|restor(?:e|ed|ing)|resum(?:e|ed|ing)|rehydrat(?:e|ed|ing)|deseriali[sz](?:e|ed|ing)|unmarshal(?:led|ling)?)/i;
 const NEGATED_INPUT = new RegExp(
-  `\\b${NEGATED_AUX.source}\\s+${INPUT_ACTION_WORD.source}\\b|(?:復元|ロード)(?:しない|せず)`,
+  `\\b${NEGATED_AUX.source}\\s+(?:[a-z]+\\s+){0,2}${INPUT_ACTION_WORD.source}\\b|(?:復元|ロード)(?:しない|せず)`,
   'i',
 );
 const TAIL_EXCLUSION = /(?:[,;.!?–—]\s*|\s+(?:and|but)\s+)(?:not\b|without\b|exclud(?:e|es|ing)\b|rather than\b|do not\b|don't\b|never\b|avoid\b)|\s+(?:not\b|without\b|exclud(?:e|es|ing)\b|rather than\b)|(?:、|。|\s)(?:ただし|除く)/gi;
@@ -34,6 +34,11 @@ function hasAffirmativeRestore(text) {
     const boundary = /[,;]\s*(?:then\b\s*)?/i.exec(structural) ?? /\bthen\b/i.exec(structural);
     if (!boundary) return false;
     main = structural.slice(boundary.index + boundary[0].length);
+  } else {
+    const trailingConditional = /(?:[,;]\s*|\s+)(?:if|unless|provided that|in case)\b/i.exec(main);
+    if (trailingConditional && trailingConditional.index > 0) {
+      main = main.slice(0, trailingConditional.index);
+    }
   }
   if (NEGATED_INPUT.test(main.replace(/\uFFFC/g, ' '))) return false;
   const action = INPUT.exec(main);

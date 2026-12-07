@@ -502,7 +502,12 @@ test('restore exclusions require an affirmative main clause and preserve resourc
   ["Where the service does not restore the backup", false, null],
   ["The service should not restore the backup", false, null],
   ["The service doesn't restore the backup", false, null],
-  ["The service cannot restore the backup", false, null]
+  ["The service doesn\u2019t restore the backup", false, null],
+  ["The backup was not fully restored", false, null],
+  ["The service cannot restore the backup", false, null],
+  ["Restore the backup if the application cannot load it", true, null],
+  ["If the application cannot load it, restore the backup", true, null],
+  ["Do not restore the backup if it cannot load", false, null]
 ]) {
     assert.equal(asksToRestore(phrase), expected, phrase);
     assert.equal(compileGoal(phrase).action === 'restore', expected, phrase);

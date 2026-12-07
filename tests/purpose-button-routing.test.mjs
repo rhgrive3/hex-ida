@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { compileGoal } from '../js/goalc.js';
-import { GOALS, matchField, matchName } from '../js/goals.js';
+import { GOALS, matchField, matchName, matchText } from '../js/goals.js';
+import { rankCandidates } from '../js/rank.js';
 
 test('a fixed purpose chooses its entity by id, not competing translated words', () => {
   const ambiguous = 'クールダウン・移動速度を判定する処理';
@@ -55,7 +56,7 @@ test('Investigate and Quickstart purpose clicks preserve their preset id through
   assert.match(ui, /rememberQuery\(preset, app\);\s*runInvestigation\(app, preset\);/);
   assert.match(ui, /goalPresetButton\(preset, [^\n]+\(\) => runInvestigation\(app, preset\)\)/);
   assert.match(ui, /compileGoal\(investigation\.query, \{ presetId: investigation\.id \}\)/);
-  assert.match(ui, /onClick: \(\) => \{ input\.value = item\.query; runInvestigation\(app, item\); \}/);
+  assert.match(ui, /onClick: \(\) => \{ setInvestigationInput\(item\.query, item\.id \? item : null\); runInvestigation\(app, item\); \}/);
 });
 
 test('fixed gameplay operations are independent of translated button text', () => {
@@ -131,15 +132,47 @@ test('quoted field identifiers preserve exact spelling without substring matches
 
 test('quoted names respect Unicode identifier boundaries and canonical NFC/NFD equivalence', () => {
   const cal = compileGoal('"calibration"').goal;
-  for (const bad of ['precalibration', 'écalibration', 'calibrationé', 'calibrationéProbe']) {
+  for (const bad of ['precalibration', 'écalibration', 'calibrationé', 'calibrationéProbe', 'calibration\u20DDProbe']) {
+    assert.equal(matchText(cal, bad), null, bad);
     assert.equal(matchName(cal, bad), null, bad);
     assert.equal(matchField(cal, bad), null, bad);
   }
   assert.ok(matchName(cal, 'calibrationProbe'));
 
   const cafe = compileGoal('“Café”').goal;
-  assert.ok(matchName(cafe, 'Café'));
-  assert.ok(matchName(cafe, 'Cafe\u0301'));
+  for (const good of ['Café', 'Cafe\u0301', 'CaféProbe', 'CaféReading', 'getCaféReading', 'Cafe\u0301Reading']) {
+    assert.ok(matchText(cafe, good), good);
+    assert.ok(matchName(cafe, good), good);
+    assert.ok(matchField(cafe, good), good);
+  }
   assert.ok(matchField(cafe, 'Cafe\u0301')?.exact);
-  assert.equal(matchName(cafe, 'éCafé'), null);
+  for (const bad of ['écafé', 'caféé', 'précafé']) {
+    assert.equal(matchName(cafe, bad), null, bad);
+    assert.equal(matchField(cafe, bad), null, bad);
+  }
+
+  const program = {
+    functionsReferencing: () => [{ addr: 0x1000n, site: 0x1010n, kind: 'adrp' }],
+    functionStartOf: a => a,
+    functionRange: () => ({ start: 0x1000n, end: 0x1020n }),
+    calleesOf: () => [],
+    callersOf: () => [],
+    callCountOf: () => 0,
+    statsOf: () => ({ total: 10 }),
+  };
+  const rankedCal = rankCandidates({
+    goal: cal,
+    strings: [{ addr: 0x100n, text: '{calibration}' }],
+    program,
+    symbols: { addrs: [], names: [] },
+  });
+  assert.equal(rankedCal.candidates.length, 1);
+
+  const rankedCafe = rankCandidates({
+    goal: cafe,
+    strings: [{ addr: 0x100n, text: 'Cafe\u0301' }],
+    program,
+    symbols: { addrs: [], names: [] },
+  });
+  assert.equal(rankedCafe.candidates.length, 1);
 });
