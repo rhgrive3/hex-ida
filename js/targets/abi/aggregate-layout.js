@@ -379,6 +379,7 @@ function canonicalAggregateLayoutWithAlign(parameter, depth = 0) {
         effectiveMemberAlign = subRes.maxMemberAlignment;
       }
     }
+    if (effectiveMemberAlign > 0 && byteOffset % effectiveMemberAlign !== 0) return null;
     if (effectiveMemberAlign > maxMemberAlignment) {
       maxMemberAlignment = effectiveMemberAlign;
     }
