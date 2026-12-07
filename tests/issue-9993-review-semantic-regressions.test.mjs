@@ -175,3 +175,15 @@ test('C11 header conditions select only proven branches and disclose unresolved 
   assert.deepEqual(parsed.functions.map(fn => fn.name), ['keep1', 'keep2', 'keep3', 'possible1', 'possible2']);
   assert.ok(parsed.diagnostics.some(d => /Unresolved preprocessor condition/.test(d.message)));
 });
+
+test('preprocessing retains both branches when suffixless integers require unsigned semantics', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const parsed = parseLocalTypesHeader([
+    '#if 0xffffffffffffffff > -1', 'int possible1(void);', '#else', 'int possible2(void);', '#endif',
+    '#if 0xffffffffffffffff == -1', 'int possible3(void);', '#else', 'int possible4(void);', '#endif',
+    '#if 0x7f > -1', 'int keep(void);', '#else', 'int discard(void);', '#endif',
+    '#if (1 << 63) > 0', 'int possible5(void);', '#else', 'int possible6(void);', '#endif',
+  ].join('\n'));
+  assert.deepEqual(parsed.functions.map(fn => fn.name), ['possible1','possible2','possible3','possible4','keep','possible5','possible6']);
+  assert.equal(parsed.diagnostics.filter(d => /Unresolved preprocessor condition/.test(d.message)).length, 3);
+});

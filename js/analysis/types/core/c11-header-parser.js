@@ -114,7 +114,15 @@ const BUILTIN_PRIMITIVES = new Map([
 // ---------------------------------------------------------------------------
 // Safe 64-bit BigInt integer constant expression evaluator with recursion cap
 // ---------------------------------------------------------------------------
-export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
+export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signedPreprocessor = false) {
+  // Preprocessor arithmetic uses intmax_t/uintmax_t. Until unsigned
+  // promotions are modeled, reject any value outside signed intmax_t.
+  const bounded = v => {
+    if (signedPreprocessor && (v < -(1n << 63n) || v >= (1n << 63n))) {
+      throw new Error('unsupported preprocessor integer range');
+    }
+    return assertBoundedBigInt(v);
+  };
   if (!exprStr || typeof exprStr !== 'string') return null;
   const tokens = [];
   let i = 0;
@@ -253,8 +261,8 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
     while (peek()?.value === '<<' || peek()?.value === '>>') {
       const op = consume().value;
       const right = parseAdd(depth);
-      if (right < 0n || right > 128n) throw new Error('shift out of range');
-      left = assertBoundedBigInt(op === '<<' ? (left << right) : (left >> right));
+      if (right < 0n || right > 128n || (signedPreprocessor && (right >= 64n || left < 0n))) throw new Error('shift out of range');
+      left = bounded(op === '<<' ? (left << right) : (left >> right));
     }
     return left;
   }
@@ -263,7 +271,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
     while (peek()?.value === '+' || peek()?.value === '-') {
       const op = consume().value;
       const right = parseMul(depth);
-      left = assertBoundedBigInt(op === '+' ? left + right : left - right);
+      left = bounded(op === '+' ? left + right : left - right);
     }
     return left;
   }
@@ -272,7 +280,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
     while (peek()?.value === '*' || peek()?.value === '/' || peek()?.value === '%') {
       const op = consume().value;
       const right = parseUnary(depth);
-      if (op === '*') left = assertBoundedBigInt(left * right);
+      if (op === '*') left = bounded(left * right);
       else if (op === '/') left = right === 0n ? 0n : left / right;
       else left = right === 0n ? 0n : left % right;
     }
@@ -283,7 +291,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
     const t = peek();
     if (!t) throw new Error('unexpected end');
     if (t.value === '+') { consume(); return parseUnary(depth + 1); }
-    if (t.value === '-') { consume(); return -parseUnary(depth + 1); }
+    if (t.value === '-') { consume(); const v = -parseUnary(depth + 1); return signedPreprocessor ? bounded(v) : v; }
     if (t.value === '~') { consume(); return ~parseUnary(depth + 1); }
     if (t.value === '!') { consume(); return parseUnary(depth + 1) === 0n ? 1n : 0n; }
     if (t.value === '(') {
@@ -293,7 +301,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
       consume();
       return v;
     }
-    if (t.type === 'num') { consume(); return t.value; }
+    if (t.type === 'num') { consume(); return signedPreprocessor ? bounded(t.value) : t.value; }
     throw new Error('bad token');
   }
 
@@ -400,7 +408,7 @@ export function preprocessC11Header(source) {
       // Do not choose a branch on those unsupported cases.
       if (/\b(?:0[xX][\da-fA-F]+|0[bB][01]+|\d+)[uUlL]+\b/.test(expanded) ||
           /\/|%/.test(expanded)) return null;
-      const v = evalIntExpr(expanded, new Map());
+      const v = evalIntExpr(expanded, new Map(), PARSER_MAX_DEPTH, true);
       return v === null ? null : v !== 0 && v !== 0n;
     } catch { return null; }
   };
