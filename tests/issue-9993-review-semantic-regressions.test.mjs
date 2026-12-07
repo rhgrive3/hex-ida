@@ -394,6 +394,8 @@ test('AAPCS64 and Darwin HFA stack spills inherit member-derived over-alignment 
   assert.equal(darwin32.partial, true);
   assert.equal(darwin32.arguments[17].location, 'unknown');
   assert.equal(darwin32.arguments[17].reason, 'darwin-arm64-stack-overalignment-not-proven');
+});
+
 test('recognizeWithKnowledgeDB normalizes empty, NaN, and whitespace entity IDs via fallback', async () => {
   const { recognizeWithKnowledgeDB } = await import('../js/knowledge/phase12-recognition.js');
   const db = {
