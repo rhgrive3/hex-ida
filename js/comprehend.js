@@ -843,7 +843,8 @@ export function comprehend(o) {
     }
   }
 
-  const formula = labels.length ? matchFormulas(steps, labels, vg, o.onFormulaEvidence) : null;
+  const formula = labels.length ? matchFormulas(steps, labels, vg,
+    /** @type {{onFormulaEvidence?: (snapshot: object) => void}} */ (o).onFormulaEvidence) : null;
   const ret = returnValue(model, vg);
   const writes = externalWrites(vg);
 
