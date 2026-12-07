@@ -177,12 +177,12 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
       continue;
     }
     const two = s.slice(i, i + 2);
-    if (two === '<<' || two === '>>') {
+    if (['<<', '>>', '<=', '>=', '==', '!=', '&&', '||'].includes(two)) {
       tokens.push({ type: 'op', value: two });
       i += 2;
       continue;
     }
-    if ('+-*/%&|^~()'.includes(ch)) {
+    if ('+-*/%&|^~()!<>'.includes(ch)) {
       tokens.push({ type: 'op', value: ch });
       i++;
       continue;
@@ -195,6 +195,24 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
   const peek = () => tokens[pos] || null;
   const consume = () => tokens[pos++];
 
+  function parseLogicalOr(depth) {
+    let left = parseLogicalAnd(depth);
+    while (peek()?.value === '||') {
+      consume();
+      const right = parseLogicalAnd(depth);
+      left = left !== 0n || right !== 0n ? 1n : 0n;
+    }
+    return left;
+  }
+  function parseLogicalAnd(depth) {
+    let left = parseBitOr(depth);
+    while (peek()?.value === '&&') {
+      consume();
+      const right = parseBitOr(depth);
+      left = left !== 0n && right !== 0n ? 1n : 0n;
+    }
+    return left;
+  }
   function parseBitOr(depth) {
     if (depth > maxDepth) throw new Error('expr max depth exceeded');
     let left = parseBitXor(depth);
@@ -207,8 +225,27 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
     return left;
   }
   function parseBitAnd(depth) {
+    let left = parseEquality(depth);
+    while (peek()?.value === '&') { consume(); left = left & parseEquality(depth); }
+    return left;
+  }
+  function parseEquality(depth) {
+    let left = parseRelational(depth);
+    while (peek()?.value === '==' || peek()?.value === '!=') {
+      const op = consume().value;
+      const right = parseRelational(depth);
+      left = (op === '==' ? left === right : left !== right) ? 1n : 0n;
+    }
+    return left;
+  }
+  function parseRelational(depth) {
     let left = parseShift(depth);
-    while (peek()?.value === '&') { consume(); left = left & parseShift(depth); }
+    while (['<', '<=', '>', '>='].includes(peek()?.value)) {
+      const op = consume().value;
+      const right = parseShift(depth);
+      left = (op === '<' ? left < right : op === '<=' ? left <= right :
+        op === '>' ? left > right : left >= right) ? 1n : 0n;
+    }
     return left;
   }
   function parseShift(depth) {
@@ -248,9 +285,10 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
     if (t.value === '+') { consume(); return parseUnary(depth + 1); }
     if (t.value === '-') { consume(); return -parseUnary(depth + 1); }
     if (t.value === '~') { consume(); return ~parseUnary(depth + 1); }
+    if (t.value === '!') { consume(); return parseUnary(depth + 1) === 0n ? 1n : 0n; }
     if (t.value === '(') {
       consume();
-      const v = parseBitOr(depth + 1);
+      const v = parseLogicalOr(depth + 1);
       if (peek()?.value !== ')') throw new Error('unclosed paren');
       consume();
       return v;
@@ -260,7 +298,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH) {
   }
 
   try {
-    const res = parseBitOr(0);
+    const res = parseLogicalOr(0);
     if (pos !== tokens.length) return null;
     if (res >= MIN_SAFE_BIGINT && res <= MAX_SAFE_BIGINT) {
       return Number(res);
@@ -321,13 +359,59 @@ export function preprocessC11Header(source) {
   const defines = new Map();
   const includes = [];
   const outLines = [];
-  const definedMacros = new Set(defines.keys());
+  const definedMacros = new Set();
+  const macroBodies = new Map();
+  const uncertainMacros = new Set();
+  const diagnostics = [];
   const condStack = [];
   const isCondActive = () => condStack.length === 0 || condStack[condStack.length - 1].active;
+  const isCondUncertain = () => condStack.some(frame => frame.active && frame.uncertain);
+  const macroDefined = name => uncertainMacros.has(name) ? null : definedMacros.has(name);
+  // Expand object-like macros at use time, retaining their token precedence.
+  // Unsupported expansion/expressions stay unknown; neither branch is
+  // certified as selected in that case.
   const evalIfCond = (expr) => {
-    const v = evalIntExpr(expr, defines);
-    if (v === null) return true;
-    return v !== 0 && v !== 0n;
+    const expanding = new Set();
+    let budget = 16384;
+    const expand = (input, depth = 0) => {
+      if (depth > PARSER_MAX_DEPTH || (budget -= input.length) < 0) throw new Error('macro expansion limit');
+      const token = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\bdefined\b(?:\s*\(\s*([A-Za-z_]\w*)\s*\)|\s+([A-Za-z_]\w*))|\b(?:0[xX][\da-fA-F]+|0[bB][01]+|\d+)[uUlL]*\b|[A-Za-z_]\w*/g;
+      return input.replace(token, (word, paren, bare) => {
+        const name = paren || bare;
+        if (name) {
+          const defined = macroDefined(name);
+          if (defined === null) throw new Error('unknown macro definition');
+          return defined ? '1' : '0';
+        }
+        if (!/^[A-Za-z_]/.test(word)) return word;
+        if (word === 'defined' || uncertainMacros.has(word) || expanding.has(word))
+          throw new Error('unsupported macro');
+        if (!macroBodies.has(word)) return '0';
+        expanding.add(word);
+        const replacement = expand(macroBodies.get(word), depth + 1);
+        expanding.delete(word);
+        return ' ' + replacement + ' ';
+      });
+    };
+    try {
+      const expanded = expand(expr);
+      // This bounded integer evaluator does not model target-dependent
+      // unsigned promotions or conditional/function-like macro expressions.
+      // Do not choose a branch on those unsupported cases.
+      if (/\b(?:0[xX][\da-fA-F]+|0[bB][01]+|\d+)[uUlL]+\b/.test(expanded) ||
+          /\/|%/.test(expanded)) return null;
+      const v = evalIntExpr(expanded, new Map());
+      return v === null ? null : v !== 0 && v !== 0n;
+    } catch { return null; }
+  };
+  const markUnknown = line => diagnostics.push({ line, message: 'Unresolved preprocessor condition; retaining possible declarations' });
+  const pushCondition = (cond, line) => {
+    const parentActive = isCondActive();
+    const parentUncertain = isCondUncertain();
+    if (parentActive && cond === null) markUnknown(line);
+    condStack.push({ parentActive, parentUncertain,
+      active:parentActive && cond !== false, uncertain:parentUncertain || cond === null,
+      branchTaken:cond === true, maybeTaken:cond === null });
   };
 
   for (let ln = 0; ln < rawLines.length; ln++) {
@@ -343,25 +427,20 @@ export function preprocessC11Header(source) {
 
     const ifMatch = /^#\s*if\b(.*)$/.exec(trim);
     if (ifMatch) {
-      const parentActive = isCondActive();
-      const cond = parentActive ? evalIfCond(ifMatch[1].trim()) : false;
-      condStack.push({ parentActive, active: parentActive && cond, branchTaken: cond });
+      pushCondition(isCondActive() ? evalIfCond(ifMatch[1].trim()) : false, ln + 1);
       outLines.push('');
       continue;
     }
     const ifdefMatch = /^#\s*ifdef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
     if (ifdefMatch) {
-      const parentActive = isCondActive();
-      const cond = definedMacros.has(ifdefMatch[1]) || defines.has(ifdefMatch[1]);
-      condStack.push({ parentActive, active: parentActive && cond, branchTaken: cond });
+      pushCondition(macroDefined(ifdefMatch[1]), ln + 1);
       outLines.push('');
       continue;
     }
     const ifndefMatch = /^#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
     if (ifndefMatch) {
-      const parentActive = isCondActive();
-      const cond = !(definedMacros.has(ifndefMatch[1]) || defines.has(ifndefMatch[1]));
-      condStack.push({ parentActive, active: parentActive && cond, branchTaken: cond });
+      const defined = macroDefined(ifndefMatch[1]);
+      pushCondition(defined === null ? null : !defined, ln + 1);
       outLines.push('');
       continue;
     }
@@ -373,8 +452,11 @@ export function preprocessC11Header(source) {
           top.active = false;
         } else {
           const cond = evalIfCond(elifMatch[1].trim());
-          top.active = cond;
-          if (cond) top.branchTaken = true;
+          if (cond === null) markUnknown(ln + 1);
+          top.active = cond !== false;
+          top.uncertain = top.parentUncertain || top.maybeTaken || cond === null;
+          if (cond === true) top.branchTaken = true;
+          if (cond === null) top.maybeTaken = true;
         }
       }
       outLines.push('');
@@ -384,6 +466,7 @@ export function preprocessC11Header(source) {
       if (condStack.length > 0) {
         const top = condStack[condStack.length - 1];
         top.active = top.parentActive && !top.branchTaken;
+        top.uncertain = top.parentUncertain || top.maybeTaken;
         top.branchTaken = true;
       }
       outLines.push('');
@@ -408,21 +491,39 @@ export function preprocessC11Header(source) {
 
     const undefMatch = /^#\s*undef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
     if (undefMatch) {
-      definedMacros.delete(undefMatch[1]);
-      defines.delete(undefMatch[1]);
+      const name = undefMatch[1];
+      if (isCondUncertain()) uncertainMacros.add(name);
+      else uncertainMacros.delete(name);
+      definedMacros.delete(name);
+      macroBodies.delete(name);
+      defines.delete(name);
       outLines.push('');
       continue;
     }
     const fnMacroMatch = /^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\(/.exec(trim);
     if (fnMacroMatch) {
-      definedMacros.add(fnMacroMatch[1]);
+      const name = fnMacroMatch[1];
+      defines.delete(name);
+      macroBodies.delete(name);
+      if (isCondUncertain()) uncertainMacros.add(name);
+      else { uncertainMacros.delete(name); definedMacros.add(name); }
+      outLines.push('');
       continue;
     }
     const defMatch = /^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.*))?$/.exec(trim);
     if (defMatch) {
       const name = defMatch[1];
       const rhs = (defMatch[2] || '').trim();
+      defines.delete(name);
+      macroBodies.delete(name);
+      if (isCondUncertain()) {
+        uncertainMacros.add(name);
+        outLines.push('');
+        continue;
+      }
+      uncertainMacros.delete(name);
       definedMacros.add(name);
+      macroBodies.set(name, rhs);
       if (rhs) {
         const val = evalIntExpr(rhs, defines);
         if (val !== null) {
@@ -435,6 +536,10 @@ export function preprocessC11Header(source) {
 
     const packMatch = /^#\s*pragma\s+pack\s*\(([^)]*)\)/.exec(trim);
     if (packMatch) {
+      if (isCondUncertain()) {
+        outLines.push('');
+        continue;
+      }
       const arg = packMatch[1].trim();
       const pushIdentNum = /^push\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(\d+)$/.exec(arg);
       const pushNum = /^push\s*,\s*(\d+)$/.exec(arg);
@@ -475,6 +580,7 @@ export function preprocessC11Header(source) {
     code: outLines.join('\n'),
     defines,
     includes,
+    diagnostics,
   };
 }
 
@@ -566,7 +672,7 @@ const TYPE_SPEC_KEYWORDS = new Set([
 export function parseLocalTypesHeader(source, options = {}) {
   const abi = { ...DEFAULT_ABI_ADAPTER, ...(options.abi || {}), ...(options.abiAdapter || {}) };
   const maxDepth = options.maxDepth ?? PARSER_MAX_DEPTH;
-  const { code, defines, includes } = preprocessC11Header(source);
+  const { code, defines, includes, diagnostics:preprocessorDiagnostics } = preprocessC11Header(source);
   const tokens = tokenizeC11(code);
 
   const structs = new Map();
@@ -575,7 +681,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   const typedefs = new Map();
   const functions = [];
   const objcClasses = [];
-  const diagnostics = [];
+  const diagnostics = [...preprocessorDiagnostics];
 
   const enumValueEnv = new Map(defines);
   const packStack = [{ pack: 0, label: null }];

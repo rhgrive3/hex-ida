@@ -160,3 +160,18 @@ test('default CFG budget accepts medium linear dominance chains', async () => {
     assert.equal(d.dominators['b'+(n-1)].length,n);
   }
 });
+
+test('C11 header conditions select only proven branches and disclose unresolved conditions', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const header = [
+    '#define FEATURE 1',
+    '#if !defined(FEATURE)', 'int discard1(void);', '#else', 'int keep1(void);', '#endif',
+    '#if 1 == 2', 'int discard2(void);', '#else', 'int keep2(void);', '#endif',
+    '#define VALUE 1+2',
+    '#if VALUE*3 == 7 && !MISSING', 'int keep3(void);', '#else', 'int discard3(void);', '#endif',
+    '#if unsupported(1)', 'int possible1(void);', '#else', 'int possible2(void);', '#endif',
+  ].join('\n');
+  const parsed = parseLocalTypesHeader(header);
+  assert.deepEqual(parsed.functions.map(fn => fn.name), ['keep1', 'keep2', 'keep3', 'possible1', 'possible2']);
+  assert.ok(parsed.diagnostics.some(d => /Unresolved preprocessor condition/.test(d.message)));
+});
