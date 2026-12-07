@@ -44,7 +44,7 @@ test('aggregate evidence does not change matches and excludes strings, widths ot
     assert.deepEqual(matchFormulas(steps, labels, vg, (snapshot, graph) => {
       assert.equal(graph, undefined);
       assert.ok(Object.isFrozen(snapshot) && Object.isFrozen(snapshot.missing) && Object.isFrozen(snapshot.retainedShapes));
-      assert.deepEqual(Object.keys(snapshot), ['missing', 'capped', 'retainedShapes', 'rejectionReasons', 'uncorrelatedDivisions']);
+      assert.deepEqual(Object.keys(snapshot), ['missing', 'capped', 'retainedShapes', 'rejectionReasons', 'carrierKinds', 'uncorrelatedDivisions']);
       assert.throws(() => { snapshot.missing.div = 999; }, TypeError);
       evidence.observe(snapshot);
     }), base);
@@ -61,7 +61,7 @@ test('aggregate evidence does not change matches and excludes strings, widths ot
     assert.deepEqual(JSON.parse(report.slice(report.indexOf('{'))), {
       failingSamples: 1, cappedSamples: 0, missing: { mul: 0, div: 1 },
       retainedShapes: { 'arithmetic-shift:64': 1, 'shift-of-product:64': 1, 'signed-high:64': 1, 'multiply:32': 1 },
-      rejectionReasons: {}, uncorrelatedDivisions: 1,
+      rejectionReasons: {}, carrierKinds: {}, uncorrelatedDivisions: 1,
     });
     return report;
   };
@@ -146,6 +146,7 @@ test('rejection counters correlate only still-missing divisors and never print s
     assert.deepEqual(aggregate.rejectionReasons, correlated
       ? { 'uncorrected-signed-floor': 1, 'correction-width-identity': 1 } : {});
     assert.equal(aggregate.uncorrelatedDivisions, correlated ? 0 : 1);
+    assert.deepEqual(aggregate.carrierKinds, correlated ? { 'opaque/effectful': 1 } : {});
     return row;
   };
   assert.equal(exercise(19n, 'PRIVATE-A', 748320951n), exercise(27n, 'PRIVATE-B', 928540228n));
@@ -193,4 +194,47 @@ test('quotient-sign correction cannot reinterpret signed divisor bits as a large
   assert.equal(corrected.op, 'add');
   assert.equal(7n / BigInt.asIntN(64, negativeDivisorBits.v), -7n);
   assert.equal(-7n + (BigInt.asUintN(64, -7n) >> 63n), -6n);
+});
+
+test('correlated carrier hints use only fixed categories', () => {
+  const arg = { k: 'arg', n: 0 };
+  const syntheticLoad = { k: 'mem', size: 8, base: regNode('PRIVATE-POINTER') };
+  const pinned = { ...regNode('PRIVATE-CARRIER'), prevDef: syntheticLoad,
+    highProductSnapshot: true, highProductPinnedCarrier: true };
+  const cases = [
+    [pinned, 'pinned-direct'],
+    [bin('and', arg, constNode(255n), 64), 'known-nonnegative-pure'],
+    [bin('add', arg, constNode(3n), 64), 'other-pure'],
+    [syntheticLoad, 'opaque/effectful'],
+  ];
+  const p = 1n << 65n, d = 13n;
+  for (const [carrier, kind] of cases) {
+    const high = bin('smulh', carrier, constNode((p + d - 1n) / d), 64);
+    const raw = bin('sar', high, constNode(1n), 64);
+    const evidence = createFormulaEvidence();
+    assert.equal(matchFormulas([], [{ text: 'PRIVATE-DESCRIPTION ÷ 13' }],
+      { defs: new Map([[0, { raw }]]) }, evidence.observe), null);
+    const report = evidence.report();
+    assert.doesNotMatch(report, /PRIVATE|13\b|255\b/);
+    const summary = JSON.parse(report.split('] ')[1]);
+    assert.deepEqual(summary.rejectionReasons, { 'rounding-bound': 1 });
+    assert.deepEqual(summary.carrierKinds, { [kind]: 1 });
+  }
+});
+
+test('correlation declines malformed recursive extension chains before normalizer calls', () => {
+  const c = { k: 'un', op: 'uxt32' };
+  c.a = c;
+  const magic = constNode(0x1af286bca1af286cn);
+  const malformedHigh = bin('smulh', c, magic, 64);
+  const raw = bin('sar', malformedHigh, constNode(1n), 64);
+  const normalHigh = bin('smulh', { k: 'arg', n: 0 }, magic, 64);
+  const normalAsr = bin('sar', normalHigh, constNode(1n), 64);
+  const malformedSign = bin('shr', c, constNode(63n), 64);
+  const addition = { k: 'bin', op: 'add', a: normalAsr, b: malformedSign, bits: 64 };
+  const evidence = createFormulaEvidence();
+  assert.equal(matchFormulas([], [{ text: 'synthetic ÷ 19' }], { defs: new Map([[0, { raw, addition }]]) }, evidence.observe), null);
+  const summary = JSON.parse(evidence.report().split('] ')[1]);
+  assert.deepEqual(summary.rejectionReasons, {});
+  assert.equal(summary.uncorrelatedDivisions, 1);
 });

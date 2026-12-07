@@ -1150,6 +1150,11 @@ export function buildValues(model, opts) {
         snapshot.clobberedReg = dst;
         snapshot.highProductSnapshot = true;
         if (effects.size) {
+          // Only the direct, exact definition can answer both parts of a
+          // biased quotient. More complex pinned DAGs need separate proof.
+          if ((value.k === 'mem' && value.size === 8) || value.k === 'call') {
+            snapshot.highProductPinnedCarrier = true;
+          }
           highProductPinnedDefs.add(value);
           for (const producer of effects) highProductPinnedDefs.add(producer);
           retained.push([key, snapshot]);
@@ -1622,6 +1627,22 @@ function plainIntegerLeaf(n) {
     !n.prevDef && !n.cutDef && !n.clobberedReg && !n.highProductSnapshot;
 }
 
+function stableSignedDividend(n) {
+  return plainIntegerLeaf(n) || (n?.k === 'reg' && n.highProductSnapshot &&
+    n.highProductPinnedCarrier && !n.cutDef);
+}
+
+function stableNonnegativeSignedDividend(n) {
+  if (n?.k !== 'bin' || (n.bits || 64) !== 64) return false;
+  const stableInput = x => x?.k === 'arg' && plainIntegerLeaf(x);
+  const a = constOf(n.a), b = constOf(n.b);
+  const maskOK = mask => mask != null && mask >= 0n && mask <= 0x7fffffffffffffffn;
+  // A 64-bit AND with a cleared top bit, or a nonzero full-width
+  // logical right shift, is nonnegative without inspecting the argument.
+  if (n.op === 'and') return (stableInput(n.a) && maskOK(b)) || (stableInput(n.b) && maskOK(a));
+  return n.op === 'shr' && stableInput(n.a) && b != null && b >= 1n && b <= 63n;
+}
+
 /** 符号直しの付かない、素の「掛けてずらす」割り算。 */
 function soloMagic(n) {
   if (!n || n.k !== 'bin') return null;
@@ -1638,7 +1659,8 @@ function soloMagic(n) {
       if (!plainIntegerLeaf(stripPatternUxt32(hi.n.a))) return null;
       return asMagicDivision(u.inner, u.shift, 'sdiv');
     }
-    if (!plainIntegerLeaf(hi.n)) return null;
+    if (stableNonnegativeSignedDividend(hi.n)) return asMagicDivision(u.inner, u.shift, 'sdiv');
+    if (!stableSignedDividend(hi.n)) return null;
     const div = asMagicDivision(u.inner, u.shift, 'sdiv');
     if (!div) return null;
     // The proven reciprocal rounds down one more than truncation on every
@@ -1653,6 +1675,45 @@ function soloMagic(n) {
   if (u.inner.op === 'smulh' || (u.inner.op === 'add' &&
       (u.inner.a?.op === 'smulh' || u.inner.b?.op === 'smulh'))) return null;
   return asMagicDivision(u.inner, u.shift, 'udiv');
+}
+
+function boundedDiagnosticExtensions(n, all = false) {
+  let current = n, steps = 0;
+  while (current?.k === 'un' && (all ? /^(sxt|uxt)/.test(current.op) : current.op === 'uxt32')) {
+    if (steps++ >= MAX_NODES) return null;
+    current = current.a;
+  }
+  return current;
+}
+
+// Diagnostic classes describe retained expression shape, not permission
+// to evaluate a derived operand twice or to change its C arithmetic.
+function signedDivisionCarrierKind(n) {
+  if (n?.k === 'reg' && n.highProductSnapshot && n.highProductPinnedCarrier) return 'pinned-direct';
+  if (stableNonnegativeSignedDividend(n) || (n?.k === 'un' && n.op === 'uxt32' &&
+      plainIntegerLeaf(boundedDiagnosticExtensions(n.a)))) return 'known-nonnegative-pure';
+  const done = new Set(), active = new Set();
+  const isPure = x => {
+    if (!x || active.has(x) || x.prevDef || x.cutDef || x.clobberedReg) return false;
+    if (done.has(x)) return true;
+    if (done.size + active.size >= 32) return false;
+    if (x.k === 'const' || (x.k === 'arg' && plainIntegerLeaf(x))) {
+      done.add(x);
+      return true;
+    }
+    active.add(x);
+    let ok = false;
+    if (x.k === 'bin' && (x.bits || 64) === 64 &&
+        ['add', 'sub', 'mul', 'and', 'or', 'xor', 'shl', 'shr', 'sar'].includes(x.op)) {
+      ok = isPure(x.a) && isPure(x.b);
+    } else if (x.k === 'un' && ['sxt8', 'sxt16', 'sxt32', 'uxt8', 'uxt16', 'uxt32'].includes(x.op)) {
+      ok = isPure(x.a);
+    }
+    active.delete(x);
+    if (ok) done.add(x);
+    return ok;
+  };
+  return isPure(n) ? 'other-pure' : 'opaque/effectful';
 }
 
 // Optional diagnostic only: compare the historical direct signed shape on the
@@ -1671,22 +1732,22 @@ export function diagnoseDirectSignedDivision(n) {
   const roundOK = candidate => asMagicDivision(candidate.inner, candidate.shift, 'sdiv') != null;
   if (n.op === 'sar') {
     const d = oldCandidate(n);
-    if (!d || soloMagic(n)) return null;
+    if (!d || !boundedDiagnosticExtensions(d.high.n) || soloMagic(n)) return null;
     const reason = !roundOK(d) ? 'rounding-bound'
       : d.high.n?.op === 'uxt32' ? 'nonnegative-derived'
       : 'uncorrected-signed-floor';
-    return { divisor: d.divisor, reason };
+    return { divisor: d.divisor, reason, carrierKind: signedDivisionCarrierKind(d.high.n) };
   }
   if (n.op === 'add') {
-    if (signFix(n.a, n.b, n.bits) || signFix(n.b, n.a, n.bits)) return null;
     for (const [rawShifted, rawSign] of [[n.a, n.b], [n.b, n.a]]) {
-      const shifted = stripPatternUxt32(rawShifted), sign = stripPatternUxt32(rawSign);
+      const shifted = boundedDiagnosticExtensions(rawShifted), sign = boundedDiagnosticExtensions(rawSign);
       const d = oldCandidate(shifted);
       if (!d || sign?.k !== 'bin' || sign.op !== 'shr' ||
           ![31n, 63n].includes(constOf(sign.b)) ||
-          !same(dropSignExt(d.inner), dropSignExt(sign.a))) continue;
+          !same(d.inner, boundedDiagnosticExtensions(sign.a, true)) ||
+          signFix(rawShifted, rawSign, n.bits)) continue;
       const reason = roundOK(d) ? 'correction-width-identity' : 'rounding-bound';
-      return { divisor: d.divisor, reason };
+      return { divisor: d.divisor, reason, carrierKind: signedDivisionCarrierKind(d.high.n) };
     }
   }
   return null;
@@ -1700,6 +1761,16 @@ function stripPatternUxt32(n) {
 
 /** `(X >> s) + (X >>> 63)` の形なら、X を割り算として読み直す。 */
 function signFix(shifted, signBit, addBits) {
+  // These exact full-width subjects all have zero sign bit after a
+  // proved nonnegative dividend divided by a positive signed literal.
+  if ((addBits || 64) === 64 && shifted?.k === 'bin' && shifted.op === 'sdiv' &&
+      (shifted.bits || 64) === 64 && stableNonnegativeSignedDividend(shifted.a) &&
+      (constOf(shifted.b) || 0n) > 0n && constOf(shifted.b) <= 0x7fffffffffffffffn &&
+      signBit?.k === 'bin' && signBit.op === 'shr' && (signBit.bits || 64) === 64 &&
+      constOf(signBit.b) === 63n) {
+    const high = directPositiveSignedHigh(signBit.a);
+    if (signBit.a === shifted || signBit.a === shifted.a || high?.n === shifted.a) return shifted;
+  }
   // A normalized full-width signed floor quotient already contains the
   // negative adjustment. Cancel it only for the same captured sign bit.
   if ((addBits || 64) === 64 && shifted?.k === 'bin' && shifted.op === 'sub' &&
@@ -1707,7 +1778,7 @@ function signFix(shifted, signBit, addBits) {
       (signBit.bits || 64) === 64 && constOf(signBit.b) === 63n) {
     const div = shifted.a, bias = shifted.b, d = constOf(shifted.a?.b);
     if (div?.k === 'bin' && div.op === 'sdiv' && (div.bits || 64) === 64 &&
-        d != null && d >= 2n && d <= 0x7fffffffffffffffn && plainIntegerLeaf(div.a) &&
+        d != null && d >= 2n && d <= 0x7fffffffffffffffn && stableSignedDividend(div.a) &&
         bias?.k === 'bin' && bias.op === 'shr' && (bias.bits || 64) === 64 &&
         bias.a === div.a && constOf(bias.b) === 63n) {
       const highWithSameSign = directPositiveSignedHigh(signBit.a);

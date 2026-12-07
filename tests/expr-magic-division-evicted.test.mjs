@@ -600,3 +600,71 @@ test('signed-floor normalization retains W narrowing and the original value acro
   assert.equal(floor, -2n);
   assert.equal(n / 19n, -1n);
 });
+
+test('biased floor uses the existing exact full-width load pin before stores and across carrier kills', () => {
+  const start = ['ldr x8, [x23]', ...SIGNED_19];
+  const high = 'smulh x23, x8, x9', asr = 'asr x26, x23, #1';
+  const c = lines => decompiledText(decompileLegacy(modelOf([...lines, 'ret']),
+    { addr: 0x100000n, name: 'synthetic_pinned_operand' }));
+  const once = code => assert.equal((code.match(/\*\(uint64\s*\*\)\(x23\)/g) || []).length, 1, code);
+  const beforeStore = c([...start, high, 'str x20, [x19]', 'asr x0, x23, #1']);
+  once(beforeStore);
+  assert.match(beforeStore, /x8 = \*\(uint64 \*\)\(x23\);\s*\*\(uint64 \*\)\(x19\) = x20;\s*return .*\/ 19\b.*-.*>> 63\b/, beforeStore);
+  const alreadySealed = c([...start, 'str x20, [x19]', high, 'asr x0, x23, #1']);
+  once(alreadySealed);
+  assert.doesNotMatch(alreadySealed, /\/ 19\b/, alreadySealed);
+
+  for (const [write, marker] of [['mov w8, #1', 1], ['mov x8, #109', 109]]) {
+    const before = c([...start, high, write, 'asr x0, x23, #1']);
+    once(before);
+    assert.match(before, /x23 = smulh\(x8_1,/);
+    assert.doesNotMatch(before, /\/ 19\b/, before);
+
+    const after = c([...start, high, asr, write, 'add x0, x26, x8']);
+    once(after);
+    assert.match(after, /x26 = .*x8_1\) \/ 19\b.*x8_1\) >> 63\b.*;/, after);
+    assert.ok(after.includes(`return x26 + ${marker};`), after);
+  }
+  const shared = c([...start, high, asr, 'str x23, [x20]', 'mov x0, x26']);
+  once(shared);
+  assert.match(shared, /x8 = \*\(uint64 \*\)\(x23\);\s*\*\(uint64 \*\)\(x20\) = smulh\(x8,[^;]+;\s*return .*\/ 19\b.*-.*>> 63\b/, shared);
+});
+
+test('an exact direct call carrier is evaluated once before any subsequent call', () => {
+  const prefix = ['mov x0, x23', 'bl #0x100200', ...SIGNED_19, 'smulh x23, x0, x9', 'asr x26, x23, #1'];
+  const lines = [...prefix, 'bl #0x100300', 'mov x0, x26', 'ret'];
+  const code = decompiledText(decompileLegacy(modelOf(lines), { addr: 0x100000n, name: 'synthetic_pin_call' }));
+  assert.equal((code.match(/sub_100200\(/g) || []).length, 1, code);
+  assert.equal((code.match(/sub_100300\(/g) || []).length, 1, code);
+  assert.match(code, /sub_100200\([^;]*;[\s\S]*x26 = .*\/ 19\b.*-.*>> 63\b[^;]*;[\s\S]*sub_100300\(/, code);
+});
+
+test('full-width mask and logical shift prove a nonnegative pure dividend without a repeat', () => {
+  const renderLegacy = (prefix, tail = ['asr x0, x23, #1']) => {
+    const code = decompiledText(decompileLegacy(modelOf([...prefix, ...SIGNED_19, 'smulh x23, x8, x9', ...tail, 'ret']),
+      { addr: 0x100000n, name: 'synthetic_nonnegative_dag' }));
+    return code;
+  };
+  const mask = renderLegacy(['and x8, x0, #0xff']);
+  assert.match(mask, /\(a1 & 255\) \/ 19\b/, mask);
+  assert.doesNotMatch(mask, />> 63\b/, mask);
+  const logical = renderLegacy(['lsr x8, x0, #1']);
+  assert.match(logical, /a1\) >> 1\) \/ 19\b/, logical);
+  const corrected = renderLegacy(['and x8, x0, #0xff'], ['asr x26, x23, #1', 'add x0, x26, x23, lsr #63']);
+  assert.match(corrected, /\(a1 & 255\) \/ 19\b/, corrected);
+  assert.doesNotMatch(corrected, /smulh|>> 63\b/, corrected);
+  for (const prefix of [
+    ['and x8, x0, #0x8000000000000001'],
+    ['add x8, x0, #3'],
+    ['ldr x8, [x0]', 'and x8, x8, #0xff'],
+  ]) {
+    const raw = renderLegacy(prefix);
+    assert.doesNotMatch(raw, /\/ 19\b/, raw);
+  }
+  const m = 0x1af286bca1af286cn, cap = 1n << 63n;
+  for (const x of [-cap, -cap + 1n, -19n, -1n, 0n, 1n, 19n, cap - 1n]) {
+    for (const n of [BigInt.asUintN(64, x) & 255n, BigInt.asUintN(64, x) >> 1n]) {
+      assert.equal((n * m >> 64n) >> 1n, n / 19n);
+    }
+  }
+});

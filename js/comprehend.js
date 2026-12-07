@@ -401,12 +401,15 @@ const countEvidence = (h, k) => { h[k] = (h[k] || 0) + 1; };
 
 function formulaEvidenceSnapshot(missing, missingDivisors, vg) {
   const seen = new Set(), shapes = {};
-  const candidatesByBucket = new Map(), correlated = new Set();
+  const candidatesByBucket = new Map(), carriersByKind = new Map(), correlated = new Set();
   const summary = capped => {
     const rejectionReasons = {};
     for (const reason of [...candidatesByBucket.keys()].sort()) rejectionReasons[reason] = candidatesByBucket.get(reason).size;
+    const carrierKinds = {};
+    for (const kind of [...carriersByKind.keys()].sort()) carrierKinds[kind] = carriersByKind.get(kind).size;
     return Object.freeze({ missing: Object.freeze(missing), capped,
       retainedShapes: Object.freeze(shapes), rejectionReasons: Object.freeze(rejectionReasons),
+      carrierKinds: Object.freeze(carrierKinds),
       uncorrelatedDivisions: missingDivisors.size - correlated.size });
   };
   let rows = 0;
@@ -436,6 +439,9 @@ function formulaEvidenceSnapshot(missing, missingDivisors, vg) {
             const bucket = candidatesByBucket.get(candidate.reason) || new Set();
             bucket.add(candidate.divisor);
             candidatesByBucket.set(candidate.reason, bucket);
+            const carriers = carriersByKind.get(candidate.carrierKind) || new Set();
+            carriers.add(candidate.divisor);
+            carriersByKind.set(candidate.carrierKind, carriers);
             correlated.add(candidate.divisor);
           }
         }
