@@ -180,6 +180,15 @@ def check(subject, po, pd, validated_classes, timeout_s=20, max_visits=70, max_s
         # declared argument registers of the callee (by target id on each path)
         for (idx, (_name, eproto)) in enumerate(subject.externs):
             if eproto is None:
+                # Unknown callee prototype: any argument register may matter.
+                # A difference only here is ABI-ambiguous (see below), never
+                # silently ignored by an `equivalent` result.
+                for r in range(8):
+                    def uarg(st, i=i, r=r):
+                        return st.calls[i].args_x[r] if i < len(st.calls) else z3.BitVecVal(0, 64)
+                    diffs.append(z3.And(_merge(O, tgt, z3.IntVal(-1)) == idx,
+                                        _merge(O, uarg, z3.BitVecVal(0, 64)) != _merge(D, uarg, z3.BitVecVal(0, 64))))
+                    labels.append(f"call{i}.uarg.x{r}")
                 continue
             for f, r, m in abi.arg_masks(eproto):
                 width = m.bit_length()
@@ -211,6 +220,19 @@ def check(subject, po, pd, validated_classes, timeout_s=20, max_visits=70, max_s
     m = sol.model()
     res["kind"] = "nonequivalent-unconfirmed"
     res["differing"] = [lab for lab, d in zip(labels, diffs) if z3.is_true(m.eval(d, model_completion=True))][:6]
+    if res["differing"] and all(".uarg." in lab for lab in res["differing"]):
+        # Retry without the unknown-prototype argument registers: if nothing
+        # else can differ, the arity is the only question -> unknown.
+        sol.pop()
+        sol.push()
+        sol.add(z3.Or(*[d for lab, d in zip(labels, diffs) if ".uarg." not in lab]))
+        r = sol.check()
+        if r != z3.sat:
+            res["kind"] = "unknown"
+            res["reason"] = "unknown-callee-prototype-arguments"
+            return res
+        m = sol.model()
+        res["differing"] = [lab for lab, d in zip(labels, diffs) if z3.is_true(m.eval(d, model_completion=True))][:6]
     if unvalidated:
         res["unvalidatedClasses"] = unvalidated
     if replayer is None:
