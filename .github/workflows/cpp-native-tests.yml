@@ -41,7 +41,7 @@ jobs:
   cpp-native-tests:
     name: Run C++20 native unit tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
         with:
@@ -61,9 +61,11 @@ jobs:
           fi
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           changed="$(git diff --name-only "$BASE_SHA" HEAD)"
-          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|third_party/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)'; then
+          if grep -E '^(cpp/|third_party/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)' <<< "$changed" >/dev/null; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
+            result=$?
+            if [ "$result" -ne 1 ]; then exit "$result"; fi
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "No C++ input changed in this PR; native tests skipped (check reports success)."
           fi
@@ -79,6 +81,7 @@ jobs:
           set -euo pipefail
           pkgs=()
           if ! command -v clang++-18 >/dev/null 2>&1; then pkgs+=(clang-18); fi
+          if ! dpkg-query -W -f='${Status}' libclang-rt-18-dev 2>/dev/null | grep -Fx 'install ok installed' >/dev/null; then pkgs+=(libclang-rt-18-dev); fi
           if ! command -v ccache >/dev/null 2>&1; then pkgs+=(ccache); fi
           if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || ! command -v qemu-aarch64 >/dev/null 2>&1; then
             pkgs+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user)
@@ -110,7 +113,17 @@ jobs:
           restore-keys: |
             hex-ccache-native-ubuntu24-llvm18-
 
+      - name: Restore read-only sanitize ccache (PR)
+        if: steps.changes.outputs.run == 'true' && github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/sanitize-ccache
+          key: hex-ccache-sanitize-ubuntu24-llvm18-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          restore-keys: |
+            hex-ccache-sanitize-ubuntu24-llvm18-
+
       - name: Run C++ native test suite
+        id: native
         if: steps.changes.outputs.run == 'true'
         env:
           CXX: clang++-18
@@ -126,12 +139,13 @@ jobs:
       # dedicated `cpp-native-tests-sanitize` job below runs separately to
       # preserve G-RED-FREEZE check names on main.
       - name: Run C++ native test suite with ASan/UBSan (PR consolidated)
-        if: steps.changes.outputs.run == 'true' && github.event_name == 'pull_request'
+        if: ${{ !cancelled() && steps.changes.outputs.run == 'true' && github.event_name == 'pull_request' && (steps.native.outcome == 'success' || steps.native.outcome == 'failure') }}
         env:
           CXX: clang++-18
           HEX_CI_CCACHE: '1'
-          CCACHE_DIR: ${{ runner.temp }}/native-ccache
+          CCACHE_DIR: ${{ runner.temp }}/sanitize-ccache
         run: |
+          mkdir -p "$CCACHE_DIR"
           node scripts/run-cpp-native-tests.mjs --sanitize
           ccache --show-stats || true
 
@@ -155,6 +169,7 @@ jobs:
           set -euo pipefail
           pkgs=()
           if ! command -v clang++-18 >/dev/null 2>&1; then pkgs+=(clang-18); fi
+          if ! dpkg-query -W -f='${Status}' libclang-rt-18-dev 2>/dev/null | grep -Fx 'install ok installed' >/dev/null; then pkgs+=(libclang-rt-18-dev); fi
           if ! command -v ccache >/dev/null 2>&1; then pkgs+=(ccache); fi
           if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || ! command -v qemu-aarch64 >/dev/null 2>&1; then
             pkgs+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user)

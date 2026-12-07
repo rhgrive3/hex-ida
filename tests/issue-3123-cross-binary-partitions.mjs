@@ -51,6 +51,11 @@ assert.match(measure,/Download exact source WASM projection[\s\S]*Verify exact s
 assert.match(aggregate,/Verify source projection proof[\s\S]*Validate all 24 raw partition results/);
 assert.ok(matchesTrigger('cpp/src/decompiler/ir/ir_c_backend.cpp',accuracyTriggerPatterns()),'native source changes require accuracy');
 assert.ok(matchesTrigger('third_party/example.cpp',accuracyTriggerPatterns()),'vendor source changes require accuracy');
+for (const helper of ['tools/ci/compiler-cache.mjs', 'tools/ci/wasm-inventory.mjs']) {
+  assert.ok(matchesTrigger(helper, accuracyTriggerPatterns()), `${helper} changes require accuracy`);
+}
+assert.ok(!matchesTrigger('tools/ci/local-quality-cache.mjs', accuracyTriggerPatterns()),
+  'unrelated CI helpers must not trigger accuracy');
 const keys=resultKeys();
 assert.equal(Object.keys(keys).length,24);
 assert.equal(new Set(Object.values(keys)).size,24);

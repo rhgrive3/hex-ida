@@ -94,8 +94,8 @@ jobs:
           clang++-18 --version
           ccache --version
 
-      - name: Restore read-only quality ccache (PR)
-        if: github.event_name == 'pull_request'
+      - name: Restore read-only quality ccache (non-main-push)
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/quality-ccache
@@ -104,7 +104,7 @@ jobs:
             hex-ccache-quality-ubuntu24-llvm18-
 
       - name: Restore & warm quality ccache (main)
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/quality-ccache

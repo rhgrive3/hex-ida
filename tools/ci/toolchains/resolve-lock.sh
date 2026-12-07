@@ -2,7 +2,7 @@
 set -euo pipefail
 source "$(dirname "$0")/snapshot-apt.sh"
 configure_snapshot "$1" /tmp/hex-apt-ca.pem
-names=(clang-18 lld-18 llvm-18 binaryen qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross ccache ninja-build git build-essential ca-certificates)
+names=(clang-18 libclang-rt-18-dev lld-18 llvm-18 binaryen qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross ccache ninja-build git build-essential ca-certificates)
 packages=()
 for name in "${names[@]}"; do
   version="$(apt-cache policy "$name" | awk '/Candidate:/ {print $2;exit}')"

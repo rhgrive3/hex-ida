@@ -42,6 +42,8 @@ on:
       - 'cpp/**'
       - 'third_party/**'
       - 'scripts/build-wasm.mjs'
+      - 'tools/ci/compiler-cache.mjs'
+      - 'tools/ci/wasm-inventory.mjs'
       - 'package.json'
       - '.github/workflows/cross-binary-accuracy.yml'
 
