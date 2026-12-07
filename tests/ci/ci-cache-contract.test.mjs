@@ -51,3 +51,16 @@ test('shard coverage, deterministic scheduling, serial and infeasible checks',()
   assert.throws(()=>planShards([entries[0],entries[0]],{...opts,maxShardMs:100000}));
   assert.throws(()=>planShards([{id:'bad',p95Ms:0,serial:false}],opts));
 });
+
+test('malicious sparse/accessor arrays cannot influence canonical keys',()=>{
+  let called=0;
+  const a=[1];Object.defineProperty(a,'0',{get(){called++;return 1},enumerable:true});
+  assert.throws(()=>canonical(a));assert.equal(called,0);
+  const b=[1];b[Symbol('hidden')]=1;assert.throws(()=>canonical(b));
+  assert.throws(()=>canonical(Array(3)));
+});
+test('duplicate or reordered test evidence and cross-attempt receipts',()=>{
+  const ids=Array.from({length:10000},(_,i)=>'t'+i);
+  assert.equal(decide({testIds:ids},{passedTestIds:ids.slice().reverse()}).reuse,true);
+  assert.equal(decide({testIds:ids},{passedTestIds:[...ids.slice(1),ids[1]]}).reuse,false);
+});

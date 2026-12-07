@@ -10,8 +10,14 @@ export function canonical(value) {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
   if (typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value,-0)) return JSON.stringify(value);
   if (Array.isArray(value)) {
-    if (Object.keys(value).length !== value.length || !Array.from({length:value.length},(_,i)=>own(value,i)).every(Boolean)) throw Error('invalid array');
-    return '[' + value.map(canonical).join(',') + ']';
+    if (Reflect.ownKeys(value).length !== value.length + 1) throw Error('invalid array');
+    const items=[];
+    for(let i=0;i<value.length;i++){
+      const d=Object.getOwnPropertyDescriptor(value,String(i));
+      if(!d||!own(d,'value')||!d.enumerable)throw Error('invalid array element');
+      items.push(canonical(d.value));
+    }
+    return '['+items.join(',')+']';
   }
   if (!plain(value)) throw Error('noncanonical value');
   const keys = Object.keys(value).sort();
@@ -44,9 +50,13 @@ export function clangKey(hash,{inputBytesDigest,compilerDigest,optionsDigest,env
   return digestRecord(hash,'clang-syntax',fields);
 }
 
-const sameSet = (a,b) => Array.isArray(a) && Array.isArray(b) && a.every(str) && b.every(str) &&
-  new Set(a).size === a.length && new Set(b).size === b.length && a.length === b.length &&
-  a.slice().sort().every((x,i)=>x===b.slice().sort()[i]);
+function sameSet(a,b){
+  if(!Array.isArray(a)||!Array.isArray(b)||a.length!==b.length)return false;
+  const seen=new Set();
+  for(const x of a){if(!str(x)||seen.has(x))return false;seen.add(x);}
+  for(const x of b){if(!str(x)||!seen.delete(x))return false;}
+  return seen.size===0;
+}
 
 // observedRun is supplied by an independent trusted API reader, not by the
 // candidate artifact. This function is advisory until that reader is deployed.
@@ -99,7 +109,8 @@ export function planShards(entries,{slots,queueMs,setupMs,maxShardMs,maxShards=8
       s.ids.push(e.id);s.load+=e.weight;
       if(e.serial)s.serial+=e.p95Ms;else{s.parallel+=e.p95Ms;s.longest=Math.max(s.longest,e.p95Ms);}
     }
-    const times=shards.map(s=>setupMs+s.serial+Math.max(s.longest,Math.ceil(s.parallel/workerCount)));
+    // List scheduling upper bound: W/m + (1-1/m)*longest.
+    const times=shards.map(s=>setupMs+s.serial+Math.ceil(s.parallel/workerCount+s.longest*(1-1/workerCount)));
     if(times.some(t=>t>maxShardMs))continue;
     const waves=Array(Math.min(n,slots)).fill(0);
     for(const t of times.slice().sort((a,b)=>b-a)){
