@@ -719,9 +719,9 @@ test('WO1-Q: new metric extraction cannot compare against an older baseline', as
     functions: [{ idx: 0, stratum: 'tiny' }] };
   const nativeResults = new Map([[0, { idx: 0, status: 0, text: 'int f(void) { return 1; }' }]]);
   const current = await measureCorpus({ corpus, nativeResults, runClang: false });
-  assert.equal(current.measurementVersion, 4);
+  assert.equal(current.measurementVersion, 5);
   assert.equal(compareCorpusReports(current, { ...current }).ok, true);
-  for (const old of [undefined, 1, 2, 3]) {
+  for (const old of [undefined, 1, 2, 3, 4]) {
     const cmp = compareCorpusReports(current, { ...current, measurementVersion: old });
     assert.equal(cmp.ok, false);
     assert.ok(cmp.regressions.some(r => r.metric === 'measurementVersion'));
@@ -906,9 +906,12 @@ test('WO1-Q: checkClangSyntaxC enforces integer-to-pointer conversion policy', (
   const clangBin = process.env.CLANG || 'clang';
   const invalid = 'extern int source(int); void *f(void) { return source(16); }\n';
   const valid = 'extern void *source(int); void *f(void) { return source(16); }\n';
-  const result = checkClangSyntaxC(invalid, { clangBin });
-  assert.equal(result.ok, false);
-  assert.match(result.errorKind, /-Wint-conversion/);
+  const invalidAssign = 'extern int source(int); void f(void **out) { *out = source(16); }\n';
+  for (const code of [invalid, invalidAssign]) {
+    const result = checkClangSyntaxC(code, { clangBin });
+    assert.equal(result.ok, false);
+    assert.match(result.errorKind, /-Wint-conversion/);
+  }
   assert.deepEqual(checkClangSyntaxC(valid, { clangBin }), { ok: true, errorKind: null });
 });
 
