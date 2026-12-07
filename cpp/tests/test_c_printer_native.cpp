@@ -1080,6 +1080,13 @@ static void test_call_extern_math_header_cast_priority_and_custom_ptr() {
     assert(contains(pr_int.text, "return (uint64_t)external_ptr();"));
     assert(check_c_syntax_gnu11(pr_int.text));
 
+    // A pointer-to-narrow result must first convert to pointer-width integer.
+    fn_int.ret_type = CType::u(32u);
+    CPrintResult pr_narrow = print_c_function(arena, fn_int, opts);
+    assert(pr_narrow.ok && !pr_narrow.truncated);
+    assert(contains(pr_narrow.text, "return (uint32_t)(uintptr_t)external_ptr();"));
+    assert(check_c_syntax_gnu11(pr_narrow.text));
+
     CStmt* stmts_ptr[1] = {
         b.make_return(b.make_call("external_u64", nullptr, 0u, CType::u(64u))),
     };
@@ -1093,6 +1100,29 @@ static void test_call_extern_math_header_cast_priority_and_custom_ptr() {
     assert(contains(pr_ptr.text, "extern uint64_t external_u64();\n"));
     assert(contains(pr_ptr.text, "return (void*)external_u64();"));
     assert(check_c_syntax_gnu11(pr_ptr.text));
+
+    CDecl params_narrow[2] = {
+        b.make_decl("p", CType::ptr_to(CType::void_t())),
+        b.make_decl("word", CType::u(32u)),
+    };
+    CStmt* narrow_assigns[] = {
+        b.make_assign(b.make_var("word", CType::u(32u)),
+                      b.make_var("p", CType::ptr_to(CType::void_t()))),
+        b.make_assign(b.make_var("p", CType::ptr_to(CType::void_t())),
+                      b.make_var("word", CType::u(32u))),
+        b.make_return(b.make_var("p", CType::ptr_to(CType::void_t()))),
+    };
+    CFuncAst fn_assign{};
+    fn_assign.name = "narrow_register_copies";
+    fn_assign.ret_type = CType::ptr_to(CType::void_t());
+    fn_assign.params = params_narrow;
+    fn_assign.param_count = 2u;
+    fn_assign.body = b.make_block(narrow_assigns, 3u);
+    CPrintResult pr_assign = print_c_function(arena, fn_assign, opts);
+    assert(pr_assign.ok && !pr_assign.truncated);
+    assert(contains(pr_assign.text, "word = (uint32_t)(uintptr_t)p;"));
+    assert(contains(pr_assign.text, "p = (void*)(uintptr_t)word;"));
+    assert(check_c_syntax_gnu11(pr_assign.text));
 
     // Matching pointer return type must not emit a redundant cast.
     CStmt* stmts_same[1] = {

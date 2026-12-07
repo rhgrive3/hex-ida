@@ -1423,6 +1423,15 @@ class CPrinter {
       emit_ch('(');
       emit_type(dst);
       emit_ch(')');
+      const CType src = printed_type(rhs);
+      // C pointer/integer conversion requires a representable integer type.
+      // Convert through uintptr_t before narrowing or widening a W value;
+      // a direct narrow cast can be rejected or have undefined behavior.
+      if ((is_gp_int(dst) && dst.width_bits < 64u && is_data_ptr(src)) ||
+          (is_data_ptr(dst) && is_gp_int(src) && src.width_bits < 64u &&
+           rhs->kind != CEXPR_CONST_INT)) {
+        emit_c("(uintptr_t)");
+      }
       emit_child_expr(rhs, expr_precedence(rhs) < 14u, depth);
       return;
     }
