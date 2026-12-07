@@ -296,23 +296,34 @@ bool is_ident_char(char c) {
 
 // Match both unnamed `ret (*)(args)` and named `ret (*cb)(args)` function pointers.
 uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
-  for (uint32_t i = 0u; i + 2u < n; ++i) {
-    if (p[i] != '(') continue;
-    uint32_t j = i + 1u;
-    while (j < n && ascii_is_space(p[j])) ++j;
-    if (j >= n || p[j] != '*') continue;
+  uint32_t i = 0u;
+  while (i < n && p[i] != '(') ++i;
+  if (i == n) return 0u;
+  // Never search inside a rejected outer declarator for a nested callback.
+  // A nonzero unsupported depth forces the caller to keep UNKNOWN.
+  if (i == 0u) return 2u;
+  uint32_t j = i + 1u;
+  while (j < n && ascii_is_space(p[j])) ++j;
+  if (j >= n || p[j] != '*') return 2u;
+  ++j;
+  uint32_t depth = 1u;
+  while (j < n && (ascii_is_space(p[j]) || p[j] == '*' || is_ident_char(p[j]))) {
+    if (p[j] == '*') ++depth;
     ++j;
-    uint32_t depth = 1u;
-    while (j < n && (ascii_is_space(p[j]) || p[j] == '*' || is_ident_char(p[j]))) {
-      if (p[j] == '*') ++depth;
-      ++j;
-    }
-    if (j >= n || p[j] != ')') continue;
-    ++j;
-    while (j < n && ascii_is_space(p[j])) ++j;
-    if (j < n && p[j] == '(') return depth;
   }
-  return 0u;
+  if (j >= n || p[j] != ')') return 2u;
+  ++j;
+  while (j < n && ascii_is_space(p[j])) ++j;
+  if (j >= n || p[j] != '(') return 2u;
+  uint32_t parens = 1u;
+  for (++j; j < n && parens != 0u; ++j) {
+    if (p[j] == '(') ++parens;
+    else if (p[j] == ')') --parens;
+  }
+  if (parens != 0u) return 2u;
+  while (j < n && ascii_is_space(p[j])) ++j;
+  if (j != n) return 2u;
+  return depth;
 }
 
 const char* builtin_til_c_name(TilTypeId tid, uint32_t* out_len) {

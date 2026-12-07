@@ -369,6 +369,11 @@ void test_type_lattice_and_c_parsing(void) {
   assert(t_vec.kind == TypeKind::VEC && t_vec.bit_width == 128u);
 
   assert(parse_c_type("int (*cb)(int)").kind == TypeKind::FUNC);
+  assert(parse_c_type("int (*cb)(int (*nested)(int))").kind == TypeKind::FUNC);
+  assert(parse_c_type("int (*table[2])(int (*cb)(int))").is_unknown());
+  assert(parse_c_type("int (*cb)(").is_unknown());
+  assert(parse_c_type("int (*cb)(int))").is_unknown());
+  assert(parse_c_type("struct Node (*table[2])(int)").is_unknown());
   assert(parse_c_type("int (**cb)(int)").is_unknown());
   assert(parse_c_type("int (* const *cb)(int)").is_unknown());
   assert(parse_c_type("struct Node (**cb)(int)").is_unknown());
