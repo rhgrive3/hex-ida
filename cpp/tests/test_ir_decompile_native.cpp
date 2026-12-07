@@ -1536,7 +1536,7 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     CHECK(str_contains(res.text, res.text_len, "target("));
     CHECK(!str_contains(res.text, res.text_len, "return "));
   }
-  // Case 3: Explicit GP ("int") -> disambiguates opaque join in favor of GP.
+  // Case 3: Explicit GP ("int") is not proof of an opaque callee's return contract.
   {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
@@ -1552,9 +1552,8 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     in.user_ctx = &uctx;
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
-    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
-    CHECK(str_contains(res.text, res.text_len, "int f("));
-    CHECK(str_contains(res.text, res.text_len, "return "));
+    CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+    CHECK(!res.validate.ok);
   }
   // Case 4: Explicit FP ("double") on GP code -> declared_return_bank_mismatch rejects.
   {

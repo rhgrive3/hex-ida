@@ -5722,8 +5722,11 @@ HexStatus build_arm64_ssa(
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       uint32_t* live_non_ret = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
       uint32_t* live_work = arena.alloc<uint32_t>(out->num_insts > 0u ? out->num_insts : 1u);
-      if (call_fp_ret_clobbered_x0 && call_ret_proto_known && call_ret_is_scalar_fp &&
-          call_ret_is_void && call_has_gp_use_arr && live_non_ret && live_work) {
+      // Missing semantic evidence must never become a zero-use proof.
+      if (!call_fp_ret_clobbered_x0 || !call_ret_proto_known || !call_ret_fp_mask ||
+          !call_ret_has_gp || !call_ret_is_scalar_fp || !call_ret_is_void ||
+          !call_has_gp_use_arr || !live_non_ret || !live_work) return HEX_ERR_OOM;
+      {
         uint32_t lw_head = 0u, lw_tail = 0u;
         auto push_live = [&](uint32_t id) {
           if (id >= out->num_insts) return;
@@ -5779,7 +5782,8 @@ HexStatus build_arm64_ssa(
         uint8_t* call_has_live_fp =
             hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
         uint8_t* call_has_gp_use = call_has_gp_use_arr;
-        if (call_has_live_fp) {
+        if (!call_has_live_fp) return HEX_ERR_OOM;
+        {
           for (uint32_t i = 0u; i < out->num_insts; ++i) {
             const IrInst& u = out->insts[i];
             if (!out->cfg.reachable_mask[u.block] || u.op == OP_NOP) continue;
@@ -5950,48 +5954,9 @@ HexStatus build_arm64_ssa(
       // Classify the return-only COPY/PHI graph before discarding either
       // architectural return bank. Unknown or mixed call-return evidence
       // must not be hidden by a shared epilogue.
-      auto is_pure_gp_def_op = [](IrOp op) -> bool {
-        // Strictly whitelist side-effect-free pure GP operations. Memory loads
-        // (e.g. volatile `ldr w0, [x1]`), atomics, and system/PAC/NEON intrinsics
-        // are excluded so side-effecting instructions can never prove GP return.
-        switch (op) {
-          case OP_CONST:
-          case OP_ADDR_GLOBAL:
-          case OP_ADD:
-          case OP_SUB:
-          case OP_MUL:
-          case OP_UDIV:
-          case OP_SDIV:
-          case OP_MULH:
-          case OP_AND:
-          case OP_OR:
-          case OP_XOR:
-          case OP_SHL:
-          case OP_LSR:
-          case OP_ASR:
-          case OP_ROR:
-          case OP_NEG:
-          case OP_NOT:
-          case OP_SEXT:
-          case OP_ZEXT:
-          case OP_CLZ:
-          case OP_RBIT:
-          case OP_REV:
-          case OP_EXTR:
-          case OP_BFM:
-          case OP_SELECT:
-          case OP_FP_FCVTZS:
-          case OP_FP_FCVTZU:
-          case OP_FP_MOV:  // Caller verifies subop == FP_MOV_TO_GP.
-            return true;
-          default:
-            return false;
-        }
-      };
       auto classify_joined_x0 = [&](uint32_t root, uint32_t b) -> uint8_t {
         constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u, kUnwrittenFp = 8u,
-                          kOpaqueForward = 16u, kReturnOnlyPureGp = 32u,
-                          kCompetingFp = 64u, kNeutral = 128u;
+                          kOpaqueForward = 16u, kNeutral = 128u;
         // Track the corresponding D0 value through each predecessor using the
         // dominator tree so asymmetric PHI merges (fp.block != v.block) never
         // drop the reaching FP value, while preserving loop termination.
@@ -6022,27 +5987,6 @@ HexStatus build_arm64_ssa(
           if (fp.op == OP_CALL_CLOBBER)
             return fp.src0 != kNoVal && fp.src0 < out->num_insts && call_ret_is_scalar_fp &&
                    call_ret_is_scalar_fp[fp.src0] != 0u && fp.imm == 0u;
-          return true;
-        };
-        // Detect any competing FP/VEC definition reaching RET (including stored
-        // values like `fmov d0, #1.0; str d0, [x20]` in the 2-store counterexample),
-        // excluding only pure flag-comparison (`fcmp`) scratch.
-        auto any_fp_def_reaching_ret = [&](uint32_t id) -> bool {
-          id = strip_copy(id);
-          if (id == kNoVal || id >= out->num_insts) return false;
-          const IrInst& fp = out->insts[id];
-          if (fp.reg_class != REG_CLASS_VEC) return false;
-          if (fp.op == OP_PARAM || fp.op == OP_PHI) return false;
-          const bool is_flag_only =
-              (((flag_used[id >> 5u] >> (id & 31u)) & 1u) != 0u) &&
-              (((non_flag_used[id >> 5u] >> (id & 31u)) & 1u) == 0u);
-          if (is_flag_only) return false;
-          if (fp.op == OP_CALL_CLOBBER) {
-            return fp.src0 != kNoVal && fp.src0 < out->num_insts &&
-                   ((call_fp_ret_clobbered_x0 && call_fp_ret_clobbered_x0[fp.src0] != 0u) ||
-                    (call_ret_fp_mask && fp.imm < 8u &&
-                     ((call_ret_fp_mask[fp.src0] >> fp.imm) & 1u) != 0u));
-          }
           return true;
         };
         auto push = [&](uint32_t id, uint32_t peer) {
@@ -6173,11 +6117,8 @@ HexStatus build_arm64_ssa(
               evidence |= kUnwrittenFp;
               continue;
             }
-            // In non-Swift ABI, a live non-RET GP consumer of this call's own X0
-            // proves its D0 clobber is volatile residue rather than an FP return.
-            const bool gp_used_locally =
-                !eff_opts.is_swift_abi && call_has_gp_use_arr && call_has_gp_use_arr[id] != 0u;
-            if ((!call_ret_proto_known || !call_ret_proto_known[id]) && !gp_used_locally) {
+            // Local GP use does not establish the enclosing return ABI.
+            if (!call_ret_proto_known || !call_ret_proto_known[id]) {
               // A matching D0 clobber on this predecessor can be either
               // volatile residue or a forwarded FP return. With no independent
               // GP evidence or return prototype, the two are indistinguishable.
@@ -6186,60 +6127,28 @@ HexStatus build_arm64_ssa(
               for (uint32_t k = 0u; k < 3u && !fp_reaches_ret; ++k)
                 fp_reaches_ret = uses_call_fp_clobber(ret_vec_hi[b * 3u + k], id);
               if (fp_reaches_ret) { evidence |= kAmbiguous; continue; }
-              if (eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::GP) {
-                // Authoritative GP declaration disambiguates opaque call forwarding
-                // when no FP consumption or explicit FP alternative contradicts it.
-                evidence |= kGp;
-                continue;
-              }
               if (peer_valid) {
                 const IrInst& fp = out->insts[peer];
                 if (fp.op == OP_CALL_CLOBBER && fp.subop == CLOBBER_FULL &&
                     fp.reg_class == REG_CLASS_VEC && fp.imm == 0u && fp.src0 == id) {
                   // A local consumer, including a store of X0, cannot
                   // prove the enclosing function returns that register.
-                  // An opaque arm forwarding both banks remains unresolved
-                  // unless a sibling arm provides a return-only pure GP
-                  // definition with zero competing FP evidence.
+                  // An opaque arm forwarding both banks remains unresolved,
+                  // regardless of sibling arithmetic or a caller return hint.
                   evidence |= kOpaqueForward;
                   continue;
                 }
               }
             }
           }
-          // Rule C-4: GP leaf evidence strength and competing FP check.
           evidence |= kGp;
-          if (any_fp_def_reaching_ret(peer)) {
-            evidence |= kCompetingFp;
-          } else {
-            const bool no_non_ret_use =
-                (((non_ret_used[id >> 5u] >> (id & 31u)) & 1u) == 0u) &&
-                (((flag_used[id >> 5u] >> (id & 31u)) & 1u) == 0u);
-            const bool pure_gp_op = (v.reg_class == REG_CLASS_GP) &&
-                is_pure_gp_def_op(v.op) &&
-                (v.op != OP_FP_MOV || v.subop == FP_MOV_TO_GP);
-            const bool known_gp_call = (v.op == OP_CALL || v.op == OP_ICALL) &&
-                call_ret_proto_known && call_ret_proto_known[id] != 0u &&
-                call_ret_has_gp && call_ret_has_gp[id] != 0u &&
-                (!call_ret_fp_mask || (call_ret_fp_mask[id] & 0xFu) == 0u);
-            if ((pure_gp_op && no_non_ret_use) || known_gp_call) {
-              evidence |= kReturnOnlyPureGp;
-            }
-          }
         }
         // Existing non-joined rules still handle local scalar scratch.
         if (!saw_phi) return 0u;
         // A concrete result on one predecessor cannot establish the ABI of
-        // an opaque call on another unless a sibling arm provides a return-only
-        // pure GP definition (or known GP-only call) with zero competing FP
-        // evidence. Reject unresolved forwarding otherwise.
-        if ((evidence & kAmbiguous) || (evidence & (kGp | kFp)) == (kGp | kFp)) return kAmbiguous;
-        if (evidence & kOpaqueForward) {
-          if (!(evidence & kReturnOnlyPureGp) || (evidence & (kUnwrittenFp | kCompetingFp))) {
-            return kAmbiguous;
-          }
-          return kGp;
-        }
+        // an opaque call on another. Keep the existing conservative contract.
+        if ((evidence & kAmbiguous) || (evidence & (kGp | kFp)) == (kGp | kFp) ||
+            (evidence & kOpaqueForward) || !evidence) return kAmbiguous;
         if (evidence & kFp) return kFp;
         if (evidence & kGp) return kGp;
         // Only tentative/neutral evidence: retain existing local scratch heuristics.

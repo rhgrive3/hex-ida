@@ -4254,11 +4254,10 @@ static void test_return_ssa_audit_regressions() {
     return 0x1E602000u | ((rm & 31u) << 16u) | ((rn & 31u) << 5u);
   };
 
-  // 1. F1: Pure return-only GP (OP_CONST / OP_ADD) resolves opaque call sibling,
-  //    while side-effecting OP_MEM_LOAD (volatile ldr w0, [x1]) and OP_ATOMIC_LOAD
-  //    (ldar w0, [x1]) MUST stay fail-closed (ret_abi_ambiguous == true).
+  // 1. Neither pure GP computations nor observable GP loads on a sibling
+  //    path establish the return ABI of an opaque callee on another path.
   {
-    // [POS-A] if (c) return unproto(); else return 0; (OP_CONST)
+    // [NEG-A] Opaque call vs GP constant: both return banks can reach RET.
     const uint32_t prog_const[] = {
         enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
         enc_cbz_w(0u, 3),                   // 1: cbz w0, -> 4
@@ -4270,10 +4269,9 @@ static void test_return_ssa_audit_regressions() {
     };
     Built b;
     build_unproto(b, prog_const, sizeof(prog_const) / sizeof(prog_const[0]), true);
-    CHECK(!b.fn.ret_abi_ambiguous);
-    CHECK(b.fn.has_ret_val && !b.fn.ret_is_fp);
+    CHECK(b.fn.ret_abi_ambiguous);
 
-    // [POS-B] if (c) return unproto(); else return w1 + w2; (OP_ADD)
+    // [NEG-B] Opaque call vs pure GP addition is equally unresolved.
     const uint32_t prog_add[] = {
         enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
         enc_cbz_w(0u, 3),                   // 1: cbz w0, -> 4
@@ -4285,8 +4283,25 @@ static void test_return_ssa_audit_regressions() {
     };
     Built b_add;
     build_unproto(b_add, prog_add, sizeof(prog_add) / sizeof(prog_add[0]), true);
-    CHECK(!b_add.fn.ret_abi_ambiguous);
-    CHECK(b_add.fn.has_ret_val && !b_add.fn.ret_is_fp);
+    CHECK(b_add.fn.ret_abi_ambiguous);
+
+    // Resolver-proven GP return: positive control for the same join.
+    Built b_known_gp;
+    b_known_gp.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions gp_opts{};
+    gp_opts.run_optimize = true;
+    gp_opts.preserve_unprototyped_call_args = true;
+    gp_opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b_known_gp.ssa_arena, prog_const,
+          sizeof(prog_const) / sizeof(prog_const[0]), kBase, &gp_opts, &b_known_gp.fn) == HEX_OK);
+    CHECK(!b_known_gp.fn.ret_abi_ambiguous);
+    CHECK(b_known_gp.fn.has_ret_val && !b_known_gp.fn.ret_is_fp);
 
     // [NEG-A] volatile ldr w0, [x1] counterexample:
     //   double f(int c, volatile int *mmio, double x) {
@@ -4320,11 +4335,8 @@ static void test_return_ssa_audit_regressions() {
     CHECK(b_ldar.fn.ret_abi_ambiguous);
   }
 
-  // 2. Arm B local live GP use guard (`call_has_gp_use_arr[id]`, live_non_ret + !is_swift_abi):
-  //    In AAPCS64, a live non-RET GP consumer of an unprototyped call's x0 proves
-  //    that call returned GP, so joining with `ldr w0, [x1]` is NOT ambiguous.
-  //    In Swift ABI (`is_swift_abi = true`), GP+FP multi-return is possible so
-  //    the guard does NOT fire and the join stays ambiguous.
+  // 2. A local store of an opaque call's X0 is not proof of the
+  //    enclosing function's return ABI, in AAPCS64 or Swift.
   {
     const uint32_t prog[] = {
         enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
@@ -4338,8 +4350,7 @@ static void test_return_ssa_audit_regressions() {
     };
     Built b_c;
     build_unproto(b_c, prog, sizeof(prog) / sizeof(prog[0]), true);
-    CHECK(!b_c.fn.ret_abi_ambiguous);
-    CHECK(b_c.fn.has_ret_val && !b_c.fn.ret_is_fp);
+    CHECK(b_c.fn.ret_abi_ambiguous);
 
     Built b_swift;
     b_swift.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
@@ -4356,7 +4367,7 @@ static void test_return_ssa_audit_regressions() {
   //    vs fcmp-only d0 scratch:
   {
     // [NEG] Pure GP `mov w0, #7` + stored `fmov d0, #1.0; str d0, [x20]` vs `bl opaque`:
-    //       `any_fp_def_reaching_ret` MUST catch the stored fmov d0 -> kCompetingFp -> ambiguous!
+    //       The stored FP value and opaque callee must remain ambiguous.
     const uint32_t prog_2store[] = {
         enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
         enc_cbz_w(0u, 5),                   // 1: cbz w0, -> 6
@@ -4372,8 +4383,7 @@ static void test_return_ssa_audit_regressions() {
     build_unproto(b_2store, prog_2store, sizeof(prog_2store) / sizeof(prog_2store[0]), true);
     CHECK(b_2store.fn.ret_abi_ambiguous);
 
-    // [POS] Pure GP `mov w0, #7` + fcmp-only `fmov d0, #1.0; fcmp d0, d1` vs `bl opaque`:
-    //       `any_fp_def_reaching_ret` excludes pure flag-only fcmp scratch -> GP resolved!
+    // [NEG] A flag-only FP use does not prove the opaque callee's return ABI.
     const uint32_t prog_fcmp[] = {
         enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
         enc_cbz_w(0u, 5),                   // 1: cbz w0, -> 6
@@ -4387,8 +4397,7 @@ static void test_return_ssa_audit_regressions() {
     };
     Built b_fcmp;
     build_unproto(b_fcmp, prog_fcmp, sizeof(prog_fcmp) / sizeof(prog_fcmp[0]), true);
-    CHECK(!b_fcmp.fn.ret_abi_ambiguous);
-    CHECK(b_fcmp.fn.has_ret_val && !b_fcmp.fn.ret_is_fp);
+    CHECK(b_fcmp.fn.ret_abi_ambiguous);
   }
 
   // 4. F4 `has_live_fp_hi_piece`: Scalar-2 (`bl unproto_get_ptr; ldr d0, [x0]; ret`)
@@ -4473,7 +4482,7 @@ static void test_return_ssa_audit_regressions() {
 
     // [NEG-A] Case 2 negative: dominating d0 PHI (1.0 vs 2.0) reaches a later x0 PHI
     //   merging `mov w0, #7` and `bl opaque`. Dominator pairing MUST preserve d0 PHI
-    //   into the `mov w0, #7` arm so `any_fp_def_reaching_ret` raises kCompetingFp -> ambiguous!
+    //   into the `mov w0, #7` arm; opaque forwarding remains ambiguous.
     const uint32_t prog_dom_neg[] = {
         enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
         enc_cbz_w(1u, 3),                   // 1: cbz w1, -> 4
