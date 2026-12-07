@@ -169,3 +169,20 @@ test('independent verifier incomplete observations and checkpoint identity regre
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
 });
+
+
+test('mutation checkpoints bind one immutable corpus snapshot and materialize empty results', () => {
+  const probe = spawnSync('python3', ['-B', '-c', "from iv import mutate, verify\nfrom types import SimpleNamespace as NS\nfrom unittest.mock import patch\nfrom tempfile import TemporaryDirectory\nfrom pathlib import Path\nimport hashlib,json\n\ndef eq(a,b):\n    if a != b: raise AssertionError((a,b))\nold=b'{\"id\":\"f\",\"source\":\"old\"}\\n'\nnew=b'{\"id\":\"f\",\"source\":\"new\"}\\n'\nwith TemporaryDirectory() as d:\n    path=Path(d)/\"results.jsonl\"\n    path.write_bytes(old)\n    def swap():\n        data=old\n        path.write_bytes(new)\n        return data\n    with patch.object(Path,\"read_bytes\",return_value=old) as read:\n        rows,digest=mutate._read_corpus_snapshot(path)\n        eq(read.call_count,1)\n    eq(rows,[{\"id\":\"f\",\"source\":\"old\"}]); eq(digest,hashlib.sha256(old).hexdigest())\n    root=Path(d)\n    class Pool:\n        def __enter__(self): return self\n        def __exit__(self,*args): pass\n        def imap_unordered(self,fn,jobs): return iter([])\n    path.write_bytes(old)\n    with patch.object(mutate.tc,\"runtime_objects\"),patch.object(verify,\"original_exe\"),patch.object(mutate.mp,\"get_context\",return_value=NS(Pool=lambda n:Pool())):\n        args=NS(run=d,out=str(root/\"out\"),seed=1,max_subjects=1,jobs=1)\n        eq(mutate.run_mutation_campaign(args),0)\n        eq((root/\"out\"/\"mutants.jsonl\").read_bytes(),b\"\")\n"], { cwd: TOOL, encoding: 'utf8', timeout: 30_000 });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+});
+
+
+test('call and memory generators wrap at signed integer boundaries without UB', () => {
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-iv-overflow-'));
+  try {
+    const probe = spawnSync('python3', ['-B', '-c', "from iv.cgen import gen_calls,gen_effects,gen_memory\nfrom pathlib import Path\nimport subprocess,sys\nclass Pick:\n    def __init__(self,k): self.k=k\n    def choice(self,seq):\n        return self.k if self.k in seq else (\"int64_t\" if \"int64_t\" in seq else seq[0])\nout=Path(sys.argv[1])\ncases=[\n(\"mixed\",gen_calls,\"int32_t ext_m(double d,int64_t x,float f,uint8_t c){ if(x!=INT64_MIN) __builtin_trap(); return 1923601843; }\",\"int main(void){return (uint32_t)probe(0,INT64_MIN,0,0)!=3847203686u;}\"),\n(\"ret_struct_ptr\",gen_effects,\"\",\"int main(void){struct P p; probe(&p,INT64_MAX,1); return (uint64_t)p.b!=(uint64_t)INT64_MAX-1u;}\"),\n(\"struct\",gen_memory,\"\",\"int main(void){struct S s={0};s.f=INT64_MAX;s.b=2; return (uint64_t)probe(&s,0)!=(uint64_t)INT64_MAX+2u;}\"),\n(\"postinc\",gen_memory,\"\",\"int main(void){int64_t a[2];probe(a,INT64_MAX,2);return a[0]!=INT64_MAX||a[1]!=INT64_MIN;}\")\n]\nfor kind,gen,stub,main in cases:\n    src=out/(kind+\".c\"); exe=out/kind\n    src.write_text(gen(Pick(kind),\"probe\")+\"\\n\"+stub+\"\\n\"+main+\"\\n\")\n    subprocess.run([sys.argv[2],\"-std=gnu11\",\"-O0\",\"-ftrapv\",str(src),\"-o\",str(exe)],check=True)\n    subprocess.run([str(exe)],check=True)\n", out, process.env.CC || 'clang'], { cwd: TOOL, encoding: 'utf8', timeout: 30_000 });
+    assert.ifError(probe.error);
+    assert.equal(probe.status, 0, probe.stderr);
+  } finally { fs.rmSync(out, { recursive: true, force: true }); }
+});

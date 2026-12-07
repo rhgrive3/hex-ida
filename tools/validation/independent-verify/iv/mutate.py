@@ -310,9 +310,19 @@ def _atomic_text(path, content):
             tmp.unlink(missing_ok=True)
 
 
+def _read_corpus_snapshot(path):
+    # The digest and parsed records must come from the same read. A corpus
+    # writer can atomically replace the path at any time.
+    data = path.read_bytes()
+    reps = [json.loads(line) for line in data.splitlines()]
+    if len({r["id"] for r in reps}) != len(reps):
+        raise ValueError("duplicate corpus subject ID")
+    return reps, hashlib.sha256(data).hexdigest()
+
+
 def run_mutation_campaign(a):
     run = Path(a.run)
-    reps = [json.loads(l) for l in open(run / "results.jsonl")]
+    reps, input_hash = _read_corpus_snapshot(run / "results.jsonl")
     base = [r for r in reps if r.get("verdict") in ("pass", "pass-modulo-nan-payload") and r.get("code")]
     rng = random.Random(a.seed)
     rng.shuffle(base)
@@ -324,7 +334,7 @@ def run_mutation_campaign(a):
     path = out / "mutants.jsonl"
     identity = {"seed": a.seed, "maxSubjects": a.max_subjects,
                 "cohort": hashlib.sha256(json.dumps(base, sort_keys=True).encode()).hexdigest(),
-                "input": hashlib.sha256((run / "results.jsonl").read_bytes()).hexdigest(),
+                "input": input_hash,
                 "tools": tc.tool_versions(),
                 "verifier": tc.verifier_source_hash()}
     manifest = out / "mutation-manifest.json"
@@ -335,7 +345,9 @@ def run_mutation_campaign(a):
         raise ValueError("unbound legacy mutation checkpoint; choose a new output directory")
     else:
         _atomic_text(manifest, json.dumps(identity, sort_keys=True))
-    rows = [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+    if not path.exists():
+        _atomic_text(path, "")
+    rows = [json.loads(l) for l in path.read_text().splitlines()]
     if any(r["subject"] not in {s["id"] for s in base} for r in rows):
         raise ValueError("mutation checkpoint contains an unselected subject")
     tc.runtime_objects(opts.build_dir)
@@ -431,12 +443,15 @@ def classify_survivors(a):
     mdir = Path(a.out)
     manifest = json.loads((mdir / "mutation-manifest.json").read_text())
     source = Path(a.run) / "results.jsonl"
-    if (manifest.get("input") != hashlib.sha256(source.read_bytes()).hexdigest()
+    snapshot, input_hash = _read_corpus_snapshot(source)
+    if (manifest.get("input") != input_hash
             or manifest.get("tools") != tc.tool_versions()
             or manifest.get("verifier") != tc.verifier_source_hash()):
         raise ValueError("mutation checkpoint does not match current input or verifier")
     rows = [json.loads(l) for l in open(mdir / "mutants.jsonl")]
-    reps = {r["id"]: r for r in (json.loads(l) for l in open(source))}
+    reps = {r["id"]: r for r in snapshot}
+    if any(r["subject"] not in reps for r in rows):
+        raise ValueError("mutation checkpoint references unknown subject")
     surv = [r for r in rows if r.get("survivor") and r["subject"] in reps]
     build_dir = str(mdir / "build")
     tc.runtime_objects(build_dir)
