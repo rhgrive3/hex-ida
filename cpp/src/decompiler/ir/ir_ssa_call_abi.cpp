@@ -1240,8 +1240,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         }
       }
       const bool possible_bank_overflow = gp_prefix >= 7u || fp_prefix >= 5u;
-      s.unprototyped_stack_args_unknown = (has_saved_stack_store || (has_stack_store && possible_bank_overflow)) &&
-          unknown_stack_args_may_read_store(fn, i, snap, /*check_all_stores=*/possible_bank_overflow, scratch);
+      // Darwin anonymous variadic arguments go on the stack regardless of
+      // how many fixed arguments occupy either register bank.
+      const bool darwin_stack_varargs = variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
+          variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+      const bool check_all_stores = possible_bank_overflow || darwin_stack_varargs;
+      s.unprototyped_stack_args_unknown = (has_saved_stack_store || (has_stack_store && check_all_stores)) &&
+          unknown_stack_args_may_read_store(fn, i, snap, check_all_stores, scratch);
       continue;
     }
 

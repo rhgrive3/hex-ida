@@ -5736,6 +5736,11 @@ HexStatus build_arm64_ssa(
               }
               continue;
             }
+            // A COPY/PHI used only by the return root is forwarding, not
+            // independent evidence that a callee returned in the GP bank.
+            const bool forwarding = u.op == OP_COPY || u.op == OP_PHI;
+            const bool live_forward = (live_non_ret[i >> 5u] & (1u << (i & 31u))) != 0u;
+            if (forwarding && !live_forward) continue;
             if (u.src0 < out->num_insts) call_has_gp_use[u.src0] = 1u;
             if (u.src1 < out->num_insts) call_has_gp_use[u.src1] = 1u;
             if (u.src2 < out->num_insts) call_has_gp_use[u.src2] = 1u;
@@ -5824,12 +5829,67 @@ HexStatus build_arm64_ssa(
         }
         return false;
       };
+      // Classify the return-only COPY/PHI graph before discarding either
+      // architectural return bank. Unknown or mixed call-return evidence
+      // must not be hidden by a shared epilogue.
+      auto classify_joined_x0 = [&](uint32_t root, uint32_t b) -> uint8_t {
+        constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u;
+        uint32_t walk[128] = {root};
+        uint32_t count = 1u;
+        uint8_t evidence = 0u;
+        bool saw_phi = false;
+        auto push = [&](uint32_t id) {
+          if (id >= out->num_insts) { evidence |= kGp; return; }
+          for (uint32_t j = 0u; j < count; ++j) if (walk[j] == id) return;
+          if (count == 128u) { evidence |= kAmbiguous; return; }
+          walk[count++] = id;
+        };
+        for (uint32_t j = 0u; j < count; ++j) {
+          const uint32_t id = walk[j];
+          if (id >= out->num_insts) { evidence |= kGp; continue; }
+          const IrInst& v = out->insts[id];
+          if (v.op == OP_COPY) { push(v.src0); continue; }
+          if (v.op == OP_PHI) {
+            saw_phi = true;
+            if (!out->phi_args || v.phi_cnt == 0u || v.phi_off > out->num_phi_args ||
+                v.phi_cnt > out->num_phi_args - v.phi_off) {
+              evidence |= kAmbiguous;
+              continue;
+            }
+            for (uint32_t k = 0u; k < v.phi_cnt; ++k) push(out->phi_args[v.phi_off + k].val);
+            continue;
+          }
+          if (v.op == OP_CALL || v.op == OP_ICALL) {
+            if (call_fp_ret_clobbered_x0 && call_fp_ret_clobbered_x0[id]) {
+              evidence |= kFp;
+              continue;
+            }
+            if ((!call_ret_proto_known || !call_ret_proto_known[id]) &&
+                (!call_has_gp_use_arr || !call_has_gp_use_arr[id])) {
+              bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[b], id);
+              for (uint32_t k = 0u; k < 3u && !fp_reaches_ret; ++k)
+                fp_reaches_ret = uses_call_fp_clobber(ret_vec_hi[b * 3u + k], id);
+              if (fp_reaches_ret) { evidence |= kAmbiguous; continue; }
+            }
+          }
+          evidence |= kGp;
+        }
+        // Existing non-joined rules still handle local scalar scratch.
+        if (!saw_phi) return 0u;
+        if ((evidence & kAmbiguous) || evidence == (kGp | kFp) || !evidence) return kAmbiguous;
+        return evidence;
+      };
       // Check all reachable TERM_RET blocks for ambiguous unprototyped call GP/FP
       // returns independently of all_x0_scratch, so an earlier definite X0 return
       // never hides ambiguity in a later return block.
       for (uint32_t b = 0u; b < nb; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
         uint32_t x0_id = out->terms[b].val;
+        if (classify_joined_x0(x0_id, b) == 4u) {
+          out->ret_abi_ambiguous = true;
+          all_x0_scratch = false;
+          break;
+        }
         for (uint32_t hop = 0u; x0_id < out->num_insts && hop < 64u; ++hop) {
           if (out->insts[x0_id].op != OP_COPY) break;
           x0_id = out->insts[x0_id].src0;
@@ -5858,7 +5918,8 @@ HexStatus build_arm64_ssa(
           if (out->insts[x0_id].op != OP_COPY) break;
           x0_id = out->insts[x0_id].src0;
         }
-        const bool is_unwritten = (x0_id >= out->num_insts) ||
+        const bool is_unwritten = classify_joined_x0(x0_id, b) == 2u ||
+            (x0_id >= out->num_insts) ||
             (out->insts[x0_id].op == OP_PARAM) ||
             (out->insts[x0_id].op == OP_CALL_CLOBBER) ||
             (call_fp_ret_clobbered_x0 && call_fp_ret_clobbered_x0[x0_id] != 0u);

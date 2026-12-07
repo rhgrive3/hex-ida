@@ -1413,6 +1413,30 @@ static void test_partial_fp_bank_hfa_overflow() {
   CHECK(!l.table.sites[0].unprototyped_stack_args_unknown);
 }
 
+static void test_darwin_opaque_sparse_vararg_stack_store() {
+  // x0 is the sole fixed argument; the anonymous uint64_t is on the stack.
+  const uint32_t prog[] = {
+      enc_sub_sp(16u), enc_movz(0u, 1u), enc_movz(9u, 42u),
+      enc_str_x_sp(9u, 0u), enc_bl(16), enc_add_sp(16u), enc_ret(),
+  };
+  for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+    CHECK(b.table.count == 1u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // A nonescaping ordinary local stored only after the opaque call is not
+  // an argument to that call; the memory SSA traversal excludes it.
+  const uint32_t local[] = {
+      enc_sub_sp(16u), enc_movz(0u, 1u), enc_bl(16),
+      enc_movz(9u, 42u), enc_str_x_sp(9u, 0u), enc_ldr_x_sp(0u, 0u),
+      enc_add_sp(16u), enc_ret(),
+  };
+  Built l;
+  build_unproto(l, local, sizeof(local) / sizeof(local[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+  CHECK(l.table.count == 1u && !l.table.sites[0].unprototyped_stack_args_unknown);
+}
+
 static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
   // 1. L-after: full x0..x7 prefix, local at [sp, #0] stored before call and reloaded after call -> safe!
   {
@@ -2916,6 +2940,42 @@ static void test_fp_return_excludes_clobbered_x0() {
     CHECK(bb.fn.ret_abi_ambiguous);
   }
 
+  // Shared epilogue: X0 and D0 each join two distinct call definitions.
+  // With opaque returns we cannot prove which register bank is the result.
+  {
+    const uint32_t prog[] = {
+        0xB4000060u,  // cbz x0, -> 3
+        enc_bl(16),   // call A
+        0x14000002u,  // b -> 4
+        enc_bl(32),   // call B
+        0x1E602800u,  // fadd d0, d0, d0
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous);
+
+    // Distinct authoritative GP and FP return prototypes on the two arms
+    // do not prove one scalar return bank for the joined wrapper.
+    Built mixed;
+    mixed.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t target,
+                               SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = target == kBase + 4u + 16u * 4u
+          ? 1ULL : (1ULL << SsaBuildOptions::kCallArgRootVecShift);
+      out->ret_fp_bits = 64u;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(mixed.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &mixed.fn) == HEX_OK);
+    CHECK(mixed.fn.ret_abi_ambiguous);
+  }
+
   // 11. Positive (PRRT_kwDOTzQT387Ai9U1): variadic prototype `double g(int, ...)` where
   //     wrapper stores d0 and returns d0 + d0 (must keep fadd d0, d0, d0 in final C, NOT x0).
   //     Also test return-only prototype (has_args=false, has_return=true) and Swift-throws
@@ -2990,6 +3050,7 @@ int main() {
   test_known_fp_return_is_not_proof_of_opaque_arg();
   test_full_fp_prefix_local_vs_outgoing_stack_args();
   test_partial_fp_bank_hfa_overflow();
+  test_darwin_opaque_sparse_vararg_stack_store();
   test_callee_saved_spill_marking();
   test_full_gp_prefix_local_vs_outgoing_stack_args();
   test_deep_unbounded_sp_and_memory_ssa();
