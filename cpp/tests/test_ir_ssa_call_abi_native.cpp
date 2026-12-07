@@ -2976,6 +2976,34 @@ static void test_fp_return_excludes_clobbered_x0() {
     CHECK(mixed.fn.ret_abi_ambiguous);
   }
 
+  // A known double return and a same-width literal converge at one RET.
+  // The literal arm's untouched X0 parameter is not a GP return definition.
+  {
+    const uint32_t prog[] = {
+        0xB4000060u,  // cbz x0, -> 3
+        enc_bl(16),   // known double g()
+        0x14000002u,  // b -> 4
+        0x1E6E1000u,  // fmov d0, #1.0
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+      out->ret_fp_bits = 64u;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.has_ret_val && b.fn.ret_is_fp && b.fn.ret_width == 64u);
+    CHECK(!b.fn.ret_abi_ambiguous);
+  }
+
   // 11. Positive (PRRT_kwDOTzQT387Ai9U1): variadic prototype `double g(int, ...)` where
   //     wrapper stores d0 and returns d0 + d0 (must keep fadd d0, d0, d0 in final C, NOT x0).
   //     Also test return-only prototype (has_args=false, has_return=true) and Swift-throws

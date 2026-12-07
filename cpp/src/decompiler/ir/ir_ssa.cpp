@@ -5834,21 +5834,49 @@ HexStatus build_arm64_ssa(
       // must not be hidden by a shared epilogue.
       auto classify_joined_x0 = [&](uint32_t root, uint32_t b) -> uint8_t {
         constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u;
-        uint32_t walk[128] = {root};
+        // Track the corresponding D0 value through each predecessor, not
+        // just the set of X0 leaves. An untouched entry parameter is not a
+        // competing GP result when its own path explicitly defines D0.
+        struct ReturnPair { uint32_t gp, fp; };
+        ReturnPair walk[128] = {{root, ret_vec[b]}};
         uint32_t count = 1u;
         uint8_t evidence = 0u;
         bool saw_phi = false;
-        auto push = [&](uint32_t id) {
+        auto strip_copy = [&](uint32_t id) {
+          for (uint32_t hop = 0u; id < out->num_insts && hop < 64u; ++hop) {
+            if (out->insts[id].op != OP_COPY) return id;
+            id = out->insts[id].src0;
+          }
+          return kNoVal;
+        };
+        auto explicit_fp = [&](uint32_t id) {
+          id = strip_copy(id);
+          if (id >= out->num_insts) return false;
+          const IrInst& fp = out->insts[id];
+          if (fp.reg_class != REG_CLASS_VEC ||
+              (fp.vec_subview != VEC_SUB_S && fp.vec_subview != VEC_SUB_D) ||
+              (fp.width != 32u && fp.width != 64u) ||
+              (fp.vec_arrangement != ARR_NONE && fp.vec_arrangement != ARR_1D)) return false;
+          if (fp.op == OP_PARAM || fp.op == OP_PHI) return false;
+          if (fp.op == OP_CALL_CLOBBER)
+            return fp.src0 < out->num_insts && call_ret_is_scalar_fp &&
+                   call_ret_is_scalar_fp[fp.src0] != 0u && fp.imm == 0u;
+          return true;
+        };
+        auto push = [&](uint32_t id, uint32_t peer) {
           if (id >= out->num_insts) { evidence |= kGp; return; }
-          for (uint32_t j = 0u; j < count; ++j) if (walk[j] == id) return;
+          peer = strip_copy(peer);
+          for (uint32_t j = 0u; j < count; ++j)
+            if (walk[j].gp == id && walk[j].fp == peer) return;
           if (count == 128u) { evidence |= kAmbiguous; return; }
-          walk[count++] = id;
+          walk[count++] = ReturnPair{id, peer};
         };
         for (uint32_t j = 0u; j < count; ++j) {
-          const uint32_t id = walk[j];
+          const uint32_t id = walk[j].gp;
+          const uint32_t peer = strip_copy(walk[j].fp);
           if (id >= out->num_insts) { evidence |= kGp; continue; }
           const IrInst& v = out->insts[id];
-          if (v.op == OP_COPY) { push(v.src0); continue; }
+          if (v.op == OP_COPY) { push(v.src0, peer); continue; }
           if (v.op == OP_PHI) {
             saw_phi = true;
             if (!out->phi_args || v.phi_cnt == 0u || v.phi_off > out->num_phi_args ||
@@ -5856,7 +5884,27 @@ HexStatus build_arm64_ssa(
               evidence |= kAmbiguous;
               continue;
             }
-            for (uint32_t k = 0u; k < v.phi_cnt; ++k) push(out->phi_args[v.phi_off + k].val);
+            for (uint32_t k = 0u; k < v.phi_cnt; ++k) {
+              const PhiArg& arm = out->phi_args[v.phi_off + k];
+              if (arm.pred_blk >= nb || !out->cfg.reachable_mask[arm.pred_blk]) continue;
+              uint32_t fp_arm = kNoVal;
+              if (peer < out->num_insts) {
+                const IrInst& fp = out->insts[peer];
+                if (fp.op == OP_PHI && fp.block == v.block && out->phi_args &&
+                    fp.phi_off <= out->num_phi_args && fp.phi_cnt <= out->num_phi_args - fp.phi_off) {
+                  for (uint32_t n = 0u; n < fp.phi_cnt; ++n) {
+                    const PhiArg& p = out->phi_args[fp.phi_off + n];
+                    if (p.pred_blk == arm.pred_blk) { fp_arm = p.val; break; }
+                  }
+                }
+              }
+              push(arm.val, fp_arm);
+            }
+            continue;
+          }
+          if (v.op == OP_PARAM && v.reg_class == REG_CLASS_GP && v.imm == 0u &&
+              explicit_fp(peer)) {
+            evidence |= kFp;
             continue;
           }
           if (v.op == OP_CALL || v.op == OP_ICALL) {
