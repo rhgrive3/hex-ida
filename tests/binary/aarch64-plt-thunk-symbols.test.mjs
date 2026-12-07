@@ -328,6 +328,20 @@ test('verified ELF math imports preserve fixed float prototypes with or without 
       assert.ok(result?.pseudocode, 'WASM must emit a typed caller for ' + name);
       const expected = name === 'j0f' ? /extern float j0f\(float\);/ : /extern float lgammaf_r\(float, int32_t\s*\*\);/;
       assert.match(result.pseudocode, expected);
+      // A name alone is not import evidence. A fresh unparsed backing with
+      // identical bytes has no loader provenance and must not gain the
+      // fixed-float prototype merely from the name callback.
+      const unverified = wasmDecompileArm64Function({ words, baseAddr, funcName: 'call_' + name,
+        fileBytes: bytes.slice(), symbolFor: addr => index.nameAt(addr) || null, allowHelperInlining: false });
+      if (unverified?.pseudocode) assert.doesNotMatch(unverified.pseudocode, expected);
+      // Registration failure must be equivalent to the unresolved-symbol
+      // control, even for an address that has authenticated PLT evidence.
+      const common = { words, baseAddr, funcName: 'rejected_import', fileBytes: bytes,
+        allowHelperInlining: false };
+      const unresolved = wasmDecompileArm64Function(common);
+      const rejected = wasmDecompileArm64Function({ ...common,
+        symbolFor: addr => addr === target ? 'X'.repeat(512) : null });
+      assert.equal(rejected?.pseudocode ?? null, unresolved?.pseudocode ?? null);
     }
   }
 });

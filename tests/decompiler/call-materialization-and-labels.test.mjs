@@ -271,17 +271,28 @@ void *__wrap_malloc(size_t n) {
 `, 'utf8');
   execFileSync(CC, ['-std=gnu11', '-O0', '-fno-builtin', '-Wno-int-conversion',
     caller, driver, '-Wl,--wrap=malloc', '-o', exe], { stdio: 'pipe' });
-  execFileSync(exe, [], { timeout: 5000, stdio: 'pipe' });
+  try {
+    execFileSync(exe, [], { timeout: 5000, stdio: 'pipe' });
+  } catch (err) {
+    // Only the driver's explicit semantic mismatch exit codes are evidence.
+    // Compilation failure, a crash or a timeout is not a mutation-test pass.
+    if (err?.status === 1 || err?.status === 2) {
+      const failure = new Error('allocation return mismatch: ' + err.status);
+      failure.allocationMismatch = err.status;
+      throw failure;
+    }
+    throw err;
+  }
 }
 
 test('allocation execution oracle rejects wrong success and failure returns', { skip: !CC }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-malloc-oracle-'));
-  const pre = '#include <stdlib.h>\\nchar *func_strdup_upper(char *s) { char *p = malloc(4); ';
+  const pre = '#include <stdlib.h>\nchar *func_strdup_upper(char *s) { char *p = malloc(4); ';
   try {
     assertMallocPathsExecute(pre + 'if (!p) return 0; return p; }', tmp);
-    assert.throws(() => assertMallocPathsExecute(pre + 'if (!p) return 0; return 0; }', tmp));
-    assert.throws(() => assertMallocPathsExecute(pre + 'char *phi_0; if (p) phi_0 = 0; else phi_0 = p; return phi_0; }', tmp));
-    assert.throws(() => assertMallocPathsExecute(pre + 'if (!p) return s; return p; }', tmp));
+    assert.throws(() => assertMallocPathsExecute(pre + 'if (!p) return 0; return 0; }', tmp), err => err.allocationMismatch === 1);
+    assert.throws(() => assertMallocPathsExecute(pre + 'char *phi_0; if (p) phi_0 = 0; else phi_0 = p; return phi_0; }', tmp), err => err.allocationMismatch === 1);
+    assert.throws(() => assertMallocPathsExecute(pre + 'if (!p) return s; return p; }', tmp), err => err.allocationMismatch === 2);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
