@@ -799,6 +799,14 @@ test('WO1-Q: resolveFunctionAbi and runNativeCorpus support legacy-aapcs64 (4-co
   assert.equal(resolveFunctionAbi(goldenDefaultFn, ABI_MODE_CORPUS_ACCURATE), 'aapcs64');
   assert.equal(resolveFunctionAbi(goldenDarwinFn, ABI_MODE_CORPUS_ACCURATE), 'darwin');
   assert.equal(resolveFunctionAbi(goldenSwiftFn, ABI_MODE_CORPUS_ACCURATE), 'darwin_swift');
+  for (const [abi, expected] of [[0, 'aapcs64'], [1, 'darwin'], [2, 'darwin_swift'], ['0', 'aapcs64'], ['1', 'darwin'], ['2', 'darwin_swift']]) {
+    assert.equal(resolveFunctionAbi({ source: 'golden', abi }, ABI_MODE_CORPUS_ACCURATE), expected);
+    assert.equal(resolveFunctionAbi({ source: 'golden', abi }, ABI_MODE_LEGACY_AAPCS64), 'aapcs64');
+  }
+  assert.equal(resolveFunctionAbi({ source: 'ios:YWP', abi: 0 }, ABI_MODE_CORPUS_ACCURATE), 'aapcs64');
+  for (const abi of [null, false, {}, [], '', ' ', 3, -1, 1.5, NaN]) {
+    assert.throws(() => resolveFunctionAbi({ source: 'ios:YWP', abi }, ABI_MODE_CORPUS_ACCURATE), /Invalid ABI value/);
+  }
 
   assert.throws(() => resolveFunctionAbi(iosFn, 'invalid-mode'), /Invalid --abi-mode/);
   assert.throws(() => resolveFunctionAbi({ source: 'golden', abi: 'x86_64' }, ABI_MODE_CORPUS_ACCURATE), /Invalid ABI value/);

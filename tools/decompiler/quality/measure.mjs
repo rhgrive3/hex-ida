@@ -52,7 +52,10 @@ export const ABI_MODE_CORPUS_ACCURATE = 'corpus-accurate';
 export const VALID_ABI_MODES = new Set([ABI_MODE_LEGACY_AAPCS64, ABI_MODE_CORPUS_ACCURATE]);
 
 function normalizeAbiName(raw) {
-  const s = String(raw || '').trim().toLowerCase();
+  if (typeof raw !== 'string' && typeof raw !== 'number') {
+    throw new Error(`Invalid ABI value: ${String(raw)}`);
+  }
+  const s = String(raw).trim().toLowerCase();
   if (s === 'aapcs64' || s === '0') return 'aapcs64';
   if (s === 'darwin' || s === 'darwin_arm64' || s === '1') return 'darwin';
   if (s === 'darwin_swift' || s === 'darwin_swift_arm64' || s === 'swift' || s === '2') return 'darwin_swift';
@@ -72,7 +75,9 @@ export function resolveFunctionAbi(fn, abiMode = ABI_MODE_LEGACY_AAPCS64) {
   if (mode === ABI_MODE_LEGACY_AAPCS64) {
     return 'aapcs64';
   }
-  if (fn && typeof fn.abi === 'string' && fn.abi.trim().length > 0) {
+  // Only absent metadata may fall back to the source family. Explicit ABI
+  // values, including numeric enum values (0, 1, 2), must be validated.
+  if (fn?.abi !== undefined) {
     return normalizeAbiName(fn.abi);
   }
   const source = String(fn?.source || '');
