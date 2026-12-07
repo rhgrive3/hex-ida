@@ -73,7 +73,8 @@ CLASSES = {
     "CLREX": [(0xFFFFF0FF, 0xD503305F)],
     "LDAXR": [(0x3FFF7C00, 0x085F7C00)],
     "STXR": [(0x3FE07C00, 0x08007C00)],
-    "PRFM": [(0xFFC00000, 0xF9800000)],
+    "PRFM": [(0xFFC00000, 0xF9800000), (0xFF000000, 0xD8000000),
+             (0xFFE00C00, 0xF8A00800), (0xFFE00C00, 0xF8800000)],
     "FMADD": [(0xFF800000, 0x1F000000)],
     "SIMD_INT3": [(0x9F20FC00, 0x0E200400 | (k << 11))
                   for k in (0b10000, 0b00001, 0b00101, 0b10011, 0b10010, 0b10001, 0b00110, 0b00111, 0b00011)],
@@ -232,7 +233,7 @@ def run_lifter(w, xs, vs, nzcv, mem, spmem, codebytes):
             newsp[a - SPWIN] = val(b)
     return {
         "x": [val(st.x[i]) for i in range(31)], "sp": st.sp, "nzcv": flags,
-        "v": [val(st.v[i]) for i in range(32)], "pc": st.pc, "mem": bytes(newmem), "spmem": bytes(newsp),
+        "v": [val(st.v[i]) for i in range(32)], "pc": st.pc, "mem": bytes(newmem), "spmem": bytes(newsp), "classes": sorted(st.classes),
     }
 
 
@@ -270,6 +271,11 @@ def validate_class(name, samples=200, seed=1, min_valid=40):
                 continue
             stats["lifterLimitations"] += 1
             stats["examples"].append({"word": f"{w:#010x}", "lifterError": str(e)[:200]})
+            continue
+        if name not in lf["classes"]:
+            # A sampling stencil can overlap another supported decoder group.
+            # Its agreement is not validation of the requested group.
+            stats["otherClass"] = stats.get("otherClass", 0) + 1
             continue
         if u is None:
             if "UNMAPPED" not in (err or "") and "PROT" not in (err or ""):

@@ -751,6 +751,7 @@ def _ldst(ex, st, w, pc, nxt):
         else:
             if opc == 3:
                 st.pc = nxt
+                st.classes.add("PRFM")
                 return None
             nb = 4 if opc in (0, 2) else 8
             val = ex.load(st, addr, nb)

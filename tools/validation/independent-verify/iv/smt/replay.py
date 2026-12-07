@@ -42,6 +42,8 @@ def environment_constraints(subject, merged_target, ncalls):
         tgt = merged_target(k)
         fixed = [z3.BitVec(f"call{k}_clob_x{r}", 64) == 0xC100 + r for r in range(9, 16)]
         fixed.append(z3.BitVec(f"call{k}_clob_x17", 64) == 0xC111)
+        fixed.extend(z3.BitVec(f"call{k}_clob_v{r}", 128) == 0 for r in range(16, 32))
+        fixed.extend(z3.Not(z3.Bool(f"call{k}_{flag}")) for flag in ("n", "z", "c", "v"))
         cs.append(z3.Implies(tgt >= 0, z3.And(*fixed)))
         for idx, (kind, _base) in enumerate(kinds):
             cs.append(z3.Implies(tgt == idx, z3.BitVec(f"call{k}_clob_x16", 64) == idx))

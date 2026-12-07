@@ -26,7 +26,7 @@ VEC = ("hex_vec128_t", "float32x4_t", "uint32x4_t", "int32x4_t", "uint8x16_t", "
 
 
 def channel(ctype: str):
-    t = " ".join(ctype.replace("const", "").split())
+    t = " ".join(re.sub(r"\b(const|volatile|restrict)\b", "", ctype).split())
     if t == "void":
         return ("none", 0)
     if "*" in t:
@@ -39,6 +39,9 @@ def channel(ctype: str):
         return ("x2", 128)
     if t in INT_W:
         return ("x", INT_W[t])
+    from .abi import C_TYPE_MAP
+    if C_TYPE_MAP.get(t) in INT_TYPES:
+        return ("x", INT_TYPES[C_TYPE_MAP[t]][0])
     return ("unknown", 0)
 
 

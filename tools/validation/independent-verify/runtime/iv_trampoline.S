@@ -2,7 +2,7 @@
 //
 // iv_call(const IvRegs *in, IvRegs *out, uint64_t fn)
 //   Loads the complete architectural register state that a caller can
-//   influence (x0-x15, x17, x19-x29, q0-q31, NZCV, FPSR) from `in`, branches to
+//   influence (x0-x29, q0-q31, NZCV, FPSR) from `in`, branches to
 //   `fn`, and stores the complete state observed after return into `out`.
 //   The same entry is used for the original machine code and for the
 //   recompiled decompiler output, so both see bit-identical initial state and
@@ -30,6 +30,7 @@ iv_call:
         stp     d10, d11, [sp, #112]
         stp     d12, d13, [sp, #128]
         stp     d14, d15, [sp, #144]
+        str     x18, [sp, #160]
         adrp    x9, iv_g_out
         str     x1, [x9, :lo12:iv_g_out]
         adrp    x9, iv_g_fn
@@ -54,12 +55,13 @@ iv_call:
         ldp     q26, q27, [x9, #416]
         ldp     q28, q29, [x9, #448]
         ldp     q30, q31, [x9, #480]
+        msr     fpcr, xzr
         ldr     x10, [x0, #264]
         msr     fpsr, x10
         ldr     x10, [x0, #256]
         msr     nzcv, x10
-        adrp    x16, iv_g_fn
-        ldr     x16, [x16, :lo12:iv_g_fn]
+        adrp    x30, iv_g_fn
+        ldr     x30, [x30, :lo12:iv_g_fn]
         ldp     x2, x3, [x0, #16]
         ldp     x4, x5, [x0, #32]
         ldp     x6, x7, [x0, #48]
@@ -67,7 +69,8 @@ iv_call:
         ldp     x10, x11, [x0, #80]
         ldp     x12, x13, [x0, #96]
         ldp     x14, x15, [x0, #112]
-        ldr     x17, [x0, #136]
+        ldp     x16, x17, [x0, #128]
+        ldr     x18, [x0, #144]
         ldp     x19, x20, [x0, #152]
         ldp     x21, x22, [x0, #168]
         ldp     x23, x24, [x0, #184]
@@ -75,7 +78,7 @@ iv_call:
         ldp     x27, x28, [x0, #216]
         ldr     x29, [x0, #232]
         ldp     x0, x1, [x0, #0]
-        blr     x16
+        blr     x30
         // Do not write through the DUT's possibly corrupted SP. LR is
         // scratch after the return; use it to recover the output pointer.
         adrp    x30, iv_g_out
@@ -90,6 +93,7 @@ iv_call:
         stp     x10, x11, [x16, #80]
         stp     x12, x13, [x16, #96]
         stp     x14, x15, [x16, #112]
+        str     x18, [x16, #144]
         stp     x19, x20, [x16, #152]
         stp     x21, x22, [x16, #168]
         stp     x23, x24, [x16, #184]
@@ -134,6 +138,9 @@ iv_recover:
         mov     sp, x9
         mov     x0, #1
 iv_call_epilogue:
+        msr     fpcr, xzr
+        msr     fpsr, xzr
+        ldr     x18, [sp, #160]
         ldp     x19, x20, [sp, #0]
         ldp     x21, x22, [sp, #16]
         ldp     x23, x24, [sp, #32]
@@ -156,7 +163,7 @@ iv_call_epilogue:
         .globl iv_ext_common
         .type iv_ext_common, %function
 iv_ext_common:
-        sub     sp, sp, #224
+        sub     sp, sp, #368
         stp     x0, x1, [sp, #0]
         stp     x2, x3, [sp, #16]
         stp     x4, x5, [sp, #32]
@@ -167,6 +174,12 @@ iv_ext_common:
         stp     q6, q7, [sp, #160]
         stp     x29, x30, [sp, #192]
         str     x8, [sp, #208]
+        str     x16, [sp, #216]
+        stp     q8, q9, [sp, #224]
+        stp     q10, q11, [sp, #256]
+        stp     q12, q13, [sp, #288]
+        stp     q14, q15, [sp, #320]
+        str     x18, [sp, #352]
         mov     x0, x16
         mov     x1, sp
         bl      iv_ext_record
@@ -180,7 +193,13 @@ iv_ext_common:
         ldp     q6, q7, [sp, #160]
         ldp     x29, x30, [sp, #192]
         ldr     x8, [sp, #208]
-        add     sp, sp, #224
+        ldr     x16, [sp, #216]
+        ldp     q8, q9, [sp, #224]
+        ldp     q10, q11, [sp, #256]
+        ldp     q12, q13, [sp, #288]
+        ldp     q14, q15, [sp, #320]
+        ldr     x18, [sp, #352]
+        add     sp, sp, #368
         // Deterministic clobber of the remaining caller-saved integer
         // registers: an output that silently assumes they survive a call
         // diverges from the original.
@@ -192,6 +211,24 @@ iv_ext_common:
         movz    x14, #0xc10e
         movz    x15, #0xc10f
         movz    x17, #0xc111
+        movi    v16.16b, #0
+        movi    v17.16b, #0
+        movi    v18.16b, #0
+        movi    v19.16b, #0
+        movi    v20.16b, #0
+        movi    v21.16b, #0
+        movi    v22.16b, #0
+        movi    v23.16b, #0
+        movi    v24.16b, #0
+        movi    v25.16b, #0
+        movi    v26.16b, #0
+        movi    v27.16b, #0
+        movi    v28.16b, #0
+        movi    v29.16b, #0
+        movi    v30.16b, #0
+        movi    v31.16b, #0
+        msr     nzcv, xzr
+        msr     fpsr, xzr
         ret
         .size iv_ext_common, .-iv_ext_common
 

@@ -116,8 +116,11 @@ def harvest_constants(words, code=""):
                 pass
         elif (w & 0x7E000000) == 0x36000000:  # TBZ/TBNZ
             vals.add(1 << ((_b(w, 31, 31) << 5) | _b(w, 23, 19)))
-    for m in _re.finditer(r"(?<![\w.])(0x[0-9A-Fa-f]+|\d+)(?:u|ull|ll|ul|l)?(?![\w.])", code or ""):
-        vals.add(int(m.group(1), 0))
+    for m in _re.finditer(r"(?<![\w.])(0x[0-9a-f]+|0[0-7]*|[1-9][0-9]*)(?:ull|llu|ul|lu|ll|u|l)?(?![\w.])",
+                          code or "", _re.IGNORECASE):
+        literal = m.group(1)
+        base = 16 if literal.lower().startswith("0x") else 8 if literal.startswith("0") else 10
+        vals.add(int(literal, base))
     out = set()
     for v in vals:
         for d in (-1, 0, 1):
@@ -169,13 +172,25 @@ def execute(exe: Path, plan: Plan, workdir: Path, tag: str, linked_dut: bool = F
     the runtime calls the linked recompiled function (iv_dut) — never the
     original image that is also mapped for data references."""
     if linked_dut:
+        from .elf import read_elf
+        if any(v.entry_override for v in plan.vectors):
+            raise VerifierSelfCheckError("recompiled plan must not override the DUT entry")
+        sym = read_elf(exe).symbol("iv_dut")
+        if sym is None or not sym.value:
+            raise VerifierSelfCheckError("linked iv_dut is missing")
+        expected_entries = [sym.value] * len(plan.vectors)
         plan = Plan(plan.images, plan.ext_kinds, plan.vectors, 0, plan.timeout_ms, plan.max_calls,
                     plan.ret_overrides, timeout_budget)
+    else:
+        expected_entries = [v.entry_override or plan.entry for v in plan.vectors]
     pf = workdir / f"plan_{tag}.bin"
     pf.write_bytes(plan.pack())
     n = len(plan.vectors)
     p = tc.run_qemu(exe, pf, timeout=max(30, plan.timeout_ms * n // 1000 + 30))
     res = parse_results(p.out, n)
+    for result, expected in zip(res, expected_entries):
+        if result.status != 9 and result.entry_used != expected:
+            raise VerifierSelfCheckError(f"runtime entry {result.entry_used:#x} != expected {expected:#x}")
     return res, p
 
 
@@ -417,8 +432,8 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
         if complete and all(_abi_profile_only(subject, dec, opts, workdir,
                                               configs[c]["mismatchVectors"], c) for c in bad):
             return "abi-profile-dependent"
-        vecs = sorted({i for c in bad for i in configs[c]["mismatchVectors"]})
-        if complete and _contraction_only(subject, dec, opts, workdir, vecs):
+        if complete and all(_contraction_only(subject, dec, opts, workdir,
+                                               configs[c]["mismatchVectors"], c) for c in bad):
             # The original contains fused multiply-adds and the decompiled C
             # matches once the compiler may contract a*b+c: the output is
             # ambiguous under C's FP_CONTRACT, not silently wrong.
@@ -440,7 +455,9 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
         # Matching evidence from a subset is not agreement across requested regimes.
         report["reason"] = "config-not-tested:" + ",".join(missing)
         return "inconclusive"
-    if any(sem_bad.values()) or ub_bad:
+    if any(configs[c].get("mismatches") for c in built):
+        if len(built) == 1 or any(c not in ("O0", "O2sem", "O2ub") for c in built):
+            return "mismatch" if not dec.get("loss") else "mismatch-declared-loss"
         return "ub-sensitive"
     if any(configs[c].get("unknownProtoArgDiffs") for c in built):
         report["reason"] = "call arguments differ for a callee with unknown prototype"
@@ -450,13 +467,16 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
     return "pass"
 
 
-def _contraction_only(subject, dec, opts, workdir, vecs):
+def _contraction_only(subject, dec, opts, workdir, vecs, cfg):
+    fc_cfg = {"O0": "O0fc", "O2sem": "O2fc", "O2ub": "O2ubfc"}.get(cfg)
+    if fc_cfg is None or not vecs:
+        return False
     if not any((w & 0xFF000000) == 0x1F000000 for w in subject.words):
         return False
     plan, _meta = make_plan(subject, opts, only=vecs)
     n = len(vecs)
     o, _ = execute(original_exe(opts.build_dir), plan, workdir, "orig_fc")
-    b = recompile.build(subject, dec["code"], subject_dut_name(subject, dec), "O2fc", workdir, opts.build_dir,
+    b = recompile.build(subject, dec["code"], subject_dut_name(subject, dec), fc_cfg, workdir, opts.build_dir,
                         opts.decl_mode)
     if not b.ok:
         return False

@@ -113,6 +113,8 @@ def run_plan(plan, insn_limit=20_000_000):
         for i in range(32):
             uc.reg_write(qregs[i], r.v[i])
         uc.reg_write(A.UC_ARM64_REG_NZCV, r.nzcv)
+        uc.reg_write(A.UC_ARM64_REG_FPSR, r.fpsr)
+        uc.reg_write(A.UC_ARM64_REG_FPCR, 0)
         uc.reg_write(A.UC_ARM64_REG_SP, STACK_TOP - 0x1000)
         calls = []
         state = {"status": 0, "signo": 0, "count": 0}
@@ -146,6 +148,10 @@ def run_plan(plan, insn_limit=20_000_000):
                     uc_.reg_write(xregs[reg], val)
                 uc_.reg_write(xregs[16], sid)
                 uc_.reg_write(xregs[17], 0xC111)
+                for k in range(16, 32):
+                    uc_.reg_write(qregs[k], 0)
+                uc_.reg_write(A.UC_ARM64_REG_NZCV, 0)
+                uc_.reg_write(A.UC_ARM64_REG_FPSR, 0)
                 uc_.reg_write(A.UC_ARM64_REG_PC, uc_.reg_read(A.UC_ARM64_REG_X30))
 
         if nstub:

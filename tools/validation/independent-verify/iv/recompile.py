@@ -27,7 +27,9 @@ CONFIGS = {
     "O2ub": ["-O2", "-ffp-contract=off"],
     # Only used to classify a mismatch as FP-contraction dependent (C allows
     # a*b+c to be fused; the semantic regimes forbid it).
+    "O0fc": ["-O0", "-fwrapv", "-fno-strict-aliasing", "-ffp-contract=on"],
     "O2fc": ["-O2", "-fwrapv", "-fno-strict-aliasing", "-ffp-contract=on"],
+    "O2ubfc": ["-O2", "-ffp-contract=on"],
 }
 COMMON = ["-std=gnu11", "-w", "-mno-outline-atomics", "-fno-pic", "-fno-pie", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
           "-Wno-error=implicit-function-declaration", "-Wno-error=implicit-int", "-Wno-error=int-conversion",
