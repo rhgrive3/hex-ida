@@ -22,17 +22,24 @@ class Decompiler:
         self.wasm = Path(wasm or DEFAULT_WASM)
         self.timeout = timeout
         self.lock = threading.Lock()
+        self.proc = None
         self.pending = bytearray()
+        self.wasm_sha256 = tc.file_sha256(self.wasm)
+        self._start()
+
+    def _start(self):
+        if tc.file_sha256(self.wasm) != self.wasm_sha256:
+            raise RuntimeError("bridge WASM changed since initial handshake")
+        self.pending.clear()
         self.proc = subprocess.Popen(["node", str(BRIDGE), "--wasm", str(self.wasm)],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         try:
             os.set_blocking(self.proc.stdin.fileno(), False)
             os.set_blocking(self.proc.stdout.fileno(), False)
-            hello = self._read(time.monotonic() + timeout)
+            hello = self._read(time.monotonic() + self.timeout)
             if hello.get("hello") != "hex-iv-bridge/v1":
                 raise RuntimeError(f"unexpected bridge hello: {hello}")
-            self.wasm_sha256 = hello["wasmSha256"]
-            if self.wasm_sha256 != tc.file_sha256(self.wasm):
+            if hello.get("wasmSha256") != self.wasm_sha256 or tc.file_sha256(self.wasm) != self.wasm_sha256:
                 raise RuntimeError("bridge WASM hash mismatch")
         except BaseException:
             self.close()
@@ -60,6 +67,9 @@ class Decompiler:
         req = {"id": sid, "words": words, "base": hex(base), "name": name, "flags": flags}
         with self.lock:
             try:
+                if self.proc is None or self.proc.poll() is not None:
+                    self.close()
+                    self._start()
                 data = memoryview((json.dumps(req) + "\n").encode())
                 fd = self.proc.stdin.fileno()
                 deadline = time.monotonic() + self.timeout
@@ -77,11 +87,14 @@ class Decompiler:
                 raise
 
     def close(self):
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
         try:
-            self.proc.stdin.close()
-            self.proc.wait(timeout=2)
+            proc.stdin.close()
+            proc.wait(timeout=2)
         except Exception:
-            self.proc.kill()
-            self.proc.wait()
+            proc.kill()
+            proc.wait()
         finally:
-            self.proc.stdout.close()
+            proc.stdout.close()

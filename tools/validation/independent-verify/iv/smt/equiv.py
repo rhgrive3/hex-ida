@@ -84,26 +84,39 @@ def _merge(paths, getter, default):
 
 
 def _establish_common_domain(sol, orig, dec):
-    # An UNSAT difference over an empty or one-sided domain is not a proof.
-    # Check domain agreement before constraining the difference query.
+    # Model restrictions encountered during execution are NOT independent
+    # environmental axioms. In particular a candidate-only access cannot
+    # remove original inputs. Preserve original-only restrictions (e.g. a
+    # dead original load removed by optimization), but prove that every
+    # original admissible path is covered by a candidate admissible path.
     if not orig or not dec:
         return "no-returned-path"
-    # Technical memory assumptions constrain the common environment, not
-    # whether a source-level control-flow branch exists on either side.
-    for p in orig + dec:
-        sol.add(z3.Implies(z3.And(*p.state.cond), z3.And(*p.state.assumptions)))
-    od = z3.Or(*[z3.And(*p.state.cond) for p in orig])
-    dd = z3.Or(*[z3.And(*p.state.cond) for p in dec])
-    sol.push()
-    sol.add(z3.Xor(od, dd))
-    coverage = sol.check()
-    sol.pop()
+    oc = z3.Or(*[z3.And(*p.state.cond) for p in orig])
+    od = z3.Or(*[_path_condition(p) for p in orig])
+    dd = z3.Or(*[_path_condition(p) for p in dec])
+
+    def query(*constraints):
+        sol.push()
+        try:
+            sol.add(*constraints)
+            return sol.check()
+        finally:
+            sol.pop()
+
+    common = query(od, dd)
+    if common != z3.sat:
+        return "empty-common-domain" if common == z3.unsat else "common-domain-unknown"
+    coverage = query(od, z3.Not(dd))
     if coverage != z3.unsat:
         return "path-domain-difference" if coverage == z3.sat else "path-domain-unknown"
+    # Retain the control-path completeness check even for the reverse side;
+    # compare under each side's own valid domain, not their intersection.
+    reverse = query(dd, z3.Not(oc))
+    if reverse != z3.unsat:
+        return "path-domain-difference" if reverse == z3.sat else "path-domain-unknown"
+    # Candidate control paths not covered by their restrictions are not
+    # needed once original-domain coverage has been established.
     sol.add(od, dd)
-    feasible = sol.check()
-    if feasible != z3.sat:
-        return "empty-common-domain" if feasible == z3.unsat else "common-domain-unknown"
     return None
 
 
