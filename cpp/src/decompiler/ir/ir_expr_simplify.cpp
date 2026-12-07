@@ -1850,6 +1850,7 @@ void simplify_ir_expressions(
         const uint32_t r = resolve_copy(insts, *io_inst_count, ins.src0);
         if (r != kNoVal && r != ins.src0) {
           ins.src0 = r;
+          if (use_bits_ready) inc_use(r);
           changed = true;
         }
       }
@@ -1857,6 +1858,7 @@ void simplify_ir_expressions(
         const uint32_t r = resolve_copy(insts, *io_inst_count, ins.src1);
         if (r != kNoVal && r != ins.src1) {
           ins.src1 = r;
+          if (use_bits_ready) inc_use(r);
           changed = true;
         }
       }
@@ -1864,6 +1866,7 @@ void simplify_ir_expressions(
         const uint32_t r = resolve_copy(insts, *io_inst_count, ins.src2);
         if (r != kNoVal && r != ins.src2) {
           ins.src2 = r;
+          if (use_bits_ready) inc_use(r);
           changed = true;
         }
       }
@@ -2018,7 +2021,13 @@ void simplify_ir_expressions(
           // Place divisor constant strictly at an index < i to preserve SSA
           // topological order (def_idx < use_idx) and blk_ir_ids membership in O(1) amortized.
           uint32_t c_id = cache_find_const(ins.block, md.width, md.divisor, i);
-          if (c_id == kNoVal) {
+          if (c_id != kNoVal) {
+            if (use_bits_ready && c_id < kMaxUseTrackInsts) {
+              // Mark reused constant as multi-use so subsequent magic-divs cannot overwrite it.
+              inc_use(c_id);
+              inc_use(c_id);
+            }
+          } else {
             // 1) Reuse a dead slot < i in the same block (amortized O(1) cursor).
             if (cur_dead_blk == ins.block && cur_dead_hint < i &&
                 insts[cur_dead_hint].dead && insts[cur_dead_hint].block == ins.block) {
@@ -2088,6 +2097,8 @@ void simplify_ir_expressions(
       if (cfg.enable_mba) {
         uint32_t new_root = kNoVal;
         if (try_simplify_ir_mba(insts, io_inst_count, inst_cap, i, &new_root)) {
+          // MBA rewrite may reuse existing OP_CONST slots or dead slots; refresh use_bits if needed.
+          use_bits_ready = false;
           stats.mba_simplifications++;
           changed = true;
           continue;

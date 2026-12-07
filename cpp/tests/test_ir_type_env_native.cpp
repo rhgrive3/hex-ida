@@ -517,6 +517,11 @@ void test_r2_f5_parse_c_type_regressions() {
       "__attribute__((aligned(8))) int (*cb)(int)",
       "_Alignas(8) int (*cb)(int)",
       "void (*cb)(int) __attribute__((noreturn))",
+      "typeof(int) (*cb)(int)",
+      "__typeof__(int) (*cb)(int)",
+      "__typeof(int) (*cb)(int)",
+      "_Atomic(int) (*cb)(void)",
+      "typeof_unqual(int) (*)(int)",
   };
   for (const char* s : valid_fps) {
     const IrType t = parse_c_type(s, slen(s));

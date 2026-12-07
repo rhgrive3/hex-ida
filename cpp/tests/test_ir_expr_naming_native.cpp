@@ -999,6 +999,56 @@ static void test_r2_f5_ir_expr_simplify_regressions() {
       if (b.insts[i].src2 != kNoVal) CHECK(b.insts[i].src2 < i);
     }
   }
+
+  // 6) R4 regression: cache_find_const hit must protect reused OP_CONST in use_bits
+  //    so a subsequent magic-div cannot overwrite an earlier OP_UDIV's divisor in place.
+  {
+    IrBuilder b;
+    const uint32_t x0 = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t x1 = b.param(reg_slot_gp(1u), 32u);
+    const uint32_t x2 = b.param(reg_slot_gp(2u), 32u);
+    // Shared constant 33 (width=32), initially used only by magic-div 2's shift
+    const uint32_t c33 = b.konst(33ULL, 32u);
+
+    // Magic-div 0: x0 / 5 (shift=34) -> triggers ensure_use_bits() while use_bits[c33] == 1
+    const uint32_t m5 = b.konst(0xCCCCCCCDULL, 64u);
+    const uint32_t sh34 = b.konst(34ULL, 64u);
+    const uint32_t mul0 = b.add(OP_MUL, 64u, x0, m5);
+    const uint32_t q0 = b.add(OP_LSR, 64u, mul0, sh34);
+
+    // Magic-div 1: x1 / 33 (shift=37) -> cache_find_const reuses c33 as divisor!
+    const uint64_t magic33 = ((1ULL << 37) + 32ULL) / 33ULL;
+    const uint32_t m33 = b.konst(magic33, 64u);
+    const uint32_t sh37 = b.konst(37ULL, 64u);
+    const uint32_t mul1 = b.add(OP_MUL, 64u, x1, m33);
+    const uint32_t q1 = b.add(OP_LSR, 64u, mul1, sh37);
+
+    // Magic-div 2: x2 / 3 (shift=c33); mul2 has an extra user so cands inspects src1=c33
+    const uint32_t m3 = b.konst(0xAAAAAAABULL, 64u);
+    const uint32_t mul2 = b.add(OP_MUL, 64u, x2, m3);
+    const uint32_t q2 = b.add(OP_LSR, 64u, mul2, c33);
+    (void)b.add(OP_ADD, 64u, mul2, x2);
+
+    ExprSimplifyConfig cfg{};
+    cfg.enable_magic_div = true;
+    cfg.enable_mba = false;
+    cfg.enable_algebraic = false;
+    cfg.enable_nzcv_fold = false;
+    cfg.enable_ptr_analysis = false;
+    cfg.max_iterations = 1u;
+    simplify_ir_expressions(b.insts, &b.count, 128u, nullptr, 0u, &cfg, nullptr, nullptr);
+
+    CHECK(b.insts[q0].op == OP_UDIV);
+    CHECK(b.insts[b.insts[q0].src1].imm == 5ULL);
+    CHECK(b.insts[q1].op == OP_UDIV);
+    CHECK(b.insts[q1].src1 == c33);
+    CHECK(b.insts[c33].op == OP_CONST && b.insts[c33].imm == 33ULL);
+    // q2 must NOT corrupt c33 to 3 (it either leaves q2 as LSR or uses a separate slot)
+    if (b.insts[q2].op == OP_UDIV) {
+      CHECK(b.insts[q2].src1 != c33);
+      CHECK(b.insts[b.insts[q2].src1].imm == 3ULL);
+    }
+  }
 }
 
 }  // namespace

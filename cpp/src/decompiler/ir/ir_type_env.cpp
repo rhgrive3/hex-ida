@@ -350,13 +350,15 @@ uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
     }
     return depth == 0u;
   };
-  auto is_paren_specifier = [&](uint32_t start, uint32_t len) -> bool {
+  auto is_paren_type_specifier = [&](uint32_t start, uint32_t len) -> bool {
     return str_eq_lit(p + start, len, "_Atomic") ||
            str_eq_lit(p + start, len, "typeof") ||
            str_eq_lit(p + start, len, "__typeof__") ||
            str_eq_lit(p + start, len, "__typeof") ||
-           str_eq_lit(p + start, len, "typeof_unqual") ||
-           str_eq_lit(p + start, len, "__attribute__") ||
+           str_eq_lit(p + start, len, "typeof_unqual");
+  };
+  auto is_paren_attr_specifier = [&](uint32_t start, uint32_t len) -> bool {
+    return str_eq_lit(p + start, len, "__attribute__") ||
            str_eq_lit(p + start, len, "__attribute") ||
            str_eq_lit(p + start, len, "_Alignas") ||
            str_eq_lit(p + start, len, "alignas");
@@ -373,7 +375,9 @@ uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
     if (!skip_ws_and_comments(i)) return 2u;
     if (i >= n) return 0u;
     if (p[i] == '(') {
-      if (last_ident_len > 0u && is_paren_specifier(last_ident_start, last_ident_len)) {
+      if (last_ident_len > 0u &&
+          (is_paren_type_specifier(last_ident_start, last_ident_len) ||
+           is_paren_attr_specifier(last_ident_start, last_ident_len))) {
         if (!skip_group(i)) return 2u;
         last_ident_len = 0u;
         continue;
@@ -384,7 +388,7 @@ uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
       last_ident_start = i;
       while (i < n && is_ident_char(p[i])) ++i;
       last_ident_len = i - last_ident_start;
-      if (!is_paren_specifier(last_ident_start, last_ident_len)) {
+      if (!is_paren_attr_specifier(last_ident_start, last_ident_len)) {
         seen_non_attr_prefix = true;
       }
     } else {
