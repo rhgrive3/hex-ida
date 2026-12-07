@@ -216,3 +216,11 @@ test('pragma pack(show) preserves labelled packing state and exported layout', a
   }
   assert.ok(!parsed.diagnostics.some(d => /Unsupported #pragma pack/.test(d.message)));
 });
+
+test('pack(show) preserves the exact active stack and labelled restore in TIL IR', async () => {
+  const {parseLocalTypesHeader, compileParsedHeaderToIr} = await import('../js/analysis/types/core/c11-header-parser.js');
+  const parsed = parseLocalTypesHeader('#pragma pack(push,a,1)\n#pragma pack(show)\nstruct Wire { char tag; int value; };\n#pragma pack(pop,a)\nstruct Reset { char tag; int value; };');
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.deepEqual(ir.structLayouts.map(l => [l.name,l.totalSize,l.members[1].offset]), [['Wire',5,1],['Reset',8,4]]);
+  assert.ok(!parsed.diagnostics.some(d => d.message.includes('Unsupported #pragma pack(show)')));
+});

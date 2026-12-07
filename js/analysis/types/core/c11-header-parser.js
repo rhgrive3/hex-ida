@@ -435,6 +435,8 @@ export function preprocessC11Header(source) {
   };
   const applyPack = (arg, lineNo = 0) => {
     const parts = arg.split(',').map(v => v.trim());
+    // MSVC pack(show) reports the active alignment without changing it.
+    if (parts.length === 1 && parts[0] === 'show') return true;
     const numeric = v => /^\d+$/.test(v) && Number.isSafeInteger(Number(v));
     const validPack = v => numeric(v) && isValidPackAlignment(Number(v));
     let invalidPackArg = false;
