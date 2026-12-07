@@ -96,3 +96,24 @@ test('BL symbol names survive forced memory growth within the resolver', () => {
     assert.doesNotMatch(body, new RegExp(`\\bsub_${target.toString(16)}\\s*\\(`, 'i'));
   }
 });
+
+// Registration failure must not re-run caller-inferred prototype discovery at
+// a later site for the same address. The second site's weaker argument scan
+// would otherwise overwrite the first one.
+test('overlong repeated BL symbol is processed only once', () => {
+  resetHexEngineForTest();
+  const target = 0x20000n;
+  const baseAddr = 0x10000n;
+  const words = [0xd2800020, 0xd2800041, 0x94003ffe,
+                 0xd2800060, 0x94003ffc, 0xd65f03c0];
+  let attempts = 0;
+  wasmDecompileArm64Function({
+    words, baseAddr, funcName: 'repeat_overlong_symbol',
+    symbolFor(addr) {
+      if (addr !== target) return null;
+      ++attempts;
+      return 'X'.repeat(512);
+    },
+  });
+  assert.equal(attempts, 1, 'a failed name registration must not overwrite the first inferred prototype');
+});

@@ -47,6 +47,9 @@ enum class CallArgBindingKind : uint8_t {
   UNKNOWN = 7,
 };
 
+// Source-level scalar pointee evidence; the ABI pointer class alone is not a C type.
+enum class ScalarPointeeKind : uint8_t { NONE = 0, I32, F32, F64 };
+
 struct IrCallArgBinding {
   int32_t param_index;
   CallArgBindingKind kind;
@@ -68,6 +71,7 @@ struct IrCallArgBinding {
   uint8_t elem_count = 0u;
   uint32_t elem_bits = 0u;
   hex::abi::AbiClass abi_class = hex::abi::AbiClass::NONE;
+  ScalarPointeeKind scalar_pointee = ScalarPointeeKind::NONE;
 };
 
 struct IrCallReturnBinding {

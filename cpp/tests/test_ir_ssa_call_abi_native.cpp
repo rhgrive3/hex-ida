@@ -225,6 +225,13 @@ static void test_three_int_args(bool optimize) {
   CHECK(meta[0].arg_ssa_ids[0] == v0 && meta[0].arg_ssa_ids[1] == v1 && meta[0].arg_ssa_ids[2] == v2);
   for (uint32_t a = 3u; a < HEX_TIL1_MAX_ARITY; ++a) CHECK(meta[0].arg_ssa_ids[a] == kNoVal);
   CHECK(build_type_call_site_meta(b.table, nullptr, meta, 0u) == 0u);
+  char long_name[181];
+  std::memset(long_name, 'A', 180u);
+  long_name[180] = '\0';
+  const char* long_names[] = {long_name};
+  const uint32_t lengths[] = {180u};
+  CHECK(build_type_call_site_meta(b.table, long_names, meta, 2u, lengths) == 1u);
+  CHECK(meta[0].callee_name == long_name && meta[0].callee_name_len == 180u);
 }
 
 // ---------------------------------------------------------------------------

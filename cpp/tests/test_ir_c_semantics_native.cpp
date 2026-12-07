@@ -937,7 +937,7 @@ int main(void) {
         0xA8C17BFDu,  // ldp x29,x30,[sp],#16
         0xD65F03C0u,  // ret
     };
-    hex::abi::TypeDesc arg_descs[2]{};
+    hex::abi::TypeDesc arg_descs[3]{};
     arg_descs[0].type_name = "float";
     arg_descs[0].bits = 32u;
     arg_descs[0].bytes = 4u;
@@ -1110,6 +1110,37 @@ int main(void) {
       std::fprintf(stderr, "Variadic fixed-float call failed at -O0 (see %s)\n", caller_c.c_str());
       return 1;
     }
+    // Unlike an inferred register-only tail, an explicitly classified
+    // anonymous uint64_t has a known C type even for a small literal.
+    arg_descs[1].type_name = "int32_t";
+    arg_descs[1].bits = 32u;
+    arg_descs[1].bytes = 4u;
+    arg_descs[1].is_signed = hex::abi::TriBool::TRUE_VAL;
+    arg_descs[2].type_name = "uint64_t";
+    arg_descs[2].bits = 64u;
+    arg_descs[2].bytes = 8u;
+    arg_descs[2].is_signed = hex::abi::TriBool::FALSE_VAL;
+    arg_descs[2].variadic_param = true;
+    var_proto.arg_count = 3u;
+    sa.reset(); oa.reset();
+    IrV2Result typed_tail{};
+    if (decompile_arm64_ir_v2(oa, sa, in, &typed_tail) != HEX_OK || !typed_tail.text) return 1;
+    const std::string typed_text(typed_tail.text, typed_tail.text_len);
+    if (typed_text.find("(uint64_t)10") == std::string::npos) {
+      std::fprintf(stderr, "explicit anonymous uint64_t literal lost its type:\n%s\n", typed_text.c_str());
+      return 1;
+    }
+    {
+      std::ofstream f(caller_c);
+      f << typed_text << "\n#include <assert.h>\nint main(void) { assert(call_var_f32(3.5f) == 22.0f); return 0; }\n";
+    }
+    {
+      std::ofstream f(callee_c);
+      f << "#include <stdarg.h>\n#include <stdint.h>\n"
+        << "float var_f32(float fixed, int32_t tag, ...) { va_list ap; va_start(ap, tag); "
+        << "uint64_t extra = va_arg(ap, uint64_t); va_end(ap); return fixed * 2.0f + (float)tag + (float)extra; }\n";
+    }
+    if (!launch(cc, vcompile) || !launch(vrun[0], vrun)) return 1;
     unlink(caller_c.c_str());
     unlink(callee_c.c_str());
     unlink(vbin.c_str());

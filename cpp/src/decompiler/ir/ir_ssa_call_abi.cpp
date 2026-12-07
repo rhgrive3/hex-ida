@@ -1309,7 +1309,7 @@ HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaC
 }
 
 uint32_t build_type_call_site_meta(const SsaCallAbiTable& table, const char* const* callee_names,
-                                   IrCallSiteMeta* out, uint32_t out_cap) {
+                                   IrCallSiteMeta* out, uint32_t out_cap, const uint32_t* callee_name_lens) {
   if (!out || !table.sites) return 0u;
   uint32_t w = 0u;
   for (uint32_t i = 0u; i < table.count && w < out_cap; ++i) {
@@ -1318,7 +1318,7 @@ uint32_t build_type_call_site_meta(const SsaCallAbiTable& table, const char* con
     __builtin_memset(&m, 0, sizeof(m));
     m.inst_id = s.call_inst_id;
     m.callee_name = callee_names ? callee_names[i] : nullptr;
-    m.callee_name_len = 0u;
+    m.callee_name_len = m.callee_name && callee_name_lens ? callee_name_lens[i] : 0u;
     const uint32_t cnt = s.has_proto ? (s.arg_count < HEX_TIL1_MAX_ARITY ? s.arg_count : HEX_TIL1_MAX_ARITY) : 0u;
     m.arg_count = cnt;
     for (uint32_t a = 0u; a < HEX_TIL1_MAX_ARITY; ++a) {

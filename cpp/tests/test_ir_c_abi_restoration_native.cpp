@@ -1573,11 +1573,12 @@ static void test_variadic_fixed_invalid_fail_closed_and_stdint_ptr_cast() {
     cfg.printer.emit_stdint_header = true;
 
     const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
-    CHECK(res.ok);
+    CHECK(!res.ok);
+    CHECK(res.printed.declaration_conflict);
+    CHECK(!res.arena_oom);
     CHECK(res.unknown_arg_count > 0u);
-    CHECK(res.printed.text != nullptr);
-    CHECK(!contains_str(res.printed.text, "extern float sub_2000(double"));
-    CHECK(!contains_str(res.printed.text, "extern float sub_2000("));
+    CHECK(!validate_ir_v2_c_output(res).ok);
+    CHECK(res.printed.text == nullptr);
   }
 
   // 2) GP->pointer variadic fixed argument with emit_stdint_header == false

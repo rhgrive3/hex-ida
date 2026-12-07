@@ -72,6 +72,27 @@ bool infer_signed_from_type_desc(const hex::abi::TypeDesc& td) {
   return false;
 }
 
+ScalarPointeeKind scalar_pointee_from_desc(const hex::abi::TypeDesc& td) {
+  const char* p = td.type_name;
+  if (!p) return ScalarPointeeKind::NONE;
+  char compact[24]{};
+  uint32_t n = 0u;
+  for (; *p; ++p) {
+    if (*p == ' ' || *p == '\t') continue;
+    if (n + 1u >= sizeof(compact)) return ScalarPointeeKind::NONE;
+    compact[n++] = *p;
+  }
+  auto eq = [&](const char* s) {
+    uint32_t i = 0u;
+    for (; i < n && s[i]; ++i) if (compact[i] != s[i]) return false;
+    return i == n && s[i] == '\0';
+  };
+  if (eq("int*") || eq("int32_t*")) return ScalarPointeeKind::I32;
+  if (eq("float*")) return ScalarPointeeKind::F32;
+  if (eq("double*")) return ScalarPointeeKind::F64;
+  return ScalarPointeeKind::NONE;
+}
+
 CallReturnKind classify_return_kind(const hex::abi::ClassifiedReturn& ret) {
   if (ret.is_void) return CallReturnKind::VOID;
   if (ret.partial && !ret.indirect && ret.reg_count == 0u) return CallReturnKind::UNKNOWN;
@@ -186,6 +207,10 @@ void materialize_call_abi(
                a.abi_class == hex::abi::AbiClass::VECTOR);
     b.is_signed = (a.index >= 0 && static_cast<uint32_t>(a.index) < proto.arg_count &&
                    proto.args != nullptr && infer_signed_from_type_desc(proto.args[a.index]));
+    if (a.abi_class == hex::abi::AbiClass::POINTER && a.index >= 0 &&
+        static_cast<uint32_t>(a.index) < proto.arg_count && proto.args) {
+      b.scalar_pointee = scalar_pointee_from_desc(proto.args[a.index]);
+    }
     b.elem_count = a.members;
     b.elem_bits = a.element_bits;
 

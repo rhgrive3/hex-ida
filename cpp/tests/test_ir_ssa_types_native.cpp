@@ -130,9 +130,8 @@ uint32_t fnv1a_32_til_blob(const uint8_t* data, uint32_t len) {
   return h;
 }
 
-uint32_t build_test_til_blob(uint8_t* buf, uint32_t cap) {
+uint32_t build_test_til_blob(uint8_t* buf, uint32_t cap, const char* sym_name = "malloc") {
   memset(buf, 0, cap);
-  const char* sym_name = "malloc";
   const uint32_t sym_len = slen(sym_name);
   const char* type_name = "MyStruct";
   const uint32_t type_len = slen(type_name);
@@ -191,10 +190,10 @@ uint32_t build_test_til_blob(uint8_t* buf, uint32_t cap) {
   return total_len;
 }
 
-void mount_test_til() {
+void mount_test_til(const char* sym_name = "malloc") {
   assert(hex_type_arena_init() == HEX_OK);
   static uint8_t blob[1024];
-  const uint32_t blob_len = build_test_til_blob(blob, sizeof(blob));
+  const uint32_t blob_len = build_test_til_blob(blob, sizeof(blob), sym_name);
   assert(hex_til_load(blob, blob_len) == HEX_OK);
 }
 
@@ -447,6 +446,44 @@ void test_til_call_from_call_site_meta() {
 }
 
 // ---------------------------------------------------------------------------
+// Long registered names must resolve the entire TIL key on both metadata and
+// direct-user-context paths, including the NUL-terminated length fallback.
+void test_long_call_symbol_til_lookup() {
+  char sym[181];
+  memset(sym, 'A', 180u);
+  sym[180] = '\0';
+  mount_test_til(sym);
+  const uint32_t prog[] = {enc_bl(16), enc_str_x(0u, 19u), enc_ret()};
+  for (uint32_t mode = 0u; mode < 3u; ++mode) {
+    SsaHarness h;
+    h.build(prog, 3u);
+    const uint32_t call = h.nth(sir::OP_CALL);
+    TypeEnv env;
+    env.reset();
+    env.attach_active_til();
+    hex::decompiler::UserDecompileContext ctx{};
+    ctx.reset();
+    assert(ctx.add_name(h.fn.insts[call].imm, sym, 180u) == HEX_OK);
+    env.attach_user_context(&ctx);
+    IrCallSiteMeta meta{};
+    meta.inst_id = call;
+    meta.callee_name = sym;
+    meta.callee_name_len = mode == 1u ? 180u : 0u;
+    TypePropConfig cfg{};
+    if (mode != 2u) {
+      cfg.call_sites = &meta;
+      cfg.call_site_count = 1u;
+    }
+    IrTypeMap map{};
+    TypePropStats stats{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+    assert(stats.til_calls_resolved == 1u);
+    assert(is_kind(map, call, TypeKind::PTR) && map.source_of(call) == TypeSource::TIL);
+    ++g_checks;
+  }
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
+}
+
 // 3. PHI join: forward merge, backward propagation, named refinement, conflict
 // ---------------------------------------------------------------------------
 const uint32_t kPhiProg[] = {
@@ -1452,6 +1489,7 @@ int main(void) {
   test_user_context_seed_propagation();
   test_fp_return_type_not_applied_to_x0();
   test_til_call_from_call_site_meta();
+  test_long_call_symbol_til_lookup();
   test_phi_join_and_bidirectional_propagation();
   test_pointer_offset_and_mem_ops();
   test_type_conflict_diagnostics();

@@ -1650,7 +1650,8 @@ struct LoweringCtx {
         const auto& a = site->abi.args[i];
         if (a.is_aggregate || a.is_variadic_anonymous ||
             (a.abi_class != Class::FP && a.abi_class != Class::INTEGER &&
-             a.abi_class != Class::WIDE_INTEGER)) {
+             a.abi_class != Class::WIDE_INTEGER &&
+             !(a.abi_class == Class::POINTER && a.scalar_pointee != hex::decomp::ir::ScalarPointeeKind::NONE))) {
           known_scalar_proto = false;
           break;
         }
@@ -1726,7 +1727,15 @@ struct LoweringCtx {
             target = CType::f(static_cast<uint8_t>(binding.bits));
           } else if (exact_pos && binding.abi_class == Class::POINTER && binding.bits == 64u &&
                      (ptr || (gp && (value->type.width_bits == 64u || w_zero_extended)))) {
-            target = CType::ptr_to(CType::void_t());
+            using Pointee = hex::decomp::ir::ScalarPointeeKind;
+            CType pointee = CType::void_t();
+            switch (binding.scalar_pointee) {
+              case Pointee::I32: pointee = CType::i(32u); break;
+              case Pointee::F32: pointee = CType::f(32u); break;
+              case Pointee::F64: pointee = CType::f(64u); break;
+              default: break;
+            }
+            target = CType::ptr_to(pointee);
             if (!ptr) value = required_cast(ptr_int_ty, value, ins.pc, ins.block);
           } else if (exact_pos &&
                      (binding.abi_class == Class::INTEGER || binding.abi_class == Class::WIDE_INTEGER) &&

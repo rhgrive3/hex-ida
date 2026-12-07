@@ -7335,7 +7335,9 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       if (typeof symbolFor === 'function' && typeof ex.hex_engine_user_ctx_add_name === 'function') {
         const baseBig = BigInt(baseAddr);
         const fnEndBig = baseBig + BigInt(count) * 4n;
-        const registeredTargets = new Set(userCtxState.namedAddrs || []);
+        // One inference attempt per target, independent of name-registration
+        // success. Never let a later, weaker scan overwrite the first prototype.
+        const processedTargets = new Set(userCtxState.namedAddrs || []);
         for (let i = 0; i < count; i += 1) {
           const w = words[i] >>> 0;
           const top6 = (w & 0xFC000000) >>> 0;
@@ -7345,7 +7347,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
           const target = baseBig + BigInt(i) * 4n + BigInt(imm26) * 4n;
           if (target < 0n) continue;
           if (target >= baseBig && target < fnEndBig) continue;
-          if (registeredTargets.has(target)) continue;
+          if (processedTargets.has(target)) continue;
           let rawSym = null;
           try {
             rawSym = symbolFor(target);
@@ -7358,13 +7360,13 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
           const trimmed = rawSym.trim();
           const baseSym = trimmed.replace(/@[A-Za-z0-9_.-]+$/, '');
           if (!/^[A-Za-z_$~][A-Za-z0-9_$:<>~]*$/.test(baseSym)) continue;
+          processedTargets.add(target);
           if (!userCtxState.dirty && typeof ex.hex_engine_user_ctx_reset === 'function') {
             ex.hex_engine_user_ctx_reset();
             userCtxState.dirty = true;
           }
           const symBuf = writeUtf8ToScratch(ex, baseSym);
           if (symBuf && ex.hex_engine_user_ctx_add_name(target, symBuf.ptr, symBuf.len) === HEX_OK) {
-            registeredTargets.add(target);
             userCtxState.dirty = true;
           } else {
             recordFallback('decompile:symbol_registration_failed');

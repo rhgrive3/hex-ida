@@ -432,7 +432,7 @@ static const char* find_til_addr_sym(const TilSymbolTable* til, uint64_t addr, u
   for (uint32_t i = 0u; i < til->addr_sym_count; ++i) {
     const TilAddrSymbol& sym = til->addr_syms[i];
     if (sym.addr == addr && sym.name) {
-      const uint32_t len = (sym.name_len > 0u) ? sym.name_len : cstr_len_bounded(sym.name, kIrSymbolCap);
+      const uint32_t len = (sym.name_len > 0u) ? sym.name_len : cstr_len_bounded(sym.name, kIrCallSymbolCap);
       if (len > 0u) {
         if (out_len) *out_len = len;
         return sym.name;
@@ -622,14 +622,16 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
 
   // (4) Resolve callee names and build TypePropConfig::call_sites + merged TilSymbolTable.
   const char** callee_names = nullptr;
+  uint32_t* callee_name_lens = nullptr;
   IrCallSiteMeta* metas = nullptr;
   uint32_t meta_count = 0u;
   const TilSymbolTable* effective_til = in.til_syms;
 
   if (table.count > 0u) {
     callee_names = hex::arena_alloc_zeroed<const char*>(scratch_arena, table.count);
+    callee_name_lens = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, table.count);
     metas = hex::arena_alloc_zeroed<IrCallSiteMeta>(scratch_arena, table.count);
-    if (!callee_names || !metas) {
+    if (!callee_names || !callee_name_lens || !metas) {
       out->status = HEX_ERR_OOM;
       out->failed_stage = IRV2_OOM;
       return HEX_ERR_OOM;
@@ -661,7 +663,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         uint32_t cb_len = 0u;
         const char* cb_name = in.callee_name(in.callee_name_user, target, &cb_len);
         if (cb_name) {
-          const uint32_t len = (cb_len > 0u) ? cb_len : cstr_len_bounded(cb_name, kIrSymbolCap);
+          const uint32_t len = (cb_len > 0u) ? cb_len : cstr_len_bounded(cb_name, kIrCallSymbolCap);
           if (len > 0u) {
             char* copy = hex::arena_alloc_zeroed<char>(scratch_arena, len + 1u);
             if (!copy) {
@@ -681,7 +683,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         const char* u_name = in.user_ctx->lookup_name(target);
         if (u_name && u_name[0] != '\0') {
           resolved_name = u_name;
-          resolved_len = cstr_len_bounded(u_name, kIrSymbolCap);
+          resolved_len = cstr_len_bounded(u_name, kIrCallSymbolCap);
         }
       }
 
@@ -690,6 +692,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       }
 
       callee_names[i] = resolved_name;
+      callee_name_lens[i] = resolved_len;
 
       if (merged_syms && resolved_name && resolved_len > 0u) {
         bool already_present = false;
@@ -723,7 +726,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       effective_til = til_copy;
     }
 
-    meta_count = build_type_call_site_meta(table, callee_names, metas, table.count);
+    meta_count = build_type_call_site_meta(table, callee_names, metas, table.count, callee_name_lens);
     for (uint32_t i = 0u; i < meta_count; ++i) {
       const SsaCallSite& s = table.sites[i];
       if (!s.has_proto) continue;
