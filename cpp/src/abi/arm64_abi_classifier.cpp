@@ -251,7 +251,8 @@ bool has_nested_or_array_members(const TypeDesc& desc) {
 // flattening. Array metadata describes the element size, not the whole array.
 bool validate_member_extents(const MemberDesc* members, uint32_t count,
                              uint32_t parent_bytes, uint32_t depth,
-                             bool require_tiling) {
+                             bool require_tiling, uint64_t parent_offset = 0u,
+                             uint32_t parent_alignment = 0u) {
   if (!members || count == 0u || count > 64u || depth > kMaxFlattenDepth) return false;
   uint64_t cursor = 0u;
   for (uint32_t i = 0u; i < count; ++i) {
@@ -262,7 +263,8 @@ bool validate_member_extents(const MemberDesc* members, uint32_t count,
     const uint32_t stride = m.element_stride > 0u ? m.element_stride : bytes;
     if (repeat > 1u && (stride < bytes || (require_tiling && stride != bytes))) return false;
     if (m.alignment > 0u &&
-        (!is_power_of_two(m.alignment) || m.byte_offset % m.alignment != 0u ||
+        (!is_power_of_two(m.alignment) || (parent_offset + m.byte_offset) % m.alignment != 0u ||
+         (parent_alignment > 0u && parent_alignment < m.alignment) ||
          (repeat > 1u && stride % m.alignment != 0u))) return false;
     const uint64_t start = m.byte_offset;
     const uint64_t end = start + static_cast<uint64_t>(repeat - 1u) * stride + bytes;
@@ -271,7 +273,8 @@ bool validate_member_extents(const MemberDesc* members, uint32_t count,
     if ((m.sub_members == nullptr) != (m.sub_member_count == 0u)) return false;
     if (m.sub_member_count > 0u &&
         !validate_member_extents(m.sub_members, m.sub_member_count, bytes,
-                                 depth + 1u, require_tiling)) return false;
+                                 depth + 1u, require_tiling, parent_offset + start,
+                                 m.alignment)) return false;
     cursor = end;
   }
   return !require_tiling || parent_bytes == 0u || cursor == parent_bytes;
@@ -300,7 +303,7 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   if (total_bytes == 0u || ceil_div(bits, 8u) > total_bytes) return out;
 
   const bool nested = has_nested_or_array_members(desc);
-  if (nested && !validate_member_extents(desc.members, desc.member_count, total_bytes, 0u, false)) return out;
+  if (nested && !validate_member_extents(desc.members, desc.member_count, total_bytes, 0u, false, 0u, desc.alignment)) return out;
   if (desc.padding_count == 0u && nested) {
     MemberDesc leaves[4];
     uint32_t leaf_count = 0u;

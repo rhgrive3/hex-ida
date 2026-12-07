@@ -896,7 +896,15 @@ export function createDecompilerProvenanceView(query, options = {}) {
     // A merged display row can expose several original addresses. Preserve
     // the exact requested origin rather than publishing its first neighbor.
     if (preferredAddress != null) {
-      const at = addrs.indexOf(preferredAddress);
+      let at = addrs.indexOf(preferredAddress);
+      if (at < 0) {
+        let nearest = null;
+        for (let i = 0; i < addrs.length; i++) {
+          if (addrs[i] <= preferredAddress && (nearest == null || addrs[i] > nearest)) {
+            nearest = addrs[i]; at = i;
+          }
+        }
+      }
       if (at > 0) addrs.unshift(...addrs.splice(at, 1));
     }
     currentSelectedAddr = addrs[0];

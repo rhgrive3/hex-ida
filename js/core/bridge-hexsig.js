@@ -163,7 +163,7 @@ function validateHexSigPackHeader(packBytes) {
   const strPoolLen = dv.getUint32(0x14, true);
   const totalSize = dv.getUint32(0x18, true);
   const expectedCrc = dv.getUint32(0x1c, true);
-  if (version !== 1) return false;
+  if (version !== 1 && version !== 2) return false;
   if (archMask === 0 || (archMask & ~(HEX_SIG_ARCH_ARM64 | HEX_SIG_ARCH_X64)) !== 0) return false;
   if (totalSize !== packBytes.length) return false;
   if (entriesOff < 32 || (entriesOff & 7) !== 0 || entriesOff > packBytes.length) return false;

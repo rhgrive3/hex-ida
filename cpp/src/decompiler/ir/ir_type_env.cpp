@@ -299,13 +299,20 @@ uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
   uint32_t i = 0u;
   while (i < n && p[i] != '(') ++i;
   if (i == n) return 0u;
-  // _Atomic(type) is a type-specifier group, not a function declarator.
-  // Skip its balanced group before looking for the outer declarator.
-  uint32_t prefix_end = i;
-  while (prefix_end > 0u && ascii_is_space(p[prefix_end - 1u])) --prefix_end;
-  if (prefix_end >= 7u &&
-      hex::mem_cmp(p + prefix_end - 7u, "_Atomic", 7u) == 0 &&
-      (prefix_end == 7u || !is_ident_char(p[prefix_end - 8u]))) {
+  // Parenthesized type specifiers are not function declarators. Skip each
+  // balanced group before inspecting the outer declarator.
+  auto ends_with_specifier = [&](uint32_t end, const char* word, uint32_t len) {
+    return end >= len && hex::mem_cmp(p + end - len, word, len) == 0 &&
+           (end == len || !is_ident_char(p[end - len - 1u]));
+  };
+  for (;;) {
+    uint32_t prefix_end = i;
+    while (prefix_end > 0u && ascii_is_space(p[prefix_end - 1u])) --prefix_end;
+    if (!ends_with_specifier(prefix_end, "_Atomic", 7u) &&
+        !ends_with_specifier(prefix_end, "typeof", 6u) &&
+        !ends_with_specifier(prefix_end, "__typeof__", 10u) &&
+        !ends_with_specifier(prefix_end, "__typeof", 8u) &&
+        !ends_with_specifier(prefix_end, "typeof_unqual", 13u)) break;
     uint32_t group_depth = 1u;
     for (++i; i < n && group_depth != 0u; ++i) {
       if (p[i] == '(') ++group_depth;

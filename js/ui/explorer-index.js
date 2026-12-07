@@ -43,9 +43,16 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
       if (signal?.aborted) throw abortError();
       // Preserve real symbol hits, but generated all-letter hex labels must
       // remain searchable when there is no corresponding named result.
-      if (ambiguousLabel !== null && !result?.value?.length) {
-        result = await app.analysisQueries.functions(snapshot, { address:ambiguousLabel }, { offset, limit }, { signal });
+      if (ambiguousLabel !== null) {
+        // Always inspect the first page for an exact spelling, independent
+        // of the requested page, before preferring the generated address.
+        const first = offset === 0 ? result : await app.analysisQueries.functions(snapshot, filter, { offset:0, limit:Math.max(limit, 200) }, { signal });
         if (signal?.aborted) throw abortError();
+        if (!(first?.value || []).some(row => String(row.name || '').toLowerCase() === q)) {
+          const byAddress = await app.analysisQueries.functions(snapshot, { address:ambiguousLabel }, { offset:0, limit:1 }, { signal });
+          if (signal?.aborted) throw abortError();
+          if (byAddress?.value?.length) result = {...byAddress, value:offset === 0 && limit > 0 ? byAddress.value.slice(0, limit) : []};
+        }
       }
       break;
     } catch (error) {

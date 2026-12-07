@@ -128,15 +128,20 @@ test('Explorer resolves all-letter generated labels without hiding real symbol h
   const { queryFunctions } = await import('../js/ui/explorer-index.js');
   const filters = [];
   let named = false;
+  let substring = false;
   const app = { analysisQueries: {
     snapshot: async () => ({}),
     functions: async (_snapshot, filter) => {
       filters.push(filter);
       return { completeness: 'exact', value: filter.text
-        ? (named ? [{ address: 0x100n, name: 'sub_abcd' }] : [])
+        ? (named ? [{ address: 0x100n, name: 'sub_abcd' }] : substring ? [{ address: 0x6000n, name: 'sub_abcde' }] : [])
         : (filter.address === 0xabcdn ? [{ address: 0xabcdn }] : []) };
     },
   } };
+  assert.equal((await queryFunctions(app, 'sub_ABCD'))[0].addr, 0xabcdn);
+  assert.deepEqual(filters, [{ text: 'sub_abcd' }, { address: 0xabcdn }]);
+  substring = true;
+  filters.length = 0;
   assert.equal((await queryFunctions(app, 'sub_ABCD'))[0].addr, 0xabcdn);
   assert.deepEqual(filters, [{ text: 'sub_abcd' }, { address: 0xabcdn }]);
   named = true;

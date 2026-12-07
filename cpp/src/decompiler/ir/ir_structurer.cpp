@@ -1056,8 +1056,10 @@ class CfgStructurer {
         vis[static_cast<uint32_t>(start)] = stamp;
         q[qt++] = static_cast<uint32_t>(start);
         while (qh < qt) {
+          if (!charge_work()) return true;
           const uint32_t u = q[qh++];
           for (uint32_t e = succ_off_[u]; e < succ_off_[u + 1u]; ++e) {
+            if (!charge_work()) return true;
             const uint32_t v = succ_dst_[e];
             const int32_t vi = static_cast<int32_t>(v);
             if (vi == loop_exit) return true;
@@ -1072,12 +1074,12 @@ class CfgStructurer {
       };
       for (size_t gi = 0u; gi < unique_targets.size(); ++gi) {
         if (case_reaches_outer_exit(unique_targets[gi])) {
-          abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
+          if (abort_reason_ != STRUCT_DEGRADE_WORK_BUDGET) abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
           return false;
         }
       }
       if (has_default && case_reaches_outer_exit(blk.switch_default)) {
-        abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
+        if (abort_reason_ != STRUCT_DEGRADE_WORK_BUDGET) abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
         return false;
       }
     }
