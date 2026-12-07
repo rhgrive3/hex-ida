@@ -371,7 +371,8 @@ static bool match_sign_shift(
   id = resolve_copy(insts, inst_count, id);
   if (id == kNoVal || id >= inst_count) return false;
   const IrInst& ins = insts[id];
-  if (ins.op != OP_LSR && ins.op != OP_ASR) return false;
+  if ((ins.op != OP_LSR && ins.op != OP_ASR) ||
+      (ins.width != 32u && ins.width != 64u)) return false;
   uint64_t sh = 0ULL;
   if (!get_const(insts, inst_count, ins.src1, &sh)) return false;
   const uint64_t expected_sh = (ins.width == 32u) ? 31ULL : 63ULL;
@@ -1543,8 +1544,24 @@ bool match_magic_div_mod(
           }
         }
       } else if (mul_subop == kMulSubopUmulh && !is_asr && total_shift <= 63u) {
-        const uint64_t C = ceil_pow2_div(64u + total_shift, magic);
-        if (C >= 2ULL && verify_udiv64_umulh(magic, total_shift, C)) {
+        bool valid_umulh_shift = false;
+        if (total_shift == 0u) {
+          valid_umulh_shift =
+              ins.op == OP_MUL &&
+              ins.subop == kMulSubopUmulh &&
+              ins.width == 64u;
+        } else {
+          const uint32_t umulh_id = resolve_copy(insts, inst_count, ins.src0);
+          valid_umulh_shift =
+              ins.op == OP_LSR &&
+              ins.width == 64u &&
+              umulh_id != kNoVal && umulh_id < inst_count &&
+              insts[umulh_id].op == OP_MUL &&
+              insts[umulh_id].subop == kMulSubopUmulh &&
+              insts[umulh_id].width == 64u;
+        }
+        const uint64_t C = valid_umulh_shift ? ceil_pow2_div(64u + total_shift, magic) : 0ULL;
+        if (valid_umulh_shift && C >= 2ULL && verify_udiv64_umulh(magic, total_shift, C)) {
           out->matched = 1u;
           out->is_signed = 0u;
           out->is_modulo = 0u;
@@ -1577,18 +1594,18 @@ bool match_magic_div_mod(
   //   OP_ASR(OP_ADD(x, OP_LSR(OP_ASR(x, w-1), w - k)), k)
   //   or OP_ASR(OP_SELECT(x < 0 ? x + (2^k - 1) : x), k)
   // ---------------------------------------------------------------------------
-  if (ins.op == OP_ASR) {
+  if (ins.op == OP_ASR && (ins.width == 32u || ins.width == 64u)) {
     uint64_t k = 0ULL;
-    const uint8_t w = (ins.width == 32u) ? 32u : 64u;
+    const uint8_t w = ins.width;
     if (get_const(insts, inst_count, ins.src1, &k) && k >= 1ULL && k < static_cast<uint64_t>(w - 1u)) {
       const uint32_t s0 = resolve_copy(insts, inst_count, ins.src0);
-      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_ADD) {
+      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_ADD && insts[s0].width == w) {
         const uint32_t a0 = resolve_copy(insts, inst_count, insts[s0].src0);
         const uint32_t a1 = resolve_copy(insts, inst_count, insts[s0].src1);
         auto check_bias = [&](uint32_t x_cand, uint32_t bias_cand) -> bool {
           if (bias_cand == kNoVal || bias_cand >= inst_count) return false;
           const IrInst& b = insts[bias_cand];
-          if (b.op != OP_LSR) return false;
+          if (b.op != OP_LSR || b.width != w) return false;
           uint64_t rsh = 0ULL;
           if (!get_const(insts, inst_count, b.src1, &rsh) || rsh != (static_cast<uint64_t>(w) - k)) {
             return false;
@@ -1610,15 +1627,17 @@ bool match_magic_div_mod(
         };
         if (check_bias(a0, a1) || check_bias(a1, a0)) return true;
       }
-      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_SELECT) {
+      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_SELECT && insts[s0].width == w) {
         const IrInst& sel = insts[s0];
         FoldedCmp fc{};
         if (fold_nzcv_comparison(insts, inst_count, sel.src0, sel.subop, &fc) &&
-            fc.op == CMP_SLT && (fc.rhs_is_zero || is_const_val(insts, inst_count, fc.rhs, 0ULL, w))) {
+            fc.op == CMP_SLT && fc.width == w &&
+            (fc.rhs_is_zero || is_const_val(insts, inst_count, fc.rhs, 0ULL, w))) {
           const uint32_t x_cand = fc.lhs;
           const uint32_t t_val = resolve_copy(insts, inst_count, sel.src1);
           const uint32_t f_val = resolve_copy(insts, inst_count, sel.src2);
-          if (f_val == x_cand && t_val != kNoVal && t_val < inst_count && insts[t_val].op == OP_ADD) {
+          if (f_val == x_cand && t_val != kNoVal && t_val < inst_count &&
+              insts[t_val].op == OP_ADD && insts[t_val].width == w) {
             const uint64_t bias = (1ULL << k) - 1ULL;
             const uint32_t ta0 = resolve_copy(insts, inst_count, insts[t_val].src0);
             const uint32_t ta1 = resolve_copy(insts, inst_count, insts[t_val].src1);
