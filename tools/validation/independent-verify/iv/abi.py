@@ -226,6 +226,10 @@ def param_values(proto: Proto, cfg: InputConfig, rng: random.Random, index: int)
                 v = rng.choice(pool)
             else:
                 v = rng.getrandbits(bits)
+            # Dictionary literals must not leak outside the ABI value width.
+            v &= (1 << bits) - 1
+            if t == 'bool':
+                v &= 1
             if bits < 64 and cfg.upper_garbage and rng.random() < 0.7:
                 v |= rng.getrandbits(64 - bits) << bits
                 tags.append("upper-garbage")
@@ -233,11 +237,11 @@ def param_values(proto: Proto, cfg: InputConfig, rng: random.Random, index: int)
         elif t == "f64":
             v = F64_SPECIAL[(index * (i + 5) + i) % len(F64_SPECIAL)] if corner or rng.random() < 0.5 \
                 else _rand_f64(rng)
-            vals.append(v | (rng.getrandbits(64) << 64))  # upper lane is garbage per AAPCS64
+            vals.append(v | (rng.getrandbits(64) << 64) if cfg.upper_garbage else v)  # upper lane is garbage per AAPCS64
         elif t == "f32":
             v = F32_SPECIAL[(index * (i + 5) + i) % len(F32_SPECIAL)] if corner or rng.random() < 0.5 \
                 else _rand_f32(rng)
-            vals.append(v | (rng.getrandbits(96) << 32))
+            vals.append(v | (rng.getrandbits(96) << 32) if cfg.upper_garbage else v)
         elif t == "v128":
             lanes = [rng.choice(F32_SPECIAL + [rng.getrandbits(32)]) for _ in range(4)]
             vals.append(sum(l << (32 * k) for k, l in enumerate(lanes)))
@@ -246,11 +250,20 @@ def param_values(proto: Proto, cfg: InputConfig, rng: random.Random, index: int)
     return ArgValues(vals, tags)
 
 
-def build_regs(proto: Proto, args: ArgValues, poison: Regs) -> Regs:
+def build_regs(proto: Proto, args: ArgValues, poison: Regs, vary_upper=False, apple_extend=False) -> Regs:
     r = poison.copy()
     for (i, f, reg) in proto.assign():
+        t = proto.params[i]
+        width = INT_TYPES[t][0] if f == "x" else FP_TYPES[t]
+        if apple_extend and f == "x":
+            width = max(32, width)
+        mask = (1 << width) - 1
+        val = args.values[i]
+        if vary_upper:
+            old = r.x[reg] if f == "x" else r.v[reg]
+            val = (val & mask) | (old & ~mask)
         if f == "x":
-            r.x[reg] = args.values[i]
+            r.x[reg] = val
         else:
-            r.v[reg] = args.values[i]
+            r.v[reg] = val
     return r

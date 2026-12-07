@@ -281,6 +281,7 @@ int main(int argc, char **argv) {
   uint32_t max_timeouts = (uint32_t)take64();
   uint32_t ntimeouts = 0;
   if (g_nimg > IV_MAX_IMAGES || g_next > IV_MAX_EXT || g_max_calls > IV_MAX_CALLS_HARD) die("limits");
+  const int linked_dut = !entry;
   if (!entry) entry = (uint64_t)(uintptr_t)iv_dut;
   if (!entry) die("no entry and no linked iv_dut");
 
@@ -301,7 +302,12 @@ int main(int argc, char **argv) {
         covered = pg >= jl && pg < jh;
       }
       if (covered) continue;
-      void *m = mmap((void *)(uintptr_t)pg, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
+      // Candidate runs may inspect the original images as data, but must
+      // never execute them (including a tail call or integer-to-pointer call).
+      // The external stub mapping below remains executable on both sides.
+      int prot = PROT_READ | PROT_WRITE;
+      if (!linked_dut) prot |= PROT_EXEC;
+      void *m = mmap((void *)(uintptr_t)pg, 0x1000, prot,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
       if (m == MAP_FAILED || (uint64_t)(uintptr_t)m != pg) die("cannot map image page");
     }

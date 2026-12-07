@@ -100,8 +100,9 @@ iv/selftest.py     self-test used by tests/independent-verify.test.mjs
   hang only on inputs where the original itself does not return cannot
   starve compared vectors (self-test `st_hang`).
 * **Self-checks**: the run aborts (`verifier-self-check-failed`) if the
-  recompiled run executed the original image (the most dangerous verifier
-  defect: comparing the original with itself).
+  recompiled run entered the original image. All original image pages are
+  non-executable during candidate execution, including indirect calls and
+  tail jumps into the original, while still readable for data references.
 
 ### B. SMT equivalence
 

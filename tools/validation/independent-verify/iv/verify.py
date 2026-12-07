@@ -85,7 +85,8 @@ def make_plan(subject, opts: Options, apple_extend=False, only=None):
         pb = abi.poison_regs(random.Random(opts.seed * 7919 + i * 2 + 1))
         seed = opts.seed * 104729 + i
         a_vecs.append(Vector(abi.build_regs(subject.proto, args, pa), seed, tags=tuple(args.tags)))
-        b_vecs.append(Vector(abi.build_regs(subject.proto, args, pb), seed, tags=tuple(args.tags)))
+        b_vecs.append(Vector(abi.build_regs(subject.proto, args, pb, vary_upper=opts.garbage,
+                                           apple_extend=apple_extend), seed, tags=tuple(args.tags)))
         meta.append(args)
     plan = Plan(subject.images, subject.ext_kinds(), a_vecs + b_vecs, entry=subject.entry,
                 timeout_ms=opts.timeout_ms)
