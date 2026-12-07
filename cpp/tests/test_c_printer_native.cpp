@@ -29,17 +29,41 @@ static bool linemap_has(const HexLineMapEntry* lm, uint32_t cnt, uint32_t line_n
   return false;
 }
 
-static bool check_c_syntax_gnu11(const char* code, const char* extra_flags = "") {
+static bool check_c_syntax_cc(const char* cc, const char* code, const char* std_flag,
+                              const char* extra_flags = "") {
   char cmd[512];
   std::snprintf(cmd, sizeof(cmd),
-                "clang -fsyntax-only -x c -std=gnu11 -Werror=int-conversion %s -",
-                extra_flags ? extra_flags : "");
+                "%s -fsyntax-only -x c %s -Werror=int-conversion -Werror=pointer-to-int-cast "
+                "-Werror=implicit-function-declaration %s -",
+                cc, std_flag, extra_flags ? extra_flags : "");
   std::FILE* pipe = popen(cmd, "w");
   if (!pipe) return false;
   const size_t n = std::strlen(code);
   const size_t written = std::fwrite(code, 1u, n, pipe);
   const int rc = pclose(pipe);
   return written == n && rc == 0;
+}
+
+static bool check_c_syntax_gnu11(const char* code, const char* extra_flags = "") {
+  return check_c_syntax_cc("clang", code, "-std=gnu11", extra_flags) &&
+         check_c_syntax_cc("gcc", code, "-std=gnu11", extra_flags);
+}
+
+static bool check_c_syntax_all_modes(const char* code) {
+  return check_c_syntax_cc("clang", code, "-std=c11") &&
+         check_c_syntax_cc("gcc", code, "-std=c11") &&
+         check_c_syntax_cc("clang", code, "-std=c11", "-D_XOPEN_SOURCE -D_XOPEN_SOURCE_EXTENDED=1") &&
+         check_c_syntax_cc("gcc", code, "-std=c11", "-D_XOPEN_SOURCE -D_XOPEN_SOURCE_EXTENDED=1") &&
+         check_c_syntax_cc("clang", code, "-std=c11", "-D_XOPEN_SOURCE=500") &&
+         check_c_syntax_cc("gcc", code, "-std=c11", "-D_XOPEN_SOURCE=500") &&
+         check_c_syntax_cc("clang", code, "-std=c11", "-D_XOPEN_SOURCE=700") &&
+         check_c_syntax_cc("gcc", code, "-std=c11", "-D_XOPEN_SOURCE=700") &&
+         check_c_syntax_cc("clang", code, "-std=c11", "-D_DEFAULT_SOURCE") &&
+         check_c_syntax_cc("gcc", code, "-std=c11", "-D_DEFAULT_SOURCE") &&
+         check_c_syntax_cc("clang", code, "-std=gnu11") &&
+         check_c_syntax_cc("gcc", code, "-std=gnu11") &&
+         check_c_syntax_cc("clang", code, "-std=gnu11", "-D_GNU_SOURCE") &&
+         check_c_syntax_cc("gcc", code, "-std=gnu11", "-D_GNU_SOURCE");
 }
 
 static void init_arena(uint8_t* storage, size_t cap, hex::Arena& arena) {
@@ -804,7 +828,7 @@ static void test_direct_call_extern_decls_and_x0_casts() {
   assert(!declared("sub_V"));
   assert(!declared("sub_Q"));
   assert(!declared("__builtin_trap"));
-  assert(!declared("extern void self_fn"));
+  assert(!declared("self_fn"));
   assert(contains(t, "p = (void*)sub_A(1);"));
   assert(contains(t, "q = ((uint32_t*)sub_A(2));"));
   assert(contains(t, "f = sub_F();"));
@@ -968,7 +992,7 @@ static void test_call_extern_math_header_cast_priority_and_custom_ptr() {
     sig->param_count = 1u;
     CType fptr{};
     fptr.kind = CTYPE_FUNC_PTR;
-    fptr.ptr_depth = 1u;
+    fptr.ptr_depth = 0u;
     fptr.func_sig = sig;
     CExpr* cast_target = b.make_cast(fptr, b.make_var("sub_cast_tail", CType::u(64u)));
     CExpr* cargs[1] = {b.make_var("a1", CType::f(32u))};
@@ -1080,13 +1104,6 @@ static void test_call_extern_math_header_cast_priority_and_custom_ptr() {
     assert(contains(pr_int.text, "return (uint64_t)external_ptr();"));
     assert(check_c_syntax_gnu11(pr_int.text));
 
-    // A pointer-to-narrow result must first convert to pointer-width integer.
-    fn_int.ret_type = CType::u(32u);
-    CPrintResult pr_narrow = print_c_function(arena, fn_int, opts);
-    assert(pr_narrow.ok && !pr_narrow.truncated);
-    assert(contains(pr_narrow.text, "return (uint32_t)(uintptr_t)external_ptr();"));
-    assert(check_c_syntax_gnu11(pr_narrow.text));
-
     CStmt* stmts_ptr[1] = {
         b.make_return(b.make_call("external_u64", nullptr, 0u, CType::u(64u))),
     };
@@ -1175,6 +1192,441 @@ static void test_call_extern_math_header_cast_priority_and_custom_ptr() {
   }
 }
 
+static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
+  static uint8_t buf[512 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  CPrinterOptions opts{};
+  opts.emit_function_header = true;
+  opts.emit_stdint_header = true;
+
+  // (c) <math.h> extensions (lgamma_r, lgammaf_r, j0f, sincosf) across
+  // -std=c11, -std=gnu11, -std=gnu11 -D_GNU_SOURCE with and without <math.h>.
+  {
+    CDecl params[4] = {
+        b.make_decl("x", CType::f(64u)),
+        b.make_decl("xf", CType::f(32u)),
+        b.make_decl("signp", CType::ptr_to(CType::i(32u))),
+        b.make_decl("outf", CType::ptr_to(CType::f(32u))),
+    };
+    CExpr* lg_args[2] = {b.make_var("x", CType::f(64u)), b.make_var("signp", CType::ptr_to(CType::i(32u)))};
+    CExpr* lgf_args[2] = {b.make_var("xf", CType::f(32u)), b.make_var("signp", CType::ptr_to(CType::i(32u)))};
+    CExpr* j0f_args[1] = {b.make_var("xf", CType::f(32u))};
+    CExpr* sc_args[3] = {
+        b.make_var("xf", CType::f(32u)),
+        b.make_var("outf", CType::ptr_to(CType::f(32u))),
+        b.make_var("outf", CType::ptr_to(CType::f(32u))),
+    };
+    CType sc_params[3] = {CType::f(32u), CType::ptr_to(CType::f(32u)), CType::ptr_to(CType::f(32u))};
+    CType sc_fptr = b.make_func_ptr_type(CType::void_t(), sc_params, 3u);
+    CExpr* sc_cast = b.make_cast(sc_fptr, b.make_var("sincosf", CType::ptr_to(CType::void_t())));
+    sc_cast->flags |= kCExprFlagKeepCast;
+
+    CExpr* d1_args[1] = {b.make_var("x", CType::f(64u))};
+    CExpr* d2_args[2] = {b.make_var("x", CType::f(64u)), b.make_var("x", CType::f(64u))};
+    CStmt* stmts[8] = {
+        b.make_expr_stmt(b.make_call("lgamma_r", lg_args, 2u, CType::f(64u))),
+        b.make_expr_stmt(b.make_call("lgammaf_r", lgf_args, 2u, CType::f(32u))),
+        b.make_expr_stmt(b.make_call("j0", d1_args, 1u, CType::f(64u))),
+        b.make_expr_stmt(b.make_call("j0f", j0f_args, 1u, CType::f(32u))),
+        b.make_expr_stmt(b.make_call("scalb", d2_args, 2u, CType::f(64u))),
+        b.make_expr_stmt(b.make_call("gamma", d1_args, 1u, CType::f(64u))),
+        b.make_expr_stmt(b.make_call("pow10", d1_args, 1u, CType::f(64u))),
+        b.make_expr_stmt(b.make_indirect_call(sc_cast, sc_args, 3u, CType::void_t())),
+    };
+    CFuncAst fn{};
+    fn.name = "use_math_exts";
+    fn.ret_type = CType::void_t();
+    fn.params = params;
+    fn.param_count = 4u;
+    fn.body = b.make_block(stmts, 8u);
+
+    fn.arm64_math_header = true;
+    CPrintResult pr_with = print_c_function(arena, fn, opts);
+    assert(pr_with.ok && !pr_with.truncated);
+    assert(contains(pr_with.text, "#include <math.h>\n"));
+    assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE)))\nextern float lgammaf_r();\n#endif\n"));
+    assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE) || defined(_XOPEN_SOURCE)))\nextern double j0();\n#endif\n"));
+    assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE) || (defined(_XOPEN_SOURCE) && (_XOPEN_SOURCE + 0) < 600)))\nextern double gamma();\n#endif\n"));
+    assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE) || (defined(_XOPEN_SOURCE) && ((_XOPEN_SOURCE + 0) >= 500 || defined(_XOPEN_SOURCE_EXTENDED)) && (_XOPEN_SOURCE + 0) < 700)))\nextern double scalb();\n#endif\n"));
+    assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && defined(_GNU_SOURCE))\nextern uint64_t sincosf();\n#endif\n"));
+    assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && defined(_GNU_SOURCE) && (__GLIBC__ < 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 27)))\nextern double pow10();\n#endif\n"));
+    assert(check_c_syntax_all_modes(pr_with.text));
+
+    fn.arm64_math_header = false;
+    CPrintResult pr_without = print_c_function(arena, fn, opts);
+    assert(pr_without.ok && !pr_without.truncated);
+    assert(!contains(pr_without.text, "#include <math.h>\n"));
+    assert(!contains(pr_without.text, "defined(__GLIBC__)"));
+    assert(contains(pr_without.text, "extern double lgamma_r();\n"));
+    assert(contains(pr_without.text, "extern float lgammaf_r();\n"));
+    assert(contains(pr_without.text, "extern double j0();\n"));
+    assert(contains(pr_without.text, "extern float j0f();\n"));
+    assert(contains(pr_without.text, "extern double scalb();\n"));
+    assert(contains(pr_without.text, "extern double gamma();\n"));
+    assert(contains(pr_without.text, "extern double pow10();\n"));
+    assert(contains(pr_without.text, "extern uint64_t sincosf();\n"));
+    assert(check_c_syntax_all_modes(pr_without.text));
+  }
+
+  // (d) Narrow pointer -> integer tail returns (uint32_t, uint16_t, uint8_t)
+  // must route through uintptr_t and pass -Werror=pointer-to-int-cast.
+  {
+    const struct { const char* fname; CType ret; const char* expected; } cases[] = {
+        {"wrap_u32", CType::u(32u), "return (uint32_t)(uintptr_t)external_ptr();"},
+        {"wrap_u16", CType::u(16u), "return (uint16_t)(uintptr_t)external_ptr();"},
+        {"wrap_u8",  CType::u(8u),  "return (uint8_t)(uintptr_t)external_ptr();"},
+    };
+    for (const auto& tc : cases) {
+      CStmt* stmts[1] = {
+          b.make_return(b.make_call("external_ptr", nullptr, 0u, CType::ptr_to(CType::void_t()))),
+      };
+      CFuncAst fn{};
+      fn.name = tc.fname;
+      fn.ret_type = tc.ret;
+      fn.body = b.make_block(stmts, 1u);
+      CPrintResult pr = print_c_function(arena, fn, opts);
+      assert(pr.ok && !pr.truncated);
+      assert(contains(pr.text, tc.expected));
+      assert(check_c_syntax_gnu11(pr.text));
+    }
+  }
+
+  // (e) CallExternSet state machine:
+  //   - cast_target + direct uint32_t + void* + uint32_t stays uint64_t (no regression)
+  //   - cast_target + direct float + void* -> Conflict -> uint64_t (not float!)
+  //   - non-cast + direct float + void* -> Conflict -> skipped
+  //   - __errno_location IS declared, __builtin_trap / __hex_a64_fmax are NOT
+  {
+    const CType vp = CType::ptr_to(CType::void_t());
+    CType fp_ty = b.make_func_ptr_type(CType::u(64u), nullptr, 0u);
+    CExpr* c_mix = b.make_cast(fp_ty, b.make_var("fn_mix3", vp));
+    c_mix->flags |= kCExprFlagKeepCast;
+    CExpr* c_conf = b.make_cast(fp_ty, b.make_var("fn_fp_x0_cast", vp));
+    c_conf->flags |= kCExprFlagKeepCast;
+
+    CDecl locals[4] = {
+        b.make_decl("u32", CType::u(32u)),
+        b.make_decl("p", vp),
+        b.make_decl("f", CType::f(32u)),
+        b.make_decl("u64", CType::u(64u)),
+    };
+    CStmt* stmts[11] = {
+        b.make_expr_stmt(b.make_indirect_call(c_mix, nullptr, 0u, CType::u(64u))),
+        b.make_assign(b.make_var("u32", CType::u(32u)), b.make_call("fn_mix3", nullptr, 0u, CType::u(32u))),
+        b.make_assign(b.make_var("p", vp), b.make_call("fn_mix3", nullptr, 0u, vp)),
+        b.make_assign(b.make_var("u32", CType::u(32u)), b.make_call("fn_mix3", nullptr, 0u, CType::u(32u))),
+        // Also check no double cast when assigning X0-widened call to uint64_t
+        b.make_assign(b.make_var("u64", CType::u(64u)), b.make_call("fn_mix3", nullptr, 0u, vp)),
+        b.make_expr_stmt(b.make_indirect_call(c_conf, nullptr, 0u, CType::u(64u))),
+        b.make_assign(b.make_var("f", CType::f(32u)), b.make_call("fn_fp_x0_cast", nullptr, 0u, CType::f(32u))),
+        b.make_assign(b.make_var("p", vp), b.make_call("fn_fp_x0_cast", nullptr, 0u, vp)),
+        b.make_assign(b.make_var("p", vp), b.make_call("__errno_location", nullptr, 0u, vp)),
+        b.make_expr_stmt(b.make_call("__builtin_trap", nullptr, 0u, CType::void_t())),
+        b.make_return(nullptr),
+    };
+    CFuncAst fn{};
+    fn.name = "test_state_machine";
+    fn.ret_type = CType::void_t();
+    fn.locals = locals;
+    fn.local_count = 4u;
+    fn.body = b.make_block(stmts, 11u);
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "extern uint64_t fn_mix3();\n"));
+    assert(!contains(pr.text, "extern uint32_t fn_mix3();\n"));
+    assert(contains(pr.text, "extern uint64_t fn_fp_x0_cast();\n"));
+    assert(!contains(pr.text, "extern float fn_fp_x0_cast();\n"));
+    assert(contains(pr.text, "extern void* __errno_location();\n"));
+    assert(!contains(pr.text, "extern void __builtin_trap"));
+    assert(contains(pr.text, "u64 = fn_mix3();"));
+    assert(!contains(pr.text, "(uint64_t)((void*)fn_mix3())"));
+    assert(check_c_syntax_gnu11(pr.text));
+
+    // Also verify __hex_* helper prefix is never extern-declared.
+    CStmt* hs[1] = {b.make_expr_stmt(b.make_call("__hex_a64_fmax", nullptr, 0u, CType::f(64u)))};
+    CFuncAst hfn{};
+    hfn.name = "skip_hex_prefix";
+    hfn.ret_type = CType::void_t();
+    hfn.body = b.make_block(hs, 1u);
+    CPrintResult hpr = print_c_function(arena, hfn, opts);
+    assert(hpr.ok && !hpr.truncated);
+    assert(!contains(hpr.text, "extern double __hex_a64_fmax"));
+  }
+
+  // (f) bool* return triggers #include <stdbool.h>, CSTMT_RETURN unwraps
+  // redundant cast, printed_type prefers local decl over ref e->type, and
+  // negative signed narrow constant is not cast to pointer.
+  {
+    const CType bp = CType::ptr_to(CType::bool_t());
+    CStmt* stmts[1] = {b.make_return(b.make_call("get_flag_ptr", nullptr, 0u, bp))};
+    CFuncAst fn{};
+    fn.name = "ret_bool_ptr";
+    fn.ret_type = bp;
+    fn.body = b.make_block(stmts, 1u);
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "#include <stdbool.h>\n"));
+    assert(contains(pr.text, "extern bool* get_flag_ptr();\n"));
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+  {
+    const CType vp = CType::ptr_to(CType::void_t());
+    CDecl locals[2] = {
+        b.make_decl("loc_ptr", vp),
+        b.make_decl("p", vp),
+    };
+    // loc_ptr is declared void*, but var reference carries stale uint64_t type;
+    // returning it from a uint32_t function must still cast via uintptr_t, and
+    // CSTMT_RETURN must unwrap redundant cast around loc_ptr.
+    CExpr* stale_ref = b.make_var("loc_ptr", CType::u(64u));
+    CExpr* redundant_cast = b.make_cast(CType::u(64u), stale_ref);
+    CExpr* neg_i32 = b.make_const_int(static_cast<uint64_t>(-1), CType::i(32u), true, false);
+    CStmt* stmts[2] = {
+        b.make_assign(b.make_var("p", vp), neg_i32),
+        b.make_return(redundant_cast),
+    };
+    CFuncAst fn{};
+    fn.name = "ret_local_ptr_as_u32";
+    fn.ret_type = CType::u(32u);
+    fn.locals = locals;
+    fn.local_count = 2u;
+    fn.body = b.make_block(stmts, 2u);
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "p = -1;"));
+    assert(!contains(pr.text, "p = (void*)-1;"));
+    assert(contains(pr.text, "return (uint32_t)(uintptr_t)loc_ptr;"));
+  }
+
+  // (g) Adversarial regressions:
+  //   1) Narrow uint32_t / bool site casts on an X0-widened call assigned to void*
+  //      must NOT be suppressed (preserve truncation / bool normalization via uintptr_t).
+  {
+    const CType vp = CType::ptr_to(CType::void_t());
+    CDecl locals[2] = {
+        b.make_decl("p", vp),
+        b.make_decl("q", vp),
+    };
+    CStmt* stmts[4] = {
+        b.make_expr_stmt(b.make_call("sub_narrow_x0", nullptr, 0u, CType::u(64u))),
+        b.make_assign(b.make_var("p", vp), b.make_call("sub_narrow_x0", nullptr, 0u, CType::u(32u))),
+        b.make_assign(b.make_var("q", vp), b.make_call("sub_narrow_x0", nullptr, 0u, CType::bool_t())),
+        b.make_return(nullptr),
+    };
+    CFuncAst fn{};
+    fn.name = "preserve_narrow_and_bool_site_casts";
+    fn.ret_type = CType::void_t();
+    fn.locals = locals;
+    fn.local_count = 2u;
+    fn.body = b.make_block(stmts, 4u);
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "#include <stdbool.h>\n"));
+    assert(contains(pr.text, "extern uint64_t sub_narrow_x0();\n"));
+    assert(contains(pr.text, "p = (void*)(uintptr_t)((uint32_t)sub_narrow_x0());"));
+    assert(contains(pr.text, "q = (void*)(uintptr_t)((bool)sub_narrow_x0());"));
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+
+  //   2) glibc internal <math.h> helpers (__isnanf, __signbit) must not be
+  //      redeclared when #include <math.h> is emitted.
+  {
+    CDecl params[2] = {b.make_decl("xf", CType::f(32u)), b.make_decl("xd", CType::f(64u))};
+    CExpr* a_f[1] = {b.make_var("xf", CType::f(32u))};
+    CExpr* a_d[1] = {b.make_var("xd", CType::f(64u))};
+    CStmt* stmts[2] = {
+        b.make_expr_stmt(b.make_call("__isnanf", a_f, 1u, CType::i(32u))),
+        b.make_return(b.make_call("__signbit", a_d, 1u, CType::i(32u))),
+    };
+    CFuncAst fn{};
+    fn.name = "use_glibc_math_internals";
+    fn.ret_type = CType::i(32u);
+    fn.params = params;
+    fn.param_count = 2u;
+    fn.body = b.make_block(stmts, 2u);
+    fn.arm64_math_header = true;
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(!contains(pr.text, "extern int32_t __isnanf"));
+    assert(!contains(pr.text, "extern int32_t __signbit"));
+    assert(check_c_syntax_all_modes(pr.text));
+  }
+
+  //   3) Function-pointer cast returning bool (`((bool(*)(float))fn)(x)`) must
+  //      emit #include <stdbool.h>.
+  {
+    CType fparam = CType::f(32u);
+    CType fp_bool = b.make_func_ptr_type(CType::bool_t(), &fparam, 1u);
+    CExpr* cast_fn = b.make_cast(fp_bool, b.make_var("check_f", CType::ptr_to(CType::void_t())));
+    cast_fn->flags |= kCExprFlagKeepCast;
+    CExpr* args[1] = {b.make_var("x", CType::f(32u))};
+    CDecl params[1] = {b.make_decl("x", CType::f(32u))};
+    CStmt* stmts[1] = {b.make_return(b.make_indirect_call(cast_fn, args, 1u, CType::i(32u)))};
+    CFuncAst fn{};
+    fn.name = "cast_fp_ret_bool";
+    fn.ret_type = CType::i(32u);
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.body = b.make_block(stmts, 1u);
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "#include <stdbool.h>\n"));
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+
+  //   4) Unprototyped void call mixed with prototyped call_sig in EITHER order
+  //      must transition to Conflict (skip extern decl) instead of emitting a
+  //      prototype that fails compilation at the 0-arg void call.
+  {
+    for (int order = 0; order < 2; ++order) {
+      CType fparam = CType::f(32u);
+      const CFuncSig* vsig = b.make_func_sig(CType::void_t(), &fparam, 1u, true);
+      CExpr* a1[1] = {b.make_var("x", CType::f(32u))};
+      CExpr* c_proto = b.make_call("mixed_vfn", a1, 1u, CType::void_t());
+      c_proto->call_sig = vsig;
+      CExpr* c_unproto = b.make_call("mixed_vfn", nullptr, 0u, CType::void_t());
+      CStmt* stmts[2] = {
+          b.make_expr_stmt(order == 0 ? c_proto : c_unproto),
+          b.make_expr_stmt(order == 0 ? c_unproto : c_proto),
+      };
+      CDecl params[1] = {b.make_decl("x", CType::f(32u))};
+      CFuncAst fn{};
+      fn.name = order == 0 ? "void_sig_conflict_a" : "void_sig_conflict_b";
+      fn.ret_type = CType::void_t();
+      fn.params = params;
+      fn.param_count = 1u;
+      fn.body = b.make_block(stmts, 2u);
+      CPrintResult pr = print_c_function(arena, fn, opts);
+      assert(pr.ok && !pr.truncated);
+      assert(!contains(pr.text, "extern void mixed_vfn("));
+    }
+  }
+
+  //   5) emit_call_arg converts integer arg to pointer fixed param of a
+  //      prototyped direct call, and param_count==0 && is_variadic emits `()`.
+  {
+    const CType vp = CType::ptr_to(CType::void_t());
+    const CFuncSig* psig = b.make_func_sig(CType::void_t(), &vp, 1u, true);
+    CExpr* args[1] = {b.make_var("addr", CType::u(64u))};
+    CExpr* c = b.make_call("take_ptr_var", args, 1u, CType::void_t());
+    c->call_sig = psig;
+    const CFuncSig* v0sig = b.make_func_sig(CType::u(64u), nullptr, 0u, true);
+    CExpr* c0 = b.make_call("var_zero_fixed", nullptr, 0u, CType::u(64u));
+    c0->call_sig = v0sig;
+    CDecl params[1] = {b.make_decl("addr", CType::u(64u))};
+    CStmt* stmts[2] = {b.make_expr_stmt(c), b.make_return(c0)};
+    CFuncAst fn{};
+    fn.name = "proto_arg_cast_and_var0";
+    fn.ret_type = CType::u(64u);
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.body = b.make_block(stmts, 2u);
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "extern void take_ptr_var(void*, ...);\n"));
+    assert(contains(pr.text, "take_ptr_var((void*)addr);"));
+    assert(contains(pr.text, "extern uint64_t var_zero_fixed();\n"));
+    assert(!contains(pr.text, "var_zero_fixed(...)"));
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+
+  //   6) Cast-call / indirect function-pointer call argument conversion:
+  //      uint64_t v1 (with stale refined ref void*) passed to ((void(*)(void*, float))foo)(v1, x)
+  //      must convert v1 to (void*)v1 and compile cleanly under Clang & GCC.
+  {
+    const CType vp = CType::ptr_to(CType::void_t());
+    CType ptys[2] = {vp, CType::f(32u)};
+    CType fp_ty = b.make_func_ptr_type(CType::void_t(), ptys, 2u);
+    CExpr* cast_foo = b.make_cast(fp_ty, b.make_var("foo", vp));
+    cast_foo->flags |= kCExprFlagKeepCast;
+    CExpr* args[2] = {b.make_var("v1", vp), b.make_var("x", CType::f(32u))};
+    CDecl locals[1] = {b.make_decl("v1", CType::u(64u), b.make_const_int(0ULL, CType::u(64u)))};
+    CDecl params[1] = {b.make_decl("x", CType::f(32u))};
+    CStmt* stmts[1] = {b.make_expr_stmt(b.make_indirect_call(cast_foo, args, 2u, CType::void_t()))};
+    CFuncAst fn{};
+    fn.name = "cast_call_arg_ptr_conv";
+    fn.ret_type = CType::void_t();
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.locals = locals;
+    fn.local_count = 1u;
+    fn.body = b.make_block(stmts, 1u);
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "((void (*)(void*, float))foo)((void*)v1, x);"));
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+
+  //   7) Order symmetry of (D1, D2, U) / (U, D1, D2) / (D1, U, D2) for
+  //      has_unproto_void with non-proto-required vs proto-required call_sig.
+  {
+    CType u64 = CType::u(64u);
+    const CFuncSig* opt_sig = b.make_func_sig(u64, &u64, 1u, false);
+    CType f32 = CType::f(32u);
+    const CFuncSig* req_sig = b.make_func_sig(u64, &f32, 1u, true);
+    for (int mode = 0; mode < 2; ++mode) {
+      const CFuncSig* sig = (mode == 0) ? opt_sig : req_sig;
+      const char* cname = (mode == 0) ? "sym_opt_fn" : "sym_req_fn";
+      for (int perm = 0; perm < 3; ++perm) {
+        CExpr* a1[1] = {b.make_var("a", mode == 0 ? u64 : f32)};
+        CExpr* d1 = b.make_call(cname, a1, 1u, u64);
+        d1->call_sig = sig;
+        CExpr* d2 = b.make_call(cname, a1, 1u, u64);
+        d2->call_sig = sig;
+        CExpr* u = b.make_call(cname, nullptr, 0u, CType::void_t());
+        CStmt* stmts[3];
+        if (perm == 0) {
+          stmts[0] = b.make_expr_stmt(d1); stmts[1] = b.make_expr_stmt(d2); stmts[2] = b.make_expr_stmt(u);
+        } else if (perm == 1) {
+          stmts[0] = b.make_expr_stmt(u); stmts[1] = b.make_expr_stmt(d1); stmts[2] = b.make_expr_stmt(d2);
+        } else {
+          stmts[0] = b.make_expr_stmt(d1); stmts[1] = b.make_expr_stmt(u); stmts[2] = b.make_expr_stmt(d2);
+        }
+        CDecl params[1] = {b.make_decl("a", mode == 0 ? u64 : f32)};
+        CFuncAst fn{};
+        fn.name = "sym_void_order";
+        fn.ret_type = CType::void_t();
+        fn.params = params;
+        fn.param_count = 1u;
+        fn.body = b.make_block(stmts, 3u);
+        CPrintResult pr = print_c_function(arena, fn, opts);
+        assert(pr.ok && !pr.truncated);
+        if (mode == 0) {
+          assert(contains(pr.text, "extern uint64_t sym_opt_fn();\n"));
+          assert(check_c_syntax_gnu11(pr.text));
+        } else {
+          assert(!contains(pr.text, "extern uint64_t sym_req_fn"));
+        }
+      }
+    }
+  }
+
+  //   8) hex_ret_*_t direct call is declared after its typedef when
+  //      arm64_ret_typedef_mask emits the typedef.
+  {
+    const CType hfa2 = CType::custom("hex_ret_f32x2_t", 64u);
+    CDecl locals[1] = {b.make_decl("r", hfa2)};
+    CStmt* stmts[2] = {
+        b.make_assign(b.make_var("r", hfa2), b.make_call("get_pair_f32", nullptr, 0u, hfa2)),
+        b.make_return(b.make_var("r", hfa2)),
+    };
+    CFuncAst fn{};
+    fn.name = "ret_hfa_pair";
+    fn.ret_type = hfa2;
+    fn.locals = locals;
+    fn.local_count = 1u;
+    fn.body = b.make_block(stmts, 2u);
+    fn.arm64_ret_typedef_mask = kRetTypedefF32x2;
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "extern hex_ret_f32x2_t get_pair_f32();\n"));
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+}
+
 int main() {
   // Aggregate widths must not truncate to 8 bits.
   static_assert(CType::custom(hex::StringView("ret"), 192u).width_bits == 192u);
@@ -1194,6 +1646,7 @@ int main() {
   test_direct_call_extern_decls_and_x0_casts();
   test_call_extern_math_header_cast_priority_and_custom_ptr();
   test_non_c11_main_signature_renamed_and_valid_main_preserved();
+  test_math_ext_guards_narrow_uintptr_state_machine_and_bool();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;
 }

@@ -1626,18 +1626,41 @@ struct LoweringCtx {
       return t;
     };
 
+    bool has_variadic_arg = site && site->has_proto && site->variadic_arg_count > 0u;
+    if (site && site->has_proto && !has_variadic_arg) {
+      for (uint32_t a = 0u; a < site->arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
+        if (site->abi.args[a].is_variadic_anonymous) {
+          has_variadic_arg = true;
+          break;
+        }
+      }
+    }
+    const bool known_variadic = site && site->has_proto && (site->is_variadic || has_variadic_arg);
+    const bool variadic_fixed_short = known_variadic && site->fixed_param_count > argc;
+    const uint32_t sig_param_count =
+        known_variadic
+            ? (variadic_fixed_short ? argc : site->fixed_param_count)
+            : argc;
+
+    auto effective_call_ret = [&]() -> CType {
+      CType r = ret_ty;
+      if (ins.op == OP_TAILCALL && r.kind == CTYPE_VOID && r.ptr_depth == 0u &&
+          self_ret_type.is_known() && !(self_ret_type.kind == CTYPE_VOID && self_ret_type.ptr_depth == 0u)) {
+        r = normalize_sig_type(self_ret_type, false);
+      }
+      return r;
+    };
+
     auto make_typed_call = [&](CExpr* callee_expr) -> CExpr* {
       CType param_tys[kMaxCArgBuf];
-      for (uint32_t i = 0u; i < argc; ++i) {
+      const bool emit_variadic = known_variadic && !variadic_fixed_short && sig_param_count > 0u;
+      const uint32_t pcnt = emit_variadic ? sig_param_count : argc;
+      for (uint32_t i = 0u; i < pcnt; ++i) {
         const CType raw_pt = arg_buf[i] ? arg_buf[i]->type : CType::unknown();
         param_tys[i] = normalize_sig_type(raw_pt, true);
       }
-      CType fn_ret = normalize_sig_type(ret_ty, false);
-      if (ins.op == OP_TAILCALL && fn_ret.kind == CTYPE_VOID && fn_ret.ptr_depth == 0u &&
-          self_ret_type.is_known() && !(self_ret_type.kind == CTYPE_VOID && self_ret_type.ptr_depth == 0u)) {
-        fn_ret = normalize_sig_type(self_ret_type, false);
-      }
-      const CType fn_ptr_ty = builder->make_func_ptr_type(fn_ret, param_tys, argc);
+      const CType fn_ret = normalize_sig_type(effective_call_ret(), false);
+      const CType fn_ptr_ty = builder->make_func_ptr_type(fn_ret, param_tys, pcnt, emit_variadic);
       if (callee_expr && (callee_expr->type.kind != CTYPE_FUNC_PTR || !callee_expr->type.equals(fn_ptr_ty))) {
         CExpr* cast_callee = builder->make_cast(fn_ptr_ty, callee_expr, ins.pc, ins.block);
         if (cast_callee) {
@@ -1649,22 +1672,15 @@ struct LoweringCtx {
     };
 
     bool need_typed_unproto_cast = false;
-    bool has_variadic_arg = site && site->has_proto && site->variadic_arg_count > 0u;
-    if (site && site->has_proto && !has_variadic_arg) {
-      for (uint32_t a = 0u; a < site->arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
-        if (site->abi.args[a].is_variadic_anonymous) {
-          has_variadic_arg = true;
-          break;
-        }
-      }
-    }
-    if (!self_call && (!site || !site->has_proto || !has_variadic_arg)) {
+    bool fail_closed_unproto_decl = false;
+    const CFuncSig* direct_call_sig = nullptr;
+    if (!self_call) {
       bool has_f32_arg = false;
       bool has_wide128_arg = false;
       bool has_scalar128_arg = false;
       bool has_vector128_arg = false;
       bool has_unknown_arg_type = false;
-      for (uint32_t i = 0u; i < argc; ++i) {
+      for (uint32_t i = 0u; i < sig_param_count; ++i) {
         const CExpr* arg = arg_buf[i];
         if (!arg || !arg->type.is_known()) {
           has_unknown_arg_type = true;
@@ -1691,13 +1707,35 @@ struct LoweringCtx {
           ++*unknown_arg_count;
         }
       }
-      // Preserve a typed call when float or scalar 128-bit args are passed,
-      // because CPrinter emits unprototyped extern declarations (`extern ret fn();`)
-      // where default argument promotion would promote float -> double.
-      if ((has_f32_arg || has_scalar128_arg ||
-           ((!site || !site->has_proto) && has_wide128_arg)) &&
-          !has_unknown_arg_type) {
+      if (known_variadic) {
+        // Keep one canonical variadic prototype (`extern ret fn(fixed..., ...);`)
+        // across calls with 0 or >=1 anonymous args so fixed float / __int128
+        // parameters never suffer default argument promotion or split lowering.
+        if (!variadic_fixed_short && sig_param_count > 0u && !has_unknown_arg_type) {
+          CType fixed_tys[kMaxCArgBuf];
+          for (uint32_t i = 0u; i < sig_param_count; ++i) {
+            fixed_tys[i] = normalize_sig_type(arg_buf[i]->type, true);
+          }
+          const CType sig_ret = normalize_sig_type(effective_call_ret(), false);
+          direct_call_sig = builder->make_func_sig(sig_ret, fixed_tys, sig_param_count, true);
+        }
+        if (!direct_call_sig) {
+          // Unconditionally fail closed whenever a sound variadic prototype
+          // cannot be constructed (short fixed args, 0 fixed params, unknown
+          // fixed arg type, or OOM).
+          fail_closed_unproto_decl = true;
+          if (unknown_arg_count) ++*unknown_arg_count;
+        }
+      } else if ((has_f32_arg || has_scalar128_arg ||
+                  ((!site || !site->has_proto) && has_wide128_arg)) &&
+                 !has_unknown_arg_type) {
+        // Preserve a typed call when float or scalar 128-bit args are passed,
+        // because CPrinter emits unprototyped extern declarations (`extern ret fn();`)
+        // where default argument promotion would promote float -> double.
         need_typed_unproto_cast = true;
+      } else if (site && site->has_proto && (has_f32_arg || has_scalar128_arg) && has_unknown_arg_type) {
+        fail_closed_unproto_decl = true;
+        if (unknown_arg_count) ++*unknown_arg_count;
       }
     }
 
@@ -1788,13 +1826,23 @@ struct LoweringCtx {
       direct_callee = hex::StringView(fbuf, fn);
     }
     const bool has_unproto_ret_plan =
-        (!self_call && (!site || !site->has_proto) && call_ret_plans &&
-         call_ret_plans->get(idx).kind != kRetPlanNone);
+        (!self_call && call_ret_plans &&
+         ((!site || !site->has_proto)
+              ? call_ret_plans->get(idx).kind != kRetPlanNone
+              : call_ret_plans->get(idx).kind == kRetPlanVec128));
     if (need_typed_unproto_cast || has_unproto_ret_plan) {
       CExpr* callee_var = builder->make_var(direct_callee, CType::ptr_to(CType::void_t()), ins.pc, ins.block);
       return make_typed_call(callee_var);
     }
-    return builder->make_call(direct_callee, arg_buf, argc, ret_ty, ins.pc, ins.block);
+    const CType direct_ret = effective_call_ret();
+    CExpr* call_e = builder->make_call(direct_callee, arg_buf, argc, direct_ret, ins.pc, ins.block);
+    if (call_e) {
+      call_e->call_sig = direct_call_sig;
+      if (fail_closed_unproto_decl) {
+        call_e->flags |= kCExprFlagNoUnprotoDecl;
+      }
+    }
+    return call_e;
   }
 
   // True when the value belongs to the architectural NZCV SSA slot.
@@ -3176,6 +3224,7 @@ struct LoweringCtx {
             if (unhandled_op_count) ++*unhandled_op_count;
             return make_var_for_inst(idx, pc, blk);
         }
+        if (uses_math_header) *uses_math_header = true;
         CExpr* args[1] = {fp_scalar_operand(ins.src0, ins.width, pc, blk, depth)};
         return builder->make_call(hex::StringView(fn, cstr_len_bounded(fn, 32u)), args, 1u, ty, pc, blk);
       }
@@ -3186,8 +3235,13 @@ struct LoweringCtx {
       case OP_FP_MINNM: {
         const bool f32 = (ins.width == 32u);
         const char* fn = nullptr;
-        if (ins.op == OP_FP_MAXNM)      fn = f32 ? "fmaxf" : "fmax";
-        else if (ins.op == OP_FP_MINNM) fn = f32 ? "fminf" : "fmin";
+        if (ins.op == OP_FP_MAXNM) {
+          if (uses_math_header) *uses_math_header = true;
+          fn = f32 ? "fmaxf" : "fmax";
+        } else if (ins.op == OP_FP_MINNM) {
+          if (uses_math_header) *uses_math_header = true;
+          fn = f32 ? "fminf" : "fmin";
+        }
         else {
           if (uses_arm64_fp_minmax) *uses_arm64_fp_minmax = true;
           fn = (ins.op == OP_FP_MAX) ? (f32 ? "__hex_a64_fmaxf" : "__hex_a64_fmax")

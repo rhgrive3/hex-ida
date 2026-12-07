@@ -114,6 +114,8 @@ struct SsaCallSite {
   bool unprototyped_stack_args_unknown;
   uint32_t variadic_arg_count;
   uint32_t variadic_arg_ids[16];
+  bool is_variadic;
+  uint32_t fixed_param_count;
 };
 
 struct SsaCallAbiTable {

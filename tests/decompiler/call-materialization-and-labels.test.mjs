@@ -189,21 +189,30 @@ char *func_strdup_upper(const char *s) {
     const resp = await product.query.decompile(await product.query.snapshot(), fn.address);
     const code = resp?.value?.pseudocode || '';
 
+    const sigStart = code.search(/\bfunc_strdup_upper\s*\(/);
+    assert.ok(sigStart >= 0, `expected func_strdup_upper definition:\n${code}`);
+    const bodyStart = code.indexOf('{', sigStart);
+    assert.ok(bodyStart >= 0, `expected function body:\n${code}`);
+    const body = code.slice(bodyStart + 1);
+
     // strlen's result is materialized once and feeds malloc(n + 1), either
     // directly or through one temporary. Variable names are not part of it.
-    const strlenMatch = code.match(/\b([A-Za-z_]\w*)\s*=\s*strlen\(([^\n;]+)\)\s*;/);
+    const strlenMatch = body.match(/\b([A-Za-z_]\w*)\s*=\s*strlen\(([^\n;]+)\)\s*;/);
     assert.ok(strlenMatch, `expected n = strlen(...):\n${code}`);
     const strlenVar = strlenMatch[1];
     assert.equal(strlenMatch[2].split(',').length, 1, `strlen must have 1 argument, got: ${strlenMatch[2]}`);
-    assert.equal((code.match(/\bstrlen\(/g) || []).length, 1, `strlen must be called once:\n${code}`);
+    assert.equal((body.match(/\bstrlen\(/g) || []).length, 1, `strlen must be called once:\n${code}`);
 
     const plusOne = `${strlenVar}\\s*\\+\\s*1`;
-    const sumVar = code.match(new RegExp(`\\b([A-Za-z_]\\w*)\\s*=\\s*${plusOne}\\s*;`))?.[1];
+    const sumVar = body.match(new RegExp(`\\b([A-Za-z_]\\w*)\\s*=\\s*${plusOne}\\s*;`))?.[1];
     const mallocArg = sumVar ? `(?:${plusOne}|${sumVar})` : plusOne;
-    const mallocMatch = code.match(new RegExp(`\\b([A-Za-z_]\\w*)\\s*=\\s*malloc\\(${mallocArg}\\)\\s*;`));
+    const castPrefix = '(?:\\([^)]*\\)\\s*)*';
+    const mallocMatch = body.match(new RegExp(
+      `\\b([A-Za-z_]\\w*)\\s*=\\s*(?:${castPrefix}malloc\\(${mallocArg}\\)|\\(\\s*${castPrefix}malloc\\(${mallocArg}\\)\\s*\\))\\s*;`,
+    ));
     assert.ok(mallocMatch, `expected p = malloc(${strlenVar} + 1):\n${code}`);
     const mallocVar = mallocMatch[1];
-    assert.match(code, new RegExp(`\\b${mallocVar}\\s*[!=]=\\s*0\\b|\\b0\\s*[!=]=\\s*${mallocVar}\\b`),
+    assert.match(body, new RegExp(`\\b${mallocVar}\\s*[!=]=\\s*0\\b|\\b0\\s*[!=]=\\s*${mallocVar}\\b`),
       `expected null check on ${mallocVar}:\n${code}`);
 
     // Both paths return the malloc result (NULL on failure is that same value).
@@ -216,17 +225,117 @@ char *func_strdup_upper(const char *s) {
   }
 });
 
+function stripCComments(code) {
+  return code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+}
+
+function extractAssignments(code, varName) {
+  const writes = [];
+  const re = new RegExp(`\\b${varName}\\b\\s*=(?!=)`, 'g');
+  let m;
+  while ((m = re.exec(code)) !== null) {
+    let i = m.index + m[0].length;
+    let depth = 0;
+    const start = i;
+    while (i < code.length) {
+      const ch = code[i];
+      if (ch === '(') {
+        depth++;
+      } else if (ch === ')') {
+        if (depth === 0) break;
+        depth--;
+      } else if ((ch === ';' || ch === ',') && depth === 0) {
+        break;
+      }
+      i++;
+    }
+    writes.push(code.slice(start, i));
+  }
+  return writes;
+}
+
+function isExactMallocCall(rhs) {
+  let s = rhs.trim();
+  while (s.startsWith('(') && s.endsWith(')')) {
+    let depth = 0;
+    let wrapsAll = true;
+    for (let i = 0; i < s.length - 1; i++) {
+      if (s[i] === '(') depth++;
+      else if (s[i] === ')') depth--;
+      if (depth === 0) {
+        wrapsAll = false;
+        break;
+      }
+    }
+    if (!wrapsAll) break;
+    s = s.slice(1, -1).trim();
+  }
+  s = s.replace(/^(?:\([^)]*\)\s*)+/, '').trim();
+  if (!s.startsWith('malloc(') || !s.endsWith(')')) return false;
+  let depth = 0;
+  for (let i = 'malloc'.length; i < s.length - 1; i++) {
+    if (s[i] === '(') depth++;
+    else if (s[i] === ')') depth--;
+    if (depth === 0) return false;
+  }
+  return depth === 1;
+}
+
 function assertReturnsMallocOrNull(code, mallocVar) {
-  assert.doesNotMatch(code, /\blocal_phi_\d+\b/, `must not emit local_phi_:\n${code}`);
-  const returns = [...code.matchAll(/\breturn\b([^;]*);/g)].map((m) => m[1]);
+  const stripped = stripCComments(code);
+  assert.doesNotMatch(stripped, /\blocal_phi_\d+\b/, `must not emit local_phi_:\n${code}`);
+  assert.doesNotMatch(
+    stripped,
+    new RegExp(`\\b${mallocVar}\\b\\s*(?:<<=|>>=|[+\\-*/%&^|]=)`),
+    `must not mutate ${mallocVar} with compound assignment:\n${code}`,
+  );
+  assert.doesNotMatch(
+    stripped,
+    new RegExp(`(?:\\+\\+|--)\\s*${mallocVar}\\b|\\b${mallocVar}\\s*(?:\\+\\+|--)`),
+    `must not mutate ${mallocVar} with increment/decrement:\n${code}`,
+  );
+  const mallocWrites = extractAssignments(stripped, mallocVar);
+  assert.equal(
+    mallocWrites.length,
+    1,
+    `must not reassign ${mallocVar} after initial malloc assignment:\n${code}`,
+  );
+  assert.ok(
+    isExactMallocCall(mallocWrites[0]),
+    `initial write to ${mallocVar} must be a malloc call:\n${code}`,
+  );
+  const returns = [...stripped.matchAll(/\breturn\b([^;]*);/g)].map((m) => m[1]);
   assert.ok(returns.length > 0, `expected a return:\n${code}`);
   const castPrefix = '(?:\\([^)]*\\)\\s*)*';
-  const exactMallocOrNull = new RegExp(`^\\s*${castPrefix}(?:${mallocVar}|0)\\s*$`);
+  const exactMalloc = new RegExp(`^\\s*${castPrefix}${mallocVar}\\s*$`);
+  const exactMallocOrNull = new RegExp(`^\\s*${castPrefix}(?:${mallocVar}|0|NULL)\\s*$`);
+  const exactPhi = new RegExp(`^\\s*${castPrefix}(phi_\\d+)\\s*$`);
   for (const value of returns) {
-    const phi = value.match(/^\s*(phi_\d+)\s*$/)?.[1];
+    const phi = value.match(exactPhi)?.[1];
     if (phi) {
-      assert.match(code, new RegExp(`\\b${phi}\\s*=\\s*${castPrefix}${mallocVar}\\s*;`),
-        `expected ${phi} = ${mallocVar}:\n${code}`);
+      assert.doesNotMatch(
+        stripped,
+        new RegExp(`\\b${phi}\\b\\s*(?:<<=|>>=|[+\\-*/%&^|]=)`),
+        `must not mutate ${phi} with compound assignment:\n${code}`,
+      );
+      assert.doesNotMatch(
+        stripped,
+        new RegExp(`(?:\\+\\+|--)\\s*${phi}\\b|\\b${phi}\\s*(?:\\+\\+|--)`),
+        `must not mutate ${phi} with increment/decrement:\n${code}`,
+      );
+      const writes = extractAssignments(stripped, phi);
+      assert.ok(writes.length > 0, `expected ${phi} = ${mallocVar}:\n${code}`);
+      assert.ok(
+        writes.some((rhs) => exactMalloc.test(rhs)),
+        `expected ${phi} = ${mallocVar}:\n${code}`,
+      );
+      for (const rhs of writes) {
+        assert.match(
+          rhs,
+          exactMallocOrNull,
+          `every write to ${phi} must assign ${mallocVar} or NULL:\n${code}`,
+        );
+      }
     } else {
       assert.match(value, exactMallocOrNull,
         `return must yield the malloc result or NULL:\n${code}`);
@@ -238,6 +347,9 @@ test('3b. assertReturnsMallocOrNull accepts exact malloc/NULL and rejects pointe
   assertReturnsMallocOrNull('void *f(void) { void *p = malloc(4); if (!p) return 0; return p; }', 'p');
   assertReturnsMallocOrNull('void *f(void) { void *p = malloc(4); if (!p) return (void *)0; return (void *)p; }', 'p');
   assertReturnsMallocOrNull('void *f(void) { void *p = malloc(4); void *phi_0; if (p) { phi_0 = p; } else { phi_0 = 0; } return phi_0; }', 'p');
+  assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); char *phi_0; if (c) { phi_0 = p; } else { phi_0 = 0; } return (char *)phi_0; }', 'p');
+  assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); char *phi_0; if (c) { phi_0 = (char *)p; } else { phi_0 = NULL; } return (void *)phi_0; }', 'p');
+  assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); /* p += 1; */ // p++\n return p; }', 'p');
 
   assert.throws(() => {
     assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); return p + 1; }', 'p');
@@ -246,8 +358,32 @@ test('3b. assertReturnsMallocOrNull accepts exact malloc/NULL and rejects pointe
     assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); return (char *)p + 1; }', 'p');
   }, /return must yield the malloc result or NULL/);
   assert.throws(() => {
+    assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); p += 1; return p; }', 'p');
+  }, /must not mutate p with compound assignment/);
+  assert.throws(() => {
+    assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); p++; return p; }', 'p');
+  }, /must not mutate p with increment\/decrement/);
+  assert.throws(() => {
+    assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); p = p + 1; return p; }', 'p');
+  }, /must not reassign p after initial malloc assignment/);
+  assert.throws(() => {
+    assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); char *phi_0 = p; for (; 0; phi_0 = p + 1) {} return phi_0; }', 'p');
+  }, /every write to phi_0 must assign p or NULL/);
+  assert.throws(() => {
     assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); char *phi_0 = p + 1; return phi_0; }', 'p');
   }, /expected phi_0 = p/);
+  assert.throws(() => {
+    assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); char *phi_0; if (c) { phi_0 = p; } else { phi_0 = p + 1; } return phi_0; }', 'p');
+  }, /every write to phi_0 must assign p or NULL/);
+  assert.throws(() => {
+    assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); char *phi_0; phi_0 = p; phi_0 += 1; return phi_0; }', 'p');
+  }, /must not mutate phi_0 with compound assignment/);
+  assert.throws(() => {
+    assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); char *phi_0; phi_0 = p; phi_0++; return phi_0; }', 'p');
+  }, /must not mutate phi_0 with increment\/decrement/);
+  assert.throws(() => {
+    assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); char *phi_0; phi_0 = p; ++phi_0; return (char *)phi_0; }', 'p');
+  }, /must not mutate phi_0 with increment\/decrement/);
 });
 
 test('4. shared firstNode anchors and irreducible CFG never emit undefined loc_XXX labels', () => {

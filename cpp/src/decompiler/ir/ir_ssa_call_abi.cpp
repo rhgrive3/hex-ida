@@ -1124,6 +1124,20 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.proto_inferred = proto.caller_inferred;
     hex::decomp::ir::materialize_call_abi(variant, s.target, proto, s.abi);
     s.abi.call_inst_id = i;
+    s.is_variadic = proto.variadic;
+    if (proto.fixed_param_count >= 0) {
+      const uint32_t fpc = static_cast<uint32_t>(proto.fixed_param_count);
+      s.fixed_param_count = fpc < s.abi.arg_count ? fpc : s.abi.arg_count;
+    } else {
+      uint32_t fpc = s.abi.arg_count;
+      for (uint32_t a = 0u; a < s.abi.arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
+        if (s.abi.args[a].is_variadic_anonymous) {
+          fpc = a;
+          break;
+        }
+      }
+      s.fixed_param_count = fpc;
+    }
     bool partial = s.abi.partial;
 
     const SsaCallRegSnapshot* snap = find_snapshot(fn, i);
