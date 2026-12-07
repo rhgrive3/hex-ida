@@ -1617,6 +1617,11 @@ function directPositiveSignedHigh(n) {
   return hi && hi.m > 0n && hi.m < (1n << 63n) ? hi : null;
 }
 
+function plainIntegerLeaf(n) {
+  return (n?.k === 'arg' || n?.k === 'reg') &&
+    !n.prevDef && !n.cutDef && !n.clobberedReg && !n.highProductSnapshot;
+}
+
 /** 符号直しの付かない、素の「掛けてずらす」割り算。 */
 function soloMagic(n) {
   if (!n || n.k !== 'bin') return null;
@@ -1626,6 +1631,12 @@ function soloMagic(n) {
     const u = (n.bits || 64) === 64 ? unwrapShift(n) : null;
     const hi = u && directPositiveSignedHigh(u.inner);
     if (hi?.n?.k !== 'un' || hi.n.op !== 'uxt32') return null;
+    // Eager simplification happens before the next instruction is known.
+    // If it consumes the sign of the original high product, rematerializing
+    // a load or call in both expressions changes observable effects. Only
+    // use this path for a plain argument or register, without hidden provenance.
+    const src = stripPatternUxt32(hi.n.a);
+    if (!plainIntegerLeaf(src)) return null;
     // Keep the existing exact signed reciprocal proof, even for this subset.
     return asMagicDivision(u.inner, u.shift, 'sdiv');
   }
@@ -1647,6 +1658,17 @@ function stripPatternUxt32(n) {
 
 /** `(X >> s) + (X >>> 63)` の形なら、X を割り算として読み直す。 */
 function signFix(shifted, signBit, addBits) {
+  // The signed high product is already the floor when the reciprocal does
+  // not require an extra shift. Accept only correction from this exact,
+  // full-width high product and keep the same signed reciprocal proof.
+  if ((addBits || 64) === 64 && signBit?.k === 'bin' && signBit.op === 'shr' &&
+      (signBit.bits || 64) === 64 && constOf(signBit.b) === 63n && signBit.a === shifted) {
+    const high = directPositiveSignedHigh(shifted);
+    if (high && plainIntegerLeaf(high.n)) {
+      const div = asMagicDivision(shifted, 0n, 'sdiv');
+      if (div) return div;
+    }
+  }
   const inputShifted = shifted, inputSignBit = signBit;
   shifted = stripPatternUxt32(shifted);
   signBit = stripPatternUxt32(signBit);

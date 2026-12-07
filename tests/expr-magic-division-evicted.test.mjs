@@ -482,3 +482,44 @@ test('full-width dividend sign can correct a direct positive signed high product
     assert.equal((high >> 1n) + (BigInt.asUintN(64, n) >> 63n), n / 19n);
   }
 });
+
+test('nonnegative high products with a corrected loaded input still read it once', () => {
+  for (const signSource of ['x23', 'x26', 'x8']) {
+    const model = modelOf([
+      'ldr w8, [x0]', ...SIGNED_19, 'smulh x23, x8, x9', 'asr x26, x23, #1',
+      `add x0, x26, ${signSource}, lsr #63`, 'ret',
+    ]);
+    const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'synthetic_loaded_correction' }));
+    assert.equal((code.match(/\*\(uint32\s*\*\)/g) || []).length, 1, code);
+    assert.match(code, /\/ 19\b/, code);
+  }
+});
+
+test('LLVM-style signed high product with no extra shift recovers truncation', () => {
+  const graph = (lines) => render(buildValues(modelOf([...lines, 'ret'])).defs.get(lines.length - 1).x0);
+  const limit = 1n << 63n;
+  for (const d of [3n, 9n, 19n, 27n]) {
+    const m = ((1n << 64n) + d - 1n) / d;
+    // AArch64 libLLVM 19 uses this exact high-product/sign-correction graph.
+    const insns = [`mov x9, #0x${m.toString(16)}`, 'smulh x23, x0, x9'];
+    assert.match(graph([...insns, 'add x0, x23, x23, lsr #63']), new RegExp(`/ ${d}\\b`));
+    for (const x of [-limit, -limit + 1n, -d - 1n, -d, -d + 1n, -1n, 0n, 1n, d - 1n, d, d + 1n, limit - 1n]) {
+      assert.equal((x*m >> 64n) + (x < 0n ? 1n : 0n), x/d);
+    }
+  }
+  // ceil(2^64/5) is not sufficient: error 4 overshoots for large signed inputs.
+  const oversizedError = 0x3333333333333334n, witness = limit - 4n;
+  assert.equal((witness * oversizedError >> 64n), witness / 5n + 1n);
+  const insns = ['mov x9, #0xd79435e50d79436', 'smulh x23, x0, x9'];
+  for (const lines of [
+    [...insns, 'add x0, x23, x1, lsr #63'],
+    [...insns, 'lsr x10, x23, #63', 'add w0, w23, w10'],
+    [...insns, 'mov w24, w23', 'add x0, x24, x23, lsr #63'],
+    ['mov x9, #0xd79435e50d79437', insns[1], 'add x0, x23, x23, lsr #63'],
+    ['mov x9, #0x3333333333333334', insns[1], 'add x0, x23, x23, lsr #63'],
+    ['ldr x8, [x0]', insns[0], 'smulh x23, x8, x9', 'add x0, x23, x23, lsr #63'],
+  ]) {
+    const out = graph(lines);
+    assert.doesNotMatch(out, /\s\/\s\d/, out);
+  }
+});

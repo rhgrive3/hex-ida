@@ -378,6 +378,55 @@ export function formulaOf(text) {
   return { text: s, mul, div };
 }
 
+// Optional, bounded projection for benchmark telemetry. Do not pass graph objects,
+// raw operators or operands to observers; only fixed-category numeric counters.
+const EVIDENCE_OPS = Object.freeze({
+  smulh: 'signed-high', umulh: 'unsigned-high', mul: 'multiply',
+  sdiv: 'signed-div', udiv: 'unsigned-div',
+  sar: 'arithmetic-shift', shr: 'logical-shift', shl: 'left-shift',
+  add: 'add', sub: 'subtract',
+});
+const EVIDENCE_LIMIT = 4096;
+const evidenceWidth = n => n.bits === 32 ? 32 : n.bits == null || n.bits === 64 ? 64 : 'other';
+const evidenceOp = n => n?.k === 'bin' && Object.hasOwn(EVIDENCE_OPS, n.op) ? EVIDENCE_OPS[n.op] : null;
+const isRightShift = n => n?.k === 'bin' && (n.op === 'sar' || n.op === 'shr');
+const isProduct = n => n?.k === 'bin' && (n.op === 'mul' || n.op === 'smulh' || n.op === 'umulh');
+const countEvidence = (h, k) => { h[k] = (h[k] || 0) + 1; };
+
+function formulaEvidenceSnapshot(missing, vg) {
+  const seen = new Set(), shapes = {};
+  const summary = capped => Object.freeze({ missing: Object.freeze(missing), capped,
+    retainedShapes: Object.freeze(shapes) });
+  let rows = 0;
+  for (const defs of vg?.defs?.values?.() || []) {
+    if (++rows > EVIDENCE_LIMIT) return summary(true);
+    for (const root of Object.values(defs)) {
+      const pending = [root];
+      while (pending.length) {
+        const n = pending.pop();
+        if (!n || seen.has(n)) continue;
+        if (seen.size === EVIDENCE_LIMIT) return summary(true);
+        seen.add(n);
+        const key = evidenceOp(n);
+        if (key) countEvidence(shapes, key + ':' + evidenceWidth(n));
+        if (isRightShift(n) && isProduct(n.a)) countEvidence(shapes, 'shift-of-product:' + evidenceWidth(n));
+        if (n.k === 'bin' && n.op === 'add' && isRightShift(n.a) && isRightShift(n.b)) {
+          countEvidence(shapes, 'sum-of-right-shifts:' + evidenceWidth(n));
+        }
+        if (n.k === 'bin' && (n.op === 'add' || n.op === 'sub') && (isProduct(n.a) || isProduct(n.b))) {
+          countEvidence(shapes, 'sum-or-difference-of-product:' + evidenceWidth(n));
+        }
+        if (n.k === 'reg' && n.cutDef) countEvidence(shapes, 'size-cut');
+        if (n.k === 'reg' && n.prevDef) countEvidence(shapes, 'materialized-definition');
+        // Visit only expression edges of fixed arity. Never inspect symbols, immediates or memory addresses.
+        if (n.k === 'bin' || n.k === 'sel') pending.push(n.a, n.b);
+        else if (n.k === 'un') pending.push(n.a);
+      }
+    }
+  }
+  return summary(false);
+}
+
 /**
  * 文言が書いている数と、命令から復元した計算の数を突き合わせる。
  *
@@ -385,7 +434,7 @@ export function formulaOf(text) {
  * 「関数のどこかに即値 100 がある」では弱すぎる（`cmp w8, #100` でも当たる）。
  * 「その値を 100 で割っている命令が実在する」まで来て、初めて裏取りになる。
  */
-export function matchFormulas(steps, labels, vg) {
+export function matchFormulas(steps, labels, vg, onFormulaEvidence) {
   const claimed = new Map();          // 演算 + 数 → その計算を書いている文言
   const formulaKey = (kind, value) => `${kind}:${value.toString()}`;
   for (const l of labels) {
@@ -437,6 +486,11 @@ export function matchFormulas(steps, labels, vg) {
         }
       }
     }
+  }
+  if (typeof onFormulaEvidence === 'function' && found.size < claimed.size) {
+    const missing = { mul: 0, div: 0 };
+    for (const [key, claim] of claimed) if (!found.has(key)) missing[claim.kind]++;
+    try { onFormulaEvidence(formulaEvidenceSnapshot(missing, vg)); } catch { /* evidence must never affect scoring */ }
   }
   if (!found.size) return null;
 
@@ -754,7 +808,7 @@ export function comprehend(o) {
     }
   }
 
-  const formula = labels.length ? matchFormulas(steps, labels, vg) : null;
+  const formula = labels.length ? matchFormulas(steps, labels, vg, o.onFormulaEvidence) : null;
   const ret = returnValue(model, vg);
   const writes = externalWrites(vg);
 
