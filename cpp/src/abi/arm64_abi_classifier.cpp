@@ -252,7 +252,8 @@ bool has_nested_or_array_members(const TypeDesc& desc) {
 bool validate_member_extents(const MemberDesc* members, uint32_t count,
                              uint32_t parent_bytes, uint32_t depth,
                              bool require_tiling, uint64_t parent_offset = 0u,
-                             uint32_t parent_alignment = 0u) {
+                             uint32_t parent_alignment = 0u,
+                             uint32_t* out_max_align = nullptr) {
   if (!members || count == 0u || count > 64u || depth > kMaxFlattenDepth) return false;
   uint64_t cursor = 0u;
   for (uint32_t i = 0u; i < count; ++i) {
@@ -262,10 +263,12 @@ bool validate_member_extents(const MemberDesc* members, uint32_t count,
     const uint32_t repeat = m.array_count > 1u ? m.array_count : 1u;
     const uint32_t stride = m.element_stride > 0u ? m.element_stride : bytes;
     if (repeat > 1u && (stride < bytes || (require_tiling && stride != bytes))) return false;
-    if (m.alignment > 0u &&
-        (!is_power_of_two(m.alignment) || (parent_offset + m.byte_offset) % m.alignment != 0u ||
-         (parent_alignment > 0u && parent_alignment < m.alignment) ||
-         (repeat > 1u && stride % m.alignment != 0u))) return false;
+    if (m.alignment > 0u) {
+      if (!is_power_of_two(m.alignment) || (parent_offset + m.byte_offset) % m.alignment != 0u ||
+          (parent_alignment > 0u && parent_alignment < m.alignment) ||
+          (repeat > 1u && stride % m.alignment != 0u)) return false;
+      if (out_max_align != nullptr && m.alignment > *out_max_align) *out_max_align = m.alignment;
+    }
     const uint64_t start = m.byte_offset;
     const uint64_t end = start + static_cast<uint64_t>(repeat - 1u) * stride + bytes;
     if (start < cursor || (require_tiling && start != cursor) ||
@@ -285,7 +288,7 @@ bool validate_member_extents(const MemberDesc* members, uint32_t count,
     if (m.sub_member_count > 0u &&
         !validate_member_extents(m.sub_members, m.sub_member_count, bytes,
                                  depth + 1u, require_tiling, parent_offset + start,
-                                 effective_alignment)) return false;
+                                 effective_alignment, out_max_align)) return false;
     cursor = end;
   }
   return !require_tiling || parent_bytes == 0u || cursor == parent_bytes;
@@ -303,6 +306,9 @@ struct ValidatedLayout {
   bool members_homogeneous;
 };
 
+inline bool is_fp_leaf_type(const MemberDesc& m);
+inline bool is_vec_leaf_type(const MemberDesc& m);
+
 // Validates canonical aggregate layout matching aggregate-layout.js.
 ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t override_bits = 0u) {
   ValidatedLayout out{};
@@ -314,7 +320,8 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   if (total_bytes == 0u || ceil_div(bits, 8u) > total_bytes) return out;
 
   const bool nested = has_nested_or_array_members(desc);
-  if (nested && !validate_member_extents(desc.members, desc.member_count, total_bytes, 0u, false, 0u, desc.alignment)) return out;
+  uint32_t nested_max_align = 0u;
+  if (nested && !validate_member_extents(desc.members, desc.member_count, total_bytes, 0u, false, 0u, desc.alignment, &nested_max_align)) return out;
   if (desc.padding_count == 0u && nested) {
     MemberDesc leaves[4];
     uint32_t leaf_count = 0u;
@@ -327,13 +334,14 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
             &leaf_count, &is_hfa_flat, &is_hva_flat, &elem_bits, &elem_bytes)) {
       if (leaf_count >= 1u && leaf_count <= 4u && elem_bits > 0u &&
           static_cast<uint64_t>(leaf_count) * static_cast<uint64_t>(elem_bits) <= bits) {
+        const uint32_t natural_align = elem_bytes > 0u ? elem_bytes : 1u;
         out.valid = true;
         out.bits = bits;
         out.bytes = total_bytes;
         out.member_count = leaf_count;
         out.first_member_bits = elem_bits;
         out.first_member_bytes = elem_bytes;
-        out.max_member_alignment = elem_bytes > 0u ? elem_bytes : 1u;
+        out.max_member_alignment = u32_max(natural_align, nested_max_align);
         out.all_members_have_alignment = true;
         out.members_homogeneous = true;
         return out;
@@ -349,29 +357,49 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
 
   uint64_t member_bits_total = 0ULL;
   uint32_t prev_offset = 0u;
-  uint32_t max_align = 1u;
+  uint32_t max_align = u32_max(1u, nested_max_align);
   bool all_have_align = true;
   bool homogeneous = true;
   uint32_t first_bits = 0u;
   uint32_t first_bytes = 0u;
+  const bool check_hfa_types = (desc.is_hfa == TriBool::TRUE_VAL);
+  const bool check_hva_types = (desc.is_hva == TriBool::TRUE_VAL);
 
   for (uint32_t i = 0u; i < desc.member_count; ++i) {
     const MemberDesc& m = desc.members[i];
     if (m.bits == 0u) return out;
     const uint32_t m_bytes = m.bytes > 0u ? m.bytes : ceil_div(m.bits, 8u);
     if (m_bytes == 0u || ceil_div(m.bits, 8u) > m_bytes) return out;
+    const uint32_t repeat = m.array_count > 1u ? m.array_count : 1u;
+    const uint32_t stride = m.element_stride > 0u ? m.element_stride : m_bytes;
+    if (repeat > 1u && stride < m_bytes) return out;
+    const uint64_t m_span_bytes64 =
+        static_cast<uint64_t>(repeat - 1u) * static_cast<uint64_t>(stride) + static_cast<uint64_t>(m_bytes);
     const uint32_t m_off = m.byte_offset;
-    if (m_off > total_bytes || m_bytes > total_bytes - m_off) return out;
-    const uint32_t m_end = m_off + m_bytes;
+    if (m_off > total_bytes || m_span_bytes64 > static_cast<uint64_t>(total_bytes - m_off)) return out;
+    const uint32_t m_end = m_off + static_cast<uint32_t>(m_span_bytes64);
     if (i > 0u && m_off < prev_offset) return out;
     for (uint32_t j = 0u; j < span_count; ++j) {
       if (m_off < spans[j].end && spans[j].offset < m_end) return out;
     }
     if (m.alignment > 0u) {
-      if (!is_power_of_two(m.alignment) || (m_off % m.alignment) != 0u) return out;
+      if (!is_power_of_two(m.alignment) || (m_off % m.alignment) != 0u ||
+          (repeat > 1u && (stride % m.alignment) != 0u) ||
+          (desc.alignment > 0u && is_power_of_two(desc.alignment) && desc.alignment < m.alignment)) {
+        return out;
+      }
       if (m.alignment > max_align) max_align = m.alignment;
     } else {
       all_have_align = false;
+    }
+    if (m.type_name != nullptr && m.type_name[0] != '\0') {
+      if (check_hfa_types && !is_fp_leaf_type(m) &&
+          !(m.bits == 128u && (has_fp128_prefix(m.type_name) || str_contains_ci(m.type_name, "long double")))) {
+        homogeneous = false;
+      }
+      if (check_hva_types && !is_vec_leaf_type(m)) {
+        homogeneous = false;
+      }
     }
     if (i == 0u) {
       first_bits = m.bits;
@@ -387,7 +415,7 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
     }
     spans[span_count++] = SpanPair{m_off, m_end};
     prev_offset = m_off;
-    member_bits_total += static_cast<uint64_t>(m.bits);
+    member_bits_total += static_cast<uint64_t>(repeat) * static_cast<uint64_t>(m.bits);
   }
 
   for (uint32_t i = 0u; i < desc.padding_count; ++i) {
@@ -484,6 +512,7 @@ inline bool is_fp_leaf_type(const MemberDesc& m) {
   return str_starts_with_ci(m.type_name, "float") ||
          str_starts_with_ci(m.type_name, "double") ||
          str_starts_with_ci(m.type_name, "__fp16") ||
+         str_starts_with_ci(m.type_name, "_Float16") ||
          str_eq_ci(m.type_name, "half");
 }
 
@@ -679,7 +708,8 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
                                    : 0u;
     const uint32_t elem_bytes = (homogeneous && layout.valid) ? layout.first_member_bytes : 0u;
     const bool hom_size_matches = !homogeneous || explicit_bits == 0u ||
-                                  (members >= 1u && elem_bits > 0u && explicit_bits == members * elem_bits);
+                                  (members >= 1u && elem_bits > 0u &&
+                                   static_cast<uint64_t>(explicit_bits) == static_cast<uint64_t>(members) * static_cast<uint64_t>(elem_bits));
     const bool hom_proven = (!homogeneous && !agg_meta_invalid) ||
                             (layout.valid && members >= 1u && members <= 4u && elem_bits >= 8u &&
                              elem_bytes > 0u && elem_bytes * 8u == elem_bits &&
@@ -1241,7 +1271,8 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
                                     : 0u;
     const bool explicit_bits_proven = declared_bits > 0u;
     const bool hom_size_matches = !homogeneous || !explicit_bits_proven ||
-                                  (members > 0u && elem_bits > 0u && declared_bits == members * elem_bits);
+                                  (members > 0u && elem_bits > 0u &&
+                                   static_cast<uint64_t>(declared_bits) == static_cast<uint64_t>(members) * static_cast<uint64_t>(elem_bits));
     const bool hom_proven = !homogeneous ||
                             (layout.valid && members > 0u && elem_bits > 0u &&
                              elem_bytes > 0u && elem_bytes * 8u == elem_bits && hom_size_matches &&
@@ -1953,9 +1984,13 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
                                    ? ret.element_bits
                                    : (layout.valid ? layout.first_member_bits : 0u);
     const uint32_t elem_bytes = layout.valid ? layout.first_member_bytes : ceil_div(elem_bits, 8u);
+    const bool valid_hom_elem = is_hva
+                                    ? (elem_bits == 64u || elem_bits == 128u)
+                                    : (elem_bits == 16u || elem_bits == 32u || elem_bits == 64u || elem_bits == 128u);
     const bool ok = members >= 1u && members <= 4u && elem_bits > 0u &&
-                    elem_bytes > 0u && elem_bytes * 8u == elem_bits &&
-                    return_bits == members * elem_bits &&
+                    valid_hom_elem &&
+                    elem_bytes > 0u && static_cast<uint64_t>(elem_bytes) * 8ULL == static_cast<uint64_t>(elem_bits) &&
+                    static_cast<uint64_t>(return_bits) == static_cast<uint64_t>(members) * static_cast<uint64_t>(elem_bits) &&
                     !(is_hfa && is_hva) &&
                     !ret_meta_invalid &&
                     (!layout.valid || layout.members_homogeneous);

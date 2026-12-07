@@ -36,7 +36,7 @@ const CALLEE_SAVED = Object.freeze([
   'rbx','rbp','rdi','rsi','rsp','r12','r13','r14','r15',
   ...VECTOR_XMM_CALLEE_SAVED,
 ]);
-const FLOATING_SCALAR_TYPE_RE = /(?:^|\s)(?:float|double|f16|fp16|half|f32|f64)(?:\s|$)|\bfp\b/;
+const FLOATING_SCALAR_TYPE_RE = /(?:^|\s)(?:float|double|_float16|__fp16|f16|fp16|half|f32|f64)(?:\s|$)|\bfp\b/;
 
 export function normalizeMicrosoftX64ClobberStateIds(clobbers = CALLER_SAVED) {
   const out = [];

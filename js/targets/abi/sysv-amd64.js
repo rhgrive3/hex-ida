@@ -22,7 +22,7 @@ const CALLER_SAVED = Object.freeze([
   ...VECTOR_YMM_CALLER_SAVED,
   ...VECTOR_ZMMH_CALLER_SAVED,
 ]);
-const FLOATING_SCALAR_TYPE_RE = /(?:^|\s)(?:float|double|f16|fp16|half|f32|f64)(?:\s|$)|\bfp\b/;
+const FLOATING_SCALAR_TYPE_RE = /(?:^|\s)(?:float|double|_float16|__fp16|f16|fp16|half|f32|f64)(?:\s|$)|\bfp\b/;
 
 export function normalizeSysVAMD64ClobberStateIds(clobbers = CALLER_SAVED) {
   const out = [];

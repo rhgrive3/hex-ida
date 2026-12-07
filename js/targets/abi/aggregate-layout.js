@@ -302,7 +302,8 @@ function explicitTotalBytes(parameter, bits) {
  * Return normalized aggregate layout evidence, or null when no complete
  * physical member layout is proven.
  */
-export function canonicalAggregateLayout(parameter) {
+export function canonicalAggregateLayout(parameter, depth = 0) {
+  if (depth > 16) return null;
   if (!record(parameter)) return null;
   if (Object.hasOwn(parameter, 'layout') && !record(parameter.layout)) return null;
   if (Object.hasOwn(parameter, 'returnAggregate')
@@ -347,6 +348,19 @@ export function canonicalAggregateLayout(parameter) {
       if (alignmentNumber == null || byteOffset % alignmentNumber !== 0) return null;
       const exactAlignment = BigInt(alignmentNumber);
       if ((exactAlignment & (exactAlignment - 1n)) !== 0n) return null;
+    }
+    const subMembers = memberList(member);
+    if (subMembers === AMBIGUOUS) return null;
+    if (subMembers != null) {
+      const subLayout = canonicalAggregateLayout({ ...member, bits: bitsForMember, bytes }, depth + 1);
+      if (!subLayout) return null;
+      if (alignmentNumber != null) {
+        for (const sub of subLayout.members) {
+          const subAlign = descriptorValue(sub, record(sub.layout) ? sub.layout : null, ['alignment', 'align', 'alignmentBytes']);
+          const subAlignNum = subAlign == null || subAlign === AMBIGUOUS ? null : positiveInteger(subAlign);
+          if (subAlignNum != null && alignmentNumber < subAlignNum) return null;
+        }
+      }
     }
     normalizedMembers.push(Object.freeze({ ...member, bits:bitsForMember, bytes, byteOffset }));
     spans.push([byteOffset, end]);

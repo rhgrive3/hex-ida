@@ -87,7 +87,8 @@ function parameterAbiClass(param, options = {}) {
   const complex = !pointer && /(?:^|[^a-z0-9_])(?:_complex|complex)(?![a-z0-9_])/.test(type + ' ' + cls);
   if (complex && !aggregateLayoutDescriptorPresent(param)) {
     const scalar = type.replace(/\b(?:const|volatile|restrict|_complex|complex)\b/g, '').trim().replace(/\s+/g, ' ');
-    const elem = scalar === 'float' ? 32 : scalar === 'double' ? 64 : scalar === 'long double' ? 128 : 0;
+    const longDoubleBits = options?.longDoubleBits === 64 ? 64 : 128;
+    const elem = scalar === 'float' ? 32 : scalar === 'double' ? 64 : scalar === 'long double' ? longDoubleBits : 0;
     const width = elem * 2;
     const widths = ['bits','sizeBits'].filter(k => Object.hasOwn(param,k)).map(k => param[k]);
     const sizes = ['bytes','sizeBytes'].filter(k => Object.hasOwn(param,k)).map(k => param[k]);
@@ -489,7 +490,7 @@ function explicitReturnBitsOf(...values) {
   return Number.isSafeInteger(bits) && bits > 0 ? bits : null;
 }
 
-function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, complexType = null) {
+function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, complexType = null, longDoubleBits = 128) {
   const returnAggregate = nestedRecord(proto?.returnAggregate) ? proto.returnAggregate : null;
   const hfaMeta = aggregateBoolean(proto, 'hfa');
   const hvaMeta = aggregateBoolean(proto, 'hva');
@@ -500,7 +501,7 @@ function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, co
     // floating base type. Infer HFA from the type and proven physical layout,
     // not from a redundant adapter flag. Contradictory evidence fails closed.
     const base = complexType.replace(/\b(?:_complex|complex|const|volatile|restrict)\b/g, ' ').trim().replace(/\s+/g, ' ');
-    const width = {float:32, double:64, 'long double':128}[base];
+    const width = {float:32, double:64, 'long double':longDoubleBits === 64 ? 64 : 128}[base];
     const elementBytes = width / 8;
     if (!Number.isInteger(width) || hfaMeta.value === null || (hfaMeta.present && !hfaMeta.value)
       || hvaMeta.value !== false || cls.includes('hva') || returnBits !== width * 2
@@ -508,7 +509,7 @@ function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, co
       || layoutEvidence.padding.length !== 0
       || layoutEvidence.members.some((member, index) => member.bits !== width || member.bytes !== elementBytes
         || member.byteOffset !== index * elementBytes
-        || (member.type != null && String(member.type).trim().toLowerCase() !== base))) return { invalid:true };
+        || (member.type != null && String(member.type).trim().toLowerCase() !== base && !(longDoubleBits === 64 && base === 'long double' && String(member.type).trim().toLowerCase() === 'double')))) return { invalid:true };
     return { kind:'hfa', members:2, elementBits:width, bits:returnBits, bytes:elementBytes * 2, elementBytes };
   }
   if (!homogeneous) return null;
@@ -639,7 +640,7 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
       reason:'aapcs64-padded-aggregate-return-layout-not-represented' };
   }
   if (returnBits == null) return null;
-  const homogeneous = !isPointer ? homogeneousReturnInfo(proto, cls, returnBits, aggregateLayout, isComplex ? type : null) : null;
+  const homogeneous = !isPointer ? homogeneousReturnInfo(proto, cls, returnBits, aggregateLayout, isComplex ? type : null, opts?.longDoubleBits === 64 ? 64 : 128) : null;
   if (homogeneous?.invalid) return { reg:null, regs:[], bits:returnBits, aggregate:true, partial:true, reason:'aapcs64-homogeneous-return-layout-not-proven' };
   if (homogeneous) {
     const pieces = homogeneousReturnPieces(homogeneous);
@@ -720,7 +721,7 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
       reason:'aapcs64-padded-aggregate-return-layout-not-represented' };
   }
   if (returnBits == null) return null;
-  const homogeneous = !isPointer ? homogeneousReturnInfo(proto, cls, returnBits, aggregateLayout, isComplex ? type : null) : null;
+  const homogeneous = !isPointer ? homogeneousReturnInfo(proto, cls, returnBits, aggregateLayout, isComplex ? type : null, opts?.longDoubleBits === 64 ? 64 : 128) : null;
   if (homogeneous?.invalid) return { reg:null, regs:[], bits:returnBits, aggregate:true, partial:true, reason:'aapcs64-homogeneous-return-layout-not-proven' };
   if (homogeneous) {
     const pieces = homogeneousReturnPieces(homogeneous);

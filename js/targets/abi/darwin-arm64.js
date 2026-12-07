@@ -86,21 +86,33 @@ function pointerSpelling(value) {
   return /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(String(value || '').toLowerCase());
 }
 
+function isComplexSpelling(value) {
+  return /(?:^|[^a-z0-9_])(?:_complex|complex)(?![a-z0-9_])/.test(String(value || '').toLowerCase());
+}
+
 function isAppleLongDoubleScalar(...values) {
   const text = values.map((value) => String(value || '')).join(' ').toLowerCase();
-  return /(?:^|\s)long double(?:\s|$)/.test(text) && !pointerSpelling(text);
+  return /(?:^|\s)long double(?:\s|$)/.test(text) && !pointerSpelling(text) && !isComplexSpelling(text);
+}
+
+function isAppleLongDoubleComplex(...values) {
+  const text = values.map((value) => String(value || '')).join(' ').toLowerCase();
+  return /(?:^|\s)long double(?:\s|$)/.test(text) && !pointerSpelling(text) && isComplexSpelling(text);
 }
 
 function parameterClass(param) {
   const type = String(param?.type || param?.name || '').toLowerCase();
   const cls = String(param?.abiClass || param?.class || param?.kind || '').toLowerCase();
   const pointer = param?.pointer === true || param?.isPointer === true || pointerSpelling(`${type} ${cls}`);
-  const appleLongDouble = !pointer && /(?:^|\s)long double(?:\s|$)/.test(`${type} ${cls}`);
+  const complex = !pointer && isComplexSpelling(`${type} ${cls}`);
+  const appleLongDouble = !pointer && isAppleLongDoubleScalar(type, cls);
+  const appleLongDoubleComplex = !pointer && isAppleLongDoubleComplex(type, cls);
   const hfaMeta = descriptorBoolean(param, 'hfa');
   const hvaMeta = descriptorBoolean(param, 'hva');
   const aggregateMetadataInvalid = (hfaMeta.present && hfaMeta.value === null)
     || (hvaMeta.present && hvaMeta.value === null);
-  const hfa = !pointer && (hfaMeta.value === true || param?.hfa === true || cls.includes('hfa') || cls.includes('homogeneous'));
+  const hfa = !pointer && (hfaMeta.value === true || param?.hfa === true || cls.includes('hfa') || cls.includes('homogeneous')
+    || (complex && !hfaMeta.present && hvaMeta.value !== true && !cls.includes('hva')));
   const hva = !pointer && (hvaMeta.value === true || cls.includes('hva'));
   const homogeneous = hfa || hva;
   const aggregateDescriptorPresent = aggregateLayoutDescriptorPresent(param);
@@ -114,6 +126,49 @@ function parameterClass(param) {
   // lanes from one descriptor while the validated physical layout comes from
   // another.
   const layoutEvidence = homogeneous || aggregate ? canonicalAggregateLayout(param) : null;
+  if (complex && !aggregateDescriptorPresent) {
+    const scalarBase = type.replace(/\b(?:const|volatile|restrict|_complex|complex)\b/g, '').trim().replace(/\s+/g, ' ');
+    const complexElemBits = scalarBase === 'float' ? 32 : (scalarBase === 'double' || scalarBase === 'long double') ? 64 : 0;
+    const complexTotalBits = complexElemBits * 2;
+    const explicitBitsVal = Number(param?.bits ?? param?.sizeBits);
+    const explicitBytesVal = Number(param?.bytes ?? param?.sizeBytes);
+    const hasExplicitBits = Number.isSafeInteger(explicitBitsVal) && explicitBitsVal > 0;
+    const hasExplicitBytes = Number.isSafeInteger(explicitBytesVal) && explicitBytesVal > 0;
+    const widthMatches = complexElemBits > 0
+      && (!hasExplicitBits || explicitBitsVal === complexTotalBits)
+      && (!hasExplicitBytes || explicitBytesVal === complexTotalBits / 8);
+    if (widthMatches && (hasExplicitBits || hasExplicitBytes) && !aggregateMetadataInvalid
+      && !(hfaMeta.present && !hfaMeta.value) && hvaMeta.value !== true && !cls.includes('hva')) {
+      return {
+        pointer: false,
+        hfa: true,
+        hva: false,
+        homogeneous: true,
+        homogeneousLayoutProven: true,
+        aggregateLayoutProven: true,
+        appleLongDouble: false,
+        appleLongDoubleConflict: false,
+        vector: false,
+        aggregate: false,
+        fp: true,
+        bits: complexTotalBits,
+        bytes: complexTotalBits / 8,
+        declaredBits: complexTotalBits,
+        explicitTotalBitsProven: true,
+        members: 2,
+        elementBits: complexElemBits,
+        elementBytes: complexElemBits / 8,
+        align: complexElemBits / 8,
+        explicitAlignBytes: 0,
+        alignBytes: complexElemBits / 8,
+        alignmentInvalid: false,
+        aggregateMetadataInvalid: false,
+        aggregateLayout: null,
+        mayContainPointers: false,
+        signed: false,
+      };
+    }
+  }
   const canonicalMembers = layoutEvidence?.members ?? null;
   const rawMembers = param?.members ?? param?.elements ?? canonicalMembers ?? param?.count;
   const memberArray = Array.isArray(rawMembers) ? rawMembers : null;
@@ -528,11 +583,14 @@ function normalizeAppleReturnType(proto, opts = {}) {
 function appleLongDoubleReturnConflict(proto, opts = {}) {
   const source = String(opts?.returnType || proto?.returnType || proto?.ret || proto?.result || '');
   const sourceClass = String(opts?.returnClass || proto?.returnClass || proto?.abiClass || proto?.resultClass || '');
-  if (!isAppleLongDoubleScalar(source, sourceClass)) return null;
+  const isScalar = isAppleLongDoubleScalar(source, sourceClass);
+  const isComplex = isAppleLongDoubleComplex(source, sourceClass);
+  if (!isScalar && !isComplex) return null;
   if (opts?.returnsValue === false || proto?.returnsValue === false || proto?.void === true) return null;
   const raw = opts?.returnBits ?? proto?.returnBits ?? proto?.bits;
   const bits = Number(raw);
-  if (!Number.isSafeInteger(bits) || bits <= 0 || bits === 64) return null;
+  const expectedBits = isComplex ? 128 : 64;
+  if (!Number.isSafeInteger(bits) || bits <= 0 || bits === expectedBits) return null;
   return { reg:null, regs:[], bits, bytes:null, partial:true, unsupported:true, possible:true, mustUse:false, exact:false, certainty:'unknown',
     reason:'darwin-arm64-long-double-width-conflicts-with-apple-binary64' };
 }
@@ -552,7 +610,7 @@ function classifyDarwinArm64CallReturn(insn, opts = {}) {
   const conflict = appleLongDoubleReturnConflict(proto, opts);
   if (conflict) return conflict;
   const normalized = normalizeAppleReturnType(proto, opts);
-  const normalizedOpts = normalizeAppleReturnOptions(proto, opts);
+  const normalizedOpts = { ...normalizeAppleReturnOptions(proto, opts), longDoubleBits: 64 };
   if (normalized === proto && (!proto || insn?.callPrototype)) return classifyAAPCS64CallReturn(insn, normalizedOpts);
   return classifyAAPCS64CallReturn({ ...(insn || {}), callPrototype:normalized }, normalizedOpts);
 }
@@ -561,7 +619,7 @@ function classifyDarwinArm64FunctionReturn(opts = {}) {
   const proto = opts?.functionPrototype || opts?.prototype || null;
   const conflict = appleLongDoubleReturnConflict(proto, opts);
   if (conflict) return conflict;
-  const normalizedOpts = normalizeAppleReturnOptions(proto, opts);
+  const normalizedOpts = { ...normalizeAppleReturnOptions(proto, opts), longDoubleBits: 64 };
   const normalizedProto = normalizeAppleReturnType(proto, opts);
   if (normalizedProto === proto) return classifyAAPCS64FunctionReturn(normalizedOpts);
   return classifyAAPCS64FunctionReturn({ ...normalizedOpts, functionPrototype:normalizedProto });

@@ -181,19 +181,6 @@ bool validate_custom_abi_spec(const HexCustomAbiSpec* spec) {
       stack_hi[stack_count] = hi;
       ++stack_count;
     }
-    if (spec->arg_locs[i].loc_kind == static_cast<uint8_t>(HEX_ABILOC_STACK)) {
-      const int32_t a_lo = static_cast<int32_t>(spec->arg_locs[i].sp_offset);
-      const int32_t a_hi = a_lo + static_cast<int32_t>(spec->arg_locs[i].byte_width);
-      for (uint32_t j = 0u; j < i; ++j) {
-        if (spec->arg_locs[j].loc_kind == static_cast<uint8_t>(HEX_ABILOC_STACK)) {
-          const int32_t b_lo = static_cast<int32_t>(spec->arg_locs[j].sp_offset);
-          const int32_t b_hi = b_lo + static_cast<int32_t>(spec->arg_locs[j].byte_width);
-          if (a_lo < b_hi && b_lo < a_hi) {
-            return false;
-          }
-        }
-      }
-    }
   }
   return true;
 }

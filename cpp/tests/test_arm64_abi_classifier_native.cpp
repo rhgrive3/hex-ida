@@ -990,10 +990,140 @@ void test_darwin_variadic_stack_overalignment() {
   }
 }
 
+void test_r2_abi_boundary_regressions() {
+  using namespace hex::abi;
+
+  // 1. Nested HFA preserves over-aligned leaf/member alignment (align=16 AAPCS64 Rule C.12, align=32 Darwin guard)
+  {
+    MemberDesc flat16[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+      flat16[i].type_name = "float";
+      flat16[i].bits = 32u;
+      flat16[i].bytes = 4u;
+      flat16[i].byte_offset = i * 4u;
+      flat16[i].alignment = (i == 0u) ? 16u : 4u;
+    }
+    MemberDesc nest16{};
+    nest16.type_name = "struct Inner16";
+    nest16.bits = 128u;
+    nest16.bytes = 16u;
+    nest16.byte_offset = 0u;
+    nest16.alignment = 16u;
+    nest16.sub_members = flat16;
+    nest16.sub_member_count = 4u;
+
+    TypeDesc args[2]{};
+    args[0].type_name = "int"; args[0].bits = 32u; args[0].bytes = 4u;
+    args[1].type_name = "struct Nested16";
+    args[1].bits = 128u; args[1].bytes = 16u; args[1].alignment = 0u;
+    args[1].has_layout = true; args[1].members = &nest16; args[1].member_count = 1u;
+    CallPrototype proto{}; proto.has_args = true; proto.arg_count = 2u; proto.args = args;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.args[1].location == ArgLocation::REGISTERS);
+    assert(out.args[1].reg_count == 2u);
+    assert(out.args[1].regs[0].index == 2u && out.args[1].regs[1].index == 3u);
+    assert(out.args[1].alignment_bytes == 16u);
+
+    MemberDesc flat32[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+      flat32[i] = flat16[i];
+      if (i == 0u) flat32[i].alignment = 32u;
+    }
+    MemberDesc nest32 = nest16;
+    nest32.alignment = 32u;
+    nest32.sub_members = flat32;
+
+    TypeDesc d_args[9]{};
+    for (uint32_t i = 0; i < 8; ++i) { d_args[i].type_name = "uint64_t"; d_args[i].bits = 64u; d_args[i].bytes = 8u; }
+    d_args[8].type_name = "struct Nest32";
+    d_args[8].bits = 128u; d_args[8].bytes = 16u; d_args[8].alignment = 0u;
+    d_args[8].has_layout = true; d_args[8].members = &nest32; d_args[8].member_count = 1u;
+    CallPrototype d_proto{}; d_proto.has_args = true; d_proto.arg_count = 9u; d_proto.args = d_args;
+    ClassifiedCallArgs d_out{};
+    classify_arguments(Arm64AbiVariant::DARWIN_ARM64, d_proto, d_out);
+    assert(d_out.args[8].location == ArgLocation::UNKNOWN);
+    assert(d_out.args[8].partial);
+    assert(d_out.args[8].reason && std::string(d_out.args[8].reason) == "darwin-arm64-stack-overalignment-not-proven");
+  }
+
+  // 2. HFA return uint32_t multiplication wrap & non-FP element width rejected
+  {
+    CallPrototype proto{};
+    proto.has_return = true;
+    proto.ret.type_name = "BogusHfa";
+    proto.ret.is_hfa = TriBool::TRUE_VAL;
+    proto.ret.bits = 64u;
+    proto.ret.bytes = 8u;
+    proto.ret.member_count = 4u;
+    proto.ret.element_bits = 0x40000010u;
+    ClassifiedReturn out{};
+    classify_call_return(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.partial && out.reg_count == 0u);
+
+    proto.ret.type_name = "OddHfa";
+    proto.ret.bits = 48u;
+    proto.ret.bytes = 6u;
+    proto.ret.member_count = 2u;
+    proto.ret.element_bits = 24u;
+    ClassifiedReturn out24{};
+    classify_call_return(Arm64AbiVariant::AAPCS64, proto, out24);
+    assert(out24.partial && out24.reg_count == 0u);
+  }
+
+  // 3. Flat struct { int a, b; } with is_hfa=TRUE_VAL must NOT be classified as exact HFA
+  {
+    MemberDesc ints[2]{};
+    ints[0].type_name = "int"; ints[0].bits = 32u; ints[0].bytes = 4u; ints[0].byte_offset = 0u; ints[0].alignment = 4u;
+    ints[1].type_name = "int"; ints[1].bits = 32u; ints[1].bytes = 4u; ints[1].byte_offset = 4u; ints[1].alignment = 4u;
+    TypeDesc arg{};
+    arg.type_name = "struct IntPair";
+    arg.is_hfa = TriBool::TRUE_VAL;
+    arg.bits = 64u; arg.bytes = 8u; arg.alignment = 4u;
+    arg.has_layout = true; arg.members = ints; arg.member_count = 2u;
+    CallPrototype proto{}; proto.has_args = true; proto.arg_count = 1u; proto.args = &arg;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.args[0].partial && !out.args[0].exact);
+  }
+
+  // 4. Flat struct with desc.alignment < m.alignment contradiction rejected
+  {
+    MemberDesc mems[2]{};
+    mems[0].type_name = "uint64_t"; mems[0].bits = 64u; mems[0].bytes = 8u; mems[0].byte_offset = 0u; mems[0].alignment = 8u;
+    mems[1].type_name = "uint64_t"; mems[1].bits = 64u; mems[1].bytes = 8u; mems[1].byte_offset = 8u; mems[1].alignment = 8u;
+    TypeDesc arg{};
+    arg.type_name = "struct BadAlign";
+    arg.bits = 128u; arg.bytes = 16u; arg.alignment = 4u; // contradicts member alignment 8
+    arg.has_layout = true; arg.members = mems; arg.member_count = 2u;
+    CallPrototype proto{}; proto.has_args = true; proto.arg_count = 1u; proto.args = &arg;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.args[0].partial && !out.args[0].exact);
+  }
+
+  // 5. Fixed-length non-FP array member in flat struct expands full array span
+  {
+    MemberDesc arr{};
+    arr.type_name = "uint32_t";
+    arr.bits = 32u; arr.bytes = 4u; arr.byte_offset = 0u; arr.alignment = 4u;
+    arr.array_count = 4u; arr.element_stride = 4u;
+    TypeDesc arg{};
+    arg.type_name = "struct U32x4";
+    arg.bits = 128u; arg.bytes = 16u; arg.alignment = 4u;
+    arg.has_layout = true; arg.members = &arr; arg.member_count = 1u;
+    CallPrototype proto{}; proto.has_args = true; proto.arg_count = 1u; proto.args = &arg;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.args[0].exact && out.args[0].location == ArgLocation::REGISTERS && out.args[0].reg_count == 2u);
+  }
+}
+
 }  // namespace
 
 int main() {
   test_darwin_variadic_stack_overalignment();
+  test_r2_abi_boundary_regressions();
   const uint32_t aapcs_passed = run_abi_vector_file(
       "tests/fixtures/abi-vectors/arm64-aapcs64.json",
       hex::abi::Arm64AbiVariant::AAPCS64);

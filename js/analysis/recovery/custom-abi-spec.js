@@ -331,7 +331,19 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
   if (!Number.isInteger(spPurgeBytes) || spPurgeBytes < 0 || spPurgeBytes > 65535 || spPurgeBytes % 16 !== 0) {
     return { ok: false, reason: 'sp_purge_not_16b_aligned' };
   }
-  if (spPurgeBytes > 0 && ((spec.abiFlags ?? 0) & ABI_FLAGS.USERPURGE) === 0) {
+  const abiFlags = Number(spec.abiFlags ?? 0);
+  const KNOWN_ABI_FLAGS =
+    ABI_FLAGS.USERPURGE | ABI_FLAGS.VARIADIC | ABI_FLAGS.CUSTOM_CLOBBER | ABI_FLAGS.PRESERVE_ALL;
+  if (!Number.isInteger(abiFlags) || abiFlags < 0 || (abiFlags & ~KNOWN_ABI_FLAGS) !== 0) {
+    return { ok: false, reason: 'invalid_abi_flags' };
+  }
+  if (
+    (abiFlags & (ABI_FLAGS.CUSTOM_CLOBBER | ABI_FLAGS.PRESERVE_ALL)) ===
+    (ABI_FLAGS.CUSTOM_CLOBBER | ABI_FLAGS.PRESERVE_ALL)
+  ) {
+    return { ok: false, reason: 'conflicting_abi_flags' };
+  }
+  if (spPurgeBytes > 0 && (abiFlags & ABI_FLAGS.USERPURGE) === 0) {
     return { ok: false, reason: 'sp_purge_requires_userpurge' };
   }
 
@@ -362,6 +374,12 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
     if (!Number.isInteger(kind) || kind < 0 || kind > ABI_LOC_KIND.STACK) {
       return { ok: false, reason: 'invalid_loc_kind' };
     }
+    const locFlags = Number(loc.locFlags ?? 0);
+    const KNOWN_LOC_FLAGS =
+      ABI_LOC_FLAGS.HIDDEN_THIS | ABI_LOC_FLAGS.SRET | ABI_LOC_FLAGS.SIGN_EXT | ABI_LOC_FLAGS.ALLOW_FP_LR;
+    if (!Number.isInteger(locFlags) || locFlags < 0 || (locFlags & ~KNOWN_LOC_FLAGS) !== 0) {
+      return { ok: false, reason: 'invalid_loc_flags' };
+    }
     if (kind === ABI_LOC_KIND.NONE) {
       return isArg ? { ok: false, reason: 'arg_loc_none_forbidden' } : { ok: true };
     }
@@ -371,7 +389,7 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
     }
     if (kind === ABI_LOC_KIND.STACK) {
       const off = Number(loc.spOffset ?? -1);
-      if (!Number.isInteger(off) || off < 0 || off > 4096) {
+      if (!Number.isInteger(off) || off < 0 || off > 4096 || off + width > 4096) {
         return { ok: false, reason: 'invalid_stack_offset' };
       }
       return { ok: true };
