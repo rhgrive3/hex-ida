@@ -64,5 +64,5 @@ export function createLocalQualityCache({root,scope,maxBytes=MAX_BYTES}){
 export function cacheableClangText(text){
  // Do not reuse syntax outcomes for arbitrary preprocessing or time-sensitive
  // builtins, even within one job. The fixed stdint prelude is not user text.
- return typeof text==='string'&&!/[#]|__(?:DATE|TIME|TIMESTAMP|has_include|has_embed)__?|_Pragma/.test(text);
+ return typeof text==='string'&&!/#|__(?:DATE__|TIME__|TIMESTAMP__|has_include(?:_next)?|has_embed)|_Pragma/.test(text);
 }

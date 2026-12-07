@@ -43,9 +43,11 @@ test('actual detached signature, artifact extraction, API identity and post-down
   if(p.includes('/artifacts/'))return {id:9,expired:false,name:'evidence',workflow_run:{id:123,head_sha:head},digest:'sha256:'+hash(archive)};
   return changed?{...run,run_attempt:3}:run;
  };
- const args={api,download:async()=>archive,policy,expected,receipt,signature,publicKey:pem,publicKeyDigest,nowMs};
+ const args={api,download:async()=>archive,policy,expected,receipt,signature,publicKey:pem,publicKeyDigest,clock:()=>nowMs};
  const good=await readAuthenticatedResult(args);assert.equal(good.reuse,true);assert.deepEqual(good.resultBytes,payload);
  assert.equal((await readAuthenticatedResult({...args,download:async()=>zip(Buffer.from('bad'))})).reuse,false);
+ let clock=nowMs;
+ assert.equal((await readAuthenticatedResult({...args,clock:()=>clock,download:async()=>{clock=nowMs+1000;return archive;}})).reuse,false);
  assert.equal((await readAuthenticatedResult({...args,download:async()=>{changed=true;return archive;}})).reuse,false);
  assert.throws(()=>createGhReadOnlyClient('../invalid'));
  await assert.rejects(createGhReadOnlyClient('r/repo').api('repos/r/repo/issues/1'),/unsupported/);

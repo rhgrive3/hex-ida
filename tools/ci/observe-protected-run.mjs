@@ -2,7 +2,7 @@
 // a protected revision, never from the PR or candidate receipt.
 const isSha=s=>typeof s==='string'&&/^[a-f0-9]{40}$/.test(s);
 const id=n=>Number.isSafeInteger(n)&&n>0;
-const validRepo=s=>typeof s==='string'&&/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(s);
+const validRepo=s=>typeof s==='string'&&/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/[A-Za-z0-9_.-]+$/.test(s)&&!['.','..'].includes(s.split('/')[1]);
 const validPath=s=>typeof s==='string'&&/^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/.test(s);
 const time=s=>typeof s==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(s)?Date.parse(s):NaN;
 

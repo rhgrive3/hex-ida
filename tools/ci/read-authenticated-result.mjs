@@ -4,7 +4,7 @@ import {spawnSync} from 'node:child_process';
 import {extractResultArchive} from './result-archive.mjs';
 import {observeProtectedRun} from './observe-protected-run.mjs';
 import {verifySignedReceipt} from './verify-receipt.mjs';
-const validRepo=s=>typeof s==='string'&&/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(s);
+const validRepo=s=>typeof s==='string'&&/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/[A-Za-z0-9_.-]+$/.test(s)&&!['.','..'].includes(s.split('/')[1]);
 export function createGhReadOnlyClient(repository){
  if(!validRepo(repository))throw Error('invalid repository');
  const base='repos/'+repository+'/';
@@ -20,18 +20,23 @@ export function createGhReadOnlyClient(repository){
    return get(base+'actions/artifacts/'+artifactId+'/zip',256*1024*1024);
   }};
 }
-export async function readAuthenticatedResult({api,download,policy,expected,receipt,signature,publicKey,publicKeyDigest,nowMs}){
+export async function readAuthenticatedResult({api,download,policy,expected,receipt,signature,publicKey,publicKeyDigest,clock=Date.now}){
  const deny=reason=>({reuse:false,reason});
  try{
-  const first=await observeProtectedRun({api,policy,receipt,nowMs});
+  const startMs=clock();
+  const first=await observeProtectedRun({api,policy,receipt,nowMs:startMs});
   if(!first)return deny('unverified producer');
   const artifactBytes=await download(first.artifactId);
   const resultBytes=extractResultArchive(artifactBytes);
   // Recheck attempt and archive identity after potentially slow download.
+  const nowMs=clock();
+  if(!Number.isSafeInteger(nowMs)||nowMs<startMs)return deny('invalid or reversed clock');
   const observedRun=await observeProtectedRun({api,policy,receipt,nowMs});
   if(!observedRun||observedRun.artifactDigest!==first.artifactDigest||
      observedRun.attempt!==first.attempt||observedRun.headSha!==first.headSha)return deny('producer changed during download');
-  const decision=verifySignedReceipt({expected,receipt,signature,publicKey,publicKeyDigest,resultBytes,artifactBytes,observedRun,nowMs});
+  const finalMs=clock();
+  if(!Number.isSafeInteger(finalMs)||finalMs<nowMs)return deny('invalid or reversed clock');
+  const decision=verifySignedReceipt({expected,receipt,signature,publicKey,publicKeyDigest,resultBytes,artifactBytes,observedRun,nowMs:finalMs});
   return decision.reuse?{...decision,resultBytes}:decision;
  }catch{return deny('unreadable or invalid artifact');}
 }
