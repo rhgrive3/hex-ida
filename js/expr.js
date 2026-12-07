@@ -1650,6 +1650,43 @@ function soloMagic(n) {
   return asMagicDivision(u.inner, u.shift, 'udiv');
 }
 
+// Optional diagnostic only: compare the historical direct signed shape on the
+// retained node, without marking it as a division or deciding what an input does.
+// The inferred literal only stays inside the matcher for correlation.
+export function diagnoseDirectSignedDivision(n) {
+  if (n?.k !== 'bin') return null;
+  const oldCandidate = shifted => {
+    if (shifted?.k !== 'bin' || shifted.op !== 'sar' || (shifted.bits || 64) !== 64) return null;
+    const unwrapped = unwrapShift(shifted);
+    const high = unwrapped && directPositiveSignedHigh(unwrapped.inner);
+    if (!high) return null;
+    const divisor = divisorFromMagic(high.m, unwrapped.shift, 64);
+    return divisor ? { ...unwrapped, high, divisor } : null;
+  };
+  const roundOK = candidate => asMagicDivision(candidate.inner, candidate.shift, 'sdiv') != null;
+  if (n.op === 'sar') {
+    const d = oldCandidate(n);
+    if (!d || soloMagic(n)) return null;
+    const reason = !roundOK(d) ? 'rounding-bound'
+      : d.high.n?.op === 'uxt32' ? 'nonnegative-derived'
+      : 'uncorrected-signed-floor';
+    return { divisor: d.divisor, reason };
+  }
+  if (n.op === 'add') {
+    if (signFix(n.a, n.b, n.bits) || signFix(n.b, n.a, n.bits)) return null;
+    for (const [rawShifted, rawSign] of [[n.a, n.b], [n.b, n.a]]) {
+      const shifted = stripPatternUxt32(rawShifted), sign = stripPatternUxt32(rawSign);
+      const d = oldCandidate(shifted);
+      if (!d || sign?.k !== 'bin' || sign.op !== 'shr' ||
+          ![31n, 63n].includes(constOf(sign.b)) ||
+          !same(dropSignExt(d.inner), dropSignExt(sign.a))) continue;
+      const reason = roundOK(d) ? 'correction-width-identity' : 'rounding-bound';
+      return { divisor: d.divisor, reason };
+    }
+  }
+  return null;
+}
+
 function stripPatternUxt32(n) {
   let cur = n;
   while (cur && cur.k === 'un' && cur.op === 'uxt32') cur = cur.a;

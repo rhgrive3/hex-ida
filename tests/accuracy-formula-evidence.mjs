@@ -6,12 +6,16 @@ export function formulaEvidenceEnabled(env, args) {
 }
 
 export function createFormulaEvidence() {
-  const result = { failingSamples: 0, cappedSamples: 0, missing: { mul: 0, div: 0 }, retainedShapes: {} };
+  const result = { failingSamples: 0, cappedSamples: 0, missing: { mul: 0, div: 0 }, retainedShapes: {}, rejectionReasons: {}, uncorrelatedDivisions: 0 };
   function observe(snapshot) {
     result.failingSamples++;
     if (snapshot.capped) result.cappedSamples++;
     result.missing.mul += snapshot.missing.mul;
     result.missing.div += snapshot.missing.div;
+    result.uncorrelatedDivisions += snapshot.uncorrelatedDivisions;
+    for (const [key, value] of Object.entries(snapshot.rejectionReasons)) {
+      result.rejectionReasons[key] = (result.rejectionReasons[key] || 0) + value;
+    }
     for (const [key, value] of Object.entries(snapshot.retainedShapes)) {
       result.retainedShapes[key] = (result.retainedShapes[key] || 0) + value;
     }

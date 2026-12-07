@@ -44,7 +44,7 @@ test('aggregate evidence does not change matches and excludes strings, widths ot
     assert.deepEqual(matchFormulas(steps, labels, vg, (snapshot, graph) => {
       assert.equal(graph, undefined);
       assert.ok(Object.isFrozen(snapshot) && Object.isFrozen(snapshot.missing) && Object.isFrozen(snapshot.retainedShapes));
-      assert.deepEqual(Object.keys(snapshot), ['missing', 'capped', 'retainedShapes']);
+      assert.deepEqual(Object.keys(snapshot), ['missing', 'capped', 'retainedShapes', 'rejectionReasons', 'uncorrelatedDivisions']);
       assert.throws(() => { snapshot.missing.div = 999; }, TypeError);
       evidence.observe(snapshot);
     }), base);
@@ -61,6 +61,7 @@ test('aggregate evidence does not change matches and excludes strings, widths ot
     assert.deepEqual(JSON.parse(report.slice(report.indexOf('{'))), {
       failingSamples: 1, cappedSamples: 0, missing: { mul: 0, div: 1 },
       retainedShapes: { 'arithmetic-shift:64': 1, 'shift-of-product:64': 1, 'signed-high:64': 1, 'multiply:32': 1 },
+      rejectionReasons: {}, uncorrelatedDivisions: 1,
     });
     return report;
   };
@@ -122,4 +123,45 @@ test('instrumented and uninstrumented driver emit byte-identical result rows at 
   assert.equal(instrumented.stderr.split('\n').filter(Boolean).length, 1);
   assert.match(instrumented.stderr, /^\[formula-shape-summary\] /);
   assert.doesNotMatch(instrumented.stderr, /private|12345/);
+});
+
+test('rejection counters correlate only still-missing divisors and never print synthetic operands', () => {
+  const exercise = (privateDivisor, privateName, privateAddress, correlated = true) => {
+    const x = regNode(privateName, 852851);
+    const p = 1n << 65n;
+    const m = (p + privateDivisor - 1n) / privateDivisor;
+    const hi = bin('smulh', x, constNode(m), 64);
+    const shifted = bin('sar', hi, constNode(1n), 64);
+    const sign = bin('shr', { k: 'un', op: 'uxt32', a: hi }, constNode(31n), 32);
+    const sum = bin('add', shifted, sign, 64);
+    const duplicate = { ...shifted };
+    const claim = correlated ? privateDivisor : privateDivisor + 2n;
+    const vg = { defs: new Map([[0, { shifted, sum, duplicate }]]), rowAddress: new Map([[0, privateAddress]]) };
+    const evidence = createFormulaEvidence();
+    assert.equal(matchFormulas([], [{ text: privateName + ' ÷ ' + claim }], vg, evidence.observe), null);
+    const row = evidence.report();
+    assert.ok(!row.includes(privateName) && !row.includes(privateAddress.toString()) && !row.includes(m.toString()) && !row.includes(privateDivisor.toString()), row);
+    const aggregate = JSON.parse(row.split('] ')[1]);
+    assert.deepEqual(aggregate.rejectionReasons, correlated
+      ? { 'uncorrected-signed-floor': 1, 'correction-width-identity': 1 } : {});
+    assert.equal(aggregate.uncorrelatedDivisions, correlated ? 0 : 1);
+    return row;
+  };
+  assert.equal(exercise(19n, 'PRIVATE-A', 748320951n), exercise(27n, 'PRIVATE-B', 928540228n));
+  exercise(19n, 'PRIVATE-C', 952885155n, false);
+});
+
+test('diagnostic distinguishes a stricter rounding bound from withheld eager input evaluation', () => {
+  const probe = (d, dividend) => {
+    const p = 1n << 65n, magic = (p + d - 1n) / d;
+    const high = bin('smulh', dividend, constNode(magic), 64);
+    const shift = bin('sar', high, constNode(1n), 64);
+    const graph = { defs: new Map([[0, { shift }]]) };
+    const evidence = createFormulaEvidence();
+    assert.equal(matchFormulas([], [{ text: 'generic quotient ÷ ' + d }], graph, evidence.observe), null);
+    return JSON.parse(evidence.report().split('] ')[1]).rejectionReasons;
+  };
+  assert.deepEqual(probe(13n, regNode('arg')), { 'rounding-bound': 1 });
+  const mem = { k: 'mem', base: regNode('pointer'), size: 4 };
+  assert.deepEqual(probe(19n, { k: 'un', op: 'uxt32', a: mem }), { 'nonnegative-derived': 1 });
 });

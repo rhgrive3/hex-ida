@@ -31,6 +31,7 @@
  */
 import {
   buildValues, render, same, walk, constOf, sizeOf, regNode, constantsIn, callsIn, memsIn,
+  diagnoseDirectSignedDivision,
 } from './expr.js';
 
 /* ────────────────────────────────────────────────────────────
@@ -398,10 +399,16 @@ const isRightShift = n => n?.k === 'bin' && (n.op === 'sar' || n.op === 'shr');
 const isProduct = n => n?.k === 'bin' && (n.op === 'mul' || n.op === 'smulh' || n.op === 'umulh');
 const countEvidence = (h, k) => { h[k] = (h[k] || 0) + 1; };
 
-function formulaEvidenceSnapshot(missing, vg) {
+function formulaEvidenceSnapshot(missing, missingDivisors, vg) {
   const seen = new Set(), shapes = {};
-  const summary = capped => Object.freeze({ missing: Object.freeze(missing), capped,
-    retainedShapes: Object.freeze(shapes) });
+  const candidatesByBucket = new Map(), correlated = new Set();
+  const summary = capped => {
+    const rejectionReasons = {};
+    for (const reason of [...candidatesByBucket.keys()].sort()) rejectionReasons[reason] = candidatesByBucket.get(reason).size;
+    return Object.freeze({ missing: Object.freeze(missing), capped,
+      retainedShapes: Object.freeze(shapes), rejectionReasons: Object.freeze(rejectionReasons),
+      uncorrelatedDivisions: missingDivisors.size - correlated.size });
+  };
   let rows = 0;
   for (const defs of vg?.defs?.values?.() || []) {
     if (++rows > EVIDENCE_LIMIT) return summary(true);
@@ -423,6 +430,15 @@ function formulaEvidenceSnapshot(missing, vg) {
         }
         if (n.k === 'reg' && n.cutDef) countEvidence(shapes, 'size-cut');
         if (n.k === 'reg' && n.prevDef) countEvidence(shapes, 'materialized-definition');
+        if (missingDivisors.size) {
+          const candidate = diagnoseDirectSignedDivision(n);
+          if (candidate && missingDivisors.has(candidate.divisor)) {
+            const bucket = candidatesByBucket.get(candidate.reason) || new Set();
+            bucket.add(candidate.divisor);
+            candidatesByBucket.set(candidate.reason, bucket);
+            correlated.add(candidate.divisor);
+          }
+        }
         // Visit only expression edges of fixed arity. Never inspect symbols, immediates or memory addresses.
         if (n.k === 'bin' || n.k === 'sel') pending.push(n.a, n.b);
         else if (n.k === 'un') pending.push(n.a);
@@ -494,8 +510,13 @@ export function matchFormulas(steps, labels, vg, onFormulaEvidence) {
   }
   if (typeof onFormulaEvidence === 'function' && found.size < claimed.size) {
     const missing = { mul: 0, div: 0 };
-    for (const [key, claim] of claimed) if (!found.has(key)) missing[claim.kind]++;
-    try { onFormulaEvidence(formulaEvidenceSnapshot(missing, vg)); } catch {
+    const missingDivisors = new Set();
+    for (const [key, claim] of claimed) {
+      if (found.has(key)) continue;
+      missing[claim.kind]++;
+      if (claim.kind === 'div') missingDivisors.add(claim.v);
+    }
+    try { onFormulaEvidence(formulaEvidenceSnapshot(missing, missingDivisors, vg)); } catch {
       // Record only that the optional observation failed, never the error data.
       failedFormulaObservers.add(onFormulaEvidence);
     }
