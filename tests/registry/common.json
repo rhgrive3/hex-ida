@@ -12,6 +12,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/accuracy-formula-evidence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/accuracy-reuse.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"

@@ -484,7 +484,7 @@ test('E2E regression: ORR / FMOV / MNEG / SMULL / MOVN WASM-first valid C output
       { name: 'reg_orr_imm', words: [0xb2401fe0, 0xd65f03c0], expectFallback: true },
       { name: 'reg_fmov_imm', words: [0x1e6e1000, 0xd65f03c0], expectWasm: true },
       { name: 'reg_mneg', words: [0x1b01fc00, 0xd65f03c0], expectWasm: true },
-      { name: 'reg_smull', words: [0x9b217c00, 0xd65f03c0], expectFallback: true },
+      { name: 'reg_smull', words: [0x9b217c00, 0xd65f03c0], expectWasm: true },
       { name: 'reg_movn_w', words: [0x12800000, 0xd65f03c0], expectFallback: true },
       { name: 'reg_movn_x', words: [0x92800000, 0xd65f03c0], expectFallback: true },
       { name: 'reg_movz_lsl16', words: [0xd2a24680, 0xd65f03c0] },
@@ -538,6 +538,10 @@ test('E2E regression: ORR / FMOV / MNEG / SMULL / MOVN WASM-first valid C output
       assert.ok(smAuto.length > 0, `${tc.name}: sourceMap must be non-empty`);
       if (tc.expectWasm) {
         assert.ok(getWasmCallCount('decompile') >= 1, `${tc.name}: expected decompile WASM call >= 1`);
+      }
+      if (tc.name === 'reg_smull') {
+        assert.equal(autoRes.wasmAccelerated, true, 'SMULL must use the native WASM result');
+        assert.notEqual(autoRes.partial, true, 'SMULL must not be a partial translation');
       }
       if (tc.expectFallback) {
         assert.equal(getWasmCallCount('decompile'), 0, `${tc.name}: must not count decompile WASM call on fallback`);

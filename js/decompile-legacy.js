@@ -332,7 +332,7 @@ function buildContext(model, o) {
    * どの値を変数として残し、どの値を式に埋め込むかは decideMaterial が決める。
    */
   let values = null;
-  try { values = buildValues(model, { symbolFor: o.symbolFor, knownCallSignature }); } catch { values = null; }
+  try { values = buildValues(model, { symbolFor: o.symbolFor, knownCallSignature, mutableMemoryBases: true }); } catch { values = null; }
 
   /*
    * 持ち回っている値には `result` という名前を付ける。
@@ -538,7 +538,8 @@ function decideMaterial(model, vg) {
   const uses = new Map();          // ノード → 使われた回数
   const crossed = new Set();       // 別ブロックから使われたノード
   const firstUse = new Map();      // ノード → いちばん早く使われた行
-  const pinnedPrevDefs = new Set();
+  const highProductPinnedDefs = vg.highProductPinnedDefs || new Set();
+  const pinnedPrevDefs = new Set(highProductPinnedDefs);
   const childNodes = (cur) => {
     if (!cur) return [];
     if (cur.k === 'reg') return cur.prevDef ? [cur.prevDef] : [];
@@ -649,6 +650,13 @@ function decideMaterial(model, vg) {
      * （実際 `x26 = f(...)` が 2 回続けて出ていた）。
      */
     if (nodeValue.k === 'call') { canonical.set(nodeValue, list[0]); continue; }
+    // Use the recorded original definition of a captured value, not a
+    // later aliasing MOV that could re-evaluate the same load or call.
+    if (highProductPinnedDefs.has(nodeValue)) {
+      const origin = vg.nodeDef.get(nodeValue);
+      const actual = origin && list.find(d => d.row === origin.row && d.reg === origin.reg);
+      if (actual) { canonical.set(nodeValue, actual); continue; }
+    }
     const limit = firstUse.has(nodeValue) ? firstUse.get(nodeValue) : Infinity;
     let pick = list[0];
     for (const d of list) {
@@ -702,6 +710,7 @@ function decideMaterial(model, vg) {
    */
   const opaqueInputs = new Set();
   const rawFallbackRegs = new Set();
+  const pinnedPhysicalCopies = new Set();
   const rawReadNodes = new Set();
   // A SUBS operand may feed both a result and a condition. Preserve original
   // GP loads (including wrapped W values) instead of repeating their read.
@@ -799,6 +808,18 @@ function decideMaterial(model, vg) {
       if (value && vg.nodeDef.has(value)) {
         opaqueInputs.add(value);
         rawReadNodes.add(value);
+        if (highProductPinnedDefs.has(value)) {
+          // Raw asm reads the physical name, not the canonical value name.
+          // Keep that register's reaching copy in this block.
+          const candidates = defRows.get(value) || [];
+          for (let i = candidates.length - 1; i >= 0; --i) {
+            const d = candidates[i];
+            if (d.row < insn.row && d.reg === reg && blockOf.get(d.row) === blockOf.get(insn.row)) {
+              pinnedPhysicalCopies.add(d.row + ':' + d.reg);
+              break;
+            }
+          }
+        }
       }
     }
   }
@@ -1131,7 +1152,8 @@ function decideMaterial(model, vg) {
     const matName = names.get(nodeValue);
     for (const d of list) {
       if (can && d.row === can.row && d.reg === can.reg) continue;
-      if (isDefLiveOut(d, nodeValue) || wbBaseRegs.has(d.reg) || copyReadAfterClobber(d, matName)) {
+      if (isDefLiveOut(d, nodeValue) || wbBaseRegs.has(d.reg) ||
+          pinnedPhysicalCopies.has(d.row + ':' + d.reg) || copyReadAfterClobber(d, matName)) {
         liveOutNonCanonical.add(d.row + ':' + d.reg);
       }
     }
@@ -3527,8 +3549,22 @@ function valueStatement(insn, ctx, mk) {
       const matName = ctx.material.names.get(value);
       const matClobbered = !!(matName && isClobberedMatName(ctx, matName, value, insn.row));
       const canUseMatName = !!(matName && (!can || insn.row > can.row) && !matClobbered);
+      // Identity operations, like ADD #0, can create a physical copy that
+      // raw asm subsequently reads. When the original producer's name is
+      // clobbered, use the exact same graph value in a register actually
+      // read by this instruction instead of re-evaluating the producer.
+      const fullDst = insn.ops?.[0]?.k === 'reg' && insn.ops[0].cls === 'gp' && insn.ops[0].bits === 64;
+      const aliasOp = matClobbered && fullDst && ctx.values?.highProductPinnedDefs?.has(value)
+        ? insn.ops.slice(1).find(op => {
+          if (op?.k !== 'reg' || op.cls !== 'gp' || op.bits !== 64 || op.shift) return false;
+          const reg = regOf(op);
+          return (insn.reads || []).includes(reg) && ctx.values.at(insn.row, reg) === value;
+        })
+        : null;
+      const exactAlias = aliasOp ? regOf(aliasOp) : null;
       const rhs = canUseMatName
         ? matName
+        : exactAlias ? varOf(exactAlias, ctx)
         : (matClobbered && base === 'mov' && insn.ops?.[1]?.k === 'reg'
           ? varOf(regOf(insn.ops[1]), ctx)
           : exprText(ctx, value, value, insn.row));
@@ -3629,7 +3665,7 @@ function memoryStatement(insn, ctx, mk, base) {
       ? mem.writebackDisp.value
       : (wbMode === 'pre' ? (m.disp != null ? m.disp : (mem && mem.disp && mem.disp.value != null ? mem.disp.value : null)) : null));
   const hasWb = !!(wbMode && baseReg && baseReg !== 'sp' && !m.stack && rawWbDisp != null && rawWbDisp !== 0n);
-  let wbBaseName = null;
+  let wbBaseName = null, wbDestName = null;
   if (hasWb) {
     const bv = ctx.values ? ctx.values.at(insn.row, baseReg) : null;
     const bvTarget = bv && bv.k === 'reg' && bv.prevDef ? bv.prevDef : bv;
@@ -3645,6 +3681,9 @@ function memoryStatement(insn, ctx, mk, base) {
       ? rawMatBv
       : null;
     wbBaseName = matBv || varOf(baseReg, ctx);
+    // A multiply-high snapshot names the captured incoming value. The
+    // writeback updates the base register's new definition, not its aliases.
+    wbDestName = bv?.highProductSnapshot ? nameForDef(ctx, insn.row, baseReg) : wbBaseName;
     if (matBv) ctx.usedVars.add(matBv);
   }
   const wbPtrType = hasWb ? pointerTypeForReg(baseReg, ctx) : null;
@@ -3655,7 +3694,7 @@ function memoryStatement(insn, ctx, mk, base) {
     : wbBaseName + ' ' + wbSign + ' ' + wbAbsOff;
   const wbStmt = hasWb
     ? mk(
-        wbBaseName + ' = ' + wbExpr + ';',
+        wbDestName + ' = ' + wbExpr + ';',
         { dst: baseReg, reads: [baseReg], pure: false }
       )
     : null;
@@ -3665,7 +3704,7 @@ function memoryStatement(insn, ctx, mk, base) {
   };
 
   const accessMem = hasWb && wbMode === 'pre' && mem ? { ...mem, disp: null } : mem;
-  const baseOverride = hasWb ? wbBaseName : null;
+  const baseOverride = hasWb ? (wbMode === 'pre' ? wbDestName : wbBaseName) : null;
   const place = accessMem ? memText(accessMem, ctx, placeInsn, 0n, baseOverride) : '*(uint64 *)(uintptr_t)0 /* unknown */';
   const place2 = pair && accessMem ? memText(accessMem, ctx, placeInsn, BigInt(elemSize), baseOverride) : null;
 
@@ -4346,6 +4385,9 @@ function inlineTemporaries(stmts, ctx, blockInfo = {}) {
   for (let i = 0; i < stmts.length; i++) {
     const st = stmts[i];
     if (!st.dst || st.dropped) continue;
+    // A graph-pinned producer has an observable original evaluation point.
+    // Inlining it here can move a captured read after an aliasing store.
+    if (st.row != null && ctx.values?.highProductPinnedDefs?.has(ctx.values.defAt(st.row, st.dst))) continue;
     if (!st.pure && !st.call) continue;
     const reg = st.dst;
     /*
