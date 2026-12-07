@@ -1750,7 +1750,8 @@ export function diagnoseDirectSignedDivision(n) {
   if (n.op === 'sar') {
     const d = oldCandidate(n);
     if (!d || !boundedDiagnosticExtensions(d.high.n) || soloMagic(n)) return null;
-    const reason = !roundOK(d) ? 'rounding-bound'
+    const reason = d.inner.selfClobberedInput ? 'self-clobbered-input'
+      : !roundOK(d) ? 'rounding-bound'
       : d.high.n?.op === 'uxt32' ? 'nonnegative-derived'
       : 'uncorrected-signed-floor';
     return { divisor: d.divisor, reason, carrierKind: signedDivisionCarrierKind(d.high.n) };
@@ -1763,7 +1764,9 @@ export function diagnoseDirectSignedDivision(n) {
           ![31n, 63n].includes(constOf(sign.b)) ||
           !same(d.inner, boundedDiagnosticExtensions(sign.a, true)) ||
           signFix(rawShifted, rawSign, n.bits)) continue;
-      const reason = roundOK(d) ? 'correction-width-identity' : 'rounding-bound';
+      const reason = d.inner.selfClobberedInput ? 'self-clobbered-input'
+        : roundOK(d) ? 'correction-width-identity'
+        : 'rounding-bound';
       return { divisor: d.divisor, reason, carrierKind: signedDivisionCarrierKind(d.high.n) };
     }
   }

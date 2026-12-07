@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import '../js/words.js';
 import { buildSemanticModel } from '../js/blocks.js';
-import { buildValues, render } from '../js/expr.js';
+import { buildValues, diagnoseDirectSignedDivision, render } from '../js/expr.js';
 import { decompile as decompileLegacy, decompiledText } from '../js/decompile-legacy.js';
 
 function modelOf(lines) {
@@ -753,4 +753,44 @@ test('self-overwriting SMULH over a mutable register does not fold subsequent AS
     'asr x26, x0, #1', 'add x0, x26, x0, lsr #63',
   ]);
   assert.match(argSelfSignFix, /return \(int64_t\)\(a1\) \/ 19;/, argSelfSignFix);
+});
+
+test('diagnoseDirectSignedDivision distinguishes self-clobbered SMULH from rounding-bound failures', () => {
+  const mkNode = (selfClobberedInput) => {
+    const smulh = {
+      k: 'bin',
+      op: 'smulh',
+      a: { k: 'reg', reg: 'x8', bits: 64 },
+      b: { k: 'const', v: 0x1af286bca1af286cn, bits: 64 },
+      bits: 64,
+      ...(selfClobberedInput ? { selfClobberedInput: true } : {}),
+    };
+    const sar = { k: 'bin', op: 'sar', a: smulh, b: { k: 'const', v: 1n, bits: 64 }, bits: 64 };
+    const signFixAdd = {
+      k: 'bin',
+      op: 'add',
+      a: sar,
+      b: { k: 'bin', op: 'shr', a: smulh, b: { k: 'const', v: 63n, bits: 64 }, bits: 64 },
+      bits: 64,
+    };
+    return { sar, signFixAdd };
+  };
+
+  const unmarked = mkNode(false);
+  assert.equal(diagnoseDirectSignedDivision(unmarked.sar), null);
+  assert.equal(diagnoseDirectSignedDivision(unmarked.signFixAdd), null);
+
+  const marked = mkNode(true);
+  assert.doesNotMatch(render(marked.sar), /\/ 19\b/);
+  assert.doesNotMatch(render(marked.signFixAdd), /\/ 19\b/);
+  assert.deepEqual(diagnoseDirectSignedDivision(marked.sar), {
+    divisor: 19n,
+    reason: 'self-clobbered-input',
+    carrierKind: 'opaque/effectful',
+  });
+  assert.deepEqual(diagnoseDirectSignedDivision(marked.signFixAdd), {
+    divisor: 19n,
+    reason: 'self-clobbered-input',
+    carrierKind: 'opaque/effectful',
+  });
 });
