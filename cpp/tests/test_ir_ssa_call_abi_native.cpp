@@ -3080,6 +3080,42 @@ static void test_fp_return_excludes_clobbered_x0() {
     CHECK(b.fn.has_ret_val && !b.fn.ret_is_fp && !b.fn.ret_abi_ambiguous);
   }
 
+  // A known scalar callee result may be both stored and returned. Check
+  // that the returned SSA root is the same value used by the store.
+  {
+    const uint32_t prog[] = {
+        0xAA0003F3u,  // mov x19, x0 (preserve destination pointer)
+        enc_bl(16),
+        0xFD000260u,  // str d0, [x19]
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+      out->ret_fp_bits = 64u;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.has_ret_val && b.fn.ret_is_fp && b.fn.ret_width == 64u);
+    uint32_t stored = kNoVal, returned = kNoVal;
+    for (uint32_t i = 0u; i < b.fn.num_insts; ++i)
+      if (!b.fn.insts[i].dead && b.fn.insts[i].op == OP_MEM_STORE) stored = b.fn.insts[i].src1;
+    for (uint32_t i = 0u; i < b.fn.num_blocks; ++i)
+      if (b.fn.cfg.reachable_mask[i] && b.fn.terms[i].op == TERM_RET) returned = b.fn.terms[i].val;
+    CHECK(stored != kNoVal && returned == stored);
+
+    Built unknown;
+    build_unproto(unknown, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(!unknown.fn.ret_is_fp);
+  }
+
   // 11. Positive (PRRT_kwDOTzQT387Ai9U1): variadic prototype `double g(int, ...)` where
   //     wrapper stores d0 and returns d0 + d0 (must keep fadd d0, d0, d0 in final C, NOT x0).
   //     Also test return-only prototype (has_args=false, has_return=true) and Swift-throws

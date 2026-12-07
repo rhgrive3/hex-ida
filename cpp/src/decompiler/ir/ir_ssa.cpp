@@ -6071,12 +6071,41 @@ HexStatus build_arm64_ssa(
           }
         }
       }
+      // A resolver-proven scalar return in D0/S0 is still a candidate
+      // when the same value is stored. Require the competing X0 root to be
+      // residue from that exact call, not an unrelated GP definition.
+      auto proven_forwarded_fp = [&](uint32_t fp, uint32_t gp) -> bool {
+        auto strip = [&](uint32_t id) {
+          for (uint32_t h = 0u; id < out->num_insts && h < 64u; ++h) {
+            if (out->insts[id].op != OP_COPY) return id;
+            id = out->insts[id].src0;
+          }
+          return kNoVal;
+        };
+        fp = strip(fp);
+        gp = strip(gp);
+        if (fp >= out->num_insts || gp >= out->num_insts || !out->call_arg_roots_v2) return false;
+        const IrInst& v = out->insts[fp];
+        const IrInst& call = out->insts[gp];
+        if (v.op != OP_CALL_CLOBBER || v.reg_class != REG_CLASS_VEC ||
+            v.subop != CLOBBER_FULL || v.imm != 0u || v.src0 != gp ||
+            (v.width != 32u && v.width != 64u) ||
+            (call.op != OP_CALL && call.op != OP_ICALL)) return false;
+        SsaBuildOptions::SsaCallArgRootInfo info{};
+        const uint64_t target = call.op == OP_CALL ? call.imm : 0ULL;
+        return out->call_arg_roots_v2(out->call_arg_roots_user, gp, target, &info) &&
+            info.ret_proto_known &&
+            info.ret_reg_mask == (1ULL << SsaBuildOptions::kCallArgRootVecShift) &&
+            info.ret_fp_bits == v.width;
+      };
       uint8_t fp_width = 0u;
       bool consistent = stored != nullptr;
       for (uint32_t b = 0u; b < nb && consistent; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
-        // A returned float may also feed comparisons (a running max); other uses stay ambiguous.
-        if (any_x0_written && ret_vec[b] < out->num_insts &&
+        const bool forwarded_fp = proven_forwarded_fp(ret_vec[b], out->terms[b].val);
+        // Without a proven forwarded scalar result, observable non-return
+        // uses may instead represent scratch from a void function.
+        if (!forwarded_fp && any_x0_written && ret_vec[b] < out->num_insts &&
             ((non_flag_used[ret_vec[b] >> 5u] >> (ret_vec[b] & 31u)) & 1u) != 0u) {
           consistent = false;
           break;
@@ -6087,7 +6116,7 @@ HexStatus build_arm64_ssa(
         bool found_scalar_def = false;
         for (uint32_t j = 0u; j < count && consistent; ++j) {
           const uint32_t id = defs[j];
-          if (id >= out->num_insts || ((stored[id >> 5u] >> (id & 31u)) & 1u)) {
+          if (id >= out->num_insts || (!forwarded_fp && ((stored[id >> 5u] >> (id & 31u)) & 1u))) {
             consistent = false;
             break;
           }
