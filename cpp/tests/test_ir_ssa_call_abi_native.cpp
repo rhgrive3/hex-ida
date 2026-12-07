@@ -2738,6 +2738,70 @@ static void test_fp_return_excludes_clobbered_x0() {
     build_unproto(bb, prog_b, sizeof(prog_b) / sizeof(prog_b[0]), true);
     CHECK(bb.fn.ret_abi_ambiguous);
   }
+
+  // 11. Positive (PRRT_kwDOTzQT387Ai9U1): variadic prototype `double g(int, ...)` where
+  //     wrapper stores d0 and returns d0 + d0 (must keep fadd d0, d0, d0 in final C, NOT x0).
+  //     Also test return-only prototype (has_args=false, has_return=true) and Swift-throws
+  //     scalar double prototype (swift_throws=true).
+  {
+    const uint32_t prog[] = {
+        enc_movz(0u, 1u),  // 0: mov w0, #1
+        enc_bl(16),        // 1: bl g
+        0xFD000260u,       // 2: str d0, [x19]
+        0x1E602800u,       // 3: fadd d0, d0, d0
+        enc_ret(),         // 4: ret
+    };
+    auto check_decompile_double = [&](const CallPrototype& p, Arm64AbiVariant var) {
+      ProtoEntry pe{};
+      pe.target = bl_target(1u, 16);
+      pe.proto = p;
+      ProtoTable pt{&pe, 1u, 0u};
+      SsaCallProtoLookup lookup{resolve_proto, &pt};
+
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t out_buf[262144];
+      out_arena.init_fixed(out_buf, sizeof(out_buf));
+      scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.abi_variant = var;
+      in.protos = &lookup;
+      IrV2Result res{};
+      const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+      CHECK(st == HEX_OK && res.text != nullptr);
+      CHECK(std::strstr(res.text, "double ") != nullptr);
+      CHECK(std::strstr(res.text, " + ") != nullptr);
+    };
+
+    // (a) Variadic `double g(int, ...)`
+    TypeDesc varg0 = t_int("int32_t", 32u);
+    CallPrototype pv = make_proto(&varg0, 1u);
+    pv.variadic = true;
+    pv.fixed_param_count = 1;
+    pv.has_return = true;
+    pv.ret = t_double();
+    check_decompile_double(pv, Arm64AbiVariant::AAPCS64);
+
+    // (b) Return-only prototype (`has_args=false, has_return=true`)
+    CallPrototype pr{};
+    pr.has_args = false;
+    pr.has_return = true;
+    pr.ret = t_double();
+    check_decompile_double(pr, Arm64AbiVariant::AAPCS64);
+
+    // (c) Swift-throws scalar double prototype (`swift_throws=true`)
+    CallPrototype ps{};
+    ps.has_args = true;
+    ps.arg_count = 1u;
+    ps.args = &varg0;
+    ps.swift_throws = true;
+    ps.has_return = true;
+    ps.ret = t_double();
+    check_decompile_double(ps, Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+  }
 }
 
 int main() {

@@ -6855,11 +6855,36 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       if (ins.reg_class == REG_CLASS_VEC && ins.imm <= 3u) call_has_fp_ret[ins.src0] = 1u;
       else if (ins.reg_class == REG_CLASS_GP && ins.imm >= 1u && ins.imm <= 3u) call_has_gp_ret[ins.src0] = 1u;
     }
+    auto is_ret_proto_call = [&](uint32_t cid, const IrInst& ci, bool* out_fp_only) -> bool {
+      if (out_fp_only) *out_fp_only = false;
+      const uint64_t target =
+          (ci.op == OP_CALL || (ci.op == OP_TAILCALL && ci.subop == 0u)) ? ci.imm : 0ULL;
+      if (fn.call_arg_roots_v2 != nullptr) {
+        SsaBuildOptions::SsaCallArgRootInfo info{};
+        if (!fn.call_arg_roots_v2(fn.call_arg_roots_user, cid, target, &info) ||
+            !info.ret_proto_known) {
+          return false;
+        }
+        if (out_fp_only) {
+          const bool has_fp_ret =
+              ((info.ret_reg_mask >> SsaBuildOptions::kCallArgRootVecShift) & 0xFULL) != 0ULL;
+          const bool has_gp_ret = (info.ret_reg_mask & 1ULL) != 0ULL;
+          *out_fp_only = has_fp_ret && !has_gp_ret;
+        }
+        return true;
+      }
+      if (fn.call_arg_roots != nullptr) {
+        return fn.call_arg_roots(fn.call_arg_roots_user, cid, target) != 0ULL;
+      }
+      return false;
+    };
     bool any_fp_ret_call = false;
     for (uint32_t i = 0u; i < ni; ++i) {
       const IrInst& ins = fn.insts[i];
       if (ins.dead || (ins.op != OP_CALL && ins.op != OP_ICALL)) continue;
-      if (!is_proto_call(i, ins) && call_has_fp_ret[i] != 0u &&
+      bool fp_only = false;
+      const bool ret_known = is_ret_proto_call(i, ins, &fp_only);
+      if (((!ret_known && call_has_fp_ret[i] != 0u) || fp_only) &&
           has_real_use[i] == 0u && call_has_gp_ret[i] == 0u) {
         call_fp_ret_used[i] = 1u;
         any_fp_ret_call = true;
@@ -6892,7 +6917,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
           }
           if (d.op == OP_CALL_CLOBBER && (d.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) == 0u) continue;
           if (d.op == OP_PARAM && d.reg_class == REG_CLASS_GP && d.imm == 0u) continue;
-          if ((d.op == OP_CALL || d.op == OP_ICALL) && !is_proto_call(v, d)) continue;
+          if ((d.op == OP_CALL || d.op == OP_ICALL) && !is_ret_proto_call(v, d, nullptr)) continue;
           if (has_real_use[v] != 0u && d.op != OP_COPY && d.op != OP_PHI) continue;
           if (d.op == OP_COPY && d.src0 < ni) {
             if (ms_arg.stamp[d.src0] != st) {

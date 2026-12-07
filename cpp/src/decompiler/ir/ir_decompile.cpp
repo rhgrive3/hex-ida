@@ -220,30 +220,30 @@ static bool resolve_call_arg_roots_v2(void* user,
   if (!ctx || !ctx->protos || !ctx->protos->resolve) return true;
 
   hex::abi::CallPrototype proto{};
-  if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto) || !proto.has_args) {
+  if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto)) {
     return true;
   }
 
   hex::decomp::ir::IrCallSiteMaterialization mat{};
   hex::decomp::ir::materialize_call_abi(ctx->abi_variant, target, proto, mat);
-  if (mat.partial && (!proto.variadic || (mat.gp_arg_mask == 0u && mat.fp_arg_mask == 0u && proto.arg_count != 0u))) {
-    out->proto_known = false;
-    return true;
+  if (proto.has_args &&
+      !(mat.partial && (!proto.variadic || (mat.gp_arg_mask == 0u && mat.fp_arg_mask == 0u && proto.arg_count != 0u)))) {
+    out->proto_known = true;
+    out->is_variadic = proto.variadic;
+
+    uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
+    if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+      gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
+    }
+    const uint64_t fp_bits =
+        static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
+    out->reg_mask = gp_bits | fp_bits;
   }
 
-  out->proto_known = true;
-  out->is_variadic = proto.variadic;
-
-  uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
-  if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
-    gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
-  }
-  const uint64_t fp_bits =
-      static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
-  out->reg_mask = gp_bits | fp_bits;
-  if (proto.has_return && !proto.caller_inferred && !mat.partial && !mat.uses_x8_sret &&
-      !mat.ret.is_aggregate && !mat.ret.swift_throws &&
-      mat.ret.kind != hex::decomp::ir::CallReturnKind::UNKNOWN) {
+  if (proto.has_return && !proto.caller_inferred && !mat.uses_x8_sret &&
+      !mat.ret.is_aggregate &&
+      mat.ret.kind != hex::decomp::ir::CallReturnKind::UNKNOWN &&
+      mat.ret.kind != hex::decomp::ir::CallReturnKind::SRET_X8) {
     out->ret_proto_known = true;
     if (mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR2 &&
         mat.ret.reg_count == 2u &&
@@ -254,10 +254,18 @@ static bool resolve_call_arg_roots_v2(void* user,
                mat.ret.reg_count >= 1u &&
                mat.ret.regs[0].bank == hex::abi::RegBank::GP) {
       out->ret_reg_mask |= (1ULL << mat.ret.regs[0].index);
-    } else if ((mat.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR ||
-                mat.ret.kind == hex::decomp::ir::CallReturnKind::HFA_HVA)) {
+    } else if (mat.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR ||
+               mat.ret.kind == hex::decomp::ir::CallReturnKind::HFA_HVA) {
       for (uint32_t r = 0u; r < mat.ret.reg_count && r < 4u; ++r) {
         if (mat.ret.regs[r].bank == hex::abi::RegBank::FP && mat.ret.regs[r].index < 8u) {
+          out->ret_reg_mask |= (1ULL << (SsaBuildOptions::kCallArgRootVecShift + mat.ret.regs[r].index));
+        }
+      }
+    } else if (mat.ret.kind == hex::decomp::ir::CallReturnKind::SWIFT_MULTI) {
+      for (uint32_t r = 0u; r < mat.ret.reg_count && r < 4u; ++r) {
+        if (mat.ret.regs[r].bank == hex::abi::RegBank::GP && mat.ret.regs[r].index < 31u) {
+          out->ret_reg_mask |= (1ULL << mat.ret.regs[r].index);
+        } else if (mat.ret.regs[r].bank == hex::abi::RegBank::FP && mat.ret.regs[r].index < 8u) {
           out->ret_reg_mask |= (1ULL << (SsaBuildOptions::kCallArgRootVecShift + mat.ret.regs[r].index));
         }
       }
