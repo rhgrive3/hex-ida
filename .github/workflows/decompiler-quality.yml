@@ -84,7 +84,23 @@ jobs:
       - name: Select verified production toolchain
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash tools/ci/toolchains/select-production.sh
+        run: |
+          set -euo pipefail
+          # Manual dispatch may measure a commit predating toolchain support.
+          # Do not load new helper code into the historical source tree.
+          if [[ -f tools/ci/toolchains/select-production.sh &&
+                -f tools/ci/toolchains/source-identity.sh &&
+                -f tools/ci/toolchains/run-in-toolchain.sh &&
+                -f tools/ci/wasm-inventory.mjs ]]; then
+            bash tools/ci/toolchains/select-production.sh
+          else
+            echo "::notice::Target predates toolchain helpers; using full host LLVM 18 gate."
+            {
+              echo 'HEX_CI_TOOLCHAIN_IMAGE='
+              echo 'HEX_CI_TOOLCHAIN_DIGEST=host-llvm18'
+              echo 'HEX_CI_TOOLCHAIN_PROVIDER=host'
+            } >> "$GITHUB_ENV"
+          fi
 
       - name: Ensure pinned clang-18 and ccache
         if: env.HEX_CI_TOOLCHAIN_PROVIDER != 'image'
@@ -147,6 +163,10 @@ jobs:
           HEX_CI_QUALITY_CACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/quality-local-cache
           HEX_CI_QUALITY_CACHE_SCOPE: g-recompile-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
+          toolchain=()
+          if [[ "${HEX_CI_TOOLCHAIN_PROVIDER:-host}" == image ]]; then
+            toolchain=(bash tools/ci/toolchains/run-in-toolchain.sh)
+          fi
           mkdir -p reports/wo1-quality/baseline "$CCACHE_DIR" "$HEX_CI_QUALITY_CACHE_DIR"
           BASE_REPORT=reports/wo1-quality/baseline/decompiler-quality-report.json
           # Historical artifacts do not bind the complete compiler/header
@@ -157,8 +177,8 @@ jobs:
             git worktree add --detach "$BASE_DIR" "$BASE_SHA"
             trap 'git worktree remove --force "$BASE_DIR"' EXIT
             BASE_BIN="$RUNNER_TEMP/hex-toolchain-work/hex-quality-base-runner"
-            BASE_DIR="$BASE_DIR" BASE_BIN="$BASE_BIN" bash tools/ci/toolchains/run-in-toolchain.sh node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({repoRoot:process.env.BASE_DIR,outBin:process.env.BASE_BIN,cxx:process.env.CXX})'
-            bash tools/ci/toolchains/run-in-toolchain.sh node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin "$BASE_BIN" --out "$BASE_REPORT" --sha "$BASE_SHA"
+            BASE_DIR="$BASE_DIR" BASE_BIN="$BASE_BIN" "${toolchain[@]}" node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({repoRoot:process.env.BASE_DIR,outBin:process.env.BASE_BIN,cxx:process.env.CXX})'
+            "${toolchain[@]}" node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin "$BASE_BIN" --out "$BASE_REPORT" --sha "$BASE_SHA"
             test -s "$BASE_REPORT"
             echo "has_baseline=true" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" = "pull_request" ]; then
@@ -183,9 +203,13 @@ jobs:
           HEX_CI_QUALITY_CACHE_SCOPE: g-recompile-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
+          toolchain=()
+          if [[ "${HEX_CI_TOOLCHAIN_PROVIDER:-host}" == image ]]; then
+            toolchain=(bash tools/ci/toolchains/run-in-toolchain.sh)
+          fi
           mkdir -p reports/wo1-quality "$CCACHE_DIR" "$HEX_CI_QUALITY_CACHE_DIR"
           HEAD_BIN="$RUNNER_TEMP/hex-toolchain-work/hex-quality-head-runner"
-          HEAD_BIN="$HEAD_BIN" bash tools/ci/toolchains/run-in-toolchain.sh node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({outBin:process.env.HEAD_BIN,cxx:process.env.CXX})'
+          HEAD_BIN="$HEAD_BIN" "${toolchain[@]}" node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({outBin:process.env.HEAD_BIN,cxx:process.env.CXX})'
           COMPARE_ARGS=()
           if [ "${{ steps.baseline.outputs.has_baseline }}" = "true" ]; then
             COMPARE_ARGS=(--compare reports/wo1-quality/baseline/decompiler-quality-report.json)
@@ -193,13 +217,13 @@ jobs:
             echo "::error::G-RECOMPILE fail-closed: refusing uncompared PASS on pull_request event."
             exit 1
           fi
-          bash tools/ci/toolchains/run-in-toolchain.sh node tools/decompiler/quality/measure.mjs \
+          "${toolchain[@]}" node tools/decompiler/quality/measure.mjs \
             --corpus tools/decompiler/corpus/corpus-v1.json \
             --native-bin "$HEAD_BIN" \
             --out reports/wo1-quality/decompiler-quality-report.json \
             --sha "$TARGET_SHA" \
             "${COMPARE_ARGS[@]}"
-          bash tools/ci/toolchains/run-in-toolchain.sh ccache --show-stats || true
+          "${toolchain[@]}" ccache --show-stats || true
 
       - name: Upload G-RECOMPILE quality report artifact
         if: always()

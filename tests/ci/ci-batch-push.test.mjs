@@ -259,3 +259,23 @@ test('batch-push rejects successful verifiers which mutate tracked files, index 
     }
   } finally {fs.rmSync(root,{recursive:true,force:true});}
 });
+
+
+test('batch-push explicit pushurl is not rewritten by pushInsteadOf', () => {
+  const {root,bare,work}=setupRepos();
+  try {
+    const mirror=path.join(root,'mirror.git');
+    git(['clone','--bare',bare,mirror],root);
+    const initial=git(['rev-parse','refs/heads/feat/pr'],bare);
+    git(['config','remote.origin.pushurl',bare],work);
+    git(['config','url.'+mirror+'.pushInsteadOf',bare],work);
+    git(['checkout','-b','agent/explicit','feat/pr'],work);
+    fs.writeFileSync(path.join(work,'explicit.txt'),'verified\n');
+    git(['add','explicit.txt'],work);
+    git(['commit','-m','explicit pushurl control'],work);
+    const r=runBatchPush({repoRoot:work,branch:'feat/pr',sources:['agent/explicit']});
+    assert.equal(r.status,'pushed');
+    assert.equal(git(['rev-parse','refs/heads/feat/pr'],bare),r.headSha);
+    assert.equal(git(['rev-parse','refs/heads/feat/pr'],mirror),initial);
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});

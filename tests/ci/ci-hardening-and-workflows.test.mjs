@@ -183,6 +183,8 @@ test('native impact detection reports true for early match in a large diff and f
     assert.deepEqual(run('cpp/src/test.cpp\0' + large), { status: 0, output: 'run=true' });
     assert.deepEqual(run(large), { status: 0, output: 'run=false' });
     assert.deepEqual(run('cpp/新規.cpp\0'), { status: 0, output: 'run=true' });
+    assert.deepEqual(run('tools/ci/toolchains/source-identity.sh\0'), { status: 0, output: 'run=true' });
+    assert.deepEqual(run('tools.ci.toolchains/source-identity.sh\0'), { status: 0, output: 'run=false' });
     assert.deepEqual(run('cpp/line\nbreak.cpp\0'), { status: 0, output: 'run=true' });
     assert.deepEqual(run('docs/file\ncpp/fake.cpp\0'), { status: 0, output: 'run=false' });
     // With --no-renames a move out of cpp includes both the removed and added paths.
@@ -258,4 +260,75 @@ test('production wrapper fallback executes the command, image path rejects mutab
     assert.ok(args.includes('type=bind,src='+temp+'/hex-toolchain-work,dst='+temp+'/hex-toolchain-work'));
     assert.ok(!args.some(x=>x.includes('must-not-forward')||x==='GH_TOKEN'||x==='type=bind,src='+temp+',dst='+temp));
   }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+
+test('historical quality dispatch executes the host path without new helpers', () => {
+  const yaml=fs.readFileSync(new URL('../../.github/workflows/decompiler-quality.yml',import.meta.url),'utf8');
+  const block=name=>{
+    const start=yaml.indexOf('        run: |\n',yaml.indexOf('- name: '+name));
+    assert.ok(start>=0);
+    const end=yaml.indexOf('\n      - ',start);
+    return yaml.slice(start+'        run: |\n'.length,end).replace(/^ {10}/gm,'');
+  };
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-old-quality-'));
+  try {
+    const output=path.join(root,'env');
+    const env={...process.env,GITHUB_ENV:output,RUNNER_TEMP:root,EVENT_NAME:'workflow_dispatch',TARGET_SHA:'a'.repeat(40),CCACHE_DIR:path.join(root,'cache'),HEX_CI_QUALITY_CACHE_DIR:path.join(root,'local')};
+    const selection=spawnSync('bash',['-c',block('Select verified production toolchain')],{cwd:root,env,encoding:'utf8'});
+    assert.equal(selection.status,0,selection.stderr);
+    const selected=fs.readFileSync(output,'utf8');
+    assert.match(selected,/^HEX_CI_TOOLCHAIN_PROVIDER=host$/m);
+    assert.match(selected,/^HEX_CI_TOOLCHAIN_DIGEST=host-llvm18$/m);
+    const stub='node() { printf "%s\\n" "$*"; }\nccache() { :; }\n';
+    const body=block('Run native decompiler and clang quality measurement (G-RECOMPILE)').replace(/\$\{\{ steps\.baseline\.outputs\.has_baseline \}\}/g,'false');
+    const result=spawnSync('bash',['-c',stub+body],{cwd:root,env:{...env,HEX_CI_TOOLCHAIN_PROVIDER:'host'},encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+    assert.match(result.stdout,/compileNativeRunner/);
+    assert.match(result.stdout,/--native-bin .*hex-quality-head-runner/);
+    assert.match(result.stdout,/--sha a{40}/);
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
+
+test('production toolchain proof identity changes with either build entry and publication watches both', () => {
+  const identity=fs.readFileSync(new URL('../../tools/ci/toolchains/source-identity.sh',import.meta.url),'utf8');
+  const pub=fs.readFileSync(new URL('../../.github/workflows/toolchain-image.yml',import.meta.url),'utf8');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-toolchain-identity-'));
+  const git=(...args)=>{
+    const r=spawnSync('git',args,{cwd:root,encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);
+    return r.stdout.trim();
+  };
+  const digest=()=>{
+    const r=spawnSync('bash',['-c',identity],{cwd:root,encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);
+    assert.match(r.stdout.trim(),/^[0-9a-f]{64}$/);
+    return r.stdout.trim();
+  };
+  try {
+    git('init','-q');
+    git('config','user.email','test@example.com');
+    git('config','user.name','Test');
+    const entries=['scripts/run-cpp-native-tests.mjs','tools/decompiler/quality/measure.mjs'];
+    for(const entry of entries){
+      assert.ok(pub.includes("      - '"+entry+"'"));
+      fs.mkdirSync(path.dirname(path.join(root,entry)),{recursive:true});
+      fs.writeFileSync(path.join(root,entry),'original\n');
+    }
+    git('add','.');git('commit','-qm','initial');
+    const original=digest();
+    for(const entry of entries){
+      fs.appendFileSync(path.join(root,entry),'changed\n');
+      git('add','.');git('commit','-qm','change contract');
+      assert.notEqual(digest(),original);
+      git('reset','--hard','HEAD^');
+      assert.equal(digest(),original);
+    }
+    fs.writeFileSync(path.join(root,'unrelated.txt'),'control');
+    git('add','.');git('commit','-qm','unrelated');
+    assert.equal(digest(),original);
+    const selector=fs.readFileSync(new URL('../../tools/ci/toolchains/select-production.sh',import.meta.url),'utf8');
+    assert.match(selector,/\[\[ "\$actual_identity" == "\$identity" \]\] \|\| continue/);
+    assert.match(selector,/fallback 'no successful compatible main publication'/);
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
 });

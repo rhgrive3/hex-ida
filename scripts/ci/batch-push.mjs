@@ -224,6 +224,11 @@ function pushEndpoint(cfg) {
   if (urls.length !== 1 || !urls[0] || urls[0].startsWith('-')) {
     throw new Error('batch-push requires exactly one valid remote push URL');
   }
+  // ls-remote/fetch take a URL, so reject any second insteadOf rewrite.
+  // A named push below preserves Git's explicit pushurl semantics.
+  if (mustGit(['ls-remote','--get-url',urls[0]], {cwd:cfg.repoRoot}) !== urls[0]) {
+    throw new Error('resolved push URL would be rewritten for remote verification');
+  }
   return urls[0];
 }
 
@@ -273,7 +278,7 @@ export function runBatchPush(rawConfig) {
   const commits = collectPendingCommits({ repoRoot: cfg.repoRoot, baseRef: baseSha, sources: cfg.sources });
   if (commits.length === 0) {
     if (!remoteSha) throw new Error('target branch is absent remotely; cannot report noop');
-    if (liveTarget(cfg, endpoint) !== remoteSha) throw new Error('remote target moved during noop planning');
+    if (pushEndpoint(cfg) !== endpoint || liveTarget(cfg, endpoint) !== remoteSha) throw new Error('remote target moved during noop planning');
     return {
       status: 'noop',
       branch: cfg.branch,
@@ -314,11 +319,11 @@ export function runBatchPush(rawConfig) {
       assertVerifiedTree(tmpDir, headSha);
     }
     assertVerifiedTree(tmpDir, headSha);
-    if (liveTarget(cfg, endpoint) !== remoteSha) throw new Error('remote target moved during verification');
+    if (pushEndpoint(cfg) !== endpoint || liveTarget(cfg, endpoint) !== remoteSha) throw new Error('remote target moved during verification');
 
     if (!cfg.dryRun) {
       const leaseArg = `--force-with-lease=refs/heads/${cfg.branch}:${remoteSha || ''}`;
-      mustGit(['push', leaseArg, endpoint, `${headSha}:refs/heads/${cfg.branch}`], { cwd: tmpDir });
+      mustGit(['push', '--no-follow-tags', leaseArg, cfg.remote, `${headSha}:refs/heads/${cfg.branch}`], { cwd: tmpDir });
       if (liveTarget(cfg, endpoint) !== headSha) throw new Error('remote target differs after push');
     }
 
