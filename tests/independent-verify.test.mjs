@@ -83,3 +83,42 @@ test('independent verifier registry preflight distinguishes unavailable tools fr
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('generated switch arithmetic has defined 32-bit wrapping at integer boundaries', () => {
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-iv-switch-'));
+  try {
+    const generator = spawnSync('python3', ['-B', '-c',
+      'from iv.cgen import generate; print("".join(c.source for c in generate(16, 1, ["switch"]) if c.id in ("f_switch_1", "f_switch_10")))',
+    ], { cwd: TOOL, encoding: 'utf8', timeout: 10_000 });
+    assert.ifError(generator.error);
+    assert.equal(generator.status, 0, generator.stderr);
+
+    const src = path.join(out, 'switch.c');
+    const exe = path.join(out, 'switch');
+    fs.writeFileSync(src, generator.stdout + `
+int main(void) {
+  volatile int32_t min = INT32_MIN;
+  volatile int32_t max = INT32_MAX;
+  if (f_switch_1(3, 1) != 6) return 1;
+  if (f_switch_1(3, min + 1) != 6) return 2;
+  if (f_switch_1(3, max) != -2) return 3;
+  if (f_switch_1(UINT32_MAX, 7) != -7) return 4;
+  if (f_switch_1(UINT32_MAX, min) != INT32_MIN) return 5;
+  if (f_switch_10(30, min) != 16) return 6;
+  if (f_switch_10(30, max) != -2) return 7;
+  return 0;
+}
+`);
+    const build = spawnSync(process.env.CC || 'clang',
+      ['-std=c11', '-pedantic-errors', '-O0', '-ftrapv', src, '-o', exe],
+      { encoding: 'utf8', timeout: 10_000 });
+    assert.ifError(build.error);
+    assert.equal(build.status, 0, build.stderr);
+
+    const result = spawnSync(exe, [], { encoding: 'utf8', timeout: 5_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr || result.signal);
+  } finally {
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+});

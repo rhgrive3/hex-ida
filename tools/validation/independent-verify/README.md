@@ -30,7 +30,7 @@ counted as success; they are reported as `unknown` with a typed reason.
 ## Architecture
 
 ```
-iv/cgen.py         semantic-boundary corpus generator (14 categories, UB-free C)
+iv/cgen.py         semantic-boundary corpus generator (14 categories, aiming for defined C)
 iv/subject.py      build original function (clang -O0/-O1/-O2, aarch64, static)
 decompile-bridge.mjs  JSON-lines bridge to wasm/hex_engine.wasm (product entry)
 iv/recompile.py    compile decompiled C in three regimes:
@@ -184,6 +184,10 @@ bit-precise AArch64 semantics of *both* sides, including FP bit patterns:
 
 ## Measured results
 
+These historical measurements used the pre-fix `cgen/1` sources. Some generated
+signed arithmetic could overflow, including the earlier switch template; the
+counts below have not been remeasured with the defined switch arithmetic.
+
 Corpus: 672 functions (224 generated sources × -O0/-O1/-O2, 14 semantic
 boundary categories), decompiler `wasm/hex_engine.wasm` at `69d8e43`,
 4 jobs on the session container. Commands as in *Usage*.
@@ -222,7 +226,8 @@ identical result for every mutant); survivor SMT triage 254 s / 458 MB.
 
 ## Reproducibility and caching
 
-Every result carries the environment fingerprint (verifier source hash,
+The corpus summary records the generator version and environment fingerprint
+(verifier source hash,
 clang/lld/QEMU/Unicorn/Z3 versions, WASM sha256). The result cache key is
 `sha256(subject digest, decompiler output + status/tier/loss, options,
 fingerprint)`: machine code, decompiler output, options and every tool

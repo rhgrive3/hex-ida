@@ -1,4 +1,4 @@
-"""Semantics-directed C function generator (UB-free by construction).
+"""Semantics-directed C function generator.
 
 Unlike random fuzzing, every category targets a semantic boundary where
 decompilers are known to go wrong: integer width/sign changes, shifts and
@@ -7,19 +7,18 @@ carry/overflow), PHI/loop-carried values, memory aliasing and store order,
 call ordering with side effects, FP special values, SIMD lanes, atomics,
 multiply-high and division-by-constant idioms.
 
-Generated sources avoid C undefined behaviour (signed arithmetic is done in
-unsigned types, shifts are masked, division is guarded, pointers are only
-dereferenced within the arena window), so the source program is a valid
-ground truth and a behavioural difference is attributable to decompilation.
-Each case records its category, seed and generator version for exact
-reproduction.
+Generated sources aim to provide defined ground truth. Known exceptions
+in other arithmetic templates are tracked; a behavioural difference alone
+is not enough to infer a decompiler defect on an undefined source input.
+Each generated case records its category and seed; the corpus summary
+records the generator version.
 """
 from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field
 
-GEN_VERSION = "cgen/1"
+GEN_VERSION = "cgen/2"
 
 INT_T = ["int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t"]
 WIDTH = {"int8_t": 8, "uint8_t": 8, "int16_t": 16, "uint16_t": 16, "int32_t": 32, "uint32_t": 32,
@@ -404,8 +403,18 @@ def gen_mulhi(rng, cid):
 def gen_switch(rng, cid):
     n = rng.choice([4, 6, 9, 17])
     labels = sorted({i * rng.choice([1, 1, 3]) for i in range(n)})
-    cases = "\n".join(f"  case {v}: return x * {i + 2} + {i};" for i, v in enumerate(labels))
-    return HEADER + f"int32_t {cid}(uint32_t s, int32_t x) {{\n  switch (s) {{\n{cases}\n  default: return -x;\n  }}\n}}\n"
+    # Widen before arithmetic, then explicitly interpret the low 32 bits.
+    cases = "\n".join(f"  case {v}: bits = (uint32_t)((int64_t)x * {i + 2} + {i}); break;"
+                      for i, v in enumerate(labels))
+    return HEADER + f"""int32_t {cid}(uint32_t s, int32_t x) {{
+  uint32_t bits;
+  switch (s) {{
+{cases}
+  default: bits = (uint32_t)(-(int64_t)x); break;
+  }}
+  return (int32_t)((int64_t)bits - (bits > INT32_MAX ? (INT64_C(1) << 32) : 0));
+}}
+"""
 
 
 def gen_effects(rng, cid):
