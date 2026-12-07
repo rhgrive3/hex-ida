@@ -32,9 +32,11 @@ CLASSES = {
     "ADC": [(0x1FE0FC00, 0x1A000000)],
     "CCMP": [(0x3FE00410, 0x3A400000)],
     "CSEL": [(0x1FE00800, 0x1A800000)],
-    "DP2": [(0x5FE0FC00, 0x1AC00000 | (k << 10)) for k in (2, 3, 8, 9, 10, 11)],
-    "DP1": [(0x5FFFFC00, 0x5AC00000 | (k << 10)) for k in range(6)],
-    "DP3": [(0x1F000000, 0x1B000000)],
+    "DP2": [(0x7FE0FC00, 0x1AC00000 | (k << 10)) for k in (2, 3, 8, 9, 10, 11)],
+    "DP1": [(0x7FFFFC00, 0x5AC00000 | (k << 10)) for k in range(6)],
+    "DP3": [(0x7FE00000, 0x1B000000),
+            (0xFFE00000, 0x9B200000), (0xFFE00000, 0x9BA00000),
+            (0xFFE0FC00, 0x9B407C00), (0xFFE0FC00, 0x9BC07C00)],
     "ADR": [(0x1F000000, 0x10000000)],
     "BCOND": [(0xFF000010, 0x54000000)],
     "CBZ": [(0x7E000000, 0x34000000)],
@@ -50,8 +52,8 @@ CLASSES = {
     "LDSTP": [(0x3E000000, 0x28000000)],
     "LDSTP_V": [(0x3E000000, 0x2C000000)],
     "LDR_LIT": [(0x3F000000, 0x18000000)],
-    "LDAR": [(0x3FE08000, 0x08C08000)],
-    "STLR": [(0x3FE08000, 0x08808000)],
+    "LDAR": [(0x3FFFFC00, 0x08DFFC00)],
+    "STLR": [(0x3FFFFC00, 0x089FFC00)],
     "FMOV_GP": [(0xFFFFFC00, 0x1E260000), (0xFFFFFC00, 0x1E270000), (0xFFFFFC00, 0x9E660000),
                 (0xFFFFFC00, 0x9E670000)],
     "CVTF": [(0x7FBEFC00, 0x1E220000)],
@@ -65,13 +67,12 @@ CLASSES = {
     "FMOV_IMM": [(0xFFA01FE0, 0x1E201000)],
     # Control transfer through a register (target is concrete in every sample).
     "BR": [(0xFFFFFC1F, 0xD61F0000), (0xFFFFFC1F, 0xD63F0000), (0xFFFFFC1F, 0xD65F0000)],
-    # The whole HINT space: a hint the lifter treats as NOP but the reference
-    # executes (e.g. PAC/XPAC on x30) shows up as a mismatch.
-    "HINT": [(0xFFFFF01F, 0xD503201F)],
+    # Only architectural NOP is modelled; feature-dependent hints are refused.
+    "HINT": [(0xFFFFFFFF, 0xD503201F)],
     "BARRIER": [(0xFFFFF0FF, 0xD50330BF), (0xFFFFF0FF, 0xD503309F), (0xFFFFF0FF, 0xD50330DF)],
     "CLREX": [(0xFFFFF0FF, 0xD503305F)],
-    "LDAXR": [(0x3FE00000, 0x08400000)],
-    "STXR": [(0x3FE00000, 0x08000000)],
+    "LDAXR": [(0x3FFF7C00, 0x085F7C00)],
+    "STXR": [(0x3FE07C00, 0x08007C00)],
     "PRFM": [(0xFFC00000, 0xF9800000)],
     "FMADD": [(0xFF800000, 0x1F000000)],
     "SIMD_INT3": [(0x9F20FC00, 0x0E200400 | (k << 11))

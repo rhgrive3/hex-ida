@@ -224,3 +224,10 @@ test('adversarial stack ABI, witness reproducibility and source cache identity',
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
 });
+
+
+test('adversarial decoder rejects reserved encodings and runtime survives corrupted SP', () => {
+  const probe = spawnSync('python3', ['-B', '-c', "from iv.smt import symex,validate\nfrom iv.smt.a64 import Unsupported\nfrom iv import abi,verify,observe,toolchain as tc\nfrom iv.subject import build_from_asm\nfrom iv.plan import Plan,Vector,Regs\nfrom tempfile import TemporaryDirectory\nfrom pathlib import Path\n\ndef lift(w):\n    prog=symex.Program(\"test\",{0x1000:w},[],0,0,32,0x1000)\n    st=symex.initial_state(prog,\"test\")\n    symex.exec_insn(symex.Executor(prog,\"test\"),st,w)\n    return st\nfor w in (0xd503233f,0xd50323bf,0x0b008000,0x3ac00800,0x7ac00000,0x1b200000,0x9b420020,0xc85f0020,0xc8407c20,0xc8020020,0xc8dffc20 ^ (1<<15),0xf8600820,0x7d800020):\n    try:lift(w)\n    except Unsupported:pass\n    else:raise AssertionError(hex(w))\nfor w in (0xd503201f,0xc85f7c20,0xc85ffc20,0xc8027c20,0xc802fc20,0xc8dffc20,0xc89ffc20,0x9b427c20,0x9bc27c20):\n    classes={\"HINT\",\"LDAXR\",\"STXR\",\"LDAR\",\"STLR\",\"DP3\"}\n    if not any((w&mask)==value for name in classes for mask,value in validate.CLASSES[name]):\n        raise AssertionError(f\"valid encoding absent from sampling: {w:#x}\")\nwith TemporaryDirectory() as d:\n    root=Path(d);build=str(root/\"build\")\n    subj=build_from_asm(\"sp_bad\",\"add sp,sp,#16\\nret\",abi.Proto(\"void\",[]),root/\"subj\")\n    plan=Plan(subj.images,subj.ext_kinds(),[Vector(Regs(),1),Vector(Regs(),2)],entry=subj.entry)\n    results,_=verify.execute(verify.original_exe(build),plan,root,\"sp_bad\")\n    assert [r.status for r in results]==[0,0],results\n    assert [r.regs.sp for r in results]==[16,16],results\n"], { cwd: TOOL, encoding: 'utf8', timeout: 60_000 });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+});

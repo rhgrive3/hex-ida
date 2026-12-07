@@ -197,6 +197,8 @@ def simd(ex, st, w, nxt):
     # ---------------- shift by immediate
     if (w & 0x9F800400) == 0x0F000400:
         immh, immb, opcode = bits(w, 22, 19), bits(w, 18, 16), bits(w, 15, 11)
+        if not immh:
+            raise Unsupported(w, "reserved zero shift immediate")
         if (immh & 8) and not Q:
             raise Unsupported(w, "reserved")
         E = 8 << (immh.bit_length() - 1)

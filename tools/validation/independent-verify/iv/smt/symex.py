@@ -374,8 +374,12 @@ def exec_insn(ex: Executor, st: State, w: int):
         return None
 
     # ---------------- system / hints / barriers
-    if w == 0xD503201F or (w & 0xFFFFF01F) == 0xD503201F:
+    if w == 0xD503201F:
         return done("HINT")
+    if (w & 0xFFFFF01F) == 0xD503201F:
+        # Other hints can authenticate/modify registers, wait, or enforce
+        # branch-target policy depending on architectural features.
+        raise Unsupported(w, "architecturally significant hint")
     if (w & 0xFFFFF0FF) in (0xD50330BF, 0xD503309F, 0xD50330DF):
         return done("BARRIER")
     if (w & 0xFFFFF0FF) == 0xD503305F:  # CLREX
@@ -526,8 +530,8 @@ def exec_insn(ex: Executor, st: State, w: int):
     # ---------------- add/sub shifted register
     if (w & 0x1F200000) == 0x0B000000:
         op, s, typ, amt = bits(w, 30, 30), bits(w, 29, 29), bits(w, 23, 22), bits(w, 15, 10)
-        if typ == 3:
-            raise Unsupported(w)
+        if typ == 3 or (not sf and amt >= 32):
+            raise Unsupported(w, "reserved add/sub shift")
         b = _shift(ex.gx(st, rm, W), typ, amt, W)
         return _addsub(ex, st, ex.gx(st, rn, W), b, op, s, rd, W, sp_dest=False, cls="ADDSUB_REG", nxt=nxt)
     # ---------------- add/sub extended register
@@ -583,6 +587,8 @@ def exec_insn(ex: Executor, st: State, w: int):
         return done("CSEL")
     # ---------------- data processing 2-source
     if (w & 0x5FE00000) == 0x1AC00000:
+        if bits(w, 29, 29):
+            raise Unsupported(w, "reserved dp2")
         opc = bits(w, 15, 10)
         a, b = ex.gx(st, rn, W), ex.gx(st, rm, W)
         if opc == 2:
@@ -598,6 +604,8 @@ def exec_insn(ex: Executor, st: State, w: int):
         return done("DP2")
     # ---------------- data processing 1-source
     if (w & 0x5FFF0000) == 0x5AC00000:
+        if bits(w, 29, 29):
+            raise Unsupported(w, "reserved dp1")
         opc = bits(w, 15, 10)
         a = ex.gx(st, rn, W)
         if opc == 0:
@@ -633,6 +641,8 @@ def exec_insn(ex: Executor, st: State, w: int):
     # ---------------- data processing 3-source
     if (w & 0x1F000000) == 0x1B000000:
         op31, o0, ra = bits(w, 23, 21), bits(w, 15, 15), bits(w, 14, 10)
+        if bits(w, 30, 29) or (op31 != 0 and not sf) or (op31 in (2, 6) and ra != 31):
+            raise Unsupported(w, "reserved dp3")
         if op31 == 0:
             a, b, c = ex.gx(st, rn, W), ex.gx(st, rm, W), ex.gx(st, ra, W)
             r = c - a * b if o0 else c + a * b
@@ -698,6 +708,10 @@ def _ldst(ex, st, w, pc, nxt):
         rn, rt = bits(w, 9, 5), bits(w, 4, 0)
         if o1:
             raise Unsupported(w, "exclusive pair / CAS")
+        if rt2 != 31 or ((L or o2) and rs != 31) or (o2 and not o0):
+            raise Unsupported(w, "reserved or unmodelled ordered encoding")
+        if not L and not o2 and (rs == rt or (rn != 31 and rs == rn)):
+            raise Unsupported(w, "constrained-unpredictable STXR register overlap")
         nb = 1 << size
         addr = ex.gx(st, rn, 64, sp=True)
         if L:
@@ -755,8 +769,8 @@ def _ldst(ex, st, w, pc, nxt):
         if nb is None:
             raise Unsupported(w)
         signed = (not V) and opc == 1
-        if signed and not L:
-            raise Unsupported(w)
+        if signed and (not L or mode == 0):
+            raise Unsupported(w, "reserved signed pair")
         if L and rt == rt2:
             raise Unsupported(w, "constrained-unpredictable LDP Rt==Rt2")
         if mode in (1, 3) and rn != 31 and not V and rn in (rt, rt2):
@@ -791,6 +805,8 @@ def _ldst(ex, st, w, pc, nxt):
             cls = "LDST_UIMM"
         elif bits(w, 21, 21) and bits(w, 11, 10) == 2:  # register offset
             opt, S = bits(w, 15, 13), bits(w, 12, 12)
+            if not (opt & 2):
+                raise Unsupported(w, "reserved load/store register extension")
             scale = (4 if opc & 2 else 0) if (V and size == 0) else size
             idx = _extend(ex.gx(st, bits(w, 20, 16), 64), opt, scale if S else 0, 64)
             addr = base + idx
@@ -812,6 +828,8 @@ def _ldst(ex, st, w, pc, nxt):
         if writeback is not None and not V and rn == rt and rn != 31:
             raise Unsupported(w, "constrained-unpredictable writeback overlap")
         if V:
+            if opc & 2 and size != 0:
+                raise Unsupported(w, "reserved SIMD memory width")
             if size == 0 and opc & 2:
                 nb = 16
             else:
@@ -830,6 +848,8 @@ def _ldst(ex, st, w, pc, nxt):
                 ex.sx(st, rt, val)
             elif opc == 2:
                 if size == 3:
+                    if writeback is not None:
+                        raise Unsupported(w, "reserved prefetch writeback")
                     st.pc = nxt  # PRFM
                     st.classes.add("PRFM")
                     return None
