@@ -1,0 +1,431 @@
+"""Per-function independent execution-differential verification.
+
+Pipeline for one subject:
+  1. Generate boundary-directed input vectors from the ORIGINAL prototype;
+     every vector exists twice (poison A / poison B) with identical
+     arguments and different unspecified state.
+  2. Run the original under QEMU (primary) and Unicorn (replay oracle).
+     Observables that differ between poison A/B are environment-dependent
+     and masked; vectors on which QEMU and Unicorn disagree are excluded as
+     oracle conflicts; vectors on which the original faults/times out are
+     the undefined/exceptional domain and never count as a pass or a fail.
+  3. Recompile the decompiler output in three regimes and run each with the
+     same plan; compare only ABI-observable state.
+  4. Re-run mismatching vectors with Apple-style extended narrow arguments to
+     separate ABI-profile dependence from genuine mismatches.
+The verdict is one of VERDICTS; nothing that was not executed and compared
+is ever reported as `pass`.
+"""
+from __future__ import annotations
+
+import random
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import abi, contract, observe, oracle_unicorn, recompile
+from . import toolchain as tc
+from .plan import Plan, Vector, parse_results
+
+VERDICTS = (
+    "pass",                    # every normal-domain vector matched in every regime
+    "pass-modulo-nan-payload", # only NaN payload bits differ (IEEE-unspecified)
+    "mismatch",                # silent semantic difference (no loss flag declared)
+    "mismatch-declared-loss",  # difference, but the decompiler raised a loss flag
+    "abi-profile-dependent",   # differs only when narrow args carry upper garbage
+    "ub-sensitive",            # emitted C depends on undefined behaviour
+    "ordering-weakened",       # acquire/release/exclusive semantics lost
+    "not-recompilable",        # emitted C does not compile
+    "link-unresolved",         # emitted C references unknown symbols
+    "decompile-refused",       # decompiler returned a non-OK status
+    "inconclusive",            # no normal-domain vector, oracle conflict, harness failure
+    "abi-ambiguous",           # return channel undecidable from machine code (register passthrough)
+)
+FAILING = {"mismatch", "mismatch-declared-loss", "ub-sensitive", "ordering-weakened", "not-recompilable",
+           "link-unresolved"}
+
+
+@dataclass
+class Options:
+    vectors: int = 48
+    seed: int = 1
+    configs: tuple = ("O0", "O2sem", "O2ub")
+    unicorn: bool = True
+    decl_mode: str = "neutral"
+    timeout_ms: int = 2000
+    build_dir: str = "/tmp/hex-iv-build"
+    keep: bool = False
+    extra_vectors: list = field(default_factory=list)  # [(arg values list, tags)]
+    # Baseline emulation knobs (used to measure what weaker verifiers miss):
+    observation: str = "full"   # "full" | "return-only"
+    hint_code: str = ""         # decompiler text, used ONLY as a source of input constants
+    garbage: bool = True        # unspecified upper bits / aliasing in inputs
+
+
+def make_plan(subject, opts: Options, apple_extend=False, only=None):
+    rng = random.Random(opts.seed * 1_000_003 + len(subject.words))
+    dictionary = harvest_constants(subject.words, opts.hint_code) if opts.garbage else ()
+    cfg = abi.InputConfig(count=opts.vectors, seed=opts.seed, upper_garbage=opts.garbage, aliasing=opts.garbage,
+                          dictionary=dictionary)
+    a_vecs, b_vecs, meta = [], [], []
+    args_list = []
+    for i in range(opts.vectors):
+        args_list.append(abi.param_values(subject.proto, cfg, rng, i))
+    for vals, tags in opts.extra_vectors:
+        args_list.append(abi.ArgValues(list(vals), list(tags)))
+    if only is not None:
+        args_list = [args_list[i] for i in only]
+    for i, args in enumerate(args_list):
+        if apple_extend:
+            args = _apple_extend(subject.proto, args)
+        pa = abi.poison_regs(random.Random(opts.seed * 7919 + i * 2))
+        pb = abi.poison_regs(random.Random(opts.seed * 7919 + i * 2 + 1))
+        seed = opts.seed * 104729 + i
+        a_vecs.append(Vector(abi.build_regs(subject.proto, args, pa), seed, tags=tuple(args.tags)))
+        b_vecs.append(Vector(abi.build_regs(subject.proto, args, pb), seed, tags=tuple(args.tags)))
+        meta.append(args)
+    plan = Plan(subject.images, subject.ext_kinds(), a_vecs + b_vecs, entry=subject.entry,
+                timeout_ms=opts.timeout_ms)
+    return plan, meta
+
+
+def harvest_constants(words, code=""):
+    """Integer constants that steer control flow in the original machine code
+    (CMP/CMN/CCMP immediates, MOVZ/MOVN values, logical masks, TBZ bits) and
+    integer literals of the emitted C, with their +-1 neighbours. Inputs only:
+    they never influence what is compared or how a verdict is decided."""
+    import re as _re
+    from .smt.a64 import bits as _b, decode_bit_masks
+    vals = set()
+    for w in words:
+        if (w & 0x1F800000) == 0x11000000 and (w >> 29) & 1:  # ADDS/SUBS imm (CMP/CMN)
+            imm = _b(w, 21, 10) << (12 if _b(w, 22, 22) else 0)
+            vals.update({imm, -imm})
+        elif (w & 0x1FE00C10) == 0x1A400800:  # CCMP/CCMN imm
+            vals.add(_b(w, 20, 16))
+        elif (w & 0x1F800000) == 0x12800000:  # MOVZ/MOVN/MOVK
+            v = _b(w, 20, 5) << (16 * _b(w, 22, 21))
+            vals.update({v, ~v})
+        elif (w & 0x1F800000) == 0x12000000:  # logical immediate
+            try:
+                vals.add(decode_bit_masks(_b(w, 22, 22), _b(w, 15, 10), _b(w, 21, 16), True, 64 if w >> 31 else 32)[0])
+            except ValueError:
+                pass
+        elif (w & 0x7E000000) == 0x36000000:  # TBZ/TBNZ
+            vals.add(1 << ((_b(w, 31, 31) << 5) | _b(w, 23, 19)))
+    for m in _re.finditer(r"(?<![\w.])(0x[0-9A-Fa-f]+|\d+)(?:u|ull|ll|ul|l)?(?![\w.])", code or ""):
+        vals.add(int(m.group(1), 0))
+    out = set()
+    for v in vals:
+        for d in (-1, 0, 1):
+            out.add((v + d) & ((1 << 64) - 1))
+    return tuple(sorted(out))[:96]
+
+
+def _apple_extend(proto, args):
+    vals = list(args.values)
+    for i, t in enumerate(proto.params):
+        if t in abi.INT_TYPES and abi.INT_TYPES[t][0] < 32:
+            bits, signed = abi.INT_TYPES[t]
+            low = vals[i] & ((1 << bits) - 1)
+            if signed and low >> (bits - 1):
+                low |= ((1 << 32) - 1) ^ ((1 << bits) - 1)
+            vals[i] = (vals[i] & ~((1 << 32) - 1)) | low
+    return abi.ArgValues(vals, [t for t in args.tags if t != "upper-garbage"] + ["apple-extended"])
+
+
+_ORIG_EXE = {}
+
+
+def original_exe(build_dir: str) -> Path:
+    if build_dir not in _ORIG_EXE:
+        # Bound to the runtime content hash: a stale harness is never reused.
+        rt_dir = Path(tc.runtime_objects(build_dir)[0]).parent
+        exe = rt_dir / "iv_original.exe"
+        if not exe.exists():
+            Path(build_dir).mkdir(parents=True, exist_ok=True)
+            p = tc.link_harness(build_dir, exe)
+            if p.rc:
+                raise tc.ToolError("original harness link failed:\n" + p.err)
+        _ORIG_EXE[build_dir] = exe
+    return _ORIG_EXE[build_dir]
+
+
+def execute(exe: Path, plan: Plan, workdir: Path, tag: str, linked_dut: bool = False):
+    """Run `plan` under QEMU. With linked_dut the header entry is cleared so
+    the runtime calls the linked recompiled function (iv_dut) — never the
+    original image that is also mapped for data references."""
+    if linked_dut:
+        plan = Plan(plan.images, plan.ext_kinds, plan.vectors, 0, plan.timeout_ms, plan.max_calls,
+                    plan.ret_overrides)
+    pf = workdir / f"plan_{tag}.bin"
+    pf.write_bytes(plan.pack())
+    n = len(plan.vectors)
+    p = tc.run_qemu(exe, pf, timeout=max(30, plan.timeout_ms * n // 1000 + 30))
+    res = parse_results(p.out, n)
+    return res, p
+
+
+def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
+    t0 = time.time()
+    workdir.mkdir(parents=True, exist_ok=True)
+    report = {
+        "id": subject.id, "function": subject.name, "subjectDigest": subject.digest(),
+        "proto": subject.proto.to_json(), "opt": subject.opt,
+        "decompile": {k: dec.get(k) for k in ("status", "tier", "emitter", "loss", "ms")},
+        "externs": [n for n, _ in subject.externs],
+    }
+    if dec.get("status") != 0:
+        report["verdict"] = "decompile-refused"
+        report["seconds"] = round(time.time() - t0, 3)
+        return report
+    report["code"] = dec.get("code", "")
+
+    if not opts.hint_code:
+        opts = Options(**{**opts.__dict__, "hint_code": dec.get("code", "")})
+    plan, meta = make_plan(subject, opts)
+    n = len(meta)
+    orig_res, proc = execute(original_exe(opts.build_dir), plan, workdir, "orig")
+    if all(r.status == 9 for r in orig_res):
+        report.update(verdict="inconclusive", reason="original-harness-failure", detail=proc.err[-800:])
+        return report
+    orig_a = [observe.observe(orig_res[i], subject, plan.vectors[i].regs) for i in range(n)]
+    orig_b = [observe.observe(orig_res[n + i], subject, plan.vectors[n + i].regs) for i in range(n)]
+    masks = [observe.env_dependent(orig_a[i], orig_b[i]) for i in range(n)]
+
+    domain = []
+    conflicts = 0
+    uni = None
+    if opts.unicorn and oracle_unicorn.available():
+        a_plan = Plan(plan.images, plan.ext_kinds, plan.vectors[:n], plan.entry, plan.timeout_ms, plan.max_calls,
+                      plan.ret_overrides)
+        uni = oracle_unicorn.run_plan(a_plan)
+    for i in range(n):
+        r = orig_res[i]
+        if r.status == 9:
+            domain.append("harness-failure")
+            continue
+        if r.status != 0:
+            domain.append("exceptional")
+            continue
+        if uni is not None:
+            u = observe.observe(uni[i], subject, plan.vectors[i].regs)
+            if uni[i].status == 2:
+                domain.append("normal")  # replay budget exhausted: QEMU alone, recorded
+                continue
+            d = observe.compare(orig_a[i], u, masks[i] | {"abi.callee_saved"}, subject)
+            if d:
+                conflicts += 1
+                domain.append("oracle-conflict")
+                report.setdefault("oracleConflicts", []).append({"vector": i, "diffs": d[:3]})
+                continue
+        domain.append("normal")
+    normal = [i for i in range(n) if domain[i] == "normal"]
+    report["returnPassthrough"] = bool(normal) and all(
+        _ret_passthrough(subject, plan.vectors[i].regs, orig_res[i]) for i in normal)
+    report["vectors"] = {"total": n, "normal": len(normal), "exceptional": domain.count("exceptional"),
+                         "oracleConflict": conflicts, "harnessFailure": domain.count("harness-failure"),
+                         "envMaskedObservables": sum(len(m) for m in masks),
+                         "unicornReplayed": uni is not None}
+
+    configs = {}
+    builds = {}
+    first_cex = None
+    for cfg in opts.configs:
+        b = recompile.build(subject, dec["code"], subject_dut_name(subject, dec), cfg, workdir, opts.build_dir,
+                            opts.decl_mode)
+        builds[cfg] = b
+        if not b.ok:
+            configs[cfg] = {"build": b.stage, "detail": b.detail[:600]}
+            continue
+        res, _p = execute(b.exe, plan, workdir, f"dec_{cfg}", linked_dut=True)
+        _assert_executed_recompiled(subject, res)
+        mism, nan_only, exc_div, unk_proto = [], [], 0, []
+        for i in normal:
+            ok_all, soft = True, False
+            for j in (i, n + i):
+                ob = observe.observe(res[j], subject, plan.vectors[j].regs)
+                ex = orig_a[i] if j == i else orig_b[i]
+                if opts.observation == "return-only":
+                    ob, ex = observe.return_only(ob), observe.return_only(ex)
+                diffs = observe.compare(ex, ob, masks[i], subject)
+                hard = [d for d in diffs if d["kind"] not in observe.SOFT_KINDS]
+                if hard:
+                    ok_all = False
+                    if first_cex is None or (cfg != "O2ub" and first_cex["config"] == "O2ub"):
+                        first_cex = _cex(subject, plan, meta, i, j, cfg, ex, ob, hard)
+                    break
+                if diffs:
+                    soft = True
+                    if any(d["kind"] == "call-argument-unknown-proto" for d in diffs):
+                        unk_proto.append(i)
+            if not ok_all:
+                mism.append(i)
+            elif soft:
+                nan_only.append(i)
+        for i in range(n):
+            if domain[i] == "exceptional" and res[i].status == 0:
+                exc_div += 1
+        configs[cfg] = {"build": "ok", "mismatches": len(mism), "mismatchVectors": mism[:16],
+                        "nanPayloadOnly": len(nan_only) - len(set(unk_proto)), "exceptionalDivergence": exc_div,
+                        "unknownProtoArgDiffs": len(set(unk_proto)),
+                        "injectedDecls": list(b.injected_decls)}
+    report["configs"] = configs
+    report["injectedDecls"] = sorted({d for b in builds.values() for d in b.injected_decls})
+    if first_cex:
+        report["counterexample"] = first_cex
+
+    # Memory-ordering witnesses (structural; single-threaded runs cannot observe them).
+    orig_ord = recompile.classify_ordering(subject.words)
+    dec_ord = next((b.ordering for b in builds.values() if b.ok and b.ordering), None)
+    report["ordering"] = {"original": orig_ord, "recompiled": dec_ord}
+    weakened = []
+    if dec_ord:
+        for k in ("acquire", "release"):
+            if orig_ord[k] > 0 and dec_ord[k] == 0 and dec_ord["barrier"] == 0:
+                weakened.append(k)
+        if orig_ord["exclusive"] and not (dec_ord["exclusive"] or dec_ord["lse"]):
+            weakened.append("exclusive")
+    report["ordering"]["weakened"] = weakened
+
+    report["abiContract"] = contract.check(dec["code"], subject_dut_name(subject, dec), subject.proto)
+    report["verdict"] = _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan, meta)
+    report["seconds"] = round(time.time() - t0, 3)
+    return report
+
+
+class VerifierSelfCheckError(AssertionError):
+    pass
+
+
+def _assert_executed_recompiled(subject, res):
+    """Self-check against the most dangerous verifier defect: comparing the
+    original with itself. Every recompiled run must have entered code that is
+    outside every original code image."""
+    for r in res:
+        if r.status == 9:
+            continue
+        for im in subject.images:
+            if im.kind == 0 and im.addr <= r.entry_used < im.addr + len(im.data):
+                raise VerifierSelfCheckError(
+                    f"recompiled run entered original code at {r.entry_used:#x}")
+
+
+def _ret_passthrough(subject, in_regs, res):
+    """Return value equals the same register's value on entry (never written)."""
+    for f, r, m in abi.ret_mask(subject.proto):
+        before = in_regs.x[r] if f == "x" else in_regs.v[r]
+        after = res.regs.x[r] if f == "x" else res.regs.v[r]
+        if (before & m) != (after & m):
+            return False
+    return bool(abi.ret_mask(subject.proto))
+
+
+def subject_dut_name(subject, dec):
+    return dec.get("name") or subject.name
+
+
+def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan, meta):
+    built = [c for c in configs if configs[c].get("build") == "ok"]
+    if not built:
+        stage = next(iter(configs.values())).get("build")
+        return "link-unresolved" if stage == "link-unresolved" else "not-recompilable"
+    if not normal:
+        report["reason"] = "no-normal-domain-vector"
+        return "inconclusive"
+    hard_contract = report["abiContract"]["hard"]
+    if hard_contract:
+        # The emitted signature cannot produce the observable return channel:
+        # any execution match on that channel is accidental register reuse.
+        report["reason"] = "abi-contract:" + ";".join(hard_contract)
+        no_exec_diff = not any(configs[c].get("mismatches") for c in built)
+        if no_exec_diff and report.get("returnPassthrough") and \
+                all(h.startswith("return-missing") for h in hard_contract):
+            # The original never writes its return register (it returns an
+            # argument register unchanged): from machine code alone this is
+            # indistinguishable from a void function. Not a decompiler defect.
+            return "abi-ambiguous"
+        return "mismatch" if not dec.get("loss") else "mismatch-declared-loss"
+    sem = [c for c in ("O0", "O2sem") if c in built]
+    sem_bad = {c: configs[c]["mismatches"] for c in sem}
+    ub_bad = configs.get("O2ub", {}).get("mismatches", 0)
+    if sem and all(sem_bad[c] > 0 for c in sem):
+        vecs = configs[sem[0]]["mismatchVectors"]
+        if _abi_profile_only(subject, dec, opts, workdir, vecs, sem[0]):
+            return "abi-profile-dependent"
+        if _contraction_only(subject, dec, opts, workdir, vecs):
+            # The original contains fused multiply-adds and the decompiled C
+            # matches once the compiler may contract a*b+c: the output is
+            # ambiguous under C's FP_CONTRACT, not silently wrong.
+            return "fp-contraction-dependent"
+        return "mismatch" if not dec.get("loss") else "mismatch-declared-loss"
+    if any(sem_bad.values()) or ub_bad:
+        return "ub-sensitive"
+    if report["ordering"]["weakened"]:
+        return "ordering-weakened"
+    if any(configs[c].get("unknownProtoArgDiffs") for c in built):
+        report["reason"] = "call arguments differ for a callee with unknown prototype"
+        return "abi-ambiguous"
+    if any(configs[c].get("nanPayloadOnly") for c in built):
+        return "pass-modulo-nan-payload"
+    return "pass"
+
+
+def _contraction_only(subject, dec, opts, workdir, vecs):
+    if not any((w & 0xFF000000) == 0x1F000000 for w in subject.words):
+        return False
+    plan, _meta = make_plan(subject, opts, only=vecs)
+    n = len(vecs)
+    o, _ = execute(original_exe(opts.build_dir), plan, workdir, "orig_fc")
+    b = recompile.build(subject, dec["code"], subject_dut_name(subject, dec), "O2fc", workdir, opts.build_dir,
+                        opts.decl_mode)
+    if not b.ok:
+        return False
+    d, _ = execute(b.exe, plan, workdir, "dec_fc", linked_dut=True)
+    for i in range(n):
+        if o[i].status != 0:
+            return False
+        ex = observe.observe(o[i], subject, plan.vectors[i].regs)
+        exb = observe.observe(o[n + i], subject, plan.vectors[n + i].regs)
+        mask = observe.env_dependent(ex, exb)
+        for j, e in ((i, ex), (n + i, exb)):
+            diffs = observe.compare(e, observe.observe(d[j], subject, plan.vectors[j].regs), mask, subject)
+            if [x for x in diffs if x["kind"] not in observe.SOFT_KINDS]:
+                return False
+    return True
+
+
+def _abi_profile_only(subject, dec, opts, workdir, vecs, cfg):
+    """True if every mismatching vector matches once narrow integer
+    arguments are extended Apple-style (bits <32 extended to 32 bits)."""
+    if not any(t in abi.INT_TYPES and abi.INT_TYPES[t][0] < 32 for t in subject.proto.params):
+        return False
+    plan, _meta = make_plan(subject, opts, apple_extend=True, only=vecs)
+    n = len(vecs)
+    o, _ = execute(original_exe(opts.build_dir), plan, workdir, "orig_apple")
+    b = recompile.build(subject, dec["code"], subject_dut_name(subject, dec), cfg, workdir, opts.build_dir,
+                        opts.decl_mode)
+    if not b.ok:
+        return False
+    d, _ = execute(b.exe, plan, workdir, "dec_apple", linked_dut=True)
+    for i in range(n):
+        if o[i].status != 0:
+            return False
+        ex = observe.observe(o[i], subject, plan.vectors[i].regs)
+        exb = observe.observe(o[n + i], subject, plan.vectors[n + i].regs)
+        mask = observe.env_dependent(ex, exb)
+        for j, e in ((i, ex), (n + i, exb)):
+            if observe.compare(e, observe.observe(d[j], subject, plan.vectors[j].regs), mask, subject):
+                return False
+    return True
+
+
+def _cex(subject, plan, meta, i, j, cfg, expected, actual, diffs):
+    args = meta[i]
+    return {
+        "vector": i, "poison": "A" if j == i else "B", "config": cfg, "tags": list(args.tags),
+        "args": [{"type": t, "value": hex(v)} for t, v in zip(subject.proto.params, args.values)],
+        "diffs": diffs[:8],
+        "expected": {k: observe._fmt(v) for k, v in list(expected.items())[:24]},
+        "actual": {k: observe._fmt(v) for k, v in list(actual.items())[:24]},
+    }

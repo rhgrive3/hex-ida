@@ -1,0 +1,62 @@
+name: Independent semantic verification
+
+# Self-test of the independent verifier (always gating for changes to the
+# verifier itself) plus a non-gating corpus/regression report against the
+# current WASM decompiler. See tools/validation/independent-verify/README.md.
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'tools/validation/independent-verify/**'
+      - 'tests/independent-verify.test.mjs'
+      - '.github/workflows/independent-verify.yml'
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: independent-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  independent-verify:
+    name: Independent semantic verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install AArch64 toolchain, QEMU and solvers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user clang lld gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          python3 -m pip install --user z3-solver==5.5.0.0 unicorn==2.1.4
+
+      - name: Verifier self-test (gating)
+        run: node --test tests/independent-verify.test.mjs
+
+      - name: Corpus + regression report (non-gating)
+        if: always()
+        continue-on-error: true
+        working-directory: tools/validation/independent-verify
+        run: |
+          python3 -m iv corpus --per-category 3 --jobs 4 --out "$RUNNER_TEMP/iv/corpus"
+          python3 -m iv corpus --per-category 3 --jobs 4 --wasm identity --out "$RUNNER_TEMP/iv/identity"
+          python3 -m iv smt --run "$RUNNER_TEMP/iv/corpus" --out "$RUNNER_TEMP/iv/smt" --jobs 4
+          python3 -m iv regress --live --out "$RUNNER_TEMP/iv/regress"
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: independent-verify-reports
+          path: |
+            ${{ runner.temp }}/iv/*/summary.json
+            ${{ runner.temp }}/iv/*/results.jsonl
+            ${{ runner.temp }}/iv/smt/smt.jsonl
+            ${{ runner.temp }}/iv/regress/regress.json
+          if-no-files-found: ignore

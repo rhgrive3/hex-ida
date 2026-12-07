@@ -1,0 +1,14 @@
+{
+  "owner": "independent-verify",
+  "tests": [
+    {
+      "path": "tests/independent-verify.test.mjs",
+      "runner": "node-test",
+      "lane": "nightly",
+      "needs": [
+        "clang"
+      ],
+      "serial": true
+    }
+  ]
+}
