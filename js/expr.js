@@ -600,7 +600,9 @@ export function buildValues(model, opts) {
       // A captured base expression is authoritative; walk() checks its actual register dependencies.
       // A legacy renderer can assign the same mutable name to different definitions;
       // it must retain the old conservative invalidation until it versions those names.
-      if (x.k === 'mem' && (!x.base || o.mutableMemoryBases === true) && x.baseReg === targetReg) { hit = true; return; }
+      if (x.k === 'mem' && (!x.base ||
+          /** @type {{mutableMemoryBases?: boolean}} */ (o).mutableMemoryBases === true) &&
+          x.baseReg === targetReg) { hit = true; return; }
       if (x.k === 'call') {
         const d = nodeDef.get(x);
         if (d && d.reg === targetReg) hit = true;
