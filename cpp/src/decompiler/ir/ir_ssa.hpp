@@ -154,6 +154,7 @@ struct SsaBuildOptions {
     bool is_variadic = false;
     uint64_t reg_mask = 0ULL;
     uint64_t ret_reg_mask = 0ULL;
+    uint8_t ret_fp_bits = 0u;
   };
   using SsaCallArgRootFn = uint64_t (*)(void* user, uint32_t call_inst_id, uint64_t target);
   using SsaCallArgRootInfoFn = bool (*)(void* user, uint32_t call_inst_id, uint64_t target,

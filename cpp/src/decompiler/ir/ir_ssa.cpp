@@ -2939,12 +2939,14 @@ HexStatus build_arm64_ssa(
     // `call_id` does not preserve (see call_clobber_for_slot).
     auto emit_call_clobbers = [&](uint32_t blk, uint32_t call_id, uint64_t pc) -> bool {
       uint64_t ret_reg_mask = 0ULL;
+      uint8_t ret_fp_bits = 0u;
       if (opts.call_arg_roots_v2 != nullptr && call_id < out->num_insts) {
         const IrInst& call_ins = out->insts[call_id];
         const uint64_t target = (call_ins.op == OP_CALL) ? call_ins.imm : 0ULL;
         SsaBuildOptions::SsaCallArgRootInfo info{};
         if (opts.call_arg_roots_v2(opts.call_arg_roots_user, call_id, target, &info)) {
           ret_reg_mask = info.ret_reg_mask;
+          ret_fp_bits = info.ret_fp_bits;
         }
       }
       for (uint32_t slot = 0u; slot < kNumArchSlots; ++slot) {
@@ -2967,6 +2969,13 @@ HexStatus build_arm64_ssa(
           if (k == SLOT_CLOBBER_KEEP_LO64 && cur_val[slot] != kNoVal) {
             c.subop = CLOBBER_KEEP_LO64;
             c.src1 = cur_val[slot];
+          } else if (c.imm < 8ULL &&
+                     (ret_reg_mask & (1ULL << (SsaBuildOptions::kCallArgRootVecShift + c.imm))) != 0ULL) {
+            c.call_arg_flags |= IR_CALL_CLOBBER_RET_VAL;
+            if (c.imm == 0ULL && (ret_fp_bits == 32u || ret_fp_bits == 64u)) {
+              c.width = ret_fp_bits;
+              c.vec_subview = (ret_fp_bits == 32u) ? VEC_SUB_S : VEC_SUB_D;
+            }
           }
         } else {
           c.reg_class = REG_CLASS_FLAGS;
@@ -5645,6 +5654,8 @@ HexStatus build_arm64_ssa(
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       uint8_t* call_ret_proto_known =
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+      uint8_t* call_ret_fp_mask =
+          hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       uint8_t* call_ret_is_scalar_fp =
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       uint8_t* call_has_gp_use_arr =
@@ -5761,6 +5772,9 @@ HexStatus build_arm64_ssa(
                 call_ret_proto_known[i] = 1u;
                 const uint64_t fp_ret_mask =
                     (info.ret_reg_mask >> SsaBuildOptions::kCallArgRootVecShift) & 0xFFULL;
+                if (call_ret_fp_mask) {
+                  call_ret_fp_mask[i] = static_cast<uint8_t>(fp_ret_mask);
+                }
                 const bool has_fp_ret = (fp_ret_mask & 0xFULL) != 0ULL;
                 const bool has_gp_ret = (info.ret_reg_mask & 1ULL) != 0ULL;
                 if (has_fp_ret && !has_gp_ret && call_has_gp_use[i] == 0u) {
@@ -5881,8 +5895,10 @@ HexStatus build_arm64_ssa(
             const IrInst& ins = out->insts[id];
             if (ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_FULL &&
                 ins.reg_class == REG_CLASS_VEC && ins.imm >= 1u && ins.imm <= 3u) {
-              if (!call_ret_is_scalar_fp || ins.src0 >= out->num_insts ||
-                  call_ret_is_scalar_fp[ins.src0] == 0u) {
+              const uint32_t cid = ins.src0;
+              if (cid >= out->num_insts || !call_ret_proto_known || !call_ret_fp_mask ||
+                  call_ret_proto_known[cid] == 0u ||
+                  ((call_ret_fp_mask[cid] >> ins.imm) & 1u) != 0u) {
                 return true;
               }
               continue;
@@ -6059,6 +6075,7 @@ static bool has_provably_nonreturn_clobber_arm(const SsaFunction& fn,
     const IrInst& ins = fn.insts[id];
     if (ins.dead) continue;
     if (ins.op == OP_CALL_CLOBBER) {
+      if ((ins.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u) continue;
       if (reg_cls == REG_CLASS_GP) {
         if (reg_idx >= 4u) return true;  // x4..x7 are never AAPCS64/Darwin return regs.
         if (call_fp_ret_used && ins.src0 < ni && call_fp_ret_used[ins.src0] != 0u) {

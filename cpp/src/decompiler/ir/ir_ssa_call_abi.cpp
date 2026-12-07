@@ -399,8 +399,6 @@ bool dead_reload_reads_call_memory(const SsaFunction& fn, uint32_t token, uint32
 // observable stack argument is absent.
 bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst_id,
                                         const SsaCallRegSnapshot* snap, bool check_all_stores,
-                                        bool full_fp_prefix,
-                                        hex::abi::Arm64AbiVariant variant,
                                         CallAbiScratch& scratch) {
   const uint32_t ni = fn.num_insts;
   if (call_inst_id >= ni || !snap || snap->sp >= ni) return true;
@@ -520,17 +518,13 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                                          d.rd == 29u && d.rm == 30u && d.aux == 8u);
                   }
                 }
-                // On Darwin (variadic [sp, #0..]) or when all 8 FP/SIMD arg
-                // registers (v0..v7) may hold live arguments (full_fp_prefix),
+                // On both Darwin (variadic [sp, #0..]) and non-Darwin AAPCS64
+                // (independent FP/SIMD overflow d0..d7 -> [sp, #0..], 16-byte
+                // integer/HFA overflow when remaining registers cannot hold
+                // the argument), no SP-offset threshold can prove a general
+                // saved slot is outside the opaque outgoing stack arg area;
                 // only a DEC_STP x29, x30 frame record is proven non-outgoing.
-                // On non-Darwin AAPCS64 with !full_gp_prefix and !full_fp_prefix
-                // (e.g. v4..v7 were scratch-clobbered by a prior call and never
-                // written before this call), neither GP nor FP/SIMD args can
-                // overflow to the stack, so a matching callee-save at off >= 8 is safe.
-                const bool is_darwin = (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
-                                        variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
-                const bool allow_non_darwin = !is_darwin && (!full_fp_prefix ? off >= 8LL : off >= 16LL);
-                if (allow_non_darwin || is_frame_rec_pair) {
+                if (is_frame_rec_pair) {
                   for (uint32_t li = 0u; li < scratch.num_sp_loads; ++li) {
                     const SpLoadEntry& rd = scratch.sp_loads[li];
                     if (rd.lo != entry_lo || rd.hi != entry_hi) continue;
@@ -1226,21 +1220,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         const uint32_t value = fn.call_args[ins.call_arg_off + r];
         full_gp_prefix = value < fn.num_insts && value == snap->gp[r];
       }
-      // In AAPCS64, v4..v7 are never return registers; if any of v4..v7 is an
-      // overwritten OP_CALL_CLOBBER (from an earlier call, never written since)
-      // and not in call_args, 8 FP/SIMD registers cannot be live at this call.
-      bool full_fp_prefix = true;
-      if (snap) {
-        for (uint32_t r = 4u; r < 8u; ++r) {
-          const uint32_t vv = snap->vec[r];
-          if (vv < fn.num_insts && fn.insts[vv].op == OP_CALL_CLOBBER) {
-            full_fp_prefix = false;
-            break;
-          }
-        }
-      }
+      // When all 8 GP argument registers are live (full_gp_prefix), any stack
+      // store at or above SP can be an outgoing argument (check_all_stores=true);
+      // otherwise only saved callee-register stores are checked.
       s.unprototyped_stack_args_unknown = (has_saved_stack_store || (has_stack_store && full_gp_prefix)) &&
-          unknown_stack_args_may_read_store(fn, i, snap, full_gp_prefix, full_fp_prefix, variant, scratch);
+          unknown_stack_args_may_read_store(fn, i, snap, /*check_all_stores=*/full_gp_prefix, scratch);
       continue;
     }
 

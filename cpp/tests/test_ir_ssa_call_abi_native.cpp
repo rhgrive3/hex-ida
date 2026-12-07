@@ -2495,6 +2495,85 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
     CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
+
+  // 7. Negative (MUST FAIL CLOSED): non-Darwin AAPCS64 cold non-returning call where
+  //    a shared warm-path save/restore at [sp, #16] can be the 11th double argument
+  //    (d0..d7 + [sp, #0] + [sp, #8] + [sp, #16]) with NO GP prefix.
+  {
+    const uint32_t prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 16),   // 1: stp x19, x20, [sp, #16] (x19 at [sp, #16], x20 at [sp, #24])
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        ldr_x20_x20,                        // 4: ldr x20, [x20]
+        0xB40000A0u,                        // 5: cbz x0, +20 (-> 10: cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 6: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 16),   // 7: ldp x19, x20, [sp, #16]
+        0x910103FFu,                        // 8: add sp, sp, #64
+        enc_ret(),                          // 9: ret
+        enc_bl(16),                         // 10: cold: bl cold_fp11_overflow
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 8. Negative (MUST FAIL CLOSED): non-Darwin AAPCS64 cold non-returning call with
+  //    x0..x6 live (x7 unused, !full_gp_prefix) and v4..v7 clobbered (!full_fp_prefix),
+  //    where a saved x20 at [sp, #8] can hold the upper 64 bits of a 16-byte __int128
+  //    stack argument at [sp, #0..#15].
+  {
+    const uint32_t prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 0),    // 1: stp x19, x20, [sp, #0] (x20 at [sp, #8])
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_bl(32),                         // 4: bl prior_helper (clobbers v4..v7)
+        ldr_x20_x20,                        // 5: ldr x20, [x20]
+        0xB4000100u,                        // 6: cbz x0, +32 (-> 14: cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 7: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 0),    // 8: ldp x19, x20, [sp, #0]
+        0x910103FFu,                        // 9: add sp, sp, #64
+        enc_ret(),                          // 10: ret
+        0xD503201Fu,                        // 11: nop
+        0xD503201Fu,                        // 12: nop
+        0xD503201Fu,                        // 13: nop
+        enc_movz(0u, 1u),                   // 14: cold: mov x0, #1
+        enc_movz(1u, 2u),                   // 15: mov x1, #2
+        enc_movz(2u, 3u),                   // 16: mov x2, #3
+        enc_movz(3u, 4u),                   // 17: mov x3, #4
+        enc_movz(4u, 5u),                   // 18: mov x4, #5
+        enc_movz(5u, 6u),                   // 19: mov x5, #6
+        enc_movz(6u, 7u),                   // 20: mov x6, #7 (x7 left untouched)
+        enc_bl(24),                         // 21: bl cold_i128_overflow
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 2u && b.table.sites[1].unprototyped_stack_args_unknown);
+  }
+
+  // 9. Negative (MUST FAIL CLOSED): non-Darwin AAPCS64 cold non-returning call where
+  //    v4..v7 are clobbered (!full_fp_prefix) and v0..v3 are live, so an HFA that does
+  //    not fit in remaining FP regs overflows to [sp, #0..] overlapping saved x20 at [sp, #8].
+  {
+    const uint32_t prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 0),    // 1: stp x19, x20, [sp, #0] (x20 at [sp, #8])
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_bl(32),                         // 4: bl prior_helper (clobbers v4..v7)
+        ldr_x20_x20,                        // 5: ldr x20, [x20]
+        0xB40000A0u,                        // 6: cbz x0, +20 (-> 11: cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 7: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 0),    // 8: ldp x19, x20, [sp, #0]
+        0x910103FFu,                        // 9: add sp, sp, #64
+        enc_ret(),                          // 10: ret
+        enc_bl(16),                         // 11: cold: bl cold_hfa_overflow
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 2u && b.table.sites[1].unprototyped_stack_args_unknown);
+  }
 }
 
 static void test_fp_return_excludes_clobbered_x0() {

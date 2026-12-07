@@ -1254,7 +1254,160 @@ static void test_svc_without_syscall_contract_is_rejected() {
   }
 }
 
+static void test_known_fp_callee_return_forwarded_from_d0() {
+  // stp x29, x30, [sp, #-16]!; bl g; ldp x29, x30, [sp], #16; ret
+  const uint32_t words[] = {
+      0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+      enc_bl(16),   // bl g
+      0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+      enc_ret(),    // ret
+  };
+  TypeDesc ret_type{};
+  ret_type.type_name = "double";
+  ret_type.bits = 64u;
+  ret_type.bytes = 8u;
+  TailProtoCtx ctx{kBase + 4u + 16u * 4u, &ret_type};
+  const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+
+  for (uint32_t with_hint = 0u; with_hint < 2u; ++with_hint) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::UserDecompileContext uctx{};
+    if (with_hint) CHECK(uctx.set_func("f", 1u, "double", 6u) == HEX_OK);
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 4u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.callee_name = resolve_tail_target;
+    if (with_hint) in.user_ctx = &uctx;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    CHECK(res.text != nullptr);
+    CHECK(str_contains(res.text, res.text_len, "double "));
+    CHECK(str_contains(res.text, res.text_len, "= target("));
+    CHECK(str_contains(res.text, res.text_len, "return "));
+  }
+}
+
+static void test_known_fp_callee_result_passed_to_unprototyped_call() {
+  // stp x29, x30, [sp, #-16]!; bl g; bl sink; mov w0, #7; ldp x29, x30, [sp], #16; ret
+  const uint32_t words[] = {
+      0xA9BF7BFDu,          // stp x29, x30, [sp, #-16]!
+      enc_bl(16),           // bl g (at kBase + 4 -> target kBase + 4 + 64)
+      enc_bl(32),           // bl sink (unprototyped)
+      enc_movz_w(0u, 7u),   // mov w0, #7
+      0xA8C17BFDu,          // ldp x29, x30, [sp], #16
+      enc_ret(),            // ret
+  };
+  TypeDesc ret_type{};
+  ret_type.type_name = "double";
+  ret_type.bits = 64u;
+  ret_type.bytes = 8u;
+  TailProtoCtx ctx{kBase + 4u + 16u * 4u, &ret_type};
+  const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = 6u;
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.protos = &lookup;
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  CHECK(res.text != nullptr);
+  CHECK(str_contains(res.text, res.text_len, "= sub_100044("));
+  CHECK(!str_contains(res.text, res.text_len, "sub_100088()"));
+  CHECK(str_contains(res.text, res.text_len, "sub_100088("));
+}
+
+static void test_known_ptr_callee_followed_by_double_load_returns_double() {
+  // stp x29, x30, [sp, #-16]!; bl get_buffer; add x0, x0, #8; ldr d0, [x0]; ldp x29, x30, [sp], #16; ret
+  const uint32_t words[] = {
+      0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+      enc_bl(16),   // bl get_buffer
+      0x91002000u,  // add x0, x0, #8
+      0xFD400000u,  // ldr d0, [x0]
+      0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+      enc_ret(),    // ret
+  };
+  TypeDesc ret_type{};
+  ret_type.type_name = "void *";
+  ret_type.bits = 64u;
+  ret_type.bytes = 8u;
+  ret_type.is_pointer = TriBool::TRUE_VAL;
+  TailProtoCtx ctx{kBase + 4u + 16u * 4u, &ret_type};
+  const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = 6u;
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.protos = &lookup;
+  in.callee_name = resolve_tail_target;
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  CHECK(res.text != nullptr);
+  CHECK(str_contains(res.text, res.text_len, "double "));
+  CHECK(str_contains(res.text, res.text_len, "return "));
+}
+
+static void test_ret_abi_ambiguous_rejects_even_with_user_ret_hint() {
+  // stp x29, x30, [sp, #-16]!; bl g (args-only proto); fadd d0, d0, d0; ldp x29, x30, [sp], #16; ret
+  const uint32_t words[] = {
+      0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+      enc_bl(16),   // bl g
+      0x1E602800u,  // fadd d0, d0, d0
+      0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+      enc_ret(),    // ret
+  };
+  const uint64_t g_addr = kBase + 4u + 16u * 4u;
+  auto resolve_args_only = [](void* user, uint64_t target, uint32_t, CallPrototype* out) -> bool {
+    const uint64_t want = *static_cast<const uint64_t*>(user);
+    if (target != want) return false;
+    *out = CallPrototype{};
+    out->has_args = true;
+    out->arg_count = 0u;
+    out->has_return = false;
+    return true;
+  };
+  const SsaCallProtoLookup lookup{resolve_args_only, const_cast<uint64_t*>(&g_addr)};
+  const char* hints[] = {"double", "int"};
+  for (const char* hint : hints) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::UserDecompileContext uctx{};
+    CHECK(uctx.set_func("f", 1u, hint, std::strlen(hint)) == HEX_OK);
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 5u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.user_ctx = &uctx;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(res.failed_stage == IRV2_VALIDATE);
+    CHECK(!res.validate.ok);
+  }
+}
+
 int main() {
+  test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
+  test_known_ptr_callee_followed_by_double_load_returns_double();
+  test_known_fp_callee_result_passed_to_unprototyped_call();
+  test_known_fp_callee_return_forwarded_from_d0();
   test_svc_without_syscall_contract_is_rejected();
   test_phi_with_narrow_counter_keeps_pointer_param_wide();
   test_void_callee_residue_is_not_a_return_value();

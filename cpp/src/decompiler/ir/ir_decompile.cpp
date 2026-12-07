@@ -256,6 +256,10 @@ static bool resolve_call_arg_roots_v2(void* user,
       out->ret_reg_mask |= (1ULL << mat.ret.regs[0].index);
     } else if (mat.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR ||
                mat.ret.kind == hex::decomp::ir::CallReturnKind::HFA_HVA) {
+      if (mat.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR &&
+          (mat.ret.bits == 32u || mat.ret.bits == 64u)) {
+        out->ret_fp_bits = static_cast<uint8_t>(mat.ret.bits);
+      }
       for (uint32_t r = 0u; r < mat.ret.reg_count && r < 4u; ++r) {
         if (mat.ret.regs[r].bank == hex::abi::RegBank::FP && mat.ret.regs[r].index < 8u) {
           out->ret_reg_mask |= (1ULL << (SsaBuildOptions::kCallArgRootVecShift + mat.ret.regs[r].index));
@@ -573,7 +577,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return out->status;
   }
 
-  if (fn.ret_abi_ambiguous && !(in.user_ctx && in.user_ctx->has_ret_type())) {
+  if (fn.ret_abi_ambiguous) {
     out->status = HEX_ERR_UNSUPPORTED;
     out->failed_stage = IRV2_VALIDATE;
     out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
