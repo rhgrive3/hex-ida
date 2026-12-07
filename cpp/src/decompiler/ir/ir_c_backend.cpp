@@ -1658,19 +1658,31 @@ struct LoweringCtx {
           const bool scalar_fp = value->type.kind == CTYPE_FLOAT && value->type.ptr_depth == 0u;
           const bool ptr = value->type.ptr_depth > 0u || value->type.kind == CTYPE_PTR;
           const bool gp = !ptr && (value->type.kind == CTYPE_INT || value->type.kind == CTYPE_UINT);
+          // W-register definitions clear the upper X bits. A narrow C type
+          // alone (especially a parameter, PHI or call result) cannot prove this.
+          const uint32_t raw = site->arg_value_ids[i];
+          const uint32_t root = follow_copies(insts, inst_count, raw);
+          const bool w_zero_extended = gp && value->type.width_bits == 32u &&
+              binding.reg_count == 1u && binding.regs[0].bank == hex::abi::RegBank::GP &&
+              binding.bits == 64u && root < inst_count &&
+              insts[root].reg_class == REG_CLASS_GP && insts[root].width == 32u &&
+              insts[root].op != OP_PARAM && insts[root].op != OP_PHI &&
+              insts[root].op != OP_CALL && insts[root].op != OP_ICALL &&
+              insts[root].op != OP_CALL_CLOBBER && insts[root].op != OP_CALLEE_SAVED;
+          if (w_zero_extended) value = required_cast(CType::u(32u), value, ins.pc, ins.block);
           if (exact_pos && binding.abi_class == Class::FP &&
               (binding.bits == 32u || binding.bits == 64u) &&
               scalar_fp && value->type.width_bits == binding.bits) {
             target = CType::f(static_cast<uint8_t>(binding.bits));
           } else if (exact_pos && binding.abi_class == Class::POINTER && binding.bits == 64u &&
-                     (ptr || (gp && value->type.width_bits == 64u))) {
+                     (ptr || (gp && (value->type.width_bits == 64u || w_zero_extended)))) {
             target = CType::ptr_to(CType::void_t());
             if (!ptr) value = required_cast(CType::custom(hex::StringView("uintptr_t", 9u), 64u), value, ins.pc, ins.block);
           } else if (exact_pos &&
                      (binding.abi_class == Class::INTEGER || binding.abi_class == Class::WIDE_INTEGER) &&
                      (binding.bits == 8u || binding.bits == 16u || binding.bits == 32u ||
                       binding.bits == 64u || binding.bits == 128u) &&
-                     ((gp && value->type.width_bits >= binding.bits) || (ptr && binding.bits <= 64u))) {
+                     ((gp && (value->type.width_bits >= binding.bits || w_zero_extended)) || (ptr && binding.bits <= 64u))) {
             target = binding.is_signed ? CType::i(static_cast<uint8_t>(binding.bits))
                                        : CType::u(static_cast<uint8_t>(binding.bits));
             if (ptr) value = required_cast(CType::custom(hex::StringView("uintptr_t", 9u), 64u), value, ins.pc, ins.block);

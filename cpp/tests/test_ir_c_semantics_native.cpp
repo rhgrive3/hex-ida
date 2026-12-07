@@ -1009,6 +1009,19 @@ int main(void) {
       std::fprintf(stderr, "mismatched fixed FP view was not rejected\n");
       return 1;
     }
+    // MOV W0,#5 is an actual zero-extending architectural write, so the
+    // same instruction sequence also supplies a fixed uint64_t parameter.
+    arg_descs[1].type_name = "uint64_t";
+    arg_descs[1].bits = 64u;
+    arg_descs[1].bytes = 8u;
+    arg_descs[1].is_signed = hex::abi::TriBool::FALSE_VAL;
+    sa.reset(); oa.reset();
+    IrV2Result wide_tag{};
+    if (decompile_arm64_ir_v2(oa, sa, in, &wide_tag) != HEX_OK || !wide_tag.text ||
+        std::string(wide_tag.text, wide_tag.text_len).find("extern float var_f32(float, uint64_t, ...);") == std::string::npos) {
+      std::fprintf(stderr, "proven W-to-X fixed argument was not preserved\n");
+      return 1;
+    }
     if (emitted.find("extern float var_f32(float, ") == std::string::npos ||
         emitted.find(", ...);") == std::string::npos) {
       std::string flat = emitted;
