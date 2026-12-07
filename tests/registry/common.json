@@ -541,6 +541,12 @@
       "lane": "pr-full"
     },
     {
+      "path": "tests/ci/ci-exact-memo.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": ["clang"]
+    },
+    {
       "path": "tests/ci/ci-input-manifest.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

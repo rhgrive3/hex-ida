@@ -48,3 +48,5 @@ Do not treat the presence of the prototype policy functions or this document as 
 production CI is already accelerated or that independent review has passed.
 
 The signer must issue a detached receipt after upload, outside the artifact it authenticates; the artifact ID is signed and the API-reported archive digest must match actual bytes. The protected caller still needs a bounded archive reader and trust-policy provisioning. No production reuse is enabled.
+
+Process-local exact-input Clang memo is available in the actual corpus meter behind HEX_CI_MEMO_CLANG=1. It is bounded, retries rejected executions, and preserves per-function accounting. It is experimental because timing-sensitive output, mutable compiler environment and preprocessing may invalidate assumptions; compare full reports cold/warm before enabling. No persistent result reuse.

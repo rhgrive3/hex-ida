@@ -26,6 +26,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compilerCommand } from '../../ci/compiler-cache.mjs';
+import { createExactMemo } from '../../ci/exact-memo.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -820,6 +821,10 @@ export async function measureCorpus({
   }
 
   if (runClang && clangJobs.length > 0) {
+    const clangEval = text => checkClangSyntaxCAsync(text, { clangBin, timeoutMs: clangTimeoutMs });
+    // Opt-in within this measurement only. The shadow job compares the entire
+    // resulting report against an uncached measurement before any deployment.
+    const memo = process.env.HEX_CI_MEMO_CLANG === '1' ? createExactMemo(clangEval) : null;
     let cursor = 0;
     const workerCount = Math.max(1, Math.min(concurrency, clangJobs.length));
     const workers = Array.from({ length: workerCount }, async () => {
@@ -827,7 +832,7 @@ export async function measureCorpus({
         const jobIdx = cursor++;
         if (jobIdx >= clangJobs.length) break;
         const job = clangJobs[jobIdx];
-        const res = await checkClangSyntaxCAsync(job.text, { clangBin, timeoutMs: clangTimeoutMs });
+        const res = await (memo ? memo.run(job.text) : clangEval(job.text));
         const sAcc = stratumAccs.get(job.stratum);
         overallAcc.clangCheckedCount++;
         sAcc.clangCheckedCount++;
@@ -842,6 +847,7 @@ export async function measureCorpus({
       }
     });
     await Promise.all(workers);
+    if(memo)console.error('[quality shadow] '+JSON.stringify(memo.stats()));
   }
 
   const byStratum = {};
