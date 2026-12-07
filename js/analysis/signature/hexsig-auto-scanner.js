@@ -12,6 +12,7 @@ import {
   HEXSIG_ARCH_NONE,
   HEXSIG_ARCH_ARM64,
   HEXSIG_ARCH_X86_64,
+  assertNormalizationMode,
   fnv1a64,
   crc16Ccitt,
   normalizePrologueBytesForArch,
@@ -536,6 +537,7 @@ export function normalizeHexSigManifestForSelection(manifest) {
  */
 // Pure bit-pattern prologue normalizer for patternHash64 parity with .hsig1 (INV-005 compliant).
 export function buildHexSigMatchQuery(codeBytes, archId, extractQuery = null, anchorContext = null, normalizationMode = 'legacy') {
+  const mode = assertNormalizationMode(normalizationMode);
   const bytes = codeBytes instanceof Uint8Array
     ? codeBytes
     : new Uint8Array(codeBytes || 0);
@@ -543,23 +545,23 @@ export function buildHexSigMatchQuery(codeBytes, archId, extractQuery = null, an
     ? archId
     : resolveHexSigArchId(archId);
 
-  const pattern = normalizePrologueBytesForHash(bytes, resolvedArch, 2, 32, normalizationMode);
+  const pattern = normalizePrologueBytesForHash(bytes, resolvedArch, 2, 32, mode);
   const patternHash64 = fnv1a64(pattern);
   const tailLen = Math.min(32, Math.max(0, bytes.length - pattern.length));
   const crc16 = tailLen > 0
-    ? computeSignatureWindowCRC(bytes, resolvedArch, 2, pattern.length, tailLen, normalizationMode)
+    ? computeSignatureWindowCRC(bytes, resolvedArch, 2, pattern.length, tailLen, mode)
     : crc16Ccitt(pattern, pattern.length > 16 ? 16 : 0, pattern.length);
 
   const normalizerVersion = 2;
   let legacyV1;
   if (resolvedArch === HEXSIG_ARCH_ARM64) {
-    const legacyPattern = normalizePrologueBytesForHash(bytes, resolvedArch, 1, 32, normalizationMode);
+    const legacyPattern = normalizePrologueBytesForHash(bytes, resolvedArch, 1, 32, mode);
     legacyV1 = {
       pattern: legacyPattern,
       length: legacyPattern.length,
       patternHash64: fnv1a64(legacyPattern),
       crc16: tailLen > 0
-        ? computeSignatureWindowCRC(bytes, resolvedArch, 1, pattern.length, tailLen, normalizationMode)
+        ? computeSignatureWindowCRC(bytes, resolvedArch, 1, pattern.length, tailLen, mode)
         : crc16Ccitt(legacyPattern, legacyPattern.length > 16 ? 16 : 0, legacyPattern.length),
       tailOffset: tailLen > 0 ? pattern.length : 0,
       tailLen,
@@ -576,7 +578,7 @@ export function buildHexSigMatchQuery(codeBytes, archId, extractQuery = null, an
   }
   const baseQuery = {
     normalizerVersion,
-    normalizationMode,
+    normalizationMode: mode,
     legacyV1,
     arch: resolvedArch,
     archId: resolvedArch,

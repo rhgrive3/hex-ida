@@ -7,6 +7,7 @@ import {
   HEXSIG_ARCH_X86_64,
   HEXSIG_ENTRY_FLAGS,
   HEXSIG_PATTERN_LEN,
+  assertNormalizationMode,
   fnv1a64,
 } from './hex-sig-extractor.js';
 
@@ -73,6 +74,7 @@ function normalizeArchBit(arch) {
  *   - StringPool (UTF-8 NUL-terminated @ str_pool_off)
  */
 export function encodeHsig1Pack({ entries = [], archMask = 0, version: requestedVersion, normalizationMode: packMode } = {}) {
+  const validatedPackMode = packMode === undefined ? undefined : assertNormalizationMode(packMode);
   const versions = new Set(entries.map(e => e.normalizerVersion ?? requestedVersion ?? HSIG1_VERSION));
   const version = requestedVersion ?? (versions.size === 1 ? versions.values().next().value : HSIG1_VERSION);
   if (![HSIG1_VERSION, HSIG_NORMALIZER_VERSION].includes(version)
@@ -178,7 +180,9 @@ export function encodeHsig1Pack({ entries = [], archMask = 0, version: requested
     let flags = (e.flags ?? 0) & 0xffff;
     if (hasWildcard) flags |= HEXSIG_ENTRY_FLAGS.HAS_WILDCARDS;
     if (tailLen > 0) flags |= HEXSIG_ENTRY_FLAGS.HAS_TAIL_CRC;
-    const entryMode = e.normalizationMode ?? packMode;
+    const entryMode = e.normalizationMode !== undefined
+      ? assertNormalizationMode(e.normalizationMode)
+      : validatedPackMode;
     if (entryMode === 'cross-toolchain') {
       flags |= HEXSIG_ENTRY_FLAGS.CROSS_TOOLCHAIN;
     } else if (entryMode === 'legacy') {

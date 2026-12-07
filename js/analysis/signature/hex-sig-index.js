@@ -202,6 +202,8 @@ export class HexSigIndex {
       }
 
       let best = null;
+      let crossRunnerUp = 0;
+      let totalCandidates = 0;
       let lastRes = null;
       for (const part of this._wasmPackCache) {
         const { pack, origIndices, mode } = part;
@@ -244,14 +246,46 @@ export class HexSigIndex {
         recordWasmCall('hexsig');
         const res = decodeMatchResult32(new Uint8Array(ex.memory.buffer, outPtr, HSIG1_MATCH_RESULT_SIZE));
         lastRes = res;
+        totalCandidates += (res.candidateCount || 0);
         if (res.status === 0 || res.entryIndex >= origIndices.length) continue;
 
         const origIdx = origIndices[res.entryIndex];
         const candEntry = this.entries[origIdx];
         const plen = candEntry ? (candEntry.prologueLen ?? candEntry.length ?? 0) : 0;
         const mappedRes = { ...res, entryIndex: origIdx };
+        const sameSym = best && best.candEntry?.symbolName != null
+          && candEntry?.symbolName === best.candEntry.symbolName;
         if (!best || plen > best.plen || (plen === best.plen && res.confidence > best.res.confidence)) {
+          if (best) {
+            if (plen > best.plen) {
+              crossRunnerUp = 0;
+            } else {
+              crossRunnerUp = Math.max(
+                crossRunnerUp,
+                sameSym ? best.res.runnerUpConf : best.res.confidence,
+              );
+            }
+          }
           best = { plen, origIdx, candEntry, res: mappedRes };
+        } else if (plen === best.plen) {
+          crossRunnerUp = Math.max(
+            crossRunnerUp,
+            sameSym ? res.runnerUpConf : res.confidence,
+          );
+        }
+      }
+
+      if (best) {
+        best.res.runnerUpConf = Math.max(best.res.runnerUpConf, crossRunnerUp);
+        best.res.candidateCount = Math.max(best.res.candidateCount, totalCandidates);
+        const mergedMargin = Math.max(0, best.res.confidence - best.res.runnerUpConf);
+        if (
+          crossRunnerUp > 0
+          && (best.res.status === 1 || best.res.status === 2)
+          && best.res.confidence >= HEXSIG_THRESHOLDS.AUTO_NAME_SCORE
+          && mergedMargin < HEXSIG_THRESHOLDS.AUTO_NAME_MARGIN
+        ) {
+          best.res.status = 3;
         }
       }
 

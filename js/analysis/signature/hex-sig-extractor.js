@@ -345,13 +345,19 @@ export function computeNormalizedTailCrc16(codeBytes, normalizer, tailOffset, ta
 /**
  * Arch-agnostic signature extractor taking an injected normalizer DI adapter.
  */
+export function assertNormalizationMode(mode) {
+  if (mode === undefined) return 'legacy';
+  if (mode === 'legacy' || mode === 'cross-toolchain') return mode;
+  throw new RangeError(`HSIG1: unsupported normalizationMode "${String(mode)}"`);
+}
+
 export function extractHexSig(codeBytes, normalizer, opts = {}) {
   if (!normalizer || typeof normalizer.normalizePrologue !== 'function') {
     throw new TypeError('extractHexSig requires an injected architecture normalizer DI adapter');
   }
   const bytes = codeBytes instanceof Uint8Array ? codeBytes : new Uint8Array(codeBytes || 0);
   const normalizerVersion = opts.normalizerVersion ?? normalizer.normalizerVersion ?? 1;
-  const normalizationMode = opts.normalizationMode ?? 'legacy';
+  const normalizationMode = assertNormalizationMode(opts.normalizationMode);
   const norm = normalizer.normalizePrologue(bytes, { ...opts, normalizerVersion, normalizationMode });
 
   const pattern = new Uint8Array(HEXSIG_PATTERN_LEN);
