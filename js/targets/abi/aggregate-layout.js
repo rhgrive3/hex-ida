@@ -302,7 +302,7 @@ function explicitTotalBytes(parameter, bits) {
  * Return normalized aggregate layout evidence, or null when no complete
  * physical member layout is proven.
  */
-export function canonicalAggregateLayout(parameter, depth = 0) {
+function canonicalAggregateLayoutWithAlign(parameter, depth = 0) {
   if (depth > 16) return null;
   if (!record(parameter)) return null;
   if (Object.hasOwn(parameter, 'layout') && !record(parameter.layout)) return null;
@@ -321,9 +321,29 @@ export function canonicalAggregateLayout(parameter, depth = 0) {
   const totalBytes = explicitTotalBytes(parameter, bits);
   if (totalBytes == null || Math.ceil(bits / 8) > totalBytes) return null;
 
+  // Extract valid power-of-two parent alignment (direct precedence over nested)
+  // solely to reject impossible layouts where parentAlign < childMaxAlign, without
+  // breaking callers that fall back on zero/malformed/aliased top-level alignment.
+  let paramAlignNum = null;
+  const directAlign = descriptorValue(parameter, null, ['alignment', 'align', 'alignmentBytes']);
+  const candidateAlign = directAlign != null && directAlign !== AMBIGUOUS
+    ? directAlign
+    : descriptorValue(null, layout, ['alignment', 'align', 'alignmentBytes'], nestedLayouts.slice(1));
+  if (candidateAlign != null && candidateAlign !== AMBIGUOUS) {
+    const parsedAlign = positiveInteger(candidateAlign);
+    if (parsedAlign != null) {
+      const exactParamAlign = BigInt(parsedAlign);
+      if ((exactParamAlign & (exactParamAlign - 1n)) === 0n) {
+        paramAlignNum = parsedAlign;
+      }
+    }
+  }
+
   const normalizedMembers = [];
   const spans = [];
   let memberBitsTotal = 0;
+  let maxMemberAlignment = 0;
+  let maxNestedAlignment = 0;
   for (let index = 0; index < members.length; index += 1) {
     const member = members[index];
     if (!record(member)) return null;
@@ -351,16 +371,20 @@ export function canonicalAggregateLayout(parameter, depth = 0) {
     }
     const subMembers = memberList(member);
     if (subMembers === AMBIGUOUS) return null;
+    let effectiveMemberAlign = alignmentNumber ?? 0;
     if (subMembers != null) {
-      const subLayout = canonicalAggregateLayout({ ...member, bits: bitsForMember, bytes }, depth + 1);
-      if (!subLayout) return null;
-      if (alignmentNumber != null) {
-        for (const sub of subLayout.members) {
-          const subAlign = descriptorValue(sub, record(sub.layout) ? sub.layout : null, ['alignment', 'align', 'alignmentBytes']);
-          const subAlignNum = subAlign == null || subAlign === AMBIGUOUS ? null : positiveInteger(subAlign);
-          if (subAlignNum != null && alignmentNumber < subAlignNum) return null;
-        }
+      const subRes = canonicalAggregateLayoutWithAlign({ ...member, bits: bitsForMember, bytes }, depth + 1);
+      if (!subRes) return null;
+      if (alignmentNumber != null && subRes.maxMemberAlignment > alignmentNumber) return null;
+      if (subRes.maxMemberAlignment > effectiveMemberAlign) {
+        effectiveMemberAlign = subRes.maxMemberAlignment;
       }
+      if (effectiveMemberAlign > maxNestedAlignment) {
+        maxNestedAlignment = effectiveMemberAlign;
+      }
+    }
+    if (effectiveMemberAlign > maxMemberAlignment) {
+      maxMemberAlignment = effectiveMemberAlign;
     }
     normalizedMembers.push(Object.freeze({ ...member, bits:bitsForMember, bytes, byteOffset }));
     spans.push([byteOffset, end]);
@@ -385,13 +409,23 @@ export function canonicalAggregateLayout(parameter, depth = 0) {
   }
   if (cursor !== totalBytes) return null;
   if (memberBitsTotal > bits) return null;
+  const checkAlign = depth > 0 ? maxMemberAlignment : maxNestedAlignment;
+  if (paramAlignNum != null && checkAlign > paramAlignNum) return null;
 
-  return Object.freeze({
-    bits,
-    bytes:totalBytes,
-    members:Object.freeze(normalizedMembers),
-    padding:Object.freeze(paddings),
-  });
+  return {
+    layout: Object.freeze({
+      bits,
+      bytes:totalBytes,
+      members:Object.freeze(normalizedMembers),
+      padding:Object.freeze(paddings),
+    }),
+    maxMemberAlignment: Math.max(maxMemberAlignment, paramAlignNum ?? 0),
+  };
+}
+
+export function canonicalAggregateLayout(parameter, depth = 0) {
+  const res = canonicalAggregateLayoutWithAlign(parameter, depth);
+  return res ? res.layout : null;
 }
 
 export function aggregateLayoutIsProven(parameter) {

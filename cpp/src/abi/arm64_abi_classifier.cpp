@@ -306,11 +306,11 @@ struct ValidatedLayout {
   bool members_homogeneous;
 };
 
-inline bool is_fp_leaf_type(const MemberDesc& m);
+inline bool is_fp_leaf_type(const MemberDesc& m, bool long_double_64 = false);
 inline bool is_vec_leaf_type(const MemberDesc& m);
 
 // Validates canonical aggregate layout matching aggregate-layout.js.
-ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t override_bits = 0u) {
+ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t override_bits = 0u, bool long_double_64 = false) {
   ValidatedLayout out{};
   out.valid = false;
   if (!desc.members || desc.member_count == 0u) return out;
@@ -362,8 +362,13 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   bool homogeneous = true;
   uint32_t first_bits = 0u;
   uint32_t first_bytes = 0u;
-  const bool check_hfa_types = (desc.is_hfa == TriBool::TRUE_VAL);
-  const bool check_hva_types = (desc.is_hva == TriBool::TRUE_VAL);
+  const char* cls_hint = desc.abi_class_hint ? desc.abi_class_hint : "";
+  const bool check_hfa_types =
+      (desc.is_hfa == TriBool::TRUE_VAL ||
+       str_contains_ci(cls_hint, "hfa") ||
+       str_contains_ci(cls_hint, "homogeneous"));
+  const bool check_hva_types =
+      (desc.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls_hint, "hva"));
 
   for (uint32_t i = 0u; i < desc.member_count; ++i) {
     const MemberDesc& m = desc.members[i];
@@ -393,8 +398,7 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
       all_have_align = false;
     }
     if (m.type_name != nullptr && m.type_name[0] != '\0') {
-      if (check_hfa_types && !is_fp_leaf_type(m) &&
-          !(m.bits == 128u && (has_fp128_prefix(m.type_name) || str_contains_ci(m.type_name, "long double")))) {
+      if (check_hfa_types && !is_fp_leaf_type(m, long_double_64)) {
         homogeneous = false;
       }
       if (check_hva_types && !is_vec_leaf_type(m)) {
@@ -505,21 +509,115 @@ bool flatten_recursive(
   return true;
 }
 
-inline bool is_fp_leaf_type(const MemberDesc& m) {
-  if (m.bits != 16u && m.bits != 32u && m.bits != 64u) return false;
+inline bool strip_type_qualifiers_span(const char* raw, const char*& out_p, size_t& out_len) {
+  if (!raw) return false;
+  const char* p = raw;
+  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+  size_t len = 0u;
+  while (p[len] != '\0') ++len;
+  while (len > 0u && (p[len - 1u] == ' ' || p[len - 1u] == '\t' || p[len - 1u] == '\n' || p[len - 1u] == '\r')) {
+    --len;
+  }
+  auto eq_ci_n = [](const char* s, size_t n, const char* lit) -> bool {
+    size_t i = 0u;
+    while (lit[i] != '\0') {
+      if (i >= n || ascii_lower(s[i]) != ascii_lower(lit[i])) return false;
+      ++i;
+    }
+    return i == n;
+  };
+  auto is_space = [](char c) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+  // Strip leading cvr qualifiers
+  for (;;) {
+    bool stripped = false;
+    static const char* kQuals[] = {"const", "volatile", "restrict", "__restrict", "__restrict__"};
+    for (const char* q : kQuals) {
+      size_t ql = 0u;
+      while (q[ql] != '\0') ++ql;
+      if (len > ql && is_space(p[ql]) && eq_ci_n(p, ql, q)) {
+        p += ql;
+        len -= ql;
+        while (len > 0u && is_space(*p)) { ++p; --len; }
+        stripped = true;
+        break;
+      }
+    }
+    if (!stripped) break;
+  }
+  // Strip trailing cvr qualifiers
+  for (;;) {
+    bool stripped = false;
+    static const char* kQuals[] = {"const", "volatile", "restrict", "__restrict", "__restrict__"};
+    for (const char* q : kQuals) {
+      size_t ql = 0u;
+      while (q[ql] != '\0') ++ql;
+      if (len > ql && is_space(p[len - ql - 1u]) && eq_ci_n(p + len - ql, ql, q)) {
+        len -= ql;
+        while (len > 0u && is_space(p[len - 1u])) --len;
+        stripped = true;
+        break;
+      }
+    }
+    if (!stripped) break;
+  }
+  out_p = p;
+  out_len = len;
+  return len > 0u;
+}
+
+inline bool span_eq_ci(const char* p, size_t len, const char* lit) {
+  size_t i = 0u;
+  while (lit[i] != '\0') {
+    if (i >= len || ascii_lower(p[i]) != ascii_lower(lit[i])) return false;
+    ++i;
+  }
+  return i == len;
+}
+
+inline bool span_is_long_double(const char* p, size_t len) {
+  // Matches "long double" with arbitrary internal ASCII whitespace.
+  if (len < 11u) return false;
+  if (!span_eq_ci(p, 4u, "long")) return false;
+  size_t i = 4u;
+  if (i >= len || (p[i] != ' ' && p[i] != '\t')) return false;
+  while (i < len && (p[i] == ' ' || p[i] == '\t')) ++i;
+  return span_eq_ci(p + i, len - i, "double");
+}
+
+inline bool is_fp_leaf_type(const MemberDesc& m, bool long_double_64) {
+  if (m.bits != 16u && m.bits != 32u && m.bits != 64u && m.bits != 128u) return false;
   if (m.bytes > 0u && m.bytes * 8u != m.bits) return false;
   if (!m.type_name) return false;
-  return str_starts_with_ci(m.type_name, "float") ||
-         str_starts_with_ci(m.type_name, "double") ||
-         str_starts_with_ci(m.type_name, "__fp16") ||
-         str_starts_with_ci(m.type_name, "_Float16") ||
-         str_eq_ci(m.type_name, "half");
+  if (has_pointer_spelling(m.type_name, "")) return false;
+  const char* p = nullptr;
+  size_t len = 0u;
+  if (!strip_type_qualifiers_span(m.type_name, p, len)) return false;
+  if (m.bits == 16u) {
+    return span_eq_ci(p, len, "_Float16") || span_eq_ci(p, len, "__fp16") ||
+           span_eq_ci(p, len, "float16_t") || span_eq_ci(p, len, "half") ||
+           span_eq_ci(p, len, "fp16") || span_eq_ci(p, len, "f16");
+  }
+  if (m.bits == 32u) {
+    return span_eq_ci(p, len, "float") || span_eq_ci(p, len, "float32_t") ||
+           span_eq_ci(p, len, "f32") || span_eq_ci(p, len, "binary32");
+  }
+  if (m.bits == 64u) {
+    return span_eq_ci(p, len, "double") || span_eq_ci(p, len, "float64_t") ||
+           span_eq_ci(p, len, "f64") || span_eq_ci(p, len, "binary64") ||
+           (long_double_64 && span_is_long_double(p, len));
+  }
+  // m.bits == 128u
+  return (!long_double_64 && span_is_long_double(p, len)) ||
+         span_eq_ci(p, len, "_Float128") || span_eq_ci(p, len, "__float128") ||
+         span_eq_ci(p, len, "float128_t") || span_eq_ci(p, len, "f128") ||
+         span_eq_ci(p, len, "binary128");
 }
 
 inline bool is_vec_leaf_type(const MemberDesc& m) {
   if (m.bits != 64u && m.bits != 128u) return false;
   if (m.bytes > 0u && m.bytes * 8u != m.bits) return false;
   if (!m.type_name) return false;
+  if (has_pointer_spelling(m.type_name, "")) return false;
   return str_contains_ci(m.type_name, "x2_t") ||
          str_contains_ci(m.type_name, "x4_t") ||
          str_contains_ci(m.type_name, "x8_t") ||
@@ -1250,7 +1348,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
                            (has_fp_prefix(type) || has_fp128_prefix(type)));
 
     const ValidatedLayout layout = (homogeneous || aggregate)
-                                       ? validate_canonical_layout(param)
+                                       ? validate_canonical_layout(param, 0u, true)
                                        : ValidatedLayout{};
 
     uint32_t members = 1u;
@@ -1891,7 +1989,7 @@ void make_indirect_return(ClassifiedReturn& out, uint32_t ptr_bits) {
   out.abi_class = AbiClass::INDIRECT_RESULT;
 }
 
-void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, ClassifiedReturn& out) {
+void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, ClassifiedReturn& out, bool long_double_64 = false) {
   init_default_return(out);
   if (!has_return) return;
 
@@ -1907,7 +2005,7 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
                           ret.has_layout || ret.members != nullptr ||
                           has_aggregate_spelling(type, cls));
   const uint32_t explicit_bits = ret.bits;
-  const ValidatedLayout layout = aggregate ? validate_canonical_layout(ret, explicit_bits) : ValidatedLayout{};
+  const ValidatedLayout layout = aggregate ? validate_canonical_layout(ret, explicit_bits, long_double_64) : ValidatedLayout{};
 
   if (aggregate && !layout.valid) {
     out.is_void = false;
@@ -2111,10 +2209,10 @@ void classify_darwin_return_impl(const TypeDesc& ret, bool has_return, Classifie
     TypeDesc norm = ret;
     norm.type_name = "double";
     norm.abi_class_hint = "fp";
-    classify_aapcs64_return_impl(norm, has_return, out);
+    classify_aapcs64_return_impl(norm, has_return, out, true);
     return;
   }
-  classify_aapcs64_return_impl(ret, has_return, out);
+  classify_aapcs64_return_impl(ret, has_return, out, true);
 }
 
 void classify_darwin_swift_return_impl(const CallPrototype& proto, ClassifiedReturn& out) {

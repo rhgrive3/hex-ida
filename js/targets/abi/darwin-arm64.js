@@ -106,7 +106,6 @@ function parameterClass(param) {
   const pointer = param?.pointer === true || param?.isPointer === true || pointerSpelling(`${type} ${cls}`);
   const complex = !pointer && isComplexSpelling(`${type} ${cls}`);
   const appleLongDouble = !pointer && isAppleLongDoubleScalar(type, cls);
-  const appleLongDoubleComplex = !pointer && isAppleLongDoubleComplex(type, cls);
   const hfaMeta = descriptorBoolean(param, 'hfa');
   const hvaMeta = descriptorBoolean(param, 'hva');
   const aggregateMetadataInvalid = (hfaMeta.present && hfaMeta.value === null)
@@ -137,8 +136,27 @@ function parameterClass(param) {
     const widthMatches = complexElemBits > 0
       && (!hasExplicitBits || explicitBitsVal === complexTotalBits)
       && (!hasExplicitBytes || explicitBytesVal === complexTotalBits / 8);
-    if (widthMatches && (hasExplicitBits || hasExplicitBytes) && !aggregateMetadataInvalid
+    const alignKeys = ['alignmentBytes', 'alignBytes', 'alignment', 'align'];
+    const presentAlignVals = alignKeys
+      .filter((k) => Object.hasOwn(param || {}, k) && param[k] != null)
+      .map((k) => param[k]);
+    let complexAlignValid = true;
+    let complexExplicitAlign = null;
+    for (const rawA of presentAlignVals) {
+      if (typeof rawA !== 'number' || !isPowerOfTwoAlignment(rawA)) {
+        complexAlignValid = false;
+        break;
+      }
+      if (complexExplicitAlign !== null && complexExplicitAlign !== rawA) {
+        complexAlignValid = false;
+        break;
+      }
+      complexExplicitAlign = rawA;
+    }
+    if (complexAlignValid && widthMatches && (hasExplicitBits || hasExplicitBytes) && !aggregateMetadataInvalid
       && !(hfaMeta.present && !hfaMeta.value) && hvaMeta.value !== true && !cls.includes('hva')) {
+      const naturalAlign = complexElemBits / 8;
+      const effectiveAlign = complexExplicitAlign != null ? Math.max(naturalAlign, complexExplicitAlign) : naturalAlign;
       return {
         pointer: false,
         hfa: true,
@@ -147,7 +165,7 @@ function parameterClass(param) {
         homogeneousLayoutProven: true,
         aggregateLayoutProven: true,
         appleLongDouble: false,
-        appleLongDoubleConflict: false,
+        appleLongDoubleWidthConflict: false,
         vector: false,
         aggregate: false,
         fp: true,
@@ -158,10 +176,8 @@ function parameterClass(param) {
         members: 2,
         elementBits: complexElemBits,
         elementBytes: complexElemBits / 8,
-        align: complexElemBits / 8,
-        explicitAlignBytes: 0,
-        alignBytes: complexElemBits / 8,
-        alignmentInvalid: false,
+        alignmentBytes: effectiveAlign,
+        explicitAlignmentBytes: complexExplicitAlign,
         aggregateMetadataInvalid: false,
         aggregateLayout: null,
         mayContainPointers: false,

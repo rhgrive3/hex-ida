@@ -1119,11 +1119,97 @@ void test_r2_abi_boundary_regressions() {
   }
 }
 
+
+void test_r4_abi_classifier_regressions() {
+  using namespace hex::abi;
+
+  // 1. Pointer-to-float (`float *`) must NEVER pass is_fp_leaf_type as HFA
+  {
+    MemberDesc mems[2]{};
+    mems[0].bits = 64u; mems[0].bytes = 8u; mems[0].byte_offset = 0u; mems[0].alignment = 8u; mems[0].type_name = "float *";
+    mems[1].bits = 64u; mems[1].bytes = 8u; mems[1].byte_offset = 8u; mems[1].alignment = 8u; mems[1].type_name = "float *";
+    TypeDesc td{};
+    td.type_name = "struct PtrPair";
+    td.bits = 128u; td.bytes = 16u; td.alignment = 8u;
+    td.is_hfa = TriBool::TRUE_VAL;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.partial && out.src_count == 0u);
+  }
+
+  // 2. Pointer-to-vector (`float32x4_t *`) must NEVER pass is_vec_leaf_type as HVA
+  {
+    MemberDesc mems[2]{};
+    mems[0].bits = 64u; mems[0].bytes = 8u; mems[0].byte_offset = 0u; mems[0].alignment = 8u; mems[0].type_name = "float32x4_t *";
+    mems[1].bits = 64u; mems[1].bytes = 8u; mems[1].byte_offset = 8u; mems[1].alignment = 8u; mems[1].type_name = "float32x4_t *";
+    TypeDesc td{};
+    td.type_name = "struct VecPtrPair";
+    td.bits = 128u; td.bytes = 16u; td.alignment = 8u;
+    td.is_hva = TriBool::TRUE_VAL;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.partial && out.src_count == 0u);
+  }
+
+  // 3. Non-FP struct with abi_class_hint="hfa" (without is_hfa=TRUE_VAL) must be rejected
+  {
+    MemberDesc mems[2]{};
+    mems[0].bits = 32u; mems[0].bytes = 4u; mems[0].byte_offset = 0u; mems[0].alignment = 4u; mems[0].type_name = "int32_t";
+    mems[1].bits = 32u; mems[1].bytes = 4u; mems[1].byte_offset = 4u; mems[1].alignment = 4u; mems[1].type_name = "int32_t";
+    TypeDesc td{};
+    td.type_name = "struct IntPair";
+    td.abi_class_hint = "hfa";
+    td.bits = 64u; td.bytes = 8u; td.alignment = 4u;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.partial && out.src_count == 0u);
+  }
+
+  // 4. Darwin ARM64 64-bit `long double` flat HFA must be accepted as HFA (v0, v1)
+  {
+    MemberDesc mems[2]{};
+    mems[0].bits = 64u; mems[0].bytes = 8u; mems[0].byte_offset = 0u; mems[0].alignment = 8u; mems[0].type_name = "long double";
+    mems[1].bits = 64u; mems[1].bytes = 8u; mems[1].byte_offset = 8u; mems[1].alignment = 8u; mems[1].type_name = "long double";
+    TypeDesc td{};
+    td.type_name = "struct DarwinLongDoublePair";
+    td.bits = 128u; td.bytes = 16u; td.alignment = 8u;
+    td.is_hfa = TriBool::TRUE_VAL;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::DARWIN_ARM64, proto, out);
+    assert(!out.partial && out.src_count == 2u && out.srcs[0].abi_class == AbiClass::HFA);
+  }
+
+  // 5. AAPCS64 64-bit `long double` flat HFA must still be rejected (AAPCS64 long double is 128-bit)
+  {
+    MemberDesc mems[2]{};
+    mems[0].bits = 64u; mems[0].bytes = 8u; mems[0].byte_offset = 0u; mems[0].alignment = 8u; mems[0].type_name = "long double";
+    mems[1].bits = 64u; mems[1].bytes = 8u; mems[1].byte_offset = 8u; mems[1].alignment = 8u; mems[1].type_name = "long double";
+    TypeDesc td{};
+    td.type_name = "struct BadAapcsLongDoublePair";
+    td.bits = 128u; td.bytes = 16u; td.alignment = 8u;
+    td.is_hfa = TriBool::TRUE_VAL;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.partial && out.src_count == 0u);
+  }
+}
+
 }  // namespace
 
 int main() {
   test_darwin_variadic_stack_overalignment();
   test_r2_abi_boundary_regressions();
+  test_r4_abi_classifier_regressions();
   const uint32_t aapcs_passed = run_abi_vector_file(
       "tests/fixtures/abi-vectors/arm64-aapcs64.json",
       hex::abi::Arm64AbiVariant::AAPCS64);
