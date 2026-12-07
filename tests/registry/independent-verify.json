@@ -6,7 +6,7 @@
       "runner": "node-test",
       "lane": "nightly",
       "needs": [
-        "clang"
+        "independent-verify-toolchain"
       ],
       "serial": true
     }

@@ -6,8 +6,8 @@
 //   - every frozen regression fixture is still detected on its minimal input
 //   - sampled SMT lifter encoding classes agree with Unicorn
 //   - SMT proves identity equivalent and confirms a known non-equivalence
-// When qemu-aarch64 / clang / ld.lld / z3 / unicorn are unavailable the test
-// is reported as SKIPPED with the reason; it never passes vacuously.
+// Direct execution requires all verifier tools. The optional nightly registry
+// checks prerequisites before scheduling this test.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -15,29 +15,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkNeeds } from '../tools/validation/run-registry.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOOL = path.join(ROOT, 'tools/validation/independent-verify');
 
-test('independent verifier self-test (identity, mutants, fixtures, lifter, SMT)', { timeout: 900_000 }, (t) => {
-  const py = spawnSync('python3', ['--version'], { encoding: 'utf8' });
-  if (py.error || py.status !== 0) {
-    t.skip('SKIP[needs:python3]');
-    return;
-  }
+test('independent verifier self-test (identity, mutants, fixtures, lifter, SMT)', { timeout: 900_000 }, () => {
   const out = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-iv-selftest-'));
   try {
     const r = spawnSync('python3', ['-m', 'iv', 'selftest', '--out', out], {
       cwd: TOOL, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 880_000,
     });
+    assert.ifError(r.error);
     const text = (r.stdout || '').trim();
     const start = text.indexOf('{');
     assert.ok(start >= 0, `selftest produced no JSON (status ${r.status}):\n${(r.stderr || '').slice(-2000)}`);
     const res = JSON.parse(text.slice(start));
-    if (res.skipped) {
-      t.skip(`SKIP[needs:${res.skipped}]`);
-      return;
-    }
+    assert.ok(!res.skipped, `Independent verifier prerequisites missing: ${res.skipped}`);
     for (const [name, verdict] of Object.entries(res.identity)) {
       assert.equal(verdict, 'pass', `identity decompilation of ${name} must pass`);
     }
@@ -68,4 +62,24 @@ test('independent verifier requires all requested regimes for a pass', () => {
   });
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
+});
+
+test('independent verifier registry preflight distinguishes unavailable tools from errors', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-iv-preflight-'));
+  const iv = path.join(root, 'tools/validation/independent-verify/iv');
+  const need = ['independent-verify-toolchain'];
+  try {
+    fs.mkdirSync(iv, { recursive: true });
+    fs.writeFileSync(path.join(iv, '__init__.py'), '');
+    const check = (body) => {
+      fs.writeFileSync(path.join(iv, 'selftest.py'), 'def _missing_tools():\n    ' + body + '\n');
+      return checkNeeds(need, root);
+    };
+    assert.deepEqual(check('return None'), { ok: true, reason: null });
+    assert.deepEqual(check('return "solver unavailable"'),
+      { ok: false, reason: 'SKIP[needs:independent-verify-toolchain]' });
+    assert.throws(() => check('raise RuntimeError("faulty preflight")'), /faulty preflight/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

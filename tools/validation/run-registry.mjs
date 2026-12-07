@@ -69,6 +69,25 @@ export function checkNeeds(needs = [], repoRoot = DEFAULT_ROOT) {
         clangAvailable = !r.error && r.status === 0;
       }
       if (!clangAvailable) return { ok: false, reason: 'SKIP[needs:clang]' };
+    } else if (need === 'independent-verify-toolchain') {
+      const cwd = path.join(repoRoot, 'tools/validation/independent-verify');
+      if (!fs.existsSync(cwd)) throw new Error('Independent verifier directory missing: ' + cwd);
+      const probe = spawnSync('python3', [
+        '-B', '-c',
+        'import sys; from iv.selftest import _missing_tools; sys.exit(3 if _missing_tools() else 0)',
+      ], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 10_000,
+        maxBuffer: 64 * 1024,
+      });
+      if (probe.error?.code === 'ENOENT' || probe.status === 3) {
+        return { ok: false, reason: 'SKIP[needs:independent-verify-toolchain]' };
+      }
+      if (probe.error || probe.status !== 0) {
+        throw new Error('Independent verifier preflight failed: ' +
+          (probe.error?.message || probe.stderr?.trim() || probe.status));
+      }
     } else if (need === 'playwright') {
       if (!fs.existsSync(path.join(repoRoot, 'node_modules/playwright'))) {
         return { ok: false, reason: 'SKIP[needs:playwright]' };
