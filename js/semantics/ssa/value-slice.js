@@ -152,12 +152,15 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
   const boundaryInputs = new Set();
   const boundaryOutputs = new Set();
   let truncated = false;
+  const maxPostTruncateSteps = Math.max(maxNodes * 4, 64);
+  let postTruncateSteps = 0;
 
   const seedKey = String(seedValue);
   const queue = [seedKey];
   visitedValues.add(seedKey);
 
   while (queue.length > 0) {
+    if (truncated && ++postTruncateSteps > maxPostTruncateSteps) break;
     const valKey = queue.shift();
 
     if (direction === SLICE_DIRECTION.BACKWARD) {
@@ -219,6 +222,7 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
         continue;
       }
       for (const cid of consumerIds) {
+        if (truncated && ++postTruncateSteps > maxPostTruncateSteps) break;
         const node = nodeById.get(cid);
         if (!node) continue;
 

@@ -809,13 +809,13 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
     // Records are padded to a 4-byte boundary with 0xf1..0xf3 filler.
     // A 0xf1..0xff byte at an already 4-byte aligned position is invalid (#HEX-381).
     let cursor = nameEntry.next;
-    const rem = cursor & 3;
+    const rem = (cursor - start) & 3;
     if (rem === 0 && cursor < end && bytes[cursor] >= 0xf1 && bytes[cursor] <= 0xff) {
       complete = false;
       break;
     }
     let padCount = 0;
-    while (cursor < end && (cursor & 3) !== 0 && bytes[cursor] >= 0xf1 && bytes[cursor] <= 0xff && padCount < 3) {
+    while (cursor < end && ((cursor - start) & 3) !== 0 && bytes[cursor] >= 0xf1 && bytes[cursor] <= 0xff && padCount < 3) {
       cursor += 1;
       padCount += 1;
     }

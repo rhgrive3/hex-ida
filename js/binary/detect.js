@@ -105,7 +105,6 @@ export function detectBinary(input, options = {}) {
       const trustedPrefix = probeLength != null && totalSize != null
         && probeLength === inputLength && totalSize > probeLength && totalSize >= BigInt(tableEnd);
       if (trustedPrefix) {
-        if (totalSize < BigInt(tableEnd)) return { format: 'unknown' };
         return { format: 'macho', fat: true, truncated: true };
       }
       if (r.length < tableEnd) return { format: 'unknown' };

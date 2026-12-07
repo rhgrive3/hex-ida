@@ -1914,7 +1914,6 @@ uint8_t hex_arm64_classify_word(uint32_t w) {
       if (masked(w, 0xffe0001fU) == 0xd4200000U) return HEX_ARM64_KIND_TRAP;
       if (is_ret(w)) return HEX_ARM64_KIND_RET;
       if (is_call_imm(w)) return HEX_ARM64_KIND_CALL;
-      if (is_ret(w)) return HEX_ARM64_KIND_RET;
       if (is_branch_imm(w)) return HEX_ARM64_KIND_BRANCH;
       if (masked(w, 0xff000010U) == 0x54000000U || masked(w, 0x7e000000U) == 0x34000000U) {
         return HEX_ARM64_KIND_CONDBR;

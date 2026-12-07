@@ -957,13 +957,27 @@ export function claimsConflict(left, right) {
   // Nominal types: two different names for one entity is a conflict unless one
   // is declared an alias of the other.
   if (a.name != null && b.name != null) {
-    const aAliases = new Set(Array.isArray(a.aliases) ? a.aliases : []);
-    const bAliases = new Set(Array.isArray(b.aliases) ? b.aliases : []);
-    const namesCompatible = a.name === b.name || aAliases.has(b.name) || bAliases.has(a.name);
+    let namesCompatible = a.name === b.name;
+    if (!namesCompatible) {
+      if (Array.isArray(a.aliases) && a.aliases.includes(b.name)) {
+        namesCompatible = true;
+      } else if (Array.isArray(b.aliases) && b.aliases.includes(a.name)) {
+        namesCompatible = true;
+      }
+    }
     if (!namesCompatible) return true;
-    for (const [key, value] of Object.entries(a)) {
-      if (key === 'name' || key === 'aliases') continue;
-      if (Object.hasOwn(b, key) && stableStringify(value) !== stableStringify(b[key])) return true;
+    for (const key in a) {
+      if (key === 'name' || key === 'aliases' || !Object.hasOwn(a, key)) continue;
+      if (!Object.hasOwn(b, key)) continue;
+      const aVal = a[key];
+      const bVal = b[key];
+      if (aVal === bVal) continue;
+      const aType = typeof aVal;
+      if (aType === typeof bVal) {
+        if (aType === 'string' || aType === 'boolean') return true;
+        if (aType === 'number' && Number.isFinite(aVal) && Number.isFinite(bVal)) return true;
+      }
+      if (stableStringify(aVal) !== stableStringify(bVal)) return true;
     }
     return false;
   }
