@@ -1369,7 +1369,8 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
       if (homogeneous) fp = 8u;
     } else if (!fp_class && !hva) {
       const uint32_t regs_needed = u32_max(1u, ceil_div(bits, 64u));
-      if (!force_stack && align_bytes >= 16u && (gp & 1u) != 0u) gp += 1u;
+      // Apple Darwin ARM64 ABI does not round NGRN up to an even register for
+      // 16-byte aligned arguments (unlike standard AAPCS64 rule C.8).
       if (aggregate && bytes > ceil_div(bits, 8u) && gp + regs_needed <= 8u && !force_stack) {
         aggregate_partial = true;
         allocation_uncertain = true;

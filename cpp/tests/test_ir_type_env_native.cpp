@@ -358,6 +358,23 @@ void test_type_lattice_and_c_parsing(void) {
   assert(parse_c_type("long double", 11u, 0u).is_unknown());
   const IrType qualified = parse_c_type("double const volatile");
   assert(qualified.kind == TypeKind::DOUBLE && qualified.bit_width == 64u);
+  const IrType d_const = parse_c_type("double const");
+  assert(d_const.kind == TypeKind::DOUBLE && d_const.bit_width == 64u);
+  const IrType c_double = parse_c_type("const double");
+  assert(c_double.kind == TypeKind::DOUBLE && c_double.bit_width == 64u);
+  const IrType f_const = parse_c_type("float const");
+  assert(f_const.kind == TypeKind::FLOAT && f_const.bit_width == 32u);
+  const IrType c_float = parse_c_type("const float");
+  assert(c_float.kind == TypeKind::FLOAT && c_float.bit_width == 32u);
+  const IrType ld_const64 = parse_c_type("long double const", 17u, 64u);
+  assert(ld_const64.kind == TypeKind::DOUBLE && ld_const64.bit_width == 64u);
+  const IrType ld_const128 = parse_c_type("long double const", 17u, 128u);
+  assert(ld_const128.kind == TypeKind::DOUBLE && ld_const128.bit_width == 128u);
+  const IrType i64_const = parse_c_type("int64_t const");
+  assert(i64_const.kind == TypeKind::INT_N && i64_const.bit_width == 64u);
+  const IrType d_const_ptr = parse_c_type("double const*");
+  assert(d_const_ptr.kind == TypeKind::PTR && d_const_ptr.ptr_depth == 1u);
+  assert(parse_c_type("doubleconst").is_unknown());
   assert(parse_c_type("unknown_opaque_ident const").is_unknown());
 
   const IrType t_vec = parse_c_type("float32x4_t");

@@ -274,6 +274,7 @@ void reset_shared_scratch_arena() {
 // Lifetime contract: pointers in g_default_decomp_session.result remain valid
 // only until the next decompile call resets g_emit_arena.
 static hex::decompiler::DecompSession g_default_decomp_session{};
+static hex::decompiler::AbiProfile g_default_abi_profile{};
 
 void clear_last_output() {
   g_default_decomp_session.result.text = nullptr;
@@ -344,6 +345,8 @@ HexStatus bind_external_arenas(
   g_loop_arena.init_fixed(g_loop_storage, sizeof(g_loop_storage));
   release_all_dynamic_decomp_leases();
   g_external_arenas_bound = true;
+  g_default_abi_profile = hex::decompiler::AbiProfile{};
+  g_default_decomp_session.abi = nullptr;
   bind_all_subsystems();
   clear_last_output();
   g_initialized = true;
@@ -387,6 +390,8 @@ HexStatus hex_engine_init(void) {
   g_loop_arena.init_fixed(g_loop_storage, sizeof(g_loop_storage));
   release_all_dynamic_decomp_leases();
   g_external_arenas_bound = false;
+  g_default_abi_profile = hex::decompiler::AbiProfile{};
+  g_default_decomp_session.abi = nullptr;
   bind_all_subsystems();
   clear_last_output();
   g_initialized = true;
@@ -487,6 +492,39 @@ static HexStatus hex_engine_decompile_arm64_core(
 
   clear_last_output();
   return (ir_st == HEX_OK) ? HEX_ERR_UNSUPPORTED : ir_st;
+}
+
+HEX_WASM_EXPORT("hex_engine_decompile_set_abi_profile")
+HexStatus hex_engine_decompile_set_abi_profile(uint32_t target_kind) {
+  ensure_initialized();
+  if (target_kind == 0u) {
+    g_default_abi_profile = hex::decompiler::AbiProfile{};
+    g_default_decomp_session.abi = nullptr;
+    return HEX_OK;
+  }
+  if (target_kind == 1u) {
+    g_default_abi_profile = hex::decompiler::AbiProfile{};
+    g_default_abi_profile.target_kind = 1u;
+    g_default_abi_profile.variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+    g_default_abi_profile.swift_abi = false;
+    g_default_decomp_session.abi = &g_default_abi_profile;
+    return HEX_OK;
+  }
+  if (target_kind == 2u) {
+    g_default_abi_profile = hex::decompiler::AbiProfile{};
+    g_default_abi_profile.target_kind = 2u;
+    g_default_abi_profile.variant = hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+    g_default_abi_profile.swift_abi = true;
+    g_default_decomp_session.abi = &g_default_abi_profile;
+    return HEX_OK;
+  }
+  return HEX_ERR_INVALID_ARG;
+}
+
+HEX_WASM_EXPORT("hex_engine_decompile_get_abi_profile")
+uint32_t hex_engine_decompile_get_abi_profile(void) {
+  ensure_initialized();
+  return g_default_decomp_session.abi ? g_default_decomp_session.abi->target_kind : 0u;
 }
 
 HEX_WASM_EXPORT("hex_engine_decompile_arm64")

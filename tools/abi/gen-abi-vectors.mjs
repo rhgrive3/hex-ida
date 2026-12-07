@@ -313,12 +313,13 @@ const structFloat5NonHFA = () => structParam({
 
 function buildVectorSpecs() {
   const specs = [];
-  const addArgs = (id, category, description, callPrototype, opts = {}) => {
+  const addArgs = (id, category, description, callPrototype, opts = {}, darwinDescription = null) => {
     specs.push({
       id,
       category,
       operation: 'classifyArguments',
       description,
+      ...(darwinDescription ? { darwinDescription } : {}),
       input: { callPrototype },
       ...(Object.keys(opts).length > 0 ? { opts } : {}),
     });
@@ -370,6 +371,8 @@ function buildVectorSpecs() {
     'basic-scalar',
     '128-bit integer skips odd x1 and allocates even-aligned pair x2..x3',
     { args: [i64(), i128(), i32()] },
+    {},
+    'Darwin ARM64 allocates 128-bit integer at odd x1..x2 without AAPCS64 C.8 even-register rounding',
   );
   addArgs(
     'basic-scalar/long-double-64',
@@ -756,6 +759,8 @@ function buildVectorSpecs() {
     'non-hfa-aggregate',
     '16B-aligned 16B aggregate after x0 skips x1 and allocates x2..x3',
     { args: [i64(), struct16B(16), i64()] },
+    {},
+    'Darwin ARM64 allocates 16B-aligned 16B aggregate after x0 at odd x1..x2 without even-register rounding',
   );
   addArgs(
     'non-hfa-aggregate/arg-24b-indirect-copy-gpr',
@@ -1005,7 +1010,7 @@ function buildFixtureDocument(targetName, plugin, specs) {
       id: spec.id,
       category: spec.category,
       operation: spec.operation,
-      description: spec.description,
+      description: (targetName === 'arm64-darwin' && spec.darwinDescription) ? spec.darwinDescription : spec.description,
       input: toPlainJsonValue(spec.input),
       ...(spec.opts ? { opts: toPlainJsonValue(spec.opts) } : {}),
       expected: executeSpec(plugin, spec),

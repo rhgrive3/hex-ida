@@ -155,6 +155,7 @@ struct SsaBuildOptions {
     uint64_t reg_mask = 0ULL;
     uint64_t ret_reg_mask = 0ULL;
     uint8_t ret_fp_bits = 0u;
+    bool ret_is_void = false;
   };
   using SsaCallArgRootFn = uint64_t (*)(void* user, uint32_t call_inst_id, uint64_t target);
   using SsaCallArgRootInfoFn = bool (*)(void* user, uint32_t call_inst_id, uint64_t target,
@@ -166,9 +167,17 @@ struct SsaBuildOptions {
   // GP (x0..x7) and FP (v0..v7) arguments alive across DCE and attach them
   // to SsaFunction::call_args[].
   bool preserve_unprototyped_call_args = false;
-  // An authoritative void declaration has no local architectural return value.
-  // Do not let unused X0/V0 residues become SSA return roots.
-  bool explicit_void_return = false;
+  // Authoritative return-bank declaration from user metadata, if any.
+  // VOID suppresses local X0/V0 return roots; GP/FP disambiguate opaque call
+  // joins in favor of the declared bank while preserving downstream mismatch
+  // validation (declared_return_bank_mismatch).
+  enum class ExplicitRetBank : uint8_t {
+    NONE = 0,
+    VOID = 1,
+    GP = 2,
+    FP = 3,
+  };
+  ExplicitRetBank explicit_ret_bank = ExplicitRetBank::NONE;
 };
 
 // Register state reaching a call, captured immediately before each OP_CALL / OP_ICALL
@@ -266,6 +275,7 @@ struct SsaFunction {
   SsaBuildOptions::SsaCallArgRootInfoFn call_arg_roots_v2 = nullptr;
   void* call_arg_roots_user = nullptr;
   bool preserve_unprototyped_call_args = false;
+  bool is_swift_abi = false;
 
   bool dominates(int32_t d, int32_t n) const {
     if (d < 0 || n < 0) return false;

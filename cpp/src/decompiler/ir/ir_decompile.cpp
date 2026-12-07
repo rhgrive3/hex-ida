@@ -155,29 +155,70 @@ static bool accesses_fp_environment(const SsaFunction& fn) {
 }
 
 // A call to a prototyped void callee defines no return value: x0 after it is
-// register residue. When every reachable RET only forwards such a call result
-// the function is void, and `return voidcall();` is not valid C. Mixed or PHI
-// merged returns stay untouched (they are not a proven void function).
+// register residue. When every reachable RET only forwards such proven void
+// call results (directly or through a shared epilogue PHI of proven void calls),
+// the function is void, and `return voidcall();` is not valid C.
 static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbiTable& table) {
+  auto is_proven_void_call = [&](uint32_t inst_id) -> bool {
+    if (inst_id >= fn.num_insts || fn.insts[inst_id].dead || fn.insts[inst_id].op != OP_CALL) {
+      return false;
+    }
+    for (uint32_t i = 0u; i < table.count; ++i) {
+      const SsaCallSite& site = table.sites[i];
+      if (site.call_inst_id == inst_id) {
+        return site.has_proto && !site.proto_inferred &&
+               site.abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
+      }
+    }
+    return false;
+  };
+
   bool any = false;
   for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
     if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
-    uint32_t v = fn.terms[b].val;
-    if (v == kNoVal) return false;
-    for (uint32_t hop = 0u; hop < 16u && v < fn.num_insts && fn.insts[v].op == OP_COPY; ++hop) {
-      v = fn.insts[v].src0;
-    }
-    if (v >= fn.num_insts || fn.insts[v].dead || fn.insts[v].op != OP_CALL) return false;
-    bool void_call = false;
-    for (uint32_t i = 0u; i < table.count; ++i) {
-      const SsaCallSite& site = table.sites[i];
-      if (site.call_inst_id == v) {
-        void_call = site.has_proto && !site.proto_inferred &&
-                    site.abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
-        break;
+    const uint32_t root = fn.terms[b].val;
+    if (root == kNoVal || root >= fn.num_insts) return false;
+
+    uint32_t walk[64] = {root};
+    uint32_t count = 1u;
+    bool saw_void_leaf = false;
+    for (uint32_t j = 0u; j < count; ++j) {
+      const uint32_t id = walk[j];
+      if (id >= fn.num_insts || fn.insts[id].dead) return false;
+      const IrInst& ins = fn.insts[id];
+      auto push = [&](uint32_t next) -> bool {
+        if (next >= fn.num_insts) return false;
+        for (uint32_t s = 0u; s < count; ++s) {
+          if (walk[s] == next) return true;
+        }
+        if (count == 64u) return false;
+        walk[count++] = next;
+        return true;
+      };
+      if (ins.op == OP_COPY) {
+        if (!push(ins.src0)) return false;
+        continue;
       }
+      if (ins.op == OP_PHI) {
+        if (!fn.phi_args || ins.phi_cnt == 0u ||
+            ins.phi_off > fn.num_phi_args ||
+            ins.phi_cnt > fn.num_phi_args - ins.phi_off) {
+          return false;
+        }
+        bool any_reachable_arm = false;
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          const PhiArg& arm = fn.phi_args[ins.phi_off + k];
+          if (arm.pred_blk >= fn.num_blocks || !fn.cfg.reachable_mask[arm.pred_blk]) continue;
+          any_reachable_arm = true;
+          if (!push(arm.val)) return false;
+        }
+        if (!any_reachable_arm) return false;
+        continue;
+      }
+      if (!is_proven_void_call(id)) return false;
+      saw_void_leaf = true;
     }
-    if (!void_call) return false;
+    if (!saw_void_leaf) return false;
     any = true;
   }
   return any;
@@ -240,16 +281,23 @@ static bool resolve_call_arg_roots_v2(void* user,
     out->reg_mask = gp_bits | fp_bits;
   }
 
+  const bool ret_kind_allows_aggregate =
+      mat.ret.kind == hex::decomp::ir::CallReturnKind::HFA_HVA ||
+      mat.ret.kind == hex::decomp::ir::CallReturnKind::SWIFT_MULTI;
   if (proto.has_return && !proto.caller_inferred && !mat.uses_x8_sret &&
-      !mat.ret.is_aggregate &&
+      !mat.ret.partial &&
+      (!mat.ret.is_aggregate || ret_kind_allows_aggregate) &&
       mat.ret.kind != hex::decomp::ir::CallReturnKind::UNKNOWN &&
       mat.ret.kind != hex::decomp::ir::CallReturnKind::SRET_X8) {
     out->ret_proto_known = true;
+    out->ret_is_void = (mat.ret.kind == hex::decomp::ir::CallReturnKind::VOID);
     if (mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR2 &&
         mat.ret.reg_count == 2u &&
+        mat.ret.regs[0].bank == hex::abi::RegBank::GP &&
         mat.ret.regs[1].bank == hex::abi::RegBank::GP &&
+        mat.ret.regs[0].index == 0u &&
         mat.ret.regs[1].index == 1u) {
-      out->ret_reg_mask |= (1ULL << 1u);
+      out->ret_reg_mask |= (1ULL << 0u) | (1ULL << 1u);
     } else if (mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR1 &&
                mat.ret.reg_count >= 1u &&
                mat.ret.regs[0].bank == hex::abi::RegBank::GP) {
@@ -288,8 +336,207 @@ static uint32_t cstr_len_bounded(const char* s, uint32_t cap) {
 // A sibling branch has no local RET/SSA result, but it forwards the
 // callee's return registers. Recover that shape only from a known ABI,
 // not from pre-branch x0, from the branch encoding, or from a symbol name.
-static CType tail_return_type(const IrV2Inputs& in, const SsaCallSite& site) {
-  if (!site.has_proto || !in.protos || !in.protos->resolve) return CType::unknown();
+enum KnownRuntimeKind : uint8_t {
+  KR_VOID = 0u,
+  KR_PTR = 1u,
+  KR_I32 = 2u,
+  KR_U32 = 3u,
+  KR_U64 = 4u,
+};
+
+static hex::abi::TypeDesc make_known_runtime_type(KnownRuntimeKind k) {
+  hex::abi::TypeDesc t{};
+  switch (k) {
+    case KR_VOID:
+      t.type_name = "void";
+      t.is_void = true;
+      break;
+    case KR_PTR:
+      t.type_name = "void *";
+      t.bits = 64u;
+      t.bytes = 8u;
+      t.is_pointer = hex::abi::TriBool::TRUE_VAL;
+      break;
+    case KR_I32:
+      t.type_name = "int";
+      t.bits = 32u;
+      t.bytes = 4u;
+      t.is_signed = hex::abi::TriBool::TRUE_VAL;
+      break;
+    case KR_U32:
+      t.type_name = "uint32_t";
+      t.bits = 32u;
+      t.bytes = 4u;
+      t.is_signed = hex::abi::TriBool::FALSE_VAL;
+      break;
+    case KR_U64:
+      t.type_name = "uint64_t";
+      t.bits = 64u;
+      t.bytes = 8u;
+      t.is_signed = hex::abi::TriBool::FALSE_VAL;
+      break;
+  }
+  return t;
+}
+
+static bool resolve_known_runtime_proto(const char* sym,
+                                        uint32_t len,
+                                        hex::abi::CallPrototype* out,
+                                        hex::abi::TypeDesc* arg_buf,
+                                        uint32_t max_args) {
+  if (!sym || sym[0] == '\0' || !out) return false;
+  uint32_t n = 0u;
+  if (len > 0u) {
+    while (n < len && sym[n] != '\0') ++n;
+  } else {
+    while (n < kIrSymbolCap && sym[n] != '\0') ++n;
+  }
+  uint32_t start = 0u;
+  auto has_pfx = [&](const char* pfx, uint32_t plen) -> bool {
+    if (start + plen > n) return false;
+    for (uint32_t i = 0u; i < plen; ++i) {
+      if (sym[start + i] != pfx[i]) return false;
+    }
+    return true;
+  };
+  if (has_pfx("sym.imp.", 8u)) start += 8u;
+  else if (has_pfx("imp.", 4u)) start += 4u;
+  else if (has_pfx("plt.", 4u)) start += 4u;
+  else if (has_pfx("__imp_", 6u)) start += 6u;
+  else if (has_pfx("j_", 2u)) start += 2u;
+
+  uint32_t end = start;
+  while (end < n && sym[end] != '@') ++end;
+
+  auto fill = [&](uint8_t argc, const KnownRuntimeKind* args, KnownRuntimeKind ret) -> bool {
+    if (argc > max_args || (argc > 0u && !arg_buf)) return false;
+    *out = hex::abi::CallPrototype{};
+    out->has_args = true;
+    out->arg_count = argc;
+    out->variadic = false;
+    out->fixed_param_count = -1;
+    for (uint8_t i = 0u; i < argc; ++i) {
+      arg_buf[i] = make_known_runtime_type(args[i]);
+    }
+    out->args = (argc > 0u) ? arg_buf : nullptr;
+    out->has_return = true;
+    out->ret = make_known_runtime_type(ret);
+    out->caller_inferred = false;
+    return true;
+  };
+
+  // Check _Exit / __Exit before stripping underscores so plain "Exit" never matches.
+  if ((end - start == 5u && sym[start] == '_' && sym[start + 1u] == 'E' &&
+       sym[start + 2u] == 'x' && sym[start + 3u] == 'i' && sym[start + 4u] == 't') ||
+      (end - start == 6u && sym[start] == '_' && sym[start + 1u] == '_' &&
+       sym[start + 2u] == 'E' && sym[start + 3u] == 'x' &&
+       sym[start + 4u] == 'i' && sym[start + 5u] == 't')) {
+    const KnownRuntimeKind a[1] = {KR_I32};
+    return fill(1u, a, KR_VOID);
+  }
+
+  while (start < end && sym[start] == '_') ++start;
+  const uint32_t slen = end - start;
+  if (slen == 0u) return false;
+
+  struct KnownRuntimeEntry {
+    const char* name;
+    uint8_t argc;
+    KnownRuntimeKind ret;
+    KnownRuntimeKind args[4];
+  };
+  static const KnownRuntimeEntry kTable[] = {
+      // Standard non-variadic noreturn runtimes
+      {"stack_chk_fail", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
+      {"chk_fail", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
+      {"abort", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
+      {"Unwind_Resume", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"assert_rtn", 4u, KR_VOID, {KR_PTR, KR_PTR, KR_I32, KR_PTR}},
+      {"assert_fail", 4u, KR_VOID, {KR_PTR, KR_PTR, KR_U32, KR_PTR}},
+      {"exit", 1u, KR_VOID, {KR_I32, KR_VOID, KR_VOID, KR_VOID}},
+      {"quick_exit", 1u, KR_VOID, {KR_I32, KR_VOID, KR_VOID, KR_VOID}},
+      {"thrd_exit", 1u, KR_VOID, {KR_I32, KR_VOID, KR_VOID, KR_VOID}},
+      {"pthread_exit", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"cxa_throw", 3u, KR_VOID, {KR_PTR, KR_PTR, KR_PTR, KR_VOID}},
+      {"cxa_rethrow", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
+      {"cxa_pure_virtual", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
+      {"cxa_deleted_virtual", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
+      {"cxa_bad_cast", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
+      {"cxa_bad_typeid", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
+      {"cxa_throw_bad_array_new_length", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
+      {"ZSt9terminatev", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
+      {"objc_exception_throw", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"objc_exception_rethrow", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
+      // Standard fixed-ABI ObjC / C / C++ memory & ARC runtimes
+      {"objc_release", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"objc_destroyWeak", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"objc_storeStrong", 2u, KR_VOID, {KR_PTR, KR_PTR, KR_VOID, KR_VOID}},
+      {"objc_copyWeak", 2u, KR_VOID, {KR_PTR, KR_PTR, KR_VOID, KR_VOID}},
+      {"objc_moveWeak", 2u, KR_VOID, {KR_PTR, KR_PTR, KR_VOID, KR_VOID}},
+      {"objc_retain", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"objc_autorelease", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"objc_autoreleaseReturnValue", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"objc_retainAutoreleasedReturnValue", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"objc_retainAutorelease", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"objc_retainAutoreleaseReturnValue", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"objc_loadWeakRetained", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"objc_storeWeak", 2u, KR_PTR, {KR_PTR, KR_PTR, KR_VOID, KR_VOID}},
+      {"free", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"ZdlPv", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"ZdaPv", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
+      {"ZdlPvm", 2u, KR_VOID, {KR_PTR, KR_U64, KR_VOID, KR_VOID}},
+      {"ZdaPvm", 2u, KR_VOID, {KR_PTR, KR_U64, KR_VOID, KR_VOID}},
+  };
+  for (const KnownRuntimeEntry& e : kTable) {
+    uint32_t i = 0u;
+    while (i < slen && e.name[i] != '\0' && sym[start + i] == e.name[i]) ++i;
+    if (i == slen && e.name[i] == '\0') {
+      return fill(e.argc, e.args, e.ret);
+    }
+  }
+  return false;
+}
+
+static const char* find_til_addr_sym(const TilSymbolTable* til, uint64_t addr, uint32_t* out_len);
+
+struct EffectiveProtoCtx {
+  const IrV2Inputs* in = nullptr;
+  hex::abi::TypeDesc arg_buf[4]{};
+};
+
+static bool resolve_effective_call_proto(void* user,
+                                         uint64_t target,
+                                         uint32_t call_inst_id,
+                                         hex::abi::CallPrototype* out) {
+  auto* ctx = static_cast<EffectiveProtoCtx*>(user);
+  if (!ctx || !ctx->in || !out) return false;
+  const IrV2Inputs* inp = ctx->in;
+  if (inp->protos && inp->protos->resolve &&
+      inp->protos->resolve(inp->protos->user, target, call_inst_id, out)) {
+    return true;
+  }
+  if (target == 0ULL) return false;
+  if (inp->callee_name) {
+    uint32_t len = 0u;
+    const char* s = inp->callee_name(inp->callee_name_user, target, &len);
+    if (s && resolve_known_runtime_proto(s, len, out, ctx->arg_buf, 4u)) return true;
+  }
+  if (inp->user_ctx) {
+    const char* s = inp->user_ctx->lookup_name(target);
+    if (s && resolve_known_runtime_proto(s, 0u, out, ctx->arg_buf, 4u)) return true;
+  }
+  if (inp->til_syms) {
+    uint32_t len = 0u;
+    const char* s = find_til_addr_sym(inp->til_syms, target, &len);
+    if (s && resolve_known_runtime_proto(s, len, out, ctx->arg_buf, 4u)) return true;
+  }
+  return false;
+}
+
+static CType tail_return_type(const IrV2Inputs& in,
+                              const SsaCallProtoLookup* effective_protos,
+                              const SsaCallSite& site) {
+  if (!site.has_proto || !effective_protos || !effective_protos->resolve) return CType::unknown();
   if (in.user_ctx) {
     // A caller-inferred prototype can help retain argument registers, but
     // does not prove which return registers a sibling branch forwards.
@@ -300,7 +547,7 @@ static CType tail_return_type(const IrV2Inputs& in, const SsaCallSite& site) {
     }
   }
   hex::abi::CallPrototype proto{};
-  if (!in.protos->resolve(in.protos->user, site.target, site.call_inst_id, &proto) ||
+  if (!effective_protos->resolve(effective_protos->user, site.target, site.call_inst_id, &proto) ||
       !proto.has_return) return CType::unknown();
 
   hex::abi::ClassifiedReturn ret{};
@@ -336,6 +583,25 @@ static uint16_t arm64_long_double_bits(hex::abi::Arm64AbiVariant abi) {
   }
   // Unknown ABI: do not infer a long-double width without a known layout.
   return 0u;
+}
+
+static SsaBuildOptions::ExplicitRetBank user_explicit_ret_bank(
+    const hex::decompiler::UserDecompileContext* ctx, hex::abi::Arm64AbiVariant abi) {
+  if (user_declares_void_return(ctx)) return SsaBuildOptions::ExplicitRetBank::VOID;
+  if (!ctx || !ctx->has_ret_type()) return SsaBuildOptions::ExplicitRetBank::NONE;
+  const IrType declared = parse_c_type(ctx->ret_type, ctx->ret_type_len, arm64_long_double_bits(abi));
+  if (declared.ptr_depth != 0u || declared.kind == TypeKind::PTR) {
+    return SsaBuildOptions::ExplicitRetBank::GP;
+  }
+  if ((declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE) &&
+      (declared.bit_width == 32u || declared.bit_width == 64u)) {
+    return SsaBuildOptions::ExplicitRetBank::FP;
+  }
+  if ((declared.kind == TypeKind::INT_N || declared.kind == TypeKind::UINT_N) &&
+      declared.bit_width > 0u && declared.bit_width <= 64u) {
+    return SsaBuildOptions::ExplicitRetBank::GP;
+  }
+  return SsaBuildOptions::ExplicitRetBank::NONE;
 }
 
 static bool explicit_tail_return_matches(
@@ -525,16 +791,23 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   if (!consume_stage_budget(in.budget, in.word_count, out)) return HEX_ERR_RESOURCE_LIMIT;
 
   // (1) Build & optimize ARM64 SSA IR with W3a call_arg_roots callback.
+  EffectiveProtoCtx effective_proto_ctx{};
+  effective_proto_ctx.in = &in;
+  SsaCallProtoLookup effective_protos{};
+  effective_protos.resolve = resolve_effective_call_proto;
+  effective_protos.user = &effective_proto_ctx;
+
   CallArgRootCtx root_ctx{};
   root_ctx.abi_variant = in.abi_variant;
-  root_ctx.protos = in.protos;
+  root_ctx.protos = &effective_protos;
 
   SsaBuildOptions ssa_opts{};
   ssa_opts.darwin_abi = (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
                          in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
-  ssa_opts.is_swift_abi = in.swift_abi;
+  ssa_opts.is_swift_abi =
+      in.swift_abi || (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
   ssa_opts.run_optimize = true;
-  ssa_opts.explicit_void_return = user_declares_void_return(in.user_ctx);
+  ssa_opts.explicit_ret_bank = user_explicit_ret_bank(in.user_ctx, in.abi_variant);
   ssa_opts.preserve_unprototyped_call_args = true;
   ssa_opts.call_arg_roots = resolve_call_arg_roots;
   ssa_opts.call_arg_roots_v2 = resolve_call_arg_roots_v2;
@@ -634,7 +907,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   // (2) Materialize caller-side call ABI bindings.
   SsaCallAbiTable table{};
   const HexStatus abi_st =
-      materialize_ssa_call_sites(fn, in.abi_variant, in.protos, scratch_arena, &table);
+      materialize_ssa_call_sites(fn, in.abi_variant, &effective_protos, scratch_arena, &table);
   if (abi_st != HEX_OK) {
     out->status = abi_st;
     out->failed_stage = (abi_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
@@ -655,12 +928,33 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     fn.ret_width = 0u;
     for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
       if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
-      uint32_t v = fn.terms[b].val;
+      const uint32_t root = fn.terms[b].val;
       fn.terms[b].val = kNoVal;
-      for (uint32_t hop = 0u; hop < 16u && v < fn.num_insts; ++hop) {
-        if (fn.insts[v].use_count > 0u) --fn.insts[v].use_count;
-        if (fn.insts[v].op != OP_COPY) break;
-        v = fn.insts[v].src0;
+      if (root >= fn.num_insts) continue;
+      uint32_t drop_work[64] = {root};
+      uint32_t drop_cnt = 1u;
+      for (uint32_t j = 0u; j < drop_cnt; ++j) {
+        const uint32_t id = drop_work[j];
+        if (id >= fn.num_insts) continue;
+        IrInst& ins = fn.insts[id];
+        if (ins.use_count > 0u) --ins.use_count;
+        if (ins.use_count != 0u || ins.dead != 0u) continue;
+        if (ins.op == OP_COPY) {
+          ins.dead = 1u;
+          if (ins.src0 < fn.num_insts && drop_cnt < 64u) {
+            drop_work[drop_cnt++] = ins.src0;
+          }
+        } else if (ins.op == OP_PHI) {
+          ins.dead = 1u;
+          if (fn.phi_args && ins.phi_cnt > 0u &&
+              ins.phi_off <= fn.num_phi_args &&
+              ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+            for (uint32_t k = 0u; k < ins.phi_cnt && drop_cnt < 64u; ++k) {
+              const uint32_t arm_val = fn.phi_args[ins.phi_off + k].val;
+              if (arm_val < fn.num_insts) drop_work[drop_cnt++] = arm_val;
+            }
+          }
+        }
       }
     }
   }
@@ -905,7 +1199,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
 
   IrCBackendConfig backend_cfg{};
-  backend_cfg.naming.is_swift_abi = in.swift_abi;
+  backend_cfg.naming.is_swift_abi = ssa_opts.is_swift_abi;
   backend_cfg.naming.default_func_name = in.name;
   backend_cfg.naming.default_func_name_len =
       (in.name && in.name_len == 0u) ? cstr_len_bounded(in.name, kIrSymbolCap) : in.name_len;
@@ -980,7 +1274,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     const SsaCallSite& site = table.sites[i];
     const IrInst& call = fn.insts[site.call_inst_id];
     if (call.op != OP_TAILCALL || !fn.cfg.reachable_mask[call.block]) continue;
-    const CType type = tail_return_type(in, site);
+    const CType type = tail_return_type(in, &effective_protos, site);
     if (!type.is_known() ||
         (explicit_return && !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant))) {
       unproven_tail_return = true;

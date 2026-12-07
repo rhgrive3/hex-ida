@@ -360,7 +360,7 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
       if (c.homogeneous) fp = 8;
     } else {
       const regsNeeded = Math.max(1, Math.ceil(c.bits / 64));
-      if (!forceStack && c.alignmentBytes >= 16 && (gp & 1) !== 0) gp += 1;
+      // Apple Darwin ARM64 ABI does not round NGRN up to an even register for 16B alignment.
       // A padded aggregate needs a physical lane proof that differs from its
       // logical bit width.  Do not publish an invented register split until a
       // dedicated register-padding representation exists; the stack path

@@ -942,6 +942,50 @@ void test_ir_call_abi_materialization() {
   }
 }
 
+
+void test_darwin_int128_odd_gp_vs_aapcs64_even_gp() {
+  hex::abi::TypeDesc args[3] = {};
+  args[0].type_name = "int64_t";
+  args[0].bits = 64u;
+  args[0].bytes = 8u;
+  args[0].is_signed = hex::abi::TriBool::TRUE_VAL;
+  args[1].type_name = "__int128";
+  args[1].bits = 128u;
+  args[1].bytes = 16u;
+  args[1].alignment = 16u;
+  args[1].is_signed = hex::abi::TriBool::TRUE_VAL;
+  args[2].type_name = "int32_t";
+  args[2].bits = 32u;
+  args[2].bytes = 4u;
+  args[2].is_signed = hex::abi::TriBool::TRUE_VAL;
+
+  hex::abi::CallPrototype proto{};
+  proto.has_args = true;
+  proto.args = args;
+  proto.arg_count = 3u;
+  proto.fixed_param_count = -1;
+
+  // Positive (Darwin ARM64): Apple ABI allows odd start x1, x2 for __int128.
+  hex::abi::ClassifiedCallArgs ca_darwin{};
+  hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto, ca_darwin);
+  assert(!ca_darwin.partial && ca_darwin.arg_count == 3u);
+  assert(ca_darwin.args[0].reg_count == 1u && ca_darwin.args[0].regs[0].index == 0u);
+  assert(ca_darwin.args[1].reg_count == 2u &&
+         ca_darwin.args[1].regs[0].index == 1u &&
+         ca_darwin.args[1].regs[1].index == 2u);
+  assert(ca_darwin.args[2].reg_count == 1u && ca_darwin.args[2].regs[0].index == 3u);
+
+  // Contrast (AAPCS64): rule C.8 rounds NGRN up to even x2, x3 for 16B natural alignment.
+  hex::abi::ClassifiedCallArgs ca_aapcs{};
+  hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::AAPCS64, proto, ca_aapcs);
+  assert(!ca_aapcs.partial && ca_aapcs.arg_count == 3u);
+  assert(ca_aapcs.args[0].reg_count == 1u && ca_aapcs.args[0].regs[0].index == 0u);
+  assert(ca_aapcs.args[1].reg_count == 2u &&
+         ca_aapcs.args[1].regs[0].index == 2u &&
+         ca_aapcs.args[1].regs[1].index == 3u);
+  assert(ca_aapcs.args[2].reg_count == 1u && ca_aapcs.args[2].regs[0].index == 4u);
+}
+
 }  // namespace
 
 int main() {
@@ -960,6 +1004,7 @@ int main() {
   test_swift_multi_value_abi();
   test_scanner_v1_invariance_and_v2();
   test_ir_call_abi_materialization();
+  test_darwin_int128_odd_gp_vs_aapcs64_even_gp();
 
   std::printf("[PASS] test_arm64_abi_classifier_native: %u/83 AAPCS64 + %u/83 Darwin (%u/166 total), v2(56B+TRUNCATED), ir_call_abi\n",
               aapcs_passed, darwin_passed, aapcs_passed + darwin_passed);

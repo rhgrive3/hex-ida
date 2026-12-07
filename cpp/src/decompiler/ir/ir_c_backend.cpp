@@ -728,7 +728,10 @@ struct LoweringCtx {
       uint32_t num = vec ? (sl - kSlotV0) : (sl - kSlotX0);
       if (num >= 10u) nb[n++] = static_cast<char>('0' + num / 10u);
       nb[n++] = static_cast<char>('0' + num % 10u);
-      return builder->make_var(builder->clone_str(hex::StringView(nb, n)), ty, addr, blk);
+      // in_x*/saved_x* are always declared uint64_t and in_v*/saved_v* double
+      // (Stage 6); match the AST reference type to the C declaration type.
+      const CType decl_ty = vec ? CType::f(64u) : CType::u(64u);
+      return builder->make_var(builder->clone_str(hex::StringView(nb, n)), decl_ty, addr, blk);
     }
     if ((insts[idx].reg_class == REG_CLASS_FLAGS && (!materialized || materialized[idx] == 0u)) ||
         insts[idx].reg_class == REG_CLASS_MEM) {
@@ -751,6 +754,40 @@ struct LoweringCtx {
     CExpr* cast = builder->make_cast(target, value, addr, blk);
     if (cast) cast->flags |= kCExprFlagKeepCast;
     return cast;
+  }
+
+  // Insert explicit C11-compliant ptr <-> GP-int casts when an assignment,
+  // return, or self-call argument bridges a pointer and an integer type.
+  CExpr* coerce_assign_rhs(const CType& dst_ty, CExpr* rhs, uint64_t addr, uint32_t blk) const {
+    if (!rhs || !dst_ty.is_known() || !rhs->type.is_known()) return rhs;
+    const bool dst_ptr = (dst_ty.ptr_depth > 0u || dst_ty.kind == CTYPE_PTR);
+    const bool rhs_ptr = (rhs->type.ptr_depth > 0u || rhs->type.kind == CTYPE_PTR);
+    const bool dst_int = (!dst_ptr && (dst_ty.kind == CTYPE_INT || dst_ty.kind == CTYPE_UINT) &&
+                          dst_ty.width_bits > 0u && dst_ty.width_bits <= 64u);
+    const bool rhs_int = (!rhs_ptr &&
+                          ((rhs->type.kind == CTYPE_BOOL) ||
+                           ((rhs->type.kind == CTYPE_INT || rhs->type.kind == CTYPE_UINT) &&
+                            rhs->type.width_bits <= 64u)));
+    if (dst_ptr && rhs_int && !(rhs->kind == CEXPR_CONST_INT && rhs->int_val == 0ULL)) {
+      if (rhs->type.kind == CTYPE_INT && rhs->type.width_bits > 0u && rhs->type.width_bits < 64u) {
+        // Zero-extend narrow signed integers to match AArch64 W-register semantics
+        // instead of C11 sign-extending (uint64_t)(int32_t)rhs.
+        rhs = required_cast(CType::u(rhs->type.width_bits), rhs, addr, blk);
+      }
+      if (rhs && (rhs->type.kind == CTYPE_BOOL ||
+                  (rhs->type.width_bits > 0u && rhs->type.width_bits < 64u))) {
+        rhs = required_cast(CType::u(64u), rhs, addr, blk);
+      }
+      return required_cast(dst_ty, rhs, addr, blk);
+    }
+    if (dst_int && rhs_ptr) {
+      CExpr* bits = integer_register_bits(rhs, addr, blk);
+      if (dst_ty.kind == CTYPE_UINT && dst_ty.width_bits == 64u) {
+        return bits;
+      }
+      return required_cast(dst_ty, bits, addr, blk);
+    }
+    return rhs;
   }
 
   bool is_resolved_clobber(uint32_t id) const {
@@ -6220,11 +6257,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               builder.make_var(ret_nm, rp.call_ret_type, ins.pc, b),
               builder.clone_str(hex::StringView(fnb, 2u)), false, fty, ins.pc, b);
           if (hva_v128) fld = builder.make_bit_cast(rp.elem_type, fld, ins.pc, b);
+          CExpr* piece_lhs = lctx.make_var_for_inst(pid, ins.pc, b);
+          if (piece_lhs) fld = lctx.coerce_assign_rhs(piece_lhs->type, fld, ins.pc, b);
           blk_stmts[b][blk_stmt_written[b]++] = builder.make_assign(
-              lctx.make_var_for_inst(pid, ins.pc, b), fld, CASSIGN_EQ, ins.pc, b);
+              piece_lhs, fld, CASSIGN_EQ, ins.pc, b);
         }
       } else if (materialized[i] != 0u && use_counts[i] > 0u) {
         CExpr* lhs = lctx.make_var_for_inst(i, ins.pc, b);
+        if (lhs) call_e = lctx.coerce_assign_rhs(lhs->type, call_e, ins.pc, b);
         stmt = builder.make_assign(lhs, call_e, CASSIGN_EQ, ins.pc, b);
       } else {
         stmt = builder.make_expr_stmt(call_e, ins.pc, b);
@@ -6260,6 +6300,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     } else if (materialized[i] != 0u && ins.op != OP_PARAM && ins.op != OP_CALLEE_SAVED && ins.op != OP_PHI && ins.op != OP_CALL_CLOBBER) {
       CExpr* lhs = lctx.make_var_for_inst(i, ins.pc, b);
       CExpr* rhs = lctx.build_inst_rhs(i, 0u);
+      if (lhs) rhs = lctx.coerce_assign_rhs(lhs->type, rhs, ins.pc, b);
       stmt = builder.make_assign(lhs, rhs, CASSIGN_EQ, ins.pc, b);
     }
 
@@ -6313,6 +6354,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           // within this function led the value to be rendered as a pointer.
           const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
           value = lctx.required_cast(ret_ty, lctx.required_cast(uptr_ty, value, term.pc, b), term.pc, b);
+        } else if ((ret_ty.ptr_depth > 0u || ret_ty.kind == CTYPE_PTR) && value) {
+          value = lctx.coerce_assign_rhs(ret_ty, value, term.pc, b);
         }
         sblocks[b].ret_expr = value;
       }
@@ -6603,22 +6646,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             return lctx.required_cast(lhs_ty, lctx.vec_u128_operand(val_id, pc, stmt_blk, 0u), pc, stmt_blk);
           }
           CExpr* rhs = lctx.build_val_expr(val_id, 0u);
-          if (!rhs) return rhs;
-          const bool lhs_ptr = (lhs_ty.ptr_depth > 0u || lhs_ty.kind == CTYPE_PTR);
-          const bool rhs_ptr = (rhs->type.ptr_depth > 0u || rhs->type.kind == CTYPE_PTR);
-          const bool lhs_int = (!lhs_ptr && (lhs_ty.kind == CTYPE_INT || lhs_ty.kind == CTYPE_UINT) &&
-                                lhs_ty.width_bits > 0u && lhs_ty.width_bits <= 64u);
-          const bool rhs_int = (!rhs_ptr && (rhs->type.kind == CTYPE_INT || rhs->type.kind == CTYPE_UINT));
-          if (lhs_ptr && rhs_int && !(rhs->kind == CEXPR_CONST_INT && rhs->int_val == 0ULL)) {
-            if (rhs->type.width_bits > 0u && rhs->type.width_bits < 64u) {
-              rhs = lctx.required_cast(CType::u(64u), rhs, pc, stmt_blk);
-            }
-            return lctx.required_cast(lhs_ty, rhs, pc, stmt_blk);
-          }
-          if (lhs_int && rhs_ptr) {
-            return lctx.required_cast(lhs_ty, lctx.integer_register_bits(rhs, pc, stmt_blk), pc, stmt_blk);
-          }
-          return rhs;
+          return lctx.coerce_assign_rhs(lhs_ty, rhs, pc, stmt_blk);
         };
         if (!conflict) {
           for (uint32_t k = 0u; k < n; ++k) {
@@ -7202,6 +7230,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
       params = np;
       pi = w;
+    }
+  }
+
+  // Coerce self-recursive call arguments against finalized parameter types so
+  // GP integer <-> pointer mismatches never rely on implicit C int-conversion.
+  if (self_calls && self_call_count > 0u && params && pi > 0u) {
+    for (uint32_t c = 0u; c < self_call_count; ++c) {
+      CExpr* ce = self_calls[c].call_expr;
+      if (!ce || !ce->args) continue;
+      const uint32_t lim = (ce->arg_count < pi) ? ce->arg_count : pi;
+      for (uint32_t k = 0u; k < lim; ++k) {
+        if (!ce->args[k]) continue;
+        ce->args[k] = lctx.coerce_assign_rhs(params[k].type, ce->args[k], ce->source_addr, ce->source_block);
+      }
     }
   }
 

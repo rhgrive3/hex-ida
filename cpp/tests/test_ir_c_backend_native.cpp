@@ -3205,6 +3205,542 @@ static void test_deep_diamond_cexpr_dag_no_hang() {
   CHECK(pr.text_len > 0u);
 }
 
+
+static void test_callee_saved_in_x_decl_type_and_typed_icall_coercion() {
+  // Positive A & B: OP_CALLEE_SAVED(x20) inferred as PTR must still have AST
+  // type uint64_t (matching its `uint64_t in_x20` parameter declaration), so
+  // typed indirect calls synthesize `uint64_t` (not `void*`) for its param,
+  // and returning it from a `void*` function inserts `(void*)in_x20`.
+  {
+    MiniIrBuilder b;
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    uint64_t addr = 0x1000ULL;
+
+    const uint32_t fn_ptr = b.param(reg_slot_gp(0u), 64u, 0x1000ULL);
+    const uint32_t cs20 = b.add(OP_CALLEE_SAVED, 64u, kNoVal, kNoVal, kNoVal, 0ULL, 0x1004ULL);
+    b.insts[cs20].slot = reg_slot_gp(20u);
+    const uint32_t cs19 = b.add(OP_CALLEE_SAVED, 64u, kNoVal, kNoVal, kNoVal, 0ULL, 0x1008ULL);
+    b.insts[cs19].slot = reg_slot_gp(19u);
+    // Indirect call passing cs20, cs19; return cs20 as void*.
+    const uint32_t icall = b.add(OP_ICALL, 64u, fn_ptr, kNoVal, kNoVal, 0ULL, 0x100CULL);
+    b.insts[icall].call_arg_off = 0u;
+    b.insts[icall].call_arg_cnt = 2u;
+    uint32_t call_args[2] = {cs20, cs19};
+    term.val = cs20;
+    term.pc = 0x1010ULL;
+
+    uint32_t count = b.count;
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrTypeMap tmap{};
+    tmap.types = hex::arena_alloc_zeroed<IrType>(arena, count);
+    tmap.value_count = count;
+    tmap.sources = hex::arena_alloc_zeroed<TypeSource>(arena, count);
+    CHECK(tmap.sources != nullptr);
+    CHECK(tmap.types != nullptr);
+    tmap.types[cs20] = IrType::ptr(1u);
+    tmap.types[cs19] = IrType::uint_n(64u);
+
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &count;
+    in.inst_cap = 128u;
+    in.call_args = call_args;
+    in.call_arg_count = 2u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &addr;
+    in.types = &tmap;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.default_func_name = "sub_1000";
+    cfg.naming.default_func_name_len = 8u;
+    cfg.naming.func_addr = 0x1000ULL;
+    cfg.ret_type = CType::ptr_to(CType::void_t());
+    cfg.printer.emit_function_header = true;
+    cfg.printer.emit_stdint_header = true;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.printed.text != nullptr);
+    const char* txt = res.printed.text;
+    CHECK(std::strstr(txt, "uint64_t in_x20") != nullptr);
+    CHECK(std::strstr(txt, "(*)(uint64_t, uint64_t)") != nullptr);
+    CHECK(std::strstr(txt, "(*)(void*, uint64_t)") == nullptr);
+    CHECK(std::strstr(txt, "return (void*)in_x20;") != nullptr);
+  }
+
+  // Negative: OP_CALLEE_SAVED(v8) keeps double declaration & reference type.
+  {
+    MiniIrBuilder b;
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    uint64_t addr = 0x1000ULL;
+
+    const uint32_t cs_v8 = b.add(OP_CALLEE_SAVED, 64u, kNoVal, kNoVal, kNoVal, 0ULL, 0x1004ULL);
+    b.insts[cs_v8].slot = reg_slot_vec(8u);
+    b.insts[cs_v8].reg_class = REG_CLASS_VEC;
+    term.val = cs_v8;
+    term.pc = 0x1008ULL;
+
+    uint32_t count = b.count;
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &count;
+    in.inst_cap = 128u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &addr;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.default_func_name = "sub_1000";
+    cfg.naming.default_func_name_len = 8u;
+    cfg.naming.func_addr = 0x1000ULL;
+    cfg.ret_type = CType::f(64u);
+    cfg.printer.emit_function_header = true;
+    cfg.printer.emit_stdint_header = true;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.printed.text != nullptr);
+    CHECK(std::strstr(res.printed.text, "double in_v8") != nullptr);
+    CHECK(std::strstr(res.printed.text, "(void*)in_v8") == nullptr);
+  }
+}
+
+static void test_stage4a_assign_ptr_int_coercion_positive_and_negative() {
+  // Positive A: Stage 4a materialized assignment where LHS is void* and RHS is
+  // a 32-bit uint32_t expression must zero-extend to uint64_t and cast to void*.
+  {
+    MiniIrBuilder b;
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    uint64_t addr = 0x2000ULL;
+
+    const uint32_t p0 = b.param(reg_slot_gp(0u), 32u, 0x2000ULL);
+    const uint32_t c5 = b.konst(5ULL, 32u, 0x2004ULL);
+    const uint32_t diff = b.add(OP_SUB, 32u, p0, c5, kNoVal, 0ULL, 0x2008ULL);
+    // Use diff twice so Stage 3 materializes it into a Stage 4a assignment.
+    const uint32_t ld1 = b.add(OP_LOAD, 64u, diff, kNoVal, kNoVal, 0ULL, 0x200CULL);
+    b.insts[ld1].mem_bytes = 8u;
+    const uint32_t ld2 = b.add(OP_LOAD, 64u, diff, kNoVal, kNoVal, 0ULL, 0x2010ULL);
+    b.insts[ld2].mem_bytes = 8u;
+    const uint32_t sum = b.add(OP_ADD, 64u, ld1, ld2, kNoVal, 0ULL, 0x2014ULL);
+    term.val = sum;
+    term.pc = 0x2018ULL;
+
+    uint32_t count = b.count;
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrTypeMap tmap{};
+    tmap.types = hex::arena_alloc_zeroed<IrType>(arena, count);
+    tmap.value_count = count;
+    tmap.sources = hex::arena_alloc_zeroed<TypeSource>(arena, count);
+    CHECK(tmap.sources != nullptr);
+    CHECK(tmap.types != nullptr);
+    tmap.types[p0] = IrType::uint_n(32u);
+    tmap.types[diff] = IrType::ptr(1u);
+    tmap.types[ld1] = IrType::uint_n(64u);
+    tmap.types[ld2] = IrType::uint_n(64u);
+    tmap.types[sum] = IrType::uint_n(64u);
+
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &count;
+    in.inst_cap = 128u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &addr;
+    in.types = &tmap;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.default_func_name = "sub_2000";
+    cfg.naming.default_func_name_len = 8u;
+    cfg.naming.func_addr = 0x2000ULL;
+    cfg.ret_type = CType::u(64u);
+    cfg.printer.emit_function_header = true;
+    cfg.printer.emit_stdint_header = true;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.printed.text != nullptr);
+    CHECK(std::strstr(res.printed.text, "(void*)(uint64_t)") != nullptr);
+  }
+
+
+  // Positive B (F-1): Narrow signed int32_t -> void* must zero-extend via
+  // `(uint32_t)` before `(uint64_t)` to match AArch64 W-register semantics.
+  {
+    MiniIrBuilder b;
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    uint64_t addr = 0x2200ULL;
+
+    const uint32_t p0 = b.param(reg_slot_gp(0u), 32u, 0x2200ULL);
+    b.insts[p0].is_signed_hint = 1u;
+    term.val = p0;
+    term.pc = 0x2204ULL;
+
+    uint32_t count = b.count;
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrTypeMap tmap{};
+    tmap.types = hex::arena_alloc_zeroed<IrType>(arena, count);
+    tmap.value_count = count;
+    tmap.sources = hex::arena_alloc_zeroed<TypeSource>(arena, count);
+    CHECK(tmap.types != nullptr && tmap.sources != nullptr);
+    tmap.types[p0] = IrType::int_n(32u);
+
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &count;
+    in.inst_cap = 128u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &addr;
+    in.types = &tmap;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.default_func_name = "sub_2200";
+    cfg.naming.default_func_name_len = 8u;
+    cfg.naming.func_addr = 0x2200ULL;
+    cfg.ret_type = CType::ptr_to(CType::void_t());
+    cfg.printer.emit_function_header = true;
+    cfg.printer.emit_stdint_header = true;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.printed.text != nullptr);
+    CHECK(std::strstr(res.printed.text, "return (void*)(uint64_t)(uint32_t)a1;") != nullptr);
+  }
+
+  // Positive C (F-3): void* -> uint32_t coercion routes through `(uint64_t)`
+  // before narrowing to `(uint32_t)` without `-Wpointer-to-int-cast`.
+  {
+    MiniIrBuilder b;
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    uint64_t addr = 0x2300ULL;
+
+    const uint32_t p0 = b.param(reg_slot_gp(0u), 32u, 0x2300ULL);
+    const uint32_t p1 = b.param(reg_slot_gp(1u), 64u, 0x2300ULL);
+    const uint32_t call = b.add(OP_CALL, 32u, kNoVal, kNoVal, kNoVal, 0x2300ULL, 0x2304ULL);
+    b.insts[call].call_arg_off = 0u;
+    b.insts[call].call_arg_cnt = 2u;
+    uint32_t call_args[2] = {p1, p1};
+    const uint32_t sum = b.add(OP_ADD, 32u, call, p0, kNoVal, 0ULL, 0x2308ULL);
+    term.val = sum;
+    term.pc = 0x230CULL;
+
+    uint32_t count = b.count;
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrTypeMap tmap{};
+    tmap.types = hex::arena_alloc_zeroed<IrType>(arena, count);
+    tmap.value_count = count;
+    tmap.sources = hex::arena_alloc_zeroed<TypeSource>(arena, count);
+    CHECK(tmap.types != nullptr && tmap.sources != nullptr);
+    tmap.types[p0] = IrType::uint_n(32u);
+    tmap.types[p1] = IrType::ptr(1u);
+    tmap.types[call] = IrType::uint_n(32u);
+    tmap.types[sum] = IrType::uint_n(32u);
+
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &count;
+    in.inst_cap = 128u;
+    in.call_args = call_args;
+    in.call_arg_count = 2u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &addr;
+    in.code_begin = 0x2300ULL;
+    in.code_end = 0x2320ULL;
+    in.types = &tmap;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.default_func_name = "sub_2300";
+    cfg.naming.default_func_name_len = 8u;
+    cfg.naming.func_addr = 0x2300ULL;
+    cfg.ret_type = CType::u(32u);
+    cfg.printer.emit_function_header = true;
+    cfg.printer.emit_stdint_header = true;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.printed.text != nullptr);
+    CHECK(std::strstr(res.printed.text, "sub_2300((uint32_t)(uint64_t)a2, a2)") != nullptr);
+  }
+
+  // Positive D (F-3): bool -> void* (comparison expression returned as void*)
+  // routes through `(uint64_t)` before `(void*)`.
+  {
+    MiniIrBuilder b;
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    uint64_t addr = 0x2400ULL;
+
+    const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, 0x2400ULL);
+    const uint32_t p1 = b.param(reg_slot_gp(1u), 64u, 0x2400ULL);
+    const uint32_t fl = b.add(OP_FLAG_SUB, 64u, p0, p1, kNoVal, 0ULL, 0x2404ULL);
+    b.insts[fl].reg_class = REG_CLASS_FLAGS;
+    b.insts[fl].slot = kSlotFlags;
+    const uint32_t c1 = b.konst(1ULL, 32u, 0x2408ULL);
+    const uint32_t c0 = b.konst(0ULL, 32u, 0x2408ULL);
+    const uint32_t sel = b.add(OP_SELECT, 32u, fl, c1, c0, 0ULL, 0x240CULL);
+    b.insts[sel].subop = 0u;  // EQ
+    term.val = sel;
+    term.pc = 0x2410ULL;
+
+    uint32_t count = b.count;
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrTypeMap tmap{};
+    tmap.types = hex::arena_alloc_zeroed<IrType>(arena, count);
+    tmap.value_count = count;
+    tmap.sources = hex::arena_alloc_zeroed<TypeSource>(arena, count);
+    CHECK(tmap.types != nullptr && tmap.sources != nullptr);
+    tmap.types[p0] = IrType::uint_n(64u);
+    tmap.types[p1] = IrType::uint_n(64u);
+
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &count;
+    in.inst_cap = 128u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &addr;
+    in.types = &tmap;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.default_func_name = "sub_2400";
+    cfg.naming.default_func_name_len = 8u;
+    cfg.naming.func_addr = 0x2400ULL;
+    cfg.ret_type = CType::ptr_to(CType::void_t());
+    cfg.printer.emit_function_header = true;
+    cfg.printer.emit_stdint_header = true;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.printed.text != nullptr);
+    CHECK(std::strstr(res.printed.text, "return (void*)(uint64_t)") != nullptr);
+  }
+
+  // Negative: Same-type uint64_t materialized assignment inserts no void* cast.
+  {
+    MiniIrBuilder b;
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    uint64_t addr = 0x2100ULL;
+
+    const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, 0x2100ULL);
+    const uint32_t c7 = b.konst(7ULL, 64u, 0x2104ULL);
+    const uint32_t add1 = b.add(OP_ADD, 64u, p0, c7, kNoVal, 0ULL, 0x2108ULL);
+    const uint32_t mul = b.add(OP_MUL, 64u, add1, add1, kNoVal, 0ULL, 0x210CULL);
+    const uint32_t res_v = b.add(OP_ADD, 64u, mul, add1, kNoVal, 0ULL, 0x2110ULL);
+    term.val = res_v;
+    term.pc = 0x2114ULL;
+
+    uint32_t count = b.count;
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrTypeMap tmap{};
+    tmap.types = hex::arena_alloc_zeroed<IrType>(arena, count);
+    tmap.value_count = count;
+    tmap.sources = hex::arena_alloc_zeroed<TypeSource>(arena, count);
+    CHECK(tmap.sources != nullptr);
+    CHECK(tmap.types != nullptr);
+    for (uint32_t k = 0u; k < count; ++k) tmap.types[k] = IrType::uint_n(64u);
+
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &count;
+    in.inst_cap = 128u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &addr;
+    in.types = &tmap;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.default_func_name = "sub_2100";
+    cfg.naming.default_func_name_len = 8u;
+    cfg.naming.func_addr = 0x2100ULL;
+    cfg.ret_type = CType::u(64u);
+    cfg.printer.emit_function_header = true;
+    cfg.printer.emit_stdint_header = true;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.printed.text != nullptr);
+    CHECK(std::strstr(res.printed.text, "(void*)") == nullptr);
+  }
+}
+
+static void test_self_call_gp_arg_ptr_int_coercion_positive_and_negative() {
+  // Positive: Self-recursive call passing uint64_t to a void* parameter
+  // (a2) must insert an explicit `(void*)` cast.
+  {
+    MiniIrBuilder b;
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    uint64_t addr = 0x3000ULL;
+
+    const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, 0x3000ULL);
+    const uint32_t p1 = b.param(reg_slot_gp(1u), 64u, 0x3000ULL);
+    const uint32_t c8 = b.konst(8ULL, 64u, 0x3004ULL);
+    const uint32_t next_int = b.add(OP_ADD, 64u, p0, c8, kNoVal, 0ULL, 0x3008ULL);
+    const uint32_t call = b.add(OP_CALL, 64u, kNoVal, kNoVal, kNoVal, 0x3000ULL, 0x300CULL);
+    b.insts[call].call_arg_off = 0u;
+    b.insts[call].call_arg_cnt = 2u;
+    uint32_t call_args[2] = {p0, next_int};
+    // Read *p1 so p1 stays live and typed as PTR.
+    const uint32_t ld = b.add(OP_LOAD, 64u, p1, kNoVal, kNoVal, 0ULL, 0x3010ULL);
+    b.insts[ld].mem_bytes = 8u;
+    const uint32_t sum = b.add(OP_ADD, 64u, call, ld, kNoVal, 0ULL, 0x3014ULL);
+    term.val = sum;
+    term.pc = 0x3018ULL;
+
+    uint32_t count = b.count;
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrTypeMap tmap{};
+    tmap.types = hex::arena_alloc_zeroed<IrType>(arena, count);
+    tmap.value_count = count;
+    tmap.sources = hex::arena_alloc_zeroed<TypeSource>(arena, count);
+    CHECK(tmap.sources != nullptr);
+    CHECK(tmap.types != nullptr);
+    tmap.types[p0] = IrType::uint_n(64u);
+    tmap.types[p1] = IrType::ptr(1u);
+    tmap.types[next_int] = IrType::uint_n(64u);
+    tmap.types[call] = IrType::uint_n(64u);
+    tmap.types[ld] = IrType::uint_n(64u);
+    tmap.types[sum] = IrType::uint_n(64u);
+
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &count;
+    in.inst_cap = 128u;
+    in.call_args = call_args;
+    in.call_arg_count = 2u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &addr;
+    in.code_begin = 0x3000ULL;
+    in.code_end = 0x3020ULL;
+    in.types = &tmap;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.default_func_name = "sub_3000";
+    cfg.naming.default_func_name_len = 8u;
+    cfg.naming.func_addr = 0x3000ULL;
+    cfg.ret_type = CType::u(64u);
+    cfg.printer.emit_function_header = true;
+    cfg.printer.emit_stdint_header = true;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.printed.text != nullptr);
+    const char* txt = res.printed.text;
+    CHECK(std::strstr(txt, "sub_3000(uint64_t a1, void* a2)") != nullptr);
+    CHECK(std::strstr(txt, "sub_3000(a1, (void*)") != nullptr);
+  }
+
+  // Negative: Self-recursive call passing matching void* to void* adds no cast.
+  {
+    MiniIrBuilder b;
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    uint64_t addr = 0x3100ULL;
+
+    const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, 0x3100ULL);
+    const uint32_t p1 = b.param(reg_slot_gp(1u), 64u, 0x3100ULL);
+    const uint32_t call = b.add(OP_CALL, 64u, kNoVal, kNoVal, kNoVal, 0x3100ULL, 0x3108ULL);
+    b.insts[call].call_arg_off = 0u;
+    b.insts[call].call_arg_cnt = 2u;
+    uint32_t call_args[2] = {p0, p1};
+    term.val = call;
+    term.pc = 0x310CULL;
+
+    uint32_t count = b.count;
+    static uint8_t arena_buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+    IrTypeMap tmap{};
+    tmap.types = hex::arena_alloc_zeroed<IrType>(arena, count);
+    tmap.value_count = count;
+    tmap.sources = hex::arena_alloc_zeroed<TypeSource>(arena, count);
+    CHECK(tmap.sources != nullptr);
+    CHECK(tmap.types != nullptr);
+    tmap.types[p0] = IrType::uint_n(64u);
+    tmap.types[p1] = IrType::ptr(1u);
+    tmap.types[call] = IrType::uint_n(64u);
+
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &count;
+    in.inst_cap = 128u;
+    in.call_args = call_args;
+    in.call_arg_count = 2u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.block_addrs = &addr;
+    in.code_begin = 0x3100ULL;
+    in.code_end = 0x3120ULL;
+    in.types = &tmap;
+
+    IrCBackendConfig cfg{};
+    cfg.naming.default_func_name = "sub_3100";
+    cfg.naming.default_func_name_len = 8u;
+    cfg.naming.func_addr = 0x3100ULL;
+    cfg.ret_type = CType::u(64u);
+    cfg.printer.emit_function_header = true;
+    cfg.printer.emit_stdint_header = true;
+
+    const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+    CHECK(res.ok);
+    CHECK(res.printed.text != nullptr);
+    CHECK(std::strstr(res.printed.text, "sub_3100(a1, a2)") != nullptr);
+  }
+}
+
 int main() {
   test_end_to_end_single_arena_pipeline(false);
   test_end_to_end_single_arena_pipeline(true);
@@ -3249,6 +3785,9 @@ int main() {
   test_vec128_wide_consumers_positive_and_fail_closed();
   test_call_ret_vec128_and_hva_positive_and_fail_closed();
   test_deep_diamond_cexpr_dag_no_hang();
+  test_callee_saved_in_x_decl_type_and_typed_icall_coercion();
+  test_stage4a_assign_ptr_int_coercion_positive_and_negative();
+  test_self_call_gp_arg_ptr_int_coercion_positive_and_negative();
   std::printf("[PASS] test_ir_c_backend_native (%u checks)\n", g_checks);
   return 0;
 }

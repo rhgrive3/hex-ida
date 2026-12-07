@@ -698,7 +698,7 @@
       "id": "basic-scalar/wide-int128-even-gp-align",
       "category": "basic-scalar",
       "operation": "classifyArguments",
-      "description": "128-bit integer skips odd x1 and allocates even-aligned pair x2..x3",
+      "description": "Darwin ARM64 allocates 128-bit integer at odd x1..x2 without AAPCS64 C.8 even-register rounding",
       "input": {
         "callPrototype": {
           "args": [
@@ -734,6 +734,13 @@
           },
           {
             "t": "reg",
+            "reg": "x1",
+            "bits": 64,
+            "possible": false,
+            "mustUse": true
+          },
+          {
+            "t": "reg",
             "reg": "x2",
             "bits": 64,
             "possible": false,
@@ -742,13 +749,6 @@
           {
             "t": "reg",
             "reg": "x3",
-            "bits": 64,
-            "possible": false,
-            "mustUse": true
-          },
-          {
-            "t": "reg",
-            "reg": "x4",
             "bits": 64,
             "possible": false,
             "mustUse": true
@@ -772,10 +772,10 @@
             "index": 1,
             "location": "register",
             "regs": [
-              "x2",
-              "x3"
+              "x1",
+              "x2"
             ],
-            "reg": "x2",
+            "reg": "x1",
             "abiClass": "wide-integer",
             "pointer": false,
             "bits": 128,
@@ -784,7 +784,7 @@
               {
                 "pieceIndex": 0,
                 "order": 0,
-                "reg": "x2",
+                "reg": "x1",
                 "abiClass": "wide-integer",
                 "bits": 64,
                 "bytes": 8,
@@ -793,7 +793,7 @@
               {
                 "pieceIndex": 1,
                 "order": 1,
-                "reg": "x3",
+                "reg": "x2",
                 "abiClass": "wide-integer",
                 "bits": 64,
                 "bytes": 8,
@@ -807,9 +807,9 @@
             "index": 2,
             "location": "register",
             "regs": [
-              "x4"
+              "x3"
             ],
-            "reg": "x4",
+            "reg": "x3",
             "abiClass": "integer",
             "pointer": false,
             "bits": 32,
@@ -9991,7 +9991,7 @@
       "id": "non-hfa-aggregate/arg-16b-align16-even-gpr",
       "category": "non-hfa-aggregate",
       "operation": "classifyArguments",
-      "description": "16B-aligned 16B aggregate after x0 skips x1 and allocates x2..x3",
+      "description": "Darwin ARM64 allocates 16B-aligned 16B aggregate after x0 at odd x1..x2 without even-register rounding",
       "input": {
         "callPrototype": {
           "args": [
@@ -10049,6 +10049,13 @@
           },
           {
             "t": "reg",
+            "reg": "x1",
+            "bits": 64,
+            "possible": false,
+            "mustUse": true
+          },
+          {
+            "t": "reg",
             "reg": "x2",
             "bits": 64,
             "possible": false,
@@ -10057,13 +10064,6 @@
           {
             "t": "reg",
             "reg": "x3",
-            "bits": 64,
-            "possible": false,
-            "mustUse": true
-          },
-          {
-            "t": "reg",
-            "reg": "x4",
             "bits": 64,
             "possible": false,
             "mustUse": true
@@ -10087,10 +10087,10 @@
             "index": 1,
             "location": "register",
             "regs": [
-              "x2",
-              "x3"
+              "x1",
+              "x2"
             ],
-            "reg": "x2",
+            "reg": "x1",
             "abiClass": "aggregate",
             "pointer": false,
             "bits": 128,
@@ -10099,7 +10099,7 @@
               {
                 "pieceIndex": 0,
                 "order": 0,
-                "reg": "x2",
+                "reg": "x1",
                 "abiClass": "aggregate",
                 "bits": 64,
                 "bytes": 8,
@@ -10108,7 +10108,7 @@
               {
                 "pieceIndex": 1,
                 "order": 1,
-                "reg": "x3",
+                "reg": "x2",
                 "abiClass": "aggregate",
                 "bits": 64,
                 "bytes": 8,
@@ -10124,9 +10124,9 @@
             "index": 2,
             "location": "register",
             "regs": [
-              "x4"
+              "x3"
             ],
-            "reg": "x4",
+            "reg": "x3",
             "abiClass": "integer",
             "pointer": false,
             "bits": 64,
