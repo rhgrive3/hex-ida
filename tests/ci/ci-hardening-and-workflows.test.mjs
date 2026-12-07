@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { compilerCommand } from '../../tools/ci/compiler-cache.mjs';
 import { cacheableClangText } from '../../tools/ci/local-quality-cache.mjs';
@@ -149,4 +152,31 @@ test('consolidated CI workflows preserve required checks, shadow separation, and
   }
   assert.ok(!universal.includes("      - 'docs/**'"));
   assert.match(quality, /Restore & warm quality ccache \(main\)\n\s+if: github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/);
+});
+
+test('native impact detection reports true for early match in a large diff and false only for no match', () => {
+  const workflow = fs.readFileSync(new URL('../../.github/workflows/cpp-native-tests.yml', import.meta.url), 'utf8');
+  const start = workflow.indexOf('          set -euo pipefail', workflow.indexOf('id: changes'));
+  const end = workflow.indexOf('\n\n      - uses:', start);
+  assert.ok(start >= 0 && end > start);
+  const body = workflow.slice(start, end).replaceAll('${{ github.event_name }}', 'pull_request');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-native-impact-'));
+  try {
+    const run = (lines, failGrep = false) => {
+      const output = path.join(root, 'out');
+      const diff = path.join(root, 'diff');
+      fs.writeFileSync(output, '');
+      fs.writeFileSync(diff, lines);
+      const stub = 'git() { case "$1" in rev-parse) echo "$TARGET_SHA";; fetch) return 0;; diff) cat "$DIFF_FILE";; *) return 2;; esac; }\n'
+        + (failGrep ? 'grep() { return 2; }\n' : '');
+      const result = spawnSync('bash', ['-c', stub + body], { encoding: 'utf8', env: { ...process.env, TARGET_SHA: 'target', BASE_SHA: 'base', GITHUB_OUTPUT: output, DIFF_FILE: diff } });
+      return { status: result.status, output: fs.readFileSync(output, 'utf8').trim() };
+    };
+    const large = Array.from({length: 20000}, (_, i) => 'docs/file-' + i + '.md').join('\n');
+    assert.deepEqual(run('cpp/src/test.cpp\n' + large), { status: 0, output: 'run=true' });
+    assert.deepEqual(run(large), { status: 0, output: 'run=false' });
+    assert.deepEqual(run('cpp/src/test.cpp', true), { status: 2, output: '' });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -68,6 +68,26 @@ function mustGit(args, opts) {
   return res.stdout.trim();
 }
 
+// An exact source SHA in a cherry-pick trailer is only a candidate identity.
+// Reconstruct the clean three-way replay and compare its complete tree, so a
+// forged or edited trailer alone can never silently discard a source commit.
+function alreadyReplayed(source, baseRef, repoRoot) {
+  const opts = { cwd: repoRoot };
+  const marker = `(cherry picked from commit ${source})`;
+  const candidates = mustGit(['log', '--format=%H', '--fixed-strings', '--grep=' + marker, baseRef], opts);
+  for (const replay of candidates.split('\n').filter(Boolean)) {
+    const message = mustGit(['log', '-1', '--format=%B', replay], opts);
+    if (!message.split('\n').includes(marker)) continue;
+    const sourceParents = mustGit(['rev-list', '--parents', '-n', '1', source], opts).split(' ');
+    const replayParents = mustGit(['rev-list', '--parents', '-n', '1', replay], opts).split(' ');
+    if (sourceParents.length !== 2 || replayParents.length !== 2) continue;
+    const result = git(['merge-tree', '--write-tree', '--no-messages', '--merge-base=' + sourceParents[1], replayParents[1], source], opts);
+    if (result.status !== 0) continue;
+    if (result.stdout.trim() === mustGit(['rev-parse', replay + '^{tree}'], opts)) return true;
+  }
+  return false;
+}
+
 export function collectPendingCommits({ repoRoot, baseRef, sources }) {
   const seen = new Set();
   const commits = [];
@@ -81,6 +101,7 @@ export function collectPendingCommits({ repoRoot, baseRef, sources }) {
         throw new Error(`refusing commit ${sha}: commit message contains forbidden CI-skip directive`);
       }
       seen.add(sha);
+      if (alreadyReplayed(sha, baseRef, repoRoot)) continue;
       commits.push({ sha, source: src, subject: msg.split('\n')[0] || '' });
     }
   }
@@ -120,7 +141,7 @@ export function runBatchPush(rawConfig) {
     worktreeAdded = true;
 
     for (const c of commits) {
-      const cp = git(['cherry-pick', c.sha], { cwd: tmpDir });
+      const cp = git(['cherry-pick', '-x', c.sha], { cwd: tmpDir });
       if (cp.status !== 0) {
         git(['cherry-pick', '--abort'], { cwd: tmpDir });
         throw new Error(`cherry-pick conflict on ${c.sha} (${c.subject}): ${(cp.stderr || cp.stdout).trim()}`);
@@ -158,18 +179,33 @@ export function runBatchPush(rawConfig) {
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const args = process.argv.slice(2);
-  const getArg = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : null; };
-  const branch = getArg('--branch');
-  const sourcesRaw = getArg('--sources') || '';
-  const remote = getArg('--remote') || 'origin';
-  const dryRun = args.includes('--dry-run');
-  const asJson = args.includes('--json');
+  const values = new Map();
+  const flags = new Set();
   const verifyCommands = [];
   for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === '--verify' && args[i + 1]) {
-      verifyCommands.push(args[++i].split(/\s+/).filter(Boolean));
+    const flag = args[i];
+    if (flag === '--dry-run' || flag === '--json') {
+      if (flags.has(flag)) throw new Error(`duplicate option: ${flag}`);
+      flags.add(flag);
+      continue;
+    }
+    if (!['--branch', '--sources', '--remote', '--verify', '--verify-cmd'].includes(flag)) {
+      throw new Error(`unknown option: ${flag}`);
+    }
+    const value = args[++i];
+    if (!value || value.startsWith('--') || !value.trim()) throw new Error(`${flag} requires a value`);
+    if (flag === '--verify' || flag === '--verify-cmd') {
+      verifyCommands.push(value.trim().split(/\s+/));
+    } else {
+      if (values.has(flag)) throw new Error(`duplicate option: ${flag}`);
+      values.set(flag, value);
     }
   }
+  const branch = values.get('--branch');
+  const sourcesRaw = values.get('--sources') || '';
+  const remote = values.get('--remote') || 'origin';
+  const dryRun = flags.has('--dry-run');
+  const asJson = flags.has('--json');
   const result = runBatchPush({
     branch,
     sources: sourcesRaw.split(',').map((s) => s.trim()).filter(Boolean),

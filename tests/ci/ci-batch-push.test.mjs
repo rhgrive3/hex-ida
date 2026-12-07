@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { runBatchPush, validateBatchPushConfig } from '../../scripts/ci/batch-push.mjs';
 
 function git(args, cwd) {
@@ -89,6 +90,34 @@ test('batch-push coalesces parallel agent branches into one atomic push and fail
     assert.equal(res.coalescedCommits.length, 2);
 
     git(['fetch', 'origin'], work);
+    assert.equal(git(['rev-parse', 'origin/feat/pr'], work), res.headSha);
+
+    const repeated = runBatchPush({ repoRoot: work, branch: 'feat/pr', sources: ['agent/a', 'agent/b'] });
+    assert.equal(repeated.status, 'noop');
+    assert.equal(repeated.headSha, res.headSha);
+
+    git(['checkout', 'agent/b'], work);
+    fs.writeFileSync(path.join(work, 'b2.txt'), 'agent b next\n');
+    git(['add', 'b2.txt'], work);
+    git(['commit', '-m', 'agent b next'], work);
+    const nextSha = git(['rev-parse', 'HEAD'], work);
+    git(['checkout', 'feat/pr'], work);
+
+    const cli = fileURLToPath(new URL('../../scripts/ci/batch-push.mjs', import.meta.url));
+    const args = ['--branch', 'feat/pr', '--sources', 'agent/a,agent/b', '--dry-run'];
+    for (const spelling of ['--verify', '--verify-cmd']) {
+      const failed = spawnSync(process.execPath, [cli, ...args, spelling, `${process.execPath} -e process.exit(1)`], { cwd: work, encoding: 'utf8' });
+      assert.notEqual(failed.status, 0);
+      assert.match(failed.stderr, /preflight verification failed/);
+    }
+    for (const invalid of [['--typo'], ['--verify-cmd'], ['--verify', '   ']]) {
+      const failed = spawnSync(process.execPath, [cli, ...args, ...invalid], { cwd: work, encoding: 'utf8' });
+      assert.notEqual(failed.status, 0);
+      assert.match(failed.stderr, /unknown option|requires a value/);
+    }
+    const next = runBatchPush({ repoRoot: work, branch: 'feat/pr', sources: ['agent/a', 'agent/b'], dryRun: true });
+    assert.equal(next.status, 'dry-run-ok');
+    assert.deepEqual(next.coalescedCommits.map(c => c.sha), [nextSha]);
     assert.equal(git(['rev-parse', 'origin/feat/pr'], work), res.headSha);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
