@@ -248,9 +248,16 @@ try {
   // ignore
 }
 
+// Automated publication uses the exact source commit time, so a retry
+// from the same SHA does not generate a different manifest tree.
+const epoch = process.env.SOURCE_DATE_EPOCH;
+if (epoch !== undefined && (!/^\d+$/.test(epoch) || !Number.isSafeInteger(Number(epoch)*1000))) {
+  throw new Error('Invalid SOURCE_DATE_EPOCH');
+}
+const generatedAt = epoch === undefined ? new Date() : new Date(Number(epoch)*1000);
 const manifest = {
   schemaVersion: 1,
-  generatedAt: new Date().toISOString(),
+  generatedAt: generatedAt.toISOString(),
   baseCommit,
   summary: {
     totalFiles: modules.length,

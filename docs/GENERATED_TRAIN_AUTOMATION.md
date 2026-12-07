@@ -4,7 +4,7 @@ The protected main branch accepts source PRs without committed generated
 artifacts. After a main push, the single main-sync workflow constructs
 the complete canonical projection once (WASM, loader, manifest and facts).
 It refuses source changes, deletions, untracked files and uncoupled outputs.
-A generated-only merge does not start another build. A newer main push
+The manifest timestamp is derived from the exact source commit for deterministic retries. A generated-only merge does not start another build. A newer main push
 supersedes an older run; publication uses the exact source SHA and never
 force-pushes or writes main. Retries can reuse identical branch trees.
 
