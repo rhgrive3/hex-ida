@@ -6,6 +6,7 @@ import {
   HEXSIG_PATTERN_LEN,
   HEXSIG_ARCH_ARM64,
   HEXSIG_ENTRY_FLAGS,
+  assertNormalizationMode,
   fnv1a64,
   scoreHexSigPair,
   computeSignatureWindowCRC,
@@ -246,7 +247,6 @@ export class HexSigIndex {
         recordWasmCall('hexsig');
         const res = decodeMatchResult32(new Uint8Array(ex.memory.buffer, outPtr, HSIG1_MATCH_RESULT_SIZE));
         lastRes = res;
-        totalCandidates += (res.candidateCount || 0);
         if (res.status === 0 || res.entryIndex >= origIndices.length) continue;
 
         const origIdx = origIndices[res.entryIndex];
@@ -256,18 +256,19 @@ export class HexSigIndex {
         const sameSym = best && best.candEntry?.symbolName != null
           && candEntry?.symbolName === best.candEntry.symbolName;
         if (!best || plen > best.plen || (plen === best.plen && res.confidence > best.res.confidence)) {
-          if (best) {
-            if (plen > best.plen) {
-              crossRunnerUp = 0;
-            } else {
-              crossRunnerUp = Math.max(
-                crossRunnerUp,
-                sameSym ? best.res.runnerUpConf : best.res.confidence,
-              );
-            }
+          if (!best || plen > best.plen) {
+            crossRunnerUp = 0;
+            totalCandidates = res.candidateCount || 0;
+          } else {
+            totalCandidates += (res.candidateCount || 0);
+            crossRunnerUp = Math.max(
+              crossRunnerUp,
+              sameSym ? best.res.runnerUpConf : best.res.confidence,
+            );
           }
           best = { plen, origIdx, candEntry, res: mappedRes };
         } else if (plen === best.plen) {
+          totalCandidates += (res.candidateCount || 0);
           crossRunnerUp = Math.max(
             crossRunnerUp,
             sameSym ? res.runnerUpConf : res.confidence,
@@ -282,7 +283,6 @@ export class HexSigIndex {
         if (
           crossRunnerUp > 0
           && (best.res.status === 1 || best.res.status === 2)
-          && best.res.confidence >= HEXSIG_THRESHOLDS.AUTO_NAME_SCORE
           && mergedMargin < HEXSIG_THRESHOLDS.AUTO_NAME_MARGIN
         ) {
           best.res.status = 3;
@@ -380,7 +380,7 @@ export class HexSigIndex {
     const candidateIndices = new Set();
     const windowCrcs = new Map();
     const normQueryCache = new Map();
-    const queryMode = query.normalizationMode ?? 'legacy';
+    const queryMode = assertNormalizationMode(query.normalizationMode);
     const getNormalizedQuery = (ver, mode) => {
       if ((query.normalizerVersion == null || query.normalizerVersion === ver) && queryMode === mode) {
         return query;
