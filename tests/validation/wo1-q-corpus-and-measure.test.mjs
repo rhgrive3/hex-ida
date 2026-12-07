@@ -894,16 +894,14 @@ test('WO1-Q: parseCliArgs supports --clang binary selection and --abi-mode valid
   assert.throws(() => parseCliArgs(['--abi-mode', 'bogus']), /Invalid --abi-mode/);
 });
 
-test('WO1-Q: checkClangSyntaxC with clang-16 enforces -Wint-conversion like CI clang-18', (t) => {
-  const probe = spawnSync('clang-16', ['--version'], { encoding: 'utf8' });
-  if (probe.error || probe.status !== 0) {
-    t.skip('clang-16 not installed in this environment');
-    return;
-  }
-  const intConvSrc = 'void *f(void) { void *p = sub_unknown(16); return p; }\n';
-  const res = checkClangSyntaxC(intConvSrc, { clangBin: 'clang-16' });
-  assert.equal(res.ok, false);
-  assert.match(res.errorKind, /-Wint-conversion/);
+test('WO1-Q: checkClangSyntaxC enforces integer-to-pointer conversion policy', () => {
+  const clangBin = process.env.CLANG || 'clang';
+  const invalid = 'extern int source(int); void *f(void) { return source(16); }\n';
+  const valid = 'extern void *source(int); void *f(void) { return source(16); }\n';
+  const result = checkClangSyntaxC(invalid, { clangBin });
+  assert.equal(result.ok, false);
+  assert.match(result.errorKind, /-Wint-conversion/);
+  assert.deepEqual(checkClangSyntaxC(valid, { clangBin }), { ok: true, errorKind: null });
 });
 
 test('WO1-Q (R6-2): runNativeCorpus fails closed when runner omits or mismatches abi under corpus-accurate', () => {
