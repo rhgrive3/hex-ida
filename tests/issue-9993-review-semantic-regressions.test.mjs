@@ -187,3 +187,20 @@ test('preprocessing retains both branches when suffixless integers require unsig
   assert.deepEqual(parsed.functions.map(fn => fn.name), ['possible1','possible2','possible3','possible4','keep','possible5','possible6']);
   assert.equal(parsed.diagnostics.filter(d => /Unresolved preprocessor condition/.test(d.message)).length, 3);
 });
+
+test('conditional pragma pack joins preserve common layouts and withhold divergent layouts from IR', async () => {
+  const {parseLocalTypesHeader, compileParsedHeaderToIr} = await import('../js/analysis/types/core/c11-header-parser.js');
+  const run = (left, right) => {
+    const parsed = parseLocalTypesHeader('#if unsupported(1)\n'+left+'\n#else\n'+right+'\n#endif\nstruct Wire { char tag; int value; };\nstruct Outer { char tag; struct Wire inner; };\nstruct Ptr { struct Wire *ptr; };\n#pragma pack(1)\nstruct Reset { char tag; int value; };');
+    return {parsed, ir:compileParsedHeaderToIr(parsed)};
+  };
+  const same = run('#pragma pack(1)', '#pragma pack(1)');
+  assert.equal(same.parsed.structs.get('Wire').size, 5);
+  assert.equal(same.parsed.structs.get('Wire').members[1].offset, 1);
+  assert.equal(same.ir.structLayouts.find(l => l.name === 'Wire').totalSize, 5);
+  const different = run('#pragma pack(1)', '#pragma pack(4)');
+  assert.equal(different.parsed.structs.get('Wire').layoutState, 'partial');
+  assert.equal(different.parsed.structs.get('Outer').layoutState, 'partial');
+  assert.ok(!different.ir.structLayouts.some(l => ['Wire','Outer','Ptr'].includes(l.name)));
+  assert.equal(different.ir.structLayouts.find(l => l.name === 'Reset').totalSize, 5);
+});

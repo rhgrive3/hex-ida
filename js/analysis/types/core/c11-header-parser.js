@@ -372,6 +372,54 @@ export function preprocessC11Header(source) {
   const uncertainMacros = new Set();
   const diagnostics = [];
   const condStack = [];
+  // Each branch owns its pack stack. Merge all feasible states at #endif;
+  // a common top value is exact even if earlier push/pop history differs.
+  const packByLine = new Map();
+  let packStates = [[{ pack:0, label:null }]];
+  const mergePackStates = (states) => {
+    if (states.some(state => state === null)) return [null];
+    const unique = new Map(states.map(state => [JSON.stringify(state), state]));
+    return unique.size > 32 ? [null] : [...unique.values()];
+  };
+  const effectivePack = () => {
+    const first = packStates[0]?.at(-1)?.pack;
+    return first != null && packStates.every(state => state?.at(-1)?.pack === first) ? first : null;
+  };
+  const finishPackArm = frame => {
+    if (frame.active) frame.packOutcomes.push(...packStates);
+    packStates = frame.packEntry;
+  };
+  const applyPack = arg => {
+    const parts = arg.split(',').map(v => v.trim());
+    const numeric = v => /^\d+$/.test(v) && Number.isSafeInteger(Number(v));
+    packStates = mergePackStates(packStates.map(state => {
+      if (!state) return null;
+      const next = state.slice();
+      const top = () => next[next.length - 1];
+      if (parts[0] === 'push') {
+        if (next.length >= PARSER_MAX_DEPTH || parts.length > 3) return null;
+        const label = parts[1] && !numeric(parts[1]) ? parts[1] : null;
+        const num = parts[2] ?? (label ? undefined : parts[1]);
+        if (num !== undefined && !numeric(num)) return null;
+        next.push({pack:Number(num) || top().pack, label});
+      } else if (parts[0] === 'pop') {
+        if (parts.length > 3) return null;
+        const label = parts[1] && !numeric(parts[1]) ? parts[1] : null;
+        const num = parts[2] ?? (label ? undefined : parts[1]);
+        if (num !== undefined && !numeric(num)) return null;
+        let index = -1;
+        if (label) for (let k = next.length - 1; k >= 1; k--) {
+          if (next[k].label === label) { index = k; break; }
+        }
+        if (index >= 1) next.length = index;
+        else if (next.length > 1) next.pop();
+        if (num !== undefined) next[next.length - 1] = {...top(), pack:Number(num)};
+      } else if (parts.length === 1 && (parts[0] === '' || numeric(parts[0]))) {
+        next[next.length - 1] = {...top(), pack:Number(parts[0]) || 0};
+      } else return null;
+      return next;
+    }));
+  };
   const isCondActive = () => condStack.length === 0 || condStack[condStack.length - 1].active;
   const isCondUncertain = () => condStack.some(frame => frame.active && frame.uncertain);
   const macroDefined = name => uncertainMacros.has(name) ? null : definedMacros.has(name);
@@ -419,7 +467,8 @@ export function preprocessC11Header(source) {
     if (parentActive && cond === null) markUnknown(line);
     condStack.push({ parentActive, parentUncertain,
       active:parentActive && cond !== false, uncertain:parentUncertain || cond === null,
-      branchTaken:cond === true, maybeTaken:cond === null });
+      branchTaken:cond === true, maybeTaken:cond === null,
+      packEntry:packStates, packOutcomes:[] });
   };
 
   for (let ln = 0; ln < rawLines.length; ln++) {
@@ -429,6 +478,7 @@ export function preprocessC11Header(source) {
     }
     const trim = line.trim();
     if (!trim.startsWith('#')) {
+      if (isCondActive()) packByLine.set(outLines.length + 1, effectivePack());
       outLines.push(isCondActive() ? line : '');
       continue;
     }
@@ -456,6 +506,7 @@ export function preprocessC11Header(source) {
     if (elifMatch) {
       if (condStack.length > 0) {
         const top = condStack[condStack.length - 1];
+        finishPackArm(top);
         if (!top.parentActive || top.branchTaken) {
           top.active = false;
         } else {
@@ -473,6 +524,7 @@ export function preprocessC11Header(source) {
     if (/^#\s*else\b/.test(trim)) {
       if (condStack.length > 0) {
         const top = condStack[condStack.length - 1];
+        finishPackArm(top);
         top.active = top.parentActive && !top.branchTaken;
         top.uncertain = top.parentUncertain || top.maybeTaken;
         top.branchTaken = true;
@@ -481,7 +533,15 @@ export function preprocessC11Header(source) {
       continue;
     }
     if (/^#\s*endif\b/.test(trim)) {
-      if (condStack.length > 0) condStack.pop();
+      if (condStack.length > 0) {
+        const frame = condStack.pop();
+        finishPackArm(frame);
+        if (frame.parentActive) {
+          if (!frame.branchTaken) frame.packOutcomes.push(...frame.packEntry);
+          packStates = mergePackStates(frame.packOutcomes);
+          if (effectivePack() === null) diagnostics.push({line:ln + 1, message:'Unresolved conditional packing state'});
+        }
+      }
       outLines.push('');
       continue;
     }
@@ -544,11 +604,12 @@ export function preprocessC11Header(source) {
 
     const packMatch = /^#\s*pragma\s+pack\s*\(([^)]*)\)/.exec(trim);
     if (packMatch) {
+      const arg = packMatch[1].trim();
+      applyPack(arg);
       if (isCondUncertain()) {
         outLines.push('');
         continue;
       }
-      const arg = packMatch[1].trim();
       const pushIdentNum = /^push\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(\d+)$/.exec(arg);
       const pushNum = /^push\s*,\s*(\d+)$/.exec(arg);
       const pushIdent = /^push\s*,\s*([A-Za-z_][A-Za-z0-9_]*)$/.exec(arg);
@@ -589,6 +650,7 @@ export function preprocessC11Header(source) {
     defines,
     includes,
     diagnostics,
+    packByLine,
   };
 }
 
@@ -680,7 +742,7 @@ const TYPE_SPEC_KEYWORDS = new Set([
 export function parseLocalTypesHeader(source, options = {}) {
   const abi = { ...DEFAULT_ABI_ADAPTER, ...(options.abi || {}), ...(options.abiAdapter || {}) };
   const maxDepth = options.maxDepth ?? PARSER_MAX_DEPTH;
-  const { code, defines, includes, diagnostics:preprocessorDiagnostics } = preprocessC11Header(source);
+  const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine } = preprocessC11Header(source);
   const tokens = tokenizeC11(code);
 
   const structs = new Map();
@@ -941,6 +1003,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         }
         match(';');
       }
+      const closingLine = peek()?.line || startTok.line;
       match('}');
 
       if (peek()?.value === '__attribute__') {
@@ -949,13 +1012,18 @@ export function parseLocalTypesHeader(source, options = {}) {
         if (postAttr.alignAs > explicitAlign) explicitAlign = postAttr.alignAs;
       }
 
+      const packLines = [startTok.line, closingLine, ...fields.map(field => field.line)];
+      const packValues = packLines.map(line => packByLine.has(line) ? packByLine.get(line) : currentPack());
+      const unresolvedPack = packValues.some(value => value === null || value !== packValues[0]);
+      if (unresolvedPack) diagnostics.push({line:startTok.line, message:`Unresolved packing for ${structName}`});
       const def = {
         kind: tagKind,
         name: structName,
         fields,
-        pack: isPacked ? 1 : currentPack(),
+        pack: isPacked ? 1 : (packValues[0] ?? 0),
         explicitAlign,
-        layoutState: 'defined',
+        layoutState: unresolvedPack ? 'partial' : 'defined',
+        layoutUnknown: unresolvedPack,
         size: 0,
         align: 1,
         members: [],
@@ -1520,9 +1588,9 @@ export function parseLocalTypesHeader(source, options = {}) {
       const key = `${typeRef.kind}:${typeRef.name}`;
       if (visiting.has(key)) return { size: 0, align: 1 };
       const def = typeRef.kind === 'union' ? unions.get(typeRef.name) : structs.get(typeRef.name);
-      if (!def || def.layoutState === 'partial') return { size: 0, align: 1 };
+      if (!def || def.layoutState === 'partial') return { size: 0, align: 1, layoutUnknown: !!def?.layoutUnknown };
       computeCompositeLayout(def, visiting);
-      return { size: def.size, align: def.align };
+      return { size: def.size, align: def.align, layoutUnknown: !!def.layoutUnknown };
     }
     if (typeRef.kind === 'named') {
       const prim = resolvePrimitiveForAbi(typeRef.name);
@@ -1533,7 +1601,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         const target = typedefs.get(typeRef.name);
         const res = resolveTypeSizeAlign(target, nextVisit);
         if (target.arrayLen && target.arrayLen > 0) {
-          return { size: res.size * target.arrayLen, align: res.align };
+          return { ...res, size: res.size * target.arrayLen };
         }
         return res;
       }
@@ -1575,7 +1643,12 @@ export function parseLocalTypesHeader(source, options = {}) {
     let bfBitCursor = 0;
 
     for (const f of def.fields) {
-      const { size: elemSize, align: rawAlign } = resolveTypeSizeAlign(f.type, visiting);
+      const { size: elemSize, align: rawAlign, layoutUnknown } = resolveTypeSizeAlign(f.type, visiting);
+      if (layoutUnknown) {
+        def.layoutUnknown = true;
+        def.layoutState = 'partial';
+        return;
+      }
       const baseEffAlign = Math.max(1, Math.min(rawAlign, packLimit));
       const effAlign = Math.max(baseEffAlign, f.explicitAlign || f.type?.explicitAlign || 0);
       maxAlign = Math.max(maxAlign, effAlign);
