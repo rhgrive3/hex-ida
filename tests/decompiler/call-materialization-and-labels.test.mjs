@@ -184,28 +184,41 @@ char *func_strdup_upper(const char *s) {
   try {
     const snap = await product.query.snapshot();
     const page = await product.query.functions(snap, {}, { offset: 0, limit: 1000 });
-    const fn = page.value.find((f) => f.name.includes('func_strdup_upper'));
+    const fn = page.value.find((f) => f.name?.includes('func_strdup_upper'));
     assert.ok(fn, 'func_strdup_upper not discovered');
     const resp = await product.query.decompile(await product.query.snapshot(), fn.address);
     const code = resp?.value?.pseudocode || '';
 
-    // strlen result is assigned to call_N and used in malloc(call_N + 1)
-    const strlenMatch = code.match(/\b(call_\d+)\s*=\s*strlen\(([^\n;]+)\)\s*;/);
-    assert.ok(strlenMatch, `expected call_N = strlen(...):\n${code}`);
+    // strlen's result is materialized once and feeds malloc(n + 1), either
+    // directly or through one temporary. Variable names are not part of it.
+    const strlenMatch = code.match(/\b([A-Za-z_]\w*)\s*=\s*strlen\(([^\n;]+)\)\s*;/);
+    assert.ok(strlenMatch, `expected n = strlen(...):\n${code}`);
     const strlenVar = strlenMatch[1];
     assert.equal(strlenMatch[2].split(',').length, 1, `strlen must have 1 argument, got: ${strlenMatch[2]}`);
+    assert.equal((code.match(/\bstrlen\(/g) || []).length, 1, `strlen must be called once:\n${code}`);
 
-    const mallocMatch = code.match(new RegExp(`\\b(call_\\d+)\\s*=\\s*malloc\\(${strlenVar}\\s*\\+\\s*1\\)\\s*;`));
-    assert.ok(mallocMatch, `expected call_M = malloc(${strlenVar} + 1):\n${code}`);
+    const plusOne = `${strlenVar}\\s*\\+\\s*1`;
+    const sumVar = code.match(new RegExp(`\\b([A-Za-z_]\\w*)\\s*=\\s*${plusOne}\\s*;`))?.[1];
+    const mallocArg = sumVar ? `(?:${plusOne}|${sumVar})` : plusOne;
+    const mallocMatch = code.match(new RegExp(`\\b([A-Za-z_]\\w*)\\s*=\\s*malloc\\(${mallocArg}\\)\\s*;`));
+    assert.ok(mallocMatch, `expected p = malloc(${strlenVar} + 1):\n${code}`);
     const mallocVar = mallocMatch[1];
-    assert.match(code, new RegExp(`\\b${mallocVar}\\b.*==\\s*0|\\b0\\s*==\\s*${mallocVar}\\b`), `expected null check on ${mallocVar}:\n${code}`);
+    assert.match(code, new RegExp(`\\b${mallocVar}\\s*[!=]=\\s*0\\b|\\b0\\s*[!=]=\\s*${mallocVar}\\b`),
+      `expected null check on ${mallocVar}:\n${code}`);
 
-    // Return phi variable matches branch assignments and never uses uninitialized local_phi_
+    // Both paths return the malloc result (NULL on failure is that same value).
     assert.doesNotMatch(code, /\blocal_phi_\d+\b/, `must not emit local_phi_:\n${code}`);
-    const retPhiMatch = code.match(/\breturn\s+(phi_\d+)\s*;/);
-    assert.ok(retPhiMatch, `expected return phi_K;:\n${code}`);
-    const retPhi = retPhiMatch[1];
-    assert.match(code, new RegExp(`\\b${retPhi}\\s*=`), `expected branch assignment to ${retPhi}:\n${code}`);
+    const returns = [...code.matchAll(/\breturn\b([^;]*);/g)].map((m) => m[1]);
+    assert.ok(returns.length > 0, `expected a return:\n${code}`);
+    for (const value of returns) {
+      const phi = value.match(/^\s*(phi_\d+)\s*$/)?.[1];
+      if (phi) {
+        assert.match(code, new RegExp(`\\b${phi}\\s*=\\s*${mallocVar}\\b`), `expected ${phi} = ${mallocVar}:\n${code}`);
+      } else {
+        assert.match(value, new RegExp(`\\b${mallocVar}\\b|^\\s*(?:\\([^)]*\\)\\s*)*0\\s*$`),
+          `return must yield the malloc result or NULL:\n${code}`);
+      }
+    }
 
     assertAllGotoTargetsDefined(code, 'func_strdup_upper');
   } finally {
