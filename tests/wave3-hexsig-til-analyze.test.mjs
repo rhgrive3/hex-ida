@@ -809,3 +809,28 @@ test('hexsig abort fixture requires the correct normalization version and tail o
   assert.equal(match({...entry, tailOffset:undefined}).verdict, HEXSIG_VERDICT.REJECT);
   assert.equal(match({...entry, crc16:q.crc16 ^ 1}).verdict, HEXSIG_VERDICT.REJECT);
 });
+
+test('decoded legacy and cross-toolchain signature modes survive opposite query modes', async () => {
+  const {encodeHsig1Pack,decodeHsig1Pack} = await import('../js/analysis/signature/hex-sig-pack.js');
+  const bytes = new Uint8Array(40);
+  const dv = new DataView(bytes.buffer);
+  for (let i=0;i<32;i+=4) dv.setUint32(i,0xd503201f,true);
+  dv.setUint32(32,0x10000000,true);
+  dv.setUint32(36,0xf9400000,true);
+  const modes = ['legacy','cross-toolchain'];
+  const queries = modes.map(mode => buildHexSigMatchQuery(bytes,HEXSIG_ARCH_ARM64,null,null,mode));
+  assert.notEqual(queries[0].crc16,queries[1].crc16);
+  for (let i=0;i<modes.length;i++) {
+    const q = queries[i];
+    const e = {arch:HEXSIG_ARCH_ARM64, symbolName:'_mode', libId:0, pattern:q.pattern,
+      mask:new Uint8Array(32).fill(255), prologueLen:32, normalizerVersion:q.normalizerVersion,
+      normalizationMode:modes[i], patternHash64:q.patternHash64, crc16:q.crc16,
+      tailOffset:q.tailOffset,tailLen:q.tailLen};
+    const decoded = decodeHsig1Pack(encodeHsig1Pack({entries:[e],version:q.normalizerVersion,normalizationMode:modes[i]}));
+    const index = new HexSigIndex(decoded.entries,[{libId:0,name:'lib'}]);
+    for (const query of queries) {
+      assert.equal(index.match(query,{preferWasm:false}).verdict,HEXSIG_VERDICT.AUTO_NAME);
+      assert.equal(index.match(query,{preferWasm:true,wasmExports:{}}).verdict,HEXSIG_VERDICT.AUTO_NAME);
+    }
+  }
+});

@@ -68,6 +68,7 @@ export class HexSigIndex {
     this.prologueLensByArch = new Map();
     this.unindexedPatternByArch = new Map();
     this.hasCrossToolchainByArch = new Map();
+    this.hasLegacyByArch = new Map();
     this._wasmPackCache = null;
 
     for (const entry of entries) {
@@ -85,6 +86,8 @@ export class HexSigIndex {
     this.byArch.get(archId).push(idx);
     if (((entry.flags ?? 0) & HEXSIG_ENTRY_FLAGS.CROSS_TOOLCHAIN) !== 0 || entry.normalizationMode === 'cross-toolchain') {
       this.hasCrossToolchainByArch.set(archId, true);
+    } else {
+      this.hasLegacyByArch.set(archId, true);
     }
 
     let indexedByHash = false;
@@ -208,7 +211,9 @@ export class HexSigIndex {
       let lastRes = null;
       for (const part of this._wasmPackCache) {
         const { pack, origIndices, mode } = part;
-        const cross = opts.normalizationMode === 'cross-toolchain' || mode === 'cross-toolchain';
+        // The mounted pack determines its normalization; query preferences
+        // cannot reinterpret a stored CRC or prologue signature.
+        const cross = mode === 'cross-toolchain';
         if (cross && typeof ex.hex_hexsig_match_fn_ex !== 'function') {
           recordFallback('HEXSIG_JS_FALLBACK');
           return null;
@@ -411,6 +416,12 @@ export class HexSigIndex {
       if (c1) lookupVariants.push(c1);
     }
 
+    if (this.hasLegacyByArch.get(archId) && queryMode !== 'legacy' && query.codeBytes instanceof Uint8Array) {
+      const l2 = getNormalizedQuery(2, 'legacy');
+      const l1 = getNormalizedQuery(1, 'legacy');
+      if (l2) lookupVariants.push(l2);
+      if (l1) lookupVariants.push(l1);
+    }
     for (const variant of lookupVariants) {
       if (typeof variant.patternHash64 === 'bigint' && variant.patternHash64 !== 0n) {
         const exactBucket = this.byPatternHash.get(`${archId}:${variant.patternHash64}`);
@@ -498,7 +509,7 @@ export class HexSigIndex {
       const entryFlagCross = ((entry.flags ?? 0) & HEXSIG_ENTRY_FLAGS.CROSS_TOOLCHAIN) !== 0;
       const entryMode = (entryFlagCross || entry.normalizationMode === 'cross-toolchain')
         ? 'cross-toolchain'
-        : queryMode;
+        : 'legacy';
       const patternQuery = getNormalizedQuery(entryVersion, entryMode);
       const patternMatched = Boolean(
         patternQuery?.pattern
