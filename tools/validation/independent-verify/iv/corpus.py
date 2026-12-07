@@ -24,6 +24,7 @@ from .verify import Options, VerifierSelfCheckError, verify_subject
 
 _DEC = None
 _WASM = None
+_INIT_ERROR = None
 
 
 class _IdentityDecompiler:
@@ -40,13 +41,20 @@ class _IdentityDecompiler:
 
 
 def _init(wasm):
-    global _DEC, _WASM
+    global _DEC, _WASM, _INIT_ERROR
     _WASM = wasm
-    if wasm == "identity":
-        _DEC = _IdentityDecompiler()
-        return
-    from .decompiler import Decompiler
-    _DEC = Decompiler(wasm)
+    _DEC = None
+    _INIT_ERROR = None
+    try:
+        if wasm == "identity":
+            _DEC = _IdentityDecompiler()
+        else:
+            from .decompiler import Decompiler
+            _DEC = Decompiler(wasm)
+    except Exception as e:
+        # Pool replaces failed initializers indefinitely. Keep the worker alive
+        # and return a typed failure for every affected subject instead.
+        _INIT_ERROR = f"{type(e).__name__}: {e}"[:500]
 
 
 def cache_key(subject, code, opts: Options, fp: dict) -> str:
@@ -69,6 +77,8 @@ def run_case(job):
     work = Path(workroot) / sid.replace("@", "_")
     t0 = time.time()
     base = {"id": sid, "category": case["category"], "opt": opt_level, "seed": case["seed"]}
+    if _INIT_ERROR is not None:
+        return {**base, "verdict": "inconclusive", "reason": "decompiler-init-failed", "detail": _INIT_ERROR}
     try:
         subject = build_from_source(sid, case["source"], case["fname"], opt_level, work)
     except BuildError as e:

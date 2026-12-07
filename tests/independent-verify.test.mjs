@@ -245,3 +245,10 @@ test('adversarial common domain, literal coverage and exclusive reservations', (
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
 });
+
+
+test('adversarial bridge deadlines, worker initialization and fixture inventory', () => {
+  const probe = spawnSync('python3', ['-B', '-c', "from pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom types import SimpleNamespace as NS\nfrom unittest.mock import patch\nfrom iv import corpus, decompiler, reduce\nfrom dataclasses import asdict\nfrom iv.verify import Options\nimport json\nwith TemporaryDirectory() as d:\n    root=Path(d)\n    with patch.object(decompiler,'Decompiler',side_effect=RuntimeError('bad handshake')):\n        corpus._init('bad')\n    row=corpus.run_case(({'id':'f','category':'test','seed':1},'O0',asdict(Options()),root,None,{}))\n    assert row['reason']=='decompiler-init-failed',row\n    fx=root/'fixtures';fx.mkdir()\n    args=NS(fixtures=fx,out=root/'out',live=False)\n    with patch.object(reduce.tc,'runtime_objects'),patch.object(reduce,'original_exe'):\n        assert reduce.run_regress(args)==1\n        (fx/'a.json').write_text('{bad')\n        (fx/'b.json').write_text(json.dumps({'id':'valid'}))\n        (fx/'c.json').write_text(json.dumps({'id':'valid'}))\n        with patch.object(reduce,'check_fixture',return_value={'id':'valid','frozenDetected':True}):\n            assert reduce.run_regress(args)==1\n        rows=json.loads((args.out/'regress.json').read_text())['rows']\n        assert len(rows)==3 and rows[1]['frozenDetected'] and not rows[0]['frozenDetected'] and not rows[2]['frozenDetected']\n    wasm=root/'test.wasm';wasm.write_bytes(b'test')\n    script=root/'stall.mjs';script.write_text(\"process.stdout.write('{'); setInterval(()=>{},1000)\")\n    with patch.object(decompiler,'BRIDGE',script):\n        try: decompiler.Decompiler(wasm,timeout=0.25)\n        except TimeoutError:pass\n        else:raise AssertionError(\"partial bridge response accepted\")\n"], { cwd: TOOL, encoding: 'utf8', timeout: 30_000 });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+});

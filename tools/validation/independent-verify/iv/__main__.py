@@ -118,7 +118,7 @@ def main(argv=None):
         from .selftest import run_selftest
         res = run_selftest(Path(a.out), with_smt=not a.no_smt)
         print(json.dumps(res, indent=1))
-        return 0 if res.get("ok") or res.get("skipped") else 1
+        return 0 if res.get("ok") else 1
     if a.cmd == "regress":
         from .reduce import run_regress
         return run_regress(a)

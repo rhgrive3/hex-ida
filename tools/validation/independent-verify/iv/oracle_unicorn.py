@@ -81,10 +81,7 @@ def run_plan(plan, insn_limit=20_000_000):
     for vec in plan.vectors:
         uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         # Enable FP/SIMD (CPACR_EL1.FPEN) – unicorn starts with it disabled on some builds.
-        try:
-            uc.reg_write(A.UC_ARM64_REG_CPACR_EL1, 0x300000)
-        except Exception:  # noqa: BLE001
-            pass
+        uc.reg_write(A.UC_ARM64_REG_CPACR_EL1, 0x300000)
         pages = set()
         for im in plan.images:
             lo, hi = im.addr & ~0xFFF, (im.addr + len(im.data) + 0xFFF) & ~0xFFF

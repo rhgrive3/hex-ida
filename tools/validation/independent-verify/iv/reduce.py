@@ -531,13 +531,20 @@ def run_regress(a):
         from .decompiler import Decompiler
         dec = Decompiler(a.wasm)
     rows = []
+    seen = set()
     try:
         for f in fixtures:
-            fx = json.loads(f.read_text())
+            fx = {}
             try:
+                fx = json.loads(f.read_text())
+                if not isinstance(fx, dict) or not isinstance(fx.get('id'), str) or not fx['id']:
+                    raise ValueError('invalid fixture ID')
+                if fx['id'] in seen:
+                    raise ValueError('duplicate fixture ID')
+                seen.add(fx['id'])
                 rows.append(check_fixture(fx, out / "work" / f.stem, build_dir, dec))
             except Exception as e:  # malformed or unreproducible fixture is a recorded failure
-                rows.append({"id": fx.get("id", f.stem), "frozenDetected": False,
+                rows.append({"id": fx.get("id", f.stem) if isinstance(fx, dict) else f.stem, "frozenDetected": False,
                              "error": f"{type(e).__name__}: {e}"})
     finally:
         if dec:
@@ -548,4 +555,4 @@ def run_regress(a):
                                                                                       if r.get("live")})}}
     (out / "regress.json").write_text(json.dumps({"summary": summary, "rows": rows}, indent=1) + "\n")
     print(json.dumps(summary, indent=1))
-    return 1 if missed else 0
+    return 1 if missed or not rows else 0

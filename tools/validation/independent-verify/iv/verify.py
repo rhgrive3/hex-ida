@@ -227,10 +227,17 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
     domain = []
     conflicts = 0
     uni = None
-    if opts.unicorn and oracle_unicorn.available():
+    if opts.unicorn:
+        if not oracle_unicorn.available():
+            report.update(verdict='inconclusive', reason='independent-oracle-unavailable')
+            return report
         a_plan = Plan(plan.images, plan.ext_kinds, plan.vectors[:n], plan.entry, plan.timeout_ms, plan.max_calls,
                       plan.ret_overrides)
-        uni = oracle_unicorn.run_plan(a_plan)
+        try:
+            uni = oracle_unicorn.run_plan(a_plan)
+        except Exception as e:
+            report.update(verdict='inconclusive', reason='independent-oracle-failure', detail=str(e)[:500])
+            return report
     for i in range(n):
         r = orig_res[i]
         if r.status in (4, 9) or orig_res[n + i].status in (4, 9):

@@ -143,10 +143,7 @@ def run_unicorn(w, xs, vs, nzcv, mem, spmem, codebytes, exclusive=False):
     from unicorn import Uc, UcError, UC_ARCH_ARM64, UC_MODE_ARM
     from unicorn import arm64_const as A
     uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
-    try:
-        uc.reg_write(A.UC_ARM64_REG_CPACR_EL1, 0x300000)
-    except Exception:  # noqa: BLE001
-        pass
+    uc.reg_write(A.UC_ARM64_REG_CPACR_EL1, 0x300000)
     uc.mem_map(CODE, 0x1000)
     uc.mem_map(WIN, WIN_SIZE)
     uc.mem_map(SPWIN, SPWIN_SIZE)
