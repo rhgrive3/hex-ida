@@ -693,11 +693,13 @@ test('[PR-10008] VirtualList resize preserves logical top row for capped lists a
       assert.equal(afterTop, beforeTop, 'top visible row must remain stable across capped resize');
       assert.ok(vl.root.scrollTop < 500_000 && vl.root.scrollTop > 499_000, `expected adjusted scrollTop, got ${vl.root.scrollTop}`);
 
-      // Clamps cleanly at the end when growing from the bottom of a capped list
+      // Clamps cleanly at the end when growing from the bottom of a capped list,
+      // even when the browser synchronously pre-clamps scrollTop before ResizeObserver fires.
       vl.root.clientHeight = 240;
       vl.root.scrollTop = 1_000_000 - 240;
       vl.render();
       vl.root.clientHeight = 720;
+      vl.root.scrollTop = 1_000_000 - 720;
       for (const ro of observers) ro.trigger();
       assert.equal(vl.root.scrollTop, 1_000_000 - 720, 'bottom resize must clamp scrollTop to new maxScroll');
       const bottomIndices = vl.window.children.map((c) => Number(c.dataset.virtualIndex));

@@ -319,17 +319,22 @@ async function checkVirtualListResize(page, prefix) {
         list.render();
         await settleLayout();
         const beforeScroll = list.root.scrollTop;
+        const beforeTopRow = Number(list.window.children[0]?.dataset.virtualIndex);
         list.root.style.height = '720px';
         await settleLayout();
         const viewportBottom = list.root.getBoundingClientRect().top + list.root.clientTop + list.root.clientHeight;
         const rowBottom = list.window.lastElementChild.getBoundingClientRect().bottom;
+        const afterTopRow = Number(list.window.children[0]?.dataset.virtualIndex);
         const scrollPreserved = length * 64 <= 1_000_000
           ? list.root.scrollTop === beforeScroll && beforeScroll > 0
           : Math.abs(list.root.scrollTop - beforeScroll) <= 2 && list.root.scrollTop > 0;
+        const topRowPreserved = Number.isInteger(beforeTopRow)
+          && Math.abs(afterTopRow - beforeTopRow) <= (length * 64 <= 1_000_000 ? 0 : 1);
         results.push({
           length,
           gap: Math.max(0, viewportBottom - rowBottom),
           scrollPreserved,
+          topRowPreserved,
           mountedRows: list.window.childElementCount,
         });
       } finally {
@@ -339,9 +344,10 @@ async function checkVirtualListResize(page, prefix) {
     }
     return results;
   });
-  for (const { length, gap, scrollPreserved, mountedRows } of candidates) {
+  for (const { length, gap, scrollPreserved, topRowPreserved, mountedRows } of candidates) {
     check(`${prefix}: resized ${length}-row virtual list fills viewport without scrolling`,
-      gap <= 1 && scrollPreserved && mountedRows <= 25, `gap=${gap}px, scrollPreserved=${scrollPreserved}, mountedRows=${mountedRows}`);
+      gap <= 1 && scrollPreserved && topRowPreserved && mountedRows <= 25,
+      `gap=${gap}px, scrollPreserved=${scrollPreserved}, topRowPreserved=${topRowPreserved}, mountedRows=${mountedRows}`);
   }
 }
 

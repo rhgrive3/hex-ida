@@ -535,6 +535,8 @@ export class VirtualList {
     this.onScroll = () => this.render();
     this.root.addEventListener('scroll', this.onScroll, { passive: true });
     this._lastTranslateY = null;
+    this._renderedAnchorRow = null;
+    this._renderedAtBottom = false;
     this.setItems(items);
     // The viewport can grow (e.g. after rotation) without a scroll event.
     this.resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
@@ -553,11 +555,16 @@ export class VirtualList {
     if (Number.isFinite(totalHeight) && totalHeight <= MAX_SPACER_HEIGHT) return;
     const prev = cappedMetrics(length, this.rowHeight, prevHeight);
     const next = cappedMetrics(length, this.rowHeight, nextHeight);
-    const rawScrollTop = Number(this.root.scrollTop);
-    const prevScrollTop = Number.isFinite(rawScrollTop) ? Math.max(0, Math.min(prev.maxScroll, rawScrollTop)) : 0;
-    const prevRatio = prev.maxScroll > 0 ? prevScrollTop / prev.maxScroll : 0;
-    const anchorRow = prevRatio * prev.maxVirtualRow;
-    const clampedRow = Math.min(next.maxVirtualRow, Math.max(0, anchorRow));
+    let anchorRow = this._renderedAnchorRow;
+    if (!Number.isFinite(anchorRow)) {
+      const rawScrollTop = Number(this.root.scrollTop);
+      const prevScrollTop = Number.isFinite(rawScrollTop) ? Math.max(0, Math.min(prev.maxScroll, rawScrollTop)) : 0;
+      const prevRatio = prev.maxScroll > 0 ? prevScrollTop / prev.maxScroll : 0;
+      anchorRow = prevRatio * prev.maxVirtualRow;
+    }
+    const clampedRow = this._renderedAtBottom
+      ? next.maxVirtualRow
+      : Math.min(next.maxVirtualRow, Math.max(0, anchorRow));
     this.root.scrollTop = next.maxVirtualRow > 0 ? (clampedRow / next.maxVirtualRow) * next.maxScroll : 0;
   }
 
@@ -573,6 +580,8 @@ export class VirtualList {
     this.first = undefined;
     this.last = undefined;
     this._lastTranslateY = null;
+    this._renderedAnchorRow = null;
+    this._renderedAtBottom = false;
     this.render(true);
   }
 
@@ -604,11 +613,15 @@ export class VirtualList {
       const { maxVirtualRow } = cappedMetrics(length, this.rowHeight, height, spacerHeight);
       const ratio = maxScroll > 0 ? scrollTop / maxScroll : 0;
       const virtualRow = ratio * maxVirtualRow;
+      this._renderedAnchorRow = virtualRow;
+      this._renderedAtBottom = maxScroll > 0 && scrollTop >= maxScroll;
       const rawFirst = length > 0 ? Math.min(length - 1, Math.max(0, Math.floor(virtualRow))) : 0;
       offsetInRow = (virtualRow - rawFirst) * this.rowHeight;
       first = Math.max(0, rawFirst - overscan);
       translateY = Math.round(scrollTop - ((rawFirst - first) * this.rowHeight + offsetInRow));
     } else {
+      this._renderedAnchorRow = null;
+      this._renderedAtBottom = false;
       const rawFirst = Math.floor(scrollTop / this.rowHeight);
       offsetInRow = scrollTop - rawFirst * this.rowHeight;
       first = Math.max(0, rawFirst - overscan);
