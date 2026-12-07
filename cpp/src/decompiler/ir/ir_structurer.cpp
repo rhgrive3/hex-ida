@@ -1041,46 +1041,52 @@ class CfgStructurer {
     // Inside an enclosing loop, a switch case that exits directly to outer loop_exit
     // (when loop_exit != merge_block) cannot use C `break;` (which only breaks the switch)
     // and would otherwise duplicate loop_exit inside and outside the loop.
+    // Use a single O(V + E) multi-source BFS seeded with all case targets + default
+    // (strictly equivalent to per-case reachability without O(C*(V+E)) work blowup).
     if (loop_exit >= 0 && loop_exit != merge_block) {
-      // Reuse one worklist and generation-stamped visited array for all cases.
-      uint32_t* vis = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
-      uint32_t* q = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
-      uint32_t stamp = 0u;
-      auto case_reaches_outer_exit = [&](int32_t start) -> bool {
-        if (!is_valid_block(start) || start == merge_block) return false;
-        if (start == loop_exit) return true;
-        if (!vis || !q || stamp == UINT32_MAX) return true;  // conservative on OOM
-        ++stamp;
-        uint32_t qh = 0u;
-        uint32_t qt = 0u;
-        vis[static_cast<uint32_t>(start)] = stamp;
-        q[qt++] = static_cast<uint32_t>(start);
-        while (qh < qt) {
-          if (!charge_work()) return true;
-          const uint32_t u = q[qh++];
-          for (uint32_t e = succ_off_[u]; e < succ_off_[u + 1u]; ++e) {
-            if (!charge_work()) return true;
-            const uint32_t v = succ_dst_[e];
-            const int32_t vi = static_cast<int32_t>(v);
-            if (vi == loop_exit) return true;
-            if (vi == merge_block || vi == loop_header) continue;
-            if (vis[v] != stamp) {
-              vis[v] = stamp;
-              q[qt++] = v;
-            }
-          }
-        }
+      if (!sw_bfs_vis_) sw_bfs_vis_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+      if (!sw_bfs_q_) sw_bfs_q_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+      if (!sw_bfs_vis_ || !sw_bfs_q_ || sw_bfs_stamp_ == UINT32_MAX) {
+        abort_reason_ = STRUCT_DEGRADE_ARENA_OOM;
         return false;
-      };
-      for (size_t gi = 0u; gi < unique_targets.size(); ++gi) {
-        if (case_reaches_outer_exit(unique_targets[gi])) {
-          if (abort_reason_ != STRUCT_DEGRADE_WORK_BUDGET) abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
+      }
+      const uint32_t stamp = ++sw_bfs_stamp_;
+      uint32_t qh = 0u;
+      uint32_t qt = 0u;
+      auto seed_target = [&](int32_t start) -> bool {
+        if (!is_valid_block(start) || start == merge_block || start == loop_header) return true;
+        if (start == loop_exit) {
+          abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
           return false;
         }
+        const uint32_t su = static_cast<uint32_t>(start);
+        if (sw_bfs_vis_[su] != stamp) {
+          sw_bfs_vis_[su] = stamp;
+          sw_bfs_q_[qt++] = su;
+        }
+        return true;
+      };
+      for (size_t gi = 0u; gi < unique_targets.size(); ++gi) {
+        if (!seed_target(unique_targets[gi])) return false;
       }
-      if (has_default && case_reaches_outer_exit(blk.switch_default)) {
-        if (abort_reason_ != STRUCT_DEGRADE_WORK_BUDGET) abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
-        return false;
+      if (has_default && !seed_target(blk.switch_default)) return false;
+      while (qh < qt) {
+        if (!charge_work()) return false;
+        const uint32_t u = sw_bfs_q_[qh++];
+        for (uint32_t e = succ_off_[u]; e < succ_off_[u + 1u]; ++e) {
+          if (!charge_work()) return false;
+          const uint32_t v = succ_dst_[e];
+          const int32_t vi = static_cast<int32_t>(v);
+          if (vi == loop_exit) {
+            abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
+            return false;
+          }
+          if (vi == merge_block || vi == loop_header) continue;
+          if (sw_bfs_vis_[v] != stamp) {
+            sw_bfs_vis_[v] = stamp;
+            sw_bfs_q_[qt++] = v;
+          }
+        }
       }
     }
 
@@ -1691,6 +1697,9 @@ class CfgStructurer {
 
   int32_t* header_to_loop_ = nullptr;
   hex::Vec<LoopInfo> loops_{};
+  uint32_t* sw_bfs_vis_ = nullptr;
+  uint32_t* sw_bfs_q_ = nullptr;
+  uint32_t sw_bfs_stamp_ = 0u;
 
   uint32_t work_steps_ = 0u;
   uint32_t emitted_stmts_ = 0u;

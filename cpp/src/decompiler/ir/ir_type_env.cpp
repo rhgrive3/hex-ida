@@ -296,6 +296,29 @@ bool is_ident_char(char c) {
 
 // Match both unnamed `ret (*)(args)` and named `ret (*cb)(args)` function pointers.
 uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
+  // Skip whitespace and C/C++ comments (returns false on unterminated /* comment).
+  auto skip_ws_and_comments = [&](uint32_t& pos) -> bool {
+    while (pos < n) {
+      if (ascii_is_space(p[pos])) {
+        ++pos;
+        continue;
+      }
+      if (p[pos] == '/' && pos + 1u < n && p[pos + 1u] == '*') {
+        pos += 2u;
+        while (pos + 1u < n && !(p[pos] == '*' && p[pos + 1u] == '/')) ++pos;
+        if (pos + 1u >= n) return false;
+        pos += 2u;
+        continue;
+      }
+      if (p[pos] == '/' && pos + 1u < n && p[pos + 1u] == '/') {
+        pos += 2u;
+        while (pos < n && p[pos] != '\n') ++pos;
+        continue;
+      }
+      break;
+    }
+    return true;
+  };
   // Skip complete lexical tokens before balancing parentheses. A quote or
   // comment containing ')' is not a declarator delimiter.
   auto skip_token = [&](uint32_t& pos) -> bool {
@@ -311,17 +334,8 @@ uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
       }
       return false;
     }
-    if (p[pos] == '/' && pos + 1u < n && p[pos + 1u] == '*') {
-      pos += 2u;
-      while (pos + 1u < n && !(p[pos] == '*' && p[pos + 1u] == '/')) ++pos;
-      if (pos + 1u >= n) return false;
-      pos += 2u;
-      return true;
-    }
-    if (p[pos] == '/' && pos + 1u < n && p[pos + 1u] == '/') {
-      pos += 2u;
-      while (pos < n && p[pos] != '\n') ++pos;
-      return true;
+    if (p[pos] == '/' && pos + 1u < n && (p[pos + 1u] == '*' || p[pos + 1u] == '/')) {
+      return skip_ws_and_comments(pos);
     }
     ++pos;
     return true;
@@ -336,46 +350,92 @@ uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
     }
     return depth == 0u;
   };
-  uint32_t i = 0u;
-  while (i < n && p[i] != '(') if (!skip_token(i)) return 2u;
-  if (i == n) return 0u;
-  // Parenthesized type specifiers are not function declarators. Skip each
-  // balanced group before inspecting the outer declarator.
-  auto ends_with_specifier = [&](uint32_t end, const char* word, uint32_t len) {
-    return end >= len && hex::mem_cmp(p + end - len, word, len) == 0 &&
-           (end == len || !is_ident_char(p[end - len - 1u]));
+  auto is_paren_specifier = [&](uint32_t start, uint32_t len) -> bool {
+    return str_eq_lit(p + start, len, "_Atomic") ||
+           str_eq_lit(p + start, len, "typeof") ||
+           str_eq_lit(p + start, len, "__typeof__") ||
+           str_eq_lit(p + start, len, "__typeof") ||
+           str_eq_lit(p + start, len, "typeof_unqual") ||
+           str_eq_lit(p + start, len, "__attribute__") ||
+           str_eq_lit(p + start, len, "__attribute") ||
+           str_eq_lit(p + start, len, "_Alignas") ||
+           str_eq_lit(p + start, len, "alignas");
   };
-  for (;;) {
-    uint32_t prefix_end = i;
-    while (prefix_end > 0u && ascii_is_space(p[prefix_end - 1u])) --prefix_end;
-    if (!ends_with_specifier(prefix_end, "_Atomic", 7u) &&
-        !ends_with_specifier(prefix_end, "typeof", 6u) &&
-        !ends_with_specifier(prefix_end, "__typeof__", 10u) &&
-        !ends_with_specifier(prefix_end, "__typeof", 8u) &&
-        !ends_with_specifier(prefix_end, "typeof_unqual", 13u)) break;
-    if (!skip_group(i)) return 2u;
-    while (i < n && p[i] != '(') if (!skip_token(i)) return 2u;
-    if (i == n) return 0u;
+
+  // Scan forward to the outer declarator '(', skipping parenthesized type
+  // specifiers/attributes (e.g. _Atomic(...), typeof(...), __attribute__((...)), _Alignas(...))
+  // and any intervening whitespace or comments.
+  uint32_t i = 0u;
+  bool seen_non_attr_prefix = false;
+  uint32_t last_ident_start = 0u;
+  uint32_t last_ident_len = 0u;
+  while (i < n) {
+    if (!skip_ws_and_comments(i)) return 2u;
+    if (i >= n) return 0u;
+    if (p[i] == '(') {
+      if (last_ident_len > 0u && is_paren_specifier(last_ident_start, last_ident_len)) {
+        if (!skip_group(i)) return 2u;
+        last_ident_len = 0u;
+        continue;
+      }
+      break;
+    }
+    if (is_ident_char(p[i])) {
+      last_ident_start = i;
+      while (i < n && is_ident_char(p[i])) ++i;
+      last_ident_len = i - last_ident_start;
+      if (!is_paren_specifier(last_ident_start, last_ident_len)) {
+        seen_non_attr_prefix = true;
+      }
+    } else {
+      last_ident_len = 0u;
+      seen_non_attr_prefix = true;
+      if (!skip_token(i)) return 2u;
+    }
   }
+  if (i >= n) return 0u;
   // Never search inside a rejected outer declarator for a nested callback.
   // A nonzero unsupported depth forces the caller to keep UNKNOWN.
-  if (i == 0u) return 2u;
+  if (i == 0u || !seen_non_attr_prefix) return 2u;
   uint32_t j = i + 1u;
-  while (j < n && ascii_is_space(p[j])) ++j;
+  if (!skip_ws_and_comments(j)) return 2u;
   if (j >= n || p[j] != '*') return 2u;
   ++j;
   uint32_t depth = 1u;
-  while (j < n && (ascii_is_space(p[j]) || p[j] == '*' || is_ident_char(p[j]))) {
-    if (p[j] == '*') ++depth;
-    ++j;
+  while (j < n) {
+    if (!skip_ws_and_comments(j)) return 2u;
+    if (j >= n || p[j] == ')') break;
+    if (p[j] == '*') {
+      ++depth;
+      ++j;
+    } else if (is_ident_char(p[j])) {
+      ++j;
+    } else {
+      return 2u;
+    }
   }
   if (j >= n || p[j] != ')') return 2u;
   ++j;
-  while (j < n && ascii_is_space(p[j])) ++j;
+  if (!skip_ws_and_comments(j)) return 2u;
   if (j >= n || p[j] != '(') return 2u;
   if (!skip_group(j)) return 2u;
-  while (j < n && ascii_is_space(p[j])) ++j;
-  if (j != n) return 2u;
+  // Allow trailing whitespace, comments, and trailing __attribute__((...)).
+  for (;;) {
+    if (!skip_ws_and_comments(j)) return 2u;
+    if (j >= n) break;
+    if (is_ident_char(p[j])) {
+      const uint32_t tok_s = j;
+      while (j < n && is_ident_char(p[j])) ++j;
+      const uint32_t tok_len = j - tok_s;
+      if (str_eq_lit(p + tok_s, tok_len, "__attribute__") ||
+          str_eq_lit(p + tok_s, tok_len, "__attribute")) {
+        if (!skip_ws_and_comments(j)) return 2u;
+        if (j >= n || p[j] != '(' || !skip_group(j)) return 2u;
+        continue;
+      }
+    }
+    return 2u;
+  }
   return depth;
 }
 
@@ -438,19 +498,17 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   uint8_t ptr_depth = 0u;
   const char* base_p = p;
   uint32_t base_n = n;
-  uint8_t trailing_const_before_star = 0u;
-  // Pointer depths at which a trailing `const` was stripped, right to left.
-  // Only one stripped after every `*` (left of all stars) qualifies the
-  // pointee; `char *const` is a const pointer, not a pointer to const.
-  uint8_t const_depth_mask = 0u;
+  // Tracks whether `const` was stripped to the left of all `*` (qualifying the
+  // pointee or non-pointer base type). Reset whenever another `*` is stripped,
+  // avoiding any bitmask saturation collision at 8+ pointer levels.
+  bool const_after_last_star = false;
   for (;;) {
     trim_span(base_p, base_n);
     for (;;) {
       if (base_n >= 5u &&
           hex::mem_cmp(base_p + base_n - 5u, "const", 5u) == 0 &&
           (base_n == 5u || ascii_is_space(base_p[base_n - 6u]) || base_p[base_n - 6u] == '*')) {
-        if (ptr_depth == 0u) trailing_const_before_star = 1u;
-        const_depth_mask = static_cast<uint8_t>(const_depth_mask | (1u << ptr_depth));
+        const_after_last_star = true;
         base_n -= 5u;
         trim_span(base_p, base_n);
         continue;
@@ -473,13 +531,15 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
     }
     if (base_n > 0u && base_p[base_n - 1u] == '*') {
       if (ptr_depth < 7u) ++ptr_depth;
+      const_after_last_star = false;
       --base_n;
       continue;
     }
     break;
   }
 
-  if ((const_depth_mask & (1u << ptr_depth)) != 0u) is_const_flag = 1u;
+  if (const_after_last_star) is_const_flag = 1u;
+  if (base_n == 0u) return IrType::unknown();
 
   if (ptr_depth > 0u) {
     return IrType::ptr(ptr_depth, base_p, base_n, TIL_TYPE_UNKNOWN, is_const_flag);
@@ -487,9 +547,6 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
 
   p = base_p;
   n = base_n;
-  if (n == 0u) return IrType::unknown();
-
-  if (trailing_const_before_star != 0u) is_const_flag = 1u;
   auto with_const = [is_const_flag](IrType t) -> IrType {
     if (!t.is_unknown() && is_const_flag != 0u) {
       t.is_const = 1u;
