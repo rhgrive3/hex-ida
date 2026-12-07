@@ -184,15 +184,13 @@ static bool sv_equals_cstr(hex::StringView sv, const char* s) {
   return sv == hex::StringView(s, n);
 }
 
-// Functions and type-generic macros declared by <math.h> (C99/C11 + POSIX/GNU).
+// Functions and type-generic macros guaranteed by C99/C11 <math.h>.
 static bool is_math_header_name(hex::StringView name) {
   if (name.empty()) return false;
   static constexpr const char* kExact[] = {
-      "fpclassify", "isfinite", "isnormal", "signbit",
+      "fpclassify", "isfinite", "isinf", "isnan", "isnormal", "signbit",
       "isgreater", "isgreaterequal", "isless", "islessequal",
-      "islessgreater", "isunordered",
-      "lgamma_r", "lgammaf_r", "lgammal_r",
-      "gamma_r", "gammaf_r", "gammal_r"};
+      "islessgreater", "isunordered"};
   for (const char* m : kExact) {
     if (sv_equals_cstr(name, m)) return true;
   }
@@ -201,19 +199,17 @@ static bool is_math_header_name(hex::StringView name) {
   const hex::StringView trimmed = has_fl ? hex::StringView(name.data(), name.size() - 1u) : name;
   static constexpr const char* kBase[] = {
       "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh",
-      "cbrt", "ceil", "copysign", "cos", "cosh", "drem",
-      "erf", "erfc", "exp", "exp10", "exp2", "expm1",
-      "fabs", "fdim", "finite", "floor", "fma", "fmax", "fmin", "fmod", "frexp",
-      "gamma", "hypot", "ilogb", "isinf", "isnan",
-      "j0", "j1", "jn",
+      "cbrt", "ceil", "copysign", "cos", "cosh",
+      "erf", "erfc", "exp", "exp2", "expm1",
+      "fabs", "fdim", "floor", "fma", "fmax", "fmin", "fmod", "frexp",
+      "hypot", "ilogb",
       "ldexp", "lgamma", "llrint", "llround", "log", "log10", "log1p", "log2", "logb",
       "lrint", "lround",
       "modf", "nan", "nearbyint", "nextafter", "nexttoward",
-      "pow", "pow10",
+      "pow",
       "remainder", "remquo", "rint", "round",
-      "scalb", "scalbln", "scalbn", "significand", "sin", "sincos", "sinh", "sqrt",
-      "tan", "tanh", "tgamma", "trunc",
-      "y0", "y1", "yn"};
+      "scalbln", "scalbn", "sin", "sinh", "sqrt",
+      "tan", "tanh", "tgamma", "trunc"};
   for (const char* m : kBase) {
     if (sv_equals_cstr(name, m) || (has_fl && sv_equals_cstr(trimmed, m))) return true;
   }
@@ -2347,7 +2343,11 @@ class CPrinter {
         emit_indent(indent);
         if (s->expr) {
           emit_c("return ");
-          emit_expr(s->expr, depth + 1u);
+          if (cur_func_) {
+            emit_assigned_value(cur_func_->ret_type, s->expr, depth + 1u);
+          } else {
+            emit_expr(s->expr, depth + 1u);
+          }
           emit_ch(';');
         } else {
           emit_c("return;");

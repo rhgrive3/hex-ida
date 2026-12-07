@@ -207,24 +207,47 @@ char *func_strdup_upper(const char *s) {
       `expected null check on ${mallocVar}:\n${code}`);
 
     // Both paths return the malloc result (NULL on failure is that same value).
-    assert.doesNotMatch(code, /\blocal_phi_\d+\b/, `must not emit local_phi_:\n${code}`);
-    const returns = [...code.matchAll(/\breturn\b([^;]*);/g)].map((m) => m[1]);
-    assert.ok(returns.length > 0, `expected a return:\n${code}`);
-    for (const value of returns) {
-      const phi = value.match(/^\s*(phi_\d+)\s*$/)?.[1];
-      if (phi) {
-        assert.match(code, new RegExp(`\\b${phi}\\s*=\\s*${mallocVar}\\b`), `expected ${phi} = ${mallocVar}:\n${code}`);
-      } else {
-        assert.match(value, new RegExp(`\\b${mallocVar}\\b|^\\s*(?:\\([^)]*\\)\\s*)*0\\s*$`),
-          `return must yield the malloc result or NULL:\n${code}`);
-      }
-    }
+    assertReturnsMallocOrNull(code, mallocVar);
 
     assertAllGotoTargetsDefined(code, 'func_strdup_upper');
   } finally {
     await product.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+function assertReturnsMallocOrNull(code, mallocVar) {
+  assert.doesNotMatch(code, /\blocal_phi_\d+\b/, `must not emit local_phi_:\n${code}`);
+  const returns = [...code.matchAll(/\breturn\b([^;]*);/g)].map((m) => m[1]);
+  assert.ok(returns.length > 0, `expected a return:\n${code}`);
+  const castPrefix = '(?:\\([^)]*\\)\\s*)*';
+  const exactMallocOrNull = new RegExp(`^\\s*${castPrefix}(?:${mallocVar}|0)\\s*$`);
+  for (const value of returns) {
+    const phi = value.match(/^\s*(phi_\d+)\s*$/)?.[1];
+    if (phi) {
+      assert.match(code, new RegExp(`\\b${phi}\\s*=\\s*${castPrefix}${mallocVar}\\s*;`),
+        `expected ${phi} = ${mallocVar}:\n${code}`);
+    } else {
+      assert.match(value, exactMallocOrNull,
+        `return must yield the malloc result or NULL:\n${code}`);
+    }
+  }
+}
+
+test('3b. assertReturnsMallocOrNull accepts exact malloc/NULL and rejects pointer arithmetic', () => {
+  assertReturnsMallocOrNull('void *f(void) { void *p = malloc(4); if (!p) return 0; return p; }', 'p');
+  assertReturnsMallocOrNull('void *f(void) { void *p = malloc(4); if (!p) return (void *)0; return (void *)p; }', 'p');
+  assertReturnsMallocOrNull('void *f(void) { void *p = malloc(4); void *phi_0; if (p) { phi_0 = p; } else { phi_0 = 0; } return phi_0; }', 'p');
+
+  assert.throws(() => {
+    assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); return p + 1; }', 'p');
+  }, /return must yield the malloc result or NULL/);
+  assert.throws(() => {
+    assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); return (char *)p + 1; }', 'p');
+  }, /return must yield the malloc result or NULL/);
+  assert.throws(() => {
+    assertReturnsMallocOrNull('void *f(void) { char *p = malloc(4); char *phi_0 = p + 1; return phi_0; }', 'p');
+  }, /expected phi_0 = p/);
 });
 
 test('4. shared firstNode anchors and irreducible CFG never emit undefined loc_XXX labels', () => {

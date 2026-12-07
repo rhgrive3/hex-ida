@@ -29,6 +29,19 @@ static bool linemap_has(const HexLineMapEntry* lm, uint32_t cnt, uint32_t line_n
   return false;
 }
 
+static bool check_c_syntax_gnu11(const char* code, const char* extra_flags = "") {
+  char cmd[512];
+  std::snprintf(cmd, sizeof(cmd),
+                "clang -fsyntax-only -x c -std=gnu11 -Werror=int-conversion %s -",
+                extra_flags ? extra_flags : "");
+  std::FILE* pipe = popen(cmd, "w");
+  if (!pipe) return false;
+  const size_t n = std::strlen(code);
+  const size_t written = std::fwrite(code, 1u, n, pipe);
+  const int rc = pclose(pipe);
+  return written == n && rc == 0;
+}
+
 static void init_arena(uint8_t* storage, size_t cap, hex::Arena& arena) {
   std::memset(storage, 0, cap);
   arena.init_fixed(storage, cap);
@@ -1010,6 +1023,90 @@ static void test_call_extern_math_header_cast_priority_and_custom_ptr() {
     assert(contains(pr.text, "extern struct Foo* sub_struct_only();\n"));
     assert(contains(pr.text, "extern uint64_t sub_custom_mix();\n"));
     assert(contains(pr.text, "s = ((MyStruct*)sub_custom_mix());"));
+  }
+
+  // 4. POSIX/GNU <math.h> extensions (e.g. lgamma_r, exp10, sincos, j0) must
+  // keep their extern declarations even when #include <math.h> is emitted, and
+  // compile cleanly under -std=gnu11.
+  {
+    CDecl params[2] = {
+        b.make_decl("x", CType::f(64u)),
+        b.make_decl("signp", CType::ptr_to(CType::i(32u))),
+    };
+    CExpr* args[2] = {
+        b.make_var("x", CType::f(64u)),
+        b.make_var("signp", CType::ptr_to(CType::i(32u))),
+    };
+    CExpr* call_lgamma_r = b.make_call("lgamma_r", args, 2u, CType::f(64u));
+    CExpr* call_sin = b.make_call("sin", args, 1u, CType::f(64u));
+    CExpr* sum = b.make_binary(CBIN_ADD, call_lgamma_r, call_sin, CType::f(64u));
+    CStmt* stmts[1] = {b.make_return(sum)};
+    CFuncAst fn{};
+    fn.name = "use_lgamma_r_with_math";
+    fn.ret_type = CType::f(64u);
+    fn.params = params;
+    fn.param_count = 2u;
+    fn.body = b.make_block(stmts, 1u);
+    fn.arm64_math_header = true;
+
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    opts.emit_stdint_header = true;
+    CPrintResult pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    assert(contains(pr.text, "#include <math.h>\n"));
+    assert(contains(pr.text, "extern double lgamma_r();\n"));
+    assert(!contains(pr.text, "extern double sin();"));
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+
+  // 5. Tail-call return of a typed pointer/integer callee must cast when the
+  // wrapper's authoritative return type is an integer/pointer counterpart.
+  {
+    CStmt* stmts_int[1] = {
+        b.make_return(b.make_call("external_ptr", nullptr, 0u, CType::ptr_to(CType::void_t()))),
+    };
+    CFuncAst fn_int{};
+    fn_int.name = "wrapper_int";
+    fn_int.ret_type = CType::u(64u);
+    fn_int.body = b.make_block(stmts_int, 1u);
+
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    opts.emit_stdint_header = true;
+    CPrintResult pr_int = print_c_function(arena, fn_int, opts);
+    assert(pr_int.ok && !pr_int.truncated);
+    assert(contains(pr_int.text, "extern void* external_ptr();\n"));
+    assert(contains(pr_int.text, "return (uint64_t)external_ptr();"));
+    assert(check_c_syntax_gnu11(pr_int.text));
+
+    CStmt* stmts_ptr[1] = {
+        b.make_return(b.make_call("external_u64", nullptr, 0u, CType::u(64u))),
+    };
+    CFuncAst fn_ptr{};
+    fn_ptr.name = "wrapper_ptr";
+    fn_ptr.ret_type = CType::ptr_to(CType::void_t());
+    fn_ptr.body = b.make_block(stmts_ptr, 1u);
+
+    CPrintResult pr_ptr = print_c_function(arena, fn_ptr, opts);
+    assert(pr_ptr.ok && !pr_ptr.truncated);
+    assert(contains(pr_ptr.text, "extern uint64_t external_u64();\n"));
+    assert(contains(pr_ptr.text, "return (void*)external_u64();"));
+    assert(check_c_syntax_gnu11(pr_ptr.text));
+
+    // Matching pointer return type must not emit a redundant cast.
+    CStmt* stmts_same[1] = {
+        b.make_return(b.make_call("external_ptr", nullptr, 0u, CType::ptr_to(CType::void_t()))),
+    };
+    CFuncAst fn_same{};
+    fn_same.name = "wrapper_same_ptr";
+    fn_same.ret_type = CType::ptr_to(CType::void_t());
+    fn_same.body = b.make_block(stmts_same, 1u);
+
+    CPrintResult pr_same = print_c_function(arena, fn_same, opts);
+    assert(pr_same.ok && !pr_same.truncated);
+    assert(contains(pr_same.text, "return external_ptr();"));
+    assert(check_c_syntax_gnu11(pr_same.text));
   }
 }
 

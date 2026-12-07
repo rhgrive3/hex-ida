@@ -1649,7 +1649,16 @@ struct LoweringCtx {
     };
 
     bool need_typed_unproto_cast = false;
-    if (!self_call && (!site || !site->has_proto)) {
+    bool has_variadic_arg = site && site->has_proto && site->variadic_arg_count > 0u;
+    if (site && site->has_proto && !has_variadic_arg) {
+      for (uint32_t a = 0u; a < site->arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
+        if (site->abi.args[a].is_variadic_anonymous) {
+          has_variadic_arg = true;
+          break;
+        }
+      }
+    }
+    if (!self_call && (!site || !site->has_proto || !has_variadic_arg)) {
       bool has_f32_arg = false;
       bool has_wide128_arg = false;
       bool has_vector128_arg = false;
@@ -1668,15 +1677,21 @@ struct LoweringCtx {
               arg->type.custom_name == hex::StringView("hex_vec128_t", 12u)) has_vector128_arg = true;
         }
       }
-      if ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u) {
-        if (!has_vector128_arg || has_unknown_arg_type) {
-          if (unknown_arg_count) ++*unknown_arg_count;
+      if (!site || !site->has_proto) {
+        if ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u) {
+          if (!has_vector128_arg || has_unknown_arg_type) {
+            if (unknown_arg_count) ++*unknown_arg_count;
+          }
+        }
+        if ((has_f32_arg || has_wide128_arg) && unknown_arg_count && has_unknown_arg_type) {
+          ++*unknown_arg_count;
         }
       }
+      // Preserve a typed call when float/128-bit args are passed, because
+      // CPrinter emits unprototyped extern declarations (`extern ret fn();`)
+      // where default argument promotion would promote float -> double.
       if ((has_f32_arg || has_wide128_arg) && !has_unknown_arg_type) {
         need_typed_unproto_cast = true;
-      } else if ((has_f32_arg || has_wide128_arg) && unknown_arg_count) {
-        ++*unknown_arg_count;
       }
     }
 

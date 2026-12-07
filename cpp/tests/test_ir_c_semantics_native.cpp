@@ -713,6 +713,109 @@ int main(void) {
   unlink(source.c_str());
   unlink(binary.c_str());
   rmdir(dir);
+
+  // Direct call with a proven float parameter (site->has_proto) must not
+  // promote float -> double at the call site when compiled in a separate TU at -O0.
+  {
+    const uint32_t call_twice_words[] = {
+        0xa9bf7bfdu,  // stp x29, x30, [sp, #-16]!
+        0x910003fdu,  // mov x29, sp
+        0x1e204000u,  // fmov s0, s0 (establish 32-bit float parameter type)
+        0x940003fdu,  // bl 0x2000 (from base 0x1000 + 12)
+        0xa8c17bfdu,  // ldp x29, x30, [sp], #16
+        0xd65f03c0u,  // ret
+    };
+    hex::abi::TypeDesc arg_desc{};
+    arg_desc.type_name = "float";
+    arg_desc.abi_class_hint = "float";
+    arg_desc.bits = 32u;
+    arg_desc.bytes = 4u;
+    hex::abi::CallPrototype twice_proto{};
+    twice_proto.args = &arg_desc;
+    twice_proto.arg_count = 1u;
+    twice_proto.has_args = true;
+    twice_proto.fixed_param_count = 1;
+    twice_proto.has_return = true;
+    twice_proto.ret.type_name = "float";
+    twice_proto.ret.abi_class_hint = "float";
+    twice_proto.ret.bits = 32u;
+    twice_proto.ret.bytes = 4u;
+    twice_proto.ret.returns_value = true;
+    SsaCallProtoLookup protos{};
+    protos.user = &twice_proto;
+    protos.resolve = [](void* user, uint64_t, uint32_t, hex::abi::CallPrototype* out) -> bool {
+      *out = *static_cast<const hex::abi::CallPrototype*>(user);
+      return true;
+    };
+    hex::decompiler::UserDecompileContext uctx{};
+    uctx.reset();
+    if (uctx.set_func("call_twice", 10u, "float", 5u) != HEX_OK) {
+      std::fputs("call_twice: could not set return type\n", stderr);
+      return 1;
+    }
+    hex::Arena sa, oa;
+    sa.init_fixed(scratch, sizeof(scratch));
+    oa.init_fixed(output, sizeof(output));
+    IrV2Inputs in{};
+    in.words = call_twice_words;
+    in.word_count = sizeof(call_twice_words) / sizeof(call_twice_words[0]);
+    in.base_addr = 0x1000;
+    in.name = "call_twice";
+    in.name_len = 10u;
+    in.emit_stdint_header = true;
+    in.protos = &protos;
+    in.user_ctx = &uctx;
+    in.callee_name = [](void*, uint64_t target, uint32_t* out_len) -> const char* {
+      if (target == 0x2000ULL) {
+        *out_len = 5u;
+        return "twice";
+      }
+      return nullptr;
+    };
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
+    if (status != HEX_OK || !res.text || !res.text_len) {
+      std::fprintf(stderr, "call_twice decompile failed: status=%d\n", status);
+      return 1;
+    }
+
+    char fdir[] = "./.hex-ir-f32call-XXXXXX";
+    if (!mkdtemp(fdir)) {
+      std::perror("cannot create f32 call test workspace");
+      return 1;
+    }
+    const std::string caller_c = std::string(fdir) + "/caller.c";
+    const std::string callee_c = std::string(fdir) + "/callee.c";
+    const std::string fbin = std::string(fdir) + "/run";
+    {
+      std::ofstream f(caller_c);
+      f << std::string(res.text, res.text_len)
+        << "\n#include <assert.h>\n"
+        << "int main(void) {\n"
+        << "  assert(call_twice(3.5f) == 7.0f);\n"
+        << "  assert(call_twice(-1.25f) == -2.5f);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    {
+      std::ofstream f(callee_c);
+      f << "float twice(float x) { return x * 2.0f; }\n";
+    }
+    char opt0[] = "-O0";
+    char* fcompile[] = {cc, std, opt0, strict, strict_ptr, strict_decl, out,
+                        const_cast<char*>(fbin.c_str()), const_cast<char*>(caller_c.c_str()),
+                        const_cast<char*>(callee_c.c_str()), nullptr};
+    char* frun[] = {const_cast<char*>(fbin.c_str()), nullptr};
+    if (!launch(cc, fcompile) || !launch(frun[0], frun)) {
+      std::fprintf(stderr, "Float-param direct call failed at -O0 (see %s)\n", caller_c.c_str());
+      return 1;
+    }
+    unlink(caller_c.c_str());
+    unlink(callee_c.c_str());
+    unlink(fbin.c_str());
+    rmdir(fdir);
+  }
+
   std::puts("test_ir_c_semantics_native: carry, word wrap, 32-byte Q effects, FP constant, FP register-bit branch, and bitfield merge PASS");
   return 0;
 }
