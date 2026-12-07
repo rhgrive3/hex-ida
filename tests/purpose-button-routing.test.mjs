@@ -128,3 +128,18 @@ test('quoted field identifiers preserve exact spelling without substring matches
     assert.equal(matchField(goal, 'unrelated' + name + 'suffix'), null, name);
   }
 });
+
+test('quoted names respect Unicode identifier boundaries and canonical NFC/NFD equivalence', () => {
+  const cal = compileGoal('"calibration"').goal;
+  for (const bad of ['precalibration', 'écalibration', 'calibrationé', 'calibrationéProbe']) {
+    assert.equal(matchName(cal, bad), null, bad);
+    assert.equal(matchField(cal, bad), null, bad);
+  }
+  assert.ok(matchName(cal, 'calibrationProbe'));
+
+  const cafe = compileGoal('“Café”').goal;
+  assert.ok(matchName(cafe, 'Café'));
+  assert.ok(matchName(cafe, 'Cafe\u0301'));
+  assert.ok(matchField(cafe, 'Cafe\u0301')?.exact);
+  assert.equal(matchName(cafe, 'éCafé'), null);
+});

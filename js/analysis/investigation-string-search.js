@@ -34,7 +34,7 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
     const offset = toInteger(region.fileOffset ?? region.foff);
     const size = toInteger(region.size);
     const pos = toInteger(covered.get(region)) ?? 0n;
-    if (start != null && offset != null && size != null && size > pos) targets.push({ region, start, offset, size, pos });
+    if (start != null && offset != null && size != null && size > pos) targets.push({ region, start, offset, size, pos, resumed: pos > 0n });
   }
   targets.sort((a, b) => scanOrder(a.region) - scanOrder(b.region));
   const recorded = new Set(rows.map(row => `${row.addr}:${row.text}`));
@@ -79,7 +79,9 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       remaining -= length;
       remainingReads--;
       const begin = target.pos;
+      const windowStart = target.resumed ? left : begin;
       target.pos = end;
+      target.resumed = false;
       let result;
       try { result = await read(target.start + left, length); }
       catch (error) {
@@ -101,7 +103,7 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
         { _engine:'js', minLength:4, maxLength:MAX_TEXT+1, limit:length });
       for (const entry of decoded) {
         const off = left + entry.fileOffset;
-        if (off < begin || off >= end || entry.text.length > MAX_TEXT) continue;
+        if (off < windowStart || off >= end || entry.text.length > MAX_TEXT) continue;
         if ((left > 0n && entry.fileOffset < 4n) || (right < target.size
           && entry.fileOffset + BigInt(entry.byteLength + 3) >= BigInt(length))) continue;
         const key = `${entry.address}:${entry.text}`;

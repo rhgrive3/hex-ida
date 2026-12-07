@@ -498,7 +498,11 @@ test('restore exclusions require an affirmative main clause and preserve resourc
   ["If you can then restore the backup, show the settings", false, null],
   ["If you can then preview the backup, restore it", true, null],
   ["Never “automatically” restore the backup", false, null],
-  ["Do not \"automatically\" load the saved design", false, null]
+  ["Do not \"automatically\" load the saved design", false, null],
+  ["Where the service does not restore the backup", false, null],
+  ["The service should not restore the backup", false, null],
+  ["The service doesn't restore the backup", false, null],
+  ["The service cannot restore the backup", false, null]
 ]) {
     assert.equal(asksToRestore(phrase), expected, phrase);
     assert.equal(compileGoal(phrase).action === 'restore', expected, phrase);

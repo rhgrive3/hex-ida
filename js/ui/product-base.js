@@ -1188,7 +1188,9 @@ function normalizeInvestigation(input) {
 function rememberQuery(query, app) {
   const investigation = normalizeInvestigation(query);
   if (!investigation.query) return;
-  const next = [investigation, ...recentQueries(app).filter((item) => item.query !== investigation.query)].slice(0, 6);
+  const dedupKey = (item) => `${item.id ?? ''}\0${item.query}`;
+  const key = dedupKey(investigation);
+  const next = [investigation, ...recentQueries(app).filter((item) => dedupKey(item) !== key)].slice(0, 6);
   try { sessionStorage.setItem(recentQueriesKey(app), JSON.stringify(next)); } catch { recordFallback('product-base:catch_L1043'); }
 }
 
@@ -1225,7 +1227,7 @@ function runInvestigation(app, query) {
   });
 }
 
-function renderInvestigate(app, router, route = null, routeContext = {}) {
+export function renderInvestigate(app, router, route = null, routeContext = {}) {
   const s = screen(text('調査', 'Investigate'), {
     id: 'investigate',
     subtitle: text('処理や値の説明から、候補関数を順位付けします。',
@@ -1240,15 +1242,21 @@ function renderInvestigate(app, router, route = null, routeContext = {}) {
   const submit = uiButton(text('調べる', 'Investigate'), { cls: 'ui-primary-action' });
   submit.type = 'submit';
   form.append(input, submit);
+  let activePreset = null;
+  input.addEventListener('input', () => {
+    if (activePreset && input.value.trim() !== activePreset.query.trim()) activePreset = null;
+  });
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     const q = input.value.trim();
     if (!q) { input.focus(); return; }
-    rememberQuery(q, app);
-    runInvestigation(app, q);
+    const submission = activePreset && q === activePreset.query.trim() ? activePreset : q;
+    rememberQuery(submission, app);
+    runInvestigation(app, submission);
   });
   hero.body.append(form);
   const selectPreset = (preset) => {
+    activePreset = preset;
     input.value = preset.query;
     rememberQuery(preset, app);
     runInvestigation(app, preset);

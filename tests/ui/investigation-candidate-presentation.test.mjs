@@ -97,11 +97,70 @@ test('candidate sheet separates field evidence from navigable function candidate
   await sheet.getByRole('button', { name:'Pseudo-C' }).click();
   assert.equal(await page.evaluate(() => window.__openedCandidate), 0x1000n);
 
+  const groupedSites = await page.evaluate(async () => {
+    const { groupSites } = await import('/js/pinpoint/location-function.js');
+    const program = { functionStartOf: (addr) => addr === 0x1004n ? 0x1000n : null };
+    return groupSites([{ addr: 0x1004n, kind: 'store' }], program, null, null);
+  });
+  sheet = await show({ kind:'location', verdict:'ambiguous', top:{ kind:'location', fromShape:true, offset:0x20n, functions:[], sites:groupedSites } }, [{ addr:0x20n }]);
+  await sheet.getByText('Memory location result', { exact:true }).waitFor();
+  assert.match(await sheet.innerText(), /Ambiguous/);
+  assert.match(await sheet.innerText(), /Access function:.*0x0*1000/i);
+  await sheet.getByRole('button', { name:'Pseudo-C' }).click();
+  assert.equal(await page.evaluate(() => window.__openedCandidate), 0x1000n);
+
+  sheet = await show({ kind:'location', verdict:'ambiguous', top:{ kind:'location', fromShape:true, offset:0x20n, functions:[], sites:[{ addr:null, first:0x1004n, loads:0, stores:1 }] } }, [{ addr:0x20n }]);
+  await sheet.getByText('Ranked function candidates', { exact:true }).waitFor();
+  assert.equal(await sheet.locator('.answer-summary').count(), 0);
+
   sheet = await show({ verdict: 'likely', top: { addr: 0x20n } });
   await sheet.getByText('Strongest answer', { exact: true }).waitFor();
   assert.equal(await sheet.getByRole('button', { name: 'Pseudo-C' }).count(), 1);
   assert.doesNotMatch(await sheet.innerText(), /No navigable function candidates/);
   await sheet.getByRole('button', { name: 'Pseudo-C' }).click();
   assert.equal(await page.evaluate(() => window.__openedCandidate), 0x20n);
+
+  const historyFixedOps = await page.evaluate(async () => {
+    const { closeAllSheets } = await import('/js/ui.js');
+    const { setLang } = await import('/js/i18n.js');
+    const { renderInvestigate } = await import('/js/ui/product-base.js');
+    const { investigationServiceFor } = await import('/js/analysis/investigation-service.js');
+    closeAllSheets();
+    setLang('en');
+    sessionStorage.clear();
+    const seen = [];
+    const app = {
+      backend: { gen: 1 },
+      store: { get: (k) => k === 'fileInfo' ? { name: 'sample.bin' } : null },
+      symbols: { nameAt: () => null },
+    };
+    investigationServiceFor(app).investigate = async (goal) => {
+      seen.push({ id: goal?.id ?? null, fixedOperation: goal?.query?.fixedOperation ?? null, text: goal?.text ?? null });
+      return { completeness: { complete: true, reasons: [] }, ranked: { candidates: [] }, pin: null };
+    };
+    const host = document.createElement('div');
+    document.body.append(host);
+    const mount = () => {
+      const view = renderInvestigate(app, { navigate() {} });
+      host.replaceChildren(view.root);
+      return view;
+    };
+    let view = mount();
+    host.querySelector('[data-goal-preset="hp"]').click();
+    await new Promise(r => setTimeout(r, 20));
+    host.querySelector('form.ui-goal-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 20));
+    view.dispose();
+    view = mount();
+    const historyRow = [...host.querySelectorAll('.ui-list .ui-list-row')].find(r => r.textContent.includes('where HP is written'));
+    historyRow.click();
+    await new Promise(r => setTimeout(r, 20));
+    view.dispose();
+    host.remove();
+    closeAllSheets();
+    return seen;
+  });
+  assert.equal(historyFixedOps.length, 3);
+  assert.deepEqual(historyFixedOps.map(x => x.fixedOperation), ['set', 'set', 'set']);
   assert.deepEqual(errors, []);
 });

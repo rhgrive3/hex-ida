@@ -237,6 +237,27 @@ test('an input-limited canonical prefix can leave more than an entire query budg
   assert.ok(out.some(row => row.addr === map.vmAddr + BigInt(prefix + 12)));
 });
 
+test('resumed string search recovers strings straddling the initial coverage boundary', async () => {
+  const map = region(0x10000n, 0x400n, 128, '.rodata');
+  const literal = 'calibration receipt';
+  const buf = new Uint8Array(128);
+  buf.set(Buffer.from(literal), 35);
+  const coverage = new Map([[map, 40n]]);
+  const rows = [{ addr: map.vmAddr + 35n, text: 'calib', byteLength: 5, region: map }];
+  const out = await searchInvestigationStrings({
+    goal: compileGoal('"calibration receipt"').goal,
+    rows,
+    regions: [map],
+    covered: coverage,
+    checkCurrent() {},
+    read: async (addr, length) => {
+      const from = Number(addr - map.vmAddr);
+      return { fileOffset: map.fileOffset + BigInt(from), bytes: buf.slice(from, from + length) };
+    },
+  });
+  assert.ok(out.some(row => row.addr === map.vmAddr + 35n && row.text === literal));
+});
+
 
 test('pin identity distinguishes same text preset and free-form compiled goals', () => {
   const phrase = 'where cooldown is checked';

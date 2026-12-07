@@ -499,8 +499,13 @@ export function showCandidates(app, goal) {
       : null;
     const answerField = strongest?.answerField ?? null;
     const isLocation = pin?.kind === 'location' || top?.kind === 'location';
-    const locationAccess = isLocation && Array.isArray(top?.functions)
-      ? top.functions.map(fn => navigableAddress(fn?.addr)).find(addr => addr != null) ?? null
+    const locationAccess = isLocation
+      ? (Array.isArray(top?.functions)
+          ? top.functions.map(fn => navigableAddress(fn?.addr)).find(addr => addr != null) ?? null
+          : null)
+        ?? (Array.isArray(top?.sites)
+          ? top.sites.map(site => navigableAddress(site?.addr)).find(addr => addr != null) ?? null
+          : null)
       : null;
     const jumpAddress = strongest && !answerField
       ? (directAddress ?? locationAccess ?? navigableAddress(top.representativeAddr) ?? navigableAddress(top.examples?.[0]?.fnVa))

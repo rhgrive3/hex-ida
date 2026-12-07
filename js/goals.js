@@ -567,10 +567,12 @@ export function matchField(goal, name) {
   if (!norm) return null;
   const role = fieldRole(name);
   if (goal.literalLabel) {
-    const rawExact = name.toLowerCase() === goal.literalLabel.toLowerCase();
-    const m = goal.strong?.[0]?.exec(norm);
+    const nfcName = NON_ASCII_RE.test(name) ? name.normalize('NFC') : name;
+    const nfcNorm = NON_ASCII_RE.test(norm) ? norm.normalize('NFC') : norm;
+    const rawExact = nfcName.toLowerCase() === goal.literalLabel.toLowerCase();
+    const m = goal.strong?.[0]?.exec(nfcNorm);
     if (!rawExact && !m) return null;
-    const exact = rawExact || m?.[0] === norm;
+    const exact = rawExact || m?.[0] === nfcNorm;
     return { score:exact?1.2:1, term:goal.literalLabel, exact, role, literal:true, sequence:!exact,
       words:false, exactTier:exact?'normalized':null, isPluralMatch:false };
   }
@@ -889,15 +891,17 @@ export function isIdentifierLikeQuery(raw) {
  */
 function quotedGoal(raw) {
   const pair = /^(?:"([^"\n]+)"|「([^」\n]+)」|“([^”\n]+)”)$/u.exec(raw);
-  const literalLabel = pair?.slice(1).find(Boolean)?.trim();
+  const rawLabel = pair?.slice(1).find(Boolean)?.trim();
+  const literalLabel = rawLabel?.normalize('NFC');
   if (!literalLabel || literalLabel.length < 2 || literalLabel.length > 96) return null;
   const escape = (str) => str.replace(/[.*+?^$${}()|[\]\\]/g, '\\$&');
   // Product or resource names must match as a unit. Let compiler separators
   // (including camelCase normalization) differ without matching a substring
-  // of an unrelated English identifier. Don't widen CJK labels into tokens.
-  const asciiWords = /^[A-Za-z0-9]+(?:[ _-]+[A-Za-z0-9]+)*$/.test(literalLabel);
-  const strong = asciiWords
-    ? [new RegExp('\\b' + literalLabel.split(/[ _-]+/).map(escape).join('[ _-]*') + '\\b','i')]
+  // of an unrelated identifier. Don't widen CJK/unsegmented labels into tokens.
+  const segmentedWords = /^[\p{L}\p{N}]+(?:[ _-]+[\p{L}\p{N}]+)*$/u.test(literalLabel)
+    && !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u.test(literalLabel);
+  const strong = segmentedWords
+    ? [new RegExp('(?<![\\p{L}\\p{N}_])' + literalLabel.split(/[ _-]+/).map(escape).join('[ _-]*') + '(?![\\p{L}\\p{N}_])','iu')]
     : [new RegExp(escape(literalLabel),'iu')];
   return { id:'free', text:raw, ja:literalLabel, en:literalLabel, literalLabel,
     free:true, isPreset:false, strong, weak:[], extraTerms:[], expects:{} };
@@ -1368,7 +1372,10 @@ function textQualityMultiplier(s, isNonAscii = undefined) {
 
 export function matchText(goal, text, precomputed = null) {
   if (!goal || typeof text !== 'string') return null;
-  const s = text;
+  const nonAscii = (precomputed && precomputed.nonAscii !== undefined)
+    ? precomputed.nonAscii
+    : NON_ASCII_RE.test(text);
+  const s = goal.literalLabel && nonAscii ? text.normalize('NFC') : text;
   if (goal.id === 'battle-money') {
     const subject = normalizeIdentifierBoundaries(s);
     const accountRole = /\b(?:premium|payment|billing|subscription|checkout|membership|wallet|telemetry|login|shop|analytics|ads?)\b|課金|決済|プレミアム|会員/i;
@@ -1380,9 +1387,6 @@ export function matchText(goal, text, precomputed = null) {
   } else if (isExcludedText(s)) {
     return null;
   }
-  const nonAscii = (precomputed && precomputed.nonAscii !== undefined)
-    ? precomputed.nonAscii
-    : NON_ASCII_RE.test(s);
   const rawBlocked = avoidSpans(goal, s, nonAscii);
   const rawBest = matchTextSingle(goal, s, null, rawBlocked, nonAscii);
   const hasExtra = !!(goal.extraTerms && goal.extraTerms.length > 0);
@@ -1391,7 +1395,7 @@ export function matchText(goal, text, precomputed = null) {
     best = rawBest;
   } else {
     let norm;
-    if (precomputed) {
+    if (precomputed && !(goal.literalLabel && nonAscii)) {
       if (precomputed.norm === undefined) precomputed.norm = normalizeIdentifierBoundaries(s);
       norm = precomputed.norm;
     } else {
