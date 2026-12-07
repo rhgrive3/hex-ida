@@ -7370,6 +7370,10 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
             userCtxState.dirty = true;
           } else {
             recordFallback('decompile:symbol_registration_failed');
+            // A rejected name must not install a target-wide signature from a
+            // single caller's local register writes. Leave call-site ABI inference
+            // to the native pipeline, exactly as for an unresolved symbol.
+            continue;
           }
           if (typeof ex.hex_engine_user_ctx_add_call_proto === 'function') {
             let gpMask = 0;

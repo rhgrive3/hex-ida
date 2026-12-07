@@ -107,7 +107,9 @@ test('overlong repeated BL symbol is processed only once', () => {
   const words = [0xd2800020, 0xd2800041, 0x94003ffe,
                  0xd2800060, 0x94003ffc, 0xd65f03c0];
   let attempts = 0;
-  wasmDecompileArm64Function({
+  const unresolved = wasmDecompileArm64Function({ words, baseAddr, funcName: 'repeat_overlong_symbol' });
+  resetHexEngineForTest();
+  const rejected = wasmDecompileArm64Function({
     words, baseAddr, funcName: 'repeat_overlong_symbol',
     symbolFor(addr) {
       if (addr !== target) return null;
@@ -116,4 +118,6 @@ test('overlong repeated BL symbol is processed only once', () => {
     },
   });
   assert.equal(attempts, 1, 'a failed name registration must not overwrite the first inferred prototype');
+  assert.ok(unresolved?.pseudocode, 'unresolved control must produce C');
+  assert.equal(rejected?.pseudocode, unresolved.pseudocode, 'rejected symbol must not change inferred call arity');
 });
