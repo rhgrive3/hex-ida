@@ -6190,6 +6190,34 @@ HexStatus build_arm64_ssa(
         if (evidence & (kUnwrittenFp | kNeutral)) return 0u;
         return kAmbiguous;
       };
+      // Across distinct RETs, a proven scalar FP forwarding exit cannot
+      // establish the ABI of an opaque call or a GP forwarding exit.
+      bool saw_fp_forward_exit = false;
+      bool saw_other_call_exit = false;
+      for (uint32_t b = 0u; b < nb; ++b) {
+        if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+        auto strip_exit_copy = [&](uint32_t id) {
+          for (uint32_t hop = 0u; id < out->num_insts && hop < 64u; ++hop) {
+            if (out->insts[id].op != OP_COPY) return id;
+            id = out->insts[id].src0;
+          }
+          return kNoVal;
+        };
+        const uint32_t gp = strip_exit_copy(out->terms[b].val);
+        const uint32_t fp = strip_exit_copy(ret_vec[b]);
+        if (gp >= out->num_insts || fp >= out->num_insts) continue;
+        const IrInst& g = out->insts[gp];
+        const IrInst& f = out->insts[fp];
+        if ((g.op != OP_CALL && g.op != OP_ICALL) ||
+            f.op != OP_CALL_CLOBBER || f.reg_class != REG_CLASS_VEC ||
+            f.subop != CLOBBER_FULL || f.imm != 0u || f.src0 != gp) continue;
+        if (call_ret_is_scalar_fp[gp] != 0u) saw_fp_forward_exit = true;
+        else if (!call_ret_is_void[gp]) saw_other_call_exit = true;
+      }
+      if (saw_fp_forward_exit && saw_other_call_exit) {
+        out->ret_abi_ambiguous = true;
+        all_x0_scratch = false;
+      }
       // Check all reachable TERM_RET blocks for ambiguous unprototyped call GP/FP
       // returns independently of all_x0_scratch, so an earlier definite X0 return
       // never hides ambiguity in a later return block.
@@ -6528,13 +6556,40 @@ HexStatus build_arm64_ssa(
         };
         for (uint32_t k = 0u; k < 3u && all_x0_scratch; ++k) {
           if (has_live_fp_hi_piece(ret_vec_hi[b * 3u + k], ret_vec[b])) {
+            // A computed V0 plus a surviving possible aggregate piece is not
+            // evidence of a void return. Preserve ambiguity before DCE.
+            const uint32_t fp = ret_vec[b];
+            if (fp < out->num_insts &&
+                out->insts[fp].op != OP_PARAM &&
+                out->insts[fp].op != OP_CALL_CLOBBER &&
+                eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::GP) {
+              out->ret_abi_ambiguous = true;
+            }
             all_x0_scratch = false;
           }
         }
       }
       try_fp_ret = has_ret && all_x0_scratch;
     }
-    if (try_fp_ret) {
+    // An unchanged X0 may still be a returned Swift tuple component.
+    // In particular an address-dependent D0 load cannot prove that the
+    // incoming pointer is discarded by the enclosing function.
+    if (try_fp_ret && !any_x0_written && eff_opts.is_swift_abi &&
+        eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE) {
+      for (uint32_t b = 0u; b < nb; ++b) {
+        if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+        const uint32_t fp = ret_vec[b];
+        if (fp >= out->num_insts) continue;
+        const IrInst& v = out->insts[fp];
+        if (v.reg_class == REG_CLASS_VEC &&
+            (v.op == OP_MEM_LOAD || v.op == OP_LOAD)) {
+          out->ret_abi_ambiguous = true;
+          try_fp_ret = false;
+          break;
+        }
+      }
+    }
+    if (try_fp_ret && !out->ret_abi_ambiguous) {
       const size_t store_words = ret_words;
       uint32_t* stored = hex::arena_alloc_zeroed<uint32_t>(arena, store_words);
       if (!stored) return HEX_ERR_OOM;
@@ -7577,7 +7632,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     // If every reachable TERM_RET in a non-FP-returning function only carries
     // clobbered x0 residue from FP-returning call(s) (and/or untouched param x0 /
     // call clobbers), the function does not return a GP value.
-    if (!fn.is_swift_abi && any_fp_ret_call && !fn.ret_is_fp &&
+    if (!fn.ret_abi_ambiguous && !fn.is_swift_abi && any_fp_ret_call && !fn.ret_is_fp &&
         ms_arg.stamp && ms_arg.worklist && ms_arg.cap >= ni) {
       bool saw_ret = false;
       bool saw_fp_call_leaf = false;

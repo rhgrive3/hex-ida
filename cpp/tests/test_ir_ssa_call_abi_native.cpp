@@ -2914,7 +2914,7 @@ static void test_fp_return_excludes_clobbered_x0() {
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
-    CHECK(!b.fn.ret_is_fp);
+    CHECK(!b.fn.ret_is_fp && b.fn.ret_abi_ambiguous);
   }
 
   // 9. Negative (MUST FAIL CLOSED): args-only prototype (has_args=true, has_return=false)
@@ -3012,6 +3012,48 @@ static void test_fp_return_excludes_clobbered_x0() {
       CHECK(build_and_optimize_arm64_ssa(typed.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
                                          kBase, &opts, &typed.fn) == HEX_OK);
       CHECK(typed.fn.has_ret_val && typed.fn.ret_is_fp == fp && !typed.fn.ret_abi_ambiguous);
+    }
+  }
+
+  // Distinct RETs must not lose the opaque or GP return just because another
+  // exit forwards a proven double. Both double exits are the positive control.
+  {
+    const uint32_t prog[] = {
+        0xB4000060u, // cbz x0, -> 3
+        enc_bl(16),  // known double
+        enc_ret(),
+        enc_bl(32),  // opaque, GP, or double
+        enc_ret(),
+    };
+    for (uint32_t mode = 0u; mode < 3u; ++mode) {
+      Built b;
+      b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      SsaBuildOptions opts{};
+      opts.run_optimize = true;
+      opts.preserve_unprototyped_call_args = true;
+      opts.call_arg_roots_user = &mode;
+      opts.call_arg_roots_v2 = [](void* user, uint32_t, uint64_t target,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+        const uint32_t mode = *static_cast<const uint32_t*>(user);
+        const bool first = target == kBase + 4u + 16u * 4u;
+        if (!first && mode == 0u) return false;
+        out->proto_known = true;
+        out->ret_proto_known = true;
+        const bool fp = first || mode == 2u;
+        out->ret_reg_mask = fp ? (1ULL << SsaBuildOptions::kCallArgRootVecShift) : 1ULL;
+        out->ret_fp_bits = fp ? 64u : 0u;
+        return true;
+      };
+      CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                         kBase, &opts, &b.fn) == HEX_OK);
+      if (mode == 2u) {
+        CHECK(b.fn.has_ret_val && b.fn.ret_is_fp && !b.fn.ret_abi_ambiguous);
+      } else {
+        CHECK(b.fn.ret_abi_ambiguous && b.fn.has_ret_val);
+      }
+      for (uint32_t block = 0u; block < b.fn.num_blocks; ++block)
+        if (b.fn.cfg.reachable_mask[block] && b.fn.terms[block].op == TERM_RET)
+          CHECK(b.fn.terms[block].val != kNoVal);
     }
   }
 
@@ -3456,6 +3498,11 @@ static void test_swift_scvtf_x0_to_d0_preserves_gp_component() {
   a.reset();
   fn = SsaFunction{};
   CHECK(build_and_optimize_arm64_ssa(a, load, sizeof(load) / sizeof(load[0]), kBase, &opts, &fn) == HEX_OK);
+  CHECK(!fn.ret_is_fp && fn.ret_abi_ambiguous);
+  const uint32_t unchanged[] = {0xFD400000u, enc_ret()};
+  a.reset();
+  fn = SsaFunction{};
+  CHECK(build_and_optimize_arm64_ssa(a, unchanged, sizeof(unchanged) / sizeof(unchanged[0]), kBase, &opts, &fn) == HEX_OK);
   CHECK(!fn.ret_is_fp && fn.ret_abi_ambiguous);
 }
 
