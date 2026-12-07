@@ -1551,15 +1551,23 @@ struct LoweringCtx {
       }
       auto guessed_arg = [&](uint32_t id) {
         const uint32_t resolved = follow_copies(insts, inst_count, id);
-        if (!self_call && (ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u &&
-            resolved < inst_count && insts[resolved].reg_class == REG_CLASS_VEC &&
+        if (!self_call && resolved < inst_count && insts[resolved].reg_class == REG_CLASS_VEC &&
             vec128_wide && vec128_wide[resolved] != 0u) {
-          // The argument remains inferred, but its register bank and full
-          // payload are proven by the SSA candidate. Preserve the V-register
-          // ABI rather than passing unsigned __int128 in an X-register pair.
-          const CType vty = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
-          return builder->make_bit_cast(vty, vec_u128_operand(id, ins.pc, ins.block, depth + 1u),
-                                        ins.pc, ins.block);
+          if ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u &&
+              insts[resolved].width == 128u) {
+            // The argument remains inferred, but its register bank and full
+            // payload are proven by the SSA candidate. Preserve the V-register
+            // ABI rather than passing unsigned __int128 in an X-register pair.
+            const CType vty = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
+            return builder->make_bit_cast(vty, vec_u128_operand(id, ins.pc, ins.block, depth + 1u),
+                                          ins.pc, ins.block);
+          }
+          if (insts[resolved].op == OP_NEON_INTRINSIC &&
+              is_lowered_neon_value_subop(insts[resolved].subop) &&
+              insts[resolved].width > 0u && insts[resolved].width <= 64u) {
+            const uint8_t fb = (insts[resolved].width == 32u) ? 32u : 64u;
+            return vec128_extract_scalar_fp(id, fb, ins.pc, ins.block, depth);
+          }
         }
         return build_val_expr(id, depth + 1u);
       };
@@ -2758,7 +2766,7 @@ struct LoweringCtx {
           auto ku32 = [&](uint32_t v) { return builder->make_const_int(v, u32, false, false, pc, blk); };
           auto as_u128 = [&](uint32_t id) {
             return (id == kNoVal) ? required_cast(u128, ku32(0u), pc, blk)
-                                  : required_cast(u128, build_val_expr(id, depth + 1u), pc, blk);
+                                  : vec_u128_operand(id, pc, blk, depth + 1u);
           };
           auto arr_sz_lanes = [&](uint8_t arr, uint32_t& sz, uint32_t& lanes) {
             if (arr == ARR_2D) { sz = 64u; lanes = 2u; }
@@ -2863,7 +2871,7 @@ struct LoweringCtx {
           auto ku32 = [&](uint32_t v) { return builder->make_const_int(v, u32, false, false, pc, blk); };
           auto as_u128 = [&](uint32_t id) {
             return (id == kNoVal) ? required_cast(u128, ku32(0u), pc, blk)
-                                  : required_cast(u128, build_val_expr(id, depth + 1u), pc, blk);
+                                  : vec_u128_operand(id, pc, blk, depth + 1u);
           };
           const uint32_t top = static_cast<uint32_t>(ins.imm & 0xFFu);
           const uint32_t sz_log2 = static_cast<uint32_t>((ins.imm >> 8u) & 3u);
@@ -4705,10 +4713,87 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         case OP_FP_MADD: case OP_FP_MSUB: case OP_FP_NEG: case OP_FP_ABS:
         case OP_FP_SQRT: case OP_FP_CVT: case OP_FP_SCVTF: case OP_FP_UCVTF:
         case OP_FP_FCVTZS: case OP_FP_FCVTZU: case OP_FP_MOV: case OP_FP_CMP:
-        case OP_FP_SELECT:
+        case OP_FP_SELECT: case OP_FP_MAX: case OP_FP_MIN: case OP_FP_MAXNM:
+        case OP_FP_MINNM: case OP_FP_RINT:
           return u.width <= 64u;
         default:
           return false;
+      }
+    };
+    auto neon_lo64_safe_mask = [](const IrInst& u) -> uint8_t {
+      if (u.op != OP_NEON_INTRINSIC) return 0u;
+      switch (u.subop) {
+        case IR_NEON_AND: case IR_NEON_ORR: case IR_NEON_EOR:
+        case IR_NEON_BIC: case IR_NEON_ORN: case IR_NEON_MVN:
+        case IR_NEON_BSL: case IR_NEON_BIT: case IR_NEON_BIF:
+        case IR_NEON_ORR_IMM: case IR_NEON_BIC_IMM:
+        case IR_NEON_ADD: case IR_NEON_SUB: case IR_NEON_CMEQ:
+        case IR_NEON_CMHI: case IR_NEON_CMHS: case IR_NEON_CMGT:
+        case IR_NEON_CMGE: case IR_NEON_USHL:
+        case IR_NEON_NEG: case IR_NEON_ABS: case IR_NEON_CNT:
+        case IR_NEON_REV64: case IR_NEON_REV32: case IR_NEON_REV16:
+        case IR_NEON_CMEQ_ZERO: case IR_NEON_CMLT_ZERO:
+        case IR_NEON_CMGT_ZERO: case IR_NEON_CMGE_ZERO:
+        case IR_NEON_SHL_IMM: case IR_NEON_USHR_IMM: case IR_NEON_SSHR_IMM:
+        case IR_NEON_UZP1: case IR_NEON_UZP2: case IR_NEON_ZIP1:
+        case IR_NEON_ZIP2: case IR_NEON_TRN1: case IR_NEON_TRN2:
+        case IR_NEON_EXT:
+          return (u.width > 0u && u.width <= 64u) ? 7u : 0u;
+        case IR_NEON_FADD: case IR_NEON_FMUL: case IR_NEON_FSUB:
+        case IR_NEON_FDIV: case IR_NEON_FMAX: case IR_NEON_FMIN:
+        case IR_NEON_FMAXNM: case IR_NEON_FMINNM: case IR_NEON_FCMEQ:
+        case IR_NEON_FCMGT: case IR_NEON_FCMGE: case IR_NEON_FACGT:
+        case IR_NEON_FACGE: case IR_NEON_FMLA: case IR_NEON_FMLS:
+          return (u.width > 0u && u.width <= 64u &&
+                  (u.vec_arrangement == ARR_2S || u.vec_arrangement == ARR_NONE))
+                     ? 7u
+                     : 0u;
+        case IR_NEON_FP_UNOP: {
+          const uint8_t arr = static_cast<uint8_t>((u.imm >> 8u) & 0xFFu);
+          return (u.width > 0u && u.width <= 64u && (arr == ARR_2S || arr == ARR_NONE)) ? 3u : 0u;
+        }
+        case IR_NEON_UADDLV:
+        case IR_NEON_ADDV:
+          return ((u.imm & 1u) == 0u) ? 1u : 0u;
+        case IR_NEON_UXTL:
+        case IR_NEON_SXTL:
+          return (((u.imm >> 16u) & 1u) == 0u) ? 1u : 0u;
+        case IR_NEON_LANE_UMOV:
+        case IR_NEON_SMOV:
+        case IR_NEON_DUP_SCALAR: {
+          const uint32_t esize = static_cast<uint32_t>((u.imm >> 8u) & 0xFFu);
+          const uint32_t lidx = static_cast<uint32_t>(u.imm & 0xFFu);
+          return ((esize == 8u || esize == 16u || esize == 32u || esize == 64u) &&
+                  (lidx + 1u) * esize <= 64u)
+                     ? 1u
+                     : 0u;
+        }
+        case IR_NEON_DUP_ELEM: {
+          const uint32_t esize = vec_arrangement_elem_bits(static_cast<VecArrangement>(u.vec_arrangement));
+          const uint32_t lidx = static_cast<uint32_t>(u.imm);
+          return (esize != 0u && (lidx + 1u) * esize <= 64u) ? 1u : 0u;
+        }
+        case IR_NEON_FP_ELEM: {
+          const uint32_t lane = static_cast<uint32_t>((u.imm >> 8u) & 0xFFu);
+          const uint8_t arr = static_cast<uint8_t>((u.imm >> 16u) & 0xFFu);
+          uint32_t sz = 32u, lanes = 2u;
+          if (arr == ARR_2D) { sz = 64u; lanes = 2u; }
+          else if (arr == ARR_4S) { sz = 32u; lanes = 4u; }
+          else if (arr == ARR_2S) { sz = 32u; lanes = 2u; }
+          else if (arr == ARR_NONE) { sz = (u.width == 64u) ? 64u : 32u; lanes = 1u; }
+          else { sz = 32u; lanes = (u.width == 128u) ? 4u : 2u; }
+          uint8_t m = 0u;
+          if (sz * lanes <= 64u) m |= 5u;  // src0 and src2
+          if ((lane + 1u) * sz <= 64u) m |= 2u;  // src1 indexed lane
+          return m;
+        }
+        case IR_NEON_LANE_INS_ELEM: {
+          const uint32_t esize = static_cast<uint32_t>((u.imm >> 16u) & 0xFFu);
+          const uint32_t src_lane = static_cast<uint32_t>((u.imm >> 8u) & 0xFFu);
+          return (esize != 0u && (src_lane + 1u) * esize <= 64u) ? 2u : 0u;
+        }
+        default:
+          return 0u;
       }
     };
     auto mark_unsafe = [&](uint32_t id) {
@@ -4732,6 +4817,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           continue;
         }
         if (is_scalar_fp_lo64_user(u)) continue;
+        if (u.op == OP_NEON_INTRINSIC) {
+          const uint8_t safe_m = neon_lo64_safe_mask(u);
+          if ((safe_m & 1u) == 0u) clear_id(u.src0);
+          if ((safe_m & 2u) == 0u) clear_id(u.src1);
+          if ((safe_m & 4u) == 0u) clear_id(u.src2);
+          continue;
+        }
         if (u.op == OP_MEM_STORE && mem_bytes_of(u) <= 8u) {
           clear_id(u.src0);
           continue;
@@ -4771,7 +4863,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               if (depth > 16u || raw_id == kNoVal || raw_id >= inst_count) return false;
               const IrInst& d = input.insts[raw_id];
               if (d.dead != 0u) return false;
-              if (d.op >= OP_FP_ADD && d.op <= OP_FP_SELECT) return d.width <= 64u;
+              if ((d.op >= OP_FP_ADD && d.op <= OP_FP_SELECT) ||
+                  d.op == OP_FP_MAX || d.op == OP_FP_MIN ||
+                  d.op == OP_FP_MAXNM || d.op == OP_FP_MINNM || d.op == OP_FP_RINT) {
+                return d.width <= 64u;
+              }
+              if (d.op == OP_NEON_INTRINSIC && d.width > 0u && d.width <= 64u &&
+                  is_lowered_neon_value_subop(d.subop)) {
+                return true;
+              }
               if (d.op == OP_MEM_LOAD) return mem_bytes_of(d) <= 8u;
               if (d.op == OP_CONST) return d.width <= 64u;
               if (d.op == OP_COPY) return self(self, d.src0, depth + 1u);
@@ -4981,6 +5081,83 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
     if (!changed) break;
   }
+  // ARM64 scalar FP/SIMD loads and ops zero-extend bits 32..127 / 64..127.
+  // Monotonically promote REG_CLASS_VEC COPY/SELECT/PHI nodes that merge at
+  // least one vec128_wide value with proven zero-extending scalar FP defs, and
+  // resolved CLOBBER_KEEP_LO64 wrapping a narrow (<=64b) NEON value.
+  auto is_zero_ext_scalar_fp_def = [&](uint32_t id) -> bool {
+    if (id >= inst_count) return false;
+    const IrInst& d = input.insts[id];
+    if (d.dead != 0u || d.reg_class != REG_CLASS_VEC) return false;
+    if (d.op == OP_MEM_LOAD && (d.mem_flags & IR_MEM_FP_SIMD) != 0u) {
+      const uint32_t bytes = mem_bytes_of(d);
+      return bytes == 4u || bytes == 8u;
+    }
+    if ((d.op >= OP_FP_ADD && d.op <= OP_FP_SELECT) ||
+        d.op == OP_FP_MAX || d.op == OP_FP_MIN ||
+        d.op == OP_FP_MAXNM || d.op == OP_FP_MINNM || d.op == OP_FP_RINT) {
+      return d.width == 32u || d.width == 64u;
+    }
+    return false;
+  };
+  auto is_narrow_neon_val = [&](uint32_t id) -> bool {
+    if (id >= inst_count || vec128_wide[id] == 0u) return false;
+    const IrInst& d = input.insts[id];
+    if (d.dead != 0u || d.reg_class != REG_CLASS_VEC) return false;
+    return is_lowered_neon_val(id) && d.width > 0u && d.width <= 64u;
+  };
+  for (uint32_t iter = 0u; iter < 16u; ++iter) {
+    bool changed = false;
+    for (uint32_t i = 0u; i < inst_count; ++i) {
+      if (vec128_wide[i]) continue;
+      const IrInst& ins = input.insts[i];
+      if (ins.dead != 0u || ins.reg_class != REG_CLASS_VEC) continue;
+      if (ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_KEEP_LO64 &&
+          keep_lo64_resolved[i] != 0u) {
+        const uint32_t s = follow_copies(input.insts, inst_count, ins.src1);
+        if (is_narrow_neon_val(s)) {
+          vec128_wide[i] = 1u;
+          changed = true;
+        }
+      } else if (ins.op == OP_COPY && ins.width == 128u) {
+        const uint32_t s = follow_copies(input.insts, inst_count, ins.src0);
+        if (s < inst_count && vec128_wide[s]) {
+          vec128_wide[i] = 1u;
+          changed = true;
+        }
+      } else if ((ins.op == OP_SELECT || ins.op == OP_FP_SELECT) && ins.width == 128u) {
+        const uint32_t t_arm = follow_copies(input.insts, inst_count, ins.src1);
+        const uint32_t f_arm = follow_copies(input.insts, inst_count, ins.src2);
+        const bool t_w = (t_arm < inst_count && vec128_wide[t_arm] != 0u);
+        const bool f_w = (f_arm < inst_count && vec128_wide[f_arm] != 0u);
+        if ((t_w || f_w) &&
+            (t_w || is_zero_ext_scalar_fp_def(t_arm)) &&
+            (f_w || is_zero_ext_scalar_fp_def(f_arm))) {
+          vec128_wide[i] = 1u;
+          changed = true;
+        }
+      } else if (ins.op == OP_PHI && ins.width == 128u && input.phi_args && ins.phi_cnt > 0u &&
+                 ins.phi_off <= input.phi_arg_count && ins.phi_cnt <= input.phi_arg_count - ins.phi_off) {
+        bool has_wide = false;
+        bool all_ok = true;
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          const uint32_t arm = follow_copies(input.insts, inst_count, input.phi_args[ins.phi_off + k].val);
+          if (arm == i) continue;
+          if (arm < inst_count && vec128_wide[arm] != 0u) {
+            has_wide = true;
+          } else if (!is_zero_ext_scalar_fp_def(arm)) {
+            all_ok = false;
+            break;
+          }
+        }
+        if (has_wide && all_ok) {
+          vec128_wide[i] = 1u;
+          changed = true;
+        }
+      }
+    }
+    if (!changed) break;
+  }
   auto scalar_fp_lane_width = [](const IrInst& u) -> uint8_t {
     switch (u.op) {
       case OP_FP_ADD:
@@ -5032,6 +5209,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
     if (u.op == OP_COPY && vec128_wide[i]) continue;
     if (u.op == OP_PHI && vec128_wide[i]) continue;
+    if (u.op == OP_CALL_CLOBBER && u.subop == CLOBBER_KEEP_LO64 &&
+        keep_lo64_resolved[i] != 0u && vec128_wide[i] != 0u) {
+      continue;
+    }
     if ((u.op == OP_SELECT || u.op == OP_FP_SELECT) && vec128_wide[i]) {
       check_use(u.src0);
       continue;
@@ -5079,21 +5260,26 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     auto proven_guessed_q_arg = [&](uint32_t raw_id) -> bool {
       if (!call_op || self_wide_call || objc_wide_call ||
           (wide_site && wide_site->has_proto) ||
-          (u.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) == 0u ||
           raw_id >= inst_count) return false;
       const uint32_t id = follow_copies(input.insts, inst_count, raw_id);
-      return id < inst_count && vec128_wide[id] != 0u &&
-             input.insts[id].reg_class == REG_CLASS_VEC;
+      if (id >= inst_count || vec128_wide[id] == 0u ||
+          input.insts[id].reg_class != REG_CLASS_VEC) return false;
+      if ((u.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u) return true;
+      return is_narrow_neon_val(id);
     };
     const bool indirect = u.op == OP_ICALL || (u.op == OP_TAILCALL && u.subop == 1u);
     if (indirect || !proven_guessed_q_arg(u.src0)) check_use(u.src0);
     if (!proven_guessed_q_arg(u.src1)) check_use(u.src1);
     if (!proven_guessed_q_arg(u.src2)) check_use(u.src2);
     if (input.phi_args && u.phi_cnt > 0u) {
+      const bool scalar_vec_phi = (u.op == OP_PHI && u.reg_class == REG_CLASS_VEC && vec128_wide[i] == 0u);
       for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
         const uint32_t p = u.phi_off + k;
-        if (p < input.phi_arg_count && !proven_guessed_q_arg(input.phi_args[p].val))
+        if (p < input.phi_arg_count && !proven_guessed_q_arg(input.phi_args[p].val)) {
+          const uint32_t arm = follow_copies(input.insts, inst_count, input.phi_args[p].val);
+          if (scalar_vec_phi && is_narrow_neon_val(arm)) continue;
           check_use(input.phi_args[p].val);
+        }
       }
     }
     if (input.call_args && u.call_arg_cnt > 0u && u.call_arg_off <= input.call_arg_count &&
@@ -6400,10 +6586,41 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         if (!arr) return nullptr;
         for (uint32_t k = 0u; k < prefix_count; ++k) arr[k] = prefix[k];
         uint32_t w = prefix_count;
+        auto build_phi_rhs = [&](uint32_t dst_id, uint32_t val_id, const CType& lhs_ty) -> CExpr* {
+          if (dst_id < inst_count && vec128_wide[dst_id] != 0u) {
+            return lctx.vec_u128_operand(val_id, pc, stmt_blk, 0u);
+          }
+          const uint32_t vid = follow_copies(input.insts, inst_count, val_id);
+          if (vid < inst_count && vec128_wide[vid] != 0u) {
+            if (lhs_ty.ptr_depth == 0u && lhs_ty.kind == CTYPE_FLOAT &&
+                (lhs_ty.width_bits == 32u || lhs_ty.width_bits == 64u)) {
+              return lctx.vec128_extract_scalar_fp(val_id, lhs_ty.width_bits, pc, stmt_blk, 0u);
+            }
+            return lctx.required_cast(lhs_ty, lctx.vec_u128_operand(val_id, pc, stmt_blk, 0u), pc, stmt_blk);
+          }
+          CExpr* rhs = lctx.build_val_expr(val_id, 0u);
+          if (!rhs) return rhs;
+          const bool lhs_ptr = (lhs_ty.ptr_depth > 0u || lhs_ty.kind == CTYPE_PTR);
+          const bool rhs_ptr = (rhs->type.ptr_depth > 0u || rhs->type.kind == CTYPE_PTR);
+          const bool lhs_int = (!lhs_ptr && (lhs_ty.kind == CTYPE_INT || lhs_ty.kind == CTYPE_UINT) &&
+                                lhs_ty.width_bits > 0u && lhs_ty.width_bits <= 64u);
+          const bool rhs_int = (!rhs_ptr && (rhs->type.kind == CTYPE_INT || rhs->type.kind == CTYPE_UINT));
+          if (lhs_ptr && rhs_int && !(rhs->kind == CEXPR_CONST_INT && rhs->int_val == 0ULL)) {
+            if (rhs->type.width_bits > 0u && rhs->type.width_bits < 64u) {
+              rhs = lctx.required_cast(CType::u(64u), rhs, pc, stmt_blk);
+            }
+            return lctx.required_cast(lhs_ty, rhs, pc, stmt_blk);
+          }
+          if (lhs_int && rhs_ptr) {
+            return lctx.required_cast(lhs_ty, lctx.integer_register_bits(rhs, pc, stmt_blk), pc, stmt_blk);
+          }
+          return rhs;
+        };
         if (!conflict) {
           for (uint32_t k = 0u; k < n; ++k) {
             CExpr* lhs = lctx.make_var_for_inst(batch_dst[k], pc, stmt_blk);
-            CExpr* rhs = lctx.build_val_expr(batch_val[k], 0u);
+            const CType lhs_ty = lhs ? lhs->type : CType::unknown();
+            CExpr* rhs = build_phi_rhs(batch_dst[k], batch_val[k], lhs_ty);
             arr[w++] = builder.make_assign(lhs, rhs, CASSIGN_EQ, pc, stmt_blk);
           }
         } else {
@@ -6440,7 +6657,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             batch_tmp[k] = ti;
             const PhiTemp& t = phi_temps[ti];
             CExpr* tv = builder.make_var(hex::StringView(t.name, t.name_len), t.type, pc, stmt_blk);
-            arr[w++] = builder.make_assign(tv, lctx.build_val_expr(batch_val[k], 0u), CASSIGN_EQ, pc, stmt_blk);
+            arr[w++] = builder.make_assign(tv, build_phi_rhs(dst_id, batch_val[k], t.type), CASSIGN_EQ, pc, stmt_blk);
           }
           for (uint32_t k = 0u; k < n; ++k) {
             if (batch_tmp[k] == kNoVal) continue;

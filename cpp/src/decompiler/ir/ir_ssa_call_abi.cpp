@@ -107,6 +107,7 @@ struct CallAbiScratch {
   CleanWalkScratch clean_walk;
   SpLoadEntry* sp_loads = nullptr;
   uint32_t num_sp_loads = 0u;
+  uint8_t* can_reach_return = nullptr;
 };
 
 bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScratch* out) {
@@ -175,6 +176,57 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
     int64_t rhi = 0LL;
     if (__builtin_add_overflow(rlo, static_cast<int64_t>(ins.mem_bytes), &rhi)) continue;
     out->sp_loads[out->num_sp_loads++] = SpLoadEntry{i, rlo, rhi};
+  }
+
+  // Mark every CFG block that has a path to a TERM_RET or TERM_TAILCALL exit.
+  if (fn.num_blocks > 0u && fn.terms && fn.succ_off && fn.succ_dst) {
+    const uint32_t nb = fn.num_blocks;
+    out->can_reach_return = hex::arena_alloc_zeroed<uint8_t>(arena, nb);
+    if (!out->can_reach_return) return false;
+    hex::ArenaScope rev_sc(arena);
+    uint32_t* pred_off = hex::arena_alloc_zeroed<uint32_t>(arena, nb + 1u);
+    uint32_t* pred_cur = arena.alloc<uint32_t>(nb);
+    uint32_t* q = arena.alloc<uint32_t>(nb);
+    if (!pred_off || !pred_cur || !q) return false;
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
+      for (uint32_t e = fn.succ_off[b]; e < fn.succ_off[b + 1u]; ++e) {
+        const int32_t dst = fn.succ_dst[e];
+        if (dst >= 0 && static_cast<uint32_t>(dst) < nb) ++pred_off[static_cast<uint32_t>(dst) + 1u];
+      }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) pred_off[b + 1u] += pred_off[b];
+    const uint32_t total_edges = pred_off[nb];
+    uint32_t* pred_src = arena.alloc<uint32_t>(total_edges > 0u ? total_edges : 1u);
+    if (!pred_src) return false;
+    for (uint32_t b = 0u; b < nb; ++b) pred_cur[b] = pred_off[b];
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
+      for (uint32_t e = fn.succ_off[b]; e < fn.succ_off[b + 1u]; ++e) {
+        const int32_t dst = fn.succ_dst[e];
+        if (dst >= 0 && static_cast<uint32_t>(dst) < nb) {
+          pred_src[pred_cur[static_cast<uint32_t>(dst)]++] = b;
+        }
+      }
+    }
+    uint32_t qh = 0u, qt = 0u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
+      if (fn.terms[b].op == TERM_RET || fn.terms[b].op == TERM_TAILCALL) {
+        out->can_reach_return[b] = 1u;
+        q[qt++] = b;
+      }
+    }
+    while (qh < qt) {
+      const uint32_t cur = q[qh++];
+      for (uint32_t e = pred_off[cur]; e < pred_off[cur + 1u]; ++e) {
+        const uint32_t p = pred_src[e];
+        if (out->can_reach_return[p] == 0u) {
+          out->can_reach_return[p] = 1u;
+          q[qt++] = p;
+        }
+      }
+    }
   }
   return true;
 }
@@ -442,6 +494,53 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                                                   entry_sp_lambda, scratch.ms_kill)) {
                     proven_local = true;
                     break;
+                  }
+                }
+              }
+              // (L-cold-noreturn-save): for an OP_CALL/OP_ICALL in a cold
+              // non-returning block (e.g. __stack_chk_fail, _Unwind_Resume,
+              // trap path) without a full GP arg prefix, a prologue callee-save
+              // slot that has an exact matching restore cleanly reading store
+              // `id` on a returning path is a caller spill, not a stack arg.
+              // Keep off < 8 fail-closed for general saves (Darwin variadic
+              // [sp, #0]); only a DEC_STP x29, x30 frame record may sit at 0.
+              if (!proven_local && saved_value && saved_slot != kNoVal && !check_all_stores &&
+                  call.op != OP_TAILCALL && scratch.can_reach_return &&
+                  call.block < fn.num_blocks && scratch.can_reach_return[call.block] == 0u &&
+                  scratch.num_sp_loads > 0u) {
+                bool is_frame_rec_pair = false;
+                if ((saved_slot == reg_slot_gp(29u) || saved_slot == reg_slot_gp(30u)) &&
+                    fn.dec && v.pc >= fn.base_addr) {
+                  const uint64_t diff = v.pc - fn.base_addr;
+                  if ((diff & 3ULL) == 0ULL && (diff >> 2u) < fn.word_count) {
+                    const DecInsn& d = fn.dec[diff >> 2u];
+                    is_frame_rec_pair = (d.kind == DEC_STP && (d.flags & DEC_FLAG_FP_SIMD) == 0u &&
+                                         d.rd == 29u && d.rm == 30u && d.aux == 8u);
+                  }
+                }
+                if (off >= 8LL || is_frame_rec_pair) {
+                  for (uint32_t li = 0u; li < scratch.num_sp_loads; ++li) {
+                    const SpLoadEntry& rd = scratch.sp_loads[li];
+                    if (rd.lo != entry_lo || rd.hi != entry_hi) continue;
+                    const IrInst& r_ins = fn.insts[rd.inst_id];
+                    if (r_ins.mem_token >= ni || r_ins.block >= fn.num_blocks ||
+                        scratch.can_reach_return[r_ins.block] == 0u) {
+                      continue;
+                    }
+                    if (!is_frame_rec_pair && (r_ins.mem_flags & IR_MEM_FRAME_RECORD) != 0u) {
+                      continue;
+                    }
+                    if (sp_load_dest_slot(fn, rd) != saved_slot) continue;
+                    const bool reads_store = r_ins.dead
+                        ? dead_reload_reads_call_memory(fn, r_ins.mem_token, id, entry_lo,
+                                                        entry_hi, entry_sp_lambda, scratch.ms_kill)
+                        : memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                                      r_ins.mem_token, id, entry_lo, entry_hi,
+                                                      entry_sp_lambda, scratch.ms_kill);
+                    if (reads_store) {
+                      proven_local = true;
+                      break;
+                    }
                   }
                 }
               }

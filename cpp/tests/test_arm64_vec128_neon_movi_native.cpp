@@ -189,6 +189,132 @@ int main() {
     decompile_check(words, "reject_v8_keep_lo64_128bit_use", false, nullptr, nullptr, &protos);
   }
 
+  // 10. Positive: v8 CLOBBER_KEEP_LO64 used by 64-bit NEON (dup v8.2s; bl; fsub v0.2s, v0.2s, v8.2s).
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_void_noargs_proto;
+    const uint32_t words[] = {
+        0xAA0003F3u,  // mov x19, x0
+        0x0E040408u,  // dup v8.2s, v0.s[0]
+        kBl_0x1000,   // bl
+        0xFD400260u,  // ldr d0, [x19]
+        0x0EA8D400u,  // fsub v0.2s, v0.2s, v8.2s
+        0xFD000260u,  // str d0, [x19]
+        kRet,
+    };
+    decompile_check(words, "v8_keep_lo64_neon_64bit_fsub", true, "__hex_neon_fp_binop", nullptr, &protos);
+  }
+
+  // 11. Positive: v8 CLOBBER_KEEP_LO64 used by scalar FMAXNM D0, D0, D8.
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_void_noargs_proto;
+    const uint32_t words[] = {
+        0xAA0003F3u,  // mov x19, x0
+        kFmovD8D0,
+        kBl_0x1000,
+        0xFD400260u,  // ldr d0, [x19]
+        0x1E686800u,  // fmaxnm d0, d0, d8
+        0xFD000260u,  // str d0, [x19]
+        kRet,
+    };
+    decompile_check(words, "v8_keep_lo64_fmaxnm", true, nullptr, nullptr, &protos);
+  }
+
+  // 12. Positive: v8 CLOBBER_KEEP_LO64 used by 128-bit FMUL V0.4S, V1.4S, V8.S[0] (low 64b lane).
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_void_noargs_proto;
+    const uint32_t words[] = {
+        0xAA0003F3u,  // mov x19, x0
+        0xAA0103F4u,  // mov x20, x1
+        kFmovD8D0,
+        kBl_0x1000,
+        0x3DC00281u,  // ldr q1, [x20]
+        0x4F889020u,  // fmul v0.4s, v1.4s, v8.s[0]
+        0x3D800260u,  // str q0, [x19]
+        kRet,
+    };
+    decompile_check(words, "v8_keep_lo64_fp_elem_lo_lane", true, "__hex_neon_fp_elem", nullptr, &protos);
+  }
+
+  // 13. Negative (fail-closed): v8 CLOBBER_KEEP_LO64 used by FMUL V0.4S, V1.4S, V8.S[2] (high 64b lane).
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_void_noargs_proto;
+    const uint32_t words[] = {
+        0xAA0003F3u,  // mov x19, x0
+        0xAA0103F4u,  // mov x20, x1
+        kLdrQ8_X0,
+        kBl_0x1000,
+        0x3DC00281u,  // ldr q1, [x20]
+        0x4F889820u,  // fmul v0.4s, v1.4s, v8.s[2]
+        0x3D800260u,  // str q0, [x19]
+        kRet,
+    };
+    decompile_check(words, "reject_v8_keep_lo64_fp_elem_hi_lane", false, nullptr, nullptr, &protos);
+  }
+
+  // 14. Negative (fail-closed): v8 CLOBBER_KEEP_LO64 used by 128-bit FSUB V0.4S, V0.4S, V8.4S.
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_void_noargs_proto;
+    const uint32_t words[] = {
+        0xAA0003F3u,  // mov x19, x0
+        0xAA0103F4u,  // mov x20, x1
+        kLdrQ8_X0,
+        kBl_0x1000,
+        0x3DC00280u,  // ldr q0, [x20]
+        0x4EA8D400u,  // fsub v0.4s, v0.4s, v8.4s
+        0x3D800260u,  // str q0, [x19]
+        kRet,
+    };
+    decompile_check(words, "reject_v8_keep_lo64_neon_128bit_fsub", false, nullptr, nullptr, &protos);
+  }
+
+  // 15. Positive: 64-bit NEON result (FMUL V0.2S) passed as unprototyped call arg.
+  {
+    const uint32_t words[] = {
+        0xFD400021u,  // ldr d1, [x1]
+        0x0F809020u,  // fmul v0.2s, v1.2s, v0.s[0]
+        kStrD0_X0,    // str d0, [x0]
+        kBl_0x1000,   // bl unproto
+        kRet,
+    };
+    decompile_check(words, "narrow_neon_64bit_unproto_call_arg", true, "__hex_neon_fp_elem");
+  }
+
+  // 16. Positive: mixed zero-extending scalar LDR D0 + 128-bit MOVI across OP_PHI -> STR Q0.
+  {
+    const uint32_t words[] = {
+        kCbzX1_Plus8,
+        kMoviV0_16b_0x55,
+        kB_Plus8,
+        0xFD400000u,  // ldr d0, [x0]
+        kStrQ0_X1,    // str q0, [x1]
+        kRet,
+    };
+    decompile_check(words, "mixed_scalar_d_and_movi_q_phi", true, "__hex_a64_store_q");
+  }
+
+  // 17. Positive: unprototyped HFA {float, float} return from BLR X8 in void function.
+  {
+    const uint32_t words[] = {
+        0xAA0103F3u,  // mov x19, x1
+        0x1E204048u,  // fmov s8, s2
+        0x1E204069u,  // fmov s9, s3
+        0xD63F0100u,  // blr x8
+        0x1E202100u,  // fcmp s8, s0
+        0x1E210520u,  // fccmp s9, s1, #0, eq
+        0x54000061u,  // b.ne +12
+        0x52800028u,  // mov w8, #1
+        0x39000268u,  // strb w8, [x19]
+        kRet,
+    };
+    decompile_check(words, "unproto_hfa_f32_2_ret_void_fn", true, "hex_ret_f32x2_t");
+    decompile_check(words, "unproto_hfa_f32_2_ret_void_sig", true, "void unproto_hfa_f32_2_ret_void_sig(");
+  }
+
   std::printf("test_arm64_vec128_neon_movi_native: all tests passed\n");
   return 0;
 }

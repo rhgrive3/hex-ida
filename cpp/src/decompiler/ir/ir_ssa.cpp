@@ -1185,13 +1185,54 @@ static HexStatus mark_proven_callee_saved_spills(
   uint32_t num_mem_writes = 0u;
   uint32_t num_mem_reads = 0u;
 
-  auto record_sp_escape = [&](uint32_t v) {
-    if (v == kNoVal || v >= ni) return;
-    if (sp_table.is_derived(v) && !sp_table.has_offset(v)) {
-      has_dynamic_sp_escape = true;
-    } else if (sp_table.has_offset(v) && !val_escaped[v]) {
-      val_escaped[v] = 1u;
-      escaped_offs[num_escaped_offs++] = sp_table.offset_of(v);
+  auto record_sp_escape = [&](uint32_t root) {
+    if (root == kNoVal || root >= ni) return;
+    if (!sp_table.is_derived(root) || val_escaped[root]) return;
+    if (sp_table.has_offset(root)) {
+      val_escaped[root] = 1u;
+      escaped_offs[num_escaped_offs++] = sp_table.offset_of(root);
+      return;
+    }
+    // Unwrap pure value-forwarding nodes (COPY, SELECT, PHI) so a union of a
+    // non-SP pointer and a fixed-offset stack pointer (e.g. std::string SSO
+    // csel) escapes only its concrete stack offset(s), while any genuinely
+    // dynamic SP arithmetic still sets has_dynamic_sp_escape conservatively.
+    uint32_t sp_w = 0u;
+    val_escaped[root] = 1u;
+    ms.worklist[sp_w++] = root;
+    while (sp_w > 0u) {
+      const uint32_t v = ms.worklist[--sp_w];
+      if (sp_table.has_offset(v)) {
+        escaped_offs[num_escaped_offs++] = sp_table.offset_of(v);
+        continue;
+      }
+      const IrInst& vi = fn.insts[v];
+      if (vi.dead) {
+        has_dynamic_sp_escape = true;
+        continue;
+      }
+      auto push_arm = [&](uint32_t arm) {
+        if (arm == kNoVal || arm >= ni) {
+          has_dynamic_sp_escape = true;
+          return;
+        }
+        if (!sp_table.is_derived(arm) || val_escaped[arm]) return;
+        val_escaped[arm] = 1u;
+        ms.worklist[sp_w++] = arm;
+      };
+      if (vi.op == OP_COPY && vi.width >= 64u) {
+        push_arm(vi.src0);
+      } else if (vi.op == OP_SELECT && vi.width >= 64u) {
+        push_arm(vi.src1);
+        push_arm(vi.src2);
+      } else if (vi.op == OP_PHI && vi.width >= 64u && fn.phi_args && vi.phi_cnt > 0u &&
+                 vi.phi_off <= fn.num_phi_args && vi.phi_cnt <= fn.num_phi_args - vi.phi_off) {
+        for (uint32_t k = 0u; k < vi.phi_cnt; ++k) {
+          push_arm(fn.phi_args[vi.phi_off + k].val);
+        }
+      } else {
+        has_dynamic_sp_escape = true;
+      }
     }
   };
   auto mark_external_and_escape = [&](uint32_t v) {
@@ -1248,7 +1289,7 @@ static HexStatus mark_proven_callee_saved_spills(
 
     if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED || ins.op == OP_CONST ||
         ins.op == OP_ADDR_GLOBAL || ins.op == OP_TRAP || ins.op == OP_EXCLUSIVE_CLEAR ||
-        ins.op == OP_COPY || ins.op == OP_ADD || ins.op == OP_SUB ||
+        ins.op == OP_COPY || ins.op == OP_SELECT || ins.op == OP_ADD || ins.op == OP_SUB ||
         ins.op == OP_FLAG_SUB || ins.op == OP_FLAG_ADD || ins.op == OP_FLAG_TST) {
       // Value propagation / non-escaping defs.
     } else if (ins.op == OP_MEM_LOAD || ins.op == OP_LOAD || ins.op == OP_ATOMIC_LOAD ||
@@ -1271,9 +1312,10 @@ static HexStatus mark_proven_callee_saved_spills(
   for (uint32_t b = 0u; b < nb; ++b) {
     if (!fn.cfg.reachable_mask[b]) continue;
     const BlockTerm& tm = fn.terms[b];
-    if (tm.op == TERM_RET || tm.op == TERM_COND_ZERO || tm.op == TERM_COND_BIT ||
-        tm.op == TERM_COND_FLAG || tm.op == TERM_SWITCH) {
+    if (tm.op == TERM_RET || tm.op == TERM_SWITCH) {
       mark_external_and_escape(tm.val);
+    } else if (tm.op == TERM_COND_ZERO || tm.op == TERM_COND_BIT || tm.op == TERM_COND_FLAG) {
+      if (tm.val != kNoVal && tm.val < ni) has_external_use[tm.val] = 1u;
     }
   }
 
@@ -5579,9 +5621,48 @@ HexStatus build_arm64_ssa(
           if (out->insts[x0_id].op != OP_COPY) break;
           x0_id = out->insts[x0_id].src0;
         }
+        auto is_fp_ret_call_clobbered_x0 = [&](uint32_t cid) -> bool {
+          if (cid >= out->num_insts) return false;
+          const IrInst& ci = out->insts[cid];
+          if (ci.op != OP_CALL && ci.op != OP_ICALL) return false;
+          bool has_fp_ret_use = false;
+          for (uint32_t i = 0u; i < out->num_insts; ++i) {
+            const IrInst& u = out->insts[i];
+            if (!out->cfg.reachable_mask[u.block] || u.op == OP_NOP) continue;
+            if (u.op == OP_CALL_CLOBBER) {
+              if (u.src0 == cid && u.subop == CLOBBER_FULL) {
+                const bool cl_used = (((non_ret_used[i >> 5u] >> (i & 31u)) & 1u) != 0u);
+                if (cl_used && u.reg_class == REG_CLASS_VEC && u.imm <= 3u) has_fp_ret_use = true;
+                if (cl_used && u.reg_class == REG_CLASS_GP && u.imm >= 1u && u.imm <= 3u) return false;
+              }
+              continue;
+            }
+            if (u.src0 == cid || u.src1 == cid || u.src2 == cid) return false;
+            if (u.op == OP_PHI && out->phi_args && u.phi_off <= out->num_phi_args &&
+                u.phi_cnt <= out->num_phi_args - u.phi_off) {
+              for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
+                if (out->phi_args[u.phi_off + k].val == cid) return false;
+              }
+            }
+            if ((u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL) && out->call_args &&
+                u.call_arg_off <= out->num_call_args && u.call_arg_cnt <= out->num_call_args - u.call_arg_off) {
+              for (uint32_t k = 0u; k < u.call_arg_cnt; ++k) {
+                if (out->call_args[u.call_arg_off + k] == cid) return false;
+              }
+            }
+          }
+          for (uint32_t tb = 0u; tb < nb; ++tb) {
+            if (out->cfg.reachable_mask[tb] && out->terms[tb].op != TERM_RET &&
+                out->terms[tb].val == cid) {
+              return false;
+            }
+          }
+          return has_fp_ret_use;
+        };
         const bool is_unwritten = (x0_id >= out->num_insts) ||
             (out->insts[x0_id].op == OP_PARAM) ||
-            (out->insts[x0_id].op == OP_CALL_CLOBBER);
+            (out->insts[x0_id].op == OP_CALL_CLOBBER) ||
+            is_fp_ret_call_clobbered_x0(x0_id);
         bool is_scratch = is_unwritten;
         if (!is_scratch) {
           const IrInst& x0_ins = out->insts[x0_id];
@@ -5730,6 +5811,7 @@ static bool has_provably_nonreturn_clobber_arm(const SsaFunction& fn,
                                                uint8_t reg_cls,
                                                uint32_t reg_idx,
                                                const uint8_t* call_x0_used,
+                                               const uint8_t* call_fp_ret_used,
                                                MemSsaScratch& ms) {
   const uint32_t ni = fn.num_insts;
   if (root == kNoVal || root >= ni || fn.insts[root].dead || !call_x0_used) return false;
@@ -5754,6 +5836,10 @@ static bool has_provably_nonreturn_clobber_arm(const SsaFunction& fn,
     if (ins.op == OP_CALL_CLOBBER) {
       if (reg_cls == REG_CLASS_GP) {
         if (reg_idx >= 4u) return true;  // x4..x7 are never AAPCS64/Darwin return regs.
+        if (call_fp_ret_used && ins.src0 < ni && call_fp_ret_used[ins.src0] != 0u) {
+          // Prior call returned an FP/SIMD value in v0..v3 -> cannot also return in x1..x3.
+          return true;
+        }
       } else if (reg_cls == REG_CLASS_VEC) {
         if (reg_idx >= 4u) return true;  // v4..v7 are never AAPCS64/Darwin return regs.
         if (ins.src0 < ni && call_x0_used[ins.src0] != 0u) {
@@ -5762,6 +5848,11 @@ static bool has_provably_nonreturn_clobber_arm(const SsaFunction& fn,
         }
       }
       continue;
+    }
+    if (reg_cls == REG_CLASS_GP && reg_idx == 0u &&
+        (ins.op == OP_CALL || ins.op == OP_ICALL) &&
+        call_fp_ret_used && call_fp_ret_used[id] != 0u) {
+      return true;
     }
     if (ins.op == OP_COPY && ins.src0 < ni) {
       if (ms.stamp[ins.src0] != st) {
@@ -5785,7 +5876,8 @@ static bool has_provably_nonreturn_clobber_arm(const SsaFunction& fn,
 }
 
 static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool wide, MemSsaScratch& ms,
-                                     const uint8_t* call_x0_used = nullptr) {
+                                     const uint8_t* call_x0_used = nullptr,
+                                     const uint8_t* call_fp_ret_used = nullptr) {
   const uint32_t ni = fn.num_insts;
   if (root >= ni) return true;
   if (!ms.stamp || !ms.worklist || ms.cap < ni) return true;
@@ -5799,8 +5891,11 @@ static bool unproto_arg_source_fails(const SsaFunction& fn, uint32_t root, bool 
     const IrInst& v = fn.insts[id];
     const bool is_proto_ret_clobber =
         (v.op == OP_CALL_CLOBBER) && ((v.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u);
-    if (!wide && (v.dead || (v.op == OP_CALL_CLOBBER && !is_proto_ret_clobber &&
-                             !is_aapcs64_ret_clobber_candidate(fn, v, call_x0_used)))) {
+    if (!wide && (v.dead ||
+                  (v.op == OP_CALL_CLOBBER && !is_proto_ret_clobber &&
+                   !is_aapcs64_ret_clobber_candidate(fn, v, call_x0_used)) ||
+                  (call_fp_ret_used && (v.op == OP_CALL || v.op == OP_ICALL) &&
+                   call_fp_ret_used[id] != 0u))) {
       return true;
     }
     if (v.op == OP_COPY) {
@@ -6465,6 +6560,166 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     }
   }
 
+  // Detect unprototyped calls that provably returned an FP/SIMD value in v0..v3
+  // (at least one v0..v3 clobber reaches a real architectural consumer, while
+  // x0 and x1..x3 clobbers have zero real architectural consumers). Under
+  // AAPCS64, such a call clobbers x0 rather than returning a GP value in it.
+  uint8_t* call_fp_ret_used = hex::arena_alloc_zeroed<uint8_t>(arena, ni > 0u ? ni : 1u);
+  if (!call_fp_ret_used) return HEX_ERR_OOM;
+  {
+    hex::ArenaScope fp_ret_scope(arena);
+    uint8_t* has_real_use = hex::arena_alloc_zeroed<uint8_t>(arena, ni > 0u ? ni : 1u);
+    uint8_t* call_has_fp_ret = hex::arena_alloc_zeroed<uint8_t>(arena, ni > 0u ? ni : 1u);
+    uint8_t* call_has_gp_ret = hex::arena_alloc_zeroed<uint8_t>(arena, ni > 0u ? ni : 1u);
+    if (!has_real_use || !call_has_fp_ret || !call_has_gp_ret) return HEX_ERR_OOM;
+
+    uint32_t rwt = 0u;
+    auto seed_real = [&](uint32_t id) {
+      if (id < ni && !fn.insts[id].dead && has_real_use[id] == 0u) {
+        has_real_use[id] = 1u;
+        work[rwt++] = id;
+      }
+    };
+    auto is_proto_call = [&](uint32_t cid, const IrInst& ci) -> bool {
+      const uint64_t target =
+          (ci.op == OP_CALL || (ci.op == OP_TAILCALL && ci.subop == 0u)) ? ci.imm : 0ULL;
+      if (fn.call_arg_roots_v2 != nullptr) {
+        SsaBuildOptions::SsaCallArgRootInfo info{};
+        return fn.call_arg_roots_v2(fn.call_arg_roots_user, cid, target, &info) && info.proto_known;
+      }
+      if (fn.call_arg_roots != nullptr) {
+        return fn.call_arg_roots(fn.call_arg_roots_user, cid, target) != 0ULL;
+      }
+      return false;
+    };
+    for (uint32_t i = 0u; i < ni; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (ins.dead || ins.op == OP_NOP || ins.op == OP_COPY || ins.op == OP_PHI ||
+          ins.op == OP_CALL_CLOBBER) {
+        continue;
+      }
+      if (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) {
+        const bool indirect = (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u));
+        if (indirect) seed_real(ins.src0);
+        if (is_proto_call(i, ins) || !fn.preserve_unprototyped_call_args) {
+          if (fn.call_args && ins.call_arg_cnt > 0u && ins.call_arg_off <= fn.num_call_args &&
+              ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+            for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) seed_real(fn.call_args[ins.call_arg_off + k]);
+          } else {
+            if (!indirect) seed_real(ins.src0);
+            seed_real(ins.src1);
+            seed_real(ins.src2);
+          }
+        }
+        continue;
+      }
+      seed_real(ins.src0);
+      seed_real(ins.src1);
+      seed_real(ins.src2);
+      if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
+        seed_real(static_cast<uint32_t>(ins.imm));
+      }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (!fn.cfg.reachable_mask[b]) continue;
+      if (fn.terms[b].op != TERM_RET && fn.terms[b].val != kNoVal) {
+        seed_real(fn.terms[b].val);
+      }
+    }
+    uint32_t rwh = 0u;
+    while (rwh < rwt) {
+      const uint32_t id = work[rwh++];
+      const IrInst& ins = fn.insts[id];
+      if (ins.op == OP_COPY) {
+        seed_real(ins.src0);
+      } else if (ins.op == OP_PHI && ins.reg_class != REG_CLASS_MEM && fn.phi_args &&
+                 ins.phi_off <= fn.num_phi_args && ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) seed_real(fn.phi_args[ins.phi_off + k].val);
+      } else if (ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_KEEP_LO64) {
+        seed_real(ins.src1);
+      }
+    }
+    for (uint32_t i = 0u; i < ni; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (ins.dead || ins.op != OP_CALL_CLOBBER || ins.subop != CLOBBER_FULL ||
+          ins.src0 >= ni || has_real_use[i] == 0u) {
+        continue;
+      }
+      if (ins.reg_class == REG_CLASS_VEC && ins.imm <= 3u) call_has_fp_ret[ins.src0] = 1u;
+      else if (ins.reg_class == REG_CLASS_GP && ins.imm >= 1u && ins.imm <= 3u) call_has_gp_ret[ins.src0] = 1u;
+    }
+    bool any_fp_ret_call = false;
+    for (uint32_t i = 0u; i < ni; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (ins.dead || (ins.op != OP_CALL && ins.op != OP_ICALL)) continue;
+      if (!is_proto_call(i, ins) && call_has_fp_ret[i] != 0u &&
+          has_real_use[i] == 0u && call_has_gp_ret[i] == 0u) {
+        call_fp_ret_used[i] = 1u;
+        any_fp_ret_call = true;
+      }
+    }
+    // If every reachable TERM_RET in a non-FP-returning function only carries
+    // clobbered x0 residue from FP-returning call(s) (and/or untouched param x0 /
+    // call clobbers), the function does not return a GP value.
+    if (any_fp_ret_call && !fn.ret_is_fp && ms_arg.stamp && ms_arg.worklist && ms_arg.cap >= ni) {
+      bool saw_ret = false;
+      bool saw_fp_call_leaf = false;
+      bool all_clobbered_residue = true;
+      for (uint32_t b = 0u; b < nb && all_clobbered_residue; ++b) {
+        if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+        saw_ret = true;
+        const uint32_t rv = fn.terms[b].val;
+        if (rv == kNoVal) continue;
+        if (rv >= ni) { all_clobbered_residue = false; break; }
+        const uint32_t st = ms_arg.next_stamp();
+        uint32_t sp = 0u;
+        ms_arg.stamp[rv] = st;
+        ms_arg.worklist[sp++] = rv;
+        while (sp > 0u && all_clobbered_residue) {
+          const uint32_t v = ms_arg.worklist[--sp];
+          const IrInst& d = fn.insts[v];
+          if (d.dead) { all_clobbered_residue = false; break; }
+          if ((d.op == OP_CALL || d.op == OP_ICALL) && call_fp_ret_used[v] != 0u) {
+            saw_fp_call_leaf = true;
+            continue;
+          }
+          if (d.op == OP_CALL_CLOBBER && (d.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) == 0u) continue;
+          if (d.op == OP_PARAM && d.reg_class == REG_CLASS_GP && d.imm == 0u) continue;
+          if ((d.op == OP_CALL || d.op == OP_ICALL) && !is_proto_call(v, d)) continue;
+          if (has_real_use[v] != 0u && d.op != OP_COPY && d.op != OP_PHI) continue;
+          if (d.op == OP_COPY && d.src0 < ni) {
+            if (ms_arg.stamp[d.src0] != st) {
+              ms_arg.stamp[d.src0] = st;
+              ms_arg.worklist[sp++] = d.src0;
+            }
+            continue;
+          }
+          if (d.op == OP_PHI && fn.phi_args && d.phi_cnt > 0u &&
+              d.phi_off <= fn.num_phi_args && d.phi_cnt <= fn.num_phi_args - d.phi_off) {
+            for (uint32_t k = 0u; k < d.phi_cnt; ++k) {
+              const uint32_t pv = fn.phi_args[d.phi_off + k].val;
+              if (pv >= ni) { all_clobbered_residue = false; break; }
+              if (ms_arg.stamp[pv] != st) {
+                ms_arg.stamp[pv] = st;
+                ms_arg.worklist[sp++] = pv;
+              }
+            }
+            continue;
+          }
+          all_clobbered_residue = false;
+        }
+      }
+      if (saw_ret && saw_fp_call_leaf && all_clobbered_residue) {
+        for (uint32_t b = 0u; b < nb; ++b) {
+          if (fn.cfg.reachable_mask[b] && fn.terms[b].op == TERM_RET) {
+            fn.terms[b].val = kNoVal;
+          }
+        }
+        fn.has_ret_val = false;
+      }
+    }
+  }
+
   // If preserve_unprototyped_call_args is enabled, materialize written x0..x7 / v0..v7
   // into fn.call_args for any call whose prototype is unknown.
   if (fn.preserve_unprototyped_call_args) {
@@ -6480,6 +6735,10 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         const IrInst& def = fn.insts[v];
         if (def.op == OP_CALL_CLOBBER) {
           if ((def.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u) return true;
+          continue;
+        }
+        if (reg_cls == REG_CLASS_GP && (def.op == OP_CALL || def.op == OP_ICALL) &&
+            call_fp_ret_used[v] != 0u) {
           continue;
         }
         if (def.op == OP_PARAM && def.reg_class == reg_cls &&
@@ -6514,7 +6773,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     uint8_t* call_x0_used = hex::arena_alloc_zeroed<uint8_t>(arena, ni > 0u ? ni : 1u);
     if (!call_x0_used) return HEX_ERR_OOM;
     auto mark_x0_use = [&](uint32_t id) {
-      if (id < ni && (fn.insts[id].op == OP_CALL || fn.insts[id].op == OP_ICALL)) {
+      if (id < ni && (fn.insts[id].op == OP_CALL || fn.insts[id].op == OP_ICALL) &&
+          call_fp_ret_used[id] == 0u) {
         call_x0_used[id] = 1u;
       }
     };
@@ -6585,12 +6845,12 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       if (!self_call) {
         while (fp_count > 0u &&
                has_provably_nonreturn_clobber_arm(fn, sn.vec[fp_count - 1u], REG_CLASS_VEC,
-                                                  fp_count - 1u, call_x0_used, ms_arg)) {
+                                                  fp_count - 1u, call_x0_used, call_fp_ret_used, ms_arg)) {
           --fp_count;
         }
         while (gp_count > 0u &&
                has_provably_nonreturn_clobber_arm(fn, sn.gp[gp_count - 1u], REG_CLASS_GP,
-                                                  gp_count - 1u, call_x0_used, ms_arg)) {
+                                                  gp_count - 1u, call_x0_used, call_fp_ret_used, ms_arg)) {
           --gp_count;
         }
       }
@@ -6600,7 +6860,8 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       auto append = [&](uint32_t id, bool allow_ret_clobber) {
         uargs[ucnt++] =
             unproto_arg_source_fails(fn, id, false, ms_arg,
-                                     allow_ret_clobber ? call_x0_used : nullptr)
+                                     allow_ret_clobber ? call_x0_used : nullptr,
+                                     call_fp_ret_used)
                 ? kNoVal
                 : id;
       };
@@ -6616,6 +6877,26 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       if (ucnt > 0u) {
         const HexStatus st = set_ssa_call_args(arena, fn, sn.call_inst, uargs, ucnt);
         if (st != HEX_OK) return st;
+      } else {
+        // Zero-arg unprototyped call: clear any legacy inline operand that
+        // references a provably-FP-returning call's clobbered x0 so downstream
+        // use_counts do not treat that clobbered x0 as live.
+        auto clear_if_clobbered_x0 = [&](uint32_t& slot_val) {
+          if (slot_val == kNoVal || slot_val >= ni) return;
+          uint32_t cur = slot_val;
+          for (uint32_t hop = 0u; hop < 32u && cur < ni && fn.insts[cur].op == OP_COPY; ++hop) {
+            cur = fn.insts[cur].src0;
+          }
+          if (cur < ni && (fn.insts[cur].op == OP_CALL || fn.insts[cur].op == OP_ICALL) &&
+              call_fp_ret_used[cur] != 0u) {
+            slot_val = kNoVal;
+          }
+        };
+        IrInst& ci_mut = fn.insts[sn.call_inst];
+        const bool is_ind = (ci_mut.op == OP_ICALL || (ci_mut.op == OP_TAILCALL && ci_mut.subop == 1u));
+        if (!is_ind) clear_if_clobbered_x0(ci_mut.src0);
+        clear_if_clobbered_x0(ci_mut.src1);
+        clear_if_clobbered_x0(ci_mut.src2);
       }
     }
   }
