@@ -67,6 +67,7 @@ struct IrCallArgBinding {
   bool is_signed = false;
   uint8_t elem_count = 0u;
   uint32_t elem_bits = 0u;
+  hex::abi::AbiClass abi_class = hex::abi::AbiClass::NONE;
 };
 
 struct IrCallReturnBinding {

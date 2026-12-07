@@ -165,6 +165,7 @@ void materialize_call_abi(
     }
     IrCallArgBinding b{};
     b.param_index = a.index;
+    b.abi_class = a.abi_class;
     b.reg_count = (a.reg_count <= hex::abi::kMaxClassifierPieces)
                       ? a.reg_count
                       : static_cast<uint8_t>(hex::abi::kMaxClassifierPieces);

@@ -990,6 +990,25 @@ int main(void) {
       return 1;
     }
     const std::string emitted(res.text, res.text_len);
+    // A bitwise expression may be unsigned even though the callee's
+    // fixed tag parameter is signed; the canonical declaration stays int32_t.
+    if (emitted.find("extern float var_f32(float, int32_t, ...);") == std::string::npos) {
+      std::fprintf(stderr, "call_var_f32 canonical fixed parameter mismatch\n");
+      return 1;
+    }
+    // D0 is not a valid float argument expression without a proven S0 view.
+    // A numeric cast from double would be wrong; refuse this lowering.
+    uint32_t mismatched_words[sizeof(call_var_f32_words) / sizeof(call_var_f32_words[0])];
+    for (uint32_t i = 0; i < in.word_count; ++i) mismatched_words[i] = call_var_f32_words[i];
+    mismatched_words[0] = 0x1E604000u; // fmov d0,d0
+    sa.reset(); oa.reset();
+    IrV2Inputs mismatched = in;
+    mismatched.words = mismatched_words;
+    IrV2Result bad{};
+    if (decompile_arm64_ir_v2(oa, sa, mismatched, &bad) != HEX_ERR_UNSUPPORTED) {
+      std::fprintf(stderr, "mismatched fixed FP view was not rejected\n");
+      return 1;
+    }
     if (emitted.find("extern float var_f32(float, ") == std::string::npos ||
         emitted.find(", ...);") == std::string::npos) {
       std::string flat = emitted;

@@ -1642,6 +1642,55 @@ struct LoweringCtx {
             ? (variadic_fixed_short ? argc : site->fixed_param_count)
             : argc;
 
+    // Canonical fixed parameter types come from the resolved ABI binding,
+    // never from the expression used at one call site. In particular a
+    // signed integer reached by a bitwise operation still has the callee's
+    // signed fixed type, and S0 must not be numerically converted from D0.
+    if (known_variadic && !variadic_fixed_short && !self_call) {
+      using Class = hex::abi::AbiClass;
+      for (uint32_t i = 0u; i < sig_param_count; ++i) {
+        CExpr* value = arg_buf[i];
+        CType target = CType::unknown();
+        if (i < site->arg_count && i < hex::abi::kMaxClassifierArgs && value) {
+          const auto& binding = site->abi.args[i];
+          const bool exact_pos = binding.param_index == static_cast<int32_t>(i) &&
+                                 !binding.is_variadic_anonymous && !binding.is_aggregate;
+          const bool scalar_fp = value->type.kind == CTYPE_FLOAT && value->type.ptr_depth == 0u;
+          const bool ptr = value->type.ptr_depth > 0u || value->type.kind == CTYPE_PTR;
+          const bool gp = !ptr && (value->type.kind == CTYPE_INT || value->type.kind == CTYPE_UINT);
+          if (exact_pos && binding.abi_class == Class::FP &&
+              (binding.bits == 32u || binding.bits == 64u) &&
+              scalar_fp && value->type.width_bits == binding.bits) {
+            target = CType::f(static_cast<uint8_t>(binding.bits));
+          } else if (exact_pos && binding.abi_class == Class::POINTER && binding.bits == 64u &&
+                     (ptr || (gp && value->type.width_bits == 64u))) {
+            target = CType::ptr_to(CType::void_t());
+            if (!ptr) value = required_cast(CType::custom(hex::StringView("uintptr_t", 9u), 64u), value, ins.pc, ins.block);
+          } else if (exact_pos &&
+                     (binding.abi_class == Class::INTEGER || binding.abi_class == Class::WIDE_INTEGER) &&
+                     (binding.bits == 8u || binding.bits == 16u || binding.bits == 32u ||
+                      binding.bits == 64u || binding.bits == 128u) &&
+                     ((gp && value->type.width_bits >= binding.bits) || (ptr && binding.bits <= 64u))) {
+            target = binding.is_signed ? CType::i(static_cast<uint8_t>(binding.bits))
+                                       : CType::u(static_cast<uint8_t>(binding.bits));
+            if (ptr) value = required_cast(CType::custom(hex::StringView("uintptr_t", 9u), 64u), value, ins.pc, ins.block);
+          } else if (exact_pos && binding.abi_class == Class::VECTOR && !ptr &&
+                     value->type.width_bits == binding.bits && value->type.kind == CTYPE_CUSTOM &&
+                     ((binding.bits == 64u && value->type.custom_name == hex::StringView("hex_vec64_t", 11u)) ||
+                      (binding.bits == 128u && value->type.custom_name == hex::StringView("hex_vec128_t", 12u)))) {
+            target = value->type;
+          }
+        }
+        if (!target.is_known() || !value) {
+          if (unknown_arg_count) ++*unknown_arg_count;
+          continue;
+        }
+        if (!target.equals(value->type)) {
+          arg_buf[i] = required_cast(target, value, ins.pc, ins.block);
+        }
+      }
+    }
+
     auto effective_call_ret = [&]() -> CType {
       CType r = ret_ty;
       if (ins.op == OP_TAILCALL && r.kind == CTYPE_VOID && r.ptr_depth == 0u &&
