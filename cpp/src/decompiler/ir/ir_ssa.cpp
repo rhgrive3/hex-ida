@@ -5878,7 +5878,8 @@ HexStatus build_arm64_ssa(
       // architectural return bank. Unknown or mixed call-return evidence
       // must not be hidden by a shared epilogue.
       auto classify_joined_x0 = [&](uint32_t root, uint32_t b) -> uint8_t {
-        constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u, kUnwrittenFp = 8u, kOpaqueForward = 16u;
+        constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u, kUnwrittenFp = 8u, kOpaqueForward = 16u,
+                          kConcreteGp = 32u, kCompetingFp = 64u;
         // Track the corresponding D0 value through each predecessor, not
         // just the set of X0 leaves. An untouched entry parameter is not a
         // competing GP result when its own path explicitly defines D0.
@@ -5990,11 +5991,23 @@ HexStatus build_arm64_ssa(
             }
           }
           evidence |= kGp;
+          // The callee prototype establishes its own output bank, not the
+          // wrapper's use of that output. Unchanged input/clobber values
+          // likewise cannot settle an opaque forwarded return.
+          if (explicit_fp(peer)) {
+            evidence |= kCompetingFp;
+          } else if ((v.op != OP_PARAM && v.op != OP_CALL && v.op != OP_ICALL &&
+                      v.op != OP_CALL_CLOBBER) ||
+                     ((v.op == OP_CALL || v.op == OP_ICALL) &&
+                      call_has_gp_use_arr && call_has_gp_use_arr[id])) {
+            evidence |= kConcreteGp;
+          }
         }
         // Existing non-joined rules still handle local scalar scratch.
         if (!saw_phi) return 0u;
         if ((evidence & kAmbiguous) || (evidence & (kGp | kFp)) == (kGp | kFp) ||
-            ((evidence & kOpaqueForward) && !(evidence & kGp)) ||
+            ((evidence & kOpaqueForward) &&
+             (!(evidence & kConcreteGp) || (evidence & (kUnwrittenFp | kCompetingFp)))) ||
             !evidence) return kAmbiguous;
         if (evidence & kFp) return kFp;
         if (evidence & kGp) return kGp;

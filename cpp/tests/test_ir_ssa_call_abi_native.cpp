@@ -3034,6 +3034,47 @@ static void test_fp_return_excludes_clobbered_x0() {
     CHECK(b.fn.ret_abi_ambiguous);
   }
 
+  // Opaque D0 forwarding cannot be resolved by an unchanged entry X0.
+  {
+    const uint32_t prog[] = {
+        0xB4000040u,  // cbz x0, -> 2
+        enc_bl(16),
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+
+  // The known integer helper may be called only for side effects. Its
+  // X0 is not proof against an explicit D0 and opaque D0 forwarding.
+  {
+    const uint32_t prog[] = {
+        0xB4000080u,  // cbz x0, -> 4
+        enc_bl(16),   // known int helper
+        0x1E6E1000u,  // fmov d0, #1.0
+        0x14000002u,  // b -> 5
+        enc_bl(32),   // opaque helper
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t target,
+                               SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      if (target != kBase + 4u + 16u * 4u) return false;
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+
   // A known double return and a same-width literal converge at one RET.
   // The literal arm's untouched X0 parameter is not a GP return definition.
   {
