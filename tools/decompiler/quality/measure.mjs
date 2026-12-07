@@ -27,7 +27,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compilerCommand } from '../../ci/compiler-cache.mjs';
 import { createExactMemo } from '../../ci/exact-memo.mjs';
-import { createLocalQualityCache, executableDigest, bytesDigest, cacheableClangText } from '../../ci/local-quality-cache.mjs';
+import { createLocalQualityCache, executableDigest, bytesDigest, cacheableClangText, writeCacheBestEffort } from '../../ci/local-quality-cache.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -616,6 +616,10 @@ export function compileNativeRunner({
   return outBin;
 }
 
+const isNativeInt32 = v => Number.isInteger(v) && v >= -2147483648 && v <= 2147483647;
+const isNativeRecord = rec => rec !== null && typeof rec === 'object' &&
+  Number.isSafeInteger(rec.idx) && isNativeInt32(rec.status) && isNativeInt32(rec.tier) && typeof rec.text === 'string';
+
 export function runNativeCorpus({
   corpus,
   nativeBin,
@@ -654,7 +658,7 @@ export function runNativeCorpus({
       for(const line of stdout.split('\n')){
         if(!line.trim())continue;
         const rec=JSON.parse(line);
-        if(!expected.delete(rec?.idx)||!Number.isSafeInteger(rec.status)||typeof rec.text!=='string')throw Error('unexpected, duplicate or malformed native result in chunk '+chunkIdx);
+        if(!isNativeRecord(rec)||!expected.delete(rec.idx))throw Error('unexpected, duplicate or malformed native result in chunk '+chunkIdx);
         records.push(rec);
       }
       if(expected.size)throw Error('missing native results in chunk '+chunkIdx);
@@ -683,7 +687,7 @@ export function runNativeCorpus({
         );
       }
       records=parseRecords(r.stdout);
-      if(key)localCache.write(key,r.stdout);
+      if(key)writeCacheBestEffort(localCache,key,r.stdout);
     }
     for(const rec of records)byIdx.set(rec.idx,rec);
   }
@@ -814,8 +818,8 @@ export async function measureCorpus({
 
     const rec = resultsByIdx.get(idx) || { idx, status: -1, text: '' };
     if(functionEvidence){
-      if(!Number.isSafeInteger(idx)||functionEvidence.has(idx)||!resultsByIdx.has(idx)||rec.idx!==idx||!Number.isSafeInteger(rec.status)||typeof rec.text!=='string')throw Error('invalid native function evidence for '+idx);
-      functionEvidence.set(idx,{idx,status:rec.status,tier:rec.tier??null,textSha256:crypto.createHash('sha256').update(rec.text,'utf8').digest('hex'),clang:null});
+      if(!Number.isSafeInteger(idx)||functionEvidence.has(idx)||!resultsByIdx.has(idx)||rec.idx!==idx||!isNativeRecord(rec))throw Error('invalid native function evidence for '+idx);
+      functionEvidence.set(idx,{idx,status:rec.status,tier:rec.tier,textSha256:crypto.createHash('sha256').update(rec.text,'utf8').digest('hex'),clang:null});
     }
     const statusKey = String(rec.status);
     overallAcc.total++;
@@ -864,7 +868,7 @@ export async function measureCorpus({
       const cached=key?localCache.read(key,raw=>validClangResult(JSON.parse(raw))):null;
       if(cached!==null)return JSON.parse(cached);
       const result=await checkClangSyntaxCAsync(text,{clangBin,timeoutMs:clangTimeoutMs});
-      if(key&&validClangResult(result))localCache.write(key,JSON.stringify(result));
+      if(key&&validClangResult(result))writeCacheBestEffort(localCache,key,JSON.stringify(result));
       return result;
     };
     // Opt-in within this measurement only. The shadow job compares the entire

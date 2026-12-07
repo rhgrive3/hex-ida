@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {createLocalQualityCache,cacheableClangText} from '../../tools/ci/local-quality-cache.mjs';
+import {createLocalQualityCache,cacheableClangText,writeCacheBestEffort} from '../../tools/ci/local-quality-cache.mjs';
 import {runNativeCorpus,measureCorpus} from '../../tools/decompiler/quality/measure.mjs';
 test('local store isolates scope and keys, rejects corrupt and oversized records',()=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-quality-store-'));
@@ -44,7 +44,7 @@ test('real Clang local-cache warm report preserves per-function evidence',async(
  const old=keys.map(k=>process.env[k]);
  try{
   const corpus={functions:[{idx:0,stratum:'a'},{idx:1,stratum:'a'}]};
-  const nativeResults=new Map([[0,{idx:0,status:0,text:'int f(void){return 1;}'}],[1,{idx:1,status:0,text:'int bad( {return 1;}'}]]);
+  const nativeResults=new Map([[0,{idx:0,status:0,tier:1,text:'int f(void){return 1;}'}],[1,{idx:1,status:0,tier:1,text:'int bad( {return 1;}'}]]);
   const opts={corpus,nativeResults,includeFunctionEvidence:true};
   for(const k of keys)delete process.env[k];
   const reference=await measureCorpus(opts);
@@ -53,4 +53,22 @@ test('real Clang local-cache warm report preserves per-function evidence',async(
   assert.deepEqual(await measureCorpus(opts),reference);
   assert.equal(fs.readdirSync(root).filter(f=>f.endsWith('.record')).length,2);
  }finally{keys.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i];});fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('fresh native result survives a storage failure, but actual runner failure is fatal',()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-quality-write-fail-'));
+ try{
+  const bin=path.join(root,'runner.sh');
+  const row={idx:0,status:0,tier:1,text:'int f(void){return 1;}'};
+  fs.writeFileSync(bin,"#!/bin/sh\nprintf '%s\\n' '"+JSON.stringify(row)+"'\n",{mode:0o755});
+  const corpus={functions:[{idx:0}]};
+  const base=createLocalQualityCache({root:path.join(root,'cache'),scope:'scope-write-fail-123456'});
+  const localCache={...base,write(){throw Object.assign(Error('read-only'),{code:'EROFS'});}};
+  const reference=runNativeCorpus({corpus,nativeBin:bin});
+  assert.deepEqual(runNativeCorpus({corpus,nativeBin:bin,localCache}),reference);
+  assert.equal(writeCacheBestEffort(localCache,'key','result'),false);
+  assert.throws(()=>writeCacheBestEffort({write(){throw Error('invalid configuration');}},'key','result'),/invalid configuration/);
+  fs.writeFileSync(bin,'#!/bin/sh\nexit 12\n',{mode:0o755});
+  assert.throws(()=>runNativeCorpus({corpus,nativeBin:bin,localCache}),/Native runner failed/);
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
 });

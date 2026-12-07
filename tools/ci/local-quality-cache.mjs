@@ -66,3 +66,18 @@ export function cacheableClangText(text){
  // builtins, even within one job. The fixed stdint prelude is not user text.
  return typeof text==='string'&&!/#|__(?:DATE__|TIME__|TIMESTAMP__|has_include(?:_next)?|has_embed)|_Pragma/.test(text);
 }
+
+// A cache is an optimization, not the verdict. Invalid API/configuration
+// errors still throw; filesystem failures must not erase fresh evidence.
+const warnedCaches=new WeakSet();
+export function writeCacheBestEffort(cache,key,value){
+ try{return cache.write(key,value);}
+ catch(e){
+  if(typeof e?.code!=='string'||!/^E[A-Z0-9]+$/.test(e.code))throw e;
+  if(!warnedCaches.has(cache)){
+   warnedCaches.add(cache);
+   console.warn('[quality local cache] write failed; fresh result retained: '+e.code);
+  }
+  return false;
+ }
+}

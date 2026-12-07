@@ -16,7 +16,7 @@ test('memo shares in-flight exact inputs, bounds memory and retries failures',as
 });
 test('real Clang measurement with duplicate output preserves every function and stratum',async()=>{
  const corpus={version:'test',functions:[{idx:0,stratum:'a'},{idx:1,stratum:'b'},{idx:2,stratum:'a'},{idx:3,stratum:'b'}]};
- const nativeResults=new Map([[0,{idx:0,status:0,text:'int f(void) { return 1; }'}],[1,{idx:1,status:0,text:'int f(void) { return 1; }'}],[2,{idx:2,status:0,text:'int broken( { return 1; }'}],[3,{idx:3,status:4,text:''}]]);
+ const nativeResults=new Map([[0,{idx:0,status:0,tier:1,text:'int f(void) { return 1; }'}],[1,{idx:1,status:0,tier:1,text:'int f(void) { return 1; }'}],[2,{idx:2,status:0,tier:1,text:'int broken( { return 1; }'}],[3,{idx:3,status:4,tier:0,text:''}]]);
  const prev=process.env.HEX_CI_MEMO_CLANG;
  try{
   delete process.env.HEX_CI_MEMO_CLANG;
@@ -38,7 +38,7 @@ test('equal aggregate metrics cannot hide changed function text or swapped failu
  assert.notDeepEqual(a.functionEvidence,b.functionEvidence);assert.notDeepEqual(a.functionEvidence,c.functionEvidence);
  assert.deepEqual(a.functionEvidence[0].clang,{ok:true,errorKind:null});
  assert.equal(a.functionEvidence[1].clang,null);
- await assert.rejects(calc(new Map([[0,{idx:0,status:0,text:'int f(void) {return 1;}'}]])),/incomplete/);
+ await assert.rejects(calc(new Map([[0,{idx:0,status:0,tier:1,text:'int f(void) {return 1;}'}]])),/incomplete/);
 });
 
 test('native chunk parser rejects missing, duplicate and foreign function records',()=>{
@@ -57,6 +57,15 @@ test('native chunk parser rejects missing, duplicate and foreign function record
   assert.throws(()=>run([good,good]),/unexpected, duplicate or malformed/);
   assert.throws(()=>run([good,{...other,idx:2}]),/unexpected, duplicate or malformed/);
   assert.throws(()=>run([good,{...other,text:null}]),/unexpected, duplicate or malformed/);
+  for(const tier of [undefined,'1',null,1.5,-2147483649,2147483648])assert.throws(()=>run([good,{...other,tier}]),/unexpected, duplicate or malformed/);
+  assert.equal(run([{...good,tier:-2147483648},{...other,tier:2147483647}]).size,2);
   assert.throws(()=>runNativeCorpus({corpus:{functions:[{idx:0},{idx:0}]},nativeBin:'unused'}),/duplicate corpus/);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('strict evidence rejects missing or invalid tier even with supplied native results',async()=>{
+ const corpus={functions:[{idx:0}]};
+ for(const tier of [undefined,'1',null,1.5,-2147483649,2147483648]){
+  await assert.rejects(measureCorpus({corpus,nativeResults:new Map([[0,{idx:0,status:0,tier,text:'int f(void){return 1;}'}]]),includeFunctionEvidence:true}),/invalid native function evidence/);
+ }
 });
