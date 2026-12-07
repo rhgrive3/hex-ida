@@ -18,7 +18,7 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass, field
 
-GEN_VERSION = "cgen/3"
+GEN_VERSION = "cgen/4"
 
 INT_T = ["int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t"]
 WIDTH = {"int8_t": 8, "uint8_t": 8, "int16_t": 16, "uint16_t": 16, "int32_t": 32, "uint32_t": 32,
@@ -231,8 +231,8 @@ def gen_memory(rng, cid):
         src = (f"{t} {cid}({t} *p, {t} *q, {t} v) {{\n  *p = v;\n  *q = ({t})(({u})v + 1u);\n"
                f"  return ({t})(({u})*p * 2u + ({u})*q);\n}}\n")
     elif kind == "multi":
-        src = (f"void {cid}(uint8_t *p, {t} v, uint32_t i) {{\n  i &= 7u;\n  *({t} *)(void *)(p + i * {w}) = v;\n"
-               f"  p[i + 1] = (uint8_t)(v >> {min(8, WIDTH[t] - 1)});\n  *(uint16_t *)(void *)(p + 2) ^= (uint16_t)i;\n}}\n")
+        src = (f"void {cid}(uint8_t *p, {t} v, uint32_t i) {{\n  i &= 7u;\n  __builtin_memcpy(p + i * {w}, &v, sizeof(v));\n"
+               f"  p[i + 1] = (uint8_t)(v >> {min(8, WIDTH[t] - 1)});\n  uint16_t bits;\n  __builtin_memcpy(&bits, p + 2, sizeof(bits));\n  bits ^= (uint16_t)i;\n  __builtin_memcpy(p + 2, &bits, sizeof(bits));\n}}\n")
     elif kind == "struct":
         src = (f"struct S {{ uint8_t a; int16_t b; {t} c; uint32_t d : 5; uint32_t e : 11; int64_t f; }};\n"
                f"int64_t {cid}(struct S *s, {t} x) {{\n  s->c = ({t})(({u})s->c + ({u})x);\n  s->d = (uint32_t)x;\n"
@@ -245,7 +245,7 @@ def gen_memory(rng, cid):
                f"  for (uint32_t i = 0; i < (n & 15u); ++i) {{ d[i] = ({t})(s[i] ^ ({t})i); k += (uint32_t)d[i]; }}\n  return k;\n}}\n")
     elif kind == "narrow":
         src = (f"int64_t {cid}(const void *p, uint32_t o) {{\n  const uint8_t *b = (const uint8_t *)p + (o & 15u);\n"
-               f"  return (int64_t)*(const int8_t *)b + (int64_t)*(const int16_t *)(const void *)(b + 2) + (int64_t)*(const uint16_t *)(const void *)(b + 4) + (int64_t)*(const int32_t *)(const void *)(b + 8);\n}}\n")
+               f"  int8_t a; int16_t c; uint16_t d; int32_t e;\n  __builtin_memcpy(&a, b, sizeof(a));\n  __builtin_memcpy(&c, b + 2, sizeof(c));\n  __builtin_memcpy(&d, b + 4, sizeof(d));\n  __builtin_memcpy(&e, b + 8, sizeof(e));\n  return (int64_t)a + (int64_t)c + (int64_t)d + (int64_t)e;\n}}\n")
     else:
         src = (f"{t} *{cid}({t} *p, {t} v, uint32_t n) {{\n  for (uint32_t i = 0; i < (n & 7u); ++i) {{ *p++ = v; v = ({t})(({u})v + 1u); }}\n  return p;\n}}\n")
     return HEADER + src

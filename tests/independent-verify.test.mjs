@@ -186,3 +186,13 @@ test('call and memory generators wrap at signed integer boundaries without UB', 
     assert.equal(probe.status, 0, probe.stderr);
   } finally { fs.rmSync(out, { recursive: true, force: true }); }
 });
+
+
+test('memory corpus uses alignment-safe byte-offset accesses', () => {
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-iv-alignment-'));
+  try {
+    const probe = spawnSync('python3', ['-B', '-c', "from iv.cgen import generate,gen_memory\nfrom pathlib import Path\nimport subprocess,sys\nout=Path(sys.argv[1])\ncase=next(c for c in generate(16,1,[\"memory-alias\"]) if c.id==\"f_memory_alias_0\")\nsrc=out/\"narrow.c\"; exe=out/\"narrow\"\nsrc.write_text(case.source+\"\"\"\nint main(void) {\n  _Alignas(8) uint8_t b[32]={0};\n  for (uint32_t i=0;i<16;i++) if (f_memory_alias_0(b,i)!=0) return 1;\n  for (uint32_t i=0;i<32;i++) b[i]=1;\n  for (uint32_t i=0;i<16;i++) if (f_memory_alias_0(b,i)!=16843524) return 2;\n  return 0;\n}\n\"\"\")\n# int8 1 + int16 257 + uint16 257 + int32 16843009 = 16843524\nsubprocess.run([sys.argv[2],\"-std=gnu11\",\"-O0\",\"-fsanitize=undefined\",\"-fno-sanitize-recover=all\",str(src),\"-o\",str(exe)],check=True)\nsubprocess.run([str(exe)],check=True)\nclass Pick:\n    def choice(self,seq): return \"multi\" if \"multi\" in seq else \"uint64_t\"\nsrc=out/\"multi.c\"; exe=out/\"multi\"\nsrc.write_text(gen_memory(Pick(),\"probe\")+\"\"\"\nint main(void) {\n  _Alignas(8) uint8_t b[80]={0};\n  probe(b+1,0x0102030405060708ull,1);\n  return b[9]!=8 || b[16]!=1 || b[3]!=(7^1);\n}\n\"\"\")\n# p[2] is byte 3; first store at p+8, then p[2]=7, then xor 1.\nsubprocess.run([sys.argv[2],\"-std=gnu11\",\"-O0\",\"-fsanitize=undefined\",\"-fno-sanitize-recover=all\",str(src),\"-o\",str(exe)],check=True)\nsubprocess.run([str(exe)],check=True)\n" , out, process.env.CC || 'clang'], { cwd: TOOL, encoding: 'utf8', timeout: 30_000 });
+    assert.ifError(probe.error);
+    assert.equal(probe.status, 0, probe.stderr);
+  } finally { fs.rmSync(out, { recursive: true, force: true }); }
+});
