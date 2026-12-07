@@ -858,6 +858,15 @@ static void test_direct_call_extern_decls_and_x0_casts() {
   fn.body = b.make_block(pointer_join, 3u);
   const auto pointer_ok = print_c_function(arena, fn, opts);
   assert(pointer_ok.ok && contains(pointer_ok.text, "extern uint64_t sub_bp();"));
+  CStmt* reversed[] = {pointer_join[1], pointer_join[0], pointer_join[2]};
+  fn.body = b.make_block(reversed, 3u);
+  const auto reverse_ok = print_c_function(arena, fn, opts);
+  assert(reverse_ok.ok && contains(reverse_ok.text, "extern uint64_t sub_bp();"));
+  CStmt* already_wide[] = {pointer_join[0],
+      b.make_expr_stmt(call("sub_bp", CType::u(32u))), pointer_join[1], pointer_join[2]};
+  fn.body = b.make_block(already_wide, 4u);
+  const auto wide_ok = print_c_function(arena, fn, opts);
+  assert(wide_ok.ok && contains(wide_ok.text, "extern uint64_t sub_bp();"));
 }
 
 static void test_non_c11_main_signature_renamed_and_valid_main_preserved() {
@@ -1265,11 +1274,17 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
 
     CExpr* d1_args[1] = {b.make_var("x", CType::f(64u))};
     CExpr* d2_args[2] = {b.make_var("x", CType::f(64u)), b.make_var("x", CType::f(64u))};
+    const CType lgf_params[] = {CType::f(32u), CType::ptr_to(CType::i(32u))};
+    const CType jf_param = CType::f(32u);
+    CExpr* lgf_call = b.make_call("lgammaf_r", lgf_args, 2u, CType::f(32u));
+    lgf_call->call_sig = b.make_func_sig(CType::f(32u), lgf_params, 2u);
+    CExpr* jf_call = b.make_call("j0f", j0f_args, 1u, CType::f(32u));
+    jf_call->call_sig = b.make_func_sig(CType::f(32u), &jf_param, 1u);
     CStmt* stmts[8] = {
         b.make_expr_stmt(b.make_call("lgamma_r", lg_args, 2u, CType::f(64u))),
-        b.make_expr_stmt(b.make_call("lgammaf_r", lgf_args, 2u, CType::f(32u))),
+        b.make_expr_stmt(lgf_call),
         b.make_expr_stmt(b.make_call("j0", d1_args, 1u, CType::f(64u))),
-        b.make_expr_stmt(b.make_call("j0f", j0f_args, 1u, CType::f(32u))),
+        b.make_expr_stmt(jf_call),
         b.make_expr_stmt(b.make_call("scalb", d2_args, 2u, CType::f(64u))),
         b.make_expr_stmt(b.make_call("gamma", d1_args, 1u, CType::f(64u))),
         b.make_expr_stmt(b.make_call("pow10", d1_args, 1u, CType::f(64u))),
@@ -1286,7 +1301,7 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     CPrintResult pr_with = print_c_function(arena, fn, opts);
     assert(pr_with.ok && !pr_with.truncated);
     assert(contains(pr_with.text, "#include <math.h>\n"));
-    assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE)))\nextern float lgammaf_r(float, int*);\n#endif\n"));
+    assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE)))\nextern float lgammaf_r(float, int32_t*);\n#endif\n"));
     assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE) || defined(_XOPEN_SOURCE)))\nextern double j0();\n#endif\n"));
     assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE) || (defined(_XOPEN_SOURCE) && (_XOPEN_SOURCE + 0) < 600)))\nextern double gamma();\n#endif\n"));
     assert(contains(pr_with.text, "#if !(defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(_SVID_SOURCE) || (defined(_XOPEN_SOURCE) && ((_XOPEN_SOURCE + 0) >= 500 || defined(_XOPEN_SOURCE_EXTENDED)) && (_XOPEN_SOURCE + 0) < 700)))\nextern double scalb();\n#endif\n"));
@@ -1300,7 +1315,7 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     assert(!contains(pr_without.text, "#include <math.h>\n"));
     assert(!contains(pr_without.text, "defined(__GLIBC__)"));
     assert(contains(pr_without.text, "extern double lgamma_r();\n"));
-    assert(contains(pr_without.text, "extern float lgammaf_r(float, int*);\n"));
+    assert(contains(pr_without.text, "extern float lgammaf_r(float, int32_t*);\n"));
     assert(contains(pr_without.text, "extern double j0();\n"));
     assert(contains(pr_without.text, "extern float j0f(float);\n"));
     assert(contains(pr_without.text, "extern double scalb();\n"));
@@ -1308,6 +1323,22 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     assert(contains(pr_without.text, "extern double pow10();\n"));
     assert(contains(pr_without.text, "extern uint64_t sincosf();\n"));
     assert(check_c_syntax_all_modes(pr_without.text));
+
+    // A user-defined function may share a non-ISO extension name. Do not
+    // manufacture a library declaration from its spelling.
+    CExpr* custom_args[] = {b.make_const_int(3u, CType::i(32u)),
+                            b.make_const_int(4u, CType::i(32u))};
+    const CType custom_types[] = {CType::i(32u), CType::i(32u)};
+    CExpr* custom_call = b.make_call("j0f", custom_args, 2u, CType::f(32u));
+    custom_call->call_sig = b.make_func_sig(CType::f(32u), custom_types, 2u);
+    CStmt* custom_body[] = {b.make_return(custom_call)};
+    CFuncAst custom_fn{};
+    custom_fn.name = "custom_math_name";
+    custom_fn.ret_type = CType::f(32u);
+    custom_fn.body = b.make_block(custom_body, 1u);
+    const auto custom = print_c_function(arena, custom_fn, opts);
+    assert(custom.ok && contains(custom.text, "extern float j0f(int32_t, int32_t);"));
+    assert(check_c_syntax_gnu11(custom.text, "-fno-builtin"));
   }
 
   // (d) Narrow pointer -> integer tail returns (uint32_t, uint16_t, uint8_t)

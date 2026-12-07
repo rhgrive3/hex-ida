@@ -21,6 +21,7 @@ test('wasmDecompileArm64Function does not lose BL symbols when scratch alloc tri
   }
   words[n - 1] = 0xd65f03c0; // RET
 
+  const expectedTargets = Array.from({ length: blCount }, (_, k) => 0x10000n + BigInt(0x4000 + k) * 4n);
   const seenTargets = [];
   const bytesBefore = ex.memory.buffer.byteLength;
   const res = wasmDecompileArm64Function({
@@ -41,16 +42,20 @@ test('wasmDecompileArm64Function does not lose BL symbols when scratch alloc tri
     blCount,
     `all ${blCount} BL targets must be visited even after memory.grow detaches prior TypedArray views`,
   );
+  assert.deepEqual([...seenTargets].sort(), [...expectedTargets].sort());
   assert.ok(res && typeof res.pseudocode === 'string' && res.pseudocode.length > 0);
   assert.match(res.pseudocode, /\bdetached_view_regression_test\s*\(/);
   // Callees are declared before the function; count the calls in its body.
   const header = res.pseudocode.search(/\bdetached_view_regression_test\s*\(/);
   const body = res.pseudocode.slice(header).replace(/^[^\n]*\n/, '');
-  const callMatches = [...body.matchAll(/\b((?:sym|sub)_[0-9A-Fa-f]+(?:_A+)?)\s*\(/g)].map(m => m[1]);
+  const callMatches = [...body.matchAll(/\b(sym_[0-9A-Fa-f]+(?:_A*)?)\s*\(/g)].map(m => m[1]);
   assert.equal(callMatches.length, blCount, `all ${blCount} BL calls must appear in decompiled pseudocode`);
-  const declared = [...res.pseudocode.slice(0, header).matchAll(/^extern \S+ ((?:sym|sub)_[0-9A-Fa-f]+(?:_A+)?)\(\);$/gm)].map(m => m[1]);
+  const declared = [...res.pseudocode.slice(0, header).matchAll(/^extern \S+ (sym_[0-9A-Fa-f]+(?:_A*)?)\(\);$/gm)].map(m => m[1]);
   assert.equal(declared.length, blCount, `each of the ${blCount} callees is declared once`);
   assert.deepEqual([...declared].sort(), [...new Set(callMatches)].sort());
+  const expectedAddresses = expectedTargets.map(addr => addr.toString(16)).sort();
+  const symbolAddresses = callMatches.map(name => name.match(/^sym_([0-9a-f]+)(?:_A*)?$/i)[1].toLowerCase()).sort();
+  assert.deepEqual(symbolAddresses, expectedAddresses);
 });
 
 test('BL symbol names survive forced memory growth within the resolver', () => {

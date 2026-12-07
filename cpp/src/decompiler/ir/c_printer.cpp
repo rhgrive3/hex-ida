@@ -1773,22 +1773,8 @@ class CPrinter {
           emit_c("#if !(defined(__GLIBC__) && defined(_GNU_SOURCE) && (__GLIBC__ < 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 27)))\n");
           break;
       }
-      // These fixed-float extension declarations must not default-promote S0 to D0
-      // when the platform header hides the prototype.
-      const bool lgammaf_r = sv_equals_cstr(set.names[i], "lgammaf_r");
-      const bool bessel_f = sv_equals_cstr(set.names[i], "j0f") ||
-                            sv_equals_cstr(set.names[i], "j1f") ||
-                            sv_equals_cstr(set.names[i], "y0f") ||
-                            sv_equals_cstr(set.names[i], "y1f");
-      const bool fixed_math_float = set.state[i] == CallExternState::DirectAgreed &&
-          set.ret_types[i].kind == CTYPE_FLOAT && set.ret_types[i].ptr_depth == 0u &&
-          set.ret_types[i].width_bits == 32u && (lgammaf_r || bessel_f);
       emit_c("extern ");
-      if (fixed_math_float) {
-        emit_c("float ");
-        emit_sv(set.names[i]);
-        emit_c(lgammaf_r ? "(float, int*);\n" : "(float);\n");
-      } else if (set.state[i] == CallExternState::DirectAgreed && set.sigs[i]) {
+      if (set.state[i] == CallExternState::DirectAgreed && set.sigs[i]) {
         const CFuncSig* sig = set.sigs[i];
         emit_type(sig->ret_type);
         emit_ch(' ');
