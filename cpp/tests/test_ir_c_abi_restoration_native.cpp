@@ -198,7 +198,9 @@ static void test_ambiguous_variadic_order_is_rejected() {
   in.call_arg_count = 3u;
   in.call_abi = &table;
   const IrCBackendResult res = run_ir_c_backend(arena, in);
-  CHECK(res.printed.ok);
+  CHECK(!res.printed.ok);
+  CHECK(res.printed.declaration_conflict);
+  CHECK(!res.arena_oom);
   CHECK(res.unknown_arg_count > 0u);
   CHECK(!validate_ir_v2_c_output(res).ok);
 }

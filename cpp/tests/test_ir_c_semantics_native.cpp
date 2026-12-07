@@ -1053,6 +1053,19 @@ int main(void) {
       std::fprintf(stderr, "proven narrow OP_ZEXT W-to-X fixed argument was not preserved\n");
       return 1;
     }
+    arg_descs[1].type_name = "uint32_t";
+    arg_descs[1].bits = 32u;
+    arg_descs[1].bytes = 4u;
+    for (uint32_t ext : {0x53001C40u, 0x53003C40u}) { // uxtb/uxth w0,w2
+      zext_words[2] = ext;
+      sa.reset(); oa.reset();
+      IrV2Result narrow_tag{};
+      if (decompile_arm64_ir_v2(oa, sa, zext_in, &narrow_tag) != HEX_OK || !narrow_tag.text ||
+          std::string(narrow_tag.text, narrow_tag.text_len).find("extern float var_f32(float, uint32_t, ...);") == std::string::npos) {
+        std::fprintf(stderr, "narrow OP_ZEXT fixed uint32_t declaration was not preserved\n");
+        return 1;
+      }
+    }
     if (emitted.find("extern float var_f32(float, ") == std::string::npos ||
         emitted.find(", ...);") == std::string::npos) {
       std::string flat = emitted;

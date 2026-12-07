@@ -1743,7 +1743,12 @@ struct LoweringCtx {
           continue;
         }
         if (!target.equals(value->type)) {
-          arg_buf[i] = required_cast(target, value, ins.pc, ins.block);
+          value = required_cast(target, value, ins.pc, ins.block);
+        }
+        arg_buf[i] = value;
+        if (!value) {
+          variadic_fixed_invalid = true;
+          if (unknown_arg_count) ++*unknown_arg_count;
         }
       }
     }

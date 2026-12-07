@@ -105,31 +105,34 @@ static void unk_extern_add(UnkExternSet& set, const CFuncAst& func, hex::StringV
 
 
 struct ExprVisitGuard {
+  // Bounded four-way cache. Unlike a permanently saturated visited table,
+  // later shared subtrees can still be cached. Evictions only cause rewalks.
   static constexpr uint32_t kCap = 2048u;
+  static constexpr uint32_t kWays = 4u;
+  static constexpr uint32_t kSets = kCap / kWays;
   static constexpr uint32_t kMaxSteps = 65536u;
   const CExpr* slots[kCap]{};
-  uint32_t count = 0u;
+  uint8_t next[kSets]{};
   uint32_t steps = 0u;
 
   bool enter(const CExpr* e) {
     if (!e) return false;
+    // Leaves must still be examined (e.g. a zero-argument external call).
+    // They cannot recursively expand, and must not evict shared subtrees.
+    if (!e->lhs && !e->rhs && !e->third && !e->arg_count) return true;
     uintptr_t h = reinterpret_cast<uintptr_t>(e) >> 4u;
     h ^= h >> 16u;
-    uint32_t idx = static_cast<uint32_t>(h) & (kCap - 1u);
-    for (uint32_t p = 0u; p < kCap; ++p) {
-      const CExpr* cur = slots[idx];
-      if (cur == e) return false;
-      if (!cur) {
-        // Count actual new traversal work, not references to shared nodes.
-        // Leaves have no recursive expansion and cannot exhaust this budget.
-        if ((e->lhs || e->rhs || e->third || e->arg_count) && ++steps > kMaxSteps)
-          return false;
-        if (count < (kCap * 7u) / 8u) { slots[idx] = e; ++count; }
-        return true;
-      }
-      idx = (idx + 1u) & (kCap - 1u);
+    h ^= h >> 9u;
+    const uint32_t set = static_cast<uint32_t>(h) & (kSets - 1u);
+    const uint32_t base = set * kWays;
+    for (uint32_t w = 0u; w < kWays; ++w) {
+      if (slots[base + w] == e) return false;
     }
-    return false;
+    if (++steps > kMaxSteps) return false;
+    const uint32_t way = next[set];
+    slots[base + way] = e;
+    next[set] = static_cast<uint8_t>((way + 1u) % kWays);
+    return true;
   }
 };
 
@@ -473,7 +476,7 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
 
 static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
                                      const CExpr* e, uint32_t depth, bool cast_targets_only) {
-  if (!e) return;
+  if (!e || set.incomplete) return;
   if (depth >= CallExternSet::kMaxDepth) { set.incomplete = true; return; }
   if (!guard.enter(e)) {
     if (guard.steps > ExprVisitGuard::kMaxSteps) set.incomplete = true;
@@ -505,7 +508,7 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, 
 
 static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
                                      const CStmt* s, uint32_t depth, bool cast_targets_only) {
-  if (!s) return;
+  if (!s || set.incomplete) return;
   if (depth >= CallExternSet::kMaxDepth) { set.incomplete = true; return; }
   collect_call_extern_expr(set, guard, func, s->cond, 0u, cast_targets_only);
   collect_call_extern_expr(set, guard, func, s->expr, 0u, cast_targets_only);

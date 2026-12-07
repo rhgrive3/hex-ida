@@ -1364,6 +1364,21 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     }
   }
 
+  // A canonical declaration can return a pointer while the site reads X0.
+  {
+    const CType vp = CType::ptr_to(CType::void_t());
+    CExpr* c = b.make_call("canonical_pointer", nullptr, 0u, CType::u(64u));
+    c->call_sig = b.make_func_sig(vp, nullptr, 0u);
+    CStmt* body[] = {b.make_return(c)};
+    CFuncAst fn{};
+    fn.name = "canonical_pointer_wrapper";
+    fn.ret_type = CType::u(64u);
+    fn.body = b.make_block(body, 1u);
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && contains(pr.text, "extern void* canonical_pointer(void);"));
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+
   // (e) CallExternSet state machine:
   //   - cast_target + direct uint32_t + void* + uint32_t stays uint64_t (no regression)
   //   - cast_target + direct float + void* -> Conflict -> refuse unsafe output
@@ -1832,6 +1847,47 @@ static void test_call_declaration_visit_budget() {
   fn.body = b.make_block(stmts, 2537u);
   const auto no_calls = print_c_function(arena, fn, opts);
   assert(no_calls.ok && !no_calls.declaration_conflict);
+
+  // Fill the cache with distinct non-leaf nodes before the shared subtree.
+  // The late shared nodes must still be cached after saturation.
+  static CExpr casts[3000];
+  static CStmt prefix[3000];
+  static CStmt* many[5001];
+  CExpr* leaf = b.make_const_int(1u, CType::u(64u));
+  for (uint32_t i = 0u; i < 3000u; ++i) {
+    casts[i].kind = CEXPR_CAST;
+    casts[i].type = CType::u(64u);
+    casts[i].lhs = leaf;
+    prefix[i].kind = CSTMT_EXPR;
+    prefix[i].expr = &casts[i];
+    many[i] = &prefix[i];
+  }
+  for (uint32_t i = 3000u; i < 5000u; ++i) many[i] = saved;
+  many[5000] = last;
+  fn.body = b.make_block(many, 5001u);
+  const auto saturated = print_c_function(arena, fn, opts);
+  assert(saturated.ok && contains(saturated.text, "extern uint64_t late_callee();"));
+
+  // A real traversal-budget exhaustion remains a hard failure. Every node
+  // is distinct and non-leaf, so cache hits cannot hide the boundary.
+  static CExpr unique[65537];
+  static CStmt unique_stmt[65537];
+  static CStmt* unique_ptr[65537];
+  for (uint32_t i = 0u; i < 65537u; ++i) {
+    unique[i].kind = CEXPR_CAST;
+    unique[i].type = CType::u(64u);
+    unique[i].lhs = leaf;
+    unique_stmt[i].kind = CSTMT_EXPR;
+    unique_stmt[i].expr = &unique[i];
+    unique_ptr[i] = &unique_stmt[i];
+  }
+  CStmt root{};
+  root.kind = CSTMT_BLOCK;
+  root.stmts = unique_ptr;
+  root.stmt_count = 65537u;
+  fn.body = &root;
+  const auto exhausted = print_c_function(arena, fn, opts);
+  assert(!exhausted.ok && exhausted.declaration_conflict);
 }
 
 int main() {
