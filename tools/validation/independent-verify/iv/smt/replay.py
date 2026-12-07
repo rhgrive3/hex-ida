@@ -77,6 +77,8 @@ def pointer_constraints(subject):
             cs += [z3.UGE(x, lo), z3.ULT(x, hi)]
             if getattr(subject, "opt", None) is not None:
                 cs.append((x & 7) == 0)
+        elif subject.proto.params[i] == "bool" and f == "x":
+            cs.append(z3.ULE(z3.Extract(7, 0, z3.BitVec(f"in_x{r}", 64)), z3.BitVecVal(1, 8)))
     return cs
 
 

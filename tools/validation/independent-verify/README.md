@@ -136,7 +136,10 @@ nothing out because the lifter itself is validated:
 AAPCS64 caller, default FPCR (RNE, no FZ/DN), heap pointers do not point into
 the callee's own frame, external callees are deterministic functions of
 (call index, arguments, memory), read-only images have their link-time
-contents, no alignment faults, store-exclusive succeeds, single thread.
+contents, symbolic heap accesses do not alias immutable image ranges,
+no alignment faults, store-exclusive succeeds, single thread. Unknown or
+stack-passed external ABIs and potentially escaping private frame pointers
+make the SMT result unknown; they are not proved equivalent.
 Loops are explored up to a visit bound; a path that hits a bound makes the
 result `unknown`, so `equivalent` means *all* paths were explored completely.
 

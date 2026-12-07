@@ -42,6 +42,11 @@ class Program:
     ext_count: int
     ext_stride: int
     entry: int
+    # Known pointer argument registers for each external. None means the
+    # callee ABI cannot be established (including stack-passed arguments).
+    extern_ptr_regs: dict = field(default_factory=dict)
+    # Common immutable image intervals, shared across the proof sides.
+    protected_ro: tuple = ()
 
     def word(self, pc):
         return self.code.get(pc)
@@ -161,8 +166,20 @@ class Executor:
                                     z3.Or(z3.ULT(last, bv(STACK_LO, 64)), z3.UGE(a, bv(STACK_HI, 64)))))
         return "heap", a
 
+    def _check_immutable(self, st, a, nbytes, writing):
+        if z3.is_bv_value(a):
+            lo, hi = a.as_long(), a.as_long() + nbytes
+            if writing and any(lo < end and start < hi for start, end in self.p.protected_ro):
+                raise Unsupported(0, "write to immutable image")
+            return
+        last = a + nbytes - 1
+        for start, end in self.p.protected_ro:
+            st.assumptions.append(z3.Or(z3.ULT(last, bv(start, 64)), z3.UGE(a, bv(end, 64))))
+
     def load(self, st, addr, nbytes):
         kind, a = self._region(st, addr, nbytes)
+        if kind == "heap":
+            self._check_immutable(st, a, nbytes, writing=False)
         out = []
         for k in range(nbytes):
             if kind == "stack":
@@ -189,6 +206,8 @@ class Executor:
     def store(self, st, addr, val):
         nbytes = val.size() // 8
         kind, a = self._region(st, addr, nbytes)
+        if kind == "heap":
+            self._check_immutable(st, a, nbytes, writing=True)
         for k in range(nbytes):
             # Unsimplified byte extracts: a reload of the same bytes is then
             # rejoined into the original term (see _rejoin), which keeps
@@ -275,6 +294,17 @@ class Executor:
         return r
 
     def ext_call(self, st, idx):
+        regs = self.p.extern_ptr_regs.get(idx)
+        if regs is None:
+            raise Unsupported(0, "unknown or stack-passed external ABI")
+        # Symbolically derived frame addresses may escape just as concrete
+        # frame addresses do. Treat SAT/unknown as unmodelled, rather than
+        # assuming the external cannot affect the stack.
+        for reg in regs:
+            ptr = st.x[reg]
+            in_frame = z3.And(z3.UGE(ptr, bv(STACK_LO, 64)), z3.ULT(ptr, bv(STACK_HI, 64)))
+            if self.feasible(st.cond + st.assumptions + [in_frame]):
+                st.classes.add("STACK_ESCAPE")
         k = len(st.calls)
         st.calls.append(Call(idx, [st.x[i] for i in range(8)], [st.v[i] for i in range(8)], st.heap))
         # Stack-passed arguments are not modelled. Conservatively refuse

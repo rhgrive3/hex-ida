@@ -58,17 +58,47 @@ def _code_map(elf, only=None):
     return code
 
 
+def _immutable_ranges(images):
+    ranges = []
+    for lo, data in sorted(images, key=lambda item: item[0]):
+        hi = lo + len(data)
+        if not data:
+            continue
+        if ranges and lo <= ranges[-1][1]:
+            ranges[-1] = (ranges[-1][0], max(hi, ranges[-1][1]))
+        else:
+            ranges.append((lo, hi))
+    return tuple(ranges)
+
+
+def _external_pointer_regs(subject):
+    regs = {}
+    for idx, (_name, proto) in enumerate(subject.externs):
+        if proto is None:
+            regs[idx] = None
+            continue
+        try:
+            regs[idx] = tuple(r for i, f, r in proto.assign() if f == "x" and proto.params[i] == "ptr")
+        except ValueError:
+            regs[idx] = None
+    return regs
+
+
 def programs_for(subject, orig_elf_path, dec_exe_path, dut_name):
     orig = read_elf(orig_elf_path)
     exe = read_elf(dec_exe_path)
     orig_ro = _ro_sections(orig)
+    dec_ro = _ro_sections(exe)
+    protected = _immutable_ranges(orig_ro + dec_ro)
+    extern_ptr_regs = _external_pointer_regs(subject)
     n = len(subject.externs)
-    po = symex.Program("orig", _code_map(orig), orig_ro, tc.EXT_BASE, n, tc.EXT_STRIDE, subject.entry)
+    po = symex.Program("orig", _code_map(orig), orig_ro, tc.EXT_BASE, n, tc.EXT_STRIDE, subject.entry,
+                       extern_ptr_regs, protected)
     sym = exe.symbol(dut_name)
     if sym is None:
         raise KeyError(f"{dut_name} not in recompiled executable")
-    pd = symex.Program("dec", _code_map(exe), _ro_sections(exe) + orig_ro, tc.EXT_BASE, n, tc.EXT_STRIDE,
-                       sym.value)
+    pd = symex.Program("dec", _code_map(exe), dec_ro + orig_ro, tc.EXT_BASE, n, tc.EXT_STRIDE,
+                       sym.value, extern_ptr_regs, protected)
     return po, pd
 
 
@@ -129,17 +159,36 @@ def _ret_obs(st, proto):
     return outs
 
 
+def _shared_abi_constraints(subject):
+    constraints = []
+    for i, f, r in subject.proto.assign():
+        if f != "x":
+            continue
+        x = z3.BitVec(f"in_x{r}", 64)
+        t = subject.proto.params[i]
+        if t == "ptr":
+            constraints.append(z3.Or(z3.ULT(x, z3.BitVecVal(symex.STACK_LO, 64)),
+                                     z3.UGE(x, z3.BitVecVal(symex.STACK_HI, 64))))
+        elif t == "bool":
+            constraints.append(z3.ULE(z3.Extract(7, 0, x), z3.BitVecVal(1, 8)))
+    return constraints
+
+
 def check(subject, po, pd, validated_classes, timeout_s=20, max_visits=70, max_steps=6000, replayer=None):
     t0 = time.time()
     res = {"kind": "unknown", "assumptions": ["aapcs64-caller", "default-fpcr", "heap-not-in-callee-frame",
                                               "deterministic-externals", "ro-images-at-link-contents",
+                                              "symbolic-memory-disjoint-from-immutable-images",
                                               "no-alignment-faults", "store-exclusive-succeeds",
                                               "single-threaded"]}
+    shared = _shared_abi_constraints(subject)
     sides = {}
     for tag, prog in (("orig", po), ("dec", pd)):
         ex = symex.Executor(prog, tag, max_steps=max_steps, max_visits=max_visits,
                             solver_timeout_ms=max(500, timeout_s * 100), deadline=time.time() + timeout_s * 1.5)
-        ends = ex.run(symex.initial_state(prog, tag))
+        initial = symex.initial_state(prog, tag)
+        initial.assumptions.extend(shared)
+        ends = ex.run(initial)
         kinds = {}
         for e in ends:
             kinds[e.kind] = kinds.get(e.kind, 0) + 1
@@ -169,6 +218,7 @@ def check(subject, po, pd, validated_classes, timeout_s=20, max_visits=70, max_s
     O, D = sides["orig"]["ends"], sides["dec"]["ends"]
     sol = z3.Solver()
     sol.set("timeout", timeout_s * 1000)
+    sol.add(*shared)
     domain_error = _establish_common_domain(sol, O, D)
     if domain_error:
         res["reason"] = domain_error

@@ -280,3 +280,10 @@ test('adversarial independent poison-B oracle and replay budget accounting', () 
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
 });
+
+
+test('adversarial symbolic frame escapes, immutable aliasing and legal bool domain', () => {
+  const probe = spawnSync('python3', ['-B', '-c', "import z3\nfrom types import SimpleNamespace as NS\nfrom iv import abi\nfrom iv.smt import equiv,symex\nfrom iv.smt.a64 import Unsupported\nbv=lambda x:z3.BitVecVal(x,64)\ndef state(prog):\n    return symex.initial_state(prog,\"test\")\nprog=symex.Program(\"test\",{},[],0,1,32,0x1000,{0:(0,)})\nex=symex.Executor(prog,\"test\")\ns=state(prog)\ns.x[0]=bv(symex.SP0-32)+z3.ZeroExt(61,z3.Extract(2,0,s.x[1]))\nex.ext_call(s,0)\nassert \"STACK_ESCAPE\" in s.classes\ns=state(prog);s.x[0]=bv(0x20000000)\nex.ext_call(s,0)\nassert \"STACK_ESCAPE\" not in s.classes\nprog.extern_ptr_regs[0]=None\ntry:ex.ext_call(state(prog),0)\nexcept Unsupported:pass\nelse:raise AssertionError(\"unknown external ABI proved\")\nprog=symex.Program(\"test\",{},[(0x1000,b\"abcd\")],0,0,32,0x1000,{},((0x1000,0x1004),))\nex=symex.Executor(prog,\"test\")\ns=state(prog);addr=s.x[0]\nex.load(s,addr,4)\nsolver=z3.Solver();solver.add(*s.assumptions,addr==bv(0xfff))\nassert solver.check()==z3.unsat\ntry:ex.store(s,bv(0xfff),z3.BitVecVal(0,32))\nexcept Unsupported:pass\nelse:raise AssertionError(\"write overlapping immutable image accepted\")\nassert z3.simplify(ex.load(s,bv(0x1000),4)).as_long()==0x64636261\nsubject=NS(proto=abi.Proto(\"u64\",[\"bool\",\"ptr\"]))\nsolver=z3.Solver();solver.add(*equiv._shared_abi_constraints(subject),z3.BitVec(\"in_x0\",64)==2)\nassert solver.check()==z3.unsat\nassert equiv._immutable_ranges([(10,b\"abc\"),(12,b\"xyz\"),(20,b\"q\")])==((10,15),(20,21))\n"], { cwd: TOOL, encoding: 'utf8', timeout: 30_000 });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+});
