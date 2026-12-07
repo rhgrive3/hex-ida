@@ -598,6 +598,18 @@ void test_recursive_hfa_hva_flattening() {
     assert(leaves[i].byte_offset == i * 4u);
   }
 
+  // A child's declared extent is authoritative even if the outer size would
+  // accommodate the flattened leaves.
+  const hex::abi::MemberDesc bad_inner[2] = {
+      {"double", 64u, 8u, 0u, 8u, nullptr, 0u, 1u, 0u},
+      {"double", 64u, 8u, 8u, 8u, nullptr, 0u, 1u, 0u},
+  };
+  const hex::abi::MemberDesc bad_outer[1] = {
+      {"struct TooSmall", 64u, 8u, 0u, 8u, bad_inner, 2u, 1u, 0u},
+  };
+  assert(!hex::abi::flatten_homogeneous_aggregate(
+      bad_outer, 1u, 16u, leaves, 4u, &count, &is_hfa, &is_hva, &elem_bits, &elem_bytes));
+
   // Mixed float + double MUST NOT be HFA
   const hex::abi::MemberDesc mixed[2] = {
       {"float", 32u, 4u, 0u, 4u, nullptr, 0u, 1u, 0u},

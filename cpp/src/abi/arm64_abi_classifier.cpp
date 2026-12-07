@@ -247,6 +247,36 @@ bool has_nested_or_array_members(const TypeDesc& desc) {
   return false;
 }
 
+// Validate each nested member against its own declared storage extent before
+// flattening. Array metadata describes the element size, not the whole array.
+bool validate_member_extents(const MemberDesc* members, uint32_t count,
+                             uint32_t parent_bytes, uint32_t depth,
+                             bool require_tiling) {
+  if (!members || count == 0u || count > 64u || depth > kMaxFlattenDepth) return false;
+  uint64_t cursor = 0u;
+  for (uint32_t i = 0u; i < count; ++i) {
+    const MemberDesc& m = members[i];
+    const uint32_t bytes = m.bytes > 0u ? m.bytes : ceil_div(m.bits, 8u);
+    if (m.bits == 0u || bytes == 0u || ceil_div(m.bits, 8u) > bytes) return false;
+    const uint32_t repeat = m.array_count > 1u ? m.array_count : 1u;
+    const uint32_t stride = m.element_stride > 0u ? m.element_stride : bytes;
+    if (repeat > 1u && (stride < bytes || (require_tiling && stride != bytes))) return false;
+    if (m.alignment > 0u &&
+        (!is_power_of_two(m.alignment) || m.byte_offset % m.alignment != 0u ||
+         (repeat > 1u && stride % m.alignment != 0u))) return false;
+    const uint64_t start = m.byte_offset;
+    const uint64_t end = start + static_cast<uint64_t>(repeat - 1u) * stride + bytes;
+    if (start < cursor || (require_tiling && start != cursor) ||
+        end > UINT32_MAX || (parent_bytes > 0u && end > parent_bytes)) return false;
+    if ((m.sub_members == nullptr) != (m.sub_member_count == 0u)) return false;
+    if (m.sub_member_count > 0u &&
+        !validate_member_extents(m.sub_members, m.sub_member_count, bytes,
+                                 depth + 1u, require_tiling)) return false;
+    cursor = end;
+  }
+  return !require_tiling || parent_bytes == 0u || cursor == parent_bytes;
+}
+
 struct ValidatedLayout {
   bool valid;
   uint32_t bits;
@@ -269,7 +299,9 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   const uint32_t total_bytes = desc.bytes > 0u ? desc.bytes : ceil_div(bits, 8u);
   if (total_bytes == 0u || ceil_div(bits, 8u) > total_bytes) return out;
 
-  if (desc.padding_count == 0u && has_nested_or_array_members(desc)) {
+  const bool nested = has_nested_or_array_members(desc);
+  if (nested && !validate_member_extents(desc.members, desc.member_count, total_bytes, 0u, false)) return out;
+  if (desc.padding_count == 0u && nested) {
     MemberDesc leaves[4];
     uint32_t leaf_count = 0u;
     bool is_hfa_flat = false;
@@ -379,7 +411,7 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   out.first_member_bytes = first_bytes;
   out.max_member_alignment = max_align;
   out.all_members_have_alignment = all_have_align;
-  out.members_homogeneous = homogeneous && (desc.padding_count == 0u) &&
+  out.members_homogeneous = !nested && homogeneous && (desc.padding_count == 0u) &&
                             (static_cast<uint64_t>(total_bytes) ==
                              static_cast<uint64_t>(desc.member_count) * static_cast<uint64_t>(first_bytes));
   return out;
@@ -2147,6 +2179,7 @@ bool flatten_homogeneous_aggregate(
   if (out_elem_bytes) *out_elem_bytes = 0u;
   if (!members || member_count == 0u || !out_leaves || max_leaves == 0u) return false;
 
+  if (!validate_member_extents(members, member_count, total_bytes, 0u, true)) return false;
   const uint32_t limit = max_leaves < 4u ? max_leaves : 4u;
   uint32_t count = 0u;
   if (!flatten_recursive(members, member_count, 0u, 0u, out_leaves, limit, &count)) {

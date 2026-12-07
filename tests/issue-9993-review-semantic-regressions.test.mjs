@@ -112,3 +112,35 @@ test('FEMMS explicitly invalidates physical x87/MMX data; EMMS preserves it', as
     }
   } finally { session.close(); }
 });
+
+test('precall DCE preserves a braceless body and removes long dead prefixes', async () => {
+  const { eliminateDeadPreCallStores } = await import('../js/decompiler/ida-precall-dce.js');
+  const rows = Array.from({ length: 4096 }, () => ({ code: 'x = 1;', indent: 0 }));
+  rows.push({ code: 'if (ok)', indent: 0 }, { code: '// comment', indent: 1 },
+    { code: 'x = 2;', indent: 1 });
+  const cur = rows.slice();
+  assert.equal(eliminateDeadPreCallStores(rows, cur, new Set(['x'])), true);
+  assert.ok(rows.slice(0, 4096).every(row => row.removed));
+  assert.ok(!rows.at(-1).removed);
+});
+
+test('Explorer resolves all-letter generated labels without hiding real symbol hits', async () => {
+  const { queryFunctions } = await import('../js/ui/explorer-index.js');
+  const filters = [];
+  let named = false;
+  const app = { analysisQueries: {
+    snapshot: async () => ({}),
+    functions: async (_snapshot, filter) => {
+      filters.push(filter);
+      return { completeness: 'exact', value: filter.text
+        ? (named ? [{ address: 0x100n, name: 'sub_abcd' }] : [])
+        : (filter.address === 0xabcdn ? [{ address: 0xabcdn }] : []) };
+    },
+  } };
+  assert.equal((await queryFunctions(app, 'sub_ABCD'))[0].addr, 0xabcdn);
+  assert.deepEqual(filters, [{ text: 'sub_abcd' }, { address: 0xabcdn }]);
+  named = true;
+  filters.length = 0;
+  assert.equal((await queryFunctions(app, 'sub_ABCD'))[0].addr, 0x100n);
+  assert.deepEqual(filters, [{ text: 'sub_abcd' }]);
+});

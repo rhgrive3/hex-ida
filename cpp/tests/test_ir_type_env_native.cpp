@@ -368,6 +368,8 @@ void test_type_lattice_and_c_parsing(void) {
   const IrType t_vec = parse_c_type("float32x4_t");
   assert(t_vec.kind == TypeKind::VEC && t_vec.bit_width == 128u);
 
+  const IrType atomic_ptr = parse_c_type("_Atomic(int) *");
+  assert(atomic_ptr.kind == TypeKind::PTR && atomic_ptr.ptr_depth == 1u);
   assert(parse_c_type("int (*cb)(int)").kind == TypeKind::FUNC);
   assert(parse_c_type("int (*cb)(int (*nested)(int))").kind == TypeKind::FUNC);
   assert(parse_c_type("int (*table[2])(int (*cb)(int))").is_unknown());

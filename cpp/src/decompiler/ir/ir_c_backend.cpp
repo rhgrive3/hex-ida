@@ -3531,7 +3531,27 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         break;
       }
     }
-    if (stale_dead_type) {
+    if (stale_dead_type && input.types->compact_ids != nullptr) {
+      // Preserve shared type chunks: only the per-slot IDs and sources need
+      // copying. An out-of-range ID is the compact map's UNKNOWN sentinel.
+      uint32_t* ids = scratch_arena.alloc<uint32_t>(tlim);
+      TypeSource* sources = input.types->sources ? scratch_arena.alloc<TypeSource>(tlim) : nullptr;
+      if (!ids || (input.types->sources && !sources)) {
+        res.arena_oom = true;
+        res.arena_bytes_used = out_arena.used() - arena_start;
+        return res;
+      }
+      for (uint32_t i = 0u; i < tlim; ++i) {
+        const bool dead = input.insts[i].dead != 0u;
+        ids[i] = dead ? input.types->unique_count : input.types->compact_ids[i];
+        if (sources) sources[i] = dead ? TypeSource::NONE : input.types->sources[i];
+      }
+      sanitized_types = *input.types;
+      sanitized_types.value_count = tlim;
+      sanitized_types.compact_ids = ids;
+      sanitized_types.sources = sources;
+      effective_types = &sanitized_types;
+    } else if (stale_dead_type) {
       IrType* flat_types = scratch_arena.alloc<IrType>(tlim);
       TypeSource* flat_sources = scratch_arena.alloc<TypeSource>(tlim);
       if (!flat_types || !flat_sources) {
