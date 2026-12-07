@@ -13,10 +13,10 @@ test('Dockerfile shell-form RUN and installer syntax are valid and closure requi
  let command=lines[idx].slice(4),i=idx;
  while(lines[i].endsWith('\\')){i++;assert.ok(i<lines.length);command+='\n'+lines[i];}
  assert.ok(lines.slice(i+1).every(l=>l.trim()===''||l.startsWith('#')));
- assert.equal(command.match(/\/bin\/bash \/tmp\/install-hex-toolchain\.sh/g)?.length,1);
+ assert.equal(command.match(/\/bin\/bash \/tmp\/install\.sh/g)?.length,1);
  assert.ok(command.includes('"$APT_SNAPSHOT" "$PACKAGE_LOCK" "$PACKAGE_CLOSURE_SHA256"'));
  assert.equal(spawnSync('bash',['-n','-c',command]).status,0);
- assert.equal(spawnSync('bash',['-n',new URL('../../tools/ci/toolchains/install.sh',import.meta.url).pathname]).status,0);
+ for(const script of ['install.sh','snapshot-apt.sh','resolve-lock.sh','build-shadow.sh'])assert.equal(spawnSync('bash',['-n',new URL('../../tools/ci/toolchains/'+script,import.meta.url).pathname]).status,0);
 });
 test('producer inventory detects missing required and disappearing optional outputs',()=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-wasm-inventory-'));

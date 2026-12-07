@@ -163,3 +163,24 @@ jobs:
           name: quality-shadow-comparison
           path: ${{ runner.temp }}/quality-*.json
           if-no-files-found: warn
+
+  toolchain-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Resolve signed snapshot, build locked image, run offline smoke tests
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/hex-toolchain-lock"
+          snapshot="$(date -u -d '2 days ago' +%Y%m%dT000000Z)"
+          time bash tools/ci/toolchains/build-shadow.sh "$RUNNER_TEMP/hex-toolchain-lock" "$snapshot"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: hex-toolchain-lock-shadow
+          path: ${{ runner.temp }}/hex-toolchain-lock
+          if-no-files-found: warn

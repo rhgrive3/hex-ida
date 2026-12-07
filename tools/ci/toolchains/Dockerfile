@@ -5,8 +5,11 @@ ARG BASE_IMAGE
 ARG APT_SNAPSHOT
 ARG PACKAGE_LOCK
 ARG PACKAGE_CLOSURE_SHA256
-COPY tools/ci/toolchains/install.sh /tmp/install-hex-toolchain.sh
+ARG APT_CA_SHA256
+COPY tools/ci/toolchains/install.sh tools/ci/toolchains/snapshot-apt.sh /tmp/
+COPY tools/ci/toolchains/apt-ca.pem /tmp/hex-apt-ca.pem
 RUN printf '%s\n' "$BASE_IMAGE" | grep -Eq '^[^[:space:]@]+@sha256:[a-f0-9]{64}$' && \
     test -n "$APT_SNAPSHOT" && test -n "$PACKAGE_LOCK" && \
-    /bin/bash /tmp/install-hex-toolchain.sh "$APT_SNAPSHOT" "$PACKAGE_LOCK" "$PACKAGE_CLOSURE_SHA256" && \
-    rm /tmp/install-hex-toolchain.sh
+    printf '%s  %s\n' "$APT_CA_SHA256" /tmp/hex-apt-ca.pem | sha256sum -c - && \
+    /bin/bash /tmp/install.sh "$APT_SNAPSHOT" "$PACKAGE_LOCK" "$PACKAGE_CLOSURE_SHA256" && \
+    rm /tmp/install.sh /tmp/snapshot-apt.sh /tmp/hex-apt-ca.pem
