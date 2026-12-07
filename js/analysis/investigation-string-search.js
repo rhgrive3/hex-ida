@@ -12,6 +12,13 @@ const MAX_READS = 128;
 const MAX_SAME_TEXT = 4;
 const MAX_WINDOW_RETRIES = 1;
 
+function yieldToTask() {
+  const scheduler = globalThis.scheduler;
+  return typeof scheduler?.yield === 'function'
+    ? scheduler.yield()
+    : new Promise(resolve => setTimeout(resolve, 0));
+}
+
 function toInteger(value) {
   if (typeof value === 'bigint') return value >= 0n ? value : null;
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
@@ -34,7 +41,7 @@ function scanOrder(region) {
 
 // This is a query-local supplement, not a new canonical strings index. Existing
 // strings coverage and the resumable UI cursor must not be changed by this scan.
-export async function searchInvestigationStrings({ goal, rows, regions, read, checkCurrent, endian = 'little', covered = new Map() }) {
+export async function searchInvestigationStrings({ goal, rows, regions, read, checkCurrent, endian = 'little', covered = new Map(), yieldTask = yieldToTask }) {
   if (!Array.isArray(rows) || Reflect.get(rows, 'complete') === true || typeof read !== 'function') return rows;
   const targets = [];
   for (const region of regions ?? []) {
@@ -141,11 +148,16 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       recordFailedWindow(target, target.failedWindow.begin, target.failedWindow.end);
     }
   }
-  // No await from this point through publication. Both retention limits and
-  // coverage use the same canonical rows, including concurrent continuation.
+  // Capture rows and metadata together after the reads. Continuation can
+  // append rows and replace metadata while ranking yields to the UI.
   checkCurrent();
-  const recorded = new Set(rows.map(row => `${row.addr}:${row.text}`));
-  for (const { target, left, end, right, length, windowStart, bytes } of windows) {
+  const canonicalRows = rows.slice();
+  const canonicalMetadata = Reflect.ownKeys(rows)
+    .filter(key => key !== 'length' && !(typeof key === 'string' && /^\d+$/.test(key)))
+    .map(key => ({ key, descriptor:Object.getOwnPropertyDescriptor(rows, key) }));
+  const recorded = new Set(canonicalRows.map(row => `${row.addr}:${row.text}`));
+  for (const [index, { target, left, end, right, length, windowStart, bytes }] of windows.entries()) {
+    if (index > 0) await yieldTask();
     checkCurrent();
     const start = target.start + left;
     // The decoder uses the existing UTF-8/UTF-16 literal rules. The bound on
@@ -181,7 +193,8 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
     if (list) list.push(row);
     else recoveredByAddr.set(row.addr, [row]);
   }
-  const baseRows = rows.filter((prev) => {
+  checkCurrent();
+  const baseRows = canonicalRows.filter((prev) => {
     if (!prev || prev.addr == null || typeof prev.text !== 'string') return true;
     const replacements = recoveredByAddr.get(prev.addr);
     if (!replacements) return true;
@@ -191,9 +204,8 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       && full.text.startsWith(prev.text));
   });
   const result = [...baseRows, ...ranked.map(x => x.row)];
-  for (const key of Reflect.ownKeys(rows)) {
-    if (key === 'length' || (typeof key === 'string' && /^\d+$/.test(key))) continue;
-    Object.defineProperty(result, key, Object.getOwnPropertyDescriptor(rows, key));
+  for (const { key, descriptor } of canonicalMetadata) {
+    if (descriptor) Object.defineProperty(result, key, descriptor);
   }
   Object.defineProperty(result, 'queryCoverage', { value:Object.freeze({
     examinedBytes, matches:ranked.length, hitsCapped, readFailures,

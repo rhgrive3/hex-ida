@@ -235,6 +235,71 @@ test('retention caps use the final canonical snapshot even across pending reads'
   }
 });
 
+test('rank yields over one canonical publication snapshot', async () => {
+  const text = 'spectral envelope';
+  const ctx = queryStringFixture([75, 1000, 2000, 3000, 70000, 140000, 150000].map(offset => [offset, text]));
+  const before = [75, 1000, 2000, 3000].map(offset => ({ addr:ctx.map.vmAddr + BigInt(offset), text }));
+  const snapshotRows = () => {
+    const rows = Object.assign([...before], { complete:false, truncationReason:'input-budget' });
+    Object.defineProperty(rows, 'cursor', { value:{ regionIndex:0, byteOffset:3200 }, writable:true });
+    return rows;
+  };
+  const search = (rows, yieldTask, checkCurrent = () => {}) => searchInvestigationStrings({
+    goal:literalGoal, rows, regions:[ctx.map], read:ctx.read, checkCurrent, yieldTask,
+  });
+  const baseline = await search(snapshotRows(), async () => {});
+  const rows = snapshotRows();
+  let yields = 0;
+  const out = await search(rows, async () => {
+    if (++yields !== 1) return;
+    rows.push({ addr:ctx.map.vmAddr + 70000n, text });
+    rows.push({ addr:ctx.map.vmAddr + 175000n, text:'late canonical only' });
+    rows.complete = true;
+    rows.truncationReason = null;
+    rows.cursor = { regionIndex:1, byteOffset:0 };
+  });
+  assert.ok(yields >= 2);
+  assert.deepEqual(out.map(row => [row.addr, row.text]), baseline.map(row => [row.addr, row.text]));
+  assert.deepEqual(out.queryCoverage, baseline.queryCoverage);
+  assert.equal(out.complete, false);
+  assert.equal(out.truncationReason, 'input-budget');
+  assert.deepEqual(out.cursor, { regionIndex:0, byteOffset:3200 });
+  assert.equal(Object.getOwnPropertyDescriptor(out, 'cursor').enumerable, false);
+  assert.equal(rows.complete, true);
+  assert.equal(rows.length, 6);
+
+  const controller = new AbortController();
+  let cancelYields = 0;
+  await assert.rejects(search(snapshotRows(), async () => {
+    cancelYields++;
+    controller.abort();
+  }, () => controller.signal.throwIfAborted()), { name:'AbortError' });
+  assert.equal(cancelYields, 1);
+
+  // Each scheduled task must separate actual ranking work, not just run
+  // after all windows have already been decoded and matched.
+  const stepped = queryStringFixture([75, 70000, 140000].map(offset => [offset, text]));
+  let matched = 0;
+  const checkpoints = [];
+  const countedGoal = {
+    ...literalGoal,
+    get persistenceDirection() {
+      matched++;
+      return 'output';
+    },
+  };
+  await searchInvestigationStrings({
+    goal:countedGoal,
+    rows:[],
+    regions:[stepped.map],
+    read:stepped.read,
+    checkCurrent:() => {},
+    yieldTask:async () => { checkpoints.push(matched); },
+  });
+  assert.equal(checkpoints.length, 2);
+  assert.ok(0 < checkpoints[0] && checkpoints[0] < checkpoints[1] && checkpoints[1] < matched);
+});
+
 test('never trusts bytes read from a different mapping, and skips complete indexes and zero-fill', async () => {
   const ctx = queryStringFixture([[75, 'spectral envelope']]);
   const wrong = async (addr, length) => ({ ...await ctx.read(addr, length), fileOffset:0n });
