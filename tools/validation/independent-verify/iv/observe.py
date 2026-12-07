@@ -51,7 +51,7 @@ def observe(res, subject, in_regs=None) -> dict:
             # classify differences as ABI-ambiguous (the arity is unknown).
             for r in range(8):
                 o[f"call{c.seq}.uarg.x{r}"] = c.x[r]
-                o[f"call{c.seq}.uarg.v{r}"] = c.q[r] & ((1 << 64) - 1)
+                o[f"call{c.seq}.uarg.v{r}"] = c.q[r]
             continue
         for f, r, m in arg_masks(p):
             o[f"call{c.seq}.arg.{f}{r}"] = (c.x[r] if f == "x" else c.q[r]) & m

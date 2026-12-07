@@ -23,8 +23,7 @@ HERE = Path(__file__).resolve().parent
 
 def lifter_hash():
     h = hashlib.sha256()
-    for name in ("a64.py", "neon.py", "symex.py", "validate.py"):
-        h.update((HERE / name).read_bytes())
+    h.update(tc.verifier_source_hash().encode())
     h.update(json.dumps(tc.tool_versions(), sort_keys=True).encode())
     return h.hexdigest()[:20]
 
@@ -38,8 +37,13 @@ def validated_classes(build_dir: str, samples=200, jobs=4):
             stats = pool.starmap(validate.validate_class, [(n, samples, 1) for n in validate.CLASSES])
         rep = {"lifterHash": lifter_hash(), "classes": {s["class"]: s for s in stats}}
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(rep, indent=1))
-    ok = {c for c, s in rep["classes"].items() if s["validated"]}
+        from ..__main__ import _atomic_text
+        _atomic_text(path, json.dumps(rep, indent=1))
+    if rep.get("lifterHash") != lifter_hash() or set(rep.get("classes", {})) != set(validate.CLASSES):
+        raise ValueError("invalid lifter validation inventory")
+    ok = {c for c, s in rep["classes"].items() if s["validated"] and s["mismatch"] == 0
+          and s["valid"] >= 40 and s.get("lifterFailures") == 0 and s.get("lifterLimitations") == 0
+          and s.get("coveredPatterns") == s.get("requiredPatterns") == len(set(validate.CLASSES[c]))}
     # Classes without a random-encoding generator are trusted only through
     # whole-function agreement with QEMU (not used for proofs): none here.
     return ok, rep

@@ -105,7 +105,8 @@ def run_case(job):
     rep["seconds"] = round(time.time() - t0, 3)
     if key and rep.get("verdict") not in ("inconclusive", "verifier-self-check-failed"):
         cf.parent.mkdir(parents=True, exist_ok=True)
-        cf.write_text(json.dumps(rep))
+        from .__main__ import _atomic_text
+        _atomic_text(cf, json.dumps(rep))
     if not opts.keep and rep.get("verdict") in ("pass", "decompile-refused"):
         shutil.rmtree(work, ignore_errors=True)
     return rep

@@ -139,8 +139,14 @@ def confirm(subject, m, orig_exe, dec_exe, workdir, predicted, execute, unicorn_
                        for k, v in oo.items() if k.startswith(("ret", "term", "calls"))},
           "recompiled": {k: (v.hex() if isinstance(v, bytes) else (hex(v) if isinstance(v, int) else v))
                          for k, v in od.items() if k.startswith(("ret", "term", "calls"))}}
+    if ro[0].status in (4, 9) or rd[0].status in (4, 9):
+        return "harness-failure", ev
     if oo.get("term") != "return":
         return "original-not-normal", ev
+    # The symbolic paths model normal returns. A concrete signal/timeout
+    # cannot validate a predicted normal return, even if execution differs.
+    if od.get("term") != "return":
+        return "candidate-not-normal", ev
     if unicorn_run is not None:
         u = unicorn_run(Plan(images, subject.ext_kinds(), [vec], subject.entry, 2000, 512, over))
         ou = observe.observe(u[0], subject, regs)
@@ -149,9 +155,10 @@ def confirm(subject, m, orig_exe, dec_exe, workdir, predicted, execute, unicorn_
     # The lifter's prediction must match the hardware model on this input.
     for side, obs in (("orig", oo), ("dec", od)):
         for key, val in predicted.get(side, {}).items():
-            if obs.get("term") == "return" and obs.get(key) is not None and obs.get(key) != val:
+            if key not in obs or obs[key] != val:
+                actual = obs.get(key)
                 ev["predictionMismatch"] = {"side": side, "key": key, "predicted": hex(val),
-                                            "observed": hex(obs.get(key))}
+                                            "observed": hex(actual) if isinstance(actual, int) else actual}
                 return "model-divergence", ev
     diffs = [d for d in observe.compare(oo, od, frozenset(), subject) if d["kind"] not in observe.SOFT_KINDS]
     ev["diffs"] = diffs[:6]

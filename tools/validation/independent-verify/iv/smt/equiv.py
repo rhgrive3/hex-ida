@@ -72,11 +72,35 @@ def programs_for(subject, orig_elf_path, dec_exe_path, dut_name):
     return po, pd
 
 
+def _path_condition(path):
+    return z3.And(*(path.state.cond + path.state.assumptions))
+
+
 def _merge(paths, getter, default):
     out = default
     for p in reversed(paths):
-        out = z3.If(z3.And(*p.state.cond) if p.state.cond else z3.BoolVal(True), getter(p.state), out)
+        out = z3.If(_path_condition(p), getter(p.state), out)
     return out
+
+
+def _establish_common_domain(sol, orig, dec):
+    # An UNSAT difference over an empty or one-sided domain is not a proof.
+    # Check domain agreement before constraining the difference query.
+    if not orig or not dec:
+        return "no-returned-path"
+    od = z3.Or(*[_path_condition(p) for p in orig])
+    dd = z3.Or(*[_path_condition(p) for p in dec])
+    sol.push()
+    sol.add(z3.Xor(od, dd))
+    coverage = sol.check()
+    sol.pop()
+    if coverage != z3.unsat:
+        return "path-domain-difference" if coverage == z3.sat else "path-domain-unknown"
+    sol.add(od, dd)
+    feasible = sol.check()
+    if feasible != z3.sat:
+        return "empty-common-domain" if feasible == z3.unsat else "common-domain-unknown"
+    return None
 
 
 def _ret_obs(st, proto):
@@ -128,11 +152,10 @@ def check(subject, po, pd, validated_classes, timeout_s=20, max_visits=70, max_s
     O, D = sides["orig"]["ends"], sides["dec"]["ends"]
     sol = z3.Solver()
     sol.set("timeout", timeout_s * 1000)
-    for side in (O, D):
-        for p in side:
-            if p.state.assumptions:
-                sol.add(z3.Implies(z3.And(*p.state.cond) if p.state.cond else z3.BoolVal(True),
-                                   z3.And(*p.state.assumptions)))
+    domain_error = _establish_common_domain(sol, O, D)
+    if domain_error:
+        res["reason"] = domain_error
+        return res
     diffs = []
     labels = []
     # return value
@@ -189,6 +212,11 @@ def check(subject, po, pd, validated_classes, timeout_s=20, max_visits=70, max_s
                     diffs.append(z3.And(_merge(O, tgt, z3.IntVal(-1)) == idx,
                                         _merge(O, uarg, z3.BitVecVal(0, 64)) != _merge(D, uarg, z3.BitVecVal(0, 64))))
                     labels.append(f"call{i}.uarg.x{r}")
+                    def varg(st, i=i, r=r):
+                        return st.calls[i].args_v[r] if i < len(st.calls) else z3.BitVecVal(0, 128)
+                    diffs.append(z3.And(_merge(O, tgt, z3.IntVal(-1)) == idx,
+                                        _merge(O, varg, z3.BitVecVal(0, 128)) != _merge(D, varg, z3.BitVecVal(0, 128))))
+                    labels.append(f"call{i}.uarg.v{r}")
                 continue
             for f, r, m in abi.arg_masks(eproto):
                 width = m.bit_length()

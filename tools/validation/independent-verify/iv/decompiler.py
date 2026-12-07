@@ -21,6 +21,9 @@ class Decompiler:
         if hello.get("hello") != "hex-iv-bridge/v1":
             raise RuntimeError(f"unexpected bridge hello: {hello}")
         self.wasm_sha256 = hello["wasmSha256"]
+        if self.wasm_sha256 != tc.file_sha256(self.wasm):
+            self.close()
+            raise RuntimeError("bridge WASM hash mismatch")
         self.lock = threading.Lock()
 
     def decompile(self, sid: str, words: list, base: int, name: str, flags: int = 0) -> dict:
@@ -31,7 +34,10 @@ class Decompiler:
             line = self.proc.stdout.readline()
         if not line:
             raise RuntimeError("decompile bridge exited")
-        return json.loads(line)
+        result = json.loads(line)
+        if result.get("id") != sid:
+            raise RuntimeError("bridge response ID mismatch")
+        return result
 
     def close(self):
         try:

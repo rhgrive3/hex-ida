@@ -55,7 +55,7 @@ class Options:
     unicorn: bool = True
     decl_mode: str = "neutral"
     timeout_ms: int = 2000
-    build_dir: str = "/tmp/hex-iv-build"
+    build_dir: str = field(default_factory=tc.private_build_dir)
     keep: bool = False
     extra_vectors: list = field(default_factory=list)  # [(arg values list, tags)]
     # Baseline emulation knobs (used to measure what weaker verifiers miss):

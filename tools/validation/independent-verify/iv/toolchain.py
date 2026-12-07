@@ -6,11 +6,13 @@ cached verdict is never reused across a different environment.
 """
 from __future__ import annotations
 
+import atexit
 import functools
 import hashlib
 import os
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -90,7 +92,7 @@ def tool_versions() -> dict:
 @functools.lru_cache(maxsize=None)
 def verifier_source_hash() -> str:
     h = hashlib.sha256()
-    for p in sorted(list(HERE.rglob("*.py")) + list(RUNTIME_DIR.rglob("*"))):
+    for p in sorted(list(HERE.rglob("*.py")) + list(RUNTIME_DIR.rglob("*")) + [TOOL_ROOT / "decompile-bridge.mjs"]):
         if p.is_file() and "__pycache__" not in p.parts:
             h.update(p.relative_to(TOOL_ROOT).as_posix().encode())
             h.update(p.read_bytes())
@@ -121,6 +123,21 @@ def compile_c(src: Path, obj: Path, opt: str, extra=(), timeout=60) -> Proc:
     return run(argv, timeout=timeout)
 
 
+def _private_temp(prefix):
+    path = tempfile.mkdtemp(prefix=prefix)
+    owner = os.getpid()
+    def cleanup():
+        if os.getpid() == owner:
+            shutil.rmtree(path, ignore_errors=True)
+    atexit.register(cleanup)
+    return path
+
+
+@functools.lru_cache(maxsize=1)
+def private_build_dir():
+    return _private_temp("hex-iv-build-")
+
+
 @functools.lru_cache(maxsize=None)
 def runtime_objects(build_dir: str) -> tuple[str, str]:
     """Build (once per content hash) the shared AArch64 runtime objects."""
@@ -128,8 +145,10 @@ def runtime_objects(build_dir: str) -> tuple[str, str]:
     for name in ("iv_runtime.c", "iv_trampoline.S"):
         h.update((RUNTIME_DIR / name).read_bytes())
     h.update(repr(tool_versions()).encode())
-    out = Path(build_dir) / f"runtime-{h.hexdigest()[:16]}"
-    out.mkdir(parents=True, exist_ok=True)
+    # Never trust executable/object files from a previous process or a
+    # writable shared output directory. The parent warms this process-local
+    # cache before forking workers, so normal batch builds are still shared.
+    out = Path(_private_temp(f"hex-iv-runtime-{h.hexdigest()[:16]}-"))
     rt_o, tr_o = out / "iv_runtime.o", out / "iv_trampoline.o"
     if not rt_o.exists():
         p = run(["clang", *clang_target_args(), "-c", "-O2", "-fno-pie", "-fno-pic",

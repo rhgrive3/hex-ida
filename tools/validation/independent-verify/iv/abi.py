@@ -86,7 +86,7 @@ PROTO_RE = re.compile(r"^\s*(?P<ret>[\w\s\*]+?)\s*\b(?P<name>\w+)\s*\((?P<args>[
 
 
 def parse_proto(decl: str) -> Proto:
-    m = PROTO_RE.match(decl.replace("extern", " "))
+    m = PROTO_RE.match(re.sub(r"\bextern\b", " ", decl))
     if not m:
         raise ValueError(f"cannot parse prototype: {decl!r}")
     args = m.group("args").strip()
