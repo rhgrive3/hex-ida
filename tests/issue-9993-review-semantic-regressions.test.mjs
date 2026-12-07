@@ -204,3 +204,15 @@ test('conditional pragma pack joins preserve common layouts and withhold diverge
   assert.ok(!different.ir.structLayouts.some(l => ['Wire','Outer','Ptr'].includes(l.name)));
   assert.equal(different.ir.structLayouts.find(l => l.name === 'Reset').totalSize, 5);
 });
+
+
+test('pragma pack(show) preserves labelled packing state and exported layout', async () => {
+  const {parseLocalTypesHeader, compileParsedHeaderToIr} = await import('../js/analysis/types/core/c11-header-parser.js');
+  const parsed = parseLocalTypesHeader(['#pragma pack(push,a,1)', '#pragma pack(show)', 'struct Wire { char tag; int value; };', '#pragma pack(pop,a)', 'struct Reset { char tag; int value; };'].join('\n'));
+  const ir = compileParsedHeaderToIr(parsed);
+  for (const [name,size,offset] of [['Wire',5,1],['Reset',8,4]]) {
+    assert.equal(parsed.structs.get(name).members[1].offset,offset);
+    assert.equal(ir.structLayouts.find(l => l.name === name).totalSize,size);
+  }
+  assert.ok(!parsed.diagnostics.some(d => /Unsupported #pragma pack/.test(d.message)));
+});

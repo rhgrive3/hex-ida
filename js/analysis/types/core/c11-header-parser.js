@@ -658,6 +658,8 @@ export function preprocessC11Header(source) {
     const packMatch = /^#\s*pragma\s+pack\s*\(([^)]*)\)/.exec(trim);
     if (packMatch) {
       const arg = packMatch[1].trim();
+      // MSVC pack(show) only reports the current alignment.
+      if (arg === 'show') { outLines.push(''); continue; }
       const packValid = applyPack(arg, ln + 1);
       if (isCondUncertain() || !packValid) {
         outLines.push('');
