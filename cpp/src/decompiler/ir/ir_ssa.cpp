@@ -5929,7 +5929,15 @@ HexStatus build_arm64_ssa(
             }
             if ((!call_ret_proto_known || !call_ret_proto_known[id]) &&
                 (!call_has_gp_use_arr || !call_has_gp_use_arr[id])) {
+              // A matching D0 clobber on this predecessor can be either
+              // volatile residue or a forwarded FP return. With no independent
+              // GP evidence or return prototype, the two are indistinguishable.
               bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[b], id);
+              if (peer < out->num_insts) {
+                const IrInst& fp = out->insts[peer];
+                fp_reaches_ret |= fp.op == OP_CALL_CLOBBER && fp.subop == CLOBBER_FULL &&
+                    fp.reg_class == REG_CLASS_VEC && fp.imm == 0u && fp.src0 == id;
+              }
               for (uint32_t k = 0u; k < 3u && !fp_reaches_ret; ++k)
                 fp_reaches_ret = uses_call_fp_clobber(ret_vec_hi[b * 3u + k], id);
               if (fp_reaches_ret) { evidence |= kAmbiguous; continue; }

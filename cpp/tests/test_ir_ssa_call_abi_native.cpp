@@ -2948,7 +2948,8 @@ static void test_fp_return_excludes_clobbered_x0() {
     CHECK(bb.fn.ret_abi_ambiguous);
   }
 
-  // Shared GP epilogue: unused volatile vector PHIs are not FP consumption.
+  // Identical shared-RET code can forward a GP or FP result. Prototypes
+  // decide the bank; untyped calls with no independent evidence stay unknown.
   {
     const uint32_t prog[] = {
         0xB4000060u,  // cbz x0, -> 3
@@ -2959,7 +2960,27 @@ static void test_fp_return_excludes_clobbered_x0() {
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
-    CHECK(b.fn.has_ret_val && !b.fn.ret_is_fp && !b.fn.ret_abi_ambiguous);
+    CHECK(b.fn.ret_abi_ambiguous);
+    for (bool fp : {false, true}) {
+      Built typed;
+      typed.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      SsaBuildOptions opts{};
+      opts.run_optimize = true;
+      opts.preserve_unprototyped_call_args = true;
+      opts.call_arg_roots_user = &fp;
+      opts.call_arg_roots_v2 = [](void* user, uint32_t, uint64_t,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+        const bool fp = *static_cast<const bool*>(user);
+        out->proto_known = true;
+        out->ret_proto_known = true;
+        out->ret_reg_mask = fp ? (1ULL << SsaBuildOptions::kCallArgRootVecShift) : 1ULL;
+        out->ret_fp_bits = fp ? 64u : 0u;
+        return true;
+      };
+      CHECK(build_and_optimize_arm64_ssa(typed.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                         kBase, &opts, &typed.fn) == HEX_OK);
+      CHECK(typed.fn.has_ret_val && typed.fn.ret_is_fp == fp && !typed.fn.ret_abi_ambiguous);
+    }
   }
 
   // Shared epilogue: X0 and D0 each join two distinct call definitions.
