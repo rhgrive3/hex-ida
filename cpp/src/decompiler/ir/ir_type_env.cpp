@@ -299,6 +299,22 @@ uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
   uint32_t i = 0u;
   while (i < n && p[i] != '(') ++i;
   if (i == n) return 0u;
+  // _Atomic(type) is a type-specifier group, not a function declarator.
+  // Skip its balanced group before looking for the outer declarator.
+  uint32_t prefix_end = i;
+  while (prefix_end > 0u && ascii_is_space(p[prefix_end - 1u])) --prefix_end;
+  if (prefix_end >= 7u &&
+      hex::mem_cmp(p + prefix_end - 7u, "_Atomic", 7u) == 0 &&
+      (prefix_end == 7u || !is_ident_char(p[prefix_end - 8u]))) {
+    uint32_t group_depth = 1u;
+    for (++i; i < n && group_depth != 0u; ++i) {
+      if (p[i] == '(') ++group_depth;
+      else if (p[i] == ')') --group_depth;
+    }
+    if (group_depth != 0u) return 2u;
+    while (i < n && p[i] != '(') ++i;
+    if (i == n) return 0u;
+  }
   // Never search inside a rejected outer declarator for a nested callback.
   // A nonzero unsupported depth forces the caller to keep UNKNOWN.
   if (i == 0u) return 2u;

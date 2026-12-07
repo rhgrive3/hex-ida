@@ -867,7 +867,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     return out;
   };
   const sourceMap = !navigation.available && Array.isArray(sourceLines) && sourceLines.some((_line, i) => sourceAddrsOf(i).length > 0);
-  const selectSource = (idx, mergedIdxs = null) => {
+  const selectSource = (idx, mergedIdxs = null, preferredAddress = null) => {
     action++;
     const idxList = Array.isArray(mergedIdxs) && mergedIdxs.length ? mergedIdxs : [idx];
     ensureRenderedThrough?.(idxList);
@@ -893,6 +893,12 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
     }
     if (!addrs.length) return;
+    // A merged display row can expose several original addresses. Preserve
+    // the exact requested origin rather than publishing its first neighbor.
+    if (preferredAddress != null) {
+      const at = addrs.indexOf(preferredAddress);
+      if (at > 0) addrs.unshift(...addrs.splice(at, 1));
+    }
     currentSelectedAddr = addrs[0];
     try { options.onSelectAddress?.(currentSelectedAddr); } catch { recordFallback('decompiler-provenance:catch_L803'); }
     setToolbarAddresses(addrs, (value) => {
@@ -945,7 +951,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     if (!navigation.available && sourceMap) {
       const idx = sourceLineFor(address);
       if (idx >= 0) {
-        selectSource(idx);
+        selectSource(idx, null, address);
       } else {
         action++;
         details.replaceChildren();
@@ -1214,7 +1220,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (navigation.available) void select(() => navigation.selectOrigin('addr', prevAddr));
         else if (sourceMap) {
           const idx = sourceLineFor(prevAddr);
-          if (idx >= 0) selectSource(idx);
+          if (idx >= 0) selectSource(idx, null, prevAddr);
         }
       }
     };
@@ -1436,7 +1442,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (navigation.available) void select(() => navigation.selectOrigin('addr', initAddr));
       else {
         const idx = sourceLineFor(initAddr);
-        if (idx >= 0) selectSource(idx);
+        if (idx >= 0) selectSource(idx, null, initAddr);
       }
     }
   }

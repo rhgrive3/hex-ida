@@ -8,15 +8,28 @@
  */
 
 const BRACELESS_HEAD_RE = /^\s*(?:\}\s*)?(?:else\s+if|if|while|for)\s*\(.*\)\s*$|^\s*(?:\}\s*)?(?:else|do)\s*$/;
-function precededByBracelessHead(list, idx) {
-  for (let p = idx - 1; p >= 0; p--) {
-    const prev = list[p];
-    if (!prev || prev.removed || prev.blank) continue;
-    const t = (prev.code || '').trim();
-    if (!t || t.startsWith('//') || /^\/\*[\s\S]*\*\/$/.test(t)) continue;
-    return BRACELESS_HEAD_RE.test(t);
-  }
-  return false;
+// Path compression skips monotonically removed/blank/comment records without
+// rescanning long dead prefixes. Each cached link points strictly backwards.
+function makeBracelessHeadCheck(list) {
+  const links = new Int32Array(list.length).fill(-2);
+  return (idx) => {
+    let p = idx - 1;
+    while (p >= 0) {
+      if (links[p] !== -2) { p = links[p]; continue; }
+      const prev = list[p];
+      const t = (prev?.code || '').trim();
+      if (prev && !prev.removed && !prev.blank && t && !t.startsWith('//') && !/^\/\*[\s\S]*\*\/$/.test(t)) break;
+      links[p] = p - 1;
+      p--;
+    }
+    let q = idx - 1;
+    while (q > p) {
+      const next = links[q];
+      links[q] = p;
+      q = next;
+    }
+    return p >= 0 && BRACELESS_HEAD_RE.test((list[p].code || '').trim());
+  };
 }
 const LABEL_RE = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*)\s*:\s*$/;
 const CONTROL_KW_RE = /^\s*(?:goto|break|continue|case|default|return)\b/;
@@ -285,6 +298,9 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
 
   let changed = false;
 
+  const precededInStatements = makeBracelessHeadCheck(ss);
+  const precededInBody = ss === body ? precededInStatements : makeBracelessHeadCheck(body);
+
   // Pass A: Function-wide zero-read pure local store DCE (CFG-sound across loops/branches)
   const bodyIdxMap = new Map();
   for (let bi = 0; bi < body.length; bi++) {
@@ -294,9 +310,9 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
     const r = ss[i];
     if (!r || r.removed) continue;
     if (!isSimpleStmtRec(r, declRecs) || CTRL_KW_RE.test(r.code)) continue;
-    if (precededByBracelessHead(ss, i)) continue;
+    if (precededInStatements(i)) continue;
     const bi = bodyIdxMap.get(r);
-    if (bi !== undefined && precededByBracelessHead(body, bi)) continue;
+    if (bi !== undefined && precededInBody(bi)) continue;
     const a = parseSimpleAssign(r.code);
     if (!a) continue;
     if (!isLocal(a.lhs) || addrTakenSet.has(a.lhs)) continue;
@@ -328,9 +344,9 @@ export function eliminateDeadPreCallStores(body, cur, locals) {
       if (!a) break;
 
       // Mandatory safety guards
-      if (precededByBracelessHead(ss, i)) continue;
+      if (precededInStatements(i)) continue;
       const rbi = bodyIdxMap.get(r);
-      if (rbi !== undefined && precededByBracelessHead(body, rbi)) continue;
+      if (rbi !== undefined && precededInBody(rbi)) continue;
       if (!isLocal(a.lhs) || addrTakenSet.has(a.lhs)) continue;
       if (!isPureExpr(a.rhs) || hasAtomicBuiltinCall(a.rhs)) continue;
 

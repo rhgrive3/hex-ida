@@ -487,27 +487,27 @@ function projectCommittedComparisonViews(ir, writer) {
     if (cmp.op !== OP.CMP || cmp.row == null) continue;
     const block = ir.blocks?.[cmp.block];
     if (!block) continue;
+    const insts = block.insts || [];
+    const cmpPos = insts.indexOf(cmp);
     for (let index = 0; index < (cmp.args?.length ?? 0); index++) {
       const value = cmp.args[index]?.value;
       if (!value) continue;
-      const insts = block.insts || [];
-      const cmpPos = insts.indexOf(cmp);
-      const stores = insts
-        .map((inst, pos) => ({ inst, pos }))
-        .filter(({ inst, pos }) => inst.op === OP.STORE && inst.loc?.kind !== MK.UNKNOWN
-          && inst.row != null && (cmpPos >= 0 ? pos < cmpPos : Number(inst.row) < Number(cmp.row))
-          && sameExactView(inst.args?.[0]?.value, value))
-        .sort((left, right) => right.pos - left.pos);
-      const storeEntry = stores[0] ?? null;
-      if (!storeEntry) continue;
-      const store = storeEntry.inst;
-      const storePos = storeEntry.pos;
-      const blocked = insts.some((candidate, pos) => (
-        cmpPos >= 0
-          ? (pos > storePos && pos < cmpPos)
-          : (Number(candidate.row) > Number(store.row) && Number(candidate.row) < Number(cmp.row))
-      ) && (candidate.op === OP.STORE || candidate.op === OP.CALL || candidate.op === OP.UNKNOWN));
-      if (blocked) continue;
+      let store = null;
+      for (let pos = (cmpPos >= 0 ? cmpPos : insts.length) - 1; pos >= 0; pos--) {
+        const inst = insts[pos];
+        if (cmpPos < 0 && !(Number(inst.row) < Number(cmp.row))) continue;
+        if (inst.op === OP.STORE && inst.loc?.kind !== MK.UNKNOWN
+            && inst.row != null && sameExactView(inst.args?.[0]?.value, value)) {
+          store = inst;
+          break;
+        }
+        if (cmpPos >= 0 && (inst.op === OP.STORE || inst.op === OP.CALL || inst.op === OP.UNKNOWN)) break;
+      }
+      if (!store) continue;
+      // Detached comparison records retain the original row-based barrier rule.
+      if (cmpPos < 0 && insts.some((candidate) =>
+        Number(candidate.row) > Number(store.row) && Number(candidate.row) < Number(cmp.row)
+        && (candidate.op === OP.STORE || candidate.op === OP.CALL || candidate.op === OP.UNKNOWN))) continue;
       performView(ir, writer, cmp, 'project-committed-comparison-view', value, store.args[0].value,
         [value, store.args[0].value], [store], [block], () => {
         replaceArgValue(cmp, index, store.args[0].value);

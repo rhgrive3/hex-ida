@@ -6,6 +6,10 @@ const MAX_CANCELLED_REQUESTS = 4096;
 let currentEpoch = 0;
 const cancelledRequests = new Set();
 const activeJobsById = new Map();
+const pendingWasmInit = new Set();
+function notifyWasmCancellation() {
+  for (const notify of pendingWasmInit) notify();
+}
 
 function isWasmEngineRequested() {
   const g = globalThis.HEX_ENGINE ?? globalThis.__HEX_ENGINE_MODE__;
@@ -61,6 +65,7 @@ async function handleTask(msg) {
   if (epoch != null && epoch > currentEpoch) {
     currentEpoch = epoch;
     pruneCancelledRequestsBefore(currentEpoch);
+    notifyWasmCancellation();
   }
   const jobEntry = id != null ? { id, cancelled: false } : null;
   if (jobEntry != null) {
@@ -97,7 +102,19 @@ async function handleTask(msg) {
     });
   } else if (t === 'scanProgramChunk') {
     if (isWasmEngineRequested() && globalThis.Words && typeof globalThis.Words.initWasmBridge === 'function') {
-      await Promise.resolve(globalThis.Words.initWasmBridge()).catch(() => null);
+      let notify;
+      const cancelled = new Promise((resolve) => {
+        notify = () => { if (checkCancelled()) resolve(); };
+      });
+      pendingWasmInit.add(notify);
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => globalThis.Words.initWasmBridge()).catch(() => null),
+          cancelled,
+        ]);
+      } finally {
+        pendingWasmInit.delete(notify);
+      }
       if (checkCancelled()) {
         self.postMessage({ t: 'res', id, epoch, requestId, ok: true, result: { cancelled: true } });
         return;
@@ -175,6 +192,7 @@ self.onmessage = function onScanWorkerMessage(event) {
       currentEpoch++;
       pruneCancelledRequestsBefore(currentEpoch);
     }
+    notifyWasmCancellation();
     return;
   }
 

@@ -30,6 +30,7 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   const addressMatch = /^(?:0x([0-9a-f]+)|sub_(?=[0-9a-f]*[0-9])([0-9a-f]+))$/i.exec(q);
   const matchedHex = addressMatch ? (addressMatch[1] || addressMatch[2]) : null;
   const filter = matchedHex ? { address:BigInt('0x' + matchedHex) } : (q ? { text:q } : {});
+  const ambiguousLabel = !matchedHex && /^sub_[a-f]+$/i.test(q) ? BigInt('0x' + q.slice(4)) : null;
   let result;
   // Lazy function discovery can advance the canonical identity during the
   // first query. Re-snapshot once; never display or accept the stale result.
@@ -40,6 +41,12 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
     try {
       result = await app.analysisQueries.functions(snapshot, filter, { offset, limit }, { signal });
       if (signal?.aborted) throw abortError();
+      // Preserve real symbol hits, but generated all-letter hex labels must
+      // remain searchable when there is no corresponding named result.
+      if (ambiguousLabel !== null && !result?.value?.length) {
+        result = await app.analysisQueries.functions(snapshot, { address:ambiguousLabel }, { offset, limit }, { signal });
+        if (signal?.aborted) throw abortError();
+      }
       break;
     } catch (error) {
       if (signal?.aborted) throw abortError();
