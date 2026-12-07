@@ -286,13 +286,18 @@ inline uint32_t normalize_arm64_word_legacy(uint32_t w, uint32_t& adrp_reg_mask)
       if (rn < 31u) adrp_reg_mask &= ~(1u << rn);
     }
   } else if ((w & 0x3B000000u) == 0x38000000u) {
-    // Unscaled / pre- / post-index / reg-offset LDR/STR: only GPR loads overwrite Rt
+    // Unscaled / pre- / post-index / reg-offset LDR/STR: GPR loads overwrite Rt; pre/post-index also writes Rn
     const uint32_t opc = (w >> 22) & 3u;
     const bool is_fp = (w & 0x04000000u) != 0u;
     const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
     if (!is_fp && !is_prfm && opc != 0u) {
       const uint8_t rt = static_cast<uint8_t>(w & 31u);
       if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
+    }
+    // Immediate pre/post-index (bit 21 clear, bit 10 set) updates the base.
+    if ((w & 0x00200400u) == 0x00000400u) {
+      const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+      if (rn < 31u) adrp_reg_mask &= ~(1u << rn);
     }
   } else {
     const uint8_t rd = static_cast<uint8_t>(w & 31u);
@@ -405,13 +410,18 @@ inline uint32_t normalize_arm64_word_cross_toolchain(uint32_t w, uint32_t& adrp_
       if (rn < 31u) adrp_reg_mask &= ~(1u << rn);
     }
   } else if ((w & 0x3B000000u) == 0x38000000u) {
-    // Unscaled / pre- / post-index / reg-offset LDR/LDRSW: GPR loads clear rt
+    // Unscaled / pre- / post-index / reg-offset LDR/LDRSW: GPR loads clear Rt; pre/post-index also writes Rn
     const uint32_t opc = (w >> 22) & 3u;
     const bool is_fp = (w & 0x04000000u) != 0u;
     const bool is_prfm = (!is_fp && ((w >> 30) == 3u) && (opc == 2u));
     if (!is_fp && !is_prfm && opc != 0u) {
       const uint8_t rt = static_cast<uint8_t>(w & 31u);
       if (rt < 31u) adrp_reg_mask &= ~(1u << rt);
+    }
+    // Immediate pre/post-index (bit 21 clear, bit 10 set) updates the base.
+    if ((w & 0x00200400u) == 0x00000400u) {
+      const uint8_t rn = static_cast<uint8_t>((w >> 5) & 31u);
+      if (rn < 31u) adrp_reg_mask &= ~(1u << rn);
     }
   } else if ((w & 0x1F800000u) == 0x12800000u ||
              (w & 0x1F000000u) == 0x0A000000u ||

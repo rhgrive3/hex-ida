@@ -29,6 +29,8 @@ import {
   hexsigExtractArm64StructFeaturesBatch,
   hexsigScoreStructBatch,
 } from '../js/core/hex-engine-bridge.js';
+import { normalizeArm64Prologue } from '../js/targets/architecture/arm64/hexsig-norm.js';
+import { buildHexSigMatchQuery } from '../js/analysis/signature/hexsig-auto-scanner.js';
 import { encodeHsig1Pack, decodeHsig1Pack } from '../js/analysis/signature/hex-sig-pack.js';
 import { HEXSIG_ARCH_ARM64, HEXSIG_ENTRY_FLAGS } from '../js/analysis/signature/hex-sig-extractor.js';
 import { gunzipWithLimit, gunzipBounded } from '../js/analysis/signature/hexsig-hub-loader.js';
@@ -38,6 +40,7 @@ import {
   loadLocalArm64Packs,
   loadGlibcStructDb,
   clearHexSigRunnerCache,
+  computeArm64TailCrc16,
   runLocalHexSigScan,
 } from '../js/analysis/signature/hexsig-wasm-runner.js';
 import { extractArm64CodeFeatures, classifyArm64Insn } from '../tools/hexsig/build-glibc-arm64-struct.mjs';
@@ -51,6 +54,48 @@ function wordsToBytes(words) {
   for (let i = 0; i < words.length; i++) dv.setUint32(i * 4, words[i] >>> 0, true);
   return out;
 }
+
+test('ARM64 address writeback and continuous HEX-SIG tail normalization agree across engines', async () => {
+  assert.equal(await ensureHexSigWasmReady(), true);
+  for (const [name, adrp, middle, first, second, same] of [
+    ["STR pre-index", 0x90000014, 0xf8008e93, 0xf9400681, 0xf9400a81, false],
+    ["STR post-index", 0x90000014, 0xf8008693, 0xf9400681, 0xf9400a81, false],
+    ["LDR pre-index", 0x90000014, 0xf8408e93, 0xf9400681, 0xf9400a81, false],
+    ["LDR post-index", 0x90000014, 0xf8408693, 0xf9400681, 0xf9400a81, false],
+    ["SIMD STR pre-index", 0x90000014, 0x3c810e93, 0xf9400681, 0xf9400a81, false],
+    ["SIMD LDR post-index", 0x90000014, 0x3cc10693, 0xf9400681, 0xf9400a81, false],
+    ["STUR without writeback", 0x90000014, 0xf8008293, 0xf9400681, 0xf9400a81, true],
+    ["STR register offset", 0x90000014, 0xf8226a93, 0xf9400681, 0xf9400a81, true],
+    ["STR writeback to unrelated base", 0x90000014, 0xf8008eb3, 0xf9400681, 0xf9400a81, true],
+    ["BL caller-saved", 0x90000000, 0x94000000, 0xf9400401, 0xf9400801, false],
+    ["BLR caller-saved", 0x90000000, 0xd63f0040, 0xf9400401, 0xf9400801, false],
+    ["LDP overwrites Rt2", 0x90000014, 0xa94053f3, 0xf9400681, 0xf9400a81, false],
+    ["STP preserves Rt2", 0x90000014, 0xa90053f3, 0xf9400681, 0xf9400a81, true],
+    ["SIMD STR preserves GPR", 0x90000014, 0x3d8007f4, 0xf9400681, 0xf9400a81, true],
+    ["SIMD LDR preserves GPR", 0x90000014, 0x3dc007f4, 0xf9400681, 0xf9400a81, true],
+    ["PRFM preserves GPR", 0x90000000, 0xf9800be0, 0xf9400401, 0xf9400801, true],
+  ]) {
+    const a = wordsToBytes([adrp, middle, first]);
+    const b = wordsToBytes([adrp, middle, second]);
+    const mask = same ? 0xffc003ff : 0xffffffff;
+    const legacy = normalizeArm64Prologue(a);
+    assert.equal(new DataView(legacy.mask.buffer, legacy.mask.byteOffset).getUint32(8, true), mask, name + ': JS mask');
+    const qa = buildHexSigMatchQuery(a, HEXSIG_ARCH_ARM64);
+    const qb = buildHexSigMatchQuery(b, HEXSIG_ARCH_ARM64);
+    assert.equal(qa.patternHash64 === qb.patternHash64, same, name + ': scanner hash');
+    assert.equal(qa.crc16 === qb.crc16, same, name + ': scanner CRC');
+    for (const flags of [0, HEX_SIG_FLAG_CROSS_TOOLCHAIN]) {
+      const na = hexsigNormalizeArm64Ex(a, flags);
+      const nb = hexsigNormalizeArm64Ex(b, flags);
+      assert.ok(na && nb, name);
+      assert.equal(new DataView(na.mask.buffer, na.mask.byteOffset).getUint32(8, true), mask, name + ': WASM mask');
+      assert.equal(new DataView(na.norm.buffer, na.norm.byteOffset).getUint32(8, true) ===
+        new DataView(nb.norm.buffer, nb.norm.byteOffset).getUint32(8, true), same, name + ': WASM pattern');
+    }
+    assert.equal(computeArm64TailCrc16(a, 0, a.length) === computeArm64TailCrc16(b, 0, b.length),
+      same, name + ': builder CRC');
+  }
+});
 
 test('Real WASM: landing-pad strip, cross-toolchain ADRP/ADD normalization, and 2-phase multi-pack AMBIGUOUS merge', async () => {
   assert.equal(await ensureHexSigWasmReady(), true);

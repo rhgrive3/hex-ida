@@ -543,6 +543,42 @@ void test_arm64_tail_crc_normalizer_parity() {
         {0x90000014u, 0xB9800434u, 0xF9400A82u},
         false);
 
+    // STR pre-index: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8008e93u, 0xf9400681u},
+                     {0x90000014u, 0xf8008e93u, 0xf9400a81u}, false);
+
+    // STR post-index: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8008693u, 0xf9400681u},
+                     {0x90000014u, 0xf8008693u, 0xf9400a81u}, false);
+
+    // LDR pre-index: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8408e93u, 0xf9400681u},
+                     {0x90000014u, 0xf8408e93u, 0xf9400a81u}, false);
+
+    // LDR post-index: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8408693u, 0xf9400681u},
+                     {0x90000014u, 0xf8408693u, 0xf9400a81u}, false);
+
+    // SIMD STR pre-index: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0x3c810e93u, 0xf9400681u},
+                     {0x90000014u, 0x3c810e93u, 0xf9400a81u}, false);
+
+    // SIMD LDR post-index: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0x3cc10693u, 0xf9400681u},
+                     {0x90000014u, 0x3cc10693u, 0xf9400a81u}, false);
+
+    // STUR without writeback: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8008293u, 0xf9400681u},
+                     {0x90000014u, 0xf8008293u, 0xf9400a81u}, true);
+
+    // STR register offset: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8226a93u, 0xf9400681u},
+                     {0x90000014u, 0xf8226a93u, 0xf9400a81u}, true);
+
+    // STR writeback to unrelated base: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8008eb3u, 0xf9400681u},
+                     {0x90000014u, 0xf8008eb3u, 0xf9400a81u}, true);
+
     // 5) ADRP x20; ADD x20, x20, #0x1000 (sh=1) vs #0x10 (sh=0): sh+imm12 [22:10] masked -> SAME CRC.
     check_case(
         flags,

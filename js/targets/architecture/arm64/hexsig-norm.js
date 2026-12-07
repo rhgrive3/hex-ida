@@ -118,13 +118,18 @@ export function normalizeArm64Prologue(codeBytes, opts = {}) {
         if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
       }
     } else if ((w & 0x3b000000) === 0x38000000) {
-      // Unscaled / pre- / post-index / reg-offset LDR/STR: only GPR loads overwrite Rt
+      // Unscaled / pre- / post-index / reg-offset LDR/STR: GPR loads overwrite Rt; pre/post-index also writes Rn
       const opc = (w >>> 22) & 3;
       const isFp = (w & 0x04000000) !== 0;
       const isPrfm = !isFp && ((w >>> 30) === 3) && (opc === 2);
       if (!isFp && !isPrfm && opc !== 0) {
         const rt = w & 31;
         if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+      }
+      // bit 21 == 0 and bit 10 == 1: immediate pre/post-index, not register offset.
+      if ((w & 0x00200400) === 0x00000400) {
+        const rn = (w >>> 5) & 31;
+        if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
       }
     } else {
       const rd = w & 31;

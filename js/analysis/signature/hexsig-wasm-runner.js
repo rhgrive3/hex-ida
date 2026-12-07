@@ -130,38 +130,74 @@ export function computeArm64TailCrc16(bytes, tailOffset, tailLen) {
       mask = 0x9f00001f;
       const rd = w & 31;
       if (rd < 31) adrpRegMask &= ~(1 << rd);
-    } else if (((w & 0x7c000000) >>> 0) === 0x14000000) {
+    } else if ((w & 0x7c000000) === 0x14000000) {
       mask = 0xfc000000;
+      if ((w >>> 31) !== 0) adrpRegMask &= ~0x4007ffff;
+    } else if (((w & 0xfffffc1f) >>> 0) === 0xd63f0000) {
+      adrpRegMask &= ~0x4007ffff;
     } else if (((w & 0xff000010) >>> 0) === 0x54000000) {
       mask = 0xff00001f;
-    } else if (((w & 0x7e000000) >>> 0) === 0x34000000) {
+    } else if ((w & 0x7e000000) === 0x34000000) {
       mask = 0xff00001f;
-    } else if (((w & 0x7e000000) >>> 0) === 0x36000000) {
+    } else if ((w & 0x7e000000) === 0x36000000) {
       mask = 0xfff8001f;
-    } else if (((w & 0x3b000000) >>> 0) === 0x18000000) {
+    } else if ((w & 0x3b000000) === 0x18000000) {
       mask = 0xff00001f;
-      const rd = w & 31;
-      if (rd < 31) adrpRegMask &= ~(1 << rd);
-    } else if (((w & 0x1f800000) >>> 0) === 0x11000000) {
+      const isFp = (w & 0x04000000) !== 0;
+      const isPrfm = !isFp && (w >>> 30) === 3;
+      if (!isFp && !isPrfm) {
+        const rt = w & 31;
+        if (rt < 31) adrpRegMask &= ~(1 << rt);
+      }
+    } else if ((w & 0x1f800000) === 0x11000000) {
       const rn = (w >>> 5) & 31;
       const rd = w & 31;
       if (rn < 31 && (adrpRegMask & (1 << rn)) !== 0) {
         mask = 0xff8003ff;
       }
       if (rd < 31) adrpRegMask &= ~(1 << rd);
-    } else if (((w & 0x3b000000) >>> 0) === 0x39000000) {
+    } else if ((w & 0x3b000000) === 0x39000000) {
       const rn = (w >>> 5) & 31;
       const rt = w & 31;
       if (rn < 31 && (adrpRegMask & (1 << rn)) !== 0) {
         mask = 0xffc003ff;
       }
-      if (rt < 31 && ((w >>> 22) & 3) !== 0) {
+      const opc = (w >>> 22) & 3;
+      const isFp = (w & 0x04000000) !== 0;
+      const isPrfm = !isFp && (w >>> 30) === 3 && opc === 2;
+      if (!isFp && !isPrfm && opc !== 0 && rt < 31) {
         adrpRegMask &= ~(1 << rt);
       }
+    } else if ((w & 0x3a000000) === 0x28000000) {
+      const isFp = (w & 0x04000000) !== 0;
+      const isLoad = (w & 0x00400000) !== 0;
+      if (!isFp && isLoad) {
+        const rt = w & 31;
+        const rt2 = (w >>> 10) & 31;
+        if (rt < 31) adrpRegMask &= ~(1 << rt);
+        if (rt2 < 31) adrpRegMask &= ~(1 << rt2);
+      }
+      const wbMode = (w >>> 23) & 3;
+      if (wbMode === 1 || wbMode === 3) {
+        const rn = (w >>> 5) & 31;
+        if (rn < 31) adrpRegMask &= ~(1 << rn);
+      }
+    } else if ((w & 0x3b000000) === 0x38000000) {
+      const opc = (w >>> 22) & 3;
+      const isFp = (w & 0x04000000) !== 0;
+      const isPrfm = !isFp && (w >>> 30) === 3 && opc === 2;
+      if (!isFp && !isPrfm && opc !== 0) {
+        const rt = w & 31;
+        if (rt < 31) adrpRegMask &= ~(1 << rt);
+      }
+      if ((w & 0x00200400) === 0x00000400) {
+        const rn = (w >>> 5) & 31;
+        if (rn < 31) adrpRegMask &= ~(1 << rn);
+      }
     } else if (
-      ((w & 0x1f800000) >>> 0) === 0x12800000
-      || ((w & 0x1f000000) >>> 0) === 0x0a000000
-      || ((w & 0x1f000000) >>> 0) === 0x0b000000
+      (w & 0x1f800000) === 0x12800000
+      || (w & 0x1f000000) === 0x0a000000
+      || (w & 0x1f000000) === 0x0b000000
     ) {
       const rd = w & 31;
       if (rd < 31) adrpRegMask &= ~(1 << rd);

@@ -256,6 +256,11 @@ function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32) {
           const rt = w & 31;
           if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
         }
+        // bit 21 == 0 and bit 10 == 1: immediate pre/post-index, not register offset.
+        if ((w & 0x00200400) === 0x00000400) {
+          const rn = (w >>> 5) & 31;
+          if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
+        }
       } else {
         const rd = w & 31;
         if (rd < 31) adrpRegMask = (adrpRegMask & ~(1 << rd)) >>> 0;
@@ -676,6 +681,11 @@ function normalizePrologueBytesForHash(bytes, archId) {
         if (!isFp && !isPrfm && opc !== 0) {
           const rt = w & 31;
           if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
+        }
+        // bit 21 == 0 and bit 10 == 1: immediate pre/post-index, not register offset.
+        if ((w & 0x00200400) === 0x00000400) {
+          const rn = (w >>> 5) & 31;
+          if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
         }
       } else {
         const rd = w & 31;
