@@ -1128,6 +1128,7 @@ export function buildValues(model, opts) {
             !dependsOnRegOrCall(value, dst)) return value;
         const effects = new Set();
         let unproven = false;
+        let hasInlineEffect = false;
         const retainEffect = (producer) => {
           const origin = nodeDef.get(producer);
           if (!origin || (producer.k === 'mem' && producer.row != null && producer.row !== origin.row)) {
@@ -1135,13 +1136,20 @@ export function buildValues(model, opts) {
           } else effects.add(producer);
         };
         walk(value, n => {
-          if (n.k === 'mem' || n.k === 'call') retainEffect(n);
+          if (n.k === 'mem' || n.k === 'call') {
+            hasInlineEffect = true;
+            retainEffect(n);
+          }
           if (n.k === 'reg' && (n.prevDef || n.cutDef)) {
-            // A store may seal an earlier load in a real carrier. Its
-            // recorded producer still precedes that store. Do not look
-            // through a cut or through a register/call-clobber eviction.
-            if (!n.cutDef && !n.clobberedReg && n.prevDef?.k === 'mem') retainEffect(n.prevDef);
-            else unproven = true;
+            // A store may seal an earlier load in a real carrier, and a call
+            // result saved into another register still carries that exact
+            // completed call value after caller-saved registers are clobbered.
+            if (!n.cutDef && ((!n.clobberedReg && n.prevDef?.k === 'mem') ||
+                (n.clobberedReg !== n.reg && n.prevDef?.k === 'call'))) {
+              retainEffect(n.prevDef);
+            } else {
+              unproven = true;
+            }
           }
         });
         if (unproven) return value;
@@ -1150,9 +1158,11 @@ export function buildValues(model, opts) {
         snapshot.clobberedReg = dst;
         snapshot.highProductSnapshot = true;
         if (effects.size) {
-          // Only the direct, exact definition can answer both parts of a
-          // biased quotient. More complex pinned DAGs need separate proof.
-          if ((value.k === 'mem' && value.size === 8) || value.k === 'call') {
+          // Direct exact 64-bit loads/calls and pure 64-bit arithmetic whose
+          // only effectful dependencies are already sealed in live registers
+          // are materialized once in `key` and safe to reference twice.
+          if ((value.k === 'mem' && value.size === 8) || value.k === 'call' ||
+              (!hasInlineEffect && value.k === 'bin' && (value.bits || 64) === 64)) {
             snapshot.highProductPinnedCarrier = true;
           }
           highProductPinnedDefs.add(value);

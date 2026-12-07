@@ -668,3 +668,52 @@ test('full-width mask and logical shift prove a nonnegative pure dividend withou
     }
   }
 });
+
+test('pure 64-bit arithmetic over sealed call or load carriers pins once and folds signed floor', () => {
+  const c = (lines, name = 'synthetic_sealed_call_mul') =>
+    decompiledText(decompileLegacy(modelOf([...lines, 'ret']), { addr: 0x100000n, name }));
+
+  // BattleCats pattern: saved call result -> sxtw + mul x8 -> smulh x23, x8 -> asr x26 -> clobber w8 -> sign-fix add.
+  const battlecats = c([
+    'bl #0x100200', 'mov x26, x0', 'add x0, sp, #0x48', 'bl #0x100300',
+    ...SMULH_1000, 'asr x26, x23, #7', 'ldrsb w8, [sp, #0x5f]',
+    'add x23, x26, x23, lsr #63', 'mov x0, x23',
+  ]);
+  assert.equal((battlecats.match(/sub_100200\(/g) || []).length, 1, battlecats);
+  assert.equal((battlecats.match(/sub_100300\(/g) || []).length, 1, battlecats);
+  assert.match(battlecats, /x8_1 = .*x23.*x0_1.*;[\s\S]*x26 = .*x8_1\) \/ 1000\b.*-.*x8_1\) >> 63\b/, battlecats);
+  assert.match(battlecats, /return x26 \+ \(\(uint64_t\)\(x23_1\) >> 63\);/, battlecats);
+
+  // Direct sign-fix without intervening w8 kill cancels the bias cleanly.
+  const cancelled = c([
+    'bl #0x100200', 'mov x26, x0', 'bl #0x100300',
+    'sxtw x8, w26', 'mul x8, x23, x8', ...SIGNED_19,
+    'smulh x23, x8, x9', 'asr x26, x23, #1', 'add x0, x26, x23, lsr #63',
+  ]);
+  assert.equal((cancelled.match(/sub_100200\(/g) || []).length, 1, cancelled);
+  assert.equal((cancelled.match(/sub_100300\(/g) || []).length, 1, cancelled);
+  assert.match(cancelled, /return \(int64_t\)\(x8\) \/ 19;/, cancelled);
+  assert.doesNotMatch(cancelled, /smulh|>> 63\b/, cancelled);
+
+  // Killing x8 before asr or killing x26 before smulh must still decline folding.
+  const killBeforeAsr = c([
+    'bl #0x100200', 'mov x26, x0', 'mov x0, #1',
+    ...SMULH_1000, 'mov w8, #1', 'asr x26, x23, #7', 'mov x0, x26',
+  ]);
+  assert.doesNotMatch(killBeforeAsr, /\/ 1000\b/, killBeforeAsr);
+
+  const killBeforeSmulh = c([
+    'bl #0x100200', 'mov x26, x0', 'mov x0, #1',
+    'sxtw x8, w26', 'mul x8, x23, x8', 'mov x26, #99',
+    ...SMULH_1000.slice(2), 'asr x26, x23, #7', 'mov x0, x26',
+  ]);
+  assert.doesNotMatch(killBeforeSmulh, /\/ 1000\b/, killBeforeSmulh);
+
+  // Store-sealed load feeding a 64-bit mul keeps a single load before the store.
+  const sealedLoad = c([
+    'ldr x26, [x19]', 'str x20, [x21]', 'mul x8, x23, x26', ...SIGNED_19,
+    'smulh x23, x8, x9', 'asr x26, x23, #1', 'mov x0, x26',
+  ]);
+  assert.equal((sealedLoad.match(/\*\(uint64 \*\)\(x19\)/g) || []).length, 1, sealedLoad);
+  assert.match(sealedLoad, /\*\(uint64 \*\)\(x19\);[\s\S]*\*\(uint64 \*\)\(x21\) = x20;[\s\S]*\/ 19\b.*-.*>> 63\b/, sealedLoad);
+});
