@@ -110,10 +110,7 @@ export async function recognizeWithKnowledgeDB({ db, input, packageEnvelope = nu
   if (!db || typeof db.findMatches !== 'function') throw new TypeError('knowledge database is required');
   const packageHash = packageEnvelope?.contentHash || null;
   const matches = await db.findMatches(input, options);
-  const rawInputSource = input?.sourceEntityId ?? input?.entityId ?? input?.address;
-  const normalizedInputSource = (rawInputSource !== undefined && rawInputSource !== null && rawInputSource !== '')
-    ? String(rawInputSource)
-    : 'unknown-entity';
+  const normalizedInputSource = normalizeRecognitionEntityId(input);
   const candidates = matches.map((match) => ({
     sourceEntityId: normalizedInputSource,
     packageEntryId: match.record.identityKey || match.record.id,

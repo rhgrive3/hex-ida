@@ -144,7 +144,7 @@ export function liftEvex(instruction, context, family, provenanceSource = instru
   const category = classifyEvexCategory(family);
   const base = baseFamily(family);
   const isPrefetch = /gatherpf|scatterpf/.test(family);
-  const isFourRegAccumulate = /^v(?:4fn?madd(?:ps|ss)|p4dpwssds?)$/.test(family);
+  const isFourRegAccumulate = FOUR_REG_GROUP_EVEX_FAMILIES.has(family);
   const compare = /^v(?:p?cmp|ptest|fpclass|u?comi)/.test(family);
 
   // A synthetic/unqualified `v*` spelling that is not in the frozen decoder

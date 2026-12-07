@@ -394,4 +394,32 @@ test('AAPCS64 and Darwin HFA stack spills inherit member-derived over-alignment 
   assert.equal(darwin32.partial, true);
   assert.equal(darwin32.arguments[17].location, 'unknown');
   assert.equal(darwin32.arguments[17].reason, 'darwin-arm64-stack-overalignment-not-proven');
+test('recognizeWithKnowledgeDB normalizes empty, NaN, and whitespace entity IDs via fallback', async () => {
+  const { recognizeWithKnowledgeDB } = await import('../js/knowledge/phase12-recognition.js');
+  const db = {
+    findMatches: async () => [{
+      record: { identityKey: 'pkg-fn-1' },
+      identity: 'exact',
+      confidence: 0.99,
+      reasons: ['exact-bytes'],
+      evidence: [{ id: 'ev-1' }],
+    }],
+  };
+  const emptySource = await recognizeWithKnowledgeDB({
+    db,
+    input: { sourceEntityId: '', entityId: '0x1000' },
+  });
+  assert.equal(emptySource.sourceEntityId, '0x1000');
+
+  const nanSource = await recognizeWithKnowledgeDB({
+    db,
+    input: { sourceEntityId: Number.NaN, address: 0x1000 },
+  });
+  assert.equal(nanSource.sourceEntityId, '4096');
+
+  const blankSource = await recognizeWithKnowledgeDB({
+    db,
+    input: { sourceEntityId: '   ', address: 'fn_4096' },
+  });
+  assert.equal(blankSource.sourceEntityId, 'fn_4096');
 });
