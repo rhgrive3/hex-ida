@@ -63,7 +63,7 @@ while IFS= read -r id; do
   mkdir -p "$tmp/docker"
   if ! printf '%s' "$GH_TOKEN" | docker --config "$tmp/docker" login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null; then fallback 'registry authentication failed'; fi
   if ! timeout 180s docker --config "$tmp/docker" pull --platform linux/amd64 "$image"; then fallback 'registry pull failed'; fi
-  actual="$(docker run --rm --network none --pull never "$image" /bin/bash -euc 'dpkg-query -W -f=\'\''${binary:Package}=${Version}\\n\'\'' | LC_ALL=C sort | sha256sum' | cut -d ' ' -f 1)"
+  actual="$(docker run --rm --network none --pull never "$image" dpkg-query -W '-f=${binary:Package}=${Version}\n' | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1)"
   [[ "$actual" == "$closure" ]] || { echo '::error::Published toolchain package closure mismatch'; exit 1; }
   {
     echo "HEX_CI_TOOLCHAIN_IMAGE=$image"

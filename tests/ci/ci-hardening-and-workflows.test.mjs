@@ -209,3 +209,53 @@ test('quality CLI syntax oracle rejects non-Clang independently of generic CC', 
   const yaml=fs.readFileSync(new URL('../../.github/workflows/decompiler-quality.yml',import.meta.url),'utf8');
   assert.equal((yaml.match(/HEX_QUALITY_CLANG: clang-18/g)||[]).length,2);
 });
+
+test('production image consumers use immutable proof selection and keep host fallback', () => {
+  const read = p => fs.readFileSync(new URL('../../'+p,import.meta.url),'utf8');
+  for (const name of ['cpp-native-tests','decompiler-quality','pr-fast-gate','cross-binary-accuracy']) {
+    const workflow=read('.github/workflows/'+name+'.yml');
+    assert.match(workflow,/bash tools\/ci\/toolchains\/select-production\.sh/);
+    assert.match(workflow,/bash tools\/ci\/toolchains\/run-in-toolchain\.sh/);
+    assert.match(workflow,/env\.HEX_CI_TOOLCHAIN_PROVIDER != 'image'/);
+    assert.match(workflow,/env\.HEX_CI_TOOLCHAIN_DIGEST/);
+  }
+  const pub=read('.github/workflows/toolchain-image.yml');
+  assert.match(pub,/prove-wasm\.sh/);
+  assert.match(pub,/prove-production\.sh/);
+  assert.match(pub,/actions\/cache\/save@v4/);
+  assert.ok(pub.indexOf('prove-production.sh')<pub.indexOf('Publish immutable candidate'));
+  const selector=read('tools/ci/toolchains/select-production.sh');
+  assert.match(selector,/attempts\/\$attempt/);
+  assert.match(selector,/production-proof\.json/);
+  assert.match(selector,/wasm-inventory\.mjs/);
+  assert.match(selector,/dpkg-query/);
+  assert.match(selector,/sha256sum -c/);
+  assert.doesNotMatch(selector,/docker pull[^\n]*:v1/);
+  for (const name of ['source-identity','select-production','run-in-toolchain','prove-wasm','prove-production']) {
+    const file=new URL('../../tools/ci/toolchains/'+name+'.sh',import.meta.url);
+    const r=spawnSync('bash',['-n',file.pathname],{encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);
+  }
+});
+
+test('production wrapper fallback executes the command, image path rejects mutable tags and isolates runner temp',()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-toolchain-wrapper-'));
+  const wrapper=new URL('../../tools/ci/toolchains/run-in-toolchain.sh',import.meta.url).pathname;
+  try {
+    const workspace=path.join(root,'workspace'),temp=path.join(root,'temp'),bin=path.join(root,'bin'),log=path.join(root,'docker.log');
+    for(const p of [workspace,temp,bin])fs.mkdirSync(p);
+    fs.writeFileSync(path.join(bin,'docker'),'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$HEX_MOCK_DOCKER_LOG"\n',{mode:0o755});
+    const env={...process.env,PATH:bin+path.delimiter+process.env.PATH,GITHUB_WORKSPACE:workspace,RUNNER_TEMP:temp,HEX_MOCK_DOCKER_LOG:log,GH_TOKEN:'must-not-forward'};
+    const run=(image,proof='0')=>spawnSync('bash',[wrapper,'bash','-c','printf fallback-ok'],{cwd:workspace,encoding:'utf8',env:{...env,HEX_CI_TOOLCHAIN_IMAGE:image,HEX_CI_TOOLCHAIN_BUILD_PROOF:proof}});
+    const host=run('');assert.equal(host.status,0,host.stderr);assert.equal(host.stdout,'fallback-ok');
+    assert.equal(run('ghcr.io/rhgrive3/hex-ida-toolchain:v1').status,2);
+    assert.equal(run('sha256:'+'a'.repeat(64)).status,2);
+    const image='ghcr.io/rhgrive3/hex-ida-toolchain@sha256:'+'b'.repeat(64);
+    const result=run(image);assert.equal(result.status,0,result.stderr);
+    const args=fs.readFileSync(log,'utf8').trim().split('\n');
+    assert.ok(args.includes(image));
+    assert.ok(args.includes('none'));assert.ok(args.includes('never'));
+    assert.ok(args.includes('type=bind,src='+temp+'/hex-toolchain-work,dst='+temp+'/hex-toolchain-work'));
+    assert.ok(!args.some(x=>x.includes('must-not-forward')||x==='GH_TOKEN'||x==='type=bind,src='+temp+',dst='+temp));
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
