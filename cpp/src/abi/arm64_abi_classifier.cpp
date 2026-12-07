@@ -1229,7 +1229,9 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
     const uint32_t slots = u32_max(1u, ceil_div(bits, 64u));
     if (homogeneous && fp + regs_needed > 8u) fp = 8u;
     const uint32_t natural_align = homogeneous
-                                       ? (param.alignment > 0u ? alignment : (elem_bytes > 0u ? elem_bytes : 8u))
+                                       ? (effective_align > 0u
+                                              ? u32_max(elem_bytes, alignment)
+                                              : (elem_bytes > 0u ? elem_bytes : 8u))
                                        : (bits >= 128u ? u32_max(16u, alignment) : alignment);
     const uint32_t stack_align = u32_max(8u, u32_min(16u, natural_align));
     stack_offset = align_up(stack_offset, stack_align);
@@ -1764,8 +1766,9 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
     }
 
     // Darwin ARM64 stack allocation (compact <8B for fixed args; 8B-aligned for anonymous variadic args).
+    const uint32_t hom_member_align = (homogeneous && layout.valid) ? layout.max_member_alignment : 0u;
     const uint32_t natural_stack_align = homogeneous
-        ? u32_max(elem_bytes > 0u ? elem_bytes : 1u, explicit_align_bytes)
+        ? u32_max(elem_bytes > 0u ? elem_bytes : 1u, u32_max(explicit_align_bytes, hom_member_align))
         : (aggregate ? u32_max(8u, align_bytes) : align_bytes);
     if (natural_stack_align > 16u) {
       aggregate_partial = true;

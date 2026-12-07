@@ -1400,6 +1400,118 @@ int main() {
     hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto128, ret128);
     assert(ret128.partial != 0u);
   }
+  {
+    // Nested over-aligned HFA (param.alignment == 0, nested _Alignas(16) member) must preserve
+    // 16-byte stack spill alignment on both AAPCS64 and Darwin ARM64, while normal 4-byte HFA
+    // retains compact 4-byte stack packing on Darwin ARM64, and nested _Alignas(32) fails closed
+    // on Darwin ARM64 stack spill.
+    hex::abi::MemberDesc inner_f[4]{};
+    for (int i = 0; i < 4; ++i) {
+      inner_f[i].type_name = "float";
+      inner_f[i].bits = 32u;
+      inner_f[i].bytes = 4u;
+      inner_f[i].byte_offset = static_cast<uint32_t>(i * 4);
+      inner_f[i].alignment = 4u;
+    }
+    hex::abi::MemberDesc outer_m{};
+    outer_m.type_name = "struct InnerF4";
+    outer_m.bits = 128u;
+    outer_m.bytes = 16u;
+    outer_m.byte_offset = 0u;
+    outer_m.alignment = 16u;
+    outer_m.sub_members = inner_f;
+    outer_m.sub_member_count = 4u;
+
+    hex::abi::TypeDesc outer_overaligned_hfa{};
+    outer_overaligned_hfa.type_name = "struct OuterNestedOverAlignedHfa";
+    outer_overaligned_hfa.is_hfa = hex::abi::TriBool::TRUE_VAL;
+    outer_overaligned_hfa.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+    outer_overaligned_hfa.has_layout = true;
+    outer_overaligned_hfa.bits = 128u;
+    outer_overaligned_hfa.bytes = 16u;
+    outer_overaligned_hfa.alignment = 0u; // omitted at top level; nested member is _Alignas(16)
+    outer_overaligned_hfa.members = &outer_m;
+    outer_overaligned_hfa.member_count = 1u;
+
+    hex::abi::TypeDesc args[19]{};
+    for (int i = 0; i < 8; ++i) {
+      args[i].type_name = "double";
+      args[i].bits = 64u;
+      args[i].bytes = 8u;
+      args[i].alignment = 8u;
+    }
+    for (int i = 8; i < 16; ++i) {
+      args[i].type_name = "uint64_t";
+      args[i].bits = 64u;
+      args[i].bytes = 8u;
+      args[i].alignment = 8u;
+    }
+    // Arg 16: 1-byte scalar on stack (offset 0, advances stack_offset to 1 on Darwin / 8 on AAPCS64)
+    args[16].type_name = "uint8_t";
+    args[16].bits = 8u;
+    args[16].bytes = 1u;
+    args[16].alignment = 1u;
+    // Arg 17: nested over-aligned HFA spilled to stack -> must align to 16 on both ABIs
+    args[17] = outer_overaligned_hfa;
+    // Arg 18: normal (4-byte aligned) 4-float HFA spilled to stack -> offset 32 (align 4 on Darwin)
+    hex::abi::TypeDesc normal_hfa{};
+    normal_hfa.type_name = "struct NormalF4";
+    normal_hfa.is_hfa = hex::abi::TriBool::TRUE_VAL;
+    normal_hfa.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+    normal_hfa.has_layout = true;
+    normal_hfa.bits = 128u;
+    normal_hfa.bytes = 16u;
+    normal_hfa.alignment = 0u;
+    normal_hfa.members = inner_f;
+    normal_hfa.member_count = 4u;
+    args[18] = normal_hfa;
+
+    hex::abi::CallPrototype proto{};
+    proto.args = args;
+    proto.arg_count = 19u;
+    proto.has_args = true;
+
+    hex::abi::ClassifiedCallArgs out_darwin{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto, out_darwin);
+    assert(out_darwin.partial == 0u);
+    assert(out_darwin.args[17].location == hex::abi::ArgLocation::STACK);
+    assert(out_darwin.args[17].stack_offset == 16u);
+    assert(out_darwin.args[18].location == hex::abi::ArgLocation::STACK);
+    assert(out_darwin.args[18].stack_offset == 32u);
+
+    hex::abi::ClassifiedCallArgs out_aapcs{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::AAPCS64, proto, out_aapcs);
+    assert(out_aapcs.partial == 0u);
+    assert(out_aapcs.args[17].location == hex::abi::ArgLocation::STACK);
+    assert(out_aapcs.args[17].stack_offset == 16u);
+    assert(out_aapcs.args[18].location == hex::abi::ArgLocation::STACK);
+    assert(out_aapcs.args[18].stack_offset == 32u);
+
+    // Normal 4-float HFA immediately after uint8_t on Darwin must keep 4-byte compact stack offset (4, not 16).
+    hex::abi::TypeDesc compact_args[18]{};
+    for (int i = 0; i < 17; ++i) compact_args[i] = args[i];
+    compact_args[17] = normal_hfa;
+    hex::abi::CallPrototype compact_proto{};
+    compact_proto.args = compact_args;
+    compact_proto.arg_count = 18u;
+    compact_proto.has_args = true;
+    hex::abi::ClassifiedCallArgs out_darwin_compact{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, compact_proto, out_darwin_compact);
+    assert(out_darwin_compact.partial == 0u);
+    assert(out_darwin_compact.args[17].location == hex::abi::ArgLocation::STACK);
+    assert(out_darwin_compact.args[17].stack_offset == 4u);
+
+    // Nested _Alignas(32) HFA spilled on Darwin ARM64 must fail closed (partial == 1).
+    hex::abi::MemberDesc outer_m32 = outer_m;
+    outer_m32.alignment = 32u;
+    hex::abi::TypeDesc outer_hfa32 = outer_overaligned_hfa;
+    outer_hfa32.members = &outer_m32;
+    compact_args[17] = outer_hfa32;
+    hex::abi::ClassifiedCallArgs out_darwin_32{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, compact_proto, out_darwin_32);
+    assert(out_darwin_32.partial != 0u);
+    assert(out_darwin_32.args[17].location == hex::abi::ArgLocation::UNKNOWN);
+  }
   test_recursive_hfa_hva_flattening();
   test_swift_multi_value_abi();
   test_scanner_v1_invariance_and_v2();
