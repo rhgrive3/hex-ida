@@ -70,6 +70,15 @@ jobs:
           ccache --zero-stats
           time node scripts/run-cpp-native-tests.mjs | tee "$RUNNER_TEMP/native-warm.log"
           time node scripts/run-cpp-native-tests.mjs --sanitize | tee "$RUNNER_TEMP/sanitize-warm.log"
+          for mode in native sanitize; do
+            for stage in reference cold warm; do
+              sed -n 's/^  \[PASS\] \([^ ]*\) (.*/\1/p' "$RUNNER_TEMP/$mode-$stage.log" | LC_ALL=C sort > "$RUNNER_TEMP/$mode-$stage.tests"
+              test -s "$RUNNER_TEMP/$mode-$stage.tests"
+              test "$(wc -l < "$RUNNER_TEMP/$mode-$stage.tests")" = "$(find cpp/tests -maxdepth 1 -name '*_native.cpp' | wc -l)"
+            done
+            cmp "$RUNNER_TEMP/$mode-reference.tests" "$RUNNER_TEMP/$mode-cold.tests"
+            cmp "$RUNNER_TEMP/$mode-reference.tests" "$RUNNER_TEMP/$mode-warm.tests"
+          done
           ccache --show-stats
 
   wasm-equivalence:

@@ -52,3 +52,5 @@ The signer must issue a detached receipt after upload, outside the artifact it a
 Process-local exact-input Clang memo is available in the actual corpus meter behind HEX_CI_MEMO_CLANG=1. It is bounded, retries rejected executions, and preserves per-function accounting. It is experimental because timing-sensitive output, mutable compiler environment and preprocessing may invalidate assumptions; compare full reports cold/warm before enabling. No persistent result reuse.
 
 The shadow workflow now runs uncached/cold/warm native and sanitizer suites, byte equality for known generated WASM projections, and exact comparison of G-RECOMPILE report fields over the full 5,000-function corpus. These jobs are not required production gates and intentionally do not share cache across runs. Runner time and cache stats must be inspected before activation.
+
+The advisory plan uses the real registry selector and validates the exact union of selected test identities against the existing lane. It reports executable --shard i/n arguments only when the actual partition satisfies the estimated budget. It still does not alter required check names or the production matrix.
