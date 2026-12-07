@@ -1,0 +1,37 @@
+// Use only from a protected checkout with independently loaded expected input
+// and signer pin. The result is data; never execute an artifact.
+import {spawnSync} from 'node:child_process';
+import {extractResultArchive} from './result-archive.mjs';
+import {observeProtectedRun} from './observe-protected-run.mjs';
+import {verifySignedReceipt} from './verify-receipt.mjs';
+const validRepo=s=>typeof s==='string'&&/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(s);
+export function createGhReadOnlyClient(repository){
+ if(!validRepo(repository))throw Error('invalid repository');
+ const base='repos/'+repository+'/';
+ const get=(p,maxBuffer)=>{
+  if(!p.startsWith(base)||!(/^(?:actions\/runs\/[0-9]+(?:\/attempts\/[0-9]+)?|contents\/\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml\?ref=[a-f0-9]{40}|actions\/artifacts\/[0-9]+(?:\/zip)?)$/.test(p.slice(base.length))))throw Error('unsupported read-only endpoint');
+  const r=spawnSync('gh',['api','--method','GET',p],{encoding:null,maxBuffer,timeout:60000,stdio:['ignore','pipe','pipe']});
+  if(r.error||r.status!==0)throw Error('GitHub evidence request failed');
+  return r.stdout;
+ };
+ return {api:async p=>JSON.parse(get(p,8*1024*1024).toString('utf8')),
+  download:async artifactId=>{
+   if(!Number.isSafeInteger(artifactId)||artifactId<=0)throw Error('invalid artifact ID');
+   return get(base+'actions/artifacts/'+artifactId+'/zip',256*1024*1024);
+  }};
+}
+export async function readAuthenticatedResult({api,download,policy,expected,receipt,signature,publicKey,publicKeyDigest,nowMs}){
+ const deny=reason=>({reuse:false,reason});
+ try{
+  const first=await observeProtectedRun({api,policy,receipt,nowMs});
+  if(!first)return deny('unverified producer');
+  const artifactBytes=await download(first.artifactId);
+  const resultBytes=extractResultArchive(artifactBytes);
+  // Recheck attempt and archive identity after potentially slow download.
+  const observedRun=await observeProtectedRun({api,policy,receipt,nowMs});
+  if(!observedRun||observedRun.artifactDigest!==first.artifactDigest||
+     observedRun.attempt!==first.attempt||observedRun.headSha!==first.headSha)return deny('producer changed during download');
+  const decision=verifySignedReceipt({expected,receipt,signature,publicKey,publicKeyDigest,resultBytes,artifactBytes,observedRun,nowMs});
+  return decision.reuse?{...decision,resultBytes}:decision;
+ }catch{return deny('unreadable or invalid artifact');}
+}

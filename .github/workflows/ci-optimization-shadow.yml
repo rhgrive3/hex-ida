@@ -11,6 +11,7 @@ on:
       - 'tests/ci/ci-exact-memo.test.mjs'
       - 'tests/ci/ci-shadow-integrity.test.mjs'
       - 'tests/ci/ci-local-quality-cache.test.mjs'
+      - 'tests/ci/ci-authenticated-result.test.mjs'
       - '.github/workflows/ci-optimization-shadow.yml'
   workflow_dispatch:
 
@@ -30,7 +31,7 @@ jobs:
         with:
           node-version: '22'
       - name: Adversarial policy and checkout tests
-        run: node --test tests/ci/ci-cache-contract.test.mjs tests/ci/ci-input-manifest.test.mjs tests/ci/ci-signed-receipt.test.mjs tests/ci/ci-protected-run.test.mjs tests/ci/ci-exact-memo.test.mjs tests/ci/ci-shadow-integrity.test.mjs tests/ci/ci-local-quality-cache.test.mjs
+        run: node --test tests/ci/ci-cache-contract.test.mjs tests/ci/ci-input-manifest.test.mjs tests/ci/ci-signed-receipt.test.mjs tests/ci/ci-protected-run.test.mjs tests/ci/ci-exact-memo.test.mjs tests/ci/ci-shadow-integrity.test.mjs tests/ci/ci-local-quality-cache.test.mjs tests/ci/ci-authenticated-result.test.mjs
       - name: Generate advisory shard plan (not admission evidence)
         run: node tools/ci/shadow-plan.mjs > "$RUNNER_TEMP/hex-ci-plan.json"
       - uses: actions/upload-artifact@v7

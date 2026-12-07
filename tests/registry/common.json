@@ -2,6 +2,11 @@
   "owner": "COMMON",
   "tests": [
     {
+      "path": "tests/ci/ci-authenticated-result.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ci/ci-cache-contract.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
