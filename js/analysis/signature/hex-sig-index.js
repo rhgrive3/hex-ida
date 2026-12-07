@@ -283,31 +283,33 @@ export class HexSigIndex {
 
     const candidateIndices = new Set();
 
-    if (typeof query.patternHash64 === 'bigint' && query.patternHash64 !== 0n) {
-      const exactBucket = this.byPatternHash.get(`${archId}:${query.patternHash64}`);
-      if (exactBucket) {
-        for (const i of exactBucket) candidateIndices.add(i);
+    for (const variant of [query, query.legacyV1].filter(Boolean)) {
+      if (typeof variant.patternHash64 === 'bigint' && variant.patternHash64 !== 0n) {
+        const exactBucket = this.byPatternHash.get(`${archId}:${variant.patternHash64}`);
+        if (exactBucket) {
+          for (const i of exactBucket) candidateIndices.add(i);
+        }
       }
-    }
-    if (query.pattern && query.pattern.length > 0) {
-      const qPatLen = typeof query.length === 'number'
-        ? Math.min(query.length, query.pattern.length)
-        : query.pattern.length;
-      const plens = this.prologueLensByArch.get(archId);
-      if (plens) {
-        for (const plen of plens) {
-          if (plen <= qPatLen) {
-            const h = fnv1a64(query.pattern.subarray(0, plen));
-            const bucket = this.byPatternHash.get(`${archId}:${h}`);
-            if (bucket) {
-              for (const i of bucket) candidateIndices.add(i);
+      if (variant.pattern && variant.pattern.length > 0) {
+        const qPatLen = typeof variant.length === 'number'
+          ? Math.min(variant.length, variant.pattern.length)
+          : variant.pattern.length;
+        const plens = this.prologueLensByArch.get(archId);
+        if (plens) {
+          for (const plen of plens) {
+            if (plen <= qPatLen) {
+              const h = fnv1a64(variant.pattern.subarray(0, plen));
+              const bucket = this.byPatternHash.get(`${archId}:${h}`);
+              if (bucket) {
+                for (const i of bucket) candidateIndices.add(i);
+              }
             }
           }
         }
-      }
-      const unindexed = this.unindexedPatternByArch.get(archId);
-      if (unindexed) {
-        for (const i of unindexed) candidateIndices.add(i);
+        const unindexed = this.unindexedPatternByArch.get(archId);
+        if (unindexed) {
+          for (const i of unindexed) candidateIndices.add(i);
+        }
       }
     }
 
@@ -364,22 +366,25 @@ export class HexSigIndex {
       }
 
       const entryPrologueLen = entry.prologueLen ?? entry.length ?? HEXSIG_PATTERN_LEN;
+      const entryVersion = entry.normalizerVersion ?? 1;
+      const patternQuery = query.normalizerVersion == null || query.normalizerVersion === entryVersion
+        ? query : entryVersion === 1 ? query.legacyV1 : null;
       const patternMatched = Boolean(
-        query.pattern
+        patternQuery?.pattern
         && entry.pattern
         && entry.mask
-        && maskedPatternMatches(query.pattern, entry.pattern, entry.mask, entryPrologueLen, query.length)
+        && maskedPatternMatches(patternQuery.pattern, entry.pattern, entry.mask, entryPrologueLen, patternQuery.length)
       );
       const entryTailLen = entry.tailLen ?? 0;
       // Tail length is the authority: legacy packs may carry the flag
       // with an empty window. A nonempty window always requires verification.
       const requiresTailCrc = entryTailLen > 0;
       const entryCrc16 = entry.crc16 ?? entry.tailCrc16;
-      const hasQueryCrc = typeof query.crc16 === 'number' && Number.isInteger(query.crc16);
+      const hasQueryCrc = typeof patternQuery?.crc16 === 'number' && Number.isInteger(patternQuery.crc16);
       const crcMatched = patternMatched && (
         !requiresTailCrc
         || (hasQueryCrc && typeof entryCrc16 === 'number' && Number.isInteger(entryCrc16)
-            && (query.crc16 & 0xffff) === (entryCrc16 & 0xffff))
+            && (patternQuery.crc16 & 0xffff) === (entryCrc16 & 0xffff))
       );
       const verifiedPatternMatched = patternMatched && crcMatched;
 

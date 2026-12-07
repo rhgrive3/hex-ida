@@ -39,11 +39,11 @@ export function normalizeArm64Prologue(codeBytes, opts = {}) {
   const bytes = codeBytes instanceof Uint8Array ? codeBytes : new Uint8Array(codeBytes || 0);
   const maxBytes = Math.min(PATTERN_LEN, opts.maxBytes ?? PATTERN_LEN);
   const avail = bytes.length & ~3;
-  const normLen = Math.min(avail, maxBytes);
+  const normLen = Math.min(avail, maxBytes & ~3);
 
   const pattern = new Uint8Array(PATTERN_LEN);
   const mask = new Uint8Array(PATTERN_LEN);
-  let adrpRegMask = 0;
+  let adrpRegMask = opts.adrpRegMask ?? 0;
 
   for (let off = 0; off < normLen; off += 4) {
     const w = readU32(bytes, off);
@@ -127,7 +127,7 @@ export function normalizeArm64Prologue(codeBytes, opts = {}) {
         if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
       }
       // bit 21 == 0 and bit 10 == 1: immediate pre/post-index, not register offset.
-      if ((w & 0x00200400) === 0x00000400) {
+      if (opts.normalizerVersion !== 1 && (w & 0x00200400) === 0x00000400) {
         const rn = (w >>> 5) & 31;
         if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
       }
@@ -139,6 +139,8 @@ export function normalizeArm64Prologue(codeBytes, opts = {}) {
     writeU32(pattern, off, (w & m) >>> 0);
     writeU32(mask, off, m >>> 0);
   }
+
+  if (opts.tailOnly) return { pattern, mask, length: normLen, adrpRegMask };
 
   // Cross-opt canonical token generation + op-class profile (§11.1)
   const totalWords = Math.floor(bytes.length / 4);
@@ -216,6 +218,7 @@ export function normalizeArm64Prologue(codeBytes, opts = {}) {
 
 export const arm64HexSigNormalizer = Object.freeze({
   archId: ARCH_ID_ARM64,
+  normalizerVersion: 2,
   arch: 'arm64',
   normalizePrologue: normalizeArm64Prologue,
 });

@@ -311,16 +311,18 @@ export function decodeFingerprint64(buf, offset = 0) {
 /**
  * Compute normalized tail CRC16 matching C++ `compute_normalized_tail_crc16`.
  */
-export function computeNormalizedTailCrc16(codeBytes, normalizer, tailOffset, tailLen) {
+export function computeNormalizedTailCrc16(codeBytes, normalizer, tailOffset, tailLen, normalizerVersion = normalizer.normalizerVersion ?? 1) {
   if (!codeBytes || !Number.isSafeInteger(tailOffset) || !Number.isSafeInteger(tailLen) || tailLen <= 0 || tailOffset < 0 || tailOffset > codeBytes.length || tailLen > codeBytes.length - tailOffset) {
     return 0;
   }
   let crc = 0xffff;
   let consumed = 0;
+  let adrpRegMask = 0;
   while (consumed < tailLen) {
     const chunk = Math.min(32, tailLen - consumed);
     const slice = codeBytes.subarray(tailOffset + consumed, tailOffset + consumed + chunk);
-    const norm = normalizer.normalizePrologue(slice, { maxBytes: chunk });
+    const norm = normalizer.normalizePrologue(slice, { maxBytes: chunk, normalizerVersion, tailOnly: true, adrpRegMask: normalizerVersion === 2 ? adrpRegMask : 0 });
+    adrpRegMask = norm.adrpRegMask ?? 0;
     let nlen = norm.length ?? 0;
     const buf = new Uint8Array(chunk);
     buf.set(norm.pattern.subarray(0, nlen), 0);
@@ -342,7 +344,8 @@ export function extractHexSig(codeBytes, normalizer, opts = {}) {
     throw new TypeError('extractHexSig requires an injected architecture normalizer DI adapter');
   }
   const bytes = codeBytes instanceof Uint8Array ? codeBytes : new Uint8Array(codeBytes || 0);
-  const norm = normalizer.normalizePrologue(bytes, opts);
+  const normalizerVersion = opts.normalizerVersion ?? normalizer.normalizerVersion ?? 1;
+  const norm = normalizer.normalizePrologue(bytes, { ...opts, normalizerVersion });
 
   const pattern = new Uint8Array(HEXSIG_PATTERN_LEN);
   const mask = new Uint8Array(HEXSIG_PATTERN_LEN);
@@ -364,9 +367,19 @@ export function extractHexSig(codeBytes, normalizer, opts = {}) {
   const tailOffset = opts.tailOffset ?? (bytes.length > len ? len : 0);
   const tailLen = opts.tailLen ?? (bytes.length > len ? Math.min(32, bytes.length - len) : 0);
   const tailCrc16 = tailLen > 0
-    ? computeNormalizedTailCrc16(bytes, normalizer, tailOffset, tailLen)
+    ? computeNormalizedTailCrc16(bytes, normalizer, tailOffset, tailLen, normalizerVersion)
     : crc16Ccitt(pattern, len > 16 ? 16 : 0, len);
 
+  const legacyNorm = normalizerVersion === 2 && normalizer.archId === HEXSIG_ARCH_ARM64
+    ? normalizer.normalizePrologue(bytes, { ...opts, normalizerVersion: 1, tailOnly: true }) : null;
+  const legacyV1 = legacyNorm ? {
+    pattern: legacyNorm.pattern,
+    length: legacyNorm.length,
+    patternHash64: fnv1a64(legacyNorm.pattern.subarray(0, legacyNorm.length)),
+    crc16: tailLen > 0 ? computeNormalizedTailCrc16(bytes, normalizer, tailOffset, tailLen, 1)
+      : crc16Ccitt(legacyNorm.pattern, len > 16 ? 16 : 0, len),
+    tailOffset, tailLen,
+  } : undefined;
   const tokens = norm.tokens || Array.from(pattern.subarray(0, len), (b, i) => ((b << 8) | (mask[i] & 0xff)) & 0xffff);
   const l1Simhash64 = computeSimHash64(tokens);
   const l1Minhash = computeMinHash4(tokens);
@@ -408,6 +421,8 @@ export function extractHexSig(codeBytes, normalizer, opts = {}) {
   };
 
   return {
+    normalizerVersion,
+    legacyV1,
     archId: normalizer.archId ?? HEXSIG_ARCH_ARM64,
     pattern,
     mask,

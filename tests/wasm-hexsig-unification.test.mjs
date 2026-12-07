@@ -487,3 +487,24 @@ test('zero-length flagged signature tail has prologue-only semantics in JS and W
   const hit=index.matchWasm(code,HEXSIG_ARCH_ARM64);
   assert.equal(hit.symbolName,'empty_tail');
 });
+
+
+test('legacy HSIG v1 and current v2 tail checksums retain their own matching semantics', async () => {
+  const { HexSigIndex } = await import('../js/analysis/signature/hex-sig-index.js');
+  const code = wordsToBytes([...Array(8).fill(0xd503201f), 0x90000000, 0xf8408401, 0xf9400802]);
+  const query = buildHexSigMatchQuery(code, HEXSIG_ARCH_ARM64);
+  assert.notEqual(query.legacyV1.crc16, query.crc16);
+  assert.equal(await ensureHexSigWasmReady(), true);
+  for (const version of [1, 2]) {
+    const variant = version === 1 ? query.legacyV1 : query;
+    const entry = {...variant, normalizerVersion: version, arch: HEXSIG_ARCH_ARM64,
+      symbolName: `tail_v${version}`, prologueLen: 32, minFuncLen: code.length,
+      mask: new Uint8Array(32).fill(255), tailCrc16: variant.crc16,
+      flags: HEXSIG_ENTRY_FLAGS.HAS_TAIL_CRC, baseConfidence: 900};
+    const decoded = decodeHsig1Pack(encodeHsig1Pack({entries: [entry]}));
+    assert.equal(decoded.entries[0].normalizerVersion, version);
+    const index = new HexSigIndex(decoded.entries);
+    assert.equal(index.match(query).exactPatternMatch, true);
+    assert.equal(index.matchWasm(code, HEXSIG_ARCH_ARM64)?.symbolName, entry.symbolName);
+  }
+});

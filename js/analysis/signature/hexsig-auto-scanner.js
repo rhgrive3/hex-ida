@@ -190,7 +190,7 @@ function normalizeAnchorConstants(rawConstants) {
   return out;
 }
 
-function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32) {
+function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32, normalizerVersion = 2) {
   const limit = Math.min(maxBytes, bytes.length);
   if (limit <= 0) return new Uint8Array(0);
   if (archId === HEXSIG_ARCH_ARM64) {
@@ -257,7 +257,7 @@ function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32) {
           if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
         }
         // bit 21 == 0 and bit 10 == 1: immediate pre/post-index, not register offset.
-        if ((w & 0x00200400) === 0x00000400) {
+        if (normalizerVersion !== 1 && (w & 0x00200400) === 0x00000400) {
           const rn = (w >>> 5) & 31;
           if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
         }
@@ -283,7 +283,7 @@ function countMaskedPrefixMatches(codeBytes, entry) {
   if (len <= 0) return { matchedBytes: 0, totalBytes: 0, fullMatch: false };
   const entryArch = entry.arch ?? entry.archId ?? HEXSIG_ARCH_NONE;
   const cmpBytes = entryArch === HEXSIG_ARCH_ARM64
-    ? normalizePrologueBytesForArch(codeBytes, HEXSIG_ARCH_ARM64, len)
+    ? normalizePrologueBytesForArch(codeBytes, HEXSIG_ARCH_ARM64, len, entry.normalizerVersion ?? 1)
     : codeBytes;
   let matchedBytes = 0;
   let allMatch = true;
@@ -616,7 +616,7 @@ export function normalizeHexSigManifestForSelection(manifest) {
  * @returns {object}
  */
 // Pure bit-pattern prologue normalizer for patternHash64 parity with .hsig1 (INV-005 compliant).
-function normalizePrologueBytesForHash(bytes, archId) {
+function normalizePrologueBytesForHash(bytes, archId, normalizerVersion = 2) {
   if (!bytes || bytes.length === 0) return new Uint8Array(0);
   if (archId === HEXSIG_ARCH_ARM64) {
     const normLen = Math.min(32, bytes.length & ~3);
@@ -683,7 +683,7 @@ function normalizePrologueBytesForHash(bytes, archId) {
           if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
         }
         // bit 21 == 0 and bit 10 == 1: immediate pre/post-index, not register offset.
-        if ((w & 0x00200400) === 0x00000400) {
+        if (normalizerVersion !== 1 && (w & 0x00200400) === 0x00000400) {
           const rn = (w >>> 5) & 31;
           if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
         }
@@ -831,7 +831,21 @@ export function buildHexSigMatchQuery(codeBytes, archId, extractQuery = null, an
     ? crc16Ccitt(normalizePrologueBytesForArch(bytes.subarray(pattern.length, pattern.length + tailLen), resolvedArch, tailLen))
     : crc16Ccitt(pattern, pattern.length > 16 ? 16 : 0, pattern.length);
 
+  const normalizerVersion = resolvedArch === HEXSIG_ARCH_ARM64 ? 2 : 1;
+  const legacyPattern = normalizerVersion === 2 ? normalizePrologueBytesForArch(bytes, resolvedArch, 32, 1) : null;
+  const legacyV1 = legacyPattern ? {
+    pattern: legacyPattern,
+    length: legacyPattern.length,
+    patternHash64: fnv1a64(normalizePrologueBytesForHash(bytes, resolvedArch, 1)),
+    crc16: tailLen > 0
+      ? crc16Ccitt(normalizePrologueBytesForArch(bytes.subarray(pattern.length, pattern.length + tailLen), resolvedArch, tailLen, 1))
+      : crc16Ccitt(legacyPattern, legacyPattern.length > 16 ? 16 : 0, legacyPattern.length),
+    tailOffset: tailLen > 0 ? pattern.length : 0,
+    tailLen,
+  } : undefined;
   const baseQuery = {
+    normalizerVersion,
+    legacyV1,
     arch: resolvedArch,
     archId: resolvedArch,
     codeBytes: bytes,
