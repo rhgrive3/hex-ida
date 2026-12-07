@@ -3,7 +3,7 @@ import { GOALS, matchText, matchName, numericSymbolRole, isDiagnosticString, isE
 import { createContextOnlyOwnerCheck, createPeripheralOwnerCheck } from './purpose-scope.js';
 import { vendorOf, vendorInText, vendorConflicts, classFromSymbol } from './vendors.js';
 import { boundedVirtualUpdate } from './analysis/bounded-virtual-update.js';
-import { collectIncreaseCandidates } from './shape-increase-candidates.js';
+import { collectIncreaseCandidates, MAX_FIELDS as INCREASE_LEAD_FIELDS, MAX_SITES_PER_FIELD as INCREASE_LEAD_SITES } from './shape-increase-candidates.js';
 
 export const REASON = {
   STRING_REF: 'string-ref', NAME: 'name-match', CLASS_OWNER: 'class-owner', CALLEE_NAME: 'callee-name', CALLER_NAME: 'caller-name',
@@ -1569,9 +1569,17 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   // Statistical RMW shape is a weak lead, not proof of the requested value.
   // Run after graph expansion and body bonuses so shape-only rows cannot seed
   // more rows or amplify their own score with generic arithmetic/writes.
+  let leadSampling = null;
   if (hasProgram && expects.increase === true && shapes?.size) {
     const structural = collectIncreaseCandidates(shapes, program);
-    if (structural.limited) notes.push('increase-shapes-capped');
+    // A deliberate, non-resumable bound on shape-only leads. Report it
+    // separately from scan completeness: confirmed matches are unaffected.
+    if (structural.limited) {
+      leadSampling = {
+        capped:true, reason:'increase-shapes-capped',
+        limit:{ fields:INCREASE_LEAD_FIELDS, sitesPerField:INCREASE_LEAD_SITES },
+      };
+    }
     for (const detail of structural.candidates) {
       const prior = byAddr.get(detail.addr.toString());
       const name = prior?.name ?? symbolNameAt(detail.addr);
@@ -1608,7 +1616,7 @@ export function rankCandidates({ goal, strings, program, symbols, region, limit 
   const semanticCandidates = semantic.slice(0, resultLimit);
   return {
     candidates: out.slice(0, resultLimit), matchedStrings, notes, total: out.length,
-    semanticCandidates,
+    semanticCandidates, leadSampling,
     matchedStringsComplete: selectedStrings.complete,
   };
 }

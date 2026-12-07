@@ -1193,9 +1193,12 @@ export class InvestigationService {
     return Object.freeze({
       snapshotId:context.snapshotId,
       snapshot:context.snapshot,
-      completeness:ranked.notes.includes('increase-shapes-capped')
-        ? { complete:false, reasons:[...context.completeness.reasons, 'increase-shapes-capped'] }
-        : context.completeness,
+      // Scan completeness is about the evidence the confirmed matches come
+      // from. The bounded shape-only lead sample is reported separately: it is
+      // deliberate, resumable by nothing, and never proof of purpose, so it
+      // must not mark the scan partial or offer a "continue" action.
+      completeness:context.completeness,
+      leadSampling:typedRanked.leadSampling ?? null,
       ranked:typedRanked,
       candidates:typedRanked.candidates,
       pin,

@@ -592,3 +592,40 @@ test('T5-14: candidate sheet rejects invalid addresses and formats navigable add
   rows[0].click();
   assert.deepEqual(opened, [address]);
 });
+
+test('T5-15: a capped structural-lead sample is disclosed without a resume action', async (t) => {
+  closeAllSheets();
+  t.after(closeAllSheets);
+  const app = {
+    backend: { gen: 1 },
+    symbols: { nameAt: () => null },
+    goToFunction: () => {},
+  };
+  const service = investigationServiceFor(app);
+  const lead = { addr: 0x4000n, structuralOnly: true, reasons: [], completeness: 'complete', missing: [] };
+  const render = async (completeness, leadSampling) => {
+    closeAllSheets();
+    service.investigate = async () => ({
+      completeness,
+      leadSampling,
+      ranked: { candidates: [lead], leadSampling },
+    });
+    const sheet = showCandidates(app, { en: 'Score', ja: 'スコア', text: 'score' });
+    await flushMicrotasks(8);
+    return sheet;
+  };
+
+  const capped = { capped: true, reason: 'increase-shapes-capped', limit: { fields: 8, sitesPerField: 8 } };
+  const sheet = await render({ complete: true, reasons: [] }, capped);
+  const notices = sheet.body.querySelectorAll('.ui-status-notice');
+  assert.equal(notices.length, 1, 'the bounded lead sample is still disclosed');
+  assert.match(notices[0].textContent, /increase-shapes-capped/);
+  assert.equal(sheet.body.querySelectorAll('.ui-status-action').length, 0,
+    'more scanning cannot lift the lead cap, so no Continue action is offered');
+  assert.equal(sheet.body.querySelectorAll('.tappable').length, 1, 'the sampled lead stays navigable');
+
+  // Control: a resumable partial scan still offers the action beside the note.
+  const partial = await render({ complete: false, reasons: ['strings-partial'] }, capped);
+  assert.equal(partial.body.querySelectorAll('.ui-status-action').length, 1);
+  assert.equal(partial.body.querySelectorAll('.ui-status-notice').length, 2);
+});

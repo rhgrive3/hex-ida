@@ -385,6 +385,16 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
   body.append(notice);
   return notice;
 }
+/* The shape-only lead sample is bounded on purpose. Disclose it, but as a
+   plain note: it does not make the confirmed-match scan partial, and no
+   further scanning can lift it, so there is nothing to continue. */
+export function appendLeadSampling(body, result) {
+  const sampling = result?.leadSampling ?? result?.ranked?.leadSampling ?? null;
+  if (!sampling?.capped) return null;
+  const notice = statusNotice([sampling.reason || 'increase-shapes-capped']);
+  body.append(notice);
+  return notice;
+}
 function productRouter() {
   return (typeof window !== 'undefined' && window.__hexUi?.router) || null;
 }
@@ -459,6 +469,7 @@ export function showCandidates(app, goal) {
         showCandidates(app, goal);
       },
     });
+    appendLeadSampling(host, result);
     const pin = result.pin;
     recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates:supportedCandidates, pinpointResult: pin });
     const findCandidateByAddr = (targetAddr) => {

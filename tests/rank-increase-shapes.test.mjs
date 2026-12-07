@@ -7,8 +7,7 @@ import { rankCandidates } from '../js/rank.js';
 import { AMOUNT, foldShapes, SHAPE } from '../js/shapes.js';
 import { SymbolIndex } from '../js/symbols.js';
 
-function rank({ base, limit = 40, id = 'score', count = 1, flags = SHAPE.INCREASE,
-  rangeGap = false, hasIdentity = true, name = null }) {
+function fixture({ base, count = 1, flags = SHAPE.INCREASE, rangeGap = false, hasIdentity = true, name = null }) {
   const code = { vmAddr:base, size:0x180n };
   const next = { vmAddr:base + 0x180n, size:0x100n };
   const starts = [base, base + 0x80n, base + 0x180n, base + 0x220n];
@@ -29,7 +28,13 @@ function rank({ base, limit = 40, id = 'score', count = 1, flags = SHAPE.INCREAS
     amtKind:new Uint8Array(count).fill(AMOUNT.IMM),
     ...(hasIdentity ? { baseIdentity:new BigUint64Array(count).fill(0x41n) } : {}),
   });
-  return rankCandidates({ goal:compileGoal(id === 'network' ? 'network' : 'increase kiln reserve', {presetId:id === 'custom' ? null : id}).goal, strings:[], symbols, program, region:code, shapes, limit });
+  return { symbols, program, region:code, shapes };
+}
+
+const goalFor = (id) => compileGoal(id === 'network' ? 'network' : 'increase kiln reserve', {presetId:id === 'custom' ? null : id}).goal;
+
+function rank({ limit = 40, id = 'score', ...spec }) {
+  return rankCandidates({ goal:goalFor(id), strings:[], ...fixture(spec), limit });
 }
 
 test('increase-only RMW sites in anonymous functions are weak leads, independent of layout', () => {
@@ -54,12 +59,47 @@ test('no inferred function in an explicit gap; no non-increase or cross-object s
   ]) assert.equal(rank({base, ...change}).total, 0);
 });
 
+const CAPPED_SAMPLE = { capped:true, reason:'increase-shapes-capped', limit:{ fields:8, sitesPerField:8 } };
+
 test('directional supplement does not enlarge the display limit and reports a capped field sample', () => {
   const r = rank({base:0x35000n, count:15, limit:1, hasIdentity:false});
   assert.equal(r.candidates.length, 1);
   assert.ok(r.total <= 8);
-  assert.ok(r.notes.includes('increase-shapes-capped'));
+  assert.deepEqual(r.leadSampling, CAPPED_SAMPLE);
+  assert.ok(!r.notes.includes('increase-shapes-capped'), 'lead sampling is not a scan note');
   assert.ok(r.candidates[0].confidence < 0.10);
+  assert.equal(rank({base:0x35000n, count:3, hasIdentity:false}).leadSampling, null);
+});
+
+test('a capped lead sample leaves the confirmed-match scan complete and consistent', async () => {
+  const { InvestigationService, __investigationInternalsForTests:internals } = await import('../js/analysis/investigation-service.js');
+  for (const id of ['score', 'custom']) {
+    const evidence = fixture({base:0x35000n, count:15, hasIdentity:false});
+    const strings = Object.assign([], { complete:true });
+    const app = {
+      backend:{ gen:1 }, symbols:evidence.symbols, program:evidence.program, shapes:evidence.shapes,
+      store:{ get:() => null }, codeRegion:() => evidence.region,
+      analysisQueries:{ binaryInfo:async () => ({}) },
+    };
+    const service = new InvestigationService(app);
+    const goal = goalFor(id);
+    service.prepareGoal = async () => {
+      const context = { snapshotId:'capped', snapshot:{ snapshotId:'capped' }, strings, ...evidence, fields:null,
+        goal, binding:internals.captureAnalysisBinding(app, evidence) };
+      context.completeness = internals.completenessFor(context);
+      return Object.freeze(context);
+    };
+    const result = await service.investigate(goal, { budget:{ pinpoint:0 } });
+    assert.deepEqual(result.completeness, { complete:true, reasons:[] }, id);
+    assert.deepEqual(result.leadSampling, CAPPED_SAMPLE, id);
+    assert.deepEqual(result.ranked.leadSampling, CAPPED_SAMPLE, id);
+    const leads = result.candidates.filter(c => c.structuralOnly);
+    assert.ok(leads.length > 0 && leads.length <= 8, id);
+    for (const c of result.candidates) {
+      assert.equal(c.completeness, 'complete', id);
+      assert.deepEqual(c.missing, [], id);
+    }
+  }
 });
 
 test('explicit growth works for another entity, while a named UI distractor is excluded', () => {

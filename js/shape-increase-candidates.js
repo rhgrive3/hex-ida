@@ -1,7 +1,7 @@
 import { SHAPE } from './shapes.js';
 
-const MAX_FIELDS = 8;
-const MAX_SITES_PER_FIELD = 8;
+export const MAX_FIELDS = 8;
+export const MAX_SITES_PER_FIELD = 8;
 
 function contains(region, addr) {
   if (region?.vmAddr == null || region?.size == null) return false;
@@ -14,6 +14,11 @@ function contains(region, addr) {
  * Derive leads only from already collected RMW events, never from a plain
  * store or from the address of a queried field. Function ownership is separate
  * from knowing the end of the body, and neither proves the value's purpose.
+ *
+ * The sample is deliberately bounded (MAX_FIELDS x MAX_SITES_PER_FIELD) and
+ * `limited` reports when it dropped eligible sites. That is a property of the
+ * lead sample only: it never makes the semantic scan incomplete, and no
+ * further scanning can lift it.
  */
 export function collectIncreaseCandidates(shapes, program) {
   const candidates = new Map();
