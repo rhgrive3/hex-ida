@@ -27,6 +27,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compilerCommand } from '../../ci/compiler-cache.mjs';
 import { createExactMemo } from '../../ci/exact-memo.mjs';
+import { createLocalQualityCache, executableDigest, bytesDigest, cacheableClangText } from '../../ci/local-quality-cache.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -620,6 +621,7 @@ export function runNativeCorpus({
   nativeBin,
   chunkSize = DEFAULT_NATIVE_CHUNK_SIZE,
   chunkTimeoutMs = DEFAULT_NATIVE_CHUNK_TIMEOUT_MS,
+  localCache = null,
 }) {
   const fns = corpus.functions || [];
   const byIdx = new Map();
@@ -627,6 +629,7 @@ export function runNativeCorpus({
   const allIds=fns.map((fn,i)=>fn.idx??i);
   if(!allIds.every(Number.isSafeInteger)||new Set(allIds).size!==allIds.length)throw Error('invalid or duplicate corpus function index');
 
+  const binaryDigest=localCache?executableDigest(nativeBin):null;
   const effectiveChunkSize = Math.max(1, Math.floor(Number(chunkSize) || DEFAULT_NATIVE_CHUNK_SIZE));
   for (let offset = 0, chunkIdx = 0; offset < fns.length; offset += effectiveChunkSize, chunkIdx++) {
     const slice = fns.slice(offset, offset + effectiveChunkSize);
@@ -645,30 +648,44 @@ export function runNativeCorpus({
       tsvLines[i] = `${idx}\t${base}\t${name}\t${hex}`;
     }
     const input = `${tsvLines.join('\n')}\n`;
-    const r = spawnSync(nativeBin, [], {
-      input,
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-      timeout: chunkTimeoutMs,
-    });
-    if (r.error || (r.signal !== null && r.signal !== undefined) || r.status !== 0) {
-      const detail = r.error?.code === 'ETIMEDOUT'
-        ? `timed out after ${chunkTimeoutMs}ms`
-        : r.signal
-          ? `terminated by signal ${r.signal}`
-          : `exit ${r.status}: ${r.stderr || r.error?.message || ''}`;
-      throw new Error(
-        `Native runner failed on chunk ${chunkIdx} (items ${startPos}..${endPos}, idx ${firstFnIdx}..${lastFnIdx}): ${detail}`,
-      );
+    const expectedIds=allIds.slice(offset,offset+slice.length);
+    const parseRecords=stdout=>{
+      const expected=new Set(expectedIds),records=[];
+      for(const line of stdout.split('\n')){
+        if(!line.trim())continue;
+        const rec=JSON.parse(line);
+        if(!expected.delete(rec?.idx)||!Number.isSafeInteger(rec.status)||typeof rec.text!=='string')throw Error('unexpected, duplicate or malformed native result in chunk '+chunkIdx);
+        records.push(rec);
+      }
+      if(expected.size)throw Error('missing native results in chunk '+chunkIdx);
+      return records;
+    };
+    const key=localCache?.key('native-chunk',{binaryDigest,inputDigest:bytesDigest(input),chunkTimeoutMs,expectedIds});
+    const cached=key?localCache.read(key,stdout=>{parseRecords(stdout);return true;}):null;
+    let records;
+    if(cached!==null){
+      records=parseRecords(cached);
+    }else{
+      const r = spawnSync(nativeBin, [], {
+        input,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: chunkTimeoutMs,
+      });
+      if (r.error || (r.signal !== null && r.signal !== undefined) || r.status !== 0) {
+        const detail = r.error?.code === 'ETIMEDOUT'
+          ? `timed out after ${chunkTimeoutMs}ms`
+          : r.signal
+            ? `terminated by signal ${r.signal}`
+            : `exit ${r.status}: ${r.stderr || r.error?.message || ''}`;
+        throw new Error(
+          `Native runner failed on chunk ${chunkIdx} (items ${startPos}..${endPos}, idx ${firstFnIdx}..${lastFnIdx}): ${detail}`,
+        );
+      }
+      records=parseRecords(r.stdout);
+      if(key)localCache.write(key,r.stdout);
     }
-    const expected = new Set(allIds.slice(offset,offset+slice.length));
-    for (const line of r.stdout.split('\n')) {
-      if (!line.trim()) continue;
-      const rec = JSON.parse(line);
-      if(!expected.delete(rec?.idx)||!Number.isSafeInteger(rec.status)||typeof rec.text!=='string')throw Error('unexpected, duplicate or malformed native result in chunk '+chunkIdx);
-      byIdx.set(rec.idx, rec);
-    }
-    if(expected.size)throw Error('missing native results in chunk '+chunkIdx);
+    for(const rec of records)byIdx.set(rec.idx,rec);
   }
   return byIdx;
 }
@@ -759,6 +776,9 @@ export async function measureCorpus({
     computedCorpusSha256 = crypto.createHash('sha256').update(`${JSON.stringify(loadedCorpus)}\n`).digest('hex');
   }
   const fns = loadedCorpus.functions || [];
+  const localCache=process.env.HEX_CI_QUALITY_CACHE_DIR?createLocalQualityCache({
+    root:process.env.HEX_CI_QUALITY_CACHE_DIR,scope:process.env.HEX_CI_QUALITY_CACHE_SCOPE,
+  }):null;
 
   let resultsByIdx = nativeResults;
   if (!resultsByIdx) {
@@ -774,6 +794,7 @@ export async function measureCorpus({
       nativeBin: binPath,
       chunkSize,
       chunkTimeoutMs,
+      localCache,
     });
   }
 
@@ -833,7 +854,19 @@ export async function measureCorpus({
   }
 
   if (runClang && clangJobs.length > 0) {
-    const clangEval = text => checkClangSyntaxCAsync(text, { clangBin, timeoutMs: clangTimeoutMs });
+    const clangCompilerDigest=localCache?executableDigest(clangBin):null;
+    const validClangResult=v=>v&&typeof v.ok==='boolean'&&(v.ok?v.errorKind===null:typeof v.errorKind==='string');
+    const clangEval = async text => {
+      const key=localCache&&cacheableClangText(text)?localCache.key('clang-syntax',{
+        compilerDigest:clangCompilerDigest,inputDigest:bytesDigest(CLANG_CORPUS_PRELUDE+text),
+        args:CLANG_CORPUS_ARGS,timeoutMs:clangTimeoutMs,
+      }):null;
+      const cached=key?localCache.read(key,raw=>validClangResult(JSON.parse(raw))):null;
+      if(cached!==null)return JSON.parse(cached);
+      const result=await checkClangSyntaxCAsync(text,{clangBin,timeoutMs:clangTimeoutMs});
+      if(key&&validClangResult(result))localCache.write(key,JSON.stringify(result));
+      return result;
+    };
     // Opt-in within this measurement only. The shadow job compares the entire
     // resulting report against an uncached measurement before any deployment.
     const memo = process.env.HEX_CI_MEMO_CLANG === '1' ? createExactMemo(clangEval) : null;
@@ -844,7 +877,7 @@ export async function measureCorpus({
         const jobIdx = cursor++;
         if (jobIdx >= clangJobs.length) break;
         const job = clangJobs[jobIdx];
-        const res = await (memo ? memo.run(job.text) : clangEval(job.text));
+        const res = await (memo && cacheableClangText(job.text) ? memo.run(job.text) : clangEval(job.text));
         if(functionEvidence)functionEvidence.get(job.idx).clang={ok:res.ok,errorKind:res.ok?null:(res.errorKind||'other_error')};
         const sAcc = stratumAccs.get(job.stratum);
         overallAcc.clangCheckedCount++;
@@ -863,6 +896,7 @@ export async function measureCorpus({
     if(memo)console.error('[quality shadow] '+JSON.stringify(memo.stats()));
   }
 
+  if(localCache)console.error('[quality local cache] '+JSON.stringify(localCache.stats()));
   const byStratum = {};
   for (const [sid, acc] of stratumAccs.entries()) {
     byStratum[sid] = finalizeAccumulator(acc, runClang);

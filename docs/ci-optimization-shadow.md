@@ -60,3 +60,5 @@ Shadow corpus equality includes one record per corpus function (native status, t
 WASM equivalence now consumes a producer-emitted inventory (explicit optional group presence and both binary/JS hashes); the registry planner evaluates every feasible actual runner partition, not just a hypothetical LPT recommendation. Docker recipe syntax has a preflight regression test; actual image build remains outstanding.
 
 Every inventory-enabled shadow build removes declared generated outputs before invoking the compiler and refuses a pre-existing inventory file. A successful no-op build cannot inherit reference output bytes. Default production builds do not remove outputs in advance.
+
+Actual G-RECOMPILE native chunk and Clang outcome storage is now wired behind a same-job ephemeral cache directory/scope. Keys bind executable bytes, exact input, timeout and runner environment; cached native records are parsed and coverage-checked again, corrupt entries rerun, and dynamic preprocessing text is not memoized. The cold/warm shadow job exercises the actual store. This is not a cross-job trust boundary: no result store is restored from PRs or used to admit a protected check.

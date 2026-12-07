@@ -552,6 +552,12 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ci/ci-local-quality-cache.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": ["clang"]
+    },
+    {
       "path": "tests/ci/ci-protected-run.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
