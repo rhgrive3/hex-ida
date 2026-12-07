@@ -371,6 +371,10 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   const char* base_p = p;
   uint32_t base_n = n;
   uint8_t trailing_const_before_star = 0u;
+  // Pointer depths at which a trailing `const` was stripped, right to left.
+  // Only one stripped after every `*` (left of all stars) qualifies the
+  // pointee; `char *const` is a const pointer, not a pointer to const.
+  uint8_t const_depth_mask = 0u;
   for (;;) {
     trim_span(base_p, base_n);
     for (;;) {
@@ -378,7 +382,7 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
           hex::mem_cmp(base_p + base_n - 5u, "const", 5u) == 0 &&
           (base_n == 5u || ascii_is_space(base_p[base_n - 6u]) || base_p[base_n - 6u] == '*')) {
         if (ptr_depth == 0u) trailing_const_before_star = 1u;
-        is_const_flag = 1u;
+        const_depth_mask = static_cast<uint8_t>(const_depth_mask | (1u << ptr_depth));
         base_n -= 5u;
         trim_span(base_p, base_n);
         continue;
@@ -406,6 +410,8 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
     }
     break;
   }
+
+  if ((const_depth_mask & (1u << ptr_depth)) != 0u) is_const_flag = 1u;
 
   if (ptr_depth > 0u) {
     return IrType::ptr(ptr_depth, base_p, base_n, TIL_TYPE_UNKNOWN, is_const_flag);

@@ -346,6 +346,19 @@ void test_type_lattice_and_c_parsing(void) {
   const IrType t_ptr2 = parse_c_type("const char **");
   assert(t_ptr2.kind == TypeKind::PTR && t_ptr2.ptr_depth == 2u && t_ptr2.is_const == 1u);
 
+  // A const left of every `*` qualifies the pointee; one right of a `*`
+  // qualifies that pointer level and must not make the pointee const.
+  const IrType t_east = parse_c_type("char const *");
+  assert(t_east.kind == TypeKind::PTR && t_east.ptr_depth == 1u && t_east.is_const == 1u);
+  const IrType t_cptr = parse_c_type("char *const");
+  assert(t_cptr.kind == TypeKind::PTR && t_cptr.ptr_depth == 1u && t_cptr.is_const == 0u);
+  const IrType t_cptr2 = parse_c_type("char * const *");
+  assert(t_cptr2.kind == TypeKind::PTR && t_cptr2.ptr_depth == 2u && t_cptr2.is_const == 0u);
+  const IrType t_both = parse_c_type("const char *const");
+  assert(t_both.kind == TypeKind::PTR && t_both.ptr_depth == 1u && t_both.is_const == 1u);
+  const IrType t_int_east = parse_c_type("int const");
+  assert(t_int_east.kind == TypeKind::INT_N && t_int_east.is_const == 1u);
+
   const IrType t_f32 = parse_c_type("float");
   assert(t_f32.kind == TypeKind::FLOAT && t_f32.bit_width == 32u);
 

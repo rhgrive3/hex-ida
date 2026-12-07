@@ -620,10 +620,9 @@ function fpMulAdd(rawA, rawN, rawM, negA, negProd, fmt, fpcr, exc) {
 
   const mulInvalid = (un.isInf && um.isZero) || (un.isZero && um.isInf);
   if (mulInvalid) {
+    // ARM ARM FPMulAdd: after FPProcessNaNs3, a quiet-NaN addend with an
+    // infinity times zero product still yields the default NaN (FPCR.AH=0).
     exc.flags |= HEX_EMU_FPSR.IOC;
-    if (ua0.isQnan) {
-      return fpIsDn(fpcr) ? fmt.defaultNan : ua0.bits;
-    }
     return fmt.defaultNan;
   }
 

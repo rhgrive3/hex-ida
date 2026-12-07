@@ -5304,6 +5304,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/issue-9993-review-semantic-regressions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/issue-9634-arm64-postindex-signed-hex.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"

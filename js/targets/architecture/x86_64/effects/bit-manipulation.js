@@ -243,6 +243,9 @@ function liftDoubleShift(ctx, family) {
     const rawCount = BigInt(countOperand.value) & 0xffn;
     const effectiveCount = Number(rawCount & countMask);
     if (effectiveCount === 0) {
+      // Flags are unchanged, but a 32-bit register destination is still
+      // written: the upper half of the 64-bit register is zeroed.
+      if (destOperand.type === 'register' && width === 32) ctx.writeRegister(destOperand, destValue);
       return ctx.finish({
         family: destOperand.type === 'memory' ? 'memory' : 'integer',
         possibleFaults: faults,
