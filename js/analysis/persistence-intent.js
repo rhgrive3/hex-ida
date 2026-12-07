@@ -31,6 +31,8 @@ function normalizeStructuralText(text) {
   return maskQuotedNames(text).replace(/\u2019/g, "'");
 }
 
+const NEGATED_PARENTHETICAL_RE = new RegExp(`(\\b${NEGATED_AUX.source})\\s*,[^,;\\n]{1,40},`, 'gi');
+
 /** @param {string} text */
 function hasAffirmativeRestore(text) {
   if (!ARTIFACT.test(text)) return false;
@@ -49,14 +51,17 @@ function hasAffirmativeRestore(text) {
       main = main.slice(0, trailingConditional.index);
     }
   }
-  const withoutParentheticals = main.replace(/,[^,;\n]{1,40},/g, ' ');
-  const clauses = withoutParentheticals.split(/[;,]+|\b(?:but|yet|however|whereas)\b/i);
-  for (const clause of clauses) {
-    if (NEGATED_INPUT.test(clause.replace(/\uFFFC/g, ' '))) continue;
-    const action = INPUT.exec(clause);
-    if (!action) continue;
-    const presentation = PRESENTATION_REQUEST.exec(clause);
-    if (!presentation || presentation.index > action.index) return true;
+  const normalizedNegations = main.replace(NEGATED_PARENTHETICAL_RE, '$1 ');
+  const majorClauses = normalizedNegations.split(/;+|\b(?:but|yet|however|whereas)\b/i);
+  for (const major of majorClauses) {
+    const subClauses = major.split(/,(?!\s*(?:or|and|then)\b)/i);
+    for (const clause of subClauses) {
+      if (NEGATED_INPUT.test(clause.replace(/\uFFFC/g, ' '))) continue;
+      const action = INPUT.exec(clause);
+      if (!action) continue;
+      const presentation = PRESENTATION_REQUEST.exec(clause);
+      if (!presentation || presentation.index > action.index) return true;
+    }
   }
   return false;
 }

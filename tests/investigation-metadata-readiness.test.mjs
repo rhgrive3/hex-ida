@@ -293,6 +293,50 @@ test('resumed string search only replaces clipped prefix in the same mapped regi
   assert.ok(out.some(row => row.region === regionB && row.addr === regionB.vmAddr + 35n && row.text === 'calib'));
 });
 
+test('transient read failure retries resumed window with overlap and persistent failure surfaces uncovered interval', async () => {
+  const map = region(0x10000n, 0x400n, 128, '.rodata');
+  const literal = 'calibration receipt';
+  const buf = new Uint8Array(128);
+  buf.set(Buffer.from(literal), 35);
+  const coverage = new Map([[map, 40n]]);
+  let attempts = 0;
+  const recovered = await searchInvestigationStrings({
+    goal: compileGoal('"calibration receipt"').goal,
+    rows: [],
+    regions: [map],
+    covered: coverage,
+    checkCurrent() {},
+    read: async (addr, length) => {
+      attempts++;
+      if (attempts === 1) throw new Error('transient read error');
+      const from = Number(addr - map.vmAddr);
+      return { fileOffset: map.fileOffset + BigInt(from), bytes: buf.slice(from, from + length) };
+    },
+  });
+  assert.equal(attempts, 2);
+  assert.ok(recovered.some(row => row.addr === map.vmAddr + 35n && row.text === literal));
+  assert.equal(recovered.queryCoverage.readFailures, 1);
+  assert.equal(recovered.queryCoverage.uncoveredIntervals.length, 0);
+
+  let persistentAttempts = 0;
+  const failed = await searchInvestigationStrings({
+    goal: compileGoal('"calibration receipt"').goal,
+    rows: [],
+    regions: [map],
+    covered: new Map([[map, 40n]]),
+    checkCurrent() {},
+    read: async () => {
+      persistentAttempts++;
+      throw new Error('persistent read error');
+    },
+  });
+  assert.equal(persistentAttempts, 2);
+  assert.equal(failed.queryCoverage.readFailures, 2);
+  assert.equal(failed.queryCoverage.uncoveredIntervals.length, 1);
+  assert.equal(failed.queryCoverage.uncoveredIntervals[0].begin, 40n);
+  assert.equal(failed.queryCoverage.uncoveredIntervals[0].end, 128n);
+});
+
 
 test('pin identity distinguishes same text preset and free-form compiled goals', () => {
   const phrase = 'where cooldown is checked';

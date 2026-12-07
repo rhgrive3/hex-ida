@@ -515,4 +515,30 @@ test('groupSites + shared validator preserve multi-site function membership and 
   });
   assert.equal(matched.verdict, 'ambiguous');
   assert.equal(unrelated.verdict, null);
+
+  const laterPin = {
+    kind: 'location',
+    verdict: 'ambiguous',
+    top: {
+      kind: 'location',
+      sites: [
+        { addr: 0x1000n, first: 0x1004n, addrs: [0x1004n, 0x1014n] },
+        { addr: 0x2000n, first: 0x2004n, addrs: [0x2004n] },
+      ],
+      shapeSites: [0x1014n],
+    },
+  };
+  const rows = [
+    { text: 'fn_entry:', addr: 0x1000n },
+    { text: 'ldr w0, [x1]', addr: 0x1004n },
+    { text: 'str w0, [x1]', addr: 0x1014n },
+  ];
+  assert.deepEqual(
+    findGoalHighlightLines(rows, { pinpoint: laterPin, functionAddr: 0x1000n }),
+    [2],
+  );
+  assert.deepEqual(
+    findGoalHighlightLines([{ text: 'other:', addr: 0x2000n }, { text: 'str w0, [x1]', addr: 0x2004n }], { pinpoint: laterPin, functionAddr: 0x2000n }),
+    [],
+  );
 });

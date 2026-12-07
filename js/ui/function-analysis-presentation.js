@@ -1207,7 +1207,15 @@ export function findGoalHighlightLines(pseudocode, context = {}) {
     for (const item of list) {
       if (item && typeof item === 'object') {
         if (!siteMatchesShapeSet(item, shapeSet)) continue;
-        addAddr(item.addr ?? item.address ?? item.first);
+        if (shapeSet) {
+          const candidates = [item.addr, item.address, item.first, ...(Array.isArray(item.addrs) ? item.addrs : [])];
+          for (const candidateAddr of candidates) {
+            const bi = normalizeAddressBigInt(candidateAddr);
+            if (bi != null && shapeSet.has(bi)) targetAddrs.add(bi);
+          }
+        } else {
+          addAddr(item.addr ?? item.address ?? item.first);
+        }
       } else {
         const bi = normalizeAddressBigInt(item);
         if (bi != null && (!shapeSet || shapeSet.has(bi))) targetAddrs.add(bi);

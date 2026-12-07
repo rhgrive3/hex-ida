@@ -514,7 +514,12 @@ test('restore exclusions require an affirmative main clause and preserve resourc
   ["Restore the backup, but don\u2019t reload it", true, "Restore the backup,"],
   ["Don\u2019t restore the backup", false, null],
   ["Do not save but restore the backup", true, null],
-  ["Do not restore the backup, but save the log", false, null]
+  ["Do not restore the backup, but save the log", false, null],
+  ["Copy the file, restore the backup, then validate", true, null],
+  ["Don\u2019t, in production, restore the backup", false, null],
+  ["Read the save file, restore the player state, and continue the game", true, null],
+  ["Do not restore the backup, or load the save file", false, null],
+  ["Show where the game validates the save file, then loads the saved settings", false, null]
 ]) {
     assert.equal(asksToRestore(phrase), expected, phrase);
     assert.equal(compileGoal(phrase).action === 'restore', expected, phrase);

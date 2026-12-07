@@ -10,6 +10,7 @@ const OVERLAP = MAX_TEXT * 4 + 4;
 const MAX_HITS = 384;
 const MAX_READS = 128;
 const MAX_SAME_TEXT = 4;
+const MAX_WINDOW_RETRIES = 1;
 
 function toInteger(value) {
   if (typeof value === 'bigint') return value >= 0n ? value : null;
@@ -54,6 +55,7 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
   let examinedBytes = 0;
   let hitsCapped = false;
   let readFailures = 0;
+  const uncoveredIntervals = [];
   const retain = () => {
     ranked.sort((a, b) => b.score - a.score || a.row.text.length - b.row.text.length
       || (a.row.addr < b.row.addr ? -1 : a.row.addr > b.row.addr ? 1 : 0));
@@ -90,8 +92,6 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       remainingReads--;
       const begin = target.pos;
       const windowStart = target.resumed ? left : begin;
-      target.pos = end;
-      target.resumed = false;
       let result;
       try { result = await read(target.start + left, length); }
       catch (error) {
@@ -103,8 +103,24 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       if (!(bytes instanceof Uint8Array) || bytes.length !== length
         || toInteger(result.fileOffset) !== target.offset + left) {
         readFailures++;
+        target.windowFailures = (target.windowFailures || 0) + 1;
+        if (target.windowFailures > MAX_WINDOW_RETRIES || remaining <= 0 || remainingReads <= 0) {
+          uncoveredIntervals.push(Object.freeze({
+            region: target.region,
+            vmAddr: target.start + begin,
+            fileOffset: target.offset + begin,
+            begin,
+            end,
+          }));
+          target.pos = end;
+          target.resumed = false;
+          target.windowFailures = 0;
+        }
         continue;
       }
+      target.pos = end;
+      target.resumed = false;
+      target.windowFailures = 0;
       examinedBytes += length;
       const start = target.start + left;
       // The decoder uses the existing UTF-8/UTF-16 literal rules. The bound on
@@ -158,6 +174,7 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
   }
   Object.defineProperty(result, 'queryCoverage', { value:Object.freeze({
     examinedBytes, matches:ranked.length, hitsCapped, readFailures,
+    uncoveredIntervals: Object.freeze(uncoveredIntervals),
     budgetReached:targets.some(target => target.pos < target.size),
     readBudgetExhausted:remainingReads === 0,
   }), enumerable:false });
