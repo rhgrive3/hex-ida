@@ -323,10 +323,13 @@ async function checkVirtualListResize(page, prefix) {
         await settleLayout();
         const viewportBottom = list.root.getBoundingClientRect().top + list.root.clientTop + list.root.clientHeight;
         const rowBottom = list.window.lastElementChild.getBoundingClientRect().bottom;
+        const scrollPreserved = length * 64 <= 1_000_000
+          ? list.root.scrollTop === beforeScroll && beforeScroll > 0
+          : Math.abs(list.root.scrollTop - beforeScroll) <= 2 && list.root.scrollTop > 0;
         results.push({
           length,
           gap: Math.max(0, viewportBottom - rowBottom),
-          scrollPreserved: list.root.scrollTop === beforeScroll && beforeScroll > 0,
+          scrollPreserved,
           mountedRows: list.window.childElementCount,
         });
       } finally {

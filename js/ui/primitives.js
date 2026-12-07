@@ -511,6 +511,13 @@ function sourceItem(value, index) {
  */
 const MAX_SPACER_HEIGHT = 1_000_000;
 
+function cappedMetrics(length, rowHeight, height, spacerHeight = MAX_SPACER_HEIGHT) {
+  return {
+    maxScroll: Math.max(0, spacerHeight - height),
+    maxVirtualRow: Math.max(0, length - height / rowHeight),
+  };
+}
+
 export class VirtualList {
   constructor({ items = [], rowHeight = 60, overscan = 6, renderRow, ariaLabel = isJa() ? '一覧' : 'List' } = {}) {
     this.items = items;
@@ -532,10 +539,26 @@ export class VirtualList {
     // The viewport can grow (e.g. after rotation) without a scroll event.
     this.resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
       if (this.resizeObserver && this.root.isConnected && this.root.clientHeight !== this._renderedHeight) {
+        this._syncScrollForResize(this._renderedHeight, this.root.clientHeight);
         this.render();
       }
     }) : null;
     this.resizeObserver?.observe(this.root);
+  }
+
+  _syncScrollForResize(prevHeight, nextHeight) {
+    if (!(prevHeight > 0) || !(nextHeight > 0) || prevHeight === nextHeight) return;
+    const length = sourceLength(this.items);
+    const totalHeight = length * this.rowHeight;
+    if (Number.isFinite(totalHeight) && totalHeight <= MAX_SPACER_HEIGHT) return;
+    const prev = cappedMetrics(length, this.rowHeight, prevHeight);
+    const next = cappedMetrics(length, this.rowHeight, nextHeight);
+    const rawScrollTop = Number(this.root.scrollTop);
+    const prevScrollTop = Number.isFinite(rawScrollTop) ? Math.max(0, Math.min(prev.maxScroll, rawScrollTop)) : 0;
+    const prevRatio = prev.maxScroll > 0 ? prevScrollTop / prev.maxScroll : 0;
+    const anchorRow = prevRatio * prev.maxVirtualRow;
+    const clampedRow = Math.min(next.maxVirtualRow, Math.max(0, anchorRow));
+    this.root.scrollTop = next.maxVirtualRow > 0 ? (clampedRow / next.maxVirtualRow) * next.maxScroll : 0;
   }
 
   setItems(items) {
@@ -578,9 +601,8 @@ export class VirtualList {
     let translateY;
     let offsetInRow = 0;
     if (!Number.isFinite(totalHeight) || totalHeight > MAX_SPACER_HEIGHT) {
+      const { maxVirtualRow } = cappedMetrics(length, this.rowHeight, height, spacerHeight);
       const ratio = maxScroll > 0 ? scrollTop / maxScroll : 0;
-      const visibleRows = height / this.rowHeight;
-      const maxVirtualRow = Math.max(0, length - visibleRows);
       const virtualRow = ratio * maxVirtualRow;
       const rawFirst = length > 0 ? Math.min(length - 1, Math.max(0, Math.floor(virtualRow))) : 0;
       offsetInRow = (virtualRow - rawFirst) * this.rowHeight;
