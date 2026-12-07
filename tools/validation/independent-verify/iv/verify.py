@@ -404,6 +404,11 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
     if any(configs[c].get("unknownProtoArgDiffs") for c in built):
         report["reason"] = "call arguments differ for a callee with unknown prototype"
         return "abi-ambiguous"
+    missing = [cfg for cfg in opts.configs if cfg not in built]
+    if missing:
+        # Matching evidence from a subset is not agreement across requested regimes.
+        report["reason"] = "config-not-tested:" + ",".join(missing)
+        return "inconclusive"
     if any(configs[c].get("nanPayloadOnly") for c in built):
         return "pass-modulo-nan-payload"
     return "pass"

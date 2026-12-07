@@ -59,3 +59,13 @@ test('independent verifier self-test (identity, mutants, fixtures, lifter, SMT)'
     fs.rmSync(out, { recursive: true, force: true });
   }
 });
+
+test('independent verifier requires all requested regimes for a pass', () => {
+  const probe = spawnSync('python3', ['-B', '-c', "from iv.verify import Options, _verdict\n\ndef verdict(configs, requested=Options().configs, *, ordering=False):\n    report = {\"abiContract\": {\"hard\": []}, \"ordering\": {\"weakened\": ordering}}\n    result = _verdict(report, configs, {}, True, None, {},\n                      Options(configs=requested), None, None, None)\n    return result, report.get(\"reason\")\n\nmatch = {\"build\": \"ok\", \"mismatches\": 0}\nnan_only = {**match, \"nanPayloadOnly\": 1}\nfailed = {\"build\": \"compile\"}\nall_match = dict.fromkeys(Options().configs, match)\npartial = {**all_match, \"O2sem\": failed, \"O2ub\": failed}\nchecks = [\n    (verdict(all_match), (\"pass\", None)),\n    (verdict(partial), (\"inconclusive\", \"config-not-tested:O2sem,O2ub\")),\n    (verdict({\"O2ub\": match}), (\"inconclusive\", \"config-not-tested:O0,O2sem\")),\n    (verdict({\"O2sem\": match}, (\"O2sem\",)), (\"pass\", None)),\n    (verdict({**all_match, \"O0\": nan_only}), (\"pass-modulo-nan-payload\", None)),\n    (verdict({**partial, \"O0\": nan_only}), (\"inconclusive\", \"config-not-tested:O2sem,O2ub\")),\n    (verdict(partial, ordering=True), (\"ordering-weakened\", None)),\n    (verdict(dict.fromkeys(Options().configs, failed)), (\"not-recompilable\", None)),\n]\nfor got, expected in checks:\n    if got != expected:\n        raise AssertionError(f\"{got!r} != {expected!r}\")\n"], {
+    cwd: TOOL,
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+});
