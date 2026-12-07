@@ -546,6 +546,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ci/ci-protected-run.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ci/ci-signed-receipt.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

@@ -11,6 +11,7 @@ workflow identity and independent artifact verification are deployed and tested.
 - verify-receipt: Ed25519 verification against a pinned protected issuer, signed whole-receipt binding,
   result-byte SHA-256 and independent observed-run status. Key provisioning, protected signer and
   GitHub run observer deployment are not included in this candidate.
+- observe-protected-run: read-only API contract for exact main push workflow, run attempt, artifact, revocation and recheck. The API transport, protected policy provisioning and verified artifact download remain deployment work.
 - input-manifest: hashes real checkout bytes, validates Git object identity, tracks path and mode,
   rejects dirty, unresolved LFS, symlink/gitlink and untracked input roots. Caller must establish
   complete closure, immutable execution environment and actual external input digests.
