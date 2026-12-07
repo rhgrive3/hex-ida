@@ -675,7 +675,30 @@ static void test_empty_if_blocks_eliminated_and_side_effects_preserved() {
   }
 }
 
+static void test_fallback_same_target_effectful_condition() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  CExpr* tick = b.make_call("tick", nullptr, 0u, CType::i(32u), 0xc000ULL, 0u);
+  CExpr* ret = b.make_const_int(0ULL, CType::i(32u));
+  StructurerBlock blocks[] = {
+      {0u, 0xc000ULL, 0xc004ULL, nullptr, 0u, TERM_COND_FLAG, tick, nullptr, 1, 1},
+      {1u, 0xc004ULL, 0xc008ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 2, -1},
+      {2u, 0xc008ULL, 0xc00cULL, nullptr, 0u, TERM_RET, nullptr, ret, -1, -1},
+  };
+  StructurerOptions opts{};
+  opts.max_work_steps = 1u;
+  const StructurerResult sr = structure_cfg(b, {blocks, 3u, 0u}, opts);
+  assert(sr.ok && sr.degraded_to_goto);
+  const CPrintResult pr = print_c_stmt(arena, sr.root_block);
+  assert(pr.ok && contains(pr.text, "tick()"));
+  const char* first = std::strstr(pr.text, "tick()");
+  assert(std::strstr(first + 6, "tick()") == nullptr);
+}
+
 int main() {
+  test_fallback_same_target_effectful_condition();
   test_if_else_and_single_branch();
   test_while_with_break_and_continue();
   test_do_while_loop();

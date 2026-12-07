@@ -148,3 +148,15 @@ test('Explorer resolves exact symbol before synthetic address independently of p
   assert.equal(page.length,0);
   assert.deepEqual(page.queryPage,{offset:1,limit:1,returned:0,total:1,next:null});
 });
+
+test('default CFG budget accepts medium linear dominance chains', async () => {
+  const {createSemanticCfg, analyzeSemanticDominance}=await import('../js/semantics/cfg/index.js');
+  for (const n of [2200,2800]) {
+    const cfg=createSemanticCfg({functionId:'linear',entryBlockId:'b0',blocks:Array.from({length:n},(_,k)=>({
+      id:'b'+k,successors:k+1<n?[{to:'b'+(k+1),kind:'fallthrough'}]:[]
+    }))});
+    const d=analyzeSemanticDominance(cfg);
+    assert.equal(d.immediateDominators['b'+(n-1)],'b'+(n-2));
+    assert.equal(d.dominators['b'+(n-1)].length,n);
+  }
+});

@@ -527,6 +527,11 @@ test('signature producer and matcher use the same architecture, mode and version
   assert.notEqual(computeSignatureWindowCRC(x64,HEXSIG_ARCH_X86_64,1,32,41),computeSignatureWindowCRC(x64,HEXSIG_ARCH_X86_64,2,32,41));
   const xs = extractHexSig(x64,x8664HexSigNormalizer,{normalizerVersion:2,tailOffset:32,tailLen:41});
   assert.equal(xs.crc16,computeSignatureWindowCRC(x64,HEXSIG_ARCH_X86_64,2,32,41));
+  const xentry={...xs,symbolName:'continuous_x64',baseConfidence:900,minFuncLen:x64.length};
+  const xindex=new HexSigIndex(decodeHsig1Pack(encodeHsig1Pack({entries:[xentry]})).entries);
+  assert.equal(xindex.match(buildHexSigMatchQuery(x64,HEXSIG_ARCH_X86_64)).exactPatternMatch,true);
+  assert.equal(await ensureHexSigWasmReady(),true);
+  assert.equal(xindex.matchWasm(x64,HEXSIG_ARCH_X86_64)?.symbolName,'continuous_x64');
   const arm = wordsToBytes([...Array(8).fill(0xd503201f),0x10000014,0xf9400681]);
   for (const version of [1,2]) {
     const legacy=computeSignatureWindowCRC(arm,HEXSIG_ARCH_ARM64,version,32,8,'legacy');

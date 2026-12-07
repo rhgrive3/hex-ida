@@ -3205,7 +3205,7 @@ static void test_deep_diamond_cexpr_dag_no_hang() {
   CHECK(pr.text_len > 0u);
 }
 
-static void test_reused_dead_slot_clears_stale_type_map() {
+static void test_reused_dead_slot_clears_stale_type_map(bool compact) {
   MiniIrBuilder b;
   b.cur_block = 0u;
   const uint64_t addr = 0x20000ULL;
@@ -3241,6 +3241,20 @@ static void test_reused_dead_slot_clears_stale_type_map() {
   tmap.value_count = b.count;
   tmap.types = type_arr;
   tmap.sources = src_arr;
+  IrType chunks[IrTypeMap::kChunkSize]{};
+  IrType* chunk_ptrs[] = {chunks};
+  uint32_t compact_ids[16]{};
+  if (compact) {
+    for (uint32_t i = 0u; i < 16u; ++i) {
+      chunks[i] = type_arr[i];
+      compact_ids[i] = i;
+    }
+    tmap.types = nullptr;
+    tmap.compact_ids = compact_ids;
+    tmap.type_chunks = chunk_ptrs;
+    tmap.unique_count = 16u;
+    tmap.chunk_cap = 1u;
+  }
 
   uint32_t count = b.count;
   static uint8_t buf[512 * 1024];
@@ -3314,7 +3328,8 @@ int main() {
   test_vec128_wide_consumers_positive_and_fail_closed();
   test_call_ret_vec128_and_hva_positive_and_fail_closed();
   test_deep_diamond_cexpr_dag_no_hang();
-  test_reused_dead_slot_clears_stale_type_map();
+  test_reused_dead_slot_clears_stale_type_map(false);
+  test_reused_dead_slot_clears_stale_type_map(true);
   std::printf("[PASS] test_ir_c_backend_native (%u checks)\n", g_checks);
   return 0;
 }

@@ -265,6 +265,23 @@ static void test_magic_division_and_modulo() {
     CHECK(md_tbl[rem].matched && md_tbl[rem].is_modulo && md_tbl[rem].divisor == 10ULL);
   }
 
+  // A narrow source extension must survive the division rewrite: x=256
+  // gives 0, not 85. The original dividend is the low byte, not all W0.
+  const uint32_t narrow_widths[] = {8u, 16u};
+  for (const uint32_t narrow : narrow_widths) {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t xz = b.add(OP_ZEXT, 64u, x, kNoVal, kNoVal, narrow);
+    const uint32_t m = b.konst(0xAAAAAAABULL, 64u);
+    const uint32_t prod = b.add(OP_MUL, 64u, xz, m);
+    const uint32_t sh = b.konst(33ULL, 64u);
+    const uint32_t q = b.add(OP_LSR, 64u, prod, sh);
+    MagicDivMatch md{};
+    CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+    CHECK(md.matched && !md.is_signed && !md.is_modulo && md.width == 32u);
+    CHECK(md.dividend == xz && md.divisor == 3ULL);
+  }
+
   // 3b. Unsigned 32-bit add-fixup x / 7: M = 0x24924925, t = (x*M)>>32, q = (t + ((x - t) >> 1)) >> 2
   {
     IrBuilder b;
