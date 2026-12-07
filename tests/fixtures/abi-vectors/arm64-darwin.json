@@ -5,8 +5,8 @@
   "abi": {
     "id": "darwin-arm64",
     "architectureId": "arm64",
-    "semanticVersion": "1",
-    "semanticIdentity": "darwin-arm64@1",
+    "semanticVersion": "2",
+    "semanticIdentity": "darwin-arm64@2",
     "callingConventions": [
       "darwin-arm64",
       "apple-arm64",

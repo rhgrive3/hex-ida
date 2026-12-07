@@ -558,8 +558,8 @@ function classifyDarwinArm64FunctionReturn(opts = {}) {
 
 export const DARWIN_ARM64_ABI = new ABIPlugin({
   id:'darwin-arm64',
-  semanticVersion:'1',
-  semanticIdentity:'darwin-arm64@1',
+  semanticVersion:'2',
+  semanticIdentity:'darwin-arm64@2',
   architectureId:'arm64',
   platformPredicate:({ platform }) => DARWIN_PLATFORMS.has(String(platform || '').toLowerCase()),
   callingConventions:()=>Object.freeze(['darwin-arm64','apple-arm64','aapcs64']),
@@ -894,8 +894,8 @@ const DARWIN_SWIFT_CALLEE_SAVED = Object.freeze(DARWIN_CALLEE_SAVED.filter((reg)
 
 export const DARWIN_SWIFT_ARM64_ABI = new ABIPlugin({
   id:'darwin-swift-arm64',
-  semanticVersion:'1',
-  semanticIdentity:'darwin-swift-arm64@1',
+  semanticVersion:'2',
+  semanticIdentity:'darwin-swift-arm64@2',
   architectureId:'arm64',
   platformPredicate:({ platform }) => DARWIN_PLATFORMS.has(String(platform || '').toLowerCase()),
   callingConventions:()=>SWIFT_CALLING_CONVENTIONS,
