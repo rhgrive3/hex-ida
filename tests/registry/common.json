@@ -6943,12 +6943,7 @@
       "path": "tests/machine-effects/x86-long64-closure-matrix.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      }
+      "timeoutMs": 600000
     },
     {
       "path": "tests/machine-effects/x86-long64-control-denominator.test.mjs",

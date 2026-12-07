@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { forEachX86BrowserSession } from './helpers/x86-browser-effects.mjs';
 import { dispatchX86MachineEffects } from '../../js/targets/architecture/x86_64/effects/index.js';
 import { X86_LONG64_DECODER_WITNESSES } from '../../tools/validation/machine-effects/fixtures/x86-long64-decoder-witnesses.mjs';
@@ -14,6 +16,16 @@ import {
 // terminal acceptance assertions. No forged provenance, Node semantic evidence,
 // closureMatrixTerminal override, witness substitution or skipped partial row.
 const matrices=[];
+const proofPath=process.env.HEX_X86_CLOSURE_PROOF;
+const targetSha=process.env.HEX_X86_CLOSURE_TARGET_SHA;
+function publishProof(validated) {
+  if (!proofPath) return;
+  assert.match(targetSha ?? '', /^[0-9a-f]{40}$/);
+  mkdirSync(dirname(proofPath), {recursive:true});
+  writeFileSync(proofPath, JSON.stringify({
+    targetSha, validated, matrices,
+  })+'\n');
+}
 assert.equal(X86_LONG64_DECODER_WITNESSES.length,1487);
 await forEachX86BrowserSession(async ({engine,browserVersion,decodeAndLift})=>{
   const decodedRows=[];
@@ -36,7 +48,9 @@ await forEachX86BrowserSession(async ({engine,browserVersion,decodeAndLift})=>{
       instructionId:result.instructionId,origin:result.origin,mode:result.mode});
     return {ownerId,result};
   });
-  matrices.push({engine,matrix});
+  matrices.push({engine,browserVersion,matrix});
+  // Persist even a non-closed matrix, rather than losing its rows on assertion failure.
+  publishProof(false);
   // Bounded diagnostics only; all 1487 rows still participate in the gate.
   console.log(JSON.stringify({engine,browserVersion,matrixId:matrix.matrixId,totalWitnessCount:matrix.totalWitnessCount,
     exactTotal:matrix.exactTotal,partialCount:matrix.partialCount,unownedCount:matrix.unownedCount,
@@ -68,4 +82,5 @@ for(const {engine,matrix} of matrices) {
   assert.equal(matrix.blockingGapCount,0,`${engine}: no semantic closure gap may remain`);
   assert.equal(matrix.closed,true,`${engine}: long-64 witness matrix must be terminal`);
 }
+publishProof(true);
 console.log('x86 long-64 1487 semantic closure matrix: PASS (Chromium and WebKit)');
