@@ -47,6 +47,7 @@ class Program:
     extern_ptr_regs: dict = field(default_factory=dict)
     # Common immutable image intervals, shared across the proof sides.
     protected_ro: tuple = ()
+    strict_memory: bool = False  # proof mode: never narrow the original domain via model limitations
 
     def word(self, pc):
         return self.code.get(pc)
@@ -162,8 +163,13 @@ class Executor:
                 raise Unsupported(0, "memory access crosses stack boundary")
             return "heap", a
         last = a + nbytes - 1
-        st.assumptions.append(z3.And(z3.ULE(a, last),
-                                    z3.Or(z3.ULT(last, bv(STACK_LO, 64)), z3.UGE(a, bv(STACK_HI, 64)))))
+        outside = z3.And(z3.ULE(a, last),
+                         z3.Or(z3.ULT(last, bv(STACK_LO, 64)), z3.UGE(a, bv(STACK_HI, 64))))
+        if self.p.strict_memory:
+            if self.feasible(st.cond + st.assumptions + [z3.Not(outside)]):
+                raise Unsupported(0, "symbolic access may overlap private stack or wrap")
+        else:
+            st.assumptions.append(outside)
         return "heap", a
 
     def _check_immutable(self, st, a, nbytes, writing):
@@ -173,8 +179,13 @@ class Executor:
                 raise Unsupported(0, "write to immutable image")
             return
         last = a + nbytes - 1
-        for start, end in self.p.protected_ro:
-            st.assumptions.append(z3.Or(z3.ULT(last, bv(start, 64)), z3.UGE(a, bv(end, 64))))
+        constraints = [z3.Or(z3.ULT(last, bv(start, 64)), z3.UGE(a, bv(end, 64)))
+                       for start, end in self.p.protected_ro]
+        if self.p.strict_memory:
+            if constraints and self.feasible(st.cond + st.assumptions + [z3.Not(z3.And(*constraints))]):
+                raise Unsupported(0, "symbolic access may alias an immutable image")
+        else:
+            st.assumptions.extend(constraints)
 
     def load(self, st, addr, nbytes):
         kind, a = self._region(st, addr, nbytes)

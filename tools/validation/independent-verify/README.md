@@ -133,13 +133,18 @@ nothing out because the lifter itself is validated:
   `nonequivalent-unconfirmed` (never counted as a bug).
 
 **Assumptions of every `equivalent` result** (recorded in each result):
-AAPCS64 caller, default FPCR (RNE, no FZ/DN), heap pointers do not point into
-the callee's own frame, external callees are deterministic functions of
+AAPCS64 caller, default FPCR (RNE, no FZ/DN), declared pointer arguments
+lie inside the mapped arena (with the replay margins/alignment constraints),
+heap pointers do not point into the callee's own frame, external callees are deterministic functions of
 (call index, arguments, memory), read-only images have their link-time
 contents, symbolic heap accesses do not alias immutable image ranges,
 no alignment faults, store-exclusive succeeds, single thread. Unknown or
 stack-passed external ABIs and potentially escaping private frame pointers
-make the SMT result unknown; they are not proved equivalent.
+make the SMT result unknown; they are not proved equivalent. A symbolic
+access whose non-overlap with the private stack or immutable image ranges
+cannot be proved on the independently declared input domain also returns
+unknown, instead of silently dropping those inputs. These are scoped
+proofs, not proofs over arbitrary pointer addresses.
 Loops are explored up to a visit bound; a path that hits a bound makes the
 result `unknown`, so `equivalent` means *all* paths were explored completely.
 

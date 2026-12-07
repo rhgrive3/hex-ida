@@ -287,3 +287,10 @@ test('adversarial symbolic frame escapes, immutable aliasing and legal bool doma
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
 });
+
+
+test('adversarial original dynamic stack access cannot shrink the proof domain', () => {
+  const probe = spawnSync('python3', ['-B', '-c', "import z3\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom iv import abi\nfrom iv.subject import build_from_asm\nfrom iv.smt import equiv,symex,validate\nfrom iv.smt.a64 import Unsupported\nwith TemporaryDirectory() as d:\n    root=Path(d)\n    asm=\"cmp x0,#8\\nb.hs 1f\\nsub sp,sp,#16\\nadd x1,sp,x0\\nstrb wzr,[x1]\\nadd sp,sp,#16\\nmov x0,#1\\nret\\n1: mov x0,#0\\nret\"\n    orig=build_from_asm(\"dynamic_stack\",asm,abi.Proto(\"u64\",[\"u64\"]),root/\"orig\")\n    dec=build_from_asm(\"wrong\",\"mov x0,#0\\nret\",orig.proto,root/\"dec\")\n    def prog(sub,strict):\n        return symex.Program(sub.id,{sub.entry+4*i:w for i,w in enumerate(sub.words)},[],0,0,32,sub.entry,strict_memory=strict)\n    out=equiv.check(orig,prog(orig,True),prog(dec,True),set(validate.CLASSES))\n    assert out[\"kind\"]==\"unknown\" and \"symbolic access\" in str(out.get(\"detail\")),out\n    # A regular pointer argument within the independently bounded arena\n    # can still support a normal equivalence proof.\n    src=build_from_asm(\"load\",\"ldr x0,[x0,#8]\\nret\",abi.Proto(\"u64\",[\"ptr\"]),root/\"load\")\n    out=equiv.check(src,prog(src,True),prog(src,True),set(validate.CLASSES))\n    assert out[\"kind\"]==\"equivalent\",out\nprog=symex.Program(\"test\",{},[(0x1000,b\"abcd\")],0,0,32,0x1000,protected_ro=((0x1000,0x1004),),strict_memory=True)\nex=symex.Executor(prog,\"test\")\ns=symex.initial_state(prog,\"test\")\naddr=z3.BitVecVal(0x1000,64)+z3.ZeroExt(62,z3.Extract(1,0,s.x[0]))\ntry:ex.load(s,addr,1)\nexcept Unsupported:pass\nelse:raise AssertionError(\"symbolic immutable alias was silently excluded\")\n"], { cwd: TOOL, encoding: 'utf8', timeout: 60_000 });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+});

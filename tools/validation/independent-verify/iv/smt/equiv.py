@@ -93,12 +93,12 @@ def programs_for(subject, orig_elf_path, dec_exe_path, dut_name):
     extern_ptr_regs = _external_pointer_regs(subject)
     n = len(subject.externs)
     po = symex.Program("orig", _code_map(orig), orig_ro, tc.EXT_BASE, n, tc.EXT_STRIDE, subject.entry,
-                       extern_ptr_regs, protected)
+                       extern_ptr_regs, protected, strict_memory=True)
     sym = exe.symbol(dut_name)
     if sym is None:
         raise KeyError(f"{dut_name} not in recompiled executable")
     pd = symex.Program("dec", _code_map(exe), dec_ro + orig_ro, tc.EXT_BASE, n, tc.EXT_STRIDE,
-                       sym.value, extern_ptr_regs, protected)
+                       sym.value, extern_ptr_regs, protected, strict_memory=True)
     return po, pd
 
 
@@ -160,24 +160,17 @@ def _ret_obs(st, proto):
 
 
 def _shared_abi_constraints(subject):
-    constraints = []
-    for i, f, r in subject.proto.assign():
-        if f != "x":
-            continue
-        x = z3.BitVec(f"in_x{r}", 64)
-        t = subject.proto.params[i]
-        if t == "ptr":
-            constraints.append(z3.Or(z3.ULT(x, z3.BitVecVal(symex.STACK_LO, 64)),
-                                     z3.UGE(x, z3.BitVecVal(symex.STACK_HI, 64))))
-        elif t == "bool":
-            constraints.append(z3.ULE(z3.Extract(7, 0, x), z3.BitVecVal(1, 8)))
-    return constraints
+    # Independently declared input domain, shared by both sides BEFORE any
+    # execution. The corpus only allocates pointer arguments in this arena.
+    # Model-specific restrictions must not silently eliminate a legal input.
+    return replay.pointer_constraints(subject)
 
 
 def check(subject, po, pd, validated_classes, timeout_s=20, max_visits=70, max_steps=6000, replayer=None):
     t0 = time.time()
     res = {"kind": "unknown", "assumptions": ["aapcs64-caller", "default-fpcr", "heap-not-in-callee-frame",
                                               "deterministic-externals", "ro-images-at-link-contents",
+                                              "pointer-arguments-in-mapped-arena",
                                               "symbolic-memory-disjoint-from-immutable-images",
                                               "no-alignment-faults", "store-exclusive-succeeds",
                                               "single-threaded"]}
