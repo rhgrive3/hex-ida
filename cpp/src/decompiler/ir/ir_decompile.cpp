@@ -336,207 +336,8 @@ static uint32_t cstr_len_bounded(const char* s, uint32_t cap) {
 // A sibling branch has no local RET/SSA result, but it forwards the
 // callee's return registers. Recover that shape only from a known ABI,
 // not from pre-branch x0, from the branch encoding, or from a symbol name.
-enum KnownRuntimeKind : uint8_t {
-  KR_VOID = 0u,
-  KR_PTR = 1u,
-  KR_I32 = 2u,
-  KR_U32 = 3u,
-  KR_U64 = 4u,
-};
-
-static hex::abi::TypeDesc make_known_runtime_type(KnownRuntimeKind k) {
-  hex::abi::TypeDesc t{};
-  switch (k) {
-    case KR_VOID:
-      t.type_name = "void";
-      t.is_void = true;
-      break;
-    case KR_PTR:
-      t.type_name = "void *";
-      t.bits = 64u;
-      t.bytes = 8u;
-      t.is_pointer = hex::abi::TriBool::TRUE_VAL;
-      break;
-    case KR_I32:
-      t.type_name = "int";
-      t.bits = 32u;
-      t.bytes = 4u;
-      t.is_signed = hex::abi::TriBool::TRUE_VAL;
-      break;
-    case KR_U32:
-      t.type_name = "uint32_t";
-      t.bits = 32u;
-      t.bytes = 4u;
-      t.is_signed = hex::abi::TriBool::FALSE_VAL;
-      break;
-    case KR_U64:
-      t.type_name = "uint64_t";
-      t.bits = 64u;
-      t.bytes = 8u;
-      t.is_signed = hex::abi::TriBool::FALSE_VAL;
-      break;
-  }
-  return t;
-}
-
-static bool resolve_known_runtime_proto(const char* sym,
-                                        uint32_t len,
-                                        hex::abi::CallPrototype* out,
-                                        hex::abi::TypeDesc* arg_buf,
-                                        uint32_t max_args) {
-  if (!sym || sym[0] == '\0' || !out) return false;
-  uint32_t n = 0u;
-  if (len > 0u) {
-    while (n < len && sym[n] != '\0') ++n;
-  } else {
-    while (n < kIrSymbolCap && sym[n] != '\0') ++n;
-  }
-  uint32_t start = 0u;
-  auto has_pfx = [&](const char* pfx, uint32_t plen) -> bool {
-    if (start + plen > n) return false;
-    for (uint32_t i = 0u; i < plen; ++i) {
-      if (sym[start + i] != pfx[i]) return false;
-    }
-    return true;
-  };
-  if (has_pfx("sym.imp.", 8u)) start += 8u;
-  else if (has_pfx("imp.", 4u)) start += 4u;
-  else if (has_pfx("plt.", 4u)) start += 4u;
-  else if (has_pfx("__imp_", 6u)) start += 6u;
-  else if (has_pfx("j_", 2u)) start += 2u;
-
-  uint32_t end = start;
-  while (end < n && sym[end] != '@') ++end;
-
-  auto fill = [&](uint8_t argc, const KnownRuntimeKind* args, KnownRuntimeKind ret) -> bool {
-    if (argc > max_args || (argc > 0u && !arg_buf)) return false;
-    *out = hex::abi::CallPrototype{};
-    out->has_args = true;
-    out->arg_count = argc;
-    out->variadic = false;
-    out->fixed_param_count = -1;
-    for (uint8_t i = 0u; i < argc; ++i) {
-      arg_buf[i] = make_known_runtime_type(args[i]);
-    }
-    out->args = (argc > 0u) ? arg_buf : nullptr;
-    out->has_return = true;
-    out->ret = make_known_runtime_type(ret);
-    out->caller_inferred = false;
-    return true;
-  };
-
-  // Check _Exit / __Exit before stripping underscores so plain "Exit" never matches.
-  if ((end - start == 5u && sym[start] == '_' && sym[start + 1u] == 'E' &&
-       sym[start + 2u] == 'x' && sym[start + 3u] == 'i' && sym[start + 4u] == 't') ||
-      (end - start == 6u && sym[start] == '_' && sym[start + 1u] == '_' &&
-       sym[start + 2u] == 'E' && sym[start + 3u] == 'x' &&
-       sym[start + 4u] == 'i' && sym[start + 5u] == 't')) {
-    const KnownRuntimeKind a[1] = {KR_I32};
-    return fill(1u, a, KR_VOID);
-  }
-
-  while (start < end && sym[start] == '_') ++start;
-  const uint32_t slen = end - start;
-  if (slen == 0u) return false;
-
-  struct KnownRuntimeEntry {
-    const char* name;
-    uint8_t argc;
-    KnownRuntimeKind ret;
-    KnownRuntimeKind args[4];
-  };
-  static const KnownRuntimeEntry kTable[] = {
-      // Standard non-variadic noreturn runtimes
-      {"stack_chk_fail", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
-      {"chk_fail", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
-      {"abort", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
-      {"Unwind_Resume", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"assert_rtn", 4u, KR_VOID, {KR_PTR, KR_PTR, KR_I32, KR_PTR}},
-      {"assert_fail", 4u, KR_VOID, {KR_PTR, KR_PTR, KR_U32, KR_PTR}},
-      {"exit", 1u, KR_VOID, {KR_I32, KR_VOID, KR_VOID, KR_VOID}},
-      {"quick_exit", 1u, KR_VOID, {KR_I32, KR_VOID, KR_VOID, KR_VOID}},
-      {"thrd_exit", 1u, KR_VOID, {KR_I32, KR_VOID, KR_VOID, KR_VOID}},
-      {"pthread_exit", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"cxa_throw", 3u, KR_VOID, {KR_PTR, KR_PTR, KR_PTR, KR_VOID}},
-      {"cxa_rethrow", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
-      {"cxa_pure_virtual", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
-      {"cxa_deleted_virtual", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
-      {"cxa_bad_cast", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
-      {"cxa_bad_typeid", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
-      {"cxa_throw_bad_array_new_length", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
-      {"ZSt9terminatev", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
-      {"objc_exception_throw", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"objc_exception_rethrow", 0u, KR_VOID, {KR_VOID, KR_VOID, KR_VOID, KR_VOID}},
-      // Standard fixed-ABI ObjC / C / C++ memory & ARC runtimes
-      {"objc_release", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"objc_destroyWeak", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"objc_storeStrong", 2u, KR_VOID, {KR_PTR, KR_PTR, KR_VOID, KR_VOID}},
-      {"objc_copyWeak", 2u, KR_VOID, {KR_PTR, KR_PTR, KR_VOID, KR_VOID}},
-      {"objc_moveWeak", 2u, KR_VOID, {KR_PTR, KR_PTR, KR_VOID, KR_VOID}},
-      {"objc_retain", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"objc_autorelease", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"objc_autoreleaseReturnValue", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"objc_retainAutoreleasedReturnValue", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"objc_retainAutorelease", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"objc_retainAutoreleaseReturnValue", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"objc_loadWeakRetained", 1u, KR_PTR, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"objc_storeWeak", 2u, KR_PTR, {KR_PTR, KR_PTR, KR_VOID, KR_VOID}},
-      {"free", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"ZdlPv", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"ZdaPv", 1u, KR_VOID, {KR_PTR, KR_VOID, KR_VOID, KR_VOID}},
-      {"ZdlPvm", 2u, KR_VOID, {KR_PTR, KR_U64, KR_VOID, KR_VOID}},
-      {"ZdaPvm", 2u, KR_VOID, {KR_PTR, KR_U64, KR_VOID, KR_VOID}},
-  };
-  for (const KnownRuntimeEntry& e : kTable) {
-    uint32_t i = 0u;
-    while (i < slen && e.name[i] != '\0' && sym[start + i] == e.name[i]) ++i;
-    if (i == slen && e.name[i] == '\0') {
-      return fill(e.argc, e.args, e.ret);
-    }
-  }
-  return false;
-}
-
-static const char* find_til_addr_sym(const TilSymbolTable* til, uint64_t addr, uint32_t* out_len);
-
-struct EffectiveProtoCtx {
-  const IrV2Inputs* in = nullptr;
-  hex::abi::TypeDesc arg_buf[4]{};
-};
-
-static bool resolve_effective_call_proto(void* user,
-                                         uint64_t target,
-                                         uint32_t call_inst_id,
-                                         hex::abi::CallPrototype* out) {
-  auto* ctx = static_cast<EffectiveProtoCtx*>(user);
-  if (!ctx || !ctx->in || !out) return false;
-  const IrV2Inputs* inp = ctx->in;
-  if (inp->protos && inp->protos->resolve &&
-      inp->protos->resolve(inp->protos->user, target, call_inst_id, out)) {
-    return true;
-  }
-  if (target == 0ULL) return false;
-  if (inp->callee_name) {
-    uint32_t len = 0u;
-    const char* s = inp->callee_name(inp->callee_name_user, target, &len);
-    if (s && resolve_known_runtime_proto(s, len, out, ctx->arg_buf, 4u)) return true;
-  }
-  if (inp->user_ctx) {
-    const char* s = inp->user_ctx->lookup_name(target);
-    if (s && resolve_known_runtime_proto(s, 0u, out, ctx->arg_buf, 4u)) return true;
-  }
-  if (inp->til_syms) {
-    uint32_t len = 0u;
-    const char* s = find_til_addr_sym(inp->til_syms, target, &len);
-    if (s && resolve_known_runtime_proto(s, len, out, ctx->arg_buf, 4u)) return true;
-  }
-  return false;
-}
-
-static CType tail_return_type(const IrV2Inputs& in,
-                              const SsaCallProtoLookup* effective_protos,
-                              const SsaCallSite& site) {
-  if (!site.has_proto || !effective_protos || !effective_protos->resolve) return CType::unknown();
+static CType tail_return_type(const IrV2Inputs& in, const SsaCallSite& site) {
+  if (!site.has_proto || !in.protos || !in.protos->resolve) return CType::unknown();
   if (in.user_ctx) {
     // A caller-inferred prototype can help retain argument registers, but
     // does not prove which return registers a sibling branch forwards.
@@ -547,7 +348,7 @@ static CType tail_return_type(const IrV2Inputs& in,
     }
   }
   hex::abi::CallPrototype proto{};
-  if (!effective_protos->resolve(effective_protos->user, site.target, site.call_inst_id, &proto) ||
+  if (!in.protos->resolve(in.protos->user, site.target, site.call_inst_id, &proto) ||
       !proto.has_return) return CType::unknown();
 
   hex::abi::ClassifiedReturn ret{};
@@ -791,15 +592,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   if (!consume_stage_budget(in.budget, in.word_count, out)) return HEX_ERR_RESOURCE_LIMIT;
 
   // (1) Build & optimize ARM64 SSA IR with W3a call_arg_roots callback.
-  EffectiveProtoCtx effective_proto_ctx{};
-  effective_proto_ctx.in = &in;
-  SsaCallProtoLookup effective_protos{};
-  effective_protos.resolve = resolve_effective_call_proto;
-  effective_protos.user = &effective_proto_ctx;
-
   CallArgRootCtx root_ctx{};
   root_ctx.abi_variant = in.abi_variant;
-  root_ctx.protos = &effective_protos;
+  root_ctx.protos = in.protos;
 
   SsaBuildOptions ssa_opts{};
   ssa_opts.darwin_abi = (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
@@ -907,7 +702,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   // (2) Materialize caller-side call ABI bindings.
   SsaCallAbiTable table{};
   const HexStatus abi_st =
-      materialize_ssa_call_sites(fn, in.abi_variant, &effective_protos, scratch_arena, &table);
+      materialize_ssa_call_sites(fn, in.abi_variant, in.protos, scratch_arena, &table);
   if (abi_st != HEX_OK) {
     out->status = abi_st;
     out->failed_stage = (abi_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
@@ -1274,7 +1069,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     const SsaCallSite& site = table.sites[i];
     const IrInst& call = fn.insts[site.call_inst_id];
     if (call.op != OP_TAILCALL || !fn.cfg.reachable_mask[call.block]) continue;
-    const CType type = tail_return_type(in, &effective_protos, site);
+    const CType type = tail_return_type(in, site);
     if (!type.is_known() ||
         (explicit_return && !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant))) {
       unproven_tail_return = true;

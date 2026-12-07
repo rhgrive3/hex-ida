@@ -6386,7 +6386,9 @@ HexStatus build_arm64_ssa(
           // sole use is a non-escaping FP transfer/conversion that actually
           // contributes to an unused scalar FP result defined in block `b`
           // after `x0_id` is FP-routine scratch.
-          if (!is_scratch &&
+          // Swift ABI can return both GP (x0) and FP (d0) simultaneously in a
+          // SWIFT_MULTI tuple, so never treat an x0->d0 conversion as scratch.
+          if (!is_scratch && !eff_opts.is_swift_abi &&
               is_gp_only_for_fp_transfer(x0_id, kNoVal, /*allow_cvt=*/true, live_non_ret)) {
             const uint32_t rv_id = ret_vec[b];
             auto rv_depends_on_x0_fp_transfer = [&](uint32_t root_rv, uint32_t gp_id) -> bool {

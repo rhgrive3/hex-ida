@@ -1576,139 +1576,58 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
   }
 }
 
-static void test_known_noreturn_runtime_fallback_protos() {
-  // Test known non-variadic noreturn runtimes resolved via callee_name without in.protos:
-  //   ___stack_chk_fail (0 args), abort (0 args), _Unwind_Resume (1 arg),
-  //   exit (1 arg), __Exit (1 arg), __assert_rtn (4 args).
-  struct Case {
-    const char* sym;
-    uint32_t expected_args;
-  };
-  const Case cases[] = {
-      {"___stack_chk_fail", 0u},
-      {"__stack_chk_fail", 0u},
-      {"abort", 0u},
-      {"_abort", 0u},
-      {"_Unwind_Resume", 1u},
-      {"exit", 1u},
-      {"_exit", 1u},
-      {"__Exit", 1u},
-      {"__assert_rtn", 4u},
-  };
-  // stp x29, x30, [sp, #-16]!
-  // cbz x0, -> 8 (return 0)
-  // mov x0, #1; mov x1, #2; mov w2, #3; mov x3, #4
-  // bl runtime_target
-  // mov x0, #0; ldp x29, x30, [sp], #16; ret
-  const uint32_t words[] = {
+static void test_verified_void_proto_phi_and_fp_interaction() {
+  // 1) Verified void prototypes (via in.protos) converging at a shared epilogue
+  //    recover as void via every_ret_forwards_void_call without losing soundness.
+  const uint32_t void_phi_words[] = {
       0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
-      0xB40000C0u,  // 1: cbz x0, -> 7
-      0xD2800020u,  // 2: mov x0, #1
-      0xD2800041u,  // 3: mov x1, #2
-      0x52800062u,  // 4: mov w2, #3
-      0xD2800083u,  // 5: mov x3, #4
-      enc_bl(16),   // 6: bl runtime_target
-      0xD2800000u,  // 7: mov x0, #0
-      0xA8C17BFDu,  // 8: ldp x29, x30, [sp], #16
-      enc_ret(),    // 9: ret
+      0xB4000060u,  // 1: cbz x0, -> 4
+      enc_bl(16),   // 2: bl verified_void_a
+      0x14000002u,  // 3: b -> 5
+      enc_bl(20),   // 4: bl verified_void_b
+      0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+      enc_ret(),    // 6: ret
   };
-  for (const Case& c : cases) {
+  const uint64_t t_a = kBase + 2u * 4u + 16u * 4u;
+  const uint64_t t_b = kBase + 4u * 4u + 20u * 4u;
+  struct VoidCtx { uint64_t a, b; } vctx{t_a, t_b};
+  auto resolve_void = [](void* user, uint64_t target, uint32_t, CallPrototype* out) -> bool {
+    const auto* c = static_cast<const VoidCtx*>(user);
+    if (!out || (target != c->a && target != c->b)) return false;
+    static hex::abi::TypeDesc p_arg{};
+    p_arg.type_name = "void *";
+    p_arg.bits = 64u;
+    p_arg.bytes = 8u;
+    p_arg.has_explicit_bytes = true;
+    p_arg.alignment = 8u;
+    p_arg.is_pointer = hex::abi::TriBool::TRUE_VAL;
+    out->has_args = true;
+    out->arg_count = 1u;
+    out->args = &p_arg;
+    out->has_return = true;
+    out->ret = {};
+    out->ret.type_name = "void";
+    out->ret.is_void = true;
+    return true;
+  };
+  SsaCallProtoLookup lookup{};
+  lookup.resolve = resolve_void;
+  lookup.user = &vctx;
+  {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
     IrV2Inputs in{};
-    in.words = words;
-    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.words = void_phi_words;
+    in.word_count = sizeof(void_phi_words) / sizeof(void_phi_words[0]);
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
-    in.callee_name = [](void* user, uint64_t, uint32_t* out_len) -> const char* {
-      const char* s = static_cast<const char*>(user);
-      if (out_len) *out_len = static_cast<uint32_t>(std::strlen(s));
-      return s;
-    };
-    in.callee_name_user = const_cast<char*>(c.sym);
+    in.protos = &lookup;
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
     CHECK(res.validate.ok && res.text != nullptr);
-    CHECK(res.partial_call_count == 0u);
-    CHECK(res.guessed_call_count == 0u);
-    CHECK(str_contains(res.text, res.text_len, c.sym));
-    if (c.expected_args == 0u) {
-      char call0[64];
-      std::snprintf(call0, sizeof(call0), "%s()", c.sym);
-      CHECK(str_contains(res.text, res.text_len, call0));
-    }
+    CHECK(str_contains(res.text, res.text_len, "void sub_"));
   }
-}
-
-static void test_known_void_runtime_phi_and_fp_interaction() {
-  // Two branches each call a known void runtime (objc_release / free / __ZdlPv)
-  // and merge at a shared epilogue RET. Without in.protos, symbol fallback
-  // resolves both as proven void(void*) so the function cleanly recovers void.
-  const uint32_t words[] = {
-      0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
-      0xB4000080u,  // 1: cbz x0, -> 5
-      0xAA0103E0u,  // 2: mov x0, x1
-      enc_bl(16),   // 3: bl objc_release
-      0x14000003u,  // 4: b -> 7
-      0xAA0203E0u,  // 5: mov x0, x2
-      enc_bl(20),   // 6: bl __ZdlPv
-      0xA8C17BFDu,  // 7: ldp x29, x30, [sp], #16
-      enc_ret(),    // 8: ret
-  };
-  const uint64_t target1 = kBase + 3u * 4u + 16u * 4u;
-  const uint64_t target2 = kBase + 6u * 4u + 20u * 4u;
-  struct Names { uint64_t t1, t2; } names{target1, target2};
-  hex::Arena out, scratch;
-  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
-  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-  IrV2Inputs in{};
-  in.words = words;
-  in.word_count = sizeof(words) / sizeof(words[0]);
-  in.base_addr = kBase;
-  in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
-  in.callee_name = [](void* user, uint64_t target, uint32_t* out_len) -> const char* {
-    const auto* nm = static_cast<const Names*>(user);
-    const char* s = (target == nm->t1) ? "_objc_release" : (target == nm->t2 ? "__ZdlPv" : nullptr);
-    if (s && out_len) *out_len = static_cast<uint32_t>(std::strlen(s));
-    return s;
-  };
-  in.callee_name_user = &names;
-  IrV2Result res{};
-  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
-  CHECK(res.validate.ok && res.text != nullptr);
-  CHECK(res.partial_call_count == 0u);
-  CHECK(res.guessed_call_count == 0u);
-  CHECK(str_contains(res.text, res.text_len, "void "));
-  CHECK(!str_contains(res.text, res.text_len, "return "));
-
-  // Known void call followed by explicit scalar FP return (no user_ctx needed):
-  // stp x29, x30, [sp, #-16]!; bl _objc_release; fmov d0, #1.0; ldp x29, x30, [sp], #16; ret
-  const uint32_t fp_words[] = {
-      0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
-      enc_bl(16),   // 1: bl _objc_release
-      0x1E6E1000u,  // 2: fmov d0, #1.0
-      0xA8C17BFDu,  // 3: ldp x29, x30, [sp], #16
-      enc_ret(),    // 4: ret
-  };
-  hex::Arena out2, scratch2;
-  out2.init_fixed(g_out_buf2, sizeof(g_out_buf2));
-  scratch2.init_fixed(g_scratch_buf2, sizeof(g_scratch_buf2));
-  IrV2Inputs in2{};
-  in2.words = fp_words;
-  in2.word_count = sizeof(fp_words) / sizeof(fp_words[0]);
-  in2.base_addr = kBase;
-  in2.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
-  in2.callee_name = [](void*, uint64_t, uint32_t* out_len) -> const char* {
-    static const char kSym[] = "_objc_release";
-    if (out_len) *out_len = sizeof(kSym) - 1u;
-    return kSym;
-  };
-  IrV2Result res2{};
-  CHECK(decompile_arm64_ir_v2(out2, scratch2, in2, &res2) == HEX_OK);
-  CHECK(res2.validate.ok && res2.text != nullptr);
-  CHECK(str_contains(res2.text, res2.text_len, "double "));
-  CHECK(str_contains(res2.text, res2.text_len, "return "));
 }
 
 static void test_explicit_ret_bank_fp_and_mismatch_guards() {
@@ -1869,149 +1788,70 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
   }
 }
 
-static void test_known_runtime_til_syms_and_proto_precedence() {
-  // 1) Known GP runtime (_objc_retain) resolved via til_syms at a shared epilogue
-  //    join with a concrete GP constant succeeds cleanly as GP with 0 partial/guessed calls.
-  const uint32_t retain_words[] = {
-      0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
-      0xB4000060u,  // 1: cbz x0, -> 4
-      enc_bl(16),   // 2: bl _objc_retain
-      0x14000002u,  // 3: b -> 5
-      0xD2800000u,  // 4: mov x0, #0
-      0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
-      enc_ret(),    // 6: ret
+static void test_bare_symbol_spelling_does_not_fabricate_prototype() {
+  // PRRT_kwDOTzQT387A0iMw: A bare symbol spelling (e.g. "j_free" / "free") is NOT
+  // proof of an imported runtime declaration. A sibling tail branch with only a
+  // callee_name callback must stay conservative (identical to "normal_helper"),
+  // while attaching an explicit in.protos int64_t prototype publishes int64_t with loss 0.
+  const uint32_t tail_words[] = {
+      0x14000010u,  // 0: b target (+64)
   };
-  const uint64_t retain_target = kBase + 2u * 4u + 16u * 4u;
-  TilAddrSymbol addr_syms[1] = {{retain_target, "_objc_retain", 12u}};
-  TilSymbolTable til{};
-  til.addr_syms = addr_syms;
-  til.addr_sym_count = 1u;
-  {
+  const uint64_t target_addr = kBase + 16u * 4u;
+  auto run_named = [&](const char* name, const SsaCallProtoLookup* protos, IrV2Result* res) -> HexStatus {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
     IrV2Inputs in{};
-    in.words = retain_words;
-    in.word_count = sizeof(retain_words) / sizeof(retain_words[0]);
+    in.words = tail_words;
+    in.word_count = 1u;
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
-    in.til_syms = &til;
-    IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
-    CHECK(res.validate.ok && res.text != nullptr);
-    CHECK(res.partial_call_count == 0u);
-    CHECK(res.guessed_call_count == 0u);
-    CHECK(str_contains(res.text, res.text_len, "_objc_retain("));
-    CHECK(str_contains(res.text, res.text_len, "return "));
-  }
-  // 2a) Stripped sub_1000 at pure-GP join is NOT matched by known-runtime fallback
-  //     (remains an unprototyped guessed call, unlike _objc_retain above).
-  {
-    TilAddrSymbol stripped_syms[1] = {{retain_target, "sub_1000", 8u}};
-    TilSymbolTable stripped_til{};
-    stripped_til.addr_syms = stripped_syms;
-    stripped_til.addr_sym_count = 1u;
-    hex::Arena out, scratch;
-    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
-    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    IrV2Inputs in{};
-    in.words = retain_words;
-    in.word_count = sizeof(retain_words) / sizeof(retain_words[0]);
-    in.base_addr = kBase;
-    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
-    in.til_syms = &stripped_til;
-    IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
-    CHECK(res.guessed_call_count == 1u);
-  }
-  // 2b) Negative: stripped sub_1000 joined with memory load arm (ldr x0, [x1]) MUST
-  //     fail closed, whereas known GP runtime _objc_retain at the same join succeeds.
-  {
-    const uint32_t load_join_words[] = {
-        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
-        0xB4000060u,  // 1: cbz x0, -> 4
-        enc_bl(16),   // 2: bl target
-        0x14000002u,  // 3: b -> 5
-        0xF9400020u,  // 4: ldr x0, [x1]
-        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
-        enc_ret(),    // 6: ret
+    in.callee_name = [](void* u, uint64_t, uint32_t* len) -> const char* {
+      const char* s = static_cast<const char*>(u);
+      if (len) *len = static_cast<uint32_t>(std::strlen(s));
+      return s;
     };
-    TilAddrSymbol stripped_syms[1] = {{retain_target, "sub_1000", 8u}};
-    TilSymbolTable stripped_til{};
-    stripped_til.addr_syms = stripped_syms;
-    stripped_til.addr_sym_count = 1u;
-    hex::Arena out, scratch;
-    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
-    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    IrV2Inputs in{};
-    in.words = load_join_words;
-    in.word_count = sizeof(load_join_words) / sizeof(load_join_words[0]);
-    in.base_addr = kBase;
-    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
-    in.til_syms = &stripped_til;
-    IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
-    CHECK(res.failed_stage == IRV2_VALIDATE);
+    in.callee_name_user = const_cast<char*>(name);
+    in.protos = protos;
+    return decompile_arm64_ir_v2(out, scratch, in, res);
+  };
+  IrV2Result r_neutral{}, r_lookalike{}, r_proto{};
+  const HexStatus st_neutral = run_named("normal_helper", nullptr, &r_neutral);
+  const HexStatus st_lookalike = run_named("j_free", nullptr, &r_lookalike);
+  CHECK(st_neutral == st_lookalike);
+  CHECK(r_neutral.loss_flags == r_lookalike.loss_flags);
+  CHECK(r_lookalike.loss_flags != 0u);
 
-    out.reset();
-    scratch.reset();
-    in.til_syms = &til;
-    res = {};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
-    CHECK(res.guessed_call_count == 0u);
-  }
-  // 3) Explicit in.protos takes precedence over known runtime fallback.
-  {
-    const uint32_t free_words[] = {
-        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
-        enc_bl(16),   // 1: bl _free
-        0xA8C17BFDu,  // 2: ldp x29, x30, [sp], #16
-        enc_ret(),    // 3: ret
-    };
-    const uint64_t free_target = kBase + 1u * 4u + 16u * 4u;
-    TilAddrSymbol free_syms[1] = {{free_target, "_free", 5u}};
-    TilSymbolTable free_til{};
-    free_til.addr_syms = free_syms;
-    free_til.addr_sym_count = 1u;
-    // Override _free with a custom 0-arg int64_t prototype via in.protos.
-    auto custom_resolve = [](void* user, uint64_t target, uint32_t, CallPrototype* out) -> bool {
-      if (target != *static_cast<const uint64_t*>(user)) return false;
-      *out = CallPrototype{};
-      out->has_args = true;
-      out->arg_count = 0u;
-      out->has_return = true;
-      out->ret.type_name = "int64_t";
-      out->ret.bits = 64u;
-      out->ret.bytes = 8u;
-      out->ret.is_signed = TriBool::TRUE_VAL;
-      return true;
-    };
-    const SsaCallProtoLookup custom_lookup{custom_resolve, const_cast<uint64_t*>(&free_target)};
-    hex::Arena out, scratch;
-    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
-    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    IrV2Inputs in{};
-    in.words = free_words;
-    in.word_count = sizeof(free_words) / sizeof(free_words[0]);
-    in.base_addr = kBase;
-    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
-    in.til_syms = &free_til;
-    in.protos = &custom_lookup;
-    IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
-    CHECK(res.validate.ok && res.text != nullptr);
-    CHECK(str_contains(res.text, res.text_len, "_free()"));
-    CHECK(str_contains(res.text, res.text_len, "return "));
-    CHECK(!str_contains(res.text, res.text_len, "void sub_"));
-  }
+  auto resolve_i64 = [](void* u, uint64_t target, uint32_t, CallPrototype* out) -> bool {
+    if (!out || target != *static_cast<const uint64_t*>(u)) return false;
+    static hex::abi::TypeDesc arg0{};
+    arg0.type_name = "int64_t";
+    arg0.bits = 64u;
+    arg0.bytes = 8u;
+    arg0.has_explicit_bytes = true;
+    arg0.alignment = 8u;
+    arg0.is_signed = hex::abi::TriBool::TRUE_VAL;
+    out->has_args = true;
+    out->arg_count = 1u;
+    out->args = &arg0;
+    out->has_return = true;
+    out->ret = arg0;
+    return true;
+  };
+  SsaCallProtoLookup p_lookup{};
+  p_lookup.resolve = resolve_i64;
+  p_lookup.user = const_cast<uint64_t*>(&target_addr);
+  CHECK(run_named("j_free", &p_lookup, &r_proto) == HEX_OK);
+  CHECK(r_proto.loss_flags == 0u);
+  CHECK(r_proto.text != nullptr && str_contains(r_proto.text, r_proto.text_len, "int64_t"));
+  CHECK(str_contains(r_proto.text, r_proto.text_len, "return j_free("));
 }
 
 int main() {
-  test_known_runtime_til_syms_and_proto_precedence();
   test_explicit_void_shared_return_discards_bank_residue();
-  test_known_noreturn_runtime_fallback_protos();
-  test_known_void_runtime_phi_and_fp_interaction();
+  test_verified_void_proto_phi_and_fp_interaction();
   test_explicit_ret_bank_fp_and_mismatch_guards();
+  test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();
   test_known_fp_callee_result_at_opaque_or_proven_call();

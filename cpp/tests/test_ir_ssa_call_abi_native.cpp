@@ -1426,12 +1426,13 @@ static void test_darwin_opaque_sparse_vararg_stack_store() {
     CHECK(b.table.count == 1u);
     CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
   }
-  // Swift ABI (DARWIN_SWIFT_ARM64) does not have C-style stack varargs.
+  // Swift ABI (DARWIN_SWIFT_ARM64): wrappers forwarding unchanged x1..x7 can still
+  // pass a 9th fixed argument on [sp], so [sp, #0..7] stores must remain checked.
   {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_SWIFT_ARM64);
     CHECK(b.table.count == 1u);
-    CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
   }
   // A nonescaping ordinary local stored only after the opaque call is not
   // an argument to that call; the memory SSA traversal excludes it.
@@ -3404,6 +3405,27 @@ static void test_swift_multi_return_preserves_x0_alongside_d0() {
   }
 }
 
+static void test_swift_scvtf_x0_to_d0_preserves_gp_component() {
+  // Swift ABI can return both GP (x0) and FP (d0) simultaneously.
+  // Computing x0 = a * b followed by scvtf d0, x0; ret MUST NOT discard x0
+  // as FP-only scratch (ret_is_fp must stay false under is_swift_abi).
+  const uint32_t prog[] = {
+      0x9B017C00u,  // 0: mul x0, x0, x1
+      0x9E620000u,  // 1: scvtf d0, x0
+      enc_ret(),    // 2: ret
+  };
+  alignas(16) static uint8_t buf[256u * 1024u];
+  hex::Arena a;
+  a.init_fixed(buf, sizeof(buf));
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.run_optimize = true;
+  opts.darwin_abi = true;
+  opts.is_swift_abi = true;
+  CHECK(build_and_optimize_arm64_ssa(a, prog, sizeof(prog) / sizeof(prog[0]), kBase, &opts, &fn) == HEX_OK);
+  CHECK(!fn.ret_is_fp);
+}
+
 static void test_darwin_local_struct_vs_straddling_and_large_non_timeout() {
   // Positive: Darwin local struct { int a, b; } at [sp, #0..7] with x0 = sp.
   {
@@ -4774,6 +4796,7 @@ int main() {
   test_trailing_nonreturn_clobber_phi_trimming();
   test_hva1_128bit_not_misclassified_as_scalar_fp();
   test_swift_multi_return_preserves_x0_alongside_d0();
+  test_swift_scvtf_x0_to_d0_preserves_gp_component();
   test_darwin_local_struct_vs_straddling_and_large_non_timeout();
   test_possible_bank_overflow_with_positional_hole();
   test_ir_decompile_gpr2_and_hfa2_ret_roots();
