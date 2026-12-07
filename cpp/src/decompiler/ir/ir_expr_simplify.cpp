@@ -176,73 +176,59 @@ static inline IrInst make_blank_inst(IrOp op, uint8_t width, uint32_t block, uin
 // Magic Division Verification Helpers
 // -----------------------------------------------------------------------------
 
-static bool verify_udiv32_direct(uint64_t magic, uint32_t shift, uint64_t C) {
-  if (C < 2ULL || C > 0xFFFFFFFFULL || shift < 32u || shift > 63u) return false;
-  const uint32_t c32 = static_cast<uint32_t>(C);
-  const uint32_t boundaries[] = {
-      0u, 1u, 2u,
-      c32 - 1u, c32, c32 + 1u,
-      (c32 <= 0x7FFFFFFFu) ? (c32 * 2u - 1u) : 0xFFFFFFFEu,
-      (c32 <= 0x7FFFFFFFu) ? (c32 * 2u) : 0xFFFFFFFFu,
-      0x7FFFFFFEu, 0x7FFFFFFFu, 0x80000000u, 0x80000001u,
-      0xFFFFFFFEu, 0xFFFFFFFFu,
-  };
-  for (uint32_t x : boundaries) {
-    const uint64_t prod = static_cast<uint64_t>(x) * magic;
-    const uint32_t got = static_cast<uint32_t>(prod >> shift);
-    if (got != (x / c32)) return false;
-  }
-  uint64_t rng = 0x123456789ABCDEF0ULL ^ (magic * 0x9E3779B97F4A7C15ULL) ^ C;
-  for (uint32_t i = 0u; i < 64u; ++i) {
-    const uint32_t x = static_cast<uint32_t>(splitmix64(rng));
-    const uint64_t prod = static_cast<uint64_t>(x) * magic;
-    const uint32_t got = static_cast<uint32_t>(prod >> shift);
-    if (got != (x / c32)) return false;
+// Issue #10026: sampled checks accepted M=1083612994, shift=46,
+// C=64939 although x=4294935581 produces 66138 instead of 66137.
+// For an unwrapped multiply/shift, write x=q*C+r. Its numerator
+// minus q*P (P=2^shift) is q*(M*C-P)+r*M. On the rectangular
+// domain of complete quotient blocks this affine residual reaches
+// its extrema at the four corners. The last partial block has two
+// more endpoints. Checking these is exact, regardless of the sign
+// of M*C-P; see tools/validation/magic-division-proof.py.
+// The caller must establish that eval(x) is floor(x*M/P) with no
+// truncation/overflow before the final shift.
+template<class Eval>
+static bool verify_unsigned_division_endpoints(uint64_t max_x, uint64_t C, Eval eval) {
+  if (C < 2ULL || C > max_x) return false;
+  const uint64_t last = (max_x / C) * C;
+  // The last complete block ends at last-1. last is nonzero and
+  // no addition/multiplication below exceeds max_x.
+  const uint64_t points[] = {0ULL, C - 1ULL, last - C, last - 1ULL, last, max_x};
+  for (uint64_t x : points) {
+    if (eval(x) != x / C) return false;
   }
   return true;
 }
 
+static bool verify_udiv32_direct(uint64_t magic, uint32_t shift, uint64_t C) {
+  if (C < 2ULL || C > 0xFFFFFFFFULL || shift < 32u || shift > 63u) return false;
+  // #10026: a widened u32 multiply must not wrap its 64-bit product.
+  // Otherwise the affine endpoint proof is invalid (e.g. magic=2^33,
+  // x=2^31 wraps the product to zero). 2^32+1 is the exact safe bound.
+  if (magic > 0x100000001ULL) return false;
+  return verify_unsigned_division_endpoints(0xFFFFFFFFULL, C,
+      [=](uint64_t x) { return (x * magic) >> shift; });
+}
+
 static bool verify_udiv32_add_fixup(uint64_t magic, uint32_t post_shift, uint64_t C) {
-  if (C < 2ULL || C > 0xFFFFFFFFULL || post_shift > 31u) return false;
-  const uint32_t c32 = static_cast<uint32_t>(C);
-  const uint32_t boundaries[] = {
-      0u, 1u, 2u, c32 - 1u, c32, c32 + 1u,
-      0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFEu, 0xFFFFFFFFu,
-  };
-  for (uint32_t x : boundaries) {
-    const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(x) * magic) >> 32u);
-    const uint32_t got = (t + ((x - t) >> 1u)) >> post_shift;
-    if (got != (x / c32)) return false;
-  }
-  uint64_t rng = 0xFEDCBA9876543210ULL ^ magic ^ C;
-  for (uint32_t i = 0u; i < 64u; ++i) {
-    const uint32_t x = static_cast<uint32_t>(splitmix64(rng));
-    const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(x) * magic) >> 32u);
-    const uint32_t got = (t + ((x - t) >> 1u)) >> post_shift;
-    if (got != (x / c32)) return false;
-  }
-  return true;
+  if (C < 2ULL || C > 0xFFFFFFFFULL || post_shift > 31u || magic > 0xFFFFFFFFULL) return false;
+  // #10026: t<=x for a u32 high product. Thus x-t and the average
+  // cannot wrap. floor((x+t)/2) >> s equals
+  // floor(x*(2^32+magic)/2^(33+s)), including odd x+t.
+  // Without the width guard, t>x is possible (magic=2^32+1, x=1
+  // is still safe, but magic=2^33, x=1 gives t=2).
+  return verify_unsigned_division_endpoints(0xFFFFFFFFULL, C,
+      [=](uint64_t x) {
+        const uint32_t t = static_cast<uint32_t>((x * magic) >> 32u);
+        return static_cast<uint64_t>((t + ((static_cast<uint32_t>(x) - t) >> 1u)) >> post_shift);
+      });
 }
 
 static bool verify_udiv64_umulh(uint64_t magic, uint32_t post_shift, uint64_t C) {
   if (C < 2ULL || post_shift > 63u) return false;
-  const uint64_t boundaries[] = {
-      0ULL, 1ULL, 2ULL,
-      C - 1ULL, C, (C < 0xFFFFFFFFFFFFFFFFULL) ? (C + 1ULL) : C,
-      0x7FFFFFFFFFFFFFFFULL, 0x8000000000000000ULL,
-      0xFFFFFFFFFFFFFFFEULL, 0xFFFFFFFFFFFFFFFFULL,
-  };
-  for (uint64_t x : boundaries) {
-    const uint64_t got = mul64_hi_u(x, magic) >> post_shift;
-    if (got != (x / C)) return false;
-  }
-  uint64_t rng = 0xCAFEBABE1337BEEFULL ^ magic ^ C;
-  for (uint32_t i = 0u; i < 64u; ++i) {
-    const uint64_t x = splitmix64(rng);
-    const uint64_t got = mul64_hi_u(x, magic) >> post_shift;
-    if (got != (x / C)) return false;
-  }
-  return true;
+  // #10026: UMULH retains the upper half of the full 128-bit product,
+  // so the same endpoint proof applies without overflowing uint64_t.
+  return verify_unsigned_division_endpoints(0xFFFFFFFFFFFFFFFFULL, C,
+      [=](uint64_t x) { return mul64_hi_u(x, magic) >> post_shift; });
 }
 
 static bool verify_sdiv32(int64_t magic_s, uint32_t post_shift, bool add_x_fixup, uint64_t C) {
