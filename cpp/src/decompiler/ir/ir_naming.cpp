@@ -589,26 +589,26 @@ void assign_ir_names(
       if (user_sym && user_sym[0] != '\0') {
         const uint32_t ulen = cstr_len(user_sym);
         cent.name_len = is_objc_msgsend_stub(user_sym, ulen)
-            ? static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, user_sym, ulen))
-            : sanitize_sym(user_sym, ulen, cent.name, kIrSymbolCap);
+            ? static_cast<uint16_t>(copy_str(cent.name, kIrCallSymbolCap, user_sym, ulen))
+            : sanitize_sym(user_sym, ulen, cent.name, kIrCallSymbolCap);
         cent.from_user_ctx = 1u;
       } else {
         uint32_t til_slen = 0u;
         const char* til_sym = (addr != 0ULL) ? lookup_til_addr_sym(til_syms, addr, &til_slen) : nullptr;
         if (til_sym && til_slen > 0u) {
           cent.name_len = is_objc_msgsend_stub(til_sym, til_slen)
-              ? static_cast<uint16_t>(copy_str(cent.name, kIrSymbolCap, til_sym, til_slen))
-              : sanitize_sym(til_sym, til_slen, cent.name, kIrSymbolCap);
+              ? static_cast<uint16_t>(copy_str(cent.name, kIrCallSymbolCap, til_sym, til_slen))
+              : sanitize_sym(til_sym, til_slen, cent.name, kIrCallSymbolCap);
           cent.from_til = 1u;
           out_table->til_name_count++;
         } else if (ins.op != OP_ADDR_GLOBAL && cfg.func_addr != 0ULL && addr == cfg.func_addr &&
                    out_table->func_name_len > 0u && func_name_is_c_ident &&
                    is_valid_c_ident(out_table->func_name, out_table->func_name_len)) {
           cent.name_len = static_cast<uint16_t>(
-              copy_str(cent.name, kIrSymbolCap, out_table->func_name, out_table->func_name_len));
+              copy_str(cent.name, kIrCallSymbolCap, out_table->func_name, out_table->func_name_len));
         } else {
           const char* pfx = (ins.op == OP_ADDR_GLOBAL) ? "unk_" : "sub_";
-          cent.name_len = static_cast<uint16_t>(format_addr_fallback(cent.name, kIrSymbolCap, pfx, addr));
+          cent.name_len = static_cast<uint16_t>(format_addr_fallback(cent.name, kIrCallSymbolCap, pfx, addr));
         }
       }
       out_table->calls[out_table->call_count++] = cent;

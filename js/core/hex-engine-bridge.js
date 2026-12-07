@@ -7358,15 +7358,16 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
           const trimmed = rawSym.trim();
           const baseSym = trimmed.replace(/@[A-Za-z0-9_.-]+$/, '');
           if (!/^[A-Za-z_$~][A-Za-z0-9_$:<>~]*$/.test(baseSym)) continue;
-          registeredTargets.add(target);
           if (!userCtxState.dirty && typeof ex.hex_engine_user_ctx_reset === 'function') {
             ex.hex_engine_user_ctx_reset();
             userCtxState.dirty = true;
           }
           const symBuf = writeUtf8ToScratch(ex, baseSym);
-          if (symBuf) {
-            ex.hex_engine_user_ctx_add_name(target, symBuf.ptr, symBuf.len);
+          if (symBuf && ex.hex_engine_user_ctx_add_name(target, symBuf.ptr, symBuf.len) === HEX_OK) {
+            registeredTargets.add(target);
             userCtxState.dirty = true;
+          } else {
+            recordFallback('decompile:symbol_registration_failed');
           }
           if (typeof ex.hex_engine_user_ctx_add_call_proto === 'function') {
             let gpMask = 0;

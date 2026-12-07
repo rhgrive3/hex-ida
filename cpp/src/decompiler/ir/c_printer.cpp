@@ -239,9 +239,14 @@ static bool is_x0_castable_ret(const CType& t) {
 static bool is_declarable_call_ret(const CType& t, const CFuncAst& func) {
   if (is_x0_castable_ret(t)) return true;
   if (t.ptr_depth == 0u && t.kind == CTYPE_VOID) return true;
-  if (t.ptr_depth == 0u && t.kind == CTYPE_FLOAT && (t.width_bits == 32u || t.width_bits == 64u)) return true;
+  if (t.ptr_depth == 0u && t.kind == CTYPE_FLOAT &&
+      (t.width_bits == 16u || t.width_bits == 32u || t.width_bits == 64u)) return true;
   if (t.ptr_depth == 0u && (t.kind == CTYPE_INT || t.kind == CTYPE_UINT) && t.width_bits == 128u) return true;
   if (t.ptr_depth == 0u && t.kind == CTYPE_CUSTOM) {
+    // Exact scalar FP spellings supplied by the ARM64 ABI lowering.
+    // In particular, never declare an arbitrary custom aggregate as a scalar.
+    if (t.width_bits == 16u && t.custom_name == hex::StringView("__fp16", 6u)) return true;
+    if (t.width_bits == 128u && t.custom_name == hex::StringView("long double", 11u)) return true;
     if (func.arm64_vec64_typedef && t.width_bits == 64u &&
         t.custom_name == hex::StringView("hex_vec64_t", 11u)) return true;
     if (func.arm64_vec128_typedef && t.width_bits == 128u &&
@@ -384,7 +389,10 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
   // Retain the diagnostic text without inventing a source-level prototype.
   if (direct_ret && !no_unproto_decl && func.diagnostic_unsupported_calls &&
       site.kind == CTYPE_CUSTOM && site.ptr_depth == 0u &&
-      sv_starts_with(site.custom_name, "hex_hfa_")) return;
+      (sv_starts_with(site.custom_name, "hex_hfa_") ||
+       site.custom_name == hex::StringView("hex_hfa_t", 9u) ||
+       site.custom_name == hex::StringView("hex_hva_t", 9u) ||
+       site.custom_name == hex::StringView("hex_pair128_t", 13u))) return;
   const bool is_void_site = direct_ret && site.ptr_depth == 0u && site.kind == CTYPE_VOID;
   const bool constrains = !direct_ret || !is_void_site || call_sig != nullptr || no_unproto_decl;
   uint32_t i = 0u;

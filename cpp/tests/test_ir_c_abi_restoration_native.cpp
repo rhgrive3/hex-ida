@@ -660,11 +660,12 @@ static void test_fp_long_double_fp16_hva_and_single_vec64_returns() {
   const char* c = res.printed.text;
   CHECK(c != nullptr && res.printed.text_len > 0u);
   CHECK(contains_str(c, "typedef unsigned char hex_vec64_t __attribute__((vector_size(8)));"));
-  CHECK(contains_str(c, "long double"));
-  CHECK(contains_str(c, "double "));
-  CHECK(contains_str(c, "__fp16"));
+  CHECK(contains_str(c, "extern long double sub_5000();"));
+  CHECK(contains_str(c, "extern double sub_5010();"));
+  CHECK(contains_str(c, "extern __fp16 sub_5020();"));
   CHECK(contains_str(c, "hex_hva_t"));
   CHECK(contains_str(c, "hex_vec64_t"));
+  CHECK(!validate_ir_v2_c_output(res).ok);  // unresolved multi-register HVA remains diagnostic
 }
 
 // Private, atomically created directory. Fixed names inside it are safe;

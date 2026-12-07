@@ -53,9 +53,9 @@ test('wasmDecompileArm64Function does not lose BL symbols when scratch alloc tri
   const declared = [...res.pseudocode.slice(0, header).matchAll(/^extern \S+ (sym_[0-9A-Fa-f]+(?:_A*)?)\(\);$/gm)].map(m => m[1]);
   assert.equal(declared.length, blCount, `each of the ${blCount} callees is declared once`);
   assert.deepEqual([...declared].sort(), [...new Set(callMatches)].sort());
-  const expectedAddresses = expectedTargets.map(addr => addr.toString(16)).sort();
-  const symbolAddresses = callMatches.map(name => name.match(/^sym_([0-9a-f]+)(?:_A*)?$/i)[1].toLowerCase()).sort();
-  assert.deepEqual(symbolAddresses, expectedAddresses);
+  const expectedNames = expectedTargets.map(addr => `sym_${addr.toString(16)}_${'A'.repeat(480)}`).sort();
+  assert.deepEqual([...callMatches].sort(), expectedNames);
+  assert.deepEqual([...declared].sort(), expectedNames);
 });
 
 test('BL symbol names survive forced memory growth within the resolver', () => {

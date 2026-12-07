@@ -1712,7 +1712,14 @@ struct LoweringCtx {
               insts[root].mem_bytes * 8u == value->type.width_bits &&
               (insts[root].mem_flags & (IR_MEM_SIGNED | IR_MEM_FP_SIMD)) == 0u &&
               insts[root].is_signed_hint == 0u;
-          if (w_zero_extended) value = required_cast(CType::u(32u), value, ins.pc, ins.block);
+          if (w_zero_extended) {
+            value = required_cast(CType::u(32u), value, ins.pc, ins.block);
+            if (!value) {
+              variadic_fixed_invalid = true;
+              if (unknown_arg_count) ++*unknown_arg_count;
+              continue;
+            }
+          }
           if (exact_pos && binding.abi_class == Class::FP &&
               (binding.bits == 32u || binding.bits == 64u) &&
               scalar_fp && value->type.width_bits == binding.bits) {
