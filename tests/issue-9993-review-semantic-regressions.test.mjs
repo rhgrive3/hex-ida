@@ -223,6 +223,7 @@ test('pack(show) preserves the exact active stack and labelled restore in TIL IR
   const ir = compileParsedHeaderToIr(parsed);
   assert.deepEqual(ir.structLayouts.map(l => [l.name,l.totalSize,l.members[1].offset]), [['Wire',5,1],['Reset',8,4]]);
   assert.ok(!parsed.diagnostics.some(d => d.message.includes('Unsupported #pragma pack(show)')));
+});
 
 test('C11 ternary inactive branch with unsigned intmax literal fails closed to both branches', async () => {
   const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');

@@ -815,8 +815,8 @@ test('decoded legacy and cross-toolchain signature modes survive opposite query 
   const bytes = new Uint8Array(40);
   const dv = new DataView(bytes.buffer);
   for (let i=0;i<32;i+=4) dv.setUint32(i,0xd503201f,true);
-  dv.setUint32(32,0x10000000,true);
-  dv.setUint32(36,0xf9400000,true);
+  dv.setUint32(32,0x10000020,true);
+  dv.setUint32(36,0xf9400400,true);
   const modes = ['legacy','cross-toolchain'];
   const queries = modes.map(mode => buildHexSigMatchQuery(bytes,HEXSIG_ARCH_ARM64,null,null,mode));
   assert.notEqual(queries[0].crc16,queries[1].crc16);
