@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 #include "../include/hex_abi.hpp"
 #include "../src/abi/arm64_abi_classifier.hpp"
