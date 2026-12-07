@@ -770,15 +770,32 @@ struct LoweringCtx {
                            ((rhs->type.kind == CTYPE_INT || rhs->type.kind == CTYPE_UINT) &&
                             rhs->type.width_bits <= 64u)));
     if (dst_ptr && rhs_int && !(rhs->kind == CEXPR_CONST_INT && rhs->int_val == 0ULL)) {
-      if (rhs->type.kind == CTYPE_INT && rhs->type.width_bits > 0u && rhs->type.width_bits < 64u) {
-        const uint32_t id = follow_copies(insts, inst_count, raw_source_id);
-        uint32_t write_bits = rhs->type.width_bits;
-        if (id < inst_count && insts[id].reg_class == REG_CLASS_GP &&
-            (insts[id].width == 32u || insts[id].width == 64u)) {
-          write_bits = insts[id].width;
+      const uint32_t id = follow_copies(insts, inst_count, raw_source_id);
+      const IrInst* source = id < inst_count ? &insts[id] : nullptr;
+      uint32_t write_bits = rhs->type.width_bits;
+      if (source && source->reg_class == REG_CLASS_GP &&
+          (source->width == 32u || source->width == 64u)) {
+        write_bits = source->width;
+      }
+      // The decoded load, not its inferred C field type, determines whether
+      // the register receives a sign-extended or zero-extended bit pattern.
+      const bool gp_load = source && source->reg_class == REG_CLASS_GP &&
+          (source->op == OP_MEM_LOAD || source->op == OP_LOAD) &&
+          (source->mem_flags & IR_MEM_FP_SIMD) == 0u &&
+          (source->mem_bytes == 1u || source->mem_bytes == 2u ||
+           source->mem_bytes == 4u || source->mem_bytes == 8u) &&
+          source->mem_bytes * 8u <= write_bits;
+      if (gp_load) {
+        const uint32_t mem_bits = source->mem_bytes * 8u;
+        const bool signed_load = (source->mem_flags & IR_MEM_SIGNED) != 0u;
+        rhs = required_cast(signed_load ? CType::i(mem_bits) : CType::u(mem_bits),
+                            rhs, addr, blk);
+        if (signed_load && mem_bits < write_bits) {
+          rhs = required_cast(CType::i(write_bits), rhs, addr, blk);
         }
-        // First preserve sign extension to the architectural write width
-        // (LDRSW Xn, LDRSB Wn), then zero-extend W-register bits to Xn.
+        rhs = required_cast(CType::u(write_bits), rhs, addr, blk);
+      } else if (rhs->type.kind == CTYPE_INT && rhs->type.width_bits > 0u &&
+                 rhs->type.width_bits < 64u) {
         if (write_bits > rhs->type.width_bits) {
           rhs = required_cast(CType::i(write_bits), rhs, addr, blk);
         }
