@@ -322,6 +322,12 @@ export function runBatchPush(rawConfig) {
     if (pushEndpoint(cfg) !== endpoint || liveTarget(cfg, endpoint) !== remoteSha) throw new Error('remote target moved during verification');
 
     if (!cfg.dryRun) {
+      // Worktree-specific config can differ from the caller's config. Verify
+      // the named remote in the actual push context as well, before any write.
+      const pushCfg = {...cfg, repoRoot:tmpDir};
+      if (pushEndpoint(pushCfg) !== endpoint || liveTarget(pushCfg, endpoint) !== remoteSha) {
+        throw new Error('temporary worktree push endpoint differs from verified target');
+      }
       const leaseArg = `--force-with-lease=refs/heads/${cfg.branch}:${remoteSha || ''}`;
       mustGit(['push', '--no-follow-tags', leaseArg, cfg.remote, `${headSha}:refs/heads/${cfg.branch}`], { cwd: tmpDir });
       if (liveTarget(cfg, endpoint) !== headSha) throw new Error('remote target differs after push');

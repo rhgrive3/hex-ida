@@ -279,3 +279,25 @@ test('batch-push explicit pushurl is not rewritten by pushInsteadOf', () => {
     assert.equal(git(['rev-parse','refs/heads/feat/pr'],mirror),initial);
   } finally {fs.rmSync(root,{recursive:true,force:true});}
 });
+
+
+test('batch-push fails closed when temporary worktree has a different pushurl', () => {
+  const {root,bare,work}=setupRepos();
+  try {
+    const mirror=path.join(root,'mirror.git');
+    git(['clone','--bare',bare,mirror],root);
+    const initial=git(['rev-parse','refs/heads/feat/pr'],bare);
+    git(['config','extensions.worktreeConfig','true'],work);
+    git(['config','remote.origin.pushurl',mirror],work);
+    git(['config','--worktree','remote.origin.pushurl',bare],work);
+    // Git treats multiple configured pushurls as independent targets; reject
+    // those too, before any write. Either failure is safe.
+    git(['checkout','-b','agent/worktree','feat/pr'],work);
+    fs.writeFileSync(path.join(work,'worktree.txt'),'verified\n');
+    git(['add','worktree.txt'],work);
+    git(['commit','-m','worktree pushurl control'],work);
+    assert.throws(()=>runBatchPush({repoRoot:work,branch:'feat/pr',sources:['agent/worktree']}),/exactly one valid remote push URL|temporary worktree push endpoint differs/);
+    assert.equal(git(['rev-parse','refs/heads/feat/pr'],bare),initial);
+    assert.equal(git(['rev-parse','refs/heads/feat/pr'],mirror),initial);
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});

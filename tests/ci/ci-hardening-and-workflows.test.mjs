@@ -309,7 +309,7 @@ test('production toolchain proof identity changes with either build entry and pu
     git('init','-q');
     git('config','user.email','test@example.com');
     git('config','user.name','Test');
-    const entries=['scripts/run-cpp-native-tests.mjs','tools/decompiler/quality/measure.mjs'];
+    const entries=['scripts/run-cpp-native-tests.mjs','tools/decompiler/quality/measure.mjs','tools/ci/local-quality-cache.mjs','tools/ci/cache-contract.mjs'];
     for(const entry of entries){
       assert.ok(pub.includes("      - '"+entry+"'"));
       fs.mkdirSync(path.dirname(path.join(root,entry)),{recursive:true});
