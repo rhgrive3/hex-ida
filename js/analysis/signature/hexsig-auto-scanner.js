@@ -532,7 +532,7 @@ export function normalizeHexSigManifestForSelection(manifest) {
  * @returns {object}
  */
 // Pure bit-pattern prologue normalizer for patternHash64 parity with .hsig1 (INV-005 compliant).
-export function buildHexSigMatchQuery(codeBytes, archId, extractQuery = null, anchorContext = null) {
+export function buildHexSigMatchQuery(codeBytes, archId, extractQuery = null, anchorContext = null, normalizationMode = 'legacy') {
   const bytes = codeBytes instanceof Uint8Array
     ? codeBytes
     : new Uint8Array(codeBytes || 0);
@@ -540,28 +540,29 @@ export function buildHexSigMatchQuery(codeBytes, archId, extractQuery = null, an
     ? archId
     : resolveHexSigArchId(archId);
 
-  const pattern = normalizePrologueBytesForArch(bytes, resolvedArch, 32);
-  const normPattern = normalizePrologueBytesForHash(bytes, resolvedArch);
+  const pattern = normalizePrologueBytesForArch(bytes, resolvedArch, 32, 2, normalizationMode);
+  const normPattern = normalizePrologueBytesForHash(bytes, resolvedArch, 2, 32, normalizationMode);
   const patternHash64 = fnv1a64(normPattern);
   const tailLen = Math.min(32, Math.max(0, bytes.length - pattern.length));
   const crc16 = tailLen > 0
-    ? computeSignatureWindowCRC(bytes, resolvedArch, 2, pattern.length, tailLen)
+    ? computeSignatureWindowCRC(bytes, resolvedArch, 2, pattern.length, tailLen, normalizationMode)
     : crc16Ccitt(pattern, pattern.length > 16 ? 16 : 0, pattern.length);
 
   const normalizerVersion = 2;
-  const legacyPattern = normalizerVersion === 2 ? normalizePrologueBytesForArch(bytes, resolvedArch, 32, 1) : null;
+  const legacyPattern = normalizerVersion === 2 ? normalizePrologueBytesForArch(bytes, resolvedArch, 32, 1, normalizationMode) : null;
   const legacyV1 = legacyPattern ? {
     pattern: legacyPattern,
     length: legacyPattern.length,
-    patternHash64: fnv1a64(normalizePrologueBytesForHash(bytes, resolvedArch, 1)),
+    patternHash64: fnv1a64(normalizePrologueBytesForHash(bytes, resolvedArch, 1, 32, normalizationMode)),
     crc16: tailLen > 0
-      ? computeSignatureWindowCRC(bytes, resolvedArch, 1, pattern.length, tailLen)
+      ? computeSignatureWindowCRC(bytes, resolvedArch, 1, pattern.length, tailLen, normalizationMode)
       : crc16Ccitt(legacyPattern, legacyPattern.length > 16 ? 16 : 0, legacyPattern.length),
     tailOffset: tailLen > 0 ? pattern.length : 0,
     tailLen,
   } : undefined;
   const baseQuery = {
     normalizerVersion,
+    normalizationMode,
     legacyV1,
     arch: resolvedArch,
     archId: resolvedArch,

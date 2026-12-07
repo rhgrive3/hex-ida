@@ -34,7 +34,7 @@ import {
   hexsigExtractArm64StructFeaturesBatch,
   hexsigScoreStructBatch,
 } from '../../core/hex-engine-bridge.js';
-import { crc16Ccitt } from './hex-sig-extractor.js';
+import { computeSignatureWindowCRC } from './hex-sig-extractor.js';
 import { HSIG1_MAX_SLOT4_BYTES, decodeHsig1Pack } from './hex-sig-pack.js';
 import { gunzipWithLimit, computeSha256Hex } from './hexsig-hub-loader.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
@@ -100,120 +100,7 @@ export function normalizeArm64Slice(bytes, maxBytes = 32) {
 }
 
 export function computeArm64TailCrc16(bytes, tailOffset, tailLen, normalizerVersion = 2) {
-  if (normalizerVersion !== 1 && normalizerVersion !== 2) return null;
-  if (
-    !(bytes instanceof Uint8Array)
-    || !Number.isSafeInteger(tailOffset) || tailOffset < 0
-    || !Number.isSafeInteger(tailLen) || tailLen <= 0
-    || tailOffset + tailLen > bytes.length
-  ) {
-    return null;
-  }
-  // Normalize continuously across the entire tail window (carrying ADRP register state across 32B boundaries)
-  // with exact parity to C++ compute_normalized_tail_crc16(HEX_SIG_FLAG_CROSS_TOOLCHAIN).
-  const normBuf = new Uint8Array(tailLen);
-  const aligned = tailLen & ~3;
-  let adrpRegMask = 0;
-  for (let off = 0; off < aligned; off += 4) {
-    if (normalizerVersion === 1 && (off & 31) === 0) adrpRegMask = 0;
-    const srcOff = tailOffset + off;
-    const w = (
-      bytes[srcOff]
-      | (bytes[srcOff + 1] << 8)
-      | (bytes[srcOff + 2] << 16)
-      | (bytes[srcOff + 3] << 24)
-    ) >>> 0;
-    let mask = 0xffffffff;
-    if (((w & 0x9f000000) >>> 0) === 0x90000000) {
-      mask = 0x9f00001f;
-      const rd = w & 31;
-      if (rd < 31) adrpRegMask |= (1 << rd);
-    } else if (((w & 0x9f000000) >>> 0) === 0x10000000) {
-      mask = 0x9f00001f;
-      const rd = w & 31;
-      if (rd < 31) adrpRegMask &= ~(1 << rd);
-    } else if ((w & 0x7c000000) === 0x14000000) {
-      mask = 0xfc000000;
-      if ((w >>> 31) !== 0) adrpRegMask &= ~0x4007ffff;
-    } else if (((w & 0xfffffc1f) >>> 0) === 0xd63f0000) {
-      adrpRegMask &= ~0x4007ffff;
-    } else if (((w & 0xff000010) >>> 0) === 0x54000000) {
-      mask = 0xff00001f;
-    } else if ((w & 0x7e000000) === 0x34000000) {
-      mask = 0xff00001f;
-    } else if ((w & 0x7e000000) === 0x36000000) {
-      mask = 0xfff8001f;
-    } else if ((w & 0x3b000000) === 0x18000000) {
-      mask = 0xff00001f;
-      const isFp = (w & 0x04000000) !== 0;
-      const isPrfm = !isFp && (w >>> 30) === 3;
-      if (!isFp && !isPrfm) {
-        const rt = w & 31;
-        if (rt < 31) adrpRegMask &= ~(1 << rt);
-      }
-    } else if ((w & 0x1f800000) === 0x11000000) {
-      const rn = (w >>> 5) & 31;
-      const rd = w & 31;
-      if (rn < 31 && (adrpRegMask & (1 << rn)) !== 0) {
-        mask = 0xff8003ff;
-      }
-      if (rd < 31) adrpRegMask &= ~(1 << rd);
-    } else if ((w & 0x3b000000) === 0x39000000) {
-      const rn = (w >>> 5) & 31;
-      const rt = w & 31;
-      if (rn < 31 && (adrpRegMask & (1 << rn)) !== 0) {
-        mask = 0xffc003ff;
-      }
-      const opc = (w >>> 22) & 3;
-      const isFp = (w & 0x04000000) !== 0;
-      const isPrfm = !isFp && (w >>> 30) === 3 && opc === 2;
-      if (!isFp && !isPrfm && opc !== 0 && rt < 31) {
-        adrpRegMask &= ~(1 << rt);
-      }
-    } else if ((w & 0x3a000000) === 0x28000000) {
-      const isFp = (w & 0x04000000) !== 0;
-      const isLoad = (w & 0x00400000) !== 0;
-      if (!isFp && isLoad) {
-        const rt = w & 31;
-        const rt2 = (w >>> 10) & 31;
-        if (rt < 31) adrpRegMask &= ~(1 << rt);
-        if (rt2 < 31) adrpRegMask &= ~(1 << rt2);
-      }
-      const wbMode = (w >>> 23) & 3;
-      if (wbMode === 1 || wbMode === 3) {
-        const rn = (w >>> 5) & 31;
-        if (rn < 31) adrpRegMask &= ~(1 << rn);
-      }
-    } else if ((w & 0x3b000000) === 0x38000000) {
-      const opc = (w >>> 22) & 3;
-      const isFp = (w & 0x04000000) !== 0;
-      const isPrfm = !isFp && (w >>> 30) === 3 && opc === 2;
-      if (!isFp && !isPrfm && opc !== 0) {
-        const rt = w & 31;
-        if (rt < 31) adrpRegMask &= ~(1 << rt);
-      }
-      if (normalizerVersion !== 1 && (w & 0x00200400) === 0x00000400) {
-        const rn = (w >>> 5) & 31;
-        if (rn < 31) adrpRegMask &= ~(1 << rn);
-      }
-    } else if (
-      (w & 0x1f800000) === 0x12800000
-      || (w & 0x1f000000) === 0x0a000000
-      || (w & 0x1f000000) === 0x0b000000
-    ) {
-      const rd = w & 31;
-      if (rd < 31) adrpRegMask &= ~(1 << rd);
-    }
-    const nw = (w & mask) >>> 0;
-    normBuf[off] = nw & 0xff;
-    normBuf[off + 1] = (nw >>> 8) & 0xff;
-    normBuf[off + 2] = (nw >>> 16) & 0xff;
-    normBuf[off + 3] = (nw >>> 24) & 0xff;
-  }
-  for (let k = aligned; k < tailLen; k++) {
-    normBuf[k] = bytes[tailOffset + k];
-  }
-  return crc16Ccitt(normBuf);
+  return computeSignatureWindowCRC(bytes, HEX_SIG_ARCH_ARM64, normalizerVersion, tailOffset, tailLen, 'cross-toolchain');
 }
 
 function isNodeRuntime() {

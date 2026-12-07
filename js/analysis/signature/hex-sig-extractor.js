@@ -311,9 +311,12 @@ export function decodeFingerprint64(buf, offset = 0) {
 /**
  * Compute normalized tail CRC16 matching C++ `compute_normalized_tail_crc16`.
  */
-export function computeNormalizedTailCrc16(codeBytes, normalizer, tailOffset, tailLen, normalizerVersion = normalizer.normalizerVersion ?? 1) {
+export function computeNormalizedTailCrc16(codeBytes, normalizer, tailOffset, tailLen, normalizerVersion = normalizer.normalizerVersion ?? 1, normalizationMode = 'legacy') {
   if (!codeBytes || !Number.isSafeInteger(tailOffset) || !Number.isSafeInteger(tailLen) || tailLen <= 0 || tailOffset < 0 || tailOffset > codeBytes.length || tailLen > codeBytes.length - tailOffset) {
     return 0;
+  }
+  if (normalizer.archId === HEXSIG_ARCH_ARM64 || normalizer.archId === HEXSIG_ARCH_X86_64) {
+    return computeSignatureWindowCRC(codeBytes, normalizer.archId, normalizerVersion, tailOffset, tailLen, normalizationMode) ?? 0;
   }
   let crc = 0xffff;
   let consumed = 0;
@@ -345,7 +348,8 @@ export function extractHexSig(codeBytes, normalizer, opts = {}) {
   }
   const bytes = codeBytes instanceof Uint8Array ? codeBytes : new Uint8Array(codeBytes || 0);
   const normalizerVersion = opts.normalizerVersion ?? normalizer.normalizerVersion ?? 1;
-  const norm = normalizer.normalizePrologue(bytes, { ...opts, normalizerVersion });
+  const normalizationMode = opts.normalizationMode ?? 'legacy';
+  const norm = normalizer.normalizePrologue(bytes, { ...opts, normalizerVersion, normalizationMode });
 
   const pattern = new Uint8Array(HEXSIG_PATTERN_LEN);
   const mask = new Uint8Array(HEXSIG_PATTERN_LEN);
@@ -367,16 +371,16 @@ export function extractHexSig(codeBytes, normalizer, opts = {}) {
   const tailOffset = opts.tailOffset ?? (bytes.length > len ? len : 0);
   const tailLen = opts.tailLen ?? (bytes.length > len ? Math.min(32, bytes.length - len) : 0);
   const tailCrc16 = tailLen > 0
-    ? computeNormalizedTailCrc16(bytes, normalizer, tailOffset, tailLen, normalizerVersion)
+    ? computeNormalizedTailCrc16(bytes, normalizer, tailOffset, tailLen, normalizerVersion, normalizationMode)
     : crc16Ccitt(pattern, len > 16 ? 16 : 0, len);
 
   const legacyNorm = normalizerVersion === 2 && normalizer.archId === HEXSIG_ARCH_ARM64
-    ? normalizer.normalizePrologue(bytes, { ...opts, normalizerVersion: 1, tailOnly: true }) : null;
+    ? normalizer.normalizePrologue(bytes, { ...opts, normalizerVersion: 1, normalizationMode, tailOnly: true }) : null;
   const legacyV1 = legacyNorm ? {
     pattern: legacyNorm.pattern,
     length: legacyNorm.length,
     patternHash64: fnv1a64(legacyNorm.pattern.subarray(0, legacyNorm.length)),
-    crc16: tailLen > 0 ? computeNormalizedTailCrc16(bytes, normalizer, tailOffset, tailLen, 1)
+    crc16: tailLen > 0 ? computeNormalizedTailCrc16(bytes, normalizer, tailOffset, tailLen, 1, normalizationMode)
       : crc16Ccitt(legacyNorm.pattern, len > 16 ? 16 : 0, len),
     tailOffset, tailLen,
   } : undefined;
@@ -422,6 +426,7 @@ export function extractHexSig(codeBytes, normalizer, opts = {}) {
 
   return {
     normalizerVersion,
+    normalizationMode,
     legacyV1,
     archId: normalizer.archId ?? HEXSIG_ARCH_ARM64,
     pattern,
@@ -442,7 +447,7 @@ export function extractHexSig(codeBytes, normalizer, opts = {}) {
 
 
 // Shared byte normalization used by scanner and per-candidate signature matching.
-export function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32, normalizerVersion = 2) {
+export function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32, normalizerVersion = 2, normalizationMode = 'legacy') {
   const limit = Math.min(maxBytes, bytes.length);
   if (limit <= 0) return new Uint8Array(0);
   if (archId === HEXSIG_ARCH_ARM64) {
@@ -455,7 +460,8 @@ export function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32, norm
       if ((w & 0x1f000000) === 0x10000000) {
         m = 0x9f00001f;
         const rd = w & 31;
-        if (rd < 31) adrpRegMask = (adrpRegMask | (1 << rd)) >>> 0;
+        if (rd < 31) adrpRegMask = normalizationMode === 'cross-toolchain' && (w >>> 31) === 0
+          ? (adrpRegMask & ~(1 << rd)) >>> 0 : (adrpRegMask | (1 << rd)) >>> 0;
       } else if ((w & 0x7c000000) === 0x14000000) {
         m = 0xfc000000;
         if (((w & 0x80000000) >>> 0) !== 0) adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
@@ -473,7 +479,7 @@ export function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32, norm
           const rt = w & 31;
           if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
         }
-      } else if ((w & 0x7f800000) === 0x11000000) {
+      } else if ((w & (normalizationMode === 'cross-toolchain' ? 0x1f800000 : 0x7f800000)) === 0x11000000) {
         const rn = (w >>> 5) & 31;
         const rd = w & 31;
         if (rn < 31 && ((adrpRegMask & (1 << rn)) !== 0)) m = 0xff8003ff;
@@ -513,7 +519,8 @@ export function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32, norm
           const rn = (w >>> 5) & 31;
           if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
         }
-      } else {
+      } else if (normalizationMode !== 'cross-toolchain' || (w & 0x1f800000) === 0x12800000 ||
+          (w & 0x1f000000) === 0x0a000000 || (w & 0x1f000000) === 0x0b000000) {
         const rd = w & 31;
         if (rd < 31) adrpRegMask = (adrpRegMask & ~(1 << rd)) >>> 0;
       }
@@ -529,88 +536,11 @@ export function normalizePrologueBytesForArch(bytes, archId, maxBytes = 32, norm
   return bytes.subarray(0, limit);
 }
 
-export function normalizePrologueBytesForHash(bytes, archId, normalizerVersion = 2, maxBytes = 32) {
+export function normalizePrologueBytesForHash(bytes, archId, normalizerVersion = 2, maxBytes = 32, normalizationMode = 'legacy') {
   if (!bytes || bytes.length === 0) return new Uint8Array(0);
   if (archId === HEXSIG_ARCH_ARM64) {
-    const normLen = Math.min(32, bytes.length & ~3);
-    if (normLen === 0) return bytes.subarray(0, Math.min(32, bytes.length));
-    const out = new Uint8Array(normLen);
-    let adrpRegMask = 0;
-    for (let off = 0; off < normLen; off += 4) {
-      const w = (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0;
-      let m = 0xffffffff;
-      if ((w & 0x1f000000) === 0x10000000) {
-        m = 0x9f00001f;
-        const rd = w & 31;
-        if (rd < 31) adrpRegMask = (adrpRegMask | (1 << rd)) >>> 0;
-      } else if ((w & 0x7c000000) === 0x14000000) {
-        m = 0xfc000000;
-        if (((w & 0x80000000) >>> 0) !== 0) adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
-      } else if (((w & 0xfffffc1f) >>> 0) === 0xd63f0000) {
-        adrpRegMask = (adrpRegMask & ~0x4007ffff) >>> 0;
-      } else if (((w & 0xff000010) >>> 0) === 0x54000000 || (w & 0x7e000000) === 0x34000000) {
-        m = 0xff00001f;
-      } else if ((w & 0x7e000000) === 0x36000000) {
-        m = 0xfff8001f;
-      } else if ((w & 0x3b000000) === 0x18000000) {
-        m = 0xff00001f;
-        const isFp = (w & 0x04000000) !== 0;
-        const isPrfm = !isFp && ((w >>> 30) === 3);
-        if (!isFp && !isPrfm) {
-          const rt = w & 31;
-          if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
-        }
-      } else if ((w & 0x7f800000) === 0x11000000) {
-        const rn = (w >>> 5) & 31;
-        const rd = w & 31;
-        if (rn < 31 && ((adrpRegMask & (1 << rn)) !== 0)) m = 0xff8003ff;
-        if (rd < 31) adrpRegMask = (adrpRegMask & ~(1 << rd)) >>> 0;
-      } else if ((w & 0x3b000000) === 0x39000000) {
-        const rn = (w >>> 5) & 31;
-        const rt = w & 31;
-        if (rn < 31 && ((adrpRegMask & (1 << rn)) !== 0)) m = 0xffc003ff;
-        const opc = (w >>> 22) & 3;
-        const isFp = (w & 0x04000000) !== 0;
-        const isPrfm = !isFp && ((w >>> 30) === 3) && (opc === 2);
-        if (!isFp && !isPrfm && opc !== 0 && rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
-      } else if ((w & 0x3a000000) === 0x28000000) {
-        const isFp = (w & 0x04000000) !== 0;
-        const isLoad = (w & 0x00400000) !== 0;
-        if (!isFp && isLoad) {
-          const rt = w & 31;
-          const rt2 = (w >>> 10) & 31;
-          if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
-          if (rt2 < 31) adrpRegMask = (adrpRegMask & ~(1 << rt2)) >>> 0;
-        }
-        const wbMode = (w >>> 23) & 3;
-        if (wbMode === 1 || wbMode === 3) {
-          const rn = (w >>> 5) & 31;
-          if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
-        }
-      } else if ((w & 0x3b000000) === 0x38000000) {
-        const opc = (w >>> 22) & 3;
-        const isFp = (w & 0x04000000) !== 0;
-        const isPrfm = !isFp && ((w >>> 30) === 3) && (opc === 2);
-        if (!isFp && !isPrfm && opc !== 0) {
-          const rt = w & 31;
-          if (rt < 31) adrpRegMask = (adrpRegMask & ~(1 << rt)) >>> 0;
-        }
-        // bit 21 == 0 and bit 10 == 1: immediate pre/post-index, not register offset.
-        if (normalizerVersion !== 1 && (w & 0x00200400) === 0x00000400) {
-          const rn = (w >>> 5) & 31;
-          if (rn < 31) adrpRegMask = (adrpRegMask & ~(1 << rn)) >>> 0;
-        }
-      } else {
-        const rd = w & 31;
-        if (rd < 31) adrpRegMask = (adrpRegMask & ~(1 << rd)) >>> 0;
-      }
-      const nw = (w & m) >>> 0;
-      out[off] = nw & 0xff;
-      out[off + 1] = (nw >>> 8) & 0xff;
-      out[off + 2] = (nw >>> 16) & 0xff;
-      out[off + 3] = (nw >>> 24) & 0xff;
-    }
-    return out;
+    const len = Math.min(maxBytes, bytes.length & ~3);
+    return normalizePrologueBytesForArch(bytes, archId, len || Math.min(maxBytes, bytes.length), normalizerVersion, normalizationMode);
   }
   if (archId === HEXSIG_ARCH_X86_64) {
     const normLen = Math.min(maxBytes, bytes.length);
@@ -728,15 +658,16 @@ export function normalizePrologueBytesForHash(bytes, archId, normalizerVersion =
   return bytes.subarray(0, Math.min(32, bytes.length));
 }
 
-export function computeSignatureWindowCRC(bytes, archId, version, offset, length) {
+export function computeSignatureWindowCRC(bytes, archId, version, offset, length, normalizationMode = 'legacy') {
   if (!(bytes instanceof Uint8Array) || !Number.isInteger(offset) || !Number.isInteger(length) || offset < 0 || length <= 0 || length > 0xffff || offset > bytes.length || length > bytes.length - offset || (version !== 1 && version !== 2)) return null;
   if (archId !== HEXSIG_ARCH_ARM64 && archId !== HEXSIG_ARCH_X86_64) return null;
+  if (normalizationMode !== 'legacy' && normalizationMode !== 'cross-toolchain') return null;
   const chunkSize = version === 1 ? 32 : length;
   let crc = 0xffff;
   for (let consumed = 0; consumed < length; consumed += chunkSize) {
     const part = bytes.subarray(offset + consumed, offset + Math.min(length, consumed + chunkSize));
     const norm = archId === HEXSIG_ARCH_ARM64
-      ? normalizePrologueBytesForArch(part, archId, part.length, version)
+      ? normalizePrologueBytesForArch(part, archId, part.length, version, normalizationMode)
       : normalizePrologueBytesForHash(part, archId, version, part.length);
     crc = crc16Ccitt(norm, 0, norm.length, crc);
   }

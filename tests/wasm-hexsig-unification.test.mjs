@@ -517,3 +517,29 @@ test('legacy HSIG v1 and current v2 tail checksums retain their own matching sem
     assert.equal(index.match(buildHexSigMatchQuery(changed, HEXSIG_ARCH_ARM64)).exactPatternMatch, false);
   }
 });
+
+test('signature producer and matcher use the same architecture, mode and version', async () => {
+  const { extractHexSig, computeSignatureWindowCRC, HEXSIG_ARCH_X86_64 } = await import('../js/analysis/signature/hex-sig-extractor.js');
+  const { x8664HexSigNormalizer } = await import('../js/targets/architecture/x86_64/hexsig-norm.js');
+  const { arm64HexSigNormalizer } = await import('../js/targets/architecture/arm64/hexsig-norm.js');
+  const { HexSigIndex } = await import('../js/analysis/signature/hex-sig-index.js');
+  const x64 = Uint8Array.from([...Array(32+30).fill(0x90), 0x48,0xb8,1,2,3,4,5,6,7,8,0xc3]);
+  assert.notEqual(computeSignatureWindowCRC(x64,HEXSIG_ARCH_X86_64,1,32,41),computeSignatureWindowCRC(x64,HEXSIG_ARCH_X86_64,2,32,41));
+  const xs = extractHexSig(x64,x8664HexSigNormalizer,{normalizerVersion:2,tailOffset:32,tailLen:41});
+  assert.equal(xs.crc16,computeSignatureWindowCRC(x64,HEXSIG_ARCH_X86_64,2,32,41));
+  const arm = wordsToBytes([...Array(8).fill(0xd503201f),0x10000014,0xf9400681]);
+  for (const version of [1,2]) {
+    const legacy=computeSignatureWindowCRC(arm,HEXSIG_ARCH_ARM64,version,32,8,'legacy');
+    const cross=computeSignatureWindowCRC(arm,HEXSIG_ARCH_ARM64,version,32,8,'cross-toolchain');
+    assert.notEqual(legacy,cross);
+    assert.equal(cross,computeArm64TailCrc16(arm,32,8,version));
+    const sig=extractHexSig(arm,arm64HexSigNormalizer,{normalizerVersion:version,normalizationMode:'cross-toolchain',tailOffset:32,tailLen:8});
+    assert.equal(sig.crc16,cross);
+    const entry={...sig,symbolName:'cross_mode',baseConfidence:900,minFuncLen:arm.length};
+    const index=new HexSigIndex(decodeHsig1Pack(encodeHsig1Pack({entries:[entry]})).entries);
+    const query=buildHexSigMatchQuery(arm,HEXSIG_ARCH_ARM64,null,null,'cross-toolchain');
+    assert.equal(index.match(query).exactPatternMatch,true);
+    assert.equal(await ensureHexSigWasmReady(),true);
+    assert.equal(index.matchWasm(arm,HEXSIG_ARCH_ARM64,{normalizationMode:'cross-toolchain'})?.symbolName,'cross_mode');
+  }
+});

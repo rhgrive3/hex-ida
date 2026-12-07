@@ -192,7 +192,11 @@ export class HexSigIndex {
         recordFallback('HEXSIG_MOUNT_FAIL');
         return null;
       }
-      const rStatus = ex.hex_hexsig_match_fn(codePtr, codeBytes.length, archId >>> 0, outPtr);
+      const cross = opts.normalizationMode === 'cross-toolchain';
+      if (cross && typeof ex.hex_hexsig_match_fn_ex !== 'function') return null;
+      const rStatus = cross
+        ? ex.hex_hexsig_match_fn_ex(codePtr, codeBytes.length, codeBytes.length, archId >>> 0, 1, 0, outPtr)
+        : ex.hex_hexsig_match_fn(codePtr, codeBytes.length, archId >>> 0, outPtr);
       if (rStatus !== 0) {
         recordFallback('HEXSIG_MATCH_FAIL');
         return null;
@@ -278,7 +282,7 @@ export class HexSigIndex {
     const archId = query.arch ?? query.archId ?? HEXSIG_ARCH_ARM64;
 
     if (opts.preferWasm && query.codeBytes) {
-      const wasmHit = this.matchWasm(query.codeBytes, archId, opts);
+      const wasmHit = this.matchWasm(query.codeBytes, archId, { ...opts, normalizationMode: query.normalizationMode ?? 'legacy' });
       if (wasmHit !== null) return wasmHit;
     }
 
@@ -386,8 +390,9 @@ export class HexSigIndex {
       if (patternMatched && requiresTailCrc) {
         const offset = entry.tailOffset;
         if (query.codeBytes instanceof Uint8Array) {
-          const key = `${archId}:${entryVersion}:${offset}:${entryTailLen}`;
-          if (!windowCrcs.has(key)) windowCrcs.set(key, computeSignatureWindowCRC(query.codeBytes, archId, entryVersion, offset, entryTailLen));
+          const mode = query.normalizationMode ?? 'legacy';
+          const key = `${archId}:${entryVersion}:${mode}:${offset}:${entryTailLen}`;
+          if (!windowCrcs.has(key)) windowCrcs.set(key, computeSignatureWindowCRC(query.codeBytes, archId, entryVersion, offset, entryTailLen, mode));
           queryCrc = windowCrcs.get(key);
         } else if (patternQuery?.tailOffset === offset && patternQuery?.tailLen === entryTailLen) {
           queryCrc = patternQuery.crc16;
