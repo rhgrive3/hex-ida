@@ -1211,26 +1211,37 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // G9: do not invent an argument count or return shape.
       s.has_proto = false;
       s.partial = true;
-      // AAPCS64 GP and FP/SIMD allocation banks overflow independently.
-      // Guessed arguments are materialized as a GP prefix followed by an FP
-      // prefix; test each full bank at its corresponding position.
+      // GP and FP/SIMD banks overflow independently. Aggregates can spill
+      // before a bank is full: a two-register GP aggregate with only x7
+      // left, or a four-member HFA/HVA with only v5..v7 left.
+      // Guessed arguments are emitted as a GP prefix and then an FP prefix.
       const SsaCallRegSnapshot* snap = find_snapshot(fn, i);
-      const bool valid_args = snap && fn.call_args && ins.call_arg_cnt >= 8u &&
+      const bool valid_args = snap && fn.call_args &&
           ins.call_arg_off <= fn.num_call_args &&
           ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off;
-      bool full_gp_prefix = valid_args;
-      for (uint32_t r = 0u; full_gp_prefix && r < 8u; ++r) {
-        const uint32_t value = fn.call_args[ins.call_arg_off + r];
-        full_gp_prefix = value < fn.num_insts && value == snap->gp[r];
+      uint32_t gp_prefix = 0u;
+      if (valid_args) {
+        for (; gp_prefix < 8u && gp_prefix < ins.call_arg_cnt; ++gp_prefix) {
+          const uint32_t value = fn.call_args[ins.call_arg_off + gp_prefix];
+          if (value >= fn.num_insts || value != snap->gp[gp_prefix]) break;
+        }
       }
-      bool full_fp_prefix = valid_args && kCallSnapVecRegs >= 8u;
-      for (uint32_t r = 0u; full_fp_prefix && r < 8u; ++r) {
-        const uint32_t value = fn.call_args[ins.call_arg_off + ins.call_arg_cnt - 8u + r];
-        full_fp_prefix = value < fn.num_insts && value == snap->vec[r];
+      uint32_t fp_prefix = 0u;
+      if (valid_args) {
+        // Do not assume that the first unmatched GP entry is the FP start:
+        // the materialized GP prefix can contain unknown positional holes.
+        for (uint32_t count = 5u; count <= kCallSnapVecRegs && count <= ins.call_arg_cnt; ++count) {
+          bool match = true;
+          for (uint32_t r = 0u; r < count; ++r) {
+            const uint32_t value = fn.call_args[ins.call_arg_off + ins.call_arg_cnt - count + r];
+            if (value >= fn.num_insts || value != snap->vec[r]) { match = false; break; }
+          }
+          if (match) fp_prefix = count;
+        }
       }
-      const bool full_arg_bank = full_gp_prefix || full_fp_prefix;
-      s.unprototyped_stack_args_unknown = (has_saved_stack_store || (has_stack_store && full_arg_bank)) &&
-          unknown_stack_args_may_read_store(fn, i, snap, /*check_all_stores=*/full_arg_bank, scratch);
+      const bool possible_bank_overflow = gp_prefix >= 7u || fp_prefix >= 5u;
+      s.unprototyped_stack_args_unknown = (has_saved_stack_store || (has_stack_store && possible_bank_overflow)) &&
+          unknown_stack_args_may_read_store(fn, i, snap, /*check_all_stores=*/possible_bank_overflow, scratch);
       continue;
     }
 

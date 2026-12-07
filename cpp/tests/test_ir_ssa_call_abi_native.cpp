@@ -1383,6 +1383,36 @@ static void test_full_fp_prefix_local_vs_outgoing_stack_args() {
   CHECK(b_local.table.count == 1u && !b_local.table.sites[0].unprototyped_stack_args_unknown);
 }
 
+static void test_partial_fp_bank_hfa_overflow() {
+  // Five independent double arguments followed by a four-double HFA.
+  // The remaining three FP registers cannot hold the HFA, which is stored
+  // in its entirety at the first outgoing stack slot.
+  const uint32_t prog[] = {
+      enc_sub_sp(32u),
+      0xFD400260u, 0xFD400661u, 0xFD400A62u, 0xFD400E63u, 0xFD401264u,
+      0xFD401670u, 0xFD401A71u, 0xFD401E72u, 0xFD402273u,
+      0xFD0003F0u, 0xFD0007F1u, 0xFD000BF2u, 0xFD000FF3u,
+      enc_bl(16), enc_add_sp(32u), enc_ret(),
+  };
+  Built b;
+  build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+  CHECK(b.table.count == 1u);
+  CHECK(b.fn.insts[b.table.sites[0].call_inst_id].call_arg_cnt == 5u);
+  CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+
+  const uint32_t local[] = {
+      enc_sub_sp(32u),
+      0xFD400260u, 0xFD400661u, 0xFD400A62u, 0xFD400E63u, 0xFD401264u,
+      enc_bl(16),
+      0xFD401670u, 0xFD0003F0u, 0xFD4003E0u,
+      enc_add_sp(32u), enc_ret(),
+  };
+  Built l;
+  build_unproto(l, local, sizeof(local) / sizeof(local[0]), true, Arm64AbiVariant::AAPCS64);
+  CHECK(l.table.count == 1u);
+  CHECK(!l.table.sites[0].unprototyped_stack_args_unknown);
+}
+
 static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
   // 1. L-after: full x0..x7 prefix, local at [sp, #0] stored before call and reloaded after call -> safe!
   {
@@ -2959,6 +2989,7 @@ int main() {
   test_fp_return_excludes_clobbered_x0();
   test_known_fp_return_is_not_proof_of_opaque_arg();
   test_full_fp_prefix_local_vs_outgoing_stack_args();
+  test_partial_fp_bank_hfa_overflow();
   test_callee_saved_spill_marking();
   test_full_gp_prefix_local_vs_outgoing_stack_args();
   test_deep_unbounded_sp_and_memory_ssa();
