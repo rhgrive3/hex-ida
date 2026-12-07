@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { matchFormulas, formulaEvidenceObserverFailed } from '../js/comprehend.js';
-import { bin, constNode, regNode } from '../js/expr.js';
+import { bin, constNode, foldMagic, regNode } from '../js/expr.js';
 import { createFormulaEvidence, formulaEvidenceEnabled, instrumentFormulaEvidence } from './accuracy-formula-evidence.mjs';
 
 test('hosted formula evidence is opt-out and local evidence is opt-in', () => {
@@ -130,7 +130,8 @@ test('rejection counters correlate only still-missing divisors and never print s
     const x = regNode(privateName, 852851);
     const p = 1n << 65n;
     const m = (p + privateDivisor - 1n) / privateDivisor;
-    const hi = bin('smulh', x, constNode(m), 64);
+    const derived = bin('add', x, constNode(3n), 64);
+    const hi = bin('smulh', derived, constNode(m), 64);
     const shifted = bin('sar', hi, constNode(1n), 64);
     const sign = bin('shr', { k: 'un', op: 'uxt32', a: hi }, constNode(31n), 32);
     const sum = bin('add', shifted, sign, 64);
@@ -164,4 +165,32 @@ test('diagnostic distinguishes a stricter rounding bound from withheld eager inp
   assert.deepEqual(probe(13n, regNode('arg')), { 'rounding-bound': 1 });
   const mem = { k: 'mem', base: regNode('pointer'), size: 4 };
   assert.deepEqual(probe(19n, { k: 'un', op: 'uxt32', a: mem }), { 'nonnegative-derived': 1 });
+});
+
+test('the unchanged formula matcher sees the real inner division in signed floor and corrected graphs', () => {
+  const n = { k: 'arg', n: 0 };
+  const high = bin('smulh', n, constNode(0x1af286bca1af286cn), 64);
+  const floor = foldMagic(bin('sar', high, constNode(1n), 64), 0);
+  const corrected = foldMagic(bin('add', floor, bin('shr', high, constNode(63n), 64), 64), 0);
+  assert.equal(floor.op, 'sub');
+  assert.equal(floor.a.op, 'sdiv');
+  assert.equal(corrected.op, 'sdiv');
+  for (const graph of [floor, corrected]) {
+    const match = matchFormulas([{ expr: graph, row: 0 }], [{ text: 'synthetic explanation ÷ 19' }], null);
+    assert.equal(match?.ratio, 1);
+    assert.equal(match?.hits.length, 1);
+    assert.equal(match?.hits[0]?.used, 'div');
+  }
+});
+
+test('quotient-sign correction cannot reinterpret signed divisor bits as a large positive literal', () => {
+  const n = { k: 'arg', n: 0 };
+  const negativeDivisorBits = constNode(0xffffffffffffffffn);
+  const quotient = bin('sdiv', n, negativeDivisorBits, 64);
+  const subtraction = bin('sub', quotient, bin('shr', n, constNode(63n), 64), 64);
+  const corrected = foldMagic(bin('add', subtraction, bin('shr', subtraction, constNode(63n), 64), 64), 0);
+  assert.notStrictEqual(corrected, quotient);
+  assert.equal(corrected.op, 'add');
+  assert.equal(7n / BigInt.asIntN(64, negativeDivisorBits.v), -7n);
+  assert.equal(-7n + (BigInt.asUintN(64, -7n) >> 63n), -6n);
 });

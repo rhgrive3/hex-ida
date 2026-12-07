@@ -1630,15 +1630,20 @@ function soloMagic(n) {
   if (n.op === 'sar') {
     const u = (n.bits || 64) === 64 ? unwrapShift(n) : null;
     const hi = u && directPositiveSignedHigh(u.inner);
-    if (hi?.n?.k !== 'un' || hi.n.op !== 'uxt32') return null;
-    // Eager simplification happens before the next instruction is known.
-    // If it consumes the sign of the original high product, rematerializing
-    // a load or call in both expressions changes observable effects. Only
-    // use this path for a plain argument or register, without hidden provenance.
-    const src = stripPatternUxt32(hi.n.a);
-    if (!plainIntegerLeaf(src)) return null;
-    // Keep the existing exact signed reciprocal proof, even for this subset.
-    return asMagicDivision(u.inner, u.shift, 'sdiv');
+    if (!hi) return null;
+    // An eager rewrite may make both the quotient and a later correction
+    // use the same dividend. Only re-read stable named storage; never
+    // expand a load, call, register cut, or other hidden producer.
+    if (hi.n?.k === 'un' && hi.n.op === 'uxt32') {
+      if (!plainIntegerLeaf(stripPatternUxt32(hi.n.a))) return null;
+      return asMagicDivision(u.inner, u.shift, 'sdiv');
+    }
+    if (!plainIntegerLeaf(hi.n)) return null;
+    const div = asMagicDivision(u.inner, u.shift, 'sdiv');
+    if (!div) return null;
+    // The proven reciprocal rounds down one more than truncation on every
+    // negative input, including exact negative multiples of the divisor.
+    return bin('sub', div, bin('shr', hi.n, constNode(63n), 64), 64);
   }
   if (n.op !== 'shr') return null;
   const u = unwrapShift(n);
@@ -1695,6 +1700,20 @@ function stripPatternUxt32(n) {
 
 /** `(X >> s) + (X >>> 63)` の形なら、X を割り算として読み直す。 */
 function signFix(shifted, signBit, addBits) {
+  // A normalized full-width signed floor quotient already contains the
+  // negative adjustment. Cancel it only for the same captured sign bit.
+  if ((addBits || 64) === 64 && shifted?.k === 'bin' && shifted.op === 'sub' &&
+      (shifted.bits || 64) === 64 && signBit?.k === 'bin' && signBit.op === 'shr' &&
+      (signBit.bits || 64) === 64 && constOf(signBit.b) === 63n) {
+    const div = shifted.a, bias = shifted.b, d = constOf(shifted.a?.b);
+    if (div?.k === 'bin' && div.op === 'sdiv' && (div.bits || 64) === 64 &&
+        d != null && d >= 2n && d <= 0x7fffffffffffffffn && plainIntegerLeaf(div.a) &&
+        bias?.k === 'bin' && bias.op === 'shr' && (bias.bits || 64) === 64 &&
+        bias.a === div.a && constOf(bias.b) === 63n) {
+      const highWithSameSign = directPositiveSignedHigh(signBit.a);
+      if (signBit.a === div.a || signBit.a === shifted || highWithSameSign?.n === div.a) return div;
+    }
+  }
   // The signed high product is already the floor when the reciprocal does
   // not require an extra shift. Accept only correction from this exact,
   // full-width high product and keep the same signed reciprocal proof.

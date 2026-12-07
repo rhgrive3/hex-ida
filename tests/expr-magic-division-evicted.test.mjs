@@ -436,10 +436,10 @@ test('a direct signed high floor quotient is a truncating divide only after UXTW
   ]);
   const result = render(buildValues(pattern('uxtw x8, w0')).defs.get(6).x0);
   assert.match(result, /\/ 19\b/, result);
-  for (const first of ['mov x8, x0', 'sxtw x8, w0']) {
-    const raw = render(buildValues(pattern(first)).defs.get(6).x0);
-    assert.doesNotMatch(raw, /\/ 19\b/, raw);
-  }
+  const signAware = render(buildValues(pattern('mov x8, x0')).defs.get(6).x0);
+  assert.match(signAware, /\/ 19\b.*-.*>> 63\b/, signAware);
+  const raw = render(buildValues(pattern('sxtw x8, w0')).defs.get(6).x0);
+  assert.doesNotMatch(raw, /\/ 19\b/, raw);
   const M = 0x1af286bca1af286cn;
   const edge = [0n, 1n, 18n, 19n, 20n, 0xffffffffn];
   let seed = 1n;
@@ -467,7 +467,10 @@ test('full-width dividend sign can correct a direct positive signed high product
     ['mov x8, x0', 'mov x9, #0x8000000000000000', 'smulh x23, x8, x9', ...tail],
   ]) {
     const raw = graph(negative);
-    assert.doesNotMatch(raw, /\s\/\s\d/, raw);
+    // The ASR may already be normalized to /19 minus its own sign;
+    // the unrelated or narrowed correction must remain a separate operation.
+    if (/\/ 19\b/.test(raw)) assert.match(raw, /\/ 19\b.*-.*>> 63\b.*\+.*>> (?:31|63)\b/, raw);
+    else assert.match(raw, /\+.*>> (?:31|63)\b/, raw);
   }
   const M = 0x1af286bca1af286cn, limit = 1n << 63n;
   const edge = [-limit, -limit+1n, -20n, -19n, -18n, -1n, 0n, 1n, 18n, 19n, 20n, limit-1n];
@@ -522,4 +525,78 @@ test('LLVM-style signed high product with no extra shift recovers truncation', (
     const out = graph(lines);
     assert.doesNotMatch(out, /\s\/\s\d/, out);
   }
+});
+
+test('positive signed high floor is quotient minus divisor-independent sign, without adding an evaluation', () => {
+  const p = 1n << 65n, limit = 1n << 63n;
+  const evalValue = (n, x) => {
+    if (n.k === 'arg') return x;
+    if (n.k === 'const') return n.v;
+    if (n.op === 'sub') return BigInt.asIntN(64, evalValue(n.a, x) - evalValue(n.b, x));
+    if (n.op === 'shr') return BigInt.asUintN(64, evalValue(n.a, x)) >> evalValue(n.b, x);
+    if (n.op === 'sdiv') return evalValue(n.a, x) / evalValue(n.b, x);
+    throw new Error('unexpected synthetic expression shape: ' + n.k + '/' + n.op);
+  };
+  for (const divisor of [7n, 9n, 19n, 27n]) {
+    const magic = (p + divisor - 1n) / divisor;
+    const model = modelOf([`mov x9, #0x${magic.toString(16)}`, 'smulh x23, x0, x9', 'asr x0, x23, #1', 'ret']);
+    const value = buildValues(model).defs.get(2).x0;
+    assert.equal(value.op, 'sub', render(value));
+    assert.equal(value.a.op, 'sdiv');
+    assert.equal(value.b.op, 'shr');
+    assert.strictEqual(value.a.a, value.b.a, 'both operations name the same stable captured input');
+    const inputs = [-limit, -limit + 1n, -divisor - 1n, -divisor, -divisor + 1n, -1n, 0n, 1n,
+      divisor - 1n, divisor, divisor + 1n, limit - 1n];
+    let seed = 27n;
+    for (let i = 0; i < 256; ++i) {
+      seed = BigInt.asIntN(64, seed * 6364136223846793005n + 1442695040888963407n);
+      inputs.push(seed);
+    }
+    for (const n of inputs) {
+      assert.equal(evalValue(value, n), BigInt.asIntN(64, n * magic >> 64n) >> 1n);
+    }
+    const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'synthetic_signed_floor' }));
+    assert.match(code, new RegExp(`/ ${divisor}\\b.*-.*>> 63\\b`), code);
+    assert.doesNotMatch(code, /smulh\(/, code);
+  }
+});
+
+test('signed-floor rewrites compose with matching corrections but do not invent a new read', () => {
+  const prefix = [...SIGNED_19, 'smulh x23, x0, x9', 'asr x26, x23, #1'];
+  for (const signSource of ['x0', 'x23', 'x26']) {
+    const model = modelOf([...prefix, `add x0, x26, ${signSource}, lsr #63`, 'ret']);
+    const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'synthetic_signed_correction' }));
+    assert.equal((code.match(/\/ 19\b/g) || []).length, 1, code);
+    assert.doesNotMatch(code, />> 63\b/, code);
+  }
+
+  const model = modelOf(['ldr x8, [x0]', ...SIGNED_19, 'smulh x23, x8, x9', 'asr x0, x23, #1', 'ret']);
+  const code = decompiledText(decompileLegacy(model, { addr: 0x100000n, name: 'synthetic_effectful_floor' }));
+  assert.equal((code.match(/\*\(uint64\s*\*\)/g) || []).length, 1, code);
+  assert.doesNotMatch(code, /\/ 19\b/, code);
+});
+
+test('signed-floor normalization retains W narrowing and the original value across alias clobbers', () => {
+  const prefix = ['mov x8, x0', ...SIGNED_19, 'smulh x23, x8, x9'];
+  const asr = 'asr x26, x23, #1', correction = 'add x0, x26, x8, lsr #63';
+  const legacy = lines => decompiledText(decompileLegacy(modelOf([...lines, 'ret']),
+    { addr: 0x100000n, name: 'synthetic_narrow_or_aliased' }));
+  const beforeW = legacy([...prefix, 'mov w24, w23', 'asr x26, x24, #1', correction]);
+  assert.match(beforeW, /\(uint32\)smulh.*>> 1\b.*\+.*>> 63\b/, beforeW);
+  assert.doesNotMatch(beforeW, /\/ 19\b/, beforeW);
+  const afterW = legacy([...prefix, asr, 'mov w25, w26', 'add x0, x25, x8, lsr #63']);
+  assert.match(afterW, /\(uint32\).*\/ 19\b.*-.*>> 63\b.*\+.*>> 63\b/, afterW);
+  const inputClobber = legacy([...prefix, 'mov x0, x17', 'asr x0, x23, #1']);
+  assert.match(inputClobber, /x0 = x17;\s*return .*a1\) \/ 19\b.*a1\) >> 63\b/, inputClobber);
+  const alias = legacy(['mov x22, x17', 'mov x8, x22', ...SIGNED_19, 'smulh x23, x8, x9',
+    'mov x17, x0', asr, 'add x0, x26, x22, lsr #63']);
+  assert.match(alias, /x22 = x17;[\s\S]*x23 = smulh\(x17,[^;]+;\s*x17 = a1;/, alias);
+  assert.match(alias, /return .*x23\) >> 1\b.*x22\) >> 63\b/, alias);
+
+  const n = -19n, m = 0x1af286bca1af286cn;
+  const high = n * m >> 64n, floor = high >> 1n;
+  assert.equal((BigInt.asUintN(32, high) >> 1n) + 1n, 2147483647n);
+  assert.equal(BigInt.asUintN(32, floor) + 1n, 4294967295n);
+  assert.equal(floor, -2n);
+  assert.equal(n / 19n, -1n);
 });
