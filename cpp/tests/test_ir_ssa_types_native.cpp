@@ -1438,7 +1438,7 @@ void test_aliased_result_and_scratch_arena_compaction() {
   static uint8_t aliased_buf[4 * 1024 * 1024];
 
   // Subcase A: > 1 chunk without growing type_chunks table (num_chunks <= initial_chunk_cap).
-  // Subcase B: > 2 chunks AND grows type_chunks table (count == kChunkSize * 2 + 32,
+  // Subcase B: > 2 chunks AND grows type_chunks table (count == kChunkSize * 2,
   // with value_count == count so unique_count == count + 1 exceeds initial chunk_cap
   // when count is an exact multiple of kChunkSize).
   const uint32_t counts[] = {IrTypeMap::kChunkSize + 16u, IrTypeMap::kChunkSize * 2u};

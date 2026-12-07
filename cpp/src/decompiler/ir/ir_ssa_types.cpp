@@ -1754,17 +1754,19 @@ HexStatus propagate_ssa_types(
     const uint32_t num_chunks =
         (out_map->unique_count + IrTypeMap::kChunkSize - 1u) >> IrTypeMap::kChunkShift;
     const uint32_t extra_chunks = (num_chunks > 1u) ? (num_chunks - 1u) : 0u;
-    static constexpr uint32_t kStackChunkPtrCap = 64u;
-    IrType* stack_chunk_ptrs[kStackChunkPtrCap];
-    IrType** src_chunks = (num_chunks <= kStackChunkPtrCap)
-                              ? stack_chunk_ptrs
-                              : scratch_arena.alloc<IrType*>(num_chunks);
+    // Keep the temporary chunk-pointer snapshot strictly on the stack so
+    // compaction never reads memory inside scratch_arena after restore().
+    static constexpr uint32_t kStackChunkPtrCap = 256u;
+    IrType* src_chunks[kStackChunkPtrCap];
     const uintptr_t arena_base = reinterpret_cast<uintptr_t>(result_arena.base());
     constexpr size_t kAlign = alignof(IrType) < 8u ? 8u : alignof(IrType);
     const uintptr_t cur_addr = arena_base + scratch_mark;
     const uintptr_t aligned_addr = (cur_addr + (kAlign - 1u)) & ~(kAlign - 1u);
     const size_t chunk_bytes = static_cast<size_t>(IrTypeMap::kChunkSize) * sizeof(IrType);
-    bool can_compact = (src_chunks != nullptr && aligned_addr >= cur_addr);
+    const size_t total_extra_bytes = static_cast<size_t>(extra_chunks) * chunk_bytes;
+    const uintptr_t used_end = arena_base + scratch_arena.used();
+    bool can_compact = (num_chunks <= kStackChunkPtrCap && aligned_addr >= cur_addr &&
+                        aligned_addr <= used_end && total_extra_bytes <= used_end - aligned_addr);
     if (can_compact) {
       for (uint32_t c = 0u; c < num_chunks; ++c) {
         src_chunks[c] = out_map->type_chunks[c];
@@ -1777,27 +1779,24 @@ HexStatus propagate_ssa_types(
           break;
         }
       }
-      if (can_compact && src_chunks != stack_chunk_ptrs) {
-        const uintptr_t dst_end = aligned_addr + static_cast<size_t>(extra_chunks) * chunk_bytes;
-        if (dst_end > reinterpret_cast<uintptr_t>(src_chunks)) {
-          can_compact = false;
-        }
-      }
     }
 
     if (can_compact) {
+      // Compact chunk payloads down to aligned_addr while scratch_arena still
+      // owns the source range, then rewind and claim the exact destination.
+      IrType* compacted_base = reinterpret_cast<IrType*>(aligned_addr);
+      for (uint32_t c = 1u; c < num_chunks; ++c) {
+        IrType* dst = compacted_base + static_cast<size_t>(c - 1u) * IrTypeMap::kChunkSize;
+        hex::mem_move(dst, src_chunks[c], chunk_bytes);
+      }
       scratch_arena.restore(scratch_mark);
       IrType* dst_base = nullptr;
       if (extra_chunks > 0u) {
         dst_base = result_arena.alloc<IrType>(
             static_cast<size_t>(extra_chunks) * IrTypeMap::kChunkSize);
-        if (dst_base == nullptr) {
+        if (dst_base == nullptr || dst_base != compacted_base) {
           out_map->reset();
           return HEX_ERR_OOM;
-        }
-        for (uint32_t c = 1u; c < num_chunks; ++c) {
-          IrType* dst = dst_base + static_cast<size_t>(c - 1u) * IrTypeMap::kChunkSize;
-          hex::mem_move(dst, src_chunks[c], chunk_bytes);
         }
       }
       if (num_chunks <= initial_chunk_cap) {
