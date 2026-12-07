@@ -936,9 +936,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     // observed as S0 is a bit view, not a double-to-float conversion.
     // Until a matching return root is available, reject the mismatch.
     const bool declared_fp = declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE;
-    const bool declared_fp_width_mismatch = declared_fp &&
-        (!fn.has_ret_val || !fn.ret_is_fp || declared.bit_width != fn.ret_width);
-    if (declared_fp_width_mismatch) {
+    const bool declared_return_bank_mismatch = !user_declares_void_return(in.user_ctx) &&
+        (declared_fp
+          ? (!fn.has_ret_val || !fn.ret_is_fp || declared.bit_width != fn.ret_width)
+          : fn.ret_is_fp);
+    if (declared_return_bank_mismatch) {
       out->status = HEX_ERR_UNSUPPORTED;
       out->failed_stage = IRV2_VALIDATE;
       out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;

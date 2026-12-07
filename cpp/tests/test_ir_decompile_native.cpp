@@ -1304,14 +1304,19 @@ static void test_explicit_fp_return_view_requires_matching_width() {
   ret_type.bytes = 8u;
   TailProtoCtx ctx{kBase + 4u + 16u * 4u, &ret_type};
   const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
-  struct Case { const uint32_t* words; uint32_t count; const char* hint; bool ok; };
+  struct Case { const uint32_t* words; uint32_t count; const char* hint; bool ok; bool gp = false; };
   const Case cases[] = {
     {forwarded, 4u, "double", true},
     {forwarded, 4u, "void", true},
     {forwarded, 4u, "float", false},
+    {forwarded, 4u, "int", false},
+    {forwarded, 4u, "uint64_t", false},
+    {forwarded, 4u, "void *", false},
+    {forwarded, 4u, "uint64_t", true, true},
     {converted, 5u, "float", true},
   };
   for (const auto& c : cases) {
+    ret_type.type_name = c.gp ? "uint64_t" : "double";
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
