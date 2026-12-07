@@ -104,6 +104,8 @@ def _arg_candidates(v, t):
                 c.append(v & ~(0xFFFFFFFF << (32 * k)))
                 if lane & (lane - 1):
                     c.append((v & ~(0xFFFFFFFF << (32 * k))) | ((lane & -lane) << (32 * k)))
+    if t == "bool":
+        c = [0, 1]
     if t == "ptr":
         c = [tc.ARENA_PTR, tc.ARENA_PTR + 8 * ((v - tc.ARENA_PTR) // 16) if v > tc.ARENA_PTR else tc.ARENA_PTR]
     return [x for x in dict.fromkeys(c) if x != v]
@@ -414,10 +416,10 @@ def reduce_one(rep, out: Path, build_dir: str, dec_client=None, do_source=True):
 def _job(args):
     rep, out, build_dir, wasm, do_source = args
     dec = None
-    if do_source:
-        from .decompiler import Decompiler
-        dec = Decompiler(wasm)
     try:
+        if do_source:
+            from .decompiler import Decompiler
+            dec = Decompiler(wasm)
         return reduce_one(rep, Path(out), build_dir, dec, do_source)
     except Exception as e:  # noqa: BLE001
         return {"id": rep["id"], "minimized": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}

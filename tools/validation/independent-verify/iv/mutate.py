@@ -285,7 +285,9 @@ def _job(args):
                             "configs": ("O2sem",), "unicorn": False})
         try:
             rl = verify_subject(subj, dec, legacy, mw / "legacy")
-            row["returnOnly"] = rl["verdict"] in DETECTED
+            # This baseline measures observed return/termination differences,
+            # not our added signature or memory-ordering checks.
+            row["returnOnly"] = rl.get("configs", {}).get("O2sem", {}).get("mismatches", 0) > 0
             rf = verify_subject(subj, dec, opts, mw / "full")
             row["full"] = rf["verdict"] in DETECTED
             row["fullVerdict"] = rf["verdict"]

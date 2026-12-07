@@ -25,7 +25,7 @@ from pathlib import Path
 
 from . import abi, contract, observe, oracle_unicorn, recompile
 from . import toolchain as tc
-from .plan import Plan, Vector, parse_results
+from .plan import Plan, Vector, Regs, parse_results
 
 VERDICTS = (
     "pass",                    # every normal-domain vector matched in every regime
@@ -81,8 +81,8 @@ def make_plan(subject, opts: Options, apple_extend=False, only=None):
         args = args_list[i]
         if apple_extend:
             args = _apple_extend(subject.proto, args)
-        pa = abi.poison_regs(random.Random(opts.seed * 7919 + i * 2))
-        pb = abi.poison_regs(random.Random(opts.seed * 7919 + i * 2 + 1))
+        pa = abi.poison_regs(random.Random(opts.seed * 7919 + i * 2)) if opts.garbage else Regs()
+        pb = abi.poison_regs(random.Random(opts.seed * 7919 + i * 2 + 1)) if opts.garbage else Regs()
         seed = opts.seed * 104729 + i
         a_vecs.append(Vector(abi.build_regs(subject.proto, args, pa), seed, tags=tuple(args.tags)))
         b_vecs.append(Vector(abi.build_regs(subject.proto, args, pb, vary_upper=opts.garbage,
@@ -228,17 +228,27 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
     domain = []
     conflicts = 0
     uni = None
+    replayed = {}
     if opts.unicorn:
         if not oracle_unicorn.available():
             report.update(verdict='inconclusive', reason='independent-oracle-unavailable')
             return report
-        a_plan = Plan(plan.images, plan.ext_kinds, plan.vectors[:n], plan.entry, plan.timeout_ms, plan.max_calls,
-                      plan.ret_overrides)
-        try:
-            uni = oracle_unicorn.run_plan(a_plan)
-        except Exception as e:
-            report.update(verdict='inconclusive', reason='independent-oracle-failure', detail=str(e)[:500])
-            return report
+        # Replay both poison states for every QEMU-normal pair. Exceptional
+        # pairs are outside the comparison domain and may contain huge loops.
+        indices = [j for i in range(n)
+                   if orig_res[i].status == orig_res[n + i].status == 0
+                   for j in (i, n + i)]
+        if indices:
+            a_plan = Plan(plan.images, plan.ext_kinds, [plan.vectors[j] for j in indices],
+                          plan.entry, plan.timeout_ms, plan.max_calls, plan.ret_overrides)
+            try:
+                uni = oracle_unicorn.run_plan(a_plan)
+                if len(uni) != len(indices):
+                    raise ValueError("independent oracle result count mismatch")
+                replayed = dict(zip(indices, uni))
+            except Exception as e:
+                report.update(verdict='inconclusive', reason='independent-oracle-failure', detail=str(e)[:500])
+                return report
     for i in range(n):
         r = orig_res[i]
         if r.status in (4, 9) or orig_res[n + i].status in (4, 9):
@@ -247,25 +257,33 @@ def verify_subject(subject, dec: dict, opts: Options, workdir: Path) -> dict:
         if r.status != 0 or orig_res[n + i].status != 0:
             domain.append("exceptional")
             continue
-        if uni is not None:
-            u = observe.observe(uni[i], subject, plan.vectors[i].regs)
-            if uni[i].status == 2:
-                domain.append("normal")  # replay budget exhausted: QEMU alone, recorded
+        if opts.unicorn:
+            pair = (i, n + i)
+            if any(replayed[j].status in (2, 4, 9) for j in pair):
+                domain.append("oracle-incomplete")
                 continue
-            d = observe.compare(orig_a[i], u, masks[i] | {"abi.callee_saved"}, subject)
-            if d:
+            disagreements = []
+            for j in pair:
+                expected = orig_a[i] if j == i else orig_b[i]
+                u = observe.observe(replayed[j], subject, plan.vectors[j].regs)
+                d = observe.compare(expected, u, masks[i] | {"abi.callee_saved"}, subject)
+                if d:
+                    disagreements.append({"vector": i, "poison": "A" if j == i else "B", "diffs": d[:3]})
+            if disagreements:
                 conflicts += 1
                 domain.append("oracle-conflict")
-                report.setdefault("oracleConflicts", []).append({"vector": i, "diffs": d[:3]})
+                report.setdefault("oracleConflicts", []).extend(disagreements)
                 continue
         domain.append("normal")
     normal = [i for i in range(n) if domain[i] == "normal"]
     report["returnPassthrough"] = bool(normal) and all(
         _ret_passthrough(subject, plan.vectors[i].regs, orig_res[i]) for i in normal)
     report["vectors"] = {"total": n, "normal": len(normal), "exceptional": domain.count("exceptional"),
-                         "oracleConflict": conflicts, "harnessFailure": domain.count("harness-failure"),
+                         "oracleConflict": conflicts, "oracleIncomplete": domain.count("oracle-incomplete"),
+                         "harnessFailure": domain.count("harness-failure"),
                          "envMaskedObservables": sum(len(m) for m in masks),
-                         "unicornReplayed": uni is not None}
+                         "unicornReplayed": uni is not None, "unicornRequested": opts.unicorn,
+                         "unicornVectors": len(replayed)}
 
     configs = {}
     builds = {}
@@ -430,7 +448,8 @@ def _verdict(report, configs, builds, normal, subject, dec, opts, workdir, plan,
     starved = [c for c in built if configs[c].get("budgetSkipped")]
     failed = [c for c in built if configs[c].get("harnessFailure")]
     domain = report.get("vectors", {})
-    incomplete = domain.get("harnessFailure", 0) or domain.get("oracleConflict", 0)
+    incomplete = (domain.get("harnessFailure", 0) or domain.get("oracleConflict", 0)
+                  or domain.get("oracleIncomplete", 0))
     sem_bad = {c: configs[c]["mismatches"] for c in sem}
     ub_bad = configs.get("O2ub", {}).get("mismatches", 0)
     if sem and all(sem_bad[c] > 0 for c in sem):

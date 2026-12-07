@@ -169,6 +169,7 @@ def summarize(results, fp=None, wall=None):
                 if r.get("requestedConfigs")
                 and not r.get("vectors", {}).get("harnessFailure")
                 and not r.get("vectors", {}).get("oracleConflict")
+                and not r.get("vectors", {}).get("oracleIncomplete")
                 and all(
                     r.get("configs", {}).get(c, {}).get("build") == "ok"
                     and r["configs"][c].get("comparedVectors", 0) > 0
