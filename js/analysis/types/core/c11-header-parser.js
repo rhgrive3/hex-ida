@@ -365,7 +365,21 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signed
 // Stage 1: Comment Stripping & Preprocessor Handling
 // ---------------------------------------------------------------------------
 export function preprocessC11Header(source) {
-  const text = String(source || '').replace(/\r\n?/g, '\n');
+  // C translation phase 2 precedes comment stripping (phase 3).
+  // Keep blank physical-line placeholders after each logical line for diagnostics.
+  const physicalLines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
+  const logicalLines = [];
+  for (let i = 0; i < physicalLines.length; i++) {
+    let line = physicalLines[i];
+    let continued = 0;
+    while (line.endsWith('\\') && i + 1 < physicalLines.length) {
+      line = line.slice(0, -1) + physicalLines[++i];
+      continued++;
+    }
+    logicalLines.push(line);
+    while (continued-- > 0) logicalLines.push('');
+  }
+  const text = logicalLines.join('\n');
   let stripped = '';
   let i = 0;
   const n = text.length;
@@ -420,10 +434,13 @@ export function preprocessC11Header(source) {
   // a common top value is exact even if earlier push/pop history differs.
   const packByLine = new Map();
   let packStates = [[{ pack:0, label:null }]];
+  const unknownHistory = (pack = null) => [{pack, label:null, unknownHistory:true}];
   const mergePackStates = (states) => {
-    if (states.some(state => state === null)) return [null];
-    const unique = new Map(states.map(state => [JSON.stringify(state), state]));
-    return unique.size > 32 ? [null] : [...unique.values()];
+    const normalized = states.map(state => state ?? unknownHistory());
+    const unique = new Map(normalized.map(state => [JSON.stringify(state), state]));
+    if (unique.size <= 32) return [...unique.values()];
+    const first = normalized[0]?.at(-1)?.pack ?? null;
+    return [unknownHistory(normalized.every(state => state.at(-1)?.pack === first) ? first : null)];
   };
   const effectivePack = () => {
     const first = packStates[0]?.at(-1)?.pack;
@@ -442,8 +459,7 @@ export function preprocessC11Header(source) {
     const validIdent = v => /^[A-Za-z_][A-Za-z0-9_]*$/.test(v);
     let invalidPackArg = false;
     packStates = mergePackStates(packStates.map(state => {
-      if (!state) return null;
-      const next = state.slice();
+      const next = (state ?? unknownHistory()).slice();
       const top = () => next[next.length - 1];
       if (parts[0] === 'push') {
         if (next.length >= PARSER_MAX_DEPTH || parts.length > 3) { invalidPackArg = true; return null; }
@@ -477,7 +493,12 @@ export function preprocessC11Header(source) {
           if (next[k].label === label) { index = k; break; }
         }
         if (index >= 1) next.length = index;
-        else if (next.length > 1) next.pop();
+        else if (label && next[0].unknownHistory) {
+          // A labelled restore may refer to the discarded history.
+          next.length = 1;
+          next[0] = { ...next[0], pack:null };
+        } else if (!label && next.length > 1) next.pop();
+        else if (!label && next[0].unknownHistory) next[0] = { ...next[0], pack:null };
         if (num !== undefined) next[next.length - 1] = {...top(), pack:Number(num)};
       } else if (parts.length === 1 && (parts[0] === '' || validPack(parts[0]))) {
         next[next.length - 1] = {...top(), pack:parts[0] === '' ? 0 : Number(parts[0])};
@@ -544,10 +565,7 @@ export function preprocessC11Header(source) {
   };
 
   for (let ln = 0; ln < rawLines.length; ln++) {
-    let line = rawLines[ln];
-    while (line.endsWith('\\') && ln + 1 < rawLines.length) {
-      line = line.slice(0, -1) + ' ' + rawLines[++ln];
-    }
+    const line = rawLines[ln];
     const trim = line.trim();
     if (!trim.startsWith('#')) {
       if (isCondActive()) packByLine.set(outLines.length + 1, effectivePack());

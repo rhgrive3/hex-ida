@@ -425,3 +425,66 @@ test('recognizeWithKnowledgeDB normalizes empty, NaN, and whitespace entity IDs 
   });
   assert.equal(blankSource.sourceEntityId, 'fn_4096');
 });
+
+
+test('DCE keeps stores visible via the address of a C++ assignment expression', async () => {
+  const { eliminateDeadPreCallStores } = await import('../js/decompiler/ida-precall-dce.js');
+  const rows = ['p = &(x = 1);','escape(p);','x = 2;','observe();','x = 3;','return x;'].map(code => ({code,indent:0}));
+  eliminateDeadPreCallStores(rows, rows.slice(), new Set(['x','p']));
+  assert.equal(Boolean(rows[2].removed), false);
+});
+
+test('x64 generic return class does not override a known floating type', async () => {
+  const { classifySysVAMD64CallReturn, classifySysVAMD64FunctionReturn } = await import('../js/targets/abi/sysv-amd64.js');
+  const { classifyMicrosoftX64CallReturn, classifyMicrosoftX64FunctionReturn } = await import('../js/targets/abi/microsoft-x64.js');
+  for (const [call, fn] of [[classifySysVAMD64CallReturn,classifySysVAMD64FunctionReturn],[classifyMicrosoftX64CallReturn,classifyMicrosoftX64FunctionReturn]]) {
+    const prototype = {returnType:'double',floating:true};
+    assert.deepEqual(call({callPrototype:prototype},{returnClass:'scalar'}),{reg:'xmm0',bits:64});
+    assert.deepEqual(fn({functionPrototype:prototype,returnClass:'scalar'}),{reg:'xmm0',bits:64});
+    assert.deepEqual(call({callPrototype:prototype},{returnType:'int',returnClass:'integer',returnBits:32}),{reg:'rax',bits:32});
+  }
+});
+
+test('x64 half precision aliases infer 16-bit arguments and returns without width hints', async () => {
+  const { classifySysVAMD64Arguments, classifySysVAMD64CallReturn, classifySysVAMD64FunctionReturn } = await import('../js/targets/abi/sysv-amd64.js');
+  const { classifyMicrosoftX64Arguments, classifyMicrosoftX64CallReturn, classifyMicrosoftX64FunctionReturn } = await import('../js/targets/abi/microsoft-x64.js');
+  for (const [args,call,fn] of [[classifySysVAMD64Arguments,classifySysVAMD64CallReturn,classifySysVAMD64FunctionReturn],[classifyMicrosoftX64Arguments,classifyMicrosoftX64CallReturn,classifyMicrosoftX64FunctionReturn]]) {
+    for (const type of ['_Float16','__fp16','const _Float16','f16']) {
+      const prototype = {returnType:type,args:[{type}]};
+      assert.deepEqual(call({callPrototype:prototype}),{reg:'xmm0',bits:16});
+      assert.deepEqual(fn({functionPrototype:prototype}),{reg:'xmm0',bits:16});
+      const arg = args({callPrototype:prototype}).arguments[0];
+      assert.equal(arg.reg,'xmm0');
+      assert.equal(arg.bits,16);
+    }
+  }
+});
+
+test('explicit pack recovers current alignment without inventing lost stack history', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const source = ['#if unsupported(1)','#pragma pack(3)','#else','#pragma pack(4)','#endif','#pragma pack(1)','struct Wire { char tag; int value; };','#pragma pack(push, known, 2)','struct Pair { char tag; int value; };','#pragma pack(pop, known)','struct Restored { char tag; int value; };','#pragma pack(pop)','struct Unknown { char tag; int value; };'].join('\n');
+  const parsed = parseLocalTypesHeader(source);
+  for (const [name,size,offset] of [['Wire',5,1],['Pair',6,2],['Restored',5,1]]) {
+    assert.equal(parsed.structs.get(name).size,size);
+    assert.equal(parsed.structs.get(name).members[1].offset,offset);
+  }
+  assert.equal(parsed.structs.get('Unknown').layoutState,'partial');
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.ok(!ir.structLayouts.some(x=>x.name==='Unknown'));
+  assert.ok(ir.structLayouts.some(x=>x.name==='Wire'&&x.totalSize===5));
+});
+
+test('C11 splices physical lines before stripping comments and preserves token adjacency', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const slash = String.fromCharCode(92);
+  const cases = [
+    ['#if 1 // comment '+slash,' && 0','int yes(void);','#else','int no(void);','#endif'],
+    ['#if 1'+slash,'2 == 12','int yes(void);','#else','int no(void);','#endif'],
+    ['#if 0 /'+slash,'/ comment','int no(void);','#else','int yes(void);','#endif'],
+  ];
+  for (const lines of cases) {
+    const parsed = parseLocalTypesHeader(lines.join('\n'));
+    assert.deepEqual(parsed.functions.map(fn=>fn.name),['yes']);
+    assert.equal(parsed.diagnostics.length,0);
+  }
+});

@@ -176,9 +176,8 @@ function collectAddrTaken(body) {
         const s = j;
         j++;
         while (j < c.length && isWordChar(c[j])) j++;
-        let after = j;
-        while (after < c.length && (c[after] === ' ' || c[after] === '\t')) after++;
-        if (after < c.length && c[after] === '=' && c[after + 1] !== '=') continue;
+        // A C++ assignment is an lvalue: &(x = v) can escape x.
+        // Without a syntax proof, keep even ambiguous ampersand uses.
         taken.add(c.slice(s, j));
       }
     }

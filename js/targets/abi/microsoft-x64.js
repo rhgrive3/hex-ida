@@ -115,7 +115,7 @@ export function typeBits(type, fallback = 64) {
   const text = String(type || '').toLowerCase().replace(/\s+/g, ' ').trim();
   if (/\*|\b(?:pointer|ptr)\b/.test(text)) return 64;
   if (/\b(?:bool|_bool|char|int8(?:_t)?|uint8(?:_t)?|i8|u8|byte)\b/.test(text)) return 8;
-  if (/\b(?:short|int16(?:_t)?|uint16(?:_t)?|i16|u16|half|fp16|f16)\b/.test(text)) return 16;
+  if (/\b(?:short|int16(?:_t)?|uint16(?:_t)?|i16|u16|half|fp16|f16|_float16|__fp16)\b/.test(text)) return 16;
   if (/\b(?:unsigned\s+)?long long\b|\b(?:double|int64(?:_t)?|uint64(?:_t)?|i64|u64|f64)\b/.test(text)) return 64;
   if (/\b(?:int|unsigned int|long|unsigned long|int32(?:_t)?|uint32(?:_t)?|i32|u32|float|f32)\b/.test(text)) return 32;
   return fallback;
@@ -335,7 +335,14 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   // `__m256*` spellings are 256-bit vectors, not 128-bit or integer scalars.
   const typeAndClass = `${type} ${abiClass}`;
   const vector = !isPointerType && (prototype?.vector === true || /vector|simd|sse|__m128|__m256|__m512/.test(typeAndClass));
-  const overrideTypeClass = [options.returnType, options.returnClass].filter(value => typeof value === 'string' && value.trim()).join(' ').toLowerCase();
+  // A generic class override (e.g. scalar) does not replace the resolved type.
+  // An explicit type override, on the other hand, must not inherit stale FP hints.
+  const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
+  const explicitClass = typeof options.returnClass === 'string' && options.returnClass.trim();
+  const classIsSpecific = explicitClass && /^(?:integer|int|gpr|fp|float|floating|double|f16|fp16|half|f32|f64|_float16|__fp16)$/i.test(explicitClass);
+  const overrideTypeClass = explicitType || classIsSpecific
+    ? [explicitType, explicitClass].filter(Boolean).join(' ').toLowerCase()
+    : '';
   const floating = !isPointerType && (vector || options.floating === true
     || FLOATING_SCALAR_TYPE_RE.test(overrideTypeClass || `${type} ${abiClass}`)
     || (!overrideTypeClass && options.floating !== false && prototype.floating === true));
