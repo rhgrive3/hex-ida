@@ -5930,6 +5930,83 @@ static void test_pr10016_c1_recovery_and_soundness_controls() {
     CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
+  // Positive Control (AAPCS64 non-overflowing call after prior call clobbers
+  // x2..x7 and v0..v7): a local stack store `[sp, #0]` before a 2-arg call
+  // MUST NOT be rejected as an unknown stack argument and must decompile cleanly.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_bl(64),                         // 3: bl setup (clobbers x0..x7, v0..v7)
+        enc_movz(9u, 42u),                  // 4: mov x9, #42
+        enc_str_x_sp(9u, 0u),               // 5: str x9, [sp, #0] (local, not reloaded)
+        enc_movz(0u, 1u),                   // 6: mov x0, #1
+        enc_movz(1u, 2u),                   // 7: mov x1, #2
+        enc_bl(96),                         // 8: bl two_arg_fn (bank overflow impossible)
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 9: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 10: add sp, sp, #32
+        enc_ret(),                          // 11: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 2u);
+    CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+    {
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t pos_out[2u * 1024u * 1024u];
+      static uint8_t pos_scr[4u * 1024u * 1024u];
+      out_arena.init_fixed(pos_out, sizeof(pos_out));
+      scratch_arena.init_fixed(pos_scr, sizeof(pos_scr));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.name = "pos_post_clobber_local";
+      in.name_len = 22u;
+      in.abi_variant = Arm64AbiVariant::AAPCS64;
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    }
+  }
+
+  // Positive Control (AAPCS64 & DARWIN_ARM64): zero-initialized local slot
+  // reloaded after the call is proven caller-local on both ABIs and decompiles E2E.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_str_x_sp(31u, 0u),              // 3: str xzr, [sp, #0]
+        enc_add_x_sp(0u, 0u),               // 4: mov x0, sp
+        enc_bl(64),                         // 5: bl init_local
+        enc_ldr_x_sp(0u, 0u),               // 6: ldr x0, [sp, #0] (reloaded!)
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 7: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 8: add sp, sp, #32
+        enc_ret(),                          // 9: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t pos2_out[2u * 1024u * 1024u];
+      static uint8_t pos2_scr[4u * 1024u * 1024u];
+      out_arena.init_fixed(pos2_out, sizeof(pos2_out));
+      scratch_arena.init_fixed(pos2_scr, sizeof(pos2_scr));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.name = "pos_reloaded_zero_local";
+      in.name_len = 23u;
+      in.abi_variant = variant;
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    }
+  }
+
   // Negative Control (Darwin zero-valued variadic arg aliasing a pointer arg):
   // `str xzr, [sp]; mov x0, sp; bl consume` can pass both `p = sp` and a zero
   // anonymous variadic argument at `[sp]`. Must fail closed on Darwin & AAPCS64.

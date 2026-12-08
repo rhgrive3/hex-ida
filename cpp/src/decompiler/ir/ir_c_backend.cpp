@@ -5580,7 +5580,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               if (aw.op == OP_NEON_INTRINSIC &&
                   (aw.subop == IR_NEON_UADDLV || aw.subop == IR_NEON_ADDV)) {
                 const uint32_t esize = static_cast<uint32_t>((aw.imm >> 8u) & 0xFFu);
-                if (esize == 8u || esize == 16u || esize == 32u || (aw.subop == IR_NEON_ADDV && esize == 64u)) {
+                // ARMv8-A ADDV only supports 8/16/32-bit lanes (arm64_decode.cpp rejects size >= 3;
+                // ADDP does not lower to IR_NEON_ADDV), and ADDV/UADDLV dst width is 64 bits.
+                if (esize == 8u || esize == 16u || esize == 32u) {
                   const uint32_t sig = (aw.subop == IR_NEON_UADDLV) ? esize * 2u : esize;
                   if (sig < arm_bits) arm_bits = sig;
                 }
