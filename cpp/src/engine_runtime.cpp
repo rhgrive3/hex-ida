@@ -121,7 +121,7 @@ uint32_t desired_decomp_scratch_bytes(uint32_t word_count) {
   if (word_count <= 64u) return 0u;
   if (word_count <= 512u) return 6u * 1024u * 1024u;
   if (word_count <= 2048u) return 18u * 1024u * 1024u;
-  return kMaxDynamicScratchBytes;  // 24 MiB cap for 2049..8192 words
+  return kMaxDynamicScratchBytes;  // 36 MiB cap for 2049..8192 words
 }
 
 uint32_t desired_decomp_emit_bytes(uint32_t word_count) {
@@ -146,11 +146,16 @@ struct ScopedPageLease {
   }
 };
 
+size_t shared_scratch_budget_bytes() {
+  const size_t max_cap = g_scratch_arena.max_capacity();
+  return (max_cap > g_scratch_arena.capacity()) ? max_cap : g_scratch_arena.capacity();
+}
+
 bool ensure_dynamic_decomp_leases(uint32_t word_count) {
   if (g_external_arenas_bound) return true;
   const uint32_t want_emit = desired_decomp_emit_bytes(word_count);
   const uint32_t want_scratch = desired_decomp_scratch_bytes(word_count);
-  if (want_emit <= kEmitArenaBytes && want_scratch <= g_scratch_arena.capacity()) {
+  if (want_emit <= kEmitArenaBytes && want_scratch <= shared_scratch_budget_bytes()) {
     return true;
   }
   ensure_decomp_broker_initialized();
@@ -196,7 +201,7 @@ bool ensure_dynamic_decomp_leases(uint32_t word_count) {
       return false;
     }
   }
-  if (target_scratch > g_scratch_arena.capacity()) {
+  if (target_scratch > shared_scratch_budget_bytes()) {
     const hex::core::PageBrokerStats st = decomp_broker().stats();
     const uint32_t max_pages = (st.soft_limit_pages < st.capacity_pages)
                                    ? st.soft_limit_pages
@@ -256,7 +261,7 @@ hex::Arena* select_decomp_scratch_arena(uint32_t word_count,
   // select_decomp_emit_arena already prepared both leases. A second upgrade
   // here could invalidate its bound output arena when the scratch lease was capped.
   const uint32_t desired = desired_decomp_scratch_bytes(word_count);
-  if (desired <= g_scratch_arena.capacity() || !g_dynamic_scratch_lease.is_valid()) {
+  if (desired <= shared_scratch_budget_bytes() || !g_dynamic_scratch_lease.is_valid()) {
     return &g_scratch_arena;
   }
   if (decomp_broker().bind_arena(g_dynamic_scratch_lease, &g_dynamic_scratch_arena) != HEX_OK) {
@@ -362,6 +367,16 @@ HexEngineArenaStats get_arena_stats() {
   return st;
 }
 
+bool should_retry_decomp_at_max_tier(
+    HexStatus first_status,
+    bool external_arenas_bound,
+    size_t active_scratch_cap,
+    size_t active_emit_cap) {
+  return first_status == HEX_ERR_OOM && !external_arenas_bound &&
+         (active_scratch_cap < kMaxDynamicScratchBytes ||
+          active_emit_cap < kMaxDynamicEmitBytes);
+}
+
 }  // namespace runtime
 }  // namespace hex
 
@@ -457,8 +472,9 @@ static HexStatus hex_engine_decompile_arm64_core(
       words, word_count, base_addr, func_name_utf8, func_name_len);
   // Cold-start outlier retry: if a function hit OOM on a lower size tier, retry once
   // at the capped maximum tier so order-of-execution never causes a spurious OOM.
-  if (ir_st == HEX_ERR_OOM && !g_external_arenas_bound &&
-      active_scratch->capacity() < kMaxDynamicScratchBytes) {
+  if (hex::runtime::should_retry_decomp_at_max_tier(
+          ir_st, g_external_arenas_bound,
+          active_scratch->capacity(), active_emit->capacity())) {
     bool retry_oom = false;
     hex::Arena* retry_emit = select_decomp_emit_arena(HEX_ENGINE_MAX_DECOMP_WORDS, &retry_oom);
     hex::Arena* retry_scratch = (!retry_oom && retry_emit)
