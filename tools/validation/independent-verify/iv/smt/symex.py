@@ -87,12 +87,11 @@ class State:
     classes: set = field(default_factory=set)
     assumptions: list = field(default_factory=list)
     ret_stack: list = field(default_factory=list)
-    fresh: int = 0
 
     def clone(self):
         s = State(list(self.x), list(self.v), self.sp, self.n, self.z, self.c, self.vf, self.heap,
                   dict(self.stack), self.pc, list(self.cond), list(self.calls), dict(self.visits), self.steps,
-                  self.excl, set(self.classes), list(self.assumptions), list(self.ret_stack), self.fresh)
+                  self.excl, set(self.classes), list(self.assumptions), list(self.ret_stack))
         return s
 
     @property
@@ -196,7 +195,6 @@ class Executor:
             if kind == "stack":
                 b = st.stack.get(a + k)
                 if b is None:
-                    st.fresh += 1
                     # A private initial byte is stable across reads and sibling
                     # paths, independent of their first-read order. Keep the
                     # executor tag so separate proof sides do not share it.
