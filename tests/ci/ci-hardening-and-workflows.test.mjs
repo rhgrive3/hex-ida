@@ -224,7 +224,9 @@ test('production image consumers use immutable proof selection and keep host fal
   const pub=read('.github/workflows/toolchain-image.yml');
   assert.match(pub,/prove-wasm\.sh/);
   assert.match(pub,/prove-production\.sh/);
-  assert.match(pub,/actions\/cache\/save@v4/);
+  const publisher = pub.slice(0,pub.indexOf('\n  build-shadow:'));
+  assert.match(publisher,/actions\/cache\/save@[a-f0-9]{40}\b/);
+  for (const match of publisher.matchAll(/uses: (\S+)/g)) assert.match(match[1],/@[a-f0-9]{40}$/);
   assert.ok(pub.indexOf('prove-production.sh')<pub.indexOf('Publish immutable candidate'));
   const selector=read('tools/ci/toolchains/select-production.sh');
   assert.match(selector,/attempts\/\$attempt/);
@@ -280,13 +282,29 @@ test('historical quality dispatch executes the host path without new helpers', (
     const selected=fs.readFileSync(output,'utf8');
     assert.match(selected,/^HEX_CI_TOOLCHAIN_PROVIDER=host$/m);
     assert.match(selected,/^HEX_CI_TOOLCHAIN_DIGEST=host-llvm18$/m);
-    const stub='node() { printf "%s\\n" "$*"; }\nccache() { :; }\n';
+    const stub='ccache() { :; }\n';
     const body=block('Run native decompiler and clang quality measurement (G-RECOMPILE)').replace(/\$\{\{ steps\.baseline\.outputs\.has_baseline \}\}/g,'false');
-    const result=spawnSync('bash',['-c',stub+body],{cwd:root,env:{...env,HEX_CI_TOOLCHAIN_PROVIDER:'host'},encoding:'utf8'});
-    assert.equal(result.status,0,result.stderr);
-    assert.match(result.stdout,/compileNativeRunner/);
-    assert.match(result.stdout,/--native-bin .*hex-quality-head-runner/);
-    assert.match(result.stdout,/--sha a{40}/);
+    const meter=path.join(root,'tools/decompiler/quality/measure.mjs');
+    fs.mkdirSync(path.dirname(meter),{recursive:true});
+    const legacy='if(process.argv.includes("--corpus")) console.log(JSON.stringify(process.argv.slice(2)));\n';
+    const run=(event='workflow_dispatch')=>spawnSync('bash',['-c',stub+body],{cwd:root,env:{...env,EVENT_NAME:event,HEX_CI_TOOLCHAIN_PROVIDER:'host'},encoding:'utf8'});
+    fs.writeFileSync(meter,legacy);
+    const old=run();
+    assert.equal(old.status,0,old.stderr);
+    const oldArgs=JSON.parse(old.stdout.trim().split('\n').at(-1));
+    assert.ok(!oldArgs.includes('--native-bin'));
+    assert.equal(oldArgs[oldArgs.indexOf('--sha')+1],'a'.repeat(40));
+    fs.writeFileSync(meter,legacy+'export function compileNativeRunner({outBin}) { if (!outBin) throw Error("missing outBin"); }\n');
+    const current=run();
+    assert.equal(current.status,0,current.stderr);
+    const currentArgs=JSON.parse(current.stdout.trim().split('\n').at(-1));
+    assert.equal(currentArgs[currentArgs.indexOf('--native-bin')+1],path.join(root,'hex-toolchain-work/hex-quality-head-runner'));
+    fs.writeFileSync(meter,'throw Error("broken import");\n');
+    const broken=run();
+    assert.notEqual(broken.status,0);
+    assert.match(broken.stderr,/broken import/);
+    fs.writeFileSync(meter,legacy);
+    assert.notEqual(run('push').status,0,'non-dispatch missing export must fail closed');
   } finally { fs.rmSync(root,{recursive:true,force:true}); }
 });
 

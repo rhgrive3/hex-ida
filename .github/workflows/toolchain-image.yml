@@ -40,11 +40,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
 
@@ -96,7 +96,7 @@ jobs:
 
       # Record the verified, immutable candidate before changing the moving tag.
       - name: Upload verified candidate lock provenance
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: hex-toolchain-lock-published
           path: ${{ runner.temp }}/hex-toolchain-work/hex-toolchain-lock
@@ -118,7 +118,7 @@ jobs:
           printf 'promotedDigest=%s@%s\n' "$IMAGE_REPO" "$DIGEST" >> "$lock/publication-attempt.txt"
 
       - name: Warm production WASM compiler cache
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
@@ -126,7 +126,7 @@ jobs:
 
       - name: Upload full toolchain equivalence evidence
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: toolchain-production-proof
           path: |
@@ -139,7 +139,7 @@ jobs:
 
       - name: Upload publication attempt diagnostics
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: hex-toolchain-publication-attempt
           path: |

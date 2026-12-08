@@ -329,7 +329,7 @@ export function runBatchPush(rawConfig) {
         throw new Error('temporary worktree push endpoint differs from verified target');
       }
       const leaseArg = `--force-with-lease=refs/heads/${cfg.branch}:${remoteSha || ''}`;
-      mustGit(['push', '--no-follow-tags', leaseArg, cfg.remote, `${headSha}:refs/heads/${cfg.branch}`], { cwd: tmpDir });
+      mustGit(['-c', `remote.${cfg.remote}.mirror=false`, 'push', '--no-follow-tags', leaseArg, cfg.remote, `${headSha}:refs/heads/${cfg.branch}`], { cwd: tmpDir });
       if (liveTarget(cfg, endpoint) !== headSha) throw new Error('remote target differs after push');
     }
 

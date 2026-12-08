@@ -209,7 +209,21 @@ jobs:
           fi
           mkdir -p reports/wo1-quality "$CCACHE_DIR" "$HEX_CI_QUALITY_CACHE_DIR"
           HEAD_BIN="$RUNNER_TEMP/hex-toolchain-work/hex-quality-head-runner"
-          HEAD_BIN="$HEAD_BIN" "${toolchain[@]}" node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({outBin:process.env.HEAD_BIN,cxx:process.env.CXX})'
+          NATIVE_ARGS=()
+          # Historical manual measurements retain the checked-out meter's CLI.
+          # Import failures are errors, not evidence that the export is absent.
+          native_export=yes
+          if [[ "$EVENT_NAME" == workflow_dispatch && "${HEX_CI_TOOLCHAIN_PROVIDER:-host}" == host ]]; then
+            native_export="$(node --input-type=module -e 'import * as meter from "./tools/decompiler/quality/measure.mjs"; console.log(typeof meter.compileNativeRunner === "function" ? "yes" : "no")')"
+          fi
+          case "$native_export" in
+            yes)
+              HEAD_BIN="$HEAD_BIN" "${toolchain[@]}" node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({outBin:process.env.HEAD_BIN,cxx:process.env.CXX})'
+              NATIVE_ARGS=(--native-bin "$HEAD_BIN")
+              ;;
+            no) echo "::notice::Historical meter compiles its own native runner." ;;
+            *) echo "::error::Unexpected native meter capability response."; exit 1 ;;
+          esac
           COMPARE_ARGS=()
           if [ "${{ steps.baseline.outputs.has_baseline }}" = "true" ]; then
             COMPARE_ARGS=(--compare reports/wo1-quality/baseline/decompiler-quality-report.json)
@@ -219,7 +233,7 @@ jobs:
           fi
           "${toolchain[@]}" node tools/decompiler/quality/measure.mjs \
             --corpus tools/decompiler/corpus/corpus-v1.json \
-            --native-bin "$HEAD_BIN" \
+            "${NATIVE_ARGS[@]}" \
             --out reports/wo1-quality/decompiler-quality-report.json \
             --sha "$TARGET_SHA" \
             "${COMPARE_ARGS[@]}"

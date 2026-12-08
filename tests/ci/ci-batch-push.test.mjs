@@ -301,3 +301,22 @@ test('batch-push fails closed when temporary worktree has a different pushurl', 
     assert.equal(git(['rev-parse','refs/heads/feat/pr'],mirror),initial);
   } finally {fs.rmSync(root,{recursive:true,force:true});}
 });
+
+test('batch-push overrides mirror configuration for only the leased target ref', () => {
+  const { root, bare, work } = setupRepos();
+  try {
+    const initial = git(['rev-parse','HEAD'],work);
+    git(['checkout','-b','agent/mirror','feat/pr'],work);
+    fs.writeFileSync(path.join(work,'mirror-control.txt'),'new content\n');
+    git(['add','mirror-control.txt'],work);
+    git(['commit','-m','mirror control'],work);
+    git(['checkout','feat/pr'],work);
+    git(['config','remote.origin.mirror','true'],work);
+    const res = runBatchPush({repoRoot:work,branch:'feat/pr',sources:['agent/mirror']});
+    assert.equal(res.status,'pushed');
+    assert.equal(git(['rev-parse','refs/heads/feat/pr'],bare),res.headSha);
+    assert.equal(git(['rev-parse','refs/heads/main'],bare),initial);
+    assert.deepEqual(git(['for-each-ref','--format=%(refname)','refs/heads'],bare).split('\n'),['refs/heads/feat/pr','refs/heads/main']);
+    assert.equal(git(['config','--get','remote.origin.mirror'],work),'true');
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
