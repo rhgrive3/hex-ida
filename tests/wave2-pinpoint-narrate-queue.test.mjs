@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { __guardedAnalyzeForTests as guardedAnalyze, pinpointFunction } from '../js/pinpoint.js';
 import { EVIDENCE, FAMILY, evidenceInfo } from '../js/evidence.js';
-import { proofText, missingText } from '../js/narrate.js';
+import { proofText, missingText, reasonText } from '../js/narrate.js';
 import { setLang, lang as getLang } from '../js/i18n.js';
 import { prioritizeDeobfCandidates } from '../js/analysis/deobf/auto-analysis-queue.js';
 
@@ -16,6 +16,14 @@ function withLang(lang, fn) {
     setLang(prev);
   }
 }
+
+test('narrate: bounded numeric and virtual-update leads retain their unverified purpose in JA/EN', () => {
+  for (const code of ['partial-numeric', 'virtual-update']) {
+    const reason = { code, detail: { complete: false, purposeVerified: false } };
+    assert.match(withLang('ja', () => reasonText(reason)), /用途未確認|用途は未確認/);
+    assert.match(withLang('en', () => reasonText(reason)), /purpose unverified/);
+  }
+});
 
 test('guardedAnalyze: burst-scoped cache shares results across goals and skips uniqueKeys budget after cap', async () => {
   let calls = 0;

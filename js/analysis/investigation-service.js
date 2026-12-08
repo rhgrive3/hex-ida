@@ -75,10 +75,7 @@ const SCHEDULER_PRIORITIES = new Set(['user-blocking', 'user-visible', 'backgrou
 
 function abortError(signal, message = 'Investigation cancelled') {
   if (signal?.reason instanceof Error) return signal.reason;
-  const error = new Error(message);
-  error.name = 'AbortError';
-  error.code = 'ABORT_ERR';
-  return error;
+  return Object.assign(new Error(message), { name:'AbortError', code:'ABORT_ERR' });
 }
 function abortIfNeeded(signal) { if (signal?.aborted) throw abortError(signal); }
 function strictInteger(value, fallback) {
@@ -388,6 +385,7 @@ function sameFileBackedInputKey(left, right) {
 // Compact only disproportionate backing allocations, preserving aliasing of
 // overlapping views and sharing each unique range once. Already compact or
 // densely covered buffers retain their original identity.
+/** @param {Awaited<ReturnType<typeof buildWasmAnalysisInputs>>} built */
 function compactFileBackedProjection(built, includeData) {
   const dataSections = includeData ? built.dataSections : null;
   const views = [built.codeBytes, ...(dataSections ?? []).map(section => section.bytes)];
@@ -1307,7 +1305,7 @@ export class InvestigationService {
       // deliberate, resumable by nothing, and never proof of purpose, so it
       // must not mark the scan partial or offer a "continue" action.
       completeness:context.completeness,
-      leadSampling:typedRanked.leadSampling ?? null,
+      leadSampling:ranked.leadSampling ?? null,
       ranked:typedRanked,
       candidates:typedRanked.candidates,
       pin,

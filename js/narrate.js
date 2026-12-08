@@ -984,6 +984,12 @@ export function reasonText(r) {
     case 'called-by-match':
       return pick('有力候補' + (d.fromName ? '「' + trim(shortName(d.fromName), 24) + '」' : '') + 'から呼ばれている',
         'it is called by another strong candidate');
+    case 'partial-numeric':
+      return pick('開始位置からの限られた範囲で数値計算を観測（用途未確認）',
+        'arithmetic observed in a bounded window (purpose unverified)');
+    case 'virtual-update':
+      return pick('同じ対象を読み直す更新の形（値の用途未確認）',
+        'read–update–reread pattern on the same receiver (purpose unverified)');
     case 'numeric': {
       const parts = [];
       if (d.mul) parts.push(pick(d.mul + ' 回の掛け算', d.mul + ' multiplications'));
