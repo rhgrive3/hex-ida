@@ -904,11 +904,18 @@ export async function measureCorpus({
     for (const [idx, rec] of resultsByIdx) {
       const echo = rec?.abi;
       if (echo === undefined || echo === null || (typeof echo === 'string' && echo.trim() === '')) continue;
+      if (typeof echo !== 'string') {
+        throw new Error(`Native result ABI protocol mismatch for idx ${idx}: legacy-aapcs64 mode got non-string abi (${typeof echo})`);
+      }
       let normalized;
       try {
         normalized = normalizeAbiName(echo);
-      } catch {
-        normalized = null;
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('Unsupported ABI mode:')) {
+          normalized = null;
+        } else {
+          throw err;
+        }
       }
       if (normalized !== 'aapcs64') {
         throw new Error(`Native result ABI protocol mismatch for idx ${idx}: legacy-aapcs64 mode got abi '${String(echo)}'`);

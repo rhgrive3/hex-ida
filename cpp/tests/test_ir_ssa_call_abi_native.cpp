@@ -5876,9 +5876,10 @@ static void test_pr10016_c1_recovery_and_soundness_controls() {
     }
   }
 
-  // C1-2 Positive (AAPCS64): First call with explicit 2 GP args (call_arg_cnt == 2)
-  // and no caller-stack-arg copy MUST NOT trigger F-04 bank overflow merely because
-  // x6..x7 / v4..v7 remain untouched OP_PARAM.
+  // Negative Control (AAPCS64 wrapper forwarding trailing arg regs):
+  // `wrap(a0..a7)` calling `target(1, 2, a2..a7, 42)` only modifies x0..x1
+  // while x2..x7 remain untouched entry params and `[sp] = 42` is a constant
+  // 9th stack argument. Must fail closed!
   {
     const uint32_t prog[] = {
         enc_sub_sp(32u),                    // 0: sub sp, sp, #32
@@ -5888,14 +5889,14 @@ static void test_pr10016_c1_recovery_and_soundness_controls() {
         enc_str_x_sp(9u, 0u),               // 4: str x9, [sp, #0]
         enc_movz(0u, 1u),                   // 5: mov x0, #1
         enc_movz(1u, 2u),                   // 6: mov x1, #2
-        enc_bl(64),                         // 7: bl two_arg_fn
+        enc_bl(64),                         // 7: bl target
         enc_ldp_x_off(29u, 30u, 31u, 16),   // 8: ldp x29, x30, [sp, #16]
         enc_add_sp(32u),                    // 9: add sp, sp, #32
         enc_ret(),                          // 10: ret
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // C1-2 Negative Control (AAPCS64): Wrapper modifying x0 (call_arg_cnt == 1) while
@@ -5919,51 +5920,26 @@ static void test_pr10016_c1_recovery_and_soundness_controls() {
     CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
-  // C1-3 Positive (AAPCS64 & DARWIN_ARM64): Standard Clang/ARM64 frame
-  // (`stp x29, x30, [sp, #112]; add x29, sp, #112`) + zero-initialized local buffer
-  // (`movi v0.16b, #0; stp q0, q0, [sp, #64/32/0]`) + explicit `mov x1, sp` pointer arg.
+  // Negative Control (Darwin zero-valued variadic arg aliasing a pointer arg):
+  // `str xzr, [sp]; mov x0, sp; bl consume` can pass both `p = sp` and a zero
+  // anonymous variadic argument at `[sp]`. Must fail closed on Darwin & AAPCS64.
   {
-    const uint32_t movi_v0_0 = 0x4F00E400u;           // movi v0.16b, #0
-    const uint32_t stp_q0_q0_sp64 = 0xAD0203E0u;      // stp q0, q0, [sp, #64]
-    const uint32_t stp_q0_q0_sp32 = 0xAD0103E0u;      // stp q0, q0, [sp, #32]
-    const uint32_t stp_q0_q0_sp0  = 0xAD0003E0u;      // stp q0, q0, [sp, #0]
     const uint32_t prog[] = {
-        enc_sub_sp(128u),                   // 0: sub sp, sp, #128
-        enc_stp_x_off(20u, 19u, 31u, 96),   // 1: stp x20, x19, [sp, #96]
-        enc_stp_x_off(29u, 30u, 31u, 112),  // 2: stp x29, x30, [sp, #112]
-        enc_add_x_sp(29u, 112u),            // 3: add x29, sp, #112
-        movi_v0_0,                          // 4: movi v0.16b, #0
-        stp_q0_q0_sp64,                     // 5: stp q0, q0, [sp, #64]
-        stp_q0_q0_sp32,                     // 6: stp q0, q0, [sp, #32]
-        stp_q0_q0_sp0,                      // 7: stp q0, q0, [sp]
-        enc_add_x_sp(1u, 0u),               // 8: mov x1, sp (&local_buf)
-        enc_bl(64),                         // 9: bl init_buf
-        enc_ldp_x_off(29u, 30u, 31u, 112),  // 10: ldp x29, x30, [sp, #112]
-        enc_ldp_x_off(20u, 19u, 31u, 96),   // 11: ldp x20, x19, [sp, #96]
-        enc_add_sp(128u),                   // 12: add sp, sp, #128
-        enc_ret(),                          // 13: ret
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_str_x_sp(31u, 0u),              // 3: str xzr, [sp, #0]
+        enc_add_x_sp(0u, 0u),               // 4: mov x0, sp
+        enc_bl(64),                         // 5: bl consume
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 6: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 7: add sp, sp, #32
+        enc_ret(),                          // 8: ret
     };
-    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
       Built b;
       build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
-      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
-    }
-    // End-to-end decompile must succeed cleanly on AAPCS64.
-    {
-      hex::Arena out_arena, scratch_arena;
-      static uint8_t c13_out[2u * 1024u * 1024u];
-      static uint8_t c13_scr[4u * 1024u * 1024u];
-      out_arena.init_fixed(c13_out, sizeof(c13_out));
-      scratch_arena.init_fixed(c13_scr, sizeof(c13_scr));
-      IrV2Inputs in{};
-      in.words = prog;
-      in.word_count = sizeof(prog) / sizeof(prog[0]);
-      in.base_addr = kBase;
-      in.name = "c13_zero_buf";
-      in.name_len = 12u;
-      in.abi_variant = Arm64AbiVariant::AAPCS64;
-      IrV2Result res{};
-      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
     }
   }
 

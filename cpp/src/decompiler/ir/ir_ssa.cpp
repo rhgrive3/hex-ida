@@ -6777,7 +6777,7 @@ HexStatus build_arm64_ssa(
             func_non_stack_se_cache = 1;
             return true;
           }
-          if (ins.op == OP_MEM_STORE && (ins.mem_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) == 0u) {
+          if (ins.op == OP_MEM_STORE && (ins.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) == 0u) {
             bool is_sp = false;
             uint32_t a = ins.src0;
             for (uint32_t hop = 0u; hop < 8u && a < out->num_insts; ++hop) {

@@ -5575,7 +5575,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               if (aw.op == OP_NEON_INTRINSIC &&
                   (aw.subop == IR_NEON_UADDLV || aw.subop == IR_NEON_ADDV)) {
                 const uint32_t esize = static_cast<uint32_t>((aw.imm >> 8u) & 0xFFu);
-                if (esize == 8u || esize == 16u || esize == 32u) {
+                if (esize == 8u || esize == 16u || esize == 32u || (aw.subop == IR_NEON_ADDV && esize == 64u)) {
                   const uint32_t sig = (aw.subop == IR_NEON_UADDLV) ? esize * 2u : esize;
                   if (sig < arm_bits) arm_bits = sig;
                 }

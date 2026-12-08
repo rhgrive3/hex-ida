@@ -307,8 +307,7 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (!ins.dead && ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
-      if ((ins.mem_flags & IR_MEM_FRAME_RECORD) != 0u &&
-          (ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u &&
+      if ((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u &&
           out->sp_table.is_derived(ins.src0)) {
         ++frame_store_cnt;
       }
@@ -360,8 +359,7 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (!ins.dead && ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
-      if ((ins.mem_flags & IR_MEM_FRAME_RECORD) != 0u &&
-          (ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u &&
+      if ((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u &&
           out->sp_table.is_derived(ins.src0)) {
         out->frame_record_stores[out->num_frame_record_stores++] = i;
       }
@@ -647,22 +645,6 @@ bool stores_caller_stack_arg(const SsaFunction& fn, const IrInst& ins,
 
 // Returns true iff val is a compile-time constant zero (scalar 0 / XZR / WZR or
 // SIMD `movi vN, #0`), tracing through at most 16 OP_COPY hops.
-bool is_zero_const_value(const SsaFunction& fn, uint32_t val) {
-  const uint32_t ni = fn.num_insts;
-  uint32_t cur = val;
-  for (uint32_t hop = 0u; hop < 16u; ++hop) {
-    if (cur == kNoVal || cur >= ni) return false;
-    const IrInst& v = fn.insts[cur];
-    if (v.op == OP_COPY) {
-      cur = v.src0;
-      continue;
-    }
-    if (v.op == OP_CONST && v.imm == 0ULL) return true;
-    if (v.op == OP_NEON_INTRINSIC && v.subop == IR_NEON_MOVI && v.imm == 0ULL) return true;
-    return false;
-  }
-  return false;
-}
 
 // Architectural slot of the single callee-saved register whose entry value
 // the store writes, or kNoVal when the value has no single such root.
@@ -1145,52 +1127,6 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
     }
   }
 
-  // C1-3b: Collect SP-relative offsets explicitly passed as GP pointer arguments
-  // in fn.call_args[] (e.g. `mov x1, sp` / `add x1, sp, #off`) for zero-initialized
-  // local buffers on returning non-overflowing calls.
-  int64_t explicit_sp_ptr_offs[8];
-  uint32_t num_explicit_sp_ptr_offs = 0u;
-  if (returning_call && !possible_bank_overflow && fn.call_args &&
-      call.call_arg_cnt > 0u && call.call_arg_off <= fn.num_call_args &&
-      call.call_arg_cnt <= fn.num_call_args - call.call_arg_off) {
-    for (uint32_t k = 0u; k < call.call_arg_cnt && num_explicit_sp_ptr_offs < 8u; ++k) {
-      const uint32_t av = fn.call_args[call.call_arg_off + k];
-      if (av == kNoVal || av >= ni) continue;
-      bool in_gp_snap = false;
-      for (uint32_t r = 0u; r < 8u && r < kCallSnapGpRegs; ++r) {
-        if (snap->gp[r] == av) {
-          in_gp_snap = true;
-          break;
-        }
-      }
-      if (!in_gp_snap) continue;
-      int64_t poff = 0LL;
-      if (scratch.sp_table.relative_offset(fn.insts, av, snap->sp, &poff) && poff >= 0LL) {
-        explicit_sp_ptr_offs[num_explicit_sp_ptr_offs++] = poff;
-      }
-    }
-  }
-  auto has_reaching_zero_store_at_sp_rel = [&](int64_t target_off) -> bool {
-    if (!snap_has_off || scratch.sp_stores_has_overflow || scratch.num_sp_stores == 0u) {
-      return false;
-    }
-    int64_t abs_off = 0LL;
-    if (__builtin_add_overflow(snap_sp_off, target_off, &abs_off)) return false;
-    const uint32_t end_idx = upper_bound_sp_lo(scratch.sp_stores, scratch.num_sp_stores, abs_off);
-    for (uint32_t si = end_idx; si > 0u; --si) {
-      if (scratch.sp_stores_prefix_max_hi[si - 1u] <= abs_off) break;
-      const SpStoreEntry& se = scratch.sp_stores[si - 1u];
-      if (se.hi <= abs_off) continue;
-      const IrInst& sv = fn.insts[se.inst_id];
-      if (!is_stack_store(scratch.sp_table, sv)) continue;
-      if (!is_zero_const_value(fn, sv.src1)) continue;
-      if (may_reach_sp_rel(call.mem_token, se.inst_id, target_off, target_off + 1LL)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
   const bool darwin_cold_noreturn =
       (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
        variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) &&
@@ -1347,34 +1283,12 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                 // call cannot consume the same saved words as stack arguments.
               }
             }
-            // C1-3b: A zero-initialized local buffer inside the caller's frame
-            // (e.g. `movi v0.16b, #0; stp q0, q0, [sp]; mov x1, sp; bl init`)
-            // whose base address is explicitly passed in fn.call_args[] on a
-            // returning non-overflowing call is caller-local, provided the
-            // base slot [sp, #ptr_off] itself is zero-initialized (so leading
-            // uninitialized padding + stack arg is never misclassified).
-            if (!proven_local && !saved_value && num_explicit_sp_ptr_offs > 0u &&
-                off >= 0LL && entry_hi <= 0LL &&
-                (!has_returning_frame_record || end <= returning_frame_record_off) &&
-                is_zero_const_value(fn, v.src1)) {
-              const bool non_straddling =
-                  ((off & 7LL) == 0LL) || ((off / 8LL) == ((end - 1LL) / 8LL));
-              if (non_straddling) {
-                for (uint32_t pi = 0u; pi < num_explicit_sp_ptr_offs; ++pi) {
-                  const int64_t poff = explicit_sp_ptr_offs[pi];
-                  if (poff == off || (poff < off && has_reaching_zero_store_at_sp_rel(poff))) {
-                    proven_local = true;
-                    break;
-                  }
-                }
-              }
-            }
             // Only stores proven to be callee-saved spills (filtered out by
             // is_stack_store) or proven caller-local by a post-call reload
-            // (or explicit zero-initialized local buffer pointer above)
-            // may be excluded. Unwritten [sp, #0..7] does NOT rule out stack
-            // arguments with leading padding (e.g. Darwin variadic / padded
-            // aggregate with `str x19, [sp, #8]`).
+            // may be excluded. Zero-initialization paired with passing a stack
+            // pointer does NOT rule out stack/variadic arguments (e.g. Darwin
+            // `str xzr, [sp]; mov x0, sp; bl consume`), and unwritten
+            // [sp, #0..7] does NOT rule out padded stack arguments.
             if (!proven_local) {
               return true;
             }
@@ -2127,14 +2041,27 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           possible_bank_overflow = (cnt > 0u && !any_match) || max_gp_prefix >= 7u || max_fp_prefix >= 5u;
         }
       }
-      // C1-2 (F-04): Limit forwarding-wrapper bank-overflow detection to actual
-      // forwarding wrappers rather than every first call with untouched OP_PARAM:
-      //  (a) call_arg_cnt == 0 with an entire low register prefix (x0..x5 or v0..v3)
-      //      AND at least one overflow-boundary register (x6..x7 or v4..v7) not
-      //      definitely clobbered by a dominating call; OR
-      //  (b) a stack store copies from the caller's incoming stack argument area
-      //      ([sp_entry, #+...]) while x6..x7 or v4..v7 is not definitely clobbered.
+      // Bank overflow can also occur when a wrapper modifies only a leading
+      // prefix of argument registers (e.g. x0..x1) and forwards the remaining
+      // registers unchanged from function entry (x2..x7), passing an extra
+      // constant or computed stack argument at [sp]. Check the full snapshot
+      // prefix (x0..x6 or v0..v4 all not definitely call-clobbered) regardless
+      // of ins.call_arg_cnt.
       if (!possible_bank_overflow && snap) {
+        bool gp_prefix_live = true;
+        for (uint32_t r = 0u; r < 7u; ++r) {
+          if (is_definitely_call_clobbered(fn, snap->gp[r], scratch.ms)) {
+            gp_prefix_live = false;
+            break;
+          }
+        }
+        bool fp_prefix_live = true;
+        for (uint32_t r = 0u; r < 5u; ++r) {
+          if (is_definitely_call_clobbered(fn, snap->vec[r], scratch.ms)) {
+            fp_prefix_live = false;
+            break;
+          }
+        }
         const bool gp_hi_unclobbered =
             !is_definitely_call_clobbered(fn, snap->gp[6], scratch.ms) ||
             !is_definitely_call_clobbered(fn, snap->gp[7], scratch.ms);
@@ -2143,25 +2070,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             !is_definitely_call_clobbered(fn, snap->vec[5], scratch.ms) ||
             !is_definitely_call_clobbered(fn, snap->vec[6], scratch.ms) ||
             !is_definitely_call_clobbered(fn, snap->vec[7], scratch.ms);
-        bool wrapper_may_overflow = false;
-        if (ins.call_arg_cnt == 0u) {
-          bool gp_lo_unclobbered = gp_hi_unclobbered;
-          for (uint32_t r = 0u; r < 6u && gp_lo_unclobbered; ++r) {
-            if (is_definitely_call_clobbered(fn, snap->gp[r], scratch.ms)) {
-              gp_lo_unclobbered = false;
-            }
-          }
-          bool fp_lo_unclobbered = fp_hi_unclobbered;
-          for (uint32_t r = 0u; r < 4u && fp_lo_unclobbered; ++r) {
-            if (is_definitely_call_clobbered(fn, snap->vec[r], scratch.ms)) {
-              fp_lo_unclobbered = false;
-            }
-          }
-          wrapper_may_overflow = gp_lo_unclobbered || fp_lo_unclobbered;
-        } else if (has_caller_stack_arg_copy && (gp_hi_unclobbered || fp_hi_unclobbered)) {
-          wrapper_may_overflow = true;
-        }
-        if (wrapper_may_overflow) {
+        if (gp_prefix_live || fp_prefix_live ||
+            (has_caller_stack_arg_copy && (gp_hi_unclobbered || fp_hi_unclobbered))) {
           possible_bank_overflow = true;
         }
       }
