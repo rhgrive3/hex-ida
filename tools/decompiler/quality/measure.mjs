@@ -43,7 +43,7 @@ export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
 // Increment when metric extraction or comparison semantics change.
-export const CORPUS_MEASUREMENT_VERSION = 10; // Require a fresh comparable baseline with per-function semantic body and branch-condition invariants.
+export const CORPUS_MEASUREMENT_VERSION = 11; // Require fresh ordered control-flow proofs and source digests.
 
 const C_TYPE_KEYWORDS = new Set([
   'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
@@ -450,6 +450,10 @@ function terminalControlProof(raw, src, span, evidence) {
     // No nested statements, labels, declarations with blocks, or jumps.
     if (!/^[^;{}#:"']+;$/.test(line)
         || /^(?:if|else|while|for|switch|do|goto|break|continue|case|default)\b/.test(line)) fail();
+    // Reject declarations and arbitrary expressions: scope changes must not
+    // be hidden by the proof, especially when a goto leaves an inner block.
+    if (!/^return\b/.test(line) &&
+        !/^(?:\*[^;]+\s=(?!=)|[A-Za-z_]\w*\s*\()[^;]+;$/.test(line)) fail();
     return { kind: /^return\b/.test(line) ? 'return' : 'action', line };
   };
   function parseBlock(nested, depth = 0) {
