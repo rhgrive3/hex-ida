@@ -898,3 +898,130 @@ struct S2 { char buf[SZ2]; };
   assert.equal(undefThenDef.defines.has('SZ2'), false);
   assert.notEqual(undefThenDef.structs.get('S2')?.size, 32);
 });
+
+test('C11 conditional macro join uses feasible terminal states, not transient writes', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const cases = [
+  [
+    "overwritten undef",
+    "#undef SZ\n#define SZ 32",
+    "#undef SZ\n#define SZ 32",
+    32
+  ],
+  [
+    "overwritten function",
+    "#define SZ(x) (x)\n#undef SZ\n#define SZ 32",
+    "#define SZ 32",
+    32
+  ],
+  [
+    "same direct",
+    "#define SZ 32",
+    "#define SZ 32",
+    32
+  ],
+  [
+    "different",
+    "#define SZ 32",
+    "#define SZ 64",
+    null
+  ],
+  [
+    "terminal undef",
+    "#define SZ 32",
+    "#define SZ 32\n#undef SZ",
+    null
+  ],
+  [
+    "terminal function",
+    "#define SZ 32",
+    "#define SZ(x) (x)",
+    null
+  ],
+  [
+    "terminal unknown",
+    "#define SZ 32",
+    "#define SZ UNKNOWN",
+    null
+  ],
+  [
+    "empty arm",
+    "#define SZ 32",
+    "",
+    null
+  ],
+  [
+    "branch-local expression",
+    "#define A 16\n#define SZ (A*2)",
+    "#define A 8\n#define SZ (A*4)",
+    32
+  ],
+  [
+    "nested",
+    "#if defined(OTHER)\n#define SZ 32\n#else\n#undef SZ\n#define SZ 32\n#endif",
+    "#define SZ 32",
+    32
+  ],
+  [
+    "nested conflict",
+    "#if defined(OTHER)\n#define SZ 32\n#else\n#define SZ 64\n#endif",
+    "#define SZ 32",
+    null
+  ],
+  [
+    "sibling entry",
+    "#define A 64\n#define SZ 32",
+    "#ifdef A\n#define SZ 64\n#else\n#define SZ 32\n#endif",
+    null
+  ]
+];
+  for (const [name, first, second, expected] of cases) {
+    const parsed = parseLocalTypesHeader(
+      ['#ifdef __APPLE__', first, '#else', second, '#endif', 'struct S { char buf[SZ]; };'].join('\n'),
+    );
+    assert.equal(parsed.defines.get('SZ') ?? null, expected, name);
+    if (expected !== null) assert.equal(parsed.structs.get('S')?.size, expected, name);
+  }
+  const controls = [
+  [
+    "no else",
+    "#ifdef __APPLE__\n#define SZ 32\n#endif",
+    null
+  ],
+  [
+    "no else agrees",
+    "#define SZ 32\n#ifdef __APPLE__\n#undef SZ\n#define SZ 32\n#endif",
+    32
+  ],
+  [
+    "no else differs",
+    "#define SZ 16\n#ifdef __APPLE__\n#define SZ 32\n#endif",
+    null
+  ],
+  [
+    "known target",
+    "#ifdef __LP64__\n#define SZ 32\n#else\n#define SZ 64\n#endif",
+    32
+  ],
+  [
+    "deterministic elif",
+    "#ifdef __APPLE__\n#define SZ 32\n#elif 1\n#define SZ 32\n#else\n#define SZ 64\n#endif",
+    32
+  ],
+  [
+    "post-join overwrite",
+    "#ifdef __APPLE__\n#define SZ 32\n#else\n#define SZ 64\n#endif\n#define SZ 16",
+    16
+  ],
+  [
+    "terminal undef both",
+    "#define SZ 32\n#ifdef __APPLE__\n#undef SZ\n#else\n#undef SZ\n#endif\n#ifdef SZ\n#define SZ 64\n#endif",
+    null
+  ]
+];
+  for (const [name, header, expected] of controls) {
+    const parsed = parseLocalTypesHeader(header + '\nstruct S { char buf[SZ]; };');
+    assert.equal(parsed.defines.get('SZ') ?? null, expected, name);
+    if (expected !== null) assert.equal(parsed.structs.get('S')?.size, expected, name);
+  }
+});

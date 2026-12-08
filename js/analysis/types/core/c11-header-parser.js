@@ -654,8 +654,7 @@ export function preprocessC11Header(source, options = {}) {
   const outLines = [];
   const { definedMacros, macroBodies, definitelyUndefined } = buildPredefinedMacroConfig(options);
   const uncertainMacros = new Set();
-  const uncertainDefines = new Map();
-  const conflictedDefines = new Set();
+
   let sawInclude = false;
   const diagnostics = [];
   const condStack = [];
@@ -742,6 +741,55 @@ export function preprocessC11Header(source, options = {}) {
     }
     return !invalidPackArg;
   };
+  // Sparse undo journals isolate sibling arms. Join feasible terminal
+  // states only; a missing else contributes the unchanged entry state.
+  const readMacro = name => ({
+    presence: definedMacros.has(name) ? 1 : definitelyUndefined.has(name) ? -1 : 0,
+    body: macroBodies.get(name),
+    value: defines.get(name),
+    uncertain: uncertainMacros.has(name),
+  });
+  const writeMacro = (name, state) => {
+    definedMacros.delete(name);
+    definitelyUndefined.delete(name);
+    macroBodies.delete(name);
+    defines.delete(name);
+    uncertainMacros.delete(name);
+    if (state.presence === 1) definedMacros.add(name);
+    if (state.presence === -1) definitelyUndefined.add(name);
+    if (state.body !== undefined) macroBodies.set(name, state.body);
+    if (state.value !== undefined) defines.set(name, state.value);
+    if (state.uncertain) uncertainMacros.add(name);
+  };
+  const noteMacroWrite = name => {
+    const frame = condStack.at(-1);
+    if (!frame) return;
+    if (!frame.macroEntry.has(name)) frame.macroEntry.set(name, readMacro(name));
+    frame.macroChanged.add(name);
+  };
+  const joinMacro = (a, b) => {
+    const presence = a.presence === b.presence ? a.presence : 0;
+    const uncertain = a.uncertain || b.uncertain || a.presence !== b.presence || a.body !== b.body;
+    return {
+      presence,
+      body: !uncertain && presence === 1 ? a.body : undefined,
+      value: presence === 1 && a.value === b.value ? a.value : undefined,
+      uncertain,
+    };
+  };
+  const finishMacroArm = frame => {
+    if (!frame.active) return;
+    frame.macroArmCount++;
+    for (const name of frame.macroChanged) {
+      const state = readMacro(name);
+      const previous = frame.macroOutcomes.get(name);
+      frame.macroOutcomes.set(name, previous
+        ? {state: joinMacro(previous.state, state), count: previous.count + 1}
+        : {state, count: 1});
+      writeMacro(name, frame.macroEntry.get(name));
+    }
+    frame.macroChanged.clear();
+  };
   const isCondActive = () => condStack.length === 0 || condStack[condStack.length - 1].active;
   const isCondUncertain = () => condStack.some(frame => frame.active && frame.uncertain);
   const isUnknownExternalMacro = (name) => {
@@ -758,10 +806,10 @@ export function preprocessC11Header(source, options = {}) {
     return null;
   };
   const macroDefined = (name, guardName = null) => {
-    if (uncertainMacros.has(name)) return null;
     if (definedMacros.has(name)) return true;
-    if (guardName === name) return false;
     if (definitelyUndefined.has(name)) return false;
+    if (uncertainMacros.has(name)) return null;
+    if (guardName === name) return false;
     return null;
   };
   // Expand object-like macros at use time, retaining their token precedence.
@@ -812,7 +860,8 @@ export function preprocessC11Header(source, options = {}) {
     condStack.push({ parentActive, parentUncertain,
       active:parentActive && cond !== false, uncertain:parentUncertain || cond === null,
       branchTaken:cond === true, maybeTaken:cond === null,
-      packEntry:packStates, packOutcomes:[] });
+      packEntry:packStates, packOutcomes:[],
+      macroEntry:new Map(), macroChanged:new Set(), macroOutcomes:new Map(), macroArmCount:0 });
   };
 
   for (let ln = 0; ln < rawLines.length; ln++) {
@@ -854,6 +903,7 @@ export function preprocessC11Header(source, options = {}) {
       if (condStack.length > 0) {
         const top = condStack[condStack.length - 1];
         finishPackArm(top);
+        finishMacroArm(top);
         if (!top.parentActive || top.branchTaken) {
           top.active = false;
         } else {
@@ -872,6 +922,7 @@ export function preprocessC11Header(source, options = {}) {
       if (condStack.length > 0) {
         const top = condStack[condStack.length - 1];
         finishPackArm(top);
+        finishMacroArm(top);
         top.active = top.parentActive && !top.branchTaken;
         top.uncertain = top.parentUncertain || top.maybeTaken;
         top.branchTaken = true;
@@ -883,7 +934,15 @@ export function preprocessC11Header(source, options = {}) {
       if (condStack.length > 0) {
         const frame = condStack.pop();
         finishPackArm(frame);
+        finishMacroArm(frame);
         if (frame.parentActive) {
+          const armCount = frame.macroArmCount + (frame.branchTaken ? 0 : 1);
+          for (const [name, outcome] of frame.macroOutcomes) {
+            const state = outcome.count < armCount
+              ? joinMacro(outcome.state, frame.macroEntry.get(name)) : outcome.state;
+            noteMacroWrite(name);
+            writeMacro(name, state);
+          }
           if (!frame.branchTaken) frame.packOutcomes.push(...frame.packEntry);
           packStates = mergePackStates(frame.packOutcomes);
           if (effectivePack() === null) diagnostics.push({line:ln + 1, message:'Unresolved conditional packing state'});
@@ -908,38 +967,16 @@ export function preprocessC11Header(source, options = {}) {
     const undefMatch = /^#\s*undef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trim);
     if (undefMatch) {
       const name = undefMatch[1];
-      if (isCondUncertain()) {
-        uncertainMacros.add(name);
-        conflictedDefines.add(name);
-        uncertainDefines.delete(name);
-      } else {
-        uncertainMacros.delete(name);
-        definitelyUndefined.add(name);
-        conflictedDefines.delete(name);
-        uncertainDefines.delete(name);
-      }
-      definedMacros.delete(name);
-      macroBodies.delete(name);
-      defines.delete(name);
+      noteMacroWrite(name);
+      writeMacro(name, {presence:-1, uncertain:false});
       outLines.push('');
       continue;
     }
     const fnMacroMatch = /^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\(/.exec(trim);
     if (fnMacroMatch) {
       const name = fnMacroMatch[1];
-      defines.delete(name);
-      macroBodies.delete(name);
-      if (isCondUncertain()) {
-        uncertainMacros.add(name);
-        conflictedDefines.add(name);
-        uncertainDefines.delete(name);
-      } else {
-        uncertainMacros.delete(name);
-        definitelyUndefined.delete(name);
-        conflictedDefines.delete(name);
-        uncertainDefines.delete(name);
-        definedMacros.add(name);
-      }
+      noteMacroWrite(name);
+      writeMacro(name, {presence:1, uncertain:false});
       outLines.push('');
       continue;
     }
@@ -947,44 +984,11 @@ export function preprocessC11Header(source, options = {}) {
     if (defMatch) {
       const name = defMatch[1];
       const rhs = (defMatch[2] || '').trim();
-      if (isCondUncertain()) {
-        uncertainMacros.add(name);
-        macroBodies.delete(name);
-        const val = rhs ? evalIntExpr(rhs, defines) : null;
-        if (val === null) {
-          conflictedDefines.add(name);
-          uncertainDefines.delete(name);
-          defines.delete(name);
-        } else if (!conflictedDefines.has(name)) {
-          if (uncertainDefines.has(name) && uncertainDefines.get(name) !== val) {
-            conflictedDefines.add(name);
-            uncertainDefines.delete(name);
-            defines.delete(name);
-          } else if (!defines.has(name) || defines.get(name) === val) {
-            uncertainDefines.set(name, val);
-            defines.set(name, val);
-          } else {
-            conflictedDefines.add(name);
-            uncertainDefines.delete(name);
-            defines.delete(name);
-          }
-        }
-        outLines.push('');
-        continue;
-      }
-      uncertainMacros.delete(name);
-      definitelyUndefined.delete(name);
-      conflictedDefines.delete(name);
-      uncertainDefines.delete(name);
-      defines.delete(name);
-      macroBodies.delete(name);
-      definedMacros.add(name);
-      macroBodies.set(name, rhs);
+      noteMacroWrite(name);
+      writeMacro(name, {presence:1, body:rhs, uncertain:false});
       if (rhs) {
         const val = evalIntExpr(rhs, defines);
-        if (val !== null) {
-          defines.set(name, val);
-        }
+        if (val !== null) defines.set(name, val);
       }
       outLines.push('');
       continue;
