@@ -103,7 +103,6 @@ struct CallAbiScratch {
   SpOffsetTable sp_table;
   MemSsaScratch ms;
   MemSsaScratch ms_kill;
-  MemSsaScratch ms_clean;
   WalkScratch walk;
   CleanWalkScratch clean_walk;
   SpLoadEntry* sp_loads = nullptr;
@@ -121,7 +120,6 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   }
   if (!out->ms.init(arena, fn.num_insts) ||
       !out->ms_kill.init(arena, fn.num_insts) ||
-      !out->ms_clean.init(arena, fn.num_insts) ||
       !out->walk.init(arena, fn.num_insts) ||
       !out->clean_walk.init(arena, fn.num_insts)) {
     return false;

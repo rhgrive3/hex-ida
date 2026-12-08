@@ -4512,8 +4512,13 @@ static void test_keep_lo64_full_width_return_rejected() {
     arena.init_fixed(arena_buf, sizeof(arena_buf));
     const IrCBackendResult res =
         run_keep_lo64_return(arena, CType::custom(hex::StringView("hex_vec128_t", 12u), 128u));
-    // The full 128-bit return is not admitted with the pre-call upper half.
-    CHECK(!res.ok || res.validate_failed());
+    // The full 128-bit return is not admitted with the pre-call upper half:
+    // the clobber stays unlowered (2 unhandled ops, its result undeclared)
+    // and the return must not read the pre-call fadd value v1.
+    CHECK(res.ok && !res.arena_oom);
+    CHECK(res.unhandled_op_count == 2u && res.undeclared_ref_count == 1u);
+    CHECK(res.unknown_arg_count == 0u && res.unassigned_phi_count == 0u);
+    CHECK(res.printed.text && std::strstr(res.printed.text, "return v1;") == nullptr);
   }
   {
     hex::Arena arena;
@@ -4530,7 +4535,9 @@ static void test_keep_lo64_full_width_return_rejected() {
 // bits 0..31 only. `UMOV W0, V0.S[0]` reads within them and is admitted;
 // `UMOV W0, V0.S[1]` reads bits 32..63, which the carrier dropped (the C read
 // zero where the NEON arm had a nonzero lane 1), so the join is refused.
-static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx) {
+static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx,
+                                           bool reduce_arm = false, uint32_t read_esize = 32u,
+                                           bool fp_scalar_arm = false) {
   static MiniIrBuilder b;
   b = MiniIrBuilder{};
   static BlockTerm terms[4]{};
@@ -4554,16 +4561,28 @@ static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx
   terms[0].succ_false = 1;
   terms[0].pc = 0x7104ULL;
   b.cur_block = 1u;
-  const uint32_t neon = b.add(OP_NEON_INTRINSIC, 64u, p_v1, p_v1, kNoVal, 0ULL, 0x7108ULL);
+  // reduce_arm: `uaddlv h0, v1.8b` (imm = esize 8 << 8 | Q 0) writes a 16-bit
+  // zero-extended sum and clears bits 16..127.
+  const uint32_t neon =
+      reduce_arm ? b.add(OP_NEON_INTRINSIC, 64u, p_v1, kNoVal, kNoVal, 8ULL << 8u, 0x7108ULL)
+                 : b.add(OP_NEON_INTRINSIC, 64u, p_v1, p_v1, kNoVal, 0ULL, 0x7108ULL);
   b.insts[neon].reg_class = REG_CLASS_VEC;
   b.insts[neon].vec_subview = VEC_SUB_D;
-  b.insts[neon].vec_arrangement = ARR_2S;
-  b.insts[neon].subop = IR_NEON_ADD;
+  b.insts[neon].vec_arrangement = reduce_arm ? ARR_8B : ARR_2S;
+  b.insts[neon].subop = reduce_arm ? IR_NEON_UADDLV : IR_NEON_ADD;
   b.insts[neon].slot = reg_slot_vec(0u);
   terms[1].op = TERM_BR;
   terms[1].succ_true = 3;
   terms[1].pc = 0x710CULL;
   b.cur_block = 2u;
+  // fp_scalar_arm: `fadd s0, s2, s2` writes 32 bits and clears bits 32..127,
+  // so a 64-bit read of the joined value is exact on this arm too.
+  uint32_t s_val = s_arm;
+  if (fp_scalar_arm) {
+    s_val = b.add(OP_FP_ADD, 32u, s_arm, s_arm, kNoVal, 0ULL, 0x7110ULL);
+    b.insts[s_val].reg_class = REG_CLASS_VEC;
+    b.insts[s_val].slot = reg_slot_vec(0u);
+  }
   terms[2].op = TERM_BR;
   terms[2].succ_true = 3;
   terms[2].pc = 0x7110ULL;
@@ -4575,9 +4594,9 @@ static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx
   b.insts[phi].phi_cnt = 2u;
   static PhiArg phi_args[2];
   phi_args[0] = PhiArg{1u, neon};
-  phi_args[1] = PhiArg{2u, s_arm};
-  const uint32_t lane =
-      b.add(OP_NEON_INTRINSIC, 32u, phi, kNoVal, kNoVal, (32ULL << 8u) | lane_idx, 0x711CULL);
+  phi_args[1] = PhiArg{2u, s_val};
+  const uint32_t lane = b.add(OP_NEON_INTRINSIC, read_esize, phi, kNoVal, kNoVal,
+                              (static_cast<uint64_t>(read_esize) << 8u) | lane_idx, 0x711CULL);
   b.insts[lane].reg_class = REG_CLASS_GP;
   b.insts[lane].subop = IR_NEON_LANE_UMOV;
   terms[3].op = TERM_RET;
@@ -4592,10 +4611,11 @@ static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx
   tmap.value_count = count;
   tmap.types[cond] = IrType::uint_n(64u);
   tmap.types[s_arm] = IrType::float32(32u);
+  if (s_val != s_arm) tmap.types[s_val] = IrType::float32(32u);
   tmap.types[p_v1] = IrType::vec(64u);
   tmap.types[neon] = IrType::uint_n(128u);
   tmap.types[phi] = IrType::uint_n(32u);
-  tmap.types[lane] = IrType::uint_n(32u);
+  tmap.types[lane] = IrType::uint_n(read_esize);
   IrCBackendInput in{};
   in.insts = b.insts;
   in.io_inst_count = &count;
@@ -4612,7 +4632,7 @@ static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx
   cfg.naming.default_func_name = "sub_7100";
   cfg.naming.default_func_name_len = 8u;
   cfg.naming.func_addr = 0x7100ULL;
-  cfg.ret_type = CType::u(32u);
+  cfg.ret_type = CType::u(read_esize);
   cfg.printer.emit_function_header = true;
   cfg.printer.emit_stdint_header = true;
   return run_ir_c_backend(arena, in, cfg);
@@ -4624,7 +4644,11 @@ static void test_narrow_vec_phi_carrier_covers_lane_reads() {
     hex::Arena arena;
     arena.init_fixed(arena_buf, sizeof(arena_buf));
     const IrCBackendResult res = run_narrow_phi_lane(arena, 1u);
-    CHECK(!res.ok || res.validate_failed());
+    // Exactly the PHI is refused (the lane-0 control below differs only in
+    // the lane index and is admitted).
+    CHECK(res.ok && !res.arena_oom && res.unhandled_op_count == 1u);
+    CHECK(res.undeclared_ref_count == 0u && res.unknown_arg_count == 0u &&
+          res.unassigned_phi_count == 0u);
   }
   {
     hex::Arena arena;
@@ -4636,6 +4660,36 @@ static void test_narrow_vec_phi_carrier_covers_lane_reads() {
     }
     CHECK(res.ok);
     CHECK(!res.validate_failed());
+  }
+}
+
+// PR #10016 corpus idx 2581/2625 (popcount `cnt v0.8b; uaddlv h0, v0.8b`
+// joined with a scalar float into a uint32_t/float PHI). UADDLV of 8-bit
+// lanes keeps 16 significant bits and zeroes the rest of the register, so a
+// 32-bit carrier loses nothing even when a consumer reads 64 bits (`UMOV X0,
+// V0.D[0]`): both arms have bits 32..63 clear. The same read of the 64-bit
+// `add v0.2s` arm must still be refused, since its lane 1 is dropped.
+static void test_narrow_vec_phi_reduce_arm_fits_carrier() {
+  static uint8_t arena_buf[512 * 1024];
+  {
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    const IrCBackendResult res = run_narrow_phi_lane(arena, 0u, true, 64u, true);
+    if (!res.ok || res.validate_failed()) {
+      std::fprintf(stderr, "narrow phi uaddlv: ok=%d unhandled=%u\n%s\n", res.ok ? 1 : 0,
+                   res.unhandled_op_count, res.printed.text ? res.printed.text : "(none)");
+    }
+    CHECK(res.ok);
+    CHECK(!res.validate_failed());
+  }
+  {
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    const IrCBackendResult res = run_narrow_phi_lane(arena, 0u, false, 64u, true);
+    // Only the arm differs from the admitted UADDLV case above.
+    CHECK(res.ok && !res.arena_oom && res.unhandled_op_count == 1u);
+    CHECK(res.undeclared_ref_count == 0u && res.unknown_arg_count == 0u &&
+          res.unassigned_phi_count == 0u);
   }
 }
 
@@ -4688,6 +4742,7 @@ int main() {
   test_magic_division_provenance();
   test_keep_lo64_full_width_return_rejected();
   test_narrow_vec_phi_carrier_covers_lane_reads();
+  test_narrow_vec_phi_reduce_arm_fits_carrier();
   test_end_to_end_single_arena_pipeline(false);
   test_end_to_end_single_arena_pipeline(true);
   test_two_run_byte_determinism();

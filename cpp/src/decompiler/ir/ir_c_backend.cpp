@@ -5564,7 +5564,23 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               break;
             }
             if (is_narrow_neon_val(arm)) {
-              if (dst_ty.width_bits < input.insts[arm].width && !phi_reads_within(i, dst_ty.width_bits)) {
+              // Significant bits of the arm: UADDLV/ADDV write one zero-extended
+              // element (2*esize / esize bits) and clear the rest of the
+              // register, so a carrier that holds those bits loses nothing
+              // (PR #10016 corpus idx 2581/2625: `cnt v0.8b; uaddlv h0, v0.8b`
+              // joined into a float PHI was falsely rejected; regression
+              // test_ir_c_backend_native test_narrow_vec_phi_reduce_arm_fits_carrier).
+              uint32_t arm_bits = input.insts[arm].width;
+              const IrInst& aw = input.insts[arm];
+              if (aw.op == OP_NEON_INTRINSIC &&
+                  (aw.subop == IR_NEON_UADDLV || aw.subop == IR_NEON_ADDV)) {
+                const uint32_t esize = static_cast<uint32_t>((aw.imm >> 8u) & 0xFFu);
+                if (esize == 8u || esize == 16u || esize == 32u) {
+                  const uint32_t sig = (aw.subop == IR_NEON_UADDLV) ? esize * 2u : esize;
+                  if (sig < arm_bits) arm_bits = sig;
+                }
+              }
+              if (dst_ty.width_bits < arm_bits && !phi_reads_within(i, dst_ty.width_bits)) {
                 scalar_vec_phi_bitcopy_ok = false;
                 break;
               }
