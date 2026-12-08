@@ -251,7 +251,7 @@ test('WO1-Q: measureCorpus aggregates per-stratum rates, undeclared names, empty
   assert.equal(Object.keys(report.functionDiagnostics).length, 3);
   assert.equal(Object.values(report.functionDiagnostics).reduce((n, row) => n + row.bytes, 0), report.overall.totalBytes);
   assert.equal(report.functionDiagnostics['0'].clang, 'pass');
-  assert.notEqual(report.functionDiagnostics['1'].clang, 'pass');
+  assert.equal(report.functionDiagnostics['1'].clang, "use of undeclared identifier '...'");
   assert.equal(report.functionDiagnostics['2'].status, 2);
   assert.equal(report.functionDiagnostics['2'].bytes, 0);
   assert.equal(report.functionDiagnostics['2'].clang, null);
