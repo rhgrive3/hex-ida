@@ -383,6 +383,8 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.budget = session_budget;
   v2_in.emit_stdint_header = true;
   v2_in.emit_unk_extern_decls = true;
+  v2_in.output_intent = (emit_flags & HEX_EMIT_FLAG_RECOMPILE_C) != 0u
+      ? decltype(v2_in.output_intent)::Recompile : decltype(v2_in.output_intent)::Display;
 
   const size_t emit_mark = emit_arena.used();
   hex::decompiler::ir::IrV2Result v2_res{};

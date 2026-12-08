@@ -69,12 +69,18 @@ void test_decompile_arm64_e2e_and_linemap() {
   assert(code.find("+") != std::string::npos);
   assert(code.find("return") != std::string::npos);
 
+  // Recompilation intent must not reject an ordinary, proven arithmetic function.
+  // Keep this check after consuming the original line map (the next call invalidates it).
   bool saw_entry_va = false;
   for (uint32_t i = 0u; i < lm_count; ++i) {
     assert(lm[i].line_no >= 1u);
     if (lm[i].addr == 0x100000440ULL || lm[i].addr == 0x100000444ULL) saw_entry_va = true;
   }
   assert(saw_entry_va);
+  assert(hex_engine_decompile_arm64(add_words, 2u, 0x100000440ULL, name,
+             static_cast<uint32_t>(std::strlen(name)), HEX_EMIT_FLAG_RECOMPILE_C) == HEX_OK);
+  assert(std::string(hex_engine_decompile_get_text_ptr(),
+                     hex_engine_decompile_get_text_len()) == code);
 
   // Constant-return function: `movz w0, #42; ret` -> 0 args (`void`)
   const uint32_t const_words[2] = {

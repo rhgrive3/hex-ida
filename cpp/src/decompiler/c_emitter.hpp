@@ -18,6 +18,8 @@ static const uint32_t HEX_EMIT_FLAG_JS_PARITY = 1u;  // No-op on ARM64 (Phase 6)
 static const uint32_t HEX_EMIT_FLAG_DISABLE_IR_PIPELINE = 2u;
 static const uint32_t HEX_EMIT_FLAG_SWIFT_ABI = 16u;
 static const uint32_t HEX_EMIT_FLAG_IR_SHADOW = 1u << 8u;
+// Explicit output intent: reject unproven conversions for recompilation, not display.
+static const uint32_t HEX_EMIT_FLAG_RECOMPILE_C = 1u << 9u;
 
 // C-Emitter POD IR opcodes (namespaced to avoid collision with resident_ir.hpp).
 typedef enum CEmitIrOp {

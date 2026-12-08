@@ -939,6 +939,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.emit_stdint_header = in.emit_stdint_header;
   backend_cfg.printer.emit_unk_extern_decls = in.emit_unk_extern_decls;
   backend_cfg.printer.emit_g_extern_decls = in.emit_unk_extern_decls;
+  backend_cfg.printer.strict_int_to_ptr = in.output_intent == IrV2OutputIntent::Recompile;
   if (in.word_count > 512u || fn.num_insts > 1024u) {
     backend_cfg.printer.max_text_bytes =
         (fn.num_insts > 8192u || in.word_count > 1024u) ? (1536u * 1024u) : (1024u * 1024u);
