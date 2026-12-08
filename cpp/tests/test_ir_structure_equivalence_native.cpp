@@ -362,7 +362,7 @@ struct Fixture {
           std::fprintf(stderr, "{%d,%d,%d,%d}\n", block.taken, block.untaken, block.mark, block.default_case);
         }
         const auto printed = print_c_stmt(arena, result.root_block);
-        if (printed.ok) std::fprintf(stderr, "%s\n", printed.text);
+        if (printed.ok) std::fprintf(stderr, "%.*s\n", static_cast<int>(printed.text_len), printed.text);
         CHECK(false);
       }
     };
