@@ -43,7 +43,7 @@ export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
 // Increment when metric extraction or comparison semantics change.
-export const CORPUS_MEASUREMENT_VERSION = 5; // Require a fresh comparable baseline with per-function semantic body invariants.
+export const CORPUS_MEASUREMENT_VERSION = 8; // Require a fresh comparable baseline with per-function semantic body invariants.
 
 const C_TYPE_KEYWORDS = new Set([
   'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
@@ -159,7 +159,7 @@ function stripGeneratedHelpers(src) {
       else if (/^\s*#\s*endif\b/.test(line)) helperDepth--;
       continue;
     }
-    if (/^\s*#\s*ifndef\s+(?:HEX_A64_Q_COPY|HEX_A64_FP_TO_INT_VALUE)\s*$/.test(line)) {
+    if (/^\s*#\s*ifndef\s+(?:HEX_A64_Q_COPY|HEX_A64_FP_TO_INT_VALUE|HEX_A64_FP_MINMAX|HEX_A64_NEON_ARITH|HEX_A64_NEON_UNARY|HEX_A64_NEON_LANE|HEX_A64_NEON_PERM|HEX_A64_NEON_FP_HELPERS|HEX_A64_NEON_EXT|HEX_A64_NEON_WIDEN|HEX_A64_NEON_REDUCE|HEX_A64_NEON_TBL|HEX_A64_NEON_STRUCT_HELPERS|HEX_A64_NEON_TAIL_HELPERS)\s*$/.test(line)) {
       helperDepth = 1;
       continue;
     }
@@ -307,7 +307,8 @@ function findFunctionBodySpan(src) {
     else if (ch === '}') depth--;
     j++;
   }
-  const bodyClose = depth === 0 ? j - 1 : n;
+  if (depth !== 0) return null;
+  const bodyClose = j - 1;
   return { start: bodyOpen + 1, end: bodyClose };
 }
 
@@ -319,6 +320,8 @@ export function extractSemanticBodyMetrics(text) {
   const span = findFunctionBodySpan(src);
   if (!span) {
     return {
+      bodyFound: false,
+      statementIds: [],
       uniqueStatements: 0,
       uniqueStatementBytes: 0,
       uniqueCalls: 0,
@@ -333,7 +336,8 @@ export function extractSemanticBodyMetrics(text) {
   let uniqueMemStores = 0;
   let uniqueReturns = 0;
   for (const rawLine of body.split('\n')) {
-    const cleaned = rawLine.trim().replace(/\s+/g, ' ');
+    // Preserve internal whitespace (including in C string literals and tokens).
+    const cleaned = rawLine.trim();
     if (isControlScaffoldLine(cleaned)) continue;
     if (seen.has(cleaned)) continue;
     seen.add(cleaned);
@@ -345,6 +349,8 @@ export function extractSemanticBodyMetrics(text) {
     }
   }
   return {
+    bodyFound: true,
+    statementIds: [...seen].map(stmt => crypto.createHash('sha256').update(stmt).digest('hex')).sort(),
     uniqueStatements: seen.size,
     uniqueStatementBytes,
     uniqueCalls,
@@ -986,6 +992,8 @@ export async function measureCorpus({
         lines: m.lines,
         gotos: m.gotoCount,
         casts: m.castCount,
+        bodyFound: m.bodyFound,
+        statementIds: m.statementIds,
         uniqueStatements: m.uniqueStatements,
         uniqueStatementBytes: m.uniqueStatementBytes,
         uniqueCalls: m.uniqueCalls,
@@ -1112,11 +1120,17 @@ const SEMANTIC_INVARIANT_KEYS = [
 function hasSemanticDiagnostic(diag) {
   return Boolean(diag)
     && typeof diag === 'object'
-    && SEMANTIC_INVARIANT_KEYS.every((k) => Number.isInteger(diag[k]) && diag[k] >= 0);
+    && diag.bodyFound === true
+    && SEMANTIC_INVARIANT_KEYS.every((k) => Number.isInteger(diag[k]) && diag[k] >= 0)
+    && Array.isArray(diag.statementIds)
+    && diag.statementIds.length === diag.uniqueStatements
+    && diag.statementIds.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id))
+    && new Set(diag.statementIds).size === diag.statementIds.length;
 }
 
-// Fail-closed semantic preservation proof for totalBytes >= 15% reductions.
-// Only proves legitimate deduplication/structural compaction when EVERY
+// Necessary content-preservation check for totalBytes >= 15% reductions.
+// Statement inclusion is not proof of control-flow or execution equivalence.
+// Requires that EVERY
 // baseline status===0 function preserves 100% of its unique statements,
 // unique statement bytes, unique calls, unique memory stores, and unique returns.
 export function verifyTotalBytesDeduplication(current, baseline) {
@@ -1179,6 +1193,9 @@ export function verifyTotalBytesDeduplication(current, baseline) {
     curUniqueReturns += c.uniqueReturns;
 
     const deficits = {};
+    const currentStatements = new Set(c.statementIds);
+    const missing = b.statementIds.filter(stmt => !currentStatements.has(stmt));
+    if (missing.length) deficits.statementIds = { missingCount: missing.length, missingSample: missing.slice(0, 10) };
     for (const k of SEMANTIC_INVARIANT_KEYS) {
       if (c[k] < b[k]) deficits[k] = { baseline: b[k], current: c[k], delta: c[k] - b[k] };
     }
