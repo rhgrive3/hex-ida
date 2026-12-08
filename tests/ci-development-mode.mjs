@@ -137,6 +137,13 @@ const shell = script.replace(/^          /gm, '');
     git('checkout', '-q', '--detach', staleMain);
     put('docs/generated/another.json', '{}'); commit('other generated train output');
     assert.equal(detect(staleMain), 'rebuild=false', 'canonical generated-only docs retain committed projection');
+    for (const generatedPath of ['MANIFEST.json', 'docs/generated/another.json', 'wasm/hex_engine.wasm', 'docs/generated/facts.json']) {
+      git('checkout', '-q', '--detach', staleMain);
+      put('cpp/engine.cpp', 'PR changes native source');
+      put(generatedPath, 'PR changes generated output');
+      commit('mixed native and generated changes');
+      assert.equal(detect(staleMain), 'rebuild=true', `mixed source + ${generatedPath} must rebuild`);
+    }
     git('checkout', '-q', '--detach', staleMain);
     put('docs/generated/facts.json', '{}'); commit('live synced facts');
     assert.equal(detect(staleMain), 'rebuild=true', 'live synced facts must not mask stale WASM');
