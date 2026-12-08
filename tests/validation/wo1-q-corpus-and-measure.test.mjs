@@ -248,6 +248,14 @@ test('WO1-Q: measureCorpus aggregates per-stratum rates, undeclared names, empty
 
   const report = await measureCorpus({ corpus, nativeResults, runClang: true, concurrency: 2 });
   assert.equal(report.totalFunctions, 3);
+  assert.equal(Object.keys(report.functionDiagnostics).length, 3);
+  assert.equal(Object.values(report.functionDiagnostics).reduce((n, row) => n + row.bytes, 0), report.overall.totalBytes);
+  assert.equal(report.functionDiagnostics['0'].clang, 'pass');
+  assert.notEqual(report.functionDiagnostics['1'].clang, 'pass');
+  assert.equal(report.functionDiagnostics['2'].status, 2);
+  assert.equal(report.functionDiagnostics['2'].bytes, 0);
+  assert.equal(report.functionDiagnostics['2'].clang, null);
+  assert.match(report.functionDiagnostics['0'].sha256, /^[a-f0-9]{64}$/);
   assert.equal(report.overall.successCount, 2);
   assert.equal(report.overall.clangPassCount, 1);
   assert.equal(report.overall.clangPassRate, 0.5);

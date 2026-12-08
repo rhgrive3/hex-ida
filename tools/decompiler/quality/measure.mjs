@@ -43,7 +43,7 @@ export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
 // Increment when metric extraction or comparison semantics change.
-export const CORPUS_MEASUREMENT_VERSION = 3;
+export const CORPUS_MEASUREMENT_VERSION = 4; // Require a fresh comparable baseline with per-function evidence.
 
 const C_TYPE_KEYWORDS = new Set([
   'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
@@ -756,6 +756,7 @@ export async function measureCorpus({
   const stratumAccs = new Map();
   const clangJobs = [];
   const functionMetrics = {};
+  const functionDiagnostics = {};
 
   for (let i = 0; i < fns.length; i++) {
     const fn = fns[i];
@@ -766,6 +767,8 @@ export async function measureCorpus({
 
     const rec = resultsByIdx.get(idx) || { idx, status: -1, text: '' };
     const statusKey = String(rec.status);
+    const diagnostic = { status: rec.status, tier: rec.tier ?? null, bytes: 0, lines: 0, gotos: 0, casts: 0, clang: null, sha256: null };
+    functionDiagnostics[String(idx)] = diagnostic;
     overallAcc.total++;
     sAcc.total++;
     overallAcc.statusCounts[statusKey] = (overallAcc.statusCounts[statusKey] || 0) + 1;
@@ -781,6 +784,8 @@ export async function measureCorpus({
       }
       const m = analyzeDecompiledC(text, { runClang: false });
       functionMetrics[String(idx)] = [m.undeclaredCount, m.emptyBlocks];
+      Object.assign(diagnostic, { bytes: m.bytes, lines: m.lines, gotos: m.gotoCount, casts: m.castCount,
+        sha256: crypto.createHash('sha256').update(text).digest('hex') });
       overallAcc.undeclaredNames += m.undeclaredCount;
       overallAcc.emptyBlocks += m.emptyBlocks;
       overallAcc.totalGotos += m.gotoCount;
@@ -796,7 +801,7 @@ export async function measureCorpus({
       sAcc.totalLines += m.lines;
 
       if (runClang) {
-        clangJobs.push({ stratum, text });
+        clangJobs.push({ stratum, text, diagnostic });
       }
     }
   }
@@ -810,6 +815,7 @@ export async function measureCorpus({
         if (jobIdx >= clangJobs.length) break;
         const job = clangJobs[jobIdx];
         const res = await checkClangSyntaxCAsync(job.text, { clangBin, timeoutMs: clangTimeoutMs });
+        job.diagnostic.clang = res.ok ? 'pass' : (res.errorKind || 'other_error');
         const sAcc = stratumAccs.get(job.stratum);
         overallAcc.clangCheckedCount++;
         sAcc.clangCheckedCount++;
@@ -843,6 +849,7 @@ export async function measureCorpus({
     overall,
     byStratum,
     functionMetrics,
+    functionDiagnostics,
     errorKinds: overall.errorKinds,
   };
 }
@@ -1111,6 +1118,22 @@ export function compareCorpusReports(current, baseline) {
   };
 }
 
+// Diagnostic only: never changes the fail-closed quality thresholds or verdict.
+export function compareFunctionDiagnostics(current, baseline) {
+  const cur = current.functionDiagnostics;
+  const base = baseline.functionDiagnostics;
+  if (!cur || !base) return null;
+  const ids = new Set([...Object.keys(cur), ...Object.keys(base)]);
+  const changed = [];
+  for (const idx of ids) {
+    const before = base[idx] ?? null;
+    const after = cur[idx] ?? null;
+    if (JSON.stringify(before) === JSON.stringify(after)) continue;
+    changed.push({ idx, before, after, byteDelta: (after?.bytes ?? 0) - (before?.bytes ?? 0) });
+  }
+  return changed.sort((a, b) => a.byteDelta - b.byteDelta || Number(a.idx) - Number(b.idx));
+}
+
 function writeJsonAtomic(filePath, obj) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.tmp`;
@@ -1177,16 +1200,21 @@ if (isMain) {
       const baseline = JSON.parse(fs.readFileSync(opts.comparePath, 'utf8'));
       const cmp = compareCorpusReports(report, baseline);
       report.comparison = cmp;
+      report.functionDeltas = compareFunctionDiagnostics(report, baseline);
+      console.log('Largest per-function byte reductions (diagnostic only):',
+        JSON.stringify(report.functionDeltas?.slice(0, 20) ?? []));
       if (opts.outPath) {
         writeJsonAtomic(opts.outPath, report);
       }
-      console.log(JSON.stringify(report, null, 2));
+      const { functionDiagnostics: _details, functionDeltas: _deltas, ...summary } = report;
+      console.log(JSON.stringify(summary, null, 2));
       if (!cmp.ok) {
         console.error('G-RECOMPILE regression detected:', JSON.stringify(cmp.regressions));
         process.exit(1);
       }
     } else {
-      console.log(JSON.stringify(report, null, 2));
+      const { functionDiagnostics: _details, functionDeltas: _deltas, ...summary } = report;
+      console.log(JSON.stringify(summary, null, 2));
     }
   } else {
     const res = measureGoldenManifest({ runClang: opts.runClang });
