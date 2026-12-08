@@ -137,7 +137,16 @@ jobs:
           # Cover all native build inputs, including bundled demanglers and legacy WASM C sources.
           source_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs)"
           generated_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- wasm/hex_engine.wasm js/core/hex-engine-wasm.js userscript/hex.user.template.js userscript/release-version.json)"
-          if [[ -n "$source_changes" && -z "$generated_changes" ]]; then
+          # A source-only merge into main can leave its committed projection stale.
+          # Compare the actual head tree to the last commit that changed the WASM,
+          # not just to the PR merge base. Generated-train PRs still test their
+          # committed outputs rather than masking them with an ephemeral rebuild.
+          projection_sha="$(git log -1 --format=%H HEAD -- wasm/hex_engine.wasm)"
+          inherited_source_changes=missing-projection
+          if [[ -n "$projection_sha" ]]; then
+            inherited_source_changes="$(git diff --name-only "$projection_sha" HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs)"
+          fi
+          if [[ -z "$generated_changes" && ( -n "$source_changes" || -n "$inherited_source_changes" ) ]]; then
             echo 'rebuild=true' >> "$GITHUB_OUTPUT"
           else
             echo 'rebuild=false' >> "$GITHUB_OUTPUT"
