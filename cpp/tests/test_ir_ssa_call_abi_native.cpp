@@ -3593,11 +3593,14 @@ static void test_swift_scvtf_x0_to_d0_preserves_gp_component() {
   fn = SsaFunction{};
   CHECK(build_and_optimize_arm64_ssa(a, load, sizeof(load) / sizeof(load[0]), kBase, &opts, &fn) == HEX_OK);
   CHECK(!fn.ret_is_fp && fn.ret_abi_ambiguous);
+  // With X0 unchanged, a D0 load addressed from X0 is classified like any
+  // other D0 computation over an unchanged X0 (SCVTF D0,X0; a load from X20):
+  // the incoming X0 is not a result component, so D0 is the scalar result.
   const uint32_t unchanged[] = {0xFD400000u, enc_ret()};
   a.reset();
   fn = SsaFunction{};
   CHECK(build_and_optimize_arm64_ssa(a, unchanged, sizeof(unchanged) / sizeof(unchanged[0]), kBase, &opts, &fn) == HEX_OK);
-  CHECK(!fn.ret_is_fp && fn.ret_abi_ambiguous);
+  CHECK(fn.ret_is_fp && !fn.ret_abi_ambiguous);
 }
 
 static void test_darwin_local_struct_vs_straddling_and_large_non_timeout() {

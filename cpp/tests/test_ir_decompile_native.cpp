@@ -1921,12 +1921,19 @@ static void test_return_bank_independent_of_epilogue_layout() {
 // Undeclared Swift return with X0 untouched: a D0 load addressed from the
 // incoming X0 may be one half of a returned tuple and stays unresolved, but a
 // getter loading through swift_self (X20) or another base is an FP return.
-static void test_swift_fp_load_return_depends_on_x0_address() {
-  struct Case { uint32_t words[3]; uint32_t count; HexStatus want; };
+static void test_swift_fp_return_with_unchanged_x0_is_consistent() {
+  // With X0 never written, any undeclared Swift function could in principle
+  // also return its incoming X0 as a tuple component. That possibility does
+  // not depend on where D0 comes from, so a D0 load addressed from X0 must be
+  // classified like a D0 load from X20/X1 or a D0 computed from X0 (SCVTF,
+  // FMUL of an X0 load), all of which publish a double result.
+  struct Case { uint32_t words[3]; uint32_t count; const char* load; };
   const Case cases[] = {
-      {{0xfd400a80u, enc_ret()}, 2u, HEX_OK},                             // ldr d0,[x20,#16]
-      {{0xfd400800u, enc_ret()}, 2u, HEX_ERR_UNSUPPORTED},                // ldr d0,[x0,#16]
-      {{0x91002009u, 0xfd400920u, enc_ret()}, 3u, HEX_ERR_UNSUPPORTED},   // add x9,x0,#8; ldr d0,[x9,#16]
+      {{0xfd400a80u, enc_ret()}, 2u, "*(double*)((uint8_t*)swift_self + 0x10)"},  // ldr d0,[x20,#16]
+      {{0xfd400800u, enc_ret()}, 2u, "*(double*)((uint8_t*)a1 + 0x10)"},           // ldr d0,[x0,#16]
+      {{0x91002009u, 0xfd400920u, enc_ret()}, 3u, "+ 0x18)"},                   // add x9,x0,#8; ldr d0,[x9,#16]
+      {{0xfd400001u, 0x1e610820u, enc_ret()}, 3u, "*(double*)a1"},              // ldr d1,[x0]; fmul d0,d1,d1
+      {{0x9e620000u, enc_ret()}, 2u, "(double)a1"},                             // scvtf d0,x0
   };
   for (const Case& c : cases) {
     hex::Arena out, scratch;
@@ -1938,9 +1945,23 @@ static void test_swift_fp_load_return_depends_on_x0_address() {
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
     IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == c.want);
-    if (c.want == HEX_OK) CHECK(res.text && str_contains(res.text, res.text_len, "double "));
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.text && str_contains(res.text, res.text_len, "double "));
+    CHECK(str_contains(res.text, res.text_len, "return "));
+    CHECK(str_contains(res.text, res.text_len, c.load));
   }
+  // Writing X0 as well as D0 still leaves the Swift result ambiguous.
+  const uint32_t both[] = {0x91002000u, 0xfd400000u, enc_ret()};  // add x0,x0,#8; ldr d0,[x0]
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = both;
+  in.word_count = 3u;
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
 }
 
 static void test_bare_symbol_spelling_does_not_fabricate_prototype() {
@@ -2083,7 +2104,7 @@ int main() {
   test_verified_void_proto_phi_and_fp_interaction();
   test_explicit_ret_bank_fp_and_mismatch_guards();
   test_return_bank_independent_of_epilogue_layout();
-  test_swift_fp_load_return_depends_on_x0_address();
+  test_swift_fp_return_with_unchanged_x0_is_consistent();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();
