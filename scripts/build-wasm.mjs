@@ -897,9 +897,7 @@ function verifyFrozenToolchainVersions() {
     const expected = process.env[envKey];
     if (!expected) continue;
     const actual = execFileSync(toolBin, ['--version'], { env: TOOL_ENV, encoding: 'utf8' })
-      .split(/
-?
-/, 1)[0]
+      .split(/\r?\n/, 1)[0]
       .trim();
     if (actual !== expected) {
       throw new Error(`${label} version mismatch: expected "${expected}", got "${actual}" (${envKey})`);
