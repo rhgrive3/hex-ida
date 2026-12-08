@@ -1,8 +1,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 #include "decompiler/ir/ir_c_backend.hpp"
+#include "decompiler/ir/ir_expr_simplify.hpp"
 #include "decompiler/ir/ir_c_validate.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
 
@@ -4449,7 +4451,53 @@ void test_track_c_ce07_args_only_proto_and_partial_ret_fail_closed() {
   }
 }
 
+static void test_magic_division_provenance() {
+  // Case C: full-width multiplier cannot be masked into a valid /7 magic.
+  for (uint64_t m : {0x24924925ULL, 0x124924925ULL}) {
+    MiniIrBuilder b;
+    auto x=b.param(reg_slot_gp(0u),32u);
+    auto z=b.add(OP_ZEXT,64u,x,kNoVal,kNoVal,32ULL);
+    auto mul=b.add(OP_MUL,64u,z,b.konst(m,64u));
+    auto t=b.add(OP_LSR,64u,mul,b.konst(32,64u));
+    auto diff=b.add(OP_SUB,32u,x,t);
+    auto half=b.add(OP_LSR,32u,diff,b.konst(1,32u));
+    auto add=b.add(OP_ADD,32u,t,half);
+    auto q=b.add(OP_LSR,32u,add,b.konst(2,32u));
+    MagicDivMatch out{};
+    const bool ok=match_magic_div_mod(b.insts,b.count,q,&out);
+    CHECK(ok == (m == 0x24924925ULL));
+    if (ok) CHECK(out.divisor == 7 && out.dividend == x && out.width == 32);
+  }
+  // Case D: only zero-extension supplies the unsigned 32-bit domain.
+  for (IrOp ext : {OP_ZEXT, OP_SEXT}) {
+    MiniIrBuilder b;
+    auto x=b.param(reg_slot_gp(0u),32u);
+    auto z=b.add(ext,64u,x,kNoVal,kNoVal,32ULL);
+    auto m=b.add(OP_MUL,64u,z,b.konst(0x38e38e39ULL,64u));
+    auto q=b.add(OP_LSR,64u,m,b.konst(33,64u));
+    MagicDivMatch out{};
+    const bool ok=match_magic_div_mod(b.insts,b.count,q,&out);
+    CHECK(ok == (ext == OP_ZEXT));
+    if (ok) CHECK(out.divisor == 9 && out.dividend == x && out.width == 32);
+  }
+  // Case B: an arithmetic postshift preserves negative quotients; LSR does not.
+  for (IrOp op : {OP_ASR, OP_LSR}) {
+    MiniIrBuilder b;
+    auto x=b.param(reg_slot_gp(0u),64u);
+    auto hi=b.add(OP_MUL,64u,x,b.konst(0x6666666666666667ULL,64u));
+    b.insts[hi].subop=kMulSubopSmulh;
+    auto q=b.add(op,64u,hi,b.konst(1,64u));
+    auto sign=b.add(OP_LSR,64u,x,b.konst(63,64u));
+    auto result=b.add(OP_ADD,64u,q,sign);
+    MagicDivMatch out{};
+    const bool ok=match_magic_div_mod(b.insts,b.count,result,&out);
+    CHECK(ok == (op == OP_ASR));
+    if (ok) CHECK(out.divisor == 5 && out.dividend == x && out.is_signed && out.width == 64);
+  }
+}
+
 int main() {
+  test_magic_division_provenance();
   test_end_to_end_single_arena_pipeline(false);
   test_end_to_end_single_arena_pipeline(true);
   test_two_run_byte_determinism();

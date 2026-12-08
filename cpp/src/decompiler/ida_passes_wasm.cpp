@@ -493,6 +493,9 @@ static inline bool check_magic_sample(int64_t x, uint64_t M, uint32_t S, uint32_
 
 __attribute__((noinline)) static uint32_t magic_divisor_impl(uint64_t M, uint32_t S, bool is_signed) {
   if (S < 32u || S > 63u || M <= 1u) return 0u;
+  // PR #10027: uint64_t(3074457345618258603 * 6) is 2, not
+  // an unbounded product. Share the JS no-wrap bound for all u32 inputs.
+  if (!is_signed && M > 0x100000001ULL) return 0u;
   const uint64_t pow_u64 = 1ULL << S;
   const U128 pow{pow_u64, 0ULL};
   const uint64_t base = pow_u64 / M;
@@ -505,6 +508,10 @@ __attribute__((noinline)) static uint32_t magic_divisor_impl(uint64_t M, uint32_
     if (le_u128(prod, pow)) continue;
     const U128 e = sub_u128(prod, pow);
     if (e.hi != 0) continue;  // e >= 2^64 cannot satisfy e * 2^31 <= 2^63
+    // #10026: the same all-input error bound as magicDivisor in JS.
+    // e=39702 for M=1083612994,S=46,D=64939 exceeds the safe
+    // unsigned error: x=4294935581 yields 66138, not 66137.
+    // Positive residual requires [0,P); negative magnitude (0,P].
     if (!is_signed) {
       if (!lt_u128(mul_u64(e.lo, 0xFFFFFFFFULL), pow)) continue;
     } else {
