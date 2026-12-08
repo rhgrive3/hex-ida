@@ -365,8 +365,12 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
       // logical bit width.  Do not publish an invented register split until a
       // dedicated register-padding representation exists; the stack path
       // below carries the complete canonical extent exactly.
+      // A composite occupies its physical size rounded to 8 bytes: a padded
+      // aggregate that cannot fit the remaining GP registers goes to the
+      // stack (PR #10016 review thread 4838360524).
+      const physRegs = c.aggregate ? Math.max(regsNeeded, Math.ceil((c.aggregateBytes || 0) / 8)) : regsNeeded;
       if (c.aggregate && c.aggregateBytes > Math.ceil(c.bits / 8)
-        && gp + regsNeeded <= 8 && !forceStack) {
+        && gp + physRegs <= 8 && !forceStack) {
         aggregatePartial = true;
         allocationUncertain = true;
         arguments_.push({ index, location:'unknown', abiClass:'aggregate-padding-register-layout-unproven',
@@ -374,7 +378,7 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
           reason:'aggregate-physical-padding-register-layout-not-represented' });
         continue;
       }
-      if (gp + regsNeeded <= 8 && !forceStack) {
+      if (gp + physRegs <= 8 && !forceStack) {
         const regs = [];
         for (let n = 0; n < regsNeeded; n++) {
           const reg = `x${gp++}`;

@@ -986,6 +986,72 @@ void test_darwin_int128_odd_gp_vs_aapcs64_even_gp() {
   assert(ca_aapcs.args[2].reg_count == 1u && ca_aapcs.args[2].regs[0].index == 4u);
 }
 
+// PR #10016 review thread 4838360524. After `gp` x arguments, a 16-byte
+// aggregate (one uint64_t member, 8 bytes of trailing padding, 16-byte
+// alignment) physically needs two GP registers. With x7 the only one left it
+// goes to the stack at offset 0 (AAPCS64 C.13; Darwin does not round NGRN);
+// the trailing int64_t then goes to the stack too. With two registers left the
+// padded register layout stays fail-closed (UNKNOWN).
+void test_darwin_padded_aggregate_overflows_to_stack() {
+  const auto require = [](bool ok, const char* what) {
+    if (ok) return;
+    std::fprintf(stderr, "[FAIL] darwin padded aggregate: %s\n", what);
+    std::abort();
+  };
+  hex::abi::MemberDesc member{};
+  member.type_name = "uint64_t";
+  member.bits = 64u;
+  member.bytes = 8u;
+  member.byte_offset = 0u;
+  member.alignment = 8u;
+  hex::abi::PaddingSpan pad{8u, 8u};
+  for (const uint32_t leading : {7u, 6u}) {
+    hex::abi::TypeDesc args[9] = {};
+    for (uint32_t k = 0u; k < leading; ++k) {
+      args[k].type_name = "uint64_t";
+      args[k].bits = 64u;
+      args[k].bytes = 8u;
+    }
+    hex::abi::TypeDesc& agg = args[leading];
+    agg.type_name = "struct Padded16";
+    agg.bits = 64u;
+    agg.bytes = 16u;
+    agg.has_explicit_bytes = true;
+    agg.alignment = 16u;
+    agg.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+    agg.has_layout = true;
+    agg.members = &member;
+    agg.member_count = 1u;
+    agg.padding = &pad;
+    agg.padding_count = 1u;
+    hex::abi::TypeDesc& tail = args[leading + 1u];
+    tail.type_name = "int64_t";
+    tail.bits = 64u;
+    tail.bytes = 8u;
+    tail.is_signed = hex::abi::TriBool::TRUE_VAL;
+    hex::abi::CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = leading + 2u;
+    proto.fixed_param_count = -1;
+    hex::abi::ClassifiedCallArgs ca{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto, ca);
+    require(ca.arg_count == leading + 2u, "argument count");
+    const hex::abi::ClassifiedArg& a = ca.args[leading];
+    if (leading == 7u) {
+      require(!ca.partial, "x7 overflow is fully determined");
+      require(a.location == hex::abi::ArgLocation::STACK, "aggregate on the stack");
+      require(a.stack_offset == 0u, "aggregate at stack offset 0");
+      require(a.reg_count == 0u, "aggregate uses no register");
+      const hex::abi::ClassifiedArg& t = ca.args[leading + 1u];
+      require(t.location == hex::abi::ArgLocation::STACK && t.stack_offset == 16u,
+              "trailing int64_t after the 16-byte stack copy");
+    } else {
+      require(a.location == hex::abi::ArgLocation::UNKNOWN, "padded register layout stays unknown");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1005,6 +1071,7 @@ int main() {
   test_scanner_v1_invariance_and_v2();
   test_ir_call_abi_materialization();
   test_darwin_int128_odd_gp_vs_aapcs64_even_gp();
+  test_darwin_padded_aggregate_overflows_to_stack();
 
   std::printf("[PASS] test_arm64_abi_classifier_native: %u/83 AAPCS64 + %u/83 Darwin (%u/166 total), v2(56B+TRUNCATED), ir_call_abi\n",
               aapcs_passed, darwin_passed, aapcs_passed + darwin_passed);

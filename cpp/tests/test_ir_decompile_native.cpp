@@ -1545,6 +1545,60 @@ static void test_known_fp_callee_result_at_opaque_or_proven_call() {
   }
 }
 
+// PR #10016 review thread 4838360598. g is declared `double g()` with no
+// parameter list (has_return without has_args). The caller only reads S0, the
+// low half of g's D0 result; the call must keep g's double type and take the
+// low 32 bits, not call g through `float (*)()`.
+static void test_return_only_fp_prototype() {
+  const uint32_t words[] = {
+      0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+      0x910003FDu,  // mov x29, sp
+      enc_bl(64),   // bl g (outside the function)
+      0x1E260000u,  // fmov w0, s0
+      0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+      enc_ret(),
+  };
+  struct Ctx { TypeDesc ret; };
+  for (const uint32_t bits : {64u, 32u}) {
+    Ctx ctx{};
+    ctx.ret.type_name = bits == 64u ? "double" : "float";
+    ctx.ret.bits = bits;
+    ctx.ret.bytes = bits / 8u;
+    auto resolve = [](void* user, uint64_t target, uint32_t, CallPrototype* out) -> bool {
+      if (target != kBase + 8u + 64u * 4u) return false;
+      *out = CallPrototype{};
+      out->has_args = false;
+      out->has_return = true;
+      out->fixed_param_count = -1;
+      out->ret = static_cast<Ctx*>(user)->ret;
+      return true;
+    };
+    const SsaCallProtoLookup lookup{resolve, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 6u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.text != nullptr);
+    if (bits == 64u) {
+      CHECK(str_contains(res.text, res.text_len, "double v"));
+      CHECK(str_contains(res.text, res.text_len, "((double (*)("));
+      CHECK(!str_contains(res.text, res.text_len, "float (*)("));
+      // The low half of D0, reinterpreted.
+      CHECK(str_contains(res.text, res.text_len, "(uint32_t)((union { double from; uint64_t to; })"));
+    } else {
+      CHECK(str_contains(res.text, res.text_len, "((float (*)("));
+      CHECK(!str_contains(res.text, res.text_len, "double"));
+    }
+  }
+}
+
 static void test_known_ptr_callee_followed_by_double_load_returns_double() {
   // stp x29, x30, [sp, #-16]!; bl get_buffer; add x0, x0, #8; ldr d0, [x0]; ldp x29, x30, [sp], #16; ret
   const uint32_t words[] = {
@@ -2800,6 +2854,7 @@ int main() {
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();
+  test_return_only_fp_prototype();
   test_known_fp_callee_result_at_opaque_or_proven_call();
   test_known_fp_callee_return_forwarded_from_d0();
   test_scalar_fp_callee_join_preserves_return_bits();

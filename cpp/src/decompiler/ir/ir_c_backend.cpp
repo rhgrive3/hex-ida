@@ -5786,7 +5786,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       const SsaCallSite* site = find_call_site(input.call_abi, i);
       using RetKind = hex::decomp::ir::CallReturnKind;
       const bool proto_has_ret_plan =
-          site && site->has_proto &&
+          site && (site->has_proto || site->ret_only_bound) &&
           !(site->abi.ret.kind == RetKind::UNKNOWN && !site->abi.ret.partial);
       if (proto_has_ret_plan) {
         if (site->abi.ret.kind == RetKind::FP_SCALAR && site->ret_value_count == 1u &&

@@ -99,6 +99,11 @@ struct SsaCallSite {
   // The prototype declares the return (CallPrototype::has_return); without
   // it abi.ret.kind defaults to VOID and proves nothing.
   bool ret_declared;
+  // A prototype declaring only the return (has_return without has_args)
+  // binds a scalar FP result: abi.ret and ret_value_ids[0] are valid while
+  // has_proto stays false and the arguments stay inferred (PR #10016 review
+  // thread 4838360598).
+  bool ret_only_bound;
   bool partial;                        // no proto, or some arg/ret value could not be bound
   hex::decomp::ir::IrCallSiteMaterialization abi;   // valid when has_proto
   uint32_t arg_count;

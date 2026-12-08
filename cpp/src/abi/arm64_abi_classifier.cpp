@@ -1371,7 +1371,15 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
       const uint32_t regs_needed = u32_max(1u, ceil_div(bits, 64u));
       // Apple Darwin ARM64 ABI does not round NGRN up to an even register for
       // 16-byte aligned arguments (unlike standard AAPCS64 rule C.8).
-      if (aggregate && bytes > ceil_div(bits, 8u) && gp + regs_needed <= 8u && !force_stack) {
+      // A composite occupies its physical size rounded to 8 bytes (AAPCS64
+      // C.12/C.13), not its logical bit width. PR #10016 review thread
+      // 4838360524: after seven x arguments, a 16-byte aggregate with 8 bytes
+      // of trailing padding needs x7 and x8, so it goes to the stack at
+      // offset 0; checking the one logical register made it UNKNOWN
+      // (regression test_arm64_abi_classifier_native
+      // test_darwin_padded_aggregate_overflows_to_stack).
+      const uint32_t phys_regs = aggregate ? u32_max(regs_needed, ceil_div(bytes, 8u)) : regs_needed;
+      if (aggregate && bytes > ceil_div(bits, 8u) && gp + phys_regs <= 8u && !force_stack) {
         aggregate_partial = true;
         allocation_uncertain = true;
         ClassifiedArg a{};
@@ -1385,7 +1393,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
         push_arg(out, a, false);
         continue;
       }
-      if (regs_needed <= 4u && gp + regs_needed <= 8u && !force_stack) {
+      if (regs_needed <= 4u && gp + phys_regs <= 8u && !force_stack) {
         ClassifiedArg a{};
         a.index = static_cast<int32_t>(index);
         a.location = ArgLocation::REGISTER;

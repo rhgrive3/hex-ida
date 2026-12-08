@@ -1266,9 +1266,31 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.target = (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) ? ins.imm : 0ULL;
 
     hex::abi::CallPrototype proto{};
-    const bool have = lookup && lookup->resolve &&
-                      lookup->resolve(lookup->user, s.target, i, &proto) && proto.has_args;
+    const bool resolved = lookup && lookup->resolve && lookup->resolve(lookup->user, s.target, i, &proto);
+    const bool have = resolved && proto.has_args;
     if (!have) {
+      // Guard (PR #10016 review thread 4838360598, regression
+      // test_ir_decompile_native test_return_only_fp_prototype): `double
+      // g()` declared without its parameters already tells SSA that D0 is the
+      // 64-bit result. Dropping it here let C lowering infer the call's type
+      // from an S0 read and call g as `float (*)()`. Bind the declared scalar
+      // FP result; the arguments stay unprototyped.
+      if (resolved && proto.has_return && !proto.caller_inferred && ins.op != OP_TAILCALL) {
+        hex::decomp::ir::IrCallSiteMaterialization rm{};
+        hex::decomp::ir::materialize_call_abi(variant, s.target, proto, rm);
+        if (rm.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR && !rm.ret.partial &&
+            !rm.uses_x8_sret && rm.ret.reg_count == 1u && (rm.ret.bits == 32u || rm.ret.bits == 64u) &&
+            rm.ret.regs[0].bank == hex::abi::RegBank::FP && rm.ret.regs[0].index == 0u) {
+          const uint32_t v = find_call_defined_value(fn, i, rm.ret.regs[0]);
+          if (v != kNoVal) {
+            s.ret_only_bound = true;
+            s.abi.ret = rm.ret;
+            s.abi.ret.ir_value_ids[0] = v;
+            s.ret_value_ids[0] = v;
+            s.ret_value_count = 1u;
+          }
+        }
+      }
       // G9: do not invent an argument count or return shape.
       s.has_proto = false;
       s.partial = true;
