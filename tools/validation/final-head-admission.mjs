@@ -174,6 +174,9 @@ function checkRunId(check) {
 // A suite is an invocation, not a workflow identity. Cross-suite replacement
 // is authorized only by the Actions API for the same pull_request workflow,
 // repository, PR, head and base. Dispatch inputs are not proven equivalent.
+// Regression #10015: a same-name failure on a different base/workflow or a
+// dispatch run must remain blocking. See final-head-admission-controller.test.mjs,
+// 'different workflow, base, or unproven identity cannot hide same-name failure'.
 export function workflowRunLineage(run, headSha, suiteId, runId) {
   const runNumber = positiveInteger(run?.run_number);
   if (run?.event !== 'pull_request' || run.head_sha !== headSha
@@ -239,11 +242,16 @@ export function latestCheckRuns(checkRuns = [], workflowLineages = new Map(), re
     const substantive = group.filter(entry => entry.items.some(item => (
       item.status !== 'completed' || !['skipped', 'neutral'].includes(item.conclusion)
     )));
+    // Regression #10015: a newer metadata-only skipped registry job must not
+    // hide an older substantive cancellation; see 'metadata skipped or neutral
+    // cannot erase substantive failure or pending optional checks' in the controller tests.
     const candidates = !required && substantive.length ? substantive : group;
     // A rerun gets new job IDs but preserves the original event payload and
     // run_number. Compare original invocation order across suites, never jobs.
     const newestRun = Math.max(...candidates.map(entry => entry.runNumber));
-    // Equal run numbers with distinct suites are ambiguous: retain both.
+    // Equal run numbers with distinct suites are ambiguous: retain both, so a
+    // tied failed fast job blocks (#10015, 'old event rerun cannot supersede the
+    // latest PR event even with larger job IDs' in the controller tests).
     for (const entry of candidates) if (entry.runNumber === newestRun) retained.push(...entry.items);
   }
   return retained;
@@ -480,13 +488,16 @@ function workflowRunIdFromCheck(check, owner, repo) {
   // The query/fragment and optional trailing slash are not part of provenance.
   // Bind the exact HTTPS host, repository, path shape and job ID; the Actions
   // API subsequently binds the run to this suite, head and PR.
+  // Regression #10031: a foreign host/repo or mismatched job ID must not permit
+  // replacement; see 'Actions API provenance is bound to the exact check, suite,
+  // run, head and PR' in tests/ci/final-head-admission-controller.test.mjs.
   const match = /^https:\/\/github\.com\/([^/?#\s]+)\/([^/?#\s]+)\/actions\/runs\/([1-9]\d*)\/job\/([1-9]\d*)\/?(?:\?[^#\s]*)?(?:#[^\s]*)?$/.exec(string(check.details_url));
   if (!match || match[1].toLowerCase() !== owner.toLowerCase() || match[2].toLowerCase() !== repo.toLowerCase()
     || positiveInteger(match[4]) !== checkRunId(check)) return null;
   return positiveInteger(match[3]);
 }
 
-export async function readWorkflowLineages(github, { owner, repo, headSha, checkRuns }) {
+export async function readWorkflowLineages(github, { owner, repo, headSha, checkRuns, completedLineages = new Map() }) {
   const byName = new Map(), bySuite = new Map();
   for (const check of checkRuns) {
     if (positiveInteger(check?.app?.id) !== GITHUB_ACTIONS_APP_ID || check.head_sha !== headSha
@@ -511,14 +522,36 @@ export async function readWorkflowLineages(github, { owner, repo, headSha, check
     const runIds = new Set(records.map(check => workflowRunIdFromCheck(check, owner, repo)));
     if (runIds.size !== 1 || runIds.has(null)) continue;
     const [runId] = runIds;
+    // Cache only proven provenance, never a verdict. A new job ID/status or
+    // changed suite membership invalidates the cached observation. Regression
+    // #10031: a rerun must be re-read, even when an old run was completed; see
+    // 'completed lineage cache reuses only unchanged terminal evidence'.
+    const key = JSON.stringify([owner, repo, headSha, suite, runId]);
+    const allRecords = bySuite.get(suite);
+    const terminal = allRecords.every(check => check.status === 'completed');
+    const fingerprint = JSON.stringify(allRecords.map(check => JSON.stringify([
+      check.id, check.name, check.status, check.conclusion, check.details_url,
+      check.started_at, check.completed_at,
+    ])).sort((a, b) => a < b ? -1 : a > b ? 1 : 0));
+    const cached = completedLineages.get(key);
+    if (terminal && cached?.fingerprint === fingerprint) {
+      result.set(suite, cached.lineage);
+      continue;
+    }
+    completedLineages.delete(key);
     const { data } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: runId });
     const lineage = workflowRunLineage(data, headSha, suite, runId);
-    if (lineage) result.set(suite, lineage);
+    if (lineage) {
+      result.set(suite, lineage);
+      if (terminal && data.status === 'completed') {
+        completedLineages.set(key, { fingerprint, lineage });
+      }
+    }
   }
   return result;
 }
 
-async function readCiEvidence(github, { owner, repo, headSha }) {
+async function readCiEvidence(github, { owner, repo, headSha, completedLineages }) {
   const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
     owner, repo, ref: headSha, per_page: 100,
   });
@@ -526,7 +559,7 @@ async function readCiEvidence(github, { owner, repo, headSha }) {
   const checkRuns = await listAllCheckRuns(github, { owner, repo, ref: headSha });
   let workflowLineages = new Map();
   try {
-    workflowLineages = await readWorkflowLineages(github, { owner, repo, headSha, checkRuns });
+    workflowLineages = await readWorkflowLineages(github, { owner, repo, headSha, checkRuns, completedLineages });
   } catch (error) {
     // Optional replacement provenance is not authoritative CI evidence. Keep
     // every suite independent if any lookup fails; status/check reads above
@@ -680,7 +713,8 @@ export async function admitPullRequest({
       core?.info?.(`PR #${pr.number} moved during evaluation; not publishing stale admission.`);
       return { outcome: 'moved' };
     }
-    let evidence = await readCiEvidence(github, { owner, repo, headSha });
+    const completedLineages = new Map(); // Scoped to this exact admission evaluation.
+    let evidence = await readCiEvidence(github, { owner, repo, headSha, completedLineages });
     const evaluate = (snapshot) => evaluateFinalHeadAdmission({
       headSha, ...reviewEvidence, ...config, ...snapshot,
     });
@@ -691,7 +725,7 @@ export async function admitPullRequest({
     // stale success. Non-success verdicts are already fail-closed.
     for (let attempt = 0; result.state === 'success'; attempt += 1) {
       reviewEvidence = await readReviewEvidence();
-      const confirmation = await readCiEvidence(github, { owner, repo, headSha });
+      const confirmation = await readCiEvidence(github, { owner, repo, headSha, completedLineages });
       const confirmed = evaluate(confirmation);
       const stable = confirmed.state === 'success'
         && evidenceWatermark(confirmation) === evidenceWatermark(evidence);

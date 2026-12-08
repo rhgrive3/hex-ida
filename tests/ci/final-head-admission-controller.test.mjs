@@ -234,6 +234,53 @@ test('Actions API provenance is bound to the exact check, suite, run, head and P
   await assert.rejects(read(), /Actions API unavailable/);
 });
 
+
+test('completed lineage cache reuses only unchanged terminal evidence', async () => {
+  const rows = [1, 2].map(suite => ({ ...lineageRun(suite, 100 + suite), status: 'completed' }));
+  const checks = [1, 2].map(suite => ({ ...exactCheck('fast', { id: suite, suite }),
+    details_url: 'https://github.com/o/r/actions/runs/' + (100 + suite) + '/job/' + suite }));
+  const calls = [];
+  const github = { rest: { actions: { getWorkflowRun: async ({ run_id }) => {
+    calls.push(run_id); return { data: rows[run_id - 101] };
+  } } } };
+  const completedLineages = new Map();
+  const read = (checkRuns = checks) => readWorkflowLineages(github, {
+    owner: 'o', repo: 'r', headSha: HEAD, checkRuns, completedLineages,
+  });
+  assert.equal((await read()).size, 2);
+  assert.equal((await read([...checks].reverse())).size, 2);
+  assert.deepEqual(calls, [101, 102]);
+  const rerun = { ...checks[1], id: 20, status: 'in_progress', conclusion: null,
+    completed_at: null, details_url: 'https://github.com/o/r/actions/runs/102/job/20' };
+  rows[1].status = 'in_progress';
+  assert.equal((await read([checks[0], rerun])).size, 2);
+  assert.equal((await read([checks[0], rerun])).size, 2);
+  assert.deepEqual(calls, [101, 102, 102, 102]);
+  rows[1].status = 'completed';
+  const failed = { ...rerun, status: 'completed', conclusion: 'failure', completed_at: T1 };
+  const lineages = await read([checks[0], failed]);
+  assert.equal(evaluate({ checkRuns: [checks[0], failed,
+    check('Run C++20 native unit tests', { suite: 11 })], workflowLineages: lineages }).state, 'failure');
+  await read([checks[0], failed]);
+  assert.deepEqual(calls, [101, 102, 102, 102, 102]);
+});
+
+test('controller refreshes authoritative checks and statuses but reuses terminal lineage', async () => {
+  const checks = [1, 2].map(suite => ({ ...exactCheck('fast', { id: suite, suite }),
+    details_url: 'https://github.com/o/r/actions/runs/' + (100 + suite) + '/job/' + suite }));
+  checks.push(check('Run C++20 native unit tests', { suite: 11 }));
+  const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [checks] });
+  const calls = [];
+  fake.github.rest.actions = { getWorkflowRun: async ({ run_id }) => {
+    calls.push(run_id);
+    return { data: { ...lineageRun(run_id - 100, run_id), status: 'completed' } };
+  } };
+  await runTestController({ github: fake.github, context: ctx('workflow_dispatch'), core: quietCore, dispatchPrNumber: '42' });
+  assert.deepEqual(fake.published.map(item => item.state), ['success']);
+  assert.ok(fake.calls.checks >= 2 && fake.calls.statuses >= 2);
+  assert.deepEqual(calls, [101, 102]);
+});
+
 // --- Fake GitHub client ----------------------------------------------------
 
 function fakeGithub({ pr, reviews = [], statusesSeq, checksSeq, threads = 0, reviewsSeq = null, failChecks = false, pageSize = 100 }) {
