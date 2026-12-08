@@ -916,6 +916,11 @@ export class InvestigationService {
     const inputs = classOwnerInputs(app);
     const warm = app.v6Workbench?.getCxxRtti?.()
       ?? app.autoReport?.report?.wasmAnalysis?.cxxRtti ?? null;
+    // Opting out of recovery must not discard already-published owner evidence.
+    // Do not make a disabled recovery a new completeness requirement.
+    if (options.includeCxxRtti === false) {
+      return Promise.resolve(hasClassOwnerEntries(warm) ? { rtti:warm, reason:null, inputs } : null);
+    }
     const warmPartial = warm?.truncated === true || warm?.completeness === 'partial';
     if (hasClassOwnerEntries(warm) && !warmPartial) {
       return Promise.resolve({ rtti:warm, reason:null, inputs });
@@ -1088,8 +1093,7 @@ export class InvestigationService {
     const cryptoScanP = typeof this.app.ensureCryptoScan === 'function'
       ? this.app.ensureCryptoScan().catch(() => null)
       : Promise.resolve(null);
-    const cxxEvidenceP = options.includeCxxRtti !== false
-      ? programP.then(() => this.#ensureClassOwnerEvidence(options)) : Promise.resolve(null);
+    const cxxEvidenceP = programP.then(() => this.#ensureClassOwnerEvidence(options));
     const [strings, program, shapes, cryptoScan, metadata, cxxEvidence] =
       await Promise.all([stringsP, programP, shapesP, cryptoScanP, metadataP, cxxEvidenceP]);
     abortIfNeeded(options.signal);

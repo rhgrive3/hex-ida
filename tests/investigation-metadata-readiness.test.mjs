@@ -672,3 +672,18 @@ test('canonical completion during failed supplemental reads removes stale I/O ga
     assert.equal(Object.hasOwn(rows, 'queryCoverage'), false);
   }
 });
+
+
+test('disabling RTTI recovery preserves published owners without reading cold metadata', async () => {
+  const { service, app, reads } = fixture();
+  const options = { includeCxxRtti:false };
+  assert.equal((await service.prepareGoal(goal, options)).cxxRtti, null);
+  assert.deepEqual(reads, []);
+  const saved = { byFunction:{ [textVa]:{ primaryOwner:'Widget' } }, completeness:'complete' };
+  app.autoReport = { report:{ wasmAnalysis:{ cxxRtti:saved } } };
+  assert.strictEqual((await service.prepareGoal(goal, options)).cxxRtti, saved);
+  const live = { byFunction:new Map([[textVa, { primaryOwner:'LiveWidget' }]]) };
+  app.v6Workbench = { getCxxRtti:() => live };
+  assert.strictEqual((await service.prepareGoal(goal, options)).cxxRtti, live);
+  assert.deepEqual(reads, []);
+});

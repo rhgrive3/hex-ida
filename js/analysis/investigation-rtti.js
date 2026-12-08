@@ -35,7 +35,7 @@ export async function collectInvestigationRtti(app, { signal, symbols } = {}) {
       if (take < section.bytes.length) truncated = true;
       if (take < 12 || vtables.length >= MAX_VTABLES) { truncated = true; break; }
       // Keep the UI/cancel queue moving between bounded synchronous scans.
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0)); // clock-ok: yield to the UI and cancellation queue, not elapsed-time logic
       signal?.throwIfAborted();
       const bytes = section.bytes.subarray(0, take);
       const va = section.va == null ? null : BigInt(section.va);
