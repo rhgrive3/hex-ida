@@ -1875,6 +1875,49 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
   }
 }
 
+// A GP constant on one exit and a call result on the other. Duplicating the
+// LDP+RET epilogue must not change the return-bank verdict: a known double
+// callee makes the return ambiguous in both layouts (never an int64_t that
+// converts the double), and a known int64_t callee is a GP return in both.
+static void test_return_bank_independent_of_epilogue_layout() {
+  //   stp x29,x30,[sp,#-16]!; mov x29,sp; cbz x0,call; mov x0,#5; b join
+  //   call: bl +0x100; join: ldp x29,x30,[sp],#16; ret
+  const uint32_t shared[] = {0xa9bf7bfdu, 0x910003fdu, 0xb4000060u, 0xd28000a0u,
+                             0x14000002u, 0x94000040u, 0xa8c17bfdu, 0xd65f03c0u};
+  // Same, with the epilogue copied onto each exit.
+  const uint32_t split[] = {0xa9bf7bfdu, 0x910003fdu, 0xb4000080u, 0xd28000a0u, 0xa8c17bfdu,
+                            0xd65f03c0u, 0x94000040u, 0xa8c17bfdu, 0xd65f03c0u};
+  TypeDesc f64{};
+  f64.type_name = "double";
+  f64.bits = 64u;
+  f64.bytes = 8u;
+  TypeDesc i64{};
+  i64.type_name = "int64_t";
+  i64.bits = 64u;
+  i64.bytes = 8u;
+  i64.is_signed = TriBool::TRUE_VAL;
+  auto run = [&](const uint32_t* words, uint32_t count, uint64_t target, const TypeDesc* type) {
+    TailProtoCtx ctx{target, type};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    IrV2Result res{};
+    return decompile_arm64_ir_v2(out, scratch, in, &res);
+  };
+  for (const TypeDesc* type : {&f64, &i64}) {
+    const HexStatus want = type == &f64 ? HEX_ERR_UNSUPPORTED : HEX_OK;
+    CHECK(run(shared, 8u, kBase + 0x114u, type) == want);
+    CHECK(run(split, 9u, kBase + 0x118u, type) == want);
+  }
+}
+
 static void test_bare_symbol_spelling_does_not_fabricate_prototype() {
   // PRRT_kwDOTzQT387A0iMw: A bare symbol spelling (e.g. "j_free" / "free") is NOT
   // proof of an imported runtime declaration. A sibling tail branch with only a
@@ -2014,6 +2057,7 @@ int main() {
   test_explicit_void_shared_return_discards_bank_residue();
   test_verified_void_proto_phi_and_fp_interaction();
   test_explicit_ret_bank_fp_and_mismatch_guards();
+  test_return_bank_independent_of_epilogue_layout();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();

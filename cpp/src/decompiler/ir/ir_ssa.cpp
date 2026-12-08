@@ -6051,17 +6051,31 @@ HexStatus build_arm64_ssa(
       // Classify the return-only COPY/PHI graph before discarding either
       // architectural return bank. Unknown or mixed call-return evidence
       // must not be hidden by a shared epilogue.
-      auto classify_joined_x0 = [&](uint32_t root, uint32_t b) -> uint8_t {
+      // With all_rets, every reachable RET is an arm of one virtual join, so
+      // duplicating the epilogue cannot hide evidence a shared one would see.
+      auto classify_joined_x0 = [&](uint32_t root, uint32_t b, bool all_rets = false) -> uint8_t {
         constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u, kUnwrittenFp = 8u,
                           kOpaqueForward = 16u, kNeutral = 128u;
         // Track the corresponding D0 value through each predecessor using the
         // dominator tree so asymmetric PHI merges (fp.block != v.block) never
         // drop the reaching FP value, while preserving loop termination.
-        struct ReturnPair { uint32_t gp, fp; };
-        ReturnPair walk[128] = {{root, ret_vec[b]}};
-        uint32_t count = 1u;
+        struct ReturnPair { uint32_t gp, fp, blk; };
+        ReturnPair walk[128] = {};
+        uint32_t count = 0u;
         uint8_t evidence = 0u;
         bool saw_phi = false;
+        if (all_rets) {
+          for (uint32_t rb = 0u; rb < nb; ++rb) {
+            if (!out->cfg.reachable_mask[rb] || out->terms[rb].op != TERM_RET) continue;
+            if (count == 128u) return kAmbiguous;
+            walk[count++] = ReturnPair{out->terms[rb].val, ret_vec[rb], rb};
+          }
+          // A single exit is the ordinary per-RET classification.
+          if (count < 2u) return 0u;
+          saw_phi = true;
+        } else {
+          walk[count++] = ReturnPair{root, ret_vec[b], b};
+        }
         auto strip_copy = [&](uint32_t id) -> uint32_t {
           for (uint32_t hop = 0u; id != kNoVal && id < out->num_insts && hop < 64u; ++hop) {
             if (out->insts[id].op != OP_COPY) return id;
@@ -6086,6 +6100,7 @@ HexStatus build_arm64_ssa(
                    call_ret_is_scalar_fp[fp.src0] != 0u && fp.imm == 0u;
           return true;
         };
+        uint32_t cur_blk = b;
         auto push = [&](uint32_t id, uint32_t peer) {
           if (id == kNoVal || id >= out->num_insts) { evidence |= kGp; return; }
           id = strip_copy(id);
@@ -6094,10 +6109,11 @@ HexStatus build_arm64_ssa(
           for (uint32_t k = 0u; k < count; ++k)
             if (walk[k].gp == id && walk[k].fp == peer) return;
           if (count == 128u) { evidence |= kAmbiguous; return; }
-          walk[count++] = ReturnPair{id, peer};
+          walk[count++] = ReturnPair{id, peer, cur_blk};
         };
         for (uint32_t j = 0u; j < count; ++j) {
           const uint32_t raw_gp = walk[j].gp;
+          cur_blk = walk[j].blk;
           if (raw_gp == kNoVal || raw_gp >= out->num_insts) { evidence |= kGp; continue; }
           const uint32_t id = strip_copy(raw_gp);
           const uint32_t peer = strip_copy(walk[j].fp);
@@ -6214,15 +6230,22 @@ HexStatus build_arm64_ssa(
               evidence |= kUnwrittenFp;
               continue;
             }
+            if (call_ret_is_void && call_ret_is_void[id] != 0u &&
+                call_ret_proto_known && call_ret_proto_known[id] != 0u) {
+              // X0 after a proven void callee is residue. It is evidence for
+              // neither bank, whether the exits share one RET or not.
+              evidence |= kNeutral;
+              continue;
+            }
             // Local GP use does not establish the enclosing return ABI.
             if (!call_ret_proto_known || !call_ret_proto_known[id]) {
               // A matching D0 clobber on this predecessor can be either
               // volatile residue or a forwarded FP return. With no independent
               // GP evidence or return prototype, the two are indistinguishable.
-              bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[b], id) ||
-                  fp_join_has_explicit_alternative(ret_vec[b], id);
+              bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[cur_blk], id) ||
+                  fp_join_has_explicit_alternative(ret_vec[cur_blk], id);
               for (uint32_t k = 0u; k < 3u && !fp_reaches_ret; ++k)
-                fp_reaches_ret = uses_call_fp_clobber(ret_vec_hi[b * 3u + k], id);
+                fp_reaches_ret = uses_call_fp_clobber(ret_vec_hi[cur_blk * 3u + k], id);
               if (fp_reaches_ret) { evidence |= kAmbiguous; continue; }
               if (peer_valid) {
                 const IrInst& fp = out->insts[peer];
@@ -6283,6 +6306,10 @@ HexStatus build_arm64_ssa(
       // Check all reachable TERM_RET blocks for ambiguous unprototyped call GP/FP
       // returns independently of all_x0_scratch, so an earlier definite X0 return
       // never hides ambiguity in a later return block.
+      if (!out->ret_abi_ambiguous && classify_joined_x0(kNoVal, 0u, /*all_rets=*/true) == 4u) {
+        out->ret_abi_ambiguous = true;
+        all_x0_scratch = false;
+      }
       for (uint32_t b = 0u; b < nb; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
         uint32_t x0_id = out->terms[b].val;
