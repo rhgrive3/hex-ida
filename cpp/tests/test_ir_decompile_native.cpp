@@ -1561,7 +1561,9 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
       0xA8C17BFDu,  // ldp x29, x30, [sp], #16
       enc_ret(),
   };
-  // Case 1: Undeclared (ExplicitRetBank::NONE) -> fail closed on opaque join.
+  // Case 1: Undeclared. The opaque arm and the `mov x0,#1` arm are each a GP
+  // result on their own (`bl; ret`, `mov x0,#1; str x0,[x1]; ret`), so the
+  // join publishes a GP result too.
   {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
@@ -1574,7 +1576,10 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     in.callee_name = resolve_tail_target;
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
-    CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
+    CHECK(str_contains(res.text, res.text_len, "int64_t "));
+    CHECK(str_contains(res.text, res.text_len, "target("));
+    CHECK(str_contains(res.text, res.text_len, "return "));
   }
   // Case 2: Explicit VOID -> succeeds as void with no return statement.
   {
@@ -1597,7 +1602,7 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     CHECK(str_contains(res.text, res.text_len, "target("));
     CHECK(!str_contains(res.text, res.text_len, "return "));
   }
-  // Case 3: Explicit GP ("int") is not proof of an opaque callee's return contract.
+  // Case 3: Explicit GP ("int"): both arms forward a GP value.
   {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
@@ -1613,8 +1618,9 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     in.user_ctx = &uctx;
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
-    CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
-    CHECK(!res.validate.ok);
+    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
+    CHECK(str_contains(res.text, res.text_len, "int f("));
+    CHECK(str_contains(res.text, res.text_len, "return "));
   }
   // Case 4: Explicit FP ("double") on GP code -> declared_return_bank_mismatch rejects.
   {
@@ -1964,6 +1970,53 @@ static void test_swift_fp_return_with_unchanged_x0_is_consistent() {
   CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
 }
 
+static void test_forwarded_v0_with_hi_piece_returns_this() {
+  // C++ `if (p->x) release(p->x); return this;` (corpus idx 225). V0 and V1
+  // at RET only forward their entry values or the opaque call's clobbers
+  // through a PHI; nothing computes them, as in any function that does not
+  // return in V0. That must not make the explicit `mov x0, x19` ambiguous.
+  auto run = [&](const uint32_t* words, uint32_t n, HexStatus want, const char* text) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == want);
+    if (want == HEX_OK) {
+      CHECK(res.validate.ok && res.text != nullptr);
+      CHECK(str_contains(res.text, res.text_len, "int64_t "));
+      CHECK(str_contains(res.text, res.text_len, text));
+    }
+  };
+  const uint32_t forward[] = {
+      0xa9be4ff4u,  // stp x20, x19, [sp, #-32]!
+      0xa9017bfdu,  // stp x29, x30, [sp, #16]
+      0x910043fdu,  // add x29, sp, #16
+      0xaa0003f3u,  // mov x19, x0
+      0xf9400400u,  // ldr x0, [x0, #8]
+      0xb4000040u,  // cbz x0, +8
+      enc_bl(16),   // bl release
+      0xaa1303e0u,  // mov x0, x19
+      0xa9417bfdu,  // ldp x29, x30, [sp, #16]
+      0xa8c24ff4u,  // ldp x20, x19, [sp], #32
+      enc_ret(),
+  };
+  run(forward, sizeof(forward) / sizeof(forward[0]), HEX_OK, "return (int64_t)(uintptr_t)a1");
+  // Adversarial: V0 is computed on the arm that skips the call, so the join
+  // is PHI(1.0, call clobber). X0 and D0 both look returned: stay unresolved.
+  const uint32_t computed[] = {
+      0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0xaa0003f3u,
+      0x1e6e1000u,  // fmov d0, #1.0
+      0xf9400400u, 0xb4000040u, enc_bl(16), 0xaa1303e0u,
+      0xa9417bfdu, 0xa8c24ff4u, enc_ret(),
+  };
+  run(computed, sizeof(computed) / sizeof(computed[0]), HEX_ERR_UNSUPPORTED, nullptr);
+}
+
 static void test_bare_symbol_spelling_does_not_fabricate_prototype() {
   // A bare symbol spelling (e.g. "j_free" / "free") is NOT
   // proof of an imported runtime declaration. A sibling tail branch with only a
@@ -2044,12 +2097,15 @@ static void test_zero_register_branch_prunes_opaque_return_arm() {
     in.callee_name = resolve_tail_target;
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    // A dynamic condition keeps the opaque arm; next to `mov x0,#1` it is
+    // still a GP result, as each arm is alone.
+    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
+    CHECK(str_contains(res.text, res.text_len, "int64_t "));
     if (must_emit) {
-      CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
       CHECK(str_contains(res.text, res.text_len, "return 1"));
       CHECK(!str_contains(res.text, res.text_len, "target("));
     } else {
-      CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+      CHECK(str_contains(res.text, res.text_len, "target("));
     }
   };
   run(0xB400007Fu, true, true);   // cbz xzr, +12
@@ -2079,12 +2135,13 @@ static void test_local_movz_branch_prunes_opaque_return_arm() {
     in.callee_name = resolve_tail_target;
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
+    CHECK(str_contains(res.text, res.text_len, "int64_t "));
     if (must_emit) {
-      CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
       CHECK(str_contains(res.text, res.text_len, "return 1"));
       CHECK(!str_contains(res.text, res.text_len, "target("));
     } else {
-      CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+      CHECK(str_contains(res.text, res.text_len, "target("));
     }
   };
   run(0x52800001u, 0x34000061u, true, true);   // MOVZ W1,#0; CBZ W1
@@ -2093,6 +2150,8 @@ static void test_local_movz_branch_prunes_opaque_return_arm() {
   run(0xD2C00021u, 0xB4000061u, false, true);  // same X1; CBZ X1
   run(0x52A00021u, 0xB6080061u, true, true);   // MOVZ W1,#1,LSL#16; TBZ X1,#33
   run(0xD2C00041u, 0xB7080061u, true, true);   // MOVZ X1,#2,LSL#32; TBNZ X1,#33
+  // Without a provably dead arm the join keeps the opaque call. Forwarding its
+  // X0 next to a `mov x0,#1` arm is a GP result, exactly as each arm alone.
   run(0x52800002u, 0x34000061u, true, false);  // W1 is not defined by MOVZ W2
   run(0x52800001u, 0x34000061u, true, false, true);  // another entry can bypass MOVZ
 }
@@ -2105,6 +2164,7 @@ int main() {
   test_explicit_ret_bank_fp_and_mismatch_guards();
   test_return_bank_independent_of_epilogue_layout();
   test_swift_fp_return_with_unchanged_x0_is_consistent();
+  test_forwarded_v0_with_hi_piece_returns_this();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();

@@ -6212,7 +6212,7 @@ HexStatus build_arm64_ssa(
       // duplicating the epilogue cannot hide evidence a shared one would see.
       auto classify_joined_x0 = [&](uint32_t root, uint32_t b, bool all_rets = false) -> uint8_t {
         constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u, kUnwrittenFp = 8u,
-                          kOpaqueForward = 16u, kNeutral = 128u;
+                          kOpaqueForward = 16u, kCompetingFp = 32u, kNeutral = 128u;
         // Track the corresponding D0 value through each predecessor using the
         // dominator tree so asymmetric PHI merges (fp.block != v.block) never
         // drop the reaching FP value, while preserving loop termination.
@@ -6255,6 +6255,25 @@ HexStatus build_arm64_ssa(
           if (fp.op == OP_CALL_CLOBBER)
             return fp.src0 != kNoVal && fp.src0 < out->num_insts && call_ret_is_scalar_fp &&
                    call_ret_is_scalar_fp[fp.src0] != 0u && fp.imm == 0u;
+          return true;
+        };
+        // An FP value defined on a GP arm that still reaches RET (stored or
+        // otherwise consumed included) competes with that arm's X0. Unchanged
+        // entry values, PHIs, flag-only compare inputs and clobbers of calls
+        // without an FP result are not such a definition.
+        auto fp_def_reaches_ret = [&](uint32_t id) -> bool {
+          id = strip_copy(id);
+          if (id == kNoVal || id >= out->num_insts) return false;
+          const IrInst& fp = out->insts[id];
+          if (fp.reg_class != REG_CLASS_VEC || fp.op == OP_PARAM || fp.op == OP_PHI) return false;
+          if ((((flag_used[id >> 5u] >> (id & 31u)) & 1u) != 0u) &&
+              (((non_flag_used[id >> 5u] >> (id & 31u)) & 1u) == 0u)) return false;
+          if (fp.op == OP_CALL_CLOBBER) {
+            return fp.src0 != kNoVal && fp.src0 < out->num_insts &&
+                   ((call_fp_ret_clobbered_x0 && call_fp_ret_clobbered_x0[fp.src0] != 0u) ||
+                    (call_ret_fp_mask && fp.imm < 8u &&
+                     ((call_ret_fp_mask[fp.src0] >> fp.imm) & 1u) != 0u));
+          }
           return true;
         };
         uint32_t cur_blk = b;
@@ -6419,13 +6438,26 @@ HexStatus build_arm64_ssa(
             }
           }
           evidence |= kGp;
+          if (fp_def_reaches_ret(peer)) evidence |= kCompetingFp;
         }
         // Existing non-joined rules still handle local scalar scratch.
         if (!saw_phi) return 0u;
-        // A concrete result on one predecessor cannot establish the ABI of
-        // an opaque call on another. Keep the existing conservative contract.
-        if ((evidence & kAmbiguous) || (evidence & (kGp | kFp)) == (kGp | kFp) ||
-            (evidence & kOpaqueForward) || !evidence) return kAmbiguous;
+        if ((evidence & kAmbiguous) || (evidence & (kGp | kFp)) == (kGp | kFp) || !evidence)
+          return kAmbiguous;
+        if (evidence & kOpaqueForward) {
+          // An arm forwarding an unprototyped call's X0 together with that
+          // call's untouched D0 is exactly what a lone `bl; ret` exit looks
+          // like, and the lone exit is GP-compatible: an unconsumed D0 clobber
+          // also reaches RET in every GP-returning function (and AAPCS64 has
+          // no X0+D0 result). Joining such arms must not be stricter than
+          // classifying each one alone. It stays unresolved where it is
+          // genuinely open: Swift can return X0 and D0 together, and FP
+          // evidence on another arm (an FP result, or an FP value defined
+          // next to a GP one) makes the opaque callee a possible FP result.
+          if (eff_opts.is_swift_abi || (evidence & (kFp | kUnwrittenFp | kCompetingFp)))
+            return kAmbiguous;
+          return (evidence & kGp) ? kGp : 0u;
+        }
         if (evidence & kFp) return kFp;
         if (evidence & kGp) return kGp;
         // Only tentative/neutral evidence: retain existing local scratch heuristics.
@@ -6811,14 +6843,46 @@ HexStatus build_arm64_ssa(
           }
           return false;
         };
+        // Whether V0 at RET is computed here, as opposed to only forwarding
+        // (through COPY/PHI) entry values and call clobbers, which also reach
+        // RET in every function that does not return in V0. Fails toward
+        // "computed" on malformed PHIs or a walk that does not finish.
+        auto v0_is_computed = [&](uint32_t root) -> bool {
+          uint32_t vw[128] = {root};
+          uint32_t vc = 1u;
+          for (uint32_t j = 0u; j < vc; ++j) {
+            const uint32_t vid = vw[j];
+            if (vid == kNoVal || vid >= out->num_insts) return true;
+            const IrInst& vi = out->insts[vid];
+            if (vi.op == OP_PARAM || vi.op == OP_CALL_CLOBBER) continue;
+            auto push_v = [&](uint32_t arg) -> bool {
+              for (uint32_t s = 0u; s < vc; ++s) if (vw[s] == arg) return true;
+              if (vc == 128u) return false;
+              vw[vc++] = arg;
+              return true;
+            };
+            if (vi.op == OP_COPY) {
+              if (!push_v(vi.src0)) return true;
+              continue;
+            }
+            if (vi.op != OP_PHI || !out->phi_args || vi.phi_cnt == 0u ||
+                vi.phi_off > out->num_phi_args || vi.phi_cnt > out->num_phi_args - vi.phi_off) {
+              return true;
+            }
+            for (uint32_t k = 0u; k < vi.phi_cnt; ++k) {
+              const PhiArg& arm = out->phi_args[vi.phi_off + k];
+              if (arm.pred_blk >= nb) return true;
+              if (out->cfg.reachable_mask[arm.pred_blk] && !push_v(arm.val)) return true;
+            }
+          }
+          return false;
+        };
         for (uint32_t k = 0u; k < 3u && all_x0_scratch; ++k) {
           if (has_live_fp_hi_piece(ret_vec_hi[b * 3u + k], ret_vec[b])) {
             // A computed V0 plus a surviving possible aggregate piece is not
             // evidence of a void return. Preserve ambiguity before DCE.
             const uint32_t fp = ret_vec[b];
-            if (fp < out->num_insts &&
-                out->insts[fp].op != OP_PARAM &&
-                out->insts[fp].op != OP_CALL_CLOBBER &&
+            if (fp < out->num_insts && v0_is_computed(fp) &&
                 eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::GP) {
               out->ret_abi_ambiguous = true;
             }

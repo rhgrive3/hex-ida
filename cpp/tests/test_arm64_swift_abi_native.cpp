@@ -319,8 +319,10 @@ void test_ir_pipeline_swift_bl_and_frame_vectors() {
   }
 
   // 2. Stripped throw patterns: both forms join a concrete X0 write with
-  // an opaque return on the other path. The caller's stripped frame cannot
-  // identify the opaque call's return bank; a callee prototype can.
+  // an opaque return on the other path. Without the Swift ABI the opaque
+  // arm is GP-compatible residue, as a lone `bl; ret` exit is, and the
+  // `mov x0,#1` arm makes the join a GP result. A callee prototype gives
+  // the same answer.
   const uint32_t stripped_throw_xzr[] = {
       0xA9BF7BFDu, 0x910003FDu, 0xAA1F03F5u, 0x94000010u,
       0xB5000055u, 0xD2800020u, 0xA8C17BFDu, 0xD65F03C0u,
@@ -336,7 +338,10 @@ void test_ir_pipeline_swift_bl_and_frame_vectors() {
     const HexStatus opaque = hex::decompiler::passes::try_emit_arm64_ir_pipeline(
         words, 8u, base, nullptr, 0u, HEX_EMIT_FLAG_NONE, emit_arena,
         &txt, &len, &lm, &lm_cnt);
-    assert(opaque == HEX_ERR_UNSUPPORTED);
+    assert(opaque == HEX_OK);
+    assert_parens_balanced(txt, len);
+    assert(contains(txt, len, "int64_t "));
+    assert(contains(txt, len, expected_name));
 
     emit_arena.reset();
     scratch_arena.reset();
