@@ -25,6 +25,9 @@ struct CPrinterOptions {
   // that address; every use the backend prints stays valid C.
   bool emit_unk_extern_decls = false;
   bool emit_g_extern_decls = false;
+  // false: preserve display output without inserting unproven int->ptr casts;
+  // true: fail closed (declaration_conflict) on unproven signed narrow int->ptr assignments.
+  bool strict_int_to_ptr = false;
 };
 
 struct CPrintResult {

@@ -1750,7 +1750,8 @@ class CPrinter {
       emit_child_expr(rhs, expr_precedence(rhs) < 14u, depth);
       return;
     }
-    if (rhs && dst.is_known() && src.is_known() && is_data_ptr(dst) && is_gp_int(src)) {
+    if (opts_.strict_int_to_ptr && rhs && dst.is_known() && src.is_known() &&
+        is_data_ptr(dst) && is_gp_int(src)) {
       // Unproven signed narrow integer -> pointer conversion (e.g. signed
       // narrow variable or negative signed narrow constant): fail closed
       // instead of emitting invalid uncast C that fails -Werror=int-conversion.

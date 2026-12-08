@@ -834,10 +834,18 @@ static void test_direct_call_extern_decls_and_x0_casts() {
   assert(contains(t, "n = (uint64_t)q;"));
   assert(contains(t, "p = (void*)1;"));
   assert(contains(t, "self_fn((void*)n);"));
-  // A signed narrower source has no known extension: fail closed instead of emitting invalid uncast C.
+  // A signed narrower source has no known extension:
+  // default display mode preserves output without guessing a cast;
+  // strict_int_to_ptr fails closed instead of emitting invalid uncast C.
   CStmt* signed_narrow[] = {b.make_assign(var("p", vp), var("s", CType::i(32u)))};
   fn.body = b.make_block(signed_narrow, 1u);
-  const auto signed_narrow_rejected = print_c_function(arena, fn, opts);
+  const auto signed_narrow_display = print_c_function(arena, fn, opts);
+  assert(signed_narrow_display.ok && !signed_narrow_display.truncated);
+  assert(contains(signed_narrow_display.text, "p = s;"));
+  assert(!contains(signed_narrow_display.text, "p = (void*)s;"));
+  CPrinterOptions strict_opts = opts;
+  strict_opts.strict_int_to_ptr = true;
+  const auto signed_narrow_rejected = print_c_function(arena, fn, strict_opts);
   assert(!signed_narrow_rejected.ok && signed_narrow_rejected.declaration_conflict);
   CStmt* conflict[] = {
       b.make_assign(var("n", CType::u(64u)), call("sub_V", CType::u(64u))),
@@ -1515,31 +1523,46 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     fn.locals = locals;
     fn.local_count = 4u;
     fn.body = b.make_block(ok_stmts, 3u);
-    CPrintResult pr = print_c_function(arena, fn, opts);
-    assert(pr.ok && !pr.truncated);
-    assert(contains(pr.text, "p = (void*)0;"));
-    assert(contains(pr.text, "p = (void*)(uintptr_t)u32;"));
-    assert(contains(pr.text, "return (uint32_t)(uintptr_t)loc_ptr;"));
-    assert(check_c_syntax_gnu11(pr.text));
+    CPrinterOptions strict_opts = opts;
+    strict_opts.strict_int_to_ptr = true;
+    for (int sm = 0; sm < 2; ++sm) {
+      const CPrinterOptions& cur_opts = (sm == 0) ? opts : strict_opts;
+      CPrintResult pr = print_c_function(arena, fn, cur_opts);
+      assert(pr.ok && !pr.truncated);
+      assert(contains(pr.text, "p = (void*)0;"));
+      assert(contains(pr.text, "p = (void*)(uintptr_t)u32;"));
+      assert(contains(pr.text, "return (uint32_t)(uintptr_t)loc_ptr;"));
+      assert(check_c_syntax_gnu11(pr.text));
+    }
 
-    // Negative fail-closed controls: negative signed narrow constant (-1) and
-    // unproven signed narrow variable (int32_t) assigned to void* must fail closed.
+    // Negative signed narrow constant (-1) and unproven signed narrow variable
+    // (int32_t) assigned to void*:
+    // - default display mode (strict_int_to_ptr = false) preserves output without a guessed cast
+    // - strict recompile mode (strict_int_to_ptr = true) fails closed with declaration_conflict
     CExpr* neg_i32 = b.make_const_int(static_cast<uint64_t>(-1), CType::i(32u), true, false);
     CStmt* neg_stmts[2] = {
         b.make_assign(b.make_var("p", vp), neg_i32),
         b.make_return(redundant_cast),
     };
     fn.body = b.make_block(neg_stmts, 2u);
-    CPrintResult pr_neg = print_c_function(arena, fn, opts);
-    assert(!pr_neg.ok && pr_neg.declaration_conflict);
+    CPrintResult pr_neg_disp = print_c_function(arena, fn, opts);
+    assert(pr_neg_disp.ok && !pr_neg_disp.truncated);
+    assert(contains(pr_neg_disp.text, "p = -1;"));
+    assert(!contains(pr_neg_disp.text, "p = (void*)-1;"));
+    CPrintResult pr_neg_strict = print_c_function(arena, fn, strict_opts);
+    assert(!pr_neg_strict.ok && pr_neg_strict.declaration_conflict);
 
     CStmt* s32_stmts[2] = {
         b.make_assign(b.make_var("p", vp), b.make_var("s32", CType::i(32u))),
         b.make_return(redundant_cast),
     };
     fn.body = b.make_block(s32_stmts, 2u);
-    CPrintResult pr_s32 = print_c_function(arena, fn, opts);
-    assert(!pr_s32.ok && pr_s32.declaration_conflict);
+    CPrintResult pr_s32_disp = print_c_function(arena, fn, opts);
+    assert(pr_s32_disp.ok && !pr_s32_disp.truncated);
+    assert(contains(pr_s32_disp.text, "p = s32;"));
+    assert(!contains(pr_s32_disp.text, "p = (void*)s32;"));
+    CPrintResult pr_s32_strict = print_c_function(arena, fn, strict_opts);
+    assert(!pr_s32_strict.ok && pr_s32_strict.declaration_conflict);
   }
 
   // (g) Adversarial regressions:
