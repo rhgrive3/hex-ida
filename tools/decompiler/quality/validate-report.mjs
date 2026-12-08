@@ -35,6 +35,7 @@ export function validateQualityReport(report, manifest, expectedSha) {
   function validateSummary(summary, total, label) {
     if (!record(summary) || additive.some(key => !count(summary[key])) || summary.total !== total ||
         summary.successCount > total || summary.emptyOutputCount > summary.successCount ||
+        (summary.successCount === 0 && summary.totalBytes !== 0) ||
         summary.clangCheckedCount !== summary.successCount || summary.clangPassCount > summary.clangCheckedCount ||
         summary.successRate !== rate(summary.successCount, total) ||
         summary.clangPassRate !== rate(summary.clangPassCount, summary.clangCheckedCount)) {

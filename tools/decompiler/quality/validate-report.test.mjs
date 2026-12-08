@@ -26,6 +26,34 @@ assert.doesNotThrow(() => validate(fixture()));
 assert.doesNotThrow(() => validate({
   ...fixture(), overall: summary(4, 0), byStratum: { A: summary(2, 0), B: summary(2, 0) }, functionMetrics: {},
 }));
+{
+  const zeroSuccess = {
+    ...fixture(), overall: summary(4, 0),
+    byStratum: { A: summary(2, 0), B: summary(2, 0) }, functionMetrics: {},
+  };
+  zeroSuccess.overall.totalBytes = zeroSuccess.byStratum.A.totalBytes = 4;
+  assert.throws(() => validate(zeroSuccess), /invalid counts or rates in overall/);
+}
+{
+  const mixed = {
+    ...fixture(), overall: summary(4, 2),
+    byStratum: { A: summary(2, 0), B: summary(2, 2) },
+    functionMetrics: { '2': [0, 0], '3': [0, 0] },
+  };
+  assert.doesNotThrow(() => validate(mixed));
+  // Move bytes without changing the overall total or any terminal counters.
+  mixed.byStratum.A.totalBytes = 4;
+  mixed.byStratum.B.totalBytes -= 4;
+  assert.throws(() => validate(mixed), /invalid counts or rates in A/);
+}
+{
+  const successfulButEmpty = fixture();
+  for (const row of [successfulButEmpty.overall, ...Object.values(successfulButEmpty.byStratum)]) {
+    row.totalBytes = 0;
+    row.emptyOutputCount = row.successCount;
+  }
+  assert.doesNotThrow(() => validate(successfulButEmpty));
+}
 for (const [name, mutate] of [
   ['stale report', r => {r.commitSha = 'c'.repeat(40);}],
   ['null digest', r => {r.corpusSha256 = null;}],
