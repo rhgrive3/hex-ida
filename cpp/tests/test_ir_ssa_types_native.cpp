@@ -1469,6 +1469,81 @@ void test_interned_types_grow_beyond_value_count() {
   ++g_checks;
 }
 
+void test_aliased_result_and_scratch_arena_compaction() {
+  // Regression for UAF when propagate_ssa_types() is called with &result_arena == &scratch_arena
+  // (as in decompile_arm64_ir_v2) and unique_count exceeds IrTypeMap::kChunkSize (64).
+  static uint8_t aliased_buf[4 * 1024 * 1024];
+
+  // Subcase A: > 1 chunk without growing type_chunks table (num_chunks <= initial_chunk_cap).
+  // Subcase B: > 2 chunks AND grows type_chunks table (count == kChunkSize * 2,
+  // with value_count == count so unique_count == count + 1 exceeds initial chunk_cap
+  // when count is an exact multiple of kChunkSize).
+  const uint32_t counts[] = {IrTypeMap::kChunkSize + 16u, IrTypeMap::kChunkSize * 2u};
+  for (uint32_t count : counts) {
+    static TypeEnv env;
+    env.reset();
+    hex::Arena aliased;
+    aliased.init_fixed(aliased_buf, sizeof(aliased_buf));
+
+    IrInst* values = aliased.alloc<IrInst>(count);
+    assert(values != nullptr);
+    memset(values, 0, sizeof(IrInst) * count);
+    SsaFunction fn{};
+    fn.insts = values;
+    fn.num_insts = count;
+    for (uint32_t i = 0u; i < count; ++i) {
+      values[i].op = sir::OP_CONST;
+      values[i].width = 64u;
+      values[i].src0 = values[i].src1 = values[i].src2 = values[i].mem_token = kNoVal;
+      char name[32];
+      const int len = snprintf(name, sizeof(name), "alias_t_%u", i);
+      assert(len > 0);
+      const IrType type = IrType::ptr(1u, name, static_cast<uint32_t>(len));
+      assert(env.add_constraint(name, type, TypeSource::USER_CONTEXT, i));
+    }
+
+    const size_t before_used = aliased.used();
+    IrTypeMap map{};
+    assert(propagate_ssa_types(fn, env, aliased, aliased, &map) == HEX_OK);
+    assert(map.unique_count == count + 1u);
+    assert(map.chunk_cap >= 2u);
+    const size_t after_used = aliased.used();
+    const uint32_t initial_chunk_cap = 1u + (count - 1u) / IrTypeMap::kChunkSize;
+    const uint32_t num_chunks =
+        (map.unique_count + IrTypeMap::kChunkSize - 1u) >> IrTypeMap::kChunkShift;
+    const size_t expected_persistent =
+        static_cast<size_t>(count) * sizeof(uint32_t) +
+        static_cast<size_t>(count) * sizeof(TypeSource) +
+        static_cast<size_t>(initial_chunk_cap) * sizeof(IrType*) +
+        static_cast<size_t>(num_chunks) * IrTypeMap::kChunkSize * sizeof(IrType) +
+        ((num_chunks > initial_chunk_cap)
+             ? (static_cast<size_t>(num_chunks) * sizeof(IrType*))
+             : 0u);
+    // Allow alignment padding for the persistent allocations, while strictly rejecting
+    // retention of solver scratch intermediates (hash_buckets alone is 2048 B, plus
+    // per-value tables > 5 KiB for both counts).
+    constexpr size_t kMaxAlignSlack = 256u;
+    const size_t retained = after_used - before_used;
+    assert(retained >= expected_persistent);
+    assert(retained <= expected_persistent + kMaxAlignSlack);
+
+    // Simulate downstream run_ir_c_backend allocating and scribbling over the same arena.
+    uint8_t* clobber = aliased.alloc<uint8_t>(256u * 1024u);
+    assert(clobber != nullptr);
+    memset(clobber, 0xA5, 256u * 1024u);
+
+    for (uint32_t i = 0u; i < count; ++i) {
+      char name[32];
+      const int len = snprintf(name, sizeof(name), "alias_t_%u", i);
+      const IrType got = map.type_of(i);
+      const IrType expected = IrType::ptr(1u, name, static_cast<uint32_t>(len));
+      assert(got.equals(expected));
+      assert(got.is_const == 0u);
+    }
+    ++g_checks;
+  }
+}
+
 void test_invalid_and_empty() {
   TypeEnv env;
   env.reset();
@@ -1504,6 +1579,7 @@ int main(void) {
   test_til_mixed_abi_frexp_and_returns();
   test_neon_vec128_param_and_negative_guards();
   test_interned_types_grow_beyond_value_count();
+  test_aliased_result_and_scratch_arena_compaction();
   test_invalid_and_empty();
   printf("test_ir_ssa_types_native: ALL PASS (%u checks)\n", g_checks);
   return 0;
