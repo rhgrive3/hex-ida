@@ -23,11 +23,22 @@ import shutil
 import time
 from pathlib import Path
 
-from . import toolchain as tc
-
 HERE = Path(__file__).resolve().parent.parent
 FIXTURES = HERE / "regressions"
 REQUIRED_FIXTURES = frozenset(["f_calls_abi_0_O1.json","f_calls_abi_3_O0.json","f_calls_abi_7_O1.json","f_fp_10_O1.json","f_fp_12_O0.json","f_int_expr_9_O2.json","f_loop_phi_2_O1.json","f_memory_alias_5_O1.json","f_simd_13_O1.json","f_simd_1_O2.json","f_simd_2_O1.json","f_simd_6_O1.json"])
+
+def _complete_report_inventory(report):
+    # Do not infer expected keys from an execution loop or its output.
+    expected = json.loads(Path(__file__).with_name("selftest-inventory.json").read_text(encoding="utf-8"))
+    if not isinstance(expected, dict) or set(expected) != {"identity", "mutants", "lifter"}:
+        return False
+    if any(not isinstance(keys, list) or not keys
+           or any(not isinstance(key, str) or not key for key in keys)
+           or len(set(keys)) != len(keys) for keys in expected.values()):
+        return False
+    return all(isinstance(report.get(section), dict) and set(report[section]) == set(keys)
+               for section, keys in expected.items())
+
 
 def load_fixtures(directory):
     files = sorted(directory.glob("*.json"))
@@ -127,6 +138,7 @@ HANG_MUT = HANG_SRC.replace("(n & 3u) == 3u", "(n & 1u) == 1u")
 
 
 def _missing_tools():
+    from . import toolchain as tc
     for exe in ("qemu-aarch64", "clang", "ld.lld"):
         if shutil.which(exe) is None:
             return f"{exe} not found"
@@ -141,6 +153,7 @@ def _missing_tools():
 
 
 def run_selftest(build_root: Path, with_smt=True):
+    from . import toolchain as tc
     miss = _missing_tools()
     if miss:
         return {"skipped": miss}
@@ -197,7 +210,8 @@ def run_selftest(build_root: Path, with_smt=True):
         out["smt"]["width-change"] = equiv.check(subj, po, pd, ok, timeout_s=20, replayer=replayer)["kind"]
     out["seconds"] = round(time.time() - t0, 1)
     detected = ("mismatch", "mismatch-declared-loss")
-    out["ok"] = (all(v == "pass" for v in out["identity"].values())
+    out["ok"] = (_complete_report_inventory(out)
+                 and all(v == "pass" for v in out["identity"].values())
                  and all(v in detected for v in out["mutants"].values())
                  and bool(out["fixtures"]) and all(out["fixtures"].values())
                  and out["budget"]["originalNonTerminatingVectors"] >= 3

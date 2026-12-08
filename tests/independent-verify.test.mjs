@@ -99,6 +99,67 @@ test('bounded subprocess retains normal stdout, stderr and output limit', async 
   assert.equal(missing.error?.code, 'ENOENT');
 });
 
+// This checked-in contract is independent of the loops that generate the report.
+const selftestInventory = JSON.parse(fs.readFileSync(path.join(TOOL, 'iv', 'selftest-inventory.json'), 'utf8'));
+
+const inventorySections = ['identity', 'lifter', 'mutants'];
+
+function assertSelftestInventory(report, contract = selftestInventory) {
+  assert.ok(contract && typeof contract === 'object' && !Array.isArray(contract), 'invalid self-test inventory contract');
+  assert.deepEqual(Object.keys(contract).sort(), inventorySections, 'invalid self-test inventory contract sections');
+  for (const section of inventorySections) {
+    const expected = contract[section];
+    assert.ok(Array.isArray(expected) && expected.length > 0 && expected.every(key => typeof key === 'string' && key.length > 0)
+      && new Set(expected).size === expected.length, `invalid self-test inventory contract keys: ${section}`);
+    const actual = report[section];
+    assert.ok(actual && typeof actual === 'object' && !Array.isArray(actual), `invalid self-test inventory: ${section}`);
+    assert.deepEqual(Object.keys(actual).sort(), [...expected].sort(), `incomplete self-test inventory: ${section}`);
+  }
+}
+
+test('independent self-test requires the exact report inventory', () => {
+  const full = Object.fromEntries(Object.entries(selftestInventory).map(([name, keys]) =>
+    [name, Object.fromEntries(keys.map(key => [key, true]))]));
+  assert.doesNotThrow(() => assertSelftestInventory(full));
+  assert.throws(() => assertSelftestInventory(full, {}), /inventory contract/);
+  for (const name of inventorySections) {
+    const keys = selftestInventory[name];
+    for (const invalid of [[], [keys[0], keys[0]], [1]]) {
+      assert.throws(() => assertSelftestInventory(full, { ...selftestInventory, [name]: invalid }), /inventory contract/);
+    }
+    const partial = { ...full[name] };
+    delete partial[keys[0]];
+    for (const invalid of [{}, partial, { ...partial, unexpected: true }]) {
+      assert.throws(() => assertSelftestInventory({ ...full, [name]: invalid }), /incomplete self-test inventory/);
+    }
+  }
+});
+
+test('Python self-test producer requires the exact report inventory', async () => {
+  const probe = await spawnBounded('python3', ['-B', '-c', `
+import json
+from pathlib import Path
+from unittest.mock import patch
+from iv.selftest import _complete_report_inventory
+contract = json.loads(Path("iv/selftest-inventory.json").read_text(encoding="utf-8"))
+good = {name: dict.fromkeys(keys, True) for name, keys in contract.items()}
+assert _complete_report_inventory(good)
+for name in ("identity", "mutants", "lifter"):
+    keys = contract[name]
+    partial = dict(good[name])
+    del partial[keys[0]]
+    for invalid in ({}, partial, {**partial, "unexpected": True}):
+        assert not _complete_report_inventory({**good, name: invalid}), name
+    for invalid in ([], [keys[0], keys[0]], [1]):
+        with patch.object(Path, "read_text", return_value=json.dumps({**contract, name: invalid})):
+            assert not _complete_report_inventory(good), name
+with patch.object(Path, "read_text", return_value="{}"):
+    assert not _complete_report_inventory(good)
+`], { cwd: TOOL, encoding: 'utf8', timeout: 10_000 });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+});
+
 test('independent verifier self-test (identity, mutants, fixtures, lifter, SMT)', { timeout: 900_000 }, async () => {
   const out = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-iv-selftest-'));
   try {
@@ -111,6 +172,7 @@ test('independent verifier self-test (identity, mutants, fixtures, lifter, SMT)'
     assert.ok(start >= 0, `selftest produced no JSON (status ${r.status}):\n${(r.stderr || '').slice(-2000)}`);
     const res = JSON.parse(text.slice(start));
     assert.ok(!res.skipped, `Independent verifier prerequisites missing: ${res.skipped}`);
+    assertSelftestInventory(res);
     for (const [name, verdict] of Object.entries(res.identity)) {
       assert.equal(verdict, 'pass', `identity decompilation of ${name} must pass`);
     }
