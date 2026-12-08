@@ -9,6 +9,8 @@ on:
       - 'tools/validation/generated-train*.mjs'
       - 'tools/validation/generated-output-policy.mjs'
       - 'scripts/generate-manifest.mjs'
+      - 'package.json'
+      - 'package-lock.json'
       - 'tests/dev-agent/sync-generated-userscript.mjs'
   workflow_dispatch:
 
@@ -61,7 +63,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen
+          sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen node-acorn
           /usr/lib/llvm-18/bin/clang++ --version | grep -E 'clang version 18[.]'
           /usr/lib/llvm-18/bin/wasm-ld --version
           wasm-opt --version
