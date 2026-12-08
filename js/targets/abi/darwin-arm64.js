@@ -368,7 +368,7 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
       // A composite occupies its physical size rounded to 8 bytes: a padded
       // aggregate that cannot fit the remaining GP registers goes to the
       // stack (PR #10016 review thread 4838360524).
-      const physRegs = c.aggregate ? Math.max(regsNeeded, Math.ceil((c.aggregateBytes || 0) / 8)) : regsNeeded;
+      const physRegs = c.aggregate ? Math.max(regsNeeded, Math.ceil((c.aggregateBytes ?? 0) / 8)) : regsNeeded;
       if (c.aggregate && c.aggregateBytes > Math.ceil(c.bits / 8)
         && gp + physRegs <= 8 && !forceStack) {
         aggregatePartial = true;
@@ -378,6 +378,9 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
           reason:'aggregate-physical-padding-register-layout-not-represented' });
         continue;
       }
+      // physRegs accounts for physical padding; the guard above already bails
+      // out whenever aggregateBytes exceeds ceil(bits / 8), so physRegs equals
+      // regsNeeded on this register-allocation path.
       if (gp + physRegs <= 8 && !forceStack) {
         const regs = [];
         for (let n = 0; n < regsNeeded; n++) {
