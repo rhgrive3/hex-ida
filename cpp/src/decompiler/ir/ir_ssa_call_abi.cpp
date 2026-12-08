@@ -573,6 +573,11 @@ bool function_may_escape_sp(const SsaFunction& fn, const SpOffsetTable& sp_table
   return false;
 }
 
+// Guard (PR #10016, regression test_ir_ssa_call_abi_native
+// test_sp_escape_select_and_cold_noreturn_saves 7b-7e): a cold noreturn call
+// after `stp x19, x20, [sp, #16]` with [sp, #0..7] never written has no stack
+// arguments (7b, expected known); a byte store to [sp] (7c) or an escaped
+// stack pointer (7d, 7e) keeps it unknown.
 // Whether any write may have initialized [sp, #0..7) at the call, the first
 // byte of any stack-passed argument (AAPCS64 and Darwin both allocate stack
 // arguments upward from SP, starting at offset 0). Every SP-addressed write

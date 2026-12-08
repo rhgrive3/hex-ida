@@ -251,6 +251,9 @@ static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
       // LD<op>/SWP write the old value to Rt; ST<op> is Rt = XZR.
       return d.rd == reg;
     case DEC_ATOMIC_CAS:
+      // Guard (PR #10016, regression test_ir_ssa_gp_write_native
+      // "cas x5, x3, [x4]"): only x5 is written; counting Rt/x0 too made
+      // unrelated constants unresolvable.
       // CAS writes the old memory value to Rs (ra); Rt is only read. CASP is
       // not decoded (it fails the pair-exclusive size check), so no pair
       // register needs counting here.
@@ -262,6 +265,10 @@ static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
   }
 }
 
+// Guard (PR #10016, regression test_ir_decompile_native
+// test_indirect_branch_to_local_page_address "AND with XZR is not a MOV" and
+// "local ADR through MOV"): `adr x10,L; and x9,xzr,x10,lsr #0; br x9` was
+// rendered as `goto L` (x9 is 0), and `mov x9,x10; br x9` was not resolved.
 // MOV Xd, Xm is ORR Xd, XZR, Xm with a zero shift amount. The logical
 // subop packs opc << 2 | shift, so ORR is opc 1 whatever the shift type;
 // AND (opc 0), EOR (opc 2) and the inverted forms are not copies.
@@ -292,6 +299,9 @@ static bool resolve_straight_line_const_gp(const DecInsn* dec,
         *out_val = dk.target_addr;
         return true;
       }
+      // Guard (PR #10016, regression test_ir_ssa_call_abi_native Item 6 and
+      // test_ir_decompile_native test_indirect_branch_to_local_page_address):
+      // `movz x16, #0x1, lsl #16; br x16` must target 0x10000, not 0x1.
       if (dk.kind == DEC_MOVZ || dk.kind == DEC_MOVN || dk.kind == DEC_MOVK) {
         // imm16 is shifted by hw*16 (hw in aux). A W destination writes the
         // low 32 bits and zeroes bits 32..63 of the X register.
@@ -2454,6 +2464,11 @@ HexStatus build_arm64_ssa(
       }
       const uint64_t code_bytes = static_cast<uint64_t>(word_count) * 4ULL;
       const uint64_t code_end = (base_addr <= UINT64_MAX - code_bytes) ? (base_addr + code_bytes) : UINT64_MAX;
+      // Guard (PR #10016, regression test_ir_decompile_native
+      // test_indirect_branch_to_local_page_address "later BR target inside an
+      // earlier BR's run"): a BR resolved later can target the straight-line
+      // run of an earlier BR, so targets are iterated to a fixpoint and every
+      // BR is re-resolved when a new target appears; expected: unsupported.
       auto direct_target = [&](uint32_t i, uint32_t* tidx) -> bool {
         uint64_t direct_pc = 0ULL;
         if (!resolve_straight_line_const_gp(out->dec, is_branch_target, word_count, i, out->dec[i].rn, 0u,
@@ -6429,6 +6444,9 @@ HexStatus build_arm64_ssa(
       // A V1-V3 value computed for nothing but a return (e.g. the second
       // double of an HFA) is FP-result evidence the X0/D0 pairs miss.
       // Function-wide; computed on first use.
+      // Guard (PR #10016, regression test_ir_ssa_call_abi_native "HFA:
+      // struct P { double x, y; } f(long c, double x)"): an opaque join next to
+      // `fmov d1, #2.0; ret` was published as a GP result; expected: ambiguous.
       int8_t hi_fp_def_cache = -1;
       auto unconsumed_hi_fp_def_reaches_ret = [&]() -> bool {
         if (hi_fp_def_cache >= 0) return hi_fp_def_cache != 0;
@@ -6701,6 +6719,10 @@ HexStatus build_arm64_ssa(
                 if (fp.op == OP_CALL_CLOBBER && fp.subop == CLOBBER_FULL &&
                     fp.reg_class == REG_CLASS_VEC && fp.imm == 0u && fp.src0 == id &&
                     (eff_opts.is_swift_abi || (call_has_genuine_gp_use[id] & 1u) == 0u)) {
+                  // Guard (PR #10016, regression test_ir_decompile_native
+                  // test_direct_gp_use_resolves_opaque_join, corpus idx 1561,
+                  // and test_phi_read_skipped_by_correlated_branch_is_not_direct
+                  // for the path-unavoidable read requirement).
                   // A callee whose X0 is itself read returns in the GP bank
                   // (AAPCS64 has no X0+D0 result): such an arm is a GP leaf
                   // below whose D0 is a proven non-FP clobber (Theorem T1).
@@ -7404,6 +7426,10 @@ HexStatus build_arm64_ssa(
           }
           return false;
         };
+        // Guard (PR #10016, regression test_ir_decompile_native
+        // test_forwarded_v0_with_hi_piece_returns_this "used_pair"):
+        // `if (c) { z = cg(); *p = cimag(z); return creal(z); } return a;`
+        // was published as void; expected: unsupported (ambiguous).
         // Whether a call's FP result is used as one: a prototype says V0 is
         // an FP result, or one of its upper V1..V3 pieces is consumed, so the
         // call returned an FP aggregate whose V0 is a real value too.
