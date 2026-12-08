@@ -6224,6 +6224,11 @@ static void test_scalar_neon_fp_arg_keeps_forward_ambiguous() {
       0x5E080420u,  // dup d0, v1.d[0]
       0x5E0C0420u,  // mov s0, v1.s[1]
       0x5FC29820u,  // fmul d0, d1, v2.d[1]
+      // Round 2: 64-bit NEON results in other arrangements, which the C
+      // backend passes as a double argument.
+      0x6EB03800u,  // uaddlv d0, v0.4s
+      0x0E21D400u,  // fadd v0.2s, v0.2s, v1.2s
+      0x4EB1B800u,  // addv s0, v0.4s
   };
   for (const uint32_t op : lane_ops) {
     const uint32_t prog[] = {
@@ -6233,6 +6238,22 @@ static void test_scalar_neon_fp_arg_keeps_forward_ambiguous() {
         enc_bl(16),   // 3: bl foo (unprototyped)
         0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
         enc_ret(),    // 5: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+  {
+    // Round 2: a computed NEON V0 does not hide an explicit double in V1
+    // (`double foo(float64x2_t, double)` called as foo(vdupq_n_f64(0), a+b)).
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // 1: mov x29, sp
+        0x1E612801u,  // 2: fadd d1, d0, d1
+        0x6F00E400u,  // 3: movi v0.2d, #0
+        enc_bl(16),   // 4: bl foo (unprototyped)
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);

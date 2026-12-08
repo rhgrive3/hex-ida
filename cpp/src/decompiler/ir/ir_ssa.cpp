@@ -6835,6 +6835,18 @@ HexStatus build_arm64_ssa(
                  ai.op == OP_NEON_INTRINSIC)) {
               return true;
             }
+            // Guard (PR #10016 adversarial review round 2, regression
+            // test_ir_ssa_call_abi_native
+            // test_scalar_neon_fp_arg_keeps_forward_ambiguous): a NEON
+            // result of at most 64 bits in any arrangement (`uaddlv d0,
+            // v0.4s`, `fadd v0.2s, ...`, `cnt v0.8b`, `addv s0, v0.4s`) is
+            // passed as a double by the C backend's guessed-argument path,
+            // so it is an explicit FP argument too. `double g(uint32x4_t v)
+            // { return foo(vcreate_u64(vaddlvq_u32(v))); }` was published as
+            // `int64_t g` returning foo's X0.
+            if (ai.op == OP_NEON_INTRINSIC && ai.width != 0u && ai.width <= 64u) {
+              return true;
+            }
           }
           return false;
         };
@@ -6846,10 +6858,15 @@ HexStatus build_arm64_ssa(
             if (out->insts[v0_arg].op != OP_COPY) break;
             v0_arg = out->insts[v0_arg].src0;
           }
+          // Only an untouched call clobber in V0 shows the callee takes no
+          // FP/SIMD argument (AAPCS64 assigns V0 first). A computed NEON V0
+          // is itself argument evidence, so V1-V7 are still scanned (PR
+          // #10016 adversarial review round 2: `fadd d1, d0, d1; movi v0.2d,
+          // #0; bl foo` hid the explicit double in V1; regression
+          // test_scalar_neon_fp_arg_keeps_forward_ambiguous).
           const bool v0_blocks_hi_scan =
               (v0_arg < out->num_insts &&
-               (out->insts[v0_arg].op == OP_CALL_CLOBBER ||
-                out->insts[v0_arg].op == OP_NEON_INTRINSIC));
+               out->insts[v0_arg].op == OP_CALL_CLOBBER);
           for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) {
             if (r > 0u && v0_blocks_hi_scan) continue;
             if (is_explicit_scalar_fp_def(sn.vec[r])) return true;

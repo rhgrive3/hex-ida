@@ -409,12 +409,17 @@ int main() {
   }
 
   // 15. Positive: 64-bit NEON result (FMUL V0.2S) passed as unprototyped call arg.
+  //     The function returns the constant 0 rather than forwarding the call:
+  //     a forwarded result of a call given an FP/SIMD argument is ambiguous
+  //     between X0 and D0 (PR #10016 adversarial review round 2), and this
+  //     case covers only the argument rendering.
   {
     const uint32_t words[] = {
         0xFD400021u,  // ldr d1, [x1]
         0x0F809020u,  // fmul v0.2s, v1.2s, v0.s[0]
         kStrD0_X0,    // str d0, [x0]
         kBl_0x1000,   // bl unproto
+        0xD2800000u,  // mov x0, #0
         kRet,
     };
     // The BL receives the low 64 bits of the FMUL result as a double in D0
