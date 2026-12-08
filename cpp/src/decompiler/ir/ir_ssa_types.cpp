@@ -821,8 +821,16 @@ struct SsaSolverCtx {
       case OP_SDIV: {
         const IrType ty = (ins.op == OP_UDIV) ? IrType::uint_n(ins.width) : IrType::int_n(ins.width);
         constrain(dst, ty, TypeSource::INFERRED);
-        if (!is_const(a0)) constrain(a0, ty, TypeSource::INFERRED);
-        if (!is_const(a1)) constrain(a1, ty, TypeSource::INFERRED);
+        // A 32-bit W-register division reads only the low 32 bits of its
+        // operands; do not narrow a 64-bit operand that another use reads wider.
+        if (!is_const(a0) && valid_val(a0) &&
+            (ins.width >= fn->insts[a0].width || !value_read_wider(a0, ins.width))) {
+          constrain(a0, ty, TypeSource::INFERRED);
+        }
+        if (!is_const(a1) && valid_val(a1) &&
+            (ins.width >= fn->insts[a1].width || !value_read_wider(a1, ins.width))) {
+          constrain(a1, ty, TypeSource::INFERRED);
+        }
         break;
       }
 

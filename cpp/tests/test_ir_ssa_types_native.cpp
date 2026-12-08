@@ -1544,6 +1544,80 @@ void test_aliased_result_and_scratch_arena_compaction() {
   }
 }
 
+void test_sdiv_udiv_does_not_narrow_wider_read_operand() {
+  using namespace hex::decompiler::ir;
+  TypeEnv env;
+  env.reset();
+  // Positive control: 64-bit OP_CALL result read by both 32-bit OP_SDIV (low
+  // 32 bits) and a 64-bit load address (full 64 bits) must NOT be narrowed to
+  // int32_t; it must keep pointer type.
+  {
+    SsaHarness h;
+    IrInst insts[4]{};
+    for (auto& in : insts) { in.src0 = kNoVal; in.src1 = kNoVal; in.src2 = kNoVal; }
+    insts[0].op = OP_CALL;
+    insts[0].width = 64u;
+    insts[0].reg_class = REG_CLASS_GP;
+    insts[1].op = OP_CONST;
+    insts[1].width = 32u;
+    insts[1].imm = 100u;
+    insts[1].reg_class = REG_CLASS_GP;
+    insts[2].op = OP_SDIV;
+    insts[2].width = 32u;
+    insts[2].src0 = 1u;
+    insts[2].src1 = 0u;
+    insts[2].reg_class = REG_CLASS_GP;
+    insts[3].op = OP_MEM_LOAD;
+    insts[3].width = 32u;
+    insts[3].mem_bytes = 4u;
+    insts[3].src0 = 0u;
+    insts[3].reg_class = REG_CLASS_GP;
+
+    SsaFunction fn{};
+    fn.insts = insts;
+    fn.num_insts = 4u;
+    fn.num_blocks = 1u;
+
+    IrTypeMap map{};
+    assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+    const IrType t0 = map.type_of(0u);
+    assert(t0.kind == TypeKind::PTR);
+    const IrType t2 = map.type_of(2u);
+    assert(t2.kind == TypeKind::INT_N && t2.bit_width == 32u);
+    ++g_checks;
+  }
+  // Negative control: 64-bit OP_CALL result ONLY read by 32-bit OP_SDIV (no
+  // wider read) is still inferred as int32_t.
+  {
+    SsaHarness h;
+    IrInst insts[3]{};
+    for (auto& in : insts) { in.src0 = kNoVal; in.src1 = kNoVal; in.src2 = kNoVal; }
+    insts[0].op = OP_CALL;
+    insts[0].width = 64u;
+    insts[0].reg_class = REG_CLASS_GP;
+    insts[1].op = OP_CONST;
+    insts[1].width = 32u;
+    insts[1].imm = 100u;
+    insts[1].reg_class = REG_CLASS_GP;
+    insts[2].op = OP_SDIV;
+    insts[2].width = 32u;
+    insts[2].src0 = 1u;
+    insts[2].src1 = 0u;
+    insts[2].reg_class = REG_CLASS_GP;
+
+    SsaFunction fn{};
+    fn.insts = insts;
+    fn.num_insts = 3u;
+    fn.num_blocks = 1u;
+
+    IrTypeMap map{};
+    assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+    const IrType t0 = map.type_of(0u);
+    assert(t0.kind == TypeKind::INT_N && t0.bit_width == 32u);
+    ++g_checks;
+  }
+}
+
 void test_invalid_and_empty() {
   TypeEnv env;
   env.reset();
@@ -1580,6 +1654,7 @@ int main(void) {
   test_neon_vec128_param_and_negative_guards();
   test_interned_types_grow_beyond_value_count();
   test_aliased_result_and_scratch_arena_compaction();
+  test_sdiv_udiv_does_not_narrow_wider_read_operand();
   test_invalid_and_empty();
   printf("test_ir_ssa_types_native: ALL PASS (%u checks)\n", g_checks);
   return 0;
