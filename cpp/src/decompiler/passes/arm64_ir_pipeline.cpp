@@ -20,6 +20,8 @@ static hex::Arena* g_ir_scratch_arena = nullptr;
 
 static constexpr uint32_t kMaxWords = hex::decompiler::ir::kMaxSsaWords;
 static constexpr uint32_t kMaxNormNameLen = 128u;
+// User call prototype flag: a verified import may resolve a known library symbol.
+static constexpr uint8_t kCallProtoVerifiedImport = 1u << 2u;
 
 static inline bool is_ascii_digit(char c) {
   return c >= '0' && c <= '9';
@@ -291,7 +293,7 @@ static bool resolve_user_ctx_call_proto(
   const char* sym = st->uctx->lookup_name(target);
   if (resolve_known_library_call_proto(
           sym, out, st->arg_buf, static_cast<uint32_t>(HEX_USER_CTX_MAX_CALL_PROTO_ARGS),
-          pe && (pe->proto_flags & 4u) != 0u)) {
+          pe && (pe->proto_flags & kCallProtoVerifiedImport) != 0u)) {
     return true;
   }
 
