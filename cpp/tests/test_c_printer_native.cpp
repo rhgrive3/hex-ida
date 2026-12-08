@@ -36,8 +36,8 @@ static bool check_c_syntax_cc(const char* cc, const char* code, const char* std_
   char cmd[512];
   std::snprintf(cmd, sizeof(cmd), "command -v %s >/dev/null 2>&1", cc);
   if (std::system(cmd) != 0) {
-    std::fprintf(stderr, "C syntax check skipped: %s unavailable\n", cc);
-    return true;
+    std::fprintf(stderr, "C syntax check failed: required compiler %s unavailable\n", cc);
+    return false;
   }
   std::snprintf(cmd, sizeof(cmd),
                 "%s -fsyntax-only -x c %s -Werror=int-conversion -Werror=pointer-to-int-cast "
@@ -1937,9 +1937,42 @@ static void test_call_declaration_visit_budget() {
   assert(!exhausted.ok && exhausted.declaration_conflict);
 }
 
+// A wide return type must not erase an explicit narrowing conversion.
+static void test_return_preserves_integer_narrowing() {
+  static uint8_t storage[512 * 1024];
+  hex::Arena arena;
+  init_arena(storage, sizeof(storage), arena);
+  CAstBuilder b(&arena);
+  const CType wide = CType::u(64u);
+  CDecl params[1] = {b.make_decl("x", wide, nullptr, {}, 0u, 0u, true)};
+  CStmt* stmts[1] = {b.make_return(b.make_cast(CType::u(8u), b.make_var("x", wide)))};
+  CFuncAst fn{};
+  fn.name = "return_low_byte";
+  fn.ret_type = wide;
+  fn.params = params;
+  fn.param_count = 1u;
+  fn.body = b.make_block(stmts, 1u);
+  for (bool elide : {false, true}) {
+    for (bool strict : {false, true}) {
+      CPrinterOptions opts{};
+      opts.emit_stdint_header = true;
+      opts.elide_redundant_casts = elide;
+      opts.strict_int_to_ptr = strict;
+      const auto out = print_c_function(arena, fn, opts);
+      assert(out.ok && !out.truncated);
+      assert(contains(out.text, "return (uint8_t)x;"));
+      assert(check_c_syntax_gnu11(out.text));
+    }
+  }
+}
+
 int main() {
+  if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
+    std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
+    return EXIT_FAILURE;
+  }
   test_call_declaration_visit_budget();
-  assert(std::system("command -v clang >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1") == 0);
+  test_return_preserves_integer_narrowing();
   // Aggregate widths must not truncate to 8 bits.
   static_assert(CType::custom(hex::StringView("ret"), 192u).width_bits == 192u);
   static_assert(CType::custom(hex::StringView("ret"), 256u).width_bits == 256u);
