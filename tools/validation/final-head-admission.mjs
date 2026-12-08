@@ -175,9 +175,10 @@ function checkRunId(check) {
 // is authorized only by the Actions API for the same pull_request workflow,
 // repository, PR, head and base. Dispatch inputs are not proven equivalent.
 export function workflowRunLineage(run, headSha, suiteId, runId) {
+  const runNumber = positiveInteger(run?.run_number);
   if (run?.event !== 'pull_request' || run.head_sha !== headSha
     || positiveInteger(run.id) !== runId || positiveInteger(run.check_suite_id) !== suiteId
-    || !positiveInteger(run.workflow_id) || !positiveInteger(run.head_repository?.id)
+    || !runNumber || !positiveInteger(run.workflow_id) || !positiveInteger(run.head_repository?.id)
     || !string(run.head_branch) || !Array.isArray(run.pull_requests) || !run.pull_requests.length) return null;
   const prs = [];
   for (const pr of run.pull_requests) {
@@ -186,9 +187,16 @@ export function workflowRunLineage(run, headSha, suiteId, runId) {
       || positiveInteger(pr.head?.repo?.id) !== positiveInteger(run.head_repository.id)
       || !positiveInteger(pr.base?.repo?.id) || !string(pr.base?.ref)
       || !/^[0-9a-f]{40}$/i.test(string(pr.base?.sha))) return null;
-    prs.push(JSON.stringify([pr.id, pr.number, pr.base.repo.id, pr.base.ref, pr.base.sha]));
+    prs.push([positiveInteger(pr.id), positiveInteger(pr.number), positiveInteger(pr.base.repo.id), pr.base.ref, pr.base.sha]);
   }
-  return JSON.stringify([run.workflow_id, run.head_repository.id, run.head_branch, headSha, prs.sort()]);
+  prs.sort((a, b) => {
+    const left = JSON.stringify(a), right = JSON.stringify(b);
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+  return {
+    identity: [positiveInteger(run.workflow_id), positiveInteger(run.head_repository.id), run.head_branch, headSha, prs],
+    runNumber,
+  };
 }
 
 // Resolve retries inside suites first. Distinct, unproven workflow identities
@@ -214,15 +222,16 @@ export function latestCheckRuns(checkRuns = [], workflowLineages = new Map(), re
   const crossSuite = new Map();
   for (const entry of latest.values()) {
     const check = entry.items[0];
-    const lineage = Number(check.app.id) === GITHUB_ACTIONS_APP_ID
+    const lineage = positiveInteger(check.app.id) === GITHUB_ACTIONS_APP_ID
       ? workflowLineages.get(positiveInteger(check.check_suite.id)) : null;
-    if (!lineage || entry.items.some(item => item.head_sha !== check.head_sha)) {
+    if (!lineage || !Array.isArray(lineage.identity) || !positiveInteger(lineage.runNumber)
+      || entry.items.some(item => item.head_sha !== check.head_sha)) {
       retained.push(...entry.items);
       continue;
     }
-    const key = JSON.stringify([lineage, check.name, check.head_sha]);
+    const key = JSON.stringify([...lineage.identity, check.name, check.head_sha]);
     const group = crossSuite.get(key) ?? [];
-    group.push(entry);
+    group.push({ ...entry, runNumber: lineage.runNumber });
     crossSuite.set(key, group);
   }
   for (const group of crossSuite.values()) {
@@ -231,8 +240,11 @@ export function latestCheckRuns(checkRuns = [], workflowLineages = new Map(), re
       item.status !== 'completed' || !['skipped', 'neutral'].includes(item.conclusion)
     )));
     const candidates = !required && substantive.length ? substantive : group;
-    const maxId = Math.max(...candidates.map(entry => entry.id));
-    for (const entry of candidates) if (entry.id === maxId) retained.push(...entry.items);
+    // A rerun gets new job IDs but preserves the original event payload and
+    // run_number. Compare original invocation order across suites, never jobs.
+    const newestRun = Math.max(...candidates.map(entry => entry.runNumber));
+    // Equal run numbers with distinct suites are ambiguous: retain both.
+    for (const entry of candidates) if (entry.runNumber === newestRun) retained.push(...entry.items);
   }
   return retained;
 }
@@ -463,39 +475,42 @@ export function sweepNeedsEvaluation({ statuses = [], checkRuns = [], marginMs =
 
 // Only duplicate Actions job names across suites need API lookups. Bind the
 // exact run ID and job ID to the suite/head; missing provenance never permits
-// replacement. API errors propagate to the existing fail-closed handler.
+// replacement. Only the optional lookup can fall back to independent suites.
+function workflowRunIdFromCheck(check, owner, repo) {
+  // The query/fragment and optional trailing slash are not part of provenance.
+  // Bind the exact HTTPS host, repository, path shape and job ID; the Actions
+  // API subsequently binds the run to this suite, head and PR.
+  const match = /^https:\/\/github\.com\/([^/?#\s]+)\/([^/?#\s]+)\/actions\/runs\/([1-9]\d*)\/job\/([1-9]\d*)\/?(?:\?[^#\s]*)?(?:#[^\s]*)?$/.exec(string(check.details_url));
+  if (!match || match[1].toLowerCase() !== owner.toLowerCase() || match[2].toLowerCase() !== repo.toLowerCase()
+    || positiveInteger(match[4]) !== checkRunId(check)) return null;
+  return positiveInteger(match[3]);
+}
+
 export async function readWorkflowLineages(github, { owner, repo, headSha, checkRuns }) {
-  const byName = new Map();
+  const byName = new Map(), bySuite = new Map();
   for (const check of checkRuns) {
-    if (Number(check?.app?.id) !== GITHUB_ACTIONS_APP_ID || check.head_sha !== headSha
+    if (positiveInteger(check?.app?.id) !== GITHUB_ACTIONS_APP_ID || check.head_sha !== headSha
       || isAdmissionCheck(check) || isCodeRabbitCheck(check)) continue;
     const suite = positiveInteger(check?.check_suite?.id);
     if (!suite || !string(check.name)) continue;
-    const group = byName.get(check.name) ?? new Map();
-    const records = group.get(suite) ?? [];
+    const suites = byName.get(check.name) ?? new Set();
+    suites.add(suite);
+    byName.set(check.name, suites);
+    const records = bySuite.get(suite) ?? [];
     records.push(check);
-    group.set(suite, records);
-    byName.set(check.name, group);
+    bySuite.set(suite, records);
   }
-  const candidates = new Map();
-  const prefix = 'https://github.com/' + owner + '/' + repo + '/actions/runs/';
-  for (const group of byName.values()) {
-    if (group.size < 2) continue;
-    for (const [suite, records] of group) {
-      for (const check of records) {
-        const url = string(check.details_url);
-        const match = url.startsWith(prefix) && /^(\d+)\/job\/(\d+)$/.exec(url.slice(prefix.length));
-        const runId = match && positiveInteger(match[1]);
-        const valid = runId && positiveInteger(match[2]) === checkRunId(check) ? runId : null;
-        if (!candidates.has(suite)) candidates.set(suite, valid);
-        else if (candidates.get(suite) !== valid) candidates.set(suite, null);
-      }
-    }
+  const candidateSuites = new Set();
+  for (const suites of byName.values()) {
+    if (suites.size > 1) for (const suite of suites) candidateSuites.add(suite);
   }
-  if (candidates.size > MAX_CHECK_RUN_PAGES * 2) throw new Error('final-head-admission-workflow-lineage-limit');
+  if (candidateSuites.size > MAX_CHECK_RUN_PAGES * 2) throw new Error('final-head-admission-workflow-lineage-limit');
   const result = new Map();
-  for (const [suite, runId] of candidates) {
-    if (!runId) continue;
+  for (const suite of candidateSuites) {
+    const records = bySuite.get(suite).filter(check => byName.get(check.name).size > 1);
+    const runIds = new Set(records.map(check => workflowRunIdFromCheck(check, owner, repo)));
+    if (runIds.size !== 1 || runIds.has(null)) continue;
+    const [runId] = runIds;
     const { data } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: runId });
     const lineage = workflowRunLineage(data, headSha, suite, runId);
     if (lineage) result.set(suite, lineage);
@@ -509,7 +524,15 @@ async function readCiEvidence(github, { owner, repo, headSha }) {
   });
   if (!Array.isArray(statuses)) throw new Error('final-head-admission-statuses-malformed');
   const checkRuns = await listAllCheckRuns(github, { owner, repo, ref: headSha });
-  const workflowLineages = await readWorkflowLineages(github, { owner, repo, headSha, checkRuns });
+  let workflowLineages = new Map();
+  try {
+    workflowLineages = await readWorkflowLineages(github, { owner, repo, headSha, checkRuns });
+  } catch (error) {
+    // Optional replacement provenance is not authoritative CI evidence. Keep
+    // every suite independent if any lookup fails; status/check reads above
+    // still propagate errors and actual failures/pending checks still block.
+    console.warn('final-head-admission-workflow-lineage-unavailable:', string(error?.message) || 'unknown-error');
+  }
   return { statuses, checkRuns, workflowLineages };
 }
 

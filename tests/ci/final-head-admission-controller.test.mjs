@@ -122,7 +122,7 @@ test('required CircleCI status pending on re-run blocks success', () => {
 
 
 const lineageRun = (suite, id, workflow = 351677877, base = OTHER) => ({
-  id, check_suite_id: suite, workflow_id: workflow, event: 'pull_request',
+  id, run_number: id, check_suite_id: suite, workflow_id: workflow, event: 'pull_request',
   head_sha: HEAD, head_branch: 'fix', head_repository: { id: 1 },
   pull_requests: [{ id: 77, number: 42, head: { sha: HEAD, ref: 'fix', repo: { id: 1 } },
     base: { sha: base, ref: 'main', repo: { id: 1 } } }],
@@ -130,7 +130,7 @@ const lineageRun = (suite, id, workflow = 351677877, base = OTHER) => ({
 const proven = (rows) => new Map(rows.map(row => [row.check_suite_id,
   workflowRunLineage(row, HEAD, row.check_suite_id, row.id)]));
 const exactCheck = (name, options) => ({ ...check(name, options), head_sha: HEAD });
-test('P0 #10015: superseded cancelled metadata fast and dispatch do not block exact-head success', () => {
+test('P0 #10015: superseded metadata fast and optional skips do not erase substantive evidence', () => {
   const lineages = proven([lineageRun(1, 101), lineageRun(2, 102), lineageRun(3, 103)]);
   const runs = [
     exactCheck('fast', { id: 147167432066, suite: 1 }),
@@ -144,9 +144,32 @@ test('P0 #10015: superseded cancelled metadata fast and dispatch do not block ex
     check('Run C++20 native unit tests', { suite: 11 }),
   ];
   assert.equal(evaluate({ checkRuns: runs }).state, 'failure');
-  assert.equal(evaluate({ checkRuns: runs, workflowLineages: lineages }).state, 'success');
-  assert.equal(evaluate({ checkRuns: [...runs].reverse(), workflowLineages: lineages }).state, 'success');
+  // The old suite's dispatch rerun cannot erase a newer substantive cancellation.
+  assert.equal(evaluate({ checkRuns: runs, workflowLineages: lineages }).state, 'failure');
+  assert.equal(evaluate({ checkRuns: [...runs].reverse(), workflowLineages: lineages }).state, 'failure');
+  // A genuinely newer successful substantive run repairs the cancellation.
+  const repaired = [...runs, exactCheck('cross-binary accuracy dispatch', { id: 147169000001, suite: 4 })];
+  const repairedLineages = proven([lineageRun(1, 101), lineageRun(2, 102), lineageRun(3, 103), lineageRun(4, 104)]);
+  assert.equal(evaluate({ checkRuns: repaired, workflowLineages: repairedLineages }).state, 'success');
+  assert.equal(evaluate({ checkRuns: [...repaired].reverse(), workflowLineages: repairedLineages }).state, 'success');
 });
+test('old event rerun cannot supersede the latest PR event even with larger job IDs', () => {
+  const lineages = proven([lineageRun(1, 101), lineageRun(2, 102)]);
+  for (const [status, conclusion, expected] of [['completed', 'failure', 'failure'], ['in_progress', null, 'pending'], ['completed', 'success', 'success']]) {
+    const runs = [exactCheck('fast', { id: 30, suite: 1 }), exactCheck('fast', { id: 20, suite: 2, status, conclusion }),
+      check('Run C++20 native unit tests', { suite: 11 })];
+    assert.equal(evaluate({ checkRuns: runs, workflowLineages: lineages }).state, expected);
+    assert.equal(evaluate({ checkRuns: [...runs].reverse(), workflowLineages: lineages }).state, expected);
+  }
+  const optional = [...greenChecks(), exactCheck('registry current-source WASM', { id: 30, suite: 1 }),
+    exactCheck('registry current-source WASM', { id: 20, suite: 2, conclusion: 'failure' })];
+  assert.equal(evaluate({ checkRuns: optional, workflowLineages: lineages }).state, 'failure');
+  const tied = proven([lineageRun(1, 101), { ...lineageRun(2, 102), run_number: 101 }]);
+  assert.equal(evaluate({ checkRuns: [exactCheck('fast', { id: 30, suite: 1 }),
+    exactCheck('fast', { id: 20, suite: 2, conclusion: 'failure' }), check('Run C++20 native unit tests', { suite: 11 })], workflowLineages: tied }).state, 'failure');
+  assert.equal(workflowRunLineage({ ...lineageRun(1, 101), run_number: null }, HEAD, 1, 101), null);
+});
+
 test('different workflow, base, or unproven identity cannot hide same-name failure', () => {
   const runs = [exactCheck('fast', { id: 1, suite: 1, conclusion: 'failure' }),
     exactCheck('fast', { id: 2, suite: 2 }), check('Run C++20 native unit tests', { suite: 11 })];
@@ -195,6 +218,17 @@ test('Actions API provenance is bound to the exact check, suite, run, head and P
   rows[1] = { ...lineageRun(2, 102), pull_requests: [] };
   assert.equal((await read()).size, 1);
   checks[1].details_url = 'https://github.com/o/r/actions/runs/102/job/999';
+  assert.equal((await read()).size, 1);
+  rows[1] = lineageRun(2, 102);
+  checks[1].details_url = 'https://github.com/o/r/actions/runs/102/job/2/?attempt=2#step:1:1';
+  checks.push({ ...exactCheck('other', { id: 3, suite: 1 }), details_url: 'https://github.com/o/r/actions/runs/101/job/3' },
+    { ...exactCheck('other', { id: 4, suite: 2 }), details_url: 'https://github.com/o/r/actions/runs/102/job/4' });
+  calls.length = 0;
+  assert.equal((await read()).size, 2);
+  assert.deepEqual(calls, [101, 102]);
+  checks[1].details_url = 'https://github.com.evil.example/o/r/actions/runs/102/job/2';
+  assert.equal((await read()).size, 1);
+  checks[1].details_url = 'https://github.com/o/other/actions/runs/102/job/2';
   assert.equal((await read()).size, 1);
   github.rest.actions.getWorkflowRun = async () => { throw new Error('Actions API unavailable'); };
   await assert.rejects(read(), /Actions API unavailable/);
@@ -305,6 +339,27 @@ test('controller publishes success only after a stable confirming read', async (
   assert.equal(fake.published[0].state, 'success');
   assert.equal(fake.published[0].context, FINAL_HEAD_ADMISSION_CONTEXT);
   assert.ok(fake.calls.checks >= 2, 'success requires a second independent read');
+});
+
+test('controller falls back to independent suites on optional lineage API failure only', async () => {
+  for (const [status, conclusion, expected] of [['completed', 'success', 'success'], ['completed', 'failure', 'failure'], ['queued', null, 'pending']]) {
+    const checks = [exactCheck('fast', { id: 1, suite: 1 }),
+      exactCheck('fast', { id: 2, suite: 2, status, conclusion }),
+      check('Run C++20 native unit tests', { suite: 11 })];
+    checks[0].details_url = 'https://github.com/o/r/actions/runs/101/job/1';
+    checks[1].details_url = 'https://github.com/o/r/actions/runs/102/job/2';
+    const fake = fakeGithub({ pr: openPr(), statusesSeq: [greenStatuses()], checksSeq: [checks] });
+    let lookups = 0;
+    fake.github.rest.actions = { getWorkflowRun: async ({ run_id }) => {
+      lookups += 1;
+      if (run_id === 102) throw new Error('transient Actions API error');
+      return { data: lineageRun(1, 101) };
+    } };
+    await runTestController({ github: fake.github, context: ctx('workflow_dispatch'), core: quietCore, dispatchPrNumber: '42' });
+    assert.deepEqual(fake.published.map(item => item.state), [expected]);
+    assert.ok(lookups >= 2, 'optional provenance lookup actually attempted');
+    if (expected === 'success') assert.ok(fake.calls.checks >= 2, 'success still requires confirmation');
+  }
 });
 
 test('a failure that lands between snapshot and publication is published, not the stale success', async () => {
