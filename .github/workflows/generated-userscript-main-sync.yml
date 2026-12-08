@@ -3,6 +3,13 @@ name: Generated userscript main sync
 on:
   push:
     branches: [main]
+  pull_request:
+    paths:
+      - '.github/workflows/generated-userscript-main-sync.yml'
+      - 'tools/validation/generated-train*.mjs'
+      - 'tools/validation/generated-output-policy.mjs'
+      - 'scripts/generate-manifest.mjs'
+      - 'tests/dev-agent/sync-generated-userscript.mjs'
   workflow_dispatch:
 
 # No main bypass, no write permission for the build token. A dedicated
@@ -11,12 +18,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: generated-userscript-main-sync
+  group: generated-userscript-main-sync-${{ github.event.pull_request.number || 'main' }}
   cancel-in-progress: true
 
 jobs:
   sync:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -42,7 +49,7 @@ jobs:
           set -euo pipefail
           node tests/dev-agent/sync-generated-userscript.mjs
           # Generated-only merges terminate here: no rebuild, no self-loop.
-          if [[ "$EVENT" == workflow_dispatch || "$BEFORE" =~ ^0+$ ]]; then
+          if [[ "$EVENT" == workflow_dispatch || "$EVENT" == pull_request || "$BEFORE" =~ ^0+$ ]]; then
             echo 'build=true' >> "$GITHUB_OUTPUT"
           else
             [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]]
@@ -74,7 +81,7 @@ jobs:
         id: projection
         run: echo "changed=$(node tools/validation/generated-train.mjs stage)" >> "$GITHUB_OUTPUT"
       - name: Publish exact-source generated-only PR
-        if: steps.projection.outputs.changed == 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.projection.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GENERATED_TRAIN_TOKEN }}
         shell: bash
