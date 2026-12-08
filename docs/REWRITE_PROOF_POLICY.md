@@ -1,0 +1,23 @@
+# Rewrite proof and guard provenance
+
+Do not treat sampled equality as a proof. A rewrite must preserve the
+machine operand widths, signedness, extension, wraparound, flag behavior
+and definedness. Record the admitted input domain, exact formula, original
+issue or PR, and an executable counterexample beside each non-obvious guard.
+Never remove a guard solely to improve coverage. A replacement must prove
+that the original counterexample cannot recur and that the expanded domain
+is sound. A solver timeout or unknown is a failure, not a pass.
+
+## Initial proof coverage
+
+- #10026: unsigned IR direct 32-bit multiply/shift, 32-bit add-fixup,
+  64-bit UMULH, signed 32-bit and 64-bit high product with sign correction. The full-domain endpoint criterion replaces sample-only
+  checks; the solver checks the affine residual lemma and representative
+  constant families. The harness compiles the actual implementation and
+  cross-checks the generic criterion exhaustively at reduced widths.
+- Textual JS/WASM sufficient error-bound arithmetic is also proved; the actual native guard is exercised on valid and invalid constants.
+- Not yet covered: textual parser/matcher provenance, modulo provenance, and matcher widths/extension provenance.
+  Do not claim universal decompiler equivalence from this proof.
+
+Run: `python3 tools/validation/magic-division-proof.py` (Z3 CLI and C++20 compiler).
+The PR workflow runs this whenever these proof inputs change.
