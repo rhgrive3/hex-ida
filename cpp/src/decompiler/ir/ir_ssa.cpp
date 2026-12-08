@@ -7754,6 +7754,82 @@ HexStatus build_arm64_ssa(
         }
       }
     }
+    // Guard (PR #10016 review thread 4834589005, regression
+    // test_ir_decompile_native test_swift_passthrough_arg_with_other_bank_result):
+    // Swift returns `(Int, Double)` in X0 and D0, so
+    // `func pair(_ n: Int, _ p: UnsafePointer<Double>) -> (Int, Double) { (n, p.pointee) }`
+    // is `ldr d0, [x1]; ret` and was published as `double f(a1, a2)`,
+    // dropping n. An argument register (positionally evidenced because a
+    // later argument register of its bank is read) that the function never
+    // reads and returns unchanged is an exact pass-through, which only a
+    // tuple component explains; without a declaration the result is
+    // ambiguous. The mirror `fcvtzs x0, d1; ret` (`(Int(b), a)`) passes D0
+    // through beside a computed X0. X0/D0 that is read (`ldr d0,[x0]`,
+    // `scvtf d0,x0`) or not an argument (`ldr d0,[x20,#16]`,
+    // `fadd d0,d0,d1`, `add x0,x0,#1`) keeps the single result.
+    if (!out->ret_abi_ambiguous && eff_opts.is_swift_abi &&
+        eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE) {
+      uint8_t gp_param_read = 0u;   // bit r: the entry X<r> (r < 8) is read
+      uint8_t vec_param_read = 0u;  // bit r: the entry V<r> (r < 8) is read
+      auto root_of = [&](uint32_t v) -> uint32_t {
+        for (uint32_t hop = 0u; v < out->num_insts && hop < 64u; ++hop) {
+          if (out->insts[v].op != OP_COPY) return v;
+          v = out->insts[v].src0;
+        }
+        return kNoVal;
+      };
+      auto entry_arg = [&](uint32_t v, uint8_t cls, uint64_t r) -> bool {
+        const uint32_t x = root_of(v);
+        return x < out->num_insts && out->insts[x].op == OP_PARAM &&
+               out->insts[x].reg_class == cls && out->insts[x].imm == r;
+      };
+      auto mark_read = [&](uint32_t v) {
+        const uint32_t x = root_of(v);
+        if (x >= out->num_insts || out->insts[x].op != OP_PARAM || out->insts[x].imm >= 8u) return;
+        const uint8_t bit = static_cast<uint8_t>(1u << out->insts[x].imm);
+        if (out->insts[x].reg_class == REG_CLASS_GP) gp_param_read = static_cast<uint8_t>(gp_param_read | bit);
+        if (out->insts[x].reg_class == REG_CLASS_VEC) vec_param_read = static_cast<uint8_t>(vec_param_read | bit);
+      };
+      for (uint32_t i = 0u; i < out->num_insts; ++i) {
+        const IrInst& ins = out->insts[i];
+        if (ins.dead != 0u || ins.op == OP_COPY || ins.op == OP_NOP) continue;
+        if (ins.block < nb && !out->cfg.reachable_mask[ins.block]) continue;
+        mark_read(ins.src0);
+        mark_read(ins.src1);
+        mark_read(ins.src2);
+        if (out->phi_args && ins.phi_cnt > 0u && ins.phi_off <= out->num_phi_args &&
+            ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
+          for (uint32_t k = 0u; k < ins.phi_cnt; ++k) mark_read(out->phi_args[ins.phi_off + k].val);
+        }
+        if (out->call_args && ins.call_arg_cnt > 0u && ins.call_arg_off <= out->num_call_args &&
+            ins.call_arg_cnt <= out->num_call_args - ins.call_arg_off) {
+          for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) mark_read(out->call_args[ins.call_arg_off + k]);
+        }
+      }
+      bool any_ret = false, x0_pass_all = true, x0_computed_all = true, v0_pass_all = true;
+      for (uint32_t b = 0u; b < nb; ++b) {
+        if (!out->cfg.reachable_mask[b]) continue;
+        if (out->terms[b].op != TERM_RET) {
+          mark_read(out->terms[b].val);
+          continue;
+        }
+        any_ret = true;
+        const uint32_t x = root_of(out->terms[b].val);
+        const bool x_pass = entry_arg(x, REG_CLASS_GP, 0u);
+        x0_pass_all = x0_pass_all && x_pass;
+        x0_computed_all = x0_computed_all && x < out->num_insts &&
+                          out->insts[x].op != OP_PARAM && out->insts[x].op != OP_CALL_CLOBBER &&
+                          out->insts[x].op != OP_CALLEE_SAVED;
+        v0_pass_all = v0_pass_all && entry_arg(ret_vec[b], REG_CLASS_VEC, 0u);
+      }
+      const bool x0_dead_arg = (gp_param_read & 1u) == 0u && (gp_param_read & 0xFEu) != 0u;
+      const bool v0_dead_arg = (vec_param_read & 1u) == 0u && (vec_param_read & 0xFEu) != 0u;
+      if (any_ret && ((try_fp_ret && x0_pass_all && x0_dead_arg) ||
+                      (!try_fp_ret && x0_computed_all && v0_pass_all && v0_dead_arg))) {
+        out->ret_abi_ambiguous = true;
+        try_fp_ret = false;
+      }
+    }
     if (try_fp_ret && !out->ret_abi_ambiguous) {
       const size_t store_words = ret_words;
       uint32_t* stored = hex::arena_alloc_zeroed<uint32_t>(arena, store_words);

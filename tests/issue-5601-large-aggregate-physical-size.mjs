@@ -67,7 +67,7 @@ const padded16 = {
 };
 const u64 = { type:'uint64_t', bits:64 };
 
-test('PR10016 Darwin padded aggregate that cannot fit x7 goes to the stack', () => {
+test('#5601 Darwin padded aggregate that cannot fit x7 goes to the stack', () => {
   const args = [...Array(7).fill(u64), padded16, { type:'int64_t', bits:64, signed:true }];
   const result = classifyDarwinArm64Arguments({ callPrototype:{ args } });
   const argument = result.arguments[7];
@@ -77,7 +77,7 @@ test('PR10016 Darwin padded aggregate that cannot fit x7 goes to the stack', () 
   assert.equal(result.arguments[8].offset, 16);
 });
 
-test('PR10016 Darwin padded aggregate that fits stays unknown', () => {
+test('#5601 Darwin padded aggregate that fits stays unknown', () => {
   const args = [...Array(6).fill(u64), padded16];
   const result = classifyDarwinArm64Arguments({ callPrototype:{ args } });
   assert.equal(result.arguments[6].location, 'unknown');

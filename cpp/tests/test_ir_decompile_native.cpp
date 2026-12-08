@@ -2089,6 +2089,74 @@ static void test_swift_fp_return_with_unchanged_x0_is_consistent() {
   CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
 }
 
+// PR #10016 review thread 4834589005. Swift returns `(Int, Double)` in X0
+// and D0. `func pair(_ n: Int, _ p: UnsafePointer<Double>) -> (Int, Double)
+// { (n, p.pointee) }` is `ldr d0, [x1]; ret`: X0 is an argument (X1 is read),
+// never read, and returned unchanged, so publishing `double f(a1, a2)` drops
+// n. Without a declaration such a pass-through beside a result in the other
+// bank is ambiguous; a declaration, a non-Swift ABI, a read X0/D0 or an X0/D0
+// that is not an argument keeps the single result.
+static void test_swift_passthrough_arg_with_other_bank_result() {
+  struct Case {
+    uint32_t words[2];
+    Arm64AbiVariant abi;
+    const char* decl;
+    HexStatus want;
+    const char* text;
+  };
+  const uint32_t ldr_d0_x1 = 0xfd400020u;     // ldr d0, [x1]
+  const uint32_t scvtf_d0_x1 = 0x9e620020u;   // scvtf d0, x1
+  const uint32_t fcvtzs_x0_d1 = 0x9e780020u;  // fcvtzs x0, d1
+  const uint32_t fcvtzs_x0_d0 = 0x9e780000u;  // fcvtzs x0, d0
+  const uint32_t fadd_d0 = 0x1e612800u;       // fadd d0, d0, d1
+  const uint32_t ldr_x0_x1 = 0xf9400020u;     // ldr x0, [x1]
+  const Arm64AbiVariant sw = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+  const Case cases[] = {
+      {{ldr_d0_x1, enc_ret()}, sw, nullptr, HEX_ERR_UNSUPPORTED, nullptr},
+      {{scvtf_d0_x1, enc_ret()}, sw, nullptr, HEX_ERR_UNSUPPORTED, nullptr},
+      {{fcvtzs_x0_d1, enc_ret()}, sw, nullptr, HEX_ERR_UNSUPPORTED, nullptr},
+      {{ldr_d0_x1, enc_ret()}, sw, "double", HEX_OK, "double "},
+      {{fcvtzs_x0_d1, enc_ret()}, sw, "int64_t", HEX_OK, "int64_t "},
+      {{ldr_d0_x1, enc_ret()}, Arm64AbiVariant::DARWIN_ARM64, nullptr, HEX_OK, "double "},
+      {{fcvtzs_x0_d1, enc_ret()}, Arm64AbiVariant::AAPCS64, nullptr, HEX_OK, "int64_t "},
+      {{fcvtzs_x0_d0, enc_ret()}, sw, nullptr, HEX_OK, "int64_t "},
+      {{fadd_d0, enc_ret()}, sw, nullptr, HEX_OK, "double "},
+      {{ldr_x0_x1, enc_ret()}, sw, nullptr, HEX_OK, "int64_t "},
+  };
+  for (const Case& c : cases) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::UserDecompileContext uctx{};
+    IrV2Inputs in{};
+    in.words = c.words;
+    in.word_count = 2u;
+    in.base_addr = kBase;
+    in.abi_variant = c.abi;
+    if (c.decl) {
+      CHECK(uctx.set_func("f", 1u, c.decl, static_cast<uint32_t>(std::strlen(c.decl))) == HEX_OK);
+      in.user_ctx = &uctx;
+    }
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (st != c.want) {
+      std::fprintf(stderr, "swift passthrough case %08x: got %d want %d\n", c.words[0],
+                   static_cast<int>(st), static_cast<int>(c.want));
+    }
+    CHECK(st == c.want);
+    if (c.want == HEX_OK) {
+      CHECK(res.validate.ok && res.text != nullptr);
+      CHECK(str_contains(res.text, res.text_len, c.text));
+      CHECK(str_contains(res.text, res.text_len, "return "));
+    } else {
+      // The ret_abi_ambiguous refusal (ir_decompile.cpp), not a decode/SSA
+      // failure; the declared and non-Swift controls above use the same words.
+      CHECK(res.failed_stage == IRV2_VALIDATE);
+      CHECK(res.loss_flags == HEX_DECOMP_LOSS_UNSUPPORTED_INSN);
+    }
+  }
+}
+
 static void test_forwarded_v0_with_hi_piece_returns_this() {
   // C++ `if (p->x) release(p->x); return this;` (corpus idx 225). V0 and V1
   // at RET only forward their entry values or the opaque call's clobbers
@@ -2842,6 +2910,7 @@ int main() {
   test_explicit_ret_bank_fp_and_mismatch_guards();
   test_return_bank_independent_of_epilogue_layout();
   test_swift_fp_return_with_unchanged_x0_is_consistent();
+  test_swift_passthrough_arg_with_other_bank_result();
   test_forwarded_v0_with_hi_piece_returns_this();
   test_direct_gp_use_resolves_opaque_join();
   test_t1_resolves_gp_join_with_compare_only_d0();
