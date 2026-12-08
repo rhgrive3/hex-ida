@@ -2293,54 +2293,72 @@ int main(void) {
 
 
 static void test_deep_call_free_and_deep_call_expr_chains() {
-  using namespace hex::decompiler;
-  // Regression for PRRT_kwDOTzQT387BFACx:
-  // A call-free 100-deep left-associative addition chain must NOT trip
-  // CallExternSet::kMaxDepth (64) and fail with declaration_conflict.
-  auto run_chain = [](bool embed_call_at_leaf) {
-    hex::BumpArena arena;
-    static uint8_t mem[1u << 20];
-    arena.init_fixed(mem, sizeof(mem));
-    CAstBuilder b;
-    b.init(&arena);
-
-    CExpr* cur = b.make_var(arena.intern("a1", 2u), CType::i(64u), 0x1000u, 0u);
+  // #10014: a printable 100-deep expression, with or without a deep call,
+  // must succeed. A 140-deep non-elidable expression must fail closed.
+  auto run_chain = [](bool embed_call_at_leaf, uint32_t depth, bool expected_ok) {
+    static uint8_t mem[1024u * 1024u];
+    hex::Arena arena;
+    init_arena(mem, sizeof(mem), arena);
+    CAstBuilder b(&arena);
+    const auto ty = CType::u(64u);
+    CExpr* cur = b.make_var("a1", ty);
+    assert(cur);
     if (embed_call_at_leaf) {
-      CExpr* callee = b.make_call(arena.intern("sub_deep", 8u), nullptr, 0u, CType::i(64u), 0x1000u, 0u);
-      cur = b.make_binary(CBIN_ADD, callee, cur, CType::i(64u), 0x1000u, 0u);
+      CExpr* callee = b.make_call("sub_deep", nullptr, 0u, ty);
+      assert(callee);
+      cur = b.make_binary(CBIN_ADD, callee, cur, ty);
+      assert(cur);
     }
-    for (uint32_t i = 0u; i < 100u; ++i) {
-      CExpr* one = b.make_const_int(1u, CType::i(64u), 0x1000u, 0u);
-      cur = b.make_binary(CBIN_ADD, cur, one, CType::i(64u), 0x1000u, 0u);
+    for (uint32_t i = 0u; i < depth; ++i) {
+      CExpr* one = b.make_const_int(1u, ty);
+      assert(one);
+      cur = b.make_binary(CBIN_ADD, cur, one, ty);
+      assert(cur);
     }
-    CStmt* ret_s = b.make_return(cur, 0x1004u, 0u);
-    CStmt* body = b.make_block(&ret_s, 1u, 0x1000u, 0u);
-
+    CStmt* ret_s = b.make_return(cur);
+    assert(ret_s);
+    CStmt* body = b.make_block(&ret_s, 1u);
+    assert(body);
+    CDecl param = b.make_decl("a1", ty, nullptr, {}, 0u, 0u, true);
     CFuncAst fn{};
-    fn.name = arena.intern("f_deep", 6u);
-    fn.ret_type = CType::i(64u);
-    static CVarDecl param{};
-    param.name = arena.intern("a1", 2u);
-    param.type = CType::i(64u);
+    fn.name = "f_deep";
+    fn.ret_type = ty;
     fn.params = &param;
     fn.param_count = 1u;
     fn.body = body;
-
-    CPrintOptions opts{};
-    opts.emit_extern_decls = true;
-    opts.strict_recompilation = true;
-    CPrinter printer;
-    CPrintResult res = printer.print(fn, opts, arena);
-    assert(res.ok && !res.declaration_conflict);
-    if (embed_call_at_leaf) {
-      assert(contains(res.text, "sub_deep"));
-      assert(contains(res.text, "extern "));
-    } else {
-      assert(!contains(res.text, "extern "));
+    for (bool strict : {false, true}) {
+      CPrinterOptions opts{};
+      opts.emit_stdint_header = true;
+      opts.strict_int_to_ptr = strict;
+      const auto out = print_c_function(arena, fn, opts);
+      assert(out.ok == expected_ok);
+      if (!expected_ok) {
+        assert(out.declaration_conflict && out.text == nullptr);
+        const auto standalone = print_c_expr(arena, cur, opts);
+        assert(!standalone.ok && standalone.text == nullptr);
+        continue;
+      }
+      assert(!out.truncated && !out.declaration_conflict);
+      assert(!contains(out.text, "/*...*/"));
+      assert(check_c_syntax_gnu11(out.text));
+      std::string tu = out.text;
+      if (embed_call_at_leaf) {
+        assert(contains(out.text, "extern uint64_t sub_deep();"));
+        tu += "\nuint64_t sub_deep(void) { return 7; }\n";
+      } else {
+        assert(!contains(out.text, "extern "));
+      }
+      tu += "\nint main(void) { return f_deep(3) == ";
+      tu += std::to_string(3u + depth + (embed_call_at_leaf ? 7u : 0u));
+      tu += " ? 0 : 1; }\n";
+      assert(compile_and_run_c_cc("clang", tu));
+      assert(compile_and_run_c_cc("gcc", tu));
     }
   };
-  run_chain(false);
-  run_chain(true);
+  for (bool call : {false, true}) {
+    run_chain(call, 100u, true);
+    run_chain(call, 140u, false);
+  }
 }
 
 int main() {

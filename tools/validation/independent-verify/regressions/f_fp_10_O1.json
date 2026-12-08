@@ -1,0 +1,140 @@
+{
+ "id": "f_fp_10@O1",
+ "function": "f_fp_10",
+ "opt": "O1",
+ "category": "fp",
+ "proto": {
+  "ret": "f32",
+  "params": [
+   "f32",
+   "f32"
+  ],
+  "name": "f_fp_10"
+ },
+ "decompileLoss": 0,
+ "diffKinds": [
+  "return-value"
+ ],
+ "originalSource": "#include <stdint.h>\n#include <stddef.h>\nfloat f_fp_10(float a, float b) {\n  return (a * b + 2147483648.0f) / (b - a) - a;\n}\n",
+ "status": "open-defect",
+ "source": "#include <stdint.h>\n#include <stddef.h>\nfloat f_fp_10(float a, float b) {\n  return (a * b + 2147483648.0f) / (b - a);\n}\n",
+ "sourceReduction": {
+  "from": 124,
+  "to": 120,
+  "candidatesTried": 4
+ },
+ "frozenDecompilation": "#include <stdint.h>\n#include <math.h>\nfloat f_fp_10(float fa1, float fa2)\n{\n    return fmaf(fa1, fa2, 0x4F0000004F000000) / (fa2 - fa1);\n}\n",
+ "inputReduction": {
+  "reproduced": true,
+  "rounds": 11,
+  "start": 630.0,
+  "end": 2.8125,
+  "oracleRuns": 17
+ },
+ "minimized": true,
+ "inputs": {
+  "args": [
+   {
+    "type": "f32",
+    "reg": "v0",
+    "value": "0x0"
+   },
+   {
+    "type": "f32",
+    "reg": "v1",
+    "value": "0x10000000"
+   }
+  ],
+  "x": [
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x6694595baf1e21a7",
+   "0xb2ed83a9447429ea"
+  ],
+  "v": [
+   "0x0",
+   "0x10000000",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0"
+  ],
+  "nzcv": "0x0",
+  "arenaSeed": 104732,
+  "zeroArena": true
+ },
+ "expected": {
+  "term": "return",
+  "ret.v0": "0x7e800000",
+  "calls.count": "0x0",
+  "abi.callee_saved": "ok"
+ },
+ "actual": {
+  "term": "return",
+  "ret.v0": "0x7f800000",
+  "calls.count": "0x0",
+  "abi.callee_saved": "ok"
+ },
+ "diffs": [
+  {
+   "kind": "return-value",
+   "key": "ret.v0",
+   "expected": "0x7e800000",
+   "actual": "0x7f800000"
+  }
+ ],
+ "wasmSha256": "5c7d3c7abcedb70487e554e64d987eea12d978809c55054fd4c4c85cf27444bc"
+}

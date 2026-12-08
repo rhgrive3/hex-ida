@@ -69,6 +69,25 @@ export function checkNeeds(needs = [], repoRoot = DEFAULT_ROOT) {
         clangAvailable = !r.error && r.status === 0;
       }
       if (!clangAvailable) return { ok: false, reason: 'SKIP[needs:clang]' };
+    } else if (need === 'independent-verify-toolchain') {
+      const cwd = path.join(repoRoot, 'tools/validation/independent-verify');
+      if (!fs.existsSync(cwd)) throw new Error('Independent verifier directory missing: ' + cwd);
+      const probe = spawnSync('python3', [
+        '-B', '-c',
+        'import sys; from iv.selftest import _missing_tools; sys.exit(3 if _missing_tools() else 0)',
+      ], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 10_000,
+        maxBuffer: 64 * 1024,
+      });
+      if (probe.error?.code === 'ENOENT' || probe.status === 3) {
+        return { ok: false, reason: 'SKIP[needs:independent-verify-toolchain]' };
+      }
+      if (probe.error || probe.status !== 0) {
+        throw new Error('Independent verifier preflight failed: ' +
+          (probe.error?.message || probe.stderr?.trim() || probe.status));
+      }
     } else if (need === 'playwright') {
       if (!fs.existsSync(path.join(repoRoot, 'node_modules/playwright'))) {
         return { ok: false, reason: 'SKIP[needs:playwright]' };
@@ -399,7 +418,12 @@ export async function runRegistry({
 
   // The unbatched path: exactly what every entry went through before batching.
   const runOne = async (entry) => {
-    const needCheck = checkNeeds(entry.needs || [], repoRoot);
+    let needCheck;
+    try {
+      needCheck = checkNeeds(entry.needs || [], repoRoot);
+    } catch (error) {
+      return finish(entry, { status: 'failed', reason: String(error) });
+    }
     let detail;
     if (entry.knownFailing && isKnownFailingExpired(entry.knownFailing, now) && dryRun) {
       detail = { status: 'expired-known-failing', expires: entry.knownFailing.expires || '(missing)' };
@@ -497,9 +521,13 @@ export async function runRegistry({
   // Units of pool work: one entry, or a chunk of batch-eligible entries.
   const pathCounts = new Map();
   for (const e of parallelEntries) pathCounts.set(e.path, (pathCounts.get(e.path) || 0) + 1);
-  const eligible = (e) => batch && !dryRun && e.runner === 'node-test' && !e.knownFailing && !e.serial
-    && pathCounts.get(e.path) === 1 && checkNeeds(e.needs || [], repoRoot).ok
-    && (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) <= BATCH_MAX_ENTRY_MS;
+  const eligible = (e) => {
+    if (!batch || dryRun || e.runner !== 'node-test' || e.knownFailing || e.serial
+        || pathCounts.get(e.path) !== 1
+        || (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) > BATCH_MAX_ENTRY_MS) return false;
+    // Let runOne report preflight errors without aborting the whole registry.
+    try { return checkNeeds(e.needs || [], repoRoot).ok; } catch { return false; }
+  };
   const units = []; // { indices, weight }
   const candidates = [];
   parallelEntries.forEach((e, i) => { if (eligible(e)) candidates.push(i); else units.push({ indices: [i], weight: weightOf(e) }); });

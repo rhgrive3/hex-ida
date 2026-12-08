@@ -482,17 +482,21 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
   }
 }
 
-static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
+static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
+                                     hex::Vec<const CExpr*>& stack, const CFuncAst& func,
                                      const CExpr* root, uint32_t /*depth*/, bool cast_targets_only) {
   if (!root || set.incomplete) return;
   // Iterative worklist bounded by ExprVisitGuard::kMaxSteps so deep call-free
   // expression chains (e.g. long left-associative arithmetic) do not trip a
   // shallow recursion-depth cap and falsely fail with declaration_conflict.
-  const CExpr* stack[ExprVisitGuard::kMaxSteps];
-  uint32_t sp = 0u;
-  stack[sp++] = root;
-  while (sp > 0u && !set.incomplete) {
-    const CExpr* e = stack[--sp];
+  // #10014 (PRRT_kwDOTzQT387BGX1X): a single leaf formerly consumed
+  // 512 KiB of native stack. Reuse a grow-on-demand, arena-scoped worklist.
+  // See test_deep_call_free_and_deep_call_expr_chains.
+  stack.clear();
+  if (!stack.push_back(root)) { set.incomplete = true; return; }
+  while (!stack.empty() && !set.incomplete) {
+    const CExpr* e = stack.back();
+    stack.pop_back();
     if (!e) continue;
     if (!guard.enter(e)) {
       if (guard.steps > ExprVisitGuard::kMaxSteps) set.incomplete = true;
@@ -516,8 +520,9 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, 
     }
     auto push_child = [&](const CExpr* child) {
       if (!child || set.incomplete) return;
-      if (sp >= ExprVisitGuard::kMaxSteps) { set.incomplete = true; return; }
-      stack[sp++] = child;
+      if (stack.size() >= ExprVisitGuard::kMaxSteps || !stack.push_back(child)) {
+        set.incomplete = true;
+      }
     };
     for (uint32_t i = e->args ? e->arg_count : 0u; i > 0u; --i) {
       push_child(e->args[i - 1u]);
@@ -528,20 +533,21 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, 
   }
 }
 
-static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
+static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard,
+                                     hex::Vec<const CExpr*>& stack, const CFuncAst& func,
                                      const CStmt* s, uint32_t depth, bool cast_targets_only) {
   if (!s || set.incomplete) return;
   if (depth >= CallExternSet::kMaxDepth) { set.incomplete = true; return; }
-  collect_call_extern_expr(set, guard, func, s->cond, 0u, cast_targets_only);
-  collect_call_extern_expr(set, guard, func, s->expr, 0u, cast_targets_only);
-  collect_call_extern_expr(set, guard, func, s->rhs, 0u, cast_targets_only);
+  collect_call_extern_expr(set, guard, stack, func, s->cond, 0u, cast_targets_only);
+  collect_call_extern_expr(set, guard, stack, func, s->expr, 0u, cast_targets_only);
+  collect_call_extern_expr(set, guard, stack, func, s->rhs, 0u, cast_targets_only);
   for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) {
-    collect_call_extern_stmt(set, guard, func, s->stmts[i], depth + 1u, cast_targets_only);
+    collect_call_extern_stmt(set, guard, stack, func, s->stmts[i], depth + 1u, cast_targets_only);
   }
-  collect_call_extern_stmt(set, guard, func, s->body, depth + 1u, cast_targets_only);
-  collect_call_extern_stmt(set, guard, func, s->else_body, depth + 1u, cast_targets_only);
+  collect_call_extern_stmt(set, guard, stack, func, s->body, depth + 1u, cast_targets_only);
+  collect_call_extern_stmt(set, guard, stack, func, s->else_body, depth + 1u, cast_targets_only);
   for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) {
-    collect_call_extern_stmt(set, guard, func, s->cases[i].body, depth + 1u, cast_targets_only);
+    collect_call_extern_stmt(set, guard, stack, func, s->cases[i].body, depth + 1u, cast_targets_only);
   }
 }
 
@@ -1780,18 +1786,24 @@ class CPrinter {
     // Collect cast-call targets first so many distinct direct callees cannot
     // exhaust CallExternSet::kCap and drop a cast target's declaration.
     {
-      ExprVisitGuard cast_guard;
-      for (uint32_t i = 0u; opts_.emit_decls_at_top && func.locals && i < func.local_count; ++i) {
-        collect_call_extern_expr(set, cast_guard, func, func.locals[i].init, 0u, true);
+      // Only the worklist allocates here: declarations refer to the AST.
+      // Release scratch space before allocating output text or line maps.
+      hex::ArenaScope scratch(arena_);
+      hex::Vec<const CExpr*> stack(&arena_);
+      {
+        ExprVisitGuard cast_guard;
+        for (uint32_t i = 0u; opts_.emit_decls_at_top && func.locals && i < func.local_count; ++i) {
+          collect_call_extern_expr(set, cast_guard, stack, func, func.locals[i].init, 0u, true);
+        }
+        collect_call_extern_stmt(set, cast_guard, stack, func, func.body, 0u, true);
       }
-      collect_call_extern_stmt(set, cast_guard, func, func.body, 0u, true);
-    }
-    {
-      ExprVisitGuard direct_guard;
-      for (uint32_t i = 0u; opts_.emit_decls_at_top && func.locals && i < func.local_count; ++i) {
-        collect_call_extern_expr(set, direct_guard, func, func.locals[i].init, 0u, false);
+      {
+        ExprVisitGuard direct_guard;
+        for (uint32_t i = 0u; opts_.emit_decls_at_top && func.locals && i < func.local_count; ++i) {
+          collect_call_extern_expr(set, direct_guard, stack, func, func.locals[i].init, 0u, false);
+        }
+        collect_call_extern_stmt(set, direct_guard, stack, func, func.body, 0u, false);
       }
-      collect_call_extern_stmt(set, direct_guard, func, func.body, 0u, false);
     }
     if (set.incomplete) { declaration_conflict_ = true; return; }
     call_decls_ = &set;
@@ -2388,7 +2400,11 @@ class CPrinter {
       return;
     }
     if (depth >= kMaxPrintDepth) {
-      emit_c("/*...*/");
+      // #10014 (PRRT_kwDOTzQT387BGZvT): 140 nested additions formerly
+      // yielded success with a missing operand. Reject incomplete C.
+      // See test_deep_call_free_and_deep_call_expr_chains.
+      declaration_conflict_ = true;
+      truncated_ = true;
       return;
     }
 
@@ -2715,8 +2731,8 @@ class CPrinter {
   void emit_stmt(const CStmt* s, uint32_t indent, uint32_t depth, bool trailing_in_block = true) {
     if (!s || oom_ || truncated_) return;
     if (depth >= kMaxPrintDepth) {
-      emit_indent(indent);
-      emit_c("/* depth limit */\n");
+      declaration_conflict_ = true;
+      truncated_ = true;
       return;
     }
 
@@ -2936,11 +2952,8 @@ class CPrinter {
   void emit_else_if_chain(const CStmt* s, uint32_t indent, uint32_t depth) {
     if (!s || oom_ || truncated_) return;
     if (depth >= kMaxPrintDepth) {
-      emit_c("{\n");
-      emit_indent(indent + 1u);
-      emit_c("/* depth limit */\n");
-      emit_indent(indent);
-      emit_c("}\n");
+      declaration_conflict_ = true;
+      truncated_ = true;
       return;
     }
     emit_c("if (");
