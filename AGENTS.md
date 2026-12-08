@@ -48,18 +48,22 @@ agent. Do not delete or weaken this file to make a task easier.
 
 ## Generated outputs and concurrent work
 
-- Ordinary source PRs must not commit generated artifacts; build ephemeral
-  projections for tests. Follow tools/validation/generated-output-policy.mjs
-  for the complete current ownership rules.
+- Ordinary source PRs must not commit train-only generated artifacts; build
+  ephemeral train projections for tests. Live-synced generated docs
+  `docs/generated/facts.json` and `docs/generated/FACTS.md` are permitted in
+  source PRs, subject to the existing `gen-facts.mjs --check` integrity gate.
+  Follow tools/validation/generated-output-policy.mjs for the complete
+  current ownership rules.
 - Canonical WASM, JS wrappers, userscript, MANIFEST and generated facts must
   come from the trusted generator, never hand edits. Prefer the single
   post-main generated-train publisher once configured and verified; do not
   regenerate/push them independently from multiple agents. Until it is
   active, use the existing designated integration owner and separate
-  generated-only PR; never pretend automatic publication is active.
+  generated-only PR for train-only artifacts; live-synced docs follow their
+  existing policy. Never pretend automatic publication is active.
 - Do not bypass branch protection or required checks, force-push another
-  agent's branch, overwrite concurrent fixes, or combine generated artifacts
-  with source changes. Reconcile the actual current main and candidate merge
+  agent's branch, overwrite concurrent fixes, or combine train-only generated
+  artifacts with source changes. Reconcile the actual current main and candidate merge
   tree; use expected-head protection. Do not push empty commits just to
   trigger CI.
 
@@ -74,7 +78,9 @@ claim any check ran unless there is evidence. Report exact commit SHA,
 changed paths, test commands/results, comparison data and all remaining
 blockers. An old green CI run, queued/skipped check, draft PR, partial test
 run or source merge alone is not completion. When authorized to merge, use
-normal protected PR admission and verify live main and the active runtime.
+normal protected PR admission and verify live `main`. Verify active runtime
+identity when completion depends on deployed or in-memory code (Engineering
+Process Guardrails §3.3).
 Do not stop at a plan or delegate unfinished work back to the user when the
 available tools permit completing it.
 
