@@ -47,7 +47,7 @@ class Program:
     extern_ptr_regs: dict = field(default_factory=dict)
     # Common immutable image intervals, shared across the proof sides.
     protected_ro: tuple = ()
-    strict_memory: bool = False  # proof mode: never narrow the original domain via model limitations
+    strict_memory: bool = True  # default proof mode; non-strict diagnostics must opt in explicitly
 
     def word(self, pc):
         return self.code.get(pc)
@@ -197,7 +197,11 @@ class Executor:
                 b = st.stack.get(a + k)
                 if b is None:
                     st.fresh += 1
-                    b = z3.BitVec(f"{self.tag}_ustack_{a + k:x}_{st.fresh}", 8)
+                    # A private initial byte is stable across reads and sibling
+                    # paths, independent of their first-read order. Keep the
+                    # executor tag so separate proof sides do not share it.
+                    b = z3.BitVec(f"{self.tag}_ustack_{a + k:x}", 8)
+                    st.stack[a + k] = b
                 out.append(b)
             else:
                 ak = z3.simplify(a + k)
