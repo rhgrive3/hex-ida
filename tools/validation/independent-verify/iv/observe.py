@@ -29,6 +29,20 @@ def is_nan(bits: int, width: int) -> bool:
     return False
 
 
+def nan_sign_quiet_mask(width: int) -> int:
+    """Bits which cannot change under the NaN-payload-only allowance."""
+    if width == 32:
+        return 0x80400000
+    if width == 64:
+        return 0x8008000000000000
+    raise ValueError(f"unsupported NaN width: {width}")
+
+
+def same_nan_payload_class(a: int, b: int, width: int) -> bool:
+    return (is_nan(a, width) and is_nan(b, width)
+            and ((a ^ b) & nan_sign_quiet_mask(width)) == 0)
+
+
 def observe(res, subject, in_regs=None) -> dict:
     o = {}
     if res.status != 0:
@@ -88,7 +102,7 @@ def compare(expected: dict, actual: dict, masked=frozenset(), subject=None):
             continue
         kind = _kind(k)
         if kind == "return-value" and is_fp and e is not _ABSENT and a is not _ABSENT \
-                and is_nan(e & ((1 << width) - 1), width) and is_nan(a & ((1 << width) - 1), width):
+                and same_nan_payload_class(e, a, width):
             kind = "fp-nan-payload"
         if kind == "memory" and e is not _ABSENT and a is not _ABSENT:
             first = next(i for i in range(len(e)) if e[i] != a[i])

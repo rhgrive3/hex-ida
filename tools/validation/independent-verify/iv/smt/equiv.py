@@ -30,6 +30,7 @@ import time
 import z3
 
 from .. import abi
+from ..observe import nan_sign_quiet_mask
 from .. import toolchain as tc
 from ..elf import read_elf
 from . import replay, symex
@@ -139,8 +140,8 @@ def _establish_common_domain(sol, orig, dec):
     coverage = query(od, z3.Not(dd))
     if coverage != z3.unsat:
         return "path-domain-difference" if coverage == z3.sat else "path-domain-unknown"
-    # Retain the control-path completeness check even for the reverse side;
-    # compare under each side's own valid domain, not their intersection.
+    # Retain the reverse control-path completeness check. After proving
+    # od implies dd, their intersection below is exactly the original domain.
     reverse = query(dd, z3.Not(oc))
     if reverse != z3.unsat:
         return "path-domain-difference" if reverse == z3.sat else "path-domain-unknown"
@@ -148,6 +149,14 @@ def _establish_common_domain(sol, orig, dec):
     # needed once original-domain coverage has been established.
     sol.add(od, dd)
     return None
+
+
+def _fp_return_equal(a, b, width):
+    from .a64 import fp_is_nan_bits
+    # PR #10025: payload-only allowance must not erase sign or quiet/sNaN.
+    mask = z3.BitVecVal(nan_sign_quiet_mask(width), width)
+    return z3.Or(a == b, z3.And(fp_is_nan_bits(a, width), fp_is_nan_bits(b, width),
+                                ((a ^ b) & mask) == 0))
 
 
 def _ret_obs(st, proto):
@@ -172,6 +181,7 @@ def check(subject, po, pd, validated_classes, timeout_s=20, max_visits=70, max_s
                                               "deterministic-externals", "ro-images-at-link-contents",
                                               "pointer-arguments-in-mapped-arena",
                                               "symbolic-memory-disjoint-from-immutable-images",
+                                              "fp-return-nan-payload-only-same-sign-and-quiet-bit",
                                               "no-alignment-faults", "store-exclusive-succeeds",
                                               "single-threaded"]}
     shared = _shared_abi_constraints(subject)
@@ -227,8 +237,7 @@ def check(subject, po, pd, validated_classes, timeout_s=20, max_visits=70, max_s
     for a, b in zip(ro, rd):
         if proto.ret in ("f32", "f64"):
             w = 32 if proto.ret == "f32" else 64
-            from .a64 import fp_is_nan_bits
-            diffs.append(z3.Not(z3.Or(a == b, z3.And(fp_is_nan_bits(a, w), fp_is_nan_bits(b, w)))))
+            diffs.append(z3.Not(_fp_return_equal(a, b, w)))
         else:
             diffs.append(a != b)
         labels.append("return-value")

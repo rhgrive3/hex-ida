@@ -181,11 +181,11 @@ class Executor:
         last = a + nbytes - 1
         constraints = [z3.Or(z3.ULT(last, bv(start, 64)), z3.UGE(a, bv(end, 64)))
                        for start, end in self.p.protected_ro]
-        if self.p.strict_memory:
-            if constraints and self.feasible(st.cond + st.assumptions + [z3.Not(z3.And(*constraints))]):
-                raise Unsupported(0, "symbolic access may alias an immutable image")
-        else:
-            st.assumptions.extend(constraints)
+        # PR #10025: a symbolic readonly-table index must never disappear
+        # from both proof domains. Even non-strict executor clients cannot
+        # model such a read/write as ordinary heap or assume it away.
+        if constraints and self.feasible(st.cond + st.assumptions + [z3.Not(z3.And(*constraints))]):
+            raise Unsupported(0, "symbolic access may alias an immutable image")
 
     def load(self, st, addr, nbytes):
         kind, a = self._region(st, addr, nbytes)
@@ -666,8 +666,6 @@ def exec_insn(ex: Executor, st: State, w: int):
         elif opc == 2 and W == 64:
             hi = z3.Extract(63, 32, a)
             lo = z3.Extract(31, 0, a)
-            r = z3.Concat(*[z3.Extract(8 * k + 7, 8 * k, hi) for k in range(4)],
-                          *[z3.Extract(8 * k + 7, 8 * k, lo) for k in range(4)])
             # REV32: reverse bytes within each word: word order preserved
             r = z3.Concat(z3.Concat(*[z3.Extract(8 * k + 7, 8 * k, hi) for k in range(4)]),
                           z3.Concat(*[z3.Extract(8 * k + 7, 8 * k, lo) for k in range(4)]))
