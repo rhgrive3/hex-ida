@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { validateQualityReport } from './validate-report.mjs';
+import { validateReportEnvelope } from './validate-report-core.mjs';
 import { CORPUS_MEASUREMENT_VERSION as version } from './measure.mjs';
 
 const sha = 'a'.repeat(40), hash = 'b'.repeat(64);
@@ -53,6 +54,14 @@ assert.doesNotThrow(() => validate({
     row.emptyOutputCount = row.successCount;
   }
   assert.doesNotThrow(() => validate(successfulButEmpty));
+}
+{
+  const legacy = {schemaVersion:1,commitSha:sha,corpusSha256:hash,totalFunctions:4,overall:{total:4,statusCounts:{0:1,4:3}}};
+  assert.doesNotThrow(() => validateReportEnvelope(legacy,manifest,sha));
+  assert.throws(() => validate(legacy), /unexpected measurement version/);
+  for (const value of [null, 'c'.repeat(64)]) {
+    assert.throws(() => validateReportEnvelope({...legacy,corpusSha256:value},manifest,sha), /corpus hash/);
+  }
 }
 for (const [name, mutate] of [
   ['stale report', r => {r.commitSha = 'c'.repeat(40);}],

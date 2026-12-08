@@ -2,26 +2,16 @@ import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { CORPUS_MEASUREMENT_VERSION } from './measure.mjs';
 
-const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-const count = value => Number.isSafeInteger(value) && value >= 0;
+import { count, record, integerKey, fail, validateReportEnvelope } from './validate-report-core.mjs';
 const rate = (part, total) => total === 0 ? 0 : Number((part / total).toFixed(6));
-const integerKey = /^(0|[1-9][0-9]*)$/;
 const additive = [
   'total', 'successCount', 'emptyOutputCount', 'clangCheckedCount', 'clangPassCount',
   'totalBytes', 'undeclaredNames', 'emptyBlocks',
 ];
 
 export function validateQualityReport(report, manifest, expectedSha) {
-  const fail = detail => { throw new Error('G-RECOMPILE report validation failed: ' + detail); };
-  if (!record(manifest) || !record(report) || report.schemaVersion !== 1 ||
-      report.measurementVersion !== CORPUS_MEASUREMENT_VERSION ||
-      !/^[a-f0-9]{40}$/.test(expectedSha ?? '') || report.commitSha !== expectedSha ||
-      !/^[a-f0-9]{64}$/.test(manifest.corpusSha256 ?? '') ||
-      report.corpusSha256 !== manifest.corpusSha256 ||
-      !count(manifest.actualCount) || manifest.actualCount === 0 ||
-      report.totalFunctions !== manifest.actualCount) {
-    fail('expected the requested SHA, corpus hash, measurement version and complete function count');
-  }
+  validateReportEnvelope(report, manifest, expectedSha);
+  if (report.measurementVersion !== CORPUS_MEASUREMENT_VERSION) fail('unexpected measurement version');
   if (!record(manifest.strataCounts) || !record(report.byStratum)) fail('missing strata');
   const expected = Object.entries(manifest.strataCounts);
   if (expected.some(([, size]) => !count(size)) ||

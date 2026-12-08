@@ -226,8 +226,17 @@ test('production image consumers use immutable proof selection and keep host fal
   assert.match(pub,/prove-production\.sh/);
   const publisher = pub.slice(0,pub.indexOf('\n  build-shadow:'));
   assert.match(publisher,/actions\/cache\/save@[a-f0-9]{40}\b/);
-  for (const match of publisher.matchAll(/uses: (\S+)/g)) assert.match(match[1],/@[a-f0-9]{40}$/);
+  for (const match of pub.matchAll(/uses: (\S+)/g)) assert.match(match[1],/@[a-f0-9]{40}$/);
   assert.ok(pub.indexOf('prove-production.sh')<pub.indexOf('Publish immutable candidate'));
+  const push = pub.slice(pub.indexOf('  push:'),pub.indexOf('  pull_request:'));
+  const pr = pub.slice(pub.indexOf('  pull_request:'),pub.indexOf('  workflow_dispatch:'));
+  assert.match(push,/branches:\n      - main\n/);
+  assert.doesNotMatch(push,/ci\/optimize/);
+  assert.equal(push.slice(push.indexOf('    paths:')).trim(),pr.slice(pr.indexOf('    paths:')).trim());
+  assert.match(publisher,/if: github\.ref == 'refs\/heads\/main' && github\.event_name != 'pull_request'/);
+  const shadow=pub.slice(pub.indexOf('\n  build-shadow:'));
+  assert.match(shadow,/github\.event\.pull_request\.head\.sha \|\| github\.sha/);
+  assert.doesNotMatch(pub,/if: always\(\)/);
   const selector=read('tools/ci/toolchains/select-production.sh');
   assert.match(selector,/attempts\/\$attempt/);
   assert.match(selector,/production-proof\.json/);
@@ -301,6 +310,20 @@ if(process.argv.includes("--corpus")) {
 }
 `;
     const legacy=meterBody(`fs.writeFileSync(process.argv[process.argv.indexOf("--out")+1], ${JSON.stringify(reportFixture)});`);
+    // The historical target must not supply the validator. Store the exact
+    // workflow's validator in Git, then delete it from the working tree.
+    const git=(...args)=>{
+      const result=spawnSync('git',args,{cwd:root,encoding:'utf8'});
+      assert.equal(result.status,0,result.stderr);
+      return result.stdout.trim();
+    };
+    git('init','-q');
+    const corePath=path.join(root,'tools/decompiler/quality/validate-report-core.mjs');
+    fs.copyFileSync(new URL('../../tools/decompiler/quality/validate-report-core.mjs',import.meta.url),corePath);
+    git('add','tools/decompiler/quality/validate-report-core.mjs');
+    git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','workflow validator');
+    env.WORKFLOW_SHA=git('rev-parse','HEAD');
+    fs.rmSync(corePath);
     const run=(event='workflow_dispatch')=>spawnSync('bash',['-c',stub+body],{cwd:root,env:{...env,EVENT_NAME:event,HEX_CI_TOOLCHAIN_PROVIDER:'host'},encoding:'utf8'});
     fs.writeFileSync(meter,legacy);
     const old=run();

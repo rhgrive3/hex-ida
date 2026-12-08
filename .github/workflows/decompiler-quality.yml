@@ -125,7 +125,7 @@ jobs:
 
       - name: Restore read-only quality ccache (non-main-push)
         if: github.event_name != 'push' || github.ref != 'refs/heads/main'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/hex-toolchain-work/quality-ccache
           key: hex-ccache-quality-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'tools/decompiler/quality/**') }}
@@ -134,7 +134,7 @@ jobs:
 
       - name: Restore & warm quality ccache (main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/hex-toolchain-work/quality-ccache
           key: hex-ccache-quality-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'tools/decompiler/quality/**') }}
@@ -199,6 +199,7 @@ jobs:
         env:
           TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
           CXX: clang++-18
           CC: clang-18
           HEX_QUALITY_CLANG: clang-18
@@ -260,38 +261,12 @@ jobs:
           if [[ "$EVENT_NAME" != workflow_dispatch ]]; then
             node tools/decompiler/quality/validate-report.mjs "$HEAD_REPORT" "$TARGET_SHA" tools/decompiler/corpus/corpus-v1.sha256.json
           else
-          node --input-type=module - "$HEAD_REPORT" "$TARGET_SHA" <<'JS'
-          import fs from 'node:fs';
-          const [, , reportPath, expectedSha] = process.argv;
-          const fail = message => {
-            console.error(`G-RECOMPILE report validation failed: ${message}`);
-            process.exit(1);
-          };
-          let report, manifest;
-          try {
-            report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
-            manifest = JSON.parse(fs.readFileSync('tools/decompiler/corpus/corpus-v1.sha256.json', 'utf8'));
-          } catch (error) {
-            fail(error.message);
-          }
-          if (!report || !manifest || report.schemaVersion !== 1 ||
-              !/^[a-f0-9]{40}$/.test(expectedSha ?? '') ||
-              report.commitSha !== expectedSha ||
-              !/^[a-f0-9]{64}$/.test(manifest.corpusSha256 ?? '') ||
-              report.corpusSha256 !== manifest.corpusSha256 ||
-              !Number.isSafeInteger(manifest.actualCount) || manifest.actualCount <= 0 ||
-              report.totalFunctions !== manifest.actualCount) {
-            fail('expected the requested SHA, corpus hash and complete function count');
-          }
-          const counts = report.overall?.statusCounts;
-          if (report.overall?.total !== manifest.actualCount || !counts ||
-              typeof counts !== 'object' || Array.isArray(counts) ||
-              Object.entries(counts).some(([status, count]) =>
-                !/^(0|[1-9][0-9]*)$/.test(status) || !Number.isSafeInteger(count) || count < 0) ||
-              Object.values(counts).reduce((sum, count) => sum + count, 0) !== manifest.actualCount) {
-            fail('expected a terminal status for every measured function');
-          }
-          JS
+            # Use the exact workflow revision, never the historical target.
+            [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ ]]
+            validator_dir="$(mktemp -d "$RUNNER_TEMP/hex-quality-validator.XXXXXX")"
+            trap 'rm -rf -- "$validator_dir"' EXIT
+            git show "$WORKFLOW_SHA:tools/decompiler/quality/validate-report-core.mjs" > "$validator_dir/validate-report-core.mjs"
+            node "$validator_dir/validate-report-core.mjs" "$HEAD_REPORT" "$TARGET_SHA" tools/decompiler/corpus/corpus-v1.sha256.json
           fi
           "${toolchain[@]}" ccache --show-stats || true
 
