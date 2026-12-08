@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <initializer_list>
 
 #include "../include/hex_abi.hpp"
@@ -1990,7 +1991,7 @@ static void test_sound_prologue_fp_simd_str_shrinkwrap_and_darwin_variadic() {
     CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
-  // 2. sub sp, sp, #48; str x20, [sp, #16]; stp x29, x30, [sp, #32]; add x29, sp, #32.
+  // 2. Negative: sub sp, sp, #48; str x20, [sp, #16]; stp x29, x30, [sp, #32]; add x29, sp, #32.
   //    x20 is never reloaded, so its slot is not proven to be a callee save.
   //    An unwritten [sp, #0] does not exclude it either: a 16-byte stack
   //    aggregate may leave its first eight bytes unwritten (F-02). Both this
@@ -2576,7 +2577,10 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
     CHECK(b.table.count == 2u);
     CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
-    CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+    // C1-1: Under AAPCS64, prior `bl helper` clobbers x1..x7/v0..v7, so the cold call
+    // cannot overflow register banks and cannot take stack arguments. Darwin/Swift below
+    // still fail closed because anonymous variadic args start at [sp, #0].
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
     for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
       Built darwin;
       build_unproto(darwin, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
@@ -2708,10 +2712,16 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
         enc_ret(),                          // 10: ret
         enc_bl(16),                         // 11: cold: bl cold_noreturn
     };
-    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
-      Built b;
-      build_unproto(b, d_prog, sizeof(d_prog) / sizeof(d_prog[0]), true, variant);
-      CHECK(b.table.count == 2u && b.table.sites[1].unprototyped_stack_args_unknown);
+    {
+      Built b_darwin;
+      build_unproto(b_darwin, d_prog, sizeof(d_prog) / sizeof(d_prog[0]), true,
+                    Arm64AbiVariant::DARWIN_ARM64);
+      CHECK(b_darwin.table.count == 2u && b_darwin.table.sites[1].unprototyped_stack_args_unknown);
+      // C1-1: Under AAPCS64, prior `bl helper` clobbers x1..x7/v0..v7 so cold call cannot overflow.
+      Built b_aapcs;
+      build_unproto(b_aapcs, d_prog, sizeof(d_prog) / sizeof(d_prog[0]), true,
+                    Arm64AbiVariant::AAPCS64);
+      CHECK(b_aapcs.table.count == 2u && !b_aapcs.table.sites[1].unprototyped_stack_args_unknown);
     }
     // 7e. The stack address escapes through memory instead of a call argument.
     const uint32_t e_prog[] = {
@@ -4214,7 +4224,11 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
       CHECK(count_call_arg_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_PROLOGUE_CALLEE_SAVE) == 2u);
       CHECK(b.table.count == 2u);
       CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
-      CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+      if (variant == Arm64AbiVariant::DARWIN_ARM64) {
+        CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+      } else {
+        CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+      }
     }
   }
 
@@ -4245,7 +4259,11 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
       CHECK(count_call_arg_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_PROLOGUE_CALLEE_SAVE) == 2u);
       CHECK(b.table.count == 2u);
       CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
-      CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+      if (variant == Arm64AbiVariant::DARWIN_ARM64) {
+        CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+      } else {
+        CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+      }
     }
   }
 
@@ -4293,11 +4311,16 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
         enc_str_x_sp(8u, 0u),               // 12: str x8, [sp, #0] (dirties [sp, #0..7]!)
         enc_bl(64),                         // 13: bl cold_fn
     };
+    Built b_darwin;
+    build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b_darwin.table.count == 2u);
+    CHECK(!b_darwin.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b_darwin.table.sites[1].unprototyped_stack_args_unknown);
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
     CHECK(b.table.count == 2u);
     CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
-    CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
   }
 
   // [NEG-3] Direct escape of saved slot ([sp, #48] frame record and [sp, #32] x19 save):
@@ -4360,13 +4383,17 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
         enc_ret(),                          // 12
         enc_bl(64),                         // 13: cold: bl cold_fn
     };
+    Built b_darwin;
+    build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b_darwin.table.count == 2u);
+    CHECK(b_darwin.table.sites[1].unprototyped_stack_args_unknown);
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_FRAME_RECORD) == 0u);
     CHECK(count_call_arg_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_PROLOGUE_CALLEE_SAVE) == 0u);
     CHECK(b.table.count == 2u);
-    CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
   }
 
   // [NEG-13] The pointer and stack argument can alias in Darwin.
@@ -4451,11 +4478,16 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
         stlr_x8_sp,                         // 12: stlr x8, [sp] (OP_ATOMIC_STORE at [sp, #0..7]!)
         enc_bl(64),                         // 13: bl cold_fn
     };
+    Built b_darwin;
+    build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b_darwin.table.count == 2u);
+    CHECK(!b_darwin.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b_darwin.table.sites[1].unprototyped_stack_args_unknown);
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
     CHECK(b.table.count == 2u);
     CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
-    CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
   }
 
   // [NEG-8] Escaped [sp, #0] passed to preceding OP_CALL (add x0, sp, #0; bl init_arg_at_sp0):
@@ -4480,7 +4512,11 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
       build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
       CHECK(b.table.count == 2u);
       CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
-      CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+      if (variant == Arm64AbiVariant::DARWIN_ARM64) {
+        CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+      } else {
+        CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+      }
     }
   }
 
@@ -4503,10 +4539,14 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
         enc_ret(),                          // 12: ret
         enc_bl(64),                         // 13: cold: bl cold_vararg
     };
+    Built b_darwin;
+    build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b_darwin.table.count == 2u);
+    CHECK(b_darwin.table.sites[1].unprototyped_stack_args_unknown);
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
     CHECK(b.table.count == 2u);
-    CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
   }
 
   // [NEG-12] Non-SP-derived store to unrelated pointer [x21] when only [sp, #16] (>= 8) escapes:
@@ -4532,7 +4572,11 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
       build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
       CHECK(b.table.count == 2u);
       CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
-      CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+      if (variant == Arm64AbiVariant::DARWIN_ARM64) {
+        CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+      } else {
+        CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+      }
     }
   }
 }
@@ -5611,6 +5655,533 @@ static void test_track_b_f02_f03_f04_regressions() {
   }
 }
 
+
+static void test_pr_bbsvd_padded_saved_reg_stack_arg_and_control() {
+  // 1. Regression (MUST FAIL CLOSED): leading 8-byte padding at [sp, #0] +
+  //    `str x19, [sp, #8]` (saved register value without spill proof or post-call
+  //    reload) before an unprototyped call MUST NOT drop the stack argument.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),          // 0: sub sp, sp, #32
+        enc_str_x_sp(19u, 8u),    // 1: str x19, [sp, #8] (leading 8B padding at [sp, #0])
+        enc_bl(16),               // 2: bl opaque_vararg
+        enc_add_sp(32u),          // 3: add sp, sp, #32
+        enc_ret(),                // 4: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+    // End-to-end decompiler must also reject rather than emit a call dropping the stack arg.
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t bbsvd_out[2u * 1024u * 1024u];
+      static uint8_t bbsvd_scr[4u * 1024u * 1024u];
+      out_arena.init_fixed(bbsvd_out, sizeof(bbsvd_out));
+      scratch_arena.init_fixed(bbsvd_scr, sizeof(bbsvd_scr));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.name = "padded_x19_vararg";
+      in.name_len = 17u;
+      in.abi_variant = variant;
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_ERR_UNSUPPORTED);
+    }
+  }
+
+  // 2. Positive control A: normal callee-saved spill + epilogue restore at [sp, #8]
+  //    is proven IR_MEM_CALLEE_SPILL and treated as local.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),          // 0: sub sp, sp, #32
+        enc_str_x_sp(19u, 8u),    // 1: str x19, [sp, #8]
+        enc_bl(16),               // 2: bl opaque
+        enc_ldr_x_sp(19u, 8u),    // 3: ldr x19, [sp, #8]
+        enc_add_sp(32u),          // 4: add sp, sp, #32
+        enc_ret(),                // 5: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 1u);
+      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // 3. Positive control B: saved-value store not marked IR_MEM_CALLEE_SPILL (due to
+  //    non-spill entry use `ldr x19, [x19]`) but cleanly reloaded into x19 after the
+  //    call (L-after) is still proven local.
+  {
+    const uint32_t ldr_x19_x19 = 0xF9400000u | (19u << 5u) | 19u;
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),          // 0: sub sp, sp, #32
+        enc_str_x_sp(19u, 8u),    // 1: str x19, [sp, #8]
+        ldr_x19_x19,              // 2: ldr x19, [x19]
+        enc_bl(16),               // 3: bl opaque
+        enc_ldr_x_sp(19u, 8u),    // 4: ldr x19, [sp, #8]
+        enc_add_sp(32u),          // 5: add sp, sp, #32
+        enc_ret(),                // 6: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+}
+
+static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
+  static constexpr uint32_t kSlots = 512u;
+  static constexpr uint32_t kCalls = 512u;
+  static uint8_t perf_ssa_buf[32u * 1024u * 1024u];
+  static uint8_t perf_site_buf[8u * 1024u * 1024u];
+
+  auto build_512_prog = [&](uint32_t* prog, bool omit_one_reload) -> uint32_t {
+    uint32_t w = 0u;
+    prog[w++] = 0xD14007FFu;       // sub sp, sp, #4096 (1 << 12)
+    prog[w++] = enc_movz(9u, 42u); // movz x9, #42
+    for (uint32_t i = 0u; i < kSlots; ++i) {
+      prog[w++] = enc_str_x_sp(9u, i * 8u);
+    }
+    for (uint32_t c = 0u; c < kCalls; ++c) {
+      prog[w++] = enc_bl(4096);
+    }
+    for (uint32_t i = 0u; i < kSlots; ++i) {
+      if (omit_one_reload && i == 256u) continue;
+      prog[w++] = enc_ldr_x_sp(10u, i * 8u);
+      prog[w++] = 0x8B0A0000u;     // add x0, x0, x10 (keeps reload live)
+    }
+    prog[w++] = 0x914007FFu;       // add sp, sp, #4096 (1 << 12)
+    prog[w++] = enc_ret();
+    return w;
+  };
+
+  // 1. Performance + positive soundness: 512 slot stores + 512 calls + 512 reloads.
+  {
+    static uint32_t prog[4u + kSlots + kCalls + 2u * kSlots];
+    const uint32_t nw = build_512_prog(prog, false);
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(perf_ssa_buf, sizeof(perf_ssa_buf));
+    site_arena.init_fixed(perf_site_buf, sizeof(perf_site_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    SsaFunction fn{};
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, nw, kBase, &opts, &fn) == HEX_OK);
+
+    SsaCallAbiTable table{};
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::DARWIN_ARM64, nullptr, site_arena,
+                                     &table) == HEX_OK);
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    std::printf("  [perf] 512 stores + 512 calls + 512 reloads: %lld ms\n",
+                static_cast<long long>(elapsed_ms));
+    CHECK(table.count == kCalls);
+    for (uint32_t c = 0u; c < kCalls; ++c) {
+      CHECK(!table.sites[c].unprototyped_stack_args_unknown);
+    }
+    CHECK(elapsed_ms < 2000LL);
+  }
+
+  // 2. Soundness negative on 512-slot workload: omitting 1 reload (slot 256)
+  //    MUST fail closed for all 512 calls.
+  {
+    static uint32_t prog[4u + kSlots + kCalls + 2u * kSlots];
+    const uint32_t nw = build_512_prog(prog, true);
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(perf_ssa_buf, sizeof(perf_ssa_buf));
+    site_arena.init_fixed(perf_site_buf, sizeof(perf_site_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    SsaFunction fn{};
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, nw, kBase, &opts, &fn) == HEX_OK);
+
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::DARWIN_ARM64, nullptr, site_arena,
+                                     &table) == HEX_OK);
+    CHECK(table.count == kCalls);
+    for (uint32_t c = 0u; c < kCalls; ++c) {
+      CHECK(table.sites[c].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // 3. Soundness negative for killer-store indexing & chain compression:
+  //    store1 [sp,#16] -> call1 -> store2 [sp,#16] (kills store1) -> call2 -> ldr [sp,#16].
+  //    The post-call2 reload proves store2 local for call2, and store2 kills store1
+  //    before call2, so call2 is safe; but store2 also blocks the reload from reading
+  //    call1's memory, so call1 MUST remain fail-closed!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),           // 0: sub sp, sp, #32
+        enc_movz(9u, 11u),         // 1: movz x9, #11
+        enc_str_x_sp(9u, 16u),     // 2: str x9, [sp, #16]  (store1)
+        enc_bl(64),                // 3: bl call1
+        enc_movz(11u, 22u),        // 4: movz x11, #22
+        enc_str_x_sp(11u, 16u),    // 5: str x11, [sp, #16] (store2, kills store1)
+        enc_bl(80),                // 6: bl call2
+        enc_ldr_x_sp(0u, 16u),     // 7: ldr x0, [sp, #16]  (reloads store2 after call2)
+        enc_add_sp(32u),           // 8: add sp, sp, #32
+        enc_ret(),                 // 9: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+  }
+}
+
+
+static void test_pr10016_c1_recovery_and_soundness_controls() {
+  // C1-1 Positive (AAPCS64) & Negative controls (Darwin + AAPCS64 bank-overflow):
+  // Standard Clang frame with callee-saved spills and a prior clobbering call:
+  // under AAPCS64, the post-clobber call cannot overflow register banks, so
+  // callee-saved spills cannot be stack args; under Darwin/Swift it stays fail-closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(96u),                    // 0: sub sp, sp, #96
+        enc_stp_x_off(24u, 19u, 31u, 64),   // 1: stp x24, x19, [sp, #64]
+        enc_stp_x_off(29u, 30u, 31u, 80),   // 2: stp x29, x30, [sp, #80]
+        enc_add_x_sp(29u, 80u),             // 3: add x29, sp, #80
+        enc_add_x_sp(0u, 16u),              // 4: add x0, sp, #16
+        enc_bl(64),                         // 5: bl first_helper (clobbers x1..x7, v0..v7)
+        enc_cbz(0u, 6),                     // 6: cbz x0, -> 12 (cold)
+        enc_ldp_x_off(29u, 30u, 31u, 80),   // 7: ldp x29, x30, [sp, #80]
+        enc_ldp_x_off(24u, 19u, 31u, 64),   // 8: ldp x24, x19, [sp, #64]
+        enc_add_sp(96u),                    // 9: add sp, sp, #96
+        enc_ret(),                          // 10: ret
+        0xD503201Fu,                        // 11: nop
+        enc_bl(128),                        // 12: cold: bl __stack_chk_fail
+    };
+    Built b_aapcs;
+    build_unproto(b_aapcs, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b_aapcs.table.count == 2u);
+    CHECK(!b_aapcs.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(!b_aapcs.table.sites[1].unprototyped_stack_args_unknown);
+
+    for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b_darwin;
+      build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b_darwin.table.count == 2u);
+      CHECK(!b_darwin.table.sites[0].unprototyped_stack_args_unknown);
+      CHECK(b_darwin.table.sites[1].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // C1-2 Positive (AAPCS64): First call with explicit 2 GP args (call_arg_cnt == 2)
+  // and no caller-stack-arg copy MUST NOT trigger F-04 bank overflow merely because
+  // x6..x7 / v4..v7 remain untouched OP_PARAM.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_movz(9u, 42u),                  // 3: mov x9, #42
+        enc_str_x_sp(9u, 0u),               // 4: str x9, [sp, #0]
+        enc_movz(0u, 1u),                   // 5: mov x0, #1
+        enc_movz(1u, 2u),                   // 6: mov x1, #2
+        enc_bl(64),                         // 7: bl two_arg_fn
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 8: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 9: add sp, sp, #32
+        enc_ret(),                          // 10: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // C1-2 Negative Control (AAPCS64): Wrapper modifying x0 (call_arg_cnt == 1) while
+  // copying an incoming caller stack arg from [sp_entry, #0] ([sp, #32]) to [sp, #0]
+  // MUST fail closed!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_ldr_x_sp(8u, 32u),              // 3: ldr x8, [sp, #32] (incoming caller stack arg!)
+        enc_str_x_sp(8u, 0u),               // 4: str x8, [sp, #0]
+        enc_movz(0u, 1u),                   // 5: mov x0, #1 (call_arg_cnt == 1)
+        enc_bl(64),                         // 6: bl forwarded_target
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 7: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 8: add sp, sp, #32
+        enc_ret(),                          // 9: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // C1-3 Positive (AAPCS64 & DARWIN_ARM64): Standard Clang/ARM64 frame
+  // (`stp x29, x30, [sp, #112]; add x29, sp, #112`) + zero-initialized local buffer
+  // (`movi v0.16b, #0; stp q0, q0, [sp, #64/32/0]`) + explicit `mov x1, sp` pointer arg.
+  {
+    const uint32_t movi_v0_0 = 0x4F00E400u;           // movi v0.16b, #0
+    const uint32_t stp_q0_q0_sp64 = 0xAD0203E0u;      // stp q0, q0, [sp, #64]
+    const uint32_t stp_q0_q0_sp32 = 0xAD0103E0u;      // stp q0, q0, [sp, #32]
+    const uint32_t stp_q0_q0_sp0  = 0xAD0003E0u;      // stp q0, q0, [sp, #0]
+    const uint32_t prog[] = {
+        enc_sub_sp(128u),                   // 0: sub sp, sp, #128
+        enc_stp_x_off(20u, 19u, 31u, 96),   // 1: stp x20, x19, [sp, #96]
+        enc_stp_x_off(29u, 30u, 31u, 112),  // 2: stp x29, x30, [sp, #112]
+        enc_add_x_sp(29u, 112u),            // 3: add x29, sp, #112
+        movi_v0_0,                          // 4: movi v0.16b, #0
+        stp_q0_q0_sp64,                     // 5: stp q0, q0, [sp, #64]
+        stp_q0_q0_sp32,                     // 6: stp q0, q0, [sp, #32]
+        stp_q0_q0_sp0,                      // 7: stp q0, q0, [sp]
+        enc_add_x_sp(1u, 0u),               // 8: mov x1, sp (&local_buf)
+        enc_bl(64),                         // 9: bl init_buf
+        enc_ldp_x_off(29u, 30u, 31u, 112),  // 10: ldp x29, x30, [sp, #112]
+        enc_ldp_x_off(20u, 19u, 31u, 96),   // 11: ldp x20, x19, [sp, #96]
+        enc_add_sp(128u),                   // 12: add sp, sp, #128
+        enc_ret(),                          // 13: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+    // End-to-end decompile must succeed cleanly on AAPCS64.
+    {
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t c13_out[2u * 1024u * 1024u];
+      static uint8_t c13_scr[4u * 1024u * 1024u];
+      out_arena.init_fixed(c13_out, sizeof(c13_out));
+      scratch_arena.init_fixed(c13_scr, sizeof(c13_scr));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.name = "c13_zero_buf";
+      in.name_len = 12u;
+      in.abi_variant = Arm64AbiVariant::AAPCS64;
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    }
+  }
+
+  // C1-3 Negative Controls (DARWIN_ARM64 MUST FAIL CLOSED):
+  // (a) Unwritten [sp, #0] (leading padding) + `str xzr, [sp, #8]` + `mov x1, sp`:
+  //     [sp, #0] is NOT zero-initialized, so [sp, #8] could be a padded stack argument!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 1: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 2: add x29, sp, #48
+        enc_str_x_sp(31u, 8u),              // 3: str xzr, [sp, #8] ([sp, #0] unwritten!)
+        enc_add_x_sp(1u, 0u),               // 4: mov x1, sp
+        enc_bl(64),                         // 5: bl opaque_vararg
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 6: ldp x29, x30, [sp, #48]
+        enc_add_sp(64u),                    // 7: add sp, sp, #64
+        enc_ret(),                          // 8: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // (b) Saved callee-saved register `str x19, [sp, #8]` (unreloaded, BC_FS) even with
+  //     standard frame record at [sp, #48] and `mov x1, sp` MUST still fail closed!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 1: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 2: add x29, sp, #48
+        enc_str_x_sp(19u, 8u),              // 3: str x19, [sp, #8] (saved reg, never reloaded)
+        enc_add_x_sp(1u, 0u),               // 4: mov x1, sp
+        enc_bl(64),                         // 5: bl opaque_vararg
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 6: ldp x29, x30, [sp, #48]
+        enc_add_sp(64u),                    // 7: add sp, sp, #64
+        enc_ret(),                          // 8: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+}
+
+static void test_c2_c3_agiw_regressions() {
+  // 1. PRRT_kwDOTzQT387A_gIW: has_unused_local_hfa_hi_piece distinguishes
+  //    loop-carried PHI-consumed FP values from return-only PHI merges.
+  {
+    // [POS-A_gIW] Loop updates d1 via header PHI feeding `str d1, [x0]` and
+    //             `fadd d1, d1, d0`; exit computes scalar `fadd d0, d0, d0; ret`.
+    const uint32_t prog_loop_phi_used[] = {
+        0xD503201Fu,  // 0: nop  (entry preheader)
+        0xFD000001u,  // 1: str  d1, [x0]
+        0x1E602821u,  // 2: fadd d1, d1, d0
+        0xF1000421u,  // 3: subs x1, x1, #1
+        0x54FFFFA1u,  // 4: b.ne -> 1
+        0x1E602800u,  // 5: fadd d0, d0, d0
+        enc_ret(),    // 6: ret
+    };
+    Built b_pos;
+    build_unproto(b_pos, prog_loop_phi_used,
+                  sizeof(prog_loop_phi_used) / sizeof(prog_loop_phi_used[0]), true);
+    CHECK(!b_pos.fn.ret_abi_ambiguous && b_pos.fn.has_ret_val &&
+          b_pos.fn.ret_is_fp && b_pos.fn.ret_width == 64u);
+
+    // [NEG-A_gIW-1] Return-only PHI merge of unused HFA hi-piece (d1) -> fail closed.
+    const uint32_t prog_ret_only_phi[] = {
+        0xB4000061u,  // 0: cbz  x1, -> 3
+        0x1E612801u,  // 1: fadd d1, d0, d1
+        0x14000002u,  // 2: b    -> 4
+        0x1E613801u,  // 3: fsub d1, d0, d1
+        0x1E602800u,  // 4: fadd d0, d0, d0
+        enc_ret(),    // 5: ret
+    };
+    Built b_neg1;
+    build_unproto(b_neg1, prog_ret_only_phi,
+                  sizeof(prog_ret_only_phi) / sizeof(prog_ret_only_phi[0]), true);
+    CHECK(b_neg1.fn.ret_abi_ambiguous && !b_neg1.fn.ret_is_fp);
+
+    // [NEG-A_gIW-2] Loop-exit redefines d1 without any non-RET consumer -> fail closed.
+    const uint32_t prog_post_loop_hfa[] = {
+        0xD503201Fu,  // 0: nop  (entry preheader)
+        0xFD000001u,  // 1: str  d1, [x0]
+        0x1E602821u,  // 2: fadd d1, d1, d0
+        0xF1000421u,  // 3: subs x1, x1, #1
+        0x54FFFFA1u,  // 4: b.ne -> 1
+        0x1E603821u,  // 5: fsub d1, d1, d0 (unused HFA hi-piece!)
+        0x1E602800u,  // 6: fadd d0, d0, d0
+        enc_ret(),    // 7: ret
+    };
+    Built b_neg2;
+    build_unproto(b_neg2, prog_post_loop_hfa,
+                  sizeof(prog_post_loop_hfa) / sizeof(prog_post_loop_hfa[0]), true);
+    CHECK(b_neg2.fn.ret_abi_ambiguous && !b_neg2.fn.ret_is_fp);
+  }
+
+  // 2. Cluster C2: resolve_joined_evidence / kJoinOpaqueForward
+  {
+    // [POS-C2-1] Non-FP call followed by conditional branch & second call (ev=0x10).
+    const uint32_t prog_c2_post_br[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        enc_bl(16),   // 1: bl call1
+        0xB4000053u,  // 2: cbz x19, -> 4 (call1 block ends in conditional branch)
+        enc_bl(32),   // 3: bl call2
+        0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
+        enc_ret(),    // 5: ret
+    };
+    Built b_c2_1;
+    build_unproto(b_c2_1, prog_c2_post_br,
+                  sizeof(prog_c2_post_br) / sizeof(prog_c2_post_br[0]), true);
+    CHECK(!b_c2_1.fn.ret_abi_ambiguous && !b_c2_1.fn.ret_is_fp);
+
+    // [NEG-C2-1] Swift ABI must remain fail-closed for the exact same control flow.
+    {
+      Built b_swift;
+      b_swift.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      SsaBuildOptions opts{};
+      opts.run_optimize = true;
+      opts.preserve_unprototyped_call_args = true;
+      opts.is_swift_abi = true;
+      CHECK(build_and_optimize_arm64_ssa(
+                b_swift.ssa_arena, prog_c2_post_br,
+                sizeof(prog_c2_post_br) / sizeof(prog_c2_post_br[0]),
+                kBase, &opts, &b_swift.fn) == HEX_OK);
+      CHECK(b_swift.fn.ret_abi_ambiguous);
+    }
+
+    // [POS-C2-2] Consumed GP scratch arm after prior call clobber (ev=0x11, no OP_PARAM(v0)).
+    const uint32_t prog_c2_consumed_gp[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        enc_bl(16),   // 1: bl call1 (clobbers d0)
+        0xF9400680u,  // 2: ldr x0, [x20, #8]
+        0xB4000040u,  // 3: cbz x0, -> 5 (x0 consumed by branch!)
+        enc_bl(32),   // 4: bl call2
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
+    };
+    Built b_c2_2;
+    build_unproto(b_c2_2, prog_c2_consumed_gp,
+                  sizeof(prog_c2_consumed_gp) / sizeof(prog_c2_consumed_gp[0]), true);
+    CHECK(!b_c2_2.fn.ret_abi_ambiguous && !b_c2_2.fn.ret_is_fp);
+
+    // [NEG-C2-2] Presence of scalar FP ops in the function keeps opaque join fail-closed.
+    const uint32_t prog_c2_with_fp[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0x1E632842u,  // 1: fadd d2, d2, d3
+        enc_bl(16),   // 2: bl call1
+        0xB4000053u,  // 3: cbz x19, -> 5
+        enc_bl(32),   // 4: bl call2
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
+    };
+    Built b_c2_fp;
+    build_unproto(b_c2_fp, prog_c2_with_fp,
+                  sizeof(prog_c2_with_fp) / sizeof(prog_c2_with_fp[0]), true);
+    CHECK(b_c2_fp.fn.ret_abi_ambiguous);
+
+    // [NEG-C2-3] Unconsumed GP constant arm vs opaque call stays fail-closed even with non-stack store.
+    const uint32_t prog_c2_unconsumed_const[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0xB4000081u,  // 1: cbz x1, -> 5
+        0xF9000062u,  // 2: str x2, [x3]
+        enc_movz(0u, 1u),  // 3: mov x0, #1 (unconsumed GP constant!)
+        0x14000002u,  // 4: b -> 6
+        enc_bl(16),   // 5: bl opaque
+        0xA8C17BFDu,  // 6: ldp x29, x30, [sp], #16
+        enc_ret(),    // 7: ret
+    };
+    Built b_c2_uc;
+    build_unproto(b_c2_uc, prog_c2_unconsumed_const,
+                  sizeof(prog_c2_unconsumed_const) / sizeof(prog_c2_unconsumed_const[0]), true);
+    CHECK(b_c2_uc.fn.ret_abi_ambiguous);
+  }
+
+  // 3. Cluster C3: is_copy_only_fp_load in call_forwards_d0_with_explicit_fp_arg
+  {
+    // [POS-C3] `ldr d0, [x0, #8]; str d0, [x1, #8]; bl foo; ret` -> copy-only scratch, not FP arg.
+    const uint32_t prog_c3_copy[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0xFD400400u,  // 1: ldr d0, [x0, #8]
+        0xFD000420u,  // 2: str d0, [x1, #8]
+        enc_bl(16),   // 3: bl foo
+        0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
+        enc_ret(),    // 5: ret
+    };
+    Built b_c3_pos;
+    build_unproto(b_c3_pos, prog_c3_copy,
+                  sizeof(prog_c3_copy) / sizeof(prog_c3_copy[0]), true);
+    CHECK(!b_c3_pos.fn.ret_abi_ambiguous && !b_c3_pos.fn.ret_is_fp);
+
+    // [NEG-C3-1] `ldr d0` used by both store and FP arithmetic -> genuine FP arg, fail closed.
+    const uint32_t prog_c3_fp_used[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0xFD400400u,  // 1: ldr d0, [x0, #8]
+        0xFD000420u,  // 2: str d0, [x1, #8]
+        0x1E622802u,  // 3: fadd d2, d0, d2
+        enc_bl(16),   // 4: bl foo
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
+    };
+    Built b_c3_neg1;
+    build_unproto(b_c3_neg1, prog_c3_fp_used,
+                  sizeof(prog_c3_fp_used) / sizeof(prog_c3_fp_used[0]), true);
+    CHECK(b_c3_neg1.fn.ret_abi_ambiguous && !b_c3_neg1.fn.ret_is_fp);
+
+    // [NEG-C3-2] Unstored `ldr d0, [x0, #8]` passed directly to opaque call -> fail closed.
+    const uint32_t prog_c3_unstored[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0xFD400400u,  // 1: ldr d0, [x0, #8]
+        enc_bl(16),   // 2: bl foo
+        0xA8C17BFDu,  // 3: ldp x29, x30, [sp], #16
+        enc_ret(),    // 4: ret
+    };
+    Built b_c3_neg2;
+    build_unproto(b_c3_neg2, prog_c3_unstored,
+                  sizeof(prog_c3_unstored) / sizeof(prog_c3_unstored[0]), true);
+    CHECK(b_c3_neg2.fn.ret_abi_ambiguous && !b_c3_neg2.fn.ret_is_fp);
+  }
+}
+
 int main() {
   test_entry_sp_narrowing_offsets();
   test_dynamic_sp_relative_offsets();
@@ -5656,6 +6227,10 @@ int main() {
   test_return_ssa_audit_regressions();
   test_track_a_delta_regressions();
   test_track_b_f02_f03_f04_regressions();
+  test_pr_bbsvd_padded_saved_reg_stack_arg_and_control();
+  test_pr_agiz_512_slots_calls_reloads_perf_and_soundness();
+  test_pr10016_c1_recovery_and_soundness_controls();
+  test_c2_c3_agiw_regressions();
   std::printf("test_ir_ssa_call_abi_native: %u checks passed\n", g_checks);
   return 0;
 }
