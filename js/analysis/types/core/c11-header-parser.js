@@ -654,6 +654,30 @@ export function preprocessC11Header(source, options = {}) {
   const outLines = [];
   const { definedMacros, macroBodies, definitelyUndefined } = buildPredefinedMacroConfig(options);
   const uncertainMacros = new Set();
+  const macroByLine = new Map();
+  // Keep bounded replacement provenance and reverse dependency edges.
+  const replacementAlternatives = new Map();
+  const reverseMacroDeps = new Map();
+  const macroDeps = new Map();
+  const macroToken = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\b(?:0[xX][\da-fA-F]+|0[bB][01]+|\d+)[uUlL]*\b|[A-Za-z_]\w*/g;
+  const references = body => [...body.matchAll(macroToken)].map(m => m[0]).filter(w => /^[A-Za-z_]/.test(w));
+  const updateDependencies = (name, bodies) => {
+    for (const dep of macroDeps.get(name) || []) {
+      const users = reverseMacroDeps.get(dep);
+      users?.delete(name);
+      if (users?.size === 0) reverseMacroDeps.delete(dep);
+    }
+    macroDeps.delete(name);
+    replacementAlternatives.delete(name);
+    if (!bodies) return;
+    replacementAlternatives.set(name, bodies);
+    const deps = new Set(bodies.flatMap(references));
+    macroDeps.set(name, deps);
+    for (const dep of deps) {
+      if (!reverseMacroDeps.has(dep)) reverseMacroDeps.set(dep, new Set());
+      reverseMacroDeps.get(dep).add(name);
+    }
+  };
 
   let sawInclude = false;
   const diagnostics = [];
@@ -746,6 +770,7 @@ export function preprocessC11Header(source, options = {}) {
   const readMacro = name => ({
     presence: definedMacros.has(name) ? 1 : definitelyUndefined.has(name) ? -1 : 0,
     body: macroBodies.get(name),
+    alternatives: replacementAlternatives.get(name) ?? (macroBodies.has(name) ? [macroBodies.get(name)] : undefined),
     value: defines.get(name),
     uncertain: uncertainMacros.has(name),
   });
@@ -758,6 +783,7 @@ export function preprocessC11Header(source, options = {}) {
     if (state.presence === 1) definedMacros.add(name);
     if (state.presence === -1) definitelyUndefined.add(name);
     if (state.body !== undefined) macroBodies.set(name, state.body);
+    updateDependencies(name, state.alternatives ?? (state.body !== undefined ? [state.body] : undefined));
     if (state.value !== undefined) defines.set(name, state.value);
     if (state.uncertain) uncertainMacros.add(name);
   };
@@ -770,12 +796,71 @@ export function preprocessC11Header(source, options = {}) {
   const joinMacro = (a, b) => {
     const presence = a.presence === b.presence ? a.presence : 0;
     const uncertain = a.uncertain || b.uncertain || a.presence !== b.presence || a.body !== b.body;
+    const alternatives = presence === 1 && a.alternatives && b.alternatives
+      ? [...new Set([...a.alternatives, ...b.alternatives])] : undefined;
     return {
       presence,
       body: !uncertain && presence === 1 ? a.body : undefined,
-      value: presence === 1 && a.value === b.value ? a.value : undefined,
+      alternatives: alternatives?.length <= 32 ? alternatives : undefined,
+      // An eager match without bounded replacement provenance cannot be
+      // certified against subsequent dependency changes.
+      value: presence === 1 && alternatives?.length <= 32 && a.value === b.value ? a.value : undefined,
       uncertain,
     };
+  };
+  // Expand possible object-like replacements as tokens. Cross-products
+  // overapproximate uncertain branch correlations: disagreements or budget
+  // exhaustion remain unknown instead of certifying an arbitrary extent.
+  const replacementValue = name => {
+    let budget = 16384;
+    const expand = (body, seen, depth) => {
+      if (depth > PARSER_MAX_DEPTH || (budget -= body.length) < 0) throw new Error('macro expansion budget');
+      let variants = [''];
+      let previous = 0;
+      for (const match of body.matchAll(macroToken)) {
+        const word = match[0];
+        const prefix = body.slice(previous, match.index);
+        previous = match.index + word.length;
+        let replacements = [word];
+        if (/^[A-Za-z_]/.test(word)) {
+          if (seen.has(word) || !definedMacros.has(word)) throw new Error('unknown numeric macro');
+          const bodies = replacementAlternatives.get(word) ?? (macroBodies.has(word) ? [macroBodies.get(word)] : undefined);
+          if (!bodies?.length) throw new Error('unknown replacement');
+          const nextSeen = new Set(seen).add(word);
+          replacements = bodies.flatMap(value => expand(value, nextSeen, depth + 1));
+        }
+        if (variants.length * replacements.length > 32) throw new Error('macro alternative budget');
+        variants = variants.flatMap(left => replacements.map(right => left + prefix + ' ' + right + ' '));
+        if (variants.some(value => value.length > 16384)) throw new Error('macro text budget');
+      }
+      return variants.map(value => value + body.slice(previous));
+    };
+    try {
+      const variants = expand(name, new Set(), 0);
+      const values = variants.map(value => evalIntExpr(value, new Map()));
+      return values.length && values[0] !== null && values.every(v => v === values[0]) ? values[0] : null;
+    } catch { return null; }
+  };
+  const refreshDependents = name => {
+    const affected = new Set();
+    const queue = [name];
+    for (let i = 0; i < queue.length; i++) {
+      for (const dependent of reverseMacroDeps.get(queue[i]) || []) {
+        if (dependent === name || affected.has(dependent)) continue;
+        affected.add(dependent);
+        queue.push(dependent);
+      }
+    }
+    // Invalidation is itself a branch-local mutation, so sibling restoration
+    // and nested joins retain their original meaning.
+    for (const dependent of affected) {
+      noteMacroWrite(dependent);
+      defines.delete(dependent);
+    }
+    for (const dependent of affected) {
+      const value = replacementValue(dependent);
+      if (value !== null) defines.set(dependent, value);
+    }
   };
   const finishMacroArm = frame => {
     if (!frame.active) return;
@@ -868,7 +953,20 @@ export function preprocessC11Header(source, options = {}) {
     const line = rawLines[ln];
     const trim = line.trim();
     if (!trim.startsWith('#')) {
-      if (isCondActive()) packByLine.set(outLines.length + 1, effectivePack());
+      if (isCondActive()) {
+        const lineNo = outLines.length + 1;
+        packByLine.set(lineNo, effectivePack());
+        // Only snapshot facts for referenced names; later writes cannot
+        // retroactively alter declarations retained within an earlier arm.
+        const facts = new Map();
+        for (const name of new Set(references(line))) {
+          if (defines.has(name)) facts.set(name, defines.get(name));
+          else if (definedMacros.has(name) || uncertainMacros.has(name) || definitelyUndefined.has(name)) {
+            facts.set(name, replacementValue(name));
+          }
+        }
+        if (facts.size) macroByLine.set(lineNo, facts);
+      }
       outLines.push(isCondActive() ? line : '');
       continue;
     }
@@ -969,6 +1067,7 @@ export function preprocessC11Header(source, options = {}) {
       const name = undefMatch[1];
       noteMacroWrite(name);
       writeMacro(name, {presence:-1, uncertain:false});
+      refreshDependents(name);
       outLines.push('');
       continue;
     }
@@ -977,6 +1076,7 @@ export function preprocessC11Header(source, options = {}) {
       const name = fnMacroMatch[1];
       noteMacroWrite(name);
       writeMacro(name, {presence:1, uncertain:false});
+      refreshDependents(name);
       outLines.push('');
       continue;
     }
@@ -987,9 +1087,10 @@ export function preprocessC11Header(source, options = {}) {
       noteMacroWrite(name);
       writeMacro(name, {presence:1, body:rhs, uncertain:false});
       if (rhs) {
-        const val = evalIntExpr(rhs, defines);
+        const val = replacementValue(name);
         if (val !== null) defines.set(name, val);
       }
+      refreshDependents(name);
       outLines.push('');
       continue;
     }
@@ -1045,6 +1146,7 @@ export function preprocessC11Header(source, options = {}) {
     includes,
     diagnostics,
     packByLine,
+    macroByLine,
   };
 }
 
@@ -1136,7 +1238,7 @@ const TYPE_SPEC_KEYWORDS = new Set([
 export function parseLocalTypesHeader(source, options = {}) {
   const { abi } = resolveTargetAbi(options);
   const maxDepth = options.maxDepth ?? PARSER_MAX_DEPTH;
-  const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine } = preprocessC11Header(source, options);
+  const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine, macroByLine } = preprocessC11Header(source, options);
   const tokens = tokenizeC11(code);
 
   const structs = new Map();
@@ -1147,7 +1249,20 @@ export function parseLocalTypesHeader(source, options = {}) {
   const objcClasses = [];
   const diagnostics = [...preprocessorDiagnostics];
 
-  const enumValueEnv = new Map(defines);
+  const enumValueEnv = new Map();
+  let lastExprTokens = [];
+  const evaluateAt = (expr, exprTokens = lastExprTokens) => {
+    const seen = new Map();
+    for (const token of exprTokens) {
+      if (token.type !== 'ident') continue;
+      const facts = macroByLine.get(token.line);
+      const value = facts?.has(token.value) ? facts.get(token.value) : enumValueEnv.get(token.value);
+      if (value === null || (seen.has(token.value) && seen.get(token.value) !== value)) return {value:null, unknownMacro:true};
+      seen.set(token.value, value);
+    }
+    const env = {has: name => seen.get(name) !== undefined, get: name => seen.get(name)};
+    return {value:evalIntExpr(expr, env, maxDepth), unknownMacro:false};
+  };
   const packStack = [{ pack: 0, label: null }];
   let anonCounter = 0;
   let pos = 0;
@@ -1193,7 +1308,7 @@ export function parseLocalTypesHeader(source, options = {}) {
             }
           } else if (t.value === '_Alignas' || t.value === 'alignas') {
             const expr = innerToks.map((tok) => tok.value).join(' ').trim();
-            const av = evalIntExpr(expr, enumValueEnv, maxDepth);
+            const av = evaluateAt(expr, innerToks).value;
             if (av !== null && Number(av) > alignAs) {
               alignAs = Number(av);
             } else {
@@ -1233,6 +1348,7 @@ export function parseLocalTypesHeader(source, options = {}) {
 
   function collectExprUntil(stopValues) {
     const parts = [];
+    const start = pos;
     let parenDepth = 0;
     while (pos < tokens.length) {
       const t = peek();
@@ -1242,6 +1358,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       else if (t.value === ')') parenDepth = Math.max(0, parenDepth - 1);
       parts.push(t.value);
     }
+    lastExprTokens = tokens.slice(start, pos);
     return parts.join(' ');
   }
 
@@ -1280,7 +1397,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         let val = nextVal;
         if (match('=')) {
           const expr = collectExprUntil(new Set([',', '}']));
-          const evaluated = evalIntExpr(expr, enumValueEnv, maxDepth);
+          const evaluated = evaluateAt(expr).value;
           if (evaluated !== null) val = typeof evaluated === 'bigint' ? evaluated : BigInt(evaluated);
         }
         const jsVal = val >= MIN_SAFE_BIGINT && val <= MAX_SAFE_BIGINT ? Number(val) : val;
@@ -1368,7 +1485,8 @@ export function parseLocalTypesHeader(source, options = {}) {
           let bitWidth = null;
           if (match(':')) {
             const expr = collectExprUntil(new Set([',', ';']));
-            const w = evalIntExpr(expr, enumValueEnv, maxDepth);
+            const {value:w, unknownMacro} = evaluateAt(expr);
+            if (unknownMacro) decl.arrayLayoutUnknown = true;
             if (w !== null) {
               const nw = Number(w);
               if (!Number.isFinite(nw) || nw < 0) {
@@ -1389,6 +1507,7 @@ export function parseLocalTypesHeader(source, options = {}) {
             anonymous: !decl.name,
             type: decl.type,
             arrayLen: decl.arrayLen,
+            arrayLayoutUnknown: decl.arrayLayoutUnknown,
             bitWidth,
             explicitAlign: fieldAlignAs,
             line: fieldLine,
@@ -1410,14 +1529,16 @@ export function parseLocalTypesHeader(source, options = {}) {
       const packValues = packLines.map(line => packByLine.has(line) ? packByLine.get(line) : currentPack());
       const unresolvedPack = packValues.some(value => value === null || value !== packValues[0]);
       if (unresolvedPack) diagnostics.push({line:startTok.line, message:`Unresolved packing for ${structName}`});
+      const unresolvedExtent = fields.some(field => field.arrayLayoutUnknown);
+      if (unresolvedExtent) diagnostics.push({line:startTok.line, message:`Unresolved macro extent for ${structName}`});
       const def = {
         kind: tagKind,
         name: structName,
         fields,
         pack: isPacked ? 1 : (packValues[0] ?? 0),
         explicitAlign,
-        layoutState: unresolvedPack ? 'partial' : 'defined',
-        layoutUnknown: unresolvedPack,
+        layoutState: unresolvedPack || unresolvedExtent ? 'partial' : 'defined',
+        layoutUnknown: unresolvedPack || unresolvedExtent,
         size: 0,
         align: 1,
         members: [],
@@ -1574,6 +1695,7 @@ export function parseLocalTypesHeader(source, options = {}) {
 
     let name = '';
     let arrayLen = null;
+    let arrayLayoutUnknown = false;
     let fpPtrDepth = 0;
     let isPtrToArray = false;
     if (peek()?.value === '(' && (peek(1)?.value === '*' || peek(1)?.value === '^')) {
@@ -1606,7 +1728,8 @@ export function parseLocalTypesHeader(source, options = {}) {
         } else {
           const expr = collectExprUntil(new Set([']']));
           match(']');
-          const val = evalIntExpr(expr, enumValueEnv, maxDepth);
+          const {value:val, unknownMacro} = evaluateAt(expr);
+          arrayLayoutUnknown ||= unknownMacro;
           const dim = val !== null && Number(val) >= 0 ? Number(val) : 1;
           arrayLen = arrayLen === null ? dim : arrayLen * dim;
         }
@@ -1645,7 +1768,8 @@ export function parseLocalTypesHeader(source, options = {}) {
       } else {
         const expr = collectExprUntil(new Set([']']));
         match(']');
-        const val = evalIntExpr(expr, enumValueEnv, maxDepth);
+        const {value:val, unknownMacro} = evaluateAt(expr);
+        arrayLayoutUnknown ||= unknownMacro;
         const dim = val !== null && Number(val) >= 0 ? Number(val) : 1;
         arrayLen = arrayLen === null ? dim : arrayLen * dim;
       }
@@ -1658,7 +1782,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       isFuncPtr,
       funcParams,
     };
-    return { name, type: finalType, arrayLen };
+    return { name, type: finalType, arrayLen, arrayLayoutUnknown };
   }
 
   function parseParamList(depth = 0) {
