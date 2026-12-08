@@ -6823,7 +6823,16 @@ HexStatus build_arm64_ssa(
                 (is_scalar_fp_compute(ai.op) || ai.op == OP_FP_MOV || ai.op == OP_FP_CVT ||
                  ai.op == OP_FP_SCVTF || ai.op == OP_FP_UCVTF || ai.op == OP_FP_SELECT ||
                  ai.op == OP_FP_MAX || ai.op == OP_FP_MIN || ai.op == OP_FP_MAXNM ||
-                 ai.op == OP_FP_MINNM || ai.op == OP_FP_RINT)) {
+                 ai.op == OP_FP_MINNM || ai.op == OP_FP_RINT ||
+                 // Guard (PR #10016 adversarial review round 1, regression
+                 // test_ir_ssa_call_abi_native
+                 // test_scalar_neon_fp_arg_keeps_forward_ambiguous): a scalar
+                 // S/D result of a NEON op (`mov d0, v1.d[1]`, `dup d0,
+                 // v1.d[0]`, `fmul d0, d1, v2.d[1]`) is an explicit FP
+                 // argument as much as an fadd. `double g(float64x2_t v)
+                 // { return foo(vgetq_lane_f64(v, 1)); }` was published as
+                 // `int64_t g` returning foo's X0.
+                 ai.op == OP_NEON_INTRINSIC)) {
               return true;
             }
           }

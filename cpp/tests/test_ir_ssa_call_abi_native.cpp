@@ -6149,6 +6149,39 @@ static void test_c2_c3_agiw_regressions() {
                   sizeof(prog_c3_copy_d16) / sizeof(prog_c3_copy_d16[0]), true);
     CHECK(!b_c3_pos.fn.ret_abi_ambiguous && !b_c3_pos.fn.ret_is_fp);
 
+    // [POS-C3-KNOWN-ARGS] PR #10016 adversarial review round 1: the copy-only
+    // exclusion itself. foo's argument prototype is known and takes only
+    // x0/x1 (its return prototype is unknown), so the stored `ldr d0` is not
+    // an argument and the plain forward keeps the single-path GP resolution.
+    // [NEG-C3-KNOWN-FP-ARG] The same prototype with a D0 argument makes the
+    // load a real FP argument, and the forwarded D0 stays ambiguous. Only the
+    // argument mask differs between the two.
+    for (const bool takes_d0 : {false, true}) {
+      Built b_known;
+      b_known.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      SsaBuildOptions opts{};
+      opts.run_optimize = true;
+      opts.preserve_unprototyped_call_args = true;
+      static bool s_takes_d0 = false;
+      s_takes_d0 = takes_d0;
+      opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+        out->proto_known = true;
+        out->ret_proto_known = false;
+        out->reg_mask = 0x3ULL;  // x0, x1
+        if (s_takes_d0) out->reg_mask |= 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+        return true;
+      };
+      CHECK(build_and_optimize_arm64_ssa(b_known.ssa_arena, prog_c3_copy,
+                                         sizeof(prog_c3_copy) / sizeof(prog_c3_copy[0]),
+                                         kBase, &opts, &b_known.fn) == HEX_OK);
+      if (takes_d0) {
+        CHECK(b_known.fn.ret_abi_ambiguous && !b_known.fn.ret_is_fp);
+      } else {
+        CHECK(!b_known.fn.ret_abi_ambiguous && !b_known.fn.ret_is_fp);
+      }
+    }
+
     // [NEG-C3-1] `ldr d0` used by both store and FP arithmetic -> genuine FP arg, fail closed.
     const uint32_t prog_c3_fp_used[] = {
         0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
@@ -6179,7 +6212,49 @@ static void test_c2_c3_agiw_regressions() {
   }
 }
 
+// PR #10016 adversarial review round 1. A scalar S/D result of a NEON op is
+// an explicit FP argument: `double g(float64x2_t v) { return
+// ((double (*)(double))foo)(vgetq_lane_f64(v, 1)); }` compiles to `mov d0,
+// v0.d[1]; bl foo` and was published as `int64_t g` returning foo's X0.
+// Each shape below forwards foo's result directly and must stay ambiguous;
+// the same lane extract into d16 (not an argument register) is the control.
+static void test_scalar_neon_fp_arg_keeps_forward_ambiguous() {
+  const uint32_t lane_ops[] = {
+      0x5E180420u,  // mov d0, v1.d[1]
+      0x5E080420u,  // dup d0, v1.d[0]
+      0x5E0C0420u,  // mov s0, v1.s[1]
+      0x5FC29820u,  // fmul d0, d1, v2.d[1]
+  };
+  for (const uint32_t op : lane_ops) {
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // 1: mov x29, sp
+        op,           // 2: scalar NEON result in d0/s0
+        enc_bl(16),   // 3: bl foo (unprototyped)
+        0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
+        enc_ret(),    // 5: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+  {
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // 1: mov x29, sp
+        0x5E180430u,  // 2: mov d16, v1.d[1] (not an argument register)
+        enc_bl(16),   // 3: bl foo (unprototyped)
+        0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
+        enc_ret(),    // 5: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(!b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+}
+
 int main() {
+  test_scalar_neon_fp_arg_keeps_forward_ambiguous();
   test_entry_sp_narrowing_offsets();
   test_dynamic_sp_relative_offsets();
   test_saved_value_reloaded_after_call_is_not_stack_arg();
