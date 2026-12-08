@@ -2439,6 +2439,151 @@ static void test_gp_tailcall_exit_blocks_fp_return() {
   run_one_proto_case(words, 6u, gi, &f64, HEX_OK, "double");
 }
 
+struct TwoProtoCtx {
+  uint64_t a, b;
+  const TypeDesc* ta;
+  const TypeDesc* tb;
+};
+
+static bool resolve_two_protos(void* user, uint64_t target, uint32_t, CallPrototype* out) {
+  const TwoProtoCtx& ctx = *static_cast<const TwoProtoCtx*>(user);
+  const TypeDesc* t = target == ctx.a ? ctx.ta : (target == ctx.b ? ctx.tb : nullptr);
+  if (!t) return false;
+  *out = CallPrototype{};
+  out->has_args = true;
+  out->has_return = true;
+  out->fixed_param_count = -1;
+  out->ret = *t;
+  return true;
+}
+
+static void test_joined_fp_forward_and_int_call_cvt() {
+  // PR #10016 review thread 4834589168: `if (c) return get_double();
+  // return (double)get_int64();` with a shared epilogue joins X0 =
+  // {get_double's clobber, get_int64's result} and D0 = {get_double's
+  // result, scvtf}. get_int64's X0 feeds only the scvtf, as on a split RET
+  // (which was accepted), but the call also defines the memory token, whose
+  // PHI made it look multiply used, and the X0 PHI was not passed as the
+  // arm's carrier. The unmodified code refused the function. Generated C
+  // matches the original under qemu-aarch64 for 41 input/result pairs.
+  const TypeDesc i64 = proto_type("int64_t"), f64 = proto_type("double");
+  const uint64_t get_double = kBase + 12u + 64u, get_int64 = kBase + 20u + 128u;
+  uint32_t words[] = {
+      0xa9bf7bfdu,  // 0: stp x29, x30, [sp, #-16]!
+      0x910003fdu,  // 1: mov x29, sp
+      0xb4000060u,  // 2: cbz x0, -> 5
+      enc_bl(16),   // 3: bl get_double
+      0x14000003u,  // 4: b -> 7
+      enc_bl(32),   // 5: bl get_int64
+      0x9e620000u,  // 6: scvtf d0, x0
+      0xa8c17bfdu,  // 7: ldp x29, x30, [sp], #16
+      enc_ret(),    // 8: ret
+  };
+  auto run = [&](const TypeDesc* ta, const TypeDesc* tb, HexStatus want) {
+    TwoProtoCtx ctx{get_double, get_int64, ta, tb};
+    const SsaCallProtoLookup lookup{resolve_two_protos, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 9u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == want);
+    if (want == HEX_OK) {
+      CHECK(res.validate.ok && res.text != nullptr);
+      CHECK(str_contains(res.text, res.text_len, "double sub_"));
+      CHECK(str_contains(res.text, res.text_len, "(double)"));
+    } else {
+      CHECK(res.failed_stage == IRV2_VALIDATE);
+    }
+  };
+  run(&f64, &i64, HEX_OK);
+  // A real GP result on the other arm (`mov x0, #5`) still conflicts with
+  // the forwarded double.
+  words[5] = 0xd28000a0u;  // mov x0, #5
+  words[6] = 0xd503201fu;  // nop
+  run(&f64, &i64, HEX_ERR_UNSUPPORTED);
+}
+
+static void test_loop_carried_fp_is_not_hfa_piece() {
+  // PR #10016 review thread 4835574432. The last D1 update of a loop is
+  // consumed by the next iteration's store through the loop PHI, so it is
+  // not an HFA piece computed only for the return. The unmodified code
+  // ignored PHI uses and refused the scalar double return.
+  const uint32_t loop[] = {
+      0xb40000a1u,  // cbz x1, 2f
+      0xfd000001u,  // 1: str d1, [x0]
+      0x1e602821u,  // fadd d1, d1, d0
+      0xf1000421u,  // subs x1, x1, #1
+      0x54ffffa1u,  // b.ne 1b
+      0x1e602800u,  // 2: fadd d0, d0, d0
+      enc_ret(),
+  };
+  // Control: D1 updated only for the return (`fadd d1,d1,d0` with no use)
+  // keeps the possible two-element HFA ambiguous.
+  const uint32_t unused[] = {
+      0xb4000041u,  // cbz x1, 2f
+      0x1e602821u,  // fadd d1, d1, d0
+      0x1e602800u,  // 2: fadd d0, d0, d0
+      enc_ret(),
+  };
+  for (int k = 0; k < 2; ++k) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = k == 0 ? loop : unused;
+    in.word_count = k == 0 ? 7u : 4u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (k == 0) {
+      CHECK(st == HEX_OK);
+      CHECK(res.validate.ok && res.text != nullptr);
+      CHECK(str_contains(res.text, res.text_len, "double sub_"));
+      CHECK(str_contains(res.text, res.text_len, "return fa1 + fa1;"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED);
+      CHECK(res.failed_stage == IRV2_VALIDATE);
+    }
+  }
+}
+
+static void test_branch_to_entry_is_refused() {
+  // Stable ID PR10016-ENTRY-LOOP. Entry definitions live in block 0 with no
+  // PHI for a back edge into it: `1: add x1,x1,#1; cmp x1,#4; b.ne 1b;
+  // mov x0,x1; ret` returns 4 but was published as
+  // `do { v1 = a2 + 1; } while (v1 != 4); return v1;`, which never ends for
+  // a2 != 3. The same loop behind a guard keeps its PHI and is decompiled.
+  const uint32_t entry_loop[] = {0x91000421u, 0xf100103fu, 0x54ffffc1u, 0xaa0103e0u, enc_ret()};
+  const uint32_t guarded[] = {0xd503201fu, 0x91000421u, 0xf100103fu, 0x54ffffc1u,
+                              0xaa0103e0u, enc_ret()};  // nop; then the same loop
+  for (int k = 0; k < 2; ++k) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = k == 0 ? entry_loop : guarded;
+    in.word_count = k == 0 ? 5u : 6u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (k == 0) {
+      CHECK(st == HEX_ERR_UNSUPPORTED);
+      CHECK(res.failed_stage == IRV2_SSA);
+    } else {
+      CHECK(st == HEX_OK);
+      CHECK(res.text && !str_contains(res.text, res.text_len, "v1 = a2 + 1;\n    } while"));
+    }
+  }
+}
+
 static bool resolve_args_only(void*, uint64_t target, uint32_t, CallPrototype* out) {
   if (target == 0u) return false;
   *out = CallPrototype{};
@@ -2917,6 +3062,9 @@ int main() {
   test_result_only_fp_def_competes_with_x0();
   test_void_call_x0_join_is_unwritten();
   test_gp_tailcall_exit_blocks_fp_return();
+  test_joined_fp_forward_and_int_call_cvt();
+  test_loop_carried_fp_is_not_hfa_piece();
+  test_branch_to_entry_is_refused();
   test_undeclared_return_is_not_void();
   test_joined_forwarded_fp_survives_store();
   test_phi_read_skipped_by_correlated_branch_is_not_direct();

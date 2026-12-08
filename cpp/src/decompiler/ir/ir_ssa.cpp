@@ -3240,6 +3240,14 @@ HexStatus build_arm64_ssa(
       cur_val[kSlotExclusiveMonitor] = id;
     }
 
+    // Entry definitions, to detect values carried around a back edge into
+    // block 0 (see the PR10016-ENTRY-LOOP guard after the walk).
+    uint32_t* entry_val = arena.alloc<uint32_t>(nslots);
+    uint8_t* entry_redef = hex::arena_alloc_zeroed<uint8_t>(arena, nslots);
+    if (!entry_val || !entry_redef) return HEX_ERR_OOM;
+    for (uint32_t sl = 0u; sl < nslots; ++sl) entry_val[sl] = cur_val[sl];
+    bool edge_into_entry = false;
+
     // Iterative Dominator Tree walk with undo log (O(defs) memory instead of O(nb * nslots))
     struct DomFrame {
       uint32_t blk;
@@ -5768,6 +5776,13 @@ HexStatus build_arm64_ssa(
         // Fill incoming PHI operands in all successors of block b
         for (uint32_t e = out->succ_off[b]; e < out->succ_off[b + 1u]; ++e) {
           const uint32_t succ = static_cast<uint32_t>(out->succ_dst[e]);
+          if (succ == 0u) {
+            edge_into_entry = true;
+            for (uint32_t sl = 0u; sl < nslots; ++sl) {
+              if (sl == kSlotMemToken || sl == kSlotExclusiveMonitor) continue;
+              if (cur_val[sl] != entry_val[sl]) entry_redef[sl] = 1u;
+            }
+          }
           for (uint32_t k = blk_phi_off[succ]; k < blk_phi_off[succ + 1u]; ++k) {
             const uint32_t pid = blk_phi_ids[k];
             const IrInst& phi = out->insts[pid];
@@ -5790,6 +5805,45 @@ HexStatus build_arm64_ssa(
           cur_val[undo_log[undo_top].slot] = undo_log[undo_top].prev_val;
         }
         --dsp;
+      }
+    }
+
+    // Guard (stable ID PR10016-ENTRY-LOOP, found while reproducing PR #10016
+    // review thread 4835574432; regression test_ir_decompile_native
+    // test_branch_to_entry_is_refused): entry definitions live in block 0
+    // and no PHI joins them with a back edge into block 0, so every read of
+    // an entry value inside such a loop sees the entry value on every
+    // iteration. `1: add x1,x1,#1; cmp x1,#4; b.ne 1b; mov x0,x1; ret`
+    // returns 4 but became `do { v1 = a2 + 1; } while (v1 != 4);`, which
+    // never ends for a2 != 3. Refuse when a slot redefined around such an
+    // edge has its entry value read; a loop that recomputes everything it
+    // reads (an LL/SC retry loop) is unaffected.
+    if (edge_into_entry) {
+      uint8_t* entry_read = hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+      if (!entry_read) return HEX_ERR_OOM;
+      auto note = [&](uint32_t v) { if (v < out->num_insts) entry_read[v] = 1u; };
+      for (uint32_t i = 0u; i < out->num_insts; ++i) {
+        const IrInst& ins = out->insts[i];
+        note(ins.src0);
+        note(ins.src1);
+        note(ins.src2);
+        if (ins.op == OP_PHI && out->phi_args && ins.phi_off <= out->num_phi_args &&
+            ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
+          for (uint32_t k = 0u; k < ins.phi_cnt; ++k) note(out->phi_args[ins.phi_off + k].val);
+        }
+      }
+      for (uint32_t a2 = 0u; out->call_args && a2 < out->num_call_args; ++a2) note(out->call_args[a2]);
+      for (uint32_t c = 0u; out->call_snaps && c < out->num_call_snaps; ++c) {
+        for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) note(out->call_snaps[c].gp[r]);
+        for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) note(out->call_snaps[c].vec[r]);
+      }
+      for (uint32_t b = 0u; b < nb; ++b) note(out->terms[b].val);
+      for (uint32_t sl = 0u; sl < nslots; ++sl) {
+        if (!entry_redef[sl]) continue;
+        // A promoted stack slot has no entry definition to compare reads with.
+        if (sl >= kNumArchSlots) return HEX_ERR_UNSUPPORTED;
+        const uint32_t ev = entry_val[sl];
+        if (ev < out->num_insts && entry_read[ev]) return HEX_ERR_UNSUPPORTED;
       }
     }
 
@@ -5928,11 +5982,54 @@ HexStatus build_arm64_ssa(
         mark_bitset(non_flag_used, out->terms[b].val);
       }
     }
+    // Guard (PR #10016 review thread 4835574432, regression
+    // test_ir_decompile_native test_loop_carried_fp_is_not_hfa_piece):
+    // the marking above skips PHIs, so in
+    // `1: str d1,[x0]; fadd d1,d1,d0; subs x1,x1,#1; b.ne 1b; fadd d0,d0,d0; ret`
+    // the last d1 update, consumed by the next iteration's store through the
+    // loop PHI, looked unused and the scalar double return was refused as a
+    // possible HFA. A PHI arm is used when the PHI is (transitively) used.
+    uint32_t* used_via_phi = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
+    uint32_t* used_phi_work = arena.alloc<uint32_t>(out->num_insts > 0u ? out->num_insts : 1u);
+    if (!used_via_phi || !used_phi_work) return HEX_ERR_OOM;
+    {
+      // Worklist over PHIs: each PHI enters once, when first known used.
+      uint32_t work_n = 0u;
+      auto is_set = [&](const uint32_t* bs, uint32_t v) -> bool {
+        return ((bs[v >> 5u] >> (v & 31u)) & 1u) != 0u;
+      };
+      for (uint32_t i = 0u; i < out->num_insts; ++i) {
+        if (out->insts[i].op == OP_PHI && out->cfg.reachable_mask[out->insts[i].block] &&
+            (is_set(non_ret_used, i) || is_set(flag_used, i))) {
+          used_via_phi[i >> 5u] |= 1u << (i & 31u);
+          used_phi_work[work_n++] = i;
+        }
+      }
+      while (work_n > 0u) {
+        const IrInst& ph = out->insts[used_phi_work[--work_n]];
+        if (!out->phi_args || ph.phi_off > out->num_phi_args ||
+            ph.phi_cnt > out->num_phi_args - ph.phi_off) continue;
+        for (uint32_t k = 0u; k < ph.phi_cnt; ++k) {
+          uint32_t v = out->phi_args[ph.phi_off + k].val;
+          for (uint32_t hop = 0u; v < out->num_insts && hop < 64u; ++hop) {
+            if (!is_set(used_via_phi, v)) {
+              used_via_phi[v >> 5u] |= 1u << (v & 31u);
+              if (out->insts[v].op == OP_PHI && out->cfg.reachable_mask[out->insts[v].block]) {
+                used_phi_work[work_n++] = v;
+              }
+            }
+            if (out->insts[v].op != OP_COPY) break;
+            v = out->insts[v].src0;
+          }
+        }
+      }
+    }
     // BUG-5: detect a locally computed, unused FP/VEC value in v1..v3 reaching
     // TERM_RET alongside a scalar v0 return (e.g. 2/3/4-element HFA).
     auto has_unused_local_hfa_hi_piece = [&](uint32_t root, uint8_t expected_fp_width) -> bool {
       if (root == kNoVal || root >= out->num_insts) return false;
-      if ((((non_ret_used[root >> 5u] | flag_used[root >> 5u]) >> (root & 31u)) & 1u) != 0u) {
+      if ((((non_ret_used[root >> 5u] | flag_used[root >> 5u] | used_via_phi[root >> 5u]) >>
+            (root & 31u)) & 1u) != 0u) {
         return false;
       }
       uint32_t walk[128] = {root};
@@ -5940,7 +6037,8 @@ HexStatus build_arm64_ssa(
       for (uint32_t j = 0u; j < count; ++j) {
         const uint32_t id = walk[j];
         if (id == kNoVal || id >= out->num_insts) continue;
-        if ((((non_ret_used[id >> 5u] | flag_used[id >> 5u]) >> (id & 31u)) & 1u) != 0u) {
+        if ((((non_ret_used[id >> 5u] | flag_used[id >> 5u] | used_via_phi[id >> 5u]) >>
+              (id & 31u)) & 1u) != 0u) {
           continue;
         }
         const IrInst& ins = out->insts[id];
@@ -6035,7 +6133,12 @@ HexStatus build_arm64_ssa(
         if (s0 != kNoVal) record_use(s0, s1 != s0 && s2 != s0);
         if (s1 != kNoVal && s1 != s0) record_use(s1, false);
         if (s2 != kNoVal && s2 != s0 && s2 != s1) record_use(s2, false);
-        if (u.op == OP_PHI && out->phi_args && u.phi_off <= out->num_phi_args &&
+        // A call is also the memory-token definition; the memory-state PHI
+        // that joins it (slot kSlotMemToken) is not a use of its X0 result
+        // (PR #10016 review thread 4834589168: it made a shared-epilogue
+        // `bl get_int64; scvtf d0, x0` arm look multiply used).
+        if (u.op == OP_PHI && u.slot != kSlotMemToken && u.slot != kSlotExclusiveMonitor &&
+            out->phi_args && u.phi_off <= out->num_phi_args &&
             u.phi_cnt <= out->num_phi_args - u.phi_off) {
           for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
             const uint32_t pv = out->phi_args[u.phi_off + k].val;
@@ -6608,7 +6711,9 @@ HexStatus build_arm64_ssa(
         // Dynamically grown in a local ArenaScope up to kMaxReturnPairWalk so
         // deep pure-integer diamond CFGs (60/72/90+ stages) succeed without
         // conflating capacity overflow with semantic ambiguity or real OOM.
-        struct ReturnPair { uint32_t gp, fp; };
+        // via: the X0 PHI whose arm this pair is, when that PHI only carries
+        // the value to the RET (see Rule C-2); kNoVal otherwise.
+        struct ReturnPair { uint32_t gp, fp, via; };
         hex::ArenaScope walk_scope(arena);
         uint32_t cap = 128u;
         ReturnPair* walk = arena.alloc<ReturnPair>(cap);
@@ -6616,7 +6721,7 @@ HexStatus build_arm64_ssa(
           if (out_oom) *out_oom = true;
           return kAmbiguous;
         }
-        walk[0] = ReturnPair{root, ret_vec[b]};
+        walk[0] = ReturnPair{root, ret_vec[b], kNoVal};
         uint32_t count = 1u;
         uint16_t evidence = 0u;
         bool saw_phi = false;
@@ -6656,7 +6761,7 @@ HexStatus build_arm64_ssa(
           return flag_consumed ? kUnwrittenFp
                                : static_cast<uint16_t>(kUnwrittenFp | kJoinResultOnlyUnwrittenFp);
         };
-        auto push = [&](uint32_t id, uint32_t peer) {
+        auto push = [&](uint32_t id, uint32_t peer, uint32_t via) {
           if (out_oom && *out_oom) return;
           if (id == kNoVal || id >= out->num_insts) { evidence |= kGp; return; }
           id = strip_copy(id);
@@ -6680,13 +6785,14 @@ HexStatus build_arm64_ssa(
             walk = next_walk;
             cap = next_cap;
           }
-          walk[count++] = ReturnPair{id, peer};
+          walk[count++] = ReturnPair{id, peer, via};
         };
         for (uint32_t j = 0u; j < count; ++j) {
           const uint32_t raw_gp = walk[j].gp;
           if (raw_gp == kNoVal || raw_gp >= out->num_insts) { evidence |= kGp; continue; }
           const uint32_t id = strip_copy(raw_gp);
           const uint32_t peer = strip_copy(walk[j].fp);
+          const uint32_t via = walk[j].via;
           if (id == kNoVal || id >= out->num_insts) { evidence |= kAmbiguous; continue; }
           const IrInst& v = out->insts[id];
           const bool peer_valid = (peer != kNoVal && peer < out->num_insts);
@@ -6710,7 +6816,7 @@ HexStatus build_arm64_ssa(
               const PhiArg& p = out->phi_args[fp.phi_off + n];
               if (p.pred_blk >= nb) { evidence |= kAmbiguous; break; }
               if (out->cfg.reachable_mask[p.pred_blk]) {
-                push(id, p.val);
+                push(id, p.val, via);
               }
             }
             continue;
@@ -6725,6 +6831,15 @@ HexStatus build_arm64_ssa(
               evidence |= kAmbiguous;
               continue;
             }
+            // This PHI only carries X0 to the RET when it has no use but the
+            // RET terminator and, at most, the X0 PHI that led here.
+            const uint8_t phi_flags = gp_xfer_flags[id];
+            const bool phi_ret_only =
+                (phi_flags & (kXferBadUse | kXferMultiPhi | kXferHasFmov | kXferHasCvt)) == 0u &&
+                (gp_xfer_phi_owner[id] == kNoVal ||
+                 (via != kNoVal && gp_xfer_phi_owner[id] == via)) &&
+                (gp_xfer_live_use == nullptr || gp_xfer_live_use[id] == 0u);
+            const uint32_t arm_via = phi_ret_only ? id : kNoVal;
             for (uint32_t k = 0u; k < v.phi_cnt; ++k) {
               const PhiArg& arm = out->phi_args[v.phi_off + k];
               if (arm.pred_blk >= nb) { evidence |= kAmbiguous; break; }
@@ -6752,7 +6867,7 @@ HexStatus build_arm64_ssa(
                   evidence |= kAmbiguous;
                 }
               }
-              push(arm.val, fp_arm);
+              push(arm.val, fp_arm, arm_via);
             }
             continue;
           }
@@ -6783,10 +6898,17 @@ HexStatus build_arm64_ssa(
           }
           // Rule C-2: FP routine X0 residue (pointer cursor / const moved to FP,
           // or in non-Swift ABI a GP computation feeding only scvtf/ucvtf/fmov) + explicit FP.
+          // Guard (PR #10016 review thread 4834589168, regression
+          // test_ir_decompile_native test_joined_fp_forward_and_int_call_cvt):
+          // `if (f) return get_double(); return (double)get_int64();` with a
+          // shared epilogue joins X0 = {get_double's clobber, get_int64's
+          // result}; the latter's only other use is the scvtf into the
+          // returned D0. Passing the RET-only X0 PHI as `via` lets that arm be
+          // FP-routine residue as it is on a split RET.
           if (strict_fp_return_def(peer) &&
-              (x0_fp_residue_one(id, kNoVal) ||
+              (x0_fp_residue_one(id, via) ||
                (!eff_opts.is_swift_abi &&
-                is_gp_only_for_fp_transfer(id, kNoVal, /*allow_cvt=*/true, live_non_ret)))) {
+                is_gp_only_for_fp_transfer(id, via, /*allow_cvt=*/true, live_non_ret)))) {
             evidence |= unwritten_fp_evidence(peer);
             continue;
           }
