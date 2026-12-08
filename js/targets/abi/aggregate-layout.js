@@ -412,8 +412,10 @@ function canonicalAggregateLayoutWithAlign(parameter, depth = 0, allowLegacyHomo
   // stack-alignment hint (#2111); it is not ordinary C object alignment.
   // Only that caller can opt out of the root member-alignment comparison.
   // Nested descriptors always retain their physical alignment constraints.
+  const allowRootMemberMismatch = allowLegacyHomogeneousPlacementAlignment && depth === 0 && paramAlignNum != null;
   if (paramAlignNum != null && (totalBytes % paramAlignNum !== 0 ||
-      ((!allowLegacyHomogeneousPlacementAlignment || depth > 0) && maxMemberAlignment > paramAlignNum))) return null;
+      (!allowRootMemberMismatch && maxMemberAlignment > paramAlignNum))) return null;
+  if (!allowRootMemberMismatch && maxMemberAlignment > 0 && totalBytes % maxMemberAlignment !== 0) return null;
 
   const effectiveMaxMemberAlignment = Math.max(maxMemberAlignment, paramAlignNum ?? 0);
   return {

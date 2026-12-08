@@ -1341,3 +1341,61 @@ test('C11 conflicting enum enumerators across uncertain branches fail closed ins
   assert.equal(agreed.structs.get('S2')?.size, 8);
   assert.equal(compileParsedHeaderToIr(agreed).structLayouts.find(x => x.name === 'S2')?.totalSize, 8);
 });
+
+test('aggregate-layout rejects totalBytes not divisible by member maxMemberAlignment even when parent alignment is omitted', async () => {
+  const { canonicalAggregateLayout } = await import('../js/targets/abi/aggregate-layout.js');
+  const { classifyAAPCS64Arguments } = await import('../js/targets/abi/aapcs64-core.js');
+  const { classifyDarwinArm64Arguments } = await import('../js/targets/abi/darwin-arm64.js');
+
+  const impossible = {
+    type: 'struct ImpossibleAlign',
+    aggregate: true,
+    bits: 64,
+    bytes: 8,
+    members: [{ type: 'uint64_t', bits: 64, bytes: 8, byteOffset: 0, alignment: 16 }],
+  };
+  assert.equal(canonicalAggregateLayout(impossible), null);
+
+  const aapcs = classifyAAPCS64Arguments({ callPrototype: { args: [impossible] } });
+  assert.equal(aapcs.arguments[0].location, 'unknown');
+  assert.equal(aapcs.arguments[0].partial, true);
+
+  const darwin = classifyDarwinArm64Arguments({ callPrototype: { args: [impossible] } });
+  assert.equal(darwin.arguments[0].location, 'unknown');
+  assert.equal(darwin.arguments[0].partial, true);
+});
+
+test('Win64 and SysV return overrides resolve width from explicit overrideType across vector->vector and scalar->scalar overrides', async () => {
+  const { classifyMicrosoftX64ReturnDecision } = await import('../js/targets/abi/microsoft-x64.js');
+  const { classifySysVAMD64CallReturn } = await import('../js/targets/abi/sysv-amd64.js');
+
+  const winVec = classifyMicrosoftX64ReturnDecision(
+    { returnType: '__m256', returnBits: 256, returnsValue: true },
+    { returnType: '__m128' },
+  );
+  assert.equal(winVec.kind, 'direct');
+  assert.equal(winVec.reg, 'xmm0');
+  assert.equal(winVec.bits, 128);
+
+  const sysvVec = classifySysVAMD64CallReturn(
+    { callPrototype: { returnType: '__m256', returnBits: 256, returnsValue: true } },
+    { returnType: '__m128', avx2: true },
+  );
+  assert.equal(sysvVec.reg, 'xmm0');
+  assert.equal(sysvVec.bits, 128);
+
+  const winF32 = classifyMicrosoftX64ReturnDecision(
+    { returnType: 'double', returnBits: 64, returnsValue: true },
+    { returnType: 'float' },
+  );
+  assert.equal(winF32.kind, 'direct');
+  assert.equal(winF32.reg, 'xmm0');
+  assert.equal(winF32.bits, 32);
+
+  const sysvF32 = classifySysVAMD64CallReturn(
+    { callPrototype: { returnType: 'double', returnBits: 64, returnsValue: true } },
+    { returnType: 'float' },
+  );
+  assert.equal(sysvF32.reg, 'xmm0');
+  assert.equal(sysvF32.bits, 32);
+});

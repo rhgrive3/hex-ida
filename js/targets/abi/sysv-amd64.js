@@ -771,9 +771,12 @@ function classifyReturn(prototype, options = {}) {
   const previousReturnKind = normalizedReturnType(prototype, {}).value + ' ' + normalizedReturnClass(prototype, {}).value;
   const replacesVector = Boolean(overrideTypeClass) && !vector
     && (prototype.vector === true || /vector|simd|sse|__m(?:128|256|512)/.test(previousReturnKind));
+  const explicitTypeBits = explicitType
+    ? (/__m512/i.test(explicitType) ? 512 : /__m256/i.test(explicitType) ? 256 : /__m128/i.test(explicitType) ? 128 : typeBits(explicitType, 0, pointerBits))
+    : 0;
   const selectedBits = replacesVector
-    ? Number(options.returnBits ?? (explicitType ? typeBits(explicitType, 0, pointerBits) : 0))
-    : undefined;
+    ? Number(options.returnBits ?? explicitTypeBits)
+    : (options.returnBits == null && explicitTypeBits > 0 ? explicitTypeBits : undefined);
   if (replacesVector &&
       (!Number.isSafeInteger(selectedBits) || selectedBits <= 0 || selectedBits > (floating ? 64 : 128))) {
     return { reg:null, partial:true, unsupported:true,

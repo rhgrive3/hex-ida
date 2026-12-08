@@ -120,8 +120,55 @@ inline bool has_long_double_spelling(const char* s) {
   return false;
 }
 
+inline bool has_complex_spelling(const char* type, const char* cls) {
+  return str_contains_word_ci(type, "_complex") ||
+         str_contains_word_ci(type, "complex") ||
+         str_contains_word_ci(cls, "_complex") ||
+         str_contains_word_ci(cls, "complex");
+}
+
+inline uint32_t parse_complex_fp_elem_bits(const char* type, bool long_double_64) {
+  if (!type) return 0u;
+  char base[32];
+  size_t out_len = 0u;
+  const char* p = type;
+  while (*p != '\0') {
+    while (is_space(*p)) ++p;
+    if (*p == '\0') break;
+    const char* start = p;
+    while (*p != '\0' && !is_space(*p)) ++p;
+    const size_t len = static_cast<size_t>(p - start);
+    auto tok_eq = [&](const char* kw) -> bool {
+      const size_t kw_len = cstr_len(kw);
+      if (len != kw_len) return false;
+      for (size_t i = 0u; i < len; ++i) {
+        if (ascii_lower(start[i]) != ascii_lower(kw[i])) return false;
+      }
+      return true;
+    };
+    if (tok_eq("const") || tok_eq("volatile") || tok_eq("restrict") ||
+        tok_eq("__restrict") || tok_eq("__restrict__") ||
+        tok_eq("_complex") || tok_eq("complex")) {
+      continue;
+    }
+    if (out_len > 0u) {
+      if (out_len + 1u >= sizeof(base)) return 0u;
+      base[out_len++] = ' ';
+    }
+    if (out_len + len >= sizeof(base)) return 0u;
+    for (size_t i = 0u; i < len; ++i) {
+      base[out_len++] = ascii_lower(start[i]);
+    }
+  }
+  base[out_len] = '\0';
+  if (str_eq_ci(base, "float")) return 32u;
+  if (str_eq_ci(base, "double")) return 64u;
+  if (str_eq_ci(base, "long double")) return long_double_64 ? 64u : 128u;
+  return 0u;
+}
+
 inline bool is_apple_long_double_scalar(const char* type, const char* cls) {
-  if (has_pointer_spelling(type, cls)) return false;
+  if (has_pointer_spelling(type, cls) || has_complex_spelling(type, cls)) return false;
   return has_long_double_spelling(type) || has_long_double_spelling(cls);
 }
 
@@ -155,6 +202,7 @@ inline const char* skip_cv_qualifiers(const char* s) {
 }
 
 inline bool has_fp_prefix(const char* type) {
+  if (has_complex_spelling(type, "")) return false;
   const char* t = skip_cv_qualifiers(type);
   if (!t) return false;
   return str_starts_with_ci(t, "float") ||
@@ -170,6 +218,7 @@ inline bool has_vector_spelling(const char* type, const char* cls) {
 }
 
 inline bool has_fp128_prefix(const char* type) {
+  if (has_complex_spelling(type, "")) return false;
   const char* t = skip_cv_qualifiers(type);
   if (!t) return false;
   return str_starts_with_ci(t, "_Float128") ||
@@ -336,13 +385,16 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
       if (leaf_count >= 1u && leaf_count <= 4u && elem_bits > 0u &&
           static_cast<uint64_t>(leaf_count) * static_cast<uint64_t>(elem_bits) <= bits) {
         const uint32_t natural_align = elem_bytes > 0u ? elem_bytes : 1u;
+        const uint32_t eff_nested_align = u32_max(natural_align, nested_max_align);
+        if ((total_bytes % eff_nested_align) != 0u) return out;
+        if (desc.alignment > 0u && is_power_of_two(desc.alignment) && (total_bytes % desc.alignment) != 0u) return out;
         out.valid = true;
         out.bits = bits;
         out.bytes = total_bytes;
         out.member_count = leaf_count;
         out.first_member_bits = elem_bits;
         out.first_member_bytes = elem_bytes;
-        out.max_member_alignment = u32_max(natural_align, nested_max_align);
+        out.max_member_alignment = eff_nested_align;
         out.all_members_have_alignment = true;
         const char* flat_hint = desc.abi_class_hint ? desc.abi_class_hint : "";
         const bool wants_hfa = desc.is_hfa == TriBool::TRUE_VAL ||
@@ -390,8 +442,22 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
     if (m_off > total_bytes || m_span_bytes64 > static_cast<uint64_t>(total_bytes - m_off)) return out;
     const uint32_t m_end = m_off + static_cast<uint32_t>(m_span_bytes64);
     if (i > 0u && m_off < prev_offset) return out;
-    for (uint32_t j = 0u; j < span_count; ++j) {
-      if (m_off < spans[j].end && spans[j].offset < m_end) return out;
+    const bool strided_array = (repeat > 1u && stride > m_bytes);
+    if (strided_array) {
+      if (repeat > kMaxSpans - span_count || span_count + repeat > kMaxSpans - desc.padding_count) return out;
+      homogeneous = false;
+      for (uint32_t k = 0u; k < repeat; ++k) {
+        const uint32_t elem_off = m_off + k * stride;
+        const uint32_t elem_end = elem_off + m_bytes;
+        for (uint32_t j = 0u; j < span_count; ++j) {
+          if (elem_off < spans[j].end && spans[j].offset < elem_end) return out;
+        }
+      }
+    } else {
+      if (span_count >= kMaxSpans - desc.padding_count) return out;
+      for (uint32_t j = 0u; j < span_count; ++j) {
+        if (m_off < spans[j].end && spans[j].offset < m_end) return out;
+      }
     }
     if (m.alignment > 0u) {
       if (!is_power_of_two(m.alignment) || (m_off % m.alignment) != 0u ||
@@ -423,7 +489,14 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
     if (static_cast<uint64_t>(m_off) != static_cast<uint64_t>(i) * static_cast<uint64_t>(first_bytes)) {
       homogeneous = false;
     }
-    spans[span_count++] = SpanPair{m_off, m_end};
+    if (strided_array) {
+      for (uint32_t k = 0u; k < repeat; ++k) {
+        const uint32_t elem_off = m_off + k * stride;
+        spans[span_count++] = SpanPair{elem_off, elem_off + m_bytes};
+      }
+    } else {
+      spans[span_count++] = SpanPair{m_off, m_end};
+    }
     prev_offset = m_off;
     member_bits_total += static_cast<uint64_t>(repeat) * static_cast<uint64_t>(m.bits);
   }
@@ -432,6 +505,7 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
     const PaddingSpan& p = desc.padding[i];
     if (p.bytes == 0u) return out;
     if (p.byte_offset > total_bytes || p.bytes > total_bytes - p.byte_offset) return out;
+    if (span_count >= kMaxSpans) return out;
     spans[span_count++] = SpanPair{p.byte_offset, p.byte_offset + p.bytes};
   }
 
@@ -454,6 +528,8 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   }
   if (cursor != total_bytes) return out;
   if (member_bits_total > static_cast<uint64_t>(bits)) return out;
+  if (max_align > 0u && (total_bytes % max_align) != 0u) return out;
+  if (desc.alignment > 0u && is_power_of_two(desc.alignment) && (total_bytes % desc.alignment) != 0u) return out;
 
   out.valid = true;
   out.bits = bits;
@@ -816,10 +892,24 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
 
     const AbiClass scalable = check_scalable_class(type, cls);
     const bool pointer = (param.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
+    const bool is_complex = !pointer && has_complex_spelling(type, cls);
+    const bool complex_fast = is_complex && !param.has_layout && param.members == nullptr;
+    const uint32_t complex_elem = complex_fast ? parse_complex_fp_elem_bits(type, false) : 0u;
+    const uint32_t complex_bits = complex_elem * 2u;
+    const uint32_t complex_bytes = complex_bits / 8u;
+    const uint32_t complex_nat_align = complex_elem / 8u;
+    const bool complex_fast_proven = complex_fast && complex_elem > 0u &&
+        (param.bits > 0u || param.bytes > 0u) &&
+        (param.bits == 0u || param.bits == complex_bits) &&
+        (param.bytes == 0u || param.bytes == complex_bytes) &&
+        (param.alignment == 0u || (is_power_of_two(param.alignment) && param.alignment == complex_nat_align)) &&
+        param.is_hfa == TriBool::UNSET && param.is_hva == TriBool::UNSET &&
+        param.member_count == 0u && param.element_bits == 0u;
     const bool agg_meta_invalid =
         (param.is_hfa == TriBool::INVALID) || (param.is_hva == TriBool::INVALID);
     const bool hfa = !pointer &&
-                     (param.is_hfa == TriBool::TRUE_VAL ||
+                     (complex_fast_proven ||
+                      param.is_hfa == TriBool::TRUE_VAL ||
                       str_contains_ci(cls, "hfa") ||
                       str_contains_ci(cls, "homogeneous"));
     const bool hva = !pointer &&
@@ -842,21 +932,26 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
 
     uint32_t members = 1u;
     if (homogeneous) {
-      if (layout.valid && layout.member_count >= 1u && layout.member_count <= 4u) {
+      if (complex_fast_proven) {
+        members = 2u;
+      } else if (layout.valid && layout.member_count >= 1u && layout.member_count <= 4u) {
         members = layout.member_count;
       } else {
         members = 0u;
       }
     }
-    const uint32_t explicit_bits = layout.valid ? layout.bits : param.bits;
+    const uint32_t explicit_bits = complex_fast_proven ? complex_bits : (layout.valid ? layout.bits : param.bits);
     const uint32_t elem_bits = homogeneous
-                                   ? (layout.valid ? layout.first_member_bits : param.element_bits)
+                                   ? (complex_fast_proven ? complex_elem : (layout.valid ? layout.first_member_bits : param.element_bits))
                                    : 0u;
-    const uint32_t elem_bytes = (homogeneous && layout.valid) ? layout.first_member_bytes : 0u;
+    const uint32_t elem_bytes = homogeneous
+                                    ? (complex_fast_proven ? complex_nat_align : (layout.valid ? layout.first_member_bytes : 0u))
+                                    : 0u;
     const bool hom_size_matches = !homogeneous || explicit_bits == 0u ||
                                   (members >= 1u && elem_bits > 0u &&
                                    static_cast<uint64_t>(explicit_bits) == static_cast<uint64_t>(members) * static_cast<uint64_t>(elem_bits));
     const bool hom_proven = (!homogeneous && !agg_meta_invalid) ||
+                            complex_fast_proven ||
                             (layout.valid && members >= 1u && members <= 4u && elem_bits >= 8u &&
                              elem_bytes > 0u && elem_bytes * 8u == elem_bits &&
                              hom_size_matches && layout.members_homogeneous &&
@@ -868,7 +963,7 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
     uint32_t scalar_bytes = 0u;
     if (!homogeneous && !aggregate) {
       scalar_bits = pointer ? 64u : param.bits;
-      if (scalar_bits == 0u || (scalar_bits > 64u && scalar_bits != 128u)) {
+      if (complex_fast || scalar_bits == 0u || (scalar_bits > 64u && scalar_bits != 128u)) {
         scalar_proven = false;
       } else if (param.bytes > 0u && param.bytes != ceil_div(scalar_bits, 8u)) {
         scalar_proven = false;
@@ -1376,11 +1471,27 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
     }
 
     const bool pointer = (param.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
+    const bool is_complex = !pointer && has_complex_spelling(type, cls);
+    const bool complex_fast = is_complex && !param.has_layout && param.members == nullptr;
+    const uint32_t complex_elem = complex_fast ? parse_complex_fp_elem_bits(type, true) : 0u;
+    const uint32_t complex_bits = complex_elem * 2u;
+    const uint32_t complex_bytes = complex_bits / 8u;
+    const uint32_t complex_nat_align = complex_elem / 8u;
     const bool apple_ld = !pointer && is_apple_long_double_scalar(type, cls);
     const bool agg_meta_invalid =
         (param.is_hfa == TriBool::INVALID) || (param.is_hva == TriBool::INVALID);
+    const bool complex_fast_proven = complex_fast && complex_elem > 0u &&
+        (param.bits > 0u || param.bytes > 0u) &&
+        (param.bits == 0u || param.bits == complex_bits) &&
+        (param.bytes == 0u || param.bytes == complex_bytes) &&
+        (param.alignment == 0u || (is_power_of_two(param.alignment) && param.alignment >= complex_nat_align && (complex_bytes % param.alignment) == 0u)) &&
+        !agg_meta_invalid && param.is_hfa != TriBool::FALSE_VAL &&
+        param.is_hva != TriBool::TRUE_VAL && !str_contains_ci(cls, "hva") &&
+        param.member_count == 0u && param.element_bits == 0u;
     const bool hfa = !pointer &&
-                     (param.is_hfa == TriBool::TRUE_VAL ||
+                     (complex_fast_proven ||
+                      (complex_fast && param.is_hfa != TriBool::FALSE_VAL && param.is_hva != TriBool::TRUE_VAL && !str_contains_ci(cls, "hva")) ||
+                      param.is_hfa == TriBool::TRUE_VAL ||
                       str_contains_ci(cls, "hfa") ||
                       str_contains_ci(cls, "homogeneous"));
     const bool hva = !pointer &&
@@ -1403,25 +1514,29 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
 
     uint32_t members = 1u;
     if (homogeneous) {
-      if (layout.valid && layout.member_count >= 1u && layout.member_count <= 4u) {
+      if (complex_fast_proven) {
+        members = 2u;
+      } else if (layout.valid && layout.member_count >= 1u && layout.member_count <= 4u) {
         members = layout.member_count;
       } else {
         members = 0u;
       }
     }
-    const uint32_t declared_bits = layout.valid ? layout.bits : param.bits;
+    const uint32_t declared_bits = complex_fast_proven ? complex_bits : (layout.valid ? layout.bits : param.bits);
     const uint32_t elem_bits = homogeneous
-                                   ? (layout.valid ? layout.first_member_bits : param.element_bits)
+                                   ? (complex_fast_proven ? complex_elem : (layout.valid ? layout.first_member_bits : param.element_bits))
                                    : 0u;
     const uint32_t elem_bytes = homogeneous
-                                    ? (layout.valid ? layout.first_member_bytes
-                                                    : (elem_bits > 0u ? ceil_div(elem_bits, 8u) : 0u))
+                                    ? (complex_fast_proven ? complex_nat_align
+                                                           : (layout.valid ? layout.first_member_bytes
+                                                                           : (elem_bits > 0u ? ceil_div(elem_bits, 8u) : 0u)))
                                     : 0u;
     const bool explicit_bits_proven = declared_bits > 0u;
     const bool hom_size_matches = !homogeneous || !explicit_bits_proven ||
                                   (members > 0u && elem_bits > 0u &&
                                    static_cast<uint64_t>(declared_bits) == static_cast<uint64_t>(members) * static_cast<uint64_t>(elem_bits));
     const bool hom_proven = !homogeneous ||
+                            complex_fast_proven ||
                             (layout.valid && members > 0u && elem_bits > 0u &&
                              elem_bytes > 0u && elem_bytes * 8u == elem_bits && hom_size_matches &&
                              layout.members_homogeneous && !agg_meta_invalid &&
@@ -2051,9 +2166,64 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
   }
 
   const bool is_ptr = (ret.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
+  const bool is_complex = !is_ptr && has_complex_spelling(type, cls);
+  if (is_complex && !ret.has_layout && ret.members == nullptr) {
+    if (ret.is_hfa == TriBool::INVALID || ret.is_hva == TriBool::INVALID) {
+      out.is_void = false;
+      out.bits = ret.bits;
+      out.aggregate = true;
+      out.partial = true;
+      out.abi_class = AbiClass::AGGREGATE_METADATA_UNPROVEN;
+      out.reason = "aapcs64-return-hfa-hva-metadata-invalid";
+      return;
+    }
+    const uint32_t elem_bits = parse_complex_fp_elem_bits(type, long_double_64);
+    const uint32_t total_bits = elem_bits * 2u;
+    const uint32_t total_bytes = total_bits / 8u;
+    const uint32_t nat_align = elem_bits / 8u;
+    const bool align_ok = ret.alignment == 0u ||
+        (is_power_of_two(ret.alignment) &&
+         (long_double_64 ? (ret.alignment >= nat_align && (total_bytes % ret.alignment) == 0u)
+                         : (ret.alignment == nat_align)));
+    const bool ok = elem_bits > 0u &&
+        (ret.bits > 0u || ret.bytes > 0u) &&
+        (ret.bits == 0u || ret.bits == total_bits) &&
+        (ret.bytes == 0u || ret.bytes == total_bytes) &&
+        align_ok &&
+        ret.is_hfa != TriBool::FALSE_VAL &&
+        ret.is_hva != TriBool::TRUE_VAL && !str_contains_ci(cls, "hva") &&
+        ret.member_count == 0u && ret.element_bits == 0u;
+    if (!ok) {
+      out.is_void = false;
+      out.bits = ret.bits;
+      out.aggregate = true;
+      out.partial = true;
+      out.abi_class = AbiClass::HFA_UNPROVEN;
+      out.reason = "aapcs64-homogeneous-return-layout-not-proven";
+      return;
+    }
+    out.is_void = false;
+    out.bits = total_bits;
+    out.bytes = total_bytes;
+    out.aggregate = true;
+    out.homogeneous_layout_proven = true;
+    out.members = 2u;
+    out.element_bits = elem_bits;
+    out.abi_class = AbiClass::HFA;
+    out.reg_count = 2u;
+    out.piece_count = 2u;
+    for (uint8_t i = 0u; i < 2u; ++i) {
+      out.regs[i] = RegRef{RegBank::FP, i};
+      out.pieces[i] = AbiPiece{
+          i, i, false, out.regs[i], 0u, 0u, elem_bits, nat_align,
+          static_cast<uint32_t>(i) * nat_align, AbiClass::HFA};
+    }
+    return;
+  }
   const bool aggregate = !is_ptr &&
                          (ret.is_aggregate == TriBool::TRUE_VAL ||
                           ret.has_layout || ret.members != nullptr ||
+                          is_complex ||
                           has_aggregate_spelling(type, cls));
   const uint32_t explicit_bits = ret.bits;
   const ValidatedLayout layout = aggregate ? validate_canonical_layout(ret, explicit_bits, long_double_64) : ValidatedLayout{};
