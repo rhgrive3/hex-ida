@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { traceThresholdSources } from '../js/analysis/threshold-source.js';
+import { ProgramIndex } from '../js/program.js';
 
 const base = 0x100000000n;
 const producer = 0x100;
@@ -27,7 +28,7 @@ function fixture(words, site, { keyBits, callerEnd = words.length * 4, producerS
       .map(([start,end]) => ({start:va(start),end:va(end)})).find((f) => f.start <= addr && f.end > addr && off >= 0);
   };
   return { codeBytes:bytes, textLo:base, anchors:[{ addr:va(consumer), site:va(consumer + 4), keyArg:1, keyBits }],
-    program:{ functionRange, callersOf:() => [{ from:base, site:va(site) }] } };
+    program:{ functionRange, callersOf:() => [{ addr:base, site:va(site) }] } };
 }
 
 test('finds a must-origin across alternate control flow and an indirect call', () => {
@@ -73,4 +74,21 @@ test('does not reject harmless unreachable alignment bytes, but honors abort', (
   const input = fixture(words,8);
   assert.equal(traceThresholdSources(input).length, 1);
   assert.deepEqual(traceThresholdSources({ ...input, signal:AbortSignal.abort() }), []);
+});
+
+
+test('real ProgramIndex edges and addr-only adapters preserve the same register-origin witness', () => {
+  const words=[call(0,producer),mov(1,0),call(8,consumer),ret];
+  const input=fixture(words,8);
+  const expected=[{addr:va(producer),site:base,consumer:va(consumer),consumerSite:va(8),keyArg:1}];
+  assert.deepEqual(traceThresholdSources(input),expected);
+  const symbols={functionCount:4,functionAt:input.program.functionRange};
+  const program=new ProgramIndex({callCount:2,callFrom:BigUint64Array.from([base,va(8)]),
+    callTo:BigUint64Array.from([va(producer),va(consumer)]),callKind:Uint8Array.from([0,0])},
+    symbols,{id:'text',vmAddr:base,size:BigInt(input.codeBytes.length)});
+  const rows=program.callersOf(va(consumer),{include:['direct','tail'],limit:24});
+  assert.equal(rows[0].addr,base);
+  assert.deepEqual(traceThresholdSources({...input,program}),expected);
+  assert.deepEqual(traceThresholdSources({...input,program:{functionRange:input.program.functionRange,callersOf:()=>[{from:base,site:va(8)}]}}),expected);
+  assert.deepEqual(traceThresholdSources({...input,program:{functionRange:input.program.functionRange,callersOf:()=>[{addr:base,from:va(other),site:va(8)}]}}),[]);
 });

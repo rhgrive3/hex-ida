@@ -191,7 +191,7 @@ export async function findThresholdCoefficients({ codeBytes, textLo, dataSection
   let trials = 0;
   for (let branch = 0; branch + 4 < end; branch += 4) {
     if (branch && (branch & 0xfffff) === 0) {
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0)); // clock-ok: cooperative yield to UI and cancellation
       signal?.throwIfAborted();
     }
     const w = read(branch), condition = w & 15;

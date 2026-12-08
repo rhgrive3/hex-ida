@@ -198,7 +198,7 @@ function sinkOf(action, entityGoal) {
  */
 export function compileGoal(text, { presetId } = {}) {
   const preset = presetId == null ? null : goalFromPreset(presetId);
-  if (presetId != null && !preset) throw new RangeError('Unknown goal preset: ' + presetId);
+  if (presetId != null && !preset) throw new RangeError('goal-preset-unknown');
   const raw = String(text || preset?.text || '').trim();
 
   const originalGoal = preset || parseGoal(raw);

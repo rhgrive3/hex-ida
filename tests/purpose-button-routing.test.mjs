@@ -20,7 +20,7 @@ test('a fixed purpose chooses its entity by id, not competing translated words',
   assert.equal(matchName(picked.goal, 'renderInterval'), null);
   assert.equal(matchField(picked.goal, 'renderInterval'), null);
   assert.ok(matchName(picked.goal, 'recastDuration'));
-  assert.throws(() => compileGoal('movement speed', { presetId: 'not-a-preset' }), RangeError);
+  assert.throws(() => compileGoal('movement speed', { presetId: 'not-a-preset' }), { name:'RangeError', message:'goal-preset-unknown' });
 });
 
 test('medal count and score purposes keep separate evidence vocabularies in both languages', () => {

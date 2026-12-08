@@ -9,7 +9,7 @@ import { decodeBrReg, decodeRegUsage, isPauthBlr, isRet } from './arm64-insn-bit
 /** @typedef {{start:bigint,end:bigint}} Range */
 /** @typedef {{addr:bigint,site:bigint,keyArg:number,keyBits?:number}} Anchor */
 /** @typedef {{functionRange:(address:bigint)=>Range|null,
- * callersOf:(address:bigint,options:{include:string[],limit:number})=>{from:bigint,site:bigint}[]}} Graph */
+ * callersOf:(address:bigint,options:{include:string[],limit:number})=>{addr?:bigint,from?:bigint,site:bigint}[]}} Graph */
 /** @typedef {{addr:bigint,site:bigint,consumer:bigint,consumerSite:bigint,keyArg:number}} Witness */
 
 const MAX_CODE_BYTES = 32 * 1024 * 1024;
@@ -177,7 +177,10 @@ export function traceThresholdSources({ codeBytes, textLo, program, anchors, sig
     const visited = new Set();
     for (const edge of callers.slice(0, MAX_CALLERS_PER_ANCHOR)) {
       if (signal?.aborted || remaining.words <= 0 || remaining.transfers <= 0) break;
-      const caller = edge?.from;
+      // ProgramIndex exposes addr as the caller's canonical address; older
+      // adapters may still provide from. Contradictory aliases are not proof.
+      if (edge?.addr != null && edge?.from != null && edge.addr !== edge.from) continue;
+      const caller = edge?.addr ?? edge?.from;
       if (visited.has(caller)) continue;
       const range = exactRange(caller);
       if (!range || typeof edge.site !== 'bigint' || edge.site < caller || edge.site >= range.end ||

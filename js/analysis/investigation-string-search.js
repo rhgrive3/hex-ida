@@ -16,7 +16,7 @@ function yieldToTask() {
   const scheduler = globalThis.scheduler;
   return typeof scheduler?.yield === 'function'
     ? scheduler.yield()
-    : new Promise(resolve => setTimeout(resolve, 0));
+    : new Promise(resolve => setTimeout(resolve, 0)); // clock-ok: cooperative UI yield, not elapsed-time evidence
 }
 
 function toInteger(value) {
