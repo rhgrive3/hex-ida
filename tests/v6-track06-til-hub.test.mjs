@@ -399,7 +399,7 @@ await test('C11 header parser: structs, bitfields, #pragma pack, typedefs, enums
     extern const char *format_packet(const struct BitHeader *hdr, int count, ...);
   `;
 
-  const parsed = parseLocalTypesHeader(header);
+  const parsed = parseLocalTypesHeader(header, { target: 'arm64-apple-darwin' });
   assert.equal(parsed.includes.length, 2);
   assert.equal(parsed.defines.get('MAGIC_BASE'), 0x100);
   assert.equal(parsed.defines.get('MAGIC_SHIFT'), 0x108);
