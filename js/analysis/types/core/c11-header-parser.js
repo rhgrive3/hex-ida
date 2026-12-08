@@ -726,6 +726,7 @@ export function preprocessC11Header(source, options = {}) {
   // Each branch owns its pack stack. Merge all feasible states at #endif;
   // a common top value is exact even if earlier push/pop history differs.
   const packByLine = new Map();
+  const uncertainConditionByLine = new Map();
   let packStates = [[{ pack:0, label:null }]];
   const unknownHistory = (pack = null) => [{pack, label:null, unknownHistory:true}];
   const mergePackStates = (states) => {
@@ -927,6 +928,9 @@ export function preprocessC11Header(source, options = {}) {
     return isTargetPredefinedMacro(name) || sawInclude;
   };
   const findNextDirectiveGuard = (startLn, expectedName) => {
+    // An include processed before this directive can define the macro.
+    // A default-value #ifndef after it is not a file include guard.
+    if (sawInclude) return null;
     for (let k = startLn + 1; k < rawLines.length; k++) {
       const t = rawLines[k].trim();
       if (!t) continue;
@@ -987,7 +991,7 @@ export function preprocessC11Header(source, options = {}) {
     const parentActive = isCondActive();
     const parentUncertain = isCondUncertain();
     if (parentActive && cond === null) markUnknown(line);
-    condStack.push({ parentActive, parentUncertain,
+    condStack.push({ parentActive, parentUncertain, conditionalLine:line, armLine:line,
       active:parentActive && cond !== false, uncertain:parentUncertain || cond === null,
       branchTaken:cond === true, maybeTaken:cond === null,
       packEntry:packStates, packOutcomes:[],
@@ -1001,6 +1005,9 @@ export function preprocessC11Header(source, options = {}) {
       if (isCondActive()) {
         const lineNo = outLines.length + 1;
         packByLine.set(lineNo, effectivePack());
+        const uncertain = condStack.filter(frame => frame.active && frame.maybeTaken)
+          .map(frame => `${frame.conditionalLine}:${frame.armLine}`).join(',');
+        if (uncertain) uncertainConditionByLine.set(lineNo, uncertain);
         // Only snapshot facts for referenced names; later writes cannot
         // retroactively alter declarations retained within an earlier arm.
         const facts = new Map();
@@ -1052,6 +1059,7 @@ export function preprocessC11Header(source, options = {}) {
         if (!top.parentActive || top.branchTaken) {
           top.active = false;
         } else {
+          top.armLine = ln + 1;
           const cond = evalIfCond(elifMatch[1].trim());
           if (cond === null) markUnknown(ln + 1);
           top.active = cond !== false;
@@ -1068,6 +1076,7 @@ export function preprocessC11Header(source, options = {}) {
         const top = condStack[condStack.length - 1];
         finishPackArm(top);
         finishMacroArm(top);
+        top.armLine = ln + 1;
         top.active = top.parentActive && !top.branchTaken;
         top.uncertain = top.parentUncertain || top.maybeTaken;
         top.branchTaken = true;
@@ -1194,6 +1203,7 @@ export function preprocessC11Header(source, options = {}) {
     diagnostics,
     packByLine,
     macroByLine,
+    uncertainConditionByLine,
   };
 }
 
@@ -1285,7 +1295,7 @@ const TYPE_SPEC_KEYWORDS = new Set([
 export function parseLocalTypesHeader(source, options = {}) {
   const { abi } = resolveTargetAbi(options);
   const maxDepth = options.maxDepth ?? PARSER_MAX_DEPTH;
-  const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine, macroByLine } = preprocessC11Header(source, options);
+  const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine, macroByLine, uncertainConditionByLine } = preprocessC11Header(source, options);
   const tokens = tokenizeC11(code);
 
   const structs = new Map();
@@ -1615,6 +1625,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
 
   function parseStructOrUnionSpecifier(tagKind, depth = 0) {
+    const startPos = pos;
     const startTok = consume(); // 'struct' or 'union'
     const preAttr1 = skipAttributes();
     let isPacked = Boolean(preAttr1.isPacked);
@@ -1731,7 +1742,19 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (unresolvedExtent) diagnostics.push({line:startTok.line, message:`Unresolved macro extent for ${structName}`});
       const unresolvedAlign = alignUnknown || fields.some(field => field.alignUnknown);
       if (unresolvedAlign) diagnostics.push({line:startTok.line, message:`Unresolved alignment for ${structName}`});
-      const layoutUnknown = unresolvedPack || unresolvedExtent || unresolvedAlign;
+      // Retained uncertain arms are useful for discovery, but cannot be
+      // concatenated into a certified member layout. An enclosing uncertain
+      // arm alone does not change the layout of a complete definition.
+      const entryCondition = uncertainConditionByLine.get(startTok.line) ?? '';
+      let unresolvedMembers = false;
+      for (let i = startPos; i < pos; i++) {
+        if ((uncertainConditionByLine.get(tokens[i].line) ?? '') !== entryCondition) {
+          unresolvedMembers = true;
+          break;
+        }
+      }
+      if (unresolvedMembers) diagnostics.push({line:startTok.line, message:`Unresolved conditional members for ${structName}`});
+      const layoutUnknown = unresolvedPack || unresolvedExtent || unresolvedAlign || unresolvedMembers;
       const def = {
         kind: tagKind,
         name: structName,

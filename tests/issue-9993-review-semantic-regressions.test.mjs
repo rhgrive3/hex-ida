@@ -1845,3 +1845,41 @@ test('ida-style dropRedundantParens guards token-merging sequences a/(*b), a+(+b
     else globalThis.HEX_ENGINE = prevEngine;
   }
 });
+
+test('C11 unresolved conditional members do not certify combined composite layout', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const parsed = parseLocalTypesHeader([
+    'struct S {', '#ifdef USE_WIDE', 'long long v;', '#else', 'int v;', '#endif', '};',
+    'struct Parent { struct S s; char tag; };',
+    'union U {', '#ifdef UNKNOWN_MEMBER', 'long long wide;', '#endif', 'int narrow;', '};',
+    '#define KNOWN 1',
+    'struct Known {', '#if KNOWN', 'int value;', '#else', 'long long wrong;', '#endif', '};',
+    '#ifdef UNKNOWN_OUTER', 'struct Entire { int value; };', '#endif',
+  ].join('\n'));
+  for (const [map,name] of [[parsed.structs,'S'],[parsed.structs,'Parent'],[parsed.unions,'U']]) {
+    assert.equal(map.get(name)?.layoutState, 'partial', name);
+  }
+  assert.equal(parsed.structs.get('Known')?.size, 4);
+  assert.equal(parsed.structs.get('Entire')?.size, 4);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.equal(ir.structLayouts.some(x => ['S','Parent','U'].includes(x.name)), false);
+  assert.equal(ir.structLayouts.find(x => x.name === 'Known')?.totalSize, 4);
+});
+
+test('C11 fallback macro after an unresolved include is not a file guard', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  for (const opening of ['#ifndef PATH_MAX', '#if !defined(PATH_MAX)']) {
+    const parsed = parseLocalTypesHeader([
+      '#include "config.h"', opening, '#define PATH_MAX 256', '#endif',
+      'struct S { char path[PATH_MAX]; };',
+    ].join('\n'));
+    assert.equal(parsed.structs.get('S')?.layoutState, 'partial');
+    assert.equal(compileParsedHeaderToIr(parsed).structLayouts.some(x => x.name === 'S'), false);
+  }
+  const guard = parseLocalTypesHeader([
+    '#ifndef REAL_HEADER_H', '#define REAL_HEADER_H',
+    '#include "config.h"', 'struct S { char c; };', '#endif',
+  ].join('\n'));
+  assert.equal(guard.structs.get('S')?.size, 1);
+  assert.equal(guard.structs.get('S')?.layoutState, 'defined');
+});
