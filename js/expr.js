@@ -1173,8 +1173,14 @@ export function buildValues(model, opts) {
         }
         return snapshot;
       };
-      emit(dst, node('bin', { op: base === 'smulh' ? 'smulh' : 'umulh',
-        a: highOperand(insn.ops[1], A()), b: highOperand(insn.ops[2], B()) }));
+      const mulHighA = highOperand(insn.ops[1], A());
+      const mulHighB = highOperand(insn.ops[2], B());
+      const mulHigh = node('bin', { op: base === 'smulh' ? 'smulh' : 'umulh', a: mulHighA, b: mulHighB });
+      if (dst && dst !== 'zr' &&
+          (dependsOnRegOrCall(mulHighA, dst) || dependsOnRegOrCall(mulHighB, dst))) {
+        mulHigh.selfClobberedInput = true;
+      }
+      emit(dst, mulHigh);
       // SMULH did not write these source registers. Keep their original
       // producer attached even when an overwritten address dependency would
       // otherwise evict a load and discard its provenance.
@@ -1662,6 +1668,7 @@ function soloMagic(n) {
   // here when the full signed dividend is proven nonnegative by UXTW.
   if (n.op === 'sar') {
     const u = (n.bits || 64) === 64 ? unwrapShift(n) : null;
+    if (u?.inner?.selfClobberedInput) return null;
     const hi = u && directPositiveSignedHigh(u.inner);
     if (!hi) return null;
     // An eager rewrite may make both the quotient and a later correction
@@ -1745,7 +1752,8 @@ export function diagnoseDirectSignedDivision(n) {
   if (n.op === 'sar') {
     const d = oldCandidate(n);
     if (!d || !boundedDiagnosticExtensions(d.high.n) || soloMagic(n)) return null;
-    const reason = !roundOK(d) ? 'rounding-bound'
+    const reason = d.inner.selfClobberedInput ? 'self-clobbered-input'
+      : !roundOK(d) ? 'rounding-bound'
       : d.high.n?.op === 'uxt32' ? 'nonnegative-derived'
       : 'uncorrected-signed-floor';
     return { divisor: d.divisor, reason, carrierKind: signedDivisionCarrierKind(d.high.n) };
@@ -1758,7 +1766,9 @@ export function diagnoseDirectSignedDivision(n) {
           ![31n, 63n].includes(constOf(sign.b)) ||
           !same(d.inner, boundedDiagnosticExtensions(sign.a, true)) ||
           signFix(rawShifted, rawSign, n.bits)) continue;
-      const reason = roundOK(d) ? 'correction-width-identity' : 'rounding-bound';
+      const reason = d.inner.selfClobberedInput ? 'self-clobbered-input'
+        : roundOK(d) ? 'correction-width-identity'
+        : 'rounding-bound';
       return { divisor: d.divisor, reason, carrierKind: signedDivisionCarrierKind(d.high.n) };
     }
   }
@@ -1943,6 +1953,7 @@ function asMagicDivision(inner, shift, op) {
   }
   const hi = magicHigh(core);
   if (hi) {
+    if (core.selfClobberedInput) return null;
     // New full-width snapshots only admit the direct signed path below,
     // whose width and rounding are proved. Do not extend the weaker
     // unsigned or add-self recognizers to a previously unreachable shape.
