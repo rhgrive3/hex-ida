@@ -1434,3 +1434,92 @@ test('Win64 and SysV return overrides classify vector pointer types (__m256 *, _
   assert.equal(sysvFromVec.reg, 'rax');
   assert.equal(sysvFromVec.bits, 64);
 });
+
+test('HexSig legacyV1 computes v1 tail CRC for x86_64 tailLen>32 and ARM64 custom tailOffset', async () => {
+  const { buildHexSigMatchQuery } = await import('../js/analysis/signature/hexsig-auto-scanner.js');
+  const { HexSigIndex } = await import('../js/analysis/signature/hex-sig-index.js');
+  const {
+    HEXSIG_ARCH_ARM64,
+    HEXSIG_ARCH_X86_64,
+    HEXSIG_ENTRY_FLAGS,
+    computeSignatureWindowCRC,
+    extractHexSig,
+  } = await import('../js/analysis/signature/hex-sig-extractor.js');
+  const { encodeHsig1Pack, decodeHsig1Pack } = await import('../js/analysis/signature/hex-sig-pack.js');
+  const { x8664HexSigNormalizer } = await import('../js/targets/architecture/x86_64/hexsig-norm.js');
+  const { arm64HexSigNormalizer } = await import('../js/targets/architecture/arm64/hexsig-norm.js');
+
+  // 1) x86_64: tailOffset=32, tailLen=41 with movabs crossing the 32-byte chunk boundary
+  const x64Code = Uint8Array.from([
+    ...Array(32 + 30).fill(0x90),
+    0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8,
+    0xc3,
+  ]);
+  const x64CrcV1 = computeSignatureWindowCRC(x64Code, HEXSIG_ARCH_X86_64, 1, 32, 41);
+  const x64CrcV2 = computeSignatureWindowCRC(x64Code, HEXSIG_ARCH_X86_64, 2, 32, 41);
+  assert.notEqual(x64CrcV1, x64CrcV2);
+
+  const x64SigV1 = extractHexSig(x64Code, x8664HexSigNormalizer, {
+    normalizerVersion: 1,
+    tailOffset: 32,
+    tailLen: 41,
+  });
+  const x64EntryV1 = decodeHsig1Pack(encodeHsig1Pack({
+    entries: [{
+      ...x64SigV1,
+      symbolName: 'x64_v1_long_tail',
+      baseConfidence: 900,
+      minFuncLen: x64Code.length,
+    }],
+    version: 1,
+  })).entries[0];
+  const x64Query = buildHexSigMatchQuery(x64Code, HEXSIG_ARCH_X86_64, () => ({
+    tailOffset: 32,
+    tailLen: 41,
+    crc16: x64CrcV2,
+  }));
+  assert.equal(x64Query.legacyV1.crc16, x64CrcV1);
+  const x64Match = new HexSigIndex([x64EntryV1]).match(x64Query);
+  assert.equal(x64Match.matched, true);
+  assert.equal(x64Match.exactPatternMatch, true);
+  assert.equal(x64Match.symbolName, 'x64_v1_long_tail');
+
+  // 2) ARM64: tailOffset=64, tailLen=12 (tailOffset !== pattern.length)
+  const words = [...Array(16).fill(0xd503201f), 0x90000000, 0xf8408401, 0xf9400802];
+  const armCode = new Uint8Array(words.length * 4);
+  const dv = new DataView(armCode.buffer);
+  words.forEach((w, i) => dv.setUint32(i * 4, w >>> 0, true));
+
+  const armCrcV1Off64 = computeSignatureWindowCRC(armCode, HEXSIG_ARCH_ARM64, 1, 64, 12);
+  const armCrcV1Off32 = computeSignatureWindowCRC(armCode, HEXSIG_ARCH_ARM64, 1, 32, 12);
+  const armCrcV2Off64 = computeSignatureWindowCRC(armCode, HEXSIG_ARCH_ARM64, 2, 64, 12);
+  assert.notEqual(armCrcV1Off64, armCrcV1Off32);
+  assert.notEqual(armCrcV1Off64, armCrcV2Off64);
+
+  const armSigV1 = extractHexSig(armCode, arm64HexSigNormalizer, {
+    normalizerVersion: 1,
+    tailOffset: 64,
+    tailLen: 12,
+  });
+  const armEntryV1 = decodeHsig1Pack(encodeHsig1Pack({
+    entries: [{
+      ...armSigV1,
+      symbolName: 'arm64_v1_off64',
+      flags: HEXSIG_ENTRY_FLAGS.HAS_TAIL_CRC,
+      baseConfidence: 900,
+      minFuncLen: armCode.length,
+    }],
+    version: 1,
+  })).entries[0];
+  const armQuery = buildHexSigMatchQuery(armCode, HEXSIG_ARCH_ARM64, () => ({
+    tailOffset: 64,
+    tailLen: 12,
+    crc16: armCrcV2Off64,
+  }));
+  assert.equal(armQuery.legacyV1.tailOffset, 64);
+  assert.equal(armQuery.legacyV1.crc16, armCrcV1Off64);
+  const armMatch = new HexSigIndex([armEntryV1]).match(armQuery);
+  assert.equal(armMatch.matched, true);
+  assert.equal(armMatch.exactPatternMatch, true);
+  assert.equal(armMatch.symbolName, 'arm64_v1_off64');
+});

@@ -551,7 +551,7 @@ const HEXSIG_QUERY_PROTO = Object.defineProperty({}, 'legacyV1', {
         length: legacyPattern.length,
         patternHash64: fnv1a64(legacyPattern),
         crc16: this.tailLen > 0
-          ? computeSignatureWindowCRC(this.codeBytes, this.arch, 1, this.pattern.length, this.tailLen, this.normalizationMode)
+          ? computeSignatureWindowCRC(this.codeBytes, this.arch, 1, this.tailOffset, this.tailLen, this.normalizationMode)
           : crc16Ccitt(legacyPattern, legacyPattern.length > 16 ? 16 : 0, legacyPattern.length),
         tailOffset: this.tailOffset,
         tailLen: this.tailLen,
@@ -561,7 +561,9 @@ const HEXSIG_QUERY_PROTO = Object.defineProperty({}, 'legacyV1', {
         pattern: this.pattern,
         length: this.length,
         patternHash64: this.patternHash64,
-        crc16: this.crc16,
+        crc16: (this.tailLen > 32 && this.codeBytes instanceof Uint8Array)
+          ? computeSignatureWindowCRC(this.codeBytes, this.arch, 1, this.tailOffset, this.tailLen, this.normalizationMode)
+          : this.crc16,
         tailOffset: this.tailOffset,
         tailLen: this.tailLen,
       };
