@@ -213,6 +213,9 @@ static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
     case DEC_TBNZ:
     case DEC_BR:
     case DEC_RET:
+    // BRK/UDF decode no register (rd stays 0) and write nothing. Guard
+    // (PR #10016, regression test_ir_ssa_gp_write_native "brk #1"/"udf #1").
+    case DEC_TRAP:
     case DEC_NOP:
     case DEC_CCMP_REG:
     case DEC_CCMP_IMM:

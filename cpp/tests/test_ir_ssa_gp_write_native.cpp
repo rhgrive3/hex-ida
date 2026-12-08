@@ -32,6 +32,12 @@ const WriteCase kCases[] = {
     {0x54000020u, 0x00000000u, 0x00000000u, "b.eq .+4"},
     {0xD61F0060u, 0x00000000u, 0x00000000u, "br x3"},
     {0xD65F0060u, 0x00000000u, 0x00000000u, "ret x3"},
+    {0xD4200020u, 0x00000000u, 0x00000000u, "brk #1"},
+    {0x00000001u, 0x00000000u, 0x00000000u, "udf #1"},
+    // A call writes X30; the callee may also clobber X0-X18 (and X16/X17 are
+    // veneer scratch), so reporting those is accepted.
+    {0x94000001u, 0x40000000u, 0x0007FFFFu, "bl .+4"},
+    {0xD63F0060u, 0x40000000u, 0x0007FFFFu, "blr x3"},
     {0x91000483u, 0x00000008u, 0x00000000u, "add x3, x4, #1"},
     {0x11000483u, 0x00000008u, 0x00000000u, "add w3, w4, #1"},
     {0xF100047Fu, 0x00000000u, 0x00000000u, "cmp x3, #1"},
