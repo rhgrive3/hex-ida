@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: generated-userscript-main-sync-${{ github.event.pull_request.number || 'main' }}
+  group: generated-userscript-main-sync-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -54,7 +54,9 @@ jobs:
           if [[ "$EVENT" == workflow_dispatch || "$EVENT" == pull_request ]]; then
             echo 'build=true' >> "$GITHUB_OUTPUT"
           else
-            echo "build=$(node tools/validation/generated-train.mjs plan)" >> "$GITHUB_OUTPUT"
+            build=$(node tools/validation/generated-train.mjs plan)
+            [[ "$build" == true || "$build" == false ]]
+            echo "build=$build" >> "$GITHUB_OUTPUT"
           fi
       - name: Install frozen WASM toolchain
         if: steps.plan.outputs.build == 'true'
@@ -82,7 +84,12 @@ jobs:
       - name: Stage only canonical tracked outputs
         if: steps.plan.outputs.build == 'true'
         id: projection
-        run: echo "changed=$(node tools/validation/generated-train.mjs stage)" >> "$GITHUB_OUTPUT"
+        shell: bash
+        run: |
+          set -euo pipefail
+          changed=$(node tools/validation/generated-train.mjs stage)
+          [[ "$changed" == true || "$changed" == false ]]
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
       - name: Publish exact-source generated-only PR
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.projection.outputs.changed == 'true'
         env:
@@ -113,7 +120,8 @@ jobs:
           else
             git -c core.hooksPath=/dev/null push origin "HEAD:refs/heads/$branch"
           fi
-          if [[ -n "$(gh pr list --state open --base main --head "$branch" --json number --jq '.[].number')" ]]; then
+          existing_pr="$(gh pr list --state open --base main --head "$branch" --json number --jq '.[].number')"
+          if [[ -n "$existing_pr" ]]; then
             echo 'Exact-source generated PR already exists.'
             exit 0
           fi
