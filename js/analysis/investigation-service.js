@@ -149,7 +149,7 @@ function budgetConfig(options, key, defaults) {
 }
 
 function budgetProfileKey(config) {
-  return Object.keys(config).sort().map((key) => `${key}:${config[key]}`).join('|');
+  return Object.keys(config).sort((a, b) => a < b ? -1 : a > b ? 1 : 0).map((key) => `${key}:${config[key]}`).join('|');
 }
 function budgetProfileCovers(available, requested) {
   if (!available || typeof available !== 'object') return false;
@@ -266,7 +266,7 @@ function pinCacheKey(snapshotId, goal) {
 function canonicalExpectsDigest(goal) {
   const expects = goal?.expects;
   if (!expects || typeof expects !== 'object' || Array.isArray(expects)) return '';
-  return Object.keys(expects).filter((name) => !!expects[name]).sort().join('|');
+  return Object.keys(expects).filter((name) => !!expects[name]).sort((a, b) => a < b ? -1 : a > b ? 1 : 0).join('|');
 }
 // Bind the compiled matching semantics as well as the visible goal text.
 // RegExp objects need explicit serialization; JSON otherwise maps them to {}.
@@ -274,7 +274,7 @@ export function compiledPinGoalDigest(goal) {
   return JSON.stringify(goal ?? null, (_key, value) => {
     if (value instanceof RegExp) return { source:value.source, flags:value.flags };
     if (value && typeof value === 'object' && !Array.isArray(value)) {
-      return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+      return Object.fromEntries(Object.keys(value).sort((a, b) => a < b ? -1 : a > b ? 1 : 0).map(key => [key, value[key]]));
     }
     return typeof value === 'bigint' ? { bigint:String(value) } : value;
   });
