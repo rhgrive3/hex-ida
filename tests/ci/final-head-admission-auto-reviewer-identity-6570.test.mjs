@@ -35,7 +35,7 @@ const evaluate = (reviews) => evaluateFinalHeadAdmission({
 });
 
 const workflowSource = fs.readFileSync(
-  new URL('../../.github/workflows/final-head-admission.yml', import.meta.url),
+  new URL('../../.github/workflows/final-head-admission-events.yml', import.meta.url),
   'utf8',
 );
 assert.ok(

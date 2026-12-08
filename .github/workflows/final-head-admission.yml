@@ -1,52 +1,8 @@
 name: Final head admission
 
-# External status changes, workflow reruns/completions and reviews trigger live
-# exact-head evaluation. The scheduled sweep is only a backstop. GitHub creates
-# a status-event workflow record before job filters; coalescing saves runners,
-# not those records. All status writers use the same exact-head concurrency key.
-# The sweep/manual planner is read-only; only changed heads get writer jobs.
-# pull_request_target was removed: since 2026-12-02 GitHub rejects it for this
-# public repository (every run ended in startup_failure). A new head has no
-# admission status until its first CI event, which consumers read as not
-# admitted (fail closed).
+# Scheduled/manual backstop; live events use final-head-admission-events.yml.
+# Both load default-branch code and share the exact-head writer lock.
 on:
-  pull_request_review:
-    types: [submitted, edited, dismissed]
-  pull_request_review_comment:
-    types: [created, edited, deleted]
-  status:
-  workflow_run:
-    workflows:
-      - PR fast gate
-      # `+` is a filter-pattern operator; unescaped "C++" fails trigger parsing
-      # (startup_failure on every workflow_run via deleted BuildFailed workflow).
-      - C\+\+ Native Tests
-      - Test registry
-      - Sandbox security
-      - Invariant Gates
-      - Agent loop resilience
-      - AI evaluation contract
-      - Issue 2528 canonical claims authority
-      - Migration guardrails
-      - Phase 7 ownership
-      - Phase 8 ownership
-      - Phase 4 exact-SHA release validation
-      - Phase 6 release validation
-      - Phase 7 release validation
-      - Phase 8 release validation
-      - Phase 9 preflight
-      - Phase 10 release validation
-      - Phase 11 release validation
-      - Phase 12 release validation
-      - Stage 1 analysis truth validation
-      - Stage 2 authority runtime rebuild validation
-      - Stage 2 non-physical closure proof
-      - Cross-binary accuracy
-      - Ghidra decompiler differential
-      - UI regression
-      - Universal binary platform
-      - ChatGPT userscript host
-    types: [in_progress, completed]
   schedule:
     - cron: '13,43 * * * *'
   workflow_dispatch:
@@ -58,60 +14,18 @@ on:
         default: ''
 
 permissions:
+  actions: read
   checks: read
   contents: read
   pull-requests: read
   statuses: write
 
 jobs:
-  admission:
-    name: exact-head-admission-controller
-    # Filter feedback/advisory events before entering the writer queue.
-    if: >-
-      ${{
-        (github.event_name == 'status'
-          && github.event.context != 'hex/final-head-admission'
-          && github.event.context != 'CodeRabbit')
-        || github.event_name == 'pull_request_review'
-        || github.event_name == 'pull_request_review_comment'
-        || (github.event_name == 'workflow_run'
-          && (github.event.action != 'in_progress' || github.event.workflow_run.run_attempt > 1)
-          && !(github.event.workflow_run.event == 'push'
-            && github.event.workflow_run.head_branch == github.event.repository.default_branch))
-      }}
-    concurrency:
-      group: final-head-admission-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.event.sha }}
-      cancel-in-progress: false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      # Never execute PR-head code in this privileged workflow. The evaluator is
-      # loaded only from the repository's default branch.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          fetch-depth: 1
-          persist-credentials: false
-          sparse-checkout: tools/validation/final-head-admission.mjs
-          sparse-checkout-cone-mode: false
-
-      - name: Evaluate exact-head admission evidence
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          script: |
-            const { pathToFileURL } = require('node:url');
-            const path = require('node:path');
-            const evaluator = await import(pathToFileURL(
-              path.join(process.env.GITHUB_WORKSPACE, 'tools/validation/final-head-admission.mjs'),
-            ).href);
-            await evaluator.runFinalHeadAdmissionController({
-              github, context, core,
-            });
-
   plan:
     name: Final head admission / read-only planner
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     permissions:
+      actions: read
       checks: read
       contents: read
       pull-requests: read
