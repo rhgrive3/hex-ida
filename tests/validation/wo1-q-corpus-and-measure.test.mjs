@@ -17,6 +17,7 @@ import {
 import {
   ABI_MODE_CORPUS_ACCURATE,
   ABI_MODE_LEGACY_AAPCS64,
+  CLANG_CORPUS_ARGS,
   analyzeDecompiledC,
   checkClangSyntaxC,
   checkClangSyntaxCAsync,
@@ -719,9 +720,9 @@ test('WO1-Q: new metric extraction cannot compare against an older baseline', as
     functions: [{ idx: 0, stratum: 'tiny' }] };
   const nativeResults = new Map([[0, { idx: 0, status: 0, text: 'int f(void) { return 1; }' }]]);
   const current = await measureCorpus({ corpus, nativeResults, runClang: false });
-  assert.equal(current.measurementVersion, 6);
+  assert.equal(current.measurementVersion, 7);
   assert.equal(compareCorpusReports(current, { ...current }).ok, true);
-  for (const old of [undefined, 1, 2, 3, 4, 5]) {
+  for (const old of [undefined, 1, 2, 3, 4, 5, 6]) {
     const cmp = compareCorpusReports(current, { ...current, measurementVersion: old });
     assert.equal(cmp.ok, false);
     assert.ok(cmp.regressions.some(r => r.metric === 'measurementVersion'));
@@ -908,6 +909,19 @@ test('WO1-Q: parseCliArgs supports --clang binary selection and --abi-mode valid
   assert.equal(eqForm.abiMode, ABI_MODE_LEGACY_AAPCS64);
 
   assert.throws(() => parseCliArgs(['--abi-mode', 'bogus']), /Invalid --abi-mode/);
+});
+
+test('WO1-Q: the v7 Clang contract rejects a missing non-void return suppressed by v6', () => {
+  const clangBin = process.env.CLANG || 'clang';
+  const code = 'int f(void) { }\n';
+  const legacy = spawnSync(clangBin, ['-w', ...CLANG_CORPUS_ARGS], {
+    input: code, encoding: 'utf8',
+  });
+  assert.ifError(legacy.error);
+  assert.equal(legacy.status, 0, legacy.stderr);
+  const strict = checkClangSyntaxC(code, { clangBin });
+  assert.equal(strict.ok, false);
+  assert.match(strict.errorKind, /return-type/);
 });
 
 test('WO1-Q: checkClangSyntaxC enforces integer-to-pointer conversion policy', () => {

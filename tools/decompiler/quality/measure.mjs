@@ -9,7 +9,7 @@
  *     Runs the native C++20 decompiler runner (`native-decompile-runner.cpp`) over
  *     every function in the corpus (in bounded chunks with per-chunk timeouts),
  *     prepends `"#include <stdint.h>\n"` to `status === 0` outputs, runs
- *     `clang -fsyntax-only -x c -std=gnu11 -w -Wno-implicit-function-declaration`,
+ *     `clang -fsyntax-only -x c -std=gnu11 -Werror=int-conversion -Werror=return-type -Wno-implicit-function-declaration`,
  *     and reports per-stratum & overall:
  *       - success rate (`status === 0`)
  *       - clang syntax pass rate (rejecting empty / bodyless outputs as `empty_output`)
@@ -44,7 +44,8 @@ export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
 // Increment when metric extraction or comparison semantics change.
-export const CORPUS_MEASUREMENT_VERSION = 6;
+// v7: -w removed; non-void return diagnostics must not be suppressed.
+export const CORPUS_MEASUREMENT_VERSION = 7;
 
 export const ABI_MODE_LEGACY_AAPCS64 = 'legacy-aapcs64';
 export const ABI_MODE_CORPUS_ACCURATE = 'corpus-accurate';
