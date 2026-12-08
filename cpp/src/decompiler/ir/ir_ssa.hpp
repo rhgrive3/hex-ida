@@ -293,6 +293,11 @@ struct SsaFunction {
 // Irreducible CFGs are accepted (sets out->irreducible_cfg = true).
 bool is_known_noreturn_symbol(const char* sym, uint32_t len = 0u);
 
+// False only when the decoded instruction provably leaves X<reg> (and its W
+// alias) unchanged; reg 31 (SP/XZR) always yields false. Backward
+// reaching-definition scans over decoded words use this predicate.
+bool dec_insn_may_write_gp_reg(const DecInsn& d, uint8_t reg);
+
 HexStatus build_arm64_ssa(
     hex::Arena& arena,
     const uint32_t* words,

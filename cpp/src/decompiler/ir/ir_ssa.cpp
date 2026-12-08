@@ -129,7 +129,57 @@ static inline bool insn_writes_gp_reg_listed(const DecInsn& d, uint8_t reg) {
 // or store with base writeback) must stop the scan, not be skipped.
 static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
   if (reg >= 31u) return false;
+  // A call (BL, BLR, BLRAA/BLRAB[Z]) writes LR and may change every
+  // AAPCS64 caller-saved register X0-X18. X19-X29 are callee-saved.
+  if (d.kind == DEC_BL || d.kind == DEC_BLR || is_pac_call(d)) return reg <= 18u || reg == 30u;
   switch (d.kind) {
+    case DEC_SVC:
+      // The kernel returns results in X0/X1; treat every caller-saved
+      // register as possibly changed rather than rely on one OS's contract.
+      return reg <= 18u;
+    case DEC_PAC:
+      // PACIASP/AUTIASP/PACIBSP/AUTIBSP/XPACLRI sign, authenticate or strip
+      // X30 in place; their encodings carry no register field.
+      if (d.subop == PAC_PACIASP || d.subop == PAC_AUTIASP || d.subop == PAC_PACIBSP ||
+          d.subop == PAC_AUTIBSP || d.subop == PAC_XPACLRI) {
+        return reg == 30u;
+      }
+      // XPACI/XPACD, PAC*/AUT* Xd,Xn (and the X17/X30 HINT forms), PACGA.
+      if (d.subop == PAC_XPACI || d.subop == PAC_XPACD || d.subop == PAC_DATA ||
+          d.subop == PAC_DATA_Z || d.subop == PAC_GA) {
+        return d.rd == reg;
+      }
+      // RETAA/RETAB/BRAA/BRAB[Z] write no register.
+      return false;
+    case DEC_LDR_LIT:
+      // LDR St/Dt/Qt, label writes a V register.
+      return (d.flags & DEC_FLAG_FP_SIMD) == 0u && d.rd == reg;
+    case DEC_FP_MOV:
+      // FMOV Xd/Wd, Dn/Sn/Hn writes a GP register; every other form writes V.
+      return d.subop == FP_MOV_TO_GP && d.rd == reg;
+    case DEC_FP_CVT_INT:
+      // SCVTF/UCVTF (scalar or vector) write V; FCVTZS/FCVTZU scalar write
+      // the GP destination.
+      if (d.subop == FP_SCVTF || d.subop == FP_UCVTF || d.subop >= FP_SCVTF_VEC) return false;
+      return d.rd == reg;
+    case DEC_SIMD_LANE:
+      // Only UMOV/MOV Xd, Vn.D[i] leaves the vector file.
+      return d.subop == SIMD_LANE_UMOV && d.rd == reg;
+    case DEC_SIMD_SMOV:
+    case DEC_SIMD_UMOV:
+      return d.rd == reg;
+    case DEC_NEON_OPAQUE: {
+      // The raw word is kept in imm_u. Structure loads/stores write back
+      // their base only in the post-index class (bit 23); the AdvSIMD copy
+      // class writes a GP register only for UMOV (imm4=0111) / SMOV (0101).
+      const uint32_t w = static_cast<uint32_t>(d.imm_u);
+      if ((w & 0xBE000000u) == 0x0C000000u) return ((w >> 23u) & 1u) != 0u && d.rn == reg;
+      if ((w & 0x9FE08400u) == 0x0E000400u) {
+        const uint32_t imm5 = (w >> 10u) & 0x1Fu;
+        return (imm5 == 0x0Fu || imm5 == 0x0Bu) && d.rd == reg;
+      }
+      return false;
+    }
     case DEC_MEM_STORE:
     case DEC_STP:
     case DEC_MEM_LOAD:
@@ -137,10 +187,9 @@ static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
     case DEC_SIMD_STRUCT_LDST: {
       const bool writeback = d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX;
       if (writeback && d.rn == reg) return true;
-      // Stores write no X register. LD1..LD4 and FP/SIMD loads write only V
-      // registers (LD1..LD4 can also write back their base).
-      if (d.kind == DEC_MEM_STORE || d.kind == DEC_STP) return false;
-      if (d.kind == DEC_SIMD_STRUCT_LDST) return d.rn == reg;
+      // Apart from base writeback, stores write no X register, and LD1..LD4
+      // and FP/SIMD loads write only V registers.
+      if (d.kind == DEC_MEM_STORE || d.kind == DEC_STP || d.kind == DEC_SIMD_STRUCT_LDST) return false;
       return insn_writes_gp_reg_listed(d, reg);
     }
     case DEC_NOP:
@@ -169,15 +218,23 @@ static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
     case DEC_SIMD_TAIL:
       return false;
     case DEC_ATOMIC_LDXR:
+      // LDXR/LDAXR/LDAR write Rt; LDXP/LDAXP also write Rt2 (rm).
+      return d.rd == reg ||
+             ((d.subop == ATOMIC_LDXP || d.subop == ATOMIC_LDAXP) && d.rm == reg);
     case DEC_ATOMIC_STXR:
+      // STXR/STLXR/STXP/STLXP write the status register Ws (ra); STLR
+      // writes nothing.
+      return d.subop != ATOMIC_STLR && d.ra == reg;
     case DEC_ATOMIC_RMW:
     case DEC_ATOMIC_SWP:
+      // LD<op>/SWP write the old value to Rt; ST<op> is Rt = XZR.
+      return d.rd == reg;
     case DEC_ATOMIC_CAS:
-      // Loaded value, pair register, and status/compare register.
-      return d.rd == reg || d.rm == reg || d.ra == reg;
+      // CAS writes the old memory value to Rs (ra); Rt is only read.
+      return d.ra == reg;
     default:
       // Listed GP writers, plus any other instruction that names this register
-      // as its destination (FMOV X8,D0; UMOV; SMOV; FCVTZS; ADC; PAC...).
+      // as its destination (ADC/SBC, and any kind added later).
       return insn_writes_gp_reg_listed(d, reg) || d.rd == reg;
   }
 }
@@ -204,11 +261,42 @@ static bool resolve_straight_line_const_gp(const DecInsn* dec,
         *out_val = dk.target_addr;
         return true;
       }
-      if (dk.kind == DEC_MOVZ && dk.width == 64u) {
-        // The shift is in aux (hw), not subop. A shifted immediate is not
-        // treated as a resolved local address.
-        if (dk.aux != 0u) return false;
-        *out_val = dk.imm_u;
+      if (dk.kind == DEC_MOVZ || dk.kind == DEC_MOVN || dk.kind == DEC_MOVK) {
+        // imm16 is shifted by hw*16 (hw in aux). A W destination writes the
+        // low 32 bits and zeroes bits 32..63 of the X register.
+        if (dk.width != 32u && dk.width != 64u) return false;
+        if (dk.aux >= dk.width / 16u || dk.imm_u > 0xFFFFu) return false;
+        const uint32_t sh = static_cast<uint32_t>(dk.aux) * 16u;
+        const uint64_t mask = dk.width == 32u ? 0xFFFFFFFFULL : ~0ULL;
+        const uint64_t field = dk.imm_u << sh;
+        uint64_t v = 0ULL;
+        if (dk.kind == DEC_MOVZ) {
+          v = field;
+        } else if (dk.kind == DEC_MOVN) {
+          v = ~field;
+        } else {
+          // MOVK keeps the other bits of the same register's reaching value.
+          uint64_t prev = 0ULL;
+          if (!resolve_straight_line_const_gp(dec, is_branch_target, word_count, k, reg, depth + 1u, &prev)) {
+            return false;
+          }
+          v = (prev & ~(0xFFFFULL << sh)) | field;
+        }
+        *out_val = v & mask;
+        return true;
+      }
+      if (dk.kind == DEC_LOGIC_IMM && dk.subop <= 3u && (dk.width == 32u || dk.width == 64u)) {
+        // AND/ORR/EOR/ANDS Rd, Rn, #bitmask. Rn = 31 is XZR here (MOV
+        // bitmask immediate is ORR with XZR). A W result zero-extends.
+        const uint64_t mask = dk.width == 32u ? 0xFFFFFFFFULL : ~0ULL;
+        uint64_t src = 0ULL;
+        if (dk.rn != 31u &&
+            !resolve_straight_line_const_gp(dec, is_branch_target, word_count, k, dk.rn, depth + 1u, &src)) {
+          return false;
+        }
+        const uint64_t imm = dk.imm_u & mask;
+        const uint64_t v = dk.subop == 1u ? (src | imm) : dk.subop == 2u ? (src ^ imm) : (src & imm);
+        *out_val = v & mask;
         return true;
       }
       if (dk.kind == DEC_ADD_IMM && dk.width == 64u && (dk.flags & DEC_FLAG_USES_SP) == 0u) {
@@ -2178,6 +2266,10 @@ static HexStatus mark_proven_callee_saved_spills(
 }
 
 }  // namespace
+
+bool dec_insn_may_write_gp_reg(const DecInsn& d, uint8_t reg) {
+  return insn_writes_gp_reg(d, reg);
+}
 
 bool is_known_noreturn_symbol(const char* sym, uint32_t len) {
   if (!sym || sym[0] == '\0') return false;

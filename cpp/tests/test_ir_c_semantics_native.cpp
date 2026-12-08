@@ -81,14 +81,14 @@ std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_
 
 // Decompile and return the text even when the result carries loss flags.
 template <size_t N>
-std::string decompile_text(const uint32_t (&words)[N], const char* name) {
+std::string decompile_text(const uint32_t (&words)[N], const char* name, uint64_t base = 0x1000) {
   hex::Arena sa, oa;
   sa.init_fixed(scratch, sizeof(scratch));
   oa.init_fixed(output, sizeof(output));
   IrV2Inputs in{};
   in.words = words;
   in.word_count = N;
-  in.base_addr = 0x1000;
+  in.base_addr = base;
   in.name = name;
   in.name_len = std::strlen(name);
   IrV2Result res{};
@@ -96,8 +96,8 @@ std::string decompile_text(const uint32_t (&words)[N], const char* name) {
   return std::string(res.text, res.text_len);
 }
 
-// BR X8 after a MOVZ is a local branch only when X8 provably still holds that
-// unshifted constant. 0x1014 is `mov x0,#42; ret` in each fixture.
+// BR X8 after a MOVZ is a local branch only when X8 provably still holds a
+// constant naming a local block. At base 0x1000, 0x1014 is `mov x0,#42; ret`.
 void check_movz_indirect_branch_targets() {
   // movz x8,#0x1014; br x8; mov x0,#1; ret; ret; mov x0,#42; ret
   const uint32_t local[] = {0xd2820288u, 0xd61f0100u, 0xd2800020u, 0xd65f03c0u,
@@ -110,14 +110,46 @@ void check_movz_indirect_branch_targets() {
                                 0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
   const uint32_t umov_over[] = {0xd2820288u, 0x4e083c08u, 0xd61f0100u, 0xd2800020u,
                                 0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
+  // At base 0x10000 the target 0x10014 is built with a shifted MOVZ plus MOVK
+  // (X and W forms) and with MOV/ORR/EOR immediates; each must still resolve.
+  // movz x8,#1,lsl #16; movk x8,#0x14; br x8; mov x0,#1; ret; mov x0,#42; ret
+  const uint32_t shifted_local_x[] = {0xd2a00028u, 0xf2800288u, 0xd61f0100u, 0xd2800020u,
+                                      0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
+  // movz w8,#1,lsl #16; movk w8,#0x14; br x8; ...
+  const uint32_t shifted_local_w[] = {0x52a00028u, 0x72800288u, 0xd61f0100u, 0xd2800020u,
+                                      0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
+  // mov w8,#0x10000; orr w8,w8,#0x10; eor x8,x8,#0x8; br x8; mov x0,#1; ret; mov x0,#42; ret
+  const uint32_t logic_local[] = {0x52a00028u, 0x321c0108u, 0xd27d0108u, 0xd61f0100u,
+                                  0xd2800020u, 0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
+  // SCVTF D8,X1 and LDR D8,[X1] write V8, not X8, so the target stays known.
+  // movz x8,#0x101c; scvtf d8,x1; ldr d8,[x1]; br x8; mov x0,#1; ret; ret; mov x0,#42; ret
+  const uint32_t v8_writes[] = {0xd2820388u, 0x9e620028u, 0xfd400028u, 0xd61f0100u, 0xd2800020u,
+                                0xd65f03c0u, 0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
+  for (const std::string& text : {decompile_text(shifted_local_x, "movz_shift_local_x", 0x10000u),
+                                  decompile_text(shifted_local_w, "movz_shift_local_w", 0x10000u),
+                                  decompile_text(logic_local, "logic_imm_local", 0x10000u),
+                                  decompile_text(v8_writes, "movz_over_v8_writes")}) {
+    if (text.find("return 42;") == std::string::npos) {
+      std::fprintf(stderr, "shifted/logic constant did not resolve the local target\n%s\n", text.c_str());
+      std::abort();
+    }
+  }
   if (decompile_text(local, "movz_local").find("return 42;") == std::string::npos) {
     std::fprintf(stderr, "movz_local: unshifted local target was not resolved\n");
     std::abort();
   }
+  // BLRAAZ is a call (X8 is caller-saved) and AUTIA X8 rewrites X8 in place.
+  // movz x8,#0x1018; blraaz x9 | autia x8,x10; br x8; mov x0,#1; ret; ret; mov x0,#42; ret
+  const uint32_t blraaz_over[] = {0xd2820308u, 0xd63f093fu, 0xd61f0100u, 0xd2800020u,
+                                  0xd65f03c0u, 0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
+  const uint32_t autia_over[] = {0xd2820308u, 0xdac11148u, 0xd61f0100u, 0xd2800020u,
+                                 0xd65f03c0u, 0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
   const struct { const std::string text; const char* name; } wrong[] = {
       {decompile_text(shifted, "movz_shifted"), "movz_shifted"},
       {decompile_text(fmov_over, "movz_fmov_over"), "movz_fmov_over"},
-      {decompile_text(umov_over, "movz_umov_over"), "movz_umov_over"}};
+      {decompile_text(umov_over, "movz_umov_over"), "movz_umov_over"},
+      {decompile_text(blraaz_over, "movz_blraaz_over"), "movz_blraaz_over"},
+      {decompile_text(autia_over, "movz_autia_over"), "movz_autia_over"}};
   for (const auto& w : wrong) {
     if (w.text.find("return 42;") != std::string::npos) {
       std::fprintf(stderr, "%s: resolved BR to the local return\n%s\n", w.name, w.text.c_str());
