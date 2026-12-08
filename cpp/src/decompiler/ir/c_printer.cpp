@@ -2218,17 +2218,66 @@ class CPrinter {
     emit_ch('\n');
   }
 
+  // True when an integer literal prints with the exact value produced by
+  // casting it to `dst`, so eliding `(dst)` cannot drop truncation or sign
+  // extension.
+  static bool const_int_fits_gp_type(const CExpr* c, const CType& dst) {
+    if (!c || c->kind != CEXPR_CONST_INT || !is_gp_int(dst)) return false;
+    const bool printed_signed =
+        (c->flags & kCExprFlagSigned) != 0u && (c->flags & kCExprFlagPreferHex) == 0u;
+    if (dst.kind == CTYPE_BOOL) {
+      if (printed_signed) {
+        const int64_t sv = static_cast<int64_t>(c->int_val);
+        return sv == 0 || sv == 1;
+      }
+      return c->int_val <= 1ULL;
+    }
+    const uint32_t bits = (dst.width_bits == 0u) ? 32u : dst.width_bits;
+    if (dst.kind == CTYPE_UINT) {
+      if (printed_signed && static_cast<int64_t>(c->int_val) < 0) return false;
+      if (bits >= 64u) return true;
+      return (c->int_val >> bits) == 0ULL;
+    }
+    if (dst.kind == CTYPE_INT) {
+      if (bits >= 64u) {
+        if (printed_signed) return true;
+        return c->int_val <= static_cast<uint64_t>(INT64_MAX);
+      }
+      const uint64_t max_pos = (1ULL << (bits - 1u)) - 1ULL;
+      if (printed_signed) {
+        const int64_t sv = static_cast<int64_t>(c->int_val);
+        const int64_t min_neg = -static_cast<int64_t>(1ULL << (bits - 1u));
+        return sv >= min_neg && sv <= static_cast<int64_t>(max_pos);
+      }
+      return c->int_val <= max_pos;
+    }
+    return false;
+  }
+
   // Unwrap redundant casts when minimal cast elision is enabled.
   const CExpr* unwrap_cast(const CExpr* e, uint32_t depth) const {
     if (!opts_.elide_redundant_casts || !e) return e;
     while (e && e->kind == CEXPR_CAST && e->lhs && depth < kMaxPrintDepth) {
       if ((e->flags & kCExprFlagKeepCast) != 0u) break;
-      if (e->type.is_known() && e->lhs->type.is_known() && e->type.equals(e->lhs->type)) {
+      if (e->lhs->kind == CEXPR_CAST && e->type.equals(e->lhs->type)) {
         e = e->lhs;
         ++depth;
         continue;
       }
-      if (e->lhs->kind == CEXPR_CAST && e->type.equals(e->lhs->type)) {
+      if (e->type.is_known() && e->lhs->type.is_known() && e->type.equals(e->lhs->type)) {
+        if (is_gp_int(e->type)) {
+          if (e->lhs->kind == CEXPR_CONST_INT && !const_int_fits_gp_type(e->lhs, e->type)) {
+            break;
+          }
+          const CType printed = printed_type(e->lhs);
+          if (printed.is_known()) {
+            if (is_gp_int(printed) && !e->type.equals(printed)) break;
+            if (is_data_ptr(printed) &&
+                (e->type.kind == CTYPE_BOOL || e->type.width_bits < 64u)) {
+              break;
+            }
+          }
+        }
         e = e->lhs;
         ++depth;
         continue;

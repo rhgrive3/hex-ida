@@ -3,7 +3,10 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <fstream>
 #include <initializer_list>
+#include <string>
+#include <unistd.h>
 
 #include "../src/decompiler/ir/c_ast.hpp"
 #include "../src/decompiler/ir/c_printer.hpp"
@@ -1937,31 +1940,165 @@ static void test_call_declaration_visit_budget() {
   assert(!exhausted.ok && exhausted.declaration_conflict);
 }
 
-// A wide return type must not erase an explicit narrowing conversion.
+static bool compile_and_run_c_cc(const char* cc, const std::string& code) {
+  // Use current directory so the binary is executable even when /tmp is noexec.
+  char dir[] = "./.hex-c-printer-exec-XXXXXX";
+  if (!mkdtemp(dir)) return false;
+  const std::string src_path = std::string(dir) + "/prog.c";
+  const std::string bin_path = std::string(dir) + "/prog";
+  {
+    std::ofstream out(src_path);
+    out << code;
+    if (!out.good()) {
+      unlink(src_path.c_str());
+      rmdir(dir);
+      return false;
+    }
+  }
+  const std::string cmd =
+      std::string(cc) +
+      " -std=gnu11 -O1 -Werror=int-conversion -Werror=pointer-to-int-cast "
+      "-Werror=implicit-function-declaration " +
+      src_path + " -o " + bin_path;
+  const int build_rc = std::system(cmd.c_str());
+  const int run_rc = (build_rc == 0) ? std::system(bin_path.c_str()) : -1;
+  unlink(bin_path.c_str());
+  unlink(src_path.c_str());
+  rmdir(dir);
+  return build_rc == 0 && run_rc == 0;
+}
+
+// Explicit integer narrowing casts in return statements must be preserved and
+// execute with exact truncation and signedness across return/cast widths.
 static void test_return_preserves_integer_narrowing() {
-  static uint8_t storage[512 * 1024];
+  static uint8_t storage[1024 * 1024];
   hex::Arena arena;
   init_arena(storage, sizeof(storage), arena);
   CAstBuilder b(&arena);
-  const CType wide = CType::u(64u);
-  CDecl params[1] = {b.make_decl("x", wide, nullptr, {}, 0u, 0u, true)};
-  CStmt* stmts[1] = {b.make_return(b.make_cast(CType::u(8u), b.make_var("x", wide)))};
-  CFuncAst fn{};
-  fn.name = "return_low_byte";
-  fn.ret_type = wide;
-  fn.params = params;
-  fn.param_count = 1u;
-  fn.body = b.make_block(stmts, 1u);
+
+  struct UnaryCase {
+    const char* name;
+    CType ret_ty;
+    CType param_ty;
+    CType var_ast_ty;
+    CType cast_ty;
+    bool has_cast;
+    const char* expected_when_elide;
+    const char* expected_when_no_elide;
+  };
+
+  const CType u64 = CType::u(64u);
+  const CType i64 = CType::i(64u);
+  const UnaryCase cases[] = {
+      {"ret_i64_u8",  i64, i64, i64, CType::u(8u),  true,  "return (uint8_t)x;",  "return (uint8_t)x;"},
+      {"ret_i64_i8",  i64, i64, i64, CType::i(8u),  true,  "return (int8_t)x;",   "return (int8_t)x;"},
+      {"ret_u64_u8",  u64, u64, u64, CType::u(8u),  true,  "return (uint8_t)x;",  "return (uint8_t)x;"},
+      {"ret_u64_i8",  u64, u64, u64, CType::i(8u),  true,  "return (int8_t)x;",   "return (int8_t)x;"},
+      {"ret_i64_u16", i64, i64, i64, CType::u(16u), true,  "return (uint16_t)x;", "return (uint16_t)x;"},
+      {"ret_i64_i16", i64, i64, i64, CType::i(16u), true,  "return (int16_t)x;",  "return (int16_t)x;"},
+      {"ret_u64_i16", u64, u64, u64, CType::i(16u), true,  "return (int16_t)x;",  "return (int16_t)x;"},
+      {"ret_i64_u32", i64, i64, i64, CType::u(32u), true,  "return (uint32_t)x;", "return (uint32_t)x;"},
+      {"ret_i64_i32", i64, i64, i64, CType::i(32u), true,  "return (int32_t)x;",  "return (int32_t)x;"},
+      {"ret_u64_i32", u64, u64, u64, CType::i(32u), true,  "return (int32_t)x;",  "return (int32_t)x;"},
+      // Stale narrow AST type on CEXPR_VAR while declared parameter is 64-bit.
+      {"ret_stale_u8", i64, i64, CType::u(8u), CType::u(8u), true, "return (uint8_t)x;", "return (uint8_t)x;"},
+      {"ret_stale_i8", u64, u64, CType::i(8u), CType::i(8u), true, "return (int8_t)x;",  "return (int8_t)x;"},
+      // Normal controls: redundant same-width same-sign cast and plain return.
+      {"ret_id_u64",   u64, u64, u64, u64, true,  "return x;", "return (uint64_t)x;"},
+      {"ret_id_i64",   i64, i64, i64, i64, true,  "return x;", "return (int64_t)x;"},
+      {"ret_plain_i64", i64, i64, i64, i64, false, "return x;", "return x;"},
+  };
+
   for (bool elide : {false, true}) {
     for (bool strict : {false, true}) {
       CPrinterOptions opts{};
-      opts.emit_stdint_header = true;
+      opts.emit_stdint_header = false;
       opts.elide_redundant_casts = elide;
       opts.strict_int_to_ptr = strict;
-      const auto out = print_c_function(arena, fn, opts);
-      assert(out.ok && !out.truncated);
-      assert(contains(out.text, "return (uint8_t)x;"));
-      assert(check_c_syntax_gnu11(out.text));
+
+      std::string tu = "#include <assert.h>\n#include <stdint.h>\n\n";
+
+      for (const UnaryCase& tc : cases) {
+        CDecl params[1] = {b.make_decl("x", tc.param_ty, nullptr, {}, 0u, 0u, true)};
+        CExpr* vx = b.make_var("x", tc.var_ast_ty);
+        CExpr* rv = tc.has_cast ? b.make_cast(tc.cast_ty, vx) : vx;
+        CStmt* stmts[1] = {b.make_return(rv)};
+        CFuncAst fn{};
+        fn.name = tc.name;
+        fn.ret_type = tc.ret_ty;
+        fn.params = params;
+        fn.param_count = 1u;
+        fn.body = b.make_block(stmts, 1u);
+        const auto out = print_c_function(arena, fn, opts);
+        assert(out.ok && !out.truncated);
+        const char* expected = elide ? tc.expected_when_elide : tc.expected_when_no_elide;
+        assert(contains(out.text, expected));
+        tu.append(out.text, out.text_len);
+        tu.append("\n");
+      }
+
+      // Out-of-range integer constant wrapped in narrowing cast with matching AST type.
+      {
+        CExpr* c_u8 = b.make_cast(CType::u(8u), b.make_const_int(0x1234ULL, CType::u(8u), false, true));
+        CStmt* s_u8[1] = {b.make_return(c_u8)};
+        CFuncAst fn_u8{};
+        fn_u8.name = "ret_const_u8";
+        fn_u8.ret_type = i64;
+        fn_u8.body = b.make_block(s_u8, 1u);
+        const auto out_u8 = print_c_function(arena, fn_u8, opts);
+        assert(out_u8.ok && !out_u8.truncated);
+        assert(contains(out_u8.text, "return (uint8_t)0x1234;"));
+        tu.append(out_u8.text, out_u8.text_len);
+        tu.append("\n");
+
+        CExpr* c_i8 = b.make_cast(CType::i(8u), b.make_const_int(0x80ULL, CType::i(8u), false, true));
+        CStmt* s_i8[1] = {b.make_return(c_i8)};
+        CFuncAst fn_i8{};
+        fn_i8.name = "ret_const_i8";
+        fn_i8.ret_type = i64;
+        fn_i8.body = b.make_block(s_i8, 1u);
+        const auto out_i8 = print_c_function(arena, fn_i8, opts);
+        assert(out_i8.ok && !out_i8.truncated);
+        assert(contains(out_i8.text, "return (int8_t)0x80;"));
+        tu.append(out_i8.text, out_i8.text_len);
+        tu.append("\n");
+      }
+
+      tu += R"c(
+int main(void) {
+  assert(ret_i64_u8(INT64_C(0x1234)) == INT64_C(0x34));
+  assert(ret_i64_u8(INT64_C(0x1280)) == INT64_C(0x80));
+  assert(ret_i64_i8(INT64_C(0x1234)) == INT64_C(0x34));
+  assert(ret_i64_i8(INT64_C(0x1280)) == INT64_C(-128));
+  assert(ret_u64_u8(UINT64_C(0x1234)) == UINT64_C(0x34));
+  assert(ret_u64_u8(UINT64_C(0x1280)) == UINT64_C(0x80));
+  assert(ret_u64_i8(UINT64_C(0x1234)) == UINT64_C(0x34));
+  assert(ret_u64_i8(UINT64_C(0x1280)) == UINT64_C(0xffffffffffffff80));
+
+  assert(ret_i64_u16(INT64_C(0x12348001)) == INT64_C(0x8001));
+  assert(ret_i64_i16(INT64_C(0x12348001)) == INT64_C(-32767));
+  assert(ret_u64_i16(UINT64_C(0x12348001)) == UINT64_C(0xffffffffffff8001));
+
+  assert(ret_i64_u32(INT64_C(0x1234567880000001)) == INT64_C(0x80000001));
+  assert(ret_i64_i32(INT64_C(0x1234567880000001)) == INT64_C(-2147483647));
+  assert(ret_u64_i32(UINT64_C(0x1234567880000001)) == UINT64_C(0xffffffff80000001));
+
+  assert(ret_stale_u8(INT64_C(0x1234)) == INT64_C(0x34));
+  assert(ret_stale_u8(INT64_C(0x1280)) == INT64_C(0x80));
+  assert(ret_stale_i8(UINT64_C(0x1280)) == UINT64_C(0xffffffffffffff80));
+
+  assert(ret_const_u8() == INT64_C(0x34));
+  assert(ret_const_i8() == INT64_C(-128));
+
+  assert(ret_id_u64(UINT64_C(0x123456789abcdef0)) == UINT64_C(0x123456789abcdef0));
+  assert(ret_id_i64(INT64_C(-0x123456789abc)) == INT64_C(-0x123456789abc));
+  assert(ret_plain_i64(INT64_C(0x123456789abc)) == INT64_C(0x123456789abc));
+  return 0;
+}
+)c";
+
+      assert(compile_and_run_c_cc("clang", tu));
+      assert(compile_and_run_c_cc("gcc", tu));
     }
   }
 }
