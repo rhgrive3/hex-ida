@@ -49,6 +49,56 @@ assert.doesNotMatch(mainSyncWorkflow, /push origin ["']?HEAD:refs\/heads\/main/)
 assert.match(mainSyncWorkflow, /secrets\.GENERATED_TRAIN_TOKEN/);
 assert.doesNotMatch(mainSyncWorkflow, /sync-generated-userscript\.mjs --rebuild/, 'main workflow must never direct-push generated output');
 
+// Execute the actual YAML run blocks with a fake node executable. A failed
+// planner/stager must neither report success nor emit an Actions output.
+function workflowRunBlock(id) {
+  const step = mainSyncWorkflow.split('\n      - name:').find(s => s.includes('\n        id: ' + id + '\n'));
+  assert.ok(step, 'missing workflow step ' + id);
+  const lines = step.split('\n');
+  const start = lines.indexOf('        run: |');
+  assert.ok(start >= 0, 'expected bash run block for ' + id);
+  const commands = [];
+  for (const line of lines.slice(start + 1)) {
+    if (!line.startsWith('          ')) break;
+    commands.push(line.slice(10));
+  }
+  return commands.join('\n');
+}
+const stepSandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-train-step-'));
+try {
+  fs.writeFileSync(path.join(stepSandbox, 'node'), [
+    '#!/bin/bash',
+    'if [[ "$1" == tests/dev-agent/sync-generated-userscript.mjs ]]; then exit 0; fi',
+    'printf "%s\\n" "$MOCK_OUTPUT"',
+    'exit "$MOCK_STATUS"',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  for (const [id, key] of [['plan', 'build'], ['projection', 'changed']]) {
+    for (const [mockStatus, mockOutput, expectedStatus] of [
+      ['17', '', 17], ['17', 'true', 17], ['0', 'unexpected', 1],
+      ['0', 'true', 0], ['0', 'false', 0],
+    ]) {
+      const output = path.join(stepSandbox, 'output');
+      fs.writeFileSync(output, '');
+      const result = spawnSync('bash', ['-c', workflowRunBlock(id)], {
+        cwd: ROOT, encoding: 'utf8',
+        env: { ...process.env, PATH: stepSandbox + path.delimiter + process.env.PATH,
+          EVENT: 'push', GITHUB_OUTPUT: output, MOCK_STATUS: mockStatus, MOCK_OUTPUT: mockOutput },
+      });
+      assert.equal(result.status, expectedStatus, result.stderr);
+      assert.equal(fs.readFileSync(output, 'utf8'), expectedStatus === 0 ? key + '=' + mockOutput + '\n' : '');
+    }
+  }
+} finally {
+  fs.rmSync(stepSandbox, { recursive: true, force: true });
+}
+
+assert.match(mainSyncWorkflow, /\n  publish:\n    needs: sync\n/);
+assert.match(mainSyncWorkflow, /git apply --index --binary/);
+assert.match(mainSyncWorkflow, /name: generated-projection-\$\{\{ github.sha \}\}/);
+const syncJob = mainSyncWorkflow.split('\n  publish:\n')[0];
+assert.doesNotMatch(syncJob, /secrets\.GENERATED_TRAIN_TOKEN/);
+
 const readOnlySyncWorkflow = fs.readFileSync(path.join(ROOT, '.github/workflows/generated-sync.yml'), 'utf8');
 assert.match(readOnlySyncWorkflow, /^permissions:\n  contents: read$/m);
 assert.match(readOnlySyncWorkflow, /steps\.generated-policy\.outputs\.mode == 'enforce'/);
