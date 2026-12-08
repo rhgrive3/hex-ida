@@ -1,0 +1,208 @@
+name: Pinned CI Toolchain Image
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'tools/ci/toolchains/**'
+      - '.github/workflows/toolchain-image.yml'
+      - 'scripts/build-wasm.mjs'
+      - 'tools/ci/compiler-cache.mjs'
+      - 'tools/ci/local-quality-cache.mjs'
+      - 'tools/ci/cache-contract.mjs'
+      - 'tools/ci/wasm-inventory.mjs'
+      - 'scripts/run-cpp-native-tests.mjs'
+      - 'tools/decompiler/quality/measure.mjs'
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'tools/ci/toolchains/**'
+      - '.github/workflows/toolchain-image.yml'
+      - 'scripts/build-wasm.mjs'
+      - 'tools/ci/compiler-cache.mjs'
+      - 'tools/ci/local-quality-cache.mjs'
+      - 'tools/ci/cache-contract.mjs'
+      - 'tools/ci/wasm-inventory.mjs'
+      - 'scripts/run-cpp-native-tests.mjs'
+      - 'tools/decompiler/quality/measure.mjs'
+  workflow_dispatch:
+    inputs:
+      snapshot:
+        description: 'Ubuntu snapshot timestamp (YYYYMMDDTHHMMSSZ; default: 2 days ago)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: toolchain-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
+    name: Build & publish pinned toolchain image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+
+      - name: Build and smoke-test pinned toolchain image
+        id: build
+        env:
+          WASM_CACHE_KEY: ${{ hashFiles('cpp/**', 'third_party/**', 'wasm/**/*.c', 'wasm/**/*.h', 'scripts/build-wasm.mjs') }}
+          INPUT_SNAPSHOT: ${{ inputs.snapshot || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock"
+          snapshot="${INPUT_SNAPSHOT:-$(date -u -d '2 days ago' +%Y%m%dT000000Z)}"
+          [[ "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || { echo '::error::Invalid snapshot; expected YYYYMMDDTHHMMSSZ'; exit 1; }
+          repo_lc="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          image_repo="ghcr.io/${repo_lc}-toolchain"
+          bash tools/ci/toolchains/build-shadow.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$snapshot" hex-ci-toolchain-local
+          image_id="$(docker image inspect --format '{{.Id}}' hex-ci-toolchain-local)"
+          [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]
+          bash tools/ci/toolchains/prove-wasm.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$image_id"
+          bash tools/ci/toolchains/prove-production.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$image_id"
+          tag="sha-$(git rev-parse HEAD)-${snapshot}-${image_id:7:12}"
+          docker tag hex-ci-toolchain-local "${image_repo}:${tag}"
+          echo "image_repo=$image_repo" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "wasm_key=$WASM_CACHE_KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Publish immutable candidate and verify registry digest
+        id: candidate
+        env:
+          IMAGE_REPO: ${{ steps.build.outputs.image_repo }}
+          IMAGE_TAG: ${{ steps.build.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          lock="$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock"
+          printf 'candidateTag=%s:%s\n' "$IMAGE_REPO" "$IMAGE_TAG" > "$lock/publication-attempt.txt"
+          docker push "${IMAGE_REPO}:${IMAGE_TAG}" | tee "$lock/candidate-push.log"
+          pushed="$(sed -nE 's/.*digest: (sha256:[a-f0-9]{64}).*/\1/p' "$lock/candidate-push.log")"
+          observed="$(docker buildx imagetools inspect "${IMAGE_REPO}:${IMAGE_TAG}" | sed -nE 's/^Digest:[[:space:]]+(sha256:[a-f0-9]{64})$/\1/p')"
+          [[ "$pushed" =~ ^sha256:[a-f0-9]{64}$ && "$pushed" == "$observed" ]]
+          printf 'publishedDigest=%s@%s\n' "$IMAGE_REPO" "$observed" >> "$lock/image-lock.txt"
+          echo "digest=$observed" >> "$GITHUB_OUTPUT"
+
+      # Record the verified, immutable candidate before changing the moving tag.
+      - name: Upload verified candidate lock provenance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hex-toolchain-lock-published
+          path: ${{ runner.temp }}/hex-toolchain-work/hex-toolchain-lock
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Promote verified candidate to v1
+        env:
+          IMAGE_REPO: ${{ steps.build.outputs.image_repo }}
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          lock="$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock"
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'promotionAttempt=%s@%s\n' "$IMAGE_REPO" "$DIGEST" >> "$lock/publication-attempt.txt"
+          docker buildx imagetools create --prefer-index=false --tag "${IMAGE_REPO}:v1" "${IMAGE_REPO}@${DIGEST}"
+          observed="$(docker buildx imagetools inspect "${IMAGE_REPO}:v1" | sed -nE 's/^Digest:[[:space:]]+(sha256:[a-f0-9]{64})$/\1/p')"
+          [[ "$observed" == "$DIGEST" ]]
+          printf 'promotedDigest=%s@%s\n' "$IMAGE_REPO" "$DIGEST" >> "$lock/publication-attempt.txt"
+
+      - name: Warm production WASM compiler cache
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
+          key: hex-ccache-wasm-ubuntu24-llvm18-${{ steps.candidate.outputs.digest }}-${{ steps.build.outputs.wasm_key }}
+
+      - name: Upload full toolchain equivalence evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: toolchain-production-proof
+          path: |
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.log
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.tests
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.json
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.tsv
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload publication attempt diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hex-toolchain-publication-attempt
+          path: |
+            ${{ runner.temp }}/hex-toolchain-work/hex-toolchain-lock/publication-attempt.txt
+            ${{ runner.temp }}/hex-toolchain-work/hex-toolchain-lock/candidate-push.log
+          if-no-files-found: warn
+          retention-days: 90
+
+  build-shadow:
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+    name: Build and smoke-test toolchain (no publication)
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+      - name: Build and smoke-test pinned toolchain image
+        env:
+          INPUT_SNAPSHOT: ${{ inputs.snapshot || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock"
+          snapshot="${INPUT_SNAPSHOT:-$(date -u -d '2 days ago' +%Y%m%dT000000Z)}"
+          [[ "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || { echo '::error::Invalid snapshot; expected YYYYMMDDTHHMMSSZ'; exit 1; }
+          bash tools/ci/toolchains/build-shadow.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$snapshot" hex-ci-toolchain-shadow
+          image_id="$(docker image inspect --format '{{.Id}}' hex-ci-toolchain-shadow)"
+          bash tools/ci/toolchains/prove-wasm.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$image_id"
+          bash tools/ci/toolchains/prove-production.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$image_id"
+      - name: Upload full toolchain equivalence evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: toolchain-production-proof
+          path: |
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.log
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.tests
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.json
+            ${{ runner.temp }}/hex-toolchain-work/production-proof/*.tsv
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload toolchain lock provenance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hex-toolchain-lock-shadow
+          path: ${{ runner.temp }}/hex-toolchain-work/hex-toolchain-lock
+          if-no-files-found: error
+          retention-days: 90

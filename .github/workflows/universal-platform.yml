@@ -29,6 +29,9 @@ on:
       - 'tools/benchmark/**'
       - 'scripts/fetch-real-fixtures.mjs'
       - 'package.json'
+      - 'package-lock.json'
+      - '.circleci/config.yml'
+      - 'scripts/ci/circleci-impact.sh'
       - '.github/workflows/universal-platform.yml'
   workflow_dispatch:
 

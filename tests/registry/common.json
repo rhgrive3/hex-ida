@@ -2,6 +2,16 @@
   "owner": "COMMON",
   "tests": [
     {
+      "path": "tests/ci/ci-authenticated-result.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-cache-contract.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/a3-type-var-edit-undo.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -534,6 +544,42 @@
       "path": "tests/ci-development-mode.mjs",
       "runner": "node-script",
       "lane": "pr-full"
+    },
+    {
+      "path": "tests/ci/ci-exact-memo.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/ci/ci-input-manifest.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-local-quality-cache.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/ci/ci-protected-run.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-shadow-integrity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-signed-receipt.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/class-field-aggregator.test.mjs",
@@ -19734,6 +19780,21 @@
     },
     {
       "path": "tests/workspace-resilience.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-sharding-optimization.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-batch-push.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-hardening-and-workflows.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     }
