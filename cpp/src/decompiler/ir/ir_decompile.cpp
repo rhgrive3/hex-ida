@@ -166,7 +166,12 @@ static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbi
     for (uint32_t i = 0u; i < table.count; ++i) {
       const SsaCallSite& site = table.sites[i];
       if (site.call_inst_id == inst_id) {
-        return site.has_proto && !site.proto_inferred &&
+        // Guard (PR #10016 review thread 4838360586, regression
+        // test_ir_decompile_native test_undeclared_return_is_not_void): a
+        // resolver may know the arguments but not the return
+        // (has_return == false); the classified VOID default then proves
+        // nothing, and two such calls joined at a RET must keep X0.
+        return site.has_proto && !site.proto_inferred && site.ret_declared &&
                site.abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
       }
     }

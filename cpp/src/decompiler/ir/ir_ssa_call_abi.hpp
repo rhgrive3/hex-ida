@@ -96,6 +96,9 @@ struct SsaCallSite {
   uint64_t target;                     // 0 for OP_ICALL
   bool has_proto;
   bool proto_inferred;                 // has_proto from a caller-inferred arity (a guess)
+  // The prototype declares the return (CallPrototype::has_return); without
+  // it abi.ret.kind defaults to VOID and proves nothing.
+  bool ret_declared;
   bool partial;                        // no proto, or some arg/ret value could not be bound
   hex::decomp::ir::IrCallSiteMaterialization abi;   // valid when has_proto
   uint32_t arg_count;

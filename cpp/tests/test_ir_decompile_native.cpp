@@ -2262,6 +2262,82 @@ static void test_gp_tailcall_exit_blocks_fp_return() {
   run_one_proto_case(words, 6u, gi, &f64, HEX_OK, "double");
 }
 
+static bool resolve_args_only(void*, uint64_t target, uint32_t, CallPrototype* out) {
+  if (target == 0u) return false;
+  *out = CallPrototype{};
+  out->has_args = true;
+  out->arg_count = 0u;
+  out->fixed_param_count = -1;
+  out->has_return = false;  // arguments known, return not declared
+  return true;
+}
+
+static bool resolve_void_declared(void*, uint64_t target, uint32_t, CallPrototype* out) {
+  if (target == 0u) return false;
+  *out = CallPrototype{};
+  out->has_args = true;
+  out->arg_count = 0u;
+  out->fixed_param_count = -1;
+  out->has_return = true;
+  out->ret.type_name = "void";
+  out->ret.is_void = true;
+  return true;
+}
+
+static void test_undeclared_return_is_not_void() {
+  // PR #10016 review thread 4838360586: a resolver may know a callee's
+  // arguments without declaring its return (has_return == false). The ABI
+  // classifier then defaults the return kind to VOID, which proves nothing:
+  // `x = c ? (*p = a()) : (p[1] = b()); return x;` stores each call's X0
+  // and joins both at the RET, which must keep it. The unmodified code
+  // treated both as proven void and published `void sub_100000(...)` with
+  // both stores but no return.
+  const uint32_t words[] = {
+      0xa9be7bfdu,  // 0: stp x29, x30, [sp, #-32]!
+      0xf9000bf3u,  // 1: str x19, [sp, #16]
+      0x910003fdu,  // 2: mov x29, sp
+      0xaa0103f3u,  // 3: mov x19, x1
+      0xb4000082u,  // 4: cbz x2, -> 8
+      enc_bl(16),   // 5: bl a
+      0xf9000260u,  // 6: str x0, [x19]
+      0x14000003u,  // 7: b -> 10
+      enc_bl(16),   // 8: bl b
+      0xf9000660u,  // 9: str x0, [x19, #8]
+      0xf9400bf3u,  // 10: ldr x19, [sp, #16]
+      0xa8c27bfdu,  // 11: ldp x29, x30, [sp], #32
+      enc_ret(),    // 12
+  };
+  const SsaCallProtoLookup lookup{resolve_args_only, nullptr};
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.protos = &lookup;
+  IrV2Result res{};
+  const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+  // Either the join stays a returned GP value or the bank stays unresolved;
+  // a void function would silently drop the callee's result.
+  if (st == HEX_OK) {
+    CHECK(res.text != nullptr);
+    CHECK(!str_contains(res.text, res.text_len, "void sub_"));
+    CHECK(str_contains(res.text, res.text_len, "return "));
+  } else {
+    CHECK(st == HEX_ERR_UNSUPPORTED);
+  }
+  // Control: callees declared void are still proven void.
+  const SsaCallProtoLookup void_lookup{resolve_void_declared, nullptr};
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  in.protos = &void_lookup;
+  IrV2Result vres{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &vres) == HEX_OK);
+  CHECK(vres.text != nullptr && str_contains(vres.text, vres.text_len, "void sub_"));
+}
+
 static void test_phi_read_skipped_by_correlated_branch_is_not_direct() {
   // x0 = c ? g(&buf) : h(&buf); then on `c` again either store x0 and return
   // 0.5 in D0, or forward x0/D0. The store reads the X0 PHI, but only after
@@ -2547,6 +2623,7 @@ int main() {
   test_result_only_fp_def_competes_with_x0();
   test_void_call_x0_join_is_unwritten();
   test_gp_tailcall_exit_blocks_fp_return();
+  test_undeclared_return_is_not_void();
   test_phi_read_skipped_by_correlated_branch_is_not_direct();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
