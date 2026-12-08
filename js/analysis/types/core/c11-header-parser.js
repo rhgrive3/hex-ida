@@ -449,16 +449,38 @@ function resolveTargetAbi(options) {
   const longSize = explicitLongSize != null
     ? Number(explicitLongSize)
     : (ptrSize === 4 || nativeWindows ? 4 : DEFAULT_ABI_ADAPTER.longSize);
+  const explicitLongDoubleSize = abiInput.longDoubleSize ?? options.longDoubleSize;
+  const explicitLongDoubleAlign = abiInput.longDoubleAlign ?? options.longDoubleAlign;
+  let defaultLongDoubleSize = DEFAULT_ABI_ADAPTER.longDoubleSize;
+  let defaultLongDoubleAlign = DEFAULT_ABI_ADAPTER.longDoubleAlign;
+  if (
+    (osKind === 'apple' && archKind === 'arm64')
+    || (nativeWindows && !/\bmingw(?:32|64)?\b/.test(targetHint))
+    || archKind === 'arm'
+  ) {
+    defaultLongDoubleSize = 8;
+    defaultLongDoubleAlign = 8;
+  } else if (archKind === 'x86' && osKind !== 'apple') {
+    defaultLongDoubleSize = 12;
+    defaultLongDoubleAlign = 4;
+  }
+  const longDoubleSize = explicitLongDoubleSize != null
+    ? Number(explicitLongDoubleSize)
+    : defaultLongDoubleSize;
+  const longDoubleAlign = explicitLongDoubleAlign != null
+    ? Number(explicitLongDoubleAlign)
+    : (explicitLongDoubleSize != null ? longDoubleSize : defaultLongDoubleAlign);
   const abi = {
     ...DEFAULT_ABI_ADAPTER, ...abiInput,
     ptrSize, ptrAlign: abiInput.ptrAlign ?? ptrSize,
     longSize, longAlign: abiInput.longAlign ?? longSize,
+    longDoubleSize, longDoubleAlign,
   };
   return { abi, osKind, archKind, targetHint };
 }
 
 function buildPredefinedMacroConfig(options = {}) {
-  const { abi: { ptrSize, longSize }, osKind, archKind, targetHint } = resolveTargetAbi(options);
+  const { abi: { ptrSize, longSize, longDoubleSize }, osKind, archKind, targetHint } = resolveTargetAbi(options);
   const definedMacros = new Set(['__STDC__', '__STDC_VERSION__']);
   const macroBodies = new Map([['__STDC__', '1'], ['__STDC_VERSION__', '201112']]);
   const definitelyUndefined = new Set(['__cplusplus']);
@@ -476,6 +498,7 @@ function buildPredefinedMacroConfig(options = {}) {
 
   defineMacro('__SIZEOF_POINTER__', String(ptrSize));
   defineMacro('__SIZEOF_LONG__', String(longSize));
+  defineMacro('__SIZEOF_LONG_DOUBLE__', String(longDoubleSize));
   defineMacro('__SIZEOF_INT__', '4');
 
   if (ptrSize === 8 && longSize === 8) {

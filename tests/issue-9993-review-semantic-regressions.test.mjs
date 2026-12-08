@@ -1596,3 +1596,109 @@ test('C11 _Alignas(type) resolves alignment using the active target ABI rather t
   assert.equal(win32.structs.get('SPtr')?.align, 4);
   assert.equal(win32.structs.get('SPtr')?.size, 4);
 });
+
+test('C11 resolveTargetAbi derives target long double size, alignment, and __SIZEOF_LONG_DOUBLE__ consistently with DARWIN_ARM64_ABI', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const { DARWIN_ARM64_ABI } = await import('../js/targets/abi/darwin-arm64.js');
+
+  const darwinSrc = [
+    '#if __SIZEOF_LONG_DOUBLE__ == 8',
+    'int darwin_ld_8(void);',
+    '#else',
+    'int darwin_ld_wrong(void);',
+    '#endif',
+    'typedef long double ld_t;',
+    'struct S { long double x; };',
+    'struct A { _Alignas(long double) int x; };',
+  ].join('\n');
+  const darwinParsed = parseLocalTypesHeader(darwinSrc, { target: 'arm64-apple-darwin' });
+  const darwinIr = compileParsedHeaderToIr(darwinParsed);
+  assert.equal(darwinParsed.abi.longDoubleSize, 8);
+  assert.equal(darwinParsed.abi.longDoubleAlign, 8);
+  assert.equal(darwinParsed.structs.get('S')?.size, 8);
+  assert.equal(darwinParsed.structs.get('S')?.align, 8);
+  assert.equal(darwinParsed.structs.get('A')?.align, 8);
+  assert.deepEqual(darwinParsed.functions.map(f => f.name), ['darwin_ld_8']);
+
+  const darwinLdType = darwinIr.types.find(t => t.name === 'ld_t');
+  const darwinSLayout = darwinIr.structLayouts.find(s => s.name === 'S');
+  assert.equal(darwinLdType?.bits, 64);
+  assert.equal(darwinSLayout?.totalSize, 8);
+  assert.equal(darwinSLayout?.members[0]?.size, 8);
+
+  const darwinClass = DARWIN_ARM64_ABI.classifyArguments({
+    callPrototype: {
+      args: [
+        { type: 'long double', bits: darwinLdType.bits },
+        {
+          type: 'struct S',
+          bits: darwinSLayout.totalSize * 8,
+          bytes: darwinSLayout.totalSize,
+          alignmentBytes: darwinParsed.structs.get('S').align,
+          members: darwinSLayout.members.map(m => ({
+            type: 'long double',
+            bits: m.size * 8,
+            bytes: m.size,
+            byteOffset: m.offset,
+          })),
+        },
+      ],
+    },
+  });
+  assert.equal(darwinClass.partial, false);
+  assert.ok(darwinClass.arguments.every(arg => arg.abiClass !== 'darwin-long-double-width-conflict'));
+  assert.equal(darwinClass.arguments[0].abiClass, 'fp');
+  assert.equal(darwinClass.arguments[0].reg, 'v0');
+  assert.equal(darwinClass.arguments[0].bits, 64);
+
+  const matrix = [
+    ['x86_64-pc-windows-msvc', 8, 8],
+    ['armv7-linux-gnueabihf', 8, 8],
+    ['i386-linux-gnu', 12, 4],
+    ['x86_64-linux-gnu', 16, 16],
+    ['aarch64-linux-gnu', 16, 16],
+    ['x86_64-w64-mingw32', 16, 16],
+  ];
+  for (const [target, expectedSize, expectedAlign] of matrix) {
+    const header = [
+      `#if __SIZEOF_LONG_DOUBLE__ == ${expectedSize}`,
+      'int ok_macro(void);',
+      '#else',
+      'int bad_macro(void);',
+      '#endif',
+      'typedef long double ld_t;',
+      'struct S { long double x; };',
+      'struct A { _Alignas(long double) int x; };',
+    ].join('\n');
+    const parsed = parseLocalTypesHeader(header, { target });
+    const ir = compileParsedHeaderToIr(parsed);
+    assert.equal(parsed.abi.longDoubleSize, expectedSize, `${target}: longDoubleSize`);
+    assert.equal(parsed.abi.longDoubleAlign, expectedAlign, `${target}: longDoubleAlign`);
+    assert.equal(parsed.structs.get('S')?.size, expectedSize, `${target}: S.size`);
+    assert.equal(parsed.structs.get('S')?.align, expectedAlign, `${target}: S.align`);
+    assert.equal(parsed.structs.get('A')?.align, expectedAlign, `${target}: A.align`);
+    assert.equal(ir.types.find(t => t.name === 'ld_t')?.bits, expectedSize * 8, `${target}: IR bits`);
+    assert.deepEqual(parsed.functions.map(f => f.name), ['ok_macro'], `${target}: __SIZEOF_LONG_DOUBLE__`);
+  }
+
+  // Explicit abi.longDoubleSize / abi.longDoubleAlign override target defaults.
+  const overrideBoth = parseLocalTypesHeader(
+    '#if __SIZEOF_LONG_DOUBLE__ == 12\nint ok(void);\n#endif\nstruct S { long double x; };\nstruct A { _Alignas(long double) int x; };',
+    { target: 'x86_64-linux-gnu', abi: { longDoubleSize: 12, longDoubleAlign: 4 } },
+  );
+  assert.equal(overrideBoth.abi.longDoubleSize, 12);
+  assert.equal(overrideBoth.abi.longDoubleAlign, 4);
+  assert.equal(overrideBoth.structs.get('S')?.size, 12);
+  assert.equal(overrideBoth.structs.get('A')?.align, 4);
+  assert.deepEqual(overrideBoth.functions.map(f => f.name), ['ok']);
+
+  const overrideSizeOnly = parseLocalTypesHeader(
+    '#if __SIZEOF_LONG_DOUBLE__ == 16\nint ok(void);\n#endif\nstruct S { long double x; };\nstruct A { _Alignas(long double) int x; };',
+    { target: 'arm64-apple-darwin', abi: { longDoubleSize: 16 } },
+  );
+  assert.equal(overrideSizeOnly.abi.longDoubleSize, 16);
+  assert.equal(overrideSizeOnly.abi.longDoubleAlign, 16);
+  assert.equal(overrideSizeOnly.structs.get('S')?.size, 16);
+  assert.equal(overrideSizeOnly.structs.get('A')?.align, 16);
+  assert.deepEqual(overrideSizeOnly.functions.map(f => f.name), ['ok']);
+});
