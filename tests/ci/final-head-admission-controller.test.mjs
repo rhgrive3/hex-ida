@@ -508,3 +508,41 @@ test('malformed PR detail fails closed on the locked SHA; absent event SHA does 
   await assert.rejects(runFinalHeadAdmissionController({ github: fake.github, context: ctx('workflow_run', { workflow_run: { pull_requests: [{ number: 42 }] } }), core: quietCore }), /pr-detail-malformed/);
   assert.equal(fake.published.length, 1);
 });
+
+test('same workflow across distinct check suites supersedes an older cancelled run (PR #10015 regression)', () => {
+  const runs = [
+    check('fast', { id: 147167432066, suite: 129697678094, conclusion: 'success' }),
+    check('fast', { id: 147167976596, suite: 129698100798, conclusion: 'cancelled' }),
+    check('cross-binary accuracy dispatch', { id: 147168003279, suite: 129698100798, conclusion: 'cancelled' }),
+    check('fast', { id: 147168003766, suite: 129698117803, conclusion: 'success' }),
+    check('cross-binary accuracy dispatch', { id: 147168895264, suite: 129698117803, conclusion: 'skipped' }),
+    check('Run C++20 native unit tests', { id: 147168003999, suite: 129698119999, conclusion: 'success' }),
+  ];
+  const workflowIdBySuite = new Map([
+    [129697678094, 351677877],
+    [129698100798, 351677877],
+    [129698117803, 351677877],
+    [129698119999, 999999999],
+  ]);
+  // Without workflow mapping, stays fail-closed on distinct suites.
+  assert.equal(evaluate({ checkRuns: runs }).state, 'failure');
+  // With workflow mapping, the newer PR fast gate suite supersedes the cancelled suite.
+  const admitted = evaluate({ checkRuns: runs, workflowIdBySuite });
+  assert.equal(admitted.state, 'success');
+  // Different workflows sharing a job name still never hide each other's failures.
+  const crossWorkflow = [
+    ...runs,
+    check('build', { id: 200, suite: 500, conclusion: 'failure' }),
+    check('build', { id: 210, suite: 501, conclusion: 'success' }),
+  ];
+  const crossMap = new Map([...workflowIdBySuite, [500, 111], [501, 222]]);
+  assert.equal(evaluate({ checkRuns: crossWorkflow, workflowIdBySuite: crossMap }).state, 'failure');
+  // A newer failure in the same workflow across a new suite still overrides an older success.
+  const regressed = [
+    check('fast', { id: 300, suite: 600, conclusion: 'success' }),
+    check('fast', { id: 310, suite: 601, conclusion: 'failure' }),
+    check('Run C++20 native unit tests', { id: 320, suite: 602, conclusion: 'success' }),
+  ];
+  const regressedMap = new Map([[600, 351677877], [601, 351677877], [602, 999999999]]);
+  assert.equal(evaluate({ checkRuns: regressed, workflowIdBySuite: regressedMap }).state, 'failure');
+});

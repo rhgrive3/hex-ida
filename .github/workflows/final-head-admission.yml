@@ -58,6 +58,7 @@ on:
         default: ''
 
 permissions:
+  actions: read
   checks: read
   contents: read
   pull-requests: read
@@ -112,6 +113,7 @@ jobs:
     name: Final head admission / read-only planner
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     permissions:
+      actions: read
       checks: read
       contents: read
       pull-requests: read

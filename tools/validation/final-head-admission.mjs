@@ -178,7 +178,20 @@ function checkRunId(check) {
 // workflows that happen to share a job name) are kept apart so one workflow's
 // success can never hide another workflow's failure. Records without a usable
 // identity cannot be ordered and are all kept (fail closed).
-export function latestCheckRuns(checkRuns = []) {
+function workflowScopeForCheck(check, workflowIdBySuite) {
+  if (Number(check?.app?.id) === GITHUB_ACTIONS_APP_ID && workflowIdBySuite instanceof Map) {
+    const suiteId = checkRunId(check?.check_suite);
+    if (suiteId !== null) {
+      const workflowId = workflowIdBySuite.get(suiteId);
+      if (Number.isSafeInteger(workflowId) && workflowId > 0) {
+        return `wf:${workflowId}`;
+      }
+    }
+  }
+  return `suite:${check?.check_suite?.id ?? ''}`;
+}
+
+export function latestCheckRuns(checkRuns = [], { workflowIdBySuite = null } = {}) {
   const latest = new Map();
   const unordered = [];
   for (const check of checkRuns) {
@@ -187,7 +200,8 @@ export function latestCheckRuns(checkRuns = []) {
       unordered.push(check);
       continue;
     }
-    const key = `${check?.app?.id ?? check?.app?.slug ?? ''}\u0000${check?.check_suite?.id ?? ''}\u0000${string(check?.name)}`;
+    const scope = workflowScopeForCheck(check, workflowIdBySuite);
+    const key = `${check?.app?.id ?? check?.app?.slug ?? ''}\u0000${scope}\u0000${string(check?.name)}`;
     const current = latest.get(key);
     if (!current || id > current.id) latest.set(key, { id, items: [check] });
     else if (id === current.id) current.items.push(check);
@@ -213,6 +227,7 @@ export function evaluateFinalHeadAdmission({
   trustedAutoReviewers = [],
   requiredStatusContexts = [],
   requiredCheckRuns = [],
+  workflowIdBySuite = null,
 } = {}) {
   if (!/^[0-9a-f]{40}$/i.test(string(headSha))) {
     throw new TypeError('final-head-admission-invalid-head-sha');
@@ -264,7 +279,7 @@ export function evaluateFinalHeadAdmission({
     else if (state === 'pending') pending.push(`CI status pending: ${context}`);
   }
 
-  const currentChecks = latestCheckRuns(Array.isArray(checkRuns) ? checkRuns : []);
+  const currentChecks = latestCheckRuns(Array.isArray(checkRuns) ? checkRuns : [], { workflowIdBySuite });
   const requiredCheckNames = normalizedContextList(requiredCheckRuns);
   let missingRequiredCheckCount = 0;
   for (const name of requiredCheckNames) {
@@ -418,13 +433,59 @@ export function sweepNeedsEvaluation({ statuses = [], checkRuns = [], marginMs =
   return evidenceTime(current) <= evidenceWatermark({ statuses, checkRuns }) + marginMs;
 }
 
+export async function listWorkflowIdsBySuite(github, { owner, repo, headSha }) {
+  const listRuns = github?.rest?.actions?.listWorkflowRunsForRepo;
+  if (typeof listRuns !== 'function') return null;
+  const byRunId = new Map();
+  let total = null;
+  for (let page = 1; page <= MAX_CHECK_RUN_PAGES; page += 1) {
+    const response = await listRuns({
+      owner, repo, head_sha: headSha, per_page: 100, page,
+    });
+    const data = response?.data;
+    const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : null;
+    const pageTotal = Number(data?.total_count);
+    if (!runs || !Number.isSafeInteger(pageTotal) || pageTotal < 0) {
+      throw new Error('final-head-admission-workflow-runs-page-malformed');
+    }
+    if (total === null) total = pageTotal;
+    else if (pageTotal !== total) throw new Error('final-head-admission-workflow-runs-changed-while-reading');
+    for (const run of runs) {
+      const id = checkRunId(run);
+      if (id === null) throw new Error('final-head-admission-workflow-run-without-id');
+      byRunId.set(id, run);
+    }
+    if (runs.length < 100 || byRunId.size >= total) break;
+  }
+  if (total === null || byRunId.size !== total) {
+    throw new Error(`final-head-admission-workflow-runs-incomplete:${byRunId.size}/${total}`);
+  }
+  const workflowIdBySuite = new Map();
+  const ambiguousSuites = new Set();
+  for (const run of byRunId.values()) {
+    const suiteId = positiveInteger(run?.check_suite_id);
+    const workflowId = positiveInteger(run?.workflow_id);
+    if (suiteId === null || workflowId === null) continue;
+    if (ambiguousSuites.has(suiteId)) continue;
+    const existing = workflowIdBySuite.get(suiteId);
+    if (existing !== undefined && existing !== workflowId) {
+      workflowIdBySuite.delete(suiteId);
+      ambiguousSuites.add(suiteId);
+    } else {
+      workflowIdBySuite.set(suiteId, workflowId);
+    }
+  }
+  return workflowIdBySuite;
+}
+
 async function readCiEvidence(github, { owner, repo, headSha }) {
   const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
     owner, repo, ref: headSha, per_page: 100,
   });
   if (!Array.isArray(statuses)) throw new Error('final-head-admission-statuses-malformed');
   const checkRuns = await listAllCheckRuns(github, { owner, repo, ref: headSha });
-  return { statuses, checkRuns };
+  const workflowIdBySuite = await listWorkflowIdsBySuite(github, { owner, repo, headSha });
+  return { statuses, checkRuns, workflowIdBySuite };
 }
 
 async function countUnresolvedReviewThreads(github, { owner, repo, number }) {
