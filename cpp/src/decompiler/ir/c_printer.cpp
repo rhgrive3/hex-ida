@@ -426,7 +426,10 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     }
     return;
   }
-  if (no_unproto_decl || !is_declarable_call_ret(site, func)) {
+  // The emitted prototype uses call_sig->ret_type, not just the site type.
+  // Do not publish an undeclared aggregate return even at an X0/void site.
+  if (no_unproto_decl || !is_declarable_call_ret(site, func) ||
+      (call_sig && !is_declarable_call_ret(call_sig->ret_type, func))) {
     set.state[i] = CallExternState::Conflict;
     set.sigs[i] = nullptr;
     return;
