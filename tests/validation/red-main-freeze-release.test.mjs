@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { REQUIRED_MAIN_WORKFLOWS } from '../../tools/validation/red-main-freeze.mjs';
+import { REQUIRED_MAIN_WORKFLOWS, fetchMainCheckHistory } from '../../tools/validation/red-main-freeze.mjs';
 import {
   FREEZE_STEP_NAME,
   freezeOnlyFastJob,
@@ -84,4 +84,31 @@ test('ambiguous or truncated workflow run evidence never reruns a job', () => {
     releaseFrozenPullRequests('rhgrive3/hex-ida', { api: (route, options) => route.includes('pr-fast-gate.yml/runs?head_sha=') ? [page] : fake.api(route, options), log() {} });
     assert.deepEqual(fake.posts, []);
   }
+});
+
+test('main history retains sync across publish-only reruns without masking newer sync failures', () => {
+  const workflow = 'generated-userscript-main-sync.yml';
+  const run = (id, run_attempt) => ({ id, run_attempt, status: 'completed', conclusion: 'failure',
+    head_sha: String(id).repeat(40), head_branch: 'main', event: 'push' });
+  const job = (id, name, conclusion) => ({ id, name, conclusion, status: 'completed' });
+  const read = (latest, previous) => {
+    const calls = [];
+    const api = route => {
+      calls.push(route);
+      if (route.includes('/workflows/')) return { workflow_runs: [run(2, 2), run(1, 1)] };
+      if (route.includes('/runs/2/attempts/2/')) return [{ total_count: latest.length, jobs: latest }];
+      if (route.includes('/runs/2/attempts/1/')) return [{ total_count: previous.length, jobs: previous }];
+      if (route.includes('/runs/1/')) return [{ total_count: 1, jobs: [job(10, 'sync', 'failure')] }];
+      throw new Error(route);
+    };
+    return { evidence: fetchMainCheckHistory('rhgrive3/hex-ida', { api, requiredWorkflows: { [workflow]: ['sync'] } }), calls };
+  };
+  const recovered = read([job(22, 'publish', 'success')], [job(20, 'sync', 'success'), job(21, 'publish', 'failure')]);
+  assert.equal(recovered.evidence[0].conclusion, 'success');
+  assert.equal(recovered.evidence[0].runId, 2);
+  assert.ok(recovered.calls.some(route => route.includes('/runs/2/attempts/1/')));
+  const failed = read([job(23, 'sync', 'failure')], [job(20, 'sync', 'success')]);
+  assert.equal(failed.evidence[0].conclusion, 'failure');
+  assert.equal(failed.evidence[0].runId, 2);
+  assert.ok(!failed.calls.some(route => route.includes('/runs/2/attempts/1/')));
 });
