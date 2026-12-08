@@ -419,6 +419,7 @@ IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bit
   if (str_eq_lit(p, n, "uint64_t") || str_eq_lit(p, n, "uint64") ||
       str_eq_lit(p, n, "size_t") || str_eq_lit(p, n, "uintptr_t") ||
       str_eq_lit(p, n, "unsigned long") || str_eq_lit(p, n, "unsigned long long") ||
+      str_eq_lit(p, n, "unsigned long int") || str_eq_lit(p, n, "unsigned long long int") ||
       str_eq_lit(p, n, "unsigned __int64")) {
     return IrType::uint_n(64u);
   }
@@ -446,7 +447,11 @@ IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bit
   if (str_eq_lit(p, n, "int64_t") || str_eq_lit(p, n, "int64") ||
       str_eq_lit(p, n, "ssize_t") || str_eq_lit(p, n, "intptr_t") ||
       str_eq_lit(p, n, "ptrdiff_t") || str_eq_lit(p, n, "long") ||
-      str_eq_lit(p, n, "long long") || str_eq_lit(p, n, "__int64")) {
+      str_eq_lit(p, n, "long long") || str_eq_lit(p, n, "__int64") ||
+      // ISO C equivalent spellings of the existing LP64 long/long long types.
+      // Do not let an unresolved spelling hide a GP/FP return-bank mismatch.
+      str_eq_lit(p, n, "long int") || str_eq_lit(p, n, "signed long int") ||
+      str_eq_lit(p, n, "long long int") || str_eq_lit(p, n, "signed long long int")) {
     return IrType::int_n(64u);
   }
   if (str_eq_lit(p, n, "__int128_t") || str_eq_lit(p, n, "int128_t") ||

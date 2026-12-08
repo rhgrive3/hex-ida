@@ -343,6 +343,19 @@ void test_type_lattice_and_c_parsing(void) {
   const IrType t_u64 = parse_c_type("unsigned __int64");
   assert(t_u64.kind == TypeKind::UINT_N && t_u64.bit_width == 64u);
 
+  const char* const signed_long_spellings[] = {"long int", "signed long int", "long long int",
+      "signed long long int", "const long int", "long int const"};
+  for (const char* spelling : signed_long_spellings) {
+    const IrType t = parse_c_type(spelling);
+    assert(t.kind == TypeKind::INT_N && t.bit_width == 64u);
+  }
+  const char* const unsigned_long_spellings[] = {"unsigned long int", "unsigned long long int"};
+  for (const char* spelling : unsigned_long_spellings) {
+    const IrType t = parse_c_type(spelling);
+    assert(t.kind == TypeKind::UINT_N && t.bit_width == 64u);
+  }
+  assert(parse_c_type("long int_alias").is_unknown());
+
   const IrType t_ptr2 = parse_c_type("const char **");
   assert(t_ptr2.kind == TypeKind::PTR && t_ptr2.ptr_depth == 2u && t_ptr2.is_const == 1u);
 

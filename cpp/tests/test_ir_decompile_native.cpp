@@ -1782,8 +1782,11 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     CHECK(str_contains(res.text, res.text_len, "CGFloat"));
     CHECK(str_contains(res.text, res.text_len, "return "));
   }
-  // Negative: explicit "int64_t" on pure FP function still rejected by declared_return_bank_mismatch.
-  {
+  // Negative: explicit GP declarations, including ISO C equivalent long spellings,
+  // must never turn an architectural FP result into a numeric C conversion.
+  const char* const gp_return_spellings[] = {"int64_t", "long int", "signed long int",
+      "long long int", "signed long long int", "unsigned long int", "unsigned long long int"};
+  for (const char* spelling : gp_return_spellings) {
     const uint32_t pure_fp[] = {
         0xB4000060u,  // 0: cbz x0, -> 3
         0x1E612800u,  // 1: fadd d0, d0, d1
@@ -1795,7 +1798,7 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
     hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, "int64_t", 7u) == HEX_OK);
+    CHECK(uctx.set_func("f", 1u, spelling, static_cast<uint32_t>(std::strlen(spelling))) == HEX_OK);
     IrV2Inputs in{};
     in.words = pure_fp;
     in.word_count = sizeof(pure_fp) / sizeof(pure_fp[0]);
