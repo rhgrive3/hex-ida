@@ -46,6 +46,8 @@ If `sync` itself failed on a main push, dispatch does not replace push-history
 evidence: rerun that push workflow (on the current main revision) or wait for
 a newer successful main push. The release workflow re-evaluates all required
 main jobs before rerunning freeze-only PR failures, including after a generated
-sync workflow completes with a publishing failure. A full rerun can rebuild
+sync workflow completes with a publishing failure. A completed manual main
+sync dispatch can also wake this re-evaluation; it does not replace required
+push-history evidence. A full rerun can rebuild
 after interruption, so the guarantee is one canonical publication per source
 SHA, not exactly-once CPU execution.

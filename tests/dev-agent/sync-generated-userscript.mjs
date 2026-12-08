@@ -41,6 +41,8 @@ assert.match(mainSyncWorkflow, /^permissions:\n  contents: read$/m);
 assert.doesNotMatch(mainSyncWorkflow, /^permissions:\n  contents: write$/m);
 assert.match(mainSyncWorkflow, /persist-credentials: false/);
 assert.match(mainSyncWorkflow, /npm run userscript:build/);
+assert.match(mainSyncWorkflow, /^\s+npm ci --ignore-scripts --no-audit --no-fund$/m);
+assert.match(mainSyncWorkflow, /group: generated-userscript-main-sync-\$\{\{ \(github\.event_name == 'pull_request' && github\.event\.pull_request\.number\) \|\| \(github\.ref == 'refs\/heads\/main' && github\.ref\) \|\| format\('ineligible-\{0\}', github\.run_id\) \}\}/);
 assert.match(mainSyncWorkflow, /generated-train\.mjs plan/);
 assert.match(mainSyncWorkflow, /generated-train\.mjs stage/);
 assert.match(mainSyncWorkflow, /gh pr create --base main --head "\$branch" --label generated-train/);

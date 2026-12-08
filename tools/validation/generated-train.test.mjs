@@ -44,9 +44,14 @@ try {
   };
   assert.equal(needsProjection(cwd), true, 'legacy manifest must bootstrap');
   const mark = () => write('MANIFEST.json', JSON.stringify({trainProjection: projectionMetadata(cwd)}));
+  const mainBranch = git('symbolic-ref', '--short', 'HEAD').toString().trim();
+  git('switch', '-c', 'automation/generated-fixture');
   mark();
   commit('verified projection');
-  assert.equal(needsProjection(cwd), false);
+  git('switch', mainBranch);
+  assert.equal(needsProjection(cwd), true, 'published but unmerged marker cannot prove main current');
+  git('merge', '--ff-only', 'automation/generated-fixture');
+  assert.equal(needsProjection(cwd), false, 'merged tracked manifest proves main current');
   write('source.cpp','source event');
   commit('source event, generation cancelled');
   assert.equal(needsProjection(cwd), true);
@@ -63,6 +68,9 @@ try {
   write('wasm/hex_engine.wasm','unexpected stale artifact');
   commit('stale artifact');
   assert.equal(needsProjection(cwd), true, 'artifact mismatch cannot skip recovery');
+  git('rm', 'MANIFEST.json');
+  commit('missing manifest');
+  assert.equal(needsProjection(cwd), true, 'missing tracked manifest must rebuild');
 } finally {
   rmSync(cwd,{recursive:true,force:true});
 }

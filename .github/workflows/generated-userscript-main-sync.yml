@@ -20,7 +20,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: generated-userscript-main-sync-${{ github.event.pull_request.number || github.ref }}
+  # PRs and eligible main runs retain their existing groups. An ineligible
+  # dispatch cannot replace any eligible run (#10028).
+  group: generated-userscript-main-sync-${{ (github.event_name == 'pull_request' && github.event.pull_request.number) || (github.ref == 'refs/heads/main' && github.ref) || format('ineligible-{0}', github.run_id) }}
   cancel-in-progress: true
 
 jobs:
@@ -77,7 +79,7 @@ jobs:
         if: steps.plan.outputs.build == 'true'
         run: |
           set -euo pipefail
-          npm ci --no-audit --no-fund
+          npm ci --ignore-scripts --no-audit --no-fund
           node scripts/build-wasm.mjs
           npm run userscript:build
           git restore --source=HEAD --worktree -- js/userscript/deployment-identity.generated.js

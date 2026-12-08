@@ -112,3 +112,47 @@ test('main history retains sync across publish-only reruns without masking newer
   assert.equal(failed.evidence[0].runId, 2);
   assert.ok(!failed.calls.some(route => route.includes('/runs/2/attempts/1/')));
 });
+
+test('budget exhausted during partial rerun history blocks older successful push', () => {
+  const workflow = 'generated-userscript-main-sync.yml';
+  const run = (id, run_attempt) => ({ id, run_attempt, status: 'completed', conclusion: 'success',
+    head_sha: String(id).repeat(40), head_branch: 'main', event: 'push' });
+  const calls = [];
+  const api = route => {
+    calls.push(route);
+    if (route.includes('/workflows/')) return { workflow_runs: [run(2, 13), run(1, 1)] };
+    if (route.includes('/runs/2/')) {
+      const attempt = Number(route.match(/attempts\/(\d+)/)[1]);
+      const jobs = [attempt === 1
+        ? { id: 99, name: 'sync', status: 'completed', conclusion: 'success' }
+        : { id: 100 + attempt, name: 'publish', status: 'completed', conclusion: 'success' }];
+      return [{ total_count: jobs.length, jobs }];
+    }
+    if (route.includes('/runs/1/')) return [{ total_count: 1, jobs: [
+      { id: 1, name: 'sync', status: 'completed', conclusion: 'success' },
+    ] }];
+    throw new Error(route);
+  };
+  const evidence = fetchMainCheckHistory('rhgrive3/hex-ida', { api, requiredWorkflows: { [workflow]: ['sync'] } });
+  assert.deepEqual(evidence.map(({ conclusion, runId }) => ({ conclusion, runId })), [{ conclusion: 'unknown', runId: null }]);
+  assert.equal(calls.filter(route => route.includes('/attempts/')).length, 12);
+  assert.ok(!calls.some(route => route.includes('/runs/1/')));
+  assert.ok(!calls.some(route => route.includes('/runs/2/attempts/1/')));
+});
+
+test('manual generated sync cannot substitute for push history', () => {
+  const workflow = 'generated-userscript-main-sync.yml';
+  const run = (id, event) => ({ id, run_attempt: 1, status: 'completed', conclusion: event === 'push' ? 'failure' : 'success',
+    head_sha: String(id).repeat(40), head_branch: 'main', event });
+  const api = route => {
+    if (route.includes('/workflows/')) {
+      assert.match(route, /[?&]event=push(?:&|$)/);
+      return { workflow_runs: [run(2, 'workflow_dispatch'), run(1, 'push')] };
+    }
+    assert.match(route, /\/runs\/1\/attempts\/1\//);
+    return [{ total_count: 1, jobs: [{ id: 1, name: 'sync', status: 'completed', conclusion: 'failure' }] }];
+  };
+  const evidence = fetchMainCheckHistory('rhgrive3/hex-ida', { api, requiredWorkflows: { [workflow]: ['sync'] } });
+  assert.equal(evidence[0].conclusion, 'failure');
+  assert.equal(evidence[0].runId, 1);
+});

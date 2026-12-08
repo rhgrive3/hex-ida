@@ -37,6 +37,8 @@ export function projectionMetadata(cwd = process.cwd()) {
 export function needsProjection(cwd = process.cwd()) {
   const fingerprint = sourceFingerprint(cwd);
   try {
+    // MANIFEST.json is tracked on main. Only the merged train marker may
+    // prove the checkout is current; a pending automation branch cannot (#10028).
     const marker = JSON.parse(git(['show', 'HEAD:MANIFEST.json'], cwd)).trainProjection;
     if (marker?.version !== 1 || marker.sourceFingerprint !== fingerprint) return true;
     return trainArtifacts.some(p =>

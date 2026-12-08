@@ -33,7 +33,9 @@ jobs:
     name: red-main-freeze-release
     # A generated publication failure can coexist with a green required sync job.
     # The release script independently rechecks every required main job.
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && (github.event.workflow_run.conclusion == 'success' || (github.event.workflow_run.name == 'Generated userscript main sync' && github.event.workflow_run.conclusion == 'failure'))) }}
+    # A main sync dispatch can wake the release gate, but is not push-history
+    # evidence and cannot independently turn a red main green (#10028).
+    if: ${{ github.event_name == 'workflow_dispatch' || ((github.event.workflow_run.event == 'push' || (github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.name == 'Generated userscript main sync' && github.event.workflow_run.head_branch == 'main')) && (github.event.workflow_run.conclusion == 'success' || (github.event.workflow_run.name == 'Generated userscript main sync' && github.event.workflow_run.conclusion == 'failure'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
