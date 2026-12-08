@@ -6101,6 +6101,27 @@ HexStatus build_arm64_ssa(
               call_has_direct_gp_use[out->terms[tb].val] = 1u;
             }
           }
+          // A COPY or PHI whose own result is read directly forwards that
+          // read to each of its operands on their paths.
+          for (bool changed = true; changed;) {
+            changed = false;
+            for (uint32_t i = out->num_insts; i-- > 0u;) {
+              const IrInst& u = out->insts[i];
+              if (call_has_direct_gp_use[i] == 0u || !out->cfg.reachable_mask[u.block]) continue;
+              auto mark = [&](uint32_t id) {
+                if (id < out->num_insts && call_has_direct_gp_use[id] == 0u) {
+                  call_has_direct_gp_use[id] = 1u;
+                  changed = true;
+                }
+              };
+              if (u.op == OP_COPY) {
+                mark(u.src0);
+              } else if (u.op == OP_PHI && out->phi_args && u.phi_off <= out->num_phi_args &&
+                         u.phi_cnt <= out->num_phi_args - u.phi_off) {
+                for (uint32_t k = 0u; k < u.phi_cnt; ++k) mark(out->phi_args[u.phi_off + k].val);
+              }
+            }
+          }
           for (uint32_t i = 0u; i < out->num_insts; ++i) {
             const IrInst& ci = out->insts[i];
             if (ci.op != OP_CALL && ci.op != OP_ICALL) continue;

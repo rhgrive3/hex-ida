@@ -2018,11 +2018,13 @@ static void test_forwarded_v0_with_hi_piece_returns_this() {
 }
 
 static void test_direct_gp_use_resolves_opaque_join() {
-  // r = g(); if (r) { *(int*)(r + 8) = (int)h(r); } return r;  (corpus idx 1561)
+  // r = g(); if (r) { *(int*)(q + 8) = (int)h(r); } return r;  (corpus idx 1561)
   // The cbz reads g's X0, so g returns in the GP bank and its untouched D0 is
   // residue. h's double result reaching RET on the other arm does not make
-  // g's arm a possible FP return. Without that read (cbz w1) it stays open.
-  auto run = [&](uint32_t cbz, HexStatus want) {
+  // g's arm a possible FP return. When g's X0 is only forwarded (to RET and
+  // as a possible argument of the unprototyped h) the join stays open; using
+  // it as an address, even through a copy, is a read (corpus idx 1947).
+  auto run = [&](uint32_t cbz, uint32_t store, HexStatus want) {
     const uint32_t words[] = {
         0xa9be7bfdu,  // stp x29, x30, [sp, #-32]!
         0xa9014ff4u,  // stp x20, x19, [sp, #16]
@@ -2031,7 +2033,7 @@ static void test_direct_gp_use_resolves_opaque_join() {
         0xaa0003f3u,  // mov x19, x0
         enc_bl(64),   // bl h
         0x1e780008u,  // fcvtzs w8, d0
-        0xb9000a68u,  // str w8, [x19, #8]
+        store,        // str w8, [x19|x20, #8]
         0xaa1303e0u,  // mov x0, x19
         0xa9414ff4u,  // ldp x20, x19, [sp, #16]
         0xa8c27bfdu,  // ldp x29, x30, [sp], #32
@@ -2056,12 +2058,14 @@ static void test_direct_gp_use_resolves_opaque_join() {
         CHECK(res.validate.ok && res.text != nullptr);
         CHECK(str_contains(res.text, res.text_len, "int64_t f") ||
               str_contains(res.text, res.text_len, "int64_t sub_"));
-        CHECK(str_contains(res.text, res.text_len, "return (int64_t)(uintptr_t)v"));
+        CHECK(str_contains(res.text, res.text_len, "return v") ||
+              str_contains(res.text, res.text_len, "return (int64_t)(uintptr_t)v"));
       }
     }
   };
-  run(0x340000c0u, HEX_OK);               // cbz w0: g's X0 is read
-  run(0x340000c1u, HEX_ERR_UNSUPPORTED);  // cbz w1: only forwarded
+  run(0x340000c0u, 0xb9000a88u, HEX_OK);               // cbz w0: branch reads g's X0
+  run(0x340000c1u, 0xb9000a68u, HEX_OK);               // str [x19]: address via copy
+  run(0x340000c1u, 0xb9000a88u, HEX_ERR_UNSUPPORTED);  // only forwarded
 }
 
 static void test_bare_symbol_spelling_does_not_fabricate_prototype() {
