@@ -1523,3 +1523,76 @@ test('HexSig legacyV1 computes v1 tail CRC for x86_64 tailLen>32 and ARM64 custo
   assert.equal(armMatch.exactPatternMatch, true);
   assert.equal(armMatch.symbolName, 'arm64_v1_off64');
 });
+
+test('C11 _Alignas rejects non-power-of-two values above 2^32, zero, and negative values via BigInt check', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  for (const val of ['4294967297', '0', '-16', '3']) {
+    const parsed = parseLocalTypesHeader(`struct S { _Alignas(${val}) int x; };`);
+    assert.equal(parsed.structs.get('S')?.layoutState, 'partial', `_Alignas(${val}) must fail closed`);
+    assert.equal(parsed.structs.get('S')?.layoutUnknown, true, `_Alignas(${val}) must set layoutUnknown`);
+    assert.equal(compileParsedHeaderToIr(parsed).structLayouts.some(s => s.name === 'S'), false);
+  }
+  const ok = parseLocalTypesHeader('struct Ok { _Alignas(64) int x; };');
+  assert.equal(ok.structs.get('Ok')?.layoutState, 'defined');
+  assert.equal(ok.structs.get('Ok')?.align, 64);
+  assert.equal(ok.structs.get('Ok')?.size, 64);
+});
+
+test('C11 __attribute__((aligned/__aligned__)) and __declspec(align) evaluate macros and fail closed on invalid/unresolved alignments', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+
+  const macroAttr = parseLocalTypesHeader('#define A 16\nstruct S { int x; } __attribute__((aligned(A)));\nstruct S2 { int x; } __attribute__((__aligned__(A * 2)));');
+  assert.equal(macroAttr.structs.get('S')?.layoutState, 'defined');
+  assert.equal(macroAttr.structs.get('S')?.align, 16);
+  assert.equal(macroAttr.structs.get('S')?.size, 16);
+  assert.equal(macroAttr.structs.get('S2')?.layoutState, 'defined');
+  assert.equal(macroAttr.structs.get('S2')?.align, 32);
+  assert.equal(macroAttr.structs.get('S2')?.size, 32);
+
+  const msvcAlign = parseLocalTypesHeader('__declspec(align(16)) struct M { int x; };', { target: 'x86_64-pc-windows-msvc' });
+  assert.equal(msvcAlign.structs.get('M')?.layoutState, 'defined');
+  assert.equal(msvcAlign.structs.get('M')?.align, 16);
+  assert.equal(msvcAlign.structs.get('M')?.size, 16);
+
+  for (const [label, header] of [
+    ['unknown attr macro', 'struct S { int x; } __attribute__((aligned(UNKNOWN_ALIGN)));'],
+    ['non-pow2 attr', 'struct S { char c; } __attribute__((aligned(3)));'],
+    ['32bit-wrap attr', 'struct S { char c; } __attribute__((aligned(4294967297)));'],
+    ['bare aligned attr', 'struct S { char c; } __attribute__((aligned));'],
+    ['unknown declspec', '__declspec(align(UNKNOWN_ALIGN)) struct S { int x; };'],
+    ['non-pow2 declspec', '__declspec(align(6)) struct S { int x; };'],
+  ]) {
+    const parsed = parseLocalTypesHeader(header);
+    assert.equal(parsed.structs.get('S')?.layoutState, 'partial', `${label} must be partial`);
+    assert.equal(compileParsedHeaderToIr(parsed).structLayouts.some(s => s.name === 'S'), false, `${label} must not export`);
+  }
+});
+
+test('C11 _Alignas(type) resolves alignment using the active target ABI rather than fixed LP64', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+
+  const win64 = parseLocalTypesHeader(
+    'struct SLong { _Alignas(long) char c; };\nstruct SPtr { _Alignas(void *) char c; };',
+    { target: 'x86_64-pc-windows-msvc' },
+  );
+  assert.equal(win64.structs.get('SLong')?.layoutState, 'defined');
+  assert.equal(win64.structs.get('SLong')?.align, 4);
+  assert.equal(win64.structs.get('SLong')?.size, 4);
+  assert.equal(win64.structs.get('SPtr')?.align, 8);
+  assert.equal(win64.structs.get('SPtr')?.size, 8);
+  assert.equal(compileParsedHeaderToIr(win64).structLayouts.find(s => s.name === 'SLong')?.totalSize, 4);
+
+  const linux64 = parseLocalTypesHeader(
+    'struct SLong { _Alignas(long) char c; };',
+    { target: 'x86_64-unknown-linux-gnu' },
+  );
+  assert.equal(linux64.structs.get('SLong')?.align, 8);
+  assert.equal(linux64.structs.get('SLong')?.size, 8);
+
+  const win32 = parseLocalTypesHeader(
+    'struct SPtr { _Alignas(void *) char c; };',
+    { target: 'i686-pc-windows-msvc' },
+  );
+  assert.equal(win32.structs.get('SPtr')?.align, 4);
+  assert.equal(win32.structs.get('SPtr')?.size, 4);
+});

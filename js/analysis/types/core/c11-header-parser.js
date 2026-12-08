@@ -1301,6 +1301,69 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
   }
 
+  const resolvePrimitiveForAbi = (primName) => {
+    const ptrSize = abi.ptrSize ?? 8;
+    const ptrAlign = abi.ptrAlign ?? ptrSize;
+    const longSize = abi.longSize ?? ptrSize;
+    const longAlign = abi.longAlign ?? longSize;
+    if (primName === 'long double') {
+      const ldSize = abi.longDoubleSize ?? 16;
+      const ldAlign = abi.longDoubleAlign ?? ldSize;
+      return { size: ldSize, align: ldAlign };
+    }
+    if (
+      primName === 'long' || primName === 'long int' || primName === 'signed long'
+      || primName === 'signed long int'
+      || primName === 'unsigned long' || primName === 'unsigned long int'
+    ) {
+      return { size: longSize, align: longAlign };
+    }
+    if (
+      primName === 'size_t' || primName === 'ssize_t' || primName === 'ptrdiff_t'
+      || primName === 'intptr_t' || primName === 'uintptr_t'
+      || primName === 'id' || primName === 'SEL' || primName === 'Class'
+      || primName === 'NSInteger' || primName === 'NSUInteger' || primName === 'CGFloat'
+    ) {
+      return { size: ptrSize, align: ptrAlign };
+    }
+    const prim = BUILTIN_PRIMITIVES.get(primName);
+    return prim ? { size: prim.size, align: prim.align } : null;
+  };
+
+  const evalAlignTokens = (argToks) => {
+    const expr = argToks.map((tok) => tok.value).join(' ').trim();
+    if (!expr) return { align: 0, unknown: true };
+    const { value: av, unknownMacro } = evaluateAt(expr, argToks);
+    if (unknownMacro || av === null) return { align: 0, unknown: true };
+    const bigVal = typeof av === 'bigint'
+      ? av
+      : (typeof av === 'number' && Number.isSafeInteger(av) ? BigInt(av) : null);
+    if (
+      bigVal === null
+      || bigVal <= 0n
+      || (bigVal & (bigVal - 1n)) !== 0n
+      || bigVal > MAX_SAFE_BIGINT
+    ) {
+      return { align: 0, unknown: true };
+    }
+    return { align: Number(bigVal), unknown: false };
+  };
+
+  const resolveAlignasTypeAlign = (argToks) => {
+    const stripped = argToks.filter(
+      (tok) => tok.value !== 'const' && tok.value !== '__const'
+        && tok.value !== 'volatile' && tok.value !== 'restrict'
+        && tok.value !== '__restrict' && tok.value !== '__restrict__',
+    );
+    if (stripped.length === 0) return null;
+    if (stripped[stripped.length - 1].value === '*') {
+      return abi.ptrAlign ?? abi.ptrSize ?? 8;
+    }
+    const expr = stripped.map((tok) => tok.value).join(' ').trim();
+    const prim = resolvePrimitiveForAbi(expr);
+    return prim ? prim.align : null;
+  };
+
   function skipAttributes() {
     let isPacked = false;
     let alignAs = 0;
@@ -1315,30 +1378,69 @@ export function parseLocalTypesHeader(source, options = {}) {
           skipBalanced('(', ')');
           const innerToks = tokens.slice(attrStart + 1, Math.max(attrStart + 1, pos - 1));
           if (t.value === '__attribute__') {
-            const attrText = innerToks.map((tok) => tok.value).join('');
-            if (attrText.includes('packed')) isPacked = true;
-            const am = /aligned\((\d+)\)/.exec(attrText);
-            if (am) {
-              const av = parseInt(am[1], 10);
-              if (av > alignAs) alignAs = av;
-            }
-          } else if (t.value === '_Alignas' || t.value === 'alignas') {
-            const expr = innerToks.map((tok) => tok.value).join(' ').trim();
-            const prim = BUILTIN_PRIMITIVES.get(expr);
-            if (prim) {
-              if (prim.align > alignAs) alignAs = prim.align;
-            } else {
-              const { value: av, unknownMacro } = evaluateAt(expr, innerToks);
-              if (unknownMacro || av === null) {
-                alignUnknown = true;
-              } else {
-                const nav = Number(av);
-                if (!Number.isSafeInteger(nav) || nav < 0 || (nav > 0 && (nav & (nav - 1)) !== 0)) {
+            const listToks = (
+              innerToks.length >= 2
+              && innerToks[0].value === '('
+              && innerToks[innerToks.length - 1].value === ')'
+            ) ? innerToks.slice(1, -1) : innerToks;
+            let i = 0;
+            while (i < listToks.length) {
+              const tok = listToks[i];
+              if (tok.value === ',') { i++; continue; }
+              const name = tok.value;
+              i++;
+              let argToks = null;
+              if (i < listToks.length && listToks[i].value === '(') {
+                const startArg = i + 1;
+                let depth = 1;
+                i++;
+                while (i < listToks.length && depth > 0) {
+                  if (listToks[i].value === '(') depth++;
+                  else if (listToks[i].value === ')') depth--;
+                  i++;
+                }
+                argToks = listToks.slice(startArg, Math.max(startArg, i - 1));
+              }
+              if (name === 'packed' || name === '__packed__') {
+                isPacked = true;
+              } else if (name === 'aligned' || name === '__aligned__') {
+                if (argToks === null) {
                   alignUnknown = true;
-                } else if (nav > alignAs) {
-                  alignAs = nav;
+                } else {
+                  const res = evalAlignTokens(argToks);
+                  if (res.unknown) alignUnknown = true;
+                  else if (res.align > alignAs) alignAs = res.align;
                 }
               }
+            }
+          } else if (t.value === '__declspec') {
+            let i = 0;
+            while (i < innerToks.length) {
+              const name = innerToks[i].value;
+              i++;
+              if ((name === 'align' || name === '__align__') && i < innerToks.length && innerToks[i].value === '(') {
+                const startArg = i + 1;
+                let depth = 1;
+                i++;
+                while (i < innerToks.length && depth > 0) {
+                  if (innerToks[i].value === '(') depth++;
+                  else if (innerToks[i].value === ')') depth--;
+                  i++;
+                }
+                const argToks = innerToks.slice(startArg, Math.max(startArg, i - 1));
+                const res = evalAlignTokens(argToks);
+                if (res.unknown) alignUnknown = true;
+                else if (res.align > alignAs) alignAs = res.align;
+              }
+            }
+          } else if (t.value === '_Alignas' || t.value === 'alignas') {
+            const typeAlign = resolveAlignasTypeAlign(innerToks);
+            if (typeAlign !== null) {
+              if (typeAlign > alignAs) alignAs = typeAlign;
+            } else {
+              const res = evalAlignTokens(innerToks);
+              if (res.unknown) alignUnknown = true;
+              else if (res.align > alignAs) alignAs = res.align;
             }
           }
         }
@@ -1566,7 +1668,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const closingLine = peek()?.line || startTok.line;
       match('}');
 
-      if (peek()?.value === '__attribute__' || peek()?.value === '_Alignas' || peek()?.value === 'alignas') {
+      if (peek()?.value === '__attribute__' || peek()?.value === '__declspec' || peek()?.value === '_Alignas' || peek()?.value === 'alignas') {
         const postAttr = skipAttributes();
         if (postAttr.isPacked) isPacked = true;
         if (postAttr.alignAs > explicitAlign) explicitAlign = postAttr.alignAs;
@@ -2140,34 +2242,6 @@ export function parseLocalTypesHeader(source, options = {}) {
       const e = enums.get(typeRef.name);
       return e ? { size: e.size || 4, align: e.align || 4 } : { size: 4, align: 4 };
     }
-    const resolvePrimitiveForAbi = (primName) => {
-      const ptrSize = abi.ptrSize ?? 8;
-      const ptrAlign = abi.ptrAlign ?? ptrSize;
-      const longSize = abi.longSize ?? ptrSize;
-      const longAlign = abi.longAlign ?? longSize;
-      if (primName === 'long double') {
-        const ldSize = abi.longDoubleSize ?? 16;
-        const ldAlign = abi.longDoubleAlign ?? ldSize;
-        return { size: ldSize, align: ldAlign };
-      }
-      if (
-        primName === 'long' || primName === 'long int' || primName === 'signed long'
-        || primName === 'signed long int'
-        || primName === 'unsigned long' || primName === 'unsigned long int'
-      ) {
-        return { size: longSize, align: longAlign };
-      }
-      if (
-        primName === 'size_t' || primName === 'ssize_t' || primName === 'ptrdiff_t'
-        || primName === 'intptr_t' || primName === 'uintptr_t'
-        || primName === 'id' || primName === 'SEL' || primName === 'Class'
-        || primName === 'NSInteger' || primName === 'NSUInteger' || primName === 'CGFloat'
-      ) {
-        return { size: ptrSize, align: ptrAlign };
-      }
-      const prim = BUILTIN_PRIMITIVES.get(primName);
-      return prim ? { size: prim.size, align: prim.align } : null;
-    };
     if (typeRef.kind === 'primitive') {
       const prim = resolvePrimitiveForAbi(typeRef.name);
       if (prim) return prim;
