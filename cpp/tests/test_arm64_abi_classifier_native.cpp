@@ -1749,6 +1749,63 @@ int main() {
       assert(ca_ok.args[0].abi_class == AbiClass::AGGREGATE_PADDING_REGISTER_LAYOUT_UNPROVEN);
     }
   }
+  // Round 13 ABI regressions: _Complex with explicit members (is_hfa=UNSET) & contradictory abi_class_hint="hva"
+  {
+    using namespace hex::abi;
+    // New Issue 2: double _Complex with 2x double members & is_hfa=UNSET -> HFA v0, v1 (NOT GP x0, x1!)
+    {
+      MemberDesc m[2]{};
+      m[0].type_name = "double"; m[0].bits = 64u; m[0].bytes = 8u; m[0].byte_offset = 0u; m[0].alignment = 8u;
+      m[1].type_name = "double"; m[1].bits = 64u; m[1].bytes = 8u; m[1].byte_offset = 8u; m[1].alignment = 8u;
+      TypeDesc td{};
+      td.type_name = "double _Complex";
+      td.bits = 128u; td.bytes = 16u;
+      td.has_layout = true; td.members = m; td.member_count = 2u;
+      CallPrototype proto{};
+      proto.has_args = true; proto.arg_count = 1u; proto.args = &td;
+      proto.has_return = true; proto.ret = td;
+      for (auto v : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+        ClassifiedCallArgs ca{};
+        classify_arguments(v, proto, ca);
+        assert(!ca.partial && ca.arg_count == 1u);
+        assert(ca.args[0].location == ArgLocation::REGISTER && ca.args[0].abi_class == AbiClass::HFA);
+        assert(ca.args[0].reg_count == 2u && ca.args[0].regs[0].bank == RegBank::FP && ca.args[0].regs[0].index == 0u && ca.args[0].regs[1].index == 1u);
+
+        ClassifiedReturn cr{};
+        classify_call_return(v, proto, cr);
+        assert(!cr.partial && cr.abi_class == AbiClass::HFA && cr.reg_count == 2u);
+        assert(cr.regs[0].bank == RegBank::FP && cr.regs[0].index == 0u && cr.regs[1].index == 1u);
+      }
+
+      // Contradictory members ({int64_t, int64_t}) on double _Complex must fail closed (NOT GP x0, x1)
+      MemberDesc bad_m[2]{};
+      bad_m[0].type_name = "int64_t"; bad_m[0].bits = 64u; bad_m[0].bytes = 8u; bad_m[0].byte_offset = 0u; bad_m[0].alignment = 8u;
+      bad_m[1].type_name = "int64_t"; bad_m[1].bits = 64u; bad_m[1].bytes = 8u; bad_m[1].byte_offset = 8u; bad_m[1].alignment = 8u;
+      TypeDesc bad_td = td;
+      bad_td.members = bad_m;
+      proto.args = &bad_td; proto.ret = bad_td;
+      for (auto v : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+        ClassifiedCallArgs ca{};
+        classify_arguments(v, proto, ca);
+        assert(ca.args[0].partial && ca.args[0].location == ArgLocation::UNKNOWN);
+        ClassifiedReturn cr{};
+        classify_call_return(v, proto, cr);
+        assert(cr.partial && cr.reg_count == 0u);
+      }
+    }
+    // New Issue 3: double _Complex with contradictory abi_class_hint="hva" must fail closed on AAPCS64
+    {
+      TypeDesc td{};
+      td.type_name = "double _Complex";
+      td.abi_class_hint = "hva";
+      td.bits = 128u; td.bytes = 16u;
+      CallPrototype proto{};
+      proto.has_args = true; proto.arg_count = 1u; proto.args = &td;
+      ClassifiedCallArgs ca{};
+      classify_arguments(Arm64AbiVariant::AAPCS64, proto, ca);
+      assert(ca.args[0].partial && ca.args[0].location == ArgLocation::UNKNOWN);
+    }
+  }
   test_recursive_hfa_hva_flattening();
   test_swift_multi_value_abi();
   test_scanner_v1_invariance_and_v2();

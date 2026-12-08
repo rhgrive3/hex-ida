@@ -772,7 +772,10 @@ function classifyReturn(prototype, options = {}) {
   const replacesVector = Boolean(overrideTypeClass) && !vector
     && (prototype.vector === true || /vector|simd|sse|__m(?:128|256|512)/.test(previousReturnKind));
   const explicitTypeBits = explicitType
-    ? (/__m512/i.test(explicitType) ? 512 : /__m256/i.test(explicitType) ? 256 : /__m128/i.test(explicitType) ? 128 : typeBits(explicitType, 0, pointerBits))
+    ? (!isPointerType && /__m512/i.test(explicitType) ? 512
+      : !isPointerType && /__m256/i.test(explicitType) ? 256
+      : !isPointerType && /__m128/i.test(explicitType) ? 128
+      : typeBits(explicitType, 0, pointerBits))
     : 0;
   const selectedBits = replacesVector
     ? Number(options.returnBits ?? explicitTypeBits)

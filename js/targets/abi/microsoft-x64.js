@@ -357,7 +357,10 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   const replacesVector = Boolean(overrideTypeClass) && !vector
     && (prototype.vector === true || /vector|simd|sse|__m128|__m256|__m512/.test(previousReturnKind));
   const explicitTypeBits = explicitType
-    ? (/__m512/i.test(explicitType) ? 512 : /__m256/i.test(explicitType) ? 256 : /__m128/i.test(explicitType) ? 128 : typeBits(explicitType, 0))
+    ? (!isPointerType && /__m512/i.test(explicitType) ? 512
+      : !isPointerType && /__m256/i.test(explicitType) ? 256
+      : !isPointerType && /__m128/i.test(explicitType) ? 128
+      : typeBits(explicitType, 0))
     : 0;
   const selectedBits = replacesVector
     ? Number(options.returnBits ?? explicitTypeBits)
@@ -370,7 +373,7 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   const rawBits = Number(selectedBits ?? options.returnBits ?? prototype.returnBits ?? prototype.bits ?? typeBits(type, vector ? 128 : 64));
   const bitsProven = selectedBits != null || prototype.returnBits != null || prototype.bits != null || options.returnBits != null;
   const wideVectorCheckText = overrideTypeClass || typeAndClass;
-  const wideVectorBits = replacesVector ? null : /__m512/.test(wideVectorCheckText) ? 512
+  const wideVectorBits = (isPointerType || replacesVector) ? null : /__m512/.test(wideVectorCheckText) ? 512
     : /__m256/.test(wideVectorCheckText) ? 256
     : vector && bitsProven && Number.isSafeInteger(rawBits) && rawBits > 128 ? rawBits : null;
   if (wideVectorBits != null) {

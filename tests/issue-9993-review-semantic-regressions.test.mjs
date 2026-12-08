@@ -1399,3 +1399,38 @@ test('Win64 and SysV return overrides resolve width from explicit overrideType a
   assert.equal(sysvF32.reg, 'xmm0');
   assert.equal(sysvF32.bits, 32);
 });
+
+test('Win64 and SysV return overrides classify vector pointer types (__m256 *, __m128 *) as 64-bit rax pointers', async () => {
+  const { classifyMicrosoftX64ReturnDecision } = await import('../js/targets/abi/microsoft-x64.js');
+  const { classifySysVAMD64CallReturn } = await import('../js/targets/abi/sysv-amd64.js');
+
+  const sysvFromVoidPtr = classifySysVAMD64CallReturn(
+    { callPrototype: { returnType: 'void *', returnBits: 64, returnsValue: true } },
+    { returnType: '__m256 *' },
+  );
+  assert.equal(sysvFromVoidPtr.reg, 'rax');
+  assert.equal(sysvFromVoidPtr.bits, 64);
+
+  const winFromVoidPtr = classifyMicrosoftX64ReturnDecision(
+    { returnType: 'void *', returnBits: 64, returnsValue: true },
+    { returnType: '__m256 *' },
+  );
+  assert.equal(winFromVoidPtr.kind, 'direct');
+  assert.equal(winFromVoidPtr.reg, 'rax');
+  assert.equal(winFromVoidPtr.bits, 64);
+
+  const winFromVec = classifyMicrosoftX64ReturnDecision(
+    { returnType: '__m256', returnBits: 256, returnsValue: true },
+    { returnType: '__m256 *' },
+  );
+  assert.equal(winFromVec.kind, 'direct');
+  assert.equal(winFromVec.reg, 'rax');
+  assert.equal(winFromVec.bits, 64);
+
+  const sysvFromVec = classifySysVAMD64CallReturn(
+    { callPrototype: { returnType: '__m256', returnBits: 256, returnsValue: true } },
+    { returnType: '__m128 *' },
+  );
+  assert.equal(sysvFromVec.reg, 'rax');
+  assert.equal(sysvFromVec.bits, 64);
+});

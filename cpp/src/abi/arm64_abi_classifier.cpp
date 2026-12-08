@@ -424,7 +424,8 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   const bool check_hfa_types =
       (desc.is_hfa == TriBool::TRUE_VAL ||
        str_contains_ci(cls_hint, "hfa") ||
-       str_contains_ci(cls_hint, "homogeneous"));
+       str_contains_ci(cls_hint, "homogeneous") ||
+       has_complex_spelling(desc.type_name ? desc.type_name : "", cls_hint));
   const bool check_hva_types =
       (desc.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls_hint, "hva"));
 
@@ -894,7 +895,7 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
     const bool pointer = (param.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
     const bool is_complex = !pointer && has_complex_spelling(type, cls);
     const bool complex_fast = is_complex && !param.has_layout && param.members == nullptr;
-    const uint32_t complex_elem = complex_fast ? parse_complex_fp_elem_bits(type, false) : 0u;
+    const uint32_t complex_elem = is_complex ? parse_complex_fp_elem_bits(type, false) : 0u;
     const uint32_t complex_bits = complex_elem * 2u;
     const uint32_t complex_bytes = complex_bits / 8u;
     const uint32_t complex_nat_align = complex_elem / 8u;
@@ -904,11 +905,13 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
         (param.bytes == 0u || param.bytes == complex_bytes) &&
         (param.alignment == 0u || (is_power_of_two(param.alignment) && param.alignment == complex_nat_align)) &&
         param.is_hfa == TriBool::UNSET && param.is_hva == TriBool::UNSET &&
+        !str_contains_ci(cls, "hva") &&
         param.member_count == 0u && param.element_bits == 0u;
     const bool agg_meta_invalid =
         (param.is_hfa == TriBool::INVALID) || (param.is_hva == TriBool::INVALID);
     const bool hfa = !pointer &&
                      (complex_fast_proven ||
+                      (is_complex && !complex_fast) ||
                       param.is_hfa == TriBool::TRUE_VAL ||
                       str_contains_ci(cls, "hfa") ||
                       str_contains_ci(cls, "homogeneous"));
@@ -950,12 +953,17 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
     const bool hom_size_matches = !homogeneous || explicit_bits == 0u ||
                                   (members >= 1u && elem_bits > 0u &&
                                    static_cast<uint64_t>(explicit_bits) == static_cast<uint64_t>(members) * static_cast<uint64_t>(elem_bits));
+    const bool complex_layout_ok = !is_complex || complex_fast_proven ||
+                                   (complex_elem > 0u && members == 2u && elem_bits == complex_elem &&
+                                    param.is_hfa != TriBool::FALSE_VAL && param.is_hva != TriBool::TRUE_VAL &&
+                                    !str_contains_ci(cls, "hva"));
     const bool hom_proven = (!homogeneous && !agg_meta_invalid) ||
                             complex_fast_proven ||
                             (layout.valid && members >= 1u && members <= 4u && elem_bits >= 8u &&
                              elem_bytes > 0u && elem_bytes * 8u == elem_bits &&
-                             hom_size_matches && layout.members_homogeneous &&
-                             !(param.is_hfa == TriBool::TRUE_VAL && param.is_hva == TriBool::TRUE_VAL));
+                             hom_size_matches && layout.members_homogeneous && complex_layout_ok &&
+                             !(param.is_hfa == TriBool::TRUE_VAL && param.is_hva == TriBool::TRUE_VAL) &&
+                             !(hfa && hva));
     const bool agg_proven = !agg_meta_invalid && (!aggregate || layout.valid);
 
     bool scalar_proven = true;
@@ -1473,7 +1481,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
     const bool pointer = (param.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
     const bool is_complex = !pointer && has_complex_spelling(type, cls);
     const bool complex_fast = is_complex && !param.has_layout && param.members == nullptr;
-    const uint32_t complex_elem = complex_fast ? parse_complex_fp_elem_bits(type, true) : 0u;
+    const uint32_t complex_elem = is_complex ? parse_complex_fp_elem_bits(type, true) : 0u;
     const uint32_t complex_bits = complex_elem * 2u;
     const uint32_t complex_bytes = complex_bits / 8u;
     const uint32_t complex_nat_align = complex_elem / 8u;
@@ -1490,7 +1498,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
         param.member_count == 0u && param.element_bits == 0u;
     const bool hfa = !pointer &&
                      (complex_fast_proven ||
-                      (complex_fast && param.is_hfa != TriBool::FALSE_VAL && param.is_hva != TriBool::TRUE_VAL && !str_contains_ci(cls, "hva")) ||
+                      is_complex ||
                       param.is_hfa == TriBool::TRUE_VAL ||
                       str_contains_ci(cls, "hfa") ||
                       str_contains_ci(cls, "homogeneous"));
@@ -1535,11 +1543,15 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
     const bool hom_size_matches = !homogeneous || !explicit_bits_proven ||
                                   (members > 0u && elem_bits > 0u &&
                                    static_cast<uint64_t>(declared_bits) == static_cast<uint64_t>(members) * static_cast<uint64_t>(elem_bits));
+    const bool complex_layout_ok = !is_complex || complex_fast_proven ||
+                                   (complex_elem > 0u && members == 2u && elem_bits == complex_elem &&
+                                    param.is_hfa != TriBool::FALSE_VAL && param.is_hva != TriBool::TRUE_VAL &&
+                                    !str_contains_ci(cls, "hva"));
     const bool hom_proven = !homogeneous ||
                             complex_fast_proven ||
                             (layout.valid && members > 0u && elem_bits > 0u &&
                              elem_bytes > 0u && elem_bytes * 8u == elem_bits && hom_size_matches &&
-                             layout.members_homogeneous && !agg_meta_invalid &&
+                             layout.members_homogeneous && complex_layout_ok && !agg_meta_invalid &&
                              !(hfa && hva));
     const bool agg_proven = !agg_meta_invalid && (!aggregate || layout.valid);
 
@@ -2304,7 +2316,7 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
   }
 
   // Homogeneous HFA/HVA return check.
-  const bool is_hfa = !is_ptr && (ret.is_hfa == TriBool::TRUE_VAL || str_contains_ci(cls, "hfa") || str_contains_ci(cls, "homogeneous"));
+  const bool is_hfa = !is_ptr && (is_complex || ret.is_hfa == TriBool::TRUE_VAL || str_contains_ci(cls, "hfa") || str_contains_ci(cls, "homogeneous"));
   const bool is_hva = !is_ptr && (ret.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls, "hva"));
   if (is_hfa || is_hva) {
     const bool ret_meta_invalid = (ret.is_hfa == TriBool::INVALID || ret.is_hva == TriBool::INVALID);
@@ -2316,8 +2328,13 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
     const bool valid_hom_elem = is_hva
                                     ? (elem_bits == 64u || elem_bits == 128u)
                                     : (elem_bits == 16u || elem_bits == 32u || elem_bits == 64u || elem_bits == 128u);
+    const uint32_t complex_expected_elem = is_complex ? parse_complex_fp_elem_bits(type, long_double_64) : 0u;
+    const bool complex_ret_ok = !is_complex ||
+                                (complex_expected_elem > 0u && members == 2u && elem_bits == complex_expected_elem &&
+                                 ret.is_hfa != TriBool::FALSE_VAL);
     const bool ok = members >= 1u && members <= 4u && elem_bits > 0u &&
                     valid_hom_elem &&
+                    complex_ret_ok &&
                     elem_bytes > 0u && static_cast<uint64_t>(elem_bytes) * 8ULL == static_cast<uint64_t>(elem_bits) &&
                     static_cast<uint64_t>(return_bits) == static_cast<uint64_t>(members) * static_cast<uint64_t>(elem_bits) &&
                     !(is_hfa && is_hva) &&
