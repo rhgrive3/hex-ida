@@ -24,6 +24,14 @@ struct WriteCase {
 
 // Encodings produced by llvm-mc -triple=aarch64 -mattr=+v8.5a,+lse,+pauth,+neon,+fullfp16.
 const WriteCase kCases[] = {
+    {0xB4000023u, 0x00000000u, 0x00000000u, "cbz x3, .+4"},
+    {0x35000023u, 0x00000000u, 0x00000000u, "cbnz w3, .+4"},
+    {0xB6400023u, 0x00000000u, 0x00000000u, "tbz x3, #40, .+4"},
+    {0x37180023u, 0x00000000u, 0x00000000u, "tbnz w3, #3, .+4"},
+    {0x14000001u, 0x00000000u, 0x00000000u, "b .+4"},
+    {0x54000020u, 0x00000000u, 0x00000000u, "b.eq .+4"},
+    {0xD61F0060u, 0x00000000u, 0x00000000u, "br x3"},
+    {0xD65F0060u, 0x00000000u, 0x00000000u, "ret x3"},
     {0x91000483u, 0x00000008u, 0x00000000u, "add x3, x4, #1"},
     {0x11000483u, 0x00000008u, 0x00000000u, "add w3, w4, #1"},
     {0xF100047Fu, 0x00000000u, 0x00000000u, "cmp x3, #1"},

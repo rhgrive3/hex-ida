@@ -203,6 +203,16 @@ static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
       if (d.kind == DEC_MEM_STORE || d.kind == DEC_STP || d.kind == DEC_SIMD_STRUCT_LDST) return false;
       return insn_writes_gp_reg_listed(d, reg);
     }
+    // Conditional branches read Rt (stored in rd), but do not write GP.
+    case DEC_B:
+    case DEC_B_TAIL:
+    case DEC_B_COND:
+    case DEC_CBZ:
+    case DEC_CBNZ:
+    case DEC_TBZ:
+    case DEC_TBNZ:
+    case DEC_BR:
+    case DEC_RET:
     case DEC_NOP:
     case DEC_CCMP_REG:
     case DEC_CCMP_IMM:
