@@ -1702,3 +1702,63 @@ test('C11 resolveTargetAbi derives target long double size, alignment, and __SIZ
   assert.equal(overrideSizeOnly.structs.get('A')?.align, 16);
   assert.deepEqual(overrideSizeOnly.functions.map(f => f.name), ['ok']);
 });
+
+test('C11 resolveTargetAbi sanitizes invalid explicit ABI sizes/alignments and derives power-of-two fallback alignment', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+
+  const ldHeader = [
+    '#if __SIZEOF_LONG_DOUBLE__ == 16',
+    'int ld_default_16(void);',
+    '#else',
+    'int ld_bad_macro(void);',
+    '#endif',
+    'struct S { char a; long double x; };',
+  ].join('\n');
+
+  // Invalid longDoubleSize values fall back cleanly to target defaults (x86_64-linux-gnu: 16/16)
+  for (const badSize of [-8, 0, NaN, 0x10000]) {
+    const parsed = parseLocalTypesHeader(ldHeader, { target: 'x86_64-linux-gnu', abi: { longDoubleSize: badSize } });
+    const ir = compileParsedHeaderToIr(parsed);
+    assert.equal(parsed.abi.longDoubleSize, 16, `badSize=${String(badSize)}: longDoubleSize`);
+    assert.equal(parsed.abi.longDoubleAlign, 16, `badSize=${String(badSize)}: longDoubleAlign`);
+    assert.deepEqual(parsed.functions.map(f => f.name), ['ld_default_16'], `badSize=${String(badSize)}: macro`);
+    const layout = ir.structLayouts.find(s => s.name === 'S');
+    assert.equal(layout?.totalSize, 32, `badSize=${String(badSize)}: IR totalSize`);
+    assert.equal(layout?.members[1]?.size, 16, `badSize=${String(badSize)}: IR member size`);
+  }
+
+  // Invalid longDoubleAlign values (0, negative, NaN, non-power-of-two, non-divisor) fall back to power-of-two default
+  for (const badAlign of [0, -4, NaN, 6, 32]) {
+    const parsed = parseLocalTypesHeader(ldHeader, { target: 'x86_64-linux-gnu', abi: { longDoubleAlign: badAlign } });
+    assert.equal(parsed.abi.longDoubleSize, 16, `badAlign=${String(badAlign)}: longDoubleSize`);
+    assert.equal(parsed.abi.longDoubleAlign, 16, `badAlign=${String(badAlign)}: longDoubleAlign`);
+    assert.equal(parsed.structs.get('S')?.align, 16, `badAlign=${String(badAlign)}: S.align`);
+  }
+
+  // Explicit { longDoubleSize: 12 } without longDoubleAlign derives largest power-of-two divisor (12 & -12 === 4)
+  const ld12 = parseLocalTypesHeader('struct S { char a; long double x; };', {
+    target: 'x86_64-linux-gnu',
+    abi: { longDoubleSize: 12 },
+  });
+  assert.equal(ld12.abi.longDoubleSize, 12);
+  assert.equal(ld12.abi.longDoubleAlign, 4);
+  assert.equal(ld12.structs.get('S')?.size, 16);
+  assert.equal(ld12.structs.get('S')?.align, 4);
+  const ld12Ir = compileParsedHeaderToIr(ld12);
+  const ld12Layout = ld12Ir.structLayouts.find(s => s.name === 'S');
+  assert.equal(ld12Layout?.totalSize, 16);
+  assert.equal(ld12Layout?.members[1]?.offset, 4);
+  assert.equal(ld12Layout?.members[1]?.size, 12);
+
+  // Invalid longSize / ptrAlign / longAlign fall back safely to target defaults
+  const badOthers = parseLocalTypesHeader('struct M { long l; void *p; };', {
+    target: 'x86_64-linux-gnu',
+    abi: { longSize: -4, ptrAlign: 6, longAlign: 0 },
+  });
+  assert.equal(badOthers.abi.ptrSize, 8);
+  assert.equal(badOthers.abi.ptrAlign, 8);
+  assert.equal(badOthers.abi.longSize, 8);
+  assert.equal(badOthers.abi.longAlign, 8);
+  assert.equal(badOthers.structs.get('M')?.size, 16);
+  assert.equal(badOthers.structs.get('M')?.align, 8);
+});

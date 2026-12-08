@@ -434,21 +434,37 @@ function resolveTargetAbi(options) {
   const narrowArch = archKind === 'x86' || archKind === 'arm' || archKind === 'riscv32';
   // Explicit layout adapters take precedence over target hints and legacy aliases.
   // Keep the same effective widths for the layout and predefined macros.
+  const toAbiNum = (raw) => (
+    typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '')
+      ? Number(raw)
+      : NaN
+  );
+  // A TIL member width must fit its unsigned 16-bit size field.
+  const isValidAbiSize = (v) => Number.isSafeInteger(v) && v > 0 && v <= 0xffff;
+  const isValidPow2Align = (v) => Number.isSafeInteger(v) && v > 0 && v <= 0xffff && (v & (v - 1)) === 0;
+  const sanitizeAbiSize = (raw, fallback) => {
+    const v = toAbiNum(raw);
+    return isValidAbiSize(v) ? v : fallback;
+  };
+  const sanitizeAbiAlign = (raw, size, fallback) => {
+    const defaultAlign = (isValidPow2Align(fallback) && (size % fallback) === 0)
+      ? fallback
+      : (size & -size);
+    const v = toAbiNum(raw);
+    return (isValidPow2Align(v) && (size % v) === 0) ? v : defaultAlign;
+  };
+
   const rawPtrSize = options.abiAdapter?.ptrSize ?? options.abi?.ptrSize
     ?? options.pointerSize ?? options.ptrSize ?? abiInput.pointerSize;
-  const explicitPtrSize = Number(rawPtrSize);
-  // A TIL member width must fit its unsigned 16-bit size field.
-  const ptrSize = rawPtrSize == null
-    ? (narrowArch ? 4 : DEFAULT_ABI_ADAPTER.ptrSize)
-    : (Number.isSafeInteger(explicitPtrSize) && explicitPtrSize > 0 && explicitPtrSize <= 0xffff
-      ? explicitPtrSize
-      : DEFAULT_ABI_ADAPTER.ptrSize);
+  const defaultPtrSize = narrowArch ? 4 : DEFAULT_ABI_ADAPTER.ptrSize;
+  const ptrSize = sanitizeAbiSize(rawPtrSize, defaultPtrSize);
+  const ptrAlign = sanitizeAbiAlign(abiInput.ptrAlign ?? options.ptrAlign, ptrSize, ptrSize & -ptrSize);
   const explicitLongSize = abiInput.longSize ?? options.longSize;
   // Native Windows uses LLP64; 64-bit Cygwin keeps the LP64 data model.
   const nativeWindows = osKind === 'windows' && !/\bcygwin\b/.test(targetHint);
-  const longSize = explicitLongSize != null
-    ? Number(explicitLongSize)
-    : (ptrSize === 4 || nativeWindows ? 4 : DEFAULT_ABI_ADAPTER.longSize);
+  const defaultLongSize = (ptrSize === 4 || nativeWindows) ? 4 : DEFAULT_ABI_ADAPTER.longSize;
+  const longSize = sanitizeAbiSize(explicitLongSize, defaultLongSize);
+  const longAlign = sanitizeAbiAlign(abiInput.longAlign ?? options.longAlign, longSize, longSize & -longSize);
   const explicitLongDoubleSize = abiInput.longDoubleSize ?? options.longDoubleSize;
   const explicitLongDoubleAlign = abiInput.longDoubleAlign ?? options.longDoubleAlign;
   let defaultLongDoubleSize = DEFAULT_ABI_ADAPTER.longDoubleSize;
@@ -464,16 +480,15 @@ function resolveTargetAbi(options) {
     defaultLongDoubleSize = 12;
     defaultLongDoubleAlign = 4;
   }
-  const longDoubleSize = explicitLongDoubleSize != null
-    ? Number(explicitLongDoubleSize)
-    : defaultLongDoubleSize;
-  const longDoubleAlign = explicitLongDoubleAlign != null
-    ? Number(explicitLongDoubleAlign)
-    : (explicitLongDoubleSize != null ? longDoubleSize : defaultLongDoubleAlign);
+  const parsedExplicitLdSize = toAbiNum(explicitLongDoubleSize);
+  const hasValidExplicitLdSize = isValidAbiSize(parsedExplicitLdSize);
+  const longDoubleSize = hasValidExplicitLdSize ? parsedExplicitLdSize : defaultLongDoubleSize;
+  const fallbackLdAlign = hasValidExplicitLdSize ? (longDoubleSize & -longDoubleSize) : defaultLongDoubleAlign;
+  const longDoubleAlign = sanitizeAbiAlign(explicitLongDoubleAlign, longDoubleSize, fallbackLdAlign);
   const abi = {
     ...DEFAULT_ABI_ADAPTER, ...abiInput,
-    ptrSize, ptrAlign: abiInput.ptrAlign ?? ptrSize,
-    longSize, longAlign: abiInput.longAlign ?? longSize,
+    ptrSize, ptrAlign,
+    longSize, longAlign,
     longDoubleSize, longDoubleAlign,
   };
   return { abi, osKind, archKind, targetHint };
