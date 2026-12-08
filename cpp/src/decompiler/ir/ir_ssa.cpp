@@ -76,7 +76,7 @@ static inline bool is_cond_branch_kind(DecKind k) {
   return k == DEC_B_COND || k == DEC_CBZ || k == DEC_CBNZ || k == DEC_TBZ || k == DEC_TBNZ;
 }
 
-static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
+static inline bool insn_writes_gp_reg_listed(const DecInsn& d, uint8_t reg) {
   if (reg >= 31u) return false;
   if ((d.flags & DEC_FLAG_FP_SIMD) != 0u) return false;
   switch (d.kind) {
@@ -123,6 +123,65 @@ static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
   }
 }
 
+// Every caller scans backwards for the reaching definition of a GP register,
+// so an instruction must count as a write unless it provably leaves every X
+// register unchanged. An unlisted writer (FMOV X8,D0; UMOV; FCVTZS; a load
+// or store with base writeback) must stop the scan, not be skipped.
+static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
+  if (reg >= 31u) return false;
+  switch (d.kind) {
+    case DEC_MEM_STORE:
+    case DEC_STP:
+    case DEC_MEM_LOAD:
+    case DEC_LDP:
+    case DEC_SIMD_STRUCT_LDST: {
+      const bool writeback = d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX;
+      if (writeback && d.rn == reg) return true;
+      // Stores write no X register. LD1..LD4 and FP/SIMD loads write only V
+      // registers (LD1..LD4 can also write back their base).
+      if (d.kind == DEC_MEM_STORE || d.kind == DEC_STP) return false;
+      if (d.kind == DEC_SIMD_STRUCT_LDST) return d.rn == reg;
+      return insn_writes_gp_reg_listed(d, reg);
+    }
+    case DEC_NOP:
+    case DEC_CCMP_REG:
+    case DEC_CCMP_IMM:
+    case DEC_FP_CMP:
+    case DEC_FP_CCMP:
+    case DEC_BARRIER:
+    case DEC_MSR:
+    case DEC_CLREX:
+    // FP/SIMD operations whose destination is a V register.
+    case DEC_FP_BINOP:
+    case DEC_FP_MADD:
+    case DEC_FP_UNOP:
+    case DEC_FP_CVT:
+    case DEC_FP_CSEL:
+    case DEC_SIMD_BINOP:
+    case DEC_SIMD_DUP:
+    case DEC_SIMD_MOVI:
+    case DEC_SIMD_FP_UNOP:
+    case DEC_SIMD_FP_ELEM:
+    case DEC_SIMD_UNOP:
+    case DEC_SIMD_INS_GP:
+    case DEC_SIMD_INS_ELEM:
+    case DEC_SIMD_TBL:
+    case DEC_SIMD_TAIL:
+      return false;
+    case DEC_ATOMIC_LDXR:
+    case DEC_ATOMIC_STXR:
+    case DEC_ATOMIC_RMW:
+    case DEC_ATOMIC_SWP:
+    case DEC_ATOMIC_CAS:
+      // Loaded value, pair register, and status/compare register.
+      return d.rd == reg || d.rm == reg || d.ra == reg;
+    default:
+      // Listed GP writers, plus any other instruction that names this register
+      // as its destination (FMOV X8,D0; UMOV; SMOV; FCVTZS; ADC; PAC...).
+      return insn_writes_gp_reg_listed(d, reg) || d.rd == reg;
+  }
+}
+
 static bool resolve_straight_line_const_gp(const DecInsn* dec,
                                            const uint8_t* is_branch_target,
                                            uint32_t word_count,
@@ -145,7 +204,10 @@ static bool resolve_straight_line_const_gp(const DecInsn* dec,
         *out_val = dk.target_addr;
         return true;
       }
-      if (dk.kind == DEC_MOVZ && dk.width == 64u && dk.subop == 0u) {
+      if (dk.kind == DEC_MOVZ && dk.width == 64u) {
+        // The shift is in aux (hw), not subop. A shifted immediate is not
+        // treated as a resolved local address.
+        if (dk.aux != 0u) return false;
         *out_val = dk.imm_u;
         return true;
       }

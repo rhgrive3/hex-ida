@@ -79,6 +79,53 @@ std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_
   return std::string(res.text, res.text_len);
 }
 
+// Decompile and return the text even when the result carries loss flags.
+template <size_t N>
+std::string decompile_text(const uint32_t (&words)[N], const char* name) {
+  hex::Arena sa, oa;
+  sa.init_fixed(scratch, sizeof(scratch));
+  oa.init_fixed(output, sizeof(output));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = N;
+  in.base_addr = 0x1000;
+  in.name = name;
+  in.name_len = std::strlen(name);
+  IrV2Result res{};
+  if (decompile_arm64_ir_v2(oa, sa, in, &res) != HEX_OK || !res.text) return {};
+  return std::string(res.text, res.text_len);
+}
+
+// BR X8 after a MOVZ is a local branch only when X8 provably still holds that
+// unshifted constant. 0x1014 is `mov x0,#42; ret` in each fixture.
+void check_movz_indirect_branch_targets() {
+  // movz x8,#0x1014; br x8; mov x0,#1; ret; ret; mov x0,#42; ret
+  const uint32_t local[] = {0xd2820288u, 0xd61f0100u, 0xd2800020u, 0xd65f03c0u,
+                            0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
+  // movz x8,#0x1014,lsl #16 is 0x10140000, outside the function.
+  const uint32_t shifted[] = {0xd2a20288u, 0xd61f0100u, 0xd2800020u, 0xd65f03c0u,
+                              0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
+  // The MOVZ result is overwritten by FMOV X8,D0 / UMOV X8,V0.D[0].
+  const uint32_t fmov_over[] = {0xd2820288u, 0x9e660008u, 0xd61f0100u, 0xd2800020u,
+                                0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
+  const uint32_t umov_over[] = {0xd2820288u, 0x4e083c08u, 0xd61f0100u, 0xd2800020u,
+                                0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
+  if (decompile_text(local, "movz_local").find("return 42;") == std::string::npos) {
+    std::fprintf(stderr, "movz_local: unshifted local target was not resolved\n");
+    std::abort();
+  }
+  const struct { const std::string text; const char* name; } wrong[] = {
+      {decompile_text(shifted, "movz_shifted"), "movz_shifted"},
+      {decompile_text(fmov_over, "movz_fmov_over"), "movz_fmov_over"},
+      {decompile_text(umov_over, "movz_umov_over"), "movz_umov_over"}};
+  for (const auto& w : wrong) {
+    if (w.text.find("return 42;") != std::string::npos) {
+      std::fprintf(stderr, "%s: resolved BR to the local return\n%s\n", w.name, w.text.c_str());
+      std::abort();
+    }
+  }
+}
+
 // A diamond whose arms call known FP-returning functions and then return the
 // merged V0 directly. The merged value can be rendered as 128-bit register
 // bits; the return must reinterpret its low S/D bits, never convert them.
@@ -195,6 +242,7 @@ bool launch(const char* file, char* const argv[]) {
 }  // namespace
 
 int main() {
+  check_movz_indirect_branch_targets();
   // Barriers must never disappear into successful executable C.
   const uint32_t dmb[] = {0xd50339bfu, 0xf9400020u, 0xd65f03c0u};
   const uint32_t dsb[] = {0xd5033f9fu, 0xd65f03c0u};
