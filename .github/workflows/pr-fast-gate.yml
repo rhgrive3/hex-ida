@@ -135,7 +135,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           # Cover all native build inputs, including bundled demanglers and legacy WASM C sources.
-          source_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs)"
+          source_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs ':(exclude)wasm/hex_engine.wasm')"
           # Use the canonical train-only classifier (including MANIFEST and other
           # generated outputs, but excluding live-synced facts).
           generated_changes="$(git diff --name-only -z "$BASE_SHA"...HEAD | node --input-type=module -e 'import {isGeneratedArtifactPath} from "./tools/validation/generated-output-policy.mjs"; import {readFileSync} from "node:fs"; process.stdout.write(readFileSync(0,"utf8").split("\0").some(isGeneratedArtifactPath) ? "yes" : "");')"
@@ -146,9 +146,10 @@ jobs:
           projection_sha="$(git log -1 --format=%H HEAD -- wasm/hex_engine.wasm)"
           inherited_source_changes=missing-projection
           if [[ -n "$projection_sha" ]]; then
-            inherited_source_changes="$(git diff --name-only "$projection_sha" HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs)"
+            inherited_source_changes="$(git diff --name-only "$projection_sha" HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs ':(exclude)wasm/hex_engine.wasm')"
           fi
-          if [[ -z "$generated_changes" && ( -n "$source_changes" || -n "$inherited_source_changes" ) ]]; then
+          # Source changes take precedence over the generated-only exception.
+          if [[ -n "$source_changes" || ( -z "$generated_changes" && -n "$inherited_source_changes" ) ]]; then
             echo 'rebuild=true' >> "$GITHUB_OUTPUT"
           else
             echo 'rebuild=false' >> "$GITHUB_OUTPUT"
