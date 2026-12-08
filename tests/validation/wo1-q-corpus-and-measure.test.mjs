@@ -20,10 +20,12 @@ import {
   checkClangSyntaxCAsync,
   classifyClangError,
   compareCorpusReports,
+  compareFunctionDiagnostics,
   extractSemanticBodyMetrics,
   isEmptyDecompiledOutput,
   measureCorpus,
   runNativeCorpus,
+  summarizeFunctionDeltasForLog,
 } from '../../tools/decompiler/quality/measure.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -724,9 +726,9 @@ test('WO1-Q: new metric extraction cannot compare against an older baseline', as
     functions: [{ idx: 0, stratum: 'tiny' }] };
   const nativeResults = new Map([[0, { idx: 0, status: 0, text: 'int f(void) { return 1; }' }]]);
   const current = await measureCorpus({ corpus, nativeResults, runClang: false });
-  assert.equal(current.measurementVersion, 8);
+  assert.equal(current.measurementVersion, 9);
   assert.equal(compareCorpusReports(current, { ...current }).ok, true);
-  for (const old of [undefined, 1, 2, 3, 4, 5, 6, 7]) {
+  for (const old of [undefined, 1, 2, 3, 4, 5, 6, 7, 8]) {
     const cmp = compareCorpusReports(current, { ...current, measurementVersion: old });
     assert.equal(cmp.ok, false);
     assert.ok(cmp.regressions.some(r => r.metric === 'measurementVersion'));
@@ -777,12 +779,10 @@ test('WO1-Q: totalBytes >= 15% drop passes ONLY when per-function semantic invar
     '    return 0;',
     '}',
   ].join('\n');
-  // Current eliminates duplicate copies via goto/label without dropping any unique statement.
+  // Current eliminates duplicate copies via goto/label without dropping any unique statement or branch condition.
   const curF0Dedup = [
     'uint64_t f0(uint64_t a1, uint64_t *a2) {',
-    '    if (a1 < 10) {',
-    '        goto L_tail;',
-    '    }',
+    ...Array.from({ length: 10 }, (_, i) => `    if (a1 == ${i}) {\n        goto L_tail;\n    }`),
     '    return 0;',
     'L_tail:',
     dupBlock,
@@ -814,6 +814,7 @@ test('WO1-Q: totalBytes >= 15% drop passes ONLY when per-function semantic invar
   assert.equal(cmpPass.ok, true);
   assert.equal(cmpPass.totalBytesDeduplication?.verified, true);
   assert.equal(cmpPass.totalBytesDeduplication?.uniqueStatementsDelta, 0);
+  assert.equal(cmpPass.totalBytesDeduplication?.uniqueConditionsDelta, 0);
   assert.equal(cmpPass.totalBytesDeduplication?.uniqueCallsDelta, 0);
   assert.equal(cmpPass.totalBytesDeduplication?.uniqueMemStoresDelta, 0);
   assert.equal(cmpPass.totalBytesDeduplication?.uniqueReturnsDelta, 0);
@@ -895,4 +896,259 @@ test('WO1-Q: totalBytes >= 15% drop passes ONLY when per-function semantic invar
   assert.equal(bytesReg.semanticVerification?.verified, false);
   assert.equal(bytesReg.semanticVerification?.droppedCount, 1);
   assert.equal(bytesReg.semanticVerification?.droppedSample?.[0]?.idx, '0');
+});
+
+test('WO1-Q: single-line control statements with trailing bodies are counted and gated on drop', async () => {
+  const singleLineFn = [
+    'uint64_t f0(uint64_t a1, uint64_t *a2) {',
+    '    if (a1 < 10) return 1;',
+    '    while (a1 > 20) foo(a1);',
+    '    for (int i = 0; i < 4; i++) *a2 = i;',
+    '    if (a1 == 12) { return 2; }',
+    '    return 0;',
+    '}',
+  ].join('\n');
+  const m = extractSemanticBodyMetrics(singleLineFn);
+  assert.equal(m.uniqueStatements, 5);
+  assert.equal(m.uniqueConditions, 4);
+  assert.equal(m.uniqueReturns, 3);
+  assert.equal(m.uniqueCalls, 1);
+  assert.equal(m.uniqueMemStores, 1);
+
+  // Deleting `if (a1 < 10) return 1;` during a >=15% byte reduction MUST fail closed.
+  const dupBlock = [
+    '        *(uint64_t*)a2 = foo(a1);',
+    '        *(uint64_t*)(a2 + 1) = bar(a1);',
+  ].join('\n');
+  const baseF0 = [
+    'uint64_t f0(uint64_t a1, uint64_t *a2) {',
+    '    if (a1 < 10) return 1;',
+    ...Array.from({ length: 8 }, (_, i) => `    if (a1 == ${i + 10}) {\n${dupBlock}\n    }`),
+    '    return 0;',
+    '}',
+  ].join('\n');
+  const curF0DroppedInlineReturn = [
+    'uint64_t f0(uint64_t a1, uint64_t *a2) {',
+    ...Array.from({ length: 8 }, (_, i) => `    if (a1 == ${i + 10}) {\n        goto L_tail;\n    }`),
+    '    return 0;',
+    'L_tail:',
+    dupBlock,
+    '    return 0;',
+    '}',
+  ].join('\n');
+  const corpus = {
+    version: 'v1-inline-ctrl-test',
+    corpusSha256: 'd'.repeat(64),
+    functions: [{ idx: 0, stratum: '17-64', name: 'f0', base: '0x1000', wordCount: 20, words_hex: ['0xd65f03c0'] }],
+  };
+  const baseReport = await measureCorpus({
+    corpus,
+    nativeResults: new Map([[0, { idx: 0, status: 0, text: baseF0 }]]),
+    runClang: false,
+  });
+  const droppedReport = await measureCorpus({
+    corpus,
+    nativeResults: new Map([[0, { idx: 0, status: 0, text: curF0DroppedInlineReturn }]]),
+    runClang: false,
+  });
+  const dropRatio = (baseReport.overall.totalBytes - droppedReport.overall.totalBytes) / baseReport.overall.totalBytes;
+  assert.ok(dropRatio >= 0.15, `expected >=15% byte drop, got ${dropRatio}`);
+  assert.equal(droppedReport.functionDiagnostics['0'].uniqueReturns, baseReport.functionDiagnostics['0'].uniqueReturns - 1);
+  const cmp = compareCorpusReports(droppedReport, baseReport);
+  assert.equal(cmp.ok, false);
+  const reg = cmp.regressions.find((r) => r.metric === 'totalBytes');
+  assert.ok(reg);
+  assert.equal(reg.semanticVerification?.verified, false);
+  assert.ok(reg.semanticVerification?.droppedSample?.[0]?.deficits?.statementIds);
+  assert.ok(reg.semanticVerification?.droppedSample?.[0]?.deficits?.uniqueReturns);
+});
+
+test('WO1-Q: branch condition mutations (if/while/for/switch) fail closed even when all statementIds remain', async () => {
+  const dupBlock = [
+    '        *(uint64_t*)a2 = foo(a1);',
+    '        *(uint64_t*)(a2 + 1) = bar(a1);',
+    '        return 1;',
+  ].join('\n');
+  const baseF0 = [
+    'uint64_t f0(uint64_t a1, uint64_t *a2) {',
+    '    if (a1 < 10) {',
+    '        *(uint64_t*)(a2 + 2) = 1;',
+    '    }',
+    '    while (a1 > 100) {',
+    '        a1--;',
+    '    }',
+    '    for (int i = 0; i < 4; i++) {',
+    '        *(uint64_t*)(a2 + 3) = i;',
+    '    }',
+    '    switch (a1) {',
+    '    case 1:',
+    '        *(uint64_t*)(a2 + 4) = 9;',
+    '        break;',
+    '    }',
+    ...Array.from({ length: 10 }, (_, i) => `    if (a1 == ${i}) {\n${dupBlock}\n    }`),
+    '    return 0;',
+    '}',
+  ].join('\n');
+  const curF0Exact = [
+    'uint64_t f0(uint64_t a1, uint64_t *a2) {',
+    '    if (a1 < 10) {',
+    '        *(uint64_t*)(a2 + 2) = 1;',
+    '    }',
+    '    while (a1 > 100) {',
+    '        a1--;',
+    '    }',
+    '    for (int i = 0; i < 4; i++) {',
+    '        *(uint64_t*)(a2 + 3) = i;',
+    '    }',
+    '    switch (a1) {',
+    '    case 1:',
+    '        *(uint64_t*)(a2 + 4) = 9;',
+    '        break;',
+    '    }',
+    ...Array.from({ length: 10 }, (_, i) => `    if (a1 == ${i}) {\n        goto L_tail;\n    }`),
+    '    return 0;',
+    'L_tail:',
+    dupBlock,
+    '}',
+  ].join('\n');
+  const corpus = {
+    version: 'v1-cond-test',
+    corpusSha256: 'e'.repeat(64),
+    functions: [{ idx: 0, stratum: '17-64', name: 'f0', base: '0x1000', wordCount: 30, words_hex: ['0xd65f03c0'] }],
+  };
+  const baseReport = await measureCorpus({
+    corpus,
+    nativeResults: new Map([[0, { idx: 0, status: 0, text: baseF0 }]]),
+    runClang: false,
+  });
+  const exactReport = await measureCorpus({
+    corpus,
+    nativeResults: new Map([[0, { idx: 0, status: 0, text: curF0Exact }]]),
+    runClang: false,
+  });
+  const dropRatio = (baseReport.overall.totalBytes - exactReport.overall.totalBytes) / baseReport.overall.totalBytes;
+  assert.ok(dropRatio >= 0.15, `expected >=15% byte drop, got ${dropRatio}`);
+  assert.equal(compareCorpusReports(exactReport, baseReport).ok, true);
+
+  const mutations = [
+    ['if (a1 < 10)', 'if (a1 < 11)'],
+    ['while (a1 > 100)', 'while (a1 > 101)'],
+    ['for (int i = 0; i < 4; i++)', 'for (int i = 0; i < 5; i++)'],
+    ['switch (a1)', 'switch (a1 + 1)'],
+  ];
+  for (const [from, to] of mutations) {
+    const mutatedReport = await measureCorpus({
+      corpus,
+      nativeResults: new Map([[0, { idx: 0, status: 0, text: curF0Exact.replace(from, to) }]]),
+      runClang: false,
+    });
+    assert.deepEqual(
+      mutatedReport.functionDiagnostics['0'].statementIds,
+      baseReport.functionDiagnostics['0'].statementIds,
+      `statementIds should be unchanged when mutating ${from}`,
+    );
+    const cmp = compareCorpusReports(mutatedReport, baseReport);
+    assert.equal(cmp.ok, false, `mutating "${from}" -> "${to}" must fail closed`);
+    const reg = cmp.regressions.find((r) => r.metric === 'totalBytes');
+    assert.equal(reg?.semanticVerification?.verified, false);
+    assert.ok(reg?.semanticVerification?.droppedSample?.[0]?.deficits?.conditionIds);
+  }
+
+  // Missing conditionIds in diagnostics cannot authorize the byte-drop exception.
+  const missingConds = JSON.parse(JSON.stringify(exactReport));
+  delete missingConds.functionDiagnostics['0'].conditionIds;
+  assert.equal(compareCorpusReports(missingConds, baseReport).ok, false);
+});
+
+test('WO1-Q: console functionDeltas summary logs only idx and byteDelta without statementIds', async () => {
+  const corpus = {
+    version: 'v1-log-summary-test',
+    corpusSha256: 'f'.repeat(64),
+    functions: [{ idx: 0, stratum: '1-16', name: 'f0', base: '0x1000', wordCount: 2, words_hex: ['0xd65f03c0'] }],
+  };
+  const baseReport = await measureCorpus({
+    corpus,
+    nativeResults: new Map([[0, { idx: 0, status: 0, text: 'uint64_t f0(uint64_t a1) {\n    uint64_t x = a1 + 1;\n    return x;\n}\n' }]]),
+    runClang: false,
+  });
+  const curReport = await measureCorpus({
+    corpus,
+    nativeResults: new Map([[0, { idx: 0, status: 0, text: 'uint64_t f0(uint64_t a1) {\n    return a1 + 1;\n}\n' }]]),
+    runClang: false,
+  });
+  const deltas = compareFunctionDiagnostics(curReport, baseReport);
+  assert.equal(deltas.length, 1);
+  assert.ok(Array.isArray(deltas[0].before.statementIds));
+  const summary = summarizeFunctionDeltasForLog(deltas, 20);
+  assert.deepEqual(summary, [{ idx: '0', byteDelta: deltas[0].byteDelta }]);
+  assert.equal('before' in summary[0], false);
+  assert.equal('after' in summary[0], false);
+  assert.equal('statementIds' in summary[0], false);
+
+  // Verify CLI stdout also prints only idx and byteDelta on the diagnostic line.
+  const tmpDir = fs.mkdtempSync(path.join(REPO_ROOT, '.tmp-wo1-q-log-'));
+  try {
+    const corpusPath = path.join(tmpDir, 'corpus.json');
+    const corpusPayload = `${JSON.stringify({
+      version: 'v1-cli-log',
+      functions: [{ idx: 0, stratum: '1-16', name: 'f0', base: '0x1000', wordCount: 1, words_hex: ['0xd65f03c0'] }],
+    })}\n`;
+    fs.writeFileSync(corpusPath, corpusPayload, 'utf8');
+    const corpusSha = crypto.createHash('sha256').update(Buffer.from(corpusPayload, 'utf8')).digest('hex');
+
+    const baseJsonLine = JSON.stringify({ idx: 0, status: 0, tier: 1, text: 'uint64_t f0(uint64_t a1) {\n    uint64_t x = a1 + 1;\n    return x;\n}\n' });
+    const curJsonLine = JSON.stringify({ idx: 0, status: 0, tier: 1, text: 'uint64_t f0(uint64_t a1) {\n    uint64_t x = a1 + 1;\n    return x; /* short */\n}\n' });
+    const baseRunner = path.join(tmpDir, 'base-runner.sh');
+    fs.writeFileSync(
+      baseRunner,
+      `#!/bin/sh\ncat >/dev/null\nprintf '%s\n' '${baseJsonLine}'\n`,
+      { mode: 0o755 },
+    );
+    const curRunner = path.join(tmpDir, 'cur-runner.sh');
+    fs.writeFileSync(
+      curRunner,
+      `#!/bin/sh\ncat >/dev/null\nprintf '%s\n' '${curJsonLine}'\n`,
+      { mode: 0o755 },
+    );
+    const baseOut = path.join(tmpDir, 'base.json');
+    const rBase = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, 'tools/decompiler/quality/measure.mjs'),
+        '--corpus', corpusPath,
+        '--native-bin', baseRunner,
+        '--out', baseOut,
+        '--no-clang',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(rBase.status, 0, rBase.stderr);
+    const savedBase = JSON.parse(fs.readFileSync(baseOut, 'utf8'));
+    assert.equal(savedBase.corpusSha256, corpusSha);
+
+    const rCmp = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, 'tools/decompiler/quality/measure.mjs'),
+        '--corpus', corpusPath,
+        '--native-bin', curRunner,
+        '--compare', baseOut,
+        '--no-clang',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(rCmp.status, 0, rCmp.stderr);
+    const diagLine = rCmp.stdout.split('\n').find((l) => l.startsWith('Largest per-function byte reductions'));
+    assert.ok(diagLine, 'expected diagnostic reductions log line in stdout');
+    assert.ok(!diagLine.includes('statementIds'), 'console log must not include statementIds');
+    assert.ok(!diagLine.includes('conditionIds'), 'console log must not include conditionIds');
+    assert.ok(!diagLine.includes('"before"'), 'console log must not include full before object');
+    assert.ok(!diagLine.includes('"after"'), 'console log must not include full after object');
+    const jsonPart = diagLine.slice(diagLine.indexOf('['));
+    const parsed = JSON.parse(jsonPart);
+    assert.equal(parsed.length, 1);
+    assert.deepEqual(Object.keys(parsed[0]).sort(), ['byteDelta', 'idx']);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
