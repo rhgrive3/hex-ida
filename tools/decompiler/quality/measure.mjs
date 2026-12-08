@@ -791,6 +791,7 @@ export async function measureCorpus({
   concurrency = Math.max(1, Math.min(8, os.cpus().length || 4)),
   commitSha = null,
   includeFunctionEvidence = false,
+  functionOutputPath = null,
 } = {}) {
   let loadedCorpus = corpus;
   let computedCorpusSha256 = null;
@@ -834,6 +835,7 @@ export async function measureCorpus({
   const clangJobs = [];
   const functionMetrics = {};
   const functionEvidence = includeFunctionEvidence ? new Map() : null;
+  const functionOutputs = functionOutputPath ? Object.create(null) : null;
   if(functionEvidence && resultsByIdx.size!==fns.length)throw Error('incomplete native function evidence');
 
   for (let i = 0; i < fns.length; i++) {
@@ -848,6 +850,7 @@ export async function measureCorpus({
       if(!Number.isSafeInteger(idx)||functionEvidence.has(idx)||!resultsByIdx.has(idx)||rec.idx!==idx||!isNativeRecord(rec))throw Error('invalid native function evidence for '+idx);
       functionEvidence.set(idx,{idx,status:rec.status,tier:rec.tier,textSha256:crypto.createHash('sha256').update(rec.text,'utf8').digest('hex'),clang:null});
     }
+    if (functionOutputs && rec.status === 0) functionOutputs[String(idx)] = rec.text;
     const statusKey = String(rec.status);
     overallAcc.total++;
     sAcc.total++;
@@ -921,6 +924,7 @@ export async function measureCorpus({
     byStratum[sid] = finalizeAccumulator(acc, runClang);
   }
   const overall = finalizeAccumulator(overallAcc, runClang);
+  if (functionOutputs) writeJsonAtomic(functionOutputPath, functionOutputs);
 
   return {
     schemaVersion: 1,
@@ -969,7 +973,79 @@ function computePairedQuality(curFnMetrics, baseFnMetrics) {
   };
 }
 
-export function compareCorpusReports(current, baseline) {
+// Compare exact function identities: aggregate gains must never hide lost successes.
+export function compareFunctionEvidence(current, baseline, required = false) {
+  const regressions = [], changes = [];
+  if (!required && current.functionEvidence === undefined && baseline.functionEvidence === undefined) {
+    return { regressions, changes };
+  }
+  function read(report, side) {
+    const rows = report.functionEvidence;
+    const counts = report.overall;
+    const map = new Map(), statuses = new Map();
+    let checked = 0, passed = 0, success = 0;
+    const invalid = reason => {
+      regressions.push({metric: 'functionEvidence', side, reason});
+      return null;
+    };
+    if (!Array.isArray(rows) || !Number.isSafeInteger(report.totalFunctions) ||
+        report.totalFunctions <= 0 || rows.length !== report.totalFunctions ||
+        counts?.total !== rows.length) return invalid('missing or incomplete function evidence');
+    for (const row of rows) {
+      if (!row || !Number.isSafeInteger(row.idx) || row.idx < 0 || map.has(row.idx) ||
+          !Number.isInteger(row.status) || !Number.isInteger(row.tier) ||
+          typeof row.textSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(row.textSha256)) {
+        return invalid('malformed or duplicate function evidence');
+      }
+      if (row.clang !== null && (row.status !== 0 || typeof row.clang?.ok !== 'boolean' ||
+          (row.clang.ok ? row.clang.errorKind !== null : typeof row.clang.errorKind !== 'string' || !row.clang.errorKind))) {
+        return invalid('invalid Clang evidence at ' + row.idx);
+      }
+      map.set(row.idx, row);
+      statuses.set(String(row.status), (statuses.get(String(row.status)) || 0) + 1);
+      if (row.status === 0) success++;
+      if (row.clang !== null) { checked++; if (row.clang.ok) passed++; }
+    }
+    if (counts.successCount !== success || counts.clangCheckedCount !== checked ||
+        counts.clangPassCount !== passed || (checked !== 0 && checked !== success) ||
+        !counts.statusCounts || Object.keys(counts.statusCounts).some(k => (statuses.get(k) || 0) !== counts.statusCounts[k]) ||
+        [...statuses].some(([k, n]) => counts.statusCounts[k] !== n)) {
+      return invalid('function evidence does not reconcile with aggregate counts');
+    }
+    if (report.clangCommand && checked !== success) return invalid('missing Clang checks');
+    if (report.functionMetrics && (Object.keys(report.functionMetrics).length !== success ||
+        [...map.values()].some(row => Object.hasOwn(report.functionMetrics, String(row.idx)) !== (row.status === 0)))) {
+      return invalid('function evidence does not reconcile with successful function IDs');
+    }
+    return map;
+  }
+  const before = read(baseline, 'baseline'), after = read(current, 'current');
+  if (!before || !after) return { regressions, changes };
+  if (before.size !== after.size || [...before.keys()].some(idx => !after.has(idx))) {
+    regressions.push({metric: 'functionEvidence', reason: 'different function ID sets'});
+    return { regressions, changes };
+  }
+  if (Boolean(baseline.clangCommand) !== Boolean(current.clangCommand)) {
+    regressions.push({metric: 'functionEvidence', reason: 'different Clang measurement modes'});
+  }
+  for (const idx of [...before.keys()].sort((a,b) => a-b)) {
+    const b = before.get(idx), c = after.get(idx);
+    const textChanged = b.textSha256 !== c.textSha256;
+    const clangChanged = b.clang?.ok !== c.clang?.ok || b.clang?.errorKind !== c.clang?.errorKind;
+    if (b.status !== c.status || b.tier !== c.tier || textChanged || clangChanged) {
+      changes.push({idx, baseline: b, current: c, textChanged});
+    }
+    if (b.status === 0 && c.status !== 0) {
+      regressions.push({metric: 'functionStatus', idx, baseline: b.status, current: c.status});
+    }
+    if (b.clang?.ok === true && c.clang?.ok !== true) {
+      regressions.push({metric: 'functionClang', idx, baseline: b.clang, current: c.clang});
+    }
+  }
+  return { regressions, changes };
+}
+
+export function compareCorpusReports(current, baseline, { requireFunctionEvidence = false } = {}) {
   const cur = current?.overall;
   const base = baseline?.overall;
   if (!cur || !base) {
@@ -1201,9 +1277,12 @@ export function compareCorpusReports(current, baseline) {
     }
   }
 
+  const functionComparison = compareFunctionEvidence(current, baseline, requireFunctionEvidence);
+  regressions.push(...functionComparison.regressions);
   return {
     ok: regressions.length === 0,
     qualityMode,
+    functionChanges: functionComparison.changes,
     regressions,
     deltas: {
       successRate: Number((cur.successRate - base.successRate).toFixed(6)),
@@ -1239,10 +1318,15 @@ function parseCliArgs(argv) {
     chunkTimeoutMs: undefined,
     commitSha: null,
     includeFunctionEvidence: false,
+    functionOutputPath: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--function-evidence') opts.includeFunctionEvidence = true;
+    else if (a === '--function-output') {
+      opts.includeFunctionEvidence = true;
+      opts.functionOutputPath = path.resolve(argv[++i]);
+    }
     else if (a === '--clang') opts.runClang = true;
     else if (a === '--no-clang') opts.noClang = true;
     else if (a === '--corpus') opts.corpusPath = path.resolve(argv[++i]);
@@ -1291,13 +1375,14 @@ if (isMain) {
       chunkTimeoutMs: opts.chunkTimeoutMs,
       commitSha: opts.commitSha,
       includeFunctionEvidence: opts.includeFunctionEvidence,
+      functionOutputPath: opts.functionOutputPath,
     });
     if (opts.outPath) {
       writeJsonAtomic(opts.outPath, report);
     }
     if (opts.compareSpecified) {
       const baseline = JSON.parse(fs.readFileSync(opts.comparePath, 'utf8'));
-      const cmp = compareCorpusReports(report, baseline);
+      const cmp = compareCorpusReports(report, baseline, { requireFunctionEvidence: opts.includeFunctionEvidence });
       report.comparison = cmp;
       if (opts.outPath) {
         writeJsonAtomic(opts.outPath, report);

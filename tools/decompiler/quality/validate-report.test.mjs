@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { validateQualityReport } from './validate-report.mjs';
 import { validateReportEnvelope } from './validate-report-core.mjs';
-import { CORPUS_MEASUREMENT_VERSION as version } from './measure.mjs';
+import { CORPUS_MEASUREMENT_VERSION as version, compareCorpusReports } from './measure.mjs';
 
 const sha = 'a'.repeat(40), hash = 'b'.repeat(64);
 const manifest = { actualCount: 4, corpusSha256: hash, strataCounts: { A: 2, B: 2, absent: 0 } };
@@ -83,3 +83,32 @@ for (const [name, mutate] of [
   assert.throws(() => validate(r), /G-RECOMPILE report validation failed/, name);
 }
 console.log('Quality report validator: complete and intentionally incomplete controls passed.');
+
+// Regression: equal aggregate totals must not hide a lost successful function.
+{
+  const evidence = (idx, status, ok, ch = 'a') => ({idx, status, tier: 0, textSha256: ch.repeat(64), clang: ok === null ? null : {ok, errorKind: ok ? null : 'other_error'}});
+  const base = {...fixture(), clangCommand: 'clang', functionEvidence: [evidence(0,4,null), evidence(1,0,false), evidence(2,0,true), evidence(3,0,true)]};
+  const swapped = {...base, functionMetrics: {'0':[0,0], '2':[0,0], '3':[0,0]}, functionEvidence: [evidence(0,0,false), evidence(1,4,null), evidence(2,0,true), evidence(3,0,true)]};
+  const compare = (head, old = base) => compareCorpusReports(head, old, {requireFunctionEvidence: true});
+  assert.equal(compare(base).ok, true);
+  const lost = compare(swapped);
+  assert.equal(lost.ok, false);
+  assert.ok(lost.regressions.some(r => r.metric === 'functionStatus' && r.idx === 1));
+  const clangSwap = {...base, functionEvidence: [evidence(0,4,null), evidence(1,0,true), evidence(2,0,false), evidence(3,0,true)]};
+  assert.ok(compare(clangSwap).regressions.some(r => r.metric === 'functionClang' && r.idx === 2));
+  const changed = {...base, functionEvidence: base.functionEvidence.map(r => r.idx === 2 ? {...r, textSha256: 'b'.repeat(64)} : r)};
+  const diff = compare(changed);
+  assert.equal(diff.ok, true);
+  assert.equal(diff.functionChanges.length, 1);
+  assert.equal(diff.functionChanges[0].idx, 2);
+  assert.equal(diff.functionChanges[0].textChanged, true);
+  for (const invalid of [
+    {...base, functionEvidence: undefined},
+    {...base, functionEvidence: base.functionEvidence.slice(1)},
+    {...base, functionEvidence: [base.functionEvidence[0], ...base.functionEvidence.slice(0,3)]},
+    {...base, functionEvidence: base.functionEvidence.map(r => ({...r, idx: r.idx+10}))},
+    {...base, functionEvidence: base.functionEvidence.map(r => r.idx === 2 ? {...r, clang:null} : r)},
+    {...base, functionEvidence: base.functionEvidence.map(r => r.idx === 2 ? {...r, textSha256:'not-a-hash'} : r)},
+  ]) assert.ok(compare(invalid).regressions.some(r => r.metric === 'functionEvidence'));
+  assert.equal(compare({...base,functionEvidence:undefined},{...base,functionEvidence:undefined}).ok, false);
+}

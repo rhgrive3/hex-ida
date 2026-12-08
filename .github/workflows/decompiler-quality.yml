@@ -185,7 +185,7 @@ jobs:
             trap 'git worktree remove --force "$BASE_DIR"' EXIT
             BASE_BIN="$RUNNER_TEMP/hex-toolchain-work/hex-quality-base-runner"
             BASE_DIR="$BASE_DIR" BASE_BIN="$BASE_BIN" "${toolchain[@]}" node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({repoRoot:process.env.BASE_DIR,outBin:process.env.BASE_BIN,cxx:process.env.CXX})'
-            "${toolchain[@]}" node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin "$BASE_BIN" --out "$BASE_REPORT" --sha "$BASE_SHA"
+            "${toolchain[@]}" node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin "$BASE_BIN" --out "$BASE_REPORT" --sha "$BASE_SHA" --function-evidence --function-output reports/wo1-quality/baseline/function-output.json
             node tools/decompiler/quality/validate-report.mjs "$BASE_REPORT" "$BASE_SHA" tools/decompiler/corpus/corpus-v1.sha256.json
             echo "has_baseline=true" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" = "pull_request" ]; then
@@ -235,6 +235,11 @@ jobs:
           # Validate only evidence produced by this invocation.
           rm -f -- "$HEAD_REPORT"
           NATIVE_ARGS=()
+          EVIDENCE_ARGS=()
+          # Historical dispatches must retain the old meter CLI contract.
+          if [[ "$EVENT_NAME" != workflow_dispatch ]]; then
+            EVIDENCE_ARGS=(--function-evidence --function-output reports/wo1-quality/function-output.json)
+          fi
           # Historical manual measurements retain the checked-out meter's CLI.
           # Import failures are errors, not evidence that the export is absent.
           native_export=yes
@@ -268,7 +273,7 @@ jobs:
             "${NATIVE_ARGS[@]}" \
             --out "$HEAD_REPORT" \
             --sha "$TARGET_SHA" \
-            "${COMPARE_ARGS[@]}"
+            "${COMPARE_ARGS[@]}" "${EVIDENCE_ARGS[@]}"
           # Parse output on the host: the compiler container does not forward stdin.
           # Historical manual targets may not contain this modern validator.
           if [[ "$EVENT_NAME" != workflow_dispatch ]]; then
@@ -286,6 +291,9 @@ jobs:
           name: decompiler-quality-report
           path: |
             reports/wo1-quality/decompiler-quality-report.json
+            reports/wo1-quality/function-output.json
+            reports/wo1-quality/baseline/decompiler-quality-report.json
+            reports/wo1-quality/baseline/function-output.json
             tools/decompiler/corpus/corpus-v1.sha256.json
           if-no-files-found: error
           retention-days: 90
