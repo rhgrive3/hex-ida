@@ -285,11 +285,11 @@ test('5.6 reasonText maps all required internal codes in JA and EN and rejects p
     }
     assert.equal(
       reasonText('function-discovery-incomplete'),
-      '関数をまだ全部は見つけていません。引き続き探索できます。',
+      '関数をまだ全部は見つけていません。',
     );
     assert.equal(
       reasonText('region0:function-discovery-incomplete'),
-      '関数をまだ全部は見つけていません。引き続き探索できます。',
+      '関数をまだ全部は見つけていません。',
     );
     assert.equal(reasonText('constructor'), null);
     assert.equal(reasonText('toString'), null);
@@ -304,6 +304,30 @@ test('5.6 reasonText maps all required internal codes in JA and EN and rejects p
   });
 });
 
+test('canonical string scan explains paused and unavailable states in both languages', () => {
+  for (const [lang, paused, unavailable, failed] of [
+    ['ja', '一時停止', '再開できません', '読み取れなかった'],
+    ['en', 'String scanning is paused.', 'cannot be resumed', 'could not be read'],
+  ]) withLang(lang, () => {
+    const host = new FakeElement('div');
+    let resumed = 0;
+    const options = { onContinue: () => { resumed++; } };
+    const status = (reason, canContinue) => appendCompleteness(host, {
+      completeness:{ complete:false, reasons:[reason] },
+      context:{ strings:Object.assign([], { complete:false, canContinue }) },
+    }, options);
+    const pending = status('input-budget', true);
+    assert.ok(pending.querySelector('.ui-status-message').textContent.includes(paused));
+    pending.querySelector('.ui-status-action').click();
+    const exhausted = status('backend-partial', false);
+    assert.ok(exhausted.querySelector('.ui-status-message').textContent.includes(unavailable));
+    assert.ok(exhausted.querySelector('.ui-status-message').textContent.includes(failed));
+    assert.equal(exhausted.querySelector('.ui-status-action'), null);
+    assert.equal(exhausted.querySelector('code').textContent, 'backend-partial');
+    assert.equal(resumed, 1);
+  });
+});
+
 test('5.6 statusNotice, errorState, and appendCompleteness place raw codes inside <details> and offer continuation action', () => {
   withLang('ja', () => {
     let continued = false;
@@ -315,7 +339,7 @@ test('5.6 statusNotice, errorState, and appendCompleteness place raw codes insid
     assert.ok(notice);
     const msgEl = notice.querySelector('.ui-status-message');
     assert.ok(msgEl);
-    assert.ok(msgEl.textContent.includes('関数をまだ全部は見つけていません。引き続き探索できます。'));
+    assert.ok(msgEl.textContent.includes('関数をまだ全部は見つけていません。'));
     assert.ok(!msgEl.textContent.includes('function-discovery-incomplete'), 'Main message must not dump raw hyphenated code');
 
     const details = notice.querySelector('details');
@@ -323,7 +347,13 @@ test('5.6 statusNotice, errorState, and appendCompleteness place raw codes insid
     assert.equal(details.querySelector('summary')?.textContent, 'くわしい情報');
     assert.equal(details.querySelector('code')?.textContent, 'function-discovery-incomplete');
 
-    const actionBtn = notice.querySelector('.ui-status-action');
+    assert.equal(notice.querySelector('.ui-status-action'), null, 'Function-only discovery has no string continuation');
+    assert.equal(continued, false);
+    const stringsNotice = appendCompleteness(host, {
+      completeness: { complete: false, reasons: ['strings-partial'] },
+      context: { strings: Object.assign([], { complete: false }) },
+    }, { onContinue: () => { continued = true; } });
+    const actionBtn = stringsNotice.querySelector('.ui-status-action');
     assert.ok(actionBtn, 'Should render continuation button');
     assert.equal(actionBtn.textContent, '続きを調べる');
     actionBtn.click();

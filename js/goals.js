@@ -191,6 +191,12 @@ export const GOALS = [
     expects: { numeric: true, store: true, compare: true },
   },
   {
+    id: 'medal', ja: 'メダル', en: 'Medals', icon: '🏅',
+    strong: [/\bmedals?\b/i, /medal[\s_-]*(?:count|amount|total|balance)/i, /メダル/],
+    weak: [],
+    expects: { numeric: true, store: true },
+  },
+  {
     id: 'level', ja: 'レベル・経験値', en: 'Level and EXP', icon: '⬆️',
     strong: [/level_?up/i, /\blevel\b/i, /\bexp\b/i, /experience/i, /レベル/, /経験値/, /ランクアップ/],
     weak: [/upgrade/i, /\bgrow\b/i, /\brank\b/i, /強化/, /育成/],
@@ -262,6 +268,7 @@ export const GOALS = [
       /\b(?:device|type|user|item|error|err|status|state|area|country|lang|shop|store|stage|event|char|unit|card|kind|group|category|mode|result|ret|http|zip|postal|pref|currency|client|server|app|os|platform|model|vendor|media|ad|campaign|promo|coupon|serial|product|order)[\s_-]*cd\b/i,
       /(?:gcd|lcd|bcd|mcd|acd|icd|rcd|ucd)\b/i,
       /(?:retry|reconnect|poll|polling|flush|heartbeat|sync|refresh|ping|animation|debounce|throttle|timeout|date|reload|update|location|banner)[\s_-]*(?:interval|delay)/i,
+      /(?:render(?:ing)?|redraw|display|frame)[\s_-]*(?:interval|delay|timer)/i,
       /scheduleUpdateAfterInterval|onReloadInterval|viewability[\w\s-]*|anime[\s_-]*interval|animation[\s_-]*interval|cmtime\w*|repeatable[\s_-]*timer|block[\s_-]*queue|url[\s_-]*request|cache[\s_-]*policy/i,
       /reload[\s_-]*(?:data|table|section|row|view|page|url|webview|config|script)|\bpreload\b|package\.preload/i,
     ],
@@ -323,13 +330,20 @@ export function normalizeFieldName(name) {
 }
 
 function normalizeFieldNameUncached(name) {
-  let s = name;
+  let s = NON_ASCII_RE.test(name) ? name.normalize('NFC') : name;
   s = s.replace(/^_+/, '').replace(/^m_/i, '').replace(/^s_/i, '').replace(/^g_/i, '');
   // camelCase / PascalCase を分ける。HPValue → HP Value のように連続大文字も守る。
-  s = s.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .replace(/[_\-.]+/g, ' ')
-    .replace(/([A-Za-z])([0-9])/g, '$1 $2');
+  if (NON_ASCII_RE.test(s)) {
+    s = s.replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, '$1 $2')
+      .replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, '$1 $2')
+      .replace(/[_\-.]+/g, ' ')
+      .replace(/([\p{L}])([\p{N}])/gu, '$1 $2');
+  } else {
+    s = s.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .replace(/[_\-.]+/g, ' ')
+      .replace(/([A-Za-z])([0-9])/g, '$1 $2');
+  }
   return s.replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
@@ -500,6 +514,11 @@ const FIELD_VOCAB = {
     weak: [/\bpoints?\b/, /\brecord\b/, /\bresult\b/],
     type: 'number', prefer: ['plain', 'current'],
   },
+  medal: {
+    strong: [/\bmedals?\b/, /メダル/],
+    weak: [],
+    type: 'number', prefer: ['plain', 'current', 'count'],
+  },
   level: {
     strong: [/\blevel\b/, /\blv\b/, /\blvl\b/, /\bexp\b/, /\bexperience\b/, /レベル/, /経験値/],
     weak: [/\brank\b/, /\bgrade\b/, /\bstage\b/],
@@ -546,13 +565,24 @@ export function fieldVocab(goalId) { return Object.hasOwn(FIELD_VOCAB, goalId) ?
 /**
  * 変数の名前が、その目的にどれだけ当てはまるか。
  *
- * @returns {{score:number, term:string, exact:boolean, role:string}|null}
+ * @returns {{score:number, term:string, exact:boolean, role:string, literal?:boolean,
+ *   sequence?:boolean, words?:boolean, exactTier?:string|null, isPluralMatch?:boolean}|null}
  */
 export function matchField(goal, name) {
   if (!goal || !name) return null;
   const norm = normalizeFieldName(name);
   if (!norm) return null;
   const role = fieldRole(name);
+  if (goal.literalLabel) {
+    const nfcName = NON_ASCII_RE.test(name) ? name.normalize('NFC') : name;
+    const nfcNorm = NON_ASCII_RE.test(norm) ? norm.normalize('NFC') : norm;
+    const rawExact = nfcName.toLowerCase() === goal.literalLabel.toLowerCase();
+    const m = goal.strong?.[0]?.exec(nfcNorm);
+    if (!rawExact && !m) return null;
+    const exact = rawExact || m?.[0] === nfcNorm;
+    return { score:exact?1.2:1, term:goal.literalLabel, exact, role, literal:true, sequence:!exact,
+      words:false, exactTier:exact?'normalized':null, isPluralMatch:false };
+  }
   const vocab = Object.hasOwn(FIELD_VOCAB, goal.id) ? FIELD_VOCAB[goal.id] : null;
   let best = null;
   /*
@@ -754,7 +784,19 @@ export function accessorKind(sel, fieldName) {
   return null;
 }
 
-export function goalById(id) { return GOALS.find((g) => g.id === id) || null; }
+// Scoped presets are explicit investigations, not extra automatic categories.
+const BATTLE_FUNDS_GOAL = {
+    id: 'battle-money', ja: '戦闘中のお金', en: 'Battle funds', icon: '🪙',
+    scopedTerms: true,
+    strong: [/\b(?:battle|combat|in[ -]match) (?:funds?|cash|money|currency)\b/i,
+      /\b(?:defeat|kill|deploy|spawn|enemy|unit)\b[^.!?]{0,28}\b(?:money|cash|funds?)\b/i,
+      /(?:敵|撃破|出撃|配備|戦闘|バトル)[^。！？]{0,18}(?:所持金|お金|資金)|戦闘資金/],
+    weak: [/\bmoney\b/i, /\bcash\b/i, /\bcash[ -]?back\b/i, /\bafford\w*\b/i, /所持金|お金|キャッシュバック|資金/],
+    avoid: [/\b(?:premium|payment|billing|subscription|checkout|membership|telemetry)\b/i,
+      /課金|決済|プレミアム|会員/],
+    expects: { numeric:true, store:true, compare:true },
+  };
+export function goalById(id) { return id === BATTLE_FUNDS_GOAL.id ? BATTLE_FUNDS_GOAL : GOALS.find((g) => g.id === id) || null; }
 
 export function goalLabel(goal) {
   if (!goal) return '';
@@ -788,6 +830,7 @@ const SYNONYMS = [
   [/セーブ|保存|save/i, ['save', 'store', 'persist', 'セーブ']],
   [/通信|サーバ|server|network|\bapi\b/i, ['http', 'api', 'request', 'session', '通信']],
   [/スコア|score|得点/i, ['score', 'point', 'スコア']],
+  [/メダル|\bmedals?\b|medal[\s_-]*(?:count|amount|total|balance)/i, ['medal', 'medals', 'medalCount', 'メダル']],
   [/レベル|level|経験値|\bexp\b/i, ['level', 'exp', 'experience', 'レベル']],
   [/スタミナ|stamina|行動力/i, ['stamina', 'energy', 'スタミナ']],
   [/アイテム|item|装備/i, ['item', 'inventory', 'equip', 'アイテム']],
@@ -853,11 +896,33 @@ export function isIdentifierLikeQuery(raw) {
  * 自由入力から目的を組み立てる。
  * 既存のプリセットに強く当てはまるならそれを使い、なければ自由目的として扱う。
  */
+function quotedGoal(raw) {
+  const pair = /^(?:"([^"\n]+)"|「([^」\n]+)」|“([^”\n]+)”)$/u.exec(raw);
+  const rawLabel = pair?.slice(1).find(Boolean)?.trim();
+  const literalLabel = rawLabel?.normalize('NFC');
+  if (!literalLabel || literalLabel.length < 2 || literalLabel.length > 96) return null;
+  const escape = (str) => str.replace(/[.*+?^$${}()|[\]\\]/g, '\\$&');
+  // Product or resource names must match as a unit. Let compiler separators
+  // (including camelCase normalization) differ without matching a substring
+  // of an unrelated identifier. Don't widen CJK/unsegmented labels into tokens.
+  const segmentedWords = /^[\p{L}\p{N}\p{M}]+(?:[ _-]+[\p{L}\p{N}\p{M}]+)*$/u.test(literalLabel)
+    && !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u.test(literalLabel);
+  const strong = segmentedWords
+    ? [new RegExp('(?<![\\p{L}\\p{N}\\p{M}_])' + literalLabel.split(/[ _-]+/).map(escape).join('[ _-]*') + '(?![\\p{L}\\p{N}\\p{M}_])','iu')]
+    : [new RegExp(escape(literalLabel),'iu')];
+  return { id:'free', text:raw, ja:literalLabel, en:literalLabel, literalLabel,
+    free:true, isPreset:false, strong, weak:[], extraTerms:[], expects:{} };
+}
+
 export function parseGoal(text) {
   const raw = String(text || '').trim();
   if (!raw) return null;
+  const literal = quotedGoal(raw);
+  if (literal) return literal;
 
   // プリセットの語が入っていれば、その目的として扱う（期待する命令の形まで使える）
+  const battleFunds = /(?:戦闘中|バトル中|試合中)[^。！？]{0,18}(?:お金|所持金|資金)|\b(?:battle|combat|in[ -]match) (?:funds?|cash|money|currency)\b/i.test(raw);
+  if (battleFunds) return { ...goalFromPreset('battle-money'), text:raw };
   let best = null;
   for (const g of GOALS) {
     const blocked = avoidSpans(g, raw);
@@ -1074,6 +1139,12 @@ const IDENT_ACRONYM_RE = /([A-Z]+)([A-Z][a-z])/g;
 
 export function normalizeIdentifierBoundaries(text) {
   if (typeof text !== 'string' || text.length < 2) return text;
+  if (NON_ASCII_RE.test(text)) {
+    return text.normalize('NFC')
+      .replace(IDENT_UNDERSCORE_RE, ' ')
+      .replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, '$1 $2')
+      .replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, '$1 $2');
+  }
   if (!IDENT_BOUNDARY_CHECK_RE.test(text)) return text;
   return text
     .replace(IDENT_UNDERSCORE_RE, ' ')
@@ -1081,26 +1152,90 @@ export function normalizeIdentifierBoundaries(text) {
     .replace(IDENT_ACRONYM_RE, '$1 $2');
 }
 
-function mapAvoidSpansToNormalized(s, rawSpans) {
-  if (!rawSpans || !rawSpans.length) return [];
-  const posMap = new Array(s.length);
+const UNICODE_MARK_OR_JAMO_RE = /[\p{M}\u1160-\u11FF\uD7B0-\uD7FF]/u;
+const UNICODE_LOWER_OR_NUM_RE = /[\p{Ll}\p{N}]/u;
+const UNICODE_UPPER_RE = /\p{Lu}/u;
+const UNICODE_LOWER_RE = /\p{Ll}/u;
+
+function mapSpansToNfc(s, rawSpans) {
+  const nfc = s.normalize('NFC');
+  if (nfc === s) return { nfc, spans: rawSpans };
+  const startMap = new Array(s.length);
+  const endMap = new Array(s.length);
   let outLen = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (i > 0 && c >= 65 && c <= 90) {
-      const prev = s.charCodeAt(i - 1);
-      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
-      const prevLowerOrDigit = (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57);
-      const prevUpper = prev >= 65 && prev <= 90;
-      const nextLower = next >= 97 && next <= 122;
-      if (prevLowerOrDigit || (prevUpper && nextLower)) outLen++;
+  let i = 0;
+  while (i < s.length) {
+    let j = i + ((s.codePointAt(i) ?? 0) > 0xffff ? 2 : 1);
+    while (j < s.length) {
+      const cp = s.codePointAt(j) ?? 0;
+      const step = cp > 0xffff ? 2 : 1;
+      const ch = s.slice(j, j + step);
+      if (!UNICODE_MARK_OR_JAMO_RE.test(ch)) break;
+      j += step;
     }
-    posMap[i] = outLen;
-    outLen++;
+    const clusterNfcLen = s.slice(i, j).normalize('NFC').length;
+    for (let k = i; k < j; k++) {
+      startMap[k] = outLen;
+      endMap[k] = outLen + clusterNfcLen;
+    }
+    outLen += clusterNfcLen;
+    i = j;
   }
-  const mapped = [];
+  const spans = [];
   for (const [lo, hi] of rawSpans) {
     if (lo < hi && lo >= 0 && hi <= s.length) {
+      spans.push([startMap[lo], endMap[hi - 1]]);
+    }
+  }
+  return { nfc, spans };
+}
+
+function mapAvoidSpansToNormalized(s, rawSpans) {
+  if (!rawSpans || !rawSpans.length) return [];
+  const isNonAscii = NON_ASCII_RE.test(s);
+  const { nfc: base, spans: baseSpans } = isNonAscii ? mapSpansToNfc(s, rawSpans) : { nfc: s, spans: rawSpans };
+  if (!baseSpans.length) return [];
+  const posMap = new Array(base.length);
+  let outLen = 0;
+  if (isNonAscii) {
+    let i = 0;
+    let prevCh = '';
+    while (i < base.length) {
+      const cp = base.codePointAt(i) ?? 0;
+      const step = cp > 0xffff ? 2 : 1;
+      const ch = base.slice(i, i + step);
+      if (i > 0 && UNICODE_UPPER_RE.test(ch)) {
+        const nextIdx = i + step;
+        const nextCh = nextIdx < base.length
+          ? base.slice(nextIdx, nextIdx + ((base.codePointAt(nextIdx) ?? 0) > 0xffff ? 2 : 1))
+          : '';
+        if (UNICODE_LOWER_OR_NUM_RE.test(prevCh) || (UNICODE_UPPER_RE.test(prevCh) && UNICODE_LOWER_RE.test(nextCh))) {
+          outLen++;
+        }
+      }
+      for (let k = 0; k < step; k++) posMap[i + k] = outLen + k;
+      outLen += step;
+      prevCh = ch;
+      i += step;
+    }
+  } else {
+    for (let i = 0; i < base.length; i++) {
+      const c = base.charCodeAt(i);
+      if (i > 0 && c >= 65 && c <= 90) {
+        const prev = base.charCodeAt(i - 1);
+        const next = i + 1 < base.length ? base.charCodeAt(i + 1) : 0;
+        const prevLowerOrDigit = (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57);
+        const prevUpper = prev >= 65 && prev <= 90;
+        const nextLower = next >= 97 && next <= 122;
+        if (prevLowerOrDigit || (prevUpper && nextLower)) outLen++;
+      }
+      posMap[i] = outLen;
+      outLen++;
+    }
+  }
+  const mapped = [];
+  for (const [lo, hi] of baseSpans) {
+    if (lo < hi && lo >= 0 && hi <= base.length) {
       mapped.push([posMap[lo], posMap[hi - 1] + 1]);
     }
   }
@@ -1314,15 +1449,21 @@ function textQualityMultiplier(s, isNonAscii = undefined) {
 
 export function matchText(goal, text, precomputed = null) {
   if (!goal || typeof text !== 'string') return null;
-  const s = text;
+  const nonAscii = (precomputed && precomputed.nonAscii !== undefined)
+    ? precomputed.nonAscii
+    : NON_ASCII_RE.test(text);
+  const s = goal.literalLabel && nonAscii ? text.normalize('NFC') : text;
+  if (goal.id === 'battle-money') {
+    const subject = normalizeIdentifierBoundaries(s);
+    const accountRole = /\b(?:premium|payment|billing|subscription|checkout|membership|wallet|telemetry|login|shop|analytics|ads?)\b|課金|決済|プレミアム|会員/i;
+    const encounterRole = /\b(?:battle|combat|in[ -]match|deploy|spawn|enemy)\b|戦闘|バトル|撃破|出撃|配備/i;
+    if(accountRole.test(subject)&&!encounterRole.test(subject))return null;
+  }
   if (precomputed) {
     if (precomputed.excluded) return null;
   } else if (isExcludedText(s)) {
     return null;
   }
-  const nonAscii = (precomputed && precomputed.nonAscii !== undefined)
-    ? precomputed.nonAscii
-    : NON_ASCII_RE.test(s);
   const rawBlocked = avoidSpans(goal, s, nonAscii);
   const rawBest = matchTextSingle(goal, s, null, rawBlocked, nonAscii);
   const hasExtra = !!(goal.extraTerms && goal.extraTerms.length > 0);
@@ -1331,7 +1472,7 @@ export function matchText(goal, text, precomputed = null) {
     best = rawBest;
   } else {
     let norm;
-    if (precomputed) {
+    if (precomputed && !(goal.literalLabel && nonAscii)) {
       if (precomputed.norm === undefined) precomputed.norm = normalizeIdentifierBoundaries(s);
       norm = precomputed.norm;
     } else {
