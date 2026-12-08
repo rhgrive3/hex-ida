@@ -320,6 +320,14 @@ class Executor:
             in_frame = z3.And(z3.UGE(ptr, bv(STACK_LO, 64)), z3.ULT(ptr, bv(STACK_HI, 64)))
             if self.feasible(st.cond + st.assumptions + [in_frame]):
                 st.classes.add("STACK_ESCAPE")
+        # Caller-written heap bytes may expose a frame pointer to an external
+        # callee through an arbitrary chain of loads. The byte-array model
+        # cannot establish that such a chain is absent (including split or
+        # unaligned pointer stores). Until reachability is modelled, refuse a
+        # proof for calls following caller heap writes rather than treating
+        # the private stack as immutable. Stack-only stores do not trigger it.
+        if z3.is_app_of(st.heap, z3.Z3_OP_STORE):
+            st.classes.add("STACK_ESCAPE")
         k = len(st.calls)
         st.calls.append(Call(idx, [st.x[i] for i in range(8)], [st.v[i] for i in range(8)], st.heap))
         # Stack-passed arguments are not modelled. Conservatively refuse

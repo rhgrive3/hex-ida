@@ -394,3 +394,10 @@ test('SMT default memory mode is fail-closed and initial private stack bytes rem
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
 });
+
+
+test('SMT external calls fail closed after possible private stack escape through caller heap writes', async () => {
+  const probe = await spawnBounded('python3', ['-B', '-c', "import z3\nfrom iv.smt import symex\np=symex.Program(\"heap-escape\",{},[],0,1,32,0x1000,{0:()})\nex=symex.Executor(p,\"heap-escape\")\ndef state(): return symex.initial_state(p,\"heap-escape\")\ndef bv(v,w=64): return z3.BitVecVal(v,w)\nframe=symex.SP0-16\nheap=0x20000000\nclean=state()\nex.ext_call(clean,0)\nassert \"STACK_ESCAPE\" not in clean.classes\nstack_only=state()\nex.store(stack_only,bv(frame),bv(7))\nex.ext_call(stack_only,0)\nassert \"STACK_ESCAPE\" not in stack_only.classes\nescaped=state()\nex.store(escaped,bv(heap),bv(frame))\nex.ext_call(escaped,0)\nassert \"STACK_ESCAPE\" in escaped.classes\nsplit=state()\nex.store(split,bv(heap+1),bv(frame&0xffffffff,32))\nex.store(split,bv(heap+5),bv(frame>>32,32))\nex.ext_call(split,0)\nassert \"STACK_ESCAPE\" in split.classes\ninitial=state()\nbranch=initial.clone()\nex.store(branch,bv(heap),bv(frame))\nex.ext_call(branch,0)\nex.ext_call(initial,0)\nassert \"STACK_ESCAPE\" in branch.classes and \"STACK_ESCAPE\" not in initial.classes\n"], { cwd: TOOL, encoding: 'utf8', timeout: 30_000 });
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
+});
