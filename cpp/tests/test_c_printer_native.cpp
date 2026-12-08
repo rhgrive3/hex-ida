@@ -1705,6 +1705,34 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     assert(check_c_syntax_gnu11(pr.text));
   }
 
+  // A declarable site type cannot legalize an undeclared prototype return.
+  // The extern emitter uses the signature's return type, including discarded
+  // results. Keep a positive scalar control to prevent over-rejection.
+  {
+    const CType u64 = CType::u(64u);
+    const CType invalid_ret = CType::custom("UndeclaredAggregate", 128u, 0u);
+    for (const CType site : {u64, CType::void_t()}) {
+      for (bool valid : {false, true}) {
+        const CFuncSig* sig = b.make_func_sig(valid ? u64 : invalid_ret, nullptr, 0u, false);
+        CExpr* call = b.make_call("signature_ret_probe", nullptr, 0u, site);
+        call->call_sig = sig;
+        CStmt* stmts[] = {b.make_expr_stmt(call), b.make_return(nullptr)};
+        CFuncAst fn{};
+        fn.name = "probe_signature_ret";
+        fn.ret_type = CType::void_t();
+        fn.body = b.make_block(stmts, 2u);
+        const auto pr = print_c_function(arena, fn, opts);
+        if (valid) {
+          assert(pr.ok && !pr.truncated);
+          assert(contains(pr.text, "extern uint64_t signature_ret_probe(void);"));
+          assert(check_c_syntax_gnu11(pr.text));
+        } else {
+          assert(!pr.ok && pr.declaration_conflict);
+        }
+      }
+    }
+  }
+
   //   6) Cast-call / indirect function-pointer call argument conversion:
   //      uint64_t v1 (with stale refined ref void*) passed to ((void(*)(void*, float))foo)(v1, x)
   //      must convert v1 to (void*)v1 and compile cleanly under Clang & GCC.
