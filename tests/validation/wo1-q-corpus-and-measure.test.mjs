@@ -726,9 +726,9 @@ test('WO1-Q: new metric extraction cannot compare against an older baseline', as
     functions: [{ idx: 0, stratum: 'tiny' }] };
   const nativeResults = new Map([[0, { idx: 0, status: 0, text: 'int f(void) { return 1; }' }]]);
   const current = await measureCorpus({ corpus, nativeResults, runClang: false });
-  assert.equal(current.measurementVersion, 9);
+  assert.equal(current.measurementVersion, 10);
   assert.equal(compareCorpusReports(current, { ...current }).ok, true);
-  for (const old of [undefined, 1, 2, 3, 4, 5, 6, 7, 8]) {
+  for (const old of [undefined, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
     const cmp = compareCorpusReports(current, { ...current, measurementVersion: old });
     assert.equal(cmp.ok, false);
     assert.ok(cmp.regressions.some(r => r.metric === 'measurementVersion'));
@@ -819,6 +819,36 @@ test('WO1-Q: totalBytes >= 15% drop passes ONLY when per-function semantic invar
   assert.equal(cmpPass.totalBytesDeduplication?.uniqueMemStoresDelta, 0);
   assert.equal(cmpPass.totalBytesDeduplication?.uniqueReturnsDelta, 0);
 
+  // #10024: terminal short-circuit and unsigned range folding preserve
+  // ordered evaluation and exact destinations; boundary mutations do not.
+  const folded = [
+    'uint64_t f0(uint64_t a1, uint64_t *a2) {',
+    '    if (a1 < 10) {', dupBlock, '    }', '    return 0;', '}',
+  ].join('\n');
+  const reportFor = async (f0, f1 = baseF1) => measureCorpus({
+    corpus, nativeResults: new Map([
+      [0, { idx: 0, status: 0, text: f0 }],
+      [1, { idx: 1, status: 0, text: f1 }],
+    ]), runClang: false,
+  });
+  const foldedReport = await reportFor(folded);
+  assert.equal(compareCorpusReports(foldedReport, baseReport).ok, true);
+  assert.equal(compareCorpusReports(foldedReport, baseReport).totalBytesDeduplication?.verified, true);
+  const orFold = folded.replace('a1 < 10', Array.from({length: 10}, (_, i) => 'a1 == ' + i).join(' || '));
+  assert.equal(compareCorpusReports(await reportFor(orFold), baseReport).ok, true);
+  assert.equal(compareCorpusReports(await reportFor(folded.replace('a1 < 10', 'a1 < 11')), baseReport).ok, false);
+  assert.equal(compareCorpusReports(await reportFor(folded.replace('return 1;', 'return 2;')), baseReport).ok, false);
+  const signedBase = baseF0.replace('uint64_t a1,', 'int64_t a1,');
+  const signedFold = folded.replace('uint64_t a1,', 'int64_t a1,');
+  assert.equal(compareCorpusReports(await reportFor(signedFold), await reportFor(signedBase)).ok, false);
+  const side = condition => 'uint64_t f0(uint64_t a1) {\nif (' + condition + ') return 1;\nreturn 0;\n}';
+  const proofOf = code => extractSemanticBodyMetrics(code).controlProofId;
+  assert.ok(proofOf(side('foo(a1) || bar(a1)')));
+  assert.equal(proofOf(side('foo(a1) || bar(a1)')), proofOf('uint64_t f0(uint64_t a1) {\nif (foo(a1)) return 1;\nif (bar(a1)) return 1;\nreturn 0;\n}'));
+  assert.ok(proofOf(side('foo(a1) || bar(a1)')) !== proofOf(side('bar(a1) || foo(a1)')));
+  assert.equal(proofOf(side('foo(a1) && bar(a1)')), proofOf('uint64_t f0(uint64_t a1) {\nif (foo(a1)) {\nif (bar(a1)) return 1;\n}\nreturn 0;\n}'));
+  assert.ok(proofOf(side('foo(a1) || bar(a1)')) !== proofOf(side('foo(a1) && bar(a1)')));
+
   // Same count and byte length, different write/call: must not pass.
   const substituted = await measureCorpus({
     corpus,
@@ -856,6 +886,13 @@ test('WO1-Q: totalBytes >= 15% drop passes ONLY when per-function semantic invar
   assert.equal(compareCorpusReports(neonGood, neonBase).ok, true);
   assert.equal(neonBase.functionDiagnostics['1'].uniqueMemStores, 1);
   assert.equal(compareCorpusReports(neonBad, neonBase).ok, false);
+  const helperEmpty = await reportFor(curF0Dedup, neon.replace('return a;', '') + baseF1);
+  assert.equal(compareCorpusReports(helperEmpty, neonBase).ok, false);
+  assert.ok(compareCorpusReports(helperEmpty, neonBase).totalBytesDeduplication?.droppedSample?.some(row => row.deficits.helperIds));
+  const helperMissing = await reportFor(curF0Dedup, baseF1);
+  assert.equal(compareCorpusReports(helperMissing, neonBase).ok, false);
+  const helperUnclosed = extractSemanticBodyMetrics(neon.replace('#endif', '') + baseF1);
+  assert.equal(helperUnclosed.helperBlocksValid, false);
 
   // Old/incomplete diagnostic records cannot authorize the byte-drop exception.
   const missingIds = JSON.parse(JSON.stringify(dedupReport));
@@ -1138,7 +1175,7 @@ test('WO1-Q: console functionDeltas summary logs only idx and byteDelta without 
       { encoding: 'utf8' },
     );
     assert.equal(rCmp.status, 0, rCmp.stderr);
-    const diagLine = rCmp.stdout.split('\n').find((l) => l.startsWith('Largest per-function byte reductions'));
+    const diagLine = rCmp.stdout.split('\n').find((l) => l.startsWith('Per-function byte deltas'));
     assert.ok(diagLine, 'expected diagnostic reductions log line in stdout');
     assert.ok(!diagLine.includes('statementIds'), 'console log must not include statementIds');
     assert.ok(!diagLine.includes('conditionIds'), 'console log must not include conditionIds');

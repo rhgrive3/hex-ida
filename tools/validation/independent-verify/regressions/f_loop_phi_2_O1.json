@@ -1,0 +1,146 @@
+{
+ "id": "f_loop_phi_2@O1",
+ "function": "f_loop_phi_2",
+ "opt": "O1",
+ "category": "loop-phi",
+ "proto": {
+  "ret": "u64",
+  "params": [
+   "u64",
+   "u64",
+   "u32"
+  ],
+  "name": "f_loop_phi_2"
+ },
+ "decompileLoss": 0,
+ "diffKinds": [
+  "return-value"
+ ],
+ "originalSource": "#include <stdint.h>\n#include <stddef.h>\nuint64_t f_loop_phi_2(uint64_t a, uint64_t b, uint32_t n) {\n  uint64_t x = a, y = b, z = (uint64_t)n;\n  for (uint32_t i = 0; i < (n & 31u); ++i) { uint64_t t0 = x; x = y; y = z; z = t0; }\n  return (uint64_t)((uint64_t)x * 3u + (uint64_t)y * 5u + (uint64_t)z);\n}\n",
+ "status": "open-defect",
+ "source": "#include <stdint.h>\n#include <stddef.h>\nuint64_t f_loop_phi_2(uint64_t a, uint64_t b, uint32_t n) {\n  uint64_t x = a, y = b, z = (uint64_t)n;\n  for (uint32_t i = 0; i < (n & 31u); ++i) { uint64_t t0 = x; z = t0; }\n  return (uint64_t)((uint64_t)z);\n}\n",
+ "sourceReduction": {
+  "from": 302,
+  "to": 250,
+  "candidatesTried": 20
+ },
+ "frozenDecompilation": "#include <stdint.h>\nint64_t f_loop_phi_2(uint32_t a1, uint64_t a2, uint32_t a3)\n{\n    uint32_t v1;\n    uint32_t v2;\n    uint32_t v4;\n    uint32_t v5;\n    uint32_t v6;\n\n    v4 = a3;\n    v5 = (a3 & 31) + 1;\n    v1 = v5;\n    v2 = v4;\n    while (1) {\n        v6 = v1 - 1;\n        if (v1 == 1) {\n            break;\n        }\n        v1 = v6;\n        v2 = a1;\n        continue;\n    }\n    return v2;\n}\n",
+ "inputReduction": {
+  "reproduced": true,
+  "rounds": 36,
+  "start": 528.3125,
+  "end": 4.125,
+  "oracleRuns": 41
+ },
+ "minimized": true,
+ "inputs": {
+  "args": [
+   {
+    "type": "u64",
+    "reg": "x0",
+    "value": "0x100000000"
+   },
+   {
+    "type": "u64",
+    "reg": "x1",
+    "value": "0x0"
+   },
+   {
+    "type": "u32",
+    "reg": "x2",
+    "value": "0x1"
+   }
+  ],
+  "x": [
+   "0x100000000",
+   "0x0",
+   "0x1",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0xdf731d7183dfe40f",
+   "0xc323dcad63133d85"
+  ],
+  "v": [
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0"
+  ],
+  "nzcv": "0x0",
+  "arenaSeed": 104739,
+  "zeroArena": true
+ },
+ "expected": {
+  "term": "return",
+  "ret.x0": "0x100000000",
+  "calls.count": "0x0",
+  "abi.callee_saved": "ok"
+ },
+ "actual": {
+  "term": "return",
+  "ret.x0": "0x0",
+  "calls.count": "0x0",
+  "abi.callee_saved": "ok"
+ },
+ "diffs": [
+  {
+   "kind": "return-value",
+   "key": "ret.x0",
+   "expected": "0x100000000",
+   "actual": "0x0"
+  }
+ ],
+ "wasmSha256": "5c7d3c7abcedb70487e554e64d987eea12d978809c55054fd4c4c85cf27444bc"
+}

@@ -1,0 +1,140 @@
+{
+ "id": "f_simd_6@O1",
+ "function": "f_simd_6",
+ "opt": "O1",
+ "category": "simd",
+ "proto": {
+  "ret": "v128",
+  "params": [
+   "v128",
+   "v128"
+  ],
+  "name": "f_simd_6"
+ },
+ "decompileLoss": 0,
+ "diffKinds": [
+  "return-value"
+ ],
+ "originalSource": "#include <stdint.h>\n#include <stddef.h>\n#include <arm_neon.h>\nfloat32x4_t f_simd_6(float32x4_t a, float32x4_t b) {\n  return vmulq_f32(vsubq_f32(a, b), vdupq_n_f32(0.5f));\n}\n",
+ "status": "open-defect",
+ "source": "#include <stdint.h>\n#include <stddef.h>\n#include <arm_neon.h>\nfloat32x4_t f_simd_6(float32x4_t a, float32x4_t b) {\n  return vmulq_f32(vsubq_f32(a, b), vdupq_n_f32(0.5f));\n}\n",
+ "sourceReduction": {
+  "from": 173,
+  "to": 173,
+  "candidatesTried": 0
+ },
+ "frozenDecompilation": "#include <stdint.h>\nvoid f_simd_6(uint64_t a1)\n{\n    return;\n}\n",
+ "inputReduction": {
+  "reproduced": true,
+  "rounds": 5,
+  "start": 589.875,
+  "end": 1.0625,
+  "oracleRuns": 11
+ },
+ "minimized": true,
+ "inputs": {
+  "args": [
+   {
+    "type": "v128",
+    "reg": "v0",
+    "value": "0x0"
+   },
+   {
+    "type": "v128",
+    "reg": "v1",
+    "value": "0x1"
+   }
+  ],
+  "x": [
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x7e7153da6ad488bb",
+   "0x209cd176d6db2344"
+  ],
+  "v": [
+   "0x0",
+   "0x1",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0"
+  ],
+  "nzcv": "0x0",
+  "arenaSeed": 104729,
+  "zeroArena": true
+ },
+ "expected": {
+  "term": "return",
+  "ret.v0": "0x80000000",
+  "calls.count": "0x0",
+  "abi.callee_saved": "ok"
+ },
+ "actual": {
+  "term": "return",
+  "ret.v0": "0x0",
+  "calls.count": "0x0",
+  "abi.callee_saved": "ok"
+ },
+ "diffs": [
+  {
+   "kind": "return-value",
+   "key": "ret.v0",
+   "expected": "0x80000000",
+   "actual": "0x0"
+  }
+ ],
+ "wasmSha256": "5c7d3c7abcedb70487e554e64d987eea12d978809c55054fd4c4c85cf27444bc"
+}
