@@ -1944,7 +1944,7 @@ static void test_swift_fp_load_return_depends_on_x0_address() {
 }
 
 static void test_bare_symbol_spelling_does_not_fabricate_prototype() {
-  // PRRT_kwDOTzQT387A0iMw: A bare symbol spelling (e.g. "j_free" / "free") is NOT
+  // A bare symbol spelling (e.g. "j_free" / "free") is NOT
   // proof of an imported runtime declaration. A sibling tail branch with only a
   // callee_name callback must stay conservative (identical to "normal_helper"),
   // while attaching an explicit in.protos int64_t prototype publishes int64_t with loss 0.

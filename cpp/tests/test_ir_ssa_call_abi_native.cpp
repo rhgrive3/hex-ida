@@ -3395,7 +3395,7 @@ static void test_fp_return_excludes_clobbered_x0() {
     CHECK(!unknown.fn.ret_is_fp);
   }
 
-  // 11. Positive (PRRT_kwDOTzQT387Ai9U1): variadic prototype `double g(int, ...)` where
+  // 11. Positive: variadic prototype `double g(int, ...)` where
   //     wrapper stores d0 and returns d0 + d0 (must keep fadd d0, d0, d0 in final C, NOT x0).
   //     Also test return-only prototype (has_args=false, has_return=true) and Swift-throws
   //     scalar double prototype (swift_throws=true).

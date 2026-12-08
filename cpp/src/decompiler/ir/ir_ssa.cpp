@@ -1616,8 +1616,11 @@ static HexStatus mark_proven_callee_saved_spills(
 
     const bool is_frame_reg = !has_unbounded_sp_escape &&
         (specs[s_idx].slot == kSlotX0 + 29u || specs[s_idx].slot == kSlotX0 + 30u);
+    // A bounded SP escape still permits an ABI-only (non-elidable) save proof.
     const bool allow_abi_only_proof = !has_unbounded_sp_escape;
-    if (has_dynamic_sp_escape && !is_frame_reg && !allow_abi_only_proof) continue;
+    // is_frame_reg already requires a bounded escape, so only a dynamic escape
+    // that is also unbounded rules out every proof for this register.
+    if (has_dynamic_sp_escape && has_unbounded_sp_escape) continue;
 
     // 3. Validate each candidate spill store S.
     if (++cur_fail_stamp == 0u) {
@@ -6401,6 +6404,17 @@ HexStatus build_arm64_ssa(
           }
         }
       }
+      // The use scan is independent of the RET block: memoize it per value so
+      // a function with many exits scans the instruction list once per x0 value.
+      uint8_t* gp_xfer_memo = hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts ? out->num_insts : 1u);
+      if (!gp_xfer_memo) return HEX_ERR_OOM;
+      auto gp_only_fp_transfer_at_ret = [&](uint32_t id) -> bool {
+        if (id >= out->num_insts) return false;
+        if (gp_xfer_memo[id] == 0u) {
+          gp_xfer_memo[id] = is_gp_only_for_fp_transfer(id, kNoVal, /*allow_cvt=*/true, live_non_ret) ? 2u : 1u;
+        }
+        return gp_xfer_memo[id] == 2u;
+      };
       for (uint32_t b = 0u; b < nb && all_x0_scratch; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
         has_ret = true;
@@ -6533,7 +6547,7 @@ HexStatus build_arm64_ssa(
           // SWIFT_MULTI tuple, so never treat an x0->d0 conversion as scratch.
           if (!is_scratch && !eff_opts.is_swift_abi &&
               eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::GP &&
-              is_gp_only_for_fp_transfer(x0_id, kNoVal, /*allow_cvt=*/true, live_non_ret)) {
+              gp_only_fp_transfer_at_ret(x0_id)) {
             const uint32_t rv_id = ret_vec[b];
             auto rv_depends_on_x0_fp_transfer = [&](uint32_t root_rv, uint32_t gp_id) -> bool {
               uint32_t vw[128] = {root_rv};
