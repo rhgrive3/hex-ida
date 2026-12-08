@@ -329,8 +329,11 @@ void test_ir_pipeline_swift_bl_and_frame_vectors() {
       0xA9BF7BFDu, 0x910003FDu, 0xD2800015u, 0x94000010u,
       0xB5000055u, 0xD2800020u, 0xA8C17BFDu, 0xD65F03C0u,
   };
+  // expected_callee: the BL target (base + 0x4c) must still be called in the
+  // emitted body, not only the wrapper named (PR #10016 review thread
+  // 4838360696).
   const auto check_stripped_throw = [&](const uint32_t (&words)[8], uint64_t base,
-                                        const char* expected_name) {
+                                        const char* expected_name, const char* expected_callee) {
     emit_arena.reset();
     scratch_arena.reset();
     const HexStatus opaque = hex::decompiler::passes::try_emit_arm64_ir_pipeline(
@@ -355,9 +358,14 @@ void test_ir_pipeline_swift_bl_and_frame_vectors() {
     assert(proven == HEX_OK);
     assert_parens_balanced(session.result.text, session.result.text_len);
     assert(contains(session.result.text, session.result.text_len, expected_name));
+    if (!contains(session.result.text, session.result.text_len, expected_callee)) {
+      std::fprintf(stderr, "[FAIL] stripped throw: missing call %s in:\n%.*s\n", expected_callee,
+                   static_cast<int>(session.result.text_len), session.result.text);
+      std::abort();
+    }
   };
-  check_stripped_throw(stripped_throw_xzr, 0x100006100ULL, "sub_100006100(");
-  check_stripped_throw(stripped_throw_movz, 0x100006140ULL, "sub_100006140(");
+  check_stripped_throw(stripped_throw_xzr, 0x100006100ULL, "sub_100006100(", "= sub_10000614C(");
+  check_stripped_throw(stripped_throw_movz, 0x100006140ULL, "sub_100006140(", "= sub_10000618C(");
 
   // 3. Swift async method with `bl` reading x22 -> `swift_async`.
   const uint32_t swift_bl_async[] = {

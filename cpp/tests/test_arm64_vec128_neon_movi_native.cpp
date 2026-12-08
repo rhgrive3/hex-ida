@@ -316,14 +316,56 @@ int main() {
     decompile_check(words, "v8_keep_lo64_fp_elem_lo_lane", true, "__hex_neon_fp_elem", nullptr, &protos);
   }
 
-  // 13. Negative (fail-closed): v8 CLOBBER_KEEP_LO64 used by FMUL V0.4S, V1.4S, V8.S[2] (high 64b lane).
+  // 12b. PR #10016 review thread 4838360556: the same low-lane read after two
+  //      calls follows both CLOBBER_KEEP_LO64 values; it used to be rejected
+  //      because only the first clobber was promoted to a wide carrier.
   {
     SsaCallProtoLookup protos{};
     protos.resolve = resolve_void_noargs_proto;
     const uint32_t words[] = {
         0xAA0003F3u,  // mov x19, x0
         0xAA0103F4u,  // mov x20, x1
-        kLdrQ8_X0,
+        0x0E21D408u,  // fadd v8.2s, v0.2s, v1.2s (a 64-bit NEON result)
+        kBl_0x1000,
+        kBl_0x1000 - 1u,  // bl 0x1000 (from the next word)
+        0x3DC00281u,  // ldr q1, [x20]
+        0x4F889020u,  // fmul v0.4s, v1.4s, v8.s[0]
+        0x3D800260u,  // str q0, [x19]
+        kRet,
+    };
+    decompile_check(words, "v8_keep_lo64_fp_elem_lo_lane_two_calls", true, "__hex_neon_fp_elem", nullptr,
+                    &protos);
+  }
+
+  // 13b. The high lane after two calls stays rejected.
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_void_noargs_proto;
+    const uint32_t words[] = {
+        0xAA0003F3u,  // mov x19, x0
+        0xAA0103F4u,  // mov x20, x1
+        0x0E21D408u,  // fadd v8.2s, v0.2s, v1.2s (a 64-bit NEON result)
+        kBl_0x1000,
+        kBl_0x1000 - 1u,
+        0x3DC00281u,  // ldr q1, [x20]
+        0x4F889820u,  // fmul v0.4s, v1.4s, v8.s[2]
+        0x3D800260u,  // str q0, [x19]
+        kRet,
+    };
+    decompile_check(words, "reject_v8_keep_lo64_fp_elem_hi_lane_two_calls", false, nullptr, nullptr, &protos);
+  }
+
+  // 13. Negative (fail-closed): v8 CLOBBER_KEEP_LO64 used by FMUL V0.4S, V1.4S, V8.S[2] (high 64b lane).
+  //     Same FMOV D8, D0 producer as case 12, so only the lane index differs
+  //     and a wrong admission of S[2] by the lane mask changes the result
+  //     (PR #10016 review thread 4838360705).
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_void_noargs_proto;
+    const uint32_t words[] = {
+        0xAA0003F3u,  // mov x19, x0
+        0xAA0103F4u,  // mov x20, x1
+        kFmovD8D0,
         kBl_0x1000,
         0x3DC00281u,  // ldr q1, [x20]
         0x4F889820u,  // fmul v0.4s, v1.4s, v8.s[2]
@@ -375,7 +417,11 @@ int main() {
         kBl_0x1000,   // bl unproto
         kRet,
     };
-    decompile_check(words, "narrow_neon_64bit_unproto_call_arg", true, "__hex_neon_fp_elem");
+    // The BL receives the low 64 bits of the FMUL result as a double in D0
+    // (PR #10016 review thread 4838360714), not the 128-bit carrier.
+    decompile_check(words, "narrow_neon_64bit_unproto_call_arg", true,
+                    "sub_100C(((union { uint64_t from; double to; }){ .from = (uint64_t)v",
+                    "sub_100C((unsigned __int128)");
   }
 
   // 16. Positive: mixed zero-extending scalar LDR D0 + 128-bit MOVI across OP_PHI -> STR Q0.

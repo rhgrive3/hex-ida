@@ -4993,6 +4993,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     auto mark_unsafe = [&](uint32_t id) {
       if (id < inst_count) can_be_lo64[id] = 0u;
     };
+    const bool lo64_ret_reads_low_half =
+        function_returns_void(input, config) ||
+        (config.ret_type.ptr_depth == 0u && config.ret_type.kind == CTYPE_FLOAT &&
+         config.ret_type.width_bits > 0u && config.ret_type.width_bits <= 64u);
     for (uint32_t iter = 0u; iter < 32u; ++iter) {
       bool changed = false;
       auto clear_id = [&](uint32_t raw_id) {
@@ -5116,6 +5120,18 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             clear_id(input.call_args[u.call_arg_off + k]);
           }
         }
+      }
+      // Guard (PR #10016 review thread 4838360549, regression
+      // test_ir_c_backend_native test_keep_lo64_full_width_return_rejected):
+      // terminators read values too. A 128-bit return of V8's preserved low
+      // half would publish the pre-call upper bits, which the call does not
+      // preserve. Only a void or <= 64-bit scalar FP return reads within the
+      // low half; every other terminator use is unsafe.
+      for (uint32_t b = 0u; b < input.block_count; ++b) {
+        const BlockTerm& t = input.block_terms[b];
+        if (t.val == kNoVal) continue;
+        if (t.op == TERM_RET && lo64_ret_reads_low_half) continue;
+        clear_id(t.val);
       }
       if (!changed) break;
     }
@@ -5309,7 +5325,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if (ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_KEEP_LO64 &&
           keep_lo64_resolved[i] != 0u) {
         const uint32_t s = follow_copies(input.insts, inst_count, ins.src1);
-        if (is_narrow_neon_val(s)) {
+        // A resolved clobber of a promoted clobber carries the same low half
+        // across the next call (PR #10016 review thread 4838360556:
+        // `fadd v8.2s, ...; bl; bl; fmul v0.4s, v1.4s, v8.s[0]` was rejected
+        // because only the first clobber was promoted; regression
+        // test_arm64_vec128_neon_movi_native case 12b).
+        const bool promoted_lo64_chain =
+            s < inst_count && vec128_wide[s] != 0u && input.insts[s].dead == 0u &&
+            input.insts[s].op == OP_CALL_CLOBBER && input.insts[s].subop == CLOBBER_KEEP_LO64 &&
+            keep_lo64_resolved[s] != 0u;
+        if (is_narrow_neon_val(s) || promoted_lo64_chain) {
           vec128_wide[i] = 1u;
           changed = true;
         }
@@ -5484,6 +5509,52 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               (dst_ty.width_bits == 32u || dst_ty.width_bits == 64u || dst_ty.width_bits == 128u)) ||
              (dst_ty.kind == CTYPE_FLOAT &&
               (dst_ty.width_bits == 32u || dst_ty.width_bits == 64u)));
+        // Guard (PR #10016 review thread 4838360565, regression
+        // test_ir_c_backend_native test_narrow_vec_phi_carrier_covers_lane_reads):
+        // a carrier narrower than a narrow NEON arm keeps only its low bits.
+        // `UMOV W0, V0.S[1]` of a uint32_t PHI read zero where the 64-bit NEON
+        // arm had a nonzero lane 1. Every consumer must read within the
+        // carrier: a lane, a scalar FP operand, a store or a scalar FP return.
+        auto phi_reads_within = [&](uint32_t phi_id, uint32_t carrier_bits) -> bool {
+          for (uint32_t j = 0u; j < inst_count; ++j) {
+            const IrInst& w = input.insts[j];
+            if (w.dead != 0u || w.op == OP_NOP) continue;
+            const bool s0 = w.src0 == phi_id, s1 = w.src1 == phi_id, s2 = w.src2 == phi_id;
+            bool other = false;
+            if (input.phi_args && w.phi_cnt > 0u && w.phi_off <= input.phi_arg_count &&
+                w.phi_cnt <= input.phi_arg_count - w.phi_off) {
+              for (uint32_t k = 0u; k < w.phi_cnt; ++k) other |= input.phi_args[w.phi_off + k].val == phi_id;
+            }
+            if (input.call_args && w.call_arg_cnt > 0u && w.call_arg_off <= input.call_arg_count &&
+                w.call_arg_cnt <= input.call_arg_count - w.call_arg_off) {
+              for (uint32_t k = 0u; k < w.call_arg_cnt; ++k) other |= input.call_args[w.call_arg_off + k] == phi_id;
+            }
+            if (!s0 && !s1 && !s2 && !other) continue;
+            if (other) return false;
+            uint32_t read_bits = 128u;
+            if (w.op == OP_NEON_INTRINSIC && s0 && !s1 && !s2 &&
+                (w.subop == IR_NEON_LANE_UMOV || w.subop == IR_NEON_SMOV || w.subop == IR_NEON_DUP_SCALAR)) {
+              const uint32_t esize = static_cast<uint32_t>((w.imm >> 8u) & 0xFFu);
+              const uint32_t lidx = static_cast<uint32_t>(w.imm & 0xFFu);
+              read_bits = (lidx + 1u) * esize;
+            } else if (w.op == OP_MEM_STORE && s0 && !s1 && !s2) {
+              read_bits = mem_bytes_of(w) * 8u;
+            } else if (scalar_fp_lane_width(w) != 0u) {
+              read_bits = scalar_fp_lane_width(w);
+            }
+            if (read_bits > carrier_bits) return false;
+          }
+          for (uint32_t blk = 0u; blk < input.block_count; ++blk) {
+            const BlockTerm& t = input.block_terms[blk];
+            if (t.val != phi_id) continue;
+            const CType& rt = config.ret_type;
+            if (t.op != TERM_RET || rt.ptr_depth != 0u || rt.kind != CTYPE_FLOAT ||
+                rt.width_bits == 0u || rt.width_bits > carrier_bits) {
+              return false;
+            }
+          }
+          return true;
+        };
         if (dst_ok) {
           scalar_vec_phi_bitcopy_ok = true;
           for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
@@ -5492,7 +5563,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               scalar_vec_phi_bitcopy_ok = false;
               break;
             }
-            if (is_narrow_neon_val(arm)) continue;
+            if (is_narrow_neon_val(arm)) {
+              if (dst_ty.width_bits < input.insts[arm].width && !phi_reads_within(i, dst_ty.width_bits)) {
+                scalar_vec_phi_bitcopy_ok = false;
+                break;
+              }
+              continue;
+            }
             if (vec128_wide[arm] != 0u) {
               scalar_vec_phi_bitcopy_ok = false;
               break;

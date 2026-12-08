@@ -863,6 +863,19 @@ test('WO1-Q: compareCorpusReports preserves legacy baseline compatibility and fa
   const wrongResults = new Map(accurateResults);
   wrongResults.set(0, { ...accurateResults.get(0), abi: 'aapcs64' });
   await assert.rejects(measureCorpus({ corpus, nativeResults: wrongResults, runClang: false, abiMode: ABI_MODE_CORPUS_ACCURATE }), /ABI protocol mismatch/);
+  // PR #10016 review thread 4838360729: corpus-accurate results passed in
+  // legacy mode (abiMode omitted) carry a Darwin echo and are rejected; an
+  // explicit aapcs64 echo or a missing/empty one from older runners is kept.
+  await assert.rejects(measureCorpus({ corpus, nativeResults: accurateResults, runClang: false }), /ABI protocol mismatch.*legacy-aapcs64 mode got abi 'darwin'/);
+  const swiftEcho = new Map(nativeResults);
+  swiftEcho.set(1, { ...nativeResults.get(1), abi: 'darwin_swift' });
+  await assert.rejects(measureCorpus({ corpus, nativeResults: swiftEcho, runClang: false, abiMode: ABI_MODE_LEGACY_AAPCS64 }), /ABI protocol mismatch/);
+  const legacyEchoes = new Map([
+    [0, { ...nativeResults.get(0), abi: 'aapcs64' }],
+    [1, { ...nativeResults.get(1), abi: '' }],
+  ]);
+  const legacyEchoReport = await measureCorpus({ corpus, nativeResults: legacyEchoes, runClang: false });
+  assert.deepEqual(legacyEchoReport.abiCounts, { aapcs64: 2 });
 
   assert.equal(legacyReport.abiMode, ABI_MODE_LEGACY_AAPCS64);
   assert.deepEqual(legacyReport.abiCounts, { aapcs64: 2 });

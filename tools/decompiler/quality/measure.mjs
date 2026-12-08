@@ -897,6 +897,24 @@ export async function measureCorpus({
       if (!resultsByIdx.has(idx)) throw new Error(`Native result ABI protocol mismatch: missing idx ${idx}`);
     }
   }
+  // Legacy mode: older runners echo no ABI, but an explicit nonempty echo
+  // other than AAPCS64 means the result came from a Darwin/Swift run and must
+  // not be counted as legacy-aapcs64 (PR #10016 review thread 4838360729).
+  if (resolvedAbiMode === ABI_MODE_LEGACY_AAPCS64) {
+    for (const [idx, rec] of resultsByIdx) {
+      const echo = rec?.abi;
+      if (echo === undefined || echo === null || (typeof echo === 'string' && echo.trim() === '')) continue;
+      let normalized;
+      try {
+        normalized = normalizeAbiName(echo);
+      } catch {
+        normalized = null;
+      }
+      if (normalized !== 'aapcs64') {
+        throw new Error(`Native result ABI protocol mismatch for idx ${idx}: legacy-aapcs64 mode got abi '${String(echo)}'`);
+      }
+    }
+  }
 
   const overallAcc = createAccumulator();
   const stratumAccs = new Map();

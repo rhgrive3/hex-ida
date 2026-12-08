@@ -4451,6 +4451,194 @@ void test_track_c_ce07_args_only_proto_and_partial_ret_fail_closed() {
   }
 }
 
+// PR #10016 review thread 4838360549. A 64-bit NEON result in V8 survives a
+// call only in its low half (CLOBBER_KEEP_LO64). Returned through
+// `mov v0.16b, v8.16b` as a 128-bit vector, the upper half is whatever the
+// callee left; the backend must not substitute the pre-call value for it.
+// A scalar double return of the same value reads only the preserved half.
+static IrCBackendResult run_keep_lo64_return(hex::Arena& arena, const CType& ret_type) {
+  static MiniIrBuilder b;
+  b = MiniIrBuilder{};
+  static BlockTerm term{};
+  term = BlockTerm{};
+  term.op = TERM_RET;
+  term.succ_true = -1;
+  term.succ_false = -1;
+  static uint64_t addr = 0x7000ULL;
+  const uint32_t p0 = b.param(reg_slot_vec(0u), 128u, 0x7000ULL);
+  const uint32_t p1 = b.param(reg_slot_vec(1u), 128u, 0x7000ULL);
+  b.insts[p0].reg_class = REG_CLASS_VEC;
+  b.insts[p1].reg_class = REG_CLASS_VEC;
+  const uint32_t fadd = b.add(OP_NEON_INTRINSIC, 64u, p0, p1, kNoVal, 0ULL, 0x7004ULL);
+  b.insts[fadd].subop = IR_NEON_FADD;
+  b.insts[fadd].vec_arrangement = ARR_2S;
+  b.insts[fadd].reg_class = REG_CLASS_VEC;
+  b.insts[fadd].slot = reg_slot_vec(8u);
+  const uint32_t call = b.add(OP_CALL, 64u, kNoVal, kNoVal, kNoVal, 0x8000ULL, 0x7008ULL);
+  const uint32_t clob = b.add(OP_CALL_CLOBBER, 128u, call, fadd, kNoVal, 0ULL, 0x7008ULL);
+  b.insts[clob].reg_class = REG_CLASS_VEC;
+  b.insts[clob].slot = reg_slot_vec(8u);
+  b.insts[clob].subop = CLOBBER_KEEP_LO64;
+  const uint32_t copy = b.add(OP_COPY, 128u, clob, kNoVal, kNoVal, 0ULL, 0x700CULL);
+  b.insts[copy].reg_class = REG_CLASS_VEC;
+  b.insts[copy].slot = reg_slot_vec(0u);
+  term.val = copy;
+  term.pc = 0x7010ULL;
+  static uint32_t count = 0u;
+  count = b.count;
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &count;
+  in.inst_cap = 128u;
+  in.block_terms = &term;
+  in.block_count = 1u;
+  in.block_addrs = &addr;
+  in.code_begin = 0x7000ULL;
+  in.code_end = 0x7014ULL;
+  IrCBackendConfig cfg{};
+  cfg.naming.default_func_name = "sub_7000";
+  cfg.naming.default_func_name_len = 8u;
+  cfg.naming.func_addr = 0x7000ULL;
+  cfg.ret_type = ret_type;
+  cfg.printer.emit_function_header = true;
+  cfg.printer.emit_stdint_header = true;
+  return run_ir_c_backend(arena, in, cfg);
+}
+
+static void test_keep_lo64_full_width_return_rejected() {
+  static uint8_t arena_buf[512 * 1024];
+  {
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    const IrCBackendResult res =
+        run_keep_lo64_return(arena, CType::custom(hex::StringView("hex_vec128_t", 12u), 128u));
+    // The full 128-bit return is not admitted with the pre-call upper half.
+    CHECK(!res.ok || res.validate_failed());
+  }
+  {
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    const IrCBackendResult res = run_keep_lo64_return(arena, CType::f(64u));
+    CHECK(res.ok);
+    CHECK(!res.validate_failed());
+    CHECK(res.printed.text != nullptr);
+  }
+}
+
+// PR #10016 review thread 4838360565. A vector PHI whose C carrier is
+// uint32_t joins a scalar S arm with a 64-bit NEON arm: the edge copy keeps
+// bits 0..31 only. `UMOV W0, V0.S[0]` reads within them and is admitted;
+// `UMOV W0, V0.S[1]` reads bits 32..63, which the carrier dropped (the C read
+// zero where the NEON arm had a nonzero lane 1), so the join is refused.
+static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx) {
+  static MiniIrBuilder b;
+  b = MiniIrBuilder{};
+  static BlockTerm terms[4]{};
+  static uint64_t addrs[4] = {0x7100ULL, 0x7108ULL, 0x7110ULL, 0x7118ULL};
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    terms[i] = BlockTerm{};
+    terms[i].val = kNoVal;
+    terms[i].succ_true = -1;
+    terms[i].succ_false = -1;
+  }
+  // b0: cbz x0 -> b2; b1: v0.2s = add(v1, v1); b2: s0 arm; b3: phi; umov.
+  b.cur_block = 0u;
+  const uint32_t cond = b.param(reg_slot_gp(0u), 64u, 0x7100ULL);
+  const uint32_t s_arm = b.param(reg_slot_vec(0u), 32u, 0x7100ULL);
+  b.insts[s_arm].reg_class = REG_CLASS_VEC;
+  const uint32_t p_v1 = b.param(reg_slot_vec(1u), 64u, 0x7100ULL);
+  b.insts[p_v1].reg_class = REG_CLASS_VEC;
+  terms[0].op = TERM_COND_ZERO;
+  terms[0].val = cond;
+  terms[0].succ_true = 2;
+  terms[0].succ_false = 1;
+  terms[0].pc = 0x7104ULL;
+  b.cur_block = 1u;
+  const uint32_t neon = b.add(OP_NEON_INTRINSIC, 64u, p_v1, p_v1, kNoVal, 0ULL, 0x7108ULL);
+  b.insts[neon].reg_class = REG_CLASS_VEC;
+  b.insts[neon].vec_subview = VEC_SUB_D;
+  b.insts[neon].vec_arrangement = ARR_2S;
+  b.insts[neon].subop = IR_NEON_ADD;
+  b.insts[neon].slot = reg_slot_vec(0u);
+  terms[1].op = TERM_BR;
+  terms[1].succ_true = 3;
+  terms[1].pc = 0x710CULL;
+  b.cur_block = 2u;
+  terms[2].op = TERM_BR;
+  terms[2].succ_true = 3;
+  terms[2].pc = 0x7110ULL;
+  b.cur_block = 3u;
+  const uint32_t phi = b.add(OP_PHI, 32u, kNoVal, kNoVal, kNoVal, 0ULL, 0x7118ULL);
+  b.insts[phi].reg_class = REG_CLASS_VEC;
+  b.insts[phi].slot = reg_slot_vec(0u);
+  b.insts[phi].phi_off = 0u;
+  b.insts[phi].phi_cnt = 2u;
+  static PhiArg phi_args[2];
+  phi_args[0] = PhiArg{1u, neon};
+  phi_args[1] = PhiArg{2u, s_arm};
+  const uint32_t lane =
+      b.add(OP_NEON_INTRINSIC, 32u, phi, kNoVal, kNoVal, (32ULL << 8u) | lane_idx, 0x711CULL);
+  b.insts[lane].reg_class = REG_CLASS_GP;
+  b.insts[lane].subop = IR_NEON_LANE_UMOV;
+  terms[3].op = TERM_RET;
+  terms[3].val = lane;
+  terms[3].pc = 0x7120ULL;
+  static uint32_t count = 0u;
+  count = b.count;
+  static IrTypeMap tmap{};
+  tmap = IrTypeMap{};
+  tmap.types = hex::arena_alloc_zeroed<IrType>(arena, count);
+  tmap.sources = hex::arena_alloc_zeroed<TypeSource>(arena, count);
+  tmap.value_count = count;
+  tmap.types[cond] = IrType::uint_n(64u);
+  tmap.types[s_arm] = IrType::float32(32u);
+  tmap.types[p_v1] = IrType::vec(64u);
+  tmap.types[neon] = IrType::uint_n(128u);
+  tmap.types[phi] = IrType::uint_n(32u);
+  tmap.types[lane] = IrType::uint_n(32u);
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &count;
+  in.inst_cap = 128u;
+  in.phi_args = phi_args;
+  in.phi_arg_count = 2u;
+  in.block_terms = terms;
+  in.block_count = 4u;
+  in.block_addrs = addrs;
+  in.code_begin = 0x7100ULL;
+  in.code_end = 0x7124ULL;
+  in.types = &tmap;
+  IrCBackendConfig cfg{};
+  cfg.naming.default_func_name = "sub_7100";
+  cfg.naming.default_func_name_len = 8u;
+  cfg.naming.func_addr = 0x7100ULL;
+  cfg.ret_type = CType::u(32u);
+  cfg.printer.emit_function_header = true;
+  cfg.printer.emit_stdint_header = true;
+  return run_ir_c_backend(arena, in, cfg);
+}
+
+static void test_narrow_vec_phi_carrier_covers_lane_reads() {
+  static uint8_t arena_buf[512 * 1024];
+  {
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    const IrCBackendResult res = run_narrow_phi_lane(arena, 1u);
+    CHECK(!res.ok || res.validate_failed());
+  }
+  {
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    const IrCBackendResult res = run_narrow_phi_lane(arena, 0u);
+    if (!res.ok || res.validate_failed()) {
+      std::fprintf(stderr, "narrow phi lane 0: ok=%d unhandled=%u\n%s\n", res.ok ? 1 : 0,
+                   res.unhandled_op_count, res.printed.text ? res.printed.text : "(none)");
+    }
+    CHECK(res.ok);
+    CHECK(!res.validate_failed());
+  }
+}
+
 static void test_magic_division_provenance() {
   // Case C: full-width multiplier cannot be masked into a valid /7 magic.
   for (uint64_t m : {0x24924925ULL, 0x124924925ULL}) {
@@ -4498,6 +4686,8 @@ static void test_magic_division_provenance() {
 
 int main() {
   test_magic_division_provenance();
+  test_keep_lo64_full_width_return_rejected();
+  test_narrow_vec_phi_carrier_covers_lane_reads();
   test_end_to_end_single_arena_pipeline(false);
   test_end_to_end_single_arena_pipeline(true);
   test_two_run_byte_determinism();
