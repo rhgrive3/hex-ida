@@ -117,10 +117,11 @@ jobs:
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
             sudo apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
           fi
-          echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
           clang-18 --version
           clang++-18 --version
           ccache --version
+          # GitHub Actions applies this PATH entry to subsequent steps only.
+          echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
 
       - name: Restore read-only quality ccache (non-main-push)
         if: github.event_name != 'push' || github.ref != 'refs/heads/main'
