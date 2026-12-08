@@ -6114,7 +6114,12 @@ static void test_c2_c3_agiw_regressions() {
 
   // 3. Cluster C3: is_copy_only_fp_load in call_forwards_d0_with_explicit_fp_arg
   {
-    // [POS-C3] `ldr d0, [x0, #8]; str d0, [x1, #8]; bl foo; ret` -> copy-only scratch, not FP arg.
+    // [NEG-C3-3] PR #10016 review thread 4848150430: a store does not
+    // consume D0, so `ldr d0, [x0, #8]; str d0, [x1, #8]; bl foo; ret` is
+    // also `double f(double *p, double *q) { q[1] = p[1]; return foo(p[1]); }`
+    // with `double foo(double)`. The stored load still reaches V0 at the
+    // unprototyped call, so the forwarded D0 stays ambiguous (this was
+    // wrongly expected to resolve to a GP return).
     const uint32_t prog_c3_copy[] = {
         0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
         0xFD400400u,  // 1: ldr d0, [x0, #8]
@@ -6123,9 +6128,25 @@ static void test_c2_c3_agiw_regressions() {
         0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
         enc_ret(),    // 5: ret
     };
-    Built b_c3_pos;
-    build_unproto(b_c3_pos, prog_c3_copy,
+    Built b_c3_neg3;
+    build_unproto(b_c3_neg3, prog_c3_copy,
                   sizeof(prog_c3_copy) / sizeof(prog_c3_copy[0]), true);
+    CHECK(b_c3_neg3.fn.ret_abi_ambiguous && !b_c3_neg3.fn.ret_is_fp);
+
+    // [POS-C3] The same copy through d16, which is not an argument register:
+    // the load never reaches V0-V7 at the call, so the plain forward keeps
+    // the single-path GP resolution.
+    const uint32_t prog_c3_copy_d16[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0xFD400410u,  // 1: ldr d16, [x0, #8]
+        0xFD000430u,  // 2: str d16, [x1, #8]
+        enc_bl(16),   // 3: bl foo
+        0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
+        enc_ret(),    // 5: ret
+    };
+    Built b_c3_pos;
+    build_unproto(b_c3_pos, prog_c3_copy_d16,
+                  sizeof(prog_c3_copy_d16) / sizeof(prog_c3_copy_d16[0]), true);
     CHECK(!b_c3_pos.fn.ret_abi_ambiguous && !b_c3_pos.fn.ret_is_fp);
 
     // [NEG-C3-1] `ldr d0` used by both store and FP arithmetic -> genuine FP arg, fail closed.

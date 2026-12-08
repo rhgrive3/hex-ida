@@ -6715,6 +6715,46 @@ HexStatus build_arm64_ssa(
                   if (matches_load(v)) known_fp_arg = true;
                 })) {
               if (known_fp_arg) return false;
+              continue;
+            }
+            // Guard (PR #10016 review thread 4848150430, regression
+            // test_ir_ssa_call_abi_native test_c2_c3_agiw_regressions
+            // [NEG-C3-3]): a store does not consume D0. In
+            // `ldr d0, [x0, #8]; str d0, [x1, #8]; bl foo; ret` an
+            // unprototyped foo may be `double foo(double)` taking the load
+            // and returning in D0, so the load is still an FP argument
+            // candidate wherever it reaches V0-V7 (directly or through a
+            // PHI) at a call with no known prototype.
+            if (snap_by_inst && snap_by_inst[ui] != 0u) {
+              const SsaCallRegSnapshot& sn = out->call_snaps[snap_by_inst[ui] - 1u];
+              for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) {
+                uint32_t walk[64] = {sn.vec[r]};
+                uint32_t cnt = 1u;
+                for (uint32_t j = 0u; j < cnt; ++j) {
+                  uint32_t v = walk[j];
+                  for (uint32_t hop = 0u; v < out->num_insts && hop < 64u; ++hop) {
+                    if (v == load_id) return false;
+                    if (out->insts[v].op != OP_COPY) break;
+                    v = out->insts[v].src0;
+                  }
+                  if (v >= out->num_insts || out->insts[v].op != OP_PHI) continue;
+                  const IrInst& ph = out->insts[v];
+                  if (!out->phi_args || ph.phi_off > out->num_phi_args ||
+                      ph.phi_cnt > out->num_phi_args - ph.phi_off) {
+                    return false;
+                  }
+                  for (uint32_t k = 0u; k < ph.phi_cnt; ++k) {
+                    const uint32_t av = out->phi_args[ph.phi_off + k].val;
+                    uint32_t seen = 0u;
+                    while (seen < cnt && walk[seen] != av) ++seen;
+                    if (seen < cnt) continue;
+                    if (cnt == 64u) return false;
+                    walk[cnt++] = av;
+                  }
+                }
+              }
+            } else {
+              return false;
             }
             continue;
           }
