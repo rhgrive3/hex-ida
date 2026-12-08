@@ -159,6 +159,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ci/registry-wasm-projection.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ci/scpa-integration-ownership.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"
