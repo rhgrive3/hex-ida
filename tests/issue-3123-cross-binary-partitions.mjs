@@ -43,7 +43,28 @@ for(const target of TARGETS){
 for(const target of targets) for(const partition of rawPartitions){
   assert.ok(plan.includes(`path: accuracy-part-${target}-${partition}.json\n          key: \${{ fromJSON(steps.keys.outputs.keys)['${target}-${partition}'] }}`),`plan must restore ${target}-${partition} by its exact key`);
 }
-assert.doesNotMatch(workflow,/restore-keys:/,'result and oracle caches are exact-key only');
+// Compiler-object cache fallbacks are not measurement-result or oracle fallbacks.
+const compilerCacheSteps = new Map([
+  ['Restore read-only WASM compiler cache', /actions\/cache\/restore@(?:v4|[a-f0-9]{40})/],
+  ['Restore & warm WASM compiler cache (main)', /actions\/cache@(?:v4|[a-f0-9]{40})/],
+]);
+const compilerCachePath = 'path: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache';
+const compilerCachePrefix = 'hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-';
+const planSteps = new Set(plan.split(/(?=^      - )/m));
+const nonCompilerSteps = workflow.split(/(?=^      - )/m).filter((step) => {
+  const name = /^      - name: ([^\n]+)\n/.exec(step)?.[1];
+  if (!compilerCacheSteps.has(name) || !planSteps.has(step)) return true;
+  const action = /^        uses: (\S+)$/m.exec(step)?.[1];
+  const options = [...step.matchAll(/^          ([a-z-]+): (.*)$/gm)].map((match) => match[1]);
+  if (!action || !new RegExp(`^${compilerCacheSteps.get(name).source}$`).test(action)
+      || !step.includes(`\n          ${compilerCachePath}\n`)
+      || !step.includes(`\n          key: ${compilerCachePrefix}`)
+      || !step.endsWith(`\n          restore-keys: |\n            ${compilerCachePrefix}\n`)
+      || options.join(',') !== 'path,key,restore-keys') return true;
+  return false;
+});
+assert.doesNotMatch(nonCompilerSteps.join(''),/restore-keys\s*:/,
+  'result and oracle caches are exact-key only; only the two digest-scoped WASM compiler caches may fall back');
 assert.match(plan,/Validate restored results[\s\S]*accuracy-result-validate\.mjs[\s\S]*rm -f "\$file"/,'invalid restored results are discarded and re-measured, never trusted');
 assert.match(plan,/node scripts\/accuracy-plan\.mjs matrix --dir \./);
 assert.match(plan,/Build and fingerprint exact source WASM[\s\S]*node scripts\/build-wasm\.mjs[\s\S]*sha256sum wasm\/hex_engine\.wasm js\/core\/hex-engine-wasm\.js[\s\S]*Compute exact partition result keys/,'cache identity must bind the rebuilt engine before restoring results');
@@ -51,6 +72,11 @@ assert.match(measure,/Download exact source WASM projection[\s\S]*Verify exact s
 assert.match(aggregate,/Verify source projection proof[\s\S]*Validate all 24 raw partition results/);
 assert.ok(matchesTrigger('cpp/src/decompiler/ir/ir_c_backend.cpp',accuracyTriggerPatterns()),'native source changes require accuracy');
 assert.ok(matchesTrigger('third_party/example.cpp',accuracyTriggerPatterns()),'vendor source changes require accuracy');
+for (const helper of ['tools/ci/compiler-cache.mjs', 'tools/ci/wasm-inventory.mjs']) {
+  assert.ok(matchesTrigger(helper, accuracyTriggerPatterns()), `${helper} changes require accuracy`);
+}
+assert.ok(!matchesTrigger('tools/ci/local-quality-cache.mjs', accuracyTriggerPatterns()),
+  'unrelated CI helpers must not trigger accuracy');
 const keys=resultKeys();
 assert.equal(Object.keys(keys).length,24);
 assert.equal(new Set(Object.values(keys)).size,24);

@@ -11,9 +11,9 @@ Per `docs/work-orders/WO2_REPO_INTEGRITY.md` (§4.6 & §7), GitHub branch protec
    - Enable **Require branches to be up to date before merging** (exact-head verification).
    - Required status checks:
      - `fast` (`PR fast gate` — includes `G-REGISTERED`, `G-STRENGTH`, `G-ORDER`, `G-EVIDENCE`, `G-GENERATED`, `G-SILENT`, `runtime-size-gate`)
-     - `registry pr-fast (1/4)` … `registry pr-fast (4/4)` (`pr-fast-gate.yml` — runs the `pr-fast` lane of `tests/registry/*.json`; known-failing entries fail once their deadline passes)
-     - `registry pr-full (1/4)` … `registry pr-full (4/4)` (`test-registry.yml` — runs the `pr-full` lane)
-     - `C++ Native Tests` (`cpp-native-tests.yml` — includes ASan+UBSan)
+     - `registry pr-fast (1/3)` … `registry pr-fast (3/3)` (`pr-fast-gate.yml` — runs the `pr-fast` lane of `tests/registry/*.json`; known-failing entries fail once their deadline passes)
+     - `registry pr-full` (`test-registry.yml` — runs the `pr-full` lane)
+     - `Run C++20 native unit tests` (`cpp-native-tests.yml` — includes ASan+UBSan)
      - `invariant-gates` (`invariant-gates.yml` — once Stage A/WO-1/WO-3/WO-4/WO-5 regressions are green)
      - `browser-matrix` (`ui-regression.yml` — Chromium + WebKit)
      - `userscript` & `embed-browser` (`userscript-host.yml`)
@@ -21,3 +21,5 @@ Per `docs/work-orders/WO2_REPO_INTEGRITY.md` (§4.6 & §7), GitHub branch protec
 3. **Restrict direct pushes & force pushes**
    - Block force pushes and branch deletions on `main`.
    - Generated outputs (`wasm/hex_engine.wasm`, `js/core/hex-engine-wasm.js`, `userscript/*`, `MANIFEST.json`) enter `main` exclusively via `generated-train`-labeled PRs.
+
+When changing shard counts, verify the active ruleset against the reported check names before merging; do not remove required coverage or disable conversation resolution.
