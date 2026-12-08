@@ -155,6 +155,11 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
   const canonicalMetadata = Reflect.ownKeys(rows)
     .filter(key => key !== 'length' && !(typeof key === 'string' && /^\d+$/.test(key)))
     .map(key => ({ key, descriptor:Object.getOwnPropertyDescriptor(rows, key) }));
+  // A canonical scan that finished during the reads now covers every region.
+  // Use the same publication snapshot as the rows and metadata, not the live
+  // array during ranking. Keep failed-read counters for supplemental diagnostics.
+  const canonicalComplete = canonicalMetadata.some(({ key, descriptor }) =>
+    key === 'complete' && descriptor?.value === true);
   const recorded = new Set(canonicalRows.map(row => `${row.addr}:${row.text}`));
   for (const [index, { target, left, end, right, length, windowStart, bytes }] of windows.entries()) {
     if (index > 0) await yieldTask();
@@ -209,7 +214,7 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
   }
   Object.defineProperty(result, 'queryCoverage', { value:Object.freeze({
     examinedBytes, matches:ranked.length, hitsCapped, readFailures,
-    uncoveredIntervals: Object.freeze(uncoveredIntervals),
+    uncoveredIntervals: Object.freeze(canonicalComplete ? [] : uncoveredIntervals),
     budgetReached:targets.some(target => target.pos < target.size),
     readBudgetExhausted:remainingReads === 0,
   }), enumerable:false });

@@ -642,3 +642,33 @@ test('file-backed cache compacts unique sparse backing ranges but keeps dense bu
   const dense = new Uint8Array(64);
   assert.strictEqual(compactFileBackedProjection({codeBytes:dense}, false).codeBytes, dense);
 });
+
+
+test('canonical completion during failed supplemental reads removes stale I/O gaps', async () => {
+  const map = region(0x4000n, 0x200n, 128n, '.rodata');
+  const { completenessFor } = __investigationInternalsForTests;
+  const program = { graphCompleteness:{ complete:false } };
+  for (const finishCanonical of [false, true]) {
+    const rows = Object.assign([], { complete:false, truncationReason:'input-budget' });
+    let reads = 0;
+    const out = await searchInvestigationStrings({
+      goal:literalGoal, rows, regions:[map], checkCurrent() {},
+      read:async () => {
+        if (++reads === 2 && finishCanonical) {
+          rows.push({ addr:map.vmAddr + 16n, text:'spectral envelope' });
+          rows.complete = true;
+          rows.truncationReason = null;
+        }
+        throw new Error('supplemental read failed');
+      },
+    });
+    assert.equal(reads, 2);
+    assert.equal(out.queryCoverage.readFailures, 2, 'retain supplemental diagnostics');
+    assert.equal(out.queryCoverage.uncoveredIntervals.length, finishCanonical ? 0 : 1);
+    assert.equal(out.complete, finishCanonical);
+    assert.deepEqual(completenessFor({ strings:out, program, goal:literalGoal }).reasons,
+      finishCanonical ? ['program-partial'] : ['input-budget', 'strings-read-failed', 'program-partial']);
+    assert.equal(out.length, finishCanonical ? 1 : 0);
+    assert.equal(Object.hasOwn(rows, 'queryCoverage'), false);
+  }
+});
