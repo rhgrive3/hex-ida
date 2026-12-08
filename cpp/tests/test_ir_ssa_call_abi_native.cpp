@@ -6300,7 +6300,95 @@ static void test_scalar_neon_fp_arg_keeps_forward_ambiguous() {
   }
 }
 
+// PR #10016 adversarial review round 4. gcc -O2 for `struct P { double x, y; }
+// f(const double *a, long n)` accumulating `p.x += a[i]; p.y += a[i] * a[i];`
+// keeps p.y in d1 (`fmadd d1, d2, d2, d1`), whose only consumer is its own
+// loop PHI. It is the HFA's second piece, returned in D1 and unused
+// otherwise, so the return must stay ambiguous; `double f` dropped p.y. The
+// control stores the accumulator each iteration (`str d1, [x2]`), a real
+// sink, and keeps the scalar double return.
+static void test_self_loop_fp_accumulator_is_hfa_piece() {
+  const uint32_t prog_self_loop[] = {
+      0x2F00E401u,  // 0: movi d1, #0
+      0xF100003Fu,  // 1: cmp x1, #0
+      0x5400012Du,  // 2: b.le -> 11
+      0x1E604020u,  // 3: fmov d0, d1
+      0x8B010C01u,  // 4: add x1, x0, x1, lsl #3
+      0xFC408402u,  // 5: ldr d2, [x0], #8
+      0x1F420441u,  // 6: fmadd d1, d2, d2, d1
+      0x1E622800u,  // 7: fadd d0, d0, d2
+      0xEB01001Fu,  // 8: cmp x0, x1
+      0x54FFFF81u,  // 9: b.ne -> 5
+      enc_ret(),    // 10: ret
+      0x1E604020u,  // 11: fmov d0, d1
+      enc_ret(),    // 12: ret
+  };
+  Built b_self;
+  build_unproto(b_self, prog_self_loop, sizeof(prog_self_loop) / sizeof(prog_self_loop[0]), true);
+  CHECK(b_self.fn.ret_abi_ambiguous && !b_self.fn.ret_is_fp);
+
+  const uint32_t prog_stored[] = {
+      0x2F00E401u,  // 0: movi d1, #0
+      0xF100003Fu,  // 1: cmp x1, #0
+      0x5400014Du,  // 2: b.le -> 12
+      0x1E604020u,  // 3: fmov d0, d1
+      0x8B010C01u,  // 4: add x1, x0, x1, lsl #3
+      0xFC408402u,  // 5: ldr d2, [x0], #8
+      0x1F420441u,  // 6: fmadd d1, d2, d2, d1
+      0xFD000041u,  // 7: str d1, [x2]
+      0x1E622800u,  // 8: fadd d0, d0, d2
+      0xEB01001Fu,  // 9: cmp x0, x1
+      0x54FFFF61u,  // 10: b.ne -> 5
+      enc_ret(),    // 11: ret
+      0x1E604020u,  // 12: fmov d0, d1
+      enc_ret(),    // 13: ret
+  };
+  Built b_stored;
+  build_unproto(b_stored, prog_stored, sizeof(prog_stored) / sizeof(prog_stored[0]), true);
+  CHECK(!b_stored.fn.ret_abi_ambiguous && b_stored.fn.has_ret_val && b_stored.fn.ret_is_fp &&
+        b_stored.fn.ret_width == 64u);
+}
+
+// PR #10016 adversarial review round 4. Under Swift a function can return
+// X0 and D0 together, so another argument moved into X0 is a written GP
+// result next to the local FP value and the return is ambiguous: Swift
+// `(n, a + b) -> (Int, Double)` compiles to `fadd d0, d0, d1; mov x0, x1;
+// ret` and was published as `double f` dropping n. Controls with the entry
+// X0 untouched keep the scalar double return.
+static void test_swift_moved_param_x0_is_written() {
+  auto build_swift = [](Built& b, const uint32_t* words, uint32_t n) {
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    b.fn = SsaFunction{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.darwin_abi = true;
+    opts.is_swift_abi = true;
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, words, n, kBase, &opts, &b.fn) == HEX_OK);
+  };
+  const uint32_t moved_x1[] = {0x1E612800u /* fadd d0, d0, d1 */, 0xAA0103E0u /* mov x0, x1 */,
+                               enc_ret()};
+  const uint32_t load_moved_x1[] = {0xFD400000u /* ldr d0, [x0] */, 0xAA0103E0u /* mov x0, x1 */,
+                                    enc_ret()};
+  const uint32_t moved_self[] = {0x1E612800u /* fadd d0, d0, d1 */, 0xAA1403E0u /* mov x0, x20 */,
+                                 enc_ret()};
+  for (const uint32_t* prog : {moved_x1, load_moved_x1, moved_self}) {
+    Built b;
+    build_swift(b, prog, 3u);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+  const uint32_t untouched[] = {0x1E612800u /* fadd d0, d0, d1 */, enc_ret()};
+  const uint32_t load_untouched[] = {0xFD400000u /* ldr d0, [x0] */, enc_ret()};
+  for (const uint32_t* prog : {untouched, load_untouched}) {
+    Built b;
+    build_swift(b, prog, 2u);
+    CHECK(!b.fn.ret_abi_ambiguous && b.fn.has_ret_val && b.fn.ret_is_fp && b.fn.ret_width == 64u);
+  }
+}
+
 int main() {
+  test_swift_moved_param_x0_is_written();
+  test_self_loop_fp_accumulator_is_hfa_piece();
   test_scalar_neon_fp_arg_keeps_forward_ambiguous();
   test_entry_sp_narrowing_offsets();
   test_dynamic_sp_relative_offsets();

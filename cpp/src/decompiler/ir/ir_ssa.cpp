@@ -6021,11 +6021,89 @@ HexStatus build_arm64_ssa(
         }
       }
     }
+    // Guard (PR #10016 adversarial review round 4, regression
+    // test_ir_ssa_call_abi_native test_self_loop_fp_accumulator_is_hfa_piece):
+    // an HFA piece counts as used only if it reaches a real sink (store,
+    // call, atomic, system op, a terminator, or the X0/D0 return), traced
+    // backward from the sinks. `struct P { double x, y; } f(const double *a, long n)`
+    // accumulating `p.y += a[i] * a[i]` in d1 (`fmadd d1, d2, d2, d1`) feeds
+    // only its own loop PHI; operand-use marks made the cycle look consumed,
+    // and `double f` dropped p.y.
+    uint32_t* hfa_sink_live =
+        hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
+    uint32_t* hfa_live_work = arena.alloc<uint32_t>(out->num_insts > 0u ? out->num_insts : 1u);
+    if (!hfa_sink_live || !hfa_live_work) return HEX_ERR_OOM;
+    {
+      uint32_t lw_head = 0u, lw_tail = 0u;
+      auto push_live = [&](uint32_t id) {
+        if (id >= out->num_insts) return;
+        if ((hfa_sink_live[id >> 5u] >> (id & 31u)) & 1u) return;
+        hfa_sink_live[id >> 5u] |= 1u << (id & 31u);
+        hfa_live_work[lw_tail++] = id;
+      };
+      for (uint32_t i = 0u; i < out->num_insts; ++i) {
+        const IrInst& ins = out->insts[i];
+        if (!out->cfg.reachable_mask[ins.block] || ins.op == OP_NOP) continue;
+        const bool is_neon_store = (ins.op == OP_NEON_INTRINSIC &&
+            (ins.subop == 0xFEu || ins.subop == IR_NEON_ST_LANE || ins.subop == IR_NEON_ST_STRUCT_REG));
+        if (ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_RMW ||
+            ins.op == OP_ATOMIC_CAS || ins.op == OP_SYS_INTRINSIC || is_neon_store ||
+            ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) {
+          push_live(i);
+        }
+      }
+      for (uint32_t b = 0u; b < nb; ++b) {
+        if (!out->cfg.reachable_mask[b]) continue;
+        if (out->terms[b].val != kNoVal) push_live(out->terms[b].val);
+        // The X0 and D0 returns are sinks too (a piece used to compute the
+        // returned D0 is consumed); only V1-V3 at the RET are not.
+        if (out->terms[b].op == TERM_RET) push_live(ret_vec[b]);
+      }
+      while (lw_head < lw_tail) {
+        const uint32_t id = hfa_live_work[lw_head++];
+        const IrInst& ins = out->insts[id];
+        if (!out->cfg.reachable_mask[ins.block]) continue;
+        if (ins.op == OP_CALL_CLOBBER) {
+          if (ins.subop == CLOBBER_KEEP_LO64) push_live(ins.src1);
+          continue;
+        }
+        if (ins.op == OP_PHI) {
+          if (out->phi_args && ins.phi_off <= out->num_phi_args &&
+              ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
+            for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+              push_live(out->phi_args[ins.phi_off + k].val);
+            }
+          }
+          continue;
+        }
+        push_live(ins.src0);
+        push_live(ins.src1);
+        push_live(ins.src2);
+        if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
+          push_live(static_cast<uint32_t>(ins.imm));
+        }
+        if ((ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) && out->call_args &&
+            ins.call_arg_off <= out->num_call_args &&
+            ins.call_arg_cnt <= out->num_call_args - ins.call_arg_off) {
+          for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+            push_live(out->call_args[ins.call_arg_off + k]);
+          }
+        }
+        // Register snapshots of calls whose prototype is unknown may read
+        // any argument register; keep their values live.
+        if ((ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) &&
+            snap_by_inst && snap_by_inst[id] != 0u) {
+          const SsaCallRegSnapshot& sn = out->call_snaps[snap_by_inst[id] - 1u];
+          for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) push_live(sn.gp[r]);
+          for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) push_live(sn.vec[r]);
+        }
+      }
+    }
     // BUG-5: detect a locally computed, unused FP/VEC value in v1..v3 reaching
     // TERM_RET alongside a scalar v0 return (e.g. 2/3/4-element HFA).
     auto has_unused_local_hfa_hi_piece = [&](uint32_t root, uint8_t expected_fp_width) -> bool {
       if (root == kNoVal || root >= out->num_insts) return false;
-      if (((non_ret_used_thru_phi[root >> 5u] >> (root & 31u)) & 1u) != 0u) {
+      if (((hfa_sink_live[root >> 5u] >> (root & 31u)) & 1u) != 0u) {
         return false;
       }
       uint32_t walk[128] = {root};
@@ -6033,7 +6111,7 @@ HexStatus build_arm64_ssa(
       for (uint32_t j = 0u; j < count; ++j) {
         const uint32_t id = walk[j];
         if (id == kNoVal || id >= out->num_insts) continue;
-        if (((non_ret_used_thru_phi[id >> 5u] >> (id & 31u)) & 1u) != 0u) {
+        if (((hfa_sink_live[id >> 5u] >> (id & 31u)) & 1u) != 0u) {
           continue;
         }
         const IrInst& ins = out->insts[id];
@@ -7689,9 +7767,19 @@ HexStatus build_arm64_ssa(
         // Swift may return both X0 and D0. Without a declaration, a local
         // scalar FP computation alongside a written GP result is ambiguous,
         // even when X0 was also used as a pointer or conversion input.
+        // Guard (PR #10016 adversarial review round 4, regression
+        // test_ir_ssa_call_abi_native test_swift_moved_param_x0_is_written):
+        // another argument moved into X0 (`mov x0, x1` or `mov x0, x20`) is
+        // a written result, as in Swift `(n, a + b) -> (Int, Double)`
+        // compiled to `fadd d0, d0, d1; mov x0, x1; ret`. Treating it as an
+        // untouched X0 published `double f` and dropped n. Only the entry
+        // X0 itself is unwritten here.
+        const bool swift_x0_moved_param =
+            x0_id < out->num_insts && out->insts[x0_id].op == OP_PARAM &&
+            !(out->insts[x0_id].reg_class == REG_CLASS_GP && out->insts[x0_id].imm == 0u);
         if (eff_opts.is_swift_abi &&
             eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE &&
-            !is_unwritten && ret_vec[b] < out->num_insts) {
+            (!is_unwritten || swift_x0_moved_param) && ret_vec[b] < out->num_insts) {
           const uint32_t fp = ret_vec[b];
           const IrInst& f = out->insts[fp];
           if (f.reg_class == REG_CLASS_VEC && f.op != OP_PARAM &&
