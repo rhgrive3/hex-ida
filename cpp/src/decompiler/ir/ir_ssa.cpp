@@ -78,6 +78,17 @@ static inline bool is_cond_branch_kind(DecKind k) {
 
 static inline bool insn_writes_gp_reg_listed(const DecInsn& d, uint8_t reg) {
   if (reg >= 31u) return false;
+  // FP/SIMD-to-GP transfers and conversions set DEC_FLAG_FP_SIMD yet overwrite GP rd.
+  if (d.kind == DEC_FP_MOV && d.subop == FP_MOV_TO_GP) return d.rd == reg;
+  if (d.kind == DEC_FP_CVT_INT) {
+    if (d.subop == FP_SCVTF || d.subop == FP_UCVTF || d.subop >= FP_SCVTF_VEC) {
+      return false;
+    }
+    return d.rd == reg;
+  }
+  if (d.kind == DEC_SIMD_UMOV || d.kind == DEC_SIMD_SMOV) {
+    return d.rd == reg;
+  }
   if ((d.flags & DEC_FLAG_FP_SIMD) != 0u) return false;
   switch (d.kind) {
     case DEC_ADD_IMM:
@@ -175,6 +186,8 @@ static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
     case DEC_ATOMIC_CAS:
       // Loaded value, pair register, and status/compare register.
       return d.rd == reg || d.rm == reg || d.ra == reg;
+    case DEC_FP_CVT_INT:
+      return insn_writes_gp_reg_listed(d, reg);
     default:
       // Listed GP writers, plus any other instruction that names this register
       // as its destination (FMOV X8,D0; UMOV; SMOV; FCVTZS; ADC; PAC...).
@@ -5624,88 +5637,138 @@ HexStatus build_arm64_ssa(
     // void routine; do not infer a return from that ambiguous register residue.
     hex::ArenaScope ret_scope(arena);
     const size_t ret_words = (static_cast<size_t>(out->num_insts) + 31u) / 32u;
-    uint32_t* non_ret_used = any_x0_written
-        ? hex::arena_alloc_zeroed<uint32_t>(arena, ret_words)
-        : nullptr;
-    uint32_t* flag_used = any_x0_written
-        ? hex::arena_alloc_zeroed<uint32_t>(arena, ret_words)
-        : nullptr;
-    uint32_t* non_flag_used = any_x0_written
-        ? hex::arena_alloc_zeroed<uint32_t>(arena, ret_words)
-        : nullptr;
-    bool try_fp_ret = !any_x0_written;
-    if (any_x0_written && (!non_ret_used || !flag_used || !non_flag_used)) return HEX_ERR_OOM;
-    if (any_x0_written && non_ret_used && flag_used && non_flag_used) {
-      // Known fixed prototypes define the actual call inputs. Legacy inline
-      // x0..x2 placeholders must not create spurious GP return evidence.
-      uint32_t* snap_by_inst = nullptr;
-      if (out->call_arg_roots_v2 && out->call_snaps && out->num_call_snaps > 0u) {
-        snap_by_inst = hex::arena_alloc_zeroed<uint32_t>(arena, out->num_insts);
-        if (!snap_by_inst) return HEX_ERR_OOM;
-        for (uint32_t c = 0u; c < out->num_call_snaps; ++c) {
-          const uint32_t id = out->call_snaps[c].call_inst;
-          if (id < out->num_insts) snap_by_inst[id] = c + 1u;
-        }
+    uint32_t* non_ret_used = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
+    uint32_t* flag_used = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
+    uint32_t* non_flag_used = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
+    if (!non_ret_used || !flag_used || !non_flag_used) return HEX_ERR_OOM;
+    // Known fixed prototypes define the actual call inputs. Legacy inline
+    // x0..x2 placeholders must not create spurious GP return evidence.
+    uint32_t* snap_by_inst = nullptr;
+    if (out->call_arg_roots_v2 && out->call_snaps && out->num_call_snaps > 0u) {
+      snap_by_inst = hex::arena_alloc_zeroed<uint32_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+      if (!snap_by_inst) return HEX_ERR_OOM;
+      for (uint32_t c = 0u; c < out->num_call_snaps; ++c) {
+        const uint32_t id = out->call_snaps[c].call_inst;
+        if (id < out->num_insts) snap_by_inst[id] = c + 1u;
       }
-      auto visit_known_call_inputs = [&](uint32_t id, auto&& visit) -> bool {
-        if (!snap_by_inst || id >= out->num_insts || snap_by_inst[id] == 0u) return false;
-        const IrInst& ci = out->insts[id];
-        if (ci.op != OP_CALL && ci.op != OP_ICALL && ci.op != OP_TAILCALL) return false;
-        const bool indirect = ci.op == OP_ICALL || (ci.op == OP_TAILCALL && ci.subop == 1u);
-        SsaBuildOptions::SsaCallArgRootInfo info{};
-        if (!out->call_arg_roots_v2(out->call_arg_roots_user, id,
-                                   indirect ? 0ULL : ci.imm, &info) ||
-            !info.proto_known || info.is_variadic) return false;
-        const SsaCallRegSnapshot& snap = out->call_snaps[snap_by_inst[id] - 1u];
-        if (indirect) visit(ci.src0);
-        for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r)
-          if ((info.reg_mask & (1ULL << r)) != 0ULL) visit(snap.gp[r]);
-        for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r)
-          if ((info.reg_mask & (1ULL << (SsaBuildOptions::kCallArgRootVecShift + r))) != 0ULL)
-            visit(snap.vec[r]);
-        return true;
+    }
+    auto visit_known_call_inputs = [&](uint32_t id, auto&& visit) -> bool {
+      if (!snap_by_inst || id >= out->num_insts || snap_by_inst[id] == 0u) return false;
+      const IrInst& ci = out->insts[id];
+      if (ci.op != OP_CALL && ci.op != OP_ICALL && ci.op != OP_TAILCALL) return false;
+      const bool indirect = ci.op == OP_ICALL || (ci.op == OP_TAILCALL && ci.subop == 1u);
+      SsaBuildOptions::SsaCallArgRootInfo info{};
+      if (!out->call_arg_roots_v2(out->call_arg_roots_user, id,
+                                 indirect ? 0ULL : ci.imm, &info) ||
+          !info.proto_known || info.is_variadic) return false;
+      const SsaCallRegSnapshot& snap = out->call_snaps[snap_by_inst[id] - 1u];
+      if (indirect) visit(ci.src0);
+      for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r)
+        if ((info.reg_mask & (1ULL << r)) != 0ULL) visit(snap.gp[r]);
+      for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r)
+        if ((info.reg_mask & (1ULL << (SsaBuildOptions::kCallArgRootVecShift + r))) != 0ULL)
+          visit(snap.vec[r]);
+      return true;
+    };
+    auto mark_bitset = [&](uint32_t* bs, uint32_t id) {
+      for (uint32_t hop = 0u; id < out->num_insts && hop < 64u; ++hop) {
+        bs[id >> 5u] |= 1u << (id & 31u);
+        if (out->insts[id].op != OP_COPY) break;
+        id = out->insts[id].src0;
+      }
+    };
+    for (uint32_t i = 0u; i < out->num_insts; ++i) {
+      const IrInst& ins = out->insts[i];
+      if (!out->cfg.reachable_mask[ins.block] || ins.op == OP_PHI) continue;
+      const bool is_flag_cmp = (ins.op == OP_FLAG_SUB || ins.op == OP_FLAG_ADD ||
+                                ins.op == OP_FLAG_TST || ins.op == OP_FLAG_CCMP ||
+                                ins.op == OP_FP_CMP);
+      auto mark_op = [&](uint32_t id) {
+        if (id == kNoVal) return;
+        mark_bitset(non_ret_used, id);
+        mark_bitset(is_flag_cmp ? flag_used : non_flag_used, id);
       };
-      auto mark_bitset = [&](uint32_t* bs, uint32_t id) {
-        for (uint32_t hop = 0u; id < out->num_insts && hop < 64u; ++hop) {
-          bs[id >> 5u] |= 1u << (id & 31u);
-          if (out->insts[id].op != OP_COPY) break;
-          id = out->insts[id].src0;
-        }
-      };
-      for (uint32_t i = 0u; i < out->num_insts; ++i) {
-        const IrInst& ins = out->insts[i];
-        if (!out->cfg.reachable_mask[ins.block] || ins.op == OP_PHI) continue;
-        const bool is_flag_cmp = (ins.op == OP_FLAG_SUB || ins.op == OP_FLAG_ADD ||
-                                  ins.op == OP_FLAG_TST || ins.op == OP_FLAG_CCMP ||
-                                  ins.op == OP_FP_CMP);
-        auto mark_op = [&](uint32_t id) {
-          if (id == kNoVal) return;
-          mark_bitset(non_ret_used, id);
-          mark_bitset(is_flag_cmp ? flag_used : non_flag_used, id);
-        };
-        if (visit_known_call_inputs(i, mark_op)) continue;
-        mark_op(ins.src0);
-        mark_op(ins.src1);
-        mark_op(ins.src2);
-        if ((ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) && out->call_args) {
-          for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
-            const uint32_t a = ins.call_arg_off + k;
-            if (a < out->num_call_args) {
-              mark_bitset(non_ret_used, out->call_args[a]);
-              mark_bitset(non_flag_used, out->call_args[a]);
-            }
+      if (visit_known_call_inputs(i, mark_op)) continue;
+      mark_op(ins.src0);
+      mark_op(ins.src1);
+      mark_op(ins.src2);
+      if ((ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL) && out->call_args) {
+        for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+          const uint32_t a = ins.call_arg_off + k;
+          if (a < out->num_call_args) {
+            mark_bitset(non_ret_used, out->call_args[a]);
+            mark_bitset(non_flag_used, out->call_args[a]);
           }
         }
       }
-      for (uint32_t b = 0u; b < nb; ++b) {
-        if (!out->cfg.reachable_mask[b]) continue;
-        if ((out->terms[b].op == TERM_COND_ZERO || out->terms[b].op == TERM_COND_BIT) &&
-            out->terms[b].val != kNoVal) {
-          // Branch-on-zero/bit-test consumes x0 as a real tested value, never as a flag-only compare.
-          mark_bitset(non_ret_used, out->terms[b].val);
-          mark_bitset(non_flag_used, out->terms[b].val);
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (!out->cfg.reachable_mask[b]) continue;
+      if ((out->terms[b].op == TERM_COND_ZERO || out->terms[b].op == TERM_COND_BIT) &&
+          out->terms[b].val != kNoVal) {
+        // Branch-on-zero/bit-test consumes x0 as a real tested value, never as a flag-only compare.
+        mark_bitset(non_ret_used, out->terms[b].val);
+        mark_bitset(non_flag_used, out->terms[b].val);
+      }
+    }
+    // BUG-5: detect a locally computed, unused FP/VEC value in v1..v3 reaching
+    // TERM_RET alongside a scalar v0 return (e.g. 2/3/4-element HFA).
+    auto has_unused_local_hfa_hi_piece = [&](uint32_t root, uint8_t expected_fp_width) -> bool {
+      if (root == kNoVal || root >= out->num_insts) return false;
+      if ((((non_ret_used[root >> 5u] | flag_used[root >> 5u]) >> (root & 31u)) & 1u) != 0u) {
+        return false;
+      }
+      uint32_t walk[128] = {root};
+      uint32_t count = 1u;
+      for (uint32_t j = 0u; j < count; ++j) {
+        const uint32_t id = walk[j];
+        if (id == kNoVal || id >= out->num_insts) continue;
+        if ((((non_ret_used[id >> 5u] | flag_used[id >> 5u]) >> (id & 31u)) & 1u) != 0u) {
+          continue;
+        }
+        const IrInst& ins = out->insts[id];
+        if (ins.op == OP_PARAM || ins.op == OP_CALL_CLOBBER) continue;
+        if (ins.op == OP_COPY) {
+          uint32_t seen = 0u;
+          while (seen < count && walk[seen] != ins.src0) ++seen;
+          if (seen == count) {
+            if (count == 128u) return true;
+            walk[count++] = ins.src0;
+          }
+          continue;
+        }
+        if (ins.op == OP_PHI) {
+          if (!out->phi_args || ins.phi_cnt == 0u ||
+              ins.phi_off > out->num_phi_args ||
+              ins.phi_cnt > out->num_phi_args - ins.phi_off) {
+            return true;
+          }
+          for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+            const PhiArg& arm = out->phi_args[ins.phi_off + k];
+            if (arm.pred_blk >= nb) return true;
+            if (!out->cfg.reachable_mask[arm.pred_blk]) continue;
+            const uint32_t pv = arm.val;
+            uint32_t seen = 0u;
+            while (seen < count && walk[seen] != pv) ++seen;
+            if (seen == count) {
+              if (count == 128u) return true;
+              walk[count++] = pv;
+            }
+          }
+          continue;
+        }
+        if (ins.reg_class == REG_CLASS_VEC) {
+          const bool matching_scalar_fp =
+              (ins.vec_subview == VEC_SUB_S || ins.vec_subview == VEC_SUB_D) &&
+              (ins.width == 32u || ins.width == 64u) &&
+              (expected_fp_width == 0u || ins.width == expected_fp_width);
+          if (matching_scalar_fp || ins.width == 128u) return true;
         }
       }
+      return false;
+    };
+    bool try_fp_ret = !any_x0_written;
+    if (any_x0_written) {
       auto is_scalar_fp_compute = [](IrOp op) -> bool {
         switch (op) {
           case OP_FP_ADD:
@@ -5726,46 +5789,66 @@ HexStatus build_arm64_ssa(
             return false;
         }
       };
-      // True iff every reachable use of GP value `id` transfers (and, when
-      // `allow_cvt` is true, converts via ucvtf/scvtf) it into the FP/SIMD bank
-      // and `id` has no call-arg, non-RET terminator, or other-PHI uses.
-      // Skips OP_CALL_CLOBBER metadata links. When `live_non_ret_bs` is provided,
-      // also requires that no transfer/conversion user has a live non-RET consumer.
+      // Precompute O(N) per-instruction FP-transfer usage summary so
+      // `is_gp_only_for_fp_transfer` runs in O(1) instead of O(N) per query.
+      constexpr uint8_t kXferHasFmov = 1u << 0u;
+      constexpr uint8_t kXferHasCvt = 1u << 1u;
+      constexpr uint8_t kXferBadUse = 1u << 2u;
+      constexpr uint8_t kXferMultiPhi = 1u << 3u;
+      const uint32_t xfer_n = out->num_insts > 0u ? out->num_insts : 1u;
+      uint8_t* gp_xfer_flags = hex::arena_alloc_zeroed<uint8_t>(arena, xfer_n);
+      uint32_t* gp_xfer_phi_owner = arena.alloc<uint32_t>(xfer_n);
+      if (!gp_xfer_flags || !gp_xfer_phi_owner) return HEX_ERR_OOM;
+      for (uint32_t i = 0u; i < xfer_n; ++i) gp_xfer_phi_owner[i] = kNoVal;
+      for (uint32_t i = 0u; i < out->num_insts; ++i) {
+        const IrInst& u = out->insts[i];
+        if (!out->cfg.reachable_mask[u.block]) continue;
+        auto record_use = [&](uint32_t v, bool is_src0_only) {
+          if (v == kNoVal || v >= out->num_insts) return;
+          if (u.op == OP_CALL_CLOBBER && is_src0_only) return;
+          if (is_src0_only && u.op == OP_FP_MOV && u.subop == FP_MOV_FROM_GP) {
+            gp_xfer_flags[v] |= kXferHasFmov;
+          } else if (is_src0_only && (u.op == OP_FP_UCVTF || u.op == OP_FP_SCVTF)) {
+            gp_xfer_flags[v] |= kXferHasCvt;
+          } else {
+            gp_xfer_flags[v] |= kXferBadUse;
+          }
+        };
+        const uint32_t s0 = u.src0, s1 = u.src1, s2 = u.src2;
+        if (s0 != kNoVal) record_use(s0, s1 != s0 && s2 != s0);
+        if (s1 != kNoVal && s1 != s0) record_use(s1, false);
+        if (s2 != kNoVal && s2 != s0 && s2 != s1) record_use(s2, false);
+        if (u.op == OP_PHI && out->phi_args && u.phi_off <= out->num_phi_args &&
+            u.phi_cnt <= out->num_phi_args - u.phi_off) {
+          for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
+            const uint32_t pv = out->phi_args[u.phi_off + k].val;
+            if (pv >= out->num_insts) continue;
+            if (gp_xfer_phi_owner[pv] == kNoVal) gp_xfer_phi_owner[pv] = i;
+            else if (gp_xfer_phi_owner[pv] != i) gp_xfer_flags[pv] |= kXferMultiPhi;
+          }
+        }
+      }
+      for (uint32_t a = 0u; out->call_args && a < out->num_call_args; ++a) {
+        const uint32_t v = out->call_args[a];
+        if (v < out->num_insts) gp_xfer_flags[v] |= kXferBadUse;
+      }
+      for (uint32_t t = 0u; t < nb; ++t) {
+        if (out->terms[t].op != TERM_RET && out->terms[t].val < out->num_insts) {
+          gp_xfer_flags[out->terms[t].val] |= kXferBadUse;
+        }
+      }
+      uint8_t* gp_xfer_live_use = nullptr;
       auto is_gp_only_for_fp_transfer = [&](uint32_t id, uint32_t via_phi,
                                             bool allow_cvt,
                                             const uint32_t* live_non_ret_bs) -> bool {
         if (id == kNoVal || id >= out->num_insts) return false;
-        bool moved = false;
-        for (uint32_t i = 0u; i < out->num_insts; ++i) {
-          const IrInst& u = out->insts[i];
-          if (!out->cfg.reachable_mask[u.block]) continue;
-          const bool uses = u.src0 == id || u.src1 == id || u.src2 == id;
-          if (!uses) continue;
-          if (u.op == OP_CALL_CLOBBER && u.src1 != id && u.src2 != id) continue;
-          const bool is_fp_xfer =
-              ((u.op == OP_FP_MOV && u.subop == FP_MOV_FROM_GP) ||
-               (allow_cvt && (u.op == OP_FP_UCVTF || u.op == OP_FP_SCVTF))) &&
-              u.src0 == id && u.src1 != id && u.src2 != id;
-          if (!is_fp_xfer) return false;
-          if (live_non_ret_bs && ((live_non_ret_bs[i >> 5u] >> (i & 31u)) & 1u) != 0u) {
-            return false;
-          }
-          moved = true;
-        }
-        for (uint32_t a = 0u; out->call_args && a < out->num_call_args; ++a) {
-          if (out->call_args[a] == id) return false;
-        }
-        for (uint32_t t = 0u; t < nb; ++t) {
-          if (out->terms[t].op != TERM_RET && out->terms[t].val == id) return false;
-        }
-        for (uint32_t i = 0u; i < out->num_insts; ++i) {
-          const IrInst& u = out->insts[i];
-          if (u.op != OP_PHI || i == via_phi || !out->cfg.reachable_mask[u.block]) continue;
-          for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
-            if (out->phi_args[u.phi_off + k].val == id) return false;
-          }
-        }
-        return moved;
+        const uint8_t f = gp_xfer_flags[id];
+        if ((f & kXferBadUse) != 0u || (f & kXferMultiPhi) != 0u) return false;
+        if (gp_xfer_phi_owner[id] != kNoVal && gp_xfer_phi_owner[id] != via_phi) return false;
+        if (!allow_cvt && (f & kXferHasCvt) != 0u) return false;
+        if (live_non_ret_bs && gp_xfer_live_use && gp_xfer_live_use[id] != 0u) return false;
+        return allow_cvt ? ((f & (kXferHasFmov | kXferHasCvt)) != 0u)
+                         : ((f & kXferHasFmov) != 0u);
       };
       // x0 residue of a float routine: a constant only moved into a vector
       // register, or the incoming x0 walked by constant steps (a pointer cursor).
@@ -5878,12 +5961,18 @@ HexStatus build_arm64_ssa(
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       uint8_t* call_has_gp_use_arr =
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+      uint8_t* call_has_genuine_gp_use =
+          hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+      uint8_t* call_has_live_fp =
+          hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+      gp_xfer_live_use = hex::arena_alloc_zeroed<uint8_t>(arena, xfer_n);
       uint32_t* live_non_ret = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
       uint32_t* live_work = arena.alloc<uint32_t>(out->num_insts > 0u ? out->num_insts : 1u);
       // Missing semantic evidence must never become a zero-use proof.
       if (!call_fp_ret_clobbered_x0 || !call_ret_proto_known || !call_ret_fp_mask ||
           !call_ret_has_gp || !call_ret_is_scalar_fp || !call_ret_is_void ||
-          !call_has_gp_use_arr || !live_non_ret || !live_work) return HEX_ERR_OOM;
+          !call_has_gp_use_arr || !call_has_genuine_gp_use || !call_has_live_fp ||
+          !gp_xfer_live_use || !live_non_ret || !live_work) return HEX_ERR_OOM;
       {
         uint32_t lw_head = 0u, lw_tail = 0u;
         auto push_live = [&](uint32_t id) {
@@ -5938,10 +6027,17 @@ HexStatus build_arm64_ssa(
             }
           }
         }
-        uint8_t* call_has_live_fp =
-            hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+        for (uint32_t i = 0u; i < out->num_insts; ++i) {
+          const IrInst& u = out->insts[i];
+          if (!out->cfg.reachable_mask[u.block]) continue;
+          if (((live_non_ret[i >> 5u] >> (i & 31u)) & 1u) == 0u) continue;
+          if (((u.op == OP_FP_MOV && u.subop == FP_MOV_FROM_GP) ||
+               u.op == OP_FP_UCVTF || u.op == OP_FP_SCVTF) &&
+              u.src0 < out->num_insts) {
+            gp_xfer_live_use[u.src0] = 1u;
+          }
+        }
         uint8_t* call_has_gp_use = call_has_gp_use_arr;
-        if (!call_has_live_fp) return HEX_ERR_OOM;
         {
           for (uint32_t i = 0u; i < out->num_insts; ++i) {
             const IrInst& u = out->insts[i];
@@ -5964,17 +6060,41 @@ HexStatus build_arm64_ssa(
             // return-only COPY/PHI forwarding must not fabricate GP use).
             const bool live_consumer = (((live_non_ret[i >> 5u] >> (i & 31u)) & 1u) != 0u);
             if (!live_consumer) continue;
+            auto mark_genuine_call_gp = [&](uint32_t v) {
+              for (uint32_t h = 0u; v < out->num_insts && h < 64u && out->insts[v].op == OP_COPY; ++h) {
+                v = out->insts[v].src0;
+              }
+              if (v < out->num_insts && (out->insts[v].op == OP_CALL || out->insts[v].op == OP_ICALL)) {
+                call_has_genuine_gp_use[v] = 1u;
+              }
+            };
             if (visit_known_call_inputs(i, [&](uint32_t id) {
-                  if (id < out->num_insts) call_has_gp_use[id] = 1u;
+                  if (id < out->num_insts) {
+                    call_has_gp_use[id] = 1u;
+                    mark_genuine_call_gp(id);
+                  }
                 })) continue;
-            if (u.src0 < out->num_insts) call_has_gp_use[u.src0] = 1u;
-            if (u.src1 < out->num_insts) call_has_gp_use[u.src1] = 1u;
-            if (u.src2 < out->num_insts) call_has_gp_use[u.src2] = 1u;
+            const bool is_call_like = (u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL);
+            if (u.src0 < out->num_insts) {
+              call_has_gp_use[u.src0] = 1u;
+              if (!is_call_like || u.op == OP_ICALL) mark_genuine_call_gp(u.src0);
+            }
+            if (u.src1 < out->num_insts) {
+              call_has_gp_use[u.src1] = 1u;
+              if (!is_call_like) mark_genuine_call_gp(u.src1);
+            }
+            if (u.src2 < out->num_insts) {
+              call_has_gp_use[u.src2] = 1u;
+              if (!is_call_like) mark_genuine_call_gp(u.src2);
+            }
             if (u.op == OP_PHI && out->phi_args && u.phi_off <= out->num_phi_args &&
                 u.phi_cnt <= out->num_phi_args - u.phi_off) {
               for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
                 const uint32_t pv = out->phi_args[u.phi_off + k].val;
-                if (pv < out->num_insts) call_has_gp_use[pv] = 1u;
+                if (pv < out->num_insts) {
+                  call_has_gp_use[pv] = 1u;
+                  mark_genuine_call_gp(pv);
+                }
               }
             }
             if ((u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL) && out->call_args &&
@@ -5989,7 +6109,15 @@ HexStatus build_arm64_ssa(
           for (uint32_t tb = 0u; tb < nb; ++tb) {
             if (out->cfg.reachable_mask[tb] && out->terms[tb].op != TERM_RET &&
                 out->terms[tb].val < out->num_insts) {
-              call_has_gp_use[out->terms[tb].val] = 1u;
+              const uint32_t tv = out->terms[tb].val;
+              call_has_gp_use[tv] = 1u;
+              uint32_t v = tv;
+              for (uint32_t h = 0u; v < out->num_insts && h < 64u && out->insts[v].op == OP_COPY; ++h) {
+                v = out->insts[v].src0;
+              }
+              if (v < out->num_insts && (out->insts[v].op == OP_CALL || out->insts[v].op == OP_ICALL)) {
+                call_has_genuine_gp_use[v] = 1u;
+              }
             }
           }
           for (uint32_t i = 0u; i < out->num_insts; ++i) {
@@ -6116,31 +6244,37 @@ HexStatus build_arm64_ssa(
       // Classify the return-only COPY/PHI graph before discarding either
       // architectural return bank. Unknown or mixed call-return evidence
       // must not be hidden by a shared epilogue.
-      // With all_rets, every reachable RET is an arm of one virtual join, so
-      // duplicating the epilogue cannot hide evidence a shared one would see.
-      auto classify_joined_x0 = [&](uint32_t root, uint32_t b, bool all_rets = false) -> uint8_t {
-        constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u, kUnwrittenFp = 8u,
-                          kOpaqueForward = 16u, kNeutral = 128u;
+      constexpr uint16_t kJoinGp = 1u, kJoinFp = 2u, kJoinAmbiguous = 4u,
+                         kJoinUnwrittenFp = 8u, kJoinOpaqueForward = 16u,
+                         kJoinCompetingFp = 64u, kJoinNeutral = 128u,
+                         kJoinProvenNonFpClobber = 256u;
+      constexpr uint32_t kMaxReturnPairWalk = 8192u;
+      auto collect_ret_x0_evidence = [&](uint32_t root, uint32_t b,
+                                         bool* out_saw_phi, bool* out_oom) -> uint16_t {
+        constexpr uint16_t kGp = kJoinGp, kFp = kJoinFp, kAmbiguous = kJoinAmbiguous,
+                           kUnwrittenFp = kJoinUnwrittenFp, kOpaqueForward = kJoinOpaqueForward,
+                           kCompetingFp = kJoinCompetingFp, kNeutral = kJoinNeutral,
+                           kProvenNonFpClobber = kJoinProvenNonFpClobber;
+        if (out_saw_phi) *out_saw_phi = false;
+        if (out_oom) *out_oom = false;
         // Track the corresponding D0 value through each predecessor using the
         // dominator tree so asymmetric PHI merges (fp.block != v.block) never
         // drop the reaching FP value, while preserving loop termination.
-        struct ReturnPair { uint32_t gp, fp, blk; };
-        ReturnPair walk[128] = {};
-        uint32_t count = 0u;
-        uint8_t evidence = 0u;
-        bool saw_phi = false;
-        if (all_rets) {
-          for (uint32_t rb = 0u; rb < nb; ++rb) {
-            if (!out->cfg.reachable_mask[rb] || out->terms[rb].op != TERM_RET) continue;
-            if (count == 128u) return kAmbiguous;
-            walk[count++] = ReturnPair{out->terms[rb].val, ret_vec[rb], rb};
-          }
-          // A single exit is the ordinary per-RET classification.
-          if (count < 2u) return 0u;
-          saw_phi = true;
-        } else {
-          walk[count++] = ReturnPair{root, ret_vec[b], b};
+        // Dynamically grown in a local ArenaScope up to kMaxReturnPairWalk so
+        // deep pure-integer diamond CFGs (60/72/90+ stages) succeed without
+        // conflating capacity overflow with semantic ambiguity or real OOM.
+        struct ReturnPair { uint32_t gp, fp; };
+        hex::ArenaScope walk_scope(arena);
+        uint32_t cap = 128u;
+        ReturnPair* walk = arena.alloc<ReturnPair>(cap);
+        if (!walk) {
+          if (out_oom) *out_oom = true;
+          return kAmbiguous;
         }
+        walk[0] = ReturnPair{root, ret_vec[b]};
+        uint32_t count = 1u;
+        uint16_t evidence = 0u;
+        bool saw_phi = false;
         auto strip_copy = [&](uint32_t id) -> uint32_t {
           for (uint32_t hop = 0u; id != kNoVal && id < out->num_insts && hop < 64u; ++hop) {
             if (out->insts[id].op != OP_COPY) return id;
@@ -6165,20 +6299,34 @@ HexStatus build_arm64_ssa(
                    call_ret_is_scalar_fp[fp.src0] != 0u && fp.imm == 0u;
           return true;
         };
-        uint32_t cur_blk = b;
         auto push = [&](uint32_t id, uint32_t peer) {
+          if (out_oom && *out_oom) return;
           if (id == kNoVal || id >= out->num_insts) { evidence |= kGp; return; }
           id = strip_copy(id);
           peer = strip_copy(peer);
           if (id == kNoVal || id >= out->num_insts) { evidence |= kAmbiguous; return; }
           for (uint32_t k = 0u; k < count; ++k)
             if (walk[k].gp == id && walk[k].fp == peer) return;
-          if (count == 128u) { evidence |= kAmbiguous; return; }
-          walk[count++] = ReturnPair{id, peer, cur_blk};
+          if (count >= cap) {
+            if (cap >= kMaxReturnPairWalk) {
+              evidence |= kAmbiguous;
+              return;
+            }
+            const uint32_t next_cap = (cap * 2u <= kMaxReturnPairWalk) ? (cap * 2u) : kMaxReturnPairWalk;
+            ReturnPair* next_walk = arena.alloc<ReturnPair>(next_cap);
+            if (!next_walk) {
+              if (out_oom) *out_oom = true;
+              evidence |= kAmbiguous;
+              return;
+            }
+            hex::mem_copy(next_walk, walk, sizeof(ReturnPair) * count);
+            walk = next_walk;
+            cap = next_cap;
+          }
+          walk[count++] = ReturnPair{id, peer};
         };
         for (uint32_t j = 0u; j < count; ++j) {
           const uint32_t raw_gp = walk[j].gp;
-          cur_blk = walk[j].blk;
           if (raw_gp == kNoVal || raw_gp >= out->num_insts) { evidence |= kGp; continue; }
           const uint32_t id = strip_copy(raw_gp);
           const uint32_t peer = strip_copy(walk[j].fp);
@@ -6251,34 +6399,37 @@ HexStatus build_arm64_ssa(
             }
             continue;
           }
-          if (eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::FP &&
-              strict_fp_return_def(peer) &&
-              ((flag_used[peer >> 5u] >> (peer & 31u)) & 1u) == 0u) {
-            // Authoritative FP declaration: an arm with a locally unused explicit
-            // scalar D0/S0 result resolves to FP even if X0 holds side-effect
-            // call/scratch residue. FP compare scratch (flag_used != 0) or arms
-            // without explicit scalar FP still record GP/ambiguous so real
-            // GP-returning code is caught by declared_return_bank_mismatch.
-            evidence |= kFp;
-            continue;
+          if (eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::FP) {
+            if (strict_fp_return_def(peer) &&
+                ((flag_used[peer >> 5u] >> (peer & 31u)) & 1u) == 0u) {
+              evidence |= kFp;
+              continue;
+            }
+            if (peer_valid && out->insts[peer].op == OP_PARAM &&
+                out->insts[peer].reg_class == REG_CLASS_VEC &&
+                out->insts[peer].imm == 0u) {
+              evidence |= kNeutral;
+              continue;
+            }
           }
           // Rule C-1: untouched entry X0 parameter.
           if (v.op == OP_PARAM && v.reg_class == REG_CLASS_GP && v.imm == 0u) {
             if (peer_valid && out->insts[peer].op == OP_PARAM &&
                 out->insts[peer].reg_class == REG_CLASS_VEC && out->insts[peer].imm == 0u) {
-              // Both X0 and V0 are untouched entry parameters (e.g. `if (c) return sin(x); return x;`).
               evidence |= kNeutral;
               continue;
             }
             if (strict_fp_return_def(peer)) {
-              // An unchanged incoming X0 plus scalar D0 is merely compatible
-              // with FP. It is not proof against a known GP-returning arm.
               evidence |= kUnwrittenFp;
               continue;
             }
           }
-          // Rule C-2: FP routine X0 residue (pointer cursor / const moved to FP) + explicit FP.
-          if (strict_fp_return_def(peer) && x0_fp_residue_one(id, kNoVal)) {
+          // Rule C-2: FP routine X0 residue (pointer cursor / const moved to FP,
+          // or in non-Swift ABI a GP computation feeding only scvtf/ucvtf/fmov) + explicit FP.
+          if (strict_fp_return_def(peer) &&
+              (x0_fp_residue_one(id, kNoVal) ||
+               (!eff_opts.is_swift_abi &&
+                is_gp_only_for_fp_transfer(id, kNoVal, /*allow_cvt=*/true, live_non_ret)))) {
             evidence |= kUnwrittenFp;
             continue;
           }
@@ -6289,17 +6440,8 @@ HexStatus build_arm64_ssa(
               evidence |= kFp;
               continue;
             }
-            if (call_ret_is_void && call_ret_is_void[id] != 0u && strict_fp_return_def(peer)) {
-              // A proven void callee leaves X0 as clobbered residue, not a
-              // competing GP return when this arm explicitly defines scalar D0/S0.
-              evidence |= kUnwrittenFp;
-              continue;
-            }
-            if (call_ret_is_void && call_ret_is_void[id] != 0u &&
-                call_ret_proto_known && call_ret_proto_known[id] != 0u) {
-              // X0 after a proven void callee is residue. It is evidence for
-              // neither bank, whether the exits share one RET or not.
-              evidence |= kNeutral;
+            if (call_ret_is_void && call_ret_is_void[id] != 0u) {
+              evidence |= strict_fp_return_def(peer) ? kUnwrittenFp : kNeutral;
               continue;
             }
             // Local GP use does not establish the enclosing return ABI.
@@ -6307,38 +6449,175 @@ HexStatus build_arm64_ssa(
               // A matching D0 clobber on this predecessor can be either
               // volatile residue or a forwarded FP return. With no independent
               // GP evidence or return prototype, the two are indistinguishable.
-              bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[cur_blk], id) ||
-                  fp_join_has_explicit_alternative(ret_vec[cur_blk], id);
+              bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[b], id) ||
+                  fp_join_has_explicit_alternative(ret_vec[b], id);
               for (uint32_t k = 0u; k < 3u && !fp_reaches_ret; ++k)
-                fp_reaches_ret = uses_call_fp_clobber(ret_vec_hi[cur_blk * 3u + k], id);
+                fp_reaches_ret = uses_call_fp_clobber(ret_vec_hi[b * 3u + k], id);
               if (fp_reaches_ret) { evidence |= kAmbiguous; continue; }
               if (peer_valid) {
                 const IrInst& fp = out->insts[peer];
                 if (fp.op == OP_CALL_CLOBBER && fp.subop == CLOBBER_FULL &&
                     fp.reg_class == REG_CLASS_VEC && fp.imm == 0u && fp.src0 == id) {
-                  // A local consumer, including a store of X0, cannot
-                  // prove the enclosing function returns that register.
-                  // An opaque arm forwarding both banks remains unresolved,
-                  // regardless of sibling arithmetic or a caller return hint.
                   evidence |= kOpaqueForward;
                   continue;
                 }
               }
             }
           }
+          // Rule C-4: GP leaf + competing FP / Theorem T1 (kProvenNonFpClobber).
           evidence |= kGp;
+          if (strict_fp_return_def(peer)) {
+            evidence |= kCompetingFp;
+          } else if (!eff_opts.is_swift_abi && peer_valid) {
+            const IrInst& fp = out->insts[peer];
+            if (fp.op == OP_CALL_CLOBBER && fp.subop == CLOBBER_FULL &&
+                fp.reg_class == REG_CLASS_VEC && fp.imm == 0u &&
+                fp.src0 < out->num_insts) {
+              const uint32_t cid = fp.src0;
+              const bool non_fp_proto = call_ret_proto_known[cid] != 0u &&
+                  (call_ret_fp_mask[cid] & 0xFu) == 0u;
+              if (call_has_genuine_gp_use[cid] != 0u || non_fp_proto) {
+                evidence |= kProvenNonFpClobber;
+              }
+            }
+          }
         }
-        // Existing non-joined rules still handle local scalar scratch.
+        if (out_saw_phi) *out_saw_phi = saw_phi;
+        return evidence;
+      };
+      auto resolve_joined_evidence = [&](uint16_t evidence) -> uint16_t {
+        if ((evidence & kJoinAmbiguous) ||
+            ((evidence & kJoinGp) != 0u &&
+             (evidence & (kJoinFp | kJoinUnwrittenFp)) != 0u)) {
+          return kJoinAmbiguous;
+        }
+        if (evidence & kJoinOpaqueForward) {
+          // Strict fe7d2af56 policy + Theorem T1: a sibling constant/arithmetic
+          // arm cannot disambiguate an opaque call; only a proven non-FP clobber
+          // (in non-Swift ABI with zero competing FP evidence) disproves FP return.
+          if (eff_opts.is_swift_abi ||
+              !(evidence & kJoinProvenNonFpClobber) ||
+              (evidence & (kJoinUnwrittenFp | kJoinCompetingFp))) {
+            return kJoinAmbiguous;
+          }
+          return kJoinGp;
+        }
+        if (evidence & kJoinFp) return kJoinFp;
+        if (evidence & kJoinGp) return kJoinGp;
+        if (evidence & (kJoinUnwrittenFp | kJoinNeutral)) return 0u;
+        return kJoinAmbiguous;
+      };
+      auto classify_joined_x0 = [&](uint32_t root, uint32_t b, bool* out_oom) -> uint16_t {
+        bool saw_phi = false;
+        const uint16_t ev = collect_ret_x0_evidence(root, b, &saw_phi, out_oom);
+        if (out_oom && *out_oom) return kJoinAmbiguous;
         if (!saw_phi) return 0u;
-        // A concrete result on one predecessor cannot establish the ABI of
-        // an opaque call on another. Keep the existing conservative contract.
-        if ((evidence & kAmbiguous) || (evidence & (kGp | kFp)) == (kGp | kFp) ||
-            (evidence & kOpaqueForward) || !evidence) return kAmbiguous;
-        if (evidence & kFp) return kFp;
-        if (evidence & kGp) return kGp;
-        // Only tentative/neutral evidence: retain existing local scratch heuristics.
-        if (evidence & (kUnwrittenFp | kNeutral)) return 0u;
-        return kAmbiguous;
+        return resolve_joined_evidence(ev);
+      };
+      // Helper for Theorem T2: unused explicit scalar FP width at block `b`.
+      auto unused_explicit_scalar_fp_width = [&](uint32_t b) -> uint8_t {
+        uint32_t rv = ret_vec[b];
+        for (uint32_t hop = 0u; rv < out->num_insts && hop < 64u && out->insts[rv].op == OP_COPY; ++hop) {
+          rv = out->insts[rv].src0;
+        }
+        if (rv >= out->num_insts) return 0u;
+        const IrInst& fpi = out->insts[rv];
+        if (fpi.reg_class != REG_CLASS_VEC ||
+            (fpi.vec_subview != VEC_SUB_S && fpi.vec_subview != VEC_SUB_D) ||
+            (fpi.width != 32u && fpi.width != 64u) ||
+            (fpi.vec_arrangement != ARR_NONE && fpi.vec_arrangement != ARR_1D) ||
+            fpi.op == OP_PARAM || fpi.op == OP_CALL_CLOBBER || fpi.op == OP_PHI) {
+          return 0u;
+        }
+        if (((non_ret_used[rv >> 5u] >> (rv & 31u)) & 1u) != 0u) return 0u;
+        return fpi.width;
+      };
+      // BUG-3: Direct forwarding of an unprototyped call passed an explicit
+      // scalar FP argument (compute, load, or FP PHI) leaves both X0 and D0
+      // untouched from `cid` at RET -> genuinely ambiguous, fail closed.
+      auto call_forwards_d0_with_explicit_fp_arg = [&](uint32_t rv, uint32_t cid) -> bool {
+        if (eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::NONE) return false;
+        for (uint32_t hop = 0u; rv < out->num_insts && hop < 64u; ++hop) {
+          if (out->insts[rv].op != OP_COPY) break;
+          rv = out->insts[rv].src0;
+        }
+        if (rv >= out->num_insts) return false;
+        const IrInst& cl = out->insts[rv];
+        if (cl.op != OP_CALL_CLOBBER || cl.subop != CLOBBER_FULL ||
+            cl.reg_class != REG_CLASS_VEC || cl.imm != 0u || cl.src0 != cid) {
+          return false;
+        }
+        if (!out->call_snaps || out->num_call_snaps == 0u) return false;
+        auto is_explicit_scalar_fp_def = [&](uint32_t root_id) -> bool {
+          uint32_t walk[64] = {root_id};
+          uint32_t cnt = 1u;
+          for (uint32_t j = 0u; j < cnt; ++j) {
+            uint32_t id = walk[j];
+            for (uint32_t hop = 0u; id < out->num_insts && hop < 64u; ++hop) {
+              if (out->insts[id].op != OP_COPY) break;
+              id = out->insts[id].src0;
+            }
+            if (id >= out->num_insts) continue;
+            const IrInst& ai = out->insts[id];
+            if (ai.op == OP_PARAM || ai.op == OP_CALL_CLOBBER) continue;
+            if (ai.op == OP_PHI) {
+              if (!out->phi_args || ai.phi_cnt == 0u ||
+                  ai.phi_off > out->num_phi_args ||
+                  ai.phi_cnt > out->num_phi_args - ai.phi_off) {
+                return true;
+              }
+              for (uint32_t k = 0u; k < ai.phi_cnt; ++k) {
+                const PhiArg& arm = out->phi_args[ai.phi_off + k];
+                if (arm.pred_blk >= nb) return true;
+                if (!out->cfg.reachable_mask[arm.pred_blk]) continue;
+                uint32_t seen = 0u;
+                while (seen < cnt && walk[seen] != arm.val) ++seen;
+                if (seen == cnt) {
+                  if (cnt == 64u) return true;
+                  walk[cnt++] = arm.val;
+                }
+              }
+              continue;
+            }
+            if (ai.reg_class != REG_CLASS_VEC) continue;
+            if (ai.op == OP_MEM_LOAD) {
+              if ((ai.mem_flags & IR_MEM_FP_SIMD) != 0u &&
+                  (ai.mem_bytes == 4u || ai.mem_bytes == 8u)) {
+                return true;
+              }
+              continue;
+            }
+            if ((ai.vec_subview == VEC_SUB_S || ai.vec_subview == VEC_SUB_D) &&
+                (ai.width == 32u || ai.width == 64u) &&
+                (ai.vec_arrangement == ARR_NONE || ai.vec_arrangement == ARR_1D) &&
+                (is_scalar_fp_compute(ai.op) || ai.op == OP_FP_MOV || ai.op == OP_FP_CVT ||
+                 ai.op == OP_FP_SCVTF || ai.op == OP_FP_UCVTF || ai.op == OP_FP_SELECT ||
+                 ai.op == OP_FP_MAX || ai.op == OP_FP_MIN || ai.op == OP_FP_MAXNM ||
+                 ai.op == OP_FP_MINNM || ai.op == OP_FP_RINT)) {
+              return true;
+            }
+          }
+          return false;
+        };
+        for (uint32_t sidx = 0u; sidx < out->num_call_snaps; ++sidx) {
+          const SsaCallRegSnapshot& sn = out->call_snaps[sidx];
+          if (sn.call_inst != cid) continue;
+          uint32_t v0_arg = sn.vec[0];
+          for (uint32_t hop = 0u; v0_arg < out->num_insts && hop < 64u; ++hop) {
+            if (out->insts[v0_arg].op != OP_COPY) break;
+            v0_arg = out->insts[v0_arg].src0;
+          }
+          const bool v0_blocks_hi_scan =
+              (v0_arg < out->num_insts &&
+               (out->insts[v0_arg].op == OP_CALL_CLOBBER ||
+                out->insts[v0_arg].op == OP_NEON_INTRINSIC));
+          for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) {
+            if (r > 0u && v0_blocks_hi_scan) continue;
+            if (is_explicit_scalar_fp_def(sn.vec[r])) return true;
+          }
+          break;
+        }
+        return false;
       };
       // Across distinct RETs, a proven scalar FP forwarding exit cannot
       // establish the ABI of an opaque call or a GP forwarding exit.
@@ -6369,16 +6648,21 @@ HexStatus build_arm64_ssa(
         all_x0_scratch = false;
       }
       // Check all reachable TERM_RET blocks for ambiguous unprototyped call GP/FP
-      // returns independently of all_x0_scratch, so an earlier definite X0 return
-      // never hides ambiguity in a later return block.
-      if (!out->ret_abi_ambiguous && classify_joined_x0(kNoVal, 0u, /*all_rets=*/true) == 4u) {
-        out->ret_abi_ambiguous = true;
-        all_x0_scratch = false;
-      }
+      // returns independently of all_x0_scratch, and aggregate cross-RET evidence
+      // as a virtual exit join so split-RET epilogue duplication enforces the
+      // exact same return-bank contract as a joined PHI.
+      uint32_t ret_block_count = 0u;
+      uint16_t combined_ret_evidence = 0u;
       for (uint32_t b = 0u; b < nb; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+        ++ret_block_count;
         uint32_t x0_id = out->terms[b].val;
-        if (classify_joined_x0(x0_id, b) == 4u) {
+        bool block_saw_phi = false;
+        bool block_oom = false;
+        const uint16_t block_ev = collect_ret_x0_evidence(x0_id, b, &block_saw_phi, &block_oom);
+        if (block_oom) return HEX_ERR_OOM;
+        combined_ret_evidence |= block_ev;
+        if (block_saw_phi && resolve_joined_evidence(block_ev) == kJoinAmbiguous) {
           out->ret_abi_ambiguous = true;
           all_x0_scratch = false;
           break;
@@ -6393,7 +6677,8 @@ HexStatus build_arm64_ssa(
             (!call_ret_proto_known || call_ret_proto_known[x0_id] == 0u) &&
             (!call_has_gp_use_arr || call_has_gp_use_arr[x0_id] == 0u)) {
           bool fp_reaches_ret = uses_call_fp_clobber(ret_vec[b], x0_id) ||
-              fp_join_has_explicit_alternative(ret_vec[b], x0_id);
+              fp_join_has_explicit_alternative(ret_vec[b], x0_id) ||
+              call_forwards_d0_with_explicit_fp_arg(ret_vec[b], x0_id);
           for (uint32_t k = 0u; k < 3u && !fp_reaches_ret; ++k) {
             fp_reaches_ret = uses_call_fp_clobber(ret_vec_hi[b * 3u + k], x0_id);
           }
@@ -6401,6 +6686,154 @@ HexStatus build_arm64_ssa(
             out->ret_abi_ambiguous = true;
             all_x0_scratch = false;
             break;
+          }
+        }
+      }
+      if (!out->ret_abi_ambiguous && ret_block_count >= 2u &&
+          combined_ret_evidence != 0u &&
+          resolve_joined_evidence(combined_ret_evidence) == kJoinAmbiguous) {
+        out->ret_abi_ambiguous = true;
+        all_x0_scratch = false;
+      }
+      // Theorem T2 (hardened): In non-Swift AAPCS64/Darwin ABI with unknown
+      // return bank, ONLY when return-bank inference hit ret_abi_ambiguous:
+      // prove indirect struct return (sret in x8) iff entry OP_PARAM(x8) flows
+      // into an actual store destination and NO reachable TERM_RET computes an
+      // unused explicit GP or scalar FP return value.
+      if (out->ret_abi_ambiguous && !eff_opts.is_swift_abi &&
+          eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE) {
+        uint32_t* x8_derived =
+            hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
+        if (!x8_derived) return HEX_ERR_OOM;
+        bool has_param_x8 = false;
+        for (uint32_t i = 0u; i < out->num_insts; ++i) {
+          const IrInst& pi = out->insts[i];
+          if (pi.op == OP_PARAM && pi.reg_class == REG_CLASS_GP && pi.imm == 8u) {
+            x8_derived[i >> 5u] |= 1u << (i & 31u);
+            has_param_x8 = true;
+          }
+        }
+        if (has_param_x8) {
+          auto is_x8_der = [&](uint32_t v) -> bool {
+            return v < out->num_insts && (((x8_derived[v >> 5u] >> (v & 31u)) & 1u) != 0u);
+          };
+          bool changed = true;
+          while (changed) {
+            changed = false;
+            for (uint32_t i = 0u; i < out->num_insts; ++i) {
+              if (is_x8_der(i)) continue;
+              const IrInst& ins = out->insts[i];
+              if (!out->cfg.reachable_mask[ins.block]) continue;
+              bool mark = false;
+              if (ins.op == OP_COPY && is_x8_der(ins.src0)) {
+                mark = true;
+              } else if ((ins.op == OP_ADD || ins.op == OP_SUB) && is_x8_der(ins.src0)) {
+                mark = true;
+              } else if (ins.op == OP_PHI && out->phi_args && ins.phi_cnt > 0u &&
+                         ins.phi_off <= out->num_phi_args &&
+                         ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
+                for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+                  const PhiArg& arm = out->phi_args[ins.phi_off + k];
+                  if (arm.pred_blk < nb && out->cfg.reachable_mask[arm.pred_blk] &&
+                      is_x8_der(arm.val)) {
+                    mark = true;
+                    break;
+                  }
+                }
+              }
+              if (mark) {
+                x8_derived[i >> 5u] |= 1u << (i & 31u);
+                changed = true;
+              }
+            }
+          }
+          bool x8_store_or_fwd = false;
+          for (uint32_t i = 0u; i < out->num_insts && !x8_store_or_fwd; ++i) {
+            const IrInst& ins = out->insts[i];
+            if (!out->cfg.reachable_mask[ins.block] || ins.op == OP_NOP) continue;
+            const bool is_neon_st = (ins.op == OP_NEON_INTRINSIC &&
+                (ins.subop == 0xFEu || ins.subop == IR_NEON_ST_LANE ||
+                 ins.subop == IR_NEON_ST_STRUCT_REG));
+            if ((ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE ||
+                 ins.op == OP_ATOMIC_RMW || ins.op == OP_ATOMIC_CAS || is_neon_st) &&
+                is_x8_der(ins.src0)) {
+              x8_store_or_fwd = true;
+            }
+          }
+          auto has_unused_explicit_gp_ret = [&](uint32_t root_id) -> bool {
+            for (uint32_t hop = 0u; root_id < out->num_insts && hop < 64u &&
+                                    out->insts[root_id].op == OP_COPY; ++hop) {
+              root_id = out->insts[root_id].src0;
+            }
+            if (root_id >= out->num_insts) return false;
+            const bool root_no_non_ret =
+                (((non_ret_used[root_id >> 5u] >> (root_id & 31u)) & 1u) == 0u) &&
+                (((flag_used[root_id >> 5u] >> (root_id & 31u)) & 1u) == 0u);
+            if (!root_no_non_ret) return false;
+            uint32_t walk[64] = {root_id};
+            uint32_t cnt = 1u;
+            for (uint32_t wi = 0u; wi < cnt; ++wi) {
+              uint32_t cur = walk[wi];
+              for (uint32_t hop = 0u; cur < out->num_insts && hop < 64u &&
+                                      out->insts[cur].op == OP_COPY; ++hop) {
+                cur = out->insts[cur].src0;
+              }
+              if (cur >= out->num_insts) continue;
+              const IrInst& xv = out->insts[cur];
+              if (xv.op == OP_PARAM || xv.op == OP_CALL_CLOBBER) continue;
+              if (xv.op == OP_PHI) {
+                if (!out->phi_args || xv.phi_cnt == 0u ||
+                    xv.phi_off > out->num_phi_args ||
+                    xv.phi_cnt > out->num_phi_args - xv.phi_off) {
+                  return true;
+                }
+                for (uint32_t k = 0u; k < xv.phi_cnt; ++k) {
+                  const PhiArg& arm = out->phi_args[xv.phi_off + k];
+                  if (arm.pred_blk >= nb) return true;
+                  if (!out->cfg.reachable_mask[arm.pred_blk]) continue;
+                  uint32_t seen = 0u;
+                  while (seen < cnt && walk[seen] != arm.val) ++seen;
+                  if (seen == cnt) {
+                    if (cnt == 64u) return true;
+                    walk[cnt++] = arm.val;
+                  }
+                }
+                continue;
+              }
+              if (xv.op == OP_CALL || xv.op == OP_ICALL) {
+                if (call_ret_proto_known && call_ret_proto_known[cur] != 0u &&
+                    (!call_ret_is_void || call_ret_is_void[cur] == 0u)) {
+                  return true;
+                }
+                continue;
+              }
+              if (xv.reg_class == REG_CLASS_GP &&
+                  (xv.op != OP_FP_MOV || xv.subop == FP_MOV_TO_GP)) {
+                return true;
+              }
+            }
+            return false;
+          };
+          bool has_explicit_ret_compute = false;
+          for (uint32_t b = 0u; b < nb && x8_store_or_fwd && !has_explicit_ret_compute; ++b) {
+            if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+            if (unused_explicit_scalar_fp_width(b) != 0u ||
+                has_unused_explicit_gp_ret(out->terms[b].val)) {
+              has_explicit_ret_compute = true;
+              break;
+            }
+          }
+          if (x8_store_or_fwd && !has_explicit_ret_compute) {
+            for (uint32_t b = 0u; b < nb; ++b) {
+              if (out->cfg.reachable_mask[b] && out->terms[b].op == TERM_RET) {
+                out->terms[b].val = kNoVal;
+              }
+            }
+            out->has_ret_val = false;
+            out->ret_is_fp = false;
+            out->ret_width = 0u;
+            out->ret_abi_ambiguous = false;
+            all_x0_scratch = false;
           }
         }
       }
@@ -6423,7 +6856,10 @@ HexStatus build_arm64_ssa(
           if (out->insts[x0_id].op != OP_COPY) break;
           x0_id = out->insts[x0_id].src0;
         }
-        const bool is_unwritten = classify_joined_x0(x0_id, b) == 2u ||
+        bool cj_oom = false;
+        const uint16_t cj_res = classify_joined_x0(x0_id, b, &cj_oom);
+        if (cj_oom) return HEX_ERR_OOM;
+        const bool is_unwritten = (cj_res == kJoinFp) ||
             (x0_id >= out->num_insts) ||
             (out->insts[x0_id].op == OP_PARAM) ||
             (out->insts[x0_id].op == OP_CALL_CLOBBER) ||
@@ -6883,13 +7319,28 @@ HexStatus build_arm64_ssa(
         if (!found_scalar_def) consistent = false;
       }
       if (consistent && fp_width != 0u) {
-        out->has_ret_val = true;
-        out->ret_is_fp = true;
-        out->ret_width = fp_width;
-        for (uint32_t b = 0u; b < nb; ++b) {
-          if (out->cfg.reachable_mask[b] && out->terms[b].op == TERM_RET) {
-            // Install the return root before SSA optimization/DCE.
-            out->terms[b].val = ret_vec[b];
+        bool has_local_hfa_hi = false;
+        for (uint32_t b = 0u; b < nb && !has_local_hfa_hi; ++b) {
+          if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+          for (uint32_t k = 0u; k < 3u && !has_local_hfa_hi; ++k) {
+            if (has_unused_local_hfa_hi_piece(ret_vec_hi[b * 3u + k], fp_width)) {
+              has_local_hfa_hi = true;
+            }
+          }
+        }
+        if (has_local_hfa_hi) {
+          // Local multi-register HFA/HVA return (v0, v1..v3) cannot be lowered
+          // through single-root TERM_RET without silently dropping v1..v3 via DCE.
+          out->ret_abi_ambiguous = true;
+        } else {
+          out->has_ret_val = true;
+          out->ret_is_fp = true;
+          out->ret_width = fp_width;
+          for (uint32_t b = 0u; b < nb; ++b) {
+            if (out->cfg.reachable_mask[b] && out->terms[b].op == TERM_RET) {
+              // Install the return root before SSA optimization/DCE.
+              out->terms[b].val = ret_vec[b];
+            }
           }
         }
       }

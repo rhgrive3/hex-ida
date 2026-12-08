@@ -408,7 +408,8 @@ IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bit
     return IrType::uint_n(8u);
   }
   if (str_eq_lit(p, n, "uint16_t") || str_eq_lit(p, n, "uint16") ||
-      str_eq_lit(p, n, "unsigned short") || str_eq_lit(p, n, "unsigned __int16")) {
+      str_eq_lit(p, n, "unsigned short") || str_eq_lit(p, n, "unsigned short int") ||
+      str_eq_lit(p, n, "short unsigned int") || str_eq_lit(p, n, "unsigned __int16")) {
     return IrType::uint_n(16u);
   }
   if (str_eq_lit(p, n, "uint32_t") || str_eq_lit(p, n, "uint32") ||
@@ -418,7 +419,10 @@ IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bit
   }
   if (str_eq_lit(p, n, "uint64_t") || str_eq_lit(p, n, "uint64") ||
       str_eq_lit(p, n, "size_t") || str_eq_lit(p, n, "uintptr_t") ||
-      str_eq_lit(p, n, "unsigned long") || str_eq_lit(p, n, "unsigned long long") ||
+      str_eq_lit(p, n, "unsigned long") || str_eq_lit(p, n, "unsigned long int") ||
+      str_eq_lit(p, n, "long unsigned int") || str_eq_lit(p, n, "long unsigned") ||
+      str_eq_lit(p, n, "unsigned long long") || str_eq_lit(p, n, "unsigned long long int") ||
+      str_eq_lit(p, n, "long long unsigned int") || str_eq_lit(p, n, "long long unsigned") ||
       str_eq_lit(p, n, "unsigned __int64")) {
     return IrType::uint_n(64u);
   }
@@ -434,7 +438,8 @@ IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bit
     return IrType::int_n(8u);
   }
   if (str_eq_lit(p, n, "int16_t") || str_eq_lit(p, n, "int16") ||
-      str_eq_lit(p, n, "short") || str_eq_lit(p, n, "signed short") ||
+      str_eq_lit(p, n, "short") || str_eq_lit(p, n, "short int") ||
+      str_eq_lit(p, n, "signed short") || str_eq_lit(p, n, "signed short int") ||
       str_eq_lit(p, n, "__int16")) {
     return IrType::int_n(16u);
   }
@@ -446,7 +451,10 @@ IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bit
   if (str_eq_lit(p, n, "int64_t") || str_eq_lit(p, n, "int64") ||
       str_eq_lit(p, n, "ssize_t") || str_eq_lit(p, n, "intptr_t") ||
       str_eq_lit(p, n, "ptrdiff_t") || str_eq_lit(p, n, "long") ||
-      str_eq_lit(p, n, "long long") || str_eq_lit(p, n, "__int64")) {
+      str_eq_lit(p, n, "long int") || str_eq_lit(p, n, "signed long") ||
+      str_eq_lit(p, n, "signed long int") || str_eq_lit(p, n, "long long") ||
+      str_eq_lit(p, n, "long long int") || str_eq_lit(p, n, "signed long long") ||
+      str_eq_lit(p, n, "signed long long int") || str_eq_lit(p, n, "__int64")) {
     return IrType::int_n(64u);
   }
   if (str_eq_lit(p, n, "__int128_t") || str_eq_lit(p, n, "int128_t") ||

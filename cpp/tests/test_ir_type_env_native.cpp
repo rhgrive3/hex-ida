@@ -515,6 +515,25 @@ void test_determinism(void) {
 
 }  // namespace
 
+
+static void test_parse_c_type_multiword_integers() {
+  assert(parse_c_type("long int").equals(IrType::int_n(64u)));
+  assert(parse_c_type("signed long").equals(IrType::int_n(64u)));
+  assert(parse_c_type("signed long int").equals(IrType::int_n(64u)));
+  assert(parse_c_type("long long int").equals(IrType::int_n(64u)));
+  assert(parse_c_type("signed long long").equals(IrType::int_n(64u)));
+  assert(parse_c_type("signed long long int").equals(IrType::int_n(64u)));
+  assert(parse_c_type("unsigned long int").equals(IrType::uint_n(64u)));
+  assert(parse_c_type("long unsigned int").equals(IrType::uint_n(64u)));
+  assert(parse_c_type("unsigned long long int").equals(IrType::uint_n(64u)));
+  assert(parse_c_type("long long unsigned int").equals(IrType::uint_n(64u)));
+  assert(parse_c_type("short int").equals(IrType::int_n(16u)));
+  assert(parse_c_type("signed short int").equals(IrType::int_n(16u)));
+  assert(parse_c_type("unsigned short int").equals(IrType::uint_n(16u)));
+  assert(parse_c_type("signed int").equals(IrType::int_n(32u)));
+  assert(parse_c_type("CGFloat").is_unknown());
+}
+
 int main(void) {
   test_unmounted_til_degradation();
   test_mounted_til_internal_api();
@@ -523,5 +542,6 @@ int main(void) {
   test_reserved_keyword_and_collision_suffix();
   test_determinism();
   printf("test_ir_type_env_native: ALL PASS\n");
+  test_parse_c_type_multiword_integers();
   return 0;
 }

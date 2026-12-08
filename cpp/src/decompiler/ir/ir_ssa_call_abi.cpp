@@ -108,6 +108,7 @@ struct CallAbiScratch {
   SpLoadEntry* sp_loads = nullptr;
   uint32_t num_sp_loads = 0u;
   uint8_t* saved_store_flags = nullptr;
+  uint8_t* can_reach_return = nullptr;
 };
 
 bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScratch* out) {
@@ -178,7 +179,106 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
     out->sp_loads[out->num_sp_loads++] = SpLoadEntry{i, rlo, rhi};
   }
 
+  // Mark every CFG block that has a path to a TERM_RET or TERM_TAILCALL exit.
+  if (fn.num_blocks > 0u && fn.terms && fn.succ_off && fn.succ_dst) {
+    const uint32_t nb = fn.num_blocks;
+    out->can_reach_return = hex::arena_alloc_zeroed<uint8_t>(arena, nb);
+    if (!out->can_reach_return) return false;
+    hex::ArenaScope rev_sc(arena);
+    uint32_t* pred_off = hex::arena_alloc_zeroed<uint32_t>(arena, nb + 1u);
+    uint32_t* pred_cur = arena.alloc<uint32_t>(nb);
+    uint32_t* q = arena.alloc<uint32_t>(nb);
+    if (!pred_off || !pred_cur || !q) return false;
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
+      for (uint32_t e = fn.succ_off[b]; e < fn.succ_off[b + 1u]; ++e) {
+        const int32_t dst = fn.succ_dst[e];
+        if (dst >= 0 && static_cast<uint32_t>(dst) < nb) ++pred_off[static_cast<uint32_t>(dst) + 1u];
+      }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) pred_off[b + 1u] += pred_off[b];
+    const uint32_t total_edges = pred_off[nb];
+    uint32_t* pred_src = arena.alloc<uint32_t>(total_edges > 0u ? total_edges : 1u);
+    if (!pred_src) return false;
+    for (uint32_t b = 0u; b < nb; ++b) pred_cur[b] = pred_off[b];
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
+      for (uint32_t e = fn.succ_off[b]; e < fn.succ_off[b + 1u]; ++e) {
+        const int32_t dst = fn.succ_dst[e];
+        if (dst >= 0 && static_cast<uint32_t>(dst) < nb) {
+          pred_src[pred_cur[static_cast<uint32_t>(dst)]++] = b;
+        }
+      }
+    }
+    uint32_t qh = 0u, qt = 0u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
+      if (fn.terms[b].op == TERM_RET || fn.terms[b].op == TERM_TAILCALL) {
+        out->can_reach_return[b] = 1u;
+        q[qt++] = b;
+      }
+    }
+    while (qh < qt) {
+      const uint32_t cur = q[qh++];
+      for (uint32_t e = pred_off[cur]; e < pred_off[cur + 1u]; ++e) {
+        const uint32_t pr = pred_src[e];
+        if (out->can_reach_return[pr] == 0u) {
+          out->can_reach_return[pr] = 1u;
+          q[qt++] = pr;
+        }
+      }
+    }
+  }
+
   return true;
+}
+
+// Returns true iff every non-COPY/non-PHI leaf of val is OP_CALL_CLOBBER
+// (meaning a dominating call clobbered this register and no path wrote or
+// forwarded an incoming OP_PARAM into it).
+bool is_definitely_call_clobbered(const SsaFunction& fn, uint32_t val, MemSsaScratch& ms) {
+  const uint32_t ni = fn.num_insts;
+  if (val == kNoVal || val >= ni) return false;
+  if (!ms.stamp || !ms.worklist || ms.cap < ni) return false;
+  const uint32_t st = ms.next_stamp();
+  uint32_t np = 0u;
+  ms.stamp[val] = st;
+  ms.worklist[np++] = val;
+  bool saw_clobber = false;
+  while (np != 0u) {
+    const uint32_t cur = ms.worklist[--np];
+    if (cur >= ni) return false;
+    const IrInst& ins = fn.insts[cur];
+    if (ins.op == OP_CALL_CLOBBER) {
+      saw_clobber = true;
+      continue;
+    }
+    if (ins.op == OP_COPY) {
+      if (ins.src0 >= ni) return false;
+      if (ms.stamp[ins.src0] != st) {
+        ms.stamp[ins.src0] = st;
+        ms.worklist[np++] = ins.src0;
+      }
+      continue;
+    }
+    if (ins.op == OP_PHI) {
+      if (!fn.phi_args || ins.phi_cnt == 0u ||
+          ins.phi_off > fn.num_phi_args || ins.phi_cnt > fn.num_phi_args - ins.phi_off) {
+        return false;
+      }
+      for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+        const uint32_t pv = fn.phi_args[ins.phi_off + k].val;
+        if (pv >= ni) return false;
+        if (ms.stamp[pv] != st) {
+          ms.stamp[pv] = st;
+          ms.worklist[np++] = pv;
+        }
+      }
+      continue;
+    }
+    return false;
+  }
+  return saw_clobber;
 }
 
 // A saved register's entry value is not necessarily a prologue-only spill:
@@ -349,6 +449,7 @@ bool dead_reload_reads_call_memory(const SsaFunction& fn, uint32_t token, uint32
 // observable stack argument is absent.
 bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst_id,
                                         const SsaCallRegSnapshot* snap, bool check_all_stores,
+                                        hex::abi::Arm64AbiVariant variant,
                                         CallAbiScratch& scratch) {
   const uint32_t ni = fn.num_insts;
   if (call_inst_id >= ni || !snap || snap->sp >= ni) return true;
@@ -365,6 +466,34 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
     return true;
   };
 
+  // On a returning non-tail call, if the caller's own epilogue-restored frame
+  // record (x29/x30) occupies [sp, #0..7] and reaches the call, the caller
+  // allocated no outgoing stack argument area below its frame record, so
+  // ordinary stores at off >= 16 are caller locals rather than stack args.
+  bool returning_frame_record_at_sp0 = false;
+  if (call.op != OP_TAILCALL && scratch.can_reach_return &&
+      call.block < fn.num_blocks && scratch.can_reach_return[call.block] != 0u) {
+    for (uint32_t fid = 0u; fid < ni; ++fid) {
+      const IrInst& fv = fn.insts[fid];
+      if (fv.dead || fv.op != OP_MEM_STORE) continue;
+      if ((fv.mem_flags & IR_MEM_FRAME_RECORD) == 0u ||
+          (fv.mem_flags & IR_MEM_CALLEE_SPILL) == 0u) continue;
+      if (!scratch.sp_table.is_derived(fv.src0) || fv.mem_bytes == 0u) continue;
+      int64_t foff = 0LL, fend = 0LL;
+      if (!scratch.sp_table.relative_offset(fn.insts, fv.src0, snap->sp, &foff) ||
+          __builtin_add_overflow(foff, static_cast<int64_t>(fv.mem_bytes), &fend)) {
+        continue;
+      }
+      if (foff <= 0LL && fend >= 8LL &&
+          memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                      call.mem_token, fid, 0LL, 8LL,
+                                      sp_rel_lambda, scratch.ms_kill)) {
+        returning_frame_record_at_sp0 = true;
+        break;
+      }
+    }
+  }
+
   const uint32_t st = scratch.ms.next_stamp();
   uint32_t np = 0u;
   scratch.ms.stamp[call.mem_token] = st;
@@ -376,6 +505,32 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
     const IrInst& v = fn.insts[id];
     if (v.dead) return true;
     if (v.op == OP_PARAM && v.reg_class == REG_CLASS_MEM) continue;
+    // F-03: Under Darwin ARM64 / Swift, anonymous variadic arguments start at
+    // [sp, #0..]. On a cold non-returning call, even a store marked
+    // IR_MEM_FRAME_RECORD or IR_MEM_CALLEE_SPILL that occupies [sp, #0..7] is
+    // live in memory and not restored on this path, so fail closed.
+    const bool darwin_cold_noreturn =
+        (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
+         variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) &&
+        call.op != OP_TAILCALL && scratch.can_reach_return &&
+        call.block < fn.num_blocks && scratch.can_reach_return[call.block] == 0u;
+    if (darwin_cold_noreturn && v.op == OP_MEM_STORE && !v.dead &&
+        (v.mem_flags & (IR_MEM_FRAME_RECORD | IR_MEM_CALLEE_SPILL)) != 0u &&
+        scratch.sp_table.is_derived(v.src0)) {
+      int64_t foff = 0LL, fend = 0LL;
+      if (v.mem_bytes == 0u ||
+          !scratch.sp_table.relative_offset(fn.insts, v.src0, snap->sp, &foff) ||
+          __builtin_add_overflow(foff, static_cast<int64_t>(v.mem_bytes), &fend)) {
+        return true;
+      }
+      if (fend > 0LL && foff < 8LL &&
+          memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
+                                      call.mem_token, id, (foff < 0LL) ? 0LL : foff,
+                                      (fend < 8LL) ? fend : 8LL,
+                                      sp_rel_lambda, scratch.ms_kill)) {
+        return true;
+      }
+    }
     if (is_stack_store(scratch.sp_table, v)) {
       const bool saved_value = scratch.saved_store_flags
           ? (scratch.saved_store_flags[id] != 0u)
@@ -387,11 +542,11 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
           __builtin_add_overflow(off, static_cast<int64_t>(v.mem_bytes), &end)) {
         return true;
       }
-      // For ordinary (non-saved) stores at off >= 8, the decision below only
-      // sets has_high_unexplained and still returns false unless a [sp, #0..7]
-      // store fails. Skip the expensive reachability and reload scans up front
-      // to avoid O(calls * stores * loads) blowups on large Darwin functions.
-      if (end > 0LL && (saved_value || off < 8LL)) {
+      // F-02: Inspect all reaching stack stores with end > 0 (including ordinary
+      // stores at off >= 8, e.g. 2nd stack word with uninitialized padding at [sp, #0]),
+      // unless a live epilogue-restored frame record occupies [sp, #0..7] on a
+      // returning call (in which case ordinary stores above [sp, #0..15] are locals).
+      if (end > 0LL && (saved_value || !returning_frame_record_at_sp0 || off < 16LL)) {
         if (memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args,
                                         call.mem_token, id, (off < 0LL) ? 0LL : off, end,
                                         sp_rel_lambda, scratch.ms_kill)) {
@@ -1084,8 +1239,12 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
 
   bool has_stack_store = false;
   bool has_saved_stack_store = false;
+  bool has_any_sp_store = false;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
+    if (ins.op == OP_MEM_STORE && !ins.dead && scratch.sp_table.is_derived(ins.src0)) {
+      has_any_sp_store = true;
+    }
     if (is_stack_store(scratch.sp_table, ins)) {
       has_stack_store = true;
       if (stores_saved_value(fn, ins, scratch.ms)) {
@@ -1161,6 +1320,23 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           possible_bank_overflow = (cnt > 0u && !any_match) || max_gp_prefix >= 7u || max_fp_prefix >= 5u;
         }
       }
+      // F-04: An AAPCS64 wrapper forwarding unchanged incoming OP_PARAM registers
+      // in x0..x7 / v0..v7 can overflow to [sp, #0..] even when call_arg_cnt == 0.
+      // Bank overflow is only impossible when x6..x7 and v4..v7 are all definitely
+      // clobbered by a dominating call.
+      if (!possible_bank_overflow && snap) {
+        const bool gp_may_forward =
+            !is_definitely_call_clobbered(fn, snap->gp[6], scratch.ms) ||
+            !is_definitely_call_clobbered(fn, snap->gp[7], scratch.ms);
+        const bool fp_may_forward =
+            !is_definitely_call_clobbered(fn, snap->vec[4], scratch.ms) ||
+            !is_definitely_call_clobbered(fn, snap->vec[5], scratch.ms) ||
+            !is_definitely_call_clobbered(fn, snap->vec[6], scratch.ms) ||
+            !is_definitely_call_clobbered(fn, snap->vec[7], scratch.ms);
+        if (gp_may_forward || fp_may_forward) {
+          possible_bank_overflow = true;
+        }
+      }
       // Darwin C anonymous variadic arguments go on the stack regardless of
       // how many fixed arguments occupy either register bank, and Swift wrappers
       // forwarding unchanged register args can also pass fixed stack arguments
@@ -1169,8 +1345,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
           variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64;
       const bool check_all_stores = possible_bank_overflow || darwin_stack_varargs;
-      s.unprototyped_stack_args_unknown = (has_saved_stack_store || (has_stack_store && check_all_stores)) &&
-          unknown_stack_args_may_read_store(fn, i, snap, check_all_stores, scratch);
+      const bool darwin_cold_has_sp_store =
+          darwin_stack_varargs && has_any_sp_store && ins.op != OP_TAILCALL &&
+          scratch.can_reach_return && ins.block < fn.num_blocks &&
+          scratch.can_reach_return[ins.block] == 0u;
+      s.unprototyped_stack_args_unknown =
+          (has_saved_stack_store || (has_stack_store && check_all_stores) || darwin_cold_has_sp_store) &&
+          unknown_stack_args_may_read_store(fn, i, snap, check_all_stores, variant, scratch);
       continue;
     }
 

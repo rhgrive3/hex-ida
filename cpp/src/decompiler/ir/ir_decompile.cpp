@@ -740,37 +740,114 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
 
   if (fn.has_ret_val && !fn.ret_is_fp && !(in.user_ctx && in.user_ctx->has_ret_type()) &&
       every_ret_forwards_void_call(fn, table)) {
-    // Drop the residue return root before type propagation and C lowering.
+    // Drop the residue return root (including cyclic loop PHIs and wide DAGs)
+    // before type propagation and C lowering, keeping use_count exact.
     fn.has_ret_val = false;
     fn.ret_width = 0u;
+    const uint32_t ni = fn.num_insts;
+    hex::ArenaScope void_drop_scope(scratch_arena);
+    uint8_t* in_chain = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, ni > 0u ? ni : 1u);
+    uint8_t* keep_live = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, ni > 0u ? ni : 1u);
+    uint32_t* work = scratch_arena.alloc<uint32_t>(ni > 0u ? ni : 1u);
+    if (!in_chain || !keep_live || !work) {
+      out->status = HEX_ERR_OOM;
+      out->failed_stage = IRV2_OOM;
+      return HEX_ERR_OOM;
+    }
+    uint32_t wt = 0u;
+    auto enqueue_chain = [&](uint32_t id) {
+      if (id >= ni || in_chain[id] != 0u || fn.insts[id].dead != 0u) return;
+      const IrOp op = fn.insts[id].op;
+      if (op != OP_COPY && op != OP_PHI) return;
+      in_chain[id] = 1u;
+      work[wt++] = id;
+    };
     for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
       if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
       const uint32_t root = fn.terms[b].val;
       fn.terms[b].val = kNoVal;
-      if (root >= fn.num_insts) continue;
-      uint32_t drop_work[64] = {root};
-      uint32_t drop_cnt = 1u;
-      for (uint32_t j = 0u; j < drop_cnt; ++j) {
-        const uint32_t id = drop_work[j];
-        if (id >= fn.num_insts) continue;
-        IrInst& ins = fn.insts[id];
-        if (ins.use_count > 0u) --ins.use_count;
-        if (ins.use_count != 0u || ins.dead != 0u) continue;
-        if (ins.op == OP_COPY) {
-          ins.dead = 1u;
-          if (ins.src0 < fn.num_insts && drop_cnt < 64u) {
-            drop_work[drop_cnt++] = ins.src0;
-          }
-        } else if (ins.op == OP_PHI) {
-          ins.dead = 1u;
-          if (fn.phi_args && ins.phi_cnt > 0u &&
-              ins.phi_off <= fn.num_phi_args &&
-              ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
-            for (uint32_t k = 0u; k < ins.phi_cnt && drop_cnt < 64u; ++k) {
-              const uint32_t arm_val = fn.phi_args[ins.phi_off + k].val;
-              if (arm_val < fn.num_insts) drop_work[drop_cnt++] = arm_val;
-            }
-          }
+      if (root < ni) {
+        if (fn.insts[root].use_count > 0u) --fn.insts[root].use_count;
+        enqueue_chain(root);
+      }
+    }
+    for (uint32_t wh = 0u; wh < wt; ++wh) {
+      const IrInst& ins = fn.insts[work[wh]];
+      if (ins.op == OP_COPY) {
+        enqueue_chain(ins.src0);
+      } else if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
+                 ins.phi_off <= fn.num_phi_args &&
+                 ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          enqueue_chain(fn.phi_args[ins.phi_off + k].val);
+        }
+      }
+    }
+    uint32_t kwt = 0u;
+    auto mark_keep = [&](uint32_t id) {
+      if (id < ni && in_chain[id] != 0u && keep_live[id] == 0u) {
+        keep_live[id] = 1u;
+        work[kwt++] = id;
+      }
+    };
+    for (uint32_t i = 0u; i < ni; ++i) {
+      if (in_chain[i] != 0u || fn.insts[i].dead != 0u) continue;
+      const IrInst& ins = fn.insts[i];
+      if (ins.op == OP_NOP) continue;
+      mark_keep(ins.src0);
+      mark_keep(ins.src1);
+      mark_keep(ins.src2);
+      if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
+        mark_keep(static_cast<uint32_t>(ins.imm));
+      }
+      if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
+          ins.phi_off <= fn.num_phi_args &&
+          ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          mark_keep(fn.phi_args[ins.phi_off + k].val);
+        }
+      }
+      if (fn.call_args && ins.call_arg_cnt > 0u &&
+          ins.call_arg_off <= fn.num_call_args &&
+          ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+        for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+          mark_keep(fn.call_args[ins.call_arg_off + k]);
+        }
+      }
+    }
+    for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+      if (!fn.cfg.reachable_mask[b] || fn.terms[b].op == TERM_RET) continue;
+      mark_keep(fn.terms[b].val);
+    }
+    for (uint32_t kwh = 0u; kwh < kwt; ++kwh) {
+      const IrInst& ins = fn.insts[work[kwh]];
+      if (ins.op == OP_COPY) {
+        mark_keep(ins.src0);
+      } else if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
+                 ins.phi_off <= fn.num_phi_args &&
+                 ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          mark_keep(fn.phi_args[ins.phi_off + k].val);
+        }
+      }
+    }
+    auto dec_surviving = [&](uint32_t target) {
+      if (target < ni && (in_chain[target] == 0u || keep_live[target] != 0u)) {
+        if (fn.insts[target].use_count > 0u) --fn.insts[target].use_count;
+      }
+    };
+    for (uint32_t i = 0u; i < ni; ++i) {
+      if (in_chain[i] == 0u || keep_live[i] != 0u) continue;
+      IrInst& ins = fn.insts[i];
+      ins.dead = 1u;
+      ins.use_count = 0u;
+      if (ins.op == OP_COPY) {
+        dec_surviving(ins.src0);
+      } else if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
+                 ins.phi_off <= fn.num_phi_args &&
+                 ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          dec_surviving(fn.phi_args[ins.phi_off + k].val);
         }
       }
     }
@@ -1059,17 +1136,23 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     // view into an implicit C numeric conversion. An unchanged D0 result
     // observed as S0 is a bit view, not a double-to-float conversion.
     // Until a matching return root is available, reject the mismatch.
-    const bool declared_fp = declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE;
+    const bool declared_fp =
+        declared.ptr_depth == 0u &&
+        (declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE);
+    const bool declared_vec =
+        declared.ptr_depth == 0u && declared.kind == TypeKind::VEC;
     // An unresolved spelling is no evidence that the declared type is FP:
     // only admit an FP result under a known Apple FP alias of the same width.
+    // SIMD vectors (TypeKind::VEC) cannot match a scalar FP/GP local return root.
     const uint32_t alias_fp_bits = declared.is_unknown()
         ? known_fp_alias_bits(in.user_ctx->ret_type, in.user_ctx->ret_type_len)
         : 0u;
     const bool declared_return_bank_mismatch = !user_declares_void_return(in.user_ctx) &&
         (declared_fp
           ? (!fn.has_ret_val || !fn.ret_is_fp || declared.bit_width != fn.ret_width)
-          : (fn.ret_is_fp &&
-             (!declared.is_unknown() || alias_fp_bits == 0u || alias_fp_bits != fn.ret_width)));
+          : (declared_vec ||
+             (fn.ret_is_fp &&
+              (!declared.is_unknown() || alias_fp_bits == 0u || alias_fp_bits != fn.ret_width))));
     if (declared_return_bank_mismatch) {
       out->status = HEX_ERR_UNSUPPORTED;
       out->failed_stage = IRV2_VALIDATE;

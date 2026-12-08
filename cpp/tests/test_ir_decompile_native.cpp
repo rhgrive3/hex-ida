@@ -156,6 +156,7 @@ static bool resolve_double_g(void* user, uint64_t target, uint32_t /*call_inst_i
   out->arg_count = 1u;
   out->fixed_param_count = -1;
   out->args = &kDoubleDesc;
+  out->has_return = true;
   out->ret = kDoubleDesc;
   return true;
 }
@@ -2076,6 +2077,56 @@ static void test_local_movz_branch_prunes_opaque_return_arm() {
   run(0x52800001u, 0x34000061u, true, false, true);  // another entry can bypass MOVZ
 }
 
+
+static void test_declared_return_multiword_int_func_vec_and_cgfloat() {
+  const uint32_t fp_fn[] = {
+      0x1E612800u,  // fadd d0, d0, d1
+      0xD65F03C0u,  // ret
+  };
+  auto run_with_ret = [&](const char* ret_ty) -> HexStatus {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::UserDecompileContext uctx{};
+    if (uctx.set_func("f", 1u, ret_ty, static_cast<uint32_t>(std::strlen(ret_ty))) != HEX_OK) return HEX_ERR_INVALID_ARG;
+    IrV2Inputs in{};
+    in.words = fp_fn;
+    in.word_count = 2u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.user_ctx = &uctx;
+    IrV2Result res{};
+    return decompile_arm64_ir_v2(out, scratch, in, &res);
+  };
+  // Multi-word C integer return on double-returning function MUST be rejected.
+  CHECK(run_with_ret("long int") == HEX_ERR_UNSUPPORTED);
+  CHECK(run_with_ret("unsigned long int") == HEX_ERR_UNSUPPORTED);
+  CHECK(run_with_ret("long long int") == HEX_ERR_UNSUPPORTED);
+  CHECK(run_with_ret("short int") == HEX_ERR_UNSUPPORTED);
+  // Function pointer (TypeKind::FUNC) and SIMD vector (TypeKind::VEC) MUST be rejected.
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::UserDecompileContext uctx{};
+    CHECK(uctx.set_func("f", 1u, nullptr, 0u) == HEX_OK);
+    std::memcpy(uctx.ret_type, "void (*)(int)", 14u);
+    uctx.ret_type_len = 13u;
+    IrV2Inputs in{};
+    in.words = fp_fn;
+    in.word_count = 2u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.user_ctx = &uctx;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(res.failed_stage == IRV2_VALIDATE);
+  }
+  CHECK(run_with_ret("float32x4_t") == HEX_ERR_UNSUPPORTED);
+  // Unresolved typedef (CGFloat -> TypeKind::UNKNOWN) MUST remain accepted.
+  CHECK(run_with_ret("CGFloat") == HEX_OK);
+}
+
 int main() {
   test_local_movz_branch_prunes_opaque_return_arm();
   test_zero_register_branch_prunes_opaque_return_arm();
@@ -2110,6 +2161,7 @@ int main() {
   test_oom_1k_out_arena();
   test_determinism();
   test_known_noreturn_bl_cfg_termination();
+  test_declared_return_multiword_int_func_vec_and_cgfloat();
   std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   test_work_budget_stages_and_equivalence();
   return 0;

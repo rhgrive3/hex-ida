@@ -756,8 +756,24 @@ struct LoweringCtx {
     return cast;
   }
 
+  // Widen narrow (<64-bit) integer or bool values to uint64_t before casting
+  // to a pointer type in raw address contexts, avoiding -Wint-to-pointer-cast
+  // while preserving AArch64 W-register zero-extension semantics.
+  CExpr* widen_int_for_ptr_cast(CExpr* expr, uint64_t addr, uint32_t blk) const {
+    if (!expr || expr->type.ptr_depth > 0u || expr->type.kind == CTYPE_PTR) return expr;
+    if (expr->type.kind == CTYPE_INT && expr->type.width_bits > 0u && expr->type.width_bits < 64u) {
+      expr = required_cast(CType::u(expr->type.width_bits), expr, addr, blk);
+    }
+    if (expr && (expr->type.kind == CTYPE_BOOL ||
+                 ((expr->type.kind == CTYPE_UINT || expr->type.kind == CTYPE_INT) &&
+                  expr->type.width_bits > 0u && expr->type.width_bits < 64u))) {
+      expr = required_cast(CType::u(64u), expr, addr, blk);
+    }
+    return expr;
+  }
+
   // Insert explicit C11-compliant ptr <-> GP-int casts when an assignment,
-  // return, or self-call argument bridges a pointer and an integer type.
+  // return, ternary arm, or self-call argument bridges a pointer and an integer type.
   CExpr* coerce_assign_rhs(const CType& dst_ty, CExpr* rhs, uint64_t addr, uint32_t blk,
                            uint32_t raw_source_id = kNoVal) const {
     if (!rhs || !dst_ty.is_known() || !rhs->type.is_known()) return rhs;
@@ -813,6 +829,21 @@ struct LoweringCtx {
         return bits;
       }
       return required_cast(dst_ty, bits, addr, blk);
+    }
+    const bool dst_fp = (!dst_ptr && dst_ty.kind == CTYPE_FLOAT &&
+                         (dst_ty.width_bits == 32u || dst_ty.width_bits == 64u));
+    if (dst_fp && !rhs_ptr &&
+        (rhs->type.kind == CTYPE_UINT || rhs->type.kind == CTYPE_INT)) {
+      // Raw integer bits (e.g. 64-bit NEON movi d0, #imm) assigned to a scalar
+      // FP variable must bit-reinterpret via union cast, never numerically convert.
+      const uint8_t fb = static_cast<uint8_t>(dst_ty.width_bits);
+      CExpr* uval = rhs;
+      if (rhs->type.kind == CTYPE_INT && rhs->type.width_bits > 0u &&
+          rhs->type.width_bits < fb) {
+        uval = required_cast(CType::u(rhs->type.width_bits), uval, addr, blk);
+      }
+      CExpr* raw_bits = required_cast(CType::u(fb), uval, addr, blk);
+      return builder->make_bit_cast(CType::f(fb), raw_bits, addr, blk);
     }
     return rhs;
   }
@@ -1018,7 +1049,7 @@ struct LoweringCtx {
       return builder->make_var(hex::StringView(slot->name, slot->name_len), slot->type, pc, blk);
     }
     const auto original_byte_lvalue = [&]() {
-      CExpr* addr = build_val_expr(addr_val, depth + 1u);
+      CExpr* addr = widen_int_for_ptr_cast(build_val_expr(addr_val, depth + 1u), pc, blk);
       CExpr* ptr = required_cast(CType::ptr_to(elem_ty), addr, pc, blk);
       return builder->make_deref(ptr, elem_ty, pc, blk);
     };
@@ -1091,7 +1122,7 @@ struct LoweringCtx {
         // No recovered struct pointer type: `base->field_0xNN` would not compile
         // (base is void* or an integer, including untyped swift_self). Emit the
         // typed byte-offset dereference it stands for: *(T*)((uint8_t*)base + off)
-        CExpr* p = builder->make_cast(CType::ptr_to(CType::u(8u)), base, pc, blk);
+        CExpr* p = builder->make_cast(CType::ptr_to(CType::u(8u)), widen_int_for_ptr_cast(base, pc, blk), pc, blk);
         if (pa.field_offset != 0LL) {
           CExpr* off = builder->make_const_int(static_cast<uint64_t>(pa.field_offset), CType::u(64u), false,
                                                pa.field_offset >= 0x10LL, pc, blk);
@@ -1117,7 +1148,7 @@ struct LoweringCtx {
     }
     CExpr* ptr = build_val_expr(addr_val, depth + 1u);
     if (ptr && ptr_needs_cast(ptr->type, elem_ty)) {
-      ptr = builder->make_cast(CType::ptr_to(elem_ty), ptr, pc, blk);
+      ptr = builder->make_cast(CType::ptr_to(elem_ty), widen_int_for_ptr_cast(ptr, pc, blk), pc, blk);
     }
     return builder->make_deref(ptr, elem_ty, pc, blk);
   }
@@ -2072,14 +2103,42 @@ struct LoweringCtx {
       return vec128_extract_scalar_fp(raw_id, bits, pc, blk, depth);
     }
     CExpr* value = build_val_expr(raw_id, depth + 1u);
-    if (value && value->type.ptr_depth == 0u && value->type.kind == CTYPE_FLOAT &&
-        (bits == 32u || bits == 64u) &&
-        (value->type.width_bits == 32u || value->type.width_bits == 64u) &&
-        value->type.width_bits != bits) {
-      // S/D views of the same architectural register are bit views, not
-      // numeric conversions. Scalar S writes clear bits 32..63.
-      CExpr* raw = builder->make_bit_cast(CType::u(value->type.width_bits), value, pc, blk);
-      return builder->make_bit_cast(CType::f(bits), required_cast(CType::u(bits), raw, pc, blk), pc, blk);
+    if (!value || (bits != 32u && bits != 64u) || value->type.ptr_depth != 0u) return value;
+    if (value->type.kind == CTYPE_FLOAT) {
+      if (value->type.width_bits == bits) return value;
+      if (value->type.width_bits == 32u || value->type.width_bits == 64u) {
+        // S/D views of the same architectural register are bit views, not
+        // numeric conversions. Scalar S writes clear bits 32..63.
+        const uint8_t sb = value->type.width_bits;
+        CExpr* raw = nullptr;
+        if (value->kind == CEXPR_BIT_CAST && value->lhs && value->lhs->type.ptr_depth == 0u &&
+            value->lhs->type.kind == CTYPE_UINT && value->lhs->type.width_bits == sb) {
+          raw = value->lhs;
+        } else {
+          raw = builder->make_bit_cast(CType::u(sb), value, pc, blk);
+        }
+        return builder->make_bit_cast(CType::f(bits), required_cast(CType::u(bits), raw, pc, blk), pc, blk);
+      }
+      return value;
+    }
+    if (value->type.kind == CTYPE_CUSTOM &&
+        (value->type.custom_name == hex::StringView("hex_vec64_t", 11u) ||
+         value->type.custom_name == hex::StringView("hex_vec128_t", 12u))) {
+      const uint8_t vb = (value->type.custom_name == hex::StringView("hex_vec64_t", 11u)) ? 64u : 128u;
+      CExpr* vbits = builder->make_bit_cast(CType::u(vb), value, pc, blk);
+      CExpr* dst_bits = (vb == bits) ? vbits : required_cast(CType::u(bits), vbits, pc, blk);
+      return builder->make_bit_cast(CType::f(bits), dst_bits, pc, blk);
+    }
+    if (value->type.kind == CTYPE_UINT || value->type.kind == CTYPE_INT) {
+      // Raw integer bits residing in a V-register (e.g. unsigned __int128 PHI
+      // or movi dN, #imm): zero-extend if narrower signed, truncate if wider,
+      // then bit-cast to the target scalar FP width.
+      CExpr* uval = value;
+      if (value->type.kind == CTYPE_INT && value->type.width_bits > 0u && value->type.width_bits < bits) {
+        uval = required_cast(CType::u(value->type.width_bits), uval, pc, blk);
+      }
+      CExpr* dst_bits = required_cast(CType::u(bits), uval, pc, blk);
+      return builder->make_bit_cast(CType::f(bits), dst_bits, pc, blk);
     }
     return value;
   }
@@ -2503,6 +2562,10 @@ struct LoweringCtx {
                                       : build_val_expr(ins.src1, depth + 1u);
         CExpr* f_expr = scalar_fp_sel ? fp_scalar_operand(ins.src2, ins.width, pc, blk, depth)
                                       : build_val_expr(ins.src2, depth + 1u);
+        if (!scalar_fp_sel) {
+          t_expr = coerce_assign_rhs(ty, t_expr, pc, blk, ins.src1);
+          f_expr = coerce_assign_rhs(ty, f_expr, pc, blk, ins.src2);
+        }
         return builder->make_ternary(cond, t_expr, f_expr, ty, pc, blk);
       }
 
@@ -3288,7 +3351,17 @@ struct LoweringCtx {
       case OP_CALL_CLOBBER: {
         if (ins.subop == CLOBBER_KEEP_LO64 && keep_lo64_resolved &&
             keep_lo64_resolved[idx] && ins.src1 != kNoVal && ins.src1 < inst_count) {
-          return build_val_expr(ins.src1, depth + 1u);
+          uint32_t cur = ins.src1;
+          for (uint32_t hops = 0u; hops < inst_count && cur < inst_count; ++hops) {
+            cur = follow_copies(insts, inst_count, cur);
+            if (cur >= inst_count || insts[cur].op != OP_CALL_CLOBBER ||
+                insts[cur].subop != CLOBBER_KEEP_LO64 || !keep_lo64_resolved[cur] ||
+                insts[cur].src1 == kNoVal || insts[cur].src1 >= inst_count) {
+              break;
+            }
+            cur = insts[cur].src1;
+          }
+          return build_val_expr(cur, depth + 1u);
         }
         // Reuse the one evaluated call result, but only for a proven x1
         // return piece. A caller-saved x1 read alone does not prove an ABI.
@@ -4007,6 +4080,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (ins.dead != 0u || materialized[i] != 0u ||
         (!ir_op_produces_value(ins) && !flags_val) ||
         ins.op == OP_CONST || ins.op == OP_ADDR_GLOBAL || ins.op == OP_COPY ||
+        ins.op == OP_CALL_CLOBBER ||
         ins.reg_class == REG_CLASS_MEM ||
         (ins.reg_class == REG_CLASS_FLAGS && (!flags_val || use_counts[i] == 0u)) ||
         ins.block >= input.block_count) continue;
@@ -5354,11 +5428,58 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (!proven_guessed_q_arg(u.src2)) check_use(u.src2);
     if (input.phi_args && u.phi_cnt > 0u) {
       const bool scalar_vec_phi = (u.op == OP_PHI && u.reg_class == REG_CLASS_VEC && vec128_wide[i] == 0u);
+      bool scalar_vec_phi_bitcopy_ok = false;
+      if (scalar_vec_phi && u.phi_off <= input.phi_arg_count &&
+          u.phi_cnt <= input.phi_arg_count - u.phi_off) {
+        // Require a bit-preserving destination type and valid bit-copyable
+        // incoming arms for the entire PHI before admitting a narrow NEON arm.
+        CAstBuilder probe_b(&scratch_arena);
+        const CType dst_ty = resolve_inst_ctype(probe_b, input.insts, inst_count, i,
+                                                input.types, input.call_abi, false);
+        const bool dst_ok =
+            dst_ty.ptr_depth == 0u &&
+            ((dst_ty.kind == CTYPE_CUSTOM &&
+              (dst_ty.custom_name == hex::StringView("hex_vec64_t", 11u) ||
+               dst_ty.custom_name == hex::StringView("hex_vec128_t", 12u))) ||
+             ((dst_ty.kind == CTYPE_UINT || dst_ty.kind == CTYPE_INT) &&
+              (dst_ty.width_bits == 32u || dst_ty.width_bits == 64u || dst_ty.width_bits == 128u)) ||
+             (dst_ty.kind == CTYPE_FLOAT &&
+              (dst_ty.width_bits == 32u || dst_ty.width_bits == 64u)));
+        if (dst_ok) {
+          scalar_vec_phi_bitcopy_ok = true;
+          for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
+            const uint32_t arm = follow_copies(input.insts, inst_count, input.phi_args[u.phi_off + k].val);
+            if (arm >= inst_count || input.insts[arm].dead != 0u) {
+              scalar_vec_phi_bitcopy_ok = false;
+              break;
+            }
+            if (is_narrow_neon_val(arm)) continue;
+            if (vec128_wide[arm] != 0u) {
+              scalar_vec_phi_bitcopy_ok = false;
+              break;
+            }
+            const CType arm_ty = resolve_inst_ctype(probe_b, input.insts, inst_count, arm,
+                                                    input.types, input.call_abi, false);
+            const bool arm_ok =
+                arm_ty.ptr_depth == 0u &&
+                ((arm_ty.kind == CTYPE_FLOAT && (arm_ty.width_bits == 32u || arm_ty.width_bits == 64u)) ||
+                 ((arm_ty.kind == CTYPE_UINT || arm_ty.kind == CTYPE_INT) &&
+                  (arm_ty.width_bits == 32u || arm_ty.width_bits == 64u || arm_ty.width_bits == 128u)) ||
+                 (arm_ty.kind == CTYPE_CUSTOM &&
+                  (arm_ty.custom_name == hex::StringView("hex_vec64_t", 11u) ||
+                   arm_ty.custom_name == hex::StringView("hex_vec128_t", 12u))));
+            if (!arm_ok) {
+              scalar_vec_phi_bitcopy_ok = false;
+              break;
+            }
+          }
+        }
+      }
       for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
         const uint32_t p = u.phi_off + k;
         if (p < input.phi_arg_count && !proven_guessed_q_arg(input.phi_args[p].val)) {
           const uint32_t arm = follow_copies(input.insts, inst_count, input.phi_args[p].val);
-          if (scalar_vec_phi && is_narrow_neon_val(arm)) continue;
+          if (scalar_vec_phi_bitcopy_ok && is_narrow_neon_val(arm)) continue;
           check_use(input.phi_args[p].val);
         }
       }
@@ -5624,8 +5745,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
 
       CallReturnPlan plan{};
       const SsaCallSite* site = find_call_site(input.call_abi, i);
-      if (site && site->has_proto) {
-        using RetKind = hex::decomp::ir::CallReturnKind;
+      using RetKind = hex::decomp::ir::CallReturnKind;
+      const bool proto_has_ret_plan =
+          site && site->has_proto &&
+          !(site->abi.ret.kind == RetKind::UNKNOWN && !site->abi.ret.partial);
+      if (proto_has_ret_plan) {
         if (site->abi.ret.kind == RetKind::FP_SCALAR && site->ret_value_count == 1u &&
             (site->abi.ret.bits == 32u || site->abi.ret.bits == 64u)) {
           const uint32_t pid = site->ret_value_ids[0];
@@ -5973,6 +6097,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       ++blk_stmt_counts[ins.block];
     }
   }
+  for (uint32_t b = 0u; b < input.block_count; ++b) {
+    if (input.block_terms[b].op == TERM_TRAP && input.block_terms[b].val == kNoVal) {
+      ++blk_stmt_counts[b];
+    }
+  }
   CDecl* extra_atomic_decls = (extra_atomic_cap > 0u)
                                   ? builder.alloc_zero<CDecl>(extra_atomic_cap)
                                   : nullptr;
@@ -6226,6 +6355,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         const bool rhs_is_int = rhs && rhs->type.ptr_depth == 0u &&
             (rhs->type.kind == CTYPE_UINT || rhs->type.kind == CTYPE_INT);
         is_fp = is_fp && !rhs_is_int;
+        if (is_fp && (bytes == 4u || bytes == 8u) && rhs && rhs->type.ptr_depth == 0u &&
+            ((rhs->type.kind == CTYPE_FLOAT && rhs->type.width_bits != static_cast<uint8_t>(bytes * 8u)) ||
+             (rhs->type.kind == CTYPE_CUSTOM &&
+              (rhs->type.custom_name == hex::StringView("hex_vec64_t", 11u) ||
+               rhs->type.custom_name == hex::StringView("hex_vec128_t", 12u))))) {
+          // Storing Sn of a Dn value (or Dn of an Sn value) writes the raw lane
+          // bits (low 32 bits or zero-extended 64 bits), never a float<->double cast.
+          rhs = lctx.fp_scalar_operand(ins.src1, static_cast<uint8_t>(bytes * 8u), ins.pc, b, 0u);
+        }
       }
       CExpr* lhs = lctx.build_mem_lvalue(i, ins.src0, bytes, is_s, is_fp, ins.pc, b, 0u);
       // A GP store writes the low bytes of the register, even when its value
@@ -6357,6 +6495,18 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   for (uint32_t b = 0u; b < input.block_count; ++b) {
     const BlockTerm& term = input.block_terms[b];
     if (sblocks[b].addr == 0ULL) sblocks[b].addr = term.pc;
+    if (term.op == TERM_TRAP && term.val == kNoVal) {
+      CExpr* unreach_call = builder.make_call(hex::StringView("__builtin_unreachable", 21u),
+                                              nullptr, 0u, CType::void_t(), term.pc, b);
+      CStmt* unreach_stmt =
+          unreach_call ? builder.make_expr_stmt(unreach_call, term.pc, b) : nullptr;
+      if (!blk_stmts[b] || !unreach_stmt) {
+        res.arena_oom = true;
+        res.arena_bytes_used = out_arena.used() - arena_start;
+        return res;
+      }
+      blk_stmts[b][blk_stmt_written[b]++] = unreach_stmt;
+    }
     sblocks[b].stmts = blk_stmts[b];
     sblocks[b].stmt_count = blk_stmt_written[b];
     sblocks[b].term_op = term.op;
@@ -6383,6 +6533,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           } else {
             value = lctx.vec_u128_operand(term.val, term.pc, b, 0u);
           }
+        } else if (ret_ty.ptr_depth == 0u && ret_ty.kind == CTYPE_FLOAT &&
+                   (ret_ty.width_bits == 32u || ret_ty.width_bits == 64u)) {
+          value = lctx.fp_scalar_operand(term.val, ret_ty.width_bits, term.pc, b, 0u);
         } else {
           value = lctx.build_val_expr(term.val, 0u);
           // A PHI merging only scalar SIMD definitions can still be lowered
@@ -6694,7 +6847,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         for (uint32_t k = 0u; k < prefix_count; ++k) arr[k] = prefix[k];
         uint32_t w = prefix_count;
         auto build_phi_rhs = [&](uint32_t dst_id, uint32_t val_id, const CType& lhs_ty) -> CExpr* {
+          const bool dst_vec64 = lhs_ty.ptr_depth == 0u && lhs_ty.kind == CTYPE_CUSTOM &&
+              lhs_ty.custom_name == hex::StringView("hex_vec64_t", 11u);
+          const bool dst_vec128 = lhs_ty.ptr_depth == 0u && lhs_ty.kind == CTYPE_CUSTOM &&
+              lhs_ty.custom_name == hex::StringView("hex_vec128_t", 12u);
+          if (dst_vec64 || dst_vec128) {
+            CExpr* rhs = lctx.build_val_expr(val_id, 0u);
+            if (rhs && rhs->type.equals(lhs_ty)) return rhs;
+            CExpr* raw = lctx.vec_u128_operand(val_id, pc, stmt_blk, 0u);
+            if (dst_vec64) raw = lctx.required_cast(CType::u(64u), raw, pc, stmt_blk);
+            return builder.make_bit_cast(lhs_ty, raw, pc, stmt_blk);
+          }
           if (dst_id < inst_count && vec128_wide[dst_id] != 0u) {
+            if (lhs_ty.ptr_depth == 0u && lhs_ty.kind == CTYPE_FLOAT &&
+                (lhs_ty.width_bits == 32u || lhs_ty.width_bits == 64u)) {
+              return lctx.fp_scalar_operand(val_id, lhs_ty.width_bits, pc, stmt_blk, 0u);
+            }
             return lctx.vec_u128_operand(val_id, pc, stmt_blk, 0u);
           }
           const uint32_t vid = follow_copies(input.insts, inst_count, val_id);
@@ -6702,17 +6870,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           // same representation-preserving conversion on every PHI edge.
           if (dst_id < inst_count && input.insts[dst_id].reg_class == REG_CLASS_VEC &&
               lhs_ty.ptr_depth == 0u) {
-            const bool vec64 = lhs_ty.kind == CTYPE_CUSTOM &&
-                lhs_ty.custom_name == hex::StringView("hex_vec64_t", 11u);
-            const bool vec128 = lhs_ty.kind == CTYPE_CUSTOM &&
-                lhs_ty.custom_name == hex::StringView("hex_vec128_t", 12u);
-            if (vec64 || vec128) {
-              CExpr* rhs = lctx.build_val_expr(val_id, 0u);
-              if (rhs && rhs->type.equals(lhs_ty)) return rhs;
-              CExpr* raw = lctx.vec_u128_operand(val_id, pc, stmt_blk, 0u);
-              if (vec64) raw = lctx.required_cast(CType::u(64u), raw, pc, stmt_blk);
-              return builder.make_bit_cast(lhs_ty, raw, pc, stmt_blk);
-            }
             if ((lhs_ty.kind == CTYPE_UINT || lhs_ty.kind == CTYPE_INT) &&
                 (lhs_ty.width_bits == 32u || lhs_ty.width_bits == 64u || lhs_ty.width_bits == 128u)) {
               return lctx.required_cast(lhs_ty, lctx.vec_u128_operand(val_id, pc, stmt_blk, 0u), pc, stmt_blk);

@@ -32,6 +32,65 @@ constexpr uint32_t kStrQ8_X1        = 0x3d800028u;  // STR Q8, [X1]
 uint8_t g_out[1024 * 1024];
 uint8_t g_scratch[2 * 1024 * 1024];
 
+hex::abi::TypeDesc make_double_type_desc() {
+  hex::abi::TypeDesc d{};
+  d.type_name = "double";
+  d.bits = 64u;
+  d.bytes = 8u;
+  d.alignment = 8u;
+  return d;
+}
+
+hex::abi::TypeDesc make_u64_type_desc() {
+  hex::abi::TypeDesc d{};
+  d.type_name = "uint64_t";
+  d.bits = 64u;
+  d.bytes = 8u;
+  d.alignment = 8u;
+  return d;
+}
+
+bool resolve_double_noargs_proto(void*, uint64_t addr, uint32_t, hex::abi::CallPrototype* out) {
+  if (!out) return false;
+  if (addr == 0x3000ULL || addr == 0x4000ULL) {
+    *out = hex::abi::CallPrototype{};
+    out->has_return = true;
+    out->ret = make_double_type_desc();
+    out->has_args = true;
+    out->arg_count = 0u;
+    return true;
+  }
+  return false;
+}
+
+bool resolve_ce07_double_and_sink_proto(void*, uint64_t addr, uint32_t, hex::abi::CallPrototype* out) {
+  if (!out) return false;
+  if (addr == 0x3040ULL) {
+    *out = hex::abi::CallPrototype{};
+    out->has_return = true;
+    out->ret = make_double_type_desc();
+    out->has_args = true;
+    out->arg_count = 0u;
+    return true;
+  }
+  if (addr == 0x308CULL) {
+    static hex::abi::TypeDesc args[2] = {make_double_type_desc(), make_double_type_desc()};
+    *out = hex::abi::CallPrototype{};
+    out->has_return = true;
+    out->ret = make_u64_type_desc();
+    out->has_args = true;
+    out->args = args;
+    out->arg_count = 2u;
+    return true;
+  }
+  return false;
+}
+
+uint32_t enc_bl_rel(uint64_t pc, uint64_t target) {
+  const int64_t diff = static_cast<int64_t>(target - pc);
+  return 0x94000000u | (static_cast<uint32_t>(diff >> 2) & 0x03FFFFFFu);
+}
+
 bool resolve_void_noargs_proto(void*, uint64_t, uint32_t, hex::abi::CallPrototype* out) {
   if (!out) return false;
   *out = hex::abi::CallPrototype{};
@@ -343,6 +402,79 @@ int main() {
     };
     decompile_check(words, "unproto_hfa_f32_2_ret_void_fn", true, "hex_ret_f32x2_t");
     decompile_check(words, "unproto_hfa_f32_2_ret_void_sig", true, "void unproto_hfa_f32_2_ret_void_sig(");
+  }
+
+  // 18. Positive (PRRT_kwDOTzQT387A8qel): diamond known-double calls -> d0 PHI -> return double
+  //     must bit-reinterpret (uint64_t)v1 to double, never numerically convert unsigned __int128.
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_double_noargs_proto;
+    const uint32_t words[] = {
+        0xB4000060u,                       // 0x2000: cbz x0, +12 -> 0x200c
+        enc_bl_rel(0x2004ULL, 0x3000ULL),  // 0x2004: bl 0x3000 (double)
+        0x14000002u,                       // 0x2008: b +8 -> 0x2010
+        enc_bl_rel(0x200CULL, 0x4000ULL),  // 0x200c: bl 0x4000 (double)
+        kRet,                              // 0x2010: ret
+    };
+    decompile_check(words, "diamond_double_call_phi_bitcast_ret", true,
+                    "union { uint64_t from; double to; }", "return v1;", &protos);
+  }
+
+  // 19. Positive (PRRT_kwDOTzQT387A6JtI): narrow NEON FMUL V0.2S + incoming double -> STR D0.
+  {
+    const uint32_t words[] = {
+        0xB4000060u,  // cbz x0, +12
+        0x2E21DC00u,  // fmul v0.2s, v0.2s, v1.2s
+        0x14000001u,  // b +4
+        0xFD000020u,  // str d0, [x1]
+        kRet,
+    };
+    decompile_check(words, "narrow_neon_fmul_and_double_str_d0", true,
+                    "union { uint64_t from; double to; }", "(unsigned __int128)fa1");
+  }
+
+  // 20. Positive (PRRT_kwDOTzQT387A6JtP): 64-bit NEON ADD V0.2S + param PHI -> UMOV W0, V0.S[0].
+  {
+    const uint32_t words[] = {
+        0xB4000060u,  // cbz x0, +12
+        0x0EA18400u,  // add v0.2s, v0.2s, v1.2s
+        0x14000001u,  // b +4
+        0x0E043C00u,  // umov w0, v0.s[0]
+        kRet,
+    };
+    decompile_check(words, "vec64_neon_add_phi_umov", true,
+                    "__hex_a64_neon_lane_get", "(hex_vec64_t)");
+  }
+
+  // 21. Positive (CE-07): double g(); fmov d1, d0; fmov d0, #1.0; bl opaque_sink; ret
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_ce07_double_and_sink_proto;
+    const uint32_t words[] = {
+        enc_bl_rel(0x2000ULL, 0x3040ULL),  // bl double g()
+        0x1E604001u,                       // fmov d1, d0
+        0x1E6E1000u,                       // fmov d0, #1.0
+        enc_bl_rel(0x200CULL, 0x308CULL),  // bl opaque_sink(double, double)
+        kRet,
+    };
+    decompile_check(words, "ce07_double_ret_fmov_d1_d0", true,
+                    "sub_308C(1.0, v2)", nullptr, &protos);
+  }
+
+  // 22. Positive (M4-R3-F1): nonzero 64-bit movi d0, #0x000000000000ff00 vs bl known_double
+  //     diamond PHI must bit-reinterpret via union cast, NEVER numerically assign `= 0xFF00;`.
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_double_noargs_proto;
+    const uint32_t words[] = {
+        0xB4000060u,                       // 0x2000: cbz x0, +12 -> 0x200c
+        enc_bl_rel(0x2004ULL, 0x3000ULL),  // 0x2004: bl 0x3000 (double)
+        0x14000002u,                       // 0x2008: b +8 -> 0x2010
+        0x2F00E440u,                       // 0x200c: movi d0, #0x000000000000ff00
+        kRet,                              // 0x2010: ret
+    };
+    decompile_check(words, "diamond_movi_d0_nonzero_ff00_bitcast", true,
+                    "union { uint64_t from; double to; }", "= 0xFF00;", &protos);
   }
 
   std::printf("test_arm64_vec128_neon_movi_native: all tests passed\n");

@@ -872,8 +872,10 @@ static void test_overwritten_saved_stack_store() {
       enc_add_sp(16u),
       enc_ret(),
   };
-  const IrV2Result call = decompile_words(caller, 6u, "overwritten_stack_arg");
-  CHECK(call.validate.ok && call.validate.unknown_arg_count == 0u);
+  // F-04: forwarding unchanged incoming x0..x7 with an ordinary store at [sp, #0]
+  // can pass [sp, #0] as the 9th stack argument, so fail closed.
+  const IrV2Result call = decompile_words(caller, 6u, "overwritten_stack_arg", HEX_ERR_UNSUPPORTED);
+  CHECK(!call.validate.ok && call.validate.unknown_arg_count > 0u);
 
   const uint32_t with_outgoing_stack_arg[] = {
       enc_sub_sp(16u),
@@ -1075,7 +1077,7 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
     CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
   }
 
-  // L-gap: store only at [sp, #8] -> safe.
+  // L-gap: store at [sp, #8] with uninitialized [sp, #0] -> F-02 sound fail closed.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),
@@ -1087,8 +1089,8 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 14u, "l_gap_caller");
-    CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+    const IrV2Result res = decompile_words(prog, 14u, "l_gap_caller", HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
   }
 
   // Counterexample: real 9th stack arg at [sp, #0] with post-call overwrite before ldr -> fail closed!
