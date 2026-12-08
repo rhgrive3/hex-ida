@@ -1867,7 +1867,45 @@ static void test_bare_symbol_spelling_does_not_fabricate_prototype() {
   CHECK(str_contains(r_proto.text, r_proto.text_len, "return j_free("));
 }
 
+
+static void test_zero_register_branch_prunes_opaque_return_arm() {
+  // Explicitly impossible return-arm evidence must not make a real GP
+  // return ambiguous. Dynamic conditions must keep the opaque arm.
+  auto run = [&](uint32_t branch, bool constant_on_taken, bool must_emit) {
+    const uint32_t words[] = {
+        0xA9BF7BFDu, branch, constant_on_taken ? enc_bl(16) : 0xD2800020u,
+        0x14000002u, constant_on_taken ? 0xD2800020u : enc_bl(16),
+        0xA8C17BFDu, enc_ret(),
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.callee_name = resolve_tail_target;
+    IrV2Result res{};
+    const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (must_emit) {
+      CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
+      CHECK(str_contains(res.text, res.text_len, "return 1"));
+      CHECK(!str_contains(res.text, res.text_len, "target("));
+    } else {
+      CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+    }
+  };
+  run(0xB400007Fu, true, true);   // cbz xzr, +12
+  run(0x3500007Fu, false, true);  // cbnz wzr, +12
+  run(0xB608007Fu, true, true);   // tbz xzr, #33, +12
+  run(0xB708007Fu, false, true);  // tbnz xzr, #33, +12
+  run(0xB4000060u, true, false);  // cbz x0, +12
+  run(0xB7080060u, false, false); // tbnz x0, #33, +12
+}
+
 int main() {
+  test_zero_register_branch_prunes_opaque_return_arm();
   test_explicit_void_shared_return_discards_bank_residue();
   test_verified_void_proto_phi_and_fp_interaction();
   test_explicit_ret_bank_fp_and_mismatch_guards();

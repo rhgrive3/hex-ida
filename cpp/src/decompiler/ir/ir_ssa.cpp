@@ -2292,6 +2292,26 @@ HexStatus build_arm64_ssa(
     }
   }
 
+  // CBZ/CBNZ and TBZ/TBNZ read register 31 as architectural zero,
+  // never SP. Normalize local transfers before building predecessors:
+  // test_zero_register_branch_prunes_opaque_return_arm otherwise includes
+  // an impossible opaque call as evidence at a shared RET.
+  // Keep the original branch barriers for Stage 1b and leave out-of-range
+  // targets to the existing branch/tail-call policy.
+  for (uint32_t i = 0u; i < word_count; ++i) {
+    DecInsn& d = out->dec[i];
+    if (d.rd != 31u || d.target_idx >= word_count) continue;
+    if (d.kind == DEC_CBZ || d.kind == DEC_TBZ) {
+      d.kind = DEC_B;
+    } else if (d.kind == DEC_CBNZ || d.kind == DEC_TBNZ) {
+      const uint64_t pc = d.pc;
+      d = DecInsn{};
+      d.kind = DEC_NOP;
+      d.target_idx = kInvalidTargetIdx;
+      d.pc = pc;
+    }
+  }
+
   // Stage 2: Basic block partitioning (leaders at entry, internal branch targets, switch targets, post-terminator)
   uint8_t* is_leader = nullptr;
   {
