@@ -961,7 +961,8 @@ export function preprocessC11Header(source, options = {}) {
         const facts = new Map();
         for (const name of new Set(references(line))) {
           if (defines.has(name)) facts.set(name, defines.get(name));
-          else if (definedMacros.has(name) || uncertainMacros.has(name) || definitelyUndefined.has(name)) {
+          // A definitely absent macro leaves an ordinary C identifier (e.g. an enum).
+          else if (!definitelyUndefined.has(name) && (definedMacros.has(name) || uncertainMacros.has(name))) {
             facts.set(name, replacementValue(name));
           }
         }

@@ -1062,3 +1062,21 @@ test('C11 retained declarations use macro facts at their own physical lines', as
   assert.equal(deterministic.structs.get('A').members[1].offset, 4);
   assert.equal(deterministic.structs.get('B').members[1].offset, 8);
 });
+
+
+test('C11 undefined macros leave enum identifiers visible but uncertain replacements do not', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const prefix = 'enum E { N=3 };\n';
+  const suffix = 'struct S { char a[N]; int tail; };';
+  for (const [directives, size, offset] of [['', 8, 4], ['#define N 8\n#undef N\n', 8, 4], ['#define N 8\n', 12, 8]]) {
+    const parsed = parseLocalTypesHeader(prefix + directives + suffix);
+    const layout = parsed.structs.get('S');
+    assert.equal(layout.layoutState, 'defined');
+    assert.equal(layout.size, size);
+    assert.equal(layout.members[1].offset, offset);
+    assert.ok(compileParsedHeaderToIr(parsed));
+  }
+  const uncertain = parseLocalTypesHeader(prefix + '#ifdef __APPLE__\n#define N 8\n#endif\n' + suffix);
+  assert.equal(uncertain.structs.get('S').layoutState, 'partial');
+  assert.equal(uncertain.structs.get('S').members.length, 0);
+});
