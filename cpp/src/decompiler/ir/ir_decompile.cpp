@@ -441,6 +441,12 @@ static uint32_t known_fp_alias_bits(const char* s, uint32_t n) {
     return 64u;
   }
   if (eq("Float32")) return 32u;
+  // <math.h> evaluation types. AArch64 has FLT_EVAL_METHOD 0 under AAPCS64
+  // and Darwin, so float_t is float and double_t is double (PR #10016 review
+  // thread 4835574442: `double_t` with `fadd d0, d0, d1; ret` was rejected;
+  // regression test_ir_decompile_native test_declared_fp_return_spellings).
+  if (eq("float_t")) return 32u;
+  if (eq("double_t")) return 64u;
   return 0u;
 }
 

@@ -368,8 +368,18 @@ IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bit
   p = base_p;
   n = base_n;
 
-  // Floating-point types.
-  if (str_eq_lit(p, n, "long double")) {
+  // Floating-point types. `long` and `double` may be separated by any
+  // whitespace, as in the ABI classifier's has_long_double_spelling (PR
+  // #10016 review thread 4838360687: `long\tdouble` stayed UNKNOWN and so
+  // escaped the return-bank check; regression test_ir_decompile_native
+  // test_declared_fp_return_spellings).
+  bool long_double = false;
+  if (n > 4u && hex::mem_cmp(p, "long", 4u) == 0 && ascii_is_space(p[4])) {
+    uint32_t k = 4u;
+    while (k < n && ascii_is_space(p[k])) ++k;
+    long_double = str_eq_lit(p + k, n - k, "double");
+  }
+  if (long_double) {
     if (long_double_bits == 64u) return IrType::float64();
     if (long_double_bits == 128u) {
       IrType t = IrType::float64();

@@ -801,21 +801,27 @@ struct LoweringCtx {
         (source->mem_bytes == 1u || source->mem_bytes == 2u ||
          source->mem_bytes == 4u || source->mem_bytes == 8u) &&
         source->mem_bytes * 8u <= write_bits;
+    // A cast to the integer type the expression already has changes no bit;
+    // skip it (`ldr x9, [sp]` as an address stays `(uint8_t*)v`, not
+    // `(uint8_t*)(uint64_t)(uint64_t)v`).
+    const auto cast_to = [&](const CType& ty, CExpr* e) -> CExpr* {
+      if (e->type.ptr_depth == 0u && e->type.kind == ty.kind && e->type.width_bits == ty.width_bits) return e;
+      return required_cast(ty, e, addr, blk);
+    };
     if (gp_load) {
       const uint32_t mem_bits = source->mem_bytes * 8u;
       const bool signed_load = (source->mem_flags & IR_MEM_SIGNED) != 0u;
-      rhs = required_cast(signed_load ? CType::i(mem_bits) : CType::u(mem_bits),
-                          rhs, addr, blk);
+      rhs = cast_to(signed_load ? CType::i(mem_bits) : CType::u(mem_bits), rhs);
       if (signed_load && mem_bits < write_bits) {
-        rhs = required_cast(CType::i(write_bits), rhs, addr, blk);
+        rhs = cast_to(CType::i(write_bits), rhs);
       }
-      rhs = required_cast(CType::u(write_bits), rhs, addr, blk);
+      rhs = cast_to(CType::u(write_bits), rhs);
     } else if (rhs->type.kind == CTYPE_INT && rhs->type.width_bits > 0u &&
                rhs->type.width_bits < 64u) {
       if (write_bits > rhs->type.width_bits) {
-        rhs = required_cast(CType::i(write_bits), rhs, addr, blk);
+        rhs = cast_to(CType::i(write_bits), rhs);
       }
-      rhs = required_cast(CType::u(write_bits), rhs, addr, blk);
+      rhs = cast_to(CType::u(write_bits), rhs);
     }
     if (rhs && (rhs->type.kind == CTYPE_BOOL ||
                 (rhs->type.width_bits > 0u && rhs->type.width_bits < 64u))) {
@@ -6570,27 +6576,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                    (ret_ty.width_bits == 32u || ret_ty.width_bits == 64u)) {
           value = lctx.fp_scalar_operand(term.val, ret_ty.width_bits, term.pc, b, 0u);
         } else {
+          // A scalar S/D return from a 128-bit vector PHI carrier takes the
+          // FP branch above (fp_scalar_operand reads the low bits), so no
+          // FLOAT return reaches here (PR #10016 review thread 4839285615).
           value = lctx.build_val_expr(term.val, 0u);
-          // A PHI merging only scalar SIMD definitions can still be lowered
-          // as a raw 128-bit carrier even without a wide incoming value.
-          // The selected scalar return consumes its low S/D bits, not the
-          // numeric value of that integer carrier. Preserve its other uses.
-          if (ret_ty.kind == CTYPE_FLOAT && ret_ty.ptr_depth == 0u &&
-              (ret_ty.width_bits == 32u || ret_ty.width_bits == 64u) &&
-              ret_id < inst_count && input.insts[ret_id].op == OP_PHI &&
-              input.insts[ret_id].reg_class == REG_CLASS_VEC &&
-              value && value->type.ptr_depth == 0u && value->type.width_bits == 128u &&
-              (value->type.kind == CTYPE_UINT || value->type.kind == CTYPE_INT)) {
-            CExpr* bits = lctx.required_cast(CType::u(ret_ty.width_bits), value, term.pc, b);
-            value = bits ? builder.make_bit_cast(ret_ty, bits, term.pc, b) : nullptr;
-            if (!value) {
-              // The valid non-null operands above leave allocation failure as
-              // the only possible cause. Preserve the public OOM status.
-              res.arena_oom = true;
-              res.arena_bytes_used = out_arena.used() - arena_start;
-              return res;
-            }
-          }
         }
         if ((!input.user_ctx || !input.user_ctx->has_ret_type()) &&
             ret_ty.ptr_depth == 0u && ret_ty.width_bits > 0u && ret_ty.width_bits <= 64u &&

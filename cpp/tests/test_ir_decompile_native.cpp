@@ -472,6 +472,61 @@ static void test_indirect_branch_to_local_page_address() {
   }
 }
 
+// PR #10016 review thread 4838360652. `adr x8, loop; loop: br x8` branches
+// to itself with the same x8 on every iteration; the merge base emitted
+// `while (1)`, while the barrier that its own resolution added at `loop`
+// turned it into an unsupported indirect tail call. Folding stays refused
+// when another branch can reach the loop head without the definition, or
+// when the run between the target and the BR rewrites the register.
+static void test_indirect_branch_self_loop() {
+  constexpr uint64_t base = 0x10000u;
+  const uint32_t self[] = {0x10000028u, 0xd61f0100u};                 // adr x8,1f; 1: br x8
+  const uint32_t store[] = {0x10000028u, 0xf9000020u, 0xd61f0100u};   // 1: str x0,[x1]; br x8
+  const uint32_t bypass[] = {0xb4000041u, 0x10000028u, 0x91000400u,   // cbz x1,1f; adr x8,1f
+                             0xd61f0100u};                            // 1: add x0,x0,#1; br x8
+  const uint32_t rewrite[] = {0x10000008u, 0x91001108u, 0xd61f0100u}; // 0: adr x8,0b; add x8,#4
+  const struct Case {
+    const char* label;
+    const uint32_t* words;
+    uint32_t count;
+    bool loop;
+    const char* body;
+  } cases[] = {
+      {"self loop", self, 2u, true, nullptr},
+      {"self loop with a store", store, 3u, true, "*(uint64_t*)a2 = a1;"},
+      {"loop head reached around the definition", bypass, 4u, false, nullptr},
+      {"register rewritten between target and BR", rewrite, 3u, false, nullptr},
+  };
+  for (const auto& c : cases) {
+    const auto check = [&](bool ok, const char* label) {
+      ++g_checks;
+      if (ok) return;
+      std::fprintf(stderr, "[FAIL] self loop: %s\n", label);
+      std::abort();
+    };
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch_arena.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = c.words;
+    in.word_count = c.count;
+    in.base_addr = base;
+    in.name = "self_loop";
+    in.name_len = 9u;
+    IrV2Result res{};
+    const HexStatus status = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+    if (c.loop) {
+      check(status == HEX_OK, c.label);
+      check(res.loss_flags == HEX_DECOMP_LOSS_NONE, c.label);
+      check(str_contains(res.text, res.text_len, "while (1)"), c.label);
+      check(c.body == nullptr || str_contains(res.text, res.text_len, c.body), c.label);
+    } else {
+      // Not a local loop: an unresolved BR is never published as one.
+      check(status != HEX_OK || !str_contains(res.text, res.text_len, "while (1)"), c.label);
+    }
+  }
+}
+
 // The same immediates denote different destinations in a W versus X CSEL.
 // Keep these separate from the full-width-only branch tests: these fixtures
 // exercise the additional zero-extension proof, not rendering of external calls.
@@ -2678,11 +2733,55 @@ static void test_declared_return_multiword_int_func_vec_and_cgfloat() {
     CHECK(run_gp_with_ret("const CGFloat") == HEX_ERR_UNSUPPORTED);
     CHECK(run_gp_with_ret("Float32") == HEX_ERR_UNSUPPORTED);
     CHECK(run_gp_with_ret("Float64") == HEX_ERR_UNSUPPORTED);
+    // PR #10016 review threads 4838360687 / 4835574442: Darwin long double
+    // is binary64 under any whitespace, and double_t / float_t are double /
+    // float on AArch64 (FLT_EVAL_METHOD 0). A GP result under them is a
+    // bank mismatch (they used to parse as UNKNOWN and pass).
+    CHECK(run_gp_with_ret("long\tdouble") == HEX_ERR_UNSUPPORTED);
+    CHECK(run_gp_with_ret("long  double") == HEX_ERR_UNSUPPORTED);
+    CHECK(run_gp_with_ret("double_t") == HEX_ERR_UNSUPPORTED);
+    CHECK(run_gp_with_ret("const float_t") == HEX_ERR_UNSUPPORTED);
+    CHECK(run_gp_with_ret("long int") == HEX_OK);
   }
+}
+
+// The D0 result of `fadd d0, d0, d1; ret` under the declared return spellings
+// of PR #10016 review threads 4838360687 / 4835574442.
+static void test_declared_fp_return_spellings() {
+  const uint32_t fp_fn[] = {0x1E612800u, 0xD65F03C0u};  // fadd d0, d0, d1; ret
+  auto run = [&](const char* ret_ty, Arm64AbiVariant abi) -> HexStatus {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::UserDecompileContext uctx{};
+    if (uctx.set_func("f", 1u, ret_ty, static_cast<uint32_t>(std::strlen(ret_ty))) != HEX_OK) {
+      return HEX_ERR_INVALID_ARG;
+    }
+    IrV2Inputs in{};
+    in.words = fp_fn;
+    in.word_count = 2u;
+    in.base_addr = kBase;
+    in.abi_variant = abi;
+    in.user_ctx = &uctx;
+    IrV2Result res{};
+    return decompile_arm64_ir_v2(out, scratch, in, &res);
+  };
+  CHECK(run("double", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
+  CHECK(run("long double", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
+  CHECK(run("long\tdouble", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
+  CHECK(run("long \t double", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
+  CHECK(run("double_t", Arm64AbiVariant::AAPCS64) == HEX_OK);
+  CHECK(run("const double_t", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
+  // Width checks stay: AAPCS64 long double is binary128, float_t is 32 bits.
+  CHECK(run("long\tdouble", Arm64AbiVariant::AAPCS64) == HEX_ERR_UNSUPPORTED);
+  CHECK(run("float_t", Arm64AbiVariant::AAPCS64) == HEX_ERR_UNSUPPORTED);
+  CHECK(run("longdouble", Arm64AbiVariant::DARWIN_ARM64) == HEX_ERR_UNSUPPORTED);
+  CHECK(run("double_tt", Arm64AbiVariant::DARWIN_ARM64) == HEX_ERR_UNSUPPORTED);
 }
 
 int main() {
   test_local_movz_branch_prunes_opaque_return_arm();
+  test_declared_fp_return_spellings();
   test_zero_register_branch_prunes_opaque_return_arm();
   test_explicit_void_shared_return_discards_bank_residue();
   test_verified_void_proto_phi_and_fp_interaction();
@@ -2717,6 +2816,7 @@ int main() {
   test_tail_call_return_contract();
   test_indirect_branch_uses_select_register_width();
   test_indirect_branch_to_local_page_address();
+  test_indirect_branch_self_loop();
   test_jump_table_and_unresolvable_local_branch();
   test_no_proto_clobber_g14();
   test_double_proto_call_arg();

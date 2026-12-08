@@ -2472,7 +2472,16 @@ HexStatus build_arm64_ssa(
       // earlier BR's run"): a BR resolved later can target the straight-line
       // run of an earlier BR, so targets are iterated to a fixpoint and every
       // BR is re-resolved when a new target appears; expected: unsupported.
-      auto direct_target = [&](uint32_t i, uint32_t* tidx) -> bool {
+      // Which BR made each barrier: 0 none, n + 1 only br_idxs[n], kSharedTarget
+      // a direct branch, a jump table or more than one BR.
+      constexpr uint32_t kSharedTarget = 0xFFFFFFFFu;
+      uint32_t* target_owner = hex::arena_alloc_zeroed<uint32_t>(arena, word_count);
+      uint32_t* br_own_target = arena.alloc<uint32_t>(br_count);
+      if (!target_owner || !br_own_target) return HEX_ERR_OOM;
+      for (uint32_t k = 0u; k < word_count; ++k)
+        if (is_branch_target[k]) target_owner[k] = kSharedTarget;
+      for (uint32_t n = 0u; n < br_count; ++n) br_own_target[n] = kNoVal;
+      auto resolve_pc = [&](uint32_t i, uint32_t* tidx) -> bool {
         uint64_t direct_pc = 0ULL;
         if (!resolve_straight_line_const_gp(out->dec, is_branch_target, word_count, i, out->dec[i].rn, 0u,
                                             &direct_pc) ||
@@ -2481,6 +2490,31 @@ HexStatus build_arm64_ssa(
         }
         *tidx = static_cast<uint32_t>((direct_pc - base_addr) / 4ULL);
         return true;
+      };
+      // Guard (PR #10016 review thread 4838360652, regression
+      // test_ir_decompile_native test_indirect_branch_self_loop):
+      // `adr x8, loop; loop: br x8` resolves BR to itself; the barrier that
+      // resolution adds at `loop` then made the final scan refuse it (an
+      // indirect tail call instead of a local loop; the merge base emitted
+      // `while (1)`). A barrier only this BR made, at or before it, is its
+      // own back edge: the walk from the BR back to the definition passes
+      // the target with no write to the register, and the BR itself writes
+      // none, so the back edge carries the same value. Any other branch,
+      // jump table or BR into that run keeps the barrier.
+      auto direct_target = [&](uint32_t n, uint32_t* tidx) -> bool {
+        const uint32_t i = br_idxs[n];
+        if (resolve_pc(i, tidx)) return true;
+        const uint32_t own = br_own_target[n];
+        if (own >= word_count || own > i || target_owner[own] != n + 1u) return false;
+        // `0: adr x8, 0b; 1: add x8, x8, #4; br x8` reaches 1 the first time
+        // and 2 on the back edge: a write between the target and the BR
+        // changes the value the back edge carries.
+        for (uint32_t k = own; k < i; ++k)
+          if (insn_writes_gp_reg(out->dec[k], out->dec[i].rn)) return false;
+        is_branch_target[own] = 0u;
+        const bool ok = resolve_pc(i, tidx) && *tidx == own;
+        is_branch_target[own] = 1u;
+        return ok;
       };
       // A resolved target is a join that cuts every straight-line run
       // through it, including the one an earlier BR was resolved over. Mark
@@ -2493,10 +2527,14 @@ HexStatus build_arm64_ssa(
           grew = false;
           for (uint32_t n = 0u; n < br_count; ++n) {
             uint32_t tidx = 0u;
-            if (!find_switch_hint(opts, br_idxs[n]) && direct_target(br_idxs[n], &tidx) &&
-                is_branch_target[tidx] == 0u) {
+            if (find_switch_hint(opts, br_idxs[n]) || !direct_target(n, &tidx)) continue;
+            if (is_branch_target[tidx] == 0u) {
               is_branch_target[tidx] = 1u;
+              target_owner[tidx] = n + 1u;
+              br_own_target[n] = tidx;
               grew = true;
+            } else if (target_owner[tidx] != n + 1u) {
+              target_owner[tidx] = kSharedTarget;
             }
           }
         }
@@ -2511,7 +2549,7 @@ HexStatus build_arm64_ssa(
           const uint32_t i = br_idxs[n];
           if (find_switch_hint(eff_opts, i)) continue;
           uint32_t tidx = 0u;
-          if (direct_target(i, &tidx)) {
+          if (direct_target(n, &tidx)) {
             out->dec[i].kind = DEC_B;
             out->dec[i].target_idx = tidx;
             out->dec[i].target_addr = base_addr + static_cast<uint64_t>(tidx) * 4ULL;
@@ -2528,6 +2566,7 @@ HexStatus build_arm64_ssa(
         for (uint32_t h = opts.switch_hint_count; h < hint_cnt; ++h) {
           for (uint32_t k = 0u; k < combined[h].target_count; ++k) {
             const uint32_t ti = combined[h].target_idxs ? combined[h].target_idxs[k] : word_count;
+            if (ti < word_count) target_owner[ti] = kSharedTarget;
             if (ti < word_count && is_branch_target[ti] == 0u) {
               is_branch_target[ti] = 1u;
               settled = false;
