@@ -175,7 +175,7 @@ jobs:
           fi
           mkdir -p reports/wo1-quality/baseline "$CCACHE_DIR" "$HEX_CI_QUALITY_CACHE_DIR"
           BASE_REPORT=reports/wo1-quality/baseline/decompiler-quality-report.json
-          rm -f -- "$BASE_REPORT"
+          rm -f -- "$BASE_REPORT" reports/wo1-quality/baseline/function-output.json
           # Historical artifacts do not bind the complete compiler/header
           # environment. Always rebuild and measure the exact base with the
           # same current meter, compiler paths and flags as the candidate.
@@ -186,7 +186,7 @@ jobs:
             BASE_BIN="$RUNNER_TEMP/hex-toolchain-work/hex-quality-base-runner"
             BASE_DIR="$BASE_DIR" BASE_BIN="$BASE_BIN" "${toolchain[@]}" node --input-type=module -e 'import {compileNativeRunner} from "./tools/decompiler/quality/measure.mjs"; compileNativeRunner({repoRoot:process.env.BASE_DIR,outBin:process.env.BASE_BIN,cxx:process.env.CXX})'
             "${toolchain[@]}" node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin "$BASE_BIN" --out "$BASE_REPORT" --sha "$BASE_SHA" --function-evidence --function-output reports/wo1-quality/baseline/function-output.json
-            node tools/decompiler/quality/validate-report.mjs "$BASE_REPORT" "$BASE_SHA" tools/decompiler/corpus/corpus-v1.sha256.json
+            node tools/decompiler/quality/validate-report.mjs "$BASE_REPORT" "$BASE_SHA" tools/decompiler/corpus/corpus-v1.sha256.json reports/wo1-quality/baseline/function-output.json
             echo "has_baseline=true" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" = "pull_request" ]; then
             echo "::error::G-RECOMPILE fail-closed: missing exact PR base SHA."
@@ -233,7 +233,7 @@ jobs:
           fi
           # A historical CLI may exit zero without implementing corpus mode.
           # Validate only evidence produced by this invocation.
-          rm -f -- "$HEAD_REPORT"
+          rm -f -- "$HEAD_REPORT" reports/wo1-quality/function-output.json
           NATIVE_ARGS=()
           EVIDENCE_ARGS=()
           # Historical dispatches must retain the old meter CLI contract.
@@ -277,15 +277,16 @@ jobs:
           # Parse output on the host: the compiler container does not forward stdin.
           # Historical manual targets may not contain this modern validator.
           if [[ "$EVENT_NAME" != workflow_dispatch ]]; then
-            node tools/decompiler/quality/validate-report.mjs "$HEAD_REPORT" "$TARGET_SHA" tools/decompiler/corpus/corpus-v1.sha256.json
+            node tools/decompiler/quality/validate-report.mjs "$HEAD_REPORT" "$TARGET_SHA" tools/decompiler/corpus/corpus-v1.sha256.json reports/wo1-quality/function-output.json
           else
             # The validator was materialized before executing the historical meter.
             node "$validator_dir/validate-report-core.mjs" "$HEAD_REPORT" "$TARGET_SHA" tools/decompiler/corpus/corpus-v1.sha256.json
           fi
           "${toolchain[@]}" ccache --show-stats || true
 
+      # EP-015: never publish the canonical artifact on measurement/validation failure.
       - name: Upload G-RECOMPILE quality report artifact
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v7
         with:
           name: decompiler-quality-report

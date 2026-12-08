@@ -33,6 +33,7 @@ test('native results are reused only for identical binary, input and timeout',()
   fs.writeFileSync(bin,'test executable identity v1');
   const spawnNative=(file,args,opts)=>{
    assert.equal(file,bin);assert.deepEqual(args,[]);
+   assert.equal(opts.killSignal, 'SIGKILL');
    calls.push({input:opts.input,timeout:opts.timeout});
    return goodNativeResult();
   };
@@ -82,6 +83,8 @@ test('fresh native result survives a storage failure, but actual runner failure 
   assert.throws(()=>runNativeCorpus({...opts,localCache}),/exit 12: fixture failed/);
   result={status:null,signal:null,error:Object.assign(Error('cannot start fixture'),{code:'ENOENT'})};
   assert.throws(()=>runNativeCorpus({...opts,localCache}),/could not start runner \(ENOENT\): cannot start fixture/);
+  result={status:null,signal:'SIGKILL',error:Object.assign(Error('deadline'),{code:'ETIMEDOUT'})};
+  assert.throws(()=>runNativeCorpus({...opts,localCache,chunkTimeoutMs:123}),/timed out after 123ms/);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 

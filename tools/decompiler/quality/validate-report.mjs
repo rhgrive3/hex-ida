@@ -1,6 +1,7 @@
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { CORPUS_MEASUREMENT_VERSION } from './measure.mjs';
+import { CORPUS_MEASUREMENT_VERSION, compareFunctionEvidence } from './measure.mjs';
 
 import { count, record, integerKey, fail, validateReportEnvelope } from './validate-report-core.mjs';
 const rate = (part, total) => total === 0 ? 0 : Number((part / total).toFixed(6));
@@ -68,11 +69,33 @@ export function validateQualityReport(report, manifest, expectedSha) {
   }
 }
 
+// EP-015: validate the actual output bytes, not merely file presence.
+export function validateFunctionOutputs(report, outputs) {
+  const comparison = compareFunctionEvidence(report, report, true);
+  if (comparison.regressions.length) fail('invalid function evidence: ' + comparison.regressions[0].reason);
+  if (!record(outputs) || Object.keys(outputs).length !== report.overall.successCount) {
+    fail('missing or unexpected function outputs');
+  }
+  for (const row of report.functionEvidence) {
+    const key = String(row.idx);
+    if (row.status !== 0) {
+      if (Object.hasOwn(outputs, key)) fail('unexpected failed-function output at ' + key);
+      continue;
+    }
+    if (!Object.hasOwn(outputs, key) || typeof outputs[key] !== 'string' ||
+        crypto.createHash('sha256').update(outputs[key], 'utf8').digest('hex') !== row.textSha256) {
+      fail('missing or mismatched function output at ' + key);
+    }
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [, , reportPath, expectedSha, manifestPath] = process.argv;
+  const [, , reportPath, expectedSha, manifestPath, outputPath] = process.argv;
   try {
     const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
-    validateQualityReport(read(reportPath), read(manifestPath), expectedSha);
+    const report = read(reportPath);
+    validateQualityReport(report, read(manifestPath), expectedSha);
+    if (outputPath) validateFunctionOutputs(report, read(outputPath));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

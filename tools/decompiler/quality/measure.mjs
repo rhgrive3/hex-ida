@@ -696,6 +696,7 @@ export function runNativeCorpus({
         encoding: 'utf8',
         maxBuffer: 64 * 1024 * 1024,
         timeout: chunkTimeoutMs,
+        killSignal: 'SIGKILL', // A runner that ignores SIGTERM must not outlive the chunk deadline.
       });
       if (r.error || (r.signal !== null && r.signal !== undefined) || r.status !== 0) {
         const detail = r.error?.code === 'ETIMEDOUT'

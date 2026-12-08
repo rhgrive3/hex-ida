@@ -430,3 +430,13 @@ test('production toolchain proof identity changes with either build entry and pu
     assert.match(selector,/fallback 'no successful compatible main publication'/);
   } finally {fs.rmSync(root,{recursive:true,force:true});}
 });
+
+
+test('quality canonical artifact requires successful measurement and validated function outputs (EP-015)', () => {
+  const yaml = fs.readFileSync(new URL('../../.github/workflows/decompiler-quality.yml', import.meta.url), 'utf8');
+  const upload = yaml.slice(yaml.indexOf('- name: Upload G-RECOMPILE quality report artifact'));
+  assert.match(upload, /if: success\(\)/);
+  assert.doesNotMatch(upload, /if: always\(\)/);
+  assert.match(yaml, /validate-report\.mjs "\$BASE_REPORT" "\$BASE_SHA" tools\/decompiler\/corpus\/corpus-v1\.sha256\.json reports\/wo1-quality\/baseline\/function-output\.json/);
+  assert.match(yaml, /validate-report\.mjs "\$HEAD_REPORT" "\$TARGET_SHA" tools\/decompiler\/corpus\/corpus-v1\.sha256\.json reports\/wo1-quality\/function-output\.json/);
+});

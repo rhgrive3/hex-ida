@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { validateQualityReport } from './validate-report.mjs';
+import crypto from 'node:crypto';
+import { validateQualityReport, validateFunctionOutputs } from './validate-report.mjs';
 import { validateReportEnvelope } from './validate-report-core.mjs';
 import { CORPUS_MEASUREMENT_VERSION as version, compareCorpusReports } from './measure.mjs';
 
@@ -111,4 +112,16 @@ console.log('Quality report validator: complete and intentionally incomplete con
     {...base, functionEvidence: base.functionEvidence.map(r => r.idx === 2 ? {...r, textSha256:'not-a-hash'} : r)},
   ]) assert.ok(compare(invalid).regressions.some(r => r.metric === 'functionEvidence'));
   assert.equal(compare({...base,functionEvidence:undefined},{...base,functionEvidence:undefined}).ok, false);
+}
+
+// EP-015: the complete artifact must match measured function hashes.
+{
+  const outputs = {'1':'int f(void){return 1;}', '2':'int g(void){return 2;}', '3':'int h(void){return 3;}'};
+  const digest = text => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+  const report = {...fixture(), clangCommand:'clang', functionEvidence:[0,1,2,3].map(idx => ({idx, status:idx===0?4:0, tier:0, textSha256:digest(outputs[idx]??''), clang:idx===0?null:{ok:idx!==1,errorKind:idx===1?'other_error':null}}))};
+  assert.doesNotThrow(() => validateFunctionOutputs(report, outputs));
+  for (const bad of [null, {}, {...outputs, '2':'tampered'}, {...outputs, '0':'unexpected'}, {...outputs, '3':null}, {'0':'unexpected','1':outputs['1'],'2':outputs['2']}]) {
+    assert.throws(() => validateFunctionOutputs(report, bad), /G-RECOMPILE report validation failed/);
+  }
+  assert.throws(() => validateFunctionOutputs({...report,functionEvidence:undefined}, outputs), /invalid function evidence/);
 }
