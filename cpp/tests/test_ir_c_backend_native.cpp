@@ -4537,7 +4537,8 @@ static void test_keep_lo64_full_width_return_rejected() {
 // zero where the NEON arm had a nonzero lane 1), so the join is refused.
 static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx,
                                            bool reduce_arm = false, uint32_t read_esize = 32u,
-                                           bool fp_scalar_arm = false) {
+                                           bool fp_scalar_arm = false,
+                                           uint32_t store_bits = 0u) {
   static MiniIrBuilder b;
   b = MiniIrBuilder{};
   static BlockTerm terms[4]{};
@@ -4595,10 +4596,19 @@ static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx
   static PhiArg phi_args[2];
   phi_args[0] = PhiArg{1u, neon};
   phi_args[1] = PhiArg{2u, s_val};
-  const uint32_t lane = b.add(OP_NEON_INTRINSIC, read_esize, phi, kNoVal, kNoVal,
-                              (static_cast<uint64_t>(read_esize) << 8u) | lane_idx, 0x711CULL);
-  b.insts[lane].reg_class = REG_CLASS_GP;
-  b.insts[lane].subop = IR_NEON_LANE_UMOV;
+  // store_bits != 0: `str s0/d0, [x0]` stores the joined value (IR src0 =
+  // address, src1 = value) instead of reading a lane, then returns void.
+  uint32_t lane = kNoVal;
+  if (store_bits != 0u) {
+    const uint32_t st = b.add(OP_MEM_STORE, store_bits, cond, phi, kNoVal, 0ULL, 0x711CULL);
+    b.insts[st].mem_bytes = static_cast<uint8_t>(store_bits / 8u);
+    b.insts[st].mem_flags = IR_MEM_FP_SIMD;
+  } else {
+    lane = b.add(OP_NEON_INTRINSIC, read_esize, phi, kNoVal, kNoVal,
+                 (static_cast<uint64_t>(read_esize) << 8u) | lane_idx, 0x711CULL);
+    b.insts[lane].reg_class = REG_CLASS_GP;
+    b.insts[lane].subop = IR_NEON_LANE_UMOV;
+  }
   terms[3].op = TERM_RET;
   terms[3].val = lane;
   terms[3].pc = 0x7120ULL;
@@ -4615,7 +4625,7 @@ static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx
   tmap.types[p_v1] = IrType::vec(64u);
   tmap.types[neon] = IrType::uint_n(128u);
   tmap.types[phi] = IrType::uint_n(32u);
-  tmap.types[lane] = IrType::uint_n(read_esize);
+  if (lane != kNoVal) tmap.types[lane] = IrType::uint_n(read_esize);
   IrCBackendInput in{};
   in.insts = b.insts;
   in.io_inst_count = &count;
@@ -4632,10 +4642,40 @@ static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx
   cfg.naming.default_func_name = "sub_7100";
   cfg.naming.default_func_name_len = 8u;
   cfg.naming.func_addr = 0x7100ULL;
-  cfg.ret_type = CType::u(read_esize);
+  cfg.ret_type = store_bits != 0u ? CType::void_t() : CType::u(read_esize);
   cfg.printer.emit_function_header = true;
   cfg.printer.emit_stdint_header = true;
   return run_ir_c_backend(arena, in, cfg);
+}
+
+// PR #10016 review thread 4848150442. phi_reads_within matched a store by
+// its address operand (src0), so storing the joined value (src1) fell back
+// to a 128-bit read and a 4-byte `str s0, [x0]` of a uint32_t carrier was
+// falsely refused. The store reads exactly mem_bytes*8 bits of its value:
+// 32 fits the carrier; an 8-byte `str d0, [x0]` reads lane 1 of the 64-bit
+// NEON arm, which the carrier dropped, so it stays refused.
+static void test_narrow_vec_phi_store_value_within_carrier() {
+  static uint8_t arena_buf[512 * 1024];
+  {
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    const IrCBackendResult res = run_narrow_phi_lane(arena, 0u, false, 32u, false, 32u);
+    if (!res.ok || res.validate_failed()) {
+      std::fprintf(stderr, "narrow phi store32: ok=%d unhandled=%u\n%s\n", res.ok ? 1 : 0,
+                   res.unhandled_op_count, res.printed.text ? res.printed.text : "(none)");
+    }
+    CHECK(res.ok);
+    CHECK(!res.validate_failed());
+  }
+  {
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    const IrCBackendResult res = run_narrow_phi_lane(arena, 0u, false, 32u, false, 64u);
+    // Only the store width differs from the admitted 4-byte case above.
+    CHECK(res.ok && !res.arena_oom && res.unhandled_op_count == 1u);
+    CHECK(res.undeclared_ref_count == 0u && res.unknown_arg_count == 0u &&
+          res.unassigned_phi_count == 0u);
+  }
 }
 
 static void test_narrow_vec_phi_carrier_covers_lane_reads() {
@@ -4743,6 +4783,7 @@ int main() {
   test_keep_lo64_full_width_return_rejected();
   test_narrow_vec_phi_carrier_covers_lane_reads();
   test_narrow_vec_phi_reduce_arm_fits_carrier();
+  test_narrow_vec_phi_store_value_within_carrier();
   test_end_to_end_single_arena_pipeline(false);
   test_end_to_end_single_arena_pipeline(true);
   test_two_run_byte_determinism();

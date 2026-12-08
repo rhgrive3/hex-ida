@@ -5537,7 +5537,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               const uint32_t esize = static_cast<uint32_t>((w.imm >> 8u) & 0xFFu);
               const uint32_t lidx = static_cast<uint32_t>(w.imm & 0xFFu);
               read_bits = (lidx + 1u) * esize;
-            } else if (w.op == OP_MEM_STORE && s0 && !s1 && !s2) {
+            } else if (w.op == OP_MEM_STORE && s1 && !s0 && !s2) {
+              // A store reads mem_bytes*8 bits of its value operand (src1;
+              // src0 is the address). PR #10016 review thread 4848150442,
+              // regression test_narrow_vec_phi_store_value_within_carrier:
+              // `str s0, [x0]` of a uint32_t carrier was refused because the
+              // address operand was matched instead.
               read_bits = mem_bytes_of(w) * 8u;
             } else if (scalar_fp_lane_width(w) != 0u) {
               read_bits = scalar_fp_lane_width(w);
