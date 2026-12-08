@@ -1467,7 +1467,7 @@ const truncDiv = (a, b) => (a < 0n ? -((-a) / b) : a / b);
 export function magicDivisor(M, S, kind) {
   // PR #10027: 3074457345618258603 * 6 wraps to 2 in uint64_t.
   // The residual proof requires the entire u32 * M domain not to wrap.
-  if (kind === 'unsigned' && M > 0x100000001n) return null;
+  if (M > (kind === 'unsigned' ? 0x100000001n : 0x100000000n)) return null;
   const wasmRes = magicDivisorWasm(M, S, kind);
   if (wasmRes !== undefined) return wasmRes;
   if (S < 32n || S > 63n || M <= 1n) return null;

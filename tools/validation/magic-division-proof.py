@@ -245,6 +245,8 @@ int main() {
   assert(magic_divisor_impl(3074457345618258603ULL,63,false)==0);
   assert(magic_divisor_impl(0xAAAAAAABULL,33,false)==3);
   assert(magic_divisor_impl(0x55555556ULL,32,true)==3);
+  assert(magic_divisor_impl(3074457345618258603ULL,63,true)==0);
+  assert(magic_divisor_impl(0x155555556ULL,34,true)==0);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

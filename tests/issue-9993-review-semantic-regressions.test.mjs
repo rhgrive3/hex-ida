@@ -1252,3 +1252,10 @@ test('x64 scalar return overrides do not inherit vector widths', async () => {
     }
   }
 });
+
+test('signed textual magicDivisor rejects 64-bit wrapping multipliers M > 2^32', async () => {
+  const { magicDivisor } = await import('../js/decompiler/ida-style.js');
+  assert.equal(magicDivisor(3074457345618258603n, 63n, 'signed'), null);
+  assert.equal(magicDivisor(0x155555556n, 34n, 'signed'), null);
+  assert.equal(magicDivisor(0x55555556n, 32n, 'signed'), 3n);
+});
