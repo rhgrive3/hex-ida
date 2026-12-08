@@ -313,8 +313,9 @@ function findFunctionBodySpan(src) {
 }
 
 // Extracts deduplicated non-control statement invariants from a function body
-// so G-RECOMPILE can distinguish legitimate block-deduplication compaction
-// from body truncation or dropped statements/calls/stores/returns.
+// This checks a necessary condition for block-deduplication compaction:
+// no dropped body statements/calls/stores/returns. It cannot establish that
+// branch conditions, execution paths, or ordering are unchanged.
 export function extractSemanticBodyMetrics(text) {
   const src = stripGeneratedHelpers(String(text || ''));
   const span = findFunctionBodySpan(src);
@@ -1283,7 +1284,7 @@ export function compareCorpusReports(current, baseline) {
   }
 
   // 3. Total output bytes drop guard (>= 15% drop fails closed unless per-function
-  //    semantic invariants prove zero loss of unique statements/bytes/calls/stores/returns)
+  //    statement inclusion and counts detect dropped unique body content; not control-flow equivalence)
   let totalBytesDelta = null;
   let totalBytesDeduplication = null;
   if (typeof cur.totalBytes === 'number' && typeof base.totalBytes === 'number') {
