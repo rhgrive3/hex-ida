@@ -2,10 +2,11 @@
 
 This document describes the proposed CI architecture building on the cache contracts from PR #10021. Configured paths, Shadow evidence, and observed production behavior are reported separately.
 
-## 1. Dynamic Test Sharding & LPT Balance
-- **`tools/validation/registry-timings.json`** is refreshed from real `ubuntu-24.04` CI shard artifacts (`run 47871973174`, `run 47871972077`, 4,840 entries).
-- **`pr-full` (228 entries, 0 serial, 344.9s total CPU)** is consolidated from **4 shards → 1 shard** (`--shard 1/1`), eliminating 3 runner allocations and ~85s of redundant checkout/npm/LLVM setup per PR/push while completing in ~1.5–2 minutes.
-- **`pr-fast` (4,604 entries, 7 serial, 3,287.8s total CPU)** is consolidated from **4 shards → 3 LPT-balanced shards** (`1/3..3/3`), reducing predicted shard wall-clock from the skewed 4-shard P50 (455.5s, up to 631s) to ~318s with ~0s LPT skew while removing 1 full runner allocation (-25%).
+## 1. Test Sharding & LPT Balance
+- **`tools/validation/registry-timings.json`** stores 4,840 path-keyed timing estimates derived from historical Ubuntu 24.04 shard artifacts ([pr-fast](https://github.com/rhgrive3/hex-ida/actions/runs/47871973174), [pr-full](https://github.com/rhgrive3/hex-ida/actions/runs/47871972077)). This inventory is not the number of tests selected at the current HEAD.
+- **`pr-full`** uses **one shard instead of four** (`--shard 1/1`), so a complete lane schedules three fewer shard jobs.
+- **`pr-fast`** uses **three LPT-balanced shards instead of four** (`1/3..3/3`), so a complete lane schedules one fewer shard job. LPT balances historical test weights, not observed shard wall time.
+- In one exact-head sample ([Fast](https://github.com/rhgrive3/hex-ida/actions/runs/47985539289), [Registry](https://github.com/rhgrive3/hex-ida/actions/runs/47985539540)), pr-fast selected 4,615 entries across the three shards, with registry command durations of 317.8 s, 405.4 s, and 328.1 s. Pr-full selected 228 entries and its registry command took 72.2 s. Both lanes reported zero unexpected failures. These command timings exclude queue and setup and do not establish a speedup over the old layout.
 - `tests/ci/ci-sharding-optimization.test.mjs` verifies zero missing tests, zero duplicates, determinism, and serial-entry preservation across shard counts `1..4`.
 
 ## 2. CI Launch & Cancellation Waste Reduction
