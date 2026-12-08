@@ -156,11 +156,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - name: Build and smoke-test pinned toolchain image
@@ -177,7 +177,7 @@ jobs:
           bash tools/ci/toolchains/prove-production.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$image_id"
       - name: Upload full toolchain equivalence evidence
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: toolchain-production-proof
           path: |
@@ -189,7 +189,7 @@ jobs:
           retention-days: 30
 
       - name: Upload toolchain lock provenance
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: hex-toolchain-lock-shadow
           path: ${{ runner.temp }}/hex-toolchain-work/hex-toolchain-lock
