@@ -2320,6 +2320,42 @@ int main(void) {
 }
 
 
+static void test_extern_worklist_oom_precedes_initializer_conflict() {
+  // #10014: the first extern worklist allocation fails with a zero-capacity
+  // output arena. Do not continue into an unproven signed narrow initializer.
+  static uint8_t ast_mem[64u * 1024u];
+  hex::Arena ast_arena;
+  init_arena(ast_mem, sizeof(ast_mem), ast_arena);
+  CAstBuilder b(&ast_arena);
+  const auto narrow = CType::i(32u);
+  const auto ptr = CType::ptr_to(CType::void_t());
+  CDecl param = b.make_decl("s", narrow, nullptr, {}, 0u, 0u, true);
+  CDecl local = b.make_decl("p", ptr, b.make_var("s", narrow));
+  CFuncAst fn{};
+  fn.name = "extern_worklist_oom";
+  fn.ret_type = CType::void_t();
+  fn.params = &param;
+  fn.param_count = 1u;
+  fn.locals = &local;
+  fn.local_count = 1u;
+  CPrinterOptions opts{};
+  opts.strict_int_to_ptr = true;
+  hex::Arena empty;
+  empty.init_fixed(nullptr, 0u);
+  const auto oom = print_c_function(empty, fn, opts);
+  assert(!oom.ok && !oom.declaration_conflict && oom.text == nullptr);
+  // With a sufficient arena the same unproven initializer remains rejected.
+  static uint8_t output_mem[64u * 1024u];
+  hex::Arena output;
+  init_arena(output_mem, sizeof(output_mem), output);
+  const auto unsupported = print_c_function(output, fn, opts);
+  assert(!unsupported.ok && unsupported.declaration_conflict && unsupported.text == nullptr);
+  // Display mode is unchanged when the worklist and output fit.
+  opts.strict_int_to_ptr = false;
+  const auto display = print_c_function(output, fn, opts);
+  assert(display.ok && !display.declaration_conflict && contains(display.text, "p = s;"));
+}
+
 static void test_deep_call_free_and_deep_call_expr_chains() {
   // #10014: a printable 100-deep expression, with or without a deep call,
   // must succeed. A 140-deep non-elidable expression must fail closed.
@@ -2398,6 +2434,7 @@ int main() {
   test_return_preserves_integer_narrowing();
   test_const_int_cast_preserves_emitted_token_type();
   test_deep_call_free_and_deep_call_expr_chains();
+  test_extern_worklist_oom_precedes_initializer_conflict();
   // Aggregate widths must not truncate to 8 bits.
   static_assert(CType::custom(hex::StringView("ret"), 192u).width_bits == 192u);
   static_assert(CType::custom(hex::StringView("ret"), 256u).width_bits == 256u);

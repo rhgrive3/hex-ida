@@ -1492,7 +1492,10 @@ class CPrinter {
         emit_unk_extern_decls(func);
       }
       emit_call_extern_decls(func, call_decls);
-      if (declaration_conflict_) {
+      // #10014: a failed extern worklist allocation must terminate printing
+      // before a strict signed-narrow initializer can mask OOM as unsupported.
+      // See test_extern_worklist_oom_precedes_initializer_conflict.
+      if (oom_ || declaration_conflict_) {
         call_decls_ = nullptr;
         cur_func_ = nullptr;
         return;
