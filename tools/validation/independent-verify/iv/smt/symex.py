@@ -340,6 +340,11 @@ class Executor:
         st.v[0] = z3.BitVec(f"call{k}_ret_v0", 128)
         for i in range(1, 8):
             st.v[i] = z3.BitVec(f"call{k}_clob_v{i}", 128)
+        # AAPCS64 preserves only the low 64 bits of v8-v15 across calls.
+        # Model each upper half as an independent callee clobber, shared by
+        # call index between otherwise matching external-call traces.
+        for i in range(8, 16):
+            st.v[i] = z3.Concat(z3.BitVec(f"call{k}_clob_v{i}_hi", 64), z3.Extract(63, 0, st.v[i]))
         for i in range(16, 32):
             st.v[i] = z3.BitVec(f"call{k}_clob_v{i}", 128)
         st.heap = z3.Array(f"call{k}_heap", z3.BitVecSort(64), z3.BitVecSort(8))
@@ -674,12 +679,10 @@ def exec_insn(ex: Executor, st: State, w: int):
             for i in range(W):
                 r = z3.If(z3.Extract(i, i, a) == 1, bv(W - 1 - i, W), r)
         elif opc == 5:
-            x = a ^ (a << 1)
-            # CLS = CLZ(a ^ (a<<1)) - 1 counted on bits [W-1:1]... use direct form
+            # CLS counts consecutive sign bits below the sign bit, up to W-1.
             r = bv(W - 1, W)
             for i in range(W - 1):
                 r = z3.If(z3.Extract(i, i, a) != z3.Extract(W - 1, W - 1, a), bv(W - 2 - i, W), r)
-            del x
         else:
             raise Unsupported(w, "dp1")
         ex.sx(st, rd, r)
