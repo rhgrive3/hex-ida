@@ -100,6 +100,30 @@ for name, n, m, shift, d in [
 (check-sat)
 """)
 
+# Textual JS and C++ recognizers use a sufficient (not necessary)
+# bound e*N < P for unsigned, e*N <= P for signed negatives.
+# The residual times D equals r*P + x*e; r*P <= D*P-P.
+# The positive and negative residual intervals are machine-checked.
+for name, error_bound, invalid in [
+    ("textual positive error bound", "(and (<= 0 e) (< e P))",
+     "(or (< (+ r e) 0) (>= (+ r e) DP))"),
+    ("textual negative error bound", "(and (< 0 e) (<= e P))",
+     "(or (<= (+ r e) 0) (> (+ r e) DP))"),
+]:
+    prove(name, f"""
+(set-logic QF_LIA)
+(declare-const P Int)
+(declare-const DP Int)
+(declare-const r Int)
+(declare-const e Int)
+(assert (> P 0))
+(assert (>= DP P))
+(assert (and (<= 0 r) (<= r (- DP P))))
+(assert {error_bound})
+(assert {invalid})
+(check-sat)
+""")
+
 # For add-fixup, t=floor(x*M/2^32). Introduce remainder of the
 # high multiplication and prove the nested average+shift identity
 # using arbitrary t,x and the division quotient/remainder.
@@ -197,3 +221,24 @@ with tempfile.TemporaryDirectory() as tmp:
                    check=True, timeout=60)
     subprocess.run([str(exe)], check=True, timeout=30)
 print("Actual signed and unsigned helpers: PASS")
+
+# Check the actual textual native implementation as well as the IR helpers.
+textual = (ROOT / "cpp/src/decompiler/ida_passes_wasm.cpp").read_text()
+a = textual.index("struct U128 {", textual.index("Magic Division Recovery"))
+b = textual.index("static bool parse_u64_lit(", a)
+text_harness = "#include <cstdint>\n#include <cassert>\n" + textual[a:b] + r"""
+int main() {
+  assert(magic_divisor_impl(1083612994ULL,46,false)==0);
+  assert(magic_divisor_impl(0xCCCCCCCDULL,35,false)==10);
+  assert(magic_divisor_impl(0x55555556ULL,32,true)==3);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    cpp = Path(tmp) / "textual.cpp"
+    exe = Path(tmp) / "textual"
+    cpp.write_text(text_harness)
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O2",
+                    "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)],
+                   check=True, timeout=60)
+    subprocess.run([str(exe)], check=True, timeout=30)
+print("Actual textual C++ guards: PASS")

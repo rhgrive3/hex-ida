@@ -15,8 +15,8 @@ is sound. A solver timeout or unknown is a failure, not a pass.
   checks; the solver checks the affine residual lemma and representative
   constant families. The harness compiles the actual implementation and
   cross-checks the generic criterion exhaustively at reduced widths.
-- Not yet covered: textual JS/WASM recognizer
-  admission, modulo provenance, and matcher widths/extension provenance.
+- Textual JS/WASM sufficient error-bound arithmetic is also proved; the actual native guard is exercised on valid and invalid constants.
+- Not yet covered: textual parser/matcher provenance, modulo provenance, and matcher widths/extension provenance.
   Do not claim universal decompiler equivalence from this proof.
 
 Run: `python3 tools/validation/magic-division-proof.py` (Z3 CLI and C++20 compiler).

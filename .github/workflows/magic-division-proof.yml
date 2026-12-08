@@ -3,12 +3,16 @@ on:
   pull_request:
     paths:
       - 'cpp/src/decompiler/ir/ir_expr_simplify.cpp'
+      - 'cpp/src/decompiler/ida_passes_wasm.cpp'
+      - 'js/decompiler/ida-style.js'
       - 'tools/validation/magic-division-proof.py'
       - '.github/workflows/magic-division-proof.yml'
   push:
     branches: [main]
     paths:
       - 'cpp/src/decompiler/ir/ir_expr_simplify.cpp'
+      - 'cpp/src/decompiler/ida_passes_wasm.cpp'
+      - 'js/decompiler/ida-style.js'
       - 'tools/validation/magic-division-proof.py'
       - '.github/workflows/magic-division-proof.yml'
   workflow_dispatch:

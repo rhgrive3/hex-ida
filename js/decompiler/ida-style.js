@@ -1551,6 +1551,11 @@ export function magicDivisor(M, S, kind) {
     if (D < 2n || D > 0x7FFFFFFFn) continue;
     const e = M * D - pow;
     if (e <= 0n) continue;
+    // #10026: an all-input sufficient bound, not a sampling heuristic.
+    // x*M - floor(x/D)*pow = (r*pow + x*e)/D (0 <= r < D).
+    // Positive domain requires [0,pow); negative magnitude (0,pow].
+    // M=1083612994,S=46,D=64939 has e=39702: x=4294935581
+    // gives 66138 rather than 66137 if admitted without a proof.
     if (kind === 'unsigned' ? e * 0xFFFFFFFFn >= pow : e * 0x80000000n > pow) continue;
     const ok = divisionSamples(D, kind !== 'unsigned').every((x) => {
       const t = x * M;

@@ -505,6 +505,10 @@ __attribute__((noinline)) static uint32_t magic_divisor_impl(uint64_t M, uint32_
     if (le_u128(prod, pow)) continue;
     const U128 e = sub_u128(prod, pow);
     if (e.hi != 0) continue;  // e >= 2^64 cannot satisfy e * 2^31 <= 2^63
+    // #10026: the same all-input error bound as magicDivisor in JS.
+    // e=39702 for M=1083612994,S=46,D=64939 exceeds the safe
+    // unsigned error: x=4294935581 yields 66138, not 66137.
+    // Positive residual requires [0,P); negative magnitude (0,P].
     if (!is_signed) {
       if (!lt_u128(mul_u64(e.lo, 0xFFFFFFFFULL), pow)) continue;
     } else {
