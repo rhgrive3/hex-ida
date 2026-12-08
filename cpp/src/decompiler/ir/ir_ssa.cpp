@@ -6853,22 +6853,15 @@ HexStatus build_arm64_ssa(
         for (uint32_t sidx = 0u; sidx < out->num_call_snaps; ++sidx) {
           const SsaCallRegSnapshot& sn = out->call_snaps[sidx];
           if (sn.call_inst != cid) continue;
-          uint32_t v0_arg = sn.vec[0];
-          for (uint32_t hop = 0u; v0_arg < out->num_insts && hop < 64u; ++hop) {
-            if (out->insts[v0_arg].op != OP_COPY) break;
-            v0_arg = out->insts[v0_arg].src0;
-          }
-          // Only an untouched call clobber in V0 shows the callee takes no
-          // FP/SIMD argument (AAPCS64 assigns V0 first). A computed NEON V0
-          // is itself argument evidence, so V1-V7 are still scanned (PR
-          // #10016 adversarial review round 2: `fadd d1, d0, d1; movi v0.2d,
-          // #0; bl foo` hid the explicit double in V1; regression
-          // test_scalar_neon_fp_arg_keeps_forward_ambiguous).
-          const bool v0_blocks_hi_scan =
-              (v0_arg < out->num_insts &&
-               out->insts[v0_arg].op == OP_CALL_CLOBBER);
+          // Every V0-V7 value is scanned. A call clobber in V0 does not show
+          // that the callee takes no FP/SIMD argument: it can be an earlier
+          // callee's double result passed on, as in `foo(bar(), 1.0)` ->
+          // `bl bar; fmov d1, #1.0; bl foo; ret` (PR #10016 adversarial
+          // review rounds 2 and 3; regression
+          // test_scalar_neon_fp_arg_keeps_forward_ambiguous). AAPCS64
+          // assigns V0 first, so an explicit FP value in V1 makes V0 an
+          // argument too.
           for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) {
-            if (r > 0u && v0_blocks_hi_scan) continue;
             if (is_explicit_scalar_fp_def(sn.vec[r])) return true;
           }
           break;

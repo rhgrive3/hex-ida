@@ -2102,7 +2102,12 @@ static void test_aapcs64_call_return_plan_unproto_args() {
     CHECK(res.text != nullptr && std::strstr(res.text, "hex_ret_gp2_t") != nullptr);
   }
 
-  // 2. Positive (VEC v0 interior clobber, x0 unused): bl callee1; fmov d1, #1.0; bl callee2; ret
+  // 2. Positive (VEC v0 interior clobber, x0 unused): bl callee1; fmov d1, #1.0; bl callee2;
+  //    mov x0, #0; ret. The function returns 0 instead of forwarding callee2:
+  //    callee2 receives explicit FP arguments, so forwarding its result is
+  //    ambiguous between X0 and D0 (PR #10016 adversarial review round 3,
+  //    test_scalar_neon_fp_arg_keeps_forward_ambiguous); this case covers
+  //    only the argument plan.
   {
     const uint32_t prog[] = {
         0xA9BF7BFDu,        // stp x29, x30, [sp, #-16]!
@@ -2112,6 +2117,7 @@ static void test_aapcs64_call_return_plan_unproto_args() {
         0x1E6E1001u,        // fmov d1, #1.0
         0x1E612802u,        // fadd d2, d0, d1 (gives d0 proven 64-bit double type while v0 stays OP_CALL_CLOBBER)
         enc_bl(32),         // bl callee2
+        0xD2800000u,        // mov x0, #0
         0xA8C17BFDu,        // ldp x29, x30, [sp], #16
         enc_ret(),          // ret
     };
@@ -2122,7 +2128,7 @@ static void test_aapcs64_call_return_plan_unproto_args() {
     scratch_arena.init_fixed(scr_buf, sizeof(scr_buf));
     IrV2Inputs in{};
     in.words = prog;
-    in.word_count = 9u;
+    in.word_count = 10u;
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
     IrV2Result res{};
@@ -2179,6 +2185,9 @@ static void test_aapcs64_call_return_plan_unproto_args() {
   }
 
   // 5. Negative (MUST FAIL-CLOSE): v0 clobber when x0 of callee1 IS live -> CallReturnPlan skips v0 -> unknown_arg_count > 0!
+  //    Returns 0 rather than forwarding callee2, whose explicit FP arguments
+  //    make a forwarded result ambiguous at the SSA stage first (PR #10016
+  //    adversarial review round 3); the backend argument check is the target.
   {
     const uint32_t prog[] = {
         0xA9BF7BFDu,        // stp x29, x30, [sp, #-16]!
@@ -2187,6 +2196,7 @@ static void test_aapcs64_call_return_plan_unproto_args() {
         0x91000400u,        // add x0, x0, #1 (uses x0!)
         0x1E6E1001u,        // fmov d1, #1.0 (leaves v0 clobbered)
         enc_bl(32),         // bl callee2
+        0xD2800000u,        // mov x0, #0
         0xA8C17BFDu,        // ldp x29, x30, [sp], #16
         enc_ret(),          // ret
     };
@@ -2197,7 +2207,7 @@ static void test_aapcs64_call_return_plan_unproto_args() {
     scratch_arena.init_fixed(scr_buf, sizeof(scr_buf));
     IrV2Inputs in{};
     in.words = prog;
-    in.word_count = 8u;
+    in.word_count = 9u;
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
     IrV2Result res{};
@@ -6252,6 +6262,22 @@ static void test_scalar_neon_fp_arg_keeps_forward_ambiguous() {
         0x1E612801u,  // 2: fadd d1, d0, d1
         0x6F00E400u,  // 3: movi v0.2d, #0
         enc_bl(16),   // 4: bl foo (unprototyped)
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+  {
+    // Round 3: V0 is an earlier callee's clobber (its double result passed
+    // on), so it does not hide the explicit 1.0 in V1: `foo(bar(), 1.0)`.
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // 1: mov x29, sp
+        enc_bl(64),   // 2: bl bar (unprototyped)
+        0x1E6E1001u,  // 3: fmov d1, #1.0
+        enc_bl(64),   // 4: bl foo (unprototyped)
         0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
         enc_ret(),    // 6: ret
     };
