@@ -172,96 +172,92 @@ static inline IrInst make_blank_inst(IrOp op, uint8_t width, uint32_t block, uin
 // Magic Division Verification Helpers
 // -----------------------------------------------------------------------------
 
-static bool verify_udiv32_direct(uint64_t magic, uint32_t shift, uint64_t C) {
-  // Exact necessary and sufficient condition (Granlund-Montgomery):
-  //   For all x in [0, 2^32 - 1], floor((x * magic) / 2^shift) == floor(x / C)
-  //   with no 64-bit multiplication wraparound iff:
-  //     1) magic <= floor((2^64 - 1) / (2^32 - 1)) == 0x100000001ULL (no u64 overflow)
-  //     2) magic * C >= 2^shift  (lower bound e = magic*C - 2^shift >= 0)
-  //     3) Upper bound holds at both critical points maximizing q*e + magic*r:
-  //          x1 = 0xFFFFFFFFu,  x2 = floor(0xFFFFFFFFu / C) * C - 1u.
-  if (C < 2ULL || C > 0xFFFFFFFFULL || shift < 32u || shift > 63u) return false;
-  if (magic > 0x100000001ULL) return false;
-  const uint64_t pow2s = 1ULL << shift;
-  if (magic * C < pow2s) return false;
-  const uint32_t c32 = static_cast<uint32_t>(C);
-  const uint32_t x1 = 0xFFFFFFFFu;
-  const uint32_t q1 = x1 / c32;
-  const uint32_t x2 = q1 * c32 - 1u;
-  if (((static_cast<uint64_t>(x1) * magic) >> shift) != static_cast<uint64_t>(q1)) return false;
-  if (((static_cast<uint64_t>(x2) * magic) >> shift) != static_cast<uint64_t>(q1 - 1u)) return false;
+// Issue #10026: sampled checks accepted M=1083612994, shift=46,
+// C=64939 although x=4294935581 produces 66138 instead of 66137.
+// For an unwrapped multiply/shift, write x=q*C+r. Its numerator
+// minus q*P (P=2^shift) is q*(M*C-P)+r*M. On the rectangular
+// domain of complete quotient blocks this affine residual reaches
+// its extrema at the four corners. The last partial block has two
+// more endpoints. Checking these is exact, regardless of the sign
+// of M*C-P; see tools/validation/magic-division-proof.py.
+// The caller must establish that eval(x) is floor(x*M/P) with no
+// truncation/overflow before the final shift.
+template<class Eval>
+static bool verify_unsigned_division_endpoints(uint64_t max_x, uint64_t C, Eval eval) {
+  if (C < 2ULL || C > max_x) return false;
+  const uint64_t last = (max_x / C) * C;
+  // The last complete block ends at last-1. last is nonzero and
+  // no addition/multiplication below exceeds max_x.
+  const uint64_t points[] = {0ULL, C - 1ULL, last - C, last - 1ULL, last, max_x};
+  for (uint64_t x : points) {
+    if (eval(x) != x / C) return false;
+  }
   return true;
+}
+
+static bool verify_udiv32_direct(uint64_t magic, uint32_t shift, uint64_t C) {
+  if (C < 2ULL || C > 0xFFFFFFFFULL || shift < 32u || shift > 63u) return false;
+  // #10026: a widened u32 multiply must not wrap its 64-bit product.
+  // Otherwise the affine endpoint proof is invalid (e.g. magic=2^33,
+  // x=2^31 wraps the product to zero). 2^32+1 is the exact safe bound.
+  if (magic > 0x100000001ULL) return false;
+  return verify_unsigned_division_endpoints(0xFFFFFFFFULL, C,
+      [=](uint64_t x) { return (x * magic) >> shift; });
 }
 
 static bool verify_udiv32_add_fixup(uint64_t magic, uint32_t post_shift, uint64_t C) {
-  // Exact necessary and sufficient condition (Granlund-Montgomery):
-  //   With M in [0, 2^32 - 1], t = floor(x * M / 2^32) <= x, so
-  //   (t + ((x - t) >> 1)) >> post_shift == floor(x * (2^32 + M) / 2^(33 + post_shift))
-  //   for all x in [0, 2^32 - 1] with no 32-bit underflow/overflow.
-  //   This equals floor(x / C) for all x in [0, 2^32 - 1] iff:
-  //     1) (2^32 + M) * C >= 2^(33 + post_shift)  (lower bound e >= 0)
-  //     2) Upper bound holds at both critical points maximizing q*e + M_eff*r:
-  //          x1 = 0xFFFFFFFFu,  x2 = floor(0xFFFFFFFFu / C) * C - 1u.
   if (C < 2ULL || C > 0xFFFFFFFFULL || post_shift > 31u || magic > 0xFFFFFFFFULL) return false;
-  const uint64_t m_eff = (1ULL << 32u) + magic;
-  const uint64_t prod_hi = mul64_hi_u(m_eff, C);
-  const uint64_t prod_lo = m_eff * C;
-  if (post_shift == 31u) {
-    if (prod_hi == 0ULL) return false;
-  } else {
-    const uint64_t pow2 = 1ULL << (33u + post_shift);
-    if (prod_hi == 0ULL && prod_lo < pow2) return false;
-  }
-  const uint32_t c32 = static_cast<uint32_t>(C);
-  const uint32_t x1 = 0xFFFFFFFFu;
-  const uint32_t q1 = x1 / c32;
-  const uint32_t x2 = q1 * c32 - 1u;
-  auto eval_one = [&](uint32_t x) -> uint32_t {
-    const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(x) * magic) >> 32u);
-    return (t + ((x - t) >> 1u)) >> post_shift;
-  };
-  if (eval_one(x1) != q1) return false;
-  if (eval_one(x2) != (q1 - 1u)) return false;
-  return true;
+  // #10026: t<=x for a u32 high product. Thus x-t and the average
+  // cannot wrap. floor((x+t)/2) >> s equals
+  // floor(x*(2^32+magic)/2^(33+s)), including odd x+t.
+  // Without the width guard, t>x is possible (magic=2^33, x=1 gives t=2).
+  return verify_unsigned_division_endpoints(0xFFFFFFFFULL, C,
+      [=](uint64_t x) {
+        const uint32_t t = static_cast<uint32_t>((x * magic) >> 32u);
+        return static_cast<uint64_t>((t + ((static_cast<uint32_t>(x) - t) >> 1u)) >> post_shift);
+      });
 }
 
 static bool verify_udiv64_umulh(uint64_t magic, uint32_t post_shift, uint64_t C) {
-  // Exact necessary and sufficient condition (Granlund-Montgomery):
-  //   UMULH computes exact floor((x * magic) / 2^64) without overflow.
-  //   For all x in [0, 2^64 - 1], floor((x * magic) / 2^(64 + post_shift)) == floor(x / C) iff:
-  //     1) magic * C >= 2^(64 + post_shift), i.e., (mul64_hi_u(C, magic) >> post_shift) == 1
-  //     2) Upper bound holds at both critical points:
-  //          x1 = 0xFFFFFFFFFFFFFFFFULL,  x2 = floor(x1 / C) * C - 1ULL.
   if (C < 2ULL || post_shift > 63u) return false;
-  if ((mul64_hi_u(C, magic) >> post_shift) != 1ULL) return false;
-  const uint64_t x1 = 0xFFFFFFFFFFFFFFFFULL;
-  const uint64_t q1 = x1 / C;
-  const uint64_t x2 = q1 * C - 1ULL;
-  if ((mul64_hi_u(x1, magic) >> post_shift) != q1) return false;
-  if ((mul64_hi_u(x2, magic) >> post_shift) != (q1 - 1ULL)) return false;
+  // #10026: UMULH retains the upper half of the full 128-bit product,
+  // so the same endpoint proof applies without overflowing uint64_t.
+  return verify_unsigned_division_endpoints(0xFFFFFFFFFFFFFFFFULL, C,
+      [=](uint64_t x) { return mul64_hi_u(x, magic) >> post_shift; });
+}
+
+// #10026: for a negative dividend -y, the signed sign correction
+// gives magnitude ceil(y*M_eff/P)-1 (y>0). Its residual must satisfy
+// 0 < q*(M_eff*C-P)+r*M_eff <= P, not the unsigned [0,P) interval.
+// The first block excludes y=0; the intermediate full blocks and
+// final partial block are checked at their corners as before.
+template<class Eval>
+static bool verify_negative_division_endpoints(uint64_t max_y, uint64_t C, Eval eval) {
+  if (C < 2ULL || C > max_y) return false;
+  const uint64_t last = (max_y / C) * C;
+  const uint64_t points[] = {1ULL, C - 1ULL, last, max_y};
+  for (uint64_t y : points) {
+    if (eval(y) != y / C) return false;
+  }
+  if (last > C) {
+    const uint64_t full[] = {C, C + C - 1ULL, last - C, last - 1ULL};
+    for (uint64_t y : full) {
+      if (eval(y) != y / C) return false;
+    }
+  }
   return true;
 }
 
 static bool verify_sdiv32(int64_t magic_s, uint32_t post_shift, bool add_x_fixup, uint64_t C) {
-  // Exact necessary and sufficient condition (Granlund-Montgomery):
-  //   With M_eff in (0, 2^32) (magic_s in [1, 2^31-1] without add_x_fixup, or
-  //   magic_s in [-2^31, -1] with M_eff = 2^32 + magic_s and add_x_fixup),
-  //   hi = floor(x * M_eff / 2^32) never overflows int32_t, and
-  //   eval(x) = trunc(x / C) for all x in [-2^31, 2^31 - 1] iff:
-  //     1) M_eff * C > 2^(32 + post_shift)  (strict lower bound e >= 1 for negative x = -C)
-  //     2) Upper bound holds at all 4 critical points maximizing q*e + M_eff*r:
-  //          x_pos1 =  2^31 - 1,  x_pos2 =  floor((2^31 - 1) / C) * C - 1,
-  //          x_neg1 = -2^31,      x_neg2 = -(floor(2^31 / C) * C - 1).
   if (C < 2ULL || C > 0x7FFFFFFFULL || post_shift > 31u) return false;
-  if (magic_s < -0x80000000LL || magic_s > 0x7FFFFFFFLL) return false;
-  if (add_x_fixup ? (magic_s >= 0LL) : (magic_s <= 0LL)) return false;
-  const uint64_t m_eff = add_x_fixup
-      ? static_cast<uint64_t>(static_cast<uint32_t>(magic_s))
-      : static_cast<uint64_t>(magic_s);
-  const uint64_t pow2 = 1ULL << (32u + post_shift);
-  if (m_eff * C <= pow2) return false;
-  const int32_t c32 = static_cast<int32_t>(C);
-  auto eval_one = [&](int32_t x) -> int32_t {
+  // #10026: admit only the sign-extended 32-bit multiplier and its
+  // matching correction. A positive multiplier with add-x can wrap
+  // at INT_MIN (e.g. M=1, hi=-1); a negative one without add-x has
+  // the wrong sign for positive x. The effective multiplier is
+  // strictly between zero and 2^32, so corrected hi fits int32_t.
+  if (magic_s < -0x80000000LL || magic_s > 0x7FFFFFFFLL ||
+      (add_x_fixup ? magic_s >= 0 : magic_s <= 0)) return false;
+  auto eval_one = [=](int32_t x) -> int32_t {
     const int64_t prod = static_cast<int64_t>(x) * magic_s;
     int32_t hi = static_cast<int32_t>(static_cast<uint64_t>(prod) >> 32u);
     if (add_x_fixup) {
@@ -271,38 +267,22 @@ static bool verify_sdiv32(int64_t magic_s, uint32_t post_shift, bool add_x_fixup
     const uint32_t sign_bit = static_cast<uint32_t>(x) >> 31u;
     return static_cast<int32_t>(static_cast<uint32_t>(shifted) + sign_bit);
   };
-  const int32_t x_pos1 = 0x7FFFFFFF;
-  const int32_t q_pos = x_pos1 / c32;
-  const int32_t x_pos2 = q_pos * c32 - 1;
-  const int32_t x_neg1 = static_cast<int32_t>(0x80000000u);
-  const uint32_t q_neg_u = 0x80000000u / static_cast<uint32_t>(C);
-  const int32_t x_neg2 = -static_cast<int32_t>(q_neg_u * static_cast<uint32_t>(C) - 1u);
-  if (eval_one(x_pos1) != q_pos) return false;
-  if (eval_one(x_pos2) != (q_pos - 1)) return false;
-  if (eval_one(x_neg1) != (x_neg1 / c32)) return false;
-  if (eval_one(x_neg2) != (x_neg2 / c32)) return false;
-  return true;
+  return verify_unsigned_division_endpoints(0x7FFFFFFFULL, C,
+      [&](uint64_t x) { return static_cast<uint64_t>(eval_one(static_cast<int32_t>(x))); }) &&
+    verify_negative_division_endpoints(0x80000000ULL, C,
+      [&](uint64_t y) {
+        const int32_t x = static_cast<int32_t>(0u - static_cast<uint32_t>(y));
+        return static_cast<uint64_t>(0u - static_cast<uint32_t>(eval_one(x)));
+      });
 }
 
 static bool verify_sdiv64_smulh(int64_t magic_s, uint32_t post_shift, bool add_x_fixup, uint64_t C) {
-  // Exact necessary and sufficient condition (Granlund-Montgomery):
-  //   With M_eff in (0, 2^64) (magic_s > 0 without add_x_fixup, or
-  //   magic_s < 0 with M_eff = 2^64 + magic_s = (uint64_t)magic_s and add_x_fixup),
-  //   hi = floor(x * M_eff / 2^64) never overflows int64_t, and
-  //   eval(x) = trunc(x / C) for all x in [-2^63, 2^63 - 1] iff:
-  //     1) M_eff * C > 2^(64 + post_shift)  (strict lower bound e >= 1 for negative x = -C)
-  //     2) Upper bound holds at all 4 critical points maximizing q*e + M_eff*r:
-  //          x_pos1 =  2^63 - 1,  x_pos2 =  floor((2^63 - 1) / C) * C - 1,
-  //          x_neg1 = -2^63,      x_neg2 = -(floor(2^63 / C) * C - 1).
   if (C < 2ULL || C > 0x7FFFFFFFFFFFFFFFULL || post_shift > 63u) return false;
-  if (add_x_fixup ? (magic_s >= 0LL) : (magic_s <= 0LL)) return false;
-  const uint64_t m_eff = static_cast<uint64_t>(magic_s);
-  const uint64_t prod_hi = mul64_hi_u(m_eff, C);
-  const uint64_t prod_lo = m_eff * C;
-  const uint64_t target_hi = 1ULL << post_shift;
-  if (prod_hi < target_hi || (prod_hi == target_hi && prod_lo == 0ULL)) return false;
-  const int64_t c64 = static_cast<int64_t>(C);
-  auto eval_one = [&](int64_t x) -> int64_t {
+  // #10026: preserve the signed high-product domain. Positive magic
+  // plus add-x can wrap at INT64_MIN; negative magic without add-x
+  // has the wrong sign. The effective multiplier is in (0,2^64).
+  if (add_x_fixup ? magic_s >= 0 : magic_s <= 0) return false;
+  auto eval_one = [=](int64_t x) -> int64_t {
     int64_t hi = mul64_hi_s(x, magic_s);
     if (add_x_fixup) {
       hi = static_cast<int64_t>(static_cast<uint64_t>(hi) + static_cast<uint64_t>(x));
@@ -311,17 +291,13 @@ static bool verify_sdiv64_smulh(int64_t magic_s, uint32_t post_shift, bool add_x
     const uint64_t sign_bit = static_cast<uint64_t>(x) >> 63u;
     return static_cast<int64_t>(static_cast<uint64_t>(shifted) + sign_bit);
   };
-  const int64_t x_pos1 = 0x7FFFFFFFFFFFFFFFLL;
-  const int64_t q_pos = x_pos1 / c64;
-  const int64_t x_pos2 = q_pos * c64 - 1LL;
-  const int64_t x_neg1 = static_cast<int64_t>(0x8000000000000000ULL);
-  const uint64_t q_neg_u = 0x8000000000000000ULL / C;
-  const int64_t x_neg2 = -static_cast<int64_t>(q_neg_u * C - 1ULL);
-  if (eval_one(x_pos1) != q_pos) return false;
-  if (eval_one(x_pos2) != (q_pos - 1LL)) return false;
-  if (eval_one(x_neg1) != (x_neg1 / c64)) return false;
-  if (eval_one(x_neg2) != (x_neg2 / c64)) return false;
-  return true;
+  return verify_unsigned_division_endpoints(0x7FFFFFFFFFFFFFFFULL, C,
+      [&](uint64_t x) { return static_cast<uint64_t>(eval_one(static_cast<int64_t>(x))); }) &&
+    verify_negative_division_endpoints(0x8000000000000000ULL, C,
+      [&](uint64_t y) {
+        const int64_t x = static_cast<int64_t>(0ULL - y);
+        return 0ULL - static_cast<uint64_t>(eval_one(x));
+      });
 }
 
 // Unwrap OP_ZEXT / OP_SEXT around a 32-bit value if present.
@@ -471,7 +447,9 @@ static bool has_widened_64bit_mul_chain(const IrInst* insts, uint32_t inst_count
     }
     const bool outer_ok =
         outer.width == 64u || (allow_32bit_outer_second_shift && outer.width == 32u);
-    return outer_ok && insts[inner].width == 64u && insts[mul_id].width == 64u;
+    uint64_t second = 0ULL;
+    return outer_ok && insts[inner].width == 64u && insts[mul_id].width == 64u &&
+           get_const(insts, inst_count, outer.src1, &second) && second < outer.width;
   }
   return false;
 }
@@ -1366,12 +1344,15 @@ bool match_magic_div_mod(
               return true;
             }
           } else if (sign_w == 64u && ins.width == 64u &&
+                     raw_var < inst_count && insts[raw_var].width == 64u &&
                      mul_subop == kMulSubopSmulh && total_shift <= 63u) {
             const uint32_t raw_id = resolve_copy(insts, inst_count, raw_var);
-            const bool sext_operand_ok = !was_sext ||
-                (add_x_fixup
-                     ? (sign_var == raw_id && add_other == raw_id)
-                     : (sign_var == raw_id || sign_var == main_term));
+            // #10027: the sign correction must observe the same 64-bit operand.
+            // The sign of the arithmetic pre-correction quotient also agrees
+            // with that operand for the positive effective multiplier proved below.
+            const bool sext_operand_ok = add_x_fixup
+                ? (sign_var == raw_id && add_other == raw_id)
+                : (sign_var == raw_id || sign_var == main_term);
             bool valid_smulh_shift = false;
             if (sext_operand_ok) {
               if (add_x_fixup) {
@@ -1416,7 +1397,7 @@ bool match_magic_div_mod(
               out->is_signed = 1u;
               out->is_modulo = 0u;
               out->width = 64u;
-              out->dividend = was_sext ? raw_var : base_x;
+              out->dividend = raw_var;
               out->divisor = C;
               return true;
             }
@@ -1543,7 +1524,8 @@ bool match_magic_div_mod(
             return true;
           }
         }
-      } else if (mul_subop == kMulSubopUmulh && !is_asr && total_shift <= 63u) {
+      } else if (mul_subop == kMulSubopUmulh && !is_asr && total_shift <= 63u &&
+                 raw_var < inst_count && insts[raw_var].width == 64u) {
         bool valid_umulh_shift = false;
         if (total_shift == 0u) {
           valid_umulh_shift =

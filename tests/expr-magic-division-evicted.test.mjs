@@ -794,3 +794,13 @@ test('diagnoseDirectSignedDivision distinguishes self-clobbered SMULH from round
     carrierKind: 'opaque/effectful',
   });
 });
+
+
+test('textual unsigned magic division rejects a wrapping uint64 product', async () => {
+  const { matchMagicDivision, magicDivisor } = await import('../js/decompiler/ida-style.js');
+  assert.equal(BigInt.asUintN(64, 6n * 3074457345618258603n) >> 63n, 0n);
+  assert.equal(6n / 3n, 2n);
+  assert.equal(magicDivisor(3074457345618258603n, 63n, 'unsigned'), null);
+  assert.equal(matchMagicDivision('((uint64_t)((uint32_t)x) * 3074457345618258603ULL) >> 63'), null);
+  assert.match(matchMagicDivision('((uint64_t)((uint32_t)x) * 0xAAAAAAABULL) >> 33'), /\/ 3\b/);
+});
