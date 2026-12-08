@@ -1918,6 +1918,31 @@ static void test_return_bank_independent_of_epilogue_layout() {
   }
 }
 
+// Undeclared Swift return with X0 untouched: a D0 load addressed from the
+// incoming X0 may be one half of a returned tuple and stays unresolved, but a
+// getter loading through swift_self (X20) or another base is an FP return.
+static void test_swift_fp_load_return_depends_on_x0_address() {
+  struct Case { uint32_t words[3]; uint32_t count; HexStatus want; };
+  const Case cases[] = {
+      {{0xfd400a80u, enc_ret()}, 2u, HEX_OK},                             // ldr d0,[x20,#16]
+      {{0xfd400800u, enc_ret()}, 2u, HEX_ERR_UNSUPPORTED},                // ldr d0,[x0,#16]
+      {{0x91002009u, 0xfd400920u, enc_ret()}, 3u, HEX_ERR_UNSUPPORTED},   // add x9,x0,#8; ldr d0,[x9,#16]
+  };
+  for (const Case& c : cases) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = c.words;
+    in.word_count = c.count;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == c.want);
+    if (c.want == HEX_OK) CHECK(res.text && str_contains(res.text, res.text_len, "double "));
+  }
+}
+
 static void test_bare_symbol_spelling_does_not_fabricate_prototype() {
   // PRRT_kwDOTzQT387A0iMw: A bare symbol spelling (e.g. "j_free" / "free") is NOT
   // proof of an imported runtime declaration. A sibling tail branch with only a
@@ -2058,6 +2083,7 @@ int main() {
   test_verified_void_proto_phi_and_fp_interaction();
   test_explicit_ret_bank_fp_and_mismatch_guards();
   test_return_bank_independent_of_epilogue_layout();
+  test_swift_fp_load_return_depends_on_x0_address();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();

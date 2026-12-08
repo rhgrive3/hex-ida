@@ -6727,13 +6727,45 @@ HexStatus build_arm64_ssa(
     // incoming pointer is discarded by the enclosing function.
     if (try_fp_ret && !any_x0_written && eff_opts.is_swift_abi &&
         eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE) {
+      // Whether a load address is computed from the incoming X0. A walk that
+      // cannot finish within its bound is treated as dependent.
+      auto addr_depends_on_x0 = [&](uint32_t root) -> bool {
+        uint32_t walk[64] = {root};
+        uint32_t count = 1u;
+        for (uint32_t j = 0u; j < count; ++j) {
+          const uint32_t id = walk[j];
+          if (id == kNoVal || id >= out->num_insts) continue;
+          const IrInst& a = out->insts[id];
+          if (a.op == OP_PARAM) {
+            if (a.reg_class == REG_CLASS_GP && a.imm == 0u) return true;
+            continue;
+          }
+          auto push = [&](uint32_t s) -> bool {
+            if (s == kNoVal || s >= out->num_insts) return true;
+            for (uint32_t k = 0u; k < count; ++k) if (walk[k] == s) return true;
+            if (count == 64u) return false;
+            walk[count++] = s;
+            return true;
+          };
+          if (a.op == OP_PHI) {
+            if (!out->phi_args || a.phi_off > out->num_phi_args ||
+                a.phi_cnt > out->num_phi_args - a.phi_off) return true;
+            for (uint32_t k = 0u; k < a.phi_cnt; ++k) {
+              if (!push(out->phi_args[a.phi_off + k].val)) return true;
+            }
+            continue;
+          }
+          if (!push(a.src0) || !push(a.src1) || !push(a.src2)) return true;
+        }
+        return false;
+      };
       for (uint32_t b = 0u; b < nb; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
         const uint32_t fp = ret_vec[b];
         if (fp >= out->num_insts) continue;
         const IrInst& v = out->insts[fp];
         if (v.reg_class == REG_CLASS_VEC &&
-            (v.op == OP_MEM_LOAD || v.op == OP_LOAD)) {
+            (v.op == OP_MEM_LOAD || v.op == OP_LOAD) && addr_depends_on_x0(v.src0)) {
           out->ret_abi_ambiguous = true;
           try_fp_ret = false;
           break;
