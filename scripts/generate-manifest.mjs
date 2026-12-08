@@ -8,6 +8,7 @@ import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { projectionMetadata } from '../tools/validation/generated-train.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
@@ -241,24 +242,19 @@ for (let i = 0; i < files.length; i += 1) {
   byGroup[entry.group].classes += entry.classes.length;
 }
 
-let baseCommit = 'unknown';
-try {
-  baseCommit = execSync('git rev-parse --short HEAD', { cwd: root, encoding: 'utf8' }).trim();
-} catch {
-  // ignore
+// Derive both values from the exact checkout, not the runner's clock or
+// the number of objects available in its clone.
+const baseCommit = execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim().slice(0, 12);
+const epoch = execSync('git show -s --format=%ct HEAD', { cwd: root, encoding: 'utf8' }).trim();
+if (!/^\d+$/.test(epoch) || !Number.isSafeInteger(Number(epoch)*1000)) {
+  throw new Error('Invalid source commit timestamp');
 }
-
-// Automated publication uses the exact source commit time, so a retry
-// from the same SHA does not generate a different manifest tree.
-const epoch = process.env.SOURCE_DATE_EPOCH;
-if (epoch !== undefined && (!/^\d+$/.test(epoch) || !Number.isSafeInteger(Number(epoch)*1000))) {
-  throw new Error('Invalid SOURCE_DATE_EPOCH');
-}
-const generatedAt = epoch === undefined ? new Date() : new Date(Number(epoch)*1000);
+const generatedAt = new Date(Number(epoch)*1000);
 const manifest = {
   schemaVersion: 1,
   generatedAt: generatedAt.toISOString(),
   baseCommit,
+  ...(process.argv.includes('--train-projection') ? { trainProjection: projectionMetadata(root) } : {}),
   summary: {
     totalFiles: modules.length,
     totalLines,

@@ -4,9 +4,14 @@ The protected main branch accepts source PRs without committed generated
 artifacts. After a main push, the single main-sync workflow constructs
 the complete canonical projection once (WASM, loader, manifest and facts).
 It refuses source changes, deletions, untracked files and uncoupled outputs.
-The manifest timestamp is derived from the exact source commit for deterministic retries. A generated-only merge does not start another build. A newer main push
-supersedes an older run; publication uses the exact source SHA and never
-force-pushes or writes main. Retries can reuse identical branch trees.
+The manifest timestamp is derived from the exact source commit for deterministic
+retries. A trusted train build records a source-tree fingerprint and canonical
+artifact blob IDs in the manifest. Every main event reconciles against that
+last merged projection, excluding live-synced facts from the fingerprint.
+Missing or mismatched metadata requires a rebuild, so a facts-only event
+cannot discard cancelled source work. A matching generated-only merge skips
+the rebuild. Publication uses the exact source SHA and never force-pushes or
+writes main. Retries verify and reuse identical existing branch trees.
 
 ## One-time activation
 

@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { outputs, needsTrain, inspectProjection } from './generated-train.mjs';
+import { outputs, needsTrain, inspectProjection, needsProjection, projectionMetadata } from './generated-train.mjs';
 assert.equal(needsTrain([]), false);
 assert.equal(needsTrain(outputs), false);
 assert.equal(needsTrain(['cpp/a.cpp', ...outputs]), true);
@@ -37,6 +37,32 @@ try {
   assert.throws(()=>inspectProjection(cwd), /coupled/);
   for (const p of ['js/core/hex-engine-wasm.js','userscript/hex.user.template.js','userscript/release-version.json']) write(p,'changed');
   assert.equal(inspectProjection(cwd).length,4);
+  git('restore','.');
+  const commit = (message) => {
+    git('add','.');
+    git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm',message);
+  };
+  assert.equal(needsProjection(cwd), true, 'legacy manifest must bootstrap');
+  const mark = () => write('MANIFEST.json', JSON.stringify({trainProjection: projectionMetadata(cwd)}));
+  mark();
+  commit('verified projection');
+  assert.equal(needsProjection(cwd), false);
+  write('source.cpp','source event');
+  commit('source event, generation cancelled');
+  assert.equal(needsProjection(cwd), true);
+  write('docs/generated/facts.json','later facts-only event');
+  commit('facts-only event');
+  assert.equal(needsTrain(['docs/generated/facts.json']), false);
+  assert.equal(needsProjection(cwd), true, 'replacement must inherit cancelled source work');
+  mark();
+  commit('replacement projection');
+  assert.equal(needsProjection(cwd), false, 'verified generated merge must not self-loop');
+  write('docs/generated/facts.json','later live facts');
+  commit('live facts');
+  assert.equal(needsProjection(cwd), false);
+  write('wasm/hex_engine.wasm','unexpected stale artifact');
+  commit('stale artifact');
+  assert.equal(needsProjection(cwd), true, 'artifact mismatch cannot skip recovery');
 } finally {
   rmSync(cwd,{recursive:true,force:true});
 }
