@@ -796,8 +796,6 @@ static void test_direct_call_extern_decls_and_x0_casts() {
       b.make_assign(var("p", vp), var("n", CType::u(64u))),
       b.make_assign(var("n", CType::u(64u)), var("q", u32p)),
       b.make_assign(var("p", vp), b.make_const_int(1u, CType::i(32u))),
-      // A signed narrower source has no known extension: left unconverted.
-      b.make_assign(var("p", vp), var("s", CType::i(32u))),
       // A self call is checked against the definition.
       b.make_expr_stmt(call("self_fn", CType::void_t(), var("n", CType::u(64u)))),
       b.make_return(nullptr),
@@ -835,8 +833,12 @@ static void test_direct_call_extern_decls_and_x0_casts() {
   assert(contains(t, "p = (void*)n;"));
   assert(contains(t, "n = (uint64_t)q;"));
   assert(contains(t, "p = (void*)1;"));
-  assert(contains(t, "p = s;"));
   assert(contains(t, "self_fn((void*)n);"));
+  // A signed narrower source has no known extension: fail closed instead of emitting invalid uncast C.
+  CStmt* signed_narrow[] = {b.make_assign(var("p", vp), var("s", CType::i(32u)))};
+  fn.body = b.make_block(signed_narrow, 1u);
+  const auto signed_narrow_rejected = print_c_function(arena, fn, opts);
+  assert(!signed_narrow_rejected.ok && signed_narrow_rejected.declaration_conflict);
   CStmt* conflict[] = {
       b.make_assign(var("n", CType::u(64u)), call("sub_V", CType::u(64u))),
       b.make_assign(var("f", CType::f(32u)), call("sub_V", CType::f(32u))),
@@ -1491,31 +1493,53 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
   }
   {
     const CType vp = CType::ptr_to(CType::void_t());
-    CDecl locals[2] = {
-        b.make_decl("loc_ptr", vp),
+    CDecl locals[4] = {
+        b.make_decl("loc_ptr", vp, b.make_const_int(0ULL, CType::u(64u))),
         b.make_decl("p", vp),
+        b.make_decl("u32", CType::u(32u), b.make_const_int(4u, CType::u(32u))),
+        b.make_decl("s32", CType::i(32u), b.make_const_int(1u, CType::i(32u))),
     };
-    // loc_ptr is declared void*, but var reference carries stale uint64_t type;
-    // returning it from a uint32_t function must still cast via uintptr_t, and
-    // CSTMT_RETURN must unwrap redundant cast around loc_ptr.
+    // Positive controls: NULL constant (0) and proven unsigned narrow u32 ->
+    // (void*)(uintptr_t)u32, plus CSTMT_RETURN unwrap_cast + local decl priority.
     CExpr* stale_ref = b.make_var("loc_ptr", CType::u(64u));
     CExpr* redundant_cast = b.make_cast(CType::u(64u), stale_ref);
-    CExpr* neg_i32 = b.make_const_int(static_cast<uint64_t>(-1), CType::i(32u), true, false);
-    CStmt* stmts[2] = {
-        b.make_assign(b.make_var("p", vp), neg_i32),
+    CExpr* zero_i32 = b.make_const_int(0ULL, CType::i(32u), true, false);
+    CStmt* ok_stmts[3] = {
+        b.make_assign(b.make_var("p", vp), zero_i32),
+        b.make_assign(b.make_var("p", vp), b.make_var("u32", CType::u(32u))),
         b.make_return(redundant_cast),
     };
     CFuncAst fn{};
     fn.name = "ret_local_ptr_as_u32";
     fn.ret_type = CType::u(32u);
     fn.locals = locals;
-    fn.local_count = 2u;
-    fn.body = b.make_block(stmts, 2u);
+    fn.local_count = 4u;
+    fn.body = b.make_block(ok_stmts, 3u);
     CPrintResult pr = print_c_function(arena, fn, opts);
     assert(pr.ok && !pr.truncated);
-    assert(contains(pr.text, "p = -1;"));
-    assert(!contains(pr.text, "p = (void*)-1;"));
+    assert(contains(pr.text, "p = (void*)0;"));
+    assert(contains(pr.text, "p = (void*)(uintptr_t)u32;"));
     assert(contains(pr.text, "return (uint32_t)(uintptr_t)loc_ptr;"));
+    assert(check_c_syntax_gnu11(pr.text));
+
+    // Negative fail-closed controls: negative signed narrow constant (-1) and
+    // unproven signed narrow variable (int32_t) assigned to void* must fail closed.
+    CExpr* neg_i32 = b.make_const_int(static_cast<uint64_t>(-1), CType::i(32u), true, false);
+    CStmt* neg_stmts[2] = {
+        b.make_assign(b.make_var("p", vp), neg_i32),
+        b.make_return(redundant_cast),
+    };
+    fn.body = b.make_block(neg_stmts, 2u);
+    CPrintResult pr_neg = print_c_function(arena, fn, opts);
+    assert(!pr_neg.ok && pr_neg.declaration_conflict);
+
+    CStmt* s32_stmts[2] = {
+        b.make_assign(b.make_var("p", vp), b.make_var("s32", CType::i(32u))),
+        b.make_return(redundant_cast),
+    };
+    fn.body = b.make_block(s32_stmts, 2u);
+    CPrintResult pr_s32 = print_c_function(arena, fn, opts);
+    assert(!pr_s32.ok && pr_s32.declaration_conflict);
   }
 
   // (g) Adversarial regressions:

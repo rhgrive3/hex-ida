@@ -415,3 +415,85 @@ test('name registration failure and rejected verified import never permit caller
   assert.equal(registerDecompileTarget(ex,0x1000n,null,verified),false);
   assert.deepEqual(calls,[]);
 });
+
+test('verifiedElfMathImports hardening: duplicate identical PT_LOAD accepted; invalid PT_LOAD, truncated .dynstr, st_shndx!=0, duplicate PT_DYNAMIC, and .dynsym table overflow rejected', () => {
+  const { bytes } = buildAarch64PltElf({ sectionless: true, symbolNames: ['j0f', 'lgammaf_r'] });
+  const target = RESOLVER + 32n;
+  const baseAddr = 0x1000n;
+  const bl = Number(((target - (baseAddr + 8n)) / 4n) & 0x03ffffffn);
+  const words = [0xa9bf7bfd, 0x1e204000, (0x94000000 | bl) >>> 0, 0xa8c17bfd, 0xd65f03c0];
+  const expected = /extern float j0f\(float\);/;
+  const run = (fileBytes) => {
+    resetHexEngineForTest();
+    return wasmDecompileArm64Function({
+      words,
+      baseAddr,
+      funcName: 'call_j0f_hardening',
+      fileBytes,
+      symbolFor: (addr) => (addr === target ? 'j0f' : null),
+      allowHelperInlining: false,
+    });
+  };
+
+  // Baseline valid sectionless ELF authenticates j0f
+  assert.match(run(bytes)?.pseudocode || '', expected);
+
+  // 1. Identical duplicate PT_LOAD mapping is accepted (parity with elf-core-original.js)
+  const dupIdenticalLoad = bytes.slice();
+  const dupLoadDv = new DataView(dupIdenticalLoad.buffer, dupIdenticalLoad.byteOffset, dupIdenticalLoad.byteLength);
+  // e_phnum = 3: phdr 0 = PT_LOAD, phdr 1 = PT_DYNAMIC, phdr 2 = identical copy of phdr 0 (64 + 112 = 176 < RESOLVER_OFF=0x180)
+  dupLoadDv.setUint16(56, 3, true);
+  dupIdenticalLoad.set(dupIdenticalLoad.subarray(64, 64 + 56), 64 + 112);
+  assert.match(run(dupIdenticalLoad)?.pseudocode || '', expected);
+
+  // 2. Invalid PT_LOAD with p_memsz < p_filesz must fail closed
+  const badMemsz = bytes.slice();
+  const badMemszDv = new DataView(badMemsz.buffer, badMemsz.byteOffset, badMemsz.byteLength);
+  // phdr 0 p_memsz is at offset 64 + 40
+  badMemszDv.setBigUint64(64 + 40, BigInt(badMemsz.length - 16), true);
+  assert.doesNotMatch(run(badMemsz)?.pseudocode || '', expected);
+
+  // 3. Non-NUL-terminated / truncated .dynstr (DT_STRSZ stops before NUL of "j0f")
+  const truncDynstr = bytes.slice();
+  const truncDv = new DataView(truncDynstr.buffer, truncDynstr.byteOffset, truncDynstr.byteLength);
+  for (let p = DYNAMIC_OFF; p + 16 <= truncDynstr.length; p += 16) {
+    const tag = truncDv.getBigInt64(p, true);
+    if (tag === DT_NULL) break;
+    if (tag === DT_STRSZ) {
+      // "\0j0f" is 4 bytes (offset 1..3), NUL is at offset 4; set DT_STRSZ = 4 to truncate NUL.
+      truncDv.setBigUint64(p + 8, 4n, true);
+      break;
+    }
+  }
+  assert.doesNotMatch(run(truncDynstr)?.pseudocode || '', expected);
+
+  // 4. Defined local/exported symbol (st_shndx !== SHN_UNDEF) must not be trusted as external math import
+  const definedSym = bytes.slice();
+  const definedDv = new DataView(definedSym.buffer, definedSym.byteOffset, definedSym.byteLength);
+  // .dynsym entry 1 is j0f; st_shndx is at offset +6
+  definedDv.setUint16(DYNSYM_OFF + 24 + 6, 1, true);
+  assert.doesNotMatch(run(definedSym)?.pseudocode || '', expected);
+
+  // 5. Duplicate PT_DYNAMIC program headers must fail closed
+  const dupDyn = bytes.slice();
+  const dupDv = new DataView(dupDyn.buffer, dupDyn.byteOffset, dupDyn.byteLength);
+  dupDv.setUint16(56, 3, true);
+  dupDyn.set(dupDyn.subarray(64 + 56, 64 + 112), 64 + 112);
+  assert.doesNotMatch(run(dupDyn)?.pseudocode || '', expected);
+
+  // 6. .dynsym lookup past subsequent dynamic table boundary (without DT_HASH/DT_SYMTABSZ) must fail closed
+  const symOverflow = bytes.slice();
+  const symOvDv = new DataView(symOverflow.buffer, symOverflow.byteOffset, symOverflow.byteLength);
+  // Point DT_HASH to a location right after STN_UNDEF (DYNSYM_OFF + 24) and change DT_HASH tag to DT_GNU_HASH
+  // so no DT_HASH nchain applies, while DT_GNU_HASH caps .dynsym capacity to 1 entry (index 0 only).
+  for (let p = DYNAMIC_OFF; p + 16 <= symOverflow.length; p += 16) {
+    const tag = symOvDv.getBigInt64(p, true);
+    if (tag === DT_NULL) break;
+    if (tag === DT_HASH) {
+      symOvDv.setBigInt64(p, 0x6ffffef5n, true); // DT_GNU_HASH
+      symOvDv.setBigUint64(p + 8, BASE + BigInt(DYNSYM_OFF + 24), true);
+      break;
+    }
+  }
+  assert.doesNotMatch(run(symOverflow)?.pseudocode || '', expected);
+});

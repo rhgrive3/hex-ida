@@ -1343,10 +1343,17 @@ function verifiedElfMathImports(bytes) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const len = bytes.length;
     const lenBig = BigInt(len);
+    const U64_LIMIT = 1n << 64n;
+    const MAX_PT_LOAD = 4096;
+    const MAX_DYNAMIC_TAGS = 65536;
+    const MAX_RELA_ENTRIES = 65536n;
+    const MAX_RESOLVER_CANDIDATES = 1024;
+
     const ePhoff = dv.getBigUint64(32, true);
     const ePhentsize = dv.getUint16(54, true);
     const ePhnum = dv.getUint16(56, true);
-    if (ePhentsize < 56 || ePhnum === 0 || ePhoff + BigInt(ePhentsize) * BigInt(ePhnum) > lenBig) {
+    if (ePhentsize < 56 || ePhnum === 0 ||
+        ePhoff + BigInt(ePhentsize) * BigInt(ePhnum) > lenBig) {
       return imports;
     }
 
@@ -1393,6 +1400,11 @@ function verifiedElfMathImports(bytes) {
       const pFilesz = dv.getBigUint64(p + 32, true);
       const pMemsz = dv.getBigUint64(p + 40, true);
       if (pType === PT_LOAD) {
+        if (loads.length >= MAX_PT_LOAD) return imports;
+        if (pFilesz > pMemsz) return imports;
+        if (pVaddr + pFilesz > U64_LIMIT || pVaddr + pMemsz > U64_LIMIT || pOffset + pFilesz > U64_LIMIT) {
+          return imports;
+        }
         loads.push({
           offset: pOffset,
           vaddr: pVaddr,
@@ -1400,7 +1412,9 @@ function verifiedElfMathImports(bytes) {
           memsz: pMemsz,
           execute: (pFlags & 1) !== 0,
         });
-      } else if (pType === PT_DYNAMIC && !dynPhdr) {
+      } else if (pType === PT_DYNAMIC) {
+        if (dynPhdr) return imports;
+        if (pOffset + pFilesz > U64_LIMIT) return imports;
         dynPhdr = { offset: pOffset, filesz: pFilesz };
       }
     }
@@ -1408,9 +1422,8 @@ function verifiedElfMathImports(bytes) {
     if (dynPhdr.offset + dynPhdr.filesz > lenBig) return imports;
 
     const mappedFileSpan = (va, size) => {
-      if (size <= 0n) return null;
+      if (size <= 0n || va >= U64_LIMIT || va + size > U64_LIMIT) return null;
       const endVa = va + size;
-      if (endVa < va) return null;
       let match = null;
       for (let i = 0; i < loads.length; i++) {
         const seg = loads[i];
@@ -1421,17 +1434,22 @@ function verifiedElfMathImports(bytes) {
           if (fileEnd > lenBig || fileStart > BigInt(Number.MAX_SAFE_INTEGER) || fileEnd > BigInt(Number.MAX_SAFE_INTEGER)) {
             return null;
           }
-          if (match) return null;
-          match = { start: Number(fileStart), end: Number(fileEnd), seg };
+          const start = Number(fileStart);
+          const end = Number(fileEnd);
+          if (match) {
+            // Allow identical duplicate PT_LOAD mappings; reject conflicting offsets.
+            if (match.start !== start || match.end !== end) return null;
+            continue;
+          }
+          match = { start, end, seg };
         }
       }
       return match;
     };
 
     const executableRange = (va, size) => {
-      if (size <= 0n) return false;
+      if (size <= 0n || va >= U64_LIMIT || va + size > U64_LIMIT) return false;
       const endVa = va + size;
-      if (endVa < va) return false;
       for (let i = 0; i < loads.length; i++) {
         const seg = loads[i];
         if (!seg.execute || seg.filesz <= 0n) continue;
@@ -1443,14 +1461,23 @@ function verifiedElfMathImports(bytes) {
     const dynStart = Number(dynPhdr.offset);
     const dynEnd = Number(dynPhdr.offset + dynPhdr.filesz);
     const tags = new Map();
+    const tagValues = new Map();
     let guard = 0;
-    for (let p = dynStart; p + 16 <= dynEnd && guard < 1_000_000; p += 16, guard++) {
+    for (let p = dynStart; p + 16 <= dynEnd; p += 16) {
+      if (guard >= MAX_DYNAMIC_TAGS) return imports;
+      guard++;
       const tag = dv.getBigInt64(p, true);
       const val = dv.getBigUint64(p + 8, true);
       if (tag === DT_NULL) break;
       const prev = tags.get(tag);
       if (prev === undefined) tags.set(tag, val);
       else tags.set(tag, null); // non-singleton tag fails closed
+      let list = tagValues.get(tag);
+      if (!list) {
+        list = [];
+        tagValues.set(tag, list);
+      }
+      list.push(val);
     }
 
     const singleton = (tag) => {
@@ -1471,13 +1498,14 @@ function verifiedElfMathImports(bytes) {
     if (dtRelaent != null && dtRelaent !== AAELF64_PLT_RELA_BYTES) return imports;
     if (dtSyment != null && dtSyment !== 24n) return imports;
     if (dtSymtab == null || dtStrtab == null) return imports;
+    if (dtStrsz == null || dtStrsz <= 0n || dtStrsz > BigInt(Number.MAX_SAFE_INTEGER)) return imports;
     if (dtPltrelsz <= 0n || dtPltrelsz % AAELF64_PLT_RELA_BYTES !== 0n) return imports;
 
     const jmprelSpan = mappedFileSpan(dtJmprel, dtPltrelsz);
     if (!jmprelSpan) return imports;
 
     const relaCountBig = dtPltrelsz / AAELF64_PLT_RELA_BYTES;
-    if (relaCountBig <= 0n || relaCountBig > 1_000_000n) return imports;
+    if (relaCountBig <= 0n || relaCountBig > MAX_RELA_ENTRIES) return imports;
     const relaCount = Number(relaCountBig);
 
     const jumpSlots = [];
@@ -1578,6 +1606,7 @@ function verifiedElfMathImports(bytes) {
     } else {
       const needed = Number(expectedBytes);
       let matched = null;
+      let candidates = 0;
       for (let s = 0; s < execSegments.length; s++) {
         const seg = execSegments[s];
         const firstDelta = (4n - (seg.vaddr & 3n)) & 3n;
@@ -1585,6 +1614,7 @@ function verifiedElfMathImports(bytes) {
         const fileEnd = Number(seg.offset + seg.filesz);
         for (let p = first; p + needed <= fileEnd; p += 4) {
           if (dv.getUint32(p, true) !== AARCH64_STP_X16_X30_PRE) continue;
+          if (++candidates > MAX_RESOLVER_CANDIDATES) return imports;
           const addr = seg.vaddr + BigInt(p - Number(seg.offset));
           if (!structurallyMatches(addr)) continue;
           if (matched != null && matched !== addr) return imports;
@@ -1599,10 +1629,32 @@ function verifiedElfMathImports(bytes) {
     const symHead = mappedFileSpan(dtSymtab, 24n);
     if (!symHead) return imports;
     const symSegEnd = Math.min(len, Number(symHead.seg.offset + symHead.seg.filesz));
-    let maxSyms = Math.floor((symSegEnd - symHead.start) / 24);
+    // Match elf-dynamic-original.js dynamicSymbolFileCapacity: cap .dynsym at the
+    // earliest subsequent dynamic table mapped into the same PT_LOAD segment.
+    let symEnd = symSegEnd;
+    const symBoundPointerTags = [
+      3n, 4n, 5n, 7n, 17n, 23n, 25n, 26n, 34n, 36n,
+      0x6000000fn, 0x60000011n, 0x6ffffef5n, 0x6ffffff0n, 0x6ffffffcn, 0x6ffffffen,
+    ];
+    for (let t = 0; t < symBoundPointerTags.length; t++) {
+      const vals = tagValues.get(symBoundPointerTags[t]);
+      if (!vals) continue;
+      for (let v = 0; v < vals.length; v++) {
+        const va = vals[v];
+        if (va === dtSymtab) continue;
+        const cand = mappedFileSpan(va, 1n);
+        if (cand && cand.seg === symHead.seg && cand.start > symHead.start && cand.start < symEnd) {
+          symEnd = cand.start;
+        }
+      }
+    }
+    let maxSyms = Math.floor((symEnd - symHead.start) / 24);
 
     const dtSymtabsz = singleton(DT_SYMTABSZ);
-    if (dtSymtabsz != null && dtSymtabsz > 0n && dtSymtabsz <= BigInt(Number.MAX_SAFE_INTEGER)) {
+    if (dtSymtabsz != null) {
+      if (dtSymtabsz <= 0n || dtSymtabsz > BigInt(Number.MAX_SAFE_INTEGER) || dtSymtabsz % 24n !== 0n) {
+        return imports;
+      }
       maxSyms = Math.min(maxSyms, Math.floor(Number(dtSymtabsz) / 24));
     }
     const dtHash = singleton(DT_HASH);
@@ -1614,21 +1666,17 @@ function verifiedElfMathImports(bytes) {
       }
     }
 
-    const strHead = mappedFileSpan(dtStrtab, 1n);
-    if (!strHead) return imports;
-    const strSegEnd = Math.min(len, Number(strHead.seg.offset + strHead.seg.filesz));
-    let strEnd = strSegEnd;
-    if (dtStrsz != null && dtStrsz > 0n && dtStrsz <= BigInt(Number.MAX_SAFE_INTEGER)) {
-      strEnd = Math.min(strEnd, strHead.start + Number(dtStrsz));
-    }
+    const strSpan = mappedFileSpan(dtStrtab, dtStrsz);
+    if (!strSpan) return imports;
 
     const readDynStr = (strOff) => {
-      const start = strHead.start + strOff;
-      if (start < strHead.start || start >= strEnd) return '';
+      if (strOff === 0) return '';
+      const start = strSpan.start + strOff;
+      if (start < strSpan.start || start >= strSpan.end) return '';
       let end = start;
-      const limit = Math.min(strEnd, start + 4096);
+      const limit = Math.min(strSpan.end, start + 4096);
       while (end < limit && bytes[end] !== 0) end++;
-      if (end === start) return '';
+      if (end === start || end >= limit || bytes[end] !== 0) return '';
       return textDecoder.decode(bytes.subarray(start, end));
     };
 
@@ -1636,8 +1684,11 @@ function verifiedElfMathImports(bytes) {
       const entry = jumpEntries[i];
       if (!Number.isSafeInteger(entry.symIndex) || entry.symIndex <= 0 || entry.symIndex >= maxSyms) continue;
       const symPos = symHead.start + entry.symIndex * 24;
-      if (symPos + 24 > symSegEnd) continue;
+      if (symPos + 24 > symEnd) continue;
+      const stShndx = dv.getUint16(symPos + 6, true);
+      if (stShndx !== 0) continue; // Only SHN_UNDEF external imports
       const stName = dv.getUint32(symPos, true);
+      if (stName === 0) continue;
       const rawName = readDynStr(stName);
       if (!rawName) continue;
       const name = rawName.split('@')[0];
@@ -1656,6 +1707,14 @@ function verifiedElfMathImports(bytes) {
 // Return true only when caller-local inference is allowed. Name registration
 // failure and verified import registration (including a rejected prototype)
 // must never fall through to speculative target-wide inference.
+// Call-prototype ABI constants matching known_call_sigs_table.hpp & arm64_ir_pipeline.cpp:
+// - HEX_KNOWN_SIG_RET_UINT64 (9): fallback return kind (overridden by known library table)
+// - HEX_CALL_PROTO_FLAG_CALLER_INFERRED (2): allow known-library table to override
+// - HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT (4): unlock verified POSIX/GNU math signatures
+const HEX_KNOWN_SIG_RET_UINT64 = 9;
+const HEX_CALL_PROTO_FLAG_CALLER_INFERRED = 2;
+const HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT = 4;
+
 export function registerDecompileTarget(ex, target, symBuf, isVerifiedImport) {
   if (!symBuf || ex.hex_engine_user_ctx_add_name(target, symBuf.ptr, symBuf.len) !== HEX_OK) {
     recordFallback('decompile:symbol_registration_failed');
@@ -1663,7 +1722,15 @@ export function registerDecompileTarget(ex, target, symBuf, isVerifiedImport) {
   }
   if (typeof ex.hex_engine_user_ctx_add_call_proto !== 'function') return false;
   if (isVerifiedImport()) {
-    const st = ex.hex_engine_user_ctx_add_call_proto(target, 0, 9, 6, 0, 0);
+    const protoFlags = HEX_CALL_PROTO_FLAG_CALLER_INFERRED | HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT;
+    const st = ex.hex_engine_user_ctx_add_call_proto(
+      target,
+      0, // arg_count: no inline args; resolved from verified known-library table
+      HEX_KNOWN_SIG_RET_UINT64,
+      protoFlags,
+      0, // arg_kinds ptr
+      0, // arg_kinds_len
+    );
     if (st !== HEX_OK) recordFallback('decompile:import_proto_registration_failed');
     return false;
   }
