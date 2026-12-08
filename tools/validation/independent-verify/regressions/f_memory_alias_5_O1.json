@@ -1,0 +1,146 @@
+{
+ "id": "f_memory_alias_5@O1",
+ "function": "f_memory_alias_5",
+ "opt": "O1",
+ "category": "memory-alias",
+ "proto": {
+  "ret": "ptr",
+  "params": [
+   "ptr",
+   "u8",
+   "u32"
+  ],
+  "name": "f_memory_alias_5"
+ },
+ "decompileLoss": 0,
+ "diffKinds": [
+  "return-value"
+ ],
+ "originalSource": "#include <stdint.h>\n#include <stddef.h>\nuint8_t *f_memory_alias_5(uint8_t *p, uint8_t v, uint32_t n) {\n  for (uint32_t i = 0; i < (n & 7u); ++i) *p++ = v++;\n  return p;\n}\n",
+ "status": "open-defect",
+ "source": "#include <stdint.h>\n#include <stddef.h>\nuint8_t *f_memory_alias_5(uint8_t *p, uint8_t v, uint32_t n) {\n  for (uint32_t i = 0; i < (n & 7u); ++i) *p++ = v++;\n  return p;\n}\n",
+ "sourceReduction": {
+  "from": 171,
+  "to": 171,
+  "candidatesTried": 1
+ },
+ "frozenDecompilation": "#include <stdint.h>\nvoid f_memory_alias_5(void* a1, uint8_t a2, uint64_t a3)\n{\n    void* v1;\n    void* v2;\n    uint8_t v3;\n    uint32_t v4;\n    uint32_t v6;\n    uint8_t v7;\n    uint32_t v8;\n    void* v9;\n\n    v6 = (uint32_t)a3 & 7;\n    if ((uint32_t)((uint64_t)(uint32_t)a3 & (uint64_t)7) == 0) {\n        v2 = a1;\n    } else {\n        v1 = a1;\n        v3 = a2;\n        v4 = v6;\n        while (1) {\n            v7 = (uint32_t)v3 + 1;\n            v8 = v4 - 1;\n            v9 = (void*)((uint64_t)v1 + 1);\n            *(uint8_t*)v1 = v3;\n            if (v4 == 1) {\n                break;\n            }\n            v1 = v9;\n            v3 = v7;\n            v4 = v8;\n            continue;\n        }\n        v2 = v9;\n    }\n    return;\n}\n",
+ "inputReduction": {
+  "reproduced": true,
+  "rounds": 6,
+  "start": 553.875,
+  "end": 4.9375,
+  "oracleRuns": 12
+ },
+ "minimized": true,
+ "inputs": {
+  "args": [
+   {
+    "type": "ptr",
+    "reg": "x0",
+    "value": "0x20002000"
+   },
+   {
+    "type": "u8",
+    "reg": "x1",
+    "value": "0x0"
+   },
+   {
+    "type": "u32",
+    "reg": "x2",
+    "value": "0x1"
+   }
+  ],
+  "x": [
+   "0x20002000",
+   "0x0",
+   "0x1",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x7e7153da6ad488bb",
+   "0x209cd176d6db2344"
+  ],
+  "v": [
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0"
+  ],
+  "nzcv": "0x0",
+  "arenaSeed": 104729,
+  "zeroArena": true
+ },
+ "expected": {
+  "term": "return",
+  "ret.x0": "0x20002001",
+  "calls.count": "0x0",
+  "abi.callee_saved": "ok"
+ },
+ "actual": {
+  "term": "return",
+  "ret.x0": "0x20002000",
+  "calls.count": "0x0",
+  "abi.callee_saved": "ok"
+ },
+ "diffs": [
+  {
+   "kind": "return-value",
+   "key": "ret.x0",
+   "expected": "0x20002001",
+   "actual": "0x20002000"
+  }
+ ],
+ "wasmSha256": "5c7d3c7abcedb70487e554e64d987eea12d978809c55054fd4c4c85cf27444bc"
+}
