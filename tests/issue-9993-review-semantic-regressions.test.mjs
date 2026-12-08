@@ -1025,3 +1025,40 @@ test('C11 conditional macro join uses feasible terminal states, not transient wr
     if (expected !== null) assert.equal(parsed.structs.get('S')?.size, expected, name);
   }
 });
+
+
+test('C11 joined replacement alternatives are re-evaluated after dependency mutation', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const header = '#ifdef __APPLE__\n#define A 8\n#define SZ (A*2+16)\n#else\n#define A 4\n#define SZ (A*4+16)\n#endif\n';
+  for (const [suffix, expected] of [['', 32], ['#undef A\n#define A 0\n', 16]]) {
+    const parsed = parseLocalTypesHeader(header + suffix + 'struct S { char buf[SZ]; char sentinel; };');
+    const layout = parsed.structs.get('S');
+    assert.equal(parsed.defines.get('SZ'), expected);
+    assert.equal(layout.layoutState, 'defined');
+    assert.equal(layout.members[1].offset, expected);
+    assert.equal(layout.size, expected + 1);
+  }
+  const conflict = parseLocalTypesHeader(header + '#undef A\n#define A 1\nstruct S { char buf[SZ]; char sentinel; };');
+  assert.equal(conflict.defines.has('SZ'), false);
+  assert.equal(conflict.structs.get('S').layoutState, 'partial');
+  assert.equal(conflict.structs.get('S').members.length, 0);
+  const literal = parseLocalTypesHeader(header.replaceAll('(A*2+16)', '32').replaceAll('(A*4+16)', '32') + '#undef A\n#define A 0\nstruct S { char buf[SZ]; char sentinel; };');
+  assert.equal(literal.structs.get('S').members[1].offset, 32);
+});
+
+test('C11 retained declarations use macro facts at their own physical lines', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const header = '#ifdef __APPLE__\n#define SZ 16\nstruct S { char buf[SZ]; int tail; };\n#endif\nstruct Later { char buf[SZ]; int tail; };\n#define SZ 32\nstruct Last { char buf[SZ]; int tail; };';
+  const parsed = parseLocalTypesHeader(header);
+  const inside = parsed.structs.get('S');
+  assert.equal(inside.layoutState, 'defined');
+  assert.equal(inside.size, 20);
+  assert.equal(inside.members[1].offset, 16);
+  assert.equal(parsed.structs.get('Later').layoutState, 'partial');
+  assert.equal(parsed.structs.get('Later').members.length, 0);
+  assert.equal(parsed.structs.get('Last').members[1].offset, 32);
+  assert.equal(parsed.defines.get('SZ'), 32);
+  const deterministic = parseLocalTypesHeader('#define N 4\nstruct A { char x[N]; char tail; };\n#undef N\n#define N 8\nstruct B { char x[N]; char tail; };');
+  assert.equal(deterministic.structs.get('A').members[1].offset, 4);
+  assert.equal(deterministic.structs.get('B').members[1].offset, 8);
+});
