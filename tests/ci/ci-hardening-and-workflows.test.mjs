@@ -286,7 +286,21 @@ test('historical quality dispatch executes the host path without new helpers', (
     const body=block('Run native decompiler and clang quality measurement (G-RECOMPILE)').replace(/\$\{\{ steps\.baseline\.outputs\.has_baseline \}\}/g,'false');
     const meter=path.join(root,'tools/decompiler/quality/measure.mjs');
     fs.mkdirSync(path.dirname(meter),{recursive:true});
-    const legacy='if(process.argv.includes("--corpus")) console.log(JSON.stringify(process.argv.slice(2)));\n';
+    const corpusSha256='b'.repeat(64), totalFunctions=2;
+    const manifest=path.join(root,'tools/decompiler/corpus/corpus-v1.sha256.json');
+    fs.mkdirSync(path.dirname(manifest),{recursive:true});
+    fs.writeFileSync(manifest,JSON.stringify({corpusSha256,actualCount:totalFunctions}));
+    const report=path.join(root,'reports/wo1-quality/decompiler-quality-report.json');
+    const reportFixture=JSON.stringify({schemaVersion:1,commitSha:'a'.repeat(40),corpusSha256,totalFunctions,overall:{total:totalFunctions,statusCounts:{0:1,4:1}}});
+    const corpusEntry='export function measureCorpus() {}\n';
+    const meterBody=entry=>`import fs from "node:fs";
+${corpusEntry}
+if(process.argv.includes("--corpus")) {
+  console.log(JSON.stringify(process.argv.slice(2)));
+  ${entry}
+}
+`;
+    const legacy=meterBody(`fs.writeFileSync(process.argv[process.argv.indexOf("--out")+1], ${JSON.stringify(reportFixture)});`);
     const run=(event='workflow_dispatch')=>spawnSync('bash',['-c',stub+body],{cwd:root,env:{...env,EVENT_NAME:event,HEX_CI_TOOLCHAIN_PROVIDER:'host'},encoding:'utf8'});
     fs.writeFileSync(meter,legacy);
     const old=run();
@@ -299,6 +313,34 @@ test('historical quality dispatch executes the host path without new helpers', (
     assert.equal(current.status,0,current.stderr);
     const currentArgs=JSON.parse(current.stdout.trim().split('\n').at(-1));
     assert.equal(currentArgs[currentArgs.indexOf('--native-bin')+1],path.join(root,'hex-toolchain-work/hex-quality-head-runner'));
+    // A harmless old CLI exits zero after ignoring corpus flags.
+    fs.writeFileSync(meter,'if(process.argv.includes("--corpus")) console.log("golden mode");');
+    const preCorpus=run();
+    assert.notEqual(preCorpus.status,0);
+    assert.match(preCorpus.stderr,/corpus-capable historical meter/);
+    // A stale valid report cannot stand in for a new measurement.
+    fs.writeFileSync(report,reportFixture);
+    fs.writeFileSync(meter,meterBody(''));
+    const missing=run();
+    assert.notEqual(missing.status,0);
+    assert.match(missing.stderr,/report validation failed/);
+    assert.ok(!fs.existsSync(report));
+    for(const wrong of [
+      {commitSha:'c'.repeat(40)}, {corpusSha256:'d'.repeat(64)}, {totalFunctions:1},
+    ]) {
+      const mismatch=JSON.stringify({...JSON.parse(reportFixture),...wrong});
+      fs.writeFileSync(meter,meterBody(`fs.writeFileSync(process.argv[process.argv.indexOf("--out")+1], ${JSON.stringify(mismatch)});`));
+      const rejected=run();
+      assert.notEqual(rejected.status,0);
+      assert.match(rejected.stderr,/requested SHA, corpus hash and complete function count/);
+    }
+    for(const overall of [undefined, {total:2,statusCounts:{0:1}}, {total:2,statusCounts:{0:1,'-1':1}}]) {
+      const incomplete=JSON.stringify({...JSON.parse(reportFixture),overall});
+      fs.writeFileSync(meter,meterBody(`fs.writeFileSync(process.argv[process.argv.indexOf("--out")+1], ${JSON.stringify(incomplete)});`));
+      const rejected=run();
+      assert.notEqual(rejected.status,0);
+      assert.match(rejected.stderr,/terminal status for every measured function/);
+    }
     fs.writeFileSync(meter,'throw Error("broken import");\n');
     const broken=run();
     assert.notEqual(broken.status,0);

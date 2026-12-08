@@ -209,12 +209,23 @@ jobs:
           fi
           mkdir -p reports/wo1-quality "$CCACHE_DIR" "$HEX_CI_QUALITY_CACHE_DIR"
           HEAD_BIN="$RUNNER_TEMP/hex-toolchain-work/hex-quality-head-runner"
+          HEAD_REPORT=reports/wo1-quality/decompiler-quality-report.json
+          # A historical CLI may exit zero without implementing corpus mode.
+          # Validate only evidence produced by this invocation.
+          rm -f -- "$HEAD_REPORT"
           NATIVE_ARGS=()
           # Historical manual measurements retain the checked-out meter's CLI.
           # Import failures are errors, not evidence that the export is absent.
           native_export=yes
           if [[ "$EVENT_NAME" == workflow_dispatch && "${HEX_CI_TOOLCHAIN_PROVIDER:-host}" == host ]]; then
-            native_export="$(node --input-type=module -e 'import * as meter from "./tools/decompiler/quality/measure.mjs"; console.log(typeof meter.compileNativeRunner === "function" ? "yes" : "no")')"
+            native_export="$(node --input-type=module -e '
+              import * as meter from "./tools/decompiler/quality/measure.mjs";
+              if (typeof meter.measureCorpus !== "function") {
+                console.error("G-RECOMPILE requires a corpus-capable historical meter.");
+                process.exit(2);
+              }
+              console.log(typeof meter.compileNativeRunner === "function" ? "yes" : "no");
+            ')"
           fi
           case "$native_export" in
             yes)
@@ -234,9 +245,42 @@ jobs:
           "${toolchain[@]}" node tools/decompiler/quality/measure.mjs \
             --corpus tools/decompiler/corpus/corpus-v1.json \
             "${NATIVE_ARGS[@]}" \
-            --out reports/wo1-quality/decompiler-quality-report.json \
+            --out "$HEAD_REPORT" \
             --sha "$TARGET_SHA" \
             "${COMPARE_ARGS[@]}"
+          # Parse output on the host: the compiler container does not forward stdin.
+          node --input-type=module - "$HEAD_REPORT" "$TARGET_SHA" <<'JS'
+          import fs from 'node:fs';
+          const [, , reportPath, expectedSha] = process.argv;
+          const fail = message => {
+            console.error(`G-RECOMPILE report validation failed: ${message}`);
+            process.exit(1);
+          };
+          let report, manifest;
+          try {
+            report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+            manifest = JSON.parse(fs.readFileSync('tools/decompiler/corpus/corpus-v1.sha256.json', 'utf8'));
+          } catch (error) {
+            fail(error.message);
+          }
+          if (!report || !manifest || report.schemaVersion !== 1 ||
+              !/^[a-f0-9]{40}$/.test(expectedSha ?? '') ||
+              report.commitSha !== expectedSha ||
+              !/^[a-f0-9]{64}$/.test(manifest.corpusSha256 ?? '') ||
+              report.corpusSha256 !== manifest.corpusSha256 ||
+              !Number.isSafeInteger(manifest.actualCount) || manifest.actualCount <= 0 ||
+              report.totalFunctions !== manifest.actualCount) {
+            fail('expected the requested SHA, corpus hash and complete function count');
+          }
+          const counts = report.overall?.statusCounts;
+          if (report.overall?.total !== manifest.actualCount || !counts ||
+              typeof counts !== 'object' || Array.isArray(counts) ||
+              Object.entries(counts).some(([status, count]) =>
+                !/^(0|[1-9][0-9]*)$/.test(status) || !Number.isSafeInteger(count) || count < 0) ||
+              Object.values(counts).reduce((sum, count) => sum + count, 0) !== manifest.actualCount) {
+            fail('expected a terminal status for every measured function');
+          }
+          JS
           "${toolchain[@]}" ccache --show-stats || true
 
       - name: Upload G-RECOMPILE quality report artifact
