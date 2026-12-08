@@ -867,3 +867,34 @@ test('SDK C11 target ABI reaches the serialized type layouts', async () => {
     assert.equal(layout.members[2].size, ptrSize);
   }
 });
+
+test('C11 uncertain branches invalidate integer defines on non-integer, empty, undef, or function-like redefinition', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+  for (const alt of [
+    '#define SZ DYNAMIC_SZ',
+    '#define SZ',
+    '#undef SZ',
+    '#define SZ(x) ((x) + 1)',
+  ]) {
+    const parsed = parseLocalTypesHeader(`
+#ifdef __APPLE__
+#define SZ 64
+#else
+${alt}
+#endif
+struct S { char buf[SZ]; };
+`);
+    assert.equal(parsed.defines.has('SZ'), false, `SZ should be invalidated for ${alt}`);
+    assert.notEqual(parsed.structs.get('S')?.size, 64, `struct S must not inherit 64-byte size for ${alt}`);
+  }
+  const undefThenDef = parseLocalTypesHeader(`
+#ifdef __APPLE__
+#undef SZ2
+#else
+#define SZ2 32
+#endif
+struct S2 { char buf[SZ2]; };
+`);
+  assert.equal(undefThenDef.defines.has('SZ2'), false);
+  assert.notEqual(undefThenDef.structs.get('S2')?.size, 32);
+});

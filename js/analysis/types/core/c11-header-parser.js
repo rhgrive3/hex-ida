@@ -910,9 +910,13 @@ export function preprocessC11Header(source, options = {}) {
       const name = undefMatch[1];
       if (isCondUncertain()) {
         uncertainMacros.add(name);
+        conflictedDefines.add(name);
+        uncertainDefines.delete(name);
       } else {
         uncertainMacros.delete(name);
         definitelyUndefined.add(name);
+        conflictedDefines.delete(name);
+        uncertainDefines.delete(name);
       }
       definedMacros.delete(name);
       macroBodies.delete(name);
@@ -927,9 +931,13 @@ export function preprocessC11Header(source, options = {}) {
       macroBodies.delete(name);
       if (isCondUncertain()) {
         uncertainMacros.add(name);
+        conflictedDefines.add(name);
+        uncertainDefines.delete(name);
       } else {
         uncertainMacros.delete(name);
         definitelyUndefined.delete(name);
+        conflictedDefines.delete(name);
+        uncertainDefines.delete(name);
         definedMacros.add(name);
       }
       outLines.push('');
@@ -942,19 +950,23 @@ export function preprocessC11Header(source, options = {}) {
       if (isCondUncertain()) {
         uncertainMacros.add(name);
         macroBodies.delete(name);
-        if (rhs && !conflictedDefines.has(name)) {
-          const val = evalIntExpr(rhs, defines);
-          if (val !== null) {
-            if (uncertainDefines.has(name) && uncertainDefines.get(name) !== val) {
-              conflictedDefines.add(name);
-              defines.delete(name);
-            } else if (!defines.has(name) || defines.get(name) === val) {
-              uncertainDefines.set(name, val);
-              defines.set(name, val);
-            } else {
-              conflictedDefines.add(name);
-              defines.delete(name);
-            }
+        const val = rhs ? evalIntExpr(rhs, defines) : null;
+        if (val === null) {
+          conflictedDefines.add(name);
+          uncertainDefines.delete(name);
+          defines.delete(name);
+        } else if (!conflictedDefines.has(name)) {
+          if (uncertainDefines.has(name) && uncertainDefines.get(name) !== val) {
+            conflictedDefines.add(name);
+            uncertainDefines.delete(name);
+            defines.delete(name);
+          } else if (!defines.has(name) || defines.get(name) === val) {
+            uncertainDefines.set(name, val);
+            defines.set(name, val);
+          } else {
+            conflictedDefines.add(name);
+            uncertainDefines.delete(name);
+            defines.delete(name);
           }
         }
         outLines.push('');
