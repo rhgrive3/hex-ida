@@ -218,6 +218,19 @@ jobs:
           mkdir -p reports/wo1-quality "$CCACHE_DIR" "$HEX_CI_QUALITY_CACHE_DIR"
           HEAD_BIN="$RUNNER_TEMP/hex-toolchain-work/hex-quality-head-runner"
           HEAD_REPORT=reports/wo1-quality/decompiler-quality-report.json
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            # A rerun can use a workflow commit no longer reachable from any
+            # advertised branch or tag. Fetch that exact object if absent; never
+            # replace it with the current default branch or measurement target.
+            [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ ]]
+            if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+              git fetch --no-tags --no-recurse-submodules origin "$WORKFLOW_SHA"
+              test "$(git rev-parse FETCH_HEAD)" = "$WORKFLOW_SHA"
+            fi
+            validator_dir="$(mktemp -d "$RUNNER_TEMP/hex-quality-validator.XXXXXX")"
+            trap 'rm -rf -- "$validator_dir"' EXIT
+            git show "$WORKFLOW_SHA:tools/decompiler/quality/validate-report-core.mjs" > "$validator_dir/validate-report-core.mjs"
+          fi
           # A historical CLI may exit zero without implementing corpus mode.
           # Validate only evidence produced by this invocation.
           rm -f -- "$HEAD_REPORT"
@@ -261,11 +274,7 @@ jobs:
           if [[ "$EVENT_NAME" != workflow_dispatch ]]; then
             node tools/decompiler/quality/validate-report.mjs "$HEAD_REPORT" "$TARGET_SHA" tools/decompiler/corpus/corpus-v1.sha256.json
           else
-            # Use the exact workflow revision, never the historical target.
-            [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ ]]
-            validator_dir="$(mktemp -d "$RUNNER_TEMP/hex-quality-validator.XXXXXX")"
-            trap 'rm -rf -- "$validator_dir"' EXIT
-            git show "$WORKFLOW_SHA:tools/decompiler/quality/validate-report-core.mjs" > "$validator_dir/validate-report-core.mjs"
+            # The validator was materialized before executing the historical meter.
             node "$validator_dir/validate-report-core.mjs" "$HEAD_REPORT" "$TARGET_SHA" tools/decompiler/corpus/corpus-v1.sha256.json
           fi
           "${toolchain[@]}" ccache --show-stats || true

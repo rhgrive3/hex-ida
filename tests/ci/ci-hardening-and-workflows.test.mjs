@@ -310,24 +310,39 @@ if(process.argv.includes("--corpus")) {
 }
 `;
     const legacy=meterBody(`fs.writeFileSync(process.argv[process.argv.indexOf("--out")+1], ${JSON.stringify(reportFixture)});`);
-    // The historical target must not supply the validator. Store the exact
-    // workflow's validator in Git, then delete it from the working tree.
-    const git=(...args)=>{
-      const result=spawnSync('git',args,{cwd:root,encoding:'utf8'});
+    // The workflow commit lives only in the remote object store after a
+    // deleted ref; the historical target and its local object database lack it.
+    const gitAt=(cwd,...args)=>{
+      const result=spawnSync('git',args,{cwd,encoding:'utf8'});
       assert.equal(result.status,0,result.stderr);
       return result.stdout.trim();
     };
-    git('init','-q');
-    const corePath=path.join(root,'tools/decompiler/quality/validate-report-core.mjs');
+    const git=(...args)=>gitAt(root,...args);
+    const remote=path.join(root,'remote.git'), source=path.join(root,'workflow-source');
+    git('init','-q','--bare',remote);
+    fs.mkdirSync(source);
+    gitAt(source,'init','-q');
+    const corePath=path.join(source,'tools/decompiler/quality/validate-report-core.mjs');
+    fs.mkdirSync(path.dirname(corePath),{recursive:true});
     fs.copyFileSync(new URL('../../tools/decompiler/quality/validate-report-core.mjs',import.meta.url),corePath);
-    git('add','tools/decompiler/quality/validate-report-core.mjs');
-    git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','workflow validator');
-    env.WORKFLOW_SHA=git('rev-parse','HEAD');
-    fs.rmSync(corePath);
+    gitAt(source,'add','tools/decompiler/quality/validate-report-core.mjs');
+    gitAt(source,'-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','workflow validator');
+    env.WORKFLOW_SHA=gitAt(source,'rev-parse','HEAD');
+    gitAt(source,'push',remote,'HEAD:refs/heads/old-workflow');
+    gitAt(source,'push',remote,':refs/heads/old-workflow');
+    git('init','-q');
+    git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','historical target');
+    git('remote','add','origin',remote);
+    assert.equal(gitAt(remote,'for-each-ref','--format=%(refname)'), '');
+    assert.notEqual(spawnSync('git',['cat-file','-e',env.WORKFLOW_SHA+'^{commit}'],{cwd:root}).status,0);
+    assert.ok(!fs.existsSync(path.join(root,'tools/decompiler/quality/validate-report-core.mjs')));
     const run=(event='workflow_dispatch')=>spawnSync('bash',['-c',stub+body],{cwd:root,env:{...env,EVENT_NAME:event,HEX_CI_TOOLCHAIN_PROVIDER:'host'},encoding:'utf8'});
     fs.writeFileSync(meter,legacy);
     const old=run();
     assert.equal(old.status,0,old.stderr);
+    assert.equal(git('rev-parse','FETCH_HEAD'),env.WORKFLOW_SHA);
+    assert.ok(!fs.readdirSync(root).some(name=>name.startsWith('hex-quality-validator.')));
+    assert.ok(!fs.existsSync(path.join(root,'tools/decompiler/quality/validate-report-core.mjs')));
     const oldArgs=JSON.parse(old.stdout.trim().split('\n').at(-1));
     assert.ok(!oldArgs.includes('--native-bin'));
     assert.equal(oldArgs[oldArgs.indexOf('--sha')+1],'a'.repeat(40));
