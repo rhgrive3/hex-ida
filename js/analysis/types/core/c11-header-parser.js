@@ -1290,6 +1290,7 @@ export function parseLocalTypesHeader(source, options = {}) {
 
   const structs = new Map();
   const unions = new Map();
+  const compositeDefinitions = new WeakSet();
   const enums = new Map();
   const typedefs = new Map();
   const functions = [];
@@ -1406,6 +1407,8 @@ export function parseLocalTypesHeader(source, options = {}) {
     let isPacked = false;
     let alignAs = 0;
     let alignUnknown = false;
+    let msAlignAs = 0;
+    let msAlignUnknown = false;
     while (pos < tokens.length) {
       const t = peek();
       if (!t) break;
@@ -1467,8 +1470,11 @@ export function parseLocalTypesHeader(source, options = {}) {
                 }
                 const argToks = innerToks.slice(startArg, Math.max(startArg, i - 1));
                 const res = evalAlignTokens(argToks);
-                if (res.unknown) alignUnknown = true;
-                else if (res.align > alignAs) alignAs = res.align;
+                if (res.unknown) { alignUnknown = true; msAlignUnknown = true; }
+                else {
+                  if (res.align > alignAs) alignAs = res.align;
+                  if (res.align > msAlignAs) msAlignAs = res.align;
+                }
               }
             }
           } else if (t.value === '_Alignas' || t.value === 'alignas') {
@@ -1494,7 +1500,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
       break;
     }
-    return { isPacked, alignAs, alignUnknown };
+    return { isPacked, alignAs, alignUnknown, msAlignAs, msAlignUnknown };
   }
 
   function panicRecover() {
@@ -1573,6 +1579,10 @@ export function parseLocalTypesHeader(source, options = {}) {
           }
         }
         if (itemUnknown) {
+          // PR #9993: preserve known enumerators after an unresolved value,
+          // but report each omitted name rather than inventing a value.
+          // Regression: tests/c11-header-9993-attribute-enum.test.mjs.
+          diagnostics.push({ line: itemTok.line, message: `Unresolved enum constant ${enumName}.${itemTok.value}` });
           enumValueEnv.set(itemTok.value, null);
           nextValUnknown = true;
         } else {
@@ -1735,7 +1745,9 @@ export function parseLocalTypesHeader(source, options = {}) {
         members: [],
       };
       targetMap.set(structName, def);
-      return { kind: tagKind, name: structName, ptrDepth: 0, isConst: false };
+      const ref = { kind: tagKind, name: structName, ptrDepth: 0, isConst: false };
+      compositeDefinitions.add(ref);
+      return ref;
     }
 
     if (name && !targetMap.has(name)) {
@@ -2224,11 +2236,19 @@ export function parseLocalTypesHeader(source, options = {}) {
       panicRecover();
       continue;
     }
-    if ((topAttr.alignAs > 0 || topAttr.alignUnknown) && (baseType.kind === 'struct' || baseType.kind === 'union')) {
+    // PR #9993: _Alignas(64) struct S obj; aligns obj, not sizeof(S).
+    // Preserve standalone type attributes and MS __declspec on an inline
+    // type definition; do not mutate a shared tag for an object declaration.
+    // Regression: tests/c11-header-9993-attribute-enum.test.mjs.
+    const standaloneType = peek()?.value === ';';
+    const definesComposite = compositeDefinitions.has(baseType);
+    const typeAlignAs = standaloneType ? topAttr.alignAs : definesComposite ? topAttr.msAlignAs : 0;
+    const typeAlignUnknown = standaloneType ? topAttr.alignUnknown : definesComposite && topAttr.msAlignUnknown;
+    if ((typeAlignAs > 0 || typeAlignUnknown) && (baseType.kind === 'struct' || baseType.kind === 'union')) {
       const targetDef = (baseType.kind === 'union' ? unions : structs).get(baseType.name);
       if (targetDef) {
-        if (topAttr.alignAs > (targetDef.explicitAlign || 0)) targetDef.explicitAlign = topAttr.alignAs;
-        if (topAttr.alignUnknown) {
+        if (typeAlignAs > (targetDef.explicitAlign || 0)) targetDef.explicitAlign = typeAlignAs;
+        if (typeAlignUnknown) {
           targetDef.layoutUnknown = true;
           targetDef.layoutState = 'partial';
           diagnostics.push({ line: startLine, message: `Unresolved alignment for ${targetDef.name}` });

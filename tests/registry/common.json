@@ -27,6 +27,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/c11-header-9993-attribute-enum.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/analysis-query-api.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
