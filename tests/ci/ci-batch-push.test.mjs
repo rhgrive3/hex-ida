@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { runBatchPush, validateBatchPushConfig } from '../../scripts/ci/batch-push.mjs';
 
@@ -281,25 +282,96 @@ test('batch-push explicit pushurl is not rewritten by pushInsteadOf', () => {
 });
 
 
-test('batch-push fails closed when temporary worktree has a different pushurl', () => {
-  const {root,bare,work}=setupRepos();
-  try {
-    const mirror=path.join(root,'mirror.git');
-    git(['clone','--bare',bare,mirror],root);
-    const initial=git(['rev-parse','refs/heads/feat/pr'],bare);
-    git(['config','extensions.worktreeConfig','true'],work);
-    git(['remote','set-url','origin',mirror],work);
-    git(['config','--worktree','remote.origin.pushurl',bare],work);
-    // Caller sees the explicit primary; the new worktree sees only mirror.
-    assert.equal(git(['remote','get-url','--push','--all','origin'],work),bare);
-    git(['checkout','-b','agent/worktree','feat/pr'],work);
-    fs.writeFileSync(path.join(work,'worktree.txt'),'verified\n');
-    git(['add','worktree.txt'],work);
-    git(['commit','-m','worktree pushurl control'],work);
-    assert.throws(()=>runBatchPush({repoRoot:work,branch:'feat/pr',sources:['agent/worktree']}),/temporary worktree push endpoint differs/);
-    assert.equal(git(['rev-parse','refs/heads/feat/pr'],bare),initial);
-    assert.equal(git(['rev-parse','refs/heads/feat/pr'],mirror),initial);
-  } finally {fs.rmSync(root,{recursive:true,force:true});}
+test('batch-push checks the endpoint in the actual push context before writing', (t) => {
+  // Git copies config.worktree when creating a linked worktree. Model the
+  // endpoint observations directly instead of depending on copy behavior.
+  const repoRoot = path.join(os.tmpdir(), 'hex-batch-push-synthetic-caller');
+  const tempWorktree = path.join(os.tmpdir(), 'hex-batch-push-synthetic-worktree');
+  const expected = path.join(os.tmpdir(), 'hex-batch-push-synthetic-main.git');
+  const alternate = path.join(os.tmpdir(), 'hex-batch-push-synthetic-other.git');
+  const branch = 'feat/pr';
+  const target = 'refs/heads/' + branch;
+  const base = 'a'.repeat(40);
+  const source = 'b'.repeat(40);
+  const head = 'c'.repeat(40);
+  const baseTree = 'd'.repeat(40);
+  const stagedTree = 'e'.repeat(40);
+  const result = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+
+  for (const actual of [alternate, expected]) {
+    const queries = [];
+    let ref = base;
+    let pushCount = 0;
+    let removed = false;
+    t.mock.method(fs, 'mkdtempSync', () => tempWorktree);
+    t.mock.method(fs, 'rmSync', (dir) => { assert.equal(dir, tempWorktree); });
+    t.mock.method(childProcess, 'spawnSync', (exe, args, { cwd }) => {
+      assert.equal(exe, 'git');
+      const [op, a, b] = args;
+      switch (op) {
+        case '--version': return result('git version 2.56.1');
+        case 'status': return result();
+        case 'remote':
+          assert.deepEqual(args, ['remote', 'get-url', '--push', '--all', 'origin']);
+          assert.ok(cwd === tempWorktree || cwd === repoRoot);
+          queries.push(cwd);
+          return result(cwd === tempWorktree ? actual : expected);
+        case 'ls-remote':
+          if (a === '--get-url') return result(b);
+          assert.deepEqual(args.slice(1), ['--refs', '--exit-code', expected, target]);
+          return result(ref + '\t' + target);
+        case 'fetch': return result();
+        case 'rev-parse':
+          if (a === 'HEAD') return result(head);
+          if (a === source + '^') return result(base);
+          if (a === base) return result(base);
+          if (a === base + '^{tree}') return result(baseTree);
+          if (a === 'HEAD^{tree}' || a === head + '^{tree}') return result(stagedTree);
+          break;
+        case 'rev-list':
+          if (a === '--merges') return result();
+          if (a === '--reverse') return result(source);
+          break;
+        case 'log': return result(a === '-1' ? 'local test change' : '');
+        case 'merge-tree':
+        case 'write-tree': return result(stagedTree);
+        case 'ls-files': return result('H local.txt');
+        case 'worktree':
+          if (a === 'add') return result();
+          if (a === 'remove') { removed = true; return result(); }
+          break;
+        case 'cherry-pick': return result();
+        case '-c':
+          if (args.includes('commit-tree')) return result(head);
+          if (b === 'push') {
+            assert.equal(cwd, tempWorktree);
+            pushCount++;
+            ref = head;
+            return result();
+          }
+          break;
+      }
+      assert.fail('unexpected mocked subprocess: ' + JSON.stringify(args));
+    });
+    syncBuiltinESMExports();
+    try {
+      const run = () => runBatchPush({ repoRoot, branch, sources: ['agent/worktree'] });
+      if (actual === expected) {
+        assert.equal(run().status, 'pushed');
+        assert.equal(pushCount, 1);
+        assert.equal(ref, head);
+      } else {
+        assert.throws(run, /temporary worktree push endpoint differs from verified target/);
+        assert.equal(pushCount, 0);
+        assert.equal(ref, base);
+      }
+      assert.deepEqual(queries, [repoRoot, repoRoot, tempWorktree]);
+      assert.equal(removed, true);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  }
 });
 
 test('batch-push overrides mirror configuration for only the leased target ref', () => {
