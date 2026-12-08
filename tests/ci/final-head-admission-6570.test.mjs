@@ -67,9 +67,9 @@ const evaluate = (input) => evaluateFinalHeadAdmission({
 });
 
 const workflowSource = fs.readFileSync(
-  new URL('../../.github/workflows/final-head-admission.yml', import.meta.url),
+  new URL('../../.github/workflows/final-head-admission-events.yml', import.meta.url),
   'utf8',
-);
+) + '\n' + fs.readFileSync(new URL('../../.github/workflows/final-head-admission.yml', import.meta.url), 'utf8');
 const controllerSource = fs.readFileSync(
   new URL('../../tools/validation/final-head-admission.mjs', import.meta.url),
   'utf8',
