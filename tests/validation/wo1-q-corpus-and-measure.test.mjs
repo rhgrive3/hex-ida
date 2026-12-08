@@ -1051,3 +1051,21 @@ test('WO1-Q (R6-4b): parseCliArgs fails closed on missing or empty flag values',
     );
   }
 });
+
+test('WO1-Q (BeM39): parseCliArgs marks explicit --clang / --clang-bin clang distinctly from default', () => {
+  const def = parseCliArgs([]);
+  assert.equal(def.clangBin, 'clang');
+  assert.equal(def.clangBinExplicit, false);
+
+  const bareFlag = parseCliArgs(['--clang']);
+  assert.equal(bareFlag.clangBin, 'clang');
+  assert.equal(bareFlag.clangBinExplicit, false);
+
+  const explicitEq = parseCliArgs(['--clang=clang']);
+  assert.equal(explicitEq.clangBin, 'clang');
+  assert.equal(explicitEq.clangBinExplicit, true);
+
+  const explicitBin = parseCliArgs(['--clang-bin', 'clang']);
+  assert.equal(explicitBin.clangBin, 'clang');
+  assert.equal(explicitBin.clangBinExplicit, true);
+});

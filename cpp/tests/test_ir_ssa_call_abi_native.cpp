@@ -5850,6 +5850,60 @@ static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
 }
 
 
+
+static void test_pr10016_aapcs64_reloaded_prefix_bound_and_controls() {
+  // Positive (AAPCS64): [sp, #0..7] is reloaded after a returning call while
+  // [sp, #8..15] is only read pre-call (Clang -O0 pattern, e.g. idx 607).
+  // Under AAPCS64 (NSAA=SP), a caller-owned slot at [sp, #0..7] proves no
+  // outgoing stack argument can occupy [sp, #8..15]; Darwin stays fail-closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_stp_x_off(29u, 30u, 31u, 16),
+        enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(0u, 8u),
+        enc_ldr_x_sp(0u, 8u),
+        enc_str_x_sp(0u, 0u),
+        enc_bl(64),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 16),
+        enc_add_sp(32u),
+        enc_ret(),
+    };
+    Built b_aapcs;
+    build_unproto(b_aapcs, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b_aapcs.table.count == 1u);
+    CHECK(!b_aapcs.table.sites[0].unprototyped_stack_args_unknown);
+
+    Built b_darwin;
+    build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b_darwin.table.count == 1u);
+    CHECK(b_darwin.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // Negative (AAPCS64): [sp, #8..15] is reloaded after a returning call while
+  // [sp, #0..7] is NOT reloaded. The bound K <= 8 still leaves [sp, #0..7] in
+  // the outgoing stack-argument range, so AAPCS64 MUST stay fail-closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_stp_x_off(29u, 30u, 31u, 16),
+        enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(0u, 0u),
+        enc_str_x_sp(0u, 8u),
+        enc_bl(64),
+        enc_ldr_x_sp(0u, 8u),
+        enc_ldp_x_off(29u, 30u, 31u, 16),
+        enc_add_sp(32u),
+        enc_ret(),
+    };
+    Built b_neg;
+    build_unproto(b_neg, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b_neg.table.count == 1u);
+    CHECK(b_neg.table.sites[0].unprototyped_stack_args_unknown);
+  }
+}
+
 static void test_pr10016_c1_recovery_and_soundness_controls() {
   // C1-1 Positive (AAPCS64) & Negative controls (Darwin + AAPCS64 bank-overflow):
   // Standard Clang frame with callee-saved spills and a prior clobbering call:
@@ -6514,6 +6568,7 @@ int main() {
   test_pr_bbsvd_padded_saved_reg_stack_arg_and_control();
   test_pr_agiz_512_slots_calls_reloads_perf_and_soundness();
   test_pr10016_c1_recovery_and_soundness_controls();
+  test_pr10016_aapcs64_reloaded_prefix_bound_and_controls();
   test_c2_c3_agiw_regressions();
   std::printf("test_ir_ssa_call_abi_native: %u checks passed\n", g_checks);
   return 0;

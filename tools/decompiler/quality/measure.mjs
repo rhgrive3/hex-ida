@@ -1504,6 +1504,7 @@ export function parseCliArgs(argv) {
   const opts = {
     runClang: false,
     clangBin: 'clang',
+    clangBinExplicit: false,
     abiMode: ABI_MODE_LEGACY_AAPCS64,
     corpusPath: null,
     nativeBin: null,
@@ -1524,16 +1525,20 @@ export function parseCliArgs(argv) {
       opts.runClang = true;
       if (i + 1 < argv.length && argv[i + 1] && !argv[i + 1].startsWith('-')) {
         opts.clangBin = argv[++i];
+        opts.clangBinExplicit = true;
       }
     } else if (a.startsWith('--clang=')) {
       opts.runClang = true;
       opts.clangBin = requireCliValue('--clang', a.slice('--clang='.length));
+      opts.clangBinExplicit = true;
     } else if (a === '--clang-bin') {
       opts.runClang = true;
       opts.clangBin = requireCliValue('--clang-bin', argv[++i]);
+      opts.clangBinExplicit = true;
     } else if (a.startsWith('--clang-bin=')) {
       opts.runClang = true;
       opts.clangBin = requireCliValue('--clang-bin', a.slice('--clang-bin='.length));
+      opts.clangBinExplicit = true;
     } else if (a === '--abi-mode') {
       opts.abiMode = validateAbiMode(requireCliValue('--abi-mode', argv[++i]));
     } else if (a.startsWith('--abi-mode=')) {
@@ -1585,7 +1590,7 @@ if (isMain) {
       runClang: !opts.noClang,
       // An explicit --clang <bin> / --clang-bin wins; otherwise the
       // syntax oracle is selected and probed as on main.
-      clangBin: opts.noClang ? 'clang' : (opts.clangBin !== 'clang' ? opts.clangBin : selectQualityClang()),
+      clangBin: opts.noClang ? 'clang' : (opts.clangBinExplicit ? opts.clangBin : selectQualityClang()),
       cxx: process.env.CXX || 'clang++',
       abiMode: opts.abiMode,
       concurrency: opts.concurrency,

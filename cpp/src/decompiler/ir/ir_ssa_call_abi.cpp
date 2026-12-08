@@ -1126,6 +1126,28 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       }
     }
   }
+  // Under non-Darwin AAPCS64, outgoing stack arguments start at [sp, #0] (NSAA=SP)
+  // and occupy a contiguous callee-clobberable prefix [sp, #0..K). A live post-call
+  // reload of [sp, #lo..hi) (lo >= 0) proves that slot is caller-owned, bounding K <= lo.
+  if (returning_call && variant == hex::abi::Arm64AbiVariant::AAPCS64 &&
+      snap_has_off && !scratch.sp_stores_has_overflow && scratch.num_sp_loads > 0u) {
+    const uint32_t start_li =
+        lower_bound_sp_lo(scratch.sp_loads, scratch.num_sp_loads, snap_sp_off);
+    for (uint32_t li = start_li; li < scratch.num_sp_loads; ++li) {
+      const SpLoadEntry& rd = scratch.sp_loads[li];
+      int64_t rel_lo = 0LL;
+      if (__builtin_sub_overflow(rd.lo, snap_sp_off, &rel_lo) || rel_lo < 0LL) continue;
+      if (has_returning_frame_record && rel_lo >= returning_frame_record_off) break;
+      const IrInst& r_ins = fn.insts[rd.inst_id];
+      if (r_ins.dead || r_ins.mem_token >= ni) continue;
+      if (may_reach_entry_sp(r_ins.mem_token, call_inst_id, rd.lo, rd.hi)) {
+        has_returning_frame_record = true;
+        returning_frame_record_off = rel_lo;
+        if (rel_lo == 0LL) returning_frame_record_at_sp0 = true;
+        break;
+      }
+    }
+  }
 
   const bool darwin_cold_noreturn =
       (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
