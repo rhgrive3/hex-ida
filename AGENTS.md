@@ -1,56 +1,92 @@
-# Agent tooling
+# hex-ida — mandatory agent instructions
 
-How to use the verification tools available on the development host. Pick
-the cheapest tool that answers the question; do not install tools for their
-own sake.
+These instructions apply to all contributors and agents (including delegated
+subagents) for every task in this repository. They are requirements, not optional
+suggestions. Read this file from the current branch and relevant nested
+AGENTS.md files before editing. Pass these requirements to every delegated
+agent. Do not delete or weaken this file to make a task easier.
 
-## Build and test
+## Read the existing contracts first
 
-| Task | Command |
-|---|---|
-| Native C++ unit tests (96) | `node scripts/run-cpp-native-tests.mjs [--filter name]` |
-| Same, under ASan + UBSan | `node scripts/run-cpp-native-tests.mjs --sanitize` |
-| Rebuild WASM from source | `PATH=/usr/lib/llvm-18/bin:$PATH node scripts/build-wasm.mjs` (generated; do not commit in source PRs) |
-| Registry lane locally | `CLANG=/usr/bin/clang-18 CLANGXX=/usr/bin/clang++-18 LD_LLD=/usr/bin/ld.lld-18 LLVM_OBJDUMP=/usr/bin/llvm-objdump-18 node tools/validation/run-registry.mjs --lane pr-fast --jobs 6` |
-| Registry membership | `npm run registry:check` |
-| Lint | `node tests/check.mjs` |
+- [Engineering Process Guardrails](docs/ENGINEERING_PROCESS_GUARDRAILS.md):
+  normative EP-001 through EP-034 and any later rules. Read the actual file,
+  not merely this summary; follow all applicable rules.
+- [Repository integrity](docs/work-orders/WO2_REPO_INTEGRITY.md) and
+  [branch protection](docs/BRANCH_PROTECTION_WO2.md): preserve the real
+  admission, test registry, ownership and generated-output boundaries.
+- Read the applicable work order, subsystem contract, and regressions before
+  touching code. If present, also read docs/REWRITE_PROOF_POLICY.md and
+  docs/GENERATED_TRAIN_AUTOMATION.md. A reviewed explicit contract change
+  is required to supersede a normative rule.
 
-For source-only changes, `pr-fast-gate.yml` rebuilds WASM before the registry
-lane. Also validate locally against rebuilt WASM when changing engine output.
-`generated-sync` is a manually dispatched userscript workflow, not an automatic
-WASM rebuild; publish updated WASM separately when required.
+## Semantic correctness and regression prevention
 
-## G-RECOMPILE (5,000-function corpus)
+1. Identify the earliest deterministic divergence; reproduce against the
+   exact baseline. Preserve all existing valid behavior. Fix the underlying
+   invariant, not just a downstream symptom or the failing fixture.
+2. For algebraic/bit-vector rewrites (magic division, modulo, shifts,
+   constant folding, MBA, flags, etc.), require a machine-checkable
+   equivalence proof over the admitted input domain (Z3/SMT, Alive2 where
+   applicable, or an independently checked exact algorithm). Model widths,
+   signedness, extension, overflow, shifts, flags, definedness, and relevant
+   architecture/ABI semantics. Boundary/random tests alone are not proof.
+   Prove both the rule and matcher preconditions; a disconnected proof of
+   an idealized formula is insufficient. Unknown, timeout, or missing proof
+   is not success. Never improve a coverage metric by accepting wrong code.
+3. Beside each added or changed non-obvious correctness guard, record the
+   real issue/PR ID, concrete failing input, expected result, and reason
+   for the guard. Link the executable regression/proof. If no issue exists,
+   use an honest stable regression ID, not an invented issue number.
+   Do not remove or weaken an existing guard without reproducing its
+   counterexample and proving the replacement admits only sound cases.
+4. Add regression tests that fail on the unmodified implementation and pass
+   on the fix. Register tests in canonical CI; exercise negative controls
+   and actual production code paths. Do not weaken assertions, skip tests,
+   silently expand known-failing lists, rebaseline goldens, or change
+   denominators to conceal regressions. Investigate coverage loss as well as
+   correctness loss.
 
-1. `npm run fixtures:large && node tools/decompiler/corpus/build-corpus.mjs --verify-sha`
-2. Native runner: `compileNativeRunner()` in `tools/decompiler/quality/measure.mjs`
-   is one serial `clang++`. For iteration, write a ninja file that compiles
-   each `cpp/src/**/*.cpp` (excluding `*_wasm.cpp` and `ida_*`) plus
-   `tools/decompiler/quality/native-decompile-runner.cpp` with
-   `sccache clang++-18 -std=c++20 -O2 -Icpp/include -Icpp/src`.
-3. `PATH=/usr/lib/llvm-18/bin:$PATH node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin <runner> --out <report>`.
-   Measure with **clang 18**: clang 14 accepts `-Wint-conversion`
-   errors that CI rejects.
+## Generated outputs and concurrent work
 
-## Tool roles
+- Ordinary source PRs must not commit train-only generated artifacts; build
+  ephemeral train projections for tests. Live-synced generated docs
+  `docs/generated/facts.json` and `docs/generated/FACTS.md` are permitted in
+  source PRs, subject to the existing `gen-facts.mjs --check` integrity gate.
+  Follow tools/validation/generated-output-policy.mjs for the complete
+  current ownership rules.
+- Canonical WASM, JS wrappers, userscript, MANIFEST and generated facts must
+  come from the trusted generator, never hand edits. Prefer the single
+  post-main generated-train publisher once configured and verified; do not
+  regenerate/push them independently from multiple agents. Until it is
+  active, use the existing designated integration owner and separate
+  generated-only PR for train-only artifacts; live-synced docs follow their
+  existing policy. Never pretend automatic publication is active.
+- Do not bypass branch protection or required checks, force-push another
+  agent's branch, overwrite concurrent fixes, or combine train-only generated
+  artifacts with source changes. Reconcile the actual current main and candidate merge
+  tree; use expected-head protection. Do not push empty commits just to
+  trigger CI.
 
-| Need | Tool |
-|---|---|
-| Code search / structural search | `rg`; `sg` (ast-grep) for syntax-aware rewrites |
-| Diff review | `difft` (difftastic) |
-| Compiler cache | `sccache` (wrap `clang++-18`) |
-| ARM64/x86 encodings | `llvm-mc-18 --triple=aarch64 -show-encoding`, `llvm-objdump-18`, `rz-asm` (rizin) |
-| Reference disassembly / emulation / SMT | `/mnt/workspace/.local/venv-re/bin/python` with capstone, unicorn, z3, angr |
-| Executing AArch64 code | `qemu-aarch64` + `aarch64-linux-gnu-gcc` or `clang-18 --target=aarch64-linux-gnu` |
-| Reference decompiler | `ghidra-headless <projdir> <name> -import <bin> -deleteProject` |
-| Sanitizers / fuzzing / coverage | `clang++-18 -fsanitize=address,undefined` (or `thread`, `fuzzer`); `llvm-cov-18`, `llvm-profdata-18` |
-| C/C++ static analysis | `clang-tidy-18`, `clangd-18` |
-| WASM inspection | `wasm-tools validate`, `wasm-objdump`/`wasm2wat` (WABT), `wasm-opt` (Binaryen), `wasmtime` |
-| Heap profiling | `heaptrack` (`perf` is blocked by the container) |
-| Workflow lint | `actionlint` |
-| GitHub | `gh` (PRs, runs, logs: `gh run view <id> --log-failed`) |
-| Library docs | Context7 MCP |
-| Browser tests | Playwright (`npx playwright install chromium` when the pinned build is missing) |
+## Definition of done
 
-Not installed: herdtools7 (no opam on the host); Sail ARM / Alive2 are not
-set up. Check them before relying on them.
+Before editing, identify scope, ownership and objective completion criteria.
+Review the diff adversarially, fix actionable review findings, and reverify
+after every relevant change. Run applicable native, ASan/UBSan, WASM,
+independent execution/semantic proof, registry and G-RECOMPILE checks; preserve
+fixed corpus denominators and compare against the exact baseline. Do not
+claim any check ran unless there is evidence. Report exact commit SHA,
+changed paths, test commands/results, comparison data and all remaining
+blockers. An old green CI run, queued/skipped check, draft PR, partial test
+run or source merge alone is not completion. When authorized to merge, use
+normal protected PR admission and verify live `main`. Verify active runtime
+identity when completion depends on deployed or in-memory code (Engineering
+Process Guardrails §3.3).
+Do not stop at a plan or delegate unfinished work back to the user when the
+available tools permit completing it.
+
+If a repeated failure reveals a missing enforcement rule, add a regression
+or CI guard and update the normative process documentation as appropriate.
+
+## Development host tooling (non-normative)
+
+See [the development host tooling guide](docs/agent-development-tooling.md) for optional commands and tool availability. The mandatory rules above take precedence.
