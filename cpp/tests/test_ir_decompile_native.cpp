@@ -2017,6 +2017,53 @@ static void test_forwarded_v0_with_hi_piece_returns_this() {
   run(computed, sizeof(computed) / sizeof(computed[0]), HEX_ERR_UNSUPPORTED, nullptr);
 }
 
+static void test_direct_gp_use_resolves_opaque_join() {
+  // r = g(); if (r) { *(int*)(r + 8) = (int)h(r); } return r;  (corpus idx 1561)
+  // The cbz reads g's X0, so g returns in the GP bank and its untouched D0 is
+  // residue. h's double result reaching RET on the other arm does not make
+  // g's arm a possible FP return. Without that read (cbz w1) it stays open.
+  auto run = [&](uint32_t cbz, HexStatus want) {
+    const uint32_t words[] = {
+        0xa9be7bfdu,  // stp x29, x30, [sp, #-32]!
+        0xa9014ff4u,  // stp x20, x19, [sp, #16]
+        enc_bl(64),   // bl g
+        cbz,          // cbz w0|w1, +24
+        0xaa0003f3u,  // mov x19, x0
+        enc_bl(64),   // bl h
+        0x1e780008u,  // fcvtzs w8, d0
+        0xb9000a68u,  // str w8, [x19, #8]
+        0xaa1303e0u,  // mov x0, x19
+        0xa9414ff4u,  // ldp x20, x19, [sp, #16]
+        0xa8c27bfdu,  // ldp x29, x30, [sp], #32
+        enc_ret(),
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      hex::Arena out, scratch;
+      out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(words) / sizeof(words[0]);
+      in.base_addr = kBase;
+      in.abi_variant = variant;
+      IrV2Result res{};
+      // Swift may return X0 and D0 together, so the join stays open there.
+      const HexStatus expect =
+          variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64 ? HEX_ERR_UNSUPPORTED : want;
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == expect);
+      if (expect == HEX_OK) {
+        CHECK(res.validate.ok && res.text != nullptr);
+        CHECK(str_contains(res.text, res.text_len, "int64_t f") ||
+              str_contains(res.text, res.text_len, "int64_t sub_"));
+        CHECK(str_contains(res.text, res.text_len, "return (int64_t)(uintptr_t)v"));
+      }
+    }
+  };
+  run(0x340000c0u, HEX_OK);               // cbz w0: g's X0 is read
+  run(0x340000c1u, HEX_ERR_UNSUPPORTED);  // cbz w1: only forwarded
+}
+
 static void test_bare_symbol_spelling_does_not_fabricate_prototype() {
   // A bare symbol spelling (e.g. "j_free" / "free") is NOT
   // proof of an imported runtime declaration. A sibling tail branch with only a
@@ -2165,6 +2212,7 @@ int main() {
   test_return_bank_independent_of_epilogue_layout();
   test_swift_fp_return_with_unchanged_x0_is_consistent();
   test_forwarded_v0_with_hi_piece_returns_this();
+  test_direct_gp_use_resolves_opaque_join();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();

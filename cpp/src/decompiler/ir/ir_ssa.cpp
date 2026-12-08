@@ -5970,12 +5970,17 @@ HexStatus build_arm64_ssa(
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       uint8_t* call_has_gp_use_arr =
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+      // Subset of call_has_gp_use_arr: X0 read by an instruction, a branch or
+      // a declared parameter, not merely passed along as an unprototyped
+      // call's possible argument (which the callee may ignore).
+      uint8_t* call_has_direct_gp_use =
+          hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       uint32_t* live_non_ret = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
       uint32_t* live_work = arena.alloc<uint32_t>(out->num_insts > 0u ? out->num_insts : 1u);
       // Missing semantic evidence must never become a zero-use proof.
       if (!call_fp_ret_clobbered_x0 || !call_ret_proto_known || !call_ret_fp_mask ||
           !call_ret_has_gp || !call_ret_is_scalar_fp || !call_ret_is_void ||
-          !call_has_gp_use_arr || !live_non_ret || !live_work) return HEX_ERR_OOM;
+          !call_has_gp_use_arr || !call_has_direct_gp_use || !live_non_ret || !live_work) return HEX_ERR_OOM;
       {
         uint32_t lw_head = 0u, lw_tail = 0u;
         auto push_live = [&](uint32_t id) {
@@ -6057,16 +6062,27 @@ HexStatus build_arm64_ssa(
             const bool live_consumer = (((live_non_ret[i >> 5u] >> (i & 31u)) & 1u) != 0u);
             if (!live_consumer) continue;
             if (visit_known_call_inputs(i, [&](uint32_t id) {
-                  if (id < out->num_insts) call_has_gp_use[id] = 1u;
+                  if (id < out->num_insts) {
+                    call_has_gp_use[id] = 1u;
+                    call_has_direct_gp_use[id] = 1u;
+                  }
                 })) continue;
-            if (u.src0 < out->num_insts) call_has_gp_use[u.src0] = 1u;
-            if (u.src1 < out->num_insts) call_has_gp_use[u.src1] = 1u;
-            if (u.src2 < out->num_insts) call_has_gp_use[u.src2] = 1u;
+            // Forwarding (COPY/PHI) only moves the value toward its real
+            // consumer, which may itself be an unprototyped call argument.
+            const bool is_call_use = u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL ||
+                                     u.op == OP_COPY || u.op == OP_PHI;
+            auto mark_use = [&](uint32_t id) {
+              if (id >= out->num_insts) return;
+              call_has_gp_use[id] = 1u;
+              if (!is_call_use) call_has_direct_gp_use[id] = 1u;
+            };
+            mark_use(u.src0);
+            mark_use(u.src1);
+            mark_use(u.src2);
             if (u.op == OP_PHI && out->phi_args && u.phi_off <= out->num_phi_args &&
                 u.phi_cnt <= out->num_phi_args - u.phi_off) {
               for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
-                const uint32_t pv = out->phi_args[u.phi_off + k].val;
-                if (pv < out->num_insts) call_has_gp_use[pv] = 1u;
+                mark_use(out->phi_args[u.phi_off + k].val);
               }
             }
             if ((u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL) && out->call_args &&
@@ -6082,6 +6098,7 @@ HexStatus build_arm64_ssa(
             if (out->cfg.reachable_mask[tb] && out->terms[tb].op != TERM_RET &&
                 out->terms[tb].val < out->num_insts) {
               call_has_gp_use[out->terms[tb].val] = 1u;
+              call_has_direct_gp_use[out->terms[tb].val] = 1u;
             }
           }
           for (uint32_t i = 0u; i < out->num_insts; ++i) {
@@ -6425,8 +6442,12 @@ HexStatus build_arm64_ssa(
               if (fp_reaches_ret) { evidence |= kAmbiguous; continue; }
               if (peer_valid) {
                 const IrInst& fp = out->insts[peer];
+                // A callee whose X0 is itself read here returns in the GP
+                // bank (AAPCS64 has no X0+D0 result), so its untouched D0
+                // is residue and this arm is GP-compatible.
                 if (fp.op == OP_CALL_CLOBBER && fp.subop == CLOBBER_FULL &&
-                    fp.reg_class == REG_CLASS_VEC && fp.imm == 0u && fp.src0 == id) {
+                    fp.reg_class == REG_CLASS_VEC && fp.imm == 0u && fp.src0 == id &&
+                    (eff_opts.is_swift_abi || call_has_direct_gp_use[id] == 0u)) {
                   // A local consumer, including a store of X0, cannot
                   // prove the enclosing function returns that register.
                   // An opaque arm forwarding both banks remains unresolved,
