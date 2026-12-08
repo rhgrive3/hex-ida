@@ -2254,6 +2254,51 @@ class CPrinter {
     return false;
   }
 
+  // The C11 type of the literal token actually emitted for `c` (assuming
+  // 32-bit int and 64-bit long long). Returns unknown when the emitted token
+  // has no portable standard C11 type (e.g. unsuffixed decimal > INT64_MAX).
+  static CType emitted_const_int_type(const CExpr* c) {
+    if (!c || c->kind != CEXPR_CONST_INT) return CType::unknown();
+    const bool prefer_hex = (c->flags & kCExprFlagPreferHex) != 0u;
+    const bool is_signed = (c->flags & kCExprFlagSigned) != 0u;
+    if (prefer_hex) {
+      if (c->int_val <= static_cast<uint64_t>(INT32_MAX)) return CType::i(32u);
+      if (c->int_val <= static_cast<uint64_t>(UINT32_MAX)) return CType::u(32u);
+      if (c->int_val <= static_cast<uint64_t>(INT64_MAX)) return CType::i(64u);
+      return CType::u(64u);
+    }
+    if (is_signed) {
+      const int64_t sv = static_cast<int64_t>(c->int_val);
+      if (sv == INT64_MIN) return CType::i(64u);
+      const uint64_t mag =
+          (sv < 0) ? (static_cast<uint64_t>(-(sv + 1)) + 1ULL) : static_cast<uint64_t>(sv);
+      return (mag <= static_cast<uint64_t>(INT32_MAX)) ? CType::i(32u) : CType::i(64u);
+    }
+    if (c->int_val <= static_cast<uint64_t>(INT32_MAX)) return CType::i(32u);
+    if (c->int_val <= static_cast<uint64_t>(INT64_MAX)) return CType::i(64u);
+    return CType::unknown();
+  }
+
+  // The C integer-promoted type of a general-purpose integer type (32-bit int).
+  static CType promoted_gp_int_type(const CType& t) {
+    if (!is_gp_int(t)) return CType::unknown();
+    if (t.kind == CTYPE_BOOL) return CType::i(32u);
+    const uint32_t bits = (t.width_bits == 0u) ? 32u : t.width_bits;
+    if (bits < 32u) return CType::i(32u);
+    if (bits == 32u) return (t.kind == CTYPE_UINT) ? CType::u(32u) : CType::i(32u);
+    if (bits == 64u) return (t.kind == CTYPE_UINT) ? CType::u(64u) : CType::i(64u);
+    return CType::unknown();
+  }
+
+  // True when eliding `(dst)` around integer literal `c` preserves both the
+  // value and the C promoted type of the emitted token.
+  static bool const_int_matches_cast_type(const CExpr* c, const CType& dst) {
+    if (!const_int_fits_gp_type(c, dst)) return false;
+    const CType token_ty = emitted_const_int_type(c);
+    const CType promoted_dst = promoted_gp_int_type(dst);
+    return token_ty.is_known() && promoted_dst.is_known() && token_ty.equals(promoted_dst);
+  }
+
   // Unwrap redundant casts when minimal cast elision is enabled.
   const CExpr* unwrap_cast(const CExpr* e, uint32_t depth) const {
     if (!opts_.elide_redundant_casts || !e) return e;
@@ -2265,10 +2310,9 @@ class CPrinter {
         continue;
       }
       if (e->type.is_known() && e->lhs->type.is_known() && e->type.equals(e->lhs->type)) {
-        if (is_gp_int(e->type)) {
-          if (e->lhs->kind == CEXPR_CONST_INT && !const_int_fits_gp_type(e->lhs, e->type)) {
-            break;
-          }
+        if (e->lhs->kind == CEXPR_CONST_INT) {
+          if (!const_int_matches_cast_type(e->lhs, e->type)) break;
+        } else if (is_gp_int(e->type)) {
           const CType printed = printed_type(e->lhs);
           if (printed.is_known()) {
             if (is_gp_int(printed) && !e->type.equals(printed)) break;

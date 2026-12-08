@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -6,7 +7,9 @@
 #include <fstream>
 #include <initializer_list>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 #include "../src/decompiler/ir/c_ast.hpp"
 #include "../src/decompiler/ir/c_printer.hpp"
@@ -1940,31 +1943,70 @@ static void test_call_declaration_visit_budget() {
   assert(!exhausted.ok && exhausted.declaration_conflict);
 }
 
+static int run_argv_wait(const char* const argv[]) {
+  const pid_t pid = fork();
+  if (pid < 0) return -1;
+  if (pid == 0) {
+    execvp(argv[0], const_cast<char* const*>(argv));
+    _exit(127);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) return -1;
+  }
+  return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+static std::string resolve_exec_temp_base() {
+  const char* work_dir = std::getenv("HEX_NATIVE_TEST_WORK_DIR");
+  const char* tmp_dir = std::getenv("TMPDIR");
+  std::string base = (work_dir && work_dir[0] != '\0')
+                         ? std::string(work_dir)
+                         : ((tmp_dir && tmp_dir[0] != '\0') ? std::string(tmp_dir) : std::string("/tmp"));
+  while (base.size() > 1u && base.back() == '/') {
+    base.pop_back();
+  }
+  return base;
+}
+
 static bool compile_and_run_c_cc(const char* cc, const std::string& code) {
-  // Use current directory so the binary is executable even when /tmp is noexec.
-  char dir[] = "./.hex-c-printer-exec-XXXXXX";
-  if (!mkdtemp(dir)) return false;
-  const std::string src_path = std::string(dir) + "/prog.c";
-  const std::string bin_path = std::string(dir) + "/prog";
+  // Prefer the runner's writable/executable work dir, falling back to TMPDIR or /tmp
+  // so read-only checkouts never write into the repository working directory.
+  const std::string tmpl = resolve_exec_temp_base() + "/.hex-c-printer-exec-XXXXXX";
+  std::vector<char> dir_buf(tmpl.begin(), tmpl.end());
+  dir_buf.push_back('\0');
+  if (!mkdtemp(dir_buf.data())) return false;
+  const std::string dir(dir_buf.data());
+  const std::string src_path = dir + "/prog.c";
+  const std::string bin_path = dir + "/prog";
   {
     std::ofstream out(src_path);
     out << code;
     if (!out.good()) {
       unlink(src_path.c_str());
-      rmdir(dir);
+      rmdir(dir.c_str());
       return false;
     }
   }
-  const std::string cmd =
-      std::string(cc) +
-      " -std=gnu11 -O1 -Werror=int-conversion -Werror=pointer-to-int-cast "
-      "-Werror=implicit-function-declaration " +
-      src_path + " -o " + bin_path;
-  const int build_rc = std::system(cmd.c_str());
-  const int run_rc = (build_rc == 0) ? std::system(bin_path.c_str()) : -1;
+  const char* const build_argv[] = {
+      cc,
+      "-std=gnu11",
+      "-O1",
+      "-Werror=int-conversion",
+      "-Werror=pointer-to-int-cast",
+      "-Werror=implicit-function-declaration",
+      "-Werror=shift-count-overflow",
+      src_path.c_str(),
+      "-o",
+      bin_path.c_str(),
+      nullptr,
+  };
+  const int build_rc = run_argv_wait(build_argv);
+  const char* const run_argv[] = {bin_path.c_str(), nullptr};
+  const int run_rc = (build_rc == 0) ? run_argv_wait(run_argv) : -1;
   unlink(bin_path.c_str());
   unlink(src_path.c_str());
-  rmdir(dir);
+  rmdir(dir.c_str());
   return build_rc == 0 && run_rc == 0;
 }
 
@@ -2103,6 +2145,152 @@ int main(void) {
   }
 }
 
+// Explicit integer casts on literals in nested expressions must be preserved
+// whenever the emitted C literal token does not have the equivalent promoted
+// type (e.g. `(uint64_t)1 << 40`, `(int64_t)1 << 40`, `(uint32_t)1 << 31`,
+// `(uint32_t)0 < x`, `(int32_t)-2147483648 >> 1`, `(unsigned __int128)1 << 80`).
+static void test_const_int_cast_preserves_emitted_token_type() {
+  static uint8_t storage[1024 * 1024];
+  hex::Arena arena;
+  init_arena(storage, sizeof(storage), arena);
+  CAstBuilder b(&arena);
+
+  for (bool elide : {false, true}) {
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = false;
+    opts.elide_redundant_casts = elide;
+
+    // 1. Direct print_c_expr on 40-bit left shift of `(uint64_t)1` and `(int64_t)1`.
+    {
+      CExpr* u64_one = b.make_cast(CType::u(64u), b.make_const_int(1ULL, CType::u(64u)));
+      CExpr* shl_u64 = b.make_binary(CBIN_SHL, u64_one, b.make_const_int(40ULL, CType::u(32u)));
+      const auto pr = print_c_expr(arena, shl_u64, opts);
+      assert(pr.ok && !pr.truncated);
+      assert(std::strcmp(pr.text, "(uint64_t)1 << 40") == 0);
+
+      CExpr* i64_one = b.make_cast(CType::i(64u), b.make_const_int(1ULL, CType::i(64u), true, false));
+      CExpr* shl_i64 = b.make_binary(CBIN_SHL, i64_one, b.make_const_int(40ULL, CType::i(32u)));
+      const auto pr_i64 = print_c_expr(arena, shl_i64, opts);
+      assert(pr_i64.ok && !pr_i64.truncated);
+      assert(std::strcmp(pr_i64.text, "(int64_t)1 << 40") == 0);
+    }
+
+    // 2. `(uint32_t)1 << 31`, `(uint32_t)0 < x`, `(int32_t)-2147483648 >> 1`,
+    //    and `(unsigned __int128)1 << 80`.
+    {
+      CExpr* u32_one = b.make_cast(CType::u(32u), b.make_const_int(1ULL, CType::u(32u)));
+      CExpr* shl_u32 = b.make_binary(CBIN_SHL, u32_one, b.make_const_int(31ULL, CType::u(32u)));
+      const auto pr_u32 = print_c_expr(arena, shl_u32, opts);
+      assert(pr_u32.ok && std::strcmp(pr_u32.text, "(uint32_t)1 << 31") == 0);
+
+      CExpr* u32_zero = b.make_cast(CType::u(32u), b.make_const_int(0ULL, CType::u(32u)));
+      CExpr* vx = b.make_var("x", CType::i(32u));
+      CExpr* cmp_u32 = b.make_compare(CCMP_LT, u32_zero, vx);
+      const auto pr_cmp = print_c_expr(arena, cmp_u32, opts);
+      assert(pr_cmp.ok && std::strcmp(pr_cmp.text, "(uint32_t)0 < x") == 0);
+
+      CExpr* i32_min = b.make_cast(
+          CType::i(32u),
+          b.make_const_int(static_cast<uint64_t>(INT32_MIN), CType::i(32u), true, false));
+      CExpr* shr_i32 = b.make_binary(CBIN_SHR, i32_min, b.make_const_int(1ULL, CType::i(32u)));
+      const auto pr_i32min = print_c_expr(arena, shr_i32, opts);
+      assert(pr_i32min.ok && std::strcmp(pr_i32min.text, "(int32_t)-2147483648 >> 1") == 0);
+
+      CExpr* u128_one = b.make_cast(CType::u(128u), b.make_const_int(1ULL, CType::u(128u)));
+      CExpr* shl_u128 = b.make_binary(CBIN_SHL, u128_one, b.make_const_int(80ULL, CType::u(32u)));
+      const auto pr_u128 = print_c_expr(arena, shl_u128, opts);
+      assert(pr_u128.ok && std::strcmp(pr_u128.text, "(unsigned __int128)1 << 80") == 0);
+    }
+
+    // 3. Controls: when the emitted C token already has the exact promoted type
+    //    and fits in `dst`, elision strips the redundant cast.
+    {
+      CExpr* i32_42 = b.make_cast(CType::i(32u), b.make_const_int(42ULL, CType::i(32u), true, false));
+      const auto pr_i32 = print_c_expr(arena, i32_42, opts);
+      assert(pr_i32.ok && std::strcmp(pr_i32.text, elide ? "42" : "(int32_t)42") == 0);
+
+      CExpr* u32_hi = b.make_cast(CType::u(32u), b.make_const_int(0x80000000ULL, CType::u(32u), false, true));
+      const auto pr_u32 = print_c_expr(arena, u32_hi, opts);
+      assert(pr_u32.ok && std::strcmp(pr_u32.text, elide ? "0x80000000" : "(uint32_t)0x80000000") == 0);
+
+      CExpr* i64_hi = b.make_cast(CType::i(64u), b.make_const_int(0x100000000ULL, CType::i(64u), false, true));
+      const auto pr_i64 = print_c_expr(arena, i64_hi, opts);
+      assert(pr_i64.ok && std::strcmp(pr_i64.text, elide ? "0x100000000" : "(int64_t)0x100000000") == 0);
+
+      CExpr* u64_hi = b.make_cast(CType::u(64u), b.make_const_int(0x8000000000000000ULL, CType::u(64u), false, true));
+      const auto pr_u64 = print_c_expr(arena, u64_hi, opts);
+      assert(pr_u64.ok && std::strcmp(pr_u64.text, elide ? "0x8000000000000000" : "(uint64_t)0x8000000000000000") == 0);
+
+      CExpr* u8_one = b.make_cast(CType::u(8u), b.make_const_int(1ULL, CType::u(8u)));
+      const auto pr_u8 = print_c_expr(arena, u8_one, opts);
+      assert(pr_u8.ok && std::strcmp(pr_u8.text, elide ? "1" : "(uint8_t)1") == 0);
+    }
+
+    // 4. Strict GCC & Clang compilation + execution of nested expressions.
+    std::string tu = "#include <assert.h>\n#include <stdint.h>\n\n";
+
+    auto add_fn = [&](const char* name, CType ret_ty, CDecl* params, uint32_t nparams, CExpr* ret_expr) {
+      CStmt* stmts[1] = {b.make_return(ret_expr)};
+      CFuncAst fn{};
+      fn.name = name;
+      fn.ret_type = ret_ty;
+      fn.params = params;
+      fn.param_count = nparams;
+      fn.body = b.make_block(stmts, 1u);
+      const auto out = print_c_function(arena, fn, opts);
+      assert(out.ok && !out.truncated);
+      tu.append(out.text, out.text_len);
+      tu.append("\n");
+    };
+
+    add_fn("shl_u64_40", CType::u(64u), nullptr, 0u,
+           b.make_binary(CBIN_SHL,
+                         b.make_cast(CType::u(64u), b.make_const_int(1ULL, CType::u(64u))),
+                         b.make_const_int(40ULL, CType::u(32u))));
+
+    add_fn("shl_i64_40", CType::i(64u), nullptr, 0u,
+           b.make_binary(CBIN_SHL,
+                         b.make_cast(CType::i(64u), b.make_const_int(1ULL, CType::i(64u), true, false)),
+                         b.make_const_int(40ULL, CType::i(32u))));
+
+    add_fn("shl_u32_31", CType::u(32u), nullptr, 0u,
+           b.make_binary(CBIN_SHL,
+                         b.make_cast(CType::u(32u), b.make_const_int(1ULL, CType::u(32u))),
+                         b.make_const_int(31ULL, CType::u(32u))));
+
+    CDecl cmp_param[1] = {b.make_decl("x", CType::i(32u), nullptr, {}, 0u, 0u, true)};
+    add_fn("cmp_u32_zero_lt", CType::i(32u), cmp_param, 1u,
+           b.make_compare(CCMP_LT,
+                          b.make_cast(CType::u(32u), b.make_const_int(0ULL, CType::u(32u))),
+                          b.make_var("x", CType::i(32u))));
+
+    add_fn("shl_u128_80_hi", CType::u(64u), nullptr, 0u,
+           b.make_cast(CType::u(64u),
+                       b.make_binary(
+                           CBIN_SHR,
+                           b.make_binary(CBIN_SHL,
+                                         b.make_cast(CType::u(128u), b.make_const_int(1ULL, CType::u(128u))),
+                                         b.make_const_int(80ULL, CType::u(32u))),
+                           b.make_const_int(64ULL, CType::u(32u)))));
+
+    tu += R"c(
+int main(void) {
+  assert(shl_u64_40() == (UINT64_C(1) << 40));
+  assert(shl_i64_40() == (INT64_C(1) << 40));
+  assert(shl_u32_31() == (UINT32_C(1) << 31));
+  assert(cmp_u32_zero_lt(-1) == 1);
+  assert(cmp_u32_zero_lt(0) == 0);
+  assert(shl_u128_80_hi() == (UINT64_C(1) << 16));
+  return 0;
+}
+)c";
+
+    assert(check_c_syntax_gnu11(tu.c_str(), "-Werror=shift-count-overflow"));
+    assert(compile_and_run_c_cc("clang", tu));
+    assert(compile_and_run_c_cc("gcc", tu));
+  }
+}
+
 int main() {
   if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
     std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
@@ -2110,6 +2298,7 @@ int main() {
   }
   test_call_declaration_visit_budget();
   test_return_preserves_integer_narrowing();
+  test_const_int_cast_preserves_emitted_token_type();
   // Aggregate widths must not truncate to 8 bits.
   static_assert(CType::custom(hex::StringView("ret"), 192u).width_bits == 192u);
   static_assert(CType::custom(hex::StringView("ret"), 256u).width_bits == 256u);
