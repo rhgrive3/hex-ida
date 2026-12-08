@@ -165,13 +165,12 @@ struct CallExternSet {
   // Canonical prototype when all direct sites agree on a CFuncSig.
   const CFuncSig* sigs[kCap]{};
   CallExternState state[kCap]{};
-  // Name is referenced as a cast-call target and must keep a declaration.
-  bool is_cast_target[kCap]{};
   // At least one unprototyped void direct site was observed (conflicts with
   // any prototyped call_sig on the same symbol, regardless of visit order).
   bool has_unproto_void[kCap]{};
   uint32_t count = 0u;
   bool incomplete = false;
+  bool worklist_oom = false;
 };
 
 static CType normalize_decl_type(const CType& t) {
@@ -403,7 +402,6 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     set.ret_types[i] = CType::unknown();
     set.sigs[i] = nullptr;
     set.state[i] = CallExternState::Empty;
-    set.is_cast_target[i] = false;
     set.has_unproto_void[i] = false;
     ++set.count;
   }
@@ -420,7 +418,6 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     return;
   }
   if (!direct_ret) {
-    set.is_cast_target[i] = true;
     if (set.state[i] == CallExternState::Empty) {
       set.state[i] = CallExternState::CastOnly;
     }
@@ -496,7 +493,7 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
   // 512 KiB of native stack. Reuse a grow-on-demand, arena-scoped worklist.
   // See test_deep_call_free_and_deep_call_expr_chains.
   stack.clear();
-  if (!stack.push_back(root)) { set.incomplete = true; return; }
+  if (!stack.push_back(root)) { set.worklist_oom = true; set.incomplete = true; return; }
   while (!stack.empty() && !set.incomplete) {
     const CExpr* e = stack.back();
     stack.pop_back();
@@ -523,7 +520,10 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
     }
     auto push_child = [&](const CExpr* child) {
       if (!child || set.incomplete) return;
-      if (stack.size() >= ExprVisitGuard::kMaxSteps || !stack.push_back(child)) {
+      if (stack.size() >= ExprVisitGuard::kMaxSteps) {
+        set.incomplete = true;
+      } else if (!stack.push_back(child)) {
+        set.worklist_oom = true;
         set.incomplete = true;
       }
     };
@@ -1808,6 +1808,7 @@ class CPrinter {
         collect_call_extern_stmt(set, direct_guard, stack, func, func.body, 0u, false);
       }
     }
+    if (set.worklist_oom) { oom_ = true; return; }
     if (set.incomplete) { declaration_conflict_ = true; return; }
     call_decls_ = &set;
     for (uint32_t i = 0u; i < set.count; ++i) {
