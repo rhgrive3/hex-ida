@@ -687,3 +687,12 @@ test('disabling RTTI recovery preserves published owners without reading cold me
   assert.strictEqual((await service.prepareGoal(goal, options)).cxxRtti, live);
   assert.deepEqual(reads, []);
 });
+
+
+test('compiled pin goal digest orders non-ASCII keys by UTF-16 code units', () => {
+  const first = { '\u{10000}': 1, '\uE000': 2, z: 3, A: 4, a: 5 };
+  const second = { a: 5, A: 4, z: 3, '\uE000': 2, '\u{10000}': 1 };
+  const expected = JSON.stringify({ A: 4, a: 5, z: 3, '\u{10000}': 1, '\uE000': 2 });
+  assert.equal(compiledPinGoalDigest(first), expected);
+  assert.equal(compiledPinGoalDigest(second), expected);
+});
