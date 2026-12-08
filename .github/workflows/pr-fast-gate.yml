@@ -136,7 +136,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           # Cover all native build inputs, including bundled demanglers and legacy WASM C sources.
           source_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs)"
-          generated_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- wasm/hex_engine.wasm js/core/hex-engine-wasm.js userscript/hex.user.template.js userscript/release-version.json)"
+          # Use the canonical train-only classifier (including MANIFEST and other
+          # generated outputs, but excluding live-synced facts).
+          generated_changes="$(git diff --name-only -z "$BASE_SHA"...HEAD | node --input-type=module -e 'import {isGeneratedArtifactPath} from "./tools/validation/generated-output-policy.mjs"; import {readFileSync} from "node:fs"; process.stdout.write(readFileSync(0,"utf8").split("\0").some(isGeneratedArtifactPath) ? "yes" : "");')"
           # A source-only merge into main can leave its committed projection stale.
           # Compare the actual head tree to the last commit that changed the WASM,
           # not just to the PR merge base. Generated-train PRs still test their
