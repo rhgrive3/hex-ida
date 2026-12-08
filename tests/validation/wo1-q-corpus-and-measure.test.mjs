@@ -26,6 +26,7 @@ import {
   measureCorpus,
   runNativeCorpus,
   summarizeFunctionDeltasForLog,
+  verifyTotalBytesDeduplication,
 } from '../../tools/decompiler/quality/measure.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -931,7 +932,7 @@ test('WO1-Q: totalBytes >= 15% drop passes ONLY when per-function semantic invar
   const bytesReg = cmpFail.regressions.find((r) => r.metric === 'totalBytes');
   assert.ok(bytesReg, 'must fail closed on totalBytes when any function drops a unique statement');
   assert.equal(bytesReg.semanticVerification?.verified, false);
-  assert.equal(bytesReg.semanticVerification?.droppedCount, 1);
+  assert.equal(bytesReg.semanticVerification?.droppedCount, 2);
   assert.equal(bytesReg.semanticVerification?.droppedSample?.[0]?.idx, '0');
 });
 
@@ -1188,4 +1189,24 @@ test('WO1-Q: console functionDeltas summary logs only idx and byteDelta without 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('WO1-Q: identical statement sets cannot hide else loss or reordered effects', () => {
+  const report = body => {
+    const text = 'uint64_t f(uint64_t c) {\n' + body + '\n}';
+    return { overall: { successCount: 1, emptyOutputCount: 0 }, functionDiagnostics: {
+      0: { status: 0, bytes: Buffer.byteLength(text), sha256: crypto.createHash('sha256').update(text).digest('hex'),
+        ...extractSemanticBodyMetrics(text) }
+    } };
+  };
+  const original = report('if (c) {\nX();\n} else {\nY();\n}\nreturn 0;');
+  const moved = report('if (c) {\nX();\n}\nY();\nreturn 0;');
+  assert.deepEqual(original.functionDiagnostics[0].statementIds, moved.functionDiagnostics[0].statementIds);
+  assert.deepEqual(original.functionDiagnostics[0].conditionIds, moved.functionDiagnostics[0].conditionIds);
+  assert.equal(verifyTotalBytesDeduplication(original, original).verified, true);
+  const loss = verifyTotalBytesDeduplication(moved, original);
+  assert.equal(loss.verified, false);
+  assert.ok(loss.droppedSample[0].deficits.controlFlow);
+  assert.equal(verifyTotalBytesDeduplication(report('Y();\nX();\nreturn 0;'),
+    report('X();\nY();\nreturn 0;')).verified, false);
 });
