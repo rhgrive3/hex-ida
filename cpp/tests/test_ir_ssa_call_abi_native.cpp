@@ -1992,9 +1992,9 @@ static void test_sound_prologue_fp_simd_str_shrinkwrap_and_darwin_variadic() {
 
   // 2. sub sp, sp, #48; str x20, [sp, #16]; stp x29, x30, [sp, #32]; add x29, sp, #32.
   //    x20 is never reloaded, so its slot is not proven to be a callee save.
-  //    It is still not a stack argument: those start at [sp, #0], which nothing
-  //    writes, and no stack address escapes. It is treated like any other store
-  //    above the first eight bytes. 2b writes [sp, #0] first and stays open.
+  //    An unwritten [sp, #0] does not exclude it either: a 16-byte stack
+  //    aggregate may leave its first eight bytes unwritten (F-02). Both this
+  //    and 2b, which writes [sp, #0] first, stay open.
   {
     const uint32_t prog[] = {
         0xD100C3FFu,                      // 0: sub sp, sp, #48
@@ -2009,7 +2009,7 @@ static void test_sound_prologue_fp_simd_str_shrinkwrap_and_darwin_variadic() {
       Built b;
       build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
       CHECK(b.table.count >= 1u);
-      CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+      CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
     }
     const uint32_t prog_b[] = {
         0xD100C3FFu,                      // 0: sub sp, sp, #48
@@ -2656,10 +2656,12 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
     }
   }
 
-  // 7b. Same frame, but nothing can initialize [sp, #0..7] before the cold call:
-  //     no store reaches it and no SP-derived pointer escapes. Stack arguments
-  //     start at [sp, #0], so the call has none and the saves above are private.
-  //     One write to [sp, #0] (7c) or one escaped stack pointer (7d) keeps it open.
+  // 7b. Same frame, and nothing initializes [sp, #0..7] before the cold call.
+  //     That is no proof the saved words are private: a 16-byte stack
+  //     aggregate may leave its first eight bytes unwritten (F-02) and carry
+  //     a saved register's value above them (PR #10016 review threads
+  //     4837077589 and 4838360609). The call stays open in every variant, as
+  //     do a byte store to [sp] (7c) and an escaped stack pointer (7d, 7e).
   {
     const uint32_t prog[] = {
         0xD10103FFu,                        // 0: sub sp, sp, #64
@@ -2674,19 +2676,10 @@ static void test_sp_escape_select_and_cold_noreturn_saves() {
         enc_ret(),                          // 9: ret
         enc_bl(16),                         // 10: cold: bl cold_noreturn
     };
-    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
       Built b;
       build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
-      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
-    }
-    // Swift: X20 is swift_self, an incoming argument rather than a proven
-    // callee-saved value, so its spill at [sp, #24] is an ordinary store. A
-    // stack struct may leave its first eight bytes as padding (F-02), so an
-    // unwritten [sp, #0..7] does not rule it out and the call stays open.
-    {
-      Built b;
-      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true,
-                    Arm64AbiVariant::DARWIN_SWIFT_ARM64);
       CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
     }
     // 7c. A one-byte write at [sp, #0] on the cold path may start the stack arguments.
