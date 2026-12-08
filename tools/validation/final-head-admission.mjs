@@ -174,7 +174,7 @@ function checkRunId(check) {
 function workflowInvocationScope(run, suiteChecks) {
   // The workflow-run list does not expose pull_request.action. A workflow ID
   // or the default display_title (which is user-controlled) is not role proof.
-  if (run?.event !== 'pull_request' || run.path !== '.github/workflows/pr-fast-gate.yml') return null;
+  if (run?.event !== 'pull_request' || !['.github/workflows/pr-fast-gate.yml', '.github/workflows/test-registry.yml'].includes(run.path)) return null;
   const prs = run.pull_requests;
   if (!Array.isArray(prs) || prs.length !== 1) return null;
   const pr = prs[0];
@@ -198,13 +198,15 @@ function workflowInvocationScope(run, suiteChecks) {
   const legacyCode = legacy.some(check => check.status === 'completed'
     && ['success', 'failure', 'timed_out'].includes(check.conclusion));
   if ((codeMarker && metadataMarker) || ((codeMarker || metadataMarker) && legacy.length)) return null;
-  const role = codeMarker || legacyCode ? 'substantive' : metadataMarker ? 'metadata' : null;
+  // Test registry has no metadata-only PR trigger; all of its PR events repeat the same lanes.
+  const role = run.path === '.github/workflows/test-registry.yml' ? 'substantive'
+    : codeMarker || legacyCode ? 'substantive' : metadataMarker ? 'metadata' : null;
   if (!role) return null;
   // Keep different bases, PRs, source refs, repositories, and roles separate,
   // even when they happen to share an exact source SHA and workflow definition.
   const key = JSON.stringify([workflow, run.path, run.event, number, headRepo,
-    pr.head.ref, pr.head.sha, baseRepo, pr.base.ref, pr.base.sha, role]);
-  return { key, invocation, generation, attempt, role };
+    pr.head.ref, pr.head.sha, baseRepo, pr.base.ref, pr.base.sha]);
+  return { key, invocation, generation, attempt, role, path: run.path };
 }
 
 function skippedWithoutExecution(check) {
@@ -222,8 +224,9 @@ function retainOlderUnexecutedBlocker(check, role) {
   return true;
 }
 
-// Check suites remain independent unless their full workflow invocation scope
-// (including role) is proven equivalent. Use run_number/run_attempt across
+// Check suites remain independent unless their full job obligation and PR invocation
+// scope are proven equivalent. Only fast runs the same checks on both event roles.
+// Use run_number/run_attempt across
 // suites, never check-run ID magnitude. Unknown evidence is kept fail-closed.
 export function latestCheckRuns(checkRuns = [], { workflowRunBySuite = null } = {}) {
   const suiteChecks = new Map();
@@ -265,7 +268,11 @@ export function latestCheckRuns(checkRuns = [], { workflowRunBySuite = null } = 
         && retainOlderUnexecutedBlocker(check, entry.scope?.role)));
     }
     if (!entry.scope) { unordered.push(...newest); continue; }
-    const key = JSON.stringify([entry.scope.key, entry.name]);
+    // The fast job actually executes on both metadata and substantive events;
+    // all other jobs retain independent role obligations. Skips never erase failures.
+    const role = entry.scope.path === '.github/workflows/pr-fast-gate.yml' && entry.name === 'fast'
+      ? 'always-executed-fast' : entry.scope.role;
+    const key = JSON.stringify([entry.scope.key, role, entry.name]);
     const group = groups.get(key) ?? [];
     group.push({ ...entry.scope, records: newest });
     groups.set(key, group);
@@ -578,7 +585,14 @@ async function readCiEvidence(github, { owner, repo, headSha }) {
   });
   if (!Array.isArray(statuses)) throw new Error('final-head-admission-statuses-malformed');
   const checkRuns = await listAllCheckRuns(github, { owner, repo, ref: headSha });
-  const workflowRunBySuite = await listWorkflowRunsBySuite(github, { owner, repo, headSha });
+  let workflowRunBySuite = null;
+  try {
+    workflowRunBySuite = await listWorkflowRunsBySuite(github, { owner, repo, headSha });
+  } catch (error) {
+    // Optional provenance is needed only to supersede independent suites.
+    // Discard it in full on any read error; authoritative checks/statuses still apply.
+    console.warn('final-head-admission-workflow-provenance-unavailable', String(error?.message ?? error));
+  }
   return { statuses, checkRuns, workflowRunBySuite };
 }
 

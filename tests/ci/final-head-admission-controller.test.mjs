@@ -596,3 +596,40 @@ test('workflow role marker names are distinct and event-derived without changing
   assert.ok(yaml.includes("'registry current-source WASM (substantive)'"));
   assert.match(yaml,/^  fast:\s*$/m);
 });
+
+
+test('executed fast can recover after metadata edit without retiring substantive code checks', () => {
+  const runs=[roleCheck(101,'substantive',90),roleCheck(102,'metadata',20),
+    check('fast',{suite:101,id:99,conclusion:'failure'}),check('fast',{suite:102,id:21}),
+    check('Run C++20 native unit tests',{suite:11})];
+  const workflowRunBySuite=new Map([[101,invocation(101,1)],[102,invocation(102,2)]]);
+  assert.equal(evaluate({checkRuns:runs,workflowRunBySuite}).state,'success');
+  const old=check('registry pr-fast (1/4)',{suite:101,conclusion:'failure'});
+  const skipped=check(old.name,{suite:102,conclusion:'skipped'});
+  assert.equal(evaluate({checkRuns:[...runs,old,skipped],workflowRunBySuite}).state,'failure');
+  for (const conclusion of ['skipped','neutral']) {
+    const changed=runs.map(c=>c.id===21?{...c,conclusion}:c);
+    assert.equal(evaluate({checkRuns:changed,workflowRunBySuite}).state,'failure');
+  }
+});
+test('test registry substantive PR rerun retires cancelled shard only in identical scope', () => {
+  const name='registry pr-full (1/4)';
+  const old=check(name,{suite:101,id:99,conclusion:'cancelled'});
+  const newer=check(name,{suite:102,id:21});
+  const registry=(suite,generation,opts={})=>({...invocation(suite,generation,opts),path:'.github/workflows/test-registry.yml'});
+  const runs=[...greenChecks(),old,newer];
+  for(const [opts,state] of [[{},'success'],[{base:'release'},'failure'],[{number:43},'failure']]) {
+    const workflowRunBySuite=new Map([[101,registry(101,1)],[102,registry(102,2,opts)]]);
+    assert.equal(evaluate({checkRuns:runs,workflowRunBySuite}).state,state);
+  }
+});
+test('optional provenance outage falls back to independent checks, never hides blockers', async () => {
+  for(const state of ['success','failure','pending']) {
+    const checks=greenChecks();
+    if(state!=='success') checks.push(check('registry pr-full (1/4)',{suite:99,conclusion:'failure',status:state==='pending'?'in_progress':'completed'}));
+    const fake=fakeGithub({pr:openPr(),statusesSeq:[greenStatuses()],checksSeq:[checks]});
+    fake.github.rest.actions={listWorkflowRunsForRepo:async()=>{throw new Error('optional provenance unavailable');}};
+    await runTestController({github:fake.github,context:ctx('status',{sha:HEAD,context:REQUIRED_STATUS_CONTEXTS[0]}),core:quietCore});
+    assert.deepEqual(fake.published.map(item=>item.state),[state]);
+  }
+});
