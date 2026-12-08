@@ -1,0 +1,154 @@
+{
+ "id": "f_calls_abi_7@O1",
+ "function": "f_calls_abi_7",
+ "opt": "O1",
+ "category": "calls-abi",
+ "proto": {
+  "ret": "f64",
+  "params": [
+   "f64",
+   "f32",
+   "i32"
+  ],
+  "name": "f_calls_abi_7"
+ },
+ "decompileLoss": 2,
+ "diffKinds": [
+  "return-value"
+ ],
+ "originalSource": "#include <stdint.h>\n#include <stddef.h>\nextern double ext_d(double, int32_t);\nextern float ext_fl(float);\ndouble f_calls_abi_7(double x, float y, int32_t k) {\n  double r = ext_d(x * 2.0, k);\n  float q = ext_fl(y + 1.0f);\n  return r + (double)q - 0.5;\n}\n",
+ "status": "open-defect",
+ "source": "#include <stdint.h>\n#include <stddef.h>\nextern double ext_d(double, int32_t);\nextern float ext_fl(float);\ndouble f_calls_abi_7(double x, float y, int32_t k) {\n  double r = ext_d(x * 2.0, k);\n  return 0.5;\n}\n",
+ "sourceReduction": {
+  "from": 253,
+  "to": 207,
+  "candidatesTried": 9
+ },
+ "frozenDecompilation": "#include <stdint.h>\nint64_t f_calls_abi_7(uint64_t a1, uint64_t a2, uint64_t a3, double fa1)\n{\n    uint64_t v4;\n\n    v4 = sub_10800000(fa1 + fa1);\n    return v4;\n}\n",
+ "inputReduction": {
+  "reproduced": true,
+  "rounds": 5,
+  "start": 603.9375,
+  "end": 0.0,
+  "oracleRuns": 11
+ },
+ "minimized": true,
+ "inputs": {
+  "args": [
+   {
+    "type": "f64",
+    "reg": "v0",
+    "value": "0x0"
+   },
+   {
+    "type": "f32",
+    "reg": "v1",
+    "value": "0x0"
+   },
+   {
+    "type": "i32",
+    "reg": "x0",
+    "value": "0x0"
+   }
+  ],
+  "x": [
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x7e7153da6ad488bb",
+   "0x209cd176d6db2344"
+  ],
+  "v": [
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0"
+  ],
+  "nzcv": "0x0",
+  "arenaSeed": 104729,
+  "zeroArena": true
+ },
+ "expected": {
+  "term": "return",
+  "ret.v0": "0x3fe0000000000000",
+  "calls.count": "0x1",
+  "call0.target": "ext_d",
+  "call0.memory": "0x9c1bda7f8c872325",
+  "call0.arg.v0": "0x0",
+  "call0.arg.x0": "0x0",
+  "abi.callee_saved": "ok"
+ },
+ "actual": {
+  "term": "return",
+  "ret.v0": "0x4040b00000000000",
+  "calls.count": "0x1",
+  "call0.target": "ext_d",
+  "call0.memory": "0x9c1bda7f8c872325",
+  "call0.arg.v0": "0x0",
+  "call0.arg.x0": "0x0",
+  "abi.callee_saved": "ok"
+ },
+ "diffs": [
+  {
+   "kind": "return-value",
+   "key": "ret.v0",
+   "expected": "0x3fe0000000000000",
+   "actual": "0x4040b00000000000"
+  }
+ ],
+ "wasmSha256": "5c7d3c7abcedb70487e554e64d987eea12d978809c55054fd4c4c85cf27444bc"
+}
