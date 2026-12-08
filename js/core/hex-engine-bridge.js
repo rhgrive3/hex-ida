@@ -17,7 +17,6 @@ import {
   resetAllTelemetry,
 } from './wasm-telemetry.js';
 import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from './standard-c-headers.js';
-import { parseELF } from '../binary/elf.js';
 
 export {
   recordWasmCall,
@@ -1329,24 +1328,323 @@ function parseElf64SectionsAndSyms(fileBytes) {
   return info;
 }
 
-// Revalidate the exact byte view used by decompilation, not the loader's
-// discarded sparse buffer, symbol spelling, or a previous mutable image.
-// This also works after structured-clone into an engine worker. Use the
-// JS-only loader to avoid resetting the active WASM scratch/ABI context.
+// Self-contained AArch64 ELF64 PLT import verifier kept inside js/core/ so
+// portable closure and startup module graphs never pull in js/binary/elf.js.
+// Inspects only ELF64 headers, PT_LOAD/PT_DYNAMIC, DT_JMPREL (R_AARCH64_JUMP_SLOT),
+// PLT0/thunk instruction structure, and O(1) .dynsym/.dynstr lookups for PLT
+// entries (never scans .symtab/.eh_frame or sorts symbols). Revalidates the
+// current byte view on every call so in-place patches are detected immediately.
 function verifiedElfMathImports(bytes) {
   const imports = new Map();
   if (!(bytes instanceof Uint8Array) || bytes.length < 64 ||
       bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46 ||
       bytes[4] !== 2 || bytes[5] !== 1 || bytes[18] !== 183 || bytes[19] !== 0) return imports;
   try {
-    const image = parseELF(bytes, { _engine: 'js' });
-    for (const sym of image.symbols || []) {
-      if (sym?.source !== 'elf-plt-structure' || sym.stub !== true ||
-          sym.kind !== 'stub' || sym.defined !== true ||
-          typeof sym.address !== 'bigint' || typeof sym.name !== 'string') continue;
-      const name = sym.name.split('@')[0];
-      if (imports.has(sym.address) && imports.get(sym.address) !== name) imports.set(sym.address, null);
-      else imports.set(sym.address, name);
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const len = bytes.length;
+    const lenBig = BigInt(len);
+    const ePhoff = dv.getBigUint64(32, true);
+    const ePhentsize = dv.getUint16(54, true);
+    const ePhnum = dv.getUint16(56, true);
+    if (ePhentsize < 56 || ePhnum === 0 || ePhoff + BigInt(ePhentsize) * BigInt(ePhnum) > lenBig) {
+      return imports;
+    }
+
+    const PT_LOAD = 1;
+    const PT_DYNAMIC = 2;
+    const DT_NULL = 0n;
+    const DT_PLTRELSZ = 2n;
+    const DT_PLTGOT = 3n;
+    const DT_HASH = 4n;
+    const DT_STRTAB = 5n;
+    const DT_SYMTAB = 6n;
+    const DT_RELA = 7n;
+    const DT_RELAENT = 9n;
+    const DT_STRSZ = 10n;
+    const DT_SYMENT = 11n;
+    const DT_PLTREL = 20n;
+    const DT_JMPREL = 23n;
+    const DT_SYMTABSZ = 39n;
+    const R_AARCH64_JUMP_SLOT = 1026;
+    const R_AARCH64_TLSDESC = 1031;
+    const AAELF64_PLT_RESOLVER_BYTES = 32n;
+    const AAELF64_PLT_THUNK_BYTES = 16n;
+    const AAELF64_PLT_RELA_BYTES = 24n;
+    const AAELF64_PLT_RESOLVER_SCAN_LIMIT_BYTES = 1n << 20n;
+    const AARCH64_STP_X16_X30_PRE = 0xa9bf7bf0;
+    const AARCH64_NOP = 0xd503201f;
+    const AARCH64_ADRP_MASK = 0x9f000000;
+    const AARCH64_ADRP = 0x90000000;
+    const AARCH64_LDR_X_UNSIGNED_MASK = 0xffc00000;
+    const AARCH64_LDR_X_UNSIGNED = 0xf9400000;
+    const AARCH64_ADD_X_IMM_MASK = 0xff800000;
+    const AARCH64_ADD_X_IMM = 0x91000000;
+    const AARCH64_BR_MASK = 0xfffffc1f;
+    const AARCH64_BR = 0xd61f0000;
+
+    const loads = [];
+    let dynPhdr = null;
+    for (let i = 0; i < ePhnum; i++) {
+      const p = Number(ePhoff) + i * ePhentsize;
+      const pType = dv.getUint32(p, true);
+      const pFlags = dv.getUint32(p + 4, true);
+      const pOffset = dv.getBigUint64(p + 8, true);
+      const pVaddr = dv.getBigUint64(p + 16, true);
+      const pFilesz = dv.getBigUint64(p + 32, true);
+      const pMemsz = dv.getBigUint64(p + 40, true);
+      if (pType === PT_LOAD) {
+        loads.push({
+          offset: pOffset,
+          vaddr: pVaddr,
+          filesz: pFilesz,
+          memsz: pMemsz,
+          execute: (pFlags & 1) !== 0,
+        });
+      } else if (pType === PT_DYNAMIC && !dynPhdr) {
+        dynPhdr = { offset: pOffset, filesz: pFilesz };
+      }
+    }
+    if (!dynPhdr || dynPhdr.filesz <= 0n || loads.length === 0) return imports;
+    if (dynPhdr.offset + dynPhdr.filesz > lenBig) return imports;
+
+    const mappedFileSpan = (va, size) => {
+      if (size <= 0n) return null;
+      const endVa = va + size;
+      if (endVa < va) return null;
+      let match = null;
+      for (let i = 0; i < loads.length; i++) {
+        const seg = loads[i];
+        if (seg.filesz <= 0n) continue;
+        if (va >= seg.vaddr && endVa <= seg.vaddr + seg.filesz) {
+          const fileStart = seg.offset + (va - seg.vaddr);
+          const fileEnd = fileStart + size;
+          if (fileEnd > lenBig || fileStart > BigInt(Number.MAX_SAFE_INTEGER) || fileEnd > BigInt(Number.MAX_SAFE_INTEGER)) {
+            return null;
+          }
+          if (match) return null;
+          match = { start: Number(fileStart), end: Number(fileEnd), seg };
+        }
+      }
+      return match;
+    };
+
+    const executableRange = (va, size) => {
+      if (size <= 0n) return false;
+      const endVa = va + size;
+      if (endVa < va) return false;
+      for (let i = 0; i < loads.length; i++) {
+        const seg = loads[i];
+        if (!seg.execute || seg.filesz <= 0n) continue;
+        if (va >= seg.vaddr && endVa <= seg.vaddr + seg.filesz) return true;
+      }
+      return false;
+    };
+
+    const dynStart = Number(dynPhdr.offset);
+    const dynEnd = Number(dynPhdr.offset + dynPhdr.filesz);
+    const tags = new Map();
+    let guard = 0;
+    for (let p = dynStart; p + 16 <= dynEnd && guard < 1_000_000; p += 16, guard++) {
+      const tag = dv.getBigInt64(p, true);
+      const val = dv.getBigUint64(p + 8, true);
+      if (tag === DT_NULL) break;
+      const prev = tags.get(tag);
+      if (prev === undefined) tags.set(tag, val);
+      else tags.set(tag, null); // non-singleton tag fails closed
+    }
+
+    const singleton = (tag) => {
+      const v = tags.get(tag);
+      return typeof v === 'bigint' ? v : null;
+    };
+
+    const dtPltgot = singleton(DT_PLTGOT);
+    const dtJmprel = singleton(DT_JMPREL);
+    const dtPltrelsz = singleton(DT_PLTRELSZ);
+    const dtPltrel = singleton(DT_PLTREL);
+    const dtRelaent = singleton(DT_RELAENT);
+    const dtSymtab = singleton(DT_SYMTAB);
+    const dtSyment = singleton(DT_SYMENT);
+    const dtStrtab = singleton(DT_STRTAB);
+    const dtStrsz = singleton(DT_STRSZ);
+    if (dtPltgot == null || dtJmprel == null || dtPltrelsz == null || dtPltrel !== DT_RELA) return imports;
+    if (dtRelaent != null && dtRelaent !== AAELF64_PLT_RELA_BYTES) return imports;
+    if (dtSyment != null && dtSyment !== 24n) return imports;
+    if (dtSymtab == null || dtStrtab == null) return imports;
+    if (dtPltrelsz <= 0n || dtPltrelsz % AAELF64_PLT_RELA_BYTES !== 0n) return imports;
+
+    const jmprelSpan = mappedFileSpan(dtJmprel, dtPltrelsz);
+    if (!jmprelSpan) return imports;
+
+    const relaCountBig = dtPltrelsz / AAELF64_PLT_RELA_BYTES;
+    if (relaCountBig <= 0n || relaCountBig > 1_000_000n) return imports;
+    const relaCount = Number(relaCountBig);
+
+    const jumpSlots = [];
+    const jumpEntries = [];
+    const jumpSlotSet = new Set();
+    for (let i = 0; i < relaCount; i++) {
+      const p = jmprelSpan.start + i * 24;
+      const rOffset = dv.getBigUint64(p, true);
+      const rInfo = dv.getBigUint64(p + 8, true);
+      const rType = Number(rInfo & 0xffffffffn);
+      if (rType === R_AARCH64_TLSDESC) continue;
+      if (rType !== R_AARCH64_JUMP_SLOT) return imports;
+      if (jumpSlotSet.has(rOffset)) return imports;
+      jumpSlotSet.add(rOffset);
+      jumpSlots.push(rOffset);
+      jumpEntries.push({ gotSlot: rOffset, symIndex: Number(rInfo >> 32n) });
+    }
+    if (jumpSlots.length === 0) return imports;
+
+    const decodeAdrpDelta = (word) => {
+      const immlo = BigInt((word >>> 29) & 0x3);
+      const immhi = BigInt((word >>> 5) & 0x7ffff);
+      let imm = (immhi << 2n) | immlo;
+      if ((imm & 0x100000n) !== 0n) imm -= 0x200000n;
+      return imm << 12n;
+    };
+
+    const decodePltTail = (address) => {
+      if (!executableRange(address, AAELF64_PLT_THUNK_BYTES)) return null;
+      const span = mappedFileSpan(address, AAELF64_PLT_THUNK_BYTES);
+      if (!span) return null;
+      const w0 = dv.getUint32(span.start, true);
+      const w1 = dv.getUint32(span.start + 4, true);
+      const w2 = dv.getUint32(span.start + 8, true);
+      const w3 = dv.getUint32(span.start + 12, true);
+      if (((w0 & AARCH64_ADRP_MASK) >>> 0) !== AARCH64_ADRP || (w0 & 0x1f) !== 16) return null;
+      if (((w1 & AARCH64_LDR_X_UNSIGNED_MASK) >>> 0) !== AARCH64_LDR_X_UNSIGNED ||
+          ((w1 >>> 5) & 0x1f) !== 16 || (w1 & 0x1f) !== 17) return null;
+      if (((w2 & AARCH64_ADD_X_IMM_MASK) >>> 0) !== AARCH64_ADD_X_IMM ||
+          ((w2 >>> 5) & 0x1f) !== 16 || (w2 & 0x1f) !== 16) return null;
+      if (((w3 & AARCH64_BR_MASK) >>> 0) !== AARCH64_BR || ((w3 >>> 5) & 0x1f) !== 17) return null;
+      const page = BigInt.asUintN(64, (address & ~0xfffn) + decodeAdrpDelta(w0));
+      const ldrOffset = BigInt((w1 >>> 10) & 0xfff) * 8n;
+      const shift = ((w2 >>> 22) & 1) === 1 ? 12n : 0n;
+      const addOffset = BigInt((w2 >>> 10) & 0xfff) << shift;
+      return {
+        gotSlot: BigInt.asUintN(64, page + ldrOffset),
+        addTarget: BigInt.asUintN(64, page + addOffset),
+      };
+    };
+
+    const decodePltResolver = (address) => {
+      if (!executableRange(address, AAELF64_PLT_RESOLVER_BYTES)) return null;
+      const span = mappedFileSpan(address, AAELF64_PLT_RESOLVER_BYTES);
+      if (!span || dv.getUint32(span.start, true) !== AARCH64_STP_X16_X30_PRE) return null;
+      if (dv.getUint32(span.start + 20, true) !== AARCH64_NOP ||
+          dv.getUint32(span.start + 24, true) !== AARCH64_NOP ||
+          dv.getUint32(span.start + 28, true) !== AARCH64_NOP) return null;
+      return decodePltTail(address + 4n);
+    };
+
+    const expectedBytes = AAELF64_PLT_RESOLVER_BYTES + AAELF64_PLT_THUNK_BYTES * BigInt(jumpSlots.length);
+    const structurallyMatches = (address) => {
+      if (!executableRange(address, expectedBytes) || !mappedFileSpan(address, expectedBytes)) return false;
+      const resolver = decodePltResolver(address);
+      if (!resolver || resolver.gotSlot !== dtPltgot + 16n ||
+          resolver.addTarget !== resolver.gotSlot || jumpSlotSet.has(resolver.gotSlot)) return false;
+      for (let i = 0; i < jumpSlots.length; i++) {
+        const thunkAddr = address + AAELF64_PLT_RESOLVER_BYTES + AAELF64_PLT_THUNK_BYTES * BigInt(i);
+        const thunk = decodePltTail(thunkAddr);
+        if (!thunk || thunk.gotSlot !== thunk.addTarget || thunk.gotSlot !== jumpSlots[i]) return false;
+      }
+      return true;
+    };
+
+    const execSegments = [];
+    let execFileBytes = 0n;
+    for (let i = 0; i < loads.length; i++) {
+      const seg = loads[i];
+      if (!seg.execute || seg.filesz < expectedBytes || seg.filesz > BigInt(Number.MAX_SAFE_INTEGER)) continue;
+      if (seg.offset > BigInt(Number.MAX_SAFE_INTEGER) || seg.offset + seg.filesz > lenBig) continue;
+      execSegments.push(seg);
+      execFileBytes += seg.filesz;
+    }
+
+    let resolverAddr = null;
+    if (execFileBytes > AAELF64_PLT_RESOLVER_SCAN_LIMIT_BYTES) {
+      let anchor = null;
+      for (let i = 0; i < jumpSlots.length; i++) {
+        const span = mappedFileSpan(jumpSlots[i], 8n);
+        if (!span) return imports;
+        const val = dv.getBigUint64(span.start, true);
+        if (anchor == null) anchor = val;
+        else if (val !== anchor) return imports;
+      }
+      if (anchor == null || anchor === 0n || (anchor & 3n) !== 0n) return imports;
+      if (structurallyMatches(anchor)) resolverAddr = anchor;
+    } else {
+      const needed = Number(expectedBytes);
+      let matched = null;
+      for (let s = 0; s < execSegments.length; s++) {
+        const seg = execSegments[s];
+        const firstDelta = (4n - (seg.vaddr & 3n)) & 3n;
+        const first = Number(seg.offset + firstDelta);
+        const fileEnd = Number(seg.offset + seg.filesz);
+        for (let p = first; p + needed <= fileEnd; p += 4) {
+          if (dv.getUint32(p, true) !== AARCH64_STP_X16_X30_PRE) continue;
+          const addr = seg.vaddr + BigInt(p - Number(seg.offset));
+          if (!structurallyMatches(addr)) continue;
+          if (matched != null && matched !== addr) return imports;
+          matched = addr;
+        }
+      }
+      resolverAddr = matched;
+    }
+    if (resolverAddr == null) return imports;
+
+    // Resolve .dynsym / .dynstr bounds without scanning all symbols.
+    const symHead = mappedFileSpan(dtSymtab, 24n);
+    if (!symHead) return imports;
+    const symSegEnd = Math.min(len, Number(symHead.seg.offset + symHead.seg.filesz));
+    let maxSyms = Math.floor((symSegEnd - symHead.start) / 24);
+
+    const dtSymtabsz = singleton(DT_SYMTABSZ);
+    if (dtSymtabsz != null && dtSymtabsz > 0n && dtSymtabsz <= BigInt(Number.MAX_SAFE_INTEGER)) {
+      maxSyms = Math.min(maxSyms, Math.floor(Number(dtSymtabsz) / 24));
+    }
+    const dtHash = singleton(DT_HASH);
+    if (dtHash != null) {
+      const hashSpan = mappedFileSpan(dtHash, 8n);
+      if (hashSpan) {
+        const nchain = dv.getUint32(hashSpan.start + 4, true);
+        if (nchain > 0) maxSyms = Math.min(maxSyms, nchain);
+      }
+    }
+
+    const strHead = mappedFileSpan(dtStrtab, 1n);
+    if (!strHead) return imports;
+    const strSegEnd = Math.min(len, Number(strHead.seg.offset + strHead.seg.filesz));
+    let strEnd = strSegEnd;
+    if (dtStrsz != null && dtStrsz > 0n && dtStrsz <= BigInt(Number.MAX_SAFE_INTEGER)) {
+      strEnd = Math.min(strEnd, strHead.start + Number(dtStrsz));
+    }
+
+    const readDynStr = (strOff) => {
+      const start = strHead.start + strOff;
+      if (start < strHead.start || start >= strEnd) return '';
+      let end = start;
+      const limit = Math.min(strEnd, start + 4096);
+      while (end < limit && bytes[end] !== 0) end++;
+      if (end === start) return '';
+      return textDecoder.decode(bytes.subarray(start, end));
+    };
+
+    for (let i = 0; i < jumpEntries.length; i++) {
+      const entry = jumpEntries[i];
+      if (!Number.isSafeInteger(entry.symIndex) || entry.symIndex <= 0 || entry.symIndex >= maxSyms) continue;
+      const symPos = symHead.start + entry.symIndex * 24;
+      if (symPos + 24 > symSegEnd) continue;
+      const stName = dv.getUint32(symPos, true);
+      const rawName = readDynStr(stName);
+      if (!rawName) continue;
+      const name = rawName.split('@')[0];
+      if (!name) continue;
+      const thunkAddr = resolverAddr + AAELF64_PLT_RESOLVER_BYTES + AAELF64_PLT_THUNK_BYTES * BigInt(i);
+      if (imports.has(thunkAddr) && imports.get(thunkAddr) !== name) imports.set(thunkAddr, null);
+      else imports.set(thunkAddr, name);
     }
   } catch {
     recordFallback('decompile:elf_import_evidence_unavailable');
