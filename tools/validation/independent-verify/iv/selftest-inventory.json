@@ -1,0 +1,28 @@
+{
+  "identity": [
+    "st_narrow",
+    "st_mem",
+    "st_call",
+    "st_hang"
+  ],
+  "mutants": [
+    "st_narrow:return-drop",
+    "st_narrow:width-change",
+    "st_narrow:signedness",
+    "st_mem:store-drop",
+    "st_mem:cond-invert",
+    "st_mem:loop-hang",
+    "st_call:eval-order",
+    "st_call:arg-misclassify",
+    "st_hang:loop-cond"
+  ],
+  "lifter": [
+    "ADDSUB_REG",
+    "BITFIELD",
+    "CSEL",
+    "LDST_REG",
+    "LDSTP",
+    "FP_DP2",
+    "FCVT_INT"
+  ]
+}

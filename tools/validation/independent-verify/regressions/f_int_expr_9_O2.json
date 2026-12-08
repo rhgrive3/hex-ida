@@ -1,0 +1,152 @@
+{
+ "id": "f_int_expr_9@O2",
+ "function": "f_int_expr_9",
+ "opt": "O2",
+ "category": "int-expr",
+ "proto": {
+  "ret": "u8",
+  "params": [
+   "u16",
+   "i32",
+   "i32",
+   "u32"
+  ],
+  "name": "f_int_expr_9"
+ },
+ "decompileLoss": 0,
+ "diffKinds": [
+  "return-value"
+ ],
+ "originalSource": "#include <stdint.h>\n#include <stddef.h>\nuint8_t f_int_expr_9(uint16_t a0, int32_t a1, int32_t a2, uint32_t a3) {\n  return ({ uint8_t _x = ((uint8_t)((uint32_t)((uint8_t)((uint32_t)((uint8_t)0x3u) << (((uint32_t)a2) & 7u))) * (uint32_t)((uint8_t)(((uint8_t)a2) ^ ((uint8_t)a1))))), _y = (((uint8_t)((uint32_t)((uint8_t)a1) << (((uint32_t)a0) & 7u))) >= ((uint8_t)~((uint8_t)a1)) ? ((uint8_t)((uint8_t)((uint8_t)a1) >> (((uint32_t)a0) & 7u))) : ((uint8_t)((uint8_t)((uint8_t)a3) >> (((uint32_t)a0) & 7u)))); _y == 0 ? _x : (uint8_t)(_x / _y); });\n}\n",
+ "status": "open-defect",
+ "source": "#include <stdint.h>\n#include <stddef.h>\nuint8_t f_int_expr_9(uint16_t a0, int32_t a1, int32_t a2, uint32_t a3) {\n  return ({ uint8_t _x = ((uint8_t)((uint32_t)((uint8_t)((uint32_t)((uint8_t)0x3u) << (((uint32_t)a2) & 7u))) * (uint32_t)((uint8_t)(((uint8_t)a2) ^ ((uint8_t)a1))))), _y = (((uint8_t)((uint32_t)((uint8_t)a1) << (((uint32_t)a0) & 7u))) >= ((uint8_t)~((uint8_t)a1)) ? ((uint8_t)((uint8_t)((uint8_t)a1) >> (((uint32_t)a0) & 7u))) : ((uint8_t)((uint8_t)((uint8_t)a3) >> (((uint32_t)a0) & 7u)))); _y == 0 ? _x : (uint8_t)(_x / _y); });\n}\n",
+ "sourceReduction": {
+  "from": 547,
+  "to": 547,
+  "candidatesTried": 0
+ },
+ "frozenDecompilation": "#include <stdint.h>\nuint32_t f_int_expr_9(uint64_t a1, uint32_t a2, uint32_t a3, uint32_t a4)\n{\n    uint32_t v1;\n    uint32_t v2;\n    uint32_t v15;\n    uint32_t v17;\n    uint32_t v19;\n    uint32_t t_52;\n\n    v2 = a1 & 7;\n    t_52 = (((a2 << (v2 & 31 & 31) & 255) - (uint32_t)~a2 & 0x80000000) != 0x0 ? 8 : 0) | ((a2 << (v2 & 31 & 31) & 255) - (uint32_t)~a2 == 0x0 ? 4 : 0) | ((a2 << (v2 & 31 & 31) & 255) >= (uint32_t)~a2 ? 2 : 0) | (((a2 << (v2 & 31 & 31) & 255 ^ (uint32_t)~a2) & (a2 << (v2 & 31 & 31) & 255 ^ (a2 << (v2 & 31 & 31) & 255) - (uint32_t)~a2) & 0x80000000) != 0x0 ? 1 : 0);\n    v15 = (3 << (a3 & 7 & 31 & 31)) * (a3 ^ a2);\n    v17 = (((uint32_t)(a2 << (v2 & 31 & 31) & 255) < (uint32_t)~a2 ? a4 : a2) & 255) >> (v2 & 31 & 31);\n    if (v17 == 0) {\n        v1 = v15;\n    } else {\n        v19 = v17 == 0x0 ? 0x0 : (v15 & 255) / v17;\n        v1 = v19;\n    }\n    return v1;\n}\n",
+ "inputReduction": {
+  "reproduced": true,
+  "rounds": 7,
+  "start": 562.625,
+  "end": 1.5,
+  "oracleRuns": 12
+ },
+ "minimized": true,
+ "inputs": {
+  "args": [
+   {
+    "type": "u16",
+    "reg": "x0",
+    "value": "0x0"
+   },
+   {
+    "type": "i32",
+    "reg": "x1",
+    "value": "0x80"
+   },
+   {
+    "type": "i32",
+    "reg": "x2",
+    "value": "0x0"
+   },
+   {
+    "type": "u32",
+    "reg": "x3",
+    "value": "0x0"
+   }
+  ],
+  "x": [
+   "0x0",
+   "0x80",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0xac16fb3eff772652",
+   "0x6cb4ae676c7b1bd7"
+  ],
+  "v": [
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0",
+   "0x0"
+  ],
+  "nzcv": "0x0",
+  "arenaSeed": 104740,
+  "zeroArena": true
+ },
+ "expected": {
+  "term": "return",
+  "ret.x0": "0x1",
+  "calls.count": "0x0",
+  "abi.callee_saved": "ok"
+ },
+ "actual": {
+  "term": "return",
+  "ret.x0": "0x80",
+  "calls.count": "0x0",
+  "abi.callee_saved": "ok"
+ },
+ "diffs": [
+  {
+   "kind": "return-value",
+   "key": "ret.x0",
+   "expected": "0x1",
+   "actual": "0x80"
+  }
+ ],
+ "wasmSha256": "5c7d3c7abcedb70487e554e64d987eea12d978809c55054fd4c4c85cf27444bc"
+}
