@@ -33,7 +33,6 @@ export const CLANG_CORPUS_ARGS = [
   '-fsyntax-only',
   '-x', 'c',
   '-std=gnu11',
-  '-w',
   '-Werror=int-conversion',
   '-Werror=return-type',
   '-Wno-implicit-function-declaration',

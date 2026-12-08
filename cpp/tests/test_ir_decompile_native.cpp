@@ -156,6 +156,7 @@ static bool resolve_double_g(void* user, uint64_t target, uint32_t /*call_inst_i
   out->arg_count = 1u;
   out->fixed_param_count = -1;
   out->args = &kDoubleDesc;
+  out->has_return = true;
   out->ret = kDoubleDesc;
   return true;
 }
@@ -1568,9 +1569,7 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
       0xA8C17BFDu,  // ldp x29, x30, [sp], #16
       enc_ret(),
   };
-  // Case 1: Undeclared. The opaque arm and the `mov x0,#1` arm are each a GP
-  // result on their own (`bl; ret`, `mov x0,#1; str x0,[x1]; ret`), so the
-  // join publishes a GP result too.
+  // Case 1: Undeclared (ExplicitRetBank::NONE) -> fail closed on opaque join.
   {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
@@ -1583,10 +1582,7 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     in.callee_name = resolve_tail_target;
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
-    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
-    CHECK(str_contains(res.text, res.text_len, "int64_t "));
-    CHECK(str_contains(res.text, res.text_len, "target("));
-    CHECK(str_contains(res.text, res.text_len, "return "));
+    CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
   }
   // Case 2: Explicit VOID -> succeeds as void with no return statement.
   {
@@ -1609,7 +1605,7 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     CHECK(str_contains(res.text, res.text_len, "target("));
     CHECK(!str_contains(res.text, res.text_len, "return "));
   }
-  // Case 3: Explicit GP ("int"): both arms forward a GP value.
+  // Case 3: Explicit GP ("int") is not proof of an opaque callee's return contract.
   {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
@@ -1625,9 +1621,8 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     in.user_ctx = &uctx;
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
-    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
-    CHECK(str_contains(res.text, res.text_len, "int f("));
-    CHECK(str_contains(res.text, res.text_len, "return "));
+    CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+    CHECK(!res.validate.ok);
   }
   // Case 4: Explicit FP ("double") on GP code -> declared_return_bank_mismatch rejects.
   {
@@ -2210,15 +2205,12 @@ static void test_zero_register_branch_prunes_opaque_return_arm() {
     in.callee_name = resolve_tail_target;
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
-    // A dynamic condition keeps the opaque arm; next to `mov x0,#1` it is
-    // still a GP result, as each arm is alone.
-    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
-    CHECK(str_contains(res.text, res.text_len, "int64_t "));
     if (must_emit) {
+      CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
       CHECK(str_contains(res.text, res.text_len, "return 1"));
       CHECK(!str_contains(res.text, res.text_len, "target("));
     } else {
-      CHECK(str_contains(res.text, res.text_len, "target("));
+      CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
     }
   };
   run(0xB400007Fu, true, true);   // cbz xzr, +12
@@ -2248,13 +2240,12 @@ static void test_local_movz_branch_prunes_opaque_return_arm() {
     in.callee_name = resolve_tail_target;
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
-    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
-    CHECK(str_contains(res.text, res.text_len, "int64_t "));
     if (must_emit) {
+      CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
       CHECK(str_contains(res.text, res.text_len, "return 1"));
       CHECK(!str_contains(res.text, res.text_len, "target("));
     } else {
-      CHECK(str_contains(res.text, res.text_len, "target("));
+      CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
     }
   };
   run(0x52800001u, 0x34000061u, true, true);   // MOVZ W1,#0; CBZ W1
@@ -2263,10 +2254,91 @@ static void test_local_movz_branch_prunes_opaque_return_arm() {
   run(0xD2C00021u, 0xB4000061u, false, true);  // same X1; CBZ X1
   run(0x52A00021u, 0xB6080061u, true, true);   // MOVZ W1,#1,LSL#16; TBZ X1,#33
   run(0xD2C00041u, 0xB7080061u, true, true);   // MOVZ X1,#2,LSL#32; TBNZ X1,#33
-  // Without a provably dead arm the join keeps the opaque call. Forwarding its
-  // X0 next to a `mov x0,#1` arm is a GP result, exactly as each arm alone.
   run(0x52800002u, 0x34000061u, true, false);  // W1 is not defined by MOVZ W2
   run(0x52800001u, 0x34000061u, true, false, true);  // another entry can bypass MOVZ
+}
+
+
+static void test_declared_return_multiword_int_func_vec_and_cgfloat() {
+  const uint32_t fp_fn[] = {
+      0x1E612800u,  // fadd d0, d0, d1
+      0xD65F03C0u,  // ret
+  };
+  auto run_with_ret = [&](const char* ret_ty) -> HexStatus {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::UserDecompileContext uctx{};
+    if (uctx.set_func("f", 1u, ret_ty, static_cast<uint32_t>(std::strlen(ret_ty))) != HEX_OK) return HEX_ERR_INVALID_ARG;
+    IrV2Inputs in{};
+    in.words = fp_fn;
+    in.word_count = 2u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.user_ctx = &uctx;
+    IrV2Result res{};
+    return decompile_arm64_ir_v2(out, scratch, in, &res);
+  };
+  // Multi-word C integer return on double-returning function MUST be rejected.
+  CHECK(run_with_ret("long int") == HEX_ERR_UNSUPPORTED);
+  CHECK(run_with_ret("unsigned long int") == HEX_ERR_UNSUPPORTED);
+  CHECK(run_with_ret("long long int") == HEX_ERR_UNSUPPORTED);
+  CHECK(run_with_ret("short int") == HEX_ERR_UNSUPPORTED);
+  // Function pointer (TypeKind::FUNC) and SIMD vector (TypeKind::VEC) MUST be rejected.
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    hex::decompiler::UserDecompileContext uctx{};
+    CHECK(uctx.set_func("f", 1u, nullptr, 0u) == HEX_OK);
+    std::memcpy(uctx.ret_type, "void (*)(int)", 14u);
+    uctx.ret_type_len = 13u;
+    IrV2Inputs in{};
+    in.words = fp_fn;
+    in.word_count = 2u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.user_ctx = &uctx;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(res.failed_stage == IRV2_VALIDATE);
+  }
+  CHECK(run_with_ret("float32x4_t") == HEX_ERR_UNSUPPORTED);
+  // Known Apple FP aliases (including leading/trailing C qualifiers) MUST match F64.
+  CHECK(run_with_ret("CGFloat") == HEX_OK);
+  CHECK(run_with_ret("const CGFloat") == HEX_OK);
+  CHECK(run_with_ret("CGFloat const") == HEX_OK);
+  CHECK(run_with_ret("const CFTimeInterval") == HEX_OK);
+  CHECK(run_with_ret("CFTimeInterval const") == HEX_OK);
+  CHECK(run_with_ret("const Float32") == HEX_ERR_UNSUPPORTED);
+  // Reverse direction: GP return annotated with known Apple FP alias MUST be rejected.
+  {
+    const uint32_t gp_fn[] = {
+        0x91000400u,  // add x0, x0, #1
+        0xD65F03C0u,  // ret
+    };
+    auto run_gp_with_ret = [&](const char* ret_ty) -> HexStatus {
+      hex::Arena out, scratch;
+      out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      hex::decompiler::UserDecompileContext uctx{};
+      if (uctx.set_func("g", 1u, ret_ty, static_cast<uint32_t>(std::strlen(ret_ty))) != HEX_OK) {
+        return HEX_ERR_INVALID_ARG;
+      }
+      IrV2Inputs in{};
+      in.words = gp_fn;
+      in.word_count = 2u;
+      in.base_addr = kBase;
+      in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+      in.user_ctx = &uctx;
+      IrV2Result res{};
+      return decompile_arm64_ir_v2(out, scratch, in, &res);
+    };
+    CHECK(run_gp_with_ret("CGFloat") == HEX_ERR_UNSUPPORTED);
+    CHECK(run_gp_with_ret("const CGFloat") == HEX_ERR_UNSUPPORTED);
+    CHECK(run_gp_with_ret("Float32") == HEX_ERR_UNSUPPORTED);
+    CHECK(run_gp_with_ret("Float64") == HEX_ERR_UNSUPPORTED);
+  }
 }
 
 int main() {
@@ -2306,6 +2378,7 @@ int main() {
   test_oom_1k_out_arena();
   test_determinism();
   test_known_noreturn_bl_cfg_termination();
+  test_declared_return_multiword_int_func_vec_and_cgfloat();
   std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   test_work_budget_stages_and_equivalence();
   return 0;

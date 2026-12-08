@@ -367,7 +367,7 @@ function buildVectorSpecs() {
     { args: [i32(), f32(), ptr('const char *'), f64(), u64(), f16(), i16()] },
   );
   addArgs(
-    'basic-scalar/wide-int128-even-gp-align',
+    'basic-scalar/wide-int128-gp-align',
     'basic-scalar',
     '128-bit integer skips odd x1 and allocates even-aligned pair x2..x3',
     { args: [i64(), i128(), i32()] },
@@ -755,7 +755,7 @@ function buildVectorSpecs() {
     { args: [struct16B(8)] },
   );
   addArgs(
-    'non-hfa-aggregate/arg-16b-align16-even-gpr',
+    'non-hfa-aggregate/arg-16b-align16-gpr',
     'non-hfa-aggregate',
     '16B-aligned 16B aggregate after x0 skips x1 and allocates x2..x3',
     { args: [i64(), struct16B(16), i64()] },

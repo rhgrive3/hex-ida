@@ -149,6 +149,7 @@ static void test_unprototyped_float32_direct_call() {
   const uint32_t words[] = {
       0xbd400000u,  // ldr s0, [x0]
       0x94000040u,  // bl +0x100
+      0x91000400u,  // add x0, x0, #1 (establishes GP return; separates BUG-3 ambiguity)
       0xd65f03c0u,  // ret
   };
   hex::Arena out_arena;
@@ -158,7 +159,7 @@ static void test_unprototyped_float32_direct_call() {
 
   IrV2Inputs in{};
   in.words = words;
-  in.word_count = 3u;
+  in.word_count = 4u;
   in.base_addr = 0x100300ULL;
   in.name = "caller_f32";
   in.name_len = 10u;
