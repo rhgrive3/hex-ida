@@ -1035,15 +1035,12 @@ export function buildInitialLandingCard(app, router, { onDismiss = null } = {}) 
   if (isTruncatedWithoutFunctions(app)) goalsWrap.append(buildTruncatedGoalWarning());
   const goalBar = h('div', 'ui-goal-suggestions');
   for (const preset of [
-    { label: text('HP・体力', 'HP / health'), query: text('HPを書き換える処理', 'where HP is written') },
-    { label: text('攻撃力', 'Attack power'), query: text('攻撃力を決める・書き換える処理', 'where attack power is calculated or written') },
-    { label: text('所持金・コイン', 'Money / coins'), query: text('所持金・コインを増減する処理', 'where money or coins are changed') },
-    { label: text('通信・API', 'Network / API'), query: text('通信している場所', 'network') },
+    { id: 'hp', label: text('HP・体力', 'HP / health'), query: text('HPを書き換える処理', 'where HP is written') },
+    { id: 'attack', label: text('攻撃力', 'Attack power'), query: text('攻撃力を決める・書き換える処理', 'where attack power is calculated or written') },
+    { id: 'money', label: text('所持金・コイン', 'Money / coins'), query: text('所持金・コインを増減する処理', 'where money or coins are changed') },
+    { id: 'network', label: text('通信・API', 'Network / API'), query: text('通信している場所', 'network') },
   ]) {
-    goalBar.append(uiButton(preset.label, {
-      cls: 'ui-suggestion ui-quickstart-goal-btn',
-      onClick: () => runInvestigation(app, preset.query),
-    }));
+    goalBar.append(goalPresetButton(preset, 'ui-suggestion ui-quickstart-goal-btn', () => runInvestigation(app, preset)));
   }
   goalBar.append(uiButton(text('アプリ全体を解析', 'Full overview'), {
     cls: 'ui-primary-action ui-quickstart-overview-btn',
@@ -1175,15 +1172,32 @@ function recentQueriesKey(app) {
 function recentQueries(app) {
   try {
     const parsed = JSON.parse(sessionStorage.getItem(recentQueriesKey(app)) || '[]');
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed)
+      ? parsed.map(normalizeInvestigation).filter((item) => item.query)
+      : [];
   } catch { return []; }
 }
 
+function normalizeInvestigation(input) {
+  return {
+    query: String(typeof input === 'string' ? input : (input?.query || '')).trim(),
+    id: typeof input?.id === 'string' ? input.id : undefined,
+  };
+}
+
 function rememberQuery(query, app) {
-  const q = String(query || '').trim();
-  if (!q) return;
-  const next = [q, ...recentQueries(app).filter((x) => x !== q)].slice(0, 6);
+  const investigation = normalizeInvestigation(query);
+  if (!investigation.query) return;
+  const dedupKey = (item) => `${item.id ?? ''}\0${item.query}`;
+  const key = dedupKey(investigation);
+  const next = [investigation, ...recentQueries(app).filter((item) => dedupKey(item) !== key)].slice(0, 6);
   try { sessionStorage.setItem(recentQueriesKey(app), JSON.stringify(next)); } catch { recordFallback('product-base:catch_L1043'); }
+}
+
+function goalPresetButton(preset, cls, onClick) {
+  const el = uiButton(preset.label || preset.query, { cls, onClick });
+  el.dataset.goalPreset = preset.id;
+  return el;
 }
 
 /*
@@ -1195,7 +1209,8 @@ function runInvestigation(app, query) {
   if (!guardGoalAction(app)) return null;
   return requireFile(app, () => {
     try {
-      const compiled = compileGoal(String(query || '').trim());
+      const investigation = normalizeInvestigation(query);
+      const compiled = compileGoal(investigation.query, { presetId: investigation.id });
       const goal = compiled?.goal;
       if (!goal) {
         const missing = Array.isArray(compiled?.missing) && compiled.missing.length ? ' ' + compiled.missing.join(' / ') : '';
@@ -1212,7 +1227,7 @@ function runInvestigation(app, query) {
   });
 }
 
-function renderInvestigate(app, router, route = null, routeContext = {}) {
+export function renderInvestigate(app, router, route = null, routeContext = {}) {
   const s = screen(text('調査', 'Investigate'), {
     id: 'investigate',
     subtitle: text('処理や値の説明から、候補関数を順位付けします。',
@@ -1222,42 +1237,63 @@ function renderInvestigate(app, router, route = null, routeContext = {}) {
   const form = h('form', 'ui-goal-form');
   const input = h('input', 'ui-command-input');
   input.type = 'search';
-  input.placeholder = text('例: 戦闘終了時に経験値が増える場所', 'e.g. where experience increases after a battle');
+  input.placeholder = text('例: 経験値が増える場所、または「名前」', 'e.g. where experience increases, or “name in quotes”');
   input.autocomplete = 'off'; input.autocapitalize = 'off'; input.spellcheck = false;
   const submit = uiButton(text('調べる', 'Investigate'), { cls: 'ui-primary-action' });
   submit.type = 'submit';
   form.append(input, submit);
+  let activePreset = null;
+  const setInvestigationInput = (value, preset = null) => {
+    input.value = value;
+    activePreset = preset && preset.id ? { id: preset.id, query: String(preset.query || value).trim() } : null;
+  };
+  input.addEventListener('input', () => {
+    if (activePreset && input.value.trim() !== activePreset.query) activePreset = null;
+  });
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     const q = input.value.trim();
     if (!q) { input.focus(); return; }
-    rememberQuery(q, app);
-    runInvestigation(app, q);
+    const submission = activePreset && q === activePreset.query ? activePreset : q;
+    rememberQuery(submission, app);
+    runInvestigation(app, submission);
   });
   hero.body.append(form);
+  const selectPreset = (preset) => {
+    setInvestigationInput(preset.query, preset);
+    rememberQuery(preset, app);
+    runInvestigation(app, preset);
+  };
+  const presetLabels = new Map();
   const suggestions = h('div', 'ui-goal-suggestions');
-  for (const q of [
-    text('経験値が増える場所', 'where experience increases'),
-    text('通信している場所', 'network'),
-    text('ガチャの結果を決める処理', 'where gacha results are decided'),
-  ]) suggestions.append(uiButton(q, { cls: 'ui-suggestion', onClick: () => { input.value = q; rememberQuery(q, app); runInvestigation(app, q); } }));
+  for (const preset of [
+    { id: 'level', query: text('経験値が増える場所', 'where experience increases') },
+    { id: 'network', query: text('通信している場所', 'network') },
+    { id: 'gacha', query: text('ガチャの結果を決める処理', 'where gacha results are decided') },
+  ]) {
+    presetLabels.set(preset.id, preset.label || preset.query);
+    suggestions.append(goalPresetButton(preset, 'ui-suggestion', () => selectPreset(preset)));
+  }
   const commonGoals = h('div', 'ui-goal-suggestions ui-purpose-presets');
-for (const preset of [
-  { label:text('HP・体力', 'HP / health'), query:text('HPを書き換える処理', 'where HP is written') },
-  { label:text('攻撃力', 'Attack power'), query:text('攻撃力を決める・書き換える処理', 'where attack power is calculated or written') },
-  { label:text('ダメージ計算', 'Damage calculation'), query:text('ダメージを計算して適用する処理', 'where damage is calculated and applied') },
-  { label:text('所持金・コイン', 'Money / coins'), query:text('所持金・コインを増減する処理', 'where money or coins are changed') },
-  { label:text('アイテム・所持品', 'Items / inventory'), query:text('アイテム・所持品を増減する処理', 'where inventory items are changed') },
-  { label:text('広告・課金', 'Ads / IAP'), query:text('広告表示や課金・購入を判定する処理', 'where ads or in-app purchases are checked') },
-  { label:text('無敵・クールダウン', 'Invincible / Cooldown'), query:text('無敵やクールダウン・移動速度を決める処理', 'where invincibility, cooldown, or speed is controlled') },
-]) {
-  commonGoals.append(uiButton(preset.label, {
-    cls:'ui-suggestion ui-purpose-chip',
-    onClick:() => { input.value = preset.query; rememberQuery(preset.query, app); runInvestigation(app, preset.query); },
-  }));
-}
-if (isTruncatedWithoutFunctions(app)) hero.body.append(buildTruncatedGoalWarning());
-hero.body.append(suggestions, sectionTitle(text('よく使う調査', 'Common searches')), commonGoals);
+  for (const preset of [
+    { id: 'hp', label: text('HP・体力', 'HP / health'), query: text('HPを書き換える処理', 'where HP is written') },
+    { id: 'attack', label: text('攻撃力', 'Attack power'), query: text('攻撃力を決める・書き換える処理', 'where attack power is calculated or written') },
+    { id: 'damage', label: text('ダメージ計算', 'Damage calculation'), query: text('ダメージを計算して適用する処理', 'where damage is calculated and applied') },
+    { id: 'money', label: text('所持金・コイン', 'Money / coins'), query: text('所持金・コインを増減する処理', 'where money or coins are changed') },
+    { id: 'battle-money', label: text('戦闘中のお金', 'Battle funds'), query: text('戦闘中のお金を増減する処理', 'where battle funds are changed') },
+    { id: 'item', label: text('アイテム・所持品', 'Items / inventory'), query: text('アイテム・所持品を増減する処理', 'where inventory items are changed') },
+    { id: 'score', label: text('スコア', 'Score'), query: text('スコアが増える処理', 'where score increases') },
+    { id: 'medal', label: text('メダル', 'Medals'), query: text('メダルの所持数が増える処理', 'where the medal count increases') },
+    { id: 'ads', label: text('広告', 'Ads'), query: text('広告表示を判定する処理', 'where ad display is checked') },
+    { id: 'purchase', label: text('アプリ内購入', 'In-app purchases'), query: text('アプリ内購入を確認する処理', 'where in-app purchases are checked') },
+    { id: 'cooldown', label: text('クールダウン', 'Cooldown'), query: text('クールダウンを判定する処理', 'where cooldown is checked') },
+    { id: 'speed', label: text('移動速度', 'Movement speed'), query: text('移動速度を設定する処理', 'where movement speed is set') },
+  ]) {
+    presetLabels.set(preset.id, preset.label || preset.query);
+    commonGoals.append(goalPresetButton(preset, 'ui-suggestion ui-purpose-chip', () => selectPreset(preset)));
+  }
+  if (isTruncatedWithoutFunctions(app)) hero.body.append(buildTruncatedGoalWarning());
+  hero.body.append(suggestions, sectionTitle(text('よく使う調査', 'Common searches')), commonGoals);
 let disposed = false;
 if (!app.store?.get?.('fileInfo')) {
   s.body.append(emptyState(
@@ -1345,7 +1381,7 @@ if (app.store?.get?.('fileInfo')) {
 
   const initialQuery = route?.query?.get?.('q') || '';
   if (initialQuery) {
-    input.value = initialQuery;
+    setInvestigationInput(initialQuery, null);
     if (app.store?.get?.('fileInfo')) {
       rememberQuery(initialQuery, app);
       queueMicrotask(() => { if (!disposed) runInvestigation(app, initialQuery); });
@@ -1355,7 +1391,18 @@ if (app.store?.get?.('fileInfo')) {
   if (recent.length) {
     s.body.append(sectionTitle(text('最近の調査', 'Recent investigations')));
     const list = h('div', 'ui-list');
-    for (const q of recent) list.append(listRow({ title: q, onClick: () => { input.value = q; runInvestigation(app, q); } }));
+    for (const item of recent) {
+      const kindLabel = item.id
+        ? (presetLabels.get(item.id) ? `${text('プリセット', 'Preset')}: ${presetLabels.get(item.id)}` : text('プリセット', 'Preset'))
+        : text('自由入力', 'Free text');
+      const row = listRow({
+        title: item.query,
+        meta: kindLabel,
+        onClick: () => { setInvestigationInput(item.query, item.id ? item : null); runInvestigation(app, item); },
+      });
+      row.setAttribute('aria-label', `${item.query} (${kindLabel})`);
+      list.append(row);
+    }
     s.body.append(list);
   }
   return { root: s.root, focus: () => input.focus(), dispose: () => { disposed = true; missionSection?._cleanupMission?.(); } };

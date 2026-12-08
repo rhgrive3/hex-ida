@@ -6,8 +6,12 @@ on:
       - main
     paths:
       - 'cpp/**'
+      - 'third_party/**'
       - 'wasm/**'
       - 'scripts/run-cpp-native-tests.mjs'
+      - 'tools/ci/compiler-cache.mjs'
+      - 'tools/ci/toolchains/**'
+      - '.github/workflows/toolchain-image.yml'
       - '.github/workflows/cpp-native-tests.yml'
       - 'package.json'
       - 'package-lock.json'
@@ -29,32 +33,46 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  packages: read
 
 concurrency:
-  group: cpp-native-tests-${{ github.ref }}
-  cancel-in-progress: true
+  # Every main push and manual run owns a distinct group; pending runs cannot
+  # be replaced by later pushes or dispatches. PRs retain latest-head coalescing.
+  group: cpp-native-tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   cpp-native-tests:
     name: Run C++20 native unit tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
-      - name: Detect C++ changes
+      - name: Assert exact target SHA and detect C++ changes
         id: changes
         env:
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           if [ "${{ github.event_name }}" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          changed="$(git diff --name-only "$BASE_SHA" HEAD)"
-          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|wasm/|scripts/run-cpp-native-tests\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)'; then
+          changed="$(mktemp)"
+          trap 'rm -f "$changed"' EXIT
+          git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$changed"
+          if grep -zE '^(cpp/|third_party/|wasm/|scripts/run-cpp-native-tests\.mjs$|tools/ci/compiler-cache\.mjs$|tools/ci/toolchains/|\.github/workflows/toolchain-image\.yml$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)' < "$changed" >/dev/null; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
+            result=$?
+            if [ "$result" -ne 1 ]; then exit "$result"; fi
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "No C++ input changed in this PR; native tests skipped (check reports success)."
           fi
@@ -64,77 +82,150 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install clang++
+      - name: Select verified production toolchain
         if: steps.changes.outputs.run == 'true'
-        run: |
-          if ! command -v clang++ >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq clang
-          fi
-          clang++ --version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci/toolchains/select-production.sh
 
-      - name: Install required AArch64 differential oracle
-        if: steps.changes.outputs.run == 'true'
+      - name: Install clang++, ccache, and AArch64 differential oracle
+        if: steps.changes.outputs.run == 'true' && env.HEX_CI_TOOLCHAIN_PROVIDER != 'image'
         run: |
+          set -euo pipefail
+          pkgs=()
+          if ! command -v clang++-18 >/dev/null 2>&1; then pkgs+=(clang-18); fi
+          if ! dpkg-query -W -f='${Status}' libclang-rt-18-dev 2>/dev/null | grep -Fx 'install ok installed' >/dev/null; then pkgs+=(libclang-rt-18-dev); fi
+          if ! command -v ccache >/dev/null 2>&1; then pkgs+=(ccache); fi
           if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || ! command -v qemu-aarch64 >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+            pkgs+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user)
           fi
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
+          fi
+          clang++-18 --version
+          ccache --version
           aarch64-linux-gnu-gcc --version
           qemu-aarch64 --version
 
+      - name: Restore read-only native ccache (non-main-push)
+        if: steps.changes.outputs.run == 'true' && (github.event_name != 'push' || github.ref != 'refs/heads/main')
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hex-toolchain-work/native-ccache
+          key: hex-ccache-native-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          restore-keys: |
+            hex-ccache-native-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
+
+      - name: Restore & warm native ccache (main)
+        if: steps.changes.outputs.run == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/hex-toolchain-work/native-ccache
+          key: hex-ccache-native-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          restore-keys: |
+            hex-ccache-native-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
+
+      - name: Restore read-only sanitize ccache (PR)
+        if: steps.changes.outputs.run == 'true' && github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
+          key: hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          restore-keys: |
+            hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
+
       - name: Run C++ native test suite
+        id: native
         if: steps.changes.outputs.run == 'true'
-        run: npm run test:cpp-native
+        env:
+          CXX: clang++-18
+          HEX_CI_CCACHE: '1'
+          CCACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/native-ccache
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          bash tools/ci/toolchains/run-in-toolchain.sh npm run test:cpp-native
+
+      # On pull_request, run ASan + UBSan on the same runner as an independent
+      # step so we share checkout, clang-18, QEMU/AArch64 GCC, and ccache
+      # without paying a second runner allocation. On push to main, the
+      # dedicated `cpp-native-tests-sanitize` job below runs separately to
+      # preserve G-RED-FREEZE check names on main.
+      - name: Run C++ native test suite with ASan/UBSan (PR consolidated)
+        if: ${{ !cancelled() && steps.changes.outputs.run == 'true' && github.event_name == 'pull_request' && (steps.native.outcome == 'success' || steps.native.outcome == 'failure') }}
+        env:
+          CXX: clang++-18
+          HEX_CI_CCACHE: '1'
+          CCACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          bash tools/ci/toolchains/run-in-toolchain.sh node scripts/run-cpp-native-tests.mjs --sanitize
+          bash tools/ci/toolchains/run-in-toolchain.sh ccache --show-stats || true
 
   cpp-native-tests-sanitize:
     name: Run C++20 native unit tests (ASan + UBSan)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-
-      - name: Detect C++ changes
-        id: changes
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-        run: |
-          if [ "${{ github.event_name }}" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          changed="$(git diff --name-only "$BASE_SHA" HEAD)"
-          if printf '%s\n' "$changed" | grep -Eq '^(cpp/|wasm/|scripts/run-cpp-native-tests\.mjs$|\.github/workflows/cpp-native-tests\.yml$|package(-lock)?\.json$|tests/fixtures/|tests/scpa/fixtures/|tests/phase4/binary/fixtures/|tests/phase5/corpus/fixtures/|tests/phase12/integration/fixtures/|tests/phase12/rebuild/fixtures/|tests/stage2/fixtures/)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "No C++ input changed in this PR; native tests skipped (check reports success)."
-          fi
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
-        if: steps.changes.outputs.run == 'true'
         with:
           node-version: '22'
 
-      - name: Install clang++
-        if: steps.changes.outputs.run == 'true'
-        run: |
-          if ! command -v clang++ >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq clang
-          fi
-          clang++ --version
+      - name: Select verified production toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci/toolchains/select-production.sh
 
-      - name: Install required AArch64 differential oracle
-        if: steps.changes.outputs.run == 'true'
+      - name: Install clang++, ccache, and AArch64 differential oracle
+        if: env.HEX_CI_TOOLCHAIN_PROVIDER != 'image'
         run: |
+          set -euo pipefail
+          pkgs=()
+          if ! command -v clang++-18 >/dev/null 2>&1; then pkgs+=(clang-18); fi
+          if ! dpkg-query -W -f='${Status}' libclang-rt-18-dev 2>/dev/null | grep -Fx 'install ok installed' >/dev/null; then pkgs+=(libclang-rt-18-dev); fi
+          if ! command -v ccache >/dev/null 2>&1; then pkgs+=(ccache); fi
           if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || ! command -v qemu-aarch64 >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+            pkgs+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user)
           fi
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
+          fi
+          clang++-18 --version
+          ccache --version
           aarch64-linux-gnu-gcc --version
           qemu-aarch64 --version
 
+      - name: Restore read-only sanitize ccache (non-main-push)
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
+          key: hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          restore-keys: |
+            hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
+
+      - name: Restore & warm sanitize ccache (main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
+          key: hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
+          restore-keys: |
+            hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
+
       - name: Run C++ native test suite with ASan/UBSan
-        if: steps.changes.outputs.run == 'true'
-        run: node scripts/run-cpp-native-tests.mjs --sanitize
+        env:
+          CXX: clang++-18
+          HEX_CI_CCACHE: '1'
+          CCACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          bash tools/ci/toolchains/run-in-toolchain.sh node scripts/run-cpp-native-tests.mjs --sanitize
+          bash tools/ci/toolchains/run-in-toolchain.sh ccache --show-stats || true

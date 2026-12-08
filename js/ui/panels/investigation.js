@@ -10,7 +10,7 @@ import { showField } from './field-access.js';
 import { appendJevAlternativeAction } from '../jev-advisory.js';
 import { showPatchEditor } from '../../tools.js';
 import { notifyMission } from '../mission.js';
-import { pinpointMatchesAddress } from '../function-analysis-presentation.js';
+import { pinpointMatchesAddress, validatedLocationSiteAddresses } from '../function-analysis-presentation.js';
 
 function isAbort(error) { return error?.name === 'AbortError' || error?.code === 'ABORT_ERR'; }
 function functionLabel(app, address) {
@@ -35,6 +35,9 @@ const REASON_LABELS = {
   'caller-name':['呼び元の名前が一致', 'Caller name match'],
   'calls-match':['有力候補を呼ぶ', 'Calls a candidate'],
   'called-by-match':['有力候補から呼ばれる', 'Called by a candidate'],
+  'threshold-coefficient':['閾値表の係数から整数を計算（用途は未確認）', 'Computes an integer using a threshold-table coefficient (purpose unverified)'],
+  'threshold-input-return':['呼び出し後の結果レジスタが閾値表の検索キーになる（用途は未確認）', 'Result register after call feeds a threshold-table lookup (purpose unverified)'],
+  'increase-shape':['加算して書き戻す形（対象は未特定）', 'Adds and writes back (target not identified)'],
   'crypto-const':['暗号定数を参照', 'References crypto constant'],
   'size-penalty':['関数が大きい', 'Large function'],
   vendor:['外部ライブラリ', 'Vendor library'],
@@ -107,6 +110,15 @@ export function formatCandidateReason(reason) {
         ? pick(`値を比べる (${n}か所)`, `Comparisons (${n})`)
         : reasonLabel(code);
     }
+    case 'conditioned-state-check':
+      return pick('設定と対応する読み出しが分岐に使われる候補（用途未確認）',
+        'Candidate branch consumes a related state read (purpose unverified)');
+    case 'virtual-update':
+      return pick('同じ対象を読み直す更新の形（値の用途は未確認）',
+        'Read–update–reread pattern on the same receiver (purpose unverified)');
+    case 'partial-numeric':
+      return pick('開始位置からの限られた範囲で数値計算を観測（用途未確認）',
+        'Arithmetic observed in a bounded window (purpose unverified)');
     case 'numeric': {
       const ops = [d.mul, d.div, d.fmul, d.farith].map(Number).filter((x) => Number.isFinite(x) && x > 0).reduce((a, b) => a + b, 0);
       return ops > 0
@@ -187,8 +199,13 @@ export function describeStrongestAnswer(app, goal, pin, rankedCandidates = []) {
   );
   const topField = rawAddr == null ? fieldOf(pin?.top) : null;
   if (topField || isAddresslessLocationOrField) {
+    const locationOffset = !topField && pin?.top?.offset != null ? safeAddrHex(pin.top.offset) : '';
+    // className/identity can describe the accessor method, not the object being accessed.
+    const locationBase = pin?.top?.base ?? (pin?.top?.fromShape && pin.top.shape?.identityKnown ? pin.top.shape.identity : null);
+    const locationName = locationOffset ? [locationBase, locationOffset].filter(Boolean).join(' + ') : '';
     const title = pin?.top?.name
       || (topField ? fieldLabel(topField) : null)
+      || locationName
       || pin?.top?.field?.name
       || pin?.top?.label
       || goalLabel(goal);
@@ -356,15 +373,35 @@ export function appendCompleteness(body, result, { onContinue = null, app = null
     return true;
   });
   if (initialReasons.length > 0 && rawReasons.length === 0) return null;
-  const hasIncompleteDiscovery = rawReasons.some((r) => r.includes('function-discovery-incomplete') || r === 'functions-partial');
+  // Both consumers resume only the string cursor, not RTTI or other evidence.
+  // A completed string scan (including recorded unreadable intervals) cannot advance.
+  const strings = result?.context?.strings;
+  const canContinueStrings = strings != null
+    ? strings.complete !== true && strings.canContinue !== false
+    : rawReasons.some(r => r === 'strings-partial' || r === 'input-budget');
+  const canonicalStatus = strings?.complete === false && typeof strings.canContinue === 'boolean'
+    ? (strings.canContinue
+      ? pick('文字列のスキャンはここで一時停止しています。', 'String scanning is paused.')
+      : pick('この画面では文字列のスキャンを再開できません。', 'String scanning cannot be resumed from this view.'))
+    : '';
   const lead = rawReasons.length
-    ? ''
+    ? canonicalStatus
     : pick('一部のみ確認済みです。未走査の範囲にも候補がある可能性があります。', 'Partial scan. Unscanned areas may still contain matches.');
   const notice = statusNotice(rawReasons, {
     lead,
     actionLabel: pick('続きを調べる', 'Continue scanning'),
-    onAction: typeof onContinue === 'function' && (hasIncompleteDiscovery || rawReasons.length > 0) ? onContinue : null,
+    onAction: typeof onContinue === 'function' && canContinueStrings ? onContinue : null,
   });
+  body.append(notice);
+  return notice;
+}
+/* The shape-only lead sample is bounded on purpose. Disclose it, but as a
+   plain note: it does not make the confirmed-match scan partial, and no
+   further scanning can lift it, so there is nothing to continue. */
+export function appendLeadSampling(body, result) {
+  const sampling = result?.leadSampling ?? result?.ranked?.leadSampling ?? null;
+  if (!sampling?.capped) return null;
+  const notice = statusNotice([sampling.reason || 'increase-shapes-capped']);
   body.append(notice);
   return notice;
 }
@@ -393,11 +430,20 @@ function openAddress(app, sheet, address) {
   productRouter()?.navigate(`/code/${target.toString()}`);
 }
 
-/* A field answer (HP, attack, ...) has no single function; its useful next
-   step is every instruction that reads or writes the field. */
+function navigableAddress(value) {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) return null;
+  if (typeof value === 'string' && !/^(?:[0-9]+|0x[\da-f]+)$/i.test(value.trim())) return null;
+  if (!['bigint', 'number', 'string'].includes(typeof value)) return null;
+  const address = BigInt(value);
+  return address >= 0n ? address : null;
+}
+
+/* A field answer has no single function; links to accesses require a known offset. */
 function fieldOf(top) {
   const field = top?.field;
-  return field && top?.className && Number.isFinite(Number(field.offset)) ? { className:String(top.className), field } : null;
+  if (!field || !top?.className || field.physicalOffsetKnown === false || top.physicalOffsetKnown === false) return null;
+  const offset = navigableAddress(field.offset);
+  return offset != null ? { className:String(top.className), field } : null;
 }
 function fieldLabel(target) {
   return `${target.className}.${String(target.field.name || '').replace(/^_/, '') || '?'}`;
@@ -423,6 +469,8 @@ export function showCandidates(app, goal) {
     progress.done();
     if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
     const candidates = result.ranked?.candidates || [];
+    const functionCandidates = candidates.filter((candidate) => navigableAddress(candidate?.addr) != null);
+    const supportedCandidates = functionCandidates.filter((candidate) => !candidate.structuralOnly);
     appendCompleteness(host, result, {
       app,
       onContinue: async () => {
@@ -431,19 +479,15 @@ export function showCandidates(app, goal) {
         showCandidates(app, goal);
       },
     });
+    appendLeadSampling(host, result);
     const pin = result.pin;
-    recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates, pinpointResult: pin });
+    recordPinpointEvidence(app?.pinpointEvidence, { goal, query: goal?.text || goalLabel(goal) || '', epoch: initialGen ?? app?.backend?.gen ?? 0, candidates:supportedCandidates, pinpointResult: pin });
     const findCandidateByAddr = (targetAddr) => {
-      if (targetAddr == null) return null;
-      try {
-        const target = BigInt(targetAddr);
-        return candidates.find((c) => {
-          if (c?.addr == null) return false;
-          try { return BigInt(c.addr) === target; } catch { return false; }
-        }) || null;
-      } catch { return null; }
+      const target = navigableAddress(targetAddr);
+      return target == null ? null : functionCandidates.find((c) => navigableAddress(c.addr) === target) || null;
     };
     const openCandidateFunction = (targetAddr, candidate = null, tab = 'pseudocode') => {
+      targetAddr = navigableAddress(targetAddr);
       if (targetAddr == null) return;
       const resolvedCandidate = candidate || findCandidateByAddr(targetAddr);
       const matchedPin = pinpointMatchesAddress(pin, targetAddr) ? pin : null;
@@ -458,11 +502,29 @@ export function showCandidates(app, goal) {
       notifyMission();
       openFunction(app, sheet, targetAddr, tab);
     };
-    if (pin?.top && pin.verdict !== VERDICT.NONE) {
+    const top = pin?.top;
+    const directAddress = navigableAddress(top?.addr ?? top?.function ?? top?.address);
+    const strongest = top && pin.verdict !== VERDICT.NONE
+      ? describeStrongestAnswer(app, goal, pin, directAddress != null ? functionCandidates : [])
+      : null;
+    const answerField = strongest?.answerField ?? null;
+    const isLocation = pin?.kind === 'location' || top?.kind === 'location';
+    const locationAccess = isLocation
+      ? (Array.isArray(top?.functions)
+          ? top.functions.map(fn => navigableAddress(fn?.addr)).find(addr => addr != null) ?? null
+          : null)
+        ?? (validatedLocationSiteAddresses(top).map(navigableAddress).find(addr => addr != null) ?? null)
+      : null;
+    const jumpAddress = strongest && !answerField
+      ? (directAddress ?? locationAccess ?? navigableAddress(top.representativeAddr) ?? navigableAddress(top.examples?.[0]?.fnVa))
+      : null;
+    if (answerField || jumpAddress != null) {
       const answer = el('section', 'answer-summary');
-      answer.append(el('h3', null, pick('最も強い答え', 'Strongest answer')));
-      const strongest = describeStrongestAnswer(app, goal, pin, candidates);
-      const { address, title, addrText, strongestReason, answerField } = strongest;
+      answer.append(el('h3', null, answerField
+        ? pick('見つかったフィールド', 'Field result')
+        : isLocation ? pick('見つかったメモリ位置', 'Memory location result')
+        : pick('最も強い答え', 'Strongest answer')));
+      const { title, addrText, strongestReason } = strongest;
       const headingText = addrText && !title.includes(addrText) ? `${title} (${addrText})` : title;
       answer.append(el('div', 'fn-name', headingText));
       const hintParts = [verdictLabel(pin.verdict), strongestReason].filter(Boolean);
@@ -474,12 +536,10 @@ export function showCandidates(app, goal) {
         }));
         answer.append(fieldRow);
       }
-      const jumpAddress = address
-        ?? pin?.top?.representativeAddr
-        ?? pin?.top?.examples?.[0]?.fnVa
-        ?? candidates.find((c) => c?.addr != null)?.addr
-        ?? null;
       if (jumpAddress != null) {
+        if (isLocation) {
+          answer.append(el('div', 'hint', pick('アクセス関数: ', 'Access function: ') + functionLabel(app, jumpAddress) + ' (' + safeAddrHex(jumpAddress) + ')'));
+        }
         const quick = el('div', 'inv-actions-row');
         const pseudoBtn = el('button', 'btn sm', pick('疑似C', 'Pseudo-C'));
         pseudoBtn.type = 'button';
@@ -501,25 +561,30 @@ export function showCandidates(app, goal) {
     }
 
     appendJevAlternativeAction(app, goal, pin, host, controller.signal, {
-      rankedCandidates: result.ranked?.candidates || [],
+      rankedCandidates: supportedCandidates,
       onOpenFunction: (addr) => openCandidateFunction(addr, null, 'pseudocode'),
     });
 
-    if (!candidates.length) {
-      host.append(para(pick('条件に合う候補が見つかりませんでした。別の言い方や英単語で試してください。', 'No matching candidates found. Try different keywords.')));
+    if (!functionCandidates.length) {
+      if (answerField || jumpAddress == null) {
+        host.append(para(answerField
+          ? pick('関数候補一覧は0件です。フィールドのアクセス箇所は上の項目から調べられます。', 'There are no ranked function candidates. Use the field action above to inspect its accesses.')
+          : pick('開ける関数候補はまだありません。別の言い方や英単語で試してください。', 'No navigable function candidates yet. Try different keywords.')));
+      }
       return;
     }
-    host.append(el('div', 'sec-title', pick('候補一覧', 'Ranked candidates')));
+    host.append(el('div', 'sec-title', pick('関数候補一覧', 'Ranked function candidates')));
     const rows = list();
-    candidates.forEach((candidate, idx) => {
+    let semanticRank = 0;
+    functionCandidates.forEach((candidate) => {
       const reasons = formatCandidateReasons(candidate?.reasons, 2).join(' · ');
-      const rankTag = idx < 3 ? `#${idx + 1}` : '';
-      const hasAddr = candidate?.addr != null;
-      rows.append(tapRow(`${rankTag ? `${rankTag} ` : ''}${functionLabel(app, candidate?.addr)}`, {
-        sub:[safeAddrHex(candidate?.addr), reasons].filter(Boolean).join(' · '),
-        right:hasAddr ? '›' : '',
-        disabled:!hasAddr,
-        onTap:hasAddr ? () => openCandidateFunction(candidate.addr, candidate, 'pseudocode') : null,
+      if (!candidate.structuralOnly) semanticRank++;
+      const rankTag = candidate.structuralOnly
+        ? pick('構造候補', 'Structural lead') : semanticRank <= 3 ? `#${semanticRank}` : '';
+      rows.append(tapRow(`${rankTag ? `${rankTag} ` : ''}${functionLabel(app, candidate.addr)}`, {
+        sub:[safeAddrHex(candidate.addr), reasons].filter(Boolean).join(' · '),
+        right:'›',
+        onTap:() => openCandidateFunction(candidate.addr, candidate, 'pseudocode'),
       }));
     });
     host.append(rows);

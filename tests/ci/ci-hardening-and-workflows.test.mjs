@@ -1,0 +1,442 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { compilerCommand } from '../../tools/ci/compiler-cache.mjs';
+import { cacheableClangText } from '../../tools/ci/local-quality-cache.mjs';
+import { digestRecord, reuseDecision } from '../../tools/ci/cache-contract.mjs';
+import { observeProtectedRun } from '../../tools/ci/observe-protected-run.mjs';
+
+const hash = (s) => createHash('sha256').update(s).digest('hex');
+const H = (c) => c.repeat(64);
+const SHA = 'a'.repeat(40);
+
+test('compilerCommand fails closed when HEX_CI_CCACHE=1 lacks explicit absolute CCACHE_DIR', () => {
+  assert.throws(
+    () => compilerCommand('clang++-18', ['-c', 'a.cpp', '-o', 'a.o'], { HEX_CI_CCACHE: '1' }),
+    /explicit absolute CCACHE_DIR/,
+  );
+  assert.throws(
+    () => compilerCommand('clang++-18', ['-c', 'a.cpp', '-o', 'a.o'], { HEX_CI_CCACHE: '1', CCACHE_DIR: 'relative/cache' }),
+    /explicit absolute CCACHE_DIR/,
+  );
+  const ok = compilerCommand('clang++-18', ['-c', 'a.cpp', '-o', 'a.o'], { HEX_CI_CCACHE: '1', CCACHE_DIR: '/tmp/ccache' });
+  assert.equal(ok.command, 'ccache');
+  assert.equal(ok.env.CCACHE_DIR, '/tmp/ccache');
+});
+
+test('cacheableClangText blocks C digraphs, trigraphs, and file macros', () => {
+  assert.equal(cacheableClangText('int f(void) { return 42; }'), true);
+  assert.equal(cacheableClangText('%:include "/etc/passwd"\nint f(void){return 0;}'), false);
+  assert.equal(cacheableClangText('??=include "/etc/passwd"\nint f(void){return 0;}'), false);
+  assert.equal(cacheableClangText('const char *p = __FILE__;'), false);
+  assert.equal(cacheableClangText('const char *p = __BASE_FILE__;'), false);
+  assert.equal(cacheableClangText('%\\\n:include </etc/passwd>\nint f(void){return 0;}'), false);
+  assert.equal(cacheableClangText('_P\\\nragma("msg")'), false);
+});
+
+test('reuseDecision enforces minWaiverExpiryMs for time-dependent known-failing waivers', () => {
+  const evidence = {
+    schema: 'hex-ci-evidence-v1',
+    policyEpoch: '2026-12',
+    check: 'registry pr-fast',
+    inputDigest: H('1'),
+    toolchainDigest: H('2'),
+    policyDigest: H('3'),
+    testManifestDigest: H('4'),
+    complete: true,
+    result: 'PASS',
+    resultDigest: H('5'),
+    sourceHead: SHA,
+    producerRunId: 100,
+    producerAttempt: 1,
+    expiresAtMs: 5000,
+    passedTestIds: ['t1'],
+  };
+  const verifiedEvidenceDigest = digestRecord(hash, 'verification-receipt', evidence);
+  const baseExpected = {
+    cacheable: true,
+    closedInputs: true,
+    policyEpoch: '2026-12',
+    check: 'registry pr-fast',
+    inputDigest: H('1'),
+    toolchainDigest: H('2'),
+    policyDigest: H('3'),
+    testManifestDigest: H('4'),
+    targetHead: 'b'.repeat(40),
+    repository: 'rhgrive3/hex-ida',
+    workflowIdentity: '.github/workflows/pr-fast-gate.yml@' + SHA,
+    validUntilMs: 10000,
+    testIds: ['t1'],
+  };
+  const observedRun = {
+    trusted: true,
+    revoked: false,
+    status: 'completed',
+    conclusion: 'success',
+    runId: 100,
+    attempt: 1,
+    headSha: SHA,
+    verifiedResultDigest: H('5'),
+    verifiedEvidenceDigest,
+    repository: 'rhgrive3/hex-ida',
+    workflowIdentity: baseExpected.workflowIdentity,
+    completedAtMs: 1000,
+  };
+  assert.equal(reuseDecision({ expected: { ...baseExpected, minWaiverExpiryMs: 6000 }, evidence, observedRun, nowMs: 2000, hash }).reuse, true);
+  assert.equal(reuseDecision({ expected: { ...baseExpected, minWaiverExpiryMs: 4000 }, evidence, observedRun, nowMs: 2000, hash }).reuse, false);
+  assert.equal(reuseDecision({ expected: { ...baseExpected, minWaiverExpiryMs: 1500 }, evidence, observedRun, nowMs: 2000, hash }).reuse, false);
+});
+
+test('observeProtectedRun enforces optional jobName success and attempt time window', async () => {
+  const policy = {
+    repository: 'rhgrive3/hex-ida',
+    repositoryId: 42,
+    workflowId: 7,
+    workflowPath: '.github/workflows/decompiler-quality.yml',
+    workflowBlobSha: SHA,
+    artifactName: 'decompiler-quality-report',
+    jobName: 'G-RECOMPILE corpus quality gate',
+    revokedRunIds: [],
+  };
+  const receipt = { producerRunId: 500, producerAttempt: 2, artifactId: 900, sourceHead: SHA };
+  const makeApi = ({ jobConclusion = 'success', artCreated = '2026-12-07T10:05:00Z' } = {}) => async (p) => {
+    if (p.endsWith('/runs/500')) return { id: 500, run_attempt: 2, repository: { id: 42, full_name: policy.repository }, head_repository: { id: 42 }, workflow_id: 7, path: policy.workflowPath, event: 'push', head_branch: 'main', head_sha: SHA, status: 'completed', conclusion: 'success' };
+    if (p.endsWith('/attempts/2')) return { id: 500, run_attempt: 2, head_sha: SHA, status: 'completed', conclusion: 'success', run_started_at: '2026-12-07T10:00:00Z', updated_at: '2026-12-07T10:10:00Z' };
+    if (p.endsWith('/attempts/2/jobs?per_page=100')) return { total_count: 1, jobs: [{ name: policy.jobName, status: 'completed', conclusion: jobConclusion }] };
+    if (p.includes('/contents/')) return { type: 'file', path: policy.workflowPath, sha: SHA };
+    if (p.endsWith('/artifacts/900')) return { id: 900, expired: false, name: policy.artifactName, created_at: artCreated, workflow_run: { id: 500, head_sha: SHA }, digest: 'sha256:' + H('9') };
+    throw new Error('unexpected ' + p);
+  };
+  const nowMs = Date.parse('2026-12-07T10:20:00Z');
+  assert.ok(await observeProtectedRun({ api: makeApi(), policy, receipt, nowMs }));
+  assert.equal(await observeProtectedRun({ api: makeApi({ jobConclusion: 'skipped' }), policy, receipt, nowMs }), null);
+  // Artifact created during attempt 1 (before attempt 2 started) must be rejected
+  assert.equal(await observeProtectedRun({ api: makeApi({ artCreated: '2026-12-07T09:50:00Z' }), policy, receipt, nowMs }), null);
+});
+
+test('consolidated CI workflows preserve required checks, shadow separation, and CircleCI main deduplication', () => {
+  const read = (p) => fs.readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8');
+  const prFast = read('.github/workflows/pr-fast-gate.yml');
+  assert.match(prFast, /^\s{2}fast:/m);
+  assert.match(prFast, /^\s{2}registry-wasm:/m, 'one shared exact-head projection is required');
+  assert.match(prFast, /needs: registry-wasm/);
+  assert.match(prFast, /name: registry-current-source-wasm/);
+  assert.match(prFast, /Restore exact-head ephemeral registry projection/);
+  assert.match(prFast, /shard:\s*\[1,\s*2,\s*3\]/);
+  assert.equal((prFast.match(/node scripts\/build-wasm\.mjs/g) || []).length, 1);
+
+  const reg = read('.github/workflows/test-registry.yml');
+  assert.match(reg, /run-registry\.mjs --lane pr-full --shard 1\/1/);
+  assert.match(reg, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
+
+  const cpp = read('.github/workflows/cpp-native-tests.yml');
+  assert.match(cpp, /name:\s*Run C\+\+20 native unit tests\b/);
+  assert.match(cpp, /if:\s*github\.event_name != 'pull_request'/);
+  assert.match(cpp, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
+
+  const quality = read('.github/workflows/decompiler-quality.yml');
+  assert.doesNotMatch(quality, /HEX_CI_MEMO_CLANG:\s*'1'/);
+  assert.equal((quality.match(/HEX_CI_QUALITY_PROVENANCE:\s*'1'/g)||[]).length,2);
+  assert.doesNotMatch(quality,/gh run download/);
+  assert.match(quality,/git worktree add --detach "\$BASE_DIR" "\$BASE_SHA"/);
+  assert.match(quality,/--native-bin "\$BASE_BIN"/);
+  assert.match(quality,/--native-bin "\$HEAD_BIN"/);
+  assert.match(quality, /clang-18/);
+  assert.match(quality, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
+
+  const shadow = read('.github/workflows/ci-optimization-shadow.yml');
+  assert.doesNotMatch(shadow, /^\s{2}pull_request:/m, 'shadow CI must be separated from normal pull_request runs');
+
+  const circle = read('.circleci/config.yml');
+  assert.match(circle, /universal-platform-verify:[\s\S]*?circleci-impact\.sh pr-only/);
+  const universal = read('.github/workflows/universal-platform.yml');
+  for (const path of ['package-lock.json', '.circleci/config.yml', 'scripts/ci/circleci-impact.sh', 'package.json', 'js/binary/**']) {
+    assert.ok(universal.includes(`      - '${path}'`), `main handoff must cover ${path}`);
+  }
+  assert.ok(!universal.includes("      - 'docs/**'"));
+  assert.match(quality, /Restore & warm quality ccache \(main\)\n\s+if: github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/);
+});
+
+test('native impact detection reports true for early match in a large diff and false only for no match', () => {
+  const workflow = fs.readFileSync(new URL('../../.github/workflows/cpp-native-tests.yml', import.meta.url), 'utf8');
+  const start = workflow.indexOf('          set -euo pipefail', workflow.indexOf('id: changes'));
+  const end = workflow.indexOf('\n\n      - uses:', start);
+  assert.ok(start >= 0 && end > start);
+  const body = workflow.slice(start, end).replaceAll('${{ github.event_name }}', 'pull_request');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-native-impact-'));
+  try {
+    const run = (lines, failGrep = false) => {
+      const output = path.join(root, 'out');
+      const diff = path.join(root, 'diff');
+      fs.writeFileSync(output, '');
+      fs.writeFileSync(diff, lines);
+      const stub = 'git() { case "$1" in rev-parse) echo "$TARGET_SHA";; fetch) return 0;; diff) cat "$DIFF_FILE";; *) return 2;; esac; }\n'
+        + (failGrep ? 'grep() { return 2; }\n' : '');
+      const result = spawnSync('bash', ['-c', stub + body], { encoding: 'utf8', env: { ...process.env, TARGET_SHA: 'target', BASE_SHA: 'base', GITHUB_OUTPUT: output, DIFF_FILE: diff } });
+      return { status: result.status, output: fs.readFileSync(output, 'utf8').trim() };
+    };
+    const large = Array.from({length: 20000}, (_, i) => 'docs/file-' + i + '.md').join('\0')+'\0';
+    assert.deepEqual(run('cpp/src/test.cpp\0' + large), { status: 0, output: 'run=true' });
+    assert.deepEqual(run(large), { status: 0, output: 'run=false' });
+    assert.deepEqual(run('cpp/新規.cpp\0'), { status: 0, output: 'run=true' });
+    assert.deepEqual(run('tools/ci/toolchains/source-identity.sh\0'), { status: 0, output: 'run=true' });
+    assert.deepEqual(run('tools.ci.toolchains/source-identity.sh\0'), { status: 0, output: 'run=false' });
+    assert.deepEqual(run('cpp/line\nbreak.cpp\0'), { status: 0, output: 'run=true' });
+    assert.deepEqual(run('docs/file\ncpp/fake.cpp\0'), { status: 0, output: 'run=false' });
+    // With --no-renames a move out of cpp includes both the removed and added paths.
+    assert.deepEqual(run('cpp/old.cpp\0docs/new.cpp\0'), { status: 0, output: 'run=true' });
+    assert.match(body,/git diff --name-only --no-renames -z/);
+    assert.deepEqual(run('cpp/src/test.cpp\0', true), { status: 2, output: '' });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('non-PR CI runs cannot replace pending main checks or manual dispatches', () => {
+  for (const file of ['cpp-native-tests','decompiler-quality','test-registry']) {
+    const yaml=fs.readFileSync(new URL('../../.github/workflows/'+file+'.yml',import.meta.url),'utf8');
+    assert.match(yaml, /group: [^\n]+\$\{\{ github\.event_name \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.run_id \}\}/);
+  }
+});
+
+test('quality CLI syntax oracle rejects non-Clang independently of generic CC', async () => {
+  const {selectQualityClang}=await import('../../tools/decompiler/quality/measure.mjs');
+  assert.throws(()=>selectQualityClang({CC:'clang-18',HEX_QUALITY_CLANG:process.execPath}), /requires a Clang syntax oracle/);
+  assert.throws(()=>selectQualityClang({HEX_QUALITY_CLANG:'/nonexistent/clang'}), /requires a Clang syntax oracle/);
+  const yaml=fs.readFileSync(new URL('../../.github/workflows/decompiler-quality.yml',import.meta.url),'utf8');
+  assert.equal((yaml.match(/HEX_QUALITY_CLANG: clang-18/g)||[]).length,2);
+});
+
+test('production image consumers use immutable proof selection and keep host fallback', () => {
+  const read = p => fs.readFileSync(new URL('../../'+p,import.meta.url),'utf8');
+  for (const name of ['cpp-native-tests','decompiler-quality','pr-fast-gate','cross-binary-accuracy']) {
+    const workflow=read('.github/workflows/'+name+'.yml');
+    assert.match(workflow,/bash tools\/ci\/toolchains\/select-production\.sh/);
+    assert.match(workflow,/bash tools\/ci\/toolchains\/run-in-toolchain\.sh/);
+    assert.match(workflow,/env\.HEX_CI_TOOLCHAIN_PROVIDER != 'image'/);
+    assert.match(workflow,/env\.HEX_CI_TOOLCHAIN_DIGEST/);
+  }
+  const pub=read('.github/workflows/toolchain-image.yml');
+  assert.match(pub,/prove-wasm\.sh/);
+  assert.match(pub,/prove-production\.sh/);
+  const publisher = pub.slice(0,pub.indexOf('\n  build-shadow:'));
+  assert.match(publisher,/actions\/cache\/save@[a-f0-9]{40}\b/);
+  for (const match of pub.matchAll(/uses: (\S+)/g)) assert.match(match[1],/@[a-f0-9]{40}$/);
+  assert.ok(pub.indexOf('prove-production.sh')<pub.indexOf('Publish immutable candidate'));
+  const push = pub.slice(pub.indexOf('  push:'),pub.indexOf('  pull_request:'));
+  const pr = pub.slice(pub.indexOf('  pull_request:'),pub.indexOf('  workflow_dispatch:'));
+  assert.match(push,/branches:\n      - main\n/);
+  assert.doesNotMatch(push,/ci\/optimize/);
+  assert.equal(push.slice(push.indexOf('    paths:')).trim(),pr.slice(pr.indexOf('    paths:')).trim());
+  assert.match(publisher,/if: github\.ref == 'refs\/heads\/main' && github\.event_name != 'pull_request'/);
+  const shadow=pub.slice(pub.indexOf('\n  build-shadow:'));
+  assert.match(shadow,/github\.event\.pull_request\.head\.sha \|\| github\.sha/);
+  assert.doesNotMatch(pub,/if: always\(\)/);
+  const selector=read('tools/ci/toolchains/select-production.sh');
+  assert.match(selector,/attempts\/\$attempt/);
+  assert.match(selector,/production-proof\.json/);
+  assert.match(selector,/wasm-inventory\.mjs/);
+  assert.match(selector,/dpkg-query/);
+  assert.match(selector,/sha256sum -c/);
+  assert.doesNotMatch(selector,/docker pull[^\n]*:v1/);
+  for (const name of ['source-identity','select-production','run-in-toolchain','prove-wasm','prove-production']) {
+    const file=new URL('../../tools/ci/toolchains/'+name+'.sh',import.meta.url);
+    const r=spawnSync('bash',['-n',file.pathname],{encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);
+  }
+});
+
+test('production wrapper fallback executes the command, image path rejects mutable tags and isolates runner temp',()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-toolchain-wrapper-'));
+  const wrapper=new URL('../../tools/ci/toolchains/run-in-toolchain.sh',import.meta.url).pathname;
+  try {
+    const workspace=path.join(root,'workspace'),temp=path.join(root,'temp'),bin=path.join(root,'bin'),log=path.join(root,'docker.log');
+    for(const p of [workspace,temp,bin])fs.mkdirSync(p);
+    fs.writeFileSync(path.join(bin,'docker'),'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$HEX_MOCK_DOCKER_LOG"\n',{mode:0o755});
+    const env={...process.env,PATH:bin+path.delimiter+process.env.PATH,GITHUB_WORKSPACE:workspace,RUNNER_TEMP:temp,HEX_MOCK_DOCKER_LOG:log,GH_TOKEN:'must-not-forward'};
+    const run=(image,proof='0')=>spawnSync('bash',[wrapper,'bash','-c','printf fallback-ok'],{cwd:workspace,encoding:'utf8',env:{...env,HEX_CI_TOOLCHAIN_IMAGE:image,HEX_CI_TOOLCHAIN_BUILD_PROOF:proof}});
+    const host=run('');assert.equal(host.status,0,host.stderr);assert.equal(host.stdout,'fallback-ok');
+    assert.equal(run('ghcr.io/rhgrive3/hex-ida-toolchain:v1').status,2);
+    assert.equal(run('sha256:'+'a'.repeat(64)).status,2);
+    const image='ghcr.io/rhgrive3/hex-ida-toolchain@sha256:'+'b'.repeat(64);
+    const result=run(image);assert.equal(result.status,0,result.stderr);
+    const args=fs.readFileSync(log,'utf8').trim().split('\n');
+    assert.ok(args.includes(image));
+    assert.ok(args.includes('none'));assert.ok(args.includes('never'));
+    assert.ok(args.includes('type=bind,src='+temp+'/hex-toolchain-work,dst='+temp+'/hex-toolchain-work'));
+    assert.ok(!args.some(x=>x.includes('must-not-forward')||x==='GH_TOKEN'||x==='type=bind,src='+temp+',dst='+temp));
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+
+test('historical quality dispatch executes the host path without new helpers', () => {
+  const yaml=fs.readFileSync(new URL('../../.github/workflows/decompiler-quality.yml',import.meta.url),'utf8');
+  const block=name=>{
+    const start=yaml.indexOf('        run: |\n',yaml.indexOf('- name: '+name));
+    assert.ok(start>=0);
+    const end=yaml.indexOf('\n      - ',start);
+    return yaml.slice(start+'        run: |\n'.length,end).replace(/^ {10}/gm,'');
+  };
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-old-quality-'));
+  try {
+    const output=path.join(root,'env');
+    const env={...process.env,GITHUB_ENV:output,RUNNER_TEMP:root,EVENT_NAME:'workflow_dispatch',TARGET_SHA:'a'.repeat(40),CCACHE_DIR:path.join(root,'cache'),HEX_CI_QUALITY_CACHE_DIR:path.join(root,'local')};
+    const selection=spawnSync('bash',['-c',block('Select verified production toolchain')],{cwd:root,env,encoding:'utf8'});
+    assert.equal(selection.status,0,selection.stderr);
+    const selected=fs.readFileSync(output,'utf8');
+    assert.match(selected,/^HEX_CI_TOOLCHAIN_PROVIDER=host$/m);
+    assert.match(selected,/^HEX_CI_TOOLCHAIN_DIGEST=host-llvm18$/m);
+    const stub='ccache() { :; }\n';
+    const body=block('Run native decompiler and clang quality measurement (G-RECOMPILE)').replace(/\$\{\{ steps\.baseline\.outputs\.has_baseline \}\}/g,'false');
+    const meter=path.join(root,'tools/decompiler/quality/measure.mjs');
+    fs.mkdirSync(path.dirname(meter),{recursive:true});
+    const corpusSha256='b'.repeat(64), totalFunctions=2;
+    const manifest=path.join(root,'tools/decompiler/corpus/corpus-v1.sha256.json');
+    fs.mkdirSync(path.dirname(manifest),{recursive:true});
+    fs.writeFileSync(manifest,JSON.stringify({corpusSha256,actualCount:totalFunctions}));
+    const report=path.join(root,'reports/wo1-quality/decompiler-quality-report.json');
+    const reportFixture=JSON.stringify({schemaVersion:1,commitSha:'a'.repeat(40),corpusSha256,totalFunctions,overall:{total:totalFunctions,statusCounts:{0:1,4:1}}});
+    const corpusEntry='export function measureCorpus() {}\n';
+    const meterBody=entry=>`import fs from "node:fs";
+${corpusEntry}
+if(process.argv.includes("--corpus")) {
+  console.log(JSON.stringify(process.argv.slice(2)));
+  ${entry}
+}
+`;
+    const legacy=meterBody(`fs.writeFileSync(process.argv[process.argv.indexOf("--out")+1], ${JSON.stringify(reportFixture)});`);
+    // The workflow commit lives only in the remote object store after a
+    // deleted ref; the historical target and its local object database lack it.
+    const gitAt=(cwd,...args)=>{
+      const result=spawnSync('git',args,{cwd,encoding:'utf8'});
+      assert.equal(result.status,0,result.stderr);
+      return result.stdout.trim();
+    };
+    const git=(...args)=>gitAt(root,...args);
+    const remote=path.join(root,'remote.git'), source=path.join(root,'workflow-source');
+    git('init','-q','--bare',remote);
+    fs.mkdirSync(source);
+    gitAt(source,'init','-q');
+    const corePath=path.join(source,'tools/decompiler/quality/validate-report-core.mjs');
+    fs.mkdirSync(path.dirname(corePath),{recursive:true});
+    fs.copyFileSync(new URL('../../tools/decompiler/quality/validate-report-core.mjs',import.meta.url),corePath);
+    gitAt(source,'add','tools/decompiler/quality/validate-report-core.mjs');
+    gitAt(source,'-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','workflow validator');
+    env.WORKFLOW_SHA=gitAt(source,'rev-parse','HEAD');
+    gitAt(source,'push',remote,'HEAD:refs/heads/old-workflow');
+    gitAt(source,'push',remote,':refs/heads/old-workflow');
+    git('init','-q');
+    git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','historical target');
+    git('remote','add','origin',remote);
+    assert.equal(gitAt(remote,'for-each-ref','--format=%(refname)'), '');
+    assert.notEqual(spawnSync('git',['cat-file','-e',env.WORKFLOW_SHA+'^{commit}'],{cwd:root}).status,0);
+    assert.ok(!fs.existsSync(path.join(root,'tools/decompiler/quality/validate-report-core.mjs')));
+    const run=(event='workflow_dispatch')=>spawnSync('bash',['-c',stub+body],{cwd:root,env:{...env,EVENT_NAME:event,HEX_CI_TOOLCHAIN_PROVIDER:'host'},encoding:'utf8'});
+    fs.writeFileSync(meter,legacy);
+    const old=run();
+    assert.equal(old.status,0,old.stderr);
+    assert.equal(git('rev-parse','FETCH_HEAD'),env.WORKFLOW_SHA);
+    assert.ok(!fs.readdirSync(root).some(name=>name.startsWith('hex-quality-validator.')));
+    assert.ok(!fs.existsSync(path.join(root,'tools/decompiler/quality/validate-report-core.mjs')));
+    const oldArgs=JSON.parse(old.stdout.trim().split('\n').at(-1));
+    assert.ok(!oldArgs.includes('--native-bin'));
+    assert.equal(oldArgs[oldArgs.indexOf('--sha')+1],'a'.repeat(40));
+    fs.writeFileSync(meter,legacy+'export function compileNativeRunner({outBin}) { if (!outBin) throw Error("missing outBin"); }\n');
+    const current=run();
+    assert.equal(current.status,0,current.stderr);
+    const currentArgs=JSON.parse(current.stdout.trim().split('\n').at(-1));
+    assert.equal(currentArgs[currentArgs.indexOf('--native-bin')+1],path.join(root,'hex-toolchain-work/hex-quality-head-runner'));
+    // A harmless old CLI exits zero after ignoring corpus flags.
+    fs.writeFileSync(meter,'if(process.argv.includes("--corpus")) console.log("golden mode");');
+    const preCorpus=run();
+    assert.notEqual(preCorpus.status,0);
+    assert.match(preCorpus.stderr,/corpus-capable historical meter/);
+    // A stale valid report cannot stand in for a new measurement.
+    fs.writeFileSync(report,reportFixture);
+    fs.writeFileSync(meter,meterBody(''));
+    const missing=run();
+    assert.notEqual(missing.status,0);
+    assert.match(missing.stderr,/report validation failed/);
+    assert.ok(!fs.existsSync(report));
+    for(const wrong of [
+      {commitSha:'c'.repeat(40)}, {corpusSha256:'d'.repeat(64)}, {totalFunctions:1},
+    ]) {
+      const mismatch=JSON.stringify({...JSON.parse(reportFixture),...wrong});
+      fs.writeFileSync(meter,meterBody(`fs.writeFileSync(process.argv[process.argv.indexOf("--out")+1], ${JSON.stringify(mismatch)});`));
+      const rejected=run();
+      assert.notEqual(rejected.status,0);
+      assert.match(rejected.stderr,/requested SHA, corpus hash and complete function count/);
+    }
+    for(const overall of [undefined, {total:2,statusCounts:{0:1}}, {total:2,statusCounts:{0:1,'-1':1}}]) {
+      const incomplete=JSON.stringify({...JSON.parse(reportFixture),overall});
+      fs.writeFileSync(meter,meterBody(`fs.writeFileSync(process.argv[process.argv.indexOf("--out")+1], ${JSON.stringify(incomplete)});`));
+      const rejected=run();
+      assert.notEqual(rejected.status,0);
+      assert.match(rejected.stderr,/terminal status for every measured function/);
+    }
+    fs.writeFileSync(meter,'throw Error("broken import");\n');
+    const broken=run();
+    assert.notEqual(broken.status,0);
+    assert.match(broken.stderr,/broken import/);
+    fs.writeFileSync(meter,legacy);
+    assert.notEqual(run('push').status,0,'non-dispatch missing export must fail closed');
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
+
+test('production toolchain proof identity changes with either build entry and publication watches both', () => {
+  const identity=fs.readFileSync(new URL('../../tools/ci/toolchains/source-identity.sh',import.meta.url),'utf8');
+  const pub=fs.readFileSync(new URL('../../.github/workflows/toolchain-image.yml',import.meta.url),'utf8');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-toolchain-identity-'));
+  const git=(...args)=>{
+    const r=spawnSync('git',args,{cwd:root,encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);
+    return r.stdout.trim();
+  };
+  const digest=()=>{
+    const r=spawnSync('bash',['-c',identity],{cwd:root,encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);
+    assert.match(r.stdout.trim(),/^[0-9a-f]{64}$/);
+    return r.stdout.trim();
+  };
+  try {
+    git('init','-q');
+    git('config','user.email','test@example.com');
+    git('config','user.name','Test');
+    const entries=['scripts/run-cpp-native-tests.mjs','tools/decompiler/quality/measure.mjs','tools/ci/local-quality-cache.mjs','tools/ci/cache-contract.mjs'];
+    for(const entry of entries){
+      assert.ok(pub.includes("      - '"+entry+"'"));
+      fs.mkdirSync(path.dirname(path.join(root,entry)),{recursive:true});
+      fs.writeFileSync(path.join(root,entry),'original\n');
+    }
+    git('add','.');git('commit','-qm','initial');
+    const original=digest();
+    for(const entry of entries){
+      fs.appendFileSync(path.join(root,entry),'changed\n');
+      git('add','.');git('commit','-qm','change contract');
+      assert.notEqual(digest(),original);
+      git('reset','--hard','HEAD^');
+      assert.equal(digest(),original);
+    }
+    fs.writeFileSync(path.join(root,'unrelated.txt'),'control');
+    git('add','.');git('commit','-qm','unrelated');
+    assert.equal(digest(),original);
+    const selector=fs.readFileSync(new URL('../../tools/ci/toolchains/select-production.sh',import.meta.url),'utf8');
+    assert.match(selector,/\[\[ "\$actual_identity" == "\$identity" \]\] \|\| continue/);
+    assert.match(selector,/fallback 'no successful compatible main publication'/);
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
+
+
+test('quality canonical artifact requires successful measurement and validated function outputs (EP-015)', () => {
+  const yaml = fs.readFileSync(new URL('../../.github/workflows/decompiler-quality.yml', import.meta.url), 'utf8');
+  const upload = yaml.slice(yaml.indexOf('- name: Upload G-RECOMPILE quality report artifact'));
+  assert.match(upload, /if: success\(\)/);
+  assert.doesNotMatch(upload, /if: always\(\)/);
+  assert.match(yaml, /validate-report\.mjs "\$BASE_REPORT" "\$BASE_SHA" tools\/decompiler\/corpus\/corpus-v1\.sha256\.json reports\/wo1-quality\/baseline\/function-output\.json/);
+  assert.match(yaml, /validate-report\.mjs "\$HEAD_REPORT" "\$TARGET_SHA" tools\/decompiler\/corpus\/corpus-v1\.sha256\.json reports\/wo1-quality\/function-output\.json/);
+});
