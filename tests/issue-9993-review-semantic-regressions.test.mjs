@@ -1219,3 +1219,36 @@ test('Win64 and SysV return overrides clear stale prototype.vector when explicit
   assert.equal(sysvScalar.reg, 'xmm0');
   assert.equal(sysvScalar.bits, 128);
 });
+
+test('x64 scalar return overrides do not inherit vector widths', async () => {
+  const { classifyMicrosoftX64ReturnDecision } = await import('../js/targets/abi/microsoft-x64.js');
+  const { classifySysVAMD64FunctionReturn, classifySysVAMD64CallReturn } = await import('../js/targets/abi/sysv-amd64.js');
+  const win = classifyMicrosoftX64ReturnDecision;
+  const sys = (prototype, options) => classifySysVAMD64FunctionReturn({ ...options, functionPrototype:prototype });
+  const sysCall = (prototype, options) => classifySysVAMD64CallReturn({ callPrototype:prototype }, options);
+  const narrowOld = { returnType:'__m128', vector:true, returnBits:128 };
+  const wideOld = { returnType:'__m256', vector:true, returnBits:256 };
+  for (const classify of [win, sys, sysCall]) {
+    const expectSingle = (prototype, options, reg, bits) => {
+      const result = classify(prototype, options);
+      assert.equal(result.partial ?? false, false);
+      assert.equal(result.reg, reg);
+      assert.equal(result.bits, bits);
+      assert.equal(result.pieces?.length ?? 1, 1);
+    };
+    expectSingle(narrowOld, { returnType:'int' }, 'rax', 32);
+    expectSingle(wideOld, { returnType:'uint64_t' }, 'rax', 64);
+    expectSingle(wideOld, { returnType:'double' }, 'xmm0', 64);
+    expectSingle(wideOld, { returnClass:'integer', returnBits:64 }, 'rax', 64);
+    expectSingle(narrowOld, { returnClass:'scalar' }, 'xmm0', 128);
+    assert.equal(classify(wideOld, { returnClass:'scalar' }).partial, true);
+    for (const options of [
+      { returnClass:'integer' }, { returnType:'opaque_scalar' },
+      { returnClass:'integer', returnBits:0 }, { returnClass:'integer', returnBits:256 },
+    ]) {
+      const result = classify(wideOld, options);
+      assert.equal(result.partial, true);
+      assert.equal(result.reg ?? null, null);
+    }
+  }
+});

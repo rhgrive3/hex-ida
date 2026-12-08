@@ -352,9 +352,21 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   // authority as options.returnType/returnClass (#5636): it must outrank the
   // prototype's own (possibly stale/coarser) width metadata, matching the
   // aggregate return path's override-first order.
-  const rawBits = Number(options.returnBits ?? prototype.returnBits ?? prototype.bits ?? typeBits(type, vector ? 128 : 64));
+  // Do not reuse old vector width after selecting a different scalar type/class.
+  const previousReturnKind = String(prototype.returnType || prototype.ret || prototype.result || '').toLowerCase() + ' ' + String(prototype.returnClass || prototype.abiClass || prototype.resultClass || '').toLowerCase();
+  const replacesVector = Boolean(overrideTypeClass) && !vector
+    && (prototype.vector === true || /vector|simd|sse|__m128|__m256|__m512/.test(previousReturnKind));
+  const selectedBits = replacesVector
+    ? Number(options.returnBits ?? (explicitType ? typeBits(explicitType, 0) : 0))
+    : undefined;
+  if (replacesVector &&
+      (!Number.isSafeInteger(selectedBits) || selectedBits <= 0 || selectedBits > 64)) {
+    return { kind:'unknown', partial:true, unsupported:true, hiddenResultPossible:true,
+        reason:'microsoft-x64-overridden-return-width-not-proven' };
+  }
+  const rawBits = Number(selectedBits ?? options.returnBits ?? prototype.returnBits ?? prototype.bits ?? typeBits(type, vector ? 128 : 64));
   const bitsProven = prototype.returnBits != null || prototype.bits != null || options.returnBits != null;
-  const wideVectorBits = /__m512/.test(typeAndClass) ? 512
+  const wideVectorBits = replacesVector ? null : /__m512/.test(typeAndClass) ? 512
     : /__m256/.test(typeAndClass) ? 256
     : vector && bitsProven && Number.isSafeInteger(rawBits) && rawBits > 128 ? rawBits : null;
   if (wideVectorBits != null) {

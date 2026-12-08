@@ -767,7 +767,19 @@ function classifyReturn(prototype, options = {}) {
   const floating = !isPointerType && (vector || options.floating === true
     || FLOATING_SCALAR_TYPE_RE.test(overrideTypeClass || `${type} ${abiClass}`)
     || (!overrideTypeClass && options.floating !== false && prototype.floating === true));
-  const rawBits = Number(options.returnBits ?? prototype.returnBits ?? prototype.bits ?? (isPointerType ? pointerBits : typeBits(type, vector ? 128 : 64, pointerBits)));
+  // Do not reuse old vector width after selecting a different scalar type/class.
+  const previousReturnKind = normalizedReturnType(prototype, {}).value + ' ' + normalizedReturnClass(prototype, {}).value;
+  const replacesVector = Boolean(overrideTypeClass) && !vector
+    && (prototype.vector === true || /vector|simd|sse|__m(?:128|256|512)/.test(previousReturnKind));
+  const selectedBits = replacesVector
+    ? Number(options.returnBits ?? (explicitType ? typeBits(explicitType, 0, pointerBits) : 0))
+    : undefined;
+  if (replacesVector &&
+      (!Number.isSafeInteger(selectedBits) || selectedBits <= 0 || selectedBits > (floating ? 64 : 128))) {
+    return { reg:null, partial:true, unsupported:true,
+        reason:'sysv-amd64-overridden-return-width-not-proven' };
+  }
+  const rawBits = Number(selectedBits ?? options.returnBits ?? prototype.returnBits ?? prototype.bits ?? (isPointerType ? pointerBits : typeBits(type, vector ? 128 : 64, pointerBits)));
   const saneBits = Number.isSafeInteger(rawBits) && rawBits > 0 ? rawBits : 64;
   if (vector && saneBits > 128) {
     const reg = vectorRegisterView(0, saneBits, options);
