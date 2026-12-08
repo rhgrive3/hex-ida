@@ -29,6 +29,8 @@ export const DEFAULT_ABI_ADAPTER = Object.freeze({
 
 export const PARSER_MAX_DEPTH = 64;
 
+// A bare identifier is not expanded by a definitely absent or function-like macro.
+const NO_BARE_MACRO_EXPANSION = Symbol('no-bare-macro-expansion');
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_INT_EXPR_MAG = 1n << 128n;
@@ -654,6 +656,7 @@ export function preprocessC11Header(source, options = {}) {
   const outLines = [];
   const { definedMacros, macroBodies, definitelyUndefined } = buildPredefinedMacroConfig(options);
   const uncertainMacros = new Set();
+  const bareNonExpandingMacros = new Set();
   const macroByLine = new Map();
   // Keep bounded replacement provenance and reverse dependency edges.
   const replacementAlternatives = new Map();
@@ -773,6 +776,7 @@ export function preprocessC11Header(source, options = {}) {
     alternatives: replacementAlternatives.get(name) ?? (macroBodies.has(name) ? [macroBodies.get(name)] : undefined),
     value: defines.get(name),
     uncertain: uncertainMacros.has(name),
+    bareNonExpanding: definitelyUndefined.has(name) || bareNonExpandingMacros.has(name),
   });
   const writeMacro = (name, state) => {
     definedMacros.delete(name);
@@ -780,6 +784,8 @@ export function preprocessC11Header(source, options = {}) {
     macroBodies.delete(name);
     defines.delete(name);
     uncertainMacros.delete(name);
+    bareNonExpandingMacros.delete(name);
+    if (state.bareNonExpanding) bareNonExpandingMacros.add(name);
     if (state.presence === 1) definedMacros.add(name);
     if (state.presence === -1) definitelyUndefined.add(name);
     if (state.body !== undefined) macroBodies.set(name, state.body);
@@ -805,6 +811,7 @@ export function preprocessC11Header(source, options = {}) {
       // An eager match without bounded replacement provenance cannot be
       // certified against subsequent dependency changes.
       value: presence === 1 && alternatives?.length <= 32 && a.value === b.value ? a.value : undefined,
+      bareNonExpanding: a.bareNonExpanding && b.bareNonExpanding,
       uncertain,
     };
   };
@@ -961,8 +968,9 @@ export function preprocessC11Header(source, options = {}) {
         const facts = new Map();
         for (const name of new Set(references(line))) {
           if (defines.has(name)) facts.set(name, defines.get(name));
-          // A definitely absent macro leaves an ordinary C identifier (e.g. an enum).
-          else if (!definitelyUndefined.has(name) && (definedMacros.has(name) || uncertainMacros.has(name))) {
+          else if (definitelyUndefined.has(name) || bareNonExpandingMacros.has(name)) {
+            facts.set(name, NO_BARE_MACRO_EXPANSION);
+          } else if (definedMacros.has(name) || uncertainMacros.has(name)) {
             facts.set(name, replacementValue(name));
           }
         }
@@ -1076,7 +1084,7 @@ export function preprocessC11Header(source, options = {}) {
     if (fnMacroMatch) {
       const name = fnMacroMatch[1];
       noteMacroWrite(name);
-      writeMacro(name, {presence:1, uncertain:false});
+      writeMacro(name, {presence:1, uncertain:false, bareNonExpanding:true});
       refreshDependents(name);
       outLines.push('');
       continue;
@@ -1254,10 +1262,16 @@ export function parseLocalTypesHeader(source, options = {}) {
   let lastExprTokens = [];
   const evaluateAt = (expr, exprTokens = lastExprTokens) => {
     const seen = new Map();
-    for (const token of exprTokens) {
+    for (let i = 0; i < exprTokens.length; i++) {
+      const token = exprTokens[i];
       if (token.type !== 'ident') continue;
       const facts = macroByLine.get(token.line);
-      const value = facts?.has(token.value) ? facts.get(token.value) : enumValueEnv.get(token.value);
+      let value = facts?.has(token.value) ? facts.get(token.value) : enumValueEnv.get(token.value);
+      if (value === NO_BARE_MACRO_EXPANSION) {
+        // A function-like invocation is not modeled; only the bare identifier
+        // can refer to an enum, and only if that enum is known here.
+        value = exprTokens[i + 1]?.value === '(' ? null : (enumValueEnv.get(token.value) ?? null);
+      }
       if (value === null || (seen.has(token.value) && seen.get(token.value) !== value)) return {value:null, unknownMacro:true};
       seen.set(token.value, value);
     }

@@ -1080,3 +1080,31 @@ test('C11 undefined macros leave enum identifiers visible but uncertain replacem
   assert.equal(uncertain.structs.get('S').layoutState, 'partial');
   assert.equal(uncertain.structs.get('S').members.length, 0);
 });
+
+test('C11 bare nonexpanding macros leave prior enum constants available', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const enumDecl = 'enum E { N=3 };\n';
+  const declaration = 'struct S { char a[N]; int tail; };';
+  const readLayout = (header, expected) => {
+    const parsed = parseLocalTypesHeader(header);
+    const layout = parsed.structs.get('S');
+    const publicLayout = compileParsedHeaderToIr(parsed).structLayouts.find(row => row.name === 'S');
+    if (expected === null) {
+      assert.equal(layout.layoutState, 'partial');
+      assert.equal(publicLayout, undefined);
+    } else {
+      assert.equal(layout.layoutState, 'defined');
+      assert.equal(layout.members[1].offset, expected);
+      assert.equal(publicLayout?.totalSize, expected + 4);
+    }
+  };
+  readLayout(enumDecl + '#define N 8\n#undef N\n' + declaration, 4);
+  readLayout(enumDecl + '#define N(x) (x)\n' + declaration, 4);
+  readLayout(enumDecl + '#ifdef __APPLE__\n#undef N\n#else\n#define N(x) (x)\n#endif\n' + declaration, 4);
+  readLayout(enumDecl + '#define N 8\n' + declaration, 8);
+  readLayout(enumDecl + '#define N\n' + declaration, null);
+  readLayout(enumDecl + '#ifdef __APPLE__\n#undef N\n#else\n#define N 8\n#endif\n' + declaration, null);
+  readLayout(enumDecl + '#define N(x) (x)\nstruct S { char a[N\n (3)]; int tail; };', null);
+  readLayout('enum E { N=0 };\n#undef N\nstruct S { char a[N+1]; int tail; };', 4);
+  readLayout('#undef N\n' + declaration, null);
+});
