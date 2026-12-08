@@ -79,6 +79,55 @@ std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_
   return std::string(res.text, res.text_len);
 }
 
+// A diamond whose arms call known FP-returning functions and then return the
+// merged V0 directly. The merged value can be rendered as 128-bit register
+// bits; the return must reinterpret its low S/D bits, never convert them.
+//   stp x29,x30,[sp,#-16]!; mov x29,sp; cbz x0,else; bl known_a; b join
+//   else: bl known_b; join: ldp x29,x30,[sp],#16; ret
+struct KnownFpProto {
+  hex::abi::TypeDesc ret{};
+};
+bool resolve_known_fp(void* user, uint64_t target, uint32_t, hex::abi::CallPrototype* out) {
+  if (target != 0x110cu && target != 0x1214u) return false;
+  *out = hex::abi::CallPrototype{};
+  out->has_args = true;
+  out->has_return = true;
+  out->fixed_param_count = -1;
+  out->ret = static_cast<const KnownFpProto*>(user)->ret;
+  return true;
+}
+const char* known_fp_name(void*, uint64_t target, uint32_t* len) {
+  if (target == 0x110cu) { *len = 7u; return "known_a"; }
+  if (target == 0x1214u) { *len = 7u; return "known_b"; }
+  return nullptr;
+}
+std::string decompile_known_fp_join(bool is_double, const char* name) {
+  static const uint32_t words[] = {0xa9bf7bfdu, 0x910003fdu, 0xb4000060u, 0x94000040u,
+                                   0x14000002u, 0x94000080u, 0xa8c17bfdu, 0xd65f03c0u};
+  KnownFpProto proto{};
+  proto.ret.type_name = is_double ? "double" : "float";
+  proto.ret.bits = is_double ? 64u : 32u;
+  proto.ret.bytes = is_double ? 8u : 4u;
+  const SsaCallProtoLookup lookup{resolve_known_fp, &proto};
+  hex::Arena sa, oa;
+  sa.init_fixed(scratch, sizeof(scratch));
+  oa.init_fixed(output, sizeof(output));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = 0x1000;
+  in.name = name;
+  in.name_len = std::strlen(name);
+  in.protos = &lookup;
+  in.callee_name = known_fp_name;
+  IrV2Result res{};
+  if (decompile_arm64_ir_v2(oa, sa, in, &res) != HEX_OK || res.loss_flags != 0 || !res.text) {
+    std::fprintf(stderr, "%s: status %d stage %d loss %u\n", name, res.status, res.failed_stage, res.loss_flags);
+    std::abort();
+  }
+  return std::string(res.text, res.text_len);
+}
+
 // Exercise a recovered floating C type whose consumer is an integer zero
 // test. Construct typed IR explicitly so the fixture reaches the register-bit
 // coercion, rather than the separate lowering for a decoded FMOV.
@@ -448,6 +497,27 @@ static uint64_t rbit_ref(uint64_t x, unsigned width) {
   text += decompile(smov_w_to_x, "smov_w_to_x");
   text += smov_q_load_c;
   text += R"c(
+static uint64_t known_a_bits, known_b_bits;
+double known_a(void);
+double known_b(void);
+float known_af(void);
+float known_bf(void);
+)c";
+  {
+    // Rename the callees of the float variant so both variants link.
+    std::string f32 = decompile_known_fp_join(false, "known_float_join");
+    for (const char* from : {"known_a()", "known_b()"}) {
+      const std::string to = std::string(from).insert(7, "f");
+      for (size_t at = f32.find(from); at != std::string::npos; at = f32.find(from, at + 1)) f32.replace(at, 9, to);
+    }
+    text += decompile_known_fp_join(true, "known_double_join");
+    text += f32;
+  }
+  text += R"c(
+double known_a(void) { double d; memcpy(&d, &known_a_bits, 8); return d; }
+double known_b(void) { double d; memcpy(&d, &known_b_bits, 8); return d; }
+float known_af(void) { float f; uint32_t b = (uint32_t)known_a_bits; memcpy(&f, &b, 4); return f; }
+float known_bf(void) { float f; uint32_t b = (uint32_t)known_b_bits; memcpy(&f, &b, 4); return f; }
 static uint32_t bits32(float x) { uint32_t b; memcpy(&b, &x, sizeof b); return b; }
 static uint64_t bits64(double x) { uint64_t b; memcpy(&b, &x, sizeof b); return b; }
 static uint64_t bfm_reference(unsigned width, uint64_t dst, uint64_t src, unsigned r, unsigned s) {
@@ -459,7 +529,24 @@ static uint64_t bfm_reference(unsigned width, uint64_t dst, uint64_t src, unsign
     }
     return result;
 }
+static int known_fp_join_ok(void) {
+    /* Normal values, signed zero and a NaN payload, on both branches. */
+    static const uint64_t d[] = {UINT64_C(0x3ff0000000000000), UINT64_C(0x4000000000000000),
+                                 UINT64_C(0x8000000000000000), UINT64_C(0x7ff80000000abcde)};
+    static const uint32_t s[] = {UINT32_C(0x3f800000), UINT32_C(0x40000000),
+                                 UINT32_C(0x80000000), UINT32_C(0x7fc0abcd)};
+    for (unsigned i = 0; i < 4; ++i) {
+        known_a_bits = d[i];
+        known_b_bits = d[3 - i];
+        if (bits64(known_double_join(1)) != d[i] || bits64(known_double_join(0)) != d[3 - i]) return 0;
+        known_a_bits = s[i];
+        known_b_bits = s[3 - i];
+        if (bits32(known_float_join(1)) != s[i] || bits32(known_float_join(0)) != s[3 - i]) return 0;
+    }
+    return 1;
+}
 int main(void) {
+    if (!known_fp_join_ok()) return 1;
     if ((uint32_t)umov_w(UINT64_C(0x89abcdef12345678)) != UINT32_C(0x89abcdef) ||
         (uint32_t)ins_extract(UINT32_C(0xabcd9876)) != UINT32_C(0x9876) ||
         (uint32_t)ins_element_extract(UINT64_C(0x98765432abcdef01)) != UINT32_C(0xabcdef01) ||
