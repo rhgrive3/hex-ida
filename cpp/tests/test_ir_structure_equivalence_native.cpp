@@ -579,6 +579,40 @@ void test_short_circuit() {
   }
 }
 
+void test_short_circuit_oom() {
+  // #10024: an upstream allocation failure remains fatal even if the
+  // arena has space for a subsequent fallback. Force the region abort
+  // path which previously cleared that sticky builder error.
+  {
+    Fixture f;
+    StructurerBlock block{};
+    block.term_op = TERM_RET;
+    CHECK(f.builder.alloc_zero<uint8_t>(f.arena.capacity() + 1u) == nullptr);
+    CHECK(f.builder.oom());
+    const size_t mark = f.arena.used();
+    StructurerOptions opts{};
+    opts.max_work_steps = 0u;
+    const auto result = structure_cfg(f.builder, {&block, 1u, 0u}, opts);
+    CHECK(!result.ok && result.root_block == nullptr);
+    CHECK(result.degrade_reason == STRUCT_DEGRADE_ARENA_OOM);
+    CHECK(f.builder.oom() && f.arena.used() == mark);
+  }
+  // A fresh builder with no remaining capacity cannot silently produce
+  // a successful AST when optional and mandatory allocations both fail.
+  {
+    alignas(8) uint8_t storage[8]{};
+    hex::Arena arena;
+    arena.init_fixed(storage, sizeof(storage));
+    CHECK(arena.alloc_bytes(sizeof(storage)) != nullptr);
+    CAstBuilder builder(&arena);
+    StructurerBlock block{};
+    block.term_op = TERM_RET;
+    const auto result = structure_cfg(builder, {&block, 1u, 0u});
+    CHECK(!result.ok && result.root_block == nullptr);
+    CHECK(result.degrade_reason == STRUCT_DEGRADE_ARENA_OOM);
+  }
+}
+
 void test_dominance_with_nonreturning_arm() {
   using namespace hex::decompiler::ir::detail;
   // 0 branches to 1 -> 3 -> 4 (real exit) or to the sink cycle 2 -> 2.
@@ -712,6 +746,7 @@ int main() {
   test_trap_after_side_effect();
   test_boundaries();
   test_short_circuit();
+  test_short_circuit_oom();
   test_dominance_with_nonreturning_arm();
   test_large_independent_loops();
   test_grouped_cases_and_float_inversion();

@@ -433,6 +433,14 @@ export function rankAndDecideFieldCandidates(candidates, universe, opts = {}) {
   }
 
   const top = decision.top || null;
+  // Storage/access verification only proves what this class reads or writes;
+  // it does not prove that a peripheral class owns the requested domain value.
+  // Keep the candidate and its evidence to allow a scoped follow-up query.
+  if (top?.context?.peripheralPurposeScope === true) {
+    if (!missing.includes('scope-unverified')) missing.push('scope-unverified');
+    if (verdictRank(verdict) > verdictRank(VERDICT.AMBIGUOUS)) verdict = VERDICT.AMBIGUOUS;
+  }
+
   for (const c of ranked) {
     c.probability = c.fusion.probability;
     c.stars = starsOf(c.fusion.probability, c === top ? verdict : null);

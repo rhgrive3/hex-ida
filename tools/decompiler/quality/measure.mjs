@@ -43,7 +43,7 @@ export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
 // Increment when metric extraction or comparison semantics change.
-export const CORPUS_MEASUREMENT_VERSION = 11; // Require fresh ordered control-flow proofs and source digests.
+export const CORPUS_MEASUREMENT_VERSION = 12; // Include exact closed-prefix evidence in ordered control-flow proofs.
 
 const C_TYPE_KEYWORDS = new Set([
   'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
@@ -412,7 +412,7 @@ function findFunctionBodySpan(src) {
 // A deliberately narrow control-flow proof for terminal structured branches.
 // #10024: preserve ordered condition evaluations and exact terminal actions;
 // a 0..9 unsigned equality chain and x < 10 are equivalent, x < 11 is not.
-// Unsupported syntax has no proof, so the original condition-ID gate applies.
+// Unsupported syntax has no proof; changed bodies then fail the byte-drop exception.
 function terminalControlProof(raw, src, span, evidence) {
   if (evidence.helperIds.length || !evidence.helperBlocksValid
       || /\/[/*]|\\|[?]/.test(raw)
@@ -428,6 +428,37 @@ function terminalControlProof(raw, src, span, evidence) {
   }
   const lines = src.slice(span.start, span.end).split('\n').map(line => line.trim()).filter(Boolean);
   if (lines.length > 512) return null;
+  // #10024: a text-identical, lexically closed control prefix can precede
+  // a proved terminal-tail rewrite. In the regression with while/for/switch,
+  // rejecting the entire function loses a valid tail-sharing proof.
+  // Only complete braced top-level control statements are eligible. No
+  // declaration can escape their scope and no goto/label may cross the cut.
+  // Keep the entire prefix in the digest: changing any loop, switch, action,
+  // or condition (even with identical statement sets) invalidates the proof.
+  let depth = 0;
+  let prefixEnd = 0;
+  let nonterminalControl = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (depth === 0) {
+      const ctrl = parseControlHeader(line);
+      if (!ctrl?.closed || ctrl.rest !== '{' || !/^(?:if|while|for|switch)$/.test(ctrl.keyword)) break;
+      nonterminalControl = ctrl.keyword !== 'if';
+    }
+    // Restrict braces to ordinary block delimiters. Strings, labels,
+    // directives, and nonlocal jumps are outside this proof's domain.
+    if (/["'#]/.test(line) || /\bgoto\b/.test(line)
+        || (line.includes(':') && !/^(?:case\s+[^:]+|default):$/.test(line))) break;
+    if (line === '}') depth--;
+    else if (line.endsWith('{') && !/[{}]/.test(line.slice(0, -1))) depth++;
+    else if (/[{}]/.test(line)) break;
+    if (depth === 0 && nonterminalControl) prefixEnd = i + 1;
+  }
+  const closedPrefix = lines.splice(0, prefixEnd);
+  if (/\b(?:__LINE__|__COUNTER__|__FILE__|__BASE_FILE__|__INCLUDE_LEVEL__)\b/.test(raw)) return null;
+  // Avoid applying the unsigned range rewrite after an opaque prefix:
+  // only the original ordered tests may be shared in that case.
+  if (closedPrefix.length) unsigned.clear();
   let cursor = 0;
   // Only a single forward tail label, after an unconditional return, is
   // supported. Its body must terminate without branches or further jumps.
@@ -584,7 +615,7 @@ function terminalControlProof(raw, src, span, evidence) {
       tailDigest = compile(tail, null);
     }
     const tree = compile(parseBlock(false), null);
-    return tree ? digest(['terminal-control-v2', prefix, tree]) : null;
+    return tree ? digest(['terminal-control-v3', prefix, closedPrefix, tree]) : null;
   } catch {
     return null;
   }
@@ -1633,8 +1664,8 @@ export function compareCorpusReports(current, baseline) {
     });
   }
 
-  // 3. Total output bytes drop guard (>= 15% drop fails closed unless per-function
-  //    statement inclusion and counts detect dropped unique body content; not control-flow equivalence)
+  // 3. Total output bytes drop guard (>= 15% drop fails closed unless changed
+  //    bodies have matching ordered control proofs and all semantic invariants).
   let totalBytesDelta = null;
   let totalBytesDeduplication = null;
   if (typeof cur.totalBytes === 'number' && typeof base.totalBytes === 'number') {

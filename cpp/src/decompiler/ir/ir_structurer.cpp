@@ -128,16 +128,25 @@ class CfgStructurer {
 
   StructurerResult run() {
     StructurerResult res{};
-    if (!arena_ || !cfg_.blocks || cfg_.block_count == 0u || cfg_.entry_block >= cfg_.block_count ||
+    // #10024: a failed upstream AST allocation is not speculative work.
+    // A caller with a sticky OOM must never get a successful fallback after
+    // the structurer clears its own transactional allocation failures.
+    // Regression: test_short_circuit_oom in test_ir_structure_equivalence_native.
+    if (!arena_ || builder_.oom() || !cfg_.blocks || cfg_.block_count == 0u ||
+        cfg_.entry_block >= cfg_.block_count ||
         cfg_.block_count > static_cast<uint32_t>(INT32_MAX)) {
       res.ok = false;
-      res.degrade_reason = !arena_ ? STRUCT_DEGRADE_ARENA_OOM : STRUCT_DEGRADE_NONE;
+      res.degrade_reason = (!arena_ || builder_.oom()) ? STRUCT_DEGRADE_ARENA_OOM : STRUCT_DEGRADE_NONE;
       return res;
     }
 
     n_ = cfg_.block_count;
     const size_t fold_mark = arena_->used();
     if (!fold_short_circuit()) {
+      // cfg_.blocks is published only after the entire fold succeeds.
+      // All failed speculative allocations are therefore dead at this mark.
+      // The original CFG is still intact; mandatory allocations below must
+      // succeed independently (or report ARENA_OOM). Entry OOM was rejected.
       arena_->restore(fold_mark);
       builder_.clear_oom();
     }
@@ -345,10 +354,11 @@ class CfgStructurer {
         }
         const uint64_t rhs_pc = effective_term_addr(rhs);
         CExpr* tail = on_true == shared_false ? rhs.cond : negate_branch(rhs.cond, rhs_pc, rhs.id);
+        if (!tail) return false;
         const CBinaryOp op = on_true ? CBIN_LOG_AND : CBIN_LOG_OR;
         copy[b].cond = builder_.make_binary(op, lhs.cond, tail, CType::bool_t(),
                                             effective_term_addr(lhs), lhs.id);
-        if (!tail || !copy[b].cond) return false;
+        if (!copy[b].cond) return false;
         copy[b].succ_true = on_true ? other : skip;
         copy[b].succ_false = on_true ? skip : other;
         copy[r].term_op = TERM_NONE;

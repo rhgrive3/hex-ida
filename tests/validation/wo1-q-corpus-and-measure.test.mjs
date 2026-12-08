@@ -727,9 +727,9 @@ test('WO1-Q: new metric extraction cannot compare against an older baseline', as
     functions: [{ idx: 0, stratum: 'tiny' }] };
   const nativeResults = new Map([[0, { idx: 0, status: 0, text: 'int f(void) { return 1; }' }]]);
   const current = await measureCorpus({ corpus, nativeResults, runClang: false });
-  assert.equal(current.measurementVersion, 11);
+  assert.equal(current.measurementVersion, 12);
   assert.equal(compareCorpusReports(current, { ...current }).ok, true);
-  for (const old of [undefined, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
+  for (const old of [undefined, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) {
     const cmp = compareCorpusReports(current, { ...current, measurementVersion: old });
     assert.equal(cmp.ok, false);
     assert.ok(cmp.regressions.some(r => r.metric === 'measurementVersion'));
@@ -1067,6 +1067,15 @@ test('WO1-Q: branch condition mutations (if/while/for/switch) fail closed even w
   const dropRatio = (baseReport.overall.totalBytes - exactReport.overall.totalBytes) / baseReport.overall.totalBytes;
   assert.ok(dropRatio >= 0.15, `expected >=15% byte drop, got ${dropRatio}`);
   assert.equal(compareCorpusReports(exactReport, baseReport).ok, true);
+  assert.ok(baseReport.functionDiagnostics['0'].controlProofId);
+  assert.equal(exactReport.functionDiagnostics['0'].controlProofId, baseReport.functionDiagnostics['0'].controlProofId);
+  // The opaque prefix may not contain transfers to the shared tail, nor
+  // introduce declarations outside its closed lexical scope.
+  const proofOf = code => extractSemanticBodyMetrics(code).controlProofId;
+  assert.equal(proofOf(curF0Exact.replace('a1--;', 'goto L_tail;')), null);
+  assert.equal(proofOf(curF0Exact.replace('a1--;', 'L_other:')), null);
+  assert.equal(proofOf(curF0Exact.replace('    while (a1 > 100)', '    uint64_t x = a1;\n    while (a1 > 100)')), null);
+  assert.notEqual(proofOf(curF0Exact.replace('a1--;', 'a1++;')), proofOf(baseF0));
 
   const mutations = [
     ['if (a1 < 10)', 'if (a1 < 11)'],
