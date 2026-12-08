@@ -2367,6 +2367,48 @@ HexStatus build_arm64_ssa(
     tmp_end[real_nb - 1u] = word_count;
   }
 
+  // Keep original entry leaders: an edge entering at the test can bypass a
+  // preceding MOVZ unless they share a block.
+  for (uint32_t b = 0u; b < real_nb; ++b) {
+    const uint32_t end = tmp_end[b];
+    if (end - tmp_start[b] < 2u || end >= word_count) continue;
+    DecInsn& branch = out->dec[end - 1u];
+    const DecInsn& def = out->dec[end - 2u];
+    if (branch.target_idx >= word_count || branch.rd >= kNumGpRegs ||
+        def.kind != DEC_MOVZ || def.rd != branch.rd ||
+        (def.width != 32u && def.width != 64u) ||
+        def.aux >= def.width / 16u || def.imm_u > 0xFFFFu) {
+      continue;
+    }
+
+    // A W destination zeroes the upper half of X; a W test sees only
+    // the low half, even if MOVZ wrote X.
+    const uint64_t value = def.imm_u << (def.aux * 16u);
+    bool taken;
+    if (branch.kind == DEC_CBZ || branch.kind == DEC_CBNZ) {
+      if (branch.width != 32u && branch.width != 64u) continue;
+      const uint64_t observed = branch.width == 32u ? value & 0xFFFFFFFFu : value;
+      taken = (observed == 0u) == (branch.kind == DEC_CBZ);
+    } else if (branch.kind == DEC_TBZ || branch.kind == DEC_TBNZ) {
+      if (branch.aux >= 64u) continue;
+      taken = (((value >> branch.aux) & 1u) == 0u) == (branch.kind == DEC_TBZ);
+    } else {
+      continue;
+    }
+
+    // Normalize before successor construction so the impossible return arm
+    // cannot contribute opaque ABI evidence.
+    if (taken) {
+      branch.kind = DEC_B;
+    } else {
+      const uint64_t pc = branch.pc;
+      branch = DecInsn{};
+      branch.kind = DEC_NOP;
+      branch.target_idx = kInvalidTargetIdx;
+      branch.pc = pc;
+    }
+  }
+
   uint32_t synth_nb = 0u;
   for (uint32_t b = 0u; b < real_nb; ++b) {
     const DecInsn& last = out->dec[tmp_end[b] - 1u];

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #include "decompiler/ir/ir_decompile.hpp"
 
@@ -101,11 +102,13 @@ int main() {
 
   // The noreturn call may also be the last word of the function; its block has
   // no successor and the other path still returns its own value.
-  // mov w1,#7 ; cbz w0,+12 ; bl <callee> ; mov w0,w1 ; ret  with the call last:
-  // mov w0,#5 ; cbz w0,+8 ; ret ; bl <callee>
-  const uint32_t last_call[] = {0x528000a0u /* mov w0,#5 */, 0x34000040u /* cbz w0,+8 */, kRet,
-                                0x94000100u /* bl (base+0xC)+0x400 */};
-  {
+  // Dynamic W0 exercises a reachable last-word abort. Separately,
+  // MOV W0,#5 makes that same edge impossible and must emit only return 5.
+  for (const bool dynamic : {true, false}) {
+    const uint32_t last_call[] = {
+        dynamic ? 0xD503201Fu : 0x528000A0u, 0x34000040u, kRet,
+        0x94000100u /* bl (base+0xC)+0x400 */,
+    };
     IrV2Result r{};
     // Target of the BL at word 3 is 0x200c + 0x400 = 0x240c.
     g_callee_name = "abort";
@@ -125,7 +128,8 @@ int main() {
       return "abort";
     };
     assert(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &r) == HEX_OK);
-    assert(contains(r, "abort("));
+    assert(contains(r, "abort(") == dynamic);
+    if (!dynamic) assert(contains(r, "return 5"));
   }
   std::puts("test_arm64_noreturn_call_native: OK");
   return 0;

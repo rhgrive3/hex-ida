@@ -1904,7 +1904,45 @@ static void test_zero_register_branch_prunes_opaque_return_arm() {
   run(0xB7080060u, false, false); // tbnz x0, #33, +12
 }
 
+static void test_local_movz_branch_prunes_opaque_return_arm() {
+  auto run = [&](uint32_t def, uint32_t branch, bool taken, bool must_emit, bool bypass = false) {
+    const uint32_t words[] = {
+        0xA9BF7BFDu,
+        bypass ? 0xB4000040u : 0xD503201Fu,  // cbz x0,+8 enters at the tested branch
+        def, branch, taken ? enc_bl(16) : 0xD2800020u, 0x14000002u,
+        taken ? 0xD2800020u : enc_bl(16), 0xA8C17BFDu, enc_ret(),
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.callee_name = resolve_tail_target;
+    IrV2Result res{};
+    const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (must_emit) {
+      CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
+      CHECK(str_contains(res.text, res.text_len, "return 1"));
+      CHECK(!str_contains(res.text, res.text_len, "target("));
+    } else {
+      CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+    }
+  };
+  run(0x52800001u, 0x34000061u, true, true);   // MOVZ W1,#0; CBZ W1
+  run(0xD2C00021u, 0x34000061u, true, true);   // MOVZ X1,#1,LSL#32; CBZ W1
+  run(0xD2C00021u, 0xB5000061u, true, true);   // same X1; CBNZ X1
+  run(0xD2C00021u, 0xB4000061u, false, true);  // same X1; CBZ X1
+  run(0x52A00021u, 0xB6080061u, true, true);   // MOVZ W1,#1,LSL#16; TBZ X1,#33
+  run(0xD2C00041u, 0xB7080061u, true, true);   // MOVZ X1,#2,LSL#32; TBNZ X1,#33
+  run(0x52800002u, 0x34000061u, true, false);  // W1 is not defined by MOVZ W2
+  run(0x52800001u, 0x34000061u, true, false, true);  // another entry can bypass MOVZ
+}
+
 int main() {
+  test_local_movz_branch_prunes_opaque_return_arm();
   test_zero_register_branch_prunes_opaque_return_arm();
   test_explicit_void_shared_return_discards_bank_residue();
   test_verified_void_proto_phi_and_fp_interaction();
