@@ -6385,6 +6385,26 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           }
         } else {
           value = lctx.build_val_expr(term.val, 0u);
+          // A PHI merging only scalar SIMD definitions can still be lowered
+          // as a raw 128-bit carrier even without a wide incoming value.
+          // The selected scalar return consumes its low S/D bits, not the
+          // numeric value of that integer carrier. Preserve its other uses.
+          if (ret_ty.kind == CTYPE_FLOAT && ret_ty.ptr_depth == 0u &&
+              (ret_ty.width_bits == 32u || ret_ty.width_bits == 64u) &&
+              ret_id < inst_count && input.insts[ret_id].op == OP_PHI &&
+              input.insts[ret_id].reg_class == REG_CLASS_VEC &&
+              value && value->type.ptr_depth == 0u && value->type.width_bits == 128u &&
+              (value->type.kind == CTYPE_UINT || value->type.kind == CTYPE_INT)) {
+            CExpr* bits = lctx.required_cast(CType::u(ret_ty.width_bits), value, term.pc, b);
+            value = bits ? builder.make_bit_cast(ret_ty, bits, term.pc, b) : nullptr;
+            if (!value) {
+              // The valid non-null operands above leave allocation failure as
+              // the only possible cause. Preserve the public OOM status.
+              res.arena_oom = true;
+              res.arena_bytes_used = out_arena.used() - arena_start;
+              return res;
+            }
+          }
         }
         if ((!input.user_ctx || !input.user_ctx->has_ret_type()) &&
             ret_ty.ptr_depth == 0u && ret_ty.width_bits > 0u && ret_ty.width_bits <= 64u &&

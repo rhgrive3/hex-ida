@@ -1294,6 +1294,67 @@ static void test_known_fp_callee_return_forwarded_from_d0() {
   }
 }
 
+static void test_scalar_fp_callee_join_preserves_return_bits() {
+  // Two resolver-proven scalar callees reach a single RET. The shared
+  // SIMD PHI can use a raw 128-bit carrier; a scalar return must view its
+  // low 32/64 bits rather than numerically converting the carrier.
+  const uint32_t words[] = {
+      0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+      0xB4000060u,  // cbz x0, -> 4
+      enc_bl(16),   // bl callee_a
+      0x14000002u,  // b -> 5
+      enc_bl(32),   // bl callee_b
+      0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+      enc_ret(),
+  };
+  auto resolve = [](void* user, uint64_t target, uint32_t, CallPrototype* proto) -> bool {
+    if (target != kBase + (2u + 16u) * 4u &&
+        target != kBase + (4u + 32u) * 4u) return false;
+    *proto = CallPrototype{};
+    proto->has_args = true;
+    proto->has_return = true;
+    proto->fixed_param_count = -1;
+    proto->ret = *static_cast<const TypeDesc*>(user);
+    return true;
+  };
+  const struct Case {
+    const char* type;
+    uint32_t bits;
+    const char* return_view;
+  } cases[] = {
+      {"float", 32u, "return ((union { uint32_t from; float to; })"},
+      {"double", 64u, "return ((union { uint64_t from; double to; })"},
+      {"uint64_t", 64u, "return v"},
+  };
+  for (auto abi : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+    for (const auto& c : cases) {
+      TypeDesc result{};
+      result.type_name = c.type;
+      result.bits = c.bits;
+      result.bytes = c.bits / 8u;
+      const SsaCallProtoLookup lookup{resolve, &result};
+      for (bool explicit_return : {false, true}) {
+        hex::Arena out, scratch;
+        out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+        scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+        hex::decompiler::UserDecompileContext uctx{};
+        if (explicit_return) CHECK(uctx.set_func("f", 1u, c.type, std::strlen(c.type)) == HEX_OK);
+        IrV2Inputs in{};
+        in.words = words;
+        in.word_count = sizeof(words) / sizeof(words[0]);
+        in.base_addr = kBase;
+        in.abi_variant = abi;
+        in.protos = &lookup;
+        if (explicit_return) in.user_ctx = &uctx;
+        IrV2Result res{};
+        CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+        CHECK(res.validate.ok && res.text != nullptr);
+        CHECK(str_contains(res.text, res.text_len, c.return_view));
+      }
+    }
+  }
+}
+
 static void test_explicit_fp_return_view_requires_matching_width() {
   // Same known double call, with and without a real FCVT S0,D0.
   const uint32_t forwarded[] = {0xA9BF7BFDu, enc_bl(16), 0xA8C17BFDu, enc_ret()};
@@ -1952,6 +2013,7 @@ int main() {
   test_known_ptr_callee_followed_by_double_load_returns_double();
   test_known_fp_callee_result_at_opaque_or_proven_call();
   test_known_fp_callee_return_forwarded_from_d0();
+  test_scalar_fp_callee_join_preserves_return_bits();
   test_explicit_fp_return_view_requires_matching_width();
   test_svc_without_syscall_contract_is_rejected();
   test_phi_with_narrow_counter_keeps_pointer_param_wide();
