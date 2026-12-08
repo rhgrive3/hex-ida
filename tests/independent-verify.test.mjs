@@ -10,7 +10,7 @@
 // checks prerequisites before scheduling this test.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawnSync as nodeSpawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,6 +19,18 @@ import { checkNeeds, runRegistry } from '../tools/validation/run-registry.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOOL = path.join(ROOT, 'tools/validation/independent-verify');
+
+// A timed-out direct child must not be able to ignore the termination signal.
+function spawnSync(command, args, options) {
+  return nodeSpawnSync(command, args, { ...options, killSignal: 'SIGKILL' });
+}
+
+test('bounded verifier subprocess kills a SIGTERM-resistant direct child', {skip: process.platform === 'win32'}, () => {
+  const probe = spawnSync('python3', ['-c', 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print("ready", flush=True); time.sleep(60)'], {encoding:'utf8', timeout:2000});
+  assert.equal(probe.error?.code, 'ETIMEDOUT');
+  assert.equal(probe.signal, 'SIGKILL');
+  assert.equal(probe.stdout.trim(), 'ready');
+});
 
 test('independent verifier self-test (identity, mutants, fixtures, lifter, SMT)', { timeout: 900_000 }, () => {
   const out = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-iv-selftest-'));

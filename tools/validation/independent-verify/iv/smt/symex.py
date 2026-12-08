@@ -557,7 +557,7 @@ def exec_insn(ex: Executor, st: State, w: int):
         if bits(w, 22, 22) != sf or (not sf and lsb >= 32) or bits(w, 30, 29):
             raise Unsupported(w, "reserved extract")
         hi, lo = ex.gx(st, rn, W), ex.gx(st, rm, W)
-        r = z3.Extract(lsb + W - 1, lsb, z3.Concat(hi, lo)) if True else None
+        r = z3.Extract(lsb + W - 1, lsb, z3.Concat(hi, lo))
         ex.sx(st, rd, r)
         return done("EXTR")
     # ---------------- logical shifted register
