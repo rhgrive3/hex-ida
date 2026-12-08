@@ -386,6 +386,28 @@ static uint16_t arm64_long_double_bits(hex::abi::Arm64AbiVariant abi) {
   return 0u;
 }
 
+// Width of a well-known Apple floating typedef, or 0. These names keep the
+// user's spelling in the output but are not part of the generic C type
+// parser, whose other callers must keep treating them as opaque.
+static uint32_t known_fp_alias_bits(const char* s, uint32_t n) {
+  while (n > 0u && (s[0] == ' ' || s[0] == '\t')) { ++s; --n; }
+  while (n > 0u && (s[n - 1u] == ' ' || s[n - 1u] == '\t')) --n;
+  auto eq = [&](const char* lit) -> bool {
+    uint32_t i = 0u;
+    for (; i < n && lit[i] != '\0'; ++i) {
+      if (s[i] != lit[i]) return false;
+    }
+    return i == n && lit[i] == '\0';
+  };
+  // CGFloat is double on every 64-bit Apple target.
+  if (eq("CGFloat") || eq("NSTimeInterval") || eq("CFTimeInterval") ||
+      eq("CFAbsoluteTime") || eq("Float64")) {
+    return 64u;
+  }
+  if (eq("Float32")) return 32u;
+  return 0u;
+}
+
 static SsaBuildOptions::ExplicitRetBank user_explicit_ret_bank(
     const hex::decompiler::UserDecompileContext* ctx, hex::abi::Arm64AbiVariant abi) {
   if (user_declares_void_return(ctx)) return SsaBuildOptions::ExplicitRetBank::VOID;
@@ -1038,10 +1060,16 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     // observed as S0 is a bit view, not a double-to-float conversion.
     // Until a matching return root is available, reject the mismatch.
     const bool declared_fp = declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE;
+    // An unresolved spelling is no evidence that the declared type is FP:
+    // only admit an FP result under a known Apple FP alias of the same width.
+    const uint32_t alias_fp_bits = declared.is_unknown()
+        ? known_fp_alias_bits(in.user_ctx->ret_type, in.user_ctx->ret_type_len)
+        : 0u;
     const bool declared_return_bank_mismatch = !user_declares_void_return(in.user_ctx) &&
         (declared_fp
           ? (!fn.has_ret_val || !fn.ret_is_fp || declared.bit_width != fn.ret_width)
-          : (!declared.is_unknown() && fn.ret_is_fp));
+          : (fn.ret_is_fp &&
+             (!declared.is_unknown() || alias_fp_bits == 0u || alias_fp_bits != fn.ret_width)));
     if (declared_return_bank_mismatch) {
       out->status = HEX_ERR_UNSUPPORTED;
       out->failed_stage = IRV2_VALIDATE;

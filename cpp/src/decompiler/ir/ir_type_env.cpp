@@ -464,6 +464,38 @@ IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bit
     }
   }
 
+  // Any other valid ISO C spelling of a standard integer type, in any keyword
+  // order ("long int", "long unsigned int", "short int"). An unresolved
+  // spelling must not hide a GP/FP return-bank mismatch. Both ARM64 ABIs are
+  // LP64, so long and long long are 64 bits.
+  {
+    uint32_t n_signed = 0u, n_unsigned = 0u, n_int = 0u, n_long = 0u, n_short = 0u, n_char = 0u;
+    bool all_keywords = true;
+    uint32_t i = 0u;
+    while (i < n && all_keywords) {
+      while (i < n && ascii_is_space(p[i])) ++i;
+      const uint32_t s = i;
+      while (i < n && !ascii_is_space(p[i])) ++i;
+      const char* w = p + s;
+      const uint32_t wl = i - s;
+      if (wl == 0u) break;
+      if (str_eq_lit(w, wl, "signed")) ++n_signed;
+      else if (str_eq_lit(w, wl, "unsigned")) ++n_unsigned;
+      else if (str_eq_lit(w, wl, "int")) ++n_int;
+      else if (str_eq_lit(w, wl, "long")) ++n_long;
+      else if (str_eq_lit(w, wl, "short")) ++n_short;
+      else if (str_eq_lit(w, wl, "char")) ++n_char;
+      else all_keywords = false;
+    }
+    const bool valid = all_keywords && n_signed + n_unsigned <= 1u && n_int <= 1u && n_long <= 2u &&
+                       n_short <= 1u && n_char <= 1u && !(n_short && n_long) &&
+                       !(n_char && (n_int || n_short || n_long));
+    if (valid && n_signed + n_unsigned + n_int + n_long + n_short + n_char > 0u) {
+      const uint8_t bits = n_char ? 8u : n_short ? 16u : n_long ? 64u : 32u;
+      return n_unsigned ? IrType::uint_n(bits) : IrType::int_n(bits);
+    }
+  }
+
   // G9: Unrecognized string without evidence stays UNKNOWN.
   return IrType::unknown();
 }

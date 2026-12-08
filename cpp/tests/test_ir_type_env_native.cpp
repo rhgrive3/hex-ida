@@ -343,6 +343,34 @@ void test_type_lattice_and_c_parsing(void) {
   const IrType t_u64 = parse_c_type("unsigned __int64");
   assert(t_u64.kind == TypeKind::UINT_N && t_u64.bit_width == 64u);
 
+  const char* const signed_long_spellings[] = {"long int", "signed long int", "long long int",
+      "signed long long int", "const long int", "long int const"};
+  for (const char* spelling : signed_long_spellings) {
+    const IrType t = parse_c_type(spelling);
+    assert(t.kind == TypeKind::INT_N && t.bit_width == 64u);
+  }
+  const char* const unsigned_long_spellings[] = {"unsigned long int", "unsigned long long int"};
+  for (const char* spelling : unsigned_long_spellings) {
+    const IrType t = parse_c_type(spelling);
+    assert(t.kind == TypeKind::UINT_N && t.bit_width == 64u);
+  }
+  assert(parse_c_type("long int_alias").is_unknown());
+  // Every keyword order of the standard integer types resolves; invalid
+  // combinations stay unknown rather than guessing a width.
+  struct KwCase { const char* s; TypeKind k; uint16_t bits; };
+  const KwCase kw_cases[] = {
+      {"long unsigned int", TypeKind::UINT_N, 64u}, {"int long", TypeKind::INT_N, 64u},
+      {"short int", TypeKind::INT_N, 16u}, {"unsigned short int", TypeKind::UINT_N, 16u},
+      {"short unsigned", TypeKind::UINT_N, 16u}, {"long  long", TypeKind::INT_N, 64u},
+      {"char unsigned", TypeKind::UINT_N, 8u}, {"int signed", TypeKind::INT_N, 32u}};
+  for (const KwCase& c : kw_cases) {
+    const IrType t = parse_c_type(c.s);
+    assert(t.kind == c.k && t.bit_width == c.bits);
+  }
+  const char* const invalid_kw[] = {"long long long", "short long", "signed unsigned",
+      "char int", "int int", "long Foo"};
+  for (const char* s : invalid_kw) assert(parse_c_type(s).is_unknown());
+
   const IrType t_ptr2 = parse_c_type("const char **");
   assert(t_ptr2.kind == TypeKind::PTR && t_ptr2.ptr_depth == 2u && t_ptr2.is_const == 1u);
 
