@@ -1,0 +1,75 @@
+name: One-shot exact-main generated train d7f00288
+on:
+  push:
+    branches: [repair/generated-train-runner-d7f00288]
+    paths: ['.github/workflows/one-shot-generated-d7f00288.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    env:
+      SOURCE_SHA: d7f002880e76d67b8cf5968c0069d36932c341a5
+      TARGET_BRANCH: automation/generated-d7f002880e76d67b8cf5968c0069d36932c341a5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d7f002880e76d67b8cf5968c0069d36932c341a5
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22
+      - name: Install canonical WASM build toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen node-acorn
+          /usr/lib/llvm-18/bin/clang++ --version | grep -E 'clang version 18[.]'
+          /usr/lib/llvm-18/bin/wasm-ld --version
+          wasm-opt --version
+          echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
+      - name: Regenerate exact source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          npm ci --no-audit --no-fund
+          node scripts/build-wasm.mjs
+          npm run userscript:build
+          git restore --source=HEAD --worktree -- js/userscript/deployment-identity.generated.js
+          node scripts/generate-manifest.mjs
+          node tools/docs/gen-facts.mjs
+      - name: Require all five WO5 OOM tests to pass
+        run: |
+          set -euo pipefail
+          node --test tests/perf/wo5-large-function-oom.test.mjs | tee "$RUNNER_TEMP/wo5.tap"
+          grep -Fx '# tests 5' "$RUNNER_TEMP/wo5.tap"
+          grep -Fx '# pass 5' "$RUNNER_TEMP/wo5.tap"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/wo5.tap"
+          node tools/docs/gen-facts.mjs --check
+      - name: Stage only generated artifacts
+        run: |
+          set -euo pipefail
+          allowed=(wasm/hex_engine.wasm js/core/hex-engine-wasm.js userscript/hex.user.template.js userscript/release-version.json MANIFEST.json docs/generated/facts.json docs/generated/FACTS.md)
+          git add -- "${allowed[@]}"
+          git diff --exit-code
+          test -z "$(git ls-files --others --exclude-standard)"
+          test -n "$(git diff --cached --name-only)"
+          node --input-type=module -e 'import {validateGeneratedOutputPr} from "./tools/validation/generated-output-policy.mjs"; import {execFileSync} from "node:child_process"; const changedFiles=execFileSync("git",["diff","--cached","--name-only"],{encoding:"utf8"}).trim().split("\n"); const result=validateGeneratedOutputPr({changedFiles,labels:["generated-train"]}); if(!result.ok || result.sourceTouched.length){console.error(result);process.exit(1)} console.log(result);'
+          git diff --cached --stat
+      - name: Publish verified generated-only commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_SHA"
+          test "$(git ls-remote origin "refs/heads/$TARGET_BRANCH" | cut -f1)" = "$SOURCE_SHA"
+          git config user.name 'hex-generated[bot]'
+          git config user.email 'hex-generated[bot]@users.noreply.github.com'
+          git -c core.hooksPath=/dev/null commit -m "chore(generated): regenerate exact main $SOURCE_SHA"
+          git -c core.hooksPath=/dev/null push origin "HEAD:refs/heads/$TARGET_BRANCH"
+          git rev-parse HEAD
