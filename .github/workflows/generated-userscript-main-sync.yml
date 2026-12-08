@@ -28,6 +28,8 @@ jobs:
     if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      changed: ${{ steps.projection.outputs.changed }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -90,8 +92,51 @@ jobs:
           changed=$(node tools/validation/generated-train.mjs stage)
           [[ "$changed" == true || "$changed" == false ]]
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
-      - name: Publish exact-source generated-only PR
+      - name: Export validated projection
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.projection.outputs.changed == 'true'
+        shell: bash
+        run: git diff --cached --binary --full-index HEAD > "$RUNNER_TEMP/generated-projection.patch"
+      - name: Upload validated projection
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.projection.outputs.changed == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: generated-projection-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/generated-projection.patch
+          if-no-files-found: error
+          retention-days: 7
+
+  # G-RED-FREEZE watches the sync job, not publishing credentials or API health.
+  publish:
+    needs: sync
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.sync.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        with:
+          name: generated-projection-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/generated-projection
+      - name: Revalidate transferred projection before publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          git apply --index --binary "$RUNNER_TEMP/generated-projection/generated-projection.patch"
+          changed=$(node tools/validation/generated-train.mjs stage)
+          [[ "$changed" == true ]]
+      - name: Publish exact-source generated-only PR
         env:
           GH_TOKEN: ${{ secrets.GENERATED_TRAIN_TOKEN }}
         shell: bash
