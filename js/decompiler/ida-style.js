@@ -1536,11 +1536,7 @@ function divisionSamples(D, signed) {
 const floorShift = (v, s) => (v >= 0n ? v >> s : -((-v + (1n << s) - 1n) >> s));
 const truncDiv = (a, b) => (a < 0n ? -((-a) / b) : a / b);
 
-/**
- * Divisor that a magic multiply + shift computes, or null. The result is
- * only accepted when the exact formula agrees with C division on edge and
- * random inputs and the magic constant satisfies the error bound.
- */
+/** #10026: sufficient all-input error bound, plus sampled sanity checks. */
 export function magicDivisor(M, S, kind) {
   const wasmRes = magicDivisorWasm(M, S, kind);
   if (wasmRes !== undefined) return wasmRes;
@@ -1551,11 +1547,7 @@ export function magicDivisor(M, S, kind) {
     if (D < 2n || D > 0x7FFFFFFFn) continue;
     const e = M * D - pow;
     if (e <= 0n) continue;
-    // #10026: an all-input sufficient bound, not a sampling heuristic.
-    // x*M - floor(x/D)*pow = (r*pow + x*e)/D (0 <= r < D).
-    // Positive domain requires [0,pow); negative magnitude (0,pow].
-    // M=1083612994,S=46,D=64939 has e=39702: x=4294935581
-    // gives 66138 rather than 66137 if admitted without a proof.
+    // #10026: residual=(r*pow+x*e)/D; M=1083612994,S=46,D=64939,x=4294935581 yields 66138 instead of 66137.
     if (kind === 'unsigned' ? e * 0xFFFFFFFFn >= pow : e * 0x80000000n > pow) continue;
     const ok = divisionSamples(D, kind !== 'unsigned').every((x) => {
       const t = x * M;
