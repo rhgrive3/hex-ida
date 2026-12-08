@@ -39,6 +39,23 @@ function makeDiamondEarlyExitCfg(diamonds) {
   return new Uint32Array(words);
 }
 
+function makeDenseEmitRetryFn() {
+  // 344-word (<= 512) function whose structured C + AST + linemap exceeds the
+  // 1 MiB fixed emit arena, exercising the cold-start outlier retry onto the
+  // 4 MiB dynamic emit arena even after a 36 MiB scratch lease is already active.
+  const words = [0xa9bf7bfd, 0x910003fd];
+  for (let k = 0; k < 80; k += 1) {
+    words.push(0x4c402000, 0x4c002000);
+  }
+  for (let c = 0; c < 6; c += 1) {
+    for (let i = 0; i < 10; i += 1) {
+      words.push(0xdac00000, 0xf9000020, i + 2 < 10 ? 0xb4000082 : 0x91000400);
+    }
+  }
+  words.push(0xa8c17bfd, 0xd65f03c0);
+  return new Uint32Array(words);
+}
+
 function instantiateFreshWasm() {
   const mod = new WebAssembly.Module(fs.readFileSync(WASM_PATH));
   const inst = new WebAssembly.Instance(mod, {});
@@ -98,7 +115,6 @@ test('WO-5: ir_structurer diamond CFG respects AST byte budget and never OOMs', 
 });
 
 test('WO-5: type_arena and decompiler PageBroker are strictly disjoint in both init orders', () => {
-  const medWords = makeArm64Fn(512);
   const largeWords = makeArm64Fn(4096);
 
   // Order A: type_arena initialized & written BEFORE large decompile
@@ -121,13 +137,14 @@ test('WO-5: type_arena and decompiler PageBroker are strictly disjoint in both i
     assert.deepEqual(after, sentinel, 'type_arena slot bytes must remain untouched after large decompile');
   }
 
-  // Order B: medium decompile -> type_arena init & write -> large decompile (tier upgrade)
+  // Order B: 1024-word decompile (initializes broker) -> type_arena init & write -> 4096-word upgrade (re-anchor)
   {
+    const midBrokerWords = makeArm64Fn(1024);
     const ex = instantiateFreshWasm();
     ex.hex_engine_scratch_reset();
-    const p1 = ex.hex_engine_scratch_alloc(medWords.byteLength);
-    new Uint32Array(ex.memory.buffer, p1, medWords.length).set(medWords);
-    assert.equal(ex.hex_engine_decompile_arm64(p1, medWords.length, 0x100031000n, 0, 0, 0), 0);
+    const p1 = ex.hex_engine_scratch_alloc(midBrokerWords.byteLength);
+    new Uint32Array(ex.memory.buffer, p1, midBrokerWords.length).set(midBrokerWords);
+    assert.equal(ex.hex_engine_decompile_arm64(p1, midBrokerWords.length, 0x100031000n, 0, 0, 0), 0);
 
     assert.equal(ex.hex_type_arena_init(), 0);
     const slotOff = ex.hex_type_arena_alloc_slot(0, 4096);
@@ -168,4 +185,47 @@ test('WO-5: production JS bridge (wasmDecompileArm64Function) handles WASM memor
   }
   const ex = getHexEngineExports();
   assert.ok(ex.memory.buffer.byteLength <= MAX_WASM_BYTES);
+});
+
+test('WO-5: <=512-word shared-scratch tier avoids premature PageBroker growth and retries >1MiB emit cleanly cold or warm', () => {
+  const medWords = makeArm64Fn(512);
+  const denseMed = makeDenseEmitRetryFn();
+  const largeWords = makeArm64Fn(4096);
+  const runOn = (ex, words, baseAddr) => {
+    ex.hex_engine_scratch_reset();
+    const ptr = ex.hex_engine_scratch_alloc(words.byteLength);
+    assert.ok(ptr > 0);
+    new Uint32Array(ex.memory.buffer, ptr, words.length).set(words);
+    const rc = ex.hex_engine_decompile_arm64(ptr, words.length, baseAddr, 0, 0, 1);
+    assert.equal(rc, 0, `expected HEX_OK for wc=${words.length}, got ${rc}`);
+    assert.ok(ex.memory.buffer.byteLength <= MAX_WASM_BYTES);
+    const tp = ex.hex_engine_decompile_get_text_ptr();
+    const tl = ex.hex_engine_decompile_get_text_len();
+    assert.ok(tp > 0 && tl > 0);
+    return crypto.createHash('sha256').update(new Uint8Array(ex.memory.buffer, tp, tl)).digest('hex');
+  };
+
+  // A normal <=512-word function must stay on the 8 MiB shared scratch reservation
+  // rather than prematurely committing a 6 MiB PageBroker lease (~24.7 MiB).
+  const medEx = instantiateFreshWasm();
+  runOn(medEx, medWords, 0x10000n);
+  assert.ok(
+    medEx.memory.buffer.byteLength < 16 * 1024 * 1024,
+    `expected <=512-word function to stay under 16 MiB on shared scratch, got ${medEx.memory.buffer.byteLength} B`,
+  );
+
+  // Warm/cold parity for a <=512-word >1 MiB emit outlier: on the shared-scratch
+  // tier this exercises the 4 MiB dynamic-emit retry both cold and after a 4096-word
+  // warmup (with zero extra linear-memory growth on the warm instance). The standalone
+  // emit-below-cap retry predicate (36 MiB scratch + 1 MiB emit) is unit-tested in
+  // cpp/tests/test_engine_runtime_native.cpp.
+  const coldEx = instantiateFreshWasm();
+  const coldHash = runOn(coldEx, denseMed, 0x10000n);
+
+  const warmEx = instantiateFreshWasm();
+  runOn(warmEx, largeWords, 0x20000n);
+  const memAfterLarge = warmEx.memory.buffer.byteLength;
+  const warmHash = runOn(warmEx, denseMed, 0x10000n);
+  assert.equal(warmHash, coldHash, 'warm-instance output must match cold-instance output byte-for-byte');
+  assert.equal(warmEx.memory.buffer.byteLength, memAfterLarge, 'retry must reuse existing leases with zero extra growth');
 });
