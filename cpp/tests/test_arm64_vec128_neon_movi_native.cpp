@@ -26,6 +26,7 @@ constexpr uint32_t kFaddD0D0D1      = 0x1e612800u;  // FADD D0, D0, D1
 constexpr uint32_t kFaddV0_4s       = 0x4e21d400u;  // FADD V0.4S, V0.4S, V1.4S
 constexpr uint32_t kFmovD8D0        = 0x1e604008u;  // FMOV D8, D0
 constexpr uint32_t kFmulD0D0D8      = 0x1e680800u;  // FMUL D0, D0, D8
+constexpr uint32_t kFmulD0D8D8      = 0x1e680900u;  // FMUL D0, D8, D8
 constexpr uint32_t kLdrQ8_X0        = 0x3dc00008u;  // LDR Q8, [X0]
 constexpr uint32_t kStrQ8_X1        = 0x3d800028u;  // STR Q8, [X1]
 
@@ -210,6 +211,24 @@ int main() {
   }
 
   // 6. Positive: v8 CLOBBER_KEEP_LO64 across conditional BL used only as 64-bit D8.
+  //    The callee is void, so X0 at the RET joins the entry X0 with dead
+  //    call residue and D0 = d8 * d8 is the result (PR #10016 review round 3
+  //    F2: this used to publish `int64_t` returning the void call's X0).
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_void_noargs_proto;
+    const uint32_t words[] = {
+        kFmovD8D0,
+        kCbzX0_Plus8,
+        kBl_0x1000,
+        kFmulD0D8D8,
+        kRet,
+    };
+    decompile_check(words, "v8_keep_lo64_phi", true, "double v8_keep_lo64_phi(", "int64_t v8_keep_lo64_phi(", &protos);
+  }
+  // 6b. Negative: `fmul d0, d0, d8` after the void call reads the clobbered
+  //     D0, so no C function has this body: fail closed (the old `int64_t`
+  //     output returned the void call's X0 instead).
   {
     SsaCallProtoLookup protos{};
     protos.resolve = resolve_void_noargs_proto;
@@ -220,7 +239,7 @@ int main() {
         kFmulD0D0D8,
         kRet,
     };
-    decompile_check(words, "v8_keep_lo64_phi", true, nullptr, nullptr, &protos);
+    decompile_check(words, "v8_keep_lo64_phi_clobbered_d0", false, nullptr, nullptr, &protos);
   }
 
   // 7. Negative (fail-closed): unlowered NEON arithmetic on Q-load must reject.

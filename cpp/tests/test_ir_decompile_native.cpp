@@ -2091,6 +2091,177 @@ static void test_direct_gp_use_resolves_opaque_join() {
   run(0x340000c1u, 0xb9000a88u, HEX_ERR_UNSUPPORTED);  // only forwarded
 }
 
+static void test_t1_resolves_gp_join_with_compare_only_d0() {
+  // PR #10016 review round 3 F4:
+  //   long D1(long c, double *pd) { if (*pd > 0.5) return c; return c * gl(1); }
+  // (clang-18 -O2). One arm returns the untouched X0 parameter with D0 = the
+  // fcmp constant 0.5; the other returns `mul x0, x8, x19` of gl's X0 with D0
+  // = gl's clobber. The mul reads gl's X0, so gl returns in the GP bank, its
+  // D0 is residue and an FP return of D1 is impossible (Theorem T1): the
+  // result is `long`. The unmodified code refused it (ret_abi_ambiguous).
+  auto run = [&](uint32_t cmp, uint32_t result, Arm64AbiVariant variant, HexStatus want) {
+    const uint32_t words[] = {
+        0x1e6c1000u,  // fmov d0, #0.5
+        0xfd400021u,  // ldr d1, [x1]
+        cmp,          // fcmp d1, d0 | fcmp d1, #0.0
+        0x5400018cu,  // b.gt -> ret
+        0xa9be7bfdu,  // stp x29, x30, [sp, #-32]!
+        0xf9000bf3u,  // str x19, [sp, #16]
+        0x910003fdu,  // mov x29, sp
+        0xaa0003f3u,  // mov x19, x0
+        0x52800020u,  // mov w0, #1
+        enc_bl(64),   // bl gl
+        0xaa0003e8u,  // mov x8, x0
+        0xaa1303e0u,  // mov x0, x19
+        result,       // mul x0, x8, x19 | mov x0, x8
+        0xf9400bf3u,  // ldr x19, [sp, #16]
+        0xa8c27bfdu,  // ldp x29, x30, [sp], #32
+        enc_ret(),
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = variant;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == want);
+    if (want == HEX_OK) {
+      CHECK(res.validate.ok && res.text != nullptr);
+      CHECK(str_contains(res.text, res.text_len, "int64_t f") ||
+            str_contains(res.text, res.text_len, "int64_t sub_"));
+      CHECK(str_contains(res.text, res.text_len, " * a1"));
+      CHECK(!str_contains(res.text, res.text_len, "double sub_") &&
+            !str_contains(res.text, res.text_len, "double f"));
+    }
+  };
+  const uint32_t kFcmpD0 = 0x1e602020u, kFcmpZero = 0x1e602028u;
+  const uint32_t kMul = 0x9b137d00u, kMovX0X8 = 0xaa0803e0u;
+  run(kFcmpD0, kMul, Arm64AbiVariant::AAPCS64, HEX_OK);
+  run(kFcmpD0, kMul, Arm64AbiVariant::DARWIN_ARM64, HEX_OK);
+  // Swift may return X0 and D0 together: T1 does not apply.
+  run(kFcmpD0, kMul, Arm64AbiVariant::DARWIN_SWIFT_ARM64, HEX_ERR_UNSUPPORTED);
+  // D0 = 0.5 with no use but the RET was computed only for the return:
+  // competing FP evidence, still unresolved.
+  run(kFcmpZero, kMul, Arm64AbiVariant::AAPCS64, HEX_ERR_UNSUPPORTED);
+  // gl's X0 only forwarded to the RET is no read: no T1, still unresolved.
+  run(kFcmpD0, kMovX0X8, Arm64AbiVariant::AAPCS64, HEX_ERR_UNSUPPORTED);
+}
+
+// Decompile `words` with one callee prototype (`callee_type`, nullptr for
+// none) at `target`; on success require the function's return type to be
+// `ret_type`.
+static void run_one_proto_case(const uint32_t* words, uint32_t count, uint64_t target,
+                               const TypeDesc* callee_type, HexStatus want,
+                               const char* ret_type) {
+  TailProtoCtx ctx{target, callee_type};
+  const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = count;
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.protos = &lookup;
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == want);
+  if (want == HEX_OK) {
+    CHECK(res.validate.ok && res.text != nullptr);
+    char sig[64];
+    std::snprintf(sig, sizeof(sig), "%s sub_", ret_type);
+    CHECK(str_contains(res.text, res.text_len, sig));
+  }
+}
+
+static TypeDesc proto_type(const char* name) {
+  TypeDesc t{};
+  t.type_name = name;
+  if (name[0] == 'v') {
+    t.is_void = true;
+  } else {
+    t.bits = 64u;
+    t.bytes = 8u;
+    if (name[0] == 'i') t.is_signed = TriBool::TRUE_VAL;
+  }
+  return t;
+}
+
+static void test_result_only_fp_def_competes_with_x0() {
+  // PR #10016 review round 3 F1: `double A1(double a){ g(); return a*2.0; }`
+  // reduced to `bl g; fmov d0, #3.0; ret`. D0 is defined for nothing but the
+  // return, so it is a result as much as g's X0. The unmodified code returned
+  // g's X0 as int64_t and dropped the FP result.
+  const TypeDesc v = proto_type("void"), i64 = proto_type("int64_t");
+  const uint64_t g = kBase + 8u + 64u;
+  const uint32_t words[] = {
+      0xa9bf7bfdu,  // stp x29, x30, [sp, #-16]!
+      0x910003fdu,  // mov x29, sp
+      enc_bl(16),   // bl g
+      0x1e611000u,  // fmov d0, #3.0
+      0xa8c17bfdu,  // ldp x29, x30, [sp], #16
+      enc_ret(),
+  };
+  run_one_proto_case(words, 6u, g, nullptr, HEX_ERR_UNSUPPORTED, nullptr);
+  run_one_proto_case(words, 6u, g, &i64, HEX_ERR_UNSUPPORTED, nullptr);
+  // g declared void: X0 is dead, D0 is the result.
+  run_one_proto_case(words, 6u, g, &v, HEX_OK, "double");
+  // Control: D0 left in d1 instead; g's declared int64_t X0 is the result.
+  uint32_t ctl[6];
+  for (uint32_t k = 0u; k < 6u; ++k) ctl[k] = words[k];
+  ctl[3] = 0x1e611001u;  // fmov d1, #3.0
+  run_one_proto_case(ctl, 6u, g, &i64, HEX_OK, "int64_t");
+}
+
+static void test_void_call_x0_join_is_unwritten() {
+  // PR #10016 review round 3 F2: `double B1(double a,int c){ if (c) g();
+  // return a*2.0; }` (clang-18 -O2) with g declared void. X0 at the RET joins
+  // the entry X0 with g's dead X0; no arm writes a result there. The
+  // unmodified code published `int64_t` returning g's void result.
+  const TypeDesc v = proto_type("void"), i64 = proto_type("int64_t");
+  const uint64_t g = kBase + 20u + 64u;
+  const uint32_t words[] = {
+      0xfc1e0fe8u,  // str d8, [sp, #-32]!
+      0xa9017bfdu,  // stp x29, x30, [sp, #16]
+      0x910043fdu,  // add x29, sp, #16
+      0x1e604008u,  // fmov d8, d0
+      0x34000040u,  // cbz w0, +8
+      enc_bl(16),   // bl g
+      0x1e682900u,  // fadd d0, d8, d8
+      0xa9417bfdu,  // ldp x29, x30, [sp, #16]
+      0xfc4207e8u,  // ldr d8, [sp], #32
+      enc_ret(),
+  };
+  run_one_proto_case(words, 10u, g, &v, HEX_OK, "double");
+  // Without a void declaration g's X0 may be the result: unresolved.
+  run_one_proto_case(words, 10u, g, nullptr, HEX_ERR_UNSUPPORTED, nullptr);
+  run_one_proto_case(words, 10u, g, &i64, HEX_ERR_UNSUPPORTED, nullptr);
+}
+
+static void test_gp_tailcall_exit_blocks_fp_return() {
+  // PR #10016 review round 3 F3: `int E1(long c,double*pd){ if (*pd>0.5)
+  // return c; return gi(c); }` (clang-18 -O2). X0 is never written and D0
+  // holds the fcmp constant, but the tail call returns gi's result: with gi
+  // declared int64_t the function returns in X0. The unmodified code
+  // published `double E1`.
+  const TypeDesc i64 = proto_type("int64_t"), f64 = proto_type("double");
+  const uint64_t gi = kBase + 20u + 64u;
+  const uint32_t words[] = {
+      0x1e6c1000u,  // fmov d0, #0.5
+      0xfd400021u,  // ldr d1, [x1]
+      0x1e602020u,  // fcmp d1, d0
+      0x5400004du,  // b.le +8
+      enc_ret(),
+      0x14000010u,  // b gi
+  };
+  run_one_proto_case(words, 6u, gi, &i64, HEX_ERR_UNSUPPORTED, nullptr);
+  // Control: gi declared double agrees with the FP return.
+  run_one_proto_case(words, 6u, gi, &f64, HEX_OK, "double");
+}
+
 static void test_phi_read_skipped_by_correlated_branch_is_not_direct() {
   // x0 = c ? g(&buf) : h(&buf); then on `c` again either store x0 and return
   // 0.5 in D0, or forward x0/D0. The store reads the X0 PHI, but only after
@@ -2372,6 +2543,10 @@ int main() {
   test_swift_fp_return_with_unchanged_x0_is_consistent();
   test_forwarded_v0_with_hi_piece_returns_this();
   test_direct_gp_use_resolves_opaque_join();
+  test_t1_resolves_gp_join_with_compare_only_d0();
+  test_result_only_fp_def_competes_with_x0();
+  test_void_call_x0_join_is_unwritten();
+  test_gp_tailcall_exit_blocks_fp_return();
   test_phi_read_skipped_by_correlated_branch_is_not_direct();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();

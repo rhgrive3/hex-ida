@@ -6222,6 +6222,30 @@ HexStatus build_arm64_ssa(
           }
         }
         uint8_t* call_has_gp_use = call_has_gp_use_arr;
+        // Values that reach some RET's X0 through COPY/PHI forwarding.
+        uint32_t* ret_x0_flow = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
+        if (!ret_x0_flow) return HEX_ERR_OOM;
+        {
+          uint32_t rf_head = 0u, rf_tail = 0u;
+          auto push_rf = [&](uint32_t id) {
+            if (id >= out->num_insts) return;
+            if ((ret_x0_flow[id >> 5u] >> (id & 31u)) & 1u) return;
+            ret_x0_flow[id >> 5u] |= 1u << (id & 31u);
+            live_work[rf_tail++] = id;
+          };
+          for (uint32_t b = 0u; b < nb; ++b) {
+            if (out->cfg.reachable_mask[b] && out->terms[b].op == TERM_RET) push_rf(out->terms[b].val);
+          }
+          while (rf_head < rf_tail) {
+            const IrInst& ins = out->insts[live_work[rf_head++]];
+            if (ins.op == OP_COPY) {
+              push_rf(ins.src0);
+            } else if (ins.op == OP_PHI && out->phi_args && ins.phi_off <= out->num_phi_args &&
+                       ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
+              for (uint32_t k = 0u; k < ins.phi_cnt; ++k) push_rf(out->phi_args[ins.phi_off + k].val);
+            }
+          }
+        }
         {
           for (uint32_t i = 0u; i < out->num_insts; ++i) {
             const IrInst& u = out->insts[i];
@@ -6243,11 +6267,29 @@ HexStatus build_arm64_ssa(
             // callee returned in the GP bank (dead pre-DCE instructions and
             // return-only COPY/PHI forwarding must not fabricate GP use).
             const bool live_consumer = (((live_non_ret[i >> 5u] >> (i & 31u)) & 1u) != 0u);
-            if (!live_consumer) continue;
             auto mark_direct = [&](uint32_t id, uint32_t at_blk) {
               call_has_genuine_gp_use[id] |=
                   static_cast<uint8_t>(out->insts[id].block == at_blk ? 3u : 1u);
             };
+            if (!live_consumer) {
+              // Guard (PR #10016 review round 3 F4, regression
+              // test_ir_decompile_native test_t1_resolves_gp_join_with_compare_only_d0):
+              // in `long D1(long c,double*pd){ if(*pd>0.5) return c; return c*gl(1); }`
+              // the `mul x0,x8,x19` reading gl's X0 feeds only the RET. It is
+              // still a real read: were D1 returning in D0, that mul would be
+              // dead code computing on a garbage X0. Only a computing
+              // instruction counts; COPY/PHI forwarding to the RET, calls
+              // and clobber placeholders never do.
+              if (((ret_x0_flow[i >> 5u] >> (i & 31u)) & 1u) != 0u &&
+                  u.reg_class == REG_CLASS_GP &&
+                  u.op != OP_COPY && u.op != OP_PHI && u.op != OP_CALL &&
+                  u.op != OP_ICALL && u.op != OP_TAILCALL && u.op != OP_PARAM) {
+                if (u.src0 < out->num_insts) mark_direct(u.src0, u.block);
+                if (u.src1 < out->num_insts) mark_direct(u.src1, u.block);
+                if (u.src2 < out->num_insts) mark_direct(u.src2, u.block);
+              }
+              continue;
+            }
             if (visit_known_call_inputs(i, [&](uint32_t id) {
                   if (id < out->num_insts) {
                     call_has_gp_use[id] = 1u;
@@ -6507,7 +6549,11 @@ HexStatus build_arm64_ssa(
       constexpr uint16_t kJoinGp = 1u, kJoinFp = 2u, kJoinAmbiguous = 4u,
                          kJoinUnwrittenFp = 8u, kJoinOpaqueForward = 16u,
                          kJoinCompetingFp = 64u, kJoinNeutral = 128u,
-                         kJoinProvenNonFpClobber = 256u;
+                         kJoinProvenNonFpClobber = 256u,
+                         kJoinResultOnlyUnwrittenFp = 512u,
+                         // classify_joined_x0 only: no arm of the X0 join
+                         // is written as a result.
+                         kJoinAllUnwritten = 1024u;
       constexpr uint32_t kMaxReturnPairWalk = 8192u;
       auto collect_ret_x0_evidence = [&](uint32_t root, uint32_t b,
                                          bool* out_saw_phi, bool* out_oom) -> uint16_t {
@@ -6558,6 +6604,18 @@ HexStatus build_arm64_ssa(
             return fp.src0 != kNoVal && fp.src0 < out->num_insts && call_ret_is_scalar_fp &&
                    call_ret_is_scalar_fp[fp.src0] != 0u && fp.imm == 0u;
           return true;
+        };
+        // Evidence for an arm whose X0 is not a result but whose D0 is an
+        // explicit scalar FP definition. A D0 that is also consumed by an FP
+        // compare was needed for control flow; one with no other use was
+        // computed only for the return and stays competing FP evidence
+        // even after Theorem T1 disproves an FP return on another arm.
+        auto unwritten_fp_evidence = [&](uint32_t peer) -> uint16_t {
+          const uint32_t fp_id = strip_copy(peer);
+          const bool flag_consumed = fp_id != kNoVal && fp_id < out->num_insts &&
+              ((flag_used[fp_id >> 5u] >> (fp_id & 31u)) & 1u) != 0u;
+          return flag_consumed ? kUnwrittenFp
+                               : static_cast<uint16_t>(kUnwrittenFp | kJoinResultOnlyUnwrittenFp);
         };
         auto push = [&](uint32_t id, uint32_t peer) {
           if (out_oom && *out_oom) return;
@@ -6680,7 +6738,7 @@ HexStatus build_arm64_ssa(
               continue;
             }
             if (strict_fp_return_def(peer)) {
-              evidence |= kUnwrittenFp;
+              evidence |= unwritten_fp_evidence(peer);
               continue;
             }
           }
@@ -6690,7 +6748,7 @@ HexStatus build_arm64_ssa(
               (x0_fp_residue_one(id, kNoVal) ||
                (!eff_opts.is_swift_abi &&
                 is_gp_only_for_fp_transfer(id, kNoVal, /*allow_cvt=*/true, live_non_ret)))) {
-            evidence |= kUnwrittenFp;
+            evidence |= unwritten_fp_evidence(peer);
             continue;
           }
           // Rule C-3: call / indirect call.
@@ -6701,7 +6759,7 @@ HexStatus build_arm64_ssa(
               continue;
             }
             if (call_ret_is_void && call_ret_is_void[id] != 0u) {
-              evidence |= strict_fp_return_def(peer) ? kUnwrittenFp : kNeutral;
+              evidence |= strict_fp_return_def(peer) ? unwritten_fp_evidence(peer) : kNeutral;
               continue;
             }
             // Local GP use does not establish the enclosing return ABI.
@@ -6756,10 +6814,30 @@ HexStatus build_arm64_ssa(
         if (out_saw_phi) *out_saw_phi = saw_phi;
         return evidence;
       };
+      // Theorem T1 disproves an FP return: some arm's D0 is the clobber of
+      // a call whose X0 is genuinely read (or whose prototype is non-FP),
+      // and no arm carries an FP value computed only for the return.
+      auto t1_disproves_fp_return = [&](uint16_t evidence) -> bool {
+        return !eff_opts.is_swift_abi &&
+               (evidence & kJoinProvenNonFpClobber) != 0u &&
+               (evidence & (kJoinFp | kJoinCompetingFp | kJoinResultOnlyUnwrittenFp)) == 0u &&
+               !unconsumed_hi_fp_def_reaches_ret();
+      };
       auto resolve_joined_evidence = [&](uint16_t evidence) -> uint16_t {
         if ((evidence & kJoinAmbiguous) ||
-            ((evidence & kJoinGp) != 0u &&
-             (evidence & (kJoinFp | kJoinUnwrittenFp)) != 0u)) {
+            ((evidence & kJoinGp) != 0u && (evidence & kJoinFp) != 0u)) {
+          return kJoinAmbiguous;
+        }
+        // Guard (PR #10016 review round 3 F4, regression
+        // test_ir_decompile_native test_t1_resolves_gp_join_with_compare_only_d0):
+        // `long D1(long c,double*pd){ if(*pd>0.5) return c; return c*gl(1); }`
+        // joins an untouched-X0 arm whose D0 is the fcmp constant 0.5 with a
+        // `mul` arm whose D0 is gl's clobber. gl's X0 is read, so T1 rules out
+        // an FP return and the result is `long`; refusing it was a
+        // regression. An untouched-X0 arm stays ambiguous when its D0 is
+        // computed only for the return, or when T1 does not hold.
+        if ((evidence & kJoinGp) != 0u && (evidence & kJoinUnwrittenFp) != 0u &&
+            !t1_disproves_fp_return(evidence)) {
           return kJoinAmbiguous;
         }
         if (evidence & kJoinOpaqueForward) {
@@ -6767,13 +6845,9 @@ HexStatus build_arm64_ssa(
           // arm cannot disambiguate an opaque call; only a proven non-FP clobber
           // (in non-Swift ABI with zero competing FP evidence) disproves FP return.
           // An HFA's V1-V3 piece computed only for the return is such
-          // competing evidence too.
-          if (eff_opts.is_swift_abi ||
-              !(evidence & kJoinProvenNonFpClobber) ||
-              (evidence & (kJoinUnwrittenFp | kJoinCompetingFp)) ||
-              unconsumed_hi_fp_def_reaches_ret()) {
-            return kJoinAmbiguous;
-          }
+          // competing evidence too, as is an untouched-X0 arm's D0 computed
+          // only for the return.
+          if (!t1_disproves_fp_return(evidence)) return kJoinAmbiguous;
           return kJoinGp;
         }
         if (evidence & kJoinFp) return kJoinFp;
@@ -6786,7 +6860,20 @@ HexStatus build_arm64_ssa(
         const uint16_t ev = collect_ret_x0_evidence(root, b, &saw_phi, out_oom);
         if (out_oom && *out_oom) return kJoinAmbiguous;
         if (!saw_phi) return 0u;
-        return resolve_joined_evidence(ev);
+        const uint16_t res = resolve_joined_evidence(ev);
+        // Guard (PR #10016 review round 3 F2, regression
+        // test_ir_decompile_native test_void_call_x0_join_is_unwritten):
+        // `double B1(double a,int c){ if (c) g(); return a*2.0; }` with g
+        // declared void joins the entry X0 with g's dead X0. No arm writes a
+        // result to X0, so the join is as unwritten as either input alone;
+        // it was published as `int64_t B1` returning g's void result.
+        if (res == 0u &&
+            (ev & (kJoinUnwrittenFp | kJoinNeutral)) != 0u &&
+            (ev & ~static_cast<uint16_t>(kJoinUnwrittenFp | kJoinNeutral |
+                                         kJoinResultOnlyUnwrittenFp)) == 0u) {
+          return kJoinAllUnwritten;
+        }
+        return res;
       };
       // Helper for Theorem T2: unused explicit scalar FP width at block `b`.
       auto unused_explicit_scalar_fp_width = [&](uint32_t b) -> uint8_t {
@@ -7122,6 +7209,119 @@ HexStatus build_arm64_ssa(
         }
         return gp_xfer_memo[id] == 2u;
       };
+      // D0/S0 at a RET defined by explicit scalar FP leaves (through COPY
+      // and PHI) none of which has any use besides the return.
+      auto is_unused_explicit_scalar_fp = [&](uint32_t root_id) -> bool {
+        uint32_t walk[32] = {root_id};
+        uint32_t wcnt = 1u;
+        bool saw_leaf = false;
+        for (uint32_t j = 0u; j < wcnt; ++j) {
+          const uint32_t id = walk[j];
+          if (id >= out->num_insts) return false;
+          if ((((flag_used[id >> 5u] | non_flag_used[id >> 5u]) >> (id & 31u)) & 1u) != 0u) {
+            return false;
+          }
+          const IrInst& fpi = out->insts[id];
+          if (fpi.op == OP_COPY) {
+            uint32_t s = 0u;
+            while (s < wcnt && walk[s] != fpi.src0) ++s;
+            if (s == wcnt) {
+              if (wcnt == 32u) return false;
+              walk[wcnt++] = fpi.src0;
+            }
+            continue;
+          }
+          if (fpi.op == OP_PHI) {
+            if (!out->phi_args || fpi.phi_cnt == 0u ||
+                fpi.phi_off > out->num_phi_args ||
+                fpi.phi_cnt > out->num_phi_args - fpi.phi_off) {
+              return false;
+            }
+            for (uint32_t k = 0u; k < fpi.phi_cnt; ++k) {
+              const PhiArg& arm = out->phi_args[fpi.phi_off + k];
+              if (arm.pred_blk >= nb) return false;
+              if (!out->cfg.reachable_mask[arm.pred_blk]) continue;
+              uint32_t s = 0u;
+              while (s < wcnt && walk[s] != arm.val) ++s;
+              if (s == wcnt) {
+                if (wcnt == 32u) return false;
+                walk[wcnt++] = arm.val;
+              }
+            }
+            continue;
+          }
+          if (fpi.reg_class != REG_CLASS_VEC ||
+              (fpi.vec_subview != VEC_SUB_S && fpi.vec_subview != VEC_SUB_D) ||
+              (fpi.width != 32u && fpi.width != 64u) ||
+              (fpi.vec_arrangement != ARR_NONE && fpi.vec_arrangement != ARR_1D) ||
+              fpi.op == OP_PARAM ||
+              (fpi.op == OP_CALL_CLOBBER &&
+               !(fpi.src0 < out->num_insts && call_ret_is_scalar_fp &&
+                 call_ret_is_scalar_fp[fpi.src0] != 0u && fpi.imm == 0u))) {
+            return false;
+          }
+          saw_leaf = true;
+        }
+        return saw_leaf;
+      };
+      // D0/S0 at a RET computed (FP arithmetic, select, conversion or FP
+      // constant, through COPY and PHI) for nothing but the return. A leaf
+      // fed by the D0-D3 clobber of a call that returns in X0 is not a
+      // result (test_fp_return_excludes_clobbered_x0 case 6); a GP->FP
+      // register transfer is not a computation (umov_w, v8_keep_lo64_phi).
+      auto result_only_fp_compute = [&](uint32_t root_id) -> bool {
+        uint32_t walk[32] = {root_id};
+        uint32_t wcnt = 1u;
+        bool saw_leaf = false;
+        auto non_fp_clobber = [&](uint32_t id) -> bool {
+          for (uint32_t h = 0u; id < out->num_insts && h < 64u && out->insts[id].op == OP_COPY; ++h)
+            id = out->insts[id].src0;
+          if (id >= out->num_insts) return false;
+          const IrInst& c = out->insts[id];
+          if (c.op != OP_CALL_CLOBBER || c.reg_class != REG_CLASS_VEC || c.src0 >= out->num_insts)
+            return false;
+          const uint32_t cid = c.src0;
+          return call_has_genuine_gp_use[cid] != 0u ||
+                 (call_ret_proto_known[cid] != 0u && (call_ret_fp_mask[cid] & 0xFu) == 0u);
+        };
+        for (uint32_t j = 0u; j < wcnt; ++j) {
+          const uint32_t id = walk[j];
+          if (id >= out->num_insts) return false;
+          if ((((flag_used[id >> 5u] | non_flag_used[id >> 5u]) >> (id & 31u)) & 1u) != 0u) return false;
+          const IrInst& fpi = out->insts[id];
+          if (fpi.op == OP_COPY || fpi.op == OP_PHI) {
+            const uint32_t n = fpi.op == OP_PHI ? fpi.phi_cnt : 1u;
+            if (fpi.op == OP_PHI && (!out->phi_args || n == 0u || fpi.phi_off > out->num_phi_args ||
+                                     n > out->num_phi_args - fpi.phi_off)) return false;
+            for (uint32_t k = 0u; k < n; ++k) {
+              uint32_t in_id = fpi.src0;
+              if (fpi.op == OP_PHI) {
+                const PhiArg& arm = out->phi_args[fpi.phi_off + k];
+                if (arm.pred_blk >= nb) return false;
+                if (!out->cfg.reachable_mask[arm.pred_blk]) continue;
+                in_id = arm.val;
+              }
+              uint32_t sidx = 0u;
+              while (sidx < wcnt && walk[sidx] != in_id) ++sidx;
+              if (sidx == wcnt) {
+                if (wcnt == 32u) return false;
+                walk[wcnt++] = in_id;
+              }
+            }
+            continue;
+          }
+          if (fpi.reg_class != REG_CLASS_VEC ||
+              (fpi.vec_subview != VEC_SUB_S && fpi.vec_subview != VEC_SUB_D) ||
+              (fpi.width != 32u && fpi.width != 64u) ||
+              (fpi.vec_arrangement != ARR_NONE && fpi.vec_arrangement != ARR_1D)) return false;
+          const bool is_const = fpi.op == OP_FP_MOV && fpi.subop == FP_MOV_IMM;
+          if (!is_const && !is_scalar_fp_compute(fpi.op)) return false;
+          if (non_fp_clobber(fpi.src0) || non_fp_clobber(fpi.src1) || non_fp_clobber(fpi.src2))
+            return false;
+          saw_leaf = true;
+        }
+        return saw_leaf;
+      };
       for (uint32_t b = 0u; b < nb && all_x0_scratch; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
         has_ret = true;
@@ -7133,7 +7333,7 @@ HexStatus build_arm64_ssa(
         bool cj_oom = false;
         const uint16_t cj_res = classify_joined_x0(x0_id, b, &cj_oom);
         if (cj_oom) return HEX_ERR_OOM;
-        const bool is_unwritten = (cj_res == kJoinFp) ||
+        const bool is_unwritten = (cj_res == kJoinFp) || (cj_res == kJoinAllUnwritten) ||
             (x0_id >= out->num_insts) ||
             (out->insts[x0_id].op == OP_PARAM) ||
             (out->insts[x0_id].op == OP_CALL_CLOBBER) ||
@@ -7172,59 +7372,6 @@ HexStatus build_arm64_ssa(
             rv = out->insts[rv].src0;
           }
           if (rv < out->num_insts) {
-            auto is_unused_explicit_scalar_fp = [&](uint32_t root_id) -> bool {
-              uint32_t walk[32] = {root_id};
-              uint32_t wcnt = 1u;
-              bool saw_leaf = false;
-              for (uint32_t j = 0u; j < wcnt; ++j) {
-                const uint32_t id = walk[j];
-                if (id >= out->num_insts) return false;
-                if ((((flag_used[id >> 5u] | non_flag_used[id >> 5u]) >> (id & 31u)) & 1u) != 0u) {
-                  return false;
-                }
-                const IrInst& fpi = out->insts[id];
-                if (fpi.op == OP_COPY) {
-                  uint32_t s = 0u;
-                  while (s < wcnt && walk[s] != fpi.src0) ++s;
-                  if (s == wcnt) {
-                    if (wcnt == 32u) return false;
-                    walk[wcnt++] = fpi.src0;
-                  }
-                  continue;
-                }
-                if (fpi.op == OP_PHI) {
-                  if (!out->phi_args || fpi.phi_cnt == 0u ||
-                      fpi.phi_off > out->num_phi_args ||
-                      fpi.phi_cnt > out->num_phi_args - fpi.phi_off) {
-                    return false;
-                  }
-                  for (uint32_t k = 0u; k < fpi.phi_cnt; ++k) {
-                    const PhiArg& arm = out->phi_args[fpi.phi_off + k];
-                    if (arm.pred_blk >= nb) return false;
-                    if (!out->cfg.reachable_mask[arm.pred_blk]) continue;
-                    uint32_t s = 0u;
-                    while (s < wcnt && walk[s] != arm.val) ++s;
-                    if (s == wcnt) {
-                      if (wcnt == 32u) return false;
-                      walk[wcnt++] = arm.val;
-                    }
-                  }
-                  continue;
-                }
-                if (fpi.reg_class != REG_CLASS_VEC ||
-                    (fpi.vec_subview != VEC_SUB_S && fpi.vec_subview != VEC_SUB_D) ||
-                    (fpi.width != 32u && fpi.width != 64u) ||
-                    (fpi.vec_arrangement != ARR_NONE && fpi.vec_arrangement != ARR_1D) ||
-                    fpi.op == OP_PARAM ||
-                    (fpi.op == OP_CALL_CLOBBER &&
-                     !(fpi.src0 < out->num_insts && call_ret_is_scalar_fp &&
-                       call_ret_is_scalar_fp[fpi.src0] != 0u && fpi.imm == 0u))) {
-                  return false;
-                }
-                saw_leaf = true;
-              }
-              return saw_leaf;
-            };
             if (is_unused_explicit_scalar_fp(rv)) is_scratch = true;
           }
         }
@@ -7320,6 +7467,31 @@ HexStatus build_arm64_ssa(
                 (((non_ret_used[rv_id >> 5u] >> (rv_id & 31u)) & 1u) == 0u) &&
                 rv_depends_on_x0_fp_transfer(rv_id, x0_id);
             if (fp_xfer_rv_ok) is_scratch = true;
+          }
+        }
+        // Guard (PR #10016 review round 3 F1, regression
+        // test_ir_decompile_native test_result_only_fp_def_competes_with_x0):
+        // `double A1(double a){ g(); return a*2.0; }` with g unprototyped
+        // returned g's X0 as int64_t and dropped a*2.0; with gi declared
+        // `int64_t`, `float C1(long c,float fl){ if (gi(c)) return fl*2.0f;
+        // return 1.5f; }` did the same. A D0/S0 computed for nothing but the
+        // return is a result as much as X0 is, so the bank stays unresolved
+        // unless X0 is scratch. When another RET's D0 is the clobber of a
+        // GP-returning call (Theorem T1), an FP return is already ruled out
+        // (test_phi_read_skipped_by_correlated_branch_is_not_direct).
+        if (!is_scratch && !eff_opts.is_swift_abi &&
+            eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE &&
+            (combined_ret_evidence & kJoinProvenNonFpClobber) == 0u &&
+            ret_vec[b] < out->num_insts) {
+          uint32_t rv = ret_vec[b];
+          for (uint32_t hop = 0u; rv < out->num_insts && hop < 64u; ++hop) {
+            if (out->insts[rv].op != OP_COPY) break;
+            rv = out->insts[rv].src0;
+          }
+          if (rv < out->num_insts && result_only_fp_compute(rv)) {
+            out->ret_abi_ambiguous = true;
+            all_x0_scratch = false;
+            break;
           }
         }
         if (!is_scratch) all_x0_scratch = false;
@@ -7512,6 +7684,36 @@ HexStatus build_arm64_ssa(
         }
       }
       try_fp_ret = has_ret && all_x0_scratch;
+    }
+    // Guard (PR #10016 review round 3 F3, regression test_ir_decompile_native
+    // test_gp_tailcall_exit_blocks_fp_return):
+    // `int E1(long c,double*pd){ if (*pd>0.5) return c; return gi(c); }` with
+    // gi declared `int64_t` never writes X0 and leaves the fcmp constant 0.5
+    // in D0, so the FP fallback published `double E1` and converted gi's
+    // integer result (with the FP fallback off it became `void E1`). A tail
+    // call returns the callee's result unchanged: a callee declared to
+    // return only in X0 puts the function in the GP bank.
+    bool any_reachable_ret = false;
+    for (uint32_t b = 0u; b < nb && !any_reachable_ret; ++b)
+      any_reachable_ret = out->cfg.reachable_mask[b] && out->terms[b].op == TERM_RET;
+    if (try_fp_ret && any_reachable_ret && !out->ret_abi_ambiguous &&
+        out->call_arg_roots_v2 != nullptr) {
+      for (uint32_t b = 0u; b < nb && try_fp_ret; ++b) {
+        if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_TAILCALL) continue;
+        const uint32_t tid = out->terms[b].val;
+        if (tid >= out->num_insts || out->insts[tid].op != OP_TAILCALL) continue;
+        SsaBuildOptions::SsaCallArgRootInfo info{};
+        if (!out->call_arg_roots_v2(out->call_arg_roots_user, tid, out->insts[tid].imm, &info) ||
+            !info.ret_proto_known || info.ret_is_void) continue;
+        const uint64_t fp_mask = (info.ret_reg_mask >> SsaBuildOptions::kCallArgRootVecShift) & 0xFFULL;
+        if ((info.ret_reg_mask & 1ULL) != 0ULL && fp_mask == 0ULL) {
+          // The RET paths, which never write X0, would then return the
+          // entry X0; that GP identity return is not modelled, so refuse
+          // rather than publish FP or void.
+          try_fp_ret = false;
+          out->ret_abi_ambiguous = true;
+        }
+      }
     }
     if (try_fp_ret && !out->ret_abi_ambiguous) {
       const size_t store_words = ret_words;
