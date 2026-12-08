@@ -2418,32 +2418,84 @@ HexStatus build_arm64_ssa(
     if (br_count > 0u) {
       const uint32_t max_hints = opts.switch_hint_count + br_count;
       SsaSwitchHint* combined = arena.alloc<SsaSwitchHint>(max_hints);
-      if (!combined) return HEX_ERR_OOM;
-      uint32_t hint_cnt = 0u;
-      if (opts.switch_hints && opts.switch_hint_count > 0u) {
-        hex::mem_copy(combined, opts.switch_hints, opts.switch_hint_count * sizeof(SsaSwitchHint));
-        hint_cnt = opts.switch_hint_count;
+      uint32_t* br_idxs = arena.alloc<uint32_t>(br_count);
+      if (!combined || !br_idxs) return HEX_ERR_OOM;
+      for (uint32_t i = 0u, n = 0u; i < word_count; ++i) {
+        if (out->dec[i].kind == DEC_BR) br_idxs[n++] = i;
       }
       const uint64_t code_bytes = static_cast<uint64_t>(word_count) * 4ULL;
       const uint64_t code_end = (base_addr <= UINT64_MAX - code_bytes) ? (base_addr + code_bytes) : UINT64_MAX;
-      for (uint32_t i = 0u; i < word_count; ++i) {
-        if (out->dec[i].kind != DEC_BR) continue;
-        if (find_switch_hint(eff_opts, i)) continue;
+      auto direct_target = [&](uint32_t i, uint32_t* tidx) -> bool {
         uint64_t direct_pc = 0ULL;
-        if (resolve_straight_line_const_gp(out->dec, is_branch_target, word_count, i, out->dec[i].rn, 0u, &direct_pc) &&
-            direct_pc >= base_addr && direct_pc < code_end && ((direct_pc - base_addr) & 3ULL) == 0ULL) {
-          const uint32_t tidx = static_cast<uint32_t>((direct_pc - base_addr) / 4ULL);
-          out->dec[i].kind = DEC_B;
-          out->dec[i].target_idx = tidx;
-          out->dec[i].target_addr = direct_pc;
-          is_branch_target[tidx] = 1u;
-          continue;
+        if (!resolve_straight_line_const_gp(out->dec, is_branch_target, word_count, i, out->dec[i].rn, 0u,
+                                            &direct_pc) ||
+            direct_pc < base_addr || direct_pc >= code_end || ((direct_pc - base_addr) & 3ULL) != 0ULL) {
+          return false;
         }
-        SsaSwitchHint rec{};
-        if (try_recover_pic_jump_table(arena, words, base_addr, word_count, out->dec, is_branch_target, opts, i, &rec)) {
-          combined[hint_cnt++] = rec;
-          eff_opts.switch_hints = combined;
-          eff_opts.switch_hint_count = hint_cnt;
+        *tidx = static_cast<uint32_t>((direct_pc - base_addr) / 4ULL);
+        return true;
+      };
+      // A resolved target is a join that cuts every straight-line run
+      // through it, including the one an earlier BR was resolved over. Mark
+      // targets until none is new, then resolve against the final set; a
+      // target that an invalidated resolution added only adds a barrier.
+      // Recovered jump tables add targets too: start over when they do.
+      bool settled = false;
+      for (uint32_t round = 0u; round < 8u && !settled; ++round) {
+        for (bool grew = true; grew;) {
+          grew = false;
+          for (uint32_t n = 0u; n < br_count; ++n) {
+            uint32_t tidx = 0u;
+            if (!find_switch_hint(opts, br_idxs[n]) && direct_target(br_idxs[n], &tidx) &&
+                is_branch_target[tidx] == 0u) {
+              is_branch_target[tidx] = 1u;
+              grew = true;
+            }
+          }
+        }
+        uint32_t hint_cnt = 0u;
+        if (opts.switch_hints && opts.switch_hint_count > 0u) {
+          hex::mem_copy(combined, opts.switch_hints, opts.switch_hint_count * sizeof(SsaSwitchHint));
+          hint_cnt = opts.switch_hint_count;
+        }
+        eff_opts.switch_hints = opts.switch_hints;
+        eff_opts.switch_hint_count = opts.switch_hint_count;
+        for (uint32_t n = 0u; n < br_count; ++n) {
+          const uint32_t i = br_idxs[n];
+          if (find_switch_hint(eff_opts, i)) continue;
+          uint32_t tidx = 0u;
+          if (direct_target(i, &tidx)) {
+            out->dec[i].kind = DEC_B;
+            out->dec[i].target_idx = tidx;
+            out->dec[i].target_addr = base_addr + static_cast<uint64_t>(tidx) * 4ULL;
+            continue;
+          }
+          SsaSwitchHint rec{};
+          if (try_recover_pic_jump_table(arena, words, base_addr, word_count, out->dec, is_branch_target, opts, i, &rec)) {
+            combined[hint_cnt++] = rec;
+            eff_opts.switch_hints = combined;
+            eff_opts.switch_hint_count = hint_cnt;
+          }
+        }
+        settled = true;
+        for (uint32_t h = opts.switch_hint_count; h < hint_cnt; ++h) {
+          for (uint32_t k = 0u; k < combined[h].target_count; ++k) {
+            const uint32_t ti = combined[h].target_idxs ? combined[h].target_idxs[k] : word_count;
+            if (ti < word_count && is_branch_target[ti] == 0u) {
+              is_branch_target[ti] = 1u;
+              settled = false;
+            }
+          }
+        }
+        if (!settled) {
+          for (uint32_t n = 0u; n < br_count; ++n) {
+            DecInsn& d = out->dec[br_idxs[n]];
+            d.kind = DEC_BR;
+            d.target_idx = kInvalidTargetIdx;
+            d.target_addr = 0ULL;
+          }
+          eff_opts.switch_hints = opts.switch_hints;
+          eff_opts.switch_hint_count = opts.switch_hint_count;
         }
       }
     }
@@ -5972,7 +6024,10 @@ HexStatus build_arm64_ssa(
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       // Subset of call_has_gp_use_arr: X0 read by an instruction, a branch or
       // a declared parameter, not merely passed along as an unprototyped
-      // call's possible argument (which the callee may ignore).
+      // call's possible argument (which the callee may ignore). Bit 0: read
+      // somewhere. Bit 1: read in the value's own block, so every execution
+      // that enters that block reads it (needed before a PHI forwards a read
+      // to its operands: a correlated branch can skip a read elsewhere).
       uint8_t* call_has_direct_gp_use =
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       uint32_t* live_non_ret = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
@@ -6061,10 +6116,14 @@ HexStatus build_arm64_ssa(
             // return-only COPY/PHI forwarding must not fabricate GP use).
             const bool live_consumer = (((live_non_ret[i >> 5u] >> (i & 31u)) & 1u) != 0u);
             if (!live_consumer) continue;
+            auto mark_direct = [&](uint32_t id, uint32_t at_blk) {
+              call_has_direct_gp_use[id] |=
+                  static_cast<uint8_t>(out->insts[id].block == at_blk ? 3u : 1u);
+            };
             if (visit_known_call_inputs(i, [&](uint32_t id) {
                   if (id < out->num_insts) {
                     call_has_gp_use[id] = 1u;
-                    call_has_direct_gp_use[id] = 1u;
+                    mark_direct(id, u.block);
                   }
                 })) continue;
             // Forwarding (COPY/PHI) only moves the value toward its real
@@ -6074,7 +6133,7 @@ HexStatus build_arm64_ssa(
             auto mark_use = [&](uint32_t id) {
               if (id >= out->num_insts) return;
               call_has_gp_use[id] = 1u;
-              if (!is_call_use) call_has_direct_gp_use[id] = 1u;
+              if (!is_call_use) mark_direct(id, u.block);
             };
             mark_use(u.src0);
             mark_use(u.src1);
@@ -6097,28 +6156,37 @@ HexStatus build_arm64_ssa(
           for (uint32_t tb = 0u; tb < nb; ++tb) {
             if (out->cfg.reachable_mask[tb] && out->terms[tb].op != TERM_RET &&
                 out->terms[tb].val < out->num_insts) {
-              call_has_gp_use[out->terms[tb].val] = 1u;
-              call_has_direct_gp_use[out->terms[tb].val] = 1u;
+              const uint32_t tv = out->terms[tb].val;
+              call_has_gp_use[tv] = 1u;
+              call_has_direct_gp_use[tv] |= static_cast<uint8_t>(out->insts[tv].block == tb ? 3u : 1u);
             }
           }
-          // A COPY or PHI whose own result is read directly forwards that
-          // read to each of its operands on their paths.
+          // A COPY forwards a read of its result to its source: the source
+          // is then read on some path (and in its own block when the copy
+          // and its read both are). A PHI forwards only a read every entry
+          // to its block performs: a read reached on just some paths out of
+          // the join may never follow a given incoming edge.
           for (bool changed = true; changed;) {
             changed = false;
             for (uint32_t i = out->num_insts; i-- > 0u;) {
               const IrInst& u = out->insts[i];
-              if (call_has_direct_gp_use[i] == 0u || !out->cfg.reachable_mask[u.block]) continue;
-              auto mark = [&](uint32_t id) {
-                if (id < out->num_insts && call_has_direct_gp_use[id] == 0u) {
-                  call_has_direct_gp_use[id] = 1u;
+              const uint8_t ui = call_has_direct_gp_use[i];
+              if (ui == 0u || !out->cfg.reachable_mask[u.block]) continue;
+              auto mark = [&](uint32_t id, uint8_t bits) {
+                if (id >= out->num_insts) return;
+                const uint8_t nv = static_cast<uint8_t>(call_has_direct_gp_use[id] | bits);
+                if (nv != call_has_direct_gp_use[id]) {
+                  call_has_direct_gp_use[id] = nv;
                   changed = true;
                 }
               };
               if (u.op == OP_COPY) {
-                mark(u.src0);
-              } else if (u.op == OP_PHI && out->phi_args && u.phi_off <= out->num_phi_args &&
+                const bool same = u.src0 < out->num_insts && out->insts[u.src0].block == u.block;
+                mark(u.src0, static_cast<uint8_t>(((ui & 2u) != 0u && same) ? 3u : 1u));
+              } else if (u.op == OP_PHI && (ui & 2u) != 0u && out->phi_args &&
+                         u.phi_off <= out->num_phi_args &&
                          u.phi_cnt <= out->num_phi_args - u.phi_off) {
-                for (uint32_t k = 0u; k < u.phi_cnt; ++k) mark(out->phi_args[u.phi_off + k].val);
+                for (uint32_t k = 0u; k < u.phi_cnt; ++k) mark(out->phi_args[u.phi_off + k].val, 1u);
               }
             }
           }
@@ -6248,6 +6316,10 @@ HexStatus build_arm64_ssa(
       // must not be hidden by a shared epilogue.
       // With all_rets, every reachable RET is an arm of one virtual join, so
       // duplicating the epilogue cannot hide evidence a shared one would see.
+      // A V1-V3 value computed for nothing but a return (e.g. the second
+      // double of an HFA) is FP-result evidence the X0/D0 pairs miss.
+      // Function-wide; computed on first use.
+      int8_t hi_fp_def_cache = -1;
       auto classify_joined_x0 = [&](uint32_t root, uint32_t b, bool all_rets = false) -> uint8_t {
         constexpr uint8_t kGp = 1u, kFp = 2u, kAmbiguous = 4u, kUnwrittenFp = 8u,
                           kOpaqueForward = 16u, kCompetingFp = 32u, kNeutral = 128u;
@@ -6313,6 +6385,59 @@ HexStatus build_arm64_ssa(
                      ((call_ret_fp_mask[fp.src0] >> fp.imm) & 1u) != 0u));
           }
           return true;
+        };
+        auto unconsumed_hi_fp_def_reaches_ret = [&]() -> bool {
+          if (hi_fp_def_cache >= 0) return hi_fp_def_cache != 0;
+          hi_fp_def_cache = 1;
+          hex::ArenaScope hi_scope(arena);
+          const uint32_t n = out->num_insts > 0u ? out->num_insts : 1u;
+          uint32_t* seen = hex::arena_alloc_zeroed<uint32_t>(arena, (n + 31u) / 32u);
+          uint32_t* work = arena.alloc<uint32_t>(n);
+          if (!seen || !work) return true;
+          uint32_t tail = 0u;
+          bool malformed = false;
+          auto add = [&](uint32_t v) {
+            if (v == kNoVal) return;
+            if (v >= out->num_insts) { malformed = true; return; }
+            if ((seen[v >> 5u] >> (v & 31u)) & 1u) return;
+            seen[v >> 5u] |= 1u << (v & 31u);
+            work[tail++] = v;
+          };
+          for (uint32_t rb = 0u; rb < nb; ++rb) {
+            if (!out->cfg.reachable_mask[rb] || out->terms[rb].op != TERM_RET) continue;
+            for (uint32_t k = 0u; k < 3u; ++k) add(ret_vec_hi[rb * 3u + k]);
+          }
+          for (uint32_t head = 0u; head < tail && !malformed; ++head) {
+            const uint32_t id = work[head];
+            const IrInst& ins = out->insts[id];
+            if (ins.op == OP_COPY) {
+              add(ins.src0);
+              continue;
+            }
+            if (ins.op == OP_PHI) {
+              if (!out->phi_args || ins.phi_off > out->num_phi_args ||
+                  ins.phi_cnt > out->num_phi_args - ins.phi_off) return true;
+              for (uint32_t m = 0u; m < ins.phi_cnt; ++m) {
+                const PhiArg& pa = out->phi_args[ins.phi_off + m];
+                if (pa.pred_blk >= nb) return true;
+                if (out->cfg.reachable_mask[pa.pred_blk]) add(pa.val);
+              }
+              continue;
+            }
+            if (ins.op == OP_PARAM || ins.reg_class != REG_CLASS_VEC) continue;
+            if (ins.op == OP_CALL_CLOBBER) {
+              if (ins.src0 < out->num_insts && call_ret_proto_known && call_ret_fp_mask &&
+                  call_ret_proto_known[ins.src0] != 0u && ins.imm < 8u &&
+                  ((call_ret_fp_mask[ins.src0] >> ins.imm) & 1u) != 0u) return true;
+              continue;
+            }
+            // Reaching a store, call or branch (through PHIs too): local FP
+            // scratch rather than a result-only definition.
+            if (((live_non_ret[id >> 5u] >> (id & 31u)) & 1u) == 0u) return true;
+          }
+          if (malformed) return true;
+          hi_fp_def_cache = 0;
+          return false;
         };
         uint32_t cur_blk = b;
         auto push = [&](uint32_t id, uint32_t peer) {
@@ -6468,7 +6593,7 @@ HexStatus build_arm64_ssa(
                 // is residue and this arm is GP-compatible.
                 if (fp.op == OP_CALL_CLOBBER && fp.subop == CLOBBER_FULL &&
                     fp.reg_class == REG_CLASS_VEC && fp.imm == 0u && fp.src0 == id &&
-                    (eff_opts.is_swift_abi || call_has_direct_gp_use[id] == 0u)) {
+                    (eff_opts.is_swift_abi || (call_has_direct_gp_use[id] & 1u) == 0u)) {
                   // A local consumer, including a store of X0, cannot
                   // prove the enclosing function returns that register.
                   // An opaque arm forwarding both banks remains unresolved,
@@ -6495,10 +6620,16 @@ HexStatus build_arm64_ssa(
           // classifying each one alone. It stays unresolved where it is
           // genuinely open: Swift can return X0 and D0 together, and FP
           // evidence on another arm (an FP result, or an FP value defined
-          // next to a GP one) makes the opaque callee a possible FP result.
-          if (eff_opts.is_swift_abi || (evidence & (kFp | kUnwrittenFp | kCompetingFp)))
+          // next to a GP one, including an HFA's V1-V3 piece) makes the
+          // opaque callee a possible FP result. So does an arm keeping the
+          // entry X0/D0 when no arm defines a GP result: it is equally an FP
+          // function returning its unchanged D0 argument. Opaque arms alone
+          // are classified like the lone `bl; ret` exit.
+          if (eff_opts.is_swift_abi || (evidence & (kFp | kUnwrittenFp | kCompetingFp)) ||
+              ((evidence & kGp) == 0u && (evidence & kNeutral) != 0u) ||
+              unconsumed_hi_fp_def_reaches_ret())
             return kAmbiguous;
-          return (evidence & kGp) ? kGp : 0u;
+          return kGp;
         }
         if (evidence & kFp) return kFp;
         if (evidence & kGp) return kGp;

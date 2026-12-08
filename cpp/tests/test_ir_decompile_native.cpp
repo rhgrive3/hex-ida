@@ -396,6 +396,12 @@ static void test_indirect_branch_to_local_page_address() {
   // 0x1018 is a local-looking constant operand, not the computed destination.
   const uint32_t incidental[] = {0xd2820309u, 0xca090010u, 0xd61f0200u, enc_movz_w(0, 42), enc_ret()};
   const uint32_t direct[] = {0x14000002u, 0xd503201fu, enc_movz_w(0, 42), enc_ret()};
+  // movz x16,#0x1020; nop; br x16; brk; movz x16,#0x102c; movz x17,#0x1014;
+  // br x17. The second BR (resolved later) targets the nop, so the first BR
+  // also runs with x16 = 0x102c: it has no single straight-line constant.
+  const uint32_t later_target[] = {0xd2820410u, 0xd503201fu, 0xd61f0200u, 0xd4200000u,
+                                   0xd2820590u, 0xd2820291u, 0xd61f0220u,
+                                   enc_movz_w(0, 42), enc_ret()};
   const struct Case {
     const char* label;
     const uint32_t* words;
@@ -414,6 +420,7 @@ static void test_indirect_branch_to_local_page_address() {
       {"external absolute exact end", absolute_end, 4u, false, false},
       {"incidental local-looking integer", incidental, 5u, false, false},
       {"direct local B", direct, 4u, false, true},
+      {"later BR target inside an earlier BR's run", later_target, 9u, true, false},
   };
   for (const auto& c : cases) {
     const auto require = [&](bool ok, const char* detail) {
@@ -2068,6 +2075,61 @@ static void test_direct_gp_use_resolves_opaque_join() {
   run(0x340000c1u, 0xb9000a88u, HEX_ERR_UNSUPPORTED);  // only forwarded
 }
 
+static void test_phi_read_skipped_by_correlated_branch_is_not_direct() {
+  // x0 = c ? g(&buf) : h(&buf); then on `c` again either store x0 and return
+  // 0.5 in D0, or forward x0/D0. The store reads the X0 PHI, but only after
+  // g ran, so h's X0 is never read and h's arm stays an opaque X0+D0
+  // forward next to an FP definition: unresolved. A read placed in the join
+  // block itself runs after either call, which makes both GP results.
+  auto run = [&](bool read_in_join, HexStatus want) {
+    const uint32_t words[] = {
+        0xa9bc7bfdu,  // 0: stp x29, x30, [sp, #-64]!
+        0x910003fdu,  // 1: mov x29, sp
+        0xa90153f3u,  // 2: stp x19, x20, [sp, #16]
+        0x2a0003f3u,  // 3: mov w19, w0
+        0xaa0103f4u,  // 4: mov x20, x1
+        0x34000093u,  // 5: cbz w19, -> 9
+        0x9100a3e0u,  // 6: add x0, sp, #40
+        enc_bl(64),   // 7: bl g
+        0x14000003u,  // 8: b -> 11
+        0x9100a3e0u,  // 9: add x0, sp, #40
+        enc_bl(80),   // 10: bl h
+        read_in_join ? 0xf9000680u : 0xd503201fu,  // 11: str x0, [x20, #8] | nop
+        0x340000d3u,  // 12: cbz w19, -> 18
+        read_in_join ? 0xd503201fu : 0xf9000280u,  // 13: nop | str x0, [x20]
+        0x1e6c1000u,  // 14: fmov d0, #0.5
+        0xa94153f3u,  // 15: ldp x19, x20, [sp, #16]
+        0xa8c47bfdu,  // 16: ldp x29, x30, [sp], #64
+        enc_ret(),    // 17
+        0xa94153f3u,  // 18: ldp x19, x20, [sp, #16]
+        0xa8c47bfdu,  // 19: ldp x29, x30, [sp], #64
+        enc_ret(),    // 20
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      hex::Arena out, scratch;
+      out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(words) / sizeof(words[0]);
+      in.base_addr = kBase;
+      in.abi_variant = variant;
+      IrV2Result res{};
+      const HexStatus expect =
+          variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64 ? HEX_ERR_UNSUPPORTED : want;
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == expect);
+      if (expect == HEX_OK) {
+        CHECK(res.validate.ok && res.text != nullptr);
+        CHECK(str_contains(res.text, res.text_len, "int64_t f") ||
+              str_contains(res.text, res.text_len, "int64_t sub_"));
+      }
+    }
+  };
+  run(false, HEX_ERR_UNSUPPORTED);
+  run(true, HEX_OK);
+}
+
 static void test_bare_symbol_spelling_does_not_fabricate_prototype() {
   // A bare symbol spelling (e.g. "j_free" / "free") is NOT
   // proof of an imported runtime declaration. A sibling tail branch with only a
@@ -2217,6 +2279,7 @@ int main() {
   test_swift_fp_return_with_unchanged_x0_is_consistent();
   test_forwarded_v0_with_hi_piece_returns_this();
   test_direct_gp_use_resolves_opaque_join();
+  test_phi_read_skipped_by_correlated_branch_is_not_direct();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
   test_known_ptr_callee_followed_by_double_load_returns_double();

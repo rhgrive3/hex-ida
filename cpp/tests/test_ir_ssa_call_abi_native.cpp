@@ -3309,8 +3309,9 @@ static void test_fp_return_excludes_clobbered_x0() {
     CHECK(b.fn.ret_abi_ambiguous);
   }
 
-  // An unchanged entry X0/D0 arm adds no evidence either way, so the join
-  // is classified like the opaque `bl; ret` arm alone: a GP result.
+  // Opaque D0 forwarding cannot be resolved by an unchanged entry X0/D0:
+  // `double f(long c, double x) { if (c) return g(); return x; }` fits it
+  // exactly as well as a GP result does.
   {
     const uint32_t prog[] = {
         0xB4000040u,  // cbz x0, -> 2
@@ -3319,7 +3320,23 @@ static void test_fp_return_excludes_clobbered_x0() {
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
-    CHECK(!b.fn.ret_abi_ambiguous && b.fn.has_ret_val && !b.fn.ret_is_fp);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+  // HFA: `struct P { double x, y; } f(long c, double x) { if (c) return k();
+  // return (struct P){x, 2.0}; }`. Only the D1 definition explains the
+  // fmov, so it is FP evidence even with a GP arm next to the opaque one.
+  for (bool gp_arm : {false, true}) {
+    const uint32_t prog[] = {
+        0xB4000060u,  // cbz x0, -> 3
+        enc_bl(16),
+        enc_ret(),
+        gp_arm ? 0xD28000E0u : 0xD503201Fu,  // mov x0, #7 | nop
+        0x1E601001u,  // fmov d1, #2.0
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous);
   }
 
   // The known integer helper may be called only for side effects. Its
