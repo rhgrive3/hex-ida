@@ -1762,3 +1762,86 @@ test('C11 resolveTargetAbi sanitizes invalid explicit ABI sizes/alignments and d
   assert.equal(badOthers.structs.get('M')?.size, 16);
   assert.equal(badOthers.structs.get('M')?.align, 8);
 });
+
+test('ida-style simplifyNegations guards lower-precedence ops, float literals, strings, and -> (C++ parity)', async () => {
+  const { idaStyleText } = await import('../js/decompiler/ida-style.js');
+  const prevEngine = globalThis.HEX_ENGINE;
+  globalThis.HEX_ENGINE = 'js';
+  try {
+    // Lower-precedence operators (|, &, ^, =, comma, compound assign) must NOT invert
+    const lowerPrecCases = [
+      [
+        'int f(double d, int a, int b, int c) {\n  if (d == 0.0 && !(a < b | c)) return 1;\n  return 0;\n}',
+        /!\((?:\(a < b\)|a < b) \| c\)/,
+        'a >= b',
+      ],
+      [
+        'int f(double d, int a, int b, int c) {\n  if (d == 0.0 && !(a < b & c)) return 1;\n  return 0;\n}',
+        /!\((?:\(a < b\)|a < b) & c\)/,
+        'a >= b',
+      ],
+      [
+        'int f(double d, int a, int b, int c) {\n  if (d == 0.0 && !(a < b ^ c)) return 1;\n  return 0;\n}',
+        /!\((?:\(a < b\)|a < b) \^ c\)/,
+        'a >= b',
+      ],
+      [
+        'int f(double d, int a, int b, int x) {\n  if (d == 0.0 && !(x = a < b)) return 1;\n  return 0;\n}',
+        /!\(x = (?:\(a < b\)|a < b)\)/,
+        'a >= b',
+      ],
+      [
+        'int f(int a, int b) {\n  if (!(a = 1, b < 5)) return 1;\n  return 0;\n}',
+        /!\(a = 1, (?:\(b < 5\)|b < 5)\)/,
+        'b >= 5',
+      ],
+    ];
+    for (const [code, mustMatch, mustNotContain] of lowerPrecCases) {
+      const out = idaStyleText(code).code;
+      assert.match(out, mustMatch, `expected negated expression preserved in:\n${out}`);
+      assert.ok(!out.includes(mustNotContain), `must not invert into ${mustNotContain} in:\n${out}`);
+    }
+
+    // Float literals (1e5, .5, 1., 0x1p4) and float/double casts must NOT invert (NaN non-equivalence)
+    for (const expr of ['!(v < 1e5)', '!(v < .5)', '!(v < 1.)', '!(v < 0x1p4)', '!(v < (double)x)']) {
+      const code = `int f(int v, int x) {\n  if (${expr}) return 1;\n  return 0;\n}`;
+      const out = idaStyleText(code).code;
+      assert.ok(out.includes(expr), `expected float guard to preserve ${expr} in:\n${out}`);
+    }
+
+    // String literal comparisons and `p->x` member access must NOT be misread as `>` comparison
+    const strCode = 'int f(void) {\n  if (!("a < b")) return 1;\n  return 0;\n}';
+    const strOut = idaStyleText(strCode).code;
+    assert.ok(!strOut.includes('>='), `string literal must not be inverted:\n${strOut}`);
+
+    const arrowCode = 'int f(struct S *p) {\n  if (!(p->x)) return 1;\n  return 0;\n}';
+    const arrowOut = idaStyleText(arrowCode).code;
+    assert.ok(!arrowOut.includes('<='), `p->x must not be misread as > comparison:\n${arrowOut}`);
+
+    // Valid integer comparison with `p->x` STILL inverts cleanly
+    const validArrow = idaStyleText('int f(struct S *p) {\n  if (!(p->x == 0)) return 1;\n  return 0;\n}').code;
+    assert.ok(validArrow.includes('p->x != 0'), `expected valid !(p->x == 0) inversion:\n${validArrow}`);
+  } finally {
+    if (prevEngine === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = prevEngine;
+  }
+});
+
+test('ida-style dropRedundantParens guards token-merging sequences a/(*b), a+(+b), a-(-b) (C++ parity)', async () => {
+  const { idaStyleText } = await import('../js/decompiler/ida-style.js');
+  const prevEngine = globalThis.HEX_ENGINE;
+  globalThis.HEX_ENGINE = 'js';
+  try {
+    const divDeref = idaStyleText('int f(int a, int *b) {\n  int x = a/(*b);\n  return x;\n}').code;
+    assert.ok(!divDeref.includes('a/*b'), `must not merge / and * into comment start:\n${divDeref}`);
+
+    const addPos = idaStyleText('int f(int a, int b) {\n  int x = a+(+b);\n  return x;\n}').code;
+    assert.ok(!addPos.includes('a++b'), `must not merge + and + into ++:\n${addPos}`);
+
+    const subNeg = idaStyleText('int f(int a, int b) {\n  int x = a-(-b);\n  return x;\n}').code;
+    assert.ok(!subNeg.includes('a--b'), `must not merge - and - into --:\n${subNeg}`);
+  } finally {
+    if (prevEngine === undefined) delete globalThis.HEX_ENGINE;
+    else globalThis.HEX_ENGINE = prevEngine;
+  }
+});

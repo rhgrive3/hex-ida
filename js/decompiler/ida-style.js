@@ -340,6 +340,25 @@ function dropRedundantParens(code) {
       if (close < 0) break;
       const inner = s.slice(i + 1, close).trim();
       if (!inner || isTypeName(inner)) continue;
+      // Parity with ida_passes_wasm.cpp:1061-1069: never unwrap when raw adjacent
+      // characters would merge into a different lexical token (e.g. `a/(*b)` -> `a/*b`,
+      // `a/(/b)` -> `a//b`, `a+(+b)` -> `a++b`, `a-(-b)` -> `a--b`).
+      if (i > 0) {
+        const rawPrev = s[i - 1];
+        const firstIn = inner[0];
+        if ((rawPrev === '/' && (firstIn === '*' || firstIn === '/'))
+            || (rawPrev === '+' && firstIn === '+')
+            || (rawPrev === '-' && firstIn === '-')) {
+          continue;
+        }
+      }
+      if (close + 1 < s.length) {
+        const lastIn = inner[inner.length - 1];
+        const rawNext = s[close + 1];
+        if ((lastIn === '+' && rawNext === '+') || (lastIn === '-' && rawNext === '-')) {
+          continue;
+        }
+      }
       const wrapsGroup = inner[0] === '(' && matchParen(inner, 0) === inner.length - 1;
       const before = s.slice(0, i).replace(/\s+$/, '');
       const prev = before.slice(-1);
@@ -941,7 +960,49 @@ const CAST_RE_SRC = `\\((${INT_TYPE_ALT})\\)`;
 function invertCompare(op) {
   return { '>=': '<', '<=': '>', '>': '<=', '<': '>=', '==': '!=', '!=': '==' }[op];
 }
-/** `!(a >= b)` -> `a < b` for integer comparisons. */
+/** Parity with ida_passes_wasm.cpp:1097-1135 (`inner_has_float_literal_or_type`). */
+function innerHasFloatLiteralOrType(inner) {
+  if (/\b(?:double|float)\b/.test(inner)) return true;
+  const isWordCh = (ch) => ch !== undefined && /[A-Za-z0-9_]/.test(ch);
+  const isDigitCh = (ch) => ch !== undefined && ch >= '0' && ch <= '9';
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (c === '"' || c === "'") {
+      i++;
+      while (i < inner.length && inner[i] !== c) {
+        if (inner[i] === '\\' && i + 1 < inner.length) i++;
+        i++;
+      }
+      continue;
+    }
+    if (c === '.') {
+      if (i + 1 < inner.length && isDigitCh(inner[i + 1]) && (i === 0 || !isWordCh(inner[i - 1]))) {
+        return true;
+      }
+      if (i > 0 && isDigitCh(inner[i - 1])) {
+        let start = i;
+        while (start > 0 && isWordCh(inner[start - 1])) start--;
+        if (isDigitCh(inner[start])) return true;
+      }
+    } else if (isDigitCh(c) && (i === 0 || !isWordCh(inner[i - 1]))) {
+      const isHex = c === '0' && i + 1 < inner.length && (inner[i + 1] === 'x' || inner[i + 1] === 'X');
+      let j = i + (isHex ? 2 : 1);
+      while (j < inner.length && (isWordCh(inner[j]) || inner[j] === '.')) {
+        const cj = inner[j];
+        if (cj === '.') return true;
+        if ((!isHex && (cj === 'e' || cj === 'E')) || (isHex && (cj === 'p' || cj === 'P'))) {
+          let k = j + 1;
+          if (k < inner.length && (inner[k] === '+' || inner[k] === '-')) k++;
+          if (k < inner.length && isDigitCh(inner[k])) return true;
+        }
+        j++;
+      }
+      i = j - 1;
+    }
+  }
+  return false;
+}
+/** `!(a >= b)` -> `a < b` for integer comparisons (parity with ida_passes_wasm.cpp:1137-1235). */
 function simplifyNegations(code, isFloatName) {
   if (!code.includes('!(')) return code;
   if (!identsOf(code).some(isFloatName)) {
@@ -957,24 +1018,72 @@ function simplifyNegations(code, isFloatName) {
       if (close < 0) continue;
       const inner = s.slice(i + 2, close);
       if (/&&|\|\||\?/.test(inner)) continue;
-      const ops = [];
+      let opCount = 0;
+      let opK = 0;
+      let opLen = 0;
+      let invOp = null;
+      let lowerPrec = false;
       let depth = 0;
       for (let k = 0; k < inner.length; k++) {
         const c = inner[k];
+        if (c === '"' || c === "'") {
+          const q = c;
+          k++;
+          while (k < inner.length) {
+            if (inner[k] === '\\' && k + 1 < inner.length) { k += 2; continue; }
+            if (inner[k] === q) break;
+            k++;
+          }
+          continue;
+        }
         if (c === '(' || c === '[') depth++;
         else if (c === ')' || c === ']') depth--;
         else if (depth === 0) {
-          const two = inner.slice(k, k + 2);
-          if (['>=', '<=', '==', '!='].includes(two)) { ops.push({ k, op: two }); k++; }
-          else if ((c === '<' || c === '>') && inner[k + 1] !== c && inner[k - 1] !== c) ops.push({ k, op: c });
+          const nxt = k + 1 < inner.length ? inner[k + 1] : '';
+          if (c === ',' || c === '?' || c === ':' || c === '|' || c === '^') {
+            lowerPrec = true;
+            break;
+          }
+          if (c === '&') {
+            if (nxt === '&' || nxt === '=') { lowerPrec = true; break; }
+            let prevIdx = k - 1;
+            while (prevIdx >= 0 && /\s/.test(inner[prevIdx])) prevIdx--;
+            if (prevIdx >= 0 && /[A-Za-z0-9_)\]"']/.test(inner[prevIdx])) {
+              lowerPrec = true;
+              break;
+            }
+          } else if (nxt === '=' && (c === '>' || c === '<' || c === '=' || c === '!')
+              && !((c === '<' || c === '>') && k > 0 && inner[k - 1] === c)) {
+            opK = k;
+            opLen = 2;
+            opCount++;
+            invOp = invertCompare(c + nxt);
+            k++;
+          } else if (c === '=' && nxt !== '=') {
+            lowerPrec = true;
+            break;
+          } else if ((c === '+' || c === '-' || c === '*' || c === '/' || c === '%') && nxt === '=') {
+            lowerPrec = true;
+            break;
+          } else if ((c === '<' && nxt === '<') || (c === '>' && nxt === '>')) {
+            if (k + 2 < inner.length && inner[k + 2] === '=') { lowerPrec = true; break; }
+            k++;
+          } else if (c === '-' && nxt === '>') {
+            k++;
+          } else if (c === '<' || c === '>') {
+            opK = k;
+            opLen = 1;
+            opCount++;
+            invOp = invertCompare(c);
+          }
         }
       }
-      if (ops.length !== 1) continue;
-      if (identsOf(inner).some(isFloatName) || /\d\.\d|\bdouble\b|\bfloat\b/.test(inner)) continue;
-      const { k, op } = ops[0];
-      const lhs = inner.slice(0, k).trim();
-      const rhs = inner.slice(k + op.length).trim();
-      const replacement = `${lhs} ${invertCompare(op)} ${rhs}`;
+      if (lowerPrec || opCount !== 1 || !invOp) continue;
+      if (identsOf(inner).some(isFloatName) || innerHasFloatLiteralOrType(inner)) continue;
+      const lhs = inner.slice(0, opK).trim();
+      const rhs = inner.slice(opK + opLen).trim();
+      if (!lhs || !rhs) continue;
+      const replacement = `${lhs} ${invOp} ${rhs}`;
       const needParen = !(s.slice(0, i).match(/(?:\(|^|&&|\|\|)\s*$/) && /^\s*(?:\)|$|&&|\|\|)/.test(s.slice(close + 1)));
       s = s.slice(0, i) + (needParen ? `(${replacement})` : replacement) + s.slice(close + 1);
       changed = true;
