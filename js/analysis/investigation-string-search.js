@@ -1,4 +1,5 @@
 // @ts-check
+import { recordFallback } from '../core/wasm-telemetry.js';
 import { scanStrings } from '../binary/strings.js';
 import { restoreEvidenceWeight } from './persistence-intent.js';
 import { matchText, normalizeIdentifierBoundaries } from '../goals.js';
@@ -119,6 +120,7 @@ export async function searchInvestigationStrings({ goal, rows, regions, read, ch
       catch (error) {
         checkCurrent();
         if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+        recordFallback('investigation-string-search:read-window', error);
       }
       checkCurrent();
       const bytes = result?.bytes;

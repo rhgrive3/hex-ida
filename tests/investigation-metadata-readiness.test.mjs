@@ -1,3 +1,4 @@
+import { getFallbackCount } from '../js/core/wasm-telemetry.js';
 import { parseGoal } from '../js/goals.js';
 import { searchInvestigationStrings } from '../js/analysis/investigation-string-search.js';
 import test from 'node:test';
@@ -695,4 +696,17 @@ test('compiled pin goal digest orders non-ASCII keys by UTF-16 code units', () =
   const expected = JSON.stringify({ A: 4, a: 5, z: 3, '\u{10000}': 1, '\uE000': 2 });
   assert.equal(compiledPinGoalDigest(first), expected);
   assert.equal(compiledPinGoalDigest(second), expected);
+});
+
+
+test('supplemental window read errors record telemetry while aborts propagate without fallback', async () => {
+  const reason='investigation-string-search:read-window';
+  const base=getFallbackCount(reason);
+  const args={goal:{},rows:[],regions:[{vmAddr:0x1000n,fileOffset:0n,size:16n}],checkCurrent(){},yieldTask:async()=>{}};
+  const result=await searchInvestigationStrings({...args,read:async()=>{throw new Error('read failed');}});
+  assert.equal(result.queryCoverage.readFailures,2);
+  assert.equal(getFallbackCount(reason),base+2);
+  const abort=Object.assign(new Error('cancelled'),{name:'AbortError'});
+  await assert.rejects(searchInvestigationStrings({...args,read:async()=>{throw abort;}}),error=>error===abort);
+  assert.equal(getFallbackCount(reason),base+2);
 });
