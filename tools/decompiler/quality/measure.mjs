@@ -429,10 +429,24 @@ function terminalControlProof(raw, src, span, evidence) {
   const lines = src.slice(span.start, span.end).split('\n').map(line => line.trim()).filter(Boolean);
   if (lines.length > 512) return null;
   let cursor = 0;
+  // Only a single forward tail label, after an unconditional return, is
+  // supported. Its body must terminate without branches or further jumps.
+  const labels = lines.map((line, i) => ({ line, i })).filter(x => /^[A-Za-z_]\w*:$/.test(x.line));
+  let tailLabel = null;
+  let tailLines = [];
+  if (labels.length) {
+    if (labels.length !== 1 || labels[0].i < 1 || !/^return\b.*;$/.test(lines[labels[0].i - 1])) return null;
+    tailLabel = labels[0].line.slice(0, -1);
+    tailLines = lines.splice(labels[0].i + 1);
+    lines.pop();
+    if (!tailLines.length || !/^return\b.*;$/.test(tailLines.at(-1))) return null;
+  }
+  let tailDigest = null;
   let budget = 4096;
   const fail = () => { throw new Error('unsupported terminal control proof'); };
   const tick = () => { if (--budget < 0) fail(); };
   const leaf = line => {
+    if (tailLabel && line === 'goto ' + tailLabel + ';') return { kind: 'tail' };
     // No nested statements, labels, declarations with blocks, or jumps.
     if (!/^[^;{}#:"']+;$/.test(line)
         || /^(?:if|else|while|for|switch|do|goto|break|continue|case|default)\b/.test(line)) fail();
@@ -539,6 +553,10 @@ function terminalControlProof(raw, src, span, evidence) {
         if (i !== items.length - 1) fail();
         next = digest(['return', item.line]);
         terminal = true;
+      } else if (item.kind === 'tail') {
+        if (!tailDigest || i !== items.length - 1) fail();
+        next = tailDigest;
+        terminal = true;
       } else if (item.kind === 'action') {
         // An action followed by a test or an outer continuation can change
         // a variable's scope/value; this restricted proof cannot model that.
@@ -552,8 +570,17 @@ function terminalControlProof(raw, src, span, evidence) {
     return next;
   }
   try {
+    if (tailLabel) {
+      // Avoid jumping into declarations or across lexical scopes. The
+      // restricted shared tail contains only stores/direct calls and return.
+      if (tailLines.slice(0, -1).some(line =>
+        !/^(?:\*[^;]+\s=(?!=)|[A-Za-z_]\w*\s*\()[^;]+;$/.test(line))) fail();
+      const tail = tailLines.map(leaf);
+      if (tail.some((item, i) => item.kind !== (i === tail.length - 1 ? 'return' : 'action'))) fail();
+      tailDigest = compile(tail, null);
+    }
     const tree = compile(parseBlock(false), null);
-    return tree ? digest(['terminal-control-v1', prefix, tree]) : null;
+    return tree ? digest(['terminal-control-v2', prefix, tree]) : null;
   } catch {
     return null;
   }
@@ -1405,6 +1432,7 @@ const SEMANTIC_INVARIANT_KEYS = [
 function hasSemanticDiagnostic(diag) {
   return Boolean(diag)
     && typeof diag === 'object'
+    && typeof diag.sha256 === 'string' && /^[0-9a-f]{64}$/.test(diag.sha256)
     && diag.bodyFound === true
     && diag.helperBlocksValid === true
     && Array.isArray(diag.helperIds)
@@ -1421,9 +1449,9 @@ function hasSemanticDiagnostic(diag) {
     && new Set(diag.conditionIds).size === diag.conditionIds.length;
 }
 
-// Necessary content-preservation check for totalBytes >= 15% reductions.
-// Statement and branch-condition inclusion is not proof of full execution-order
-// equivalence, but requires that EVERY baseline status===0 function preserves
+// Fail-closed content and control-flow check for totalBytes >= 15% reductions.
+// Changed bodies require a matching supported ordered control proof. EVERY
+// baseline status===0 function must additionally preserve
 // 100% of its unique statements, unique branch conditions (if/while/for/switch),
 // unique statement bytes, unique calls, unique memory stores, and unique returns.
 export function verifyTotalBytesDeduplication(current, baseline) {
@@ -1493,6 +1521,12 @@ export function verifyTotalBytesDeduplication(current, baseline) {
     curUniqueReturns += c.uniqueReturns;
 
     const deficits = {};
+    // Inclusion of statement/condition sets alone cannot preserve else,
+    // loop, goto, break, ordering, or multiplicity. A changed body must have
+    // an independently matching ordered terminal proof, or fail closed.
+    if (b.sha256 !== c.sha256 && !provenControl) {
+      deficits.controlFlow = { baseline: b.controlProofId, current: c.controlProofId };
+    }
     // Hash the complete guarded helper, including directives and body. No
     // removed/replaced helper may authorize the large-byte-drop exception.
     if (JSON.stringify(b.helperIds) !== JSON.stringify(c.helperIds)) {
@@ -1518,7 +1552,7 @@ export function verifyTotalBytesDeduplication(current, baseline) {
   if (droppedFunctions.length > 0) {
     return {
       verified: false,
-      reason: `${droppedFunctions.length} function(s) dropped unique semantic body content`,
+      reason: `${droppedFunctions.length} function(s) lack verified semantic body/control-flow preservation`,
       pairedCount,
       shrinkingFunctions,
       droppedCount: droppedFunctions.length,
