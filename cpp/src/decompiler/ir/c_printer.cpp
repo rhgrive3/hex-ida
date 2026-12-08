@@ -483,34 +483,48 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
 }
 
 static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard, const CFuncAst& func,
-                                     const CExpr* e, uint32_t depth, bool cast_targets_only) {
-  if (!e || set.incomplete) return;
-  if (depth >= CallExternSet::kMaxDepth) { set.incomplete = true; return; }
-  if (!guard.enter(e)) {
-    if (guard.steps > ExprVisitGuard::kMaxSteps) set.incomplete = true;
-    return;
-  }
-  if (e->kind == CEXPR_CALL && e->lhs && e->lhs->kind == CEXPR_CAST) {
-    if (cast_targets_only) {
-      const CExpr* c = e->lhs;
-      uint32_t cd = 0u;
-      while (c && c->kind == CEXPR_CAST && cd < 16u) {
-        c = c->lhs;
-        ++cd;
-      }
-      if (c && c->kind == CEXPR_VAR) {
-        call_extern_add(set, func, c->text);
-      }
+                                     const CExpr* root, uint32_t /*depth*/, bool cast_targets_only) {
+  if (!root || set.incomplete) return;
+  // Iterative worklist bounded by ExprVisitGuard::kMaxSteps so deep call-free
+  // expression chains (e.g. long left-associative arithmetic) do not trip a
+  // shallow recursion-depth cap and falsely fail with declaration_conflict.
+  const CExpr* stack[ExprVisitGuard::kMaxSteps];
+  uint32_t sp = 0u;
+  stack[sp++] = root;
+  while (sp > 0u && !set.incomplete) {
+    const CExpr* e = stack[--sp];
+    if (!e) continue;
+    if (!guard.enter(e)) {
+      if (guard.steps > ExprVisitGuard::kMaxSteps) set.incomplete = true;
+      continue;
     }
-  } else if (!cast_targets_only && e->kind == CEXPR_CALL && !e->lhs && !e->text.empty()) {
-    call_extern_add(set, func, e->text, &e->type, e->call_sig,
-                    (e->flags & kCExprFlagNoUnprotoDecl) != 0u);
-  }
-  collect_call_extern_expr(set, guard, func, e->lhs, depth + 1u, cast_targets_only);
-  collect_call_extern_expr(set, guard, func, e->rhs, depth + 1u, cast_targets_only);
-  collect_call_extern_expr(set, guard, func, e->third, depth + 1u, cast_targets_only);
-  for (uint32_t i = 0u; e->args && i < e->arg_count; ++i) {
-    collect_call_extern_expr(set, guard, func, e->args[i], depth + 1u, cast_targets_only);
+    if (e->kind == CEXPR_CALL && e->lhs && e->lhs->kind == CEXPR_CAST) {
+      if (cast_targets_only) {
+        const CExpr* c = e->lhs;
+        uint32_t cd = 0u;
+        while (c && c->kind == CEXPR_CAST && cd < 16u) {
+          c = c->lhs;
+          ++cd;
+        }
+        if (c && c->kind == CEXPR_VAR) {
+          call_extern_add(set, func, c->text);
+        }
+      }
+    } else if (!cast_targets_only && e->kind == CEXPR_CALL && !e->lhs && !e->text.empty()) {
+      call_extern_add(set, func, e->text, &e->type, e->call_sig,
+                      (e->flags & kCExprFlagNoUnprotoDecl) != 0u);
+    }
+    auto push_child = [&](const CExpr* child) {
+      if (!child || set.incomplete) return;
+      if (sp >= ExprVisitGuard::kMaxSteps) { set.incomplete = true; return; }
+      stack[sp++] = child;
+    };
+    for (uint32_t i = e->args ? e->arg_count : 0u; i > 0u; --i) {
+      push_child(e->args[i - 1u]);
+    }
+    push_child(e->third);
+    push_child(e->rhs);
+    push_child(e->lhs);
   }
 }
 

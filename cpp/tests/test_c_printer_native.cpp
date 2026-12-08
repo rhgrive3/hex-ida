@@ -2291,6 +2291,58 @@ int main(void) {
   }
 }
 
+
+static void test_deep_call_free_and_deep_call_expr_chains() {
+  using namespace hex::decompiler;
+  // Regression for PRRT_kwDOTzQT387BFACx:
+  // A call-free 100-deep left-associative addition chain must NOT trip
+  // CallExternSet::kMaxDepth (64) and fail with declaration_conflict.
+  auto run_chain = [](bool embed_call_at_leaf) {
+    hex::BumpArena arena;
+    static uint8_t mem[1u << 20];
+    arena.init_fixed(mem, sizeof(mem));
+    CAstBuilder b;
+    b.init(&arena);
+
+    CExpr* cur = b.make_var(arena.intern("a1", 2u), CType::i(64u), 0x1000u, 0u);
+    if (embed_call_at_leaf) {
+      CExpr* callee = b.make_call(arena.intern("sub_deep", 8u), nullptr, 0u, CType::i(64u), 0x1000u, 0u);
+      cur = b.make_binary(CBIN_ADD, callee, cur, CType::i(64u), 0x1000u, 0u);
+    }
+    for (uint32_t i = 0u; i < 100u; ++i) {
+      CExpr* one = b.make_const_int(1u, CType::i(64u), 0x1000u, 0u);
+      cur = b.make_binary(CBIN_ADD, cur, one, CType::i(64u), 0x1000u, 0u);
+    }
+    CStmt* ret_s = b.make_return(cur, 0x1004u, 0u);
+    CStmt* body = b.make_block(&ret_s, 1u, 0x1000u, 0u);
+
+    CFuncAst fn{};
+    fn.name = arena.intern("f_deep", 6u);
+    fn.ret_type = CType::i(64u);
+    static CVarDecl param{};
+    param.name = arena.intern("a1", 2u);
+    param.type = CType::i(64u);
+    fn.params = &param;
+    fn.param_count = 1u;
+    fn.body = body;
+
+    CPrintOptions opts{};
+    opts.emit_extern_decls = true;
+    opts.strict_recompilation = true;
+    CPrinter printer;
+    CPrintResult res = printer.print(fn, opts, arena);
+    assert(res.ok && !res.declaration_conflict);
+    if (embed_call_at_leaf) {
+      assert(contains(res.text, "sub_deep"));
+      assert(contains(res.text, "extern "));
+    } else {
+      assert(!contains(res.text, "extern "));
+    }
+  };
+  run_chain(false);
+  run_chain(true);
+}
+
 int main() {
   if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
     std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
@@ -2299,6 +2351,7 @@ int main() {
   test_call_declaration_visit_budget();
   test_return_preserves_integer_narrowing();
   test_const_int_cast_preserves_emitted_token_type();
+  test_deep_call_free_and_deep_call_expr_chains();
   // Aggregate widths must not truncate to 8 bits.
   static_assert(CType::custom(hex::StringView("ret"), 192u).width_bits == 192u);
   static_assert(CType::custom(hex::StringView("ret"), 256u).width_bits == 256u);
