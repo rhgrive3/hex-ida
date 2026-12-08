@@ -403,6 +403,12 @@ static void test_indirect_branch_to_local_page_address() {
   const uint32_t later_target[] = {0xd2820410u, 0xd503201fu, 0xd61f0200u, 0xd4200000u,
                                    0xd2820590u, 0xd2820291u, 0xd61f0220u,
                                    enc_movz_w(0, 42), enc_ret()};
+  // adr x10,local; mov x9,x10 (ORR x9, XZR, x10); br x9; local:
+  const uint32_t adr_mov[] = {0x1000006au, 0xaa0a03e9u, 0xd61f0120u, enc_movz_w(0, 42), enc_ret()};
+  // adr x10,local; and x9,xzr,x10,lsr #0; br x9. AND with XZR is zero, not
+  // a copy of x10, so the branch must not become a jump to `local`.
+  const uint32_t adr_and_zero[] = {0x1000006au, 0x8a4a03e9u, 0xd61f0120u, enc_movz_w(0, 42),
+                                   enc_ret()};
   const struct Case {
     const char* label;
     const uint32_t* words;
@@ -411,6 +417,8 @@ static void test_indirect_branch_to_local_page_address() {
     bool complete;
   } cases[] = {
       {"local ADR", adr, 5u, false, true},
+      {"local ADR through MOV", adr_mov, 5u, false, true},
+      {"AND with XZR is not a MOV", adr_and_zero, 5u, false, false},
       {"local ADRP+ADD", adrp, 5u, false, true},
       {"local ADRP+ADD reversed", adrp_reversed, 6u, false, true},
       {"external exact end", external, 5u, false, false},
@@ -2017,6 +2025,19 @@ static void test_forwarded_v0_with_hi_piece_returns_this() {
       0xa9417bfdu, 0xa8c24ff4u, enc_ret(),
   };
   run(computed, sizeof(computed) / sizeof(computed[0]), HEX_ERR_UNSUPPORTED, nullptr);
+  // Adversarial: `double f(double a, double *p, int c) { if (c) { z = cg();
+  // *p = cimag(z); return creal(z); } return a; }`. The stored D1 shows cg
+  // returns an FP pair, so its D0 reaching RET is a value, not residue: the
+  // function cannot be published as void.
+  const uint32_t used_pair[] = {
+      0x34000121u,  // cbz w1, -> ret
+      0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu,
+      0xaa0003f3u,  // mov x19, x0
+      enc_bl(16),   // bl cg
+      0xfd000261u,  // str d1, [x19]
+      0xa9417bfdu, 0xa8c24ff4u, enc_ret(),
+  };
+  run(used_pair, sizeof(used_pair) / sizeof(used_pair[0]), HEX_ERR_UNSUPPORTED, nullptr);
 }
 
 static void test_direct_gp_use_resolves_opaque_join() {

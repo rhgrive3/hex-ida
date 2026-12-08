@@ -252,6 +252,14 @@ static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
   }
 }
 
+// MOV Xd, Xm is ORR Xd, XZR, Xm with a zero shift amount. The logical
+// subop packs opc << 2 | shift, so ORR is opc 1 whatever the shift type;
+// AND (opc 0), EOR (opc 2) and the inverted forms are not copies.
+static bool is_mov_x_reg(const DecInsn& d) {
+  return d.kind == DEC_LOGIC_REG && d.width == 64u && (d.subop >> 2u) == 1u && d.rn == 31u &&
+         d.aux == 0u && (d.flags & DEC_FLAG_INVERT_RM) == 0u;
+}
+
 static bool resolve_straight_line_const_gp(const DecInsn* dec,
                                            const uint8_t* is_branch_target,
                                            uint32_t word_count,
@@ -320,8 +328,7 @@ static bool resolve_straight_line_const_gp(const DecInsn* dec,
         *out_val = base + dk.imm_u;
         return true;
       }
-      if (dk.kind == DEC_LOGIC_REG && dk.width == 64u && dk.subop == 1u &&
-          dk.rn == 31u && dk.aux == 0u && (dk.flags & DEC_FLAG_INVERT_RM) == 0u) {
+      if (is_mov_x_reg(dk)) {
         return resolve_straight_line_const_gp(dec, is_branch_target, word_count, k, dk.rm, depth + 1u, out_val);
       }
       if (dk.kind == DEC_ADD_REG && dk.width == 64u && dk.subop == 0u && dk.aux == 0u) {
@@ -393,8 +400,7 @@ static bool try_recover_pic_jump_table(hex::Arena& arena,
     --cursor;
     const DecInsn& dk = dec[cursor];
     if (!insn_writes_gp_reg(dk, cur_reg)) continue;
-    if (dk.kind == DEC_LOGIC_REG && dk.width == 64u && dk.subop == 1u &&
-        dk.rn == 31u && dk.aux == 0u && (dk.flags & DEC_FLAG_INVERT_RM) == 0u) {
+    if (is_mov_x_reg(dk)) {
       cur_reg = dk.rm;
       continue;
     }
@@ -7388,10 +7394,35 @@ HexStatus build_arm64_ssa(
           }
           return false;
         };
+        // Whether a call's FP result is used as one: a prototype says V0 is
+        // an FP result, or one of its upper V1..V3 pieces is consumed, so the
+        // call returned an FP aggregate whose V0 is a real value too.
+        auto call_fp_result_used = [&](uint32_t cid) -> bool {
+          if (cid == kNoVal || cid >= out->num_insts) return true;
+          if (call_ret_proto_known && call_ret_fp_mask && call_ret_proto_known[cid] != 0u) {
+            return (call_ret_fp_mask[cid] & 1u) != 0u;
+          }
+          for (uint32_t id = 0u; id < out->num_insts; ++id) {
+            const IrInst& ci = out->insts[id];
+            if (ci.op != OP_CALL_CLOBBER || ci.src0 != cid || ci.reg_class != REG_CLASS_VEC ||
+                ci.imm < 1u || ci.imm > 3u) {
+              continue;
+            }
+            if ((live_non_ret && ((live_non_ret[id >> 5u] >> (id & 31u)) & 1u) != 0u) ||
+                ((flag_used[id >> 5u] >> (id & 31u)) & 1u) != 0u) {
+              return true;
+            }
+          }
+          return false;
+        };
         // Whether V0 at RET is computed here, as opposed to only forwarding
         // (through COPY/PHI) entry values and call clobbers, which also reach
         // RET in every function that does not return in V0. Fails toward
         // "computed" on malformed PHIs or a walk that does not finish.
+        // A clobber reaching RET directly keeps its void reading. Joined with
+        // other values, the clobber of a call whose FP result is used
+        // (`if (c) { z = cg(); *p = cimag(z); return creal(z); } return a;`)
+        // is a value the join selects, as any other PHI input would be.
         auto v0_is_computed = [&](uint32_t root) -> bool {
           uint32_t vw[128] = {root};
           uint32_t vc = 1u;
@@ -7399,7 +7430,13 @@ HexStatus build_arm64_ssa(
             const uint32_t vid = vw[j];
             if (vid == kNoVal || vid >= out->num_insts) return true;
             const IrInst& vi = out->insts[vid];
-            if (vi.op == OP_PARAM || vi.op == OP_CALL_CLOBBER) continue;
+            if (vi.op == OP_CALL_CLOBBER) {
+              if (j != 0u && vi.reg_class == REG_CLASS_VEC && call_fp_result_used(vi.src0)) {
+                return true;
+              }
+              continue;
+            }
+            if (vi.op == OP_PARAM) continue;
             auto push_v = [&](uint32_t arg) -> bool {
               for (uint32_t s = 0u; s < vc; ++s) if (vw[s] == arg) return true;
               if (vc == 128u) return false;
