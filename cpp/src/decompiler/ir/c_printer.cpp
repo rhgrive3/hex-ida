@@ -489,7 +489,7 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
   // Iterative worklist bounded by ExprVisitGuard::kMaxSteps so deep call-free
   // expression chains (e.g. long left-associative arithmetic) do not trip a
   // shallow recursion-depth cap and falsely fail with declaration_conflict.
-  // #10014 (PRRT_kwDOTzQT387BGX1X): a single leaf formerly consumed
+  // #10014: a single leaf formerly consumed
   // 512 KiB of native stack. Reuse a grow-on-demand, arena-scoped worklist.
   // See test_deep_call_free_and_deep_call_expr_chains.
   stack.clear();
@@ -2400,7 +2400,7 @@ class CPrinter {
       return;
     }
     if (depth >= kMaxPrintDepth) {
-      // #10014 (PRRT_kwDOTzQT387BGZvT): 140 nested additions formerly
+      // #10014: 140 nested additions formerly
       // yielded success with a missing operand. Reject incomplete C.
       // See test_deep_call_free_and_deep_call_expr_chains.
       declaration_conflict_ = true;
