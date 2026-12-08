@@ -7734,16 +7734,16 @@ HexStatus build_arm64_ssa(
       // A resolver-proven scalar return in D0/S0 is still a candidate
       // when the same value is stored. Require the competing X0 root to be
       // residue from that exact call, not an unrelated GP definition.
-      auto proven_forwarded_fp = [&](uint32_t fp, uint32_t gp) -> bool {
-        auto strip = [&](uint32_t id) {
-          for (uint32_t h = 0u; id < out->num_insts && h < 64u; ++h) {
-            if (out->insts[id].op != OP_COPY) return id;
-            id = out->insts[id].src0;
-          }
-          return kNoVal;
-        };
-        fp = strip(fp);
-        gp = strip(gp);
+      auto strip_fwd = [&](uint32_t id) {
+        for (uint32_t h = 0u; id < out->num_insts && h < 64u; ++h) {
+          if (out->insts[id].op != OP_COPY) return id;
+          id = out->insts[id].src0;
+        }
+        return kNoVal;
+      };
+      auto proven_forwarded_fp_pair = [&](uint32_t fp, uint32_t gp) -> bool {
+        fp = strip_fwd(fp);
+        gp = strip_fwd(gp);
         if (fp >= out->num_insts || gp >= out->num_insts || !out->call_arg_roots_v2) return false;
         const IrInst& v = out->insts[fp];
         const IrInst& call = out->insts[gp];
@@ -7757,6 +7757,44 @@ HexStatus build_arm64_ssa(
             info.ret_proto_known &&
             info.ret_reg_mask == (1ULL << SsaBuildOptions::kCallArgRootVecShift) &&
             info.ret_fp_bits == v.width;
+      };
+      // Guard (PR #10016 review thread 4838360660, regression
+      // test_ir_decompile_native test_joined_forwarded_fp_survives_store):
+      // `if (c) { d = gd(); *p = d; } else d = gd2(); return d;` with gd, gd2
+      // declared `double` joins two proven call/clobber pairs in a shared
+      // epilogue. The store veto then published `void`; a lone pair is
+      // already kept as the return. Returning a defined D0 is also faithful
+      // for a void function, whose callers ignore it. Each arm of matching
+      // D0/X0 PHIs must be such a pair; widths are checked by the caller.
+      auto proven_forwarded_fp = [&](uint32_t fp, uint32_t gp) -> bool {
+        if (proven_forwarded_fp_pair(fp, gp)) return true;
+        fp = strip_fwd(fp);
+        gp = strip_fwd(gp);
+        if (fp >= out->num_insts || gp >= out->num_insts || !out->phi_args) return false;
+        const IrInst& fv = out->insts[fp];
+        const IrInst& gv = out->insts[gp];
+        if (fv.op != OP_PHI || gv.op != OP_PHI || fv.block != gv.block ||
+            fv.phi_cnt == 0u || fv.phi_cnt != gv.phi_cnt ||
+            fv.phi_off > out->num_phi_args || fv.phi_cnt > out->num_phi_args - fv.phi_off ||
+            gv.phi_off > out->num_phi_args || gv.phi_cnt > out->num_phi_args - gv.phi_off) {
+          return false;
+        }
+        bool any_arm = false;
+        for (uint32_t k = 0u; k < fv.phi_cnt; ++k) {
+          const PhiArg& fa = out->phi_args[fv.phi_off + k];
+          if (fa.pred_blk >= nb) return false;
+          if (!out->cfg.reachable_mask[fa.pred_blk]) continue;
+          uint32_t ga = kNoVal;
+          for (uint32_t m = 0u; m < gv.phi_cnt; ++m) {
+            if (out->phi_args[gv.phi_off + m].pred_blk == fa.pred_blk) {
+              ga = out->phi_args[gv.phi_off + m].val;
+              break;
+            }
+          }
+          if (ga == kNoVal || !proven_forwarded_fp_pair(fa.val, ga)) return false;
+          any_arm = true;
+        }
+        return any_arm;
       };
       uint8_t fp_width = 0u;
       bool consistent = stored != nullptr;

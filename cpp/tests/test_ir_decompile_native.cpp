@@ -2338,6 +2338,78 @@ static void test_undeclared_return_is_not_void() {
   CHECK(vres.text != nullptr && str_contains(vres.text, vres.text_len, "void sub_"));
 }
 
+struct TwoTargetCtx {
+  uint64_t t0, t1;
+  const TypeDesc* ty0;
+  const TypeDesc* ty1;
+};
+
+static bool resolve_two_targets(void* user, uint64_t target, uint32_t, CallPrototype* out) {
+  const TwoTargetCtx& c = *static_cast<const TwoTargetCtx*>(user);
+  const TypeDesc* ty = target == c.t0 ? c.ty0 : target == c.t1 ? c.ty1 : nullptr;
+  if (!ty) return false;
+  *out = CallPrototype{};
+  out->has_args = true;
+  out->arg_count = 0u;
+  out->fixed_param_count = -1;
+  out->has_return = true;
+  out->ret = *ty;
+  return true;
+}
+
+static void test_joined_forwarded_fp_survives_store() {
+  // PR #10016 review thread 4838360660:
+  //   double f(long c, double *p) { double d; if (c) { d = gd(); *p = d; }
+  //                                 else d = gd2(); return d; }
+  // with gd, gd2 declared double. Both D0 arms are proven call results
+  // joined in a shared epilogue; the store veto published `void`. A lone
+  // call/clobber pair was already kept, and returning a defined D0 is also
+  // faithful for a void function, whose callers ignore it.
+  const uint32_t words[] = {
+      0xa9be7bfdu,  // 0: stp x29, x30, [sp, #-32]!
+      0xf9000bf3u,  // 1: str x19, [sp, #16]
+      0x910003fdu,  // 2: mov x29, sp
+      0xaa0103f3u,  // 3: mov x19, x1
+      0xb4000080u,  // 4: cbz x0, -> 8
+      enc_bl(16),   // 5: bl gd
+      0xfd000260u,  // 6: str d0, [x19]
+      0x14000002u,  // 7: b -> 9
+      enc_bl(16),   // 8: bl gd2
+      0xf9400bf3u,  // 9: ldr x19, [sp, #16]
+      0xa8c27bfdu,  // 10: ldp x29, x30, [sp], #32
+      enc_ret(),    // 11
+  };
+  const TypeDesc f64 = proto_type("double");
+  TypeDesc f32 = proto_type("float");
+  f32.bits = 32u;
+  f32.bytes = 4u;
+  auto run = [&](const TypeDesc* second, HexStatus want, const char* ret_type) {
+    TwoTargetCtx ctx{kBase + 20u + 64u, kBase + 32u + 64u, &f64, second};
+    const SsaCallProtoLookup lookup{resolve_two_targets, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == want);
+    if (want == HEX_OK) {
+      CHECK(res.validate.ok && res.text != nullptr);
+      char sig[64];
+      std::snprintf(sig, sizeof(sig), "%s sub_", ret_type);
+      CHECK(str_contains(res.text, res.text_len, sig));
+    }
+  };
+  run(&f64, HEX_OK, "double");
+  // Control: a float and a double result cannot be one C return value, and
+  // X0 holds only call residue, so the function is void.
+  run(&f32, HEX_OK, "void");
+}
+
 static void test_phi_read_skipped_by_correlated_branch_is_not_direct() {
   // x0 = c ? g(&buf) : h(&buf); then on `c` again either store x0 and return
   // 0.5 in D0, or forward x0/D0. The store reads the X0 PHI, but only after
@@ -2624,6 +2696,7 @@ int main() {
   test_void_call_x0_join_is_unwritten();
   test_gp_tailcall_exit_blocks_fp_return();
   test_undeclared_return_is_not_void();
+  test_joined_forwarded_fp_survives_store();
   test_phi_read_skipped_by_correlated_branch_is_not_direct();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();
