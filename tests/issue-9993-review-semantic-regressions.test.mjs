@@ -1259,3 +1259,85 @@ test('signed textual magicDivisor rejects 64-bit wrapping multipliers M > 2^32',
   assert.equal(magicDivisor(0x155555556n, 34n, 'signed'), null);
   assert.equal(magicDivisor(0x55555556n, 32n, 'signed'), 3n);
 });
+
+test('C11 unresolved enum initializer marks enum and auto-incremented successors unknown until next explicit value', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const parsed = parseLocalTypesHeader([
+    '#ifdef UNKNOWN_FLAG',
+    '#define E_VAL 4',
+    '#else',
+    '#define E_VAL 8',
+    '#endif',
+    'enum E { A = E_VAL, B, C = 10, D };',
+    'struct S { int arr[A]; int tail[B]; };',
+    'struct KnownAfter { char buf[C]; char pad[D]; };',
+  ].join('\n'));
+  const s = parsed.structs.get('S');
+  assert.equal(s?.layoutState, 'partial');
+  assert.equal(s?.layoutUnknown, true);
+  const known = parsed.structs.get('KnownAfter');
+  assert.equal(known?.layoutState, 'defined');
+  assert.equal(known?.size, 21);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.equal(ir.structLayouts.some(x => x.name === 'S'), false);
+  assert.equal(ir.structLayouts.find(x => x.name === 'KnownAfter')?.totalSize, 21);
+});
+
+test('C11 unresolved or conflicted _Alignas/alignas marks field and struct layouts partial and omits them from IR', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const fieldCase = parseLocalTypesHeader([
+    '#ifdef UNKNOWN_FLAG',
+    '#define ALIGN_N 16',
+    '#else',
+    '#define ALIGN_N 32',
+    '#endif',
+    'struct FieldAlign { _Alignas(ALIGN_N) int x; int y; };',
+    'struct StructAlign _Alignas(ALIGN_N) { int x; };',
+    'struct _Alignas(ALIGN_N) PrefixStructAlign { int x; };',
+    '_Alignas(ALIGN_N) struct TopAlign { int x; };',
+    'struct ValidAlign { _Alignas(16) int x; int y; };',
+    'struct ValidTypeAlign { _Alignas(double) char c; char d; };',
+  ].join('\n'));
+  for (const name of ['FieldAlign', 'StructAlign', 'PrefixStructAlign', 'TopAlign']) {
+    const def = fieldCase.structs.get(name);
+    assert.equal(def?.layoutState, 'partial', `${name} must be partial`);
+    assert.equal(def?.layoutUnknown, true, `${name} must be layoutUnknown`);
+  }
+  assert.equal(fieldCase.structs.get('ValidAlign')?.layoutState, 'defined');
+  assert.equal(fieldCase.structs.get('ValidAlign')?.size, 16);
+  assert.equal(fieldCase.structs.get('ValidTypeAlign')?.layoutState, 'defined');
+  assert.equal(fieldCase.structs.get('ValidTypeAlign')?.size, 8);
+  const ir = compileParsedHeaderToIr(fieldCase);
+  for (const name of ['FieldAlign', 'StructAlign', 'PrefixStructAlign', 'TopAlign']) {
+    assert.equal(ir.structLayouts.some(x => x.name === name), false, `${name} must not be exported`);
+  }
+  assert.equal(ir.structLayouts.find(x => x.name === 'ValidAlign')?.totalSize, 16);
+  assert.equal(ir.structLayouts.find(x => x.name === 'ValidTypeAlign')?.totalSize, 8);
+});
+
+test('C11 conflicting enum enumerators across uncertain branches fail closed instead of last-write-wins', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const conflict = parseLocalTypesHeader([
+    '#ifdef UNKNOWN_FLAG',
+    'enum E { N = 4 };',
+    '#else',
+    'enum E { N = 8 };',
+    '#endif',
+    'struct S { char a[N]; int tail; };',
+  ].join('\n'));
+  assert.equal(conflict.structs.get('S')?.layoutState, 'partial');
+  assert.equal(conflict.structs.get('S')?.layoutUnknown, true);
+  assert.equal(compileParsedHeaderToIr(conflict).structLayouts.some(x => x.name === 'S'), false);
+
+  const agreed = parseLocalTypesHeader([
+    '#ifdef UNKNOWN_FLAG',
+    'enum E { M = 4 };',
+    '#else',
+    'enum E { M = 4 };',
+    '#endif',
+    'struct S2 { char a[M]; int tail; };',
+  ].join('\n'));
+  assert.equal(agreed.structs.get('S2')?.layoutState, 'defined');
+  assert.equal(agreed.structs.get('S2')?.size, 8);
+  assert.equal(compileParsedHeaderToIr(agreed).structLayouts.find(x => x.name === 'S2')?.totalSize, 8);
+});

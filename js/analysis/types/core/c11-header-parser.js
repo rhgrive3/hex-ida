@@ -1304,6 +1304,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   function skipAttributes() {
     let isPacked = false;
     let alignAs = 0;
+    let alignUnknown = false;
     while (pos < tokens.length) {
       const t = peek();
       if (!t) break;
@@ -1323,12 +1324,21 @@ export function parseLocalTypesHeader(source, options = {}) {
             }
           } else if (t.value === '_Alignas' || t.value === 'alignas') {
             const expr = innerToks.map((tok) => tok.value).join(' ').trim();
-            const av = evaluateAt(expr, innerToks).value;
-            if (av !== null && Number(av) > alignAs) {
-              alignAs = Number(av);
+            const prim = BUILTIN_PRIMITIVES.get(expr);
+            if (prim) {
+              if (prim.align > alignAs) alignAs = prim.align;
             } else {
-              const prim = BUILTIN_PRIMITIVES.get(expr);
-              if (prim && prim.align > alignAs) alignAs = prim.align;
+              const { value: av, unknownMacro } = evaluateAt(expr, innerToks);
+              if (unknownMacro || av === null) {
+                alignUnknown = true;
+              } else {
+                const nav = Number(av);
+                if (!Number.isSafeInteger(nav) || nav < 0 || (nav > 0 && (nav & (nav - 1)) !== 0)) {
+                  alignUnknown = true;
+                } else if (nav > alignAs) {
+                  alignAs = nav;
+                }
+              }
             }
           }
         }
@@ -1344,7 +1354,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
       break;
     }
-    return { isPacked, alignAs };
+    return { isPacked, alignAs, alignUnknown };
   }
 
   function panicRecover() {
@@ -1400,6 +1410,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const enumName = name || `__anon_enum_${++anonCounter}`;
       const items = [];
       let nextVal = 0n;
+      let nextValUnknown = false;
       while (pos < tokens.length && peek()?.value !== '}') {
         skipAttributes();
         if (peek()?.value === '}') break;
@@ -1410,15 +1421,31 @@ export function parseLocalTypesHeader(source, options = {}) {
           continue;
         }
         let val = nextVal;
+        let itemUnknown = nextValUnknown;
         if (match('=')) {
           const expr = collectExprUntil(new Set([',', '}']));
-          const evaluated = evaluateAt(expr).value;
-          if (evaluated !== null) val = typeof evaluated === 'bigint' ? evaluated : BigInt(evaluated);
+          const { value: evaluated, unknownMacro } = evaluateAt(expr);
+          if (unknownMacro || evaluated === null) {
+            itemUnknown = true;
+          } else {
+            itemUnknown = false;
+            val = typeof evaluated === 'bigint' ? evaluated : BigInt(evaluated);
+          }
         }
-        const jsVal = val >= MIN_SAFE_BIGINT && val <= MAX_SAFE_BIGINT ? Number(val) : val;
-        items.push({ name: itemTok.value, value: jsVal });
-        enumValueEnv.set(itemTok.value, jsVal);
-        nextVal = val + 1n;
+        if (itemUnknown) {
+          enumValueEnv.set(itemTok.value, null);
+          nextValUnknown = true;
+        } else {
+          const jsVal = val >= MIN_SAFE_BIGINT && val <= MAX_SAFE_BIGINT ? Number(val) : val;
+          items.push({ name: itemTok.value, value: jsVal });
+          if (enumValueEnv.has(itemTok.value) && enumValueEnv.get(itemTok.value) !== jsVal) {
+            enumValueEnv.set(itemTok.value, null);
+          } else {
+            enumValueEnv.set(itemTok.value, jsVal);
+          }
+          nextVal = val + 1n;
+          nextValUnknown = false;
+        }
         match(',');
       }
       match('}');
@@ -1442,6 +1469,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     const preAttr1 = skipAttributes();
     let isPacked = Boolean(preAttr1.isPacked);
     let explicitAlign = preAttr1.alignAs || 0;
+    let alignUnknown = Boolean(preAttr1.alignUnknown);
     let name = null;
     if (peek()?.type === 'ident') {
       name = consume().value;
@@ -1449,6 +1477,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     const preAttr2 = skipAttributes();
     if (preAttr2.isPacked) isPacked = true;
     if (preAttr2.alignAs > explicitAlign) explicitAlign = preAttr2.alignAs;
+    if (preAttr2.alignUnknown) alignUnknown = true;
 
     const targetMap = tagKind === 'union' ? unions : structs;
     if (peek()?.value === '{') {
@@ -1480,6 +1509,7 @@ export function parseLocalTypesHeader(source, options = {}) {
           continue;
         }
         const fieldAlignAs = Math.max(fieldAttr.alignAs || 0, baseType.explicitAlign || 0);
+        const fieldAlignUnknown = Boolean(fieldAttr.alignUnknown || baseType.alignUnknown);
 
         if (peek()?.value === ';') {
           consume();
@@ -1490,6 +1520,7 @@ export function parseLocalTypesHeader(source, options = {}) {
             arrayLen: null,
             bitWidth: null,
             explicitAlign: fieldAlignAs,
+            alignUnknown: fieldAlignUnknown,
             line: fieldLine,
           });
           continue;
@@ -1525,6 +1556,7 @@ export function parseLocalTypesHeader(source, options = {}) {
             arrayLayoutUnknown: decl.arrayLayoutUnknown,
             bitWidth,
             explicitAlign: fieldAlignAs,
+            alignUnknown: fieldAlignUnknown,
             line: fieldLine,
           });
           if (!match(',')) break;
@@ -1534,10 +1566,11 @@ export function parseLocalTypesHeader(source, options = {}) {
       const closingLine = peek()?.line || startTok.line;
       match('}');
 
-      if (peek()?.value === '__attribute__') {
+      if (peek()?.value === '__attribute__' || peek()?.value === '_Alignas' || peek()?.value === 'alignas') {
         const postAttr = skipAttributes();
         if (postAttr.isPacked) isPacked = true;
         if (postAttr.alignAs > explicitAlign) explicitAlign = postAttr.alignAs;
+        if (postAttr.alignUnknown) alignUnknown = true;
       }
 
       const packLines = [startTok.line, closingLine, ...fields.map(field => field.line)];
@@ -1546,14 +1579,17 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (unresolvedPack) diagnostics.push({line:startTok.line, message:`Unresolved packing for ${structName}`});
       const unresolvedExtent = fields.some(field => field.arrayLayoutUnknown);
       if (unresolvedExtent) diagnostics.push({line:startTok.line, message:`Unresolved macro extent for ${structName}`});
+      const unresolvedAlign = alignUnknown || fields.some(field => field.alignUnknown);
+      if (unresolvedAlign) diagnostics.push({line:startTok.line, message:`Unresolved alignment for ${structName}`});
+      const layoutUnknown = unresolvedPack || unresolvedExtent || unresolvedAlign;
       const def = {
         kind: tagKind,
         name: structName,
         fields,
         pack: isPacked ? 1 : (packValues[0] ?? 0),
         explicitAlign,
-        layoutState: unresolvedPack || unresolvedExtent ? 'partial' : 'defined',
-        layoutUnknown: unresolvedPack || unresolvedExtent,
+        layoutState: layoutUnknown ? 'partial' : 'defined',
+        layoutUnknown,
         size: 0,
         align: 1,
         members: [],
@@ -1627,7 +1663,9 @@ export function parseLocalTypesHeader(source, options = {}) {
       diagnostics.push({ line: peek()?.line || 0, message: `Max parser recursion depth (${maxDepth}) exceeded` });
       return null;
     }
-    let explicitAlign = skipAttributes().alignAs || 0;
+    const leadAttr = skipAttributes();
+    let explicitAlign = leadAttr.alignAs || 0;
+    let alignUnknown = Boolean(leadAttr.alignUnknown);
     let isConst = false;
     const specWords = [];
     const startLine = peek()?.line || 0;
@@ -1635,6 +1673,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     while (pos < tokens.length) {
       const a = skipAttributes();
       if (a.alignAs > explicitAlign) explicitAlign = a.alignAs;
+      if (a.alignUnknown) alignUnknown = true;
       const t = peek();
       if (!t) break;
       if (t.value === 'const' || t.value === '__const') {
@@ -1646,12 +1685,14 @@ export function parseLocalTypesHeader(source, options = {}) {
         const res = parseStructOrUnionSpecifier(t.value, depth);
         res.isConst = res.isConst || isConst;
         if (explicitAlign) res.explicitAlign = explicitAlign;
+        if (alignUnknown) res.alignUnknown = true;
         return res;
       }
       if (t.value === 'enum') {
         const res = parseEnumSpecifier();
         res.isConst = res.isConst || isConst;
         if (explicitAlign) res.explicitAlign = explicitAlign;
+        if (alignUnknown) res.alignUnknown = true;
         return res;
       }
       if (TYPE_SPEC_KEYWORDS.has(t.value)) {
@@ -1667,7 +1708,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         if (peek()?.value === '<') {
           skipBalanced('<', '>');
         }
-        return { kind: 'named', name, ptrDepth: 0, isConst, explicitAlign };
+        return { kind: 'named', name, ptrDepth: 0, isConst, explicitAlign, alignUnknown };
       }
       break;
     }
@@ -1675,7 +1716,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (specWords.length > 0) {
       const canonical = canonicalizePrimitiveSpec(specWords, startLine);
       if (!canonical) return null;
-      return { kind: 'primitive', name: canonical, ptrDepth: 0, isConst, explicitAlign };
+      return { kind: 'primitive', name: canonical, ptrDepth: 0, isConst, explicitAlign, alignUnknown };
     }
     return null;
   }
@@ -1970,7 +2011,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
 
   while (pos < tokens.length) {
-    skipAttributes();
+    const topAttr = skipAttributes();
     const t = peek();
     if (!t) break;
 
@@ -2042,6 +2083,17 @@ export function parseLocalTypesHeader(source, options = {}) {
       diagnostics.push({ line: startLine, message: `Unexpected token '${t.value}'` });
       panicRecover();
       continue;
+    }
+    if ((topAttr.alignAs > 0 || topAttr.alignUnknown) && (baseType.kind === 'struct' || baseType.kind === 'union')) {
+      const targetDef = (baseType.kind === 'union' ? unions : structs).get(baseType.name);
+      if (targetDef) {
+        if (topAttr.alignAs > (targetDef.explicitAlign || 0)) targetDef.explicitAlign = topAttr.alignAs;
+        if (topAttr.alignUnknown) {
+          targetDef.layoutUnknown = true;
+          targetDef.layoutState = 'partial';
+          diagnostics.push({ line: startLine, message: `Unresolved alignment for ${targetDef.name}` });
+        }
+      }
     }
 
     if (match(';')) {
