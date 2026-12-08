@@ -171,28 +171,70 @@ function checkRunId(check) {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-// Re-runs create newer check-run IDs inside the same check suite. Only the
-// newest run per (app, suite, name) is current: an older success must never
-// mask a newer queued/in-progress/failed attempt, and an older failure that a
-// re-run superseded must not block forever. Different suites (different
-// workflows that happen to share a job name) are kept apart so one workflow's
-// success can never hide another workflow's failure. Records without a usable
-// identity cannot be ordered and are all kept (fail closed).
-export function latestCheckRuns(checkRuns = []) {
+// A suite is an invocation, not a workflow identity. Cross-suite replacement
+// is authorized only by the Actions API for the same pull_request workflow,
+// repository, PR, head and base. Dispatch inputs are not proven equivalent.
+export function workflowRunLineage(run, headSha, suiteId, runId) {
+  if (run?.event !== 'pull_request' || run.head_sha !== headSha
+    || positiveInteger(run.id) !== runId || positiveInteger(run.check_suite_id) !== suiteId
+    || !positiveInteger(run.workflow_id) || !positiveInteger(run.head_repository?.id)
+    || !string(run.head_branch) || !Array.isArray(run.pull_requests) || !run.pull_requests.length) return null;
+  const prs = [];
+  for (const pr of run.pull_requests) {
+    if (!positiveInteger(pr.id) || !positiveInteger(pr.number)
+      || pr.head?.sha !== headSha || pr.head?.ref !== run.head_branch
+      || positiveInteger(pr.head?.repo?.id) !== positiveInteger(run.head_repository.id)
+      || !positiveInteger(pr.base?.repo?.id) || !string(pr.base?.ref)
+      || !/^[0-9a-f]{40}$/i.test(string(pr.base?.sha))) return null;
+    prs.push(JSON.stringify([pr.id, pr.number, pr.base.repo.id, pr.base.ref, pr.base.sha]));
+  }
+  return JSON.stringify([run.workflow_id, run.head_repository.id, run.head_branch, headSha, prs.sort()]);
+}
+
+// Resolve retries inside suites first. Distinct, unproven workflow identities
+// remain independent. Metadata-only PR events intentionally skip registry
+// and dispatch jobs; those skips must not erase substantive failures/pending.
+export function latestCheckRuns(checkRuns = [], workflowLineages = new Map(), requiredNames = REQUIRED_CHECK_RUN_NAMES) {
   const latest = new Map();
-  const unordered = [];
+  const retained = [];
   for (const check of checkRuns) {
     const id = checkRunId(check);
-    if (id === null) {
-      unordered.push(check);
+    const suite = positiveInteger(check?.check_suite?.id);
+    const app = positiveInteger(check?.app?.id);
+    const name = string(check?.name);
+    if (id === null || !suite || !app || !name) {
+      retained.push(check);
       continue;
     }
-    const key = `${check?.app?.id ?? check?.app?.slug ?? ''}\u0000${check?.check_suite?.id ?? ''}\u0000${string(check?.name)}`;
+    const key = JSON.stringify([app, suite, name]);
     const current = latest.get(key);
     if (!current || id > current.id) latest.set(key, { id, items: [check] });
     else if (id === current.id) current.items.push(check);
   }
-  return [...[...latest.values()].flatMap((entry) => entry.items), ...unordered];
+  const crossSuite = new Map();
+  for (const entry of latest.values()) {
+    const check = entry.items[0];
+    const lineage = Number(check.app.id) === GITHUB_ACTIONS_APP_ID
+      ? workflowLineages.get(positiveInteger(check.check_suite.id)) : null;
+    if (!lineage || entry.items.some(item => item.head_sha !== check.head_sha)) {
+      retained.push(...entry.items);
+      continue;
+    }
+    const key = JSON.stringify([lineage, check.name, check.head_sha]);
+    const group = crossSuite.get(key) ?? [];
+    group.push(entry);
+    crossSuite.set(key, group);
+  }
+  for (const group of crossSuite.values()) {
+    const required = requiredNames.includes(group[0].items[0].name);
+    const substantive = group.filter(entry => entry.items.some(item => (
+      item.status !== 'completed' || !['skipped', 'neutral'].includes(item.conclusion)
+    )));
+    const candidates = !required && substantive.length ? substantive : group;
+    const maxId = Math.max(...candidates.map(entry => entry.id));
+    for (const entry of candidates) if (entry.id === maxId) retained.push(...entry.items);
+  }
+  return retained;
 }
 
 function requiredCheckState(check) {
@@ -209,6 +251,7 @@ export function evaluateFinalHeadAdmission({
   reviews = [],
   statuses = [],
   checkRuns = [],
+  workflowLineages = new Map(),
   unresolvedReviewThreads = 0,
   trustedAutoReviewers = [],
   requiredStatusContexts = [],
@@ -264,8 +307,8 @@ export function evaluateFinalHeadAdmission({
     else if (state === 'pending') pending.push(`CI status pending: ${context}`);
   }
 
-  const currentChecks = latestCheckRuns(Array.isArray(checkRuns) ? checkRuns : []);
   const requiredCheckNames = normalizedContextList(requiredCheckRuns);
+  const currentChecks = latestCheckRuns(Array.isArray(checkRuns) ? checkRuns : [], workflowLineages, requiredCheckNames);
   let missingRequiredCheckCount = 0;
   for (const name of requiredCheckNames) {
     // Only GitHub Actions may satisfy a ruleset-required check: a third-party
@@ -418,13 +461,56 @@ export function sweepNeedsEvaluation({ statuses = [], checkRuns = [], marginMs =
   return evidenceTime(current) <= evidenceWatermark({ statuses, checkRuns }) + marginMs;
 }
 
+// Only duplicate Actions job names across suites need API lookups. Bind the
+// exact run ID and job ID to the suite/head; missing provenance never permits
+// replacement. API errors propagate to the existing fail-closed handler.
+export async function readWorkflowLineages(github, { owner, repo, headSha, checkRuns }) {
+  const byName = new Map();
+  for (const check of checkRuns) {
+    if (Number(check?.app?.id) !== GITHUB_ACTIONS_APP_ID || check.head_sha !== headSha
+      || isAdmissionCheck(check) || isCodeRabbitCheck(check)) continue;
+    const suite = positiveInteger(check?.check_suite?.id);
+    if (!suite || !string(check.name)) continue;
+    const group = byName.get(check.name) ?? new Map();
+    const records = group.get(suite) ?? [];
+    records.push(check);
+    group.set(suite, records);
+    byName.set(check.name, group);
+  }
+  const candidates = new Map();
+  const prefix = 'https://github.com/' + owner + '/' + repo + '/actions/runs/';
+  for (const group of byName.values()) {
+    if (group.size < 2) continue;
+    for (const [suite, records] of group) {
+      for (const check of records) {
+        const url = string(check.details_url);
+        const match = url.startsWith(prefix) && /^(\d+)\/job\/(\d+)$/.exec(url.slice(prefix.length));
+        const runId = match && positiveInteger(match[1]);
+        const valid = runId && positiveInteger(match[2]) === checkRunId(check) ? runId : null;
+        if (!candidates.has(suite)) candidates.set(suite, valid);
+        else if (candidates.get(suite) !== valid) candidates.set(suite, null);
+      }
+    }
+  }
+  if (candidates.size > MAX_CHECK_RUN_PAGES * 2) throw new Error('final-head-admission-workflow-lineage-limit');
+  const result = new Map();
+  for (const [suite, runId] of candidates) {
+    if (!runId) continue;
+    const { data } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: runId });
+    const lineage = workflowRunLineage(data, headSha, suite, runId);
+    if (lineage) result.set(suite, lineage);
+  }
+  return result;
+}
+
 async function readCiEvidence(github, { owner, repo, headSha }) {
   const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
     owner, repo, ref: headSha, per_page: 100,
   });
   if (!Array.isArray(statuses)) throw new Error('final-head-admission-statuses-malformed');
   const checkRuns = await listAllCheckRuns(github, { owner, repo, ref: headSha });
-  return { statuses, checkRuns };
+  const workflowLineages = await readWorkflowLineages(github, { owner, repo, headSha, checkRuns });
+  return { statuses, checkRuns, workflowLineages };
 }
 
 async function countUnresolvedReviewThreads(github, { owner, repo, number }) {
