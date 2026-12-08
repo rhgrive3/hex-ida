@@ -818,6 +818,49 @@ test('WO1-Q: totalBytes >= 15% drop passes ONLY when per-function semantic invar
   assert.equal(cmpPass.totalBytesDeduplication?.uniqueMemStoresDelta, 0);
   assert.equal(cmpPass.totalBytesDeduplication?.uniqueReturnsDelta, 0);
 
+  // Same count and byte length, different write/call: must not pass.
+  const substituted = await measureCorpus({
+    corpus,
+    nativeResults: new Map([
+      [0, { idx: 0, status: 0, text: curF0Dedup.replace('foo(a1)', 'qux(a1)') }],
+      [1, { idx: 1, status: 0, text: baseF1 }],
+    ]),
+    runClang: false,
+  });
+  assert.equal(substituted.functionDiagnostics['0'].uniqueStatements, baseReport.functionDiagnostics['0'].uniqueStatements);
+  assert.equal(substituted.functionDiagnostics['0'].uniqueStatementBytes, baseReport.functionDiagnostics['0'].uniqueStatementBytes);
+  const substitution = compareCorpusReports(substituted, baseReport);
+  assert.equal(substitution.ok, false);
+  assert.equal(substitution.regressions.find(r => r.metric === 'totalBytes')?.semanticVerification?.verified, false);
+
+  // A generated helper must not mask a changed write in the real target body.
+  const neon = [
+    '#ifndef HEX_A64_NEON_ARITH',
+    '#define HEX_A64_NEON_ARITH',
+    'static inline unsigned __int128 __hex_a64_neon_bin(unsigned __int128 a) { return a; }',
+    '#endif',
+    '',
+  ].join('\n');
+  const withNeon = async (f0, f1) => measureCorpus({
+    corpus,
+    nativeResults: new Map([
+      [0, { idx: 0, status: 0, text: f0 }],
+      [1, { idx: 1, status: 0, text: neon + f1 }],
+    ]),
+    runClang: false,
+  });
+  const neonBase = await withNeon(baseF0, baseF1);
+  const neonGood = await withNeon(curF0Dedup, baseF1);
+  const neonBad = await withNeon(curF0Dedup, baseF1.replace('baz(a1)', 'qux(a1)'));
+  assert.equal(compareCorpusReports(neonGood, neonBase).ok, true);
+  assert.equal(neonBase.functionDiagnostics['1'].uniqueMemStores, 1);
+  assert.equal(compareCorpusReports(neonBad, neonBase).ok, false);
+
+  // Old/incomplete diagnostic records cannot authorize the byte-drop exception.
+  const missingIds = JSON.parse(JSON.stringify(dedupReport));
+  delete missingIds.functionDiagnostics['0'].statementIds;
+  assert.equal(compareCorpusReports(missingIds, baseReport).ok, false);
+
   // Dropping even ONE unique call/store statement in f0 MUST fail closed,
   // even if f1 adds extra statements so aggregate unique bytes grow.
   const curF0DroppedCall = [
