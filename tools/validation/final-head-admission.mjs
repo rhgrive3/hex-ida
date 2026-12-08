@@ -171,42 +171,124 @@ function checkRunId(check) {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-// Re-runs create newer check-run IDs inside the same check suite. Only the
-// newest run per (app, suite, name) is current: an older success must never
-// mask a newer queued/in-progress/failed attempt, and an older failure that a
-// re-run superseded must not block forever. Different suites (different
-// workflows that happen to share a job name) are kept apart so one workflow's
-// success can never hide another workflow's failure. Records without a usable
-// identity cannot be ordered and are all kept (fail closed).
-function workflowScopeForCheck(check, workflowIdBySuite) {
-  if (Number(check?.app?.id) === GITHUB_ACTIONS_APP_ID && workflowIdBySuite instanceof Map) {
-    const suiteId = checkRunId(check?.check_suite);
-    if (suiteId !== null) {
-      const workflowId = workflowIdBySuite.get(suiteId);
-      if (Number.isSafeInteger(workflowId) && workflowId > 0) {
-        return `wf:${workflowId}`;
-      }
-    }
-  }
-  return `suite:${check?.check_suite?.id ?? ''}`;
+function workflowInvocationScope(run, suiteChecks) {
+  // The workflow-run list does not expose pull_request.action. A workflow ID
+  // or the default display_title (which is user-controlled) is not role proof.
+  if (run?.event !== 'pull_request' || run.path !== '.github/workflows/pr-fast-gate.yml') return null;
+  const prs = run.pull_requests;
+  if (!Array.isArray(prs) || prs.length !== 1) return null;
+  const pr = prs[0];
+  const ids = [run.workflow_id, run.id, run.run_number, run.run_attempt, pr?.number,
+    run.head_repository?.id, run.repository?.id, pr?.head?.repo?.id, pr?.base?.repo?.id].map(positiveInteger);
+  if (ids.some(id => id === null)) return null;
+  const [workflow, invocation, generation, attempt, number, headRepo, baseRepo, prHeadRepo, prBaseRepo] = ids;
+  if (headRepo !== prHeadRepo || baseRepo !== prBaseRepo
+    || !string(pr.head?.ref) || run.head_branch !== pr.head.ref || !string(pr.base?.ref)
+    || !/^[0-9a-f]{40}$/i.test(string(run.head_sha)) || run.head_sha !== pr.head?.sha
+    || !/^[0-9a-f]{40}$/i.test(string(pr.base?.sha))) return null;
+  const codeName = 'registry current-source WASM (substantive)';
+  const metadataName = 'registry current-source WASM (metadata only)';
+  const legacyName = 'registry current-source WASM';
+  const names = new Set(suiteChecks.map(check => check.name));
+  const codeMarker = names.has(codeName);
+  const metadataMarker = names.has(metadataName);
+  const legacy = suiteChecks.filter(check => check.name === legacyName);
+  // Legacy executions can prove substantive work by a terminal executed
+  // root job. A skipped legacy root cannot prove metadata rather than abort.
+  const legacyCode = legacy.some(check => check.status === 'completed'
+    && ['success', 'failure', 'timed_out'].includes(check.conclusion));
+  if ((codeMarker && metadataMarker) || ((codeMarker || metadataMarker) && legacy.length)) return null;
+  const role = codeMarker || legacyCode ? 'substantive' : metadataMarker ? 'metadata' : null;
+  if (!role) return null;
+  // Keep different bases, PRs, source refs, repositories, and roles separate,
+  // even when they happen to share an exact source SHA and workflow definition.
+  const key = JSON.stringify([workflow, run.path, run.event, number, headRepo,
+    pr.head.ref, pr.head.sha, baseRepo, pr.base.ref, pr.base.sha, role]);
+  return { key, invocation, generation, attempt, role };
 }
 
-export function latestCheckRuns(checkRuns = [], { workflowIdBySuite = null } = {}) {
-  const latest = new Map();
+function skippedWithoutExecution(check) {
+  return check.status === 'completed' && ['skipped', 'neutral'].includes(check.conclusion);
+}
+
+function retainOlderUnexecutedBlocker(check, role) {
+  if (checkState(check) === 'success') return false;
+  // These jobs cannot execute for metadata-only PR events. A cancelled
+  // placeholder may be retired by an equivalent, definitively skipped
+  // metadata invocation, but never a substantive failure or cancellation.
+  if (role === 'metadata' && check.conclusion === 'cancelled'
+    && (check.name === 'registry current-source WASM (metadata only)'
+      || /^registry pr-fast \(/.test(check.name) || check.name === 'cross-binary accuracy dispatch')) return false;
+  return true;
+}
+
+// Check suites remain independent unless their full workflow invocation scope
+// (including role) is proven equivalent. Use run_number/run_attempt across
+// suites, never check-run ID magnitude. Unknown evidence is kept fail-closed.
+export function latestCheckRuns(checkRuns = [], { workflowRunBySuite = null } = {}) {
+  const suiteChecks = new Map();
+  for (const check of checkRuns) {
+    const suite = checkRunId(check?.check_suite);
+    if (suite === null || Number(check?.app?.id) !== GITHUB_ACTIONS_APP_ID) continue;
+    const checks = suiteChecks.get(suite) ?? [];
+    checks.push(check);
+    suiteChecks.set(suite, checks);
+  }
+  const scopes = new Map();
+  if (workflowRunBySuite instanceof Map) {
+    for (const [suite, checks] of suiteChecks) {
+      const scope = workflowInvocationScope(workflowRunBySuite.get(suite), checks);
+      if (scope) scopes.set(suite, scope);
+    }
+  }
+  // First choose the latest attempt's check records within each suite; only
+  // then compare verified invocation generations across equivalent suites.
+  const bySuite = new Map();
   const unordered = [];
   for (const check of checkRuns) {
-    const id = checkRunId(check);
-    if (id === null) {
-      unordered.push(check);
+    const id = checkRunId(check), suite = checkRunId(check?.check_suite);
+    const app = check?.app?.id ?? check?.app?.slug;
+    const name = string(check?.name);
+    if (id === null || suite === null || !app || !name) { unordered.push(check); continue; }
+    const key = JSON.stringify([app, suite, name]);
+    const scope = Number(check?.app?.id) === GITHUB_ACTIONS_APP_ID ? scopes.get(suite) : null;
+    const entry = bySuite.get(key) ?? { suite, scope, name, records: [] };
+    entry.records.push(check);
+    bySuite.set(key, entry);
+  }
+  const groups = new Map();
+  for (const entry of bySuite.values()) {
+    const newestId = Math.max(...entry.records.map(checkRunId));
+    const newest = entry.records.filter(check => checkRunId(check) === newestId);
+    if (newest.every(skippedWithoutExecution)) {
+      newest.push(...entry.records.filter(check => checkRunId(check) !== newestId
+        && retainOlderUnexecutedBlocker(check, entry.scope?.role)));
+    }
+    if (!entry.scope) { unordered.push(...newest); continue; }
+    const key = JSON.stringify([entry.scope.key, entry.name]);
+    const group = groups.get(key) ?? [];
+    group.push({ ...entry.scope, records: newest });
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    const generation = Math.max(...group.map(entry => entry.generation));
+    const newestGeneration = group.filter(entry => entry.generation === generation);
+    // Distinct invocation IDs claiming the same workflow run_number cannot
+    // establish ordering. Retain all candidates rather than guess.
+    if (new Set(newestGeneration.map(entry => entry.invocation)).size !== 1) {
+      unordered.push(...group.flatMap(entry => entry.records));
       continue;
     }
-    const scope = workflowScopeForCheck(check, workflowIdBySuite);
-    const key = `${check?.app?.id ?? check?.app?.slug ?? ''}\u0000${scope}\u0000${string(check?.name)}`;
-    const current = latest.get(key);
-    if (!current || id > current.id) latest.set(key, { id, items: [check] });
-    else if (id === current.id) current.items.push(check);
+    const attempt = Math.max(...newestGeneration.map(entry => entry.attempt));
+    const newest = newestGeneration.filter(entry => entry.attempt === attempt);
+    const newestRecords = newest.flatMap(entry => entry.records);
+    unordered.push(...newestRecords);
+    if (newestRecords.every(skippedWithoutExecution)) {
+      unordered.push(...group.filter(entry => !newest.includes(entry))
+        .flatMap(entry => entry.records.filter(check => retainOlderUnexecutedBlocker(check, entry.role))));
+    }
   }
-  return [...[...latest.values()].flatMap((entry) => entry.items), ...unordered];
+  return unordered;
 }
 
 function requiredCheckState(check) {
@@ -227,7 +309,7 @@ export function evaluateFinalHeadAdmission({
   trustedAutoReviewers = [],
   requiredStatusContexts = [],
   requiredCheckRuns = [],
-  workflowIdBySuite = null,
+  workflowRunBySuite = null,
 } = {}) {
   if (!/^[0-9a-f]{40}$/i.test(string(headSha))) {
     throw new TypeError('final-head-admission-invalid-head-sha');
@@ -279,7 +361,7 @@ export function evaluateFinalHeadAdmission({
     else if (state === 'pending') pending.push(`CI status pending: ${context}`);
   }
 
-  const currentChecks = latestCheckRuns(Array.isArray(checkRuns) ? checkRuns : [], { workflowIdBySuite });
+  const currentChecks = latestCheckRuns(Array.isArray(checkRuns) ? checkRuns : [], { workflowRunBySuite });
   const requiredCheckNames = normalizedContextList(requiredCheckRuns);
   let missingRequiredCheckCount = 0;
   for (const name of requiredCheckNames) {
@@ -433,19 +515,17 @@ export function sweepNeedsEvaluation({ statuses = [], checkRuns = [], marginMs =
   return evidenceTime(current) <= evidenceWatermark({ statuses, checkRuns }) + marginMs;
 }
 
-export async function listWorkflowIdsBySuite(github, { owner, repo, headSha }) {
+export async function listWorkflowRunsBySuite(github, { owner, repo, headSha }) {
   const listRuns = github?.rest?.actions?.listWorkflowRunsForRepo;
   if (typeof listRuns !== 'function') return null;
   const byRunId = new Map();
   let total = null;
   for (let page = 1; page <= MAX_CHECK_RUN_PAGES; page += 1) {
-    const response = await listRuns({
-      owner, repo, head_sha: headSha, per_page: 100, page,
-    });
+    const response = await listRuns({ owner, repo, head_sha: headSha, per_page: 100, page });
     const data = response?.data;
     const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : null;
-    const pageTotal = Number(data?.total_count);
-    if (!runs || !Number.isSafeInteger(pageTotal) || pageTotal < 0) {
+    const pageTotal = data?.total_count;
+    if (!runs || !Number.isSafeInteger(pageTotal) || pageTotal < 0 || runs.length > 100) {
       throw new Error('final-head-admission-workflow-runs-page-malformed');
     }
     if (total === null) total = pageTotal;
@@ -453,6 +533,7 @@ export async function listWorkflowIdsBySuite(github, { owner, repo, headSha }) {
     for (const run of runs) {
       const id = checkRunId(run);
       if (id === null) throw new Error('final-head-admission-workflow-run-without-id');
+      if (byRunId.has(id)) throw new Error('final-head-admission-workflow-run-duplicate-id');
       byRunId.set(id, run);
     }
     if (runs.length < 100 || byRunId.size >= total) break;
@@ -460,22 +541,35 @@ export async function listWorkflowIdsBySuite(github, { owner, repo, headSha }) {
   if (total === null || byRunId.size !== total) {
     throw new Error(`final-head-admission-workflow-runs-incomplete:${byRunId.size}/${total}`);
   }
-  const workflowIdBySuite = new Map();
+  const workflowRunBySuite = new Map();
   const ambiguousSuites = new Set();
   for (const run of byRunId.values()) {
-    const suiteId = positiveInteger(run?.check_suite_id);
-    const workflowId = positiveInteger(run?.workflow_id);
-    if (suiteId === null || workflowId === null) continue;
-    if (ambiguousSuites.has(suiteId)) continue;
-    const existing = workflowIdBySuite.get(suiteId);
-    if (existing !== undefined && existing !== workflowId) {
-      workflowIdBySuite.delete(suiteId);
-      ambiguousSuites.add(suiteId);
+    const suite = positiveInteger(run?.check_suite_id);
+    if (suite === null || ambiguousSuites.has(suite)) continue;
+    // Even two invocations of the same workflow claiming a suite are
+    // ambiguous. Do not accept a partially identified or different-head run.
+    if (workflowRunBySuite.has(suite) || run.head_sha !== headSha) {
+      workflowRunBySuite.delete(suite);
+      ambiguousSuites.add(suite);
     } else {
-      workflowIdBySuite.set(suiteId, workflowId);
+      workflowRunBySuite.set(suite, run);
     }
   }
-  return workflowIdBySuite;
+  return workflowRunBySuite;
+}
+
+function workflowScopeFingerprint({ checkRuns = [], workflowRunBySuite = null }) {
+  if (!(workflowRunBySuite instanceof Map)) return '';
+  const scopes = new Map();
+  for (const check of checkRuns) {
+    const suite = checkRunId(check?.check_suite);
+    if (suite === null || Number(check?.app?.id) !== GITHUB_ACTIONS_APP_ID) continue;
+    const group = scopes.get(suite) ?? [];
+    group.push(check);
+    scopes.set(suite, group);
+  }
+  return JSON.stringify([...scopes.entries()].sort(([a], [b]) => a - b)
+    .map(([suite, checks]) => [suite, workflowInvocationScope(workflowRunBySuite.get(suite), checks)]));
 }
 
 async function readCiEvidence(github, { owner, repo, headSha }) {
@@ -484,8 +578,8 @@ async function readCiEvidence(github, { owner, repo, headSha }) {
   });
   if (!Array.isArray(statuses)) throw new Error('final-head-admission-statuses-malformed');
   const checkRuns = await listAllCheckRuns(github, { owner, repo, ref: headSha });
-  const workflowIdBySuite = await listWorkflowIdsBySuite(github, { owner, repo, headSha });
-  return { statuses, checkRuns, workflowIdBySuite };
+  const workflowRunBySuite = await listWorkflowRunsBySuite(github, { owner, repo, headSha });
+  return { statuses, checkRuns, workflowRunBySuite };
 }
 
 async function countUnresolvedReviewThreads(github, { owner, repo, number }) {
@@ -646,7 +740,8 @@ export async function admitPullRequest({
       const confirmation = await readCiEvidence(github, { owner, repo, headSha });
       const confirmed = evaluate(confirmation);
       const stable = confirmed.state === 'success'
-        && evidenceWatermark(confirmation) === evidenceWatermark(evidence);
+        && evidenceWatermark(confirmation) === evidenceWatermark(evidence)
+        && workflowScopeFingerprint(confirmation) === workflowScopeFingerprint(evidence);
       evidence = confirmation;
       result = confirmed;
       if (stable) break;

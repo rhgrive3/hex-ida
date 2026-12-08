@@ -113,7 +113,8 @@ jobs:
   # and share the ephemeral projection across registry shards; generated-only
   # PRs deliberately exercise their committed outputs instead.
   registry-wasm:
-    name: registry current-source WASM
+    # The Actions job name is event-derived role evidence for exact-head admission.
+    name: ${{ contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) && 'registry current-source WASM (metadata only)' || 'registry current-source WASM (substantive)' }}
     if: ${{ !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15

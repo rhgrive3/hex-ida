@@ -16,6 +16,7 @@ import {
   evaluateFinalHeadAdmission,
   latestCheckRuns,
   listAllCheckRuns,
+  listWorkflowRunsBySuite,
   runFinalHeadAdmissionController,
   planFinalHeadAdmissionTargets,
   sweepNeedsEvaluation,
@@ -509,40 +510,89 @@ test('malformed PR detail fails closed on the locked SHA; absent event SHA does 
   assert.equal(fake.published.length, 1);
 });
 
-test('same workflow across distinct check suites supersedes an older cancelled run (PR #10015 regression)', () => {
+
+function invocation(suite, generation, { attempt = 1, number = 42, base = 'main', baseSha = 'b'.repeat(40), headRef = 'topic', headRepo = 12, baseRepo = 10, workflowId = 351677877, event = 'pull_request', id = suite + 10000 } = {}) {
+  return { id, workflow_id: workflowId, check_suite_id: suite, run_number: generation, run_attempt: attempt,
+    event, path: '.github/workflows/pr-fast-gate.yml', head_sha: 'a'.repeat(40), head_branch: headRef,
+    repository: { id: baseRepo }, head_repository: { id: headRepo },
+    pull_requests: [{ number, head: { sha: 'a'.repeat(40), ref: headRef, repo: { id: headRepo } },
+      base: { sha: baseSha, ref: base, repo: { id: baseRepo } } }] };
+}
+
+function roleCheck(suite, role, id) {
+  return { id, name: 'registry current-source WASM (' + (role==='metadata'?'metadata only':'substantive') + ')',
+    status: 'completed', conclusion: role==='metadata'?'skipped':'success',
+    app: { id: GITHUB_ACTIONS_APP_ID }, check_suite: { id:suite } };
+}
+
+test('equivalent invocation generation, not job ID, retires cancelled check across suites', () => {
   const runs = [
-    check('fast', { id: 147167432066, suite: 129697678094, conclusion: 'success' }),
-    check('fast', { id: 147167976596, suite: 129698100798, conclusion: 'cancelled' }),
-    check('cross-binary accuracy dispatch', { id: 147168003279, suite: 129698100798, conclusion: 'cancelled' }),
-    check('fast', { id: 147168003766, suite: 129698117803, conclusion: 'success' }),
-    check('cross-binary accuracy dispatch', { id: 147168895264, suite: 129698117803, conclusion: 'skipped' }),
-    check('Run C++20 native unit tests', { id: 147168003999, suite: 129698119999, conclusion: 'success' }),
+    roleCheck(101, 'substantive', 90), roleCheck(102, 'substantive', 20),
+    check('fast', { id:99, suite:101, conclusion:'cancelled' }),
+    check('fast', { id:21, suite:102 }), check('Run C++20 native unit tests', { suite:11 }),
   ];
-  const workflowIdBySuite = new Map([
-    [129697678094, 351677877],
-    [129698100798, 351677877],
-    [129698117803, 351677877],
-    [129698119999, 999999999],
-  ]);
-  // Without workflow mapping, stays fail-closed on distinct suites.
-  assert.equal(evaluate({ checkRuns: runs }).state, 'failure');
-  // With workflow mapping, the newer PR fast gate suite supersedes the cancelled suite.
-  const admitted = evaluate({ checkRuns: runs, workflowIdBySuite });
-  assert.equal(admitted.state, 'success');
-  // Different workflows sharing a job name still never hide each other's failures.
-  const crossWorkflow = [
-    ...runs,
-    check('build', { id: 200, suite: 500, conclusion: 'failure' }),
-    check('build', { id: 210, suite: 501, conclusion: 'success' }),
-  ];
-  const crossMap = new Map([...workflowIdBySuite, [500, 111], [501, 222]]);
-  assert.equal(evaluate({ checkRuns: crossWorkflow, workflowIdBySuite: crossMap }).state, 'failure');
-  // A newer failure in the same workflow across a new suite still overrides an older success.
-  const regressed = [
-    check('fast', { id: 300, suite: 600, conclusion: 'success' }),
-    check('fast', { id: 310, suite: 601, conclusion: 'failure' }),
-    check('Run C++20 native unit tests', { id: 320, suite: 602, conclusion: 'success' }),
-  ];
-  const regressedMap = new Map([[600, 351677877], [601, 351677877], [602, 999999999]]);
-  assert.equal(evaluate({ checkRuns: regressed, workflowIdBySuite: regressedMap }).state, 'failure');
+  const workflowRunBySuite = new Map([[101, invocation(101,1)], [102, invocation(102,2)]]);
+  assert.equal(evaluate({checkRuns:runs}).state, 'failure');
+  assert.equal(evaluate({checkRuns:runs, workflowRunBySuite}).state, 'success');
+  assert.deepEqual(latestCheckRuns(runs, {workflowRunBySuite}).filter(c=>c.name==='fast').map(c=>c.id), [21]);
+  // A numerically larger old check ID may not hide a newer failure or pending invocation.
+  for (const state of ['failure','pending']) {
+    const newer = runs.map(c=>c.id===21 ? {...c, status:state==='pending'?'in_progress':'completed', conclusion:state==='failure'?'failure':null} : c);
+    newer.find(c=>c.id===99).conclusion='success';
+    assert.equal(evaluate({checkRuns:newer,workflowRunBySuite}).state,state);
+  }
+});
+test('PR, both base ref and SHA, head ref/repository, event and workflow identities remain independent', () => {
+  const runs=[roleCheck(101,'substantive',90),roleCheck(102,'substantive',20),
+    check('fast',{suite:101,id:99,conclusion:'failure'}),check('fast',{suite:102,id:21}),check('Run C++20 native unit tests',{suite:11})];
+  for (const change of [{base:'release'},{baseSha:'c'.repeat(40)},{number:43},{headRef:'other'},{headRepo:13},{baseRepo:11},{event:'workflow_dispatch'},{workflowId:2}]) {
+    const workflowRunBySuite=new Map([[101,invocation(101,1)],[102,invocation(102,2,change)]]);
+    assert.equal(evaluate({checkRuns:runs,workflowRunBySuite}).state,'failure',JSON.stringify(change));
+    assert.equal(latestCheckRuns(runs,{workflowRunBySuite}).filter(c=>c.name==='fast').length,2);
+  }
+});
+test('edited metadata skips and unknown legacy scopes cannot hide a substantive failure', () => {
+  const old=check('registry pr-fast (1/4)',{suite:101,id:99,conclusion:'failure'});
+  const skipped=check(old.name,{suite:102,id:21,conclusion:'skipped'});
+  const workflowRunBySuite=new Map([[101,invocation(101,1)],[102,invocation(102,2)]]);
+  for(const role of ['substantive','metadata','unknown']) {
+    const marker=role==='unknown'?check('registry current-source WASM',{suite:102,id:20,conclusion:'skipped'}):roleCheck(102,role,20);
+    const runs=[...greenChecks(),roleCheck(101,'substantive',90),marker,old,skipped];
+    assert.equal(evaluate({checkRuns:runs,workflowRunBySuite}).state,'failure',role);
+    assert.equal(latestCheckRuns(runs,{workflowRunBySuite}).filter(c=>c.name===old.name).length,2);
+  }
+  // The independent metadata role may retire its own cancelled non-executing placeholder.
+  const name='cross-binary accuracy dispatch';
+  const metadataRuns=[...greenChecks(),roleCheck(101,'metadata',90),roleCheck(102,'metadata',20),
+    check(name,{suite:101,id:99,conclusion:'cancelled'}),check(name,{suite:102,id:21,conclusion:'skipped'})];
+  assert.equal(evaluate({checkRuns:metadataRuns,workflowRunBySuite}).state,'success');
+});
+test('same-suite unexecuted retry cannot erase an earlier actual failure', () => {
+  const runs=[...greenChecks(),check('optional',{suite:99,id:1,conclusion:'failure'}),check('optional',{suite:99,id:2,conclusion:'skipped'})];
+  assert.equal(evaluate({checkRuns:runs}).state,'failure');
+});
+test('workflow run acquisition paginates, rejects changed/missing/excess evidence and excludes ambiguous suites', async () => {
+  const args={owner:'o',repo:'r',headSha:HEAD};
+  const client=fn=>({rest:{actions:{listWorkflowRunsForRepo:fn}}});
+  const many=Array.from({length:230},(_,i)=>invocation(500+i,i+1));
+  const pages=[];
+  const paginated=client(async({page,head_sha,per_page})=>{
+    assert.equal(head_sha,HEAD);assert.equal(per_page,100);pages.push(page);
+    return {data:{total_count:many.length,workflow_runs:many.slice((page-1)*100,page*100)}};
+  });
+  assert.equal((await listWorkflowRunsBySuite(paginated,args)).size,230);
+  assert.deepEqual(pages,[1,2,3]);
+  const ambiguous=[invocation(9,1),invocation(9,2,{id:98765}),invocation(9,3,{id:98766}),invocation(10,4)];
+  const result=await listWorkflowRunsBySuite(client(async()=>({data:{total_count:4,workflow_runs:ambiguous}})),args);
+  assert.deepEqual([...result.keys()],[10]);
+  await assert.rejects(listWorkflowRunsBySuite(client(async({page})=>({data:{total_count:page===1?230:231,workflow_runs:many.slice((page-1)*100,page*100)}})),args),/changed-while-reading/);
+  await assert.rejects(listWorkflowRunsBySuite(client(async()=>({data:{total_count:1,workflow_runs:[{}]}})),args),/without-id/);
+  await assert.rejects(listWorkflowRunsBySuite(client(async()=>({data:{total_count:2,workflow_runs:[many[0],many[0]]}})),args),/duplicate-id/);
+  await assert.rejects(listWorkflowRunsBySuite(client(async({page})=>({data:{total_count:5001,workflow_runs:Array.from({length:100},(_,i)=>invocation(page*100+i,page*100+i))}})),args),/incomplete/);
+});
+test('workflow role marker names are distinct and event-derived without changing the required fast name', () => {
+  const yaml=fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml',import.meta.url),'utf8');
+  assert.ok(yaml.includes("'registry current-source WASM (metadata only)'"));
+  assert.ok(yaml.includes("'registry current-source WASM (substantive)'"));
+  assert.match(yaml,/^  fast:\s*$/m);
 });
