@@ -126,6 +126,14 @@ HexStatus bind_external_arenas(
 
 HexEngineArenaStats get_arena_stats();
 
+// Returns true when an OOM on a lower size tier should be retried once at the
+// capped maximum tier (either active scratch or active emit is below its cap).
+bool should_retry_decomp_at_max_tier(
+    HexStatus first_status,
+    bool external_arenas_bound,
+    size_t active_scratch_cap,
+    size_t active_emit_cap);
+
 }  // namespace runtime
 }  // namespace hex
 #endif
