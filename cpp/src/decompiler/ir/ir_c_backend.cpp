@@ -575,6 +575,12 @@ struct LoweringCtx {
   struct SelfCallRecord {
     CExpr* call_expr = nullptr;
     uint32_t call_inst_idx = kNoVal;
+    // SSA source of each original argument, so the final coercion against
+    // the parameter types keeps the decoded register bits (PR #10016 review
+    // thread 4838360572: an `ldrsb w1` argument passed as a pointer must be
+    // 0x00000000ffffffff, not 0xff).
+    const uint32_t* arg_src = nullptr;
+    uint32_t arg_src_count = 0u;
   };
   SelfCallRecord* self_calls = nullptr;
   uint32_t* self_call_count = nullptr;
@@ -759,17 +765,63 @@ struct LoweringCtx {
   // Widen narrow (<64-bit) integer or bool values to uint64_t before casting
   // to a pointer type in raw address contexts, avoiding -Wint-to-pointer-cast
   // while preserving AArch64 W-register zero-extension semantics.
-  CExpr* widen_int_for_ptr_cast(CExpr* expr, uint64_t addr, uint32_t blk) const {
+  // `raw_source_id` names the SSA value the expression stands for. When it
+  // is a GP load, the decoded load extension and the written register width
+  // decide the address bits (PR #10016 review thread 4838360536:
+  // `ldrsw x10,[x0]; ldr x0,[x10]` with *x0 == -1 must read address
+  // 0xffffffffffffffff, not 0x00000000ffffffff; regression
+  // test_ir_c_pointer_sext_native test_signed_load_address_bits).
+  CExpr* widen_int_for_ptr_cast(CExpr* expr, uint64_t addr, uint32_t blk,
+                                uint32_t raw_source_id = kNoVal) const {
     if (!expr || expr->type.ptr_depth > 0u || expr->type.kind == CTYPE_PTR) return expr;
-    if (expr->type.kind == CTYPE_INT && expr->type.width_bits > 0u && expr->type.width_bits < 64u) {
-      expr = required_cast(CType::u(expr->type.width_bits), expr, addr, blk);
+    if (expr->type.kind != CTYPE_BOOL && expr->type.kind != CTYPE_INT &&
+        expr->type.kind != CTYPE_UINT) {
+      return expr;
     }
-    if (expr && (expr->type.kind == CTYPE_BOOL ||
-                 ((expr->type.kind == CTYPE_UINT || expr->type.kind == CTYPE_INT) &&
-                  expr->type.width_bits > 0u && expr->type.width_bits < 64u))) {
-      expr = required_cast(CType::u(64u), expr, addr, blk);
+    return int_register_bits_u64(expr, addr, blk, raw_source_id);
+  }
+
+  // The 64 register bits an integer-typed GP value stands for, as uint64_t
+  // (or the value unchanged when it is already a 64-bit integer with no
+  // narrower decoded load behind it).
+  CExpr* int_register_bits_u64(CExpr* rhs, uint64_t addr, uint32_t blk,
+                               uint32_t raw_source_id) const {
+    const uint32_t id = follow_copies(insts, inst_count, raw_source_id);
+    const IrInst* source = id < inst_count ? &insts[id] : nullptr;
+    uint32_t write_bits = rhs->type.width_bits;
+    if (source && source->reg_class == REG_CLASS_GP &&
+        (source->width == 32u || source->width == 64u)) {
+      write_bits = source->width;
     }
-    return expr;
+    // The decoded load, not its inferred C field type, determines whether
+    // the register receives a sign-extended or zero-extended bit pattern.
+    const bool gp_load = source && source->reg_class == REG_CLASS_GP &&
+        (source->op == OP_MEM_LOAD || source->op == OP_LOAD) &&
+        (source->mem_flags & IR_MEM_FP_SIMD) == 0u &&
+        (source->mem_bytes == 1u || source->mem_bytes == 2u ||
+         source->mem_bytes == 4u || source->mem_bytes == 8u) &&
+        source->mem_bytes * 8u <= write_bits;
+    if (gp_load) {
+      const uint32_t mem_bits = source->mem_bytes * 8u;
+      const bool signed_load = (source->mem_flags & IR_MEM_SIGNED) != 0u;
+      rhs = required_cast(signed_load ? CType::i(mem_bits) : CType::u(mem_bits),
+                          rhs, addr, blk);
+      if (signed_load && mem_bits < write_bits) {
+        rhs = required_cast(CType::i(write_bits), rhs, addr, blk);
+      }
+      rhs = required_cast(CType::u(write_bits), rhs, addr, blk);
+    } else if (rhs->type.kind == CTYPE_INT && rhs->type.width_bits > 0u &&
+               rhs->type.width_bits < 64u) {
+      if (write_bits > rhs->type.width_bits) {
+        rhs = required_cast(CType::i(write_bits), rhs, addr, blk);
+      }
+      rhs = required_cast(CType::u(write_bits), rhs, addr, blk);
+    }
+    if (rhs && (rhs->type.kind == CTYPE_BOOL ||
+                (rhs->type.width_bits > 0u && rhs->type.width_bits < 64u))) {
+      rhs = required_cast(CType::u(64u), rhs, addr, blk);
+    }
+    return rhs;
   }
 
   // Insert explicit C11-compliant ptr <-> GP-int casts when an assignment,
@@ -786,42 +838,7 @@ struct LoweringCtx {
                            ((rhs->type.kind == CTYPE_INT || rhs->type.kind == CTYPE_UINT) &&
                             rhs->type.width_bits <= 64u)));
     if (dst_ptr && rhs_int && !(rhs->kind == CEXPR_CONST_INT && rhs->int_val == 0ULL)) {
-      const uint32_t id = follow_copies(insts, inst_count, raw_source_id);
-      const IrInst* source = id < inst_count ? &insts[id] : nullptr;
-      uint32_t write_bits = rhs->type.width_bits;
-      if (source && source->reg_class == REG_CLASS_GP &&
-          (source->width == 32u || source->width == 64u)) {
-        write_bits = source->width;
-      }
-      // The decoded load, not its inferred C field type, determines whether
-      // the register receives a sign-extended or zero-extended bit pattern.
-      const bool gp_load = source && source->reg_class == REG_CLASS_GP &&
-          (source->op == OP_MEM_LOAD || source->op == OP_LOAD) &&
-          (source->mem_flags & IR_MEM_FP_SIMD) == 0u &&
-          (source->mem_bytes == 1u || source->mem_bytes == 2u ||
-           source->mem_bytes == 4u || source->mem_bytes == 8u) &&
-          source->mem_bytes * 8u <= write_bits;
-      if (gp_load) {
-        const uint32_t mem_bits = source->mem_bytes * 8u;
-        const bool signed_load = (source->mem_flags & IR_MEM_SIGNED) != 0u;
-        rhs = required_cast(signed_load ? CType::i(mem_bits) : CType::u(mem_bits),
-                            rhs, addr, blk);
-        if (signed_load && mem_bits < write_bits) {
-          rhs = required_cast(CType::i(write_bits), rhs, addr, blk);
-        }
-        rhs = required_cast(CType::u(write_bits), rhs, addr, blk);
-      } else if (rhs->type.kind == CTYPE_INT && rhs->type.width_bits > 0u &&
-                 rhs->type.width_bits < 64u) {
-        if (write_bits > rhs->type.width_bits) {
-          rhs = required_cast(CType::i(write_bits), rhs, addr, blk);
-        }
-        rhs = required_cast(CType::u(write_bits), rhs, addr, blk);
-      }
-      if (rhs && (rhs->type.kind == CTYPE_BOOL ||
-                  (rhs->type.width_bits > 0u && rhs->type.width_bits < 64u))) {
-        rhs = required_cast(CType::u(64u), rhs, addr, blk);
-      }
-      return required_cast(dst_ty, rhs, addr, blk);
+      return required_cast(dst_ty, int_register_bits_u64(rhs, addr, blk, raw_source_id), addr, blk);
     }
     if (dst_int && rhs_ptr) {
       CExpr* bits = integer_register_bits(rhs, addr, blk);
@@ -1049,7 +1066,7 @@ struct LoweringCtx {
       return builder->make_var(hex::StringView(slot->name, slot->name_len), slot->type, pc, blk);
     }
     const auto original_byte_lvalue = [&]() {
-      CExpr* addr = widen_int_for_ptr_cast(build_val_expr(addr_val, depth + 1u), pc, blk);
+      CExpr* addr = widen_int_for_ptr_cast(build_val_expr(addr_val, depth + 1u), pc, blk, addr_val);
       CExpr* ptr = required_cast(CType::ptr_to(elem_ty), addr, pc, blk);
       return builder->make_deref(ptr, elem_ty, pc, blk);
     };
@@ -1094,7 +1111,8 @@ struct LoweringCtx {
           return builder->make_index(base, idx, elem_ty, pc, blk);
         }
         const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
-        CExpr* base_uptr = builder->make_cast(uptr_ty, base, pc, blk);
+        CExpr* base_uptr = builder->make_cast(
+            uptr_ty, widen_int_for_ptr_cast(base, pc, blk, pa.base_val), pc, blk);
         CExpr* off = idx;
         if (pa.scale > 1u) {
           off = builder->make_binary(
@@ -1122,7 +1140,8 @@ struct LoweringCtx {
         // No recovered struct pointer type: `base->field_0xNN` would not compile
         // (base is void* or an integer, including untyped swift_self). Emit the
         // typed byte-offset dereference it stands for: *(T*)((uint8_t*)base + off)
-        CExpr* p = builder->make_cast(CType::ptr_to(CType::u(8u)), widen_int_for_ptr_cast(base, pc, blk), pc, blk);
+        CExpr* p = builder->make_cast(CType::ptr_to(CType::u(8u)),
+                                      widen_int_for_ptr_cast(base, pc, blk, pa.base_val), pc, blk);
         if (pa.field_offset != 0LL) {
           CExpr* off = builder->make_const_int(static_cast<uint64_t>(pa.field_offset), CType::u(64u), false,
                                                pa.field_offset >= 0x10LL, pc, blk);
@@ -1148,7 +1167,7 @@ struct LoweringCtx {
     }
     CExpr* ptr = build_val_expr(addr_val, depth + 1u);
     if (ptr && ptr_needs_cast(ptr->type, elem_ty)) {
-      ptr = builder->make_cast(CType::ptr_to(elem_ty), widen_int_for_ptr_cast(ptr, pc, blk), pc, blk);
+      ptr = builder->make_cast(CType::ptr_to(elem_ty), widen_int_for_ptr_cast(ptr, pc, blk, addr_val), pc, blk);
     }
     return builder->make_deref(ptr, elem_ty, pc, blk);
   }
@@ -1180,7 +1199,9 @@ struct LoweringCtx {
       const PtrAccessInfo& pa = ptr_accesses->get(idx);
       if ((pa.kind == PTR_EXPR_ARRAY_INDEX || pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD) &&
           pa.base_val != kNoVal && pa.index_val != kNoVal) {
-        CExpr* base_uptr = builder->make_cast(uptr_ty, build_val_expr(pa.base_val, depth + 1u), pc, blk);
+        CExpr* base_uptr = builder->make_cast(
+            uptr_ty, widen_int_for_ptr_cast(build_val_expr(pa.base_val, depth + 1u), pc, blk, pa.base_val),
+            pc, blk);
         CExpr* idx_e = build_val_expr(pa.index_val, depth + 1u);
         if (pa.index_signed != 0u) {
           const uint8_t ibits =
@@ -1500,6 +1521,9 @@ struct LoweringCtx {
     // Collect arguments for normal / indirect calls.
     constexpr uint32_t kMaxCArgBuf = hex::abi::kMaxClassifierArgs * hex::abi::kMaxClassifierPieces;
     CExpr* arg_buf[kMaxCArgBuf];
+    // SSA value each argument stands for (kNoVal when synthesized).
+    uint32_t arg_src[kMaxCArgBuf];
+    for (uint32_t k = 0u; k < kMaxCArgBuf; ++k) arg_src[k] = kNoVal;
     uint32_t argc = 0u;
     const SsaCallSite* site = find_call_site(call_abi, idx);
     if (site && site->has_proto) {
@@ -1567,6 +1591,7 @@ struct LoweringCtx {
               arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
             }
           } else {
+            arg_src[argc] = val_id;
             arg_buf[argc++] = build_val_expr(val_id, depth + 1u);
           }
         } else if (b.reg_count == 2u && b.bits == 128u && !b.is_aggregate &&
@@ -1629,6 +1654,7 @@ struct LoweringCtx {
         for (uint32_t k = bound_pieces; k < ins.call_arg_cnt && argc < kMaxCArgBuf; ++k) {
           const uint32_t aid = call_args[ins.call_arg_off + k];
           if (aid != kNoVal && aid < inst_count) {
+            arg_src[argc] = aid;
             arg_buf[argc++] = build_val_expr(aid, depth + 1u);
           }
         }
@@ -1684,6 +1710,7 @@ struct LoweringCtx {
             arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
             if (unknown_arg_count) ++*unknown_arg_count;
           } else {
+            arg_src[argc] = aid;
             arg_buf[argc++] = guessed_arg(aid);
           }
         }
@@ -1699,6 +1726,7 @@ struct LoweringCtx {
             if (v != kNoVal && v < inst_count && insts[v].op == OP_CALL_CLOBBER &&
                 (insts[v].call_arg_flags & IR_CALL_CLOBBER_RET_VAL) == 0u &&
                 !(materialized && materialized[v] != 0u) && !is_resolved_clobber(v)) break;
+            arg_src[argc] = inline_srcs[s];
             arg_buf[argc++] = guessed_arg(inline_srcs[s]);
           }
         }
@@ -1707,6 +1735,7 @@ struct LoweringCtx {
             const uint32_t p = ins.phi_off + k;
             if (p >= phi_arg_count) break;
             if (phi_args[p].val != kNoVal && phi_args[p].val < inst_count) {
+              arg_src[argc] = phi_args[p].val;
               arg_buf[argc++] = guessed_arg(phi_args[p].val);
             }
           }
@@ -1852,7 +1881,11 @@ struct LoweringCtx {
       CExpr* call_e = builder->make_call(hex::StringView(name_table->func_name, name_table->func_name_len),
                                          arg_buf, argc, ret_ty, ins.pc, ins.block);
       if (call_e && self_calls && self_call_count && *self_call_count < self_call_cap) {
-        self_calls[*self_call_count] = SelfCallRecord{call_e, idx};
+        uint32_t* srcs = argc > 0u ? builder->alloc_zero<uint32_t>(argc) : nullptr;
+        if (srcs) {
+          for (uint32_t k = 0u; k < argc; ++k) srcs[k] = arg_src[k];
+        }
+        self_calls[*self_call_count] = SelfCallRecord{call_e, idx, srcs, srcs ? argc : 0u};
         ++(*self_call_count);
       }
       return call_e;
@@ -7483,7 +7516,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       const uint32_t lim = (ce->arg_count < pi) ? ce->arg_count : pi;
       for (uint32_t k = 0u; k < lim; ++k) {
         if (!ce->args[k]) continue;
-        ce->args[k] = lctx.coerce_assign_rhs(params[k].type, ce->args[k], ce->source_addr, ce->source_block);
+        const uint32_t src = k < self_calls[c].arg_src_count ? self_calls[c].arg_src[k] : kNoVal;
+        ce->args[k] = lctx.coerce_assign_rhs(params[k].type, ce->args[k], ce->source_addr,
+                                             ce->source_block, src);
       }
     }
   }

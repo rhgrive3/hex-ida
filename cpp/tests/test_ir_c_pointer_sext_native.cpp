@@ -38,9 +38,57 @@ void emit(std::ostream& generated, const char* name, uint32_t extend) {
   }
   generated.write(res.text, res.text_len) << '\n';
 }
+// PR #10016 review threads 4838360536 / 4838360572: a narrow signed load
+// used as an address keeps the decoded extension and register width. For
+// *x0 == -1, `ldrsw x10,[x0]; ldr x0,[x10]` reads 0xffffffffffffffff and
+// `ldrsb w10,[x0]` leaves 0x00000000ffffffff; the old lowering widened the
+// C value through uint32_t / uint8_t and produced 0x00000000ffffffff / 0xff.
+// Such addresses cannot be dereferenced in a test process, so the emitted
+// widening chain is checked.
+void check_text(const char* name, const uint32_t* words, uint32_t count, const char* want) {
+  hex::Arena sa, oa;
+  sa.init_fixed(scratch, sizeof(scratch));
+  oa.init_fixed(output, sizeof(output));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = count;
+  in.base_addr = 0x1000u;
+  in.name = name;
+  in.name_len = std::strlen(name);
+  IrV2Result res{};
+  const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
+  if (status != HEX_OK || !res.validate.ok || !res.text ||
+      std::strstr(res.text, want) == nullptr) {
+    std::fprintf(stderr, "%s: status=%d, expected '%s' in:\n%s\n", name, status, want,
+                 res.text ? res.text : "(none)");
+    std::abort();
+  }
+}
+
+void test_signed_load_address_bits() {
+  const uint32_t ldrsw_x[] = {0xb980000au, 0xf9400140u, 0xd65f03c0u};  // ldrsw x10; ldr x0,[x10]
+  check_text("ldrsw_x_addr", ldrsw_x, 3u, "*(uint64_t*)(uint64_t)(int64_t)(int32_t)");
+  const uint32_t ldrsb_w[] = {0x39c0000au, 0xf9400140u, 0xd65f03c0u};  // ldrsb w10
+  check_text("ldrsb_w_addr", ldrsb_w, 3u, "*(uint64_t*)(uint64_t)(uint32_t)(int32_t)(int8_t)");
+  const uint32_t ldrsb_x[] = {0x3980000au, 0xf9400140u, 0xd65f03c0u};  // ldrsb x10
+  check_text("ldrsb_x_addr", ldrsb_x, 3u, "*(uint64_t*)(uint64_t)(int64_t)(int8_t)");
+  // rec(n, p): if (n) { r = *p; return rec(n - 1, <ldrsb w1,[x1]>) + r; } return n;
+  const uint32_t rec[] = {
+      0xb4000160u,  // cbz x0, ret
+      0xa9be7bfdu, 0xf9000bf3u, 0x910003fdu,
+      0xf9400033u,  // ldr x19, [x1]
+      0x39c00021u,  // ldrsb w1, [x1]
+      0xd1000400u,  // sub x0, x0, #1
+      0x97fffff9u,  // bl rec
+      0x8b130000u,  // add x0, x0, x19
+      0xf9400bf3u, 0xa8c27bfdu, 0xd65f03c0u,
+  };
+  check_text("rec", rec, 12u, "rec(a1 - 1, (void*)(uint64_t)(uint32_t)(int32_t)(int8_t)");
+}
 }  // namespace
 
 int main() {
+  test_signed_load_address_bits();
   const char* env_tmp = std::getenv("TMPDIR");
   std::string base_tmp = (env_tmp && env_tmp[0] != '\0') ? env_tmp : "/tmp";
   while (base_tmp.size() > 1u && base_tmp.back() == '/') base_tmp.pop_back();
