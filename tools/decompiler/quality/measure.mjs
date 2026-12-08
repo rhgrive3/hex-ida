@@ -43,7 +43,7 @@ export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
 // Increment when metric extraction or comparison semantics change.
-export const CORPUS_MEASUREMENT_VERSION = 4; // Require a fresh comparable baseline with per-function evidence.
+export const CORPUS_MEASUREMENT_VERSION = 5; // Require a fresh comparable baseline with per-function semantic body invariants.
 
 const C_TYPE_KEYWORDS = new Set([
   'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
@@ -150,7 +150,7 @@ function consumeTypeSpecifiers(tokens, startIdx, typeKeywords) {
 }
 
 // Remove only generated helper bodies, never arbitrary HEX_* type guards.
-function metricTokens(src) {
+function stripGeneratedHelpers(src) {
   const lines = [];
   let helperDepth = 0;
   for (const line of src.split('\n')) {
@@ -165,7 +165,192 @@ function metricTokens(src) {
     }
     if (!/^\s*#/.test(line)) lines.push(line);
   }
-  return lexC(lines.join('\n'));
+  return lines.join('\n');
+}
+
+function metricTokens(src) {
+  return lexC(stripGeneratedHelpers(src));
+}
+
+function stripBodyComments(body) {
+  let out = '';
+  let inStr = null;
+  const n = body.length;
+  for (let i = 0; i < n; i++) {
+    const ch = body[i];
+    if (inStr) {
+      out += ch;
+      if (ch === '\\' && i + 1 < n) {
+        out += body[++i];
+      } else if (ch === inStr) {
+        inStr = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && body[i + 1] === '/') {
+      while (i < n && body[i] !== '\n') i++;
+      if (i < n) out += '\n';
+      continue;
+    }
+    if (ch === '/' && body[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(body[i] === '*' && body[i + 1] === '/')) {
+        if (body[i] === '\n') out += '\n';
+        i++;
+      }
+      if (i < n) i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function isControlScaffoldLine(t) {
+  if (!t) return true;
+  if (t === '{' || t === '}' || t === 'do {' || t === 'else {' || t === '} else {' || t === 'break;' || t === 'continue;') return true;
+  if (/^goto\s+[A-Za-z_$][A-Za-z0-9_$]*;$/.test(t)) return true;
+  if (/^(?:loc_|L|bb_)[A-Za-z0-9_$]*:$/.test(t)) return true;
+  if (/^(?:\}\s*else\s+)?(?:if|while|for|switch)\s*\(/.test(t)) return true;
+  if (/^\}\s*while\s*\(/.test(t)) return true;
+  if (/^(?:case\s+.*:|default:)$/.test(t)) return true;
+  if (/^#/.test(t) || /^extern\s+/.test(t) || /^typedef\s+/.test(t)) return true;
+  return false;
+}
+
+function findFunctionBodySpan(src) {
+  const n = src.length;
+  let i = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let lastNonWs = '';
+  let stmtStart = 0;
+  let bodyOpen = -1;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '/' && src[i + 1] === '/') {
+      while (i < n && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      if (i < n) i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i++;
+      while (i < n && src[i] !== q) {
+        if (src[i] === '\\' && i + 1 < n) i += 2;
+        else i++;
+      }
+      if (i < n) i++;
+      lastNonWs = q;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || src[i - 1] === '\n')) {
+      while (i < n && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === '{') {
+      if (braceDepth === 0 && parenDepth === 0 && lastNonWs === ')') {
+        const header = src.slice(stmtStart, i);
+        if (!/\btypedef\b/.test(header)) {
+          bodyOpen = i;
+          break;
+        }
+      }
+      braceDepth++;
+    } else if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1);
+      if (braceDepth === 0 && parenDepth === 0) stmtStart = i + 1;
+    } else if (ch === ';' && braceDepth === 0 && parenDepth === 0) {
+      stmtStart = i + 1;
+    }
+    if (ch > ' ') lastNonWs = ch;
+    i++;
+  }
+  if (bodyOpen < 0) return null;
+  let depth = 1;
+  let j = bodyOpen + 1;
+  while (j < n && depth > 0) {
+    const ch = src[j];
+    if (ch === '/' && src[j + 1] === '/') {
+      while (j < n && src[j] !== '\n') j++;
+      continue;
+    }
+    if (ch === '/' && src[j + 1] === '*') {
+      j += 2;
+      while (j < n && !(src[j] === '*' && src[j + 1] === '/')) j++;
+      if (j < n) j += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      j++;
+      while (j < n && src[j] !== q) {
+        if (src[j] === '\\' && j + 1 < n) j += 2;
+        else j++;
+      }
+      if (j < n) j++;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') depth--;
+    j++;
+  }
+  const bodyClose = depth === 0 ? j - 1 : n;
+  return { start: bodyOpen + 1, end: bodyClose };
+}
+
+// Extracts deduplicated non-control statement invariants from a function body
+// so G-RECOMPILE can distinguish legitimate block-deduplication compaction
+// from body truncation or dropped statements/calls/stores/returns.
+export function extractSemanticBodyMetrics(text) {
+  const src = stripGeneratedHelpers(String(text || ''));
+  const span = findFunctionBodySpan(src);
+  if (!span) {
+    return {
+      uniqueStatements: 0,
+      uniqueStatementBytes: 0,
+      uniqueCalls: 0,
+      uniqueMemStores: 0,
+      uniqueReturns: 0,
+    };
+  }
+  const body = stripBodyComments(src.slice(span.start, span.end));
+  const seen = new Set();
+  let uniqueStatementBytes = 0;
+  let uniqueCalls = 0;
+  let uniqueMemStores = 0;
+  let uniqueReturns = 0;
+  for (const rawLine of body.split('\n')) {
+    const cleaned = rawLine.trim().replace(/\s+/g, ' ');
+    if (isControlScaffoldLine(cleaned)) continue;
+    if (seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    uniqueStatementBytes += Buffer.byteLength(cleaned, 'utf8');
+    if (/^return(?:\s|;|$)/.test(cleaned)) uniqueReturns++;
+    if (/^[^=]*(?:\*|\[|->)[^=]*=(?!=)/.test(cleaned)) uniqueMemStores++;
+    if (/(?:\b(?!if\b|while\b|for\b|switch\b|sizeof\b|_Alignof\b|alignof\b|return\b)[A-Za-z_$][A-Za-z0-9_$]*\s*\(|\)\s*\()/.test(cleaned)) {
+      uniqueCalls++;
+    }
+  }
+  return {
+    uniqueStatements: seen.size,
+    uniqueStatementBytes,
+    uniqueCalls,
+    uniqueMemStores,
+    uniqueReturns,
+  };
 }
 
 export function analyzeDecompiledC(text, { runClang = false } = {}) {
@@ -366,6 +551,7 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
   }
 
   const unknownArgCalls = (src.match(/\/\*\s*arguments unknown\s*\*\//g) || []).length;
+  const semantic = extractSemanticBodyMetrics(src);
   return {
     bytes: Buffer.byteLength(src, 'utf8'),
     lines: src ? src.split('\n').length : 0,
@@ -375,6 +561,7 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
     unknownArgCalls,
     undeclaredCount: undeclared.size,
     undeclaredNames: [...undeclared].sort(),
+    ...semantic,
     clangSyntaxOk,
     clangError,
   };
@@ -662,6 +849,11 @@ function createAccumulator() {
     totalCasts: 0,
     totalBytes: 0,
     totalLines: 0,
+    totalUniqueStatements: 0,
+    totalUniqueStatementBytes: 0,
+    totalUniqueCalls: 0,
+    totalUniqueMemStores: 0,
+    totalUniqueReturns: 0,
     statusCounts: {},
     errorKinds: {},
   };
@@ -703,6 +895,11 @@ function finalizeAccumulator(acc, runClang) {
     totalCasts: acc.totalCasts,
     totalBytes: acc.totalBytes,
     totalLines: acc.totalLines,
+    totalUniqueStatements: acc.totalUniqueStatements,
+    totalUniqueStatementBytes: acc.totalUniqueStatementBytes,
+    totalUniqueCalls: acc.totalUniqueCalls,
+    totalUniqueMemStores: acc.totalUniqueMemStores,
+    totalUniqueReturns: acc.totalUniqueReturns,
     statusCounts: acc.statusCounts,
     errorKinds: sortErrorKinds(acc.errorKinds),
   };
@@ -767,7 +964,7 @@ export async function measureCorpus({
 
     const rec = resultsByIdx.get(idx) || { idx, status: -1, text: '' };
     const statusKey = String(rec.status);
-    const diagnostic = { status: rec.status, tier: rec.tier ?? null, bytes: 0, lines: 0, gotos: 0, casts: 0, clang: null, sha256: null };
+    const diagnostic = { status: rec.status, tier: rec.tier ?? null, bytes: 0, lines: 0, gotos: 0, casts: 0, uniqueStatements: 0, uniqueStatementBytes: 0, uniqueCalls: 0, uniqueMemStores: 0, uniqueReturns: 0, clang: null, sha256: null };
     functionDiagnostics[String(idx)] = diagnostic;
     overallAcc.total++;
     sAcc.total++;
@@ -784,14 +981,29 @@ export async function measureCorpus({
       }
       const m = analyzeDecompiledC(text, { runClang: false });
       functionMetrics[String(idx)] = [m.undeclaredCount, m.emptyBlocks];
-      Object.assign(diagnostic, { bytes: m.bytes, lines: m.lines, gotos: m.gotoCount, casts: m.castCount,
-        sha256: crypto.createHash('sha256').update(text).digest('hex') });
+      Object.assign(diagnostic, {
+        bytes: m.bytes,
+        lines: m.lines,
+        gotos: m.gotoCount,
+        casts: m.castCount,
+        uniqueStatements: m.uniqueStatements,
+        uniqueStatementBytes: m.uniqueStatementBytes,
+        uniqueCalls: m.uniqueCalls,
+        uniqueMemStores: m.uniqueMemStores,
+        uniqueReturns: m.uniqueReturns,
+        sha256: crypto.createHash('sha256').update(text).digest('hex'),
+      });
       overallAcc.undeclaredNames += m.undeclaredCount;
       overallAcc.emptyBlocks += m.emptyBlocks;
       overallAcc.totalGotos += m.gotoCount;
       overallAcc.totalCasts += m.castCount;
       overallAcc.totalBytes += m.bytes;
       overallAcc.totalLines += m.lines;
+      overallAcc.totalUniqueStatements += m.uniqueStatements;
+      overallAcc.totalUniqueStatementBytes += m.uniqueStatementBytes;
+      overallAcc.totalUniqueCalls += m.uniqueCalls;
+      overallAcc.totalUniqueMemStores += m.uniqueMemStores;
+      overallAcc.totalUniqueReturns += m.uniqueReturns;
 
       sAcc.undeclaredNames += m.undeclaredCount;
       sAcc.emptyBlocks += m.emptyBlocks;
@@ -799,6 +1011,11 @@ export async function measureCorpus({
       sAcc.totalCasts += m.castCount;
       sAcc.totalBytes += m.bytes;
       sAcc.totalLines += m.lines;
+      sAcc.totalUniqueStatements += m.uniqueStatements;
+      sAcc.totalUniqueStatementBytes += m.uniqueStatementBytes;
+      sAcc.totalUniqueCalls += m.uniqueCalls;
+      sAcc.totalUniqueMemStores += m.uniqueMemStores;
+      sAcc.totalUniqueReturns += m.uniqueReturns;
 
       if (runClang) {
         clangJobs.push({ stratum, text, diagnostic });
@@ -884,6 +1101,128 @@ function computePairedQuality(curFnMetrics, baseFnMetrics) {
   };
 }
 
+const SEMANTIC_INVARIANT_KEYS = [
+  'uniqueStatements',
+  'uniqueStatementBytes',
+  'uniqueCalls',
+  'uniqueMemStores',
+  'uniqueReturns',
+];
+
+function hasSemanticDiagnostic(diag) {
+  return Boolean(diag)
+    && typeof diag === 'object'
+    && SEMANTIC_INVARIANT_KEYS.every((k) => Number.isInteger(diag[k]) && diag[k] >= 0);
+}
+
+// Fail-closed semantic preservation proof for totalBytes >= 15% reductions.
+// Only proves legitimate deduplication/structural compaction when EVERY
+// baseline status===0 function preserves 100% of its unique statements,
+// unique statement bytes, unique calls, unique memory stores, and unique returns.
+export function verifyTotalBytesDeduplication(current, baseline) {
+  const curDiags = current?.functionDiagnostics;
+  const baseDiags = baseline?.functionDiagnostics;
+  const curOverall = current?.overall;
+  const baseOverall = baseline?.overall;
+  if (!curDiags || !baseDiags || typeof curDiags !== 'object' || typeof baseDiags !== 'object') {
+    return { verified: false, reason: 'missing per-function diagnostics' };
+  }
+  if ((curOverall?.emptyOutputCount ?? 0) > 0) {
+    return { verified: false, reason: 'non-zero emptyOutputCount' };
+  }
+  const baseSuccessIds = Object.keys(baseDiags).filter((id) => baseDiags[id]?.status === 0);
+  if (baseSuccessIds.length === 0) {
+    return { verified: false, reason: 'no baseline succeeded functions' };
+  }
+  if (Number.isInteger(baseOverall?.successCount) && baseSuccessIds.length !== baseOverall.successCount) {
+    return {
+      verified: false,
+      reason: `functionDiagnostics succeeded count (${baseSuccessIds.length}) does not match baseline.overall.successCount (${baseOverall.successCount})`,
+    };
+  }
+  let pairedCount = 0;
+  let shrinkingFunctions = 0;
+  let baseUniqueStmts = 0;
+  let curUniqueStmts = 0;
+  let baseUniqueBytes = 0;
+  let curUniqueBytes = 0;
+  let baseUniqueCalls = 0;
+  let curUniqueCalls = 0;
+  let baseUniqueMemStores = 0;
+  let curUniqueMemStores = 0;
+  let baseUniqueReturns = 0;
+  let curUniqueReturns = 0;
+  const droppedFunctions = [];
+
+  for (const id of baseSuccessIds) {
+    const b = baseDiags[id];
+    const c = curDiags[id];
+    if (!c || c.status !== 0) {
+      return { verified: false, reason: `baseline succeeded function ${id} did not succeed in current` };
+    }
+    if (!hasSemanticDiagnostic(b) || !hasSemanticDiagnostic(c)) {
+      return { verified: false, reason: `missing semantic invariants for function ${id}` };
+    }
+    pairedCount++;
+    if (typeof c.bytes === 'number' && typeof b.bytes === 'number' && c.bytes < b.bytes) {
+      shrinkingFunctions++;
+    }
+    baseUniqueStmts += b.uniqueStatements;
+    curUniqueStmts += c.uniqueStatements;
+    baseUniqueBytes += b.uniqueStatementBytes;
+    curUniqueBytes += c.uniqueStatementBytes;
+    baseUniqueCalls += b.uniqueCalls;
+    curUniqueCalls += c.uniqueCalls;
+    baseUniqueMemStores += b.uniqueMemStores;
+    curUniqueMemStores += c.uniqueMemStores;
+    baseUniqueReturns += b.uniqueReturns;
+    curUniqueReturns += c.uniqueReturns;
+
+    const deficits = {};
+    for (const k of SEMANTIC_INVARIANT_KEYS) {
+      if (c[k] < b[k]) deficits[k] = { baseline: b[k], current: c[k], delta: c[k] - b[k] };
+    }
+    if (Object.keys(deficits).length > 0) {
+      droppedFunctions.push({ idx: id, deficits });
+    }
+  }
+
+  if (droppedFunctions.length > 0) {
+    return {
+      verified: false,
+      reason: `${droppedFunctions.length} function(s) dropped unique semantic body content`,
+      pairedCount,
+      shrinkingFunctions,
+      droppedCount: droppedFunctions.length,
+      droppedSample: droppedFunctions.slice(0, 10),
+    };
+  }
+  if (
+    curUniqueBytes < baseUniqueBytes
+    || curUniqueStmts < baseUniqueStmts
+    || curUniqueCalls < baseUniqueCalls
+    || curUniqueMemStores < baseUniqueMemStores
+    || curUniqueReturns < baseUniqueReturns
+  ) {
+    return {
+      verified: false,
+      reason: 'aggregate unique semantic body metrics decreased',
+      pairedCount,
+      shrinkingFunctions,
+    };
+  }
+  return {
+    verified: true,
+    pairedCount,
+    shrinkingFunctions,
+    uniqueStatementBytesDelta: curUniqueBytes - baseUniqueBytes,
+    uniqueStatementsDelta: curUniqueStmts - baseUniqueStmts,
+    uniqueCallsDelta: curUniqueCalls - baseUniqueCalls,
+    uniqueMemStoresDelta: curUniqueMemStores - baseUniqueMemStores,
+    uniqueReturnsDelta: curUniqueReturns - baseUniqueReturns,
+  };
+}
+
 export function compareCorpusReports(current, baseline) {
   const cur = current?.overall;
   const base = baseline?.overall;
@@ -926,20 +1265,26 @@ export function compareCorpusReports(current, baseline) {
     });
   }
 
-  // 3. Total output bytes drop guard (>= 15% drop fails closed)
+  // 3. Total output bytes drop guard (>= 15% drop fails closed unless per-function
+  //    semantic invariants prove zero loss of unique statements/bytes/calls/stores/returns)
   let totalBytesDelta = null;
+  let totalBytesDeduplication = null;
   if (typeof cur.totalBytes === 'number' && typeof base.totalBytes === 'number') {
     totalBytesDelta = cur.totalBytes - base.totalBytes;
     if (base.totalBytes > 0) {
       const dropRatio = (base.totalBytes - cur.totalBytes) / base.totalBytes;
       if (dropRatio >= MAX_TOTAL_BYTES_DROP_RATIO - eps) {
-        regressions.push({
-          metric: 'totalBytes',
-          baseline: base.totalBytes,
-          current: cur.totalBytes,
-          delta: totalBytesDelta,
-          dropRatio: Number(dropRatio.toFixed(6)),
-        });
+        totalBytesDeduplication = verifyTotalBytesDeduplication(current, baseline);
+        if (!totalBytesDeduplication.verified) {
+          regressions.push({
+            metric: 'totalBytes',
+            baseline: base.totalBytes,
+            current: cur.totalBytes,
+            delta: totalBytesDelta,
+            dropRatio: Number(dropRatio.toFixed(6)),
+            semanticVerification: totalBytesDeduplication,
+          });
+        }
       }
     }
   }
@@ -1104,6 +1449,7 @@ export function compareCorpusReports(current, baseline) {
   return {
     ok: regressions.length === 0,
     qualityMode,
+    ...(totalBytesDeduplication ? { totalBytesDeduplication } : {}),
     regressions,
     deltas: {
       successRate: Number((cur.successRate - base.successRate).toFixed(6)),

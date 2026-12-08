@@ -20,6 +20,7 @@ import {
   checkClangSyntaxCAsync,
   classifyClangError,
   compareCorpusReports,
+  extractSemanticBodyMetrics,
   isEmptyDecompiledOutput,
   measureCorpus,
   runNativeCorpus,
@@ -723,11 +724,132 @@ test('WO1-Q: new metric extraction cannot compare against an older baseline', as
     functions: [{ idx: 0, stratum: 'tiny' }] };
   const nativeResults = new Map([[0, { idx: 0, status: 0, text: 'int f(void) { return 1; }' }]]);
   const current = await measureCorpus({ corpus, nativeResults, runClang: false });
-  assert.equal(current.measurementVersion, 4);
+  assert.equal(current.measurementVersion, 5);
   assert.equal(compareCorpusReports(current, { ...current }).ok, true);
-  for (const old of [undefined, 1, 2, 3]) {
+  for (const old of [undefined, 1, 2, 3, 4]) {
     const cmp = compareCorpusReports(current, { ...current, measurementVersion: old });
     assert.equal(cmp.ok, false);
     assert.ok(cmp.regressions.some(r => r.metric === 'measurementVersion'));
   }
+});
+
+test('WO1-Q: extractSemanticBodyMetrics skips generated helper bodies and counts deduplicated body invariants', () => {
+  const cWithHelper = [
+    '#ifndef HEX_A64_Q_COPY',
+    '#define HEX_A64_Q_COPY',
+    'static inline void hex_a64_q_copy(void *d, const void *s) { *(uint64_t*)d = *(const uint64_t*)s; }',
+    '#endif',
+    'uint64_t f(uint64_t a1, uint64_t *a2) {',
+    '    if (a1) {',
+    '        *(uint64_t*)a2 = helper_call(a1);',
+    '        return 1;',
+    '    }',
+    '    *(uint64_t*)a2 = helper_call(a1);',
+    '    return 1;',
+    '}',
+  ].join('\n');
+  const m = extractSemanticBodyMetrics(cWithHelper);
+  assert.equal(m.uniqueStatements, 2);
+  assert.equal(m.uniqueCalls, 1);
+  assert.equal(m.uniqueMemStores, 1);
+  assert.equal(m.uniqueReturns, 1);
+  assert.ok(m.uniqueStatementBytes > 0);
+});
+
+test('WO1-Q: totalBytes >= 15% drop passes ONLY when per-function semantic invariants prove zero statement/call/store/return loss', async () => {
+  const corpus = {
+    version: 'v1-dedup-test',
+    corpusSha256: 'c'.repeat(64),
+    functions: [
+      { idx: 0, stratum: '17-64', name: 'f0', base: '0x1000', wordCount: 20, words_hex: ['0xd65f03c0'] },
+      { idx: 1, stratum: '17-64', name: 'f1', base: '0x2000', wordCount: 20, words_hex: ['0xd65f03c0'] },
+    ],
+  };
+  const dupBlock = [
+    '        *(uint64_t*)a2 = foo(a1);',
+    '        *(uint64_t*)(a2 + 1) = bar(a1);',
+    '        return 1;',
+  ].join('\n');
+  // Baseline duplicates the exact same tail block 10 times across branches.
+  const baseF0 = [
+    'uint64_t f0(uint64_t a1, uint64_t *a2) {',
+    ...Array.from({ length: 10 }, (_, i) => `    if (a1 == ${i}) {\n${dupBlock}\n    }`),
+    '    return 0;',
+    '}',
+  ].join('\n');
+  // Current eliminates duplicate copies via goto/label without dropping any unique statement.
+  const curF0Dedup = [
+    'uint64_t f0(uint64_t a1, uint64_t *a2) {',
+    '    if (a1 < 10) {',
+    '        goto L_tail;',
+    '    }',
+    '    return 0;',
+    'L_tail:',
+    dupBlock,
+    '}',
+  ].join('\n');
+  const baseF1 = 'uint64_t f1(uint64_t a1, uint64_t *a2) {\n    *(uint64_t*)a2 = baz(a1);\n    return a1;\n}\n';
+
+  const baseReport = await measureCorpus({
+    corpus,
+    nativeResults: new Map([
+      [0, { idx: 0, status: 0, text: baseF0 }],
+      [1, { idx: 1, status: 0, text: baseF1 }],
+    ]),
+    runClang: false,
+  });
+  const dedupReport = await measureCorpus({
+    corpus,
+    nativeResults: new Map([
+      [0, { idx: 0, status: 0, text: curF0Dedup }],
+      [1, { idx: 1, status: 0, text: baseF1 }],
+    ]),
+    runClang: false,
+  });
+
+  // Verify the raw byte drop exceeds 15%, yet semantic deduplication verification passes.
+  const dropRatio = (baseReport.overall.totalBytes - dedupReport.overall.totalBytes) / baseReport.overall.totalBytes;
+  assert.ok(dropRatio > 0.15, `expected >15% raw byte drop, got ${dropRatio}`);
+  const cmpPass = compareCorpusReports(dedupReport, baseReport);
+  assert.equal(cmpPass.ok, true);
+  assert.equal(cmpPass.totalBytesDeduplication?.verified, true);
+  assert.equal(cmpPass.totalBytesDeduplication?.uniqueStatementsDelta, 0);
+  assert.equal(cmpPass.totalBytesDeduplication?.uniqueCallsDelta, 0);
+  assert.equal(cmpPass.totalBytesDeduplication?.uniqueMemStoresDelta, 0);
+  assert.equal(cmpPass.totalBytesDeduplication?.uniqueReturnsDelta, 0);
+
+  // Dropping even ONE unique call/store statement in f0 MUST fail closed,
+  // even if f1 adds extra statements so aggregate unique bytes grow.
+  const curF0DroppedCall = [
+    'uint64_t f0(uint64_t a1, uint64_t *a2) {',
+    '    if (a1 < 10) {',
+    '        *(uint64_t*)a2 = foo(a1);',
+    '        return 1;',
+    '    }',
+    '    return 0;',
+    '}',
+  ].join('\n');
+  const curF1Padded = [
+    'uint64_t f1(uint64_t a1, uint64_t *a2) {',
+    '    *(uint64_t*)a2 = baz(a1);',
+    '    *(uint64_t*)(a2 + 2) = extra_pad_1(a1);',
+    '    *(uint64_t*)(a2 + 3) = extra_pad_2(a1);',
+    '    return a1;',
+    '}',
+  ].join('\n');
+  const droppedReport = await measureCorpus({
+    corpus,
+    nativeResults: new Map([
+      [0, { idx: 0, status: 0, text: curF0DroppedCall }],
+      [1, { idx: 1, status: 0, text: curF1Padded }],
+    ]),
+    runClang: false,
+  });
+  const cmpFail = compareCorpusReports(droppedReport, baseReport);
+  assert.equal(cmpFail.ok, false);
+  const bytesReg = cmpFail.regressions.find((r) => r.metric === 'totalBytes');
+  assert.ok(bytesReg, 'must fail closed on totalBytes when any function drops a unique statement');
+  assert.equal(bytesReg.semanticVerification?.verified, false);
+  assert.equal(bytesReg.semanticVerification?.droppedCount, 1);
+  assert.equal(bytesReg.semanticVerification?.droppedSample?.[0]?.idx, '0');
 });
