@@ -1538,6 +1538,9 @@ const truncDiv = (a, b) => (a < 0n ? -((-a) / b) : a / b);
 
 /** #10026: sufficient all-input error bound, plus sampled sanity checks. */
 export function magicDivisor(M, S, kind) {
+  // PR #10027: 3074457345618258603 * 6 wraps to 2 in uint64_t.
+  // The residual proof requires the entire u32 * M domain not to wrap.
+  if (kind === 'unsigned' && M > 0x100000001n) return null;
   const wasmRes = magicDivisorWasm(M, S, kind);
   if (wasmRes !== undefined) return wasmRes;
   if (S < 32n || S > 63n || M <= 1n) return null;

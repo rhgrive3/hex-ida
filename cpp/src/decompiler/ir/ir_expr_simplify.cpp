@@ -423,6 +423,32 @@ static bool match_mul_shift_chain(
   return false;
 }
 
+// PR #10027: the endpoint theorem covers a 64-bit product of a
+// zero-extended u32, not a signed extension or an arbitrary X-register.
+// A two-shift spelling is valid only after the first 64-bit LSR by 32.
+static bool is_widened_u32_lsr_product(const IrInst* insts, uint32_t count,
+                                      uint32_t node, uint32_t raw, uint32_t base) {
+  if (raw >= count || base >= count || insts[base].width != 32u) return false;
+  const IrInst& ext = insts[raw];
+  if (ext.op != OP_ZEXT || ext.width != 64u ||
+      (ext.imm != 0ULL && ext.imm != 32ULL) ||
+      resolve_copy(insts, count, ext.src0) != base) return false;
+  node = resolve_copy(insts, count, node);
+  if (node >= count || insts[node].op != OP_LSR) return false;
+  const IrInst& outer = insts[node];
+  const uint32_t inner = resolve_copy(insts, count, outer.src0);
+  if (inner >= count) return false;
+  if (insts[inner].op == OP_MUL)
+    return outer.width == 64u && insts[inner].width == 64u;
+  if (insts[inner].op != OP_LSR || insts[inner].width != 64u ||
+      (outer.width != 32u && outer.width != 64u)) return false;
+  uint64_t first = 0ULL, second = 0ULL;
+  if (!get_const(insts, count, insts[inner].src1, &first) || first != 32ULL ||
+      !get_const(insts, count, outer.src1, &second) || second >= outer.width) return false;
+  const uint32_t mul = resolve_copy(insts, count, insts[inner].src0);
+  return mul < count && insts[mul].op == OP_MUL && insts[mul].width == 64u;
+}
+
 // -----------------------------------------------------------------------------
 // MBA Sub-DAG Extraction & Materialization
 // -----------------------------------------------------------------------------
@@ -1299,7 +1325,25 @@ bool match_magic_div_mod(
               out->divisor = C;
               return true;
             }
-          } else if (sign_w == 64u && mul_subop == kMulSubopSmulh && total_shift <= 63u) {
+          } else if (sign_w == 64u && ins.width == 64u &&
+                     raw_var < inst_count && insts[raw_var].width == 64u &&
+                     sign_var == raw_var && mul_subop == kMulSubopSmulh && total_shift <= 63u) {
+            // PR #10027: SMULH /5 with logical post-shift produces a
+            // positive value for x=-5, not -1. Require the exact proved
+            // 64-bit arithmetic shift, after (not before) the add-x fixup.
+            const IrInst& main = insts[main_term];
+            const uint32_t high_id = add_x_fixup ? add_high :
+                (main.op == OP_MUL ? main_term : resolve_copy(insts, inst_count, main.src0));
+            const bool high_ok = high_id < inst_count &&
+                insts[high_id].op == OP_MUL && insts[high_id].width == 64u &&
+                insts[high_id].subop == kMulSubopSmulh;
+            const bool main_ok = main.width == 64u &&
+                (add_x_fixup
+                    ? (insts[add_candidate].width == 64u &&
+                       (main.op == OP_ADD || main.op == OP_ASR) &&
+                       total_shift == extra_post_shift)
+                    : (main.op == OP_MUL || main.op == OP_ASR));
+            if (!high_ok || !main_ok) return false;
             const int64_t magic_s = static_cast<int64_t>(magic);
             uint64_t C = 0ULL;
             if (!add_x_fixup && magic_s > 0) {
@@ -1313,7 +1357,7 @@ bool match_magic_div_mod(
               out->is_signed = 1u;
               out->is_modulo = 0u;
               out->width = 64u;
-              out->dividend = base_x;
+              out->dividend = raw_var;
               out->divisor = C;
               return true;
             }
@@ -1363,10 +1407,17 @@ bool match_magic_div_mod(
         }
         const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, nullptr, nullptr);
         if (base_x != x_node && raw_var != x_node) return false;
-        if (mul_subop == kMulSubopNormal && sh == 32u && !is_asr) {
-          const uint64_t magic_eff = (1ULL << 32u) + (magic & 0xFFFFFFFFULL);
+        // PR #10027: M=0x124924925, x=4 gives 1, not x/7.
+        // Never mask the multiplier before the proof sees it.
+        const auto word_or_x = [](uint8_t w) { return w == 32u || w == 64u; };
+        if (mul_subop == kMulSubopNormal && sh == 32u && !is_asr &&
+            magic <= 0xFFFFFFFFULL &&
+            is_widened_u32_lsr_product(insts, inst_count, t_node, raw_var, base_x) &&
+            word_or_x(ins.width) && word_or_x(insts[add_id].width) &&
+            word_or_x(half.width) && word_or_x(insts[diff_id].width)) {
+          const uint64_t magic_eff = (1ULL << 32u) + magic;
           const uint64_t C = ceil_pow2_div(33u + post_shift, magic_eff);
-          if (C >= 2ULL && verify_udiv32_add_fixup(magic & 0xFFFFFFFFULL, post_shift, C)) {
+          if (C >= 2ULL && verify_udiv32_add_fixup(magic, post_shift, C)) {
             out->matched = 1u;
             out->is_signed = 0u;
             out->is_modulo = 0u;
@@ -1395,7 +1446,9 @@ bool match_magic_div_mod(
     uint8_t mul_subop = kMulSubopNormal;
     if (match_mul_shift_chain(insts, inst_count, inst_idx, &raw_var, &magic, &total_shift, &is_asr, &mul_subop)) {
       const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, nullptr, nullptr);
-      if (mul_subop == kMulSubopNormal && !is_asr && total_shift >= 32u && total_shift <= 63u) {
+      // PR #10027: SEXT(0x80000000)*0x38e38e39 >> 33 is not u32 /9.
+      if (mul_subop == kMulSubopNormal && !is_asr && total_shift >= 32u && total_shift <= 63u &&
+          is_widened_u32_lsr_product(insts, inst_count, inst_idx, raw_var, base_x)) {
         const uint64_t C = ceil_pow2_div(total_shift, magic);
         if (C >= 2ULL && verify_udiv32_direct(magic, total_shift, C)) {
           out->matched = 1u;
@@ -1406,14 +1459,18 @@ bool match_magic_div_mod(
           out->divisor = C;
           return true;
         }
-      } else if (mul_subop == kMulSubopUmulh && !is_asr && total_shift <= 63u) {
+      } else if (mul_subop == kMulSubopUmulh && !is_asr && total_shift <= 63u &&
+                 ins.width == 64u && raw_var < inst_count && insts[raw_var].width == 64u) {
+        const uint32_t high = ins.op == OP_MUL ? inst_idx : resolve_copy(insts, inst_count, ins.src0);
+        if (high >= inst_count || insts[high].op != OP_MUL || insts[high].width != 64u ||
+            insts[high].subop != kMulSubopUmulh) return false;
         const uint64_t C = ceil_pow2_div(64u + total_shift, magic);
         if (C >= 2ULL && verify_udiv64_umulh(magic, total_shift, C)) {
           out->matched = 1u;
           out->is_signed = 0u;
           out->is_modulo = 0u;
           out->width = 64u;
-          out->dividend = base_x;
+          out->dividend = raw_var;
           out->divisor = C;
           return true;
         }

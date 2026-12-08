@@ -187,6 +187,7 @@ int main() {
   assert(verify_sdiv32(0x55555556LL, 0, false, 3));
   assert(verify_sdiv32(static_cast<int32_t>(0x92492493u), 2, true, 7));
   assert(verify_sdiv64_smulh(0x5555555555555556LL, 0, false, 3));
+  assert(verify_sdiv64_smulh(0x6666666666666667LL, 1, false, 5));
   assert(!verify_sdiv32(1, 1, true, 2));
   assert(!verify_sdiv64_smulh(-1, 0, false, 3));
   // Exhaust the actual generic endpoint helper on reduced widths,
@@ -220,6 +221,17 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)],
                    check=True, timeout=60)
     subprocess.run([str(exe)], check=True, timeout=30)
+    # PR #10027: prove the test kills the logical-postshift mutation.
+    needle = "const int64_t shifted = hi >> post_shift;"
+    assert harness.count(needle) == 1
+    cpp.write_text(harness.replace(needle, "const int64_t shifted = static_cast<int64_t>(static_cast<uint64_t>(hi) >> post_shift);"))
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O2",
+                    "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)],
+                   check=True, timeout=60)
+    mutant = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+    if mutant.returncode == 0 or "verify_sdiv64_smulh(0x6666666666666667LL, 1, false, 5)" not in mutant.stderr:
+        raise RuntimeError(f"logical-postshift mutation not killed by /5 assertion: {mutant.returncode} {mutant.stderr}")
+    print("Logical-postshift mutation: correctly FAIL")
 print("Actual signed and unsigned helpers: PASS")
 
 # Check the actual textual native implementation as well as the IR helpers.
@@ -230,6 +242,8 @@ text_harness = "#include <cstdint>\n#include <cassert>\n" + textual[a:b] + r"""
 int main() {
   assert(magic_divisor_impl(1083612994ULL,46,false)==0);
   assert(magic_divisor_impl(0xCCCCCCCDULL,35,false)==10);
+  assert(magic_divisor_impl(3074457345618258603ULL,63,false)==0);
+  assert(magic_divisor_impl(0xAAAAAAABULL,33,false)==3);
   assert(magic_divisor_impl(0x55555556ULL,32,true)==3);
 }
 """

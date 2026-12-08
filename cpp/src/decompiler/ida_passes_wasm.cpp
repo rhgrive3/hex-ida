@@ -493,6 +493,9 @@ static inline bool check_magic_sample(int64_t x, uint64_t M, uint32_t S, uint32_
 
 __attribute__((noinline)) static uint32_t magic_divisor_impl(uint64_t M, uint32_t S, bool is_signed) {
   if (S < 32u || S > 63u || M <= 1u) return 0u;
+  // PR #10027: uint64_t(3074457345618258603 * 6) is 2, not
+  // an unbounded product. Share the JS no-wrap bound for all u32 inputs.
+  if (!is_signed && M > 0x100000001ULL) return 0u;
   const uint64_t pow_u64 = 1ULL << S;
   const U128 pow{pow_u64, 0ULL};
   const uint64_t base = pow_u64 / M;
