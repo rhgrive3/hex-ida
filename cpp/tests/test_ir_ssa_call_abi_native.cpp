@@ -5383,6 +5383,21 @@ static void test_track_b_f02_f03_f04_regressions() {
                                        0x1000ULL, &opts, &b.fn) == HEX_OK);
     CHECK(b.fn.terms[0].op == TERM_BR);
 
+    // FP-to-FP move (fmov d8, d0) writes VEC d8, NOT GP x8; br x8 MUST still resolve.
+    const uint32_t prog_br_fmov[] = {
+        0xD2820188u,       // 0 (0x1000): movz x8, #0x100C
+        0x1E604008u,       // 1 (0x1004): fmov d8, d0 (writes VEC d8, NOT GP x8)
+        0xD61F0100u,       // 2 (0x1008): br x8 -> resolves to 0x100C!
+        enc_movz(0u, 7u),  // 3 (0x100C)
+        enc_ret(),
+    };
+    Built bf;
+    bf.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    CHECK(build_and_optimize_arm64_ssa(bf.ssa_arena, prog_br_fmov,
+                                       sizeof(prog_br_fmov) / sizeof(prog_br_fmov[0]),
+                                       0x1000ULL, &opts, &bf.fn) == HEX_OK);
+    CHECK(bf.fn.terms[0].op == TERM_BR);
+
     // Control: movz x0, #0; scvtf d0, x1; cbz x0, +12 -> GP x0 stays constant 0 (not overwritten by scvtf).
     const uint32_t prog_cbz[] = {
         enc_movz(0u, 0u),  // 0: movz x0, #0

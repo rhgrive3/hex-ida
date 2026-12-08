@@ -188,6 +188,8 @@ static inline bool insn_writes_gp_reg(const DecInsn& d, uint8_t reg) {
       return d.rd == reg || d.rm == reg || d.ra == reg;
     case DEC_FP_CVT_INT:
       return insn_writes_gp_reg_listed(d, reg);
+    case DEC_FP_MOV:
+      return d.subop == FP_MOV_TO_GP && d.rd == reg;
     default:
       // Listed GP writers, plus any other instruction that names this register
       // as its destination (FMOV X8,D0; UMOV; SMOV; FCVTZS; ADC; PAC...).

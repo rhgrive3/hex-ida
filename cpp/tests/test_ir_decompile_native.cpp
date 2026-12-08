@@ -2123,8 +2123,41 @@ static void test_declared_return_multiword_int_func_vec_and_cgfloat() {
     CHECK(res.failed_stage == IRV2_VALIDATE);
   }
   CHECK(run_with_ret("float32x4_t") == HEX_ERR_UNSUPPORTED);
-  // Unresolved typedef (CGFloat -> TypeKind::UNKNOWN) MUST remain accepted.
+  // Known Apple FP aliases (including leading/trailing C qualifiers) MUST match F64.
   CHECK(run_with_ret("CGFloat") == HEX_OK);
+  CHECK(run_with_ret("const CGFloat") == HEX_OK);
+  CHECK(run_with_ret("CGFloat const") == HEX_OK);
+  CHECK(run_with_ret("const CFTimeInterval") == HEX_OK);
+  CHECK(run_with_ret("CFTimeInterval const") == HEX_OK);
+  CHECK(run_with_ret("const Float32") == HEX_ERR_UNSUPPORTED);
+  // Reverse direction: GP return annotated with known Apple FP alias MUST be rejected.
+  {
+    const uint32_t gp_fn[] = {
+        0x91000400u,  // add x0, x0, #1
+        0xD65F03C0u,  // ret
+    };
+    auto run_gp_with_ret = [&](const char* ret_ty) -> HexStatus {
+      hex::Arena out, scratch;
+      out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      hex::decompiler::UserDecompileContext uctx{};
+      if (uctx.set_func("g", 1u, ret_ty, static_cast<uint32_t>(std::strlen(ret_ty))) != HEX_OK) {
+        return HEX_ERR_INVALID_ARG;
+      }
+      IrV2Inputs in{};
+      in.words = gp_fn;
+      in.word_count = 2u;
+      in.base_addr = kBase;
+      in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+      in.user_ctx = &uctx;
+      IrV2Result res{};
+      return decompile_arm64_ir_v2(out, scratch, in, &res);
+    };
+    CHECK(run_gp_with_ret("CGFloat") == HEX_ERR_UNSUPPORTED);
+    CHECK(run_gp_with_ret("const CGFloat") == HEX_ERR_UNSUPPORTED);
+    CHECK(run_gp_with_ret("Float32") == HEX_ERR_UNSUPPORTED);
+    CHECK(run_gp_with_ret("Float64") == HEX_ERR_UNSUPPORTED);
+  }
 }
 
 int main() {

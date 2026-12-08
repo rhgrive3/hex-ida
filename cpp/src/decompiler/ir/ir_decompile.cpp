@@ -390,15 +390,46 @@ static uint16_t arm64_long_double_bits(hex::abi::Arm64AbiVariant abi) {
 // user's spelling in the output but are not part of the generic C type
 // parser, whose other callers must keep treating them as opaque.
 static uint32_t known_fp_alias_bits(const char* s, uint32_t n) {
-  while (n > 0u && (s[0] == ' ' || s[0] == '\t')) { ++s; --n; }
-  while (n > 0u && (s[n - 1u] == ' ' || s[n - 1u] == '\t')) --n;
-  auto eq = [&](const char* lit) -> bool {
-    uint32_t i = 0u;
-    for (; i < n && lit[i] != '\0'; ++i) {
-      if (s[i] != lit[i]) return false;
-    }
-    return i == n && lit[i] == '\0';
+  auto is_ws = [](char c) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
   };
+  auto trim = [&]() {
+    while (n > 0u && is_ws(s[0])) { ++s; --n; }
+    while (n > 0u && is_ws(s[n - 1u])) --n;
+  };
+  auto eq_span = [](const char* p, uint32_t len, const char* lit) -> bool {
+    uint32_t i = 0u;
+    for (; i < len && lit[i] != '\0'; ++i) {
+      if (p[i] != lit[i]) return false;
+    }
+    return i == len && lit[i] == '\0';
+  };
+  auto is_qual = [&](const char* p, uint32_t len) -> bool {
+    return eq_span(p, len, "const") || eq_span(p, len, "volatile") ||
+           eq_span(p, len, "restrict") || eq_span(p, len, "__restrict") ||
+           eq_span(p, len, "__restrict__");
+  };
+  trim();
+  for (;;) {
+    bool stripped = false;
+    uint32_t w = 0u;
+    while (w < n && !is_ws(s[w])) ++w;
+    if (w < n && is_qual(s, w)) {
+      s += w;
+      n -= w;
+      trim();
+      stripped = true;
+    }
+    uint32_t end_w = n;
+    while (end_w > 0u && !is_ws(s[end_w - 1u])) --end_w;
+    if (end_w > 0u && is_qual(s + end_w, n - end_w)) {
+      n = end_w;
+      trim();
+      stripped = true;
+    }
+    if (!stripped) break;
+  }
+  auto eq = [&](const char* lit) -> bool { return eq_span(s, n, lit); };
   // CGFloat is double on every 64-bit Apple target.
   if (eq("CGFloat") || eq("NSTimeInterval") || eq("CFTimeInterval") ||
       eq("CFAbsoluteTime") || eq("Float64")) {
@@ -418,6 +449,9 @@ static SsaBuildOptions::ExplicitRetBank user_explicit_ret_bank(
   }
   if ((declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE) &&
       (declared.bit_width == 32u || declared.bit_width == 64u)) {
+    return SsaBuildOptions::ExplicitRetBank::FP;
+  }
+  if (declared.is_unknown() && known_fp_alias_bits(ctx->ret_type, ctx->ret_type_len) != 0u) {
     return SsaBuildOptions::ExplicitRetBank::FP;
   }
   if ((declared.kind == TypeKind::INT_N || declared.kind == TypeKind::UINT_N) &&
@@ -1136,23 +1170,24 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     // view into an implicit C numeric conversion. An unchanged D0 result
     // observed as S0 is a bit view, not a double-to-float conversion.
     // Until a matching return root is available, reject the mismatch.
-    const bool declared_fp =
-        declared.ptr_depth == 0u &&
-        (declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE);
-    const bool declared_vec =
-        declared.ptr_depth == 0u && declared.kind == TypeKind::VEC;
     // An unresolved spelling is no evidence that the declared type is FP:
-    // only admit an FP result under a known Apple FP alias of the same width.
+    // only admit an FP result under a known Apple FP alias of the same width,
+    // and reject GP returns annotated with a known Apple FP alias.
     // SIMD vectors (TypeKind::VEC) cannot match a scalar FP/GP local return root.
     const uint32_t alias_fp_bits = declared.is_unknown()
         ? known_fp_alias_bits(in.user_ctx->ret_type, in.user_ctx->ret_type_len)
         : 0u;
+    const bool declared_fp =
+        (declared.ptr_depth == 0u &&
+         (declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE)) ||
+        (alias_fp_bits != 0u);
+    const uint32_t declared_fp_bits = alias_fp_bits != 0u ? alias_fp_bits : declared.bit_width;
+    const bool declared_vec =
+        declared.ptr_depth == 0u && declared.kind == TypeKind::VEC;
     const bool declared_return_bank_mismatch = !user_declares_void_return(in.user_ctx) &&
         (declared_fp
-          ? (!fn.has_ret_val || !fn.ret_is_fp || declared.bit_width != fn.ret_width)
-          : (declared_vec ||
-             (fn.ret_is_fp &&
-              (!declared.is_unknown() || alias_fp_bits == 0u || alias_fp_bits != fn.ret_width))));
+          ? (!fn.has_ret_val || !fn.ret_is_fp || declared_fp_bits != fn.ret_width)
+          : (declared_vec || fn.ret_is_fp));
     if (declared_return_bank_mismatch) {
       out->status = HEX_ERR_UNSUPPORTED;
       out->failed_stage = IRV2_VALIDATE;
