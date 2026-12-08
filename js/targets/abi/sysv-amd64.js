@@ -753,15 +753,17 @@ function classifyReturn(prototype, options = {}) {
     }
     return { reg:pieces[0]?.reg || null, regs:Array.from(new Set(pieces.map((piece) => piece.reg))), pieces, bits:returnBits, bytes:physicalBytes, aggregate:true };
   }
-  const vector = !isPointerType && (prototype.vector === true || options.vector === true || /vector|simd|sse|__m(?:128|256|512)/.test(`${type} ${abiClass}`));
   // A generic class override (e.g. scalar) does not replace the resolved type.
-  // An explicit type override, on the other hand, must not inherit stale FP hints.
+  // An explicit type override, on the other hand, must not inherit stale FP/vector hints.
   const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
   const explicitClass = typeof options.returnClass === 'string' && options.returnClass.trim();
-  const classIsSpecific = explicitClass && /^(?:integer|int|gpr|fp|float|floating|double|f16|fp16|half|f32|f64|_float16|__fp16)$/i.test(explicitClass);
+  const classIsSpecific = explicitClass && /^(?:integer|int|gpr|fp|float|floating|double|f16|fp16|half|f32|f64|_float16|__fp16|vector|simd|sse)$/i.test(explicitClass);
   const overrideTypeClass = explicitType || classIsSpecific
     ? [explicitType, explicitClass].filter(Boolean).join(' ').toLowerCase()
     : '';
+  const vector = !isPointerType && (options.vector === true
+    || /vector|simd|sse|__m(?:128|256|512)/.test(overrideTypeClass || `${type} ${abiClass}`)
+    || (!overrideTypeClass && options.vector !== false && prototype.vector === true));
   const floating = !isPointerType && (vector || options.floating === true
     || FLOATING_SCALAR_TYPE_RE.test(overrideTypeClass || `${type} ${abiClass}`)
     || (!overrideTypeClass && options.floating !== false && prototype.floating === true));

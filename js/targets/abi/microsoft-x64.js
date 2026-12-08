@@ -331,20 +331,22 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   if (aggregate) {
     return microsoftX64AggregateReturnDecision(aggregateReturnDescriptor(prototype, options), prototype, options);
   }
-  // The return-side vector recognizer matches the parameter-side one (#5997):
-  // `__m256*` spellings are 256-bit vectors, not 128-bit or integer scalars.
-  const typeAndClass = `${type} ${abiClass}`;
-  const vector = !isPointerType && (prototype?.vector === true || /vector|simd|sse|__m128|__m256|__m512/.test(typeAndClass));
   // A generic class override (e.g. scalar) does not replace the resolved type.
-  // An explicit type override, on the other hand, must not inherit stale FP hints.
+  // An explicit type override, on the other hand, must not inherit stale FP/vector hints.
   const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
   const explicitClass = typeof options.returnClass === 'string' && options.returnClass.trim();
-  const classIsSpecific = explicitClass && /^(?:integer|int|gpr|fp|float|floating|double|f16|fp16|half|f32|f64|_float16|__fp16)$/i.test(explicitClass);
+  const classIsSpecific = explicitClass && /^(?:integer|int|gpr|fp|float|floating|double|f16|fp16|half|f32|f64|_float16|__fp16|vector|simd|sse)$/i.test(explicitClass);
   const overrideTypeClass = explicitType || classIsSpecific
     ? [explicitType, explicitClass].filter(Boolean).join(' ').toLowerCase()
     : '';
+  // The return-side vector recognizer matches the parameter-side one (#5997):
+  // `__m256*` spellings are 256-bit vectors, not 128-bit or integer scalars.
+  const typeAndClass = `${type} ${abiClass}`;
+  const vector = !isPointerType && (options.vector === true
+    || /vector|simd|sse|__m128|__m256|__m512/.test(overrideTypeClass || typeAndClass)
+    || (!overrideTypeClass && options.vector !== false && prototype?.vector === true));
   const floating = !isPointerType && (vector || options.floating === true
-    || FLOATING_SCALAR_TYPE_RE.test(overrideTypeClass || `${type} ${abiClass}`)
+    || FLOATING_SCALAR_TYPE_RE.test(overrideTypeClass || typeAndClass)
     || (!overrideTypeClass && options.floating !== false && prototype.floating === true));
   // A call-site options.returnBits is a return-width override with the same
   // authority as options.returnType/returnClass (#5636): it must outrank the

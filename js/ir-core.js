@@ -1194,9 +1194,11 @@ export function restoreCanonicalPreservedStateReads(projected, adapter, history 
       const reg = String(unknown.reg || '');
       const partial = callerSavedSet.has(reg) ? (partialPreservedByPhysicalId.get(reg) ?? null) : null;
       const argBits = argument.bits ?? unknown.bits;
+      const isBfxExtract = inst.op === LEGACY_OP.BFX && inst.sub === 'extract';
       const partialAllowed = Boolean(partial && (
-        isExtractWithinPreservedLowBits(inst, unknown, partial.preservedLowBits)
-        || (Number.isSafeInteger(argBits) && argBits > 0 && argBits <= partial.preservedLowBits)
+        isBfxExtract
+          ? isExtractWithinPreservedLowBits(inst, unknown, partial.preservedLowBits)
+          : (Number.isSafeInteger(argBits) && argBits > 0 && argBits <= partial.preservedLowBits)
       ));
       if (!reg || (callerSavedSet.has(reg) && !partialAllowed)) continue;
       const selection = { candidates:[], unavailable:observer.records.length >= 1024 || callerSavedSet.size > 512 };
@@ -1208,7 +1210,9 @@ export function restoreCanonicalPreservedStateReads(projected, adapter, history 
       const fields = captureFieldSnapshots([[argument, 'value'], [argument, 'bits'], [unknown, 'uses'],
         [reaching, 'uses'], [inst.extra, 'abiPreservedState'], [inst.extra, 'abiPreservedStateEvidence']], history);
       argument.value = reaching;
-      argument.bits = reaching.bits || argument.bits;
+      argument.bits = (partial && !isBfxExtract && Number.isSafeInteger(argBits) && argBits > 0)
+        ? Math.min(argBits, reaching.bits || argBits)
+        : (reaching.bits || argument.bits);
       if (Array.isArray(unknown.uses) && !valueStillUsedByInstruction(inst, unknown)) {
         unknown.uses = unknown.uses.filter((use) => use !== inst);
       }
@@ -1282,8 +1286,9 @@ function sealFacadePreservedStateHistory(projected, observer, constants, typedRe
           && Number.isSafeInteger(event.partialVectorPreserved?.preservedLowBits)
           && event.partialVectorPreserved.preservedLowBits > 0
           && (event.kind === 'direct-arg'
-            ? (isExtractWithinPreservedLowBits(event.source, event.after, event.partialVectorPreserved.preservedLowBits)
-              || (Number.isSafeInteger(event.afterBits) && event.afterBits > 0 && event.afterBits <= event.partialVectorPreserved.preservedLowBits))
+            ? (event.source.op === LEGACY_OP.BFX && event.source.sub === 'extract'
+              ? isExtractWithinPreservedLowBits(event.source, event.after, event.partialVectorPreserved.preservedLowBits)
+              : (Number.isSafeInteger(event.afterBits) && event.afterBits > 0 && event.afterBits <= event.partialVectorPreserved.preservedLowBits))
             : isValueUsedOnlyWithinPreservedLowBits(event.output, event.partialVectorPreserved.preservedLowBits))))
       && event.candidates.every(input => input.value.def === input.definition && input.value.reg === input.reg
         && input.value.kind === input.kind && input.value.bits === input.bits

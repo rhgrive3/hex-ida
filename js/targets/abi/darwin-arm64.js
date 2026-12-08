@@ -129,13 +129,15 @@ function parameterClass(param) {
     const scalarBase = type.replace(/\b(?:const|volatile|restrict|_complex|complex)\b/g, '').trim().replace(/\s+/g, ' ');
     const complexElemBits = scalarBase === 'float' ? 32 : (scalarBase === 'double' || scalarBase === 'long double') ? 64 : 0;
     const complexTotalBits = complexElemBits * 2;
-    const explicitBitsVal = Number(param?.bits ?? param?.sizeBits);
-    const explicitBytesVal = Number(param?.bytes ?? param?.sizeBytes);
-    const hasExplicitBits = Number.isSafeInteger(explicitBitsVal) && explicitBitsVal > 0;
-    const hasExplicitBytes = Number.isSafeInteger(explicitBytesVal) && explicitBytesVal > 0;
+    const complexTotalBytes = complexTotalBits / 8;
+    const widths = ['bits', 'sizeBits'].filter((k) => Object.hasOwn(param || {}, k)).map((k) => param[k]);
+    const sizes = ['bytes', 'sizeBytes'].filter((k) => Object.hasOwn(param || {}, k)).map((k) => param[k]);
     const widthMatches = complexElemBits > 0
-      && (!hasExplicitBits || explicitBitsVal === complexTotalBits)
-      && (!hasExplicitBytes || explicitBytesVal === complexTotalBits / 8);
+      && widths.length + sizes.length > 0
+      && widths.every((v) => typeof v === 'number' && Number.isSafeInteger(v) && v === complexTotalBits)
+      && sizes.every((v) => typeof v === 'number' && Number.isSafeInteger(v) && v === complexTotalBytes);
+    const hasCompetingAggregateMeta = ['members', 'elements', 'count', 'elementBits', 'memberBits']
+      .some((k) => Object.hasOwn(param || {}, k));
     const alignKeys = ['alignmentBytes', 'alignBytes', 'alignment', 'align'];
     const presentAlignVals = alignKeys
       .filter((k) => Object.hasOwn(param || {}, k) && param[k] != null)
@@ -154,10 +156,10 @@ function parameterClass(param) {
       complexExplicitAlign = rawA;
     }
     const naturalAlign = complexElemBits / 8;
-    if (complexExplicitAlign != null && complexExplicitAlign < naturalAlign) {
+    if (complexExplicitAlign != null && (complexExplicitAlign < naturalAlign || complexTotalBytes % complexExplicitAlign !== 0)) {
       complexAlignValid = false;
     }
-    if (complexAlignValid && widthMatches && (hasExplicitBits || hasExplicitBytes) && !aggregateMetadataInvalid
+    if (complexAlignValid && widthMatches && !hasCompetingAggregateMeta && !aggregateMetadataInvalid
       && !(hfaMeta.present && !hfaMeta.value) && hvaMeta.value !== true && !cls.includes('hva')) {
       const effectiveAlign = complexExplicitAlign != null ? Math.max(naturalAlign, complexExplicitAlign) : naturalAlign;
       return {

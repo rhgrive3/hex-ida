@@ -1108,3 +1108,114 @@ test('C11 bare nonexpanding macros leave prior enum constants available', async 
   readLayout('enum E { N=0 };\n#undef N\nstruct S { char a[N+1]; int tail; };', 4);
   readLayout('#undef N\n' + declaration, null);
 });
+
+test('Win64 partialVectorClobbers direct-arg rejects upper-lane BFX extract with argBits<=128 and preserves low bit width on non-BFX uses', async () => {
+  const { restoreCanonicalPreservedStateReads } = await import('../js/ir-core.js');
+  const { MICROSOFT_X64_ABI } = await import('../js/targets/abi/microsoft-x64.js');
+  const { semanticAbiAdapter } = await import('../js/analysis/semantic-function-base.js');
+
+  const win64 = semanticAbiAdapter(MICROSOFT_X64_ABI, { architecture: 'x86_64', platform: 'windows' });
+
+  // 1A: Non-BFX direct-arg reading low 128 bits of 256-bit ymm6 must keep argument.bits === 128 (not widen to 256)
+  {
+    const preVal = { id: 1, reg: 'ymm6', kind: 'def', bits: 256, uses: [], def: null };
+    const preWrite = { id: 1, op: 'mov', sub: null, block: 0, row: 0, dst: preVal, args: [], extra: {} };
+    preVal.def = preWrite;
+    const callInst = { id: 2, op: 'call', sub: null, block: 0, row: 1, dst: null, args: [], clobbers: [...win64.callerSaved()], extra: {} };
+    const undefVal = { id: 2, reg: 'ymm6', kind: 'undef', bits: 256, uses: [], def: callInst };
+    const addOut = { id: 3, reg: null, kind: 'def', bits: 128, uses: [], def: null };
+    const addInst = {
+      id: 3, op: 'add', sub: null, block: 0, row: 2, dst: addOut,
+      args: [{ value: undefVal, bits: 128 }],
+      extra: {},
+    };
+    addOut.def = addInst;
+    undefVal.uses.push(addInst);
+    const projected = {
+      blocks: [{ index: 0, insts: [preWrite, callInst, addInst], phis: [] }],
+      instructions: [preWrite, callInst, addInst],
+      values: [preVal, undefVal, addOut],
+      dominators: { 0: new Set([0]) },
+    };
+    const observer = restoreCanonicalPreservedStateReads(projected, win64);
+    assert.equal(observer.count, 1);
+    assert.equal(addInst.args[0].value.id, preVal.id);
+    assert.equal(addInst.args[0].bits, 128, 'non-BFX partial direct-arg must not widen argument.bits to 256');
+    assert.equal(observer.records[0].afterBits, 128);
+  }
+
+  // 1B: Upper-lane BFX extract (lsb=128, width=128) with argument.bits=128 must NOT fall back to argBits<=128
+  {
+    const preVal = { id: 1, reg: 'ymm6', kind: 'def', bits: 256, uses: [], def: null };
+    const preWrite = { id: 1, op: 'mov', sub: null, block: 0, row: 0, dst: preVal, args: [], extra: {} };
+    preVal.def = preWrite;
+    const callInst = { id: 2, op: 'call', sub: null, block: 0, row: 1, dst: null, args: [], clobbers: [...win64.callerSaved()], extra: {} };
+    const undefVal = { id: 2, reg: 'ymm6', kind: 'undef', bits: 256, uses: [], def: callInst };
+    const highOut = { id: 3, reg: null, kind: 'def', bits: 128, uses: [], def: null };
+    const highExtract = {
+      id: 3, op: 'bfx', sub: 'extract', block: 0, row: 2, dst: highOut,
+      args: [{ value: undefVal, bits: 128 }],
+      extra: { lsb: 128, width: 128 },
+    };
+    highOut.def = highExtract;
+    undefVal.uses.push(highExtract);
+    const projected = {
+      blocks: [{ index: 0, insts: [preWrite, callInst, highExtract], phis: [] }],
+      instructions: [preWrite, callInst, highExtract],
+      values: [preVal, undefVal, highOut],
+      dominators: { 0: new Set([0]) },
+    };
+    const observer = restoreCanonicalPreservedStateReads(projected, win64);
+    assert.equal(observer.count, 0, 'upper-lane BFX extract must never be restored via argBits<=128 fallback');
+    assert.equal(highExtract.args[0].value.id, undefVal.id);
+  }
+});
+
+test('Darwin ARM64 _Complex fast path fails closed on conflicting widths, negative widths, competing member metadata, and non-divisible alignment', async () => {
+  const { classifyDarwinArm64Arguments } = await import('../js/targets/abi/darwin-arm64.js');
+
+  const invalidCases = [
+    ['conflicting bits/sizeBits', { type: 'float _Complex', bits: 64, sizeBits: 128 }],
+    ['conflicting bytes/sizeBytes', { type: 'double _Complex', bytes: 16, sizeBytes: 8 }],
+    ['negative bits with valid bytes', { type: 'double _Complex', bits: -1, bytes: 16 }],
+    ['competing members metadata', { type: 'float _Complex', bits: 64, members: 4 }],
+    ['competing count metadata', { type: 'float _Complex', bits: 64, count: 2 }],
+    ['non-divisible over-alignment (bytes=8, align=16)', { type: 'float _Complex', bits: 64, alignment: 16 }],
+  ];
+  for (const [label, param] of invalidCases) {
+    const res = classifyDarwinArm64Arguments({ callPrototype: { args: [param] } });
+    assert.equal(res.arguments[0].location, 'unknown', `${label} must fail closed`);
+    assert.equal(res.arguments[0].partial, true, `${label} must be partial`);
+  }
+
+  // Valid control: float _Complex with exact bits=64 and divisible alignment=8
+  const valid = classifyDarwinArm64Arguments({
+    callPrototype: { args: [{ type: 'float _Complex', bits: 64, bytes: 8, alignment: 8 }] },
+  });
+  assert.equal(valid.arguments[0].location, 'register');
+  assert.equal(valid.arguments[0].abiClass, 'hfa');
+  assert.deepEqual(valid.arguments[0].regs, ['v0', 'v1']);
+});
+
+test('Win64 and SysV return overrides clear stale prototype.vector when explicit returnType/returnClass is provided', async () => {
+  const { classifyMicrosoftX64ReturnDecision } = await import('../js/targets/abi/microsoft-x64.js');
+  const { classifySysVAMD64CallReturn } = await import('../js/targets/abi/sysv-amd64.js');
+
+  const winInt = classifyMicrosoftX64ReturnDecision({ returnType: '__m128', vector: true }, { returnType: 'int' });
+  assert.equal(winInt.kind, 'direct');
+  assert.equal(winInt.reg, 'rax');
+  assert.equal(winInt.bits, 32);
+
+  const sysvInt = classifySysVAMD64CallReturn({ callPrototype: { returnType: '__m128', vector: true } }, { returnType: 'int' });
+  assert.equal(sysvInt.reg, 'rax');
+  assert.equal(sysvInt.bits, 32);
+
+  // Generic class override ('scalar') must still keep prototype.vector
+  const winScalar = classifyMicrosoftX64ReturnDecision({ returnType: '__m128', vector: true }, { returnClass: 'scalar' });
+  assert.equal(winScalar.reg, 'xmm0');
+  assert.equal(winScalar.bits, 128);
+
+  const sysvScalar = classifySysVAMD64CallReturn({ callPrototype: { returnType: '__m128', vector: true } }, { returnClass: 'scalar' });
+  assert.equal(sysvScalar.reg, 'xmm0');
+  assert.equal(sysvScalar.bits, 128);
+});
