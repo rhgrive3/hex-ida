@@ -6922,7 +6922,12 @@ HexStatus build_arm64_ssa(
             // so it is an explicit FP argument too. `double g(uint32x4_t v)
             // { return foo(vcreate_u64(vaddlvq_u32(v))); }` was published as
             // `int64_t g` returning foo's X0.
-            if (ai.op == OP_NEON_INTRINSIC && ai.width != 0u && ai.width <= 64u) {
+            // A full-width vector argument also leaves the callee's return
+            // bank unknown. PR #10016: movi v0.2d, #0; bl foo; ret can
+            // forward either X0 or D0. The argument width cannot resolve
+            // that ambiguity; test_scalar_neon_fp_arg_keeps_forward_ambiguous.
+            if (ai.op == OP_NEON_INTRINSIC && ai.width != 0u &&
+                (ai.width <= 64u || ai.width == 128u)) {
               return true;
             }
           }

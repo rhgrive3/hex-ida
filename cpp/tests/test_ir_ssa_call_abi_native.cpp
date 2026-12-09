@@ -6370,6 +6370,7 @@ static void test_scalar_neon_fp_arg_keeps_forward_ambiguous() {
       0x6EB03800u,  // uaddlv d0, v0.4s
       0x0E21D400u,  // fadd v0.2s, v0.2s, v1.2s
       0x4EB1B800u,  // addv s0, v0.4s
+      0x6F00E400u,  // movi v0.2d, #0 (full-width SIMD argument)
   };
   for (const uint32_t op : lane_ops) {
     const uint32_t prog[] = {
@@ -6424,6 +6425,21 @@ static void test_scalar_neon_fp_arg_keeps_forward_ambiguous() {
         enc_bl(16),   // 3: bl foo (unprototyped)
         0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
         enc_ret(),    // 5: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(!b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+  {
+    // The identical full-width computation outside V0-V7 is not evidence
+    // of an explicit call argument.
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // mov x29, sp
+        0x6F00E410u,  // movi v16.2d, #0
+        enc_bl(16),   // bl foo (unprototyped)
+        0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+        enc_ret(),
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
