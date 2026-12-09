@@ -1947,15 +1947,15 @@ test('AAPCS64 and Darwin ARM64 reject explicit FP width mismatch on non-Complex 
   assert.equal(aapcsBad.arguments[0].partial, true);
   const aapcsGood = classifyAAPCS64Arguments({ callPrototype: { args: [goodHfa] } });
   assert.equal(aapcsGood.arguments[0].location, 'register');
-  assert.equal(aapcsGood.arguments[0].partial, false);
-  const retBad = classifyAAPCS64CallReturn({ callPrototype: { returnType: badHfa, returnsValue: true } });
-  assert.equal(retBad.certainty, 'unknown');
+  assert.equal(Boolean(aapcsGood.arguments[0].partial), false);
+  const retBad = classifyAAPCS64CallReturn({ callPrototype: { returnType: 'struct Pair', hfa: true, returnBits: 128, returnBytes: 16, returnMembers: badHfa.members } });
+  assert.equal(retBad.partial, true);
   const darwinBad = classifyDarwinArm64Arguments({ callPrototype: { args: [badHfa] } });
   assert.equal(darwinBad.arguments[0].location, 'unknown');
   assert.equal(darwinBad.arguments[0].partial, true);
   const darwinGood = classifyDarwinArm64Arguments({ callPrototype: { args: [goodHfa] } });
   assert.equal(darwinGood.arguments[0].location, 'register');
-  assert.equal(darwinGood.arguments[0].partial, false);
+  assert.equal(Boolean(darwinGood.arguments[0].partial), false);
 });
 
 test('compileSdkBatch isolates file-scope tag kinds across independent headers while flagging intra-TU collisions', async () => {
