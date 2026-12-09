@@ -38,6 +38,34 @@ void emit(std::ostream& generated, const char* name, uint32_t extend) {
   }
   generated.write(res.text, res.text_len) << '\n';
 }
+// Review 4854692717: execute both incoming edges of the Q-store PHI.
+// A D1 load followed by FMOV S0,S1 must truncate to the low word, then
+// zero the remaining 96 bits; the independent MOVI edge must keep all 128.
+void emit_cross_width_fmov(std::ostream& generated) {
+  const uint32_t words[] = {
+      0xfd400001u, 0xb4000062u, 0x4f02e6a0u, 0x14000002u,
+      0x1e204020u, 0x3d800020u, 0xd65f03c0u,
+  };
+  hex::Arena sa, oa;
+  sa.init_fixed(scratch, sizeof(scratch));
+  oa.init_fixed(output, sizeof(output));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = 0x2000u;
+  in.name = "mixed_cross_width_fmov_q_phi";
+  in.name_len = std::strlen(in.name);
+  in.emit_stdint_header = true;
+  IrV2Result res{};
+  const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
+  if (status != HEX_OK || !res.validate.ok || !res.text || !res.text_len) {
+    std::fprintf(stderr, "cross-width FMOV failed: status=%d stage=%d\n",
+                 status, res.failed_stage);
+    std::abort();
+  }
+  generated.write(res.text, res.text_len) << '\n';
+}
+
 // PR #10016 review threads 4838360536 / 4838360572: a narrow signed load
 // used as an address keeps the decoded extension and register width. For
 // *x0 == -1, `ldrsw x10,[x0]; ldr x0,[x10]` reads 0xffffffffffffffff and
@@ -125,8 +153,10 @@ int main() {
   emit(generated, "signed_word_x", 0x93407c00u);
   emit(generated, "signed_byte_w", 0x13001c00u);
   emit(generated, "signed_half_w", 0x13003c00u);
+  emit_cross_width_fmov(generated);
   generated << R"C(
 #include <stdio.h>
+#include <string.h>
 
 static int64_t expected(const void *p, unsigned bits) {
   const uint64_t modulus = UINT64_C(1) << bits;
@@ -155,7 +185,24 @@ int main(void) {
   const uint64_t written = UINT64_C(0xfedcba9876543210);
   if (signed_word_x(slots, 1, written) != (uint64_t)expected(slots, 32) ||
       slots[0] != written || slots[1] != UINT64_C(0x0123456789abcdef)) return 3;
+  const uint64_t patterns[] = {
+      UINT64_C(0x3ff0000000000000), UINT64_C(0x3ff000003f800000),
+      UINT64_C(0x4000000080000000), UINT64_C(0x0123456789abcdef)
+  };
+  for (unsigned i = 0; i < sizeof(patterns) / sizeof(patterns[0]); ++i) {
+    double input;
+    memcpy(&input, &patterns[i], sizeof(input));
+    for (unsigned branch = 0; branch <= 1; ++branch) {
+      uint64_t dst[2] = {UINT64_MAX, UINT64_MAX};
+      mixed_cross_width_fmov_q_phi((void*)&input, (void*)dst, branch);
+      const uint64_t want0 = branch ? UINT64_C(0x5555555555555555)
+                                    : (uint64_t)(uint32_t)patterns[i];
+      const uint64_t want1 = branch ? UINT64_C(0x5555555555555555) : 0;
+      if (dst[0] != want0 || dst[1] != want1) return 4;
+    }
+  }
   puts("pointer SEXT: 25 signed low-bit boundaries and aligned store pass");
+  puts("cross-width FMOV: both Q-store PHI edges preserve exact bits");
   return 0;
 }
 )C";

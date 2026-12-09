@@ -2757,6 +2757,40 @@ static void test_joined_forwarded_fp_survives_store() {
   run(&f32, HEX_ERR_UNSUPPORTED, nullptr);
 }
 
+// Review 4838360673: distinct RETs, rather than a shared PHI epilogue.
+static void test_split_forwarded_fp_return_widths() {
+  const uint32_t words[] = {
+      0xa9bf7bfdu, 0x910003fdu,
+      0xb4000080u,  // cbz x0, -> 6
+      enc_bl(16), 0xa8c17bfdu, enc_ret(),
+      enc_bl(16), 0xa8c17bfdu, enc_ret(),
+  };
+  const TypeDesc f64 = proto_type("double");
+  TypeDesc f32 = proto_type("float");
+  f32.bits = 32u;
+  f32.bytes = 4u;
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    TwoTargetCtx ctx{kBase + 12u + 64u, kBase + 24u + 64u,
+                     mode == 1 ? &f32 : &f64, mode == 2 ? &f32 : &f64};
+    const SsaCallProtoLookup lookup{resolve_two_targets, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) ==
+          (mode ? HEX_ERR_UNSUPPORTED : HEX_OK));
+    if (!mode) {
+      CHECK(res.validate.ok && res.text && str_contains(res.text, res.text_len, "double sub_"));
+    }
+  }
+}
+
 static void test_phi_read_skipped_by_correlated_branch_is_not_direct() {
   // x0 = c ? g(&buf) : h(&buf); then on `c` again either store x0 and return
   // 0.5 in D0, or forward x0/D0. The store reads the X0 PHI, but only after
@@ -3099,6 +3133,7 @@ int main() {
   test_branch_to_entry_is_refused();
   test_undeclared_return_is_not_void();
   test_joined_forwarded_fp_survives_store();
+  test_split_forwarded_fp_return_widths();
   test_phi_read_skipped_by_correlated_branch_is_not_direct();
   test_bare_symbol_spelling_does_not_fabricate_prototype();
   test_ret_abi_ambiguous_rejects_even_with_user_ret_hint();

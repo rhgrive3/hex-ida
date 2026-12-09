@@ -10,6 +10,7 @@
 #include <cstring>
 #include <chrono>
 #include <initializer_list>
+#include <string>
 
 #include "../include/hex_abi.hpp"
 #include "../src/abi/arm64_abi_classifier.hpp"
@@ -5572,9 +5573,30 @@ static void test_track_b_f02_f03_f04_regressions() {
     CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
     CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
     CHECK(res.text != nullptr);
-    // Both d0 (1.0) and d1 (known_double() result) must be passed to opaque_sink.
-    CHECK(std::strstr(res.text, "1.0,") != nullptr || std::strstr(res.text, "1.000000,") != nullptr ||
-          std::strstr(res.text, "double, double") != nullptr);
+    // Both d0 (1.0) and d1 (known_double() result) must reach the
+    // actual opaque sink invocation, in this order, not merely its signature.
+    const std::string text(res.text, res.text_len);
+    const auto body = text.find('{', text.find("ce07_proper_double("));
+    CHECK(body != std::string::npos);
+    const auto source_call = text.find("sub_100190", body);
+    CHECK(source_call != std::string::npos);
+    const auto source_line = text.rfind('\n', source_call);
+    const auto eq = text.rfind('=', source_call);
+    CHECK(eq != std::string::npos && source_line != std::string::npos && eq > source_line);
+    const auto ident_end = text.find_last_not_of(" \t", eq - 1u);
+    CHECK(ident_end != std::string::npos && ident_end > source_line);
+    const auto delim = text.find_last_not_of(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ident_end);
+    CHECK(delim != std::string::npos);
+    const std::string result = text.substr(delim + 1u, ident_end - delim);
+    CHECK(!result.empty());
+    const auto sink_call = text.find("sub_10032C", source_call + 1u);
+    CHECK(sink_call != std::string::npos);
+    const auto sink_end = text.find(';', sink_call);
+    CHECK(sink_end != std::string::npos);
+    const std::string invocation = text.substr(sink_call, sink_end - sink_call);
+    CHECK(invocation.find("(1.0, " + result + ")") != std::string::npos ||
+          invocation.find("(1.000000, " + result + ")") != std::string::npos);
   }
 
   // R2-M7-1: DEC_FP_CVT_INT VEC-writing subop (scvtf d8, x1) MUST NOT be treated
