@@ -41,3 +41,36 @@ test('PR #9993 known enum: no new diagnostics or changed values', () => {
   assert.equal(parsed.enums.get('E').isBitmask, true);
   assert.deepEqual(parsed.diagnostics, []);
 });
+
+
+test('PR #9993 conditional enum does not publish uncertain implicit values or extents', () => {
+  const parsed = parseLocalTypesHeader('enum E { A,\n#ifdef X\n B,\n#endif\n C, D=7, F }; struct S { char a[C]; }; struct K { char a[F]; };');
+  assert.deepEqual(parsed.enums.get('E').items, [{name:'A',value:0},{name:'D',value:7},{name:'F',value:8}]);
+  assert.equal(parsed.structs.get('S').layoutUnknown, true);
+  assert.equal(parsed.structs.get('K').size, 8);
+  assert.equal(compileParsedHeaderToIr(parsed).structLayouts.some(s => s.name === 'S'), false);
+});
+test('PR #9993 resolved condition retains implicit enumerator values', () => {
+  const parsed = parseLocalTypesHeader('#define X 1\nenum E { A,\n#ifdef X\n B,\n#endif\n C }; struct S { char a[C]; };');
+  assert.deepEqual(parsed.enums.get('E').items, [{name:'A',value:0},{name:'B',value:1},{name:'C',value:2}]);
+  assert.equal(parsed.structs.get('S').size, 2);
+});
+test('PR #9993 conditional explicit enumerator cannot reset following implicit value', () => {
+  const parsed = parseLocalTypesHeader('enum E { A,\n#ifdef X\n B=7,\n#endif\n C, D=9, F };');
+  assert.deepEqual(parsed.enums.get('E').items, [{name:'A',value:0},{name:'D',value:9},{name:'F',value:10}]);
+});
+test('PR #9993 uncertain aggregate values are omitted but pointer signatures survive', () => {
+  const parsed = parseLocalTypesHeader('#ifdef X\nstruct T { int a; };\n#else\nstruct T { long long a; };\n#endif\ntypedef struct T Alias; struct Wrap { struct T t; }; struct T f(struct T x); Alias g(Alias x); struct Wrap w(struct Wrap x); struct T *ptr(struct T *x); int normal(int x);');
+  assert.equal(parsed.structs.get('T').layoutUnknown, true);
+  assert.equal(parsed.structs.get('Wrap').layoutUnknown, true);
+  assert.deepEqual(compileParsedHeaderToIr(parsed).functions.map(f => f.name), ['ptr','normal']);
+});
+test('PR #9993 known aggregate signatures stay available', () => {
+  const parsed = parseLocalTypesHeader('struct T { int a; }; typedef struct T Alias; struct Wrap { struct T t; }; struct T f(struct T x); Alias g(Alias x); struct Wrap w(struct Wrap x); struct T *ptr(struct T *x); int normal(int x);');
+  assert.deepEqual(compileParsedHeaderToIr(parsed).functions.map(f => f.name), ['f','g','w','ptr','normal']);
+});
+test('PR #9993 uncertain union values do not hide pointer aliases', () => {
+  const parsed = parseLocalTypesHeader('#ifdef X\nunion U { int a; };\n#else\nunion U { long long a; };\n#endif\ntypedef union U *UP; union U value(union U x); UP pointer(UP x);');
+  assert.equal(parsed.unions.get('U').layoutUnknown, true);
+  assert.deepEqual(compileParsedHeaderToIr(parsed).functions.map(f => f.name), ['pointer']);
+});
