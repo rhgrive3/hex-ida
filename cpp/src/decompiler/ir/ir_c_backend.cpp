@@ -5653,13 +5653,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               break;
             }
             // Check the representation actually copied on ordinary edges as
-            // well, not just the NEON edge. A scalar FP/load definition can
-            // prove a smaller significant width than its inferred C type.
+            // well, not just the NEON edge. Never use a narrower inferred
+            // C type as proof that bits of an architectural scalar write
+            // are zero; the decoded definition is independent evidence.
             const IrInst& aw = input.insts[arm];
             uint32_t arm_bits = arm_ty.width_bits;
             if (is_zero_ext_scalar_fp_def(arm)) {
               const uint32_t defined_bits = aw.op == OP_MEM_LOAD ? mem_bytes_of(aw) * 8u : aw.width;
-              if (defined_bits != 0u && defined_bits < arm_bits) arm_bits = defined_bits;
+              if (defined_bits > arm_bits) arm_bits = defined_bits;
             }
             if (dst_ty.width_bits < arm_bits && !phi_reads_within(i, dst_ty.width_bits)) {
               ordinary_arm_loses_bits = true;

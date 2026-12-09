@@ -4409,7 +4409,7 @@ void test_track_c_ce07_args_only_proto_and_partial_ret_fail_closed() {
   // 6a. Args-only prototype (has_proto=true, ret.kind=UNKNOWN, ret.partial=false)
   //     falls through to post-call OP_CALL_CLOBBER plan and binds v0 cleanly.
   // 6b. Partial return prototype (ret.partial=true) stays fail-closed.
-  for (int partial = 0; partial < 2; ++partial) {
+  for (int partial = 0; partial < 4; ++partial) {
     MiniIrBuilder b;
     BlockTerm term{};
     term.op = TERM_RET;
@@ -4440,8 +4440,10 @@ void test_track_c_ce07_args_only_proto_and_partial_ret_fail_closed() {
     SsaCallSite site{};
     site.call_inst_id = c;
     site.has_proto = true;
-    site.abi.ret.kind = hex::decomp::ir::CallReturnKind::UNKNOWN;
-    site.abi.ret.partial = (partial != 0);
+    site.abi.ret.kind = partial >= 2 ? hex::decomp::ir::CallReturnKind::VOID
+                                    : hex::decomp::ir::CallReturnKind::UNKNOWN;
+    site.abi.ret.partial = (partial == 1);
+    site.ret_declared = (partial == 1 || partial == 3);
 
     SsaCallAbiTable cabi{};
     cabi.sites = &site;
@@ -4468,11 +4470,12 @@ void test_track_c_ce07_args_only_proto_and_partial_ret_fail_closed() {
     cfg.printer.emit_stdint_header = true;
 
     const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
-    if (!partial) {
+    if (partial == 0 || partial == 2) {
       CHECK(res.ok);
       CHECK(res.unhandled_op_count == 0u);
       CHECK(res.printed.text != nullptr);
-      CHECK(std::strstr(res.printed.text, "= sub_8000();") != nullptr);
+      CHECK(std::strstr(res.printed.text, "sub_8000") != nullptr);
+      if (partial == 0) CHECK(std::strstr(res.printed.text, "= sub_8000();") != nullptr);
     } else {
       CHECK(res.unhandled_op_count > 0u);
     }
@@ -4484,7 +4487,8 @@ void test_track_c_ce07_args_only_proto_and_partial_ret_fail_closed() {
 // `mov v0.16b, v8.16b` as a 128-bit vector, the upper half is whatever the
 // callee left; the backend must not substitute the pre-call value for it.
 // A scalar double return of the same value reads only the preserved half.
-static IrCBackendResult run_keep_lo64_return(hex::Arena& arena, const CType& ret_type) {
+static IrCBackendResult run_keep_lo64_return(hex::Arena& arena, const CType& ret_type,
+                                               uint32_t copy_count = 1u) {
   static MiniIrBuilder b;
   b = MiniIrBuilder{};
   static BlockTerm term{};
@@ -4507,9 +4511,12 @@ static IrCBackendResult run_keep_lo64_return(hex::Arena& arena, const CType& ret
   b.insts[clob].reg_class = REG_CLASS_VEC;
   b.insts[clob].slot = reg_slot_vec(8u);
   b.insts[clob].subop = CLOBBER_KEEP_LO64;
-  const uint32_t copy = b.add(OP_COPY, 128u, clob, kNoVal, kNoVal, 0ULL, 0x700CULL);
-  b.insts[copy].reg_class = REG_CLASS_VEC;
-  b.insts[copy].slot = reg_slot_vec(0u);
+  uint32_t copy = clob;
+  for (uint32_t k = 0u; k < copy_count; ++k) {
+    copy = b.add(OP_COPY, 128u, copy, kNoVal, kNoVal, 0ULL, 0x700CULL);
+    b.insts[copy].reg_class = REG_CLASS_VEC;
+    b.insts[copy].slot = reg_slot_vec(0u);
+  }
   term.val = copy;
   term.pc = 0x7010ULL;
   static uint32_t count = 0u;
@@ -4769,6 +4776,15 @@ static void test_narrow_vec_phi_reduce_arm_fits_carrier() {
   }
 }
 
+static void test_keep_lo64_long_chain_rejects_full_width() {
+  static uint8_t arena_buf[1024 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+  const IrCBackendResult res = run_keep_lo64_return(
+      arena, CType::custom(hex::StringView("hex_vec128_t", 12u), 128u), 40u);
+  CHECK(res.ok && !res.arena_oom && res.unhandled_op_count != 0u);
+}
+
 static void test_narrow_vec_phi_checks_ordinary_arm_width() {
   static uint8_t arena_buf[512 * 1024];
   {
@@ -4836,6 +4852,7 @@ int main() {
   test_narrow_vec_phi_carrier_covers_lane_reads();
   test_narrow_vec_phi_reduce_arm_fits_carrier();
   test_narrow_vec_phi_checks_ordinary_arm_width();
+  test_keep_lo64_long_chain_rejects_full_width();
   test_narrow_vec_phi_store_value_within_carrier();
   test_end_to_end_single_arena_pipeline(false);
   test_end_to_end_single_arena_pipeline(true);

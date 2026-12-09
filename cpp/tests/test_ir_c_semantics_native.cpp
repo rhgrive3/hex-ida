@@ -227,6 +227,48 @@ std::string decompile_known_fp_join(bool is_double, const char* name) {
   return std::string(res.text, res.text_len);
 }
 
+// Same CE-07 fixture as the ABI test, but execute the emitted call to
+// distinguish correct operand order from two equal or swapped operands.
+std::string decompile_ce07_call_order() {
+  const uint32_t words[] = {0x94000064u, 0x1e604001u, 0x1e6e1000u,
+                            0x940000c8u, 0xd2800000u, 0xd65f03c0u};
+  auto resolve = [](void*, uint64_t target, uint32_t, hex::abi::CallPrototype* p) -> bool {
+    if (target != 0x1190u) return false;
+    *p = hex::abi::CallPrototype{};
+    p->has_args = p->has_return = true;
+    p->fixed_param_count = -1;
+    p->ret.type_name = "double";
+    p->ret.bits = 64u;
+    p->ret.bytes = 8u;
+    return true;
+  };
+  auto name = [](void*, uint64_t target, uint32_t* len) -> const char* {
+    if (target == 0x1190u) { *len = 13u; return "ce07_producer"; }
+    if (target == 0x132cu) { *len = 9u; return "ce07_sink"; }
+    return nullptr;
+  };
+  const SsaCallProtoLookup lookup{resolve, nullptr};
+  hex::Arena sa, oa;
+  sa.init_fixed(scratch, sizeof(scratch));
+  oa.init_fixed(output, sizeof(output));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = 0x1000u;
+  in.name = "ce07_call_order";
+  in.name_len = std::strlen(in.name);
+  in.protos = &lookup;
+  in.callee_name = name;
+  IrV2Result res{};
+  if (decompile_arm64_ir_v2(oa, sa, in, &res) != HEX_OK ||
+      !res.validate.ok || !res.text || res.loss_flags != 0u) {
+    std::fprintf(stderr, "ce07_call_order: status %d stage %d loss %u\n",
+                 res.status, res.failed_stage, res.loss_flags);
+    std::abort();
+  }
+  return std::string(res.text, res.text_len);
+}
+
 // Exercise a recovered floating C type whose consumer is an integer zero
 // test. Construct typed IR explicitly so the fixture reaches the register-bit
 // coercion, rather than the separate lowering for a decoded FMOV.
@@ -311,6 +353,10 @@ int main() {
   const uint32_t q_copy[] = {0xad400420u, 0xad000400u, 0xd65f03c0u};  // two 16-byte lanes
   const uint32_t q_zero[] = {0x6f00e400u, 0xad000000u, 0xd65f03c0u};
   const uint32_t q_mix[] = {0x3dc00020u, 0x3d800000u, 0x9e660000u, 0xd65f03c0u};
+  // LDR D1; CBZ X2, scalar; MOVI V0.16B,#0x55; B join;
+  // scalar: FMOV S0,S1; join: STR Q0,[X1]; RET.
+  const uint32_t q_fmov_join[] = {0xfd400001u, 0xb4000062u, 0x4f02e6a0u,
+                                  0x14000002u, 0x1e204020u, 0x3d800020u, 0xd65f03c0u};
   const uint32_t word_wrap[] = {0x0b020449u, 0x8b090000u, 0xd65f03c0u};
   const uint32_t ror_w[] = {0x1ac12c00u, 0xd65f03c0u}; // ror w0,w0,w1
   const uint32_t ror_x[] = {0x9ac12c00u, 0xd65f03c0u}; // ror x0,x0,x1
@@ -427,6 +473,7 @@ uint64_t __hex_bfm64(uint64_t d, uint64_t n, unsigned r, unsigned s) {
   text += decompile(ngc, "ngc");
   text += decompile(q_copy, "q_copy");
   text += decompile(q_zero, "q_zero");
+  text += decompile(q_fmov_join, "q_fmov_join", true, "void");
   text += decompile(word_wrap, "word_wrap");
   // The real source symbols must not supply the semantics of an instruction.
   text += R"c(
@@ -614,6 +661,19 @@ float known_bf(void);
     text += f32;
   }
   text += R"c(
+static uint64_t ce07_bits;
+static uint64_t ce07_seen[2];
+static unsigned ce07_count;
+double ce07_producer(void) { double d; memcpy(&d, &ce07_bits, 8); return d; }
+int64_t ce07_sink(double a, double b) {
+    memcpy(&ce07_seen[0], &a, 8);
+    memcpy(&ce07_seen[1], &b, 8);
+    ++ce07_count;
+    return 0;
+}
+)c";
+  text += decompile_ce07_call_order();
+  text += R"c(
 double known_a(void) { double d; memcpy(&d, &known_a_bits, 8); return d; }
 double known_b(void) { double d; memcpy(&d, &known_b_bits, 8); return d; }
 float known_af(void) { float f; uint32_t b = (uint32_t)known_a_bits; memcpy(&f, &b, 4); return f; }
@@ -688,6 +748,19 @@ int main(void) {
     assert(__hex_ror32(0, 0) == UINT32_C(0x12345678));
     assert(__hex_ror64(0, 0) == UINT64_C(0x123456789abcdef0));
     assert(external_ror_calls == 2);
+    {
+        const uint64_t inputs[] = {UINT64_C(0x4000000000000000),
+                                   UINT64_C(0x8000000000000000),
+                                   UINT64_C(0x7ff80000000abcde)};
+        for (unsigned i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+            ce07_bits = inputs[i];
+            ce07_count = 0;
+            ce07_call_order();
+            assert(ce07_count == 1);
+            assert(ce07_seen[0] == UINT64_C(0x3ff0000000000000));
+            assert(ce07_seen[1] == inputs[i]);
+        }
+    }
     unsigned char src[35], dst[35], expected[35];
     for (unsigned i = 0; i < sizeof(src); ++i) src[i] = i + 1;
     memset(dst, 0xcc, sizeof(dst));
@@ -698,6 +771,19 @@ int main(void) {
     memset(expected + 1, 0, 32);
     q_zero(dst + 1);
     assert(memcmp(dst, expected, sizeof(dst)) == 0);
+    {
+        uint64_t fmov_inputs[] = {UINT64_C(0x3ff0000000000000),
+                                  UINT64_C(0x1234567889abcdef),
+                                  UINT64_C(0xfff8123480000000)};
+        for (unsigned i = 0; i < sizeof(fmov_inputs) / sizeof(fmov_inputs[0]); ++i) {
+            uint64_t got[2] = {UINT64_MAX, UINT64_MAX};
+            q_fmov_join((void *)&fmov_inputs[i], (void *)got, 0);
+            assert(got[0] == (uint32_t)fmov_inputs[i] && got[1] == 0);
+            q_fmov_join((void *)&fmov_inputs[i], (void *)got, 1);
+            assert(got[0] == UINT64_C(0x5555555555555555));
+            assert(got[1] == UINT64_C(0x5555555555555555));
+        }
+    }
     uint64_t slots[2] = {UINT64_C(0x0123456789abcdef), 0};
     const uint64_t stored = UINT64_C(0xfedcba9876543210);
     const uint64_t address = (uint64_t)store_return_address(slots, stored);

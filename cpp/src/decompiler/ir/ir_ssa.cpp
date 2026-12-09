@@ -5851,7 +5851,9 @@ HexStatus build_arm64_ssa(
         const IrInst& ins = out->insts[i];
         if ((entry_read[i] & 2u) == 0u) {
           note(ins.src0);
-          note(ins.src1);
+          // KEEP_LO64 is a synthetic definition, not an architectural
+          // read of the old register unless its result is actually used.
+          if (ins.op != OP_CALL_CLOBBER || ins.subop != CLOBBER_KEEP_LO64) note(ins.src1);
           note(ins.src2);
         }
         if (ins.op == OP_PHI && out->phi_args && ins.phi_off <= out->num_phi_args &&
@@ -5861,6 +5863,18 @@ HexStatus build_arm64_ssa(
       }
       for (uint32_t a2 = 0u; out->call_args && a2 < out->num_call_args; ++a2) note(out->call_args[a2]);
       for (uint32_t b = 0u; b < nb; ++b) note(out->terms[b].val);
+      // The preserved source is the previously existing register definition,
+      // so its instruction ID is smaller than this synthetic clobber's ID.
+      // A reverse pass propagates all real reads of chained clobbers without
+      // treating a completely unused preserved register as a loop input.
+      for (uint32_t i = out->num_insts; i > 0u; --i) {
+        const uint32_t id = i - 1u;
+        const IrInst& ins = out->insts[id];
+        if ((entry_read[id] & 1u) != 0u &&
+            ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_KEEP_LO64) {
+          note(ins.src1);
+        }
+      }
       for (uint32_t sl = 0u; sl < nslots; ++sl) {
         if (!entry_redef[sl]) continue;
         // A promoted stack slot has no entry definition to compare reads with.

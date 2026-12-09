@@ -801,6 +801,15 @@ test('WO1-Q: resolveFunctionAbi and runNativeCorpus support legacy-aapcs64 (4-co
   assert.equal(resolveFunctionAbi(goldenDefaultFn, ABI_MODE_CORPUS_ACCURATE), 'aapcs64');
   assert.equal(resolveFunctionAbi(goldenDarwinFn, ABI_MODE_CORPUS_ACCURATE), 'darwin');
   assert.equal(resolveFunctionAbi(goldenSwiftFn, ABI_MODE_CORPUS_ACCURATE), 'darwin_swift');
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'tests/fixtures/decomp-golden/manifest.json'), 'utf8'));
+  const swiftFixture = (manifest.functions || manifest.entries).find(
+    fn => fn.id === 'p12_ir_pipeline_04_swift_abi_x20_x22',
+  );
+  assert.ok(swiftFixture && (swiftFixture.emit_flags & 16) !== 0);
+  const frozenSwift = { source: 'golden', id: 'golden:' + swiftFixture.id };
+  assert.equal(resolveFunctionAbi(frozenSwift, ABI_MODE_CORPUS_ACCURATE), 'darwin_swift');
+  assert.equal(resolveFunctionAbi(frozenSwift, ABI_MODE_LEGACY_AAPCS64), 'aapcs64');
+  assert.equal(resolveFunctionAbi({ ...frozenSwift, abi: 'darwin' }, ABI_MODE_CORPUS_ACCURATE), 'darwin');
   for (const [abi, expected] of [[0, 'aapcs64'], [1, 'darwin'], [2, 'darwin_swift'], ['0', 'aapcs64'], ['1', 'darwin'], ['2', 'darwin_swift']]) {
     assert.equal(resolveFunctionAbi({ source: 'golden', abi }, ABI_MODE_CORPUS_ACCURATE), expected);
     assert.equal(resolveFunctionAbi({ source: 'golden', abi }, ABI_MODE_LEGACY_AAPCS64), 'aapcs64');
@@ -899,6 +908,13 @@ test('WO1-Q: compareCorpusReports preserves legacy baseline compatibility and fa
 
   // Comparing corpus-accurate against corpus-accurate succeeds.
   assert.equal(compareCorpusReports(accurateReport, { ...accurateReport }).ok, true);
+  const olderAccurate = { ...accurateReport };
+  delete olderAccurate.abiPlanSha256;
+  for (const prior of [olderAccurate, { ...accurateReport, abiPlanSha256: '0'.repeat(64) }]) {
+    const cmp = compareCorpusReports(accurateReport, prior);
+    assert.equal(cmp.ok, false);
+    assert.ok(cmp.regressions.some(r => r.metric === 'abiPlanSha256'));
+  }
 });
 
 test('WO1-Q: explicit syntax compiler must pass the Clang probe', () => {

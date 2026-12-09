@@ -106,6 +106,13 @@ export function resolveFunctionAbi(fn, abiMode = ABI_MODE_LEGACY_AAPCS64) {
     return normalizeAbiName(fn.abi);
   }
   const source = String(fn?.source || '');
+  // Frozen v1 corpus bytes predate explicit ABI metadata. This exact golden
+  // fixture has HEX_EMIT_FLAG_SWIFT_ABI (16) in the source manifest.
+  // Preserve its ABI without changing the pinned v1 corpus hash; explicit
+  // metadata on newer corpora still takes precedence above.
+  if (source === 'golden' && fn?.id === 'golden:p12_ir_pipeline_04_swift_abi_x20_x22') {
+    return 'darwin_swift';
+  }
   if (source.startsWith('ios:')) return 'darwin';
   if (source.startsWith('codefuse:')) return 'aapcs64';
   // golden (when no explicit fn.abi attribute is set) and any other source default to AAPCS64
@@ -1107,6 +1114,11 @@ export async function measureCorpus({
     measurementVersion: CORPUS_MEASUREMENT_VERSION,
     abiMode: resolvedAbiMode,
     abiCounts,
+    ...(resolvedAbiMode === ABI_MODE_CORPUS_ACCURATE ? {
+      abiPlanSha256: crypto.createHash('sha256')
+        .update(JSON.stringify(fns.map((fn, i) => [fn.idx ?? i, resolveFunctionAbi(fn, resolvedAbiMode)])))
+        .digest('hex'),
+    } : {}),
     ...(toolchainContract ? {toolchainContract} : {}),
     commitSha,
     corpusVersion: loadedCorpus.version || 'v1',
@@ -1249,6 +1261,19 @@ export function compareCorpusReports(current, baseline, { requireFunctionEvidenc
       baseline: baseAbiMode,
       current: curAbiMode,
       reason: 'different ABI measurement modes; remeasure the baseline with matching --abi-mode',
+    });
+  }
+
+  // The same pinned corpus can have different effective ABI mappings.
+  // Do not compare an older corpus-accurate report without the mapping
+  // identity, or a report measured against a different assignment.
+  if (curAbiMode === ABI_MODE_CORPUS_ACCURATE && baseAbiMode === ABI_MODE_CORPUS_ACCURATE &&
+      (!current?.abiPlanSha256 || current.abiPlanSha256 !== baseline?.abiPlanSha256)) {
+    regressions.push({
+      metric: 'abiPlanSha256',
+      baseline: baseline?.abiPlanSha256 ?? null,
+      current: current?.abiPlanSha256 ?? null,
+      reason: 'different or missing effective ABI assignment; remeasure both sides',
     });
   }
 

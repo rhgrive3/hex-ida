@@ -1947,6 +1947,30 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
     CHECK(res.failed_stage == IRV2_VALIDATE);
+
+    // Both HFA pieces are observed by real stores, then reach RET unchanged.
+    // The same target as above is reached from instruction 4 (delta 13).
+    const uint32_t stored_pair[] = {
+        0xa9be7bfdu, 0xf9000bf3u, 0x910003fdu, 0xaa0003f3u,
+        enc_bl(13), 0xfd000260u, 0xfd000661u,
+        0xf9400bf3u, 0xa8c27bfdu, enc_ret(),
+    };
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    in.words = stored_pair;
+    in.word_count = sizeof(stored_pair) / sizeof(stored_pair[0]);
+    in.user_ctx = nullptr;
+    IrV2Result ambiguous{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ambiguous) == HEX_ERR_UNSUPPORTED);
+    // An explicit void wrapper is allowed to consume the aggregate.
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    uctx.reset();
+    CHECK(uctx.set_func("f", 1u, "void", 4u) == HEX_OK);
+    in.user_ctx = &uctx;
+    IrV2Result discarded{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &discarded) == HEX_OK);
+    CHECK(discarded.validate.ok && discarded.text != nullptr);
   }
   // An unresolved alias is not evidence for the GP bank. Keep the
   // independently inferred FP result and the user's opaque type spelling.
