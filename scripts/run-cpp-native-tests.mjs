@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compilerCommand } from '../tools/ci/compiler-cache.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CPP_SRC_DIR = path.join(ROOT, 'cpp', 'src');
@@ -254,7 +255,8 @@ async function main() {
     const compileResults = await mapPool(libSources, jobs, async (srcPath, idx) => {
       const rel = path.relative(CPP_SRC_DIR, srcPath).replace(/[\\/]/g, '__');
       const objPath = path.join(objDir, `${idx}_${rel}.o`);
-      const res = await execAsync(cxx, [...commonFlags, '-c', srcPath, '-o', objPath]);
+      const invocation = compilerCommand(cxx, [...commonFlags, '-c', srcPath, '-o', objPath]);
+      const res = await execAsync(invocation.command, invocation.args, { env: invocation.env });
       return { srcPath, objPath, res };
     });
 

@@ -725,7 +725,9 @@ jobs:
       - run:
           name: Detect universal-platform impact
           command: |
-            run_it="$(bash scripts/ci/circleci-impact.sh main-and-branch '^(js/(binary/|bytesource/|architecture/|targets/|semantics/|analysis/|decompiler/|ir[^/]*\.js$|dataflow[^/]*\.js$|controlflow\.js$|blocks\.js$|analyze\.js$|backend\.js$)|js/platform/(capability-maturity\.js$|capstone-disasm-worker\.js$)|capstone\.js$|capstone.wasm$|tests/universal-binary[^/]*\.mjs$|tests/binary-platform\.mjs$|tests/capability-maturity\.mjs$|tests/issue-495-elf-relocation-budget\.mjs$|tests/issue-513-elf-symbol-budget\.mjs$|tools/benchmark/|scripts/fetch-real-fixtures\.mjs$|package\.json$|package-lock\.json$|\.github/workflows/universal-platform\.yml$|\.circleci/config\.yml$|scripts/ci/circleci-impact\.sh$)')"
+            # GitHub Actions universal-platform.yml owns push-to-main verification;
+            # keep CircleCI universal-platform-verify on PR/branch runs only.
+            run_it="$(bash scripts/ci/circleci-impact.sh pr-only '^(js/(binary/|bytesource/|architecture/|targets/|semantics/|analysis/|decompiler/|ir[^/]*\.js$|dataflow[^/]*\.js$|controlflow\.js$|blocks\.js$|analyze\.js$|backend\.js$)|js/platform/(capability-maturity\.js$|capstone-disasm-worker\.js$)|capstone\.js$|capstone.wasm$|tests/universal-binary[^/]*\.mjs$|tests/binary-platform\.mjs$|tests/capability-maturity\.mjs$|tests/issue-495-elf-relocation-budget\.mjs$|tests/issue-513-elf-symbol-budget\.mjs$|tools/benchmark/|scripts/fetch-real-fixtures\.mjs$|package\.json$|package-lock\.json$|\.github/workflows/universal-platform\.yml$|\.circleci/config\.yml$|scripts/ci/circleci-impact\.sh$)')"
             echo "export RUN_UNIVERSAL_PLATFORM=$run_it" >> "$BASH_ENV"
       - run:
           name: Install dependencies

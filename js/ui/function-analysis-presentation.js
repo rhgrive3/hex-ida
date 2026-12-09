@@ -353,6 +353,36 @@ function normalizeAddressBigInt(value) {
   return null;
 }
 
+function siteMatchesShapeSet(site, shapeSet) {
+  if (!shapeSet) return true;
+  const first = normalizeAddressBigInt(site.first);
+  const addr = normalizeAddressBigInt(site.addr ?? site.function ?? site.address);
+  if ((first != null && shapeSet.has(first)) || (addr != null && shapeSet.has(addr))) return true;
+  if (Array.isArray(site.addrs)) {
+    for (const member of site.addrs) {
+      const m = normalizeAddressBigInt(member);
+      if (m != null && shapeSet.has(m)) return true;
+    }
+  }
+  return false;
+}
+
+export function validatedLocationSiteAddresses(top) {
+  if (!top || typeof top !== 'object' || !Array.isArray(top.sites)) return [];
+  const hasShapeSites = Array.isArray(top.shapeSites);
+  const shapeSet = hasShapeSites
+    ? new Set(top.shapeSites.map(normalizeAddressBigInt).filter((a) => a != null))
+    : null;
+  const out = [];
+  for (const site of top.sites) {
+    if (!site || typeof site !== 'object') continue;
+    if (!siteMatchesShapeSet(site, shapeSet)) continue;
+    const addr = normalizeAddressBigInt(site.addr ?? site.function ?? site.address);
+    if (addr != null) out.push(addr);
+  }
+  return out;
+}
+
 function collectPinpointAddresses(pin) {
   const out = [];
   if (!pin || typeof pin !== 'object') return out;
@@ -361,6 +391,12 @@ function collectPinpointAddresses(pin) {
     if (bi != null) out.push(bi);
   };
   const top = pin.top && typeof pin.top === 'object' ? pin.top : null;
+  const shapeSites = Array.isArray(top?.shapeSites)
+    ? top.shapeSites
+    : (Array.isArray(pin.shapeSites) ? pin.shapeSites : null);
+  const shapeSet = shapeSites
+    ? new Set(shapeSites.map(normalizeAddressBigInt).filter((a) => a != null))
+    : null;
   if (top) {
     push(top.addr);
     push(top.function);
@@ -387,15 +423,18 @@ function collectPinpointAddresses(pin) {
         }
       }
     }
+    for (const siteAddr of validatedLocationSiteAddresses(top)) out.push(siteAddr);
   }
   if (Array.isArray(pin.changeSites)) {
     for (const site of pin.changeSites) {
       if (site && typeof site === 'object') {
+        if (!siteMatchesShapeSet(site, shapeSet)) continue;
         push(site.addr);
         push(site.function);
         push(site.address);
       } else {
-        push(site);
+        const bi = normalizeAddressBigInt(site);
+        if (bi != null && (!shapeSet || shapeSet.has(bi))) out.push(bi);
       }
     }
   }
@@ -1147,13 +1186,39 @@ export function findGoalHighlightLines(pseudocode, context = {}) {
     const bi = normalizeAddressBigInt(v);
     if (bi != null) targetAddrs.add(bi);
   };
-  for (const list of [addresses, candidate?.hitAddresses, pinpoint?.sites, pinpoint?.changeSites, pinpoint?.top?.sites]) {
+  const shapeSites = Array.isArray(pinpoint?.top?.shapeSites)
+    ? pinpoint.top.shapeSites
+    : (Array.isArray(pinpoint?.shapeSites) ? pinpoint.shapeSites : null);
+  const shapeSet = shapeSites
+    ? new Set(shapeSites.map(normalizeAddressBigInt).filter((a) => a != null))
+    : null;
+  for (const list of [addresses, candidate?.hitAddresses]) {
     if (!Array.isArray(list)) continue;
     for (const item of list) {
       if (item && typeof item === 'object') {
         addAddr(item.addr ?? item.address ?? item.first);
       } else {
         addAddr(item);
+      }
+    }
+  }
+  for (const list of [pinpoint?.sites, pinpoint?.changeSites, pinpoint?.top?.sites]) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (item && typeof item === 'object') {
+        if (!siteMatchesShapeSet(item, shapeSet)) continue;
+        if (shapeSet) {
+          const candidates = [item.addr, item.address, item.first, ...(Array.isArray(item.addrs) ? item.addrs : [])];
+          for (const candidateAddr of candidates) {
+            const bi = normalizeAddressBigInt(candidateAddr);
+            if (bi != null && shapeSet.has(bi)) targetAddrs.add(bi);
+          }
+        } else {
+          addAddr(item.addr ?? item.address ?? item.first);
+        }
+      } else {
+        const bi = normalizeAddressBigInt(item);
+        if (bi != null && (!shapeSet || shapeSet.has(bi))) targetAddrs.add(bi);
       }
     }
   }

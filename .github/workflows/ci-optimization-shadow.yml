@@ -1,0 +1,178 @@
+name: CI optimization shadow contracts
+
+# Separated from normal PR CI: run on-demand via workflow_dispatch or weekly
+# schedule so regular PRs never pay ~21m of duplicate cold/warm shadow benchmarks.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 0'
+
+permissions:
+  contents: read
+
+jobs:
+  shadow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Adversarial policy and checkout tests
+        run: node --test tests/ci/ci-cache-contract.test.mjs tests/ci/ci-input-manifest.test.mjs tests/ci/ci-signed-receipt.test.mjs tests/ci/ci-protected-run.test.mjs tests/ci/ci-exact-memo.test.mjs tests/ci/ci-shadow-integrity.test.mjs tests/ci/ci-local-quality-cache.test.mjs tests/ci/ci-authenticated-result.test.mjs
+      - name: Generate advisory shard plan (not admission evidence)
+        run: node tools/ci/shadow-plan.mjs > "$RUNNER_TEMP/hex-ci-plan.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ci-advisory-plan
+          path: ${{ runner.temp }}/hex-ci-plan.json
+          if-no-files-found: error
+
+  native-equivalence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install and identify isolated toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 ccache qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          clang++-18 --version
+          ccache --version
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - name: Compare reference, cold and warm executions
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/native-ccache
+        run: |
+          set -euo pipefail
+          export LC_ALL=C CXX=clang++-18
+          unset HEX_CI_CCACHE
+          time node scripts/run-cpp-native-tests.mjs | tee "$RUNNER_TEMP/native-reference.log"
+          time node scripts/run-cpp-native-tests.mjs --sanitize | tee "$RUNNER_TEMP/sanitize-reference.log"
+          export HEX_CI_CCACHE=1
+          time node scripts/run-cpp-native-tests.mjs | tee "$RUNNER_TEMP/native-cold.log"
+          time node scripts/run-cpp-native-tests.mjs --sanitize | tee "$RUNNER_TEMP/sanitize-cold.log"
+          ccache --zero-stats
+          time node scripts/run-cpp-native-tests.mjs | tee "$RUNNER_TEMP/native-warm.log"
+          time node scripts/run-cpp-native-tests.mjs --sanitize | tee "$RUNNER_TEMP/sanitize-warm.log"
+          for mode in native sanitize; do
+            for stage in reference cold warm; do
+              sed -n 's/^  \[PASS\] \([^ ]*\) (.*/\1/p' "$RUNNER_TEMP/$mode-$stage.log" | LC_ALL=C sort > "$RUNNER_TEMP/$mode-$stage.tests"
+              test -s "$RUNNER_TEMP/$mode-$stage.tests"
+              test "$(wc -l < "$RUNNER_TEMP/$mode-$stage.tests")" = "$(find cpp/tests -maxdepth 1 -name '*_native.cpp' | wc -l)"
+            done
+            cmp "$RUNNER_TEMP/$mode-reference.tests" "$RUNNER_TEMP/$mode-cold.tests"
+            cmp "$RUNNER_TEMP/$mode-reference.tests" "$RUNNER_TEMP/$mode-warm.tests"
+          done
+          ccache --show-stats
+
+  wasm-equivalence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install and identify isolated toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 binaryen ccache
+          clang++-18 --version
+          ccache --version
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - name: Compare reference, cold and warm executions
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/wasm-ccache
+        run: |
+          set -euo pipefail
+          unset HEX_CI_CCACHE HEX_CI_SPLIT_WASM
+          export HEX_CI_WASM_INVENTORY="$RUNNER_TEMP/wasm-reference.json"
+          time node scripts/build-wasm.mjs
+          export HEX_CI_CCACHE=1 HEX_CI_SPLIT_WASM=1
+          export HEX_CI_WASM_INVENTORY="$RUNNER_TEMP/wasm-cold.json"
+          time node scripts/build-wasm.mjs
+          node tools/ci/wasm-inventory.mjs "$RUNNER_TEMP/wasm-reference.json" "$RUNNER_TEMP/wasm-cold.json"
+          ccache --zero-stats
+          export HEX_CI_WASM_INVENTORY="$RUNNER_TEMP/wasm-warm.json"
+          time node scripts/build-wasm.mjs
+          node tools/ci/wasm-inventory.mjs "$RUNNER_TEMP/wasm-reference.json" "$RUNNER_TEMP/wasm-cold.json" "$RUNNER_TEMP/wasm-warm.json"
+          ccache --show-stats
+
+  quality-equivalence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install and identify isolated toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 ccache
+          clang++-18 --version
+          ccache --version
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - name: Compare reference, cold and warm executions
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/quality-ccache
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run fixtures:large
+          node tools/decompiler/corpus/build-corpus.mjs --verify-sha
+          corpus=tools/decompiler/corpus/corpus-v1.json
+          sha="$(git rev-parse HEAD)"
+          unset HEX_CI_CCACHE HEX_CI_SPLIT_NATIVE HEX_CI_MEMO_CLANG HEX_CI_QUALITY_CACHE_DIR HEX_CI_QUALITY_CACHE_SCOPE
+          time node tools/decompiler/quality/measure.mjs --function-evidence --corpus "$corpus" --sha "$sha" --out "$RUNNER_TEMP/quality-reference.json" > /dev/null
+          export HEX_CI_CCACHE=1 HEX_CI_SPLIT_NATIVE=1
+          export HEX_CI_QUALITY_CACHE_DIR="$RUNNER_TEMP/quality-results" HEX_CI_QUALITY_CACHE_SCOPE="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB"
+          time node tools/decompiler/quality/measure.mjs --function-evidence --corpus "$corpus" --sha "$sha" --out "$RUNNER_TEMP/quality-cold.json" > /dev/null
+          ccache --zero-stats
+          time node tools/decompiler/quality/measure.mjs --function-evidence --corpus "$corpus" --sha "$sha" --out "$RUNNER_TEMP/quality-warm.json" > /dev/null
+          ccache --show-stats
+          node --input-type=module -e 'import fs from "node:fs"; import assert from "node:assert/strict"; const [a,b,c]=process.argv.slice(1).map(p=>JSON.parse(fs.readFileSync(p,"utf8"))); assert.equal(a.totalFunctions,5000); assert.equal(a.functionEvidence.length,5000); assert.equal(new Set(a.functionEvidence.map(f=>f.idx)).size,5000); assert.deepEqual(b,a); assert.deepEqual(c,a);' "$RUNNER_TEMP/quality-reference.json" "$RUNNER_TEMP/quality-cold.json" "$RUNNER_TEMP/quality-warm.json"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: quality-shadow-comparison
+          path: ${{ runner.temp }}/quality-*.json
+          if-no-files-found: warn
+
+  toolchain-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Resolve signed snapshot, build locked image, run offline smoke tests
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/hex-toolchain-lock"
+          snapshot="$(date -u -d '2 days ago' +%Y%m%dT000000Z)"
+          time bash tools/ci/toolchains/build-shadow.sh "$RUNNER_TEMP/hex-toolchain-lock" "$snapshot"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: hex-toolchain-lock-shadow
+          path: ${{ runner.temp }}/hex-toolchain-lock
+          if-no-files-found: warn
