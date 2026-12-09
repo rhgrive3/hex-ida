@@ -70,7 +70,9 @@ async function __isSupplementalMemoryRef(region, site) {
 
 scanProgram = async function scanProgramCanonicalStringRefs(args) {
   const result = await __scanProgramWithExtendedMemoryRefs(args);
-  if (!result || result.cancelled || !result.refCount) return result;
+  // #9993 ratchet: the cancelled scanProgram variant has no `refCount`/`ref*`;
+  // the `in` check narrows to the success variant (absent refCount returned before).
+  if (!result || result.cancelled || !('refCount' in result) || !result.refCount) return result;
   if (typeof __inlineStringRefFilteredResults !== 'undefined' && __inlineStringRefFilteredResults.has(result)) {
     return result;
   }

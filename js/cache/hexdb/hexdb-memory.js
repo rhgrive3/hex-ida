@@ -175,7 +175,7 @@ export class HexDbMemoryBackend {
     } else if (!this._wal) {
       this._wal = new HexDbWal({ maxBytes: this._walMaxBytes });
     } else if (options.walMaxBytes != null) {
-      this._wal._maxBytes = this._walMaxBytes;
+      this._wal.maxBytes = this._walMaxBytes;
     }
     if (this._totalBytes > this._maxBytes) {
       this._evictIfOverBudget();

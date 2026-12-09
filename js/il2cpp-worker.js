@@ -29,7 +29,7 @@ self.onmessage = async (event) => {
     let maxBytes = MAX_IL2CPP_METADATA_BYTES;
     if (message.maxInputBytes !== undefined && message.maxInputBytes !== null) {
       if (!Number.isSafeInteger(message.maxInputBytes) || message.maxInputBytes < 0 || message.maxInputBytes > MAX_IL2CPP_METADATA_BYTES) {
-        const error = new Error(`Invalid maxInputBytes budget: ${String(message.maxInputBytes)}`);
+        const error = /** @type {Error & { code: string }} */ (new Error(`Invalid maxInputBytes budget: ${String(message.maxInputBytes)}`));
         error.code = 'IL2CPP_METADATA_BUDGET';
         throw error;
       }
@@ -37,13 +37,13 @@ self.onmessage = async (event) => {
     }
     const size = declaredSize(file);
     if (size != null && size > maxBytes) {
-      const error = new Error(`global-metadata.dat is too large (${size} bytes).`);
+      const error = /** @type {Error & { code: string }} */ (new Error(`global-metadata.dat is too large (${size} bytes).`));
       error.code = 'IL2CPP_METADATA_BUDGET';
       throw error;
     }
     const buffer = await file.arrayBuffer();
     if (buffer && buffer.byteLength > maxBytes) {
-      const error = new Error(`global-metadata.dat is too large (${buffer.byteLength} bytes).`);
+      const error = /** @type {Error & { code: string }} */ (new Error(`global-metadata.dat is too large (${buffer.byteLength} bytes).`));
       error.code = 'IL2CPP_METADATA_BUDGET';
       throw error;
     }

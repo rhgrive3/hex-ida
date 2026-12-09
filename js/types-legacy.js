@@ -145,7 +145,7 @@ function decide(evi) {
 /**
  * 関数 1 つぶんの型推定。
  *
- * @param {object} model  blocks.js の Semantic Model
+ * @param {{argRegs?: Array<number>, calls?: Array<{name?: string, row?: number}>, facts?: any, instructions?: Array<any>}} model  blocks.js の Semantic Model
  * @returns {{args:Array, locals:Array, ret:object}}
  *   args   [{reg:'x0', index:0, type, conf, why:[]}]
  *   locals [{slot:'sp+16', offset, type, conf, why:[]}]

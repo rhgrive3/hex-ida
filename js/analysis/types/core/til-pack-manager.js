@@ -343,7 +343,7 @@ export class TilPackManager {
     }
     this._assignedTidBaseByPack = new Map(); // packId -> tidBase (currently pinned/referenced)
     this._reclaimableTidBases = new Map(); // packId -> tidBase (explicitly released/unreferenced)
-    this._mountChain = Promise.resolve();
+    this._mountChain = /** @type {Promise<unknown>} */ (Promise.resolve());
     this._purgeEpoch = 0;
     this._slotEpoch = { A: 0, B: 0 };
   }

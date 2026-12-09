@@ -15,8 +15,9 @@ function notifyWasmCancellation() {
 function isWasmEngineRequested() {
   const g = globalThis.HEX_ENGINE ?? globalThis.__HEX_ENGINE_MODE__;
   if (g != null) return String(g).trim().toLowerCase() === 'wasm';
-  if (typeof process !== 'undefined' && process && process.env && process.env.HEX_ENGINE != null) {
-    return String(process.env.HEX_ENGINE).trim().toLowerCase() === 'wasm';
+  const proc = globalThis.process;
+  if (proc && proc.env && proc.env.HEX_ENGINE != null) {
+    return String(proc.env.HEX_ENGINE).trim().toLowerCase() === 'wasm';
   }
   return false;
 }
@@ -116,7 +117,7 @@ async function handleTask(msg) {
     if (isWasmEngineRequested() && globalThis.Words && typeof globalThis.Words.initWasmBridge === 'function') {
       let notify;
       const cancelled = new Promise((resolve) => {
-        notify = () => { if (checkCancelled()) resolve(); };
+        notify = () => { if (checkCancelled()) resolve(undefined); };
       });
       pendingWasmInit.add(notify);
       try {

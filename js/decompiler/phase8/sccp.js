@@ -446,7 +446,7 @@ export function runSccpPass(context = {}, budget = {}, area = null) {
     }
     const dstBits = valueById.get(valueId)?.bits;
     if (isSupportedWidth(dstBits) && effectiveFact?.range?.bits != null && effectiveFact.range.bits > dstBits) {
-      effectiveFact = truncateFact(effectiveFact, dstBits, { provenance: false });
+      effectiveFact = truncateFact(effectiveFact, dstBits);
       if (effectiveFact.valueId !== valueId) effectiveFact = Object.freeze({ ...effectiveFact, valueId });
     }
     let effectiveRange = effectiveFact?.range ?? proposedRange;

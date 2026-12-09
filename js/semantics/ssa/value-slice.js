@@ -132,6 +132,9 @@ function buildDefUseMaps(ssa) {
 
 /**
  * Compute an intra-procedural backward or forward SSA value slice with hard node budget.
+ * @param {any} ssa SSA graph to slice.
+ * @param {any} seedValue Seed value (or node) id.
+ * @param {{blockNonEscapingStack?: boolean, direction?: string, maxNodes?: number}} [opts] Slice options.
  */
 export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
   const safeOpts = opts && typeof opts === 'object' ? opts : {};

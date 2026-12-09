@@ -566,7 +566,7 @@ function hasBalancedBodyBraces(nodes) {
  * Adopts proven reducible conditional regions from Phase 8 structuring facts
  * into the final C AST.
  *
- * @param {object} result - Decompilation result containing cAst, ir, lines, etc.
+ * @param {{cAst?: any, ir?: any, labels?: any, metrics?: any, phase8Projection?: any, renderProvenance?: any, rewriteProof?: any, types?: any}} result - Decompilation result containing cAst, ir, lines, etc.
  * @param {object} analysis - Authoritative Phase 8 AnalysisState.
  * @param {object} opts - Decompiler options.
  * @returns {object} Updated or unchanged result.

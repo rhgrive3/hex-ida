@@ -72,6 +72,8 @@ function normalizeArchBit(arch) {
  *       +0x20 u8  pattern[32]
  *       +0x40 u8  wildcard_mask[32]
  *   - StringPool (UTF-8 NUL-terminated @ str_pool_off)
+ * @param {{entries?: any[], archMask?: number, version?: number, normalizationMode?: ('legacy'|'cross-toolchain')}} [options] Pack options. `version` (1|2) defaults to the entries' normalizer version; `normalizationMode` defaults to each entry's mode.
+ * @returns {Uint8Array}
  */
 export function encodeHsig1Pack({ entries = [], archMask = 0, version: requestedVersion, normalizationMode: packMode } = {}) {
   const validatedPackMode = packMode === undefined ? undefined : assertNormalizationMode(packMode);

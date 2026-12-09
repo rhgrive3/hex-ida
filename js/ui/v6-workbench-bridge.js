@@ -3074,7 +3074,7 @@ export class V6Workbench {
       this.typeEditController?.reset?.();
       this.slicePanelController?.close?.();
       this.slicePanelController?.reset?.();
-      this.sliceService?.clear?.();
+      this.sliceService?.forgetSemantics?.();
     }
     this.cancelAutoAnalysis({ resetState: isBinarySwitch });
     this._binaryKey = key;
