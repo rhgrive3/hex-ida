@@ -680,17 +680,18 @@ export async function compileSdkBatch(inputs, {
       // PR #9993: 2,000 headers reaching a common header with 120,000
       // duplicate includes should visit one resolved edge per traversal.
       // Preserve validation and first-seen edge order (PR9993-DUPINC in
-      // tests/deep-audit-track-04.test.mjs).
+      // tests/deep-audit-track-04.test.mjs). Review PRRT_kwDOTzQT387B5rms:
+      // compute the fallback basename only on an exact-path miss, so a
+      // repeated exact include allocates no split array per occurrence.
       const deps = new Set();
       for (const inc of parsed.includes) {
         const incCheck = validateSdkFilePath(inc.path);
         if (!incCheck.ok) {
           throw new Error(`Unsafe #include '${inc.path}' in '${f.path}': ${incCheck.error}`);
         }
-        const basename = incCheck.normalized.split('/').pop();
         const resolved = byPath.has(incCheck.normalized)
           ? incCheck.normalized
-          : byBasename.get(basename);
+          : byBasename.get(incCheck.normalized.split('/').pop());
         if (resolved !== undefined) deps.add(resolved);
       }
       depsByPath.set(f.path, [...deps]);

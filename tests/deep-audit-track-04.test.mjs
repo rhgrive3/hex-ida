@@ -258,6 +258,68 @@ test('PR9993-DUPINC: compileSdkBatch deduplicates repeated #include edges withou
   ], opts);
   assert.equal(aliasDup.packs[0].sha256, aliasOnce.packs[0].sha256);
 
+  // PR9993-LAZYBASE (PR #9993 review PRRT_kwDOTzQT387B5rms): the fallback
+  // basename split must run only on an exact-path miss. Failing input on
+  // unmodified HEAD: common.h with 50x `#include "sub/target.h"` (exact)
+  // split 'sub/target.h' 102 times (2 one-time registration + 2/include);
+  // expected <=57 (2 registration + 1 validation/include + 5 benign slack
+  // for incidental splits; still far below the 102 baseline), pack bytes
+  // unchanged. Counting splits is deterministic, unlike timing the small
+  // allocation. Basename control: 50x `#include "target.h"` (no exact
+  // target.h file) must still resolve via fallback to sub/target.h.
+  const slashSplitsOn = async (files, watched) => {
+    const originalSplit = String.prototype.split;
+    let count = 0;
+    String.prototype.split = function (...args) {
+      if (args[0] === '/' && String(this) === watched) count += 1;
+      return originalSplit.apply(this, args);
+    };
+    try {
+      return { result: await compileSdkBatch(files, opts), count };
+    } finally {
+      String.prototype.split = originalSplit;
+    }
+  };
+  const repeated = 50;
+  const exactControl = (repeats) => [
+    { path: 'sub/target.h', content: 'struct T { int x; };\n' },
+    { path: 'common.h', content: `#include "sub/target.h"\n`.repeat(repeats) + 'struct C { int y; };\n' },
+  ];
+  const exactDup = await slashSplitsOn(exactControl(repeated), 'sub/target.h');
+  const exactOnce = await compileSdkBatch(exactControl(1), opts);
+  assert.equal(exactDup.result.packs[0].sha256, exactOnce.packs[0].sha256);
+  assert.ok(
+    exactDup.count <= 2 + repeated + 5,
+    `exact includes split fallback basename: ${exactDup.count} splits on 'sub/target.h' for ${repeated} repeats, expected <= ${2 + repeated + 5}`
+  );
+
+  const basenameControl = (repeats) => [
+    { path: 'sub/target.h', content: 'struct T { int x; };\n' },
+    { path: 'common.h', content: `#include "target.h"\n`.repeat(repeats) + 'struct C { int y; };\n' },
+  ];
+  const basenameDup = await compileSdkBatch(basenameControl(repeated), opts);
+  assert.equal(basenameDup.packs[0].sha256, exactOnce.packs[0].sha256);
+  // Fallback edge is real even apart from pack bytes: it closes a cycle.
+  const basenameCycle = await compileSdkBatch([
+    { path: 'sub/target.h', content: '#include "common.h"\nstruct T { int x; };\n' },
+    { path: 'common.h', content: '#include "target.h"\n#include "target.h"\nstruct C { int y; };\n' },
+  ], opts);
+  assert.deepEqual(basenameCycle.cyclesDetected, [['sub/target.h', 'common.h']]);
+
+  // Both-files-present collision: top-level target.h is registered first
+  // (so basename 'target.h' -> target.h), yet exact 'sub/target.h' must
+  // win. Basename-wins would close target.h <-> common.h as a cycle; the
+  // inverse include proves that cycle is detectable in this same setup.
+  const collisionFiles = (includePath) => [
+    { path: 'target.h', content: '#include "common.h"\nstruct Top { int t; };\n' },
+    { path: 'sub/target.h', content: 'struct Nested { int n; };\n' },
+    { path: 'common.h', content: `#include "${includePath}"\nstruct C { int y; };\n` },
+  ];
+  const collision = await compileSdkBatch(collisionFiles('sub/target.h'), opts);
+  assert.deepEqual(collision.cyclesDetected, []);
+  const collisionInverse = await compileSdkBatch(collisionFiles('target.h'), opts);
+  assert.deepEqual(collisionInverse.cyclesDetected, [['target.h', 'common.h']]);
+
   // Diagnostic preservation: an unsafe duplicate still throws after a safe include.
   await assert.rejects(
     () => compileSdkBatch([
