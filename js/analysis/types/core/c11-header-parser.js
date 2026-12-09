@@ -1360,7 +1360,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   // definition point, keyed by the def object so the public enum shape is
   // unchanged. See resolveEnumUnderlyingType below.
   const enumUnderlyingSnapshots = new WeakMap();
-  const uncertainTypedefs=new Set(), uncertainTags=new Set(), tagContexts=new Map();
+  const uncertainTypedefs=new Set(), uncertainTags=new Set(), uncertainEnumTags=new Set(), tagContexts=new Map();
   const intrinsicallyUncertainTypedefs = new Set();
   const enumUnderlyingMemo = new Map();
   const primitiveSynonyms=new Map([
@@ -2772,7 +2772,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (underlyingResults.some((result) => result.status === 'ambiguous') || underlyingSigs.size > 1) {
         latest.layoutUnknown = true;
         latest.layoutState = 'partial';
-        uncertainTags.add(name);
+        uncertainEnumTags.add(name);
       } else if (underlyingResults.every((result) => result.status === 'known')) {
         enumUnderlyingSnapshots.set(latest, { ...underlyingResults[0] });
       }
@@ -2781,6 +2781,11 @@ export function parseLocalTypesHeader(source, options = {}) {
   for(const name of uncertainTags)for(const map of [structs,unions,enums]){
     const def=map.get(name);if(def){def.layoutUnknown=true;def.layoutState='partial';}
   }
+  // An uncertain enum representation is not a cross-kind tag collision.
+  for(const name of uncertainEnumTags){
+    const def=enums.get(name);if(def){def.layoutUnknown=true;def.layoutState='partial';}
+  }
+  const enumTagUncertain = ref => uncertainEnumTags.has(ref.name) && (ref.kind==='enum' || (ref.kind==='named' && !typedefs.has(ref.name) && !structs.has(ref.name) && !unions.has(ref.name)));
   const resolvedLayoutCache = new Map();
 
   function resolveTypeSizeAlign(typeRef, visiting = new Set()) {
@@ -2788,7 +2793,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (typeRef.ptrDepth > 0 || typeRef.isFuncPtr) {
       return { size: abi.ptrSize, align: abi.ptrAlign };
     }
-    if ((typeRef.kind==='named'&&uncertainTypedefs.has(typeRef.name))||(['struct','union','enum','named'].includes(typeRef.kind)&&uncertainTags.has(typeRef.name))) return {size:0,align:1,layoutUnknown:true};
+    if ((typeRef.kind==='named'&&uncertainTypedefs.has(typeRef.name))||(['struct','union','enum','named'].includes(typeRef.kind)&&uncertainTags.has(typeRef.name))||enumTagUncertain(typeRef)) return {size:0,align:1,layoutUnknown:true};
     if (typeRef.kind === 'enum') {
       const e = enums.get(typeRef.name);
       return e ? { size: e.size || 4, align: e.align || 4 } : { size: 4, align: 4 };
@@ -2993,7 +2998,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (resolved.status === 'ambiguous') {
       eDef.layoutUnknown = true;
       eDef.layoutState = 'partial';
-      uncertainTags.add(eDef.name);
+      uncertainEnumTags.add(eDef.name);
       return;
     }
     let cur = eDef.underlyingType;
@@ -3033,7 +3038,9 @@ export function parseLocalTypesHeader(source, options = {}) {
     enums,
     typedefs,
     uncertainTypedefs,
-    uncertainTags,
+    uncertainTags: new Set([...uncertainTags, ...uncertainEnumTags]),
+    uncertainTagKinds: uncertainTags,
+    uncertainEnumTags,
     functions,
     objcClasses,
     defines,
@@ -3067,8 +3074,10 @@ export function compileParsedHeaderToIr(parsed, {
     return tid;
   }
 
+  const uncertainTagKinds = parsed.uncertainTagKinds ?? parsed.uncertainTags;
+  const enumTagUncertain = ref => parsed.uncertainEnumTags?.has(ref.name) && (ref.kind==='enum' || (ref.kind==='named' && !parsed.typedefs.has(ref.name) && !parsed.structs.has(ref.name) && !parsed.unions.has(ref.name)));
   for (const [name, s] of parsed.structs.entries()) {
-    if(parsed.uncertainTags?.has(name))continue;
+    if(uncertainTagKinds?.has(name))continue;
     allocTid(`struct:${name}`, name, {
       kind: HEX_KIND.STRUCT,
       bits: (s.size || 0) * 8,
@@ -3078,7 +3087,7 @@ export function compileParsedHeaderToIr(parsed, {
     });
   }
   for (const [name, u] of parsed.unions.entries()) {
-    if(parsed.uncertainTags?.has(name))continue;
+    if(uncertainTagKinds?.has(name))continue;
     allocTid(`union:${name}`, name, {
       kind: HEX_KIND.UNION,
       bits: (u.size || 0) * 8,
@@ -3088,7 +3097,7 @@ export function compileParsedHeaderToIr(parsed, {
     });
   }
   for (const [name, e] of parsed.enums.entries()) {
-    if(parsed.uncertainTags?.has(name))continue;
+    if(uncertainTagKinds?.has(name)||parsed.uncertainEnumTags?.has(name))continue;
     const eSize = e.size || 4;
     const eSigned = e.signed !== undefined ? e.signed : true;
     const eTilId = e.underlyingTilId || (
@@ -3125,7 +3134,7 @@ export function compileParsedHeaderToIr(parsed, {
   }
 
   function directUncertain(ref){
-    return !!ref && ((ref.kind==='named'&&parsed.uncertainTypedefs?.has(ref.name))||(['struct','union','enum','named'].includes(ref.kind)&&parsed.uncertainTags?.has(ref.name)));
+    return !!ref && ((ref.kind==='named'&&parsed.uncertainTypedefs?.has(ref.name))||(['struct','union','enum','named'].includes(ref.kind)&&uncertainTagKinds?.has(ref.name))||enumTagUncertain(ref));
   }
   const uncertaintyCache=new Map();
   function byValueUncertain(ref){

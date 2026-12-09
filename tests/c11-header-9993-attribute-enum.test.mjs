@@ -434,3 +434,17 @@ test('PR #9993 repeated enums sharing a large conditional alias history remain r
   assert.equal(parsed.enums.size, 50);
   for (const e of parsed.enums.values()) { assert.equal(e.layoutUnknown, undefined); assert.equal(e.size, 1); }
 });
+
+test('PR #9993 enum representation uncertainty does not poison independent composite tags', () => {
+  for (const kind of ['struct', 'union']) {
+    const a = '#include "config.h"\n#ifdef X\ntypedef unsigned char B;\n#else\ntypedef unsigned short B;\n#endif\nenum T : B { A = 1 };\nenum T bad(void);';
+    const b = kind+' T { int a; };\n'+kind+' T good(void);\nstruct Container { '+kind+' T value; };';
+    const options = {sourceUnitScopes:[{startLine:1,scopeId:0},{startLine:9,scopeId:1}],unitIncludedBy:[new Set([0]),new Set([1])]};
+    const ir = compileParsedHeaderToIr(parseLocalTypesHeader(a+'\n'+b, options));
+    assert.equal(ir.functions.some(x=>x.name==='bad'),false);
+    assert.equal(ir.functions.some(x=>x.name==='good'),true);
+    assert.equal(ir.structLayouts.find(x=>x.name==='Container')?.totalSize,4);
+    const coVisible = compileParsedHeaderToIr(parseLocalTypesHeader(a+'\n'+b));
+    assert.equal(coVisible.functions.some(x=>x.name==='good'),false);
+  }
+});
