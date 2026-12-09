@@ -1618,6 +1618,93 @@ void test_sdiv_udiv_does_not_narrow_wider_read_operand() {
   }
 }
 
+void test_integer_fp_conversion_preserves_shared_carrier_width() {
+  using namespace hex::decompiler::ir;
+  TypeEnv env;
+  env.reset();
+  const IrOp conversions[] = {OP_FP_SCVTF, OP_FP_UCVTF};
+  for (const IrOp conversion : conversions) {
+    for (const uint32_t input_width : {32u, 64u}) {
+      SsaHarness h;
+      IrInst insts[4]{};
+      for (auto& in : insts) { in.src0 = kNoVal; in.src1 = kNoVal; in.src2 = kNoVal; }
+      insts[0].op = OP_CALL;
+      insts[0].width = 64u;
+      insts[0].reg_class = REG_CLASS_GP;
+      insts[1].op = OP_CONST;
+      insts[1].width = 32u;
+      insts[1].imm = 100u;
+      insts[1].reg_class = REG_CLASS_GP;
+      insts[2].op = conversion == OP_FP_SCVTF ? OP_SDIV : OP_UDIV;
+      insts[2].width = 32u;
+      insts[2].src0 = 1u;
+      insts[2].src1 = 0u;
+      insts[2].reg_class = REG_CLASS_GP;
+      insts[3].op = conversion;
+      insts[3].width = 32u;
+      insts[3].imm = input_width;
+      insts[3].src0 = 0u;
+      insts[3].reg_class = REG_CLASS_VEC;
+      SsaFunction fn{};
+      fn.insts = insts;
+      fn.num_insts = 4u;
+      fn.num_blocks = 1u;
+      IrTypeMap map{};
+      assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+      const TypeKind kind = conversion == OP_FP_SCVTF ? TypeKind::INT_N : TypeKind::UINT_N;
+      assert(is_kind(map, 0u, kind, input_width));
+      assert(is_kind(map, 2u, kind, 32u));
+      assert(is_kind(map, 3u, TypeKind::FLOAT, 32u));
+      ++g_checks;
+    }
+  }
+}
+
+void test_right_shift_does_not_narrow_shared_address() {
+  using namespace hex::decompiler::ir;
+  TypeEnv env;
+  env.reset();
+  const IrOp shifts[] = {OP_ASR, OP_LSR};
+  for (const IrOp shift : shifts) {
+    for (const bool address_use : {false, true}) {
+      SsaHarness h;
+      IrInst insts[4]{};
+      for (auto& in : insts) { in.src0 = kNoVal; in.src1 = kNoVal; in.src2 = kNoVal; }
+      insts[0].op = OP_CALL;
+      insts[0].width = 64u;
+      insts[0].reg_class = REG_CLASS_GP;
+      insts[1].op = OP_CONST;
+      insts[1].width = 32u;
+      insts[1].imm = 1u;
+      insts[1].reg_class = REG_CLASS_GP;
+      insts[2].op = shift;
+      insts[2].width = 32u;
+      insts[2].src0 = 0u;
+      insts[2].src1 = 1u;
+      insts[2].reg_class = REG_CLASS_GP;
+      insts[3].op = OP_MEM_LOAD;
+      insts[3].width = 32u;
+      insts[3].mem_bytes = 4u;
+      insts[3].src0 = 0u;
+      insts[3].reg_class = REG_CLASS_GP;
+      SsaFunction fn{};
+      fn.insts = insts;
+      fn.num_insts = address_use ? 4u : 3u;
+      fn.num_blocks = 1u;
+      IrTypeMap map{};
+      assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+      const TypeKind kind = shift == OP_ASR ? TypeKind::INT_N : TypeKind::UINT_N;
+      if (address_use) {
+        assert(map.type_of(0u).kind == TypeKind::PTR);
+      } else {
+        assert(is_kind(map, 0u, kind, 32u));
+      }
+      assert(is_kind(map, 2u, kind, 32u));
+      ++g_checks;
+    }
+  }
+}
+
 void test_invalid_and_empty() {
   TypeEnv env;
   env.reset();
@@ -1655,6 +1742,8 @@ int main(void) {
   test_interned_types_grow_beyond_value_count();
   test_aliased_result_and_scratch_arena_compaction();
   test_sdiv_udiv_does_not_narrow_wider_read_operand();
+  test_integer_fp_conversion_preserves_shared_carrier_width();
+  test_right_shift_does_not_narrow_shared_address();
   test_invalid_and_empty();
   printf("test_ir_ssa_types_native: ALL PASS (%u checks)\n", g_checks);
   return 0;

@@ -251,6 +251,8 @@ struct SsaSolverCtx {
       const IrInst& u = fn->insts[use_ids[i]];
       switch (u.op) {
         case OP_ZEXT: case OP_SEXT:
+        case OP_FP_SCVTF: case OP_FP_UCVTF:
+          // The source width is imm, not the floating-point result width.
           if (u.imm > bits) return true;
           break;
         case OP_PHI:
@@ -806,14 +808,20 @@ struct SsaSolverCtx {
       case OP_ASR: {
         const IrType sty = IrType::int_n(ins.width);
         constrain(dst, sty, TypeSource::INFERRED);
-        constrain(a0, sty, TypeSource::INFERRED);
+        if (valid_val(a0) &&
+            (ins.width >= fn->insts[a0].width || !value_read_wider(a0, ins.width))) {
+          constrain(a0, sty, TypeSource::INFERRED);
+        }
         break;
       }
 
       case OP_LSR: {
         const IrType uty = IrType::uint_n(ins.width);
         constrain(dst, uty, TypeSource::INFERRED);
-        constrain(a0, uty, TypeSource::INFERRED);
+        if (valid_val(a0) &&
+            (ins.width >= fn->insts[a0].width || !value_read_wider(a0, ins.width))) {
+          constrain(a0, uty, TypeSource::INFERRED);
+        }
         break;
       }
 
