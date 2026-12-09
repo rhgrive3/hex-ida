@@ -277,6 +277,28 @@ export function fetchMainCheckHistory(repo, { api = ghApiJson, requiredWorkflows
       if (reads >= HISTORY_JOB_READS_PER_WORKFLOW) break;
       reads += 1;
       const jobs = readAttemptJobs(repo, run, api);
+      // Partial reruns omit jobs that were not rerun (e.g. successful sync
+      // followed by a failed publisher). Read the same run's earlier attempts
+      // only for missing required job names; never replace newer evidence.
+      const missing = new Set(checks.filter(name => !jobs.some(job => job.name === name)));
+      let attempt = run.run_attempt - 1;
+      // Empty latest attempts may be startup failures; retain that verdict.
+      if (jobs.length > 0) {
+        while (missing.size && attempt >= 1 && reads < HISTORY_JOB_READS_PER_WORKFLOW) {
+          reads += 1;
+          const previous = readAttemptJobs(repo, { ...run, run_attempt: attempt }, api);
+          for (const name of [...missing]) {
+            const found = previous.filter(job => job.name === name);
+            if (found.length) {
+              jobs.push(...found);
+              missing.delete(name);
+            }
+          }
+          attempt -= 1;
+        }
+        // A budget-exhausted history cannot fall through to an older push.
+        if (missing.size && attempt >= 1) break;
+      }
       jobsByRunId.set(run.id, jobs);
       const resolved = resolveMainCheckHistory({ workflow, checks, runs, jobsByRunId });
       if (resolved.every((row) => row.conclusion !== 'unknown')) break;
