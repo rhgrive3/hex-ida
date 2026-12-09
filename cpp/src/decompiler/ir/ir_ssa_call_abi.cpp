@@ -22,12 +22,6 @@ uint32_t snapshot_value(const SsaCallRegSnapshot* snap, hex::abi::RegRef reg) {
   return kNoVal;
 }
 
-struct SpLoadEntry {
-  uint32_t inst_id;
-  int64_t lo;
-  int64_t hi;
-};
-
 struct SpStoreEntry {
   uint32_t inst_id;
   int64_t lo;
@@ -78,30 +72,6 @@ uint32_t upper_bound_sp_lo(const Entry* arr, uint32_t n, int64_t key_lo) {
     const uint32_t mid = lo + ((hi - lo) >> 1u);
     if (arr[mid].lo <= key_lo) lo = mid + 1u;
     else hi = mid;
-  }
-  return lo;
-}
-
-template <typename Entry>
-uint32_t lower_bound_sp_lo(const Entry* arr, uint32_t n, int64_t key_lo) {
-  uint32_t lo = 0u, hi = n;
-  while (lo < hi) {
-    const uint32_t mid = lo + ((hi - lo) >> 1u);
-    if (arr[mid].lo < key_lo) lo = mid + 1u;
-    else hi = mid;
-  }
-  return lo;
-}
-
-uint32_t lower_bound_sp_lo_hi(const SpLoadEntry* arr, uint32_t n, int64_t key_lo, int64_t key_hi) {
-  uint32_t lo = 0u, hi = n;
-  while (lo < hi) {
-    const uint32_t mid = lo + ((hi - lo) >> 1u);
-    if (arr[mid].lo < key_lo || (arr[mid].lo == key_lo && arr[mid].hi < key_hi)) {
-      lo = mid + 1u;
-    } else {
-      hi = mid;
-    }
   }
   return lo;
 }
@@ -202,9 +172,6 @@ struct CallAbiScratch {
   MemSsaScratch ms_kill;
   WalkScratch walk;
   CleanWalkScratch clean_walk;
-  SpLoadEntry* sp_loads = nullptr;
-  int64_t* sp_loads_prefix_max_hi = nullptr;
-  uint32_t num_sp_loads = 0u;
   SpStoreEntry* sp_stores = nullptr;
   int64_t* sp_stores_prefix_max_hi = nullptr;
   uint32_t num_sp_stores = 0u;
@@ -212,7 +179,6 @@ struct CallAbiScratch {
   int64_t sp_stores_max_hi = 0LL;
   uint8_t sp_stores_has_overflow = 0u;
   uint8_t* store_no_other_killer = nullptr;
-  uint32_t* store_load_hint = nullptr;
   uint32_t* frame_record_stores = nullptr;
   uint32_t num_frame_record_stores = 0u;
   MemChainTable mem_chains;
@@ -220,7 +186,6 @@ struct CallAbiScratch {
   uint32_t reach_memo_mask = 0u;
   const SsaCallRegSnapshot** call_snap_by_inst = nullptr;
   uint8_t* saved_store_flags = nullptr;
-  uint32_t* saved_store_slots = nullptr;
   uint8_t* can_reach_return = nullptr;
   SsaCallAbiWorkStats* work = nullptr;
 };
@@ -302,13 +267,13 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
     return false;
   }
 
-  uint32_t load_cnt = 0u;
   uint32_t store_cnt = 0u;
   uint32_t frame_store_cnt = 0u;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (!ins.dead && ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
-      if ((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u &&
+      if ((ins.mem_flags & (IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD)) ==
+              (IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD) &&
           out->sp_table.is_derived(ins.src0)) {
         ++frame_store_cnt;
       }
@@ -322,45 +287,22 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
         }
       }
     }
-    // A machine reload proves the caller reads the slot after the call even
-    // when the loaded value is unused in IR (e.g. a restore into x20). Only
-    // the saved-value proof uses dead reloads, with a stricter path check.
-    if (ins.dead && ins.op != OP_MEM_LOAD) continue;
-    if (fn.cfg.reachable_mask && ins.block < fn.num_blocks && !fn.cfg.reachable_mask[ins.block]) {
-      continue;
-    }
-    if (ins.op != OP_MEM_LOAD && ins.op != OP_ATOMIC_LOAD &&
-        !(ins.op == OP_NEON_INTRINSIC && ins.subop == 0xFDu)) {
-      continue;
-    }
-    if ((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u) continue;
-    if (ins.mem_bytes == 0u || ins.mem_token >= fn.num_insts) continue;
-    if (!out->sp_table.has_offset(ins.src0)) continue;
-    int64_t rlo = out->sp_table.offset_of(ins.src0);
-    if (ins.op == OP_ATOMIC_LOAD && ins.src1 != kNoVal) {
-      if (__builtin_add_overflow(rlo, static_cast<int64_t>(ins.imm), &rlo)) continue;
-    }
-    int64_t rhi = 0LL;
-    if (__builtin_add_overflow(rlo, static_cast<int64_t>(ins.mem_bytes), &rhi)) continue;
-    ++load_cnt;
   }
 
-  out->sp_loads = arena.alloc<SpLoadEntry>(load_cnt > 0u ? load_cnt : 1u);
-  out->sp_loads_prefix_max_hi = arena.alloc<int64_t>(load_cnt > 0u ? load_cnt : 1u);
   out->sp_stores = arena.alloc<SpStoreEntry>(store_cnt > 0u ? store_cnt : 1u);
   out->sp_stores_prefix_max_hi = arena.alloc<int64_t>(store_cnt > 0u ? store_cnt : 1u);
   out->frame_record_stores = arena.alloc<uint32_t>(frame_store_cnt > 0u ? frame_store_cnt : 1u);
-  if (!out->sp_loads || !out->sp_loads_prefix_max_hi || !out->sp_stores ||
+  if (!out->sp_stores ||
       !out->sp_stores_prefix_max_hi || !out->frame_record_stores) {
     return false;
   }
-  out->num_sp_loads = 0u;
   out->num_sp_stores = 0u;
   out->num_frame_record_stores = 0u;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (!ins.dead && ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
-      if ((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u &&
+      if ((ins.mem_flags & (IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD)) ==
+              (IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD) &&
           out->sp_table.is_derived(ins.src0)) {
         out->frame_record_stores[out->num_frame_record_stores++] = i;
       }
@@ -372,35 +314,6 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
         }
       }
     }
-    // A machine reload proves the caller reads the slot after the call even
-    // when the loaded value is unused in IR (e.g. a restore into x20). Only
-    // the saved-value proof uses dead reloads, with a stricter path check.
-    if (ins.dead && ins.op != OP_MEM_LOAD) continue;
-    if (fn.cfg.reachable_mask && ins.block < fn.num_blocks && !fn.cfg.reachable_mask[ins.block]) {
-      continue;
-    }
-    if (ins.op != OP_MEM_LOAD && ins.op != OP_ATOMIC_LOAD &&
-        !(ins.op == OP_NEON_INTRINSIC && ins.subop == 0xFDu)) {
-      continue;
-    }
-    if ((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u) continue;
-    if (ins.mem_bytes == 0u || ins.mem_token >= fn.num_insts) continue;
-    if (!out->sp_table.has_offset(ins.src0)) continue;
-    int64_t rlo = out->sp_table.offset_of(ins.src0);
-    if (ins.op == OP_ATOMIC_LOAD && ins.src1 != kNoVal) {
-      if (__builtin_add_overflow(rlo, static_cast<int64_t>(ins.imm), &rlo)) continue;
-    }
-    int64_t rhi = 0LL;
-    if (__builtin_add_overflow(rlo, static_cast<int64_t>(ins.mem_bytes), &rhi)) continue;
-    out->sp_loads[out->num_sp_loads++] = SpLoadEntry{i, rlo, rhi};
-  }
-
-  sort_sp_entries(out->sp_loads, out->num_sp_loads);
-  for (uint32_t i = 0u; i < out->num_sp_loads; ++i) {
-    const int64_t hi = out->sp_loads[i].hi;
-    out->sp_loads_prefix_max_hi[i] =
-        (i == 0u || hi > out->sp_loads_prefix_max_hi[i - 1u]) ? hi
-                                                              : out->sp_loads_prefix_max_hi[i - 1u];
   }
 
   sort_sp_entries(out->sp_stores, out->num_sp_stores);
@@ -427,11 +340,6 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
         }
       }
       out->store_no_other_killer = no_killer;
-    }
-    uint32_t* load_hint = arena.alloc<uint32_t>(fn.num_insts);
-    if (load_hint) {
-      for (uint32_t i = 0u; i < fn.num_insts; ++i) load_hint[i] = kNoVal;
-      out->store_load_hint = load_hint;
     }
   }
 
@@ -646,127 +554,6 @@ bool stores_caller_stack_arg(const SsaFunction& fn, const IrInst& ins,
 
 // Returns true iff val is a compile-time constant zero (scalar 0 / XZR / WZR or
 // SIMD `movi vN, #0`), tracing through at most 16 OP_COPY hops.
-
-// Architectural slot of the single callee-saved register whose entry value
-// the store writes, or kNoVal when the value has no single such root.
-uint32_t saved_value_reg_slot(const SsaFunction& fn, const IrInst& ins, MemSsaScratch& ms) {
-  const uint32_t root = ins.src1;
-  const uint32_t ni = fn.num_insts;
-  if (root == kNoVal || root >= ni) return kNoVal;
-  if (!ms.stamp || !ms.worklist || ms.cap < ni) return kNoVal;
-  const uint32_t st = ms.next_stamp();
-  uint32_t sp = 0u;
-  uint32_t found = kNoVal;
-  ms.stamp[root] = st;
-  ms.worklist[sp++] = root;
-  while (sp > 0u) {
-    const uint32_t id = ms.worklist[--sp];
-    const IrInst& v = fn.insts[id];
-    if (v.op == OP_CALLEE_SAVED) {
-      if (found != kNoVal && found != v.slot) return kNoVal;
-      found = v.slot;
-    } else if (v.op == OP_COPY && v.src0 < ni) {
-      if (ms.stamp[v.src0] != st) {
-        ms.stamp[v.src0] = st;
-        ms.worklist[sp++] = v.src0;
-      }
-    } else if (v.op == OP_PHI && fn.phi_args && v.phi_cnt > 0u &&
-               v.phi_off <= fn.num_phi_args && v.phi_cnt <= fn.num_phi_args - v.phi_off) {
-      for (uint32_t k = 0u; k < v.phi_cnt; ++k) {
-        const uint32_t pv = fn.phi_args[v.phi_off + k].val;
-        if (pv < ni && ms.stamp[pv] != st) {
-          ms.stamp[pv] = st;
-          ms.worklist[sp++] = pv;
-        }
-      }
-    } else {
-      return kNoVal;
-    }
-  }
-  return found;
-}
-
-// Architectural destination slot of a stack reload, decoded from the
-// machine instruction. A pair load picks the half by lift order.
-uint32_t sp_load_dest_slot(const SsaFunction& fn, const SpLoadEntry& rd) {
-  const IrInst& ins = fn.insts[rd.inst_id];
-  if (!fn.dec || ins.pc < fn.base_addr) return kNoVal;
-  const uint64_t diff = ins.pc - fn.base_addr;
-  if ((diff & 3ULL) != 0ULL || (diff >> 2u) >= fn.word_count) return kNoVal;
-  const DecInsn& d = fn.dec[diff >> 2u];
-  uint8_t reg = 0u;
-  if (d.kind == DEC_MEM_LOAD) {
-    reg = d.rd;
-  } else if (d.kind == DEC_LDP) {
-    // The lifter emits the Rt load first and the Rt2 load right after it,
-    // at the same pc; dead halves stay in place, so adjacency is reliable.
-    const auto same_pair = [&](uint32_t id) -> bool {
-      return id < fn.num_insts && fn.insts[id].op == OP_MEM_LOAD && fn.insts[id].pc == ins.pc;
-    };
-    const bool prev = rd.inst_id > 0u && same_pair(rd.inst_id - 1u);
-    const bool next = same_pair(rd.inst_id + 1u);
-    if (prev == next) return kNoVal;
-    reg = next ? d.rd : d.rm;
-  } else {
-    return kNoVal;
-  }
-  return ((d.flags & DEC_FLAG_FP_SIMD) != 0u) ? reg_slot_vec(reg) : reg_slot_gp(reg);
-}
-
-// Existential clean-path proof for a reload that is dead in IR: some
-// memory-SSA path from the reload's token reaches the call without a store
-// that covers the range. Unlike memory_store_may_reach_fast, dead writers
-// (e.g. stores removed because only this dead reload read them) block the
-// path instead of being assumed to reach, so a removed write cannot fake the
-// proof. Dead memory PHIs and COPYs write nothing and are traversed.
-template <typename ResolveOffset>
-bool dead_reload_reads_call_memory(const SsaFunction& fn, uint32_t token, uint32_t call_id,
-                                   int64_t lo, int64_t hi, ResolveOffset&& resolve_offset,
-                                   MemSsaScratch& ms) {
-  const uint32_t ni = fn.num_insts;
-  if (token >= ni || call_id >= ni) return false;
-  if (!ms.stamp || !ms.worklist || ms.cap < ni) return false;
-  const uint32_t st = ms.next_stamp();
-  uint32_t np = 0u;
-  ms.stamp[token] = st;
-  ms.worklist[np++] = token;
-  auto push = [&](uint32_t next) {
-    if (next < ni && ms.stamp[next] != st) {
-      ms.stamp[next] = st;
-      ms.worklist[np++] = next;
-    }
-  };
-  while (np != 0u) {
-    const uint32_t id = ms.worklist[--np];
-    if (id == call_id) return true;
-    const IrInst& ins = fn.insts[id];
-    // A dead PHI or COPY only merges or forwards tokens and writes nothing;
-    // any other dead node may be a removed write and ends the path.
-    if (ins.dead && ins.op != OP_PHI && ins.op != OP_COPY) continue;
-    if (ins.op == OP_COPY) {
-      push(ins.src0);
-    } else if (ins.op == OP_PHI) {
-      if (!fn.phi_args || ins.phi_cnt == 0u || ins.phi_off > fn.num_phi_args ||
-          ins.phi_cnt > fn.num_phi_args - ins.phi_off) {
-        continue;
-      }
-      for (uint32_t k = 0u; k < ins.phi_cnt; ++k) push(fn.phi_args[ins.phi_off + k].val);
-    } else {
-      // Same traversal as memory_store_may_reach_fast: only a resolved store
-      // that covers the range ends the path.
-      if (ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
-        int64_t start = 0LL, end = 0LL;
-        if (resolve_offset(ins.src0, &start) && start <= lo &&
-            !__builtin_add_overflow(start, static_cast<int64_t>(ins.mem_bytes), &end) &&
-            end >= hi) {
-          continue;
-        }
-      }
-      push(ins.mem_token);
-    }
-  }
-  return false;
-}
 
 inline uint32_t hash_reach_memo_key(uint32_t token, uint32_t target, int64_t lo, int64_t hi,
                                     int64_t sp_off, uint8_t mode) {
@@ -1070,11 +857,6 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
   auto sp_rel_lambda = [&](uint32_t addr, int64_t* out_off) -> bool {
     return scratch.sp_table.relative_offset(fn.insts, addr, snap->sp, out_off);
   };
-  auto entry_sp_lambda = [&](uint32_t addr, int64_t* out_off) -> bool {
-    if (!scratch.sp_table.has_offset(addr)) return false;
-    if (out_off) *out_off = scratch.sp_table.offset_of(addr);
-    return true;
-  };
   auto may_reach_sp_rel = [&](uint32_t token, uint32_t target, int64_t q_lo, int64_t q_hi,
                               uint32_t sole_store = kNoVal) -> bool {
     int64_t abs_lo = 0LL, abs_hi = 0LL;
@@ -1092,12 +874,6 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
     return memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args, token, target,
                                        q_lo, q_hi, sp_rel_lambda, scratch.ms_kill);
   };
-  auto may_reach_entry_sp = [&](uint32_t token, uint32_t target, int64_t e_lo, int64_t e_hi,
-                                uint32_t sole_store = kNoVal) -> bool {
-    return memory_store_may_reach_indexed(fn, token, target, e_lo, e_hi, false, 0LL, scratch,
-                                          sole_store);
-  };
-
   // C1-3a: On a returning non-tail call, find the lowest SP-relative offset of a
   // live, epilogue-restored frame record (x29/x30, IR_MEM_FRAME_RECORD | IR_MEM_CALLEE_SPILL)
   // reaching the call:
@@ -1135,29 +911,6 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       }
     }
   }
-  // Under non-Darwin AAPCS64, outgoing stack arguments start at [sp, #0] (NSAA=SP)
-  // and occupy a contiguous callee-clobberable prefix [sp, #0..K). A live post-call
-  // reload of [sp, #lo..hi) (lo >= 0) proves that slot is caller-owned, bounding K <= lo.
-  if (returning_call && variant == hex::abi::Arm64AbiVariant::AAPCS64 &&
-      snap_has_off && !scratch.sp_stores_has_overflow && scratch.num_sp_loads > 0u) {
-    const uint32_t start_li =
-        lower_bound_sp_lo(scratch.sp_loads, scratch.num_sp_loads, snap_sp_off);
-    for (uint32_t li = start_li; li < scratch.num_sp_loads; ++li) {
-      const SpLoadEntry& rd = scratch.sp_loads[li];
-      int64_t rel_lo = 0LL;
-      if (__builtin_sub_overflow(rd.lo, snap_sp_off, &rel_lo) || rel_lo < 0LL) continue;
-      if (has_returning_frame_record && rel_lo >= returning_frame_record_off) break;
-      const IrInst& r_ins = fn.insts[rd.inst_id];
-      if (r_ins.dead || r_ins.mem_token >= ni) continue;
-      if (may_reach_entry_sp(r_ins.mem_token, call_inst_id, rd.lo, rd.hi)) {
-        has_returning_frame_record = true;
-        returning_frame_record_off = rel_lo;
-        if (rel_lo == 0LL) returning_frame_record_at_sp0 = true;
-        break;
-      }
-    }
-  }
-
   const bool darwin_cold_noreturn =
       (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
        variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) &&
@@ -1219,112 +972,12 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                scratch.store_no_other_killer[id] != 0u);
           const uint32_t sole_for_store = full_slot_no_other_killer ? id : kNoVal;
           if (may_reach_sp_rel(call.mem_token, id, (off < 0LL) ? 0LL : off, end, sole_for_store)) {
-            // A saved callee-saved value is not automatically an outgoing
-            // argument. AAPCS64 lets a callee overwrite its stack arguments,
-            // so a slot the caller reloads in full after the call cannot be one.
-            // Saved values need that full reload; locals keep the overlap rule.
-            const uint32_t saved_slot =
-                saved_value ? (scratch.saved_store_slots
-                                   ? scratch.saved_store_slots[id]
-                                   : saved_value_reg_slot(fn, v, scratch.ms_kill))
-                            : kNoVal;
-
-            // Distinguish caller-owned slots from outgoing args.
-            bool proven_local = false;
-            int64_t entry_lo = 0LL, entry_hi = 0LL;
-            if (scratch.sp_table.has_offset(v.src0)) {
-              entry_lo = scratch.sp_table.offset_of(v.src0);
-              if (!__builtin_add_overflow(entry_lo, static_cast<int64_t>(v.mem_bytes), &entry_hi) &&
-                  entry_hi <= 0LL) {
-                const bool exact_store_already_reached =
-                    sp_rel_no_sub_ovf && off >= 0LL &&
-                    (entry_lo == snap_sp_off + off) && (entry_hi == snap_sp_off + end);
-                const bool has_no_other_killer =
-                    (scratch.store_no_other_killer && scratch.store_no_other_killer[id] != 0u);
-                // A pointer argument may alias an outgoing stack argument at
-                // the same address. Without a prototype it is not proof of locality.
-                // (L-after): caller reloads overlapping bytes after the call cleanly.
-                auto check_reload_entry = [&](const SpLoadEntry& rd) -> bool {
-                  if (scratch.work) ++scratch.work->reload_candidates;
-                  if (rd.hi <= entry_lo || rd.lo >= entry_hi) return false;
-                  // A saved value needs an exact restore-shaped reload of the
-                  // slot, not the frame record or a wider/narrower read.
-                  if (saved_value &&
-                      (saved_slot == kNoVal || rd.lo != entry_lo || rd.hi != entry_hi ||
-                       (fn.insts[rd.inst_id].mem_flags & IR_MEM_FRAME_RECORD) != 0u ||
-                       sp_load_dest_slot(fn, rd) != saved_slot)) {
-                    return false;
-                  }
-                  const int64_t ov_lo = (rd.lo > entry_lo) ? rd.lo : entry_lo;
-                  const int64_t ov_hi = (rd.hi < entry_hi) ? rd.hi : entry_hi;
-                  const IrInst& r_ins = fn.insts[rd.inst_id];
-                  if (r_ins.mem_token >= ni) return false;
-                  if (r_ins.dead &&
-                      (!saved_value ||
-                       !dead_reload_reads_call_memory(fn, r_ins.mem_token, call_inst_id, ov_lo,
-                                                      ov_hi, entry_sp_lambda, scratch.ms_kill))) {
-                    return false;
-                  }
-                  const bool full_ov = (ov_lo == entry_lo && ov_hi == entry_hi);
-                  const uint32_t sole_ov = (full_ov && has_no_other_killer) ? id : kNoVal;
-                  const bool store_reaches_call =
-                      (full_ov && exact_store_already_reached) ||
-                      may_reach_entry_sp(call.mem_token, id, ov_lo, ov_hi, sole_ov);
-                  return store_reaches_call &&
-                         may_reach_entry_sp(r_ins.mem_token, call_inst_id, ov_lo, ov_hi, sole_ov);
-                };
-
-                if (!proven_local && scratch.num_sp_loads > 0u) {
-                  if (saved_value) {
-                    if (saved_slot != kNoVal) {
-                      uint32_t li = (scratch.store_load_hint && scratch.store_load_hint[id] != kNoVal)
-                                        ? scratch.store_load_hint[id]
-                                        : lower_bound_sp_lo_hi(scratch.sp_loads,
-                                                               scratch.num_sp_loads, entry_lo,
-                                                               entry_hi);
-                      if (scratch.store_load_hint && scratch.store_load_hint[id] == kNoVal) {
-                        scratch.store_load_hint[id] = li;
-                      }
-                      while (li < scratch.num_sp_loads &&
-                             scratch.sp_loads[li].lo == entry_lo &&
-                             scratch.sp_loads[li].hi == entry_hi) {
-                        if (check_reload_entry(scratch.sp_loads[li])) {
-                          proven_local = true;
-                          break;
-                        }
-                        ++li;
-                      }
-                    }
-                  } else {
-                    uint32_t end_idx =
-                        (scratch.store_load_hint && scratch.store_load_hint[id] != kNoVal)
-                            ? scratch.store_load_hint[id]
-                            : lower_bound_sp_lo(scratch.sp_loads, scratch.num_sp_loads, entry_hi);
-                    if (scratch.store_load_hint && scratch.store_load_hint[id] == kNoVal) {
-                      scratch.store_load_hint[id] = end_idx;
-                    }
-                    for (uint32_t li = end_idx; li > 0u; --li) {
-                      if (scratch.sp_loads_prefix_max_hi[li - 1u] <= entry_lo) break;
-                      if (check_reload_entry(scratch.sp_loads[li - 1u])) {
-                        proven_local = true;
-                        break;
-                      }
-                    }
-                  }
-                }
-                // A reload on another (warm) path does not prove that this
-                // call cannot consume the same saved words as stack arguments.
-              }
-            }
-            // Only stores proven to be callee-saved spills (filtered out by
-            // is_stack_store) or proven caller-local by a post-call reload
-            // may be excluded. Zero-initialization paired with passing a stack
-            // pointer does NOT rule out stack/variadic arguments (e.g. Darwin
-            // `str xzr, [sp]; mov x0, sp; bl consume`), and unwritten
-            // [sp, #0..7] does NOT rule out padded stack arguments.
-            if (!proven_local) {
-              return true;
-            }
+            // A later reload does not establish that the opaque callee
+            // could not read these bytes as stack arguments. It may read
+            // them without modifying them, or modify them before the reload.
+            // Only the existing independently classified spills and actual
+            // frame-record boundary may exclude a reaching store here.
+            return true;
           }
         }
       }
@@ -1956,11 +1609,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   scratch.saved_store_flags =
       hex::arena_alloc_zeroed<uint8_t>(out_arena, fn.num_insts > 0u ? fn.num_insts : 1u);
   if (!scratch.saved_store_flags) return HEX_ERR_OOM;
-  scratch.saved_store_slots =
-      out_arena.alloc<uint32_t>(fn.num_insts > 0u ? fn.num_insts : 1u);
-  if (scratch.saved_store_slots) {
-    for (uint32_t i = 0u; i < fn.num_insts; ++i) scratch.saved_store_slots[i] = kNoVal;
-  }
 
   bool has_stack_store = false;
   bool has_saved_stack_store = false;
@@ -1980,9 +1628,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (stores_saved_value(fn, ins, scratch.ms)) {
         scratch.saved_store_flags[i] = 1u;
         has_saved_stack_store = true;
-        if (scratch.saved_store_slots) {
-          scratch.saved_store_slots[i] = saved_value_reg_slot(fn, ins, scratch.ms);
-        }
       }
     }
   }

@@ -1276,10 +1276,8 @@ static void test_callee_saved_spill_marking() {
     build_unproto(b, prog, 7u, true);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL) == 0u);
-    // Not a proven spill, but the full reload of [sp, #0] after the call
-    // proves the slot is not an outgoing argument: AAPCS64 callees may
-    // overwrite their stack arguments, so the caller could not reload x19.
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    // Not a proven spill; a read-only callee may consume the slot.
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 2d. Counterexample: data-read of spill slot -> NOT callee spill.
@@ -1314,9 +1312,8 @@ static void test_callee_saved_spill_marking() {
     build_unproto(b, prog, 7u, true);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL) == 0u);
-    // The slot escapes as a pointer argument (x0), so it is not a spill; the
-    // full reload after the call still proves it is not a stack argument.
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    // Passing the address and reloading do not exclude a stack argument.
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 2f. Counterexample: loop memory cycle with store overwriting spill slot -> NOT callee spill.
@@ -1451,7 +1448,7 @@ static void test_darwin_opaque_sparse_vararg_stack_store() {
 }
 
 static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
-  // 1. L-after: full x0..x7 prefix, local at [sp, #0] stored before call and reloaded after call -> safe!
+  // Full register prefix and a reaching stack store remain ambiguous even after reload.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),         // 0
@@ -1466,7 +1463,17 @@ static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
     };
     Built b;
     build_unproto(b, prog, 15u, true);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    // An authoritative eight-register signature does establish that
+    // the callee has no ninth integer parameter on the stack.
+    TypeDesc args[8]{};
+    for (auto& arg : args) arg = t_int("uint64_t", 64u);
+    ProtoEntry entry{bl_target(11u, 16), make_proto(args, 8u)};
+    ProtoTable pt{&entry, 1u, 0u};
+    Built known;
+    build(known, prog, 15u, true, Arm64AbiVariant::AAPCS64, &pt);
+    CHECK(known.table.count == 1u && known.table.sites[0].has_proto &&
+          !known.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 2. An opaque call can consume the same bytes both via x7 and on the stack.
@@ -2295,10 +2302,9 @@ static void test_trailing_nonreturn_clobber_phi_trimming() {
   }
 }
 
-// A saved register whose entry value is also read (Swift x20 context) is not a
-// proven spill, but a full reload of its slot after the call still proves the
-// slot is not an outgoing stack argument (AAPCS64: callees may overwrite them).
-static void test_saved_value_reloaded_after_call_is_not_stack_arg() {
+// A saved register with other real uses is not an independently proven spill;
+// an opaque callee can read that slot without changing it.
+static void test_saved_value_reload_is_not_proof_of_locality() {
   const uint32_t ldr_x20_x20 = 0xF9400000u | (20u << 5u) | 20u;  // ldr x20, [x20]
   {
     const uint32_t prog[] = {
@@ -2313,7 +2319,7 @@ static void test_saved_value_reloaded_after_call_is_not_stack_arg() {
     };
     Built b;
     build_unproto(b, prog, 8u, true);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
   // Counterexample: the saved x20 slot at [sp, #0] is never reloaded.
   {
@@ -5433,7 +5439,7 @@ static void test_track_b_f02_f03_f04_regressions() {
     CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
-  // F-02 Positive: ordinary store at [sp, #8] reloaded live after the call (L-after) -> safe!
+  // A live reload at SP+8 does not exclude a read-only outgoing argument.
   {
     const uint32_t prog[] = {
         enc_sub_sp(32u),
@@ -5448,7 +5454,7 @@ static void test_track_b_f02_f03_f04_regressions() {
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // F-03 Negative: Darwin cold noreturn call with stp x29, x30, [sp, #0] (even when
@@ -5746,9 +5752,7 @@ static void test_pr_bbsvd_padded_saved_reg_stack_arg_and_control() {
     }
   }
 
-  // 3. Positive control B: saved-value store not marked IR_MEM_CALLEE_SPILL (due to
-  //    non-spill entry use `ldr x19, [x19]`) but cleanly reloaded into x19 after the
-  //    call (L-after) is still proven local.
+  // No independent spill proof: clean reload into x19 is insufficient.
   {
     const uint32_t ldr_x19_x19 = 0xF9400000u | (19u << 5u) | 19u;
     const uint32_t prog[] = {
@@ -5765,7 +5769,7 @@ static void test_pr_bbsvd_padded_saved_reg_stack_arg_and_control() {
       Built b;
       build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
       CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
-      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
     }
   }
 }
@@ -5796,7 +5800,7 @@ static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
     return w;
   };
 
-  // 1. Performance + positive soundness: 512 slot stores + 512 calls + 512 reloads.
+  // All 512 calls have unresolved stack arguments even when all slots are reloaded.
   {
     static uint32_t prog[4u + kSlots + kCalls + 2u * kSlots];
     const uint32_t nw = build_512_prog(prog, false);
@@ -5820,24 +5824,19 @@ static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
                 static_cast<long long>(elapsed_ms));
     CHECK(table.count == kCalls);
     for (uint32_t c = 0u; c < kCalls; ++c) {
-      CHECK(!table.sites[c].unprototyped_stack_args_unknown);
+      CHECK(table.sites[c].unprototyped_stack_args_unknown);
     }
-    // This linear fixture has one reaching store and one overlapping reload
-    // per slot. The two reachability queries per call/slot should use chain
-    // compression, not a full memory-SSA traversal for each query.
-    const uint64_t pairs = static_cast<uint64_t>(kCalls) * kSlots;
-    CHECK(work.reach_queries >= pairs);
-    CHECK(work.reach_queries <= 3u * pairs);
+    // One reaching ambiguous store suffices per opaque call. Preserve the
+    // deterministic complexity check rather than measuring host wall time.
+    CHECK(work.reach_queries >= kCalls && work.reach_queries <= 2u * kCalls);
     CHECK(work.fallback_queries == 0u);
-    CHECK(work.reach_walk_nodes <= 2u * pairs);
-    CHECK(work.reload_candidates <= 2u * pairs);
-    CHECK(work.killer_candidates <= 4u * pairs);
+    CHECK(work.reach_walk_nodes <= 2u * kCalls);
+    CHECK(work.killer_candidates <= 4u * kCalls);
     CHECK(work.incoming_nodes <= static_cast<uint64_t>(kCalls) * fn.num_insts);
-    std::printf("  [work] queries=%llu walk=%llu incoming=%llu reload=%llu killers=%llu\n",
+    std::printf("  [work] queries=%llu walk=%llu incoming=%llu killers=%llu\n",
                 static_cast<unsigned long long>(work.reach_queries),
                 static_cast<unsigned long long>(work.reach_walk_nodes),
                 static_cast<unsigned long long>(work.incoming_nodes),
-                static_cast<unsigned long long>(work.reload_candidates),
                 static_cast<unsigned long long>(work.killer_candidates));
   }
 
@@ -5865,9 +5864,8 @@ static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
 
   // 3. Soundness negative for killer-store indexing & chain compression:
   //    store1 [sp,#16] -> call1 -> store2 [sp,#16] (kills store1) -> call2 -> ldr [sp,#16].
-  //    The post-call2 reload proves store2 local for call2, and store2 kills store1
-  //    before call2, so call2 is safe; but store2 also blocks the reload from reading
-  //    call1's memory, so call1 MUST remain fail-closed!
+  //    Each call has its own reaching ambiguous store; reload after call2
+  //    cannot establish the absence of outgoing stack arguments.
   {
     const uint32_t prog[] = {
         enc_sub_sp(32u),           // 0: sub sp, sp, #32
@@ -5885,17 +5883,15 @@ static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
     CHECK(b.table.count == 2u);
     CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
-    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+    CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
   }
 }
 
 
 
 static void test_pr10016_aapcs64_reloaded_prefix_bound_and_controls() {
-  // Positive (AAPCS64): [sp, #0..7] is reloaded after a returning call while
-  // [sp, #8..15] is only read pre-call (Clang -O0 pattern, e.g. idx 607).
-  // Under AAPCS64 (NSAA=SP), a caller-owned slot at [sp, #0..7] proves no
-  // outgoing stack argument can occupy [sp, #8..15]; Darwin stays fail-closed.
+  // Both ABIs must preserve ambiguity: reloading SP+0 cannot prove
+  // that either SP+0 or SP+8 is outside an opaque callee's stack arguments.
   {
     const uint32_t prog[] = {
         enc_sub_sp(32u),
@@ -5913,7 +5909,7 @@ static void test_pr10016_aapcs64_reloaded_prefix_bound_and_controls() {
     Built b_aapcs;
     build_unproto(b_aapcs, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
     CHECK(b_aapcs.table.count == 1u);
-    CHECK(!b_aapcs.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b_aapcs.table.sites[0].unprototyped_stack_args_unknown);
 
     Built b_darwin;
     build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
@@ -6065,8 +6061,7 @@ static void test_pr10016_c1_recovery_and_soundness_controls() {
     }
   }
 
-  // Positive Control (AAPCS64 & DARWIN_ARM64): zero-initialized local slot
-  // reloaded after the call is proven caller-local on both ABIs and decompiles E2E.
+  // Zero initialization, pointer passing and reload do not prove locality.
   {
     const uint32_t prog[] = {
         enc_sub_sp(32u),                    // 0: sub sp, sp, #32
@@ -6083,7 +6078,7 @@ static void test_pr10016_c1_recovery_and_soundness_controls() {
     for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
       Built b;
       build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
-      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
       hex::Arena out_arena, scratch_arena;
       static uint8_t pos2_out[2u * 1024u * 1024u];
       static uint8_t pos2_scr[4u * 1024u * 1024u];
@@ -6097,7 +6092,7 @@ static void test_pr10016_c1_recovery_and_soundness_controls() {
       in.name_len = 23u;
       in.abi_variant = variant;
       IrV2Result res{};
-      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_ERR_UNSUPPORTED);
     }
   }
 
@@ -6623,7 +6618,7 @@ int main() {
   test_scalar_neon_fp_arg_keeps_forward_ambiguous();
   test_entry_sp_narrowing_offsets();
   test_dynamic_sp_relative_offsets();
-  test_saved_value_reloaded_after_call_is_not_stack_arg();
+  test_saved_value_reload_is_not_proof_of_locality();
   test_sp_escape_select_and_cold_noreturn_saves();
   test_fp_return_excludes_clobbered_x0();
   test_known_fp_return_is_not_proof_of_opaque_arg();

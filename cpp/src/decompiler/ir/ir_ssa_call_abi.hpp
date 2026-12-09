@@ -140,7 +140,6 @@ struct SsaCallAbiWorkStats {
   uint64_t reach_walk_nodes = 0u;
   uint64_t fallback_queries = 0u;
   uint64_t incoming_nodes = 0u;
-  uint64_t reload_candidates = 0u;
   uint64_t killer_candidates = 0u;
 };
 
