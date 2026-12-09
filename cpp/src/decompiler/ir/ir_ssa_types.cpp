@@ -201,6 +201,7 @@ struct SsaSolverCtx {
   // CSR adjacency: for each value v, all live insts (incl. PHIs) that use v.
   uint32_t* use_off;  // [value_count + 1]
   uint32_t* use_ids;  // [total_uses]
+  uint32_t* wider_read_cache;  // [value_count], reuses use_deg after CSR construction
 
   uint32_t* inst_call_meta;  // [value_count] call_sites index or kNoVal
 
@@ -243,7 +244,7 @@ struct SsaSolverCtx {
     return true;
   }
 
-  bool value_read_wider(uint32_t v, uint32_t bits, bool phi_neutral = false) const {
+  bool scan_value_read_wider(uint32_t v, uint32_t bits, bool phi_neutral) const {
     if (!valid_val(v)) return false;
     if (fn->terms) for (uint32_t b = 0; b < fn->num_blocks; ++b)
       if (fn->terms[b].val == v && (fn->terms[b].op != TERM_RET || fn->has_ret_val)) return true;
@@ -251,6 +252,8 @@ struct SsaSolverCtx {
       const IrInst& u = fn->insts[use_ids[i]];
       switch (u.op) {
         case OP_ZEXT: case OP_SEXT:
+        case OP_FP_SCVTF: case OP_FP_UCVTF:
+          // The source width is imm, not the floating-point result width.
           if (u.imm > bits) return true;
           break;
         case OP_PHI:
@@ -268,6 +271,23 @@ struct SsaSolverCtx {
       }
     }
     return false;
+  }
+
+  bool value_read_wider(uint32_t v, uint32_t bits, bool phi_neutral = false) const {
+    if (!valid_val(v)) return false;
+    // The SSA graph and its CSR uses stay fixed throughout type propagation.
+    // Cache each common width and both PHI policies independently; unusual
+    // widths retain the original query. Two bits per result: 0=unknown,
+    // 1=false, 2=true.
+    const uint32_t bucket = bits == 8u ? 0u : bits == 16u ? 1u : bits == 32u ? 2u : bits == 64u ? 3u : 4u;
+    if (bucket == 4u) return scan_value_read_wider(v, bits, phi_neutral);
+    const uint32_t shift = 2u * (bucket + (phi_neutral ? 4u : 0u));
+    uint32_t& cache = wider_read_cache[v];
+    const uint32_t cached = (cache >> shift) & 3u;
+    if (cached != 0u) return cached == 2u;
+    const bool result = scan_value_read_wider(v, bits, phi_neutral);
+    cache |= (result ? 2u : 1u) << shift;
+    return result;
   }
 
   inline bool is_const(uint32_t v) const {
@@ -811,14 +831,20 @@ struct SsaSolverCtx {
       case OP_ASR: {
         const IrType sty = IrType::int_n(ins.width);
         constrain(dst, sty, TypeSource::INFERRED);
-        constrain(a0, sty, TypeSource::INFERRED);
+        if (valid_val(a0) &&
+            (ins.width >= fn->insts[a0].width || !value_read_wider(a0, ins.width))) {
+          constrain(a0, sty, TypeSource::INFERRED);
+        }
         break;
       }
 
       case OP_LSR: {
         const IrType uty = IrType::uint_n(ins.width);
         constrain(dst, uty, TypeSource::INFERRED);
-        constrain(a0, uty, TypeSource::INFERRED);
+        if (valid_val(a0) &&
+            (ins.width >= fn->insts[a0].width || !value_read_wider(a0, ins.width))) {
+          constrain(a0, uty, TypeSource::INFERRED);
+        }
         break;
       }
 
@@ -826,15 +852,29 @@ struct SsaSolverCtx {
       case OP_SDIV: {
         const IrType ty = (ins.op == OP_UDIV) ? IrType::uint_n(ins.width) : IrType::int_n(ins.width);
         constrain(dst, ty, TypeSource::INFERRED);
-        if (!is_const(a0)) constrain(a0, ty, TypeSource::INFERRED);
-        if (!is_const(a1)) constrain(a1, ty, TypeSource::INFERRED);
+        // A 32-bit W-register division reads only the low 32 bits of its
+        // operands; do not narrow a 64-bit operand that another use reads wider.
+        if (!is_const(a0) && valid_val(a0) &&
+            (ins.width >= fn->insts[a0].width || !value_read_wider(a0, ins.width))) {
+          constrain(a0, ty, TypeSource::INFERRED);
+        }
+        if (!is_const(a1) && valid_val(a1) &&
+            (ins.width >= fn->insts[a1].width || !value_read_wider(a1, ins.width))) {
+          constrain(a1, ty, TypeSource::INFERRED);
+        }
         break;
       }
 
       case OP_NEG: {
         const IrType sty = IrType::int_n(ins.width);
         constrain(dst, sty, TypeSource::INFERRED);
-        constrain(a0, sty, TypeSource::INFERRED);
+        // PR #10014 review: NEG W of a call result that a later SCVTF S, X
+        // reads at 64 bits must not narrow the shared carrier to int32_t
+        // (input 0x100000000 must convert to 4294967296.0f, not 0.0f).
+        if (valid_val(a0) &&
+            (ins.width >= fn->insts[a0].width || !value_read_wider(a0, ins.width))) {
+          constrain(a0, sty, TypeSource::INFERRED);
+        }
         break;
       }
 
@@ -1358,6 +1398,10 @@ HexStatus propagate_ssa_types(
     if (fn.insts[i].dead != 0u) continue;
     for_each_use(i, [&](uint32_t v) { ctx.use_ids[cursor[v]++] = i; });
   }
+  // Degree counts are no longer needed after CSR construction. Reusing
+  // their storage avoids an additional arena allocation and OOM boundary.
+  ctx.wider_read_cache = use_deg;
+  for (uint32_t v = 0u; v < value_count; ++v) use_deg[v] = 0u;
 
   // ==========================================================================
   // Phase 1: Deterministic seeding (same order as the Resident solver)
@@ -1396,7 +1440,7 @@ HexStatus propagate_ssa_types(
         callee = meta->callee_name;
         callee_len = meta->callee_name_len > 0u
                          ? meta->callee_name_len
-                         : cstr_len_bounded(meta->callee_name, HEX_USER_CTX_SYMBOL_CAP);
+                         : cstr_len_bounded(meta->callee_name, HEX_USER_CTX_CALL_SYMBOL_CAP);
       }
     }
     const bool direct = ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u);
@@ -1405,7 +1449,7 @@ HexStatus propagate_ssa_types(
       const char* uname = env.user_ctx->lookup_name(ins.imm);
       if (uname != nullptr) {
         callee = uname;
-        callee_len = cstr_len_bounded(uname, HEX_USER_CTX_SYMBOL_CAP);
+        callee_len = cstr_len_bounded(uname, HEX_USER_CTX_CALL_SYMBOL_CAP);
       }
     }
     if (callee == nullptr || callee_len == 0u) continue;

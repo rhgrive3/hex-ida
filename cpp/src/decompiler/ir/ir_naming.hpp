@@ -10,6 +10,7 @@ namespace hex::decompiler::ir {
 
 static constexpr uint32_t kIrNameCap = HEX_USER_CTX_IDENT_CAP;    // 64
 static constexpr uint32_t kIrSymbolCap = HEX_USER_CTX_SYMBOL_CAP; // 128
+static constexpr uint32_t kIrCallSymbolCap = HEX_USER_CTX_CALL_SYMBOL_CAP;
 
 // -----------------------------------------------------------------------------
 // TIL Symbol & Parameter/Local Metadata Input Tables (Freestanding, Zero-Heap)
@@ -72,7 +73,7 @@ struct IrCallSymbolEntry {
   uint8_t from_user_ctx = 0u;
   uint8_t from_til = 0u;
   uint16_t name_len = 0u;
-  char name[kIrSymbolCap];
+  char name[kIrCallSymbolCap];
 };
 
 struct IrNamingConfig {

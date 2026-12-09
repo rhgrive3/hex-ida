@@ -17,7 +17,8 @@ bool resolve_known_library_call_proto(
     const char* sym_name,
     hex::abi::CallPrototype* out,
     hex::abi::TypeDesc* arg_buf,
-    uint32_t max_args);
+    uint32_t max_args,
+    bool verified_import = false);
 
 // Session-contextualized ARM64 IR pipeline entrypoint (Phase 1).
 // Uses session.emit, session.scratch (falls back to session.emit if null), and

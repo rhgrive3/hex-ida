@@ -293,7 +293,9 @@ test('batched failures keep their failure tail (they are re-run through the unba
   const res = await runRegistry({ repoRoot: root, lane: 'pr-fast', registries, jobs: 1, timeoutMs: 20_000, batch: true, batchChunkFiles: 3 });
   const failed = res.details.find((d) => d.path === 'tests/fail.test.mjs');
   assert.equal(failed.status, 'failed');
-  assert.match(failed.tail, /# fail 1/);
+  // TAP (Node 22) ends with the summary; the spec reporter (Node 24) ends
+  // with the failing test's assertion. Either way the tail is the failure.
+  assert.match(failed.tail, /# fail 1|\bboom\b[\s\S]*1 !== 2/);
   assert.equal(res.passed, 2);
   assert.equal(res.failed, 1);
   assert.equal(res.batching.rerun, 1);

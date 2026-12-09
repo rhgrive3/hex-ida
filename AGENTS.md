@@ -86,3 +86,7 @@ available tools permit completing it.
 
 If a repeated failure reveals a missing enforcement rule, add a regression
 or CI guard and update the normative process documentation as appropriate.
+
+## Development host tooling (non-normative)
+
+See [the development host tooling guide](docs/agent-development-tooling.md) for optional commands and tool availability. The mandatory rules above take precedence.

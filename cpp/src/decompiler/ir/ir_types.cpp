@@ -1019,7 +1019,7 @@ HexStatus propagate_ir_types(
         callee = meta->callee_name;
         callee_len = meta->callee_name_len > 0u
                          ? meta->callee_name_len
-                         : cstr_len_bounded(meta->callee_name, HEX_USER_CTX_SYMBOL_CAP);
+                         : cstr_len_bounded(meta->callee_name, HEX_USER_CTX_CALL_SYMBOL_CAP);
       }
     }
     if ((callee == nullptr || callee_len == 0u) && env.user_ctx != nullptr &&
@@ -1027,7 +1027,7 @@ HexStatus propagate_ir_types(
       const char* uname = env.user_ctx->lookup_name(ins.imm64_or_sym);
       if (uname != nullptr) {
         callee = uname;
-        callee_len = cstr_len_bounded(uname, HEX_USER_CTX_SYMBOL_CAP);
+        callee_len = cstr_len_bounded(uname, HEX_USER_CTX_CALL_SYMBOL_CAP);
       }
     }
 

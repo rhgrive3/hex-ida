@@ -1,6 +1,6 @@
 // WO-1 Stage Q: Native ARM64 Decompiler Corpus Runner.
 // Links all non-WASM, non-ida_* cpp/src/**/*.cpp and invokes
-// hex_engine_decompile_arm64(words, n, base, name, len, 1) per function,
+// hex_engine_decompile_arm64(..., HEX_EMIT_FLAG_RECOMPILE_C) per function,
 // emitting JSONL: {"idx":N,"status":S,"tier":T,"text":"..."}.
 //
 // Input protocol (stdin, one TSV line per function):
@@ -89,7 +89,7 @@ int main() {
         base,
         name.c_str(),
         static_cast<uint32_t>(name.size()),
-        1u);
+        HEX_EMIT_FLAG_RECOMPILE_C);
 
     const char* text_ptr = (st == HEX_OK) ? hex_engine_decompile_get_text_ptr() : nullptr;
     const uint32_t text_len = (st == HEX_OK) ? hex_engine_decompile_get_text_len() : 0u;

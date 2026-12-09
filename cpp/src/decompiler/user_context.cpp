@@ -337,7 +337,7 @@ HexStatus UserDecompileContext::set_func(
 HexStatus UserDecompileContext::add_name(
     uint64_t addr, const char* name, uint32_t name_len) {
   const HexStatus st =
-      validate_slice(name, name_len, HEX_USER_CTX_SYMBOL_CAP, false);
+      validate_slice(name, name_len, HEX_USER_CTX_CALL_SYMBOL_CAP, false);
   if (st != HEX_OK) return st;
   if (!is_valid_symbol_slice(name, name_len)) return HEX_ERR_INVALID_ARG;
 

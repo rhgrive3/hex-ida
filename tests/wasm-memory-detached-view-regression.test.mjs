@@ -21,6 +21,7 @@ test('wasmDecompileArm64Function does not lose BL symbols when scratch alloc tri
   }
   words[n - 1] = 0xd65f03c0; // RET
 
+  const expectedTargets = Array.from({ length: blCount }, (_, k) => 0x10000n + BigInt(0x4000 + k) * 4n);
   const seenTargets = [];
   const bytesBefore = ex.memory.buffer.byteLength;
   const res = wasmDecompileArm64Function({
@@ -41,10 +42,20 @@ test('wasmDecompileArm64Function does not lose BL symbols when scratch alloc tri
     blCount,
     `all ${blCount} BL targets must be visited even after memory.grow detaches prior TypedArray views`,
   );
+  assert.deepEqual([...seenTargets].sort(), [...expectedTargets].sort());
   assert.ok(res && typeof res.pseudocode === 'string' && res.pseudocode.length > 0);
   assert.match(res.pseudocode, /\bdetached_view_regression_test\s*\(/);
-  const callMatches = res.pseudocode.match(/\b(?:sym|sub)_[0-9A-Fa-f]+\s*\(/g) || [];
+  // Callees are declared before the function; count the calls in its body.
+  const header = res.pseudocode.search(/\bdetached_view_regression_test\s*\(/);
+  const body = res.pseudocode.slice(header).replace(/^[^\n]*\n/, '');
+  const callMatches = [...body.matchAll(/\b(sym_[0-9A-Fa-f]+(?:_A*)?)\s*\(/g)].map(m => m[1]);
   assert.equal(callMatches.length, blCount, `all ${blCount} BL calls must appear in decompiled pseudocode`);
+  const declared = [...res.pseudocode.slice(0, header).matchAll(/^extern \S+ (sym_[0-9A-Fa-f]+(?:_A*)?)\(\);$/gm)].map(m => m[1]);
+  assert.equal(declared.length, blCount, `each of the ${blCount} callees is declared once`);
+  assert.deepEqual([...declared].sort(), [...new Set(callMatches)].sort());
+  const expectedNames = expectedTargets.map(addr => `sym_${addr.toString(16)}_${'A'.repeat(480)}`).sort();
+  assert.deepEqual([...callMatches].sort(), expectedNames);
+  assert.deepEqual([...declared].sort(), expectedNames);
 });
 
 test('BL symbol names survive forced memory growth within the resolver', () => {
@@ -84,4 +95,29 @@ test('BL symbol names survive forced memory growth within the resolver', () => {
     assert.match(body, new RegExp(`\\bsym_${target.toString(16)}\\s*\\(`, 'i'));
     assert.doesNotMatch(body, new RegExp(`\\bsub_${target.toString(16)}\\s*\\(`, 'i'));
   }
+});
+
+// Registration failure must not re-run caller-inferred prototype discovery at
+// a later site for the same address. The second site's weaker argument scan
+// would otherwise overwrite the first one.
+test('overlong repeated BL symbol is processed only once', () => {
+  resetHexEngineForTest();
+  const target = 0x20000n;
+  const baseAddr = 0x10000n;
+  const words = [0xd2800020, 0xd2800041, 0x94003ffe,
+                 0xd2800060, 0x94003ffc, 0xd65f03c0];
+  let attempts = 0;
+  const unresolved = wasmDecompileArm64Function({ words, baseAddr, funcName: 'repeat_overlong_symbol' });
+  resetHexEngineForTest();
+  const rejected = wasmDecompileArm64Function({
+    words, baseAddr, funcName: 'repeat_overlong_symbol',
+    symbolFor(addr) {
+      if (addr !== target) return null;
+      ++attempts;
+      return 'X'.repeat(512);
+    },
+  });
+  assert.equal(attempts, 1, 'a failed name registration must not overwrite the first inferred prototype');
+  assert.ok(unresolved?.pseudocode, 'unresolved control must produce C');
+  assert.equal(rejected?.pseudocode, unresolved.pseudocode, 'rejected symbol must not change inferred call arity');
 });

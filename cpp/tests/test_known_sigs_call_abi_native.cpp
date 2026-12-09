@@ -1,5 +1,8 @@
 #include <cassert>
 #include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include "decompiler/ir/ir_call_abi.hpp"
 #include "decompiler/passes/arm64_ir_pipeline.hpp"
 
 using hex::abi::CallPrototype;
@@ -40,6 +43,29 @@ int main() {
     assert(proto.arg_count == 1u);
     assert(proto.variadic);
     assert(proto.fixed_param_count == 1);
+  }
+
+  // A genuine import carries source-level pointer evidence through ABI binding.
+  for (const char* name : {"imp.lgammaf_r", "frexpf", "remquof", "modff", "sincosf"}) {
+    CallPrototype proto{};
+    assert(resolve_known_library_call_proto(name, &proto, arg_buf, 16u));
+    hex::decomp::ir::IrCallSiteMaterialization mat{};
+    hex::decomp::ir::materialize_call_abi(hex::abi::Arm64AbiVariant::AAPCS64, 0x2000u, proto, mat);
+    const uint32_t idx = proto.arg_count - 1u;
+    using Pointee = hex::decomp::ir::ScalarPointeeKind;
+    const bool float_ptr = std::strcmp(name, "modff") == 0 || std::strcmp(name, "sincosf") == 0;
+    assert(mat.args[idx].scalar_pointee == (float_ptr ? Pointee::F32 : Pointee::I32));
+  }
+  {
+    CallPrototype proto{};
+    assert(!resolve_known_library_call_proto("lgammaf_r", &proto, arg_buf, 16u));
+    assert(!resolve_known_library_call_proto("j0f", &proto, arg_buf, 16u));
+    assert(resolve_known_library_call_proto("plt.j0f", &proto, arg_buf, 16u));
+    assert(proto.arg_count == 1u && proto.args[0].bits == 32u);
+    assert(resolve_known_library_call_proto("j0f", &proto, arg_buf, 16u, true));
+    assert(proto.arg_count == 1u && proto.args[0].bits == 32u);
+    assert(resolve_known_library_call_proto("lgammaf_r", &proto, arg_buf, 16u, true));
+    assert(proto.arg_count == 2u && std::strcmp(proto.args[1].type_name, "int *") == 0);
   }
 
   // 3) Negative tests: unknown sub_* or user symbols must NEVER fabricate a prototype
