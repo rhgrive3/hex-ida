@@ -6788,9 +6788,45 @@ HexStatus build_arm64_ssa(
             continue;
           }
           if (u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL) {
+            // PR #10016: the known argument mask identifies roots, not
+            // individual incoming SSA values. A saved LDR D0 reaching
+            // a real D0 argument through a PHI is not a copy-only load.
+            // See test_c2_c3_agiw_regressions, known-argument PHI control.
+            auto known_arg_may_use_load = [&](uint32_t root) -> bool {
+              uint32_t walk[64] = {root};
+              uint32_t cnt = 1u;
+              auto add = [&](uint32_t v) -> bool {
+                if (v >= out->num_insts) return false;
+                for (uint32_t k = 0u; k < cnt; ++k)
+                  if (walk[k] == v) return true;
+                if (cnt == 64u) return false;
+                walk[cnt++] = v;
+                return true;
+              };
+              for (uint32_t j = 0u; j < cnt; ++j) {
+                const uint32_t v = walk[j];
+                if (v == load_id) return true;
+                if (v >= out->num_insts) return true;
+                const IrInst& def = out->insts[v];
+                if (def.op == OP_COPY) {
+                  if (!add(def.src0)) return true;
+                } else if (def.op == OP_PHI) {
+                  if (!out->phi_args || def.phi_cnt == 0u ||
+                      def.phi_off > out->num_phi_args ||
+                      def.phi_cnt > out->num_phi_args - def.phi_off)
+                    return true;
+                  for (uint32_t k = 0u; k < def.phi_cnt; ++k) {
+                    const PhiArg& arm = out->phi_args[def.phi_off + k];
+                    if (arm.pred_blk >= nb) return true;
+                    if (out->cfg.reachable_mask[arm.pred_blk] && !add(arm.val)) return true;
+                  }
+                }
+              }
+              return false;
+            };
             bool known_fp_arg = false;
             if (visit_known_call_inputs(ui, [&](uint32_t v) {
-                  if (matches_load(v)) known_fp_arg = true;
+                  if (known_arg_may_use_load(v)) known_fp_arg = true;
                 })) {
               if (known_fp_arg) return false;
               continue;

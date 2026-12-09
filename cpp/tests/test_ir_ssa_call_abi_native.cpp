@@ -6313,13 +6313,28 @@ static void test_c2_c3_agiw_regressions() {
         if (s_takes_d0) out->reg_mask |= 1ULL << SsaBuildOptions::kCallArgRootVecShift;
         return true;
       };
-      CHECK(build_and_optimize_arm64_ssa(b_known.ssa_arena, prog_c3_copy,
-                                         sizeof(prog_c3_copy) / sizeof(prog_c3_copy[0]),
-                                         kBase, &opts, &b_known.fn) == HEX_OK);
-      if (takes_d0) {
-        CHECK(b_known.fn.ret_abi_ambiguous && !b_known.fn.ret_is_fp);
-      } else {
-        CHECK(!b_known.fn.ret_abi_ambiguous && !b_known.fn.ret_is_fp);
+      const uint32_t prog_c3_phi[] = {
+          0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+          0xB4000062u,  // cbz x2, join (keep input D0 on this arm)
+          0xFD400400u,  // ldr d0, [x0, #8]
+          0xFD000420u,  // str d0, [x1, #8]
+          enc_bl(16),   // join: bl foo
+          0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+          enc_ret(),
+      };
+      for (const bool joined : {false, true}) {
+        b_known.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+        const uint32_t* words = joined ? prog_c3_phi : prog_c3_copy;
+        const uint32_t count = joined
+            ? sizeof(prog_c3_phi) / sizeof(prog_c3_phi[0])
+            : sizeof(prog_c3_copy) / sizeof(prog_c3_copy[0]);
+        CHECK(build_and_optimize_arm64_ssa(b_known.ssa_arena, words, count,
+                                           kBase, &opts, &b_known.fn) == HEX_OK);
+        if (takes_d0) {
+          CHECK(b_known.fn.ret_abi_ambiguous && !b_known.fn.ret_is_fp);
+        } else {
+          CHECK(!b_known.fn.ret_abi_ambiguous && !b_known.fn.ret_is_fp);
+        }
       }
     }
 
