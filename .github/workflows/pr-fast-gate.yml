@@ -292,57 +292,7 @@ jobs:
         run: |
           set -euo pipefail
           entries="$(node tools/validation/run-registry.mjs --list --lane pr-fast --shard ${{ matrix.shard }}/${{ strategy.job-total }})"
-          if grep -Fxq 
-  # Replaces cross-binary-accuracy-pr-dispatch.yml. Cross-binary accuracy
-  # (12+ runners on a full cache miss) starts only after the required `fast`
-  # gate passed for this exact head, and not for draft PRs; marking a PR
-  # ready_for_review re-runs this workflow and dispatches then. Ready PRs keep
-  # 100% accuracy coverage. Whether the diff matters is decided against
-  # cross-binary-accuracy.yml on.push.paths (scripts/accuracy-trigger-paths.mjs).
-  cross-binary-dispatch:
-    name: cross-binary accuracy dispatch
-    needs: fast
-    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: write
-    concurrency:
-      group: cross-binary-accuracy-pr-dispatch-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
-      - name: Decide from the PR diff and the canonical accuracy trigger paths
-        id: relevant
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/accuracy-trigger-paths.mjs --base "$BASE_SHA" --head "$HEAD_SHA"
-      - name: Dispatch Cross-binary accuracy at exact PR head
-        if: steps.relevant.outputs.relevant == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          actual=$(timeout 30s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${HEAD_REF}" --jq '.object.sha')
-          if [[ "$actual" != "$HEAD_SHA" ]]; then
-            echo "::error::PR head moved before accuracy dispatch (expected=$HEAD_SHA actual=$actual)"
-            exit 1
-          fi
-          timeout 30s gh api --method POST \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/cross-binary-accuracy.yml/dispatches" \
-            -f ref="$HEAD_REF" \
-            -F 'inputs[pr_exact_head]=true'
-pr-fast\tnode-script\ttests/machine-effects/x86-long64-closure-matrix.test.mjs' <<< "$entries"; then
+          if grep -Fxq $'pr-fast\tnode-script\ttests/machine-effects/x86-long64-closure-matrix.test.mjs' <<< "$entries"; then
             npx --no-install playwright install --with-deps chromium webkit
           fi
       - name: Run registry lane pr-fast (shard ${{ matrix.shard }})

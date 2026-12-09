@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 2e83116c82c39e62b15d132e16882a487966a10a
+          ref: 2788e1847280f5ec41764ea04b8319448296a1f5
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -19,7 +19,7 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Registry and targeted JS regression tests
         run: |
-          test "$(git rev-parse HEAD)" = "2e83116c82c39e62b15d132e16882a487966a10a"
+          test "$(git rev-parse HEAD)" = "2788e1847280f5ec41764ea04b8319448296a1f5"
           node tools/validation/test-registry-check.mjs
           npm run typecheck:test
           python3 - <<'PY'
@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 2e83116c82c39e62b15d132e16882a487966a10a
+          ref: 2788e1847280f5ec41764ea04b8319448296a1f5
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 2e83116c82c39e62b15d132e16882a487966a10a
+          ref: 2788e1847280f5ec41764ea04b8319448296a1f5
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -71,13 +71,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 2e83116c82c39e62b15d132e16882a487966a10a
+          ref: 2788e1847280f5ec41764ea04b8319448296a1f5
           fetch-depth: 0
           persist-credentials: false
 
       - name: Assert exact target SHA
         env:
-          TARGET_SHA: 2e83116c82c39e62b15d132e16882a487966a10a
+          TARGET_SHA: 2788e1847280f5ec41764ea04b8319448296a1f5
         run: |
           HEAD_SHA="$(git rev-parse HEAD)"
           echo "HEAD_SHA=$HEAD_SHA"
@@ -160,7 +160,7 @@ jobs:
 
       - name: Run native decompiler and clang quality measurement (G-RECOMPILE)
         env:
-          TARGET_SHA: 2e83116c82c39e62b15d132e16882a487966a10a
+          TARGET_SHA: 2788e1847280f5ec41764ea04b8319448296a1f5
           EVENT_NAME: ${{ github.event_name }}
         run: |
           mkdir -p reports/wo1-quality
