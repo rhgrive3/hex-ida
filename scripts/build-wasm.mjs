@@ -27,6 +27,7 @@ function resolveWasmTool(name) {
 
 const CLANG = resolveWasmTool('clang');
 const CLANGXX = resolveWasmTool('clang++');
+const WASM_LD = resolveWasmTool('wasm-ld');
 const WASM_OPT = resolveWasmTool('wasm-opt');
 const TOOL_ENV = (() => {
   const current = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
@@ -885,6 +886,26 @@ export function resetHexEngineForTest() {
   fs.writeFileSync(outJsPath, jsContent, 'utf8');
   console.log(`Built hex_engine.wasm: ${wasmBytes.length} bytes (${srcs.length} C++20 units) -> js/core/hex-engine-wasm.js`);
 }
+
+function verifyFrozenToolchainVersions() {
+  const checks = [
+    ['HEX_WASM_EXPECT_CLANG_VERSION', CLANGXX, 'clang++'],
+    ['HEX_WASM_EXPECT_WASM_LD_VERSION', WASM_LD, 'wasm-ld'],
+    ['HEX_WASM_EXPECT_WASM_OPT_VERSION', WASM_OPT, 'wasm-opt'],
+  ];
+  for (const [envKey, toolBin, label] of checks) {
+    const expected = process.env[envKey];
+    if (!expected) continue;
+    const actual = execFileSync(toolBin, ['--version'], { env: TOOL_ENV, encoding: 'utf8' })
+      .split(/\r?\n/, 1)[0]
+      .trim();
+    if (actual !== expected) {
+      throw new Error(`${label} version mismatch: expected "${expected}", got "${actual}" (${envKey})`);
+    }
+  }
+}
+
+verifyFrozenToolchainVersions();
 
 const tmpDir = path.join(ROOT, '.wasm-build-tmp');
 const inventoryPath=process.env.HEX_CI_WASM_INVENTORY;
