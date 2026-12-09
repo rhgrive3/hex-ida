@@ -432,6 +432,38 @@ bool read_padding_span(int32_t obj, PaddingSpan& span) {
       read_layout_u32(obj, kLayoutBytes, span.bytes, true, true);
 }
 
+// #9993: an explicit enum class hint (abiClass/class/kind) is integral and
+// cannot occupy an FP/HFA lane, e.g. members [{type:'double',kind:'enum'}]
+// under an HFA struct must classify partial (not v0,v1) in both profiles.
+// Mirrors the JS explicitNonFpMember `^enum(?: |$)` anchor after stripping
+// leading cvr qualifiers, so 'enumResult' is not an enum hint.
+bool is_enum_class_hint(const char* hint) {
+  if (!hint) return false;
+  const char* p = hint;
+  for (;;) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    bool stripped = false;
+    constexpr const char* quals[] = {"const", "volatile", "restrict"};
+    for (const char* q : quals) {
+      size_t i = 0u;
+      while (q[i] != '\0' && ascii_lower(p[i]) == q[i]) ++i;
+      if (q[i] == '\0' && (p[i] == ' ' || p[i] == '\t' || p[i] == '\n' || p[i] == '\r')) {
+        p += i;
+        stripped = true;
+        break;
+      }
+    }
+    if (!stripped) break;
+  }
+  if (!p[0] || !p[1] || !p[2] || !p[3]) return false;
+  if (ascii_lower(p[0]) != 'e' || ascii_lower(p[1]) != 'n' || ascii_lower(p[2]) != 'u' ||
+      ascii_lower(p[3]) != 'm') {
+    return false;
+  }
+  const char after = p[4];
+  return after == '\0' || after == ' ' || after == '\t' || after == '\n' || after == '\r';
+}
+
 bool parse_members_array(int32_t arr_id, const MemberDesc*& out_ptr, uint32_t& out_count) {
   if (arr_id < 0 || g_ws.nodes[arr_id].kind != JsonNode::ARR) return false;
   const uint32_t start = g_ws.member_count;
@@ -444,13 +476,19 @@ bool parse_members_array(int32_t arr_id, const MemberDesc*& out_ptr, uint32_t& o
     MemberDesc& md = g_ws.members[g_ws.member_count++];
     mem_zero(&md, sizeof(md));
     get_str(c, "type", md.type_name);
-    if (!md.type_name) get_str(c, "name", md.type_name);
+    // #9993: 'name' is the field name for ordinary members and must not
+    // become the member type (an ordinary {name:'uint64_t'} field stays
+    // FP by bits). Capture it separately; the classifier consults it only
+    // for a proven complex parent, where legacy descriptors use name for
+    // the unnamed component's type. A present 'type' (even empty) wins.
+    get_str(c, "name", md.member_name);
     // Preserve explicit non-FP class evidence rather than losing it at the JSON boundary.
     constexpr const char* class_keys[] = {"abiClass", "class", "kind"};
     for (const char* key : class_keys) {
       const char* hint = nullptr;
       if (get_str(c, key, hint) && (cstr_eq_ci(hint, "integer") || cstr_eq_ci(hint, "pointer") ||
-          cstr_eq_ci(hint, "ptr") || cstr_eq_ci(hint, "gp") || cstr_eq_ci(hint, "vector") || cstr_eq_ci(hint, "hva"))) {
+          cstr_eq_ci(hint, "ptr") || cstr_eq_ci(hint, "gp") || cstr_eq_ci(hint, "vector") ||
+          cstr_eq_ci(hint, "hva") || is_enum_class_hint(hint))) {
         md.explicit_non_fp = true;
       }
     }

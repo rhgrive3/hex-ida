@@ -764,13 +764,21 @@ test('PR #9993: new complex spellings and named aggregate ABI agree in JS and so
   const classifier = findWasmClassifierExport(loaded.exports);
   assert.ok(classifier, 'integrated classifier required');
   const members = t => [0,1].map(i=>({type:t,bits:64,bytes:8,alignment:8,byteOffset:8*i}));
+  const namedMembers = t => members(t).map(({type, ...layout}) => ({...layout, name: type}));
   const common = {bits:128,bytes:16,alignment:8};
   const cases = [
     ...['struct complex','Complex','const Complex','Complex const','ns::Complex','std::complex<double>'].map(type=>({type,aggregate:true,members:members('uint64_t'),regs:['x0','x1']})),
     {type:'Complex',aggregate:true,hfa:true,members:members('double'),regs:['v0','v1']},
     ...['double _Complex','__complex__ double','__complex double'].map(type=>({type,regs:['v0','v1']})),
     {type:'double _Complex',members:members('uint64_t'),regs:[],partial:true},
-    {type:'double _Complex',members:members('double').map(m=>({...m,kind:'integer'})),regs:[],partial:true}
+    {type:'double _Complex',members:members('double').map(m=>({...m,kind:'integer'})),regs:[],partial:true},
+    {type:'struct Pair',hfa:true,members:namedMembers('uint64_t'),regs:['v0','v1']},
+    {type:'struct Pair',hfa:true,members:members('double').map(m=>({...m,kind:'enum'})),regs:[],partial:true},
+    {type:'struct Pair',hfa:true,members:members('enum Result'),regs:[],partial:true},
+    {type:'double _Complex',members:namedMembers('double'),regs:['v0','v1']},
+    {type:'double _Complex',members:namedMembers('uint64_t'),regs:[],partial:true},
+    {type:'double _Complex',members:members('double').map(m=>({...m,name:'uint64_t'})),regs:['v0','v1']},
+    {type:'double _Complex',members:namedMembers('double').map(m=>({...m,type:''})),regs:[],partial:true}
   ];
   const failures=[];let count=0;
   for (const suite of SUITES) for (const c of cases) for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {

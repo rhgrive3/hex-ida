@@ -113,6 +113,12 @@ struct MemberDesc {
   uint32_t element_stride;
   // Explicit ABI metadata can contradict an otherwise FP-looking type name.
   bool explicit_non_fp = false;
+  // Field name captured at the JSON bridge boundary (#9993). Ordinary HFA
+  // members ignore it entirely (a field named 'uint64_t' is not an integer
+  // type); only a parent the classifier itself proves complex may consult
+  // it as the component type when type_name is absent. See
+  // validate_canonical_layout in arm64_abi_classifier.cpp.
+  const char* member_name = nullptr;
 };
 
 struct PaddingSpan {

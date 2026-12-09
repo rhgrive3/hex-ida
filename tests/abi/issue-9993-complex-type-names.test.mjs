@@ -6,6 +6,9 @@ const fp=[m("double",0),m("double",1)],gp=[m("uint64_t",0),m("uint64_t",1)];
 const common={bits:128,bytes:16,alignment:8};
 const cases=[
 ["normal GP",{type:"struct Pair",aggregate:true,members:gp},["x0","x1"]],["normal HFA",{type:"struct Pair",hfa:true,members:fp},["v0","v1"]],
+["HFA with enum member type",{type:"struct Pair",hfa:true,members:[m("const enum Result",0),fp[1]]},[]],
+["HFA with enum member kind",{type:"struct Pair",hfa:true,members:[{...fp[0],kind:"enum"},fp[1]]},[]],
+["HFA with enum field name",{type:"struct Pair",hfa:true,members:fp.map(({type,...x},i)=>({...x,name:i===0?"enum":"other"}))},["v0","v1"]],
 ...["struct complex","Complex","const Complex","Complex const","volatile Complex","ns::Complex","std::complex<double>"].map(t=>[t,{type:t,aggregate:true,members:gp},["x0","x1"]]),
 ["tag HFA",{type:"struct Complex",hfa:true,members:fp},["v0","v1"]],
 ["HFA contradictory named",{type:"struct Complex",hfa:true,members:gp},[]],

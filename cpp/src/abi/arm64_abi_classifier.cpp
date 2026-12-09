@@ -435,11 +435,13 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
   uint32_t first_bits = 0u;
   uint32_t first_bytes = 0u;
   const char* cls_hint = desc.abi_class_hint ? desc.abi_class_hint : "";
+  const bool complex_parent =
+      has_complex_spelling(desc.type_name ? desc.type_name : "", cls_hint, desc.has_layout || desc.members != nullptr || desc.is_aggregate == TriBool::TRUE_VAL);
   const bool check_hfa_types =
       (desc.is_hfa == TriBool::TRUE_VAL ||
        str_contains_ci(cls_hint, "hfa") ||
        str_contains_ci(cls_hint, "homogeneous") ||
-       has_complex_spelling(desc.type_name ? desc.type_name : "", cls_hint, desc.has_layout || desc.members != nullptr || desc.is_aggregate == TriBool::TRUE_VAL));
+       complex_parent);
   const bool check_hva_types =
       (desc.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls_hint, "hva"));
 
@@ -485,11 +487,29 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
       all_have_align = false;
     }
     if (check_hfa_types && m.explicit_non_fp) homogeneous = false;
+    // #9993: a member field name is not a type for ordinary aggregates
+    // ({name:'uint64_t',bits:64} under an HFA struct stays register/FP by
+    // its bits alone), but complex components are unnamed, so legacy
+    // complex descriptors carry the component type in name. Consult the
+    // captured name only when this classifier proves the parent complex,
+    // and validate that spelling with the same is_fp_leaf_type whitelist
+    // as an explicit type: 'double _Complex' + {name:'double'} -> v0,v1,
+    // + {name:'uint64_t'} or {name:'f32',bits:64} -> partial. A present
+    // type always wins (mirroring JS `type ?? name`); a present-but-empty
+    // type also stays present and fails validation under a complex parent.
+    const char* effective_type = nullptr;
     if (m.type_name != nullptr && m.type_name[0] != '\0') {
-      if (check_hfa_types && !is_fp_leaf_type(m, long_double_64)) {
+      effective_type = m.type_name;
+    } else if (complex_parent) {
+      effective_type = m.type_name ? m.type_name : m.member_name;
+    }
+    if (effective_type != nullptr) {
+      MemberDesc effective = m;
+      effective.type_name = effective_type;
+      if (check_hfa_types && !is_fp_leaf_type(effective, long_double_64)) {
         homogeneous = false;
       }
-      if (check_hva_types && !is_vec_leaf_type(m)) {
+      if (check_hva_types && !is_vec_leaf_type(effective)) {
         homogeneous = false;
       }
     }

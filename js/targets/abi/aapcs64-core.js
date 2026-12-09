@@ -92,7 +92,8 @@ function complexBaseType(type) {
 }
 function explicitNonFpMember(member) {
   const names = [member.type,member.abiClass,member.class,member.kind].filter(v=>v!=null).map(v=>String(v).toLowerCase().trim());
-  return names.some(v => /\*|^(?:u?int(?:8|16|32|64|128)?(?:_t)?|u?long(?: long)?(?: int)?|(?:un)?signed(?: (?:char|short|int|long|long long)(?: int)?)?|short(?: int)?|char|bool|_bool|integer|pointer|ptr|gp|vector|hva|__int128)$/.test(v.replace(/\b(?:const|volatile|restrict)\b/g,' ').trim().replace(/\s+/g,' ')));
+  // #9993: an explicit enum member is integral and cannot occupy an HFA lane.
+  return names.some(v => /\*|^enum(?: |$)|^(?:u?int(?:8|16|32|64|128)?(?:_t)?|u?long(?: long)?(?: int)?|(?:un)?signed(?: (?:char|short|int|long|long long)(?: int)?)?|short(?: int)?|char|bool|_bool|integer|pointer|ptr|gp|vector|hva|__int128)$/.test(v.replace(/\b(?:const|volatile|restrict)\b/g,' ').trim().replace(/\s+/g,' ')));
 }
 
 function explicitFpWidthMismatch(member, longDoubleBits) {
@@ -114,7 +115,9 @@ function complexLayoutMatches(type,layout,longDoubleBits) {
   if (!width || !layout || layout.bits!==width*2 || layout.bytes!==width/4 || layout.padding.length || layout.members.length!==2) return false;
   const spellings=width===32?['float','float32_t','f32','binary32']:width===64?['double','float64_t','f64','binary64',...(longDoubleBits===64?['long double']:[])]:['long double','_float128','__float128','float128_t','f128','binary128'];
   return layout.members.every((m,i)=>{
-    const t=m.type;
+    // #9993: complex components are unnamed. Legacy descriptors use name
+    // for the component's type, unlike named fields in an ordinary HFA.
+    const t=m.type??m.name;
     const normalized=t==null?null:String(t).toLowerCase().replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
     return m.bits===width && m.bytes===width/8 && m.byteOffset===i*width/8 &&
       !explicitNonFpMember(m) && (normalized===null || spellings.includes(normalized));
