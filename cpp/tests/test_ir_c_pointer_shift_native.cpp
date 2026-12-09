@@ -14,6 +14,15 @@ using namespace hex::decompiler::ir;
 alignas(64) uint8_t scratch[8u * 1024u * 1024u];
 alignas(64) uint8_t output[4u * 1024u * 1024u];
 
+std::string shell_quote(const std::string& path) {
+  std::string quoted = "'";
+  for (char c : path) {
+    if (c == '\'') quoted += "'\\''";
+    else quoted += c;
+  }
+  return quoted + "'";
+}
+
 void emit(std::ostream& generated, const char* name, uint32_t shift) {
   // cbz x1, +8; str x2, [x0]; lsr/asr w0, w0, #4|w3; ret.
   // The store establishes that x0 is a pointer, but the not-taken store
@@ -60,6 +69,11 @@ int main() {
   emit(generated, "asr_imm_w", 0x13047c00u);
   emit(generated, "lsr_reg_w", 0x1ac32400u);
   emit(generated, "asr_reg_w", 0x1ac32800u);
+  emit(generated, "ror_imm_w", 0x13801000u);
+  emit(generated, "ror_zero_w", 0x13800000u);
+  emit(generated, "extr_hi_w", 0x13821000u);
+  emit(generated, "extr_lo_w", 0x13801040u);
+  emit(generated, "extr_zero_w", 0x13800040u);
   generated << R"C(
 #include <stdio.h>
 
@@ -75,6 +89,12 @@ int main(void) {
     }
     if ((uint32_t)lsr_imm_w(p, 0, 0) != (w >> 4)) return 3;
     if ((uint32_t)asr_imm_w(p, 0, 0) != (uint32_t)((int32_t)w >> 4)) return 4;
+    const uint32_t other = UINT32_C(0x89abcdef);
+    if ((uint32_t)ror_imm_w(p, 0, 0) != ((w >> 4) | (w << 28))) return 5;
+    if ((uint32_t)ror_zero_w(p, 0, 0) != w) return 6;
+    if ((uint32_t)extr_hi_w(p, 0, other) != ((other >> 4) | (w << 28))) return 7;
+    if ((uint32_t)extr_lo_w(p, 0, other) != ((w >> 4) | (other << 28))) return 8;
+    if ((uint32_t)extr_zero_w(p, 0, other) != w) return 9;
   }
   puts("pointer shift: W LSR/ASR of a shared address carrier pass");
   return 0;
@@ -84,9 +104,9 @@ int main(void) {
   if (!generated) return 1;
   const std::string build = "cc -std=c11 -O2 -Werror=pointer-to-int-cast -Werror=int-conversion "
                             "-Werror=implicit-function-declaration "
-                            "-fsanitize=undefined -fno-sanitize-recover=undefined " + source +
-                            " -o " + binary;
-  if (std::system(build.c_str()) != 0 || std::system(binary.c_str()) != 0) return 1;
+                            "-fsanitize=undefined -fno-sanitize-recover=undefined " + shell_quote(source) +
+                            " -o " + shell_quote(binary);
+  if (std::system(build.c_str()) != 0 || std::system(shell_quote(binary).c_str()) != 0) return 1;
   unlink(binary.c_str());
   unlink(source.c_str());
   rmdir(root.c_str());

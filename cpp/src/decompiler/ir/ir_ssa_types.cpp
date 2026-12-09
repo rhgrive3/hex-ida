@@ -201,6 +201,7 @@ struct SsaSolverCtx {
   // CSR adjacency: for each value v, all live insts (incl. PHIs) that use v.
   uint32_t* use_off;  // [value_count + 1]
   uint32_t* use_ids;  // [total_uses]
+  uint32_t* wider_read_cache;  // [value_count], reuses use_deg after CSR construction
 
   uint32_t* inst_call_meta;  // [value_count] call_sites index or kNoVal
 
@@ -243,7 +244,7 @@ struct SsaSolverCtx {
     return true;
   }
 
-  bool value_read_wider(uint32_t v, uint32_t bits, bool phi_neutral = false) const {
+  bool scan_value_read_wider(uint32_t v, uint32_t bits, bool phi_neutral) const {
     if (!valid_val(v)) return false;
     if (fn->terms) for (uint32_t b = 0; b < fn->num_blocks; ++b)
       if (fn->terms[b].val == v && (fn->terms[b].op != TERM_RET || fn->has_ret_val)) return true;
@@ -270,6 +271,23 @@ struct SsaSolverCtx {
       }
     }
     return false;
+  }
+
+  bool value_read_wider(uint32_t v, uint32_t bits, bool phi_neutral = false) const {
+    if (!valid_val(v)) return false;
+    // The SSA graph and its CSR uses stay fixed throughout type propagation.
+    // Cache each common width and both PHI policies independently; unusual
+    // widths retain the original query. Two bits per result: 0=unknown,
+    // 1=false, 2=true.
+    const uint32_t bucket = bits == 8u ? 0u : bits == 16u ? 1u : bits == 32u ? 2u : bits == 64u ? 3u : 4u;
+    if (bucket == 4u) return scan_value_read_wider(v, bits, phi_neutral);
+    const uint32_t shift = 2u * (bucket + (phi_neutral ? 4u : 0u));
+    uint32_t& cache = wider_read_cache[v];
+    const uint32_t cached = (cache >> shift) & 3u;
+    if (cached != 0u) return cached == 2u;
+    const bool result = scan_value_read_wider(v, bits, phi_neutral);
+    cache |= (result ? 2u : 1u) << shift;
+    return result;
   }
 
   inline bool is_const(uint32_t v) const {
@@ -1373,6 +1391,10 @@ HexStatus propagate_ssa_types(
     if (fn.insts[i].dead != 0u) continue;
     for_each_use(i, [&](uint32_t v) { ctx.use_ids[cursor[v]++] = i; });
   }
+  // Degree counts are no longer needed after CSR construction. Reusing
+  // their storage avoids an additional arena allocation and OOM boundary.
+  ctx.wider_read_cache = use_deg;
+  for (uint32_t v = 0u; v < value_count; ++v) use_deg[v] = 0u;
 
   // ==========================================================================
   // Phase 1: Deterministic seeding (same order as the Resident solver)

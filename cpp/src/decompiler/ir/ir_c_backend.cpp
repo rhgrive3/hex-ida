@@ -809,6 +809,18 @@ struct LoweringCtx {
     return e;
   }
 
+  // Preserve existing immediate GP lowering except for a narrowing pointer
+  // cast: first recover the full register bits, then truncate to W width.
+  CExpr* immediate_gp_word_operand(uint32_t id, uint8_t width, uint64_t pc,
+                                   uint32_t blk, uint32_t depth) const {
+    CExpr* value = build_val_expr(id, depth);
+    if (width == 32u && value &&
+        (value->type.ptr_depth > 0u || value->type.kind == CTYPE_PTR)) {
+      value = integer_register_bits(value, pc, blk);
+    }
+    return builder->make_cast(CType::u(width), value, pc, blk);
+  }
+
   CExpr* build_folded_cmp_expr(const FoldedCmp& fc, uint64_t addr, uint32_t blk, uint32_t depth) const {
     if (fc.op == CMP_NONE) return nullptr;
     if (fc.is_const != 0u || fc.op == CMP_ALWAYS_TRUE || fc.op == CMP_ALWAYS_FALSE) {
@@ -3146,9 +3158,9 @@ struct LoweringCtx {
         // Keep the existing immediate lowering, including the shift-zero case.
         if (insts[sid].op == OP_CONST) {
           const uint64_t n = insts[sid].imm & (w - 1u);
-          CExpr* x = builder->make_cast(uty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+          CExpr* x = immediate_gp_word_operand(ins.src0, w, pc, blk, depth + 1u);
           if (n == 0u) return x;
-          CExpr* x2 = builder->make_cast(uty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+          CExpr* x2 = immediate_gp_word_operand(ins.src0, w, pc, blk, depth + 1u);
           CExpr* lo = builder->make_binary(CBIN_SHR, x, builder->make_const_int(n, uty, false, false, pc, blk), uty, pc, blk);
           CExpr* hi = builder->make_binary(CBIN_SHL, x2, builder->make_const_int(w - n, uty, false, false, pc, blk), uty, pc, blk);
           return builder->make_binary(CBIN_BIT_OR, lo, hi, uty, pc, blk);
@@ -3319,9 +3331,9 @@ struct LoweringCtx {
         const uint8_t w = (ins.width == 32u) ? 32u : 64u;
         const CType uty = CType::u(w);
         const uint64_t lsb = ins.imm & (w - 1u);
-        CExpr* lo_src = builder->make_cast(uty, build_val_expr(ins.src1, depth + 1u), pc, blk);
+        CExpr* lo_src = immediate_gp_word_operand(ins.src1, w, pc, blk, depth + 1u);
         if (lsb == 0u) return lo_src;
-        CExpr* hi_src = builder->make_cast(uty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+        CExpr* hi_src = immediate_gp_word_operand(ins.src0, w, pc, blk, depth + 1u);
         CExpr* lo = builder->make_binary(CBIN_SHR, lo_src, builder->make_const_int(lsb, uty, false, false, pc, blk), uty, pc, blk);
         CExpr* hi = builder->make_binary(CBIN_SHL, hi_src, builder->make_const_int(w - lsb, uty, false, false, pc, blk), uty, pc, blk);
         return builder->make_binary(CBIN_BIT_OR, lo, hi, uty, pc, blk);
