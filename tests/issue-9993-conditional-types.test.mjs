@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {parseLocalTypesHeader,compileParsedHeaderToIr} from '../js/analysis/types/core/c11-header-parser.js';
+import { compileTil1, Til1View } from '../js/analysis/types/core/til-binary-compiler.js';
+import { TilLiteResolver } from '../js/analysis/types/core/til-lite-resolver.js';
+import { HEX_KIND, TIL_NS } from '../js/analysis/types/core/til-lite-data.js';
 const cases=[
   [
     "different typedef",
@@ -275,4 +278,31 @@ test('PR #9993 conditional types: partial composite pointer retains named tag',(
 test('PR #9993 conditional types: 1000 equal branches remain exact',()=>{
  const source='#include "config.h"\nstruct S{\n'+Array.from({length:1000},(_,i)=>'#ifdef X\nint a'+i+';\n#else\nint a'+i+';\n#endif\n').join('')+'};';
  assert.equal(compileParsedHeaderToIr(parseLocalTypesHeader(source)).structLayouts.find(x=>x.name==='S')?.totalSize,4000);
+});
+
+
+// Distinct TIDs with one display name must never resolve by insertion order.
+test('PR #9993 TIL duplicate names retain numeric identity and fail closed on bare lookup', () => {
+  const mk = (tid, name, kind, bits) => ({ tid, name, kind, bits, byteSize: bits / 8, qualifiers: 0, pointeeTid: 0 });
+  const a = mk(TIL_NS.PACK_MIN, 'T', HEX_KIND.STRUCT, 32);
+  const b = mk(TIL_NS.PACK_MIN + 1, 'T', HEX_KIND.UNION, 64);
+  const c = mk(TIL_NS.PACK_MIN + 2, 'Unique', HEX_KIND.STRUCT, 32);
+  const core = new Til1View(compileTil1({ isCore: true, localTidRelative: false, types: [mk(TIL_NS.CORE_MIN, 'T', HEX_KIND.STRUCT, 16)] }));
+  for (const types of [[a,b,c],[b,a,c]]) {
+    const view = new Til1View(compileTil1({ localTidRelative: false, types }));
+    assert.equal(view.getTypeByName('T'), null);
+    assert.equal(view.isTypeNameAmbiguous('T'), true);
+    assert.equal(view.getTypeByTid(a.tid).kind, HEX_KIND.STRUCT);
+    assert.equal(view.getTypeByTid(b.tid).kind, HEX_KIND.UNION);
+    assert.equal(view.getTypeByName('Unique').tid, c.tid);
+    assert.equal(view.isTypeNameAmbiguous('Missing'), false);
+    const resolver = new TilLiteResolver({ coreTilView: core });
+    resolver.mountPack('A', view);
+    assert.equal(resolver.resolveType('T'), null);
+    assert.equal(resolver.resolveType(a.tid).kind, HEX_KIND.STRUCT);
+    assert.equal(resolver.resolveType(b.tid).kind, HEX_KIND.UNION);
+    assert.equal(resolver.resolveType('Unique').tid, c.tid);
+    resolver.unmountPack('A');
+    assert.equal(resolver.resolveType('T').tid, TIL_NS.CORE_MIN);
+  }
 });

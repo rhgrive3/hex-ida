@@ -707,6 +707,7 @@ export class Til1View {
 
     this.typesByTid = new Map();
     this.typesByName = new Map();
+    this.ambiguousTypeNames = new Set();
     this._indexTypes();
   }
 
@@ -798,7 +799,17 @@ export class Til1View {
       if (tid !== TIL_TYPE_INVALID) {
         this.typesByTid.set(tid, desc);
       }
-      if (name) this.typesByName.set(name, desc);
+      if (name && !this.ambiguousTypeNames.has(name)) {
+        const existing = this.typesByName.get(name);
+        if (existing && existing.localTid !== localTid) {
+          // A bare name cannot select one of two distinct type identities.
+          // Keep both numeric IDs resolvable without choosing the last entry.
+          this.typesByName.delete(name);
+          this.ambiguousTypeNames.add(name);
+        } else {
+          this.typesByName.set(name, desc);
+        }
+      }
     }
   }
 
@@ -923,6 +934,10 @@ export class Til1View {
 
   getTypeByName(name) {
     return this.typesByName.get(name) || null;
+  }
+
+  isTypeNameAmbiguous(name) {
+    return this.ambiguousTypeNames.has(name);
   }
 
   parseExtChunk() {
