@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 5
       - name: Exact baseline identity
         run: |
           git rev-parse HEAD
@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 5
       - name: Real expression pipeline with allocation failure injection
         shell: bash
         run: |
@@ -60,3 +60,44 @@ jobs:
             cpp/src/decompiler/ida_expr_ast.cpp cpp/src/decompiler/ida_expr_narrow.cpp cpp/src/decompiler/ida_expr_tidy.cpp \
             -Wl,--wrap=hex_type_arena_bump_alloc -o /tmp/pr9993-oom
           /tmp/pr9993-oom
+  canonical:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Verify exact source and run original ABI regression
+        run: |
+          git merge-base --is-ancestor 85a36cdf9bc0407c60cc68448914250300f3b06c HEAD
+          git diff --exit-code 85a36cdf9bc0407c60cc68448914250300f3b06c HEAD -- cpp js tests scripts
+          node scripts/run-cpp-native-tests.mjs --filter test_arm64_abi_classifier_native --sanitize
+      - name: Test the candidate classifier through the canonical native runner
+        run: |
+          python3 tools/validation/pr9993-isolated/candidate.py
+          cp /tmp/pr9993-classifier-candidate.cpp cpp/src/abi/arm64_abi_classifier.cpp
+          node scripts/run-cpp-native-tests.mjs --filter test_arm64_abi_classifier_native --sanitize
+  registration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Check baseline and candidate registry
+        run: |
+          git merge-base --is-ancestor 85a36cdf9bc0407c60cc68448914250300f3b06c HEAD
+          git diff --exit-code 85a36cdf9bc0407c60cc68448914250300f3b06c HEAD -- cpp js tests scripts
+          node tools/validation/test-registry-check.mjs
+          python3 tools/validation/pr9993-isolated/registration.py
+          node tools/validation/test-registry-check.mjs
+      - name: Run registered expression OOM regression with real sources and sanitizers
+        run: node scripts/run-cpp-native-tests.mjs --filter test_ida_expr_tidy_oom_native --sanitize
