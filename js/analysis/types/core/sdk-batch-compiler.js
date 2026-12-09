@@ -677,18 +677,23 @@ export async function compileSdkBatch(inputs, {
   for (const f of validatedFiles) {
     if (f.kind === 'c-header') {
       const parsed = parseLocalTypesHeader(f.content, { abiAdapter, target, platform, os, arch, predefinedMacros });
-      const deps = [];
+      // PR #9993: 2,000 headers reaching a common header with 120,000
+      // duplicate includes should visit one resolved edge per traversal.
+      // Preserve validation and first-seen edge order (PR9993-DUPINC in
+      // tests/deep-audit-track-04.test.mjs).
+      const deps = new Set();
       for (const inc of parsed.includes) {
         const incCheck = validateSdkFilePath(inc.path);
         if (!incCheck.ok) {
           throw new Error(`Unsafe #include '${inc.path}' in '${f.path}': ${incCheck.error}`);
         }
-        if (byPath.has(incCheck.normalized)) deps.push(incCheck.normalized);
-        else if (byBasename.has(incCheck.normalized.split('/').pop())) {
-          deps.push(byBasename.get(incCheck.normalized.split('/').pop()));
-        }
+        const basename = incCheck.normalized.split('/').pop();
+        const resolved = byPath.has(incCheck.normalized)
+          ? incCheck.normalized
+          : byBasename.get(basename);
+        if (resolved !== undefined) deps.add(resolved);
       }
-      depsByPath.set(f.path, deps);
+      depsByPath.set(f.path, [...deps]);
       parsedUnits.set(f.path, { kind: 'c-header', parsed, path: f.path });
     } else if (f.kind === 'tbd') {
       const parsed = parseTbd(f.content);
