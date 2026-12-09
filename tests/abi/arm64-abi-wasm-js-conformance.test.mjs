@@ -776,8 +776,13 @@ test('PR #9993: new complex spellings and named aggregate ABI agree in JS and so
   for (const suite of SUITES) for (const c of cases) for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {
     const {regs,partial,...t}=c;
     const p={...common,...t};
-    const ret={returnType:p.type,returnBits:p.bits,returnBytes:p.bytes,returnAggregate:p,returnsValue:true};
-    const input=operation==='classifyArguments'?{callPrototype:{args:[p]}}:operation==='classifyCallReturn'?{callPrototype:ret}:ret;
+    // Function-return aggregate evidence lives in functionPrototype. Genuine
+    // complex return values need a complete layout, even when arguments can
+    // use the standard-spelling fast path.
+    const retMembers=p.members??members('double');
+    const ret={returnType:p.type,returnBits:p.bits,bits:p.bits,bytes:p.bytes,alignment:p.alignment,
+      ...(p.aggregate===true?{aggregate:true}:{}),...(p.hfa===true?{hfa:true}:{}),members:retMembers,returnsValue:true};
+    const input=operation==='classifyArguments'?{callPrototype:{args:[p]}}:operation==='classifyCallReturn'?{callPrototype:ret}:{functionPrototype:ret};
     const v={id:c.type+':'+operation,operation,input};
     const j=executeJsClassifier(suite.plugin,v),w=executeWasmClassifier(loaded.exports,classifier,suite.target,v);
     const pick=o=>{const a=operation==='classifyArguments'?o.arguments[0]:o;return {regs:a.regs??(a.reg?[a.reg]:[]),partial:!!(a.partial??o.partial)}};

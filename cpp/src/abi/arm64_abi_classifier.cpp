@@ -484,6 +484,7 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
     } else {
       all_have_align = false;
     }
+    if (check_hfa_types && m.explicit_non_fp) homogeneous = false;
     if (m.type_name != nullptr && m.type_name[0] != '\0') {
       if (check_hfa_types && !is_fp_leaf_type(m, long_double_64)) {
         homogeneous = false;
@@ -682,6 +683,7 @@ inline bool span_is_long_double(const char* p, size_t len) {
 }
 
 inline bool is_fp_leaf_type(const MemberDesc& m, bool long_double_64) {
+  if (m.explicit_non_fp) return false;
   if (m.bits != 16u && m.bits != 32u && m.bits != 64u && m.bits != 128u) return false;
   if (m.bytes > 0u && m.bytes * 8u != m.bits) return false;
   if (!m.type_name) return false;
