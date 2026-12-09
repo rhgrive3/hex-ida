@@ -1705,6 +1705,41 @@ void test_right_shift_does_not_narrow_shared_address() {
   }
 }
 
+void test_neg_does_not_narrow_shared_fp_conversion_input() {
+  // Regression PR #10014 review (ir_ssa_types.cpp:812): NEG W of a call result
+  // that SCVTF S, X also reads must keep the carrier int64_t (0x100000000 ->
+  // 4294967296.0f, not 0.0f). Negative control: a NEG-only use still narrows.
+  using namespace hex::decompiler::ir;
+  TypeEnv env;
+  env.reset();
+  for (const bool wide_use : {false, true}) {
+    SsaHarness h;
+    IrInst insts[3]{};
+    for (auto& in : insts) { in.src0 = kNoVal; in.src1 = kNoVal; in.src2 = kNoVal; }
+    insts[0].op = OP_CALL;
+    insts[0].width = 64u;
+    insts[0].reg_class = REG_CLASS_GP;
+    insts[1].op = OP_NEG;
+    insts[1].width = 32u;
+    insts[1].src0 = 0u;
+    insts[1].reg_class = REG_CLASS_GP;
+    insts[2].op = OP_FP_SCVTF;
+    insts[2].width = 32u;
+    insts[2].imm = 64u;
+    insts[2].src0 = 0u;
+    insts[2].reg_class = REG_CLASS_VEC;
+    SsaFunction fn{};
+    fn.insts = insts;
+    fn.num_insts = wide_use ? 3u : 2u;
+    fn.num_blocks = 1u;
+    IrTypeMap map{};
+    assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+    assert(is_kind(map, 0u, TypeKind::INT_N, wide_use ? 64u : 32u));
+    assert(is_kind(map, 1u, TypeKind::INT_N, 32u));
+    ++g_checks;
+  }
+}
+
 void test_invalid_and_empty() {
   TypeEnv env;
   env.reset();
@@ -1744,6 +1779,7 @@ int main(void) {
   test_sdiv_udiv_does_not_narrow_wider_read_operand();
   test_integer_fp_conversion_preserves_shared_carrier_width();
   test_right_shift_does_not_narrow_shared_address();
+  test_neg_does_not_narrow_shared_fp_conversion_input();
   test_invalid_and_empty();
   printf("test_ir_ssa_types_native: ALL PASS (%u checks)\n", g_checks);
   return 0;
