@@ -1626,6 +1626,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (peek()?.value === '{') {
       consume(); // '{'
       const enumName = name || `__anon_enum_${++anonCounter}`;
+      const enumContext = uncertainConditionByLine.get(enumStart.line) ?? '';
       const items = [];
       let nextVal = 0n;
       let nextValUnknown = false;
@@ -1640,8 +1641,10 @@ export function parseLocalTypesHeader(source, options = {}) {
         }
         let val = nextVal;
         let itemUnknown = nextValUnknown;
+        let conditionalItem = (uncertainConditionByLine.get(itemTok.line) ?? '') !== enumContext;
         if (match('=')) {
           const expr = collectExprUntil(new Set([',', '}']));
+          conditionalItem ||= lastExprTokens.some(tok => (uncertainConditionByLine.get(tok.line) ?? '') !== enumContext);
           const { value: evaluated, unknownMacro } = evaluateAt(expr);
           if (unknownMacro || evaluated === null) {
             itemUnknown = true;
@@ -1650,7 +1653,7 @@ export function parseLocalTypesHeader(source, options = {}) {
             val = typeof evaluated === 'bigint' ? evaluated : BigInt(evaluated);
           }
         }
-        if (itemUnknown) {
+        if (itemUnknown || conditionalItem) {
           // PR #9993: preserve known enumerators after an unresolved value,
           // but report each omitted name rather than inventing a value.
           // Regression: tests/c11-header-9993-attribute-enum.test.mjs.
@@ -2742,6 +2745,10 @@ export function compileParsedHeaderToIr(parsed, {
     const seen=new Set();let result=false;
     while(ref&&!(ref.ptrDepth>0)&&!ref.isFuncPtr){
       if(directUncertain(ref)){result=true;break;}
+      const composite = ref.kind === 'struct' ? parsed.structs.get(ref.name)
+        : ref.kind === 'union' ? parsed.unions.get(ref.name)
+        : ref.kind === 'named' && !parsed.typedefs.has(ref.name) ? (parsed.structs.get(ref.name) ?? parsed.unions.get(ref.name)) : null;
+      if(composite?.layoutUnknown){result=true;break;}
       if(ref.kind!=='named'||!parsed.typedefs.has(ref.name)||seen.has(ref.name))break;
       if(uncertaintyCache.has(ref.name)){result=uncertaintyCache.get(ref.name);break;}
       seen.add(ref.name);ref=parsed.typedefs.get(ref.name);
