@@ -1354,7 +1354,20 @@ export function parseLocalTypesHeader(source, options = {}) {
   const remember=(map,key,context,value)=>{
     let history=map.get(key);if(!history){history=new Map();map.set(key,history);}history.set(context,value);
   };
-  const noteTag=(name,kind,context,line)=>{
+  const fileScopeTagKinds = new Map();
+  const noteTag=(name,kind,context,line,fileScope=false)=>{
+    // Distinct prototype and nested C++ scopes may reuse a tag name.
+    // Diagnose a same-condition collision only for file-scope definitions.
+    if (fileScope) {
+      let byContext = fileScopeTagKinds.get(name);
+      if (!byContext) { byContext = new Map(); fileScopeTagKinds.set(name,byContext); }
+      const priorKind = byContext.get(context);
+      if (priorKind !== undefined && priorKind !== kind && !uncertainTags.has(name)) {
+        uncertainTags.add(name);
+        diagnostics.push({line,message:`Conflicting file-scope tag kinds for ${name}`});
+      }
+      byContext.set(context,kind);
+    }
     let kinds=tagContexts.get(name);if(!kinds){kinds=new Map();tagContexts.set(name,kinds);}
     for(const [priorKind,contexts] of kinds){
       if(priorKind!==kind&&(contexts.size>1||!contexts.has(context))&&(context||contexts.size>1||!contexts.has(''))){
@@ -1605,7 +1618,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     return parts.join(' ');
   }
 
-  function parseEnumSpecifier() {
+  function parseEnumSpecifier(fileScope=false) {
     const enumStart=consume(); // 'enum'
     skipAttributes();
     if (peek()?.value === 'class' || peek()?.value === 'struct') {
@@ -1680,7 +1693,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         return (b & (b - 1n)) === 0n;
       });
       const def = { name: enumName, items, isBitmask, underlyingType, size: 4, align: 4, signed: true, underlyingTilId: TIL_PRIM.I32 };
-      noteTag(enumName,'enum',uncertainConditionByLine.get(enumStart.line)??'',enumStart.line);
+      noteTag(enumName,'enum',uncertainConditionByLine.get(enumStart.line)??'',enumStart.line,fileScope);
       enums.set(enumName, def);
       return { kind: 'enum', name: enumName, ptrDepth: 0, isConst: false };
     }
@@ -1690,7 +1703,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     return { kind: 'enum', name: name || 'int', ptrDepth: 0, isConst: false };
   }
 
-  function parseStructOrUnionSpecifier(tagKind, depth = 0) {
+  function parseStructOrUnionSpecifier(tagKind, depth = 0, fileScope=false) {
     const startPos = pos;
     const startTok = consume(); // 'struct' or 'union'
     const preAttr1 = skipAttributes();
@@ -1834,7 +1847,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         members: [],
       };
       remember(definitionHistory,tagKind+':'+structName,entryCondition,{def,line:startTok.line});
-      noteTag(structName,tagKind,entryCondition,startTok.line);
+      noteTag(structName,tagKind,entryCondition,startTok.line,fileScope);
       targetMap.set(structName, def);
       const ref = { kind: tagKind, name: structName, ptrDepth: 0, isConst: false };
       compositeDefinitions.add(ref);
@@ -1901,7 +1914,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     return 'int';
   }
 
-  function parseTypeSpecifier(depth = 0) {
+  function parseTypeSpecifier(depth = 0, fileScope=false) {
     if (depth > maxDepth) {
       diagnostics.push({ line: peek()?.line || 0, message: `Max parser recursion depth (${maxDepth}) exceeded` });
       return null;
@@ -1925,14 +1938,14 @@ export function parseLocalTypesHeader(source, options = {}) {
         continue;
       }
       if (t.value === 'struct' || t.value === 'union') {
-        const res = parseStructOrUnionSpecifier(t.value, depth);
+        const res = parseStructOrUnionSpecifier(t.value, depth, fileScope);
         res.isConst = res.isConst || isConst;
         if (explicitAlign) res.explicitAlign = explicitAlign;
         if (alignUnknown) res.alignUnknown = true;
         return res;
       }
       if (t.value === 'enum') {
-        const res = parseEnumSpecifier();
+        const res = parseEnumSpecifier(fileScope);
         res.isConst = res.isConst || isConst;
         if (explicitAlign) res.explicitAlign = explicitAlign;
         if (alignUnknown) res.alignUnknown = true;
@@ -2302,7 +2315,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const typedefStart=pos;
       const typedefContext=uncertainConditionByLine.get(t.line)??'';
       consume();
-      const baseType = parseTypeSpecifier(0);
+      const baseType = parseTypeSpecifier(0, true);
       if (!baseType) {
         diagnostics.push({ line: t.line, message: 'Malformed typedef base type' });
         panicRecover();
@@ -2337,7 +2350,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
 
     const startLine = t.line;
-    const baseType = parseTypeSpecifier(0);
+    const baseType = parseTypeSpecifier(0, true);
     if (!baseType) {
       diagnostics.push({ line: startLine, message: `Unexpected token '${t.value}'` });
       panicRecover();
@@ -2416,7 +2429,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       uncertainTypedefs.add(name);diagnostics.push({line:defs.at(-1).line,message:`Conflicting conditional typedef for ${name}`});
     }
   }
-  for(const name of uncertainTags)for(const map of [structs,unions]){
+  for(const name of uncertainTags)for(const map of [structs,unions,enums]){
     const def=map.get(name);if(def){def.layoutUnknown=true;def.layoutState='partial';}
   }
   const resolvedLayoutCache = new Map();
