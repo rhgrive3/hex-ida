@@ -1545,6 +1545,28 @@ static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
     build_unproto(b, prog, 16u, true);
     CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
+  // Review 4849534573: a reload at SP+0 does not classify SP+8 as a
+  // caller local. The callee can read both stacked arguments and then
+  // write the result through x0, which aliases the first slot.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_stp_x_off(29u, 30u, 31u, 16),
+        enc_add_x_sp(29u, 16u),
+        enc_movz(8u, 99u), enc_movz(9u, 100u),
+        enc_str_x_sp(8u, 0u), enc_str_x_sp(9u, 8u),
+        enc_add_x_sp(0u, 0u),
+        enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_bl(16),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 16),
+        enc_add_sp(32u), enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
 }
 
 static void test_deep_unbounded_sp_and_memory_ssa() {
