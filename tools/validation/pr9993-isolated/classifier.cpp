@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 #include "abi/arm64_abi_classifier.hpp"
 using namespace hex::abi;
 struct Case { const char* name; TypeDesc t; RegBank bank; unsigned count; bool partial; };
@@ -22,7 +23,7 @@ int main() {
   TypeDesc contradictory=agg("struct complex",false); contradictory.abi_class_hint="complex";
   TypeDesc real_bad=agg("double _Complex",false);
   TypeDesc real_good=agg("double _Complex",true);
-  Case cases[]={
+  std::vector<Case> cases={
     {"normal GP",agg("struct Pair",false),RegBank::GP,2,false},
     {"normal HFA",agg("struct Pair",true),RegBank::FP,2,false},
     {"tag GP",agg("struct complex",false),RegBank::GP,2,false},
@@ -39,8 +40,24 @@ int main() {
     {"contradictory hint",contradictory,RegBank::NONE,0,true},
     {"contradictory member",real_bad,RegBank::NONE,0,true},
   };
+  TypeDesc gnu=real; gnu.type_name="__complex__ double";
+  TypeDesc gnushort=real; gnushort.type_name="__complex double";
+  TypeDesc unknownNamespace=unknown; unknownNamespace.type_name="ns::Complex";
+  TypeDesc unknownTemplate=unknown; unknownTemplate.type_name="std::complex<double>";
+  TypeDesc badGNU=bad; badGNU.type_name="__complex__ int";
+  cases.push_back({"trailing qualifier GP",agg("Complex const",false),RegBank::GP,2,false});
+  cases.push_back({"template GP",agg("std::complex<double>",false),RegBank::GP,2,false});
+  cases.push_back({"unknown namespace",unknownNamespace,RegBank::NONE,0,true});
+  cases.push_back({"unknown template",unknownTemplate,RegBank::NONE,0,true});
+  cases.push_back({"GNU complex",gnu,RegBank::FP,2,false});
+  cases.push_back({"GNU short complex",gnushort,RegBank::FP,2,false});
+  cases.push_back({"GNU malformed",badGNU,RegBank::NONE,0,true});
+  TypeDesc badHfa=agg("struct Complex",false); badHfa.is_hfa=TriBool::TRUE_VAL;
+  cases.push_back({"named contradictory HFA",badHfa,RegBank::NONE,0,true});
   unsigned passed=0,total=0;
   for(auto v:{Arm64AbiVariant::AAPCS64,Arm64AbiVariant::DARWIN_ARM64}) {
+    TypeDesc longCx{};longCx.type_name="long double _Complex";longCx.bits=v==Arm64AbiVariant::AAPCS64?256:128;longCx.bytes=longCx.bits/8;longCx.alignment=longCx.bytes/2;
+    cases.push_back({"platform long double complex",longCx,RegBank::FP,2,false});
     for(auto &c:cases) {
       CallPrototype p{}; p.has_args=true; p.arg_count=1; p.args=&c.t; p.has_return=true; p.ret=c.t;
       ClassifiedCallArgs a{}; ClassifiedReturn r{}, f{};
@@ -55,6 +72,7 @@ int main() {
       verify("call-return",r.partial,r.reg_count,r.regs);
       verify("function-return",f.partial,f.reg_count,f.regs);
     }
+    cases.pop_back();
   }
   std::printf("native classifier: %u/%u PASS\n",passed,total);
   return passed==total?0:1;
