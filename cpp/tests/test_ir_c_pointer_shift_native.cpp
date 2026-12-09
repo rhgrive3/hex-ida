@@ -47,6 +47,27 @@ void emit(std::ostream& generated, const char* name, uint32_t shift) {
   }
   generated.write(res.text, res.text_len) << '\n';
 }
+
+void emit_words(std::ostream& generated, const char* name, const uint32_t* words, uint32_t count) {
+  hex::Arena sa, oa;
+  sa.init_fixed(scratch, sizeof(scratch));
+  oa.init_fixed(output, sizeof(output));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = count;
+  in.base_addr = 0x1000u;
+  in.name = name;
+  in.name_len = std::strlen(name);
+  in.emit_stdint_header = true;
+  IrV2Result res{};
+  const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
+  if (status != HEX_OK || !res.validate.ok || res.loss_flags || !res.text || !res.text_len) {
+    std::fprintf(stderr, "%s did not decompile faithfully: status=%d stage=%d loss=%u\n",
+                 name, status, res.failed_stage, res.loss_flags);
+    std::abort();
+  }
+  generated.write(res.text, res.text_len) << '\n';
+}
 }  // namespace
 
 // Regression PR #10014 review (ir_ssa_types.cpp:812/822, ir_c_backend.cpp:2382):
@@ -74,6 +95,13 @@ int main() {
   emit(generated, "extr_hi_w", 0x13821000u);
   emit(generated, "extr_lo_w", 0x13801040u);
   emit(generated, "extr_zero_w", 0x13800040u);
+  emit(generated, "mvn_w", 0x2a2003e0u);
+  {
+    const uint32_t ldrsb_ror_x_words[] = {0x39c00000u, 0x93c01000u, 0xd65f03c0u};
+    emit_words(generated, "ldrsb_ror_x", ldrsb_ror_x_words, 3u);
+    const uint32_t ldrsb_extr_x_words[] = {0x39c00000u, 0x93c11000u, 0xd65f03c0u};
+    emit_words(generated, "ldrsb_extr_x", ldrsb_extr_x_words, 3u);
+  }
   generated << R"C(
 #include <stdio.h>
 
@@ -95,6 +123,12 @@ int main(void) {
     if ((uint32_t)extr_hi_w(p, 0, other) != ((other >> 4) | (w << 28))) return 7;
     if ((uint32_t)extr_lo_w(p, 0, other) != ((w >> 4) | (other << 28))) return 8;
     if ((uint32_t)extr_zero_w(p, 0, other) != w) return 9;
+    if ((uint32_t)mvn_w(p, 0, 0) != ~w) return 10;
+  }
+  {
+    int8_t neg = -1;
+    if ((uint64_t)ldrsb_ror_x(&neg) != UINT64_C(0xf00000000fffffff)) return 11;
+    if ((uint64_t)ldrsb_extr_x(&neg, UINT64_C(0x1122334455667788)) != UINT64_C(0xf112233445566778)) return 12;
   }
   puts("pointer shift: W LSR/ASR of a shared address carrier pass");
   return 0;

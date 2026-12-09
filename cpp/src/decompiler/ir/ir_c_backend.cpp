@@ -813,7 +813,7 @@ struct LoweringCtx {
   // cast: first recover the full register bits, then truncate to W width.
   CExpr* immediate_gp_word_operand(uint32_t id, uint8_t width, uint64_t pc,
                                    uint32_t blk, uint32_t depth) const {
-    CExpr* value = build_val_expr(id, depth);
+    CExpr* value = build_gp_input_for_fp(id, width, pc, blk, depth);
     if (width == 32u && value &&
         (value->type.ptr_depth > 0u || value->type.kind == CTYPE_PTR)) {
       value = integer_register_bits(value, pc, blk);
@@ -2428,10 +2428,11 @@ struct LoweringCtx {
       case OP_NOT: {
         // ~x is evaluated in the promoted type of x: an X-register NOT of a value that
         // was typed as a 32-bit integer must widen first, or the high half is lost.
-        CExpr* operand = build_val_expr(ins.src0, depth + 1u);
         if (ins.reg_class == REG_CLASS_GP && (ins.width == 32u || ins.width == 64u)) {
-          operand = builder->make_cast(CType::u(ins.width), operand, pc, blk);
+          CExpr* operand = gp_word_operand(ins.src0, ins.width, pc, blk, depth + 1u);
+          return builder->make_unary(CUN_BIT_NOT, operand, ty, pc, blk);
         }
+        CExpr* operand = build_val_expr(ins.src0, depth + 1u);
         return builder->make_unary(CUN_BIT_NOT, operand, ty, pc, blk);
       }
 
