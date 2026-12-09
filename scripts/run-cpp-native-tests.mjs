@@ -302,7 +302,7 @@ async function main() {
 
       let runRes;
       try {
-        runRes = await execAsync(binPath, [], { cwd: ROOT, env: runEnv, timeoutMs: testTimeoutMs });
+        runRes = await execAsync(binPath, [], { cwd: ROOT, env: { ...runEnv, HEX_NATIVE_TEST_WORK_DIR: work.dir }, timeoutMs: testTimeoutMs });
       } finally {
         try { fs.rmSync(binPath, { force: true }); } catch {}
       }

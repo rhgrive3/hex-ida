@@ -592,6 +592,7 @@ struct LoweringCtx {
   const uint8_t* callee_saved_spill_only = nullptr;
   uint8_t* callee_saved_local_used = nullptr;
   bool objc_c_syntax = false;
+  bool emit_stdint_header = false;
   bool promote_sp = false;
   const uint8_t* has_sp_off = nullptr;
   const int64_t* sp_off = nullptr;
@@ -806,6 +807,18 @@ struct LoweringCtx {
       return builder->make_bit_cast(CType::u(bits), e, addr, blk);
     }
     return e;
+  }
+
+  // Preserve existing immediate GP lowering except for a narrowing pointer
+  // cast: first recover the full register bits, then truncate to W width.
+  CExpr* immediate_gp_word_operand(uint32_t id, uint8_t width, uint64_t pc,
+                                   uint32_t blk, uint32_t depth) const {
+    CExpr* value = build_gp_input_for_fp(id, width, pc, blk, depth);
+    if (width == 32u && value &&
+        (value->type.ptr_depth > 0u || value->type.kind == CTYPE_PTR)) {
+      value = integer_register_bits(value, pc, blk);
+    }
+    return builder->make_cast(CType::u(width), value, pc, blk);
   }
 
   CExpr* build_folded_cmp_expr(const FoldedCmp& fc, uint64_t addr, uint32_t blk, uint32_t depth) const {
@@ -1626,18 +1639,168 @@ struct LoweringCtx {
       return t;
     };
 
+    bool has_variadic_arg = site && site->has_proto && site->variadic_arg_count > 0u;
+    if (site && site->has_proto && !has_variadic_arg) {
+      for (uint32_t a = 0u; a < site->arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
+        if (site->abi.args[a].is_variadic_anonymous) {
+          has_variadic_arg = true;
+          break;
+        }
+      }
+    }
+    const bool known_variadic = site && site->has_proto && (site->is_variadic || has_variadic_arg);
+    const bool variadic_fixed_short = known_variadic && site->fixed_param_count > argc;
+    // A proven nonvariadic scalar signature is a real declaration, not a
+    // guessed function-pointer cast with a fictitious uint64_t return.
+    bool known_scalar_proto = site && site->has_proto && !site->proto_inferred &&
+        !known_variadic && !site->abi.uses_x8_sret && !site->abi.ret.is_aggregate &&
+        argc == site->arg_count && argc <= hex::abi::kMaxClassifierArgs;
+    bool requires_scalar_proto = false;
+    if (known_scalar_proto) {
+      using Class = hex::abi::AbiClass;
+      for (uint32_t i = 0; i < argc; ++i) {
+        const auto& a = site->abi.args[i];
+        if (a.is_aggregate || a.is_variadic_anonymous ||
+            (a.abi_class != Class::FP && a.abi_class != Class::INTEGER &&
+             a.abi_class != Class::WIDE_INTEGER &&
+             !(a.abi_class == Class::POINTER && a.bits == 64u &&
+               a.scalar_pointee != hex::decomp::ir::ScalarPointeeKind::NONE))) {
+          known_scalar_proto = false;
+          break;
+        }
+        if ((a.abi_class == Class::FP && a.bits == 32u) ||
+            (a.abi_class == Class::WIDE_INTEGER && a.bits == 128u) ||
+            (a.abi_class == Class::INTEGER && a.bits == 128u)) {
+          requires_scalar_proto = true;
+        }
+      }
+    }
+    known_scalar_proto = known_scalar_proto && requires_scalar_proto;
+    const uint32_t sig_param_count =
+        known_variadic
+            ? (variadic_fixed_short ? argc : site->fixed_param_count)
+            : argc;
+
+    // Canonical fixed parameter types come from the resolved ABI binding,
+    // never from the expression used at one call site. In particular a
+    // signed integer reached by a bitwise operation still has the callee's
+    // signed fixed type, and S0 must not be numerically converted from D0.
+    bool variadic_fixed_invalid = false;
+    if ((known_scalar_proto || (known_variadic && !variadic_fixed_short)) && !self_call) {
+      using Class = hex::abi::AbiClass;
+      const CType ptr_int_ty = emit_stdint_header
+                                   ? CType::custom(hex::StringView("uintptr_t", 9u), 64u)
+                                   : CType::u(64u);
+      for (uint32_t i = 0u; i < sig_param_count; ++i) {
+        CExpr* value = arg_buf[i];
+        CType target = CType::unknown();
+        if (i < site->arg_count && i < hex::abi::kMaxClassifierArgs && value) {
+          const auto& binding = site->abi.args[i];
+          const bool exact_pos = binding.param_index == static_cast<int32_t>(i) &&
+                                 !binding.is_variadic_anonymous && !binding.is_aggregate;
+          const bool scalar_fp = value->type.kind == CTYPE_FLOAT && value->type.ptr_depth == 0u;
+          const bool ptr = value->type.ptr_depth > 0u || value->type.kind == CTYPE_PTR;
+          const bool gp = !ptr && (value->type.kind == CTYPE_INT || value->type.kind == CTYPE_UINT);
+          // W-register definitions clear the upper X bits. A narrow C type
+          // alone (especially a parameter, PHI or call result) cannot prove this.
+          const uint32_t raw = site->arg_value_ids[i];
+          const uint32_t root = follow_copies(insts, inst_count, raw);
+          const bool narrow_zext = root < inst_count && insts[root].op == OP_ZEXT &&
+              value->type.kind == CTYPE_UINT &&
+              (value->type.width_bits == 8u || value->type.width_bits == 16u) &&
+              insts[root].imm == value->type.width_bits;
+          const bool w_zero_extended = gp && (value->type.width_bits == 32u || narrow_zext) &&
+              binding.reg_count == 1u && binding.regs[0].bank == hex::abi::RegBank::GP &&
+              (binding.bits == 32u || binding.bits == 64u) && root < inst_count &&
+              insts[root].reg_class == REG_CLASS_GP && insts[root].width == 32u &&
+              insts[root].op != OP_PARAM && insts[root].op != OP_PHI &&
+              insts[root].op != OP_CALL && insts[root].op != OP_ICALL &&
+              insts[root].op != OP_CALL_CLOBBER && insts[root].op != OP_CALLEE_SAVED;
+          // Unsigned byte/halfword loads write a zero-extended GP result.
+          // Require the defining memory operation, not merely a narrow C type.
+          const bool narrow_load_zero_extended = gp && value->type.kind == CTYPE_UINT &&
+              (value->type.width_bits == 8u || value->type.width_bits == 16u) &&
+              binding.reg_count == 1u && binding.regs[0].bank == hex::abi::RegBank::GP &&
+              root < inst_count && insts[root].reg_class == REG_CLASS_GP &&
+              (insts[root].op == OP_MEM_LOAD || insts[root].op == OP_LOAD) &&
+              insts[root].mem_bytes * 8u == value->type.width_bits &&
+              (insts[root].mem_flags & (IR_MEM_SIGNED | IR_MEM_FP_SIMD)) == 0u &&
+              insts[root].is_signed_hint == 0u;
+          if (w_zero_extended) {
+            value = required_cast(CType::u(32u), value, ins.pc, ins.block);
+            if (!value) {
+              variadic_fixed_invalid = true;
+              if (unknown_arg_count) ++*unknown_arg_count;
+              continue;
+            }
+          }
+          if (exact_pos && binding.abi_class == Class::FP &&
+              (binding.bits == 32u || binding.bits == 64u) &&
+              scalar_fp && value->type.width_bits == binding.bits) {
+            target = CType::f(static_cast<uint8_t>(binding.bits));
+          } else if (exact_pos && binding.abi_class == Class::POINTER && binding.bits == 64u &&
+                     (ptr || (gp && (value->type.width_bits == 64u || w_zero_extended)))) {
+            using Pointee = hex::decomp::ir::ScalarPointeeKind;
+            CType pointee = CType::void_t();
+            switch (binding.scalar_pointee) {
+              case Pointee::I32: pointee = CType::i(32u); break;
+              case Pointee::F32: pointee = CType::f(32u); break;
+              case Pointee::F64: pointee = CType::f(64u); break;
+              default: break;
+            }
+            target = CType::ptr_to(pointee);
+            if (!ptr) value = required_cast(ptr_int_ty, value, ins.pc, ins.block);
+          } else if (exact_pos &&
+                     (binding.abi_class == Class::INTEGER || binding.abi_class == Class::WIDE_INTEGER) &&
+                     (binding.bits == 8u || binding.bits == 16u || binding.bits == 32u ||
+                      binding.bits == 64u || binding.bits == 128u) &&
+                     ((gp && (value->type.width_bits >= binding.bits || w_zero_extended ||
+                              (narrow_load_zero_extended && binding.bits <= 64u))) || (ptr && binding.bits <= 64u))) {
+            target = binding.is_signed ? CType::i(static_cast<uint8_t>(binding.bits))
+                                       : CType::u(static_cast<uint8_t>(binding.bits));
+            if (ptr) value = required_cast(ptr_int_ty, value, ins.pc, ins.block);
+          } else if (exact_pos && binding.abi_class == Class::VECTOR && !ptr &&
+                     value->type.width_bits == binding.bits && value->type.kind == CTYPE_CUSTOM &&
+                     ((binding.bits == 64u && value->type.custom_name == hex::StringView("hex_vec64_t", 11u)) ||
+                      (binding.bits == 128u && value->type.custom_name == hex::StringView("hex_vec128_t", 12u)))) {
+            target = value->type;
+          }
+        }
+        if (!target.is_known() || !value) {
+          variadic_fixed_invalid = true;
+          if (unknown_arg_count) ++*unknown_arg_count;
+          continue;
+        }
+        if (!target.equals(value->type)) {
+          value = required_cast(target, value, ins.pc, ins.block);
+        }
+        arg_buf[i] = value;
+        if (!value) {
+          variadic_fixed_invalid = true;
+          if (unknown_arg_count) ++*unknown_arg_count;
+        }
+      }
+    }
+
+    auto effective_call_ret = [&]() -> CType {
+      CType r = ret_ty;
+      if (ins.op == OP_TAILCALL && r.kind == CTYPE_VOID && r.ptr_depth == 0u &&
+          self_ret_type.is_known() && !(self_ret_type.kind == CTYPE_VOID && self_ret_type.ptr_depth == 0u)) {
+        r = normalize_sig_type(self_ret_type, false);
+      }
+      return r;
+    };
+
     auto make_typed_call = [&](CExpr* callee_expr) -> CExpr* {
       CType param_tys[kMaxCArgBuf];
-      for (uint32_t i = 0u; i < argc; ++i) {
+      const bool emit_variadic = known_variadic && !variadic_fixed_short && sig_param_count > 0u;
+      const uint32_t pcnt = emit_variadic ? sig_param_count : argc;
+      for (uint32_t i = 0u; i < pcnt; ++i) {
         const CType raw_pt = arg_buf[i] ? arg_buf[i]->type : CType::unknown();
         param_tys[i] = normalize_sig_type(raw_pt, true);
       }
-      CType fn_ret = normalize_sig_type(ret_ty, false);
-      if (ins.op == OP_TAILCALL && fn_ret.kind == CTYPE_VOID && fn_ret.ptr_depth == 0u &&
-          self_ret_type.is_known() && !(self_ret_type.kind == CTYPE_VOID && self_ret_type.ptr_depth == 0u)) {
-        fn_ret = normalize_sig_type(self_ret_type, false);
-      }
-      const CType fn_ptr_ty = builder->make_func_ptr_type(fn_ret, param_tys, argc);
+      const CType fn_ret = normalize_sig_type(effective_call_ret(), false);
+      const CType fn_ptr_ty = builder->make_func_ptr_type(fn_ret, param_tys, pcnt, emit_variadic);
       if (callee_expr && (callee_expr->type.kind != CTYPE_FUNC_PTR || !callee_expr->type.equals(fn_ptr_ty))) {
         CExpr* cast_callee = builder->make_cast(fn_ptr_ty, callee_expr, ins.pc, ins.block);
         if (cast_callee) {
@@ -1649,12 +1812,15 @@ struct LoweringCtx {
     };
 
     bool need_typed_unproto_cast = false;
-    if (!self_call && (!site || !site->has_proto)) {
+    bool fail_closed_unproto_decl = false;
+    const CFuncSig* direct_call_sig = nullptr;
+    if (!self_call) {
       bool has_f32_arg = false;
       bool has_wide128_arg = false;
+      bool has_scalar128_arg = false;
       bool has_vector128_arg = false;
       bool has_unknown_arg_type = false;
-      for (uint32_t i = 0u; i < argc; ++i) {
+      for (uint32_t i = 0u; i < sig_param_count; ++i) {
         const CExpr* arg = arg_buf[i];
         if (!arg || !arg->type.is_known()) {
           has_unknown_arg_type = true;
@@ -1664,19 +1830,52 @@ struct LoweringCtx {
           has_f32_arg = true;
         } else if (arg->type.ptr_depth == 0u && arg->type.width_bits == 128u) {
           has_wide128_arg = true;
+          if (arg->type.kind == CTYPE_INT || arg->type.kind == CTYPE_UINT) {
+            has_scalar128_arg = true;
+          }
           if (arg->type.kind == CTYPE_CUSTOM &&
               arg->type.custom_name == hex::StringView("hex_vec128_t", 12u)) has_vector128_arg = true;
         }
       }
-      if ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u) {
-        if (!has_vector128_arg || has_unknown_arg_type) {
-          if (unknown_arg_count) ++*unknown_arg_count;
+      if (!site || !site->has_proto) {
+        if ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u) {
+          if (!has_vector128_arg || has_unknown_arg_type) {
+            if (unknown_arg_count) ++*unknown_arg_count;
+          }
+        }
+        if ((has_f32_arg || has_wide128_arg) && unknown_arg_count && has_unknown_arg_type) {
+          ++*unknown_arg_count;
         }
       }
-      if ((has_f32_arg || has_wide128_arg) && !has_unknown_arg_type) {
+      if (known_variadic || known_scalar_proto) {
+        // Keep one canonical prototype (`extern ret fn(fixed..., ...);`)
+        // across calls with 0 or >=1 anonymous args so fixed float / __int128
+        // parameters never suffer default argument promotion or split lowering.
+        if (!variadic_fixed_short && !variadic_fixed_invalid && sig_param_count > 0u && !has_unknown_arg_type) {
+          CType fixed_tys[kMaxCArgBuf];
+          for (uint32_t i = 0u; i < sig_param_count; ++i) {
+            fixed_tys[i] = normalize_sig_type(arg_buf[i]->type, true);
+          }
+          const CType sig_ret = normalize_sig_type(effective_call_ret(), false);
+          direct_call_sig = builder->make_func_sig(sig_ret, fixed_tys, sig_param_count, known_variadic);
+        }
+        if (!direct_call_sig) {
+          // Unconditionally fail closed whenever a sound variadic prototype
+          // cannot be constructed (short fixed args, 0 fixed params, unknown
+          // fixed arg type, or OOM).
+          fail_closed_unproto_decl = true;
+          if (unknown_arg_count) ++*unknown_arg_count;
+        }
+      } else if ((has_f32_arg || has_scalar128_arg ||
+                  ((!site || !site->has_proto) && has_wide128_arg)) &&
+                 !has_unknown_arg_type) {
+        // Preserve a typed call when float or scalar 128-bit args are passed,
+        // because CPrinter emits unprototyped extern declarations (`extern ret fn();`)
+        // where default argument promotion would promote float -> double.
         need_typed_unproto_cast = true;
-      } else if ((has_f32_arg || has_wide128_arg) && unknown_arg_count) {
-        ++*unknown_arg_count;
+      } else if (site && site->has_proto && (has_f32_arg || has_scalar128_arg) && has_unknown_arg_type) {
+        fail_closed_unproto_decl = true;
+        if (unknown_arg_count) ++*unknown_arg_count;
       }
     }
 
@@ -1766,14 +1965,55 @@ struct LoweringCtx {
       const uint32_t fn = format_prefixed_hex("sub_", ins.imm, fbuf, sizeof(fbuf));
       direct_callee = hex::StringView(fbuf, fn);
     }
+    // Explicitly classified anonymous scalar operands have known promoted C
+    // types; inferred register-only tails intentionally retain the existing view.
+    if (known_variadic && site && !site->abi.uses_x8_sret) {
+      using Class = hex::abi::AbiClass;
+      for (uint32_t i = sig_param_count; i < argc && i < site->arg_count && i < hex::abi::kMaxClassifierArgs; ++i) {
+        const auto& a = site->abi.args[i];
+        CExpr* v = arg_buf[i];
+        if (!a.is_variadic_anonymous || !v || a.param_index != static_cast<int32_t>(i) || a.is_aggregate) continue;
+        const bool integer = v->type.ptr_depth == 0u && (v->type.kind == CTYPE_INT || v->type.kind == CTYPE_UINT);
+        if (a.abi_class == Class::INTEGER || a.abi_class == Class::WIDE_INTEGER) {
+          const uint32_t promoted_bits = a.bits < 32u ? 32u : a.bits;
+          const bool promoted_signed = a.bits < 32u || a.is_signed;
+          // An X-register constant may have a narrow inferred C literal type,
+          // although its defining instruction proves the full register value.
+          const uint32_t raw = follow_copies(insts, inst_count, site->arg_value_ids[i]);
+          const bool proven_x_const = raw < inst_count && insts[raw].op == OP_CONST &&
+              insts[raw].reg_class == REG_CLASS_GP && insts[raw].width == 64u &&
+              a.reg_count == 1u && a.regs[0].bank == hex::abi::RegBank::GP &&
+              promoted_bits <= 64u && v->kind == CEXPR_CONST_INT;
+          if (integer && (promoted_bits == 32u || promoted_bits == 64u || promoted_bits == 128u) &&
+              (v->type.width_bits >= a.bits || proven_x_const)) {
+            const CType target = promoted_signed ? CType::i(static_cast<uint8_t>(promoted_bits))
+                                                 : CType::u(static_cast<uint8_t>(promoted_bits));
+            arg_buf[i] = required_cast(target, v, ins.pc, ins.block);
+            if (arg_buf[i]) continue;
+          }
+          fail_closed_unproto_decl = true;
+          if (unknown_arg_count) ++*unknown_arg_count;
+        }
+      }
+    }
     const bool has_unproto_ret_plan =
-        (!self_call && (!site || !site->has_proto) && call_ret_plans &&
-         call_ret_plans->get(idx).kind != kRetPlanNone);
+        (!self_call && call_ret_plans &&
+         ((!site || !site->has_proto)
+              ? call_ret_plans->get(idx).kind != kRetPlanNone
+              : call_ret_plans->get(idx).kind == kRetPlanVec128));
     if (need_typed_unproto_cast || has_unproto_ret_plan) {
       CExpr* callee_var = builder->make_var(direct_callee, CType::ptr_to(CType::void_t()), ins.pc, ins.block);
       return make_typed_call(callee_var);
     }
-    return builder->make_call(direct_callee, arg_buf, argc, ret_ty, ins.pc, ins.block);
+    const CType direct_ret = effective_call_ret();
+    CExpr* call_e = builder->make_call(direct_callee, arg_buf, argc, direct_ret, ins.pc, ins.block);
+    if (call_e) {
+      call_e->call_sig = direct_call_sig;
+      if (fail_closed_unproto_decl) {
+        call_e->flags |= kCExprFlagNoUnprotoDecl;
+      }
+    }
+    return call_e;
   }
 
   // True when the value belongs to the architectural NZCV SSA slot.
@@ -2151,7 +2391,13 @@ struct LoweringCtx {
         // Enforce the operation's width and signedness independently of
         // inferred local types: left shifting signed or right shifting a
         // wider/signed operand does not model the corresponding A64 shift.
-        CExpr* lhs = builder->make_cast(operand_ty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+        // A pointer-typed carrier (e.g. a call result also used as an address)
+        // must first become its 64-bit register bits; casting a pointer
+        // directly to a narrower integer is UB and rejected by
+        // -Werror=pointer-to-int-cast (PR #10014 review: LSR/ASR W of a
+        // shared X0 address).
+        CExpr* lhs = builder->make_cast(
+            operand_ty, integer_register_bits(build_val_expr(ins.src0, depth + 1u), pc, blk), pc, blk);
         CExpr* rhs = build_val_expr(ins.src1, depth + 1u);
         const uint64_t shift_mask = static_cast<uint64_t>(bits - 1u);
         const uint32_t rhs_id = follow_copies(insts, inst_count, ins.src1);
@@ -2182,10 +2428,11 @@ struct LoweringCtx {
       case OP_NOT: {
         // ~x is evaluated in the promoted type of x: an X-register NOT of a value that
         // was typed as a 32-bit integer must widen first, or the high half is lost.
-        CExpr* operand = build_val_expr(ins.src0, depth + 1u);
         if (ins.reg_class == REG_CLASS_GP && (ins.width == 32u || ins.width == 64u)) {
-          operand = builder->make_cast(CType::u(ins.width), operand, pc, blk);
+          CExpr* operand = gp_word_operand(ins.src0, ins.width, pc, blk, depth + 1u);
+          return builder->make_unary(CUN_BIT_NOT, operand, ty, pc, blk);
         }
+        CExpr* operand = build_val_expr(ins.src0, depth + 1u);
         return builder->make_unary(CUN_BIT_NOT, operand, ty, pc, blk);
       }
 
@@ -2912,9 +3159,9 @@ struct LoweringCtx {
         // Keep the existing immediate lowering, including the shift-zero case.
         if (insts[sid].op == OP_CONST) {
           const uint64_t n = insts[sid].imm & (w - 1u);
-          CExpr* x = builder->make_cast(uty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+          CExpr* x = immediate_gp_word_operand(ins.src0, w, pc, blk, depth + 1u);
           if (n == 0u) return x;
-          CExpr* x2 = builder->make_cast(uty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+          CExpr* x2 = immediate_gp_word_operand(ins.src0, w, pc, blk, depth + 1u);
           CExpr* lo = builder->make_binary(CBIN_SHR, x, builder->make_const_int(n, uty, false, false, pc, blk), uty, pc, blk);
           CExpr* hi = builder->make_binary(CBIN_SHL, x2, builder->make_const_int(w - n, uty, false, false, pc, blk), uty, pc, blk);
           return builder->make_binary(CBIN_BIT_OR, lo, hi, uty, pc, blk);
@@ -3085,9 +3332,9 @@ struct LoweringCtx {
         const uint8_t w = (ins.width == 32u) ? 32u : 64u;
         const CType uty = CType::u(w);
         const uint64_t lsb = ins.imm & (w - 1u);
-        CExpr* lo_src = builder->make_cast(uty, build_val_expr(ins.src1, depth + 1u), pc, blk);
+        CExpr* lo_src = immediate_gp_word_operand(ins.src1, w, pc, blk, depth + 1u);
         if (lsb == 0u) return lo_src;
-        CExpr* hi_src = builder->make_cast(uty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+        CExpr* hi_src = immediate_gp_word_operand(ins.src0, w, pc, blk, depth + 1u);
         CExpr* lo = builder->make_binary(CBIN_SHR, lo_src, builder->make_const_int(lsb, uty, false, false, pc, blk), uty, pc, blk);
         CExpr* hi = builder->make_binary(CBIN_SHL, hi_src, builder->make_const_int(w - lsb, uty, false, false, pc, blk), uty, pc, blk);
         return builder->make_binary(CBIN_BIT_OR, lo, hi, uty, pc, blk);
@@ -3155,6 +3402,7 @@ struct LoweringCtx {
             if (unhandled_op_count) ++*unhandled_op_count;
             return make_var_for_inst(idx, pc, blk);
         }
+        if (uses_math_header) *uses_math_header = true;
         CExpr* args[1] = {fp_scalar_operand(ins.src0, ins.width, pc, blk, depth)};
         return builder->make_call(hex::StringView(fn, cstr_len_bounded(fn, 32u)), args, 1u, ty, pc, blk);
       }
@@ -3165,8 +3413,13 @@ struct LoweringCtx {
       case OP_FP_MINNM: {
         const bool f32 = (ins.width == 32u);
         const char* fn = nullptr;
-        if (ins.op == OP_FP_MAXNM)      fn = f32 ? "fmaxf" : "fmax";
-        else if (ins.op == OP_FP_MINNM) fn = f32 ? "fminf" : "fmin";
+        if (ins.op == OP_FP_MAXNM) {
+          if (uses_math_header) *uses_math_header = true;
+          fn = f32 ? "fmaxf" : "fmax";
+        } else if (ins.op == OP_FP_MINNM) {
+          if (uses_math_header) *uses_math_header = true;
+          fn = f32 ? "fminf" : "fmin";
+        }
         else {
           if (uses_arm64_fp_minmax) *uses_arm64_fp_minmax = true;
           fn = (ins.op == OP_FP_MAX) ? (f32 ? "__hex_a64_fmaxf" : "__hex_a64_fmax")
@@ -5658,6 +5911,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.callee_saved_spill_only = callee_saved_spill_only;
   lctx.callee_saved_local_used = callee_saved_local_used;
   lctx.objc_c_syntax = config.objc_c_syntax || (input.user_ctx && input.user_ctx->objc_c_syntax);
+  lctx.emit_stdint_header = config.printer.emit_stdint_header;
   lctx.promote_sp = promote_sp;
   lctx.upgraded_var_types = upgraded_var_types;
   lctx.llsc_role = llsc_role;
@@ -7104,6 +7358,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.entry_block = input.entry_block;
   func_ast.degraded_to_goto = res.structurer.degraded_to_goto ? 1u : 0u;
   func_ast.degrade_reason = static_cast<uint8_t>(res.structurer.degrade_reason);
+  func_ast.diagnostic_unsupported_calls = res.unhandled_op_count != 0u;
 
   if (builder.oom()) {
     res.arena_bytes_used = out_arena.used() - arena_start;
@@ -7121,7 +7376,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   res.func_ast = func_ast;
   res.printed = print_c_function(out_arena, func_ast, config.printer);
   res.ok = res.printed.ok;
-  res.arena_oom = !res.printed.ok;
+  res.arena_oom = !res.printed.ok && !res.printed.declaration_conflict;
   res.arena_bytes_used = out_arena.used() - arena_start;
   return res;
 }

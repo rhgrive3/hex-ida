@@ -130,9 +130,8 @@ uint32_t fnv1a_32_til_blob(const uint8_t* data, uint32_t len) {
   return h;
 }
 
-uint32_t build_test_til_blob(uint8_t* buf, uint32_t cap) {
+uint32_t build_test_til_blob(uint8_t* buf, uint32_t cap, const char* sym_name = "malloc") {
   memset(buf, 0, cap);
-  const char* sym_name = "malloc";
   const uint32_t sym_len = slen(sym_name);
   const char* type_name = "MyStruct";
   const uint32_t type_len = slen(type_name);
@@ -191,10 +190,10 @@ uint32_t build_test_til_blob(uint8_t* buf, uint32_t cap) {
   return total_len;
 }
 
-void mount_test_til() {
+void mount_test_til(const char* sym_name = "malloc") {
   assert(hex_type_arena_init() == HEX_OK);
   static uint8_t blob[1024];
-  const uint32_t blob_len = build_test_til_blob(blob, sizeof(blob));
+  const uint32_t blob_len = build_test_til_blob(blob, sizeof(blob), sym_name);
   assert(hex_til_load(blob, blob_len) == HEX_OK);
 }
 
@@ -447,6 +446,44 @@ void test_til_call_from_call_site_meta() {
 }
 
 // ---------------------------------------------------------------------------
+// Long registered names must resolve the entire TIL key on both metadata and
+// direct-user-context paths, including the NUL-terminated length fallback.
+void test_long_call_symbol_til_lookup() {
+  char sym[181];
+  memset(sym, 'A', 180u);
+  sym[180] = '\0';
+  mount_test_til(sym);
+  const uint32_t prog[] = {enc_bl(16), enc_str_x(0u, 19u), enc_ret()};
+  for (uint32_t mode = 0u; mode < 3u; ++mode) {
+    SsaHarness h;
+    h.build(prog, 3u);
+    const uint32_t call = h.nth(sir::OP_CALL);
+    TypeEnv env;
+    env.reset();
+    env.attach_active_til();
+    hex::decompiler::UserDecompileContext ctx{};
+    ctx.reset();
+    assert(ctx.add_name(h.fn.insts[call].imm, sym, 180u) == HEX_OK);
+    env.attach_user_context(&ctx);
+    IrCallSiteMeta meta{};
+    meta.inst_id = call;
+    meta.callee_name = sym;
+    meta.callee_name_len = mode == 1u ? 180u : 0u;
+    TypePropConfig cfg{};
+    if (mode != 2u) {
+      cfg.call_sites = &meta;
+      cfg.call_site_count = 1u;
+    }
+    IrTypeMap map{};
+    TypePropStats stats{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, &cfg, &stats) == HEX_OK);
+    assert(stats.til_calls_resolved == 1u);
+    assert(is_kind(map, call, TypeKind::PTR) && map.source_of(call) == TypeSource::TIL);
+    ++g_checks;
+  }
+  assert(hex_til_unmount_pack(0u) == HEX_OK);
+}
+
 // 3. PHI join: forward merge, backward propagation, named refinement, conflict
 // ---------------------------------------------------------------------------
 const uint32_t kPhiProg[] = {
@@ -1507,6 +1544,202 @@ void test_aliased_result_and_scratch_arena_compaction() {
   }
 }
 
+void test_sdiv_udiv_does_not_narrow_wider_read_operand() {
+  using namespace hex::decompiler::ir;
+  TypeEnv env;
+  env.reset();
+  // Positive control: 64-bit OP_CALL result read by both 32-bit OP_SDIV (low
+  // 32 bits) and a 64-bit load address (full 64 bits) must NOT be narrowed to
+  // int32_t; it must keep pointer type.
+  {
+    SsaHarness h;
+    IrInst insts[4]{};
+    for (auto& in : insts) { in.src0 = kNoVal; in.src1 = kNoVal; in.src2 = kNoVal; }
+    insts[0].op = OP_CALL;
+    insts[0].width = 64u;
+    insts[0].reg_class = REG_CLASS_GP;
+    insts[1].op = OP_CONST;
+    insts[1].width = 32u;
+    insts[1].imm = 100u;
+    insts[1].reg_class = REG_CLASS_GP;
+    insts[2].op = OP_SDIV;
+    insts[2].width = 32u;
+    insts[2].src0 = 1u;
+    insts[2].src1 = 0u;
+    insts[2].reg_class = REG_CLASS_GP;
+    insts[3].op = OP_MEM_LOAD;
+    insts[3].width = 32u;
+    insts[3].mem_bytes = 4u;
+    insts[3].src0 = 0u;
+    insts[3].reg_class = REG_CLASS_GP;
+
+    SsaFunction fn{};
+    fn.insts = insts;
+    fn.num_insts = 4u;
+    fn.num_blocks = 1u;
+
+    IrTypeMap map{};
+    assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+    const IrType t0 = map.type_of(0u);
+    assert(t0.kind == TypeKind::PTR);
+    const IrType t2 = map.type_of(2u);
+    assert(t2.kind == TypeKind::INT_N && t2.bit_width == 32u);
+    ++g_checks;
+  }
+  // Negative control: 64-bit OP_CALL result ONLY read by 32-bit OP_SDIV (no
+  // wider read) is still inferred as int32_t.
+  {
+    SsaHarness h;
+    IrInst insts[3]{};
+    for (auto& in : insts) { in.src0 = kNoVal; in.src1 = kNoVal; in.src2 = kNoVal; }
+    insts[0].op = OP_CALL;
+    insts[0].width = 64u;
+    insts[0].reg_class = REG_CLASS_GP;
+    insts[1].op = OP_CONST;
+    insts[1].width = 32u;
+    insts[1].imm = 100u;
+    insts[1].reg_class = REG_CLASS_GP;
+    insts[2].op = OP_SDIV;
+    insts[2].width = 32u;
+    insts[2].src0 = 1u;
+    insts[2].src1 = 0u;
+    insts[2].reg_class = REG_CLASS_GP;
+
+    SsaFunction fn{};
+    fn.insts = insts;
+    fn.num_insts = 3u;
+    fn.num_blocks = 1u;
+
+    IrTypeMap map{};
+    assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+    const IrType t0 = map.type_of(0u);
+    assert(t0.kind == TypeKind::INT_N && t0.bit_width == 32u);
+    ++g_checks;
+  }
+}
+
+void test_integer_fp_conversion_preserves_shared_carrier_width() {
+  using namespace hex::decompiler::ir;
+  TypeEnv env;
+  env.reset();
+  const IrOp conversions[] = {OP_FP_SCVTF, OP_FP_UCVTF};
+  for (const IrOp conversion : conversions) {
+    for (const uint32_t input_width : {32u, 64u}) {
+      SsaHarness h;
+      IrInst insts[4]{};
+      for (auto& in : insts) { in.src0 = kNoVal; in.src1 = kNoVal; in.src2 = kNoVal; }
+      insts[0].op = OP_CALL;
+      insts[0].width = 64u;
+      insts[0].reg_class = REG_CLASS_GP;
+      insts[1].op = OP_CONST;
+      insts[1].width = 32u;
+      insts[1].imm = 100u;
+      insts[1].reg_class = REG_CLASS_GP;
+      insts[2].op = conversion == OP_FP_SCVTF ? OP_SDIV : OP_UDIV;
+      insts[2].width = 32u;
+      insts[2].src0 = 1u;
+      insts[2].src1 = 0u;
+      insts[2].reg_class = REG_CLASS_GP;
+      insts[3].op = conversion;
+      insts[3].width = 32u;
+      insts[3].imm = input_width;
+      insts[3].src0 = 0u;
+      insts[3].reg_class = REG_CLASS_VEC;
+      SsaFunction fn{};
+      fn.insts = insts;
+      fn.num_insts = 4u;
+      fn.num_blocks = 1u;
+      IrTypeMap map{};
+      assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+      const TypeKind kind = conversion == OP_FP_SCVTF ? TypeKind::INT_N : TypeKind::UINT_N;
+      assert(is_kind(map, 0u, kind, input_width));
+      assert(is_kind(map, 2u, kind, 32u));
+      assert(is_kind(map, 3u, TypeKind::FLOAT, 32u));
+      ++g_checks;
+    }
+  }
+}
+
+void test_right_shift_does_not_narrow_shared_address() {
+  using namespace hex::decompiler::ir;
+  TypeEnv env;
+  env.reset();
+  const IrOp shifts[] = {OP_ASR, OP_LSR};
+  for (const IrOp shift : shifts) {
+    for (const bool address_use : {false, true}) {
+      SsaHarness h;
+      IrInst insts[4]{};
+      for (auto& in : insts) { in.src0 = kNoVal; in.src1 = kNoVal; in.src2 = kNoVal; }
+      insts[0].op = OP_CALL;
+      insts[0].width = 64u;
+      insts[0].reg_class = REG_CLASS_GP;
+      insts[1].op = OP_CONST;
+      insts[1].width = 32u;
+      insts[1].imm = 1u;
+      insts[1].reg_class = REG_CLASS_GP;
+      insts[2].op = shift;
+      insts[2].width = 32u;
+      insts[2].src0 = 0u;
+      insts[2].src1 = 1u;
+      insts[2].reg_class = REG_CLASS_GP;
+      insts[3].op = OP_MEM_LOAD;
+      insts[3].width = 32u;
+      insts[3].mem_bytes = 4u;
+      insts[3].src0 = 0u;
+      insts[3].reg_class = REG_CLASS_GP;
+      SsaFunction fn{};
+      fn.insts = insts;
+      fn.num_insts = address_use ? 4u : 3u;
+      fn.num_blocks = 1u;
+      IrTypeMap map{};
+      assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+      const TypeKind kind = shift == OP_ASR ? TypeKind::INT_N : TypeKind::UINT_N;
+      if (address_use) {
+        assert(map.type_of(0u).kind == TypeKind::PTR);
+      } else {
+        assert(is_kind(map, 0u, kind, 32u));
+      }
+      assert(is_kind(map, 2u, kind, 32u));
+      ++g_checks;
+    }
+  }
+}
+
+void test_neg_does_not_narrow_shared_fp_conversion_input() {
+  // Regression PR #10014 review (ir_ssa_types.cpp:812): NEG W of a call result
+  // that SCVTF S, X also reads must keep the carrier int64_t (0x100000000 ->
+  // 4294967296.0f, not 0.0f). Negative control: a NEG-only use still narrows.
+  using namespace hex::decompiler::ir;
+  TypeEnv env;
+  env.reset();
+  for (const bool wide_use : {false, true}) {
+    SsaHarness h;
+    IrInst insts[3]{};
+    for (auto& in : insts) { in.src0 = kNoVal; in.src1 = kNoVal; in.src2 = kNoVal; }
+    insts[0].op = OP_CALL;
+    insts[0].width = 64u;
+    insts[0].reg_class = REG_CLASS_GP;
+    insts[1].op = OP_NEG;
+    insts[1].width = 32u;
+    insts[1].src0 = 0u;
+    insts[1].reg_class = REG_CLASS_GP;
+    insts[2].op = OP_FP_SCVTF;
+    insts[2].width = 32u;
+    insts[2].imm = 64u;
+    insts[2].src0 = 0u;
+    insts[2].reg_class = REG_CLASS_VEC;
+    SsaFunction fn{};
+    fn.insts = insts;
+    fn.num_insts = wide_use ? 3u : 2u;
+    fn.num_blocks = 1u;
+    IrTypeMap map{};
+    assert(propagate_ssa_types(fn, env, h.result, h.scratch, &map) == HEX_OK);
+    assert(is_kind(map, 0u, TypeKind::INT_N, wide_use ? 64u : 32u));
+    assert(is_kind(map, 1u, TypeKind::INT_N, 32u));
+    ++g_checks;
+  }
+}
+
 void test_invalid_and_empty() {
   TypeEnv env;
   env.reset();
@@ -1527,6 +1760,7 @@ int main(void) {
   test_user_context_seed_propagation();
   test_fp_return_type_not_applied_to_x0();
   test_til_call_from_call_site_meta();
+  test_long_call_symbol_til_lookup();
   test_phi_join_and_bidirectional_propagation();
   test_pointer_offset_and_mem_ops();
   test_type_conflict_diagnostics();
@@ -1542,6 +1776,10 @@ int main(void) {
   test_neon_vec128_param_and_negative_guards();
   test_interned_types_grow_beyond_value_count();
   test_aliased_result_and_scratch_arena_compaction();
+  test_sdiv_udiv_does_not_narrow_wider_read_operand();
+  test_integer_fp_conversion_preserves_shared_carrier_width();
+  test_right_shift_does_not_narrow_shared_address();
+  test_neg_does_not_narrow_shared_fp_conversion_input();
   test_invalid_and_empty();
   printf("test_ir_ssa_types_native: ALL PASS (%u checks)\n", g_checks);
   return 0;
