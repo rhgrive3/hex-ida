@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { DARWIN_ARM64_ABI, classifyDarwinArm64Arguments } from '../../../js/targets/abi/darwin-arm64.js';
-import { classifyAAPCS64Arguments, classifyAAPCS64FunctionReturn } from '../../../js/targets/abi/aapcs64.js';
+import { classifyAAPCS64Arguments, classifyAAPCS64FunctionReturn, classifyAAPCS64CallReturn } from '../../../js/targets/abi/aapcs64.js';
 
 /* Issue #5603: Apple arm64 defines `long double` as IEEE754 binary64,
  * identical to `double`.  The Darwin classifier routed the type through the
@@ -117,3 +117,33 @@ test('AAPCS64 complex scalars consume two FP argument registers', () => {
   assert.equal(bad.partial,true);
   assert.equal(bad.arguments[0].location,'unknown');
 });
+
+
+function namedComplexHfa(memberType, bits) {
+  const member = {type:memberType,bits,bytes:bits/8};
+  return {type:'struct Complex',hfa:true,bits:bits*2,bytes:bits/4,
+    members:[{...member,byteOffset:0},{...member,byteOffset:bits/8}]};
+}
+for (const [memberType,bits,genericValid,darwinValid] of [
+  ['float',64,false,false], ['double',32,false,false],
+  ['float',32,true,true], ['double',64,true,true],
+  ['const f64',64,true,true], ['long double',64,false,true],
+  ['long double',128,true,false],
+]) {
+  test('PR #9993 named HFA member width: '+memberType+'/'+bits, () => {
+    const desc = namedComplexHfa(memberType,bits);
+    const ret = {...desc,returnType:desc.type,returnBits:desc.bits};
+    const genericArg = classifyAAPCS64Arguments({callPrototype:{args:[desc]}}).arguments[0];
+    const darwinArg = classifyDarwinArm64Arguments({callPrototype:{args:[desc]}}).arguments[0];
+    assert.equal(genericArg.location,genericValid?'register':'unknown');
+    assert.equal(darwinArg.location,darwinValid?'register':'unknown');
+    const genericFn = classifyAAPCS64FunctionReturn({functionPrototype:ret});
+    const genericCall = classifyAAPCS64CallReturn({callPrototype:ret});
+    const darwinFn = DARWIN_ARM64_ABI.classifyFunctionReturn({functionPrototype:ret});
+    const darwinCall = DARWIN_ARM64_ABI.classifyCallReturn({callPrototype:ret});
+    for (const [result,valid] of [[genericFn,genericValid],[genericCall,genericValid],[darwinFn,darwinValid],[darwinCall,darwinValid]]) {
+      assert.equal(result.reg,valid?'v0':null);
+      assert.equal(result.partial===true,!valid);
+    }
+  });
+}
