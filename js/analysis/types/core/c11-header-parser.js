@@ -1361,6 +1361,8 @@ export function parseLocalTypesHeader(source, options = {}) {
   // unchanged. See resolveEnumUnderlyingType below.
   const enumUnderlyingSnapshots = new WeakMap();
   const uncertainTypedefs=new Set(), uncertainTags=new Set(), tagContexts=new Map();
+  const intrinsicallyUncertainTypedefs = new Set();
+  const enumUnderlyingMemo = new Map();
   const primitiveSynonyms=new Map([
     ['signed','int'],['signed int','int'],['unsigned','unsigned int'],
     ['short','signed short'],['short int','signed short'],['signed short int','signed short'],
@@ -1807,80 +1809,99 @@ export function parseLocalTypesHeader(source, options = {}) {
   // (`typedef uchar B; #ifdef X typedef ushort B; #endif enum E:B` and
   // sibling-arm definitions before an unconditional enum both previously
   // resolved definitely from one arm or the final typedefs map). An
-  // earlier entry is superseded only when a later entry applies in every
-  // world extending both the definition context and that entry's context,
-  // which preserves sound nested scopes (enum and refinement under the
-  // same conditions, or enum in the arm excluding the refinement).
+  // earlier binding is irrelevant when later declarations jointly cover
+  // its applicable worlds. Compare resolved primitive representations,
+  // not alias spellings, while preserving the conditional world.
   // Executable regressions: tests/c11-header-9993-attribute-enum.test.mjs.
   const resolveEnumUnderlyingType = (underlyingType, defContext, { snapshot = false } = {}) => {
     if (!underlyingType) return { status: 'unresolved' };
-    const ctxMapCache = new Map();
-    const ctxMapFor = (ctx) => {
-      let map = ctxMapCache.get(ctx);
-      if (!map) { map = parseContextMap(ctx); ctxMapCache.set(ctx, map); }
-      return map;
-    };
-    const defMap = ctxMapFor(defContext ?? '');
-    let cur = underlyingType;
-    const seen = new Set();
-    while (cur && cur.kind === 'named') {
-      if (cur.ptrDepth > 0 || cur.isFuncPtr || seen.has(cur.name) || seen.size >= maxDepth) return { status: 'unresolved' };
-      seen.add(cur.name);
-      const aHist = aliasHistory.get(cur.name);
-      if (!aHist) {
-        if (typedefs.has(cur.name)) { cur = typedefs.get(cur.name); continue; }
-        break;
-      }
-      if (snapshot && uncertainTypedefs.has(cur.name)) return { status: 'ambiguous' };
-      const entries = [];
+    // A typedef declaration invalidates cached definition-point resolutions.
+    // Keep the final pass separate because it can see forward bindings.
+    const memoKey = JSON.stringify([snapshot, defContext ?? '', fingerprint(underlyingType)]);
+    if (enumUnderlyingMemo.has(memoKey)) return enumUnderlyingMemo.get(memoKey);
+    const histories = new Map();
+    let splits = 0;
+    const ambiguous = () => ({ status: 'ambiguous' });
+    const unresolved = () => ({ status: 'unresolved' });
+    const signature = result => JSON.stringify([result.size, result.align, result.signed, result.tilId]);
+    const getHistory = name => {
+      if (histories.has(name)) return histories.get(name);
+      const history = aliasHistory.get(name);
+      if (!history) return null;
       let order = 0;
-      for (const [ctx, entry] of aHist) {
-        order++;
-        const ctxMap = ctxMapFor(ctx);
-        if (!contextsMutuallyExclusive(ctxMap, defMap)) {
-          entries.push({ ctxMap, type: entry.type, line: entry.line ?? 0, order });
-        }
+      const entries = [...history].map(([ctx, entry]) => ({
+        ctxMap: parseContextMap(ctx), type: entry.type, fingerprint: fingerprint(entry.type),
+        line: entry.line ?? 0, order: order++,
+      })).sort((a, b) => b.line - a.line || b.order - a.order);
+      histories.set(name, entries);
+      return entries;
+    };
+    const resolveAt = (cur, world, seen) => {
+      if (!cur || cur.ptrDepth > 0 || cur.isFuncPtr) return unresolved();
+      if (cur.kind === 'named') {
+        if (seen.has(cur.name) || seen.size >= maxDepth) return unresolved();
+        if (intrinsicallyUncertainTypedefs.has(cur.name)) return ambiguous();
+        const nextSeen = new Set(seen).add(cur.name);
+        const entries = getHistory(cur.name);
+        if (entries) return resolveBinding(entries, world, nextSeen);
+        if (typedefs.has(cur.name)) return resolveAt(typedefs.get(cur.name), world, nextSeen);
       }
-      if (entries.length === 0) return { status: 'ambiguous' };
-      const effective = entries.filter((entry) => {
-        const union = new Map(defMap);
-        for (const [cond, arm] of entry.ctxMap) union.set(cond, arm);
-        return !entries.some((other) => {
-          if (other === entry) return false;
-          const later = other.line > entry.line || (other.line === entry.line && other.order > entry.order);
-          return later && contextIsSubset(other.ctxMap, union);
-        });
-      });
-      const first = fingerprint(effective[0].type);
-      if (effective.some((entry) => fingerprint(entry.type) !== first)) return { status: 'ambiguous' };
-      // PR #9993 missing-typedef: agreement among the effective bindings
-      // is not enough -- in some world extending defMap, no effective
-      // binding may apply at all (`#ifdef X typedef unsigned char Base;
-      // #endif enum E : Base {...}` is undefined in !X, yet previously
-      // published size 1 and `f`). Require the effective contexts to
-      // cover every feasible completion relative to defMap, reusing
-      // contextCoversAllWorlds. Complete sibling arms binding the same
-      // type, and an enum inside the scope guaranteeing the binding,
-      // both pass. Regression: tests/c11-header-9993-attribute-enum.test.mjs.
-      if (!contextCoversAllWorlds(effective.map((entry) => entry.ctxMap), defMap)) return { status: 'ambiguous' };
-      if (!snapshot && uncertainTypedefs.has(cur.name)
-          && ![...aHist.values()].some((entry) => fingerprint(entry.type) !== first)) {
-        return { status: 'ambiguous' };
+      if (cur.kind !== 'primitive' && cur.kind !== 'named') return unresolved();
+      const primAbi = resolvePrimitiveForAbi(cur.name);
+      if (!primAbi) return unresolved();
+      const prim = BUILTIN_PRIMITIVES.get(cur.name);
+      const signed = prim ? prim.signed : !(cur.name && cur.name.includes('unsigned'));
+      let tilId = prim ? prim.tilId : TIL_PRIM.I32;
+      if (primAbi.size === 1) tilId = signed ? TIL_PRIM.I8 : TIL_PRIM.U8;
+      else if (primAbi.size === 2) tilId = signed ? TIL_PRIM.I16 : TIL_PRIM.U16;
+      else if (primAbi.size === 4) tilId = signed ? TIL_PRIM.I32 : TIL_PRIM.U32;
+      else if (primAbi.size === 8) tilId = signed ? TIL_PRIM.I64 : TIL_PRIM.U64;
+      return { status: 'known', size: primAbi.size, align: primAbi.align, signed, tilId };
+    };
+    const resolveBinding = (entries, world, seen) => {
+      const candidates = [];
+      let guaranteed = false;
+      // In reverse declaration order, the first guaranteed binding makes
+      // all older declarations irrelevant in this world.
+      for (const entry of entries) {
+        if (contextsMutuallyExclusive(entry.ctxMap, world)) continue;
+        candidates.push(entry);
+        if (contextIsSubset(entry.ctxMap, world)) { guaranteed = true; break; }
       }
-      cur = effective[0].type;
-    }
-    if (!cur || cur.ptrDepth > 0 || cur.isFuncPtr) return { status: 'unresolved' };
-    if (cur.kind !== 'primitive' && cur.kind !== 'named') return { status: 'unresolved' };
-    const primAbi = resolvePrimitiveForAbi(cur.name);
-    if (!primAbi) return { status: 'unresolved' };
-    const prim = BUILTIN_PRIMITIVES.get(cur.name);
-    const signed = prim ? prim.signed : !(cur.name && cur.name.includes('unsigned'));
-    let tilId = prim ? prim.tilId : TIL_PRIM.I32;
-    if (primAbi.size === 1) tilId = signed ? TIL_PRIM.I8 : TIL_PRIM.U8;
-    else if (primAbi.size === 2) tilId = signed ? TIL_PRIM.I16 : TIL_PRIM.U16;
-    else if (primAbi.size === 4) tilId = signed ? TIL_PRIM.I32 : TIL_PRIM.U32;
-    else if (primAbi.size === 8) tilId = signed ? TIL_PRIM.I64 : TIL_PRIM.U64;
-    return { status: 'known', size: primAbi.size, align: primAbi.align, signed, tilId };
+      if (!candidates.length) return ambiguous();
+      // Common case: a single spelling in every covered world. This avoids
+      // the quadratic pairwise supersession scan, and the memo above avoids
+      // repeating a shared history for each enum definition.
+      if (candidates.every(entry => entry.fingerprint === candidates[0].fingerprint)) {
+        if (!guaranteed && !contextCoversAllWorlds(candidates.map(entry => entry.ctxMap), world)) return ambiguous();
+        return resolveAt(candidates[0].type, world, seen);
+      }
+      // Distinct spellings can still denote the same primitive ABI. Split
+      // only on an unresolved condition of the latest candidate and resolve
+      // the winning binding and its alias chain within each resulting world.
+      // A missing arm, disagreement, or exhausted proof budget fails closed.
+      if (++splits > 1024) return ambiguous();
+      const cond = [...candidates[0].ctxMap.keys()].find(c => !world.has(c));
+      if (cond === undefined) return ambiguous();
+      const meta = uncertainConditionalMeta.get(cond);
+      const arms = new Set(meta?.arms ?? []);
+      for (const entry of candidates) {
+        if (entry.ctxMap.has(cond)) arms.add(entry.ctxMap.get(cond));
+      }
+      if (!meta?.complete) arms.add(null);
+      let common = null;
+      for (const arm of arms) {
+        const nextWorld = new Map(world).set(cond, arm);
+        const result = resolveBinding(candidates, nextWorld, seen);
+        if (result.status !== 'known' || (common && signature(common) !== signature(result))) return ambiguous();
+        common = result;
+      }
+      return common ?? ambiguous();
+    };
+    const result = resolveAt(underlyingType, parseContextMap(defContext ?? ''), new Set());
+    if (enumUnderlyingMemo.size >= 1024) enumUnderlyingMemo.clear();
+    enumUnderlyingMemo.set(memoKey, result);
+    return result;
   };
 
   function parseEnumSpecifier(fileScope=false) {
@@ -2613,9 +2634,11 @@ export function parseLocalTypesHeader(source, options = {}) {
           const next={...decl.type,arrayLen:decl.arrayLen};
           if(decl.arrayLayoutUnknown||decl.type.alignUnknown||baseAmbiguous||tokens.slice(declStart,pos).some(tok=>(uncertainConditionByLine.get(tok.line)??'')!==typedefContext)){
             uncertainTypedefs.add(decl.name);
+            intrinsicallyUncertainTypedefs.add(decl.name);
             diagnostics.push({line:t.line,message:`Unresolved conditional typedef ${decl.name}`});
           }
           remember(aliasHistory,decl.name,typedefContext,{type:next,line:t.line});
+          enumUnderlyingMemo.clear();
           typedefs.set(decl.name,next);
         }
         if (!match(',')) break;

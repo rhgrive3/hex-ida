@@ -369,3 +369,68 @@ test('PR #9993 #9993-T1 typedef available in every enum world stays published', 
   assert.equal(enumInsideXIr.types.find((t) => t.name === 'E')?.bits, 8);
   assert.deepEqual(enumInsideXIr.functions.map((f) => f.name), ['f']);
 });
+
+
+// #9993: resolve the most recent binding in each feasible conditional world.
+for (const [label, source, expectedSize] of [
+  [
+    "equivalent typedef spellings",
+    "typedef unsigned char U;\n#ifdef X\ntypedef U B;\n#else\ntypedef unsigned char B;\n#endif\nenum E : B { A = 1 }; enum E f(void);",
+    1
+  ],
+  [
+    "joint rebinding",
+    "typedef unsigned short B;\n#ifdef X\ntypedef unsigned char B; int left(void);\n#else\ntypedef unsigned char B; int right(void);\n#endif\nenum E : B { A = 1 }; enum E f(void);",
+    1
+  ],
+  [
+    "different worlds",
+    "typedef unsigned short B;\n#ifdef X\ntypedef unsigned char B; int left(void);\n#else\ntypedef unsigned short B; int right(void);\n#endif\nenum E : B { A = 1 }; enum E f(void);",
+    null
+  ],
+  [
+    "uncovered old binding",
+    "typedef unsigned short B;\n#ifdef X\ntypedef unsigned char B;\n#endif\nenum E : B { A = 1 }; enum E f(void);",
+    null
+  ],
+  [
+    "correlated alias chain",
+    "#ifdef X\ntypedef unsigned char A; typedef A B; int left(void);\n#else\ntypedef unsigned short A; typedef unsigned char B; int right(void);\n#endif\nenum E : B { A0 = 1 }; enum E f(void);",
+    1
+  ],
+  [
+    "correlated negative",
+    "#ifdef X\ntypedef unsigned char A; typedef A B; int left(void);\n#else\ntypedef unsigned short A; typedef A B; int right(void);\n#endif\nenum E : B { A0 = 1 }; enum E f(void);",
+    null
+  ],
+  [
+    "nested missing",
+    "#ifdef X\n#ifdef Y\ntypedef unsigned char B;\n#else\ntypedef unsigned char B;\n#endif\n#endif\nenum E : B { A=1 }; enum E f(void);",
+    null
+  ],
+  [
+    "late rebinding",
+    "typedef unsigned char B; enum E : B { A=1 }; typedef unsigned short B; enum E f(void);",
+    1
+  ],
+  [
+    "different signedness",
+    "#ifdef X\ntypedef unsigned char B; int left(void);\n#else\ntypedef signed char B; int right(void);\n#endif\nenum E : B { A=1 }; enum E f(void);",
+    null
+  ]
+]) {
+  test('PR #9993 enum typedef world: ' + label, () => {
+    const parsed = parseLocalTypesHeader(source);
+    const e = parsed.enums.get('E');
+    assert.equal(e.layoutUnknown ? null : e.size, expectedSize);
+    const ir = compileParsedHeaderToIr(parsed);
+    assert.equal(ir.enums.some(x => x.name === 'E'), expectedSize !== null);
+    assert.equal(ir.functions.some(x => x.name === 'f'), expectedSize !== null);
+  });
+}
+test('PR #9993 repeated enums sharing a large conditional alias history remain resolved', () => {
+  const source = ['typedef unsigned char B;', ...Array.from({length: 1000}, (_, i) => '#ifdef X' + i + '\n' + 'typedef unsigned char B;\n#endif'), ...Array.from({length: 50}, (_, i) => 'enum E' + i + ' : B { A' + i + '=1 };')].join('\n');
+  const parsed = parseLocalTypesHeader(source);
+  assert.equal(parsed.enums.size, 50);
+  for (const e of parsed.enums.values()) { assert.equal(e.layoutUnknown, undefined); assert.equal(e.size, 1); }
+});
