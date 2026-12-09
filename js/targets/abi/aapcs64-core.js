@@ -203,7 +203,7 @@ function parameterAbiClass(param, options = {}) {
     || (!!layoutEvidence && members >= 1 && members <= 4 && elementBits >= 8
       && Number.isSafeInteger(elementBits) && Number.isSafeInteger(homogeneousElementBytes)
       && homogeneousSizeMatches && homogeneousMembersMatch && homogeneousBytesMatch
-      && homogeneousOffsetsMatch && (!hfa || !complexKeyword(type) || !layoutEvidence.members.some(member => explicitNonFpMember(member) || explicitFpWidthMismatch(member, options?.longDoubleBits===64?64:128))) && (!complex || (complexLayoutMatches(type,layoutEvidence,options?.longDoubleBits===64?64:128) && !(hfaMeta.present && hfaMeta.value===false) && !hva)) && hfaMeta.value !== null && hvaMeta.value !== null
+      && homogeneousOffsetsMatch && (!hfa || (!layoutEvidence.members.some(member => explicitFpWidthMismatch(member, options?.longDoubleBits===64?64:128)) && (!complexKeyword(type) || !layoutEvidence.members.some(member => explicitNonFpMember(member))))) && (!complex || (complexLayoutMatches(type,layoutEvidence,options?.longDoubleBits===64?64:128) && !(hfaMeta.present && hfaMeta.value===false) && !hva)) && hfaMeta.value !== null && hvaMeta.value !== null
       && !(hfaMeta.value === true && hvaMeta.value === true));
   // A plain aggregate has no ABI placement until its logical size is proven.
   // Do not let the scalar fallback below turn an un-sized struct/union into a
@@ -581,7 +581,7 @@ function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, co
     || layoutEvidence.members.some((member, index) => member.bits !== elementBits
       || member.bytes !== elementBytes || member.byteOffset !== index * elementBytes)
     || bytes !== elementBytes * members
-    || (namedComplex && kind === 'hfa' && layoutEvidence.members.some(member => explicitNonFpMember(member) || explicitFpWidthMismatch(member, longDoubleBits)))
+    || (kind === 'hfa' && (layoutEvidence.members.some(member => explicitFpWidthMismatch(member, longDoubleBits)) || (namedComplex && layoutEvidence.members.some(member => explicitNonFpMember(member)))))
     || hfaMeta.value === null || hvaMeta.value === null
     || (hfaMeta.value === true && hvaMeta.value === true))) return { invalid:true };
   return { kind, members, elementBits, bits:returnBits, bytes, elementBytes };

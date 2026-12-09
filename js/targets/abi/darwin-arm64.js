@@ -260,7 +260,7 @@ function parameterClass(param) {
     && layoutEvidence.members.every((member, index) => member.byteOffset === index * homogeneousElementBytes);
   const homogeneousLayoutProven = !homogeneous
     || (!!layoutEvidence && members > 0 && elementBits > 0 && homogeneousSizeMatches
-      && homogeneousMembersMatch && homogeneousBytesMatch && homogeneousOffsetsMatch && (!hfa || !complexKeyword(type) || !layoutEvidence.members.some(member => explicitNonFpMember(member) || explicitFpWidthMismatch(member,64))) && (!complex || (complexLayoutMatches(type,layoutEvidence,64) && !(hfaMeta.present && hfaMeta.value===false) && !hva))
+      && homogeneousMembersMatch && homogeneousBytesMatch && homogeneousOffsetsMatch && (!hfa || (!layoutEvidence.members.some(member => explicitFpWidthMismatch(member, 64)) && (!complexKeyword(type) || !layoutEvidence.members.some(member => explicitNonFpMember(member))))) && (!complex || (complexLayoutMatches(type,layoutEvidence,64) && !(hfaMeta.present && hfaMeta.value===false) && !hva))
       && hfaMeta.value !== null && hvaMeta.value !== null
       && !(hfaMeta.value === true && hvaMeta.value === true));
   const aggregateLayoutProven = !aggregateMetadataInvalid && (!aggregate || !!layoutEvidence);

@@ -1883,3 +1883,96 @@ test('C11 fallback macro after an unresolved include is not a file guard', async
   assert.equal(guard.structs.get('S')?.size, 1);
   assert.equal(guard.structs.get('S')?.layoutState, 'defined');
 });
+
+test('C11 conflicting conditional enum definitions publish only branch-invariant enumerators', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const parsed = parseLocalTypesHeader([
+    '#ifdef X',
+    'enum E { SHARED = 1, N = 4 };',
+    '#else',
+    'enum E { SHARED = 1, N = 8 };',
+    '#endif',
+  ].join('\n'));
+  const e = parsed.enums.get('E');
+  assert.ok(e);
+  assert.deepEqual(e.items, [{ name: 'SHARED', value: 1 }]);
+  assert.equal(e.isBitmask, false);
+  const ir = compileParsedHeaderToIr(parsed);
+  const irEnum = ir.enums.find((x) => x.name === 'E');
+  assert.ok(irEnum);
+  assert.deepEqual(irEnum.items, [{ name: 'SHARED', value: 1 }]);
+});
+
+test('C11 enum with omitted conditional enumerator is not certified as bitmask', async () => {
+  const { parseLocalTypesHeader } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const parsed = parseLocalTypesHeader([
+    'enum Flags {',
+    '  A = 1,',
+    '  B = 2,',
+    '#ifdef X',
+    '  C = 3,',
+    '#endif',
+    '};',
+    'enum PureFlags { P1 = 1, P2 = 2, P4 = 4 };',
+  ].join('\n'));
+  assert.equal(parsed.enums.get('Flags')?.isBitmask, false);
+  assert.equal(parsed.enums.get('PureFlags')?.isBitmask, true);
+});
+
+test('AAPCS64 and Darwin ARM64 reject explicit FP width mismatch on non-Complex HFA', async () => {
+  const { classifyAAPCS64Arguments, classifyAAPCS64CallReturn } = await import('../js/targets/abi/aapcs64-core.js');
+  const { classifyDarwinArm64Arguments } = await import('../js/targets/abi/darwin-arm64.js');
+  const badHfa = {
+    type: 'struct Pair',
+    hfa: true,
+    bits: 128,
+    bytes: 16,
+    members: [
+      { type: 'float', bits: 64, bytes: 8, byteOffset: 0 },
+      { type: 'float', bits: 64, bytes: 8, byteOffset: 8 },
+    ],
+  };
+  const goodHfa = {
+    type: 'struct Pair',
+    hfa: true,
+    bits: 128,
+    bytes: 16,
+    members: [
+      { bits: 64, bytes: 8, byteOffset: 0 },
+      { bits: 64, bytes: 8, byteOffset: 8 },
+    ],
+  };
+  const aapcsBad = classifyAAPCS64Arguments({ callPrototype: { args: [badHfa] } });
+  assert.equal(aapcsBad.arguments[0].location, 'unknown');
+  assert.equal(aapcsBad.arguments[0].partial, true);
+  const aapcsGood = classifyAAPCS64Arguments({ callPrototype: { args: [goodHfa] } });
+  assert.equal(aapcsGood.arguments[0].location, 'register');
+  assert.equal(aapcsGood.arguments[0].partial, false);
+  const retBad = classifyAAPCS64CallReturn({ callPrototype: { returnType: badHfa, returnsValue: true } });
+  assert.equal(retBad.certainty, 'unknown');
+  const darwinBad = classifyDarwinArm64Arguments({ callPrototype: { args: [badHfa] } });
+  assert.equal(darwinBad.arguments[0].location, 'unknown');
+  assert.equal(darwinBad.arguments[0].partial, true);
+  const darwinGood = classifyDarwinArm64Arguments({ callPrototype: { args: [goodHfa] } });
+  assert.equal(darwinGood.arguments[0].location, 'register');
+  assert.equal(darwinGood.arguments[0].partial, false);
+});
+
+test('compileSdkBatch isolates file-scope tag kinds across independent headers while flagging intra-TU collisions', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { TIL_NS } = await import('../js/analysis/types/core/til-lite-data.js');
+  const independent = await compileSdkBatch([
+    { path: 'a.h', content: 'struct T { int a; };\nstruct T f(void);\n' },
+    { path: 'b.h', content: 'union T { long long b; };\n' },
+  ], { compress: false });
+  const indParsed = parseTil1Buffer(independent.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: independent.packs[0].typeCount });
+  assert.ok(indParsed.functions.some((fn) => fn.name === 'f'), 'independent headers must not drop f');
+
+  const sameTu = await compileSdkBatch([
+    { path: 'a.h', content: 'struct T { int a; };\nstruct T f(void);\n' },
+    { path: 'b.h', content: '#include "a.h"\nunion T { long long b; };\n' },
+  ], { compress: false });
+  const sameParsed = parseTil1Buffer(sameTu.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: sameTu.packs[0].typeCount });
+  assert.equal(sameParsed.functions.some((fn) => fn.name === 'f'), false, 'same-TU tag collision must withhold f');
+});

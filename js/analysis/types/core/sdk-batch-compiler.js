@@ -708,6 +708,7 @@ export async function compileSdkBatch(inputs, {
   const { ordered, cycles } = topologicalOrderWithScc(allPaths, (p) => depsByPath.get(p) || []);
 
   const cHeaderSources = [];
+  const cHeaderPaths = [];
   const otherUnits = [];
   const tbdMetadata = [];
 
@@ -716,6 +717,7 @@ export async function compileSdkBatch(inputs, {
     if (u.kind === 'c-header') {
       const safeCommentPath = p.replace(/\*\//g, '* /');
       cHeaderSources.push(`/* ${safeCommentPath} */\n${byPath.get(p).content}`);
+      cHeaderPaths.push(p);
     } else if (u.kind === 'tbd') {
       otherUnits.push(tbdToSdkIrUnit(u.parsed));
       tbdMetadata.push({
@@ -813,7 +815,25 @@ export async function compileSdkBatch(inputs, {
   }
 
   if (cHeaderSources.length > 0) {
-    const combinedParsed = parseLocalTypesHeader(cHeaderSources.join('\n\n'), { abiAdapter, target, platform, os, arch, predefinedMacros });
+    // Group C headers into connected #include components so independent headers
+    // keep distinct file-scope tag namespaces while intra-TU conflicts still trigger.
+    const parent = new Map(cHeaderPaths.map((hp) => [hp, hp]));
+    const findRoot = (x) => { while (parent.get(x) !== x) { parent.set(x, parent.get(parent.get(x))); x = parent.get(x); } return x; };
+    const unionRoot = (a, b) => { if (parent.has(a) && parent.has(b)) parent.set(findRoot(a), findRoot(b)); };
+    for (const hp of cHeaderPaths) {
+      for (const dep of (depsByPath.get(hp) || [])) unionRoot(hp, dep);
+    }
+    const rootToScopeId = new Map();
+    const sourceUnitScopes = [];
+    let currentLine = 1;
+    for (let i = 0; i < cHeaderSources.length; i++) {
+      const root = findRoot(cHeaderPaths[i]);
+      if (!rootToScopeId.has(root)) rootToScopeId.set(root, rootToScopeId.size);
+      sourceUnitScopes.push({ startLine: currentLine, scopeId: rootToScopeId.get(root) });
+      const lines = cHeaderSources[i].split('\n').length;
+      currentLine += lines + 1;
+    }
+    const combinedParsed = parseLocalTypesHeader(cHeaderSources.join('\n\n'), { abiAdapter, target, platform, os, arch, predefinedMacros, sourceUnitScopes });
     const cIr = compileParsedHeaderToIr(combinedParsed, {
       packId,
       baseTid: TIL_NS.PACK_MIN,

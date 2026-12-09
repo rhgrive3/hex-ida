@@ -1337,7 +1337,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   const structs = new Map();
   const unions = new Map();
   const compositeDefinitions = new WeakSet();
-  const definitionHistory=new Map(), aliasHistory=new Map();
+  const definitionHistory=new Map(), aliasHistory=new Map(), enumHistory=new Map();
   const uncertainTypedefs=new Set(), uncertainTags=new Set(), tagContexts=new Map();
   const primitiveSynonyms=new Map([
     ['signed','int'],['signed int','int'],['unsigned','unsigned int'],
@@ -1354,13 +1354,25 @@ export function parseLocalTypesHeader(source, options = {}) {
   const remember=(map,key,context,value)=>{
     let history=map.get(key);if(!history){history=new Map();map.set(key,history);}history.set(context,value);
   };
+  const unitScopes = Array.isArray(options.sourceUnitScopes) ? options.sourceUnitScopes : null;
+  const scopeIdForLine = (line) => {
+    if (!unitScopes || unitScopes.length === 0) return 0;
+    let scope = unitScopes[0].scopeId ?? 0;
+    for (let i = 0; i < unitScopes.length; i++) {
+      if (line >= unitScopes[i].startLine) scope = unitScopes[i].scopeId ?? i;
+      else break;
+    }
+    return scope;
+  };
   const fileScopeTagKinds = new Map();
   const noteTag=(name,kind,context,line,fileScope=false)=>{
     // Distinct prototype and nested C++ scopes may reuse a tag name.
-    // Diagnose a same-condition collision only for file-scope definitions.
+    // Diagnose a same-condition collision only for file-scope definitions
+    // within the same translation-unit scope.
     if (fileScope) {
-      let byContext = fileScopeTagKinds.get(name);
-      if (!byContext) { byContext = new Map(); fileScopeTagKinds.set(name,byContext); }
+      const scopeKey = `${scopeIdForLine(line)}:${name}`;
+      let byContext = fileScopeTagKinds.get(scopeKey);
+      if (!byContext) { byContext = new Map(); fileScopeTagKinds.set(scopeKey,byContext); }
       const priorKind = byContext.get(context);
       if (priorKind !== undefined && priorKind !== kind && !uncertainTags.has(name)) {
         uncertainTags.add(name);
@@ -1643,6 +1655,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const items = [];
       let nextVal = 0n;
       let nextValUnknown = false;
+      let hasOmittedItem = false;
       while (pos < tokens.length && peek()?.value !== '}') {
         skipAttributes();
         if (peek()?.value === '}') break;
@@ -1667,6 +1680,7 @@ export function parseLocalTypesHeader(source, options = {}) {
           }
         }
         if (itemUnknown || conditionalItem) {
+          hasOmittedItem = true;
           // PR #9993: preserve known enumerators after an unresolved value,
           // but report each omitted name rather than inventing a value.
           // Regression: tests/c11-header-9993-attribute-enum.test.mjs.
@@ -1688,12 +1702,14 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
       match('}');
       const nonZero = items.filter((it) => BigInt(it.value) > 0n);
-      const isBitmask = nonZero.length >= 2 && nonZero.every((it) => {
+      const isBitmask = !hasOmittedItem && nonZero.length >= 2 && nonZero.every((it) => {
         const b = BigInt(it.value);
         return (b & (b - 1n)) === 0n;
       });
       const def = { name: enumName, items, isBitmask, underlyingType, size: 4, align: 4, signed: true, underlyingTilId: TIL_PRIM.I32 };
-      noteTag(enumName,'enum',uncertainConditionByLine.get(enumStart.line)??'',enumStart.line,fileScope);
+      const enumDefContext = uncertainConditionByLine.get(enumStart.line) ?? '';
+      noteTag(enumName,'enum',enumDefContext,enumStart.line,fileScope);
+      remember(enumHistory, enumName, enumDefContext, { def, line: enumStart.line, hasOmittedItem });
       enums.set(enumName, def);
       return { kind: 'enum', name: enumName, ptrDepth: 0, isConst: false };
     }
@@ -2427,6 +2443,30 @@ export function parseLocalTypesHeader(source, options = {}) {
     const defs=[...history.values()],first=fingerprint(defs[0].type);
     if(defs.some(x=>fingerprint(x.type)!==first)){
       uncertainTypedefs.add(name);diagnostics.push({line:defs.at(-1).line,message:`Conflicting conditional typedef for ${name}`});
+    }
+  }
+  for (const [name, history] of enumHistory) {
+    if (history.size < 2 || ![...history.keys()].some(Boolean)) continue;
+    const defs = [...history.values()];
+    const maps = defs.map(({ def }) => new Map(def.items.map((it) => [it.name, it.value])));
+    const commonItems = defs[0].def.items.filter((it) =>
+      maps.every((m) => m.has(it.name) && m.get(it.name) === it.value),
+    );
+    const latest = enums.get(name);
+    if (latest) {
+      const sameItems = defs.every(({ def }) => def.items.length === commonItems.length) &&
+        defs.every(({ hasOmittedItem }) => !hasOmittedItem);
+      latest.items = commonItems;
+      if (!sameItems) {
+        latest.isBitmask = false;
+        diagnostics.push({ line: defs.at(-1).line, message: `Conflicting conditional enum definitions for ${name}` });
+      }
+      const underlyingSigs = new Set(defs.map(({ def }) => fingerprint(def.underlyingType ?? null)));
+      if (underlyingSigs.size > 1) {
+        latest.layoutUnknown = true;
+        latest.layoutState = 'partial';
+        uncertainTags.add(name);
+      }
     }
   }
   for(const name of uncertainTags)for(const map of [structs,unions,enums]){
