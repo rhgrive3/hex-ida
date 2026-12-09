@@ -111,6 +111,8 @@ struct MemberDesc {
   uint32_t sub_member_count;
   uint32_t array_count;  // 0 or 1 = scalar/struct; >1 = fixed-size array
   uint32_t element_stride;
+  // Explicit ABI metadata can contradict an otherwise FP-looking type name.
+  bool explicit_non_fp = false;
 };
 
 struct PaddingSpan {

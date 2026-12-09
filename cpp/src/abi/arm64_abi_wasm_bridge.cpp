@@ -445,6 +445,15 @@ bool parse_members_array(int32_t arr_id, const MemberDesc*& out_ptr, uint32_t& o
     mem_zero(&md, sizeof(md));
     get_str(c, "type", md.type_name);
     if (!md.type_name) get_str(c, "name", md.type_name);
+    // Preserve explicit non-FP class evidence rather than losing it at the JSON boundary.
+    constexpr const char* class_keys[] = {"abiClass", "class", "kind"};
+    for (const char* key : class_keys) {
+      const char* hint = nullptr;
+      if (get_str(c, key, hint) && (cstr_eq_ci(hint, "integer") || cstr_eq_ci(hint, "pointer") ||
+          cstr_eq_ci(hint, "ptr") || cstr_eq_ci(hint, "gp") || cstr_eq_ci(hint, "vector") || cstr_eq_ci(hint, "hva"))) {
+        md.explicit_non_fp = true;
+      }
+    }
     if (!read_layout_u32(c, kLayoutBits, md.bits, true, true) ||
         !read_layout_u32(c, kLayoutBytes, md.bytes, false, true) ||
         !read_layout_u32(c, kLayoutOffset, md.byte_offset, true, false) ||
@@ -712,6 +721,14 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
     return d;
   }
 
+  // Legacy top-level member descriptors are supported by the JS API. Merge
+  // them with any nested layout, rejecting conflicting evidence.
+  if (obj_get(obj_id, "members") >= 0 || obj_get(obj_id, "fields") >= 0 ||
+      obj_get(obj_id, "elements") >= 0 || obj_get(obj_id, "padding") >= 0 ||
+      obj_get(obj_id, "paddings") >= 0 || obj_get(obj_id, "paddingBytes") >= 0) {
+    read_structured_return_layout(obj_id, obj_id, d);
+    return d;
+  }
   const int32_t lay = obj_get(obj_id, "layout");
   if (lay >= 0 && g_ws.nodes[lay].kind == JsonNode::OBJ) {
     d.has_layout = true;

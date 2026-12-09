@@ -87,7 +87,7 @@ function pointerSpelling(value) {
 }
 
 function isComplexSpelling(value) {
-  return /(?:^|[^a-z0-9_])(?:_complex|complex)(?![a-z0-9_])/.test(String(value || '').toLowerCase());
+  return /(?:^|[^a-z0-9_])(?:_complex|complex|__complex__|__complex)(?![a-z0-9_])/.test(String(value || '').toLowerCase());
 }
 
 function isAppleLongDoubleScalar(...values) {
@@ -100,18 +100,48 @@ function isAppleLongDoubleComplex(...values) {
   return /(?:^|\s)long double(?:\s|$)/.test(text) && !pointerSpelling(text) && isComplexSpelling(text);
 }
 
+function complexKeyword(value) {
+  return /(?:^|[^a-z0-9_])(?:_complex|complex|__complex__|__complex)(?![a-z0-9_])/.test(value);
+}
+function complexTypeSpelling(type, cls, aggregateEvidence = false) {
+  if (complexKeyword(cls)) return true;
+  if (!complexKeyword(type)) return false;
+  if (/\b(?:struct|union|enum|record)\s+/.test(type)) return false;
+  const unqualified = type.replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
+  if (aggregateEvidence && (unqualified === 'complex' || /::|[<>]/.test(type))) return false;
+  return true;
+}
+function complexBaseType(type) {
+  return type.replace(/\b(?:_complex|complex|__complex__|__complex|const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
+}
+function explicitNonFpMember(member) {
+  const names = [member.type ?? member.name,member.abiClass,member.class,member.kind].filter(v=>v!=null).map(v=>String(v).toLowerCase().trim());
+  return names.some(v => /\*|^(?:u?int(?:8|16|32|64|128)?(?:_t)?|u?long(?: long)?(?: int)?|(?:un)?signed(?: (?:char|short|int|long|long long)(?: int)?)?|short(?: int)?|char|bool|_bool|integer|pointer|ptr|gp|vector|hva|__int128)$/.test(v.replace(/\b(?:const|volatile|restrict)\b/g,' ').trim().replace(/\s+/g,' ')));
+}
+function complexLayoutMatches(type,layout,longDoubleBits) {
+  const base=complexBaseType(type);
+  const width=({float:32,double:64,'long double':longDoubleBits})[base];
+  if (!width || !layout || layout.bits!==width*2 || layout.bytes!==width/4 || layout.padding.length || layout.members.length!==2) return false;
+  const spellings=width===32?['float','float32_t','f32','binary32']:width===64?['double','float64_t','f64','binary64',...(longDoubleBits===64?['long double']:[])]:['long double','_float128','__float128','float128_t','f128','binary128'];
+  return layout.members.every((m,i)=>{
+    const t=m.type??m.name;
+    const normalized=t==null?null:String(t).toLowerCase().replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
+    return m.bits===width && m.bytes===width/8 && m.byteOffset===i*width/8 &&
+      !explicitNonFpMember(m) && (normalized===null || spellings.includes(normalized));
+  });
+}
 function parameterClass(param) {
   const type = String(param?.type || param?.name || '').toLowerCase();
   const cls = String(param?.abiClass || param?.class || param?.kind || '').toLowerCase();
   const pointer = param?.pointer === true || param?.isPointer === true || pointerSpelling(`${type} ${cls}`);
-  const complex = !pointer && isComplexSpelling(`${type} ${cls}`);
+  const complex = !pointer && complexTypeSpelling(type, cls, aggregateLayoutDescriptorPresent(param) || param?.aggregate === true || param?.isAggregate === true);
   const appleLongDouble = !pointer && isAppleLongDoubleScalar(type, cls);
   const hfaMeta = descriptorBoolean(param, 'hfa');
   const hvaMeta = descriptorBoolean(param, 'hva');
   const aggregateMetadataInvalid = (hfaMeta.present && hfaMeta.value === null)
     || (hvaMeta.present && hvaMeta.value === null);
   const hfa = !pointer && (hfaMeta.value === true || param?.hfa === true || cls.includes('hfa') || cls.includes('homogeneous')
-    || (complex && !hfaMeta.present && hvaMeta.value !== true && !cls.includes('hva')));
+    || complex);
   const hva = !pointer && (hvaMeta.value === true || cls.includes('hva'));
   const homogeneous = hfa || hva;
   const aggregateDescriptorPresent = aggregateLayoutDescriptorPresent(param);
@@ -126,7 +156,7 @@ function parameterClass(param) {
   // another.
   const layoutEvidence = homogeneous || aggregate ? canonicalAggregateLayout(param) : null;
   if (complex && !aggregateDescriptorPresent) {
-    const scalarBase = type.replace(/\b(?:const|volatile|restrict|_complex|complex)\b/g, '').trim().replace(/\s+/g, ' ');
+    const scalarBase = complexBaseType(type);
     const complexElemBits = scalarBase === 'float' ? 32 : (scalarBase === 'double' || scalarBase === 'long double') ? 64 : 0;
     const complexTotalBits = complexElemBits * 2;
     const complexTotalBytes = complexTotalBits / 8;
@@ -216,7 +246,7 @@ function parameterClass(param) {
     && layoutEvidence.members.every((member, index) => member.byteOffset === index * homogeneousElementBytes);
   const homogeneousLayoutProven = !homogeneous
     || (!!layoutEvidence && members > 0 && elementBits > 0 && homogeneousSizeMatches
-      && homogeneousMembersMatch && homogeneousBytesMatch && homogeneousOffsetsMatch
+      && homogeneousMembersMatch && homogeneousBytesMatch && homogeneousOffsetsMatch && (!hfa || !complexKeyword(type) || !layoutEvidence.members.some(explicitNonFpMember)) && (!complex || (complexLayoutMatches(type,layoutEvidence,64) && !(hfaMeta.present && hfaMeta.value===false) && !hva))
       && hfaMeta.value !== null && hvaMeta.value !== null
       && !(hfaMeta.value === true && hvaMeta.value === true));
   const aggregateLayoutProven = !aggregateMetadataInvalid && (!aggregate || !!layoutEvidence);

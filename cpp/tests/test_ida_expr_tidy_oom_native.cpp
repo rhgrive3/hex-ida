@@ -1,15 +1,4 @@
-// Standalone ASan+UBSan regression test for VolatileArena OOM safety in hex_expr_tidy_function.
-//
-// Compile & run:
-//   g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Icpp/include -Icpp/src \
-//     cpp/tests/test_ida_expr_tidy_oom.cpp \
-//     cpp/src/analysis/type_arena.cpp \
-//     cpp/src/decompiler/ida_expr_wasm.cpp \
-//     cpp/src/decompiler/ida_expr_ast.cpp \
-//     cpp/src/decompiler/ida_expr_narrow.cpp \
-//     cpp/src/decompiler/ida_expr_tidy.cpp \
-//     -o /tmp/test_ida_expr_tidy_oom && /tmp/test_ida_expr_tidy_oom
-
+// Native OOM regression; canonical runner provides fault-injection linkage.
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +7,51 @@
 
 #include "hex_ida_expr.hpp"
 #include "hex_type_system.hpp"
+
+
+#include <limits>
+static uint32_t allocation_limit=UINT32_MAX, allocation_calls=0, rejected=0;
+static uint64_t digest=0;
+extern "C" uint8_t* hex_test_limited_bump_alloc(uint32_t slot,uint32_t bytes,uint32_t align) {
+  if(slot==HEX_ARENA_SLOT_VOLATILE_A && allocation_calls++>=allocation_limit){++rejected;return nullptr;}
+  return hex_type_arena_bump_alloc(slot,bytes,align);
+}
+static uint64_t hash_bytes(uint64_t h,const void* ptr,size_t n){
+  const auto* p=static_cast<const unsigned char*>(ptr);
+  for(size_t i=0;i<n;i++){h^=p[i];h*=1099511628211ULL;}return h;
+}
+static int32_t capture_tidy(const HexExprTidyArgs& args){
+  const int32_t rc=hex_expr_tidy_function(&args);
+  digest=1469598103934665603ULL;
+  const uint32_t n=*args.out_edit_count;
+  assert(n<=args.out_edits_cap);
+  if(rc<0){assert(n==0);return rc;}
+  digest=hash_bytes(digest,&n,sizeof(n));
+  for(uint32_t i=0;i<n;i++){
+    const auto& e=args.out_edits[i];
+    digest=hash_bytes(digest,&e,sizeof(e));
+    assert(e.new_code_off<=args.out_code_cap && e.new_code_len<=args.out_code_cap-e.new_code_off);
+    digest=hash_bytes(digest,args.out_code_buf+e.new_code_off,e.new_code_len);
+  }
+  return rc;
+}
+template<class Fn> static void verify_injection(const char* name,Fn fn){
+  allocation_limit=UINT32_MAX;allocation_calls=rejected=0;
+  const int32_t ok=fn();const uint64_t expected=digest;const uint32_t count=allocation_calls;
+  assert(ok>=0 && count>0 && rejected==0);
+  unsigned oom=0,recovered=0;
+  for(uint32_t i=0;i<=count;i++){
+    allocation_limit=i;allocation_calls=rejected=0;
+    const int32_t rc=fn();
+    if(rc==-static_cast<int32_t>(HEX_ERR_OOM)){assert(rejected>0);++oom;}
+    else {assert(rc==ok && digest==expected);++recovered;}
+    // Reset/rewind must not poison the next ordinary call.
+    allocation_limit=UINT32_MAX;allocation_calls=rejected=0;
+    assert(fn()==ok && digest==expected && rejected==0);
+  }
+  assert(oom>0 && recovered>0);
+  std::printf("%s: calls=%u injected_oom=%u success=%u PASS\n",name,count,oom,recovered);
+}
 
 static int32_t run_tidy_case(uint32_t pad_stmts, uint32_t mod_stmts, bool include_for) {
   std::string text_buf;
@@ -70,45 +104,12 @@ static int32_t run_tidy_case(uint32_t pad_stmts, uint32_t mod_stmts, bool includ
   args.out_code_cap = static_cast<uint32_t>(out_code.size());
   args.out_edit_count = &out_edit_count;
 
-  return hex_expr_tidy_function(&args);
+  return capture_tidy(args);
 }
 
-int main() {
-  hex_type_arena_init();
-  const int32_t kOomErr = -static_cast<int32_t>(HEX_ERR_OOM);
 
-  // 1. Direct repro from Clean R1 Agent 2 (1500 statements -> must return -HEX_ERR_OOM without SEGV)
-  const int32_t rc1500 = run_tidy_case(1500u, 0u, false);
-  std::printf("direct 1500 stmts -> rc=%d (expected %d)\n", rc1500, kOomErr);
-  assert(rc1500 == kOomErr);
-
-  // 2. Binary-search exact VolatileArena OOM threshold (rc >= 0 vs rc == -HEX_ERR_OOM)
-  uint32_t lo = 1u, hi = 3000u;
-  while (lo + 1u < hi) {
-    const uint32_t mid = (lo + hi) / 2u;
-    const int32_t rc = run_tidy_case(mid, 0u, false);
-    assert(rc >= 0 || rc == kOomErr);
-    if (rc >= 0) lo = mid;
-    else hi = mid;
-  }
-  std::printf("exact OOM boundary: lo=%u (ok), hi=%u (oom)\n", lo, hi);
-  assert(lo > 10u && hi < 3000u);
-
-  // 3. Sweep across exact OOM boundary with both modular expressions and for-loop polish_expr
-  const uint32_t start_n = (lo > 20u) ? (lo - 20u) : 1u;
-  uint32_t ok_cnt = 0u, oom_cnt = 0u;
-  for (uint32_t n = start_n; n <= hi + 20u; ++n) {
-    const int32_t rc1 = run_tidy_case(n, 1u, false);
-    assert(rc1 >= 0 || rc1 == kOomErr);
-    if (rc1 == kOomErr) ++oom_cnt; else ++ok_cnt;
-
-    const int32_t rc2 = run_tidy_case(n, 1u, true);
-    assert(rc2 >= 0 || rc2 == kOomErr);
-    if (rc2 == kOomErr) ++oom_cnt; else ++ok_cnt;
-  }
-  assert(ok_cnt > 0u && oom_cnt > 0u);
-  // 4. R10 regression: pinpoint node-boundary OOM sweeps for ==/!= strip_eq_side
-  //    and self-recursive NK_CALL strip_sink_cast (ternary make_tern).
+int main(){
+  assert(hex_type_arena_init()==HEX_OK);
   struct PinpointSpec {
     const char* name;
     std::string sig;
@@ -174,7 +175,7 @@ int main() {
     args.out_code_cap = static_cast<uint32_t>(out_code.size());
     args.out_edit_count = &out_edit_count;
 
-    return hex_expr_tidy_function(&args);
+    return capture_tidy(args);
   };
 
   const PinpointSpec specs[] = {
@@ -189,28 +190,22 @@ int main() {
        {"int x;", "int y;", "int c;", "int d;"},
        "x = f((a ? (unsigned int)c : d), b);"},
   };
-  for (const auto& sp : specs) {
-    const int32_t rc0 = run_pinpoint_case(sp, 0u);
-    assert(rc0 > 0);
-    uint32_t plo = 1000u, phi = 80000u;
-    while (plo + 1u < phi) {
-      const uint32_t mid = (plo + phi) / 2u;
-      const int32_t rc = run_pinpoint_case(sp, mid);
-      assert(rc >= 0 || rc == kOomErr);
-      if (rc >= 0) plo = mid;
-      else phi = mid;
-    }
-    uint32_t p_ok = 0u, p_oom = 0u;
-    const uint32_t pstart = (plo > 15u) ? (plo - 15u) : 1u;
-    for (uint32_t n = pstart; n <= phi + 15u; ++n) {
-      const int32_t rc = run_pinpoint_case(sp, n);
-      assert(rc >= 0 || rc == kOomErr);
-      if (rc == kOomErr) ++p_oom; else ++p_ok;
-    }
-    assert(p_ok > 0u && p_oom > 0u);
-    std::printf("[%s] boundary lo=%u hi=%u ok=%u clean_oom=%u\n", sp.name, plo, phi, p_ok, p_oom);
-  }
 
-  std::printf("[PASS] test_ida_expr_tidy_oom: ok=%u, clean_oom=%u\n", ok_cnt, oom_cnt);
+  verify_injection("modular",[]{return run_tidy_case(2u,1u,false);});
+  verify_injection("for-loop",[]{return run_tidy_case(2u,1u,true);});
+  for(const auto& sp:specs)verify_injection(sp.name,[&]{return run_pinpoint_case(sp,0u);});
+  // Preserve the original large-input repro shapes without punishing future
+  // allocation optimizations. Real OOM behavior is forced above at each
+  // allocation boundary, regardless of input size or physical arena capacity.
+  allocation_limit=UINT32_MAX;
+  const int32_t oom_error=-static_cast<int32_t>(HEX_ERR_OOM);
+  auto verify_stress=[&](const char* name,auto fn) {
+    allocation_calls=rejected=0; const int32_t rc=fn();
+    assert(rc>=0 || rc==oom_error);
+    std::printf("stress %s: rc=%d\n",name,rc);
+  };
+  verify_stress("1500-statement original",[]{return run_tidy_case(1500u,0u,false);});
+  verify_stress("3000-statement modular/for",[]{return run_tidy_case(3000u,1u,true);});
+  for(const auto& sp:specs)verify_stress(sp.name,[&]{return run_pinpoint_case(sp,80000u);});
   return 0;
 }
