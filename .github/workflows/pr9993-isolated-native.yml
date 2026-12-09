@@ -1,0 +1,58 @@
+name: PR 9993 isolated native verification
+on:
+  push:
+    branches: ['verify/pr9993-native-85a36cdf9']
+permissions:
+  contents: read
+jobs:
+  classifier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Exact baseline identity
+        run: |
+          git rev-parse HEAD
+          git rev-parse HEAD^
+          test "$(git rev-parse HEAD^)" = "85a36cdf9bc0407c60cc68448914250300f3b06c"
+          clang++ --version
+      - name: Actual C++ classifier baseline and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1
+          export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+          flags=(-std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Icpp/include -Icpp/src -Icpp/src/abi)
+          clang++ "${flags[@]}" tools/validation/pr9993-isolated/classifier.cpp cpp/src/abi/arm64_abi_classifier.cpp -o /tmp/pr9993-base
+          set +e
+          /tmp/pr9993-base
+          status=$?
+          set -e
+          echo "BASELINE_EXIT=$status"
+          test "$status" = 1
+          python3 tools/validation/pr9993-isolated/candidate.py
+          clang++ "${flags[@]}" tools/validation/pr9993-isolated/classifier.cpp /tmp/pr9993-classifier-candidate.cpp -o /tmp/pr9993-candidate
+          /tmp/pr9993-candidate
+  oom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Real expression pipeline with allocation failure injection
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "85a36cdf9bc0407c60cc68448914250300f3b06c"
+          export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1
+          export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+          clang++ --version
+          clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Icpp/include -Icpp/src \
+            tools/validation/pr9993-isolated/oom.cpp \
+            cpp/src/analysis/type_arena.cpp cpp/src/decompiler/ida_expr_wasm.cpp \
+            cpp/src/decompiler/ida_expr_ast.cpp cpp/src/decompiler/ida_expr_narrow.cpp cpp/src/decompiler/ida_expr_tidy.cpp \
+            -Wl,--wrap=hex_type_arena_bump_alloc -o /tmp/pr9993-oom
+          /tmp/pr9993-oom
