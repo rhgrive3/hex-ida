@@ -1976,3 +1976,149 @@ test('compileSdkBatch isolates file-scope tag kinds across independent headers w
   const sameParsed = parseTil1Buffer(sameTu.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: sameTu.packs[0].typeCount });
   assert.equal(sameParsed.functions.some((fn) => fn.name === 'f'), false, 'same-TU tag collision must withhold f');
 });
+
+test('compileSdkBatch assigns distinct TIDs and layouts to struct T and union T in independent headers', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { TIL_NS } = await import('../js/analysis/types/core/til-lite-data.js');
+  const res = await compileSdkBatch([
+    { path: 'a.h', content: 'struct T { int a; };\nstruct T f(void);\n' },
+    { path: 'b.h', content: 'union T { long long b; };\n' },
+  ], { compress: false });
+  const parsed = parseTil1Buffer(res.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: res.packs[0].typeCount });
+  const fn = parsed.functions.find((x) => x.name === 'f');
+  assert.ok(fn, 'f must be emitted');
+  const retTid = fn.retHexType & 0xFFFF;
+  const retLayout = parsed.structLayouts.find((l) => l.tid === retTid);
+  assert.ok(retLayout, 'f return layout must exist');
+  assert.equal(retLayout.totalSize, 4, 'struct T must keep its 4-byte layout');
+  assert.equal(retLayout.members[0]?.name, 'a');
+});
+
+test('compileSdkBatch keeps independent headers with a shared #include dependency isolated', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { TIL_NS } = await import('../js/analysis/types/core/til-lite-data.js');
+  const sharedDep = await compileSdkBatch([
+    { path: 'common.h', content: 'typedef int CommonInt;\n' },
+    { path: 'a.h', content: '#include "common.h"\nstruct T { int a; };\nstruct T f(void);\n' },
+    { path: 'b.h', content: '#include "common.h"\nunion T { long long b; };\n' },
+  ], { compress: false });
+  const parsed = parseTil1Buffer(sharedDep.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: sharedDep.packs[0].typeCount });
+  assert.ok(parsed.functions.some((fn) => fn.name === 'f'), 'shared common.h must not merge independent headers');
+
+  const bothIncluded = await compileSdkBatch([
+    { path: 'a.h', content: 'struct T { int a; };\nstruct T f(void);\n' },
+    { path: 'b.h', content: 'union T { long long b; };\n' },
+    { path: 'c.h', content: '#include "a.h"\n#include "b.h"\n' },
+  ], { compress: false });
+  const parsedBoth = parseTil1Buffer(bothIncluded.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: bothIncluded.packs[0].typeCount });
+  assert.equal(parsedBoth.functions.some((fn) => fn.name === 'f'), false, 'common includer c.h creates a real TU collision');
+});
+
+test('compileSdkBatch isolates conditional tag kinds, standalone CR line endings, and independent enums', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { TIL_NS } = await import('../js/analysis/types/core/til-lite-data.js');
+
+  const condTag = await compileSdkBatch([
+    { path: 'a.h', content: 'struct T { int a; };\nstruct T f(void);\n' },
+    { path: 'b.h', content: '#ifdef FEATURE\nunion T { long long b; };\n#endif\n' },
+  ], { compress: false });
+  const parsedCond = parseTil1Buffer(condTag.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: condTag.packs[0].typeCount });
+  assert.ok(parsedCond.functions.some((fn) => fn.name === 'f'), 'conditional union T in independent header must not drop f');
+
+  const crHeader = await compileSdkBatch([
+    { path: 'a.h', content: 'int x;\rint y;\rstruct T { int a; };\rstruct T f(void);\r' },
+    { path: 'b.h', content: 'union T { long long b; };\n' },
+  ], { compress: false });
+  const parsedCr = parseTil1Buffer(crHeader.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: crHeader.packs[0].typeCount });
+  assert.ok(parsedCr.functions.some((fn) => fn.name === 'f'), 'standalone CR line endings must not shift scope boundaries');
+
+  const indepEnum = await compileSdkBatch([
+    { path: 'a.h', content: '#ifdef X\nenum E { A = 4 };\n#endif\n' },
+    { path: 'b.h', content: 'enum E { B = 8 };\n' },
+  ], { compress: false });
+  const parsedEnum = parseTil1Buffer(indepEnum.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: indepEnum.packs[0].typeCount });
+  const eDef = parsedEnum.enums.find((e) => e.name === 'E');
+  assert.ok(eDef && eDef.items.some((it) => it.name === 'B' && it.value === 8), 'independent unconditional enum E must retain B = 8');
+});
+
+test('C11 resolves typedef underlying types per branch and scopes conditional enumerator values in array lengths', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+
+  const sameUnderlying = parseLocalTypesHeader([
+    'typedef unsigned char Byte;',
+    '#ifdef X',
+    'enum E : Byte { A = 1 };',
+    '#else',
+    'enum E : unsigned char { A = 1 };',
+    '#endif',
+    'enum E g(void);',
+  ].join('\n'));
+  assert.equal(sameUnderlying.uncertainTags.has('E'), false);
+  assert.ok(compileParsedHeaderToIr(sameUnderlying).functions.some((f) => f.name === 'g'));
+
+  const diffUnderlying = parseLocalTypesHeader([
+    '#ifdef X',
+    'typedef unsigned char Base;',
+    'enum E : Base { A = 1 };',
+    '#else',
+    'typedef unsigned short Base;',
+    'enum E : Base { A = 1 };',
+    '#endif',
+  ].join('\n'));
+  assert.equal(diffUnderlying.uncertainTags.has('E'), true);
+
+  const singleBranchEnum = parseLocalTypesHeader([
+    '#ifdef X',
+    'enum E { ONLY = 4, BOTH = 6 };',
+    'struct InBranch { char a[ONLY]; };',
+    '#else',
+    '#include "fallback.h"',
+    'enum E { OTHER = 1, BOTH = 6 };',
+    '#endif',
+    'struct S { char a[ONLY]; };',
+    'struct BothS { char a[BOTH]; };',
+  ].join('\n'));
+  assert.equal(singleBranchEnum.structs.get('S')?.layoutState, 'partial', 'single-branch enumerator must not determine outer array length');
+  assert.equal(singleBranchEnum.structs.get('InBranch')?.size, 4, 'same-branch reference remains valid');
+  assert.equal(singleBranchEnum.structs.get('BothS')?.size, 6, 'all-branch-invariant enumerator remains valid');
+});
+
+test('AAPCS64 and Darwin ARM64 distinguish member field names from types and reject explicit non-FP HFA members', async () => {
+  const { classifyAAPCS64Arguments, classifyAAPCS64CallReturn } = await import('../js/targets/abi/aapcs64-core.js');
+  const { classifyDarwinArm64Arguments } = await import('../js/targets/abi/darwin-arm64.js');
+
+  const fieldNamedF32 = {
+    type: 'struct Pair',
+    hfa: true,
+    bits: 128,
+    bytes: 16,
+    members: [
+      { name: 'f32', bits: 64, bytes: 8, byteOffset: 0 },
+      { name: 'other', bits: 64, bytes: 8, byteOffset: 8 },
+    ],
+  };
+  assert.equal(classifyAAPCS64Arguments({ callPrototype: { args: [fieldNamedF32] } }).arguments[0].location, 'register');
+  assert.equal(Boolean(classifyAAPCS64CallReturn({ callPrototype: { returnType: 'struct Pair', returnAggregate: fieldNamedF32 } }).partial), false);
+  assert.equal(classifyDarwinArm64Arguments({ callPrototype: { args: [fieldNamedF32] } }).arguments[0].location, 'register');
+
+  const explicitIntHfa = {
+    type: 'struct Pair',
+    hfa: true,
+    bits: 128,
+    bytes: 16,
+    members: [
+      { type: 'uint64_t', bits: 64, bytes: 8, byteOffset: 0 },
+      { type: 'uint64_t', bits: 64, bytes: 8, byteOffset: 8 },
+    ],
+  };
+  const aapcsInt = classifyAAPCS64Arguments({ callPrototype: { args: [explicitIntHfa] } });
+  assert.equal(aapcsInt.arguments[0].location, 'unknown');
+  assert.equal(aapcsInt.arguments[0].partial, true);
+  assert.equal(classifyAAPCS64CallReturn({ callPrototype: { returnType: 'struct Pair', returnAggregate: explicitIntHfa } }).partial, true);
+  const darwinInt = classifyDarwinArm64Arguments({ callPrototype: { args: [explicitIntHfa] } });
+  assert.equal(darwinInt.arguments[0].location, 'unknown');
+  assert.equal(darwinInt.arguments[0].partial, true);
+});

@@ -91,12 +91,12 @@ function complexBaseType(type) {
   return type.replace(/\b(?:_complex|complex|__complex__|__complex|const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
 }
 function explicitNonFpMember(member) {
-  const names = [member.type ?? member.name,member.abiClass,member.class,member.kind].filter(v=>v!=null).map(v=>String(v).toLowerCase().trim());
+  const names = [member.type,member.abiClass,member.class,member.kind].filter(v=>v!=null).map(v=>String(v).toLowerCase().trim());
   return names.some(v => /\*|^(?:u?int(?:8|16|32|64|128)?(?:_t)?|u?long(?: long)?(?: int)?|(?:un)?signed(?: (?:char|short|int|long|long long)(?: int)?)?|short(?: int)?|char|bool|_bool|integer|pointer|ptr|gp|vector|hva|__int128)$/.test(v.replace(/\b(?:const|volatile|restrict)\b/g,' ').trim().replace(/\s+/g,' ')));
 }
 
 function explicitFpWidthMismatch(member, longDoubleBits) {
-  const raw = member.type ?? member.name;
+  const raw = member.type;
   if (typeof raw !== 'string') return false;
   const spelling = raw.toLowerCase().replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g, ' ').trim().replace(/\s+/g, ' ');
   let width;
@@ -114,7 +114,7 @@ function complexLayoutMatches(type,layout,longDoubleBits) {
   if (!width || !layout || layout.bits!==width*2 || layout.bytes!==width/4 || layout.padding.length || layout.members.length!==2) return false;
   const spellings=width===32?['float','float32_t','f32','binary32']:width===64?['double','float64_t','f64','binary64',...(longDoubleBits===64?['long double']:[])]:['long double','_float128','__float128','float128_t','f128','binary128'];
   return layout.members.every((m,i)=>{
-    const t=m.type??m.name;
+    const t=m.type;
     const normalized=t==null?null:String(t).toLowerCase().replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
     return m.bits===width && m.bytes===width/8 && m.byteOffset===i*width/8 &&
       !explicitNonFpMember(m) && (normalized===null || spellings.includes(normalized));
@@ -203,7 +203,7 @@ function parameterAbiClass(param, options = {}) {
     || (!!layoutEvidence && members >= 1 && members <= 4 && elementBits >= 8
       && Number.isSafeInteger(elementBits) && Number.isSafeInteger(homogeneousElementBytes)
       && homogeneousSizeMatches && homogeneousMembersMatch && homogeneousBytesMatch
-      && homogeneousOffsetsMatch && (!hfa || (!layoutEvidence.members.some(member => explicitFpWidthMismatch(member, options?.longDoubleBits===64?64:128)) && (!complexKeyword(type) || !layoutEvidence.members.some(member => explicitNonFpMember(member))))) && (!complex || (complexLayoutMatches(type,layoutEvidence,options?.longDoubleBits===64?64:128) && !(hfaMeta.present && hfaMeta.value===false) && !hva)) && hfaMeta.value !== null && hvaMeta.value !== null
+      && homogeneousOffsetsMatch && (!hfa || (!layoutEvidence.members.some(member => explicitFpWidthMismatch(member, options?.longDoubleBits===64?64:128)) && !layoutEvidence.members.some(member => explicitNonFpMember(member)))) && (!complex || (complexLayoutMatches(type,layoutEvidence,options?.longDoubleBits===64?64:128) && !(hfaMeta.present && hfaMeta.value===false) && !hva)) && hfaMeta.value !== null && hvaMeta.value !== null
       && !(hfaMeta.value === true && hvaMeta.value === true));
   // A plain aggregate has no ABI placement until its logical size is proven.
   // Do not let the scalar fallback below turn an un-sized struct/union into a
@@ -581,7 +581,7 @@ function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, co
     || layoutEvidence.members.some((member, index) => member.bits !== elementBits
       || member.bytes !== elementBytes || member.byteOffset !== index * elementBytes)
     || bytes !== elementBytes * members
-    || (kind === 'hfa' && (layoutEvidence.members.some(member => explicitFpWidthMismatch(member, longDoubleBits)) || (namedComplex && layoutEvidence.members.some(member => explicitNonFpMember(member)))))
+    || (kind === 'hfa' && (layoutEvidence.members.some(member => explicitFpWidthMismatch(member, longDoubleBits)) || layoutEvidence.members.some(member => explicitNonFpMember(member))))
     || hfaMeta.value === null || hvaMeta.value === null
     || (hfaMeta.value === true && hvaMeta.value === true))) return { invalid:true };
   return { kind, members, elementBits, bits:returnBits, bytes, elementBytes };

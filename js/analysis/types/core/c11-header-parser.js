@@ -727,6 +727,7 @@ export function preprocessC11Header(source, options = {}) {
   // a common top value is exact even if earlier push/pop history differs.
   const packByLine = new Map();
   const uncertainConditionByLine = new Map();
+  const uncertainConditionalMeta = new Map();
   let packStates = [[{ pack:0, label:null }]];
   const unknownHistory = (pack = null) => [{pack, label:null, unknownHistory:true}];
   const mergePackStates = (states) => {
@@ -992,6 +993,12 @@ export function preprocessC11Header(source, options = {}) {
   // Bound total work; unknown includes can have unseen type/macro effects.
   let textBudget = Math.max(1024, stripped.length * 8);
   const finishTextArm = frame => {
+    if (frame.active && frame.maybeTaken) {
+      const key = String(frame.conditionalLine);
+      let meta = uncertainConditionalMeta.get(key);
+      if (!meta) { meta = { arms: new Set(), complete: false }; uncertainConditionalMeta.set(key, meta); }
+      meta.arms.add(String(frame.armLine));
+    }
     if (!frame.active || !frame.maybeTaken || frame.textBudgetExhausted) return;
     if (includes.length!==frame.includeEntry) {frame.textBudgetExhausted=true;frame.textArms=[];return;}
     const rows=[];
@@ -1122,6 +1129,10 @@ export function preprocessC11Header(source, options = {}) {
       if (condStack.length > 0) {
         const frame = condStack.pop();
         finishTextArm(frame);
+        if (frame.maybeTaken) {
+          const meta = uncertainConditionalMeta.get(String(frame.conditionalLine));
+          if (meta) meta.complete = Boolean(frame.branchTaken);
+        }
         foldIdenticalTextArms(frame);
         finishPackArm(frame);
         finishMacroArm(frame);
@@ -1240,6 +1251,7 @@ export function preprocessC11Header(source, options = {}) {
     packByLine,
     macroByLine,
     uncertainConditionByLine,
+    uncertainConditionalMeta,
   };
 }
 
@@ -1331,7 +1343,7 @@ const TYPE_SPEC_KEYWORDS = new Set([
 export function parseLocalTypesHeader(source, options = {}) {
   const { abi } = resolveTargetAbi(options);
   const maxDepth = options.maxDepth ?? PARSER_MAX_DEPTH;
-  const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine, macroByLine, uncertainConditionByLine } = preprocessC11Header(source, options);
+  const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine, macroByLine, uncertainConditionByLine, uncertainConditionalMeta } = preprocessC11Header(source, options);
   const tokens = tokenizeC11(code);
 
   const structs = new Map();
@@ -1355,38 +1367,64 @@ export function parseLocalTypesHeader(source, options = {}) {
     let history=map.get(key);if(!history){history=new Map();map.set(key,history);}history.set(context,value);
   };
   const unitScopes = Array.isArray(options.sourceUnitScopes) ? options.sourceUnitScopes : null;
+  const unitIncludedBy = Array.isArray(options.unitIncludedBy) ? options.unitIncludedBy : null;
   const scopeIdForLine = (line) => {
     if (!unitScopes || unitScopes.length === 0) return 0;
-    let scope = unitScopes[0].scopeId ?? 0;
-    for (let i = 0; i < unitScopes.length; i++) {
-      if (line >= unitScopes[i].startLine) scope = unitScopes[i].scopeId ?? i;
-      else break;
+    let lo = 0;
+    let hi = unitScopes.length - 1;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (unitScopes[mid].startLine <= line) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
-    return scope;
+    return unitScopes[best].scopeId ?? best;
+  };
+  const unitsCoVisible = (a, b) => {
+    if (a === b) return true;
+    if (!unitIncludedBy) return false;
+    const setA = unitIncludedBy[a];
+    const setB = unitIncludedBy[b];
+    if (!setA || !setB) return false;
+    const [small, large] = setA.size <= setB.size ? [setA, setB] : [setB, setA];
+    for (const u of small) {
+      if (large.has(u)) return true;
+    }
+    return false;
   };
   const fileScopeTagKinds = new Map();
   const noteTag=(name,kind,context,line,fileScope=false)=>{
+    const unitId = scopeIdForLine(line);
     // Distinct prototype and nested C++ scopes may reuse a tag name.
     // Diagnose a same-condition collision only for file-scope definitions
-    // within the same translation-unit scope.
+    // within co-visible translation-unit scopes.
     if (fileScope) {
-      const scopeKey = `${scopeIdForLine(line)}:${name}`;
-      let byContext = fileScopeTagKinds.get(scopeKey);
-      if (!byContext) { byContext = new Map(); fileScopeTagKinds.set(scopeKey,byContext); }
-      const priorKind = byContext.get(context);
-      if (priorKind !== undefined && priorKind !== kind && !uncertainTags.has(name)) {
+      let entries = fileScopeTagKinds.get(name);
+      if (!entries) { entries = []; fileScopeTagKinds.set(name, entries); }
+      const conflict = entries.some((e) => e.context === context && e.kind !== kind && unitsCoVisible(e.unitId, unitId));
+      if (conflict && !uncertainTags.has(name)) {
         uncertainTags.add(name);
         diagnostics.push({line,message:`Conflicting file-scope tag kinds for ${name}`});
       }
-      byContext.set(context,kind);
+      entries.push({ kind, context, unitId });
     }
     let kinds=tagContexts.get(name);if(!kinds){kinds=new Map();tagContexts.set(name,kinds);}
-    for(const [priorKind,contexts] of kinds){
-      if(priorKind!==kind&&(contexts.size>1||!contexts.has(context))&&(context||contexts.size>1||!contexts.has(''))){
+    for(const [priorKind,priorEntries] of kinds){
+      if(priorKind===kind)continue;
+      const coVisibleContexts=new Set();
+      for(const entry of priorEntries){
+        if(unitsCoVisible(entry.unitId, unitId)) coVisibleContexts.add(entry.context);
+      }
+      if(coVisibleContexts.size===0)continue;
+      if((coVisibleContexts.size>1||!coVisibleContexts.has(context))&&(context||coVisibleContexts.size>1||!coVisibleContexts.has(''))){
         uncertainTags.add(name);diagnostics.push({line,message:`Conflicting conditional tag kinds for ${name}`});break;
       }
     }
-    let contexts=kinds.get(kind);if(!contexts){contexts=new Set();kinds.set(kind,contexts);}contexts.add(context);
+    let entries=kinds.get(kind);if(!entries){entries=[];kinds.set(kind,entries);}entries.push({context,unitId});
   };
   const enums = new Map();
   const typedefs = new Map();
@@ -1395,6 +1433,81 @@ export function parseLocalTypesHeader(source, options = {}) {
   const diagnostics = [...preprocessorDiagnostics];
 
   const enumValueEnv = new Map();
+  const parseContextMap = (ctx) => {
+    const m = new Map();
+    if (!ctx) return m;
+    for (const part of ctx.split(',')) {
+      if (!part) continue;
+      const sep = part.indexOf(':');
+      if (sep > 0) m.set(part.slice(0, sep), part.slice(sep + 1));
+    }
+    return m;
+  };
+  const contextsMutuallyExclusive = (mA, mB) => {
+    for (const [cond, armA] of mA) {
+      const armB = mB.get(cond);
+      if (armB !== undefined && armB !== armA) return true;
+    }
+    return false;
+  };
+  const contextIsSubset = (sub, sup) => {
+    for (const [cond, arm] of sub) {
+      if (sup.get(cond) !== arm) return false;
+    }
+    return true;
+  };
+  const setEnumValue = (name, ctx, val) => {
+    let byCtx = enumValueEnv.get(name);
+    if (!byCtx) { byCtx = new Map(); enumValueEnv.set(name, byCtx); }
+    if (byCtx.has(ctx) && byCtx.get(ctx) !== val) {
+      byCtx.set(ctx, null);
+    } else {
+      byCtx.set(ctx, val);
+    }
+  };
+  const getEnumValueAt = (name, useCtx) => {
+    const byCtx = enumValueEnv.get(name);
+    if (!byCtx || byCtx.size === 0) return undefined;
+    const useMap = parseContextMap(useCtx);
+    const applicable = [];
+    for (const [defCtx, val] of byCtx) {
+      const defMap = parseContextMap(defCtx);
+      if (!contextsMutuallyExclusive(defMap, useMap)) {
+        applicable.push({ defCtx, defMap, val });
+      }
+    }
+    if (applicable.length === 0) return undefined;
+    if (applicable.some((a) => a.val === null)) return null;
+    const subsetEntries = applicable.filter((a) => contextIsSubset(a.defMap, useMap));
+    const nonSubsetEntries = applicable.filter((a) => !contextIsSubset(a.defMap, useMap));
+    if (subsetEntries.length > 0) {
+      const baseVal = subsetEntries[subsetEntries.length - 1].val;
+      if (subsetEntries.some((a) => a.val !== baseVal)) return null;
+      if (nonSubsetEntries.some((a) => a.val !== baseVal)) return null;
+      return baseVal;
+    }
+    // Only defined inside inner uncertain conditional branch(es) not fixed at useCtx:
+    // valid only if every arm of a complete conditional (with #else) defines the same value.
+    const candidateVal = nonSubsetEntries[0].val;
+    if (nonSubsetEntries.some((a) => a.val !== candidateVal)) return null;
+    const extraConds = new Set();
+    for (const a of nonSubsetEntries) {
+      for (const cond of a.defMap.keys()) {
+        if (!useMap.has(cond)) extraConds.add(cond);
+      }
+    }
+    for (const cond of extraConds) {
+      const meta = uncertainConditionalMeta.get(cond);
+      if (!meta || !meta.complete || meta.arms.size < 2) continue;
+      let allArmsCovered = true;
+      for (const arm of meta.arms) {
+        const covered = nonSubsetEntries.some((a) => a.defMap.size === useMap.size + 1 && a.defMap.get(cond) === arm && a.val === candidateVal);
+        if (!covered) { allArmsCovered = false; break; }
+      }
+      if (allArmsCovered) return candidateVal;
+    }
+    return null;
+  };
   let lastExprTokens = [];
   const evaluateAt = (expr, exprTokens = lastExprTokens) => {
     const seen = new Map();
@@ -1402,11 +1515,12 @@ export function parseLocalTypesHeader(source, options = {}) {
       const token = exprTokens[i];
       if (token.type !== 'ident') continue;
       const facts = macroByLine.get(token.line);
-      let value = facts?.has(token.value) ? facts.get(token.value) : enumValueEnv.get(token.value);
+      const useCtx = uncertainConditionByLine.get(token.line) ?? '';
+      let value = facts?.has(token.value) ? facts.get(token.value) : getEnumValueAt(token.value, useCtx);
       if (value === NO_BARE_MACRO_EXPANSION) {
         // A function-like invocation is not modeled; only the bare identifier
         // can refer to an enum, and only if that enum is known here.
-        value = exprTokens[i + 1]?.value === '(' ? null : (enumValueEnv.get(token.value) ?? null);
+        value = exprTokens[i + 1]?.value === '(' ? null : (getEnumValueAt(token.value, useCtx) ?? null);
       }
       if (value === null || (seen.has(token.value) && seen.get(token.value) !== value)) return {value:null, unknownMacro:true};
       seen.set(token.value, value);
@@ -1685,16 +1799,12 @@ export function parseLocalTypesHeader(source, options = {}) {
           // but report each omitted name rather than inventing a value.
           // Regression: tests/c11-header-9993-attribute-enum.test.mjs.
           diagnostics.push({ line: itemTok.line, message: `Unresolved enum constant ${enumName}.${itemTok.value}` });
-          enumValueEnv.set(itemTok.value, null);
+          setEnumValue(itemTok.value, enumContext, null);
           nextValUnknown = true;
         } else {
           const jsVal = val >= MIN_SAFE_BIGINT && val <= MAX_SAFE_BIGINT ? Number(val) : val;
           items.push({ name: itemTok.value, value: jsVal });
-          if (enumValueEnv.has(itemTok.value) && enumValueEnv.get(itemTok.value) !== jsVal) {
-            enumValueEnv.set(itemTok.value, null);
-          } else {
-            enumValueEnv.set(itemTok.value, jsVal);
-          }
+          setEnumValue(itemTok.value, enumContext, jsVal);
           nextVal = val + 1n;
           nextValUnknown = false;
         }
@@ -1709,7 +1819,9 @@ export function parseLocalTypesHeader(source, options = {}) {
       const def = { name: enumName, items, isBitmask, underlyingType, size: 4, align: 4, signed: true, underlyingTilId: TIL_PRIM.I32 };
       const enumDefContext = uncertainConditionByLine.get(enumStart.line) ?? '';
       noteTag(enumName,'enum',enumDefContext,enumStart.line,fileScope);
-      remember(enumHistory, enumName, enumDefContext, { def, line: enumStart.line, hasOmittedItem });
+      let eHist = enumHistory.get(enumName);
+      if (!eHist) { eHist = []; enumHistory.set(enumName, eHist); }
+      eHist.push({ context: enumDefContext, unitId: scopeIdForLine(enumStart.line), def, line: enumStart.line, hasOmittedItem });
       enums.set(enumName, def);
       return { kind: 'enum', name: enumName, ptrDepth: 0, isConst: false };
     }
@@ -2445,9 +2557,51 @@ export function parseLocalTypesHeader(source, options = {}) {
       uncertainTypedefs.add(name);diagnostics.push({line:defs.at(-1).line,message:`Conflicting conditional typedef for ${name}`});
     }
   }
-  for (const [name, history] of enumHistory) {
-    if (history.size < 2 || ![...history.keys()].some(Boolean)) continue;
-    const defs = [...history.values()];
+  const canonicalEnumUnderlyingSig = (underlyingType, defContext) => {
+    if (!underlyingType) return 'default:i32';
+    let cur = underlyingType;
+    const seen = new Set();
+    let depth = 0;
+    while (cur && cur.kind === 'named' && depth < maxDepth) {
+      if (seen.has(cur.name)) break;
+      seen.add(cur.name);
+      const aHist = aliasHistory.get(cur.name);
+      if (aHist) {
+        if (aHist.has(defContext)) {
+          cur = aHist.get(defContext).type;
+          depth++;
+          continue;
+        }
+        if (uncertainTypedefs.has(cur.name)) {
+          return `uncertain:${defContext}:${cur.name}`;
+        }
+        if (aHist.has('')) {
+          cur = aHist.get('').type;
+          depth++;
+          continue;
+        }
+      }
+      if (typedefs.has(cur.name)) {
+        cur = typedefs.get(cur.name);
+        depth++;
+        continue;
+      }
+      break;
+    }
+    if (cur && (cur.kind === 'primitive' || cur.kind === 'named') && !(cur.ptrDepth > 0) && !cur.isFuncPtr) {
+      const prim = resolvePrimitiveForAbi(cur.name);
+      if (prim) return `prim:${prim.size}:${prim.signed}:${prim.tilId}`;
+    }
+    return fingerprint(cur ?? null);
+  };
+  for (const [name, entries] of enumHistory) {
+    if (!Array.isArray(entries) || entries.length === 0) continue;
+    const latestEntry = entries[entries.length - 1];
+    const coVisible = entries.filter((e) => unitsCoVisible(e.unitId, latestEntry.unitId));
+    const byContext = new Map();
+    for (const e of coVisible) byContext.set(e.context, e);
+    if (byContext.size < 2 || ![...byContext.keys()].some(Boolean)) continue;
+    const defs = [...byContext.values()];
     const maps = defs.map(({ def }) => new Map(def.items.map((it) => [it.name, it.value])));
     const commonItems = defs[0].def.items.filter((it) =>
       maps.every((m) => m.has(it.name) && m.get(it.name) === it.value),
@@ -2461,7 +2615,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         latest.isBitmask = false;
         diagnostics.push({ line: defs.at(-1).line, message: `Conflicting conditional enum definitions for ${name}` });
       }
-      const underlyingSigs = new Set(defs.map(({ def }) => fingerprint(def.underlyingType ?? null)));
+      const underlyingSigs = new Set(defs.map(({ def, context }) => canonicalEnumUnderlyingSig(def.underlyingType ?? null, context)));
       if (underlyingSigs.size > 1) {
         latest.layoutUnknown = true;
         latest.layoutState = 'partial';
@@ -2725,17 +2879,17 @@ export function compileParsedHeaderToIr(parsed, {
   const structLayouts = [];
   const enumDefs = [];
 
-  function allocTid(name, desc) {
-    if (typeNameToTid.has(name)) return typeNameToTid.get(name);
+  function allocTid(key, name, desc) {
+    if (typeNameToTid.has(key)) return typeNameToTid.get(key);
     const tid = nextTid++;
-    typeNameToTid.set(name, tid);
+    typeNameToTid.set(key, tid);
     types.push({ tid, name, ...desc });
     return tid;
   }
 
   for (const [name, s] of parsed.structs.entries()) {
     if(parsed.uncertainTags?.has(name))continue;
-    allocTid(name, {
+    allocTid(`struct:${name}`, name, {
       kind: HEX_KIND.STRUCT,
       bits: (s.size || 0) * 8,
       byteSize: s.size || 0,
@@ -2745,7 +2899,7 @@ export function compileParsedHeaderToIr(parsed, {
   }
   for (const [name, u] of parsed.unions.entries()) {
     if(parsed.uncertainTags?.has(name))continue;
-    allocTid(name, {
+    allocTid(`union:${name}`, name, {
       kind: HEX_KIND.UNION,
       bits: (u.size || 0) * 8,
       byteSize: u.size || 0,
@@ -2763,7 +2917,7 @@ export function compileParsedHeaderToIr(parsed, {
           : eSize === 8 ? (eSigned ? TIL_PRIM.I64 : TIL_PRIM.U64)
             : (eSigned ? TIL_PRIM.I32 : TIL_PRIM.U32)
     );
-    const tid = allocTid(name, {
+    const tid = allocTid(`enum:${name}`, name, {
       kind: HEX_KIND.SCALAR,
       bits: eSize * 8,
       qualifiers: (eSigned ? TYPE_QUAL.SIGNED : 0) | (e.isBitmask ? TYPE_QUAL.BITMASK : TYPE_QUAL.ENUM),
@@ -2822,12 +2976,12 @@ export function compileParsedHeaderToIr(parsed, {
       return makeHexTypeId({ baseTilId: tilId ?? TIL_PRIM.I32, ptrDepth, isConst });
     }
     if (typeRef.kind === 'struct' || typeRef.kind === 'union') {
-      const tid = typeNameToTid.get(typeRef.name) ?? TIL_PRIM.VOID;
+      const tid = typeNameToTid.get(`${typeRef.kind}:${typeRef.name}`) ?? TIL_PRIM.VOID;
       const kindTag = typeRef.kind === 'union' ? HEX_KIND.UNION : HEX_KIND.STRUCT;
       return makeHexTypeId({ baseTilId: tid, ptrDepth, isConst, kindTag });
     }
     if (typeRef.kind === 'enum') {
-      const tid = typeNameToTid.get(typeRef.name) ?? TIL_PRIM.I32;
+      const tid = typeNameToTid.get(`enum:${typeRef.name}`) ?? TIL_PRIM.I32;
       const e = parsed.enums.get(typeRef.name);
       const auxMeta = e?.isBitmask ? HEX_SCALAR_AUX.BITMASK : HEX_SCALAR_AUX.ENUM;
       return makeHexTypeId({ baseTilId: tid, ptrDepth, isConst, kindTag: HEX_KIND.SCALAR, auxMeta });
@@ -2844,14 +2998,14 @@ export function compileParsedHeaderToIr(parsed, {
         };
         return typeRefToHexTypeId(merged, depth + 1);
       }
-      if (typeNameToTid.has(typeRef.name)) {
-        const tid = typeNameToTid.get(typeRef.name);
-        const kindTag = parsed.unions.has(typeRef.name)
-          ? HEX_KIND.UNION
-          : parsed.structs.has(typeRef.name)
-            ? HEX_KIND.STRUCT
-            : HEX_KIND.SCALAR;
-        return makeHexTypeId({ baseTilId: tid, ptrDepth, isConst, kindTag });
+      if (typeNameToTid.has(`struct:${typeRef.name}`)) {
+        return makeHexTypeId({ baseTilId: typeNameToTid.get(`struct:${typeRef.name}`), ptrDepth, isConst, kindTag: HEX_KIND.STRUCT });
+      }
+      if (typeNameToTid.has(`union:${typeRef.name}`)) {
+        return makeHexTypeId({ baseTilId: typeNameToTid.get(`union:${typeRef.name}`), ptrDepth, isConst, kindTag: HEX_KIND.UNION });
+      }
+      if (typeNameToTid.has(`enum:${typeRef.name}`)) {
+        return makeHexTypeId({ baseTilId: typeNameToTid.get(`enum:${typeRef.name}`), ptrDepth, isConst, kindTag: HEX_KIND.SCALAR });
       }
     }
     return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, ptrDepth, isConst });
@@ -2913,9 +3067,9 @@ export function compileParsedHeaderToIr(parsed, {
 
   for (const [name, td] of parsed.typedefs.entries()) {
     if(parsed.uncertainTypedefs?.has(name)||byValueUncertain(td))continue;
-    if (!typeNameToTid.has(name)) {
+    if (!typeNameToTid.has(`typedef:${name}`) && !typeNameToTid.has(`struct:${name}`) && !typeNameToTid.has(`union:${name}`) && !typeNameToTid.has(`enum:${name}`)) {
       const hex = typeRefToHexTypeId(td);
-      allocTid(name, {
+      allocTid(`typedef:${name}`, name, {
         kind: (hex >>> 21) & 0x07,
         bits: resolveTypeRefBits(td),
         qualifiers: td.isConst ? TYPE_QUAL.CONST : 0,
@@ -2926,7 +3080,8 @@ export function compileParsedHeaderToIr(parsed, {
 
   for (const [name, s] of parsed.structs.entries()) {
     if (s.layoutState !== 'defined') continue;
-    const tid = typeNameToTid.get(name);
+    const tid = typeNameToTid.get(`struct:${name}`);
+    if (tid === undefined) continue;
     structLayouts.push({
       tid,
       name,
@@ -2944,7 +3099,8 @@ export function compileParsedHeaderToIr(parsed, {
 
   for (const [name, u] of parsed.unions.entries()) {
     if (u.layoutState !== 'defined') continue;
-    const tid = typeNameToTid.get(name);
+    const tid = typeNameToTid.get(`union:${name}`);
+    if (tid === undefined) continue;
     structLayouts.push({
       tid,
       name,
