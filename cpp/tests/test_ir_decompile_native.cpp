@@ -635,6 +635,7 @@ static void test_tail_call_return_contract() {
       {plain, 1u, &i64, "int64_t wrapper(", "return target();", false},
       {framed, 4u, &i64, "int64_t wrapper(", "return target();", false},
       {plain, 1u, &f64, "double wrapper(", "return target();", false},
+      {plain, 1u, &f64, "double_t wrapper(", "return target();", false, false, "double_t"},
       {plain, 1u, &no_value, "void wrapper(", "target();", false},
       {plain, 1u, nullptr, "void wrapper(", "target(", true},
       {plain, 1u, &i64, "void wrapper(", "target(", true, true},
@@ -3006,6 +3007,8 @@ static void test_declared_return_multiword_int_func_vec_and_cgfloat() {
     // bank mismatch (they used to parse as UNKNOWN and pass).
     CHECK(run_gp_with_ret("long\tdouble") == HEX_ERR_UNSUPPORTED);
     CHECK(run_gp_with_ret("long  double") == HEX_ERR_UNSUPPORTED);
+    CHECK(run_gp_with_ret("double long") == HEX_ERR_UNSUPPORTED);
+    CHECK(run_gp_with_ret("long const double") == HEX_ERR_UNSUPPORTED);
     CHECK(run_gp_with_ret("double_t") == HEX_ERR_UNSUPPORTED);
     CHECK(run_gp_with_ret("const float_t") == HEX_ERR_UNSUPPORTED);
     CHECK(run_gp_with_ret("long int") == HEX_OK);
@@ -3035,12 +3038,17 @@ static void test_declared_fp_return_spellings() {
   };
   CHECK(run("double", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
   CHECK(run("long double", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
+  CHECK(run("double long", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
+  CHECK(run("long const double", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
+  CHECK(run("double volatile long", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
   CHECK(run("long\tdouble", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
   CHECK(run("long \t double", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
   CHECK(run("double_t", Arm64AbiVariant::AAPCS64) == HEX_OK);
   CHECK(run("const double_t", Arm64AbiVariant::DARWIN_ARM64) == HEX_OK);
   // Width checks stay: AAPCS64 long double is binary128, float_t is 32 bits.
   CHECK(run("long\tdouble", Arm64AbiVariant::AAPCS64) == HEX_ERR_UNSUPPORTED);
+  CHECK(run("double long", Arm64AbiVariant::AAPCS64) == HEX_ERR_UNSUPPORTED);
+  CHECK(run("long const double", Arm64AbiVariant::AAPCS64) == HEX_ERR_UNSUPPORTED);
   CHECK(run("float_t", Arm64AbiVariant::AAPCS64) == HEX_ERR_UNSUPPORTED);
   CHECK(run("longdouble", Arm64AbiVariant::DARWIN_ARM64) == HEX_ERR_UNSUPPORTED);
   CHECK(run("double_tt", Arm64AbiVariant::DARWIN_ARM64) == HEX_ERR_UNSUPPORTED);

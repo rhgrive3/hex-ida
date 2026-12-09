@@ -45,7 +45,8 @@ void emit(std::ostream& generated, const char* name, uint32_t extend) {
 // C value through uint32_t / uint8_t and produced 0x00000000ffffffff / 0xff.
 // Such addresses cannot be dereferenced in a test process, so the emitted
 // widening chain is checked.
-void check_text(const char* name, const uint32_t* words, uint32_t count, const char* want) {
+void check_text(const char* name, const uint32_t* words, uint32_t count, const char* want,
+                const char* forbidden = nullptr) {
   hex::Arena sa, oa;
   sa.init_fixed(scratch, sizeof(scratch));
   oa.init_fixed(output, sizeof(output));
@@ -58,7 +59,8 @@ void check_text(const char* name, const uint32_t* words, uint32_t count, const c
   IrV2Result res{};
   const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
   if (status != HEX_OK || !res.validate.ok || !res.text ||
-      std::strstr(res.text, want) == nullptr) {
+      std::strstr(res.text, want) == nullptr ||
+      (forbidden && std::strstr(res.text, forbidden) != nullptr)) {
     std::fprintf(stderr, "%s: status=%d, expected '%s' in:\n%s\n", name, status, want,
                  res.text ? res.text : "(none)");
     std::abort();
@@ -69,13 +71,13 @@ void test_signed_load_address_bits() {
   const uint32_t ldrsw_x[] = {0xb980000au, 0xf9400140u, 0xd65f03c0u};  // ldrsw x10; ldr x0,[x10]
   // The loaded variable is declared with the load's own width and signedness,
   // so a cast to that type is omitted; the declaration is checked instead.
-  check_text("ldrsw_x_addr", ldrsw_x, 3u, "int32_t v1;");
+  check_text("ldrsw_x_addr", ldrsw_x, 3u, "int32_t v1;", "uint32_t v1;");
   check_text("ldrsw_x_addr", ldrsw_x, 3u, "*(uint64_t*)(uint64_t)(int64_t)v1;");
   const uint32_t ldrsb_w[] = {0x39c0000au, 0xf9400140u, 0xd65f03c0u};  // ldrsb w10
-  check_text("ldrsb_w_addr", ldrsb_w, 3u, "int8_t v1;");
+  check_text("ldrsb_w_addr", ldrsb_w, 3u, "int8_t v1;", "uint8_t v1;");
   check_text("ldrsb_w_addr", ldrsb_w, 3u, "*(uint64_t*)(uint64_t)(uint32_t)(int32_t)v1;");
   const uint32_t ldrsb_x[] = {0x3980000au, 0xf9400140u, 0xd65f03c0u};  // ldrsb x10
-  check_text("ldrsb_x_addr", ldrsb_x, 3u, "int8_t v1;");
+  check_text("ldrsb_x_addr", ldrsb_x, 3u, "int8_t v1;", "uint8_t v1;");
   check_text("ldrsb_x_addr", ldrsb_x, 3u, "*(uint64_t*)(uint64_t)(int64_t)v1;");
   // rec(n, p): if (n) { r = *p; return rec(n - 1, <ldrsb w1,[x1]>) + r; } return n;
   const uint32_t rec[] = {

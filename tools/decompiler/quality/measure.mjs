@@ -1565,8 +1565,8 @@ export function parseCliArgs(argv) {
 }
 
 // CC is the generic C compiler used by builds, not the syntax oracle.
-export function selectQualityClang(env = process.env) {
-  const clang = env.HEX_QUALITY_CLANG || 'clang';
+export function selectQualityClang(env = process.env, explicit = undefined) {
+  const clang = explicit ?? (env.HEX_QUALITY_CLANG || 'clang');
   const probe = spawnSync(clang, ['--version'], {encoding:'utf8',timeout:10000});
   if (probe.error || probe.status !== 0 || !/\bclang version\s+\d+/i.test(probe.stdout || '')) {
     throw new Error('G-RECOMPILE requires a Clang syntax oracle: ' + clang);
@@ -1590,7 +1590,8 @@ if (isMain) {
       runClang: !opts.noClang,
       // An explicit --clang <bin> / --clang-bin wins; otherwise the
       // syntax oracle is selected and probed as on main.
-      clangBin: opts.noClang ? 'clang' : (opts.clangBinExplicit ? opts.clangBin : selectQualityClang()),
+      clangBin: opts.noClang ? 'clang' :
+        selectQualityClang(process.env, opts.clangBinExplicit ? opts.clangBin : undefined),
       cxx: process.env.CXX || 'clang++',
       abiMode: opts.abiMode,
       concurrency: opts.concurrency,

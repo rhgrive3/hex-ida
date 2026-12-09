@@ -384,6 +384,17 @@ void test_type_lattice_and_c_parsing(void) {
   const IrType ld64 = parse_c_type("long double", 11u, 64u);
   assert(ld64.kind == TypeKind::DOUBLE && ld64.bit_width == 64u);
   assert(parse_c_type("long double", 11u, 0u).is_unknown());
+  const char* variants[] = {"double long", "long const double", "double volatile long",
+                            "long\tconst\tdouble", "const double long volatile"};
+  for (const char* spelling : variants) {
+    const IrType darwin = parse_c_type(spelling, slen(spelling), 64u);
+    const IrType aapcs = parse_c_type(spelling, slen(spelling), 128u);
+    assert(darwin.kind == TypeKind::DOUBLE && darwin.bit_width == 64u);
+    assert(aapcs.kind == TypeKind::DOUBLE && aapcs.bit_width == 128u);
+    assert(parse_c_type(spelling, slen(spelling), 0u).is_unknown());
+  }
+  assert(parse_c_type("long double double", 18u, 64u).is_unknown());
+  assert(parse_c_type("double long long", 16u, 64u).is_unknown());
   const IrType qualified = parse_c_type("double const volatile");
   assert(qualified.kind == TypeKind::DOUBLE && qualified.bit_width == 64u);
   const IrType d_const = parse_c_type("double const");

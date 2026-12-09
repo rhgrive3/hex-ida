@@ -480,6 +480,11 @@ static bool explicit_tail_return_matches(
   if (user_declares_void_return(ctx)) return true;
   if (!ctx || !ctx->has_ret_type() || callee.ptr_depth != 0u) return false;
   const IrType declared = parse_c_type(ctx->ret_type, ctx->ret_type_len, arm64_long_double_bits(abi));
+  if (declared.is_unknown()) {
+    const uint32_t alias_bits = known_fp_alias_bits(ctx->ret_type, ctx->ret_type_len);
+    return alias_bits != 0u && callee.kind == CTYPE_FLOAT &&
+           alias_bits == callee.width_bits;
+  }
   if (declared.bit_width != callee.width_bits) return false;
   switch (declared.kind) {
     case TypeKind::INT_N: return callee.kind == CTYPE_INT;

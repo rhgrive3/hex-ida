@@ -28,6 +28,7 @@ import {
   parseCliArgs,
   resolveFunctionAbi,
   runNativeCorpus,
+  selectQualityClang,
 } from '../../tools/decompiler/quality/measure.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -898,6 +899,22 @@ test('WO1-Q: compareCorpusReports preserves legacy baseline compatibility and fa
 
   // Comparing corpus-accurate against corpus-accurate succeeds.
   assert.equal(compareCorpusReports(accurateReport, { ...accurateReport }).ok, true);
+});
+
+test('WO1-Q: explicit syntax compiler must pass the Clang probe', () => {
+  assert.throws(
+    () => selectQualityClang({}, process.execPath),
+    /requires a Clang syntax oracle/,
+  );
+  const selected = process.env.CLANG || 'clang';
+  assert.equal(selectQualityClang({ HEX_QUALITY_CLANG: process.execPath }, selected), selected);
+  const cli = spawnSync(process.execPath, [
+    path.join(REPO_ROOT, 'tools/decompiler/quality/measure.mjs'),
+    '--corpus', path.join(REPO_ROOT, 'tests/fixtures/nonexistent.json'),
+    '--clang-bin', process.execPath,
+  ], { encoding: 'utf8' });
+  assert.notEqual(cli.status, 0);
+  assert.match(cli.stderr, /requires a Clang syntax oracle/);
 });
 
 test('WO1-Q: parseCliArgs supports --clang binary selection and --abi-mode validation', () => {

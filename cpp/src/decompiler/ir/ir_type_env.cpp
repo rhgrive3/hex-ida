@@ -373,11 +373,27 @@ IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bit
   // #10016 review thread 4838360687: `long\tdouble` stayed UNKNOWN and so
   // escaped the return-bank check; regression test_ir_decompile_native
   // test_declared_fp_return_spellings).
+  // Exactly one long and one double token, in either order. Interior
+  // const/volatile qualifiers do not change the scalar return ABI.
   bool long_double = false;
-  if (n > 4u && hex::mem_cmp(p, "long", 4u) == 0 && ascii_is_space(p[4])) {
-    uint32_t k = 4u;
-    while (k < n && ascii_is_space(p[k])) ++k;
-    long_double = str_eq_lit(p + k, n - k, "double");
+  {
+    bool saw_long = false, saw_double = false, valid = true;
+    uint32_t k = 0u;
+    while (k < n) {
+      while (k < n && ascii_is_space(p[k])) ++k;
+      if (k == n) break;
+      const uint32_t begin = k;
+      while (k < n && !ascii_is_space(p[k])) ++k;
+      const uint32_t len = k - begin;
+      if (str_eq_lit(p + begin, len, "long") && !saw_long) saw_long = true;
+      else if (str_eq_lit(p + begin, len, "double") && !saw_double) saw_double = true;
+      else if (!str_eq_lit(p + begin, len, "const") &&
+               !str_eq_lit(p + begin, len, "volatile")) {
+        valid = false;
+        break;
+      }
+    }
+    long_double = valid && saw_long && saw_double;
   }
   if (long_double) {
     if (long_double_bits == 64u) return IrType::float64();

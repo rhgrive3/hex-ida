@@ -786,6 +786,7 @@ struct LoweringCtx {
   // narrower decoded load behind it).
   CExpr* int_register_bits_u64(CExpr* rhs, uint64_t addr, uint32_t blk,
                                uint32_t raw_source_id) const {
+    if (!rhs) return nullptr;
     const uint32_t id = follow_copies(insts, inst_count, raw_source_id);
     const IrInst* source = id < inst_count ? &insts[id] : nullptr;
     uint32_t write_bits = rhs->type.width_bits;
@@ -805,6 +806,7 @@ struct LoweringCtx {
     // skip it (`ldr x9, [sp]` as an address stays `(uint8_t*)v`, not
     // `(uint8_t*)(uint64_t)(uint64_t)v`).
     const auto cast_to = [&](const CType& ty, CExpr* e) -> CExpr* {
+      if (!e) return nullptr;  // Preserve allocation failure through the cast chain.
       if (e->type.ptr_depth == 0u && e->type.kind == ty.kind && e->type.width_bits == ty.width_bits) return e;
       return required_cast(ty, e, addr, blk);
     };
@@ -3339,6 +3341,7 @@ struct LoweringCtx {
             if (unhandled_op_count) ++*unhandled_op_count;
             return make_var_for_inst(idx, pc, blk);
         }
+        if (uses_math_header) *uses_math_header = true;
         CExpr* args[1] = {fp_scalar_operand(ins.src0, ins.width, pc, blk, depth)};
         return builder->make_call(hex::StringView(fn, cstr_len_bounded(fn, 32u)), args, 1u, ty, pc, blk);
       }
