@@ -758,3 +758,34 @@ test('wasm-abi-scanner v2 enforces truncated completeness when input exceeds SCR
   assert.equal(res.truncated, true);
   assert.equal(res.completeness, ABI_V2_COMPLETENESS.TRUNCATED);
 });
+
+test('PR #9993: new complex spellings and named aggregate ABI agree in JS and source-built WASM', () => {
+  const loaded = loadWasmExports();
+  const classifier = findWasmClassifierExport(loaded.exports);
+  assert.ok(classifier, 'integrated classifier required');
+  const members = t => [0,1].map(i=>({type:t,bits:64,bytes:8,alignment:8,byteOffset:8*i}));
+  const common = {bits:128,bytes:16,alignment:8};
+  const cases = [
+    ...['struct complex','Complex','const Complex','Complex const','ns::Complex','std::complex<double>'].map(type=>({type,aggregate:true,members:members('uint64_t'),regs:['x0','x1']})),
+    {type:'Complex',aggregate:true,hfa:true,members:members('double'),regs:['v0','v1']},
+    ...['double _Complex','__complex__ double','__complex double'].map(type=>({type,regs:['v0','v1']})),
+    {type:'double _Complex',members:members('uint64_t'),regs:[],partial:true},
+    {type:'double _Complex',members:members('double').map(m=>({...m,kind:'integer'})),regs:[],partial:true}
+  ];
+  const failures=[];let count=0;
+  for (const suite of SUITES) for (const c of cases) for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {
+    const {regs,partial,...t}=c;
+    const p={...common,...t};
+    const ret={returnType:p.type,returnBits:p.bits,returnBytes:p.bytes,returnAggregate:p,returnsValue:true};
+    const input=operation==='classifyArguments'?{callPrototype:{args:[p]}}:operation==='classifyCallReturn'?{callPrototype:ret}:ret;
+    const v={id:c.type+':'+operation,operation,input};
+    const j=executeJsClassifier(suite.plugin,v),w=executeWasmClassifier(loaded.exports,classifier,suite.target,v);
+    const pick=o=>{const a=operation==='classifyArguments'?o.arguments[0]:o;return {regs:a.regs??(a.reg?[a.reg]:[]),partial:!!(a.partial??o.partial)}};
+    for (const [side,actual] of [['JS',pick(j)],['WASM',pick(w)]]) {
+      count++;
+      try{assert.deepEqual(actual,{regs,partial:!!partial})}catch{failures.push({target:suite.target,type:c.type,operation,side,expected:{regs,partial:!!partial},actual})}
+    }
+  }
+  console.log('PR9993 integrated ABI checks',count-failures.length,'/',count,JSON.stringify(failures));
+  assert.deepEqual(failures,[]);
+});

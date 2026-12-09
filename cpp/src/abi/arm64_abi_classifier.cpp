@@ -120,11 +120,25 @@ inline bool has_long_double_spelling(const char* s) {
   return false;
 }
 
-inline bool has_complex_spelling(const char* type, const char* cls) {
-  return str_contains_word_ci(type, "_complex") ||
-         str_contains_word_ci(type, "complex") ||
-         str_contains_word_ci(cls, "_complex") ||
-         str_contains_word_ci(cls, "complex");
+inline bool strip_type_qualifiers_span(const char* raw, const char*& out_p, size_t& out_len);
+inline bool span_eq_ci(const char* p, size_t len, const char* lit);
+
+inline bool complex_keyword(const char* text) {
+  return str_contains_word_ci(text, "_complex") || str_contains_word_ci(text, "complex") ||
+         str_contains_word_ci(text, "__complex__") || str_contains_word_ci(text, "__complex");
+}
+inline bool has_complex_spelling(const char* type, const char* cls, bool aggregate_evidence = false) {
+  if (complex_keyword(cls)) return true;
+  if (!complex_keyword(type)) return false;
+  if (str_contains_word_ci(type, "struct") || str_contains_word_ci(type, "union") ||
+      str_contains_word_ci(type, "enum") || str_contains_word_ci(type, "record")) return false;
+  if (aggregate_evidence) {
+    if (has_char(type, ':') || has_char(type, '<') || has_char(type, '>')) return false;
+    const char* p = nullptr;
+    size_t len = 0u;
+    if (strip_type_qualifiers_span(type, p, len) && span_eq_ci(p, len, "complex")) return false;
+  }
+  return true;
 }
 
 inline uint32_t parse_complex_fp_elem_bits(const char* type, bool long_double_64) {
@@ -148,7 +162,7 @@ inline uint32_t parse_complex_fp_elem_bits(const char* type, bool long_double_64
     };
     if (tok_eq("const") || tok_eq("volatile") || tok_eq("restrict") ||
         tok_eq("__restrict") || tok_eq("__restrict__") ||
-        tok_eq("_complex") || tok_eq("complex")) {
+        tok_eq("_complex") || tok_eq("complex") || tok_eq("__complex__") || tok_eq("__complex")) {
       continue;
     }
     if (out_len > 0u) {
@@ -425,7 +439,7 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
       (desc.is_hfa == TriBool::TRUE_VAL ||
        str_contains_ci(cls_hint, "hfa") ||
        str_contains_ci(cls_hint, "homogeneous") ||
-       has_complex_spelling(desc.type_name ? desc.type_name : "", cls_hint));
+       has_complex_spelling(desc.type_name ? desc.type_name : "", cls_hint, desc.has_layout || desc.members != nullptr || desc.is_aggregate == TriBool::TRUE_VAL));
   const bool check_hva_types =
       (desc.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls_hint, "hva"));
 
@@ -893,7 +907,7 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
 
     const AbiClass scalable = check_scalable_class(type, cls);
     const bool pointer = (param.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
-    const bool is_complex = !pointer && has_complex_spelling(type, cls);
+    const bool is_complex = !pointer && has_complex_spelling(type, cls, param.has_layout || param.members != nullptr || param.is_aggregate == TriBool::TRUE_VAL);
     const bool complex_fast = is_complex && !param.has_layout && param.members == nullptr;
     const uint32_t complex_elem = is_complex ? parse_complex_fp_elem_bits(type, false) : 0u;
     const uint32_t complex_bits = complex_elem * 2u;
@@ -1479,7 +1493,7 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
     }
 
     const bool pointer = (param.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
-    const bool is_complex = !pointer && has_complex_spelling(type, cls);
+    const bool is_complex = !pointer && has_complex_spelling(type, cls, param.has_layout || param.members != nullptr || param.is_aggregate == TriBool::TRUE_VAL);
     const bool complex_fast = is_complex && !param.has_layout && param.members == nullptr;
     const uint32_t complex_elem = is_complex ? parse_complex_fp_elem_bits(type, true) : 0u;
     const uint32_t complex_bits = complex_elem * 2u;
@@ -2178,7 +2192,7 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
   }
 
   const bool is_ptr = (ret.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
-  const bool is_complex = !is_ptr && has_complex_spelling(type, cls);
+  const bool is_complex = !is_ptr && has_complex_spelling(type, cls, ret.has_layout || ret.members != nullptr || ret.is_aggregate == TriBool::TRUE_VAL);
   if (is_complex && !ret.has_layout && ret.members == nullptr) {
     if (ret.is_hfa == TriBool::INVALID || ret.is_hva == TriBool::INVALID) {
       out.is_void = false;

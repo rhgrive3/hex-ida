@@ -363,9 +363,9 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signed
   }
 }
 
-const KNOWN_TARGET_PREDEFINED_MACROS = new Set([
-  'WIN32', 'WIN64', 'linux', 'unix',
-]);
+// Explicit platform/compiler macros used by buildPredefinedMacroConfig.
+// Generic reserved include-guard names must not be confused with these.
+const KNOWN_TARGET_PREDEFINED_MACROS = new Set(["WIN32","WIN64","_ILP32","_LP64","_MSC_VER","_M_AMD64","_M_ARM","_M_ARM64","_M_IX86","_M_X64","_WIN32","_WIN64","__ANDROID__","__APPLE__","__FreeBSD__","__ILP32__","__LLP64__","__LP64__","__MACH__","__MINGW32__","__MINGW64__","__NetBSD__","__OpenBSD__","__SIZEOF_INT__","__SIZEOF_LONG_DOUBLE__","__SIZEOF_LONG__","__SIZEOF_POINTER__","__STDC_VERSION__","__STDC__","__WIN32__","__WIN64__","__aarch64__","__amd64","__amd64__","__arm64","__arm64__","__arm__","__cplusplus","__i386","__i386__","__linux","__linux__","__riscv","__riscv_xlen","__unix","__unix__","__wasm__","__x86_64","__x86_64__","linux","unix"]);
 
 function isTargetPredefinedMacro(name) {
   if (/^_[A-Z_]/.test(name)) return true;
@@ -930,7 +930,7 @@ export function preprocessC11Header(source, options = {}) {
   const findNextDirectiveGuard = (startLn, expectedName) => {
     // An include processed before this directive can define the macro.
     // A default-value #ifndef after it is not a file include guard.
-    if (sawInclude) return null;
+    if (sawInclude || KNOWN_TARGET_PREDEFINED_MACROS.has(expectedName) || /^TARGET_(?:OS|CPU|RT)_/.test(expectedName)) return null;
     for (let k = startLn + 1; k < rawLines.length; k++) {
       const t = rawLines[k].trim();
       if (!t) continue;
@@ -987,11 +987,43 @@ export function preprocessC11Header(source, options = {}) {
     } catch { return null; }
   };
   const markUnknown = line => diagnostics.push({ line, message: 'Unresolved preprocessor condition; retaining possible declarations' });
+  // PR #9993: retain a common declaration only when all feasible arms
+  // agree on text, relevant macro facts, packing and branch provenance.
+  // Bound total work; unknown includes can have unseen type/macro effects.
+  let textBudget = Math.max(1024, stripped.length * 8);
+  const finishTextArm = frame => {
+    if (!frame.active || !frame.maybeTaken || frame.textBudgetExhausted) return;
+    if (includes.length!==frame.includeEntry) {frame.textBudgetExhausted=true;frame.textArms=[];return;}
+    const rows=[];
+    for (let line=frame.armLine+1;line<=outLines.length;line++) {
+      textBudget -= 1 + outLines[line-1].length + (uncertainConditionByLine.get(line)?.length??0);
+      if(textBudget<0){frame.textBudgetExhausted=true;frame.textArms=[];return;}
+      if(outLines[line-1].trim())rows.push(line);
+    }
+    frame.textArms.push(rows);
+  };
+  const foldIdenticalTextArms = frame => {
+    if (frame.textBudgetExhausted || !frame.maybeTaken || !frame.branchTaken || frame.textArms.length<2) return;
+    const first=frame.textArms[0];
+    const context=line=>(uncertainConditionByLine.get(line)??'').split(',').filter(x=>x&&!x.startsWith(frame.conditionalLine+':')).join(',');
+    const sameFacts=(a,b)=>{
+      const left=macroByLine.get(a),right=macroByLine.get(b);
+      if((left?.size??0)!==(right?.size??0))return false;
+      for(const [key,value] of left??[])if(!right?.has(key)||right.get(key)!==value)return false;
+      return true;
+    };
+    if(!frame.textArms.every(rows=>rows.length===first.length&&rows.every((line,i)=>{
+      const a=first[i];
+      return outLines[line-1].trim()===outLines[a-1].trim()&&packByLine.get(line)===packByLine.get(a)&&context(line)===context(a)&&sameFacts(line,a);
+    })))return;
+    for(const rows of frame.textArms.slice(1))for(const line of rows)outLines[line-1]='';
+    for(const line of first){const remaining=context(line);if(remaining)uncertainConditionByLine.set(line,remaining);else uncertainConditionByLine.delete(line);}
+  };
   const pushCondition = (cond, line) => {
     const parentActive = isCondActive();
     const parentUncertain = isCondUncertain();
     if (parentActive && cond === null) markUnknown(line);
-    condStack.push({ parentActive, parentUncertain, conditionalLine:line, armLine:line,
+    condStack.push({ parentActive, parentUncertain, conditionalLine:line, armLine:line, textArms:[], includeEntry:includes.length,
       active:parentActive && cond !== false, uncertain:parentUncertain || cond === null,
       branchTaken:cond === true, maybeTaken:cond === null,
       packEntry:packStates, packOutcomes:[],
@@ -1054,12 +1086,13 @@ export function preprocessC11Header(source, options = {}) {
     if (elifMatch) {
       if (condStack.length > 0) {
         const top = condStack[condStack.length - 1];
+        finishTextArm(top);
         finishPackArm(top);
         finishMacroArm(top);
         if (!top.parentActive || top.branchTaken) {
           top.active = false;
         } else {
-          top.armLine = ln + 1;
+          top.armLine = ln + 1; top.includeEntry=includes.length;
           const cond = evalIfCond(elifMatch[1].trim());
           if (cond === null) markUnknown(ln + 1);
           top.active = cond !== false;
@@ -1074,9 +1107,10 @@ export function preprocessC11Header(source, options = {}) {
     if (/^#\s*else\b/.test(trim)) {
       if (condStack.length > 0) {
         const top = condStack[condStack.length - 1];
+        finishTextArm(top);
         finishPackArm(top);
         finishMacroArm(top);
-        top.armLine = ln + 1;
+        top.armLine = ln + 1; top.includeEntry=includes.length;
         top.active = top.parentActive && !top.branchTaken;
         top.uncertain = top.parentUncertain || top.maybeTaken;
         top.branchTaken = true;
@@ -1087,6 +1121,8 @@ export function preprocessC11Header(source, options = {}) {
     if (/^#\s*endif\b/.test(trim)) {
       if (condStack.length > 0) {
         const frame = condStack.pop();
+        finishTextArm(frame);
+        foldIdenticalTextArms(frame);
         finishPackArm(frame);
         finishMacroArm(frame);
         if (frame.parentActive) {
@@ -1301,6 +1337,32 @@ export function parseLocalTypesHeader(source, options = {}) {
   const structs = new Map();
   const unions = new Map();
   const compositeDefinitions = new WeakSet();
+  const definitionHistory=new Map(), aliasHistory=new Map();
+  const uncertainTypedefs=new Set(), uncertainTags=new Set(), tagContexts=new Map();
+  const primitiveSynonyms=new Map([
+    ['signed','int'],['signed int','int'],['unsigned','unsigned int'],
+    ['short','signed short'],['short int','signed short'],['signed short int','signed short'],
+    ['unsigned short int','unsigned short'],
+    ['long','signed long'],['long int','signed long'],['signed long int','signed long'],['unsigned long int','unsigned long'],
+    ['long long','signed long long'],['long long int','signed long long'],['signed long long int','signed long long'],['unsigned long long int','unsigned long long'],
+  ]);
+  const fingerprint=value=>JSON.stringify(value,function(key,v){
+    if(key==='line')return undefined;
+    if(key==='name'&&this?.kind==='primitive')return primitiveSynonyms.get(v)??v;
+    return typeof v==='bigint'?['bigint',String(v)]:v;
+  });
+  const remember=(map,key,context,value)=>{
+    let history=map.get(key);if(!history){history=new Map();map.set(key,history);}history.set(context,value);
+  };
+  const noteTag=(name,kind,context,line)=>{
+    let kinds=tagContexts.get(name);if(!kinds){kinds=new Map();tagContexts.set(name,kinds);}
+    for(const [priorKind,contexts] of kinds){
+      if(priorKind!==kind&&(contexts.size>1||!contexts.has(context))&&(context||contexts.size>1||!contexts.has(''))){
+        uncertainTags.add(name);diagnostics.push({line,message:`Conflicting conditional tag kinds for ${name}`});break;
+      }
+    }
+    let contexts=kinds.get(kind);if(!contexts){contexts=new Set();kinds.set(kind,contexts);}contexts.add(context);
+  };
   const enums = new Map();
   const typedefs = new Map();
   const functions = [];
@@ -1544,7 +1606,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
 
   function parseEnumSpecifier() {
-    consume(); // 'enum'
+    const enumStart=consume(); // 'enum'
     skipAttributes();
     if (peek()?.value === 'class' || peek()?.value === 'struct') {
       consume();
@@ -1615,6 +1677,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         return (b & (b - 1n)) === 0n;
       });
       const def = { name: enumName, items, isBitmask, underlyingType, size: 4, align: 4, signed: true, underlyingTilId: TIL_PRIM.I32 };
+      noteTag(enumName,'enum',uncertainConditionByLine.get(enumStart.line)??'',enumStart.line);
       enums.set(enumName, def);
       return { kind: 'enum', name: enumName, ptrDepth: 0, isConst: false };
     }
@@ -1767,6 +1830,8 @@ export function parseLocalTypesHeader(source, options = {}) {
         align: 1,
         members: [],
       };
+      remember(definitionHistory,tagKind+':'+structName,entryCondition,{def,line:startTok.line});
+      noteTag(structName,tagKind,entryCondition,startTok.line);
       targetMap.set(structName, def);
       const ref = { kind: tagKind, name: structName, ptrDepth: 0, isConst: false };
       compositeDefinitions.add(ref);
@@ -2231,6 +2296,8 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
 
     if (t.value === 'typedef') {
+      const typedefStart=pos;
+      const typedefContext=uncertainConditionByLine.get(t.line)??'';
       consume();
       const baseType = parseTypeSpecifier(0);
       if (!baseType) {
@@ -2238,13 +2305,27 @@ export function parseLocalTypesHeader(source, options = {}) {
         panicRecover();
         continue;
       }
+      // The body of a named inline composite can be partial without
+      // making the typedef's identity itself ambiguous (notably T*).
+      const inlineComposite=compositeDefinitions.has(baseType);
+      let baseAmbiguous=false,braceDepth=0;
+      for(let i=typedefStart;i<pos;i++){
+        const tok=tokens[i],outer=!inlineComposite||braceDepth===0||(braceDepth===1&&tok.value==='}');
+        if(outer&&(uncertainConditionByLine.get(tok.line)??'')!==typedefContext)baseAmbiguous=true;
+        if(inlineComposite&&tok.value==='{')braceDepth++;
+        else if(inlineComposite&&tok.value==='}')braceDepth=Math.max(0,braceDepth-1);
+      }
       while (pos < tokens.length) {
+        const declStart=pos;
         const decl = parseDeclarator(baseType, 0);
         if (decl.name) {
-          typedefs.set(decl.name, {
-            ...decl.type,
-            arrayLen: decl.arrayLen,
-          });
+          const next={...decl.type,arrayLen:decl.arrayLen};
+          if(decl.arrayLayoutUnknown||decl.type.alignUnknown||baseAmbiguous||tokens.slice(declStart,pos).some(tok=>(uncertainConditionByLine.get(tok.line)??'')!==typedefContext)){
+            uncertainTypedefs.add(decl.name);
+            diagnostics.push({line:t.line,message:`Unresolved conditional typedef ${decl.name}`});
+          }
+          remember(aliasHistory,decl.name,typedefContext,{type:next,line:t.line});
+          typedefs.set(decl.name,next);
         }
         if (!match(',')) break;
       }
@@ -2312,6 +2393,29 @@ export function parseLocalTypesHeader(source, options = {}) {
   // -------------------------------------------------------------------------
   // Pass 2: Resolve typedefs & compute struct/union layouts (with bitfields)
   // -------------------------------------------------------------------------
+  // PR #9993: compare finalized definitions, including attributes attached
+  // by the top-level declaration parser after the closing brace was parsed.
+  for(const history of definitionHistory.values()){
+    if(history.size<2||![...history.keys()].some(Boolean))continue;
+    const defs=[...history.values()],first=defs[0].def;
+    const signature=def=>fingerprint([def.pack,def.explicitAlign,def.fields]);
+    const firstSignature=signature(first);
+    if(defs.some(({def})=>def.layoutUnknown||signature(def)!==firstSignature)){
+      const latest=(first.kind==='union'?unions:structs).get(first.name);
+      latest.layoutUnknown=true;latest.layoutState='partial';
+      diagnostics.push({line:defs.at(-1).line,message:`Conflicting conditional definitions for ${first.name}`});
+    }
+  }
+  for(const [name,history] of aliasHistory){
+    if(history.size<2||![...history.keys()].some(Boolean))continue;
+    const defs=[...history.values()],first=fingerprint(defs[0].type);
+    if(defs.some(x=>fingerprint(x.type)!==first)){
+      uncertainTypedefs.add(name);diagnostics.push({line:defs.at(-1).line,message:`Conflicting conditional typedef for ${name}`});
+    }
+  }
+  for(const name of uncertainTags)for(const map of [structs,unions]){
+    const def=map.get(name);if(def){def.layoutUnknown=true;def.layoutState='partial';}
+  }
   const resolvedLayoutCache = new Map();
 
   function resolveTypeSizeAlign(typeRef, visiting = new Set()) {
@@ -2319,6 +2423,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (typeRef.ptrDepth > 0 || typeRef.isFuncPtr) {
       return { size: abi.ptrSize, align: abi.ptrAlign };
     }
+    if ((typeRef.kind==='named'&&uncertainTypedefs.has(typeRef.name))||(['struct','union','enum','named'].includes(typeRef.kind)&&uncertainTags.has(typeRef.name))) return {size:0,align:1,layoutUnknown:true};
     if (typeRef.kind === 'enum') {
       const e = enums.get(typeRef.name);
       return e ? { size: e.size || 4, align: e.align || 4 } : { size: 4, align: 4 };
@@ -2537,6 +2642,8 @@ export function parseLocalTypesHeader(source, options = {}) {
     unions,
     enums,
     typedefs,
+    uncertainTypedefs,
+    uncertainTags,
     functions,
     objcClasses,
     defines,
@@ -2571,6 +2678,7 @@ export function compileParsedHeaderToIr(parsed, {
   }
 
   for (const [name, s] of parsed.structs.entries()) {
+    if(parsed.uncertainTags?.has(name))continue;
     allocTid(name, {
       kind: HEX_KIND.STRUCT,
       bits: (s.size || 0) * 8,
@@ -2580,6 +2688,7 @@ export function compileParsedHeaderToIr(parsed, {
     });
   }
   for (const [name, u] of parsed.unions.entries()) {
+    if(parsed.uncertainTags?.has(name))continue;
     allocTid(name, {
       kind: HEX_KIND.UNION,
       bits: (u.size || 0) * 8,
@@ -2589,6 +2698,7 @@ export function compileParsedHeaderToIr(parsed, {
     });
   }
   for (const [name, e] of parsed.enums.entries()) {
+    if(parsed.uncertainTags?.has(name))continue;
     const eSize = e.size || 4;
     const eSigned = e.signed !== undefined ? e.signed : true;
     const eTilId = e.underlyingTilId || (
@@ -2624,10 +2734,26 @@ export function compileParsedHeaderToIr(parsed, {
     return prim ? prim.tilId : null;
   }
 
+  function directUncertain(ref){
+    return !!ref && ((ref.kind==='named'&&parsed.uncertainTypedefs?.has(ref.name))||(['struct','union','enum','named'].includes(ref.kind)&&parsed.uncertainTags?.has(ref.name)));
+  }
+  const uncertaintyCache=new Map();
+  function byValueUncertain(ref){
+    const seen=new Set();let result=false;
+    while(ref&&!(ref.ptrDepth>0)&&!ref.isFuncPtr){
+      if(directUncertain(ref)){result=true;break;}
+      if(ref.kind!=='named'||!parsed.typedefs.has(ref.name)||seen.has(ref.name))break;
+      if(uncertaintyCache.has(ref.name)){result=uncertaintyCache.get(ref.name);break;}
+      seen.add(ref.name);ref=parsed.typedefs.get(ref.name);
+    }
+    for(const name of seen)uncertaintyCache.set(name,result);
+    return result;
+  }
   function typeRefToHexTypeId(typeRef, depth = 0) {
     if (!typeRef || depth > 12) return makeHexTypeId({ baseTilId: TIL_PRIM.VOID });
     const ptrDepth = typeRef.ptrDepth || 0;
     const isConst = Boolean(typeRef.isConst);
+    if(directUncertain(typeRef))return makeHexTypeId({baseTilId:TIL_PRIM.VOID,ptrDepth,isConst});
     if (typeRef.isFuncPtr) {
       return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, ptrDepth: Math.max(1, ptrDepth), isConst, kindTag: HEX_KIND.FUNC_PTR });
     }
@@ -2678,6 +2804,7 @@ export function compileParsedHeaderToIr(parsed, {
     if (!typeRef || depth > 12) return ptrBits;
     const scaleArr = (elemBits) => (typeRef.arrayLen != null && typeRef.arrayLen > 0 ? elemBits * typeRef.arrayLen : elemBits);
     if ((typeRef.ptrDepth || 0) > 0 || typeRef.isFuncPtr) return scaleArr(ptrBits);
+    if(byValueUncertain(typeRef))return 0;
     if (typeRef.kind === 'primitive') {
       if (typeRef.name === 'long double') return scaleArr(longDoubleBits);
       if (
@@ -2725,6 +2852,7 @@ export function compileParsedHeaderToIr(parsed, {
   }
 
   for (const [name, td] of parsed.typedefs.entries()) {
+    if(parsed.uncertainTypedefs?.has(name)||byValueUncertain(td))continue;
     if (!typeNameToTid.has(name)) {
       const hex = typeRefToHexTypeId(td);
       allocTid(name, {
@@ -2772,7 +2900,7 @@ export function compileParsedHeaderToIr(parsed, {
     });
   }
 
-  const functions = parsed.functions.map((f) => ({
+  const functions = parsed.functions.filter(f=>!byValueUncertain(f.retType)&&!f.params.some(p=>byValueUncertain(p.type))).map((f) => ({
     name: f.name,
     retHexType: typeRefToHexTypeId(f.retType),
     paramHexTypes: f.params.map((p) => typeRefToHexTypeId(p.type)),
@@ -2784,6 +2912,7 @@ export function compileParsedHeaderToIr(parsed, {
   const selectors = [];
   for (const cls of parsed.objcClasses) {
     for (const m of cls.methods) {
+      if(byValueUncertain(m.retType)||m.params.some(p=>byValueUncertain(p.type)))continue;
       const sign = m.isClass ? '+' : '-';
       const selfType = makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
       const selType = makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_SEL });
