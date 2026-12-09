@@ -74,3 +74,43 @@ test('PR #9993 uncertain union values do not hide pointer aliases', () => {
   assert.equal(parsed.unions.get('U').layoutUnknown, true);
   assert.deepEqual(compileParsedHeaderToIr(parsed).functions.map(f => f.name), ['pointer']);
 });
+
+
+test('PR #9993 conflicting file-scope tag definitions cannot publish ambiguous IR', () => {
+  const parsed = parseLocalTypesHeader('struct Foo { int a; }; union Foo { long long a; }; struct Foo f(struct Foo x); union Foo g(union Foo x); int normal(int x);');
+  assert.equal(parsed.uncertainTags.has('Foo'),true);
+  assert.equal(parsed.structs.get('Foo').layoutUnknown,true);
+  assert.equal(parsed.unions.get('Foo').layoutUnknown,true);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.deepEqual(ir.functions.map(f=>f.name),['normal']);
+  assert.equal(ir.types.some(t=>t.name==='Foo'),false);
+  assert.equal(parsed.diagnostics.some(d=>d.message.includes('Conflicting file-scope tag kinds')),true);
+});
+test('PR #9993 separate prototype scopes do not trigger the new file-scope tag diagnostic', () => {
+  const parsed = parseLocalTypesHeader('int f(struct Foo { int a; } x); int g(union Foo { long long a; } x);');
+  assert.equal(parsed.uncertainTags.has('Foo'),false);
+  assert.equal(parsed.diagnostics.some(d=>d.message.includes('Conflicting file-scope tag kinds')),false);
+});
+test('PR #9993 nested tag definitions do not trigger the new file-scope tag diagnostic', () => {
+  const parsed = parseLocalTypesHeader('struct A { struct Foo { int a; } x; }; struct B { union Foo { long long a; } x; };');
+  assert.equal(parsed.uncertainTags.has('Foo'),false);
+  assert.equal(parsed.structs.get('A').size,4);
+  assert.equal(parsed.structs.get('B').size,8);
+});
+test('PR #9993 conflicting enum tags expose partial layout metadata and stay out of IR', () => {
+  const parsed = parseLocalTypesHeader('#ifdef X\nenum T { A=1 };\n#else\nstruct T { int a; };\n#endif\nint okay(int x); enum T f(enum T x);');
+  assert.equal(parsed.uncertainTags.has('T'),true);
+  assert.equal(parsed.enums.get('T').layoutUnknown,true);
+  assert.equal(parsed.enums.get('T').layoutState,'partial');
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.deepEqual(ir.functions.map(f=>f.name),['okay']);
+  assert.equal(ir.enums.some(e=>e.name==='T'),false);
+});
+test('PR #9993 ordinary enum remains available', () => {
+  const parsed = parseLocalTypesHeader('enum E { A, B }; enum E f(enum E x);');
+  assert.equal(parsed.uncertainTags.has('E'),false);
+  assert.equal(parsed.enums.get('E').layoutUnknown,undefined);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.deepEqual(ir.functions.map(f=>f.name),['f']);
+  assert.deepEqual(ir.enums.map(e=>e.name),['E']);
+});
