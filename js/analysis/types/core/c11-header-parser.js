@@ -467,7 +467,9 @@ function resolveTargetAbi(options) {
   const longAlign = sanitizeAbiAlign(abiInput.longAlign ?? options.longAlign, longSize, longSize & -longSize);
   const explicitLongDoubleSize = abiInput.longDoubleSize ?? options.longDoubleSize;
   const explicitLongDoubleAlign = abiInput.longDoubleAlign ?? options.longDoubleAlign;
+  /** @type {number} */
   let defaultLongDoubleSize = DEFAULT_ABI_ADAPTER.longDoubleSize;
+  /** @type {number} */
   let defaultLongDoubleAlign = DEFAULT_ABI_ADAPTER.longDoubleAlign;
   if (
     (osKind === 'apple' && archKind === 'arm64')
@@ -728,8 +730,12 @@ export function preprocessC11Header(source, options = {}) {
   const packByLine = new Map();
   const uncertainConditionByLine = new Map();
   const uncertainConditionalMeta = new Map();
+  /** @typedef {{pack: number | null, label: string | null, unknownHistory?: boolean}} PackEntry */
+  /** @type {PackEntry[][]} */
   let packStates = [[{ pack:0, label:null }]];
+  /** @returns {PackEntry[]} */
   const unknownHistory = (pack = null) => [{pack, label:null, unknownHistory:true}];
+  /** @param {(PackEntry[] | null)[]} states */
   const mergePackStates = (states) => {
     const normalized = states.map(state => state ?? unknownHistory());
     const unique = new Map(normalized.map(state => [JSON.stringify(state), state]));
@@ -1350,6 +1356,10 @@ export function parseLocalTypesHeader(source, options = {}) {
   const unions = new Map();
   const compositeDefinitions = new WeakSet();
   const definitionHistory=new Map(), aliasHistory=new Map(), enumHistory=new Map();
+  // PR #9993 Thread 1: underlying-type binding resolved at each enum
+  // definition point, keyed by the def object so the public enum shape is
+  // unchanged. See resolveEnumUnderlyingType below.
+  const enumUnderlyingSnapshots = new WeakMap();
   const uncertainTypedefs=new Set(), uncertainTags=new Set(), tagContexts=new Map();
   const primitiveSynonyms=new Map([
     ['signed','int'],['signed int','int'],['unsigned','unsigned int'],
@@ -1465,6 +1475,53 @@ export function parseLocalTypesHeader(source, options = {}) {
       byCtx.set(ctx, val);
     }
   };
+  // PR #9993: shared relative coverage check. Returns true only when, in
+  // every feasible completion of the conditions not fixed by `base`, at
+  // least one of `contextMaps` is a subset of that world. Nested
+  // conditions are resolved one split at a time; an incomplete
+  // conditional also has an "other arm" (null) world in which entries
+  // mentioning it vanish, while a complete conditional expands to all
+  // of its arms. Bounded to 1024 splits. Used for enumerator values
+  // (#9993-T0) and for availability of effective typedef bindings in
+  // resolveEnumUnderlyingType (missing-typedef regression).
+  const contextCoversAllWorlds = (contextMaps, base) => {
+    let coverageVisits = 0;
+    const covers = (maps, world) => {
+      if (maps.length === 0) return false;
+      if (maps.some((m) => contextIsSubset(m, world))) return true;
+      if (++coverageVisits > 1024) return false;
+      let cond = null;
+      for (const m of maps) {
+        for (const c of m.keys()) {
+          if (!world.has(c)) { cond = c; break; }
+        }
+        if (cond !== null) break;
+      }
+      if (cond === null) return false;
+      const meta = uncertainConditionalMeta.get(cond);
+      const worlds = new Set();
+      for (const m of maps) {
+        const v = m.get(cond);
+        if (v !== undefined) worlds.add(v);
+      }
+      if (meta && meta.complete && meta.arms.size >= 2) {
+        for (const arm of meta.arms) worlds.add(arm);
+      } else {
+        worlds.add(null);
+      }
+      for (const arm of worlds) {
+        const nextWorld = new Map(world);
+        if (arm !== null) nextWorld.set(cond, arm);
+        const nextMaps = maps.filter((m) => {
+          const v = m.get(cond);
+          return v === undefined || v === arm;
+        });
+        if (!covers(nextMaps, nextWorld)) return false;
+      }
+      return true;
+    };
+    return covers(contextMaps, base);
+  };
   const getEnumValueAt = (name, useCtx) => {
     const byCtx = enumValueEnv.get(name);
     if (!byCtx || byCtx.size === 0) return undefined;
@@ -1488,25 +1545,14 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
     // Only defined inside inner uncertain conditional branch(es) not fixed at useCtx:
     // valid only if every arm of a complete conditional (with #else) defines the same value.
+    // PR #9993 Thread 0: coverage is relative to useCtx, not a context-size
+    // comparison (defMap.size === useMap.size + 1 both missed definitions
+    // whose every arm agrees but whose use sits under an unrelated #ifdef,
+    // and wrongly accepted a Z-only definition used under #ifdef X).
+    // Regression: tests/c11-header-9993-attribute-enum.test.mjs (#9993-T0).
     const candidateVal = nonSubsetEntries[0].val;
     if (nonSubsetEntries.some((a) => a.val !== candidateVal)) return null;
-    const extraConds = new Set();
-    for (const a of nonSubsetEntries) {
-      for (const cond of a.defMap.keys()) {
-        if (!useMap.has(cond)) extraConds.add(cond);
-      }
-    }
-    for (const cond of extraConds) {
-      const meta = uncertainConditionalMeta.get(cond);
-      if (!meta || !meta.complete || meta.arms.size < 2) continue;
-      let allArmsCovered = true;
-      for (const arm of meta.arms) {
-        const covered = nonSubsetEntries.some((a) => a.defMap.size === useMap.size + 1 && a.defMap.get(cond) === arm && a.val === candidateVal);
-        if (!covered) { allArmsCovered = false; break; }
-      }
-      if (allArmsCovered) return candidateVal;
-    }
-    return null;
+    return contextCoversAllWorlds(nonSubsetEntries.map((a) => a.defMap), useMap) ? candidateVal : null;
   };
   let lastExprTokens = [];
   const evaluateAt = (expr, exprTokens = lastExprTokens) => {
@@ -1744,6 +1790,99 @@ export function parseLocalTypesHeader(source, options = {}) {
     return parts.join(' ');
   }
 
+  // PR #9993 Thread 1: the single typedef-chain resolver for enum
+  // underlying types, used at definition time (snapshot), for the
+  // post-parse branch comparison, and as the fail-closed check in
+  // resolveEnumUnderlying. Capturing the result here (aliasHistory holds
+  // only bindings parsed so far) prevents a later typedef rebinding of
+  // the same name from changing an already-defined enum:
+  // `typedef unsigned char B; enum E : B {...};` followed by
+  // `typedef unsigned short B;` must keep E at 1 byte, not 2.
+  // Status is `known` (unique primitive size), `ambiguous` (no unique
+  // binding in the worlds where this definition exists), or
+  // `unresolved` (forward reference / cycle / non-primitive terminal;
+  // callers keep the legacy fallback for those only).
+  // Regression #9993-T1 (adversarial P1/P2): an exact-context entry must
+  // not shadow a compatible, not-superseded entry with a different type
+  // (`typedef uchar B; #ifdef X typedef ushort B; #endif enum E:B` and
+  // sibling-arm definitions before an unconditional enum both previously
+  // resolved definitely from one arm or the final typedefs map). An
+  // earlier entry is superseded only when a later entry applies in every
+  // world extending both the definition context and that entry's context,
+  // which preserves sound nested scopes (enum and refinement under the
+  // same conditions, or enum in the arm excluding the refinement).
+  // Executable regressions: tests/c11-header-9993-attribute-enum.test.mjs.
+  const resolveEnumUnderlyingType = (underlyingType, defContext, { snapshot = false } = {}) => {
+    if (!underlyingType) return { status: 'unresolved' };
+    const ctxMapCache = new Map();
+    const ctxMapFor = (ctx) => {
+      let map = ctxMapCache.get(ctx);
+      if (!map) { map = parseContextMap(ctx); ctxMapCache.set(ctx, map); }
+      return map;
+    };
+    const defMap = ctxMapFor(defContext ?? '');
+    let cur = underlyingType;
+    const seen = new Set();
+    while (cur && cur.kind === 'named') {
+      if (cur.ptrDepth > 0 || cur.isFuncPtr || seen.has(cur.name) || seen.size >= maxDepth) return { status: 'unresolved' };
+      seen.add(cur.name);
+      const aHist = aliasHistory.get(cur.name);
+      if (!aHist) {
+        if (typedefs.has(cur.name)) { cur = typedefs.get(cur.name); continue; }
+        break;
+      }
+      if (snapshot && uncertainTypedefs.has(cur.name)) return { status: 'ambiguous' };
+      const entries = [];
+      let order = 0;
+      for (const [ctx, entry] of aHist) {
+        order++;
+        const ctxMap = ctxMapFor(ctx);
+        if (!contextsMutuallyExclusive(ctxMap, defMap)) {
+          entries.push({ ctxMap, type: entry.type, line: entry.line ?? 0, order });
+        }
+      }
+      if (entries.length === 0) return { status: 'ambiguous' };
+      const effective = entries.filter((entry) => {
+        const union = new Map(defMap);
+        for (const [cond, arm] of entry.ctxMap) union.set(cond, arm);
+        return !entries.some((other) => {
+          if (other === entry) return false;
+          const later = other.line > entry.line || (other.line === entry.line && other.order > entry.order);
+          return later && contextIsSubset(other.ctxMap, union);
+        });
+      });
+      const first = fingerprint(effective[0].type);
+      if (effective.some((entry) => fingerprint(entry.type) !== first)) return { status: 'ambiguous' };
+      // PR #9993 missing-typedef: agreement among the effective bindings
+      // is not enough -- in some world extending defMap, no effective
+      // binding may apply at all (`#ifdef X typedef unsigned char Base;
+      // #endif enum E : Base {...}` is undefined in !X, yet previously
+      // published size 1 and `f`). Require the effective contexts to
+      // cover every feasible completion relative to defMap, reusing
+      // contextCoversAllWorlds. Complete sibling arms binding the same
+      // type, and an enum inside the scope guaranteeing the binding,
+      // both pass. Regression: tests/c11-header-9993-attribute-enum.test.mjs.
+      if (!contextCoversAllWorlds(effective.map((entry) => entry.ctxMap), defMap)) return { status: 'ambiguous' };
+      if (!snapshot && uncertainTypedefs.has(cur.name)
+          && ![...aHist.values()].some((entry) => fingerprint(entry.type) !== first)) {
+        return { status: 'ambiguous' };
+      }
+      cur = effective[0].type;
+    }
+    if (!cur || cur.ptrDepth > 0 || cur.isFuncPtr) return { status: 'unresolved' };
+    if (cur.kind !== 'primitive' && cur.kind !== 'named') return { status: 'unresolved' };
+    const primAbi = resolvePrimitiveForAbi(cur.name);
+    if (!primAbi) return { status: 'unresolved' };
+    const prim = BUILTIN_PRIMITIVES.get(cur.name);
+    const signed = prim ? prim.signed : !(cur.name && cur.name.includes('unsigned'));
+    let tilId = prim ? prim.tilId : TIL_PRIM.I32;
+    if (primAbi.size === 1) tilId = signed ? TIL_PRIM.I8 : TIL_PRIM.U8;
+    else if (primAbi.size === 2) tilId = signed ? TIL_PRIM.I16 : TIL_PRIM.U16;
+    else if (primAbi.size === 4) tilId = signed ? TIL_PRIM.I32 : TIL_PRIM.U32;
+    else if (primAbi.size === 8) tilId = signed ? TIL_PRIM.I64 : TIL_PRIM.U64;
+    return { status: 'known', size: primAbi.size, align: primAbi.align, signed, tilId };
+  };
+
   function parseEnumSpecifier(fileScope=false) {
     const enumStart=consume(); // 'enum'
     skipAttributes();
@@ -1818,6 +1957,10 @@ export function parseLocalTypesHeader(source, options = {}) {
       });
       const def = { name: enumName, items, isBitmask, underlyingType, size: 4, align: 4, signed: true, underlyingTilId: TIL_PRIM.I32 };
       const enumDefContext = uncertainConditionByLine.get(enumStart.line) ?? '';
+      if (underlyingType) {
+        const underlyingSnapshot = resolveEnumUnderlyingType(underlyingType, enumDefContext, { snapshot: true });
+        enumUnderlyingSnapshots.set(def, { ...underlyingSnapshot, context: enumDefContext });
+      }
       noteTag(enumName,'enum',enumDefContext,enumStart.line,fileScope);
       let eHist = enumHistory.get(enumName);
       if (!eHist) { eHist = []; enumHistory.set(enumName, eHist); }
@@ -1826,7 +1969,11 @@ export function parseLocalTypesHeader(source, options = {}) {
       return { kind: 'enum', name: enumName, ptrDepth: 0, isConst: false };
     }
     if (name && underlyingType && !enums.has(name)) {
-      enums.set(name, { name, items: [], isBitmask: false, underlyingType, size: 4, align: 4, signed: true, underlyingTilId: TIL_PRIM.I32 });
+      const fwdDef = { name, items: [], isBitmask: false, underlyingType, size: 4, align: 4, signed: true, underlyingTilId: TIL_PRIM.I32 };
+      const fwdContext = uncertainConditionByLine.get(enumStart.line) ?? '';
+      const fwdSnapshot = resolveEnumUnderlyingType(underlyingType, fwdContext, { snapshot: true });
+      enumUnderlyingSnapshots.set(fwdDef, { ...fwdSnapshot, context: fwdContext });
+      enums.set(name, fwdDef);
     }
     return { kind: 'enum', name: name || 'int', ptrDepth: 0, isConst: false };
   }
@@ -2557,43 +2704,6 @@ export function parseLocalTypesHeader(source, options = {}) {
       uncertainTypedefs.add(name);diagnostics.push({line:defs.at(-1).line,message:`Conflicting conditional typedef for ${name}`});
     }
   }
-  const canonicalEnumUnderlyingSig = (underlyingType, defContext) => {
-    if (!underlyingType) return 'default:i32';
-    let cur = underlyingType;
-    const seen = new Set();
-    let depth = 0;
-    while (cur && cur.kind === 'named' && depth < maxDepth) {
-      if (seen.has(cur.name)) break;
-      seen.add(cur.name);
-      const aHist = aliasHistory.get(cur.name);
-      if (aHist) {
-        if (aHist.has(defContext)) {
-          cur = aHist.get(defContext).type;
-          depth++;
-          continue;
-        }
-        if (uncertainTypedefs.has(cur.name)) {
-          return `uncertain:${defContext}:${cur.name}`;
-        }
-        if (aHist.has('')) {
-          cur = aHist.get('').type;
-          depth++;
-          continue;
-        }
-      }
-      if (typedefs.has(cur.name)) {
-        cur = typedefs.get(cur.name);
-        depth++;
-        continue;
-      }
-      break;
-    }
-    if (cur && (cur.kind === 'primitive' || cur.kind === 'named') && !(cur.ptrDepth > 0) && !cur.isFuncPtr) {
-      const prim = resolvePrimitiveForAbi(cur.name);
-      if (prim) return `prim:${prim.size}:${prim.signed}:${prim.tilId}`;
-    }
-    return fingerprint(cur ?? null);
-  };
   for (const [name, entries] of enumHistory) {
     if (!Array.isArray(entries) || entries.length === 0) continue;
     const latestEntry = entries[entries.length - 1];
@@ -2615,11 +2725,33 @@ export function parseLocalTypesHeader(source, options = {}) {
         latest.isBitmask = false;
         diagnostics.push({ line: defs.at(-1).line, message: `Conflicting conditional enum definitions for ${name}` });
       }
-      const underlyingSigs = new Set(defs.map(({ def, context }) => canonicalEnumUnderlyingSig(def.underlyingType ?? null, context)));
-      if (underlyingSigs.size > 1) {
+      // PR #9993 Thread 1: snapshots captured at each definition point are
+      // authoritative when every branch resolved one and they all agree;
+      // re-reading final typedefs here can be poisoned by a rebinding
+      // that occurs after the enum definitions. The unified resolver
+      // (resolveEnumUnderlyingType) supplies both the snapshot status and
+      // the signature, so an ambiguous binding at any definition point
+      // fails closed instead of falling back to the final typedefs map.
+      // `unresolved` snapshots (forward references) are re-resolved now
+      // that the full history is available.
+      const underlyingResults = defs.map(({ def, context }) => {
+        const snapped = enumUnderlyingSnapshots.get(def);
+        return snapped && snapped.status !== 'unresolved'
+          ? snapped
+          : resolveEnumUnderlyingType(def.underlyingType ?? null, context);
+      });
+      const underlyingSigs = new Set(defs.map(({ def }, i) => {
+        const result = underlyingResults[i];
+        if (result.status === 'known') return `prim:${result.size}:${result.signed}:${result.tilId}`;
+        if (result.status === 'ambiguous') return 'ambiguous';
+        return `unresolved:${fingerprint(def.underlyingType ?? null)}`;
+      }));
+      if (underlyingResults.some((result) => result.status === 'ambiguous') || underlyingSigs.size > 1) {
         latest.layoutUnknown = true;
         latest.layoutState = 'partial';
         uncertainTags.add(name);
+      } else if (underlyingResults.every((result) => result.status === 'known')) {
+        enumUnderlyingSnapshots.set(latest, { ...underlyingResults[0] });
       }
     }
   }
@@ -2816,6 +2948,31 @@ export function parseLocalTypesHeader(source, options = {}) {
 
   function resolveEnumUnderlying(eDef) {
     if (!eDef || !eDef.underlyingType) return;
+    // PR #9993 Thread 1: prefer the type resolved at the definition point
+    // over the final typedefs map, which a later rebinding may have
+    // overwritten (see resolveEnumUnderlyingType). An ambiguous snapshot
+    // (or an ambiguous post-parse re-resolution of a forward reference)
+    // fails closed: mark the enum partial/uncertain instead of assigning
+    // a size walked from the final typedefs map. The legacy walk below
+    // is kept only for `unresolved` terminals (unknown names, cycles,
+    // non-primitive underlying types).
+    const snapshot = enumUnderlyingSnapshots.get(eDef);
+    const resolved = snapshot && snapshot.status !== 'unresolved'
+      ? snapshot
+      : resolveEnumUnderlyingType(eDef.underlyingType, snapshot?.context ?? '');
+    if (resolved.status === 'known') {
+      eDef.size = resolved.size || 4;
+      eDef.align = resolved.align || eDef.size;
+      eDef.signed = resolved.signed;
+      eDef.underlyingTilId = resolved.tilId;
+      return;
+    }
+    if (resolved.status === 'ambiguous') {
+      eDef.layoutUnknown = true;
+      eDef.layoutState = 'partial';
+      uncertainTags.add(eDef.name);
+      return;
+    }
     let cur = eDef.underlyingType;
     const seen = new Set();
     while (cur && cur.kind === 'named' && typedefs.has(cur.name) && !seen.has(cur.name)) {
