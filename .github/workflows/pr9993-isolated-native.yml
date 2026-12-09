@@ -12,11 +12,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 3
       - name: Exact baseline identity
         run: |
           git rev-parse HEAD
-          git rev-parse HEAD^
-          test "$(git rev-parse HEAD^)" = "85a36cdf9bc0407c60cc68448914250300f3b06c"
+          git rev-parse 85a36cdf9bc0407c60cc68448914250300f3b06c
+          git merge-base --is-ancestor 85a36cdf9bc0407c60cc68448914250300f3b06c HEAD
+          git diff --exit-code 85a36cdf9bc0407c60cc68448914250300f3b06c HEAD -- cpp js tests
           clang++ --version
       - name: Actual C++ classifier baseline and candidate
         shell: bash
@@ -42,11 +44,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 3
       - name: Real expression pipeline with allocation failure injection
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "85a36cdf9bc0407c60cc68448914250300f3b06c"
+          git merge-base --is-ancestor 85a36cdf9bc0407c60cc68448914250300f3b06c HEAD
+          git diff --exit-code 85a36cdf9bc0407c60cc68448914250300f3b06c HEAD -- cpp js tests
           export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1
           export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
           clang++ --version
