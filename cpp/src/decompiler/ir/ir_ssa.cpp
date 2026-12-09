@@ -1744,12 +1744,11 @@ static HexStatus mark_proven_callee_saved_spills(
     if (bad_use) continue;
     cs_step2_ok[s_idx] = true;
 
-    const bool is_frame_reg = !has_unbounded_sp_escape &&
-        (specs[s_idx].slot == kSlotX0 + 29u || specs[s_idx].slot == kSlotX0 + 30u);
-    // A bounded SP escape still permits an ABI-only (non-elidable) save proof.
+    // A fixed SP offset still permits an ABI-only (non-elidable) save
+    // proof. It does not establish the accessible extent of an escaped
+    // pointer, including negative displacements.
     const bool allow_abi_only_proof = !has_unbounded_sp_escape;
-    // is_frame_reg already requires a bounded escape, so only a dynamic escape
-    // that is also unbounded rules out every proof for this register.
+    // A genuinely unbounded SP escape rules out every proof.
     if (has_dynamic_sp_escape && has_unbounded_sp_escape) continue;
 
     // 3. Validate each candidate spill store S.
@@ -1766,17 +1765,11 @@ static HexStatus mark_proven_callee_saved_spills(
       const int64_t hi = cand_hi[sid];
       const uint32_t b_s = s_ins.block;
 
-      bool is_frame_stp = false;
-      if (has_dynamic_sp_escape && is_frame_reg && fn.dec && s_ins.pc >= fn.base_addr) {
-        const uint64_t diff = s_ins.pc - fn.base_addr;
-        if ((diff & 3ULL) == 0ULL && (diff >> 2u) < fn.word_count) {
-          const DecInsn& d = fn.dec[diff >> 2u];
-          is_frame_stp = (d.kind == DEC_STP && (d.flags & DEC_FLAG_FP_SIMD) == 0u &&
-                          d.rd == 29u && d.rm == 30u && d.aux == 8u);
-        }
-      }
+      // An interior pointer can reach the frame record backwards. Do not
+      // give STP x29/x30 an elision exception. A later bounded-call analysis
+      // may establish disjoint access independently.
       const bool elidable_escape_blocked =
-          (has_dynamic_sp_escape && !is_frame_stp) ||
+          has_dynamic_sp_escape ||
           has_escaped_in_range(escaped_offs, num_escaped_offs, lo, hi);
       const bool exact_slot_escaped =
           has_exact_escaped_in_range(escaped_offs, num_escaped_offs, lo, hi);

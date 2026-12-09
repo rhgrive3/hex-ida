@@ -222,6 +222,7 @@ struct CallAbiScratch {
   uint8_t* saved_store_flags = nullptr;
   uint32_t* saved_store_slots = nullptr;
   uint8_t* can_reach_return = nullptr;
+  SsaCallAbiWorkStats* work = nullptr;
 };
 
 inline bool is_linear_mem_node(const SsaFunction& fn, uint32_t u, uint32_t* out_next) {
@@ -831,6 +832,7 @@ bool memory_store_may_reach_indexed(const SsaFunction& fn, uint32_t start_tok, u
                                     int64_t abs_lo, int64_t abs_hi, bool check_rel_ovf,
                                     int64_t sp_off, CallAbiScratch& scratch,
                                     uint32_t sole_covering_store = kNoVal) {
+  if (scratch.work) ++scratch.work->reach_queries;
   const uint32_t ni = fn.num_insts;
   if (!fn.insts || !scratch.ms_kill.stamp || !scratch.ms_kill.worklist ||
       scratch.ms_kill.cap < ni) {
@@ -875,6 +877,7 @@ bool memory_store_may_reach_indexed(const SsaFunction& fn, uint32_t start_tok, u
   } else if (scratch.num_sp_stores > 0u) {
     const uint32_t end_idx = upper_bound_sp_lo(scratch.sp_stores, scratch.num_sp_stores, abs_lo);
     for (uint32_t i = end_idx; i > 0u; --i) {
+      if (scratch.work) ++scratch.work->killer_candidates;
       if (scratch.sp_stores_prefix_max_hi[i - 1u] < abs_hi) break;
       const SpStoreEntry& se = scratch.sp_stores[i - 1u];
       if (se.hi < abs_hi || se.inst_id == target_id) continue;
@@ -896,6 +899,7 @@ bool memory_store_may_reach_indexed(const SsaFunction& fn, uint32_t start_tok, u
   }
 
   if (!have_chains || killer_overflow) {
+    if (scratch.work) ++scratch.work->fallback_queries;
     bool res = false;
     if (check_rel_ovf) {
       auto sp_off_resolve = [&](uint32_t addr, int64_t* out_off) -> bool {
@@ -954,6 +958,7 @@ bool memory_store_may_reach_indexed(const SsaFunction& fn, uint32_t start_tok, u
   bool result = false;
 
   while (np != 0u) {
+    if (scratch.work) ++scratch.work->reach_walk_nodes;
     const uint32_t id = scratch.ms_kill.worklist[--np];
     if (id == target_id || id >= ni) {
       result = true;
@@ -1080,6 +1085,10 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                                             sp_rel_no_sub_ovf ? 0LL : snap_sp_off, scratch,
                                             sole_store);
     }
+    if (scratch.work) {
+      ++scratch.work->reach_queries;
+      ++scratch.work->fallback_queries;
+    }
     return memory_store_may_reach_fast(fn.insts, ni, fn.phi_args, fn.num_phi_args, token, target,
                                        q_lo, q_hi, sp_rel_lambda, scratch.ms_kill);
   };
@@ -1161,6 +1170,7 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
   scratch.ms.worklist[np++] = call.mem_token;
 
   while (np != 0u) {
+    if (scratch.work) ++scratch.work->incoming_nodes;
     const uint32_t id = scratch.ms.worklist[--np];
     if (id >= ni) return true;
     const IrInst& v = fn.insts[id];
@@ -1235,6 +1245,7 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                 // the same address. Without a prototype it is not proof of locality.
                 // (L-after): caller reloads overlapping bytes after the call cleanly.
                 auto check_reload_entry = [&](const SpLoadEntry& rd) -> bool {
+                  if (scratch.work) ++scratch.work->reload_candidates;
                   if (rd.hi <= entry_lo || rd.lo >= entry_hi) return false;
                   // A saved value needs an exact restore-shaped reload of the
                   // slot, not the frame record or a wider/narrower read.
@@ -1921,8 +1932,9 @@ uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::a
 
 HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
-                                     SsaCallAbiTable* out) {
+                                     SsaCallAbiTable* out, SsaCallAbiWorkStats* work) {
   if (!out) return HEX_ERR_INVALID_ARG;
+  if (work) *work = SsaCallAbiWorkStats{};
   out->sites = nullptr;
   out->count = 0u;
 
@@ -1939,6 +1951,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   hex::ArenaScope sc(out_arena);
   CallAbiScratch scratch{};
   if (!init_call_abi_scratch(fn, out_arena, &scratch)) return HEX_ERR_OOM;
+  scratch.work = work;
 
   scratch.saved_store_flags =
       hex::arena_alloc_zeroed<uint8_t>(out_arena, fn.num_insts > 0u ? fn.num_insts : 1u);

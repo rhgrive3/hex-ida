@@ -133,12 +133,24 @@ struct SsaCallAbiTable {
 // Returns kNoVal when the SSA IR does not (yet) model that definition.
 uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::abi::RegRef reg);
 
+// Optional counters for deterministic complexity regressions. No timing or
+// host scheduling dependency, and no extra graph storage.
+struct SsaCallAbiWorkStats {
+  uint64_t reach_queries = 0u;
+  uint64_t reach_walk_nodes = 0u;
+  uint64_t fallback_queries = 0u;
+  uint64_t incoming_nodes = 0u;
+  uint64_t reload_candidates = 0u;
+  uint64_t killer_candidates = 0u;
+};
+
 // Sites are emitted for every live OP_CALL / OP_ICALL / OP_TAILCALL, in instruction-id order.
 // `lookup` may be null (every site is then has_proto = false / partial).
 // Returns HEX_ERR_OOM if `out_arena` is exhausted, HEX_ERR_INVALID_ARG on null `out`.
 HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
-                                     SsaCallAbiTable* out);
+                                     SsaCallAbiTable* out,
+                                     SsaCallAbiWorkStats* work = nullptr);
 
 // Populates `fn.call_args` and each call instruction's `call_arg_off` / `call_arg_cnt`
 // with all materialized argument pieces (sret x8, GP/FP/multi-reg pieces, resolved

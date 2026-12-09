@@ -4333,6 +4333,29 @@ static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
     CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
   }
 
+  // An interior pointer can observe the saved pair via negative offsets.
+  // The same prologue without an escape retains the ordinary spill proof.
+  for (bool escape : {false, true}) {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -32),
+        enc_add_x_sp(29u, 0u),
+        escape ? enc_add_x_sp(0u, 16u) : enc_movz(0u, 1u),
+        enc_bl(16),
+        enc_ldp_x_post(29u, 30u, 31u, 32),
+        enc_ret(),
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD) ==
+            (escape ? 0u : 2u));
+      if (escape) {
+        CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD) == 0u);
+        CHECK(count_call_arg_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_PROLOGUE_CALLEE_SAVE) == 2u);
+      }
+    }
+  }
+
   // [NEG-3] Direct escape of saved slot ([sp, #48] frame record and [sp, #32] x19 save):
   //         MUST NOT mark escaped slot as IR_MEM_FRAME_RECORD, IR_MEM_CALLEE_SPILL,
   //         or IR_MEM_PROLOGUE_CALLEE_SAVE; cold call seeing directly escaped x19 MUST fail closed.
@@ -5786,9 +5809,10 @@ static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
     CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, nw, kBase, &opts, &fn) == HEX_OK);
 
     SsaCallAbiTable table{};
+    SsaCallAbiWorkStats work{};
     const auto t0 = std::chrono::steady_clock::now();
     CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::DARWIN_ARM64, nullptr, site_arena,
-                                     &table) == HEX_OK);
+                                     &table, &work) == HEX_OK);
     const auto t1 = std::chrono::steady_clock::now();
     const auto elapsed_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
@@ -5798,7 +5822,23 @@ static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
     for (uint32_t c = 0u; c < kCalls; ++c) {
       CHECK(!table.sites[c].unprototyped_stack_args_unknown);
     }
-    CHECK(elapsed_ms < 2000LL);
+    // This linear fixture has one reaching store and one overlapping reload
+    // per slot. The two reachability queries per call/slot should use chain
+    // compression, not a full memory-SSA traversal for each query.
+    const uint64_t pairs = static_cast<uint64_t>(kCalls) * kSlots;
+    CHECK(work.reach_queries >= pairs);
+    CHECK(work.reach_queries <= 3u * pairs);
+    CHECK(work.fallback_queries == 0u);
+    CHECK(work.reach_walk_nodes <= 2u * pairs);
+    CHECK(work.reload_candidates <= 2u * pairs);
+    CHECK(work.killer_candidates <= 4u * pairs);
+    CHECK(work.incoming_nodes <= static_cast<uint64_t>(kCalls) * fn.num_insts);
+    std::printf("  [work] queries=%llu walk=%llu incoming=%llu reload=%llu killers=%llu\n",
+                static_cast<unsigned long long>(work.reach_queries),
+                static_cast<unsigned long long>(work.reach_walk_nodes),
+                static_cast<unsigned long long>(work.incoming_nodes),
+                static_cast<unsigned long long>(work.reload_candidates),
+                static_cast<unsigned long long>(work.killer_candidates));
   }
 
   // 2. Soundness negative on 512-slot workload: omitting 1 reload (slot 256)
