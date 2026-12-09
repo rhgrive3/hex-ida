@@ -272,6 +272,7 @@ static bool resolve_call_arg_roots_v2(void* user,
 
   hex::decomp::ir::IrCallSiteMaterialization mat{};
   hex::decomp::ir::materialize_call_abi(ctx->abi_variant, target, proto, mat);
+  out->proto_inferred = proto.caller_inferred;
   if (proto.has_args &&
       !(mat.partial && (!proto.variadic || (mat.gp_arg_mask == 0u && mat.fp_arg_mask == 0u && proto.arg_count != 0u)))) {
     out->proto_known = true;

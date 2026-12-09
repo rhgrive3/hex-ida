@@ -5960,7 +5960,8 @@ HexStatus build_arm64_ssa(
         if (id < out->num_insts) snap_by_inst[id] = c + 1u;
       }
     }
-    auto visit_known_call_inputs = [&](uint32_t id, auto&& visit) -> bool {
+    auto visit_known_call_inputs = [&](uint32_t id, auto&& visit,
+                                       bool trust_inferred = true) -> bool {
       if (!snap_by_inst || id >= out->num_insts || snap_by_inst[id] == 0u) return false;
       const IrInst& ci = out->insts[id];
       if (ci.op != OP_CALL && ci.op != OP_ICALL && ci.op != OP_TAILCALL) return false;
@@ -5968,7 +5969,8 @@ HexStatus build_arm64_ssa(
       SsaBuildOptions::SsaCallArgRootInfo info{};
       if (!out->call_arg_roots_v2(out->call_arg_roots_user, id,
                                  indirect ? 0ULL : ci.imm, &info) ||
-          !info.proto_known || info.is_variadic) return false;
+          !info.proto_known || info.is_variadic ||
+          (!trust_inferred && info.proto_inferred)) return false;
       const SsaCallRegSnapshot& snap = out->call_snaps[snap_by_inst[id] - 1u];
       if (indirect) visit(ci.src0);
       for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r)
@@ -6864,7 +6866,7 @@ HexStatus build_arm64_ssa(
             bool known_fp_arg = false;
             if (visit_known_call_inputs(ui, [&](uint32_t v) {
                   if (known_arg_may_use_load(v)) known_fp_arg = true;
-                })) {
+                }, false)) {
               if (known_fp_arg) return false;
               continue;
             }
@@ -6962,7 +6964,7 @@ HexStatus build_arm64_ssa(
             if (ai.reg_class != REG_CLASS_VEC) continue;
             if (ai.op == OP_MEM_LOAD) {
               if ((ai.mem_flags & IR_MEM_FP_SIMD) != 0u &&
-                  (ai.mem_bytes == 4u || ai.mem_bytes == 8u) &&
+                  (ai.mem_bytes == 4u || ai.mem_bytes == 8u || ai.mem_bytes == 16u) &&
                   !is_copy_only_fp_load(id)) {
                 return true;
               }
@@ -7006,10 +7008,20 @@ HexStatus build_arm64_ssa(
           }
           return false;
         };
+        uint64_t candidate_mask = 0xFFULL;
+        if (out->call_arg_roots_v2 && cid < out->num_insts) {
+          const IrInst& call = out->insts[cid];
+          SsaBuildOptions::SsaCallArgRootInfo info{};
+          const uint64_t target = call.op == OP_CALL ? call.imm : 0ULL;
+          if (out->call_arg_roots_v2(out->call_arg_roots_user, cid, target, &info) &&
+              info.proto_known && !info.is_variadic && !info.proto_inferred) {
+            candidate_mask = (info.reg_mask >> SsaBuildOptions::kCallArgRootVecShift) & 0xFFULL;
+          }
+        }
         for (uint32_t sidx = 0u; sidx < out->num_call_snaps; ++sidx) {
           const SsaCallRegSnapshot& sn = out->call_snaps[sidx];
           if (sn.call_inst != cid) continue;
-          // Every V0-V7 value is scanned. A call clobber in V0 does not show
+          // Every eligible V0-V7 value is scanned. A call clobber in V0 does not show
           // that the callee takes no FP/SIMD argument: it can be an earlier
           // callee's double result passed on, as in `foo(bar(), 1.0)` ->
           // `bl bar; fmov d1, #1.0; bl foo; ret` (PR #10016 adversarial
@@ -7018,7 +7030,8 @@ HexStatus build_arm64_ssa(
           // assigns V0 first, so an explicit FP value in V1 makes V0 an
           // argument too.
           for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) {
-            if (is_explicit_scalar_fp_def(sn.vec[r])) return true;
+            if ((candidate_mask & (1ULL << r)) != 0ULL &&
+                is_explicit_scalar_fp_def(sn.vec[r])) return true;
           }
           break;
         }
@@ -7486,6 +7499,8 @@ HexStatus build_arm64_ssa(
       // establish the ABI of an opaque call or a GP forwarding exit.
       bool saw_fp_forward_exit = false;
       bool saw_other_call_exit = false;
+      uint8_t forwarded_exit_width = 0u;
+      bool conflicting_forwarded_exit_width = false;
       for (uint32_t b = 0u; b < nb; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
         auto strip_exit_copy = [&](uint32_t id) {
@@ -7503,10 +7518,18 @@ HexStatus build_arm64_ssa(
         if ((g.op != OP_CALL && g.op != OP_ICALL) ||
             f.op != OP_CALL_CLOBBER || f.reg_class != REG_CLASS_VEC ||
             f.subop != CLOBBER_FULL || f.imm != 0u || f.src0 != gp) continue;
-        if (call_ret_is_scalar_fp[gp] != 0u) saw_fp_forward_exit = true;
-        else if (!call_ret_is_void[gp]) saw_other_call_exit = true;
+        if (call_ret_is_scalar_fp[gp] != 0u) {
+          saw_fp_forward_exit = true;
+          if (f.width == 32u || f.width == 64u) {
+            if (forwarded_exit_width && forwarded_exit_width != f.width)
+              conflicting_forwarded_exit_width = true;
+            forwarded_exit_width = f.width;
+          }
+        } else if (!call_ret_is_void[gp]) saw_other_call_exit = true;
       }
-      if (saw_fp_forward_exit && saw_other_call_exit) {
+      if ((saw_fp_forward_exit && saw_other_call_exit) ||
+          (conflicting_forwarded_exit_width &&
+           eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::GP)) {
         out->ret_abi_ambiguous = true;
         all_x0_scratch = false;
       }
@@ -8412,6 +8435,7 @@ HexStatus build_arm64_ssa(
         return any_arm;
       };
       uint8_t fp_width = 0u;
+      uint8_t proven_forwarded_width = 0u;
       bool consistent = stored != nullptr;
       for (uint32_t b = 0u; b < nb && consistent; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
@@ -8454,8 +8478,18 @@ HexStatus build_arm64_ssa(
           if (value.reg_class != REG_CLASS_VEC ||
               (value.vec_arrangement != ARR_NONE && value.vec_arrangement != ARR_1D) ||
               (value.vec_subview != VEC_SUB_S && value.vec_subview != VEC_SUB_D) ||
-              (value.width != 32u && value.width != 64u) ||
-              (fp_width != 0u && fp_width != value.width)) {
+              (value.width != 32u && value.width != 64u)) {
+            consistent = false;
+            break;
+          }
+          if (forwarded_fp) {
+            if (proven_forwarded_width && proven_forwarded_width != value.width &&
+                eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::GP) {
+              out->ret_abi_ambiguous = true;
+            }
+            proven_forwarded_width = value.width;
+          }
+          if (fp_width != 0u && fp_width != value.width) {
             consistent = false;
             break;
           }

@@ -6386,6 +6386,7 @@ static void test_scalar_neon_fp_arg_keeps_forward_ambiguous() {
       0x0E21D400u,  // fadd v0.2s, v0.2s, v1.2s
       0x4EB1B800u,  // addv s0, v0.4s
       0x6F00E400u,  // movi v0.2d, #0 (full-width SIMD argument)
+      0x3DC00000u,  // ldr q0, [x0] (full-width SIMD argument)
   };
   for (const uint32_t op : lane_ops) {
     const uint32_t prog[] = {
@@ -6444,6 +6445,34 @@ static void test_scalar_neon_fp_arg_keeps_forward_ambiguous() {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
     CHECK(!b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+  {
+    // Fixed GP-only metadata excludes a leftover Q0. An inferred mask is
+    // not evidence of absence; a real vector argument remains ambiguous.
+    const uint32_t prog[] = {0xA9BF7BFDu, 0x910003FDu, 0x3DC00000u,
+                             enc_bl(16), 0xA8C17BFDu, enc_ret()};
+    for (unsigned mode = 0u; mode < 3u; ++mode) {
+      auto roots = [](void* user, uint32_t, uint64_t,
+                      SsaBuildOptions::SsaCallArgRootInfo* info) -> bool {
+        const unsigned m = *static_cast<unsigned*>(user);
+        *info = SsaBuildOptions::SsaCallArgRootInfo{};
+        info->proto_known = true;
+        info->proto_inferred = m == 2u;
+        info->reg_mask = m == 1u ? (1ULL << SsaBuildOptions::kCallArgRootVecShift) : 1ULL;
+        return true;
+      };
+      hex::Arena arena;
+      arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      SsaBuildOptions opts{};
+      opts.run_optimize = true;
+      opts.preserve_unprototyped_call_args = true;
+      opts.call_arg_roots_v2 = roots;
+      opts.call_arg_roots_user = &mode;
+      SsaFunction fn{};
+      CHECK(build_and_optimize_arm64_ssa(arena, prog, sizeof(prog)/sizeof(prog[0]),
+                                       kBase, &opts, &fn) == HEX_OK);
+      CHECK(fn.ret_abi_ambiguous == (mode != 0u));
+    }
   }
   {
     // The identical full-width computation outside V0-V7 is not evidence

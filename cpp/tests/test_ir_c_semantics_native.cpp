@@ -261,7 +261,9 @@ std::string decompile_ce07_call_order() {
   in.callee_name = name;
   IrV2Result res{};
   if (decompile_arm64_ir_v2(oa, sa, in, &res) != HEX_OK ||
-      !res.validate.ok || !res.text || res.loss_flags != 0u) {
+      !res.validate.ok || res.validate.unknown_arg_count != 0u || !res.text ||
+      res.loss_flags != HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS ||
+      res.guessed_call_count == 0u) {
     std::fprintf(stderr, "ce07_call_order: status %d stage %d loss %u\n",
                  res.status, res.failed_stage, res.loss_flags);
     std::abort();

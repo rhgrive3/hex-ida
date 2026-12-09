@@ -4574,7 +4574,8 @@ static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx
                                            bool reduce_arm = false, uint32_t read_esize = 32u,
                                            bool fp_scalar_arm = false,
                                            uint32_t store_bits = 0u,
-                                           bool wide_load_arm = false) {
+                                           bool wide_load_arm = false,
+                                           bool float_carrier = false) {
   static MiniIrBuilder b;
   b = MiniIrBuilder{};
   static BlockTerm terms[4]{};
@@ -4667,7 +4668,7 @@ static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx
   if (s_val != s_arm) tmap.types[s_val] = wide_load_arm ? IrType::float64() : IrType::float32(32u);
   tmap.types[p_v1] = IrType::vec(64u);
   tmap.types[neon] = IrType::uint_n(128u);
-  tmap.types[phi] = IrType::uint_n(32u);
+  tmap.types[phi] = float_carrier ? IrType::float32(32u) : IrType::uint_n(32u);
   if (lane != kNoVal) tmap.types[lane] = IrType::uint_n(read_esize);
   IrCBackendInput in{};
   in.insts = b.insts;
@@ -4718,6 +4719,18 @@ static void test_narrow_vec_phi_store_value_within_carrier() {
     CHECK(res.ok && !res.arena_oom && res.unhandled_op_count == 1u);
     CHECK(res.undeclared_ref_count == 0u && res.unknown_arg_count == 0u &&
           res.unassigned_phi_count == 0u);
+  }
+}
+
+static void test_narrow_vec_phi_fp_carrier_byte_stores() {
+  static uint8_t arena_buf[512 * 1024];
+  for (uint32_t width : {8u, 16u}) {
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    const IrCBackendResult res = run_narrow_phi_lane(
+        arena, 0u, true, 32u, false, width, false, true);
+    CHECK(res.ok && !res.validate_failed() && res.printed.text);
+    CHECK(std::strstr(res.printed.text, width == 8u ? "uint8_t" : "uint16_t") != nullptr);
   }
 }
 
@@ -4850,6 +4863,7 @@ int main() {
   test_magic_division_provenance();
   test_keep_lo64_full_width_return_rejected();
   test_narrow_vec_phi_carrier_covers_lane_reads();
+  test_narrow_vec_phi_fp_carrier_byte_stores();
   test_narrow_vec_phi_reduce_arm_fits_carrier();
   test_narrow_vec_phi_checks_ordinary_arm_width();
   test_keep_lo64_long_chain_rejects_full_width();

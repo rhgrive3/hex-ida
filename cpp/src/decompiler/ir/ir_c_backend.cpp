@@ -257,6 +257,12 @@ static inline CType resolve_inst_ctype(CAstBuilder& builder,
       (insts[idx].op == OP_ATOMIC_STORE && insts[idx].reg_class == REG_CLASS_GP)) {
     return CType::u(32u);
   }
+  const IrInst& def = insts[idx];
+  if ((def.op == OP_MEM_LOAD || def.op == OP_LOAD) &&
+      ((def.mem_flags & IR_MEM_FP_SIMD) != 0u || def.reg_class == REG_CLASS_VEC) &&
+      (def.mem_bytes == 1u || def.mem_bytes == 2u)) {
+    return CType::u(static_cast<uint8_t>(def.mem_bytes * 8u));
+  }
   if (types != nullptr) {
     const IrType it = types->type_of(idx);
     if (!it.is_unknown()) {
@@ -284,6 +290,7 @@ static inline CType ctype_for_mem_bytes(uint8_t bytes, bool is_signed, bool is_f
     return is_signed ? CType::i(128u) : CType::u(128u);
   }
   if (is_fp) {
+    if (bytes == 1u || bytes == 2u) return CType::u(static_cast<uint8_t>(bytes * 8u));
     return CType::f(bytes <= 4u ? 32u : 64u);
   }
   uint8_t bits = 64u;
@@ -1078,6 +1085,11 @@ struct LoweringCtx {
       CExpr* ptr = required_cast(CType::ptr_to(elem_ty), addr, pc, blk);
       return builder->make_deref(ptr, elem_ty, pc, blk);
     };
+    // A named field or inferred float pointer cannot widen an architectural
+    // B/H access. Use the actual byte address for narrow SIMD memory ops.
+    if ((mem_bytes == 1u || mem_bytes == 2u) && inst_idx < inst_count &&
+        ((insts[inst_idx].mem_flags & IR_MEM_FP_SIMD) != 0u ||
+         insts[inst_idx].reg_class == REG_CLASS_VEC)) return original_byte_lvalue();
     const auto pointer_index = [](const CExpr* expr) {
       return expr && (expr->type.kind == CTYPE_PTR || expr->type.ptr_depth > 0u);
     };
@@ -6548,7 +6560,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       const uint32_t s1_id = follow_copies(input.insts, inst_count, ins.src1);
       bool is_fp = ((ins.mem_flags & IR_MEM_FP_SIMD) != 0u) || (ins.reg_class == REG_CLASS_VEC);
       CExpr* rhs = nullptr;
-      if ((bytes == 4u || bytes == 8u) && s1_id < inst_count && vec128_wide[s1_id] != 0u) {
+      if (is_fp && (bytes == 1u || bytes == 2u)) {
+        // STR B/H copies the low register bits, not a converted float.
+        rhs = lctx.required_cast(CType::u(static_cast<uint8_t>(bytes * 8u)),
+                                 lctx.vec_u128_operand(ins.src1, ins.pc, b, 0u), ins.pc, b);
+        // Keep the SIMD flag for selecting the unsigned exact-width lvalue.
+      } else if ((bytes == 4u || bytes == 8u) && s1_id < inst_count && vec128_wide[s1_id] != 0u) {
         rhs = is_fp ? lctx.vec128_extract_scalar_fp(ins.src1, static_cast<uint8_t>(bytes * 8u), ins.pc, b, 0u)
                     : lctx.required_cast(CType::u(static_cast<uint8_t>(bytes * 8u)),
                                          lctx.vec_u128_operand(ins.src1, ins.pc, b, 0u), ins.pc, b);

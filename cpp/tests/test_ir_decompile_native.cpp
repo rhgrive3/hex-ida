@@ -2752,9 +2752,9 @@ static void test_joined_forwarded_fp_survives_store() {
     }
   };
   run(&f64, HEX_OK, "double");
-  // Control: a float and a double result cannot be one C return value, and
-  // X0 holds only call residue, so the function is void.
-  run(&f32, HEX_OK, "void");
+  // A mixed-width forwarded FP result cannot be represented by one scalar
+  // C return type; absence of a GP result is not evidence of void.
+  run(&f32, HEX_ERR_UNSUPPORTED, nullptr);
 }
 
 static void test_phi_read_skipped_by_correlated_branch_is_not_direct() {
