@@ -2379,7 +2379,13 @@ struct LoweringCtx {
         // Enforce the operation's width and signedness independently of
         // inferred local types: left shifting signed or right shifting a
         // wider/signed operand does not model the corresponding A64 shift.
-        CExpr* lhs = builder->make_cast(operand_ty, build_val_expr(ins.src0, depth + 1u), pc, blk);
+        // A pointer-typed carrier (e.g. a call result also used as an address)
+        // must first become its 64-bit register bits; casting a pointer
+        // directly to a narrower integer is UB and rejected by
+        // -Werror=pointer-to-int-cast (PR #10014 review: LSR/ASR W of a
+        // shared X0 address).
+        CExpr* lhs = builder->make_cast(
+            operand_ty, integer_register_bits(build_val_expr(ins.src0, depth + 1u), pc, blk), pc, blk);
         CExpr* rhs = build_val_expr(ins.src1, depth + 1u);
         const uint64_t shift_mask = static_cast<uint64_t>(bits - 1u);
         const uint32_t rhs_id = follow_copies(insts, inst_count, ins.src1);

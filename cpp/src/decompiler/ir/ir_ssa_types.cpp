@@ -845,7 +845,13 @@ struct SsaSolverCtx {
       case OP_NEG: {
         const IrType sty = IrType::int_n(ins.width);
         constrain(dst, sty, TypeSource::INFERRED);
-        constrain(a0, sty, TypeSource::INFERRED);
+        // PR #10014 review: NEG W of a call result that a later SCVTF S, X
+        // reads at 64 bits must not narrow the shared carrier to int32_t
+        // (input 0x100000000 must convert to 4294967296.0f, not 0.0f).
+        if (valid_val(a0) &&
+            (ins.width >= fn->insts[a0].width || !value_read_wider(a0, ins.width))) {
+          constrain(a0, sty, TypeSource::INFERRED);
+        }
         break;
       }
 
