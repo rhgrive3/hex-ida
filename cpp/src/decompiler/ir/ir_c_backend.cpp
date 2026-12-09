@@ -1911,8 +1911,10 @@ struct LoweringCtx {
       direct_callee = hex::StringView(fbuf, fn);
     }
     const bool has_unproto_ret_plan =
-        (!self_call && (!site || !site->has_proto) && call_ret_plans &&
-         call_ret_plans->get(idx).kind != kRetPlanNone);
+        (!self_call &&
+         (!site || !site->has_proto ||
+          (!site->ret_declared && site->abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID)) &&
+         call_ret_plans && call_ret_plans->get(idx).kind != kRetPlanNone);
     if (need_typed_unproto_cast || has_unproto_ret_plan) {
       CExpr* callee_var = builder->make_var(direct_callee, CType::ptr_to(CType::void_t()), ins.pc, ins.block);
       return make_typed_call(callee_var);
@@ -4993,14 +4995,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           return 0u;
       }
     };
-    auto mark_unsafe = [&](uint32_t id) {
-      if (id < inst_count) can_be_lo64[id] = 0u;
-    };
     const bool lo64_ret_reads_low_half =
         function_returns_void(input, config) ||
         (config.ret_type.ptr_depth == 0u && config.ret_type.kind == CTYPE_FLOAT &&
          config.ret_type.width_bits > 0u && config.ret_type.width_bits <= 64u);
-    for (uint32_t iter = 0u; iter < 32u; ++iter) {
+    // The ordinary bounded scan is allocation-free. If it has not
+    // converged, propagate the remaining conditional edges with a worklist.
+    // If queue storage cannot be obtained, the monotone scan still terminates.
+    for (uint32_t iter = 0u;; ++iter) {
       bool changed = false;
       auto clear_id = [&](uint32_t raw_id) {
         if (raw_id < inst_count && can_be_lo64[raw_id]) {
@@ -5137,8 +5139,41 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         clear_id(t.val);
       }
       if (!changed) break;
+      if (iter == 31u) {
+        hex::ArenaScope queue_scope(scratch_arena);
+        uint32_t* queue = scratch_arena.alloc<uint32_t>(inst_count ? inst_count : 1u);
+        if (!queue) continue;
+        uint32_t head = 0u, tail = 0u;
+        auto enqueue_if_cleared = [&](uint32_t id) {
+          if (id < inst_count && can_be_lo64[id]) {
+            can_be_lo64[id] = 0u;
+            queue[tail++] = id;
+          }
+        };
+        // All unconditional use rules have already run. Only the
+        // KEEP_LO64, vector COPY, and vector PHI rules depend on the flags.
+        // Seed existing zero flags; every other node is enqueued at most once
+        // on its transition from one to zero.
+        for (uint32_t i = 0u; i < inst_count; ++i) {
+          if (can_be_lo64[i] == 0u) queue[tail++] = i;
+        }
+        while (head < tail) {
+          const IrInst& u = input.insts[queue[head++]];
+          if (u.dead != 0u || u.op == OP_NOP) continue;
+          if (u.op == OP_CALL_CLOBBER && u.subop == CLOBBER_KEEP_LO64) {
+            enqueue_if_cleared(u.src1);
+          } else if (u.op == OP_COPY && u.reg_class == REG_CLASS_VEC) {
+            enqueue_if_cleared(u.src0);
+          } else if (u.op == OP_PHI && u.reg_class == REG_CLASS_VEC && input.phi_args) {
+            for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
+              const uint32_t p = u.phi_off + k;
+              if (p < input.phi_arg_count) enqueue_if_cleared(input.phi_args[p].val);
+            }
+          }
+        }
+        break;
+      }
     }
-    (void)mark_unsafe;
     for (uint32_t i = 0u; i < inst_count; ++i) {
       const IrInst& ins = input.insts[i];
       if (ins.dead == 0u && ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_KEEP_LO64 &&
@@ -5565,6 +5600,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         };
         if (dst_ok) {
           scalar_vec_phi_bitcopy_ok = true;
+          bool ordinary_arm_loses_bits = false;
+          bool has_narrow_arm = false;
           for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
             const uint32_t arm = follow_copies(input.insts, inst_count, input.phi_args[u.phi_off + k].val);
             if (arm >= inst_count || input.insts[arm].dead != 0u) {
@@ -5572,6 +5609,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               break;
             }
             if (is_narrow_neon_val(arm)) {
+              has_narrow_arm = true;
               // Significant bits of the arm: UADDLV/ADDV write one zero-extended
               // element (2*esize / esize bits) and clear the rest of the
               // register, so a carrier that holds those bits loses nothing
@@ -5614,6 +5652,25 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               scalar_vec_phi_bitcopy_ok = false;
               break;
             }
+            // Check the representation actually copied on ordinary edges as
+            // well, not just the NEON edge. A scalar FP/load definition can
+            // prove a smaller significant width than its inferred C type.
+            const IrInst& aw = input.insts[arm];
+            uint32_t arm_bits = arm_ty.width_bits;
+            if (is_zero_ext_scalar_fp_def(arm)) {
+              const uint32_t defined_bits = aw.op == OP_MEM_LOAD ? mem_bytes_of(aw) * 8u : aw.width;
+              if (defined_bits != 0u && defined_bits < arm_bits) arm_bits = defined_bits;
+            }
+            if (dst_ty.width_bits < arm_bits && !phi_reads_within(i, dst_ty.width_bits)) {
+              ordinary_arm_loses_bits = true;
+            }
+          }
+          if (ordinary_arm_loses_bits) {
+            scalar_vec_phi_bitcopy_ok = false;
+            // With a narrow NEON arm the existing check_use path already
+            // diagnoses the rejected PHI. A purely ordinary PHI needs its
+            // own diagnostic rather than silently truncating the edge.
+            if (!has_narrow_arm) ++res.unhandled_op_count;
           }
         }
       }
@@ -5889,7 +5946,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       const SsaCallSite* site = find_call_site(input.call_abi, i);
       using RetKind = hex::decomp::ir::CallReturnKind;
       const bool proto_has_ret_plan =
-          site && (site->has_proto || site->ret_only_bound) &&
+          site && (site->ret_only_bound ||
+                   (site->has_proto &&
+                    (site->ret_declared || site->abi.ret.kind != RetKind::VOID))) &&
           !(site->abi.ret.kind == RetKind::UNKNOWN && !site->abi.ret.partial);
       if (proto_has_ret_plan) {
         if (site->abi.ret.kind == RetKind::FP_SCALAR && site->ret_value_count == 1u &&

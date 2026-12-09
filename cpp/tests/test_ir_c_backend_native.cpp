@@ -4566,7 +4566,8 @@ static void test_keep_lo64_full_width_return_rejected() {
 static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx,
                                            bool reduce_arm = false, uint32_t read_esize = 32u,
                                            bool fp_scalar_arm = false,
-                                           uint32_t store_bits = 0u) {
+                                           uint32_t store_bits = 0u,
+                                           bool wide_load_arm = false) {
   static MiniIrBuilder b;
   b = MiniIrBuilder{};
   static BlockTerm terms[4]{};
@@ -4607,7 +4608,14 @@ static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx
   // fp_scalar_arm: `fadd s0, s2, s2` writes 32 bits and clears bits 32..127,
   // so a 64-bit read of the joined value is exact on this arm too.
   uint32_t s_val = s_arm;
-  if (fp_scalar_arm) {
+  if (wide_load_arm) {
+    s_val = b.add(OP_MEM_LOAD, 64u, cond, kNoVal, kNoVal, 0ULL, 0x7110ULL);
+    b.insts[s_val].reg_class = REG_CLASS_VEC;
+    b.insts[s_val].slot = reg_slot_vec(0u);
+    b.insts[s_val].mem_bytes = 8u;
+    b.insts[s_val].mem_flags = IR_MEM_FP_SIMD;
+    b.insts[s_val].vec_subview = VEC_SUB_D;
+  } else if (fp_scalar_arm) {
     s_val = b.add(OP_FP_ADD, 32u, s_arm, s_arm, kNoVal, 0ULL, 0x7110ULL);
     b.insts[s_val].reg_class = REG_CLASS_VEC;
     b.insts[s_val].slot = reg_slot_vec(0u);
@@ -4649,7 +4657,7 @@ static IrCBackendResult run_narrow_phi_lane(hex::Arena& arena, uint32_t lane_idx
   tmap.value_count = count;
   tmap.types[cond] = IrType::uint_n(64u);
   tmap.types[s_arm] = IrType::float32(32u);
-  if (s_val != s_arm) tmap.types[s_val] = IrType::float32(32u);
+  if (s_val != s_arm) tmap.types[s_val] = wide_load_arm ? IrType::float64() : IrType::float32(32u);
   tmap.types[p_v1] = IrType::vec(64u);
   tmap.types[neon] = IrType::uint_n(128u);
   tmap.types[phi] = IrType::uint_n(32u);
@@ -4761,6 +4769,22 @@ static void test_narrow_vec_phi_reduce_arm_fits_carrier() {
   }
 }
 
+static void test_narrow_vec_phi_checks_ordinary_arm_width() {
+  static uint8_t arena_buf[512 * 1024];
+  {
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    const IrCBackendResult res = run_narrow_phi_lane(arena, 0u, true, 64u, false, 0u, true);
+    CHECK(res.ok && !res.arena_oom && res.unhandled_op_count != 0u);
+  }
+  {
+    hex::Arena arena;
+    arena.init_fixed(arena_buf, sizeof(arena_buf));
+    const IrCBackendResult res = run_narrow_phi_lane(arena, 0u, true, 32u, false, 0u, true);
+    CHECK(res.ok && !res.validate_failed());
+  }
+}
+
 static void test_magic_division_provenance() {
   // Case C: full-width multiplier cannot be masked into a valid /7 magic.
   for (uint64_t m : {0x24924925ULL, 0x124924925ULL}) {
@@ -4811,6 +4835,7 @@ int main() {
   test_keep_lo64_full_width_return_rejected();
   test_narrow_vec_phi_carrier_covers_lane_reads();
   test_narrow_vec_phi_reduce_arm_fits_carrier();
+  test_narrow_vec_phi_checks_ordinary_arm_width();
   test_narrow_vec_phi_store_value_within_carrier();
   test_end_to_end_single_arena_pipeline(false);
   test_end_to_end_single_arena_pipeline(true);

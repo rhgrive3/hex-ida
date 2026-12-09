@@ -12,6 +12,7 @@
 
 #include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/ir/ir_ssa.hpp"
 #include "decompiler/decomp_session.hpp"
 #include "decompiler/passes/arm64_ir_pipeline.hpp"
 
@@ -144,6 +145,25 @@ void check_movz_indirect_branch_targets() {
                                   0xd65f03c0u, 0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
   const uint32_t autia_over[] = {0xd2820308u, 0xdac11148u, 0xd61f0100u, 0xd2800020u,
                                  0xd65f03c0u, 0xd65f03c0u, 0xd2800540u, 0xd65f03c0u};
+  // Inspect the actual decoded branch after SSA construction; a later C
+  // rejection is not evidence that an indirect target was kept unresolved.
+  auto check_unresolved = [&](const auto& words, uint32_t br_idx) {
+    hex::Arena sa;
+    sa.init_fixed(scratch, sizeof(scratch));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    const HexStatus st = build_arm64_ssa(sa, words, sizeof(words) / sizeof(words[0]),
+                                         0x1000u, &opts, &fn);
+    if (st != HEX_OK || !fn.dec || fn.dec[br_idx].kind != DEC_BR) {
+      std::fprintf(stderr, "negative BR fixture: SSA status %d, index %u\n", st, br_idx);
+      std::abort();
+    }
+  };
+  check_unresolved(shifted, 1u);
+  check_unresolved(fmov_over, 2u);
+  check_unresolved(umov_over, 2u);
+  check_unresolved(blraaz_over, 2u);
+  check_unresolved(autia_over, 2u);
   const struct { const std::string text; const char* name; } wrong[] = {
       {decompile_text(shifted, "movz_shifted"), "movz_shifted"},
       {decompile_text(fmov_over, "movz_fmov_over"), "movz_fmov_over"},

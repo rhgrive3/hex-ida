@@ -5821,29 +5821,52 @@ HexStatus build_arm64_ssa(
     if (edge_into_entry) {
       uint8_t* entry_read = hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       if (!entry_read) return HEX_ERR_OOM;
-      auto note = [&](uint32_t v) { if (v < out->num_insts) entry_read[v] = 1u; };
+      auto note = [&](uint32_t v) { if (v < out->num_insts) entry_read[v] |= 1u; };
+      // Bit 1 marks calls with a complete fixed register-argument mask;
+      // bit 0 is the original entry-read bit. No extra allocation is needed.
+      for (uint32_t c = 0u; out->call_snaps && c < out->num_call_snaps; ++c) {
+        const SsaCallRegSnapshot& snap = out->call_snaps[c];
+        SsaBuildOptions::SsaCallArgRootInfo info{};
+        bool fixed = false;
+        if (snap.call_inst < out->num_insts && out->call_arg_roots_v2) {
+          const IrInst& ci = out->insts[snap.call_inst];
+          if (ci.op == OP_CALL || ci.op == OP_ICALL || ci.op == OP_TAILCALL) {
+            const bool indirect = ci.op == OP_ICALL || (ci.op == OP_TAILCALL && ci.subop == 1u);
+            fixed = out->call_arg_roots_v2(out->call_arg_roots_user, snap.call_inst,
+                                         indirect ? 0ULL : ci.imm, &info) &&
+                    info.proto_known && !info.is_variadic;
+            if (fixed) {
+              entry_read[snap.call_inst] |= 2u;
+              if (indirect) note(ci.src0);
+            }
+          }
+        }
+        for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r)
+          if (!fixed || (info.reg_mask & (1ULL << r)) != 0ULL) note(snap.gp[r]);
+        for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r)
+          if (!fixed || (info.reg_mask & (1ULL << (SsaBuildOptions::kCallArgRootVecShift + r))) != 0ULL)
+            note(snap.vec[r]);
+      }
       for (uint32_t i = 0u; i < out->num_insts; ++i) {
         const IrInst& ins = out->insts[i];
-        note(ins.src0);
-        note(ins.src1);
-        note(ins.src2);
+        if ((entry_read[i] & 2u) == 0u) {
+          note(ins.src0);
+          note(ins.src1);
+          note(ins.src2);
+        }
         if (ins.op == OP_PHI && out->phi_args && ins.phi_off <= out->num_phi_args &&
             ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
           for (uint32_t k = 0u; k < ins.phi_cnt; ++k) note(out->phi_args[ins.phi_off + k].val);
         }
       }
       for (uint32_t a2 = 0u; out->call_args && a2 < out->num_call_args; ++a2) note(out->call_args[a2]);
-      for (uint32_t c = 0u; out->call_snaps && c < out->num_call_snaps; ++c) {
-        for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) note(out->call_snaps[c].gp[r]);
-        for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) note(out->call_snaps[c].vec[r]);
-      }
       for (uint32_t b = 0u; b < nb; ++b) note(out->terms[b].val);
       for (uint32_t sl = 0u; sl < nslots; ++sl) {
         if (!entry_redef[sl]) continue;
         // A promoted stack slot has no entry definition to compare reads with.
         if (sl >= kNumArchSlots) return HEX_ERR_UNSUPPORTED;
         const uint32_t ev = entry_val[sl];
-        if (ev < out->num_insts && entry_read[ev]) return HEX_ERR_UNSUPPORTED;
+        if (ev < out->num_insts && (entry_read[ev] & 1u) != 0u) return HEX_ERR_UNSUPPORTED;
       }
     }
 
@@ -7866,9 +7889,11 @@ HexStatus build_arm64_ssa(
                (x0_ins.op == OP_MEM_LOAD && out->insts[ret_vec[b]].op == OP_MEM_LOAD &&
                 out->insts[ret_vec[b]].reg_class == REG_CLASS_VEC)) &&
               (((non_ret_used[ret_vec[b] >> 5u] >> (ret_vec[b] & 31u)) & 1u) == 0u);
-          is_scratch = is_reload_or_const && x0_flag_only && v0_after_x0 && rv_ok;
-          if (!is_scratch && (!eff_opts.is_swift_abi ||
-              eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::FP))
+          is_scratch = eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::GP &&
+                       is_reload_or_const && x0_flag_only && v0_after_x0 && rv_ok;
+          if (!is_scratch && eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::GP &&
+              (!eff_opts.is_swift_abi ||
+               eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::FP))
             is_scratch = x0_fp_residue(x0_id);
           // BUG-1 / BUG-4: a non-constant GP value (e.g. unprototyped GP call
           // fed into ucvtf/scvtf, or sxtw scratch fed into fmov dN, x0) whose
@@ -8145,12 +8170,37 @@ HexStatus build_arm64_ssa(
           }
           return false;
         };
+        auto same_declared_fp_return_pair = [&](uint32_t lo, uint32_t hi, uint32_t reg) {
+          auto strip = [&](uint32_t id) {
+            for (uint32_t hop = 0u; hop < 64u && id < out->num_insts; ++hop) {
+              if (out->insts[id].op != OP_COPY) return id;
+              id = out->insts[id].src0;
+            }
+            return kNoVal;
+          };
+          lo = strip(lo);
+          hi = strip(hi);
+          if (lo >= out->num_insts || hi >= out->num_insts) return false;
+          const IrInst& l = out->insts[lo];
+          const IrInst& h = out->insts[hi];
+          const uint32_t cid = l.src0;
+          return l.op == OP_CALL_CLOBBER && h.op == OP_CALL_CLOBBER &&
+                 l.subop == CLOBBER_FULL && h.subop == CLOBBER_FULL &&
+                 l.reg_class == REG_CLASS_VEC && h.reg_class == REG_CLASS_VEC &&
+                 l.imm == 0u && h.imm == reg && h.src0 == cid &&
+                 cid < out->num_insts && call_ret_proto_known && call_ret_fp_mask &&
+                 call_ret_proto_known[cid] != 0u &&
+                 (call_ret_fp_mask[cid] & (1u | (1u << reg))) == (1u | (1u << reg));
+        };
         for (uint32_t k = 0u; k < 3u && all_x0_scratch; ++k) {
           if (has_live_fp_hi_piece(ret_vec_hi[b * 3u + k], ret_vec[b])) {
             // A computed V0 plus a surviving possible aggregate piece is not
             // evidence of a void return. Preserve ambiguity before DCE.
             const uint32_t fp = ret_vec[b];
-            if (fp < out->num_insts && v0_is_computed(fp) &&
+            const bool direct_declared_pair =
+                eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE &&
+                same_declared_fp_return_pair(fp, ret_vec_hi[b * 3u + k], k + 1u);
+            if (fp < out->num_insts && (v0_is_computed(fp) || direct_declared_pair) &&
                 eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::GP) {
               out->ret_abi_ambiguous = true;
             }
