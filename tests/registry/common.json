@@ -19756,6 +19756,107 @@
       "path": "tests/abi/issue-9993-complex-type-names.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-authenticated-result.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-cache-contract.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-exact-memo.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/ci/ci-input-manifest.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-local-quality-cache.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/ci/ci-protected-run.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-shadow-integrity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-signed-receipt.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/investigation-metadata-readiness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/investigation-numeric-leads.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-purpose-scope.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/purpose-button-routing.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/rank-increase-shapes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/rank-purpose-precision.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/threshold-coefficient.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/threshold-source.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-sharding-optimization.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-batch-push.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-hardening-and-workflows.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

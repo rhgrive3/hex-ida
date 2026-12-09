@@ -160,12 +160,13 @@ export function groupSites(list, program, fields, className) {
     if (!byFunc.has(key)) {
       const owner = fn != null && fields ? fields.ownerOf(fn) : null;
       byFunc.set(key, {
-        addr: fn, owner, first: s.addr, loads: 0, stores: 0,
+        addr: fn, owner, first: s.addr, addrs: [], loads: 0, stores: 0,
         sameClass: !!(owner && className && owner.className === className),
         subclass: !!(owner && className && isRelated(fields, owner.className, className)),
       });
     }
     const e = byFunc.get(key);
+    if (s.addr != null && !e.addrs.includes(s.addr)) e.addrs.push(s.addr);
     if (s.kind === 'load') e.loads++; else e.stores++;
   }
 

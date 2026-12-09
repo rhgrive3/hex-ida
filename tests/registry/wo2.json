@@ -1100,6 +1100,14 @@
       "path": "tests/wave5-ui-workbench-css.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/investigation-candidate-presentation.test.mjs",
+      "runner": "node-test",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     }
   ]
 }

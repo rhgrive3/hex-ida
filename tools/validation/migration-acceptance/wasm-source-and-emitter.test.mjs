@@ -42,7 +42,8 @@ test('two clean source builds reproduce the shipped WASM and loader', { timeout:
   const dir = mkdtempSync(join(tmpdir(), 'hex-acceptance-wasm-'));
   try {
     const archive = join(dir, 'source.tar');
-    run('git', ['archive', '--output', archive, sha, 'cpp', 'third_party', 'wasm', 'scripts/build-wasm.mjs']);
+    run('git', ['archive', '--output', archive, sha, 'cpp', 'third_party', 'wasm',
+      'scripts/build-wasm.mjs', 'tools/ci/compiler-cache.mjs', 'tools/ci/wasm-inventory.mjs']);
     const builds = ['first', 'second'].map((name) => join(dir, name));
     for (const build of builds) {
       mkdirSync(build);
