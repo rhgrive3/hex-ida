@@ -1637,7 +1637,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     return prim ? { size: prim.size, align: prim.align } : null;
   };
 
-  const evalAlignTokens = (argToks) => {
+  const evalAlignTokens = (argToks, allowZero = false) => {
     const expr = argToks.map((tok) => tok.value).join(' ').trim();
     if (!expr) return { align: 0, unknown: true };
     const { value: av, unknownMacro } = evaluateAt(expr, argToks);
@@ -1645,6 +1645,8 @@ export function parseLocalTypesHeader(source, options = {}) {
     const bigVal = typeof av === 'bigint'
       ? av
       : (typeof av === 'number' && Number.isSafeInteger(av) ? BigInt(av) : null);
+    // #10046: C11 _Alignas(0) leaves the natural alignment unchanged.
+    if (allowZero && bigVal === 0n) return { align: 0, unknown: false };
     if (
       bigVal === null
       || bigVal <= 0n
@@ -1750,7 +1752,7 @@ export function parseLocalTypesHeader(source, options = {}) {
             if (typeAlign !== null) {
               if (typeAlign > alignAs) alignAs = typeAlign;
             } else {
-              const res = evalAlignTokens(innerToks);
+              const res = evalAlignTokens(innerToks, true);
               if (res.unknown) alignUnknown = true;
               else if (res.align > alignAs) alignAs = res.align;
             }
@@ -2084,10 +2086,13 @@ export function parseLocalTypesHeader(source, options = {}) {
           if (match(':')) {
             const expr = collectExprUntil(new Set([',', ';']));
             const {value:w, unknownMacro} = evaluateAt(expr);
-            if (unknownMacro) decl.arrayLayoutUnknown = true;
+            // #10046: e.g. sizeof(int) is not evaluable here. An unknown
+            // width cannot provide an authoritative layout.
+            if (unknownMacro || w === null) decl.arrayLayoutUnknown = true;
             if (w !== null) {
               const nw = Number(w);
-              if (!Number.isFinite(nw) || nw < 0) {
+              if (!Number.isSafeInteger(nw) || nw < 0) {
+                decl.arrayLayoutUnknown = true;
                 diagnostics.push({
                   line: peek()?.line || startTok?.line || 0,
                   message: `Invalid negative bitfield width (${nw})`,
@@ -2096,8 +2101,6 @@ export function parseLocalTypesHeader(source, options = {}) {
               } else {
                 bitWidth = nw;
               }
-            } else {
-              bitWidth = 1;
             }
           }
           fields.push({
@@ -2865,6 +2868,11 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (!unitIncludedBy) return !unitScopes;
     return !!unitIncludedBy[defUnitId]?.has(refUnitId);
   };
+  // #10046: an enum may name a typedef in an included header. The SDK
+  // discovery pass sees it before that header is loaded, so size lookup
+  // must be safe before scoped representatives have been built.
+  const enumTagUncertain = ref => uncertainEnumTags.has(ref.name) && (ref.kind==='enum' || (ref.kind==='named' && !typedefs.has(ref.name) && !structs.has(ref.name) && !unions.has(ref.name)));
+  const resolvedLayoutCache = new Map();
   const enumRepsByName=new Map();
   const enumDefinitions=[];
   for (const [name, entries] of enumHistory) {
@@ -3327,7 +3335,10 @@ export function parseLocalTypesHeader(source, options = {}) {
       const target=candidates[0].bind.type;
       const sub=candidates[0].sub;
       const mergedPtrDelta=effectivePtrDelta(candidates[0]);
-      const mergedSub={...sub,ptrDelta:mergedPtrDelta,arrayLen:(target.arrayLen||1)*(sub.arrayLen||1),isConst:Boolean(ref.isConst||target.isConst||sub.isConst)};
+      // #10046: typedef A *P points to A even if A is itself an array.
+      // Only arrays outside this pointer participate in field size.
+      const inheritedArrayLen=ptr>0?1:(target.arrayLen||1)*(sub.arrayLen||1);
+      const mergedSub={...sub,ptrDelta:mergedPtrDelta,arrayLen:inheritedArrayLen,isConst:Boolean(ref.isConst||target.isConst||sub.isConst)};
       if (ref.funcParams) { mergedSub.funcParams=ref.funcParams; mergedSub.funcParamsOriginUnitId=origin; }
       // Funcptr identity may live on this use site (`int_t (*fp)(void)`,
       // direct: mergedPtrDelta is the external fp depth only), on the
@@ -3389,8 +3400,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (Array.isArray(method.params)) for (const p of method.params) visitRefForBinding(p?.type,0);
     }
   }
-  const enumTagUncertain = ref => uncertainEnumTags.has(ref.name) && (ref.kind==='enum' || (ref.kind==='named' && !typedefs.has(ref.name) && !structs.has(ref.name) && !unions.has(ref.name)));
-  const resolvedLayoutCache = new Map();
+
 
   function resolveTypeSizeAlign(typeRef, visiting = new Set()) {
     if (!typeRef || visiting.size > maxDepth) return { size: abi.ptrSize, align: abi.ptrAlign };
@@ -3814,7 +3824,9 @@ export function compileParsedHeaderToIr(parsed, {
   const enumRepNames=new Set(enumReps.map((r)=>r.name));
   for (const rep of enumReps) {
     if(uncertainTagKinds?.has(rep.name)||rep.uncertain)continue;
-    const dedupeKey=`enum:${rep.name}#${JSON.stringify([rep.sig,rep.items,rep.def.isBitmask])}`;
+    // #10046: 0x8000000000000000ULL remains exact through the enum identity key.
+    const keyItems=rep.items.map(({name,value})=>[name,typeof value==='bigint'?value.toString():value]);
+    const dedupeKey=`enum:${rep.name}#${JSON.stringify([rep.sig,keyItems,rep.def.isBitmask])}`;
     const tid=allocEnumDef(dedupeKey,rep.name,rep.def,rep.items);
     enumTidByRep.set(rep,tid);
     typeNameToTid.set(`enumRep:${rep.id}`,tid);
