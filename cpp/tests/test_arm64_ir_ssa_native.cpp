@@ -763,7 +763,10 @@ static void test_scalar_advsimd_fabd_and_cvt_ssa() {
   {
     const uint32_t prog[2] = {0x2F00E400u, enc_ret()};  // movi d0, #0; ret
     const SsaFunction fn = run_twice_deterministic(g_buf1, sizeof(g_buf1), g_buf2, sizeof(g_buf2), prog, 2u);
-    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 64u);
+    // The instruction establishes positive zero, not the ABI result width.
+    // Both float and double use these exact bits; retain the live root and
+    // defer signature selection until independent type evidence is available.
+    assert(fn.has_ret_val && fn.ret_is_fp && fn.ret_width == 0u);
     bool saw_fp_zero = false;
     for (uint32_t i = 0u; i < fn.num_insts; ++i) {
       if (fn.insts[i].dead) continue;
