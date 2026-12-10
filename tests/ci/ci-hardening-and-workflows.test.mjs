@@ -486,3 +486,39 @@ test('toolchain snapshot fallback is bounded, explicit snapshots stay strict, an
     }
   } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('large fixture transport retries 504 but never accepts wrong content or permanent failure', async () => {
+  const {fetchFixture} = await import('../../tools/fetch-large-fixtures.mjs');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-fixture-retry-'));
+  const bytes=Buffer.from('fixture');
+  const fixture={path:'tests/probe',url:'https://example.invalid/pinned',size:bytes.length,
+    gitBlobSha1:createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex')};
+  try {
+    for (const [name,statuses,wanted,pass] of [
+      ['transient',[504,503,200],3,true],
+      ['exhausted',[504,504,504],3,false],
+      ['permanent',[404,200],1,false],
+      ['hash',[200],1,false],
+      ['size',[200],1,false],
+      ['network',[-1,200],2,true],
+    ]) {
+      const targetDir=path.join(root,name); let calls=0; const delays=[];
+      const fetchImpl=async (url,opts)=>{
+        assert.equal(url,fixture.url); assert.ok(opts.signal instanceof AbortSignal);
+        const status=statuses[calls++]; if(status===-1) throw new TypeError('network');
+        return new Response(status===200 ? (name==='hash'?'badhash':name==='size'?'short':bytes) : 'error',{status});
+      };
+      const run=fetchFixture(name,fixture,{targetDir,fetchImpl,delay:async ms=>{delays.push(ms);}});
+      if(pass) {
+        await run;
+        assert.deepEqual(fs.readFileSync(path.join(targetDir,'probe')),bytes);
+        await fetchFixture(name,fixture,{targetDir,fetchImpl,delay:async()=>assert.fail('verified cache must not retry')});
+      } else {
+        await assert.rejects(run);
+        assert.deepEqual(fs.readdirSync(targetDir),[]);
+      }
+      assert.equal(calls,wanted);
+      assert.deepEqual(delays,Array.from({length:wanted-1},(_,i)=>1000*(i+1)));
+    }
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});

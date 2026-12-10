@@ -14,6 +14,8 @@ on:
       - 'tools/ci/wasm-inventory.mjs'
       - 'scripts/run-cpp-native-tests.mjs'
       - 'tools/decompiler/quality/measure.mjs'
+      - 'tools/fetch-large-fixtures.mjs'
+      - 'tests/large-fixtures.json'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -26,6 +28,8 @@ on:
       - 'tools/ci/wasm-inventory.mjs'
       - 'scripts/run-cpp-native-tests.mjs'
       - 'tools/decompiler/quality/measure.mjs'
+      - 'tools/fetch-large-fixtures.mjs'
+      - 'tests/large-fixtures.json'
   workflow_dispatch:
     inputs:
       snapshot:
