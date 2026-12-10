@@ -1,14 +1,24 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-08T23:49:41.921Z",
-  "baseCommit": "bc5fcdfb",
+  "generatedAt": "2026-12-09T14:49:18.000Z",
+  "baseCommit": "277b4631499e",
+  "trainProjection": {
+    "version": 1,
+    "sourceFingerprint": "6d0aa0dbbc1df43463245cfed8e020561384b4bfa974c3e1fe06e63e16ce945f",
+    "artifactBlobs": {
+      "wasm/hex_engine.wasm": "863f3f06a1b5746acc80fef7b71374991a593a7b",
+      "js/core/hex-engine-wasm.js": "a96fa0a9d3d0fb961dac9431d6ad7024407ebe31",
+      "userscript/hex.user.template.js": "f0bf4ad46e85d6430a10af03f99171a4e1ec16a7",
+      "userscript/release-version.json": "f95ade6b3cae376c9212a9a5e88036b362863a7e"
+    }
+  },
   "summary": {
     "totalFiles": 1211,
-    "totalLines": 577373,
-    "totalFunctions": 15491,
+    "totalLines": 577790,
+    "totalFunctions": 15493,
     "totalClasses": 319,
-    "totalConstants": 7358,
-    "totalExports": 7151,
+    "totalConstants": 7361,
+    "totalExports": 7152,
     "totalGlobals": 217,
     "parseErrors": 0,
     "byGroup": {
@@ -92,8 +102,8 @@
       },
       "core": {
         "files": 57,
-        "lines": 22485,
-        "functions": 541,
+        "lines": 22902,
+        "functions": 543,
         "classes": 26
       },
       "debug": {
@@ -22063,7 +22073,7 @@
       "path": "js/core/hex-engine-bridge.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 9525,
+      "lines": 9942,
       "dependencies": [
         "js/core/bridge-hexsig.js",
         "js/core/bridge-swift.js",
@@ -22104,6 +22114,8 @@
         "getCalleeArgRegCache",
         "setBoundedCacheEntry",
         "parseElf64SectionsAndSyms",
+        "verifiedElfMathImports",
+        "registerDecompileTarget",
         "classifySectionWasm",
         "lookupCallAbiWasm",
         "readBinaryBytesAt",
@@ -22201,6 +22213,9 @@
         "CALLEE_HELPER_CACHE",
         "CALLEE_ARGREG_CACHE",
         "NO_SYMBOL_FOR_CACHE_KEY",
+        "HEX_KNOWN_SIG_RET_UINT64",
+        "HEX_CALL_PROTO_FLAG_CALLER_INFERRED",
+        "HEX_CALL_PROTO_FLAG_VERIFIED_IMPORT",
         "NORMALIZED_SECTIONS_CACHE",
         "HEX_BYTE_LUT",
         "HEX_SEC_HINT_NOBITS",
@@ -22268,6 +22283,7 @@
         "WASM_GENERAL_LIBC_SPECS",
         "STANDARD_C_POSIX_DECLARED",
         "STANDARD_C_VOID_RETURN_FUNCS",
+        "registerDecompileTarget",
         "HEX_SEC_CLASS_ZEROFILL",
         "HEX_SEC_CLASS_RODATA",
         "HEX_SEC_CLASS_WRITABLE_DATA",
