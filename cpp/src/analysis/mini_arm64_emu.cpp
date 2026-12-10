@@ -2589,8 +2589,12 @@ HexStatus emu_step_core(const EmuCoreView& state, const uint8_t* code_ptr, uint3
           !read_gpr(state, sh, rs, false, is64, src)) {
         return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
       }
+      // PR #10040 review (Devin BUG_0002): ARMv8.1-A LSE atomics require natural
+      // alignment to the access width; unaligned addresses fault without updating
+      // memory or Rt. Regression: test_mini_arm64_emu_native.cpp.
       uint64_t old_val = 0ULL;
-      if (!mem_read(state, sh, code_ptr, eff_len, addr, width, old_val)) {
+      if ((addr & (static_cast<uint64_t>(width) - 1ULL)) != 0ULL ||
+          !mem_read(state, sh, code_ptr, eff_len, addr, width, old_val)) {
         return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
       }
       uint64_t new_val = src;

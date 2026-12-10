@@ -629,6 +629,68 @@ static void test_widening_high_mul_and_lse_atomics() {
   assert(lst.x[7] == 0x0Bu);   // old before swp 0xCAFEBABE
   assert(lst.x[9] == 0xCAFEBABEu);
 
+  // 3. Unaligned 32-bit LSE atomic must fault without modifying memory or Rt
+  //    (PR #10040 Devin BUG_0002).
+  {
+    const uint32_t unaligned_prog[] = {
+        0x910007E0u,  // add x0, sp, #1  (unaligned for 4-byte LDADD)
+        0xB8000008u,  // stur w8, [x0]   (initializes [sp+1..sp+4] in shadow state)
+        0xB8210002u,  // ldadd w1, w2, [x0] -> MUST FAULT (unaligned)
+        0xD65F03C0u,  // ret
+    };
+    uint8_t ucode[sizeof(unaligned_prog)];
+    for (size_t i = 0; i < sizeof(unaligned_prog) / sizeof(unaligned_prog[0]); ++i) {
+      encode_le32(ucode + i * 4u, unaligned_prog[i]);
+    }
+    HexArm64EmuStateV2 ust{};
+    assert(hex_arm64_emu_init_v2(&ust, 0x7000u, 0x7000u, sizeof(ucode), 32u) == HEX_OK);
+    ust.x[1] = 7ULL;
+    ust.x[2] = 0xDEADBEEFULL;
+    ust.x[8] = 0x11223344ULL;
+    assert(hex_arm64_emu_run_v2(&ust, ucode, sizeof(ucode)) == HEX_ERR_RESOURCE_LIMIT);
+    assert(ust.fault_code == HEX_ARM64_FAULT_MEM_OOB);
+    assert(ust.x[2] == 0xDEADBEEFULL);  // Rt unchanged
+    const uint32_t sp_off = static_cast<uint32_t>(ust.sp - HEX_ARM64_EMU_STACK_BASE);
+    assert(read_u32_le_test(ust.stack + sp_off + 1u) == 0x11223344u);  // memory unchanged
+  }
+
+  // 4. Indirect-branch target resolution tracks widening mul (UMULL) and LSE (SWP)
+  //    outputs in deobf_eval_arm64::propagate_written_regs (PR #10040 Devin BUG_0001).
+  {
+    const uint32_t mul_br[] = {
+        0x52800041u,  // mov w1, #2
+        0x9BA17C03u,  // umull x3, w0, w1  (umaddl x3, w0, w1, xzr)
+        0xD61F0060u,  // br x3
+    };
+    uint8_t mcode[sizeof(mul_br)];
+    for (size_t i = 0; i < sizeof(mul_br) / sizeof(mul_br[0]); ++i) {
+      encode_le32(mcode + i * 4u, mul_br[i]);
+    }
+    HexIndirectTargetResult res{};
+    assert(hex_deobf_resolve_indirect_target(mcode, sizeof(mcode), 0x8000u, 0x8000u, 0x800u, 32u,
+                                             &res) == HEX_OK);
+    assert(res.resolved == 1u);
+    assert(res.target_va == 0x1000ULL);
+    assert(res.reg_index == 3u);
+
+    const uint32_t lse_br[] = {
+        0xF90003E0u,  // str x0, [sp]
+        0xD2800022u,  // mov x2, #1
+        0xF82283E3u,  // swp x2, x3, [sp]  -> x3 = old [sp] = 0x800
+        0xD61F0060u,  // br x3
+    };
+    uint8_t lcode[sizeof(lse_br)];
+    for (size_t i = 0; i < sizeof(lse_br) / sizeof(lse_br[0]); ++i) {
+      encode_le32(lcode + i * 4u, lse_br[i]);
+    }
+    HexIndirectTargetResult lres{};
+    assert(hex_deobf_resolve_indirect_target(lcode, sizeof(lcode), 0x9000u, 0x9000u, 0x800u, 32u,
+                                             &lres) == HEX_OK);
+    assert(lres.resolved == 1u);
+    assert(lres.target_va == 0x800ULL);
+    assert(lres.reg_index == 3u);
+  }
+
   std::puts("  [OK] widening/high mul and LSE atomic unit tests PASS");
 }
 
