@@ -1359,6 +1359,403 @@ int main(void) {
     rmdir(mdir);
   }
 
+  // Batch 1 independent semantic audit regressions (HEX-AUD-001/002/003/006/007):
+  // FP non-associativity, NEON FCVTZS trunc-toward-zero, NEON SSHR sign-fill,
+  // NEON 64-bit TBX upper-64 zeroing, and NEON FMAX sNaN quieting.
+  {
+    static const uint32_t aud001_fadd_words[] = {0x1E222821u, 0x1E212800u, 0xD65F03C0u};
+    static const uint32_t aud001_fmul_words[] = {0x1E220821u, 0x1E210800u, 0xD65F03C0u};
+    static const uint32_t aud002_4s_words[]   = {0x4EA1B800u, 0x0E043C00u, 0xD65F03C0u};
+    static const uint32_t aud002_2d_words[]   = {0x4EE1B800u, 0x4E083C00u, 0xD65F03C0u};
+    static const uint32_t aud003_16b_words[]  = {0x4F0F0400u, 0x0E013C00u, 0xD65F03C0u};
+    static const uint32_t aud003_4s_words[]   = {0x4F3C0400u, 0x0E043C00u, 0xD65F03C0u};
+    static const uint32_t aud006_tbx_words[]  = {0x0E021020u, 0x4E183C00u, 0xD65F03C0u};
+    static const uint32_t aud007_fmax_words[] = {0x4E21F400u, 0x0E043C00u, 0xD65F03C0u};
+
+    char b1dir[] = "./.hex-ir-aud-b1-XXXXXX";
+    if (!mkdtemp(b1dir)) return 1;
+    const std::string b1c = std::string(b1dir) + "/b1.c";
+    const std::string b1bin = std::string(b1dir) + "/run";
+    {
+      std::ofstream f(b1c);
+      f << "#include <assert.h>\n#include <stdint.h>\n#include <string.h>\n"
+        << decompile(aud001_fadd_words, "aud001_fadd") << "\n"
+        << decompile(aud001_fmul_words, "aud001_fmul") << "\n"
+        << decompile(aud002_4s_words, "aud002_4s") << "\n"
+        << decompile(aud002_2d_words, "aud002_2d") << "\n"
+        << decompile(aud003_16b_words, "aud003_16b") << "\n"
+        << decompile(aud003_4s_words, "aud003_4s") << "\n"
+        << decompile(aud006_tbx_words, "aud006_tbx") << "\n"
+        << decompile(aud007_fmax_words, "aud007_fmax") << "\n"
+        << "static hex_vec128_t mk_v128(uint64_t lo, uint64_t hi) {\n"
+        << "  unsigned __int128 u = ((unsigned __int128)hi << 64) | lo;\n"
+        << "  hex_vec128_t v; memcpy(&v, &u, 16); return v;\n"
+        << "}\n"
+        << "int main(void) {\n"
+        << "  assert(aud001_fadd(1.0f, 1e20f, -1e20f) == 1.0f);\n"
+        << "  float r_mul = aud001_fmul(1e-30f, 1e30f, 1e30f);\n"
+        << "  uint32_t r_mul_bits = 0; memcpy(&r_mul_bits, &r_mul, 4);\n"
+        << "  assert(r_mul_bits == 0x7F800000u);\n"
+        << "  assert(aud002_4s(mk_v128(0xBFC00000ULL, 0ULL)) == 0xFFFFFFFFu);\n"
+        << "  assert((uint64_t)aud002_2d(mk_v128(0xBFF8000000000000ULL, 0ULL)) == 0xFFFFFFFFFFFFFFFFULL);\n"
+        << "  assert(aud003_16b(mk_v128(0x80ULL, 0ULL)) == 0xC0u);\n"
+        << "  assert(aud003_4s(mk_v128(0x80000000ULL, 0ULL)) == 0xF8000000u);\n"
+        << "  assert((uint64_t)aud006_tbx(mk_v128(0x1122334455667788ULL, 0xDEADBEEFCAFEBABEULL), mk_v128(0, 0), mk_v128(0xFFFFFFFFFFFFFFFFULL, 0)) == 0ULL);\n"
+        << "  assert(aud007_fmax(mk_v128(0x7F800001ULL, 0ULL), mk_v128(0x3F800000ULL, 0ULL)) == 0x7FC00001u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0x7FC00011u, 0xFFC00022u, 0) == 0x7FC00011u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0xFFC00022u, 0x7FC00011u, 0) == 0xFFC00022u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0x7FC00011u, 0xFF800022u, 0) == 0xFFC00022u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0xFF800022u, 0x7FC00011u, 0) == 0xFFC00022u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0x7F800011u, 0xFF800022u, 0) == 0x7FC00011u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0x3F800000u, 0xFFC00022u, 0) == 0xFFC00022u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0xFFC00022u, 0x3F800000u, 0) == 0xFFC00022u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0u, 0x80000000u, 0) == 0u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0x80000000u, 0u, 0) == 0u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(9u, 32u, 1u, 0x3F800000u, 0x40000000u, 0) == 0x40000000u);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(9u, 64u, 1u, 0x7FF8000000000011ULL, 0xFFF8000000000022ULL, 0) == 0x7FF8000000000011ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(9u, 64u, 1u, 0xFFF8000000000022ULL, 0x7FF8000000000011ULL, 0) == 0xFFF8000000000022ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(9u, 64u, 1u, 0x7FF8000000000011ULL, 0xFFF0000000000022ULL, 0) == 0xFFF8000000000022ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(9u, 64u, 1u, 0xFFF0000000000022ULL, 0x7FF8000000000011ULL, 0) == 0xFFF8000000000022ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(9u, 64u, 1u, 0x7FF0000000000011ULL, 0xFFF0000000000022ULL, 0) == 0x7FF8000000000011ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(9u, 64u, 1u, 0x3FF0000000000000ULL, 0xFFF8000000000022ULL, 0) == 0xFFF8000000000022ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(9u, 64u, 1u, 0xFFF8000000000022ULL, 0x3FF0000000000000ULL, 0) == 0xFFF8000000000022ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(9u, 64u, 1u, 0ULL, 0x8000000000000000ULL, 0) == 0ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(9u, 64u, 1u, 0x8000000000000000ULL, 0ULL, 0) == 0ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(9u, 64u, 1u, 0x3FF0000000000000ULL, 0x4000000000000000ULL, 0) == 0x4000000000000000ULL);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(10u, 32u, 1u, 0x7FC00011u, 0xFFC00022u, 0) == 0x7FC00011u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(10u, 32u, 1u, 0xFFC00022u, 0x7FC00011u, 0) == 0xFFC00022u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(10u, 32u, 1u, 0x7FC00011u, 0xFF800022u, 0) == 0xFFC00022u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(10u, 32u, 1u, 0xFF800022u, 0x7FC00011u, 0) == 0xFFC00022u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(10u, 32u, 1u, 0x7F800011u, 0xFF800022u, 0) == 0x7FC00011u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(10u, 32u, 1u, 0x3F800000u, 0xFFC00022u, 0) == 0xFFC00022u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(10u, 32u, 1u, 0xFFC00022u, 0x3F800000u, 0) == 0xFFC00022u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(10u, 32u, 1u, 0u, 0x80000000u, 0) == 0x80000000u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(10u, 32u, 1u, 0x80000000u, 0u, 0) == 0x80000000u);\n"
+        << "  assert((uint32_t)__hex_neon_fp_binop(10u, 32u, 1u, 0x3F800000u, 0x40000000u, 0) == 0x3F800000u);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0x7FF8000000000011ULL, 0xFFF8000000000022ULL, 0) == 0x7FF8000000000011ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0xFFF8000000000022ULL, 0x7FF8000000000011ULL, 0) == 0xFFF8000000000022ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0x7FF8000000000011ULL, 0xFFF0000000000022ULL, 0) == 0xFFF8000000000022ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0xFFF0000000000022ULL, 0x7FF8000000000011ULL, 0) == 0xFFF8000000000022ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0x7FF0000000000011ULL, 0xFFF0000000000022ULL, 0) == 0x7FF8000000000011ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0x3FF0000000000000ULL, 0xFFF8000000000022ULL, 0) == 0xFFF8000000000022ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0xFFF8000000000022ULL, 0x3FF0000000000000ULL, 0) == 0xFFF8000000000022ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0ULL, 0x8000000000000000ULL, 0) == 0x8000000000000000ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0x8000000000000000ULL, 0ULL, 0) == 0x8000000000000000ULL);\n"
+        << "  assert((uint64_t)__hex_neon_fp_binop(10u, 64u, 1u, 0x3FF0000000000000ULL, 0x4000000000000000ULL, 0) == 0x3FF0000000000000ULL);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    char opt0[] = "-O0";
+    char opt2[] = "-O2";
+    char no_fp_c[] = "-ffp-contract=off";
+    char ubsan[] = "-fsanitize=undefined";
+    char ubsan_halt[] = "-fno-sanitize-recover=undefined";
+    char lm[] = "-lm";
+    char* opts_list[] = {opt0, opt2};
+    for (char* opt_flag : opts_list) {
+      char* b1_compile[] = {cc, std, opt_flag, no_fp_c, ubsan, ubsan_halt, strict, strict_ptr, strict_decl, out,
+                            const_cast<char*>(b1bin.c_str()), const_cast<char*>(b1c.c_str()), lm, nullptr};
+      char* b1_run[] = {const_cast<char*>(b1bin.c_str()), nullptr};
+      if (!launch(cc, b1_compile) || !launch(b1_run[0], b1_run)) {
+        std::fprintf(stderr, "Batch 1 audit regressions failed at %s (see %s)\n", opt_flag, b1c.c_str());
+        return 1;
+      }
+    }
+    unlink(b1c.c_str());
+    unlink(b1bin.c_str());
+    rmdir(b1dir);
+  }
+
+  // Batch 2 independent semantic audit regressions (HEX-AUD-010/011/012/015 + S2):
+  // W-register zero-ext across ir_expr_simplify, 32-bit scaled load wrap,
+  // 64-bit diamond & rotating loop PHI width preservation, and magic-div Case E width guards.
+  {
+    static const uint32_t aud010_dblnot_words[]  = {0x2A2003E0u, 0x2A2003E0u, 0x8B010000u, 0xD65F03C0u};
+    static const uint32_t aud010_mba_words[]     = {0x0A010008u, 0x0A210009u, 0x2A090100u, 0x8B020000u, 0xD65F03C0u};
+    static const uint32_t aud010_csel_al_words[] = {0x7100001Fu, 0x1A82E020u, 0x8B030000u, 0xD65F03C0u};
+    static const uint32_t aud011_scale32_words[] = {0x531E7421u, 0xB8616800u, 0xD65F03C0u};
+    static const uint32_t aud012_diamond_words[] = {0x7100005Fu, 0x54000060u, 0xB9400000u, 0x14000002u, 0x8B030020u, 0xD65F03C0u};
+    static const uint32_t aud015_add32_words[]   = {0x937FFC01u, 0xD37EFC21u, 0x0B010001u, 0x9342FC20u, 0xD65F03C0u};
+    static const uint32_t aud015_cmp32_words[]   = {0x7100001Fu, 0x91000C01u, 0x9A80B021u, 0x9342FC20u, 0xD65F03C0u};
+
+    char b2dir[] = "./.hex-ir-aud-b2-XXXXXX";
+    if (!mkdtemp(b2dir)) return 1;
+    const std::string b2c = std::string(b2dir) + "/b2.c";
+    const std::string b2bin = std::string(b2dir) + "/run";
+    {
+      std::ofstream f(b2c);
+      f << "#include <assert.h>\n#include <stdint.h>\n"
+        << decompile(aud010_dblnot_words, "aud010_dblnot") << "\n"
+        << decompile(aud010_mba_words, "aud010_mba") << "\n"
+        << decompile(aud010_csel_al_words, "aud010_csel_al") << "\n"
+        << decompile(aud011_scale32_words, "aud011_scale32") << "\n"
+        << decompile(aud012_diamond_words, "aud012_diamond") << "\n"
+        << decompile(aud015_add32_words, "aud015_add32") << "\n"
+        << decompile(aud015_cmp32_words, "aud015_cmp32") << "\n"
+        << "int main(void) {\n"
+        << "  assert((uint64_t)aud010_dblnot(0x1234567800000005ULL, 1ULL) == 6ULL);\n"
+        << "  assert((uint64_t)aud010_mba(0x1234567800000005ULL, 0xFFULL, 1ULL) == 6ULL);\n"
+        << "  assert((uint64_t)aud010_csel_al(0ULL, 0x1122334455667788ULL, 0ULL, 1ULL) == 0x55667789ULL);\n"
+        << "  uint32_t arr[4] = {11u, 22u, 33u, 44u};\n"
+        << "  assert(aud011_scale32((uint64_t)(uintptr_t)arr, 0x40000001ULL) == 22u);\n"
+        << "  assert((uint64_t)aud012_diamond(arr, 0x100000000ULL, 0ULL, 5ULL) == 0x100000005ULL);\n"
+        << "  assert((uint64_t)aud012_diamond(arr, 0x100000000ULL, 1ULL, 5ULL) == 11ULL);\n"
+        << "  assert((uint64_t)aud015_add32((int64_t)-4LL) == 0x3FFFFFFFULL);\n"
+        << "  assert((uint64_t)aud015_cmp32((int64_t)0x1FFFFFFFFLL) == 0x80000000ULL);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    char opt0[] = "-O0";
+    char opt2[] = "-O2";
+    char ubsan[] = "-fsanitize=undefined";
+    char ubsan_halt[] = "-fno-sanitize-recover=undefined";
+    char* opts_list[] = {opt0, opt2};
+    for (char* opt_flag : opts_list) {
+      char* b2_compile[] = {cc, std, opt_flag, ubsan, ubsan_halt, strict, strict_ptr, strict_decl, out,
+                            const_cast<char*>(b2bin.c_str()), const_cast<char*>(b2c.c_str()), nullptr};
+      char* b2_run[] = {const_cast<char*>(b2bin.c_str()), nullptr};
+      if (!launch(cc, b2_compile) || !launch(b2_run[0], b2_run)) {
+        std::fprintf(stderr, "Batch 2 audit regressions failed at %s (see %s)\n", opt_flag, b2c.c_str());
+        return 1;
+      }
+    }
+    unlink(b2c.c_str());
+    unlink(b2bin.c_str());
+    rmdir(b2dir);
+  }
+
+  // Batch 3 independent semantic audit regressions (HEX-AUD-004/005/008/009/013/014/016/017):
+  // Scalar S<->D bitcast overlap, NEON vec_u128_operand float/double bitcast,
+  // 32-bit signed OP_SEXT/FCVTZS/mod/OP_SELECT W-reg zero-ext, SQDMULH elem broadcast,
+  // 32-bit negative signed modulo divisor, and float 0.0f / v0 passthrough return recovery.
+  {
+    static const uint32_t aud004_s2d_words[]        = {0x1E212800u, 0x1E622800u, 0xD65F03C0u};
+    static const uint32_t aud004_d2s_words[]        = {0x1E612800u, 0x1E222800u, 0xD65F03C0u};
+    static const uint32_t aud004_s2strd_words[]     = {0x1E212800u, 0xFD000000u, 0xF9400000u, 0xD65F03C0u};
+    static const uint32_t aud005_fsub2d_words[]     = {0x1E612800u, 0x1E622821u, 0x4EE1D400u, 0x4E083C00u, 0xD65F03C0u};
+    static const uint32_t aud005_fmla_words[]       = {0x1E612800u, 0x5FC21800u, 0xD65F03C0u};
+    static const uint32_t aud005_st1_words[]        = {0x1E612800u, 0x0D008400u, 0xF9400000u, 0xD65F03C0u};
+    static const uint32_t aud008_sxtb_cmp_words[]   = {0x13001C00u, 0xEB01001Fu, 0x9A9F17E0u, 0xD65F03C0u};
+    static const uint32_t aud008_sxtb_lsr_words[]   = {0x13001C00u, 0xD341FC00u, 0xD65F03C0u};
+    static const uint32_t aud008_fcvtzs_cmp_words[] = {0x1E380000u, 0xEB01001Fu, 0x9A9F17E0u, 0xD65F03C0u};
+    // Multi-use W results must retain the same upper-zero bits after C
+    // materialization: both the 64-bit store and comparison observe X8.
+    static const uint32_t aud008_sxtb_temp_words[] = {0x13001C08u, 0xF9000048u, 0xEB01011Fu, 0x1A9F17E0u, 0xD65F03C0u};
+    static const uint32_t aud008_fcvtzs_temp_words[] = {0x1E380008u, 0xF9000048u, 0xEB01011Fu, 0x1A9F17E0u, 0xD65F03C0u};
+    static const uint32_t aud008_mod3_cmp_words[]   = {0x52800068u, 0x1AC80C09u, 0x1B088120u, 0xEB01001Fu, 0x9A9F17E0u, 0xD65F03C0u};
+    static const uint32_t aud009_csel32_words[]     = {0x7100001Fu, 0x1A820020u, 0xEB03001Fu, 0x9A9F17E0u, 0xD65F03C0u};
+    static const uint32_t aud013_sqdmulh_4h_words[] = {0x0F61C000u, 0x0E063C00u, 0xD65F03C0u};
+    static const uint32_t aud013_sqdmulh_4s_words[] = {0x4FA1C000u, 0x0E143C00u, 0xD65F03C0u};
+    static const uint32_t aud014_mod_neg3_words[]   = {0x12800048u, 0x1AC80C09u, 0x1B088120u, 0xD65F03C0u};
+    static const uint32_t aud016_c21_words[]        = {0x72000C08u, 0x540000E0u, 0x1E204001u, 0x2F00E400u, 0x1E212800u, 0x71000508u, 0x54FFFFC1u, 0xD65F03C0u, 0x2F00E400u, 0xD65F03C0u};
+    static const uint32_t aud017_c22k_words[]       = {0x340000A1u, 0x1E601001u, 0x52800F68u, 0xF9000008u, 0x1E612800u, 0xD65F03C0u};
+    // Separate RET blocks: the zero is width-polymorphic, but FCMP reads the
+    // actual entry parameter at either S or D width. Exact C return type is
+    // checked below, not merely a conversion of the returned number.
+    static const uint32_t aud_fp32_zero_passthrough_words[] = {0x340000C1u, 0x1E202008u, 0x1A9FD7E8u, 0xB9000008u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
+    static const uint32_t aud_fp64_zero_passthrough_words[] = {0x340000C1u, 0x1E602008u, 0x1A9FD7E8u, 0xB9000008u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
+    static const uint32_t aud_fp_unknown_zero_passthrough_words[] = {0x34000060u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
+    // FMOV to a GP register only reads bits, not an ABI type. Without
+    // independent evidence even a single S/D view cannot prove the return.
+    static const uint32_t aud_fp32_mov_gp_words[] = {0x340000A1u, 0x1E260008u, 0xB9000008u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
+    static const uint32_t aud_fp64_mov_gp_words[] = {0x340000A1u, 0x9E660008u, 0xF9000008u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
+    static const uint32_t aud_fp_conflicting_mov_gp_words[] = {0x340000E1u, 0x1E260008u, 0xB9000008u, 0x9E660009u, 0xF9000409u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
+    // Clang emits identical movi d0,#0; ret for float and double zero.
+    static const uint32_t aud_fp_zero_only_words[] = {0x2F00E400u, 0xD65F03C0u};
+    // Independent incoming FP arguments must not inherit the result width.
+    static const uint32_t aud_fp_s_cmp_d_zero_words[] = {0x1E202008u, 0x1A9FD7E8u, 0xB9000008u, 0x2F00E400u, 0xD65F03C0u};
+    static const uint32_t aud_fp_d_store_s_zero_words[] = {0xFD000000u, 0x2F00E400u, 0xD65F03C0u};
+    // Two distinct positive-zero producers merge at one RET.
+    static const uint32_t aud_fp_zero_phi_words[] = {0x34000060u, 0x2F00E400u, 0x14000002u, 0x2F00E400u, 0xD65F03C0u};
+    (void)decompile(aud_fp_zero_phi_words, "aud_fp_zero_phi_untyped", false);
+    (void)decompile(aud_fp_zero_only_words, "aud_fp_zero_only_untyped", false);
+    (void)decompile(aud_fp_unknown_zero_passthrough_words, "aud_fp_unknown_zero_passthrough", false);
+    (void)decompile(aud_fp_conflicting_mov_gp_words, "aud_fp_conflicting_mov_gp", false);
+    (void)decompile(aud_fp32_mov_gp_words, "aud_fp32_mov_gp_untyped", false);
+    (void)decompile(aud_fp64_mov_gp_words, "aud_fp64_mov_gp_untyped", false);
+
+
+    char b3dir[] = "./.hex-ir-aud-b3-XXXXXX";
+    if (!mkdtemp(b3dir)) return 1;
+    const std::string b3c = std::string(b3dir) + "/b3.c";
+    const std::string b3bin = std::string(b3dir) + "/run";
+    {
+      std::ofstream f(b3c);
+      f << "#include <assert.h>\n#include <stdint.h>\n#include <string.h>\n#include <math.h>\n"
+        << "static uint32_t f32u(float x){uint32_t u;memcpy(&u,&x,4);return u;}\n"
+        << "static uint64_t f64u(double x){uint64_t u;memcpy(&u,&x,8);return u;}\n"
+        << "typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));\n"
+        << "static hex_vec128_t mk_v128(uint64_t lo, uint64_t hi){hex_vec128_t r; uint64_t t[2]={lo,hi}; memcpy(&r,t,16); return r;}\n"
+        << decompile(aud004_s2d_words, "aud004_s2d") << "\n"
+        << decompile(aud004_d2s_words, "aud004_d2s") << "\n"
+        << decompile(aud004_s2strd_words, "aud004_s2strd") << "\n"
+        << decompile(aud005_fsub2d_words, "aud005_fsub2d") << "\n"
+        << decompile(aud005_fmla_words, "aud005_fmla") << "\n"
+        << decompile(aud005_st1_words, "aud005_st1") << "\n"
+        << decompile(aud008_sxtb_cmp_words, "aud008_sxtb_cmp") << "\n"
+        << decompile(aud008_sxtb_lsr_words, "aud008_sxtb_lsr") << "\n"
+        << decompile(aud008_fcvtzs_cmp_words, "aud008_fcvtzs_cmp") << "\n"
+        << decompile(aud008_sxtb_temp_words, "aud008_sxtb_temp") << "\n"
+        << decompile(aud008_fcvtzs_temp_words, "aud008_fcvtzs_temp") << "\n"
+        << decompile(aud008_mod3_cmp_words, "aud008_mod3_cmp") << "\n"
+        << decompile(aud009_csel32_words, "aud009_csel32") << "\n"
+        << decompile(aud013_sqdmulh_4h_words, "aud013_sqdmulh_4h") << "\n"
+        << decompile(aud013_sqdmulh_4s_words, "aud013_sqdmulh_4s") << "\n"
+        << decompile(aud014_mod_neg3_words, "aud014_mod_neg3") << "\n"
+        << decompile(aud016_c21_words, "aud016_c21") << "\n"
+        << decompile(aud017_c22k_words, "aud017_c22k") << "\n"
+        << decompile(aud_fp_zero_only_words, "aud_fp_zero_only_f32", true, "float") << "\n"
+        << decompile(aud_fp_zero_only_words, "aud_fp_zero_only_f64", true, "double") << "\n"
+        << decompile(aud_fp_s_cmp_d_zero_words, "aud_fp_s_cmp_d_zero", true, "double") << "\n"
+        << decompile(aud_fp_d_store_s_zero_words, "aud_fp_d_store_s_zero", true, "float") << "\n"
+        << decompile(aud_fp_zero_phi_words, "aud_fp_zero_phi_f32", true, "float") << "\n"
+        << decompile(aud_fp_zero_phi_words, "aud_fp_zero_phi_f64", true, "double") << "\n"
+        << decompile(aud_fp32_zero_passthrough_words, "aud_fp32_zero_passthrough") << "\n"
+        << decompile(aud_fp64_zero_passthrough_words, "aud_fp64_zero_passthrough") << "\n"
+        << decompile(aud_fp32_mov_gp_words, "aud_fp32_mov_gp", true, "float") << "\n"
+        << decompile(aud_fp64_mov_gp_words, "aud_fp64_mov_gp", true, "double") << "\n"
+        << decompile(aud_fp32_mov_gp_words, "aud_fp64_low32_mov_gp", true, "double") << "\n"
+        << decompile(aud_fp_unknown_zero_passthrough_words, "aud_fp_declared32", true, "float") << "\n"
+        << decompile(aud_fp_unknown_zero_passthrough_words, "aud_fp_declared64", true, "double") << "\n"
+        << "int main(void) {\n"
+        << "  assert(f64u(aud004_s2d(1.0f, 2.0f, 1.0)) == 0x3FF0000000000000ULL);\n"
+        << "  assert(f32u(aud004_d2s(1.5, 0.25, 1.0f)) == 0x3F800000u);\n"
+        << "  uint64_t slot = 0;\n"
+        << "  assert((uint64_t)aud004_s2strd(&slot, 1.0f, 2.0f) == 0x40400000ULL);\n"
+        << "  assert((uint64_t)aud005_fsub2d(1.5, 2.25, 1.0) == 0x3FE0000000000000ULL);\n"
+        << "  assert(f64u(aud005_fmla(1.5, 2.25, mk_v128(0x3FF0000000000000ULL, 0x4000000000000000ULL))) == 0x4026800000000000ULL);\n"
+        << "  assert((uint64_t)aud005_st1(&slot, 1.5, 2.25) == 0x400E000000000000ULL);\n"
+        << "  assert(aud008_sxtb_cmp(0x80ULL, 0xFFFFFF80ULL) == 1ULL);\n"
+        << "  assert((uint64_t)aud008_sxtb_lsr(0x80ULL) == 0x7FFFFFC0ULL);\n"
+        << "  assert(aud008_fcvtzs_cmp(0ULL, 0xFFFFFFFBULL, -5.0f) == 1ULL);\n"
+        << "  slot = 0;\n"
+        << "  assert(aud008_sxtb_temp(0x80ULL, 0xFFFFFF80ULL, &slot) == 1ULL && slot == 0xFFFFFF80ULL);\n"
+        << "  assert(aud008_sxtb_temp(0x7FULL, 0x7FULL, &slot) == 1ULL && slot == 0x7FULL);\n"
+        << "  assert(aud008_sxtb_temp(0x80ULL, 0xFFFFFFFFFFFFFF80ULL, &slot) == 0ULL && slot == 0xFFFFFF80ULL);\n"
+        << "  assert(aud008_fcvtzs_temp(0ULL, 0xFFFFFFFBULL, &slot, -5.0f) == 1ULL && slot == 0xFFFFFFFBULL);\n"
+        << "  assert(aud008_fcvtzs_temp(0ULL, 5ULL, &slot, 5.0f) == 1ULL && slot == 5ULL);\n"
+        << "  assert(aud008_fcvtzs_temp(0ULL, 0xFFFFFFFFFFFFFFFBULL, &slot, -5.0f) == 0ULL && slot == 0xFFFFFFFBULL);\n"
+        << "  assert(aud008_mod3_cmp((int32_t)-5, 0xFFFFFFFEULL) == 1ULL);\n"
+        << "  assert(aud009_csel32(0ULL, 0x1122334455667788ULL, 0ULL, 0x55667788ULL) == 1ULL);\n"
+        << "  assert((aud013_sqdmulh_4h(mk_v128(0x1000200040004000ULL, 0ULL), mk_v128(0x3000400020001000ULL, 0ULL)) & 0xFFFFu) == 0x2000u);\n"
+        << "  assert(aud013_sqdmulh_4s(mk_v128(0x4000000040000000ULL, 0x4000000040000000ULL), mk_v128(0x4000000000000000ULL, 0ULL)) == 0x20000000u);\n"
+        << "  assert((uint32_t)aud014_mod_neg3(10) == 1u);\n"
+        << "  assert(f32u(aud016_c21(5u, 1.25f)) == 0x40C80000u);\n"
+        << "  assert(f32u(aud016_c21(0u, 1.25f)) == 0x00000000u);\n"
+        << "  uint64_t out_p = 0;\n"
+        << "  assert(f64u(aud017_c22k(&out_p, 1u, 3.5)) == 0x4016000000000000ULL && out_p == 123ULL);\n"
+        << "  assert(f64u(aud017_c22k(&out_p, 0u, 3.5)) == 0x400C000000000000ULL);\n"
+        << "  _Static_assert(_Generic(aud_fp_zero_only_f32(), float:1, default:0), \"FP32 zero ABI return\");\n"
+        << "  _Static_assert(_Generic(aud_fp_zero_only_f64(), double:1, default:0), \"FP64 zero ABI return\");\n"
+        << "  assert(f32u(aud_fp_zero_only_f32()) == 0u);\n"
+        << "  assert(f64u(aud_fp_zero_only_f64()) == 0ULL);\n"
+        << "  uint32_t fp_side_effect = 99u;\n"
+        << "  uint64_t fp_stored = 99ULL;\n"
+        << "  assert(f64u(aud_fp_s_cmp_d_zero((void*)&fp_side_effect, 1.5f)) == 0ULL && fp_side_effect == 1u);\n"
+        << "  assert(f64u(aud_fp_s_cmp_d_zero((void*)&fp_side_effect, -1.5f)) == 0ULL && fp_side_effect == 0u);\n"
+        << "  assert(f32u(aud_fp_d_store_s_zero((void*)&fp_stored, 0x1.0000000000001p+0)) == 0u && fp_stored == 0x3FF0000000000001ULL);\n"
+        << "  _Static_assert(_Generic(aud_fp_zero_phi_f32(0u), float:1, default:0), \"zero PHI FP32 return\");\n"
+        << "  _Static_assert(_Generic(aud_fp_zero_phi_f64(0u), double:1, default:0), \"zero PHI FP64 return\");\n"
+        << "  assert(f32u(aud_fp_zero_phi_f32(0u)) == 0u && f32u(aud_fp_zero_phi_f32(1u)) == 0u);\n"
+        << "  assert(f64u(aud_fp_zero_phi_f64(0u)) == 0ULL && f64u(aud_fp_zero_phi_f64(1u)) == 0ULL);\n"
+        << "  fp_side_effect = 99u;\n"
+        << "  _Static_assert(_Generic(aud_fp32_zero_passthrough((void*)&fp_side_effect, 0u, 1.5f), float:1, default:0), \"FP32 ABI return\");\n"
+        << "  _Static_assert(_Generic(aud_fp64_zero_passthrough((void*)&fp_side_effect, 0u, 1.5), double:1, default:0), \"FP64 ABI return\");\n"
+        << "  assert(f32u(aud_fp32_zero_passthrough((void*)&fp_side_effect, 0u, 1.5f)) == 0x3FC00000u && fp_side_effect == 99u);\n"
+        << "  assert(f32u(aud_fp32_zero_passthrough((void*)&fp_side_effect, 1u, 1.5f)) == 0u && fp_side_effect == 1u);\n"
+        << "  fp_side_effect = 99u;\n"
+        << "  assert(f64u(aud_fp64_zero_passthrough((void*)&fp_side_effect, 0u, 1.5)) == 0x3FF8000000000000ULL && fp_side_effect == 99u);\n"
+        << "  assert(f64u(aud_fp64_zero_passthrough((void*)&fp_side_effect, 1u, 1.5)) == 0ULL && fp_side_effect == 1u);\n"
+        << "  assert(f32u(aud_fp32_zero_passthrough((void*)&fp_side_effect, 0u, -0.0f)) == 0x80000000u);\n"
+        << "  assert(f64u(aud_fp64_zero_passthrough((void*)&fp_side_effect, 0u, -0.0)) == 0x8000000000000000ULL);\n"
+        << "  uint32_t raw32 = 99u; uint64_t raw64 = 99ULL;\n"
+        << "  _Static_assert(_Generic(aud_fp32_mov_gp((void*)&raw32, 0u, 1.5f), float:1, default:0), \"FMOV FP32 return\");\n"
+        << "  _Static_assert(_Generic(aud_fp64_mov_gp((void*)&raw64, 0u, 1.5), double:1, default:0), \"FMOV FP64 return\");\n"
+        << "  assert(f32u(aud_fp32_mov_gp((void*)&raw32, 0u, 1.5f)) == 0x3FC00000u && raw32 == 99u);\n"
+        << "  assert(f32u(aud_fp32_mov_gp((void*)&raw32, 1u, 1.5f)) == 0u && raw32 == 0x3FC00000u);\n"
+        << "  assert(f64u(aud_fp64_mov_gp((void*)&raw64, 0u, 1.5)) == 0x3FF8000000000000ULL && raw64 == 99ULL);\n"
+        << "  assert(f64u(aud_fp64_mov_gp((void*)&raw64, 1u, 1.5)) == 0ULL && raw64 == 0x3FF8000000000000ULL);\n"
+        << "  assert(f32u(aud_fp32_mov_gp((void*)&raw32, 0u, -0.0f)) == 0x80000000u);\n"
+        << "  assert(f64u(aud_fp64_mov_gp((void*)&raw64, 0u, -0.0)) == 0x8000000000000000ULL);\n"
+        << "  _Static_assert(_Generic(aud_fp64_low32_mov_gp((void*)&raw32, 0u, 1.5), double:1, default:0), \"FMOV S view does not determine double return width\");\n"
+        << "  raw32 = 99u;\n"
+        << "  assert(f64u(aud_fp64_low32_mov_gp((void*)&raw32, 0u, 0x1.0000000000001p+0)) == 0x3FF0000000000001ULL && raw32 == 99u);\n"
+        << "  assert(f64u(aud_fp64_low32_mov_gp((void*)&raw32, 1u, 0x1.0000000000001p+0)) == 0ULL && raw32 == 1u);\n"
+        << "  _Static_assert(_Generic(aud_fp_declared32(0u, 1.5f), float:1, default:0), \"declared FP32 return\");\n"
+        << "  _Static_assert(_Generic(aud_fp_declared64(0u, 1.5), double:1, default:0), \"declared FP64 return\");\n"
+        << "  assert(f32u(aud_fp_declared32(0u, 1.5f)) == 0x3FC00000u);\n"
+        << "  assert(f32u(aud_fp_declared32(1u, 1.5f)) == 0u);\n"
+        << "  assert(f64u(aud_fp_declared64(0u, 1.5)) == 0x3FF8000000000000ULL);\n"
+        << "  assert(f64u(aud_fp_declared64(1u, 1.5)) == 0ULL);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    char opt0[] = "-O0";
+    char opt2[] = "-O2";
+    char no_fp_c[] = "-ffp-contract=off";
+    char ubsan[] = "-fsanitize=undefined";
+    char ubsan_halt[] = "-fno-sanitize-recover=undefined";
+    char lm[] = "-lm";
+    char* opts_list[] = {opt0, opt2};
+    for (char* opt_flag : opts_list) {
+      char* b3_compile[] = {cc, std, opt_flag, no_fp_c, ubsan, ubsan_halt, strict, strict_ptr, strict_decl, out,
+                            const_cast<char*>(b3bin.c_str()), const_cast<char*>(b3c.c_str()), lm, nullptr};
+      char* b3_run[] = {const_cast<char*>(b3bin.c_str()), nullptr};
+      if (!launch(cc, b3_compile) || !launch(b3_run[0], b3_run)) {
+        std::fprintf(stderr, "Batch 3 audit regressions failed at %s (see %s)\n", opt_flag, b3c.c_str());
+        return 1;
+      }
+    }
+    unlink(b3c.c_str());
+    unlink(b3bin.c_str());
+    rmdir(b3dir);
+  }
+
+  // Batch 4b independent semantic audit regression (HEX-AUD-022):
+  // Escaped stack frame SP negative offset must normalize to stack_frame + (frame_size - abs_off)
+  // rather than `stack_frame + 32 + 0xFFFFFFFFFFFFFFE0` (pointer-overflow UB under UBSan).
+  {
+    static const uint32_t aud022_sp_neg_words[] = {
+        0xD10083FFu, 0xB90003E0u, 0xB90007E1u, 0x8B226BE8u, 0xB9400100u, 0x910083FFu, 0xD65F03C0u};
+
+    char b4dir[] = "./.hex-ir-aud-b4-XXXXXX";
+    if (!mkdtemp(b4dir)) return 1;
+    const std::string b4c = std::string(b4dir) + "/b4.c";
+    const std::string b4bin = std::string(b4dir) + "/run";
+    const std::string aud022_code = decompile(aud022_sp_neg_words, "aud022_sp_neg");
+    if (aud022_code.find("0xFFFFFFFFFFFFFFE0") != std::string::npos) {
+      std::fprintf(stderr, "Batch 4b regression: pointer-overflow SP literal still emitted:\n%s\n", aud022_code.c_str());
+      return 1;
+    }
+    {
+      std::ofstream f(b4c);
+      f << "#include <assert.h>\n#include <stdint.h>\n"
+        << aud022_code << "\n"
+        << "int main(void) {\n"
+        << "  assert(aud022_sp_neg(111u, 222u, 0ULL) == 111u);\n"
+        << "  assert(aud022_sp_neg(111u, 222u, 1ULL) == 222u);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    char opt0[] = "-O0";
+    char opt2[] = "-O2";
+    char ubsan[] = "-fsanitize=undefined";
+    char ubsan_halt[] = "-fno-sanitize-recover=undefined";
+    char* opts_list[] = {opt0, opt2};
+    for (char* opt_flag : opts_list) {
+      char* b4_compile[] = {cc, std, opt_flag, ubsan, ubsan_halt, strict, strict_ptr, strict_decl, out,
+                            const_cast<char*>(b4bin.c_str()), const_cast<char*>(b4c.c_str()), nullptr};
+      char* b4_run[] = {const_cast<char*>(b4bin.c_str()), nullptr};
+      if (!launch(cc, b4_compile) || !launch(b4_run[0], b4_run)) {
+        std::fprintf(stderr, "Batch 4b audit regression failed at %s (see %s)\n", opt_flag, b4c.c_str());
+        return 1;
+      }
+    }
+    unlink(b4c.c_str());
+    unlink(b4bin.c_str());
+    rmdir(b4dir);
+  }
+
   std::puts("test_ir_c_semantics_native: carry, word wrap, 32-byte Q effects, FP constant, FP register-bit branch, and bitfield merge PASS");
   return 0;
 }
