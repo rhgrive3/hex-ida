@@ -598,3 +598,26 @@ test('#10046: a pointer to an array typedef occupies one pointer slot', () => {
   assert.equal(layout.totalSize, 16);
   assert.equal(layout.members.find((member) => member.name === 'next').offset, 8);
 });
+
+test('#10046: independent header enumerators retain their own array extents', () => {
+  const a = 'enum { N = 16 }; struct A { char bytes[N]; };';
+  const b = 'enum { N = 32 }; struct B { char bytes[N]; };';
+  const includedBoth = 'struct Conflicting { char bytes[N]; };';
+  const parsed = parseLocalTypesHeader([a, b, includedBoth].join('\n'), {
+    sourceUnitScopes: [{startLine:1, scopeId:0}, {startLine:2, scopeId:1}, {startLine:3, scopeId:2}],
+    unitIncludedBy: [new Set([0, 2]), new Set([1, 2]), new Set([2])],
+  });
+  assert.equal(parsed.structs.get('A').size, 16);
+  assert.equal(parsed.structs.get('B').size, 32);
+  assert.equal(parsed.structs.get('Conflicting').layoutState, 'partial');
+});
+
+test('#10046: each branch can use its own typedef when declaring a function', () => {
+  const parsed = parseLocalTypesHeader([
+    '#include <external.h>', '#ifdef TARGET_CUSTOM',
+    'typedef long T;', 'T wide(T value);',
+    '#else', 'typedef char T;', 'T narrow(T value);', '#endif',
+  ].join('\n'), { target:'x86_64-linux-gnu' });
+  const functions = compileParsedHeaderToIr(parsed).functions;
+  assert.deepEqual(functions.map((fn) => fn.name).sort(), ['narrow', 'wide']);
+});
