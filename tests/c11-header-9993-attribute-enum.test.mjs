@@ -1,0 +1,561 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseLocalTypesHeader, compileParsedHeaderToIr } from '../js/analysis/types/core/c11-header-parser.js';
+
+const cases = [
+  ['C11 object', 'struct S { char c; }; _Alignas(64) struct S obj;', 1],
+  ['C11 inline object', '_Alignas(64) struct S { char c; } obj;', 1],
+  ['GNU object', 'struct S { char c; }; __attribute__((aligned(64))) struct S obj;', 1],
+  ['unknown object', 'struct S { char c; }; _Alignas(UNKNOWN) struct S obj;', 1],
+  ['pointer object', 'struct S { char c; }; _Alignas(64) struct S *obj;', 1],
+  ['union object', 'union S { char c; }; _Alignas(64) union S obj;', 1],
+  ['MS object', 'struct S { char c; }; __declspec(align(64)) struct S obj;', 1],
+  ['member', 'struct S { _Alignas(64) char c; };', 64],
+  ['GNU tag', 'struct __attribute__((aligned(64))) S { char c; };', 64],
+  ['GNU trailing', 'struct S { char c; } __attribute__((aligned(64)));', 64],
+  ['MS inline type', '__declspec(align(64)) struct S { char c; } obj;', 64],
+  ['MS standalone type', '__declspec(align(64)) struct S { char c; };', 64],
+  ['plain', 'struct S { char c; };', 1],
+  ['pre-aligned tag', 'struct __attribute__((aligned(32))) S { char c; }; _Alignas(64) struct S obj;', 32],
+];
+for (const [name, source, expected] of cases) {
+  test('PR #9993 alignment: ' + name, () => {
+    const parsed = parseLocalTypesHeader(source);
+    const s = parsed.structs.get('S') ?? parsed.unions.get('S');
+    assert.equal(s.layoutState, 'defined');
+    assert.equal(s.size, expected);
+    assert.equal(s.align, expected);
+    const ir = compileParsedHeaderToIr(parsed);
+    assert.equal(ir.structLayouts.find(layout => layout.name === 'S').totalSize, expected);
+  });
+}
+test('PR #9993 unresolved enum: diagnose only omitted enumerators', () => {
+  const parsed = parseLocalTypesHeader('enum E { A = EXTERNAL, B, C = 7, D };');
+  assert.deepEqual(parsed.enums.get('E').items, [{ name: 'C', value: 7 }, { name: 'D', value: 8 }]);
+  assert.deepEqual(parsed.diagnostics.map(d => d.message), ['Unresolved enum constant E.A', 'Unresolved enum constant E.B']);
+  assert.deepEqual(compileParsedHeaderToIr(parsed).enums.find(e => e.name === 'E').items, parsed.enums.get('E').items);
+});
+test('PR #9993 known enum: no new diagnostics or changed values', () => {
+  const parsed = parseLocalTypesHeader('enum E { A = 1, B = 2, C = 4 };');
+  assert.deepEqual(parsed.enums.get('E').items, [{ name: 'A', value: 1 }, { name: 'B', value: 2 }, { name: 'C', value: 4 }]);
+  assert.equal(parsed.enums.get('E').isBitmask, true);
+  assert.deepEqual(parsed.diagnostics, []);
+});
+
+// PR #9993 PRRT_kwDOTzQT387CHCvw: enum Mode { M_A = EXTERNAL_BASE, M_B, M_C, M_D = 7 }
+// must stay explicit in the IR contract: M_A (unknown initializer) and its
+// implicit successors M_B/M_C are omitted without fabricated values, M_D=7
+// and the known ABI width are retained, and the enum/function stay usable.
+test('PR #9993 unresolved enum initializer is explicit in IR without poisoning width or known items', () => {
+  const parsed = parseLocalTypesHeader('enum Mode { M_A = EXTERNAL_BASE, M_B, M_C, M_D = 7 }; enum Mode f(enum Mode x);');
+  assert.deepEqual(parsed.enums.get('Mode').items, [{ name: 'M_D', value: 7 }]);
+  assert.deepEqual(parsed.enums.get('Mode').omittedItems, ['M_A', 'M_B', 'M_C']);
+  assert.deepEqual(parsed.diagnostics.map(d => d.message), [
+    'Unresolved enum constant Mode.M_A',
+    'Unresolved enum constant Mode.M_B',
+    'Unresolved enum constant Mode.M_C',
+  ]);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.deepEqual(ir.diagnostics.map(d => d.message), parsed.diagnostics.map(d => d.message));
+  const irEnum = ir.enums.find(e => e.name === 'Mode');
+  assert.deepEqual(irEnum.items, [{ name: 'M_D', value: 7 }]);
+  assert.deepEqual(irEnum.omittedItems, ['M_A', 'M_B', 'M_C']);
+  assert.equal(ir.types.find(t => t.name === 'Mode').bits, 32);
+  assert.deepEqual(ir.functions.map(f => f.name), ['f']);
+});
+test('PR #9993 unresolved enum items retain known underlying width in IR', () => {
+  const parsed = parseLocalTypesHeader('enum Mode : unsigned char { M_A = EXTERNAL_BASE, M_B, M_D = 7 }; enum Mode f(enum Mode x);');
+  assert.deepEqual(parsed.enums.get('Mode').items, [{ name: 'M_D', value: 7 }]);
+  assert.deepEqual(parsed.enums.get('Mode').omittedItems, ['M_A', 'M_B']);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.deepEqual(ir.enums.find(e => e.name === 'Mode').omittedItems, ['M_A', 'M_B']);
+  assert.deepEqual(ir.diagnostics.map(d => d.message), [
+    'Unresolved enum constant Mode.M_A',
+    'Unresolved enum constant Mode.M_B',
+  ]);
+  assert.equal(ir.types.find(t => t.name === 'Mode').bits, 8);
+  assert.deepEqual(ir.functions.map(f => f.name), ['f']);
+});
+test('PR #9993 known enum IR carries no omitted items or diagnostics', () => {
+  const parsed = parseLocalTypesHeader('enum E { A = 1, B = 2, C = 4 };');
+  assert.equal(parsed.enums.get('E').omittedItems, undefined);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.equal(ir.enums.find(e => e.name === 'E').omittedItems, undefined);
+  assert.deepEqual(ir.diagnostics, []);
+});
+
+// PR #9993 PRRT_kwDOTzQT387CHCvw (public surface): IR omittedItems must reach
+// compileSdkBatch callers as scoped diagnostics, without changing pack bytes
+// vs the sparse known-enum control, poisoning width/function usability, or
+// flooding unrelated parse diagnostics. No new fail-closed behavior.
+test('PR #9993 public compileSdkBatch surfaces enum omissions without changing pack bytes', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const unknown = await compileSdkBatch(
+    [{ path: 'mode.h', content: 'enum Mode { M_A = EXTERNAL_BASE, M_B, M_C, M_D = 7 }; enum Mode f(enum Mode x);' }],
+    { compress: false },
+  );
+  assert.deepEqual(unknown.diagnostics, [
+    { message: 'Unresolved enum constant Mode.M_A', enumName: 'Mode', item: 'M_A' },
+    { message: 'Unresolved enum constant Mode.M_B', enumName: 'Mode', item: 'M_B' },
+    { message: 'Unresolved enum constant Mode.M_C', enumName: 'Mode', item: 'M_C' },
+  ]);
+  const sparseKnown = await compileSdkBatch(
+    [{ path: 'mode.h', content: 'enum Mode { M_D = 7 }; enum Mode f(enum Mode x);' }],
+    { compress: false },
+  );
+  assert.deepEqual(sparseKnown.diagnostics, []);
+  assert.equal(unknown.packs[0].sha256, sparseKnown.packs[0].sha256);
+  assert.ok(Buffer.from(unknown.packs[0].tilBytes).equals(Buffer.from(sparseKnown.packs[0].tilBytes)));
+  const parsed = parseTil1Buffer(unknown.packs[0].tilBytes);
+  assert.deepEqual(parsed.enums.find(e => e.name === 'Mode').items, [{ name: 'M_D', value: 7 }]);
+  assert.equal(parsed.types.find(t => t.name === 'Mode').bits, 32);
+  assert.deepEqual(parsed.functions.map(fn => fn.name), ['f']);
+});
+test('PR #9993 public compileSdkBatch enum diagnostics exclude unrelated parse diagnostics', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const res = await compileSdkBatch(
+    [{ path: 'mode.h', content: '#pragma pack(BOGUS)\nstruct S { int x; };\nenum Mode { M_A = EXTERNAL_BASE, M_D = 7 };' }],
+    { compress: false },
+  );
+  assert.deepEqual(res.diagnostics.map(d => d.message), ['Unresolved enum constant Mode.M_A']);
+  assert.equal(res.packs.length, 1);
+});
+
+
+test('PR #9993 conditional enum does not publish uncertain implicit values or extents', () => {
+  const parsed = parseLocalTypesHeader('enum E { A,\n#ifdef X\n B,\n#endif\n C, D=7, F }; struct S { char a[C]; }; struct K { char a[F]; };');
+  assert.deepEqual(parsed.enums.get('E').items, [{name:'A',value:0},{name:'D',value:7},{name:'F',value:8}]);
+  assert.equal(parsed.structs.get('S').layoutUnknown, true);
+  assert.equal(parsed.structs.get('K').size, 8);
+  assert.equal(compileParsedHeaderToIr(parsed).structLayouts.some(s => s.name === 'S'), false);
+});
+test('PR #9993 resolved condition retains implicit enumerator values', () => {
+  const parsed = parseLocalTypesHeader('#define X 1\nenum E { A,\n#ifdef X\n B,\n#endif\n C }; struct S { char a[C]; };');
+  assert.deepEqual(parsed.enums.get('E').items, [{name:'A',value:0},{name:'B',value:1},{name:'C',value:2}]);
+  assert.equal(parsed.structs.get('S').size, 2);
+});
+test('PR #9993 conditional explicit enumerator cannot reset following implicit value', () => {
+  const parsed = parseLocalTypesHeader('enum E { A,\n#ifdef X\n B=7,\n#endif\n C, D=9, F };');
+  assert.deepEqual(parsed.enums.get('E').items, [{name:'A',value:0},{name:'D',value:9},{name:'F',value:10}]);
+});
+test('PR #9993 uncertain aggregate values are omitted but pointer signatures survive', () => {
+  const parsed = parseLocalTypesHeader('#ifdef X\nstruct T { int a; };\n#else\nstruct T { long long a; };\n#endif\ntypedef struct T Alias; struct Wrap { struct T t; }; struct T f(struct T x); Alias g(Alias x); struct Wrap w(struct Wrap x); struct T *ptr(struct T *x); int normal(int x);');
+  assert.equal(parsed.structs.get('T').layoutUnknown, true);
+  assert.equal(parsed.structs.get('Wrap').layoutUnknown, true);
+  assert.deepEqual(compileParsedHeaderToIr(parsed).functions.map(f => f.name), ['ptr','normal']);
+});
+test('PR #9993 known aggregate signatures stay available', () => {
+  const parsed = parseLocalTypesHeader('struct T { int a; }; typedef struct T Alias; struct Wrap { struct T t; }; struct T f(struct T x); Alias g(Alias x); struct Wrap w(struct Wrap x); struct T *ptr(struct T *x); int normal(int x);');
+  assert.deepEqual(compileParsedHeaderToIr(parsed).functions.map(f => f.name), ['f','g','w','ptr','normal']);
+});
+test('PR #9993 uncertain union values do not hide pointer aliases', () => {
+  const parsed = parseLocalTypesHeader('#ifdef X\nunion U { int a; };\n#else\nunion U { long long a; };\n#endif\ntypedef union U *UP; union U value(union U x); UP pointer(UP x);');
+  assert.equal(parsed.unions.get('U').layoutUnknown, true);
+  assert.deepEqual(compileParsedHeaderToIr(parsed).functions.map(f => f.name), ['pointer']);
+});
+
+
+test('PR #9993 conflicting file-scope tag definitions cannot publish ambiguous IR', () => {
+  const parsed = parseLocalTypesHeader('struct Foo { int a; }; union Foo { long long a; }; struct Foo f(struct Foo x); union Foo g(union Foo x); int normal(int x);');
+  assert.equal(parsed.uncertainTags.has('Foo'),true);
+  assert.equal(parsed.structs.get('Foo').layoutUnknown,true);
+  assert.equal(parsed.unions.get('Foo').layoutUnknown,true);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.deepEqual(ir.functions.map(f=>f.name),['normal']);
+  assert.equal(ir.types.some(t=>t.name==='Foo'),false);
+  assert.equal(parsed.diagnostics.some(d=>d.message.includes('Conflicting file-scope tag kinds')),true);
+});
+test('PR #9993 separate prototype scopes do not trigger the new file-scope tag diagnostic', () => {
+  const parsed = parseLocalTypesHeader('int f(struct Foo { int a; } x); int g(union Foo { long long a; } x);');
+  assert.equal(parsed.uncertainTags.has('Foo'),false);
+  assert.equal(parsed.diagnostics.some(d=>d.message.includes('Conflicting file-scope tag kinds')),false);
+});
+test('PR #9993 nested tag definitions do not trigger the new file-scope tag diagnostic', () => {
+  const parsed = parseLocalTypesHeader('struct A { struct Foo { int a; } x; }; struct B { union Foo { long long a; } x; };');
+  assert.equal(parsed.uncertainTags.has('Foo'),false);
+  assert.equal(parsed.structs.get('A').size,4);
+  assert.equal(parsed.structs.get('B').size,8);
+});
+test('PR #9993 conflicting enum tags expose partial layout metadata and stay out of IR', () => {
+  const parsed = parseLocalTypesHeader('#ifdef X\nenum T { A=1 };\n#else\nstruct T { int a; };\n#endif\nint okay(int x); enum T f(enum T x);');
+  assert.equal(parsed.uncertainTags.has('T'),true);
+  assert.equal(parsed.enums.get('T').layoutUnknown,true);
+  assert.equal(parsed.enums.get('T').layoutState,'partial');
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.deepEqual(ir.functions.map(f=>f.name),['okay']);
+  assert.equal(ir.enums.some(e=>e.name==='T'),false);
+});
+test('PR #9993 ordinary enum remains available', () => {
+  const parsed = parseLocalTypesHeader('enum E { A, B }; enum E f(enum E x);');
+  assert.equal(parsed.uncertainTags.has('E'),false);
+  assert.equal(parsed.enums.get('E').layoutUnknown,undefined);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.deepEqual(ir.functions.map(f=>f.name),['f']);
+  assert.deepEqual(ir.enums.map(e=>e.name),['E']);
+});
+
+// Regression IDs: PR #9993 Thread 0 (relative conditional coverage in
+// getEnumValueAt, formerly defMap.size === useMap.size + 1) and Thread 1
+// (branch-resolved enum underlying type discarded by a final typedef lookup).
+test('PR #9993 #9993-T0 all-arm enumerator resolves at an independent conditional use', () => {
+  const parsed = parseLocalTypesHeader([
+    '#ifdef A', 'enum E { N=4, P=1 };', '#else', 'enum E { N=4, Q=2 };', '#endif',
+    '#ifdef X', 'struct S { char a[N]; };', '#endif',
+  ].join('\n'));
+  assert.equal(parsed.structs.get('S').layoutState, 'defined');
+  assert.equal(parsed.structs.get('S').size, 4);
+});
+test('PR #9993 #9993-T0 nested outer condition not guaranteed at use stays partial', () => {
+  // S is defined only inside #ifdef Z (both A arms agree on 4); the use is
+  // under an unrelated #ifdef X, so !Z leaves S undefined. Must not resolve.
+  const parsed = parseLocalTypesHeader([
+    '#ifdef Z', '#ifdef A', 'enum E { S=4, P=1 };', '#else', 'enum E { S=4, Q=2 };', '#endif', '#endif',
+    '#ifdef X', 'struct St { char a[S]; };', '#endif',
+  ].join('\n'));
+  assert.equal(parsed.structs.get('St').layoutState, 'partial');
+  assert.equal(parsed.structs.get('St').layoutUnknown, true);
+});
+test('PR #9993 #9993-T0 outer #else arm with a different value stays partial', () => {
+  const parsed = parseLocalTypesHeader([
+    '#ifdef Z', '#ifdef A', 'enum E { N=4, P=1 };', '#else', 'enum E { N=4, Q=2 };', '#endif',
+    '#else', 'enum E { N=8, R=3 };', '#endif',
+    'struct S { char a[N]; };',
+  ].join('\n'));
+  assert.equal(parsed.structs.get('S').layoutState, 'partial');
+});
+test('PR #9993 #9993-T0 nested conditions resolve only when every nested world is covered', () => {
+  const jointlyComplete = parseLocalTypesHeader([
+    '#ifdef Z', '#ifdef A', 'enum E { N=4, P=1 };', '#else', 'enum E { N=4, Q=2 };', '#endif',
+    '#else', 'enum E { N=4, R=3 };', '#endif',
+    'struct S { char a[N]; };',
+  ].join('\n'));
+  assert.equal(jointlyComplete.structs.get('S').layoutState, 'defined');
+  assert.equal(jointlyComplete.structs.get('S').size, 4);
+  // Outer Z is guaranteed by the use site (same conditional block),
+  // inner A arms are complete.
+  const outerGuaranteed = parseLocalTypesHeader([
+    '#ifdef Z', '#ifdef A', 'enum E { N=4, P=1 };', '#else', 'enum E { N=4, Q=2 };', '#endif',
+    '#ifdef X', 'struct S { char a[N]; };', '#endif', '#endif',
+  ].join('\n'));
+  assert.equal(outerGuaranteed.structs.get('S').layoutState, 'defined');
+  assert.equal(outerGuaranteed.structs.get('S').size, 4);
+});
+test('PR #9993 #9993-T1 branch-resolved underlying type survives a trailing typedef rebinding', () => {
+  const trailingConditional = parseLocalTypesHeader([
+    'typedef unsigned char B;',
+    '#ifdef X', 'enum E : B { A=1, P=2 };', '#else', 'enum E : B { A=1, Q=3 };', '#endif',
+    '#ifdef Y', 'typedef unsigned short B;', '#endif',
+    'enum E f(enum E x);',
+  ].join('\n'));
+  assert.equal(trailingConditional.enums.get('E').size, 1);
+  assert.equal(trailingConditional.enums.get('E').signed, false);
+  assert.equal(trailingConditional.uncertainTags.has('E'), false);
+  const ir = compileParsedHeaderToIr(trailingConditional);
+  assert.equal(ir.types.find((t) => t.name === 'E')?.bits, 8);
+  assert.deepEqual(ir.functions.map((f) => f.name), ['f']);
+
+  const trailingUnconditional = parseLocalTypesHeader([
+    'typedef unsigned char B;',
+    '#ifdef X', 'enum E : B { A=1, P=2 };', '#else', 'enum E : B { A=1, Q=3 };', '#endif',
+    'typedef unsigned short B;',
+    'enum E f(enum E x);',
+  ].join('\n'));
+  assert.equal(trailingUnconditional.enums.get('E').size, 1);
+  assert.equal(compileParsedHeaderToIr(trailingUnconditional).types.find((t) => t.name === 'E')?.bits, 8);
+
+  const singleDef = parseLocalTypesHeader([
+    'typedef unsigned char B;', 'enum E : B { A=1 };', 'typedef unsigned short B;', 'enum E f(enum E x);',
+  ].join('\n'));
+  assert.equal(singleDef.enums.get('E').size, 1);
+});
+test('PR #9993 #9993-T1 branches with different underlying sizes stay uncertain', () => {
+  const parsed = parseLocalTypesHeader([
+    '#ifdef X', 'typedef unsigned char Base;', 'enum E : Base { A = 1 };',
+    '#else', 'typedef unsigned short Base;', 'enum E : Base { A = 1 };', '#endif',
+    'enum E f(enum E x);',
+  ].join('\n'));
+  assert.equal(parsed.uncertainTags.has('E'), true);
+  assert.equal(parsed.enums.get('E').layoutUnknown, true);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.equal(ir.enums.some((e) => e.name === 'E'), false);
+});
+
+// Adversarial follow-up to #9993-T1: a compatible conditional refinement
+// must not be shadowed by an exact-context (or final-map) binding when
+// the refinement still applies in some world where the enum exists.
+// Expected for every negative control: E is layoutUnknown/partial and
+// uncertain, and IR emits neither the enum nor a function using it.
+const assertAmbiguousEnumUnderlying = (parsed) => {
+  assert.equal(parsed.enums.get('E').layoutUnknown, true);
+  assert.equal(parsed.enums.get('E').layoutState, 'partial');
+  assert.equal(parsed.uncertainTags.has('E'), true);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.equal(ir.enums.some((e) => e.name === 'E'), false);
+  assert.equal(ir.types.some((t) => t.name === 'E'), false);
+  assert.deepEqual(ir.functions.map((f) => f.name), []);
+};
+test('PR #9993 #9993-T1-P1 conditional refinement shadows exact-context binding', () => {
+  // ¬X world needs 1 byte, X world needs 2 bytes: no definite size.
+  const parsed = parseLocalTypesHeader([
+    'typedef unsigned char B;',
+    '#ifdef X', 'typedef unsigned short B;', '#endif',
+    'enum E : B { A=1 };',
+    'enum E f(enum E x);',
+  ].join('\n'));
+  assert.equal(parsed.uncertainTypedefs.has('B'), true);
+  assertAmbiguousEnumUnderlying(parsed);
+
+  // Nested refinement (#ifdef X/#ifdef Y) before an unconditional enum.
+  const nestedRefinement = parseLocalTypesHeader([
+    'typedef unsigned char B;',
+    '#ifdef X', '#ifdef Y', 'typedef unsigned short B;', '#endif', '#endif',
+    'enum E : B { A=1 };',
+    'enum E f(enum E x);',
+  ].join('\n'));
+  assertAmbiguousEnumUnderlying(nestedRefinement);
+
+  // Enum under X only, but the refinement is under X/Y: in X&&¬Y the
+  // binding is still unsigned char, in X&&Y it is unsigned short.
+  const nestedEnum = parseLocalTypesHeader([
+    'typedef unsigned char B;',
+    '#ifdef X', '#ifdef Y', 'typedef unsigned short B;', '#endif',
+    'enum E : B { A=1 };', '#endif',
+    'enum E f(enum E x);',
+  ].join('\n'));
+  assertAmbiguousEnumUnderlying(nestedEnum);
+});
+test('PR #9993 #9993-T1-P2 sibling-conditional typedef does not fall back to the final typedef', () => {
+  const sibling = [
+    '#ifdef X', 'typedef unsigned char B;', '#else', 'typedef unsigned short B;', '#endif',
+  ];
+  assertAmbiguousEnumUnderlying(parseLocalTypesHeader([
+    ...sibling, 'enum E : B { A=1 };', 'enum E f(enum E x);',
+  ].join('\n')));
+  // Conditional enums (identical arms) after the ambiguous typedefs.
+  assertAmbiguousEnumUnderlying(parseLocalTypesHeader([
+    ...sibling,
+    '#ifdef Y', 'enum E : B { A=1 };', '#else', 'enum E : B { A=1 };', '#endif',
+    'enum E f(enum E x);',
+  ].join('\n')));
+  // A single conditional enum after the ambiguous typedefs (merge loop
+  // does not run for a single definition).
+  assertAmbiguousEnumUnderlying(parseLocalTypesHeader([
+    ...sibling,
+    '#ifdef Y', 'enum E : B { A=1 };', '#endif',
+    'enum E f(enum E x);',
+  ].join('\n')));
+  // Ambiguity through a chain hop: B -> Base, Base in sibling arms.
+  assertAmbiguousEnumUnderlying(parseLocalTypesHeader([
+    '#ifdef X', 'typedef unsigned char Base;', '#else', 'typedef unsigned short Base;', '#endif',
+    'typedef Base B;', 'enum E : B { A=1 };', 'enum E f(enum E x);',
+  ].join('\n')));
+  // B exists only in the X arm, yet both arms define the enum.
+  assertAmbiguousEnumUnderlying(parseLocalTypesHeader([
+    '#ifdef X', 'typedef unsigned char B;', 'enum E : B { A=1 };',
+    '#else', 'enum E : B { A=1 };', '#endif',
+    'enum E f(enum E x);',
+  ].join('\n')));
+  // Forward reference resolved only after the enum, to sibling arms.
+  assertAmbiguousEnumUnderlying(parseLocalTypesHeader([
+    'enum E : B { A=1 };',
+    '#ifdef X', 'typedef unsigned char B;', '#else', 'typedef unsigned short B;', '#endif',
+    'enum E f(enum E x);',
+  ].join('\n')));
+});
+test('PR #9993 #9993-T1 sound nested scopes keep a definite snapshot', () => {
+  // Typedef refinement and the enum share the same conditional scope:
+  // every world where the enum exists binds B to unsigned short.
+  const sameScope = parseLocalTypesHeader([
+    'typedef unsigned char B;',
+    '#ifdef X', 'typedef unsigned short B;', 'enum E : B { A=1 };', '#endif',
+    'enum E f(enum E x);',
+  ].join('\n'));
+  assert.equal(sameScope.enums.get('E').size, 2);
+  assert.equal(sameScope.uncertainTags.has('E'), false);
+  assert.equal(compileParsedHeaderToIr(sameScope).types.find((t) => t.name === 'E')?.bits, 16);
+
+  const nestedSameScope = parseLocalTypesHeader([
+    'typedef unsigned char B;',
+    '#ifdef X', '#ifdef Y', 'typedef unsigned short B;', 'enum E : B { A=1 };', '#endif', '#endif',
+    'enum E f(enum E x);',
+  ].join('\n'));
+  assert.equal(nestedSameScope.enums.get('E').size, 2);
+  assert.equal(nestedSameScope.uncertainTags.has('E'), false);
+
+  // Enum in the arm excluding the refinement: B is unsigned char there.
+  const elseArm = parseLocalTypesHeader([
+    'typedef unsigned char B;',
+    '#ifdef X', 'typedef unsigned short B;', '#else', 'enum E : B { A=1 };', '#endif',
+    'enum E f(enum E x);',
+  ].join('\n'));
+  assert.equal(elseArm.enums.get('E').size, 1);
+  assert.equal(elseArm.uncertainTags.has('E'), false);
+  assert.equal(compileParsedHeaderToIr(elseArm).types.find((t) => t.name === 'E')?.bits, 8);
+
+  // A later unconditional binding supersedes an earlier conditional one
+  // in every world.
+  const laterUnconditional = parseLocalTypesHeader([
+    '#ifdef X', 'typedef unsigned short B;', '#endif',
+    'typedef unsigned char B;', 'enum E : B { A=1 };',
+    'enum E f(enum E x);',
+  ].join('\n'));
+  assert.equal(laterUnconditional.enums.get('E').size, 1);
+  assert.equal(laterUnconditional.uncertainTags.has('E'), false);
+});
+test('PR #9993 #9993-T1 chained alias snapshot survives a later base rebinding', () => {
+  const parsed = parseLocalTypesHeader([
+    'typedef unsigned char Base;', 'typedef Base B;', 'enum E : B { A=1 };',
+    'typedef unsigned short Base;', 'enum E f(enum E x);',
+  ].join('\n'));
+  assert.equal(parsed.enums.get('E').size, 1);
+  assert.equal(parsed.uncertainTags.has('E'), false);
+  assert.equal(compileParsedHeaderToIr(parsed).types.find((t) => t.name === 'E')?.bits, 8);
+});
+test('PR #9993 #9993-T1 missing typedef in !X world publishes neither enum nor f', () => {
+  // Exact third-review repro: Base exists only under X, but the enum is
+  // unconditional, so in !X the underlying type is missing. Previously
+  // published size 1 / bits 8 and function f.
+  assertAmbiguousEnumUnderlying(parseLocalTypesHeader(
+    '#ifdef X\ntypedef unsigned char Base;\n#endif\nenum E : Base { A=1 }; enum E f(void);',
+  ));
+});
+test('PR #9993 #9993-T1 typedef available in every enum world stays published', () => {
+  // Control: complete sibling arms binding Base to the same type cover
+  // every world extending the unconditional enum definition.
+  const twoArmSameWidth = parseLocalTypesHeader([
+    '#ifdef X', 'typedef unsigned char Base;',
+    '#else', 'typedef unsigned char Base;', '#endif',
+    'enum E : Base { A=1 }; enum E f(void);',
+  ].join('\n'));
+  assert.equal(twoArmSameWidth.enums.get('E').size, 1);
+  assert.equal(twoArmSameWidth.enums.get('E').signed, false);
+  assert.equal(twoArmSameWidth.enums.get('E').layoutUnknown, undefined);
+  assert.equal(twoArmSameWidth.uncertainTags.has('E'), false);
+  const twoArmIr = compileParsedHeaderToIr(twoArmSameWidth);
+  assert.equal(twoArmIr.types.find((t) => t.name === 'E')?.bits, 8);
+  assert.deepEqual(twoArmIr.functions.map((f) => f.name), ['f']);
+
+  // Control: the enum sits inside X, the same scope that guarantees Base.
+  const enumInsideX = parseLocalTypesHeader([
+    '#ifdef X', 'typedef unsigned char Base;', 'enum E : Base { A=1 };', '#endif',
+    'enum E f(void);',
+  ].join('\n'));
+  assert.equal(enumInsideX.enums.get('E').size, 1);
+  assert.equal(enumInsideX.enums.get('E').signed, false);
+  assert.equal(enumInsideX.enums.get('E').layoutUnknown, undefined);
+  assert.equal(enumInsideX.uncertainTags.has('E'), false);
+  const enumInsideXIr = compileParsedHeaderToIr(enumInsideX);
+  assert.equal(enumInsideXIr.types.find((t) => t.name === 'E')?.bits, 8);
+  assert.deepEqual(enumInsideXIr.functions.map((f) => f.name), ['f']);
+});
+
+
+// #9993: resolve the most recent binding in each feasible conditional world.
+for (const [label, source, expectedSize] of [
+  [
+    "equivalent typedef spellings",
+    "typedef unsigned char U;\n#ifdef X\ntypedef U B;\n#else\ntypedef unsigned char B;\n#endif\nenum E : B { A = 1 }; enum E f(void);",
+    1
+  ],
+  [
+    "joint rebinding",
+    "typedef unsigned short B;\n#ifdef X\ntypedef unsigned char B; int left(void);\n#else\ntypedef unsigned char B; int right(void);\n#endif\nenum E : B { A = 1 }; enum E f(void);",
+    1
+  ],
+  [
+    "different worlds",
+    "typedef unsigned short B;\n#ifdef X\ntypedef unsigned char B; int left(void);\n#else\ntypedef unsigned short B; int right(void);\n#endif\nenum E : B { A = 1 }; enum E f(void);",
+    null
+  ],
+  [
+    "uncovered old binding",
+    "typedef unsigned short B;\n#ifdef X\ntypedef unsigned char B;\n#endif\nenum E : B { A = 1 }; enum E f(void);",
+    null
+  ],
+  [
+    "correlated alias chain",
+    "#ifdef X\ntypedef unsigned char A; typedef A B; int left(void);\n#else\ntypedef unsigned short A; typedef unsigned char B; int right(void);\n#endif\nenum E : B { A0 = 1 }; enum E f(void);",
+    1
+  ],
+  [
+    "correlated negative",
+    "#ifdef X\ntypedef unsigned char A; typedef A B; int left(void);\n#else\ntypedef unsigned short A; typedef A B; int right(void);\n#endif\nenum E : B { A0 = 1 }; enum E f(void);",
+    null
+  ],
+  [
+    "nested missing",
+    "#ifdef X\n#ifdef Y\ntypedef unsigned char B;\n#else\ntypedef unsigned char B;\n#endif\n#endif\nenum E : B { A=1 }; enum E f(void);",
+    null
+  ],
+  [
+    "late rebinding",
+    "typedef unsigned char B; enum E : B { A=1 }; typedef unsigned short B; enum E f(void);",
+    1
+  ],
+  [
+    "different signedness",
+    "#ifdef X\ntypedef unsigned char B; int left(void);\n#else\ntypedef signed char B; int right(void);\n#endif\nenum E : B { A=1 }; enum E f(void);",
+    null
+  ]
+]) {
+  test('PR #9993 enum typedef world: ' + label, () => {
+    const parsed = parseLocalTypesHeader(source);
+    const e = parsed.enums.get('E');
+    assert.equal(e.layoutUnknown ? null : e.size, expectedSize);
+    const ir = compileParsedHeaderToIr(parsed);
+    assert.equal(ir.enums.some(x => x.name === 'E'), expectedSize !== null);
+    assert.equal(ir.functions.some(x => x.name === 'f'), expectedSize !== null);
+  });
+}
+test('PR #9993 repeated enums sharing a large conditional alias history remain resolved', () => {
+  const source = ['typedef unsigned char B;', ...Array.from({length: 1000}, (_, i) => '#ifdef X' + i + '\n' + 'typedef unsigned char B;\n#endif'), ...Array.from({length: 50}, (_, i) => 'enum E' + i + ' : B { A' + i + '=1 };')].join('\n');
+  const parsed = parseLocalTypesHeader(source);
+  assert.equal(parsed.enums.size, 50);
+  for (const e of parsed.enums.values()) { assert.equal(e.layoutUnknown, undefined); assert.equal(e.size, 1); }
+});
+
+test('PR #9993 enum representation uncertainty does not poison independent composite tags', () => {
+  for (const kind of ['struct', 'union']) {
+    const a = '#include "config.h"\n#ifdef X\ntypedef unsigned char B;\n#else\ntypedef unsigned short B;\n#endif\nenum T : B { A = 1 };\nenum T bad(void);';
+    const b = kind+' T { int a; };\n'+kind+' T good(void);\nstruct Container { '+kind+' T value; };';
+    const options = {sourceUnitScopes:[{startLine:1,scopeId:0},{startLine:9,scopeId:1}],unitIncludedBy:[new Set([0]),new Set([1])]};
+    const ir = compileParsedHeaderToIr(parseLocalTypesHeader(a+'\n'+b, options));
+    assert.equal(ir.functions.some(x=>x.name==='bad'),false);
+    assert.equal(ir.functions.some(x=>x.name==='good'),true);
+    assert.equal(ir.structLayouts.find(x=>x.name==='Container')?.totalSize,4);
+    const coVisible = compileParsedHeaderToIr(parseLocalTypesHeader(a+'\n'+b));
+    assert.equal(coVisible.functions.some(x=>x.name==='good'),false);
+  }
+});
+
+
+test('PR #9993 direct and aliased equivalent function pointers share a binding', () => {
+  const options={sourceUnitScopes:[{startLine:1,scopeId:0},{startLine:2,scopeId:1},{startLine:3,scopeId:2}],unitIncludedBy:[new Set([0,2]),new Set([1,2]),new Set([2])]};
+  for(const [alias,expected] of [
+    ['typedef void (*H)(long); typedef H CB;', ['use','get']],
+    ['typedef void (*H)(int); typedef H CB;', []],
+    ['typedef int (*H)(long); typedef H CB;', []],
+    ['typedef void (*H)(long); typedef H *CB;', []],
+    ['typedef void (*H)(long,...); typedef H CB;', []],
+  ]) {
+    for(const reverse of [false,true]) {
+      const headers=['typedef void (*CB)(long);',alias];
+      if(reverse) headers.reverse();
+      const ir=compileParsedHeaderToIr(parseLocalTypesHeader([...headers,'void use(CB c); CB get(void);'].join('\n'),options));
+      assert.deepEqual(ir.functions.map(f=>f.name),expected);
+    }
+  }
+});
+test('PR #9993 shared enum TID retains omissions in either unit order', () => {
+  const options={sourceUnitScopes:[{startLine:1,scopeId:0},{startLine:2,scopeId:1},{startLine:3,scopeId:2}],unitIncludedBy:[new Set([0]),new Set([1]),new Set([2])]};
+  for(const reverse of [false,true]) {
+    const headers=['enum E { K=7 };','enum E { U=EXTERNAL_BASE, K=7 };','enum E { U=EXTERNAL_BASE, V=EXTERNAL_BASE, K=7 };'];
+    if(reverse) headers.reverse();
+    const ir=compileParsedHeaderToIr(parseLocalTypesHeader(headers.join('\n'),options));
+    const enums=ir.enums.filter(e=>e.name==='E');
+    assert.equal(enums.length,1);
+    assert.deepEqual(enums[0].items,[{name:'K',value:7}]);
+    assert.deepEqual([...enums[0].omittedItems].sort(),['U','V']);
+  }
+});
