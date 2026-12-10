@@ -807,7 +807,10 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
   const info = sections.debug_info;
   const diagnostics = [];
   const dies = new Map();
-  if (!(info instanceof Uint8Array)) return { dies, units: [], diagnostics: ['missing .debug_info'], complete: false, cancelled: false };
+  if (!(info instanceof Uint8Array)) {
+    const reason = info == null ? 'missing .debug_info' : 'invalid .debug_info buffer';
+    return { dies, units: [], diagnostics: [reason], complete: false, cancelled: false };
+  }
   const resolvedEndian = resolveDebugEndian(endian);
   if (resolvedEndian == null) return { dies, units: [], diagnostics: ['debug image byte order unavailable'], complete: false, cancelled: false };
   const littleEndian = resolvedEndian === 'little';
