@@ -408,6 +408,43 @@ int main() {
     decompile_check(words, "reject_v8_keep_lo64_neon_fcvtn_128bit_in", false, nullptr, nullptr, &protos);
   }
 
+  // 14c. Positive: 128-bit LDR Q8 across BL (CLOBBER_KEEP_LO64) used ONLY in low 64 bits
+  //      (scalar FADD D0, D8, D1 or widening FCVTL V0.2D, V8.2S) must decompile cleanly;
+  //      negative control: FCVTL2 V0.2D, V8.4S reads upper 64 bits and must fail closed.
+  {
+    SsaCallProtoLookup protos{};
+    protos.resolve = resolve_void_noargs_proto;
+    const uint32_t pos_scalar[] = {
+        0x3DC00008u,  // ldr q8, [x0]
+        kBl_0x1000,   // bl (preserves low 64 bits of v8, clobbers high 64 bits)
+        0x1E682900u,  // fadd d0, d8, d8
+        kRet,
+    };
+    decompile_check(pos_scalar, "v8_keep_lo64_qload_scalar_fadd_d", true,
+                    "double v8_keep_lo64_qload_scalar_fadd_d(", nullptr, &protos);
+
+    const uint32_t pos_fcvtl[] = {
+        0xAA0003F3u,  // mov x19, x0
+        0x3DC00028u,  // ldr q8, [x1]
+        kBl_0x1000,   // bl
+        0x0E617900u,  // fcvtl v0.2d, v8.2s (reads ONLY low 64 bits of v8)
+        0x3D800260u,  // str q0, [x19]
+        kRet,
+    };
+    decompile_check(pos_fcvtl, "v8_keep_lo64_qload_fcvtl", true,
+                    "__hex_neon_fp_unop", nullptr, &protos);
+
+    const uint32_t neg_fcvtl2[] = {
+        0xAA0003F3u,  // mov x19, x0
+        0x3DC00028u,  // ldr q8, [x1]
+        kBl_0x1000,   // bl
+        0x4E617900u,  // fcvtl2 v0.2d, v8.4s (reads HIGH 64 bits of v8 -> clobbered!)
+        0x3D800260u,  // str q0, [x19]
+        kRet,
+    };
+    decompile_check(neg_fcvtl2, "reject_v8_keep_lo64_qload_fcvtl2", false, nullptr, nullptr, &protos);
+  }
+
   // 15. Positive: 64-bit NEON result (FMUL V0.2S) passed as unprototyped call arg.
   //     The function returns the constant 0 rather than forwarding the call:
   //     a forwarded result of a call given an FP/SIMD argument is ambiguous

@@ -1704,11 +1704,22 @@ struct LoweringCtx {
         ++*unknown_arg_count;
       }
       auto guessed_arg = [&](uint32_t id) {
-        const uint32_t resolved = follow_copies(insts, inst_count, id);
+        uint32_t resolved = follow_copies(insts, inst_count, id);
         if (!self_call && resolved < inst_count && insts[resolved].reg_class == REG_CLASS_VEC &&
             vec128_wide && vec128_wide[resolved] != 0u) {
+          uint32_t base = resolved;
+          for (uint32_t hops = 0u; hops < inst_count && base < inst_count; ++hops) {
+            base = follow_copies(insts, inst_count, base);
+            if (base >= inst_count || insts[base].op != OP_CALL_CLOBBER ||
+                insts[base].subop != CLOBBER_KEEP_LO64 || !keep_lo64_resolved ||
+                keep_lo64_resolved[base] == 0u || insts[base].src1 == kNoVal ||
+                insts[base].src1 >= inst_count) {
+              break;
+            }
+            base = insts[base].src1;
+          }
           if ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u &&
-              insts[resolved].width == 128u) {
+              insts[base].width == 128u) {
             // The argument remains inferred, but its register bank and full
             // payload are proven by the SSA candidate. Preserve the V-register
             // ABI rather than passing unsigned __int128 in an X-register pair.
@@ -1716,10 +1727,10 @@ struct LoweringCtx {
             return builder->make_bit_cast(vty, vec_u128_operand(id, ins.pc, ins.block, depth + 1u),
                                           ins.pc, ins.block);
           }
-          if (insts[resolved].op == OP_NEON_INTRINSIC &&
-              is_lowered_neon_value_subop(insts[resolved].subop) &&
-              insts[resolved].width > 0u && insts[resolved].width <= 64u) {
-            const uint8_t fb = (insts[resolved].width == 32u) ? 32u : 64u;
+          if (insts[base].op == OP_NEON_INTRINSIC &&
+              is_lowered_neon_value_subop(insts[base].subop) &&
+              insts[base].width > 0u && insts[base].width <= 64u) {
+            const uint8_t fb = (insts[base].width == 32u) ? 32u : 64u;
             return vec128_extract_scalar_fp(id, fb, ins.pc, ins.block, depth);
           }
         }
@@ -5198,7 +5209,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         case IR_NEON_FCMGT: case IR_NEON_FCMGE: case IR_NEON_FACGT:
         case IR_NEON_FACGE: case IR_NEON_FMLA: case IR_NEON_FMLS:
           return (u.width > 0u && u.width <= 64u &&
-                  (u.vec_arrangement == ARR_2S || u.vec_arrangement == ARR_NONE))
+                  (u.vec_arrangement == ARR_2S || u.vec_arrangement == ARR_1D ||
+                   u.vec_arrangement == ARR_NONE))
                      ? 7u
                      : 0u;
         case IR_NEON_FP_UNOP: {
@@ -5206,8 +5218,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           if (uop == SIMD_FP_FCVTN || uop == SIMD_FP_FCVTN2 || uop == SIMD_FP_FCVTL2) {
             return 0u;
           }
+          if (uop == SIMD_FP_FCVTL) {
+            // FCVTL widens low 64 bits (2s->2d or 4h->4s), never reading bits 64..127.
+            return 1u;
+          }
           const uint8_t arr = static_cast<uint8_t>((u.imm >> 8u) & 0xFFu);
-          return (u.width > 0u && u.width <= 64u && (arr == ARR_2S || arr == ARR_NONE)) ? 3u : 0u;
+          return (u.width > 0u && u.width <= 64u &&
+                  (arr == ARR_2S || arr == ARR_1D || arr == ARR_NONE))
+                     ? 3u
+                     : 0u;
         }
         case IR_NEON_UADDLV:
         case IR_NEON_ADDV:
@@ -5248,6 +5267,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           const uint32_t esize = static_cast<uint32_t>((u.imm >> 16u) & 0xFFu);
           const uint32_t src_lane = static_cast<uint32_t>((u.imm >> 8u) & 0xFFu);
           return (esize != 0u && (src_lane + 1u) * esize <= 64u) ? 2u : 0u;
+        }
+        case IR_NEON_ST_LANE: {
+          const uint32_t lane = static_cast<uint32_t>(u.imm & 0xFFu);
+          const uint32_t esize_bytes = 1u << static_cast<uint32_t>((u.imm >> 8u) & 3u);
+          return ((lane + 1u) * esize_bytes <= 8u) ? 2u : 0u;
+        }
+        case IR_NEON_ST_STRUCT_REG: {
+          // Low bit of imm selects 16B (1) vs 8B (0); 8B stores read only bits 0..63 of src1.
+          return ((u.imm & 1u) == 0u) ? 2u : 0u;
         }
         default:
           return 0u;
@@ -5621,22 +5649,19 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if (ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_KEEP_LO64 &&
           keep_lo64_resolved[i] != 0u) {
         const uint32_t s = follow_copies(input.insts, inst_count, ins.src1);
-        // A resolved clobber of a promoted clobber carries the same low half
-        // across the next call (PR #10016 review thread 4838360556:
-        // `fadd v8.2s, ...; bl; bl; fmul v0.4s, v1.4s, v8.s[0]` was rejected
-        // because only the first clobber was promoted; regression
-        // test_arm64_vec128_neon_movi_native case 12b).
-        const bool promoted_lo64_chain =
-            s < inst_count && vec128_wide[s] != 0u && input.insts[s].dead == 0u &&
-            input.insts[s].op == OP_CALL_CLOBBER && input.insts[s].subop == CLOBBER_KEEP_LO64 &&
-            keep_lo64_resolved[s] != 0u;
-        if (is_narrow_neon_val(s) || promoted_lo64_chain) {
+        // keep_lo64_resolved[i] is proven by the backward fixed-point can_be_lo64
+        // pass: every reachable consumer of i reads only bits 0..63 (which AAPCS64
+        // preserves across calls for v8..v15). Promote i to vec128_wide whenever
+        // its preserved source s is already vec128_wide (64-bit or 128-bit) so
+        // downstream low-64 consumers extract cleanly without tripping check_use(s).
+        if (s < inst_count && vec128_wide[s] != 0u) {
           vec128_wide[i] = 1u;
           changed = true;
         }
-      } else if (ins.op == OP_COPY && ins.width == 128u) {
+      } else if (ins.op == OP_COPY && (ins.width == 128u || ins.width == 64u)) {
         const uint32_t s = follow_copies(input.insts, inst_count, ins.src0);
-        if (s < inst_count && vec128_wide[s]) {
+        if (s < inst_count && vec128_wide[s] &&
+            (ins.width == 128u || is_narrow_neon_val(s))) {
           vec128_wide[i] = 1u;
           changed = true;
         }
@@ -5780,7 +5805,18 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if (id >= inst_count || vec128_wide[id] == 0u ||
           input.insts[id].reg_class != REG_CLASS_VEC) return false;
       if ((u.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u) return true;
-      return is_narrow_neon_val(id);
+      uint32_t base = id;
+      for (uint32_t hops = 0u; hops < inst_count && base < inst_count; ++hops) {
+        base = follow_copies(input.insts, inst_count, base);
+        if (base >= inst_count || input.insts[base].op != OP_CALL_CLOBBER ||
+            input.insts[base].subop != CLOBBER_KEEP_LO64 ||
+            keep_lo64_resolved[base] == 0u || input.insts[base].src1 == kNoVal ||
+            input.insts[base].src1 >= inst_count) {
+          break;
+        }
+        base = input.insts[base].src1;
+      }
+      return is_narrow_neon_val(base);
     };
     const bool indirect = u.op == OP_ICALL || (u.op == OP_TAILCALL && u.subop == 1u);
     if (indirect || !proven_guessed_q_arg(u.src0)) check_use(u.src0);
@@ -5866,7 +5902,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               scalar_vec_phi_bitcopy_ok = false;
               break;
             }
-            if (is_narrow_neon_val(arm)) {
+            const bool resolved_lo64_arm =
+                input.insts[arm].op == OP_CALL_CLOBBER &&
+                input.insts[arm].subop == CLOBBER_KEEP_LO64 &&
+                keep_lo64_resolved[arm] != 0u;
+            if (is_narrow_neon_val(arm) || (vec128_wide[arm] != 0u && resolved_lo64_arm)) {
               has_narrow_arm = true;
               // Significant bits of the arm: UADDLV/ADDV write one zero-extended
               // element (2*esize / esize bits) and clear the rest of the
@@ -5874,7 +5914,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               // (PR #10016 corpus idx 2581/2625: `cnt v0.8b; uaddlv h0, v0.8b`
               // joined into a float PHI was falsely rejected; regression
               // test_ir_c_backend_native test_narrow_vec_phi_reduce_arm_fits_carrier).
-              uint32_t arm_bits = input.insts[arm].width;
+              // For a resolved CLOBBER_KEEP_LO64 arm, can_be_lo64 already proved
+              // every consumer reads at most 64 bits.
+              uint32_t arm_bits = resolved_lo64_arm ? 64u : input.insts[arm].width;
               const IrInst& aw = input.insts[arm];
               if (aw.op == OP_NEON_INTRINSIC &&
                   (aw.subop == IR_NEON_UADDLV || aw.subop == IR_NEON_ADDV)) {
