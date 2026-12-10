@@ -455,6 +455,8 @@ test('toolchain snapshot fallback is bounded, explicit snapshots stay strict, an
       ' invalid) echo "signature verification failed"; exit 1;;',
       ' both) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; exit 100;;',
       ' mixed) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; echo "Hash Sum mismatch"; exit 100;;',
+      ' mixed404) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/other.deb  404 Not Found"; exit 100;;',
+      ' unsigned503) if [[ $(wc -l < "$CALLS") == 1 ]]; then echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/dists/noble/InRelease  503 Service Unavailable"; printf "E: The repository \\047https://snapshot.ubuntu.com/ubuntu/%s noble InRelease\\047 is not signed.\\n" "$2"; exit 100; fi;;',
       ' wrong) printf "snapshot=20000101T000000Z\\n" > "$1/image-lock.txt"; exit 0;;',
       'esac',
       'printf "snapshot=%s\\n" "$2" > "$1/image-lock.txt"',
@@ -465,6 +467,8 @@ test('toolchain snapshot fallback is bounded, explicit snapshots stay strict, an
       ['signature','invalid','',1,false],
       ['both-down','both','',2,false],
       ['integrity','mixed','',1,false],
+      ['mixed-http','mixed404','',1,false],
+      ['unsigned-index-fetch','unsigned503','',2,true],
       ['wrong-lock','wrong','',1,false],
       ['explicit','transient','20261208T000000Z',1,false],
     ]) {
