@@ -257,10 +257,11 @@ function parameterClass(param) {
   const homogeneousOffsetsMatch = !homogeneous || !!homogeneousElementBytes
     && leafMembers.every((member, index) => member.byteOffset === index * homogeneousElementBytes);
   const nestedHvaInvalid = nestedHvaLayoutInvalid(layoutEvidence, hva, elementBits);
-  const nestedVectorLeafInvalid = !!layoutEvidence && layoutEvidence.members.some(member => nestedMemberTreeSome(member, nestedVectorLeafNode));
+  const nestedLayout = !!layoutEvidence && layoutEvidence.members.some(member => nestedMemberTreeSome(member, () => true));
+  const nestedVectorLeafInvalid = nestedLayout && layoutEvidence.members.some(member => nestedVectorLeafNode(member) || nestedMemberTreeSome(member, nestedVectorLeafNode));
   const homogeneousLayoutProven = !homogeneous
     || (!!layoutEvidence && members >= 1 && members <= 4 && elementBits > 0 && homogeneousSizeMatches
-      && homogeneousMembersMatch && homogeneousBytesMatch && homogeneousOffsetsMatch && (!hfa || (!layoutEvidence.members.some(member => memberTreeFpWidthMismatch(member, 64)) && !layoutEvidence.members.some(member => memberTreeExplicitNonFp(member)) && !nestedVectorLeafInvalid)) && !nestedHvaInvalid && (!complex || (complexLayoutMatches(type,layoutEvidence,64) && !(hfaMeta.present && hfaMeta.value===false) && !hva))
+      && homogeneousMembersMatch && homogeneousBytesMatch && homogeneousOffsetsMatch && (!nestedLayout || layoutEvidence.bytes === members * homogeneousElementBytes) && (!hfa || (!layoutEvidence.members.some(member => memberTreeFpWidthMismatch(member, 64)) && !layoutEvidence.members.some(member => memberTreeExplicitNonFp(member)) && !nestedVectorLeafInvalid)) && !nestedHvaInvalid && (!complex || (complexLayoutMatches(type,layoutEvidence,64) && !(hfaMeta.present && hfaMeta.value===false) && !hva))
       && hfaMeta.value !== null && hvaMeta.value !== null
       && !(hfaMeta.value === true && hvaMeta.value === true));
   const aggregateLayoutProven = !aggregateMetadataInvalid && (!aggregate || !!layoutEvidence);
@@ -300,7 +301,7 @@ function parameterClass(param) {
       ?? (homogeneous && elementBits > 0 ? Math.ceil(elementBits / 8) : null),
     appleLongDouble,
     appleLongDoubleWidthConflict:appleLongDouble && explicitTotalBitsProven && bits !== 64,
-    bits, bytes, alignmentBytes, explicitAlignmentBytes, signed,
+    bits, bytes, declaredBits, explicitTotalBitsProven, alignmentBytes, explicitAlignmentBytes, signed,
   };
 }
 
@@ -365,6 +366,16 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
         partial:true, possible:true, mustUse:false, exact:false, certainty:'unknown',
         reason:'preceding-argument-layout-not-proven',
       });
+      continue;
+    }
+    if (!c.homogeneous && !c.aggregate && !c.appleLongDouble && c.explicitTotalBitsProven
+      && c.declaredBits > 64 && c.declaredBits !== 128) {
+      aggregatePartial = true;
+      allocationUncertain = true;
+      const exceeds128 = !c.pointer && !c.vector && c.declaredBits > 128;
+      arguments_.push({ index, location:'unknown', abiClass:'scalar-layout-unproven',
+        bits:c.declaredBits, partial:true, possible:true, mustUse:false, exact:false, certainty:'unknown',
+        reason:exceeds128 ? 'darwin-arm64-scalar-width-exceeds-128' : 'scalar-width-size-not-proven' });
       continue;
     }
     if (c.appleLongDoubleWidthConflict) {
