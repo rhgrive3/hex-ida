@@ -81,7 +81,7 @@ const cases=[
 ["HFA contradictory named",{type:"struct Complex",hfa:true,members:gp},[]],
 ["unknown bare",{type:"Complex"},[]],["unknown namespace",{type:"ns::Complex"},[]],["unknown template",{type:"std::complex<double>"},[]],["unknown tag",{type:"struct Complex"},[]],
 ["real standard",{type:"double _Complex"},["v0","v1"]],["real GNU",{type:"__complex__ double"},["v0","v1"]],["real GNU short",{type:"__complex double"},["v0","v1"]],["real legacy",{type:"complex double"},["v0","v1"]],["real hint",{type:"double",abiClass:"complex"},["v0","v1"]],
-["bad width",{type:"double _Complex",bits:64,bytes:8},[]],
+["bad HVA hint",{type:"double _Complex",abiClass:"hva"},[]],["bad width",{type:"double _Complex",bits:64,bytes:8},[]],
 ["bad GNU integer",{type:"__complex__ int",members:gp},[]],
 ["pointer",{type:"struct Complex *",bits:64,bytes:8},["x0"]],
 ["contradictory class hint",{type:"struct Complex",abiClass:"complex",members:gp},[]],
@@ -103,7 +103,7 @@ for(const [name,p,expected] of cases){
  const arg={...common,...p};
  verify(name+" AAPCS argument",classifyAAPCS64Arguments({callPrototype:{args:[arg]}}).arguments[0],expected);
  verify(name+" Darwin argument",classifyDarwinArm64Arguments({callPrototype:{args:[arg]}}).arguments[0],expected);
- if(!p.members&&!["pointer","unknown tag","unknown namespace"].includes(name))continue;
+ if(!p.members&&!["pointer","unknown tag","unknown namespace","real standard","real GNU","real GNU short","real legacy","real hint","bad width","bad HVA hint"].includes(name))continue;
  const {type,abiClass,bits,bytes,...other}=arg;const proto={...other,returnType:type,returnClass:abiClass,returnBits:bits,bytes,returnsValue:true};
  verify(name+" AAPCS call return",classifyAAPCS64CallReturn({callPrototype:proto}),expected);
  verify(name+" AAPCS function return",classifyAAPCS64FunctionReturn({functionPrototype:proto}),expected);
@@ -142,9 +142,36 @@ for(const [label,bits,base,fn,ret,fr] of [
  const bytes=bits/8,alignment=bytes/2,elementBits=bits/2,type="long double _Complex",members=[m(base,0,elementBits),m(base,1,elementBits)];
  for(const t of [type,"__complex__ long double"]){
   verify(label+" "+t+" arg",fn({callPrototype:{args:[{type:t,bits,bytes,alignment}]}}).arguments[0],["v0","v1"]);
-  const proto={returnType:t,returnBits:bits,bytes,alignment,members,returnsValue:true};
+  const bareProto={returnType:t,returnBits:bits,bytes,alignment,returnsValue:true};
+  verify(label+" "+t+" layout-less call return",ret({callPrototype:bareProto}),["v0","v1"]);
+  verify(label+" "+t+" layout-less function return",fr({functionPrototype:bareProto}),["v0","v1"]);
+  const proto={...bareProto,members};
   verify(label+" "+t+" call return",ret({callPrototype:proto}),["v0","v1"]);
   verify(label+" "+t+" function return",fr({functionPrototype:proto}),["v0","v1"]);
+ }
+}
+// #10047: a union occupies its storage once, and only homogeneous
+// alternatives may contribute FP lanes. The following argument must not
+// be displaced by the union's alternative count.
+{
+ const u=(types)=>({type:"union U",bits:64,bytes:8,alignment:8,byteOffset:0,members:types.map(t=>m(t,0))});
+ const s=(types,tag,hfa=false)=>({type:"struct S",bits:128,bytes:16,alignment:8,...(hfa?{hfa:true}:{aggregate:true}),members:[u(types),m(tag,1)]});
+ const next={type:"uint64_t",bits:64,bytes:8};
+ for(const [label,fn] of [["AAPCS",classifyAAPCS64Arguments],["Darwin",classifyDarwinArm64Arguments]]){
+  const a=fn({callPrototype:{args:[s(["uint64_t","double"],"uint64_t"),next]}}).arguments;
+  verify(label+" mixed nested union",a[0],["x0","x1"]);
+  verify(label+" after mixed nested union",a[1],["x2"]);
+  verify(label+" homogeneous nested union",fn({callPrototype:{args:[s(["double","double"],"double",true)]}}).arguments[0],["v0","v1"]);
+  verify(label+" mixed union is not HFA",fn({callPrototype:{args:[s(["uint64_t","double"],"double",true)]}}).arguments[0],[]);
+  const bad=s(["uint64_t","double"],"uint64_t");
+  bad.members[0]={...bad.members[0],type:"struct U"};
+  verify(label+" overlapping struct still invalid",fn({callPrototype:{args:[bad]}}).arguments[0],[]);
+  const mixed=leafParam([innerD([leafD(),leafD(1)],0),m("float32x2_t",2)],192);
+  verify(label+" direct vector sibling is not HFA",fn({callPrototype:{args:[mixed]}}).arguments[0],[]);
+  const padded={...leafParam([innerD([leafD()],0),innerD([leafD(),leafD(1)],8)],192),bytes:32,alignment:16,padding:[{byteOffset:24,bytes:8}]};
+  const spill=fn({callPrototype:{args:[...Array(8).fill({type:"double",bits:64,bytes:8}),padded,{type:"double",bits:64,bytes:8}]}}).arguments;
+  verify(label+" padded nested HFA is not exact",spill[8],[]);
+  verify(label+" following position not invented",spill[9],[]);
  }
 }
 console.log("JS ABI "+passed+"/"+total+" PASS");
