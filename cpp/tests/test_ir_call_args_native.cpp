@@ -1046,6 +1046,10 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
   };
 
   // L-after: [sp, #0] reloaded by caller after bl -> safe.
+  // PR #10016 review 047a99d6 / 4867976228: full x0..x7 prefix with ordinary
+  // store at [sp, #0] and post-call reload (no SP escape) MUST fail closed
+  // without a prototype because an opaque callee may read/modify its incoming
+  // stack-argument slot; a known 8-arg non-variadic prototype resolves cleanly.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),
@@ -1058,8 +1062,35 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 15u, "l_after_caller");
-    CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+    const IrV2Result res = decompile_words(prog, 15u, "l_after_caller", HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
+
+    TypeDesc args[8];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 8u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = prog;
+    in.word_count = 15u;
+    in.base_addr = kBase;
+    in.name = "l_after_caller_proto";
+    in.name_len = 20u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.callee_name = fixed_callee_name;
+    IrV2Result pres{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &pres) == HEX_OK);
+    CHECK(pres.validate.ok && pres.validate.unknown_arg_count == 0u);
   }
 
   // The pointer at x7 does not prove that the same bytes are absent

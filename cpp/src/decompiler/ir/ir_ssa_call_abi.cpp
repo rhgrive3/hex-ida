@@ -82,17 +82,6 @@ uint32_t upper_bound_sp_lo(const Entry* arr, uint32_t n, int64_t key_lo) {
   return lo;
 }
 
-template <typename Entry>
-uint32_t lower_bound_sp_lo(const Entry* arr, uint32_t n, int64_t key_lo) {
-  uint32_t lo = 0u, hi = n;
-  while (lo < hi) {
-    const uint32_t mid = lo + ((hi - lo) >> 1u);
-    if (arr[mid].lo < key_lo) lo = mid + 1u;
-    else hi = mid;
-  }
-  return lo;
-}
-
 uint32_t lower_bound_sp_lo_hi(const SpLoadEntry* arr, uint32_t n, int64_t key_lo, int64_t key_hi) {
   uint32_t lo = 0u, hi = n;
   while (lo < hi) {
@@ -203,7 +192,6 @@ struct CallAbiScratch {
   WalkScratch walk;
   CleanWalkScratch clean_walk;
   SpLoadEntry* sp_loads = nullptr;
-  int64_t* sp_loads_prefix_max_hi = nullptr;
   uint32_t num_sp_loads = 0u;
   SpStoreEntry* sp_stores = nullptr;
   int64_t* sp_stores_prefix_max_hi = nullptr;
@@ -351,11 +339,10 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   }
 
   out->sp_loads = arena.alloc<SpLoadEntry>(load_cnt > 0u ? load_cnt : 1u);
-  out->sp_loads_prefix_max_hi = arena.alloc<int64_t>(load_cnt > 0u ? load_cnt : 1u);
   out->sp_stores = arena.alloc<SpStoreEntry>(store_cnt > 0u ? store_cnt : 1u);
   out->sp_stores_prefix_max_hi = arena.alloc<int64_t>(store_cnt > 0u ? store_cnt : 1u);
   out->frame_record_stores = arena.alloc<uint32_t>(frame_store_cnt > 0u ? frame_store_cnt : 1u);
-  if (!out->sp_loads || !out->sp_loads_prefix_max_hi || !out->sp_stores ||
+  if (!out->sp_loads || !out->sp_stores ||
       !out->sp_stores_prefix_max_hi || !out->frame_record_stores) {
     return false;
   }
@@ -402,12 +389,6 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   }
 
   sort_sp_entries(out->sp_loads, out->num_sp_loads);
-  for (uint32_t i = 0u; i < out->num_sp_loads; ++i) {
-    const int64_t hi = out->sp_loads[i].hi;
-    out->sp_loads_prefix_max_hi[i] =
-        (i == 0u || hi > out->sp_loads_prefix_max_hi[i - 1u]) ? hi
-                                                              : out->sp_loads_prefix_max_hi[i - 1u];
-  }
 
   sort_sp_entries(out->sp_stores, out->num_sp_stores);
   for (uint32_t i = 0u; i < out->num_sp_stores; ++i) {
@@ -1056,7 +1037,6 @@ bool memory_store_may_reach_indexed(const SsaFunction& fn, uint32_t start_tok, u
 // observable stack argument is absent.
 bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst_id,
                                         const SsaCallRegSnapshot* snap, bool check_all_stores,
-                                        bool possible_bank_overflow,
                                         hex::abi::Arm64AbiVariant variant,
                                         CallAbiScratch& scratch) {
   const uint32_t ni = fn.num_insts;
@@ -1156,23 +1136,14 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       call.op != OP_TAILCALL && scratch.can_reach_return &&
       call.block < fn.num_blocks && scratch.can_reach_return[call.block] == 0u;
 
-  // PR #10016 review 4849534573 & 047a99d6-40d7-48e4-b923-00bb77e62b51 (HeyDeer):
-  // When any GP argument (x0..x7, or x8 sret) passes an SP-derived pointer to an
-  // unprototyped call that can still take stack arguments (either Darwin anonymous
-  // varargs regardless of GP register count, or AAPCS64 bank overflow including
-  // forwarded incoming x1..x7), the callee may consume a stack arg at [sp, #0..]
-  // and overwrite the same slot through that pointer; a post-call reload then
-  // observes the callee's output, NOT proof of caller-locality. Never gate this
-  // guard on explicit written GP count. Regression: test_ir_ssa_call_abi_native.cpp.
-  bool call_escapes_sp_arg = false;
-  for (uint32_t r = 0u; r < 9u && r < kCallSnapGpRegs; ++r) {
-    const uint32_t gv = snap->gp[r];
-    if (gv == kNoVal || gv >= ni) continue;
-    if (scratch.sp_table.is_derived(gv)) {
-      call_escapes_sp_arg = true;
-      break;
-    }
-  }
+  // PR #10016 review 047a99d6-40d7-48e4-b923-00bb77e62b51 (HeyDeer / rhgrive3):
+  // Ordinary (!saved_value) stack stores at [sp, #0..] before an unprototyped
+  // call where stack arguments are possible (Darwin anonymous varargs or AAPCS64
+  // possible bank overflow) CANNOT be proved caller-local from a post-call reload
+  // alone (with or without an escaping SP pointer), because an opaque callee may
+  // read and/or modify its own incoming stack-argument storage. Only saved
+  // callee-saved register spill/restores (`saved_value`) use the exact reload
+  // check below. Regression: test_ir_ssa_call_abi_native.cpp.
 
   const uint32_t st = scratch.ms.next_stamp();
   uint32_t np = 0u;
@@ -1253,27 +1224,21 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                     (entry_lo == snap_sp_off + off) && (entry_hi == snap_sp_off + end);
                 const bool has_no_other_killer =
                     (scratch.store_no_other_killer && scratch.store_no_other_killer[id] != 0u);
-                // A pointer argument may alias an outgoing stack argument at
-                // the same address. Without a prototype it is not proof of locality.
-                // (L-after): caller reloads overlapping bytes after the call cleanly.
-                // PR #10016 review 4849534573 residual guard: for ordinary (!saved_value)
-                // stores, require full-slot reload coverage AND no SP-derived GP pointer
-                // escaping to this call (prevents 1-stack-arg x0=sp alias and 1-byte
-                // partial reload from falsely clearing unprototyped_stack_args_unknown).
-                // Regression: test_ir_ssa_call_abi_native.cpp.
+                // Only saved callee-saved register spills (`saved_value`) may use
+                // an exact restore-shaped post-call reload into the same saved
+                // register. Ordinary (!saved_value) stores cannot be proved
+                // caller-local by a post-call reload: an opaque callee may read
+                // or overwrite its own incoming stack-argument slot (PR #10016
+                // review 047a99d6 / 4867976228).
                 auto check_reload_entry = [&](const SpLoadEntry& rd) -> bool {
                   if (scratch.work) ++scratch.work->reload_candidates;
+                  if (!saved_value) return false;
                   if (rd.hi <= entry_lo || rd.lo >= entry_hi) return false;
-                  if (!saved_value) {
-                    if (call_escapes_sp_arg) return false;
-                    if (rd.lo > entry_lo || rd.hi < entry_hi) return false;
-                  }
                   // A saved value needs an exact restore-shaped reload of the
                   // slot, not the frame record or a wider/narrower read.
-                  if (saved_value &&
-                      (saved_slot == kNoVal || rd.lo != entry_lo || rd.hi != entry_hi ||
-                       (fn.insts[rd.inst_id].mem_flags & IR_MEM_FRAME_RECORD) != 0u ||
-                       sp_load_dest_slot(fn, rd) != saved_slot)) {
+                  if (saved_slot == kNoVal || rd.lo != entry_lo || rd.hi != entry_hi ||
+                      (fn.insts[rd.inst_id].mem_flags & IR_MEM_FRAME_RECORD) != 0u ||
+                      sp_load_dest_slot(fn, rd) != saved_slot) {
                     return false;
                   }
                   const int64_t ov_lo = (rd.lo > entry_lo) ? rd.lo : entry_lo;
@@ -1295,42 +1260,24 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                          may_reach_entry_sp(r_ins.mem_token, call_inst_id, ov_lo, ov_hi, sole_ov);
                 };
 
-                if (!proven_local && scratch.num_sp_loads > 0u) {
-                  if (saved_value) {
-                    if (saved_slot != kNoVal) {
-                      uint32_t li = (scratch.store_load_hint && scratch.store_load_hint[id] != kNoVal)
-                                        ? scratch.store_load_hint[id]
-                                        : lower_bound_sp_lo_hi(scratch.sp_loads,
-                                                               scratch.num_sp_loads, entry_lo,
-                                                               entry_hi);
-                      if (scratch.store_load_hint && scratch.store_load_hint[id] == kNoVal) {
-                        scratch.store_load_hint[id] = li;
-                      }
-                      while (li < scratch.num_sp_loads &&
-                             scratch.sp_loads[li].lo == entry_lo &&
-                             scratch.sp_loads[li].hi == entry_hi) {
-                        if (check_reload_entry(scratch.sp_loads[li])) {
-                          proven_local = true;
-                          break;
-                        }
-                        ++li;
-                      }
+                if (!proven_local && saved_value && saved_slot != kNoVal &&
+                    scratch.num_sp_loads > 0u) {
+                  uint32_t li = (scratch.store_load_hint && scratch.store_load_hint[id] != kNoVal)
+                                    ? scratch.store_load_hint[id]
+                                    : lower_bound_sp_lo_hi(scratch.sp_loads,
+                                                           scratch.num_sp_loads, entry_lo,
+                                                           entry_hi);
+                  if (scratch.store_load_hint && scratch.store_load_hint[id] == kNoVal) {
+                    scratch.store_load_hint[id] = li;
+                  }
+                  while (li < scratch.num_sp_loads &&
+                         scratch.sp_loads[li].lo == entry_lo &&
+                         scratch.sp_loads[li].hi == entry_hi) {
+                    if (check_reload_entry(scratch.sp_loads[li])) {
+                      proven_local = true;
+                      break;
                     }
-                  } else {
-                    uint32_t end_idx =
-                        (scratch.store_load_hint && scratch.store_load_hint[id] != kNoVal)
-                            ? scratch.store_load_hint[id]
-                            : lower_bound_sp_lo(scratch.sp_loads, scratch.num_sp_loads, entry_hi);
-                    if (scratch.store_load_hint && scratch.store_load_hint[id] == kNoVal) {
-                      scratch.store_load_hint[id] = end_idx;
-                    }
-                    for (uint32_t li = end_idx; li > 0u; --li) {
-                      if (scratch.sp_loads_prefix_max_hi[li - 1u] <= entry_lo) break;
-                      if (check_reload_entry(scratch.sp_loads[li - 1u])) {
-                        proven_local = true;
-                        break;
-                      }
-                    }
+                    ++li;
                   }
                 }
                 // A reload on another (warm) path does not prove that this
@@ -1338,9 +1285,11 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
               }
             }
             // Only stores proven to be callee-saved spills (filtered out by
-            // is_stack_store) or proven caller-local by a post-call reload
-            // may be excluded. Zero-initialization paired with passing a stack
-            // pointer does NOT rule out stack/variadic arguments (e.g. Darwin
+            // is_stack_store) or callee-saved register saves (`saved_value`)
+            // with an exact restore-shaped post-call reload may be excluded.
+            // Zero-initialization paired with passing a stack pointer (or any
+            // ordinary post-call reload) does NOT rule out stack/variadic
+            // arguments (e.g. Darwin
             // `str xzr, [sp]; mov x0, sp; bl consume`), and unwritten
             // [sp, #0..7] does NOT rule out padded stack arguments.
             if (!proven_local) {
@@ -2299,8 +2248,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           !proven_zero_stack_self_call &&
           (((has_saved_stack_store || has_stack_store) && check_all_stores) ||
            darwin_cold_has_sp_store) &&
-          unknown_stack_args_may_read_store(fn, i, snap, check_all_stores,
-                                            possible_bank_overflow, variant, scratch);
+          unknown_stack_args_may_read_store(fn, i, snap, check_all_stores, variant, scratch);
       continue;
     }
 

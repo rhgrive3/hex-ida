@@ -1089,6 +1089,29 @@ static void build_unproto(Built& b, const uint32_t* words, uint32_t n, bool opti
   CHECK(materialize_ssa_call_sites(b.fn, variant, nullptr, b.site_arena, &b.table) == HEX_OK);
 }
 
+static bool resolve_fixed(void* user, uint64_t /*target*/, uint32_t /*call_inst_id*/,
+                          CallPrototype* out) {
+  if (!user || !out) return false;
+  *out = *static_cast<const CallPrototype*>(user);
+  return true;
+}
+
+static void build_with_proto(Built& b, const uint32_t* words, uint32_t n,
+                             Arm64AbiVariant variant, const SsaCallProtoLookup* lookup) {
+  b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  b.site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  b.fn = SsaFunction{};
+  SsaBuildOptions opts{};
+  opts.run_optimize = true;
+  opts.preserve_unprototyped_call_args = true;
+  opts.darwin_abi = (variant == Arm64AbiVariant::DARWIN_ARM64 ||
+                     variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+  opts.is_swift_abi = (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+  CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, words, n, kBase, &opts, &b.fn) == HEX_OK);
+  b.table = SsaCallAbiTable{};
+  CHECK(materialize_ssa_call_sites(b.fn, variant, lookup, b.site_arena, &b.table) == HEX_OK);
+}
+
 static uint32_t count_mem_flags_at_pc(const SsaFunction& fn, IrOp op, uint32_t word_idx, uint8_t mask,
                                       bool allow_dead = false) {
   const uint64_t pc = pc_of(word_idx);
@@ -1461,22 +1484,41 @@ static void test_darwin_opaque_sparse_vararg_stack_store() {
 }
 
 static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
-  // 1. L-after: full x0..x7 prefix, local at [sp, #0] stored before call and reloaded after call -> safe!
+  // 1. PR #10016 review 047a99d6 / 4867976228: full x0..x7 prefix with ordinary
+  //    store at [sp, #0] and post-call reload (NO SP pointer escape!) MUST fail
+  //    closed without a prototype because an opaque callee may read/modify its
+  //    incoming stack-argument slot; a known 8-arg non-variadic prototype proves
+  //    zero stack arguments.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),         // 0
         enc_movz(8u, 77u),       // 1
-        enc_str_x_sp(8u, 0u),    // 2: local at [sp, #0]
+        enc_str_x_sp(8u, 0u),    // 2: [sp, #0]
         enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
         enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
         enc_bl(16),              // 11
-        enc_ldr_x_sp(0u, 0u),    // 12: reload after call -> L-after!
+        enc_ldr_x_sp(0u, 0u),    // 12: post-call reload does NOT rule out stack arg
         enc_add_sp(16u),         // 13
         enc_ret(),               // 14
     };
     Built b;
     build_unproto(b, prog, 15u, true);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+
+    TypeDesc args[8];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 8u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    Built bp;
+    build_with_proto(bp, prog, 15u, Arm64AbiVariant::AAPCS64, &lookup);
+    CHECK(bp.table.count == 1u && !bp.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 2. An opaque call can consume the same bytes both via x7 and on the stack.
@@ -5553,7 +5595,10 @@ static void test_track_b_f02_f03_f04_regressions() {
     CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
-  // F-02 Positive: ordinary store at [sp, #8] reloaded live after the call (L-after) -> safe!
+  // F-02 Negative (PR #10016 review 047a99d6 / 4867976228): ordinary store at
+  // [sp, #8] reloaded after an unprototyped bank-full call MUST fail closed
+  // (opaque callee may read/modify incoming stack arg); known 8-arg non-variadic
+  // prototype resolves cleanly.
   {
     const uint32_t prog[] = {
         enc_sub_sp(32u),
@@ -5562,13 +5607,28 @@ static void test_track_b_f02_f03_f04_regressions() {
         enc_movz(9u, 99u),
         enc_str_x_sp(9u, 8u),
         enc_bl(16),
-        enc_ldr_x_sp(0u, 8u),  // live reload after call -> L-after
+        enc_ldr_x_sp(0u, 8u),
         enc_add_sp(32u),
         enc_ret(),
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+
+    TypeDesc args[8];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 8u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    Built bp;
+    build_with_proto(bp, prog, sizeof(prog) / sizeof(prog[0]), Arm64AbiVariant::AAPCS64, &lookup);
+    CHECK(bp.table.count == 1u && !bp.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // F-03 Negative: Darwin cold noreturn call with stp x29, x30, [sp, #0] (even when
@@ -5920,26 +5980,29 @@ static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
   auto build_512_prog = [&](uint32_t* prog, bool omit_one_reload) -> uint32_t {
     uint32_t w = 0u;
     prog[w++] = 0xD14007FFu;       // sub sp, sp, #4096 (1 << 12)
-    prog[w++] = enc_movz(9u, 42u); // movz x9, #42
+    // Save callee-saved x19 with a non-spill entry use so IR_MEM_CALLEE_SPILL
+    // is withheld and all 512 slots exercise the saved_value reload proof path.
     for (uint32_t i = 0u; i < kSlots; ++i) {
-      prog[w++] = enc_str_x_sp(9u, i * 8u);
+      prog[w++] = enc_str_x_sp(19u, i * 8u);
     }
+    prog[w++] = 0xF9400269u;       // ldr x9, [x19] (non-spill entry use of x19)
     for (uint32_t c = 0u; c < kCalls; ++c) {
       prog[w++] = enc_bl(4096);
     }
     for (uint32_t i = 0u; i < kSlots; ++i) {
       if (omit_one_reload && i == 256u) continue;
-      prog[w++] = enc_ldr_x_sp(10u, i * 8u);
-      prog[w++] = 0x8B0A0000u;     // add x0, x0, x10 (keeps reload live)
+      prog[w++] = enc_ldr_x_sp(19u, i * 8u);
+      prog[w++] = 0x8B130000u;     // add x0, x0, x19 (keeps restore live)
     }
+    prog[w++] = 0x8B090000u;       // add x0, x0, x9 (keeps x9 live)
     prog[w++] = 0x914007FFu;       // add sp, sp, #4096 (1 << 12)
     prog[w++] = enc_ret();
     return w;
   };
 
-  // 1. Performance + positive soundness: 512 slot stores + 512 calls + 512 reloads.
+  // 1. Performance + positive soundness: 512 saved-reg slot stores + 512 calls + 512 reloads.
   {
-    static uint32_t prog[4u + kSlots + kCalls + 2u * kSlots];
+    static uint32_t prog[6u + kSlots + kCalls + 2u * kSlots];
     const uint32_t nw = build_512_prog(prog, false);
     hex::Arena ssa_arena, site_arena;
     ssa_arena.init_fixed(perf_ssa_buf, sizeof(perf_ssa_buf));
@@ -5985,7 +6048,7 @@ static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
   // 2. Soundness negative on 512-slot workload: omitting 1 reload (slot 256)
   //    MUST fail closed for all 512 calls.
   {
-    static uint32_t prog[4u + kSlots + kCalls + 2u * kSlots];
+    static uint32_t prog[6u + kSlots + kCalls + 2u * kSlots];
     const uint32_t nw = build_512_prog(prog, true);
     hex::Arena ssa_arena, site_arena;
     ssa_arena.init_fixed(perf_ssa_buf, sizeof(perf_ssa_buf));
@@ -6005,22 +6068,24 @@ static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
   }
 
   // 3. Soundness negative for killer-store indexing & chain compression:
-  //    store1 [sp,#16] -> call1 -> store2 [sp,#16] (kills store1) -> call2 -> ldr [sp,#16].
-  //    The post-call2 reload proves store2 local for call2, and store2 kills store1
-  //    before call2, so call2 is safe; but store2 also blocks the reload from reading
-  //    call1's memory, so call1 MUST remain fail-closed!
+  //    store1 [sp,#16] (saved x19) -> call1 -> store2 [sp,#16] (kills store1) ->
+  //    call2 -> ldr x19, [sp,#16]. The post-call2 restore proves store2 local for
+  //    call2, and store2 kills store1 before call2, so call2 is safe; but store2
+  //    also blocks the restore from reading call1's memory, so call1 MUST remain
+  //    fail-closed!
   {
     const uint32_t prog[] = {
         enc_sub_sp(32u),           // 0: sub sp, sp, #32
-        enc_movz(9u, 11u),         // 1: movz x9, #11
-        enc_str_x_sp(9u, 16u),     // 2: str x9, [sp, #16]  (store1)
+        0xF9400269u,               // 1: ldr x9, [x19] (non-spill entry use of x19)
+        enc_str_x_sp(19u, 16u),    // 2: str x19, [sp, #16] (store1)
         enc_bl(64),                // 3: bl call1
-        enc_movz(11u, 22u),        // 4: movz x11, #22
-        enc_str_x_sp(11u, 16u),    // 5: str x11, [sp, #16] (store2, kills store1)
-        enc_bl(80),                // 6: bl call2
-        enc_ldr_x_sp(0u, 16u),     // 7: ldr x0, [sp, #16]  (reloads store2 after call2)
-        enc_add_sp(32u),           // 8: add sp, sp, #32
-        enc_ret(),                 // 9: ret
+        enc_str_x_sp(19u, 16u),    // 4: str x19, [sp, #16] (store2, kills store1)
+        enc_bl(80),                // 5: bl call2
+        enc_ldr_x_sp(19u, 16u),    // 6: ldr x19, [sp, #16] (restores x19 after call2)
+        0x8B130000u,               // 7: add x0, x0, x19
+        0x8B090000u,               // 8: add x0, x0, x9
+        enc_add_sp(32u),           // 9: add sp, sp, #32
+        enc_ret(),                 // 10: ret
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
@@ -6206,25 +6271,41 @@ static void test_pr10016_c1_recovery_and_soundness_controls() {
     }
   }
 
-  // Positive Control (AAPCS64 & DARWIN_ARM64): zero-initialized local slot
-  // reloaded in full after a non-escaping call is proven caller-local on both ABIs.
+  // Original out-parameter fixture (`str xzr, [sp, #0]; mov x0, sp; bl init_local; ldr x0, [sp, #0]`):
+  // PR #10016 review 047a99d6 / 4867976228:
+  // (a) With a KNOWN non-variadic prototype `void init_local(uint64_t *p)`,
+  //     the call provably takes zero stack arguments and decompiles E2E on both ABIs.
+  // (b) Without a prototype, the exact same bytes MUST fail closed on AAPCS64,
+  //     DARWIN_ARM64, and DARWIN_SWIFT_ARM64 (an opaque callee may consume [sp, #0]
+  //     as a stack/variadic argument and/or overwrite it via x0).
   {
     const uint32_t prog[] = {
         enc_sub_sp(32u),                    // 0: sub sp, sp, #32
         enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
         enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
         enc_str_x_sp(31u, 0u),              // 3: str xzr, [sp, #0]
-        enc_movz(0u, 1u),                   // 4: mov x0, #1 (no SP pointer escape!)
-        enc_bl(64),                         // 5: bl helper
-        enc_ldr_x_sp(0u, 0u),               // 6: ldr x0, [sp, #0] (full-slot reload!)
+        enc_add_x_sp(0u, 0u),               // 4: mov x0, sp (original x0=sp out-param!)
+        enc_bl(64),                         // 5: bl init_local
+        enc_ldr_x_sp(0u, 0u),               // 6: ldr x0, [sp, #0]
         enc_ldp_x_off(29u, 30u, 31u, 16),   // 7: ldp x29, x30, [sp, #16]
         enc_add_sp(32u),                    // 8: add sp, sp, #32
         enc_ret(),                          // 9: ret
     };
+    // (a) Known non-variadic prototype positive (preserves original x0=sp out-param!)
+    TypeDesc arg0 = t_int("uint64_t", 64u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = &arg0;
+    proto.arg_count = 1u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
     for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
-      Built b;
-      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
-      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+      Built bp;
+      build_with_proto(bp, prog, sizeof(prog) / sizeof(prog[0]), variant, &lookup);
+      CHECK(bp.table.count == 1u && !bp.table.sites[0].unprototyped_stack_args_unknown);
       hex::Arena out_arena, scratch_arena;
       static uint8_t pos2_out[2u * 1024u * 1024u];
       static uint8_t pos2_scr[4u * 1024u * 1024u];
@@ -6234,11 +6315,45 @@ static void test_pr10016_c1_recovery_and_soundness_controls() {
       in.words = prog;
       in.word_count = sizeof(prog) / sizeof(prog[0]);
       in.base_addr = kBase;
-      in.name = "pos_reloaded_zero_local";
-      in.name_len = 23u;
+      in.name = "pos_reloaded_zero_local_proto";
+      in.name_len = 29u;
       in.abi_variant = variant;
+      in.protos = &lookup;
       IrV2Result res{};
       CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    }
+    // (b) Unprototyped negative on the exact same x0=sp bytes
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // Negative Control (PR #10016 review 047a99d6 / 4867976228 — NO SP escape!):
+  // `[sp] = 99; mov x0, #1; bl opaque; ldr x0, [sp]` has NO escaping SP pointer,
+  // yet a full post-call reload still cannot prove caller-locality because an
+  // opaque callee may read or modify its own incoming stack-argument slot.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_movz(9u, 99u),                  // 3: mov x9, #99
+        enc_str_x_sp(9u, 0u),               // 4: str x9, [sp, #0]
+        enc_movz(0u, 1u),                   // 5: mov x0, #1 (NO SP escape!)
+        enc_bl(64),                         // 6: bl opaque
+        enc_ldr_x_sp(0u, 0u),               // 7: ldr x0, [sp, #0] (full-slot reload)
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 8: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 9: add sp, sp, #32
+        enc_ret(),                          // 10: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
     }
   }
 
