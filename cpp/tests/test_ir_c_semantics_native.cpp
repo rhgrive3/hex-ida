@@ -1578,6 +1578,51 @@ int main(void) {
     rmdir(b3dir);
   }
 
+  // Batch 4b independent semantic audit regression (HEX-AUD-022):
+  // Escaped stack frame SP negative offset must normalize to stack_frame + (frame_size - abs_off)
+  // rather than `stack_frame + 32 + 0xFFFFFFFFFFFFFFE0` (pointer-overflow UB under UBSan).
+  {
+    static const uint32_t aud022_sp_neg_words[] = {
+        0xD10083FFu, 0xB90003E0u, 0xB90007E1u, 0x8B226BE8u, 0xB9400100u, 0x910083FFu, 0xD65F03C0u};
+
+    char b4dir[] = "./.hex-ir-aud-b4-XXXXXX";
+    if (!mkdtemp(b4dir)) return 1;
+    const std::string b4c = std::string(b4dir) + "/b4.c";
+    const std::string b4bin = std::string(b4dir) + "/run";
+    const std::string aud022_code = decompile(aud022_sp_neg_words, "aud022_sp_neg");
+    if (aud022_code.find("0xFFFFFFFFFFFFFFE0") != std::string::npos) {
+      std::fprintf(stderr, "Batch 4b regression: pointer-overflow SP literal still emitted:\n%s\n", aud022_code.c_str());
+      return 1;
+    }
+    {
+      std::ofstream f(b4c);
+      f << "#include <assert.h>\n#include <stdint.h>\n"
+        << aud022_code << "\n"
+        << "int main(void) {\n"
+        << "  assert(aud022_sp_neg(111u, 222u, 0ULL) == 111u);\n"
+        << "  assert(aud022_sp_neg(111u, 222u, 1ULL) == 222u);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    char opt0[] = "-O0";
+    char opt2[] = "-O2";
+    char ubsan[] = "-fsanitize=undefined";
+    char ubsan_halt[] = "-fno-sanitize-recover=undefined";
+    char* opts_list[] = {opt0, opt2};
+    for (char* opt_flag : opts_list) {
+      char* b4_compile[] = {cc, std, opt_flag, ubsan, ubsan_halt, strict, strict_ptr, strict_decl, out,
+                            const_cast<char*>(b4bin.c_str()), const_cast<char*>(b4c.c_str()), nullptr};
+      char* b4_run[] = {const_cast<char*>(b4bin.c_str()), nullptr};
+      if (!launch(cc, b4_compile) || !launch(b4_run[0], b4_run)) {
+        std::fprintf(stderr, "Batch 4b audit regression failed at %s (see %s)\n", opt_flag, b4c.c_str());
+        return 1;
+      }
+    }
+    unlink(b4c.c_str());
+    unlink(b4bin.c_str());
+    rmdir(b4dir);
+  }
+
   std::puts("test_ir_c_semantics_native: carry, word wrap, 32-byte Q effects, FP constant, FP register-bit branch, and bitfield merge PASS");
   return 0;
 }

@@ -636,6 +636,59 @@ struct LoweringCtx {
     return nullptr;
   }
 
+  // HEX-AUD-022: Shared UB-free SP constant-offset materializer used by both
+  // SP PHIs and SP-class OP_ADD/OP_SUB so negative frame deltas emit
+  // `stack_frame + (frame_size - abs_off)` (or `in_sp - abs_off`) instead of
+  // `stack_frame + N + 0xFFFFFFFFFFFFFFE0` (C pointer-overflow UB).
+  // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 4b aud022_sp_neg).
+  CExpr* build_sp_const_expr(int64_t off, uint64_t addr, uint32_t blk) const {
+    if (frame_size != 0u) {
+      const CType u8_ptr = CType::ptr_to(CType::u(8u));
+      CExpr* base = builder->make_var(hex::StringView("stack_frame", 11u), u8_ptr, addr, blk);
+      if (off >= 0LL) {
+        const uint64_t uoff = static_cast<uint64_t>(off);
+        if (uoff <= UINT64_MAX - frame_size) {
+          CExpr* sz = builder->make_const_int(frame_size + uoff, CType::u(64u), false, false, addr, blk);
+          return builder->make_binary(CBIN_ADD, base, sz, u8_ptr, addr, blk);
+        }
+        CExpr* end_ptr = builder->make_binary(
+            CBIN_ADD, base, builder->make_const_int(frame_size, CType::u(64u), false, false, addr, blk),
+            u8_ptr, addr, blk);
+        return builder->make_binary(
+            CBIN_ADD, end_ptr, builder->make_const_int(uoff, CType::u(64u), false, false, addr, blk),
+            u8_ptr, addr, blk);
+      }
+      const uint64_t abs_off = 0ULL - static_cast<uint64_t>(off);
+      if (abs_off <= frame_size) {
+        const uint64_t disp = frame_size - abs_off;
+        if (disp == 0ULL) return base;
+        CExpr* sz = builder->make_const_int(disp, CType::u(64u), false, false, addr, blk);
+        return builder->make_binary(CBIN_ADD, base, sz, u8_ptr, addr, blk);
+      }
+      CExpr* end_ptr = builder->make_binary(
+          CBIN_ADD, base, builder->make_const_int(frame_size, CType::u(64u), false, false, addr, blk),
+          u8_ptr, addr, blk);
+      return builder->make_binary(
+          CBIN_SUB, end_ptr, builder->make_const_int(abs_off, CType::u(64u), false, false, addr, blk),
+          u8_ptr, addr, blk);
+    } else if (!promote_sp && entry_sp_id != kNoVal) {
+      CExpr* sp_base = make_var_for_inst(entry_sp_id, addr, blk);
+      if (off == 0LL) return sp_base;
+      const CType sp_ty = sp_base ? sp_base->type : CType::u(64u);
+      const bool is_ptr = sp_base && (sp_ty.ptr_depth > 0u || sp_ty.kind == CTYPE_PTR);
+      const CType arith_ty = is_ptr ? CType::ptr_to(CType::u(8u)) : sp_ty;
+      CExpr* arith_base = is_ptr ? required_cast(arith_ty, sp_base, addr, blk) : sp_base;
+      if (off > 0LL) {
+        CExpr* delta = builder->make_const_int(static_cast<uint64_t>(off), CType::u(64u), false, false, addr, blk);
+        return builder->make_binary(CBIN_ADD, arith_base, delta, arith_ty, addr, blk);
+      }
+      const uint64_t abs_off = 0ULL - static_cast<uint64_t>(off);
+      CExpr* delta = builder->make_const_int(abs_off, CType::u(64u), false, false, addr, blk);
+      return builder->make_binary(CBIN_SUB, arith_base, delta, arith_ty, addr, blk);
+    }
+    return nullptr;
+  }
+
   CExpr* make_var_for_inst(uint32_t idx, uint64_t addr, uint32_t blk) const {
     if (idx == kNoVal || idx >= inst_count) {
       return builder->make_const_int(0ULL, CType::u(64u), false, false, addr, blk);
@@ -648,50 +701,8 @@ struct LoweringCtx {
     }
     if (insts[idx].op == OP_PHI && insts[idx].reg_class == REG_CLASS_SP &&
         has_sp_off && has_sp_off[idx] != 0u) {
-      const int64_t off = sp_off ? sp_off[idx] : 0LL;
-      if (frame_size != 0u) {
-        const CType u8_ptr = CType::ptr_to(CType::u(8u));
-        CExpr* base = builder->make_var(hex::StringView("stack_frame", 11u), u8_ptr, addr, blk);
-        if (off >= 0LL) {
-          const uint64_t uoff = static_cast<uint64_t>(off);
-          if (uoff <= UINT64_MAX - frame_size) {
-            CExpr* sz = builder->make_const_int(frame_size + uoff, CType::u(64u), false, false, addr, blk);
-            return builder->make_binary(CBIN_ADD, base, sz, u8_ptr, addr, blk);
-          }
-          CExpr* end_ptr = builder->make_binary(
-              CBIN_ADD, base, builder->make_const_int(frame_size, CType::u(64u), false, false, addr, blk),
-              u8_ptr, addr, blk);
-          return builder->make_binary(
-              CBIN_ADD, end_ptr, builder->make_const_int(uoff, CType::u(64u), false, false, addr, blk),
-              u8_ptr, addr, blk);
-        }
-        const uint64_t abs_off = 0ULL - static_cast<uint64_t>(off);
-        if (abs_off <= frame_size) {
-          const uint64_t disp = frame_size - abs_off;
-          if (disp == 0ULL) return base;
-          CExpr* sz = builder->make_const_int(disp, CType::u(64u), false, false, addr, blk);
-          return builder->make_binary(CBIN_ADD, base, sz, u8_ptr, addr, blk);
-        }
-        CExpr* end_ptr = builder->make_binary(
-            CBIN_ADD, base, builder->make_const_int(frame_size, CType::u(64u), false, false, addr, blk),
-            u8_ptr, addr, blk);
-        return builder->make_binary(
-            CBIN_SUB, end_ptr, builder->make_const_int(abs_off, CType::u(64u), false, false, addr, blk),
-            u8_ptr, addr, blk);
-      } else if (!promote_sp && entry_sp_id != kNoVal) {
-        CExpr* sp_base = make_var_for_inst(entry_sp_id, addr, blk);
-        if (off == 0LL) return sp_base;
-        const CType sp_ty = sp_base ? sp_base->type : CType::u(64u);
-        const bool is_ptr = sp_base && (sp_ty.ptr_depth > 0u || sp_ty.kind == CTYPE_PTR);
-        const CType arith_ty = is_ptr ? CType::ptr_to(CType::u(8u)) : sp_ty;
-        CExpr* arith_base = is_ptr ? required_cast(arith_ty, sp_base, addr, blk) : sp_base;
-        if (off > 0LL) {
-          CExpr* delta = builder->make_const_int(static_cast<uint64_t>(off), CType::u(64u), false, false, addr, blk);
-          return builder->make_binary(CBIN_ADD, arith_base, delta, arith_ty, addr, blk);
-        }
-        const uint64_t abs_off = 0ULL - static_cast<uint64_t>(off);
-        CExpr* delta = builder->make_const_int(abs_off, CType::u(64u), false, false, addr, blk);
-        return builder->make_binary(CBIN_SUB, arith_base, delta, arith_ty, addr, blk);
+      if (CExpr* sp_e = build_sp_const_expr(sp_off ? sp_off[idx] : 0LL, addr, blk)) {
+        return sp_e;
       }
     }
     const CType upg_ty = upgraded_var_types ? upgraded_var_types->get(idx) : CType::unknown();
@@ -2374,6 +2385,14 @@ struct LoweringCtx {
       case OP_AND:
       case OP_OR:
       case OP_XOR: {
+        // HEX-AUD-022: Materialize constant-offset SP arithmetic directly from
+        // stack_frame/in_sp so negative SP deltas never emit pointer-overflow UB.
+        if ((ins.op == OP_ADD || ins.op == OP_SUB) && ins.reg_class == REG_CLASS_SP &&
+            has_sp_off && has_sp_off[idx] != 0u) {
+          if (CExpr* sp_e = build_sp_const_expr(sp_off ? sp_off[idx] : 0LL, pc, blk)) {
+            return sp_e;
+          }
+        }
         const auto op = ins.op == OP_ADD ? CBIN_ADD : ins.op == OP_SUB ? CBIN_SUB :
                         ins.op == OP_MUL ? CBIN_MUL : ins.op == OP_AND ? CBIN_BIT_AND :
                         ins.op == OP_OR ? CBIN_BIT_OR : CBIN_BIT_XOR;
