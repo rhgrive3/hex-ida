@@ -133,7 +133,7 @@ function parameterAbiClass(param, options = {}) {
     const proven = elem > 0 && widths.length + sizes.length > 0
       && widths.every(v => v === width) && sizes.every(v => v === width / 8)
       && alignment !== null && (alignment === undefined || alignment === elem / 8)
-      && !Object.hasOwn(param,'hfa') && !Object.hasOwn(param,'hva')
+      && !Object.hasOwn(param,'hfa') && !Object.hasOwn(param,'hva') && !cls.includes('hva')
       && !Object.hasOwn(param,'members') && !Object.hasOwn(param,'elements')
       && !Object.hasOwn(param,'count') && !Object.hasOwn(param,'elementBits')
       && !Object.hasOwn(param,'memberBits');
@@ -200,12 +200,13 @@ function parameterAbiClass(param, options = {}) {
   const homogeneousSizeMatches = !homogeneous || !explicitTotalBitsProven
     || (members >= 1 && elementBits > 0 && explicitBits === members * elementBits);
   const nestedHvaInvalid = nestedHvaLayoutInvalid(layoutEvidence, hva, elementBits);
-  const nestedVectorLeafInvalid = !!layoutEvidence && layoutEvidence.members.some(member => nestedMemberTreeSome(member, nestedVectorLeafNode));
+  const nestedLayout = !!layoutEvidence && layoutEvidence.members.some(member => nestedMemberTreeSome(member, () => true));
+  const nestedVectorLeafInvalid = nestedLayout && layoutEvidence.members.some(member => nestedVectorLeafNode(member) || nestedMemberTreeSome(member, nestedVectorLeafNode));
   const homogeneousLayoutProven = !homogeneous && !aggregateMetadataInvalid
     || (!!layoutEvidence && members >= 1 && members <= 4 && elementBits >= 8
       && Number.isSafeInteger(elementBits) && Number.isSafeInteger(homogeneousElementBytes)
       && homogeneousSizeMatches && homogeneousMembersMatch && homogeneousBytesMatch
-      && homogeneousOffsetsMatch && (!hfa || (!layoutEvidence.members.some(member => memberTreeFpWidthMismatch(member, options?.longDoubleBits===64?64:128)) && !layoutEvidence.members.some(member => memberTreeExplicitNonFp(member)) && !nestedVectorLeafInvalid)) && !nestedHvaInvalid && (!complex || (complexLayoutMatches(type,layoutEvidence,options?.longDoubleBits===64?64:128) && !(hfaMeta.present && hfaMeta.value===false) && !hva)) && hfaMeta.value !== null && hvaMeta.value !== null
+      && homogeneousOffsetsMatch && (!nestedLayout || layoutEvidence.bytes === members * homogeneousElementBytes) && (!hfa || (!layoutEvidence.members.some(member => memberTreeFpWidthMismatch(member, options?.longDoubleBits===64?64:128)) && !layoutEvidence.members.some(member => memberTreeExplicitNonFp(member)) && !nestedVectorLeafInvalid)) && !nestedHvaInvalid && (!complex || (complexLayoutMatches(type,layoutEvidence,options?.longDoubleBits===64?64:128) && !(hfaMeta.present && hfaMeta.value===false) && !hva)) && hfaMeta.value !== null && hvaMeta.value !== null
       && !(hfaMeta.value === true && hvaMeta.value === true));
   // A plain aggregate has no ABI placement until its logical size is proven.
   // Do not let the scalar fallback below turn an un-sized struct/union into a
@@ -541,7 +542,7 @@ function explicitReturnBitsOf(...values) {
   return Number.isSafeInteger(bits) && bits > 0 ? bits : null;
 }
 
-function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, complexType = null, longDoubleBits = 128, namedComplex = false) {
+function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, complexType = null, longDoubleBits = 128) {
   const returnAggregate = nestedRecord(proto?.returnAggregate) ? proto.returnAggregate : null;
   const hfaMeta = aggregateBoolean(proto, 'hfa');
   const hvaMeta = aggregateBoolean(proto, 'hva');
@@ -589,7 +590,7 @@ function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, co
     || leafMembers.some((member, index) => member.bits !== elementBits
       || member.bytes !== elementBytes || member.byteOffset !== index * elementBytes)
     || bytes !== elementBytes * members
-    || (kind === 'hfa' && (layoutEvidence.members.some(member => memberTreeFpWidthMismatch(member, longDoubleBits)) || layoutEvidence.members.some(member => memberTreeExplicitNonFp(member)) || layoutEvidence.members.some(member => nestedMemberTreeSome(member, nestedVectorLeafNode))))
+    || (kind === 'hfa' && (layoutEvidence.members.some(member => memberTreeFpWidthMismatch(member, longDoubleBits)) || layoutEvidence.members.some(member => memberTreeExplicitNonFp(member)) || (layoutEvidence.members.some(member => nestedMemberTreeSome(member, () => true)) && layoutEvidence.members.some(member => nestedVectorLeafNode(member) || nestedMemberTreeSome(member, nestedVectorLeafNode)))))
     || (kind === 'hva' && nestedHvaLayoutInvalid(layoutEvidence, true, elementBits))
     || hfaMeta.value === null || hvaMeta.value === null
     || (hfaMeta.value === true && hvaMeta.value === true))) return { invalid:true };
@@ -623,6 +624,36 @@ function homogeneousReturnPieces(info) {
     pieceIndex:index, order:index, reg:`v${index}`, abiClass:info.kind,
     bits:info.elementBits, bytes:info.bytes / info.members, byteOffset:index * (info.bytes / info.members),
   }));
+}
+
+// Standard C complex returns have a canonical two-FP-component ABI shape
+// even when the producer has no member list. Explicit contradictory evidence
+// must still be rejected; a supplied physical layout takes the normal path.
+function complexReturnWithoutLayout(proto, type, cls, opts, explicitBits) {
+  const longDoubleBits = opts?.longDoubleBits === 64 ? 64 : 128;
+  const elem = ({float:32,double:64,'long double':longDoubleBits})[complexBaseType(type)];
+  const bits = elem * 2;
+  const bytes = bits / 8;
+  const alignment = aggregateAlignmentEvidence(proto);
+  const naturalAlign = elem / 8;
+  const hfa = aggregateBoolean(proto, 'hfa');
+  const hva = aggregateBoolean(proto, 'hva');
+  const widths = [opts?.returnBits, proto?.returnBits, proto?.bits, proto?.sizeBits].filter(v => v !== undefined);
+  const sizes = ['bytes','sizeBytes'].filter(k => Object.hasOwn(proto ?? {},k)).map(k => proto[k]);
+  const metadataInvalid = hfa.value === null || hva.value === null;
+  const alignOk = alignment === undefined || (alignment !== null &&
+    (longDoubleBits === 64 ? alignment >= naturalAlign && bytes % alignment === 0 : alignment === naturalAlign));
+  if (metadataInvalid || !elem || widths.length + sizes.length === 0 ||
+      !widths.every(v => v === bits) || !sizes.every(v => v === bytes) || !alignOk ||
+      (hfa.present && !hfa.value) || hva.value === true || cls.includes('hva') ||
+      ['members','fields','elements','memberCount','count','elementBits','memberBits','returnElementBits','hfaCount','hvaCount'].some(k => Object.hasOwn(proto ?? {},k))) {
+    return { reg:null, regs:[], bits:explicitBits, aggregate:true, partial:true,
+      ...(metadataInvalid ? {abiClass:'aggregate-metadata-unproven'} : {}),
+      reason:metadataInvalid ? 'aapcs64-return-hfa-hva-metadata-invalid' : 'aapcs64-homogeneous-return-layout-not-proven' };
+  }
+  const pieces = homogeneousReturnPieces({kind:'hfa',members:2,elementBits:elem,bytes});
+  return { reg:pieces[0].reg, regs:pieces.map(piece => piece.reg), pieces,
+    bits, bytes, aggregate:true, abiClass:'hfa', members:2, elementBits:elem, homogeneousLayoutProven:true };
 }
 
 function indirectReturnResult(pointerBits = 64) {
@@ -663,6 +694,9 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
     || isComplex
     ||/aggregate|struct|union|record|array|composite/.test(type+' '+cls));
   const explicitReturnBits = explicitReturnBitsOf(proto.returnBits, proto.bits);
+  if (!isPointer && isComplex && !aggregateLayoutDescriptorPresent(proto) && !malformedReturnAggregate && proto?.indirectResult !== true && cls !== 'indirect') {
+    return complexReturnWithoutLayout(proto, type, cls, opts, explicitReturnBits);
+  }
   const aggregateLayout = aggregate ? aggregateReturnLayout(proto, explicitReturnBits) : null;
   if (aggregate && !aggregateLayout) {
     return { reg:null, regs:[], bits:explicitReturnBits, bytes:null, aggregate:true, partial:true,
@@ -699,7 +733,7 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
       reason:'aapcs64-padded-aggregate-return-layout-not-represented' };
   }
   if (returnBits == null) return null;
-  const homogeneous = !isPointer ? homogeneousReturnInfo(proto, cls, returnBits, aggregateLayout, isComplex ? type : null, opts?.longDoubleBits === 64 ? 64 : 128, complexKeyword(type)) : null;
+  const homogeneous = !isPointer ? homogeneousReturnInfo(proto, cls, returnBits, aggregateLayout, isComplex ? type : null, opts?.longDoubleBits === 64 ? 64 : 128) : null;
   if (homogeneous?.metadataInvalid) {
     return { reg:null, regs:[], bits:returnBits, aggregate, partial:true,
       abiClass:'aggregate-metadata-unproven', reason:'aapcs64-return-hfa-hva-metadata-invalid' };
@@ -759,6 +793,9 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
     || isComplex
     ||/aggregate|struct|union|record|array|composite/.test(type+' '+cls));
   const explicitReturnBits = explicitReturnBitsOf(opts?.returnBits, proto?.returnBits, proto?.bits);
+  if (!isPointer && isComplex && !aggregateLayoutDescriptorPresent(proto) && !malformedReturnAggregate && proto?.indirectResult !== true && cls !== 'indirect') {
+    return complexReturnWithoutLayout(proto, type, cls, opts, explicitReturnBits);
+  }
   const aggregateLayout = aggregate ? aggregateReturnLayout(proto, explicitReturnBits) : null;
   if (aggregate && !aggregateLayout) {
     return { reg:null, regs:[], bits:explicitReturnBits, bytes:null, aggregate:true, partial:true,
@@ -792,7 +829,7 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
       reason:'aapcs64-padded-aggregate-return-layout-not-represented' };
   }
   if (returnBits == null) return null;
-  const homogeneous = !isPointer ? homogeneousReturnInfo(proto, cls, returnBits, aggregateLayout, isComplex ? type : null, opts?.longDoubleBits === 64 ? 64 : 128, complexKeyword(type)) : null;
+  const homogeneous = !isPointer ? homogeneousReturnInfo(proto, cls, returnBits, aggregateLayout, isComplex ? type : null, opts?.longDoubleBits === 64 ? 64 : 128) : null;
   if (homogeneous?.metadataInvalid) {
     return { reg:null, regs:[], bits:returnBits, aggregate, partial:true,
       abiClass:'aggregate-metadata-unproven', reason:'aapcs64-return-hfa-hva-metadata-invalid' };
