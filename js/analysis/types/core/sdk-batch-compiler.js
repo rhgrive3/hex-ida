@@ -745,6 +745,13 @@ export async function compileSdkBatch(inputs, {
   const mergedSelectors = new Map();
   const mergedEnums = [];
   const mergedLayouts = [];
+  // PR #9993 PRRT_kwDOTzQT387CHCvw: `enum Mode { M_A = EXTERNAL_BASE, M_B, M_C, M_D = 7 }`
+  // carries omittedItems in IR (5943a44d) but the public batch result dropped them, making
+  // the sparse enum indistinguishable from a complete one. Surface only those enum-omission
+  // diagnostics (never unrelated parse diagnostics, never fail-closed); regression in
+  // tests/c11-header-9993-attribute-enum.test.mjs.
+  const enumOmissionDiagnostics = [];
+  const seenEnumOmissions = new Set();
   let nextLocalTid = TIL_NS.PACK_MIN;
 
   function mergeUnit(irUnit) {
@@ -808,6 +815,18 @@ export async function compileSdkBatch(inputs, {
     }
     for (const e of (irUnit.enums || [])) {
       mergedEnums.push({ ...e, tid: tidMap.get(e.tid) ?? e.tid });
+      if (Array.isArray(e.omittedItems)) {
+        for (const item of e.omittedItems) {
+          const key = `${e.name}.${item}`;
+          if (seenEnumOmissions.has(key)) continue;
+          seenEnumOmissions.add(key);
+          enumOmissionDiagnostics.push({
+            message: `Unresolved enum constant ${key}`,
+            enumName: e.name,
+            item,
+          });
+        }
+      }
     }
     for (const l of (irUnit.structLayouts || [])) {
       mergedLayouts.push({
@@ -959,6 +978,7 @@ export async function compileSdkBatch(inputs, {
     version,
     fileCount: validatedFiles.length,
     cyclesDetected: cycles,
+    diagnostics: enumOmissionDiagnostics,
     packs,
   };
 }

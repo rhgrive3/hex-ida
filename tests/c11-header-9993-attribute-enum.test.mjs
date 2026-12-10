@@ -84,6 +84,44 @@ test('PR #9993 known enum IR carries no omitted items or diagnostics', () => {
   assert.deepEqual(ir.diagnostics, []);
 });
 
+// PR #9993 PRRT_kwDOTzQT387CHCvw (public surface): IR omittedItems must reach
+// compileSdkBatch callers as scoped diagnostics, without changing pack bytes
+// vs the sparse known-enum control, poisoning width/function usability, or
+// flooding unrelated parse diagnostics. No new fail-closed behavior.
+test('PR #9993 public compileSdkBatch surfaces enum omissions without changing pack bytes', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const unknown = await compileSdkBatch(
+    [{ path: 'mode.h', content: 'enum Mode { M_A = EXTERNAL_BASE, M_B, M_C, M_D = 7 }; enum Mode f(enum Mode x);' }],
+    { compress: false },
+  );
+  assert.deepEqual(unknown.diagnostics, [
+    { message: 'Unresolved enum constant Mode.M_A', enumName: 'Mode', item: 'M_A' },
+    { message: 'Unresolved enum constant Mode.M_B', enumName: 'Mode', item: 'M_B' },
+    { message: 'Unresolved enum constant Mode.M_C', enumName: 'Mode', item: 'M_C' },
+  ]);
+  const sparseKnown = await compileSdkBatch(
+    [{ path: 'mode.h', content: 'enum Mode { M_D = 7 }; enum Mode f(enum Mode x);' }],
+    { compress: false },
+  );
+  assert.deepEqual(sparseKnown.diagnostics, []);
+  assert.equal(unknown.packs[0].sha256, sparseKnown.packs[0].sha256);
+  assert.ok(Buffer.from(unknown.packs[0].tilBytes).equals(Buffer.from(sparseKnown.packs[0].tilBytes)));
+  const parsed = parseTil1Buffer(unknown.packs[0].tilBytes);
+  assert.deepEqual(parsed.enums.find(e => e.name === 'Mode').items, [{ name: 'M_D', value: 7 }]);
+  assert.equal(parsed.types.find(t => t.name === 'Mode').bits, 32);
+  assert.deepEqual(parsed.functions.map(fn => fn.name), ['f']);
+});
+test('PR #9993 public compileSdkBatch enum diagnostics exclude unrelated parse diagnostics', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const res = await compileSdkBatch(
+    [{ path: 'mode.h', content: '#pragma pack(BOGUS)\nstruct S { int x; };\nenum Mode { M_A = EXTERNAL_BASE, M_D = 7 };' }],
+    { compress: false },
+  );
+  assert.deepEqual(res.diagnostics.map(d => d.message), ['Unresolved enum constant Mode.M_A']);
+  assert.equal(res.packs.length, 1);
+});
+
 
 test('PR #9993 conditional enum does not publish uncertain implicit values or extents', () => {
   const parsed = parseLocalTypesHeader('enum E { A,\n#ifdef X\n B,\n#endif\n C, D=7, F }; struct S { char a[C]; }; struct K { char a[F]; };');
