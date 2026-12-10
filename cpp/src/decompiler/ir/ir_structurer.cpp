@@ -50,7 +50,11 @@ static bool expr_mentions_var(const CExpr* e, hex::StringView name, uint32_t dep
 }
 
 static bool stmt_has_continue(const CStmt* s, uint32_t depth = 0u) {
-  if (!s || depth > 32u) return false;
+  if (!s) return false;
+  // Reaching the traversal bound is not evidence that a continue is absent.
+  // Body wrappers add AST depth without adding printed C depth. In particular,
+  // the old 32-level cutoff could move a skipped increment into a for header.
+  if (depth >= 256u) return true;
   switch (s->kind) {
     case CSTMT_CONTINUE:
       return true;
@@ -61,6 +65,8 @@ static bool stmt_has_continue(const CStmt* s, uint32_t depth = 0u) {
       return false;
     case CSTMT_IF:
       return stmt_has_continue(s->body, depth + 1u) || stmt_has_continue(s->else_body, depth + 1u);
+    case CSTMT_LABEL:
+      return stmt_has_continue(s->body, depth + 1u);
     case CSTMT_SWITCH:
       for (uint32_t i = 0u; i < s->case_count; ++i) {
         if (stmt_has_continue(s->cases[i].body, depth + 1u)) return true;

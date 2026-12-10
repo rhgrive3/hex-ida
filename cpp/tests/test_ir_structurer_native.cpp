@@ -202,6 +202,51 @@ static void test_for_loop_recovery() {
   assert(contains(pr.text, "sum += i;\n"));
 }
 
+static void test_for_recovery_preserves_deep_continue(bool has_continue, bool labeled) {
+  static uint8_t buf[512 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  CExpr* i = b.make_var("i", CType::i(32u));
+  CExpr* n = b.make_var("n", CType::i(32u));
+  CExpr* cond = b.make_compare(CCMP_LT, i, n);
+  CStmt* init = b.make_assign(i, b.make_const_int(0ULL));
+  CStmt* step = b.make_assign(i, b.make_const_int(1ULL), CASSIGN_ADD);
+  CStmt* nested = has_continue ? b.make_continue() : b.make_expr_stmt(n);
+  if (labeled) {
+    CStmt* label = b.make_label("inner_label");
+    assert(label);
+    label->body = nested;
+    nested = label;
+  } else {
+    // 24 printed ifs plus their body wrappers exceed the old AST depth
+    // bound, but remain comfortably inside the C printer's depth budget.
+    for (uint32_t depth = 0u; depth < 24u; ++depth) {
+      CStmt* body = b.make_block(&nested, 1u);
+      nested = b.make_if(n, body);
+      assert(nested && body);
+    }
+  }
+  CStmt* body_stmts[] = {nested, step};
+  StructurerBlock blocks[4]{};
+  blocks[0] = {0u, 0x4000ULL, 0x4008ULL, &init, 1u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+  blocks[1] = {1u, 0x4010ULL, 0x4010ULL, nullptr, 0u, TERM_COND_FLAG, cond, nullptr, 2, 3, nullptr, 0u, -1};
+  blocks[2] = {2u, 0x4020ULL, 0x4028ULL, body_stmts, 2u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+  blocks[3] = {3u, 0x4030ULL, 0x4034ULL, nullptr, 0u, TERM_RET, nullptr, i, -1, -1, nullptr, 0u, -1};
+  const auto sr = structure_cfg(b, {blocks, 4u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto);
+  const auto pr = print_c_stmt(arena, sr.root_block);
+  assert(pr.ok && !pr.truncated);
+  if (has_continue) {
+    assert(sr.num_for == 0u && sr.num_while == 1u);
+    assert(contains(pr.text, "continue;"));
+    assert(contains(pr.text, "i += 1;"));
+  } else {
+    assert(sr.num_for == 1u && sr.num_while == 0u);
+    assert(contains(pr.text, "for (i = 0; i < n; i += 1)"));
+  }
+}
+
 static void test_switch_case_default() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -680,6 +725,10 @@ int main() {
   test_while_with_break_and_continue();
   test_do_while_loop();
   test_for_loop_recovery();
+  test_for_recovery_preserves_deep_continue(true, false);
+  test_for_recovery_preserves_deep_continue(false, false);
+  test_for_recovery_preserves_deep_continue(true, true);
+  test_for_recovery_preserves_deep_continue(false, true);
   test_switch_case_default();
   test_switch_merge_inside_while_inf(true);
   test_switch_merge_inside_while_inf(false);
