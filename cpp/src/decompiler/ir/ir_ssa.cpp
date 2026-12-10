@@ -5730,7 +5730,8 @@ HexStatus build_arm64_ssa(
                 z32.vec_subview = VEC_SUB_S;
                 z32.subop = FP_MOV_IMM;
                 const uint32_t zid = add_inst(*out, z32);
-                if (zid != kNoVal) rv = zid;
+                if (zid == kNoVal) return HEX_ERR_OOM;
+                rv = zid;
               }
             }
             // Install the return root before SSA optimization/DCE.
