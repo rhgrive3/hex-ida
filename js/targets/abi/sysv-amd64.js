@@ -763,7 +763,10 @@ function classifyReturn(prototype, options = {}) {
   const typeChanged = explicitType && explicitType.toLowerCase() !== normalizedReturnType(prototype, {}).value;
   // Explicitly named built-in types outrank stale prototype bank hints even
   // when the type name matches; opaque typedef names retain their evidence.
-  const explicitBuiltin = explicitType && typeBits(explicitType, 0) > 0;
+  // Width heuristics are not proof that a complete spelling is a builtin.
+  const bareExplicitType = String(explicitType || '').toLowerCase()
+    .replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g, '').replace(/\s+/g, ' ').trim();
+  const explicitBuiltin = /^(?:(?:signed |unsigned )?(?:char|short(?: int)?|int|long(?: int| long(?: int)?)?|__int128(?:_t)?)|u?int(?:8|16|32|64|128)(?:_t)?|[iu](?:8|16|32|64)|bool|_bool|byte|half|fp16|f16|_float16|__fp16|float|double|long double|f32|f64|__m(?:128|256|512)(?:i|d)?|ptr|pointer)$/.test(bareExplicitType);
   const overrideTypeClass = typeChanged || classIsSpecific || explicitBuiltin
     ? [explicitType, explicitClass].filter(Boolean).join(' ').toLowerCase()
     : '';
@@ -777,7 +780,7 @@ function classifyReturn(prototype, options = {}) {
   const previousReturnKind = normalizedReturnType(prototype, {}).value + ' ' + normalizedReturnClass(prototype, {}).value;
   const replacesVector = Boolean(overrideTypeClass) && !vector
     && (prototype.vector === true || /vector|simd|sse|__m(?:128|256|512)/.test(previousReturnKind));
-  const explicitTypeBits = explicitType
+  const explicitTypeBits = explicitType && (explicitBuiltin || isPointerType)
     ? (!isPointerType && /__m512/i.test(explicitType) ? 512
       : !isPointerType && /__m256/i.test(explicitType) ? 256
       : !isPointerType && /__m128/i.test(explicitType) ? 128

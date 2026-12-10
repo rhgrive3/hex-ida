@@ -212,3 +212,15 @@ test('#10045: repeated explicit integer type overrides stale prototype FP/vector
     assert.equal(classify({ callPrototype:alias }, { returnType:'AliasV' }).reg, 'xmm0');
   }
 });
+
+
+test('#10045: qualified vector typedefs retain their independently proven bank and width', () => {
+  for (const classify of [classifySysVAMD64CallReturn, classifyMicrosoftX64CallReturn]) {
+    for (const name of ['project::u32', 'project::uint64_t', 'project::i16']) {
+      const prototype = { returnType:name, returnBits:128, vector:true };
+      const result = classify({ callPrototype:prototype }, { returnType:name });
+      assert.equal(result.reg, 'xmm0');
+      assert.equal(result.bits, 128);
+    }
+  }
+});
