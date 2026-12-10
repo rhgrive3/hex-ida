@@ -1359,6 +1359,73 @@ int main(void) {
     rmdir(mdir);
   }
 
+  // Batch 1 independent semantic audit regressions (HEX-AUD-001/002/003/006/007):
+  // FP non-associativity, NEON FCVTZS trunc-toward-zero, NEON SSHR sign-fill,
+  // NEON 64-bit TBX upper-64 zeroing, and NEON FMAX sNaN quieting.
+  {
+    static const uint32_t aud001_fadd_words[] = {0x1E222821u, 0x1E212800u, 0xD65F03C0u};
+    static const uint32_t aud001_fmul_words[] = {0x1E220821u, 0x1E210800u, 0xD65F03C0u};
+    static const uint32_t aud002_4s_words[]   = {0x4EA1B800u, 0x0E043C00u, 0xD65F03C0u};
+    static const uint32_t aud002_2d_words[]   = {0x4EE1B800u, 0x4E083C00u, 0xD65F03C0u};
+    static const uint32_t aud003_16b_words[]  = {0x4F0F0400u, 0x0E013C00u, 0xD65F03C0u};
+    static const uint32_t aud003_4s_words[]   = {0x4F3C0400u, 0x0E043C00u, 0xD65F03C0u};
+    static const uint32_t aud006_tbx_words[]  = {0x0E021020u, 0x4E183C00u, 0xD65F03C0u};
+    static const uint32_t aud007_fmax_words[] = {0x4E21F400u, 0x0E043C00u, 0xD65F03C0u};
+
+    char b1dir[] = "./.hex-ir-aud-b1-XXXXXX";
+    if (!mkdtemp(b1dir)) return 1;
+    const std::string b1c = std::string(b1dir) + "/b1.c";
+    const std::string b1bin = std::string(b1dir) + "/run";
+    {
+      std::ofstream f(b1c);
+      f << "#include <assert.h>\n#include <stdint.h>\n#include <string.h>\n"
+        << decompile(aud001_fadd_words, "aud001_fadd") << "\n"
+        << decompile(aud001_fmul_words, "aud001_fmul") << "\n"
+        << decompile(aud002_4s_words, "aud002_4s") << "\n"
+        << decompile(aud002_2d_words, "aud002_2d") << "\n"
+        << decompile(aud003_16b_words, "aud003_16b") << "\n"
+        << decompile(aud003_4s_words, "aud003_4s") << "\n"
+        << decompile(aud006_tbx_words, "aud006_tbx") << "\n"
+        << decompile(aud007_fmax_words, "aud007_fmax") << "\n"
+        << "static hex_vec128_t mk_v128(uint64_t lo, uint64_t hi) {\n"
+        << "  unsigned __int128 u = ((unsigned __int128)hi << 64) | lo;\n"
+        << "  hex_vec128_t v; memcpy(&v, &u, 16); return v;\n"
+        << "}\n"
+        << "int main(void) {\n"
+        << "  assert(aud001_fadd(1.0f, 1e20f, -1e20f) == 1.0f);\n"
+        << "  float r_mul = aud001_fmul(1e-30f, 1e30f, 1e30f);\n"
+        << "  uint32_t r_mul_bits = 0; memcpy(&r_mul_bits, &r_mul, 4);\n"
+        << "  assert(r_mul_bits == 0x7F800000u);\n"
+        << "  assert(aud002_4s(mk_v128(0xBFC00000ULL, 0ULL)) == 0xFFFFFFFFu);\n"
+        << "  assert((uint64_t)aud002_2d(mk_v128(0xBFF8000000000000ULL, 0ULL)) == 0xFFFFFFFFFFFFFFFFULL);\n"
+        << "  assert(aud003_16b(mk_v128(0x80ULL, 0ULL)) == 0xC0u);\n"
+        << "  assert(aud003_4s(mk_v128(0x80000000ULL, 0ULL)) == 0xF8000000u);\n"
+        << "  assert((uint64_t)aud006_tbx(mk_v128(0x1122334455667788ULL, 0xDEADBEEFCAFEBABEULL), mk_v128(0, 0), mk_v128(0xFFFFFFFFFFFFFFFFULL, 0)) == 0ULL);\n"
+        << "  assert(aud007_fmax(mk_v128(0x7F800001ULL, 0ULL), mk_v128(0x3F800000ULL, 0ULL)) == 0x7FC00001u);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    char opt0[] = "-O0";
+    char opt2[] = "-O2";
+    char no_fp_c[] = "-ffp-contract=off";
+    char ubsan[] = "-fsanitize=undefined";
+    char ubsan_halt[] = "-fno-sanitize-recover=undefined";
+    char lm[] = "-lm";
+    char* opts_list[] = {opt0, opt2};
+    for (char* opt_flag : opts_list) {
+      char* b1_compile[] = {cc, std, opt_flag, no_fp_c, ubsan, ubsan_halt, strict, strict_ptr, strict_decl, out,
+                            const_cast<char*>(b1bin.c_str()), const_cast<char*>(b1c.c_str()), lm, nullptr};
+      char* b1_run[] = {const_cast<char*>(b1bin.c_str()), nullptr};
+      if (!launch(cc, b1_compile) || !launch(b1_run[0], b1_run)) {
+        std::fprintf(stderr, "Batch 1 audit regressions failed at %s (see %s)\n", opt_flag, b1c.c_str());
+        return 1;
+      }
+    }
+    unlink(b1c.c_str());
+    unlink(b1bin.c_str());
+    rmdir(b1dir);
+  }
+
   std::puts("test_ir_c_semantics_native: carry, word wrap, 32-byte Q effects, FP constant, FP register-bit branch, and bitfield merge PASS");
   return 0;
 }
