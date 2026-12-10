@@ -1390,6 +1390,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   const refContexts=new WeakMap();
   const refBindings=new WeakMap();
   const typedefBindings=[];
+  const enumTypedefBindingsByName = new Map();
   const setRefUnit=(ref,line)=>{
     if(ref&&typeof ref==='object'){
       refUnitIds.set(ref,scopeIdForLine(line||0));
@@ -1875,13 +1876,13 @@ export function parseLocalTypesHeader(source, options = {}) {
       // The context-keyed legacy map collapses identical contexts across
       // files. Use the complete declaration list when source scopes exist.
       const declarations = unitScopes
-        ? typedefBindings.filter(b => b.name === name && defVisibleToUnit(b.unitId, origin))
+        ? (enumTypedefBindingsByName.get(name) ?? []).filter(b => defVisibleToUnit(b.unitId, origin))
           .map(b => [b.context, b])
         : [...history];
       const entries = declarations.map(([ctx, entry]) => ({
         ctxMap: parseContextMap(ctx), type: entry.type, fingerprint: fingerprint(entry.type),
         unitId: entry.unitId ?? scopeIdForLine(entry.line ?? 0),
-        line: entry.line ?? 0, order: order++,
+        line: entry.line ?? 0, order: order++, uncertain: entry.uncertain === true,
       })).sort((a, b) => b.line - a.line || b.order - a.order);
       histories.set(key, entries);
       return entries;
@@ -1891,10 +1892,10 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (cur.kind === 'named') {
         const key = JSON.stringify([origin, cur.name]);
         if (seen.has(key) || seen.size >= maxDepth) return unresolved();
-        if (intrinsicallyUncertainTypedefs.has(cur.name)) return ambiguous();
+        if (!unitScopes && intrinsicallyUncertainTypedefs.has(cur.name)) return ambiguous();
         const nextSeen = new Set(seen).add(key);
         const entries = getHistory(cur.name, origin);
-        if (entries) return resolveBinding(entries, world, nextSeen);
+        if (entries?.length) return resolveBinding(entries, world, nextSeen);
         if (!unitScopes && typedefs.has(cur.name)) return resolveAt(typedefs.get(cur.name), world, nextSeen, origin);
       }
       if (cur.kind !== 'primitive' && cur.kind !== 'named') return unresolved();
@@ -1925,14 +1926,28 @@ export function parseLocalTypesHeader(source, options = {}) {
       // repeating a shared history for each enum definition.
       if (candidates.every(entry => entry.fingerprint === candidates[0].fingerprint)) {
         if (!guaranteed && !contextCoversAllWorlds(candidates.map(entry => entry.ctxMap), world)) return ambiguous();
-        let common = null;
+        if (candidates.some(entry => entry.uncertain)) return ambiguous();
+        // A successful proof in the wider world also holds in each
+        // candidate's narrower active world. Reuse it once per origin.
+        let common = null, wideProof = true;
+        const origins = new Set();
         for (const entry of candidates) {
+          if (origins.has(entry.unitId)) continue;
+          origins.add(entry.unitId);
           const result = resolveAt(entry.type, world, seen, entry.unitId);
-          if (result.status !== 'known') return result;
-          if (common && signature(common) !== signature(result)) return ambiguous();
+          if (result.status !== 'known' || (common && signature(common) !== signature(result))) {
+            wideProof = false;
+            break;
+          }
           common = result;
         }
-        return common ?? ambiguous();
+        if (wideProof && common) return common;
+        // The wider world may contain impossible alias combinations.
+        // Refine to the winning binding's active world below, within
+        // the same bounded split budget as distinct alias spellings.
+        if (candidates.length === 1 && guaranteed) {
+          return resolveAt(candidates[0].type, world, seen, candidates[0].unitId);
+        }
       }
       // Distinct spellings can still denote the same primitive ABI. Split
       // only on an unresolved condition of the latest candidate and resolve
@@ -2721,7 +2736,11 @@ export function parseLocalTypesHeader(source, options = {}) {
             diagnostics.push({line:t.line,message:`Unresolved conditional typedef ${decl.name}`});
           }
           remember(aliasHistory,decl.name,typedefContext,{type:next,line:t.line});
-          typedefBindings.push({name:decl.name,unitId:scopeIdForLine(t.line),context:typedefContext,line:t.line,type:next,uncertain:bindingUncertain});
+          const binding = {name:decl.name,unitId:scopeIdForLine(t.line),context:typedefContext,line:t.line,type:next,uncertain:bindingUncertain};
+          typedefBindings.push(binding);
+          const history = enumTypedefBindingsByName.get(decl.name) ?? [];
+          history.push(binding);
+          enumTypedefBindingsByName.set(decl.name, history);
           enumUnderlyingMemo.clear();
           typedefs.set(decl.name,next);
         }
