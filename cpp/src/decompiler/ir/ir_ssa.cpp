@@ -4766,9 +4766,17 @@ HexStatus build_arm64_ssa(
                 IrInst dup = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
                 dup.reg_class = REG_CLASS_VEC;
                 dup.vec_subview = d.vec_subview;
-                dup.subop = IR_NEON_DUP_SCALAR;
+                // HEX-AUD-013: SQDMULH by element broadcasts vm.Ts[idx] across ALL lanes
+                // (IR_NEON_DUP_ELEM), not lane 0 only (IR_NEON_DUP_SCALAR).
+                // Failing inputs: aud013_sqdmulh_4h lane 1 expected 0x2000 (got 0);
+                // aud013_sqdmulh_4s lane 2 expected 0x20000000 (got 0).
+                // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 3 aud013_*).
+                dup.vec_arrangement = (sz_log2 == 1u) ? (Q ? ARR_8H : ARR_4H)
+                                    : (sz_log2 == 2u) ? (Q ? ARR_4S : ARR_2S)
+                                                      : d.vec_arrangement;
+                dup.subop = IR_NEON_DUP_ELEM;
                 dup.src0 = read_vec(d.rm, end_bit <= 64u ? 64u : 128u);
-                dup.imm = (static_cast<uint64_t>(esize) << 8u) | static_cast<uint64_t>(d.aux2);
+                dup.imm = static_cast<uint64_t>(d.aux2);
                 const uint32_t dup_id = add_inst(*out, dup);
                 if (dup_id == kNoVal) return HEX_ERR_OOM;
                 ins.subop = IR_NEON_TAIL_BINOP;
@@ -5341,7 +5349,15 @@ HexStatus build_arm64_ssa(
         if (aval == pid) continue;
         if (aval == kNoVal || aval >= out->num_insts) { all_compat = false; break; }
         const IrInst& src = out->insts[aval];
-        if (src.op == OP_NEON_INTRINSIC && src.subop == IR_NEON_MOVI && src.imm == 0ULL) {
+        // HEX-AUD-016: Clang emits `movi d0, #0` (lowered to OP_FP_MOV FP_MOV_IMM ARR_1D imm=0)
+        // for both 0.0f and 0.0; treat it as polymorphic zero in FP PHI narrowing.
+        // Failing input: aud016_c21(5, 1.25f) became void instead of returning 6.25f.
+        // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 3 aud016_c21).
+        const bool is_poly_zero =
+            (src.op == OP_NEON_INTRINSIC && src.subop == IR_NEON_MOVI && src.imm == 0ULL) ||
+            (src.op == OP_FP_MOV && src.subop == FP_MOV_IMM && src.imm == 0ULL &&
+             src.vec_arrangement == ARR_1D);
+        if (is_poly_zero) {
           has_movi_zero = true;
           continue;
         }
@@ -5357,7 +5373,11 @@ HexStatus build_arm64_ssa(
         PhiArg& pa = out->phi_args[phi.phi_off + a];
         if (pa.val == kNoVal || pa.val >= out->num_insts) continue;
         const IrInst& src = out->insts[pa.val];
-        if (src.op == OP_NEON_INTRINSIC && src.subop == IR_NEON_MOVI && src.imm == 0ULL) {
+        const bool is_poly_zero =
+            (src.op == OP_NEON_INTRINSIC && src.subop == IR_NEON_MOVI && src.imm == 0ULL) ||
+            (src.op == OP_FP_MOV && src.subop == FP_MOV_IMM && src.imm == 0ULL &&
+             src.vec_arrangement == ARR_1D);
+        if (is_poly_zero) {
           IrInst zero = make_base_inst(OP_FP_MOV, scalar_bits, src.block, src.pc);
           zero.reg_class = REG_CLASS_VEC;
           zero.vec_subview = (scalar_bits == 32u) ? VEC_SUB_S : VEC_SUB_D;
@@ -5623,6 +5643,8 @@ HexStatus build_arm64_ssa(
       }
       uint8_t fp_width = 0u;
       bool consistent = stored != nullptr;
+      bool any_scalar_def = false;
+      bool any_poly_zero = false;
       for (uint32_t b = 0u; b < nb && consistent; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
         // A returned float may also feed comparisons (a running max); other uses stay ambiguous.
@@ -5634,7 +5656,7 @@ HexStatus build_arm64_ssa(
         // Bounded graph walk: unusual long/large PHI networks stay ambiguous.
         uint32_t defs[128] = {ret_vec[b]};
         uint32_t count = 1u;
-        bool found_scalar_def = false;
+        bool block_has_arm = false;
         for (uint32_t j = 0u; j < count && consistent; ++j) {
           const uint32_t id = defs[j];
           if (id >= out->num_insts || ((stored[id >> 5u] >> (id & 31u)) & 1u)) {
@@ -5659,6 +5681,21 @@ HexStatus build_arm64_ssa(
             }
             continue;
           }
+          // HEX-AUD-017: Incoming v0 parameter returned unmodified on a branch/loop-skip
+          // path is compatible with any scalar float/double width established on another arm.
+          // Failing input: aud017_c22k(&p, 1, 3.5) became void instead of returning 5.5.
+          // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 3 aud017_c22k).
+          if (value.op == OP_PARAM && value.reg_class == REG_CLASS_VEC && value.imm == 0ULL) {
+            block_has_arm = true;
+            continue;
+          }
+          // HEX-AUD-016: movi d0, #0 (ARR_1D zero) materializes both 0.0f and 0.0.
+          if (value.op == OP_FP_MOV && value.subop == FP_MOV_IMM && value.imm == 0ULL &&
+              value.vec_arrangement == ARR_1D) {
+            block_has_arm = true;
+            any_poly_zero = true;
+            continue;
+          }
           if (value.reg_class != REG_CLASS_VEC ||
               (value.vec_arrangement != ARR_NONE && value.vec_arrangement != ARR_1D) ||
               (value.vec_subview != VEC_SUB_S && value.vec_subview != VEC_SUB_D) ||
@@ -5668,18 +5705,36 @@ HexStatus build_arm64_ssa(
             break;
           }
           fp_width = value.width;
-          found_scalar_def = true;
+          any_scalar_def = true;
+          block_has_arm = true;
         }
-        if (!found_scalar_def) consistent = false;
+        if (!block_has_arm) consistent = false;
       }
-      if (consistent && fp_width != 0u) {
+      if (!any_scalar_def && any_poly_zero) {
+        fp_width = 64u;
+        any_scalar_def = true;
+      }
+      if (consistent && any_scalar_def && fp_width != 0u) {
         out->has_ret_val = true;
         out->ret_is_fp = true;
         out->ret_width = fp_width;
         for (uint32_t b = 0u; b < nb; ++b) {
           if (out->cfg.reachable_mask[b] && out->terms[b].op == TERM_RET) {
+            uint32_t rv = ret_vec[b];
+            if (fp_width == 32u && rv < out->num_insts) {
+              const IrInst& ri = out->insts[rv];
+              if (ri.op == OP_FP_MOV && ri.subop == FP_MOV_IMM && ri.imm == 0ULL &&
+                  ri.vec_arrangement == ARR_1D) {
+                IrInst z32 = make_base_inst(OP_FP_MOV, 32u, ri.block, ri.pc);
+                z32.reg_class = REG_CLASS_VEC;
+                z32.vec_subview = VEC_SUB_S;
+                z32.subop = FP_MOV_IMM;
+                const uint32_t zid = add_inst(*out, z32);
+                if (zid != kNoVal) rv = zid;
+              }
+            }
             // Install the return root before SSA optimization/DCE.
-            out->terms[b].val = ret_vec[b];
+            out->terms[b].val = rv;
           }
         }
       }
