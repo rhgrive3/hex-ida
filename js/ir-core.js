@@ -1073,9 +1073,29 @@ function isExtractWithinPreservedLowBits(inst, value, preservedLowBits) {
 
 function isValueUsedOnlyWithinPreservedLowBits(value, preservedLowBits) {
   if (!value || !Number.isSafeInteger(preservedLowBits) || preservedLowBits <= 0) return false;
-  if (Number.isSafeInteger(value.bits) && value.bits > 0 && value.bits <= preservedLowBits) return true;
-  if (!Array.isArray(value.uses) || value.uses.length === 0) return false;
-  return value.uses.every((use) => isExtractWithinPreservedLowBits(use, value, preservedLowBits));
+  const visiting = new Set();
+  const checked = new Map();
+  function visit(current, depth) {
+    if (!current || depth > 64 || visiting.has(current)) return false;
+    if (checked.has(current)) return checked.get(current);
+    if (Number.isSafeInteger(current.bits) && current.bits > 0 && current.bits <= preservedLowBits) return true;
+    if (!Array.isArray(current.uses) || current.uses.length === 0) return false;
+    visiting.add(current);
+    const result = current.uses.every((use) => {
+      if (isExtractWithinPreservedLowBits(use, current, preservedLowBits)) return true;
+      // Only transparent same-width copies can relay a low-lane-only use.
+      // A state write, cast, address use or full-width consumer is not a copy.
+      return use?.op === LEGACY_OP.MOV && use.sub == null
+        && !use.extra?.castKind && !use.extra?.stateWrite && !use.addr
+        && use.args?.length === 1 && use.args[0]?.value === current
+        && use.dst?.bits === current.bits && use.dst?.def === use
+        && visit(use.dst, depth + 1);
+    });
+    visiting.delete(current);
+    checked.set(current, result);
+    return result;
+  }
+  return visit(value, 0);
 }
 
 export function restoreCanonicalPreservedStateReads(projected, adapter, history = null) {

@@ -350,14 +350,19 @@ test('Win64 call clobbers preserve xmm6-xmm15 low 128 bits while invalidating vo
     });
     const ssa = buildSemanticSsa(ir, cfg);
     const v1 = projectSemanticIrV2ToLegacyV1(ir, { cfg, ssa, abiAdapter });
+    // The normal projection must preserve a low-only value without a
+    // separate facade restoration pass.
+    const rawRead = v1.instructions.find((i) => i.row > (v1.instructions.find((j) => j.op === 'call')?.row ?? Infinity)
+      && i.extra?.stateRead?.physicalIdentity?.registerId === 'ymm6');
+    const rawReadValue = rawRead?.args?.[0]?.value;
     const observer = restoreCanonicalPreservedStateReads(v1, abiAdapter);
-    return { v1, observer };
+    return { v1, observer, rawReadValue };
   }
 
   try {
     // 1. Win64: xmm6 value kept across call -> low 128 bits preserved.
     {
-      const { v1, observer } = projectAndRestore('win64_xmm6_preserved', [
+      const { v1, rawReadValue } = projectAndRestore('win64_xmm6_preserved', [
         ['movaps xmm6, xmm0', [0x0f, 0x28, 0xf0]],
         ['call +0x1000', [0xe8, 0x00, 0x10, 0x00, 0x00]],
         ['movaps xmm0, xmm6', [0x0f, 0x28, 0xc6]],
@@ -369,8 +374,7 @@ test('Win64 call clobbers preserve xmm6-xmm15 low 128 bits while invalidating vo
       const postRead = v1.instructions.find((i) => i.row > call.row && i.extra?.stateRead?.physicalIdentity?.registerId === 'ymm6');
       assert.equal(postRead.args[0].value.id, preWrite.dst.id);
       assert.equal(postRead.extra.abiPreservedState, true);
-      const rec = observer.records.find((r) => r.registerId === 'ymm6');
-      assert.equal(rec?.partialVectorPreserved?.preservedLowBits, 128);
+      assert.equal(rawReadValue.id, preWrite.dst.id, 'ordinary projection preserves the low lane');
     }
 
     // 2. Win64: full 256-bit ymm6 read across call -> upper lanes volatile, must stay UNDEF.
