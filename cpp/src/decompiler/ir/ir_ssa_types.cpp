@@ -1804,9 +1804,9 @@ HexStatus propagate_ssa_types(
         break;
       }
     }
-    // A deferred FP return consists only of the unchanged input v0 and
-    // width-polymorphic zero. A declared scalar return width supplies a
-    // real ABI constraint on that input, not on the original 64-bit zero.
+    // A deferred FP return can contain the unchanged input v0, but a live
+    // v0 used only by side effects must not inherit the declared result type.
+    // Establish actual return reachability before seeding the input.
     if (fn.ret_is_fp && fn.ret_width == 0u) {
       auto scalar_fp = [](const IrType& ty) -> bool {
         return ty.ptr_depth == 0u &&
@@ -1820,6 +1820,39 @@ HexStatus propagate_ssa_types(
           const IrInst& param = fn.insts[i];
           if (param.dead || param.op != OP_PARAM || param.reg_class != REG_CLASS_VEC ||
               param.imm != 0ULL || !ctx.valid_val(i) || !ctx.type_at(i).is_unknown()) continue;
+          bool returns_param = false;
+          for (uint32_t b = 0u; b < fn.num_blocks && !returns_param; ++b) {
+            if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+            uint32_t defs[128] = {fn.terms[b].val};
+            uint32_t count = 1u;
+            bool valid = true;
+            bool found = false;
+            for (uint32_t j = 0u; j < count && valid; ++j) {
+              const uint32_t id = defs[j];
+              if (id >= value_count) { valid = false; break; }
+              if (id == i) { found = true; continue; }
+              const IrInst& def = fn.insts[id];
+              if (def.op != OP_COPY && def.op != OP_PHI) continue;
+              if (def.op == OP_PHI &&
+                  (def.phi_off > fn.num_phi_args ||
+                   def.phi_cnt > fn.num_phi_args - def.phi_off)) {
+                valid = false;
+                break;
+              }
+              const uint32_t n = def.op == OP_PHI ? def.phi_cnt : 1u;
+              for (uint32_t k = 0u; k < n; ++k) {
+                const uint32_t incoming = def.op == OP_PHI
+                    ? fn.phi_args[def.phi_off + k].val : def.src0;
+                uint32_t seen = 0u;
+                while (seen < count && defs[seen] != incoming) ++seen;
+                if (seen != count) continue;
+                if (count == sizeof(defs) / sizeof(defs[0])) { valid = false; break; }
+                defs[count++] = incoming;
+              }
+            }
+            returns_param = valid && found;
+          }
+          if (!returns_param) continue;
           if (ctx.constrain(i, use_user ? user_rty : abi_rty,
                             use_user ? TypeSource::USER_CONTEXT : TypeSource::ABI)) {
             ++ctx.stats.seeds_applied;

@@ -1562,6 +1562,12 @@ int main(void) {
     static const uint32_t aud_fp_conflicting_mov_gp_words[] = {0x340000E1u, 0x1E260008u, 0xB9000008u, 0x9E660009u, 0xF9000409u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
     // Clang emits identical movi d0,#0; ret for float and double zero.
     static const uint32_t aud_fp_zero_only_words[] = {0x2F00E400u, 0xD65F03C0u};
+    // Independent incoming FP arguments must not inherit the result width.
+    static const uint32_t aud_fp_s_cmp_d_zero_words[] = {0x1E202008u, 0x1A9FD7E8u, 0xB9000008u, 0x2F00E400u, 0xD65F03C0u};
+    static const uint32_t aud_fp_d_store_s_zero_words[] = {0xFD000000u, 0x2F00E400u, 0xD65F03C0u};
+    // Two distinct positive-zero producers merge at one RET.
+    static const uint32_t aud_fp_zero_phi_words[] = {0x34000060u, 0x2F00E400u, 0x14000002u, 0x2F00E400u, 0xD65F03C0u};
+    (void)decompile(aud_fp_zero_phi_words, "aud_fp_zero_phi_untyped", false);
     (void)decompile(aud_fp_zero_only_words, "aud_fp_zero_only_untyped", false);
     (void)decompile(aud_fp_unknown_zero_passthrough_words, "aud_fp_unknown_zero_passthrough", false);
     (void)decompile(aud_fp_conflicting_mov_gp_words, "aud_fp_conflicting_mov_gp", false);
@@ -1600,6 +1606,10 @@ int main(void) {
         << decompile(aud017_c22k_words, "aud017_c22k") << "\n"
         << decompile(aud_fp_zero_only_words, "aud_fp_zero_only_f32", true, "float") << "\n"
         << decompile(aud_fp_zero_only_words, "aud_fp_zero_only_f64", true, "double") << "\n"
+        << decompile(aud_fp_s_cmp_d_zero_words, "aud_fp_s_cmp_d_zero", true, "double") << "\n"
+        << decompile(aud_fp_d_store_s_zero_words, "aud_fp_d_store_s_zero", true, "float") << "\n"
+        << decompile(aud_fp_zero_phi_words, "aud_fp_zero_phi_f32", true, "float") << "\n"
+        << decompile(aud_fp_zero_phi_words, "aud_fp_zero_phi_f64", true, "double") << "\n"
         << decompile(aud_fp32_zero_passthrough_words, "aud_fp32_zero_passthrough") << "\n"
         << decompile(aud_fp64_zero_passthrough_words, "aud_fp64_zero_passthrough") << "\n"
         << decompile(aud_fp32_mov_gp_words, "aud_fp32_mov_gp", true, "float") << "\n"
@@ -1640,6 +1650,14 @@ int main(void) {
         << "  assert(f32u(aud_fp_zero_only_f32()) == 0u);\n"
         << "  assert(f64u(aud_fp_zero_only_f64()) == 0ULL);\n"
         << "  uint32_t fp_side_effect = 99u;\n"
+        << "  uint64_t fp_stored = 99ULL;\n"
+        << "  assert(f64u(aud_fp_s_cmp_d_zero((void*)&fp_side_effect, 1.5f)) == 0ULL && fp_side_effect == 1u);\n"
+        << "  assert(f64u(aud_fp_s_cmp_d_zero((void*)&fp_side_effect, -1.5f)) == 0ULL && fp_side_effect == 0u);\n"
+        << "  assert(f32u(aud_fp_d_store_s_zero((void*)&fp_stored, 0x1.0000000000001p+0)) == 0u && fp_stored == 0x3FF0000000000001ULL);\n"
+        << "  _Static_assert(_Generic(aud_fp_zero_phi_f32(0u), float:1, default:0), \"zero PHI FP32 return\");\n"
+        << "  _Static_assert(_Generic(aud_fp_zero_phi_f64(0u), double:1, default:0), \"zero PHI FP64 return\");\n"
+        << "  assert(f32u(aud_fp_zero_phi_f32(0u)) == 0u && f32u(aud_fp_zero_phi_f32(1u)) == 0u);\n"
+        << "  assert(f64u(aud_fp_zero_phi_f64(0u)) == 0ULL && f64u(aud_fp_zero_phi_f64(1u)) == 0ULL);\n"
         << "  _Static_assert(_Generic(aud_fp32_zero_passthrough((void*)&fp_side_effect, 0u, 1.5f), float:1, default:0), \"FP32 ABI return\");\n"
         << "  _Static_assert(_Generic(aud_fp64_zero_passthrough((void*)&fp_side_effect, 0u, 1.5), double:1, default:0), \"FP64 ABI return\");\n"
         << "  assert(f32u(aud_fp32_zero_passthrough((void*)&fp_side_effect, 0u, 1.5f)) == 0x3FC00000u && fp_side_effect == 99u);\n"

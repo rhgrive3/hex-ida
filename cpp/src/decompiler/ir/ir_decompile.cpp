@@ -922,9 +922,38 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         if (observed != width) consistent = false;
       }
     }
-    // Direct zero roots are exact at either width. For a joined root, do
-    // not publish a numeric conversion if the type solver has selected a
-    // different carrier width. This also protects the returned NaN bits.
+    // COPY/PHI graphs with only positive-zero leaves are exact at either
+    // width. Do not extend that exception to graphs returning an input value:
+    // a carrier-width mismatch there could corrupt nonzero/NaN payload bits.
+    auto all_poly_zero = [&](uint32_t root) -> bool {
+      uint32_t defs[128] = {root};
+      uint32_t count = 1u;
+      bool saw_leaf = false;
+      for (uint32_t j = 0u; j < count; ++j) {
+        const uint32_t id = defs[j];
+        if (id >= fn.num_insts) return false;
+        const IrInst& def = fn.insts[id];
+        if (def.op == OP_FP_MOV && def.subop == FP_MOV_IMM &&
+            def.imm == 0ULL && def.vec_arrangement == ARR_1D) {
+          saw_leaf = true;
+          continue;
+        }
+        if (def.op != OP_COPY && def.op != OP_PHI) return false;
+        if (def.op == OP_PHI &&
+            (def.phi_off > fn.num_phi_args || def.phi_cnt == 0u ||
+             def.phi_cnt > fn.num_phi_args - def.phi_off)) return false;
+        const uint32_t n = def.op == OP_PHI ? def.phi_cnt : 1u;
+        for (uint32_t k = 0u; k < n; ++k) {
+          const uint32_t incoming = def.op == OP_PHI ? fn.phi_args[def.phi_off + k].val : def.src0;
+          uint32_t seen = 0u;
+          while (seen < count && defs[seen] != incoming) ++seen;
+          if (seen != count) continue;
+          if (count == sizeof(defs) / sizeof(defs[0])) return false;
+          defs[count++] = incoming;
+        }
+      }
+      return saw_leaf;
+    };
     for (uint32_t b = 0u; consistent && b < fn.num_blocks; ++b) {
       if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
       uint32_t root = fn.terms[b].val;
@@ -936,10 +965,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         consistent = false;
         break;
       }
-      const IrInst& def = fn.insts[root];
-      const bool zero = def.op == OP_FP_MOV && def.subop == FP_MOV_IMM &&
-          def.imm == 0ULL && def.vec_arrangement == ARR_1D;
-      if (!zero && scalar_width(types.type_of(root)) != width) consistent = false;
+      if (scalar_width(types.type_of(root)) != width && !all_poly_zero(root)) consistent = false;
     }
     if (!consistent || !independent) {
       out->status = HEX_ERR_UNSUPPORTED;
