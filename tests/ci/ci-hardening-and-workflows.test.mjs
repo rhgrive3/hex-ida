@@ -440,3 +440,18 @@ test('quality canonical artifact requires successful measurement and validated f
   assert.match(yaml, /validate-report\.mjs "\$BASE_REPORT" "\$BASE_SHA" tools\/decompiler\/corpus\/corpus-v1\.sha256\.json reports\/wo1-quality\/baseline\/function-output\.json/);
   assert.match(yaml, /validate-report\.mjs "\$HEAD_REPORT" "\$TARGET_SHA" tools\/decompiler\/corpus\/corpus-v1\.sha256\.json reports\/wo1-quality\/function-output\.json/);
 });
+
+test('failed quality evidence is diagnostic-only and never a canonical receipt', () => {
+  const yaml = fs.readFileSync(new URL('../../.github/workflows/decompiler-quality.yml', import.meta.url), 'utf8');
+  const start = yaml.indexOf('- name: Upload failed comparison diagnostics');
+  const end = yaml.indexOf('- name: Upload G-RECOMPILE quality report artifact');
+  assert.ok(start >= 0 && end > start);
+  const diagnostic = yaml.slice(start, end);
+  assert.match(diagnostic, /if:.*failure\(\).*github\.event_name == 'pull_request'/);
+  assert.match(diagnostic, /name: decompiler-quality-failure-diagnostics\s*\n/);
+  assert.doesNotMatch(diagnostic, /name: decompiler-quality-report\s*\n/);
+  assert.match(diagnostic, /reports\/wo1-quality\/baseline\/function-output\.json/);
+  assert.match(diagnostic, /reports\/wo1-quality\/function-output\.json/);
+  assert.doesNotMatch(diagnostic, /continue-on-error:/);
+  assert.match(yaml.slice(end), /if: success\(\)/);
+});

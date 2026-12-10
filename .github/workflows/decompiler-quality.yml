@@ -284,6 +284,23 @@ jobs:
           fi
           "${toolchain[@]}" ccache --show-stats || true
 
+      # Diagnostic-only evidence for root-causing a failed comparison. It is
+      # deliberately not named decompiler-quality-report and cannot be used as
+      # a canonical PASS receipt. Keep the failing job's conclusion unchanged.
+      - name: Upload failed comparison diagnostics
+        if: ${{ failure() && github.event_name == 'pull_request' && hashFiles('reports/wo1-quality/decompiler-quality-report.json', 'reports/wo1-quality/baseline/decompiler-quality-report.json') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: decompiler-quality-failure-diagnostics
+          path: |
+            reports/wo1-quality/decompiler-quality-report.json
+            reports/wo1-quality/function-output.json
+            reports/wo1-quality/baseline/decompiler-quality-report.json
+            reports/wo1-quality/baseline/function-output.json
+            tools/decompiler/corpus/corpus-v1.sha256.json
+          if-no-files-found: warn
+          retention-days: 7
+
       # EP-015: never publish the canonical artifact on measurement/validation failure.
       - name: Upload G-RECOMPILE quality report artifact
         if: success()
