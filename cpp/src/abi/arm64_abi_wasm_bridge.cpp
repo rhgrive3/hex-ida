@@ -879,11 +879,36 @@ bool same_layout_json(int32_t lhs, int32_t rhs, uint32_t depth, uint32_t& budget
   return false;
 }
 
+// AAPCS64's direct alignment aliases take precedence over nested aliases.
+// When only a nested descriptor supplies alignment, all supplied nested
+// values must agree; otherwise placement is not proven.
+bool read_parent_layout_alignment(int32_t proto, int32_t aggregate, uint32_t& alignment) {
+  constexpr const char* aliases[] = {"alignment", "align", "alignmentBytes"};
+  auto read_align = [&](int32_t owner, const char* key, uint32_t& v) {
+    return get_u32(owner, key, v) && v != 0u && (v & (v - 1u)) == 0u;
+  };
+  for (const char* key : aliases) {
+    if (obj_get(proto, key) >= 0) return read_align(proto, key, alignment);
+  }
+  const int32_t owners[] = {obj_get(proto, "layout"), aggregate, obj_get(aggregate, "layout")};
+  for (int32_t owner : owners) {
+    if (owner < 0 || owner == proto || g_ws.nodes[owner].kind != JsonNode::OBJ) continue;
+    for (const char* key : aliases) {
+      if (obj_get(owner, key) < 0) continue;
+      uint32_t v = 0u;
+      if (!read_align(owner, key, v) || (alignment != 0u && alignment != v)) return false;
+      alignment = v;
+    }
+  }
+  return true;
+}
+
 // A returnAggregate record is an alternative spelling of physical return
 // evidence, not authority to replace a conflicting top-level width/layout.
 void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d) {
   d.has_layout = true;
-  bool consistent = g_ws.nodes[aggregate].kind == JsonNode::OBJ;
+  bool consistent = g_ws.nodes[aggregate].kind == JsonNode::OBJ &&
+      read_parent_layout_alignment(proto, aggregate, d.alignment);
   int32_t members = -1;
   int32_t padding = -1;
   int64_t member_count_hint = -1;
@@ -1074,6 +1099,7 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
   const int32_t lay = obj_get(obj_id, "layout");
   if (lay >= 0 && g_ws.nodes[lay].kind == JsonNode::OBJ) {
     d.has_layout = true;
+    if (!read_parent_layout_alignment(obj_id, obj_id, d.alignment)) return d;
     if (d.bits == 0u) get_u32(lay, "bits", d.bits);
     if (d.bytes == 0u) get_u32(lay, "bytes", d.bytes);
     if (d.is_hfa == TriBool::UNSET) d.is_hfa = get_tribool(lay, "hfa");
