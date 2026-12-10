@@ -777,8 +777,13 @@ function classifyReturn(prototype, options = {}) {
       : !isPointerType && /__m128/i.test(explicitType) ? 128
       : typeBits(explicitType, 0, pointerBits))
     : 0;
+  // #10045: a string "32" is not proven width metadata for a scalar override.
+  // See tests/semantic-v2/x86-abi-floating-scalar.test.mjs.
+  if (options.returnBits != null && !Number.isSafeInteger(options.returnBits)) {
+    return { reg:null, partial:true, unsupported:true, reason:'sysv-amd64-overridden-return-width-not-proven' };
+  }
   const selectedBits = replacesVector
-    ? Number(options.returnBits ?? explicitTypeBits)
+    ? (options.returnBits ?? explicitTypeBits)
     : (options.returnBits == null && explicitTypeBits > 0 ? explicitTypeBits : undefined);
   if (replacesVector &&
       (!Number.isSafeInteger(selectedBits) || selectedBits <= 0 || selectedBits > (floating ? 64 : 128))) {
