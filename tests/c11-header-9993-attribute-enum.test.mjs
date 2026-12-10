@@ -528,3 +528,34 @@ test('PR #9993 enum representation uncertainty does not poison independent compo
     assert.equal(coVisible.functions.some(x=>x.name==='good'),false);
   }
 });
+
+
+test('PR #9993 direct and aliased equivalent function pointers share a binding', () => {
+  const options={sourceUnitScopes:[{startLine:1,scopeId:0},{startLine:2,scopeId:1},{startLine:3,scopeId:2}],unitIncludedBy:[new Set([0,2]),new Set([1,2]),new Set([2])]};
+  for(const [alias,expected] of [
+    ['typedef void (*H)(long); typedef H CB;', ['use','get']],
+    ['typedef void (*H)(int); typedef H CB;', []],
+    ['typedef int (*H)(long); typedef H CB;', []],
+    ['typedef void (*H)(long); typedef H *CB;', []],
+    ['typedef void (*H)(long,...); typedef H CB;', []],
+  ]) {
+    for(const reverse of [false,true]) {
+      const headers=['typedef void (*CB)(long);',alias];
+      if(reverse) headers.reverse();
+      const ir=compileParsedHeaderToIr(parseLocalTypesHeader([...headers,'void use(CB c); CB get(void);'].join('\n'),options));
+      assert.deepEqual(ir.functions.map(f=>f.name),expected);
+    }
+  }
+});
+test('PR #9993 shared enum TID retains omissions in either unit order', () => {
+  const options={sourceUnitScopes:[{startLine:1,scopeId:0},{startLine:2,scopeId:1},{startLine:3,scopeId:2}],unitIncludedBy:[new Set([0]),new Set([1]),new Set([2])]};
+  for(const reverse of [false,true]) {
+    const headers=['enum E { K=7 };','enum E { U=EXTERNAL_BASE, K=7 };','enum E { U=EXTERNAL_BASE, V=EXTERNAL_BASE, K=7 };'];
+    if(reverse) headers.reverse();
+    const ir=compileParsedHeaderToIr(parseLocalTypesHeader(headers.join('\n'),options));
+    const enums=ir.enums.filter(e=>e.name==='E');
+    assert.equal(enums.length,1);
+    assert.deepEqual(enums[0].items,[{name:'K',value:7}]);
+    assert.deepEqual([...enums[0].omittedItems].sort(),['U','V']);
+  }
+});

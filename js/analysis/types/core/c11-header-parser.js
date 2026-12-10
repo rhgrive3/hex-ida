@@ -3311,12 +3311,14 @@ export function parseLocalTypesHeader(source, options = {}) {
           effectivePtrDelta(c),
           sub.ptrDelta||0,
           target.arrayLen??null,
-          sub.arrayLen??null,
+          isFuncPtrLink ? (sub.arrayLen??1) : (sub.arrayLen??null),
           (target.arrayLen||1)*(sub.arrayLen||1),
           Boolean(target.isConst),
           Boolean(sub.isConst),
           Boolean(ref.isConst||target.isConst||sub.isConst),
-          Boolean(target.isFuncPtr),
+          // A direct declaration and a resolved typedef chain can describe
+          // the same callable pointer; the spelling is not a type property.
+          isFuncPtrLink ? true : Boolean(target.isFuncPtr),
           Boolean(sub.isFuncPtr),
           funcParams,
         ]);
@@ -3774,6 +3776,7 @@ export function compileParsedHeaderToIr(parsed, {
   allocCompositeKind('struct');
   allocCompositeKind('union');
   const enumTidByRep=new Map();
+  const enumDefByTid=new Map();
   const allocEnumDef=(key,name,e,items)=>{
     const eSize = e.size || 4;
     const eSigned = e.signed !== undefined ? e.signed : true;
@@ -3794,6 +3797,10 @@ export function compileParsedHeaderToIr(parsed, {
       const enumDef = { tid, name, isBitmask: e.isBitmask, items };
       if (Array.isArray(e.omittedItems) && e.omittedItems.length) enumDef.omittedItems = [...e.omittedItems];
       enumDefs.push(enumDef);
+      enumDefByTid.set(tid,enumDef);
+    } else if (Array.isArray(e.omittedItems) && e.omittedItems.length) {
+      const existing=enumDefByTid.get(tid);
+      if (existing) existing.omittedItems=[...new Set([...(existing.omittedItems??[]),...e.omittedItems])];
     }
     return tid;
   };
