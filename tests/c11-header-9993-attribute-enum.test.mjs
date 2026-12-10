@@ -559,3 +559,42 @@ test('PR #9993 shared enum TID retains omissions in either unit order', () => {
     assert.deepEqual([...enums[0].omittedItems].sort(),['U','V']);
   }
 });
+
+test('#10046: 64-bit enumerator values survive IR deduplication', () => {
+  const result = compileParsedHeaderToIr(parseLocalTypesHeader(
+    'enum E : unsigned long long { Big = 0x8000000000000000ULL };',
+  ));
+  assert.equal(result.enums.find((item) => item.name === 'E').items[0].value, 0x8000000000000000n);
+});
+
+test('#10046: enum base typedef in an included header is resolved in the batch', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const batch = await compileSdkBatch([
+    { path:'base.h', content:'typedef unsigned short Underlying;' },
+    { path:'enum.h', content:'#include "base.h"\nenum E : Underlying { First = 1 };' },
+  ], { compress:false });
+  assert.equal(batch.packs.length, 1);
+  const pack = parseTil1Buffer(batch.packs[0].tilBytes);
+  assert.ok(pack.types.some((record) => record.name === 'E' && record.bits === 16));
+});
+
+test('#10046: an unsupported bitfield width makes its aggregate partial', () => {
+  const parsed = parseLocalTypesHeader('struct Bad { unsigned x : sizeof(int); };');
+  assert.equal(parsed.structs.get('Bad').layoutState, 'partial');
+  assert.equal(compileParsedHeaderToIr(parsed).structLayouts.some((item) => item.name === 'Bad'), false);
+});
+
+test('#10046: _Alignas(0) has no effect on the natural alignment', () => {
+  const parsed = parseLocalTypesHeader('struct S { _Alignas(0) char c; int i; };');
+  assert.equal(parsed.structs.get('S').layoutState, 'defined');
+  assert.equal(parsed.structs.get('S').size, 8);
+  assert.equal(parsed.structs.get('S').align, 4);
+});
+
+test('#10046: a pointer to an array typedef occupies one pointer slot', () => {
+  const parsed = parseLocalTypesHeader('typedef char A[4]; typedef A *P; struct S { P p; int next; };');
+  const layout = compileParsedHeaderToIr(parsed).structLayouts.find((item) => item.name === 'S');
+  assert.equal(layout.totalSize, 16);
+  assert.equal(layout.members.find((member) => member.name === 'next').offset, 8);
+});
