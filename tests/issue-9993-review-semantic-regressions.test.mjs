@@ -2719,3 +2719,200 @@ test('named FUNC_PTR typedefs keep canonical kindTag (#9993-funcptr)', async () 
   assert.equal(fnOf(vaCross, 'my_vwscanf'), undefined, 'cross-unit unbound va_list by-value use must not publish fabricated void');
   assert.ok(fnOf(vaCross, 'my_stdio_vprintf'), 'same-unit legacy va_list path is unchanged (separate pre-existing issue)');
 });
+
+// PRRT_kwDOTzQT387CHCvj (#9993-typedef-semantic): two visible typedefs
+// with the same spelling `typedef enum E T;` may denote different enum
+// types in their own declaration units. Concrete failing input on
+// c83f34df/e604eaf69: a.h conditionally defines
+// `enum E:unsigned char{A=1}`, b.h defines
+// `enum E:unsigned long long{B=2}`, both `typedef enum E T;`, and c.h
+// includes both declaring `T fc(void);` — fc published the 8-bit rep
+// because only binds[0] was resolved. Expected: each candidate resolves
+// at its declaration unit; differing enum width/items, ptrDepth,
+// arrayLen, or const makes the shared use uncertain (by-value withheld,
+// pointer opaque void*), uniquely visible fa/fb keep their own types,
+// and genuinely identical candidates (incl. bare-`E` spelling) publish.
+// This test FAILS on c83f34df and passes on the fix.
+test('co-visible typedef candidates resolve semantically per declaration scope (#9993-typedef-semantic CHCvj)', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { TIL_NS, TIL_PRIM } = await import('../js/analysis/types/core/til-lite-data.js');
+  const parseBatch = async (inputs) => {
+    const res = await compileSdkBatch(inputs.map(([path, content]) => ({ path, content })), { compress: false });
+    const merged = { functions: [], structLayouts: [], types: [], enums: [] };
+    for (const pack of res.packs) {
+      const parsed = parseTil1Buffer(pack.tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: pack.typeCount });
+      merged.functions.push(...parsed.functions);
+      merged.structLayouts.push(...parsed.structLayouts);
+      merged.types.push(...parsed.types);
+      merged.enums.push(...parsed.enums);
+    }
+    return merged;
+  };
+  const fnOf = (parsed, name) => parsed.functions.find((f) => f.name === name);
+  const retTid = (parsed, name) => fnOf(parsed, name)?.retHexType & 0xffff;
+  const bitsOf = (parsed, name) => parsed.types.find((t) => t.tid === retTid(parsed, name))?.bits;
+
+  const conflict = await parseBatch([
+    ['a.h', '#ifdef X\nenum E : unsigned char { A = 1 };\n#endif\ntypedef enum E T;\nT fa(void);\n'],
+    ['b.h', 'enum E : unsigned long long { B = 2 };\ntypedef enum E T;\nT fb(void);\n'],
+    ['c.h', '#include "a.h"\n#include "b.h"\nT fc(void);\nT *fcp(void);\nvoid useT(T x);\n'],
+  ]);
+  assert.equal(bitsOf(conflict, 'fa'), 8, 'a.h uniquely visible T must keep the unsigned char enum');
+  assert.equal(bitsOf(conflict, 'fb'), 64, 'b.h uniquely visible T must keep the unsigned long long enum');
+  assert.notEqual(retTid(conflict, 'fa'), retTid(conflict, 'fb'), 'independent enum reps must not merge');
+  assert.equal(fnOf(conflict, 'fc'), undefined, 'co-visible conflicting T return must be withheld, not guessed 8-bit');
+  assert.equal(fnOf(conflict, 'useT'), undefined, 'co-visible conflicting T by-value param must be withheld');
+  assert.equal(fnOf(conflict, 'fcp')?.retHexType, 0x10001, 'co-visible conflicting T* must degrade to opaque void*');
+
+  const identical = await parseBatch([
+    ['a.h', 'enum E : unsigned char { A = 1 };\ntypedef enum E T;\nT fa(void);\n'],
+    ['b.h', 'enum E : unsigned char { A = 1 };\ntypedef E T;\nT fb(void);\n'],
+    ['c.h', '#include "a.h"\n#include "b.h"\nT fc(void);\nvoid useT(T x);\n'],
+  ]);
+  assert.equal(retTid(identical, 'fc'), retTid(identical, 'fa'), 'genuinely identical enum typedef candidates must publish from the includer');
+  assert.equal(retTid(identical, 'fc'), retTid(identical, 'fb'));
+  assert.equal(bitsOf(identical, 'fc'), 8);
+  assert.equal(fnOf(identical, 'useT')?.paramHexTypes[0], fnOf(identical, 'fc')?.retHexType);
+
+  const diffItems = await parseBatch([
+    ['a.h', 'enum E : unsigned char { A = 1 };\ntypedef enum E T;\nT fa(void);\n'],
+    ['b.h', 'enum E : unsigned char { BB = 2 };\ntypedef enum E T;\nT fb(void);\n'],
+    ['c.h', '#include "a.h"\n#include "b.h"\nT fc(void);\nT *fcp(void);\n'],
+  ]);
+  assert.ok(fnOf(diffItems, 'fa') && fnOf(diffItems, 'fb'), 'uniquely visible diff-items typedefs must publish');
+  assert.equal(fnOf(diffItems, 'fc'), undefined, 'same-width diff-items enum typedefs must not guess');
+  assert.equal(fnOf(diffItems, 'fcp')?.retHexType, 0x10001);
+
+  const ptrConflict = await parseBatch([
+    ['a.h', 'typedef int *T;\nT fa(void);\n'],
+    ['b.h', 'typedef int T;\nT fb(void);\n'],
+    ['c.h', '#include "a.h"\n#include "b.h"\nvoid useT(T x);\nT *get(void);\n'],
+  ]);
+  assert.equal(fnOf(ptrConflict, 'fa')?.retHexType, 0x10007, 'a.h int* T must publish in its own unit');
+  assert.equal(fnOf(ptrConflict, 'fb')?.retHexType, TIL_PRIM.I32, 'b.h int T must publish in its own unit');
+  assert.equal(fnOf(ptrConflict, 'useT'), undefined, 'ptrDepth-conflicting T by-value use must be withheld');
+  assert.equal(fnOf(ptrConflict, 'get')?.retHexType, 0x10001, 'ptrDepth-conflicting T* must degrade to opaque void*');
+
+  const constConflict = await parseBatch([
+    ['a.h', 'typedef const int T;\n'],
+    ['b.h', 'typedef int T;\n'],
+    ['c.h', '#include "a.h"\n#include "b.h"\nvoid useT(T x);\n'],
+  ]);
+  assert.equal(fnOf(constConflict, 'useT'), undefined, 'const-conflicting T by-value use must be withheld');
+
+  const arrayConflict = await parseBatch([
+    ['a.h', 'typedef int T[4];\nstruct WA { T v; };\n'],
+    ['b.h', 'typedef int T[8];\nstruct WB { T v; };\n'],
+    ['c.h', '#include "a.h"\n#include "b.h"\nstruct WC { T v; };\n'],
+  ]);
+  assert.equal(arrayConflict.structLayouts.find((l) => l.name === 'WA')?.totalSize, 16, 'a.h T[4] must publish in its own unit');
+  assert.equal(arrayConflict.structLayouts.find((l) => l.name === 'WB')?.totalSize, 32, 'b.h T[8] must publish in its own unit');
+  assert.equal(arrayConflict.structLayouts.find((l) => l.name === 'WC'), undefined, 'arrayLen-conflicting T struct use must be withheld');
+
+  const arrayIdentical = await parseBatch([
+    ['a.h', 'typedef int T[4];\nstruct WA { T v; };\n'],
+    ['b.h', 'typedef int T[4];\nstruct WB { T v; };\n'],
+    ['c.h', '#include "a.h"\n#include "b.h"\nstruct WC { T v; };\n'],
+  ]);
+  assert.equal(arrayIdentical.structLayouts.find((l) => l.name === 'WC')?.totalSize, 16, 'genuinely identical array typedef candidates must publish');
+});
+
+// PRRT_kwDOTzQT387CHCvp (#9993-direct-funcptr-depth): a direct funcptr
+// declarator's external depth must not include its return type's depth.
+// Concrete failing input on c83f34df/e604eaf69:
+// `typedef int *P; void use(P (*cb)(void));` published 0x620001 because
+// resolveRefBinding added P's ptrDelta (1) to cb's own fp depth (1).
+// Expected: direct `P (*cb)`, `handler_t (*cb)`, `P (**cb)` and
+// pointer-returning funcptr aliases publish at their external depth
+// (0x610001 / 0x620001), handler_t* stays 0x620001, cb_t* stays
+// 0x620001, and chained aliases keep the distinction at every link.
+// This test FAILS on c83f34df and passes on the fix.
+test('direct funcptr depth excludes pointer-valued return depth (#9993-direct-funcptr-depth CHCvp)', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const { TIL_NS } = await import('../js/analysis/types/core/til-lite-data.js');
+  const FUNC_PTR_1 = 0x610001;
+  const FUNC_PTR_2 = 0x620001;
+  const parseBatch = async (inputs) => {
+    const res = await compileSdkBatch(inputs.map(([path, content]) => ({ path, content })), { compress: false });
+    const merged = { functions: [], structLayouts: [], types: [], enums: [] };
+    for (const pack of res.packs) {
+      const parsed = parseTil1Buffer(pack.tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: pack.typeCount });
+      merged.functions.push(...parsed.functions);
+      merged.structLayouts.push(...parsed.structLayouts);
+      merged.types.push(...parsed.types);
+      merged.enums.push(...parsed.enums);
+    }
+    return merged;
+  };
+  const fnOf = (parsed, name) => parsed.functions.find((f) => f.name === name);
+  const param0 = (parsed, name) => fnOf(parsed, name)?.paramHexTypes[0];
+  const memberOf = (parsed, layout, member) => parsed.structLayouts.find((l) => l.name === layout)?.members.find((m) => m.name === member);
+
+  const src = [
+    'typedef int *P;',
+    'typedef void (*handler_t)(int);',
+    'typedef P (*cb_t)(void);',
+    'typedef cb_t alias_t;',
+    'typedef alias_t alias2_t;',
+    'enum E : unsigned char { EA1 };',
+    'typedef enum E *EP;',
+    'void use(P (*cb)(void));',
+    'void use_pp(P (**cb)(void));',
+    'void use_handler_ret(handler_t (*cb)(void));',
+    'void use_alias_ret(alias_t (*cb)(void));',
+    'void use_ep_ret(EP (*cb)(void));',
+    'void use_direct_ptr_ret(int * (*cb)(void));',
+    'void sink_cb(cb_t cb);',
+    'cb_t get_cb(void);',
+    'void sink_cb_ptr(cb_t *p);',
+    'void sink_alias(alias_t cb);',
+    'void sink_alias_ptr(alias_t *p);',
+    'void sink_alias2(alias2_t cb);',
+    'alias_t get_alias(void);',
+    'void sink_named(handler_t cb);',
+    'void sink_ptr(handler_t *p);',
+    'void sink_pp(handler_t **p);',
+    'handler_t *get_handler_ptr(void);',
+    'void sink_arr_cb(P (*cbs[2])(void));',
+    'void sink_arr_named(cb_t cbs[2]);',
+    'struct Ops { P (*cb)(void); cb_t cb2; alias_t cb3; handler_t h; handler_t *hp; P *pp; };',
+  ].join('\n');
+  const parsed = await parseBatch([['a.h', src]]);
+  assert.equal(param0(parsed, 'use'), FUNC_PTR_1, 'P (*cb)(void) must be one external funcptr depth, not P depth + fp depth');
+  assert.equal(param0(parsed, 'use_pp'), FUNC_PTR_2, 'P (**cb)(void) must be external depth 2');
+  assert.equal(param0(parsed, 'use_handler_ret'), FUNC_PTR_1, 'funcptr returning handler_t must be external depth 1');
+  assert.equal(param0(parsed, 'use_alias_ret'), FUNC_PTR_1, 'funcptr returning a funcptr alias must be external depth 1');
+  assert.equal(param0(parsed, 'use_ep_ret'), FUNC_PTR_1, 'funcptr returning enum* typedef must be external depth 1');
+  assert.equal(param0(parsed, 'use_direct_ptr_ret'), FUNC_PTR_1, 'direct int*(*cb)(void) control stays depth 1');
+  assert.equal(param0(parsed, 'sink_cb'), FUNC_PTR_1, 'cb_t (funcptr returning P) must be depth 1');
+  assert.equal(fnOf(parsed, 'get_cb')?.retHexType, FUNC_PTR_1);
+  assert.equal(param0(parsed, 'sink_cb_ptr'), FUNC_PTR_2, 'cb_t* must stay depth 2');
+  assert.equal(param0(parsed, 'sink_alias'), FUNC_PTR_1, 'alias of pointer-returning funcptr must be depth 1');
+  assert.equal(param0(parsed, 'sink_alias_ptr'), FUNC_PTR_2, 'alias_t* must stay depth 2');
+  assert.equal(param0(parsed, 'sink_alias2'), FUNC_PTR_1, 'chained alias alias2_t must be depth 1');
+  assert.equal(fnOf(parsed, 'get_alias')?.retHexType, FUNC_PTR_1);
+  assert.equal(param0(parsed, 'sink_named'), FUNC_PTR_1, 'named handler_t stays depth 1');
+  assert.equal(param0(parsed, 'sink_ptr'), FUNC_PTR_2, 'handler_t* stays two');
+  assert.equal(param0(parsed, 'sink_pp'), 0x630001, 'handler_t** stays three');
+  assert.equal(fnOf(parsed, 'get_handler_ptr')?.retHexType, FUNC_PTR_2, 'handler_t* return stays depth 2');
+  assert.equal(param0(parsed, 'sink_arr_cb'), FUNC_PTR_2, 'decayed array of P-returning funcptrs is depth 2');
+  assert.equal(param0(parsed, 'sink_arr_named'), FUNC_PTR_2, 'decayed cb_t[2] param is depth 2');
+  for (const member of ['cb', 'cb2', 'cb3', 'h']) {
+    assert.equal(memberOf(parsed, 'Ops', member)?.hexType, FUNC_PTR_1, `Ops.${member} must be a single funcptr`);
+  }
+  assert.equal(memberOf(parsed, 'Ops', 'hp')?.hexType, FUNC_PTR_2, 'Ops.hp handler_t* field must be depth 2');
+  assert.equal(memberOf(parsed, 'Ops', 'pp')?.hexType, 0x20007, 'Ops.pp P* field must stay int** data pointer');
+
+  const scoped = parseLocalTypesHeader('typedef int *P;\ntypedef P (*cb_t)(void);\nvoid use(P (*cb)(void));\ncb_t get(void);\nvoid use_ptr(cb_t *p);\n');
+  const cbBinding = scoped.refBindings.get(scoped.typedefs.get('cb_t'));
+  assert.equal(cbBinding?.kind, 'funcptr', 'cb_t typedef target must bind as funcptr');
+  assert.equal(cbBinding?.ptrDelta, 1, 'cb_t binding depth must be its external fp depth, not fp + P depth');
+  const useFn = scoped.functions.find((f) => f.name === 'use');
+  assert.equal(scoped.refBindings.get(useFn.params[0].type)?.ptrDelta, 1, 'direct P(*cb) binding depth must be 1');
+  assert.equal(scoped.refBindings.get(useFn.params[0].type)?.kind, 'funcptr');
+  assert.equal(compileParsedHeaderToIr(scoped).functions.find((f) => f.name === 'use')?.paramHexTypes[0], FUNC_PTR_1);
+  assert.equal(compileParsedHeaderToIr(scoped).functions.find((f) => f.name === 'use_ptr')?.paramHexTypes[0], FUNC_PTR_2);
+});

@@ -2981,25 +2981,108 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (resolvePrimitiveForAbi(ref.name)&&binds.length===0) return null;
     if (binds.length) {
       if (binds.some((b)=>b.uncertain)) return {uncertain:true,ptrDelta:ptr};
-      if (new Set(binds.map((b)=>fingerprint(b.type))).size>1) return {uncertain:true,ptrDelta:ptr};
-      const target=binds[0].type;
-      // Resolve the typedef target (and, for a funcptr typedef, its
-      // nested declaration) at the chosen binding's declaration unit,
-      // not the use-site unit: a target clone without recorded
-      // provenance must still not inherit an includer's visibility.
-      // Recorded provenance on the target itself still wins inside
-      // the recursive call.
-      const sub=resolveRefBinding(target,binds[0].unitId,seen,knownOrigin);
-      if (!sub) return null;
-      if (sub.uncertain) return {uncertain:true,ptrDelta:ptr+sub.ptrDelta,noVisible:!!sub.noVisible};
-      const mergedSub={...sub,ptrDelta:ptr+sub.ptrDelta,arrayLen:(target.arrayLen||1)*(sub.arrayLen||1),isConst:Boolean(ref.isConst||target.isConst||sub.isConst)};
-      // Funcptr identity may live on this use site (`int_t (*fp)(void)`),
-      // on the chosen typedef target directly (`handler_t`), or on a
-      // chained target (`typedef handler_t h2_t` -> h2's binding is
-      // already kind 'funcptr'). Any link makes the merged binding a
-      // funcptr; data-pointer chains set none of them.
+      // PR #9993 PRRT_kwDOTzQT387CHCvj + PRRT_kwDOTzQT387CHCvp: resolve
+      // EVERY visible candidate in its own declaration scope and compare
+      // semantic identities, never syntactic fingerprints alone.
+      // Concrete CHCvj input: a.h has a conditional
+      // `enum E:unsigned char{A=1}` + `typedef enum E T;`, b.h has
+      // `enum E:unsigned long long{B=2}` + `typedef enum E T;`, and c.h
+      // includes both and declares `T fc(void);`. Both typedef targets
+      // fingerprint identically (`enum E`), so picking binds[0] guessed
+      // the 8-bit rep. Expected: c.h's by-value use is uncertain/withheld
+      // and `T*` degrades to opaque void*, while fa/fb in a.h/b.h (each
+      // uniquely visible) keep their own widths. Genuinely identical
+      // candidates (same enum sig+itemsSig, ptrDepth, arrayLen, const)
+      // remain usable from the includer.
+      // Concrete CHCvp input: `typedef int *P; void use(P (*cb)(void));`
+      // must publish 0x610001. The direct funcptr declarator already
+      // carries its external depth in ref.ptrDepth (1); P's own depth
+      // belongs to cb's return type and must not be added. A non-direct
+      // use (`handler_t*`, `cb_t*`) is the opposite: ref.ptrDepth is
+      // external stars and the typedef depth (incl. its own funcptr
+      // depth) is added, so handler_t* stays depth 2. Aliases nesting a
+      // funcptr (`typedef P (*cb_t)(void); typedef cb_t alias_t;`) route
+      // through this same direct/non-direct distinction at each link.
+      // Regression: tests/issue-9993-review-semantic-regressions.test.mjs
+      // CHCvj/CHCvp tests below (#9993-typedef-semantic, #9993-direct-funcptr-depth).
+      const candidates=binds.map((bind)=>({
+        bind,
+        sub:resolveRefBinding(bind.type,bind.unitId,new Set(seen),knownOrigin),
+      }));
+      if (candidates.some((c)=>!c.sub)) {
+        // Preserve the legacy no-binding fallback when no candidate
+        // resolves at all (e.g. degenerate self-typedefs) — for a single
+        // candidate, or for multiple candidates with one identical
+        // spelling (the pre-existing path also resolved binds[0] and
+        // fell back on null). A mix of resolved/unresolved candidates,
+        // or unresolved candidates with differing spellings, can never
+        // prove identity and must not guess.
+        if (candidates.every((c)=>!c.sub) &&
+            (candidates.length===1 || new Set(binds.map((b)=>fingerprint(b.type))).size<=1)) return null;
+        return {uncertain:true,ptrDelta:ptr};
+      }
+      const effectivePtrDelta=(c)=>ref.isFuncPtr?Math.max(1,ptr||0):ptr+(c.sub.ptrDelta||0);
+      if (candidates.some((c)=>c.sub.uncertain)) {
+        if (candidates.some((c)=>!c.sub.uncertain)) return {uncertain:true,ptrDelta:ptr};
+        const depths=new Set(candidates.map(effectivePtrDelta));
+        return depths.size<=1
+          ? {uncertain:true,ptrDelta:[...depths][0]??ptr,noVisible:candidates.some((c)=>!!c.sub.noVisible)}
+          : {uncertain:true,ptrDelta:ptr};
+      }
+      const semanticSignature=(c)=>{
+        const {bind,sub}=c;
+        const target=bind.type;
+        const isFuncPtrLink=Boolean(ref.isFuncPtr||target.isFuncPtr||sub.isFuncPtr||sub.kind==='funcptr');
+        const baseKind=sub.baseKind||sub.kind;
+        const canonicalName=sub.name?((baseKind==='primitive'?primitiveSynonyms.get(sub.name):undefined)??sub.name):null;
+        const enumIdentity=(sub.kind==='enum'||baseKind==='enum')
+          ? (sub.rep?[sub.rep.sig??null,sub.rep.itemsSig??null]:['enum-no-rep',sub.name??null])
+          : null;
+        let compositeIdentity=null;
+        if (sub.kind==='struct'||sub.kind==='union'||baseKind==='struct'||baseKind==='union') {
+          try {
+            compositeIdentity=sub.def
+              ? fingerprint([sub.def.pack??null,sub.def.explicitAlign??null,sub.def.fields??null])
+              : ['composite-no-def',sub.name??null];
+          } catch { compositeIdentity=['composite-unfingerprintable',sub.name??null]; }
+        }
+        let funcParams=null;
+        if (target.funcParams) {
+          try { funcParams=fingerprint({isVariadic:!!target.funcParams.isVariadic,params:(target.funcParams.params||[]).map((p)=>p?.type??null)}); }
+          catch { funcParams='funcparams-unfingerprintable'; }
+        }
+        return JSON.stringify([
+          isFuncPtrLink?'funcptr':sub.kind,
+          baseKind,
+          canonicalName,
+          enumIdentity,
+          compositeIdentity,
+          effectivePtrDelta(c),
+          sub.ptrDelta||0,
+          target.arrayLen??null,
+          sub.arrayLen??null,
+          (target.arrayLen||1)*(sub.arrayLen||1),
+          Boolean(target.isConst),
+          Boolean(sub.isConst),
+          Boolean(ref.isConst||target.isConst||sub.isConst),
+          Boolean(target.isFuncPtr),
+          Boolean(sub.isFuncPtr),
+          funcParams,
+        ]);
+      };
+      if (new Set(candidates.map(semanticSignature)).size>1) return {uncertain:true,ptrDelta:ptr};
+      const target=candidates[0].bind.type;
+      const sub=candidates[0].sub;
+      const mergedPtrDelta=effectivePtrDelta(candidates[0]);
+      const mergedSub={...sub,ptrDelta:mergedPtrDelta,arrayLen:(target.arrayLen||1)*(sub.arrayLen||1),isConst:Boolean(ref.isConst||target.isConst||sub.isConst)};
+      // Funcptr identity may live on this use site (`int_t (*fp)(void)`,
+      // direct: mergedPtrDelta is the external fp depth only), on the
+      // chosen typedef target directly (`handler_t`), or on a chained
+      // target (`typedef handler_t h2_t` -> h2's binding is already
+      // kind 'funcptr'). Any link makes the merged binding a funcptr;
+      // data-pointer chains set none of them.
       const isFuncPtrLink=Boolean(ref.isFuncPtr||target.isFuncPtr||sub.isFuncPtr||sub.kind==='funcptr');
-      return isFuncPtrLink?asFuncPtrBinding(mergedSub,ptr+sub.ptrDelta,mergedSub.isConst):mergedSub;
+      return isFuncPtrLink?asFuncPtrBinding(mergedSub,mergedPtrDelta,mergedSub.isConst):mergedSub;
     }
     let anyCandidate=(typedefBindingsByName.get(ref.name)?.length||0)>0;
     for (const kind of ['struct','union']) {
