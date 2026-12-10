@@ -853,6 +853,21 @@ test('PR #9993: new complex spellings and named aggregate ABI agree in JS and so
       try{assert.deepEqual(actual,{regs,partial:!!partial})}catch{failures.push({target:suite.target,type:c.type,operation,side,expected:{regs,partial:!!partial},actual})}
     }
   }
+  // Parent alignment must survive the mixed top-level members / nested
+  // layout spelling; the subsequent argument must retain its ABI position.
+  for (const suite of SUITES) {
+    const scalar={type:'uint64_t',bits:64,bytes:8};
+    const pair={type:'struct AlignedPair',aggregate:true,bits:128,bytes:16,
+      members:members('uint64_t'),layout:{alignment:16}};
+    const v={id:'nested-parent-alignment-following-argument',operation:'classifyArguments',
+      input:{callPrototype:{args:[scalar,pair,scalar]}}};
+    const pick=o=>o.arguments.map(a=>a.regs??(a.reg?[a.reg]:[]));
+    const expected=[['x0'],['x2','x3'],['x4']];
+    for (const [side,actual] of [['JS',executeJsClassifier(suite.plugin,v)],['WASM',executeWasmClassifier(loaded.exports,classifier,suite.target,v)]]) {
+      count++;
+      try { assert.deepEqual(pick(actual),expected); } catch { failures.push({target:suite.target,id:v.id,side,expected,actual:pick(actual)}); }
+    }
+  }
   console.log('PR9993 integrated ABI checks',count-failures.length,'/',count,JSON.stringify(failures));
   assert.deepEqual(failures,[]);
 });
