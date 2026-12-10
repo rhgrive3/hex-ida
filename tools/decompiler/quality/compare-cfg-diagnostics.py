@@ -208,24 +208,80 @@ def parse(s):
   return ('if',c,a,b)
  seq=block()
  if i!=len(flat):raise Unsupported('trailing body')
- return prefix,parts,g,g.seq(seq,0)
+ entry=g.seq(seq,0)
+ # Track only plain unsigned by-value parameters. Exclude a parameter if
+ # its name occurs in a declaration or in any potentially writing/escaping
+ # expression. This deliberately accepts fewer predicates than C permits.
+ g.stable_params=set()
+ if not re.search(r'^\s*#\s*(?!include\b)\w+',prefix,re.M):
+  candidates=set(re.findall(r'\buint(?:8|16|32|64)_t\s+(\w+)\s*(?=[,)])',lines[-1]))
+  for name in candidates:
+   if any(name in tokens(d) for d in parts):continue
+   safe=True
+   for kind,v,_ in g.nodes:
+    if kind in ('act','return'):
+     t=v
+    elif kind=='branch':
+     t=v[2]+v[3] if len(v)==4 and v[0]=='CMP' else v
+    else:continue
+    if name not in t:continue
+    if any(z in ('&','++','--') for z in t):safe=False;break
+    for i,z in enumerate(t):
+     if z in ('=','+=','-=','*=','/=','%=','|=','&=','^=','<<=','>>=') and name in t[:i]:
+      safe=False;break
+    if not safe:break
+   if safe:g.stable_params.add(name)
+ return prefix,parts,g,entry
+def stable_predicate(v,params):
+ if len(v)!=4 or v[:2]!=('CMP','=='):return False
+ a,b=v[2:]
+ def param(t):
+  t=strip(t)
+  return (len(t)==1 and t[0] in params) or (len(t)==4 and t[0]=='(' and t[2]==')' and
+    re.fullmatch(r'uint(?:8|16|32|64)_t',t[1]) and t[3] in params)
+ def literal(t):
+  t=strip(t)
+  return len(t)==1 and bool(re.fullmatch(r'(?:0[xX][0-9a-fA-F]+|[0-9]+)[uUlL]*',t[0]))
+ return param(a) and literal(b) or param(b) and literal(a)
+def resolve_known(g,i,facts):
+ seen=set()
+ while True:
+  i=g.resolve(i)
+  if i in seen:return -1
+  seen.add(i)
+  k,v,e=g.node(i)
+  if k!='branch' or v not in facts:return i
+  i=e[0 if facts[v] else 1]
 def compare(a,b):
  try:
   pa,da,g,x=parse(a);pb,db,h,y=parse(b)
   if (pa,da)!=(pb,db):return 'prefix/declarations',None
-  todo=[(x,y,None)];seen=set();parents={}
+  stable=g.stable_params & h.stable_params
+  gc=collections.Counter(v for k,v,_ in g.nodes if k=='branch' and stable_predicate(v,stable))
+  hc=collections.Counter(v for k,v,_ in h.nodes if k=='branch' and stable_predicate(v,stable))
+  # Limit the path state to repeated immutable predicates. All untracked
+  # conditions retain the original nondeterministic comparison.
+  tracked=set(sorted((v for v in gc.keys()|hc.keys() if max(gc[v],hc[v])>1),key=repr)[:8])
+  todo=[(x,y,(),None)];seen=set();parents={}
   while todo:
-   x,y,parent=todo.pop();x,y=g.resolve(x),h.resolve(y)
-   if (x,y) in seen:continue
-   seen.add((x,y));parents[(x,y)]=parent;ka,va,ea=g.node(x);kb,vb,eb=h.node(y)
+   x,y,known,parent=todo.pop();facts=dict(known)
+   x,y=resolve_known(g,x,facts),resolve_known(h,y,facts)
+   state=(x,y,known)
+   if state in seen:continue
+   seen.add(state);parents[state]=parent;ka,va,ea=g.node(x);kb,vb,eb=h.node(y)
+   if len(seen)>250000:return 'unsupported','immutable predicate state budget'
    if (ka,va,len(ea))!=(kb,vb,len(eb)):
-    trace=[];p=(x,y)
+    trace=[];p=state
     while parents[p] is not None:
      q,edge=parents[p];k,v,_=g.node(q[0]);
      if k=='branch':trace.append({'test':str(v)[:350],'truth':edge==0})
      p=q
     return 'mismatch',{'baseline':(ka,str(va)[:350]),'current':(kb,str(vb)[:350]),'branchTrace':list(reversed(trace))}
-   todo.extend((a,b,((x,y),i)) for i,(a,b) in enumerate(zip(ea,eb)))
+   for i,(next_a,next_b) in enumerate(zip(ea,eb)):
+    next_known=known
+    if ka=='branch' and va in tracked:
+     next_known=tuple(sorted((*known,(va,i==0)),key=repr))
+    todo.append((next_a,next_b,next_known,(state,i)))
   return 'proved',len(seen)
  except (Unsupported,RecursionError,ValueError,IndexError) as e:return 'unsupported',str(e)
 def verify_report(path):
@@ -266,6 +322,14 @@ def selftest():
  vec64='a = ((union { hex_vec64_t from; uint64_t to; }){ .from = b }).to;'
  if compare(fn(vec64+'\nreturn a;'),fn('if (1) {\n'+vec64+'\n}\nreturn a;'))[0]!='proved':raise AssertionError('vector64 bitcast')
  if compare(fn(vec64+'\nreturn a;'),fn(vec64.replace('.from = b','.from = a')+'\nreturn a;'))[0]=='proved':raise AssertionError('vector64 mutation')
+ # Re-testing the same immutable argument cannot change its truth value.
+ repeated='if ((uint32_t)a == 1) {\n if ((uint32_t)a == 1) {\n return 1;\n }\n}\nreturn 0;'
+ reduced='if ((uint32_t)a == 1) {\n return 1;\n}\nreturn 0;'
+ if compare(fn(repeated,'uint64_t a'),fn(reduced,'uint64_t a'))[0]!='proved':raise AssertionError('immutable parameter repetition')
+ for change in ['a = 0;','mutate(&a);','mutate(&(a));','a++;']:
+  first='if ((uint32_t)a == 1) {\n '+change+'\n if ((uint32_t)a == 1) {\n return 1;\n }\n}\nreturn 0;'
+  second='if ((uint32_t)a == 1) {\n '+change+'\n return 1;\n}\nreturn 0;'
+  if compare(fn(first,'uint64_t a'),fn(second,'uint64_t a'))[0]=='proved':raise AssertionError('mutable or escaped parameter')
  print('CFG diagnostic self-tests passed')
 if __name__=='__main__':
  if len(sys.argv)==2 and sys.argv[1]=='--self-test':selftest()
