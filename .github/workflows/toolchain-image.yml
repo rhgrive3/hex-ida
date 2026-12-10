@@ -29,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       snapshot:
-        description: 'Ubuntu snapshot timestamp (YYYYMMDDTHHMMSSZ; default: 2 days ago)'
+        description: 'Ubuntu snapshot timestamp (YYYYMMDDTHHMMSSZ; default: 2 days ago, transient HTTP failure fallback: 7 days ago)'
         required: false
         type: string
 
@@ -67,11 +67,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock"
-          snapshot="${INPUT_SNAPSHOT:-$(date -u -d '2 days ago' +%Y%m%dT000000Z)}"
-          [[ "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || { echo '::error::Invalid snapshot; expected YYYYMMDDTHHMMSSZ'; exit 1; }
           repo_lc="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           image_repo="ghcr.io/${repo_lc}-toolchain"
-          bash tools/ci/toolchains/build-shadow.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$snapshot" hex-ci-toolchain-local
+          bash tools/ci/toolchains/build-with-snapshot-fallback.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$INPUT_SNAPSHOT" hex-ci-toolchain-local
+          snapshot="$(sed -n 's/^snapshot=//p' "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock/image-lock.txt")"
+          [[ "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
           image_id="$(docker image inspect --format '{{.Id}}' hex-ci-toolchain-local)"
           [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]
           bash tools/ci/toolchains/prove-wasm.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$image_id"
@@ -180,9 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock"
-          snapshot="${INPUT_SNAPSHOT:-$(date -u -d '2 days ago' +%Y%m%dT000000Z)}"
-          [[ "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || { echo '::error::Invalid snapshot; expected YYYYMMDDTHHMMSSZ'; exit 1; }
-          bash tools/ci/toolchains/build-shadow.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$snapshot" hex-ci-toolchain-shadow
+          bash tools/ci/toolchains/build-with-snapshot-fallback.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$INPUT_SNAPSHOT" hex-ci-toolchain-shadow
           image_id="$(docker image inspect --format '{{.Id}}' hex-ci-toolchain-shadow)"
           bash tools/ci/toolchains/prove-wasm.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$image_id"
           bash tools/ci/toolchains/prove-production.sh "$RUNNER_TEMP/hex-toolchain-work/hex-toolchain-lock" "$image_id"

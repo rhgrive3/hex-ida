@@ -11,7 +11,7 @@ configure_snapshot() {
     printf 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/%s %s main universe\n' "$snapshot" "$suite"
   done > /etc/apt/sources.list
   APT_OPTS=(-o "Acquire::https::CaInfo=$ca" -o Acquire::Retries=3 -o Acquire::https::Timeout=45)
-  apt-get "${APT_OPTS[@]}" update
+  apt-get "${APT_OPTS[@]}" -o APT::Update::Error-Mode=any update
 }
 installed_inventory() {
   dpkg-query -W -f='${binary:Package}=${Version}\n' | LC_ALL=C sort

@@ -440,3 +440,45 @@ test('quality canonical artifact requires successful measurement and validated f
   assert.match(yaml, /validate-report\.mjs "\$BASE_REPORT" "\$BASE_SHA" tools\/decompiler\/corpus\/corpus-v1\.sha256\.json reports\/wo1-quality\/baseline\/function-output\.json/);
   assert.match(yaml, /validate-report\.mjs "\$HEAD_REPORT" "\$TARGET_SHA" tools\/decompiler\/corpus\/corpus-v1\.sha256\.json reports\/wo1-quality\/function-output\.json/);
 });
+
+test('toolchain snapshot fallback is bounded, explicit snapshots stay strict, and partial evidence is discarded', () => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-snapshot-fallback-'));
+  try {
+    const script=path.join(dir,'build-with-snapshot-fallback.sh');
+    fs.copyFileSync(new URL('../../tools/ci/toolchains/build-with-snapshot-fallback.sh',import.meta.url),script);
+    const mock=[
+      '#!/usr/bin/env bash',
+      'set -eu',
+      'printf "%s\\n" "$2" >> "$CALLS"',
+      'case "$SCENARIO" in',
+      ' transient) if [[ $(wc -l < "$CALLS") == 1 ]]; then echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; touch "$1/partial"; exit 100; fi;;',
+      ' invalid) echo "signature verification failed"; exit 1;;',
+      ' both) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; exit 100;;',
+      ' mixed) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; echo "Hash Sum mismatch"; exit 100;;',
+      ' wrong) printf "snapshot=20000101T000000Z\\n" > "$1/image-lock.txt"; exit 0;;',
+      'esac',
+      'printf "snapshot=%s\\n" "$2" > "$1/image-lock.txt"',
+    ].join('\n');
+    fs.writeFileSync(path.join(dir,'build-shadow.sh'),mock);
+    for(const [name,mode,requested,count,pass] of [
+      ['fallback','transient','',2,true],
+      ['signature','invalid','',1,false],
+      ['both-down','both','',2,false],
+      ['integrity','mixed','',1,false],
+      ['wrong-lock','wrong','',1,false],
+      ['explicit','transient','20261208T000000Z',1,false],
+    ]) {
+      const out=path.join(dir,name),calls=path.join(dir,name+'.calls');
+      fs.mkdirSync(out);
+      const r=spawnSync('bash',[script,out,requested,'mock'],{encoding:'utf8',env:{...process.env,CALLS:calls,SCENARIO:mode}});
+      assert.equal(r.status===0,pass,r.stdout+r.stderr);
+      const attempted=fs.readFileSync(calls,'utf8').trim().split('\n');
+      assert.equal(attempted.length,count);
+      if(pass) {
+        assert.notEqual(attempted[0],attempted[1]);
+        assert.deepEqual(fs.readdirSync(out),['image-lock.txt']);
+        assert.equal(fs.readFileSync(path.join(out,'image-lock.txt'),'utf8'),'snapshot='+attempted[1]+'\n');
+      } else assert.deepEqual(fs.readdirSync(out),[]);
+    }
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});
