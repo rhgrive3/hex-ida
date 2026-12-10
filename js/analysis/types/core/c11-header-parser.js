@@ -1383,10 +1383,23 @@ export function parseLocalTypesHeader(source, options = {}) {
   // bind to a tag/typedef definition visible in its declaring unit.
   // WeakMaps keep the public ref/def shapes unchanged.
   const refUnitIds=new WeakMap();
+  const refContexts=new WeakMap();
   const refBindings=new WeakMap();
   const typedefBindings=[];
-  const setRefUnit=(ref,line)=>{ if(ref&&typeof ref==='object') refUnitIds.set(ref,scopeIdForLine(line||0)); return ref; };
-  const copyRefUnit=(dst,src)=>{ if(dst&&src&&typeof src==='object'&&refUnitIds.has(src)) refUnitIds.set(dst,refUnitIds.get(src)); return dst; };
+  const setRefUnit=(ref,line)=>{
+    if(ref&&typeof ref==='object'){
+      refUnitIds.set(ref,scopeIdForLine(line||0));
+      refContexts.set(ref,uncertainConditionByLine.get(line)??'');
+    }
+    return ref;
+  };
+  const copyRefUnit=(dst,src)=>{
+    if(dst&&src&&typeof src==='object'&&refUnitIds.has(src)){
+      refUnitIds.set(dst,refUnitIds.get(src));
+      refContexts.set(dst,refContexts.get(src));
+    }
+    return dst;
+  };
   const unitScopes = Array.isArray(options.sourceUnitScopes) ? options.sourceUnitScopes : null;
   const unitIncludedBy = Array.isArray(options.unitIncludedBy) ? options.unitIncludedBy : null;
   const scopeIdForLine = (line) => {
@@ -1404,6 +1417,11 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
     }
     return unitScopes[best].scopeId ?? best;
+  };
+  const defVisibleToUnit=(defUnitId,refUnitId)=>{
+    if (defUnitId===refUnitId) return true;
+    if (!unitIncludedBy) return !unitScopes;
+    return !!unitIncludedBy[defUnitId]?.has(refUnitId);
   };
   const unitsCoVisible = (a, b) => {
     if (a === b) return true;
@@ -1477,9 +1495,14 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
     return true;
   };
-  const setEnumValue = (name, ctx, val) => {
-    let byCtx = enumValueEnv.get(name);
-    if (!byCtx) { byCtx = new Map(); enumValueEnv.set(name, byCtx); }
+  // #10046: independent a.h and b.h can define N as 16 and 32. Keep
+  // their arrays exact while a common includer sees conflicting values.
+  // Regression: tests/c11-header-9993-attribute-enum.test.mjs.
+  const setEnumValue = (name, ctx, unitId, val) => {
+    let byUnit = enumValueEnv.get(name);
+    if (!byUnit) { byUnit = new Map(); enumValueEnv.set(name, byUnit); }
+    let byCtx = byUnit.get(unitId);
+    if (!byCtx) { byCtx = new Map(); byUnit.set(unitId, byCtx); }
     if (byCtx.has(ctx) && byCtx.get(ctx) !== val) {
       byCtx.set(ctx, null);
     } else {
@@ -1533,15 +1556,18 @@ export function parseLocalTypesHeader(source, options = {}) {
     };
     return covers(contextMaps, base);
   };
-  const getEnumValueAt = (name, useCtx) => {
-    const byCtx = enumValueEnv.get(name);
-    if (!byCtx || byCtx.size === 0) return undefined;
+  const getEnumValueAt = (name, useCtx, useUnit) => {
+    const byUnit = enumValueEnv.get(name);
+    if (!byUnit) return undefined;
     const useMap = parseContextMap(useCtx);
     const applicable = [];
-    for (const [defCtx, val] of byCtx) {
-      const defMap = parseContextMap(defCtx);
-      if (!contextsMutuallyExclusive(defMap, useMap)) {
-        applicable.push({ defCtx, defMap, val });
+    for (const [defUnit, byCtx] of byUnit) {
+      if (!defVisibleToUnit(defUnit, useUnit)) continue;
+      for (const [defCtx, val] of byCtx) {
+        const defMap = parseContextMap(defCtx);
+        if (!contextsMutuallyExclusive(defMap, useMap)) {
+          applicable.push({ defMap, val });
+        }
       }
     }
     if (applicable.length === 0) return undefined;
@@ -1573,11 +1599,12 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (token.type !== 'ident') continue;
       const facts = macroByLine.get(token.line);
       const useCtx = uncertainConditionByLine.get(token.line) ?? '';
-      let value = facts?.has(token.value) ? facts.get(token.value) : getEnumValueAt(token.value, useCtx);
+      const useUnit = scopeIdForLine(token.line);
+      let value = facts?.has(token.value) ? facts.get(token.value) : getEnumValueAt(token.value, useCtx, useUnit);
       if (value === NO_BARE_MACRO_EXPANSION) {
         // A function-like invocation is not modeled; only the bare identifier
         // can refer to an enum, and only if that enum is known here.
-        value = exprTokens[i + 1]?.value === '(' ? null : (getEnumValueAt(token.value, useCtx) ?? null);
+        value = exprTokens[i + 1]?.value === '(' ? null : (getEnumValueAt(token.value, useCtx, useUnit) ?? null);
       }
       if (value === null || (seen.has(token.value) && seen.get(token.value) !== value)) return {value:null, unknownMacro:true};
       seen.set(token.value, value);
@@ -1976,12 +2003,12 @@ export function parseLocalTypesHeader(source, options = {}) {
           // width retained, omitted names explicit via diagnostics/omittedItems,
           // without marking the whole enum/function unusable (no layoutUnknown).
           diagnostics.push({ line: itemTok.line, message: `Unresolved enum constant ${enumName}.${itemTok.value}` });
-          setEnumValue(itemTok.value, enumContext, null);
+          setEnumValue(itemTok.value, enumContext, scopeIdForLine(itemTok.line), null);
           nextValUnknown = true;
         } else {
           const jsVal = val >= MIN_SAFE_BIGINT && val <= MAX_SAFE_BIGINT ? Number(val) : val;
           items.push({ name: itemTok.value, value: jsVal });
-          setEnumValue(itemTok.value, enumContext, jsVal);
+          setEnumValue(itemTok.value, enumContext, scopeIdForLine(itemTok.line), jsVal);
           nextVal = val + 1n;
           nextValUnknown = false;
         }
@@ -2863,11 +2890,6 @@ export function parseLocalTypesHeader(source, options = {}) {
   // uncertain, without poisoning representatives for units that see
   // only one of them (F1). Refs with no visible candidate keep legacy
   // fallback (see noVisibleBinding for the scoped-mode exception).
-  const defVisibleToUnit=(defUnitId,refUnitId)=>{
-    if (defUnitId===refUnitId) return true;
-    if (!unitIncludedBy) return !unitScopes;
-    return !!unitIncludedBy[defUnitId]?.has(refUnitId);
-  };
   // #10046: an enum may name a typedef in an included header. The SDK
   // discovery pass sees it before that header is loaded, so size lookup
   // must be safe before scoped representatives have been built.
@@ -3191,7 +3213,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
     return id;
   }
-  const resolveRefBinding=(ref,fallbackUnitId=0,seen=new Set(),originKnown=false)=>{
+  const resolveRefBinding=(ref,fallbackUnitId=0,seen=new Set(),originKnown=false,conditionScoped=false)=>{
     if (!ref||seen.has(ref)) return null;
     seen.add(ref);
     const hasProvenance=refUnitIds.has(ref);
@@ -3222,7 +3244,14 @@ export function parseLocalTypesHeader(source, options = {}) {
       return ref.isFuncPtr?asFuncPtrBinding(resolved.binding,ptr,ref.isConst):resolved.binding;
     }
     if (ref.kind!=='named') return null;
-    const binds=(typedefBindingsByName.get(ref.name)||[]).filter((b)=>defVisibleToUnit(b.unitId,origin));
+    // #10046: wide() and narrow() in opposite conditional arms bind
+    // to their own T. An unconditional use still needs full branch coverage.
+    const useContext=parseContextMap(refContexts.get(ref)??'');
+    const binds=(typedefBindingsByName.get(ref.name)||[]).filter((b)=>
+      defVisibleToUnit(b.unitId,origin)&&(!conditionScoped||!contextsMutuallyExclusive(parseContextMap(b.context),useContext)));
+    if(conditionScoped&&binds.length&&!contextCoversAllWorlds(binds.map((b)=>parseContextMap(b.context)),useContext)){
+      return {uncertain:true,ptrDelta:ptr};
+    }
     // Ordinary primitive shadowing: a builtin primitive name with no
     // visible typedef keeps legacy primitive fallback, even if another
     // unit defines an enum/struct/typedef under the same name.
@@ -3255,7 +3284,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       // CHCvj/CHCvp tests below (#9993-typedef-semantic, #9993-direct-funcptr-depth).
       const candidates=binds.map((bind)=>({
         bind,
-        sub:resolveRefBinding(bind.type,bind.unitId,new Set(seen),knownOrigin),
+        sub:resolveRefBinding(bind.type,bind.unitId,new Set(seen),knownOrigin,conditionScoped),
       }));
       if (candidates.some((c)=>!c.sub)) {
         // Preserve the legacy no-binding fallback when no candidate
@@ -3371,14 +3400,14 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
     return anyCandidate?noVisibleBinding(ptr):null;
   };
-  const visitRefForBinding=(ref,fallbackUnitId=0,seen=new Set())=>{
+  const visitRefForBinding=(ref,fallbackUnitId=0,seen=new Set(),conditionScoped=false)=>{
     if (!ref||typeof ref!=='object'||seen.has(ref)) return;
     seen.add(ref);
-    const binding=resolveRefBinding(ref,fallbackUnitId);
+    const binding=resolveRefBinding(ref,fallbackUnitId,new Set(),false,conditionScoped);
     if (binding) refBindings.set(ref,binding);
     const origin=refUnitIds.has(ref)?refUnitIds.get(ref):fallbackUnitId;
     const nested=ref.funcParams?.params;
-    if (Array.isArray(nested)) for (const p of nested) visitRefForBinding(p?.type,origin,seen);
+    if (Array.isArray(nested)) for (const p of nested) visitRefForBinding(p?.type,origin,seen,conditionScoped);
   };
   // CHCvf: bind fields of every per-unit composite rep first (not only
   // the global last def in structs/unions), so earlier units' defs get
@@ -3389,8 +3418,8 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
   for (const fn of functions) {
     const unitId=scopeIdForLine(fn.line||0);
-    visitRefForBinding(fn.retType,unitId);
-    if (Array.isArray(fn.params)) for (const p of fn.params) visitRefForBinding(p?.type,unitId);
+    visitRefForBinding(fn.retType,unitId,new Set(),true);
+    if (Array.isArray(fn.params)) for (const p of fn.params) visitRefForBinding(p?.type,unitId,new Set(),true);
   }
   for (const binding of typedefBindings) visitRefForBinding(binding.type,scopeIdForLine(binding.line||0));
   for (const cls of objcClasses) {
