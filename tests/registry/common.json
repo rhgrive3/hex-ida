@@ -18611,6 +18611,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/semantic-v2/x86-abi-floating-scalar.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/x86-abi-type-clobber.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/semantic/bounded-node-suite.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
