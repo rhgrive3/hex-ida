@@ -2916,3 +2916,108 @@ test('direct funcptr depth excludes pointer-valued return depth (#9993-direct-fu
   assert.equal(compileParsedHeaderToIr(scoped).functions.find((f) => f.name === 'use')?.paramHexTypes[0], FUNC_PTR_1);
   assert.equal(compileParsedHeaderToIr(scoped).functions.find((f) => f.name === 'use_ptr')?.paramHexTypes[0], FUNC_PTR_2);
 });
+
+// PR #9993 case A3 (regression ID #9993-funcptr-param-semantic): identical
+// callback typedefs whose parameter is spelled through a declaration-scope
+// alias in one unit and directly in the other were withheld from an
+// includer that sees both. Concrete failing input on integrated HEAD
+// 298671376 (and e604eaf69/c83f34df): a.h `typedef long LI; typedef void
+// (*CB)(LI);`, b.h `typedef void (*CB)(long);`, c.h includes both and
+// declares `void use(CB); CB get(void);` — use/get were ABSENT, where
+// baseline 8e01f482 published both. Expected: semantically identical
+// callback params resolve in their declaration scope and publish at
+// depth-1 FUNC_PTR (0x610001, 0x620001 for CB*), while conflicting
+// callback params (different enum identities, pointer depth, const,
+// array length, chained ultimate params, or an unresolvable param type)
+// stay withheld from the includer (CB* degrades to opaque void*) and
+// each own-unit use keeps its own type. This test FAILS on 298671376 and
+// passes on the fix.
+test('callback typedef params compare by declaration-scope semantics (#9993-funcptr-param-semantic A3)', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { TIL_NS } = await import('../js/analysis/types/core/til-lite-data.js');
+  const FUNC_PTR_1 = 0x610001;
+  const FUNC_PTR_2 = 0x620001;
+  const parseBatch = async (inputs) => {
+    const res = await compileSdkBatch(inputs.map(([path, content]) => ({ path, content })), { compress: false });
+    const merged = { functions: [], structLayouts: [], types: [], enums: [] };
+    for (const pack of res.packs) {
+      const parsed = parseTil1Buffer(pack.tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: pack.typeCount });
+      merged.functions.push(...parsed.functions);
+      merged.structLayouts.push(...parsed.structLayouts);
+      merged.types.push(...parsed.types);
+      merged.enums.push(...parsed.enums);
+    }
+    return merged;
+  };
+  const fnOf = (parsed, name) => parsed.functions.find((f) => f.name === name);
+  const param0 = (parsed, name) => fnOf(parsed, name)?.paramHexTypes[0];
+  const includer = (body) => '#include "a.h"\n#include "b.h"\n' + body;
+
+  // A3 verbatim: alias-spelled param in a.h vs primitive in b.h.
+  const a3 = await parseBatch([
+    ['a.h', 'typedef long LI;\ntypedef void (*CB)(LI);\n'],
+    ['b.h', 'typedef void (*CB)(long);\n'],
+    ['c.h', includer('void use(CB c);\nCB get(void);\nvoid usePtr(CB *c);\nCB *getPtr(void);\n')],
+  ]);
+  assert.equal(param0(a3, 'use'), FUNC_PTR_1, 'A3 use(CB) must publish at depth-1 FUNC_PTR');
+  assert.equal(fnOf(a3, 'get')?.retHexType, FUNC_PTR_1, 'A3 CB get() must publish at depth-1 FUNC_PTR');
+  assert.equal(param0(a3, 'usePtr'), FUNC_PTR_2, 'A3 use(CB*) must publish at depth-2 FUNC_PTR');
+  assert.equal(fnOf(a3, 'getPtr')?.retHexType, FUNC_PTR_2, 'A3 CB* get() must publish at depth-2 FUNC_PTR');
+
+  // Qualifiers, alias chains, typedef-array params, chained funcptr
+  // aliases and identical-enum params spelled differently must still
+  // compare equal when their declaration-scope semantics are equal.
+  const positives = [
+    ['const-ptr', 'typedef long LI;\ntypedef void (*CB)(const LI *);\n', 'typedef void (*CB)(const long *);\n'],
+    ['alias-chain', 'typedef long LI;\ntypedef LI LI2;\ntypedef void (*CB)(LI2);\n', 'typedef void (*CB)(signed long);\n'],
+    ['array-typedef', 'typedef long A[3];\ntypedef void (*CB)(A);\n', 'typedef long A[3];\ntypedef void (*CB)(A);\n'],
+    ['chained-funcptr', 'typedef void (*H)(long);\ntypedef H CB;\n', 'typedef void (*H)(long);\ntypedef H CB;\n'],
+    ['enum-alias', 'enum E : unsigned char { A = 1 };\ntypedef enum E ET;\ntypedef void (*CB)(ET);\n', 'enum E : unsigned char { A = 1 };\ntypedef void (*CB)(enum E);\n'],
+    ['variadic', 'typedef long LI;\ntypedef void (*CB)(LI, ...);\n', 'typedef void (*CB)(long, ...);\n'],
+  ];
+  for (const [label, aSrc, bSrc] of positives) {
+    const parsed = await parseBatch([
+      ['a.h', aSrc],
+      ['b.h', bSrc],
+      ['c.h', includer('void use(CB c);\nCB get(void);\n')],
+    ]);
+    assert.equal(param0(parsed, 'use'), FUNC_PTR_1, `${label}: semantically identical CB must publish from includer`);
+    assert.equal(fnOf(parsed, 'get')?.retHexType, FUNC_PTR_1, `${label}: CB return must publish from includer`);
+  }
+
+  // Conflicting callback params must remain withheld from the includer
+  // (CB* degrades to opaque void*); no blank syntactic shortcut may
+  // equate them. Own-unit uses are exercised in the enum-width case.
+  const negatives = [
+    ['param-ptr-depth', 'typedef long LI;\ntypedef void (*CB)(LI);\n', 'typedef void (*CB)(long *);\n'],
+    ['param-const', 'typedef void (*CB)(const long);\n', 'typedef void (*CB)(long);\n'],
+    ['param-array-len', 'typedef long A[3];\ntypedef void (*CB)(A);\n', 'typedef long A[4];\ntypedef void (*CB)(A);\n'],
+    ['chained-param', 'typedef void (*H)(long);\ntypedef H CB;\n', 'typedef void (*H)(int);\ntypedef H CB;\n'],
+    ['enum-items', 'enum E : unsigned char { A = 1 };\ntypedef void (*CB)(enum E);\n', 'enum E : unsigned char { BB = 2 };\ntypedef void (*CB)(enum E);\n'],
+    ['variadic-vs-fixed', 'typedef void (*CB)(long, ...);\n', 'typedef void (*CB)(long);\n'],
+    ['unknown-param', 'typedef void (*CB)(Mystery);\n', 'typedef void (*CB)(Mystery);\n'],
+  ];
+  for (const [label, aSrc, bSrc] of negatives) {
+    const parsed = await parseBatch([
+      ['a.h', aSrc],
+      ['b.h', bSrc],
+      ['c.h', includer('void use(CB c);\nCB get(void);\nvoid usePtr(CB *c);\n')],
+    ]);
+    assert.equal(fnOf(parsed, 'use'), undefined, `${label}: conflicting CB param must withhold includer use`);
+    assert.equal(fnOf(parsed, 'get'), undefined, `${label}: conflicting CB param must withhold includer return`);
+    assert.equal(param0(parsed, 'usePtr'), 0x10001, `${label}: conflicting CB* must degrade to opaque void*`);
+  }
+
+  // Different enum identities (width and enumerators) in callback params.
+  const enumConflict = await parseBatch([
+    ['a.h', 'enum E : unsigned char { A = 1 };\ntypedef void (*CB)(enum E);\nvoid useA(CB c);\n'],
+    ['b.h', 'enum E : unsigned long long { B = 2 };\ntypedef void (*CB)(enum E);\nvoid useB(CB c);\n'],
+    ['c.h', includer('void use(CB c);\nCB get(void);\nvoid usePtr(CB *c);\n')],
+  ]);
+  assert.equal(param0(enumConflict, 'useA'), FUNC_PTR_1, 'a.h own-unit CB use must keep FUNC_PTR');
+  assert.equal(param0(enumConflict, 'useB'), FUNC_PTR_1, 'b.h own-unit CB use must keep FUNC_PTR');
+  assert.equal(fnOf(enumConflict, 'use'), undefined, 'different-enum-identity CB params must withhold includer use');
+  assert.equal(fnOf(enumConflict, 'get'), undefined, 'different-enum-identity CB params must withhold includer return');
+  assert.equal(param0(enumConflict, 'usePtr'), 0x10001, 'different-enum-identity CB* must degrade to opaque void*');
+});

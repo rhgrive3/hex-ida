@@ -2941,6 +2941,93 @@ export function parseLocalTypesHeader(source, options = {}) {
     ptrDelta:Math.max(1,ptrDelta||0),
     isConst:Boolean(isConst||base.isConst),
   });
+  // PR #9993 A3 (#9993-funcptr-param-semantic): callback parameters
+  // must be compared by declaration-scope semantics, not raw spelling.
+  // Concrete failing input on 298671376/e604eaf69/c83f34df (publishes on
+  // 8e01f482): a.h `typedef long LI; typedef void (*CB)(LI);`, b.h
+  // `typedef void (*CB)(long);`, c.h includes both and declares
+  // `void use(CB); CB get(void);` — fingerprint(named LI) !=
+  // fingerprint(primitive long) withheld legitimate use/get. Expected:
+  // resolve each param at its declaring typedef's unit (primitive
+  // synonyms, typedef chains, enum rep sig+itemsSig, composite def,
+  // const, ptrDepth/arrayLen, nested funcptr params) and publish
+  // 0x610001; different enum identities or any unknown/uncertain/
+  // cyclic/over-budget param yields a fresh tainted signature id that
+  // can never compare equal, so multi-candidate uses stay withheld
+  // (single-candidate uses are unaffected). Work is bounded by the
+  // maxDepth path length and a per-candidate visit budget; clean
+  // (untainted) results are memoised by ref object so shared
+  // funcptr-param subgraphs (diamonds) stay linear, and signatures
+  // are interned ids so shared subgraphs do not expand as strings.
+  // Regression: tests/issue-9993-review-semantic-regressions.test.mjs
+  // "callback typedef params compare by declaration-scope semantics
+  // (#9993-funcptr-param-semantic A3)".
+  const funcParamSigIntern=new Map();
+  let funcParamSigUnknownSeq=0;
+  const internFuncParamSig=(parts)=>{
+    const key=JSON.stringify(parts);
+    let id=funcParamSigIntern.get(key);
+    if (id===undefined) { id=funcParamSigIntern.size+1; funcParamSigIntern.set(key,id); }
+    return id;
+  };
+  const funcParamSigCache=new WeakMap();
+  function semanticFuncParamTypeId(ref,fallbackUnitId=0,seenRefs=new Set(),budget=null,knownOrigin=false){
+    if (!budget) budget={remaining:8192,taintCount:0};
+    const unknown=()=>{ budget.taintCount++; return --funcParamSigUnknownSeq; };
+    if (!ref||typeof ref!=='object') return unknown();
+    if (seenRefs.has(ref)||seenRefs.size>maxDepth) return unknown();
+    if (budget.remaining--<=0) return unknown();
+    const cacheKey=`${fallbackUnitId}:${knownOrigin?1:0}`;
+    const cached=funcParamSigCache.get(ref)?.get(cacheKey);
+    if (cached!==undefined) return cached;
+    const taintBefore=budget.taintCount;
+    let binding=null;
+    try { binding=resolveRefBinding(ref,fallbackUnitId,new Set(seenRefs),knownOrigin); }
+    catch { return unknown(); }
+    if (!binding||binding.uncertain) return unknown();
+    const effectiveOrigin=refUnitIds.has(ref)?refUnitIds.get(ref):fallbackUnitId;
+    const baseKind=binding.baseKind||binding.kind;
+    const canonicalName=binding.name?((baseKind==='primitive'?primitiveSynonyms.get(binding.name):undefined)??binding.name):null;
+    const enumIdentity=(binding.kind==='enum'||baseKind==='enum')
+      ? (binding.rep?[binding.rep.sig??null,binding.rep.itemsSig??null]:['enum-no-rep',binding.name??null])
+      : null;
+    let compositeIdentity=null;
+    if (binding.kind==='struct'||binding.kind==='union'||baseKind==='struct'||baseKind==='union') {
+      try {
+        compositeIdentity=binding.def
+          ? fingerprint([binding.def.pack??null,binding.def.explicitAlign??null,binding.def.fields??null])
+          : ['composite-no-def',binding.name??null];
+      } catch { compositeIdentity=['composite-unfingerprintable',binding.name??null]; }
+    }
+    const nextSeen=new Set(seenRefs); nextSeen.add(ref);
+    const retainedFuncParams=binding.funcParams??ref.funcParams??null;
+    let funcParamsId=null;
+    if (retainedFuncParams&&(binding.isFuncPtr||binding.kind==='funcptr'||ref.isFuncPtr)) {
+      const fpOrigin=binding.funcParams?(binding.funcParamsOriginUnitId??effectiveOrigin):effectiveOrigin;
+      const paramIds=(retainedFuncParams.params||[]).map((p)=>semanticFuncParamTypeId(p?.type,fpOrigin,nextSeen,budget,true));
+      funcParamsId=internFuncParamSig(['funcparams',Boolean(retainedFuncParams.isVariadic),paramIds]);
+    }
+    const id=internFuncParamSig([
+      (binding.isFuncPtr||binding.kind==='funcptr')?'funcptr':binding.kind,
+      baseKind,
+      canonicalName,
+      enumIdentity,
+      compositeIdentity,
+      binding.ptrDelta||0,
+      binding.arrayLen||1,
+      ref.arrayLen??null,
+      Boolean(binding.isConst),
+      Boolean(ref.isConst),
+      Boolean(binding.isFuncPtr),
+      funcParamsId,
+    ]);
+    if (budget.taintCount===taintBefore) {
+      let byKey=funcParamSigCache.get(ref);
+      if (!byKey) { byKey=new Map(); funcParamSigCache.set(ref,byKey); }
+      byKey.set(cacheKey,id);
+    }
+    return id;
+  }
   const resolveRefBinding=(ref,fallbackUnitId=0,seen=new Set(),originKnown=false)=>{
     if (!ref||seen.has(ref)) return null;
     seen.add(ref);
@@ -2951,7 +3038,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     const ptr=ref.ptrDepth||0;
     if (ref.kind==='primitive') {
       if (!resolvePrimitiveForAbi(ref.name)) return null;
-      const primitiveBinding={kind:'primitive',name:ref.name,ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+      const primitiveBinding={kind:'primitive',name:ref.name,ptrDelta:ptr,isConst:Boolean(ref.isConst),...(ref.funcParams?{funcParams:ref.funcParams,funcParamsOriginUnitId:origin}:null)};
       return ref.isFuncPtr?asFuncPtrBinding(primitiveBinding,ptr,ref.isConst):primitiveBinding;
     }
     if (ref.kind==='enum') {
@@ -2961,7 +3048,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (!visible.length) return noVisibleBinding(ptr);
       if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
       if (enumRepsConflict(visible)) return {uncertain:true,ptrDelta:ptr};
-      const enumBinding={kind:'enum',name:ref.name,rep:visible[0],ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+      const enumBinding={kind:'enum',name:ref.name,rep:visible[0],ptrDelta:ptr,isConst:Boolean(ref.isConst),...(ref.funcParams?{funcParams:ref.funcParams,funcParamsOriginUnitId:origin}:null)};
       return ref.isFuncPtr?asFuncPtrBinding(enumBinding,ptr,ref.isConst):enumBinding;
     }
     if (ref.kind==='struct'||ref.kind==='union') {
@@ -2970,7 +3057,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const visible=list.filter((d)=>defVisibleToUnit(d.unitId,origin));
       if (!visible.length) return noVisibleBinding(ptr);
       if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
-      const compositeBinding={kind:ref.kind,name:ref.name,def:visible[visible.length-1].def,ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+      const compositeBinding={kind:ref.kind,name:ref.name,def:visible[visible.length-1].def,ptrDelta:ptr,isConst:Boolean(ref.isConst),...(ref.funcParams?{funcParams:ref.funcParams,funcParamsOriginUnitId:origin}:null)};
       return ref.isFuncPtr?asFuncPtrBinding(compositeBinding,ptr,ref.isConst):compositeBinding;
     }
     if (ref.kind!=='named') return null;
@@ -3047,9 +3134,20 @@ export function parseLocalTypesHeader(source, options = {}) {
           } catch { compositeIdentity=['composite-unfingerprintable',sub.name??null]; }
         }
         let funcParams=null;
-        if (target.funcParams) {
-          try { funcParams=fingerprint({isVariadic:!!target.funcParams.isVariadic,params:(target.funcParams.params||[]).map((p)=>p?.type??null)}); }
-          catch { funcParams='funcparams-unfingerprintable'; }
+        const fpSource=target.funcParams
+          ? {funcParams:target.funcParams,originUnitId:bind.unitId}
+          : sub.funcParams
+            ? {funcParams:sub.funcParams,originUnitId:sub.funcParamsOriginUnitId??bind.unitId}
+            : null;
+        if (fpSource) {
+          try {
+            const budget={remaining:8192,taintCount:0};
+            const paramSeen=new Set(seen); paramSeen.add(target);
+            const paramIds=(fpSource.funcParams.params||[]).map((p)=>semanticFuncParamTypeId(p?.type,fpSource.originUnitId,paramSeen,budget,true));
+            funcParams=internFuncParamSig(['funcparams',Boolean(fpSource.funcParams.isVariadic),paramIds]);
+          } catch { funcParams=['funcparams-unfingerprintable',bind.unitId]; }
+        } else if (isFuncPtrLink&&(target.isFuncPtr||sub.isFuncPtr||sub.kind==='funcptr')) {
+          funcParams=['funcparams-unresolved',bind.unitId,target.name??sub.name??null];
         }
         return JSON.stringify([
           isFuncPtrLink?'funcptr':sub.kind,
@@ -3075,6 +3173,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const sub=candidates[0].sub;
       const mergedPtrDelta=effectivePtrDelta(candidates[0]);
       const mergedSub={...sub,ptrDelta:mergedPtrDelta,arrayLen:(target.arrayLen||1)*(sub.arrayLen||1),isConst:Boolean(ref.isConst||target.isConst||sub.isConst)};
+      if (ref.funcParams) { mergedSub.funcParams=ref.funcParams; mergedSub.funcParamsOriginUnitId=origin; }
       // Funcptr identity may live on this use site (`int_t (*fp)(void)`,
       // direct: mergedPtrDelta is the external fp depth only), on the
       // chosen typedef target directly (`handler_t`), or on a chained
@@ -3092,7 +3191,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const visible=list.filter((d)=>defVisibleToUnit(d.unitId,origin));
       if (!visible.length) continue;
       if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
-      const bareCompositeBinding={kind,name:ref.name,def:visible[visible.length-1].def,ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+      const bareCompositeBinding={kind,name:ref.name,def:visible[visible.length-1].def,ptrDelta:ptr,isConst:Boolean(ref.isConst),...(ref.funcParams?{funcParams:ref.funcParams,funcParamsOriginUnitId:origin}:null)};
       return ref.isFuncPtr?asFuncPtrBinding(bareCompositeBinding,ptr,ref.isConst):bareCompositeBinding;
     }
     const reps=enumRepsByName.get(ref.name);
@@ -3102,7 +3201,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (visible.length) {
         if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
         if (enumRepsConflict(visible)) return {uncertain:true,ptrDelta:ptr};
-        const bareEnumBinding={kind:'enum',name:ref.name,rep:visible[0],ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+        const bareEnumBinding={kind:'enum',name:ref.name,rep:visible[0],ptrDelta:ptr,isConst:Boolean(ref.isConst),...(ref.funcParams?{funcParams:ref.funcParams,funcParamsOriginUnitId:origin}:null)};
         return ref.isFuncPtr?asFuncPtrBinding(bareEnumBinding,ptr,ref.isConst):bareEnumBinding;
       }
     }
