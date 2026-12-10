@@ -1426,6 +1426,64 @@ int main(void) {
     rmdir(b1dir);
   }
 
+  // Batch 2 independent semantic audit regressions (HEX-AUD-010/011/012/015 + S2):
+  // W-register zero-ext across ir_expr_simplify, 32-bit scaled load wrap,
+  // 64-bit diamond & rotating loop PHI width preservation, and magic-div Case E width guards.
+  {
+    static const uint32_t aud010_dblnot_words[]  = {0x2A2003E0u, 0x2A2003E0u, 0x8B010000u, 0xD65F03C0u};
+    static const uint32_t aud010_mba_words[]     = {0x0A010008u, 0x0A210009u, 0x2A090100u, 0x8B020000u, 0xD65F03C0u};
+    static const uint32_t aud010_csel_al_words[] = {0x7100001Fu, 0x1A82E020u, 0x8B030000u, 0xD65F03C0u};
+    static const uint32_t aud011_scale32_words[] = {0x531E7421u, 0xB8616800u, 0xD65F03C0u};
+    static const uint32_t aud012_diamond_words[] = {0x7100005Fu, 0x54000060u, 0xB9400000u, 0x14000002u, 0x8B030020u, 0xD65F03C0u};
+    static const uint32_t aud015_add32_words[]   = {0x937FFC01u, 0xD37EFC21u, 0x0B010001u, 0x9342FC20u, 0xD65F03C0u};
+    static const uint32_t aud015_cmp32_words[]   = {0x7100001Fu, 0x91000C01u, 0x9A80B021u, 0x9342FC20u, 0xD65F03C0u};
+
+    char b2dir[] = "./.hex-ir-aud-b2-XXXXXX";
+    if (!mkdtemp(b2dir)) return 1;
+    const std::string b2c = std::string(b2dir) + "/b2.c";
+    const std::string b2bin = std::string(b2dir) + "/run";
+    {
+      std::ofstream f(b2c);
+      f << "#include <assert.h>\n#include <stdint.h>\n"
+        << decompile(aud010_dblnot_words, "aud010_dblnot") << "\n"
+        << decompile(aud010_mba_words, "aud010_mba") << "\n"
+        << decompile(aud010_csel_al_words, "aud010_csel_al") << "\n"
+        << decompile(aud011_scale32_words, "aud011_scale32") << "\n"
+        << decompile(aud012_diamond_words, "aud012_diamond") << "\n"
+        << decompile(aud015_add32_words, "aud015_add32") << "\n"
+        << decompile(aud015_cmp32_words, "aud015_cmp32") << "\n"
+        << "int main(void) {\n"
+        << "  assert((uint64_t)aud010_dblnot(0x1234567800000005ULL, 1ULL) == 6ULL);\n"
+        << "  assert((uint64_t)aud010_mba(0x1234567800000005ULL, 0xFFULL, 1ULL) == 6ULL);\n"
+        << "  assert((uint64_t)aud010_csel_al(0ULL, 0x1122334455667788ULL, 0ULL, 1ULL) == 0x55667789ULL);\n"
+        << "  uint32_t arr[4] = {11u, 22u, 33u, 44u};\n"
+        << "  assert(aud011_scale32((uint64_t)(uintptr_t)arr, 0x40000001ULL) == 22u);\n"
+        << "  assert((uint64_t)aud012_diamond(arr, 0x100000000ULL, 0ULL, 5ULL) == 0x100000005ULL);\n"
+        << "  assert((uint64_t)aud012_diamond(arr, 0x100000000ULL, 1ULL, 5ULL) == 11ULL);\n"
+        << "  assert((uint64_t)aud015_add32((int64_t)-4LL) == 0x3FFFFFFFULL);\n"
+        << "  assert((uint64_t)aud015_cmp32((int64_t)0x1FFFFFFFFLL) == 0x80000000ULL);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    char opt0[] = "-O0";
+    char opt2[] = "-O2";
+    char ubsan[] = "-fsanitize=undefined";
+    char ubsan_halt[] = "-fno-sanitize-recover=undefined";
+    char* opts_list[] = {opt0, opt2};
+    for (char* opt_flag : opts_list) {
+      char* b2_compile[] = {cc, std, opt_flag, ubsan, ubsan_halt, strict, strict_ptr, strict_decl, out,
+                            const_cast<char*>(b2bin.c_str()), const_cast<char*>(b2c.c_str()), nullptr};
+      char* b2_run[] = {const_cast<char*>(b2bin.c_str()), nullptr};
+      if (!launch(cc, b2_compile) || !launch(b2_run[0], b2_run)) {
+        std::fprintf(stderr, "Batch 2 audit regressions failed at %s (see %s)\n", opt_flag, b2c.c_str());
+        return 1;
+      }
+    }
+    unlink(b2c.c_str());
+    unlink(b2bin.c_str());
+    rmdir(b2dir);
+  }
+
   std::puts("test_ir_c_semantics_native: carry, word wrap, 32-byte Q effects, FP constant, FP register-bit branch, and bitfield merge PASS");
   return 0;
 }

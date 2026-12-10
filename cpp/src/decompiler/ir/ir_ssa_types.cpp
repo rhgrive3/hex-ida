@@ -697,7 +697,49 @@ struct SsaSolverCtx {
       }
     }
 
+    // HEX-AUD-012: Compute minimum GP width required by any concrete value-producing
+    // incoming arm (e.g. 64-bit OP_ADD/OP_SUB/OP_MEM_LOAD) so a narrow sibling
+    // (e.g. 32-bit ldr w0) never truncates a 64-bit computed PHI web or its inputs.
+    // Untyped OP_PARAM arms without wider reads remain eligible for PHI narrowing
+    // per test_phi_join_and_bidirectional_propagation Case A.
+    // Failing input: aud012_diamond(arr, 0x100000000ULL, 0ULL, 5ULL) expected 0x100000005ULL,
+    // got 5ULL due to 32-bit truncation of add x0, x1, x3.
+    // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 2 aud012_diamond).
+    auto concrete_gp_prod_width = [&](uint32_t iv) -> uint8_t {
+      const IrInst& arg = fn->insts[iv];
+      if (arg.reg_class != REG_CLASS_GP) return 0u;
+      switch (arg.op) {
+        case OP_PARAM:
+        case OP_PHI:
+        case OP_COPY:
+        case OP_CONST:
+          return 0u;
+        case OP_MEM_LOAD:
+        case OP_LOAD:
+        case OP_ATOMIC_LOAD:
+          return arg.mem_bytes ? static_cast<uint8_t>(arg.mem_bytes * 8u) : arg.width;
+        default:
+          return arg.width;
+      }
+    };
+
+    uint8_t min_gp_width = 0u;
+    if (phi.reg_class == REG_CLASS_GP) {
+      for (uint32_t k = 0u; k < cnt; ++k) {
+        const uint32_t iv = fn->phi_args[off + k].val;
+        if (!valid_val(iv) || iv == dst || is_const(iv)) continue;
+        const uint8_t pw = concrete_gp_prod_width(iv);
+        if (pw > min_gp_width) {
+          min_gp_width = pw;
+        }
+      }
+    }
+
     if (!joined_ty.is_unknown()) {
+      if (phi.reg_class == REG_CLASS_GP && is_scalar_int(joined_ty) &&
+          min_gp_width > 0u && joined_ty.bit_width < min_gp_width) {
+        joined_ty.bit_width = min_gp_width;
+      }
       constrain(dst, joined_ty, TypeSource::INFERRED);
     }
 
@@ -705,14 +747,19 @@ struct SsaSolverCtx {
       for (uint32_t k = 0u; k < cnt; ++k) {
         const uint32_t iv = fn->phi_args[off + k].val;
         if (!valid_val(iv) || iv == dst || is_const(iv)) continue;
-        // A narrow sibling of a PHI is not evidence for an entry register that
-        // other uses read at full width (e.g. an address base that returns
-        // unchanged next to a 32-bit counter): do not narrow that parameter.
         const IrInst& arg = fn->insts[iv];
-        if (arg.op == OP_PARAM && arg.reg_class == REG_CLASS_GP && is_scalar_int(type_at(dst)) &&
-            type_at(dst).bit_width < arg.width &&
-            value_read_wider(iv, type_at(dst).bit_width, true)) {
-          continue;
+        // A narrow sibling of a PHI is not evidence for an entry register that
+        // other uses read at full width, nor for a concrete wider GP producer
+        // (e.g. 64-bit OP_ADD).
+        if (arg.reg_class == REG_CLASS_GP && is_scalar_int(type_at(dst))) {
+          if (arg.op == OP_PARAM && type_at(dst).bit_width < arg.width &&
+              value_read_wider(iv, type_at(dst).bit_width, true)) {
+            continue;
+          }
+          const uint8_t pw = concrete_gp_prod_width(iv);
+          if (pw > 0u && type_at(dst).bit_width < pw) {
+            continue;
+          }
         }
         constrain(iv, type_at(dst), TypeSource::INFERRED);
       }
