@@ -1560,6 +1560,9 @@ int main(void) {
     static const uint32_t aud_fp32_mov_gp_words[] = {0x340000A1u, 0x1E260008u, 0xB9000008u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
     static const uint32_t aud_fp64_mov_gp_words[] = {0x340000A1u, 0x9E660008u, 0xF9000008u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
     static const uint32_t aud_fp_conflicting_mov_gp_words[] = {0x340000E1u, 0x1E260008u, 0xB9000008u, 0x9E660009u, 0xF9000409u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
+    // Clang emits identical movi d0,#0; ret for float and double zero.
+    static const uint32_t aud_fp_zero_only_words[] = {0x2F00E400u, 0xD65F03C0u};
+    (void)decompile(aud_fp_zero_only_words, "aud_fp_zero_only_untyped", false);
     (void)decompile(aud_fp_unknown_zero_passthrough_words, "aud_fp_unknown_zero_passthrough", false);
     (void)decompile(aud_fp_conflicting_mov_gp_words, "aud_fp_conflicting_mov_gp", false);
     (void)decompile(aud_fp32_mov_gp_words, "aud_fp32_mov_gp_untyped", false);
@@ -1595,6 +1598,8 @@ int main(void) {
         << decompile(aud014_mod_neg3_words, "aud014_mod_neg3") << "\n"
         << decompile(aud016_c21_words, "aud016_c21") << "\n"
         << decompile(aud017_c22k_words, "aud017_c22k") << "\n"
+        << decompile(aud_fp_zero_only_words, "aud_fp_zero_only_f32", true, "float") << "\n"
+        << decompile(aud_fp_zero_only_words, "aud_fp_zero_only_f64", true, "double") << "\n"
         << decompile(aud_fp32_zero_passthrough_words, "aud_fp32_zero_passthrough") << "\n"
         << decompile(aud_fp64_zero_passthrough_words, "aud_fp64_zero_passthrough") << "\n"
         << decompile(aud_fp32_mov_gp_words, "aud_fp32_mov_gp", true, "float") << "\n"
@@ -1630,6 +1635,10 @@ int main(void) {
         << "  uint64_t out_p = 0;\n"
         << "  assert(f64u(aud017_c22k(&out_p, 1u, 3.5)) == 0x4016000000000000ULL && out_p == 123ULL);\n"
         << "  assert(f64u(aud017_c22k(&out_p, 0u, 3.5)) == 0x400C000000000000ULL);\n"
+        << "  _Static_assert(_Generic(aud_fp_zero_only_f32(), float:1, default:0), \"FP32 zero ABI return\");\n"
+        << "  _Static_assert(_Generic(aud_fp_zero_only_f64(), double:1, default:0), \"FP64 zero ABI return\");\n"
+        << "  assert(f32u(aud_fp_zero_only_f32()) == 0u);\n"
+        << "  assert(f64u(aud_fp_zero_only_f64()) == 0ULL);\n"
         << "  uint32_t fp_side_effect = 99u;\n"
         << "  _Static_assert(_Generic(aud_fp32_zero_passthrough((void*)&fp_side_effect, 0u, 1.5f), float:1, default:0), \"FP32 ABI return\");\n"
         << "  _Static_assert(_Generic(aud_fp64_zero_passthrough((void*)&fp_side_effect, 0u, 1.5), double:1, default:0), \"FP64 ABI return\");\n"

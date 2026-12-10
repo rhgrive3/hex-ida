@@ -815,10 +815,61 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         break;
       }
     }
-    const uint8_t width = entry == kNoVal ? 0u : scalar_width(types.type_of(entry));
-    bool consistent = width != 0u;
-    bool independent = entry != kNoVal &&
-        static_cast<uint8_t>(types.source_of(entry)) >= static_cast<uint8_t>(TypeSource::ABI);
+    // A live entry v0 can be used for an unrelated side effect. Only use
+    // its width when it actually reaches a return root through COPY/PHI.
+    // This walk is bounded exactly as in SSA return recovery.
+    bool returns_entry = false;
+    bool roots_valid = true;
+    bool saw_zero = false;
+    for (uint32_t b = 0u; roots_valid && b < fn.num_blocks; ++b) {
+      if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+      uint32_t defs[128] = {fn.terms[b].val};
+      uint32_t count = 1u;
+      for (uint32_t j = 0u; roots_valid && j < count; ++j) {
+        const uint32_t id = defs[j];
+        if (id >= fn.num_insts) { roots_valid = false; break; }
+        const IrInst& def = fn.insts[id];
+        if (id == entry) { returns_entry = true; continue; }
+        if (def.op == OP_FP_MOV && def.subop == FP_MOV_IMM &&
+            def.imm == 0ULL && def.vec_arrangement == ARR_1D) {
+          saw_zero = true;
+          continue;
+        }
+        if (def.op != OP_PHI && def.op != OP_COPY) { roots_valid = false; break; }
+        if (def.op == OP_PHI &&
+            (def.phi_off > fn.num_phi_args || def.phi_cnt > fn.num_phi_args - def.phi_off)) {
+          roots_valid = false;
+          break;
+        }
+        const uint32_t n = def.op == OP_PHI ? def.phi_cnt : 1u;
+        for (uint32_t k = 0u; k < n; ++k) {
+          const uint32_t incoming = def.op == OP_PHI ? fn.phi_args[def.phi_off + k].val : def.src0;
+          uint32_t seen = 0u;
+          while (seen < count && defs[seen] != incoming) ++seen;
+          if (seen == count) {
+            if (count == sizeof(defs) / sizeof(defs[0])) { roots_valid = false; break; }
+            defs[count++] = incoming;
+          }
+        }
+      }
+    }
+    uint8_t declared_width = 0u;
+    if (env->user_ctx && env->user_ctx->has_ret_type()) {
+      declared_width = scalar_width(parse_c_type(env->user_ctx->ret_type, env->user_ctx->ret_type_len));
+    } else {
+      for (uint32_t h = 0u; h < env->abi_hint_count; ++h) {
+        const auto& hint = env->abi_hints[h];
+        if (hint.is_return != 0u && !hint.type.is_unknown()) {
+          declared_width = scalar_width(hint.type);
+          break;
+        }
+      }
+    }
+    const uint8_t width = returns_entry ? scalar_width(types.type_of(entry)) : declared_width;
+    bool consistent = roots_valid && saw_zero && width != 0u;
+    bool independent = returns_entry
+        ? static_cast<uint8_t>(types.source_of(entry)) >= static_cast<uint8_t>(TypeSource::ABI)
+        : declared_width != 0u;
     // Check explicit return metadata as well as the inferred parameter type.
     if (env->user_ctx && env->user_ctx->has_ret_type()) {
       const IrType declared = parse_c_type(env->user_ctx->ret_type, env->user_ctx->ret_type_len);
@@ -834,7 +885,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     }
     // An actual scalar read of the same incoming value is independent of
     // the zero. Conflicting explicit reads cannot establish one C ABI type.
-    for (uint32_t i = 0u; entry != kNoVal && i < fn.num_insts; ++i) {
+    for (uint32_t i = 0u; returns_entry && i < fn.num_insts; ++i) {
       const IrInst& u = fn.insts[i];
       if (u.dead || u.block >= fn.num_blocks || !fn.cfg.reachable_mask[u.block]) continue;
       if (u.src0 != entry && u.src1 != entry && u.src2 != entry) continue;
