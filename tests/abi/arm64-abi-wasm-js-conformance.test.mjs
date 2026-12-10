@@ -794,6 +794,13 @@ test('PR #9993: new complex spellings and named aggregate ABI agree in JS and so
     ...['struct complex','Complex','const Complex','Complex const','ns::Complex','std::complex<double>'].map(type=>({type,aggregate:true,members:members('uint64_t'),regs:['x0','x1']})),
     {type:'Complex',aggregate:true,hfa:true,members:members('double'),regs:['v0','v1']},
     ...['double _Complex','__complex__ double','__complex double'].map(type=>({type,regs:['v0','v1']})),
+    {type:'float _Complex',bits:64,bytes:8,alignment:4,regs:['v0','v1']},
+    {type:'double _Complex',bits:64,bytes:8,regs:[],partial:true},
+    {type:'double _Complex',hva:true,regs:[],partial:true},
+    {type:'struct S',aggregate:true,members:[{...members('uint64_t')[0],type:'union U',members:[members('uint64_t')[0],members('double')[0]]},members('uint64_t')[1]],regs:['x0','x1']},
+    {type:'struct S',hfa:true,members:[{...members('double')[0],type:'union U',members:[members('double')[0],members('double')[0]]},members('double')[1]],regs:['v0','v1']},
+    {type:'struct S',hfa:true,members:[{...members('double')[0],type:'union U',members:[members('uint64_t')[0],members('double')[0]]},members('double')[1]],regs:[],partial:true},
+    {type:'struct Outer',hfa:true,bits:192,bytes:24,members:[innerOf([leafD(),leafD(1)],0,128),{type:'float32x2_t',bits:64,bytes:8,alignment:8,byteOffset:16}],regs:[],partial:true},
     {type:'double _Complex',members:members('uint64_t'),regs:[],partial:true},
     {type:'double _Complex',members:members('double').map(m=>({...m,kind:'integer'})),regs:[],partial:true},
     {type:'struct Pair',hfa:true,members:namedMembers('uint64_t'),regs:['v0','v1']},
@@ -832,12 +839,11 @@ test('PR #9993: new complex spellings and named aggregate ABI agree in JS and so
   for (const suite of SUITES) for (const c of cases) for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {
     const {regs,partial,...t}=c;
     const p={...common,...t};
-    // Function-return aggregate evidence lives in functionPrototype. Genuine
-    // complex return values need a complete layout, even when arguments can
-    // use the standard-spelling fast path.
-    const retMembers=p.members??members('double');
+    // Exercise the same evidence in all three operations, including genuinely
+    // layout-less complex returns (do not synthesize members in the test).
     const ret={returnType:p.type,returnBits:p.bits,bits:p.bits,bytes:p.bytes,alignment:p.alignment,
-      ...(p.aggregate===true?{aggregate:true}:{}),...(p.hfa===true?{hfa:true}:{}),...(p.hva===true?{hva:true}:{}),members:retMembers,returnsValue:true};
+      ...(p.aggregate===true?{aggregate:true}:{}),...(p.hfa===true?{hfa:true}:{}),...(p.hva===true?{hva:true}:{}),
+      ...(p.abiClass!==undefined?{returnClass:p.abiClass}:{}),...(p.members!==undefined?{members:p.members}:{}),returnsValue:true};
     const input=operation==='classifyArguments'?{callPrototype:{args:[p]}}:operation==='classifyCallReturn'?{callPrototype:ret}:{functionPrototype:ret};
     const v={id:c.type+':'+operation,operation,input};
     const j=executeJsClassifier(suite.plugin,v),w=executeWasmClassifier(loaded.exports,classifier,suite.target,v);
