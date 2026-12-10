@@ -432,22 +432,28 @@ bool read_padding_span(int32_t obj, PaddingSpan& span) {
       read_layout_u32(obj, kLayoutBytes, span.bytes, true, true);
 }
 
+bool is_ascii_type_space(char c) {
+  return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
 // #9993: an explicit enum class hint (abiClass/class/kind) is integral and
 // cannot occupy an FP/HFA lane, e.g. members [{type:'double',kind:'enum'}]
 // under an HFA struct must classify partial (not v0,v1) in both profiles.
+// 'enum\fResult' and '\fconst\fenum Result' also describe integral members
+// (tests/abi/arm64-abi-wasm-js-conformance.test.mjs).
 // Mirrors the JS explicitNonFpMember `^enum(?: |$)` anchor after stripping
 // leading cvr qualifiers, so 'enumResult' is not an enum hint.
 bool is_enum_class_hint(const char* hint) {
   if (!hint) return false;
   const char* p = hint;
   for (;;) {
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    while (is_ascii_type_space(*p)) ++p;
     bool stripped = false;
     constexpr const char* quals[] = {"const", "volatile", "restrict"};
     for (const char* q : quals) {
       size_t i = 0u;
       while (q[i] != '\0' && ascii_lower(p[i]) == q[i]) ++i;
-      if (q[i] == '\0' && (p[i] == ' ' || p[i] == '\t' || p[i] == '\n' || p[i] == '\r')) {
+      if (q[i] == '\0' && is_ascii_type_space(p[i])) {
         p += i;
         stripped = true;
         break;
@@ -461,7 +467,7 @@ bool is_enum_class_hint(const char* hint) {
     return false;
   }
   const char after = p[4];
-  return after == '\0' || after == ' ' || after == '\t' || after == '\n' || after == '\r';
+  return after == '\0' || is_ascii_type_space(after);
 }
 
 // #9993 B6eaK: nested member subtrees are materialized as sub_members

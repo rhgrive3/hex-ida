@@ -1921,7 +1921,7 @@ test('C11 enum with omitted conditional enumerator is not certified as bitmask',
 
 test('AAPCS64 and Darwin ARM64 reject explicit FP width mismatch on non-Complex HFA', async () => {
   const { classifyAAPCS64Arguments, classifyAAPCS64CallReturn } = await import('../js/targets/abi/aapcs64-core.js');
-  const { classifyDarwinArm64Arguments } = await import('../js/targets/abi/darwin-arm64.js');
+  const { classifyDarwinArm64Arguments, DARWIN_ARM64_ABI } = await import('../js/targets/abi/darwin-arm64.js');
   const badHfa = {
     type: 'struct Pair',
     hfa: true,
@@ -1938,8 +1938,8 @@ test('AAPCS64 and Darwin ARM64 reject explicit FP width mismatch on non-Complex 
     bits: 128,
     bytes: 16,
     members: [
-      { bits: 64, bytes: 8, byteOffset: 0 },
-      { bits: 64, bytes: 8, byteOffset: 8 },
+      { type: 'double', bits: 64, bytes: 8, byteOffset: 0 },
+      { type: 'double', bits: 64, bytes: 8, byteOffset: 8 },
     ],
   };
   const aapcsBad = classifyAAPCS64Arguments({ callPrototype: { args: [badHfa] } });
@@ -1948,14 +1948,20 @@ test('AAPCS64 and Darwin ARM64 reject explicit FP width mismatch on non-Complex 
   const aapcsGood = classifyAAPCS64Arguments({ callPrototype: { args: [goodHfa] } });
   assert.equal(aapcsGood.arguments[0].location, 'register');
   assert.equal(Boolean(aapcsGood.arguments[0].partial), false);
-  const retBad = classifyAAPCS64CallReturn({ callPrototype: { returnType: 'struct Pair', hfa: true, returnBits: 128, returnBytes: 16, returnMembers: badHfa.members } });
-  assert.equal(retBad.partial, true);
   const darwinBad = classifyDarwinArm64Arguments({ callPrototype: { args: [badHfa] } });
   assert.equal(darwinBad.arguments[0].location, 'unknown');
   assert.equal(darwinBad.arguments[0].partial, true);
   const darwinGood = classifyDarwinArm64Arguments({ callPrototype: { args: [goodHfa] } });
   assert.equal(darwinGood.arguments[0].location, 'register');
   assert.equal(Boolean(darwinGood.arguments[0].partial), false);
+  for (const classifyReturn of [classifyAAPCS64CallReturn, DARWIN_ARM64_ABI.classifyCallReturn]) {
+    const callReturn = ({ type: returnType, bits: returnBits, bytes, hfa, members }) =>
+      classifyReturn({ callPrototype: { returnType, returnBits, bytes, hfa, members } });
+    const badReturn = callReturn(badHfa);
+    assert.equal(badReturn.partial, true);
+    assert.equal(badReturn.reason, 'aapcs64-homogeneous-return-layout-not-proven');
+    assert.deepEqual(callReturn(goodHfa).regs, ['v0', 'v1']);
+  }
 });
 
 test('compileSdkBatch isolates file-scope tag kinds across independent headers while flagging intra-TU collisions', async () => {
