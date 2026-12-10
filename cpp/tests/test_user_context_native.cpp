@@ -181,7 +181,17 @@ void test_capacity_boundaries_fail_closed(void) {
   char kbuf[64];
   char vbuf[64];
 
-  // 1. Call-target names: fill 64, 65th fails closed, upsert still works.
+  // Call-target names: fill the bounded table, then reject overflow.
+  // A full-length name must survive registration without truncation.
+  char long_sym[HEX_USER_CTX_CALL_SYMBOL_CAP];
+  memset(long_sym, 'A', sizeof(long_sym));
+  long_sym[sizeof(long_sym) - 1u] = '\0';
+  assert(hex_engine_user_ctx_add_name(0x8000ull, long_sym, sizeof(long_sym) - 1u) == HEX_OK);
+  assert(strcmp(lookup_name(0x8000ull), long_sym) == 0);
+  assert(hex_engine_user_ctx_add_name(0x8004ull, long_sym, sizeof(long_sym)) == HEX_ERR_RESOURCE_LIMIT);
+  assert(lookup_name(0x8004ull) == nullptr);
+  hex_engine_user_ctx_reset();
+  // Fill the bounded table; the next entry fails closed, upsert still works.
   for (uint32_t i = 0u; i < HEX_USER_CTX_MAX_NAMES; ++i) {
     snprintf(vbuf, sizeof(vbuf), "fn_%u", i);
     assert(hex_engine_user_ctx_add_name(0x1000ull + i * 4ull, vbuf, slen(vbuf)) ==

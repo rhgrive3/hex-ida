@@ -103,6 +103,7 @@ struct CFuncSig {
   CType ret_type{};
   const CType* param_types = nullptr;
   uint32_t param_count = 0u;
+  bool is_variadic = false;
 };
 
 inline bool CType::equals(const CType& o) const {
@@ -118,6 +119,7 @@ inline bool CType::equals(const CType& o) const {
     if (func_sig == o.func_sig) return true;
     if (!func_sig || !o.func_sig) return false;
     if (func_sig->param_count != o.func_sig->param_count) return false;
+    if (func_sig->is_variadic != o.func_sig->is_variadic) return false;
     if (!func_sig->ret_type.equals(o.func_sig->ret_type)) return false;
     for (uint32_t i = 0u; i < func_sig->param_count; ++i) {
       if (!func_sig->param_types[i].equals(o.func_sig->param_types[i])) return false;
@@ -215,6 +217,7 @@ struct CExpr {
   CExpr* third = nullptr;     // ternary else_expr
   CExpr** args = nullptr;     // CEXPR_CALL arguments
   uint32_t arg_count = 0u;
+  const CFuncSig* call_sig = nullptr;  // optional canonical prototype for direct CEXPR_CALL
 };
 
 static constexpr uint8_t kCExprFlagSigned = 1u << 0u;
@@ -224,6 +227,9 @@ static constexpr uint8_t kCExprFlagFloat32 = 1u << 0u;
 // CAST: a machine-width coercion, not merely inferred C type decoration.
 // It must survive the printer's redundant-cast elision.
 static constexpr uint8_t kCExprFlagKeepCast = 1u << 2u;
+// CALL: prototype-required site could not construct a sound signature; fail closed
+// (do not emit an unprototyped extern declaration).
+static constexpr uint8_t kCExprFlagNoUnprotoDecl = 1u << 3u;
 
 // -----------------------------------------------------------------------------
 // C Declaration & Statement AST Nodes
@@ -318,6 +324,7 @@ struct CFuncAst {
   uint32_t arm64_neon_helper_mask = 0u;
   bool arm64_neon_fp_helpers = false;
   bool arm64_neon_struct_helpers = false;
+  bool diagnostic_unsupported_calls = false;  // backend validation must reject these diagnostics
 };
 
 static constexpr uint16_t kRetTypedefF32x2 = 1u << 0u;
@@ -696,19 +703,28 @@ class CAstBuilder {
     return e;
   }
 
-  CType make_func_ptr_type(CType ret_type, const CType* param_types, uint32_t param_count) {
+  const CFuncSig* make_func_sig(CType ret_type, const CType* param_types, uint32_t param_count,
+                                bool is_variadic = false) {
     CFuncSig* sig = alloc_zero<CFuncSig>();
-    if (!sig) return CType::ptr_to(CType::void_t());
+    if (!sig) return nullptr;
     sig->ret_type = ret_type.is_known() ? ret_type : CType::u(64u);
+    sig->is_variadic = is_variadic;
     if (param_count > 0u && param_types) {
       CType* pts = alloc_zero<CType>(param_count);
-      if (!pts) return CType::ptr_to(CType::void_t());
+      if (!pts) return nullptr;
       for (uint32_t i = 0u; i < param_count; ++i) {
         pts[i] = param_types[i];
       }
       sig->param_types = pts;
       sig->param_count = param_count;
     }
+    return sig;
+  }
+
+  CType make_func_ptr_type(CType ret_type, const CType* param_types, uint32_t param_count,
+                           bool is_variadic = false) {
+    const CFuncSig* sig = make_func_sig(ret_type, param_types, param_count, is_variadic);
+    if (!sig) return CType::ptr_to(CType::void_t());
     CType t{};
     t.kind = CTYPE_FUNC_PTR;
     t.width_bits = 64u;

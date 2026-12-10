@@ -310,7 +310,9 @@ export function progressView(body, onCancel = null, { note = '' } = {}) {
     elapsed.textContent = sec >= 1 ? pick(`${sec} 秒経過`, `${sec}s elapsed`) : '';
   };
   const timer = setInterval(tick, 1000);
-  timer?.unref?.();
+  // Browser timers are numbers; Node-based UI tests use an object handle.
+  const handle = /** @type {number | {unref?: () => void}} */ (timer);
+  if (typeof handle === 'object' && handle !== null) handle.unref?.();
 
   return {
     update(value = {}) {
@@ -430,10 +432,11 @@ function openAddress(app, sheet, address) {
   productRouter()?.navigate(`/code/${target.toString()}`);
 }
 
+/** @param {unknown} value */
 function navigableAddress(value) {
   if (typeof value === 'number' && !Number.isSafeInteger(value)) return null;
   if (typeof value === 'string' && !/^(?:[0-9]+|0x[\da-f]+)$/i.test(value.trim())) return null;
-  if (!['bigint', 'number', 'string'].includes(typeof value)) return null;
+  if (typeof value !== 'bigint' && typeof value !== 'number' && typeof value !== 'string') return null;
   const address = BigInt(value);
   return address >= 0n ? address : null;
 }

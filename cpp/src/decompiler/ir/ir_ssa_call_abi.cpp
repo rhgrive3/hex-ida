@@ -2122,6 +2122,20 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.ret_declared = proto.has_return;
     hex::decomp::ir::materialize_call_abi(variant, s.target, proto, s.abi);
     s.abi.call_inst_id = i;
+    s.is_variadic = proto.variadic;
+    if (proto.fixed_param_count >= 0) {
+      const uint32_t fpc = static_cast<uint32_t>(proto.fixed_param_count);
+      s.fixed_param_count = fpc < s.abi.arg_count ? fpc : s.abi.arg_count;
+    } else {
+      uint32_t fpc = s.abi.arg_count;
+      for (uint32_t a = 0u; a < s.abi.arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
+        if (s.abi.args[a].is_variadic_anonymous) {
+          fpc = a;
+          break;
+        }
+      }
+      s.fixed_param_count = fpc;
+    }
     bool partial = s.abi.partial;
 
     const SsaCallRegSnapshot* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
@@ -2293,7 +2307,8 @@ HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaC
 }
 
 uint32_t build_type_call_site_meta(const SsaCallAbiTable& table, const char* const* callee_names,
-                                   IrCallSiteMeta* out, uint32_t out_cap) {
+                                   IrCallSiteMeta* out, uint32_t out_cap, const uint32_t* callee_name_lens,
+                                   uint32_t callee_name_lens_count) {
   if (!out || !table.sites) return 0u;
   uint32_t w = 0u;
   for (uint32_t i = 0u; i < table.count && w < out_cap; ++i) {
@@ -2302,7 +2317,7 @@ uint32_t build_type_call_site_meta(const SsaCallAbiTable& table, const char* con
     __builtin_memset(&m, 0, sizeof(m));
     m.inst_id = s.call_inst_id;
     m.callee_name = callee_names ? callee_names[i] : nullptr;
-    m.callee_name_len = 0u;
+    m.callee_name_len = m.callee_name && callee_name_lens && i < callee_name_lens_count ? callee_name_lens[i] : 0u;
     const uint32_t cnt = s.has_proto ? (s.arg_count < HEX_TIL1_MAX_ARITY ? s.arg_count : HEX_TIL1_MAX_ARITY) : 0u;
     m.arg_count = cnt;
     for (uint32_t a = 0u; a < HEX_TIL1_MAX_ARITY; ++a) {

@@ -20,6 +20,8 @@ static hex::Arena* g_ir_scratch_arena = nullptr;
 
 static constexpr uint32_t kMaxWords = hex::decompiler::ir::kMaxSsaWords;
 static constexpr uint32_t kMaxNormNameLen = 128u;
+// User call prototype flag: a verified import may resolve a known library symbol.
+static constexpr uint8_t kCallProtoVerifiedImport = 1u << 2u;
 
 static inline bool is_ascii_digit(char c) {
   return c >= '0' && c <= '9';
@@ -290,7 +292,8 @@ static bool resolve_user_ctx_call_proto(
   // Known C/POSIX/ObjC/Swift library signatures override caller-inferred prototypes.
   const char* sym = st->uctx->lookup_name(target);
   if (resolve_known_library_call_proto(
-          sym, out, st->arg_buf, static_cast<uint32_t>(HEX_USER_CTX_MAX_CALL_PROTO_ARGS))) {
+          sym, out, st->arg_buf, static_cast<uint32_t>(HEX_USER_CTX_MAX_CALL_PROTO_ARGS),
+          pe && (pe->proto_flags & kCallProtoVerifiedImport) != 0u)) {
     return true;
   }
 
@@ -382,6 +385,8 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.budget = session_budget;
   v2_in.emit_stdint_header = true;
   v2_in.emit_unk_extern_decls = true;
+  v2_in.output_intent = (emit_flags & HEX_EMIT_FLAG_RECOMPILE_C) != 0u
+      ? decltype(v2_in.output_intent)::Recompile : decltype(v2_in.output_intent)::Display;
 
   const size_t emit_mark = emit_arena.used();
   hex::decompiler::ir::IrV2Result v2_res{};
@@ -433,10 +438,40 @@ bool resolve_known_library_call_proto(
     const char* sym_name,
     hex::abi::CallPrototype* out,
     hex::abi::TypeDesc* arg_buf,
-    uint32_t max_args) {
+    uint32_t max_args, bool verified_import) {
   if (!sym_name || sym_name[0] == '\0' || !out) return false;
   const hex_known_sigs::KnownSig* ks = lookup_known_sig_by_name(sym_name);
-  if (!ks || ks->param_count > max_args) return false;
+  if (!ks) {
+    uint32_t off = 0u;
+    if (has_prefix_at(sym_name, 0u, "sym.imp.", 8u)) off = 8u;
+    else if (has_prefix_at(sym_name, 0u, "imp.", 4u)) off = 4u;
+    else if (has_prefix_at(sym_name, 0u, "plt.", 4u)) off = 4u;
+    else if (has_prefix_at(sym_name, 0u, "__imp_", 6u)) off = 6u;
+    if (!off && !verified_import) return false;
+    const char* name = sym_name + off;
+    auto equals = [&](const char* expected, uint32_t len) {
+      return has_prefix_at(name, 0u, expected, len) && name[len] == '\0';
+    };
+    const bool gamma = equals("lgammaf_r", 9u);
+    const bool bessel = equals("j0f", 3u) || equals("j1f", 3u) ||
+                        equals("y0f", 3u) || equals("y1f", 3u);
+    const uint32_t count = gamma ? 2u : 1u;
+    if ((!gamma && !bessel) || count > max_args || !arg_buf) return false;
+    *out = hex::abi::CallPrototype{};
+    out->has_args = true;
+    out->arg_count = count;
+    out->fixed_param_count = static_cast<int32_t>(count);
+    arg_buf[0] = make_param_type_desc(hex_known_sigs::PK_FLOAT);
+    if (gamma) {
+      arg_buf[1] = make_param_type_desc(hex_known_sigs::PK_PTR);
+      arg_buf[1].type_name = "int *";
+    }
+    out->args = arg_buf;
+    out->has_return = true;
+    out->ret = make_ret_type_desc(hex_known_sigs::RET_FLOAT);
+    return true;
+  }
+  if (ks->param_count > max_args) return false;
   if (ks->param_count > 0u && !arg_buf) return false;
   *out = hex::abi::CallPrototype{};
   out->has_args = true;
@@ -445,6 +480,17 @@ bool resolve_known_library_call_proto(
   out->fixed_param_count = out->variadic ? static_cast<int32_t>(ks->param_count) : -1;
   for (uint32_t i = 0u; i < ks->param_count; ++i) {
     arg_buf[i] = make_param_type_desc(ks->params[i]);
+    if (ks->params[i] == hex_known_sigs::PK_PTR) {
+      // These table entries have precise C pointee types, not merely the
+      // generic ABI pointer placeholder used by many other library entries.
+      const auto is = [&](const char* name, uint32_t len) {
+        return ks->name_len == len && has_prefix_at(ks->name, 0u, name, len);
+      };
+      if ((is("frexpf", 6u) && i == 1u) || (is("remquof", 7u) && i == 2u))
+        arg_buf[i].type_name = "int *";
+      else if ((is("modff", 5u) && i == 1u) || (is("sincosf", 7u) && i >= 1u))
+        arg_buf[i].type_name = "float *";
+    }
   }
   out->args = (ks->param_count > 0u) ? arg_buf : nullptr;
   out->has_return = true;

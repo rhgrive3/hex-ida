@@ -25,6 +25,9 @@ struct CPrinterOptions {
   // that address; every use the backend prints stays valid C.
   bool emit_unk_extern_decls = false;
   bool emit_g_extern_decls = false;
+  // false: preserve display output without inserting unproven int->ptr casts;
+  // true: fail closed (declaration_conflict) on unproven signed narrow int->ptr assignments.
+  bool strict_int_to_ptr = false;
 };
 
 struct CPrintResult {
@@ -35,6 +38,9 @@ struct CPrintResult {
   uint32_t line_count = 0u;
   bool ok = false;
   bool truncated = false;
+  // Conflicting direct-call evidence cannot safely use a generic cast target
+  // declaration (e.g. an FP result would be read from the GP bank).
+  bool declaration_conflict = false;
 };
 
 // Prints a complete CFuncAst (header + aggregated top declarations + 2-space indented body)

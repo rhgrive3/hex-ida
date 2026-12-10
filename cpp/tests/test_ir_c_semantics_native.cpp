@@ -988,6 +988,652 @@ int main(void) {
   unlink(source.c_str());
   unlink(binary.c_str());
   rmdir(dir);
+
+  // Direct call with a proven float parameter (site->has_proto) must not
+  // promote float -> double at the call site when compiled in a separate TU at -O0.
+  {
+    const uint32_t call_twice_words[] = {
+        0xa9bf7bfdu,  // stp x29, x30, [sp, #-16]!
+        0x910003fdu,  // mov x29, sp
+        0x1e204000u,  // fmov s0, s0 (establish 32-bit float parameter type)
+        0x940003fdu,  // bl 0x2000 (from base 0x1000 + 12)
+        0xa8c17bfdu,  // ldp x29, x30, [sp], #16
+        0xd65f03c0u,  // ret
+    };
+    hex::abi::TypeDesc arg_desc{};
+    arg_desc.type_name = "float";
+    arg_desc.abi_class_hint = "float";
+    arg_desc.bits = 32u;
+    arg_desc.bytes = 4u;
+    hex::abi::CallPrototype twice_proto{};
+    twice_proto.args = &arg_desc;
+    twice_proto.arg_count = 1u;
+    twice_proto.has_args = true;
+    twice_proto.fixed_param_count = 1;
+    twice_proto.has_return = true;
+    twice_proto.ret.type_name = "float";
+    twice_proto.ret.abi_class_hint = "float";
+    twice_proto.ret.bits = 32u;
+    twice_proto.ret.bytes = 4u;
+    twice_proto.ret.returns_value = true;
+    SsaCallProtoLookup protos{};
+    protos.user = &twice_proto;
+    protos.resolve = [](void* user, uint64_t, uint32_t, hex::abi::CallPrototype* out) -> bool {
+      *out = *static_cast<const hex::abi::CallPrototype*>(user);
+      return true;
+    };
+    hex::decompiler::UserDecompileContext uctx{};
+    uctx.reset();
+    if (uctx.set_func("call_twice", 10u, "float", 5u) != HEX_OK) {
+      std::fputs("call_twice: could not set return type\n", stderr);
+      return 1;
+    }
+    hex::Arena sa, oa;
+    sa.init_fixed(scratch, sizeof(scratch));
+    oa.init_fixed(output, sizeof(output));
+    IrV2Inputs in{};
+    in.words = call_twice_words;
+    in.word_count = sizeof(call_twice_words) / sizeof(call_twice_words[0]);
+    in.base_addr = 0x1000;
+    in.name = "call_twice";
+    in.name_len = 10u;
+    in.emit_stdint_header = true;
+    in.protos = &protos;
+    in.user_ctx = &uctx;
+    in.callee_name = [](void*, uint64_t target, uint32_t* out_len) -> const char* {
+      if (target == 0x2000ULL) {
+        *out_len = 5u;
+        return "twice";
+      }
+      return nullptr;
+    };
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
+    if (status != HEX_OK || !res.text || !res.text_len) {
+      std::fprintf(stderr, "call_twice decompile failed: status=%d\n", status);
+      return 1;
+    }
+
+    char fdir[] = "./.hex-ir-f32call-XXXXXX";
+    if (!mkdtemp(fdir)) {
+      std::perror("cannot create f32 call test workspace");
+      return 1;
+    }
+    const std::string caller_c = std::string(fdir) + "/caller.c";
+    const std::string callee_c = std::string(fdir) + "/callee.c";
+    const std::string fbin = std::string(fdir) + "/run";
+    {
+      std::ofstream f(caller_c);
+      f << "extern float twice(float);\n" << std::string(res.text, res.text_len)
+        << "\n#include <assert.h>\n"
+        << "int main(void) {\n"
+        << "  assert(call_twice(3.5f) == 7.0f);\n"
+        << "  assert(call_twice(-1.25f) == -2.5f);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    {
+      std::ofstream f(callee_c);
+      f << "float twice(float x) { return x * 2.0f; }\n";
+    }
+    char opt0[] = "-O0";
+    char ubsan[] = "-fsanitize=undefined";
+    char ubsan_halt[] = "-fno-sanitize-recover=undefined";
+    char* fcompile[] = {cc, std, opt0, ubsan, ubsan_halt, strict, strict_ptr, strict_decl, out,
+                        const_cast<char*>(fbin.c_str()), const_cast<char*>(caller_c.c_str()),
+                        const_cast<char*>(callee_c.c_str()), nullptr};
+    char* frun[] = {const_cast<char*>(fbin.c_str()), nullptr};
+    if (!launch(cc, fcompile) || !launch(frun[0], frun)) {
+      std::fprintf(stderr, "Float-param direct call failed at -O0 (see %s)\n", caller_c.c_str());
+      return 1;
+    }
+    unlink(caller_c.c_str());
+    unlink(callee_c.c_str());
+    unlink(fbin.c_str());
+    rmdir(fdir);
+  }
+
+  // Known-prototype __int128 direct call must preserve typed call so upper 64 bits
+  // of the 128-bit return are not truncated by an implicit int return.
+  {
+    static const uint32_t call_i128_words[] = {
+        0xA9BF7BFDu,  // stp x29,x30,[sp,#-16]!
+        0xD2800540u,  // mov x0, #42
+        0xD28000E1u,  // mov x1, #7
+        0x940003FDu,  // bl 0x2000 (from base 0x1000 + 12)
+        0xCA010000u,  // eor x0, x0, x1
+        0xA8C17BFDu,  // ldp x29,x30,[sp],#16
+        0xD65F03C0u,  // ret
+    };
+    hex::abi::TypeDesc arg_desc{};
+    arg_desc.type_name = "unsigned __int128";
+    arg_desc.bits = 128u;
+    arg_desc.bytes = 16u;
+    arg_desc.is_signed = hex::abi::TriBool::FALSE_VAL;
+    hex::abi::CallPrototype i128_proto{};
+    i128_proto.args = &arg_desc;
+    i128_proto.arg_count = 1u;
+    i128_proto.has_args = true;
+    i128_proto.fixed_param_count = -1;
+    i128_proto.has_return = true;
+    i128_proto.ret.type_name = "unsigned __int128";
+    i128_proto.ret.bits = 128u;
+    i128_proto.ret.bytes = 16u;
+    i128_proto.ret.is_signed = hex::abi::TriBool::FALSE_VAL;
+    i128_proto.ret.returns_value = true;
+    SsaCallProtoLookup protos{};
+    protos.user = &i128_proto;
+    protos.resolve = [](void* user, uint64_t, uint32_t, hex::abi::CallPrototype* out) -> bool {
+      *out = *static_cast<const hex::abi::CallPrototype*>(user);
+      return true;
+    };
+    hex::Arena sa, oa;
+    sa.init_fixed(scratch, sizeof(scratch));
+    oa.init_fixed(output, sizeof(output));
+    IrV2Inputs in{};
+    in.words = call_i128_words;
+    in.word_count = sizeof(call_i128_words) / sizeof(call_i128_words[0]);
+    in.base_addr = 0x1000;
+    in.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    in.name = "call_i128_hi";
+    in.name_len = 12u;
+    in.emit_stdint_header = true;
+    in.protos = &protos;
+    in.user_ctx = nullptr;
+    in.callee_name = [](void*, uint64_t target, uint32_t* out_len) -> const char* {
+      if (target == 0x2000ULL) {
+        *out_len = 9u;
+        return "transform";
+      }
+      return nullptr;
+    };
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
+    if (status != HEX_OK || !res.text || !res.text_len) {
+      std::fprintf(stderr, "call_i128_hi decompile failed: status=%d stage=%d loss=0x%llx text=%.*s\n",
+                   status, static_cast<int>(res.failed_stage),
+                   static_cast<unsigned long long>(res.loss_flags),
+                   static_cast<int>(res.text_len), res.text ? res.text : "");
+      return 1;
+    }
+    char idir[] = "./.hex-ir-i128call-XXXXXX";
+    if (!mkdtemp(idir)) {
+      std::perror("cannot create i128 call test workspace");
+      return 1;
+    }
+    const std::string caller_c = std::string(idir) + "/caller.c";
+    const std::string callee_c = std::string(idir) + "/callee.c";
+    const std::string ibin = std::string(idir) + "/run";
+    {
+      std::ofstream f(caller_c);
+      f << "extern unsigned __int128 transform(unsigned __int128);\n" << std::string(res.text, res.text_len)
+        << "\n#include <assert.h>\n"
+        << "int main(void) {\n"
+        << "  assert(call_i128_hi() == 37ULL);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    {
+      std::ofstream f(callee_c);
+      f << "#include <stdint.h>\n"
+        << "unsigned __int128 transform(unsigned __int128 v) {\n"
+        << "  uint64_t lo = (uint64_t)v;\n"
+        << "  uint64_t hi = (uint64_t)(v >> 64);\n"
+        << "  return ((unsigned __int128)(hi + 1ULL) << 64) | (lo + 3ULL);\n"
+        << "}\n";
+    }
+    char opt0[] = "-O0";
+    char ubsan[] = "-fsanitize=undefined";
+    char ubsan_halt[] = "-fno-sanitize-recover=undefined";
+    char* icompile[] = {cc, std, opt0, ubsan, ubsan_halt, strict, strict_ptr, strict_decl, out,
+                        const_cast<char*>(ibin.c_str()), const_cast<char*>(caller_c.c_str()),
+                        const_cast<char*>(callee_c.c_str()), nullptr};
+    char* irun[] = {const_cast<char*>(ibin.c_str()), nullptr};
+    if (!launch(cc, icompile) || !launch(irun[0], irun)) {
+      std::fprintf(stderr, "128-bit direct call failed at -O0 (see %s)\n", caller_c.c_str());
+      return 1;
+    }
+    unlink(caller_c.c_str());
+    unlink(callee_c.c_str());
+    unlink(ibin.c_str());
+    rmdir(idir);
+  }
+
+  // (a) Known variadic call `float var_f32(float fixed, int32_t tag, ...)` with
+  // an anonymous argument must emit a variadic prototype so the fixed `float`
+  // is not default-promoted to `double` at -O0.
+  {
+    static const uint32_t call_var_f32_words[] = {
+        0xA9BF7BFDu,  // stp x29,x30,[sp,#-16]!
+        0x1E204000u,  // fmov s0, s0 (establish 32-bit float parameter type)
+        0x528000A0u,  // mov w0, #5
+        0xD2800141u,  // mov x1, #10
+        0x940003FCu,  // bl 0x2000 (from base 0x1000 + 16)
+        0xA8C17BFDu,  // ldp x29,x30,[sp],#16
+        0xD65F03C0u,  // ret
+    };
+    hex::abi::TypeDesc arg_descs[3]{};
+    arg_descs[0].type_name = "float";
+    arg_descs[0].bits = 32u;
+    arg_descs[0].bytes = 4u;
+    arg_descs[0].abi_class_hint = "float";
+    arg_descs[1].type_name = "int32_t";
+    arg_descs[1].bits = 32u;
+    arg_descs[1].bytes = 4u;
+    arg_descs[1].is_signed = hex::abi::TriBool::TRUE_VAL;
+    hex::abi::CallPrototype var_proto{};
+    var_proto.args = arg_descs;
+    var_proto.arg_count = 2u;
+    var_proto.has_args = true;
+    var_proto.variadic = true;
+    var_proto.fixed_param_count = 2;
+    var_proto.has_return = true;
+    var_proto.ret.type_name = "float";
+    var_proto.ret.bits = 32u;
+    var_proto.ret.bytes = 4u;
+    var_proto.ret.abi_class_hint = "float";
+    var_proto.ret.returns_value = true;
+    SsaCallProtoLookup protos{};
+    protos.user = &var_proto;
+    protos.resolve = [](void* user, uint64_t, uint32_t, hex::abi::CallPrototype* out) -> bool {
+      *out = *static_cast<const hex::abi::CallPrototype*>(user);
+      return true;
+    };
+    hex::Arena sa, oa;
+    sa.init_fixed(scratch, sizeof(scratch));
+    oa.init_fixed(output, sizeof(output));
+    IrV2Inputs in{};
+    in.words = call_var_f32_words;
+    in.word_count = sizeof(call_var_f32_words) / sizeof(call_var_f32_words[0]);
+    in.base_addr = 0x1000;
+    in.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    hex::decompiler::UserDecompileContext uctx{};
+    uctx.reset();
+    if (uctx.set_func("call_var_f32", 12u, "float", 5u) != HEX_OK) return 1;
+    in.name = "call_var_f32";
+    in.name_len = 12u;
+    in.emit_stdint_header = true;
+    in.protos = &protos;
+    in.user_ctx = &uctx;
+    in.callee_name = [](void*, uint64_t target, uint32_t* out_len) -> const char* {
+      if (target == 0x2000ULL) {
+        *out_len = 7u;
+        return "var_f32";
+      }
+      return nullptr;
+    };
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
+    if (status != HEX_OK || !res.text || !res.text_len) {
+      std::fprintf(stderr, "call_var_f32 decompile failed: status=%d\n", status);
+      return 1;
+    }
+    const std::string emitted(res.text, res.text_len);
+    // A bitwise expression may be unsigned even though the callee's
+    // fixed tag parameter is signed; the canonical declaration stays int32_t.
+    if (emitted.find("extern float var_f32(float, int32_t, ...);") == std::string::npos) {
+      std::fprintf(stderr, "call_var_f32 canonical fixed parameter mismatch\n");
+      return 1;
+    }
+    // D0 is not a valid float argument expression without a proven S0 view.
+    // A numeric cast from double would be wrong; refuse this lowering.
+    uint32_t mismatched_words[sizeof(call_var_f32_words) / sizeof(call_var_f32_words[0])];
+    for (uint32_t i = 0; i < in.word_count; ++i) mismatched_words[i] = call_var_f32_words[i];
+    mismatched_words[1] = 0x1E604000u; // fmov d0,d0
+    sa.reset(); oa.reset();
+    IrV2Inputs mismatched = in;
+    mismatched.words = mismatched_words;
+    IrV2Result bad{};
+    if (decompile_arm64_ir_v2(oa, sa, mismatched, &bad) != HEX_ERR_UNSUPPORTED) {
+      std::fprintf(stderr, "mismatched fixed FP view was not rejected\n");
+      return 1;
+    }
+    // Unsigned narrow loads also zero-extend into the fixed int register.
+    for (uint32_t load : {0x39400040u, 0x79400040u}) { // ldrb/ldrh w0,[x2]
+      uint32_t load_words[sizeof(call_var_f32_words) / sizeof(call_var_f32_words[0])];
+      for (uint32_t i = 0; i < in.word_count; ++i) load_words[i] = call_var_f32_words[i];
+      load_words[2] = load;
+      sa.reset(); oa.reset();
+      IrV2Inputs narrow = in;
+      narrow.words = load_words;
+      IrV2Result loaded{};
+      if (decompile_arm64_ir_v2(oa, sa, narrow, &loaded) != HEX_OK || !loaded.text ||
+          std::string(loaded.text, loaded.text_len).find("extern float var_f32(float, int32_t, ...);") == std::string::npos) {
+        std::fprintf(stderr, "unsigned narrow-load fixed argument was not preserved\n");
+        return 1;
+      }
+    }
+    // MOV W0,#5 is an actual zero-extending architectural write, so the
+    // same instruction sequence also supplies a fixed uint64_t parameter.
+    arg_descs[1].type_name = "uint64_t";
+    arg_descs[1].bits = 64u;
+    arg_descs[1].bytes = 8u;
+    arg_descs[1].is_signed = hex::abi::TriBool::FALSE_VAL;
+    sa.reset(); oa.reset();
+    IrV2Result wide_tag{};
+    if (decompile_arm64_ir_v2(oa, sa, in, &wide_tag) != HEX_OK || !wide_tag.text ||
+        std::string(wide_tag.text, wide_tag.text_len).find("extern float var_f32(float, uint64_t, ...);") == std::string::npos) {
+      std::fprintf(stderr, "proven W-to-X fixed argument was not preserved\n");
+      return 1;
+    }
+    uint32_t zext_words[sizeof(call_var_f32_words) / sizeof(call_var_f32_words[0])];
+    for (uint32_t i = 0; i < in.word_count; ++i) zext_words[i] = call_var_f32_words[i];
+    zext_words[2] = 0x53001C40u; // uxtb w0,w2
+    sa.reset(); oa.reset();
+    IrV2Inputs zext_in = in;
+    zext_in.words = zext_words;
+    IrV2Result zext{};
+    if (decompile_arm64_ir_v2(oa, sa, zext_in, &zext) != HEX_OK || !zext.text ||
+        std::string(zext.text, zext.text_len).find("extern float var_f32(float, uint64_t, ...);") == std::string::npos) {
+      std::fprintf(stderr, "proven narrow OP_ZEXT W-to-X fixed argument was not preserved\n");
+      return 1;
+    }
+    arg_descs[1].type_name = "uint32_t";
+    arg_descs[1].bits = 32u;
+    arg_descs[1].bytes = 4u;
+    for (uint32_t ext : {0x53001C40u, 0x53003C40u}) { // uxtb/uxth w0,w2
+      zext_words[2] = ext;
+      sa.reset(); oa.reset();
+      IrV2Result narrow_tag{};
+      if (decompile_arm64_ir_v2(oa, sa, zext_in, &narrow_tag) != HEX_OK || !narrow_tag.text ||
+          std::string(narrow_tag.text, narrow_tag.text_len).find("extern float var_f32(float, uint32_t, ...);") == std::string::npos) {
+        std::fprintf(stderr, "narrow OP_ZEXT fixed uint32_t declaration was not preserved\n");
+        return 1;
+      }
+    }
+    if (emitted.find("extern float var_f32(float, ") == std::string::npos ||
+        emitted.find(", ...);") == std::string::npos) {
+      std::string flat = emitted;
+      for (char& ch : flat) if (ch == '\n') ch = ' ';
+      std::fprintf(stderr, "call_var_f32 missing variadic prototype: %s\n", flat.c_str());
+      return 1;
+    }
+    char vdir[] = "./.hex-ir-varf32-XXXXXX";
+    if (!mkdtemp(vdir)) return 1;
+    const std::string caller_c = std::string(vdir) + "/caller.c";
+    const std::string callee_c = std::string(vdir) + "/callee.c";
+    const std::string vbin = std::string(vdir) + "/run";
+    {
+      std::ofstream f(caller_c);
+      f << emitted
+        << "\n#include <assert.h>\n"
+        << "int main(void) {\n"
+        << "  assert(call_var_f32(3.5f) == 22.0f);\n"
+        << "  assert(call_var_f32(-1.25f) == 12.5f);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    {
+      std::ofstream f(callee_c);
+      f << "#include <stdarg.h>\n#include <stdint.h>\n"
+        << "float var_f32(float fixed, int32_t tag, ...) {\n"
+        << "  va_list ap;\n"
+        << "  va_start(ap, tag);\n"
+        << "  int extra = va_arg(ap, int);\n"
+        << "  va_end(ap);\n"
+        << "  return fixed * 2.0f + (float)tag + (float)extra;\n"
+        << "}\n";
+    }
+    char opt0[] = "-O0";
+    char ubsan[] = "-fsanitize=undefined";
+    char ubsan_halt[] = "-fno-sanitize-recover=undefined";
+    char* vcompile[] = {cc, std, opt0, ubsan, ubsan_halt, strict, strict_ptr, strict_decl, out,
+                        const_cast<char*>(vbin.c_str()), const_cast<char*>(caller_c.c_str()),
+                        const_cast<char*>(callee_c.c_str()), nullptr};
+    char* vrun[] = {const_cast<char*>(vbin.c_str()), nullptr};
+    if (!launch(cc, vcompile) || !launch(vrun[0], vrun)) {
+      std::fprintf(stderr, "Variadic fixed-float call failed at -O0 (see %s)\n", caller_c.c_str());
+      return 1;
+    }
+    // Unlike an inferred register-only tail, an explicitly classified
+    // anonymous uint64_t has a known C type even for a small literal.
+    arg_descs[1].type_name = "int32_t";
+    arg_descs[1].bits = 32u;
+    arg_descs[1].bytes = 4u;
+    arg_descs[1].is_signed = hex::abi::TriBool::TRUE_VAL;
+    arg_descs[2].type_name = "uint64_t";
+    arg_descs[2].bits = 64u;
+    arg_descs[2].bytes = 8u;
+    arg_descs[2].is_signed = hex::abi::TriBool::FALSE_VAL;
+    arg_descs[2].variadic_param = true;
+    var_proto.arg_count = 3u;
+    sa.reset(); oa.reset();
+    IrV2Result typed_tail{};
+    if (decompile_arm64_ir_v2(oa, sa, in, &typed_tail) != HEX_OK || !typed_tail.text) return 1;
+    const std::string typed_text(typed_tail.text, typed_tail.text_len);
+    if (typed_text.find("(uint64_t)10") == std::string::npos) {
+      std::fprintf(stderr, "explicit anonymous uint64_t literal lost its type:\n%s\n", typed_text.c_str());
+      return 1;
+    }
+    {
+      std::ofstream f(caller_c);
+      f << typed_text << "\n#include <assert.h>\nint main(void) { assert(call_var_f32(3.5f) == 22.0f); return 0; }\n";
+    }
+    {
+      std::ofstream f(callee_c);
+      f << "#include <stdarg.h>\n#include <stdint.h>\n"
+        << "float var_f32(float fixed, int32_t tag, ...) { va_list ap; va_start(ap, tag); "
+        << "uint64_t extra = va_arg(ap, uint64_t); va_end(ap); return fixed * 2.0f + (float)tag + (float)extra; }\n";
+    }
+    if (!launch(cc, vcompile) || !launch(vrun[0], vrun)) return 1;
+    unlink(caller_c.c_str());
+    unlink(callee_c.c_str());
+    unlink(vbin.c_str());
+    rmdir(vdir);
+  }
+
+  // (b1) Zero-argument function returning unsigned __int128 must preserve upper 64 bits.
+  {
+    static const uint32_t call_zero_i128_words[] = {
+        0xA9BF7BFDu,  // stp x29,x30,[sp,#-16]!
+        0x940003FFu,  // bl 0x2000 (from base 0x1000 + 4)
+        0xCA010000u,  // eor x0, x0, x1
+        0xA8C17BFDu,  // ldp x29,x30,[sp],#16
+        0xD65F03C0u,  // ret
+    };
+    hex::abi::CallPrototype zero_proto{};
+    zero_proto.args = nullptr;
+    zero_proto.arg_count = 0u;
+    zero_proto.has_args = true;
+    zero_proto.fixed_param_count = -1;
+    zero_proto.has_return = true;
+    zero_proto.ret.type_name = "unsigned __int128";
+    zero_proto.ret.bits = 128u;
+    zero_proto.ret.bytes = 16u;
+    zero_proto.ret.is_signed = hex::abi::TriBool::FALSE_VAL;
+    zero_proto.ret.returns_value = true;
+    SsaCallProtoLookup protos{};
+    protos.user = &zero_proto;
+    protos.resolve = [](void* user, uint64_t, uint32_t, hex::abi::CallPrototype* out) -> bool {
+      *out = *static_cast<const hex::abi::CallPrototype*>(user);
+      return true;
+    };
+    hex::Arena sa, oa;
+    sa.init_fixed(scratch, sizeof(scratch));
+    oa.init_fixed(output, sizeof(output));
+    IrV2Inputs in{};
+    in.words = call_zero_i128_words;
+    in.word_count = sizeof(call_zero_i128_words) / sizeof(call_zero_i128_words[0]);
+    in.base_addr = 0x1000;
+    in.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    in.name = "call_zero_i128";
+    in.name_len = 14u;
+    in.emit_stdint_header = true;
+    in.protos = &protos;
+    in.callee_name = [](void*, uint64_t target, uint32_t* out_len) -> const char* {
+      if (target == 0x2000ULL) {
+        *out_len = 13u;
+        return "get_random128";
+      }
+      return nullptr;
+    };
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
+    if (status != HEX_OK || !res.text || !res.text_len) {
+      std::fprintf(stderr, "call_zero_i128 decompile failed: status=%d\n", status);
+      return 1;
+    }
+    char zdir[] = "./.hex-ir-zero128-XXXXXX";
+    if (!mkdtemp(zdir)) return 1;
+    const std::string caller_c = std::string(zdir) + "/caller.c";
+    const std::string callee_c = std::string(zdir) + "/callee.c";
+    const std::string zbin = std::string(zdir) + "/run";
+    {
+      std::ofstream f(caller_c);
+      f << std::string(res.text, res.text_len)
+        << "\n#include <assert.h>\n"
+        << "int main(void) {\n"
+        << "  assert(call_zero_i128() == (0x1234ULL ^ 0x5678ULL));\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    {
+      std::ofstream f(callee_c);
+      f << "#include <stdint.h>\n"
+        << "unsigned __int128 get_random128(void) {\n"
+        << "  return ((unsigned __int128)0x1234ULL << 64) | 0x5678ULL;\n"
+        << "}\n";
+    }
+    char opt0[] = "-O0";
+    char ubsan[] = "-fsanitize=undefined";
+    char ubsan_halt[] = "-fno-sanitize-recover=undefined";
+    char* zcompile[] = {cc, std, opt0, ubsan, ubsan_halt, strict, strict_ptr, strict_decl, out,
+                        const_cast<char*>(zbin.c_str()), const_cast<char*>(caller_c.c_str()),
+                        const_cast<char*>(callee_c.c_str()), nullptr};
+    char* zrun[] = {const_cast<char*>(zbin.c_str()), nullptr};
+    if (!launch(cc, zcompile) || !launch(zrun[0], zrun)) {
+      std::fprintf(stderr, "Zero-arg 128-bit return call failed at -O0 (see %s)\n", caller_c.c_str());
+      return 1;
+    }
+    unlink(caller_c.c_str());
+    unlink(callee_c.c_str());
+    unlink(zbin.c_str());
+    rmdir(zdir);
+  }
+
+  // (b2) Variadic `double measure(unsigned __int128 seed, ...)` called with
+  // both 0 anonymous args and 1 anonymous arg in the same function must share
+  // one canonical variadic prototype and preserve both 128-bit input and FP return.
+  {
+    static const uint32_t call_var_i128_mix_words[] = {
+        0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+        0xB40000A0u,  // cbz x0, .L1
+        0xD2800140u,  // mov x0, #10
+        0xD2800041u,  // mov x1, #2
+        0x940003FCu,  // bl 0x2000 (0 anonymous args)
+        0x14000005u,  // b .Lend
+        0xD2800280u,  // .L1: mov x0, #20
+        0xD2800061u,  // mov x1, #3
+        0xD28000A2u,  // mov x2, #5
+        0x940003F7u,  // bl 0x2000 (1 anonymous arg)
+        0xA8C17BFDu,  // .Lend: ldp x29, x30, [sp], #16
+        0xD65F03C0u,  // ret
+    };
+    hex::abi::TypeDesc seed_desc{};
+    seed_desc.type_name = "unsigned __int128";
+    seed_desc.bits = 128u;
+    seed_desc.bytes = 16u;
+    seed_desc.is_signed = hex::abi::TriBool::FALSE_VAL;
+    hex::abi::CallPrototype mix_proto{};
+    mix_proto.args = &seed_desc;
+    mix_proto.arg_count = 1u;
+    mix_proto.has_args = true;
+    mix_proto.variadic = true;
+    mix_proto.fixed_param_count = 1;
+    mix_proto.has_return = true;
+    mix_proto.ret.type_name = "double";
+    mix_proto.ret.bits = 64u;
+    mix_proto.ret.bytes = 8u;
+    mix_proto.ret.abi_class_hint = "double";
+    mix_proto.ret.returns_value = true;
+    SsaCallProtoLookup protos{};
+    protos.user = &mix_proto;
+    protos.resolve = [](void* user, uint64_t, uint32_t, hex::abi::CallPrototype* out) -> bool {
+      *out = *static_cast<const hex::abi::CallPrototype*>(user);
+      return true;
+    };
+    hex::Arena sa, oa;
+    sa.init_fixed(scratch, sizeof(scratch));
+    oa.init_fixed(output, sizeof(output));
+    IrV2Inputs in{};
+    in.words = call_var_i128_mix_words;
+    in.word_count = sizeof(call_var_i128_mix_words) / sizeof(call_var_i128_mix_words[0]);
+    in.base_addr = 0x1000;
+    in.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    hex::decompiler::UserDecompileContext uctx{};
+    uctx.reset();
+    if (uctx.set_func("call_var_i128_mix", 17u, "double", 6u) != HEX_OK) return 1;
+    in.name = "call_var_i128_mix";
+    in.name_len = 17u;
+    in.emit_stdint_header = true;
+    in.protos = &protos;
+    in.user_ctx = &uctx;
+    in.callee_name = [](void*, uint64_t target, uint32_t* out_len) -> const char* {
+      if (target == 0x2000ULL) {
+        *out_len = 7u;
+        return "measure";
+      }
+      return nullptr;
+    };
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
+    if (status != HEX_OK || !res.text || !res.text_len) {
+      std::fprintf(stderr, "call_var_i128_mix decompile failed: status=%d\n", status);
+      return 1;
+    }
+    const std::string emitted(res.text, res.text_len);
+    if (emitted.find("extern double measure(unsigned __int128, ...);") == std::string::npos) {
+      std::fprintf(stderr, "call_var_i128_mix missing canonical variadic prototype:\n%s\n", emitted.c_str());
+      return 1;
+    }
+    char mdir[] = "./.hex-ir-vari128-XXXXXX";
+    if (!mkdtemp(mdir)) return 1;
+    const std::string caller_c = std::string(mdir) + "/caller.c";
+    const std::string callee_c = std::string(mdir) + "/callee.c";
+    const std::string mbin = std::string(mdir) + "/run";
+    {
+      std::ofstream f(caller_c);
+      f << emitted
+        << "\n#include <assert.h>\n"
+        << "int main(void) {\n"
+        << "  assert(call_var_i128_mix(1) == 210.0);\n"
+        << "  assert(call_var_i128_mix(0) == 5320.0);\n"
+        << "  return 0;\n"
+        << "}\n";
+    }
+    {
+      std::ofstream f(callee_c);
+      f << "#include <stdarg.h>\n#include <stdint.h>\n"
+        << "double measure(unsigned __int128 seed, ...) {\n"
+        << "  uint64_t lo = (uint64_t)seed;\n"
+        << "  uint64_t hi = (uint64_t)(seed >> 64);\n"
+        << "  int extra = 0;\n"
+        << "  if (lo == 20ULL) {\n"
+        << "    va_list ap;\n"
+        << "    va_start(ap, seed);\n"
+        << "    extra = va_arg(ap, int);\n"
+        << "    va_end(ap);\n"
+        << "  }\n"
+        << "  return (double)(lo + hi * 100ULL + extra * 1000ULL);\n"
+        << "}\n";
+    }
+    char opt0[] = "-O0";
+    char ubsan[] = "-fsanitize=undefined";
+    char ubsan_halt[] = "-fno-sanitize-recover=undefined";
+    char* mcompile[] = {cc, std, opt0, ubsan, ubsan_halt, strict, strict_ptr, strict_decl, out,
+                        const_cast<char*>(mbin.c_str()), const_cast<char*>(caller_c.c_str()),
+                        const_cast<char*>(callee_c.c_str()), nullptr};
+    char* mrun[] = {const_cast<char*>(mbin.c_str()), nullptr};
+    if (!launch(cc, mcompile) || !launch(mrun[0], mrun)) {
+      std::fprintf(stderr, "Variadic 128-bit mixed call failed at -O0 (see %s)\n", caller_c.c_str());
+      return 1;
+    }
+    unlink(caller_c.c_str());
+    unlink(callee_c.c_str());
+    unlink(mbin.c_str());
+    rmdir(mdir);
+  }
+
   std::puts("test_ir_c_semantics_native: carry, word wrap, 32-byte Q effects, FP constant, FP register-bit branch, and bitfield merge PASS");
   return 0;
 }

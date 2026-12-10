@@ -16,7 +16,8 @@ static const uint32_t HEX_USER_CTX_FLAG_OBJC_C_SYNTAX = 1u << 0;
 static const uint32_t HEX_USER_CTX_FLAG_BEGINNER_MODE = 1u << 1;
 
 // Capacity limits (bounded fixed storage, zero heap allocation).
-static const uint32_t HEX_USER_CTX_MAX_NAMES = 64u;
+// Match the printer's supported declaration count for imported call names.
+static const uint32_t HEX_USER_CTX_MAX_NAMES = 256u;
 static const uint32_t HEX_USER_CTX_MAX_VAR_RENAMES = 64u;
 static const uint32_t HEX_USER_CTX_MAX_VAR_TYPES = 64u;
 static const uint32_t HEX_USER_CTX_MAX_STRUCT_FIELDS = 128u;
@@ -28,6 +29,9 @@ static const uint32_t HEX_USER_CTX_MAX_CALL_PROTO_ARGS = 8u;
 // Maximum NUL-terminated fixed buffer capacities (max string length = cap - 1).
 static const uint32_t HEX_USER_CTX_IDENT_CAP = 64u;
 static const uint32_t HEX_USER_CTX_SYMBOL_CAP = 128u;
+// Call-target symbols may contain long mangled names. Keep unrelated function,
+// class and field buffers at their existing capacity.
+static const uint32_t HEX_USER_CTX_CALL_SYMBOL_CAP = 512u;
 static const uint32_t HEX_USER_CTX_TYPE_CAP = 96u;
 static const uint32_t HEX_USER_CTX_COMMENT_CAP = 192u;
 
@@ -109,7 +113,7 @@ namespace decompiler {
 struct CallNameEntry {
   uint64_t addr;
   uint16_t name_len;
-  char name[HEX_USER_CTX_SYMBOL_CAP];
+  char name[HEX_USER_CTX_CALL_SYMBOL_CAP];
 };
 
 struct VarRenameEntry {
