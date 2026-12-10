@@ -1154,7 +1154,115 @@ static void test_deep_sp_and_store_chain_call_args() {
   CHECK(table.sites[0].arg_value_ids[8] == def_at(fn, arg9_word));
 }
 
+// 19. Non-Swift AAPCS64/Darwin GP returns use only x0..x1 (never x2..x3), so a
+// trailing PHI joining a written x2 with a prior call's clobbered x2 is provably
+// dead scratch and trims cleanly; under Swift ABI (which returns in x0..x3) and
+// for non-Swift x1 (2-reg 128-bit GP return), the trailing hole stays fail-closed.
+static void test_trailing_nonreturn_clobber_trim_aapcs64_vs_swift() {
+  // if (x0) { mov x2, #7; str x2, [x1]; } else { bl helper; }
+  // mov x0, #1; mov x1, #2; bl target; ret
+  // At bl target: x0,x1 are written; x2 is PHI(7, OP_CALL_CLOBBER(helper, x2)).
+  const uint32_t prog_x2[] = {
+      0xB4000080u,            // 0: cbz x0, +16 (-> 4)
+      enc_movz_x(2u, 7u),     // 1: mov x2, #7
+      0xF9000022u,            // 2: str x2, [x1]
+      0x14000002u,            // 3: b +8 (-> 5)
+      enc_bl(64),             // 4: bl helper (clobbers x0..x7)
+      enc_movz_x(0u, 1u),     // 5: mov x0, #1
+      enc_movz_x(1u, 2u),     // 6: mov x1, #2
+      enc_bl(128),            // 7: bl target
+      enc_ret(),              // 8: ret
+  };
+  // Positive (AAPCS64 & DARWIN_ARM64): x2 is never a GP return reg -> trimmed to 2 args.
+  for (int di = 0; di < 2; ++di) {
+    const bool darwin = (di != 0);
+    hex::Arena ssa_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.darwin_abi = darwin;
+    opts.is_swift_abi = false;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog_x2, 9u, kBase, &opts, &fn) == HEX_OK);
+    const uint32_t call_id = call_at(fn, 7u);
+    CHECK(call_id != kNoVal);
+    CHECK(fn.insts[call_id].call_arg_cnt == 2u);
+    CHECK(fn.call_args[fn.insts[call_id].call_arg_off + 0u] != kNoVal);
+    CHECK(fn.call_args[fn.insts[call_id].call_arg_off + 1u] != kNoVal);
+  }
+  // Negative (Swift ABI): x2 IS a possible Swift GP return reg (x0..x3) -> trailing hole preserved.
+  {
+    hex::Arena ssa_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.darwin_abi = true;
+    opts.is_swift_abi = true;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog_x2, 9u, kBase, &opts, &fn) == HEX_OK);
+    const uint32_t call_id = call_at(fn, 7u);
+    CHECK(call_id != kNoVal);
+    CHECK(fn.insts[call_id].call_arg_cnt == 3u);
+    CHECK(fn.call_args[fn.insts[call_id].call_arg_off + 2u] == kNoVal);
+  }
+  // Negative (non-Swift x1): x1 CAN be the 2nd register of a 16-byte GP return -> stays hole.
+  {
+    const uint32_t prog_x1[] = {
+        0xB4000080u,            // 0: cbz x0, +16 (-> 4)
+        enc_movz_x(1u, 7u),     // 1: mov x1, #7
+        0xF9000041u,            // 2: str x1, [x2]
+        0x14000002u,            // 3: b +8 (-> 5)
+        enc_bl(64),             // 4: bl helper (could return 16B struct in x0..x1)
+        enc_movz_x(0u, 1u),     // 5: mov x0, #1
+        enc_bl(128),            // 6: bl target
+        enc_ret(),              // 7: ret
+    };
+    hex::Arena ssa_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.is_swift_abi = false;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog_x1, 8u, kBase, &opts, &fn) == HEX_OK);
+    const uint32_t call_id = call_at(fn, 6u);
+    CHECK(call_id != kNoVal);
+    CHECK(fn.insts[call_id].call_arg_cnt == 2u);
+    CHECK(fn.call_args[fn.insts[call_id].call_arg_off + 1u] == kNoVal);
+  }
+  // Positive (cascading trim): trimming x3 exposes unwritten clobbered x2 -> trims to 2 args.
+  {
+    const uint32_t prog_cascade[] = {
+        0xB4000080u,            // 0: cbz x0, +16 (-> 4)
+        enc_movz_x(3u, 9u),     // 1: mov x3, #9
+        0xF9000023u,            // 2: str x3, [x1]
+        0x14000002u,            // 3: b +8 (-> 5)
+        enc_bl(64),             // 4: bl helper (clobbers x2, x3)
+        enc_movz_x(0u, 1u),     // 5: mov x0, #1
+        enc_movz_x(1u, 2u),     // 6: mov x1, #2
+        enc_bl(128),            // 7: bl target
+        enc_ret(),              // 8: ret
+    };
+    hex::Arena ssa_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.is_swift_abi = false;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog_cascade, 9u, kBase, &opts, &fn) == HEX_OK);
+    const uint32_t call_id = call_at(fn, 7u);
+    CHECK(call_id != kNoVal);
+    CHECK(fn.insts[call_id].call_arg_cnt == 2u);
+    CHECK(fn.call_args[fn.insts[call_id].call_arg_off + 0u] != kNoVal);
+    CHECK(fn.call_args[fn.insts[call_id].call_arg_off + 1u] != kNoVal);
+  }
+}
+
 int main() {
+  test_trailing_nonreturn_clobber_trim_aapcs64_vs_swift();
   test_callee_saved_spills_and_counterexamples();
   test_full_gp_prefix_locals_vs_stack_args_e2e();
   test_deep_sp_and_store_chain_call_args();

@@ -8562,7 +8562,10 @@ static bool is_aapcs64_ret_clobber_candidate(const SsaFunction& fn, const IrInst
   const IrInst& call_a = fn.insts[v.src0];
   if (call_a.dead || (call_a.op != OP_CALL && call_a.op != OP_ICALL)) return false;
   if (v.reg_class == REG_CLASS_GP) {
-    return v.imm >= 1ULL && v.imm <= 3ULL && (fn.is_swift_abi || call_x0_used[v.src0] != 0u);
+    // AAPCS64 §6.9 / Apple ARM64 ABI: non-Swift GP returns use only x0..x1
+    // (<= 16 bytes); x2..x3 are GP return registers only under Swift ABI.
+    const uint64_t max_ret_gp = fn.is_swift_abi ? 3ULL : 1ULL;
+    return v.imm >= 1ULL && v.imm <= max_ret_gp && (fn.is_swift_abi || call_x0_used[v.src0] != 0u);
   }
   if (v.reg_class == REG_CLASS_VEC) {
     return v.imm <= 3ULL && (fn.is_swift_abi || call_x0_used[v.src0] == 0u);
@@ -8596,14 +8599,32 @@ static bool has_provably_nonreturn_clobber_arm(const SsaFunction& fn,
     const uint32_t id = ms.worklist[--sp];
     if (id >= ni) continue;
     const IrInst& ins = fn.insts[id];
-    if (ins.dead) continue;
     if (ins.op == OP_CALL_CLOBBER) {
       if ((ins.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u) continue;
+      // Known non-inferred prototype on the clobbering call: every actual return
+      // register carries IR_CALL_CLOBBER_RET_VAL, so any other clobbered reg is
+      // provably scratch, never a return value.
+      if (fn.call_arg_roots_v2 && ins.src0 < ni) {
+        const IrInst& ci = fn.insts[ins.src0];
+        if (!ci.dead && (ci.op == OP_CALL || ci.op == OP_ICALL)) {
+          SsaBuildOptions::SsaCallArgRootInfo info{};
+          const uint64_t target = (ci.op == OP_CALL) ? ci.imm : 0ULL;
+          if (fn.call_arg_roots_v2(fn.call_arg_roots_user, ins.src0, target, &info) &&
+              info.proto_known && !info.proto_inferred) {
+            return true;
+          }
+        }
+      }
       if (reg_cls == REG_CLASS_GP) {
-        if (reg_idx >= 4u) return true;  // x4..x7 are never AAPCS64/Darwin return regs.
+        // AAPCS64 §6.9 / Apple ARM64 ABI: non-Swift GP returns never occupy
+        // x2..x7 (only x0..x1 for <=16B); Swift ABI uses x0..x3.
+        // Note: check OP_CALL_CLOBBER even when DCE marked it dead before
+        // unprototyped call-arg materialization (PR10016-TRAIL-CLOBBER).
+        const uint32_t non_ret_gp = fn.is_swift_abi ? 4u : 2u;
+        if (reg_idx >= non_ret_gp) return true;
         if (!fn.is_swift_abi && call_fp_ret_used && ins.src0 < ni &&
             call_fp_ret_used[ins.src0] != 0u) {
-          // Prior call returned an FP/SIMD value in v0..v3 -> cannot also return in x1..x3.
+          // Prior call returned an FP/SIMD value in v0..v3 -> cannot also return in x1.
           return true;
         }
       } else if (reg_cls == REG_CLASS_VEC) {
@@ -8615,6 +8636,7 @@ static bool has_provably_nonreturn_clobber_arm(const SsaFunction& fn,
       }
       continue;
     }
+    if (ins.dead) continue;
     if (!fn.is_swift_abi && reg_cls == REG_CLASS_GP && reg_idx == 0u &&
         (ins.op == OP_CALL || ins.op == OP_ICALL) &&
         call_fp_ret_used && call_fp_ret_used[id] != 0u) {
@@ -9656,13 +9678,15 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       }
       if (!self_call) {
         while (fp_count > 0u &&
-               has_provably_nonreturn_clobber_arm(fn, sn.vec[fp_count - 1u], REG_CLASS_VEC,
-                                                  fp_count - 1u, call_x0_used, call_fp_ret_used, ms_arg)) {
+               (!is_written_live_arg(sn.vec[fp_count - 1u], REG_CLASS_VEC, fp_count - 1u) ||
+                has_provably_nonreturn_clobber_arm(fn, sn.vec[fp_count - 1u], REG_CLASS_VEC,
+                                                   fp_count - 1u, call_x0_used, call_fp_ret_used, ms_arg))) {
           --fp_count;
         }
         while (gp_count > 0u &&
-               has_provably_nonreturn_clobber_arm(fn, sn.gp[gp_count - 1u], REG_CLASS_GP,
-                                                  gp_count - 1u, call_x0_used, call_fp_ret_used, ms_arg)) {
+               (!is_written_live_arg(sn.gp[gp_count - 1u], REG_CLASS_GP, gp_count - 1u) ||
+                has_provably_nonreturn_clobber_arm(fn, sn.gp[gp_count - 1u], REG_CLASS_GP,
+                                                   gp_count - 1u, call_x0_used, call_fp_ret_used, ms_arg))) {
           --gp_count;
         }
       }
