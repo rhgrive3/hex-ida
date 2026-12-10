@@ -745,7 +745,7 @@ inline bool span_is_long_double(const char* p, size_t len) {
 inline bool is_fp_leaf_type(const MemberDesc& m, bool long_double_64) {
   if (m.explicit_non_fp) return false;
   if (m.bits != 16u && m.bits != 32u && m.bits != 64u && m.bits != 128u) return false;
-  if (m.bytes > 0u && m.bytes * 8u != m.bits) return false;
+  if (m.bytes > 0u && static_cast<uint64_t>(m.bytes) * 8u != m.bits) return false;
   // #9993: an absent type spelling proves nothing against an FP lane,
   // mirroring the direct-member loop (effective_type == nullptr skips the
   // check) and JS explicitNonFpMember. A present-but-empty spelling is not
@@ -780,7 +780,7 @@ inline bool is_fp_leaf_type(const MemberDesc& m, bool long_double_64) {
 
 inline bool is_vec_leaf_type(const MemberDesc& m) {
   if (m.bits != 64u && m.bits != 128u) return false;
-  if (m.bytes > 0u && m.bytes * 8u != m.bits) return false;
+  if (m.bytes > 0u && static_cast<uint64_t>(m.bytes) * 8u != m.bits) return false;
   if (!m.type_name) return false;
   if (has_pointer_spelling(m.type_name, "")) return false;
   const char* p = nullptr;
@@ -2675,7 +2675,7 @@ bool flatten_homogeneous_aggregate(
 
   const uint32_t elem_bits = out_leaves[0].bits;
   const uint32_t elem_bytes = out_leaves[0].bytes;
-  if (elem_bits == 0u || elem_bytes == 0u || elem_bytes * 8u != elem_bits) return false;
+  if (elem_bits == 0u || elem_bytes == 0u || static_cast<uint64_t>(elem_bytes) * 8u != elem_bits) return false;
 
   // #9993 nested HFA/HVA distinction: a leaf proves an FP lane via
   // is_fp_leaf_type and a vector lane via is_vec_leaf_type, except that
@@ -2697,7 +2697,7 @@ bool flatten_homogeneous_aggregate(
     if (!is_fp_leaf_type(leaf, long_double_64)) all_fp = false;
     bool vec_ok = is_vec_leaf_type(leaf);
     if (!vec_ok && leaf.type_name == nullptr &&
-        (leaf.bits == 64u || leaf.bits == 128u) && leaf.bytes * 8u == leaf.bits) {
+        (leaf.bits == 64u || leaf.bits == 128u) && static_cast<uint64_t>(leaf.bytes) * 8u == leaf.bits) {
       vec_ok = true;
     }
     if (leaf.explicit_non_vector) vec_ok = false;
