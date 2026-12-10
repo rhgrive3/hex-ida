@@ -1887,7 +1887,7 @@ export class DwarfDebugInfoProvider extends DebugInfoProvider {
 
     const normalized = normalizeSections(parseSource, {
       endian,
-      maxBytes: budget?.maxDecompressedBytes,
+      maxBytes: resolveDebugBudget(budget).maxDecompressedBytes,
       diagnostics,
     });
     if (!normalized.debug_info) {
