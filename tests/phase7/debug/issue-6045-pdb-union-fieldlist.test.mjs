@@ -76,13 +76,14 @@ test('#6045: union member layout resolves through the declared FieldList', () =>
 });
 
 test('#6045: forward declarations and unresolved field lists do not publish layouts', () => {
-  for (const mode of ['forward', 'missing-fields']) {
+  for (const mode of ['forward', 'missing-fields', 'mismatched-count']) {
     const bytes = header(UNION_RECORD.length + FIELDLIST_RECORD.length, { lastIndex: 0x1002 });
     bytes.set(UNION_RECORD, 56);
     bytes.set(FIELDLIST_RECORD, 56 + UNION_RECORD.length);
     const view = new DataView(bytes.buffer);
     if (mode === 'forward') view.setUint16(56 + 6, 0x80, true);
-    else view.setUint32(56 + 8, 0x1002, true);
+    else if (mode === 'missing-fields') view.setUint32(56 + 8, 0x1002, true);
+    else view.setUint16(56 + 4, 2, true);
     const parsed = parseTpiStream(bytes);
     assert.equal(parsed.types.get(0x1000).forwardReference, mode === 'forward');
     assert.deepEqual(new PdbDebugInfoProvider().aggregates({ parsed: { tpi: parsed } }), [], mode);

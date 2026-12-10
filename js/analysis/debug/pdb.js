@@ -825,6 +825,18 @@ function parseFieldList(view, bytes, start, end, unmodelled) {
   return { members, enumerators, complete: complete && offset === end };
 }
 
+// #10044: a two-member aggregate with one parsed field is incomplete in
+// both the type descriptor and the layout publication path.
+// Regression: tests/phase7/debug/issue-6045-pdb-union-fieldlist.test.mjs.
+function completeAggregateFields(record, fields) {
+  return (record.memberCount === 0 && !record.fieldList) || (
+    fields?.kind === 'field-list'
+    && fields.complete === true
+    && fields.enumerators.length === 0
+    && fields.members.length === record.memberCount
+  );
+}
+
 const TYPE_RENDER_CYCLE_REASON = 'type-render-cycle';
 const TYPE_RENDER_DEPTH_REASON = 'type-render-depth-limit';
 const TYPE_RENDER_WORK_REASON = 'type-render-work-budget';
@@ -952,20 +964,13 @@ function renderTypeIndex(index, types, depth, context) {
       if (typeof sourceName !== 'string') return finish(unknownTypeDescriptor());
       const name = context.admitName([keyword, ' ', sourceName]);
       const fields = record.fieldList ? types?.get(record.fieldList) : null;
-      const noMembers = record.memberCount === 0 && !record.fieldList;
-      const fieldListOk = noMembers || (
-        fields?.kind === 'field-list'
-        && fields.complete === true
-        && fields.enumerators.length === 0
-        && fields.members.length === record.memberCount
-      );
       return finish(name == null
         ? unknownTypeDescriptor()
         : {
           name,
           sizeBytes: record.sizeBytes,
           isAggregate: true,
-          complete: !record.forwardReference && record.knownProperties !== false && fieldListOk && record.sizeBytes != null,
+          complete: !record.forwardReference && record.knownProperties !== false && completeAggregateFields(record, fields) && record.sizeBytes != null,
         });
     }
     if (record.kind === 'pointer') {
@@ -1545,7 +1550,7 @@ export class PdbDebugInfoProvider extends DebugInfoProvider {
     for (const [index, record] of parsed.tpi.types) {
       if (record.kind !== 'aggregate' || record.forwardReference || !record.fieldList) continue;
       const fields = parsed.tpi.types.get(record.fieldList);
-      if (!fields || fields.kind !== 'field-list' || fields.complete !== true || fields.enumerators?.length) continue;
+      if (!completeAggregateFields(record, fields)) continue;
       out.push({
         typeIndex: index,
         name: record.name,

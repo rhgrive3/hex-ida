@@ -46,7 +46,7 @@ const DW_TAG = Object.freeze({
   pointer_type: 0x0f,
   reference_type: 0x10,
   compile_unit: 0x11,
-  partial_unit: 0x12,
+  partial_unit: 0x3c,
   type_unit: 0x41,
   skeleton_unit: 0x4a,
   inheritance: 0x1c,
@@ -830,6 +830,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
     : DEFAULT_MAX_DIE_ATTRIBUTE_ENTRIES;
 
   const units = [];
+  const structurallyMalformedUnits = new Set();
   const byteBudget = createByteBudget(maxBytesScanned);
   const strings = createStringResolver(byteBudget, maxDecodedStringBytes);
   const attributeBudget = createAttributeEntryBudget(maxDieAttributeEntries);
@@ -939,7 +940,9 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       cursor.limit = info.length;   // the unit-end advance itself is not unit-local
       continue;
     }
-    if (addressSize !== 1 && addressSize !== 2 && addressSize !== 4 && addressSize !== 8) {
+    // #10044: DW_FORM_addr supports every width from one to eight bytes.
+    // The three-byte regression is in dwarf5-unit-type-header-3810.test.mjs.
+    if (addressSize < 1 || addressSize > 8) {
       diagnostics.push(`unsupported DWARF address size ${addressSize} at 0x${unitStart.toString(16)}`);
       complete = false;
       cursor.offset = unitEnd;
@@ -1133,9 +1136,9 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
           } else if (unitType === DW_UT.partial) {
             validRoot = declaration.tag === DW_TAG.partial_unit;
           } else if (unitType === DW_UT.skeleton) {
-            validRoot = declaration.tag === 0x4a;
+            validRoot = declaration.tag === DW_TAG.skeleton_unit;
           } else if (unitType === DW_UT.type || unitType === DW_UT.split_type) {
-            validRoot = declaration.tag === 0x41;
+            validRoot = declaration.tag === DW_TAG.type_unit;
           }
           if (!validRoot) {
             diagnostics.push(
@@ -1340,7 +1343,10 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
       unitComplete = false;
       complete = false;
     }
-    if (unitStructurallyMalformed) unitComplete = false;
+    if (unitStructurallyMalformed) {
+      unitComplete = false;
+      structurallyMalformedUnits.add(unit);
+    }
     if (!unitComplete) complete = false;
     units.push(unit);
     cursor.offset = unitEnd;
@@ -1377,6 +1383,14 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
     complete = false;
   }
 
+  // #10044: a compile unit with a non-unit root or a second top-level DIE
+  // must not publish authoritative records. Keep unaffected units complete.
+  // Regression: tests/phase7/debug/dwarf5-unit-type-header-3810.test.mjs.
+  if (structurallyMalformedUnits.size > 0) {
+    for (const die of dies.values()) {
+      if (structurallyMalformedUnits.has(die.unit)) die.complete = false;
+    }
+  }
   return { dies, units, diagnostics, complete, cancelled };
 }
 
@@ -1497,7 +1511,10 @@ function byteSizeToWidthBits(byteSize) {
 
 function describeType(die, dies, depth = 0, seen = new Set()) {
   if (!die) return { name: 'unknown', complete: false };
-  if (depth > 32 || seen.has(die.offset)) return { name: 'unknown', complete: false, cyclic: true };
+  if (seen.has(die.offset)) return { name: 'unknown', complete: false, cyclic: true };
+  // #10044: reaching T34's traversal limit does not invalidate its known
+  // typedef name (issue-5738-dwarf-specification-inheritance.test.mjs).
+  if (depth > 32) return { name: 'unknown', complete: false };
   seen.add(die.offset);
   const name = attributeName(die, dies);
   const rawByteSize = attributeValue(die, DW_AT.byte_size);
@@ -1865,14 +1882,17 @@ export class DwarfDebugInfoProvider extends DebugInfoProvider {
       }
     }
 
-    const resolvedBudget = resolveDebugBudget(budget);
-    const normalized = normalizeSections(parseSource, { endian, maxBytes: resolvedBudget.maxBytesScanned });
+    const normalized = normalizeSections(parseSource, {
+      endian,
+      maxBytes: budget?.maxDecompressedBytes,
+      diagnostics,
+    });
     if (!normalized.debug_info) {
       diagnostics.push('no .debug_info section');
     }
     const parsed = parseDebugInfo(normalized, budget, { signal, endian });
     diagnostics.push(...parsed.diagnostics);
-    const budgetExhausted = parsed.diagnostics.some((diagnostic) => diagnostic.includes('budget exhausted'));
+    const budgetExhausted = diagnostics.some((diagnostic) => diagnostic.includes('budget exhausted'));
 
     const result = createDebugProviderResult({
       ecosystem: 'dwarf',
@@ -2025,12 +2045,11 @@ function isZlibHeader(bytes, offset) {
   return (((cmf << 8) | flg) % 31) === 0;
 }
 
-function unzlibBounded(compressed, expectedSize, maxBytes) {
-  const requestedMax = Number(maxBytes);
-  const cap = Number.isFinite(requestedMax) && requestedMax > 0
-    ? Math.min(requestedMax, DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES)
-    : DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES;
-  if (expectedSize != null && (expectedSize < 0 || expectedSize > cap)) return null;
+function unzlibBounded(compressed, expectedSize, cap, onBudgetExhausted) {
+  if (expectedSize > cap) {
+    onBudgetExhausted();
+    return null;
+  }
   const chunks = [];
   let total = 0;
   let failed = false;
@@ -2044,11 +2063,19 @@ function unzlibBounded(compressed, expectedSize, maxBytes) {
       }
       chunks.push(chunk);
     });
-    inflater.push(compressed, true);
+    // Bound temporary expansion as well as the retained output.
+    for (let offset = 0; offset < compressed.length && !failed; offset += 4096) {
+      const end = Math.min(offset + 4096, compressed.length);
+      inflater.push(compressed.subarray(offset, end), end === compressed.length);
+    }
   } catch {
     return null;
   }
-  if (failed) return null;
+  if (failed) {
+    onBudgetExhausted();
+    return null;
+  }
+  if (total !== expectedSize) return null;
   const out = new Uint8Array(total);
   let pos = 0;
   for (const c of chunks) {
@@ -2058,7 +2085,7 @@ function unzlibBounded(compressed, expectedSize, maxBytes) {
   return out;
 }
 
-function maybeDecompressDwarfSection(raw, { isZdebug = false, endian = 'little', maxBytes = DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES } = {}) {
+function maybeDecompressDwarfSection(raw, { isZdebug, endian, maxBytes, onBudgetExhausted }) {
   if (raw == null) return null;
   let bytes = null;
   let forceShfCompressed = false;
@@ -2092,9 +2119,7 @@ function maybeDecompressDwarfSection(raw, { isZdebug = false, endian = 'little',
   ) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const sizeBig = dv.getBigUint64(4, false);
-    if (sizeBig > BigInt(DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES)) return null;
-    const inflated = unzlibBounded(bytes.subarray(12), Number(sizeBig), maxBytes);
-    return inflated;
+    return unzlibBounded(bytes.subarray(12), Number(sizeBig), maxBytes, onBudgetExhausted);
   }
   if (isZdebug) return null;
 
@@ -2111,12 +2136,11 @@ function maybeDecompressDwarfSection(raw, { isZdebug = false, endian = 'little',
       const rsv = dv.getUint32(4, le);
       if (rsv !== 0) return null;
       const szBig = dv.getBigUint64(8, le);
-      if (szBig > BigInt(DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES)) return null;
       uncompSize = Number(szBig);
     } else {
       uncompSize = dv.getUint32(4, le);
     }
-    return unzlibBounded(bytes.subarray(hdrSize), uncompSize, maxBytes);
+    return unzlibBounded(bytes.subarray(hdrSize), uncompSize, maxBytes, onBudgetExhausted);
   };
 
   if (forceShfCompressed) {
@@ -2135,20 +2159,31 @@ function maybeDecompressDwarfSection(raw, { isZdebug = false, endian = 'little',
 }
 
 /** Accepts `.debug_info`, `.zdebug_info`, `__debug_info` (Mach-O/dSYM), and `debug_info` spellings for section keys. */
-function normalizeSections(sections, { endian = 'little', maxBytes = DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES } = {}) {
+function normalizeSections(sections, { endian = 'little', maxBytes, diagnostics = [] } = {}) {
   const out = {};
+  // #10044: a 512-byte string table can expose its first name under a
+  // 128-byte scan budget. Only decompression is subject to the expansion cap.
+  // Regression: tests/phase7/debug/dwarf5-unit-type-header-3810.test.mjs.
+  const cap = Number.isSafeInteger(maxBytes) && maxBytes > 0
+    ? Math.min(maxBytes, DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES)
+    : DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES;
+  const onBudgetExhausted = () => {
+    const reason = 'DWARF decompression budget exhausted';
+    if (!diagnostics.includes(reason)) diagnostics.push(reason);
+  };
+  const options = { endian, maxBytes: cap, onBudgetExhausted };
   for (const key of ['debug_info', 'debug_abbrev', 'debug_str', 'debug_line_str', 'debug_str_offsets', 'debug_line', 'debug_addr', 'debug_rnglists', 'debug_loclists']) {
     const zkey = `z${key}`;
     const raw = sections[key] ?? sections[`.${key}`] ?? sections[`__${key}`] ?? null;
     if (raw != null) {
-      out[key] = maybeDecompressDwarfSection(raw, { isZdebug: false, endian, maxBytes });
+      out[key] = maybeDecompressDwarfSection(raw, { ...options, isZdebug: false });
     } else {
       const zraw = sections[zkey] ?? sections[`.${zkey}`] ?? sections[`__${zkey}`] ?? null;
-      out[key] = zraw != null ? maybeDecompressDwarfSection(zraw, { isZdebug: true, endian, maxBytes }) : null;
+      out[key] = zraw != null ? maybeDecompressDwarfSection(zraw, { ...options, isZdebug: true }) : null;
     }
   }
   if (out.debug_str_offsets == null && sections.__debug_str_offs != null) {
-    out.debug_str_offsets = maybeDecompressDwarfSection(sections.__debug_str_offs, { isZdebug: false, endian, maxBytes });
+    out.debug_str_offsets = maybeDecompressDwarfSection(sections.__debug_str_offs, { ...options, isZdebug: false });
   }
   return out;
 }
