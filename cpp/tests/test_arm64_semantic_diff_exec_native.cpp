@@ -752,6 +752,59 @@ static std::vector<Arm64DiffCase> build_cases() {
   add_fixup7("sdiv_magic_add_x_wide_asr", 0xd360fd08u, 0x8b000108u, 0x9342fd08u);
   add_fixup7("sdiv_magic_add_w_wide_asr", 0xd360fd08u, 0x0b000108u, 0x9342fd08u);
   add_fixup7("sdiv_magic_add_early_shift", 0xd361fd08u, 0x0b000108u, 0x13017d08u);
+
+  // Mutation-hardening differential execution suite (semantic audit blind spots):
+  // covers register shift modulo masking (LSLV/LSRV/ASRV with counts >= width),
+  // 32-bit UDIV/SDIV with dirty upper 32 bits, signed vs unsigned branch
+  // predicates on negative operands, CBZ/CBNZ both-branch polarity, and
+  // non-commutative 3-argument self-recursive call argument order/arity.
+  cs.push_back({"reg_shift_mask32", "shift32",
+                {0x1ac12008u, 0x1ac12409u, 0x1ac1280au, 0x4a090100u, 0x4a0a0000u, 0xd65f03c0u},
+                2, {ArgKind::U32, ArgKind::U32}, RetKind::U32, false,
+                {{0x80000001u, 0}, {0x80000001u, 1}, {0x80000001u, 31},
+                 {0x80000001u, 32}, {0xdeadbeefu, 33}, {0xdeadbeefu, 63},
+                 {0xdeadbeefu, 64}, {0x80000005u, 255}}});
+  cs.push_back({"reg_shift_mask64", "shift64",
+                {0x9ac12008u, 0x9ac12409u, 0x9ac1280au, 0xca090100u, 0xca0a0000u, 0xd65f03c0u},
+                2, {ArgKind::U64, ArgKind::U64}, RetKind::U64, false,
+                {{0x8000000000000001ULL, 0}, {0x8000000000000001ULL, 1},
+                 {0x8000000000000001ULL, 31}, {0x8000000000000001ULL, 32},
+                 {0x8000000000000001ULL, 63}, {0xfedcba9876543210ULL, 64},
+                 {0xfedcba9876543210ULL, 65}, {0x8000000000000005ULL, 255}}});
+  cs.push_back({"udiv32_dirty_hi", "arith32",
+                {0x1ac10800u, 0xd65f03c0u},
+                2, {ArgKind::U64, ArgKind::U64}, RetKind::U64, false,
+                {{0x100000006ULL, 0x200000002ULL}, {0xffffffff00000009ULL, 0x100000003ULL},
+                 {0x700000000ULL, 0x100000005ULL}, {0x00000001fffffff0ULL, 0x0000000100000004ULL}}});
+  cs.push_back({"sdiv32_dirty_hi", "arith32",
+                {0x1ac10c00u, 0xd65f03c0u},
+                2, {ArgKind::U64, ArgKind::U64}, RetKind::U64, false,
+                {{0x1fffffff6ULL, 0x200000002ULL}, {0x100000006ULL, 0x2fffffffeULL},
+                 {0x580000000ULL, 0x3ffffffffULL}, {0x0000000100000007ULL, 0x0000000100000000ULL}}});
+  cs.push_back({"branch_slt", "cond",
+                {0xeb01001fu, 0x5400006bu, 0xd2800140u, 0xd65f03c0u, 0xd2800280u, 0xd65f03c0u},
+                2, {ArgKind::U64, ArgKind::U64}, RetKind::U64, false,
+                {{~0ULL, 1}, {1, ~0ULL}, {0x8000000000000000ULL, 0},
+                 {0, 0x8000000000000000ULL}, {5, 5}, {4, 5}, {6, 5}}});
+  cs.push_back({"branch_sgt", "cond",
+                {0xeb01001fu, 0x5400006cu, 0xd2800160u, 0xd65f03c0u, 0xd28002c0u, 0xd65f03c0u},
+                2, {ArgKind::U64, ArgKind::U64}, RetKind::U64, false,
+                {{~0ULL, 1}, {1, ~0ULL}, {0x8000000000000000ULL, 0},
+                 {0, 0x8000000000000000ULL}, {5, 5}, {4, 5}, {6, 5}}});
+  cs.push_back({"cbz64_both", "cond",
+                {0xb4000060u, 0x91001c00u, 0xd65f03c0u, 0xd2800c60u, 0xd65f03c0u},
+                1, {ArgKind::U64}, RetKind::U64, false,
+                {{0}, {1}, {~0ULL}, {0x100000000ULL}}});
+  cs.push_back({"cbnz32_both", "cond",
+                {0x35000060u, 0x52800540u, 0xd65f03c0u, 0x11001400u, 0xd65f03c0u},
+                1, {ArgKind::U64}, RetKind::U64, false,
+                {{0}, {1}, {0x100000000ULL}, {0xffffffffULL}}});
+  cs.push_back({"noncomm_self_call_3args", "call",
+                {0xf81f0ffeu, 0xb4000100u, 0xd1000400u, 0x91001c28u, 0x91000c41u,
+                 0xaa0803e2u, 0x97fffffau, 0xf84107feu, 0xd65f03c0u, 0xd2800c88u,
+                 0x9b080820u, 0xf84107feu, 0xd65f03c0u},
+                3, {ArgKind::U64, ArgKind::U64, ArgKind::U64}, RetKind::U64, false,
+                {{0, 5, 2}, {1, 5, 2}, {2, 5, 2}, {3, 1, 9}}});
   return cs;
 }
 

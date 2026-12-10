@@ -568,6 +568,149 @@ static void test_v2_fp_simd_instructions() {
   std::puts("  [OK] v2 FP/SIMD instruction coverage tests PASS");
 }
 
+static void test_widening_high_mul_and_lse_atomics() {
+  // 1. SMADDL / SMSUBL / UMADDL / UMSUBL / SMULH / UMULH boundary values.
+  const uint32_t mul_prog[] = {
+      0x9B210803u,  // smaddl x3, w0, w1, x2   (acc + (int64_t)(int32_t)w0 * (int64_t)(int32_t)w1)
+      0x9B218804u,  // smsubl x4, w0, w1, x2   (acc - (int64_t)(int32_t)w0 * (int64_t)(int32_t)w1)
+      0x9BA10805u,  // umaddl x5, w0, w1, x2   (acc + (uint64_t)w0 * (uint64_t)w1)
+      0x9BA18806u,  // umsubl x6, w0, w1, x2   (acc - (uint64_t)w0 * (uint64_t)w1)
+      0x9B417C07u,  // smulh  x7, x0, x1
+      0x9BC17C08u,  // umulh  x8, x0, x1
+      0xD65F03C0u,  // ret
+  };
+  uint8_t code[sizeof(mul_prog)];
+  for (size_t i = 0; i < sizeof(mul_prog) / sizeof(mul_prog[0]); ++i) {
+    encode_le32(code + i * 4u, mul_prog[i]);
+  }
+  HexArm64EmuStateV2 st{};
+  assert(hex_arm64_emu_init_v2(&st, 0x5000u, 0x5000u, sizeof(code), 64u) == HEX_OK);
+  st.x[0] = 0x8000000080000000ULL;  // low32 = INT32_MIN (-2^31), full64 = negative
+  st.x[1] = 0xFFFFFFFFFFFFFFFFULL;  // low32 = -1, full64 = -1 (UINT64_MAX)
+  st.x[2] = 100ULL;
+  assert(hex_arm64_emu_run_v2(&st, code, sizeof(code)) == HEX_OK);
+  assert(st.fault_code == HEX_ARM64_FAULT_HALTED_RET);
+  assert(st.x[3] == 100ULL + 0x80000000ULL);                       // 100 + (-2^31)*(-1)
+  assert(st.x[4] == 100ULL - 0x80000000ULL);                       // 100 - (-2^31)*(-1)
+  assert(st.x[5] == 100ULL + (0x80000000ULL * 0xFFFFFFFFULL));     // 100 + 2^31 * (2^32 - 1)
+  assert(st.x[6] == 100ULL - (0x80000000ULL * 0xFFFFFFFFULL));
+  // smulh(0x8000000080000000, -1): signed product = +0x7fffffff80000000 < 2^63 -> hi == 0
+  assert(st.x[7] == 0ULL);
+  // umulh(0x8000000080000000, UINT64_MAX): (a * (2^64 - 1)) >> 64 == a - 1
+  assert(st.x[8] == 0x800000007FFFFFFFULL);
+
+  // 2. LSE Atomics: LDADDAL / LDCLR / LDEOR / LDSET / SWP on 32-bit stack slot.
+  const uint32_t lse_prog[] = {
+      0xB90003E8u,  // str     w8, [sp]  (initializes [sp] to 0x0A in shadow state)
+      0xB8E103E3u,  // ldaddal w1, w3, [sp]
+      0xB82213E4u,  // ldclr   w2, w4, [sp]
+      0xB82123E5u,  // ldeor   w1, w5, [sp]
+      0xB82233E6u,  // ldset   w2, w6, [sp]
+      0xB82083E7u,  // swp     w0, w7, [sp]
+      0xB94003E9u,  // ldr     w9, [sp]
+      0xD65F03C0u,  // ret
+  };
+  uint8_t lse_code[sizeof(lse_prog)];
+  for (size_t i = 0; i < sizeof(lse_prog) / sizeof(lse_prog[0]); ++i) {
+    encode_le32(lse_code + i * 4u, lse_prog[i]);
+  }
+  HexArm64EmuStateV2 lst{};
+  assert(hex_arm64_emu_init_v2(&lst, 0x6000u, 0x6000u, sizeof(lse_code), 64u) == HEX_OK);
+  lst.x[0] = 0xCAFEBABEULL;
+  lst.x[1] = 0x00000005ULL;
+  lst.x[2] = 0x00000003ULL;
+  lst.x[8] = 0x0000000AULL;
+  assert(hex_arm64_emu_run_v2(&lst, lse_code, sizeof(lse_code)) == HEX_OK);
+  assert(lst.fault_code == HEX_ARM64_FAULT_HALTED_RET);
+  assert(lst.x[3] == 0x0Au);   // old before +5 -> 0x0F
+  assert(lst.x[4] == 0x0Fu);   // old before &~3 -> 0x0C
+  assert(lst.x[5] == 0x0Cu);   // old before ^5 -> 0x09
+  assert(lst.x[6] == 0x09u);   // old before |3 -> 0x0B
+  assert(lst.x[7] == 0x0Bu);   // old before swp 0xCAFEBABE
+  assert(lst.x[9] == 0xCAFEBABEu);
+
+  // 3. Unaligned 32-bit LSE atomic must fault without modifying memory or Rt
+  //    (PR #10040 Devin BUG_0002).
+  {
+    const uint32_t unaligned_prog[] = {
+        0x910007E0u,  // add x0, sp, #1  (unaligned for 4-byte LDADD)
+        0xB8000008u,  // stur w8, [x0]   (initializes [sp+1..sp+4] in shadow state)
+        0xB8210002u,  // ldadd w1, w2, [x0] -> MUST FAULT (unaligned)
+        0xD65F03C0u,  // ret
+    };
+    uint8_t ucode[sizeof(unaligned_prog)];
+    for (size_t i = 0; i < sizeof(unaligned_prog) / sizeof(unaligned_prog[0]); ++i) {
+      encode_le32(ucode + i * 4u, unaligned_prog[i]);
+    }
+    HexArm64EmuStateV2 ust{};
+    assert(hex_arm64_emu_init_v2(&ust, 0x7000u, 0x7000u, sizeof(ucode), 32u) == HEX_OK);
+    ust.x[1] = 7ULL;
+    ust.x[2] = 0xDEADBEEFULL;
+    ust.x[8] = 0x11223344ULL;
+    assert(hex_arm64_emu_run_v2(&ust, ucode, sizeof(ucode)) == HEX_ERR_RESOURCE_LIMIT);
+    assert(ust.fault_code == HEX_ARM64_FAULT_MEM_OOB);
+    assert(ust.x[2] == 0xDEADBEEFULL);  // Rt unchanged
+    const uint32_t sp_off = static_cast<uint32_t>(ust.sp - HEX_ARM64_EMU_STACK_BASE);
+    assert(read_u32_le_test(ust.stack + sp_off + 1u) == 0x11223344u);  // memory unchanged
+  }
+
+  // 4. Indirect-branch target resolution tracks widening mul (UMULL) and LSE (SWP)
+  //    outputs in deobf_eval_arm64::propagate_written_regs (PR #10040 Devin BUG_0001).
+  {
+    const uint32_t mul_br[] = {
+        0x52800041u,  // mov w1, #2
+        0x9BA17C03u,  // umull x3, w0, w1  (umaddl x3, w0, w1, xzr)
+        0xD61F0060u,  // br x3
+    };
+    uint8_t mcode[sizeof(mul_br)];
+    for (size_t i = 0; i < sizeof(mul_br) / sizeof(mul_br[0]); ++i) {
+      encode_le32(mcode + i * 4u, mul_br[i]);
+    }
+    HexIndirectTargetResult res{};
+    assert(hex_deobf_resolve_indirect_target(mcode, sizeof(mcode), 0x8000u, 0x8000u, 0x800u, 32u,
+                                             &res) == HEX_OK);
+    assert(res.resolved == 1u);
+    assert(res.target_va == 0x1000ULL);
+    assert(res.reg_index == 3u);
+
+    const uint32_t lse_br[] = {
+        0xF90003E0u,  // str x0, [sp]
+        0xD2800022u,  // mov x2, #1
+        0xF82283E3u,  // swp x2, x3, [sp]  -> x3 = old [sp] = 0x800
+        0xD61F0060u,  // br x3
+    };
+    uint8_t lcode[sizeof(lse_br)];
+    for (size_t i = 0; i < sizeof(lse_br) / sizeof(lse_br[0]); ++i) {
+      encode_le32(lcode + i * 4u, lse_br[i]);
+    }
+    HexIndirectTargetResult lres{};
+    assert(hex_deobf_resolve_indirect_target(lcode, sizeof(lcode), 0x9000u, 0x9000u, 0x800u, 32u,
+                                             &lres) == HEX_OK);
+    assert(lres.resolved == 1u);
+    assert(lres.target_va == 0x800ULL);
+    assert(lres.reg_index == 3u);
+
+    // HeyDeer 3fa407cc: UMULH with Ra != 31 (Ra=0) must still propagate write to Rd.
+    const uint32_t umulh_ra0_br[] = {
+        0xD2800041u,  // mov x1, #2
+        0x9BC10003u,  // umulh x3, x0, x1 (Ra=0, ignored by ARMv8-A) -> x3 = 1 for x0=UINT64_MAX
+        0xD61F0060u,  // br x3
+    };
+    uint8_t ucode2[sizeof(umulh_ra0_br)];
+    for (size_t i = 0; i < sizeof(umulh_ra0_br) / sizeof(umulh_ra0_br[0]); ++i) {
+      encode_le32(ucode2 + i * 4u, umulh_ra0_br[i]);
+    }
+    HexIndirectTargetResult ures{};
+    assert(hex_deobf_resolve_indirect_target(ucode2, sizeof(ucode2), 0xA000u, 0xA000u,
+                                             0xFFFFFFFFFFFFFFFFULL, 32u, &ures) == HEX_OK);
+    assert(ures.resolved == 1u);
+    assert(ures.target_va == 1ULL);
+    assert(ures.reg_index == 3u);
+  }
+
+  std::puts("  [OK] widening/high mul and LSE atomic unit tests PASS");
+}
+
 int main() {
   test_basic_integer_and_determinism();
   test_stack_store_load_and_branch();
@@ -575,6 +718,7 @@ int main() {
   test_jsonl_conformance_vectors();
   test_softfloat_comprehensive();
   test_v2_fp_simd_instructions();
+  test_widening_high_mul_and_lse_atomics();
   std::puts("test_mini_arm64_emu_native: PASS");
   return 0;
 }

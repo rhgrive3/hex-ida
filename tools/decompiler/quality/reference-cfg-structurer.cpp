@@ -92,7 +92,15 @@ StructurerResult structure_cfg(CAstBuilder& b, const StructurerCfg& cfg,
         }
         CSwitchCase fallback{};
         fallback.is_default = 1u;
-        fallback.body = transfer(blk.switch_default);
+        // A default of -1 means the predecessor already checked the range.
+        // Never accidentally fall through to the next laid-out CFG label.
+        if (blk.switch_default == -1) {
+          CExpr* trap = b.make_call("__builtin_trap", nullptr, 0u, CType::void_t(), pc, blk.id);
+          if (!trap) return fail;
+          fallback.body = b.make_expr_stmt(trap, pc, blk.id);
+        } else {
+          fallback.body = transfer(blk.switch_default);
+        }
         fallback.source_addr = pc;
         fallback.source_block = blk.id;
         if (!fallback.body || !cases.push_back(fallback)) return fail;
