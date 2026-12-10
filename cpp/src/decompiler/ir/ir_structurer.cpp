@@ -662,15 +662,40 @@ class CfgStructurer {
   // a return or trap. Reordering blocks must not invent a fallthrough into
   // another reachable block. A function-scope end label models that boundary
   // without manufacturing a return value or asserting that a call is noreturn.
+  bool is_cfg_exit_jump(const CStmt* s) const {
+    return s && s->kind == CSTMT_GOTO && s->text == "L_cfg_end";
+  }
+
+  void remove_cfg_exit_jump() {
+    --cfg_exit_jumps_;
+    --stats_.num_goto;
+  }
+
+  // Only prune a synthetic transfer when lexical fallthrough is already
+  // the function exit. In particular never descend into a loop or switch:
+  // reaching the end of such a body has a different continuation.
+  // Source AST statements cannot contain this reserved synthetic label.
+  void prune_cfg_exit_tail(CStmt* s, uint32_t depth = 0u) {
+    if (!s || !cfg_exit_jumps_ || depth >= 256u) return;
+    if (s->kind == CSTMT_BLOCK && s->stmts) {
+      while (s->stmt_count && is_cfg_exit_jump(s->stmts[s->stmt_count - 1u])) {
+        --s->stmt_count;
+        remove_cfg_exit_jump();
+      }
+      if (s->stmt_count) prune_cfg_exit_tail(s->stmts[s->stmt_count - 1u], depth + 1u);
+    } else if (s->kind == CSTMT_IF) {
+      prune_cfg_exit_tail(s->body, depth + 1u);
+      prune_cfg_exit_tail(s->else_body, depth + 1u);
+    }
+  }
+
   bool finish_cfg_exit(hex::Vec<CStmt*>& out) {
     if (!cfg_exit_jumps_) return true;
-    const CStmt* last = out.empty() ? nullptr : out.back();
-    if (last && last->kind == CSTMT_GOTO && last->text == "L_cfg_end") {
-      // Keep ordinary single-path fragment endings byte-identical.
+    while (!out.empty() && is_cfg_exit_jump(out.back())) {
       out.pop_back();
-      --cfg_exit_jumps_;
-      --stats_.num_goto;
+      remove_cfg_exit_jump();
     }
+    if (!out.empty()) prune_cfg_exit_tail(out.back());
     if (!cfg_exit_jumps_) return true;
     CStmt* label = builder_.make_label("L_cfg_end");
     return label && out.push_back(label);

@@ -31,7 +31,7 @@ if([...a.keys()].some(k=>!b.has(k)))throw Error('baseline/head function ID misma
 const selected=corpus.functions.filter((fn,i)=>{
   const id=fn.idx??i,x=a.get(id),y=b.get(id);
   if(!x||!y)throw Error('corpus evidence ID mismatch');
-  return y.status===0&&(x.status!==0||x.textSha256!==y.textSha256||JSON.stringify(x.clang)!==JSON.stringify(y.clang));
+  return x.status!==y.status||x.tier!==y.tier||x.textSha256!==y.textSha256||JSON.stringify(x.clang)!==JSON.stringify(y.clang);
 });
 if(!selected.length)throw Error('no changed successful functions');
 const source=path.join(worktree,'cpp/src/decompiler/ir/ir_structurer.cpp');

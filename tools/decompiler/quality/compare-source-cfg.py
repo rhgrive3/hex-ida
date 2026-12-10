@@ -30,17 +30,19 @@ def audit(p):
   return r
  a,b=rows(base,old),rows(head,cur)
  if set(a)!=set(b):raise ValueError('different function IDs')
- expected={k for k,y in b.items() if y['status']==0 and (a[k]['status']!=0 or a[k]['textSha256']!=y['textSha256'] or a[k]['clang']!=y['clang'])}
+ expected={k for k,y in b.items() if any(a[k][field]!=y[field] for field in ('status','tier','textSha256','clang'))}
  if set(ref['functions'])!=expected:raise ValueError('reference coverage mismatch')
  res={}
  for k in sorted(expected,key=int):
   row=ref['functions'][k]
   if digest(row['text'])!=row['sha256']:raise ValueError('reference hash mismatch '+k)
-  if row['status']!=0 or not (row['clang'] or {}).get('ok') or not (b[k]['clang'] or {}).get('ok'):
-   res[k]={'current':['unsupported','reference/current C not valid'],'baseline':['unsupported','reference/current C not valid']}
-   continue
-  res[k]={'current':mod.compare(row['text'],cur[k]),
-          'baseline':mod.compare(row['text'],old[k]) if k in old and (a[k]['clang'] or {}).get('ok') else ['unsupported','baseline C not valid']}
+  def compare_side(name,evidence,texts):
+   if row['status']!=0 or not (row['clang'] or {}).get('ok'):
+    return ['unsupported','reference C not valid']
+   if k not in texts or not (evidence[k]['clang'] or {}).get('ok'):
+    return ['unsupported',name+' C not valid']
+   return mod.compare(row['text'],texts[k])
+  res[k]={'current':compare_side('current',b,cur),'baseline':compare_side('baseline',a,old)}
  result={'schema':'hex-source-cfg-audit-v1','head':head['commitSha'],'base':base['commitSha'],
          'corpusSha256':head['corpusSha256'],'summary':dict(collections.Counter(x['current'][0] for x in res.values())),
          'functions':res}

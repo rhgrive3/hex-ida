@@ -733,11 +733,15 @@ void test_cfg_fragment_exit() {
   for (bool force_layout : {false, true}) {
     {
       Fixture f;
-      f.run({{1, 2, false}, {-2}, {-1}}, force_layout);
+      const auto result = f.run({{1, 2, false}, {-2}, {-1}}, force_layout);
+      // A true function-tail branch needs no artificial end transfer in
+      // structured region mode; the independent oracle checks both arms.
+      if (!force_layout) CHECK(!f.contains(result, "L_cfg_end"));
     }
     {
       Fixture f;
-      f.run({{1, 2, false}, {-1}, {-2}}, force_layout);
+      const auto result = f.run({{1, 2, false}, {-1}, {-2}}, force_layout);
+      if (!force_layout) CHECK(!f.contains(result, "L_cfg_end"));
     }
     {
       Fixture f;
