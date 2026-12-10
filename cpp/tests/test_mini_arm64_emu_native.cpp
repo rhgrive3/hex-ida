@@ -689,6 +689,23 @@ static void test_widening_high_mul_and_lse_atomics() {
     assert(lres.resolved == 1u);
     assert(lres.target_va == 0x800ULL);
     assert(lres.reg_index == 3u);
+
+    // HeyDeer 3fa407cc: UMULH with Ra != 31 (Ra=0) must still propagate write to Rd.
+    const uint32_t umulh_ra0_br[] = {
+        0xD2800041u,  // mov x1, #2
+        0x9BC10003u,  // umulh x3, x0, x1 (Ra=0, ignored by ARMv8-A) -> x3 = 1 for x0=UINT64_MAX
+        0xD61F0060u,  // br x3
+    };
+    uint8_t ucode2[sizeof(umulh_ra0_br)];
+    for (size_t i = 0; i < sizeof(umulh_ra0_br) / sizeof(umulh_ra0_br[0]); ++i) {
+      encode_le32(ucode2 + i * 4u, umulh_ra0_br[i]);
+    }
+    HexIndirectTargetResult ures{};
+    assert(hex_deobf_resolve_indirect_target(ucode2, sizeof(ucode2), 0xA000u, 0xA000u,
+                                             0xFFFFFFFFFFFFFFFFULL, 32u, &ures) == HEX_OK);
+    assert(ures.resolved == 1u);
+    assert(ures.target_va == 1ULL);
+    assert(ures.reg_index == 3u);
   }
 
   std::puts("  [OK] widening/high mul and LSE atomic unit tests PASS");

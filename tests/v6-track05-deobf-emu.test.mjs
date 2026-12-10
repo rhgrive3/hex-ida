@@ -778,4 +778,18 @@ test('8. Deobf Eval tests x0..x7 dynamic branches, opaque predicates, and fail-c
   assert.equal(dv.getUint32(indResPtr + 0x00, true), 1);
   assert.equal(dv.getUint32(indResPtr + 0x0c, true), 3);
   assert.equal(dv.getBigUint64(indResPtr + 0x18, true), 0x800n);
+
+  // HeyDeer 3fa407cc: UMULH with Ra=0 (non-31) still propagates Rd initialization.
+  const { ptr: pUmulhBr, len: lUmulhBr } = writeCodeWords([
+    0xD2800041, // mov x1, #2
+    0x9BC10003, // umulh x3, x0, x1 (Ra=0)
+    encBr(3),
+  ]);
+  assert.equal(
+    EXPORTS.hex_deobf_resolve_indirect_target(pUmulhBr, lUmulhBr, codeVa, codeVa, 0xFFFFFFFFFFFFFFFFn, 16, indResPtr),
+    HEX_OK
+  );
+  assert.equal(dv.getUint32(indResPtr + 0x00, true), 1);
+  assert.equal(dv.getUint32(indResPtr + 0x0c, true), 3);
+  assert.equal(dv.getBigUint64(indResPtr + 0x18, true), 1n);
 });

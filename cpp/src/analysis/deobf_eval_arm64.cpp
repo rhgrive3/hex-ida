@@ -177,8 +177,9 @@ void propagate_written_regs(uint32_t insn, uint32_t& written_mask) {
                      is_src_init(written_mask, ra));
     return;
   }
-  // SMULH / UMULH (op31=2 or 6, sf=1, o0=0, ra=31)
-  if ((insn & 0xFF60FC00u) == 0x9B407C00u) {
+  // SMULH / UMULH (op31=2 or 6, sf=1, o0=0; Ra bits [14:10] are ignored by ARMv8-A).
+  // PR #10040 review (HeyDeer 3fa407cc): match mini_arm64_emu's Ra-ignoring mask.
+  if ((insn & 0xFF608000u) == 0x9B400000u) {
     const uint32_t rm = (insn >> 16) & 31u;
     const uint32_t rn = (insn >> 5) & 31u;
     const uint32_t rd = insn & 31u;
