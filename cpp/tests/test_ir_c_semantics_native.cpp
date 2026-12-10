@@ -1551,14 +1551,15 @@ int main(void) {
     static const uint32_t aud_fp32_zero_passthrough_words[] = {0x340000C1u, 0x1E202008u, 0x1A9FD7E8u, 0xB9000008u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
     static const uint32_t aud_fp64_zero_passthrough_words[] = {0x340000C1u, 0x1E602008u, 0x1A9FD7E8u, 0xB9000008u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
     static const uint32_t aud_fp_unknown_zero_passthrough_words[] = {0x34000060u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
-    // FMOV to a GP register provides an independent scalar source width.
-    // Both paths preserve the raw bits, while incompatible S/D reads must
-    // not be used to invent a return signature.
+    // FMOV to a GP register only reads bits, not an ABI type. Without
+    // independent evidence even a single S/D view cannot prove the return.
     static const uint32_t aud_fp32_mov_gp_words[] = {0x340000A1u, 0x1E260008u, 0xB9000008u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
     static const uint32_t aud_fp64_mov_gp_words[] = {0x340000A1u, 0x9E660008u, 0xF9000008u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
     static const uint32_t aud_fp_conflicting_mov_gp_words[] = {0x340000E1u, 0x1E260008u, 0xB9000008u, 0x9E660009u, 0xF9000409u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
     (void)decompile(aud_fp_unknown_zero_passthrough_words, "aud_fp_unknown_zero_passthrough", false);
     (void)decompile(aud_fp_conflicting_mov_gp_words, "aud_fp_conflicting_mov_gp", false);
+    (void)decompile(aud_fp32_mov_gp_words, "aud_fp32_mov_gp_untyped", false);
+    (void)decompile(aud_fp64_mov_gp_words, "aud_fp64_mov_gp_untyped", false);
 
 
     char b3dir[] = "./.hex-ir-aud-b3-XXXXXX";
@@ -1590,8 +1591,9 @@ int main(void) {
         << decompile(aud017_c22k_words, "aud017_c22k") << "\n"
         << decompile(aud_fp32_zero_passthrough_words, "aud_fp32_zero_passthrough") << "\n"
         << decompile(aud_fp64_zero_passthrough_words, "aud_fp64_zero_passthrough") << "\n"
-        << decompile(aud_fp32_mov_gp_words, "aud_fp32_mov_gp") << "\n"
-        << decompile(aud_fp64_mov_gp_words, "aud_fp64_mov_gp") << "\n"
+        << decompile(aud_fp32_mov_gp_words, "aud_fp32_mov_gp", true, "float") << "\n"
+        << decompile(aud_fp64_mov_gp_words, "aud_fp64_mov_gp", true, "double") << "\n"
+        << decompile(aud_fp32_mov_gp_words, "aud_fp64_low32_mov_gp", true, "double") << "\n"
         << decompile(aud_fp_unknown_zero_passthrough_words, "aud_fp_declared32", true, "float") << "\n"
         << decompile(aud_fp_unknown_zero_passthrough_words, "aud_fp_declared64", true, "double") << "\n"
         << "int main(void) {\n"
@@ -1634,6 +1636,10 @@ int main(void) {
         << "  assert(f64u(aud_fp64_mov_gp((void*)&raw64, 1u, 1.5)) == 0ULL && raw64 == 0x3FF8000000000000ULL);\n"
         << "  assert(f32u(aud_fp32_mov_gp((void*)&raw32, 0u, -0.0f)) == 0x80000000u);\n"
         << "  assert(f64u(aud_fp64_mov_gp((void*)&raw64, 0u, -0.0)) == 0x8000000000000000ULL);\n"
+        << "  _Static_assert(_Generic(aud_fp64_low32_mov_gp((void*)&raw32, 0u, 1.5), double:1, default:0), \"FMOV S view does not determine double return width\");\n"
+        << "  raw32 = 99u;\n"
+        << "  assert(f64u(aud_fp64_low32_mov_gp((void*)&raw32, 0u, 0x1.0000000000001p+0)) == 0x3FF0000000000001ULL && raw32 == 99u);\n"
+        << "  assert(f64u(aud_fp64_low32_mov_gp((void*)&raw32, 1u, 0x1.0000000000001p+0)) == 0ULL && raw32 == 1u);\n"
         << "  _Static_assert(_Generic(aud_fp_declared32(0u, 1.5f), float:1, default:0), \"declared FP32 return\");\n"
         << "  _Static_assert(_Generic(aud_fp_declared64(0u, 1.5), double:1, default:0), \"declared FP64 return\");\n"
         << "  assert(f32u(aud_fp_declared32(0u, 1.5f)) == 0x3FC00000u);\n"
