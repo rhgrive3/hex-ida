@@ -6,6 +6,7 @@
 
 ## Reports
 - [AUDIT_REPORT.md](./AUDIT_REPORT.md) — Master report covering **26 confirmed bugs** (`HEX-AUD-001`–`HEX-AUD-026`, including 21 silent false successes, 2 UB-sensitive false successes, and 3 stability/perf/Native-WASM issues), 3 unconfirmed latent risks, PR deduplication (`#10016`, `#10024`, `#9993`), verified patch results, and safe adoption guide.
+- [FIX_VERIFICATION_REPORT.md](./FIX_VERIFICATION_REPORT.md) — Per-batch independent verification report for remote fix branch `origin/fix/semantic-audit-verified` (`78cba3b9634d818cd06c8853b44620bfc814fef7`): 5 clean commits with **0 individual regressions** across all 5,000 corpus functions (`3,163/3,163` = 100.00% Clang-18 PASS), 12/12 native test suites, Unicorn 2.1.4 (32/32 cases × 4 configs = 128 runs), Z3 exhaustive proofs, and ASan+UBSan (5/5 suites).
 - [GRECOMPILE_FAILURE_CLASSIFICATION.md](./GRECOMPILE_FAILURE_CLASSIFICATION.md) — 100% file:line attribution of all 1,839 G-RECOMPILE failures across the 5,000-function corpus (`3,161/5,000` Clang-18 PASS baseline).
 - [TEST_DETECTION_MUTATION_AUDIT.md](./TEST_DETECTION_MUTATION_AUDIT.md) — Static blind-spot audit of 10 test suites and empirical 12-mutant × 8-suite (96-run) isolated mutation testing matrix.
 
