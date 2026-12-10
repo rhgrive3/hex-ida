@@ -290,6 +290,25 @@ jobs:
           python3 tools/decompiler/quality/compare-cfg-diagnostics.py --self-test
           python3 tools/decompiler/quality/compare-cfg-diagnostics.py reports/wo1-quality reports/wo1-quality/cfg-comparison-diagnostics.json
 
+      - name: Verify changed functions against independent pre-structuring CFG
+        if: ${{ failure() && github.event_name == 'pull_request' && hashFiles('reports/wo1-quality/function-output.json') != '' && hashFiles('reports/wo1-quality/baseline/function-output.json') != '' }}
+        env:
+          TARGET_SHA: ${{ github.event.pull_request.head.sha }}
+          CXX: clang++-18
+          CC: clang-18
+          HEX_QUALITY_CLANG: clang-18
+          HEX_CI_CCACHE: '1'
+          HEX_CI_SPLIT_NATIVE: '1'
+          CCACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/quality-ccache
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          REF_DIR="$RUNNER_TEMP/hex-toolchain-work/hex-quality-reference"
+          git worktree add --detach "$REF_DIR" "$TARGET_SHA"
+          trap 'git worktree remove --force "$REF_DIR"' EXIT
+          bash tools/ci/toolchains/run-in-toolchain.sh node tools/decompiler/quality/audit-source-cfg.mjs "$REF_DIR" reports/wo1-quality tools/decompiler/corpus/corpus-v1.json
+          python3 tools/decompiler/quality/compare-source-cfg.py reports/wo1-quality
+
       # Diagnostic-only evidence for root-causing a failed comparison. It is
       # deliberately not named decompiler-quality-report and cannot be used as
       # a canonical PASS receipt. Keep the failing job's conclusion unchanged.
@@ -300,6 +319,8 @@ jobs:
           name: decompiler-quality-failure-diagnostics
           path: |
             reports/wo1-quality/cfg-comparison-diagnostics.json
+            reports/wo1-quality/source-cfg-reference.json
+            reports/wo1-quality/source-cfg-audit.json
             reports/wo1-quality/decompiler-quality-report.json
             reports/wo1-quality/function-output.json
             reports/wo1-quality/baseline/decompiler-quality-report.json
