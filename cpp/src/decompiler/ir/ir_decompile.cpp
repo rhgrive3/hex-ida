@@ -858,7 +858,14 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
           if (u.src0 == entry) { view = u.vec_subview; if (u.imm == 32ULL || u.imm == 64ULL) fallback = static_cast<uint8_t>(u.imm); }
           break;
         case OP_FP_MOV:
-          if (u.src0 == entry && u.subop == FP_MOV_REG) view = u.vec_subview;
+          if (u.src0 == entry && u.subop == FP_MOV_REG) {
+            view = u.vec_subview;
+          } else if (u.src0 == entry && u.subop == FP_MOV_TO_GP &&
+                     (u.imm == 32ULL || u.imm == 64ULL)) {
+            // The decoder records the actual source width, independently of
+            // the polymorphic zero; GP destinations are not FP evidence.
+            fallback = static_cast<uint8_t>(u.imm);
+          }
           break;
         default: break;
       }
