@@ -22,7 +22,7 @@ const CALLER_SAVED = Object.freeze([
   ...VECTOR_YMM_CALLER_SAVED,
   ...VECTOR_ZMMH_CALLER_SAVED,
 ]);
-const FLOATING_SCALAR_TYPE_RE = /(?:^|\s)(?:float|double|_float16|__fp16|f16|fp16|half|f32|f64)(?:\s|$)|\bfp\b/;
+const FLOATING_SCALAR_TYPE_RE = /(?:^|\s)(?:float|floating|double|_float16|__fp16|f16|fp16|half|f32|f64)(?:\s|$)|\bfp\b/;
 
 export function normalizeSysVAMD64ClobberStateIds(clobbers = CALLER_SAVED) {
   const out = [];
@@ -758,7 +758,10 @@ function classifyReturn(prototype, options = {}) {
   const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
   const explicitClass = typeof options.returnClass === 'string' && options.returnClass.trim();
   const classIsSpecific = explicitClass && /^(?:integer|int|gpr|fp|float|floating|double|f16|fp16|half|f32|f64|_float16|__fp16|vector|simd|sse)$/i.test(explicitClass);
-  const overrideTypeClass = explicitType || classIsSpecific
+  // #10045: the caller can repeat a vector typedef name from the prototype.
+  // A repeat must retain the independently established vector evidence.
+  const typeChanged = explicitType && explicitType.toLowerCase() !== normalizedReturnType(prototype, {}).value;
+  const overrideTypeClass = typeChanged || classIsSpecific
     ? [explicitType, explicitClass].filter(Boolean).join(' ').toLowerCase()
     : '';
   const vector = !isPointerType && (options.vector === true

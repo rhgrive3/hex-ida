@@ -186,3 +186,17 @@ test('#10045: scalar-width override does not coerce a string to a register width
     assert.deepEqual(classify(input, { returnType:'int', returnBits:32 }), { reg:'rax', bits:32 });
   }
 });
+
+test('#10045: resubmitting a vector typedef name keeps its proven vector return bank', () => {
+  const prototype = { returnType:'AliasV', returnBits:128, vector:true };
+  for (const classify of [classifySysVAMD64CallReturn, classifyMicrosoftX64CallReturn]) {
+    assert.equal(classify({ callPrototype:prototype }, { returnType:'AliasV' }).reg, 'xmm0');
+  }
+});
+
+test('#10045: floating return class selects the FP bank', () => {
+  const prototype = { returnType:'double', returnBits:64 };
+  for (const classify of [classifySysVAMD64CallReturn, classifyMicrosoftX64CallReturn]) {
+    assert.deepEqual(classify({ callPrototype:prototype }, { returnClass:'floating' }), { reg:'xmm0', bits:64 });
+  }
+});

@@ -274,3 +274,270 @@ test('semanticAbiAdapter publishes physical state clobbers through classifyCall 
   assert.ok(!msCall.clobbers.includes('rdi'));
   assert.ok(!msCall.clobbers.includes('rsi'));
 });
+
+
+test('Win64 call clobbers preserve xmm6-xmm15 low 128 bits while invalidating volatile ymm6-ymm15 upper lanes', async () => {
+  const { createCapstoneX86Session } = await import('../phase5/helpers/capstone-session.mjs');
+  const { dispatchX86MachineEffects } = await import('../../js/targets/architecture/x86_64/effects/index.js');
+  const { createOriginSet, mergeOriginSets } = await import('../../js/core/identity/origin.js');
+  const { createSemanticCfg } = await import('../../js/semantics/cfg/index.js');
+  const {
+    createSemanticIrFunction,
+    lowerMachineEffectBundleToSemanticIrFragment,
+  } = await import('../../js/semantics/ir/index.js');
+  const { buildSemanticSsa } = await import('../../js/semantics/ssa/build.js');
+  const { projectSemanticIrV2ToLegacyV1 } = await import('../../js/semantics/compat/semantic-ir-v2-to-v1.js');
+  const { restoreCanonicalPreservedStateReads } = await import('../../js/ir-core.js');
+  const { MICROSOFT_X64_ABI } = await import('../../js/targets/abi/microsoft-x64.js');
+  const { SYSV_AMD64_ABI } = await import('../../js/targets/abi/sysv-amd64.js');
+  const { semanticAbiAdapter } = await import('../../js/analysis/semantic-function-base.js');
+
+  const win64 = semanticAbiAdapter(MICROSOFT_X64_ABI, { architecture: 'x86_64', platform: 'windows' });
+  const sysv = semanticAbiAdapter(SYSV_AMD64_ABI, { architecture: 'x86_64', platform: 'linux' });
+
+  assert.equal(win64.partialVectorClobbers().length, 10);
+  assert.deepEqual(win64.partialVectorClobbers()[0], {
+    architecturalReg: 'xmm6',
+    physicalId: 'ymm6',
+    preservedLowBits: 128,
+    clobberedUpperLsb: 128,
+    clobberedUpperBits: 128,
+  });
+  assert.equal(sysv.partialVectorClobbers().length, 0);
+
+  const session = await createCapstoneX86Session();
+  function projectAndRestore(name, steps, abiAdapter) {
+    let addr = 0x140000000n;
+    const blockId = 'bb_entry';
+    const nodes = [];
+    const values = [];
+    const nodeIds = [];
+    const instIds = [];
+    const unknowns = [];
+    for (let i = 0; i < steps.length; i += 1) {
+      const [label, bytes] = steps[i];
+      const [row] = session.decode(Uint8Array.from(bytes), addr);
+      addr += BigInt(row.length);
+      const instructionId = `${name}:i${i}:${label}`;
+      const { result: bundle } = dispatchX86MachineEffects({ ...row, instructionId });
+      instIds.push(instructionId);
+      const frag = lowerMachineEffectBundleToSemanticIrFragment(bundle, {
+        functionId: name,
+        blockId,
+        entryBlockId: blockId,
+        addressWidthBits: 64,
+      });
+      values.push(...frag.values);
+      nodes.push(...frag.nodes);
+      unknowns.push(...frag.unknowns);
+      for (const b of frag.blocks) if (b.id === blockId) nodeIds.push(...b.nodeIds);
+    }
+    const origin = mergeOriginSets(createOriginSet({ instructionIds: instIds }), ...nodes.map((n) => n.origin));
+    const ir = createSemanticIrFunction({
+      functionId: name,
+      entryBlockId: blockId,
+      blocks: [{ id: blockId, origin, nodeIds }],
+      values,
+      nodes,
+      completeness: unknowns.length ? 'partial' : 'complete',
+      unknowns,
+      origin,
+    });
+    const cfg = createSemanticCfg({
+      functionId: name,
+      entryBlockId: blockId,
+      blocks: [{ id: blockId, successors: [] }],
+    });
+    const ssa = buildSemanticSsa(ir, cfg);
+    const v1 = projectSemanticIrV2ToLegacyV1(ir, { cfg, ssa, abiAdapter });
+    const observer = restoreCanonicalPreservedStateReads(v1, abiAdapter);
+    return { v1, observer };
+  }
+
+  try {
+    // 1. Win64: xmm6 value kept across call -> low 128 bits preserved.
+    {
+      const { v1, observer } = projectAndRestore('win64_xmm6_preserved', [
+        ['movaps xmm6, xmm0', [0x0f, 0x28, 0xf0]],
+        ['call +0x1000', [0xe8, 0x00, 0x10, 0x00, 0x00]],
+        ['movaps xmm0, xmm6', [0x0f, 0x28, 0xc6]],
+        ['ret', [0xc3]],
+      ], win64);
+      const call = v1.instructions.find((i) => i.op === 'call');
+      assert.equal(call.partialVectorClobbers.length, 10);
+      const preWrite = v1.instructions.find((i) => i.row < call.row && i.extra?.stateWrite?.physicalIdentity?.registerId === 'ymm6');
+      const postRead = v1.instructions.find((i) => i.row > call.row && i.extra?.stateRead?.physicalIdentity?.registerId === 'ymm6');
+      assert.equal(postRead.args[0].value.id, preWrite.dst.id);
+      assert.equal(postRead.extra.abiPreservedState, true);
+      const rec = observer.records.find((r) => r.registerId === 'ymm6');
+      assert.equal(rec?.partialVectorPreserved?.preservedLowBits, 128);
+    }
+
+    // 2. Win64: full 256-bit ymm6 read across call -> upper lanes volatile, must stay UNDEF.
+    {
+      const { v1 } = projectAndRestore('win64_ymm6_upper_clobbered', [
+        ['vmovaps ymm6, ymm0', [0xc5, 0xfc, 0x28, 0xf0]],
+        ['call +0x1000', [0xe8, 0x00, 0x10, 0x00, 0x00]],
+        ['vmovaps ymm0, ymm6', [0xc5, 0xfc, 0x28, 0xc6]],
+        ['ret', [0xc3]],
+      ], win64);
+      const call = v1.instructions.find((i) => i.op === 'call');
+      const postRead = v1.instructions.find((i) => i.row > call.row && i.extra?.stateRead?.physicalIdentity?.registerId === 'ymm6');
+      assert.equal(postRead.args[0].value.kind, 'undef');
+      assert.equal(postRead.args[0].value.def?.row, call.row);
+      assert.notEqual(postRead.extra.abiPreservedState, true);
+    }
+
+    // 3. Win64: vmovaps ymm6 before call, movaps xmm0, xmm6 after call -> low 128 bits preserved.
+    {
+      const { v1 } = projectAndRestore('win64_ymm6_to_xmm6_low_preserved', [
+        ['vmovaps ymm6, ymm0', [0xc5, 0xfc, 0x28, 0xf0]],
+        ['call +0x1000', [0xe8, 0x00, 0x10, 0x00, 0x00]],
+        ['movaps xmm0, xmm6', [0x0f, 0x28, 0xc6]],
+        ['ret', [0xc3]],
+      ], win64);
+      const call = v1.instructions.find((i) => i.op === 'call');
+      const preWrite = v1.instructions.find((i) => i.row < call.row && i.extra?.stateWrite?.physicalIdentity?.registerId === 'ymm6');
+      const postRead = v1.instructions.find((i) => i.row > call.row && i.extra?.stateRead?.physicalIdentity?.registerId === 'ymm6');
+      assert.equal(postRead.args[0].value.id, preWrite.dst.id);
+    }
+
+    // 4. Win64: caller-saved xmm1 must remain clobbered.
+    {
+      const { v1 } = projectAndRestore('win64_xmm1_clobbered', [
+        ['movaps xmm1, xmm0', [0x0f, 0x28, 0xc8]],
+        ['call +0x1000', [0xe8, 0x00, 0x10, 0x00, 0x00]],
+        ['movaps xmm0, xmm1', [0x0f, 0x28, 0xc1]],
+        ['ret', [0xc3]],
+      ], win64);
+      const call = v1.instructions.find((i) => i.op === 'call');
+      const postRead = v1.instructions.find((i) => i.row > call.row && i.extra?.stateRead?.physicalIdentity?.registerId === 'ymm1');
+      assert.equal(postRead.args[0].value.kind, 'undef');
+    }
+
+    // 5. SysV AMD64: xmm6 is caller-saved and must remain clobbered.
+    {
+      const { v1 } = projectAndRestore('sysv_xmm6_clobbered', [
+        ['movaps xmm6, xmm0', [0x0f, 0x28, 0xf0]],
+        ['call +0x1000', [0xe8, 0x00, 0x10, 0x00, 0x00]],
+        ['movaps xmm0, xmm6', [0x0f, 0x28, 0xc6]],
+        ['ret', [0xc3]],
+      ], sysv);
+      const call = v1.instructions.find((i) => i.op === 'call');
+      const postRead = v1.instructions.find((i) => i.row > call.row && i.extra?.stateRead?.physicalIdentity?.registerId === 'ymm6');
+      assert.equal(postRead.args[0].value.kind, 'undef');
+    }
+  } finally {
+    session.close?.();
+  }
+});
+
+
+test('Win64 partialVectorClobbers enforces low-128 vs upper-128 extract boundaries in direct-arg restoration', async () => {
+  const { restoreCanonicalPreservedStateReads } = await import('../../js/ir-core.js');
+  const { MICROSOFT_X64_ABI } = await import('../../js/targets/abi/microsoft-x64.js');
+  const { semanticAbiAdapter } = await import('../../js/analysis/semantic-function-base.js');
+
+  const win64 = semanticAbiAdapter(MICROSOFT_X64_ABI, { architecture: 'x86_64', platform: 'windows' });
+
+  const preVal = { id: 1, reg: 'ymm6', kind: 'def', bits: 256, uses: [], def: null };
+  const preWrite = { id: 1, op: 'mov', sub: null, block: 0, row: 0, dst: preVal, args: [], extra: {} };
+  preVal.def = preWrite;
+
+  const callInst = { id: 2, op: 'call', sub: null, block: 0, row: 1, dst: null, args: [], clobbers: [...win64.callerSaved()], extra: {} };
+  const undefVal = { id: 2, reg: 'ymm6', kind: 'undef', bits: 256, uses: [], def: callInst };
+
+  const lowOut = { id: 3, reg: null, kind: 'def', bits: 128, uses: [], def: null };
+  const lowExtract = {
+    id: 3, op: 'bfx', sub: 'extract', block: 0, row: 2, dst: lowOut,
+    args: [{ value: undefVal, bits: 256 }],
+    extra: { lsb: 0, width: 128 },
+  };
+  lowOut.def = lowExtract;
+
+  const highOut = { id: 4, reg: null, kind: 'def', bits: 128, uses: [], def: null };
+  const highExtract = {
+    id: 4, op: 'bfx', sub: 'extract', block: 0, row: 3, dst: highOut,
+    args: [{ value: undefVal, bits: 256 }],
+    extra: { lsb: 128, width: 128 },
+  };
+  highOut.def = highExtract;
+  undefVal.uses.push(lowExtract, highExtract);
+
+  const projected = {
+    blocks: [{ index: 0, insts: [preWrite, callInst, lowExtract, highExtract], phis: [] }],
+    instructions: [preWrite, callInst, lowExtract, highExtract],
+    values: [preVal, undefVal, lowOut, highOut],
+    dominators: { 0: new Set([0]) },
+  };
+
+  const observer = restoreCanonicalPreservedStateReads(projected, win64);
+  assert.equal(lowExtract.args[0].value.id, preVal.id, 'low [0..127] extract must restore pre-call ymm6');
+  assert.equal(lowExtract.extra.abiPreservedState, true);
+  assert.equal(highExtract.args[0].value.id, undefVal.id, 'upper [128..255] extract must stay call-clobbered undef');
+  assert.notEqual(highExtract.extra.abiPreservedState, true);
+  assert.equal(observer.count, 1);
+});
+
+
+test('Win64 partialVectorClobbers direct-arg rejects upper-lane BFX extract with argBits<=128 and preserves low bit width on non-BFX uses', async () => {
+  const { restoreCanonicalPreservedStateReads } = await import('../../js/ir-core.js');
+  const { MICROSOFT_X64_ABI } = await import('../../js/targets/abi/microsoft-x64.js');
+  const { semanticAbiAdapter } = await import('../../js/analysis/semantic-function-base.js');
+
+  const win64 = semanticAbiAdapter(MICROSOFT_X64_ABI, { architecture: 'x86_64', platform: 'windows' });
+
+  // 1A: Non-BFX direct-arg reading low 128 bits of 256-bit ymm6 must keep argument.bits === 128 (not widen to 256)
+  {
+    const preVal = { id: 1, reg: 'ymm6', kind: 'def', bits: 256, uses: [], def: null };
+    const preWrite = { id: 1, op: 'mov', sub: null, block: 0, row: 0, dst: preVal, args: [], extra: {} };
+    preVal.def = preWrite;
+    const callInst = { id: 2, op: 'call', sub: null, block: 0, row: 1, dst: null, args: [], clobbers: [...win64.callerSaved()], extra: {} };
+    const undefVal = { id: 2, reg: 'ymm6', kind: 'undef', bits: 256, uses: [], def: callInst };
+    const addOut = { id: 3, reg: null, kind: 'def', bits: 128, uses: [], def: null };
+    const addInst = {
+      id: 3, op: 'add', sub: null, block: 0, row: 2, dst: addOut,
+      args: [{ value: undefVal, bits: 128 }],
+      extra: {},
+    };
+    addOut.def = addInst;
+    undefVal.uses.push(addInst);
+    const projected = {
+      blocks: [{ index: 0, insts: [preWrite, callInst, addInst], phis: [] }],
+      instructions: [preWrite, callInst, addInst],
+      values: [preVal, undefVal, addOut],
+      dominators: { 0: new Set([0]) },
+    };
+    const observer = restoreCanonicalPreservedStateReads(projected, win64);
+    assert.equal(observer.count, 1);
+    assert.equal(addInst.args[0].value.id, preVal.id);
+    assert.equal(addInst.args[0].bits, 128, 'non-BFX partial direct-arg must not widen argument.bits to 256');
+    assert.equal(observer.records[0].afterBits, 128);
+  }
+
+  // 1B: Upper-lane BFX extract (lsb=128, width=128) with argument.bits=128 must NOT fall back to argBits<=128
+  {
+    const preVal = { id: 1, reg: 'ymm6', kind: 'def', bits: 256, uses: [], def: null };
+    const preWrite = { id: 1, op: 'mov', sub: null, block: 0, row: 0, dst: preVal, args: [], extra: {} };
+    preVal.def = preWrite;
+    const callInst = { id: 2, op: 'call', sub: null, block: 0, row: 1, dst: null, args: [], clobbers: [...win64.callerSaved()], extra: {} };
+    const undefVal = { id: 2, reg: 'ymm6', kind: 'undef', bits: 256, uses: [], def: callInst };
+    const highOut = { id: 3, reg: null, kind: 'def', bits: 128, uses: [], def: null };
+    const highExtract = {
+      id: 3, op: 'bfx', sub: 'extract', block: 0, row: 2, dst: highOut,
+      args: [{ value: undefVal, bits: 128 }],
+      extra: { lsb: 128, width: 128 },
+    };
+    highOut.def = highExtract;
+    undefVal.uses.push(highExtract);
+    const projected = {
+      blocks: [{ index: 0, insts: [preWrite, callInst, highExtract], phis: [] }],
+      instructions: [preWrite, callInst, highExtract],
+      values: [preVal, undefVal, highOut],
+      dominators: { 0: new Set([0]) },
+    };
+    const observer = restoreCanonicalPreservedStateReads(projected, win64);
+    assert.equal(observer.count, 0, 'upper-lane BFX extract must never be restored via argBits<=128 fallback');
+    assert.equal(highExtract.args[0].value.id, undefVal.id);
+  }
+});

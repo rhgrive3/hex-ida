@@ -36,7 +36,7 @@ const CALLEE_SAVED = Object.freeze([
   'rbx','rbp','rdi','rsi','rsp','r12','r13','r14','r15',
   ...VECTOR_XMM_CALLEE_SAVED,
 ]);
-const FLOATING_SCALAR_TYPE_RE = /(?:^|\s)(?:float|double|_float16|__fp16|f16|fp16|half|f32|f64)(?:\s|$)|\bfp\b/;
+const FLOATING_SCALAR_TYPE_RE = /(?:^|\s)(?:float|floating|double|_float16|__fp16|f16|fp16|half|f32|f64)(?:\s|$)|\bfp\b/;
 
 export function normalizeMicrosoftX64ClobberStateIds(clobbers = CALLER_SAVED) {
   const out = [];
@@ -336,7 +336,10 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
   const explicitClass = typeof options.returnClass === 'string' && options.returnClass.trim();
   const classIsSpecific = explicitClass && /^(?:integer|int|gpr|fp|float|floating|double|f16|fp16|half|f32|f64|_float16|__fp16|vector|simd|sse)$/i.test(explicitClass);
-  const overrideTypeClass = explicitType || classIsSpecific
+  // #10045: the caller can repeat a vector typedef name from the prototype.
+  // A repeat must retain the independently established vector evidence.
+  const typeChanged = explicitType && explicitType.toLowerCase() !== String(prototype.returnType || prototype.ret || prototype.result || '').trim().toLowerCase();
+  const overrideTypeClass = typeChanged || classIsSpecific
     ? [explicitType, explicitClass].filter(Boolean).join(' ').toLowerCase()
     : '';
   // The return-side vector recognizer matches the parameter-side one (#5997):
