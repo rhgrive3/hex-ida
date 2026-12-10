@@ -33,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       snapshot:
-        description: 'Ubuntu snapshot timestamp (YYYYMMDDTHHMMSSZ; default: 2 days ago, transient HTTP failure fallback: 7 days ago)'
+        description: 'Ubuntu snapshot timestamp (YYYYMMDDTHHMMSSZ; default: 2 days ago, transient HTTP failure fallbacks: 7 days ago, 1 day ago)'
         required: false
         type: string
 

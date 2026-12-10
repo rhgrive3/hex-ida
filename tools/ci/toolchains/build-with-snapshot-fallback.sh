@@ -12,7 +12,9 @@ if [[ -n "$requested" ]]; then
   [[ "$requested" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || { echo "::error::Invalid snapshot; expected YYYYMMDDTHHMMSSZ"; exit 1; }
   snapshots=("$requested")
 else
-  snapshots=("$(date -u -d '2 days ago' +%Y%m%dT000000Z)" "$(date -u -d '7 days ago' +%Y%m%dT000000Z)")
+  # A different recent timestamp can recover a missing historical pool
+  # object or an unavailable index without relaxing signed package checks.
+  snapshots=("$(date -u -d '2 days ago' +%Y%m%dT000000Z)" "$(date -u -d '7 days ago' +%Y%m%dT000000Z)" "$(date -u -d '1 day ago' +%Y%m%dT000000Z)")
 fi
 scratch="$(mktemp -d "$out/.snapshot-attempt.XXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT

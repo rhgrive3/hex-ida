@@ -454,6 +454,7 @@ test('toolchain snapshot fallback is bounded, explicit snapshots stay strict, an
       ' transient) if [[ $(wc -l < "$CALLS") == 1 ]]; then echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; touch "$1/partial"; exit 75; fi;;',
       ' invalid) echo "signature verification failed"; exit 1;;',
       ' both) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; exit 75;;',
+      ' third) if [[ $(wc -l < "$CALLS") -lt 3 ]]; then echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; exit 75; fi;;',
       ' mixed) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; echo "Hash Sum mismatch"; exit 100;;',
       ' mixed404) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/other.deb  404 Not Found"; exit 100;;',
       ' unsigned503) if [[ $(wc -l < "$CALLS") == 1 ]]; then echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/dists/noble/InRelease  503 Service Unavailable"; printf "E: The repository \\047https://snapshot.ubuntu.com/ubuntu/%s noble InRelease\\047 is not signed.\\n" "$2"; exit 75; fi;;',
@@ -465,7 +466,8 @@ test('toolchain snapshot fallback is bounded, explicit snapshots stay strict, an
     for(const [name,mode,requested,count,pass] of [
       ['fallback','transient','',2,true],
       ['signature','invalid','',1,false],
-      ['both-down','both','',2,false],
+      ['both-down','both','',3,false],
+      ['third-candidate','third','',3,true],
       ['integrity','mixed','',1,false],
       ['mixed-http','mixed404','',1,false],
       ['unsigned-index-fetch','unsigned503','',2,true],
@@ -481,7 +483,8 @@ test('toolchain snapshot fallback is bounded, explicit snapshots stay strict, an
       if(pass) {
         assert.notEqual(attempted[0],attempted[1]);
         assert.deepEqual(fs.readdirSync(out),['image-lock.txt']);
-        assert.equal(fs.readFileSync(path.join(out,'image-lock.txt'),'utf8'),'snapshot='+attempted[1]+'\n');
+        assert.equal(new Set(attempted).size,attempted.length);
+        assert.equal(fs.readFileSync(path.join(out,'image-lock.txt'),'utf8'),'snapshot='+attempted.at(-1)+'\n');
       } else assert.deepEqual(fs.readdirSync(out),[]);
     }
   } finally {fs.rmSync(dir,{recursive:true,force:true});}
