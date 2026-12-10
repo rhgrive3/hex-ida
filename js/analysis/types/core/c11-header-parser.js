@@ -723,6 +723,7 @@ export function preprocessC11Header(source, options = {}) {
   };
 
   let sawInclude = false;
+  const unitStarts = new Set(Array.isArray(options.sourceUnitScopes) ? options.sourceUnitScopes.map((unit) => unit.startLine) : []);
   const diagnostics = [];
   const condStack = [];
   // Each branch owns its pack stack. Merge all feasible states at #endif;
@@ -938,7 +939,7 @@ export function preprocessC11Header(source, options = {}) {
     // An include processed before this directive can define the macro.
     // A default-value #ifndef after it is not a file include guard.
     if (sawInclude || KNOWN_TARGET_PREDEFINED_MACROS.has(expectedName) || /^TARGET_(?:OS|CPU|RT)_/.test(expectedName)) return null;
-    for (let k = startLn + 1; k < rawLines.length; k++) {
+    for (let k = startLn + 1; k < rawLines.length && !unitStarts.has(k + 1); k++) {
       const t = rawLines[k].trim();
       if (!t) continue;
       const m = /^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s|$)/.exec(t);
@@ -1044,6 +1045,9 @@ export function preprocessC11Header(source, options = {}) {
   };
 
   for (let ln = 0; ln < rawLines.length; ln++) {
+    // #10046: an include in a.h does not precede the include guard in b.h.
+    // Guard recognition and scan-ahead are local to each source header.
+    if (unitStarts.has(ln + 1)) sawInclude = false;
     const line = rawLines[ln];
     const trim = line.trim();
     if (!trim.startsWith('#')) {

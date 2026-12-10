@@ -621,3 +621,16 @@ test('#10046: each branch can use its own typedef when declaring a function', ()
   const functions = compileParsedHeaderToIr(parsed).functions;
   assert.deepEqual(functions.map((fn) => fn.name).sort(), ['narrow', 'wide']);
 });
+
+test('#10046: include guard recognition restarts for each concatenated SDK header', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const batch = await compileSdkBatch([
+    { path:'config.h', content:'#define CONFIG_READY 1' },
+    { path:'a.h', content:'#include "config.h"' },
+    { path:'b.h', content:'#ifndef B_H\n#define B_H\n#define B_MAX 8\n#endif' },
+    { path:'c.h', content:'#include "b.h"\nstruct Bounds { char bytes[B_MAX]; };' },
+  ], { compress:false });
+  const pack = parseTil1Buffer(batch.packs[0].tilBytes);
+  assert.ok(pack.types.some((record) => record.name === 'Bounds' && record.bits === 64));
+});
