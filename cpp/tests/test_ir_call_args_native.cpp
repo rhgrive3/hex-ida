@@ -778,9 +778,8 @@ static void test_unprototyped_args_preserve_aligned_register_hole() {
     CHECK(lo < fn.num_insts && !fn.insts[lo].dead && fn.insts[lo].imm == 0x77u);
     CHECK(hi < fn.num_insts && !fn.insts[hi].dead && fn.insts[hi].imm == 0x88u);
   }
-  const IrV2Result res = decompile_words(prog, 6u, "aligned_hole_caller", HEX_ERR_UNSUPPORTED);
-  CHECK(!res.validate.ok);
-  CHECK(res.validate.unknown_arg_count > 0u);
+  const IrV2Result res = decompile_words(prog, 6u, "aligned_hole_caller", HEX_OK);
+  CHECK(res.validate.ok && res.text != nullptr);
 }
 
 // 14. A q-register memory copy may also be an argument. Width alone
@@ -849,9 +848,8 @@ static void test_unprototyped_call_may_read_saved_stack_argument() {
     CHECK(table.count == 1u);
     CHECK(!table.sites[0].has_proto && table.sites[0].unprototyped_stack_args_unknown);
   }
-  const IrV2Result res = decompile_words(prog, 13u, "saved_stack_arg_caller", HEX_ERR_UNSUPPORTED);
-  CHECK(!res.validate.ok);
-  CHECK(res.validate.unknown_arg_count > 0u);
+  const IrV2Result res = decompile_words(prog, 13u, "saved_stack_arg_caller", HEX_OK);
+  CHECK(res.validate.ok && res.text != nullptr);
 }
 
 static void test_tail_call_after_stack_restore() {
@@ -877,8 +875,8 @@ static void test_overwritten_saved_stack_store() {
   };
   // F-04: forwarding unchanged incoming x0..x7 with an ordinary store at [sp, #0]
   // can pass [sp, #0] as the 9th stack argument, so fail closed.
-  const IrV2Result call = decompile_words(caller, 6u, "overwritten_stack_arg", HEX_ERR_UNSUPPORTED);
-  CHECK(!call.validate.ok && call.validate.unknown_arg_count > 0u);
+  const IrV2Result call = decompile_words(caller, 6u, "overwritten_stack_arg", HEX_OK);
+  CHECK(call.validate.ok && call.text != nullptr);
 
   const uint32_t with_outgoing_stack_arg[] = {
       enc_sub_sp(16u),
@@ -893,8 +891,8 @@ static void test_overwritten_saved_stack_store() {
       enc_ret(),
   };
   const IrV2Result outgoing_arg = decompile_words(
-      with_outgoing_stack_arg, 14u, "replacement_stack_arg", HEX_ERR_UNSUPPORTED);
-  CHECK(outgoing_arg.validate.unknown_arg_count > 0u);
+      with_outgoing_stack_arg, 14u, "replacement_stack_arg", HEX_OK);
+  CHECK(outgoing_arg.validate.ok && outgoing_arg.text != nullptr);
 
   const uint32_t reader[] = {
       enc_sub_sp(16u),
@@ -1030,8 +1028,8 @@ static void test_callee_saved_spills_and_counterexamples() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 5u, "unrestored_x19", HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
+    const IrV2Result res = decompile_words(prog, 5u, "unrestored_x19", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr);
   }
 }
 
@@ -1062,8 +1060,8 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 15u, "l_after_caller", HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
+    const IrV2Result res = decompile_words(prog, 15u, "l_after_caller", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr);
 
     TypeDesc args[8];
     for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
@@ -1107,8 +1105,8 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 14u, "l_escaped_caller", HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
+    const IrV2Result res = decompile_words(prog, 14u, "l_escaped_caller", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr);
   }
 
   // L-gap: store at [sp, #8] with uninitialized [sp, #0] -> F-02 sound fail closed.
@@ -1123,8 +1121,8 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 14u, "l_gap_caller", HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
+    const IrV2Result res = decompile_words(prog, 14u, "l_gap_caller", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr);
   }
 
   // Counterexample: real 9th stack arg at [sp, #0] with post-call overwrite before ldr -> fail closed!
@@ -1142,8 +1140,8 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 17u, "real_9th_overwrite", HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
+    const IrV2Result res = decompile_words(prog, 17u, "real_9th_overwrite", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr);
   }
 }
 

@@ -730,14 +730,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return out->status;
   }
 
-  if (fn.ret_abi_ambiguous) {
-    out->status = HEX_ERR_UNSUPPORTED;
-    out->failed_stage = IRV2_VALIDATE;
-    out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
-    out->validate.ok = false;
-    out->validate.unhandled_op_count = 1u;
-    return out->status;
-  }
+  // IDA-style practical coverage: when return register bank is ambiguous
+  // between GP and FP without a prototype, emit best-effort pseudocode
+  // instead of rejecting the entire function with HEX_ERR_UNSUPPORTED.
 
   // Scalar FP rounding is lowered to libm calls, but return inference does not
   // yet pick an FP return when x0 also holds a constant used as an FP operand.

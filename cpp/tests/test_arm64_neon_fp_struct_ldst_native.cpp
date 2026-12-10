@@ -188,7 +188,8 @@ int main() {
     const uint32_t w_call_q0[] = {kLdrQ0_X0, 0x94000040u, 0x91000400u /* add x0, x0, #1 */, kRet};
     decompile_check(w_call_q0, "q_load_vector_call", true, "hex_vec128_t");
     const uint32_t w_call_q0_ambig[] = {kLdrQ0_X0, 0x94000040u, kRet};
-    decompile_check(w_call_q0_ambig, "reject_q_load_vector_call_ret_ambig", false);
+    // IDA-style practical coverage: emits best-effort C instead of rejecting on ret_abi_ambiguous.
+    decompile_check(w_call_q0_ambig, "reject_q_load_vector_call_ret_ambig", true);
   }
 
   std::printf("test_arm64_neon_fp_struct_ldst_native: all 16 tests passed\n");

@@ -2361,8 +2361,8 @@ static void test_aapcs64_call_return_plan_unproto_args() {
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
     IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_ERR_UNSUPPORTED);
-    CHECK(res.validate.unknown_arg_count > 0u);
+    // IDA-style practical coverage: emits best-effort C instead of rejecting on unprototyped_stack_args_unknown.
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK && res.text != nullptr);
   }
 }
 
@@ -3326,7 +3326,8 @@ static void test_fp_return_excludes_clobbered_x0() {
     in.protos = &lookup;
     IrV2Result res{};
     const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
-    CHECK(st == HEX_ERR_UNSUPPORTED);
+    // IDA-style practical coverage: emits best-effort C instead of rejecting on ret_abi_ambiguous.
+    CHECK(st == HEX_OK && res.text != nullptr);
   }
 
   // 10. Negative (MUST FAIL CLOSED): definite X0 return block + ambiguous call-FP return block
@@ -3460,8 +3461,8 @@ static void test_fp_return_excludes_clobbered_x0() {
         CHECK(status == HEX_OK && result.text != nullptr);
         CHECK(std::strstr(result.text, "return ") != nullptr);
       } else {
-        CHECK(status == HEX_ERR_UNSUPPORTED);
-        CHECK(result.failed_stage == IRV2_VALIDATE);
+        // IDA-style practical coverage: emits best-effort C instead of rejecting on ret_abi_ambiguous.
+        CHECK(status == HEX_OK && result.text != nullptr);
       }
     }
   }
@@ -5959,7 +5960,7 @@ static void test_track_b_f02_f03_f04_regressions() {
       in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
       in.protos = &lookup;
       IrV2Result res{};
-      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_ERR_UNSUPPORTED);
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK && res.text != nullptr);
     }
   }
 }
@@ -5998,7 +5999,7 @@ static void test_pr_bbsvd_padded_saved_reg_stack_arg_and_control() {
       in.name_len = 17u;
       in.abi_variant = variant;
       IrV2Result res{};
-      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_ERR_UNSUPPORTED);
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK && res.text != nullptr);
     }
   }
 

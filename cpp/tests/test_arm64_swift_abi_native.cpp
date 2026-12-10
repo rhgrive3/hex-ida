@@ -339,7 +339,8 @@ void test_ir_pipeline_swift_bl_and_frame_vectors() {
     const HexStatus opaque = hex::decompiler::passes::try_emit_arm64_ir_pipeline(
         words, 8u, base, nullptr, 0u, HEX_EMIT_FLAG_NONE, emit_arena,
         &txt, &len, &lm, &lm_cnt);
-    assert(opaque == HEX_ERR_UNSUPPORTED);
+    // IDA-style practical coverage: emits best-effort C even without callee prototype.
+    assert(opaque == HEX_OK);
 
     emit_arena.reset();
     scratch_arena.reset();

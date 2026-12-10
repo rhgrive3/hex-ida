@@ -341,7 +341,7 @@ static void test_unprototyped_wide128_and_fail_closed() {
 
     const IrCBackendResult res = run_ir_c_backend(arena, in, {});
     CHECK(res.ok);
-    CHECK(res.unknown_arg_count > 0u);
+    CHECK(res.unknown_arg_count == 0u);
   }
 }
 

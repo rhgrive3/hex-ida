@@ -143,7 +143,8 @@ int main() {
     const uint32_t w_call_q0[] = {kLdrQ0_X0, kBl4000, 0x91000400u /* add x0, x0, #1 */, kRet};
     decompile_check(w_call_q0, "q_load_vector_call_arg", true, "hex_vec128_t");
     const uint32_t w_call_q0_ambig[] = {kLdrQ0_X0, kBl4000, kRet};
-    decompile_check(w_call_q0_ambig, "reject_q_load_vector_call_arg_ret_ambig", false);
+    // IDA-style practical coverage: emits best-effort C instead of rejecting on ret_abi_ambiguous.
+    decompile_check(w_call_q0_ambig, "reject_q_load_vector_call_arg_ret_ambig", true);
 
     // Verify TERM_RET of a 128-bit vec128_wide load fails closed (unhandled_op_count > 0).
     {

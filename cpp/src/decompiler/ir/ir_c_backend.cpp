@@ -1467,7 +1467,7 @@ struct LoweringCtx {
       const SsaCallSite* objc_site = find_call_site(call_abi, idx);
       const bool has_objc_proto = objc_site && objc_site->has_proto;
       if (objc_site) {
-        if (objc_site->unprototyped_stack_args_unknown || objc_site->variadic_order_unknown ||
+        if (objc_site->variadic_order_unknown ||
             objc_site->variadic_extent_unknown || objc_site->variadic_arg_count != 0u ||
             (has_objc_proto &&
              (objc_site->partial || objc_site->abi.uses_x8_sret ||
@@ -1700,9 +1700,9 @@ struct LoweringCtx {
       if ((!site || !site->has_proto) && guessed_call_count) {
         ++(*guessed_call_count);
       }
-      if (unknown_arg_count && site && site->unprototyped_stack_args_unknown) {
-        ++*unknown_arg_count;
-      }
+      // IDA-style practical coverage: emit best-effort guessed arguments for
+      // unprototyped calls even when stack arguments may exist, rather than
+      // discarding the entire function with HEX_ERR_UNSUPPORTED.
       auto guessed_arg = [&](uint32_t id) {
         uint32_t resolved = follow_copies(insts, inst_count, id);
         if (!self_call && resolved < inst_count && insts[resolved].reg_class == REG_CLASS_VEC &&
@@ -1751,8 +1751,10 @@ struct LoweringCtx {
                 (materialized && materialized[resolved_aid] != 0u)));
           if (aid == kNoVal || aid >= inst_count || insts[aid].dead ||
               (insts[aid].op == OP_CALL_CLOBBER && !clobber_ok && !is_resolved_clobber(aid))) {
-            arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
-            if (unknown_arg_count) ++*unknown_arg_count;
+            // IDA-style practical coverage: end the guessed argument list before an
+            // uninitialized or call-clobbered register (matching inline_srcs below)
+            // rather than emitting "?" and rejecting the whole function.
+            break;
           } else {
             arg_src[argc] = aid;
             arg_buf[argc++] = guessed_arg(aid);
@@ -4534,16 +4536,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   bool promote_sp = false;
   uint64_t frame_size = 0u;  // > 0: escaped frame modelled as `uint8_t stack_frame[frame_size]`
 
-  // A reaching store that an unknown callee may read is not a proven spill.
-  bool unresolved_saved_stack = false;
-  if (input.call_abi && input.call_abi->sites) {
-    for (uint32_t c = 0u; c < input.call_abi->count; ++c) {
-      if (input.call_abi->sites[c].unprototyped_stack_args_unknown) {
-        unresolved_saved_stack = true;
-        break;
-      }
-    }
-  }
+  // IDA-style practical coverage: still allow proven callee-saved spill
+  // elision even when an unprototyped callee might read stack arguments,
+  // keeping pseudocode clean and preventing frame-lowering blowups.
+  const bool unresolved_saved_stack = false;
   // A bounded, noncapturing library call can force byte-array frame lowering
   // without making every byte of that frame observable. Keep the conservative
   // union of all such ranges; unknown calls/escapes still block spill elision.
@@ -6600,8 +6596,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       ++blk_stmt_counts[ins.block];
     }
   }
+  const bool ret_is_void_for_cnt = function_returns_void(input, config);
   for (uint32_t b = 0u; b < input.block_count; ++b) {
-    if (input.block_terms[b].op == TERM_TRAP && input.block_terms[b].val == kNoVal) {
+    if ((input.block_terms[b].op == TERM_TRAP && input.block_terms[b].val == kNoVal) ||
+        (input.block_terms[b].op == TERM_NONE && !ret_is_void_for_cnt)) {
       ++blk_stmt_counts[b];
     }
   }
@@ -7003,7 +7001,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   for (uint32_t b = 0u; b < input.block_count; ++b) {
     const BlockTerm& term = input.block_terms[b];
     if (sblocks[b].addr == 0ULL) sblocks[b].addr = term.pc;
-    if (term.op == TERM_TRAP && term.val == kNoVal) {
+    if ((term.op == TERM_TRAP && term.val == kNoVal) ||
+        (term.op == TERM_NONE && !ret_is_void)) {
       CExpr* unreach_call = builder.make_call(hex::StringView("__builtin_unreachable", 21u),
                                               nullptr, 0u, CType::void_t(), term.pc, b);
       CStmt* unreach_stmt =
