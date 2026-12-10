@@ -135,15 +135,16 @@ int main() {
 
   // Cluster 7b: when a local stack pointer escapes to an opaque callee with
   // unknown access extent (stp x29,x30,[sp,#-80]!; ...; add x0,sp,#16; bl; ldp; ret),
-  // the frame record stays observable rather than being elided because the callee
-  // may access earlier bytes via negative displacement (PR #10016 10e9f0288 / 4822925141).
+  // the physical stack_frame stays observable while proven IR_MEM_PROLOGUE_CALLEE_SAVE
+  // frame-record saves do not leak in_x29/in_x30 into the C signature (required by
+  // hex-engine-bridge irV2SignatureLeaksCalleeSavedInputs / wave10-frame-coverage).
   {
     const uint32_t fr_fn[] = {0xA9BB7BFDu, 0x910003FDu, 0x52800060u, 0x52800081u, 0x97FFFFD4u,
                               0xB90043E0u, 0x52800C80u, 0xB90033E0u, 0x910043E0u, 0x528000E1u,
                               0x97FFFFDAu, 0xB94043E0u, 0xA8C57BFDu, kRet};
     const std::string c_fr = decompile_ok(fr_fn, "test_frame_record_escape");
-    assert(c_fr.find("in_x29") != std::string::npos);
-    assert(c_fr.find("in_x30") != std::string::npos);
+    assert(c_fr.find("in_x29") == std::string::npos);
+    assert(c_fr.find("in_x30") == std::string::npos);
     assert(c_fr.find("stack_frame") != std::string::npos);
   }
 

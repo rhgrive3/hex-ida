@@ -4629,7 +4629,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             // a real input into a store that remains in the emitted C.
             if (follow_copies(input.insts, inst_count, ui.src1) != cs_idx ||
                 (ui.mem_flags & IR_MEM_VOLATILE) != 0u ||
-                (frame_record_only && (ui.mem_flags & IR_MEM_FRAME_RECORD) == 0u)) {
+                (frame_record_only && (ui.mem_flags & IR_MEM_FRAME_RECORD) == 0u &&
+                 (ui.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) == 0u)) {
               only_spills = false;
               break;
             }
