@@ -32,14 +32,13 @@ const UNION_RECORD = Uint8Array.from([
 ]);
 
 const FIELDLIST_RECORD = Uint8Array.from([
-  0x10, 0x00, // length 16
+  0x0e, 0x00, // length 14 (16 bytes total including length prefix; already 4-byte aligned)
   0x03, 0x12, // LF_FIELDLIST
   0x0d, 0x15, // LF_MEMBER
   0x00, 0x00, // attributes 0
   0x74, 0x00, 0x00, 0x00, // typeIndex 0x74 (int32)
   0x00, 0x00, // offset 0 (literal numeric leaf)
   0x78, 0x00, // "x\0"
-  0xf1, 0xf1, // pad to 4-byte boundary
 ]);
 
 test('#5604: resolveDebugBudget merges partial budgets over the defaults', () => {
