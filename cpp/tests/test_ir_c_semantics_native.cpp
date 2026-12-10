@@ -1545,6 +1545,14 @@ int main(void) {
     static const uint32_t aud014_mod_neg3_words[]   = {0x12800048u, 0x1AC80C09u, 0x1B088120u, 0xD65F03C0u};
     static const uint32_t aud016_c21_words[]        = {0x72000C08u, 0x540000E0u, 0x1E204001u, 0x2F00E400u, 0x1E212800u, 0x71000508u, 0x54FFFFC1u, 0xD65F03C0u, 0x2F00E400u, 0xD65F03C0u};
     static const uint32_t aud017_c22k_words[]       = {0x340000A1u, 0x1E601001u, 0x52800F68u, 0xF9000008u, 0x1E612800u, 0xD65F03C0u};
+    // Separate RET blocks: the zero is width-polymorphic, but FCMP reads the
+    // actual entry parameter at either S or D width. Exact C return type is
+    // checked below, not merely a conversion of the returned number.
+    static const uint32_t aud_fp32_zero_passthrough_words[] = {0x340000C1u, 0x1E202008u, 0x1A9FD7E8u, 0xB9000008u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
+    static const uint32_t aud_fp64_zero_passthrough_words[] = {0x340000C1u, 0x1E602008u, 0x1A9FD7E8u, 0xB9000008u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
+    static const uint32_t aud_fp_unknown_zero_passthrough_words[] = {0x34000060u, 0x2F00E400u, 0xD65F03C0u, 0xD65F03C0u};
+    (void)decompile(aud_fp_unknown_zero_passthrough_words, "aud_fp_unknown_zero_passthrough", false);
+
 
     char b3dir[] = "./.hex-ir-aud-b3-XXXXXX";
     if (!mkdtemp(b3dir)) return 1;
@@ -1573,6 +1581,10 @@ int main(void) {
         << decompile(aud014_mod_neg3_words, "aud014_mod_neg3") << "\n"
         << decompile(aud016_c21_words, "aud016_c21") << "\n"
         << decompile(aud017_c22k_words, "aud017_c22k") << "\n"
+        << decompile(aud_fp32_zero_passthrough_words, "aud_fp32_zero_passthrough") << "\n"
+        << decompile(aud_fp64_zero_passthrough_words, "aud_fp64_zero_passthrough") << "\n"
+        << decompile(aud_fp_unknown_zero_passthrough_words, "aud_fp_declared32", true, "float") << "\n"
+        << decompile(aud_fp_unknown_zero_passthrough_words, "aud_fp_declared64", true, "double") << "\n"
         << "int main(void) {\n"
         << "  assert(f64u(aud004_s2d(1.0f, 2.0f, 1.0)) == 0x3FF0000000000000ULL);\n"
         << "  assert(f32u(aud004_d2s(1.5, 0.25, 1.0f)) == 0x3F800000u);\n"
@@ -1594,6 +1606,22 @@ int main(void) {
         << "  uint64_t out_p = 0;\n"
         << "  assert(f64u(aud017_c22k(&out_p, 1u, 3.5)) == 0x4016000000000000ULL && out_p == 123ULL);\n"
         << "  assert(f64u(aud017_c22k(&out_p, 0u, 3.5)) == 0x400C000000000000ULL);\n"
+        << "  uint32_t fp_side_effect = 99u;\n"
+        << "  _Static_assert(_Generic(aud_fp32_zero_passthrough((void*)&fp_side_effect, 0u, 1.5f), float:1, default:0), \"FP32 ABI return\");\n"
+        << "  _Static_assert(_Generic(aud_fp64_zero_passthrough((void*)&fp_side_effect, 0u, 1.5), double:1, default:0), \"FP64 ABI return\");\n"
+        << "  assert(f32u(aud_fp32_zero_passthrough((void*)&fp_side_effect, 0u, 1.5f)) == 0x3FC00000u && fp_side_effect == 99u);\n"
+        << "  assert(f32u(aud_fp32_zero_passthrough((void*)&fp_side_effect, 1u, 1.5f)) == 0u && fp_side_effect == 1u);\n"
+        << "  fp_side_effect = 99u;\n"
+        << "  assert(f64u(aud_fp64_zero_passthrough((void*)&fp_side_effect, 0u, 1.5)) == 0x3FF8000000000000ULL && fp_side_effect == 99u);\n"
+        << "  assert(f64u(aud_fp64_zero_passthrough((void*)&fp_side_effect, 1u, 1.5)) == 0ULL && fp_side_effect == 1u);\n"
+        << "  assert(f32u(aud_fp32_zero_passthrough((void*)&fp_side_effect, 0u, -0.0f)) == 0x80000000u);\n"
+        << "  assert(f64u(aud_fp64_zero_passthrough((void*)&fp_side_effect, 0u, -0.0)) == 0x8000000000000000ULL);\n"
+        << "  _Static_assert(_Generic(aud_fp_declared32(0u, 1.5f), float:1, default:0), \"declared FP32 return\");\n"
+        << "  _Static_assert(_Generic(aud_fp_declared64(0u, 1.5), double:1, default:0), \"declared FP64 return\");\n"
+        << "  assert(f32u(aud_fp_declared32(0u, 1.5f)) == 0x3FC00000u);\n"
+        << "  assert(f32u(aud_fp_declared32(1u, 1.5f)) == 0u);\n"
+        << "  assert(f64u(aud_fp_declared64(0u, 1.5)) == 0x3FF8000000000000ULL);\n"
+        << "  assert(f64u(aud_fp_declared64(1u, 1.5)) == 0ULL);\n"
         << "  return 0;\n"
         << "}\n";
     }

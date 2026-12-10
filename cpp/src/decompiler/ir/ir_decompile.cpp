@@ -798,6 +798,107 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return type_st;
   }
 
+  if (fn.ret_is_fp && fn.has_ret_val && fn.ret_width == 0u) {
+    // The SSA roots are already live. Do not let a polymorphic zero (or a
+    // PHI constraint derived from it) invent a double signature.
+    auto scalar_width = [](const IrType& ty) -> uint8_t {
+      if (ty.ptr_depth != 0u) return 0u;
+      if (ty.kind == TypeKind::FLOAT && ty.bit_width == 32u) return 32u;
+      if (ty.kind == TypeKind::DOUBLE && ty.bit_width == 64u) return 64u;
+      return 0u;
+    };
+    uint32_t entry = kNoVal;
+    for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+      const IrInst& p = fn.insts[i];
+      if (!p.dead && p.op == OP_PARAM && p.reg_class == REG_CLASS_VEC && p.imm == 0ULL) {
+        entry = i;
+        break;
+      }
+    }
+    const uint8_t width = entry == kNoVal ? 0u : scalar_width(types.type_of(entry));
+    bool consistent = width != 0u;
+    bool independent = entry != kNoVal &&
+        static_cast<uint8_t>(types.source_of(entry)) >= static_cast<uint8_t>(TypeSource::ABI);
+    // Check explicit return metadata as well as the inferred parameter type.
+    if (env->user_ctx && env->user_ctx->has_ret_type()) {
+      const IrType declared = parse_c_type(env->user_ctx->ret_type, env->user_ctx->ret_type_len);
+      if (!declared.is_unknown() && scalar_width(declared) != width) consistent = false;
+    } else {
+      for (uint32_t h = 0u; h < env->abi_hint_count; ++h) {
+        const auto& hint = env->abi_hints[h];
+        if (hint.is_return != 0u && !hint.type.is_unknown()) {
+          if (scalar_width(hint.type) != width) consistent = false;
+          break;
+        }
+      }
+    }
+    // An actual scalar read of the same incoming value is independent of
+    // the zero. Conflicting explicit reads cannot establish one C ABI type.
+    for (uint32_t i = 0u; entry != kNoVal && i < fn.num_insts; ++i) {
+      const IrInst& u = fn.insts[i];
+      if (u.dead || u.block >= fn.num_blocks || !fn.cfg.reachable_mask[u.block]) continue;
+      if (u.src0 != entry && u.src1 != entry && u.src2 != entry) continue;
+      uint8_t view = 0u;
+      uint8_t fallback = 0u;
+      switch (u.op) {
+        case OP_FP_ADD: case OP_FP_SUB: case OP_FP_MUL: case OP_FP_DIV:
+        case OP_FP_MADD: case OP_FP_MSUB: case OP_FP_NEG: case OP_FP_ABS:
+        case OP_FP_SQRT: case OP_FP_MAX: case OP_FP_MIN: case OP_FP_MAXNM:
+        case OP_FP_MINNM: case OP_FP_RINT: case OP_FP_CMP:
+          view = u.vec_subview;
+          fallback = u.width;
+          break;
+        case OP_FP_SELECT:
+          if (u.src1 == entry || u.src2 == entry) { view = u.vec_subview; fallback = u.width; }
+          break;
+        case OP_FP_CVT:
+          if (u.src0 == entry) { view = u.subop; if (u.imm == 32ULL || u.imm == 64ULL) fallback = static_cast<uint8_t>(u.imm); }
+          break;
+        case OP_FP_FCVTZS: case OP_FP_FCVTZU:
+          if (u.src0 == entry) { view = u.vec_subview; if (u.imm == 32ULL || u.imm == 64ULL) fallback = static_cast<uint8_t>(u.imm); }
+          break;
+        case OP_FP_MOV:
+          if (u.src0 == entry && u.subop == FP_MOV_REG) view = u.vec_subview;
+          break;
+        default: break;
+      }
+      const uint8_t observed = view == VEC_SUB_S ? 32u : view == VEC_SUB_D ? 64u :
+          (view == 0u && (fallback == 32u || fallback == 64u) ? fallback : 0u);
+      if (observed != 0u) {
+        independent = true;
+        if (observed != width) consistent = false;
+      }
+    }
+    // Direct zero roots are exact at either width. For a joined root, do
+    // not publish a numeric conversion if the type solver has selected a
+    // different carrier width. This also protects the returned NaN bits.
+    for (uint32_t b = 0u; consistent && b < fn.num_blocks; ++b) {
+      if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+      uint32_t root = fn.terms[b].val;
+      for (uint32_t hop = 0u; root < fn.num_insts && hop < 64u; ++hop) {
+        if (fn.insts[root].op != OP_COPY) break;
+        root = fn.insts[root].src0;
+      }
+      if (root >= fn.num_insts) {
+        consistent = false;
+        break;
+      }
+      const IrInst& def = fn.insts[root];
+      const bool zero = def.op == OP_FP_MOV && def.subop == FP_MOV_IMM &&
+          def.imm == 0ULL && def.vec_arrangement == ARR_1D;
+      if (!zero && scalar_width(types.type_of(root)) != width) consistent = false;
+    }
+    if (!consistent || !independent) {
+      out->status = HEX_ERR_UNSUPPORTED;
+      out->failed_stage = IRV2_VALIDATE;
+      out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+      out->validate.ok = false;
+      out->validate.unhandled_op_count = 1u;
+      return out->status;
+    }
+    fn.ret_width = width;
+  }
+
   const uint32_t struct_cost = fn.num_blocks > 0u ? fn.num_blocks : 1u;
   if (!consume_stage_budget(in.budget, struct_cost, out)) {
     return HEX_ERR_RESOURCE_LIMIT;

@@ -5645,6 +5645,7 @@ HexStatus build_arm64_ssa(
       bool consistent = stored != nullptr;
       bool any_scalar_def = false;
       bool any_poly_zero = false;
+      bool any_entry_v0 = false;
       for (uint32_t b = 0u; b < nb && consistent; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
         // A returned float may also feed comparisons (a running max); other uses stay ambiguous.
@@ -5686,6 +5687,7 @@ HexStatus build_arm64_ssa(
           // Failing input: aud017_c22k(&p, 1, 3.5) became void instead of returning 5.5.
           // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 3 aud017_c22k).
           if (value.op == OP_PARAM && value.reg_class == REG_CLASS_VEC && value.imm == 0ULL) {
+            any_entry_v0 = true;
             block_has_arm = true;
             continue;
           }
@@ -5710,11 +5712,15 @@ HexStatus build_arm64_ssa(
         }
         if (!block_has_arm) consistent = false;
       }
-      if (!any_scalar_def && any_poly_zero) {
+      // A zero plus an untouched entry v0 does not establish a 64-bit return.
+      // Keep the return roots live, and resolve their width from independent
+      // parameter evidence after type propagation, before publishing C.
+      const bool deferred_fp_width = !any_scalar_def && any_poly_zero && any_entry_v0;
+      if (!any_scalar_def && any_poly_zero && !any_entry_v0) {
         fp_width = 64u;
         any_scalar_def = true;
       }
-      if (consistent && any_scalar_def && fp_width != 0u) {
+      if (consistent && ((any_scalar_def && fp_width != 0u) || deferred_fp_width)) {
         out->has_ret_val = true;
         out->ret_is_fp = true;
         out->ret_width = fp_width;

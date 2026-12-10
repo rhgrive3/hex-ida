@@ -1755,6 +1755,29 @@ HexStatus propagate_ssa_types(
         break;
       }
     }
+    // A deferred FP return consists only of the unchanged input v0 and
+    // width-polymorphic zero. A declared scalar return width supplies a
+    // real ABI constraint on that input, not on the original 64-bit zero.
+    if (fn.ret_is_fp && fn.ret_width == 0u) {
+      auto scalar_fp = [](const IrType& ty) -> bool {
+        return ty.ptr_depth == 0u &&
+            ((ty.kind == TypeKind::FLOAT && ty.bit_width == 32u) ||
+             (ty.kind == TypeKind::DOUBLE && ty.bit_width == 64u));
+      };
+      const bool use_user = scalar_fp(user_rty);
+      const bool use_abi = user_rty.is_unknown() && scalar_fp(abi_rty);
+      if (use_user || use_abi) {
+        for (uint32_t i = 0u; i < value_count; ++i) {
+          const IrInst& param = fn.insts[i];
+          if (param.dead || param.op != OP_PARAM || param.reg_class != REG_CLASS_VEC ||
+              param.imm != 0ULL || !ctx.valid_val(i) || !ctx.type_at(i).is_unknown()) continue;
+          if (ctx.constrain(i, use_user ? user_rty : abi_rty,
+                            use_user ? TypeSource::USER_CONTEXT : TypeSource::ABI)) {
+            ++ctx.stats.seeds_applied;
+          }
+        }
+      }
+    }
     const bool user_ok = !user_rty.is_unknown() && !is_float_like(user_rty) &&
                          user_rty.kind != TypeKind::VEC;
     const bool abi_ok = !abi_rty.is_unknown() && !is_float_like(abi_rty) &&
