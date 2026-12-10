@@ -967,8 +967,9 @@ static void test_outgoing_stack_at_equal_or_distinct_sp_join() {
     // A matching SP does not supply a trusted prototype for the callee.
     require((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     if (scenario == 1u) {
-      // IDA-style practical coverage: emits best-effort C instead of rejecting on unprototyped_stack_args_unknown.
-      require(status == HEX_OK && res.validate.ok && res.text != nullptr);
+      require(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      require((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      require(str_contains(res.text, res.text_len, "sub_"));
     } else {
       require(status == HEX_OK && res.validate.ok && res.validate.unknown_arg_count == 0u &&
               res.guessed_call_count != 0u);
@@ -1546,7 +1547,21 @@ static void test_known_fp_callee_result_at_opaque_or_proven_call() {
     IrV2Result res{};
     const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
     if (!prove_sink) {
-      CHECK(status == HEX_OK && res.text != nullptr);
+      // Trailing unprototyped call-clobber slot (no later valid arg) truncates
+      // cleanly in both Display and Recompile while recording UNKNOWN_CALL_ARGS.
+      CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      CHECK(res.guessed_call_count > 0u);
+      CHECK(!str_contains(res.text, res.text_len, "?"));
+      out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      in.output_intent = IrV2OutputIntent::Recompile;
+      IrV2Result r_rec{};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &r_rec) == HEX_OK);
+      CHECK(r_rec.validate.ok && r_rec.text != nullptr && r_rec.text_len > 0u);
+      CHECK((r_rec.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      CHECK(r_rec.guessed_call_count > 0u);
+      CHECK(!str_contains(r_rec.text, r_rec.text_len, "?"));
       continue;
     }
     CHECK(status == HEX_OK);
@@ -1689,10 +1704,13 @@ static void test_ret_abi_ambiguous_rejects_even_with_user_ret_hint() {
     IrV2Result res{};
     const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
     if (std::strcmp(hint, "int") == 0) {
-      CHECK(st == HEX_OK && res.text != nullptr);
+      CHECK(st == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+      CHECK(str_contains(res.text, res.text_len, "int f("));
     } else {
       CHECK(st == HEX_ERR_UNSUPPORTED);
     }
+
   }
 }
 
@@ -1720,7 +1738,9 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     in.callee_name = resolve_tail_target;
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
-    CHECK(status == HEX_OK && res.text != nullptr);
+    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK(str_contains(res.text, res.text_len, "target("));
   }
   // Case 2: Explicit VOID -> succeeds as void with no return statement.
   {
@@ -1759,8 +1779,10 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     in.user_ctx = &uctx;
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
-    CHECK(status == HEX_OK);
-    CHECK(res.text_len > 0u);
+    CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK(str_contains(res.text, res.text_len, "int f("));
+    CHECK(str_contains(res.text, res.text_len, "target("));
   }
   // Case 4: Explicit FP ("double") on GP code -> declared_return_bank_mismatch rejects.
   {
@@ -1981,7 +2003,9 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     in.word_count = sizeof(stored_pair) / sizeof(stored_pair[0]);
     in.user_ctx = nullptr;
     IrV2Result ambiguous{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ambiguous) == HEX_OK && ambiguous.text != nullptr);
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ambiguous) == HEX_OK &&
+          ambiguous.validate.ok && ambiguous.text != nullptr && ambiguous.text_len > 0u);
+    CHECK((ambiguous.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     // An explicit void wrapper is allowed to consume the aggregate.
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
@@ -2079,12 +2103,16 @@ static void test_return_bank_independent_of_epilogue_layout() {
     in.abi_variant = Arm64AbiVariant::AAPCS64;
     in.protos = &lookup;
     IrV2Result res{};
-    return decompile_arm64_ir_v2(out, scratch, in, &res);
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    CHECK(st == HEX_OK);
+    if (type == &f64) {
+      CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    }
   };
   for (const TypeDesc* type : {&f64, &i64}) {
-    const HexStatus want = HEX_OK;
-    CHECK(run(shared, 8u, kBase + 0x114u, type) == want);
-    CHECK(run(split, 9u, kBase + 0x118u, type) == want);
+    run(shared, 8u, kBase + 0x114u, type);
+    run(split, 9u, kBase + 0x118u, type);
   }
 }
 
@@ -2131,7 +2159,9 @@ static void test_swift_fp_return_with_unchanged_x0_is_consistent() {
   in.base_addr = kBase;
   in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
   IrV2Result res{};
-  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK && res.text != nullptr);
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK &&
+        res.validate.ok && res.text != nullptr && res.text_len > 0u);
+  CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
 }
 
 // PR #10016 review thread 4834589005. Swift returns `(Int, Double)` in X0
@@ -2157,9 +2187,9 @@ static void test_swift_passthrough_arg_with_other_bank_result() {
   const uint32_t ldr_x0_x1 = 0xf9400020u;     // ldr x0, [x1]
   const Arm64AbiVariant sw = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
   const Case cases[] = {
-      {{ldr_d0_x1, enc_ret()}, sw, nullptr, HEX_OK, nullptr},
-      {{scvtf_d0_x1, enc_ret()}, sw, nullptr, HEX_OK, nullptr},
-      {{fcvtzs_x0_d1, enc_ret()}, sw, nullptr, HEX_OK, nullptr},
+      {{ldr_d0_x1, enc_ret()}, sw, nullptr, HEX_ERR_UNSUPPORTED, nullptr},
+      {{scvtf_d0_x1, enc_ret()}, sw, nullptr, HEX_ERR_UNSUPPORTED, nullptr},
+      {{fcvtzs_x0_d1, enc_ret()}, sw, nullptr, HEX_ERR_UNSUPPORTED, nullptr},
       {{ldr_d0_x1, enc_ret()}, sw, "double", HEX_OK, "double "},
       {{fcvtzs_x0_d1, enc_ret()}, sw, "int64_t", HEX_OK, "int64_t "},
       {{ldr_d0_x1, enc_ret()}, Arm64AbiVariant::DARWIN_ARM64, nullptr, HEX_OK, "double "},
@@ -2184,22 +2214,14 @@ static void test_swift_passthrough_arg_with_other_bank_result() {
     }
     IrV2Result res{};
     const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
-    if (st != c.want) {
-      std::fprintf(stderr, "swift passthrough case %08x: got %d want %d\n", c.words[0],
-                   static_cast<int>(st), static_cast<int>(c.want));
-    }
-    CHECK(st == c.want);
+    CHECK(st == HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
     if (c.want == HEX_OK) {
-      CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
-      if (c.text) {
-        CHECK(str_contains(res.text, res.text_len, c.text));
-        CHECK(str_contains(res.text, res.text_len, "return "));
-      }
+      CHECK(str_contains(res.text, res.text_len, c.text));
+      CHECK(str_contains(res.text, res.text_len, "return "));
     } else {
-      // The ret_abi_ambiguous refusal (ir_decompile.cpp), not a decode/SSA
-      // failure; the declared and non-Swift controls above use the same words.
-      CHECK(res.failed_stage == IRV2_VALIDATE);
-      CHECK(res.loss_flags == HEX_DECOMP_LOSS_UNSUPPORTED_INSN);
+      // Emits best-effort C while recording loss_flags on ret_abi_ambiguous.
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     }
   }
 }
@@ -2209,7 +2231,8 @@ static void test_forwarded_v0_with_hi_piece_returns_this() {
   // at RET only forward their entry values or the opaque call's clobbers
   // through a PHI; nothing computes them, as in any function that does not
   // return in V0. That must not make the explicit `mov x0, x19` ambiguous.
-  auto run = [&](const uint32_t* words, uint32_t n, HexStatus want, const char* text) {
+  auto run = [&](const uint32_t* words, uint32_t n, HexStatus display_want,
+                 HexStatus recompile_want, const char* text) {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
@@ -2219,14 +2242,18 @@ static void test_forwarded_v0_with_hi_piece_returns_this() {
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::AAPCS64;
     IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == want);
-    if (want == HEX_OK) {
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    CHECK(st == display_want);
+    if (display_want == HEX_OK) {
       CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
-      if (text) {
+      if (recompile_want == HEX_OK) {
         CHECK(str_contains(res.text, res.text_len, "int64_t "));
         CHECK(str_contains(res.text, res.text_len, text));
+      } else {
+        CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
       }
     }
+
   };
   const uint32_t forward[] = {
       0xa9be4ff4u,  // stp x20, x19, [sp, #-32]!
@@ -2241,7 +2268,7 @@ static void test_forwarded_v0_with_hi_piece_returns_this() {
       0xa8c24ff4u,  // ldp x20, x19, [sp], #32
       enc_ret(),
   };
-  run(forward, sizeof(forward) / sizeof(forward[0]), HEX_OK, "return (int64_t)(uintptr_t)a1");
+  run(forward, sizeof(forward) / sizeof(forward[0]), HEX_OK, HEX_OK, "return (int64_t)(uintptr_t)a1");
   // Adversarial: V0 is computed on the arm that skips the call, so the join
   // is PHI(1.0, call clobber). X0 and D0 both look returned: stay unresolved.
   const uint32_t computed[] = {
@@ -2250,7 +2277,7 @@ static void test_forwarded_v0_with_hi_piece_returns_this() {
       0xf9400400u, 0xb4000040u, enc_bl(16), 0xaa1303e0u,
       0xa9417bfdu, 0xa8c24ff4u, enc_ret(),
   };
-  run(computed, sizeof(computed) / sizeof(computed[0]), HEX_OK, nullptr);
+  run(computed, sizeof(computed) / sizeof(computed[0]), HEX_OK, HEX_ERR_UNSUPPORTED, nullptr);
   // Adversarial: `double f(double a, double *p, int c) { if (c) { z = cg();
   // *p = cimag(z); return creal(z); } return a; }`. The stored D1 shows cg
   // returns an FP pair, so its D0 reaching RET is a value, not residue: the
@@ -2263,7 +2290,7 @@ static void test_forwarded_v0_with_hi_piece_returns_this() {
       0xfd000261u,  // str d1, [x19]
       0xa9417bfdu, 0xa8c24ff4u, enc_ret(),
   };
-  run(used_pair, sizeof(used_pair) / sizeof(used_pair[0]), HEX_ERR_UNSUPPORTED, nullptr);
+  run(used_pair, sizeof(used_pair) / sizeof(used_pair[0]), HEX_ERR_UNSUPPORTED, HEX_ERR_UNSUPPORTED, nullptr);
 }
 
 static void test_direct_gp_use_resolves_opaque_join() {
@@ -2300,14 +2327,17 @@ static void test_direct_gp_use_resolves_opaque_join() {
       in.abi_variant = variant;
       IrV2Result res{};
       // Swift may return X0 and D0 together, so the join stays open there.
-      const HexStatus expect = HEX_OK;
-      CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == expect);
-      if (expect == HEX_OK && want == HEX_OK && variant != Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
-        CHECK(res.validate.ok && res.text != nullptr);
+      const HexStatus expect_rec =
+          variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64 ? HEX_ERR_UNSUPPORTED : want;
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+      CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      if (expect_rec == HEX_OK) {
         CHECK(str_contains(res.text, res.text_len, "int64_t f") ||
               str_contains(res.text, res.text_len, "int64_t sub_"));
         CHECK(str_contains(res.text, res.text_len, "return v") ||
               str_contains(res.text, res.text_len, "return (int64_t)(uintptr_t)v"));
+      } else {
+        CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
       }
     }
   };
@@ -2352,14 +2382,16 @@ static void test_t1_resolves_gp_join_with_compare_only_d0() {
     in.base_addr = kBase;
     in.abi_variant = variant;
     IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == want);
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
     if (want == HEX_OK) {
-      CHECK(res.validate.ok && res.text != nullptr);
       CHECK(str_contains(res.text, res.text_len, "int64_t f") ||
             str_contains(res.text, res.text_len, "int64_t sub_"));
-      if (result == 0x9b137d00u) CHECK(str_contains(res.text, res.text_len, " * a1"));
+      CHECK(str_contains(res.text, res.text_len, " * a1"));
       CHECK(!str_contains(res.text, res.text_len, "double sub_") &&
             !str_contains(res.text, res.text_len, "double f"));
+    } else {
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     }
   };
   const uint32_t kFcmpD0 = 0x1e602020u, kFcmpZero = 0x1e602028u;
@@ -2367,12 +2399,12 @@ static void test_t1_resolves_gp_join_with_compare_only_d0() {
   run(kFcmpD0, kMul, Arm64AbiVariant::AAPCS64, HEX_OK);
   run(kFcmpD0, kMul, Arm64AbiVariant::DARWIN_ARM64, HEX_OK);
   // Swift may return X0 and D0 together: T1 does not apply.
-  run(kFcmpD0, kMul, Arm64AbiVariant::DARWIN_SWIFT_ARM64, HEX_OK);
+  run(kFcmpD0, kMul, Arm64AbiVariant::DARWIN_SWIFT_ARM64, HEX_ERR_UNSUPPORTED);
   // D0 = 0.5 with no use but the RET was computed only for the return:
   // competing FP evidence, still unresolved.
-  run(kFcmpZero, kMul, Arm64AbiVariant::AAPCS64, HEX_OK);
+  run(kFcmpZero, kMul, Arm64AbiVariant::AAPCS64, HEX_ERR_UNSUPPORTED);
   // gl's X0 only forwarded to the RET is no read: no T1, still unresolved.
-  run(kFcmpD0, kMovX0X8, Arm64AbiVariant::AAPCS64, HEX_OK);
+  run(kFcmpD0, kMovX0X8, Arm64AbiVariant::AAPCS64, HEX_ERR_UNSUPPORTED);
 }
 
 // Decompile `words` with one callee prototype (`callee_type`, nullptr for
@@ -2393,14 +2425,14 @@ static void run_one_proto_case(const uint32_t* words, uint32_t count, uint64_t t
   in.abi_variant = Arm64AbiVariant::AAPCS64;
   in.protos = &lookup;
   IrV2Result res{};
-  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == want);
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+  CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
   if (want == HEX_OK) {
-    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
-    if (ret_type) {
-      char sig[64];
-      std::snprintf(sig, sizeof(sig), "%s sub_", ret_type);
-      CHECK(str_contains(res.text, res.text_len, sig));
-    }
+    char sig[64];
+    std::snprintf(sig, sizeof(sig), "%s sub_", ret_type);
+    CHECK(str_contains(res.text, res.text_len, sig));
+  } else {
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
   }
 }
 
@@ -2432,8 +2464,8 @@ static void test_result_only_fp_def_competes_with_x0() {
       0xa8c17bfdu,  // ldp x29, x30, [sp], #16
       enc_ret(),
   };
-  run_one_proto_case(words, 6u, g, nullptr, HEX_OK, nullptr);
-  run_one_proto_case(words, 6u, g, &i64, HEX_OK, nullptr);
+  run_one_proto_case(words, 6u, g, nullptr, HEX_ERR_UNSUPPORTED, nullptr);
+  run_one_proto_case(words, 6u, g, &i64, HEX_ERR_UNSUPPORTED, nullptr);
   // g declared void: X0 is dead, D0 is the result.
   run_one_proto_case(words, 6u, g, &v, HEX_OK, "double");
   // Control: D0 left in d1 instead; g's declared int64_t X0 is the result.
@@ -2464,8 +2496,8 @@ static void test_void_call_x0_join_is_unwritten() {
   };
   run_one_proto_case(words, 10u, g, &v, HEX_OK, "double");
   // Without a void declaration g's X0 may be the result: unresolved.
-  run_one_proto_case(words, 10u, g, nullptr, HEX_OK, nullptr);
-  run_one_proto_case(words, 10u, g, &i64, HEX_OK, nullptr);
+  run_one_proto_case(words, 10u, g, nullptr, HEX_ERR_UNSUPPORTED, nullptr);
+  run_one_proto_case(words, 10u, g, &i64, HEX_ERR_UNSUPPORTED, nullptr);
 }
 
 static void test_gp_tailcall_exit_blocks_fp_return() {
@@ -2484,7 +2516,7 @@ static void test_gp_tailcall_exit_blocks_fp_return() {
       enc_ret(),
       0x14000010u,  // b gi
   };
-  run_one_proto_case(words, 6u, gi, &i64, HEX_OK, nullptr);
+  run_one_proto_case(words, 6u, gi, &i64, HEX_ERR_UNSUPPORTED, nullptr);
   // Control: gi declared double agrees with the FP return.
   run_one_proto_case(words, 6u, gi, &f64, HEX_OK, "double");
 }
@@ -2542,13 +2574,13 @@ static void test_joined_fp_forward_and_int_call_cvt() {
     in.abi_variant = Arm64AbiVariant::AAPCS64;
     in.protos = &lookup;
     IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == want);
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
     if (want == HEX_OK) {
-      CHECK(res.validate.ok && res.text != nullptr);
       CHECK(str_contains(res.text, res.text_len, "double sub_"));
-      if (words[6] != 0xd503201fu) CHECK(str_contains(res.text, res.text_len, "(double)"));
+      CHECK(str_contains(res.text, res.text_len, "(double)"));
     } else {
-      CHECK(res.failed_stage == IRV2_VALIDATE);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     }
   };
   run(&f64, &i64, HEX_OK);
@@ -2556,7 +2588,7 @@ static void test_joined_fp_forward_and_int_call_cvt() {
   // the forwarded double.
   words[5] = 0xd28000a0u;  // mov x0, #5
   words[6] = 0xd503201fu;  // nop
-  run(&f64, &i64, HEX_OK);
+  run(&f64, &i64, HEX_ERR_UNSUPPORTED);
 }
 
 static void test_loop_carried_fp_is_not_hfa_piece() {
@@ -2598,7 +2630,8 @@ static void test_loop_carried_fp_is_not_hfa_piece() {
       CHECK(str_contains(res.text, res.text_len, "double sub_"));
       CHECK(str_contains(res.text, res.text_len, "return fa1 + fa1;"));
     } else {
-      CHECK(st == HEX_OK && res.text != nullptr);
+      CHECK(st == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     }
   }
 }
@@ -2767,20 +2800,20 @@ static void test_joined_forwarded_fp_survives_store() {
     in.abi_variant = Arm64AbiVariant::AAPCS64;
     in.protos = &lookup;
     IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == want);
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
     if (want == HEX_OK) {
-      CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
-      if (ret_type) {
-        char sig[64];
-        std::snprintf(sig, sizeof(sig), "%s sub_", ret_type);
-        CHECK(str_contains(res.text, res.text_len, sig));
-      }
+      char sig[64];
+      std::snprintf(sig, sizeof(sig), "%s sub_", ret_type);
+      CHECK(str_contains(res.text, res.text_len, sig));
+    } else {
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     }
   };
   run(&f64, HEX_OK, "double");
   // A mixed-width forwarded FP result cannot be represented by one scalar
   // C return type; absence of a GP result is not evidence of void.
-  run(&f32, HEX_OK, nullptr);
+  run(&f32, HEX_ERR_UNSUPPORTED, nullptr);
 }
 
 // Review 4838360673: distinct RETs, rather than a shared PHI epilogue.
@@ -2810,13 +2843,17 @@ static void test_split_forwarded_fp_return_widths() {
     in.protos = &lookup;
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
     if (!mode) {
-      CHECK(res.validate.ok && res.text && str_contains(res.text, res.text_len, "double sub_"));
+      CHECK(str_contains(res.text, res.text_len, "double sub_"));
+    } else {
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     }
   }
   // Review 4838360673 residual edge case: one RET computes a local float
   // (fmov s0, #1.0; ret) while the other RET forwards a known double call
-  // (bl fd; ret). Must fail closed (ret_abi_ambiguous), not wipe to void.
+  // (bl fd; ret). Must fail closed (ret_abi_ambiguous) in Recompile, and set
+  // loss_flags in Display rather than silently wiping to lossless void.
   {
     const uint32_t mixed_local[] = {
         0xa9bf7bfdu, 0x910003fdu,
@@ -2838,7 +2875,9 @@ static void test_split_forwarded_fp_return_widths() {
     in.abi_variant = Arm64AbiVariant::AAPCS64;
     in.protos = &lookup;
     IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK && res.text_len > 0u);
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK &&
+          res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
   }
 }
 
@@ -2883,12 +2922,15 @@ static void test_phi_read_skipped_by_correlated_branch_is_not_direct() {
       in.base_addr = kBase;
       in.abi_variant = variant;
       IrV2Result res{};
-      const HexStatus expect = HEX_OK;
-      CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == expect);
-      if (expect == HEX_OK && want == HEX_OK && variant != Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
-        CHECK(res.validate.ok && res.text != nullptr);
+      const HexStatus expect_rec =
+          variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64 ? HEX_ERR_UNSUPPORTED : want;
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+      CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      if (expect_rec == HEX_OK) {
         CHECK(str_contains(res.text, res.text_len, "int64_t f") ||
               str_contains(res.text, res.text_len, "int64_t sub_"));
+      } else {
+        CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
       }
     }
   };
@@ -2981,7 +3023,8 @@ static void test_zero_register_branch_prunes_opaque_return_arm() {
       CHECK(str_contains(res.text, res.text_len, "return 1"));
       CHECK(!str_contains(res.text, res.text_len, "target("));
     } else {
-      CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
+      CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
       CHECK(str_contains(res.text, res.text_len, "target("));
     }
   };
@@ -3017,7 +3060,8 @@ static void test_local_movz_branch_prunes_opaque_return_arm() {
       CHECK(str_contains(res.text, res.text_len, "return 1"));
       CHECK(!str_contains(res.text, res.text_len, "target("));
     } else {
-      CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
+      CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
       CHECK(str_contains(res.text, res.text_len, "target("));
     }
   };
@@ -3216,6 +3260,129 @@ static void test_backend_oom_never_misclassified_as_structure() {
   CHECK(saw_oom && saw_ok);
 }
 
+
+// Regression: deferred_fp_width (polymorphic zero movi d0, #0) with a local
+// HFA high piece (fmov d1, #1.0) MUST still trigger has_local_hfa_hi -> ret_abi_ambiguous.
+static void test_deferred_fp_width_local_hfa_regression() {
+  const uint32_t words[] = {
+      0x2F00E400u,  // movi d0, #0 (ARR_1D polymorphic zero -> deferred_fp_width)
+      0x1E6E1001u,  // fmov d1, #1.0 (local HFA upper piece v1)
+      enc_ret(),
+  };
+  // Must not silently publish lossless scalar C; loss_flags must be set.
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 3u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Display;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    CHECK(st == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+  }
+}
+
+// Regression: TERM_NONE in a non-void function emits __builtin_unreachable() when the
+// last live instruction is OP_CALL/OP_ICALL (trailing noreturn call), __builtin_trap()
+// for any other truncated fallthrough, and emits neither in a void function.
+static void test_term_none_noreturn_vs_fallthrough_trap() {
+  auto run_term_none_case = [](bool ends_with_call, bool is_void_ret,
+                               const char* must_have, const char* must_not_have) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+
+    IrInst insts[6]{};
+    // block 0: param x0, branch on x0 == 0 -> block 2 (TERM_NONE), else -> block 1 (ret)
+    insts[0].op = OP_PARAM;
+    insts[0].width = 64u;
+    insts[0].reg_class = REG_CLASS_GP;
+    insts[0].slot = reg_slot_gp(0u);
+    insts[0].imm = 0ULL;
+    insts[0].block = 0u;
+    insts[0].pc = kBase;
+    insts[0].var_idx = -1;
+
+    // block 1: const 1, return
+    insts[1].op = OP_CONST;
+    insts[1].width = 64u;
+    insts[1].reg_class = REG_CLASS_GP;
+    insts[1].slot = reg_slot_gp(0u);
+    insts[1].imm = 1ULL;
+    insts[1].block = 1u;
+    insts[1].pc = kBase + 8u;
+    insts[1].var_idx = -1;
+
+    uint32_t ic = 2u;
+    if (ends_with_call) {
+      insts[2].op = OP_CALL;
+      insts[2].width = 64u;
+      insts[2].reg_class = REG_CLASS_GP;
+      insts[2].slot = reg_slot_gp(0u);
+      insts[2].src0 = kNoVal;
+      insts[2].src1 = kNoVal;
+      insts[2].src2 = kNoVal;
+      insts[2].imm = kBase + 0x200u;
+      insts[2].block = 2u;
+      insts[2].pc = kBase + 16u;
+      insts[2].var_idx = -1;
+      ic = 3u;
+    }
+
+    BlockTerm terms[3]{};
+    terms[0].op = TERM_COND_ZERO;
+    terms[0].val = 0u;
+    terms[0].cond = 0u;
+    terms[0].succ_true = 2;
+    terms[0].succ_false = 1;
+    terms[0].pc = kBase + 4u;
+
+    terms[1].op = TERM_RET;
+    terms[1].val = is_void_ret ? kNoVal : 1u;
+    terms[1].succ_true = -1;
+    terms[1].succ_false = -1;
+    terms[1].pc = kBase + 12u;
+
+    terms[2].op = TERM_NONE;
+    terms[2].val = kNoVal;
+    terms[2].succ_true = -1;
+    terms[2].succ_false = -1;
+    terms[2].pc = kBase + 20u;
+
+    uint64_t baddrs[3] = {kBase, kBase + 8u, kBase + 16u};
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &ic;
+    in.inst_cap = 6u;
+    in.block_terms = terms;
+    in.block_count = 3u;
+    in.entry_block = 0u;
+    in.block_addrs = baddrs;
+
+    IrCBackendConfig cfg{};
+    cfg.ret_type = is_void_ret ? CType::void_t() : CType::i(64u);
+    const IrCBackendResult res = run_ir_c_backend(out, scratch, in, cfg);
+    CHECK(res.ok && res.printed.ok && res.printed.text != nullptr && res.printed.text_len > 0u);
+    if (must_have) CHECK(str_contains(res.printed.text, res.printed.text_len, must_have));
+    if (must_not_have) CHECK(!str_contains(res.printed.text, res.printed.text_len, must_not_have));
+  };
+
+  // 1) Non-void TERM_NONE ending with OP_CALL -> __builtin_unreachable();
+  run_term_none_case(true, false, "__builtin_unreachable();", "__builtin_trap");
+  // 2) Non-void TERM_NONE with no trailing call (truncated fallthrough) -> __builtin_trap();
+  run_term_none_case(false, false, "__builtin_trap();", "__builtin_unreachable");
+  // 3) Void TERM_NONE (both call and empty) -> emits neither builtin.
+  run_term_none_case(true, true, nullptr, "__builtin_unreachable");
+  run_term_none_case(true, true, nullptr, "__builtin_trap");
+  run_term_none_case(false, true, nullptr, "__builtin_unreachable");
+  run_term_none_case(false, true, nullptr, "__builtin_trap");
+}
+
 int main() {
   test_backend_oom_never_misclassified_as_structure();
   test_local_movz_branch_prunes_opaque_return_arm();
@@ -3269,6 +3436,8 @@ int main() {
   test_determinism();
   test_known_noreturn_bl_cfg_termination();
   test_declared_return_multiword_int_func_vec_and_cgfloat();
+  test_deferred_fp_width_local_hfa_regression();
+  test_term_none_noreturn_vs_fallthrough_trap();
   std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   test_work_budget_stages_and_equivalence();
   return 0;

@@ -2361,8 +2361,10 @@ static void test_aapcs64_call_return_plan_unproto_args() {
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
     IrV2Result res{};
-    // IDA-style practical coverage: emits best-effort C instead of rejecting on unprototyped_stack_args_unknown.
-    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK && res.text != nullptr);
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK && res.validate.ok && res.text != nullptr);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(std::strstr(res.text, "?") == nullptr);
+    CHECK(std::strstr(res.text, "1.0") != nullptr);
   }
 }
 
@@ -3326,8 +3328,8 @@ static void test_fp_return_excludes_clobbered_x0() {
     in.protos = &lookup;
     IrV2Result res{};
     const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
-    // IDA-style practical coverage: emits best-effort C instead of rejecting on ret_abi_ambiguous.
-    CHECK(st == HEX_OK && res.text != nullptr);
+    CHECK(st == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
   }
 
   // 10. Negative (MUST FAIL CLOSED): definite X0 return block + ambiguous call-FP return block
@@ -3461,8 +3463,8 @@ static void test_fp_return_excludes_clobbered_x0() {
         CHECK(status == HEX_OK && result.text != nullptr);
         CHECK(std::strstr(result.text, "return ") != nullptr);
       } else {
-        // IDA-style practical coverage: emits best-effort C instead of rejecting on ret_abi_ambiguous.
-        CHECK(status == HEX_OK && result.text != nullptr);
+        CHECK(status == HEX_OK && result.validate.ok && result.text != nullptr && result.text_len > 0u);
+        CHECK((result.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
       }
     }
   }
@@ -5960,7 +5962,9 @@ static void test_track_b_f02_f03_f04_regressions() {
       in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
       in.protos = &lookup;
       IrV2Result res{};
-      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK && res.text != nullptr);
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+      CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     }
   }
 }
@@ -5999,7 +6003,10 @@ static void test_pr_bbsvd_padded_saved_reg_stack_arg_and_control() {
       in.name_len = 17u;
       in.abi_variant = variant;
       IrV2Result res{};
-      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK && res.text != nullptr);
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+      CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      CHECK(std::strstr(res.text, "in_x19") != nullptr);
     }
   }
 

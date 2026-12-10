@@ -336,11 +336,19 @@ void test_ir_pipeline_swift_bl_and_frame_vectors() {
                                         const char* expected_name, const char* expected_callee) {
     emit_arena.reset();
     scratch_arena.reset();
-    const HexStatus opaque = hex::decompiler::passes::try_emit_arm64_ir_pipeline(
-        words, 8u, base, nullptr, 0u, HEX_EMIT_FLAG_NONE, emit_arena,
-        &txt, &len, &lm, &lm_cnt);
-    // IDA-style practical coverage: emits best-effort C even without callee prototype.
-    assert(opaque == HEX_OK);
+    // IDA-style practical coverage: emits best-effort C while recording loss_flags and preserving the call.
+    hex::decompiler::DecompSession display_session{};
+    display_session.emit = &emit_arena;
+    display_session.scratch = &scratch_arena;
+    display_session.emit_flags = HEX_EMIT_FLAG_NONE;
+    const HexStatus opaque_display = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        display_session, words, 8u, base, nullptr, 0u);
+    assert(opaque_display == HEX_OK);
+    assert(display_session.result.text != nullptr && display_session.result.text_len > 0u);
+    assert_parens_balanced(display_session.result.text, display_session.result.text_len);
+    assert(contains(display_session.result.text, display_session.result.text_len, expected_name));
+    assert(contains(display_session.result.text, display_session.result.text_len, expected_callee + 2u));
+    assert((display_session.result.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
 
     emit_arena.reset();
     scratch_arena.reset();

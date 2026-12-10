@@ -146,6 +146,25 @@ int main() {
     assert(c_fr.find("in_x29") == std::string::npos);
     assert(c_fr.find("in_x30") == std::string::npos);
     assert(c_fr.find("stack_frame") != std::string::npos);
+
+    // Negative regression (escaped_offs[0] < hi): when a lower SP offset escapes
+    // (add x0, sp, #8 -> sp_off=-72 < hi=-64, or mov x0, sp -> sp_off=-80 < hi=-64),
+    // the callee may read the frame record via forward offset, so x29/x30 MUST be
+    // conservatively retained rather than elided.
+    const uint32_t fr_low8_fn[] = {0xA9BB7BFDu, 0x910003FDu, 0x52800060u, 0x52800081u, 0x97FFFFD4u,
+                                   0xB90043E0u, 0x52800C80u, 0xB90033E0u, 0x910023E0u /* add x0, sp, #8 */,
+                                   0x528000E1u, 0x97FFFFDAu, 0xB94043E0u, 0xA8C57BFDu, kRet};
+    const std::string c_low8 = decompile_ok(fr_low8_fn, "test_frame_record_low8_escape");
+    assert(c_low8.find("stack_frame") != std::string::npos);
+    assert(c_low8.find("in_x30") != std::string::npos);
+
+    const uint32_t fr_low0_fn[] = {0xA9BB7BFDu, 0x910003FDu, 0x52800060u, 0x52800081u, 0x97FFFFD4u,
+                                   0xB90043E0u, 0x52800C80u, 0xB90033E0u, 0x910003E0u /* mov x0, sp */,
+                                   0x528000E1u, 0x97FFFFDAu, 0xB94043E0u, 0xA8C57BFDu, kRet};
+    const std::string c_low0 = decompile_ok(fr_low0_fn, "test_frame_record_low0_escape");
+    assert(c_low0.find("stack_frame") != std::string::npos);
+    assert(c_low0.find("in_x29") != std::string::npos);
+    assert(c_low0.find("in_x30") != std::string::npos);
   }
 
   // Cluster 8: ADCS, SBCS, NGCS (including XZR destination setting flags)

@@ -2211,7 +2211,10 @@ static HexStatus mark_proven_callee_saved_spills(
           }
         }
       } else {
-        proven_abi_save[sid] = 1u;
+        proven_abi_save[sid] |= 1u;
+        if (!has_unbounded_sp_escape && num_escaped_offs > 0u && escaped_offs[0] >= hi) {
+          proven_abi_save[sid] |= 2u;
+        }
       }
     }
 
@@ -2263,13 +2266,17 @@ static HexStatus mark_proven_callee_saved_spills(
     }
   }
 
-  // Apply IR_MEM_CALLEE_SPILL, IR_MEM_PROLOGUE_CALLEE_SAVE, and IR_MEM_FRAME_RECORD flags.
+  // Apply IR_MEM_CALLEE_SPILL, IR_MEM_PROLOGUE_CALLEE_SAVE,
+  // IR_MEM_PROLOGUE_SAVE_NO_FWD_ESCAPE, and IR_MEM_FRAME_RECORD flags.
   for (uint32_t i = 0u; i < ni; ++i) {
     if (proven_spill[i] != 0u) {
       fn.insts[i].mem_flags |= IR_MEM_CALLEE_SPILL;
     }
-    if (proven_abi_save[i] != 0u) {
+    if ((proven_abi_save[i] & 1u) != 0u) {
       fn.insts[i].call_arg_flags |= IR_MEM_PROLOGUE_CALLEE_SAVE;
+    }
+    if ((proven_abi_save[i] & 2u) != 0u) {
+      fn.insts[i].call_arg_flags |= IR_MEM_PROLOGUE_SAVE_NO_FWD_ESCAPE;
     }
     if (mark_restore[i] != 0u) {
       fn.insts[i].mem_flags |= IR_MEM_CALLEE_SPILL;
@@ -8545,13 +8552,11 @@ HexStatus build_arm64_ssa(
       const bool deferred_fp_width = !any_scalar_def && any_poly_zero;
       if (consistent && ((any_scalar_def && fp_width != 0u) || deferred_fp_width)) {
         bool has_local_hfa_hi = false;
-        if (fp_width != 0u) {
-          for (uint32_t b = 0u; b < nb && !has_local_hfa_hi; ++b) {
-            if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
-            for (uint32_t k = 0u; k < 3u && !has_local_hfa_hi; ++k) {
-              if (has_unused_local_hfa_hi_piece(ret_vec_hi[b * 3u + k], fp_width)) {
-                has_local_hfa_hi = true;
-              }
+        for (uint32_t b = 0u; b < nb && !has_local_hfa_hi; ++b) {
+          if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+          for (uint32_t k = 0u; k < 3u && !has_local_hfa_hi; ++k) {
+            if (has_unused_local_hfa_hi_piece(ret_vec_hi[b * 3u + k], fp_width)) {
+              has_local_hfa_hi = true;
             }
           }
         }

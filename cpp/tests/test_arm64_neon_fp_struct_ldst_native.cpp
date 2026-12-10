@@ -60,7 +60,9 @@ uint8_t g_scratch[2 * 1024 * 1024];
 
 template <size_t N>
 void decompile_check(const uint32_t (&words)[N], const char* name, bool expect_ok,
-                     const char* must_contain = nullptr) {
+                     const char* must_contain = nullptr,
+                     IrV2OutputIntent intent = IrV2OutputIntent::Display,
+                     uint32_t expect_loss_mask = 0u) {
   hex::Arena out_arena;
   hex::Arena scratch_arena;
   out_arena.init_fixed(g_out, sizeof(g_out));
@@ -72,6 +74,7 @@ void decompile_check(const uint32_t (&words)[N], const char* name, bool expect_o
   in.base_addr = 0x2000u;
   in.name = name;
   in.name_len = std::strlen(name);
+  in.output_intent = intent;
 
   IrV2Result out{};
   const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &out);
@@ -81,7 +84,11 @@ void decompile_check(const uint32_t (&words)[N], const char* name, bool expect_o
                    name, st, out.failed_stage, out.validate.unhandled_op_count, out.validate.undeclared_ref_count, out.validate.unknown_arg_count, out.validate.void_return_value_count, out.validate.unassigned_phi_count);
     }
     assert(st == HEX_OK);
+    assert(out.validate.ok);
     assert(out.text != nullptr && out.text_len > 0u);
+    if (expect_loss_mask != 0u) {
+      assert((out.loss_flags & expect_loss_mask) == expect_loss_mask);
+    }
     assert(std::strstr(out.text, "__hex_neon_op") == nullptr);
     // Every helper is declared before its first use (C has no implicit declarations).
     if (const char* first_use = std::strstr(out.text, "__hex_a64_fp_to_int(")) {
@@ -188,8 +195,10 @@ int main() {
     const uint32_t w_call_q0[] = {kLdrQ0_X0, 0x94000040u, 0x91000400u /* add x0, x0, #1 */, kRet};
     decompile_check(w_call_q0, "q_load_vector_call", true, "hex_vec128_t");
     const uint32_t w_call_q0_ambig[] = {kLdrQ0_X0, 0x94000040u, kRet};
-    // IDA-style practical coverage: emits best-effort C instead of rejecting on ret_abi_ambiguous.
-    decompile_check(w_call_q0_ambig, "reject_q_load_vector_call_ret_ambig", true);
+    // IDA-style practical coverage: emits best-effort C while recording loss_flags on ret_abi_ambiguous.
+    decompile_check(w_call_q0_ambig, "q_load_vector_call_ret_ambig_display", true,
+                    "hex_vec128_t", IrV2OutputIntent::Display,
+                    HEX_DECOMP_LOSS_UNSUPPORTED_INSN | HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
   }
 
   std::printf("test_arm64_neon_fp_struct_ldst_native: all 16 tests passed\n");

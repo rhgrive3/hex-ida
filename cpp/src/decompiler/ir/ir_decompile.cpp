@@ -731,8 +731,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
 
   // IDA-style practical coverage: when return register bank is ambiguous
-  // between GP and FP without a prototype, emit best-effort pseudocode
-  // instead of rejecting the entire function with HEX_ERR_UNSUPPORTED.
+  // between GP and FP without a prototype, emit best-effort C and record
+  // HEX_DECOMP_LOSS_UNSUPPORTED_INSN in out->loss_flags rather than discarding
+  // the entire function with HEX_ERR_UNSUPPORTED.
 
   // Scalar FP rounding is lowered to libm calls, but return inference does not
   // yet pick an FP return when x0 also holds a constant used as an FP operand.
@@ -1465,6 +1466,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   const IrCValidateResult val = validate_ir_v2_c_output(res);
   out->validate = val;
   uint32_t loss = HEX_DECOMP_LOSS_NONE;
+  if (fn.ret_abi_ambiguous) {
+    loss |= HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+  }
   if (res.partial_call_count > 0u || res.guessed_call_count > 0u) {
     loss |= HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS;
   }

@@ -331,9 +331,10 @@ enum IrCallArgFlags : uint16_t {
 };
 
 // Store-specific extended flags share IrInst::call_arg_flags storage.
-// Keep the bit value distinct from IrCallArgFlags; mem_flags is already full.
+// Keep bit values distinct from IrCallArgFlags; mem_flags is already full.
 enum IrExtendedMemFlags : uint16_t {
-  IR_MEM_PROLOGUE_CALLEE_SAVE = 1u << 2u,  // Proven ABI prologue callee-save (Call-ABI only; not C-elidable)
+  IR_MEM_PROLOGUE_CALLEE_SAVE = 1u << 2u,         // Proven ABI prologue callee-save (Call-ABI only; not C-elidable)
+  IR_MEM_PROLOGUE_SAVE_NO_FWD_ESCAPE = 1u << 3u,  // Proven prologue callee-save unreachable by forward SP escapes (all fixed escapes >= hi, no unbounded escape; C-elidable)
 };
 
 struct IrInst {

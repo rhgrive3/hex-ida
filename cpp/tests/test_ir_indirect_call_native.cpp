@@ -339,9 +339,17 @@ static void test_unprototyped_wide128_and_fail_closed() {
     in.block_count = 1u;
     in.block_addrs = &baddr;
 
+    // Fills internal kNoVal hole with 0 placeholder and preserves trailing arg (fa1) without '?'.
     const IrCBackendResult res = run_ir_c_backend(arena, in, {});
     CHECK(res.ok);
     CHECK(res.unknown_arg_count == 0u);
+    CHECK(res.guessed_call_count > 0u);
+    CHECK(res.printed.text != nullptr && res.printed.text_len > 0u);
+    CHECK(std::strstr(res.printed.text, "?") == nullptr);
+    CHECK(std::strstr(res.printed.text, "fa1") != nullptr);
+    CHECK(std::strstr(res.printed.text, "0, fa1") != nullptr ||
+          std::strstr(res.printed.text, "0U, fa1") != nullptr ||
+          std::strstr(res.printed.text, "0ULL, fa1") != nullptr);
   }
 }
 

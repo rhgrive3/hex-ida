@@ -1466,10 +1466,16 @@ struct LoweringCtx {
              ? call_ret_plans->get(idx).call_ret_type
              : resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, true));
     const LoweredCallInfo* lc = find_lowered_call(idx);
+    const SsaCallSite* objc_site = find_call_site(call_abi, idx);
+    const bool objc_stack_unknown = objc_site && objc_site->unprototyped_stack_args_unknown;
+    // Do not emit fixed-arity ObjC sugar when stack arguments are unknown;
+    // fall through to the normal call path so guessed_call_count and
+    // HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS are recorded.
     if (!self_call && lc && lc->selector_resolved != 0u &&
         (lc->kind == CALL_KIND_OBJC_MSG_SEND ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
-         lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB)) {
+         lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB) &&
+        !objc_stack_unknown) {
       auto unknown_objc_call = [&]() {
         if (unknown_arg_count) ++*unknown_arg_count;
         return builder->make_var(hex::StringView("?", 1u), ret_ty, ins.pc, ins.block);
@@ -1480,10 +1486,9 @@ struct LoweringCtx {
           lc->expected_arg_count > kMaxObjcMsgArgs) {
         return unknown_objc_call();
       }
-      const SsaCallSite* objc_site = find_call_site(call_abi, idx);
       const bool has_objc_proto = objc_site && objc_site->has_proto;
       if (objc_site) {
-        if (objc_site->variadic_order_unknown ||
+        if (objc_site->unprototyped_stack_args_unknown || objc_site->variadic_order_unknown ||
             objc_site->variadic_extent_unknown || objc_site->variadic_arg_count != 0u ||
             (has_objc_proto &&
              (objc_site->partial || objc_site->abi.uses_x8_sret ||
@@ -1713,12 +1718,12 @@ struct LoweringCtx {
       }
       if (site->proto_inferred && guessed_call_count) ++(*guessed_call_count);
     } else {
-      if ((!site || !site->has_proto) && guessed_call_count) {
+      bool counted_guessed = false;
+      if ((!site || !site->has_proto || site->unprototyped_stack_args_unknown) &&
+          guessed_call_count) {
         ++(*guessed_call_count);
+        counted_guessed = true;
       }
-      // IDA-style practical coverage: emit best-effort guessed arguments for
-      // unprototyped calls even when stack arguments may exist, rather than
-      // discarding the entire function with HEX_ERR_UNSUPPORTED.
       auto guessed_arg = [&](uint32_t id) {
         uint32_t resolved = follow_copies(insts, inst_count, id);
         if (!self_call && resolved < inst_count && insts[resolved].reg_class == REG_CLASS_VEC &&
@@ -1755,22 +1760,51 @@ struct LoweringCtx {
       if (call_args && ins.call_arg_cnt > 0u &&
           ins.call_arg_off <= call_arg_count &&
           ins.call_arg_cnt <= call_arg_count - ins.call_arg_off) {
-        for (uint32_t k = 0u; k < ins.call_arg_cnt && argc < kMaxCArgBuf; ++k) {
-          const uint32_t aid = call_args[ins.call_arg_off + k];
-          const uint32_t resolved_aid =
-              (aid < inst_count) ? follow_copies(insts, inst_count, aid) : kNoVal;
+        auto is_missing_call_arg = [&](uint32_t cand_aid) -> bool {
+          if (cand_aid == kNoVal || cand_aid >= inst_count || insts[cand_aid].dead) return true;
+          const uint32_t resolved_aid = follow_copies(insts, inst_count, cand_aid);
+          if (resolved_aid == kNoVal || resolved_aid >= inst_count || insts[resolved_aid].dead) {
+            return true;
+          }
           const bool clobber_ok =
-              (aid < inst_count && insts[aid].op == OP_CALL_CLOBBER &&
-               (insts[aid].call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u) ||
-              (resolved_aid < inst_count && insts[resolved_aid].op == OP_CALL_CLOBBER &&
+              (insts[cand_aid].op == OP_CALL_CLOBBER &&
+               (insts[cand_aid].call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u) ||
+              (insts[resolved_aid].op == OP_CALL_CLOBBER &&
                (((insts[resolved_aid].call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u) ||
                 (materialized && materialized[resolved_aid] != 0u)));
-          if (aid == kNoVal || aid >= inst_count || insts[aid].dead ||
-              (insts[aid].op == OP_CALL_CLOBBER && !clobber_ok && !is_resolved_clobber(aid))) {
-            // IDA-style practical coverage: end the guessed argument list before an
-            // uninitialized or call-clobbered register (matching inline_srcs below)
-            // rather than emitting "?" and rejecting the whole function.
-            break;
+          if (insts[cand_aid].op == OP_CALL_CLOBBER && !clobber_ok &&
+              !is_resolved_clobber(cand_aid)) {
+            return true;
+          }
+          if (insts[resolved_aid].op == OP_CALL_CLOBBER && !clobber_ok &&
+              !is_resolved_clobber(resolved_aid)) {
+            return true;
+          }
+          return false;
+        };
+        for (uint32_t k = 0u; k < ins.call_arg_cnt && argc < kMaxCArgBuf; ++k) {
+          const uint32_t aid = call_args[ins.call_arg_off + k];
+          if (is_missing_call_arg(aid)) {
+            bool has_later_valid = false;
+            for (uint32_t m = k + 1u; m < ins.call_arg_cnt; ++m) {
+              if (!is_missing_call_arg(call_args[ins.call_arg_off + m])) {
+                has_later_valid = true;
+                break;
+              }
+            }
+            if (!has_later_valid) {
+              // Trailing uninitialized/clobbered slots: truncate the guessed list.
+              break;
+            }
+            // Preserve subsequent valid arguments by inserting a compilable placeholder
+            // and recording HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS via guessed_call_count.
+            arg_src[argc] = kNoVal;
+            arg_buf[argc++] = builder->make_const_int(0ULL, CType::u(64u), false, false, ins.pc, ins.block);
+            if (!counted_guessed && guessed_call_count) {
+              ++(*guessed_call_count);
+              counted_guessed = true;
+            }
+            continue;
           } else {
             arg_src[argc] = aid;
             arg_buf[argc++] = guessed_arg(aid);
@@ -4628,10 +4662,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   bool promote_sp = false;
   uint64_t frame_size = 0u;  // > 0: escaped frame modelled as `uint8_t stack_frame[frame_size]`
 
-  // IDA-style practical coverage: still allow proven callee-saved spill
-  // elision even when an unprototyped callee might read stack arguments,
-  // keeping pseudocode clean and preventing frame-lowering blowups.
-  const bool unresolved_saved_stack = false;
+  // A reaching store that an unknown callee may read is not a proven spill.
+  bool unresolved_saved_stack = false;
+  if (input.call_abi && input.call_abi->sites) {
+    for (uint32_t c = 0u; c < input.call_abi->count; ++c) {
+      if (input.call_abi->sites[c].unprototyped_stack_args_unknown) {
+        unresolved_saved_stack = true;
+        break;
+      }
+    }
+  }
   // A bounded, noncapturing library call can force byte-array frame lowering
   // without making every byte of that frame observable. Keep the conservative
   // union of all such ranges; unknown calls/escapes still block spill elision.
@@ -4640,7 +4680,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   int64_t bounded_lo = 0, bounded_hi = 0;
 
   auto classify_callee_spills = [&](bool frame_record_only) -> bool {
-    if (unresolved_saved_stack) return true;
     hex::ArenaScope spill_scope(scratch_arena);
     uint8_t* spill_vis = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_alloc_n);
     uint32_t* spill_q = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, inst_alloc_n);
@@ -4722,7 +4761,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             if (follow_copies(input.insts, inst_count, ui.src1) != cs_idx ||
                 (ui.mem_flags & IR_MEM_VOLATILE) != 0u ||
                 (frame_record_only && (ui.mem_flags & IR_MEM_FRAME_RECORD) == 0u &&
-                 (ui.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) == 0u)) {
+                 (ui.mem_flags & IR_MEM_CALLEE_SPILL) == 0u &&
+                 (ui.call_arg_flags & IR_MEM_PROLOGUE_SAVE_NO_FWD_ESCAPE) == 0u)) {
               only_spills = false;
               break;
             }
@@ -4991,7 +5031,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // An exposed stack address still cannot name the x29/x30 frame record
     // as a C object, so only SSA-proven frame-record stores stay elidable.
     {
-      if (!classify_callee_spills(sp_exposed)) {
+      if (!classify_callee_spills(sp_exposed || unresolved_saved_stack)) {
         res.arena_oom = true;
         res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
@@ -6961,14 +7001,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         const bool rhs_is_int = rhs && rhs->type.ptr_depth == 0u &&
             (rhs->type.kind == CTYPE_UINT || rhs->type.kind == CTYPE_INT);
         is_fp = is_fp && !rhs_is_int;
-        if (is_fp && (bytes == 4u || bytes == 8u) && rhs && rhs->type.ptr_depth == 0u &&
-            ((rhs->type.kind == CTYPE_FLOAT && rhs->type.width_bits != static_cast<uint8_t>(bytes * 8u)) ||
-             (rhs->type.kind == CTYPE_CUSTOM &&
-              (rhs->type.custom_name == hex::StringView("hex_vec64_t", 11u) ||
-               rhs->type.custom_name == hex::StringView("hex_vec128_t", 12u))))) {
-          // Storing Sn of a Dn value (or Dn of an Sn value) writes the raw lane
-          // bits (low 32 bits or zero-extended 64 bits), never a float<->double cast.
-          rhs = lctx.fp_scalar_operand(ins.src1, static_cast<uint8_t>(bytes * 8u), ins.pc, b, 0u);
+        if (is_fp && (bytes == 4u || bytes == 8u) && rhs && rhs->type.ptr_depth == 0u) {
+          const uint8_t dst_bits = static_cast<uint8_t>(bytes * 8u);
+          if (rhs->type.kind == CTYPE_FLOAT && rhs->type.width_bits != dst_bits) {
+            // Storing Sn of a Dn value (or Dn of an Sn value) writes the raw lane
+            // bits (low 32 bits or zero-extended 64 bits), never a float<->double cast.
+            rhs = lctx.bridge_scalar_fp_bits(rhs, dst_bits, ins.pc, b);
+          } else if (rhs->type.kind == CTYPE_CUSTOM &&
+                     (rhs->type.custom_name == hex::StringView("hex_vec64_t", 11u) ||
+                      rhs->type.custom_name == hex::StringView("hex_vec128_t", 12u))) {
+            const uint8_t vb =
+                (rhs->type.custom_name == hex::StringView("hex_vec64_t", 11u)) ? 64u : 128u;
+            CExpr* vbits = builder.make_bit_cast(CType::u(vb), rhs, ins.pc, b);
+            CExpr* dst_u = (vb == dst_bits) ? vbits
+                                            : lctx.required_cast(CType::u(dst_bits), vbits, ins.pc, b);
+            rhs = builder.make_bit_cast(CType::f(dst_bits), dst_u, ins.pc, b);
+          }
         }
       }
       CExpr* lhs = lctx.build_mem_lvalue(i, ins.src0, bytes, is_s, is_fp, ins.pc, b, 0u);
@@ -7103,7 +7151,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (sblocks[b].addr == 0ULL) sblocks[b].addr = term.pc;
     if ((term.op == TERM_TRAP && term.val == kNoVal) ||
         (term.op == TERM_NONE && !ret_is_void)) {
-      CExpr* unreach_call = builder.make_call(hex::StringView("__builtin_unreachable", 21u),
+      bool emit_trap = false;
+      if (term.op == TERM_NONE) {
+        IrOp last_live_op = OP_NOP;
+        for (uint32_t i = 0u; i < inst_count; ++i) {
+          const IrInst& ins = input.insts[i];
+          if (ins.dead != 0u || ins.block != b || ins.op == OP_NOP || ins.op == OP_CALL_CLOBBER) {
+            continue;
+          }
+          last_live_op = ins.op;
+        }
+        emit_trap = (last_live_op != OP_CALL && last_live_op != OP_ICALL);
+      }
+      const hex::StringView builtin_name =
+          emit_trap ? hex::StringView("__builtin_trap", 14u)
+                    : hex::StringView("__builtin_unreachable", 21u);
+      CExpr* unreach_call = builder.make_call(builtin_name,
                                               nullptr, 0u, CType::void_t(), term.pc, b);
       CStmt* unreach_stmt =
           unreach_call ? builder.make_expr_stmt(unreach_call, term.pc, b) : nullptr;
