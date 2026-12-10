@@ -77,7 +77,9 @@ class Graph:
   return self.add('branch',t,(y,n))
  def seq(self,ss,n,br=None,co=None):
   for k,*v in reversed(ss):
-   if k=='act':n=self.add('act',v[0],(n,))
+   if k=='act':
+    if v[0]==('__builtin_trap','(',')'):n=self.add('trap',v[0])
+    else:n=self.add('act',v[0],(n,))
    elif k=='return':n=self.add('return',v[0])
    elif k=='goto':n=self.add('goto',v[0])
    elif k=='label':
@@ -159,8 +161,9 @@ def parse(s):
     t=tokens(l[5:-3]);cuts=[j for j,x in top(t) if x==';']
     if len(cuts)!=2:raise Unsupported('for')
     a,b=cuts;seq.append(('for',t[:a],t[a+1:b] or ('1',),t[b+1:],block()));continue
-   if re.fullmatch(r'L_\d+:',l):seq.append(('label',l[:-1]));continue
-   if re.fullmatch(r'goto L_\d+;',l):seq.append(('goto',l[5:-1]));continue
+   label=re.fullmatch(r'(L_(?:\d+|cfg_end)):(?:\s*;)?',l)
+   if label:seq.append(('label',label.group(1)));continue
+   if re.fullmatch(r'goto L_(?:\d+|cfg_end);',l):seq.append(('goto',l[5:-1]));continue
    if l in ('break;','continue;'):seq.append((l[:-1],));continue
    if l=='return;' or l.startswith('return ') and l.endswith(';'):seq.append(('return',tokens(l[6:-1])));continue
    if not l.endswith(';') or re.match(r'^(?:'+TYPE+r')\b',l) or l.startswith(('#','//','/*')) or re.match(r'^(?:const|volatile|static|register|auto|typedef|_Atomic|enum|extern|restrict|__attribute__)\b',l):raise Unsupported('statement '+l[:80])
@@ -168,7 +171,31 @@ def parse(s):
    if any(x in ('{','}',';') for _,x in top(t)):raise Unsupported('statement delimiter')
    if len(t)>1 and re.fullmatch(r'[A-Za-z_]\w*',t[0]) and re.fullmatch(r'[A-Za-z_]\w*',t[1]):raise Unsupported('possible declaration')
    # The sole supported compound literal is an immediately read scalar bit-cast union.
-   if '{' in t and (re.search(r'&\s*\(',l) or not all(re.fullmatch(r'\(union \{ [^{};]+ from; [^{};]+ to; \}\)',m.group()) for m in re.finditer(r'\(union \{[^{}]*\}\)',l)) or l.count('{')!=2*l.count('(union {') or l.count('}).to')!=l.count('(union {')):raise Unsupported('compound literal')
+   if '{' in t:
+    # Match exact emitted union-bitcast grammar, including nested bitcasts.
+    # Every temporary is immediately read through .to; no address escapes.
+    def bitcasts(t):
+     i=0
+     types=('float','double','uint32_t','uint64_t','int32_t','int64_t','unsigned __int128','__int128','hex_vec128_t')
+     while i<len(t):
+      if t[i:i+4]==('(','(','union','{'):
+       j=i+4
+       try:
+        a=t.index('from',j);b=t.index('to',a+2)
+       except ValueError:return False
+       if ' '.join(t[j:a]) not in types or ' '.join(t[a+2:b]) not in types:return False
+       if t[a+1]!=';' or t[b+1:b+8]!=(';','}',')','{','.','from','='):return False
+       j=b+8;d=1;k=j
+       while k<len(t) and d:
+        if t[k]=='{':d+=1
+        elif t[k]=='}':d-=1
+        k+=1
+       if d or t[k:k+3]!=(')','.','to') or not bitcasts(t[j:k-1]):return False
+       i=k+3;continue
+      if t[i] in ('{','}'):return False
+      i+=1
+     return True
+    if not bitcasts(t):raise Unsupported('compound literal')
    seq.append(('act',t))
   raise Unsupported('unterminated block')
  def one_if():
@@ -229,6 +256,13 @@ def selftest():
   if (compare(fn(a),fn(b))[0]=='proved')!=expected:raise AssertionError((a,b,compare(fn(a),fn(b))))
  a,b,_=cases[-1]
  if compare(fn(a,'double a, double b'),fn(b,'double a, double b'))[0]=='proved':raise AssertionError('floating inversion')
+ # Trapping is a terminal event, even when the emitter leaves a dead tail.
+ if compare(fn('__builtin_trap();\nreturn 1;'),fn('__builtin_trap();\nreturn 2;'))[0]!='proved':raise AssertionError('trap terminal')
+ if compare(fn('__builtin_trap();'),fn('return 1;'))[0]=='proved':raise AssertionError('trap vs return')
+ if compare(fn('goto L_cfg_end;\nreturn 1;\nL_cfg_end: ;'),fn(''))[0]!='proved':raise AssertionError('fragment end label')
+ nested='a = ((union { float from; uint32_t to; }){ .from = ((union { uint32_t from; float to; }){ .from = (uint32_t)b }).to }).to;'
+ if compare(fn(nested+'\nreturn a;'),fn(nested+'\nreturn a;'))[0]!='proved':raise AssertionError('nested bitcast')
+ if compare(fn(nested+'\nreturn a;'),fn(nested.replace('(uint32_t)b','(uint32_t)a')+'\nreturn a;'))[0]=='proved':raise AssertionError('nested bitcast mutation')
  print('CFG diagnostic self-tests passed')
 if __name__=='__main__':
  if len(sys.argv)==2 and sys.argv[1]=='--self-test':selftest()

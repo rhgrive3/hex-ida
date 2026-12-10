@@ -92,6 +92,9 @@ Outcome run_cfg(const std::vector<Input>& graph, Trace& trace) {
     if (!states.emplace(block, trace.events.size()).second) return Outcome::SilentCycle;
     const Input& ins = graph[block];
     if (ins.mark) trace.events.push_back(block);
+    if (ins.taken == -2) {
+      return trace.events.size() >= kTraceLimit ? Outcome::Prefix : Outcome::Falloff;
+    }
     if (ins.taken < 0) {
       trace.events.push_back(2u * kMaxBlocks + block);
       return trace.events.size() >= kTraceLimit ? Outcome::Prefix : Outcome::Return;
@@ -316,7 +319,9 @@ struct Fixture {
         blk.stmts = &statements[i];
         blk.stmt_count = 1u;
       }
-      if (ins.taken < 0) {
+      if (ins.taken == -2) {
+        blk.term_op = TERM_NONE;
+      } else if (ins.taken < 0) {
         blk.term_op = TERM_RET;
         blk.ret_expr = arg;
       } else if (ins.untaken < 0) {
@@ -722,6 +727,35 @@ void test_grouped_cases_and_float_inversion() {
   }
 }
 
+void test_cfg_fragment_exit() {
+  // -2 is an end-of-input boundary; -1 is an actual machine return. The
+  // oracle distinguishes them and checks the entire observable event trace.
+  for (bool force_layout : {false, true}) {
+    {
+      Fixture f;
+      f.run({{1, 2, false}, {-2}, {-1}}, force_layout);
+    }
+    {
+      Fixture f;
+      f.run({{1, 2, false}, {-1}, {-2}}, force_layout);
+    }
+    {
+      Fixture f;
+      f.run({{1, 2, false, 3}, {-2}, {-1}, {-1}}, force_layout);
+    }
+    {
+      Fixture f;
+      f.run({{1, 2, false}, {0}, {-2}}, force_layout);
+    }
+    {
+      Fixture f;
+      const auto result = f.run({{-2}}, force_layout);
+      CHECK(result.num_goto == 0u);
+      CHECK(!f.contains(result, "L_cfg_end"));
+    }
+  }
+}
+
 void test_generated_graphs() {
   std::mt19937 random(623231u);
   for (uint32_t i = 0u; i < 4096u; ++i) {
@@ -750,6 +784,7 @@ int main() {
   test_dominance_with_nonreturning_arm();
   test_large_independent_loops();
   test_grouped_cases_and_float_inversion();
+  test_cfg_fragment_exit();
   test_generated_graphs();
   std::puts("test_ir_structure_equivalence_native: ALL PASS");
 }

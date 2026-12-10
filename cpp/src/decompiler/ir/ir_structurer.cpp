@@ -243,6 +243,11 @@ class CfgStructurer {
       return emit_goto_fallback(STRUCT_DEGRADE_WORK_BUDGET, layout_depth_fits());
     }
 
+    if (!finish_cfg_exit(root_stmts)) {
+      res.ok = false;
+      res.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
+      return res;
+    }
     CStmt* root = builder_.make_block(root_stmts.data(),
                                       static_cast<uint32_t>(root_stmts.size()),
                                       cfg_.blocks[cfg_.entry_block].addr,
@@ -653,8 +658,31 @@ class CfgStructurer {
     return true;
   }
 
+  // TERM_NONE is the end of the supplied machine-code region, not proof of
+  // a return or trap. Reordering blocks must not invent a fallthrough into
+  // another reachable block. A function-scope end label models that boundary
+  // without manufacturing a return value or asserting that a call is noreturn.
+  bool finish_cfg_exit(hex::Vec<CStmt*>& out) {
+    if (!cfg_exit_jumps_) return true;
+    const CStmt* last = out.empty() ? nullptr : out.back();
+    if (last && last->kind == CSTMT_GOTO && last->text == "L_cfg_end") {
+      // Keep ordinary single-path fragment endings byte-identical.
+      out.pop_back();
+      --cfg_exit_jumps_;
+      --stats_.num_goto;
+    }
+    if (!cfg_exit_jumps_) return true;
+    CStmt* label = builder_.make_label("L_cfg_end");
+    return label && out.push_back(label);
+  }
+
   bool emit_block_return_if_needed(const StructurerBlock& blk, hex::Vec<CStmt*>& out) {
-    if (blk.term_op == TERM_RET) {
+    if (blk.term_op == TERM_NONE) {
+      CStmt* jump = builder_.make_goto("L_cfg_end", effective_term_addr(blk), blk.id);
+      if (!jump || !out.push_back(jump)) return false;
+      ++cfg_exit_jumps_;
+      ++stats_.num_goto;
+    } else if (blk.term_op == TERM_RET) {
       bool already_ret = false;
       if (blk.stmt_count > 0u && blk.stmts && blk.stmts[blk.stmt_count - 1u]) {
         already_ret = (blk.stmts[blk.stmt_count - 1u]->kind == CSTMT_RETURN);
@@ -1538,6 +1566,7 @@ class CfgStructurer {
     max_emitted_stmts_ = UINT32_MAX;
     max_region_bytes_ = 0u;
     stats_ = {};
+    cfg_exit_jumps_ = 0u;
     // Region rollback may have invalidated the temporary index.
     switch_group_by_target_ = nullptr;
     StructurerResult failure{};
@@ -1593,7 +1622,7 @@ class CfgStructurer {
     }
 
     hex::Vec<CStmt*> out(arena_);
-    if (!emit_layout_scope(root_scope, 0u, layout, scopes, out)) return failure;
+    if (!emit_layout_scope(root_scope, 0u, layout, scopes, out) || !finish_cfg_exit(out)) return failure;
     const StructurerBlock& entry = cfg_.blocks[cfg_.entry_block];
     stats_.root_block = builder_.make_block(out.data(), static_cast<uint32_t>(out.size()), entry.addr, entry.id);
     if (!stats_.root_block || builder_.oom()) return failure;
@@ -1631,6 +1660,7 @@ class CfgStructurer {
 
   uint32_t work_steps_ = 0u;
   uint32_t emitted_stmts_ = 0u;
+  uint32_t cfg_exit_jumps_ = 0u;
   uint32_t max_emitted_stmts_ = 65536u;
   size_t region_mark_ = 0u;
   size_t max_region_bytes_ = 0u;
