@@ -1990,8 +1990,16 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   bool has_saved_stack_store = false;
   bool has_any_sp_store = false;
   bool has_caller_stack_arg_copy = false;
+  bool has_any_self_call = false;
+  bool has_any_tailcall = false;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
+    if (!ins.dead) {
+      if (ins.op == OP_TAILCALL) has_any_tailcall = true;
+      if (ins.op == OP_CALL && fn.base_addr != 0ULL && ins.imm == fn.base_addr) {
+        has_any_self_call = true;
+      }
+    }
     if (ins.op == OP_MEM_STORE && !ins.dead && scratch.sp_table.is_derived(ins.src0)) {
       has_any_sp_store = true;
     }
@@ -2007,6 +2015,99 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         if (scratch.saved_store_slots) {
           scratch.saved_store_slots[i] = saved_value_reg_slot(fn, ins, scratch.ms);
         }
+      }
+    }
+  }
+
+  // PR #10016 (PR10016-SELF-STACK-ARGS): For a direct self-recursive call
+  // (`bl fn.base_addr`), the callee's complete machine code is `fn` itself.
+  // If `fn` has no tail calls (which could forward caller stack args), no
+  // memory access at or above `entry_sp` (or at an unknown SP offset), and no
+  // SP-derived pointer at `offset >= 0` or unknown offset escaping to memory,
+  // calls, or return (which excludes Darwin `va_start` = `entry_sp + 0`), then
+  // `fn` provably reads zero outgoing stack arguments.
+  // Regression: test_ir_ssa_call_abi_native::test_self_recursive_stack_args_proof.
+  bool self_reads_no_caller_stack_args =
+      has_any_self_call && !has_any_tailcall && fn.base_addr != 0ULL &&
+      scratch.sp_table.entry_sp_id != kNoVal;
+  if (self_reads_no_caller_stack_args) {
+    auto unsafe_sp_ptr = [&](uint32_t v) -> bool {
+      if (v == kNoVal || v >= fn.num_insts) return false;
+      return scratch.sp_table.is_derived(v);
+    };
+    for (uint32_t i = 0u; i < fn.num_insts && self_reads_no_caller_stack_args; ++i) {
+      const IrInst& ins = fn.insts[i];
+      if (ins.dead) continue;
+      if (fn.cfg.reachable_mask && ins.block < fn.num_blocks && !fn.cfg.reachable_mask[ins.block]) {
+        continue;
+      }
+      const bool is_mem_op =
+          ins.op == OP_MEM_LOAD || ins.op == OP_LOAD || ins.op == OP_ATOMIC_LOAD ||
+          ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE ||
+          ins.op == OP_ATOMIC_RMW || ins.op == OP_ATOMIC_CAS ||
+          (ins.op == OP_NEON_INTRINSIC &&
+           (ins.subop == 0xFDu || ins.subop == 0xFEu ||
+            ins.subop == IR_NEON_LD1R || ins.subop == IR_NEON_LD_LANE ||
+            ins.subop == IR_NEON_ST_LANE || ins.subop == IR_NEON_LD_STRUCT_LANE ||
+            ins.subop == IR_NEON_ST_STRUCT_REG));
+      if (is_mem_op && scratch.sp_table.is_derived(ins.src0)) {
+        if (!scratch.sp_table.has_offset(ins.src0)) {
+          self_reads_no_caller_stack_args = false;
+          break;
+        }
+        int64_t lo = scratch.sp_table.offset_of(ins.src0);
+        if ((ins.op == OP_ATOMIC_LOAD || ins.op == OP_ATOMIC_STORE) && ins.src1 != kNoVal) {
+          if (__builtin_add_overflow(lo, static_cast<int64_t>(ins.imm), &lo)) {
+            self_reads_no_caller_stack_args = false;
+            break;
+          }
+        }
+        const uint32_t mbytes = ins.mem_bytes ? static_cast<uint32_t>(ins.mem_bytes) : 16u;
+        int64_t hi = 0LL;
+        if (__builtin_add_overflow(lo, static_cast<int64_t>(mbytes), &hi) || hi > 0LL) {
+          self_reads_no_caller_stack_args = false;
+          break;
+        }
+      }
+      if (ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE ||
+          ins.op == OP_ATOMIC_RMW || ins.op == OP_ATOMIC_CAS) {
+        if (unsafe_sp_ptr(ins.src1) ||
+            ((ins.op == OP_ATOMIC_STORE || ins.op == OP_ATOMIC_CAS) && unsafe_sp_ptr(ins.src2))) {
+          self_reads_no_caller_stack_args = false;
+          break;
+        }
+      } else if (ins.op == OP_CALL || ins.op == OP_ICALL) {
+        if (unsafe_sp_ptr(ins.src0) || unsafe_sp_ptr(ins.src1) || unsafe_sp_ptr(ins.src2)) {
+          self_reads_no_caller_stack_args = false;
+          break;
+        }
+        if (fn.call_args && ins.call_arg_cnt > 0u &&
+            ins.call_arg_off <= fn.num_call_args &&
+            ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+          for (uint32_t a = 0u; a < ins.call_arg_cnt; ++a) {
+            if (unsafe_sp_ptr(fn.call_args[ins.call_arg_off + a])) {
+              self_reads_no_caller_stack_args = false;
+              break;
+            }
+          }
+        }
+        const SsaCallRegSnapshot* csnap =
+            scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
+        if (csnap) {
+          for (uint32_t r = 0u; r < 9u && r < kCallSnapGpRegs; ++r) {
+            if (unsafe_sp_ptr(csnap->gp[r])) {
+              self_reads_no_caller_stack_args = false;
+              break;
+            }
+          }
+        }
+      }
+    }
+    for (uint32_t b = 0u; b < fn.num_blocks && self_reads_no_caller_stack_args; ++b) {
+      if (fn.cfg.reachable_mask && !fn.cfg.reachable_mask[b]) continue;
+      if (fn.terms[b].op == TERM_RET && unsafe_sp_ptr(fn.terms[b].val)) {
+        self_reads_no_caller_stack_args = false;
+        break;
       }
     }
   }
@@ -2150,7 +2251,12 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // cannot exist unless a register bank can overflow (check_all_stores).
       // Gate has_saved_stack_store under check_all_stores so callee-saved spills
       // cannot trigger unknown stack arguments when bank overflow is impossible.
+      // For a direct self-recursive call where fn provably never reads or escapes
+      // [entry_sp + 0..), no outgoing stack arguments exist under any ABI.
+      const bool proven_zero_stack_self_call =
+          self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr;
       s.unprototyped_stack_args_unknown =
+          !proven_zero_stack_self_call &&
           (((has_saved_stack_store || has_stack_store) && check_all_stores) ||
            darwin_cold_has_sp_store) &&
           unknown_stack_args_may_read_store(fn, i, snap, check_all_stores,

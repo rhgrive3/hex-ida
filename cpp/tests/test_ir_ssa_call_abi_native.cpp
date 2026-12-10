@@ -6712,7 +6712,92 @@ static void test_swift_moved_param_x0_is_written() {
   }
 }
 
+static void test_self_recursive_stack_args_proof() {
+  // Positive (AAPCS64 & DARWIN_ARM64): direct self-recursive function storing
+  // an unreloaded local at [sp, #0] while never accessing [entry_sp + 0..).
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        0xB40000A0u,                        // 3: cbz x0, +20 (-> 8: epilogue)
+        enc_str_x_sp(0u, 0u),               // 4: str x0, [sp, #0] (local, not reloaded)
+        0xD1000400u,                        // 5: sub x0, x0, #1
+        enc_bl(-6),                         // 6: bl self (word 6 - 6 = word 0 = kBase)
+        0x91000400u,                        // 7: add x0, x0, #1
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 8: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 9: add sp, sp, #32
+        enc_ret(),                          // 10: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t s_out[2u * 1024u * 1024u];
+      static uint8_t s_scr[4u * 1024u * 1024u];
+      out_arena.init_fixed(s_out, sizeof(s_out));
+      scratch_arena.init_fixed(s_scr, sizeof(s_scr));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.name = "self_rec_no_stack_args";
+      in.name_len = 22u;
+      in.abi_variant = variant;
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    }
+  }
+  // Negative 1 (MUST FAIL CLOSED): self-recursive function reads [entry_sp, #0]
+  // (at [sp, #32] after sub sp, #32) -> callee DOES read stack arguments!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_ldr_x_sp(8u, 32u),              // 3: ldr x8, [sp, #32] (entry_sp + 0!)
+        0xB40000A0u,                        // 4: cbz x0, +20 (-> 9)
+        enc_str_x_sp(8u, 0u),               // 5: str x8, [sp, #0] (outgoing stack arg!)
+        0xD1000400u,                        // 6: sub x0, x0, #1
+        enc_bl(-7),                         // 7: bl self (word 7 - 7 = word 0 = kBase)
+        0x8B080000u,                        // 8: add x0, x0, x8
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 9: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 10: add sp, sp, #32
+        enc_ret(),                          // 11: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+  // Negative 2 (MUST FAIL CLOSED): Darwin self-recursive variadic function
+  // escapes entry_sp + 0 (`add x8, sp, #32; str x8, [sp, #8]` = va_start).
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_add_x_sp(8u, 32u),              // 3: add x8, sp, #32 (entry_sp + 0 = va_list!)
+        enc_str_x_sp(8u, 8u),               // 4: str x8, [sp, #8]
+        0xB40000A0u,                        // 5: cbz x0, +20 (-> 10)
+        enc_str_x_sp(0u, 0u),               // 6: str x0, [sp, #0]
+        0xD1000400u,                        // 7: sub x0, x0, #1
+        enc_bl(-8),                         // 8: bl self (word 8 - 8 = word 0 = kBase)
+        0x91000400u,                        // 9: add x0, x0, #1
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 10: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 11: add sp, sp, #32
+        enc_ret(),                          // 12: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+}
+
 int main() {
+  test_self_recursive_stack_args_proof();
   test_swift_moved_param_x0_is_written();
   test_self_loop_fp_accumulator_is_hfa_piece();
   test_scalar_neon_fp_arg_keeps_forward_ambiguous();
