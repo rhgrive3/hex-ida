@@ -25,6 +25,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { compilerCommand } from '../../ci/compiler-cache.mjs';
+import { createLocalQualityCache, executableDigest, bytesDigest, writeCacheBestEffort } from '../../ci/local-quality-cache.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -37,6 +39,29 @@ export const CLANG_CORPUS_ARGS = [
   '-Wno-implicit-function-declaration',
   '-',
 ];
+const NATIVE_LANGUAGE_FLAGS = ['-std=c++20', '-O2'];
+const nativeBuildFlags = root => [...NATIVE_LANGUAGE_FLAGS, `-I${path.join(root, 'cpp/include')}`, `-I${path.join(root, 'cpp/src')}`];
+
+export function qualityToolchainContract({ clangBin, cxx, runClang, clangTimeoutMs, chunkSize, chunkTimeoutMs }) {
+  // A report describes the actual compiler commands and the normalized build
+  // contract. It is not a proof of immutable headers or a reusable receipt.
+  const compileFlags = nativeBuildFlags('<repo>');
+  const compiler = command => ({ command, sha256: executableDigest(command) });
+  return {
+    schema: 'hex-quality-toolchain-v1',
+    nativeCompiler: compiler(cxx),
+    syntaxCompiler: runClang ? compiler(clangBin) : null,
+    nativeCompileFlags: compileFlags,
+    nativeLinkFlags: compileFlags,
+    nativeBuildMode: process.env.HEX_CI_CCACHE === '1' && process.env.HEX_CI_SPLIT_NATIVE === '1' ? 'split-objects' : 'single-command',
+    clangArgs: [...CLANG_CORPUS_ARGS],
+    clangPrelude: CLANG_CORPUS_PRELUDE,
+    clangTimeoutMs, chunkSize, chunkTimeoutMs,
+    platform: process.platform,
+    arch: process.arch,
+  };
+}
+
 export const DEFAULT_NATIVE_CHUNK_SIZE = 250;
 export const DEFAULT_NATIVE_CHUNK_TIMEOUT_MS = 120_000;
 export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
@@ -1107,17 +1132,32 @@ export function compileNativeRunner({
   const sources = collectCppSources(cppSrcDir).sort();
   fs.mkdirSync(path.dirname(outBin), { recursive: true });
   const tmpBin = `${outBin}.tmp.${process.pid}`;
+  const compileFlags = nativeBuildFlags(repoRoot);
   const args = [
-    '-std=c++20',
-    '-O2',
-    `-I${path.join(repoRoot, 'cpp/include')}`,
-    `-I${cppSrcDir}`,
+    ...compileFlags,
     runnerSrc,
     ...sources,
     '-o',
     tmpBin,
   ];
-  const r = spawnSync(cxx, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  const run = (command,argv,env=process.env) => spawnSync(command,argv,{encoding:'utf8',maxBuffer:16*1024*1024,env});
+  let r;
+  if (process.env.HEX_CI_CCACHE === '1' && process.env.HEX_CI_SPLIT_NATIVE === '1') {
+    const objectDir=fs.mkdtempSync(path.join(path.dirname(outBin),'quality-objects-'));
+    try{
+      const flags=compileFlags;
+      const objects=[runnerSrc,...sources].map((source,index)=>{
+        const obj=path.join(objectDir,index+'.o');
+        const invocation=compilerCommand(cxx,[...flags,'-c',source,'-o',obj]);
+        const result=run(invocation.command,invocation.args,invocation.env);
+        if(result.error||result.status!==0)throw Error('Native object compile failed: '+(result.stderr||result.error?.message||result.status));
+        return obj;
+      });
+      r=run(cxx,[...flags,...objects,'-o',tmpBin]);
+    }finally{fs.rmSync(objectDir,{recursive:true,force:true});}
+  }else{
+    r=run(cxx,args);
+  }
   if (r.error || r.status !== 0) {
     fs.rmSync(tmpBin, { force: true });
     throw new Error(`Native runner compile failed (exit ${r.status}): ${r.stderr || r.error?.message || ''}`);
@@ -1126,16 +1166,25 @@ export function compileNativeRunner({
   return outBin;
 }
 
+const isNativeInt32 = v => Number.isInteger(v) && v >= -2147483648 && v <= 2147483647;
+const isNativeRecord = rec => rec !== null && typeof rec === 'object' &&
+  Number.isSafeInteger(rec.idx) && isNativeInt32(rec.status) && isNativeInt32(rec.tier) && typeof rec.text === 'string';
+
 export function runNativeCorpus({
   corpus,
   nativeBin,
   chunkSize = DEFAULT_NATIVE_CHUNK_SIZE,
   chunkTimeoutMs = DEFAULT_NATIVE_CHUNK_TIMEOUT_MS,
+  localCache = null,
+  spawnNative = spawnSync,
 }) {
   const fns = corpus.functions || [];
   const byIdx = new Map();
   if (fns.length === 0) return byIdx;
+  const allIds=fns.map((fn,i)=>fn.idx??i);
+  if(!allIds.every(Number.isSafeInteger)||new Set(allIds).size!==allIds.length)throw Error('invalid or duplicate corpus function index');
 
+  const binaryDigest=localCache?executableDigest(nativeBin):null;
   const effectiveChunkSize = Math.max(1, Math.floor(Number(chunkSize) || DEFAULT_NATIVE_CHUNK_SIZE));
   for (let offset = 0, chunkIdx = 0; offset < fns.length; offset += effectiveChunkSize, chunkIdx++) {
     const slice = fns.slice(offset, offset + effectiveChunkSize);
@@ -1154,27 +1203,47 @@ export function runNativeCorpus({
       tsvLines[i] = `${idx}\t${base}\t${name}\t${hex}`;
     }
     const input = `${tsvLines.join('\n')}\n`;
-    const r = spawnSync(nativeBin, [], {
-      input,
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-      timeout: chunkTimeoutMs,
-    });
-    if (r.error || (r.signal !== null && r.signal !== undefined) || r.status !== 0) {
-      const detail = r.error?.code === 'ETIMEDOUT'
-        ? `timed out after ${chunkTimeoutMs}ms`
-        : r.signal
-          ? `terminated by signal ${r.signal}`
-          : `exit ${r.status}: ${r.stderr || r.error?.message || ''}`;
-      throw new Error(
-        `Native runner failed on chunk ${chunkIdx} (items ${startPos}..${endPos}, idx ${firstFnIdx}..${lastFnIdx}): ${detail}`,
-      );
+    const expectedIds=allIds.slice(offset,offset+slice.length);
+    const parseRecords=stdout=>{
+      const expected=new Set(expectedIds),records=[];
+      for(const line of stdout.split('\n')){
+        if(!line.trim())continue;
+        const rec=JSON.parse(line);
+        if(!isNativeRecord(rec)||!expected.delete(rec.idx))throw Error('unexpected, duplicate or malformed native result in chunk '+chunkIdx);
+        records.push(rec);
+      }
+      if(expected.size)throw Error('missing native results in chunk '+chunkIdx);
+      return records;
+    };
+    const key=localCache?.key('native-chunk',{binaryDigest,inputDigest:bytesDigest(input),chunkTimeoutMs,expectedIds});
+    const cached=key?localCache.read(key,stdout=>{parseRecords(stdout);return true;}):null;
+    let records;
+    if(cached!==null){
+      records=parseRecords(cached);
+    }else{
+      const r = spawnNative(nativeBin, [], {
+        input,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: chunkTimeoutMs,
+        killSignal: 'SIGKILL', // A runner that ignores SIGTERM must not outlive the chunk deadline.
+      });
+      if (r.error || (r.signal !== null && r.signal !== undefined) || r.status !== 0) {
+        const detail = r.error?.code === 'ETIMEDOUT'
+          ? `timed out after ${chunkTimeoutMs}ms`
+          : r.error
+            ? `could not start runner (${r.error.code || 'unknown error'}): ${r.error.message}`
+            : r.signal
+              ? `terminated by signal ${r.signal}`
+              : `exit ${r.status}: ${r.stderr || ''}`;
+        throw new Error(
+          `Native runner failed on chunk ${chunkIdx} (items ${startPos}..${endPos}, idx ${firstFnIdx}..${lastFnIdx}): ${detail}`,
+        );
+      }
+      records=parseRecords(r.stdout);
+      if(key)writeCacheBestEffort(localCache,key,r.stdout);
     }
-    for (const line of r.stdout.split('\n')) {
-      if (!line.trim()) continue;
-      const rec = JSON.parse(line);
-      byIdx.set(rec.idx, rec);
-    }
+    for(const rec of records)byIdx.set(rec.idx,rec);
   }
   return byIdx;
 }
@@ -1258,11 +1327,14 @@ export async function measureCorpus({
   repoRoot = DEFAULT_ROOT,
   runClang = true,
   clangBin = 'clang',
+  cxx = 'clang++',
   clangTimeoutMs = DEFAULT_CLANG_TIMEOUT_MS,
   chunkSize = DEFAULT_NATIVE_CHUNK_SIZE,
   chunkTimeoutMs = DEFAULT_NATIVE_CHUNK_TIMEOUT_MS,
   concurrency = Math.max(1, Math.min(8, os.cpus().length || 4)),
   commitSha = null,
+  includeFunctionEvidence = false,
+  functionOutputPath = null,
 } = {}) {
   let loadedCorpus = corpus;
   let computedCorpusSha256 = null;
@@ -1276,6 +1348,11 @@ export async function measureCorpus({
     computedCorpusSha256 = crypto.createHash('sha256').update(`${JSON.stringify(loadedCorpus)}\n`).digest('hex');
   }
   const fns = loadedCorpus.functions || [];
+  const toolchainContract = process.env.HEX_CI_QUALITY_PROVENANCE === '1'
+    ? qualityToolchainContract({clangBin,cxx,runClang,clangTimeoutMs,chunkSize,chunkTimeoutMs}) : null;
+  const localCache=process.env.HEX_CI_QUALITY_CACHE_DIR?createLocalQualityCache({
+    root:process.env.HEX_CI_QUALITY_CACHE_DIR,scope:process.env.HEX_CI_QUALITY_CACHE_SCOPE,
+  }):null;
 
   let resultsByIdx = nativeResults;
   if (!resultsByIdx) {
@@ -1283,6 +1360,7 @@ export async function measureCorpus({
     if (!binPath || !fs.existsSync(binPath)) {
       binPath = compileNativeRunner({
         repoRoot,
+        cxx,
         outBin: binPath || path.join(repoRoot, 'tools/decompiler/quality/native-decompile-runner'),
       });
     }
@@ -1291,6 +1369,7 @@ export async function measureCorpus({
       nativeBin: binPath,
       chunkSize,
       chunkTimeoutMs,
+      localCache,
     });
   }
 
@@ -1299,6 +1378,9 @@ export async function measureCorpus({
   const clangJobs = [];
   const functionMetrics = {};
   const functionDiagnostics = {};
+  const functionEvidence = includeFunctionEvidence ? new Map() : null;
+  const functionOutputs = functionOutputPath ? Object.create(null) : null;
+  if(functionEvidence && resultsByIdx.size!==fns.length)throw Error('incomplete native function evidence');
 
   for (let i = 0; i < fns.length; i++) {
     const fn = fns[i];
@@ -1308,6 +1390,11 @@ export async function measureCorpus({
     const sAcc = stratumAccs.get(stratum);
 
     const rec = resultsByIdx.get(idx) || { idx, status: -1, text: '' };
+    if(functionEvidence){
+      if(!Number.isSafeInteger(idx)||functionEvidence.has(idx)||!resultsByIdx.has(idx)||rec.idx!==idx||!isNativeRecord(rec))throw Error('invalid native function evidence for '+idx);
+      functionEvidence.set(idx,{idx,status:rec.status,tier:rec.tier,textSha256:crypto.createHash('sha256').update(rec.text,'utf8').digest('hex'),clang:null});
+    }
+    if (functionOutputs && rec.status === 0) functionOutputs[String(idx)] = rec.text;
     const statusKey = String(rec.status);
     const diagnostic = { status: rec.status, tier: rec.tier ?? null, bytes: 0, lines: 0, gotos: 0, casts: 0, uniqueStatements: 0, uniqueConditions: 0, uniqueStatementBytes: 0, uniqueCalls: 0, uniqueMemStores: 0, uniqueReturns: 0, clang: null, sha256: null };
     functionDiagnostics[String(idx)] = diagnostic;
@@ -1372,12 +1459,17 @@ export async function measureCorpus({
       sAcc.totalUniqueReturns += m.uniqueReturns;
 
       if (runClang) {
-        clangJobs.push({ stratum, text, diagnostic });
+        clangJobs.push({ idx, stratum, text, diagnostic });
       }
     }
   }
 
   if (runClang && clangJobs.length > 0) {
+    // Even the fixed stdint prelude resolves mutable compiler/system headers.
+    // Executable identity and environment strings do not bind their bytes.
+    // Always run Clang; neither disk nor process-local memo can certify syntax
+    // until a complete, immutable dependency closure is established.
+    const clangEval = text => checkClangSyntaxCAsync(text, {clangBin, timeoutMs:clangTimeoutMs});
     let cursor = 0;
     const workerCount = Math.max(1, Math.min(concurrency, clangJobs.length));
     const workers = Array.from({ length: workerCount }, async () => {
@@ -1385,7 +1477,8 @@ export async function measureCorpus({
         const jobIdx = cursor++;
         if (jobIdx >= clangJobs.length) break;
         const job = clangJobs[jobIdx];
-        const res = await checkClangSyntaxCAsync(job.text, { clangBin, timeoutMs: clangTimeoutMs });
+        const res = await clangEval(job.text);
+        if(functionEvidence)functionEvidence.get(job.idx).clang={ok:res.ok,errorKind:res.ok?null:(res.errorKind||'other_error')};
         job.diagnostic.clang = res.ok ? 'pass' : (res.errorKind || 'other_error');
         const sAcc = stratumAccs.get(job.stratum);
         overallAcc.clangCheckedCount++;
@@ -1403,15 +1496,18 @@ export async function measureCorpus({
     await Promise.all(workers);
   }
 
+  if(localCache)console.error('[quality local cache] '+JSON.stringify(localCache.stats()));
   const byStratum = {};
   for (const [sid, acc] of stratumAccs.entries()) {
     byStratum[sid] = finalizeAccumulator(acc, runClang);
   }
   const overall = finalizeAccumulator(overallAcc, runClang);
+  if (functionOutputs) writeJsonAtomic(functionOutputPath, functionOutputs);
 
   return {
     schemaVersion: 1,
     measurementVersion: CORPUS_MEASUREMENT_VERSION,
+    ...(toolchainContract ? {toolchainContract} : {}),
     commitSha,
     corpusVersion: loadedCorpus.version || 'v1',
     corpusSha256: computedCorpusSha256,
@@ -1421,6 +1517,7 @@ export async function measureCorpus({
     byStratum,
     functionMetrics,
     functionDiagnostics,
+    ...(functionEvidence ? {functionEvidence:[...functionEvidence.values()]} : {}),
     errorKinds: overall.errorKinds,
   };
 }
@@ -1622,7 +1719,79 @@ export function verifyTotalBytesDeduplication(current, baseline) {
   };
 }
 
-export function compareCorpusReports(current, baseline) {
+// Compare exact function identities: aggregate gains must never hide lost successes.
+export function compareFunctionEvidence(current, baseline, required = false) {
+  const regressions = [], changes = [];
+  if (!required && current.functionEvidence === undefined && baseline.functionEvidence === undefined) {
+    return { regressions, changes };
+  }
+  function read(report, side) {
+    const rows = report.functionEvidence;
+    const counts = report.overall;
+    const map = new Map(), statuses = new Map();
+    let checked = 0, passed = 0, success = 0;
+    const invalid = reason => {
+      regressions.push({metric: 'functionEvidence', side, reason});
+      return null;
+    };
+    if (!Array.isArray(rows) || !Number.isSafeInteger(report.totalFunctions) ||
+        report.totalFunctions <= 0 || rows.length !== report.totalFunctions ||
+        counts?.total !== rows.length) return invalid('missing or incomplete function evidence');
+    for (const row of rows) {
+      if (!row || !Number.isSafeInteger(row.idx) || row.idx < 0 || map.has(row.idx) ||
+          !Number.isInteger(row.status) || !Number.isInteger(row.tier) ||
+          typeof row.textSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(row.textSha256)) {
+        return invalid('malformed or duplicate function evidence');
+      }
+      if (row.clang !== null && (row.status !== 0 || typeof row.clang?.ok !== 'boolean' ||
+          (row.clang.ok ? row.clang.errorKind !== null : typeof row.clang.errorKind !== 'string' || !row.clang.errorKind))) {
+        return invalid('invalid Clang evidence at ' + row.idx);
+      }
+      map.set(row.idx, row);
+      statuses.set(String(row.status), (statuses.get(String(row.status)) || 0) + 1);
+      if (row.status === 0) success++;
+      if (row.clang !== null) { checked++; if (row.clang.ok) passed++; }
+    }
+    if (counts.successCount !== success || counts.clangCheckedCount !== checked ||
+        counts.clangPassCount !== passed || (checked !== 0 && checked !== success) ||
+        !counts.statusCounts || Object.keys(counts.statusCounts).some(k => (statuses.get(k) || 0) !== counts.statusCounts[k]) ||
+        [...statuses].some(([k, n]) => counts.statusCounts[k] !== n)) {
+      return invalid('function evidence does not reconcile with aggregate counts');
+    }
+    if (report.clangCommand && checked !== success) return invalid('missing Clang checks');
+    if (report.functionMetrics && (Object.keys(report.functionMetrics).length !== success ||
+        [...map.values()].some(row => Object.hasOwn(report.functionMetrics, String(row.idx)) !== (row.status === 0)))) {
+      return invalid('function evidence does not reconcile with successful function IDs');
+    }
+    return map;
+  }
+  const before = read(baseline, 'baseline'), after = read(current, 'current');
+  if (!before || !after) return { regressions, changes };
+  if (before.size !== after.size || [...before.keys()].some(idx => !after.has(idx))) {
+    regressions.push({metric: 'functionEvidence', reason: 'different function ID sets'});
+    return { regressions, changes };
+  }
+  if (Boolean(baseline.clangCommand) !== Boolean(current.clangCommand)) {
+    regressions.push({metric: 'functionEvidence', reason: 'different Clang measurement modes'});
+  }
+  for (const idx of [...before.keys()].sort((a,b) => a-b)) {
+    const b = before.get(idx), c = after.get(idx);
+    const textChanged = b.textSha256 !== c.textSha256;
+    const clangChanged = b.clang?.ok !== c.clang?.ok || b.clang?.errorKind !== c.clang?.errorKind;
+    if (b.status !== c.status || b.tier !== c.tier || textChanged || clangChanged) {
+      changes.push({idx, baseline: b, current: c, textChanged});
+    }
+    if (b.status === 0 && c.status !== 0) {
+      regressions.push({metric: 'functionStatus', idx, baseline: b.status, current: c.status});
+    }
+    if (b.clang?.ok === true && c.clang?.ok !== true) {
+      regressions.push({metric: 'functionClang', idx, baseline: b.clang, current: c.clang});
+    }
+  }
+  return { regressions, changes };
+}
+
+export function compareCorpusReports(current, baseline, { requireFunctionEvidence = false } = {}) {
   const cur = current?.overall;
   const base = baseline?.overall;
   if (!cur || !base) {
@@ -1638,6 +1807,21 @@ export function compareCorpusReports(current, baseline) {
       current: current?.measurementVersion ?? null,
       reason: 'different metric extraction contracts; remeasure the baseline',
     });
+  }
+
+  // Production comparisons require a matching, explicitly recorded compiler
+  // contract. Legacy/offline callers with neither contract retain their API.
+  if (process.env.HEX_CI_QUALITY_PROVENANCE === '1' || current?.toolchainContract || baseline?.toolchainContract) {
+    if (!current?.toolchainContract || !baseline?.toolchainContract ||
+        current.toolchainContract.schema !== 'hex-quality-toolchain-v1' ||
+        JSON.stringify(current.toolchainContract) !== JSON.stringify(baseline.toolchainContract)) {
+      regressions.push({
+        metric: 'toolchainContract',
+        baseline: baseline?.toolchainContract ?? null,
+        current: current?.toolchainContract ?? null,
+        reason: 'missing or different compiler/build contract; remeasure both sides',
+      });
+    }
   }
 
   // 1. Corpus SHA-256 identity check
@@ -1845,10 +2029,13 @@ export function compareCorpusReports(current, baseline) {
     }
   }
 
+  const functionComparison = compareFunctionEvidence(current, baseline, requireFunctionEvidence);
+  regressions.push(...functionComparison.regressions);
   return {
     ok: regressions.length === 0,
     qualityMode,
     ...(totalBytesDeduplication ? { totalBytesDeduplication } : {}),
+    functionChanges: functionComparison.changes,
     regressions,
     deltas: {
       successRate: Number((cur.successRate - base.successRate).toFixed(6)),
@@ -1904,10 +2091,17 @@ function parseCliArgs(argv) {
     chunkSize: undefined,
     chunkTimeoutMs: undefined,
     commitSha: null,
+    includeFunctionEvidence: false,
+    functionOutputPath: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--clang') opts.runClang = true;
+    if (a === '--function-evidence') opts.includeFunctionEvidence = true;
+    else if (a === '--function-output') {
+      opts.includeFunctionEvidence = true;
+      opts.functionOutputPath = path.resolve(argv[++i]);
+    }
+    else if (a === '--clang') opts.runClang = true;
     else if (a === '--no-clang') opts.noClang = true;
     else if (a === '--corpus') opts.corpusPath = path.resolve(argv[++i]);
     else if (a === '--native-bin') opts.nativeBin = path.resolve(argv[++i]);
@@ -1924,6 +2118,16 @@ function parseCliArgs(argv) {
   return opts;
 }
 
+// CC is the generic C compiler used by builds, not the syntax oracle.
+export function selectQualityClang(env = process.env) {
+  const clang = env.HEX_QUALITY_CLANG || 'clang';
+  const probe = spawnSync(clang, ['--version'], {encoding:'utf8',timeout:10000});
+  if (probe.error || probe.status !== 0 || !/\bclang version\s+\d+/i.test(probe.stdout || '')) {
+    throw new Error('G-RECOMPILE requires a Clang syntax oracle: ' + clang);
+  }
+  return clang;
+}
+
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const opts = parseCliArgs(process.argv.slice(2));
@@ -1938,17 +2142,21 @@ if (isMain) {
       corpusPath: opts.corpusPath,
       nativeBin: opts.nativeBin,
       runClang: !opts.noClang,
+      clangBin: opts.noClang ? 'clang' : selectQualityClang(),
+      cxx: process.env.CXX || 'clang++',
       concurrency: opts.concurrency,
       chunkSize: opts.chunkSize,
       chunkTimeoutMs: opts.chunkTimeoutMs,
       commitSha: opts.commitSha,
+      includeFunctionEvidence: opts.includeFunctionEvidence,
+      functionOutputPath: opts.functionOutputPath,
     });
     if (opts.outPath) {
       writeJsonAtomic(opts.outPath, report);
     }
     if (opts.compareSpecified) {
       const baseline = JSON.parse(fs.readFileSync(opts.comparePath, 'utf8'));
-      const cmp = compareCorpusReports(report, baseline);
+      const cmp = compareCorpusReports(report, baseline, { requireFunctionEvidence: opts.includeFunctionEvidence });
       report.comparison = cmp;
       report.functionDeltas = compareFunctionDiagnostics(report, baseline);
       console.log('Per-function byte deltas (diagnostic only):',

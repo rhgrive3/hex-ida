@@ -24,7 +24,7 @@ uint32_t slen(const char* s) {
 }
 
 void test_arena_exceeds_static_capacities_and_applies(void) {
-  static uint8_t arena_buf[512u * 1024u];
+  static uint8_t arena_buf[2u * 1024u * 1024u];
   Arena arena;
   arena.init_fixed(arena_buf, sizeof(arena_buf));
 
@@ -39,7 +39,7 @@ void test_arena_exceeds_static_capacities_and_applies(void) {
   char kbuf[64];
   char vbuf[64];
 
-  // 1. Names: exceed HEX_USER_CTX_MAX_NAMES (64) -> 100 entries.
+  // 1. Names: exceed the static capacity by 36 entries in arena mode.
   const uint32_t kNumNames = HEX_USER_CTX_MAX_NAMES + 36u;
   for (uint32_t i = 0u; i < kNumNames; ++i) {
     snprintf(vbuf, sizeof(vbuf), "session_fn_%u", i);
@@ -47,8 +47,9 @@ void test_arena_exceeds_static_capacities_and_applies(void) {
   }
   assert(ctx.name_count == kNumNames);
   assert(strcmp(ctx.lookup_name(0x10000ull), "session_fn_0") == 0);
-  assert(strcmp(ctx.lookup_name(0x10000ull + (kNumNames - 1u) * 4ull), "session_fn_99") == 0);
-  // Upsert at index > 64.
+  snprintf(vbuf, sizeof(vbuf), "session_fn_%u", kNumNames - 1u);
+  assert(strcmp(ctx.lookup_name(0x10000ull + (kNumNames - 1u) * 4ull), vbuf) == 0);
+  // Upsert beyond the static capacity.
   assert(ctx.add_name(0x10000ull + (kNumNames - 1u) * 4ull, "session_fn_last", 15u) == HEX_OK);
   assert(ctx.name_count == kNumNames);
   assert(strcmp(ctx.lookup_name(0x10000ull + (kNumNames - 1u) * 4ull), "session_fn_last") == 0);
@@ -131,9 +132,9 @@ void test_arena_exceeds_static_capacities_and_applies(void) {
   assert(ctx.add_var_rename(huge_ident, HEX_USER_CTX_IDENT_CAP, "ok", 2u) ==
          HEX_ERR_RESOURCE_LIMIT);
 
-  char huge_sym[HEX_USER_CTX_SYMBOL_CAP + 2u];
+  char huge_sym[HEX_USER_CTX_CALL_SYMBOL_CAP + 2u];
   memset(huge_sym, 'S', sizeof(huge_sym));
-  assert(ctx.add_name(0x99999ull, huge_sym, HEX_USER_CTX_SYMBOL_CAP) ==
+  assert(ctx.add_name(0x99999ull, huge_sym, HEX_USER_CTX_CALL_SYMBOL_CAP) ==
          HEX_ERR_RESOURCE_LIMIT);
 
   char huge_comment[HEX_USER_CTX_COMMENT_CAP + 2u];
@@ -155,9 +156,9 @@ void test_arena_oom_returns_explicit_error_and_preserves_state(void) {
   assert(tiny_ctx.lookup_name(0x1000ull) == nullptr);
 
   // 2. Arena large enough for initial 8 entries, but not enough to grow to 16.
-  //    8 * sizeof(CallNameEntry) ~= 1152 bytes; 16 * sizeof(CallNameEntry) ~= 2304 bytes.
-  //    With 2500 bytes, initial 8 succeed (1152 B used), growth to 16 needs 2304 B (total 3456 B) -> OOM!
-  uint8_t small_buf[2500];
+  // Size the arena by the actual record layout so a capacity change does not
+  // invalidate the intended boundary: 8 records fit, a new 16-record table cannot.
+  alignas(hex::decompiler::CallNameEntry) uint8_t small_buf[8u * sizeof(hex::decompiler::CallNameEntry) + 32u];
   Arena small_arena;
   small_arena.init_fixed(small_buf, sizeof(small_buf));
 

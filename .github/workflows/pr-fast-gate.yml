@@ -17,6 +17,7 @@ permissions:
   contents: read
   checks: read
   actions: read
+  packages: read
 
 concurrency:
   # Metadata events (label/body edits) get their own group so they never
@@ -135,7 +136,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           # Cover all native build inputs, including bundled demanglers and legacy WASM C sources.
-          source_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs ':(exclude)wasm/hex_engine.wasm')"
+          source_changes="$(git diff --name-only "$BASE_SHA"...HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs tools/ci/compiler-cache.mjs tools/ci/wasm-inventory.mjs tools/ci/toolchains/ .github/workflows/toolchain-image.yml ':(exclude)wasm/hex_engine.wasm')"
           # Use the canonical train-only classifier (including MANIFEST and other
           # generated outputs, but excluding live-synced facts).
           generated_changes="$(git diff --name-only -z "$BASE_SHA"...HEAD | node --input-type=module -e 'import {isGeneratedArtifactPath} from "./tools/validation/generated-output-policy.mjs"; import {readFileSync} from "node:fs"; process.stdout.write(readFileSync(0,"utf8").split("\0").some(isGeneratedArtifactPath) ? "yes" : "");')"
@@ -146,7 +147,7 @@ jobs:
           projection_sha="$(git log -1 --format=%H HEAD -- wasm/hex_engine.wasm)"
           inherited_source_changes=missing-projection
           if [[ -n "$projection_sha" ]]; then
-            inherited_source_changes="$(git diff --name-only "$projection_sha" HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs ':(exclude)wasm/hex_engine.wasm')"
+            inherited_source_changes="$(git diff --name-only "$projection_sha" HEAD -- cpp/ third_party/ wasm/ scripts/build-wasm.mjs tools/ci/compiler-cache.mjs tools/ci/wasm-inventory.mjs tools/ci/toolchains/ .github/workflows/toolchain-image.yml ':(exclude)wasm/hex_engine.wasm')"
           fi
           # Source changes take precedence over the generated-only exception.
           if [[ -n "$source_changes" || ( -z "$generated_changes" && -n "$inherited_source_changes" ) ]]; then
@@ -159,24 +160,42 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-      - name: Install WASM build toolchain
+      - name: Select verified production toolchain
         if: steps.detect.outputs.rebuild == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci/toolchains/select-production.sh
+      - name: Install WASM build toolchain
+        if: steps.detect.outputs.rebuild == 'true' && env.HEX_CI_TOOLCHAIN_PROVIDER != 'image'
         run: |
           set -euo pipefail
-          if [[ ! -x /usr/lib/llvm-18/bin/clang++ || ! -x /usr/lib/llvm-18/bin/wasm-ld ]] || ! command -v wasm-opt >/dev/null 2>&1; then
+          if [[ ! -x /usr/lib/llvm-18/bin/clang++ || ! -x /usr/lib/llvm-18/bin/wasm-ld ]] || ! command -v wasm-opt >/dev/null 2>&1 || ! command -v ccache >/dev/null 2>&1; then
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen ccache
           fi
           /usr/lib/llvm-18/bin/clang++ --version | grep -E 'clang version 18[.]'
           /usr/lib/llvm-18/bin/wasm-ld --version
           wasm-opt --version
           echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
+      - name: Restore read-only WASM compiler cache
+        if: steps.detect.outputs.rebuild == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
+          key: hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'wasm/**/*.c', 'wasm/**/*.h', 'scripts/build-wasm.mjs') }}
+          restore-keys: |
+            hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
       - name: Rebuild exact-head generated projection (ephemeral)
         if: steps.detect.outputs.rebuild == 'true'
+        env:
+          HEX_CI_CCACHE: '1'
+          HEX_CI_SPLIT_WASM: ${{ env.HEX_CI_TOOLCHAIN_PROVIDER == 'image' && '1' || '0' }}
+          CCACHE_DIR: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
         run: |
           set -euo pipefail
+          mkdir -p "$CCACHE_DIR"
           npm ci --no-audit --no-fund
-          node scripts/build-wasm.mjs
+          bash tools/ci/toolchains/run-in-toolchain.sh node scripts/build-wasm.mjs
           npm run userscript:build
           git restore --source=HEAD --worktree -- js/userscript/deployment-identity.generated.js
           node tools/docs/gen-facts.mjs
@@ -197,20 +216,20 @@ jobs:
 
   # Test registry: G-REGISTERED makes every test appear in tests/registry/*.json;
   # this job makes the pr-fast lane actually run (4,555 entries, ~11 min on one
-  # 4-vCPU runner, so it is split into shards to stay inside 15 minutes).
+  # 4-vCPU runner, so it is split into LPT-balanced shards).
   # known-failing entries are reported but do not fail the job until their
   # `expires` date has passed; then they fail it.
   registry-pr-fast:
-    name: registry pr-fast (${{ matrix.shard }}/4)
+    name: registry pr-fast (${{ matrix.shard }}/3)
     # Metadata-only events cannot change test results of the same head.
     if: ${{ !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
     needs: registry-wasm
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
         with:
