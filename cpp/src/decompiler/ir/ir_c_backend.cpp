@@ -3575,6 +3575,14 @@ struct LoweringCtx {
       if (direct_wide_return(id) && is_wide_integer(value)) {
         return required_cast(CType::u(64u), value, ins.pc, ins.block);
       }
+      // Match the inline RHS's architectural W-register result. A signed
+      // temporary must not reintroduce sign extension when read as X.
+      if (ins.reg_class == REG_CLASS_GP && ins.width == 32u &&
+          (ins.op == OP_SEXT || ins.op == OP_FP_FCVTZS) &&
+          value && value->type.ptr_depth == 0u && value->type.kind == CTYPE_INT &&
+          value->type.width_bits == 32u) {
+        return required_cast(CType::u(32u), value, ins.pc, ins.block);
+      }
       return value;
     }
     return build_inst_rhs(id, depth);

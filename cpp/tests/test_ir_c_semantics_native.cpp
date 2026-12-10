@@ -1538,6 +1538,10 @@ int main(void) {
     static const uint32_t aud008_sxtb_cmp_words[]   = {0x13001C00u, 0xEB01001Fu, 0x9A9F17E0u, 0xD65F03C0u};
     static const uint32_t aud008_sxtb_lsr_words[]   = {0x13001C00u, 0xD341FC00u, 0xD65F03C0u};
     static const uint32_t aud008_fcvtzs_cmp_words[] = {0x1E380000u, 0xEB01001Fu, 0x9A9F17E0u, 0xD65F03C0u};
+    // Multi-use W results must retain the same upper-zero bits after C
+    // materialization: both the 64-bit store and comparison observe X8.
+    static const uint32_t aud008_sxtb_temp_words[] = {0x13001C08u, 0xF9000048u, 0xEB01011Fu, 0x1A9F17E0u, 0xD65F03C0u};
+    static const uint32_t aud008_fcvtzs_temp_words[] = {0x1E380008u, 0xF9000048u, 0xEB01011Fu, 0x1A9F17E0u, 0xD65F03C0u};
     static const uint32_t aud008_mod3_cmp_words[]   = {0x52800068u, 0x1AC80C09u, 0x1B088120u, 0xEB01001Fu, 0x9A9F17E0u, 0xD65F03C0u};
     static const uint32_t aud009_csel32_words[]     = {0x7100001Fu, 0x1A820020u, 0xEB03001Fu, 0x9A9F17E0u, 0xD65F03C0u};
     static const uint32_t aud013_sqdmulh_4h_words[] = {0x0F61C000u, 0x0E063C00u, 0xD65F03C0u};
@@ -1582,6 +1586,8 @@ int main(void) {
         << decompile(aud008_sxtb_cmp_words, "aud008_sxtb_cmp") << "\n"
         << decompile(aud008_sxtb_lsr_words, "aud008_sxtb_lsr") << "\n"
         << decompile(aud008_fcvtzs_cmp_words, "aud008_fcvtzs_cmp") << "\n"
+        << decompile(aud008_sxtb_temp_words, "aud008_sxtb_temp") << "\n"
+        << decompile(aud008_fcvtzs_temp_words, "aud008_fcvtzs_temp") << "\n"
         << decompile(aud008_mod3_cmp_words, "aud008_mod3_cmp") << "\n"
         << decompile(aud009_csel32_words, "aud009_csel32") << "\n"
         << decompile(aud013_sqdmulh_4h_words, "aud013_sqdmulh_4h") << "\n"
@@ -1607,6 +1613,13 @@ int main(void) {
         << "  assert(aud008_sxtb_cmp(0x80ULL, 0xFFFFFF80ULL) == 1ULL);\n"
         << "  assert((uint64_t)aud008_sxtb_lsr(0x80ULL) == 0x7FFFFFC0ULL);\n"
         << "  assert(aud008_fcvtzs_cmp(0ULL, 0xFFFFFFFBULL, -5.0f) == 1ULL);\n"
+        << "  slot = 0;\n"
+        << "  assert(aud008_sxtb_temp(0x80ULL, 0xFFFFFF80ULL, &slot) == 1ULL && slot == 0xFFFFFF80ULL);\n"
+        << "  assert(aud008_sxtb_temp(0x7FULL, 0x7FULL, &slot) == 1ULL && slot == 0x7FULL);\n"
+        << "  assert(aud008_sxtb_temp(0x80ULL, 0xFFFFFFFFFFFFFF80ULL, &slot) == 0ULL && slot == 0xFFFFFF80ULL);\n"
+        << "  assert(aud008_fcvtzs_temp(0ULL, 0xFFFFFFFBULL, &slot, -5.0f) == 1ULL && slot == 0xFFFFFFFBULL);\n"
+        << "  assert(aud008_fcvtzs_temp(0ULL, 5ULL, &slot, 5.0f) == 1ULL && slot == 5ULL);\n"
+        << "  assert(aud008_fcvtzs_temp(0ULL, 0xFFFFFFFFFFFFFFFBULL, &slot, -5.0f) == 0ULL && slot == 0xFFFFFFFBULL);\n"
         << "  assert(aud008_mod3_cmp((int32_t)-5, 0xFFFFFFFEULL) == 1ULL);\n"
         << "  assert(aud009_csel32(0ULL, 0x1122334455667788ULL, 0ULL, 0x55667788ULL) == 1ULL);\n"
         << "  assert((aud013_sqdmulh_4h(mk_v128(0x1000200040004000ULL, 0ULL), mk_v128(0x3000400020001000ULL, 0ULL)) & 0xFFFFu) == 0x2000u);\n"
