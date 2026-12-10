@@ -451,12 +451,12 @@ test('toolchain snapshot fallback is bounded, explicit snapshots stay strict, an
       'set -eu',
       'printf "%s\\n" "$2" >> "$CALLS"',
       'case "$SCENARIO" in',
-      ' transient) if [[ $(wc -l < "$CALLS") == 1 ]]; then echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; touch "$1/partial"; exit 100; fi;;',
+      ' transient) if [[ $(wc -l < "$CALLS") == 1 ]]; then echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; touch "$1/partial"; exit 75; fi;;',
       ' invalid) echo "signature verification failed"; exit 1;;',
-      ' both) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; exit 100;;',
+      ' both) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; exit 75;;',
       ' mixed) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; echo "Hash Sum mismatch"; exit 100;;',
       ' mixed404) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/other.deb  404 Not Found"; exit 100;;',
-      ' unsigned503) if [[ $(wc -l < "$CALLS") == 1 ]]; then echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/dists/noble/InRelease  503 Service Unavailable"; printf "E: The repository \\047https://snapshot.ubuntu.com/ubuntu/%s noble InRelease\\047 is not signed.\\n" "$2"; exit 100; fi;;',
+      ' unsigned503) if [[ $(wc -l < "$CALLS") == 1 ]]; then echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/dists/noble/InRelease  503 Service Unavailable"; printf "E: The repository \\047https://snapshot.ubuntu.com/ubuntu/%s noble InRelease\\047 is not signed.\\n" "$2"; exit 75; fi;;',
       ' wrong) printf "snapshot=20000101T000000Z\\n" > "$1/image-lock.txt"; exit 0;;',
       'esac',
       'printf "snapshot=%s\\n" "$2" > "$1/image-lock.txt"',
@@ -519,6 +519,64 @@ test('large fixture transport retries 504 but never accepts wrong content or per
       }
       assert.equal(calls,wanted);
       assert.deepEqual(delays,Array.from({length:wanted-1},(_,i)=>1000*(i+1)));
+    }
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('snapshot transport classifies only the failed authenticated download stage', () => {
+  const script=new URL('../../tools/ci/toolchains/snapshot-apt.sh',import.meta.url).pathname;
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-apt-transport-'));
+  const snapshot='20261208T000000Z', origin='https://snapshot.ubuntu.com/ubuntu/'+snapshot;
+  const bytes=Buffer.from('verified deb');
+  const hash=createHash('sha256').update(bytes).digest('hex');
+  const fixture=path.join(root,'payload');fs.writeFileSync(fixture,bytes);
+  const mock=[
+    'set -euo pipefail',
+    'source "$SCRIPT"',
+    'APT_OPTS=()',
+    'apt-get() {',
+    '  case " $* " in',
+    '    *" --print-uris "*) printf "\\047%s/pool/p.deb\\047 p.deb %s SHA256:%s\\n" "$ORIGIN" "$SIZE" "$HASH";;',
+    '    *" --download-only "*) printf "E: Failed to fetch %s/pool/p.deb  503 Service Unavailable\\n" "$ORIGIN";',
+    '      if [[ "$CASE" == mixed ]]; then printf "E: Failed to fetch %s/pool/q.deb  404 Not Found\\n" "$ORIGIN"; fi; return 100;;',
+    '    *" --no-download "*) cmp "$ARCHIVE/p.deb" "$FIXTURE"; echo installed > "$INSTALL_LOG"; [[ "$CASE" != installfail ]];;',
+    '    *) return 99;;',
+    '  esac',
+    '}',
+    'snapshot_download_package() {',
+    '  printf "%s\\n" "$1" >> "$MIRROR_LOG"',
+    '  case "$CASE" in',
+    '    missing) printf "E: Failed to fetch %s  404 Not Found\\n" "$1"; return 100;;',
+    '    hash) printf "wrong bytes!" > "$2";;',
+    '    size) printf x > "$2";;',
+    '    *) cp "$FIXTURE" "$2";;',
+    '  esac',
+    '}',
+    'install_snapshot_packages "$SNAPSHOT" "$ARCHIVE" p=1',
+  ].join('\n');
+  try {
+    for (const [mode,expected,downloads,installed] of [
+      ['ok',0,1,true],['missing',75,2,false],['hash',1,1,false],['size',1,1,false],
+      ['mixed',1,0,false],['installfail',1,1,true],
+    ]) {
+      const archive=path.join(root,mode), mirrorLog=archive+'.mirrors', installLog=archive+'.install';
+      fs.mkdirSync(path.join(archive,'partial'),{recursive:true});
+      const r=spawnSync('bash',['-c',mock],{encoding:'utf8',env:{...process.env,SCRIPT:script,
+        SNAPSHOT:snapshot,ORIGIN:origin,CASE:mode,ARCHIVE:archive,SIZE:String(bytes.length),
+        HASH:hash,FIXTURE:fixture,MIRROR_LOG:mirrorLog,INSTALL_LOG:installLog}});
+      assert.equal(r.status,expected,r.stdout+r.stderr);
+      assert.equal(fs.existsSync(mirrorLog)?fs.readFileSync(mirrorLog,'utf8').trim().split('\n').length:0,downloads);
+      assert.equal(fs.existsSync(installLog),installed);
+      assert.deepEqual(fs.readdirSync(path.join(archive,'partial')),[]);
+      if(expected===0) assert.deepEqual(fs.readFileSync(path.join(archive,'p.deb')),bytes);
+    }
+    const failure='E: Failed to fetch '+origin+'/dists/noble/InRelease  503 Service Unavailable\n';
+    const unsigned="E: The repository '"+origin+" noble InRelease' is not signed.\n";
+    for(const [log,wanted] of [[failure+unsigned,0],[failure+unsigned.replace(' noble ',' noble-security '),1],
+        [failure+'E: GPG error: BADSIG\n',1],[failure+'E: Failed to fetch '+origin+'/pool/q.deb  404 Not Found\n',1]]) {
+      const file=path.join(root,'apt.log');fs.writeFileSync(file,log);
+      const r=spawnSync('bash',['-c','source "$1"; transient_snapshot_failure "$2" "$3"','_',script,snapshot,file],{encoding:'utf8'});
+      assert.equal(r.status,wanted,r.stderr+log);
     }
   } finally {fs.rmSync(root,{recursive:true,force:true});}
 });

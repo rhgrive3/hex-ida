@@ -9,7 +9,7 @@ for name in "${names[@]}"; do
   [[ "$version" =~ ^[A-Za-z0-9.+:~_-]+$ && "$version" != '(none)' ]]
   packages+=("$name=$version")
 done
-install_snapshot_packages "${packages[@]}"
+install_snapshot_packages "$1" /var/cache/apt/archives "${packages[@]}"
 printf '%s ' "${packages[@]}" > /out/package-lock.txt
 printf '\n' >> /out/package-lock.txt
 installed_inventory > /out/packages.lock
