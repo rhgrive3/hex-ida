@@ -749,4 +749,47 @@ test('8. Deobf Eval tests x0..x7 dynamic branches, opaque predicates, and fail-c
   );
   assert.equal(dv.getUint32(indResPtr + 0x00, true), 0);
   assert.equal(dv.getBigUint64(indResPtr + 0x18, true), 0n);
+
+  // (g) PR #10040 (Devin BUG_0001): widening multiply (UMULL) and LSE atomic (SWP)
+  // writing a fresh destination register propagate initialization to BR resolution.
+  const { ptr: pMulBr, len: lMulBr } = writeCodeWords([
+    0x52800041, // mov w1, #2
+    0x9BA17C03, // umull x3, w0, w1 (umaddl x3, w0, w1, xzr)
+    encBr(3),
+  ]);
+  assert.equal(
+    EXPORTS.hex_deobf_resolve_indirect_target(pMulBr, lMulBr, codeVa, codeVa, 0x800n, 16, indResPtr),
+    HEX_OK
+  );
+  assert.equal(dv.getUint32(indResPtr + 0x00, true), 1);
+  assert.equal(dv.getUint32(indResPtr + 0x0c, true), 3);
+  assert.equal(dv.getBigUint64(indResPtr + 0x18, true), 0x1000n);
+
+  const { ptr: pLseBr, len: lLseBr } = writeCodeWords([
+    0xF90003E0, // str x0, [sp]
+    0xD2800022, // mov x2, #1
+    0xF82283E3, // swp x2, x3, [sp] -> x3 = old [sp] = 0x800
+    encBr(3),
+  ]);
+  assert.equal(
+    EXPORTS.hex_deobf_resolve_indirect_target(pLseBr, lLseBr, codeVa, codeVa, 0x800n, 16, indResPtr),
+    HEX_OK
+  );
+  assert.equal(dv.getUint32(indResPtr + 0x00, true), 1);
+  assert.equal(dv.getUint32(indResPtr + 0x0c, true), 3);
+  assert.equal(dv.getBigUint64(indResPtr + 0x18, true), 0x800n);
+
+  // HeyDeer 3fa407cc: UMULH with Ra=0 (non-31) still propagates Rd initialization.
+  const { ptr: pUmulhBr, len: lUmulhBr } = writeCodeWords([
+    0xD2800041, // mov x1, #2
+    0x9BC10003, // umulh x3, x0, x1 (Ra=0)
+    encBr(3),
+  ]);
+  assert.equal(
+    EXPORTS.hex_deobf_resolve_indirect_target(pUmulhBr, lUmulhBr, codeVa, codeVa, 0xFFFFFFFFFFFFFFFFn, 16, indResPtr),
+    HEX_OK
+  );
+  assert.equal(dv.getUint32(indResPtr + 0x00, true), 1);
+  assert.equal(dv.getUint32(indResPtr + 0x0c, true), 3);
+  assert.equal(dv.getBigUint64(indResPtr + 0x18, true), 1n);
 });

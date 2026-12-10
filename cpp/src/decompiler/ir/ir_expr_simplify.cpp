@@ -105,6 +105,8 @@ static inline uint32_t resolve_copy(const IrInst* insts, uint32_t inst_count, ui
     if (id == kNoVal || id >= inst_count) return kNoVal;
     const IrInst& ins = insts[id];
     if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < inst_count && ins.src0 != id) {
+      // HEX-AUD-010: A narrowing copy still discards high bits. See aud010_dblnot
+      // in cpp/tests/test_ir_c_semantics_native.cpp (expected 6, not 0x1234567800000006).
       const uint8_t cur_w = ins.width ? ins.width : 64u;
       const uint8_t src_w = insts[ins.src0].width ? insts[ins.src0].width : 64u;
       if (cur_w < src_w) break;
@@ -114,6 +116,20 @@ static inline uint32_t resolve_copy(const IrInst* insts, uint32_t inst_count, ui
     break;
   }
   return id;
+}
+
+// HEX-AUD-010: Preserve the low-width result when folding a GP expression to a
+// wider operand (AArch64 W writes clear bits 32..63). See aud010_mba in
+// cpp/tests/test_ir_c_semantics_native.cpp (wide operand 0x1234567800000005, result 6).
+static inline void rewrite_to_identity(const IrInst* insts, uint32_t inst_count, IrInst& ins, uint32_t src_id) {
+  const uint8_t src_w = src_id < inst_count && insts[src_id].width ? insts[src_id].width : 64u;
+  const bool narrows = ins.width != 0u && ins.width < src_w && src_id < inst_count;
+  ins.op = narrows ? OP_ZEXT : OP_COPY;
+  ins.subop = 0u;
+  ins.src0 = src_id;
+  ins.src1 = kNoVal;
+  ins.src2 = kNoVal;
+  ins.imm = narrows ? ins.width : 0u;
 }
 
 static inline bool get_const(const IrInst* insts, uint32_t inst_count, uint32_t id, uint64_t* out) {
@@ -736,7 +752,11 @@ static bool extract_scaled_term(
   if (term_id == kNoVal || term_id >= inst_count) return false;
   const IrInst& t = insts[term_id];
 
-  if (t.op == OP_SHL) {
+  // HEX-AUD-011: Scaled index arithmetic must be 64-bit; a 32-bit OP_SHL/OP_MUL
+  // wraps modulo 2^32 before address addition (e.g. aud011_scale32(arr, 0x40000001ULL)
+  // expected arr[1]==22u, but lifting as 64-bit arr[0x40000001] caused OOB read).
+  // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 2 aud011_scale32).
+  if (t.op == OP_SHL && t.width == 64u) {
     uint64_t sh = 0ULL;
     if (get_const(insts, inst_count, t.src1, &sh) && sh >= 1ULL && sh <= 12ULL) {
       bool was_sext = false;
@@ -750,7 +770,7 @@ static bool extract_scaled_term(
         return true;
       }
     }
-  } else if (t.op == OP_MUL && t.subop == kMulSubopNormal) {
+  } else if (t.op == OP_MUL && t.subop == kMulSubopNormal && t.width == 64u) {
     uint64_t scale = 0ULL;
     uint32_t raw_idx = kNoVal;
     if (get_const(insts, inst_count, t.src1, &scale) && scale >= 2ULL && scale <= 65536ULL) {
@@ -1172,12 +1192,26 @@ bool match_magic_div_mod(
             q_ins.width == ins.width &&
             resolve_copy(insts, inst_count, q_ins.src0) == x &&
             is_const_val(insts, inst_count, q_ins.src1, C, ins.width)) {
+          const bool is_s = (q_ins.op == OP_SDIV);
+          const uint64_t masked_c = mask_width(C, ins.width);
+          if (masked_c < 2ULL) {
+            return false;
+          }
+          const uint64_t norm_div = is_s ? static_cast<uint64_t>(sext_width(C, ins.width))
+                                         : masked_c;
+          // HEX-AUD-014: Preserve sign-extension for negative 32-bit signed divisors
+          // (failing input: sdiv w1,w0,#-3; msub w0,w1,#-3,w0 emitted divisor 4294967293u
+          // instead of -3) and reject C == -1 (INT_MIN % -1 is UB in C).
+          // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 3 aud014_mod_neg3).
+          if (is_s && static_cast<int64_t>(norm_div) == -1LL) {
+            return false;
+          }
           out->matched = 1u;
-          out->is_signed = (q_ins.op == OP_SDIV) ? 1u : 0u;
+          out->is_signed = is_s ? 1u : 0u;
           out->is_modulo = 1u;
           out->width = ins.width;
           out->dividend = x;
-          out->divisor = mask_width(C, ins.width);
+          out->divisor = norm_div;
           out->quotient_inst = q_id;
           return true;
         }
@@ -1576,6 +1610,11 @@ bool match_magic_div_mod(
   //   OP_ASR(OP_ADD(x, OP_LSR(OP_ASR(x, w-1), w - k)), k)
   //   or OP_ASR(OP_SELECT(x < 0 ? x + (2^k - 1) : x), k)
   // ---------------------------------------------------------------------------
+  // HEX-AUD-015: Require exact width matching across OP_ASR, OP_ADD, OP_LSR,
+  // OP_SELECT, and FoldedCmp in Case E signed power-of-2 division matching.
+  // Failing inputs: aud015_add32(-4LL) expected 0x3FFFFFFFULL (got -1LL);
+  // aud015_cmp32(0x1FFFFFFFFLL) expected 0x80000000ULL (got 0x7FFFFFFFULL).
+  // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 2 aud015_add32/cmp32).
   if (ins.op == OP_ASR && (ins.width == 32u || ins.width == 64u)) {
     uint64_t k = 0ULL;
     const uint8_t w = ins.width;
@@ -1793,11 +1832,8 @@ bool try_simplify_ir_mba(
     if (out_new_root) *out_new_root = root_idx;
   } else {
     *io_inst_count = saved_count;
-    insts[root_idx].op = OP_COPY;
-    insts[root_idx].src0 = new_id;
-    insts[root_idx].src1 = kNoVal;
-    insts[root_idx].src2 = kNoVal;
-    if (out_new_root) *out_new_root = new_id;
+    rewrite_to_identity(insts, saved_count, insts[root_idx], new_id);
+    if (out_new_root) *out_new_root = (insts[root_idx].op == OP_ZEXT) ? root_idx : new_id;
   }
   return true;
 }
@@ -2040,23 +2076,7 @@ void simplify_ir_expressions(
           }
           if (ins.src0 != kNoVal && ins.src0 < *io_inst_count && insts[ins.src0].op == ins.op &&
               insts[ins.src0].width == w && insts[ins.src0].src0 != kNoVal) {
-            const uint32_t orig_src = insts[ins.src0].src0;
-            const uint8_t src_w =
-                (orig_src < *io_inst_count && insts[orig_src].width != 0u) ? insts[orig_src].width : 64u;
-            if (w < 64u && src_w > w) {
-              ins.op = OP_ZEXT;
-              ins.subop = 0u;
-              ins.src0 = orig_src;
-              ins.src1 = kNoVal;
-              ins.src2 = kNoVal;
-              ins.imm = w;
-            } else {
-              ins.op = OP_COPY;
-              ins.subop = 0u;
-              ins.src0 = orig_src;
-              ins.src1 = kNoVal;
-              ins.src2 = kNoVal;
-            }
+            rewrite_to_identity(insts, *io_inst_count, ins, insts[ins.src0].src0);
             stats.algebraic_folds++;
             changed = true;
             continue;
@@ -2067,21 +2087,7 @@ void simplify_ir_expressions(
         const uint32_t s0 = ins.src0;
         const uint32_t s1 = ins.src1;
         auto fold_to_operand = [&](uint32_t keep) {
-          const uint8_t src_w =
-              (keep != kNoVal && keep < *io_inst_count && insts[keep].width != 0u)
-                  ? insts[keep].width
-                  : 64u;
-          if (w < 64u && keep != kNoVal && keep < *io_inst_count && src_w > w) {
-            ins.op = OP_ZEXT;
-            ins.imm = w;
-          } else {
-            ins.op = OP_COPY;
-            ins.imm = 0ULL;
-          }
-          ins.subop = 0u;
-          ins.src0 = keep;
-          ins.src1 = kNoVal;
-          ins.src2 = kNoVal;
+          rewrite_to_identity(insts, *io_inst_count, ins, keep);
           stats.algebraic_folds++;
           changed = true;
         };
@@ -2246,11 +2252,9 @@ void simplify_ir_expressions(
           if (!outputs->select_cmps_sparse->set(*outputs->sparse_arena, i, fc, &outputs->sparse_oom)) {}
         }
         if (fc.is_const) {
-          // Constant-folded select -> OP_COPY of taken arm.
-          ins.op = OP_COPY;
-          ins.src0 = fc.const_val ? ins.src1 : ins.src2;
-          ins.src1 = kNoVal;
-          ins.src2 = kNoVal;
+          // HEX-AUD-010: Constant-folded select -> identity of taken arm,
+          // preserving 32-bit GP zero-extension (aud010_csel_al).
+          rewrite_to_identity(insts, total, ins, fc.const_val ? ins.src1 : ins.src2);
         }
         stats.nzcv_folds++;
       }

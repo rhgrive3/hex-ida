@@ -125,6 +125,11 @@ static inline uint32_t follow_copies(const IrInst* insts, uint32_t inst_count, u
     if (id == kNoVal || id >= inst_count) return kNoVal;
     const IrInst& ins = insts[id];
     if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < inst_count && ins.src0 != id) {
+      // HEX-AUD-010: Never strip a width-32 GP narrowing OP_COPY of a wider value.
+      // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 2 aud010_*).
+      if (ins.reg_class == REG_CLASS_GP && ins.width == 32u && insts[ins.src0].width > 32u) {
+        break;
+      }
       id = ins.src0;
       continue;
     }
@@ -634,6 +639,59 @@ struct LoweringCtx {
     return nullptr;
   }
 
+  // HEX-AUD-022: Shared UB-free SP constant-offset materializer used by both
+  // SP PHIs and SP-class OP_ADD/OP_SUB so negative frame deltas emit
+  // `stack_frame + (frame_size - abs_off)` (or `in_sp - abs_off`) instead of
+  // `stack_frame + N + 0xFFFFFFFFFFFFFFE0` (C pointer-overflow UB).
+  // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 4b aud022_sp_neg).
+  CExpr* build_sp_const_expr(int64_t off, uint64_t addr, uint32_t blk) const {
+    if (frame_size != 0u) {
+      const CType u8_ptr = CType::ptr_to(CType::u(8u));
+      CExpr* base = builder->make_var(hex::StringView("stack_frame", 11u), u8_ptr, addr, blk);
+      if (off >= 0LL) {
+        const uint64_t uoff = static_cast<uint64_t>(off);
+        if (uoff <= UINT64_MAX - frame_size) {
+          CExpr* sz = builder->make_const_int(frame_size + uoff, CType::u(64u), false, false, addr, blk);
+          return builder->make_binary(CBIN_ADD, base, sz, u8_ptr, addr, blk);
+        }
+        CExpr* end_ptr = builder->make_binary(
+            CBIN_ADD, base, builder->make_const_int(frame_size, CType::u(64u), false, false, addr, blk),
+            u8_ptr, addr, blk);
+        return builder->make_binary(
+            CBIN_ADD, end_ptr, builder->make_const_int(uoff, CType::u(64u), false, false, addr, blk),
+            u8_ptr, addr, blk);
+      }
+      const uint64_t abs_off = 0ULL - static_cast<uint64_t>(off);
+      if (abs_off <= frame_size) {
+        const uint64_t disp = frame_size - abs_off;
+        if (disp == 0ULL) return base;
+        CExpr* sz = builder->make_const_int(disp, CType::u(64u), false, false, addr, blk);
+        return builder->make_binary(CBIN_ADD, base, sz, u8_ptr, addr, blk);
+      }
+      CExpr* end_ptr = builder->make_binary(
+          CBIN_ADD, base, builder->make_const_int(frame_size, CType::u(64u), false, false, addr, blk),
+          u8_ptr, addr, blk);
+      return builder->make_binary(
+          CBIN_SUB, end_ptr, builder->make_const_int(abs_off, CType::u(64u), false, false, addr, blk),
+          u8_ptr, addr, blk);
+    } else if (!promote_sp && entry_sp_id != kNoVal) {
+      CExpr* sp_base = make_var_for_inst(entry_sp_id, addr, blk);
+      if (off == 0LL) return sp_base;
+      const CType sp_ty = sp_base ? sp_base->type : CType::u(64u);
+      const bool is_ptr = sp_base && (sp_ty.ptr_depth > 0u || sp_ty.kind == CTYPE_PTR);
+      const CType arith_ty = is_ptr ? CType::ptr_to(CType::u(8u)) : sp_ty;
+      CExpr* arith_base = is_ptr ? required_cast(arith_ty, sp_base, addr, blk) : sp_base;
+      if (off > 0LL) {
+        CExpr* delta = builder->make_const_int(static_cast<uint64_t>(off), CType::u(64u), false, false, addr, blk);
+        return builder->make_binary(CBIN_ADD, arith_base, delta, arith_ty, addr, blk);
+      }
+      const uint64_t abs_off = 0ULL - static_cast<uint64_t>(off);
+      CExpr* delta = builder->make_const_int(abs_off, CType::u(64u), false, false, addr, blk);
+      return builder->make_binary(CBIN_SUB, arith_base, delta, arith_ty, addr, blk);
+    }
+    return nullptr;
+  }
+
   CExpr* make_var_for_inst(uint32_t idx, uint64_t addr, uint32_t blk) const {
     if (idx == kNoVal || idx >= inst_count) {
       return builder->make_const_int(0ULL, CType::u(64u), false, false, addr, blk);
@@ -646,50 +704,8 @@ struct LoweringCtx {
     }
     if (insts[idx].op == OP_PHI && insts[idx].reg_class == REG_CLASS_SP &&
         has_sp_off && has_sp_off[idx] != 0u) {
-      const int64_t off = sp_off ? sp_off[idx] : 0LL;
-      if (frame_size != 0u) {
-        const CType u8_ptr = CType::ptr_to(CType::u(8u));
-        CExpr* base = builder->make_var(hex::StringView("stack_frame", 11u), u8_ptr, addr, blk);
-        if (off >= 0LL) {
-          const uint64_t uoff = static_cast<uint64_t>(off);
-          if (uoff <= UINT64_MAX - frame_size) {
-            CExpr* sz = builder->make_const_int(frame_size + uoff, CType::u(64u), false, false, addr, blk);
-            return builder->make_binary(CBIN_ADD, base, sz, u8_ptr, addr, blk);
-          }
-          CExpr* end_ptr = builder->make_binary(
-              CBIN_ADD, base, builder->make_const_int(frame_size, CType::u(64u), false, false, addr, blk),
-              u8_ptr, addr, blk);
-          return builder->make_binary(
-              CBIN_ADD, end_ptr, builder->make_const_int(uoff, CType::u(64u), false, false, addr, blk),
-              u8_ptr, addr, blk);
-        }
-        const uint64_t abs_off = 0ULL - static_cast<uint64_t>(off);
-        if (abs_off <= frame_size) {
-          const uint64_t disp = frame_size - abs_off;
-          if (disp == 0ULL) return base;
-          CExpr* sz = builder->make_const_int(disp, CType::u(64u), false, false, addr, blk);
-          return builder->make_binary(CBIN_ADD, base, sz, u8_ptr, addr, blk);
-        }
-        CExpr* end_ptr = builder->make_binary(
-            CBIN_ADD, base, builder->make_const_int(frame_size, CType::u(64u), false, false, addr, blk),
-            u8_ptr, addr, blk);
-        return builder->make_binary(
-            CBIN_SUB, end_ptr, builder->make_const_int(abs_off, CType::u(64u), false, false, addr, blk),
-            u8_ptr, addr, blk);
-      } else if (!promote_sp && entry_sp_id != kNoVal) {
-        CExpr* sp_base = make_var_for_inst(entry_sp_id, addr, blk);
-        if (off == 0LL) return sp_base;
-        const CType sp_ty = sp_base ? sp_base->type : CType::u(64u);
-        const bool is_ptr = sp_base && (sp_ty.ptr_depth > 0u || sp_ty.kind == CTYPE_PTR);
-        const CType arith_ty = is_ptr ? CType::ptr_to(CType::u(8u)) : sp_ty;
-        CExpr* arith_base = is_ptr ? required_cast(arith_ty, sp_base, addr, blk) : sp_base;
-        if (off > 0LL) {
-          CExpr* delta = builder->make_const_int(static_cast<uint64_t>(off), CType::u(64u), false, false, addr, blk);
-          return builder->make_binary(CBIN_ADD, arith_base, delta, arith_ty, addr, blk);
-        }
-        const uint64_t abs_off = 0ULL - static_cast<uint64_t>(off);
-        CExpr* delta = builder->make_const_int(abs_off, CType::u(64u), false, false, addr, blk);
-        return builder->make_binary(CBIN_SUB, arith_base, delta, arith_ty, addr, blk);
+      if (CExpr* sp_e = build_sp_const_expr(sp_off ? sp_off[idx] : 0LL, addr, blk)) {
+        return sp_e;
       }
     }
     const CType upg_ty = upgraded_var_types ? upgraded_var_types->get(idx) : CType::unknown();
@@ -2226,7 +2242,9 @@ struct LoweringCtx {
     }
     if (e->type.kind == CTYPE_UINT && e->type.width_bits == 128u) return e;
     if (e->type.kind == CTYPE_INT && e->type.width_bits == 128u) return required_cast(u128, e, pc, blk);
-    if (e->type.kind == CTYPE_INT && e->type.width_bits < 64u) {
+    // HEX-AUD-005: Signed 64-bit integer must be cast to uint64_t before widening to
+    // unsigned __int128 so negative values do not sign-extend into bits 64..127.
+    if (e->type.kind == CTYPE_INT && e->type.width_bits <= 64u) {
       e = required_cast(CType::u(e->type.width_bits), e, pc, blk);
     }
     return required_cast(u128, e, pc, blk);
@@ -2237,12 +2255,29 @@ struct LoweringCtx {
     return builder->make_bit_cast(CType::f(bits), raw_bits, pc, blk);
   }
 
+  // HEX-AUD-004: Scalar S<->D register overlap on AArch64 is raw bit zero-extension
+  // or truncation, NEVER a numeric float<->double value conversion.
+  // Failing inputs: aud004_s2d(1.0f,2.0f,1.0) expected 0x3FF0000000000000 (1.0), got 4.0;
+  // aud004_d2s(1.5,0.25,1.0f) expected 0x3F800000 (1.0f), got 2.75f.
+  // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 3 aud004_*).
+  CExpr* bridge_scalar_fp_bits(CExpr* e, uint8_t dst_bits, uint64_t pc, uint32_t blk) const {
+    if (!e || e->type.ptr_depth != 0u || e->type.kind != CTYPE_FLOAT) return e;
+    const uint8_t sb = e->type.width_bits;
+    if ((sb == 32u || sb == 64u) && (dst_bits == 32u || dst_bits == 64u) && sb != dst_bits) {
+      CExpr* bits = builder->make_bit_cast(CType::u(sb), e, pc, blk);
+      CExpr* bridged = required_cast(CType::u(dst_bits), bits, pc, blk);
+      return builder->make_bit_cast(CType::f(dst_bits), bridged, pc, blk);
+    }
+    return e;
+  }
+
   CExpr* fp_scalar_operand(uint32_t raw_id, uint8_t bits, uint64_t pc, uint32_t blk, uint32_t depth) const {
     const uint32_t id = follow_copies(insts, inst_count, raw_id);
     if (vec128_wide && id < inst_count && vec128_wide[id] != 0u && (bits == 32u || bits == 64u)) {
       return vec128_extract_scalar_fp(raw_id, bits, pc, blk, depth);
     }
-    return build_val_expr(raw_id, depth + 1u);
+    CExpr* e = build_val_expr(raw_id, depth + 1u);
+    return bridge_scalar_fp_bits(e, bits, pc, blk);
   }
 
   CExpr* mask_vec_width(CExpr* v128, uint8_t width, uint64_t pc, uint32_t blk) const {
@@ -2289,18 +2324,33 @@ struct LoweringCtx {
     const uint32_t blk = ins.block;
 
     // Recovered magic modulo (`x % C`) overrides the raw subtraction pattern.
+    // HEX-AUD-014 & HEX-AUD-008: Sign-extend negative 32-bit signed divisors,
+    // reject C == -1 (INT_MIN % -1 UB), and wrap 32-bit signed W-reg result in
+    // (uint32_t) so downstream 64-bit uses see zero-extended bits 32..63.
+    // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 3 aud014_mod_neg3, aud008_mod3_cmp).
     if (magic_divs && magic_divs->get(idx).matched != 0u && magic_divs->get(idx).is_modulo != 0u &&
-        magic_divs->get(idx).dividend != kNoVal && magic_divs->get(idx).divisor >= 2ULL) {
-      CExpr* lhs = build_val_expr(magic_divs->get(idx).dividend, depth + 1u);
+        magic_divs->get(idx).dividend != kNoVal) {
       const bool is_s = magic_divs->get(idx).is_signed != 0u;
       const uint8_t w = magic_divs->get(idx).width ? magic_divs->get(idx).width : 64u;
-      const CType div_ty = is_s ? CType::i(w) : CType::u(w);
-      // C picks signed or unsigned `%` from the operand type, so the
-      // dividend must carry the signedness and width of the recovered
-      // operation (an unsigned dividend would make a signed `%` unsigned).
-      lhs = builder->make_cast(div_ty, lhs, pc, blk);
-      CExpr* rhs = builder->make_const_int(magic_divs->get(idx).divisor, div_ty, is_s, false, pc, blk);
-      return builder->make_binary(CBIN_MOD, lhs, rhs, div_ty, pc, blk);
+      const uint64_t raw_div = magic_divs->get(idx).divisor;
+      const bool valid_div = is_s
+          ? (static_cast<int64_t>(raw_div) <= -2LL || static_cast<int64_t>(raw_div) >= 2LL)
+          : (raw_div >= 2ULL);
+      if (valid_div) {
+        CExpr* lhs = build_val_expr(magic_divs->get(idx).dividend, depth + 1u);
+        const CType div_ty = is_s ? CType::i(w) : CType::u(w);
+        lhs = builder->make_cast(div_ty, lhs, pc, blk);
+        const uint64_t div_imm = (is_s && w == 32u)
+            ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(raw_div)))
+            : raw_div;
+        const bool prefer_hex = (!is_s && div_imm > static_cast<uint64_t>(INT64_MAX));
+        CExpr* rhs = builder->make_const_int(div_imm, div_ty, is_s, prefer_hex, pc, blk);
+        CExpr* mod_e = builder->make_binary(CBIN_MOD, lhs, rhs, div_ty, pc, blk);
+        if (is_s && w == 32u) {
+          return required_cast(CType::u(32u), mod_e, pc, blk);
+        }
+        return mod_e;
+      }
     }
 
     switch (ins.op) {
@@ -2338,6 +2388,14 @@ struct LoweringCtx {
       case OP_AND:
       case OP_OR:
       case OP_XOR: {
+        // HEX-AUD-022: Materialize constant-offset SP arithmetic directly from
+        // stack_frame/in_sp so negative SP deltas never emit pointer-overflow UB.
+        if ((ins.op == OP_ADD || ins.op == OP_SUB) && ins.reg_class == REG_CLASS_SP &&
+            has_sp_off && has_sp_off[idx] != 0u) {
+          if (CExpr* sp_e = build_sp_const_expr(sp_off ? sp_off[idx] : 0LL, pc, blk)) {
+            return sp_e;
+          }
+        }
         const auto op = ins.op == OP_ADD ? CBIN_ADD : ins.op == OP_SUB ? CBIN_SUB :
                         ins.op == OP_MUL ? CBIN_MUL : ins.op == OP_AND ? CBIN_BIT_AND :
                         ins.op == OP_OR ? CBIN_BIT_OR : CBIN_BIT_XOR;
@@ -2464,11 +2522,15 @@ struct LoweringCtx {
             // This avoids an out-of-range unsigned-to-signed narrow C cast.
             CExpr* extended = builder->make_binary(CBIN_SUB, required_cast(wide, biased, pc, blk),
                 builder->make_const_int(sign, wide, true, false, pc, blk), wide, pc, blk);
-            return dst_bits == 64u ? extended : required_cast(CType::i(dst_bits), extended, pc, blk);
+            // HEX-AUD-008: 32-bit SXTB/SXTH Wd zero-extends bits 32..63 on AArch64.
+            // Failing input: aud008_sxtb_cmp(0x80, 0xFFFFFF80) expected 1, got 0.
+            // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 3 aud008_sxtb_*).
+            return dst_bits == 64u ? extended : required_cast(CType::u(dst_bits), extended, pc, blk);
           }
           src = builder->make_cast(CType::i(src_bits), src, pc, blk);
         }
-        return builder->make_cast(CType::i(dst_bits), src, pc, blk);
+        CExpr* sext_e = builder->make_cast(CType::i(dst_bits), src, pc, blk);
+        return (dst_bits == 32u) ? required_cast(CType::u(32u), sext_e, pc, blk) : sext_e;
       }
       case OP_ZEXT: {
         CExpr* src = build_val_expr(ins.src0, depth + 1u);
@@ -2545,7 +2607,10 @@ struct LoweringCtx {
             builder->make_const_int(is_signed, CType::u(32u), false, false, pc, blk),
             builder->make_const_int(ins.subop, CType::u(32u), false, false, pc, blk),
         };
-        const CType result_ty = is_signed ? CType::i(ins.width) : CType::u(ins.width);
+        // HEX-AUD-008: 32-bit FCVTZS Wd zero-extends bits 32..63 into Xd.
+        // Failing input: aud008_fcvtzs_cmp(0, 0xFFFFFFFB, -5.0f) expected 1, got 0.
+        // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 3 aud008_fcvtzs_cmp).
+        const CType result_ty = (is_signed && ins.width == 64u) ? CType::i(64u) : CType::u(ins.width);
         CExpr* call = builder->make_call(hex::StringView("__hex_a64_fp_to_int", 19u), args, 4u,
                                         CType::u(64u), pc, blk);
         return builder->make_cast(result_ty, call, pc, blk);
@@ -2667,11 +2732,18 @@ struct LoweringCtx {
           return builder->make_ternary(cond, t_expr, f_expr, CType::u(128u), pc, blk);
         }
         const bool scalar_fp_sel = (ins.op == OP_FP_SELECT && (ins.width == 32u || ins.width == 64u));
+        // HEX-AUD-009: 32-bit GP CSEL Wd masks both arms to uint32_t so upper 32 bits
+        // of 64-bit operands are zeroed per ARM ARM C1.2.4.
+        // Failing input: aud009_csel32(0, 0x1122334455667788, 0, 0x55667788) expected 1, got 0.
+        // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 3 aud009_csel32).
+        const bool gp_w32_sel = (ins.op == OP_SELECT && ins.reg_class == REG_CLASS_GP && ins.width == 32u);
         CExpr* t_expr = scalar_fp_sel ? fp_scalar_operand(ins.src1, ins.width, pc, blk, depth)
+                      : gp_w32_sel    ? gp_word_operand(ins.src1, 32u, pc, blk, depth + 1u)
                                       : build_val_expr(ins.src1, depth + 1u);
         CExpr* f_expr = scalar_fp_sel ? fp_scalar_operand(ins.src2, ins.width, pc, blk, depth)
+                      : gp_w32_sel    ? gp_word_operand(ins.src2, 32u, pc, blk, depth + 1u)
                                       : build_val_expr(ins.src2, depth + 1u);
-        return builder->make_ternary(cond, t_expr, f_expr, ty, pc, blk);
+        return builder->make_ternary(cond, t_expr, f_expr, gp_w32_sel ? CType::u(32u) : ty, pc, blk);
       }
 
       case OP_ATOMIC_LOAD:
@@ -3006,9 +3078,12 @@ struct LoweringCtx {
           const CType u32 = CType::u(32u);
           const CType u128 = CType::u(128u);
           auto ku32 = [&](uint32_t v) { return builder->make_const_int(v, u32, false, false, pc, blk); };
+          // HEX-AUD-005: Use vec_u128_operand (bitcast for float/double) instead of
+          // numeric (unsigned __int128) cast, which truncates FP values to integer 1/2/3.
+          // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 3 aud005_*).
           auto as_u128 = [&](uint32_t id) {
             return (id == kNoVal) ? required_cast(u128, ku32(0u), pc, blk)
-                                  : required_cast(u128, build_val_expr(id, depth + 1u), pc, blk);
+                                  : vec_u128_operand(id, pc, blk, depth + 1u);
           };
           auto arr_sz_lanes = [&](uint8_t arr, uint32_t& sz, uint32_t& lanes) {
             if (arr == ARR_2D) { sz = 64u; lanes = 2u; }
@@ -3076,14 +3151,14 @@ struct LoweringCtx {
           if (ins.subop == IR_NEON_LD_LANE) {
             const uint32_t lane = static_cast<uint32_t>(ins.imm & 0xFFu);
             const uint32_t esize = 1u << static_cast<uint32_t>((ins.imm >> 8u) & 3u);
-            CExpr* old_v = required_cast(u128, build_val_expr(ins.src1, depth + 1u), pc, blk);
+            CExpr* old_v = vec_u128_operand(ins.src1, pc, blk, depth + 1u);
             CExpr* args[4] = {ptr, old_v, ku32(esize), ku32(lane)};
             return builder->make_call(hex::StringView("__hex_neon_ld_lane", 18u), args, 4u, u128, pc, blk);
           }
           if (ins.subop == IR_NEON_ST_LANE) {
             const uint32_t lane = static_cast<uint32_t>(ins.imm & 0xFFu);
             const uint32_t esize = 1u << static_cast<uint32_t>((ins.imm >> 8u) & 3u);
-            CExpr* v = required_cast(u128, build_val_expr(ins.src1, depth + 1u), pc, blk);
+            CExpr* v = vec_u128_operand(ins.src1, pc, blk, depth + 1u);
             CExpr* args[4] = {ptr, v, ku32(esize), ku32(lane)};
             return builder->make_call(hex::StringView("__hex_neon_st_lane", 18u), args, 4u, CType::void_t(), pc, blk);
           }
@@ -3102,7 +3177,7 @@ struct LoweringCtx {
             const uint32_t esize = 1u << static_cast<uint32_t>((ins.imm >> 4u) & 3u);
             const uint32_t reg_bytes = (ins.imm & 1u) ? 16u : 8u;
             const uint32_t lanes = reg_bytes / esize;
-            CExpr* v = required_cast(u128, build_val_expr(ins.src1, depth + 1u), pc, blk);
+            CExpr* v = vec_u128_operand(ins.src1, pc, blk, depth + 1u);
             CExpr* args[6] = {ptr, v, ku32(k), ku32(r), ku32(esize), ku32(lanes)};
             return builder->make_call(hex::StringView("__hex_neon_st_struct_reg", 24u), args, 6u, CType::void_t(), pc, blk);
           }
@@ -3111,9 +3186,12 @@ struct LoweringCtx {
           const CType u32 = CType::u(32u);
           const CType u128 = CType::u(128u);
           auto ku32 = [&](uint32_t v) { return builder->make_const_int(v, u32, false, false, pc, blk); };
+          // HEX-AUD-005: Use vec_u128_operand (bitcast for float/double) instead of
+          // numeric (unsigned __int128) cast, which truncates FP values to integer 1/2/3.
+          // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 3 aud005_*).
           auto as_u128 = [&](uint32_t id) {
             return (id == kNoVal) ? required_cast(u128, ku32(0u), pc, blk)
-                                  : required_cast(u128, build_val_expr(id, depth + 1u), pc, blk);
+                                  : vec_u128_operand(id, pc, blk, depth + 1u);
           };
           const uint32_t top = static_cast<uint32_t>(ins.imm & 0xFFu);
           const uint32_t sz_log2 = static_cast<uint32_t>((ins.imm >> 8u) & 3u);
@@ -3500,6 +3578,14 @@ struct LoweringCtx {
       if (direct_wide_return(id) && is_wide_integer(value)) {
         return required_cast(CType::u(64u), value, ins.pc, ins.block);
       }
+      // Match the inline RHS's architectural W-register result. A signed
+      // temporary must not reintroduce sign extension when read as X.
+      if (ins.reg_class == REG_CLASS_GP && ins.width == 32u &&
+          (ins.op == OP_SEXT || ins.op == OP_FP_FCVTZS) &&
+          value && value->type.ptr_depth == 0u && value->type.kind == CTYPE_INT &&
+          value->type.width_bits == 32u) {
+        return required_cast(CType::u(32u), value, ins.pc, ins.block);
+      }
       return value;
     }
     return build_inst_rhs(id, depth);
@@ -3865,6 +3951,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   IrCallSymbolEntry* call_entries = hex::arena_alloc_zeroed<IrCallSymbolEntry>(scratch_arena, call_cap);
   LoweredCallInfo* lowered_calls = hex::arena_alloc_zeroed<LoweredCallInfo>(scratch_arena, call_cap);
   if (!var_entries || !call_entries || !lowered_calls) {
+    // HEX-AUD-024: Propagate arena OOM so decompile_arm64_ir_v2 reports IRV2_OOM
+    // rather than IRV2_STRUCTURE (regression: test_ir_decompile_native.cpp).
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
@@ -4287,6 +4376,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   uint8_t* vec128_wide = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count + 1u);
   uint32_t* vec128_store_uses = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, inst_count + 1u);
   if (!llsc_role || !token_phi_uses || !effect_count || !vec128_wide || !vec128_store_uses) {
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
@@ -4358,6 +4448,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   if (!compute_sp_offsets(scratch_arena, scratch_arena, input.insts, inst_count,
                           input.phi_args, input.phi_arg_count, &sp_table) ||
       !ms.init(scratch_arena, inst_count)) {
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
@@ -4370,6 +4461,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   uint8_t* callee_saved_spill_only = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_alloc_n);
   uint8_t* elided_restore_load = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_alloc_n);
   if (!has_sp_off || !callee_saved_spill_only || !elided_restore_load) {
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
@@ -4754,6 +4846,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // as a C object, so only SSA-proven frame-record stores stay elidable.
     {
       if (!classify_callee_spills(sp_exposed)) {
+        res.arena_oom = true;
         res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
       }
@@ -5974,6 +6067,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   uint8_t* callee_in_used = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, kSlotV0 + 32u);
   uint8_t* callee_saved_local_used = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, kSlotV0 + 32u);
   if (!callee_in_used || !callee_saved_local_used) {
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
@@ -5994,6 +6088,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.stack_slot_count = stack_slot_count;
   uint8_t* referenced_unnamed = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count > 0u ? inst_count : 1u);
   if (!referenced_unnamed) {
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
@@ -6002,6 +6097,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   StructurerBlock* sblocks = hex::arena_alloc_zeroed<StructurerBlock>(scratch_arena, input.block_count);
   uint32_t* blk_stmt_counts = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, input.block_count);
   if (!sblocks || !blk_stmt_counts) {
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
@@ -6035,6 +6131,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                                   : nullptr;
   uint32_t extra_atomic_count = 0u;
   if (extra_atomic_cap > 0u && !extra_atomic_decls) {
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
@@ -6051,6 +6148,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   CStmt*** blk_stmts = hex::arena_alloc_zeroed<CStmt**>(scratch_arena, input.block_count);
   uint32_t* blk_stmt_written = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, input.block_count);
   if (!blk_stmts || !blk_stmt_written) {
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
@@ -6062,6 +6160,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (blk_stmt_counts[b] > 0u) {
       blk_stmts[b] = hex::arena_alloc_zeroed<CStmt*>(scratch_arena, blk_stmt_counts[b] + 2u);
       if (!blk_stmts[b]) {
+        res.arena_oom = true;
         res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
       }
@@ -6283,6 +6382,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         const bool rhs_is_int = rhs && rhs->type.ptr_depth == 0u &&
             (rhs->type.kind == CTYPE_UINT || rhs->type.kind == CTYPE_INT);
         is_fp = is_fp && !rhs_is_int;
+        if (is_fp && (bytes == 4u || bytes == 8u)) {
+          rhs = lctx.bridge_scalar_fp_bits(rhs, static_cast<uint8_t>(bytes * 8u), ins.pc, b);
+        }
       }
       CExpr* lhs = lctx.build_mem_lvalue(i, ins.src0, bytes, is_s, is_fp, ins.pc, b, 0u);
       // A GP store writes the low bytes of the register, even when its value
@@ -6460,6 +6562,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
 
   if (builder.oom()) {
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
@@ -6486,6 +6589,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const uint32_t bc = input.block_count;
     uint8_t* blk_has_phi = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, bc > 0u ? bc : 1u);
     if (!blk_has_phi) {
+      res.arena_oom = true;
       res.arena_bytes_used = out_arena.used() - arena_start;
       return res;
     }
@@ -6519,6 +6623,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       pred_count = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, bc);
       seen = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, bc);
       if (!phi_head || !phi_next || !pred_count || !seen) {
+        res.arena_oom = true;
         res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
       }
@@ -6677,6 +6782,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       uint32_t* batch_val = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, phi_total);
       uint32_t* batch_tmp = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, phi_total);
       if (!nb || !phi_temps || !phi_temp_for_inst || !batch_dst || !batch_val || !batch_tmp) {
+        res.arena_oom = true;
         res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
       }
@@ -6743,6 +6849,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           for (uint32_t k = 0u; k < n; ++k) {
             CExpr* lhs = lctx.make_var_for_inst(batch_dst[k], pc, stmt_blk);
             CExpr* rhs = lctx.build_val_expr(batch_val[k], 0u);
+            if (lhs && lhs->type.ptr_depth == 0u && lhs->type.kind == CTYPE_FLOAT) {
+              rhs = lctx.bridge_scalar_fp_bits(rhs, lhs->type.width_bits, pc, stmt_blk);
+            }
             arr[w++] = builder.make_assign(lhs, rhs, CASSIGN_EQ, pc, stmt_blk);
           }
         } else {
@@ -6779,7 +6888,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             batch_tmp[k] = ti;
             const PhiTemp& t = phi_temps[ti];
             CExpr* tv = builder.make_var(hex::StringView(t.name, t.name_len), t.type, pc, stmt_blk);
-            arr[w++] = builder.make_assign(tv, lctx.build_val_expr(batch_val[k], 0u), CASSIGN_EQ, pc, stmt_blk);
+            CExpr* rhs = lctx.build_val_expr(batch_val[k], 0u);
+            if (t.type.ptr_depth == 0u && t.type.kind == CTYPE_FLOAT) {
+              rhs = lctx.bridge_scalar_fp_bits(rhs, t.type.width_bits, pc, stmt_blk);
+            }
+            arr[w++] = builder.make_assign(tv, rhs, CASSIGN_EQ, pc, stmt_blk);
           }
           for (uint32_t k = 0u; k < n; ++k) {
             if (batch_tmp[k] == kNoVal) continue;
@@ -6909,6 +7022,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
       }
       if (oom || builder.oom()) {
+        res.arena_oom = true;
         res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
       }
@@ -7074,6 +7188,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   CDecl* params = (param_count > 0u) ? builder.alloc_zero<CDecl>(param_count) : nullptr;
   CDecl* locals = (local_count > 0u) ? builder.alloc_zero<CDecl>(local_count) : nullptr;
   if ((param_count > 0u && !params) || (local_count > 0u && !locals)) {
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }
@@ -7205,6 +7320,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (gaps > 0u) {
       CDecl* np = builder.alloc_zero<CDecl>(pi + gaps);
       if (!np) {
+        res.arena_oom = true;
         res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
       }
@@ -7249,6 +7365,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (gaps > 0u) {
       CDecl* np = builder.alloc_zero<CDecl>(pi + gaps);
       if (!np) {
+        res.arena_oom = true;
         res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
       }
@@ -7313,6 +7430,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (extra > 0u) {
       CDecl* np = builder.alloc_zero<CDecl>(pi + extra);
       if (!np) {
+        res.arena_oom = true;
         res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
       }
@@ -7458,6 +7576,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.diagnostic_unsupported_calls = res.unhandled_op_count != 0u;
 
   if (builder.oom()) {
+    res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
   }

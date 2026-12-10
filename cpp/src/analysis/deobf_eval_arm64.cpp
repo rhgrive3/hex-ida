@@ -164,6 +164,29 @@ void propagate_written_regs(uint32_t insn, uint32_t& written_mask) {
                      is_src_init(written_mask, ra));
     return;
   }
+  // SMADDL / SMSUBL / UMADDL / UMSUBL (op31=1 or 5, sf=1)
+  // PR #10040 review (Devin BUG_0001): mirror mini_arm64_emu widening/high mul
+  // and LSE write propagation so indirect-branch resolution tracks their outputs.
+  if ((insn & 0xFF600000u) == 0x9B200000u) {
+    const uint32_t rm = (insn >> 16) & 31u;
+    const uint32_t ra = (insn >> 10) & 31u;
+    const uint32_t rn = (insn >> 5) & 31u;
+    const uint32_t rd = insn & 31u;
+    set_reg_init(written_mask, rd,
+                 is_src_init(written_mask, rn) && is_src_init(written_mask, rm) &&
+                     is_src_init(written_mask, ra));
+    return;
+  }
+  // SMULH / UMULH (op31=2 or 6, sf=1, o0=0; Ra bits [14:10] are ignored by ARMv8-A).
+  // PR #10040 review (HeyDeer 3fa407cc): match mini_arm64_emu's Ra-ignoring mask.
+  if ((insn & 0xFF608000u) == 0x9B400000u) {
+    const uint32_t rm = (insn >> 16) & 31u;
+    const uint32_t rn = (insn >> 5) & 31u;
+    const uint32_t rd = insn & 31u;
+    set_reg_init(written_mask, rd,
+                 is_src_init(written_mask, rn) && is_src_init(written_mask, rm));
+    return;
+  }
   // LDP / STP
   if ((insn & 0x3E000000u) == 0x28000000u) {
     const uint32_t mode = (insn >> 23) & 3u;
@@ -211,6 +234,21 @@ void propagate_written_regs(uint32_t insn, uint32_t& written_mask) {
       set_reg_init(written_mask, insn & 31u, base_ok);
     }
     set_reg_init(written_mask, rn, base_ok);
+    return;
+  }
+  // ARMv8.1-A LSE Atomic Memory Operations: LDADD/LDCLR/LDEOR/LDSET/SWP (any A/R)
+  if ((insn & 0x3F200C00u) == 0x38200000u) {
+    const uint32_t rs = (insn >> 16) & 31u;
+    const bool o3 = ((insn >> 15) & 1u) != 0u;
+    const uint32_t opc = (insn >> 12) & 7u;
+    const uint32_t rn = (insn >> 5) & 31u;
+    const uint32_t rt = insn & 31u;
+    const bool is_swp = o3 && (opc == 0u);
+    const bool is_arith_bit = !o3 && (opc <= 3u);
+    if (is_swp || is_arith_bit) {
+      set_reg_init(written_mask, rt,
+                   is_src_init(written_mask, rn) && is_src_init(written_mask, rs));
+    }
     return;
   }
 }

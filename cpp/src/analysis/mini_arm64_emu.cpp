@@ -1976,6 +1976,68 @@ HexStatus emu_step_core(const EmuCoreView& state, const uint8_t* code_ptr, uint3
     return HEX_OK;
   }
 
+  // 13b. Data Processing 3-source (64-bit widening/high multiply):
+  // SMADDL/SMSUBL (SMULL/SMNEGL), UMADDL/UMSUBL (UMULL/UMNEGL), SMULH, UMULH.
+  // ARMv8-A C4.1.94: sf=1, op54=00, bits[28:24]=11011.
+  if ((insn & 0xFF000000u) == 0x9B000000u) {
+    const uint32_t op31 = (insn >> 21) & 7u;
+    const bool o0 = ((insn >> 15) & 1u) != 0u;
+    const uint32_t rm = (insn >> 16) & 31u;
+    const uint32_t ra = (insn >> 10) & 31u;
+    const uint32_t rn = (insn >> 5) & 31u;
+    const uint32_t rd = insn & 31u;
+    if (op31 == 1u || op31 == 5u) {
+      // SMADDL/SMSUBL (op31=1) and UMADDL/UMSUBL (op31=5): 32x32 -> 64 +/- Ra.
+      uint64_t a = 0ULL;
+      uint64_t b = 0ULL;
+      uint64_t acc = 0ULL;
+      if (!read_gpr(state, sh, rn, false, false, a) ||
+          !read_gpr(state, sh, rm, false, false, b) ||
+          !read_gpr(state, sh, ra, false, true, acc)) {
+        return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+      }
+      uint64_t prod = 0ULL;
+      if (op31 == 1u) {
+        const int64_t sa = static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(a)));
+        const int64_t sb = static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(b)));
+        prod = static_cast<uint64_t>(sa * sb);
+      } else {
+        prod = static_cast<uint64_t>(static_cast<uint32_t>(a)) *
+               static_cast<uint64_t>(static_cast<uint32_t>(b));
+      }
+      const uint64_t res = o0 ? (acc - prod) : (acc + prod);
+      write_gpr(state, sh, rd, res, false, true);
+      *state.pc = next_pc;
+      return HEX_OK;
+    }
+    if ((op31 == 2u || op31 == 6u) && !o0) {
+      // SMULH (op31=2) / UMULH (op31=6): upper 64 bits of 64x64 product; Ra is ignored.
+      uint64_t a = 0ULL;
+      uint64_t b = 0ULL;
+      if (!read_gpr(state, sh, rn, false, true, a) ||
+          !read_gpr(state, sh, rm, false, true, b)) {
+        return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+      }
+      const uint64_t a_lo = static_cast<uint32_t>(a);
+      const uint64_t a_hi = a >> 32;
+      const uint64_t b_lo = static_cast<uint32_t>(b);
+      const uint64_t b_hi = b >> 32;
+      const uint64_t p0 = a_lo * b_lo;
+      const uint64_t p1 = a_lo * b_hi;
+      const uint64_t p2 = a_hi * b_lo;
+      const uint64_t p3 = a_hi * b_hi;
+      const uint64_t mid = (p0 >> 32) + static_cast<uint32_t>(p1) + static_cast<uint32_t>(p2);
+      uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+      if (op31 == 2u) {
+        if ((a >> 63) != 0ULL) hi -= b;
+        if ((b >> 63) != 0ULL) hi -= a;
+      }
+      write_gpr(state, sh, rd, hi, false, true);
+      *state.pc = next_pc;
+      return HEX_OK;
+    }
+  }
+
   // 14. Conditional Select: CSEL / CSINC / CSINV / CSNEG (bit 29 S must be 0)
   if ((insn & 0x3FE00800u) == 0x1A800000u) {
     const bool is64 = ((insn >> 31) & 1u) != 0u;
@@ -2505,6 +2567,50 @@ HexStatus emu_step_core(const EmuCoreView& state, const uint8_t* code_ptr, uint3
     }
     *state.pc = next_pc;
     return HEX_OK;
+  }
+
+  // 21b. ARMv8.1-A LSE Atomic Memory Operations: LDADD/LDCLR/LDEOR/LDSET/SWP (any A/R)
+  // Encoding: size[31:30] 111 000 A[23] R[22] 1 Rs[20:16] o3[15] opc[14:12] 00 Rn[9:5] Rt[4:0]
+  if ((insn & 0x3F200C00u) == 0x38200000u) {
+    const uint32_t size = (insn >> 30) & 3u;
+    const uint32_t rs = (insn >> 16) & 31u;
+    const bool o3 = ((insn >> 15) & 1u) != 0u;
+    const uint32_t opc = (insn >> 12) & 7u;
+    const uint32_t rn = (insn >> 5) & 31u;
+    const uint32_t rt = insn & 31u;
+    const bool is_swp = o3 && (opc == 0u);
+    const bool is_arith_bit = !o3 && (opc <= 3u);
+    if (is_swp || is_arith_bit) {
+      const uint32_t width = 1u << size;
+      const bool is64 = (size == 3u);
+      uint64_t addr = 0ULL;
+      uint64_t src = 0ULL;
+      if (!read_gpr(state, sh, rn, true, true, addr) ||
+          !read_gpr(state, sh, rs, false, is64, src)) {
+        return set_fault(state, kFaultUninitRead, HEX_ERR_RESOURCE_LIMIT);
+      }
+      // PR #10040 review (Devin BUG_0002): ARMv8.1-A LSE atomics require natural
+      // alignment to the access width; unaligned addresses fault without updating
+      // memory or Rt. Regression: test_mini_arm64_emu_native.cpp.
+      uint64_t old_val = 0ULL;
+      if ((addr & (static_cast<uint64_t>(width) - 1ULL)) != 0ULL ||
+          !mem_read(state, sh, code_ptr, eff_len, addr, width, old_val)) {
+        return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
+      }
+      uint64_t new_val = src;
+      if (!is_swp) {
+        if (opc == 0u) new_val = old_val + src;
+        else if (opc == 1u) new_val = old_val & ~src;
+        else if (opc == 2u) new_val = old_val ^ src;
+        else new_val = old_val | src;
+      }
+      if (!mem_write(state, sh, addr, width, new_val)) {
+        return set_fault(state, HEX_ARM64_FAULT_MEM_OOB, HEX_ERR_RESOURCE_LIMIT);
+      }
+      write_gpr(state, sh, rt, old_val, false, is64);
+      *state.pc = next_pc;
+      return HEX_OK;
+    }
   }
 
   // 22. FP / SIMD instructions (v2 only; v1 fails closed with UNSUPPORTED_INSN)
