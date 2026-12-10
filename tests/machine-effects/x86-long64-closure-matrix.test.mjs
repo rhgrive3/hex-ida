@@ -39,6 +39,13 @@ await forEachX86BrowserSession(async ({engine,browserVersion,decodeAndLift})=>{
       const bytes=bytesFromX86Long64WitnessHex(hex);
       const [{decoded:instruction,effects}]=await decodeAndLift(bytes,0x100000n+BigInt(id)*0x20n);
       assert.equal(instruction.instructionCode,id,`${engine}: exact canonical witness ID: ${name}`);
+      if (name === 'maskmovdqu') {
+        const store=effects.operations.find((op)=>op.intrinsicId==='x86.simd.maskmovdqu');
+        assert.equal(store?.effectSummary.memoryRead.scope,'none',`${engine}: maskmovdqu has no memory input`);
+        assert.equal(store.effectSummary.memoryWrite.accesses[0].addressExpr.base.registerId,'rdi');
+        assert.equal(store.effectSummary.memoryWrite.accesses[0].widthBits,128);
+        assert.equal(store.metadata.maskBit,'high-bit-of-each-byte');
+      }
       observed.set(instruction,effects);
       decodedRows.push({id,name,hex,instruction});
     }
