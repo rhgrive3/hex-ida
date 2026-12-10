@@ -310,13 +310,23 @@ bool has_nested_or_array_members(const TypeDesc& desc) {
   return false;
 }
 
+// A nested C union is one physical member whose alternatives start at zero.
+inline bool is_union_member(const MemberDesc& member) {
+  const char* type = member.type_name;
+  const char* p = nullptr;
+  size_t len = 0u;
+  return type && !has_char(type, '*') && strip_type_qualifiers_span(type, p, len) &&
+      len >= 5u && span_eq_ci(p, 5u, "union") && (len == 5u || is_space(p[5]));
+}
+
 // Validate each nested member against its own declared storage extent before
 // flattening. Array metadata describes the element size, not the whole array.
 bool validate_member_extents(const MemberDesc* members, uint32_t count,
                              uint32_t parent_bytes, uint32_t depth,
                              bool require_tiling, uint64_t parent_offset = 0u,
                              uint32_t parent_alignment = 0u,
-                             uint32_t* out_max_align = nullptr) {
+                             uint32_t* out_max_align = nullptr,
+                             bool union_members = false) {
   if (!members || count == 0u || count > 64u || depth > kMaxFlattenDepth) return false;
   uint64_t cursor = 0u;
   for (uint32_t i = 0u; i < count; ++i) {
@@ -334,7 +344,7 @@ bool validate_member_extents(const MemberDesc* members, uint32_t count,
     }
     const uint64_t start = m.byte_offset;
     const uint64_t end = start + static_cast<uint64_t>(repeat - 1u) * stride + bytes;
-    if (start < cursor || (require_tiling && start != cursor) ||
+    if ((union_members ? start != 0u : (start < cursor || (require_tiling && start != cursor))) ||
         end > UINT32_MAX || (parent_bytes > 0u && end > parent_bytes)) return false;
     if ((m.sub_members == nullptr) != (m.sub_member_count == 0u)) return false;
     // A missing intermediate alignment must not erase known ancestor or
@@ -351,8 +361,8 @@ bool validate_member_extents(const MemberDesc* members, uint32_t count,
     if (m.sub_member_count > 0u &&
         !validate_member_extents(m.sub_members, m.sub_member_count, bytes,
                                  depth + 1u, require_tiling, parent_offset + start,
-                                 effective_alignment, out_max_align)) return false;
-    cursor = end;
+                                 effective_alignment, out_max_align, is_union_member(m))) return false;
+    cursor = union_members && cursor > end ? cursor : end;
   }
   return !require_tiling || parent_bytes == 0u || cursor == parent_bytes;
 }
@@ -628,7 +638,8 @@ bool flatten_recursive(
     uint32_t depth,
     MemberDesc* out_leaves,
     uint32_t max_leaves,
-    uint32_t* io_count) {
+    uint32_t* io_count,
+    bool long_double_64) {
   if (depth > kMaxFlattenDepth || !members || member_count == 0u) return false;
   for (uint32_t i = 0u; i < member_count; ++i) {
     const MemberDesc& m = members[i];
@@ -644,9 +655,60 @@ bool flatten_recursive(
       if (step > UINT32_MAX - base_plus) return false;
       const uint32_t elem_off = base_plus + step;
       if (m.sub_members != nullptr && m.sub_member_count > 0u) {
-        if (!flatten_recursive(
-                m.sub_members, m.sub_member_count, elem_off, depth + 1u,
-                out_leaves, max_leaves, io_count)) {
+        if (is_union_member(m)) {
+          // The union alternatives describe overlapping values. An HFA/HVA
+          // contributes the largest homogeneous alternative, provided every
+          // alternative has the same base width and compatible lane kind.
+          MemberDesc largest[4]{};
+          uint32_t largest_count = 0u;
+          uint32_t union_bits = 0u;
+          uint32_t union_bytes = 0u;
+          bool union_fp = true;
+          bool union_vec = true;
+          for (uint32_t j = 0u; j < m.sub_member_count; ++j) {
+            MemberDesc variant[4]{};
+            uint32_t variant_count = 0u;
+            if (!flatten_recursive(m.sub_members + j, 1u, elem_off, depth + 1u,
+                                   variant, 4u, &variant_count, long_double_64) ||
+                variant_count == 0u) return false;
+            if (union_bits == 0u) {
+              union_bits = variant[0].bits;
+              union_bytes = variant[0].bytes;
+            }
+            if (union_bytes == 0u) return false;
+            const MemberDesc& alt = m.sub_members[j];
+            const uint32_t alt_bytes = alt.bytes > 0u ? alt.bytes : ceil_div(alt.bits, 8u);
+            const uint32_t alt_repeat = alt.array_count > 1u ? alt.array_count : 1u;
+            const uint32_t alt_stride = alt.element_stride > 0u ? alt.element_stride : alt_bytes;
+            const uint64_t alt_extent = static_cast<uint64_t>(alt_repeat - 1u) * alt_stride + alt_bytes;
+            if (static_cast<uint64_t>(variant_count) * union_bytes != alt_extent) return false;
+            for (uint32_t k = 0u; k < variant_count; ++k) {
+              const MemberDesc& leaf = variant[k];
+              if (leaf.bits != union_bits || leaf.bytes != union_bytes ||
+                  static_cast<uint64_t>(leaf.byte_offset) !=
+                      static_cast<uint64_t>(elem_off) + static_cast<uint64_t>(k) * union_bytes) return false;
+              union_fp = union_fp && is_fp_leaf_type(leaf, long_double_64);
+              const bool vec = !leaf.explicit_non_vector && (is_vec_leaf_type(leaf) ||
+                  (leaf.type_name == nullptr && (leaf.bits == 64u || leaf.bits == 128u) &&
+                   static_cast<uint64_t>(leaf.bytes) * 8u == leaf.bits));
+              union_vec = union_vec && vec;
+            }
+            if (variant_count > largest_count) {
+              largest_count = variant_count;
+              for (uint32_t k = 0u; k < largest_count; ++k) largest[k] = variant[k];
+            }
+          }
+          const uint32_t member_bytes = m.bytes > 0u ? m.bytes : ceil_div(m.bits, 8u);
+          if ((!union_fp && !union_vec) || largest_count > max_leaves - *io_count ||
+              static_cast<uint64_t>(largest_count) * union_bytes != member_bytes) return false;
+          for (uint32_t k = 0u; k < largest_count; ++k) {
+            largest[k].explicit_non_fp = largest[k].explicit_non_fp || !union_fp;
+            largest[k].explicit_non_vector = largest[k].explicit_non_vector || !union_vec;
+            out_leaves[(*io_count)++] = largest[k];
+          }
+        } else if (!flatten_recursive(
+                       m.sub_members, m.sub_member_count, elem_off, depth + 1u,
+                       out_leaves, max_leaves, io_count, long_double_64)) {
           return false;
         }
       } else {
@@ -2668,7 +2730,7 @@ bool flatten_homogeneous_aggregate(
   if (!validate_member_extents(members, member_count, total_bytes, 0u, true)) return false;
   const uint32_t limit = max_leaves < 4u ? max_leaves : 4u;
   uint32_t count = 0u;
-  if (!flatten_recursive(members, member_count, 0u, 0u, out_leaves, limit, &count)) {
+  if (!flatten_recursive(members, member_count, 0u, 0u, out_leaves, limit, &count, long_double_64)) {
     return false;
   }
   if (count < 1u || count > 4u) return false;
