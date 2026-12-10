@@ -18,8 +18,8 @@ const addr = (v) => { const out = []; for (let i = 0; i < 8; i++) out.push(Numbe
 const ref4 = (v) => [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff];
 
 const abbrev = Uint8Array.from([
-  // 0 (root): compile_unit, no children
-  ...uleb(9), 0x11, 0x00, 0x00, 0x00,
+  // 9 (root): compile_unit with children
+  ...uleb(9), 0x11, 0x01, 0x00, 0x00,
   // 1: subprogram declaration: name/string, type/ref4, declaration/flag_present,
   // external/flag_present
   ...uleb(1), 0x2e, 0x00,
@@ -54,6 +54,7 @@ const abbrev = Uint8Array.from([
     ...uleb(0x12), ...uleb(0x0b),
     ...uleb(0x3f), ...uleb(0x0c),
     0x00, 0x00,
+  ...uleb(6), 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, // named typedef with a type reference
   0x00,
 ]);
 
@@ -66,7 +67,7 @@ function buildDebugInfo(specTarget) {
   const dieB = [...uleb(2), ...ref4(specTarget), ...addr(0x1000n), 0x10];
   // DIE C: base type "int"
   const dieC = [...uleb(3), ...str('int'), 4, 5];
-  const debug_info = Uint8Array.from([0, 0, 0, 0, 0x04, 0x00, 0, 0, 0, 0, 8, ...rootDie, ...dieA, ...dieB, ...dieC]);
+  const debug_info = Uint8Array.from([0, 0, 0, 0, 0x04, 0x00, 0, 0, 0, 0, 8, ...rootDie, ...dieA, ...dieB, ...dieC, 0]);
   new DataView(debug_info.buffer).setUint32(0, debug_info.length - 4, true);
   return debug_info;
 }
@@ -86,7 +87,9 @@ function buildLinkedDebugInfo(emit) {
     address(value) { body.push(...addr(value)); },
     byte(value) { body.push(value); },
   };
+  builder.code(9);
   emit(builder);
+  builder.code(0);
   const debug_info = Uint8Array.from([0, 0, 0, 0, 0x04, 0x00, 0, 0, 0, 0, 8, ...body]);
   const view = new DataView(debug_info.buffer);
   view.setUint32(0, debug_info.length - 4, true);
@@ -174,4 +177,20 @@ test('#5738: definition-owned name and type override specification attributes', 
   assert.equal(symbol.descriptor.external, false, 'a direct false external flag overrides inherited true');
   assert.equal(symbol.descriptor.complete, true);
   assert.equal(type.descriptor.complete, true);
+});
+
+test('#10044: a bounded noncyclic typedef chain retains the outer name', () => {
+  const { debug_info, offsets } = buildLinkedDebugInfo((b) => {
+    b.label('definition'); b.code(5); b.ref('declaration'); b.string('f'); b.ref('T34'); b.address(0x4000n); b.byte(0x10); b.byte(1);
+    b.label('declaration'); b.code(1); b.string('f'); b.ref('T34');
+    b.label('base'); b.code(3); b.string('int'); b.byte(4); b.byte(5);
+    for (let index = 0; index <= 34; index += 1) {
+      const name = 'T' + index;
+      b.label(name); b.code(6); b.string(name); b.ref(index > 0 ? 'T' + (index - 1) : 'base');
+    }
+  });
+  const { types } = probe(debug_info);
+  const definition = types.find((record) => record.entityId === 'dwarf_die_' + offsets.definition);
+  assert.equal(definition?.descriptor.claim.name, 'T34');
+  assert.equal(definition.descriptor.complete, false);
 });
