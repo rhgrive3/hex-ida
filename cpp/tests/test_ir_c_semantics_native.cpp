@@ -1658,6 +1658,7 @@ int main(void) {
         << "  _Static_assert(_Generic(aud_fp_zero_phi_f64(0u), double:1, default:0), \"zero PHI FP64 return\");\n"
         << "  assert(f32u(aud_fp_zero_phi_f32(0u)) == 0u && f32u(aud_fp_zero_phi_f32(1u)) == 0u);\n"
         << "  assert(f64u(aud_fp_zero_phi_f64(0u)) == 0ULL && f64u(aud_fp_zero_phi_f64(1u)) == 0ULL);\n"
+        << "  fp_side_effect = 99u;\n"
         << "  _Static_assert(_Generic(aud_fp32_zero_passthrough((void*)&fp_side_effect, 0u, 1.5f), float:1, default:0), \"FP32 ABI return\");\n"
         << "  _Static_assert(_Generic(aud_fp64_zero_passthrough((void*)&fp_side_effect, 0u, 1.5), double:1, default:0), \"FP64 ABI return\");\n"
         << "  assert(f32u(aud_fp32_zero_passthrough((void*)&fp_side_effect, 0u, 1.5f)) == 0x3FC00000u && fp_side_effect == 99u);\n"
