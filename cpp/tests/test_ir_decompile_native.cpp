@@ -1266,7 +1266,60 @@ static void test_svc_without_syscall_contract_is_rejected() {
   }
 }
 
+// HEX-AUD-024: Backend arena OOM during ir_c_backend must always report
+// HEX_ERR_OOM / IRV2_OOM rather than masquerading as IRV2_STRUCTURE.
+static void test_backend_oom_never_misclassified_as_structure() {
+  // Loop + diamond + stack frame function to exercise backend arena allocations.
+  const uint32_t words[] = {
+      0xD10083FFu,  // sub sp, sp, #32
+      0xA9017BFDu,  // stp x29, x30, [sp, #16]
+      0x910043FDu,  // add x29, sp, #16
+      0x52800008u,  // mov w8, #0
+      0xB9000FE8u,  // str w8, [sp, #12]
+      0x7100003Fu,  // cmp w1, #0
+      0x540000C0u,  // b.eq done
+      0xB9400FE9u,  // loop: ldr w9, [sp, #12]
+      0x0B000129u,  // add w9, w9, w0
+      0xB9000FE9u,  // str w9, [sp, #12]
+      0x71000421u,  // subs w1, w1, #1
+      0x54FFFF81u,  // b.ne loop
+      0xB9400FE0u,  // done: ldr w0, [sp, #12]
+      0xA9417BFDu,  // ldp x29, x30, [sp, #16]
+      0x910083FFu,  // add sp, sp, #32
+      0xD65F03C0u,  // ret
+  };
+  bool saw_oom = false;
+  bool saw_ok = false;
+  // Sweep out_arena and scratch_arena budgets across the backend allocation frontier.
+  const size_t out_sizes[] = {4u * 1024u, 8u * 1024u, 12u * 1024u, 16u * 1024u, 24u * 1024u, 32u * 1024u, 64u * 1024u, 256u * 1024u};
+  const size_t scratch_sizes[] = {160u * 1024u, 180u * 1024u, 200u * 1024u, 220u * 1024u, 256u * 1024u, 512u * 1024u};
+  for (size_t osz : out_sizes) {
+    for (size_t ssz : scratch_sizes) {
+      hex::Arena out, scratch;
+      out.init_fixed(g_out_buf1, osz);
+      scratch.init_fixed(g_scratch_buf1, ssz);
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(words) / sizeof(words[0]);
+      in.base_addr = kBase;
+      in.name = "oom_sweep";
+      in.name_len = 9u;
+      IrV2Result res{};
+      const auto err = decompile_arm64_ir_v2(out, scratch, in, &res);
+      if (err == HEX_OK) {
+        saw_ok = true;
+      } else {
+        CHECK(err == HEX_ERR_OOM);
+        CHECK(res.failed_stage == IRV2_OOM);
+        saw_oom = true;
+      }
+    }
+  }
+  CHECK(saw_oom && saw_ok);
+}
+
 int main() {
+  test_backend_oom_never_misclassified_as_structure();
   test_svc_without_syscall_contract_is_rejected();
   test_phi_with_narrow_counter_keeps_pointer_param_wide();
   test_void_callee_residue_is_not_a_return_value();

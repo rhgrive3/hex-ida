@@ -561,7 +561,39 @@ void test_phi_join_and_bidirectional_propagation() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Pointer + offset -> STRUCT_OFFSET, struct field loads, widths, SEXT/ZEXT/ASR
+// 4. Nested PHI with a narrow sibling must preserve concrete wide producers.
+// ---------------------------------------------------------------------------
+void test_nested_phi_concrete_width_floor() {
+  const uint32_t prog[] = {
+      enc_cbz_x(1u, 3), enc_ldr_w(0u, 0u), enc_b(7),
+      enc_cbz_x(2u, 3), enc_ldr_x(0u, 0u, 8u), enc_b(2),
+      enc_ldr_x(0u, 0u, 16u), enc_str_x(0u, 3u), enc_b(1), enc_ret(),
+  };
+  SsaHarness h;
+  h.build(prog, sizeof(prog) / sizeof(prog[0]));
+  const uint32_t outer = h.ret_val();
+  assert(h.live(outer) && h.fn.insts[outer].op == sir::OP_PHI);
+  TypeEnv env;
+  env.reset();
+  IrTypeMap map{};
+  TypePropStats stats{};
+  assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map, nullptr, &stats) == HEX_OK);
+  const IrInst& phi = h.fn.insts[outer];
+  bool nested = false;
+  for (uint32_t k = 0u; k < phi.phi_cnt; ++k) {
+    const uint32_t iv = h.fn.phi_args[phi.phi_off + k].val;
+    if (h.live(iv) && h.fn.insts[iv].op == sir::OP_PHI) {
+      nested = true;
+      assert(map.type_of(iv).bit_width == 64u);
+    }
+  }
+  assert(nested);
+  assert(map.type_of(outer).bit_width == 64u);
+  ++g_checks;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pointer + offset -> STRUCT_OFFSET, struct field loads, widths, SEXT/ZEXT/ASR
 // ---------------------------------------------------------------------------
 void test_pointer_offset_and_mem_ops() {
   hex_engine_user_ctx_reset();
@@ -1762,6 +1794,7 @@ int main(void) {
   test_til_call_from_call_site_meta();
   test_long_call_symbol_til_lookup();
   test_phi_join_and_bidirectional_propagation();
+  test_nested_phi_concrete_width_floor();
   test_pointer_offset_and_mem_ops();
   test_type_conflict_diagnostics();
   test_unmounted_til_degradation();

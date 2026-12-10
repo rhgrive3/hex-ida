@@ -240,6 +240,8 @@ struct SsaFunction {
   // Summary metadata
   uint32_t entry_mem_token = kNoVal;
   uint32_t max_param_count = 0u;
+  // Zero with ret_is_fp && has_ret_val means the scalar FP width is deferred
+  // until independent type evidence is checked by the decompilation pipeline.
   uint8_t ret_width = 0u;
   bool has_ret_val = false;
   bool ret_is_fp = false;
