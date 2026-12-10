@@ -432,7 +432,127 @@ bool read_padding_span(int32_t obj, PaddingSpan& span) {
       read_layout_u32(obj, kLayoutBytes, span.bytes, true, true);
 }
 
-bool parse_members_array(int32_t arr_id, const MemberDesc*& out_ptr, uint32_t& out_count) {
+bool is_ascii_type_space(char c) {
+  return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+// #9993: an explicit enum class hint (abiClass/class/kind) is integral and
+// cannot occupy an FP/HFA lane, e.g. members [{type:'double',kind:'enum'}]
+// under an HFA struct must classify partial (not v0,v1) in both profiles.
+// 'enum\fResult' and '\fconst\fenum Result' also describe integral members
+// (tests/abi/arm64-abi-wasm-js-conformance.test.mjs).
+// Mirrors the JS explicitNonFpMember `^enum(?: |$)` anchor after stripping
+// leading cvr qualifiers, so 'enumResult' is not an enum hint.
+bool is_enum_class_hint(const char* hint) {
+  if (!hint) return false;
+  const char* p = hint;
+  for (;;) {
+    while (is_ascii_type_space(*p)) ++p;
+    bool stripped = false;
+    constexpr const char* quals[] = {"const", "volatile", "restrict"};
+    for (const char* q : quals) {
+      size_t i = 0u;
+      while (q[i] != '\0' && ascii_lower(p[i]) == q[i]) ++i;
+      if (q[i] == '\0' && is_ascii_type_space(p[i])) {
+        p += i;
+        stripped = true;
+        break;
+      }
+    }
+    if (!stripped) break;
+  }
+  if (!p[0] || !p[1] || !p[2] || !p[3]) return false;
+  if (ascii_lower(p[0]) != 'e' || ascii_lower(p[1]) != 'n' || ascii_lower(p[2]) != 'u' ||
+      ascii_lower(p[3]) != 'm') {
+    return false;
+  }
+  const char after = p[4];
+  return after == '\0' || is_ascii_type_space(after);
+}
+
+// #9993 B6eaK: nested member subtrees are materialized as sub_members
+// (parse_members_array_rec pass 2) so the classifier flatten path allocates
+// by homogeneous leaf count. Contradictions the scan finds on any descendant
+// (defined below, after known_scalar_member_kind) additionally propagate to
+// the enclosing member's explicit_non_fp for the classifier HFA gate.
+bool member_subtree_has_fp_contradiction(int32_t obj, uint32_t depth);
+bool member_subtree_has_nonvector_contradiction(int32_t obj, uint32_t depth);
+
+bool same_layout_json(int32_t lhs, int32_t rhs, uint32_t depth, uint32_t& budget);
+
+// Resolve a member's nested physical member list the way canonicalAggregate
+// Layout's memberList does in JS: owners are the member, its layout chain,
+// its returnAggregate alias and that alias's layout chain; a numeric count
+// beside an array is only a consistency check. Conflicting alias spellings
+// fail closed (same_layout_json), never by picking one silently.
+bool find_nested_member_list(int32_t obj, int32_t& out_arr) {
+  out_arr = -1;
+  int64_t count_hint = -1;
+  int32_t owners[32];
+  uint32_t owner_count = 0u;
+  owners[owner_count++] = obj;
+  int32_t cur = obj;
+  for (;;) {
+    const int32_t lay = obj_get(cur, "layout");
+    if (lay < 0 || g_ws.nodes[lay].kind != JsonNode::OBJ) break;
+    if (owner_count >= 32u) return false;
+    owners[owner_count++] = lay;
+    cur = lay;
+  }
+  const int32_t ret_agg = obj_get(obj, "returnAggregate");
+  if (ret_agg >= 0 && g_ws.nodes[ret_agg].kind == JsonNode::OBJ) {
+    if (owner_count >= 32u) return false;
+    owners[owner_count++] = ret_agg;
+    cur = ret_agg;
+    for (;;) {
+      const int32_t lay = obj_get(cur, "layout");
+      if (lay < 0 || g_ws.nodes[lay].kind != JsonNode::OBJ) break;
+      if (owner_count >= 32u) return false;
+      owners[owner_count++] = lay;
+      cur = lay;
+    }
+  } else if (ret_agg >= 0 && g_ws.nodes[ret_agg].kind != JsonNode::BOOL &&
+             g_ws.nodes[ret_agg].kind != JsonNode::NUL) {
+    return false;
+  }
+  constexpr const char* list_keys[] = {"members", "fields", "elements"};
+  for (uint32_t o = 0u; o < owner_count; ++o) {
+    for (const char* key : list_keys) {
+      const int32_t id = obj_get(owners[o], key);
+      if (id < 0) continue;
+      const JsonNode& value = g_ws.nodes[id];
+      if (value.kind == JsonNode::NUM) {
+        if (!value.exact_int || value.int_val < 0) return false;
+        if (count_hint >= 0 && count_hint != value.int_val) return false;
+        count_hint = value.int_val;
+        continue;
+      }
+      if (value.kind != JsonNode::ARR) return false;
+      if (out_arr < 0) {
+        out_arr = id;
+      } else if (out_arr != id) {
+        uint32_t budget = kMaxJsonNodes;
+        if (!same_layout_json(out_arr, id, 0u, budget)) return false;
+      }
+    }
+  }
+  if (out_arr >= 0 && count_hint >= 0) {
+    uint32_t length = 0u;
+    for (int32_t child = g_ws.nodes[out_arr].first_child; child >= 0;
+         child = g_ws.nodes[child].next_sibling) {
+      ++length;
+    }
+    if (count_hint != static_cast<int64_t>(length)) return false;
+  }
+  return true;
+}
+
+
+bool parse_members_array_rec(int32_t arr_id, const MemberDesc*& out_ptr,
+                             uint32_t& out_count, uint32_t depth) {
+  // Depth mirrors canonicalAggregateLayout (depth > 16 -> null) and the
+  // classifier flatten bound (kMaxFlattenDepth = 16).
+  if (depth > 16u) return false;
   if (arr_id < 0 || g_ws.nodes[arr_id].kind != JsonNode::ARR) return false;
   const uint32_t start = g_ws.member_count;
   uint32_t count = 0u;
@@ -444,7 +564,29 @@ bool parse_members_array(int32_t arr_id, const MemberDesc*& out_ptr, uint32_t& o
     MemberDesc& md = g_ws.members[g_ws.member_count++];
     mem_zero(&md, sizeof(md));
     get_str(c, "type", md.type_name);
-    if (!md.type_name) get_str(c, "name", md.type_name);
+    // #9993: 'name' is the field name for ordinary members and must not
+    // become the member type (an ordinary {name:'uint64_t'} field stays
+    // FP by bits). Capture it separately; the classifier consults it only
+    // for a proven complex parent, where legacy descriptors use name for
+    // the unnamed component's type. A present 'type' (even empty) wins.
+    get_str(c, "name", md.member_name);
+    // Preserve explicit non-FP class evidence rather than losing it at the JSON boundary.
+    constexpr const char* class_keys[] = {"abiClass", "class", "kind"};
+    for (const char* key : class_keys) {
+      const char* hint = nullptr;
+      if (get_str(c, key, hint) && (cstr_eq_ci(hint, "integer") || cstr_eq_ci(hint, "pointer") ||
+          cstr_eq_ci(hint, "ptr") || cstr_eq_ci(hint, "gp") || cstr_eq_ci(hint, "vector") ||
+          cstr_eq_ci(hint, "hva") || is_enum_class_hint(hint))) {
+        md.explicit_non_fp = true;
+      }
+      // #9993 nested HVA guard: kind:'vector'/'hva' above is non-FP but
+      // correct HVA evidence, so it must not become a non-vector
+      // contradiction. Enum/integer/pointer/gp hints do.
+      if (get_str(c, key, hint) && (cstr_eq_ci(hint, "integer") || cstr_eq_ci(hint, "pointer") ||
+          cstr_eq_ci(hint, "ptr") || cstr_eq_ci(hint, "gp") || is_enum_class_hint(hint))) {
+        md.explicit_non_vector = true;
+      }
+    }
     if (!read_layout_u32(c, kLayoutBits, md.bits, true, true) ||
         !read_layout_u32(c, kLayoutBytes, md.bytes, false, true) ||
         !read_layout_u32(c, kLayoutOffset, md.byte_offset, true, false) ||
@@ -452,12 +594,52 @@ bool parse_members_array(int32_t arr_id, const MemberDesc*& out_ptr, uint32_t& o
       g_ws.member_count = start;
       return false;
     }
+    // #9993 B6eaK (PRRT_kwDOTzQT387B6eaK): a contradiction on any nested
+    // leaf (e.g. an inner struct holding {type:'double',kind:'enum'})
+    // belongs to this member at the classifier boundary. Nested members
+    // are materialized as sub_members in pass 2 below so the classifier
+    // flattens by leaf count; this scan additionally propagates
+    // container-node contradictions (which flatten ignores) onto the
+    // enclosing member for the classifier's HFA gate. The scan never
+    // consults the field `name`, so {name:'enum'} stays a valid ordinary
+    // FP field. Failing input: outer members at offsets 0/8 with one
+    // double leaf each, second leaf kind:'enum' -> partial.
+    if (member_subtree_has_fp_contradiction(c, 0u)) md.explicit_non_fp = true;
+    if (member_subtree_has_nonvector_contradiction(c, 0u)) md.explicit_non_vector = true;
     ++count;
   }
   if (!count) return false;
+  // Pass 2: materialize each member's nested list as sub_members. Parsing a
+  // whole level first keeps every level contiguous in the workspace, which
+  // the classifier's pointer+count MemberDesc arrays require; nested levels
+  // append after their parent level and are linked from the parent slots.
+  uint32_t index = 0u;
+  for (int32_t c = g_ws.nodes[arr_id].first_child; c >= 0;
+       c = g_ws.nodes[c].next_sibling) {
+    int32_t nested_arr = -1;
+    if (!find_nested_member_list(c, nested_arr)) {
+      g_ws.member_count = start;
+      return false;
+    }
+    if (nested_arr >= 0 && g_ws.nodes[nested_arr].first_child >= 0) {
+      const MemberDesc* sub_ptr = nullptr;
+      uint32_t sub_count = 0u;
+      if (!parse_members_array_rec(nested_arr, sub_ptr, sub_count, depth + 1u)) {
+        g_ws.member_count = start;
+        return false;
+      }
+      g_ws.members[start + index].sub_members = sub_ptr;
+      g_ws.members[start + index].sub_member_count = sub_count;
+    }
+    ++index;
+  }
   out_ptr = g_ws.members + start;
   out_count = count;
   return true;
+}
+
+bool parse_members_array(int32_t arr_id, const MemberDesc*& out_ptr, uint32_t& out_count) {
+  return parse_members_array_rec(arr_id, out_ptr, out_count, 0u);
 }
 
 enum class ScalarMemberKind { Unknown, NonFp, F16, BF16, F32, F64 };
@@ -485,6 +667,175 @@ ScalarMemberKind known_scalar_member_kind(const char* type) {
     if (*p == '*') return ScalarMemberKind::NonFp;
   }
   return ScalarMemberKind::Unknown;
+}
+
+// #9993 B6eaK: walk a member's nested member lists (members/fields/
+// elements on the member or its layout/returnAggregate alias, mirroring
+// canonicalAggregateLayout memberList in JS) and report any node whose
+// explicit evidence contradicts an FP/HFA lane: a non-FP class hint, an
+// enum type spelling, a known integer/pointer type, or an FP spelling
+// whose width contradicts its proven bits (a nested node with no proven
+// bits cannot prove an FP leaf either). The field `name` is deliberately
+// never read: {name:'enum'} or {name:'uint64_t'} with a double (or
+// absent) type is an ordinary FP field and must stay valid. The result
+// propagates to the enclosing top-level MemberDesc::explicit_non_fp in
+// parse_members_array_rec. Nested leaves are also materialized as
+// sub_members there; the scan covers container-node contradictions
+// flatten itself ignores.
+bool member_subtree_has_fp_contradiction(int32_t obj, uint32_t depth) {
+  if (obj < 0 || g_ws.nodes[obj].kind != JsonNode::OBJ) return true;
+  if (depth > 32u) return true;
+  constexpr const char* class_keys[] = {"abiClass", "class", "kind"};
+  for (const char* key : class_keys) {
+    const char* hint = nullptr;
+    if (get_str(obj, key, hint) && (cstr_eq_ci(hint, "integer") || cstr_eq_ci(hint, "pointer") ||
+        cstr_eq_ci(hint, "ptr") || cstr_eq_ci(hint, "gp") || cstr_eq_ci(hint, "vector") ||
+        cstr_eq_ci(hint, "hva") || is_enum_class_hint(hint))) {
+      return true;
+    }
+  }
+  const char* type = nullptr;
+  const bool has_type = get_str(obj, "type", type);
+  if (has_type && is_enum_class_hint(type)) return true;
+  // Strip leading cvr qualifiers so 'const float' / 'const uint64_t' read
+  // as the scalar lane they spell in JS (known_scalar_member_kind itself
+  // compares whole spellings, matching the bridge's existing top-level
+  // HFA loop vocabulary).
+  const char* scalar_type = has_type ? type : nullptr;
+  if (scalar_type) {
+    for (;;) {
+      while (*scalar_type == ' ' || *scalar_type == '\t' || *scalar_type == '\n' ||
+             *scalar_type == '\r') {
+        ++scalar_type;
+      }
+      bool stripped = false;
+      constexpr const char* quals[] = {"const", "volatile", "restrict"};
+      for (const char* q : quals) {
+        size_t i = 0u;
+        while (q[i] != '\0' && ascii_lower(scalar_type[i]) == q[i]) ++i;
+        if (q[i] == '\0' && (scalar_type[i] == ' ' || scalar_type[i] == '\t' ||
+                             scalar_type[i] == '\n' || scalar_type[i] == '\r')) {
+          scalar_type += i;
+          stripped = true;
+          break;
+        }
+      }
+      if (!stripped) break;
+    }
+  }
+  const ScalarMemberKind scalar_kind = known_scalar_member_kind(scalar_type);
+  if (scalar_kind == ScalarMemberKind::NonFp) return true;
+  if (scalar_kind != ScalarMemberKind::Unknown) {
+    const uint32_t lane_bits = scalar_kind == ScalarMemberKind::F64 ? 64u
+        : scalar_kind == ScalarMemberKind::F32 ? 32u : 16u;
+    uint32_t bits = 0u;
+    if (!read_layout_u32(obj, kLayoutBits, bits, false, true) || bits != lane_bits) return true;
+  }
+  const int32_t layout = obj_get(obj, "layout");
+  const int32_t ret_agg = obj_get(obj, "returnAggregate");
+  const int32_t owners[] = {obj,
+                            layout >= 0 && g_ws.nodes[layout].kind == JsonNode::OBJ ? layout : -1,
+                            ret_agg >= 0 && g_ws.nodes[ret_agg].kind == JsonNode::OBJ ? ret_agg : -1};
+  constexpr const char* list_keys[] = {"members", "fields", "elements"};
+  for (int32_t owner : owners) {
+    if (owner < 0) continue;
+    // A returnAggregate/layout owner may itself carry a nested layout alias.
+    const int32_t sub_owners[] = {owner, obj_get(owner, "layout")};
+    for (int32_t sub_owner : sub_owners) {
+      if (sub_owner < 0 || g_ws.nodes[sub_owner].kind != JsonNode::OBJ) continue;
+      for (const char* key : list_keys) {
+        const int32_t arr = obj_get(sub_owner, key);
+        if (arr < 0 || g_ws.nodes[arr].kind != JsonNode::ARR) continue;
+        for (int32_t child = g_ws.nodes[arr].first_child; child >= 0;
+             child = g_ws.nodes[child].next_sibling) {
+          if (member_subtree_has_fp_contradiction(child, depth + 1u)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// #9993 nested HVA guard: like member_subtree_has_fp_contradiction, but
+// for vector lanes. Report any node whose explicit evidence contradicts
+// a short-vector lane: an enum/integer/pointer/gp class hint, an enum
+// type spelling, or a known scalar type (FP or integer -- e.g. a
+// uint64_t leaf sized 128 bits, or double leaves under hva:true, both
+// exact-baseline hva-unproven). kind:'vector'/'hva' hints are correct
+// HVA evidence and never contradict here; the field `name` is never
+// read. The result propagates to the enclosing member's
+// explicit_non_vector, which only the classifier's nested flatten path
+// consults, leaving flat legacy HVA acceptance unchanged.
+bool member_subtree_has_nonvector_contradiction(int32_t obj, uint32_t depth) {
+  if (obj < 0 || g_ws.nodes[obj].kind != JsonNode::OBJ) return true;
+  if (depth > 32u) return true;
+  constexpr const char* class_keys[] = {"abiClass", "class", "kind"};
+  for (const char* key : class_keys) {
+    const char* hint = nullptr;
+    if (get_str(obj, key, hint) && (cstr_eq_ci(hint, "integer") || cstr_eq_ci(hint, "pointer") ||
+        cstr_eq_ci(hint, "ptr") || cstr_eq_ci(hint, "gp") || is_enum_class_hint(hint))) {
+      return true;
+    }
+  }
+  const char* type = nullptr;
+  const bool has_type = get_str(obj, "type", type);
+  if (has_type && is_enum_class_hint(type)) return true;
+  const char* scalar_type = has_type ? type : nullptr;
+  if (scalar_type) {
+    for (;;) {
+      while (*scalar_type == ' ' || *scalar_type == '\t' || *scalar_type == '\n' ||
+             *scalar_type == '\r') {
+        ++scalar_type;
+      }
+      bool stripped = false;
+      constexpr const char* quals[] = {"const", "volatile", "restrict"};
+      for (const char* q : quals) {
+        size_t i = 0u;
+        while (q[i] != '\0' && ascii_lower(scalar_type[i]) == q[i]) ++i;
+        if (q[i] == '\0' && (scalar_type[i] == ' ' || scalar_type[i] == '\t' ||
+                             scalar_type[i] == '\n' || scalar_type[i] == '\r')) {
+          scalar_type += i;
+          stripped = true;
+          break;
+        }
+      }
+      if (!stripped) break;
+    }
+  }
+  if (known_scalar_member_kind(scalar_type) != ScalarMemberKind::Unknown) return true;
+  if (scalar_type) {
+    constexpr const char* extra_scalars[] = {
+        "long double", "_Float128", "__float128", "float128_t", "f128", "binary128",
+        "signed", "signed char", "unsigned char", "signed short", "unsigned short",
+        "signed short int", "unsigned short int", "signed int", "signed long",
+        "signed long long", "_Bool",
+    };
+    for (const char* extra : extra_scalars) {
+      if (cstr_eq_ci(scalar_type, extra)) return true;
+    }
+  }
+  const int32_t layout = obj_get(obj, "layout");
+  const int32_t ret_agg = obj_get(obj, "returnAggregate");
+  const int32_t owners[] = {obj,
+                            layout >= 0 && g_ws.nodes[layout].kind == JsonNode::OBJ ? layout : -1,
+                            ret_agg >= 0 && g_ws.nodes[ret_agg].kind == JsonNode::OBJ ? ret_agg : -1};
+  constexpr const char* list_keys[] = {"members", "fields", "elements"};
+  for (int32_t owner : owners) {
+    if (owner < 0) continue;
+    const int32_t sub_owners[] = {owner, obj_get(owner, "layout")};
+    for (int32_t sub_owner : sub_owners) {
+      if (sub_owner < 0 || g_ws.nodes[sub_owner].kind != JsonNode::OBJ) continue;
+      for (const char* key : list_keys) {
+        const int32_t arr = obj_get(sub_owner, key);
+        if (arr < 0 || g_ws.nodes[arr].kind != JsonNode::ARR) continue;
+        for (int32_t child = g_ws.nodes[arr].first_child; child >= 0;
+             child = g_ws.nodes[child].next_sibling) {
+          if (member_subtree_has_nonvector_contradiction(child, depth + 1u)) return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 // Compare alternate layout spellings structurally. Object key order is irrelevant,
@@ -712,6 +1063,14 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
     return d;
   }
 
+  // Legacy top-level member descriptors are supported by the JS API. Merge
+  // them with any nested layout, rejecting conflicting evidence.
+  if (obj_get(obj_id, "members") >= 0 || obj_get(obj_id, "fields") >= 0 ||
+      obj_get(obj_id, "elements") >= 0 || obj_get(obj_id, "padding") >= 0 ||
+      obj_get(obj_id, "paddings") >= 0 || obj_get(obj_id, "paddingBytes") >= 0) {
+    read_structured_return_layout(obj_id, obj_id, d);
+    return d;
+  }
   const int32_t lay = obj_get(obj_id, "layout");
   if (lay >= 0 && g_ws.nodes[lay].kind == JsonNode::OBJ) {
     d.has_layout = true;

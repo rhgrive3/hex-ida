@@ -19797,6 +19797,11 @@
       "path": "tests/ci/ci-hardening-and-workflows.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/abi/issue-9993-complex-type-names.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

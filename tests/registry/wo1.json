@@ -1835,6 +1835,14 @@
       "needs": [
         "clang"
       ]
+    },
+    {
+      "path": "cpp/tests/test_arm64_complex_type_names_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
     }
   ]
 }
