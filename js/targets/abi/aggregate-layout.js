@@ -493,10 +493,8 @@ function explicitFpWidthMismatch(member, longDoubleBits) {
 // v0/v1); only type/abiClass/class/kind evidence on a real member or
 // leaf node counts.
 function layoutChildMembers(member) {
-  const owners = [member];
-  if (record(member?.layout)) owners.push(member.layout);
-  if (record(member?.returnAggregate)) owners.push(member.returnAggregate);
-  if (record(member?.returnAggregate?.layout)) owners.push(member.returnAggregate.layout);
+  // Traverse the same layout aliases as the physical layout validator.
+  const owners = [member, ...aggregateNestedLayouts(member)];
   const children = [];
   for (const owner of owners) {
     for (const alias of ['members', 'fields', 'elements']) {
@@ -602,7 +600,8 @@ export function nestedHvaLayoutInvalid(layoutEvidence, hva, elementBits) {
   if (!hva || !layoutEvidence || !Array.isArray(layoutEvidence.members)) return false;
   if (!layoutEvidence.members.some((member) => layoutChildMembers(member).length > 0)) return false;
   if (elementBits !== 64 && elementBits !== 128) return true;
-  return layoutEvidence.members.some((member) => nestedMemberTreeSome(member, nestedHvaContradictionNode));
+  // A nested aggregate must check direct siblings as well as nested leaves.
+  return layoutEvidence.members.some((member) => memberTreeSome(member, nestedHvaContradictionNode));
 }
 
 /**
