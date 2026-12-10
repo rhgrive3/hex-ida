@@ -415,7 +415,47 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
             str_contains_ci(flat_hint, "hfa") || str_contains_ci(flat_hint, "homogeneous");
         const bool wants_hva = desc.is_hva == TriBool::TRUE_VAL ||
             str_contains_ci(flat_hint, "hva");
-        out.members_homogeneous = (!wants_hfa || is_hfa_flat) && (!wants_hva || is_hva_flat);
+        // #9993: the bridge scan propagates any nested FP contradiction
+        // (including on container nodes flatten itself ignores) to the
+        // top-level member's explicit_non_fp. An HFA/complex parent must
+        // not flatten over it. An HVA parent ignores explicit_non_fp
+        // (kind:'vector'/'hva' is correct HVA evidence there, mirroring
+        // JS where the member-tree FP check is gated on !hva) but must
+        // not flatten over explicit_non_vector: an enum/integer/pointer
+        // hint or known scalar type on a nested leaf or container
+        // (e.g. float32x4_t with kind:'enum' under hva:true, exact
+        // baseline native hva-unproven) is not a vector lane.
+        const bool complex_parent_flat =
+            has_complex_spelling(desc.type_name ? desc.type_name : "", flat_hint,
+                                 desc.has_layout || desc.members != nullptr ||
+                                     desc.is_aggregate == TriBool::TRUE_VAL);
+        bool top_explicit_non_fp = false;
+        for (uint32_t i = 0u; i < desc.member_count; ++i) {
+          if (desc.members[i].explicit_non_fp) { top_explicit_non_fp = true; break; }
+        }
+        bool top_explicit_non_vector = false;
+        for (uint32_t i = 0u; i < desc.member_count; ++i) {
+          if (desc.members[i].explicit_non_vector) { top_explicit_non_vector = true; break; }
+        }
+        bool complex_leaves_ok = true;
+        if (complex_parent_flat) {
+          for (uint32_t i = 0u; i < leaf_count; ++i) {
+            const char* effective_type = nullptr;
+            if (leaves[i].type_name != nullptr && leaves[i].type_name[0] != '\0') {
+              effective_type = leaves[i].type_name;
+            } else {
+              effective_type = leaves[i].type_name ? leaves[i].type_name : leaves[i].member_name;
+            }
+            if (effective_type != nullptr) {
+              MemberDesc effective = leaves[i];
+              effective.type_name = effective_type;
+              if (!is_fp_leaf_type(effective, long_double_64)) { complex_leaves_ok = false; break; }
+            }
+          }
+        }
+        out.members_homogeneous = (!wants_hfa || is_hfa_flat) && (!wants_hva || is_hva_flat) &&
+            !(wants_hfa && top_explicit_non_fp) && !(wants_hva && top_explicit_non_vector) &&
+            !(complex_parent_flat && (top_explicit_non_fp || !complex_leaves_ok));
         return out;
       }
     }
@@ -706,7 +746,13 @@ inline bool is_fp_leaf_type(const MemberDesc& m, bool long_double_64) {
   if (m.explicit_non_fp) return false;
   if (m.bits != 16u && m.bits != 32u && m.bits != 64u && m.bits != 128u) return false;
   if (m.bytes > 0u && m.bytes * 8u != m.bits) return false;
-  if (!m.type_name) return false;
+  // #9993: an absent type spelling proves nothing against an FP lane,
+  // mirroring the direct-member loop (effective_type == nullptr skips the
+  // check) and JS explicitNonFpMember. A present-but-empty spelling is not
+  // absent: it falls through and fails below, as a complex parent requires
+  // (its effective type is "" rather than the captured member_name).
+  // Explicit contradictions still fail above via explicit_non_fp.
+  if (!m.type_name) return true;
   if (has_pointer_spelling(m.type_name, "")) return false;
   const char* p = nullptr;
   size_t len = 0u;
@@ -2627,26 +2673,44 @@ bool flatten_homogeneous_aggregate(
   }
   if (count < 1u || count > 4u) return false;
 
-  const bool first_fp = is_fp_leaf_type(out_leaves[0], long_double_64);
-  const bool first_vec = !first_fp && is_vec_leaf_type(out_leaves[0]);
-  if (!first_fp && !first_vec) return false;
-
   const uint32_t elem_bits = out_leaves[0].bits;
   const uint32_t elem_bytes = out_leaves[0].bytes;
   if (elem_bits == 0u || elem_bytes == 0u || elem_bytes * 8u != elem_bits) return false;
 
+  // #9993 nested HFA/HVA distinction: a leaf proves an FP lane via
+  // is_fp_leaf_type and a vector lane via is_vec_leaf_type, except that
+  // an unnamed 64/128-bit leaf (no type spelling; shape proven by the
+  // canonical layout) proves either lane and the parent's HFA/HVA claim
+  // resolves it, mirroring JS. An explicit_non_vector contradiction
+  // (kind:'enum'/'integer', an enum or known scalar type, e.g. a
+  // float32x4_t leaf tagged kind:'enum' or a uint64_t leaf at 128 bits
+  // under hva:true -- exact baseline native: hva-unproven, candidate
+  // leaf-count flattening wrongly allocated v0,v1) defeats the vector
+  // lane even when the spelling matches; kind:'vector'/'hva' evidence
+  // is explicit_non_fp but never explicit_non_vector, so it stays
+  // valid. This flatten path is nested-only; flat legacy acceptance in
+  // validate_canonical_layout's direct loop is unchanged.
+  bool all_fp = true;
+  bool all_vec = true;
   for (uint32_t i = 0u; i < count; ++i) {
     const MemberDesc& leaf = out_leaves[i];
-    if (first_fp && !is_fp_leaf_type(leaf, long_double_64)) return false;
-    if (first_vec && !is_vec_leaf_type(leaf)) return false;
+    if (!is_fp_leaf_type(leaf, long_double_64)) all_fp = false;
+    bool vec_ok = is_vec_leaf_type(leaf);
+    if (!vec_ok && leaf.type_name == nullptr &&
+        (leaf.bits == 64u || leaf.bits == 128u) && leaf.bytes * 8u == leaf.bits) {
+      vec_ok = true;
+    }
+    if (leaf.explicit_non_vector) vec_ok = false;
+    if (!vec_ok) all_vec = false;
     if (leaf.bits != elem_bits || leaf.bytes != elem_bytes) return false;
     if (leaf.byte_offset != i * elem_bytes) return false;
   }
+  if (!all_fp && !all_vec) return false;
   if (total_bytes > 0u && total_bytes != count * elem_bytes) return false;
 
   if (out_leaf_count) *out_leaf_count = count;
-  if (out_is_hfa) *out_is_hfa = first_fp;
-  if (out_is_hva) *out_is_hva = first_vec;
+  if (out_is_hfa) *out_is_hfa = all_fp;
+  if (out_is_hva) *out_is_hva = all_vec;
   if (out_elem_bits) *out_elem_bits = elem_bits;
   if (out_elem_bytes) *out_elem_bytes = elem_bytes;
   return true;

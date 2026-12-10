@@ -3,6 +3,11 @@ import {
   aggregateLayoutDescriptorPresent,
   aggregateRequiresIndirectCopy,
   canonicalAggregateLayout,
+  memberTreeExplicitNonFp,
+  memberTreeFpWidthMismatch,
+  nestedHvaLayoutInvalid,
+  nestedMemberTreeSome,
+  nestedVectorLeafNode,
 } from './aggregate-layout.js';
 
 function callPrototypeOf(insn, opts) {
@@ -90,37 +95,20 @@ function complexTypeSpelling(type, cls, aggregateEvidence = false) {
 function complexBaseType(type) {
   return type.replace(/\b(?:_complex|complex|__complex__|__complex|const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
 }
-function explicitNonFpMember(member) {
-  const names = [member.type,member.abiClass,member.class,member.kind].filter(v=>v!=null).map(v=>String(v).toLowerCase().trim());
-  // #9993: an explicit enum member is integral and cannot occupy an HFA lane.
-  return names.some(v => /\*|^enum(?: |$)|^(?:u?int(?:8|16|32|64|128)?(?:_t)?|u?long(?: long)?(?: int)?|(?:un)?signed(?: (?:char|short|int|long|long long)(?: int)?)?|short(?: int)?|char|bool|_bool|integer|pointer|ptr|gp|vector|hva|__int128)$/.test(v.replace(/\b(?:const|volatile|restrict)\b/g,' ').trim().replace(/\s+/g,' ')));
-}
-
-function explicitFpWidthMismatch(member, longDoubleBits) {
-  const raw = member.type;
-  if (typeof raw !== 'string') return false;
-  const spelling = raw.toLowerCase().replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g, ' ').trim().replace(/\s+/g, ' ');
-  let width;
-  if (/^(?:_float16|__fp16|float16_t|half|fp16|f16)$/.test(spelling)) width = 16;
-  else if (/^(?:float|float32_t|f32|binary32)$/.test(spelling)) width = 32;
-  else if (/^(?:double|float64_t|f64|binary64)$/.test(spelling)) width = 64;
-  else if (spelling === 'long double') width = longDoubleBits;
-  else if (/^(?:_float128|__float128|float128_t|f128|binary128)$/.test(spelling)) width = 128;
-  return width !== undefined && (member.bits !== width || member.bytes !== width / 8);
-}
-
 function complexLayoutMatches(type,layout,longDoubleBits) {
   const base=complexBaseType(type);
   const width=({float:32,double:64,'long double':longDoubleBits})[base];
-  if (!width || !layout || layout.bits!==width*2 || layout.bytes!==width/4 || layout.padding.length || layout.members.length!==2) return false;
+  if (!width || !layout || layout.bits!==width*2 || layout.bytes!==width/4 || layout.padding.length) return false;
   const spellings=width===32?['float','float32_t','f32','binary32']:width===64?['double','float64_t','f64','binary64',...(longDoubleBits===64?['long double']:[])]:['long double','_float128','__float128','float128_t','f128','binary128'];
-  return layout.members.every((m,i)=>{
+  const leafMembers = layout.leafMembers ?? layout.members;
+  if (!Array.isArray(leafMembers) || leafMembers.length!==2) return false;
+  return leafMembers.every((m,i)=>{
     // #9993: complex components are unnamed. Legacy descriptors use name
     // for the component's type, unlike named fields in an ordinary HFA.
     const t=m.type??m.name;
     const normalized=t==null?null:String(t).toLowerCase().replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ');
     return m.bits===width && m.bytes===width/8 && m.byteOffset===i*width/8 &&
-      !explicitNonFpMember(m) && (normalized===null || spellings.includes(normalized));
+      !memberTreeExplicitNonFp(m) && (normalized===null || spellings.includes(normalized));
   });
 }
 function parameterAbiClass(param, options = {}) {
@@ -177,14 +165,21 @@ function parameterAbiClass(param, options = {}) {
     ? canonicalAggregateLayout(param, 0, { allowLegacyHomogeneousPlacementAlignment: homogeneous && !aggregateMetadataInvalid && !(hfa && hva) })
     : null;
   const canonicalMembers = layoutEvidence?.members ?? null;
+  // #9993: a nested HFA/HVA allocates by homogeneous leaf count. When a
+  // canonical layout is proven, its flattened leafMembers (absolute offsets
+  // from the same recursive validation) are authoritative for count/element
+  // width; immediate members only describe the outer spans. Legacy numeric
+  // or top-level counts apply only when no canonical layout exists.
+  const leafMembers = layoutEvidence ? (layoutEvidence.leafMembers ?? canonicalMembers) : null;
   const rawMembers = param?.members ?? param?.elements ?? canonicalMembers ?? param?.count;
   const memberArray = Array.isArray(rawMembers) ? rawMembers : null;
   const declaredMembers = memberArray ? memberArray.length : Number(rawMembers);
-  const members = homogeneous && Number.isSafeInteger(declaredMembers) && declaredMembers >= 1 && declaredMembers <= 4
+  const members = homogeneous && leafMembers ? leafMembers.length
+    : homogeneous && Number.isSafeInteger(declaredMembers) && declaredMembers >= 1 && declaredMembers <= 4
     ? declaredMembers : homogeneous ? 0 : 1;
   const explicitBits = Number(layoutEvidence?.bits ?? param?.bits ?? param?.sizeBits);
   const firstMemberBits = memberArray?.length ? Number(memberArray[0]?.bits ?? memberArray[0]?.sizeBits) : null;
-  const explicitElementBits = Number(canonicalMembers?.[0]?.bits
+  const explicitElementBits = Number(leafMembers?.[0]?.bits ?? canonicalMembers?.[0]?.bits
     ?? param?.elementBits ?? param?.memberBits ?? firstMemberBits);
   const explicitTotalBitsProven = Number.isSafeInteger(explicitBits) && explicitBits > 0;
   const elementBits = homogeneous
@@ -192,21 +187,23 @@ function parameterAbiClass(param, options = {}) {
       : 0
     : null;
   const homogeneousMembersMatch = !homogeneous || !!layoutEvidence
-    && layoutEvidence.members.length === members
-    && layoutEvidence.members.every((member) => member.bits === elementBits);
-  const homogeneousElementBytes = homogeneous && layoutEvidence?.members?.length
-    ? layoutEvidence.members[0].bytes : null;
+    && leafMembers.length === members
+    && leafMembers.every((member) => member.bits === elementBits);
+  const homogeneousElementBytes = homogeneous && leafMembers?.length
+    ? leafMembers[0].bytes : null;
   const homogeneousBytesMatch = !homogeneous || !!homogeneousElementBytes
-    && layoutEvidence.members.every((member) => member.bytes === homogeneousElementBytes);
+    && leafMembers.every((member) => member.bytes === homogeneousElementBytes);
   const homogeneousOffsetsMatch = !homogeneous || !!homogeneousElementBytes
-    && layoutEvidence.members.every((member, index) => member.byteOffset === index * homogeneousElementBytes);
+    && leafMembers.every((member, index) => member.byteOffset === index * homogeneousElementBytes);
   const homogeneousSizeMatches = !homogeneous || !explicitTotalBitsProven
     || (members >= 1 && elementBits > 0 && explicitBits === members * elementBits);
+  const nestedHvaInvalid = nestedHvaLayoutInvalid(layoutEvidence, hva, elementBits);
+  const nestedVectorLeafInvalid = !!layoutEvidence && layoutEvidence.members.some(member => nestedMemberTreeSome(member, nestedVectorLeafNode));
   const homogeneousLayoutProven = !homogeneous && !aggregateMetadataInvalid
     || (!!layoutEvidence && members >= 1 && members <= 4 && elementBits >= 8
       && Number.isSafeInteger(elementBits) && Number.isSafeInteger(homogeneousElementBytes)
       && homogeneousSizeMatches && homogeneousMembersMatch && homogeneousBytesMatch
-      && homogeneousOffsetsMatch && (!hfa || (!layoutEvidence.members.some(member => explicitFpWidthMismatch(member, options?.longDoubleBits===64?64:128)) && !layoutEvidence.members.some(member => explicitNonFpMember(member)))) && (!complex || (complexLayoutMatches(type,layoutEvidence,options?.longDoubleBits===64?64:128) && !(hfaMeta.present && hfaMeta.value===false) && !hva)) && hfaMeta.value !== null && hvaMeta.value !== null
+      && homogeneousOffsetsMatch && (!hfa || (!layoutEvidence.members.some(member => memberTreeFpWidthMismatch(member, options?.longDoubleBits===64?64:128)) && !layoutEvidence.members.some(member => memberTreeExplicitNonFp(member)) && !nestedVectorLeafInvalid)) && !nestedHvaInvalid && (!complex || (complexLayoutMatches(type,layoutEvidence,options?.longDoubleBits===64?64:128) && !(hfaMeta.present && hfaMeta.value===false) && !hva)) && hfaMeta.value !== null && hvaMeta.value !== null
       && !(hfaMeta.value === true && hvaMeta.value === true));
   // A plain aggregate has no ABI placement until its logical size is proven.
   // Do not let the scalar fallback below turn an un-sized struct/union into a
@@ -562,9 +559,15 @@ function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, co
     ?? returnAggregate?.members ?? returnAggregate?.memberCount ?? returnAggregate?.elements
     ?? returnAggregate?.count ?? returnAggregate?.hfaCount ?? returnAggregate?.hvaCount
     ?? layoutEvidence?.members;
-  const members = Array.isArray(rawMembers) ? rawMembers.length : Number(rawMembers);
+  // #9993: nested returns allocate by homogeneous leaf count from the
+  // canonical layout when proven; top-level member counts/widths apply only
+  // to the legacy no-layout path.
+  const leafMembers = layoutEvidence ? (layoutEvidence.leafMembers ?? layoutEvidence.members ?? null) : null;
+  const members = leafMembers ? leafMembers.length
+    : Array.isArray(rawMembers) ? rawMembers.length : Number(rawMembers);
   const rawElementBits = proto?.elementBits ?? proto?.memberBits ?? proto?.returnElementBits
-    ?? (Array.isArray(rawMembers) ? rawMembers[0]?.bits ?? rawMembers[0]?.sizeBits : null)
+    ?? (leafMembers ? leafMembers[0]?.bits ?? leafMembers[0]?.sizeBits
+      : Array.isArray(rawMembers) ? rawMembers[0]?.bits ?? rawMembers[0]?.sizeBits : null)
     ?? returnAggregate?.elementBits ?? returnAggregate?.memberBits ?? returnAggregate?.returnElementBits
     ?? layoutEvidence?.members?.[0]?.bits;
   const elementBits = Number(rawElementBits);
@@ -577,14 +580,15 @@ function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, co
     return { invalid:true };
   }
   const kind = hvaMeta.value === true || cls.includes('hva') ? 'hva' : 'hfa';
-  const elementBytes = layoutEvidence?.members?.[0]?.bytes ?? Math.ceil(elementBits / 8);
+  const elementBytes = leafMembers?.[0]?.bytes ?? layoutEvidence?.members?.[0]?.bytes ?? Math.ceil(elementBits / 8);
   const bytes = layoutEvidence?.bytes ?? elementBytes * members;
-  if (layoutEvidence && (layoutEvidence.members.length !== members
+  if (layoutEvidence && (leafMembers.length !== members
     || !Number.isSafeInteger(elementBytes) || elementBytes <= 0
-    || layoutEvidence.members.some((member, index) => member.bits !== elementBits
+    || leafMembers.some((member, index) => member.bits !== elementBits
       || member.bytes !== elementBytes || member.byteOffset !== index * elementBytes)
     || bytes !== elementBytes * members
-    || (kind === 'hfa' && (layoutEvidence.members.some(member => explicitFpWidthMismatch(member, longDoubleBits)) || layoutEvidence.members.some(member => explicitNonFpMember(member))))
+    || (kind === 'hfa' && (layoutEvidence.members.some(member => memberTreeFpWidthMismatch(member, longDoubleBits)) || layoutEvidence.members.some(member => memberTreeExplicitNonFp(member)) || layoutEvidence.members.some(member => nestedMemberTreeSome(member, nestedVectorLeafNode))))
+    || (kind === 'hva' && nestedHvaLayoutInvalid(layoutEvidence, true, elementBits))
     || hfaMeta.value === null || hvaMeta.value === null
     || (hfaMeta.value === true && hvaMeta.value === true))) return { invalid:true };
   return { kind, members, elementBits, bits:returnBits, bytes, elementBytes };

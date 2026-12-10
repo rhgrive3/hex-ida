@@ -4,11 +4,69 @@ import {classifyDarwinArm64Arguments,DARWIN_ARM64_ABI} from '../../js/targets/ab
 const m=(t,i,b=64)=>({type:t,bits:b,bytes:b/8,byteOffset:i*b/8,alignment:b/8});
 const fp=[m("double",0),m("double",1)],gp=[m("uint64_t",0),m("uint64_t",1)];
 const common={bits:128,bytes:16,alignment:8};
+// #9993 B6eaK (PRRT_kwDOTzQT387B6eaK): nested leaf evidence must reach
+// the HFA check. Outer struct members at offsets 0/8 each hold one leaf;
+// an enum/integer/FP-mismatched leaf inside an inner struct is integral
+// and must not occupy an FP lane, while a leaf merely *named* "enum" (or
+// "uint64_t") with a double type is an ordinary FP field and stays valid.
+const nestedLeaf=(extra={})=>({type:"double",bits:64,bytes:8,byteOffset:0,alignment:8,...extra});
+const nestedOuter=(i,leaf,alias="members")=>({type:"struct Inner",bits:64,bytes:8,byteOffset:i*8,alignment:8,[alias]:[leaf]});
+const nestedParam=(leaf,alias="members")=>({type:"struct Outer",hfa:true,members:[nestedOuter(0,nestedLeaf(),alias),nestedOuter(1,leaf,alias)]});
+// #9993 leaf-count allocation: a nested HFA/HVA occupies one FP/SIMD register
+// per homogeneous LEAF, not per immediate member. Failing inputs on the old
+// top-count code: one 128-bit outer holding two doubles allocated only v0
+// (elemBits read as the outer 128), and two 128-bit outers holding two
+// doubles each allocated v0,v1 instead of v0..v3.
+const leafD=(i=0)=>({...nestedLeaf(),byteOffset:i*8});
+const innerD=(leaves,off)=>{const bits=leaves.length*64;return {type:"struct Inner",bits,bytes:bits/8,byteOffset:off,alignment:8,members:leaves};};
+const leafParam=(members,bits)=>({type:"struct Outer",hfa:true,bits,bytes:bits/8,alignment:8,members});
+const nested2Param=leafParam([innerD([leafD(),leafD(1)],0)],128);
+// #9993 nested HVA guard: a nested vector lane claimed by an HVA parent
+// must carry vector (or unnamed, shape-proven) evidence, not an explicit
+// enum/integer kind or a known scalar type. Failing input on the old
+// leaf-count code: inner struct with float32x4_t leaves, second leaf
+// kind:'enum' (or type:'uint64_t' at 128 bits, or double scalar leaves
+// under hva:true) allocated v0,v1 instead of hva-unproven; exact
+// baseline native was partial/unknown for the enum-kind case. Flat
+// legacy descriptors are unchanged (control below), and a leaf merely
+// named 'enum' or tagged kind:'vector' stays valid.
+const vecLeaf=(i=0,extra={})=>({type:"float32x4_t",bits:128,bytes:16,byteOffset:i*16,alignment:16,...extra});
+const intVecLeaf=(i=0)=>({type:"int32x4_t",bits:128,bytes:16,byteOffset:i*16,alignment:16});
+const unnamedVecLeaf=(i=0)=>({bits:128,bytes:16,byteOffset:i*16,alignment:16});
+const nestedVecOuter=(leaves)=>({type:"struct Inner",bits:256,bytes:32,byteOffset:0,alignment:16,members:leaves});
+const nestedHvaParam=(leaves)=>({type:"struct Outer",hva:true,bits:256,bytes:32,alignment:16,members:[nestedVecOuter(leaves)]});
 const cases=[
 ["normal GP",{type:"struct Pair",aggregate:true,members:gp},["x0","x1"]],["normal HFA",{type:"struct Pair",hfa:true,members:fp},["v0","v1"]],
 ["HFA with enum member type",{type:"struct Pair",hfa:true,members:[m("const enum Result",0),fp[1]]},[]],
 ["HFA with enum member kind",{type:"struct Pair",hfa:true,members:[{...fp[0],kind:"enum"},fp[1]]},[]],
 ["HFA with enum field name",{type:"struct Pair",hfa:true,members:fp.map(({type,...x},i)=>({...x,name:i===0?"enum":"other"}))},["v0","v1"]],
+["nested HFA valid",nestedParam(nestedLeaf()),["v0","v1"]],
+["nested HFA enum kind leaf",nestedParam(nestedLeaf({kind:"enum"})),[]],
+["nested HFA enum type leaf",nestedParam(nestedLeaf({type:"enum Result"})),[]],
+["nested HFA integer type leaf",nestedParam(nestedLeaf({type:"uint64_t"})),[]],
+["nested HFA FP width mismatch leaf",nestedParam(nestedLeaf({type:"float"})),[]],
+["nested HFA enum field name",nestedParam(nestedLeaf({name:"enum"})),["v0","v1"]],
+["nested HFA enum field name no type",nestedParam({name:"enum",bits:64,bytes:8,byteOffset:0,alignment:8}),["v0","v1"]],
+["nested HFA uint64 field name",nestedParam(nestedLeaf({name:"uint64_t"})),["v0","v1"]],
+["nested HFA enum kind fields alias",nestedParam(nestedLeaf({kind:"enum"}),"fields"),[]],
+["nested HFA enum kind layout alias",{type:"struct Outer",hfa:true,members:[nestedOuter(0,nestedLeaf()),{type:"struct Inner",bits:64,bytes:8,byteOffset:8,alignment:8,layout:{members:[nestedLeaf({kind:"enum"})]}}]},[]],
+["nested HFA leaf count 1 outer x2",nested2Param,["v0","v1"]],
+["nested HFA leaf count 2 outer x2",leafParam([innerD([leafD(),leafD(1)],0),innerD([leafD(),leafD(1)],16)],256),["v0","v1","v2","v3"]],
+["nested HFA leaf count asymmetric",leafParam([innerD([leafD(),leafD(1)],0),{...leafD(),byteOffset:16},{...leafD(),byteOffset:24}],256),["v0","v1","v2","v3"]],
+["nested HFA leaf count 1 outer x4 float",{type:"struct Outer",hfa:true,bits:128,bytes:16,alignment:4,members:[{type:"struct Inner",bits:128,bytes:16,byteOffset:0,alignment:4,members:[0,1,2,3].map(i=>m("float",i,32))}]},["v0","v1","v2","v3"]],
+["nested HFA deep leaf count",leafParam([{type:"struct Inner2",bits:128,bytes:16,byteOffset:0,alignment:8,members:[innerD([leafD(),leafD(1)],0)]}],128),["v0","v1"]],
+["nested HFA five leaves unproven",leafParam([innerD([0,1,2,3,4].map(i=>leafD(i)),0)],320),[]],
+["nested HVA leaf count 1 outer x2",{type:"struct Outer",hva:true,bits:256,bytes:32,alignment:16,members:[{type:"struct Inner",bits:256,bytes:32,byteOffset:0,alignment:16,members:[{type:"float32x4_t",bits:128,bytes:16,byteOffset:0,alignment:16},{type:"float32x4_t",bits:128,bytes:16,byteOffset:16,alignment:16}]}]},["v0","v1"]],
+["nested HVA int32x4 leaves",nestedHvaParam([intVecLeaf(),intVecLeaf(1)]),["v0","v1"]],
+["nested HVA unnamed leaves",nestedHvaParam([unnamedVecLeaf(),unnamedVecLeaf(1)]),["v0","v1"]],
+["nested HVA vector kind leaf",nestedHvaParam([vecLeaf(),vecLeaf(1,{kind:"vector"})]),["v0","v1"]],
+["nested HVA enum kind leaf",nestedHvaParam([vecLeaf(),vecLeaf(1,{kind:"enum"})]),[]],
+["nested HVA integer kind leaf",nestedHvaParam([vecLeaf(),vecLeaf(1,{kind:"integer"})]),[]],
+["nested HVA uint64 leaf 128b",nestedHvaParam([vecLeaf(),{type:"uint64_t",bits:128,bytes:16,byteOffset:16,alignment:16}]),[]],
+["nested HVA double scalar leaves",{type:"struct Outer",hva:true,bits:128,bytes:16,alignment:8,members:[{type:"struct Inner",bits:128,bytes:16,byteOffset:0,alignment:8,members:[m("double",0),m("double",1)]}]},[]],
+["nested HFA vector leaves",{type:"struct Outer",hfa:true,bits:256,bytes:32,alignment:16,members:[nestedVecOuter([vecLeaf(),vecLeaf(1)])]},[]],
+["flat HVA enum kind legacy",{type:"struct Outer",hva:true,bits:256,bytes:32,alignment:16,members:[vecLeaf(),vecLeaf(1,{kind:"enum"})]},["v0","v1"]],
+["nested HFA deep enum leaf",{type:"struct Outer2",hfa:true,bits:256,bytes:32,alignment:8,members:[{type:"struct Inner2",bits:128,bytes:16,byteOffset:0,alignment:8,members:[nestedLeaf(),{...nestedLeaf(),byteOffset:8}]},{type:"struct Inner2",bits:128,bytes:16,byteOffset:16,alignment:8,members:[nestedLeaf(),{...nestedLeaf({kind:"enum"}),byteOffset:8}]}]},[]],
 ...["struct complex","Complex","const Complex","Complex const","volatile Complex","ns::Complex","std::complex<double>"].map(t=>[t,{type:t,aggregate:true,members:gp},["x0","x1"]]),
 ["tag HFA",{type:"struct Complex",hfa:true,members:fp},["v0","v1"]],
 ["HFA contradictory named",{type:"struct Complex",hfa:true,members:gp},[]],
@@ -42,6 +100,31 @@ for(const [name,p,expected] of cases){
  verify(name+" AAPCS function return",classifyAAPCS64FunctionReturn({functionPrototype:proto}),expected);
  verify(name+" Darwin call return",DARWIN_ARM64_ABI.classifyCallReturn({callPrototype:proto}),expected);
  verify(name+" Darwin function return",DARWIN_ARM64_ABI.classifyFunctionReturn({functionPrototype:proto}),expected);
+}
+// #9993 leaf-count register-bank exhaustion: with v0..v6 taken, a 2-leaf
+// nested HFA must spill wholly to the stack (never split v7+stack) and set
+// NSRN=8 so the following scalar FP argument also goes to the stack; with
+// only v0..v5 taken it fits exactly in v6,v7.
+{
+ const scalarD={type:"double",bits:64,bytes:8,alignment:8};
+ for(const [label,fn] of [["AAPCS",classifyAAPCS64Arguments],["Darwin",classifyDarwinArm64Arguments]]){
+  const spill=fn({callPrototype:{args:[...Array(7).fill(scalarD),nested2Param,scalarD]}});
+  ++total;
+  try{
+   assert.equal(spill.arguments[7].location,"stack");
+   assert.equal(spill.arguments[7].members,2);
+   assert.equal(spill.arguments[7].pieces.length,2);
+   assert.equal(spill.arguments[8].location,"stack");
+   ++passed;console.log("nested HFA exhaustion spill "+label+" PASS");
+  }catch(e){console.log("nested HFA exhaustion spill "+label+" FAIL",JSON.stringify(spill.arguments.slice(6)));}
+  const fit=fn({callPrototype:{args:[...Array(6).fill(scalarD),nested2Param,scalarD]}});
+  ++total;
+  try{
+   assert.deepEqual(fit.arguments[6].regs,["v6","v7"]);
+   assert.equal(fit.arguments[7].location,"stack");
+   ++passed;console.log("nested HFA exhaustion fit "+label+" PASS");
+  }catch(e){console.log("nested HFA exhaustion fit "+label+" FAIL",JSON.stringify(fit.arguments.slice(5)));}
+ }
 }
 for(const [label,bits,base,fn,ret,fr] of [
  ["AAPCS64",256,"long double",classifyAAPCS64Arguments,classifyAAPCS64CallReturn,classifyAAPCS64FunctionReturn],

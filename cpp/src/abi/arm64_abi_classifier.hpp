@@ -119,6 +119,14 @@ struct MemberDesc {
   // it as the component type when type_name is absent. See
   // validate_canonical_layout in arm64_abi_classifier.cpp.
   const char* member_name = nullptr;
+  // Explicit evidence contradicting a vector (HVA) lane, captured at the
+  // JSON bridge boundary (#9993): an enum/integer/pointer/gp class hint,
+  // an enum type spelling, or a known scalar type on the member or any
+  // descendant. Kept separate from explicit_non_fp because
+  // kind:'vector'/'hva' evidence is non-FP yet correct for an HVA lane.
+  // Only the nested flatten path consults it (see
+  // flatten_homogeneous_aggregate); flat legacy acceptance is unchanged.
+  bool explicit_non_vector = false;
 };
 
 struct PaddingSpan {
