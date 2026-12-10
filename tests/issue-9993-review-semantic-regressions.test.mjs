@@ -2502,3 +2502,220 @@ test('AAPCS64 and Darwin ARM64 distinguish member field names from types and rej
   assert.equal(darwinInt.arguments[0].location, 'unknown');
   assert.equal(darwinInt.arguments[0].partial, true);
 });
+
+// PR #9993-funcptr-typedef-identity (regression ID #9993-funcptr):
+// declaration-origin binding (c824086a, a8ecf738) silently turned named
+// FUNC_PTR typedefs into data pointers. Concrete failing inputs on
+// a8ecf738: `typedef void (*handler_t)(int); handler_t my_signal(int,
+// handler_t)` published param 0x10001 (void*) and `typedef int
+// (*cmp_t)(const void*, const void*); void my_qsort(void*, cmp_t)`
+// published 0x10007 (int32_t*), where 8e01f482 published 0x610001
+// (VOID base, ptrDepth 1, HEX_KIND.FUNC_PTR) for both — the canonical
+// encoding signal/qsort/bsearch comparators/handlers rely on.
+// Expected now: every direct/named/chained/enum-base/struct-base
+// funcptr slot is 0x610001 (0x620001 at depth 2, const bit preserved),
+// genuine data-pointer typedefs stay data pointers, conflicting
+// same-name typedefs in a co-visible includer stay fail-closed, and
+// a genuinely reachable correctly-typed va_list still publishes as
+// its struct type. This test FAILS on a8ecf738086a/c824086a (verified
+// by temporarily restoring each baseline parser) and passes on the fix.
+//
+// va_list note (deliberately NOT restored): in the real-POSIX batch
+// A/B (9993-fix1-coverage-audit, wchar.h+stdio.h present) the 9 wide
+// functions vfwprintf, vwprintf, vswprintf, vfwscanf, vwscanf,
+// vswscanf, __isoc99_vfwscanf, __isoc99_vswscanf and __isoc99_vwscanf
+// disappeared at c824086a. Their 8e01f482 signatures were each
+// malformed: the final va_list by-value parameter was fabricated
+// `prim void ptr=0` (hex 0x1) because no va_list definition was
+// reachable from wchar.h. Restoring those void signatures (e.g. via
+// a degenerate-self-typedef guard on stdio.h's foreign
+// `typedef va_list va_list;`) would re-fabricate wrong types, so the
+// cross-unit withheld behaviour is kept and documented here; the
+// synthetic cross-unit case below pins it. The same-unit legacy
+// fallback for an unbound va_list is a separate pre-existing issue,
+// untouched by this fix. No general va_list exclusion is added: the
+// reachable-definition controls below must publish as struct types.
+test('named FUNC_PTR typedefs keep canonical kindTag (#9993-funcptr)', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const { TIL_NS, TIL_PRIM, HEX_KIND } = await import('../js/analysis/types/core/til-lite-data.js');
+  const FUNC_PTR_1 = 0x610001;
+  const FUNC_PTR_2 = 0x620001;
+  const parseBatch = async (inputs) => {
+    const res = await compileSdkBatch(inputs.map(([path, content]) => ({ path, content })), { compress: false });
+    const merged = { functions: [], structLayouts: [], types: [], enums: [] };
+    for (const pack of res.packs) {
+      const parsed = parseTil1Buffer(pack.tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: pack.typeCount });
+      merged.functions.push(...parsed.functions);
+      merged.structLayouts.push(...parsed.structLayouts);
+      merged.types.push(...parsed.types);
+      merged.enums.push(...parsed.enums);
+    }
+    return merged;
+  };
+  const fnOf = (parsed, name) => parsed.functions.find((f) => f.name === name);
+  const kindOf = (h) => (h >>> 21) & 7;
+  const depthOf = (h) => (h >>> 16) & 7;
+  const baseOf = (h) => h & 0xffff;
+  const memberOf = (parsed, layout, member) => parsed.structLayouts.find((l) => l.name === layout)?.members.find((m) => m.name === member);
+
+  const single = [
+    'typedef void (*handler_t) (int);',
+    'typedef int (*cmp_t) (const void *, const void *);',
+    'handler_t my_signal(int sig, handler_t h);',
+    'void my_qsort(void *base, cmp_t cmp);',
+    'void sink_direct(void (*cb)(int));',
+    'void sink_named(handler_t cb);',
+    'handler_t get_handler(void);',
+    'void use_cmp(cmp_t c);',
+    'enum E : unsigned char { EA1 };',
+    'typedef enum E (*ecb_t)(int);',
+    'void sink_ecb(ecb_t cb);',
+    'ecb_t get_ecb(void);',
+    'void sink_dir_ecb(enum E (*cb)(int));',
+    'struct S { int x; };',
+    'typedef struct S (*scb_t)(void);',
+    'void sink_scb(scb_t cb);',
+    'scb_t get_scb(void);',
+    'void sink_dir_scb(struct S (*cb)(void));',
+    'typedef handler_t h2_t;',
+    'typedef h2_t h3_t;',
+    'void sink_h3(h3_t cb);',
+    'void sink_ptr(handler_t *p);',
+    'void sink_const(const handler_t cb);',
+    'void sink_arrparam(handler_t hs[4]);',
+    'typedef int *intp_t;',
+    'void sink_intp(intp_t p);',
+    'void sink_intpp(intp_t *p);',
+    'typedef enum E *ep_t;',
+    'void sink_ep(ep_t p);',
+    'typedef struct S *sp_t;',
+    'void sink_sp(sp_t p);',
+    'struct Ops { handler_t h; int (*direct)(int); enum E (*ecb)(int); int *ip; ecb_t ecb2; };',
+    'void sink_ops(struct Ops o);',
+    'struct ArrOps { handler_t hs[4]; intp_t ip; };',
+    'typedef handler_t handler_arr_t[4];',
+    'struct SA { handler_arr_t hs; };',
+    'typedef int *intp_arr_t[4];',
+    'struct SA2 { intp_arr_t f; intp_arr_t *p; };',
+    'typedef int (*intarr_p_t)[4];',
+    'struct SA3 { intarr_p_t f; };',
+    'void sink_arrp(intarr_p_t p);',
+  ].join('\n');
+  const parsed = await parseBatch([['a.h', single]]);
+  assert.equal(fnOf(parsed, 'my_signal')?.retHexType, FUNC_PTR_1, 'signal return handler_t must keep FUNC_PTR kindTag');
+  assert.equal(fnOf(parsed, 'my_signal')?.paramHexTypes[1], FUNC_PTR_1, 'signal handler_t param must keep FUNC_PTR kindTag');
+  assert.equal(fnOf(parsed, 'my_qsort')?.paramHexTypes[1], FUNC_PTR_1, 'qsort cmp_t param must not become int32_t*');
+  assert.equal(fnOf(parsed, 'sink_direct')?.paramHexTypes[0], FUNC_PTR_1, 'direct funcptr control unchanged');
+  assert.equal(fnOf(parsed, 'sink_named')?.paramHexTypes[0], FUNC_PTR_1, 'named handler_t param must keep FUNC_PTR');
+  assert.equal(fnOf(parsed, 'get_handler')?.retHexType, FUNC_PTR_1, 'named handler_t return must keep FUNC_PTR');
+  assert.equal(fnOf(parsed, 'use_cmp')?.paramHexTypes[0], FUNC_PTR_1, 'named cmp_t param must keep FUNC_PTR');
+  assert.equal(fnOf(parsed, 'sink_ecb')?.paramHexTypes[0], FUNC_PTR_1, 'enum-base ecb_t param must keep FUNC_PTR, not enum scalar ptr');
+  assert.equal(fnOf(parsed, 'get_ecb')?.retHexType, FUNC_PTR_1, 'enum-base ecb_t return must keep FUNC_PTR');
+  assert.equal(fnOf(parsed, 'sink_dir_ecb')?.paramHexTypes[0], FUNC_PTR_1, 'direct enum-base funcptr control');
+  assert.equal(fnOf(parsed, 'sink_scb')?.paramHexTypes[0], FUNC_PTR_1, 'struct-base scb_t param must keep FUNC_PTR, not struct ptr');
+  assert.equal(fnOf(parsed, 'get_scb')?.retHexType, FUNC_PTR_1, 'struct-base scb_t return must keep FUNC_PTR');
+  assert.equal(fnOf(parsed, 'sink_dir_scb')?.paramHexTypes[0], FUNC_PTR_1, 'direct struct-base funcptr control');
+  assert.equal(fnOf(parsed, 'sink_h3')?.paramHexTypes[0], FUNC_PTR_1, 'chained typedef h3_t -> h2_t -> handler_t must keep FUNC_PTR');
+  assert.equal(fnOf(parsed, 'sink_ptr')?.paramHexTypes[0], FUNC_PTR_2, 'handler_t* must be FUNC_PTR at depth 2');
+  assert.equal(fnOf(parsed, 'sink_arrparam')?.paramHexTypes[0], FUNC_PTR_2, 'decayed handler_t[4] param must be FUNC_PTR at depth 2');
+  assert.equal(fnOf(parsed, 'sink_const')?.paramHexTypes[0], 0x690001, 'const handler_t must keep FUNC_PTR kindTag and const bit');
+  for (const member of ['h', 'direct', 'ecb', 'ecb2']) {
+    assert.equal(memberOf(parsed, 'Ops', member)?.hexType, FUNC_PTR_1, `Ops.${member} must keep FUNC_PTR kindTag`);
+  }
+  assert.equal(memberOf(parsed, 'Ops', 'ip')?.hexType, 0x10007, 'Ops.ip genuine int* field must stay a data pointer');
+  assert.equal(memberOf(parsed, 'ArrOps', 'hs')?.hexType, FUNC_PTR_1, 'ArrOps.hs handler_t[4] field must keep FUNC_PTR');
+  assert.equal(memberOf(parsed, 'ArrOps', 'hs')?.size, 32, 'ArrOps.hs must keep 4-pointer array size');
+  assert.equal(memberOf(parsed, 'SA', 'hs')?.hexType, FUNC_PTR_1, 'handler_arr_t field must keep FUNC_PTR');
+  assert.equal(memberOf(parsed, 'SA', 'hs')?.size, 32, 'handler_arr_t array-of-funcptr typedef field must keep size 32');
+  assert.equal(memberOf(parsed, 'SA2', 'f')?.size, 32, 'intp_arr_t array-of-data-pointer typedef field must keep size 32');
+  assert.equal(kindOf(memberOf(parsed, 'SA2', 'f')?.hexType), HEX_KIND.SCALAR, 'intp_arr_t field must stay a data pointer');
+  assert.equal(memberOf(parsed, 'SA3', 'f')?.size, 8, 'pointer-to-array typedef field must stay a single pointer');
+  assert.equal(fnOf(parsed, 'sink_arrp')?.paramHexTypes[0], 0x10007, 'pointer-to-array typedef param must stay a data pointer');
+  // Genuine data pointers stay data pointers (no FUNC_PTR anywhere).
+  assert.equal(fnOf(parsed, 'sink_intp')?.paramHexTypes[0], 0x10007, 'intp_t must stay int*');
+  assert.equal(fnOf(parsed, 'sink_intpp')?.paramHexTypes[0], 0x20007, 'intp_t* must stay int**');
+  const epParam = fnOf(parsed, 'sink_ep')?.paramHexTypes[0];
+  assert.equal(kindOf(epParam), HEX_KIND.SCALAR, 'ep_t enum* typedef must stay a scalar data pointer');
+  assert.equal(depthOf(epParam), 1);
+  assert.notEqual(baseOf(epParam), TIL_PRIM.VOID, 'ep_t must keep its enum TID base');
+  const spParam = fnOf(parsed, 'sink_sp')?.paramHexTypes[0];
+  assert.equal(kindOf(spParam), HEX_KIND.STRUCT, 'sp_t struct* typedef must stay a struct data pointer');
+  assert.equal(depthOf(spParam), 1);
+  assert.equal(baseOf(spParam), parsed.structLayouts.find((l) => l.name === 'S')?.tid, 'sp_t must keep struct S TID');
+
+  // Nested declaration origins: cbA_t/cbB_t are funcptr typedefs whose
+  // nested `enum E*` parameter belongs to the typedef's declaring unit.
+  // Both units (and a co-visible includer) publish FUNC_PTR slots, and
+  // the nested param bindings keep their own declaration-unit reps.
+  const aUnit = 'enum E : unsigned char { A = 1 };\ntypedef int (*cbA_t)(enum E *);\nvoid sinkA(cbA_t cb);\ncbA_t getA(void);\n';
+  const bUnit = 'enum E : unsigned long long { BB = 8 };\ntypedef int (*cbB_t)(enum E *);\nvoid sinkB(cbB_t cb);\ncbB_t getB(void);\n';
+  const twoUnit = await parseBatch([['a.h', aUnit], ['b.h', bUnit]]);
+  for (const name of ['sinkA', 'sinkB']) assert.equal(fnOf(twoUnit, name)?.paramHexTypes[0], FUNC_PTR_1, `${name} cb param must keep FUNC_PTR`);
+  for (const name of ['getA', 'getB']) assert.equal(fnOf(twoUnit, name)?.retHexType, FUNC_PTR_1, `${name} cb return must keep FUNC_PTR`);
+  const withIncluder = await parseBatch([['a.h', aUnit], ['b.h', bUnit], ['c.h', '#include "a.h"\n#include "b.h"\nvoid sinkC(cbA_t cb);\nvoid sinkC2(cbB_t cb);\n']]);
+  assert.equal(fnOf(withIncluder, 'sinkC')?.paramHexTypes[0], FUNC_PTR_1, 'includer use of cbA_t must keep FUNC_PTR');
+  assert.equal(fnOf(withIncluder, 'sinkC2')?.paramHexTypes[0], FUNC_PTR_1, 'includer use of cbB_t must keep FUNC_PTR');
+  assert.equal(fnOf(withIncluder, 'sinkA')?.paramHexTypes[0], FUNC_PTR_1, 'a.h own-unit use must survive co-visible includer');
+  const scoped = parseLocalTypesHeader(aUnit + '\n' + bUnit, {
+    sourceUnitScopes: [
+      { startLine: 1, scopeId: 0 },
+      { startLine: aUnit.split('\n').length + 1, scopeId: 1 },
+    ],
+    unitIncludedBy: [new Set([0]), new Set([1])],
+  });
+  for (const [tdName, expectedSize, expectedItem] of [['cbA_t', 1, 'A'], ['cbB_t', 8, 'BB']]) {
+    const td = scoped.typedefs.get(tdName);
+    const tdBinding = scoped.refBindings.get(td);
+    assert.equal(tdBinding?.kind, 'funcptr', `${tdName} target binding must be the funcptr binding`);
+    assert.equal(tdBinding?.ptrDelta, 1);
+    const nested = td?.funcParams?.params?.[0]?.type;
+    const nestedBinding = scoped.refBindings.get(nested);
+    assert.equal(nestedBinding?.kind, 'enum', `${tdName} nested enum E* param must bind as enum`);
+    assert.equal(nestedBinding?.rep?.def?.size, expectedSize, `${tdName} nested param must keep declaration-unit rep width`);
+    assert.deepEqual(nestedBinding?.rep?.items?.map((it) => it.name), [expectedItem], `${tdName} nested param must keep declaration-unit enumerators`);
+  }
+  assert.equal(compileParsedHeaderToIr(scoped).functions.find((f) => f.name === 'sinkA')?.paramHexTypes[0], FUNC_PTR_1);
+
+  // Conflicting same-name typedefs (funcptr vs data) in a co-visible
+  // includer stay fail-closed: includer by-value use withheld, pointer
+  // degrades to opaque void*; each own-unit use keeps its own type.
+  const conflict = await parseBatch([
+    ['a.h', 'typedef void (*CB_t)(int);\nvoid sinkA(CB_t cb);\nCB_t getA(void);\n'],
+    ['b.h', 'typedef int CB_t;\nvoid sinkB(CB_t x);\nCB_t getB(void);\n'],
+    ['c.h', '#include "a.h"\n#include "b.h"\nvoid sinkC(CB_t cb);\nCB_t getC(void);\nvoid sinkCp(CB_t *p);\n'],
+  ]);
+  assert.equal(fnOf(conflict, 'sinkA')?.paramHexTypes[0], FUNC_PTR_1, 'own-unit funcptr CB_t must keep FUNC_PTR');
+  assert.equal(fnOf(conflict, 'getA')?.retHexType, FUNC_PTR_1);
+  assert.equal(fnOf(conflict, 'sinkB')?.paramHexTypes[0], TIL_PRIM.I32, 'own-unit data CB_t must stay int');
+  assert.equal(fnOf(conflict, 'sinkC'), undefined, 'co-visible conflicting CB_t by-value use must be withheld');
+  assert.equal(fnOf(conflict, 'getC'), undefined, 'co-visible conflicting CB_t return must be withheld');
+  assert.equal(fnOf(conflict, 'sinkCp')?.paramHexTypes[0], 0x10001, 'co-visible conflicting CB_t* must degrade to opaque void*');
+
+  // Genuinely reachable, correctly typed va_list controls publish as
+  // the struct type (same-unit and through a valid include) — not
+  // dropped, not fabricated void.
+  const vaLayout = 'struct __va_list_tag { int gp; int fp; void *ov; };\ntypedef struct __va_list_tag va_list;\n';
+  const vaSame = await parseBatch([['v.h', vaLayout + 'int my_vfwprintf(const void *s, va_list ap);\nva_list get_va(void);\n']]);
+  const vaTid = vaSame.structLayouts.find((l) => l.name === '__va_list_tag')?.tid;
+  assert.ok(vaTid, 'reachable __va_list_tag layout must publish');
+  assert.equal(kindOf(fnOf(vaSame, 'my_vfwprintf')?.paramHexTypes[1]), HEX_KIND.STRUCT, 'reachable va_list param must be struct-typed');
+  assert.equal(baseOf(fnOf(vaSame, 'my_vfwprintf')?.paramHexTypes[1]), vaTid);
+  assert.equal(depthOf(fnOf(vaSame, 'my_vfwprintf')?.paramHexTypes[1]), 0);
+  assert.equal(fnOf(vaSame, 'get_va')?.retHexType, vaTid & 0xffff | (HEX_KIND.STRUCT << 21), 'reachable va_list return must be struct-typed');
+  const vaInc = await parseBatch([['a.h', vaLayout], ['b.h', '#include "a.h"\nint my_v2(void *s, va_list ap);\n']]);
+  assert.equal(baseOf(fnOf(vaInc, 'my_v2')?.paramHexTypes[1]), vaInc.structLayouts.find((l) => l.name === '__va_list_tag')?.tid, 'included reachable va_list must publish as struct');
+
+  // Cross-unit unbound va_list (wchar+stdio analogue): w.h by-value
+  // va_list uses have only s.h's degenerate self-typedef candidate,
+  // invisible to w.h — withheld, never fabricated void. s.h own-unit
+  // use keeps its pre-existing legacy publication (separate issue).
+  const vaCross = await parseBatch([
+    ['w.h', 'int my_vfwprintf(const void *s, va_list ap);\nint my_vwscanf(const void *s, va_list ap);\n'],
+    ['s.h', 'typedef va_list va_list;\nint my_stdio_vprintf(const void *s, va_list ap);\n'],
+  ]);
+  assert.equal(fnOf(vaCross, 'my_vfwprintf'), undefined, 'cross-unit unbound va_list by-value use must not publish fabricated void');
+  assert.equal(fnOf(vaCross, 'my_vwscanf'), undefined, 'cross-unit unbound va_list by-value use must not publish fabricated void');
+  assert.ok(fnOf(vaCross, 'my_stdio_vprintf'), 'same-unit legacy va_list path is unchanged (separate pre-existing issue)');
+});

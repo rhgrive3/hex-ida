@@ -2910,6 +2910,30 @@ export function parseLocalTypesHeader(source, options = {}) {
   // underlying), or enumerator identity differs (itemsSig). Identical
   // reps (same signature and items) remain usable from an includer.
   const enumRepsConflict=(visible)=>visible.some((r)=>r.uncertain)||visible.some((r)=>r.sig!==visible[0].sig)||visible.some((r)=>r.itemsSig!==visible[0].itemsSig);
+  // PR #9993-funcptr-typedef-identity: a function-pointer typedef such
+  // as `typedef void (*handler_t)(int)` / `typedef int (*cmp_t)(...)`
+  // stores `isFuncPtr` on the typedef *target*, while a named use-site
+  // ref (`handler_t h`, `cmp_t cmp`) is a plain named ref. Binding the
+  // use site to the target's base kind (primitive/enum/struct) dropped
+  // that identity, so signal/qsort/bsearch handler/comparators
+  // published as data pointers (old 8e01f482 hex 0x610001
+  // VOID/FUNC_PTR ptr1; declaration-origin binding at c824086a/
+  // a8ecf738 emitted 0x10001/0x10007 void*/int*). Preserve the
+  // canonical funcptr identity in the binding itself — kind
+  // 'funcptr', base kind/rep/def retained for provenance — so every
+  // consumer emits HEX_KIND.FUNC_PTR. Genuine data pointers
+  // (`typedef int *intp_t`, `enum E *ep_t`) never set isFuncPtr on any
+  // link of the chain and stay data pointers.
+  // Regression: tests/issue-9993-review-semantic-regressions.test.mjs
+  // "named FUNC_PTR typedefs keep canonical kindTag (#9993-funcptr)".
+  const asFuncPtrBinding=(base,ptrDelta,isConst)=>({
+    ...base,
+    kind:'funcptr',
+    baseKind:base.kind==='funcptr'?(base.baseKind||'funcptr'):base.kind,
+    isFuncPtr:true,
+    ptrDelta:Math.max(1,ptrDelta||0),
+    isConst:Boolean(isConst||base.isConst),
+  });
   const resolveRefBinding=(ref,fallbackUnitId=0,seen=new Set(),originKnown=false)=>{
     if (!ref||seen.has(ref)) return null;
     seen.add(ref);
@@ -2919,7 +2943,9 @@ export function parseLocalTypesHeader(source, options = {}) {
     const noVisibleBinding=(ptrDelta)=>knownOrigin?{uncertain:true,ptrDelta,noVisible:true}:null;
     const ptr=ref.ptrDepth||0;
     if (ref.kind==='primitive') {
-      return resolvePrimitiveForAbi(ref.name)?{kind:'primitive',name:ref.name,ptrDelta:ptr,isConst:Boolean(ref.isConst)}:null;
+      if (!resolvePrimitiveForAbi(ref.name)) return null;
+      const primitiveBinding={kind:'primitive',name:ref.name,ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+      return ref.isFuncPtr?asFuncPtrBinding(primitiveBinding,ptr,ref.isConst):primitiveBinding;
     }
     if (ref.kind==='enum') {
       const reps=enumRepsByName.get(ref.name);
@@ -2928,7 +2954,8 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (!visible.length) return noVisibleBinding(ptr);
       if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
       if (enumRepsConflict(visible)) return {uncertain:true,ptrDelta:ptr};
-      return {kind:'enum',name:ref.name,rep:visible[0],ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+      const enumBinding={kind:'enum',name:ref.name,rep:visible[0],ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+      return ref.isFuncPtr?asFuncPtrBinding(enumBinding,ptr,ref.isConst):enumBinding;
     }
     if (ref.kind==='struct'||ref.kind==='union') {
       const list=compositeDefsByKey.get(ref.kind+':'+ref.name);
@@ -2936,7 +2963,8 @@ export function parseLocalTypesHeader(source, options = {}) {
       const visible=list.filter((d)=>defVisibleToUnit(d.unitId,origin));
       if (!visible.length) return noVisibleBinding(ptr);
       if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
-      return {kind:ref.kind,name:ref.name,def:visible[visible.length-1].def,ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+      const compositeBinding={kind:ref.kind,name:ref.name,def:visible[visible.length-1].def,ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+      return ref.isFuncPtr?asFuncPtrBinding(compositeBinding,ptr,ref.isConst):compositeBinding;
     }
     if (ref.kind!=='named') return null;
     const binds=(typedefBindingsByName.get(ref.name)||[]).filter((b)=>defVisibleToUnit(b.unitId,origin));
@@ -2948,10 +2976,23 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (binds.some((b)=>b.uncertain)) return {uncertain:true,ptrDelta:ptr};
       if (new Set(binds.map((b)=>fingerprint(b.type))).size>1) return {uncertain:true,ptrDelta:ptr};
       const target=binds[0].type;
-      const sub=resolveRefBinding(target,origin,seen,knownOrigin);
+      // Resolve the typedef target (and, for a funcptr typedef, its
+      // nested declaration) at the chosen binding's declaration unit,
+      // not the use-site unit: a target clone without recorded
+      // provenance must still not inherit an includer's visibility.
+      // Recorded provenance on the target itself still wins inside
+      // the recursive call.
+      const sub=resolveRefBinding(target,binds[0].unitId,seen,knownOrigin);
       if (!sub) return null;
       if (sub.uncertain) return {uncertain:true,ptrDelta:ptr+sub.ptrDelta,noVisible:!!sub.noVisible};
-      return {...sub,ptrDelta:ptr+sub.ptrDelta,arrayLen:(target.arrayLen||1)*(sub.arrayLen||1),isConst:Boolean(ref.isConst||target.isConst||sub.isConst)};
+      const mergedSub={...sub,ptrDelta:ptr+sub.ptrDelta,arrayLen:(target.arrayLen||1)*(sub.arrayLen||1),isConst:Boolean(ref.isConst||target.isConst||sub.isConst)};
+      // Funcptr identity may live on this use site (`int_t (*fp)(void)`),
+      // on the chosen typedef target directly (`handler_t`), or on a
+      // chained target (`typedef handler_t h2_t` -> h2's binding is
+      // already kind 'funcptr'). Any link makes the merged binding a
+      // funcptr; data-pointer chains set none of them.
+      const isFuncPtrLink=Boolean(ref.isFuncPtr||target.isFuncPtr||sub.isFuncPtr||sub.kind==='funcptr');
+      return isFuncPtrLink?asFuncPtrBinding(mergedSub,ptr+sub.ptrDelta,mergedSub.isConst):mergedSub;
     }
     let anyCandidate=(typedefBindingsByName.get(ref.name)?.length||0)>0;
     for (const kind of ['struct','union']) {
@@ -2961,7 +3002,8 @@ export function parseLocalTypesHeader(source, options = {}) {
       const visible=list.filter((d)=>defVisibleToUnit(d.unitId,origin));
       if (!visible.length) continue;
       if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
-      return {kind,name:ref.name,def:visible[visible.length-1].def,ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+      const bareCompositeBinding={kind,name:ref.name,def:visible[visible.length-1].def,ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+      return ref.isFuncPtr?asFuncPtrBinding(bareCompositeBinding,ptr,ref.isConst):bareCompositeBinding;
     }
     const reps=enumRepsByName.get(ref.name);
     if (reps?.length) {
@@ -2970,7 +3012,8 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (visible.length) {
         if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
         if (enumRepsConflict(visible)) return {uncertain:true,ptrDelta:ptr};
-        return {kind:'enum',name:ref.name,rep:visible[0],ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+        const bareEnumBinding={kind:'enum',name:ref.name,rep:visible[0],ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+        return ref.isFuncPtr?asFuncPtrBinding(bareEnumBinding,ptr,ref.isConst):bareEnumBinding;
       }
     }
     return anyCandidate?noVisibleBinding(ptr):null;
@@ -3010,7 +3053,15 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
     const binding=refBindings.get(typeRef);
     if (binding) {
-      if (binding.ptrDelta>0) return {size:abi.ptrSize,align:abi.ptrAlign};
+      // Array-of-pointers typedefs (`typedef handler_t handler_arr_t[4]`,
+      // `typedef int *intp_arr_t[4]`; PR #9993-funcptr-typedef-identity):
+      // binding.arrayLen carries the typedef array length (mirrors
+      // resolveTypeRefBits below), so a struct field of that type is
+      // 4 pointers (old size 32), not one pointer. Pointer-to-array
+      // typedefs (`typedef int (*p_t)[4]`) record no decl-level
+      // arrayLen on the binding and stay a single pointer.
+      const bindingArrayScale=(binding.arrayLen||1)*(typeRef.arrayLen||1);
+      if (binding.ptrDelta>0) return {size:abi.ptrSize*bindingArrayScale,align:abi.ptrAlign};
       if (binding.uncertain) return {size:0,align:1,layoutUnknown:true};
       const arrayScale=(binding.arrayLen||1)*(typeRef.arrayLen||1);
       if (binding.kind==='enum') {
@@ -3433,6 +3484,16 @@ export function compileParsedHeaderToIr(parsed, {
     const binding=parsed.refBindings?.get?.(typeRef);
     if (binding?.uncertain) return makeHexTypeId({baseTilId:TIL_PRIM.VOID,ptrDepth:binding.ptrDelta??ptrDepth,isConst:Boolean(isConst||binding.isConst)});
     if(directUncertain(typeRef))return makeHexTypeId({baseTilId:TIL_PRIM.VOID,ptrDepth,isConst});
+    // PR #9993-funcptr-typedef-identity: a bound funcptr (direct
+    // declarator, named/chained FUNC_PTR typedef, enum/struct base)
+    // keeps the canonical VOID-base FUNC_PTR encoding of the legacy
+    // unbound path — never its return-base kind as a data pointer
+    // (e.g. handler_t/cmp_t must stay 0x610001, handler_t* and decayed
+    // handler_t[4] params 0x620001). Uncertain bindings handled above
+    // stay fail-closed opaque void*.
+    if(binding&&(binding.kind==='funcptr'||binding.isFuncPtr)) {
+      return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, ptrDepth: Math.max(1,binding.ptrDelta??ptrDepth), isConst: Boolean(isConst||binding.isConst), kindTag: HEX_KIND.FUNC_PTR });
+    }
     if (binding&&!binding.uncertain&&!typeRef.isFuncPtr) {
       const bPtr=binding.ptrDelta??ptrDepth;
       const bConst=Boolean(isConst||binding.isConst);
