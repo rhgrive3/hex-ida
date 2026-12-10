@@ -634,3 +634,21 @@ test('#10046: include guard recognition restarts for each concatenated SDK heade
   const pack = parseTil1Buffer(batch.packs[0].tilBytes);
   assert.ok(pack.types.some((record) => record.name === 'Bounds' && record.bits === 64));
 });
+
+
+test('#10046: enum underlying typedef and alias chain follow source-unit visibility', () => {
+  const source = [
+    'typedef unsigned short Base; typedef Base Underlying;',
+    'typedef unsigned long long Base; typedef Base Underlying;',
+    'enum E : Underlying { A = 1 };',
+    'enum F : Underlying { B = 2 };',
+  ].join('\n');
+  const parsed = parseLocalTypesHeader(source, {
+    sourceUnitScopes:[0,1,2,3].map(scopeId => ({scopeId,startLine:scopeId+1})),
+    unitIncludedBy:[new Set([0,2]),new Set([1,3]),new Set([2]),new Set([3])],
+  });
+  assert.equal(parsed.enums.get('E').size,2);
+  assert.equal(parsed.enums.get('F').size,8);
+  assert.notEqual(parsed.enums.get('E').layoutUnknown,true);
+  assert.notEqual(parsed.enums.get('F').layoutUnknown,true);
+});
