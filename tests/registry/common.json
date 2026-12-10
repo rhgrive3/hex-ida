@@ -37,7 +37,7 @@
       "lane": "pr-fast"
     },
     {
-      "path": "tests/c11-header-9993-attribute-enum.test.mjs",
+      "path": "tests/issue-9993-c11-header-attribute-enum.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

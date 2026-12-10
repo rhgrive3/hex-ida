@@ -1501,7 +1501,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   };
   // #10046: independent a.h and b.h can define N as 16 and 32. Keep
   // their arrays exact while a common includer sees conflicting values.
-  // Regression: tests/c11-header-9993-attribute-enum.test.mjs.
+  // Regression: tests/issue-9993-c11-header-attribute-enum.test.mjs.
   const setEnumValue = (name, ctx, unitId, val) => {
     let byUnit = enumValueEnv.get(name);
     if (!byUnit) { byUnit = new Map(); enumValueEnv.set(name, byUnit); }
@@ -1590,7 +1590,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     // comparison (defMap.size === useMap.size + 1 both missed definitions
     // whose every arm agrees but whose use sits under an unrelated #ifdef,
     // and wrongly accepted a Z-only definition used under #ifdef X).
-    // Regression: tests/c11-header-9993-attribute-enum.test.mjs (#9993-T0).
+    // Regression: tests/issue-9993-c11-header-attribute-enum.test.mjs (#9993-T0).
     const candidateVal = nonSubsetEntries[0].val;
     if (nonSubsetEntries.some((a) => a.val !== candidateVal)) return null;
     return contextCoversAllWorlds(nonSubsetEntries.map((a) => a.defMap), useMap) ? candidateVal : null;
@@ -1854,7 +1854,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   // earlier binding is irrelevant when later declarations jointly cover
   // its applicable worlds. Compare resolved primitive representations,
   // not alias spellings, while preserving the conditional world.
-  // Executable regressions: tests/c11-header-9993-attribute-enum.test.mjs.
+  // Executable regressions: tests/issue-9993-c11-header-attribute-enum.test.mjs.
   const resolveEnumUnderlyingType = (underlyingType, defContext, { snapshot = false } = {}) => {
     if (!underlyingType) return { status: 'unresolved' };
     // A typedef declaration invalidates cached definition-point resolutions.
@@ -2001,7 +2001,7 @@ export function parseLocalTypesHeader(source, options = {}) {
           omittedItems.push(itemTok.value);
           // PR #9993: preserve known enumerators after an unresolved value,
           // but report each omitted name rather than inventing a value.
-          // Regression: tests/c11-header-9993-attribute-enum.test.mjs.
+          // Regression: tests/issue-9993-c11-header-attribute-enum.test.mjs.
           // PRRT_kwDOTzQT387CHCvw: `enum Mode { M_A = EXTERNAL_BASE, M_B, M_C, M_D = 7 }`
           // omitted M_A/M_B/M_C silently in IR; expected: M_D=7 and the known
           // width retained, omitted names explicit via diagnostics/omittedItems,
@@ -2725,7 +2725,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     // PR #9993: _Alignas(64) struct S obj; aligns obj, not sizeof(S).
     // Preserve standalone type attributes and MS __declspec on an inline
     // type definition; do not mutate a shared tag for an object declaration.
-    // Regression: tests/c11-header-9993-attribute-enum.test.mjs.
+    // Regression: tests/issue-9993-c11-header-attribute-enum.test.mjs.
     const standaloneType = peek()?.value === ';';
     const definesComposite = compositeDefinitions.has(baseType);
     const typeAlignAs = standaloneType ? topAttr.alignAs : definesComposite ? topAttr.msAlignAs : 0;
