@@ -42,6 +42,48 @@ test('PR #9993 known enum: no new diagnostics or changed values', () => {
   assert.deepEqual(parsed.diagnostics, []);
 });
 
+// PR #9993 PRRT_kwDOTzQT387CHCvw: enum Mode { M_A = EXTERNAL_BASE, M_B, M_C, M_D = 7 }
+// must stay explicit in the IR contract: M_A (unknown initializer) and its
+// implicit successors M_B/M_C are omitted without fabricated values, M_D=7
+// and the known ABI width are retained, and the enum/function stay usable.
+test('PR #9993 unresolved enum initializer is explicit in IR without poisoning width or known items', () => {
+  const parsed = parseLocalTypesHeader('enum Mode { M_A = EXTERNAL_BASE, M_B, M_C, M_D = 7 }; enum Mode f(enum Mode x);');
+  assert.deepEqual(parsed.enums.get('Mode').items, [{ name: 'M_D', value: 7 }]);
+  assert.deepEqual(parsed.enums.get('Mode').omittedItems, ['M_A', 'M_B', 'M_C']);
+  assert.deepEqual(parsed.diagnostics.map(d => d.message), [
+    'Unresolved enum constant Mode.M_A',
+    'Unresolved enum constant Mode.M_B',
+    'Unresolved enum constant Mode.M_C',
+  ]);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.deepEqual(ir.diagnostics.map(d => d.message), parsed.diagnostics.map(d => d.message));
+  const irEnum = ir.enums.find(e => e.name === 'Mode');
+  assert.deepEqual(irEnum.items, [{ name: 'M_D', value: 7 }]);
+  assert.deepEqual(irEnum.omittedItems, ['M_A', 'M_B', 'M_C']);
+  assert.equal(ir.types.find(t => t.name === 'Mode').bits, 32);
+  assert.deepEqual(ir.functions.map(f => f.name), ['f']);
+});
+test('PR #9993 unresolved enum items retain known underlying width in IR', () => {
+  const parsed = parseLocalTypesHeader('enum Mode : unsigned char { M_A = EXTERNAL_BASE, M_B, M_D = 7 }; enum Mode f(enum Mode x);');
+  assert.deepEqual(parsed.enums.get('Mode').items, [{ name: 'M_D', value: 7 }]);
+  assert.deepEqual(parsed.enums.get('Mode').omittedItems, ['M_A', 'M_B']);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.deepEqual(ir.enums.find(e => e.name === 'Mode').omittedItems, ['M_A', 'M_B']);
+  assert.deepEqual(ir.diagnostics.map(d => d.message), [
+    'Unresolved enum constant Mode.M_A',
+    'Unresolved enum constant Mode.M_B',
+  ]);
+  assert.equal(ir.types.find(t => t.name === 'Mode').bits, 8);
+  assert.deepEqual(ir.functions.map(f => f.name), ['f']);
+});
+test('PR #9993 known enum IR carries no omitted items or diagnostics', () => {
+  const parsed = parseLocalTypesHeader('enum E { A = 1, B = 2, C = 4 };');
+  assert.equal(parsed.enums.get('E').omittedItems, undefined);
+  const ir = compileParsedHeaderToIr(parsed);
+  assert.equal(ir.enums.find(e => e.name === 'E').omittedItems, undefined);
+  assert.deepEqual(ir.diagnostics, []);
+});
+
 
 test('PR #9993 conditional enum does not publish uncertain implicit values or extents', () => {
   const parsed = parseLocalTypesHeader('enum E { A,\n#ifdef X\n B,\n#endif\n C, D=7, F }; struct S { char a[C]; }; struct K { char a[F]; };');

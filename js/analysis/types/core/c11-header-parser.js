@@ -1936,6 +1936,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const enumName = name || `__anon_enum_${++anonCounter}`;
       const enumContext = uncertainConditionByLine.get(enumStart.line) ?? '';
       const items = [];
+      const omittedItems = [];
       let nextVal = 0n;
       let nextValUnknown = false;
       let hasOmittedItem = false;
@@ -1964,9 +1965,14 @@ export function parseLocalTypesHeader(source, options = {}) {
         }
         if (itemUnknown || conditionalItem) {
           hasOmittedItem = true;
+          omittedItems.push(itemTok.value);
           // PR #9993: preserve known enumerators after an unresolved value,
           // but report each omitted name rather than inventing a value.
           // Regression: tests/c11-header-9993-attribute-enum.test.mjs.
+          // PRRT_kwDOTzQT387CHCvw: `enum Mode { M_A = EXTERNAL_BASE, M_B, M_C, M_D = 7 }`
+          // omitted M_A/M_B/M_C silently in IR; expected: M_D=7 and the known
+          // width retained, omitted names explicit via diagnostics/omittedItems,
+          // without marking the whole enum/function unusable (no layoutUnknown).
           diagnostics.push({ line: itemTok.line, message: `Unresolved enum constant ${enumName}.${itemTok.value}` });
           setEnumValue(itemTok.value, enumContext, null);
           nextValUnknown = true;
@@ -1986,6 +1992,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         return (b & (b - 1n)) === 0n;
       });
       const def = { name: enumName, items, isBitmask, underlyingType, size: 4, align: 4, signed: true, underlyingTilId: TIL_PRIM.I32 };
+      if (omittedItems.length) def.omittedItems = omittedItems;
       const enumDefContext = uncertainConditionByLine.get(enumStart.line) ?? '';
       if (underlyingType) {
         const underlyingSnapshot = resolveEnumUnderlyingType(underlyingType, enumDefContext, { snapshot: true });
@@ -3399,7 +3406,11 @@ export function compileParsedHeaderToIr(parsed, {
       qualifiers: (eSigned ? TYPE_QUAL.SIGNED : 0) | (e.isBitmask ? TYPE_QUAL.BITMASK : TYPE_QUAL.ENUM),
       pointeeTid: eTilId,
     });
-    if (isNew) enumDefs.push({ tid, name, isBitmask: e.isBitmask, items });
+    if (isNew) {
+      const enumDef = { tid, name, isBitmask: e.isBitmask, items };
+      if (Array.isArray(e.omittedItems) && e.omittedItems.length) enumDef.omittedItems = [...e.omittedItems];
+      enumDefs.push(enumDef);
+    }
     return tid;
   };
   // PR #9993 PRRT_kwDOTzQT387B086j: independent units may define the same
@@ -3705,6 +3716,7 @@ export function compileParsedHeaderToIr(parsed, {
     selectors,
     enums: enumDefs,
     structLayouts,
+    diagnostics: Array.isArray(parsed.diagnostics) ? parsed.diagnostics.map(d => ({ ...d })) : [],
   };
 }
 
