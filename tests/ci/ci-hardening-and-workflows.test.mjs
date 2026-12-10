@@ -580,3 +580,28 @@ test('snapshot transport classifies only the failed authenticated download stage
     }
   } finally {fs.rmSync(root,{recursive:true,force:true});}
 });
+
+test('fixture recovery retries interrupted bodies and idle transfers, not invalid bytes', async () => {
+  const {fetchFixture}=await import('../../tools/fetch-large-fixtures.mjs');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-fixture-body-'));
+  const bytes=Buffer.from('fixture');
+  const fixture={path:'tests/probe',url:'https://example.invalid/pinned',size:bytes.length,
+    gitBlobSha1:createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex')};
+  try {
+    for(const kind of ['disconnect','idle','oversize','slow-progress']) {
+      let calls=0; const targetDir=path.join(root,kind);
+      const fetchImpl=async()=>{
+        ++calls;
+        if(calls>1) return new Response(bytes);
+        if(kind==='oversize') return new Response(Buffer.concat([bytes,bytes]));
+        if(kind==='idle') return new Response(new ReadableStream({start(c){c.enqueue(bytes.subarray(0,2));}}));
+        if(kind==='disconnect') return new Response(new ReadableStream({start(c){c.enqueue(bytes.subarray(0,2)); c.error(new TypeError('connection terminated'));}}));
+        let i=0;
+        return new Response(new ReadableStream({async pull(c){await new Promise(r=>setTimeout(r,40)); if(i===bytes.length){c.close();return;} c.enqueue(bytes.subarray(i,i+1));i++;}},{highWaterMark:0}));
+      };
+      const run=fetchFixture(kind,fixture,{targetDir,fetchImpl,delay:async()=>{},idleTimeoutMs:kind==='slow-progress'?160:80});
+      if(kind==='oversize') {await assert.rejects(run,/size exceeded/);assert.equal(calls,1);assert.deepEqual(fs.readdirSync(targetDir),[]);}
+      else {await run;assert.equal(calls,kind==='slow-progress'?1:2);assert.deepEqual(fs.readFileSync(path.join(targetDir,'probe')),bytes);assert.deepEqual(fs.readdirSync(targetDir),['probe']);}
+    }
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});

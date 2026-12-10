@@ -21,31 +21,73 @@ async function main() {
   }
 }
 
-// #10042: retry transient transport failures, not integrity or permanent
-// HTTP failures. The final byte count and Git blob identity are unchanged.
-async function fetchResponse(name, url, fetchImpl, delay) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
+// #10042: each attempt covers the headers and the entire body. The idle
+// deadline moves on every chunk; integrity failures are never retried.
+class TransientFixtureError extends Error {}
+const transientStatuses = new Set([429, 500, 502, 503, 504]);
+const networkFailure = error => error instanceof TypeError || error?.name === 'TimeoutError' ||
+  ['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'ERR_STREAM_PREMATURE_CLOSE'].includes(error?.code);
+
+async function downloadAttempt(name, fixture, url, temp, {fetchImpl, idleTimeoutMs}) {
+  const controller = new AbortController();
+  let timer, timedOut = false, integrityFailed = false;
+  const arm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(name + ': transfer idle timeout'));
+    }, idleTimeoutMs);
+  };
+  arm();
+  try {
     let response;
     try {
-      response = await fetchImpl(url, {redirect: 'follow', signal: AbortSignal.timeout(120000)});
+      response = await fetchImpl(url, {redirect: 'follow', signal: controller.signal});
     } catch (error) {
-      if (attempt === 3 || !(error instanceof TypeError || error?.name === 'TimeoutError')) throw error;
-      console.warn(name + ': transient fetch failure, retry ' + attempt + '/2');
-      await delay(1000 * attempt);
-      continue;
+      if (timedOut || networkFailure(error)) throw new TransientFixtureError(name + ': transient fetch failure', {cause:error});
+      throw error;
     }
-    if (response.ok && response.body) return response;
-    await response.body?.cancel().catch(() => {});
-    if (attempt === 3 || ![429, 500, 502, 503, 504].includes(response.status)) {
-      throw new Error(name + ': download failed (' + response.status + ')');
+    if (!response.ok || !response.body) {
+      const status = response.status;
+      await response.body?.cancel().catch(() => {});
+      if (transientStatuses.has(status)) throw new TransientFixtureError(name + ': HTTP ' + status);
+      throw new Error(name + ': download failed (' + status + ')');
     }
-    console.warn(name + ': HTTP ' + response.status + ', retry ' + attempt + '/2');
-    await delay(1000 * attempt);
+    arm();
+    const hash = createHash('sha1');
+    hash.update(`blob ${fixture.size}\0`);
+    let received = 0;
+    const verifier = new TransformStream({
+      transform(chunk, stream) {
+        const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+        received += bytes.byteLength;
+        if (received > fixture.size) {
+          integrityFailed = true;
+          stream.error(new Error(`${name}: size exceeded limit (${received} > ${fixture.size})`));
+          return;
+        }
+        arm();
+        hash.update(bytes);
+        stream.enqueue(bytes);
+      },
+    });
+    try {
+      await pipeline(Readable.fromWeb(response.body.pipeThrough(verifier)), createWriteStream(temp, {flags:'wx'}), {signal:controller.signal});
+    } catch (error) {
+      if (!integrityFailed && (timedOut || networkFailure(error))) throw new TransientFixtureError(name + ': transient body transfer failure', {cause:error});
+      throw error;
+    }
+    clearTimeout(timer);
+    if (received !== fixture.size) throw new Error(`${name}: size mismatch (${received} != ${fixture.size})`);
+    const digest = hash.digest('hex');
+    if (digest !== fixture.gitBlobSha1) throw new Error(`${name}: Git blob hash mismatch (${digest})`);
+    return received;
+  } finally {
+    clearTimeout(timer);
   }
-  throw new Error(name + ': retry budget exhausted');
 }
 
-export async function fetchFixture(name, fixture, {sourceCommit, targetDir = REAL_FIXTURES_DIR, fetchImpl = fetch, delay = sleep} = {}) {
+export async function fetchFixture(name, fixture, {sourceCommit, targetDir = REAL_FIXTURES_DIR, fetchImpl = fetch, delay = sleep, idleTimeoutMs = 120000} = {}) {
   const fileName = path.basename(fixture.path);
   const target = path.join(targetDir, fileName);
   const relTarget = path.relative(ROOT, target);
@@ -60,34 +102,19 @@ export async function fetchFixture(name, fixture, {sourceCommit, targetDir = REA
   await rm(temp, { force: true });
   const sourcePath = fixture.path.split('/').map(encodeURIComponent).join('/');
   const url = fixture.url || `https://raw.githubusercontent.com/rhgrive3/hex/${sourceCommit}/${sourcePath}`;
-  const response = await fetchResponse(name, url, fetchImpl, delay);
-
-  const hash = createHash('sha1');
-  hash.update(`blob ${fixture.size}\0`);
-  let received = 0;
-  const verifier = new TransformStream({
-    transform(chunk, controller) {
-      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
-      received += bytes.byteLength;
-      if (received > fixture.size) {
-        controller.error(new Error(`${name}: size exceeded limit (${received} > ${fixture.size})`));
-        return;
-      }
-      hash.update(bytes);
-      controller.enqueue(bytes);
-    },
-  });
-
-  try {
-    await pipeline(Readable.fromWeb(response.body.pipeThrough(verifier)), createWriteStream(temp, { flags: 'wx' }));
-    if (received !== fixture.size) throw new Error(`${name}: size mismatch (${received} != ${fixture.size})`);
-    const digest = hash.digest('hex');
-    if (digest !== fixture.gitBlobSha1) throw new Error(`${name}: Git blob hash mismatch (${digest})`);
-    await rename(temp, target);
-    console.log(`${name}: fetched and verified ${relTarget} (${received} bytes)`);
-  } catch (error) {
-    await rm(temp, { force: true });
-    throw error;
+  if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) throw new Error('invalid fixture idle timeout');
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const received = await downloadAttempt(name, fixture, url, temp, {fetchImpl, idleTimeoutMs});
+      await rename(temp, target);
+      console.log(`${name}: fetched and verified ${relTarget} (${received} bytes)`);
+      return;
+    } catch (error) {
+      await rm(temp, {force:true});
+      if (!(error instanceof TransientFixtureError) || attempt === 3) throw error;
+      console.warn(error.message + ', retry ' + attempt + '/2');
+      await delay(1000 * attempt);
+    }
   }
 }
 
