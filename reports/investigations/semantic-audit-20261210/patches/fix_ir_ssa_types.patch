@@ -1,0 +1,44 @@
+--- a/cpp/src/decompiler/ir/ir_ssa_types.cpp
++++ b/cpp/src/decompiler/ir/ir_ssa_types.cpp
+@@ -697,7 +697,25 @@
+       }
+     }
+ 
++    // HEX-AUD-012: Compute architectural width floor across the PHI and all incoming GP arms
++    // so a narrow sibling (e.g. 32-bit ldr w0 or counter) never truncates a 64-bit PHI web.
++    uint8_t min_gp_width = (phi.reg_class == REG_CLASS_GP && phi.width != 0u) ? phi.width : 0u;
++    if (phi.reg_class == REG_CLASS_GP) {
++      for (uint32_t k = 0u; k < cnt; ++k) {
++        const uint32_t iv = fn->phi_args[off + k].val;
++        if (!valid_val(iv) || iv == dst || is_const(iv)) continue;
++        const IrInst& arg = fn->insts[iv];
++        if (arg.reg_class == REG_CLASS_GP && arg.width > min_gp_width) {
++          min_gp_width = arg.width;
++        }
++      }
++    }
++
+     if (!joined_ty.is_unknown()) {
++      if (phi.reg_class == REG_CLASS_GP && is_scalar_int(joined_ty) &&
++          min_gp_width > 0u && joined_ty.bit_width < min_gp_width) {
++        joined_ty.bit_width = min_gp_width;
++      }
+       constrain(dst, joined_ty, TypeSource::INFERRED);
+     }
+ 
+@@ -705,13 +723,9 @@
+       for (uint32_t k = 0u; k < cnt; ++k) {
+         const uint32_t iv = fn->phi_args[off + k].val;
+         if (!valid_val(iv) || iv == dst || is_const(iv)) continue;
+-        // A narrow sibling of a PHI is not evidence for an entry register that
+-        // other uses read at full width (e.g. an address base that returns
+-        // unchanged next to a 32-bit counter): do not narrow that parameter.
+         const IrInst& arg = fn->insts[iv];
+-        if (arg.op == OP_PARAM && arg.reg_class == REG_CLASS_GP && is_scalar_int(type_at(dst)) &&
+-            type_at(dst).bit_width < arg.width &&
+-            value_read_wider(iv, type_at(dst).bit_width, true)) {
++        if (arg.reg_class == REG_CLASS_GP && is_scalar_int(type_at(dst)) &&
++            arg.width > 0u && type_at(dst).bit_width < arg.width) {
+           continue;
+         }
+         constrain(iv, type_at(dst), TypeSource::INFERRED);

@@ -1,0 +1,223 @@
+--- a/cpp/src/decompiler/ir/ir_expr_simplify.cpp
++++ b/cpp/src/decompiler/ir/ir_expr_simplify.cpp
+@@ -105,6 +105,10 @@
+     if (id == kNoVal || id >= inst_count) return kNoVal;
+     const IrInst& ins = insts[id];
+     if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < inst_count && ins.src0 != id) {
++      // HEX-AUD-010: Never look past a 32-bit GP narrowing OP_COPY of a wider value.
++      if (ins.reg_class == REG_CLASS_GP && ins.width == 32u && insts[ins.src0].width > 32u) {
++        break;
++      }
+       id = ins.src0;
+       continue;
+     }
+@@ -113,6 +117,24 @@
+   return id;
+ }
+ 
++static inline void rewrite_to_identity(IrInst* insts, uint32_t inst_count, IrInst& ins, uint32_t src_id) {
++  // HEX-AUD-010: A width-32 GP instruction folded to a wider (>32-bit) operand
++  // still zeroes bits 32..63 on AArch64; emit OP_ZEXT(32) instead of OP_COPY.
++  if (ins.reg_class == REG_CLASS_GP && ins.width == 32u &&
++      src_id != kNoVal && src_id < inst_count && insts[src_id].width > 32u) {
++    ins.op = OP_ZEXT;
++    ins.src0 = src_id;
++    ins.src1 = kNoVal;
++    ins.src2 = kNoVal;
++    ins.imm = 32ULL;
++    return;
++  }
++  ins.op = OP_COPY;
++  ins.src0 = src_id;
++  ins.src1 = kNoVal;
++  ins.src2 = kNoVal;
++}
++
+ static inline bool get_const(const IrInst* insts, uint32_t inst_count, uint32_t id, uint64_t* out) {
+   id = resolve_copy(insts, inst_count, id);
+   if (id == kNoVal || id >= inst_count) return false;
+@@ -731,7 +753,7 @@
+   if (term_id == kNoVal || term_id >= inst_count) return false;
+   const IrInst& t = insts[term_id];
+ 
+-  if (t.op == OP_SHL) {
++  if (t.op == OP_SHL && t.width == 64u) {
+     uint64_t sh = 0ULL;
+     if (get_const(insts, inst_count, t.src1, &sh) && sh >= 1ULL && sh <= 12ULL) {
+       bool was_sext = false;
+@@ -745,7 +767,7 @@
+         return true;
+       }
+     }
+-  } else if (t.op == OP_MUL && t.subop == kMulSubopNormal) {
++  } else if (t.op == OP_MUL && t.subop == kMulSubopNormal && t.width == 64u) {
+     uint64_t scale = 0ULL;
+     uint32_t raw_idx = kNoVal;
+     if (get_const(insts, inst_count, t.src1, &scale) && scale >= 2ULL && scale <= 65536ULL) {
+@@ -1165,12 +1187,20 @@
+             q_ins.width == ins.width &&
+             resolve_copy(insts, inst_count, q_ins.src0) == x &&
+             is_const_val(insts, inst_count, q_ins.src1, C, ins.width)) {
++          const bool is_s = (q_ins.op == OP_SDIV);
++          const uint64_t norm_div = is_s ? static_cast<uint64_t>(sext_width(C, ins.width))
++                                         : mask_width(C, ins.width);
++          // HEX-AUD-014: Reject C == -1 (INT_MIN % -1 is UB in C) and preserve
++          // sign-extension for negative 32-bit signed divisors.
++          if (is_s && static_cast<int64_t>(norm_div) == -1LL) {
++            return false;
++          }
+           out->matched = 1u;
+-          out->is_signed = (q_ins.op == OP_SDIV) ? 1u : 0u;
++          out->is_signed = is_s ? 1u : 0u;
+           out->is_modulo = 1u;
+           out->width = ins.width;
+           out->dividend = x;
+-          out->divisor = mask_width(C, ins.width);
++          out->divisor = norm_div;
+           out->quotient_inst = q_id;
+           return true;
+         }
+@@ -1483,18 +1513,18 @@
+   //   OP_ASR(OP_ADD(x, OP_LSR(OP_ASR(x, w-1), w - k)), k)
+   //   or OP_ASR(OP_SELECT(x < 0 ? x + (2^k - 1) : x), k)
+   // ---------------------------------------------------------------------------
+-  if (ins.op == OP_ASR) {
++  if (ins.op == OP_ASR && (ins.width == 32u || ins.width == 64u)) {
+     uint64_t k = 0ULL;
+-    const uint8_t w = (ins.width == 32u) ? 32u : 64u;
++    const uint8_t w = ins.width;
+     if (get_const(insts, inst_count, ins.src1, &k) && k >= 1ULL && k < static_cast<uint64_t>(w - 1u)) {
+       const uint32_t s0 = resolve_copy(insts, inst_count, ins.src0);
+-      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_ADD) {
++      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_ADD && insts[s0].width == w) {
+         const uint32_t a0 = resolve_copy(insts, inst_count, insts[s0].src0);
+         const uint32_t a1 = resolve_copy(insts, inst_count, insts[s0].src1);
+         auto check_bias = [&](uint32_t x_cand, uint32_t bias_cand) -> bool {
+           if (bias_cand == kNoVal || bias_cand >= inst_count) return false;
+           const IrInst& b = insts[bias_cand];
+-          if (b.op != OP_LSR) return false;
++          if (b.op != OP_LSR || b.width != w) return false;
+           uint64_t rsh = 0ULL;
+           if (!get_const(insts, inst_count, b.src1, &rsh) || rsh != (static_cast<uint64_t>(w) - k)) {
+             return false;
+@@ -1516,15 +1546,17 @@
+         };
+         if (check_bias(a0, a1) || check_bias(a1, a0)) return true;
+       }
+-      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_SELECT) {
++      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_SELECT && insts[s0].width == w) {
+         const IrInst& sel = insts[s0];
+         FoldedCmp fc{};
+         if (fold_nzcv_comparison(insts, inst_count, sel.src0, sel.subop, &fc) &&
+-            fc.op == CMP_SLT && (fc.rhs_is_zero || is_const_val(insts, inst_count, fc.rhs, 0ULL, w))) {
++            fc.op == CMP_SLT && fc.width == w &&
++            (fc.rhs_is_zero || is_const_val(insts, inst_count, fc.rhs, 0ULL, w))) {
+           const uint32_t x_cand = fc.lhs;
+           const uint32_t t_val = resolve_copy(insts, inst_count, sel.src1);
+           const uint32_t f_val = resolve_copy(insts, inst_count, sel.src2);
+-          if (f_val == x_cand && t_val != kNoVal && t_val < inst_count && insts[t_val].op == OP_ADD) {
++          if (f_val == x_cand && t_val != kNoVal && t_val < inst_count &&
++              insts[t_val].op == OP_ADD && insts[t_val].width == w) {
+             const uint64_t bias = (1ULL << k) - 1ULL;
+             const uint32_t ta0 = resolve_copy(insts, inst_count, insts[t_val].src0);
+             const uint32_t ta1 = resolve_copy(insts, inst_count, insts[t_val].src1);
+@@ -1613,11 +1645,8 @@
+     }
+     if (out_new_root) *out_new_root = root_idx;
+   } else {
+-    insts[root_idx].op = OP_COPY;
+-    insts[root_idx].src0 = new_id;
+-    insts[root_idx].src1 = kNoVal;
+-    insts[root_idx].src2 = kNoVal;
+-    if (out_new_root) *out_new_root = new_id;
++    rewrite_to_identity(insts, *io_inst_count, insts[root_idx], new_id);
++    if (out_new_root) *out_new_root = (insts[root_idx].op == OP_ZEXT) ? root_idx : new_id;
+   }
+   return true;
+ }
+@@ -1730,8 +1759,7 @@
+           }
+           if (ins.src0 != kNoVal && ins.src0 < *io_inst_count && insts[ins.src0].op == ins.op &&
+               insts[ins.src0].width == w && insts[ins.src0].src0 != kNoVal) {
+-            ins.op = OP_COPY;
+-            ins.src0 = insts[ins.src0].src0;
++            rewrite_to_identity(insts, *io_inst_count, ins, insts[ins.src0].src0);
+             stats.algebraic_folds++;
+             changed = true;
+             continue;
+@@ -1743,14 +1771,14 @@
+         const uint32_t s1 = ins.src1;
+         if (ins.op == OP_ADD) {
+           if (k1 && mask_width(c1, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (k0 && mask_width(c0, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s1); stats.algebraic_folds++; changed = true; continue;
+           }
+         } else if (ins.op == OP_SUB) {
+           if (k1 && mask_width(c1, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (s0 == s1 && s0 != kNoVal) {
+             ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
+@@ -1762,17 +1790,17 @@
+             stats.algebraic_folds++; changed = true; continue;
+           }
+           if (k1 && mask_width(c1, w) == 1ULL) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (k0 && mask_width(c0, w) == 1ULL) {
+-            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s1); stats.algebraic_folds++; changed = true; continue;
+           }
+         } else if (ins.op == OP_XOR) {
+           if (k1 && mask_width(c1, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (k0 && mask_width(c0, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s1); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (s0 == s1 && s0 != kNoVal) {
+             ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
+@@ -1784,17 +1812,17 @@
+             stats.algebraic_folds++; changed = true; continue;
+           }
+           if (s0 == s1 && s0 != kNoVal) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+         } else if (ins.op == OP_OR) {
+           if (k1 && mask_width(c1, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (k0 && mask_width(c0, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s1); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (s0 == s1 && s0 != kNoVal) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+         }
+       }
+@@ -1867,11 +1895,8 @@
+           if (!outputs->select_cmps_sparse->set(*outputs->sparse_arena, i, fc, &outputs->sparse_oom)) {}
+         }
+         if (fc.is_const) {
+-          // Constant-folded select -> OP_COPY of taken arm.
+-          ins.op = OP_COPY;
+-          ins.src0 = fc.const_val ? ins.src1 : ins.src2;
+-          ins.src1 = kNoVal;
+-          ins.src2 = kNoVal;
++          // Constant-folded select -> identity of taken arm (preserving 32-bit GP zero-ext).
++          rewrite_to_identity(insts, total, ins, fc.const_val ? ins.src1 : ins.src2);
+         }
+         stats.nzcv_folds++;
+       }

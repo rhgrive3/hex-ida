@@ -1,0 +1,663 @@
+--- a/cpp/src/decompiler/ir/c_printer.cpp
++++ b/cpp/src/decompiler/ir/c_printer.cpp
+@@ -712,6 +712,12 @@
+   switch (static_cast<CBinaryOp>(parent->op)) {
+     case CBIN_ADD:
+     case CBIN_MUL:
++      // HEX-AUD-001: IEEE-754 floating-point + and * are NOT associative;
++      // dropping right-child parentheses changes cancellation/overflow results.
++      if (parent->type.kind == CTYPE_FLOAT || child->type.kind == CTYPE_FLOAT) {
++        return false;
++      }
++      return true;
+     case CBIN_BIT_AND:
+     case CBIN_BIT_XOR:
+     case CBIN_BIT_OR:
+@@ -971,7 +977,7 @@
+             "        else if (op == 8u) r = (imm < esize) ? (ua >> imm) : 0ULL;\n"
+             "        else if (op == 9u) {\n"
+             "            if (imm >= esize) r = (sa < 0) ? mask : 0ULL;\n"
+-            "            else r = (sa < 0) ? ((~((~ua) >> imm)) & mask) : (ua >> imm);\n"
++            "            else r = (sa < 0) ? ((ua >> imm) | (mask & ~(mask >> imm))) : (ua >> imm);\n"
+             "        }\n"
+             "        out |= ((unsigned __int128)r) << sh;\n"
+             "    }\n"
+@@ -1052,8 +1058,8 @@
+             "            else if (op == 6u) { fr = fa * fb; __builtin_memcpy(&ur, &fr, 4); }\n"
+             "            else if (op == 7u) { fr = fa - fb; __builtin_memcpy(&ur, &fr, 4); }\n"
+             "            else if (op == 8u) { fr = fa / fb; __builtin_memcpy(&ur, &fr, 4); }\n"
+-            "            else if (op == 9u) { if (fa != fa) ur = ua; else if (fb != fb) ur = ub; else if (fa == 0.0f && fb == 0.0f) ur = (ua & 0x80000000u) == 0 ? ua : ub; else { fr = fa > fb ? fa : fb; __builtin_memcpy(&ur, &fr, 4); } }\n"
+-            "            else if (op == 10u) { if (fa != fa) ur = ua; else if (fb != fb) ur = ub; else if (fa == 0.0f && fb == 0.0f) ur = (ua & 0x80000000u) != 0 ? ua : ub; else { fr = fa < fb ? fa : fb; __builtin_memcpy(&ur, &fr, 4); } }\n"
++            "            else if (op == 9u) { if (fa != fa || fb != fb) { fr = fa + fb; __builtin_memcpy(&ur, &fr, 4); } else if (fa == 0.0f && fb == 0.0f) ur = (ua & 0x80000000u) == 0 ? ua : ub; else { fr = fa > fb ? fa : fb; __builtin_memcpy(&ur, &fr, 4); } }\n"
++            "            else if (op == 10u) { if (fa != fa || fb != fb) { fr = fa + fb; __builtin_memcpy(&ur, &fr, 4); } else if (fa == 0.0f && fb == 0.0f) ur = (ua & 0x80000000u) != 0 ? ua : ub; else { fr = fa < fb ? fa : fb; __builtin_memcpy(&ur, &fr, 4); } }\n"
+             "            else if (op == 11u) { fr = __builtin_fmaxf(fa, fb); __builtin_memcpy(&ur, &fr, 4); }\n"
+             "            else if (op == 12u) { fr = __builtin_fminf(fa, fb); __builtin_memcpy(&ur, &fr, 4); }\n"
+             "            else if (op == 13u) ur = (fa == fb) ? 0xFFFFFFFFu : 0u;\n"
+@@ -1072,8 +1078,8 @@
+             "            else if (op == 6u) { fr = fa * fb; __builtin_memcpy(&ur, &fr, 8); }\n"
+             "            else if (op == 7u) { fr = fa - fb; __builtin_memcpy(&ur, &fr, 8); }\n"
+             "            else if (op == 8u) { fr = fa / fb; __builtin_memcpy(&ur, &fr, 8); }\n"
+-            "            else if (op == 9u) { if (fa != fa) ur = ua; else if (fb != fb) ur = ub; else if (fa == 0.0 && fb == 0.0) ur = (ua & 0x8000000000000000ULL) == 0 ? ua : ub; else { fr = fa > fb ? fa : fb; __builtin_memcpy(&ur, &fr, 8); } }\n"
+-            "            else if (op == 10u) { if (fa != fa) ur = ua; else if (fb != fb) ur = ub; else if (fa == 0.0 && fb == 0.0) ur = (ua & 0x8000000000000000ULL) != 0 ? ua : ub; else { fr = fa < fb ? fa : fb; __builtin_memcpy(&ur, &fr, 8); } }\n"
++            "            else if (op == 9u) { if (fa != fa || fb != fb) { fr = fa + fb; __builtin_memcpy(&ur, &fr, 8); } else if (fa == 0.0 && fb == 0.0) ur = (ua & 0x8000000000000000ULL) == 0 ? ua : ub; else { fr = fa > fb ? fa : fb; __builtin_memcpy(&ur, &fr, 8); } }\n"
++            "            else if (op == 10u) { if (fa != fa || fb != fb) { fr = fa + fb; __builtin_memcpy(&ur, &fr, 8); } else if (fa == 0.0 && fb == 0.0) ur = (ua & 0x8000000000000000ULL) != 0 ? ua : ub; else { fr = fa < fb ? fa : fb; __builtin_memcpy(&ur, &fr, 8); } }\n"
+             "            else if (op == 11u) { fr = __builtin_fmax(fa, fb); __builtin_memcpy(&ur, &fr, 8); }\n"
+             "            else if (op == 12u) { fr = __builtin_fmin(fa, fb); __builtin_memcpy(&ur, &fr, 8); }\n"
+             "            else if (op == 13u) ur = (fa == fb) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+@@ -1129,8 +1135,8 @@
+             "            else if (op == 2u) { fr = __builtin_sqrtf(fa); __builtin_memcpy(&ur, &fr, 4); }\n"
+             "            else if (op == 3u) { fr = (float)(int32_t)ua; __builtin_memcpy(&ur, &fr, 4); }\n"
+             "            else if (op == 4u) { fr = (float)ua; __builtin_memcpy(&ur, &fr, 4); }\n"
+-            "            else if (op == 5u) ur = (uint32_t)__hex_a64_fp_to_int((double)fa, 32u, 1u, 3u);\n"
+-            "            else if (op == 6u) ur = (uint32_t)__hex_a64_fp_to_int((double)fa, 32u, 0u, 3u);\n"
++            "            else if (op == 5u) ur = (uint32_t)__hex_a64_fp_to_int((double)fa, 32u, 1u, 0u);\n"
++            "            else if (op == 6u) ur = (uint32_t)__hex_a64_fp_to_int((double)fa, 32u, 0u, 0u);\n"
+             "            else if (op == 11u) ur = (fa == 0.0f) ? 0xFFFFFFFFu : 0u;\n"
+             "            else if (op == 12u) ur = (fa > 0.0f) ? 0xFFFFFFFFu : 0u;\n"
+             "            else if (op == 13u) ur = (fa >= 0.0f) ? 0xFFFFFFFFu : 0u;\n"
+@@ -1145,8 +1151,8 @@
+             "            else if (op == 2u) { fr = __builtin_sqrt(fa); __builtin_memcpy(&ur, &fr, 8); }\n"
+             "            else if (op == 3u) { fr = (double)(int64_t)ua; __builtin_memcpy(&ur, &fr, 8); }\n"
+             "            else if (op == 4u) { fr = (double)ua; __builtin_memcpy(&ur, &fr, 8); }\n"
+-            "            else if (op == 5u) ur = __hex_a64_fp_to_int(fa, 64u, 1u, 3u);\n"
+-            "            else if (op == 6u) ur = __hex_a64_fp_to_int(fa, 64u, 0u, 3u);\n"
++            "            else if (op == 5u) ur = __hex_a64_fp_to_int(fa, 64u, 1u, 0u);\n"
++            "            else if (op == 6u) ur = __hex_a64_fp_to_int(fa, 64u, 0u, 0u);\n"
+             "            else if (op == 11u) ur = (fa == 0.0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+             "            else if (op == 12u) ur = (fa > 0.0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+             "            else if (op == 13u) ur = (fa >= 0.0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
+@@ -1245,7 +1251,7 @@
+             "            out = (out & ~mask) | (((tbl >> ((k - base) * 8u)) & (unsigned __int128)0xFFu) << (i * 8u));\n"
+             "        }\n"
+             "    }\n"
+-            "    return out;\n"
++            "    return (w == 64u) ? (out & (unsigned __int128)0xFFFFFFFFFFFFFFFFULL) : out;\n"
+             "}\n"
+             "#endif\n");
+       }
+--- a/cpp/src/decompiler/ir/ir_ssa.cpp
++++ b/cpp/src/decompiler/ir/ir_ssa.cpp
+@@ -4766,9 +4766,14 @@
+                 IrInst dup = make_base_inst(OP_NEON_INTRINSIC, d.width, b, d.pc);
+                 dup.reg_class = REG_CLASS_VEC;
+                 dup.vec_subview = d.vec_subview;
+-                dup.subop = IR_NEON_DUP_SCALAR;
++                // HEX-AUD-013: SQDMULH by element broadcasts vm.Ts[idx] across ALL lanes
++                // (IR_NEON_DUP_ELEM), not lane 0 only (IR_NEON_DUP_SCALAR).
++                dup.vec_arrangement = (sz_log2 == 1u) ? (Q ? ARR_8H : ARR_4H)
++                                    : (sz_log2 == 2u) ? (Q ? ARR_4S : ARR_2S)
++                                                      : d.vec_arrangement;
++                dup.subop = IR_NEON_DUP_ELEM;
+                 dup.src0 = read_vec(d.rm, end_bit <= 64u ? 64u : 128u);
+-                dup.imm = (static_cast<uint64_t>(esize) << 8u) | static_cast<uint64_t>(d.aux2);
++                dup.imm = static_cast<uint64_t>(d.aux2);
+                 const uint32_t dup_id = add_inst(*out, dup);
+                 if (dup_id == kNoVal) return HEX_ERR_OOM;
+                 ins.subop = IR_NEON_TAIL_BINOP;
+@@ -5341,7 +5346,11 @@
+         if (aval == pid) continue;
+         if (aval == kNoVal || aval >= out->num_insts) { all_compat = false; break; }
+         const IrInst& src = out->insts[aval];
+-        if (src.op == OP_NEON_INTRINSIC && src.subop == IR_NEON_MOVI && src.imm == 0ULL) {
++        const bool is_poly_zero =
++            (src.op == OP_NEON_INTRINSIC && src.subop == IR_NEON_MOVI && src.imm == 0ULL) ||
++            (src.op == OP_FP_MOV && src.subop == FP_MOV_IMM && src.imm == 0ULL &&
++             src.vec_arrangement == ARR_1D);
++        if (is_poly_zero) {
+           has_movi_zero = true;
+           continue;
+         }
+@@ -5357,7 +5366,11 @@
+         PhiArg& pa = out->phi_args[phi.phi_off + a];
+         if (pa.val == kNoVal || pa.val >= out->num_insts) continue;
+         const IrInst& src = out->insts[pa.val];
+-        if (src.op == OP_NEON_INTRINSIC && src.subop == IR_NEON_MOVI && src.imm == 0ULL) {
++        const bool is_poly_zero =
++            (src.op == OP_NEON_INTRINSIC && src.subop == IR_NEON_MOVI && src.imm == 0ULL) ||
++            (src.op == OP_FP_MOV && src.subop == FP_MOV_IMM && src.imm == 0ULL &&
++             src.vec_arrangement == ARR_1D);
++        if (is_poly_zero) {
+           IrInst zero = make_base_inst(OP_FP_MOV, scalar_bits, src.block, src.pc);
+           zero.reg_class = REG_CLASS_VEC;
+           zero.vec_subview = (scalar_bits == 32u) ? VEC_SUB_S : VEC_SUB_D;
+@@ -5623,6 +5636,8 @@
+       }
+       uint8_t fp_width = 0u;
+       bool consistent = stored != nullptr;
++      bool any_scalar_def = false;
++      bool any_poly_zero = false;
+       for (uint32_t b = 0u; b < nb && consistent; ++b) {
+         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+         // A returned float may also feed comparisons (a running max); other uses stay ambiguous.
+@@ -5634,7 +5649,7 @@
+         // Bounded graph walk: unusual long/large PHI networks stay ambiguous.
+         uint32_t defs[128] = {ret_vec[b]};
+         uint32_t count = 1u;
+-        bool found_scalar_def = false;
++        bool block_has_arm = false;
+         for (uint32_t j = 0u; j < count && consistent; ++j) {
+           const uint32_t id = defs[j];
+           if (id >= out->num_insts || ((stored[id >> 5u] >> (id & 31u)) & 1u)) {
+@@ -5659,6 +5674,19 @@
+             }
+             continue;
+           }
++          // HEX-AUD-017: Incoming v0 parameter returned unmodified on a branch/loop-skip path
++          // is compatible with any scalar float/double width established on another arm.
++          if (value.op == OP_PARAM && value.reg_class == REG_CLASS_VEC && value.imm == 0ULL) {
++            block_has_arm = true;
++            continue;
++          }
++          // HEX-AUD-016: movi d0, #0 (ARR_1D zero) materializes both 0.0f and 0.0.
++          if (value.op == OP_FP_MOV && value.subop == FP_MOV_IMM && value.imm == 0ULL &&
++              value.vec_arrangement == ARR_1D) {
++            block_has_arm = true;
++            any_poly_zero = true;
++            continue;
++          }
+           if (value.reg_class != REG_CLASS_VEC ||
+               (value.vec_arrangement != ARR_NONE && value.vec_arrangement != ARR_1D) ||
+               (value.vec_subview != VEC_SUB_S && value.vec_subview != VEC_SUB_D) ||
+@@ -5668,18 +5696,36 @@
+             break;
+           }
+           fp_width = value.width;
+-          found_scalar_def = true;
++          any_scalar_def = true;
++          block_has_arm = true;
+         }
+-        if (!found_scalar_def) consistent = false;
++        if (!block_has_arm) consistent = false;
+       }
+-      if (consistent && fp_width != 0u) {
++      if (!any_scalar_def && any_poly_zero) {
++        fp_width = 64u;
++        any_scalar_def = true;
++      }
++      if (consistent && any_scalar_def && fp_width != 0u) {
+         out->has_ret_val = true;
+         out->ret_is_fp = true;
+         out->ret_width = fp_width;
+         for (uint32_t b = 0u; b < nb; ++b) {
+           if (out->cfg.reachable_mask[b] && out->terms[b].op == TERM_RET) {
++            uint32_t rv = ret_vec[b];
++            if (fp_width == 32u && rv < out->num_insts) {
++              const IrInst& ri = out->insts[rv];
++              if (ri.op == OP_FP_MOV && ri.subop == FP_MOV_IMM && ri.imm == 0ULL &&
++                  ri.vec_arrangement == ARR_1D) {
++                IrInst z32 = make_base_inst(OP_FP_MOV, 32u, ri.block, ri.pc);
++                z32.reg_class = REG_CLASS_VEC;
++                z32.vec_subview = VEC_SUB_S;
++                z32.subop = FP_MOV_IMM;
++                const uint32_t zid = add_inst(*out, z32);
++                if (zid != kNoVal) rv = zid;
++              }
++            }
+             // Install the return root before SSA optimization/DCE.
+-            out->terms[b].val = ret_vec[b];
++            out->terms[b].val = rv;
+           }
+         }
+       }
+--- a/cpp/src/decompiler/ir/ir_expr_simplify.cpp
++++ b/cpp/src/decompiler/ir/ir_expr_simplify.cpp
+@@ -105,6 +105,10 @@
+     if (id == kNoVal || id >= inst_count) return kNoVal;
+     const IrInst& ins = insts[id];
+     if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < inst_count && ins.src0 != id) {
++      // HEX-AUD-010: Never look past a 32-bit GP narrowing OP_COPY of a wider value.
++      if (ins.reg_class == REG_CLASS_GP && ins.width == 32u && insts[ins.src0].width > 32u) {
++        break;
++      }
+       id = ins.src0;
+       continue;
+     }
+@@ -113,6 +117,24 @@
+   return id;
+ }
+ 
++static inline void rewrite_to_identity(IrInst* insts, uint32_t inst_count, IrInst& ins, uint32_t src_id) {
++  // HEX-AUD-010: A width-32 GP instruction folded to a wider (>32-bit) operand
++  // still zeroes bits 32..63 on AArch64; emit OP_ZEXT(32) instead of OP_COPY.
++  if (ins.reg_class == REG_CLASS_GP && ins.width == 32u &&
++      src_id != kNoVal && src_id < inst_count && insts[src_id].width > 32u) {
++    ins.op = OP_ZEXT;
++    ins.src0 = src_id;
++    ins.src1 = kNoVal;
++    ins.src2 = kNoVal;
++    ins.imm = 32ULL;
++    return;
++  }
++  ins.op = OP_COPY;
++  ins.src0 = src_id;
++  ins.src1 = kNoVal;
++  ins.src2 = kNoVal;
++}
++
+ static inline bool get_const(const IrInst* insts, uint32_t inst_count, uint32_t id, uint64_t* out) {
+   id = resolve_copy(insts, inst_count, id);
+   if (id == kNoVal || id >= inst_count) return false;
+@@ -731,7 +753,7 @@
+   if (term_id == kNoVal || term_id >= inst_count) return false;
+   const IrInst& t = insts[term_id];
+ 
+-  if (t.op == OP_SHL) {
++  if (t.op == OP_SHL && t.width == 64u) {
+     uint64_t sh = 0ULL;
+     if (get_const(insts, inst_count, t.src1, &sh) && sh >= 1ULL && sh <= 12ULL) {
+       bool was_sext = false;
+@@ -745,7 +767,7 @@
+         return true;
+       }
+     }
+-  } else if (t.op == OP_MUL && t.subop == kMulSubopNormal) {
++  } else if (t.op == OP_MUL && t.subop == kMulSubopNormal && t.width == 64u) {
+     uint64_t scale = 0ULL;
+     uint32_t raw_idx = kNoVal;
+     if (get_const(insts, inst_count, t.src1, &scale) && scale >= 2ULL && scale <= 65536ULL) {
+@@ -1165,12 +1187,20 @@
+             q_ins.width == ins.width &&
+             resolve_copy(insts, inst_count, q_ins.src0) == x &&
+             is_const_val(insts, inst_count, q_ins.src1, C, ins.width)) {
++          const bool is_s = (q_ins.op == OP_SDIV);
++          const uint64_t norm_div = is_s ? static_cast<uint64_t>(sext_width(C, ins.width))
++                                         : mask_width(C, ins.width);
++          // HEX-AUD-014: Reject C == -1 (INT_MIN % -1 is UB in C) and preserve
++          // sign-extension for negative 32-bit signed divisors.
++          if (is_s && static_cast<int64_t>(norm_div) == -1LL) {
++            return false;
++          }
+           out->matched = 1u;
+-          out->is_signed = (q_ins.op == OP_SDIV) ? 1u : 0u;
++          out->is_signed = is_s ? 1u : 0u;
+           out->is_modulo = 1u;
+           out->width = ins.width;
+           out->dividend = x;
+-          out->divisor = mask_width(C, ins.width);
++          out->divisor = norm_div;
+           out->quotient_inst = q_id;
+           return true;
+         }
+@@ -1483,18 +1513,18 @@
+   //   OP_ASR(OP_ADD(x, OP_LSR(OP_ASR(x, w-1), w - k)), k)
+   //   or OP_ASR(OP_SELECT(x < 0 ? x + (2^k - 1) : x), k)
+   // ---------------------------------------------------------------------------
+-  if (ins.op == OP_ASR) {
++  if (ins.op == OP_ASR && (ins.width == 32u || ins.width == 64u)) {
+     uint64_t k = 0ULL;
+-    const uint8_t w = (ins.width == 32u) ? 32u : 64u;
++    const uint8_t w = ins.width;
+     if (get_const(insts, inst_count, ins.src1, &k) && k >= 1ULL && k < static_cast<uint64_t>(w - 1u)) {
+       const uint32_t s0 = resolve_copy(insts, inst_count, ins.src0);
+-      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_ADD) {
++      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_ADD && insts[s0].width == w) {
+         const uint32_t a0 = resolve_copy(insts, inst_count, insts[s0].src0);
+         const uint32_t a1 = resolve_copy(insts, inst_count, insts[s0].src1);
+         auto check_bias = [&](uint32_t x_cand, uint32_t bias_cand) -> bool {
+           if (bias_cand == kNoVal || bias_cand >= inst_count) return false;
+           const IrInst& b = insts[bias_cand];
+-          if (b.op != OP_LSR) return false;
++          if (b.op != OP_LSR || b.width != w) return false;
+           uint64_t rsh = 0ULL;
+           if (!get_const(insts, inst_count, b.src1, &rsh) || rsh != (static_cast<uint64_t>(w) - k)) {
+             return false;
+@@ -1516,15 +1546,17 @@
+         };
+         if (check_bias(a0, a1) || check_bias(a1, a0)) return true;
+       }
+-      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_SELECT) {
++      if (s0 != kNoVal && s0 < inst_count && insts[s0].op == OP_SELECT && insts[s0].width == w) {
+         const IrInst& sel = insts[s0];
+         FoldedCmp fc{};
+         if (fold_nzcv_comparison(insts, inst_count, sel.src0, sel.subop, &fc) &&
+-            fc.op == CMP_SLT && (fc.rhs_is_zero || is_const_val(insts, inst_count, fc.rhs, 0ULL, w))) {
++            fc.op == CMP_SLT && fc.width == w &&
++            (fc.rhs_is_zero || is_const_val(insts, inst_count, fc.rhs, 0ULL, w))) {
+           const uint32_t x_cand = fc.lhs;
+           const uint32_t t_val = resolve_copy(insts, inst_count, sel.src1);
+           const uint32_t f_val = resolve_copy(insts, inst_count, sel.src2);
+-          if (f_val == x_cand && t_val != kNoVal && t_val < inst_count && insts[t_val].op == OP_ADD) {
++          if (f_val == x_cand && t_val != kNoVal && t_val < inst_count &&
++              insts[t_val].op == OP_ADD && insts[t_val].width == w) {
+             const uint64_t bias = (1ULL << k) - 1ULL;
+             const uint32_t ta0 = resolve_copy(insts, inst_count, insts[t_val].src0);
+             const uint32_t ta1 = resolve_copy(insts, inst_count, insts[t_val].src1);
+@@ -1613,11 +1645,8 @@
+     }
+     if (out_new_root) *out_new_root = root_idx;
+   } else {
+-    insts[root_idx].op = OP_COPY;
+-    insts[root_idx].src0 = new_id;
+-    insts[root_idx].src1 = kNoVal;
+-    insts[root_idx].src2 = kNoVal;
+-    if (out_new_root) *out_new_root = new_id;
++    rewrite_to_identity(insts, *io_inst_count, insts[root_idx], new_id);
++    if (out_new_root) *out_new_root = (insts[root_idx].op == OP_ZEXT) ? root_idx : new_id;
+   }
+   return true;
+ }
+@@ -1730,8 +1759,7 @@
+           }
+           if (ins.src0 != kNoVal && ins.src0 < *io_inst_count && insts[ins.src0].op == ins.op &&
+               insts[ins.src0].width == w && insts[ins.src0].src0 != kNoVal) {
+-            ins.op = OP_COPY;
+-            ins.src0 = insts[ins.src0].src0;
++            rewrite_to_identity(insts, *io_inst_count, ins, insts[ins.src0].src0);
+             stats.algebraic_folds++;
+             changed = true;
+             continue;
+@@ -1743,14 +1771,14 @@
+         const uint32_t s1 = ins.src1;
+         if (ins.op == OP_ADD) {
+           if (k1 && mask_width(c1, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (k0 && mask_width(c0, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s1); stats.algebraic_folds++; changed = true; continue;
+           }
+         } else if (ins.op == OP_SUB) {
+           if (k1 && mask_width(c1, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (s0 == s1 && s0 != kNoVal) {
+             ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
+@@ -1762,17 +1790,17 @@
+             stats.algebraic_folds++; changed = true; continue;
+           }
+           if (k1 && mask_width(c1, w) == 1ULL) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (k0 && mask_width(c0, w) == 1ULL) {
+-            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s1); stats.algebraic_folds++; changed = true; continue;
+           }
+         } else if (ins.op == OP_XOR) {
+           if (k1 && mask_width(c1, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (k0 && mask_width(c0, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s1); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (s0 == s1 && s0 != kNoVal) {
+             ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
+@@ -1784,17 +1812,17 @@
+             stats.algebraic_folds++; changed = true; continue;
+           }
+           if (s0 == s1 && s0 != kNoVal) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+         } else if (ins.op == OP_OR) {
+           if (k1 && mask_width(c1, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (k0 && mask_width(c0, w) == 0ULL) {
+-            ins.op = OP_COPY; ins.src0 = s1; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s1); stats.algebraic_folds++; changed = true; continue;
+           }
+           if (s0 == s1 && s0 != kNoVal) {
+-            ins.op = OP_COPY; ins.src1 = kNoVal; stats.algebraic_folds++; changed = true; continue;
++            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
+           }
+         }
+       }
+@@ -1867,11 +1895,8 @@
+           if (!outputs->select_cmps_sparse->set(*outputs->sparse_arena, i, fc, &outputs->sparse_oom)) {}
+         }
+         if (fc.is_const) {
+-          // Constant-folded select -> OP_COPY of taken arm.
+-          ins.op = OP_COPY;
+-          ins.src0 = fc.const_val ? ins.src1 : ins.src2;
+-          ins.src1 = kNoVal;
+-          ins.src2 = kNoVal;
++          // Constant-folded select -> identity of taken arm (preserving 32-bit GP zero-ext).
++          rewrite_to_identity(insts, total, ins, fc.const_val ? ins.src1 : ins.src2);
+         }
+         stats.nzcv_folds++;
+       }
+--- a/cpp/src/decompiler/ir/ir_c_backend.cpp
++++ b/cpp/src/decompiler/ir/ir_c_backend.cpp
+@@ -125,6 +125,10 @@
+     if (id == kNoVal || id >= inst_count) return kNoVal;
+     const IrInst& ins = insts[id];
+     if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < inst_count && ins.src0 != id) {
++      // HEX-AUD-010: Never strip a width-32 GP narrowing OP_COPY of a wider value.
++      if (ins.reg_class == REG_CLASS_GP && ins.width == 32u && insts[ins.src0].width > 32u) {
++        break;
++      }
+       id = ins.src0;
+       continue;
+     }
+@@ -2223,7 +2227,7 @@
+     }
+     if (e->type.kind == CTYPE_UINT && e->type.width_bits == 128u) return e;
+     if (e->type.kind == CTYPE_INT && e->type.width_bits == 128u) return required_cast(u128, e, pc, blk);
+-    if (e->type.kind == CTYPE_INT && e->type.width_bits < 64u) {
++    if (e->type.kind == CTYPE_INT && e->type.width_bits <= 64u) {
+       e = required_cast(CType::u(e->type.width_bits), e, pc, blk);
+     }
+     return required_cast(u128, e, pc, blk);
+@@ -2234,12 +2238,26 @@
+     return builder->make_bit_cast(CType::f(bits), raw_bits, pc, blk);
+   }
+ 
++  CExpr* bridge_scalar_fp_bits(CExpr* e, uint8_t dst_bits, uint64_t pc, uint32_t blk) const {
++    if (!e || e->type.ptr_depth != 0u || e->type.kind != CTYPE_FLOAT) return e;
++    const uint8_t sb = e->type.width_bits;
++    if ((sb == 32u || sb == 64u) && (dst_bits == 32u || dst_bits == 64u) && sb != dst_bits) {
++      // HEX-AUD-004: Scalar S<->D register overlap is raw bit zero-extension/truncation,
++      // never a numeric float<->double value conversion.
++      CExpr* bits = builder->make_bit_cast(CType::u(sb), e, pc, blk);
++      CExpr* bridged = required_cast(CType::u(dst_bits), bits, pc, blk);
++      return builder->make_bit_cast(CType::f(dst_bits), bridged, pc, blk);
++    }
++    return e;
++  }
++
+   CExpr* fp_scalar_operand(uint32_t raw_id, uint8_t bits, uint64_t pc, uint32_t blk, uint32_t depth) const {
+     const uint32_t id = follow_copies(insts, inst_count, raw_id);
+     if (vec128_wide && id < inst_count && vec128_wide[id] != 0u && (bits == 32u || bits == 64u)) {
+       return vec128_extract_scalar_fp(raw_id, bits, pc, blk, depth);
+     }
+-    return build_val_expr(raw_id, depth + 1u);
++    CExpr* e = build_val_expr(raw_id, depth + 1u);
++    return bridge_scalar_fp_bits(e, bits, pc, blk);
+   }
+ 
+   CExpr* mask_vec_width(CExpr* v128, uint8_t width, uint64_t pc, uint32_t blk) const {
+@@ -2287,17 +2305,29 @@
+ 
+     // Recovered magic modulo (`x % C`) overrides the raw subtraction pattern.
+     if (magic_divs && magic_divs->get(idx).matched != 0u && magic_divs->get(idx).is_modulo != 0u &&
+-        magic_divs->get(idx).dividend != kNoVal && magic_divs->get(idx).divisor >= 2ULL) {
+-      CExpr* lhs = build_val_expr(magic_divs->get(idx).dividend, depth + 1u);
++        magic_divs->get(idx).dividend != kNoVal) {
+       const bool is_s = magic_divs->get(idx).is_signed != 0u;
+       const uint8_t w = magic_divs->get(idx).width ? magic_divs->get(idx).width : 64u;
+-      const CType div_ty = is_s ? CType::i(w) : CType::u(w);
+-      // C picks signed or unsigned `%` from the operand type, so the
+-      // dividend must carry the signedness and width of the recovered
+-      // operation (an unsigned dividend would make a signed `%` unsigned).
+-      lhs = builder->make_cast(div_ty, lhs, pc, blk);
+-      CExpr* rhs = builder->make_const_int(magic_divs->get(idx).divisor, div_ty, is_s, false, pc, blk);
+-      return builder->make_binary(CBIN_MOD, lhs, rhs, div_ty, pc, blk);
++      const uint64_t raw_div = magic_divs->get(idx).divisor;
++      const bool valid_div = is_s
++          ? (static_cast<int64_t>(raw_div) <= -2LL || static_cast<int64_t>(raw_div) >= 2LL)
++          : (raw_div >= 2ULL);
++      if (valid_div) {
++        CExpr* lhs = build_val_expr(magic_divs->get(idx).dividend, depth + 1u);
++        const CType div_ty = is_s ? CType::i(w) : CType::u(w);
++        lhs = builder->make_cast(div_ty, lhs, pc, blk);
++        const uint64_t div_imm = (is_s && w == 32u)
++            ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(raw_div)))
++            : raw_div;
++        const bool prefer_hex = (!is_s && div_imm > static_cast<uint64_t>(INT64_MAX));
++        CExpr* rhs = builder->make_const_int(div_imm, div_ty, is_s, prefer_hex, pc, blk);
++        CExpr* mod_e = builder->make_binary(CBIN_MOD, lhs, rhs, div_ty, pc, blk);
++        // HEX-AUD-008: 32-bit W-register write zero-extends to 64 bits on AArch64.
++        if (is_s && w == 32u) {
++          return required_cast(CType::u(32u), mod_e, pc, blk);
++        }
++        return mod_e;
++      }
+     }
+ 
+     switch (ins.op) {
+@@ -2461,11 +2491,13 @@
+             // This avoids an out-of-range unsigned-to-signed narrow C cast.
+             CExpr* extended = builder->make_binary(CBIN_SUB, required_cast(wide, biased, pc, blk),
+                 builder->make_const_int(sign, wide, true, false, pc, blk), wide, pc, blk);
+-            return dst_bits == 64u ? extended : required_cast(CType::i(dst_bits), extended, pc, blk);
++            // HEX-AUD-008: 32-bit SXTB/SXTH Wd zero-extends bits 32..63 on AArch64.
++            return dst_bits == 64u ? extended : required_cast(CType::u(dst_bits), extended, pc, blk);
+           }
+           src = builder->make_cast(CType::i(src_bits), src, pc, blk);
+         }
+-        return builder->make_cast(CType::i(dst_bits), src, pc, blk);
++        CExpr* sext_e = builder->make_cast(CType::i(dst_bits), src, pc, blk);
++        return (dst_bits == 32u) ? required_cast(CType::u(32u), sext_e, pc, blk) : sext_e;
+       }
+       case OP_ZEXT: {
+         CExpr* src = build_val_expr(ins.src0, depth + 1u);
+@@ -2542,7 +2574,8 @@
+             builder->make_const_int(is_signed, CType::u(32u), false, false, pc, blk),
+             builder->make_const_int(ins.subop, CType::u(32u), false, false, pc, blk),
+         };
+-        const CType result_ty = is_signed ? CType::i(ins.width) : CType::u(ins.width);
++        // HEX-AUD-008: 32-bit FCVTZS Wd zero-extends bits 32..63 into Xd.
++        const CType result_ty = (is_signed && ins.width == 64u) ? CType::i(64u) : CType::u(ins.width);
+         CExpr* call = builder->make_call(hex::StringView("__hex_a64_fp_to_int", 19u), args, 4u,
+                                         CType::u(64u), pc, blk);
+         return builder->make_cast(result_ty, call, pc, blk);
+@@ -2664,11 +2697,14 @@
+           return builder->make_ternary(cond, t_expr, f_expr, CType::u(128u), pc, blk);
+         }
+         const bool scalar_fp_sel = (ins.op == OP_FP_SELECT && (ins.width == 32u || ins.width == 64u));
++        const bool gp_w32_sel = (ins.op == OP_SELECT && ins.reg_class == REG_CLASS_GP && ins.width == 32u);
+         CExpr* t_expr = scalar_fp_sel ? fp_scalar_operand(ins.src1, ins.width, pc, blk, depth)
++                      : gp_w32_sel    ? gp_word_operand(ins.src1, 32u, pc, blk, depth + 1u)
+                                       : build_val_expr(ins.src1, depth + 1u);
+         CExpr* f_expr = scalar_fp_sel ? fp_scalar_operand(ins.src2, ins.width, pc, blk, depth)
++                      : gp_w32_sel    ? gp_word_operand(ins.src2, 32u, pc, blk, depth + 1u)
+                                       : build_val_expr(ins.src2, depth + 1u);
+-        return builder->make_ternary(cond, t_expr, f_expr, ty, pc, blk);
++        return builder->make_ternary(cond, t_expr, f_expr, gp_w32_sel ? CType::u(32u) : ty, pc, blk);
+       }
+ 
+       case OP_ATOMIC_LOAD:
+@@ -3005,7 +3041,7 @@
+           auto ku32 = [&](uint32_t v) { return builder->make_const_int(v, u32, false, false, pc, blk); };
+           auto as_u128 = [&](uint32_t id) {
+             return (id == kNoVal) ? required_cast(u128, ku32(0u), pc, blk)
+-                                  : required_cast(u128, build_val_expr(id, depth + 1u), pc, blk);
++                                  : vec_u128_operand(id, pc, blk, depth + 1u);
+           };
+           auto arr_sz_lanes = [&](uint8_t arr, uint32_t& sz, uint32_t& lanes) {
+             if (arr == ARR_2D) { sz = 64u; lanes = 2u; }
+@@ -3073,14 +3109,14 @@
+           if (ins.subop == IR_NEON_LD_LANE) {
+             const uint32_t lane = static_cast<uint32_t>(ins.imm & 0xFFu);
+             const uint32_t esize = 1u << static_cast<uint32_t>((ins.imm >> 8u) & 3u);
+-            CExpr* old_v = required_cast(u128, build_val_expr(ins.src1, depth + 1u), pc, blk);
++            CExpr* old_v = vec_u128_operand(ins.src1, pc, blk, depth + 1u);
+             CExpr* args[4] = {ptr, old_v, ku32(esize), ku32(lane)};
+             return builder->make_call(hex::StringView("__hex_neon_ld_lane", 18u), args, 4u, u128, pc, blk);
+           }
+           if (ins.subop == IR_NEON_ST_LANE) {
+             const uint32_t lane = static_cast<uint32_t>(ins.imm & 0xFFu);
+             const uint32_t esize = 1u << static_cast<uint32_t>((ins.imm >> 8u) & 3u);
+-            CExpr* v = required_cast(u128, build_val_expr(ins.src1, depth + 1u), pc, blk);
++            CExpr* v = vec_u128_operand(ins.src1, pc, blk, depth + 1u);
+             CExpr* args[4] = {ptr, v, ku32(esize), ku32(lane)};
+             return builder->make_call(hex::StringView("__hex_neon_st_lane", 18u), args, 4u, CType::void_t(), pc, blk);
+           }
+@@ -3099,7 +3135,7 @@
+             const uint32_t esize = 1u << static_cast<uint32_t>((ins.imm >> 4u) & 3u);
+             const uint32_t reg_bytes = (ins.imm & 1u) ? 16u : 8u;
+             const uint32_t lanes = reg_bytes / esize;
+-            CExpr* v = required_cast(u128, build_val_expr(ins.src1, depth + 1u), pc, blk);
++            CExpr* v = vec_u128_operand(ins.src1, pc, blk, depth + 1u);
+             CExpr* args[6] = {ptr, v, ku32(k), ku32(r), ku32(esize), ku32(lanes)};
+             return builder->make_call(hex::StringView("__hex_neon_st_struct_reg", 24u), args, 6u, CType::void_t(), pc, blk);
+           }
+@@ -3110,7 +3146,7 @@
+           auto ku32 = [&](uint32_t v) { return builder->make_const_int(v, u32, false, false, pc, blk); };
+           auto as_u128 = [&](uint32_t id) {
+             return (id == kNoVal) ? required_cast(u128, ku32(0u), pc, blk)
+-                                  : required_cast(u128, build_val_expr(id, depth + 1u), pc, blk);
++                                  : vec_u128_operand(id, pc, blk, depth + 1u);
+           };
+           const uint32_t top = static_cast<uint32_t>(ins.imm & 0xFFu);
+           const uint32_t sz_log2 = static_cast<uint32_t>((ins.imm >> 8u) & 3u);
+@@ -6213,6 +6249,9 @@
+         const bool rhs_is_int = rhs && rhs->type.ptr_depth == 0u &&
+             (rhs->type.kind == CTYPE_UINT || rhs->type.kind == CTYPE_INT);
+         is_fp = is_fp && !rhs_is_int;
++        if (is_fp && (bytes == 4u || bytes == 8u)) {
++          rhs = lctx.bridge_scalar_fp_bits(rhs, static_cast<uint8_t>(bytes * 8u), ins.pc, b);
++        }
+       }
+       CExpr* lhs = lctx.build_mem_lvalue(i, ins.src0, bytes, is_s, is_fp, ins.pc, b, 0u);
+       // A GP store writes the low bytes of the register, even when its value
+@@ -6658,6 +6697,9 @@
+           for (uint32_t k = 0u; k < n; ++k) {
+             CExpr* lhs = lctx.make_var_for_inst(batch_dst[k], pc, stmt_blk);
+             CExpr* rhs = lctx.build_val_expr(batch_val[k], 0u);
++            if (lhs && lhs->type.ptr_depth == 0u && lhs->type.kind == CTYPE_FLOAT) {
++              rhs = lctx.bridge_scalar_fp_bits(rhs, lhs->type.width_bits, pc, stmt_blk);
++            }
+             arr[w++] = builder.make_assign(lhs, rhs, CASSIGN_EQ, pc, stmt_blk);
+           }
+         } else {
+--- a/cpp/src/decompiler/ir/ir_ssa_types.cpp
++++ b/cpp/src/decompiler/ir/ir_ssa_types.cpp
+@@ -697,7 +697,25 @@
+       }
+     }
+ 
++    // HEX-AUD-012: Compute architectural width floor across the PHI and all incoming GP arms
++    // so a narrow sibling (e.g. 32-bit ldr w0 or counter) never truncates a 64-bit PHI web.
++    uint8_t min_gp_width = (phi.reg_class == REG_CLASS_GP && phi.width != 0u) ? phi.width : 0u;
++    if (phi.reg_class == REG_CLASS_GP) {
++      for (uint32_t k = 0u; k < cnt; ++k) {
++        const uint32_t iv = fn->phi_args[off + k].val;
++        if (!valid_val(iv) || iv == dst || is_const(iv)) continue;
++        const IrInst& arg = fn->insts[iv];
++        if (arg.reg_class == REG_CLASS_GP && arg.width > min_gp_width) {
++          min_gp_width = arg.width;
++        }
++      }
++    }
++
+     if (!joined_ty.is_unknown()) {
++      if (phi.reg_class == REG_CLASS_GP && is_scalar_int(joined_ty) &&
++          min_gp_width > 0u && joined_ty.bit_width < min_gp_width) {
++        joined_ty.bit_width = min_gp_width;
++      }
+       constrain(dst, joined_ty, TypeSource::INFERRED);
+     }
+ 
+@@ -705,13 +723,9 @@
+       for (uint32_t k = 0u; k < cnt; ++k) {
+         const uint32_t iv = fn->phi_args[off + k].val;
+         if (!valid_val(iv) || iv == dst || is_const(iv)) continue;
+-        // A narrow sibling of a PHI is not evidence for an entry register that
+-        // other uses read at full width (e.g. an address base that returns
+-        // unchanged next to a 32-bit counter): do not narrow that parameter.
+         const IrInst& arg = fn->insts[iv];
+-        if (arg.op == OP_PARAM && arg.reg_class == REG_CLASS_GP && is_scalar_int(type_at(dst)) &&
+-            type_at(dst).bit_width < arg.width &&
+-            value_read_wider(iv, type_at(dst).bit_width, true)) {
++        if (arg.reg_class == REG_CLASS_GP && is_scalar_int(type_at(dst)) &&
++            arg.width > 0u && type_at(dst).bit_width < arg.width) {
+           continue;
+         }
+         constrain(iv, type_at(dst), TypeSource::INFERRED);
