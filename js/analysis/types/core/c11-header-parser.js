@@ -2742,7 +2742,21 @@ export function parseLocalTypesHeader(source, options = {}) {
   for (const [name, entries] of enumHistory) {
     if (!Array.isArray(entries) || entries.length === 0) continue;
     const latestEntry = entries[entries.length - 1];
-    const coVisible = entries.filter((e) => unitsCoVisible(e.unitId, latestEntry.unitId));
+    // PR #9993 F1 (decl-origin review, muse-fix1-9993): unify only
+    // conditional variants inside the latest entry's own unit here.
+    // Independent-unit definitions that merely become co-visible
+    // through a common includer are not conditional variants of one
+    // definition; rewriting the global def (common items) and adding
+    // the name to uncertainEnumTags for them poisoned references in
+    // units that see a single representative (and truncated the last
+    // unit's enumerators). Per-use visible-rep checks below handle
+    // the includer instead. Concrete input: a.h conditional
+    // `enum E:unsigned char{A}` + b.h `enum E:unsigned long long{B}`
+    // + c.h including both: fa/fb keep their own reps, only c's refs
+    // are ambiguous. Regression: issue-9993-review-semantic-regressions
+    // tests "preserves independent enum widths ... (086j)" co-visible
+    // block and "F1/F3 per-use enum visibility".
+    const coVisible = entries.filter((e) => e.unitId === latestEntry.unitId);
     const byContext = new Map();
     for (const e of coVisible) byContext.set(e.context, e);
     if (byContext.size < 2 || ![...byContext.keys()].some(Boolean)) continue;
@@ -2801,10 +2815,13 @@ export function parseLocalTypesHeader(source, options = {}) {
   // definitions in independent source units must not be resolved by bare
   // name against the last definition parsed. Build one representative per
   // unit (collapsing conditional variants inside a unit exactly as the
-  // legacy enum pass does), poison only representatives that are
-  // co-visible in some translation unit with a conflicting representation,
-  // and bind each reference to the representative/typedef visible in its
-  // declaring unit. Refs with no visible candidate keep legacy fallback.
+  // legacy enum pass does) and bind each reference to the
+  // representative/typedef visible in its declaring unit. Ambiguity is
+  // checked per use: a reference whose unit sees several conflicting
+  // representatives (signature or enumerator identity, F3) is
+  // uncertain, without poisoning representatives for units that see
+  // only one of them (F1). Refs with no visible candidate keep legacy
+  // fallback (see noVisibleBinding for the scoped-mode exception).
   const defVisibleToUnit=(defUnitId,refUnitId)=>{
     if (defUnitId===refUnitId) return true;
     if (!unitIncludedBy) return !unitScopes;
@@ -2853,15 +2870,20 @@ export function parseLocalTypesHeader(source, options = {}) {
         repEntry.def.items=items;
         if (group.some((e)=>e.uncertain)||new Set(group.map((e)=>e.sig)).size>1) uncertain=true;
       }
-      const rep={id:enumDefinitions.length,name,unitId,def:repEntry.def,sig:repEntry.sig,uncertain,items};
+      // itemsSig is the F3 enumerator-identity fingerprint: two reps
+      // can share a width/signedness signature yet be different enum
+      // types (e.g. `E:uchar{A=1}` vs `E:uchar{BB=2}`). Computed once
+      // per rep so the per-use check stays linear in visible reps.
+      const rep={id:enumDefinitions.length,name,unitId,def:repEntry.def,sig:repEntry.sig,uncertain,items,itemsSig:fingerprint([items,repEntry.def.isBitmask])};
       reps.push(rep);
       enumDefinitions.push(rep);
     }
-    for (let i=0;i<reps.length;i++) for (let j=i+1;j<reps.length;j++) {
-      const a=reps[i],b=reps[j];
-      if (a.unitId===b.unitId||!unitsCoVisible(a.unitId,b.unitId)) continue;
-      if (a.uncertain||b.uncertain||a.sig!==b.sig) { a.uncertain=true; b.uncertain=true; }
-    }
+    // No cross-rep poisoning (F1): reps keep only their within-unit
+    // conditional uncertainty. A common includer that sees two
+    // conflicting reps makes only its own references uncertain (see
+    // enumRepsConflict in resolveRefBinding); references originating
+    // in a.h/b.h, each seeing a single rep, stay valid. This also
+    // removes the former O(reps^2) co-visibility pair loop.
     enumRepsByName.set(name,reps);
   }
   const compositeDefsByKey=new Map();
@@ -2883,6 +2905,11 @@ export function parseLocalTypesHeader(source, options = {}) {
   // definition exists somewhere, but none is visible in the declaring
   // unit) from absent provenance / no candidate anywhere (genuinely
   // incomplete or legacy refs): only the former blocks fallback.
+  // Per-use enum ambiguity (F1+F3): visible reps conflict when any is
+  // within-unit uncertain, signatures differ (width/signedness/
+  // underlying), or enumerator identity differs (itemsSig). Identical
+  // reps (same signature and items) remain usable from an includer.
+  const enumRepsConflict=(visible)=>visible.some((r)=>r.uncertain)||visible.some((r)=>r.sig!==visible[0].sig)||visible.some((r)=>r.itemsSig!==visible[0].itemsSig);
   const resolveRefBinding=(ref,fallbackUnitId=0,seen=new Set(),originKnown=false)=>{
     if (!ref||seen.has(ref)) return null;
     seen.add(ref);
@@ -2900,7 +2927,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const visible=reps.filter((r)=>defVisibleToUnit(r.unitId,origin));
       if (!visible.length) return noVisibleBinding(ptr);
       if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
-      if (visible.some((r)=>r.uncertain)||visible.some((r)=>r.sig!==visible[0].sig)) return {uncertain:true,ptrDelta:ptr};
+      if (enumRepsConflict(visible)) return {uncertain:true,ptrDelta:ptr};
       return {kind:'enum',name:ref.name,rep:visible[0],ptrDelta:ptr,isConst:Boolean(ref.isConst)};
     }
     if (ref.kind==='struct'||ref.kind==='union') {
@@ -2942,7 +2969,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const visible=reps.filter((r)=>defVisibleToUnit(r.unitId,origin));
       if (visible.length) {
         if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
-        if (visible.some((r)=>r.uncertain)||visible.some((r)=>r.sig!==visible[0].sig)) return {uncertain:true,ptrDelta:ptr};
+        if (enumRepsConflict(visible)) return {uncertain:true,ptrDelta:ptr};
         return {kind:'enum',name:ref.name,rep:visible[0],ptrDelta:ptr,isConst:Boolean(ref.isConst)};
       }
     }

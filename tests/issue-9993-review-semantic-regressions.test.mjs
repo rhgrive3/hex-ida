@@ -2082,14 +2082,176 @@ test('compileSdkBatch preserves independent enum widths with typedef and pointer
   assert.equal(parsed.structLayouts.find((l) => l.name === 'WrapB')?.totalSize, 16, 'WrapB must use the 8-byte b-side enum twice');
   const wrapAMember = parsed.structLayouts.find((l) => l.name === 'WrapA')?.members[0];
   assert.equal(wrapAMember?.hexType & 0xffff, aTid, 'WrapA member must reference the a-side enum TID');
-  // Known-visible case: a common includer makes the two widths collide in
-  // one translation unit, so neither signature may be published.
+  // F1 (decl-origin review): a common includer makes the two widths
+  // collide inside c.h's own translation unit only. References that
+  // originate in a.h/b.h each see a single representative and must
+  // NOT be poisoned by c.h; only c.h's own enum refs are ambiguous.
+  // (Previously this block asserted ft/gt withheld; that encoded the
+  // global cross-rep poisoning F1 removes.)
+  const { TIL_PRIM } = await import('../js/analysis/types/core/til-lite-data.js');
   const coVisible = await parseBatch([
     { path: 'a.h', content: a }, { path: 'b.h', content: b },
-    { path: 'c.h', content: '#include "a.h"\n#include "b.h"\n' },
+    { path: 'c.h', content: '#include "a.h"\n#include "b.h"\nenum E fc(void);\nenum E *fcp(void);\nE fcBare(void);\ntypedef enum E EC;\nEC fcTd(void);\nstruct WrapC { enum E v; };\nstruct WrapCPtr { enum E *v; };\n' },
   ]);
-  assert.equal(coVisible.functions.some((f) => f.name === 'ft'), false, 'co-visible enum width collision must withhold ft');
-  assert.equal(coVisible.functions.some((f) => f.name === 'gt'), false, 'co-visible enum width collision must withhold gt');
+  const cRet = (name) => coVisible.functions.find((f) => f.name === name)?.retHexType & 0xffff;
+  const cATid = cRet('ft');
+  const cBTid = cRet('gt');
+  assert.ok(cATid && cBTid && cATid !== cBTid, 'co-visible includer must not merge or suppress the independent a/b enum reps');
+  assert.equal(coVisible.types.find((t) => t.tid === cATid)?.bits, 8, 'ft must keep the 1-byte a-side enum with c.h present');
+  assert.equal(coVisible.types.find((t) => t.tid === cBTid)?.bits, 64, 'gt must keep the 8-byte b-side enum with c.h present');
+  assert.ok(coVisible.enums.find((e) => e.tid === cATid)?.items.some((it) => it.name === 'A'), 'a-side enum must keep enumerator A with c.h present');
+  assert.ok(coVisible.enums.find((e) => e.tid === cBTid)?.items.some((it) => it.name === 'B'), 'b-side enum must keep enumerator B with c.h present');
+  assert.equal(cRet('fp'), cATid, 'a.h pointer return must keep the a-side enum TID with c.h present');
+  assert.equal(cRet('gp'), cBTid, 'b.h pointer return must keep the b-side enum TID with c.h present');
+  assert.equal(cRet('ftp'), cATid, 'a.h typedef pointer return must keep the a-side enum TID with c.h present');
+  assert.equal(coVisible.structLayouts.find((l) => l.name === 'WrapA')?.totalSize, 2, 'WrapA composites in a.h must not be poisoned by c.h');
+  assert.equal(coVisible.structLayouts.find((l) => l.name === 'WrapB')?.totalSize, 16, 'WrapB composites in b.h must not be poisoned by c.h');
+  assert.equal(coVisible.functions.some((f) => f.name === 'fc'), false, 'c.h by-value enum E sees both widths and must be withheld');
+  assert.equal(coVisible.functions.some((f) => f.name === 'fcBare'), false, 'c.h bare E sees both widths and must be withheld');
+  assert.equal(coVisible.functions.some((f) => f.name === 'fcTd'), false, 'c.h typedef enum E sees both widths and must be withheld');
+  assert.equal(cRet('fcp'), TIL_PRIM.VOID, 'c.h enum E* must degrade to opaque void*, not pick either rep');
+  assert.equal(coVisible.structLayouts.some((l) => l.name === 'WrapC'), false, 'c.h composite field of ambiguous enum E must not publish a layout');
+  const wrapCPtr = coVisible.structLayouts.find((l) => l.name === 'WrapCPtr');
+  assert.equal(wrapCPtr?.totalSize, 8, 'c.h pointer field stays a valid opaque field');
+  assert.equal(wrapCPtr?.members[0]?.hexType & 0xffff, TIL_PRIM.VOID, 'c.h pointer field must not point at either enum rep');
+});
+
+// Regression IDs: PR #9993 independent-review findings F1 and F3
+// (muse-fix1-9993-decl-origin-review; threads
+// PRRT_kwDOTzQT387B086j / PRRT_kwDOTzQT387B8vqP). Concrete inputs and
+// expected results, all via the public compileSdkBatch surface:
+// - F1: a.h `enum E:uchar{A}` + b.h `enum E:ull{BB}` + common includer
+//   c.h (includes both). Expected: fa/fb (and ptr/typedef/composite
+//   refs originating in a.h/b.h) keep their own reps; only c.h's own
+//   refs are ambiguous. S1 (a.h includes b.h): fa sees both reps and
+//   is withheld, fb sees only b's rep and is preserved. S2 diamond
+//   (e.h -> c.h -> a.h, e.h -> d.h -> b.h): fc2/fd2 preserved, only
+//   e.h's own ref withheld. At c824086a every one of these was
+//   suppressed by global cross-rep poisoning.
+// - F3: same-width reps `E:uchar{A=1}` vs `E:uchar{BB=2}` (and
+//   same-names/different-values, and signed vs unsigned char) are
+//   distinct enum identities. A co-visible includer ref must be
+//   withheld (by-value) / degrade to void* (pointer) instead of
+//   silently picking the first rep's enumerators, in either include
+//   or input order. Identical reps (same width/signedness/items)
+//   remain shareable from an includer. At c824086a fc published as
+//   A's enum in both include orders.
+// Reason: ambiguity is checked per use against the reps visible in
+// the referencing unit (signature + enumerator fingerprint), never
+// by poisoning a rep for every other unit (user-9993 steering).
+test('compileSdkBatch checks enum ambiguity per use, not by global co-visibility (F1/F3)', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { TIL_NS, TIL_PRIM } = await import('../js/analysis/types/core/til-lite-data.js');
+  const parseBatch = async (inputs) => {
+    const res = await compileSdkBatch(inputs, { compress: false });
+    return parseTil1Buffer(res.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: res.packs[0].typeCount });
+  };
+  const H = (path, content) => ({ path, content });
+  const retTid = (parsed, name) => parsed.functions.find((f) => f.name === name)?.retHexType & 0xffff;
+  const hasFn = (parsed, name) => parsed.functions.some((f) => f.name === name);
+  const itemsOf = (parsed, tid) => parsed.enums.find((e) => e.tid === tid)?.items;
+
+  // F1 S1: a.h includes b.h, both define E at different widths. fa's
+  // TU sees both reps (withheld); fb's TU sees only b's rep (kept).
+  const s1 = await parseBatch([
+    H('a.h', '#include "b.h"\nenum E : unsigned char { A = 1 };\nenum E fa(void);\nenum E *fap(void);\ntypedef enum E EA;\nEA fat(void);\nstruct WrapA { enum E v; };\n'),
+    H('b.h', 'enum E : unsigned long long { BB = 2 };\nenum E fb(void);\nenum E *fbp(void);\ntypedef enum E EB;\nEB fbt(void);\nstruct WrapB { enum E v; EB t; };\n'),
+  ]);
+  const s1BTid = retTid(s1, 'fb');
+  assert.ok(s1BTid, 'S1: fb (b.h sees only its own rep) must be preserved');
+  assert.equal(s1.types.find((t) => t.tid === s1BTid)?.bits, 64);
+  assert.deepEqual(itemsOf(s1, s1BTid)?.map((it) => it.name), ['BB']);
+  assert.equal(retTid(s1, 'fbp'), s1BTid, 'S1: fb pointer must keep the b-side TID');
+  assert.equal(retTid(s1, 'fbt'), s1BTid, 'S1: fb typedef must keep the b-side TID');
+  assert.equal(s1.structLayouts.find((l) => l.name === 'WrapB')?.totalSize, 16);
+  assert.equal(hasFn(s1, 'fa'), false, 'S1: fa sees both reps in a.h TU and must be withheld');
+  assert.equal(hasFn(s1, 'fat'), false, 'S1: fa typedef sees both reps and must be withheld');
+  assert.equal(retTid(s1, 'fap'), TIL_PRIM.VOID, 'S1: fa pointer must degrade to void*, not pick a rep');
+  assert.equal(s1.structLayouts.some((l) => l.name === 'WrapA'), false, 'S1: WrapA field sees both reps and must not publish');
+
+  // F1 S2: diamond includer. fc2/fd2 each see a single rep; only
+  // fe (sees both through the diamond) is ambiguous.
+  const s2 = await parseBatch([
+    H('a.h', 'enum E : unsigned char { A = 1 };\nenum E fa(void);\n'),
+    H('b.h', 'enum E : unsigned long long { BB = 2 };\nenum E fb(void);\n'),
+    H('c.h', '#include "a.h"\nenum E fc2(void);\n'),
+    H('d.h', '#include "b.h"\nenum E fd2(void);\n'),
+    H('e.h', '#include "c.h"\n#include "d.h"\nenum E fe(void);\nenum E *fep(void);\n'),
+  ]);
+  assert.ok(retTid(s2, 'fa') && retTid(s2, 'fa') !== retTid(s2, 'fb'), 'S2: independent fa/fb reps must stay distinct');
+  assert.equal(retTid(s2, 'fc2'), retTid(s2, 'fa'), 'S2: fc2 sees only the a-side rep through c.h');
+  assert.equal(retTid(s2, 'fd2'), retTid(s2, 'fb'), 'S2: fd2 sees only the b-side rep through d.h');
+  assert.equal(hasFn(s2, 'fe'), false, 'S2: fe sees both reps through the diamond and must be withheld');
+  assert.equal(retTid(s2, 'fep'), TIL_PRIM.VOID, 'S2: fe pointer must degrade to void*');
+
+  // F3: same width/signedness, different enumerators. Independent
+  // refs keep their own identities; co-visible includer refs are
+  // withheld in either include order and either input order.
+  const f3a = 'enum E : unsigned char { A = 1 };\nenum E fa(void);\ntypedef enum E EA;\nEA fat(void);\n';
+  const f3b = 'enum E : unsigned char { BB = 2 };\nenum E fb(void);\ntypedef enum E EB;\nEB fbt(void);\n';
+  const f3c = '#include "a.h"\n#include "b.h"\nenum E fc(void);\nenum E *fcp(void);\nE fcbare(void);\ntypedef enum E EC;\nEC fctd(void);\n';
+  const f3 = await parseBatch([H('a.h', f3a), H('b.h', f3b), H('c.h', f3c)]);
+  const f3ATid = retTid(f3, 'fa');
+  const f3BTid = retTid(f3, 'fb');
+  assert.ok(f3ATid && f3BTid && f3ATid !== f3BTid, 'F3: same-width different-item enums are distinct identities');
+  assert.equal(f3.types.find((t) => t.tid === f3ATid)?.bits, 8);
+  assert.equal(f3.types.find((t) => t.tid === f3BTid)?.bits, 8);
+  assert.deepEqual(itemsOf(f3, f3ATid)?.map((it) => it.name), ['A']);
+  assert.deepEqual(itemsOf(f3, f3BTid)?.map((it) => it.name), ['BB']);
+  assert.equal(retTid(f3, 'fat'), f3ATid);
+  assert.equal(retTid(f3, 'fbt'), f3BTid);
+  assert.equal(hasFn(f3, 'fc'), false, 'F3: co-visible fc must not silently pick the a-side enumerators');
+  assert.equal(hasFn(f3, 'fcbare'), false, 'F3: co-visible bare E must be withheld');
+  assert.equal(hasFn(f3, 'fctd'), false, 'F3: co-visible typedef E must be withheld');
+  assert.equal(retTid(f3, 'fcp'), TIL_PRIM.VOID, 'F3: co-visible enum pointer must degrade to void*');
+  const f3RevInc = await parseBatch([
+    H('a.h', f3a), H('b.h', f3b),
+    H('c.h', '#include "b.h"\n#include "a.h"\nenum E fc(void);\n'),
+  ]);
+  assert.equal(hasFn(f3RevInc, 'fc'), false, 'F3: include order must not choose the surviving rep');
+  assert.deepEqual(itemsOf(f3RevInc, retTid(f3RevInc, 'fa'))?.map((it) => it.name), ['A']);
+  assert.deepEqual(itemsOf(f3RevInc, retTid(f3RevInc, 'fb'))?.map((it) => it.name), ['BB']);
+  const f3RevIn = await parseBatch([H('c.h', f3c), H('b.h', f3b), H('a.h', f3a)]);
+  assert.equal(hasFn(f3RevIn, 'fc'), false, 'F3: input order must not choose the surviving rep');
+  assert.deepEqual(itemsOf(f3RevIn, retTid(f3RevIn, 'fa'))?.map((it) => it.name), ['A']);
+  assert.deepEqual(itemsOf(f3RevIn, retTid(f3RevIn, 'fb'))?.map((it) => it.name), ['BB']);
+
+  // F3 controls: same item names with different values are still
+  // different identities; identical reps are shareable.
+  const diffVal = await parseBatch([
+    H('a.h', 'enum E : unsigned char { A = 1 };\nenum E fa(void);\n'),
+    H('b.h', 'enum E : unsigned char { A = 9 };\nenum E fb(void);\n'),
+    H('c.h', '#include "a.h"\n#include "b.h"\nenum E fc(void);\n'),
+  ]);
+  assert.notEqual(retTid(diffVal, 'fa'), retTid(diffVal, 'fb'));
+  assert.equal(itemsOf(diffVal, retTid(diffVal, 'fa'))?.[0]?.value, 1);
+  assert.equal(itemsOf(diffVal, retTid(diffVal, 'fb'))?.[0]?.value, 9);
+  assert.equal(hasFn(diffVal, 'fc'), false, 'F3: same-names/different-values co-visible ref must be withheld');
+  const identical = await parseBatch([
+    H('a.h', 'enum E : unsigned char { A = 1 };\nenum E fa(void);\n'),
+    H('b.h', 'enum E : unsigned char { A = 1 };\nenum E fb(void);\n'),
+    H('c.h', '#include "a.h"\n#include "b.h"\nenum E fc(void);\nenum E *fcp(void);\n'),
+  ]);
+  assert.equal(identical.enums.filter((e) => e.name === 'E').length, 1, 'identical reps must share one enum type');
+  assert.equal(retTid(identical, 'fc'), retTid(identical, 'fa'), 'identical co-visible reps remain usable from the includer');
+  assert.equal(retTid(identical, 'fcp'), retTid(identical, 'fa'));
+  assert.equal(((identical.functions.find((f) => f.name === 'fcp')?.retHexType ?? 0) >>> 16) & 7, 1, 'identical control pointer keeps pointer depth');
+
+  // Signedness is part of identity at equal width: signed char and
+  // unsigned char reps stay distinct for uniquely visible refs, and
+  // a co-visible includer ref is withheld.
+  const signed = await parseBatch([
+    H('a.h', 'enum E : signed char { A = 1 };\nenum E fa(void);\n'),
+    H('b.h', 'enum E : unsigned char { BB = 2 };\nenum E fb(void);\n'),
+    H('c.h', '#include "a.h"\n#include "b.h"\nenum E fc(void);\n'),
+  ]);
+  const signedATid = retTid(signed, 'fa');
+  const signedBTid = retTid(signed, 'fb');
+  assert.ok(signedATid && signedBTid && signedATid !== signedBTid, 'signed vs unsigned reps at equal width must stay distinct');
+  assert.equal(signed.types.find((t) => t.tid === signedATid)?.pointeeTid, TIL_PRIM.I8);
+  assert.equal(signed.types.find((t) => t.tid === signedBTid)?.pointeeTid, TIL_PRIM.U8);
+  assert.equal(hasFn(signed, 'fc'), false, 'signedness collision in the includer must be withheld');
 });
 
 test('compileSdkBatch does not bind a bare uncertain enum ref to a foreign struct (8vqP)', async () => {
