@@ -1,0 +1,237 @@
+"""Conservative diagnostic for generated-C control-flow equivalence.
+
+Compare exact expression/statement labels, branch order, terminal nodes and
+silent cycles by a finite paired-state traversal. A mismatch is an abstract
+counterexample, not necessarily a feasible machine execution. This diagnostic
+does not authorize a quality-gate exception or establish ARM64 correctness.
+"""
+import re, json, pathlib, collections, sys, hashlib
+sys.setrecursionlimit(10000)
+class Unsupported(Exception): pass
+INT=r'(?:u?int(?:8|16|32|64|128)_t|u?intptr_t|size_t|ssize_t|unsigned(?: int| long| short| char| __int128)?|signed(?: int| long| short| char| __int128)?|int|long|short|char|__int128|_Bool|bool)'
+TYPE=r'(?:'+INT+r'|float|double|void|hex_\w+_t|struct \w+|union \w+)'
+DECL=re.compile(r'^('+TYPE+r')(\s*\*+)?\s+(\w+)(?:\[[^\]]*\])?(?:\s*=.*)?;$')
+TOK=re.compile(r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[A-Za-z_]\w*|0[xX][0-9a-fA-F]+[uUlL]*|[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?[uUlLfF]*|>>=|<<=|\+\+|--|->|&&|\|\||==|!=|<=|>=|<<|>>|[+*/%&|^\-]=|[{}()\[\];,:?~!+*/%&|^\-<>=.])''')
+def tokens(s):
+ out=[]; end=0
+ for m in TOK.finditer(s):
+  if s[end:m.start()].strip(): raise Unsupported('token gap')
+  out.append(m.group());end=m.end()
+ if s[end:].strip():raise Unsupported('token end')
+ return tuple(out)
+def top(t):
+ d=0
+ for i,x in enumerate(t):
+  if x in ('(', '[','{'): d+=1
+  elif x in (')', ']','}'): d-=1
+  elif d==0:yield i,x
+  if d<0:raise Unsupported('unbalanced')
+ if d:raise Unsupported('unbalanced')
+def strip(t):
+ while len(t)>1 and t[0]=='(' and t[-1]==')':
+  d=0
+  for i,x in enumerate(t):
+   if x=='(':d+=1
+   elif x==')':d-=1
+   if d==0:break
+  if i!=len(t)-1:break
+  t=t[1:-1]
+ return t
+def integer(t,types):
+ t=strip(t)
+ if not t:return False
+ if len(t)==1:return bool(re.fullmatch(r'(?:0[xX][0-9a-fA-F]+|[0-9]+)[uUlL]*',t[0])) or t[0] in types
+ # Only prove an explicit integer cast when it covers the entire operand;
+ # otherwise conservative refusal (no assumptions on floating comparisons).
+ if t[0]=='(':
+  try:j=t.index(')')
+  except ValueError:return False
+  if re.fullmatch(INT,' '.join(t[1:j])) and j+1<len(t):
+   tail=t[j+1:]
+   if len(tail)==1 or (tail[0]=='(' and strip(tail)!=tail):return True
+   if tail[0]=='(' and re.fullmatch(INT,' '.join(tail[1:tail.index(')')])):return integer(tail,types)
+ return False
+class Graph:
+ def __init__(self):self.nodes=[('end',(),())];self.labels={};self.types=set()
+ def add(self,k,v=(),edges=()): self.nodes.append((k,v,edges));return len(self.nodes)-1
+ def patch(self,i,k,v,e):self.nodes[i]=(k,v,e)
+ def cond(self,t,y,n):
+  t=strip(t)
+  if not t:raise Unsupported('empty condition')
+  if t==('1',):return y
+  if t==('0',):return n
+  tops=list(top(t))
+  if not any(x in ('?',',','=', '+=','-=','*=','/=','%=', '|=','&=','^=','<<=','>>=') for i,x in tops):
+   for op in ('||','&&'):
+    ii=[i for i,x in tops if x==op]
+    if ii:
+     i=ii[-1]
+     return self.cond(t[:i],y,self.cond(t[i+1:],y,n)) if op=='||' else self.cond(t[:i],self.cond(t[i+1:],y,n),n)
+   cmp=[(i,x) for i,x in tops if x in ('==','!=','<','>=','>','<=')]
+   if len(cmp)==1 and not any(x in ('&','|','^') for _,x in tops):
+    i,op=cmp[0];a,b=strip(t[:i]),strip(t[i+1:]); inv={'!=':'==','>=':'<','<=':'>'}
+    if op in inv and (op=='!=' or integer(a,self.types) and integer(b,self.types)):
+     return self.add('branch',('CMP',inv[op],a,b),(n,y))
+    return self.add('branch',('CMP',op,a,b),(y,n))
+   if t[0]=='!' and (len(t)==2 or (t[1]=='(' and strip(t[1:])!=t[1:])):return self.cond(t[1:],n,y)
+  return self.add('branch',t,(y,n))
+ def seq(self,ss,n,br=None,co=None):
+  for k,*v in reversed(ss):
+   if k=='act':n=self.add('act',v[0],(n,))
+   elif k=='return':n=self.add('return',v[0])
+   elif k=='goto':n=self.add('goto',v[0])
+   elif k=='label':
+    if v[0] in self.labels:raise Unsupported('duplicate label')
+    self.labels[v[0]]=n
+   elif k=='break':
+    if br is None:raise Unsupported('break outside')
+    n=br
+   elif k=='continue':
+    if co is None:raise Unsupported('continue outside')
+    n=co
+   elif k=='if':n=self.cond(v[0],self.seq(v[1],n,br,co),self.seq(v[2],n,br,co))
+   elif k in ('while','do','for'):
+    head=self.add('jump',(),());step=head
+    if k=='for':
+     init,test,inc,body=v
+     if inc:step=self.add('act',inc,(head,))
+    else:test,body=v
+    body=self.seq(body,step,n,step)
+    self.patch(head,'jump',(),(self.cond(test,body,n),))
+    n=body if k=='do' else head
+    if k=='for' and init:n=self.add('act',init,(head,))
+   else:raise Unsupported(k)
+  return n
+ def resolve(self,i):
+  seen=set()
+  while self.nodes[i][0] in ('jump','goto'):
+   if i in seen:return -1
+   seen.add(i);k,v,e=self.nodes[i]
+   if k=='goto':
+    if v not in self.labels:raise Unsupported('missing label')
+    i=self.labels[v]
+   else:i=e[0]
+  return i
+ def node(self,i):return ('diverge',(),()) if i<0 else self.nodes[i]
+def parse(s):
+ if s.count('\n{\n')<1 or not s.rstrip().endswith('}'):raise Unsupported('body')
+ prefix,body=s.rsplit('\n{\n',1);
+ if re.search(r'\b(?:__LINE__|__COUNTER__|__FILE__|__builtin_LINE|__builtin_COLUMN|__builtin_FILE|asm|__asm__|__label__)\b',s):raise Unsupported('location-dependent expression')
+ lines=prefix.splitlines();ext=[i for i,l in enumerate(lines) if l.startswith('extern ')]
+ if ext:
+  if ext!=list(range(ext[0],ext[-1]+1)):raise Unsupported('extern noncontiguous')
+  # only plain generated extern declarations, never initializers or typedefs
+  names=[re.fullmatch(r'extern [\w *]+ (\w+)(?:\(\)|\[\]);',lines[i]) for i in ext]
+  if not all(names) or len({m.group(1) for m in names})!=len(names):raise Unsupported('extern')
+  lines[ext[0]:ext[-1]+1]=sorted(lines[i] for i in ext)
+ prefix='\n'.join(lines);g=Graph();ls=[x.strip() for x in body.splitlines() if x.strip()];parts=[]
+ # Preserve exact function-scope declaration prefix, collect integer parameters.
+ for m in re.finditer(r'\b('+INT+r')\s+(\w+)\s*(?=[,)])',lines[-1]):g.types.add(m.group(2))
+ while ls and DECL.fullmatch(ls[0]):
+  x=ls.pop(0);parts.append(x);m=DECL.fullmatch(x)
+  if not m.group(2) and re.fullmatch(INT,m.group(1)) and '[' not in x.split('=')[0]:g.types.add(m.group(3))
+ # remaining declarations are rejected; no scope/lifetime changes can be hidden
+ flat=[]
+ for l in ls:
+  if l.startswith('} else'):flat.extend(['}',l[2:]])
+  elif l.startswith('} while '):flat.extend(['}',l[2:]])
+  else:flat.append(l)
+ i=0
+ def block():
+  nonlocal i
+  seq=[]
+  while i<len(flat):
+   l=flat[i];i+=1
+   if l=='}':return seq
+   if l=='{':seq.extend(block());continue
+   if l.startswith('if (') and l.endswith(') {'):
+    cond=tokens(l[4:-3]);a=block();b=[]
+    if i<len(flat) and flat[i]=='else {':i+=1;b=block()
+    elif i<len(flat) and flat[i].startswith('else if '):
+     flat[i]=flat[i][5:];b=[one_if()]
+    seq.append(('if',cond,a,b));continue
+   if l.startswith('while (') and l.endswith(') {'):seq.append(('while',tokens(l[7:-3]),block()));continue
+   if l=='do {':
+    b=block()
+    if i>=len(flat) or not flat[i].startswith('while (') or not flat[i].endswith(');'):raise Unsupported('do')
+    seq.append(('do',tokens(flat[i][7:-2]),b));i+=1;continue
+   if l.startswith('for (') and l.endswith(') {'):
+    t=tokens(l[5:-3]);cuts=[j for j,x in top(t) if x==';']
+    if len(cuts)!=2:raise Unsupported('for')
+    a,b=cuts;seq.append(('for',t[:a],t[a+1:b] or ('1',),t[b+1:],block()));continue
+   if re.fullmatch(r'L_\d+:',l):seq.append(('label',l[:-1]));continue
+   if re.fullmatch(r'goto L_\d+;',l):seq.append(('goto',l[5:-1]));continue
+   if l in ('break;','continue;'):seq.append((l[:-1],));continue
+   if l=='return;' or l.startswith('return ') and l.endswith(';'):seq.append(('return',tokens(l[6:-1])));continue
+   if not l.endswith(';') or re.match(r'^(?:'+TYPE+r')\b',l) or l.startswith(('#','//','/*')) or re.match(r'^(?:const|volatile|static|register|auto|typedef|_Atomic|enum|extern|restrict|__attribute__)\b',l):raise Unsupported('statement '+l[:80])
+   t=tokens(l[:-1]);
+   if any(x in ('{','}',';') for _,x in top(t)):raise Unsupported('statement delimiter')
+   if len(t)>1 and re.fullmatch(r'[A-Za-z_]\w*',t[0]) and re.fullmatch(r'[A-Za-z_]\w*',t[1]):raise Unsupported('possible declaration')
+   # The sole supported compound literal is an immediately read scalar bit-cast union.
+   if '{' in t and (re.search(r'&\s*\(',l) or not all(re.fullmatch(r'\(union \{ [^{};]+ from; [^{};]+ to; \}\)',m.group()) for m in re.finditer(r'\(union \{[^{}]*\}\)',l)) or l.count('{')!=2*l.count('(union {') or l.count('}).to')!=l.count('(union {')):raise Unsupported('compound literal')
+   seq.append(('act',t))
+  raise Unsupported('unterminated block')
+ def one_if():
+  nonlocal i
+  l=flat[i];i+=1
+  if not l.startswith('if (') or not l.endswith(') {'):raise Unsupported('else-if')
+  c=tokens(l[4:-3]);a=block();b=[]
+  if i<len(flat) and flat[i]=='else {':i+=1;b=block()
+  elif i<len(flat) and flat[i].startswith('else if '):flat[i]=flat[i][5:];b=[one_if()]
+  return ('if',c,a,b)
+ seq=block()
+ if i!=len(flat):raise Unsupported('trailing body')
+ return prefix,parts,g,g.seq(seq,0)
+def compare(a,b):
+ try:
+  pa,da,g,x=parse(a);pb,db,h,y=parse(b)
+  if (pa,da)!=(pb,db):return 'prefix/declarations',None
+  todo=[(x,y,None)];seen=set();parents={}
+  while todo:
+   x,y,parent=todo.pop();x,y=g.resolve(x),h.resolve(y)
+   if (x,y) in seen:continue
+   seen.add((x,y));parents[(x,y)]=parent;ka,va,ea=g.node(x);kb,vb,eb=h.node(y)
+   if (ka,va,len(ea))!=(kb,vb,len(eb)):
+    trace=[];p=(x,y)
+    while parents[p] is not None:
+     q,edge=parents[p];k,v,_=g.node(q[0]);
+     if k=='branch':trace.append({'test':str(v)[:350],'truth':edge==0})
+     p=q
+    return 'mismatch',{'baseline':(ka,str(va)[:350]),'current':(kb,str(vb)[:350]),'branchTrace':list(reversed(trace))}
+   todo.extend((a,b,((x,y),i)) for i,(a,b) in enumerate(zip(ea,eb)))
+  return 'proved',len(seen)
+ except (Unsupported,RecursionError,ValueError,IndexError) as e:return 'unsupported',str(e)
+def verify_report(path):
+ p=pathlib.Path(path);a=json.load(open(p/'baseline/function-output.json'));b=json.load(open(p/'function-output.json'));ar=json.load(open(p/'baseline/decompiler-quality-report.json'));br=json.load(open(p/'decompiler-quality-report.json'))
+ if ar['corpusSha256']!=br['corpusSha256'] or ar['totalFunctions']!=br['totalFunctions']:raise Unsupported('corpus identity mismatch')
+ def validate(report,outputs):
+  rows=report['functionEvidence']; by={str(x['idx']):x for x in rows}
+  if len(by)!=len(rows) or len(rows)!=report['totalFunctions']:raise Unsupported('incomplete evidence')
+  if set(outputs)!={k for k,v in by.items() if v['status']==0}:raise Unsupported('output identity mismatch')
+  for k,v in outputs.items():
+   if hashlib.sha256(v.encode()).hexdigest()!=by[k]['textSha256']:raise Unsupported('text hash mismatch '+k)
+  return by
+ ea,eb=validate(ar,a),validate(br,b)
+ if set(ea)!=set(eb):raise Unsupported('function identity mismatch')
+ res={}
+ for k in sorted(ea,key=int):
+  x,y=ea[k],eb[k]
+  if (x['status'],x['tier'],x['clang'])!=(y['status'],y['tier'],y['clang']):res[k]=('status-change',None)
+  elif k in a and a[k]!=b[k]:
+   if not x['clang'] or not x['clang']['ok']:res[k]=('unsupported','not valid C')
+   else:res[k]=compare(a[k],b[k])
+ return {'schema':'hex-cfg-comparison-diagnostic-v1','baseline':ar['commitSha'],'current':br['commitSha'],'corpusSha256':ar['corpusSha256'],'summary':dict(collections.Counter(v[0] for v in res.values())),'functions':res}
+def selftest():
+ def fn(s,params='int a, int b'):
+  return 'int f('+params+')\n{\n'+s+'\n}\n'
+ cases=[('if (a) {\n if (b) {\n return 1;\n }\n}\nreturn 0;','if (a && b) {\n return 1;\n}\nreturn 0;',True),('if (a) {\n goto L_1;\n}\nreturn 0;\nL_1:\nreturn 1;','if (a) {\n return 1;\n}\nreturn 0;',True),('while (1) {\n a += 1;\n if (a == b) {\n break;\n }\n}\nreturn a;','do {\n a += 1;\n} while (a != b);\nreturn a;',True),('if (a) {\n a += 1;\n}\nreturn a;','if (a) {\n a += 2;\n}\nreturn a;',False),('if (a && b) {\n return 1;\n}\nreturn 0;','if (b && a) {\n return 1;\n}\nreturn 0;',False),('while (1) {\n}\nreturn a;','return a;',False),('if (a < b) {\n return 1;\n}\nreturn 0;','if (a >= b) {\n return 0;\n}\nreturn 1;',True)]
+ for a,b,expected in cases:
+  if (compare(fn(a),fn(b))[0]=='proved')!=expected:raise AssertionError((a,b,compare(fn(a),fn(b))))
+ a,b,_=cases[-1]
+ if compare(fn(a,'double a, double b'),fn(b,'double a, double b'))[0]=='proved':raise AssertionError('floating inversion')
+ print('CFG diagnostic self-tests passed')
+if __name__=='__main__':
+ if len(sys.argv)==2 and sys.argv[1]=='--self-test':selftest()
+ else:
+  result=verify_report(sys.argv[1]);print(json.dumps(result['summary'],sort_keys=True));pathlib.Path(sys.argv[2]).write_text(json.dumps(result,indent=2)+'\n')
+  if any(k!='proved' for k in result['summary']):sys.exit(1)

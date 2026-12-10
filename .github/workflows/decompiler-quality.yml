@@ -284,6 +284,12 @@ jobs:
           fi
           "${toolchain[@]}" ccache --show-stats || true
 
+      - name: Compare generated C control-flow on failed quality gate
+        if: ${{ failure() && github.event_name == 'pull_request' && hashFiles('reports/wo1-quality/function-output.json') != '' && hashFiles('reports/wo1-quality/baseline/function-output.json') != '' }}
+        run: |
+          python3 tools/decompiler/quality/compare-cfg-diagnostics.py --self-test
+          python3 tools/decompiler/quality/compare-cfg-diagnostics.py reports/wo1-quality reports/wo1-quality/cfg-comparison-diagnostics.json
+
       # Diagnostic-only evidence for root-causing a failed comparison. It is
       # deliberately not named decompiler-quality-report and cannot be used as
       # a canonical PASS receipt. Keep the failing job's conclusion unchanged.
@@ -293,6 +299,7 @@ jobs:
         with:
           name: decompiler-quality-failure-diagnostics
           path: |
+            reports/wo1-quality/cfg-comparison-diagnostics.json
             reports/wo1-quality/decompiler-quality-report.json
             reports/wo1-quality/function-output.json
             reports/wo1-quality/baseline/decompiler-quality-report.json
