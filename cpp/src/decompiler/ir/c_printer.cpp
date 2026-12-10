@@ -1773,6 +1773,27 @@ class CPrinter {
   }
 
   void emit_assigned_value(const CType& dst, const CExpr* rhs, uint32_t depth) {
+    // A conditional selecting literal 0/1 is nonnegative regardless of its
+    // inferred register type. The printer spells both arms as integer
+    // tokens, even if stale AST metadata describes a pointer. On LP64 the
+    // extension of 0/1 is uniquely determined. Do not apply this rule to
+    // arbitrary signed narrow expressions, pointer-valued arms, or casts
+    // that may change their values.
+    if (is_data_ptr(dst) && rhs && rhs->kind == CEXPR_TERNARY) {
+      const CExpr* t = unwrap_cast(rhs->rhs, depth + 1u);
+      const CExpr* f = unwrap_cast(rhs->third, depth + 1u);
+      const auto is_literal_bit = [](const CExpr* e) {
+        return e && e->kind == CEXPR_CONST_INT && e->int_val <= 1ULL;
+      };
+      if (is_literal_bit(t) && is_literal_bit(f)) {
+        emit_ch('(');
+        emit_type(dst);
+        emit_ch(')');
+        emit_uintptr_cast_prefix();
+        emit_child_expr(rhs, true, depth);
+        return;
+      }
+    }
     const CType src = printed_type(rhs);
     if (assignment_needs_x0_cast_with_src(dst, src, rhs)) {
       // Avoid redundant double casts such as `(uint64_t)((uint32_t*)sub_A())`,

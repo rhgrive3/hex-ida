@@ -176,7 +176,7 @@ def parse(s):
     # Every temporary is immediately read through .to; no address escapes.
     def bitcasts(t):
      i=0
-     types=('float','double','uint32_t','uint64_t','int32_t','int64_t','unsigned __int128','__int128','hex_vec128_t')
+     types=('float','double','uint32_t','uint64_t','int32_t','int64_t','unsigned __int128','__int128','hex_vec64_t','hex_vec128_t')
      while i<len(t):
       if t[i:i+4]==('(','(','union','{'):
        j=i+4
@@ -263,6 +263,9 @@ def selftest():
  nested='a = ((union { float from; uint32_t to; }){ .from = ((union { uint32_t from; float to; }){ .from = (uint32_t)b }).to }).to;'
  if compare(fn(nested+'\nreturn a;'),fn(nested+'\nreturn a;'))[0]!='proved':raise AssertionError('nested bitcast')
  if compare(fn(nested+'\nreturn a;'),fn(nested.replace('(uint32_t)b','(uint32_t)a')+'\nreturn a;'))[0]=='proved':raise AssertionError('nested bitcast mutation')
+ vec64='a = ((union { hex_vec64_t from; uint64_t to; }){ .from = b }).to;'
+ if compare(fn(vec64+'\nreturn a;'),fn('if (1) {\n'+vec64+'\n}\nreturn a;'))[0]!='proved':raise AssertionError('vector64 bitcast')
+ if compare(fn(vec64+'\nreturn a;'),fn(vec64.replace('.from = b','.from = a')+'\nreturn a;'))[0]=='proved':raise AssertionError('vector64 mutation')
  print('CFG diagnostic self-tests passed')
 if __name__=='__main__':
  if len(sys.argv)==2 and sys.argv[1]=='--self-test':selftest()

@@ -2497,11 +2497,56 @@ static void test_deep_call_free_and_deep_call_expr_chains() {
   }
 }
 
+static void test_conditional_bit_to_pointer() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  const CType ptr = CType::ptr_to(CType::void_t());
+  const CType i32 = CType::i(32u);
+  CDecl param = b.make_decl("x", i32);
+  CDecl local = b.make_decl("p", ptr);
+  CFuncAst fn{};
+  fn.name = "conditional_bit_to_pointer";
+  fn.ret_type = ptr;
+  fn.params = &param;
+  fn.param_count = 1u;
+  fn.locals = &local;
+  fn.local_count = 1u;
+  CExpr* x = b.make_var("x", i32);
+  CExpr* p = b.make_var("p", ptr);
+  CExpr* cond = b.make_compare(CCMP_GE, x, b.make_const_int(0));
+  for (const CType result_type : {i32, ptr}) {
+    for (bool strict : {false, true}) {
+      CExpr* bit = b.make_ternary(cond, b.make_const_int(0), b.make_const_int(1), result_type);
+      CStmt* stmts[] = {b.make_assign(p, bit), b.make_return(p)};
+      fn.body = b.make_block(stmts, 2u);
+      CPrinterOptions opts{};
+      opts.emit_stdint_header = true;
+      opts.strict_int_to_ptr = strict;
+      const auto pr = print_c_function(arena, fn, opts);
+      assert(pr.ok && !pr.truncated);
+      assert(contains(pr.text, "p = (void*)(uintptr_t)(x >= 0 ? 0 : 1);"));
+      assert(check_c_syntax_gnu11(pr.text));
+    }
+  }
+  // A potentially negative signed value must not acquire an invented
+  // extension rule merely because it occurs in a conditional.
+  CExpr* unknown = b.make_ternary(cond, x, b.make_const_int(0), i32);
+  CStmt* rejected[] = {b.make_assign(p, unknown), b.make_return(p)};
+  fn.body = b.make_block(rejected, 2u);
+  CPrinterOptions strict{};
+  strict.strict_int_to_ptr = true;
+  const auto bad = print_c_function(arena, fn, strict);
+  assert(!bad.ok && bad.declaration_conflict);
+}
+
 int main() {
   if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
     std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
     return EXIT_FAILURE;
   }
+  test_conditional_bit_to_pointer();
   test_call_declaration_visit_budget();
   test_return_preserves_integer_narrowing();
   test_const_int_cast_preserves_emitted_token_type();
