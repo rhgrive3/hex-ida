@@ -1378,6 +1378,15 @@ export function parseLocalTypesHeader(source, options = {}) {
   const remember=(map,key,context,value)=>{
     let history=map.get(key);if(!history){history=new Map();map.set(key,history);}history.set(context,value);
   };
+  // Source-unit provenance for type references (PR #9993 threads
+  // PRRT_kwDOTzQT387B086j / PRRT_kwDOTzQT387B8vqP): a reference may only
+  // bind to a tag/typedef definition visible in its declaring unit.
+  // WeakMaps keep the public ref/def shapes unchanged.
+  const refUnitIds=new WeakMap();
+  const refBindings=new WeakMap();
+  const typedefBindings=[];
+  const setRefUnit=(ref,line)=>{ if(ref&&typeof ref==='object') refUnitIds.set(ref,scopeIdForLine(line||0)); return ref; };
+  const copyRefUnit=(dst,src)=>{ if(dst&&src&&typeof src==='object'&&refUnitIds.has(src)) refUnitIds.set(dst,refUnitIds.get(src)); return dst; };
   const unitScopes = Array.isArray(options.sourceUnitScopes) ? options.sourceUnitScopes : null;
   const unitIncludedBy = Array.isArray(options.unitIncludedBy) ? options.unitIncludedBy : null;
   const scopeIdForLine = (line) => {
@@ -1987,7 +1996,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       if (!eHist) { eHist = []; enumHistory.set(enumName, eHist); }
       eHist.push({ context: enumDefContext, unitId: scopeIdForLine(enumStart.line), def, line: enumStart.line, hasOmittedItem });
       enums.set(enumName, def);
-      return { kind: 'enum', name: enumName, ptrDepth: 0, isConst: false };
+      return setRefUnit({ kind: 'enum', name: enumName, ptrDepth: 0, isConst: false }, enumStart.line);
     }
     if (name && underlyingType && !enums.has(name)) {
       const fwdDef = { name, items: [], isBitmask: false, underlyingType, size: 4, align: 4, signed: true, underlyingTilId: TIL_PRIM.I32 };
@@ -1996,7 +2005,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       enumUnderlyingSnapshots.set(fwdDef, { ...fwdSnapshot, context: fwdContext });
       enums.set(name, fwdDef);
     }
-    return { kind: 'enum', name: name || 'int', ptrDepth: 0, isConst: false };
+    return setRefUnit({ kind: 'enum', name: name || 'int', ptrDepth: 0, isConst: false }, enumStart.line);
   }
 
   function parseStructOrUnionSpecifier(tagKind, depth = 0, fileScope=false) {
@@ -2023,7 +2032,7 @@ export function parseLocalTypesHeader(source, options = {}) {
           message: `Maximum struct/union nesting depth (${maxDepth}) exceeded`,
         });
         skipBalanced('{', '}');
-        return { kind: tagKind, name: name || `__overflow_${tagKind}_${++anonCounter}`, ptrDepth: 0, isConst: false };
+        return setRefUnit({ kind: tagKind, name: name || `__overflow_${tagKind}_${++anonCounter}`, ptrDepth: 0, isConst: false }, startTok.line);
       }
 
       consume(); // '{'
@@ -2147,7 +2156,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       targetMap.set(structName, def);
       const ref = { kind: tagKind, name: structName, ptrDepth: 0, isConst: false };
       compositeDefinitions.add(ref);
-      return ref;
+      return setRefUnit(ref, startTok.line);
     }
 
     if (name && !targetMap.has(name)) {
@@ -2162,7 +2171,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         members: [],
       });
     }
-    return { kind: tagKind, name: name || 'void', ptrDepth: 0, isConst: false };
+    return setRefUnit({ kind: tagKind, name: name || 'void', ptrDepth: 0, isConst: false }, startTok.line);
   }
 
   function canonicalizePrimitiveSpec(words, line = 0) {
@@ -2260,7 +2269,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         if (peek()?.value === '<') {
           skipBalanced('<', '>');
         }
-        return { kind: 'named', name, ptrDepth: 0, isConst, explicitAlign, alignUnknown };
+        return setRefUnit({ kind: 'named', name, ptrDepth: 0, isConst, explicitAlign, alignUnknown }, startLine);
       }
       break;
     }
@@ -2268,7 +2277,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (specWords.length > 0) {
       const canonical = canonicalizePrimitiveSpec(specWords, startLine);
       if (!canonical) return null;
-      return { kind: 'primitive', name: canonical, ptrDepth: 0, isConst, explicitAlign, alignUnknown };
+      return setRefUnit({ kind: 'primitive', name: canonical, ptrDepth: 0, isConst, explicitAlign, alignUnknown }, startLine);
     }
     return null;
   }
@@ -2276,7 +2285,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   function parseDeclarator(baseType, depth = 0) {
     if (depth > maxDepth) {
       diagnostics.push({ line: peek()?.line || 0, message: `Max parser recursion depth (${maxDepth}) exceeded` });
-      return { name: '', type: { ...baseType }, arrayLen: null };
+      return { name: '', type: copyRefUnit({ ...baseType }, baseType), arrayLen: null };
     }
     let ptrDepth = baseType.ptrDepth || 0;
     let isConst = Boolean(baseType.isConst);
@@ -2390,6 +2399,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       isFuncPtr,
       funcParams,
     };
+    copyRefUnit(finalType, baseType);
     return { name, type: finalType, arrayLen, arrayLayoutUnknown };
   }
 
@@ -2428,7 +2438,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
       const decl = parseDeclarator(pBase, depth);
       if (decl.arrayLen !== null) {
-        decl.type = { ...decl.type, ptrDepth: decl.type.ptrDepth + 1 };
+        decl.type = copyRefUnit({ ...decl.type, ptrDepth: decl.type.ptrDepth + 1 }, decl.type);
       }
       params.push({ name: decl.name || `arg${params.length}`, type: decl.type });
       if (!match(',')) break;
@@ -2631,13 +2641,15 @@ export function parseLocalTypesHeader(source, options = {}) {
         const declStart=pos;
         const decl = parseDeclarator(baseType, 0);
         if (decl.name) {
-          const next={...decl.type,arrayLen:decl.arrayLen};
-          if(decl.arrayLayoutUnknown||decl.type.alignUnknown||baseAmbiguous||tokens.slice(declStart,pos).some(tok=>(uncertainConditionByLine.get(tok.line)??'')!==typedefContext)){
+          const next=copyRefUnit({...decl.type,arrayLen:decl.arrayLen},decl.type);
+          const bindingUncertain=decl.arrayLayoutUnknown||decl.type.alignUnknown||baseAmbiguous||tokens.slice(declStart,pos).some(tok=>(uncertainConditionByLine.get(tok.line)??'')!==typedefContext);
+          if(bindingUncertain){
             uncertainTypedefs.add(decl.name);
             intrinsicallyUncertainTypedefs.add(decl.name);
             diagnostics.push({line:t.line,message:`Unresolved conditional typedef ${decl.name}`});
           }
           remember(aliasHistory,decl.name,typedefContext,{type:next,line:t.line});
+          typedefBindings.push({name:decl.name,unitId:scopeIdForLine(t.line),context:typedefContext,line:t.line,type:next,uncertain:bindingUncertain});
           enumUnderlyingMemo.clear();
           typedefs.set(decl.name,next);
         }
@@ -2785,6 +2797,182 @@ export function parseLocalTypesHeader(source, options = {}) {
   for(const name of uncertainEnumTags){
     const def=enums.get(name);if(def){def.layoutUnknown=true;def.layoutState='partial';}
   }
+  // PR #9993 threads PRRT_kwDOTzQT387B086j / PRRT_kwDOTzQT387B8vqP:
+  // definitions in independent source units must not be resolved by bare
+  // name against the last definition parsed. Build one representative per
+  // unit (collapsing conditional variants inside a unit exactly as the
+  // legacy enum pass does), poison only representatives that are
+  // co-visible in some translation unit with a conflicting representation,
+  // and bind each reference to the representative/typedef visible in its
+  // declaring unit. Refs with no visible candidate keep legacy fallback.
+  const defVisibleToUnit=(defUnitId,refUnitId)=>{
+    if (defUnitId===refUnitId) return true;
+    if (!unitIncludedBy) return !unitScopes;
+    return !!unitIncludedBy[defUnitId]?.has(refUnitId);
+  };
+  const enumRepsByName=new Map();
+  const enumDefinitions=[];
+  for (const [name, entries] of enumHistory) {
+    for (const entry of entries) {
+      const snapped=enumUnderlyingSnapshots.get(entry.def);
+      const result=snapped&&snapped.status!=='unresolved'
+        ? snapped
+        : resolveEnumUnderlyingType(entry.def.underlyingType??null, entry.context);
+      entry.result=result;
+      if (result.status==='known') {
+        entry.def.size=result.size||4;
+        entry.def.align=result.align||entry.def.size;
+        entry.def.signed=result.signed;
+        entry.def.underlyingTilId=result.tilId;
+        entry.sig=`prim:${result.size}:${result.signed}:${result.tilId}`;
+      } else if (result.status==='ambiguous') {
+        entry.sig='ambiguous';
+        entry.uncertain=true;
+        entry.def.layoutUnknown=true;
+        entry.def.layoutState='partial';
+      } else {
+        entry.sig=`unresolved:${fingerprint(entry.def.underlyingType??null)}`;
+        resolveEnumUnderlying(entry.def);
+      }
+    }
+    const byUnit=new Map();
+    for (const e of entries) {
+      let group=byUnit.get(e.unitId);
+      if (!group) { group=[]; byUnit.set(e.unitId,group); }
+      group.push(e);
+    }
+    const reps=[];
+    for (const [unitId, group] of byUnit) {
+      const contexts=new Set(group.map((e)=>e.context));
+      let repEntry=group[group.length-1];
+      let uncertain=!!repEntry.uncertain;
+      let items=repEntry.def.items;
+      if (group.length>1&&contexts.size>1) {
+        const maps=group.map(({def})=>new Map(def.items.map((it)=>[it.name,it.value])));
+        items=group[0].def.items.filter((it)=>maps.every((m)=>m.has(it.name)&&m.get(it.name)===it.value));
+        repEntry.def.items=items;
+        if (group.some((e)=>e.uncertain)||new Set(group.map((e)=>e.sig)).size>1) uncertain=true;
+      }
+      const rep={id:enumDefinitions.length,name,unitId,def:repEntry.def,sig:repEntry.sig,uncertain,items};
+      reps.push(rep);
+      enumDefinitions.push(rep);
+    }
+    for (let i=0;i<reps.length;i++) for (let j=i+1;j<reps.length;j++) {
+      const a=reps[i],b=reps[j];
+      if (a.unitId===b.unitId||!unitsCoVisible(a.unitId,b.unitId)) continue;
+      if (a.uncertain||b.uncertain||a.sig!==b.sig) { a.uncertain=true; b.uncertain=true; }
+    }
+    enumRepsByName.set(name,reps);
+  }
+  const compositeDefsByKey=new Map();
+  for (const [key, history] of definitionHistory) {
+    compositeDefsByKey.set(key,[...history.values()].map(({def,line})=>({def,unitId:scopeIdForLine(line)})));
+  }
+  const typedefBindingsByName=new Map();
+  for (const binding of typedefBindings) {
+    let list=typedefBindingsByName.get(binding.name);
+    if (!list) { list=[]; typedefBindingsByName.set(binding.name,list); }
+    list.push(binding);
+  }
+  // PR #9993 thread PRRT_kwDOTzQT387B086j (residual): a.h references
+  // `enum E absent(void)`, `enum E *absent_ptr(void)` and bare
+  // `E absent_bare(void)` while E is defined only in independent b.h.
+  // Expected: absent/absent_bare are withheld and absent_ptr degrades to
+  // opaque void*, never b.h's enum TID. Distinguish a *known*
+  // no-visible binding (provenance recorded for the ref, a candidate
+  // definition exists somewhere, but none is visible in the declaring
+  // unit) from absent provenance / no candidate anywhere (genuinely
+  // incomplete or legacy refs): only the former blocks fallback.
+  const resolveRefBinding=(ref,fallbackUnitId=0,seen=new Set(),originKnown=false)=>{
+    if (!ref||seen.has(ref)) return null;
+    seen.add(ref);
+    const hasProvenance=refUnitIds.has(ref);
+    const origin=hasProvenance?refUnitIds.get(ref):fallbackUnitId;
+    const knownOrigin=hasProvenance||originKnown;
+    const noVisibleBinding=(ptrDelta)=>knownOrigin?{uncertain:true,ptrDelta,noVisible:true}:null;
+    const ptr=ref.ptrDepth||0;
+    if (ref.kind==='primitive') {
+      return resolvePrimitiveForAbi(ref.name)?{kind:'primitive',name:ref.name,ptrDelta:ptr,isConst:Boolean(ref.isConst)}:null;
+    }
+    if (ref.kind==='enum') {
+      const reps=enumRepsByName.get(ref.name);
+      if (!reps?.length) return null;
+      const visible=reps.filter((r)=>defVisibleToUnit(r.unitId,origin));
+      if (!visible.length) return noVisibleBinding(ptr);
+      if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
+      if (visible.some((r)=>r.uncertain)||visible.some((r)=>r.sig!==visible[0].sig)) return {uncertain:true,ptrDelta:ptr};
+      return {kind:'enum',name:ref.name,rep:visible[0],ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+    }
+    if (ref.kind==='struct'||ref.kind==='union') {
+      const list=compositeDefsByKey.get(ref.kind+':'+ref.name);
+      if (!list?.length) return null;
+      const visible=list.filter((d)=>defVisibleToUnit(d.unitId,origin));
+      if (!visible.length) return noVisibleBinding(ptr);
+      if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
+      return {kind:ref.kind,name:ref.name,def:visible[visible.length-1].def,ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+    }
+    if (ref.kind!=='named') return null;
+    const binds=(typedefBindingsByName.get(ref.name)||[]).filter((b)=>defVisibleToUnit(b.unitId,origin));
+    // Ordinary primitive shadowing: a builtin primitive name with no
+    // visible typedef keeps legacy primitive fallback, even if another
+    // unit defines an enum/struct/typedef under the same name.
+    if (resolvePrimitiveForAbi(ref.name)&&binds.length===0) return null;
+    if (binds.length) {
+      if (binds.some((b)=>b.uncertain)) return {uncertain:true,ptrDelta:ptr};
+      if (new Set(binds.map((b)=>fingerprint(b.type))).size>1) return {uncertain:true,ptrDelta:ptr};
+      const target=binds[0].type;
+      const sub=resolveRefBinding(target,origin,seen,knownOrigin);
+      if (!sub) return null;
+      if (sub.uncertain) return {uncertain:true,ptrDelta:ptr+sub.ptrDelta,noVisible:!!sub.noVisible};
+      return {...sub,ptrDelta:ptr+sub.ptrDelta,arrayLen:(target.arrayLen||1)*(sub.arrayLen||1),isConst:Boolean(ref.isConst||target.isConst||sub.isConst)};
+    }
+    let anyCandidate=(typedefBindingsByName.get(ref.name)?.length||0)>0;
+    for (const kind of ['struct','union']) {
+      const list=compositeDefsByKey.get(kind+':'+ref.name);
+      if (!list?.length) continue;
+      anyCandidate=true;
+      const visible=list.filter((d)=>defVisibleToUnit(d.unitId,origin));
+      if (!visible.length) continue;
+      if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
+      return {kind,name:ref.name,def:visible[visible.length-1].def,ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+    }
+    const reps=enumRepsByName.get(ref.name);
+    if (reps?.length) {
+      anyCandidate=true;
+      const visible=reps.filter((r)=>defVisibleToUnit(r.unitId,origin));
+      if (visible.length) {
+        if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
+        if (visible.some((r)=>r.uncertain)||visible.some((r)=>r.sig!==visible[0].sig)) return {uncertain:true,ptrDelta:ptr};
+        return {kind:'enum',name:ref.name,rep:visible[0],ptrDelta:ptr,isConst:Boolean(ref.isConst)};
+      }
+    }
+    return anyCandidate?noVisibleBinding(ptr):null;
+  };
+  const visitRefForBinding=(ref,fallbackUnitId=0,seen=new Set())=>{
+    if (!ref||typeof ref!=='object'||seen.has(ref)) return;
+    seen.add(ref);
+    const binding=resolveRefBinding(ref,fallbackUnitId);
+    if (binding) refBindings.set(ref,binding);
+    const origin=refUnitIds.has(ref)?refUnitIds.get(ref):fallbackUnitId;
+    const nested=ref.funcParams?.params;
+    if (Array.isArray(nested)) for (const p of nested) visitRefForBinding(p?.type,origin,seen);
+  };
+  for (const fn of functions) {
+    const unitId=scopeIdForLine(fn.line||0);
+    visitRefForBinding(fn.retType,unitId);
+    if (Array.isArray(fn.params)) for (const p of fn.params) visitRefForBinding(p?.type,unitId);
+  }
+  for (const def of [...structs.values(),...unions.values()]) {
+    for (const field of (def.fields||[])) visitRefForBinding(field.type,scopeIdForLine(field.line||0));
+  }
+  for (const binding of typedefBindings) visitRefForBinding(binding.type,scopeIdForLine(binding.line||0));
+  for (const cls of objcClasses) {
+    for (const prop of (cls.properties||[])) visitRefForBinding(prop.type,0);
+    for (const method of (cls.methods||[])) {
+      visitRefForBinding(method.retType,0);
+      if (Array.isArray(method.params)) for (const p of method.params) visitRefForBinding(p?.type,0);
+    }
+  }
   const enumTagUncertain = ref => uncertainEnumTags.has(ref.name) && (ref.kind==='enum' || (ref.kind==='named' && !typedefs.has(ref.name) && !structs.has(ref.name) && !unions.has(ref.name)));
   const resolvedLayoutCache = new Map();
 
@@ -2792,6 +2980,24 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (!typeRef || visiting.size > maxDepth) return { size: abi.ptrSize, align: abi.ptrAlign };
     if (typeRef.ptrDepth > 0 || typeRef.isFuncPtr) {
       return { size: abi.ptrSize, align: abi.ptrAlign };
+    }
+    const binding=refBindings.get(typeRef);
+    if (binding) {
+      if (binding.ptrDelta>0) return {size:abi.ptrSize,align:abi.ptrAlign};
+      if (binding.uncertain) return {size:0,align:1,layoutUnknown:true};
+      const arrayScale=(binding.arrayLen||1)*(typeRef.arrayLen||1);
+      if (binding.kind==='enum') {
+        const e=binding.rep.def;
+        return {size:(e.size||4)*arrayScale,align:e.align||4};
+      }
+      if (binding.kind==='primitive') {
+        const prim=resolvePrimitiveForAbi(binding.name);
+        if (prim) return arrayScale>1?{size:prim.size*arrayScale,align:prim.align}:prim;
+      }
+      if (binding.kind==='struct'||binding.kind==='union') {
+        const res=resolveTypeSizeAlign({kind:binding.kind,name:binding.name,ptrDepth:0},visiting);
+        return arrayScale>1?{...res,size:res.size*arrayScale}:res;
+      }
     }
     if ((typeRef.kind==='named'&&uncertainTypedefs.has(typeRef.name))||(['struct','union','enum','named'].includes(typeRef.kind)&&uncertainTags.has(typeRef.name))||enumTagUncertain(typeRef)) return {size:0,align:1,layoutUnknown:true};
     if (typeRef.kind === 'enum') {
@@ -3041,6 +3247,8 @@ export function parseLocalTypesHeader(source, options = {}) {
     uncertainTags: new Set([...uncertainTags, ...uncertainEnumTags]),
     uncertainTagKinds: uncertainTags,
     uncertainEnumTags,
+    enumDefinitions,
+    refBindings,
     functions,
     objcClasses,
     defines,
@@ -3096,8 +3304,8 @@ export function compileParsedHeaderToIr(parsed, {
       pointeeTid: 0,
     });
   }
-  for (const [name, e] of parsed.enums.entries()) {
-    if(uncertainTagKinds?.has(name)||parsed.uncertainEnumTags?.has(name))continue;
+  const enumTidByRep=new Map();
+  const allocEnumDef=(key,name,e,items)=>{
     const eSize = e.size || 4;
     const eSigned = e.signed !== undefined ? e.signed : true;
     const eTilId = e.underlyingTilId || (
@@ -3106,13 +3314,39 @@ export function compileParsedHeaderToIr(parsed, {
           : eSize === 8 ? (eSigned ? TIL_PRIM.I64 : TIL_PRIM.U64)
             : (eSigned ? TIL_PRIM.I32 : TIL_PRIM.U32)
     );
-    const tid = allocTid(`enum:${name}`, name, {
+    const isNew=!typeNameToTid.has(key);
+    const tid = allocTid(key, name, {
       kind: HEX_KIND.SCALAR,
       bits: eSize * 8,
       qualifiers: (eSigned ? TYPE_QUAL.SIGNED : 0) | (e.isBitmask ? TYPE_QUAL.BITMASK : TYPE_QUAL.ENUM),
       pointeeTid: eTilId,
     });
-    enumDefs.push({ tid, name, isBitmask: e.isBitmask, items: e.items });
+    if (isNew) enumDefs.push({ tid, name, isBitmask: e.isBitmask, items });
+    return tid;
+  };
+  // PR #9993 PRRT_kwDOTzQT387B086j: independent units may define the same
+  // enum name with different widths/items. Allocate one TID per distinct
+  // representative (identical representatives share a TID); bound refs
+  // resolve through enumTidByRep instead of the last definition parsed.
+  // The legacy by-name key keeps pointing at the last representative for
+  // refs that carry no binding (foreign/legacy fallback).
+  const enumReps=Array.isArray(parsed.enumDefinitions)?parsed.enumDefinitions:[];
+  const enumRepNames=new Set(enumReps.map((r)=>r.name));
+  for (const rep of enumReps) {
+    if(uncertainTagKinds?.has(rep.name)||rep.uncertain)continue;
+    const dedupeKey=`enum:${rep.name}#${JSON.stringify([rep.sig,rep.items,rep.def.isBitmask])}`;
+    const tid=allocEnumDef(dedupeKey,rep.name,rep.def,rep.items);
+    enumTidByRep.set(rep,tid);
+    typeNameToTid.set(`enumRep:${rep.id}`,tid);
+  }
+  for (const rep of enumReps) {
+    const tid=enumTidByRep.get(rep);
+    if(tid!==undefined) typeNameToTid.set(`enum:${rep.name}`,tid);
+  }
+  for (const [name, e] of parsed.enums.entries()) {
+    if (enumRepNames.has(name)) continue;
+    if(uncertainTagKinds?.has(name)||parsed.uncertainEnumTags?.has(name))continue;
+    allocEnumDef(`enum:${name}`,name,e,e.items);
   }
 
   function resolvePrimTilIdForAbi(primName) {
@@ -3134,12 +3368,25 @@ export function compileParsedHeaderToIr(parsed, {
   }
 
   function directUncertain(ref){
+    const binding=parsed.refBindings?.get?.(ref);
+    if (binding) return !!binding.uncertain;
     return !!ref && ((ref.kind==='named'&&parsed.uncertainTypedefs?.has(ref.name))||(['struct','union','enum','named'].includes(ref.kind)&&uncertainTagKinds?.has(ref.name))||enumTagUncertain(ref));
   }
   const uncertaintyCache=new Map();
   function byValueUncertain(ref){
-    const seen=new Set();let result=false;
+    const seen=new Set();let result=false;let boundDetermined=false;
     while(ref&&!(ref.ptrDepth>0)&&!ref.isFuncPtr){
+      const binding=parsed.refBindings?.get?.(ref);
+      if (binding) {
+        boundDetermined=true;
+        if (binding.ptrDelta>0) result=false;
+        else if (binding.uncertain) result=true;
+        else if (binding.kind==='struct'||binding.kind==='union') {
+          const mapDef=binding.kind==='struct'?parsed.structs.get(binding.name):parsed.unions.get(binding.name);
+          result=!!(binding.def?.layoutUnknown||mapDef?.layoutUnknown);
+        }
+        break;
+      }
       if(directUncertain(ref)){result=true;break;}
       const composite = ref.kind === 'struct' ? parsed.structs.get(ref.name)
         : ref.kind === 'union' ? parsed.unions.get(ref.name)
@@ -3149,14 +3396,34 @@ export function compileParsedHeaderToIr(parsed, {
       if(uncertaintyCache.has(ref.name)){result=uncertaintyCache.get(ref.name);break;}
       seen.add(ref.name);ref=parsed.typedefs.get(ref.name);
     }
-    for(const name of seen)uncertaintyCache.set(name,result);
+    if(!boundDetermined)for(const name of seen)uncertaintyCache.set(name,result);
     return result;
   }
   function typeRefToHexTypeId(typeRef, depth = 0) {
     if (!typeRef || depth > 12) return makeHexTypeId({ baseTilId: TIL_PRIM.VOID });
     const ptrDepth = typeRef.ptrDepth || 0;
     const isConst = Boolean(typeRef.isConst);
+    const binding=parsed.refBindings?.get?.(typeRef);
+    if (binding?.uncertain) return makeHexTypeId({baseTilId:TIL_PRIM.VOID,ptrDepth:binding.ptrDelta??ptrDepth,isConst:Boolean(isConst||binding.isConst)});
     if(directUncertain(typeRef))return makeHexTypeId({baseTilId:TIL_PRIM.VOID,ptrDepth,isConst});
+    if (binding&&!binding.uncertain&&!typeRef.isFuncPtr) {
+      const bPtr=binding.ptrDelta??ptrDepth;
+      const bConst=Boolean(isConst||binding.isConst);
+      if (binding.kind==='enum') {
+        const tid=enumTidByRep.get(binding.rep)??typeNameToTid.get(`enumRep:${binding.rep.id}`)??typeNameToTid.get(`enum:${binding.name}`)??TIL_PRIM.I32;
+        const auxMeta=binding.rep.def?.isBitmask?HEX_SCALAR_AUX.BITMASK:HEX_SCALAR_AUX.ENUM;
+        return makeHexTypeId({ baseTilId: tid, ptrDepth: bPtr, isConst: bConst, kindTag: HEX_KIND.SCALAR, auxMeta });
+      }
+      if (binding.kind==='struct'||binding.kind==='union') {
+        const tid=typeNameToTid.get(`${binding.kind}:${binding.name}`)??TIL_PRIM.VOID;
+        const kindTag=binding.kind==='union'?HEX_KIND.UNION:HEX_KIND.STRUCT;
+        return makeHexTypeId({ baseTilId: tid, ptrDepth: bPtr, isConst: bConst, kindTag });
+      }
+      if (binding.kind==='primitive') {
+        const tilId=resolvePrimTilIdForAbi(binding.name);
+        return makeHexTypeId({ baseTilId: tilId??TIL_PRIM.I32, ptrDepth: bPtr, isConst: bConst });
+      }
+    }
     if (typeRef.isFuncPtr) {
       return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, ptrDepth: Math.max(1, ptrDepth), isConst, kindTag: HEX_KIND.FUNC_PTR });
     }
@@ -3208,6 +3475,15 @@ export function compileParsedHeaderToIr(parsed, {
     const scaleArr = (elemBits) => (typeRef.arrayLen != null && typeRef.arrayLen > 0 ? elemBits * typeRef.arrayLen : elemBits);
     if ((typeRef.ptrDepth || 0) > 0 || typeRef.isFuncPtr) return scaleArr(ptrBits);
     if(byValueUncertain(typeRef))return 0;
+    const binding=parsed.refBindings?.get?.(typeRef);
+    if (binding&&!binding.uncertain&&!typeRef.isFuncPtr) {
+      if (binding.ptrDelta>0) return ptrBits*(binding.arrayLen||1)*(typeRef.arrayLen||1);
+      const scale=(binding.arrayLen||1)*(typeRef.arrayLen||1);
+      if (binding.kind==='enum') return (binding.rep.def.size||4)*8*scale;
+      if (binding.kind==='struct') return ((parsed.structs.get(binding.name)?.size||binding.def?.size||0)*8)*scale;
+      if (binding.kind==='union') return ((parsed.unions.get(binding.name)?.size||binding.def?.size||0)*8)*scale;
+      if (binding.kind==='primitive') return resolveTypeRefBits({kind:'primitive',name:binding.name,ptrDepth:0,isConst:false,arrayLen:scale},depth+1);
+    }
     if (typeRef.kind === 'primitive') {
       if (typeRef.name === 'long double') return scaleArr(longDoubleBits);
       if (

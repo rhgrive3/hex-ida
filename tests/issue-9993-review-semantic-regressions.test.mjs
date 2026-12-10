@@ -2040,8 +2040,226 @@ test('compileSdkBatch isolates conditional tag kinds, standalone CR line endings
     { path: 'b.h', content: 'enum E { B = 8 };\n' },
   ], { compress: false });
   const parsedEnum = parseTil1Buffer(indepEnum.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: indepEnum.packs[0].typeCount });
-  const eDef = parsedEnum.enums.find((e) => e.name === 'E');
-  assert.ok(eDef && eDef.items.some((it) => it.name === 'B' && it.value === 8), 'independent unconditional enum E must retain B = 8');
+  const eDefs = parsedEnum.enums.filter((e) => e.name === 'E');
+  assert.ok(eDefs.some((e) => e.items.some((it) => it.name === 'B' && it.value === 8)), 'independent unconditional enum E must retain B = 8');
+  assert.ok(eDefs.some((e) => e.items.some((it) => it.name === 'A' && it.value === 4)), 'independent conditional enum E must retain A = 4');
+  assert.equal(new Set(eDefs.map((e) => e.tid)).size, eDefs.length, 'independent enum E definitions must keep distinct TIDs');
+});
+
+// Regression IDs: PR #9993 threads PRRT_kwDOTzQT387B086j (independent enum
+// widths) and PRRT_kwDOTzQT387B8vqP (bare-name ref binding to a foreign
+// struct). Both reproduced via the public compileSdkBatch surface; on the
+// unmodified HEAD 8e01f4829, f resolved to b.h's 64-bit enum TID and bare
+// `T bad(void)` resolved to b.h's struct T.
+test('compileSdkBatch preserves independent enum widths with typedef and pointer TID provenance (086j)', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { TIL_NS } = await import('../js/analysis/types/core/til-lite-data.js');
+  const parseBatch = async (inputs) => {
+    const res = await compileSdkBatch(inputs, { compress: false });
+    return parseTil1Buffer(res.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: res.packs[0].typeCount });
+  };
+  const a = '#ifdef X\nenum E : unsigned char { A = 1 };\n#endif\ntypedef enum E EA;\nenum E *fp(void);\nEA ft(void);\nEA *ftp(void);\nstruct WrapA { enum E v; EA t; };\n';
+  const b = 'enum E : unsigned long long { B = 8 };\ntypedef enum E EB;\nenum E *gp(void);\nEB gt(void);\nstruct WrapB { enum E v; EB t; };\n';
+  const parsed = await parseBatch([{ path: 'a.h', content: a }, { path: 'b.h', content: b }]);
+  const retTid = (name) => parsed.functions.find((f) => f.name === name)?.retHexType & 0xffff;
+  const aTid = retTid('ft');
+  const bTid = retTid('gt');
+  assert.ok(aTid && bTid && aTid !== bTid, 'independent enum E definitions must keep distinct return TIDs');
+  assert.equal(parsed.types.find((t) => t.tid === aTid)?.bits, 8, 'a-side typedef must resolve to the unsigned char enum');
+  assert.equal(parsed.types.find((t) => t.tid === bTid)?.bits, 64, 'b-side typedef must resolve to the unsigned long long enum');
+  assert.ok(parsed.enums.find((e) => e.tid === aTid)?.items.some((it) => it.name === 'A'), 'a-side enum TID must carry enumerator A');
+  assert.ok(parsed.enums.find((e) => e.tid === bTid)?.items.some((it) => it.name === 'B'), 'b-side enum TID must carry enumerator B');
+  assert.equal(retTid('fp'), aTid, 'pointer return in a.h must point at the a-side enum TID');
+  assert.equal(((parsed.functions.find((f) => f.name === 'fp').retHexType >>> 16) & 7), 1, 'fp must remain a pointer');
+  assert.equal(retTid('ftp'), aTid, 'typedef pointer return in a.h must point at the a-side enum TID');
+  assert.equal(retTid('gp'), bTid, 'pointer return in b.h must point at the b-side enum TID');
+  const ea = parsed.types.find((t) => t.name === 'EA');
+  const eb = parsed.types.find((t) => t.name === 'EB');
+  assert.equal(ea?.bits, 8); assert.equal(ea?.pointeeTid, aTid);
+  assert.equal(eb?.bits, 64); assert.equal(eb?.pointeeTid, bTid);
+  assert.equal(parsed.structLayouts.find((l) => l.name === 'WrapA')?.totalSize, 2, 'WrapA must use the 1-byte a-side enum twice');
+  assert.equal(parsed.structLayouts.find((l) => l.name === 'WrapB')?.totalSize, 16, 'WrapB must use the 8-byte b-side enum twice');
+  const wrapAMember = parsed.structLayouts.find((l) => l.name === 'WrapA')?.members[0];
+  assert.equal(wrapAMember?.hexType & 0xffff, aTid, 'WrapA member must reference the a-side enum TID');
+  // Known-visible case: a common includer makes the two widths collide in
+  // one translation unit, so neither signature may be published.
+  const coVisible = await parseBatch([
+    { path: 'a.h', content: a }, { path: 'b.h', content: b },
+    { path: 'c.h', content: '#include "a.h"\n#include "b.h"\n' },
+  ]);
+  assert.equal(coVisible.functions.some((f) => f.name === 'ft'), false, 'co-visible enum width collision must withhold ft');
+  assert.equal(coVisible.functions.some((f) => f.name === 'gt'), false, 'co-visible enum width collision must withhold gt');
+});
+
+test('compileSdkBatch does not bind a bare uncertain enum ref to a foreign struct (8vqP)', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { TIL_NS, TIL_PRIM } = await import('../js/analysis/types/core/til-lite-data.js');
+  const parseBatch = async (inputs) => {
+    const res = await compileSdkBatch(inputs, { compress: false });
+    return parseTil1Buffer(res.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: res.packs[0].typeCount });
+  };
+  const a = '#ifdef X\ntypedef unsigned char B;\n#else\ntypedef unsigned short B;\n#endif\nenum T : B { A = 1 };\nT bad(void);\nenum T badExp(void);\nT *badPtr(void);\ntypedef enum T TAliasA;\nTAliasA badTd(void);\nTAliasA *badTdPtr(void);\nstruct WrapBad { T v; };\n';
+  const b = 'struct T { int a; };\nstruct T good(void);\nT goodBare(void);\nstruct T *goodPtr(void);\nstruct Container { struct T value; };\n';
+  const parsed = await parseBatch([{ path: 'a.h', content: a }, { path: 'b.h', content: b }]);
+  const fn = (name) => parsed.functions.find((f) => f.name === name);
+  assert.equal(fn('bad'), undefined, 'bare T in a.h binds the uncertain enum, not the foreign struct');
+  assert.equal(fn('badExp'), undefined, 'explicit enum T in a.h must stay withheld');
+  assert.equal(fn('badTd'), undefined, 'typedef to the uncertain enum must stay withheld');
+  assert.equal(parsed.structLayouts.some((l) => l.name === 'WrapBad'), false, 'struct field of bare uncertain enum type must not publish a layout');
+  const structTid = parsed.structLayouts.find((l) => l.name === 'T')?.tid;
+  assert.ok(structTid, 'independent struct T must be allocated');
+  assert.equal(fn('badPtr')?.retHexType & 0xffff, TIL_PRIM.VOID, 'bare T* in a.h must not point at the foreign struct TID');
+  assert.equal(fn('badTdPtr')?.retHexType & 0xffff, TIL_PRIM.VOID, 'typedef T* in a.h must not point at the foreign struct TID');
+  assert.equal(fn('good')?.retHexType & 0xffff, structTid, 'struct T in b.h must keep its TID');
+  assert.equal(fn('goodBare')?.retHexType & 0xffff, structTid, 'bare T in b.h must bind the b.h struct');
+  assert.equal(fn('goodPtr')?.retHexType & 0xffff, structTid, 'struct T* in b.h must keep its TID');
+  assert.equal(parsed.structLayouts.find((l) => l.name === 'Container')?.totalSize, 4);
+  // Typedef-name collision: each unit's TAlias must follow its own binding.
+  const collision = await parseBatch([
+    { path: 'a.h', content: '#ifdef X\ntypedef unsigned char B;\n#else\ntypedef unsigned short B;\n#endif\nenum T : B { A = 1 };\ntypedef enum T TAlias;\nTAlias badTd(void);\n' },
+    { path: 'b.h', content: 'struct T { int a; };\ntypedef struct T TAlias;\nTAlias goodTd(void);\n' },
+  ]);
+  assert.equal(collision.functions.some((f) => f.name === 'badTd'), false, 'a.h TAlias must follow the a.h enum binding');
+  assert.ok(collision.functions.some((f) => f.name === 'goodTd'), 'b.h TAlias must follow the b.h struct binding');
+  // Known-visible case: a common includer collides the uncertain enum
+  // with the struct in one translation unit; both signatures are withheld.
+  const coVisible = await parseBatch([
+    { path: 'a.h', content: a }, { path: 'b.h', content: b },
+    { path: 'c.h', content: '#include "a.h"\n#include "b.h"\n' },
+  ]);
+  assert.equal(coVisible.functions.some((f) => f.name === 'bad'), false);
+  assert.equal(coVisible.functions.some((f) => f.name === 'good'), false, 'co-visible enum/struct tag collision must withhold good');
+});
+
+// Regression ID: PR #9993 thread PRRT_kwDOTzQT387B086j residual
+// (enum-no-visibility). Concrete input: independent units where a.h
+// declares `enum E absent(void)`, `enum E *absent_ptr(void)` and bare
+// `E absent_bare(void)` but enum E is defined only in b.h, with no
+// inclusion edge. Expected: by-value absent/absent_bare (and the
+// typedef/parameter/composite analogues) are withheld, absent_ptr is
+// preserved as opaque void*, and b.h's reachable enum E is untouched.
+// Reason: a ref with recorded declaring-unit provenance whose only
+// candidates are invisible in that unit must not fall back to the
+// last-parsed global definition; refs with absent provenance, no
+// candidate anywhere (genuinely incomplete), a visible primitive
+// typedef shadow, or a reachable definition keep legacy behaviour.
+test('C11 withholds refs to an enum defined only in an invisible unit (086j no-visibility)', async () => {
+  const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
+  const { TIL_PRIM } = await import('../js/analysis/types/core/til-lite-data.js');
+  const run = (a, b, includedBy) => {
+    const scopes = [
+      { startLine: 1, scopeId: 0 },
+      { startLine: a.split('\n').length + 2, scopeId: 1 },
+    ];
+    const parsed = parseLocalTypesHeader(a + '\n\n' + b, {
+      sourceUnitScopes: scopes,
+      unitIncludedBy: includedBy || [new Set([0]), new Set([1])],
+    });
+    return compileParsedHeaderToIr(parsed);
+  };
+  const fn = (ir, name) => ir.functions.find((f) => f.name === name);
+  const base = (f) => f?.retHexType & 0xffff;
+  const ptrDepth = (h) => (h >>> 16) & 7;
+
+  const ir = run([
+    'enum E absent(void);',
+    'enum E *absent_ptr(void);',
+    'E absent_bare(void);',
+    'void absent_param(enum E x);',
+    'typedef enum E EAlias;',
+    'EAlias absent_td(void);',
+    'EAlias *absent_td_ptr(void);',
+    'struct WrapAbsent { enum E v; };',
+    'struct WrapBare { E v; };',
+    'struct WrapPtr { enum E *v; };',
+    'struct WrapTd { EAlias v; };',
+    'struct NeverDefined *incomp_ptr(void);',
+    'enum NeverEnum *incomp_enum_ptr(void);',
+  ].join('\n'), [
+    'enum E : unsigned long long { B = 1 };',
+    'enum E present(void);',
+    'E present_bare(void);',
+    'struct WrapPresent { enum E v; };',
+  ].join('\n'));
+  const enumTid = ir.types.find((t) => t.name === 'E')?.tid;
+  assert.ok(enumTid, 'b.h enum E must be allocated');
+  assert.deepEqual(ir.enums.find((e) => e.tid === enumTid)?.items.map((it) => it.name), ['B']);
+  assert.equal(fn(ir, 'absent'), undefined, 'a.h by-value enum E must not publish b.h enum');
+  assert.equal(fn(ir, 'absent_bare'), undefined, 'a.h bare E must not publish b.h enum');
+  assert.equal(fn(ir, 'absent_param'), undefined, 'a.h by-value enum parameter must withhold the function');
+  assert.equal(fn(ir, 'absent_td'), undefined, 'a.h typedef to invisible enum E must not publish b.h enum');
+  assert.equal(base(fn(ir, 'absent_ptr')), TIL_PRIM.VOID, 'a.h enum E* must degrade to opaque void*, not b.h enum');
+  assert.equal(ptrDepth(fn(ir, 'absent_ptr')?.retHexType), 1, 'absent_ptr must remain a pointer');
+  assert.equal(base(fn(ir, 'absent_td_ptr')), TIL_PRIM.VOID, 'a.h typedef enum E* must degrade to opaque void*');
+  assert.equal(base(fn(ir, 'present')), enumTid, 'reachable b.h enum E must keep its TID');
+  assert.equal(base(fn(ir, 'present_bare')), enumTid, 'reachable bare E in b.h must keep the enum TID');
+  assert.equal(ir.structLayouts.some((l) => l.name === 'WrapAbsent'), false, 'composite field of invisible enum must not publish a layout');
+  assert.equal(ir.structLayouts.some((l) => l.name === 'WrapBare'), false, 'composite bare field of invisible enum must not publish a layout');
+  assert.equal(ir.structLayouts.some((l) => l.name === 'WrapTd'), false, 'composite typedef field of invisible enum must not publish a layout');
+  const wrapPtr = ir.structLayouts.find((l) => l.name === 'WrapPtr');
+  assert.equal(wrapPtr?.totalSize, 8, 'pointer field to invisible enum stays a valid opaque field');
+  assert.equal(wrapPtr?.members[0]?.hexType & 0xffff, TIL_PRIM.VOID, 'pointer field must not point at b.h enum');
+  assert.equal(ptrDepth(wrapPtr?.members[0]?.hexType), 1);
+  const wrapPresent = ir.structLayouts.find((l) => l.name === 'WrapPresent');
+  assert.equal(wrapPresent?.totalSize, 8);
+  assert.equal(wrapPresent?.members[0]?.hexType & 0xffff, enumTid, 'reachable composite enum field must keep the enum TID');
+  assert.ok(fn(ir, 'incomp_ptr'), 'pointer to a genuinely incomplete struct stays published');
+  assert.notEqual(base(fn(ir, 'incomp_ptr')), enumTid);
+  assert.ok(fn(ir, 'incomp_enum_ptr'), 'pointer to a genuinely undefined enum stays published');
+  assert.equal(ptrDepth(fn(ir, 'incomp_enum_ptr')?.retHexType), 1);
+
+  // Reachable through an inclusion edge: a.h includes b.h, so the same
+  // explicit/bare/pointer refs in a.h resolve to b.h enum E.
+  const reachable = run('enum E fa(void);\nenum E *fap(void);\nE fab(void);',
+    'enum E : unsigned long long { B = 1 };\nenum E fb(void);',
+    [new Set([0]), new Set([0, 1])]);
+  const reachTid = reachable.types.find((t) => t.name === 'E')?.tid;
+  assert.equal(base(fn(reachable, 'fa')), reachTid, 'explicit reachable enum E must be preserved');
+  assert.equal(base(fn(reachable, 'fap')), reachTid);
+  assert.equal(base(fn(reachable, 'fab')), reachTid, 'bare reachable E must be preserved');
+
+  // Ordinary primitive typedef shadowing: a.h's own primitive typedef
+  // named E wins over b.h's enum E for bare refs in a.h.
+  const shadow = run('typedef unsigned char E;\nE prim_f(void);\nE *prim_fp(void);',
+    'enum E : unsigned long long { B = 1 };\nenum E present(void);');
+  assert.equal(base(fn(shadow, 'prim_f')), TIL_PRIM.U8, 'visible primitive typedef E must shadow the foreign enum');
+  assert.equal(base(fn(shadow, 'prim_fp')), TIL_PRIM.U8);
+  assert.notEqual(base(fn(shadow, 'present')), TIL_PRIM.U8, 'b.h enum E must remain the 64-bit enum');
+
+  // Builtin primitive shadowing: size_t has no visible typedef in a.h,
+  // so it keeps primitive fallback despite b.h's enum size_t.
+  const builtin = run('size_t sz_f(void);\nsize_t *sz_fp(void);',
+    'enum size_t : unsigned long long { B = 1 };\nenum size_t present(void);');
+  assert.equal(base(fn(builtin, 'sz_f')), TIL_PRIM.U64, 'builtin primitive size_t must shadow the foreign enum');
+  assert.equal(base(fn(builtin, 'sz_fp')), TIL_PRIM.U64);
+
+  // A primitive typedef defined only in the invisible unit is a known
+  // no-visible binding for bare refs in a.h.
+  const foreignTd = run('MyPrim absent_td(void);\nMyPrim *absent_td_ptr(void);\nstruct WrapTd2 { MyPrim v; };',
+    'typedef unsigned long long MyPrim;\nMyPrim present_td(void);');
+  assert.equal(fn(foreignTd, 'absent_td'), undefined, 'bare ref to foreign-only typedef must not publish');
+  assert.equal(base(fn(foreignTd, 'absent_td_ptr')), TIL_PRIM.VOID, 'foreign-only typedef pointer must degrade to void*');
+  assert.equal(foreignTd.structLayouts.some((l) => l.name === 'WrapTd2'), false);
+  assert.equal(base(fn(foreignTd, 'present_td')), TIL_PRIM.U64, 'reachable primitive typedef must be preserved');
+
+  // Explicit struct refs follow the same declaring-unit rule.
+  const structIr = run('struct OnlyB byval(void);\nstruct OnlyB *ptrv(void);\nstruct WrapS { struct OnlyB v; };',
+    'struct OnlyB { int a; };\nstruct OnlyB good(void);');
+  const structTid = structIr.structLayouts.find((l) => l.name === 'OnlyB')?.tid;
+  assert.equal(fn(structIr, 'byval'), undefined, 'by-value struct from an invisible unit must not publish');
+  assert.equal(base(fn(structIr, 'ptrv')), TIL_PRIM.VOID, 'struct pointer to invisible unit must degrade to void*');
+  assert.equal(structIr.structLayouts.some((l) => l.name === 'WrapS'), false);
+  assert.equal(base(fn(structIr, 'good')), structTid, 'reachable struct must be preserved');
+
+  // Absence of source-unit provenance (single TU): legacy fallback is
+  // preserved for refs declared before the definition in the same unit.
+  const single = compileParsedHeaderToIr(parseLocalTypesHeader(
+    'enum E early(void);\nenum E : unsigned long long { B = 1 };\nenum E late(void);\nstruct Holder { enum E v; };\n'));
+  assert.ok(fn(single, 'early') && fn(single, 'late'), 'single-TU refs keep legacy resolution');
+  assert.equal(base(fn(single, 'early')), base(fn(single, 'late')));
+  assert.equal(single.structLayouts.find((l) => l.name === 'Holder')?.totalSize, 8);
 });
 
 test('C11 resolves typedef underlying types per branch and scopes conditional enumerator values in array lengths', async () => {
