@@ -177,3 +177,12 @@ test('explicit scalar return metadata overrides inherited floating hint', () => 
     assert.equal(call({callPrototype:prototype}).reg, 'xmm0');
   }
 });
+
+test('#10045: scalar-width override does not coerce a string to a register width', () => {
+  const prototype = { returnType:'__m256', returnBits:256, vector:true };
+  for (const classify of [classifySysVAMD64CallReturn, classifyMicrosoftX64CallReturn]) {
+    const input = { callPrototype:prototype };
+    assert.equal(classify(input, { returnType:'int', returnBits:'32' }).partial, true);
+    assert.deepEqual(classify(input, { returnType:'int', returnBits:32 }), { reg:'rax', bits:32 });
+  }
+});
