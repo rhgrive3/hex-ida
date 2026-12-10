@@ -183,10 +183,14 @@ int main() {
     decompile_check(w_str_b0, "reject_q_load_1b_store_b0", false);
 
     // A proven Q candidate uses the FP/SIMD bank, not an integer register pair.
-    const uint32_t w_call_q0[] = {kLdrQ0_X0, 0x94000040u, kRet};
+    // Consume the GP return explicitly so the return bank is unambiguous; bare
+    // `ldr q0, [x0]; bl; ret` must fail closed as return-bank-ambiguous (PR #10016).
+    const uint32_t w_call_q0[] = {kLdrQ0_X0, 0x94000040u, 0x91000400u /* add x0, x0, #1 */, kRet};
     decompile_check(w_call_q0, "q_load_vector_call", true, "hex_vec128_t");
+    const uint32_t w_call_q0_ambig[] = {kLdrQ0_X0, 0x94000040u, kRet};
+    decompile_check(w_call_q0_ambig, "reject_q_load_vector_call_ret_ambig", false);
   }
 
-  std::printf("test_arm64_neon_fp_struct_ldst_native: all 15 tests passed\n");
+  std::printf("test_arm64_neon_fp_struct_ldst_native: all 16 tests passed\n");
   return 0;
 }

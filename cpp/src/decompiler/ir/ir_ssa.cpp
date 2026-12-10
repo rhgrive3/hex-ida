@@ -8601,16 +8601,19 @@ static bool has_provably_nonreturn_clobber_arm(const SsaFunction& fn,
     const IrInst& ins = fn.insts[id];
     if (ins.op == OP_CALL_CLOBBER) {
       if ((ins.call_arg_flags & IR_CALL_CLOBBER_RET_VAL) != 0u) continue;
-      // Known non-inferred prototype on the clobbering call: every actual return
-      // register carries IR_CALL_CLOBBER_RET_VAL, so any other clobbered reg is
-      // provably scratch, never a return value.
+      // Known non-inferred return prototype on the clobbering call: every actual
+      // return register carries IR_CALL_CLOBBER_RET_VAL, so any other clobbered
+      // reg is provably scratch. Require ret_proto_known (not mere proto_known,
+      // which can be set by an args-only prototype without return metadata;
+      // PR #10016 review 0b527814-23fb-4eb8-bc3f-2a8b478060d6, regression
+      // test_trailing_nonreturn_clobber_phi_trimming case 4).
       if (fn.call_arg_roots_v2 && ins.src0 < ni) {
         const IrInst& ci = fn.insts[ins.src0];
         if (!ci.dead && (ci.op == OP_CALL || ci.op == OP_ICALL)) {
           SsaBuildOptions::SsaCallArgRootInfo info{};
           const uint64_t target = (ci.op == OP_CALL) ? ci.imm : 0ULL;
           if (fn.call_arg_roots_v2(fn.call_arg_roots_user, ins.src0, target, &info) &&
-              info.proto_known && !info.proto_inferred) {
+              info.ret_proto_known && !info.proto_inferred) {
             return true;
           }
         }

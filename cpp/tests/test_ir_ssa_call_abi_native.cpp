@@ -2367,6 +2367,52 @@ static void test_trailing_nonreturn_clobber_phi_trimming() {
     CHECK(b.fn.insts[call_b].call_arg_cnt == 3u);
     CHECK(b.fn.call_args[b.fn.insts[call_b].call_arg_off + 1u] == kNoVal);  // v0 stays kNoVal!
   }
+
+  // 4. Negative (PR #10016 review 0b527814-23fb-4eb8-bc3f-2a8b478060d6):
+  //    An args-only prototype (proto_known=true, ret_proto_known=false) does NOT
+  //    set IR_CALL_CLOBBER_RET_VAL on v0. A PHI joining a local double with that
+  //    call's v0 MUST NOT be trimmed as a provably non-return clobber.
+  {
+    const uint32_t prog[] = {
+        0x34000080u,        // 0: cbz w0, +4 (-> 4: else_blk)
+        0x1E6E1000u,        // 1: fmov d0, #1.0
+        0x52800020u,        // 2: mov w0, #1
+        0x14000003u,        // 3: b +3 (-> 6: merge)
+        enc_bl(16),         // 4: else_blk: bl args_only_proto_fn (target = kBase + 8*4)
+        0x52800040u,        // 5: mov w0, #2 (x0 is overwritten; call_a's x0 unused)
+        enc_bl(32),         // 6: merge: bl unknown_sink (target = kBase + 14*4)
+        enc_ret(),          // 7: ret
+    };
+    const uint64_t kArgsOnlyTarget = kBase + 4u * 4u + 16u * 4u;
+    auto roots_v2 = [](void* user, uint32_t /*call_inst_id*/, uint64_t target,
+                       SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      const uint64_t expected = *static_cast<const uint64_t*>(user);
+      if (target != expected || !out) return false;
+      out->proto_known = true;
+      out->ret_proto_known = false;
+      out->proto_inferred = false;
+      out->reg_mask = 1ULL;  // x0 arg only; return type unknown!
+      out->ret_reg_mask = 0ULL;
+      return true;
+    };
+    Built b{};
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = roots_v2;
+    opts.call_arg_roots_user = const_cast<uint64_t*>(&kArgsOnlyTarget);
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, 8u, kBase, &opts, &b.fn) == HEX_OK);
+    uint32_t call_b = kNoVal;
+    for (uint32_t i = 0u; i < b.fn.num_insts; ++i) {
+      if (!b.fn.insts[i].dead && b.fn.insts[i].op == OP_CALL && b.fn.insts[i].pc == kBase + 6u * 4u) {
+        call_b = i;
+      }
+    }
+    CHECK(call_b != kNoVal);
+    // call_b MUST retain 2 args (x0 and the ambiguous v0 PHI, NOT trim v0 away!).
+    CHECK(b.fn.insts[call_b].call_arg_cnt == 2u);
+  }
 }
 
 // A saved register whose entry value is also read (Swift x20 context) is not a
@@ -6161,16 +6207,16 @@ static void test_pr10016_c1_recovery_and_soundness_controls() {
   }
 
   // Positive Control (AAPCS64 & DARWIN_ARM64): zero-initialized local slot
-  // reloaded after the call is proven caller-local on both ABIs and decompiles E2E.
+  // reloaded in full after a non-escaping call is proven caller-local on both ABIs.
   {
     const uint32_t prog[] = {
         enc_sub_sp(32u),                    // 0: sub sp, sp, #32
         enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
         enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
         enc_str_x_sp(31u, 0u),              // 3: str xzr, [sp, #0]
-        enc_add_x_sp(0u, 0u),               // 4: mov x0, sp
-        enc_bl(64),                         // 5: bl init_local
-        enc_ldr_x_sp(0u, 0u),               // 6: ldr x0, [sp, #0] (reloaded!)
+        enc_movz(0u, 1u),                   // 4: mov x0, #1 (no SP pointer escape!)
+        enc_bl(64),                         // 5: bl helper
+        enc_ldr_x_sp(0u, 0u),               // 6: ldr x0, [sp, #0] (full-slot reload!)
         enc_ldp_x_off(29u, 30u, 31u, 16),   // 7: ldp x29, x30, [sp, #16]
         enc_add_sp(32u),                    // 8: add sp, sp, #32
         enc_ret(),                          // 9: ret
@@ -6193,6 +6239,33 @@ static void test_pr10016_c1_recovery_and_soundness_controls() {
       in.abi_variant = variant;
       IrV2Result res{};
       CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    }
+  }
+
+  // Negative Control (PR #10016 review 047a99d6-40d7-48e4-b923-00bb77e62b51):
+  // `[sp] = 99; x0 = sp; bl target; ldr x0, [sp]` with <7 explicitly written GP
+  // args MUST fail closed on BOTH DARWIN_ARM64 (anonymous vararg at [sp, #0]
+  // aliased by x0) and AAPCS64 (forwarded incoming x1..x7 fill the GP bank so
+  // [sp, #0] is stacked arg 9 aliased by x0).
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_movz(9u, 99u),                  // 3: mov x9, #99
+        enc_str_x_sp(9u, 0u),               // 4: str x9, [sp, #0]
+        enc_add_x_sp(0u, 0u),               // 5: mov x0, sp (aliases [sp, #0]!)
+        enc_bl(64),                         // 6: bl variadic_or_forwarded_target
+        enc_ldr_x_sp(0u, 0u),               // 7: ldr x0, [sp, #0]
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 8: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 9: add sp, sp, #32
+        enc_ret(),                          // 10: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
     }
   }
 
@@ -6793,6 +6866,58 @@ static void test_self_recursive_stack_args_proof() {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
     CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Negative 3 (PR #10016 review 20e0efb8 / Devin BUG_0003, MUST FAIL CLOSED):
+  // `ld2 {v16.2d, v17.2d}, [x10]` with x10 = entry_sp - 16 accesses 32 bytes
+  // [entry_sp - 16, entry_sp + 16), straddling entry_sp into caller stack args!
+  // Single-register mem_bytes (16) would falsely see hi == 0 <= 0.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_add_x_sp(10u, 16u),             // 3: add x10, sp, #16 (entry_sp - 16!)
+        0x4C408D50u,                        // 4: ld2 {v16.2d, v17.2d}, [x10] (reads [-16, +16)!)
+        0x4E183E08u,                        // 5: umov x8, v16.d[1] (reads upper lane from entry_sp!)
+        0xB40000A0u,                        // 6: cbz x0, +20 (-> 11)
+        enc_str_x_sp(8u, 0u),               // 7: str x8, [sp, #0]
+        0xD1000400u,                        // 8: sub x0, x0, #1
+        enc_bl(-9),                         // 9: bl self
+        0x8B080000u,                        // 10: add x0, x0, x8
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 11: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 12: add sp, sp, #32
+        enc_ret(),                          // 13: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+  // Positive control for LD2 strictly within frame: `sub sp, #64; add x10, sp, #16`
+  // -> x10 = entry_sp - 48, 32-byte span [-48, -16) <= 0.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 1: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 2: add x29, sp, #48
+        enc_add_x_sp(10u, 16u),             // 3: add x10, sp, #16 (entry_sp - 48)
+        0x4C408D50u,                        // 4: ld2 {v16.2d, v17.2d}, [x10] ([-48, -16))
+        0x4E183E08u,                        // 5: umov x8, v16.d[1]
+        0xB40000A0u,                        // 6: cbz x0, +20 (-> 11)
+        enc_str_x_sp(8u, 0u),               // 7: str x8, [sp, #0]
+        0xD1000400u,                        // 8: sub x0, x0, #1
+        enc_bl(-9),                         // 9: bl self
+        0x8B080000u,                        // 10: add x0, x0, x8
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 11: ldp x29, x30, [sp, #48]
+        enc_add_sp(64u),                    // 12: add sp, sp, #64
+        enc_ret(),                          // 13: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    }
   }
 }
 

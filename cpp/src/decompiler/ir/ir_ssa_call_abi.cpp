@@ -1156,25 +1156,22 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       call.op != OP_TAILCALL && scratch.can_reach_return &&
       call.block < fn.num_blocks && scratch.can_reach_return[call.block] == 0u;
 
-  // PR #10016 review 4849534573 (HeyDeer) residual per-slot guard:
-  // When all 8 GP argument registers x0..x7 are explicitly populated (bank-full
-  // call) AND one passes an SP-derived pointer (e.g. x0 = sp aliasing stacked
-  // arg 9 at [sp, #0]), a callee may consume arg 9 then overwrite [sp, #0] via
-  // x0; a post-call reload then observes the callee's output, NOT proof of
-  // caller-locality. Standard out-param idioms (`id err = nil; f(&err); return err;`,
-  // fewer than 8 explicit GP args) remain eligible for full-slot (L-after) proof.
-  bool call_escapes_sp_arg_full_bank = false;
-  {
-    bool sp_esc = false;
-    uint32_t written_gp = 0u;
-    for (uint32_t r = 0u; r < 8u; ++r) {
-      const uint32_t gv = snap->gp[r];
-      if (gv == kNoVal || gv >= ni) continue;
-      if (scratch.sp_table.is_derived(gv)) sp_esc = true;
-      const IrInst& gi = fn.insts[gv];
-      if (gi.op != OP_PARAM && gi.op != OP_CALL_CLOBBER) ++written_gp;
+  // PR #10016 review 4849534573 & 047a99d6-40d7-48e4-b923-00bb77e62b51 (HeyDeer):
+  // When any GP argument (x0..x7, or x8 sret) passes an SP-derived pointer to an
+  // unprototyped call that can still take stack arguments (either Darwin anonymous
+  // varargs regardless of GP register count, or AAPCS64 bank overflow including
+  // forwarded incoming x1..x7), the callee may consume a stack arg at [sp, #0..]
+  // and overwrite the same slot through that pointer; a post-call reload then
+  // observes the callee's output, NOT proof of caller-locality. Never gate this
+  // guard on explicit written GP count. Regression: test_ir_ssa_call_abi_native.cpp.
+  bool call_escapes_sp_arg = false;
+  for (uint32_t r = 0u; r < 9u && r < kCallSnapGpRegs; ++r) {
+    const uint32_t gv = snap->gp[r];
+    if (gv == kNoVal || gv >= ni) continue;
+    if (scratch.sp_table.is_derived(gv)) {
+      call_escapes_sp_arg = true;
+      break;
     }
-    call_escapes_sp_arg_full_bank = sp_esc && (written_gp >= 7u);
   }
 
   const uint32_t st = scratch.ms.next_stamp();
@@ -1268,7 +1265,7 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                   if (scratch.work) ++scratch.work->reload_candidates;
                   if (rd.hi <= entry_lo || rd.lo >= entry_hi) return false;
                   if (!saved_value) {
-                    if (call_escapes_sp_arg_full_bank) return false;
+                    if (call_escapes_sp_arg) return false;
                     if (rd.lo > entry_lo || rd.hi < entry_hi) return false;
                   }
                   // A saved value needs an exact restore-shaped reload of the
@@ -2062,7 +2059,50 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             break;
           }
         }
-        const uint32_t mbytes = ins.mem_bytes ? static_cast<uint32_t>(ins.mem_bytes) : 16u;
+        // Compute the full architectural byte extent accessed from ins.src0.
+        // PR #10016 review 20e0efb8-89c6-481b-9d92-f04b72088578 (HeyDeer) and
+        // BUG_0003 (Devin): NEON multi-register interleaved struct loads/stores
+        // (IR_NEON_LD_STRUCT_LANE / IR_NEON_ST_STRUCT_REG) store 1-register size
+        // in mem_bytes, while the actual contiguous span is (nregs * reg_bytes)
+        // encoded in imm (k = (imm >> 16) & 0xFF, reg_bytes = (imm & 1) ? 16 : 8).
+        // Fail closed whenever the byte extent cannot be proved.
+        // Regression: test_self_recursive_stack_args_proof (LD2 straddling entry_sp).
+        uint32_t mbytes = 0u;
+        if (ins.op == OP_NEON_INTRINSIC) {
+          if (ins.subop == IR_NEON_LD_STRUCT_LANE || ins.subop == IR_NEON_ST_STRUCT_REG) {
+            const uint32_t nregs = static_cast<uint32_t>((ins.imm >> 16u) & 0xFFu);
+            const uint32_t reg_bytes = (ins.imm & 1ULL) != 0ULL ? 16u : 8u;
+            if (nregs < 1u || nregs > 4u) {
+              self_reads_no_caller_stack_args = false;
+              break;
+            }
+            mbytes = nregs * reg_bytes;
+          } else if (ins.subop == IR_NEON_LD_LANE || ins.subop == IR_NEON_ST_LANE) {
+            const uint32_t elog = static_cast<uint32_t>((ins.imm >> 8u) & 0xFFu);
+            if (elog > 3u) {
+              self_reads_no_caller_stack_args = false;
+              break;
+            }
+            mbytes = 1u << elog;
+          } else if (ins.subop == IR_NEON_LD1R) {
+            const uint32_t elog = static_cast<uint32_t>(ins.imm & 0xFu);
+            if (elog > 3u) {
+              self_reads_no_caller_stack_args = false;
+              break;
+            }
+            mbytes = 1u << elog;
+          } else {
+            // Unknown NEON memory subop (e.g. 0xFD / 0xFE): fail closed.
+            self_reads_no_caller_stack_args = false;
+            break;
+          }
+        } else {
+          if (ins.mem_bytes == 0u) {
+            self_reads_no_caller_stack_args = false;
+            break;
+          }
+          mbytes = static_cast<uint32_t>(ins.mem_bytes);
+        }
         int64_t hi = 0LL;
         if (__builtin_add_overflow(lo, static_cast<int64_t>(mbytes), &hi) || hi > 0LL) {
           self_reads_no_caller_stack_args = false;
