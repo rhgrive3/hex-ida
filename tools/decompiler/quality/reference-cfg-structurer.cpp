@@ -72,6 +72,35 @@ StructurerResult structure_cfg(CAstBuilder& b, const StructurerCfg& cfg,
         if (!branch || !out.push_back(branch)) return fail;
         break;
       }
+      case TERM_SWITCH: {
+        // #10024: emit a single selector evaluation and explicit transfers,
+        // including the default and multiple labels sharing a destination.
+        // The diagnostic reference must not drop reachable switch arms.
+        if (!blk.cond || (blk.switch_target_count && !blk.switch_targets)) return fail;
+        hex::Vec<CSwitchCase> cases(&arena);
+        for (uint32_t k = 0; k < blk.switch_target_count; ++k) {
+          const auto& target = blk.switch_targets[k];
+          CSwitchCase c{};
+          c.values = b.alloc_zero<int64_t>(1u);
+          if (!c.values) return fail;
+          c.values[0] = target.value;
+          c.value_count = 1u;
+          c.body = transfer(target.target_block);
+          c.source_addr = pc;
+          c.source_block = blk.id;
+          if (!c.body || !cases.push_back(c)) return fail;
+        }
+        CSwitchCase fallback{};
+        fallback.is_default = 1u;
+        fallback.body = transfer(blk.switch_default);
+        fallback.source_addr = pc;
+        fallback.source_block = blk.id;
+        if (!fallback.body || !cases.push_back(fallback)) return fail;
+        CStmt* sw = b.make_switch(blk.cond, cases.data(),
+                                  static_cast<uint32_t>(cases.size()), pc, blk.id);
+        if (!sw || !out.push_back(sw)) return fail;
+        break;
+      }
       case TERM_RET:
         if (!ends_in_return(last)) {
           CStmt* ret = b.make_return(blk.ret_expr, pc, blk.id);

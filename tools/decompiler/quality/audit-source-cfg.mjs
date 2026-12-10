@@ -4,6 +4,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {compileNativeRunner,runNativeCorpus,checkClangSyntaxC} from './measure.mjs';
+import {pathToFileURL} from 'node:url';
+
+// Preserve original corpus IDs before filtering; a filtered array's index
+// is not the original function's identity (#10024).
+export function selectChangedFunctions(functions,a,b){
+  return functions.map((fn,i)=>({...fn,idx:fn.idx??i})).filter(fn=>{
+    const id=fn.idx,x=a.get(id),y=b.get(id);
+    if(!x||!y)throw Error('corpus evidence ID mismatch');
+    return x.status!==y.status||x.tier!==y.tier||x.textSha256!==y.textSha256||JSON.stringify(x.clang)!==JSON.stringify(y.clang);
+  });
+}
+
+function main(){
 const [worktree,reportDir,corpusPath]=process.argv.slice(2);
 if(!worktree||!reportDir||!corpusPath)throw Error('reference worktree, report directory and corpus required');
 const read=p=>JSON.parse(fs.readFileSync(p,'utf8'));
@@ -28,11 +41,7 @@ function validate(report,outputs){
 }
 const a=validate(base,old),b=validate(head,cur);
 if([...a.keys()].some(k=>!b.has(k)))throw Error('baseline/head function ID mismatch');
-const selected=corpus.functions.filter((fn,i)=>{
-  const id=fn.idx??i,x=a.get(id),y=b.get(id);
-  if(!x||!y)throw Error('corpus evidence ID mismatch');
-  return x.status!==y.status||x.tier!==y.tier||x.textSha256!==y.textSha256||JSON.stringify(x.clang)!==JSON.stringify(y.clang);
-});
+const selected=selectChangedFunctions(corpus.functions,a,b);
 if(!selected.length)throw Error('no changed successful functions');
 const source=path.join(worktree,'cpp/src/decompiler/ir/ir_structurer.cpp');
 fs.copyFileSync(new URL('./reference-cfg-structurer.cpp',import.meta.url),source);
@@ -52,3 +61,6 @@ fs.writeFileSync(path.join(reportDir,'source-cfg-reference.json'),JSON.stringify
   referenceSourceSha256:sha(fs.readFileSync(source)),functions:results
 })+'\n');
 console.log('Independent CFG reference generated for '+selected.length+' changed functions');
+}
+
+if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href)main();

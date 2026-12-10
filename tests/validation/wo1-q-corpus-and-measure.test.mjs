@@ -29,7 +29,22 @@ import {
   verifyTotalBytesDeduplication,
 } from '../../tools/decompiler/quality/measure.mjs';
 
+import { selectChangedFunctions } from '../../tools/decompiler/quality/audit-source-cfg.mjs';
+
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+
+test('WO1-Q: source CFG selection preserves original implicit and explicit corpus IDs', () => {
+  const functions = [{name:'same'}, {name:'implicit'}, {idx:42,name:'explicit'}, {name:'unchanged'}];
+  const stable = {status:0,tier:1,textSha256:'old',clang:{ok:true}};
+  const changed = {...stable,textSha256:'new'};
+  const base = new Map([0,1,42,3].map(idx=>[idx,stable]));
+  const head = new Map(base);
+  head.set(1,changed);
+  head.set(42,changed);
+  assert.deepEqual(selectChangedFunctions(functions,base,head).map(fn=>fn.idx),[1,42]);
+  assert.equal(functions[1].idx,undefined);
+  assert.throws(()=>selectChangedFunctions(functions,new Map(),head),/corpus evidence ID mismatch/);
+});
 
 function encodeUleb128(value) {
   const bytes = [];
