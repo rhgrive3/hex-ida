@@ -758,6 +758,13 @@ static inline bool is_associative_same_binary_op(const CExpr* parent, const CExp
   switch (static_cast<CBinaryOp>(parent->op)) {
     case CBIN_ADD:
     case CBIN_MUL:
+      // Guard HEX-AUD-001 (regression: test_ir_c_semantics_native aud001_fadd/fmul):
+      // IEEE-754 float/double + and * are NOT associative. Dropping right-child
+      // parens turns 1.0f + (1e20f + -1e20f) [expected 1.0f] into 0.0f.
+      if (parent->type.kind == CTYPE_FLOAT || child->type.kind == CTYPE_FLOAT) {
+        return false;
+      }
+      return true;
     case CBIN_BIT_AND:
     case CBIN_BIT_XOR:
     case CBIN_BIT_OR:
@@ -1017,7 +1024,7 @@ class CPrinter {
             "        else if (op == 8u) r = (imm < esize) ? (ua >> imm) : 0ULL;\n"
             "        else if (op == 9u) {\n"
             "            if (imm >= esize) r = (sa < 0) ? mask : 0ULL;\n"
-            "            else r = (sa < 0) ? ((~((~ua) >> imm)) & mask) : (ua >> imm);\n"
+            "            else r = (sa < 0) ? ((ua >> imm) | (mask & ~(mask >> imm))) : (ua >> imm);\n"
             "        }\n"
             "        out |= ((unsigned __int128)r) << sh;\n"
             "    }\n"
@@ -1098,8 +1105,8 @@ class CPrinter {
             "            else if (op == 6u) { fr = fa * fb; __builtin_memcpy(&ur, &fr, 4); }\n"
             "            else if (op == 7u) { fr = fa - fb; __builtin_memcpy(&ur, &fr, 4); }\n"
             "            else if (op == 8u) { fr = fa / fb; __builtin_memcpy(&ur, &fr, 4); }\n"
-            "            else if (op == 9u) { if (fa != fa) ur = ua; else if (fb != fb) ur = ub; else if (fa == 0.0f && fb == 0.0f) ur = (ua & 0x80000000u) == 0 ? ua : ub; else { fr = fa > fb ? fa : fb; __builtin_memcpy(&ur, &fr, 4); } }\n"
-            "            else if (op == 10u) { if (fa != fa) ur = ua; else if (fb != fb) ur = ub; else if (fa == 0.0f && fb == 0.0f) ur = (ua & 0x80000000u) != 0 ? ua : ub; else { fr = fa < fb ? fa : fb; __builtin_memcpy(&ur, &fr, 4); } }\n"
+            "            else if (op == 9u) { if ((ua & 0x7FFFFFFFu) > 0x7F800000u && (ua & 0x00400000u) == 0u) ur = ua | 0x00400000u; else if ((ub & 0x7FFFFFFFu) > 0x7F800000u && (ub & 0x00400000u) == 0u) ur = ub | 0x00400000u; else if ((ua & 0x7FFFFFFFu) > 0x7F800000u) ur = ua; else if ((ub & 0x7FFFFFFFu) > 0x7F800000u) ur = ub; else if (fa == 0.0f && fb == 0.0f) ur = (ua & 0x80000000u) == 0 ? ua : ub; else { fr = fa > fb ? fa : fb; __builtin_memcpy(&ur, &fr, 4); } }\n"
+            "            else if (op == 10u) { if ((ua & 0x7FFFFFFFu) > 0x7F800000u && (ua & 0x00400000u) == 0u) ur = ua | 0x00400000u; else if ((ub & 0x7FFFFFFFu) > 0x7F800000u && (ub & 0x00400000u) == 0u) ur = ub | 0x00400000u; else if ((ua & 0x7FFFFFFFu) > 0x7F800000u) ur = ua; else if ((ub & 0x7FFFFFFFu) > 0x7F800000u) ur = ub; else if (fa == 0.0f && fb == 0.0f) ur = (ua & 0x80000000u) != 0 ? ua : ub; else { fr = fa < fb ? fa : fb; __builtin_memcpy(&ur, &fr, 4); } }\n"
             "            else if (op == 11u) { fr = __builtin_fmaxf(fa, fb); __builtin_memcpy(&ur, &fr, 4); }\n"
             "            else if (op == 12u) { fr = __builtin_fminf(fa, fb); __builtin_memcpy(&ur, &fr, 4); }\n"
             "            else if (op == 13u) ur = (fa == fb) ? 0xFFFFFFFFu : 0u;\n"
@@ -1118,8 +1125,8 @@ class CPrinter {
             "            else if (op == 6u) { fr = fa * fb; __builtin_memcpy(&ur, &fr, 8); }\n"
             "            else if (op == 7u) { fr = fa - fb; __builtin_memcpy(&ur, &fr, 8); }\n"
             "            else if (op == 8u) { fr = fa / fb; __builtin_memcpy(&ur, &fr, 8); }\n"
-            "            else if (op == 9u) { if (fa != fa) ur = ua; else if (fb != fb) ur = ub; else if (fa == 0.0 && fb == 0.0) ur = (ua & 0x8000000000000000ULL) == 0 ? ua : ub; else { fr = fa > fb ? fa : fb; __builtin_memcpy(&ur, &fr, 8); } }\n"
-            "            else if (op == 10u) { if (fa != fa) ur = ua; else if (fb != fb) ur = ub; else if (fa == 0.0 && fb == 0.0) ur = (ua & 0x8000000000000000ULL) != 0 ? ua : ub; else { fr = fa < fb ? fa : fb; __builtin_memcpy(&ur, &fr, 8); } }\n"
+            "            else if (op == 9u) { if ((ua & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL && (ua & 0x0008000000000000ULL) == 0ULL) ur = ua | 0x0008000000000000ULL; else if ((ub & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL && (ub & 0x0008000000000000ULL) == 0ULL) ur = ub | 0x0008000000000000ULL; else if ((ua & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) ur = ua; else if ((ub & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) ur = ub; else if (fa == 0.0 && fb == 0.0) ur = (ua & 0x8000000000000000ULL) == 0 ? ua : ub; else { fr = fa > fb ? fa : fb; __builtin_memcpy(&ur, &fr, 8); } }\n"
+            "            else if (op == 10u) { if ((ua & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL && (ua & 0x0008000000000000ULL) == 0ULL) ur = ua | 0x0008000000000000ULL; else if ((ub & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL && (ub & 0x0008000000000000ULL) == 0ULL) ur = ub | 0x0008000000000000ULL; else if ((ua & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) ur = ua; else if ((ub & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) ur = ub; else if (fa == 0.0 && fb == 0.0) ur = (ua & 0x8000000000000000ULL) != 0 ? ua : ub; else { fr = fa < fb ? fa : fb; __builtin_memcpy(&ur, &fr, 8); } }\n"
             "            else if (op == 11u) { fr = __builtin_fmax(fa, fb); __builtin_memcpy(&ur, &fr, 8); }\n"
             "            else if (op == 12u) { fr = __builtin_fmin(fa, fb); __builtin_memcpy(&ur, &fr, 8); }\n"
             "            else if (op == 13u) ur = (fa == fb) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
@@ -1175,8 +1182,8 @@ class CPrinter {
             "            else if (op == 2u) { fr = __builtin_sqrtf(fa); __builtin_memcpy(&ur, &fr, 4); }\n"
             "            else if (op == 3u) { fr = (float)(int32_t)ua; __builtin_memcpy(&ur, &fr, 4); }\n"
             "            else if (op == 4u) { fr = (float)ua; __builtin_memcpy(&ur, &fr, 4); }\n"
-            "            else if (op == 5u) ur = (uint32_t)__hex_a64_fp_to_int((double)fa, 32u, 1u, 3u);\n"
-            "            else if (op == 6u) ur = (uint32_t)__hex_a64_fp_to_int((double)fa, 32u, 0u, 3u);\n"
+            "            else if (op == 5u) ur = (uint32_t)__hex_a64_fp_to_int((double)fa, 32u, 1u, 0u);\n"
+            "            else if (op == 6u) ur = (uint32_t)__hex_a64_fp_to_int((double)fa, 32u, 0u, 0u);\n"
             "            else if (op == 11u) ur = (fa == 0.0f) ? 0xFFFFFFFFu : 0u;\n"
             "            else if (op == 12u) ur = (fa > 0.0f) ? 0xFFFFFFFFu : 0u;\n"
             "            else if (op == 13u) ur = (fa >= 0.0f) ? 0xFFFFFFFFu : 0u;\n"
@@ -1191,8 +1198,8 @@ class CPrinter {
             "            else if (op == 2u) { fr = __builtin_sqrt(fa); __builtin_memcpy(&ur, &fr, 8); }\n"
             "            else if (op == 3u) { fr = (double)(int64_t)ua; __builtin_memcpy(&ur, &fr, 8); }\n"
             "            else if (op == 4u) { fr = (double)ua; __builtin_memcpy(&ur, &fr, 8); }\n"
-            "            else if (op == 5u) ur = __hex_a64_fp_to_int(fa, 64u, 1u, 3u);\n"
-            "            else if (op == 6u) ur = __hex_a64_fp_to_int(fa, 64u, 0u, 3u);\n"
+            "            else if (op == 5u) ur = __hex_a64_fp_to_int(fa, 64u, 1u, 0u);\n"
+            "            else if (op == 6u) ur = __hex_a64_fp_to_int(fa, 64u, 0u, 0u);\n"
             "            else if (op == 11u) ur = (fa == 0.0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
             "            else if (op == 12u) ur = (fa > 0.0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
             "            else if (op == 13u) ur = (fa >= 0.0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n"
@@ -1291,7 +1298,7 @@ class CPrinter {
             "            out = (out & ~mask) | (((tbl >> ((k - base) * 8u)) & (unsigned __int128)0xFFu) << (i * 8u));\n"
             "        }\n"
             "    }\n"
-            "    return out;\n"
+            "    return (w == 64u) ? (out & (unsigned __int128)0xFFFFFFFFFFFFFFFFULL) : out;\n"
             "}\n"
             "#endif\n");
       }

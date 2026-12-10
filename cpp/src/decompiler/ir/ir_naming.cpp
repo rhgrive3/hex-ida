@@ -138,6 +138,10 @@ static const char* kReservedKeywords[] = {
     "uint8", "uint16", "uint32", "uint64",
 };
 
+static inline bool is_v_digit_name(const char* s, uint32_t len) {
+  return s && len >= 2u && s[0] == 'v' && s[1] >= '0' && s[1] <= '9';
+}
+
 static bool is_name_used_in_scope(
     const IrNameTable& table, const char* cand, uint32_t cand_len) {
   if (table.func_name_len > 0u && str_eq(table.func_name, table.func_name_len, cand, cand_len)) {
@@ -278,18 +282,38 @@ static uint32_t resolve_unique_ident(
 // Public API Implementations
 // =============================================================================
 
+// HEX-AUD-025: assign_ir_names stores parameters in [0, param_count) (<=64)
+// and locals in [param_count, var_count) in strictly ascending inst_idx order;
+// binary-search the local range to avoid O(V) per-lookup scans in ir_c_backend.
 const IrVarNameEntry* IrNameTable::find_var_by_inst(uint32_t inst_idx) const {
-  if (!vars) return nullptr;
-  for (uint32_t i = 0u; i < var_count; ++i) {
+  if (!vars || var_count == 0u) return nullptr;
+  const uint32_t p_end = (param_count <= var_count) ? param_count : var_count;
+  for (uint32_t i = 0u; i < p_end; ++i) {
     if (vars[i].inst_idx == inst_idx) return &vars[i];
+  }
+  uint32_t lo = p_end;
+  uint32_t hi = var_count;
+  while (lo < hi) {
+    const uint32_t mid = lo + ((hi - lo) >> 1u);
+    const uint32_t mv = vars[mid].inst_idx;
+    if (mv == inst_idx) return &vars[mid];
+    if (mv < inst_idx) lo = mid + 1u;
+    else hi = mid;
   }
   return nullptr;
 }
 
+// HEX-AUD-025: calls[0..call_count) are populated in strictly ascending inst_idx order.
 const IrCallSymbolEntry* IrNameTable::find_call_by_inst(uint32_t inst_idx) const {
-  if (!calls) return nullptr;
-  for (uint32_t i = 0u; i < call_count; ++i) {
-    if (calls[i].inst_idx == inst_idx) return &calls[i];
+  if (!calls || call_count == 0u) return nullptr;
+  uint32_t lo = 0u;
+  uint32_t hi = call_count;
+  while (lo < hi) {
+    const uint32_t mid = lo + ((hi - lo) >> 1u);
+    const uint32_t mv = calls[mid].inst_idx;
+    if (mv == inst_idx) return &calls[mid];
+    if (mv < inst_idx) lo = mid + 1u;
+    else hi = mid;
   }
   return nullptr;
 }
@@ -438,6 +462,11 @@ void assign_ir_names(
   }
 
   // 3. Name parameters (a1..aN or swift_self/swift_error/swift_async).
+  // HEX-AUD-025: Track whether any non-default name starts with "v<digit>".
+  // When false, monotonically increasing default local names v1..vN cannot
+  // collide with reserved keywords, func_name, params, or earlier locals,
+  // avoiding the O(V^2) full-table scan in resolve_unique_ident.
+  bool any_v_digit_name = is_v_digit_name(out_table->func_name, out_table->func_name_len);
   uint32_t a_ordinal = 0u;
   for (uint32_t p = 0u; p < n_params; ++p) {
     if (!out_table->vars || out_table->var_count >= out_table->var_cap) break;
@@ -518,6 +547,9 @@ void assign_ir_names(
       entry.collision_resolved = 1u;
       out_table->collision_count++;
     }
+    if (is_v_digit_name(entry.final_name, entry.final_name_len)) {
+      any_v_digit_name = true;
+    }
 
     const uint32_t var_idx = out_table->var_count++;
     out_table->vars[var_idx] = entry;
@@ -559,12 +591,20 @@ void assign_ir_names(
       }
     }
 
-    bool collided = false;
-    entry.final_name_len = static_cast<uint16_t>(
-        resolve_unique_ident(*out_table, cand, cand_len, entry.final_name, kIrNameCap, &collided));
-    if (collided) {
-      entry.collision_resolved = 1u;
-      out_table->collision_count++;
+    if (!any_v_digit_name && !entry.renamed_by_user && !entry.named_by_til) {
+      entry.final_name_len = static_cast<uint16_t>(
+          copy_str(entry.final_name, kIrNameCap, entry.base_name, entry.base_name_len));
+    } else {
+      bool collided = false;
+      entry.final_name_len = static_cast<uint16_t>(
+          resolve_unique_ident(*out_table, cand, cand_len, entry.final_name, kIrNameCap, &collided));
+      if (collided) {
+        entry.collision_resolved = 1u;
+        out_table->collision_count++;
+      }
+      if (is_v_digit_name(entry.final_name, entry.final_name_len)) {
+        any_v_digit_name = true;
+      }
     }
 
     const uint32_t var_idx = out_table->var_count++;

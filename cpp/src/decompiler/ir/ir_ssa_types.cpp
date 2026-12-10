@@ -91,6 +91,24 @@ inline bool is_pointer_or_func(const IrType& t) {
   return is_pointer_like(t) || t.kind == TypeKind::FUNC;
 }
 
+// Architectural lower bound from a concrete GP producer, not a guessed type.
+inline uint8_t direct_gp_prod_width(const IrInst& arg) {
+  if (arg.reg_class != REG_CLASS_GP) return 0u;
+  switch (arg.op) {
+    case OP_PARAM:
+    case OP_PHI:
+    case OP_COPY:
+    case OP_CONST:
+      return 0u;
+    case OP_MEM_LOAD:
+    case OP_LOAD:
+    case OP_ATOMIC_LOAD:
+      return arg.mem_bytes ? static_cast<uint8_t>(arg.mem_bytes * 8u) : arg.width;
+    default:
+      return arg.width;
+  }
+}
+
 struct SsaSolverCtx {
   const SsaFunction* fn;
   TypeEnv* env;
@@ -103,6 +121,7 @@ struct SsaSolverCtx {
   IrTypeMap* out_map;
   uint32_t* type_ids;   // [value_count] on result_arena
   TypeSource* sources;  // [value_count] on result_arena
+  const uint32_t* gp_prod_width;  // [value_count] concrete/PHI width floors on scratch_arena
   uint32_t* hash_buckets;
   uint32_t hash_cap;
   bool oom;
@@ -336,6 +355,17 @@ struct SsaSolverCtx {
   bool constrain(uint32_t v, const IrType& cand_ty, TypeSource cand_src) {
     if (!valid_val(v) || oom) return false;
     if (cand_ty.is_unknown() || cand_src == TypeSource::NONE) return false;
+
+    // Normalize inferred PHI constraints before the first type is installed.
+    // Otherwise an equally ranked narrow seed cannot later be widened by
+    // constrain(). Explicit user/ABI/TIL evidence retains its original rank.
+    if (cand_src == TypeSource::INFERRED && fn->insts[v].op == OP_PHI &&
+        fn->insts[v].reg_class == REG_CLASS_GP && is_scalar_int(cand_ty) &&
+        cand_ty.bit_width < gp_prod_width[v]) {
+      IrType widened = cand_ty;
+      widened.bit_width = static_cast<uint16_t>(gp_prod_width[v]);
+      return constrain(v, widened, cand_src);
+    }
 
     const IrType cur_ty = type_at(v);
     TypeSource& cur_src = sources[v];
@@ -697,7 +727,35 @@ struct SsaSolverCtx {
       }
     }
 
+    // HEX-AUD-012: Compute minimum GP width required by any concrete value-producing
+    // incoming arm (e.g. 64-bit OP_ADD/OP_SUB/OP_MEM_LOAD) so a narrow sibling
+    // (e.g. 32-bit ldr w0) never truncates a 64-bit computed PHI web or its inputs.
+    // Untyped OP_PARAM arms without wider reads remain eligible for PHI narrowing
+    // per test_phi_join_and_bidirectional_propagation Case A.
+    // Failing input: aud012_diamond(arr, 0x100000000ULL, 0ULL, 5ULL) expected 0x100000005ULL,
+    // got 5ULL due to 32-bit truncation of add x0, x1, x3.
+    // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 2 aud012_diamond).
+    auto concrete_gp_prod_width = [&](uint32_t iv) -> uint8_t {
+      return static_cast<uint8_t>(gp_prod_width[iv]);
+    };
+
+    uint8_t min_gp_width = 0u;
+    if (phi.reg_class == REG_CLASS_GP) {
+      for (uint32_t k = 0u; k < cnt; ++k) {
+        const uint32_t iv = fn->phi_args[off + k].val;
+        if (!valid_val(iv) || iv == dst || is_const(iv)) continue;
+        const uint8_t pw = concrete_gp_prod_width(iv);
+        if (pw > min_gp_width) {
+          min_gp_width = pw;
+        }
+      }
+    }
+
     if (!joined_ty.is_unknown()) {
+      if (phi.reg_class == REG_CLASS_GP && is_scalar_int(joined_ty) &&
+          min_gp_width > 0u && joined_ty.bit_width < min_gp_width) {
+        joined_ty.bit_width = min_gp_width;
+      }
       constrain(dst, joined_ty, TypeSource::INFERRED);
     }
 
@@ -705,14 +763,19 @@ struct SsaSolverCtx {
       for (uint32_t k = 0u; k < cnt; ++k) {
         const uint32_t iv = fn->phi_args[off + k].val;
         if (!valid_val(iv) || iv == dst || is_const(iv)) continue;
-        // A narrow sibling of a PHI is not evidence for an entry register that
-        // other uses read at full width (e.g. an address base that returns
-        // unchanged next to a 32-bit counter): do not narrow that parameter.
         const IrInst& arg = fn->insts[iv];
-        if (arg.op == OP_PARAM && arg.reg_class == REG_CLASS_GP && is_scalar_int(type_at(dst)) &&
-            type_at(dst).bit_width < arg.width &&
-            value_read_wider(iv, type_at(dst).bit_width, true)) {
-          continue;
+        // A narrow sibling of a PHI is not evidence for an entry register that
+        // other uses read at full width, nor for a concrete wider GP producer
+        // (e.g. 64-bit OP_ADD).
+        if (arg.reg_class == REG_CLASS_GP && is_scalar_int(type_at(dst))) {
+          if (arg.op == OP_PARAM && type_at(dst).bit_width < arg.width &&
+              value_read_wider(iv, type_at(dst).bit_width, true)) {
+            continue;
+          }
+          const uint8_t pw = concrete_gp_prod_width(iv);
+          if (pw > 0u && type_at(dst).bit_width < pw) {
+            continue;
+          }
         }
         constrain(iv, type_at(dst), TypeSource::INFERRED);
       }
@@ -1396,6 +1459,39 @@ HexStatus propagate_ssa_types(
   ctx.wider_read_cache = use_deg;
   for (uint32_t v = 0u; v < value_count; ++v) use_deg[v] = 0u;
 
+  // Reuse the finished CSR cursor as a width-floor table. Seed direct
+  // producers, then propagate only through live GP PHI edges. The monotone
+  // maximum reaches a fixed point even for loop-carried PHI cycles; no
+  // recursion or additional arena allocation is needed. COPY and PARAM
+  // intentionally do not create evidence (a copy can be a narrower view).
+  ctx.gp_prod_width = cursor;
+  for (uint32_t v = 0u; v < value_count; ++v) {
+    cursor[v] = ctx.valid_val(v) ? direct_gp_prod_width(fn.insts[v]) : 0u;
+  }
+  for (uint32_t v = 0u; v < value_count; ++v) {
+    if (!ctx.valid_val(v)) continue;
+    const IrInst& phi = fn.insts[v];
+    if (phi.op != OP_PHI || phi.reg_class != REG_CLASS_GP ||
+        phi.phi_off > fn.num_phi_args || phi.phi_cnt > fn.num_phi_args - phi.phi_off) continue;
+    for (uint32_t k = 0u; k < phi.phi_cnt; ++k) {
+      const uint32_t iv = fn.phi_args[phi.phi_off + k].val;
+      if (ctx.valid_val(iv) && cursor[iv] > cursor[v]) cursor[v] = cursor[iv];
+    }
+    if (cursor[v] != 0u) ctx.enqueue(v);
+  }
+  uint32_t width_val = kNoVal;
+  while (ctx.pop(&width_val)) {
+    for (uint32_t j = ctx.use_off[width_val]; j < ctx.use_off[width_val + 1u]; ++j) {
+      const uint32_t u = ctx.use_ids[j];
+      const IrInst& phi = fn.insts[u];
+      if (phi.op == OP_PHI && phi.reg_class == REG_CLASS_GP &&
+          cursor[u] < cursor[width_val]) {
+        cursor[u] = cursor[width_val];
+        ctx.enqueue(u);
+      }
+    }
+  }
+
   // ==========================================================================
   // Phase 1: Deterministic seeding (same order as the Resident solver)
   // ==========================================================================
@@ -1706,6 +1802,62 @@ HexStatus propagate_ssa_types(
       if (env.abi_hints[h].is_return != 0u && !env.abi_hints[h].type.is_unknown()) {
         abi_rty = env.abi_hints[h].type;
         break;
+      }
+    }
+    // A deferred FP return can contain the unchanged input v0, but a live
+    // v0 used only by side effects must not inherit the declared result type.
+    // Establish actual return reachability before seeding the input.
+    if (fn.ret_is_fp && fn.ret_width == 0u) {
+      auto scalar_fp = [](const IrType& ty) -> bool {
+        return ty.ptr_depth == 0u &&
+            ((ty.kind == TypeKind::FLOAT && ty.bit_width == 32u) ||
+             (ty.kind == TypeKind::DOUBLE && ty.bit_width == 64u));
+      };
+      const bool use_user = scalar_fp(user_rty);
+      const bool use_abi = user_rty.is_unknown() && scalar_fp(abi_rty);
+      if (use_user || use_abi) {
+        for (uint32_t i = 0u; i < value_count; ++i) {
+          const IrInst& param = fn.insts[i];
+          if (param.dead || param.op != OP_PARAM || param.reg_class != REG_CLASS_VEC ||
+              param.imm != 0ULL || !ctx.valid_val(i) || !ctx.type_at(i).is_unknown()) continue;
+          bool returns_param = false;
+          for (uint32_t b = 0u; b < fn.num_blocks && !returns_param; ++b) {
+            if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+            uint32_t defs[128] = {fn.terms[b].val};
+            uint32_t count = 1u;
+            bool valid = true;
+            bool found = false;
+            for (uint32_t j = 0u; j < count && valid; ++j) {
+              const uint32_t id = defs[j];
+              if (id >= value_count) { valid = false; break; }
+              if (id == i) { found = true; continue; }
+              const IrInst& def = fn.insts[id];
+              if (def.op != OP_COPY && def.op != OP_PHI) continue;
+              if (def.op == OP_PHI &&
+                  (def.phi_off > fn.num_phi_args ||
+                   def.phi_cnt > fn.num_phi_args - def.phi_off)) {
+                valid = false;
+                break;
+              }
+              const uint32_t n = def.op == OP_PHI ? def.phi_cnt : 1u;
+              for (uint32_t k = 0u; k < n; ++k) {
+                const uint32_t incoming = def.op == OP_PHI
+                    ? fn.phi_args[def.phi_off + k].val : def.src0;
+                uint32_t seen = 0u;
+                while (seen < count && defs[seen] != incoming) ++seen;
+                if (seen != count) continue;
+                if (count == sizeof(defs) / sizeof(defs[0])) { valid = false; break; }
+                defs[count++] = incoming;
+              }
+            }
+            returns_param = valid && found;
+          }
+          if (!returns_param) continue;
+          if (ctx.constrain(i, use_user ? user_rty : abi_rty,
+                            use_user ? TypeSource::USER_CONTEXT : TypeSource::ABI)) {
+            ++ctx.stats.seeds_applied;
+          }
+        }
       }
     }
     const bool user_ok = !user_rty.is_unknown() && !is_float_like(user_rty) &&

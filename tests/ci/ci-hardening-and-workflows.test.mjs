@@ -209,7 +209,10 @@ test('quality CLI syntax oracle rejects non-Clang independently of generic CC', 
   assert.throws(()=>selectQualityClang({CC:'clang-18',HEX_QUALITY_CLANG:process.execPath}), /requires a Clang syntax oracle/);
   assert.throws(()=>selectQualityClang({HEX_QUALITY_CLANG:'/nonexistent/clang'}), /requires a Clang syntax oracle/);
   const yaml=fs.readFileSync(new URL('../../.github/workflows/decompiler-quality.yml',import.meta.url),'utf8');
-  assert.equal((yaml.match(/HEX_QUALITY_CLANG: clang-18/g)||[]).length,2);
+  const diagnosticStart=yaml.indexOf('- name: Verify changed functions against independent pre-structuring CFG');
+  assert.ok(diagnosticStart>=0);
+  assert.equal((yaml.slice(0,diagnosticStart).match(/HEX_QUALITY_CLANG: clang-18/g)||[]).length,2);
+  assert.equal((yaml.slice(diagnosticStart).match(/HEX_QUALITY_CLANG: clang-18/g)||[]).length,1);
 });
 
 test('production image consumers use immutable proof selection and keep host fallback', () => {
