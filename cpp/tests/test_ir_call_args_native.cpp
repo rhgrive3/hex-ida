@@ -785,11 +785,14 @@ static void test_unprototyped_args_preserve_aligned_register_hole() {
 
 // 14. A q-register memory copy may also be an argument. Width alone
 // is not evidence that the value should disappear from the call.
+// Set x0 = 0 before ret so the enclosing function's return bank is
+// unambiguously GP (orthogonal to NEG-C3-3 return-bank ambiguity).
 static void test_unprototyped_args_preserve_q_candidate() {
   const uint32_t prog[] = {
       0x3DC00000u,  // ldr q0, [x0]
       0x3D800020u,  // str q0, [x1]
       enc_bl(16),
+      enc_movz_x(0u, 0u),
       enc_ret(),
   };
   {
@@ -798,7 +801,7 @@ static void test_unprototyped_args_preserve_q_candidate() {
     SsaFunction fn{};
     SsaBuildOptions opts{};
     opts.preserve_unprototyped_call_args = true;
-    CHECK(build_and_optimize_arm64_ssa(arena, prog, 4u, kBase, &opts, &fn) == HEX_OK);
+    CHECK(build_and_optimize_arm64_ssa(arena, prog, 5u, kBase, &opts, &fn) == HEX_OK);
     const uint32_t id = call_at(fn, 2u);
     CHECK(id != kNoVal);
     const IrInst& c = fn.insts[id];
@@ -810,7 +813,7 @@ static void test_unprototyped_args_preserve_q_candidate() {
     }
     CHECK(kept);
   }
-  const IrV2Result res = decompile_words(prog, 4u, "qcopy_caller", HEX_OK);
+  const IrV2Result res = decompile_words(prog, 5u, "qcopy_caller", HEX_OK);
   CHECK(res.validate.ok);
   CHECK(res.text != nullptr && std::strstr(res.text, "hex_vec128_t") != nullptr);
 }

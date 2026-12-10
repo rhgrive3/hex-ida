@@ -58,9 +58,9 @@ void emit_cross_width_fmov(std::ostream& generated) {
   in.emit_stdint_header = true;
   IrV2Result res{};
   const auto status = decompile_arm64_ir_v2(oa, sa, in, &res);
-  if (status != HEX_OK || !res.validate.ok || !res.text || !res.text_len) {
-    std::fprintf(stderr, "cross-width FMOV failed: status=%d stage=%d\n",
-                 status, res.failed_stage);
+  if (status != HEX_OK || !res.validate.ok || res.loss_flags != 0u || !res.text || !res.text_len) {
+    std::fprintf(stderr, "cross-width FMOV failed: status=%d stage=%d loss=%u\n",
+                 status, res.failed_stage, res.loss_flags);
     std::abort();
   }
   generated.write(res.text, res.text_len) << '\n';

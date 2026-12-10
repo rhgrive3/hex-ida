@@ -8483,6 +8483,16 @@ HexStatus build_arm64_ssa(
             proven_forwarded_width = value.width;
           }
           if (fp_width != 0u && fp_width != value.width) {
+            // PR #10016 review thread 4838360673 residual edge case:
+            // When one RET computes a local scalar FP (e.g. fmov s0, #1.0; ret)
+            // and another RET forwards a proven conflicting-width FP call (bl fd; ret),
+            // mark ret_abi_ambiguous before residue cleanup can wipe both roots to void.
+            // Regression: cpp/tests/test_ir_decompile_native.cpp
+            // (test_split_forwarded_fp_return_widths local-vs-forwarded case).
+            if ((forwarded_fp || proven_forwarded_width != 0u) &&
+                eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::GP) {
+              out->ret_abi_ambiguous = true;
+            }
             consistent = false;
             break;
           }

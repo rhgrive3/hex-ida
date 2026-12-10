@@ -1576,6 +1576,48 @@ static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
     CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
+  // Review 4849534573 residual negative 1: 1-stack-arg variant where x0 = sp
+  // aliases [sp, #0] and caller reloads [sp, #0] after the call. Callee may
+  // consume arg 9 then overwrite [sp, #0] via x0, so must stay fail-closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_stp_x_off(29u, 30u, 31u, 16),
+        enc_add_x_sp(29u, 16u),
+        enc_movz(8u, 99u),
+        enc_str_x_sp(8u, 0u),
+        enc_add_x_sp(0u, 0u),
+        enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_bl(16),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 16),
+        enc_add_sp(32u), enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Review 4849534573 residual negative 2: partial 4-byte reload of an 8-byte
+  // stack store at [sp, #0] cannot prove the upper 4 bytes are not a stack arg.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_stp_x_off(29u, 30u, 31u, 16),
+        enc_add_x_sp(29u, 16u),
+        enc_movz(8u, 99u),
+        enc_str_x_sp(8u, 0u),
+        enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_bl(16),
+        0xB94003E0u,  // ldr w0, [sp, #0] (only 4 bytes of 8-byte store)
+        enc_ldp_x_off(29u, 30u, 31u, 16),
+        enc_add_sp(32u), enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
 }
 
 static void test_deep_unbounded_sp_and_memory_ssa() {
@@ -5945,10 +5987,10 @@ static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
 
 
 static void test_pr10016_aapcs64_reloaded_prefix_bound_and_controls() {
-  // Positive (AAPCS64): [sp, #0..7] is reloaded after a returning call while
-  // [sp, #8..15] is only read pre-call (Clang -O0 pattern, e.g. idx 607).
-  // Under AAPCS64 (NSAA=SP), a caller-owned slot at [sp, #0..7] proves no
-  // outgoing stack argument can occupy [sp, #8..15]; Darwin stays fail-closed.
+  // Review 4849534573 (commit 5e2791ae): a post-call reload at [sp, #0..7] does
+  // NOT establish a suffix boundary excluding [sp, #8..15], because AAPCS64
+  // permits callees to modify stacked parameter storage. Both AAPCS64 and Darwin
+  // stay fail-closed when an unexplained store at [sp, #8..15] reaches the call.
   {
     const uint32_t prog[] = {
         enc_sub_sp(32u),
@@ -5966,7 +6008,7 @@ static void test_pr10016_aapcs64_reloaded_prefix_bound_and_controls() {
     Built b_aapcs;
     build_unproto(b_aapcs, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
     CHECK(b_aapcs.table.count == 1u);
-    CHECK(!b_aapcs.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b_aapcs.table.sites[0].unprototyped_stack_args_unknown);
 
     Built b_darwin;
     build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);

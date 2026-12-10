@@ -308,7 +308,12 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (!ins.dead && ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
-      if ((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u &&
+      // Proven epilogue-restored prologue callee-saved spills (both elidable
+      // IR_MEM_CALLEE_SPILL and escape-retained IR_MEM_PROLOGUE_CALLEE_SAVE)
+      // pass the exact same full Memory SSA epilogue-restore proof in ir_ssa.cpp
+      // and establish the returning frame-record upper bound for outgoing stack args.
+      if (((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u ||
+           (ins.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) != 0u) &&
           out->sp_table.is_derived(ins.src0)) {
         ++frame_store_cnt;
       }
@@ -360,7 +365,8 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (!ins.dead && ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
-      if ((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u &&
+      if (((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u ||
+           (ins.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) != 0u) &&
           out->sp_table.is_derived(ins.src0)) {
         out->frame_record_stores[out->num_frame_record_stores++] = i;
       }
@@ -563,6 +569,9 @@ bool is_definitely_call_clobbered(const SsaFunction& fn, uint32_t val, MemSsaScr
 
 // A saved register's entry value is not necessarily a prologue-only spill:
 // it may be passed as an outgoing stack argument to an untyped call.
+// Note: IR_MEM_PROLOGUE_CALLEE_SAVE is intentionally NOT excluded here so that
+// non-returning cold calls remain fail-closed (test 7d); on returning calls it
+// participates in returning_frame_record_off via frame_record_stores.
 bool is_stack_store(const SpOffsetTable& sp_table, const IrInst& ins) {
   if (ins.op != OP_MEM_STORE || ins.dead ||
       (ins.mem_flags & (IR_MEM_FRAME_RECORD | IR_MEM_CALLEE_SPILL)) != 0u) {
@@ -1147,6 +1156,27 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       call.op != OP_TAILCALL && scratch.can_reach_return &&
       call.block < fn.num_blocks && scratch.can_reach_return[call.block] == 0u;
 
+  // PR #10016 review 4849534573 (HeyDeer) residual per-slot guard:
+  // When all 8 GP argument registers x0..x7 are explicitly populated (bank-full
+  // call) AND one passes an SP-derived pointer (e.g. x0 = sp aliasing stacked
+  // arg 9 at [sp, #0]), a callee may consume arg 9 then overwrite [sp, #0] via
+  // x0; a post-call reload then observes the callee's output, NOT proof of
+  // caller-locality. Standard out-param idioms (`id err = nil; f(&err); return err;`,
+  // fewer than 8 explicit GP args) remain eligible for full-slot (L-after) proof.
+  bool call_escapes_sp_arg_full_bank = false;
+  {
+    bool sp_esc = false;
+    uint32_t written_gp = 0u;
+    for (uint32_t r = 0u; r < 8u; ++r) {
+      const uint32_t gv = snap->gp[r];
+      if (gv == kNoVal || gv >= ni) continue;
+      if (scratch.sp_table.is_derived(gv)) sp_esc = true;
+      const IrInst& gi = fn.insts[gv];
+      if (gi.op != OP_PARAM && gi.op != OP_CALL_CLOBBER) ++written_gp;
+    }
+    call_escapes_sp_arg_full_bank = sp_esc && (written_gp >= 7u);
+  }
+
   const uint32_t st = scratch.ms.next_stamp();
   uint32_t np = 0u;
   scratch.ms.stamp[call.mem_token] = st;
@@ -1161,10 +1191,12 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
     if (v.op == OP_PARAM && v.reg_class == REG_CLASS_MEM) continue;
     // F-03: Under Darwin ARM64 / Swift, anonymous variadic arguments start at
     // [sp, #0..]. On a cold non-returning call, even a store marked
-    // IR_MEM_FRAME_RECORD or IR_MEM_CALLEE_SPILL that occupies [sp, #0..7] is
-    // live in memory and not restored on this path, so fail closed.
+    // IR_MEM_FRAME_RECORD, IR_MEM_CALLEE_SPILL, or IR_MEM_PROLOGUE_CALLEE_SAVE
+    // that occupies [sp, #0..7] is live in memory and not restored on this path,
+    // so fail closed.
     if (darwin_cold_noreturn && v.op == OP_MEM_STORE && !v.dead &&
-        (v.mem_flags & (IR_MEM_FRAME_RECORD | IR_MEM_CALLEE_SPILL)) != 0u &&
+        ((v.mem_flags & (IR_MEM_FRAME_RECORD | IR_MEM_CALLEE_SPILL)) != 0u ||
+         (v.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) != 0u) &&
         scratch.sp_table.is_derived(v.src0)) {
       int64_t foff = 0LL, fend = 0LL;
       if (v.mem_bytes == 0u ||
@@ -1227,9 +1259,18 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
                 // A pointer argument may alias an outgoing stack argument at
                 // the same address. Without a prototype it is not proof of locality.
                 // (L-after): caller reloads overlapping bytes after the call cleanly.
+                // PR #10016 review 4849534573 residual guard: for ordinary (!saved_value)
+                // stores, require full-slot reload coverage AND no SP-derived GP pointer
+                // escaping to this call (prevents 1-stack-arg x0=sp alias and 1-byte
+                // partial reload from falsely clearing unprototyped_stack_args_unknown).
+                // Regression: test_ir_ssa_call_abi_native.cpp.
                 auto check_reload_entry = [&](const SpLoadEntry& rd) -> bool {
                   if (scratch.work) ++scratch.work->reload_candidates;
                   if (rd.hi <= entry_lo || rd.lo >= entry_hi) return false;
+                  if (!saved_value) {
+                    if (call_escapes_sp_arg_full_bank) return false;
+                    if (rd.lo > entry_lo || rd.hi < entry_hi) return false;
+                  }
                   // A saved value needs an exact restore-shaped reload of the
                   // slot, not the frame record or a wider/narrower read.
                   if (saved_value &&

@@ -1553,8 +1553,13 @@ static void test_known_fp_callee_result_at_opaque_or_proven_call() {
     CHECK(res.validate.ok);
     CHECK(res.text != nullptr);
     CHECK(str_contains(res.text, res.text_len, "= sub_100044("));
-    CHECK(!str_contains(res.text, res.text_len, "sub_100088()"));
-    CHECK(str_contains(res.text, res.text_len, "sub_100088("));
+    // Check inside function body (after '{') so K&R extern declaration
+    // `extern void sub_100088();` emitted by #10014 does not match the call site.
+    const char* body = std::strchr(res.text, '{');
+    CHECK(body != nullptr);
+    const size_t body_len = res.text_len - static_cast<size_t>(body - res.text);
+    CHECK(!str_contains(body, body_len, "sub_100088()"));
+    CHECK(str_contains(body, body_len, "sub_100088("));
   }
 }
 
@@ -2800,6 +2805,32 @@ static void test_split_forwarded_fp_return_widths() {
     if (!mode) {
       CHECK(res.validate.ok && res.text && str_contains(res.text, res.text_len, "double sub_"));
     }
+  }
+  // Review 4838360673 residual edge case: one RET computes a local float
+  // (fmov s0, #1.0; ret) while the other RET forwards a known double call
+  // (bl fd; ret). Must fail closed (ret_abi_ambiguous), not wipe to void.
+  {
+    const uint32_t mixed_local[] = {
+        0xa9bf7bfdu, 0x910003fdu,
+        0xb4000080u,  // cbz x0, -> 6
+        0x1e2e1000u,  // fmov s0, #1.0f
+        0xa8c17bfdu, enc_ret(),
+        enc_bl(16),   // bl fd (double)
+        0xa8c17bfdu, enc_ret(),
+    };
+    TwoTargetCtx ctx{kBase + 24u + 64u, 0ULL, &f64, nullptr};
+    const SsaCallProtoLookup lookup{resolve_two_targets, &ctx};
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = mixed_local;
+    in.word_count = sizeof(mixed_local) / sizeof(mixed_local[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
   }
 }
 

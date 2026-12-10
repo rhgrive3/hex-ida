@@ -667,7 +667,7 @@ static uint64_t ce07_bits;
 static uint64_t ce07_seen[2];
 static unsigned ce07_count;
 double ce07_producer(void) { double d; memcpy(&d, &ce07_bits, 8); return d; }
-int64_t ce07_sink(double a, double b) {
+uint64_t ce07_sink(double a, double b) {
     memcpy(&ce07_seen[0], &a, 8);
     memcpy(&ce07_seen[1], &b, 8);
     ++ce07_count;
