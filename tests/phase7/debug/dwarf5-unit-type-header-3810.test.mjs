@@ -165,3 +165,8 @@ test('#10044: scanning referenced strings is independent of the decompression ca
   assert.ok(exhausted.diagnostics.includes('DWARF decompression budget exhausted'));
   assert.equal(exhausted.status.stopReason, 'budget-exhausted');
 });
+
+test('#10044: distinguishes absent .debug_info from a non-byte buffer', () => {
+  assert.deepEqual(parseDebugInfo({}).diagnostics, ['missing .debug_info']);
+  assert.deepEqual(parseDebugInfo({ debug_info:[0, 0, 0, 0] }).diagnostics, ['invalid .debug_info buffer']);
+});
