@@ -339,7 +339,10 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   // #10045: the caller can repeat a vector typedef name from the prototype.
   // A repeat must retain the independently established vector evidence.
   const typeChanged = explicitType && explicitType.toLowerCase() !== String(prototype.returnType || prototype.ret || prototype.result || '').trim().toLowerCase();
-  const overrideTypeClass = typeChanged || classIsSpecific
+  // Explicitly named built-in types outrank stale prototype bank hints even
+  // when the type name matches; opaque typedef names retain their evidence.
+  const explicitBuiltin = explicitType && typeBits(explicitType, 0) > 0;
+  const overrideTypeClass = typeChanged || classIsSpecific || explicitBuiltin
     ? [explicitType, explicitClass].filter(Boolean).join(' ').toLowerCase()
     : '';
   // The return-side vector recognizer matches the parameter-side one (#5997):

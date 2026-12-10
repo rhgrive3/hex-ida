@@ -200,3 +200,15 @@ test('#10045: floating return class selects the FP bank', () => {
     assert.deepEqual(classify({ callPrototype:prototype }, { returnClass:'floating' }), { reg:'xmm0', bits:64 });
   }
 });
+
+
+test('#10045: repeated explicit integer type overrides stale prototype FP/vector evidence', () => {
+  for (const classify of [classifySysVAMD64CallReturn, classifyMicrosoftX64CallReturn]) {
+    for (const hint of [{ floating:true }, { vector:true }, { returnClass:'floating' }]) {
+      const prototype = { returnType:'uint64_t', returnBits:64, ...hint };
+      assert.deepEqual(classify({ callPrototype:prototype }, { returnType:'uint64_t' }), { reg:'rax', bits:64 });
+    }
+    const alias = { returnType:'AliasV', returnBits:128, vector:true };
+    assert.equal(classify({ callPrototype:alias }, { returnType:'AliasV' }).reg, 'xmm0');
+  }
+});
