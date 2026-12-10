@@ -2158,7 +2158,22 @@ export function parseLocalTypesHeader(source, options = {}) {
         align: 1,
         members: [],
       };
-      remember(definitionHistory,tagKind+':'+structName,entryCondition,{def,line:startTok.line});
+      // PR #9993 PRRT_kwDOTzQT387CHCvf: composite history must retain
+      // every definition, not one per conditional context. Independent
+      // units routinely define the same tag unconditionally (context
+      // ''), and remember() keyed by context alone overwrote the
+      // earlier unit's def, so a.h's struct S/union U vanished when
+      // b.h parsed. Concrete input: a.h `struct S{int x;}; struct S
+      // fa(void);` + b.h identical `struct S{int x;};` — expected fa
+      // (and struct S*) published with a.h's layout. Append per-unit
+      // entries here; conditional-variant collapsing happens per unit
+      // in Pass 2. Alias history keeps remember() (separate lane).
+      {
+        const historyKey=tagKind+':'+structName;
+        let entries=definitionHistory.get(historyKey);
+        if(!entries){entries=[];definitionHistory.set(historyKey,entries);}
+        entries.push({def,line:startTok.line,context:entryCondition,unitId:scopeIdForLine(startTok.line)});
+      }
       noteTag(structName,tagKind,entryCondition,startTok.line,fileScope);
       targetMap.set(structName, def);
       const ref = { kind: tagKind, name: structName, ptrDepth: 0, isConst: false };
@@ -2728,15 +2743,31 @@ export function parseLocalTypesHeader(source, options = {}) {
   // -------------------------------------------------------------------------
   // PR #9993: compare finalized definitions, including attributes attached
   // by the top-level declaration parser after the closing brace was parsed.
+  // PR #9993 CHCvf: conditional-variant conflict is per unit. Variants
+  // in different contexts within ONE unit that disagree (or are already
+  // layoutUnknown) poison only that unit's defs; an independent unit's
+  // unconditional def of the same tag is a separate candidate, not a
+  // conditional variant, and must stay clean (a.h conditional S must
+  // not withhold b.h's S refs). Single-unit/no-scope parsing collapses
+  // to the previous global behaviour (all entries share unit 0).
   for(const history of definitionHistory.values()){
-    if(history.size<2||![...history.keys()].some(Boolean))continue;
-    const defs=[...history.values()],first=defs[0].def;
-    const signature=def=>fingerprint([def.pack,def.explicitAlign,def.fields]);
-    const firstSignature=signature(first);
-    if(defs.some(({def})=>def.layoutUnknown||signature(def)!==firstSignature)){
-      const latest=(first.kind==='union'?unions:structs).get(first.name);
-      latest.layoutUnknown=true;latest.layoutState='partial';
-      diagnostics.push({line:defs.at(-1).line,message:`Conflicting conditional definitions for ${first.name}`});
+    const byUnit=new Map();
+    for(const entry of history){
+      let group=byUnit.get(entry.unitId);
+      if(!group){group=[];byUnit.set(entry.unitId,group);}
+      group.push(entry);
+    }
+    for(const group of byUnit.values()){
+      const byContext=new Map();
+      for(const entry of group)byContext.set(entry.context,entry);
+      if(byContext.size<2||![...byContext.keys()].some(Boolean))continue;
+      const defs=[...byContext.values()],first=defs[0].def;
+      const signature=def=>fingerprint([def.pack,def.explicitAlign,def.fields]);
+      const firstSignature=signature(first);
+      if(defs.some(({def})=>def.layoutUnknown||signature(def)!==firstSignature)){
+        for(const {def} of defs){def.layoutUnknown=true;def.layoutState='partial';}
+        diagnostics.push({line:defs.at(-1).line,message:`Conflicting conditional definitions for ${first.name}`});
+      }
     }
   }
   for(const [name,history] of aliasHistory){
@@ -2893,10 +2924,134 @@ export function parseLocalTypesHeader(source, options = {}) {
     // removes the former O(reps^2) co-visibility pair loop.
     enumRepsByName.set(name,reps);
   }
-  const compositeDefsByKey=new Map();
+  // PR #9993 PRRT_kwDOTzQT387CHCvf (composite history, F2 follow-up):
+  // one representative per (tag, declaring unit), collapsing only
+  // conditional variants inside that unit (exactly as enum reps do).
+  // Concrete inputs: a.h `struct S{int x;}; struct S fa(void);` + b.h
+  // identical S -> both fa/fb and S* publish (same layout fingerprints
+  // share a TID in the IR); a.h `struct S{char}` + b.h `struct
+  // S{int,int}` -> distinct reps/layouts/TIDs per unit; c.h including
+  // both with differing layouts -> only c.h's own refs are uncertain.
+  // Previously definitionHistory kept one def per context string, so
+  // the b.h def overwrote a.h's under '' and a.h refs found no visible
+  // candidate. Regression: tests/issue-9993-review-semantic-regressions
+  // "composite definitionHistory retains independent struct/union
+  // definitions per unit (#9993 CHCvf)".
+  const compositeReps=[];
+  const compositeRepsByKey=new Map();
+  const compositeDefUnitId=new Map();
   for (const [key, history] of definitionHistory) {
-    compositeDefsByKey.set(key,[...history.values()].map(({def,line})=>({def,unitId:scopeIdForLine(line)})));
+    const byUnit=new Map();
+    for (const entry of history) {
+      compositeDefUnitId.set(entry.def,entry.unitId);
+      let group=byUnit.get(entry.unitId);
+      if (!group) { group=[]; byUnit.set(entry.unitId,group); }
+      group.push(entry);
+    }
+    const reps=[];
+    for (const [unitId, group] of byUnit) {
+      const byContext=new Map();
+      for (const entry of group) byContext.set(entry.context,entry);
+      const contextDefs=[...byContext.values()];
+      const signature=def=>fingerprint([def.pack,def.explicitAlign,def.fields]);
+      const firstSignature=contextDefs.length?signature(contextDefs[0].def):'';
+      const uncertain=byContext.size>1&&[...byContext.keys()].some(Boolean)&&contextDefs.some((e)=>e.def.layoutUnknown||signature(e.def)!==firstSignature);
+      const repEntry=group[group.length-1];
+      const rep={id:compositeReps.length,kind:repEntry.def.kind,name:repEntry.def.name,unitId,def:repEntry.def,defs:group.map((e)=>e.def),uncertain,fingerprint:undefined};
+      reps.push(rep);compositeReps.push(rep);
+    }
+    compositeRepsByKey.set(key,reps);
   }
+  // Resolved-field fingerprint of a composite def: raw field JSON alone
+  // cannot tell a.h `struct W{enum E}` (E=uchar) from b.h's (E=ull), so
+  // each field is described through its (possibly lazily resolved)
+  // binding — enum rep sig/items, nested composite def fingerprint,
+  // primitive, pointer/array depth. Cycles (self-referential pointers)
+  // emit a placeholder; beyond depth 128 the def's unique id is used so
+  // distinct defs are never merged on a truncated fingerprint.
+  const compositeDefUids=new WeakMap();
+  let nextCompositeDefUid=0;
+  const compositeDefUid=(def)=>{let uid=compositeDefUids.get(def);if(uid===undefined){uid=++nextCompositeDefUid;compositeDefUids.set(def,uid);}return uid;};
+  // Interned structural fingerprint IDs: each def's shallow key embeds
+  // only its children's interned IDs (integers), never their full
+  // fingerprint strings. Embedding nested JSON strings doubles in
+  // size per nesting level (escaping), exhausting memory on long
+  // pointer chains (Node0->Node1->...->Node1500); interning keeps
+  // every key O(fields) and equality exact. Cycle/depth placeholders
+  // are part of the shallow key at the referencing position.
+  const compositeFingerprintCache=new Map();
+  const compositeFingerprintIntern=new Map();
+  let nextCompositeFingerprintId=0;
+  const compositeFingerprintActive=new Set();
+  const describeCompositeBinding=(binding,ref)=>{
+    if(!binding)return [['none',ref?.kind||null,ref?.name||null,ref?.ptrDepth||0,ref?.arrayLen??null,ref?.isFuncPtr?1:0,ref?.isConst?1:0],false];
+    if(binding.uncertain)return [['uncertain',binding.ptrDelta||0,binding.noVisible?1:0],false];
+    const parts=[binding.kind,binding.baseKind||null,binding.ptrDelta||0,binding.arrayLen||1,ref?.arrayLen??null,binding.isConst?1:0];
+    let hasPlaceholder=false;
+    if(binding.kind==='primitive')parts.push(primitiveSynonyms.get(binding.name)??binding.name);
+    if(binding.rep)parts.push('rep',binding.rep.sig,binding.rep.itemsSig);
+    else if(binding.kind==='enum')parts.push('enum-name',binding.name);
+    if(binding.def){
+      const sub=fingerprintCompositeDef(binding.def);
+      parts.push('def',sub.part);
+      hasPlaceholder=sub.hasPlaceholder;
+    }
+    return [parts,hasPlaceholder];
+  };
+  function fingerprintCompositeDef(def){
+    const cached=compositeFingerprintCache.get(def);
+    if(cached)return cached;
+    if(compositeFingerprintActive.has(def))return {part:`@cycle:${def.kind}:${def.name}`,hasPlaceholder:true};
+    if(compositeFingerprintActive.size>128)return {part:`@deep:${def.kind}:${def.name}#${compositeDefUid(def)}`,hasPlaceholder:true};
+    const topLevel=compositeFingerprintActive.size===0;
+    compositeFingerprintActive.add(def);
+    let hasPlaceholder=false;
+    let fields;
+    try{
+      fields=(def.fields||[]).map((f)=>{
+        let fieldBinding=refBindings.get(f.type);
+        if(!fieldBinding)fieldBinding=resolveRefBinding(f.type,compositeDefUnitId.get(def)??0,new Set());
+        const [described,placeholder]=describeCompositeBinding(fieldBinding,f.type);
+        if(placeholder)hasPlaceholder=true;
+        return [f.name,f.arrayLen??null,f.bitWidth??null,f.explicitAlign||0,f.alignUnknown?1:0,described];
+      });
+    }finally{compositeFingerprintActive.delete(def);}
+    const shallowKey=fingerprint([def.kind,def.name,def.pack,def.explicitAlign,!!def.layoutUnknown,def.layoutState||null,fields]);
+    let id=compositeFingerprintIntern.get(shallowKey);
+    if(id===undefined){id=++nextCompositeFingerprintId;compositeFingerprintIntern.set(shallowKey,id);}
+    const entry={part:id,hasPlaceholder};
+    // Cache context-free results even when computed nested, so long
+    // chains stay linear; placeholder results are cached only for
+    // top-level computations, where placeholders refer to ancestors
+    // inside this def's own subtree (bisimulation identity).
+    if(topLevel||!hasPlaceholder)compositeFingerprintCache.set(def,entry);
+    return entry;
+  }
+  const getCompositeRepFingerprint=(rep)=>{
+    if(rep.fingerprint===undefined)rep.fingerprint=fingerprintCompositeDef(rep.def).part;
+    return rep.fingerprint;
+  };
+  // Per-use composite visibility: a ref binds the rep visible in its
+  // declaring unit. Several visible reps are usable only when their
+  // resolved fingerprints agree (identical layouts, incl. same-layout
+  // independent defs seen from a common includer); differing layouts
+  // make only that ref uncertain (by-value withheld, pointer opaque).
+  // A single visible rep that is within-unit conditional-conflicting
+  // still binds its (layoutUnknown) def, preserving the prior
+  // by-value-withheld / pointer-retains-tag behaviour.
+  const compositeVisibilityBinding=(kind,name,origin,ptr,ref)=>{
+    const reps=compositeRepsByKey.get(kind+':'+name);
+    if(!reps?.length)return {status:'none'};
+    const visible=reps.filter((r)=>defVisibleToUnit(r.unitId,origin));
+    if(!visible.length)return {status:'invisible'};
+    if(uncertainTags.has(name))return {status:'uncertain'};
+    if(visible.length>1&&new Set(visible.map((r)=>getCompositeRepFingerprint(r))).size>1)return {status:'uncertain'};
+    const rep=visible[visible.length-1];
+    return {status:'bound',binding:{
+      kind,name,def:rep.def,rep,ptrDelta:ptr,isConst:Boolean(ref?.isConst),
+      ...(ref?.funcParams?{funcParams:ref.funcParams,funcParamsOriginUnitId:origin}:null),
+    }};
+  };
   const typedefBindingsByName=new Map();
   for (const binding of typedefBindings) {
     let list=typedefBindingsByName.get(binding.name);
@@ -2995,7 +3150,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     if (binding.kind==='struct'||binding.kind==='union'||baseKind==='struct'||baseKind==='union') {
       try {
         compositeIdentity=binding.def
-          ? fingerprint([binding.def.pack??null,binding.def.explicitAlign??null,binding.def.fields??null])
+          ? fingerprintCompositeDef(binding.def).part
           : ['composite-no-def',binding.name??null];
       } catch { compositeIdentity=['composite-unfingerprintable',binding.name??null]; }
     }
@@ -3052,13 +3207,11 @@ export function parseLocalTypesHeader(source, options = {}) {
       return ref.isFuncPtr?asFuncPtrBinding(enumBinding,ptr,ref.isConst):enumBinding;
     }
     if (ref.kind==='struct'||ref.kind==='union') {
-      const list=compositeDefsByKey.get(ref.kind+':'+ref.name);
-      if (!list?.length) return null;
-      const visible=list.filter((d)=>defVisibleToUnit(d.unitId,origin));
-      if (!visible.length) return noVisibleBinding(ptr);
-      if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
-      const compositeBinding={kind:ref.kind,name:ref.name,def:visible[visible.length-1].def,ptrDelta:ptr,isConst:Boolean(ref.isConst),...(ref.funcParams?{funcParams:ref.funcParams,funcParamsOriginUnitId:origin}:null)};
-      return ref.isFuncPtr?asFuncPtrBinding(compositeBinding,ptr,ref.isConst):compositeBinding;
+      const resolved=compositeVisibilityBinding(ref.kind,ref.name,origin,ptr,ref);
+      if (resolved.status==='none') return null;
+      if (resolved.status==='invisible') return noVisibleBinding(ptr);
+      if (resolved.status==='uncertain') return {uncertain:true,ptrDelta:ptr};
+      return ref.isFuncPtr?asFuncPtrBinding(resolved.binding,ptr,ref.isConst):resolved.binding;
     }
     if (ref.kind!=='named') return null;
     const binds=(typedefBindingsByName.get(ref.name)||[]).filter((b)=>defVisibleToUnit(b.unitId,origin));
@@ -3129,7 +3282,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         if (sub.kind==='struct'||sub.kind==='union'||baseKind==='struct'||baseKind==='union') {
           try {
             compositeIdentity=sub.def
-              ? fingerprint([sub.def.pack??null,sub.def.explicitAlign??null,sub.def.fields??null])
+              ? fingerprintCompositeDef(sub.def).part
               : ['composite-no-def',sub.name??null];
           } catch { compositeIdentity=['composite-unfingerprintable',sub.name??null]; }
         }
@@ -3185,14 +3338,12 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
     let anyCandidate=(typedefBindingsByName.get(ref.name)?.length||0)>0;
     for (const kind of ['struct','union']) {
-      const list=compositeDefsByKey.get(kind+':'+ref.name);
-      if (!list?.length) continue;
+      const resolved=compositeVisibilityBinding(kind,ref.name,origin,ptr,ref);
+      if (resolved.status==='none') continue;
       anyCandidate=true;
-      const visible=list.filter((d)=>defVisibleToUnit(d.unitId,origin));
-      if (!visible.length) continue;
-      if (uncertainTags.has(ref.name)) return {uncertain:true,ptrDelta:ptr};
-      const bareCompositeBinding={kind,name:ref.name,def:visible[visible.length-1].def,ptrDelta:ptr,isConst:Boolean(ref.isConst),...(ref.funcParams?{funcParams:ref.funcParams,funcParamsOriginUnitId:origin}:null)};
-      return ref.isFuncPtr?asFuncPtrBinding(bareCompositeBinding,ptr,ref.isConst):bareCompositeBinding;
+      if (resolved.status==='invisible') continue;
+      if (resolved.status==='uncertain') return {uncertain:true,ptrDelta:ptr};
+      return ref.isFuncPtr?asFuncPtrBinding(resolved.binding,ptr,ref.isConst):resolved.binding;
     }
     const reps=enumRepsByName.get(ref.name);
     if (reps?.length) {
@@ -3216,13 +3367,17 @@ export function parseLocalTypesHeader(source, options = {}) {
     const nested=ref.funcParams?.params;
     if (Array.isArray(nested)) for (const p of nested) visitRefForBinding(p?.type,origin,seen);
   };
+  // CHCvf: bind fields of every per-unit composite rep first (not only
+  // the global last def in structs/unions), so earlier units' defs get
+  // bound field refs and computable layouts, and function refs resolved
+  // afterwards can fingerprint candidate reps through bound fields.
+  for (const rep of compositeReps) {
+    for (const field of (rep.def.fields||[])) visitRefForBinding(field.type,scopeIdForLine(field.line||0));
+  }
   for (const fn of functions) {
     const unitId=scopeIdForLine(fn.line||0);
     visitRefForBinding(fn.retType,unitId);
     if (Array.isArray(fn.params)) for (const p of fn.params) visitRefForBinding(p?.type,unitId);
-  }
-  for (const def of [...structs.values(),...unions.values()]) {
-    for (const field of (def.fields||[])) visitRefForBinding(field.type,scopeIdForLine(field.line||0));
   }
   for (const binding of typedefBindings) visitRefForBinding(binding.type,scopeIdForLine(binding.line||0));
   for (const cls of objcClasses) {
@@ -3262,7 +3417,20 @@ export function parseLocalTypesHeader(source, options = {}) {
         if (prim) return arrayScale>1?{size:prim.size*arrayScale,align:prim.align}:prim;
       }
       if (binding.kind==='struct'||binding.kind==='union') {
-        const res=resolveTypeSizeAlign({kind:binding.kind,name:binding.name,ptrDepth:0},visiting);
+        // CHCvf/F2: size from the bound def object, not a fresh
+        // by-name clone (which drops the WeakMap binding and lands on
+        // the global last def). a.h `struct W{struct S v;}` must use
+        // a.h's S layout even when b.h defines S differently.
+        const def=binding.def;
+        if(!def){
+          const res=resolveTypeSizeAlign({kind:binding.kind,name:binding.name,ptrDepth:0},visiting);
+          return arrayScale>1?{...res,size:res.size*arrayScale}:res;
+        }
+        if(def.layoutUnknown||def.layoutState==='partial')return {size:0,align:1,layoutUnknown:!!def.layoutUnknown};
+        if(visiting.has(def))return {size:0,align:1};
+        computeCompositeLayout(def,visiting);
+        if(def.layoutUnknown)return {size:0,align:1,layoutUnknown:true};
+        const res={size:def.size,align:def.align};
         return arrayScale>1?{...res,size:res.size*arrayScale}:res;
       }
     }
@@ -3317,10 +3485,12 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
 
   function computeCompositeLayout(def, visiting = new Set()) {
-    const key = `${def.kind}:${def.name}`;
-    if (resolvedLayoutCache.has(key)) return;
-    if (visiting.has(key) || visiting.size > maxDepth) return;
-    visiting.add(key);
+    // CHCvf: cache/cycle key is the def object only. Distinct
+    // per-unit defs sharing a kind:name must not share a cached
+    // layout or block each other's nested computation.
+    if (resolvedLayoutCache.has(def)) return;
+    if (visiting.has(def) || visiting.size > maxDepth) return;
+    visiting.add(def);
     try {
 
     const members = [];
@@ -3441,9 +3611,9 @@ export function parseLocalTypesHeader(source, options = {}) {
     def.align = maxAlign;
     def.size = alignUp(totalRaw, maxAlign);
     def.members = members;
-    resolvedLayoutCache.set(key, true);
+    resolvedLayoutCache.set(def, true);
     } finally {
-      visiting.delete(key);
+      visiting.delete(def);
     }
   }
 
@@ -3498,11 +3668,12 @@ export function parseLocalTypesHeader(source, options = {}) {
   for (const eDef of enums.values()) {
     resolveEnumUnderlying(eDef);
   }
-  for (const def of structs.values()) {
-    if (def.layoutState === 'defined') computeCompositeLayout(def);
-  }
-  for (const def of unions.values()) {
-    if (def.layoutState === 'defined') computeCompositeLayout(def);
+  for (const rep of compositeReps) getCompositeRepFingerprint(rep);
+  // CHCvf: compute layouts for every per-unit rep def, not only the
+  // global last def per name, so earlier units' layouts/sizes exist
+  // for bound refs and for per-def TID allocation in the IR.
+  for (const rep of compositeReps) {
+    if (rep.def.layoutState === 'defined') computeCompositeLayout(rep.def);
   }
 
   return {
@@ -3515,6 +3686,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     uncertainTagKinds: uncertainTags,
     uncertainEnumTags,
     enumDefinitions,
+    compositeReps,
     refBindings,
     functions,
     objcClasses,
@@ -3551,26 +3723,56 @@ export function compileParsedHeaderToIr(parsed, {
 
   const uncertainTagKinds = parsed.uncertainTagKinds ?? parsed.uncertainTags;
   const enumTagUncertain = ref => parsed.uncertainEnumTags?.has(ref.name) && (ref.kind==='enum' || (ref.kind==='named' && !parsed.typedefs.has(ref.name) && !parsed.structs.has(ref.name) && !parsed.unions.has(ref.name)));
-  for (const [name, s] of parsed.structs.entries()) {
-    if(uncertainTagKinds?.has(name))continue;
-    allocTid(`struct:${name}`, name, {
-      kind: HEX_KIND.STRUCT,
-      bits: (s.size || 0) * 8,
-      byteSize: s.size || 0,
-      qualifiers: 0,
-      pointeeTid: 0,
-    });
-  }
-  for (const [name, u] of parsed.unions.entries()) {
-    if(uncertainTagKinds?.has(name))continue;
-    allocTid(`union:${name}`, name, {
-      kind: HEX_KIND.UNION,
-      bits: (u.size || 0) * 8,
-      byteSize: u.size || 0,
-      qualifiers: 0,
-      pointeeTid: 0,
-    });
-  }
+  // PR #9993 CHCvf: allocate TIDs per composite rep (per declaring
+  // unit), deduped by resolved-layout fingerprint so identical
+  // same-layout independent defs share one TID while differing
+  // layouts get distinct TIDs/sizes (mirrors enum reps above).
+  // typeNameToTid legacy `struct:<name>` keeps the last rep's TID for
+  // unbound fallback refs. Concrete input: a.h `struct S{char}` +
+  // b.h `struct S{int,int}` — expected two S TIDs (8 and 64 bits)
+  // with fa/fb bound to their own; identical S in both units shares.
+  const compositeTidByDef=new Map();
+  const compositeLayoutReps=[];
+  const allocCompositeKind=(kindTag)=>{
+    const kindId=kindTag==='union'?HEX_KIND.UNION:HEX_KIND.STRUCT;
+    const sourceMap=kindTag==='union'?parsed.unions:parsed.structs;
+    const reps=Array.isArray(parsed.compositeReps)
+      ? parsed.compositeReps.filter((r)=>r.kind===kindTag)
+      : [...sourceMap.entries()].map(([name,def])=>({kind:kindTag,name,def}));
+    for(const rep of reps){
+      if(uncertainTagKinds?.has(rep.name))continue;
+      const def=rep.def;
+      if(!def||compositeTidByDef.has(def))continue;
+      const dedupeKey=Array.isArray(parsed.compositeReps)
+        ? `${kindTag}:${rep.name}#${rep.fingerprint??''}#${def.size||0}:${def.align||0}:${!!def.layoutUnknown}:${def.layoutState||''}`
+        : `${kindTag}:${rep.name}`;
+      const tid=allocTid(dedupeKey,rep.name,{
+        kind: kindId,
+        bits: (def.size || 0) * 8,
+        byteSize: def.size || 0,
+        qualifiers: 0,
+        pointeeTid: 0,
+      });
+      compositeTidByDef.set(def,tid);
+      typeNameToTid.set(`${kindTag}:${rep.name}`,tid);
+      compositeLayoutReps.push(rep);
+    }
+    for(const [name,def] of sourceMap.entries()){
+      if(compositeTidByDef.has(def)||uncertainTagKinds?.has(name))continue;
+      const tid=allocTid(`${kindTag}:${name}`,name,{
+        kind: kindId,
+        bits: (def.size || 0) * 8,
+        byteSize: def.size || 0,
+        qualifiers: 0,
+        pointeeTid: 0,
+      });
+      compositeTidByDef.set(def,tid);
+      typeNameToTid.set(`${kindTag}:${name}`,tid);
+      compositeLayoutReps.push({kind:kindTag,name,def});
+    }
+  };
+  allocCompositeKind('struct');
+  allocCompositeKind('union');
   const enumTidByRep=new Map();
   const allocEnumDef=(key,name,e,items)=>{
     const eSize = e.size || 4;
@@ -3653,8 +3855,13 @@ export function compileParsedHeaderToIr(parsed, {
         if (binding.ptrDelta>0) result=false;
         else if (binding.uncertain) result=true;
         else if (binding.kind==='struct'||binding.kind==='union') {
-          const mapDef=binding.kind==='struct'?parsed.structs.get(binding.name):parsed.unions.get(binding.name);
-          result=!!(binding.def?.layoutUnknown||mapDef?.layoutUnknown);
+          // CHCvf: the bound def decides; the global last def may be a
+          // different unit's clean/unknown def of the same name.
+          if(binding.def)result=!!binding.def.layoutUnknown;
+          else{
+            const mapDef=binding.kind==='struct'?parsed.structs.get(binding.name):parsed.unions.get(binding.name);
+            result=!!mapDef?.layoutUnknown;
+          }
         }
         break;
       }
@@ -3696,7 +3903,7 @@ export function compileParsedHeaderToIr(parsed, {
         return makeHexTypeId({ baseTilId: tid, ptrDepth: bPtr, isConst: bConst, kindTag: HEX_KIND.SCALAR, auxMeta });
       }
       if (binding.kind==='struct'||binding.kind==='union') {
-        const tid=typeNameToTid.get(`${binding.kind}:${binding.name}`)??TIL_PRIM.VOID;
+        const tid=(binding.def?compositeTidByDef.get(binding.def):undefined)??typeNameToTid.get(`${binding.kind}:${binding.name}`)??TIL_PRIM.VOID;
         const kindTag=binding.kind==='union'?HEX_KIND.UNION:HEX_KIND.STRUCT;
         return makeHexTypeId({ baseTilId: tid, ptrDepth: bPtr, isConst: bConst, kindTag });
       }
@@ -3761,8 +3968,8 @@ export function compileParsedHeaderToIr(parsed, {
       if (binding.ptrDelta>0) return ptrBits*(binding.arrayLen||1)*(typeRef.arrayLen||1);
       const scale=(binding.arrayLen||1)*(typeRef.arrayLen||1);
       if (binding.kind==='enum') return (binding.rep.def.size||4)*8*scale;
-      if (binding.kind==='struct') return ((parsed.structs.get(binding.name)?.size||binding.def?.size||0)*8)*scale;
-      if (binding.kind==='union') return ((parsed.unions.get(binding.name)?.size||binding.def?.size||0)*8)*scale;
+      if (binding.kind==='struct') return ((binding.def?.size??parsed.structs.get(binding.name)?.size??0)*8)*scale;
+      if (binding.kind==='union') return ((binding.def?.size??parsed.unions.get(binding.name)?.size??0)*8)*scale;
       if (binding.kind==='primitive') return resolveTypeRefBits({kind:'primitive',name:binding.name,ptrDepth:0,isConst:false,arrayLen:scale},depth+1);
     }
     if (typeRef.kind === 'primitive') {
@@ -3824,42 +4031,30 @@ export function compileParsedHeaderToIr(parsed, {
     }
   }
 
-  for (const [name, s] of parsed.structs.entries()) {
-    if (s.layoutState !== 'defined') continue;
-    const tid = typeNameToTid.get(`struct:${name}`);
-    if (tid === undefined) continue;
-    structLayouts.push({
-      tid,
-      name,
-      totalSize: s.size,
-      members: s.members.map((m) => ({
-        offset: m.offset,
-        name: m.name,
-        hexType: typeRefToHexTypeId(m.type),
-        size: m.size,
-        bfLsb: m.bfLsb || 0,
-        bfWidth: m.bfWidth || 0,
-      })),
-    });
-  }
-
-  for (const [name, u] of parsed.unions.entries()) {
-    if (u.layoutState !== 'defined') continue;
-    const tid = typeNameToTid.get(`union:${name}`);
-    if (tid === undefined) continue;
-    structLayouts.push({
-      tid,
-      name,
-      totalSize: u.size,
-      members: u.members.map((m) => ({
-        offset: m.offset,
-        name: m.name,
-        hexType: typeRefToHexTypeId(m.type),
-        size: m.size,
-        bfLsb: m.bfLsb || 0,
-        bfWidth: m.bfWidth || 0,
-      })),
-    });
+  // CHCvf: one layout per distinct rep TID (identical reps share),
+  // computed from that rep's own members — not the global last def.
+  {
+    const emittedLayoutTids=new Set();
+    for (const rep of compositeLayoutReps) {
+      const def=rep.def;
+      if (def.layoutState !== 'defined') continue;
+      const tid = compositeTidByDef.get(def);
+      if (tid === undefined || emittedLayoutTids.has(tid)) continue;
+      emittedLayoutTids.add(tid);
+      structLayouts.push({
+        tid,
+        name: rep.name,
+        totalSize: def.size,
+        members: def.members.map((m) => ({
+          offset: m.offset,
+          name: m.name,
+          hexType: typeRefToHexTypeId(m.type),
+          size: m.size,
+          bfLsb: m.bfLsb || 0,
+          bfWidth: m.bfWidth || 0,
+        })),
+      });
+    }
   }
 
   const functions = parsed.functions.filter(f=>!byValueUncertain(f.retType)&&!f.params.some(p=>byValueUncertain(p.type))).map((f) => ({

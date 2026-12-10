@@ -3021,3 +3021,154 @@ test('callback typedef params compare by declaration-scope semantics (#9993-func
   assert.equal(fnOf(enumConflict, 'get'), undefined, 'different-enum-identity CB params must withhold includer return');
   assert.equal(param0(enumConflict, 'usePtr'), 0x10001, 'different-enum-identity CB* must degrade to opaque void*');
 });
+
+// Regression ID: PR #9993 thread PRRT_kwDOTzQT387CHCvf —
+// `definitionHistory` context-key overwrite loses independent a.h/b.h
+// struct/union definitions. Concrete inputs (all via the public
+// compileSdkBatch -> parseTil1Buffer surface):
+// - same-layout: a.h `struct S{int x;}; struct S fa(void); struct S
+//   *fap(void);` + b.h identical S. Expected at c83f34df baseline:
+//   fa omitted, fap void* (both failed). Fixed: fa/fb/fap/fbp publish
+//   sharing one 4-byte S TID/layout.
+// - different layouts: a.h `struct S{char}` vs b.h `struct
+//   S{int,int}` (and union analogues). Expected: distinct S TIDs and
+//   layouts (1-byte c vs 8-byte a,b), each function bound to its own
+//   unit's TID, a.h `struct W{struct S v; struct S w[2];}` size 3
+//   referencing the a-side TID.
+// - shared includer c.h including both differing headers: only c.h's
+//   own by-value ref withheld and pointer degraded to void*;
+//   same-layout includer refs stay published on the shared TID.
+// - conditional conflicting variants inside a.h only: a.h by-value
+//   withheld (pointer retains its own tag TID), independent b.h
+//   clean def and its functions stay published.
+test('composite definitionHistory retains independent struct/union definitions per unit (#9993 CHCvf)', async () => {
+  const { compileSdkBatch } = await import('../js/analysis/types/core/sdk-batch-compiler.js');
+  const { parseTil1Buffer } = await import('../js/analysis/types/core/til-binary-compiler.js');
+  const { TIL_NS, TIL_PRIM } = await import('../js/analysis/types/core/til-lite-data.js');
+  const parseBatch = async (inputs) => {
+    const res = await compileSdkBatch(inputs.map(([path, content]) => ({ path, content })), { compress: false });
+    return parseTil1Buffer(res.packs[0].tilBytes, { tidBase: TIL_NS.PACK_MIN, tidCap: res.packs[0].typeCount });
+  };
+  const fnOf = (parsed, name) => parsed.functions.find((f) => f.name === name);
+  const retTid = (parsed, name) => fnOf(parsed, name) && (fnOf(parsed, name).retHexType & 0xffff);
+  const retDepth = (parsed, name) => (fnOf(parsed, name).retHexType >>> 16) & 7;
+  const layoutsOf = (parsed, name) => parsed.structLayouts.filter((l) => l.name === name);
+  const typesOf = (parsed, name) => parsed.types.filter((t) => t.name === name);
+
+  // Same-layout independent struct + union: earlier unit keeps its
+  // by-value and pointer functions on the shared layout/TID.
+  const same = await parseBatch([
+    ['a.h', 'struct S { int x; };\nstruct S fa(void);\nstruct S *fap(void);\nvoid fp(struct S s);\nunion U { int x; float y; };\nunion U fau(void);\nunion U *faup(void);\n'],
+    ['b.h', 'struct S { int x; };\nstruct S fb(void);\nstruct S *fbp(void);\nunion U { int x; float y; };\nunion U fbu(void);\n'],
+  ]);
+  assert.equal(typesOf(same, 'S').length, 1, 'identical independent S defs must share one TID');
+  assert.equal(typesOf(same, 'S')[0]?.bits, 32);
+  assert.equal(layoutsOf(same, 'S').length, 1);
+  assert.equal(layoutsOf(same, 'S')[0]?.totalSize, 4);
+  assert.deepEqual(layoutsOf(same, 'S')[0]?.members.map((m) => m.name), ['x']);
+  assert.ok(fnOf(same, 'fa'), 'a.h by-value struct S function must publish (was omitted at c83f34df)');
+  assert.ok(fnOf(same, 'fp'), 'a.h struct S by-value param function must publish');
+  assert.equal(retTid(same, 'fa'), retTid(same, 'fb'), 'same-layout fa/fb must share the S TID');
+  assert.equal(retTid(same, 'fap'), retTid(same, 'fa'), 'a.h struct S* must keep the S TID (was void* at c83f34df)');
+  assert.equal(retDepth(same, 'fap'), 1);
+  assert.equal(retTid(same, 'fbp'), retTid(same, 'fa'));
+  assert.equal(fnOf(same, 'fp').paramHexTypes[0] & 0xffff, retTid(same, 'fa'));
+  assert.equal(typesOf(same, 'U').length, 1, 'identical independent U defs must share one TID');
+  assert.equal(layoutsOf(same, 'U')[0]?.totalSize, 4);
+  assert.deepEqual(layoutsOf(same, 'U')[0]?.members.map((m) => m.name), ['x', 'y']);
+  assert.ok(fnOf(same, 'fau'), 'a.h by-value union U function must publish (was omitted at c83f34df)');
+  assert.equal(retTid(same, 'fau'), retTid(same, 'fbu'));
+  assert.equal(retTid(same, 'faup'), retTid(same, 'fau'), 'a.h union U* must keep the U TID (was void* at c83f34df)');
+  assert.equal(retDepth(same, 'faup'), 1);
+
+  // Different independent layouts: distinct TIDs, sizes and member
+  // layouts per unit; nested composite uses its own unit's S.
+  const diff = await parseBatch([
+    ['a.h', 'struct S { char c; };\nstruct S fa(void);\nstruct S *fap(void);\nstruct W { struct S v; struct S w[2]; };\nstruct W fw(void);\nunion U { char c; };\nunion U fau(void);\n'],
+    ['b.h', 'struct S { int a; int b; };\nstruct S fb(void);\nstruct S *fbp(void);\nunion U { long long a; long long b; };\nunion U fbu(void);\n'],
+  ]);
+  const aSTid = retTid(diff, 'fa');
+  const bSTid = retTid(diff, 'fb');
+  assert.ok(aSTid && bSTid && aSTid !== bSTid, 'different-layout S defs must allocate distinct TIDs');
+  assert.equal(typesOf(diff, 'S').length, 2);
+  assert.equal(diff.types.find((t) => t.tid === aSTid)?.bits, 8, 'a-side S must keep its 1-byte type');
+  assert.equal(diff.types.find((t) => t.tid === bSTid)?.bits, 64, 'b-side S must keep its 8-byte type');
+  assert.equal(layoutsOf(diff, 'S').find((l) => l.tid === aSTid)?.totalSize, 1);
+  assert.deepEqual(layoutsOf(diff, 'S').find((l) => l.tid === aSTid)?.members.map((m) => m.name), ['c']);
+  assert.equal(layoutsOf(diff, 'S').find((l) => l.tid === bSTid)?.totalSize, 8);
+  assert.deepEqual(layoutsOf(diff, 'S').find((l) => l.tid === bSTid)?.members.map((m) => m.name), ['a', 'b']);
+  assert.equal(retTid(diff, 'fap'), aSTid, 'a.h S* must point at the a-side TID');
+  assert.equal(retDepth(diff, 'fap'), 1);
+  assert.equal(retTid(diff, 'fbp'), bSTid, 'b.h S* must point at the b-side TID');
+  const wLayout = layoutsOf(diff, 'W').find((l) => l.tid === retTid(diff, 'fw'));
+  assert.equal(wLayout?.totalSize, 3, 'W must use the 1-byte a-side S three times');
+  assert.equal(wLayout?.members[0]?.hexType & 0xffff, aSTid, 'W.v must reference the a-side S TID');
+  assert.equal(wLayout?.members[1]?.offset, 1);
+  const aUTid = retTid(diff, 'fau');
+  const bUTid = retTid(diff, 'fbu');
+  assert.ok(aUTid && bUTid && aUTid !== bUTid, 'different-layout U defs must allocate distinct TIDs');
+  assert.equal(layoutsOf(diff, 'U').find((l) => l.tid === aUTid)?.totalSize, 1);
+  assert.equal(layoutsOf(diff, 'U').find((l) => l.tid === bUTid)?.totalSize, 8);
+
+  // Typedefs to the composite resolve per declaring unit.
+  const tdSame = await parseBatch([
+    ['a.h', 'struct S { int x; };\ntypedef struct S TS;\nTS fa(void);\nTS *fap(void);\n'],
+    ['b.h', 'struct S { int x; };\ntypedef struct S TS;\nTS fb(void);\n'],
+  ]);
+  assert.ok(fnOf(tdSame, 'fa') && fnOf(tdSame, 'fb'), 'same-layout typedef-to-struct functions must publish');
+  assert.equal(retTid(tdSame, 'fa'), retTid(tdSame, 'fb'));
+  assert.equal(retTid(tdSame, 'fap'), retTid(tdSame, 'fa'));
+  const tdDiff = await parseBatch([
+    ['a.h', 'struct S { char c; };\ntypedef struct S TS;\nTS fa(void);\n'],
+    ['b.h', 'struct S { int a; int b; };\ntypedef struct S TS;\nTS fb(void);\n'],
+  ]);
+  assert.notEqual(retTid(tdDiff, 'fa'), retTid(tdDiff, 'fb'), 'different-layout typedef-to-struct must keep per-unit TIDs');
+  assert.equal(tdDiff.types.find((t) => t.tid === retTid(tdDiff, 'fa'))?.bits, 8);
+  assert.equal(tdDiff.types.find((t) => t.tid === retTid(tdDiff, 'fb'))?.bits, 64);
+
+  // Shared includer: differing layouts -> only the includer's own
+  // refs are uncertain; same layouts -> includer refs stay valid.
+  const sharedDiff = await parseBatch([
+    ['a.h', 'struct S { char c; };\nstruct S fa(void);\n'],
+    ['b.h', 'struct S { int a; int b; };\nstruct S fb(void);\n'],
+    ['c.h', '#include "a.h"\n#include "b.h"\nstruct S fc(void);\nstruct S *fcp(void);\n'],
+  ]);
+  assert.ok(fnOf(sharedDiff, 'fa') && fnOf(sharedDiff, 'fb'), 'own-unit refs must survive a co-visible includer');
+  assert.equal(fnOf(sharedDiff, 'fc'), undefined, 'includer by-value ref seeing both layouts must be withheld');
+  assert.equal(retTid(sharedDiff, 'fcp'), TIL_PRIM.VOID, 'includer pointer ref seeing both layouts must degrade to void*');
+  assert.equal(retDepth(sharedDiff, 'fcp'), 1);
+  const sharedSame = await parseBatch([
+    ['a.h', 'struct S { int x; };\nstruct S fa(void);\n'],
+    ['b.h', 'struct S { int x; };\nstruct S fb(void);\n'],
+    ['c.h', '#include "a.h"\n#include "b.h"\nstruct S fc(void);\nstruct S *fcp(void);\n'],
+  ]);
+  assert.equal(retTid(sharedSame, 'fc'), retTid(sharedSame, 'fa'), 'identical-layout includer ref must stay published');
+  assert.equal(retTid(sharedSame, 'fcp'), retTid(sharedSame, 'fa'));
+  const onlyA = await parseBatch([
+    ['a.h', 'struct S { char c; };\nstruct S fa(void);\n'],
+    ['b.h', 'struct S { int a; int b; };\nstruct S fb(void);\n'],
+    ['c.h', '#include "a.h"\nstruct S fc(void);\nstruct S *fcp(void);\nstruct W { struct S v; };\nstruct W fw(void);\n'],
+  ]);
+  assert.equal(retTid(onlyA, 'fc'), retTid(onlyA, 'fa'), 'includer of a.h only must bind the a-side S');
+  assert.equal(retTid(onlyA, 'fcp'), retTid(onlyA, 'fa'));
+  assert.equal(layoutsOf(onlyA, 'W').find((l) => l.tid === retTid(onlyA, 'fw'))?.totalSize, 1, 'includer W must use the a-side 1-byte S');
+
+  // Conditional checks preserved, scoped per unit: conflicting
+  // variants inside a.h withhold a.h by-value (pointer keeps the
+  // a-side tag TID) while clean independent b.h stays published;
+  // same-layout conditional variants in one unit stay published.
+  const conditional = await parseBatch([
+    ['a.h', '#ifdef X\nstruct S { int x; };\n#else\nstruct S { char c; };\n#endif\nstruct S fa(void);\nstruct S *fap(void);\n'],
+    ['b.h', 'struct S { int x; };\nstruct S fb(void);\n'],
+  ]);
+  assert.equal(fnOf(conditional, 'fa'), undefined, 'conditional-conflicting a.h by-value ref must stay withheld');
+  assert.ok(fnOf(conditional, 'fb'), 'clean b.h def must not be poisoned by a.h conditional variants');
+  assert.equal(layoutsOf(conditional, 'S').find((l) => l.tid === retTid(conditional, 'fb'))?.totalSize, 4);
+  assert.ok(fnOf(conditional, 'fap'), 'a.h pointer to conditional struct must survive');
+  assert.notEqual(retTid(conditional, 'fap'), retTid(conditional, 'fb'), 'a.h pointer must keep its own (unknown-layout) S TID');
+  const conditionalSame = await parseBatch([
+    ['a.h', '#ifdef X\nstruct S { int x; };\n#else\nstruct S { int x; };\n#endif\nstruct S fa(void);\n'],
+  ]);
+  assert.ok(fnOf(conditionalSame, 'fa'), 'same-layout conditional variants must stay published');
+  assert.equal(layoutsOf(conditionalSame, 'S')[0]?.totalSize, 4);
+});
