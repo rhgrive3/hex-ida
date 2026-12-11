@@ -334,7 +334,7 @@ enum IrCallArgFlags : uint16_t {
 // Keep bit values distinct from IrCallArgFlags; mem_flags is already full.
 enum IrExtendedMemFlags : uint16_t {
   IR_MEM_PROLOGUE_CALLEE_SAVE = 1u << 2u,         // Proven ABI prologue callee-save (Call-ABI only; not C-elidable)
-  IR_MEM_PROLOGUE_SAVE_NO_FWD_ESCAPE = 1u << 3u,  // Proven prologue callee-save unreachable by forward SP escapes (all fixed escapes >= hi, no unbounded escape; C-elidable)
+  // Bit 3 reserved: a forward-only escape bound is not a C-elision proof.
 };
 
 struct IrInst {

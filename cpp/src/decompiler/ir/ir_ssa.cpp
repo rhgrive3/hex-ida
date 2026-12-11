@@ -2211,10 +2211,11 @@ static HexStatus mark_proven_callee_saved_spills(
           }
         }
       } else {
-        proven_abi_save[sid] |= 1u;
-        if (!has_unbounded_sp_escape && num_escaped_offs > 0u && escaped_offs[0] >= hi) {
-          proven_abi_save[sid] |= 2u;
-        }
+        // PR #10016 / HeyDeer 4888750080: an opaque callee receiving SP+16
+        // can read the saved X30 at SP+8 (negative displacement). A fixed
+        // escape above the store is ABI evidence only, never an elision proof.
+        // Regression: test_arm64_wave2_semantic_decode_native, cluster 7b.
+        proven_abi_save[sid] = 1u;
       }
     }
 
@@ -2266,17 +2267,14 @@ static HexStatus mark_proven_callee_saved_spills(
     }
   }
 
-  // Apply IR_MEM_CALLEE_SPILL, IR_MEM_PROLOGUE_CALLEE_SAVE,
-  // IR_MEM_PROLOGUE_SAVE_NO_FWD_ESCAPE, and IR_MEM_FRAME_RECORD flags.
+  // Apply IR_MEM_CALLEE_SPILL, IR_MEM_PROLOGUE_CALLEE_SAVE, and
+  // IR_MEM_FRAME_RECORD flags.
   for (uint32_t i = 0u; i < ni; ++i) {
     if (proven_spill[i] != 0u) {
       fn.insts[i].mem_flags |= IR_MEM_CALLEE_SPILL;
     }
     if ((proven_abi_save[i] & 1u) != 0u) {
       fn.insts[i].call_arg_flags |= IR_MEM_PROLOGUE_CALLEE_SAVE;
-    }
-    if ((proven_abi_save[i] & 2u) != 0u) {
-      fn.insts[i].call_arg_flags |= IR_MEM_PROLOGUE_SAVE_NO_FWD_ESCAPE;
     }
     if (mark_restore[i] != 0u) {
       fn.insts[i].mem_flags |= IR_MEM_CALLEE_SPILL;

@@ -4781,11 +4781,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               sp_table.is_derived(follow_copies(input.insts, inst_count, ui.src0))) {
             // Match the store-elision predicate below. A PHI may carry
             // a real input into a store that remains in the emitted C.
+            // PR #10016 / HeyDeer 4888750080: opaque SP+16 escape does not
+            // rule out a read of saved X30 at SP+8. Only independently
+            // proven spills/frame records qualify when the frame is exposed.
+            // The bounded-library-call path below separately checks overlap.
+            // Regression: test_arm64_wave2_semantic_decode_native, cluster 7b.
             if (follow_copies(input.insts, inst_count, ui.src1) != cs_idx ||
                 (ui.mem_flags & IR_MEM_VOLATILE) != 0u ||
                 (frame_record_only && (ui.mem_flags & IR_MEM_FRAME_RECORD) == 0u &&
-                 (ui.mem_flags & IR_MEM_CALLEE_SPILL) == 0u &&
-                 (ui.call_arg_flags & IR_MEM_PROLOGUE_SAVE_NO_FWD_ESCAPE) == 0u)) {
+                 (ui.mem_flags & IR_MEM_CALLEE_SPILL) == 0u)) {
               only_spills = false;
               break;
             }
