@@ -28,7 +28,7 @@ const transientStatuses = new Set([429, 500, 502, 503, 504]);
 const networkFailure = error => error instanceof TypeError || error?.name === 'TimeoutError' ||
   ['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'ERR_STREAM_PREMATURE_CLOSE'].includes(error?.code);
 
-async function downloadAttempt(name, fixture, url, temp, {fetchImpl, idleTimeoutMs}) {
+async function downloadAttempt(name, fixture, url, temp, {fetchImpl, idleTimeoutMs, totalTimeoutMs}) {
   const controller = new AbortController();
   let timer, timedOut = false, integrityFailed = false;
   const arm = () => {
@@ -38,6 +38,10 @@ async function downloadAttempt(name, fixture, url, temp, {fetchImpl, idleTimeout
       controller.abort(new Error(name + ': transfer idle timeout'));
     }, idleTimeoutMs);
   };
+  const deadline = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(name + ': transfer total timeout'));
+  }, totalTimeoutMs);
   arm();
   try {
     let response;
@@ -84,10 +88,11 @@ async function downloadAttempt(name, fixture, url, temp, {fetchImpl, idleTimeout
     return received;
   } finally {
     clearTimeout(timer);
+    clearTimeout(deadline);
   }
 }
 
-export async function fetchFixture(name, fixture, {sourceCommit, targetDir = REAL_FIXTURES_DIR, fetchImpl = fetch, delay = sleep, idleTimeoutMs = 120000} = {}) {
+export async function fetchFixture(name, fixture, {sourceCommit, targetDir = REAL_FIXTURES_DIR, fetchImpl = fetch, delay = sleep, idleTimeoutMs = 120000, totalTimeoutMs = 120000} = {}) {
   const fileName = path.basename(fixture.path);
   const target = path.join(targetDir, fileName);
   const relTarget = path.relative(ROOT, target);
@@ -103,9 +108,10 @@ export async function fetchFixture(name, fixture, {sourceCommit, targetDir = REA
   const sourcePath = fixture.path.split('/').map(encodeURIComponent).join('/');
   const url = fixture.url || `https://raw.githubusercontent.com/rhgrive3/hex/${sourceCommit}/${sourcePath}`;
   if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) throw new Error('invalid fixture idle timeout');
+  if (!Number.isFinite(totalTimeoutMs) || totalTimeoutMs <= 0 || totalTimeoutMs > 2147483647) throw new Error('invalid fixture total timeout');
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const received = await downloadAttempt(name, fixture, url, temp, {fetchImpl, idleTimeoutMs});
+      const received = await downloadAttempt(name, fixture, url, temp, {fetchImpl, idleTimeoutMs, totalTimeoutMs});
       await rename(temp, target);
       console.log(`${name}: fetched and verified ${relTarget} (${received} bytes)`);
       return;

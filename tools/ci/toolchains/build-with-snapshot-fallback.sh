@@ -14,6 +14,8 @@ if [[ -n "$requested" ]]; then
 else
   # A different recent timestamp can recover a missing historical pool
   # object or an unavailable index without relaxing signed package checks.
+  # Try the older snapshot second to avoid correlated missing objects at
+  # adjacent timestamps; the newest is a separate last-resort candidate.
   snapshots=("$(date -u -d '2 days ago' +%Y%m%dT000000Z)" "$(date -u -d '7 days ago' +%Y%m%dT000000Z)" "$(date -u -d '1 day ago' +%Y%m%dT000000Z)")
 fi
 scratch="$(mktemp -d "$out/.snapshot-attempt.XXXXXX")"
