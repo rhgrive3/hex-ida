@@ -66,14 +66,24 @@ for (const family of ["valignq", "vcompresspd", "vexpandps", "vcvtudq2ps", "vbro
   assert.equal(row.partialReason, PROVENANCE_PARTIAL, `${family} must carry the stable provenance reason`);
 }
 
-// (3) No promotion without the receiver brand: unbranded canonical rows keep
-// the exact/exact-with-intrinsic total for non-EVEX canonical owners (292 + 74
-// extended system lifters = 366) and zero unbranded EVEX rows gain exactness.
-assert.equal(
-  matrix.exactCount + matrix.exactWithIntrinsicCount,
-  374,
-  "only the established dedicated non-EVEX owners may add exact unbranded rows",
+// (3) Preserve the 374 previously verified non-EVEX exact rows (head
+// 20694cfc, PR fast run 48512593493). Commit cd8c3c90 adds one dedicated
+// MASKMOVDQU row, covered by x86-long64-closure-matrix.test.mjs. Account
+// for that row by identity instead of blindly increasing the total.
+const exactRows = matrix.rows.filter(
+  (row) => row.completeness === "exact" || row.completeness === "exact-with-intrinsic",
 );
+const maskmovRows = matrix.rows.filter((row) => row.name === "maskmovdqu");
+assert.equal(maskmovRows.length, 1, "the frozen denominator must contain exactly one MASKMOVDQU witness");
+assert.ok(exactRows.includes(maskmovRows[0]), "the dedicated MASKMOVDQU owner must prove the witness");
+assert.notEqual(maskmovRows[0].prefixKind, "evex", "the dedicated witness must not be EVEX");
+assert.equal(
+  exactRows.filter((row) => row.name !== "maskmovdqu").length,
+  374,
+  "the previously established dedicated non-EVEX exact-row count must not change",
+);
+assert.equal(matrix.exactCount + matrix.exactWithIntrinsicCount, exactRows.length,
+  "the matrix aggregate must match its exact rows");
 const evexExactRows = matrix.rows.filter(
   (row) => evexFamiliesFromDenominator.has(row.name) && (row.completeness === "exact" || row.completeness === "exact-with-intrinsic"),
 );
