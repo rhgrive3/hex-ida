@@ -1012,6 +1012,21 @@ void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d
   d.padding_count = g_ws.padding_count - start;
 }
 
+// Match Swift's affirmative nontrivial evidence; false triviality also
+// means indirect. Do not let an unrelated false hint erase a true one.
+bool has_nontrivial_return_hint(int32_t obj) {
+  if (obj < 0 || g_ws.nodes[obj].kind != JsonNode::OBJ) return false;
+  bool value = false;
+  constexpr const char* nontrivial[] = {"returnNonTrivialForCalls", "nonTrivialForCalls", "nonTrivial"};
+  for (const char* key : nontrivial) {
+    if (get_bool(obj, key, value) && value) return true;
+  }
+  constexpr const char* trivial[] = {"returnTrivialForCalls", "trivialForCalls"};
+  for (const char* key : trivial) {
+    if (get_bool(obj, key, value) && !value) return true;
+  }
+  return false;
+}
 TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
   TypeDesc d{};
   if (obj_id < 0 || g_ws.nodes[obj_id].kind != JsonNode::OBJ) return d;
@@ -1082,6 +1097,7 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
   }
 
   const int32_t aggregate = is_return ? obj_get(obj_id, "returnAggregate") : -1;
+  if (is_return) d.non_trivial_for_calls = has_nontrivial_return_hint(obj_id) || has_nontrivial_return_hint(aggregate);
   if (aggregate >= 0 && g_ws.nodes[aggregate].kind != JsonNode::BOOL &&
       g_ws.nodes[aggregate].kind != JsonNode::NUL) {
     read_structured_return_layout(obj_id, aggregate, d);
@@ -1901,6 +1917,7 @@ uint32_t hex_classify_arm64_abi_vector(
       if (get_bool(cp, "swiftAsync", bval) || get_bool(cp, "async", bval) ||
           get_bool(cp, "swift_async", bval)) g_ws.proto.swift_async = bval;
     }
+    if (has_nontrivial_return_hint(opts) || has_nontrivial_return_hint(obj_get(opts, "returnAggregate"))) g_ws.proto.ret.non_trivial_for_calls = true;
     classify_call_return(variant, g_ws.proto, g_ws.call_ret);
     write_return_json(writer, g_ws.call_ret);
   } else if (cstr_eq(op_str, "classifyFunctionReturn")) {
@@ -1966,6 +1983,15 @@ uint32_t hex_classify_arm64_abi_vector(
         (get_bool(return_hint, "returnsValue", returns) && !returns) ||
         (get_bool(fp, "returnsValue", returns) && !returns);
     if (explicit_no_return) g_ws.proto.ret.is_void = true;
+    const auto merged_nontrivial = [&](const char* key, bool wanted) {
+      const int32_t owner = obj_get(inp,key) >= 0 ? inp : opts;
+      bool value = false;
+      return get_bool(owner,key,value) && value == wanted;
+    };
+    const int32_t merged_aggregate = obj_get(inp,"returnAggregate") >= 0 ? obj_get(inp,"returnAggregate") : obj_get(opts,"returnAggregate");
+    g_ws.proto.ret.non_trivial_for_calls = has_nontrivial_return_hint(fp) || has_nontrivial_return_hint(obj_get(fp,"returnAggregate")) ||
+        merged_nontrivial("returnNonTrivialForCalls",true) || merged_nontrivial("nonTrivialForCalls",true) || merged_nontrivial("nonTrivial",true) ||
+        merged_nontrivial("returnTrivialForCalls",false) || merged_nontrivial("trivialForCalls",false) || has_nontrivial_return_hint(merged_aggregate);
     classify_function_return(variant, g_ws.proto, g_ws.call_ret);
     write_return_json(writer, g_ws.call_ret);
   } else {

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { AAPCS64_ABI, DARWIN_ARM64_ABI } from '../../js/targets/abi/index.js';
+import { AAPCS64_ABI, DARWIN_ARM64_ABI, DARWIN_SWIFT_ARM64_ABI } from '../../js/targets/abi/index.js';
 import { getHexEngineExports } from '../../js/core/hex-engine-wasm.js';
 import {
   inferArm64Abi,
@@ -867,6 +867,19 @@ test('PR #9993: new complex spellings and named aggregate ABI agree in JS and so
     for (const [side,actual] of [['JS',executeJsClassifier(suite.plugin,v)],['WASM',executeWasmClassifier(loaded.exports,classifier,suite.target,v)]]) {
       count++;
       try { assert.deepEqual(pick(actual),expected); } catch { failures.push({target:suite.target,id:v.id,side,expected,actual:pick(actual)}); }
+    }
+  }
+  for (const hint of [{}, {returnNonTrivialForCalls:true}, {trivialForCalls:false}, {nonTrivial:true}]) {
+    const expectedIndirect=Object.keys(hint).length>0;
+    const ret={returnType:'struct Pair',returnBits:128,bytes:16,alignment:8,aggregate:true,hfa:true,members:members('double'),returnsValue:true,...hint};
+    for(const operation of ['classifyCallReturn','classifyFunctionReturn']){
+      const vector={id:'swift-hfa-nontrivial',operation,input:operation==='classifyCallReturn'?{callPrototype:ret}:{functionPrototype:ret}};
+      const pick=o=>({indirect:o.indirect===true,regs:o.regs??(o.reg?[o.reg]:[]),...(o.indirect===true?{hiddenResultPointer:o.hiddenResultPointer}:{})});
+      const expected=expectedIndirect?{indirect:true,regs:[],hiddenResultPointer:'x8'}:{indirect:false,regs:['v0','v1']};
+      for(const [side,result] of [['JS',executeJsClassifier(DARWIN_SWIFT_ARM64_ABI,vector)],['WASM',executeWasmClassifier(loaded.exports,classifier,'arm64-darwin-swift',vector)]]) {
+        count++;
+        try{assert.deepEqual(pick(result),expected)}catch{failures.push({id:vector.id,side,hint,operation,expected,actual:pick(result)})}
+      }
     }
   }
   console.log('PR9993 integrated ABI checks',count-failures.length,'/',count,JSON.stringify(failures));
