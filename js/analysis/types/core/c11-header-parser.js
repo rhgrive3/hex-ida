@@ -3307,13 +3307,15 @@ export function parseLocalTypesHeader(source, options = {}) {
     }
     if (ref.kind!=='named') return null;
     // #10046: wide() and narrow() in opposite conditional arms bind
-    // to their own T. An unconditional use still needs full branch coverage.
+    // to their own T. An unconditional use compares every compatible
+    // declaration semantically below. Preserve the error-tolerant parser's
+    // existing "optional alias fixed" contract: a missing declaration in
+    // a world is not a contradictory type in that world. If every visible
+    // declaration that actually exists agrees, its type remains usable.
+    // Regression: tests/issue-9993-conditional-types.test.mjs.
     const useContext=parseContextMap(refContexts.get(ref)??'');
     const binds=(typedefBindingsByName.get(ref.name)||[]).filter((b)=>
       defVisibleToUnit(b.unitId,origin)&&(!conditionScoped||!contextsMutuallyExclusive(parseContextMap(b.context),useContext)));
-    if(conditionScoped&&binds.length&&!contextCoversAllWorlds(binds.map((b)=>parseContextMap(b.context)),useContext)){
-      return {uncertain:true,ptrDelta:ptr};
-    }
     // Ordinary primitive shadowing: a builtin primitive name with no
     // visible typedef keeps legacy primitive fallback, even if another
     // unit defines an enum/struct/typedef under the same name.
