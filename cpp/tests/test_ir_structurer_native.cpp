@@ -325,13 +325,20 @@ static void test_reference_switch_transfers() {
   assert(!structure_cfg_reference_for_test(b, {blocks, 4u, 0u}, {}).ok);
   targets[0].target_block = 1;
   blocks[0].switch_default = -1;
-  // Model an explicit predecessor guard; out-of-range values return before
-  // the table. The unreachable default must not fall into another label.
-  StructurerBlock guarded[5]{};
+  // #10024: a range check alone admits key=0, which is not a case.
+  // Admit exactly {-1, 2, 7}; all other inputs return before the table.
+  // The unreachable default must not fall into another label.
+  StructurerBlock guarded[7]{};
   for (uint32_t i = 0u; i < 4u; ++i) guarded[i] = blocks[i];
-  CExpr* condition = b.make_compare(CCMP_GT, key, b.make_const_int(7u, CType::i(32u), true), 0x0ffcu, 4u);
-  guarded[4] = {4u, 0x0ff8u, 0x0ffcu, nullptr, 0u, TERM_COND_FLAG, condition, nullptr, 3, 0};
-  const auto no_default = structure_cfg_reference_for_test(b, {guarded, 5u, 4u}, {});
+  for (uint32_t i = 0u; i < 3u; ++i) {
+    const uint32_t id = 4u + i;
+    const uint64_t pc = 0x0fe8u + 8u * i;
+    CExpr* condition = b.make_compare(CCMP_EQ, key,
+        b.make_const_int(static_cast<uint64_t>(expected[i]), CType::i(32u), true), pc + 4u, id);
+    guarded[id] = {id, pc, pc + 4u, nullptr, 0u, TERM_COND_FLAG, condition, nullptr, 0,
+        i == 2u ? 3 : static_cast<int32_t>(id + 1u)};
+  }
+  const auto no_default = structure_cfg_reference_for_test(b, {guarded, 7u, 4u}, {});
   assert(no_default.ok);
   const CStmt* table = nullptr;
   for (uint32_t i = 0u; i < no_default.root_block->stmt_count; ++i) {
@@ -344,9 +351,9 @@ static void test_reference_switch_transfers() {
   assert(unreachable.body->expr && unreachable.body->expr->kind == CEXPR_CALL &&
          unreachable.body->expr->text == "__builtin_trap");
   guarded[0].switch_default = -2;
-  assert(!structure_cfg_reference_for_test(b, {guarded, 5u, 4u}, {}).ok);
-  guarded[0].switch_default = 5;
-  assert(!structure_cfg_reference_for_test(b, {guarded, 5u, 4u}, {}).ok);
+  assert(!structure_cfg_reference_for_test(b, {guarded, 7u, 4u}, {}).ok);
+  guarded[0].switch_default = 7;
+  assert(!structure_cfg_reference_for_test(b, {guarded, 7u, 4u}, {}).ok);
 }
 
 static void test_switch_merge_inside_while_inf(bool merge_exits_loop) {
