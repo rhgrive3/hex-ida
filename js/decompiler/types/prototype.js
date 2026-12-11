@@ -853,10 +853,9 @@ function returnPrototype(ret, opts = {}) {
   const prototype = {
     returnType, returnClass, returnBits,
     aggregate:ret?.aggregate === true || /aggregate|struct|union|record|array|composite|tuple/.test(`${returnType} ${returnClass}`.toLowerCase()),
+    ...(ret?.hfaCount != null || ret?.hvaCount != null || opts.hfaCount != null ? {hfaCount:Number(ret?.hfaCount ?? ret?.hvaCount ?? opts.hfaCount)} : {}),
     returnsValue:returnType !== 'void' && returnClass !== 'void',
   };
-  const hfaCount = ret?.hfaCount ?? ret?.hvaCount ?? opts.hfaCount;
-  if (hfaCount != null) prototype.hfaCount = Number(hfaCount);
   // Keep the canonical type facts needed by profile classifiers.  The old
   // projection retained only a boolean aggregate bit and silently discarded
   // eightbyte classes, HFA/HVA members, padding, and indirect-result hints.

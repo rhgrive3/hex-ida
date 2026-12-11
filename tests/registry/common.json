@@ -18081,13 +18081,7 @@
     {
       "path": "tests/semantic-v2/integration-required-regression-gates.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "timeout after 300000ms (no output before timeout)"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/semantic-v2/integration-unknown.test.mjs",
