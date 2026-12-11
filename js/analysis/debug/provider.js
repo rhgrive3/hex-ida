@@ -168,7 +168,7 @@ export function createDebugIdentity(input = {}) {
   if (verdict === 'matched-authoritative' && identity.expected !== identity.observed) {
     fail('debug-identity-authoritative-requires-equal-identities');
   }
-  if (identity.method === 'filename') fail('debug-identity-filename-is-not-authority');
+  if (identity.method.trim().toLowerCase() === 'filename') fail('debug-identity-filename-is-not-authority');
   identity.digest = stableDigest({
     verdict: identity.verdict,
     providerId: identity.providerId,

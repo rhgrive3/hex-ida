@@ -39,7 +39,16 @@ test('issue #6194: LF_POINTER attributes Size and Kind determine pointer widthBi
   assert.equal(ptrMember.name, 'int *');
   assert.equal(ptrMember.widthBits, 96, 'Size=12 must yield widthBits: 96');
   assert.equal(ptrMember.class, 'pointer');
-  assert.equal(ptrMember.complete, true);
+  assert.equal(ptrMember.complete, false, 'Member pointer owner/representation is not decoded');
+
+  types.set(0x1005, {
+    kind: 'pointer',
+    referent: 0x0074,
+    attributes: (16 << 13) | (3 << 5),
+  });
+  const ptrMemberFunction = describeTypeIndex(0x1005, types);
+  assert.equal(ptrMemberFunction.widthBits, 128);
+  assert.equal(ptrMemberFunction.complete, false, 'Member function pointer must not claim a complete ordinary pointer type');
 
   types.set(0x1003, {
     kind: 'pointer',

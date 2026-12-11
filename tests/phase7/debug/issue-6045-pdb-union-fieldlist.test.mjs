@@ -30,14 +30,13 @@ const UNION_RECORD = Uint8Array.from([
 ]);
 
 const FIELDLIST_RECORD = Uint8Array.from([
-  0x10, 0x00, // length 16
+  0x0e, 0x00, // length 14 (16 bytes total including length prefix; already 4-byte aligned)
   0x03, 0x12, // LF_FIELDLIST
   0x0d, 0x15, // LF_MEMBER
   0x00, 0x00, // attributes 0
   0x74, 0x00, 0x00, 0x00, // typeIndex 0x74 (int32)
   0x00, 0x00, // offset 0 (literal numeric leaf)
   0x78, 0x00, // "x\0"
-  0xf1, 0xf1, // pad to 4-byte boundary
 ]);
 
 test('#6045: LF_UNION keeps its declared FieldList type index', () => {
@@ -77,13 +76,14 @@ test('#6045: union member layout resolves through the declared FieldList', () =>
 });
 
 test('#6045: forward declarations and unresolved field lists do not publish layouts', () => {
-  for (const mode of ['forward', 'missing-fields']) {
+  for (const mode of ['forward', 'missing-fields', 'mismatched-count']) {
     const bytes = header(UNION_RECORD.length + FIELDLIST_RECORD.length, { lastIndex: 0x1002 });
     bytes.set(UNION_RECORD, 56);
     bytes.set(FIELDLIST_RECORD, 56 + UNION_RECORD.length);
     const view = new DataView(bytes.buffer);
     if (mode === 'forward') view.setUint16(56 + 6, 0x80, true);
-    else view.setUint32(56 + 8, 0x1002, true);
+    else if (mode === 'missing-fields') view.setUint32(56 + 8, 0x1002, true);
+    else view.setUint16(56 + 4, 2, true);
     const parsed = parseTpiStream(bytes);
     assert.equal(parsed.types.get(0x1000).forwardReference, mode === 'forward');
     assert.deepEqual(new PdbDebugInfoProvider().aggregates({ parsed: { tpi: parsed } }), [], mode);
