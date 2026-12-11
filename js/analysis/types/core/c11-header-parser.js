@@ -1898,8 +1898,14 @@ export function parseLocalTypesHeader(source, options = {}) {
         if (entries?.length) {
           // Preserve bindings visible at the enum definition. Only an alias
           // missing in that world may be completed from later declarations.
-          const prior = bindingCutoff === null ? entries : entries.filter(entry => entry.sequence < bindingCutoff && !contextsMutuallyExclusive(entry.ctxMap, world));
-          return resolveBinding(prior.length ? prior : entries, world, nextSeen);
+          // Put prior declarations first, but retain forward candidates for
+          // worlds not covered by any prior binding. resolveBinding selects
+          // the first guaranteed binding independently in each world.
+          const ordered = bindingCutoff === null ? entries : [
+            ...entries.filter(entry => entry.sequence < bindingCutoff),
+            ...entries.filter(entry => entry.sequence >= bindingCutoff),
+          ];
+          return resolveBinding(ordered, world, nextSeen);
         }
         // A hidden typedef must not leak through the final global-map fallback.
         // Standard primitive names still use the target ABI below.

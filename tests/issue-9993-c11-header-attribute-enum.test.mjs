@@ -716,3 +716,17 @@ test("#10046: same line rebind",()=>{
  assert.equal(e.layoutUnknown ? null : e.size,1);
  assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn=>fn.name==='get'),true);
 });
+
+test("#10046: conditional forward fallback unsigned char",()=>{
+ const parsed=parseLocalTypesHeader("#ifdef X\ntypedef unsigned char A; int left(void);\n#else\nint right(void);\n#endif\ntypedef Future B; enum E : B { V=1 }; enum E get(void);\ntypedef unsigned char A; typedef A Future;");
+ const e=parsed.enums.get('E');
+ assert.equal(e.layoutUnknown ? null : e.size,1);
+ assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn=>fn.name==='get'),true);
+});
+
+test("#10046: conditional forward fallback unsigned int",()=>{
+ const parsed=parseLocalTypesHeader("#ifdef X\ntypedef unsigned char A; int left(void);\n#else\nint right(void);\n#endif\ntypedef Future B; enum E : B { V=1 }; enum E get(void);\ntypedef unsigned int A; typedef A Future;");
+ const e=parsed.enums.get('E');
+ assert.equal(e.layoutUnknown ? null : e.size,null);
+ assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn=>fn.name==='get'),false);
+});
