@@ -1856,11 +1856,11 @@ export function parseLocalTypesHeader(source, options = {}) {
   // its applicable worlds. Compare resolved primitive representations,
   // not alias spellings, while preserving the conditional world.
   // Executable regressions: tests/issue-9993-c11-header-attribute-enum.test.mjs.
-  const resolveEnumUnderlyingType = (underlyingType, defContext, { snapshot = false, unitId = refUnitIds.get(underlyingType) ?? 0 } = {}) => {
+  const resolveEnumUnderlyingType = (underlyingType, defContext, { snapshot = false, unitId = refUnitIds.get(underlyingType) ?? 0, bindingCutoff = snapshot ? typedefBindings.length : null } = {}) => {
     if (!underlyingType) return { status: 'unresolved' };
     // A typedef declaration invalidates cached definition-point resolutions.
     // Keep the final pass separate because it can see forward bindings.
-    const memoKey = JSON.stringify([snapshot, unitId, defContext ?? '', fingerprint(underlyingType)]);
+    const memoKey = JSON.stringify([snapshot, unitId, bindingCutoff, defContext ?? '', fingerprint(underlyingType)]);
     if (enumUnderlyingMemo.has(memoKey)) return enumUnderlyingMemo.get(memoKey);
     const histories = new Map();
     let splits = 0;
@@ -1875,14 +1875,14 @@ export function parseLocalTypesHeader(source, options = {}) {
       let order = 0;
       // The context-keyed legacy map collapses identical contexts across
       // files. Use the complete declaration list when source scopes exist.
-      const declarations = unitScopes
-        ? (enumTypedefBindingsByName.get(name) ?? []).filter(b => defVisibleToUnit(b.unitId, origin))
+      const declarations = unitScopes || bindingCutoff !== null
+        ? (enumTypedefBindingsByName.get(name) ?? []).filter(b => !unitScopes || defVisibleToUnit(b.unitId, origin))
           .map(b => [b.context, b])
         : [...history];
       const entries = declarations.map(([ctx, entry]) => ({
         ctxMap: parseContextMap(ctx), type: entry.type, fingerprint: fingerprint(entry.type),
         unitId: entry.unitId ?? scopeIdForLine(entry.line ?? 0),
-        line: entry.line ?? 0, order: order++, uncertain: entry.uncertain === true,
+        line: entry.line ?? 0, order: order++, sequence: entry.sequence ?? 0, uncertain: entry.uncertain === true,
       })).sort((a, b) => b.line - a.line || b.order - a.order);
       histories.set(key, entries);
       return entries;
@@ -1895,7 +1895,12 @@ export function parseLocalTypesHeader(source, options = {}) {
         if (!unitScopes && intrinsicallyUncertainTypedefs.has(cur.name)) return ambiguous();
         const nextSeen = new Set(seen).add(key);
         const entries = getHistory(cur.name, origin);
-        if (entries?.length) return resolveBinding(entries, world, nextSeen);
+        if (entries?.length) {
+          // Preserve bindings visible at the enum definition. Only an alias
+          // missing in that world may be completed from later declarations.
+          const prior = bindingCutoff === null ? entries : entries.filter(entry => entry.sequence < bindingCutoff && !contextsMutuallyExclusive(entry.ctxMap, world));
+          return resolveBinding(prior.length ? prior : entries, world, nextSeen);
+        }
         // A hidden typedef must not leak through the final global-map fallback.
         // Standard primitive names still use the target ABI below.
         if (entries && !resolvePrimitiveForAbi(cur.name)) return ambiguous();
@@ -2067,7 +2072,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const enumDefContext = uncertainConditionByLine.get(enumStart.line) ?? '';
       if (underlyingType) {
         const underlyingSnapshot = resolveEnumUnderlyingType(underlyingType, enumDefContext, { snapshot: true, unitId:scopeIdForLine(enumStart.line) });
-        enumUnderlyingSnapshots.set(def, { ...underlyingSnapshot, context: enumDefContext, unitId:scopeIdForLine(enumStart.line) });
+        enumUnderlyingSnapshots.set(def, { ...underlyingSnapshot, context: enumDefContext, unitId:scopeIdForLine(enumStart.line), bindingCutoff:typedefBindings.length });
       }
       noteTag(enumName,'enum',enumDefContext,enumStart.line,fileScope);
       let eHist = enumHistory.get(enumName);
@@ -2080,7 +2085,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const fwdDef = { name, items: [], isBitmask: false, underlyingType, size: 4, align: 4, signed: true, underlyingTilId: TIL_PRIM.I32 };
       const fwdContext = uncertainConditionByLine.get(enumStart.line) ?? '';
       const fwdSnapshot = resolveEnumUnderlyingType(underlyingType, fwdContext, { snapshot: true, unitId:scopeIdForLine(enumStart.line) });
-      enumUnderlyingSnapshots.set(fwdDef, { ...fwdSnapshot, context: fwdContext, unitId:scopeIdForLine(enumStart.line) });
+      enumUnderlyingSnapshots.set(fwdDef, { ...fwdSnapshot, context: fwdContext, unitId:scopeIdForLine(enumStart.line), bindingCutoff:typedefBindings.length });
       enums.set(name, fwdDef);
     }
     return setRefUnit({ kind: 'enum', name: name || 'int', ptrDepth: 0, isConst: false }, enumStart.line);
@@ -2743,7 +2748,7 @@ export function parseLocalTypesHeader(source, options = {}) {
             diagnostics.push({line:t.line,message:`Unresolved conditional typedef ${decl.name}`});
           }
           remember(aliasHistory,decl.name,typedefContext,{type:next,line:t.line});
-          const binding = {name:decl.name,unitId:scopeIdForLine(t.line),context:typedefContext,line:t.line,type:next,uncertain:bindingUncertain};
+          const binding = {name:decl.name,unitId:scopeIdForLine(t.line),context:typedefContext,line:t.line,type:next,uncertain:bindingUncertain,sequence:typedefBindings.length};
           typedefBindings.push(binding);
           const history = enumTypedefBindingsByName.get(decl.name) ?? [];
           history.push(binding);
@@ -2901,7 +2906,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         const snapped = enumUnderlyingSnapshots.get(def);
         return snapped && snapped.status !== 'unresolved'
           ? snapped
-          : resolveEnumUnderlyingType(def.underlyingType ?? null, context, {unitId});
+          : resolveEnumUnderlyingType(def.underlyingType ?? null, context, {unitId,bindingCutoff:snapped?.bindingCutoff ?? null});
       });
       const underlyingSigs = new Set(defs.map(({ def }, i) => {
         const result = underlyingResults[i];
@@ -2948,7 +2953,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const snapped=enumUnderlyingSnapshots.get(entry.def);
       const result=snapped&&snapped.status!=='unresolved'
         ? snapped
-        : resolveEnumUnderlyingType(entry.def.underlyingType??null, entry.context, {unitId:entry.unitId});
+        : resolveEnumUnderlyingType(entry.def.underlyingType??null, entry.context, {unitId:entry.unitId,bindingCutoff:snapped?.bindingCutoff ?? null});
       entry.result=result;
       if (result.status==='known') {
         entry.def.size=result.size||4;
@@ -3717,7 +3722,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     const snapshot = enumUnderlyingSnapshots.get(eDef);
     const resolved = snapshot && snapshot.status !== 'unresolved'
       ? snapshot
-      : resolveEnumUnderlyingType(eDef.underlyingType, snapshot?.context ?? '', {unitId:snapshot?.unitId});
+      : resolveEnumUnderlyingType(eDef.underlyingType, snapshot?.context ?? '', {unitId:snapshot?.unitId,bindingCutoff:snapshot?.bindingCutoff ?? null});
     if (resolved.status === 'known') {
       eDef.size = resolved.size || 4;
       eDef.align = resolved.align || eDef.size;

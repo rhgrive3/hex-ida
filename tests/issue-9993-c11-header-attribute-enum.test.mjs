@@ -691,3 +691,28 @@ test("#10046: ordinary forward", () => {
   assert.equal(e.layoutUnknown ? null : e.size, 2);
   assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn => fn.name === 'get'), true);
 });
+
+test("#10046: different aliases conflicting",()=>{
+ const parsed=parseLocalTypesHeader("#ifdef FEATURE\ntypedef A B; int left(void);\n#else\ntypedef C B; int right(void);\n#endif\nenum E : B { V=1 }; enum E get(void);\ntypedef unsigned char A;\ntypedef unsigned int C;\ntypedef unsigned short B;");
+ const e=parsed.enums.get('E');
+ assert.equal(e.layoutUnknown ? null : e.size,null);
+ assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn=>fn.name==='get'),false);
+});
+test("#10046: different aliases equivalent",()=>{
+ const parsed=parseLocalTypesHeader("#ifdef FEATURE\ntypedef A B; int left(void);\n#else\ntypedef C B; int right(void);\n#endif\nenum E : B { V=1 }; enum E get(void);\ntypedef unsigned char A;\ntypedef unsigned char C;\ntypedef unsigned short B;");
+ const e=parsed.enums.get('E');
+ assert.equal(e.layoutUnknown ? null : e.size,1);
+ assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn=>fn.name==='get'),true);
+});
+test("#10046: same alias rebind",()=>{
+ const parsed=parseLocalTypesHeader("#ifdef FEATURE\ntypedef A B; int left(void);\n#else\ntypedef A B; int right(void);\n#endif\nenum E : B { V=1 }; enum E get(void);\ntypedef unsigned char A;\ntypedef unsigned short B;");
+ const e=parsed.enums.get('E');
+ assert.equal(e.layoutUnknown ? null : e.size,1);
+ assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn=>fn.name==='get'),true);
+});
+test("#10046: same line rebind",()=>{
+ const parsed=parseLocalTypesHeader("typedef A B; enum E : B { V=1 }; enum E get(void); typedef unsigned char A; typedef unsigned short B;");
+ const e=parsed.enums.get('E');
+ assert.equal(e.layoutUnknown ? null : e.size,1);
+ assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn=>fn.name==='get'),true);
+});
