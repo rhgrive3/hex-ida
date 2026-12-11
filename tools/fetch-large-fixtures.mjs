@@ -23,6 +23,8 @@ async function main() {
 
 // #10042: each attempt covers the headers and the entire body. The idle
 // deadline moves on every chunk; integrity failures are never retried.
+// The independent 15-minute attempt limit permits slow but progressing
+// large transfers (e.g. 63 MB at 500 kB/s), without unbounded trickle.
 class TransientFixtureError extends Error {}
 const transientStatuses = new Set([429, 500, 502, 503, 504]);
 const networkFailure = error => error instanceof TypeError || error?.name === 'TimeoutError' ||
@@ -92,7 +94,7 @@ async function downloadAttempt(name, fixture, url, temp, {fetchImpl, idleTimeout
   }
 }
 
-export async function fetchFixture(name, fixture, {sourceCommit, targetDir = REAL_FIXTURES_DIR, fetchImpl = fetch, delay = sleep, idleTimeoutMs = 120000, totalTimeoutMs = 120000} = {}) {
+export async function fetchFixture(name, fixture, {sourceCommit, targetDir = REAL_FIXTURES_DIR, fetchImpl = fetch, delay = sleep, idleTimeoutMs = 120000, totalTimeoutMs = 900000} = {}) {
   const fileName = path.basename(fixture.path);
   const target = path.join(targetDir, fileName);
   const relTarget = path.relative(ROOT, target);
