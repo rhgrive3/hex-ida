@@ -252,6 +252,25 @@ def resolve_known(g,i,facts):
   k,v,e=g.node(i)
   if k!='branch' or v not in facts:return i
   i=e[0 if facts[v] else 1]
+def live_predicate_masks(g,entry,bits):
+ # Conservative backward may-reach sets, including loop backedges.
+ # Resolve jump/goto chains just as the paired comparison does.
+ live={};reverse=collections.defaultdict(list);todo=[g.resolve(entry)]
+ while todo:
+  i=todo.pop()
+  if i in live:continue
+  k,v,edges=g.node(i)
+  live[i]=bits.get(v,0) if k=='branch' else 0
+  for edge in edges:
+   j=g.resolve(edge);reverse[j].append(i)
+   if j not in live:todo.append(j)
+ queue=collections.deque(i for i,mask in live.items() if mask)
+ while queue:
+  i=queue.popleft()
+  for pred in reverse[i]:
+   mask=live[pred]|live[i]
+   if mask!=live[pred]:live[pred]=mask;queue.append(pred)
+ return live
 def compare(a,b):
  try:
   pa,da,g,x=parse(a);pb,db,h,y=parse(b)
@@ -262,10 +281,15 @@ def compare(a,b):
   # Limit the path state to repeated immutable predicates. All untracked
   # conditions retain the original nondeterministic comparison.
   tracked=set(sorted((v for v in gc.keys()|hc.keys() if max(gc[v],hc[v])>1),key=repr)[:8])
+  bits={v:1<<i for i,v in enumerate(sorted(tracked,key=repr))}
+  glive=live_predicate_masks(g,x,bits);hlive=live_predicate_masks(h,y,bits)
   todo=[(x,y,(),None)];seen=set();parents={}
   while todo:
    x,y,known,parent=todo.pop();facts=dict(known)
    x,y=resolve_known(g,x,facts),resolve_known(h,y,facts)
+   # Drop a fact only when neither graph can test it again.
+   mask=glive.get(x,0)|hlive.get(y,0)
+   known=tuple((v,truth) for v,truth in known if bits[v]&mask)
    state=(x,y,known)
    if state in seen:continue
    seen.add(state);parents[state]=parent;ka,va,ea=g.node(x);kb,vb,eb=h.node(y)
@@ -330,6 +354,20 @@ def selftest():
   first='if ((uint32_t)a == 1) {\n '+change+'\n if ((uint32_t)a == 1) {\n return 1;\n }\n}\nreturn 0;'
   second='if ((uint32_t)a == 1) {\n '+change+'\n return 1;\n}\nreturn 0;'
   if compare(fn(first,'uint64_t a'),fn(second,'uint64_t a'))[0]=='proved':raise AssertionError('mutable or escaped parameter')
+ # Eight optional repeated predicates generate 3**8 histories.
+ # The shared suffix must not multiply facts that are already dead.
+ blocks=[]
+ for i in range(1,9):
+  blocks.append('if (b == '+str(i)+') {\n if (a == '+str(i)+') {\n if (a == '+str(i)+') {\n c += 1;\n }\n }\n}')
+ prefix='\n'.join(blocks)+'\n'
+ suffix='\n'.join('c += '+str(i)+';' for i in range(1,46))+'\nreturn c;'
+ params='uint64_t a, uint64_t b, int c'
+ result=compare(fn(prefix+suffix,params),fn(prefix+suffix,params))
+ if result[0]!='proved' or result[1]>1000:raise AssertionError(('dead predicate history',result))
+ if compare(fn(prefix+suffix,params),fn(prefix+suffix.replace('c += 45;','c += 46;'),params))[0]=='proved':raise AssertionError('dead predicate suffix mutation')
+ loop='while (a == 1) {\n c += 1;\n if (a == 1) {\n c += 2;\n }\n}\nreturn c;'
+ simplified='while (a == 1) {\n c += 1;\n c += 2;\n}\nreturn c;'
+ if compare(fn(loop,params),fn(simplified,params))[0]!='proved':raise AssertionError('loop predicate liveness')
  print('CFG diagnostic self-tests passed')
 if __name__=='__main__':
  if len(sys.argv)==2 and sys.argv[1]=='--self-test':selftest()
