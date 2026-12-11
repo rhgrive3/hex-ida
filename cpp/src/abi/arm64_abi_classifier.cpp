@@ -2324,6 +2324,16 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
   const bool is_ptr = (ret.is_pointer == TriBool::TRUE_VAL) || has_pointer_spelling(type, cls);
   const bool is_complex = !is_ptr && has_complex_spelling(type, cls, ret.has_layout || ret.members != nullptr || ret.is_aggregate == TriBool::TRUE_VAL);
   if (is_complex && !ret.has_layout && ret.members == nullptr) {
+    if (ret.indirect_result || str_eq_ci(cls, "indirect")) {
+      if (ret.bits == 0u) {
+        out.is_void = false;
+        out.aggregate = true;
+        out.partial = true;
+        out.abi_class = AbiClass::AGGREGATE_UNPROVEN;
+        out.reason = "aapcs64-aggregate-return-size-not-proven";
+      } else make_indirect_return(out, 64u);
+      return;
+    }
     if (ret.is_hfa == TriBool::INVALID || ret.is_hva == TriBool::INVALID) {
       out.is_void = false;
       out.bits = ret.bits;
@@ -2421,7 +2431,7 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
   // AAPCS64 long double is IEEE binary128; Darwin normalizes that spelling
   // to double before entering this shared path. Explicit widths still win.
   const uint32_t scalar_default =
-      (!is_ptr && !aggregate && has_long_double_spelling(type)) ? 128u : 64u;
+      (!is_ptr && !aggregate && (has_long_double_spelling(type) || has_fp128_prefix(type))) ? 128u : 64u;
   const uint32_t return_bits = aggregate
                                    ? (explicit_bits > 0u ? explicit_bits : (layout.valid ? layout.bits : 0u))
                                    : (explicit_bits > 0u ? explicit_bits : scalar_default);

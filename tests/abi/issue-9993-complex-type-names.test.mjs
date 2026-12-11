@@ -181,5 +181,14 @@ for(const [label,bits,base,fn,ret,fr] of [
  verify("complex function null width",classifyAAPCS64FunctionReturn({functionPrototype:proto,returnBits:null}),["v0","v1"]);
  verify("complex function contradictory width",classifyAAPCS64FunctionReturn({functionPrototype:proto,returnBits:64}),[]);
 }
+for (const profile of [AAPCS64_ABI, DARWIN_ARM64_ABI]) {
+ const proto={returnType:"double _Complex",returnBits:128,indirectResult:true,returnsValue:true};
+ assert.equal(profile.classifyCallReturn({callPrototype:proto}).indirect,true);
+ assert.equal(profile.classifyFunctionReturn({functionPrototype:proto}).indirect,true);
+ for (const p of [{returnType:"T",returnBits:48,hfa:true,members:2,elementBits:24},{returnType:"T",returnBits:64,hva:true,members:2,elementBits:32}]) {
+  assert.equal(profile.classifyCallReturn({callPrototype:p}).partial,true);
+  assert.equal(profile.classifyFunctionReturn({functionPrototype:p}).partial,true);
+ }
+}
 console.log("JS ABI "+passed+"/"+total+" PASS");
 process.exitCode=passed===total?0:1;

@@ -583,6 +583,7 @@ function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, co
     return { invalid:true };
   }
   const kind = hvaMeta.value === true || cls.includes('hva') ? 'hva' : 'hfa';
+  if (!(kind === 'hva' ? [64,128] : [16,32,64,128]).includes(elementBits)) return { invalid:true };
   const elementBytes = leafMembers?.[0]?.bytes ?? layoutEvidence?.members?.[0]?.bytes ?? Math.ceil(elementBits / 8);
   const bytes = layoutEvidence?.bytes ?? elementBytes * members;
   if (layoutEvidence && (leafMembers.length !== members
@@ -694,7 +695,8 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
     || isComplex
     ||/aggregate|struct|union|record|array|composite/.test(type+' '+cls));
   const explicitReturnBits = explicitReturnBitsOf(proto.returnBits, proto.bits);
-  if (!isPointer && isComplex && !aggregateLayoutDescriptorPresent(proto) && !malformedReturnAggregate && proto?.indirectResult !== true && cls !== 'indirect') {
+  if (!isPointer && isComplex && !aggregateLayoutDescriptorPresent(proto) && !malformedReturnAggregate) {
+    if (proto?.indirectResult === true || cls === 'indirect') return explicitReturnBits != null ? indirectReturnResult(pointerBits) : { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true, reason:'aapcs64-aggregate-return-size-not-proven' };
     return complexReturnWithoutLayout(proto, type, cls, opts, explicitReturnBits);
   }
   const aggregateLayout = aggregate ? aggregateReturnLayout(proto, explicitReturnBits) : null;
@@ -793,7 +795,8 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
     || isComplex
     ||/aggregate|struct|union|record|array|composite/.test(type+' '+cls));
   const explicitReturnBits = explicitReturnBitsOf(opts?.returnBits, proto?.returnBits, proto?.bits);
-  if (!isPointer && isComplex && !aggregateLayoutDescriptorPresent(proto) && !malformedReturnAggregate && proto?.indirectResult !== true && cls !== 'indirect') {
+  if (!isPointer && isComplex && !aggregateLayoutDescriptorPresent(proto) && !malformedReturnAggregate) {
+    if (proto?.indirectResult === true || cls === 'indirect') return explicitReturnBits != null ? indirectReturnResult(pointerBits) : { reg:null, regs:[], bits:null, bytes:null, aggregate:true, partial:true, reason:'aapcs64-aggregate-return-size-not-proven' };
     return complexReturnWithoutLayout(proto, type, cls, opts, explicitReturnBits, true);
   }
   const aggregateLayout = aggregate ? aggregateReturnLayout(proto, explicitReturnBits) : null;
