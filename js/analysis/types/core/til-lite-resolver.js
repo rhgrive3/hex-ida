@@ -449,6 +449,9 @@ export class TilLiteResolver {
     if (typeof tidOrName === 'string') {
       for (const src of this._orderedSources(slotMask)) {
         if (src.view) {
+          // An ambiguous name in a higher-priority source is not a miss.
+          // Do not silently substitute an unrelated lower-priority type.
+          if (src.view.isTypeNameAmbiguous?.(tidOrName)) return null;
           const hit = src.view.getTypeByName(tidOrName);
           if (hit) return { ...hit, source: src.source, packId: src.packId };
         }

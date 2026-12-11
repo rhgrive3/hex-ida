@@ -111,6 +111,7 @@ export const HEX_SCALAR_AUX = Object.freeze({
 
 export const HEX_TYPE_INVALID = 0xFFFFFFFF;
 
+/** @param {{baseTilId?: number, ptrDepth?: number, isConst?: boolean, isPacSigned?: boolean, kindTag?: number, auxMeta?: number}} [options] */
 export function makeHexTypeId({
   baseTilId = TIL_TYPE_UNKNOWN,
   ptrDepth = 0,
