@@ -534,6 +534,33 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       assert.deepEqual(executeJsClassifier(suite.plugin, vec), expected, suite.target);
       assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected, suite.target);
     }
+    // #10047: explicit scalar overrides and every complex width witness
+    // are independent; null input keys mask defaults with no prototype.
+    for (const [input, opts, expected] of [
+      [{ returnType:null }, { returnType:'float', returnBits:32 }, null],
+      [{ returnClass:null }, { returnClass:'fp', returnBits:32 }, null],
+      [{ returnType:null, returnsValue:null }, { returnType:'float', returnsValue:true, returnBits:32 }, null],
+      [{ returnType:'float', returnBits:null }, { returnBits:32 }, { reg:'v0', bits:64 }],
+    ]) {
+      const vec = { id:'function-return-no-prototype-mask', operation:'classifyFunctionReturn', input, opts };
+      assert.deepEqual(executeJsClassifier(suite.plugin, vec), expected, suite.target);
+      assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected, suite.target);
+    }
+    for (const [proto, opts, partial] of [
+      [{ returnType:'double _Complex', returnBits:64 }, { returnBits:128 }, true],
+      [{ returnType:'double _Complex', returnBits:128, bits:64 }, { returnBits:128 }, true],
+      [{ returnType:'double _Complex', returnBits:128, sizeBits:64 }, { returnBits:128 }, true],
+      [{ returnType:'double _Complex', returnBits:128 }, { returnBits:128 }, false],
+      [{ returnType:'double _Complex', sizeBits:128 }, {}, false],
+    ]) {
+      const vec = { id:'function-return-complex-width-evidence', operation:'classifyFunctionReturn',
+        input:{ functionPrototype:proto }, opts };
+      const js = executeJsClassifier(suite.plugin, vec);
+      const wasm = executeWasmClassifier(wasmExports, classifierExport, suite.target, vec);
+      assert.equal(!!js.partial, partial, suite.target);
+      assert.deepEqual(js.regs, partial ? [] : ['v0','v1'], suite.target);
+      assert.deepEqual(wasm, js, suite.target);
+    }
     for (const [operation, input] of [
       ['classifyCallReturn', { callPrototype:{ returnType:'const long double' } }],
       ['classifyFunctionReturn', { returnType:'const long double' }],

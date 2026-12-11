@@ -2388,9 +2388,11 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
          (long_double_64 ? (ret.alignment >= nat_align && (total_bytes % ret.alignment) == 0u)
                          : (ret.alignment == nat_align)));
     const bool ok = elem_bits > 0u &&
-        (ret.bits > 0u || ret.bytes > 0u) &&
+        (ret.bits > 0u || ret.bytes > 0u || ret.complex_return_width_evidence > 0u) &&
         (ret.bits == 0u || ret.bits == total_bits) &&
         (ret.bytes == 0u || ret.bytes == total_bytes) &&
+        !ret.complex_return_width_conflict &&
+        (ret.complex_return_width_evidence == 0u || ret.complex_return_width_evidence == total_bits) &&
         align_ok &&
         ret.is_hfa != TriBool::FALSE_VAL &&
         ret.is_hva != TriBool::TRUE_VAL && !str_contains_ci(cls, "hva") &&

@@ -2003,18 +2003,52 @@ uint32_t hex_classify_arm64_abi_vector(
     // with null. Input keys mask opts before the prototype fallback, just
     // as classifyAAPCS64FunctionReturn sees {...opts, ...input}.
     // Regression: arm64-abi-wasm-js-conformance.test.mjs.
-    if (fp >= 0) {
+    {
       const auto owner = [&](const char* key) {
         return obj_get(inp, key) >= 0 ? inp : opts;
       };
       const char* hint = nullptr;
+      // #10047: null input masks a default even without a prototype
+      // (opts float/32, input returnType:null => no register).
+      // With a prototype, a null/empty scalar hint falls back to it.
       if (get_str(owner("returnType"), "returnType", hint) && hint[0] != '\0')
         g_ws.proto.ret.type_name = hint;
+      else if (fp < 0 && merged_obj("returnType") >= 0)
+        g_ws.proto.ret.type_name = nullptr;
       if (get_str(owner("returnClass"), "returnClass", hint) && hint[0] != '\0')
         g_ws.proto.ret.abi_class_hint = hint;
+      else if (fp < 0 && merged_obj("returnClass") >= 0)
+        g_ws.proto.ret.abi_class_hint = nullptr;
       uint32_t bits = 0u;
       if (get_u32(owner("returnBits"), "returnBits", bits))
         g_ws.proto.ret.bits = bits;
+      else if (fp < 0 && merged_obj("returnBits") >= 0)
+        g_ws.proto.ret.bits = 0u;
+      if (fp < 0 && merged_obj("returnsValue") >= 0) {
+        bool value = false;
+        g_ws.proto.ret.returns_value = get_bool(owner("returnsValue"), "returnsValue", value) && value;
+      }
+      // #10047: double _Complex/64 plus an explicit 128-bit option must
+      // not erase the contradictory prototype width. Keep every non-null
+      // width witness independent of the scalar override. The native
+      // classifier checks these only for the layout-free complex path.
+      // Regression: arm64-abi-wasm-js-conformance.test.mjs.
+      const auto record_width = [&](int32_t obj, const char* key) {
+        const int32_t node = obj_get(obj, key);
+        if (!present_metadata(node)) return;
+        uint32_t width = 0u;
+        if (!get_u32(obj, key, width) || width == 0u ||
+            (g_ws.proto.ret.complex_return_width_evidence != 0u &&
+             g_ws.proto.ret.complex_return_width_evidence != width)) {
+          g_ws.proto.ret.complex_return_width_conflict = true;
+          return;
+        }
+        g_ws.proto.ret.complex_return_width_evidence = width;
+      };
+      record_width(owner("returnBits"), "returnBits");
+      record_width(fp, "returnBits");
+      record_width(fp, "bits");
+      record_width(fp, "sizeBits");
     }
     // The classifier's bool cannot distinguish an omitted hint from an
     // explicit false. Preserve that distinction at the JSON boundary, using

@@ -160,6 +160,10 @@ struct TypeDesc {
   uint32_t member_count;
   const PaddingSpan* padding;
   uint32_t padding_count;
+  // Function-return boundary evidence, kept separately from the effective
+  // scalar override. Only the layout-free complex path consumes it.
+  uint32_t complex_return_width_evidence = 0u;
+  bool complex_return_width_conflict = false;
 };
 
 struct CallPrototype {
