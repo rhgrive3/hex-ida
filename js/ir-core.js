@@ -1098,6 +1098,14 @@ function isValueUsedOnlyWithinPreservedLowBits(value, preservedLowBits) {
   return visit(value, 0);
 }
 
+// #10045: an explicit call state write overrides ABI preservation,
+// including Win64's low 128-bit vector lane. All restoration paths and
+// the evidence seal share this exclusion.
+function callExplicitlyWritesRegister(call, registerId) {
+  return Array.isArray(call?.extra?.explicitStateWrites)
+    && call.extra.explicitStateWrites.includes(registerId);
+}
+
 export function restoreCanonicalPreservedStateReads(projected, adapter, history = null) {
   const observer = { records:[], sources:new WeakSet(), count:0, selection:null };
   let callerSaved = [];
@@ -1134,7 +1142,7 @@ export function restoreCanonicalPreservedStateReads(projected, adapter, history 
     if (!reg || (callerSavedSet.has(reg) && !(partial && isValueUsedOnlyWithinPreservedLowBits(inst.dst, partial.preservedLowBits)))) continue;
     const unknown = inst.args[0]?.value;
     const call = unknown?.def;
-    if (unknown?.kind !== LEGACY_VK.UNDEF || call?.op !== LEGACY_OP.CALL) continue;
+    if (unknown?.kind !== LEGACY_VK.UNDEF || call?.op !== LEGACY_OP.CALL || callExplicitlyWritesRegister(call, reg)) continue;
     const selection = { candidates:[], unavailable:observer.records.length >= 1024 || callerSavedSet.size > 512 };
     const reaching = selectReachingRegisterValue(projected, call, reg, inst.dst?.bits ?? unknown.bits, unknown, selection);
     if (!reaching) continue;
@@ -1170,7 +1178,7 @@ export function restoreCanonicalPreservedStateReads(projected, adapter, history 
       if (unknown?.kind !== LEGACY_VK.UNDEF || call?.op !== LEGACY_OP.CALL) continue;
       const reg = String(unknown.reg || phi.dst?.reg || phi.reg || '');
       const partial = callerSavedSet.has(reg) ? (partialPreservedByPhysicalId.get(reg) ?? null) : null;
-      if (!reg || (callerSavedSet.has(reg) && !(partial && isValueUsedOnlyWithinPreservedLowBits(phi.dst, partial.preservedLowBits)))) continue;
+      if (!reg || callExplicitlyWritesRegister(call, reg) || (callerSavedSet.has(reg) && !(partial && isValueUsedOnlyWithinPreservedLowBits(phi.dst, partial.preservedLowBits)))) continue;
       const selection = { candidates:[], unavailable:observer.records.length >= 1024 || callerSavedSet.size > 512 };
       const reaching = selectReachingRegisterValue(projected, call, reg, phi.dst?.bits ?? unknown.bits, unknown, selection);
       if (!reaching) continue;
@@ -1220,7 +1228,7 @@ export function restoreCanonicalPreservedStateReads(projected, adapter, history 
           ? isExtractWithinPreservedLowBits(inst, unknown, partial.preservedLowBits)
           : (Number.isSafeInteger(argBits) && argBits > 0 && argBits <= partial.preservedLowBits)
       ));
-      if (!reg || (callerSavedSet.has(reg) && !partialAllowed)) continue;
+      if (!reg || callExplicitlyWritesRegister(call, reg) || (callerSavedSet.has(reg) && !partialAllowed)) continue;
       const selection = { candidates:[], unavailable:observer.records.length >= 1024 || callerSavedSet.size > 512 };
       const reaching = selectReachingRegisterValue(projected, call, reg, argument.bits ?? unknown.bits, unknown, selection);
       if (!reaching) continue;
@@ -1252,7 +1260,7 @@ export function restoreCanonicalPreservedStateReads(projected, adapter, history 
         const call = unknown?.def;
         if (unknown?.kind !== LEGACY_VK.UNDEF || call?.op !== LEGACY_OP.CALL) continue;
         const reg = String(unknown.reg || '');
-        if (!reg || callerSavedSet.has(reg)) continue;
+        if (!reg || callExplicitlyWritesRegister(call, reg) || callerSavedSet.has(reg)) continue;
         const selection = { candidates:[], unavailable:observer.records.length >= 1024 || callerSavedSet.size > 512 };
         const reaching = selectReachingRegisterValue(projected, call, reg, unknown.bits, unknown, selection);
         if (!reaching) continue;
@@ -1299,6 +1307,7 @@ function sealFacadePreservedStateHistory(projected, observer, constants, typedRe
               && event.argument.value === event.after && event.argument.bits === event.afterBits))
       && event.source.extra?.abiPreservedState === true && event.source.extra?.abiPreservedStateEvidence === event.evidence
       && event.before.def === event.call && event.call.op === LEGACY_OP.CALL
+      && !callExplicitlyWritesRegister(event.call, event.registerId)
       && event.inputs.every(input => input.value.def === input.definition)
       && event.candidates[0]?.value === event.after
       && (!event.callerSaved.includes(event.registerId)

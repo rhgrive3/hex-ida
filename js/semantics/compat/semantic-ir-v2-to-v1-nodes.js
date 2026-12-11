@@ -1393,6 +1393,10 @@ export function projectNode(node, context) {
         if (stateId) explicitStateWrites.add(stateId);
         clearPhysicalState(state, context);
       }
+      // #10045: preserve explicit write provenance for the subsequent
+      // facade restoration pass; ABI preservation is not stronger evidence.
+      // Regression: x86-abi-type-clobber.test.mjs.
+      inst.extra.explicitStateWrites = [...explicitStateWrites];
       const partialByPhysicalId = new Map();
       for (const entry of inst.extra.partialVectorClobbers || []) {
         if (entry?.physicalId && Number.isSafeInteger(entry.preservedLowBits) && entry.preservedLowBits > 0) {

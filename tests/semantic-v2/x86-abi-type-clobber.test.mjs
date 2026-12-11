@@ -545,3 +545,25 @@ test('Win64 partialVectorClobbers direct-arg rejects upper-lane BFX extract with
     assert.equal(highExtract.args[0].value.id, undefVal.id);
   }
 });
+
+test('#10045: explicit call state writes block all low-lane facade restoration', async () => {
+  const { restoreCanonicalPreservedStateReads } = await import('../../js/ir-core.js');
+  const adapter = semanticAbiAdapter(MICROSOFT_X64_ABI, {architecture:'x86_64',platform:'windows'});
+  for (const explicitlyWritten of [true,false]) {
+    const before = {id:1,reg:'ymm6',kind:'def',bits:256,uses:[],def:null};
+    const pre = {id:1,op:'mov',row:0,block:0,dst:before,args:[],extra:{}};
+    before.def=pre;
+    const call = {id:2,op:'call',row:1,block:0,dst:null,args:[],
+      clobbers:[...adapter.callerSaved()],extra:{explicitStateWrites:explicitlyWritten?['ymm6']:['ymm7']}};
+    const unknown = {id:2,reg:'ymm6',kind:'undef',bits:256,uses:[],def:call};
+    const out = {id:3,reg:null,kind:'def',bits:128,uses:[],def:null};
+    const low = {id:3,op:'bfx',sub:'extract',row:2,block:0,dst:out,
+      args:[{value:unknown,bits:256}],extra:{lsb:0,width:128}};
+    out.def=low; unknown.uses.push(low);
+    const projected={blocks:[{index:0,insts:[pre,call,low],phis:[]}],
+      instructions:[pre,call,low],values:[before,unknown,out],dominators:{0:new Set([0])}};
+    const observer=restoreCanonicalPreservedStateReads(projected,adapter);
+    assert.equal(low.args[0].value,explicitlyWritten?unknown:before);
+    assert.equal(observer.count,explicitlyWritten?0:1);
+  }
+});
