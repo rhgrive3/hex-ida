@@ -2396,6 +2396,7 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
         align_ok &&
         ret.is_hfa != TriBool::FALSE_VAL &&
         ret.is_hva != TriBool::TRUE_VAL && !str_contains_ci(cls, "hva") &&
+        !ret.complex_return_member_metadata_present &&
         ret.member_count == 0u && ret.element_bits == 0u;
     if (!ok) {
       out.is_void = false;

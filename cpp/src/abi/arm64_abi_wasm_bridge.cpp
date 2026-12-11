@@ -1032,6 +1032,16 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
   if (obj_id < 0 || g_ws.nodes[obj_id].kind != JsonNode::OBJ) return d;
 
   if (is_return) {
+    // #10047: layout-free double _Complex with sizeBits=128 and memberCount=3
+    // is unproven in JS, even when a member hint is null or zero. Retain
+    // presence rather than numeric value; the layout-free return path alone
+    // consumes it. Regression: arm64-abi-wasm-js-conformance.test.mjs.
+    constexpr const char* kMemberMetadata[] = {"members", "fields", "elements",
+        "memberCount", "count", "elementBits", "memberBits", "returnElementBits",
+        "hfaCount", "hvaCount"};
+    for (const char* key : kMemberMetadata) {
+      if (obj_get(obj_id, key) >= 0) d.complex_return_member_metadata_present = true;
+    }
     if (!get_str(obj_id, "returnType", d.type_name)) {
       if (!get_str(obj_id, "ret", d.type_name)) get_str(obj_id, "result", d.type_name);
     }

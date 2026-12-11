@@ -164,6 +164,7 @@ struct TypeDesc {
   // scalar override. Only the layout-free complex path consumes it.
   uint32_t complex_return_width_evidence = 0u;
   bool complex_return_width_conflict = false;
+  bool complex_return_member_metadata_present = false;
 };
 
 struct CallPrototype {

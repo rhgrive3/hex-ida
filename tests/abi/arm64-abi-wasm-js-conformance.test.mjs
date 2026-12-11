@@ -552,6 +552,8 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       [{ returnType:'double _Complex', returnBits:128, sizeBits:64 }, { returnBits:128 }, true],
       [{ returnType:'double _Complex', returnBits:128 }, { returnBits:128 }, false],
       [{ returnType:'double _Complex', sizeBits:128 }, {}, false],
+       ...['memberCount','count','elementBits','memberBits','returnElementBits','hfaCount','hvaCount'].flatMap(key =>
+         [3,0,null].map(value => [{ returnType:'double _Complex', sizeBits:128, [key]:value }, {}, true])),
     ]) {
       const vec = { id:'function-return-complex-width-evidence', operation:'classifyFunctionReturn',
         input:{ functionPrototype:proto }, opts };
