@@ -563,6 +563,20 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       assert.deepEqual(js.regs, partial ? [] : ['v0','v1'], suite.target);
       assert.deepEqual(wasm, js, suite.target);
     }
+    // A member count in top-level options is not a prototype member hint.
+    // Cover both input/default placement and contrast the prototype cases above.
+    for (const key of ['memberCount','count','returnElementBits','hfaCount','hvaCount']) {
+      for (const [input, opts] of [
+        [{}, { returnType:'double _Complex', returnBits:128, [key]:0 }],
+        [{ returnType:'double _Complex', returnBits:128, [key]:0 }, {}],
+      ]) {
+        const vec = { id:'function-return-top-level-member-hint', operation:'classifyFunctionReturn', input, opts };
+        const js = executeJsClassifier(suite.plugin, vec);
+        assert.equal(!!js.partial, false, suite.target);
+        assert.deepEqual(js.regs, ['v0','v1'], suite.target);
+        assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), js, suite.target);
+      }
+    }
     for (const [operation, input] of [
       ['classifyCallReturn', { callPrototype:{ returnType:'const long double' } }],
       ['classifyFunctionReturn', { returnType:'const long double' }],

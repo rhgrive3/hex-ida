@@ -2008,6 +2008,12 @@ uint32_t hex_classify_arm64_abi_vector(
         apply_top_ret(inp, true);
       }
     }
+    // #10047: member hints on top-level function-return options are not
+    // prototype evidence (JS uses only the selected prototype). For example,
+    // double _Complex/128 with opts.memberCount=0 must return v0/v1.
+    // Explicit function and call prototypes retain presence checks.
+    // Regression: arm64-abi-wasm-js-conformance.test.mjs.
+    if (fp < 0) g_ws.proto.ret.complex_return_member_metadata_present = false;
     // #10047: top-level double/64 in opts must outrank a selected
     // prototype returning int64_t, even when input masks functionPrototype
     // with null. Input keys mask opts before the prototype fallback, just
