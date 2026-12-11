@@ -110,7 +110,7 @@ jobs:
 
       - name: Restore read-only native ccache (non-main-push)
         if: steps.changes.outputs.run == 'true' && (github.event_name != 'push' || github.ref != 'refs/heads/main')
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/hex-toolchain-work/native-ccache
           key: hex-ccache-native-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
@@ -119,7 +119,7 @@ jobs:
 
       - name: Restore & warm native ccache (main)
         if: steps.changes.outputs.run == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/hex-toolchain-work/native-ccache
           key: hex-ccache-native-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
@@ -128,7 +128,7 @@ jobs:
 
       - name: Restore read-only sanitize ccache (PR)
         if: steps.changes.outputs.run == 'true' && github.event_name == 'pull_request'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
           key: hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
@@ -204,7 +204,7 @@ jobs:
 
       - name: Restore read-only sanitize ccache (non-main-push)
         if: github.event_name != 'push' || github.ref != 'refs/heads/main'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
           key: hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
@@ -213,7 +213,7 @@ jobs:
 
       - name: Restore & warm sanitize ccache (main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/hex-toolchain-work/sanitize-ccache
           key: hex-ccache-sanitize-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'scripts/run-cpp-native-tests.mjs') }}
