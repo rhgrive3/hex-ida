@@ -7,6 +7,7 @@ apt_update_retry() {
       return 0
     fi
     (( attempt < 6 )) || return 1
+    rm -rf /var/lib/apt/lists/partial/*
     delay=$(( attempt * 10 ))
     echo "apt-get update failed (attempt $attempt/6); retrying in ${delay}s..." >&2
     sleep "$delay"
@@ -21,6 +22,7 @@ apt_install_retry() {
       return 0
     fi
     (( attempt < 10 )) || return 1
+    rm -rf /var/cache/apt/archives/partial/*
     delay=$(( attempt * 10 ))
     if (( delay > 60 )); then delay=60; fi
     echo "apt-get download failed (attempt $attempt/10); retrying remaining packages in ${delay}s..." >&2

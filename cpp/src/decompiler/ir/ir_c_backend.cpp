@@ -1488,7 +1488,7 @@ struct LoweringCtx {
       }
       const bool has_objc_proto = objc_site && objc_site->has_proto;
       if (objc_site) {
-        if (objc_site->unprototyped_stack_args_unknown || objc_site->variadic_order_unknown ||
+        if (objc_site->variadic_order_unknown ||
             objc_site->variadic_extent_unknown || objc_site->variadic_arg_count != 0u ||
             (has_objc_proto &&
              (objc_site->partial || objc_site->abi.uses_x8_sret ||
@@ -1786,20 +1786,43 @@ struct LoweringCtx {
           const uint32_t aid = call_args[ins.call_arg_off + k];
           if (is_missing_call_arg(aid)) {
             bool has_later_valid = false;
+            bool has_later_gp = false;
+            bool saw_later_fp = false;
+            uint8_t later_fp_width = 64u;
             for (uint32_t m = k + 1u; m < ins.call_arg_cnt; ++m) {
-              if (!is_missing_call_arg(call_args[ins.call_arg_off + m])) {
+              const uint32_t maid = call_args[ins.call_arg_off + m];
+              if (!is_missing_call_arg(maid)) {
                 has_later_valid = true;
-                break;
+                const uint32_t mres = follow_copies(insts, inst_count, maid);
+                if (insts[mres].reg_class == REG_CLASS_GP) {
+                  has_later_gp = true;
+                } else if (!saw_later_fp) {
+                  saw_later_fp = true;
+                  later_fp_width = (insts[mres].width == 32u) ? 32u : 64u;
+                }
               }
             }
             if (!has_later_valid) {
               // Trailing uninitialized/clobbered slots: truncate the guessed list.
               break;
             }
-            // Preserve subsequent valid arguments by inserting a compilable placeholder
-            // and recording HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS via guessed_call_count.
+            if (!has_later_gp && aid != kNoVal && aid < inst_count &&
+                insts[aid].reg_class == REG_CLASS_GP) {
+              // Trailing GP missing slot followed only by FP args: drop without shifting FP bank.
+              if (!counted_guessed && guessed_call_count) {
+                ++(*guessed_call_count);
+                counted_guessed = true;
+              }
+              continue;
+            }
+            // Preserve subsequent valid arguments by inserting a bank-matched
+            // compilable placeholder (GP: 0ULL, FP: 0.0 / 0.0f) so AAPCS64
+            // register assignment for later valid args is preserved, and record
+            // HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS via guessed_call_count.
             arg_src[argc] = kNoVal;
-            arg_buf[argc++] = builder->make_const_int(0ULL, CType::u(64u), false, false, ins.pc, ins.block);
+            arg_buf[argc++] = has_later_gp
+                ? builder->make_const_int(0ULL, CType::u(64u), false, false, ins.pc, ins.block)
+                : builder->make_const_float_bits(0ULL, later_fp_width == 32u, ins.pc, ins.block);
             if (!counted_guessed && guessed_call_count) {
               ++(*guessed_call_count);
               counted_guessed = true;

@@ -9771,6 +9771,13 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       for (uint32_t r = 0u; r < gp_count; ++r) {
         append(sn.gp[r], !self_call && (r + 1u < gp_count));
       }
+      // When FP arguments follow, trim trailing GP kNoVal holes so a trailing
+      // GP hole is not misclassified as an FP-bank placeholder slot.
+      if (fp_count > 0u) {
+        while (ucnt > 0u && uargs[ucnt - 1u] == kNoVal) {
+          --ucnt;
+        }
+      }
       for (uint32_t r = 0u; r < fp_count; ++r) {
         if (!self_call && unproto_arg_source_fails(fn, sn.vec[r], true, ms_arg)) {
           fn.insts[sn.call_inst].call_arg_flags |= IR_CALL_ARG_UNPROTOTYPED_WIDE;

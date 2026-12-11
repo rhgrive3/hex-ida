@@ -2852,8 +2852,8 @@ static void test_split_forwarded_fp_return_widths() {
   }
   // Review 4838360673 residual edge case: one RET computes a local float
   // (fmov s0, #1.0; ret) while the other RET forwards a known double call
-  // (bl fd; ret). Must fail closed (ret_abi_ambiguous) in Recompile, and set
-  // loss_flags in Display rather than silently wiping to lossless void.
+  // (bl fd; ret). Must set HEX_DECOMP_LOSS_UNSUPPORTED_INSN rather than
+  // silently wiping to lossless void.
   {
     const uint32_t mixed_local[] = {
         0xa9bf7bfdu, 0x910003fdu,
@@ -3279,19 +3279,41 @@ static void test_deferred_fp_width_local_hfa_regression() {
     in.word_count = 3u;
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::AAPCS64;
-    in.output_intent = IrV2OutputIntent::Display;
     IrV2Result res{};
     const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
     CHECK(st == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
   }
+  // Positive control: movi d0, #0; fmov d1, #1.0; fadd d0, d0, d1; ret
+  // (d1 is consumed locally, not an unused HFA upper piece) must NOT set loss_flags.
+  {
+    const uint32_t consumed_d1[] = {
+        0x2F00E400u,  // movi d0, #0
+        0x1E6E1001u,  // fmov d1, #1.0
+        0x1E612800u,  // fadd d0, d0, d1
+        enc_ret(),
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = consumed_d1;
+    in.word_count = 4u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    CHECK(st == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) == 0u);
+  }
 }
 
 // Regression: TERM_NONE in a non-void function emits __builtin_unreachable() when the
-// last live instruction is OP_CALL/OP_ICALL (trailing noreturn call), __builtin_trap()
+// last live instruction is OP_CALL/OP_ICALL (skipping trailing NOP/clobber), __builtin_trap()
 // for any other truncated fallthrough, and emits neither in a void function.
 static void test_term_none_noreturn_vs_fallthrough_trap() {
-  auto run_term_none_case = [](bool ends_with_call, bool is_void_ret,
+  // mode: 0=empty, 1=OP_CALL, 2=OP_ICALL, 3=OP_CALL+OP_NOP, 4=OP_CALL+live OP_ADD
+  auto run_term_none_case = [](int mode, bool is_void_ret,
                                const char* must_have, const char* must_not_have) {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
@@ -3319,19 +3341,42 @@ static void test_term_none_noreturn_vs_fallthrough_trap() {
     insts[1].var_idx = -1;
 
     uint32_t ic = 2u;
-    if (ends_with_call) {
-      insts[2].op = OP_CALL;
+    if (mode >= 1) {
+      insts[2].op = (mode == 2) ? OP_ICALL : OP_CALL;
       insts[2].width = 64u;
       insts[2].reg_class = REG_CLASS_GP;
       insts[2].slot = reg_slot_gp(0u);
-      insts[2].src0 = kNoVal;
+      insts[2].src0 = (mode == 2) ? 0u : kNoVal;
       insts[2].src1 = kNoVal;
       insts[2].src2 = kNoVal;
-      insts[2].imm = kBase + 0x200u;
+      insts[2].imm = (mode == 2) ? 0ULL : (kBase + 0x200u);
       insts[2].block = 2u;
       insts[2].pc = kBase + 16u;
       insts[2].var_idx = -1;
       ic = 3u;
+      if (mode == 3) {
+        insts[3].op = OP_NOP;
+        insts[3].width = 64u;
+        insts[3].reg_class = REG_CLASS_GP;
+        insts[3].src0 = kNoVal;
+        insts[3].src1 = kNoVal;
+        insts[3].src2 = kNoVal;
+        insts[3].block = 2u;
+        insts[3].pc = kBase + 20u;
+        insts[3].var_idx = -1;
+        ic = 4u;
+      } else if (mode == 4) {
+        insts[3].op = OP_ADD;
+        insts[3].width = 64u;
+        insts[3].reg_class = REG_CLASS_GP;
+        insts[3].src0 = 2u;
+        insts[3].src1 = 0u;
+        insts[3].src2 = kNoVal;
+        insts[3].block = 2u;
+        insts[3].pc = kBase + 20u;
+        insts[3].var_idx = -1;
+        ic = 4u;
+      }
     }
 
     BlockTerm terms[3]{};
@@ -3352,7 +3397,7 @@ static void test_term_none_noreturn_vs_fallthrough_trap() {
     terms[2].val = kNoVal;
     terms[2].succ_true = -1;
     terms[2].succ_false = -1;
-    terms[2].pc = kBase + 20u;
+    terms[2].pc = kBase + 24u;
 
     uint64_t baddrs[3] = {kBase, kBase + 8u, kBase + 16u};
     IrCBackendInput in{};
@@ -3372,15 +3417,234 @@ static void test_term_none_noreturn_vs_fallthrough_trap() {
     if (must_not_have) CHECK(!str_contains(res.printed.text, res.printed.text_len, must_not_have));
   };
 
-  // 1) Non-void TERM_NONE ending with OP_CALL -> __builtin_unreachable();
-  run_term_none_case(true, false, "__builtin_unreachable();", "__builtin_trap");
-  // 2) Non-void TERM_NONE with no trailing call (truncated fallthrough) -> __builtin_trap();
-  run_term_none_case(false, false, "__builtin_trap();", "__builtin_unreachable");
+  // 1) Non-void TERM_NONE ending with OP_CALL / OP_ICALL / OP_CALL+OP_NOP -> __builtin_unreachable();
+  run_term_none_case(1, false, "__builtin_unreachable();", "__builtin_trap");
+  run_term_none_case(2, false, "__builtin_unreachable();", "__builtin_trap");
+  run_term_none_case(3, false, "__builtin_unreachable();", "__builtin_trap");
+  // 2) Non-void TERM_NONE empty or ending with live non-call op -> __builtin_trap();
+  run_term_none_case(0, false, "__builtin_trap();", "__builtin_unreachable");
+  run_term_none_case(4, false, "__builtin_trap();", "__builtin_unreachable");
   // 3) Void TERM_NONE (both call and empty) -> emits neither builtin.
-  run_term_none_case(true, true, nullptr, "__builtin_unreachable");
-  run_term_none_case(true, true, nullptr, "__builtin_trap");
-  run_term_none_case(false, true, nullptr, "__builtin_unreachable");
-  run_term_none_case(false, true, nullptr, "__builtin_trap");
+  run_term_none_case(1, true, nullptr, "__builtin_unreachable");
+  run_term_none_case(1, true, nullptr, "__builtin_trap");
+  run_term_none_case(0, true, nullptr, "__builtin_unreachable");
+  run_term_none_case(0, true, nullptr, "__builtin_trap");
+}
+
+// Regression: CALL_KIND_OBJC_MSG_SEND_STUB with unprototyped_stack_args_unknown must
+// bypass fixed-arity ObjC sugar and record guessed_call_count (HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS).
+static void test_objc_stack_unknown_bypasses_sugar_and_records_loss() {
+  const TilAddrSymbol sym{kBase + 0x200u, "_objc_msgSend$foo", 17u};
+  TilSymbolTable til{};
+  til.addr_syms = &sym;
+  til.addr_sym_count = 1u;
+  for (bool stack_unknown : {false, true}) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+
+    IrInst insts[4]{};
+    insts[0].op = OP_PARAM;
+    insts[0].width = 64u;
+    insts[0].reg_class = REG_CLASS_GP;
+    insts[0].slot = reg_slot_gp(0u);
+    insts[0].imm = 0ULL;
+    insts[0].block = 0u;
+    insts[0].pc = kBase;
+    insts[0].var_idx = -1;
+
+    insts[1].op = OP_CALL;
+    insts[1].width = 64u;
+    insts[1].reg_class = REG_CLASS_GP;
+    insts[1].slot = reg_slot_gp(0u);
+    insts[1].src0 = 0u;
+    insts[1].src1 = kNoVal;
+    insts[1].src2 = kNoVal;
+    insts[1].imm = kBase + 0x200u;
+    insts[1].block = 0u;
+    insts[1].pc = kBase + 4u;
+    insts[1].var_idx = -1;
+
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.val = 1u;
+    term.succ_true = -1;
+    term.succ_false = -1;
+    term.pc = kBase + 8u;
+
+    SsaCallSite site{};
+    site.call_inst_id = 1u;
+    site.has_proto = false;
+    site.unprototyped_stack_args_unknown = stack_unknown;
+    SsaCallAbiTable abi{};
+    abi.sites = &site;
+    abi.count = 1u;
+
+    uint64_t baddr = kBase;
+    uint32_t ic = 2u;
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &ic;
+    in.inst_cap = 4u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.entry_block = 0u;
+    in.block_addrs = &baddr;
+    in.call_abi = &abi;
+    in.til_syms = &til;
+
+    IrCBackendConfig cfg{};
+    cfg.ret_type = CType::i(64u);
+    const IrCBackendResult res = run_ir_c_backend(out, scratch, in, cfg);
+    CHECK(res.ok && res.printed.ok && res.printed.text != nullptr && res.printed.text_len > 0u);
+    CHECK(res.unknown_arg_count == 0u);
+    if (stack_unknown) {
+      CHECK(res.guessed_call_count > 0u);
+      CHECK(!str_contains(res.printed.text, res.printed.text_len, "foo]"));
+    } else {
+      CHECK(str_contains(res.printed.text, res.printed.text_len, "foo]"));
+    }
+  }
+}
+
+// Regression: OP_MEM_STORE of a mismatched-width FP call result (4-byte store of 64-bit
+// double OP_CALL) evaluates src1 only once via bridge_scalar_fp_bits.
+static void test_mem_store_fp_width_bridge_single_eval() {
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+
+  IrInst insts[4]{};
+  insts[0].op = OP_PARAM;
+  insts[0].width = 64u;
+  insts[0].reg_class = REG_CLASS_GP;
+  insts[0].slot = reg_slot_gp(0u);
+  insts[0].imm = 0ULL;
+  insts[0].block = 0u;
+  insts[0].pc = kBase;
+  insts[0].var_idx = -1;
+
+  insts[1].op = OP_CALL;
+  insts[1].width = 64u;
+  insts[1].reg_class = REG_CLASS_VEC;
+  insts[1].slot = reg_slot_vec(0u);
+  insts[1].src0 = kNoVal;
+  insts[1].src1 = kNoVal;
+  insts[1].src2 = kNoVal;
+  insts[1].imm = kBase + 0x300u;
+  insts[1].block = 0u;
+  insts[1].pc = kBase + 4u;
+  insts[1].var_idx = -1;
+
+  insts[2].op = OP_MEM_STORE;
+  insts[2].width = 32u;  // 4-byte store of 64-bit double result
+  insts[2].reg_class = REG_CLASS_VEC;
+  insts[2].src0 = 0u;
+  insts[2].src1 = 1u;
+  insts[2].src2 = kNoVal;
+  insts[2].imm = 0ULL;
+  insts[2].block = 0u;
+  insts[2].pc = kBase + 8u;
+  insts[2].var_idx = -1;
+
+  BlockTerm term{};
+  term.op = TERM_RET;
+  term.val = kNoVal;
+  term.succ_true = -1;
+  term.succ_false = -1;
+  term.pc = kBase + 12u;
+
+  uint64_t baddr = kBase;
+  uint32_t ic = 3u;
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &ic;
+  in.inst_cap = 4u;
+  in.block_terms = &term;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = &baddr;
+
+  IrCBackendConfig cfg{};
+  cfg.ret_type = CType::void_t();
+  const IrCBackendResult res = run_ir_c_backend(out, scratch, in, cfg);
+  CHECK(res.ok && res.printed.ok && res.printed.text != nullptr && res.printed.text_len > 0u);
+  // Count occurrences of the callee name inside the function body (after '{').
+  const char* body = std::strchr(res.printed.text, '{');
+  CHECK(body != nullptr);
+  uint32_t call_hits = 0u;
+  for (const char* p = body; (p = std::strstr(p, "sub_100300(")) != nullptr; p += 11u) {
+    ++call_hits;
+  }
+  CHECK(call_hits == 1u);
+}
+
+// Regression: trailing missing GP slot followed only by an FP arg must NOT insert a
+// bogus 0.0 FP placeholder that shifts the real FP arg from d0 into d1.
+static void test_trailing_gp_hole_before_fp_arg_does_not_shift_fp_bank() {
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+
+  IrInst insts[4]{};
+  insts[0].op = OP_PARAM;
+  insts[0].width = 64u;
+  insts[0].reg_class = REG_CLASS_VEC;
+  insts[0].slot = reg_slot_vec(0u);
+  insts[0].imm = 0ULL;
+  insts[0].block = 0u;
+  insts[0].pc = kBase;
+  insts[0].var_idx = -1;
+
+  insts[1].op = OP_CALL_CLOBBER;
+  insts[1].width = 64u;
+  insts[1].reg_class = REG_CLASS_GP;
+  insts[1].slot = reg_slot_gp(0u);
+  insts[1].block = 0u;
+  insts[1].pc = kBase + 4u;
+  insts[1].var_idx = -1;
+
+  uint32_t cargs[2] = {1u /*trailing GP clobber*/, 0u /*d0*/};
+  insts[2].op = OP_CALL;
+  insts[2].width = 64u;
+  insts[2].reg_class = REG_CLASS_GP;
+  insts[2].src0 = kNoVal;
+  insts[2].src1 = kNoVal;
+  insts[2].src2 = kNoVal;
+  insts[2].call_arg_off = 0u;
+  insts[2].call_arg_cnt = 2u;
+  insts[2].imm = kBase + 0x400u;
+  insts[2].block = 0u;
+  insts[2].pc = kBase + 8u;
+  insts[2].var_idx = -1;
+
+  BlockTerm term{};
+  term.op = TERM_RET;
+  term.val = 2u;
+  term.succ_true = -1;
+  term.succ_false = -1;
+  term.pc = kBase + 12u;
+
+  uint64_t baddr = kBase;
+  uint32_t ic = 3u;
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &ic;
+  in.inst_cap = 4u;
+  in.call_args = cargs;
+  in.call_arg_count = 2u;
+  in.block_terms = &term;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = &baddr;
+
+  IrCBackendConfig cfg{};
+  cfg.ret_type = CType::i(64u);
+  const IrCBackendResult res = run_ir_c_backend(out, scratch, in, cfg);
+  CHECK(res.ok && res.printed.ok && res.printed.text != nullptr && res.printed.text_len > 0u);
+  CHECK(res.guessed_call_count > 0u);
+  CHECK(str_contains(res.printed.text, res.printed.text_len, "sub_100400(fa1)"));
+  CHECK(!str_contains(res.printed.text, res.printed.text_len, "0.0, fa1"));
 }
 
 int main() {
@@ -3438,6 +3702,9 @@ int main() {
   test_declared_return_multiword_int_func_vec_and_cgfloat();
   test_deferred_fp_width_local_hfa_regression();
   test_term_none_noreturn_vs_fallthrough_trap();
+  test_objc_stack_unknown_bypasses_sugar_and_records_loss();
+  test_mem_store_fp_width_bridge_single_eval();
+  test_trailing_gp_hole_before_fp_arg_does_not_shift_fp_bank();
   std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   test_work_budget_stages_and_equivalence();
   return 0;

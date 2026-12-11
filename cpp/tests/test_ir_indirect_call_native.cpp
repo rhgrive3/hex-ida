@@ -294,7 +294,7 @@ static void test_unprototyped_wide128_and_fail_closed() {
     CHECK(res.unknown_arg_count > 0u);
   }
 
-  // 3) Negative fail-closed: positional kNoVal hole in call_args
+  // 3) Positional kNoVal hole in FP call_args: bank-matched 0.0f placeholder preserves fa1
   {
     static uint8_t arena_buf[256 * 1024];
     hex::Arena arena;
@@ -339,7 +339,7 @@ static void test_unprototyped_wide128_and_fail_closed() {
     in.block_count = 1u;
     in.block_addrs = &baddr;
 
-    // Fills internal kNoVal hole with 0 placeholder and preserves trailing arg (fa1) without '?'.
+    // Fills internal FP-bank kNoVal hole with 0.0f placeholder so fa1 keeps its FP slot without '?'.
     const IrCBackendResult res = run_ir_c_backend(arena, in, {});
     CHECK(res.ok);
     CHECK(res.unknown_arg_count == 0u);
@@ -347,9 +347,8 @@ static void test_unprototyped_wide128_and_fail_closed() {
     CHECK(res.printed.text != nullptr && res.printed.text_len > 0u);
     CHECK(std::strstr(res.printed.text, "?") == nullptr);
     CHECK(std::strstr(res.printed.text, "fa1") != nullptr);
-    CHECK(std::strstr(res.printed.text, "0, fa1") != nullptr ||
-          std::strstr(res.printed.text, "0U, fa1") != nullptr ||
-          std::strstr(res.printed.text, "0ULL, fa1") != nullptr);
+    CHECK(std::strstr(res.printed.text, "0.0f, fa1") != nullptr ||
+          std::strstr(res.printed.text, "0.0, fa1") != nullptr);
   }
 }
 

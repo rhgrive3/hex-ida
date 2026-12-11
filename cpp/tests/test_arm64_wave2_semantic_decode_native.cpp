@@ -156,7 +156,8 @@ int main() {
                                    0x528000E1u, 0x97FFFFDAu, 0xB94043E0u, 0xA8C57BFDu, kRet};
     const std::string c_low8 = decompile_ok(fr_low8_fn, "test_frame_record_low8_escape");
     assert(c_low8.find("stack_frame") != std::string::npos);
-    assert(c_low8.find("in_x30") != std::string::npos);
+    assert(c_low8.find("in_x29") == std::string::npos);  // x29 hi=-72 <= escaped_offs[0]=-72 -> elided
+    assert(c_low8.find("in_x30") != std::string::npos);  // x30 hi=-64 > escaped_offs[0]=-72 -> retained
 
     const uint32_t fr_low0_fn[] = {0xA9BB7BFDu, 0x910003FDu, 0x52800060u, 0x52800081u, 0x97FFFFD4u,
                                    0xB90043E0u, 0x52800C80u, 0xB90033E0u, 0x910003E0u /* mov x0, sp */,
@@ -165,6 +166,16 @@ int main() {
     assert(c_low0.find("stack_frame") != std::string::npos);
     assert(c_low0.find("in_x29") != std::string::npos);
     assert(c_low0.find("in_x30") != std::string::npos);
+
+    // Negative regression (has_unbounded_sp_escape): dynamic SP offset (add x0, sp, x1)
+    // must conservatively retain both x29 and x30 frame-record saves.
+    const uint32_t fr_dyn_fn[] = {0xA9BB7BFDu, 0x910003FDu, 0x52800060u, 0x52800081u, 0x97FFFFD4u,
+                                  0xB90043E0u, 0x52800C80u, 0xB90033E0u, 0x8B2163E0u /* add x0, sp, x1 */,
+                                  0x528000E1u, 0x97FFFFDAu, 0xB94043E0u, 0xA8C57BFDu, kRet};
+    const std::string c_dyn = decompile_ok(fr_dyn_fn, "test_frame_record_dyn_escape");
+    assert(c_dyn.find("stack_frame") != std::string::npos);
+    assert(c_dyn.find("in_x29") != std::string::npos);
+    assert(c_dyn.find("in_x30") != std::string::npos);
   }
 
   // Cluster 8: ADCS, SBCS, NGCS (including XZR destination setting flags)
