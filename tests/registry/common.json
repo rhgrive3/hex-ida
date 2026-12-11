@@ -2592,13 +2592,7 @@
     {
       "path": "tests/issue-4825-managed-canonical-direct-call-target.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: #4825 the DEX internal invoke must resolve to the canonical callee methodId"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/issue-4826-slice-budget-typed-number.mjs",
@@ -7469,13 +7463,7 @@
     {
       "path": "tests/performance/wave7-identity-wasm-parity.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Wave 7 Identity WASM: golden fixture 1-bit parity and telemetry count >= 1 -- fnv64ByteView low mismatch on macho-sample-arm64"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/performance/wave8-full-coverage.test.mjs",
@@ -8120,13 +8108,7 @@
     {
       "path": "tests/phase10/runtime/issue-4421-emulator-connect-cleanup.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#4421 failed cleanup quarantines partial engine ownership and preserves the connect error -- 'provider must retain ownership while cleanup is unresolved'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase10/runtime/issue-4480-session-connection-ownership.test.mjs",
@@ -8391,13 +8373,7 @@
     {
       "path": "tests/phase10/runtime/runtime-debugger-register-thread-4642.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "TypeError: Cannot read properties of undefined (reading 'writeRegister')"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase10/runtime/runtime-event-normalizer-identity-3807.test.mjs",
@@ -8527,13 +8503,7 @@
     {
       "path": "tests/phase10/runtime/runtime-session-provider-close-retry-4626.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: P10 compat provider retains activeSession when adapter disconnect fails (\\#4626) -- failed compat close must retain activeSession for retry"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase10/runtime/runtime-slice-uuid-identity-3577.test.mjs",
@@ -9029,13 +8999,7 @@
     {
       "path": "tests/phase11/dex/dex-vmeffects.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/dex-volatile-field-semantics-7885.test.mjs",
@@ -9060,13 +9024,7 @@
     {
       "path": "tests/phase11/dex/issue-4676-external-method-classification.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#4676 a real ACC_ABSTRACT definition keeps abstract/exact semantics -- 'dex-invalid-direct-method-access-flags'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/issue-4682-definition-code-contract.test.mjs",
@@ -9107,13 +9065,7 @@
     {
       "path": "tests/phase11/dex/issue-5051-dex-empty-section-offset.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/issue-5065-dex-header-integrity.test.mjs",
@@ -9517,13 +9469,7 @@
     {
       "path": "tests/phase11/jvm/jvm-memberref-names-7615.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Got unwanted exception: unused InterfaceMethodref <init> is structurally valid"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/jvm/jvm-method-flag-grammar-7264.test.mjs",
@@ -9938,13 +9884,7 @@
     {
       "path": "tests/phase11/wasm/issue-4944-wasm-memory64-limits.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Missing expected exception: memory limits flags 0x7 must stay fail-closed"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/wasm/issue-5045-wasm-element-expr-vector-forms.test.mjs",
@@ -10159,13 +10099,7 @@
     {
       "path": "tests/phase12/adversarial/issue-4453-dataflow-ccmp-constant-role.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "TypeError: Cannot read properties of undefined (reading 'value')"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase12/adversarial/issue-4458-proposal-current-state-rollback.test.mjs",
@@ -13116,13 +13050,7 @@
     {
       "path": "tests/phase7/analysis-query/direct-recompilability-tu-packaging-phase2.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: unknown/unresolved call keeps an explicit unresolved entry and a syntax-only fallback prototype -- The input did not match the regular expression /uint64_t mystery\\(\\);/. Input:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase7/analysis-query/issue-4085-artifact-version-proto-key.test.mjs",
@@ -14481,13 +14409,7 @@
     {
       "path": "tests/phase7/issue-5719-schema-recovery-strings-progress.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#5719 App.ensureStrings normalizes a positional callback like ensureProgram -- 'the backend call must use the normalized function'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase7/issue-5727-constant-source-conflict.test.mjs",
@@ -15831,13 +15753,7 @@
     {
       "path": "tests/phase8/provenance/audit-phase8-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: render-only projection binds comparison-view condition history without altering spelling -- 'spelling-preserving render-only projection must not invent a condition spelling replacement'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase8/provenance/budget.test.mjs",
@@ -15862,13 +15778,7 @@
     {
       "path": "tests/phase8/provenance/committed-view-history.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: all four existing view writers retain original operations and exact live input dependencies -- 'phi/8'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase8/provenance/compat-constant-history.test.mjs",
@@ -18086,13 +17996,7 @@
     {
       "path": "tests/semantic-v2/integration-required-regression-gates.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "timeout after 300000ms (no output before timeout)"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/semantic-v2/integration-unknown.test.mjs",
@@ -18896,13 +18800,7 @@
     {
       "path": "tests/stage2/verifier-contract.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /stage2-worktree-not-clean:[\\s\\S]*stage2-untracked-verifier-probe\\.tmp/. Input:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/stage2/x01-format-safe-rebuild-acceptance.test.mjs",
@@ -19750,13 +19648,7 @@
     {
       "path": "tests/wave3-wasm-engine-bridge.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: ASRV under JS parity mode emits signed arithmetic right shift (not unsigned SHR) -- 'ASRV must emit signed int64_t shift'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wave4-pipeline-idioms-dce-dataflow.test.mjs",
@@ -19805,6 +19697,11 @@
     },
     {
       "path": "tests/ci/ci-hardening-and-workflows.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/abi/issue-9993-complex-type-names.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     }

@@ -21,7 +21,7 @@ const aggregate = (bits, alignment = 16) => ({
 const classify = (args) => classifyAAPCS64Arguments({ callPrototype:{ args } });
 
 test('#5703 large aggregate replacement pointer uses pointer stack alignment', () => {
-  const big = aggregate(192, 16);
+  const big = aggregate(256, 16);
   const result = classify([
     ...Array.from({ length:8 }, u64),
     u64(),
@@ -35,6 +35,7 @@ test('#5703 large aggregate replacement pointer uses pointer stack alignment', (
   assert.equal(pointer.pointer, true);
   assert.equal(pointer.callerCopy, true);
   assert.equal(pointer.bytes, 8);
+  assert.equal(pointer.pointeeBits, 256);
   assert.equal(pointer.offset, 8);
   assert.equal(pointer.alignment, 8);
   assert.equal(big.alignment, 16);
@@ -43,7 +44,7 @@ test('#5703 large aggregate replacement pointer uses pointer stack alignment', (
 test('#5703 replacement pointer at initial NSAA stays at zero', () => {
   const result = classify([
     ...Array.from({ length:8 }, u64),
-    aggregate(192, 16),
+    aggregate(256, 16),
   ]);
   assert.equal(result.arguments[8].offset, 0);
   assert.equal(result.arguments[8].alignment, 8);
@@ -53,7 +54,7 @@ test('#5703 stack cursor continues from the replacement pointer slot', () => {
   const result = classify([
     ...Array.from({ length:8 }, u64),
     u64(),
-    aggregate(192, 16),
+    aggregate(256, 16),
     u64(),
   ]);
   assert.equal(result.arguments[8].offset, 0);

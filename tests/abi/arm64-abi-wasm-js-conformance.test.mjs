@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { AAPCS64_ABI, DARWIN_ARM64_ABI } from '../../js/targets/abi/index.js';
+import { AAPCS64_ABI, DARWIN_ARM64_ABI, DARWIN_SWIFT_ARM64_ABI } from '../../js/targets/abi/index.js';
 import { getHexEngineExports } from '../../js/core/hex-engine-wasm.js';
 import {
   inferArm64Abi,
@@ -518,6 +518,75 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       assert.deepEqual(expected, reg ? { reg, bits:64 } : null);
       assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected);
     }
+    // #10047: alias selection is independent of top-level scalar hints.
+    // Check the independent ABI register oracle as well as JS/WASM parity.
+    for (const [input, opts, expected] of [
+      [{ functionPrototype:null, prototype:{ returnType:'int64_t', returnBits:64 } },
+        { functionPrototype:result, ...result }, { reg:'v0', bits:64 }],
+      [{ functionPrototype:{ returnType:'int64_t', returnBits:64 } },
+        { returnType:'float', returnBits:32 }, { reg:'v0', bits:32 }],
+      [{ functionPrototype:result, returnType:'int64_t' },
+        { returnType:'float', returnBits:64 }, { reg:'x0', bits:64 }],
+      [{ functionPrototype:result, returnType:null, returnBits:null },
+        { returnType:'int32_t', returnBits:32 }, { reg:'v0', bits:64 }],
+    ]) {
+      const vec = { id:'function-return-merged-scalar-hints', operation:'classifyFunctionReturn', input, opts };
+      assert.deepEqual(executeJsClassifier(suite.plugin, vec), expected, suite.target);
+      assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected, suite.target);
+    }
+    // #10047: explicit scalar overrides and every complex width witness
+    // are independent; null input keys mask defaults with no prototype.
+    for (const [input, opts, expected] of [
+      [{ returnType:null }, { returnType:'float', returnBits:32 }, null],
+      [{ returnClass:null }, { returnClass:'fp', returnBits:32 }, null],
+      [{ returnType:null, returnsValue:null }, { returnType:'float', returnsValue:true, returnBits:32 }, null],
+      [{ returnType:'float', returnBits:null }, { returnBits:32 }, { reg:'v0', bits:64 }],
+    ]) {
+      const vec = { id:'function-return-no-prototype-mask', operation:'classifyFunctionReturn', input, opts };
+      assert.deepEqual(executeJsClassifier(suite.plugin, vec), expected, suite.target);
+      assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected, suite.target);
+    }
+    for (const [proto, opts, partial] of [
+      [{ returnType:'double _Complex', returnBits:64 }, { returnBits:128 }, true],
+      [{ returnType:'double _Complex', returnBits:128, bits:64 }, { returnBits:128 }, true],
+      [{ returnType:'double _Complex', returnBits:128, sizeBits:64 }, { returnBits:128 }, true],
+      [{ returnType:'double _Complex', returnBits:128 }, { returnBits:128 }, false],
+      [{ returnType:'double _Complex', sizeBits:128 }, {}, false],
+       ...['memberCount','count','elementBits','memberBits','returnElementBits','hfaCount','hvaCount'].flatMap(key =>
+         [3,0,null].map(value => [{ returnType:'double _Complex', sizeBits:128, [key]:value }, {}, true])),
+    ]) {
+      const vec = { id:'function-return-complex-width-evidence', operation:'classifyFunctionReturn',
+        input:{ functionPrototype:proto }, opts };
+      const js = executeJsClassifier(suite.plugin, vec);
+      const wasm = executeWasmClassifier(wasmExports, classifierExport, suite.target, vec);
+      assert.equal(!!js.partial, partial, suite.target);
+      assert.deepEqual(js.regs, partial ? [] : ['v0','v1'], suite.target);
+      assert.deepEqual(wasm, js, suite.target);
+    }
+    // A member count in top-level options is not a prototype member hint.
+    // Cover both input/default placement and contrast the prototype cases above.
+    for (const [key,value] of [
+      ...['memberCount','count','returnElementBits','hfaCount','hvaCount','elementBits','memberBits']
+        .flatMap(key => [0,64,3].map(value => [key,value])),
+      ['members',[]], ['fields',[]], ['elements',[]],
+      ['layout',{bits:64,bytes:8,members:[]}],
+      ['returnAggregate',{bits:64,bytes:8,members:[]}],
+      ['bytes',8], ['sizeBytes',8], ['alignment',4],
+      ['hfa',false], ['hva',true], ['aggregate',true],
+      ['indirectResult',true],
+    ]) {
+      for (const [input, opts] of [
+        [{}, { returnType:'double _Complex', returnBits:128, [key]:value }],
+        [{ returnType:'double _Complex', returnBits:128, [key]:value }, {}],
+        [{ [key]:value }, { returnType:'double _Complex', returnBits:128 }],
+      ]) {
+        const vec = { id:'function-return-top-level-member-hint', operation:'classifyFunctionReturn', input, opts };
+        const js = executeJsClassifier(suite.plugin, vec);
+        assert.equal(!!js.partial, false, suite.target);
+        assert.deepEqual(js.regs, ['v0','v1'], suite.target);
+        assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), js, suite.target);
+      }
+    }
     for (const [operation, input] of [
       ['classifyCallReturn', { callPrototype:{ returnType:'const long double' } }],
       ['classifyFunctionReturn', { returnType:'const long double' }],
@@ -757,4 +826,144 @@ test('wasm-abi-scanner v2 enforces truncated completeness when input exceeds SCR
   assert.equal(res.engine, 'wasm');
   assert.equal(res.truncated, true);
   assert.equal(res.completeness, ABI_V2_COMPLETENESS.TRUNCATED);
+});
+
+test('PR #9993: new complex spellings and named aggregate ABI agree in JS and source-built WASM', () => {
+  const loaded = loadWasmExports();
+  const classifier = findWasmClassifierExport(loaded.exports);
+  assert.ok(classifier, 'integrated classifier required');
+  const members = t => [0,1].map(i=>({type:t,bits:64,bytes:8,alignment:8,byteOffset:8*i}));
+  const namedMembers = t => members(t).map(({type, ...layout}) => ({...layout, name: type}));
+  // #9993 B6eaK (PRRT_kwDOTzQT387B6eaK): nested leaves inside inner
+  // struct members must reach the HFA check in both engines. Outer
+  // members are untyped 8-byte descriptors at offsets 0/8, each holding
+  // one 8-byte leaf; leafExtra applies to the second leaf only. A leaf
+  // merely named 'enum' is an ordinary FP field (valid control).
+  const nestedLeaf = (extra={}) => ({type:'double',bits:64,bytes:8,alignment:8,byteOffset:0,...extra});
+  const nestedMembers = (secondLeaf) => [0,1].map(i=>({bits:64,bytes:8,alignment:8,byteOffset:8*i,members:[i===1?secondLeaf:nestedLeaf()]}));
+  // #9993 leaf-count allocation: registers are assigned per homogeneous
+  // leaf, not per immediate member, in JS and WASM alike (1 outer x2 leaves
+  // -> v0,v1; 2 outer x2 leaves -> v0..v3; 5 leaves -> unproven).
+  const leafD = (i=0) => ({...nestedLeaf(),byteOffset:i*8});
+  const innerOf = (leaves,off,bits) => ({bits,bytes:bits/8,alignment:8,byteOffset:off,members:leaves});
+  // #9993: extra must be spread (as in issue-9993-complex-type-names.test.mjs);
+  // otherwise vecLeaf(1,{kind:'enum'}) silently drops the kind and the nested
+  // HVA enum/integer cases below become plain valid vector leaves (v0,v1 in
+  // both engines) instead of the expected partial/unproven result.
+  const vecLeaf = (i=0,extra={}) => ({type:'float32x4_t',bits:128,bytes:16,alignment:16,byteOffset:i*16,...extra});
+  const intVecLeaf = (i=0) => ({type:'int32x4_t',bits:128,bytes:16,alignment:16,byteOffset:i*16});
+  const unnamedVecLeaf = (i=0) => ({bits:128,bytes:16,alignment:16,byteOffset:i*16});
+  // #9993 nested HVA guard (see issue-9993-complex-type-names.test.mjs):
+  // nested vector lanes under hva:true must not carry an explicit enum /
+  // integer kind or a known scalar type/width contradiction; int32x4_t
+  // and unnamed shape-proven leaves stay valid. Flat legacy unchanged.
+  const nestedHvaMembers = (leaves) => [{bits:256,bytes:32,alignment:16,byteOffset:0,members:leaves}];
+  const common = {bits:128,bytes:16,alignment:8};
+  const cases = [
+    ...['struct complex','Complex','const Complex','Complex const','ns::Complex','std::complex<double>'].map(type=>({type,aggregate:true,members:members('uint64_t'),regs:['x0','x1']})),
+    {type:'Complex',aggregate:true,hfa:true,members:members('double'),regs:['v0','v1']},
+    ...['double _Complex','__complex__ double','__complex double'].map(type=>({type,regs:['v0','v1']})),
+    {type:'float _Complex',bits:64,bytes:8,alignment:4,regs:['v0','v1']},
+    {type:'double _Complex',bits:64,bytes:8,regs:[],partial:true},
+    {type:'double _Complex',hva:true,regs:[],partial:true},
+    {type:'struct S',aggregate:true,members:[{...members('uint64_t')[0],type:'union U',members:[members('uint64_t')[0],members('double')[0]]},members('uint64_t')[1]],regs:['x0','x1']},
+    {type:'struct S',hfa:true,members:[{...members('double')[0],type:'union U',members:[members('double')[0],members('double')[0]]},members('double')[1]],regs:['v0','v1']},
+    {type:'struct S',aggregate:true,members:[{...members('double')[0],type:'union U',members:[members('double')[0],members('double')[0]]},members('double')[1]],regs:['v0','v1']},
+    {type:'struct S',hfa:true,members:[{...members('double')[0],type:'union U',members:[members('uint64_t')[0],members('double')[0]]},members('double')[1]],regs:[],partial:true},
+    {type:'struct Outer',hfa:true,bits:192,bytes:24,members:[innerOf([leafD(),leafD(1)],0,128),{type:'float32x2_t',bits:64,bytes:8,alignment:8,byteOffset:16}],regs:[],partial:true},
+    {type:'double _Complex',members:members('uint64_t'),regs:[],partial:true},
+    {type:'double _Complex',members:members('double').map(m=>({...m,kind:'integer'})),regs:[],partial:true},
+    {type:'struct Pair',hfa:true,members:namedMembers('uint64_t'),regs:['v0','v1']},
+    {type:'struct Pair',hfa:true,members:members('double').map(m=>({...m,kind:'enum'})),regs:[],partial:true},
+    {type:'struct Pair',hfa:true,members:members('enum Result'),regs:[],partial:true},
+    {type:'struct Outer',hfa:true,members:nestedMembers(nestedLeaf()),regs:['v0','v1']},
+    {type:'struct Outer',hfa:true,members:nestedMembers(nestedLeaf({kind:'enum'})),regs:[],partial:true},
+    {type:'struct Outer',hfa:true,members:nestedMembers(nestedLeaf({type:'enum Result'})),regs:[],partial:true},
+    {type:'struct Outer',hfa:true,members:nestedMembers(nestedLeaf({kind:'enum\fResult'})),regs:[],partial:true},
+    {type:'struct Outer',hfa:true,members:nestedMembers(nestedLeaf({kind:'\fconst\fenum Result'})),regs:[],partial:true},
+    {type:'struct Outer',hfa:true,members:nestedMembers(nestedLeaf({kind:'enumResult'})),regs:['v0','v1']},
+    {type:'struct Outer',hfa:true,members:nestedMembers(nestedLeaf({type:'uint64_t'})),regs:[],partial:true},
+    {type:'struct Outer',hfa:true,members:nestedMembers(nestedLeaf({type:'float'})),regs:[],partial:true},
+    {type:'struct Outer',hfa:true,members:nestedMembers(nestedLeaf({name:'enum'})),regs:['v0','v1']},
+    {type:'struct Outer',hfa:true,members:nestedMembers({name:'enum',bits:64,bytes:8,alignment:8,byteOffset:0}),regs:['v0','v1']},
+    {type:'struct Outer',hfa:true,members:[innerOf([leafD(),leafD(1)],0,128)],regs:['v0','v1']},
+    {type:'struct Outer',hfa:true,bits:256,bytes:32,members:[innerOf([leafD(),leafD(1)],0,128),innerOf([leafD(),leafD(1)],16,128)],regs:['v0','v1','v2','v3']},
+    {type:'struct Outer',hfa:true,bits:256,bytes:32,members:[innerOf([leafD(),leafD(1)],0,128),leafD(2),leafD(3)],regs:['v0','v1','v2','v3']},
+    {type:'struct Outer',hfa:true,bits:320,bytes:40,members:[innerOf([0,1,2,3,4].map(i=>leafD(i)),0,320)],regs:[],partial:true},
+    {type:'struct Outer',hva:true,bits:256,bytes:32,alignment:16,members:[{bits:256,bytes:32,alignment:16,byteOffset:0,members:[vecLeaf(),vecLeaf(1)]}],regs:['v0','v1']},
+    {type:'struct Outer',hva:true,bits:256,bytes:32,alignment:16,members:nestedHvaMembers([intVecLeaf(),intVecLeaf(1)]),regs:['v0','v1']},
+    {type:'struct Outer',hva:true,bits:256,bytes:32,alignment:16,members:nestedHvaMembers([unnamedVecLeaf(),unnamedVecLeaf(1)]),regs:['v0','v1']},
+    {type:'struct Outer',hva:true,bits:256,bytes:32,alignment:16,members:nestedHvaMembers([vecLeaf(),vecLeaf(1,{kind:'vector'})]),regs:['v0','v1']},
+    {type:'struct Outer',hva:true,bits:256,bytes:32,alignment:16,members:nestedHvaMembers([vecLeaf(),vecLeaf(1,{kind:'enum'})]),regs:[],partial:true},
+    {type:'struct Outer',hva:true,bits:256,bytes:32,alignment:16,members:nestedHvaMembers([vecLeaf(),vecLeaf(1,{kind:'integer'})]),regs:[],partial:true},
+    {type:'struct Outer',hva:true,bits:256,bytes:32,alignment:16,members:nestedHvaMembers([vecLeaf(),{type:'uint64_t',bits:128,bytes:16,alignment:16,byteOffset:16}]),regs:[],partial:true},
+    {type:'struct Outer',hva:true,bits:128,bytes:16,alignment:8,members:[{bits:128,bytes:16,alignment:8,byteOffset:0,members:[{type:'double',bits:64,bytes:8,alignment:8,byteOffset:0},{type:'double',bits:64,bytes:8,alignment:8,byteOffset:8}]}],regs:[],partial:true},
+    {type:'struct Outer',hfa:true,bits:256,bytes:32,alignment:16,members:[{bits:256,bytes:32,alignment:16,byteOffset:0,members:[vecLeaf(),vecLeaf(1)]}],regs:[],partial:true},
+    {type:'struct Outer',hva:true,bits:256,bytes:32,alignment:16,members:[vecLeaf(),vecLeaf(1,{kind:'enum'})],regs:['v0','v1']},
+    {type:'double _Complex',members:namedMembers('double'),regs:['v0','v1']},
+    {type:'double _Complex',members:namedMembers('uint64_t'),regs:[],partial:true},
+    {type:'double _Complex',members:members('double').map(m=>({...m,name:'uint64_t'})),regs:['v0','v1']},
+    {type:'double _Complex',members:namedMembers('double').map(m=>({...m,type:''})),regs:[],partial:true}
+  ];
+  const failures=[];let count=0;
+  for (const suite of SUITES) for (const c of cases) for (const operation of ['classifyArguments','classifyCallReturn','classifyFunctionReturn']) {
+    const {regs,partial,...t}=c;
+    const p={...common,...t};
+    // Exercise the same evidence in all three operations, including genuinely
+    // layout-less complex returns (do not synthesize members in the test).
+    const ret={returnType:p.type,returnBits:p.bits,bits:p.bits,bytes:p.bytes,alignment:p.alignment,
+      ...(p.aggregate===true?{aggregate:true}:{}),...(p.hfa===true?{hfa:true}:{}),...(p.hva===true?{hva:true}:{}),
+      ...(p.abiClass!==undefined?{returnClass:p.abiClass}:{}),...(p.members!==undefined?{members:p.members}:{}),returnsValue:true};
+    const input=operation==='classifyArguments'?{callPrototype:{args:[p]}}:operation==='classifyCallReturn'?{callPrototype:ret}:{functionPrototype:ret};
+    const v={id:c.type+':'+operation,operation,input};
+    const j=executeJsClassifier(suite.plugin,v),w=executeWasmClassifier(loaded.exports,classifier,suite.target,v);
+    const pick=o=>{const a=operation==='classifyArguments'?o.arguments[0]:o;return {regs:a.regs??(a.reg?[a.reg]:[]),partial:!!(a.partial??o.partial)}};
+    for (const [side,actual] of [['JS',pick(j)],['WASM',pick(w)]]) {
+      count++;
+      try{assert.deepEqual(actual,{regs,partial:!!partial})}catch{failures.push({target:suite.target,type:c.type,operation,side,expected:{regs,partial:!!partial},actual})}
+    }
+  }
+  // Parent alignment must survive the mixed top-level members / nested
+  // layout spelling; the subsequent argument must retain its ABI position.
+  for (const suite of SUITES) {
+    const scalar={type:'uint64_t',bits:64,bytes:8};
+    const pair={type:'struct AlignedPair',aggregate:true,bits:128,bytes:16,
+      members:members('uint64_t'),layout:{alignment:16}};
+    const v={id:'nested-parent-alignment-following-argument',operation:'classifyArguments',
+      input:{callPrototype:{args:[scalar,pair,scalar]}}};
+    const pick=o=>o.arguments.map(a=>a.regs??(a.reg?[a.reg]:[]));
+    const expected=[['x0'],['x2','x3'],['x4']];
+    for (const [side,actual] of [['JS',executeJsClassifier(suite.plugin,v)],['WASM',executeWasmClassifier(loaded.exports,classifier,suite.target,v)]]) {
+      count++;
+      try { assert.deepEqual(pick(actual),expected); } catch { failures.push({target:suite.target,id:v.id,side,expected,actual:pick(actual)}); }
+    }
+  }
+  for (const hint of [{}, {returnNonTrivialForCalls:true}, {trivialForCalls:false}, {nonTrivial:true}]) {
+    const expectedIndirect=Object.keys(hint).length>0;
+    const ret={returnType:'struct Pair',returnBits:128,bytes:16,alignment:8,aggregate:true,hfa:true,members:members('double'),returnsValue:true,...hint};
+    for(const operation of ['classifyCallReturn','classifyFunctionReturn']){
+      const vector={id:'swift-hfa-nontrivial',operation,input:operation==='classifyCallReturn'?{callPrototype:ret}:{functionPrototype:ret}};
+      const pick=o=>({indirect:o.indirect===true,regs:o.regs??(o.reg?[o.reg]:[]),...(o.indirect===true?{hiddenResultPointer:o.hiddenResultPointer}:{})});
+      const expected=expectedIndirect?{indirect:true,regs:[],hiddenResultPointer:'x8'}:{indirect:false,regs:['v0','v1']};
+      for(const [side,result] of [['JS',executeJsClassifier(DARWIN_SWIFT_ARM64_ABI,vector)],['WASM',executeWasmClassifier(loaded.exports,classifier,'arm64-darwin-swift',vector)]]) {
+        count++;
+        try{assert.deepEqual(pick(result),expected)}catch{failures.push({id:vector.id,side,hint,operation,expected,actual:pick(result)})}
+      }
+    }
+  }
+  const swiftRet={returnType:'struct Pair',returnBits:128,bytes:16,alignment:8,aggregate:true,hfa:true,members:members('double'),returnsValue:true};
+  for(const vector of [
+    {id:'swift-function-preferred-default-alias',operation:'classifyFunctionReturn',opts:{functionPrototype:swiftRet},input:{prototype:{...swiftRet,returnNonTrivialForCalls:true}}},
+    {id:'swift-function-null-masks-default',operation:'classifyFunctionReturn',opts:{functionPrototype:{...swiftRet,returnNonTrivialForCalls:true}},input:{functionPrototype:null,prototype:swiftRet}},
+    {id:'swift-call-option-no-value',operation:'classifyCallReturn',opts:{returnsValue:false},input:{callPrototype:{...swiftRet,returnNonTrivialForCalls:true}}},
+    {id:'swift-call-proto-no-value',operation:'classifyCallReturn',input:{callPrototype:{...swiftRet,returnsValue:false,returnNonTrivialForCalls:true}}}
+  ]){
+    const pick=o=>({regs:o.regs??(o.reg?[o.reg]:[]),indirect:o.indirect===true,abiClass:o.abiClass});
+    const expected=pick(executeJsClassifier(DARWIN_SWIFT_ARM64_ABI,vector));
+    const actual=pick(executeWasmClassifier(loaded.exports,classifier,'arm64-darwin-swift',vector));
+    count++;
+    try{assert.deepEqual(actual,expected)}catch{failures.push({id:vector.id,expected,actual})}
+  }
+  console.log('PR9993 integrated ABI checks',count-failures.length,'/',count,JSON.stringify(failures));
+  assert.deepEqual(failures,[]);
 });
