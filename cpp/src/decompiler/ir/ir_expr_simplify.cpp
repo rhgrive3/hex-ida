@@ -105,12 +105,11 @@ static inline uint32_t resolve_copy(const IrInst* insts, uint32_t inst_count, ui
     if (id == kNoVal || id >= inst_count) return kNoVal;
     const IrInst& ins = insts[id];
     if (ins.op == OP_COPY && ins.src0 != kNoVal && ins.src0 < inst_count && ins.src0 != id) {
-      // HEX-AUD-010: Never look past a 32-bit GP narrowing OP_COPY of a wider value.
-      // Failing input: aud010_dblnot(0x1234567800000005ULL, 1ULL) expected 6ULL, got 0x1234567800000006ULL.
-      // Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 2 aud010_*).
-      if (ins.reg_class == REG_CLASS_GP && ins.width == 32u && insts[ins.src0].width > 32u) {
-        break;
-      }
+      // HEX-AUD-010: A narrowing copy still discards high bits. See aud010_dblnot
+      // in cpp/tests/test_ir_c_semantics_native.cpp (expected 6, not 0x1234567800000006).
+      const uint8_t cur_w = ins.width ? ins.width : 64u;
+      const uint8_t src_w = insts[ins.src0].width ? insts[ins.src0].width : 64u;
+      if (cur_w < src_w) break;
       id = ins.src0;
       continue;
     }
@@ -119,24 +118,18 @@ static inline uint32_t resolve_copy(const IrInst* insts, uint32_t inst_count, ui
   return id;
 }
 
-// HEX-AUD-010: A width-32 GP instruction folded to a wider (>32-bit) operand
-// still zeroes bits 32..63 on AArch64 (ARM ARM C1.2.4); emit OP_ZEXT(32) instead
-// of OP_COPY so downstream 64-bit consumers do not read unmasked upper bits.
-// Regression: cpp/tests/test_ir_c_semantics_native.cpp (Batch 2 aud010_*).
-static inline void rewrite_to_identity(IrInst* insts, uint32_t inst_count, IrInst& ins, uint32_t src_id) {
-  if (ins.reg_class == REG_CLASS_GP && ins.width == 32u &&
-      src_id != kNoVal && src_id < inst_count && insts[src_id].width > 32u) {
-    ins.op = OP_ZEXT;
-    ins.src0 = src_id;
-    ins.src1 = kNoVal;
-    ins.src2 = kNoVal;
-    ins.imm = 32ULL;
-    return;
-  }
-  ins.op = OP_COPY;
+// HEX-AUD-010: Preserve the low-width result when folding a GP expression to a
+// wider operand (AArch64 W writes clear bits 32..63). See aud010_mba in
+// cpp/tests/test_ir_c_semantics_native.cpp (wide operand 0x1234567800000005, result 6).
+static inline void rewrite_to_identity(const IrInst* insts, uint32_t inst_count, IrInst& ins, uint32_t src_id) {
+  const uint8_t src_w = src_id < inst_count && insts[src_id].width ? insts[src_id].width : 64u;
+  const bool narrows = ins.width != 0u && ins.width < src_w && src_id < inst_count;
+  ins.op = narrows ? OP_ZEXT : OP_COPY;
+  ins.subop = 0u;
   ins.src0 = src_id;
   ins.src1 = kNoVal;
   ins.src2 = kNoVal;
+  ins.imm = narrows ? ins.width : 0u;
 }
 
 static inline bool get_const(const IrInst* insts, uint32_t inst_count, uint32_t id, uint64_t* out) {
@@ -162,7 +155,8 @@ static inline uint32_t append_inst(IrInst* insts, uint32_t* io_count, uint32_t c
 }
 
 static inline IrInst make_blank_inst(IrOp op, uint8_t width, uint32_t block, uint64_t pc) {
-  IrInst ins{};
+  IrInst ins;
+  __builtin_memset(&ins, 0, sizeof(ins));
   ins.op = op;
   ins.width = width;
   ins.subop = 0u;
@@ -369,7 +363,8 @@ static bool match_sign_shift(
   id = resolve_copy(insts, inst_count, id);
   if (id == kNoVal || id >= inst_count) return false;
   const IrInst& ins = insts[id];
-  if (ins.op != OP_LSR && ins.op != OP_ASR) return false;
+  if ((ins.op != OP_LSR && ins.op != OP_ASR) ||
+      (ins.width != 32u && ins.width != 64u)) return false;
   uint64_t sh = 0ULL;
   if (!get_const(insts, inst_count, ins.src1, &sh)) return false;
   const uint64_t expected_sh = (ins.width == 32u) ? 31ULL : 63ULL;
@@ -449,30 +444,30 @@ static bool match_mul_shift_chain(
   return false;
 }
 
-// PR #10027: the endpoint theorem covers a 64-bit product of a
-// zero-extended u32, not a signed extension or an arbitrary X-register.
-// A two-shift spelling is valid only after the first 64-bit LSR by 32.
-static bool is_widened_u32_lsr_product(const IrInst* insts, uint32_t count,
-                                      uint32_t node, uint32_t raw, uint32_t base) {
-  if (raw >= count || base >= count || insts[base].width != 32u) return false;
-  const IrInst& ext = insts[raw];
-  if (ext.op != OP_ZEXT || ext.width != 64u ||
-      (ext.imm != 0ULL && ext.imm != 32ULL) ||
-      resolve_copy(insts, count, ext.src0) != base) return false;
-  node = resolve_copy(insts, count, node);
-  if (node >= count || insts[node].op != OP_LSR) return false;
-  const IrInst& outer = insts[node];
-  const uint32_t inner = resolve_copy(insts, count, outer.src0);
-  if (inner >= count) return false;
-  if (insts[inner].op == OP_MUL)
+static bool has_widened_64bit_mul_chain(const IrInst* insts, uint32_t inst_count,
+                                        uint32_t root,
+                                        bool allow_32bit_outer_second_shift) {
+  const uint32_t r = resolve_copy(insts, inst_count, root);
+  if (r == kNoVal || r >= inst_count) return false;
+  const IrInst& outer = insts[r];
+  if (outer.op != OP_LSR && outer.op != OP_ASR) return false;
+  const uint32_t inner = resolve_copy(insts, inst_count, outer.src0);
+  if (inner == kNoVal || inner >= inst_count) return false;
+  if (insts[inner].op == OP_MUL) {
     return outer.width == 64u && insts[inner].width == 64u;
-  if (insts[inner].op != OP_LSR || insts[inner].width != 64u ||
-      (outer.width != 32u && outer.width != 64u)) return false;
-  uint64_t first = 0ULL, second = 0ULL;
-  if (!get_const(insts, count, insts[inner].src1, &first) || first != 32ULL ||
-      !get_const(insts, count, outer.src1, &second) || second >= outer.width) return false;
-  const uint32_t mul = resolve_copy(insts, count, insts[inner].src0);
-  return mul < count && insts[mul].op == OP_MUL && insts[mul].width == 64u;
+  }
+  if (insts[inner].op == OP_LSR || insts[inner].op == OP_ASR) {
+    const uint32_t mul_id = resolve_copy(insts, inst_count, insts[inner].src0);
+    if (mul_id == kNoVal || mul_id >= inst_count || insts[mul_id].op != OP_MUL) {
+      return false;
+    }
+    const bool outer_ok =
+        outer.width == 64u || (allow_32bit_outer_second_shift && outer.width == 32u);
+    uint64_t second = 0ULL;
+    return outer_ok && insts[inner].width == 64u && insts[mul_id].width == 64u &&
+           get_const(insts, inst_count, outer.src1, &second) && second < outer.width;
+  }
+  return false;
 }
 
 // -----------------------------------------------------------------------------
@@ -883,12 +878,14 @@ bool fold_nzcv_comparison(
 
   const uint8_t w = (fl.width == 32u) ? 32u : 64u;
   const uint32_t lhs = resolve_copy(insts, inst_count, fl.src0);
-  const uint32_t rhs = resolve_copy(insts, inst_count, fl.src1);
-  if (lhs == kNoVal || rhs == kNoVal) return false;
+  const bool fp_zero = (fl.op == OP_FP_CMP && fl.src1 == kNoVal);
+  const uint32_t rhs = fp_zero ? kNoVal : resolve_copy(insts, inst_count, fl.src1);
+  if (lhs == kNoVal || (!fp_zero && rhs == kNoVal)) return false;
 
   out->width = w;
   out->lhs = lhs;
   out->rhs = rhs;
+  if (fp_zero) out->rhs_is_zero = 1u;
 
   // Constant evaluation when both operands are known constants (integer flags).
   uint64_t ca = 0ULL;
@@ -1272,6 +1269,7 @@ bool match_magic_div_mod(
       //             or directly OP_ADD(hi_mul, x) with post_shift == 0
       uint32_t add_candidate = main_term;
       uint32_t add_high = kNoVal;
+      uint32_t add_other = kNoVal;
       uint32_t extra_post_shift = 0u;
       if (insts[main_term].op == OP_ASR) {
         uint64_t ps = 0ULL;
@@ -1288,12 +1286,19 @@ bool match_magic_div_mod(
         const uint32_t a0 = resolve_copy(insts, inst_count, insts[add_candidate].src0);
         const uint32_t a1 = resolve_copy(insts, inst_count, insts[add_candidate].src1);
         uint32_t hi_node = kNoVal;
-        if (a1 == sign_var) hi_node = a0;
-        else if (a0 == sign_var) hi_node = a1;
+        uint32_t other_node = kNoVal;
+        if (a1 == sign_var) {
+          hi_node = a0;
+          other_node = a1;
+        } else if (a0 == sign_var) {
+          hi_node = a1;
+          other_node = a0;
+        }
         if (hi_node != kNoVal &&
             match_mul_shift_chain(insts, inst_count, hi_node, &raw_var, &magic, &total_shift, &is_asr, &mul_subop)) {
           add_x_fixup = true;
           add_high = hi_node;
+          add_other = other_node;
           total_shift += extra_post_shift;
         }
       }
@@ -1305,9 +1310,12 @@ bool match_magic_div_mod(
       }
 
       if (raw_var != kNoVal) {
-        const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, nullptr, nullptr);
+        bool was_sext = false;
+        bool was_zext = false;
+        const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, &was_sext, &was_zext);
         // Allow sign_var to be either base_x or main_term's operand (x >> 31 or t >> 31).
-        const bool var_matches = (base_x == sign_var || raw_var == sign_var || main_term == sign_var);
+        // Never strip OP_ZEXT for signed magic division (OP_SDIV).
+        const bool var_matches = !was_zext && (base_x == sign_var || raw_var == sign_var || main_term == sign_var);
         if (var_matches) {
           if (sign_w == 32u && ins.width == 32u &&
               mul_subop == kMulSubopNormal && total_shift >= 32u && total_shift <= 63u &&
@@ -1371,32 +1379,54 @@ bool match_magic_div_mod(
             }
           } else if (sign_w == 64u && ins.width == 64u &&
                      raw_var < inst_count && insts[raw_var].width == 64u &&
-                     sign_var == raw_var && mul_subop == kMulSubopSmulh && total_shift <= 63u) {
-            // PR #10027: SMULH /5 with logical post-shift produces a
-            // positive value for x=-5, not -1. Require the exact proved
-            // 64-bit arithmetic shift, after (not before) the add-x fixup.
-            const IrInst& main = insts[main_term];
-            const uint32_t high_id = add_x_fixup ? add_high :
-                (main.op == OP_MUL ? main_term : resolve_copy(insts, inst_count, main.src0));
-            const bool high_ok = high_id < inst_count &&
-                insts[high_id].op == OP_MUL && insts[high_id].width == 64u &&
-                insts[high_id].subop == kMulSubopSmulh;
-            const bool main_ok = main.width == 64u &&
-                (add_x_fixup
-                    ? (insts[add_candidate].width == 64u &&
-                       (main.op == OP_ADD || main.op == OP_ASR) &&
-                       total_shift == extra_post_shift)
-                    : (main.op == OP_MUL || main.op == OP_ASR));
-            if (!high_ok || !main_ok) return false;
+                     mul_subop == kMulSubopSmulh && total_shift <= 63u) {
+            const uint32_t raw_id = resolve_copy(insts, inst_count, raw_var);
+            // #10027: the sign correction must observe the same 64-bit operand.
+            // The sign of the arithmetic pre-correction quotient also agrees
+            // with that operand for the positive effective multiplier proved below.
+            const bool sext_operand_ok = add_x_fixup
+                ? (sign_var == raw_id && add_other == raw_id)
+                : (sign_var == raw_id || sign_var == main_term);
+            bool valid_smulh_shift = false;
+            if (sext_operand_ok) {
+              if (add_x_fixup) {
+                // The add-x proof requires adding SMULH(x, M) directly to x (zero
+                // pre-add shift) and then applying an arithmetic right shift.
+                valid_smulh_shift =
+                    total_shift == extra_post_shift &&
+                    add_high < inst_count &&
+                    insts[add_high].op == OP_MUL &&
+                    insts[add_high].subop == kMulSubopSmulh &&
+                    insts[add_high].width == 64u &&
+                    insts[add_candidate].width == 64u &&
+                    (extra_post_shift == 0u ||
+                     (insts[main_term].op == OP_ASR && insts[main_term].width == 64u));
+              } else if (total_shift == 0u) {
+                valid_smulh_shift =
+                    insts[main_term].op == OP_MUL &&
+                    insts[main_term].subop == kMulSubopSmulh &&
+                    insts[main_term].width == 64u;
+              } else {
+                const uint32_t smulh_id = resolve_copy(insts, inst_count, insts[main_term].src0);
+                valid_smulh_shift =
+                    insts[main_term].width == 64u &&
+                    is_asr && insts[main_term].op == OP_ASR &&
+                    smulh_id != kNoVal && smulh_id < inst_count &&
+                    insts[smulh_id].op == OP_MUL &&
+                    insts[smulh_id].subop == kMulSubopSmulh &&
+                    insts[smulh_id].width == 64u;
+              }
+            }
             const int64_t magic_s = static_cast<int64_t>(magic);
             uint64_t C = 0ULL;
-            if (!add_x_fixup && magic_s > 0) {
+            if (valid_smulh_shift && !add_x_fixup && magic_s > 0) {
               C = ceil_pow2_div(64u + total_shift, static_cast<uint64_t>(magic_s));
-            } else if (add_x_fixup && magic_s < 0) {
+            } else if (valid_smulh_shift && add_x_fixup && magic_s < 0) {
               // Effective unsigned magic = 2^64 + magic_s = (uint64_t)magic_s.
               C = ceil_pow2_div(64u + total_shift, static_cast<uint64_t>(magic_s));
             }
-            if (C >= 2ULL && verify_sdiv64_smulh(magic_s, total_shift, add_x_fixup, C)) {
+            if (valid_smulh_shift && C >= 2ULL &&
+                verify_sdiv64_smulh(magic_s, total_shift, add_x_fixup, C)) {
               out->matched = 1u;
               out->is_signed = 1u;
               out->is_modulo = 0u;
@@ -1449,16 +1479,27 @@ bool match_magic_div_mod(
         if (!match_mul_shift_chain(insts, inst_count, t_node, &raw_var, &magic, &sh, &is_asr, &mul_subop)) {
           return false;
         }
-        const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, nullptr, nullptr);
-        if (base_x != x_node && raw_var != x_node) return false;
-        // PR #10027: M=0x124924925, x=4 gives 1, not x/7.
-        // Never mask the multiplier before the proof sees it.
-        const auto word_or_x = [](uint8_t w) { return w == 32u || w == 64u; };
-        if (mul_subop == kMulSubopNormal && sh == 32u && !is_asr &&
-            magic <= 0xFFFFFFFFULL &&
-            is_widened_u32_lsr_product(insts, inst_count, t_node, raw_var, base_x) &&
-            word_or_x(ins.width) && word_or_x(insts[add_id].width) &&
-            word_or_x(half.width) && word_or_x(insts[diff_id].width)) {
+        if (ins.width != 32u || insts[add_id].width != 32u ||
+            half.width != 32u || insts[diff_id].width != 32u ||
+            !has_widened_64bit_mul_chain(insts, inst_count, t_node, false)) {
+          return false;
+        }
+        bool was_sext = false;
+        bool was_zext = false;
+        const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, &was_sext, &was_zext);
+        const uint32_t r_id = resolve_copy(insts, inst_count, raw_var);
+        const bool zext_from_u32 = r_id != kNoVal && r_id < inst_count &&
+            insts[r_id].op == OP_ZEXT && insts[r_id].imm >= 1ULL && insts[r_id].imm <= 32ULL;
+        const bool narrow_zext = zext_from_u32 && insts[r_id].imm < 32ULL;
+        if (narrow_zext ? (r_id != x_node) : (base_x != x_node && r_id != x_node && raw_var != x_node)) {
+          return false;
+        }
+        const bool proven_u32 = !was_sext &&
+            (zext_from_u32 ||
+             (was_zext && base_x != kNoVal && base_x < inst_count && insts[base_x].width <= 32u) ||
+             (r_id != kNoVal && r_id < inst_count && insts[r_id].width <= 32u));
+        if (proven_u32 && mul_subop == kMulSubopNormal && sh == 32u && !is_asr &&
+            magic <= 0xFFFFFFFFULL) {
           const uint64_t magic_eff = (1ULL << 32u) + magic;
           const uint64_t C = ceil_pow2_div(33u + post_shift, magic_eff);
           if (C >= 2ULL && verify_udiv32_add_fixup(magic, post_shift, C)) {
@@ -1466,7 +1507,7 @@ bool match_magic_div_mod(
             out->is_signed = 0u;
             out->is_modulo = 0u;
             out->width = 32u;
-            out->dividend = base_x;
+            out->dividend = (zext_from_u32 && insts[r_id].imm < 32ULL) ? raw_var : base_x;
             out->divisor = C;
             return true;
           }
@@ -1489,32 +1530,74 @@ bool match_magic_div_mod(
     bool is_asr = false;
     uint8_t mul_subop = kMulSubopNormal;
     if (match_mul_shift_chain(insts, inst_count, inst_idx, &raw_var, &magic, &total_shift, &is_asr, &mul_subop)) {
-      const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, nullptr, nullptr);
-      // PR #10027: SEXT(0x80000000)*0x38e38e39 >> 33 is not u32 /9.
+      bool was_sext = false;
+      bool was_zext = false;
+      const uint32_t base_x = unwrap_ext(insts, inst_count, raw_var, &was_sext, &was_zext);
       if (mul_subop == kMulSubopNormal && !is_asr && total_shift >= 32u && total_shift <= 63u &&
-          is_widened_u32_lsr_product(insts, inst_count, inst_idx, raw_var, base_x)) {
-        const uint64_t C = ceil_pow2_div(total_shift, magic);
-        if (C >= 2ULL && verify_udiv32_direct(magic, total_shift, C)) {
-          out->matched = 1u;
-          out->is_signed = 0u;
-          out->is_modulo = 0u;
-          out->width = 32u;
-          out->dividend = base_x;
-          out->divisor = C;
-          return true;
+          has_widened_64bit_mul_chain(insts, inst_count, inst_idx, true)) {
+        const uint32_t r_id = resolve_copy(insts, inst_count, raw_var);
+        // A ZEXT records its source width in imm (e.g. UMULL/UMADDL zero-extend
+        // the low 32 bits of a 64-bit register), which bounds the dividend.
+        const bool zext_from_u32 = r_id != kNoVal && r_id < inst_count &&
+            insts[r_id].op == OP_ZEXT && insts[r_id].imm >= 1ULL && insts[r_id].imm <= 32ULL;
+        const bool proven_u32 = !was_sext &&
+            (zext_from_u32 ||
+             (was_zext && base_x != kNoVal && base_x < inst_count && insts[base_x].width <= 32u) ||
+             (r_id != kNoVal && r_id < inst_count && insts[r_id].width <= 32u));
+        if (proven_u32) {
+          const uint64_t C = ceil_pow2_div(total_shift, magic);
+          if (C >= 2ULL && verify_udiv32_direct(magic, total_shift, C)) {
+            out->matched = 1u;
+            out->is_signed = 0u;
+            out->is_modulo = 0u;
+            out->width = 32u;
+            // A narrow ZEXT may mask bits of a wider source. Keep that
+            // operand instead of recovering an unmasked u32 dividend.
+            out->dividend = zext_from_u32 && insts[r_id].imm < 32ULL ? raw_var : base_x;
+            out->divisor = C;
+            return true;
+          }
         }
       } else if (mul_subop == kMulSubopUmulh && !is_asr && total_shift <= 63u &&
-                 ins.width == 64u && raw_var < inst_count && insts[raw_var].width == 64u) {
-        const uint32_t high = ins.op == OP_MUL ? inst_idx : resolve_copy(insts, inst_count, ins.src0);
-        if (high >= inst_count || insts[high].op != OP_MUL || insts[high].width != 64u ||
-            insts[high].subop != kMulSubopUmulh) return false;
-        const uint64_t C = ceil_pow2_div(64u + total_shift, magic);
-        if (C >= 2ULL && verify_udiv64_umulh(magic, total_shift, C)) {
+                 raw_var < inst_count && insts[raw_var].width == 64u) {
+        bool valid_umulh_shift = false;
+        if (total_shift == 0u) {
+          valid_umulh_shift =
+              ins.op == OP_MUL &&
+              ins.subop == kMulSubopUmulh &&
+              ins.width == 64u;
+        } else {
+          const uint32_t umulh_id = resolve_copy(insts, inst_count, ins.src0);
+          valid_umulh_shift =
+              ins.op == OP_LSR &&
+              ins.width == 64u &&
+              umulh_id != kNoVal && umulh_id < inst_count &&
+              insts[umulh_id].op == OP_MUL &&
+              insts[umulh_id].subop == kMulSubopUmulh &&
+              insts[umulh_id].width == 64u;
+        }
+        const uint64_t C = valid_umulh_shift ? ceil_pow2_div(64u + total_shift, magic) : 0ULL;
+        if (valid_umulh_shift && C >= 2ULL && verify_udiv64_umulh(magic, total_shift, C)) {
           out->matched = 1u;
           out->is_signed = 0u;
           out->is_modulo = 0u;
           out->width = 64u;
-          out->dividend = raw_var;
+          // Preserve ZEXT/SEXT when it changes the 64-bit value (e.g. (x & 0xff)/C
+          // or (uint64_t)(int64_t)(int32_t)x / C).
+          const uint32_t r_id = resolve_copy(insts, inst_count, raw_var);
+          bool keep_raw = was_sext;
+          if (!keep_raw && was_zext && r_id != kNoVal && r_id < inst_count &&
+              insts[r_id].op == OP_ZEXT) {
+            const uint8_t base_w =
+                (base_x != kNoVal && base_x < inst_count && insts[base_x].width != 0u)
+                    ? insts[base_x].width
+                    : 64u;
+            const uint64_t ext_w = insts[r_id].imm ? insts[r_id].imm : static_cast<uint64_t>(base_w);
+            if (ext_w < 64ULL && base_w > ext_w) {
+              keep_raw = true;
+            }
+          }
+          out->dividend = keep_raw ? raw_var : base_x;
           out->divisor = C;
           return true;
         }
@@ -1648,23 +1731,108 @@ bool try_simplify_ir_mba(
     return false;
   }
 
-  // Rewrite root_idx in place as OP_COPY -> new_id (or directly copy the op if new_id was freshly appended).
+  // Rewrite root_idx in place without leaving newly materialized defs after root_idx
+  // (preserves SSA topological order def_idx < use_idx and blk_ir_ids membership).
   if (new_id >= saved_count && new_id < *io_inst_count) {
+    const uint32_t extra = new_id - saved_count;
+    uint32_t remap[kMbaMaxNodes];
+    uint32_t keep_end = saved_count;
     const IrInst replacement = insts[new_id];
+    if (extra > 0u) {
+      if (extra > kMbaMaxNodes) {
+        *io_inst_count = saved_count;
+        return false;
+      }
+      IrInst staged[kMbaMaxNodes];
+      for (uint32_t j = 0u; j < extra; ++j) {
+        staged[j] = insts[saved_count + j];
+      }
+      auto remap_earlier = [&](uint32_t ref, uint32_t limit) -> uint32_t {
+        if (ref >= saved_count && ref < saved_count + limit) return remap[ref - saved_count];
+        return ref;
+      };
+      uint32_t next_dead_scan = 0u;
+      auto next_dead_slot = [&](uint32_t min_after) -> uint32_t {
+        if (next_dead_scan < min_after) next_dead_scan = min_after;
+        while (next_dead_scan < root_idx) {
+          const uint32_t s = next_dead_scan++;
+          if (insts[s].dead && insts[s].block == root.block) return s;
+        }
+        return kNoVal;
+      };
+      for (uint32_t j = 0u; j < extra; ++j) {
+        if (staged[j].op == OP_CONST) {
+          uint32_t reused = kNoVal;
+          for (uint32_t s = 0u; s < root_idx; ++s) {
+            if (!insts[s].dead && insts[s].op == OP_CONST &&
+                insts[s].width == staged[j].width && insts[s].imm == staged[j].imm &&
+                (insts[s].block == root.block || insts[s].block == 0u)) {
+              reused = s;
+              break;
+            }
+          }
+          if (reused != kNoVal) {
+            remap[j] = reused;
+          } else {
+            const uint32_t dead_s = next_dead_slot(0u);
+            if (dead_s == kNoVal) {
+              *io_inst_count = saved_count;
+              return false;
+            }
+            remap[j] = dead_s;
+          }
+        } else {
+          uint32_t min_after = 0u;
+          const uint32_t ops[3] = {
+              remap_earlier(staged[j].src0, j),
+              remap_earlier(staged[j].src1, j),
+              remap_earlier(staged[j].src2, j),
+          };
+          for (uint32_t k = 0u; k < 3u; ++k) {
+            if (ops[k] < root_idx && insts[ops[k]].block == root.block && ops[k] + 1u > min_after) {
+              min_after = ops[k] + 1u;
+            }
+          }
+          const uint32_t dead_s = next_dead_slot(min_after);
+          if (dead_s == kNoVal) {
+            *io_inst_count = saved_count;
+            return false;
+          }
+          remap[j] = dead_s;
+        }
+      }
+      auto remap_ref = [&](uint32_t ref) -> uint32_t {
+        if (ref >= saved_count && ref < new_id) return remap[ref - saved_count];
+        return ref;
+      };
+      for (uint32_t j = 0u; j < extra; ++j) {
+        const uint32_t dst_slot = remap[j];
+        if (dst_slot < root_idx && !insts[dst_slot].dead) {
+          continue;  // Reused existing live OP_CONST.
+        }
+        IrInst moved = staged[j];
+        moved.src0 = remap_ref(moved.src0);
+        moved.src1 = remap_ref(moved.src1);
+        moved.src2 = remap_ref(moved.src2);
+        moved.dead = 0u;
+        insts[dst_slot] = moved;
+      }
+    }
+    auto remap_ref = [&](uint32_t ref) -> uint32_t {
+      if (extra > 0u && ref >= saved_count && ref < new_id) return remap[ref - saved_count];
+      return ref;
+    };
     insts[root_idx].op = replacement.op;
     insts[root_idx].subop = replacement.subop;
-    insts[root_idx].src0 = replacement.src0;
-    insts[root_idx].src1 = replacement.src1;
-    insts[root_idx].src2 = replacement.src2;
+    insts[root_idx].src0 = remap_ref(replacement.src0);
+    insts[root_idx].src1 = remap_ref(replacement.src1);
+    insts[root_idx].src2 = remap_ref(replacement.src2);
     insts[root_idx].imm = replacement.imm;
-    if (new_id + 1u == *io_inst_count) {
-      *io_inst_count = new_id;
-    } else {
-      insts[new_id].dead = 1u;
-    }
+    *io_inst_count = keep_end;
     if (out_new_root) *out_new_root = root_idx;
   } else {
-    rewrite_to_identity(insts, *io_inst_count, insts[root_idx], new_id);
+    *io_inst_count = saved_count;
+    rewrite_to_identity(insts, saved_count, insts[root_idx], new_id);
     if (out_new_root) *out_new_root = (insts[root_idx].op == OP_ZEXT) ? root_idx : new_id;
   }
   return true;
@@ -1688,20 +1856,147 @@ void simplify_ir_expressions(
   const ExprSimplifyConfig cfg = config ? *config : ExprSimplifyConfig{};
   const uint32_t max_iters = (cfg.max_iterations == 0u) ? 1u : (cfg.max_iterations > 16u ? 16u : cfg.max_iterations);
 
+  // Per-pass O(1) constant cache & lazy 2-bit use-count table (zero heap alloc).
+  constexpr uint32_t kConstCacheCap = 512u;
+  constexpr uint32_t kConstCacheMask = kConstCacheCap - 1u;
+  struct ConstCacheEntry {
+    uint64_t imm;
+    uint32_t idx;
+    uint32_t block;
+    uint8_t width;
+    uint8_t valid;
+  };
+  ConstCacheEntry const_cache[kConstCacheCap];
+
+  constexpr uint32_t kMaxUseTrackInsts = 32768u;
+  uint32_t use_bits[kMaxUseTrackInsts / 16u];
+
+  auto const_hash = [](uint32_t block, uint8_t width, uint64_t imm) -> uint32_t {
+    uint64_t h = imm ^ (static_cast<uint64_t>(block) * 0x9E3779B97F4A7C15ULL) ^
+                 (static_cast<uint64_t>(width) * 0xBF58476D1CE4E5B9ULL);
+    h ^= (h >> 30u);
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= (h >> 27u);
+    return static_cast<uint32_t>(h) & kConstCacheMask;
+  };
+
+  auto cache_put_const = [&](uint32_t idx) {
+    const IrInst& ci = insts[idx];
+    if (ci.dead || ci.op != OP_CONST) return;
+    const uint32_t slot = const_hash(ci.block, ci.width, ci.imm);
+    for (uint32_t probe = 0u; probe < 8u; ++probe) {
+      ConstCacheEntry& e = const_cache[(slot + probe) & kConstCacheMask];
+      if (!e.valid || (e.block == ci.block && e.width == ci.width && e.imm == ci.imm)) {
+        e.imm = ci.imm;
+        e.idx = idx;
+        e.block = ci.block;
+        e.width = ci.width;
+        e.valid = 1u;
+        return;
+      }
+    }
+    ConstCacheEntry& e = const_cache[slot];
+    e.imm = ci.imm;
+    e.idx = idx;
+    e.block = ci.block;
+    e.width = ci.width;
+    e.valid = 1u;
+  };
+
+  auto cache_find_const = [&](uint32_t blk, uint8_t width, uint64_t imm, uint32_t before_idx) -> uint32_t {
+    auto probe_block = [&](uint32_t b) -> uint32_t {
+      const uint32_t slot = const_hash(b, width, imm);
+      for (uint32_t probe = 0u; probe < 8u; ++probe) {
+        const ConstCacheEntry& e = const_cache[(slot + probe) & kConstCacheMask];
+        if (!e.valid) return kNoVal;
+        if (e.block == b && e.width == width && e.imm == imm && e.idx < before_idx) {
+          const IrInst& ci = insts[e.idx];
+          if (!ci.dead && ci.op == OP_CONST && ci.block == b && ci.width == width && ci.imm == imm) {
+            return e.idx;
+          }
+        }
+      }
+      return kNoVal;
+    };
+    const uint32_t hit = probe_block(blk);
+    if (hit != kNoVal) return hit;
+    if (blk != 0u) return probe_block(0u);
+    return kNoVal;
+  };
+
   // 1. Fixed-point algebraic, constant-folding, MBA, and magic-division passes.
   for (uint32_t iter = 0u; iter < max_iters; ++iter) {
     bool changed = false;
     const uint32_t n = *io_inst_count;
+    for (uint32_t k = 0u; k < kConstCacheCap; ++k) const_cache[k].valid = 0u;
+
+    // Monotonic dead-slot cursor for the active block (amortized O(N) total).
+    uint32_t cur_dead_blk = kNoVal;
+    uint32_t cur_dead_scan = 0u;
+    uint32_t cur_dead_hint = kNoVal;
+
+    // Lazy 2-bit use-count state (computed at most once per pass if needed).
+    bool use_bits_ready = false;
+    bool has_phi = false;
+    auto inc_use = [&](uint32_t id) {
+      if (id == kNoVal || id >= n || id >= kMaxUseTrackInsts) return;
+      const uint32_t word = id >> 4u;
+      const uint32_t shift = (id & 15u) << 1u;
+      const uint32_t cur = (use_bits[word] >> shift) & 3u;
+      if (cur < 3u) {
+        use_bits[word] = (use_bits[word] & ~(3u << shift)) | ((cur + 1u) << shift);
+      }
+    };
+    auto get_use = [&](uint32_t id) -> uint32_t {
+      if (id == kNoVal || id >= n || id >= kMaxUseTrackInsts) return 3u;
+      return (use_bits[id >> 4u] >> ((id & 15u) << 1u)) & 3u;
+    };
+    auto ensure_use_bits = [&]() {
+      if (use_bits_ready) return;
+      use_bits_ready = true;
+      if (n > kMaxUseTrackInsts) {
+        has_phi = true;
+        return;
+      }
+      const uint32_t words = (n + 15u) >> 4u;
+      for (uint32_t w_i = 0u; w_i < words; ++w_i) use_bits[w_i] = 0u;
+      for (uint32_t k = 0u; k < n; ++k) {
+        const IrInst& u = insts[k];
+        if (u.dead) continue;
+        if (u.op == OP_PHI) has_phi = true;
+        inc_use(u.src0);
+        inc_use(u.src1);
+        inc_use(u.src2);
+      }
+      if (block_terms && block_count > 0u) {
+        for (uint32_t b = 0u; b < block_count; ++b) {
+          inc_use(block_terms[b].val);
+        }
+      }
+    };
 
     for (uint32_t i = 0u; i < n; ++i) {
       IrInst& ins = insts[i];
-      if (ins.dead) continue;
+      if (ins.dead) {
+        if (cur_dead_blk != ins.block) {
+          cur_dead_blk = ins.block;
+          cur_dead_scan = i;
+          cur_dead_hint = i;
+        } else if (cur_dead_hint == kNoVal) {
+          cur_dead_hint = i;
+        }
+        continue;
+      }
+      if (ins.op == OP_CONST) {
+        cache_put_const(i);
+      }
 
       // Resolve copy chains in operands directly.
       if (ins.src0 != kNoVal && ins.src0 < *io_inst_count && insts[ins.src0].op == OP_COPY) {
         const uint32_t r = resolve_copy(insts, *io_inst_count, ins.src0);
         if (r != kNoVal && r != ins.src0) {
           ins.src0 = r;
+          if (use_bits_ready) inc_use(r);
           changed = true;
         }
       }
@@ -1709,6 +2004,7 @@ void simplify_ir_expressions(
         const uint32_t r = resolve_copy(insts, *io_inst_count, ins.src1);
         if (r != kNoVal && r != ins.src1) {
           ins.src1 = r;
+          if (use_bits_ready) inc_use(r);
           changed = true;
         }
       }
@@ -1716,6 +2012,7 @@ void simplify_ir_expressions(
         const uint32_t r = resolve_copy(insts, *io_inst_count, ins.src2);
         if (r != kNoVal && r != ins.src2) {
           ins.src2 = r;
+          if (use_bits_ready) inc_use(r);
           changed = true;
         }
       }
@@ -1734,7 +2031,7 @@ void simplify_ir_expressions(
              ins.op == OP_SHL || ins.op == OP_LSR || ins.op == OP_ASR)) {
           const uint64_t a = mask_width(c0, w);
           const uint64_t b = mask_width(c1, w);
-          const uint32_t sh = static_cast<uint32_t>(b & (w == 32u ? 31u : 63u));
+          const uint32_t sh = static_cast<uint32_t>(b & static_cast<uint64_t>(w - 1u));
           uint64_t res = 0ULL;
           bool folded = true;
           switch (ins.op) {
@@ -1760,6 +2057,7 @@ void simplify_ir_expressions(
             ins.src0 = kNoVal;
             ins.src1 = kNoVal;
             ins.imm = res;
+            cache_put_const(i);
             stats.const_folds++;
             changed = true;
             continue;
@@ -1785,20 +2083,19 @@ void simplify_ir_expressions(
           }
         }
 
-        // Standard algebraic identities
+        // Standard algebraic identities (preserve narrow zero-extension if source is wider than w)
         const uint32_t s0 = ins.src0;
         const uint32_t s1 = ins.src1;
+        auto fold_to_operand = [&](uint32_t keep) {
+          rewrite_to_identity(insts, *io_inst_count, ins, keep);
+          stats.algebraic_folds++;
+          changed = true;
+        };
         if (ins.op == OP_ADD) {
-          if (k1 && mask_width(c1, w) == 0ULL) {
-            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
-          }
-          if (k0 && mask_width(c0, w) == 0ULL) {
-            rewrite_to_identity(insts, *io_inst_count, ins, s1); stats.algebraic_folds++; changed = true; continue;
-          }
+          if (k1 && mask_width(c1, w) == 0ULL) { fold_to_operand(s0); continue; }
+          if (k0 && mask_width(c0, w) == 0ULL) { fold_to_operand(s1); continue; }
         } else if (ins.op == OP_SUB) {
-          if (k1 && mask_width(c1, w) == 0ULL) {
-            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
-          }
+          if (k1 && mask_width(c1, w) == 0ULL) { fold_to_operand(s0); continue; }
           if (s0 == s1 && s0 != kNoVal) {
             ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
             stats.algebraic_folds++; changed = true; continue;
@@ -1808,19 +2105,11 @@ void simplify_ir_expressions(
             ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
             stats.algebraic_folds++; changed = true; continue;
           }
-          if (k1 && mask_width(c1, w) == 1ULL) {
-            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
-          }
-          if (k0 && mask_width(c0, w) == 1ULL) {
-            rewrite_to_identity(insts, *io_inst_count, ins, s1); stats.algebraic_folds++; changed = true; continue;
-          }
+          if (k1 && mask_width(c1, w) == 1ULL) { fold_to_operand(s0); continue; }
+          if (k0 && mask_width(c0, w) == 1ULL) { fold_to_operand(s1); continue; }
         } else if (ins.op == OP_XOR) {
-          if (k1 && mask_width(c1, w) == 0ULL) {
-            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
-          }
-          if (k0 && mask_width(c0, w) == 0ULL) {
-            rewrite_to_identity(insts, *io_inst_count, ins, s1); stats.algebraic_folds++; changed = true; continue;
-          }
+          if (k1 && mask_width(c1, w) == 0ULL) { fold_to_operand(s0); continue; }
+          if (k0 && mask_width(c0, w) == 0ULL) { fold_to_operand(s1); continue; }
           if (s0 == s1 && s0 != kNoVal) {
             ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
             stats.algebraic_folds++; changed = true; continue;
@@ -1830,29 +2119,76 @@ void simplify_ir_expressions(
             ins.op = OP_CONST; ins.src0 = kNoVal; ins.src1 = kNoVal; ins.imm = 0ULL;
             stats.algebraic_folds++; changed = true; continue;
           }
-          if (s0 == s1 && s0 != kNoVal) {
-            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
-          }
+          if (s0 == s1 && s0 != kNoVal) { fold_to_operand(s0); continue; }
         } else if (ins.op == OP_OR) {
-          if (k1 && mask_width(c1, w) == 0ULL) {
-            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
-          }
-          if (k0 && mask_width(c0, w) == 0ULL) {
-            rewrite_to_identity(insts, *io_inst_count, ins, s1); stats.algebraic_folds++; changed = true; continue;
-          }
-          if (s0 == s1 && s0 != kNoVal) {
-            rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
-          }
+          if (k1 && mask_width(c1, w) == 0ULL) { fold_to_operand(s0); continue; }
+          if (k0 && mask_width(c0, w) == 0ULL) { fold_to_operand(s1); continue; }
+          if (s0 == s1 && s0 != kNoVal) { fold_to_operand(s0); continue; }
         }
       }
 
       // Magic-constant division recovery (rewrite quotient in-place to OP_UDIV/OP_SDIV).
       if (cfg.enable_magic_div) {
-        MagicDivMatch md{};
+        MagicDivMatch md;
+        __builtin_memset(&md, 0, sizeof(md));
+        md.dividend = kNoVal;
+        md.quotient_inst = kNoVal;
         if (match_magic_div_mod(insts, *io_inst_count, i, &md) && md.matched && !md.is_modulo) {
-          IrInst c_ins = make_blank_inst(OP_CONST, md.width, ins.block, ins.pc);
-          c_ins.imm = md.divisor;
-          const uint32_t c_id = append_inst(insts, io_inst_count, inst_cap, c_ins);
+          // Place divisor constant strictly at an index < i to preserve SSA
+          // topological order (def_idx < use_idx) and blk_ir_ids membership in O(1) amortized.
+          uint32_t c_id = cache_find_const(ins.block, md.width, md.divisor, i);
+          if (c_id != kNoVal) {
+            if (use_bits_ready && c_id < kMaxUseTrackInsts) {
+              // Mark reused constant as multi-use so subsequent magic-divs cannot overwrite it.
+              inc_use(c_id);
+              inc_use(c_id);
+            }
+          } else {
+            // 1) Reuse a dead slot < i in the same block (amortized O(1) cursor).
+            if (cur_dead_blk == ins.block && cur_dead_hint < i &&
+                insts[cur_dead_hint].dead && insts[cur_dead_hint].block == ins.block) {
+              c_id = cur_dead_hint;
+              cur_dead_hint = kNoVal;
+              if (cur_dead_scan <= c_id) cur_dead_scan = c_id + 1u;
+            } else if (cur_dead_blk == ins.block) {
+              while (cur_dead_scan < i) {
+                const uint32_t s = cur_dead_scan++;
+                if (insts[s].dead && insts[s].block == ins.block) {
+                  c_id = s;
+                  break;
+                }
+              }
+            }
+            // 2) If no dead slot exists, safely reuse a single-use operand of `ins`
+            //    (e.g. the now-dead OP_MUL or shift OP_CONST strictly < i in ins.block)
+            //    when no OP_PHI can hold hidden external references.
+            if (c_id == kNoVal) {
+              ensure_use_bits();
+              if (!has_phi) {
+                const uint32_t cands[2] = {ins.src0, ins.src1};
+                for (uint32_t ci_idx = 0u; ci_idx < 2u; ++ci_idx) {
+                  const uint32_t cand = cands[ci_idx];
+                  if (cand != kNoVal && cand < i && cand != md.dividend &&
+                      !insts[cand].dead && insts[cand].block == ins.block &&
+                      get_use(cand) == 1u) {
+                    c_id = cand;
+                    break;
+                  }
+                }
+              }
+            }
+            if (c_id != kNoVal) {
+              IrInst c_ins = make_blank_inst(OP_CONST, md.width, ins.block, ins.pc);
+              c_ins.imm = md.divisor;
+              insts[c_id] = c_ins;
+              cache_put_const(c_id);
+              if (use_bits_ready && c_id < kMaxUseTrackInsts) {
+                // Mark as multi-use so subsequent magic-divs do not overwrite this shared constant.
+                inc_use(c_id);
+                inc_use(c_id);
+              }
+            }
+          }
           if (c_id != kNoVal) {
             ins.op = md.is_signed ? OP_SDIV : OP_UDIV;
             ins.width = md.width;
@@ -1877,6 +2213,8 @@ void simplify_ir_expressions(
       if (cfg.enable_mba) {
         uint32_t new_root = kNoVal;
         if (try_simplify_ir_mba(insts, io_inst_count, inst_cap, i, &new_root)) {
+          // MBA rewrite may reuse existing OP_CONST slots or dead slots; refresh use_bits if needed.
+          use_bits_ready = false;
           stats.mba_simplifications++;
           changed = true;
           continue;
@@ -1924,7 +2262,10 @@ void simplify_ir_expressions(
 
     if (cfg.enable_ptr_analysis &&
         (ins.op == OP_MEM_LOAD || ins.op == OP_MEM_STORE || ins.op == OP_LOAD)) {
-      PtrAccessInfo pai{};
+      PtrAccessInfo pai;
+      __builtin_memset(&pai, 0, sizeof(pai));
+      pai.base_val = kNoVal;
+      pai.index_val = kNoVal;
       if (analyze_pointer_expr(insts, total, ins.src0, ins.mem_bytes, &pai)) {
         if (outputs && outputs->ptr_accesses && i < outputs->ptr_access_cap) {
           outputs->ptr_accesses[i] = pai;

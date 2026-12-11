@@ -35,6 +35,40 @@ function showCodeRoute() {
 }
 function isAbort(error) { return error?.name === 'AbortError' || error?.code === 'ABORT_ERR'; }
 
+function toBigIntStrict(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (!s || !/^-?(?:0x[0-9a-f]+|\d+)$/i.test(s)) return null;
+    try {
+      const neg = s[0] === '-';
+      const body = neg ? s.slice(1) : s;
+      return BigInt(body) * (neg ? -1n : 1n);
+    } catch { return null; }
+  }
+  return null;
+}
+
+function formatAddrSub(addr) {
+  const big = toBigIntStrict(addr);
+  return big != null ? addrText(big) : String(addr);
+}
+
+function formatOffsetSub(offset) {
+  if (offset == null || typeof offset === 'boolean' || (typeof offset === 'string' && !offset.trim())) return null;
+  const big = toBigIntStrict(offset);
+  if (big != null) {
+    return big < 0n ? `-0x${(-big).toString(16)}` : `+0x${big.toString(16)}`;
+  }
+  const num = Number(offset);
+  if (Number.isFinite(num)) {
+    const int = Math.trunc(num);
+    return int < 0 ? `-0x${Math.abs(int).toString(16)}` : `+0x${int.toString(16)}`;
+  }
+  return null;
+}
+
 function collectFunctions(app, seenClasses) {
   const out = [];
   const seen = new Set();
@@ -49,7 +83,7 @@ function collectFunctions(app, seenClasses) {
       badge: SEARCH_CATEGORIES.function,
       name,
       addr: addr ?? null,
-      sub: addr != null ? addrText(addr) : '',
+      sub: addr != null ? formatAddrSub(addr) : '',
     });
     // Also surface C++ class/namespace prefixes (e.g. Player::getHP -> Player)
     const sep = name.indexOf('::');
@@ -113,7 +147,7 @@ function collectStrings(app) {
         badge: SEARCH_CATEGORIES.string,
         name: text,
         addr,
-        sub: addr != null ? addrText(addr) : '',
+        sub: addr != null ? formatAddrSub(addr) : '',
       });
     }
   }
@@ -149,7 +183,7 @@ function collectClassesAndFields(app, inferredClasses) {
       name,
       addr,
       className: name,
-      sub: sub || (addr != null ? addrText(addr) : ''),
+      sub: sub || (addr != null ? formatAddrSub(addr) : ''),
     });
   };
 
@@ -160,8 +194,9 @@ function collectClassesAndFields(app, inferredClasses) {
     if (seenFieldKeys.has(key)) return;
     seenFieldKeys.add(key);
     const subParts = [];
-    if (offset != null && Number.isFinite(Number(offset))) subParts.push(`+0x${Number(offset).toString(16)}`);
-    if (addr != null) subParts.push(addrText(addr));
+    const offSub = formatOffsetSub(offset);
+    if (offSub) subParts.push(offSub);
+    if (addr != null) subParts.push(formatAddrSub(addr));
     fields.push({
       kind: 'field',
       category: 'field',

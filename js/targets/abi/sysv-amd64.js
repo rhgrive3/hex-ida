@@ -3,10 +3,57 @@ import { aggregateLayoutDescriptorPresent, canonicalAggregateLayout } from './ag
 
 const INTEGER_ARGUMENT_REGISTERS = Object.freeze(['rdi','rsi','rdx','rcx','r8','r9']);
 const VECTOR_ARGUMENT_REGISTERS = Object.freeze(Array.from({ length:8 }, (_value, index) => `xmm${index}`));
+const RFLAGS_CLOBBERS = Object.freeze([
+  'RFLAGS.CF','RFLAGS.PF','RFLAGS.AF','RFLAGS.ZF','RFLAGS.SF','RFLAGS.OF','RFLAGS.DF',
+]);
+const VECTOR_XMM_CALLER_SAVED = Object.freeze(Array.from({ length:16 }, (_value, index) => `xmm${index}`));
+const VECTOR_YMM_CALLER_SAVED = Object.freeze(Array.from({ length:16 }, (_value, index) => `ymm${index}`));
+const VECTOR_ZMMH_CALLER_SAVED = Object.freeze(Array.from({ length:16 }, (_value, index) => `zmmh${index}`));
+const CALLER_SAVED_PHYSICAL_STATES = Object.freeze([
+  'rax','rcx','rdx','rsi','rdi','r8','r9','r10','r11','rflags',
+  ...RFLAGS_CLOBBERS,
+  ...VECTOR_YMM_CALLER_SAVED,
+  ...VECTOR_ZMMH_CALLER_SAVED,
+]);
 const CALLER_SAVED = Object.freeze([
   'rax','rcx','rdx','rsi','rdi','r8','r9','r10','r11','rflags',
-  ...Array.from({ length:16 }, (_value, index) => `xmm${index}`),
+  ...RFLAGS_CLOBBERS,
+  ...VECTOR_XMM_CALLER_SAVED,
+  ...VECTOR_YMM_CALLER_SAVED,
+  ...VECTOR_ZMMH_CALLER_SAVED,
 ]);
+const FLOATING_SCALAR_TYPE_RE = /(?:^|\s)(?:float|floating|double|_float16|__fp16|f16|fp16|half|f32|f64)(?:\s|$)|\bfp\b/;
+
+export function normalizeSysVAMD64ClobberStateIds(clobbers = CALLER_SAVED) {
+  const out = [];
+  const seen = new Set();
+  const add = (id) => {
+    if (typeof id !== 'string' || !id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+  for (const raw of Array.isArray(clobbers) ? clobbers : []) {
+    if (typeof raw !== 'string' || !raw) continue;
+    const lower = raw.trim().toLowerCase();
+    const xmmMatch = /^xmm([0-9]|1[0-5])$/.exec(lower);
+    if (xmmMatch) {
+      add(`ymm${xmmMatch[1]}`);
+      add(`zmmh${xmmMatch[1]}`);
+      continue;
+    }
+    if (lower === 'rflags' || lower === 'eflags' || lower === 'flags') {
+      add('rflags');
+      for (const flag of RFLAGS_CLOBBERS) add(flag);
+      continue;
+    }
+    if (/^rflags\.(?:cf|pf|af|zf|sf|of|df)$/.test(lower)) {
+      add(raw.trim().toUpperCase());
+      continue;
+    }
+    add(lower);
+  }
+  return Object.freeze(out);
+}
 const CALLEE_SAVED = Object.freeze(['rbx','rbp','rsp','r12','r13','r14','r15']);
 
 export const SYSV_AMD64_SCOPE = Object.freeze({
@@ -75,7 +122,7 @@ function typeBits(type, fallback = 64, pointerBits = 64) {
   if (/\b(?:unsigned\s+)?long\s+long\b/.test(type)) return 64;
   if (/\blong\b/.test(type)) return pointerBits === 32 ? 32 : 64;
   if (/\b(?:bool|_bool|char|int8(?:_t)?|uint8(?:_t)?|i8|u8|byte)\b/.test(type)) return 8;
-  if (/\b(?:short|int16(?:_t)?|uint16(?:_t)?|i16|u16|half|fp16)\b/.test(type)) return 16;
+  if (/\b(?:short|int16(?:_t)?|uint16(?:_t)?|i16|u16|half|fp16|f16|_float16|__fp16)\b/.test(type)) return 16;
   if (/\b(?:int|unsigned int|int32(?:_t)?|uint32(?:_t)?|i32|u32|float|f32)\b/.test(type)) return 32;
   if (/\b(?:double|int64(?:_t)?|uint64(?:_t)?|i64|u64|f64)\b/.test(type)) return 64;
   return fallback;
@@ -91,7 +138,7 @@ function parameterClass(parameter, pointerBits = 64) {
   const aggregate = !x87 && !pointer && (parameter?.aggregate === true || parameter?.isAggregate === true
     || aggregateLayoutDescriptorPresent(parameter) || /aggregate|struct|union|record|array/.test(`${type} ${abiClass}`));
   const vector = !x87 && !pointer && (parameter?.vector === true || /vector|simd|sse|__m(?:128|256|512)/.test(`${type} ${abiClass}`));
-  const floating = !x87 && !aggregate && !pointer && (parameter?.floating === true || /(^|\s)(?:float|double)(?:\s|$)|\bfp\b/.test(`${type} ${abiClass}`));
+  const floating = !x87 && !aggregate && !pointer && (parameter?.floating === true || FLOATING_SCALAR_TYPE_RE.test(`${type} ${abiClass}`));
   const aggregateLayoutPresent = aggregate && aggregateLayoutDescriptorPresent(parameter);
   const aggregateLayout = aggregate && aggregateLayoutPresent ? canonicalAggregateLayout(parameter) : null;
   const aggregateLayoutProven = !aggregate || !aggregateLayoutPresent || aggregateLayout != null;
@@ -706,9 +753,47 @@ function classifyReturn(prototype, options = {}) {
     }
     return { reg:pieces[0]?.reg || null, regs:Array.from(new Set(pieces.map((piece) => piece.reg))), pieces, bits:returnBits, bytes:physicalBytes, aggregate:true };
   }
-  const vector = !isPointerType && (prototype.vector === true || options.vector === true || /vector|simd|sse|__m(?:128|256|512)/.test(`${type} ${abiClass}`));
-  const floating = !isPointerType && (vector || /(^|\s)(?:float|double)(?:\s|$)|\bfp\b/.test(`${type} ${abiClass}`));
-  const rawBits = Number(options.returnBits ?? prototype.returnBits ?? prototype.bits ?? (isPointerType ? pointerBits : typeBits(type, vector ? 128 : 64, pointerBits)));
+  // A generic class override (e.g. scalar) does not replace the resolved type.
+  // An explicit type override, on the other hand, must not inherit stale FP/vector hints.
+  const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
+  const explicitClass = typeof options.returnClass === 'string' && options.returnClass.trim();
+  const classIsSpecific = explicitClass && /^(?:integer|int|gpr|fp|float|floating|double|f16|fp16|half|f32|f64|_float16|__fp16|vector|simd|sse)$/i.test(explicitClass);
+  // #10045: the caller can repeat a vector typedef name from the prototype.
+  // A repeat must retain the independently established vector evidence.
+  const typeChanged = explicitType && explicitType.toLowerCase() !== normalizedReturnType(prototype, {}).value;
+  const overrideTypeClass = typeChanged || classIsSpecific
+    ? [explicitType, explicitClass].filter(Boolean).join(' ').toLowerCase()
+    : '';
+  const vector = !isPointerType && (options.vector === true
+    || /vector|simd|sse|__m(?:128|256|512)/.test(overrideTypeClass || `${type} ${abiClass}`)
+    || (!overrideTypeClass && options.vector !== false && prototype.vector === true));
+  const floating = !isPointerType && (vector || options.floating === true
+    || FLOATING_SCALAR_TYPE_RE.test(overrideTypeClass || `${type} ${abiClass}`)
+    || (!overrideTypeClass && options.floating !== false && prototype.floating === true));
+  // Do not reuse old vector width after selecting a different scalar type/class.
+  const previousReturnKind = normalizedReturnType(prototype, {}).value + ' ' + normalizedReturnClass(prototype, {}).value;
+  const replacesVector = Boolean(overrideTypeClass) && !vector
+    && (prototype.vector === true || /vector|simd|sse|__m(?:128|256|512)/.test(previousReturnKind));
+  const explicitTypeBits = explicitType
+    ? (!isPointerType && /__m512/i.test(explicitType) ? 512
+      : !isPointerType && /__m256/i.test(explicitType) ? 256
+      : !isPointerType && /__m128/i.test(explicitType) ? 128
+      : typeBits(explicitType, 0, pointerBits))
+    : 0;
+  // #10045: a string "32" is not proven width metadata for a scalar override.
+  // See tests/semantic-v2/x86-abi-floating-scalar.test.mjs.
+  if (options.returnBits != null && !Number.isSafeInteger(options.returnBits)) {
+    return { reg:null, partial:true, unsupported:true, reason:'sysv-amd64-overridden-return-width-not-proven' };
+  }
+  const selectedBits = replacesVector
+    ? (options.returnBits ?? explicitTypeBits)
+    : (options.returnBits == null && explicitTypeBits > 0 ? explicitTypeBits : undefined);
+  if (replacesVector &&
+      (!Number.isSafeInteger(selectedBits) || selectedBits <= 0 || selectedBits > (floating ? 64 : 128))) {
+    return { reg:null, partial:true, unsupported:true,
+        reason:'sysv-amd64-overridden-return-width-not-proven' };
+  }
+  const rawBits = Number(selectedBits ?? options.returnBits ?? prototype.returnBits ?? prototype.bits ?? (isPointerType ? pointerBits : typeBits(type, vector ? 128 : 64, pointerBits)));
   const saneBits = Number.isSafeInteger(rawBits) && rawBits > 0 ? rawBits : 64;
   if (vector && saneBits > 128) {
     const reg = vectorRegisterView(0, saneBits, options);
@@ -773,6 +858,8 @@ export const SYSV_AMD64_ABI = new ABIPlugin({
   unwindRules:()=>Object.freeze({ framePointer:'rbp', returnAddress:'stack', returnAddressOffset:0 }),
   defaultUnknownCallEffects:()=>Object.freeze({
     registerClobbers:CALLER_SAVED,
+    physicalStateClobbers:CALLER_SAVED_PHYSICAL_STATES,
+    flagClobbers:RFLAGS_CLOBBERS,
     memoryEffects:'unknown',
     mayThrow:true,
     redZonePreservedAcrossCall:false,
@@ -815,6 +902,8 @@ export const SYSV_AMD64_ILP32_ABI = new ABIPlugin({
   unwindRules:()=>Object.freeze({ framePointer:'rbp', returnAddress:'stack', returnAddressOffset:0 }),
   defaultUnknownCallEffects:()=>Object.freeze({
     registerClobbers:CALLER_SAVED,
+    physicalStateClobbers:CALLER_SAVED_PHYSICAL_STATES,
+    flagClobbers:RFLAGS_CLOBBERS,
     memoryEffects:'unknown',
     mayThrow:true,
     redZonePreservedAcrossCall:false,

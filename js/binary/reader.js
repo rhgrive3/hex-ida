@@ -316,8 +316,14 @@ export class ByteView {
   findZero(offset, end) {
     const o = this.check(offset, 0);
     const start = BigInt(o);
-    let endBig = end == null ? this.lengthBigInt : byteOffset(end);
-    if (endBig == null || endBig > this.lengthBigInt) endBig = this.lengthBigInt;
+    let endBig;
+    if (end == null) {
+      endBig = this.lengthBigInt;
+    } else {
+      endBig = byteOffset(end);
+      if (endBig == null) return -1;
+      if (endBig > this.lengthBigInt) endBig = this.lengthBigInt;
+    }
     if (endBig <= start) return -1;
     if (this.view) {
       const nul = this.bytes.subarray(Number(start), Number(endBig)).indexOf(0);
@@ -369,8 +375,14 @@ export class ByteView {
   decodeString(start, end) {
     const o = this.check(start, 0);
     const s = BigInt(o);
-    let e = end == null ? this.lengthBigInt : byteOffset(end);
-    if (e == null || e > this.lengthBigInt) e = this.lengthBigInt;
+    let e;
+    if (end == null) {
+      e = this.lengthBigInt;
+    } else {
+      e = byteOffset(end);
+      if (e == null) e = s;
+      else if (e > this.lengthBigInt) e = this.lengthBigInt;
+    }
     if (e < s) e = s;
     const raw = this.bytes.subarray(exposedOffset(s), exposedOffset(e));
     return decodeUtf8Lossy(raw);

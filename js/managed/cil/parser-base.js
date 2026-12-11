@@ -504,6 +504,7 @@ function validateLocalVarSignature(blob, typeDefOrRefCounts = null) {
     while (blob[pos] === 0x45) { // PINNED
       constrained = true;
       pos += 1;
+      pos = consumeCustomMods(blob, pos, code, typeDefOrRefCounts);
     }
     if (!constrained && blob[pos] === 0x16) { // TYPEDBYREF
       pos += 1;

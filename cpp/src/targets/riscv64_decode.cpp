@@ -650,7 +650,9 @@ static uint32_t raw_insn_length(const uint8_t* bytes, uint32_t len) {
     // 16-bit RVC compressed instruction
     if (len < 2u) return 0u;
     if (b0 == 0u && bytes[1] == 0u) return 0u;  // 0x0000 illegal
-    return 2u;
+    HexRiscv64Decoded tmp;
+    hex::mem_set(&tmp, 0, sizeof(tmp));
+    return decode_rvc16(read_u16_le(bytes), 0u, tmp);
   }
   if ((b0 & 0x1cu) != 0x1cu) {
     // Standard 32-bit RISC-V instruction

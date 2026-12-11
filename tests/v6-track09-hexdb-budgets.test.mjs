@@ -665,7 +665,7 @@ test('OpfsBackend: crash-safe checkpoint ordering (shard -> checkpoint -> WAL re
   assert.equal(ck1.checkpointLsn, 2);
 
   // Verify strict ordering: shard flush < checkpoint.bin flush < delta_wal.hdb write
-  const shardFlushIdx = opLog.findIndex((e) => e.op === 'flush' && e.file === 'func_table.hdb');
+  const shardFlushIdx = opLog.findIndex((e) => e.op === 'flush' && /^func_table\.(a|b)\.hdb$/.test(e.file));
   const ckptFlushIdx = opLog.findIndex((e) => e.op === 'flush' && e.file === OPFS_CHECKPOINT_FILENAME);
   const walWriteIdx = opLog.findIndex((e) => e.op === 'write' && e.file === OPFS_WAL_FILENAME);
   assert.ok(shardFlushIdx >= 0, 'shard must be flushed');
@@ -682,7 +682,7 @@ test('OpfsBackend: crash-safe checkpoint ordering (shard -> checkpoint -> WAL re
   walStale.appendPut('func_table', '0x100', ENC.encode('STALE_SHOULD_BE_SKIPPED')); // LSN 1 <= 2
   walStale.appendPut('callgraph', '0x100->0x200', ENC.encode('STALE_CG'));         // LSN 2 <= 2
   walStale.appendPut('func_table', '0x300', ENC.encode('fresh_after_ckpt'));       // LSN 3 > 2
-  const storeDir = rootDir.subdirs.get('hex-db-v1').subdirs.get('bin_opfs_order_0_arm64');
+  const storeDir = opfs1._storeDir;
   storeDir.files.get(OPFS_WAL_FILENAME).data = walStale.exportBytes();
   await opfs1.close();
 
@@ -708,7 +708,7 @@ test('OpfsBackend Regression: A/B fallback, 4MiB pre-check before WAL append, an
   await opfs1.close();
 
   // Corrupt slot A -> falls back cleanly to slot B (gen 1)
-  const storeDir = rootDir.subdirs.get('hex-db-v1').subdirs.get('bin_opfs_reg_0_arm64');
+  const storeDir = [...rootDir.subdirs.get('hex-db-v1').subdirs.values()][0];
   storeDir.files.get(OPFS_CHECKPOINT_FILENAME).data[8] ^= 0xff;
   storeDir.files.get(OPFS_WAL_FILENAME).data = new Uint8Array(0);
   const opfs2 = new HexDbOpfsBackend({ rootDir, binaryKey });

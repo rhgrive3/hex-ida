@@ -290,6 +290,59 @@ bool has_mut_re(Str code, Str var) {
       uint32_t p = i + var.n;
       bool right_ok = (p == code.n) || !is_ident_char(code.p[p]);
       if (!left_ok || !right_ok) continue;
+      // Check prefix mutation (++var, --var) and address-of (&var, &(var))
+      {
+        uint32_t l = i;
+        while (l > 0u && (is_ws(code.p[l - 1u]) || code.p[l - 1u] == '(')) --l;
+        if (l >= 2u && ((code.p[l - 2u] == '+' && code.p[l - 1u] == '+') ||
+                        (code.p[l - 2u] == '-' && code.p[l - 1u] == '-'))) {
+          return true;
+        }
+        if (l >= 1u && code.p[l - 1u] == '&' && !(l >= 2u && code.p[l - 2u] == '&')) {
+          uint32_t b = l - 1u;
+          while (b > 0u && is_ws(code.p[b - 1u])) --b;
+          if (b == 0u || (!is_ident_char(code.p[b - 1u]) && code.p[b - 1u] != ')' && code.p[b - 1u] != ']')) {
+            return true;
+          }
+          // Recognize C-style cast before unary address-of, e.g. `foo((void *)&reg)` or `(uint64_t)&reg`.
+          if (code.p[b - 1u] == ')') {
+            uint32_t depth = 1u;
+            uint32_t open_p = b - 1u;
+            while (open_p > 0u && depth > 0u) {
+              --open_p;
+              if (code.p[open_p] == ')') ++depth;
+              else if (code.p[open_p] == '(') --depth;
+            }
+            if (depth == 0u) {
+              uint32_t pre = open_p;
+              while (pre > 0u && is_ws(code.p[pre - 1u])) --pre;
+              bool pre_ok = (pre == 0u);
+              if (!pre_ok) {
+                char pc = code.p[pre - 1u];
+                if (!is_ident_char(pc) && pc != ')' && pc != ']') {
+                  pre_ok = true;
+                } else if (is_ident_char(pc)) {
+                  uint32_t ws = pre;
+                  while (ws > 0u && is_ident_char(code.p[ws - 1u])) --ws;
+                  Str kw{code.p + ws, pre - ws};
+                  if (kw.eq_c("return") || kw.eq_c("case") || kw.eq_c("else")) pre_ok = true;
+                }
+              }
+              if (pre_ok) {
+                Str inner = code.slice(open_p + 1u, b - 1u).trim();
+                bool looks_cast = !inner.empty();
+                for (uint32_t k = 0u; k < inner.n && looks_cast; ++k) {
+                  char ic = inner.p[k];
+                  if (!(is_ident_char(ic) || is_ws(ic) || ic == '*' || ic == ':')) {
+                    looks_cast = false;
+                  }
+                }
+                if (looks_cast) return true;
+              }
+            }
+          }
+        }
+      }
       while (p < code.n && is_ws(code.p[p])) ++p;
       if (p >= code.n) continue;
       if (code.p[p] == '=' && (p + 1u >= code.n || code.p[p + 1u] != '=')) return true;
@@ -299,6 +352,11 @@ bool has_mut_re(Str code, Str var) {
         if ((c0 == '-' || c0 == '+' || c0 == '*' || c0 == '/' || c0 == '%' ||
              c0 == '&' || c0 == '|' || c0 == '^') &&
             c1 == '=' && (p + 2u >= code.n || code.p[p + 2u] != '=')) {
+          return true;
+        }
+        if (p + 2u < code.n &&
+            ((c0 == '<' && c1 == '<') || (c0 == '>' && c1 == '>')) &&
+            code.p[p + 2u] == '=') {
           return true;
         }
       }

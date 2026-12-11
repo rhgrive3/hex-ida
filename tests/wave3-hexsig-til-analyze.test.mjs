@@ -375,6 +375,8 @@ test('hexsig-auto-scanner: aborts cleanly after getFunctionAnchors and flushes p
         prologueLen: 32,
         patternHash64: q1.patternHash64,
         crc16: q1.crc16,
+        normalizerVersion: q1.normalizerVersion,
+        tailOffset: q1.tailOffset,
         tailLen: q1.tailLen,
       },
       {
@@ -386,6 +388,8 @@ test('hexsig-auto-scanner: aborts cleanly after getFunctionAnchors and flushes p
         prologueLen: 32,
         patternHash64: q2.patternHash64,
         crc16: q2.crc16,
+        normalizerVersion: q2.normalizerVersion,
+        tailOffset: q2.tailOffset,
         tailLen: q2.tailLen,
       },
     ],
@@ -447,6 +451,8 @@ test('hexsig-auto-scanner: flushes chunkBatch on abort when only onBatchNamed is
         prologueLen: 32,
         patternHash64: q1.patternHash64,
         crc16: q1.crc16,
+        normalizerVersion: q1.normalizerVersion,
+        tailOffset: q1.tailOffset,
         tailLen: q1.tailLen,
       },
       {
@@ -458,6 +464,8 @@ test('hexsig-auto-scanner: flushes chunkBatch on abort when only onBatchNamed is
         prologueLen: 32,
         patternHash64: q2.patternHash64,
         crc16: q2.crc16,
+        normalizerVersion: q2.normalizerVersion,
+        tailOffset: q2.tailOffset,
         tailLen: q2.tailLen,
       },
     ],
@@ -785,4 +793,44 @@ test('analyze.js: normalizes region BigInt, uses SP cursor with abort, validates
   const enLines = describeFunction(dummyRes, 'fn_test');
   assert.ok(Array.isArray(enLines) && enLines.length > 0);
   setLang('ja');
+});
+
+// The abort tests exercise scanner control flow with genuinely verified signatures.
+// Incomplete tail metadata must not be rescued by a prologue-only match.
+test('hexsig abort fixture requires the correct normalization version and tail offset', () => {
+  const bytes = makeArm64Code(64, 1);
+  const q = buildHexSigMatchQuery(bytes, HEXSIG_ARCH_ARM64);
+  const entry = { arch: HEXSIG_ARCH_ARM64, symbolName:'_verified', libId:0,
+    pattern:q.pattern, mask:new Uint8Array(32).fill(0xff), prologueLen:32,
+    patternHash64:q.patternHash64, normalizerVersion:q.normalizerVersion,
+    crc16:q.crc16, tailOffset:q.tailOffset, tailLen:q.tailLen };
+  const match = (item, query = q) => new HexSigIndex([item], [{libId:0,name:'libtest'}]).match(query);
+  assert.equal(match(entry).verdict, HEXSIG_VERDICT.AUTO_NAME);
+  assert.equal(match({...entry, tailOffset:undefined}).verdict, HEXSIG_VERDICT.REJECT);
+  assert.equal(match({...entry, crc16:q.crc16 ^ 1}).verdict, HEXSIG_VERDICT.REJECT);
+});
+
+test('decoded legacy and cross-toolchain signature modes survive opposite query modes', async () => {
+  const {encodeHsig1Pack,decodeHsig1Pack} = await import('../js/analysis/signature/hex-sig-pack.js');
+  const bytes = new Uint8Array(40);
+  const dv = new DataView(bytes.buffer);
+  for (let i=0;i<32;i+=4) dv.setUint32(i,0xd503201f,true);
+  dv.setUint32(32,0x10000020,true);
+  dv.setUint32(36,0xf9400400,true);
+  const modes = ['legacy','cross-toolchain'];
+  const queries = modes.map(mode => buildHexSigMatchQuery(bytes,HEXSIG_ARCH_ARM64,null,null,mode));
+  assert.notEqual(queries[0].crc16,queries[1].crc16);
+  for (let i=0;i<modes.length;i++) {
+    const q = queries[i];
+    const e = {arch:HEXSIG_ARCH_ARM64, symbolName:'_mode', libId:0, pattern:q.pattern,
+      mask:new Uint8Array(32).fill(255), prologueLen:32, normalizerVersion:q.normalizerVersion,
+      normalizationMode:modes[i], patternHash64:q.patternHash64, crc16:q.crc16,
+      tailOffset:q.tailOffset,tailLen:q.tailLen};
+    const decoded = decodeHsig1Pack(encodeHsig1Pack({entries:[e],version:q.normalizerVersion,normalizationMode:modes[i]}));
+    const index = new HexSigIndex(decoded.entries,[{libId:0,name:'lib'}]);
+    for (const query of queries) {
+      assert.equal(index.match(query,{preferWasm:false}).verdict,HEXSIG_VERDICT.AUTO_NAME);
+      assert.equal(index.match(query,{preferWasm:true,wasmExports:{}}).verdict,HEXSIG_VERDICT.AUTO_NAME);
+    }
+  }
 });

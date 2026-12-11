@@ -232,9 +232,36 @@ static bool match_if_paren_prefix(Str code, uint32_t* out_after_paren) {
   // matching ')' from '(' is exact because goto/break/continue/return don't have unmatched ')'.
   int32_t d = 0;
   uint32_t close = 0u;
+  char quote = '\0';
   for (uint32_t i = p; i < code.n; ++i) {
-    if (code.p[i] == '(') ++d;
-    else if (code.p[i] == ')') {
+    const char ch = code.p[i];
+    if (quote != '\0') {
+      if (ch == '\\' && i + 1u < code.n) {
+        ++i;
+        continue;
+      }
+      if (ch == quote) quote = '\0';
+      continue;
+    }
+    if (ch == '/' && i + 1u < code.n && code.p[i + 1u] == '*') {
+      i += 2u;
+      while (i + 1u < code.n && !(code.p[i] == '*' && code.p[i + 1u] == '/')) ++i;
+      if (i + 1u < code.n) {
+        ++i;
+      } else {
+        break;
+      }
+      continue;
+    }
+    if (ch == '/' && i + 1u < code.n && code.p[i + 1u] == '/') {
+      break;
+    }
+    if (ch == '"' || ch == '\'') {
+      quote = ch;
+      continue;
+    }
+    if (ch == '(') ++d;
+    else if (ch == ')') {
       --d;
       if (d == 0) { close = i; break; }
     }
@@ -333,6 +360,13 @@ static bool is_do_while_close(Str code) {
 // --- Hash containers ---
 
 void StrHashSet::init(VolatileArena& arena, uint32_t init_cap) {
+  if (init_cap > 0x80000000u) {
+    arena.oom = true;
+    keys = nullptr;
+    cap = 0u;
+    len = 0u;
+    return;
+  }
   uint32_t c = 16u;
   while (c < init_cap) c <<= 1;
   keys = arena.alloc_n<Str>(c);
@@ -391,6 +425,14 @@ bool StrHashSet::insert(VolatileArena& arena, Str s) {
 }
 
 void StrIdMap::init(VolatileArena& arena, uint32_t init_cap) {
+  if (init_cap > 0x80000000u) {
+    arena.oom = true;
+    keys = nullptr;
+    vals = nullptr;
+    cap = 0u;
+    len = 0u;
+    return;
+  }
   uint32_t c = 16u;
   while (c < init_cap) c <<= 1;
   keys = arena.alloc_n<Str>(c);
@@ -2642,7 +2684,7 @@ bool build_webs_cfg(WebsCtx& ctx) {
     }
     if (n.copy_src_vid != kNoId && !ctx.vars[n.copy_src_vid].tracked) {
       n.copy_src_vid = kNoId;
-      n.copy_flags &= static_cast<uint8_t>(~(CF_COPY_U32 | CF_COPY_IDENT_CAST));
+      n.copy_flags = CF_NONE;
     }
     uint32_t w = 0u;
     for (uint32_t ui = 0u; ui < n.uses.len; ++ui) {

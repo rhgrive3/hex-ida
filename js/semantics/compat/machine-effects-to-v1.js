@@ -620,9 +620,13 @@ function lowerControl(bundle, options, unknownControlAlreadyRepresented) {
       const cond = effect.condition;
       const condSrc = controlSource(cond);
       const conditionCode = cond && typeof cond === 'object' ? (cond.conditionCode ?? cond.cond ?? cond.code ?? null) : null;
-      const fallthrough = effect.fallthrough ?? (Array.isArray(effect.targets) && effect.targets.length > 1 ? effect.targets[1] : null);
+      const cbrTargets = Array.isArray(effect.targets) ? effect.targets : [];
+      const cbrTarget = target ?? (cbrTargets.length > 0 ? directTargetOf(cbrTargets[0]) : null);
+      const fallthrough = effect.fallthrough ?? (cbrTargets.length > 1 ? cbrTargets[1] : null);
       return [{ ...base, op: OP.CBR, kind: conditionCode ? 'cond' : 'cbnz', cond: conditionCode,
-        target, srcs: condSrc ? [condSrc] : [], fallthrough,
+        target: cbrTarget,
+        ...(cbrTargets.length > 0 ? { targets: cbrTargets } : {}),
+        srcs: condSrc ? [condSrc] : [], fallthrough,
         rawCondition: cond ?? null, architectureControlEffect: effect }];
     }
     case 'trap':
@@ -659,6 +663,9 @@ function loweringContext(bundle, options) {
     addTemporaryUse(usedTemporaryIds, operation.access?.addressExpr);
   }
   addTemporaryUse(usedTemporaryIds, bundle.controlEffect?.target);
+  if (Array.isArray(bundle.controlEffect?.targets)) {
+    for (const t of bundle.controlEffect.targets) addTemporaryUse(usedTemporaryIds, t);
+  }
   addTemporaryUse(usedTemporaryIds, bundle.controlEffect?.condition);
   addTemporaryUse(usedTemporaryIds, bundle.controlEffect?.fallthrough);
   return { ...options, producerByTemporary, usedTemporaryIds };

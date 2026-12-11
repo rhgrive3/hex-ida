@@ -41,7 +41,7 @@ export class NavigationHistory {
   forward() { return this.move(1); }
 
   move(delta) {
-    if (!Number.isInteger(delta)) return false;
+    if (!Number.isInteger(delta) || delta === 0) return false;
     const next = this.index + delta;
     if (next < 0 || next >= this.entries.length) return false;
     this.index = next;

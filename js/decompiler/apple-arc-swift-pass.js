@@ -77,11 +77,64 @@ const STRIPPED_ITANIUM_GENERIC_RE = /^Z[1-9][0-9]*[A-Za-z_][A-Za-z0-9_$]{2,}$/;
 const TRAILING_ITANIUM_QUAL_RE = /(?:\s+(?:const|volatile|restrict|noexcept(?:\([^)]*\))?)|\s*&&?)$/;
 const SPECIAL_ITANIUM_PREFIX_RE = /^(?:vtable|typeinfo|guard variable|construction vtable|virtual thunk|non-virtual thunk)\b/;
 
+const ARC_SIMPLE_C_CAST_WORDS = new Set([
+  'const', 'volatile', 'unsigned', 'signed', 'void', 'char', 'short', 'int', 'long',
+  'float', 'double', 'bool', '_Bool', 'struct', 'enum', 'union', 'size_t', 'ssize_t',
+  'intptr_t', 'uintptr_t', 'ptrdiff_t', 'intmax_t', 'uintmax_t', 'wchar_t', 'char16_t', 'char32_t',
+  'id', 'SEL', 'Class', 'BOOL',
+  'int8', 'int16', 'int32', 'int64', 'int128',
+  'uint8', 'uint16', 'uint32', 'uint64', 'uint128',
+  'int8_t', 'int16_t', 'int32_t', 'int64_t', 'int128_t',
+  'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t', 'uint128_t',
+  '__int8', '__int16', '__int32', '__int64', '__int128',
+]);
+
+function isSimpleCTypeCastInner(inner) {
+  const s = inner.trim();
+  if (!s || s[0] === '*') return false;
+  if (/[()\[\]\-+.,]/.test(s)) return false;
+  if (s[s.length - 1] === '*') return true;
+  const words = s.split(/\s+/);
+  if (words.length === 0) return false;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (!ARC_SIMPLE_C_CAST_WORDS.has(w)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasIndirectCallInArcArg(t) {
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] !== '(') continue;
+    let p = i;
+    while (p > 0 && (t[p - 1] === ' ' || t[p - 1] === '\t')) p--;
+    if (p === 0) continue;
+    const prev = t[p - 1];
+    if (prev === ']') return true;
+    if (prev === ')') {
+      let depth = 0;
+      let open = -1;
+      for (let k = p; k > 0; k--) {
+        const ch = t[k - 1];
+        if (ch === ')') depth++;
+        else if (ch === '(' && --depth === 0) { open = k - 1; break; }
+      }
+      if (open >= 0) {
+        const inner = t.slice(open + 1, p - 1).trim();
+        if (!isSimpleCTypeCastInner(inner)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function hasArcArgSideEffects(argExpr) {
   const s = String(argExpr ?? '').trim();
   if (!s) return false;
   if (ARC_SIDE_EFFECT_CALL_RE.test(s)) return true;
-  if (/\)\s*\(/.test(s)) return true;
+  if (hasIndirectCallInArcArg(s)) return true;
   if (ARC_SIDE_EFFECT_INCDEC_RE.test(s)) return true;
   if (ARC_SIDE_EFFECT_ASSIGN_RE.test(s)) return true;
   return false;

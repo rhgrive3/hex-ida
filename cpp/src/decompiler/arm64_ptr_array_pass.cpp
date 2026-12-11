@@ -1202,6 +1202,38 @@ static bool has_unsafe_left_context(const char* src, uint32_t body_start, uint32
   return false;
 }
 
+static bool is_shift_lhs_64bit(
+    const char* src,
+    Slice raw,
+    const VarEntry* vars,
+    uint32_t var_count) {
+  Slice s = strip_outer_parens(src, raw);
+  if (s.len == 0u) return false;
+  if (src[s.off] == '(') {
+    uint32_t close = match_delim(src, s.off + s.len, s.off, '(', ')');
+    if (close < s.off + s.len - 1u) {
+      Slice cast_ty = trim_slice(src, s.off + 1u, close);
+      if (is_cast_int64_prefix(src, cast_ty)) return true;
+    }
+  }
+  if (is_simple_ident(src, s)) {
+    for (uint32_t i = 0u; i < var_count; ++i) {
+      if (slice_eq(src, vars[i].name, s)) {
+        return vars[i].is_u64_int || is_cast_int64_prefix(src, vars[i].type_span);
+      }
+    }
+    return false;
+  }
+  if (is_digit(src[s.off])) {
+    for (uint32_t i = s.off + s.len; i > s.off; --i) {
+      char c = src[i - 1u];
+      if (c == 'l' || c == 'L') return true;
+      if (c != 'u' && c != 'U') break;
+    }
+  }
+  return false;
+}
+
 static bool is_byte_global_addr(const char* src, uint32_t preamble_end, Slice s) {
   s = strip_outer_parens(src, s);
   if (s.len < 2u || src[s.off] != '&') return false;
@@ -1311,6 +1343,8 @@ static bool match_offset_expr(
     bool allow_var_index,
     bool prefer_array_zero,
     bool is_sub_op,
+    const VarEntry* vars,
+    uint32_t var_count,
     EditKind* out_kind,
     uint64_t* out_num,
     Slice* out_expr) {
@@ -1378,12 +1412,13 @@ static bool match_offset_expr(
     return true;
   }
 
-  // 3. Shift: `idx << k` (allow in both modes when `k == log2(elem_size)` or `k > log2(elem_size)`)
+  // 3. Shift: `idx << k` (only when `sh_lhs` is 64-bit so shifting does not lose 32-bit wraparound)
   Slice sh_lhs{}, sh_rhs{};
   if (split_top_binary(src, s, '<', '<', &sh_lhs, &sh_rhs)) {
     uint64_t k = 0ULL;
     uint8_t lg = log2_size(elem_size);
-    if (lg != 255u && parse_u64_lit(src, sh_rhs, &k) && k >= static_cast<uint64_t>(lg) && k < 64ULL) {
+    if (lg != 255u && parse_u64_lit(src, sh_rhs, &k) && k >= static_cast<uint64_t>(lg) && k < 64ULL &&
+        is_shift_lhs_64bit(src, sh_lhs, vars, var_count)) {
       uint64_t rem = k - static_cast<uint64_t>(lg);
       Slice idx_clean = allow_var_index ? unwrap_index_casts(src, sh_lhs) : strip_outer_parens(src, sh_lhs);
       if (rem == 0ULL) {
@@ -1618,7 +1653,7 @@ static bool try_parse_deref_at(
     EditKind kind = EditKind::DEREF_ZERO;
     uint64_t num_val = 0ULL;
     Slice idx_expr{0u, 0u};
-    if (!match_offset_expr(src, off_expr, elem.size, byte_unit, readable_mode, v.is_typed_array, is_sub_op, &kind, &num_val, &idx_expr)) {
+    if (!match_offset_expr(src, off_expr, elem.size, byte_unit, readable_mode, v.is_typed_array, is_sub_op, vars, var_count, &kind, &num_val, &idx_expr)) {
       return false;
     }
     if ((kind == EditKind::DEREF_EXPR_IDX || kind == EditKind::DEREF_SHIFT_IDX || kind == EditKind::DEREF_MUL_IDX) &&
@@ -1628,9 +1663,9 @@ static bool try_parse_deref_at(
 
     // Determine whether this variable can use bare `v[idx]` or needs `((T *)v)[idx]`
     const bool const_ok = !(v.is_const && !elem.is_const);
-    const bool direct_typed = v.is_typed_ptr && const_ok && (readable_mode
-        ? (v.elem_size == elem.size && v.elem_is_float == elem.is_float)
-        : (v.elem_size == elem.size && v.elem_is_float == elem.is_float && v.elem_sign_kind == elem.sign_kind));
+    const bool direct_typed = v.is_typed_ptr && const_ok &&
+        v.elem_size == elem.size && v.elem_is_float == elem.is_float &&
+        v.elem_sign_kind == elem.sign_kind;
 
     // Local typed array `T stack_buf[N]` indexing across power-of-2 elem_size in {1, 2, 4, 8, 16} (strict C11 safe)
     const uint8_t v_shift = log2_size(v.elem_size);
@@ -1703,7 +1738,7 @@ static bool try_parse_deref_at(
     EditKind kind = EditKind::DEREF_ZERO;
     uint64_t num_val = 0ULL;
     Slice idx_expr{0u, 0u};
-    if (!match_offset_expr(src, add_rhs, elem.size, true, readable_mode, false, is_sub_op, &kind, &num_val, &idx_expr)) {
+    if (!match_offset_expr(src, add_rhs, elem.size, true, readable_mode, false, is_sub_op, vars, var_count, &kind, &num_val, &idx_expr)) {
       return false;
     }
     if ((kind == EditKind::DEREF_EXPR_IDX || kind == EditKind::DEREF_SHIFT_IDX || kind == EditKind::DEREF_MUL_IDX) &&
@@ -3145,10 +3180,9 @@ static PtrArrayRewriteStatus rewrite_ptr_array_pass_a(
             derefs[deref_count++] = dm;
           }
         } else if (v.is_typed_ptr || v.is_void_ptr) {
-          const bool type_matches = v.is_typed_ptr && !(v.is_const && !dm.elem.is_const) && (readable_mode
-              ? (v.elem_size == dm.elem.size && v.elem_is_float == dm.elem.is_float)
-              : (v.elem_size == dm.elem.size && v.elem_is_float == dm.elem.is_float &&
-                 v.elem_sign_kind == dm.elem.sign_kind));
+          const bool type_matches = v.is_typed_ptr && !(v.is_const && !dm.elem.is_const) &&
+              v.elem_size == dm.elem.size && v.elem_is_float == dm.elem.is_float &&
+              v.elem_sign_kind == dm.elem.sign_kind;
           if (type_matches && deref_count < kMaxEdits) {
             derefs[deref_count++] = dm;
           } else if (dm.had_byte_cast_zero && !v.is_typed_array && deref_count < kMaxEdits) {

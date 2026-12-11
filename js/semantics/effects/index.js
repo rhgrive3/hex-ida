@@ -11,6 +11,7 @@ export const MACHINE_EFFECT_DEFAULT_BUDGET = Object.freeze({
   maxIntrinsicRegisters: 4096,
   maxIntrinsicControlEffects: 256,
   maxIntrinsicMemoryAccesses: 4096,
+  maxControlTargets: 4096,
 });
 
 export const MACHINE_EFFECT_COMPLETENESS = Object.freeze([
@@ -205,7 +206,7 @@ const ALLOWED_FIELDS = Object.freeze({
   controlEffect: new Set(['kind', 'target', 'targets', 'condition', 'fallthrough', 'reason']),
   fault: new Set(['kind', 'condition', 'detail']),
   intrinsicMemoryScope: new Set(['scope', 'accesses', 'spaces', 'detail']),
-  intrinsicSummary: new Set(['inputs', 'outputs', 'registersRead', 'registersWritten', 'memoryRead', 'memoryWrite', 'controlEffects', 'determinism', 'symbolicDetail']),
+  intrinsicSummary: new Set(['inputs', 'outputs', 'registersRead', 'registersWritten', 'flagsRead', 'flagsWritten', 'memoryRead', 'memoryWrite', 'controlEffects', 'determinism', 'symbolicDetail']),
   unknownEffects: new Set(['categories', 'reason', 'detail', 'preservation']),
   statePreservation: new Set(['proven', 'reason']),
   undefinedResult: new Set(['schemaVersion', 'widthBits', 'mask', 'class', 'reason', 'condition']),
@@ -538,7 +539,7 @@ function normalizeControlEffect(input, options = {}) {
   assertAllowedKeys(input, CONTROL_FIELDS_BY_KIND[kind], 'machine-effects-control-field-not-allowed');
   const out = { kind };
   if (input.target != null) out.target = serializable(input.target, 'machine-effects-invalid-control-target');
-  if (input.targets != null) out.targets = array(input.targets, 'machine-effects-invalid-control-targets').map((value) => serializable(value, 'machine-effects-invalid-control-target'));
+  if (input.targets != null) out.targets = boundedArray(input.targets, 'machine-effects-invalid-control-targets', options, 'maxControlTargets').map((value) => serializable(value, 'machine-effects-invalid-control-target'));
   if (input.condition != null) out.condition = serializable(input.condition, 'machine-effects-invalid-control-condition');
   if (input.fallthrough != null) out.fallthrough = serializable(input.fallthrough, 'machine-effects-invalid-control-fallthrough');
   if (input.reason != null) out.reason = nonEmpty(input.reason, 'machine-effects-invalid-control-reason');
@@ -607,6 +608,18 @@ export function createIntrinsicEffectSummary(input, options = {}) {
     determinism: enumValue(input.determinism, SETS.intrinsicDeterminism, 'machine-effects-invalid-intrinsic-determinism'),
     symbolicDetail: enumValue(input.symbolicDetail, SETS.intrinsicSymbolicDetail, 'machine-effects-invalid-intrinsic-symbolic-detail'),
   };
+  if (input.flagsRead != null) {
+    out.flagsRead = uniqueSortedStrings(
+      boundedArray(input.flagsRead, 'machine-effects-intrinsic-flags-read-invalid', options, 'maxIntrinsicRegisters'),
+      'machine-effects-intrinsic-flags-read-invalid',
+    );
+  }
+  if (input.flagsWritten != null) {
+    out.flagsWritten = uniqueSortedStrings(
+      boundedArray(input.flagsWritten, 'machine-effects-intrinsic-flags-written-invalid', options, 'maxIntrinsicRegisters'),
+      'machine-effects-intrinsic-flags-written-invalid',
+    );
+  }
   return deepFreeze(out);
 }
 

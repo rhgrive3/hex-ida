@@ -505,13 +505,19 @@ function computeChunkParams(requestedChunkSize, ptrSize, minLen) {
   }
   // Align chunkSize down to a multiple of 8 (or ptrSize when smaller) so chunk starts stay aligned.
   const align = chunkSize >= 8 ? 8 : ptrSize;
+  const stepAlign = Math.min(ptrSize, minLen % 8 === 0 ? 8 : 4);
   chunkSize = Math.max(minChunk, Math.floor(chunkSize / align) * align);
 
   let overlap = OVERLAP;
   if (overlap >= chunkSize) {
-    overlap = Math.floor(chunkSize / 2);
-    overlap = Math.floor(overlap / align) * align;
-    if (overlap >= chunkSize) overlap = 0;
+    const minOverlap = Math.max(stepAlign, minLen - stepAlign);
+    const maxOverlap = Math.max(0, chunkSize - stepAlign);
+    overlap = Math.floor(Math.floor(chunkSize / 2) / align) * align;
+    if (overlap < minOverlap) {
+      overlap = Math.min(maxOverlap, Math.ceil(minOverlap / stepAlign) * stepAlign);
+    }
+    overlap = Math.floor(overlap / stepAlign) * stepAlign;
+    if (overlap >= chunkSize) overlap = maxOverlap;
   }
   return { chunkSize, overlap };
 }
@@ -619,6 +625,8 @@ export function scanVtables(bytes, opts = {}) {
     || textLo < 0n || textLo > U64_MAX
     || textHi < 0n || textHi > U64_MAX
     || textHi <= textLo
+    || imageBase < 0n || imageBase > U64_MAX
+    || dataVa < 0n || dataVa > U64_MAX
     || maxOut <= 0;
   if (invalid) {
     return { vtables: [], engine: ex ? 'wasm' : 'js', truncated: false };

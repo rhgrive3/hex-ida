@@ -402,6 +402,7 @@ export function applyWorkspaceProject(app, project){
     autoReport:app.autoReport,
     projectAnnotations:app.projectAnnotations,
     lastGoal:app.lastGoal,
+    lastGoalContext:app.lastGoalContext,
     navEntries:app.navigation?app.navigation.entries:null,
     navIndex:app.navigation?app.navigation.index:null,
     navBookmarks:app.navigation?app.navigation.bookmarks:null,
@@ -484,6 +485,7 @@ export function applyWorkspaceProject(app, project){
     app.autoReport=previous.autoReport;
     app.projectAnnotations=previous.projectAnnotations;
     app.lastGoal=previous.lastGoal;
+    app.lastGoalContext=previous.lastGoalContext;
     if(app.navigation){
       if(previous.navEntries!==null)app.navigation.entries=previous.navEntries;
       if(previous.navIndex!==null)app.navigation.index=previous.navIndex;
@@ -550,19 +552,23 @@ export function applyWorkspaceProject(app, project){
       if(candidate.id!==candidate.record.id)captureSessionPrior(candidate.id);
       sessionStore.register(candidate.record);
     }
-    // Restore last query
-    if(navigation.lastQuery){
-      app.lastGoal = { text: navigation.lastQuery };
-    }
-    // Restore navigation history & cursor
+    // Restore last query (clear when absent)
+    app.lastGoal = navigation.lastQuery ? { text: navigation.lastQuery } : null;
+    app.lastGoalContext = null;
+    // Restore navigation history & cursor (empty history clears previous entries)
     const history=navigation.history||[];
-    if(app.navigation&&history.length){
-      app.navigation.entries=app.navigation.limit>0?history.slice(-app.navigation.limit):[];
-      const droppedHistoryCount=history.length-app.navigation.entries.length;
-      const cursor = navigation.cursorIndex;
-      app.navigation.index = (app.navigation.entries.length > 0 && cursor != null && !isNaN(Number(cursor)))
-        ? Math.max(0, Math.min(app.navigation.entries.length - 1, Number(cursor)-droppedHistoryCount))
-        : app.navigation.entries.length - 1;
+    if(app.navigation){
+      if(history.length){
+        app.navigation.entries=app.navigation.limit>0?history.slice(-app.navigation.limit):[];
+        const droppedHistoryCount=history.length-app.navigation.entries.length;
+        const cursor = navigation.cursorIndex;
+        app.navigation.index = (app.navigation.entries.length > 0 && cursor != null && !isNaN(Number(cursor)))
+          ? Math.max(0, Math.min(app.navigation.entries.length - 1, Number(cursor)-droppedHistoryCount))
+          : app.navigation.entries.length - 1;
+      }else{
+        app.navigation.entries=[];
+        app.navigation.index=-1;
+      }
       app.navigation.onChange?.(app.navigation.snapshot());
     }
     // Restore currentFunction if present and within valid range
@@ -737,6 +743,7 @@ export class ProductWorkspace{
     const saved=await this._loadLocal(nextIdentity);
     if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState({flushPending:false});this.identity=null;}return null;}
     this.identity=nextIdentity;
+    this.project=null;
     if(saved){const ok=sameProjectIdentity(saved,this.identity);if(ok.ok){try{applyWorkspaceProject(this.app,saved);this.project=saved;this.app.project=saved;}catch(error){ recordFallback('workspace:catch_L717'); this.onRestoreError?.(error); }}}
     if(!this.project)this.project=snapshotWorkspace(this.app,this.identity);
     this.app.project=this.project;

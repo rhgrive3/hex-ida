@@ -377,6 +377,336 @@ void test_unsigned_struct_insn_bins() {
   assert(feat.hist[5] == 2u); // BLR + BR
 }
 
+uint16_t crc16_ccitt_ref(const uint8_t* data, uint32_t len) {
+  uint16_t crc = 0xFFFFu;
+  for (uint32_t i = 0u; i < len; ++i) {
+    crc ^= static_cast<uint16_t>(data[i]) << 8;
+    for (int b = 0; b < 8; ++b) {
+      if ((crc & 0x8000u) != 0u) {
+        crc = static_cast<uint16_t>((crc << 1) ^ 0x1021u);
+      } else {
+        crc = static_cast<uint16_t>(crc << 1);
+      }
+    }
+  }
+  return crc;
+}
+
+std::vector<uint8_t> words_to_bytes(const std::vector<uint32_t>& words) {
+  std::vector<uint8_t> out(words.size() * 4u, 0u);
+  for (size_t i = 0; i < words.size(); ++i) {
+    write_u32(out.data(), static_cast<uint32_t>(i * 4u), words[i]);
+  }
+  return out;
+}
+
+std::vector<uint8_t> make_single_tail_pack(
+    const std::string& name,
+    const std::vector<uint32_t>& prologue_words,
+    const std::vector<uint32_t>& tail_words,
+    uint32_t norm_flags) {
+  auto pro_bytes = words_to_bytes(prologue_words);
+  auto tail_bytes = words_to_bytes(tail_words);
+
+  uint8_t pro_norm[32] = {};
+  uint8_t pro_mask[32] = {};
+  alignas(8) uint64_t pro_hash64 = 0ULL;
+  assert(hex_hexsig_normalize_arm64_ex(
+             pro_bytes.data(), static_cast<uint32_t>(pro_bytes.size()),
+             norm_flags, pro_norm, pro_mask, &pro_hash64) == HEX_OK);
+
+  // Expected tail CRC computed directly from the canonical slice normalizer.
+  uint8_t tail_norm[32] = {};
+  uint8_t tail_mask[32] = {};
+  alignas(8) uint64_t tail_hash64 = 0ULL;
+  assert(tail_bytes.size() <= 32u);
+  assert(hex_hexsig_normalize_arm64_ex(
+             tail_bytes.data(), static_cast<uint32_t>(tail_bytes.size()),
+             norm_flags, tail_norm, tail_mask, &tail_hash64) == HEX_OK);
+  const uint16_t tail_crc = crc16_ccitt_ref(tail_norm, static_cast<uint32_t>(tail_bytes.size()));
+
+  const uint32_t entries_off = 32u;
+  const uint32_t str_pool_off = entries_off + 96u;
+  const uint32_t str_pool_len = static_cast<uint32_t>(name.size() + 1u);
+  const uint32_t total_size = str_pool_off + str_pool_len;
+  std::vector<uint8_t> buf(total_size, 0u);
+  buf[0] = 'H'; buf[1] = 'S'; buf[2] = 'I'; buf[3] = 'G';
+  write_u16(buf.data(), 0x04, 2u);
+  write_u16(buf.data(), 0x06, HEX_SIG_ARCH_ARM64);
+  write_u32(buf.data(), 0x08, 1u);
+  write_u32(buf.data(), 0x0C, entries_off);
+  write_u32(buf.data(), 0x10, str_pool_off);
+  write_u32(buf.data(), 0x14, str_pool_len);
+  write_u32(buf.data(), 0x18, total_size);
+
+  const uint8_t plen = static_cast<uint8_t>(pro_bytes.size());
+  write_u64(buf.data(), entries_off + 0x00, pro_hash64);
+  write_u32(buf.data(), entries_off + 0x08, 0u);
+  write_u16(buf.data(), entries_off + 0x0C, static_cast<uint16_t>(name.size()));
+  write_u16(buf.data(), entries_off + 0x0E, tail_crc);
+  write_u16(buf.data(), entries_off + 0x10, static_cast<uint16_t>(pro_bytes.size()));
+  write_u16(buf.data(), entries_off + 0x12, static_cast<uint16_t>(tail_bytes.size()));
+  write_u16(buf.data(), entries_off + 0x14, HEX_SIG_ENTRY_HAS_WILDCARDS | HEX_SIG_ENTRY_HAS_TAIL_CRC);
+  buf[entries_off + 0x16] = HEX_SIG_ARCH_ARM64;
+  buf[entries_off + 0x17] = plen;
+  write_u16(buf.data(), entries_off + 0x18, static_cast<uint16_t>(pro_bytes.size() + tail_bytes.size()));
+  write_u16(buf.data(), entries_off + 0x1A, 0u);
+  write_u16(buf.data(), entries_off + 0x1C, 900u);
+  std::memcpy(buf.data() + entries_off + 0x20, pro_norm, 32u);
+  std::memcpy(buf.data() + entries_off + 0x40, pro_mask, 32u);
+  std::memcpy(buf.data() + str_pool_off, name.data(), name.size());
+  buf[str_pool_off + name.size()] = 0u;
+  write_u32(buf.data(), 0x1C, fnv32_pack(buf.data(), total_size));
+  return buf;
+}
+
+void test_arm64_tail_crc_normalizer_parity() {
+  const std::vector<uint32_t> prologue = {
+      0xA9BE7BFDu, // stp x29, x30, [sp, #-32]!
+      0x910003FDu, // mov x29, sp
+      0xD2800020u, // mov x0, #1
+      0xD2800041u, // mov x1, #2
+  };
+
+  auto check_case = [&](uint32_t flags,
+                        const std::vector<uint32_t>& ref_tail,
+                        const std::vector<uint32_t>& alt_tail,
+                        bool alt_should_match_full) {
+    auto pack = make_single_tail_pack("tail_crc_fn", prologue, ref_tail, flags);
+    assert(hex_hexsig_mount(pack.data(), static_cast<uint32_t>(pack.size())) == HEX_OK);
+
+    std::vector<uint32_t> ref_fn = prologue;
+    ref_fn.insert(ref_fn.end(), ref_tail.begin(), ref_tail.end());
+    auto ref_bytes = words_to_bytes(ref_fn);
+
+    std::vector<uint32_t> alt_fn = prologue;
+    alt_fn.insert(alt_fn.end(), alt_tail.begin(), alt_tail.end());
+    auto alt_bytes = words_to_bytes(alt_fn);
+
+    HexSigMatchResult res_ref = {};
+    if (flags == 0u) {
+      assert(hex_hexsig_match_fn(
+                 ref_bytes.data(), static_cast<uint32_t>(ref_bytes.size()),
+                 HEX_SIG_ARCH_ARM64, &res_ref) == HEX_OK);
+    } else {
+      assert(hex_hexsig_match_fn_ex(
+                 ref_bytes.data(), static_cast<uint32_t>(ref_bytes.size()),
+                 static_cast<uint32_t>(ref_bytes.size()),
+                 HEX_SIG_ARCH_ARM64, flags, 0u, &res_ref) == HEX_OK);
+    }
+    assert(res_ref.status == HEX_SIG_MATCH_FULL);
+
+    HexSigMatchResult res_alt = {};
+    if (flags == 0u) {
+      assert(hex_hexsig_match_fn(
+                 alt_bytes.data(), static_cast<uint32_t>(alt_bytes.size()),
+                 HEX_SIG_ARCH_ARM64, &res_alt) == HEX_OK);
+    } else {
+      assert(hex_hexsig_match_fn_ex(
+                 alt_bytes.data(), static_cast<uint32_t>(alt_bytes.size()),
+                 static_cast<uint32_t>(alt_bytes.size()),
+                 HEX_SIG_ARCH_ARM64, flags, 0u, &res_alt) == HEX_OK);
+    }
+    if (alt_should_match_full) {
+      assert(res_alt.status == HEX_SIG_MATCH_FULL);
+    } else {
+      assert(res_alt.status == HEX_SIG_MATCH_NONE);
+    }
+  };
+
+  for (uint32_t flags : {0u, static_cast<uint32_t>(HEX_SIG_FLAG_CROSS_TOOLCHAIN)}) {
+    // 1) ADRP x0; BL; LDR x1, [x0, #8 vs #16]: BL clobbers caller-saved x0 -> imm12 NOT masked.
+    check_case(
+        flags,
+        {0x90000000u, 0x94000004u, 0xF9400401u},
+        {0x90000000u, 0x94000004u, 0xF9400801u},
+        false);
+
+    // 2) ADRP x20; LDP x19, x20, [sp]; LDR x1, [x20, #8 vs #16]: LDP overwrites Rt2 (x20) -> NOT masked.
+    check_case(
+        flags,
+        {0x90000014u, 0xA94053F3u, 0xF9400681u},
+        {0x90000014u, 0xA94053F3u, 0xF9400A81u},
+        false);
+
+    // 3) ADRP x20; STP x19, x20, [sp]; LDR x1, [x20, #8 vs #16]: STP preserves x20 -> imm12 IS masked.
+    check_case(
+        flags,
+        {0x90000014u, 0xA90053F3u, 0xF9400681u},
+        {0x90000014u, 0xA90053F3u, 0xF9400A81u},
+        true);
+
+    // 4) ADRP x20; LDRSW x20, [x1, #4]; LDR x2, [x20, #8 vs #16]: LDRSW (opc=2) overwrites x20 -> NOT masked.
+    check_case(
+        flags,
+        {0x90000014u, 0xB9800434u, 0xF9400682u},
+        {0x90000014u, 0xB9800434u, 0xF9400A82u},
+        false);
+
+    // STR pre-index: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8008e93u, 0xf9400681u},
+                     {0x90000014u, 0xf8008e93u, 0xf9400a81u}, false);
+
+    // STR post-index: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8008693u, 0xf9400681u},
+                     {0x90000014u, 0xf8008693u, 0xf9400a81u}, false);
+
+    // LDR pre-index: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8408e93u, 0xf9400681u},
+                     {0x90000014u, 0xf8408e93u, 0xf9400a81u}, false);
+
+    // LDR post-index: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8408693u, 0xf9400681u},
+                     {0x90000014u, 0xf8408693u, 0xf9400a81u}, false);
+
+    // SIMD STR pre-index: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0x3c810e93u, 0xf9400681u},
+                     {0x90000014u, 0x3c810e93u, 0xf9400a81u}, false);
+
+    // SIMD LDR post-index: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0x3cc10693u, 0xf9400681u},
+                     {0x90000014u, 0x3cc10693u, 0xf9400a81u}, false);
+
+    // STUR without writeback: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8008293u, 0xf9400681u},
+                     {0x90000014u, 0xf8008293u, 0xf9400a81u}, true);
+
+    // STR register offset: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8226a93u, 0xf9400681u},
+                     {0x90000014u, 0xf8226a93u, 0xf9400a81u}, true);
+
+    // STR writeback to unrelated base: address-base writeback is distinct from ordinary offset addressing.
+    check_case(flags, {0x90000014u, 0xf8008eb3u, 0xf9400681u},
+                     {0x90000014u, 0xf8008eb3u, 0xf9400a81u}, true);
+
+    // 5) ADRP x20; ADD x20, x20, #0x1000 (sh=1) vs #0x10 (sh=0): sh+imm12 [22:10] masked -> SAME CRC.
+    check_case(
+        flags,
+        {0x90000014u, 0x91400694u, 0xD503201Fu},
+        {0x90000014u, 0x91004294u, 0xD503201Fu},
+        true);
+  }
+}
+
+void test_entry_cross_toolchain_flag_roundtrip() {
+  // ARM64 ADR x20, #0x0; LDR x1, [x20, #0x8] in tail (bytes 32..39):
+  // In legacy mode, ADR sets adrp_reg_mask[20]=1 so LDR imm12 is masked;
+  // in cross-toolchain mode, ADR clears adrp_reg_mask[20]=0 so LDR imm12 is preserved.
+  const std::vector<uint32_t> prol_legacy = {
+      0xA9BF7BFDu, 0x910003FDu, 0xD2800020u, 0x91000400u,
+      0x91000800u, 0x91000C00u, 0xA8C17BFDu, 0xD65F03C0u};
+  const std::vector<uint32_t> prol_cross = {
+      0xA9BF7BFDu, 0x910003FDu, 0xD2800040u, 0x91000400u,
+      0x91000800u, 0x91000C00u, 0xA8C17BFDu, 0xD65F03C0u};
+  const std::vector<uint32_t> tail = {0x10000014u, 0xF9400681u};
+  const std::vector<uint32_t> tail_alt = {0x10000014u, 0xF9400A81u};
+
+  auto concat = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+    std::vector<uint32_t> out = a;
+    out.insert(out.end(), b.begin(), b.end());
+    return words_to_bytes(out);
+  };
+  const auto code_legacy = concat(prol_legacy, tail);
+  const auto code_cross = concat(prol_cross, tail);
+  const auto code_cross_alt = concat(prol_cross, tail_alt);
+
+  for (uint16_t ver : {uint16_t{1u}, uint16_t{2u}}) {
+    // Build a single mixed pack containing both a legacy entry and a cross-toolchain entry (bit 5).
+    auto pack_leg_tmp = make_pack({{"fn_leg", prol_legacy}});
+    auto pack_crs_tmp = make_pack({{"fn_crs", prol_cross}});
+    assert(pack_leg_tmp.size() == pack_crs_tmp.size());
+
+    // Compute exact tail CRCs via native engine (first using dummy entries with known flags)
+    auto calc_crc = [&](const std::vector<uint8_t>& code, uint32_t flags) -> uint16_t {
+      auto p = make_pack({{"probe", prol_cross}});
+      write_u16(p.data(), 0x04u, ver);
+      write_u16(p.data(), 32u + 0x0Eu, 0x0000u);
+      write_u16(p.data(), 32u + 0x10u, 32u);
+      write_u16(p.data(), 32u + 0x12u, 8u);
+      write_u16(p.data(), 32u + 0x14u, HEX_SIG_ENTRY_HAS_TAIL_CRC);
+      write_u32(p.data(), 0x1Cu, fnv32_pack(p.data(), static_cast<uint32_t>(p.size())));
+      assert(hex_hexsig_mount(p.data(), static_cast<uint32_t>(p.size())) == HEX_OK);
+      // Probe via match_fn_ex with matching prologue: when CRC mismatches it doesn't write actual,
+      // so compute exact CRC using reference CCITT on normalized tail.
+      uint8_t norm[32]{};
+      uint8_t mask[32]{};
+      assert(hex_hexsig_normalize_arm64_ex(code.data() + 32u, 8u, flags, norm, mask, nullptr) == HEX_OK);
+      uint16_t crc = 0xFFFFu;
+      for (uint32_t i = 0u; i < 8u; ++i) {
+        crc ^= static_cast<uint16_t>(static_cast<uint16_t>(norm[i]) << 8);
+        for (uint32_t b = 0u; b < 8u; ++b) {
+          crc = (crc & 0x8000u) ? static_cast<uint16_t>((crc << 1) ^ 0x1021u) : static_cast<uint16_t>(crc << 1);
+        }
+      }
+      return crc;
+    };
+
+    const uint16_t crc_leg = calc_crc(code_legacy, 0u);
+    const uint16_t crc_crs = calc_crc(code_cross, HEX_SIG_FLAG_CROSS_TOOLCHAIN);
+    assert(crc_leg != crc_crs);
+
+    auto mixed = make_pack({{"fn_leg", prol_legacy}, {"fn_crs", prol_cross}});
+    write_u16(mixed.data(), 0x04u, ver);
+    // Entry 0: legacy
+    write_u16(mixed.data(), 32u + 0x0Eu, crc_leg);
+    write_u16(mixed.data(), 32u + 0x10u, 32u);
+    write_u16(mixed.data(), 32u + 0x12u, 8u);
+    write_u16(mixed.data(), 32u + 0x14u, HEX_SIG_ENTRY_HAS_TAIL_CRC);
+    // Entry 1: cross-toolchain (bit 5)
+    write_u16(mixed.data(), 32u + 96u + 0x0Eu, crc_crs);
+    write_u16(mixed.data(), 32u + 96u + 0x10u, 32u);
+    write_u16(mixed.data(), 32u + 96u + 0x12u, 8u);
+    write_u16(mixed.data(), 32u + 96u + 0x14u, HEX_SIG_ENTRY_HAS_TAIL_CRC | HEX_SIG_ENTRY_CROSS_TOOLCHAIN);
+    write_u32(mixed.data(), 0x1Cu, fnv32_pack(mixed.data(), static_cast<uint32_t>(mixed.size())));
+    assert(hex_hexsig_mount(mixed.data(), static_cast<uint32_t>(mixed.size())) == HEX_OK);
+
+    // Default hex_hexsig_match_fn (flags = 0) MUST match BOTH legacy and cross-toolchain entries!
+    HexSigMatchResult r_leg{};
+    assert(hex_hexsig_match_fn(code_legacy.data(), static_cast<uint32_t>(code_legacy.size()), HEX_SIG_ARCH_ARM64, &r_leg) == HEX_OK);
+    assert(r_leg.status == HEX_SIG_MATCH_FULL && r_leg.entry_index == 0u);
+
+    HexSigMatchResult r_crs{};
+    assert(hex_hexsig_match_fn(code_cross.data(), static_cast<uint32_t>(code_cross.size()), HEX_SIG_ARCH_ARM64, &r_crs) == HEX_OK);
+    assert(r_crs.status == HEX_SIG_MATCH_FULL && r_crs.entry_index == 1u);
+
+    // Mutated LDR imm12 after ADR MUST be rejected for cross-toolchain entry!
+    HexSigMatchResult r_alt{};
+    assert(hex_hexsig_match_fn(code_cross_alt.data(), static_cast<uint32_t>(code_cross_alt.size()), HEX_SIG_ARCH_ARM64, &r_alt) == HEX_OK);
+    assert(r_alt.status == HEX_SIG_MATCH_NONE);
+
+    // Also verify with HEX_SIG_FLAG_HASH_PREFILTER and hex_hexsig_match_fn_candidates (flags without CROSS_TOOLCHAIN).
+    HexSigMatchResult r_pre{};
+    assert(hex_hexsig_match_fn_ex(code_cross.data(), static_cast<uint32_t>(code_cross.size()),
+                                  static_cast<uint32_t>(code_cross.size()), HEX_SIG_ARCH_ARM64,
+                                  HEX_SIG_FLAG_HASH_PREFILTER, 0u, &r_pre) == HEX_OK);
+    assert(r_pre.status == HEX_SIG_MATCH_FULL && r_pre.entry_index == 1u);
+
+    HexSigCandidate cand{};
+    const uint32_t nc = hex_hexsig_match_fn_candidates(
+        code_cross.data(), static_cast<uint32_t>(code_cross.size()),
+        static_cast<uint32_t>(code_cross.size()), HEX_SIG_ARCH_ARM64,
+        HEX_SIG_FLAG_HASH_PREFILTER, 0u, 4u, &cand, 1u);
+    assert(nc == 1u && cand.entry_index == 1u && cand.match_kind == HEX_SIG_CAND_MATCH_FULL);
+  }
+}
+
+void test_empty_tail_flag_semantics() {
+  const std::vector<uint32_t> words = {0xD2800020u,0xD65F03C0u};
+  auto pack = make_pack({{"empty_tail",words}});
+  write_u16(pack.data(),32u+0x0Eu,0x1234u);
+  write_u16(pack.data(),32u+0x14u,HEX_SIG_ENTRY_HAS_WILDCARDS | HEX_SIG_ENTRY_HAS_TAIL_CRC);
+  write_u32(pack.data(),0x1Cu,fnv32_pack(pack.data(),static_cast<uint32_t>(pack.size())));
+  assert(hex_hexsig_mount(pack.data(),static_cast<uint32_t>(pack.size()))==HEX_OK);
+  auto code=words_to_bytes(words);
+  const uint32_t size=static_cast<uint32_t>(code.size());
+  HexSigMatchResult result{};
+  assert(hex_hexsig_match_fn_ex(code.data(),size,size,HEX_SIG_ARCH_ARM64,HEX_SIG_FLAG_CROSS_TOOLCHAIN,0u,&result)==HEX_OK);
+  assert(result.status==HEX_SIG_MATCH_PROLOGUE);
+  HexSigCandidate candidate{};
+  assert(hex_hexsig_match_fn_candidates(code.data(),size,size,HEX_SIG_ARCH_ARM64,HEX_SIG_FLAG_CROSS_TOOLCHAIN,0u,1u,&candidate,1u)==1u);
+  assert(candidate.match_kind==HEX_SIG_CAND_MATCH_PROLOGUE);
+}
+
 }  // namespace
 
 int main() {
@@ -386,7 +716,10 @@ int main() {
   test_struct_features_and_scoring_ub();
   test_extra_boundaries_and_hsig_verify();
   test_version_masked_and_candidates();
+  test_empty_tail_flag_semantics();
   test_unsigned_struct_insn_bins();
+  test_arm64_tail_crc_normalizer_parity();
+  test_entry_cross_toolchain_flag_roundtrip();
   std::printf("test_hexsig_engine_native: ALL PASS\n");
   return 0;
 }

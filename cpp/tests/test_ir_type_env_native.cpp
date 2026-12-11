@@ -346,6 +346,19 @@ void test_type_lattice_and_c_parsing(void) {
   const IrType t_ptr2 = parse_c_type("const char **");
   assert(t_ptr2.kind == TypeKind::PTR && t_ptr2.ptr_depth == 2u && t_ptr2.is_const == 1u);
 
+  // A const left of every `*` qualifies the pointee; one right of a `*`
+  // qualifies that pointer level and must not make the pointee const.
+  const IrType t_east = parse_c_type("char const *");
+  assert(t_east.kind == TypeKind::PTR && t_east.ptr_depth == 1u && t_east.is_const == 1u);
+  const IrType t_cptr = parse_c_type("char *const");
+  assert(t_cptr.kind == TypeKind::PTR && t_cptr.ptr_depth == 1u && t_cptr.is_const == 0u);
+  const IrType t_cptr2 = parse_c_type("char * const *");
+  assert(t_cptr2.kind == TypeKind::PTR && t_cptr2.ptr_depth == 2u && t_cptr2.is_const == 0u);
+  const IrType t_both = parse_c_type("const char *const");
+  assert(t_both.kind == TypeKind::PTR && t_both.ptr_depth == 1u && t_both.is_const == 1u);
+  const IrType t_int_east = parse_c_type("int const");
+  assert(t_int_east.kind == TypeKind::INT_N && t_int_east.is_const == 1u);
+
   const IrType t_f32 = parse_c_type("float");
   assert(t_f32.kind == TypeKind::FLOAT && t_f32.bit_width == 32u);
 
@@ -355,6 +368,20 @@ void test_type_lattice_and_c_parsing(void) {
   const IrType t_vec = parse_c_type("float32x4_t");
   assert(t_vec.kind == TypeKind::VEC && t_vec.bit_width == 128u);
 
+  const IrType atomic_ptr = parse_c_type("_Atomic(int) *");
+  assert(atomic_ptr.kind == TypeKind::PTR && atomic_ptr.ptr_depth == 1u);
+  assert(parse_c_type("__typeof__('(') *").kind == TypeKind::PTR);
+  assert(parse_c_type("typeof(int /* ) */) *").kind == TypeKind::PTR);
+  assert(parse_c_type("typeof('(' *").is_unknown());
+  assert(parse_c_type("int (*cb)(int)").kind == TypeKind::FUNC);
+  assert(parse_c_type("int (*cb)(int (*nested)(int))").kind == TypeKind::FUNC);
+  assert(parse_c_type("int (*table[2])(int (*cb)(int))").is_unknown());
+  assert(parse_c_type("int (*cb)(").is_unknown());
+  assert(parse_c_type("int (*cb)(int))").is_unknown());
+  assert(parse_c_type("struct Node (*table[2])(int)").is_unknown());
+  assert(parse_c_type("int (**cb)(int)").is_unknown());
+  assert(parse_c_type("int (* const *cb)(int)").is_unknown());
+  assert(parse_c_type("struct Node (**cb)(int)").is_unknown());
   const IrType t_fn = parse_c_type("int (*)(int, int)");
   assert(t_fn.kind == TypeKind::FUNC);
 
@@ -455,6 +482,64 @@ void test_determinism(void) {
   }
 }
 
+
+void test_r2_f5_parse_c_type_regressions() {
+  // 1) Empty base types with stars/qualifiers must return UNKNOWN (never PTR with empty name).
+  const char* empty_bases[] = {"*", "***", "const *", "const * const", "volatile *", "* const"};
+  for (const char* s : empty_bases) {
+    const IrType t = parse_c_type(s, slen(s));
+    assert(t.is_unknown());
+  }
+
+  // 2) 8+ pointer depth saturation must not collide with pointee const bit.
+  {
+    const char* s = "int * const * * * * * * *";
+    const IrType t = parse_c_type(s, slen(s));
+    assert(t.kind == TypeKind::PTR);
+    assert(t.ptr_depth == 7u);
+    assert(t.is_const == 0u);
+    assert(strcmp(t.name, "int") == 0);
+  }
+  {
+    const char* s = "int const * * * * * * * *";
+    const IrType t = parse_c_type(s, slen(s));
+    assert(t.kind == TypeKind::PTR);
+    assert(t.ptr_depth == 7u);
+    assert(t.is_const == 1u);
+    assert(strcmp(t.name, "int") == 0);
+  }
+
+  // 3) Comments and __attribute__((...)) / _Alignas(...) in function pointer types.
+  const char* valid_fps[] = {
+      "int (*cb)(int) /* trailing */",
+      "int (/* c */ * /* c */ cb /* c */)(int)",
+      "int (*cb) /* c */ (int)",
+      "__attribute__((aligned(8))) int (*cb)(int)",
+      "_Alignas(8) int (*cb)(int)",
+      "void (*cb)(int) __attribute__((noreturn))",
+      "typeof(int) (*cb)(int)",
+      "__typeof__(int) (*cb)(int)",
+      "__typeof(int) (*cb)(int)",
+      "_Atomic(int) (*cb)(void)",
+      "typeof_unqual(int) (*)(int)",
+  };
+  for (const char* s : valid_fps) {
+    const IrType t = parse_c_type(s, slen(s));
+    assert(t.kind == TypeKind::FUNC);
+  }
+
+  // Unterminated comment or trailing junk must remain UNKNOWN.
+  const char* invalid_fps[] = {
+      "int (*cb)(int) /* unterminated",
+      "int (*cb)(int) trailing_junk",
+      "__attribute__((aligned(8))) (*cb)(int)",
+  };
+  for (const char* s : invalid_fps) {
+    const IrType t = parse_c_type(s, slen(s));
+    assert(t.is_unknown());
+  }
+}
+
 }  // namespace
 
 int main(void) {
@@ -464,6 +549,7 @@ int main(void) {
   test_type_lattice_and_c_parsing();
   test_reserved_keyword_and_collision_suffix();
   test_determinism();
+  test_r2_f5_parse_c_type_regressions();
   printf("test_ir_type_env_native: ALL PASS\n");
   return 0;
 }

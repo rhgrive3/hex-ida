@@ -118,8 +118,10 @@ function replacementRange(lines, term, label) {
   }
 
   // Faithful/linear form: if (cond) goto header; goto exit;
+  const escapedLabel = String(label).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const gotoLabelRe = new RegExp(`\\bgoto\\s+${escapedLabel}\\b`);
   start = lines.findIndex((l) =>
-    typeof l.text === 'string' && l.text.includes(`goto ${label}`) &&
+    typeof l.text === 'string' && gotoLabelRe.test(l.text) &&
     !/\belse\b/.test(l.text) && !/[{}]/.test(l.text) &&
     (l.row === term.row || /^if\s*\(/.test(l.text)));
   if (start >= 0) {

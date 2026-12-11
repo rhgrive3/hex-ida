@@ -284,9 +284,17 @@ function renderClaimList(app, router, routeContext = {}) {
       paint();
     } catch (error) {
       if (!disposed && !isAbort(error, signal)) {
-        virtual?.dispose();
-        virtual = null;
-        host.replaceChildren(currentQueryError(error));
+        if (claims.length === 0) {
+          virtual?.dispose();
+          virtual = null;
+          host.replaceChildren(currentQueryError(error));
+        } else {
+          const prevErr = host.querySelector?.('.ui-page-error');
+          prevErr?.remove?.();
+          const errEl = currentQueryError(error);
+          errEl.classList?.add?.('ui-page-error');
+          host.append(errEl);
+        }
       }
     } finally {
       loading = false;

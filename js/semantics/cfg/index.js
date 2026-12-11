@@ -106,10 +106,10 @@ function normalizePredecessors(input) {
   return values.sort();
 }
 
-function normalizeBlock(input) {
+function normalizeBlock(input, rawSuccessors) {
   input = object(input, 'semantic-cfg-invalid-block');
   assertAllowedKeys(input, new Set(['id', 'successors', 'predecessors']), 'semantic-cfg-unexpected-block-field');
-  const keyed = array(input.successors ?? [], 'semantic-cfg-invalid-successors')
+  const keyed = array(rawSuccessors ?? [], 'semantic-cfg-invalid-successors')
     .map((raw) => {
       const edge = normalizeEdge(raw);
       return { edge, key: edgeKey(edge) };
@@ -172,7 +172,26 @@ export function createSemanticCfg(input, options = {}) {
 
   const rawBlocks = array(input.blocks, 'semantic-cfg-blocks-required');
   if (rawBlocks.length > limit(options, 'maxBlocks')) fail('semantic-cfg-budget-exceeded-maxBlocks');
-  const blocks = rawBlocks.map(normalizeBlock).sort((a, b) => compareCanonicalText(a.id, b.id));
+  const maxEdges = limit(options, 'maxEdges');
+  let rawEdgeCount = 0;
+  const blockSnapshots = new Array(rawBlocks.length);
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    assertNotAborted(options);
+    const rawBlock = rawBlocks[i];
+    let rawSuccessors;
+    if (rawBlock && typeof rawBlock === 'object' && !Array.isArray(rawBlock)) {
+      rawSuccessors = rawBlock.successors;
+      if (Array.isArray(rawSuccessors)) {
+        rawEdgeCount += rawSuccessors.length;
+        if (rawEdgeCount > maxEdges) fail('semantic-cfg-budget-exceeded-maxEdges');
+        rawSuccessors = rawSuccessors.slice();
+      }
+    }
+    blockSnapshots[i] = { rawBlock, rawSuccessors };
+  }
+  const blocks = blockSnapshots
+    .map(({ rawBlock, rawSuccessors }) => normalizeBlock(rawBlock, rawSuccessors))
+    .sort((a, b) => compareCanonicalText(a.id, b.id));
   const blockById = new Map();
   for (const block of blocks) {
     assertNotAborted(options);
@@ -222,15 +241,22 @@ export function predecessorsOf(cfg, blockId) {
 }
 
 function sortedSuccessorTargets(block) {
+  if (!block || typeof block !== 'object') fail('semantic-cfg-invalid-successor');
   const succs = block.successors;
+  if (!Array.isArray(succs)) fail('semantic-cfg-invalid-successors');
   const len = succs.length;
   if (len === 0) return [];
-  if (len === 1) return [succs[0].to];
+  if (len === 1) {
+    if (!succs[0] || typeof succs[0].to !== 'string') fail('semantic-cfg-invalid-successor');
+    return [succs[0].to];
+  }
   const targets = new Array(len);
   let needsSort = false;
+  if (!succs[0] || typeof succs[0].to !== 'string') fail('semantic-cfg-invalid-successor');
   let prev = succs[0].to;
   targets[0] = prev;
   for (let i = 1; i < len; i += 1) {
+    if (!succs[i] || typeof succs[i].to !== 'string') fail('semantic-cfg-invalid-successor');
     const cur = succs[i].to;
     targets[i] = cur;
     if (cur < prev) needsSort = true;
@@ -347,7 +373,9 @@ export function analyzeSemanticDominance(cfg, options = {}) {
   }
   const reachablePredIndices = new Array(rpoCount);
   for (let index = 0; index < rpoCount; index += 1) {
-    const preds = byId.get(rpo[index]).predecessors;
+    const block = byId.get(rpo[index]);
+    if (!block || !Array.isArray(block.predecessors)) fail('semantic-cfg-invalid-predecessors');
+    const preds = block.predecessors;
     const list = [];
     for (let p = 0; p < preds.length; p += 1) {
       const pIdx = order.get(preds[p]);
@@ -399,18 +427,22 @@ export function analyzeSemanticDominance(cfg, options = {}) {
     const parentIdx = idomIdx[i];
     const parentChain = parentIdx >= 0 ? domChains[parentIdx] : null;
     if (!parentChain) fail('semantic-cfg-invalid-dominator-chain');
+    const len = parentChain.length;
+    assertNotAborted(options);
+    workUsed += len + 1;
+    if (workUsed > maxWork) fail('semantic-cfg-budget-exceeded-maxWorkItems');
     let low = 0;
-    let high = parentChain.length;
+    let high = len;
     while (low < high) {
       const mid = (low + high) >> 1;
       if (parentChain[mid] < id) low = mid + 1;
       else high = mid;
     }
-    const len = parentChain.length;
     const chain = new Array(len + 1);
-    for (let k = 0; k < low; k += 1) { tick(); chain[k] = parentChain[k]; }
+    // The whole allocation and copy were already charged above.
+    for (let k = 0; k < low; k += 1) { chain[k] = parentChain[k]; }
     chain[low] = id;
-    for (let k = low; k < len; k += 1) { tick(); chain[k + 1] = parentChain[k]; }
+    for (let k = low; k < len; k += 1) { chain[k + 1] = parentChain[k]; }
     domChains[i] = chain;
   }
   idomIdx[0] = -1;

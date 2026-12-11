@@ -55,7 +55,7 @@ function cpacrEl1Decision(input, currentEL) {
   if (fpen === 1 && currentEL === 1) return allowed('cpacr-el1-fpen-allows-el1-fp-advsimd');
   // HCR_EL2.TGE redirects an EL1 exception to EL2 when EL2 is enabled.
   // The trap is definite even when its routing controls are not proven.
-  const trapTargetEL = el2Enabled === false || hcrEl2Tge === false
+  const trapTargetEL = currentEL === 1 || el2Enabled === false || hcrEl2Tge === false
     ? 1
     : el2Enabled === true && hcrEl2Tge === true ? 2 : undefined;
   return trapped('cpacr-el1-fpen-traps-fp-advsimd', trapTargetEL);

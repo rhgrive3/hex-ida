@@ -53,7 +53,10 @@ function clipDetail(value, max = 36) {
 }
 function safeAddrHex(value) {
   if (value == null) return '';
-  try { return addrHex(BigInt(value)); } catch { return String(value); }
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'string' && !value.trim()) return '';
+  if (typeof value === 'number' && !Number.isInteger(value)) return String(value);
+  try { return addrHex(typeof value === 'bigint' ? value : BigInt(value)); } catch { return String(value); }
 }
 function reasonLabel(code) {
   const entry = Object.hasOwn(REASON_LABELS, code) ? REASON_LABELS[code] : null;
@@ -316,6 +319,8 @@ export function progressView(body, onCancel = null, { note = '' } = {}) {
 
   return {
     update(value = {}) {
+      const safeVal = value && typeof value === 'object' ? value : {};
+      value = safeVal;
       const phase = String(value.phase || 'analysis');
       const names = {
         strings:pick('アプリ内の言葉を集めています…', 'Collecting text…'),
@@ -329,7 +334,7 @@ export function progressView(body, onCancel = null, { note = '' } = {}) {
         deep:pick('有力な関数を詳しく読んでいます…', 'Reading strong candidates…'),
         done:pick('結果をまとめています…', 'Summarising results…'),
       };
-      const nextLabel = names[phase] || pick('解析しています…', 'Analysing…');
+      const nextLabel = (Object.hasOwn(names, phase) ? names[phase] : null) || pick('解析しています…', 'Analysing…');
       const index = analysisStepIndex(phase);
       if (index >= 0 && index >= bestIndex) {
         bestIndex = index;

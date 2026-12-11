@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { validateGoldenRebaseline } from '../../tools/validation/golden-rebaseline-gate.mjs';
-import { checkJsDecompilerFreeze } from '../../tools/validation/js-decompiler-freeze.mjs';
+import { existsSync, readFileSync } from 'node:fs';
 import { analyzeDecompiledC, measureGoldenManifest } from '../../tools/decompiler/quality/measure.mjs';
 import { extractCallerStackStoreOffsets, verifyDarwinOracle } from '../../tools/abi/gen-darwin-oracle.mjs';
 
@@ -42,11 +42,16 @@ test('G-GOLDEN: rejects golden manifest edits without CHANGE.json or with qualit
   assert.equal(valid.ok, true);
 });
 
-test('G-JSDECOMP: passes on current repo and fails when line count exceeds ceiling', () => {
-  const ok = checkJsDecompilerFreeze();
-  assert.equal(ok.ok, true, ok.reason);
-  const over = checkJsDecompilerFreeze({ maxLinesOverride: ok.currentLines - 10 });
-  assert.equal(over.ok, false);
+test('Decompiler policy: no JS line-count ceilings in local checks or PR CI', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+  const workflow = readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  assert.equal(Object.hasOwn(pkg.scripts, 'decompiler-freeze:test'), false);
+  assert.doesNotMatch(Object.values(pkg.scripts).join('\n'), /(?:js-)?decompiler-freeze/);
+  assert.doesNotMatch(workflow, /(?:js-)?decompiler-freeze/);
+  for (const file of ['decompiler-freeze.mjs', 'js-decompiler-freeze.mjs',
+    'decompiler-freeze-baseline.json', 'js-decompiler-lines-baseline.json']) {
+    assert.equal(existsSync(new URL('../../tools/validation/' + file, import.meta.url)), false, file);
+  }
 });
 
 test('Stage Q measure.mjs C-lexer detects undeclared identifiers, empty blocks, and clang syntax', () => {
@@ -104,12 +109,14 @@ test('G-GOLDEN: enforces finite numbers, exact 15% boundary, and actual manifest
   assert.equal(manifestMatch.ok, true);
 });
 
-test('G-JSDECOMP: forbids raising baseline maxLines relative to base (#9930)', () => {
-  const cur = checkJsDecompilerFreeze();
-  const raised = checkJsDecompilerFreeze({ maxLinesOverride: cur.maxLines + 5, baseMaxLinesOverride: cur.maxLines });
-  assert.equal(raised.ok, false);
-  const kept = checkJsDecompilerFreeze({ maxLinesOverride: cur.maxLines, baseMaxLinesOverride: cur.maxLines });
-  assert.equal(kept.ok, true);
+test('Decompiler policy: retain substantive quality and integrity gates', () => {
+  const workflow = readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const quality = new URL('../../.github/workflows/decompiler-quality.yml', import.meta.url);
+  assert.match(workflow, /node tools\/validation\/golden-rebaseline-gate\.mjs/);
+  assert.match(workflow, /node tools\/validation\/assert-strength\.mjs/);
+  assert.match(workflow, /node tools\/validation\/test-registry-check\.mjs/);
+  assert.match(workflow, /node tools\/validation\/runtime-size-gate\.mjs/);
+  assert.equal(existsSync(quality), true);
 });
 
 test('Stage Q measure.mjs: handles multi-declarators, struct types, castCount, and missing .c fail-closed (#9930)', () => {

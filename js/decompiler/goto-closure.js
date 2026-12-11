@@ -205,18 +205,19 @@ function indentOf(line) {
  * Scans code-only braces in `text` without allocating an intermediate stripped
  * string, updating `braceStack` and returning `{ seq, opener, hasOpenBrace }`.
  */
-function scanLineBraces(text, braceStack) {
+function scanLineBraces(text, braceStack, prevSigText = null) {
   let seq = null;
   let opener = null;
   let hasOpenBrace = false;
   const len = text.length;
+  const openerForOpenBrace = (pos) => (prevSigText && text.slice(0, pos).trim() === '' ? prevSigText : text);
 
   // Fast path: no quotes and no comments on this line.
   if (!text.includes('"') && !text.includes("'") && !text.includes('/')) {
     for (let i = 0; i < len; i += 1) {
       const ch = text.charCodeAt(i);
       if (ch === 123 /* '{' */) {
-        braceStack.push(text);
+        braceStack.push(openerForOpenBrace(i));
         hasOpenBrace = true;
         (seq ??= []).push(1);
       } else if (ch === 125 /* '}' */) {
@@ -258,7 +259,7 @@ function scanLineBraces(text, braceStack) {
       inQuote = ch;
       continue;
     } else if (ch === 123 /* '{' */) {
-      braceStack.push(text);
+      braceStack.push(openerForOpenBrace(i));
       hasOpenBrace = true;
       (seq ??= []).push(1);
     } else if (ch === 125 /* '}' */) {
@@ -324,6 +325,7 @@ function analyzeLines(lines) {
     occurrences: new Map(), labelAt: new Map(), jumpsTo: new Map(),
   };
   const braceStack = [];
+  let lastSigText = null;
   for (let index = 0; index < count; index += 1) {
     info.steps += 1;
     const line = lines[index];
@@ -335,7 +337,7 @@ function analyzeLines(lines) {
     let opener = null;
     let hasOpenBrace = false;
     if (mayCarryBraces(text)) {
-      const scanned = scanLineBraces(text, braceStack);
+      const scanned = scanLineBraces(text, braceStack, lastSigText);
       opener = scanned.opener;
       hasOpenBrace = scanned.hasOpenBrace;
       info.braceCache[index] = scanned.seq;
@@ -389,6 +391,7 @@ function analyzeLines(lines) {
     else if (transparent) info.walk[index] = hasOpenBrace ? WALK_STOP : WALK_SKIP;
     else info.walk[index] = WALK_STOP;
     if (info.walk[index] === WALK_STOP) info.walkStops.push(index);
+    if (!info.blank[index] && !info.comment[index]) lastSigText = text;
   }
   let previous = -1;
   for (let index = 0; index < count; index += 1) {
@@ -513,6 +516,7 @@ function guardRegionIndex(info, from, target) {
   const base = info.indent[from];
   let depth = 0;
   let statements = 0;
+  let declared = null;
   for (let index = from + 1; index < end; index += 1) {
     info.steps += 1;
     if (info.blank[index]) continue;
@@ -521,6 +525,13 @@ function guardRegionIndex(info, from, target) {
     if (info.comment[index]) continue;
     if (info.caseLine[index]) return null;
     if (!info.labelKind[index] && info.indent[index] < base) return null;
+    if (depth === 0) {
+      const declName = declaredIdentifierOnLine(info.lines[index], info.trim[index]);
+      if (declName) {
+        if (!declared) declared = new Set();
+        declared.add(declName);
+      }
+    }
     const seq = info.braceCache[index];
     if (seq) {
       for (let s = 0; s < seq.length; s += 1) {
@@ -531,6 +542,13 @@ function guardRegionIndex(info, from, target) {
     statements += 1;
   }
   if (depth !== 0 || statements <= 0) return null;
+  if (declared && declared.size > 0) {
+    const escapedRe = new RegExp(`\\b(?:${[...declared].join('|')})\\b`);
+    for (let after = end + 1; after < info.count; after += 1) {
+      if (info.blank[after] || info.comment[after]) continue;
+      if (escapedRe.test(info.trim[after])) return null;
+    }
+  }
   // The generated `}` closes right after the region, so a region whose tail
   // is a label would leave `L: }` — a label that introduces no statement.
   // Such a region is not wrappable; the jump stays explicit.
@@ -923,6 +941,7 @@ function loopWrapCandidate(info, labelIndex) {
   shift = body === base ? 1 : 0;
   if (jumpIndex - labelIndex - 1 > MAX_REGION_WALK) return null;
   let depth = 0;
+  let declared = null;
   for (let index = labelIndex + 1; index < jumpIndex; index += 1) {
     info.steps += 1;
     if (info.blank[index]) continue;
@@ -931,6 +950,13 @@ function loopWrapCandidate(info, labelIndex) {
     if (info.caseLine[index]) return null;
     if (!info.labelKind[index] && info.indent[index] < body) return null;
     if (info.keywordLine[index]) return null;
+    if (depth === 0) {
+      const declName = declaredIdentifierOnLine(info.lines[index], info.trim[index]);
+      if (declName) {
+        if (!declared) declared = new Set();
+        declared.add(declName);
+      }
+    }
     const seq = info.braceCache[index];
     if (seq) {
       for (let s = 0; s < seq.length; s += 1) {
@@ -940,6 +966,13 @@ function loopWrapCandidate(info, labelIndex) {
     }
   }
   if (depth !== 0) return null;
+  if (declared && declared.size > 0) {
+    const escapedRe = new RegExp(`\\b(?:${[...declared].join('|')})\\b`);
+    for (let after = jumpIndex + 1; after < info.count; after += 1) {
+      if (info.blank[after] || info.comment[after]) continue;
+      if (escapedRe.test(info.trim[after])) return null;
+    }
+  }
   if (regionHasEscapingDecl(info, labelIndex + 1, jumpIndex)) return null;
   const last = info.prevSig[jumpIndex - 1];
   if (last >= labelIndex + 1 && info.labelLower[last] != null) return null;

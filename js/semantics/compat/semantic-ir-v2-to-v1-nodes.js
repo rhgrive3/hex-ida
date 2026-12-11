@@ -300,11 +300,36 @@ function zeroCondition(valueId, context) {
   return null;
 }
 
+function semanticReadWithinPreservedLowBits(node, preservedLowBits, context) {
+  if (!Number.isSafeInteger(preservedLowBits) || preservedLowBits <= 0) return false;
+  const outId = node.outputs?.[0] ?? null;
+  const readBits = outId == null ? null : context.valuesById.get(outId)?.bits ?? null;
+  if (Number.isSafeInteger(readBits) && readBits > 0 && readBits <= preservedLowBits) return true;
+  const consumers = outId == null ? null : context.consumersByValueId?.get(outId) ?? null;
+  if (!Array.isArray(consumers) || consumers.length === 0) return false;
+  return consumers.every((consumer) => {
+    if (!consumer || consumer.kind !== 'extract') return false;
+    if (!Array.isArray(consumer.inputs) || consumer.inputs.length !== 1 || consumer.inputs[0] !== outId) return false;
+    const consumerAttrs = consumer.attributes || {};
+    const consumerMeta = operationMetadata(consumer);
+    const lsb = consumerAttrs.lsb ?? consumerAttrs.offset ?? consumerMeta.lsb ?? consumerMeta.bit ?? null;
+    const width = consumerAttrs.width ?? consumerAttrs.fieldWidth ?? consumerMeta.width
+      ?? consumerMeta.widthBits ?? consumerMeta.fieldWidth
+      ?? context.valuesById.get(consumer.outputs?.[0])?.bits ?? null;
+    return Number.isSafeInteger(lsb) && lsb >= 0
+      && Number.isSafeInteger(width) && width > 0
+      && lsb + width <= preservedLowBits;
+  });
+}
+
 function localPhysicalStateSource(node, context) {
   const identity = legacyPublicStateIdentity(node.variable);
   if (!identity) return null;
   const current = context.physicalStateCurrent?.get(identity) ?? null;
   if (!current) return null;
+  if (current.preservedLowBits != null && !semanticReadWithinPreservedLowBits(node, current.preservedLowBits, context)) {
+    return null;
+  }
   const readBits = context.valuesById.get(node.outputs?.[0])?.bits ?? null;
   const sourceValueId = current.sourceSemanticValueId ?? null;
   const source = sourceValueId == null ? null : context.valuesById.get(sourceValueId) ?? null;
@@ -327,6 +352,25 @@ function recordPhysicalStateWrite(node, destination, context) {
     value: destination,
     sourceSemanticValueId: node.inputs?.[0] ?? null,
     origin: node.origin,
+  });
+}
+
+function preservePartialPhysicalState(identity, partial, context) {
+  if (!identity || !partial || !context.physicalStateCurrent) return;
+  const preservedLowBits = Number(partial.preservedLowBits);
+  if (!Number.isSafeInteger(preservedLowBits) || preservedLowBits <= 0) {
+    clearPhysicalState({ key: identity }, context);
+    return;
+  }
+  const current = context.physicalStateCurrent.get(identity);
+  if (!current) return;
+  const nextPreservedLowBits = current.preservedLowBits == null
+    ? preservedLowBits
+    : Math.min(current.preservedLowBits, preservedLowBits);
+  context.physicalStateCurrent.set(identity, {
+    ...current,
+    preservedLowBits: nextPreservedLowBits,
+    partialVectorClobber: partial,
   });
 }
 
@@ -748,9 +792,9 @@ function scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues,
   if (intrinsic.memoryWrite?.scope != null && intrinsic.memoryWrite.scope !== 'none') return false;
   if ((intrinsic.controlEffects?.length ?? 0) > 0) return false;
 
-  const suppressSecondaryFpsr = () => {
-    if (!representedExtraValueIds || outputValues.length < 2) return;
-    const secondary = outputValues[1];
+  const suppressSecondaryFpsr = (index = 1) => {
+    if (!representedExtraValueIds || outputValues.length <= index) return;
+    const secondary = outputValues[index];
     if (secondary?.semanticValueId != null && secondary.bits === 32) {
       secondary.kind = 'undef';
       secondary.compatOmitted = 'projected-arm64-scalar-fp-fpsr';
@@ -833,20 +877,39 @@ function scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues,
     inst.extra.comparison = 'semantic-flag-result';
     inst.extra.intrinsic = intrinsic;
     inst.extra.compatSource = 'exact-arm64-scalar-fp-intrinsic';
-    suppressSecondaryFpsr();
+    const hasSplitNzcvFlags = outputValues.length === 5
+      && outputValues.slice(0, 4).every((value) => value?.bits === 1)
+      && outputValues[4]?.bits === 32;
+    if (hasSplitNzcvFlags && representedExtraValueIds) {
+      for (const extraFlag of outputValues.slice(1, 4)) {
+        if (extraFlag?.semanticValueId != null) {
+          extraFlag.kind = 'undef';
+          extraFlag.compatOmitted = 'projected-arm64-scalar-fp-nzcv-flag';
+          representedExtraValueIds.add(extraFlag.semanticValueId);
+        }
+      }
+      suppressSecondaryFpsr(4);
+    } else {
+      suppressSecondaryFpsr();
+    }
     const fcmpCarrier = context.comparisonCarrierByNodeId?.get(node.id) ?? outputValues[0] ?? null;
+    const fcmpFlagIdentities = new Set(['nzcv', 'NZCV.N', 'NZCV.Z', 'NZCV.C', 'NZCV.V']);
+    let carrierRecorded = false;
     for (const state of intrinsic.stateWrites || []) {
       const identity = legacyPublicStateIdentity(state);
-      if (identity === 'nzcv' && fcmpCarrier && context.physicalStateCurrent) {
-        const entry = {
-          value: fcmpCarrier,
-          sourceSemanticValueId: node.outputs?.[0] ?? null,
-          compareNode: node,
-          origin: node.origin,
-          isComparisonCarrier: true,
-        };
-        for (const flagId of ['nzcv', 'NZCV.N', 'NZCV.Z', 'NZCV.C', 'NZCV.V']) {
-          context.physicalStateCurrent.set(flagId, entry);
+      if (fcmpFlagIdentities.has(identity) && fcmpCarrier && context.physicalStateCurrent) {
+        if (!carrierRecorded) {
+          const entry = {
+            value: fcmpCarrier,
+            sourceSemanticValueId: node.outputs?.[0] ?? null,
+            compareNode: node,
+            origin: node.origin,
+            isComparisonCarrier: true,
+          };
+          for (const flagId of fcmpFlagIdentities) {
+            context.physicalStateCurrent.set(flagId, entry);
+          }
+          carrierRecorded = true;
         }
       } else {
         clearPhysicalState(state, context);
@@ -993,6 +1056,17 @@ export function projectNode(node, context) {
     });
     inst.dst = primaryOutput;
     attachArgs(inst, inputValues);
+    if (node.kind === 'intrinsic' && node.intrinsic) {
+      inst.extra.intrinsic = node.intrinsic;
+      inst.intrinsicId = attrs.intrinsicId ?? node.operator ?? node.id;
+      if (Array.isArray(node.intrinsic.stateWrites) && node.intrinsic.stateWrites.length > 0) {
+        inst.clobbers = node.intrinsic.stateWrites.map((state) => legacyPublicStateIdentity(state) ?? state.key);
+        for (const state of node.intrinsic.stateWrites) clearPhysicalState(state, context);
+      }
+      if (node.intrinsic.memoryWrite?.scope && node.intrinsic.memoryWrite.scope !== 'none') {
+        inst.memoryBarrier = true;
+      }
+    }
     if (isMemoryRead) {
       inst.memoryAccess = node.memory;
       inst.memoryBarrier = true;
@@ -1032,7 +1106,12 @@ export function projectNode(node, context) {
       if (isAddressConst) {
         inst.extra = { ...(inst.extra || {}), addressDerived: true };
       }
-      if (primaryOutput && c.value != null) primaryOutput.const = BigInt.asUintN(primaryOutput.bits || 64, c.value);
+      if (primaryOutput && c.value != null) {
+        const constBits = primaryOutput.bits || 64;
+        if (Number.isSafeInteger(constBits) && constBits > 0 && constBits <= 4096) {
+          primaryOutput.const = BigInt.asUintN(constBits, c.value);
+        }
+      }
       if (primaryOutput && c.float != null) { primaryOutput.float = c.float; primaryOutput.floatConst = c.float; primaryOutput.constKind = c.constKind || 'float'; }
       break;
     }
@@ -1184,7 +1263,12 @@ export function projectNode(node, context) {
         setBasic(V1_OP.ADDR, node.operator || 'address', []);
         inst.extra.value = c.value;
         inst.extra = { ...(inst.extra || {}), addressDerived: true };
-        if (primaryOutput) primaryOutput.const = BigInt.asUintN(primaryOutput.bits || 64, c.value);
+        if (primaryOutput) {
+          const addrBits = primaryOutput.bits || 64;
+          if (Number.isSafeInteger(addrBits) && addrBits > 0 && addrBits <= 4096) {
+            primaryOutput.const = BigInt.asUintN(addrBits, c.value);
+          }
+        }
       } else if (['add', 'sub'].includes(node.operator) && inputValues.length === 2
         && inputValues.every(value => value.bits === primaryOutput?.bits)) {
         // The canonical address already contains the shift/extension nodes.
@@ -1236,7 +1320,14 @@ export function projectNode(node, context) {
       inst.op = V1_OP.STORE; inst.sub = null; inst.dst = null;
       const addressValueId = node.memory.addressExpr.valueId;
       const addressValue = valuesById.get(addressValueId) ?? null;
-      const stored = inputValues.filter((value) => value !== addressValue);
+      let skippedAddressValue = false;
+      const stored = inputValues.filter((value) => {
+        if (!skippedAddressValue && value === addressValue) {
+          skippedAddressValue = true;
+          return false;
+        }
+        return true;
+      });
       attachArgs(inst, stored);
       if (addressValue) addUse(addressValue, inst);
       inst.addr = projectLegacyAddressWithTruncView(addressValueId, node.memory, context);
@@ -1251,7 +1342,14 @@ export function projectNode(node, context) {
       if (inst.addr.base && inst.addr.base !== addressValue) addUse(inst.addr.base, inst);
       if (inst.addr.index) addUse(inst.addr.index, inst);
       const storeWidthBits = Number(node.memory.widthBits || 0);
-      const storedValueIds = (node.inputs || []).filter((id) => id !== addressValueId);
+      let skippedAddressId = false;
+      const storedValueIds = (node.inputs || []).filter((id) => {
+        if (!skippedAddressId && id === addressValueId) {
+          skippedAddressId = true;
+          return false;
+        }
+        return true;
+      });
       const isScalarFpStore = (storeWidthBits === 32 || storeWidthBits === 64) && (
         attrs.float === true
         || opMeta.float === true
@@ -1296,6 +1394,7 @@ export function projectNode(node, context) {
         stackArgsMayContainPointers: abi.stackArgsMayContainPointers,
         argumentEvidence: abi.argumentEvidence,
         clobbers: unique([...abi.clobbers, ...node.call.stateWrites.map((state) => legacyPublicStateIdentity(state) ?? state.key)]),
+        partialVectorClobbers: Array.isArray(abi.partialVectorClobbers) ? abi.partialVectorClobbers : [],
         unknownRegisters: abi.adapterStatus !== 'used' && node.call.completeness !== 'complete',
         memoryRead: node.call.memoryRead,
         memoryWrite: node.call.memoryWrite,
@@ -1326,12 +1425,31 @@ export function projectNode(node, context) {
       inst.stackArgsMayContainPointers = abi.stackArgsMayContainPointers;
       inst.argumentEvidence = abi.argumentEvidence;
       inst.clobbers = inst.extra.clobbers;
+      inst.partialVectorClobbers = inst.extra.partialVectorClobbers;
       if (abi.returnReg != null) inst.returnReg = abi.returnReg;
       if (abi.returnBits != null) inst.returnBits = abi.returnBits;
       if (abi.returnEvidence != null) inst.returnEvidence = abi.returnEvidence;
       if (node.call.memoryWrite.scope !== 'none' || node.call.completeness !== 'complete') inst.memoryBarrier = true;
-      for (const state of node.call.stateWrites || []) clearPhysicalState(state, context);
-      for (const clobber of inst.clobbers || []) clearPhysicalState({ key: clobber }, context);
+      const explicitStateWrites = new Set();
+      for (const state of node.call.stateWrites || []) {
+        const stateId = legacyPublicStateIdentity(state);
+        if (stateId) explicitStateWrites.add(stateId);
+        clearPhysicalState(state, context);
+      }
+      const partialByPhysicalId = new Map();
+      for (const entry of inst.extra.partialVectorClobbers || []) {
+        if (entry?.physicalId && Number.isSafeInteger(entry.preservedLowBits) && entry.preservedLowBits > 0) {
+          const prev = partialByPhysicalId.get(entry.physicalId);
+          partialByPhysicalId.set(entry.physicalId, prev == null
+            ? entry
+            : { ...entry, preservedLowBits: Math.min(prev.preservedLowBits, entry.preservedLowBits) });
+        }
+      }
+      for (const clobber of inst.clobbers || []) {
+        const partial = !explicitStateWrites.has(clobber) ? partialByPhysicalId.get(clobber) : null;
+        if (partial) preservePartialPhysicalState(clobber, partial, context);
+        else clearPhysicalState({ key: clobber }, context);
+      }
       break;
     }
     case 'return':

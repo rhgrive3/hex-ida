@@ -873,6 +873,15 @@ static void elide_single_stmt_braces_ctrl(AVec<StyleRec>& out) {
       bool c_is_close = c.code.eq_c("}");
       bool c_is_close_else = !c_is_close && is_close_else_prefix(c.code) && c.code.ends_with_c("{");
       if (!c_is_close && !c_is_close_else) continue;
+      bool next_is_else = false;
+      if (c_is_close) {
+        uint32_t nxt = i + 3u;
+        while (nxt < out.len && (out[nxt].blank() || out[nxt].removed() || out[nxt].code.trim().n == 0u)) {
+          ++nxt;
+        }
+        next_is_else = nxt < out.len && starts_with_kw(out[nxt].code, "else", 4u);
+      }
+      if ((c_is_close_else || next_is_else) && starts_with_kw(s.code, "if", 2u)) continue;
       if (h.cmt.n > 0u && c_is_close && c.cmt.n > 0u) continue;
 
       h.code = strip_trailing_open_brace(h.code);
@@ -1003,7 +1012,37 @@ static void fold_if_return_return(StyleCtx& ctx, AVec<StyleRec>& recs) {
               c.find_char('?') < 0 && a.find_char('?') < 0 && b.find_char('?') < 0 &&
               c_is_pure_expr(a) && c_is_pure_expr(b) &&
               !has_mem_access_op(a) && !has_mem_access_op(b)) {
-            uint32_t total_len = 7u + c.n + 3u + a.n + 3u + b.n + 1u; // "return " + c + " ? " + a + " : " + b + ";"
+            bool wrap_c = false;
+            {
+              int32_t depth = 0;
+              for (uint32_t k = 0u; k < c.n; ++k) {
+                char ch = c.p[k];
+                if (ch == '"' || ch == '\'') {
+                  ++k;
+                  while (k < c.n && c.p[k] != ch) {
+                    if (c.p[k] == '\\' && k + 1u < c.n) ++k;
+                    ++k;
+                  }
+                  continue;
+                }
+                if (ch == '(' || ch == '[') ++depth;
+                else if (ch == ')' || ch == ']') --depth;
+                else if (depth == 0) {
+                  if (ch == ',') { wrap_c = true; break; }
+                  if (ch == '=') {
+                    char prev = (k > 0u) ? c.p[k - 1u] : '\0';
+                    char nxt = (k + 1u < c.n) ? c.p[k + 1u] : '\0';
+                    if (nxt == '=') { ++k; continue; }
+                    bool is_shift_assign = (prev == '<' || prev == '>') && k >= 2u && c.p[k - 2u] == prev;
+                    if (is_shift_assign || (prev != '!' && prev != '<' && prev != '>' && prev != '=')) {
+                      wrap_c = true;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            uint32_t total_len = 7u + c.n + (wrap_c ? 2u : 0u) + 3u + a.n + 3u + b.n + 1u;
             if (total_len <= 72u) {
               StrBuf sb;
               Str a_s = (r1.lit_count > 0u && r.lit_count > 0u)
@@ -1013,7 +1052,8 @@ static void fold_if_return_return(StyleCtx& ctx, AVec<StyleRec>& recs) {
               Str b_s = (r2.lit_count > 0u && b_off > 0u)
                   ? shift_hexlit_indices(ctx.a, b, b_off)
                   : b;
-              if (!sb.push_c(ctx.a, "return ") || !sb.push_str(ctx.a, c) ||
+              if (!sb.push_c(ctx.a, "return ") ||
+                  (wrap_c && !sb.push_ch(ctx.a, '(')) || !sb.push_str(ctx.a, c) || (wrap_c && !sb.push_ch(ctx.a, ')')) ||
                   !sb.push_c(ctx.a, " ? ") || !sb.push_str(ctx.a, a_s) ||
                   !sb.push_c(ctx.a, " : ") || !sb.push_str(ctx.a, b_s) || !sb.push_ch(ctx.a, ';')) {
                 ctx.oom = true;

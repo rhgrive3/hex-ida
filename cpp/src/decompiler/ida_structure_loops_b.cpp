@@ -989,6 +989,9 @@ bool pass_backward_goto_to_loop(StructCtx& ctx, const AVec<WorkRec>& rs, AVec<Wo
     const WorkRec& first = rs[body_start];
     if (first.code.empty() || first.code.p[0] == '}' || is_case_or_default_line(first.code)) continue;
     uint8_t ind = first.indent;
+    uint8_t lbl_ind = rs[i].indent;
+    if (!(lbl_ind == ind || (lbl_ind == 0u && ind == ctx.min_ind))) continue;
+    if (is_preceded_by_braceless_parent(rs.data, i)) continue;
 
     // Pattern C: `L: if (c) { <body> goto L; }` (NO trailing else) -> `while (c) { <body> }`
     if (starts_with_if_paren(first.code) && first.code.p[first.code.n - 1u] == '{' &&
@@ -2518,9 +2521,9 @@ bool pass_move_single_ref_return_block(StructCtx& ctx, const AVec<WorkRec>& rs, 
     }
     if (!gi || gi->count != 1u) continue;
     uint32_t g_idx = gi->pos;
-    Str gl;
-    Str case_prefix;
-    Str case_lbl;
+    Str gl{nullptr, 0u};
+    Str case_prefix{nullptr, 0u};
+    Str case_lbl{nullptr, 0u};
     bool is_plain_goto = match_goto_stmt(rs[g_idx].code, &gl);
     bool is_case_goto = (!is_plain_goto && parse_case_goto(rs[g_idx].code, &case_prefix, &case_lbl) && case_lbl.eq(lb));
     if (!is_plain_goto && !is_case_goto) continue;
@@ -2631,7 +2634,7 @@ bool pass_move_single_ref_return_block(StructCtx& ctx, const AVec<WorkRec>& rs, 
     if (g_idx >= i && g_idx < end) continue;
 
     uint8_t g_ind = rs[g_idx].indent;
-    Str case_hdr = case_prefix.trim();
+    Str case_hdr = is_case_goto ? case_prefix.trim() : Str{nullptr, 0u};
     out.reserve(ctx.arena, rs.len + 1u);
     for (uint32_t k = 0u; k < rs.len; ++k) {
       if (k >= i && k < end) continue;

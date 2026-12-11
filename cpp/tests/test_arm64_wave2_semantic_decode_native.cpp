@@ -145,6 +145,17 @@ int main() {
     assert(c_fr.find("stack_frame") != std::string::npos);
   }
 
+  // Cluster 7c: UMULL magic division on the low half of a 64-bit value
+  // (add x1,x0,#1; mov/movk w4,#0xAAAAAAAB; umull x0,w1,w4; lsr x0,x0,#33).
+  // The ZEXT bounds the dividend, so this is (uint32_t)x / 3, never a 32-bit
+  // product that wraps before the shift.
+  {
+    const uint32_t ud_fn[] = {0x91000401u, 0x52955564u, 0x72B55544u, 0x9BA47C20u, 0xD361FC00u, kRet};
+    const std::string c_ud = decompile_ok(ud_fn, "test_umull_udiv3");
+    assert(c_ud.find("/ 3") != std::string::npos);
+    assert(c_ud.find("0xAAAAAAAB") == std::string::npos);
+  }
+
   // Cluster 8: ADCS, SBCS, NGCS (including XZR destination setting flags)
   {
     DecInsn d{};

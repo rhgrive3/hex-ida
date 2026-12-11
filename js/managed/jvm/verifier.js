@@ -283,6 +283,13 @@ function validateConstantPoolOperand(bundle, image, classMajor, errors, unsuppor
   else if (opcode === 0xbb || opcode === 0xc0 || opcode === 0xc1) allowed = new Set([7]);
   if (allowed && !allowed.has(tag)) {
     errors.push({ code: 'jvm-invalid-cp-operand-tag', offset: bundle.bytecodeOffset, cpIndex, tag });
+  } else if (tag === 17 && (opcode === 0x12 || opcode === 0x13 || opcode === 0x14)) {
+    const nat = image.constantPool[image.constantPool[cpIndex]?.nameAndTypeIndex];
+    const desc = nat?.tag === 12 ? image.constantPool[nat.descriptorIndex]?.value : null;
+    const isCat2 = desc === 'J' || desc === 'D';
+    if (typeof desc === 'string' && ((opcode === 0x14 && !isCat2) || ((opcode === 0x12 || opcode === 0x13) && isCat2))) {
+      errors.push({ code: 'jvm-invalid-cp-operand-tag', offset: bundle.bytecodeOffset, cpIndex, tag, descriptor: desc });
+    }
   }
   if (opcode === 0xbb && tag === 7) {
     const nameIdx = image.constantPool[cpIndex]?.nameIndex;
@@ -308,10 +315,15 @@ function executeBundle(bundle, state, descriptor, errors, unsupported, budget = 
   const isStackManip = opcode === 0x57 || opcode === 0x58 || opcode === 0x59;
   if (bundle.completeness !== 'exact' && bundle.completeness !== 'exact-with-intrinsic') {
     unsupported.add(`semantic-effect-${bundle.completeness}:${offset}`);
-    if (!isStackManip || bundle.completeness === 'unknown') return false;
-    const hasNonStackPartial = (bundle.unknownEffects ?? []).some((e) =>
-      e?.category !== 'stack' && e?.reason !== 'jvm-synchronized-method-monitor-unrepresented');
-    if (hasNonStackPartial) return false;
+    if (bundle.completeness === 'unknown') return false;
+    const unknowns = bundle.unknownEffects ?? [];
+    const onlySyncMonitor = unknowns.length > 0 && unknowns.every((e) => e?.reason === 'jvm-synchronized-method-monitor-unrepresented');
+    if (!onlySyncMonitor) {
+      if (!isStackManip) return false;
+      const hasNonStackPartial = unknowns.some((e) =>
+        e?.category !== 'stack' && e?.reason !== 'jvm-synchronized-method-monitor-unrepresented');
+      if (hasNonStackPartial) return false;
+    }
   }
 
   switch (opcode) {
@@ -557,6 +569,9 @@ export function verifyJvmMethod(decoded, options = {}) {
       if (!Number.isSafeInteger(index) || index < 0 || maxLocals == null || index + slots > maxLocals) {
         errors.push({ code: 'jvm-local-index-out-of-range', offset: bundle.bytecodeOffset, index, slots });
       }
+    }
+    if (bundle.opcode === 0xca || bundle.opcode === 0xfe || bundle.opcode === 0xff) {
+      errors.push({ code: 'jvm-reserved-opcode-forbidden', offset: bundle.bytecodeOffset, opcode: bundle.opcode });
     }
     if (classMajor != null && classMajor >= 51 && (bundle.opcode === 0xa8 || bundle.opcode === 0xa9 || bundle.opcode === 0xc9)) {
       errors.push({ code: 'jvm-jsr-ret-forbidden', offset: bundle.bytecodeOffset, opcode: bundle.opcode });

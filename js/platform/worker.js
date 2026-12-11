@@ -86,9 +86,9 @@ function isNonAllocableRegion(region) {
   return false;
 }
 
-function rebuildVmRegionIndex() {
+function buildVmRegionIndex(sourceRegions) {
   const list = [];
-  for (const region of regions.values()) {
+  for (const region of sourceRegions.values()) {
     if (!region || region.id === 'raw' || region.zerofill) continue;
     if (isNonAllocableRegion(region)) continue;
     const start = BigInt(region.vmAddr);
@@ -96,14 +96,19 @@ function rebuildVmRegionIndex() {
     if (size <= 0n) continue;
     list.push({ start, end: start + size, fileOffset: BigInt(region.fileOffset), region });
   }
-  vmRegionList = list;
   const sorted = [...list].sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
   let disjoint = true;
   for (let i = 1; i < sorted.length; i++) {
     if (sorted[i].start < sorted[i - 1].end) { disjoint = false; break; }
   }
-  vmRegionIndex = sorted;
-  vmRegionIndexDisjoint = disjoint;
+  return { list, sorted, disjoint };
+}
+
+function rebuildVmRegionIndex() {
+  const built = buildVmRegionIndex(regions);
+  vmRegionList = built.list;
+  vmRegionIndex = built.sorted;
+  vmRegionIndexDisjoint = built.disjoint;
 }
 
 function selectedFatSliceIndex(binaryImage) {
@@ -170,8 +175,9 @@ self.onmessage = async (event) => {
     post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Invalid platform request epoch.' });
     return;
   }
-  const serialized = msg.t === 'open' || msg.t === 'detect';
-  if (serialized) {
+  const isOpen = msg.t === 'open';
+  const isDetect = msg.t === 'detect';
+  if (isOpen) {
     if (typeof msg.epoch !== 'number' || !Number.isSafeInteger(msg.epoch) || msg.epoch < 0 || msg.epoch < currentEpoch) {
       post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Stale or invalid platform epoch.' });
       return;
@@ -179,15 +185,17 @@ self.onmessage = async (event) => {
     currentEpoch = msg.epoch;
     for (const entry of active.values()) if (entry.epoch !== currentEpoch) entry.controller.abort();
     notifyForegroundWaiters();
+  } else if (isDetect && !image && active.size === 0 && msg.epoch >= 0 && msg.epoch > currentEpoch) {
+    currentEpoch = msg.epoch;
   }
   const scheduledEntry = { id:msg.id, epoch:msg.epoch, cancelled:false };
   scheduled.add(scheduledEntry);
   const execute = async () => {
-    if (msg.epoch !== currentEpoch) throw new Error('Stale platform request.');
+    if (!isDetect && msg.epoch !== currentEpoch) throw new Error('Stale platform request.');
     if (scheduledEntry.cancelled) throw new Error('Platform request cancelled.');
     const priority = msg.priority === 'background' ? 'background' : 'current';
     if (priority === 'background') await waitForForegroundDrain(msg.epoch, { scheduledEntry });
-    if (msg.epoch !== currentEpoch) throw new Error('Stale platform request.');
+    if (!isDetect && msg.epoch !== currentEpoch) throw new Error('Stale platform request.');
     if (scheduledEntry.cancelled) throw new Error('Platform request cancelled.');
     const controller = new AbortController();
     const requestKey = msg.id == null ? null : `${msg.epoch}:${msg.id}`;
@@ -202,8 +210,8 @@ self.onmessage = async (event) => {
     }
   };
   try {
-    const result = serialized ? openChain.then(execute, execute) : openChain.then(execute);
-    if (serialized) openChain = result.then(() => undefined, () => undefined);
+    const result = isOpen ? openChain.then(execute, execute) : (isDetect ? execute() : openChain.then(execute));
+    if (isOpen) openChain = result.then(() => undefined, () => undefined);
     const resolved = await result.finally(() => scheduled.delete(scheduledEntry));
     post({ t: 'ok', id: msg.id, epoch: msg.epoch, result: resolved }, resolved?.__transfer);
   } catch (error) {
@@ -485,8 +493,13 @@ async function resolvePointer(msg, signal) {
 }
 
 function setRegions(list) {
-  for (const region of list || []) if (region?.id) regions.set(region.id, region);
-  rebuildVmRegionIndex();
+  const staged = new Map(regions);
+  for (const region of list || []) if (region?.id) staged.set(region.id, region);
+  const built = buildVmRegionIndex(staged);
+  regions = staged;
+  vmRegionList = built.list;
+  vmRegionIndex = built.sorted;
+  vmRegionIndexDisjoint = built.disjoint;
   return { ok: true };
 }
 

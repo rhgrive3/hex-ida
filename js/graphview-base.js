@@ -496,7 +496,8 @@ export function cfgGraph(model, opts) {
     const target = blockByIndex.get(toBlock);
     return !!target && backEdges.has(`${terminalRow}:${target.startRow}`);
   };
-  for (const b of blocks) {
+  for (let bi = 0; bi < blocks.length; bi++) {
+    const b = blocks[bi];
     let last = null;
     for (let ri = b.rows.length - 1; ri >= 0; ri--) {
       const insn = byRow.get(b.rows[ri]);
@@ -507,7 +508,7 @@ export function cfgGraph(model, opts) {
     if (last.isReturn || last.isTailCall) continue;
     const targetRow = last.branchTarget != null && o.rowOfAddress ? o.rowOfAddress(last.branchTarget) : null;
     const ti = targetRow != null ? nodeOfRow(targetRow) : -1;
-    const next = b.index + 1 < blocks.length ? b.index + 1 : null;
+    const next = bi + 1 < blocks.length ? blocks[bi + 1].index : null;
 
     if (last.isConditional || /^(cbz|cbnz|tbz|tbnz)$/.test(base) || /^b\./.test(base)) {
       if (ti >= 0) edges.push({ from: b.index, to: ti, kind: isBackEdge(b.index, ti, last.row) ? 'back' : 'true', label: pick('成り立つ', 'true') });
@@ -528,11 +529,11 @@ export function cfgGraph(model, opts) {
  * @param {object} program ProgramIndex
  * @param {object} symbols SymbolIndex
  * @param {BigInt} addr 中心の関数
- * @param {object} opts {depth, limit, label(addr), onNode}
+ * @param {{depth?: (number|string), label?: ((addr: any) => any), limit?: number, onNode?: ((addr: any) => void)}} opts {depth, limit, label(addr), onNode}
  */
 export function callGraph(program, symbols, addr, opts) {
   const o = opts || {};
-  const depth = o.depth ?? 1;
+  const depth = o.depth != null ? Math.max(0, Number(o.depth) || 0) : 1;
   const limit = o.limit ?? 8;
   const label = o.label || ((a) => (symbols && symbols.nameAt(a)) || 'sub_' + a.toString(16).toUpperCase());
 

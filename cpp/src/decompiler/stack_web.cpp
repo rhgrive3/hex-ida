@@ -211,10 +211,10 @@ int32_t hex_stack_web_split(
       }
     }
   }
-  // An unknown-width ADDR_OF with zero direct scalar R/W at its base offset (e.g., `init(&s)`)
+  // Any unknown-width ADDR_OF (e.g., `init(&s)`, even with direct R/W at base offset 0)
   // can alias higher struct fields v > u; mark it conservatively as unbounded.
   for (uint32_t u = 0u; u < unique_count; ++u) {
-    if (s.slot_has_w0_addr_of[u] && !s.slot_has_rw[u]) {
+    if (s.slot_has_w0_addr_of[u]) {
       s.slot_unbounded_buf[u] = 1u;
     }
   }
@@ -276,6 +276,7 @@ int32_t hex_stack_web_split(
     bool has_range_buffer = false;
     bool escaped = false;
     bool width_mismatch = false;
+    bool has_zero_rw_width = false;
     bool multi_block = false;
     uint32_t first_block = 0u;
     bool have_block = false;
@@ -324,7 +325,12 @@ int32_t hex_stack_web_split(
         if (acc.width_bytes > max_width) {
           max_width = acc.width_bytes;
         }
+      } else if (acc.kind != HEX_STACK_ACCESS_ADDR_OF) {
+        has_zero_rw_width = true;
       }
+    }
+    if (has_zero_rw_width && first_width > 0u) {
+      width_mismatch = true;
     }
 
     sort_slot_accesses(s.group_access_idx, n, accesses);

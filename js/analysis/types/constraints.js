@@ -257,7 +257,8 @@ function validateStructuralDescriptorValue(value, seen = new WeakSet()) {
 
   // Validate semantic type nodes only; unrelated metadata stays outside this contract.
   validateStructuralIdentityFields(value);
-  const zeroLengthArray = value.kind === 'array' && toBigInt(value.length, null) === 0n;
+  const zeroLengthArray = (value.kind === 'array' && toBigInt(value.length, null) === 0n)
+    || (value.memberType?.kind === 'array' && toBigInt(value.memberType?.length, null) === 0n);
 
   if (value.widthBits != null) {
     const width = toBigInt(value.widthBits, null);
@@ -514,7 +515,10 @@ function intervalsOverlap(a, b) {
   const bStart = toBigInt(b.offset, 0n);
   const aSize = toBigInt(a.sizeBytes, 0n);
   const bSize = toBigInt(b.sizeBytes, 0n);
-  if (aStart == null || bStart == null || aSize == null || bSize == null || aSize <= 0n || bSize <= 0n) return true;
+  if (aStart == null || bStart == null || aSize == null || bSize == null || aSize < 0n || bSize < 0n) return true;
+  if (aSize === 0n && bSize === 0n) return aStart === bStart;
+  if (aSize === 0n) return aStart >= bStart && aStart < bStart + bSize;
+  if (bSize === 0n) return bStart >= aStart && bStart < aStart + aSize;
   return aStart < bStart + bSize && bStart < aStart + aSize;
 }
 
@@ -574,7 +578,7 @@ function memberFactsConflict(left, right, key = null) {
   return false;
 }
 
-function aggregateMembersConflict(aMembers, bMembers) {
+function aggregateMembersConflict(aMembers, bMembers, { isUnion = false } = {}) {
   // Preserve exact/canonically-equivalent member sets, including legacy
   // descriptors whose nested layout is incomplete. Once the sets differ,
   // however, compatibility needs interval evidence; an unknown interval must
@@ -600,10 +604,11 @@ function aggregateMembersConflict(aMembers, bMembers) {
       const canonical = canonicalDescriptorString('structural', member);
       if (seen.has(canonical)) continue;
       seen.add(canonical);
-      if (member.offset == null || member.sizeBytes == null) return null;
-      const start = toBigInt(member.offset, null);
+      if ((!isUnion && member.offset == null) || member.sizeBytes == null) return null;
+      const start = member.offset == null ? 0n : toBigInt(member.offset, null);
       const size = toBigInt(member.sizeBytes, null);
-      if (start == null || size == null || start < 0n || size <= 0n) return null;
+      const isFlexZero = size === 0n && member.memberType?.kind === 'array' && toBigInt(member.memberType?.length, null) === 0n;
+      if (start == null || size == null || start < 0n || (size <= 0n && !isFlexZero)) return null;
       prepared.push({ member, canonical, start, size, end: start + size });
     }
     prepared.sort((left, right) => {
@@ -614,11 +619,13 @@ function aggregateMembersConflict(aMembers, bMembers) {
       return left.canonical < right.canonical ? -1 : left.canonical > right.canonical ? 1 : 0;
     });
 
-    // A differing aggregate claim cannot safely add facts to an already
-    // internally-overlapping set without a union/overlay model. Exact-equal
-    // sets returned above; otherwise keep the previous fail-closed behavior.
-    for (let index = 1; index < prepared.length; index += 1) {
-      if (prepared[index - 1].end > prepared[index].start) return null;
+    if (!isUnion) {
+      // A differing aggregate claim cannot safely add facts to an already
+      // internally-overlapping set without a union/overlay model. Exact-equal
+      // sets returned above; otherwise keep the previous fail-closed behavior.
+      for (let index = 1; index < prepared.length; index += 1) {
+        if (prepared[index - 1].end > prepared[index].start || (prepared[index - 1].start === prepared[index].start && prepared[index - 1].size === 0n)) return null;
+      }
     }
     return prepared;
   };
@@ -626,6 +633,38 @@ function aggregateMembersConflict(aMembers, bMembers) {
   const aPrepared = prepare(aMembers);
   const bPrepared = prepare(bMembers);
   if (aPrepared == null || bPrepared == null) return true;
+
+  if (isUnion) {
+    // Union alternatives legitimately overlap at offset 0. Only members that
+    // claim the same member identity (fieldName/name) can conflict with each
+    // other on offset, size, alignment, memberType, or member facts.
+    const byName = new Map();
+    for (const entry of [...aPrepared, ...bPrepared]) {
+      const name = entry.member.fieldName ?? entry.member.name ?? null;
+      if (name == null) continue;
+      const seenEntries = byName.get(name);
+      if (!seenEntries) {
+        byName.set(name, [entry]);
+        continue;
+      }
+      let duplicate = false;
+      for (const existing of seenEntries) {
+        if (existing.canonical === entry.canonical) {
+          duplicate = true;
+          continue;
+        }
+        if (existing.start !== entry.start) return true;
+        if (existing.size !== entry.size) return true;
+        if (existing.member.alignBytes != null && entry.member.alignBytes != null
+          && numericValuesDiffer(existing.member.alignBytes, entry.member.alignBytes)) return true;
+        if (memberFactsConflict(existing.member, entry.member)) return true;
+        if (existing.member.memberType != null && entry.member.memberType != null
+          && memberTypesConflict(existing.member.memberType, entry.member.memberType)) return true;
+      }
+      if (!duplicate) seenEntries.push(entry);
+    }
+    return false;
+  }
 
   // Both lists are now canonical, deduplicated, and non-overlapping within
   // themselves, so a two-pointer sweep checks every cross-list overlap in
@@ -636,11 +675,11 @@ function aggregateMembersConflict(aMembers, bMembers) {
   while (aIndex < aPrepared.length && bIndex < bPrepared.length) {
     const aEntry = aPrepared[aIndex];
     const bEntry = bPrepared[bIndex];
-    if (aEntry.end <= bEntry.start) {
+    if (aEntry.end < bEntry.start || (aEntry.end === bEntry.start && aEntry.size > 0n)) {
       aIndex += 1;
       continue;
     }
-    if (bEntry.end <= aEntry.start) {
+    if (bEntry.end < aEntry.start || (bEntry.end === aEntry.start && bEntry.size > 0n)) {
       bIndex += 1;
       continue;
     }
@@ -853,12 +892,34 @@ export function claimsConflict(left, right) {
     };
     if (extentBeyondAggregate(a, b) || extentBeyondAggregate(b, a)) return true;
 
+    // Aggregate alignment bound vs member alignment
+    const alignExceedsAggregate = (aggregate, field) => {
+      if (!isExplicitAggregateDescriptor(aggregate) || aggregate.alignBytes == null) return false;
+      const aggAlign = toBigInt(aggregate.alignBytes, null);
+      if (aggAlign == null) return false;
+      const checkMemberAlign = (m) => {
+        if (!m || typeof m !== 'object' || m.alignBytes == null) return false;
+        const mAlign = toBigInt(m.alignBytes, null);
+        return mAlign != null && mAlign > aggAlign;
+      };
+      if (Array.isArray(field.members)) return field.members.some(checkMemberAlign);
+      return checkMemberAlign(field);
+    };
+    if (alignExceedsAggregate(a, b) || alignExceedsAggregate(b, a)) return true;
+
     // Overlapping byte intervals with incompatible member types conflict;
     // disjoint intervals coexist happily in one aggregate.
     // A same-offset field is the same storage slot even when its member type
     // is compatible. Its extent and alignment are still hard layout facts;
     // compare those before the member-type early return so a width mismatch
     // cannot be laundered as a compatible type claim (#4423).
+    const isUnion = aKind === 'union' || bKind === 'union';
+    if (isUnion && a.offset != null && b.offset != null) {
+      const aName = a.fieldName ?? a.name ?? null;
+      const bName = b.fieldName ?? b.name ?? null;
+      if (aName != null && bName != null && aName !== bName) return false;
+      if (aName == null && bName == null) return false;
+    }
     const sameOffset = a.offset != null && b.offset != null
       && !numericValuesDiffer(a.offset, b.offset);
     if (sameOffset) {
@@ -878,15 +939,15 @@ export function claimsConflict(left, right) {
       return false;
     }
     if (a.members != null && b.members != null) {
-      return aggregateMembersConflict(a.members, b.members);
+      return aggregateMembersConflict(a.members, b.members, { isUnion });
     }
     if (a.members != null && b.offset != null) {
       if (Array.isArray(a.members) && a.members.length === 0) return false;
-      return aggregateMembersConflict(a.members, [b]);
+      return aggregateMembersConflict(a.members, [b], { isUnion });
     }
     if (b.members != null && a.offset != null) {
       if (Array.isArray(b.members) && b.members.length === 0) return false;
-      return aggregateMembersConflict([a], b.members);
+      return aggregateMembersConflict([a], b.members, { isUnion });
     }
     if (a.offset != null && b.offset != null && !numericValuesDiffer(a.offset, b.offset)) {
       return canonicalDescriptorString('structural', a) !== canonicalDescriptorString('structural', b);
@@ -896,10 +957,29 @@ export function claimsConflict(left, right) {
   // Nominal types: two different names for one entity is a conflict unless one
   // is declared an alias of the other.
   if (a.name != null && b.name != null) {
-    if (a.name === b.name) return false;
-    const aAliases = new Set(Array.isArray(a.aliases) ? a.aliases : []);
-    const bAliases = new Set(Array.isArray(b.aliases) ? b.aliases : []);
-    return !(aAliases.has(b.name) || bAliases.has(a.name));
+    let namesCompatible = a.name === b.name;
+    if (!namesCompatible) {
+      if (Array.isArray(a.aliases) && a.aliases.includes(b.name)) {
+        namesCompatible = true;
+      } else if (Array.isArray(b.aliases) && b.aliases.includes(a.name)) {
+        namesCompatible = true;
+      }
+    }
+    if (!namesCompatible) return true;
+    for (const key in a) {
+      if (key === 'name' || key === 'aliases' || !Object.hasOwn(a, key)) continue;
+      if (!Object.hasOwn(b, key)) continue;
+      const aVal = a[key];
+      const bVal = b[key];
+      if (aVal === bVal) continue;
+      const aType = typeof aVal;
+      if (aType === typeof bVal) {
+        if (aType === 'string' || aType === 'boolean') return true;
+        if (aType === 'number' && Number.isFinite(aVal) && Number.isFinite(bVal)) return true;
+      }
+      if (stableStringify(aVal) !== stableStringify(bVal)) return true;
+    }
+    return false;
   }
   return true;
 }
