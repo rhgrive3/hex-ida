@@ -1513,6 +1513,7 @@ function byteSizeToWidthBits(byteSize) {
   return Number.isSafeInteger(widthBits) && widthBits >= 0 ? widthBits : null;
 }
 
+/** @returns {{name:string, complete:boolean, cyclic?:boolean, widthBits?:number|null, class?:string|null, aliases?:string[], sizeBytes?:number|null, isAggregate?:boolean, isUnion?:boolean, dims?:number[], elementType?:string}} */
 function describeType(die, dies, depth = 0, seen = new Set()) {
   if (!die) return { name: 'unknown', complete: false };
   if (seen.has(die.offset)) return { name: 'unknown', complete: false, cyclic: true };
@@ -2039,7 +2040,7 @@ function page(items, cursor, pageSize, map) {
 
 const ELF_SHF_COMPRESSED = 0x800;
 const ELFCOMPRESS_ZLIB = 1;
-const DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+const DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES = DEBUG_DEFAULT_BUDGET.maxDecompressedBytes;
 
 function isZlibHeader(bytes, offset) {
   if (!bytes || offset + 2 > bytes.length) return false;
@@ -2163,7 +2164,7 @@ function maybeDecompressDwarfSection(raw, { isZdebug, endian, maxBytes, onBudget
 }
 
 /** Accepts `.debug_info`, `.zdebug_info`, `__debug_info` (Mach-O/dSYM), and `debug_info` spellings for section keys. */
-function normalizeSections(sections, { endian = 'little', maxBytes, diagnostics = [] } = {}) {
+function normalizeSections(sections, { endian = 'little', maxBytes = DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES, diagnostics = /** @type {string[]} */ ([]) } = {}) {
   const out = {};
   // #10044: a 512-byte string table can expose its first name under a
   // 128-byte scan budget. Only decompression is subject to the expansion cap.

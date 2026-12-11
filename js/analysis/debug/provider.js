@@ -73,10 +73,7 @@ export function resolveDebugBudget(budget) {
     ?? DEBUG_DEFAULT_BUDGET.maxTypeOutputChars;
   return Object.freeze({
     maxBytesScanned: bounded(source.maxBytesScanned) ?? DEBUG_DEFAULT_BUDGET.maxBytesScanned,
-    maxDecompressedBytes: Math.min(
-      bounded(source.maxDecompressedBytes) ?? DEBUG_DEFAULT_BUDGET.maxDecompressedBytes,
-      DEBUG_DEFAULT_BUDGET.maxDecompressedBytes,
-    ),
+    maxDecompressedBytes: Math.min(bounded(source.maxDecompressedBytes) ?? DEBUG_DEFAULT_BUDGET.maxDecompressedBytes, DEBUG_DEFAULT_BUDGET.maxDecompressedBytes),
     maxRecords: bounded(source.maxRecords) ?? DEBUG_DEFAULT_BUDGET.maxRecords,
     maxDepth: bounded(source.maxDepth) ?? DEBUG_DEFAULT_BUDGET.maxDepth,
     maxTypeWork: typeWork,
