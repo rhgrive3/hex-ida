@@ -652,3 +652,42 @@ test('#10046: enum underlying typedef and alias chain follow source-unit visibil
   assert.notEqual(parsed.enums.get('E').layoutUnknown,true);
   assert.notEqual(parsed.enums.get('F').layoutUnknown,true);
 });
+
+// #10046: defer a covered, unresolved alias chain until its visible forward
+// declaration is parsed; do not import hidden aliases or conflicting arms.
+test("#10046: forward conditional alias", () => {
+  const parsed = parseLocalTypesHeader("#ifdef FEATURE\ntypedef Future Base; int left(void);\n#else\ntypedef Future Base; int right(void);\n#endif\nenum E : Base { A=1 }; enum E get(void);\ntypedef unsigned short Future;", {"sourceUnitScopes":[{"startLine":1,"scopeId":0},{"startLine":7,"scopeId":1}],"unitIncludedBy":[new Set([0,1]),new Set([0,1])]});
+  const e = parsed.enums.get('E');
+  assert.equal(e.layoutUnknown ? null : e.size, 2);
+  assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn => fn.name === 'get'), true);
+});
+test("#10046: hidden builtin", () => {
+  const parsed = parseLocalTypesHeader("typedef unsigned short uint16_t;\nenum E : uint16_t { A=1 }; enum E get(void);", {"sourceUnitScopes":[{"startLine":1,"scopeId":0},{"startLine":2,"scopeId":1}],"unitIncludedBy":[new Set([0]),new Set([1])]});
+  const e = parsed.enums.get('E');
+  assert.equal(e.layoutUnknown ? null : e.size, 2);
+  assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn => fn.name === 'get'), true);
+});
+test("#10046: hidden arbitrary alias", () => {
+  const parsed = parseLocalTypesHeader("typedef unsigned short Other;\nenum E : Other { A=1 }; enum E get(void);", {"sourceUnitScopes":[{"startLine":1,"scopeId":0},{"startLine":2,"scopeId":1}],"unitIncludedBy":[new Set([0]),new Set([1])]});
+  const e = parsed.enums.get('E');
+  assert.equal(e.layoutUnknown ? null : e.size, null);
+  assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn => fn.name === 'get'), false);
+});
+test("#10046: conflicting worlds", () => {
+  const parsed = parseLocalTypesHeader("#ifdef X\ntypedef unsigned short B; int left(void);\n#else\ntypedef unsigned int B; int right(void);\n#endif\nenum E : B { A=1 }; enum E get(void);", {});
+  const e = parsed.enums.get('E');
+  assert.equal(e.layoutUnknown ? null : e.size, null);
+  assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn => fn.name === 'get'), false);
+});
+test("#10046: forward never resolved", () => {
+  const parsed = parseLocalTypesHeader("#ifdef X\ntypedef Missing B; int left(void);\n#else\ntypedef Missing B; int right(void);\n#endif\nenum E : B { A=1 }; enum E get(void);", {});
+  const e = parsed.enums.get('E');
+  assert.equal(e.layoutUnknown ? null : e.size, null);
+  assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn => fn.name === 'get'), false);
+});
+test("#10046: ordinary forward", () => {
+  const parsed = parseLocalTypesHeader("enum E : B { A=1 }; enum E get(void); typedef unsigned short B;", {});
+  const e = parsed.enums.get('E');
+  assert.equal(e.layoutUnknown ? null : e.size, 2);
+  assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn => fn.name === 'get'), true);
+});

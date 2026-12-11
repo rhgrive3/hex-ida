@@ -1896,6 +1896,9 @@ export function parseLocalTypesHeader(source, options = {}) {
         const nextSeen = new Set(seen).add(key);
         const entries = getHistory(cur.name, origin);
         if (entries?.length) return resolveBinding(entries, world, nextSeen);
+        // A hidden typedef must not leak through the final global-map fallback.
+        // Standard primitive names still use the target ABI below.
+        if (entries && !resolvePrimitiveForAbi(cur.name)) return ambiguous();
         if (!unitScopes && typedefs.has(cur.name)) return resolveAt(typedefs.get(cur.name), world, nextSeen, origin);
       }
       if (cur.kind !== 'primitive' && cur.kind !== 'named') return unresolved();
@@ -1935,7 +1938,9 @@ export function parseLocalTypesHeader(source, options = {}) {
           if (origins.has(entry.unitId)) continue;
           origins.add(entry.unitId);
           const result = resolveAt(entry.type, world, seen, entry.unitId);
-          if (result.status !== 'known' || (common && signature(common) !== signature(result))) {
+          if (result.status === 'ambiguous' || (!snapshot && result.status !== 'known')
+              || (common && (common.status !== result.status
+                || (result.status === 'known' && signature(common) !== signature(result))))) {
             wideProof = false;
             break;
           }
@@ -1966,7 +1971,9 @@ export function parseLocalTypesHeader(source, options = {}) {
       for (const arm of arms) {
         const nextWorld = new Map(world).set(cond, arm);
         const result = resolveBinding(candidates, nextWorld, seen);
-        if (result.status !== 'known' || (common && signature(common) !== signature(result))) return ambiguous();
+        if (result.status === 'ambiguous' || (!snapshot && result.status !== 'known')
+            || (common && (common.status !== result.status
+              || (result.status === 'known' && signature(common) !== signature(result))))) return ambiguous();
         common = result;
       }
       return common ?? ambiguous();
