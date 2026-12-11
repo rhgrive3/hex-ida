@@ -694,14 +694,14 @@ function classifyDarwinArm64CallReturn(insn, opts = {}) {
   return classifyAAPCS64CallReturn({ ...(insn || {}), callPrototype:normalized }, normalizedOpts);
 }
 
-function classifyDarwinArm64FunctionReturn(opts = {}) {
+function classifyDarwinArm64FunctionReturn(opts = {}, swiftAggregateEvidence = false) {
   const proto = opts?.functionPrototype || opts?.prototype || null;
   const conflict = appleLongDoubleReturnConflict(proto, opts);
   if (conflict) return conflict;
   const normalizedOpts = { ...normalizeAppleReturnOptions(proto, opts), longDoubleBits: 64 };
   const normalizedProto = normalizeAppleReturnType(proto, opts);
-  if (normalizedProto === proto) return classifyAAPCS64FunctionReturn(normalizedOpts);
-  return classifyAAPCS64FunctionReturn({ ...normalizedOpts, functionPrototype:normalizedProto });
+  if (normalizedProto === proto) return classifyAAPCS64FunctionReturn(normalizedOpts, swiftAggregateEvidence);
+  return classifyAAPCS64FunctionReturn({ ...normalizedOpts, functionPrototype:normalizedProto }, swiftAggregateEvidence);
 }
 
 export const DARWIN_ARM64_ABI = new ABIPlugin({
@@ -1037,7 +1037,12 @@ function classifyDarwinSwiftArm64CallReturn(insn, opts = {}) {
 
 function classifyDarwinSwiftArm64FunctionReturn(opts = {}) {
   const proto = opts?.functionPrototype || opts?.prototype || null;
-  const base = classifyDarwinArm64FunctionReturn(opts);
+  // #10047: `Complex` can name a Swift tuple. Use Swift's explicit aggregate
+  // evidence to disambiguate the name without supplying C member layout.
+  // See tests/abi/arm64-abi-wasm-js-conformance.test.mjs.
+  const swiftAggregateEvidence = !proto && (opts?.aggregate === true ||
+    aggregateLayoutDescriptorPresent(opts?.returnAggregate));
+  const base = classifyDarwinArm64FunctionReturn(opts, swiftAggregateEvidence);
   return classifySwiftMultiRegReturn(proto, opts, base);
 }
 

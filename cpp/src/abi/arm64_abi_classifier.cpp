@@ -2662,8 +2662,9 @@ void classify_darwin_swift_return_impl(
   const TypeDesc& ret = proto.ret;
   const char* type = ret.type_name ? ret.type_name : "";
   const char* cls = ret.abi_class_hint ? ret.abi_class_hint : "";
+  const bool aggregate_evidence = ret.has_layout || ret.members != nullptr || ret.is_aggregate == TriBool::TRUE_VAL;
   if (!has_selected_prototype && ret.is_pointer != TriBool::TRUE_VAL &&
-      !has_pointer_spelling(type, cls) && has_complex_spelling(type, cls)) {
+      !has_pointer_spelling(type, cls) && has_complex_spelling(type, cls, aggregate_evidence)) {
     // #10047: top-level elementBits or members must not turn a Swift
     // double _Complex function return from v0/v1 into an unproven or GP
     // return. Only a selected prototype supplies the C ABI member layout.

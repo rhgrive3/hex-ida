@@ -2017,7 +2017,13 @@ uint32_t hex_classify_arm64_abi_vector(
     }
     if (fp < 0) {
       g_ws.proto.ret.complex_return_member_metadata_present = false;
-      if (!swift_top_aggregate) {
+      if (swift_top_aggregate) {
+        // #10047: `Complex` with aggregate:true names a Swift aggregate
+        // even when the input object supplies the flag and opts is empty.
+        // See the named-tuple WASM conformance regression.
+        const int32_t owner = obj_get(inp, "aggregate") >= 0 ? inp : opts;
+        if (merged_obj("aggregate") >= 0) g_ws.proto.ret.is_aggregate = get_tribool(owner, "aggregate");
+      } else {
         bool flag = false;
         const int32_t ptr_owner = obj_get(inp, "pointer") >= 0 ? inp : opts;
         const int32_t is_ptr_owner = obj_get(inp, "isPointer") >= 0 ? inp : opts;

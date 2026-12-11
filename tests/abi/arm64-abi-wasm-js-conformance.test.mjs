@@ -474,6 +474,20 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
   assert.equal(expected.partial, true);
   assert.deepEqual(expected.regs, []);
   assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', swiftPrototypeVector), expected);
+  for (const returnType of ['Complex', 'ns::Complex', 'std::complex<double>', 'NamedTuple']) {
+    const result = {returnType,returnClass:'tuple',aggregate:true,returnBits:192};
+    for (const [input, opts] of [[result, {}], [{}, result]]) {
+      const vector = { id:'swift-named-tuple-without-prototype', operation:'classifyFunctionReturn', input, opts };
+      const expectedTuple = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, vector);
+      const actualTuple = executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', vector);
+      assert.deepEqual(expectedTuple.regs, ['x0','x1','x2']);
+      assert.deepEqual(actualTuple.regs, expectedTuple.regs);
+      assert.deepEqual(actualTuple.pieces, expectedTuple.pieces);
+      assert.equal(actualTuple.bits, 192);
+      assert.equal(actualTuple.aggregate, true);
+      assert.equal(Boolean(actualTuple.partial || actualTuple.indirect), false);
+    }
+  }
   const classifierExport = findWasmClassifierExport(wasmExports);
   assert.ok(classifierExport);
   const f64 = { type:'double', bits:64, bytes:8 };

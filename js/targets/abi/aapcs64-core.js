@@ -775,7 +775,7 @@ export function classifyAAPCS64CallReturn(insn, opts = {}) {
   return null;
 }
 
-export function classifyAAPCS64FunctionReturn(opts = {}) {
+export function classifyAAPCS64FunctionReturn(opts = {}, swiftAggregateEvidence = false) {
   const proto = opts?.functionPrototype || opts?.prototype || null;
   const convention = opts?.callingConvention || proto?.callingConvention
     || (opts?.abiMetadata?.aarch64VariantPcs ? 'aarch64-variant-pcs' : null);
@@ -793,7 +793,8 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
   const malformedReturnAggregate = Object.hasOwn(proto || {}, 'returnAggregate')
     && proto?.returnAggregate != null && typeof proto.returnAggregate !== 'boolean'
     && !returnAggregate;
-  const isComplex = complexTypeSpelling(type, cls, aggregateLayoutDescriptorPresent(proto) || proto?.aggregate === true || proto?.isAggregate === true);
+  const isComplex = complexTypeSpelling(type, cls, swiftAggregateEvidence === true ||
+    aggregateLayoutDescriptorPresent(proto) || proto?.aggregate === true || proto?.isAggregate === true);
   const aggregate=!isPointer&&(proto?.aggregate===true||proto?.isAggregate===true||!!returnAggregate
     || aggregateLayoutDescriptorPresent(proto)
     || malformedReturnAggregate
