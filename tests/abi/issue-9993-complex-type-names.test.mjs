@@ -162,6 +162,7 @@ for(const [label,bits,base,fn,ret,fr] of [
   verify(label+" mixed nested union",a[0],["x0","x1"]);
   verify(label+" after mixed nested union",a[1],["x2"]);
   verify(label+" homogeneous nested union",fn({callPrototype:{args:[s(["double","double"],"double",true)]}}).arguments[0],["v0","v1"]);
+  verify(label+" inferred homogeneous nested union",fn({callPrototype:{args:[s(["double","double"],"double")]}}).arguments[0],["v0","v1"]);
   verify(label+" mixed union is not HFA",fn({callPrototype:{args:[s(["uint64_t","double"],"double",true)]}}).arguments[0],[]);
   const bad=s(["uint64_t","double"],"uint64_t");
   bad.members[0]={...bad.members[0],type:"struct U"};

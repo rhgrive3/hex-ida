@@ -895,6 +895,40 @@ inline bool is_vec_leaf_type(const MemberDesc& m) {
          span_eq_ci(p, len, "__simd128_t");
 }
 
+// Inference is limited to complete, typed nested-union layouts. An
+// untyped lane never proves a bank without an explicit homogeneous hint.
+void scan_union_lane_types(const MemberDesc* members, uint32_t count, uint32_t depth,
+                           bool long_double_64, bool& has_union, bool& fp, bool& vec) {
+  if (depth > kMaxFlattenDepth || !members) { fp = false; vec = false; return; }
+  for (uint32_t i = 0u; i < count; ++i) {
+    const MemberDesc& m = members[i];
+    if (m.explicit_non_fp) fp = false;
+    if (m.explicit_non_vector) vec = false;
+    if (m.sub_member_count > 0u) {
+      if (is_union_member(m)) has_union = true;
+      scan_union_lane_types(m.sub_members, m.sub_member_count, depth + 1u, long_double_64, has_union, fp, vec);
+    } else {
+      fp = fp && m.type_name != nullptr && is_fp_leaf_type(m,long_double_64);
+      vec = vec && m.type_name != nullptr && is_vec_leaf_type(m);
+    }
+  }
+}
+AbiClass infer_nested_union_homogeneous(const TypeDesc& desc, bool long_double_64) {
+  if (desc.is_hfa != TriBool::UNSET || desc.is_hva != TriBool::UNSET || desc.padding_count ||
+      !has_nested_or_array_members(desc)) return AbiClass::NONE;
+  const char* cls = desc.abi_class_hint ? desc.abi_class_hint : "";
+  if (str_contains_ci(cls,"hfa") || str_contains_ci(cls,"hva") || str_contains_ci(cls,"homogeneous")) return AbiClass::NONE;
+  bool has_union = false, fp = true, vec = true;
+  scan_union_lane_types(desc.members,desc.member_count,0u,long_double_64,has_union,fp,vec);
+  if (!has_union || (!fp && !vec)) return AbiClass::NONE;
+  const ValidatedLayout layout = validate_canonical_layout(desc,0u,long_double_64);
+  if (!layout.valid || !layout.members_homogeneous || layout.member_count == 0u ||
+      layout.member_count > 4u ||
+      static_cast<uint64_t>(layout.member_count) * layout.first_member_bits != layout.bits ||
+      static_cast<uint64_t>(layout.member_count) * layout.first_member_bytes != layout.bytes)
+    return AbiClass::NONE;
+  return fp ? AbiClass::HFA : AbiClass::HVA;
+}
 inline void push_src(ClassifiedCallArgs& out, const AbiRegSrc& src) {
   if (out.src_count < kMaxClassifierSrcs) {
     out.srcs[out.src_count++] = src;
@@ -1053,14 +1087,15 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
         param.member_count == 0u && param.element_bits == 0u;
     const bool agg_meta_invalid =
         (param.is_hfa == TriBool::INVALID) || (param.is_hva == TriBool::INVALID);
+    const AbiClass inferred = !pointer && !is_complex && scalable == AbiClass::NONE ? infer_nested_union_homogeneous(param,false) : AbiClass::NONE;
     const bool hfa = !pointer &&
                      (complex_fast_proven ||
                       (is_complex && !complex_fast) ||
                       param.is_hfa == TriBool::TRUE_VAL ||
                       str_contains_ci(cls, "hfa") ||
-                      str_contains_ci(cls, "homogeneous"));
+                      str_contains_ci(cls, "homogeneous") || inferred == AbiClass::HFA);
     const bool hva = !pointer &&
-                     (param.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls, "hva"));
+                     (param.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls, "hva") || inferred == AbiClass::HVA);
     const bool homogeneous = hfa || hva;
     const bool vector = (scalable == AbiClass::NONE) && !pointer &&
                         (param.is_vector == TriBool::TRUE_VAL || has_vector_spelling(type, cls));
@@ -1640,14 +1675,15 @@ void classify_darwin_arguments(const CallPrototype& proto, ClassifiedCallArgs& o
         !agg_meta_invalid && param.is_hfa != TriBool::FALSE_VAL &&
         param.is_hva != TriBool::TRUE_VAL && !str_contains_ci(cls, "hva") &&
         param.member_count == 0u && param.element_bits == 0u;
+    const AbiClass inferred = !pointer && !is_complex ? infer_nested_union_homogeneous(param,true) : AbiClass::NONE;
     const bool hfa = !pointer &&
                      (complex_fast_proven ||
                       is_complex ||
                       param.is_hfa == TriBool::TRUE_VAL ||
                       str_contains_ci(cls, "hfa") ||
-                      str_contains_ci(cls, "homogeneous"));
+                      str_contains_ci(cls, "homogeneous") || inferred == AbiClass::HFA);
     const bool hva = !pointer &&
-                     (param.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls, "hva"));
+                     (param.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls, "hva") || inferred == AbiClass::HVA);
     const bool homogeneous = hfa || hva;
     const bool agg_hint = (param.is_aggregate == TriBool::TRUE_VAL) ||
                           param.has_layout || param.members != nullptr ||
@@ -2470,8 +2506,9 @@ void classify_aapcs64_return_impl(const TypeDesc& ret, bool has_return, Classifi
   }
 
   // Homogeneous HFA/HVA return check.
-  const bool is_hfa = !is_ptr && (is_complex || ret.is_hfa == TriBool::TRUE_VAL || str_contains_ci(cls, "hfa") || str_contains_ci(cls, "homogeneous"));
-  const bool is_hva = !is_ptr && (ret.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls, "hva"));
+  const AbiClass inferred = !is_ptr && !is_complex ? infer_nested_union_homogeneous(ret,long_double_64) : AbiClass::NONE;
+  const bool is_hfa = !is_ptr && (is_complex || ret.is_hfa == TriBool::TRUE_VAL || str_contains_ci(cls, "hfa") || str_contains_ci(cls, "homogeneous") || inferred == AbiClass::HFA);
+  const bool is_hva = !is_ptr && (ret.is_hva == TriBool::TRUE_VAL || str_contains_ci(cls, "hva") || inferred == AbiClass::HVA);
   if (is_hfa || is_hva) {
     const bool ret_meta_invalid = (ret.is_hfa == TriBool::INVALID || ret.is_hva == TriBool::INVALID);
     const uint32_t members = layout.valid ? layout.member_count : ret.member_count;

@@ -631,6 +631,39 @@ export function nestedMemberTreeSome(member, predicate) {
 export function nestedVectorLeafNode(node) {
   return layoutChildMembers(node).length === 0 && knownVectorLaneWidth(node) !== undefined;
 }
+// Infer a bank only for a nested union whose alternatives and surrounding
+// members all establish a compatible typed lane. Untyped descriptors still
+// require an explicit ABI hint; shape alone cannot establish FP vs GP.
+export function inferNestedUnionHomogeneousKind(layout, longDoubleBits = 128) {
+  if (!layout || layout.padding.length || !layout.leafMembers.length || layout.leafMembers.length > 4) return null;
+  let hasUnion = false;
+  let fp = true, vec = true;
+  const seen = new Set();
+  function visit(node) {
+    if (!record(node) || seen.has(node)) return;
+    seen.add(node);
+    const children = layoutChildMembers(node);
+    if (children.length) {
+      if (/^(?:(?:const|volatile|restrict|__restrict|__restrict__)\s+)*union(?:\s|$)/i.test(String(node.type ?? '').trim()) && !String(node.type).includes('*')) hasUnion = true;
+      if (explicitNonFpMember(node)) fp = false;
+      if (explicitNonVectorMember(node)) vec = false;
+      children.forEach(visit);
+      return;
+    }
+    const leaf = layoutSizedMember(node);
+    const spelling = normalizedTypeSpelling(leaf.type);
+    fp = fp && !!spelling && /^(?:_float16|__fp16|float16_t|half|fp16|f16|float|float32_t|f32|binary32|double|float64_t|f64|binary64|long double|_float128|__float128|float128_t|f128|binary128)$/.test(spelling)
+      && !explicitFpWidthMismatch(leaf,longDoubleBits) && !explicitNonFpMember(leaf);
+    vec = vec && (leaf.bits === 64 || leaf.bits === 128) && knownVectorLaneWidth(leaf) === leaf.bits && !explicitNonVectorMember(leaf);
+  }
+  layout.members.forEach(visit);
+  const first = layout.leafMembers[0];
+  if (!hasUnion || layout.bits !== first.bits * layout.leafMembers.length ||
+      layout.bytes !== first.bytes * layout.leafMembers.length ||
+      first.bits !== first.bytes * 8 ||
+      !layout.leafMembers.every((m,i)=>m.bits===first.bits && m.bytes===first.bytes && m.byteOffset===i*first.bytes)) return null;
+  return fp ? 'hfa' : vec ? 'hva' : null;
+}
 export function nestedHvaLayoutInvalid(layoutEvidence, hva, elementBits) {
   if (!hva || !layoutEvidence || !Array.isArray(layoutEvidence.members)) return false;
   if (!layoutEvidence.members.some((member) => layoutChildMembers(member).length > 0)) return false;

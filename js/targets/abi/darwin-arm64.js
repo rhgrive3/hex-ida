@@ -6,6 +6,7 @@ import {
   memberTreeExplicitNonFp,
   memberTreeFpWidthMismatch,
   nestedHvaLayoutInvalid,
+  inferNestedUnionHomogeneousKind,
   nestedMemberTreeSome,
   nestedVectorLeafNode,
 } from './aggregate-layout.js';
@@ -147,9 +148,11 @@ function parameterClass(param) {
   const hvaMeta = descriptorBoolean(param, 'hva');
   const aggregateMetadataInvalid = (hfaMeta.present && hfaMeta.value === null)
     || (hvaMeta.present && hvaMeta.value === null);
+  const inferred = !pointer && !complex && !hfaMeta.present && !hvaMeta.present && !/hfa|hva|homogeneous/.test(cls) && aggregateLayoutDescriptorPresent(param)
+    ? inferNestedUnionHomogeneousKind(canonicalAggregateLayout(param),64) : null;
   const hfa = !pointer && (hfaMeta.value === true || param?.hfa === true || cls.includes('hfa') || cls.includes('homogeneous')
-    || complex);
-  const hva = !pointer && (hvaMeta.value === true || cls.includes('hva'));
+    || complex || inferred === 'hfa');
+  const hva = !pointer && (hvaMeta.value === true || cls.includes('hva') || inferred === 'hva');
   const homogeneous = hfa || hva;
   const aggregateDescriptorPresent = aggregateLayoutDescriptorPresent(param);
   const aggregateHint = param?.aggregate === true || param?.isAggregate === true

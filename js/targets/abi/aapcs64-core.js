@@ -6,6 +6,7 @@ import {
   memberTreeExplicitNonFp,
   memberTreeFpWidthMismatch,
   nestedHvaLayoutInvalid,
+  inferNestedUnionHomogeneousKind,
   nestedMemberTreeSome,
   nestedVectorLeafNode,
 } from './aggregate-layout.js';
@@ -151,8 +152,10 @@ function parameterAbiClass(param, options = {}) {
   const hvaMeta = aggregateBoolean(param, 'hva');
   const aggregateMetadataInvalid = (hfaMeta.present && hfaMeta.value === null)
     || (hvaMeta.present && hvaMeta.value === null);
-  const hfa = !pointer && (complex || hfaMeta.value === true || cls.includes('hfa') || cls.includes('homogeneous'));
-  const hva = !pointer && (hvaMeta.value === true || cls.includes('hva'));
+  const inferred = !pointer && !scalableClass && !complex && !hfaMeta.present && !hvaMeta.present && !/hfa|hva|homogeneous/.test(cls) && aggregateLayoutDescriptorPresent(param)
+    ? inferNestedUnionHomogeneousKind(canonicalAggregateLayout(param), options?.longDoubleBits === 64 ? 64 : 128) : null;
+  const hfa = !pointer && (complex || hfaMeta.value === true || cls.includes('hfa') || cls.includes('homogeneous') || inferred === 'hfa');
+  const hva = !pointer && (hvaMeta.value === true || cls.includes('hva') || inferred === 'hva');
   const homogeneous = hfa || hva;
   const aggregateDescriptorPresent = aggregateLayoutDescriptorPresent(param);
   const vector = !scalableClass && !pointer && (cls.includes('vector') || /vector|simd/.test(type));
@@ -547,8 +550,10 @@ function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, co
   const hfaMeta = aggregateBoolean(proto, 'hfa');
   const hvaMeta = aggregateBoolean(proto, 'hva');
   if (hfaMeta.value === null || hvaMeta.value === null) return { invalid:true, metadataInvalid:true };
+  const inferred = complexType === null && !hfaMeta.present && !hvaMeta.present && !/hfa|hva|homogeneous/.test(cls)
+    ? inferNestedUnionHomogeneousKind(layoutEvidence,longDoubleBits) : null;
   const homogeneous = hfaMeta.value === true || hvaMeta.value === true
-    || cls.includes('hfa') || cls.includes('hva') || cls.includes('homogeneous');
+    || cls.includes('hfa') || cls.includes('hva') || cls.includes('homogeneous') || inferred !== null;
   if (complexType !== null) {
     const base=complexBaseType(complexType);
     const width=({float:32,double:64,'long double':longDoubleBits===64?64:128})[base];
@@ -582,7 +587,7 @@ function homogeneousReturnInfo(proto, cls, returnBits, layoutEvidence = null, co
     || !Number.isSafeInteger(returnBits) || returnBits !== members * elementBits) {
     return { invalid:true };
   }
-  const kind = hvaMeta.value === true || cls.includes('hva') ? 'hva' : 'hfa';
+  const kind = hvaMeta.value === true || cls.includes('hva') || inferred === 'hva' ? 'hva' : 'hfa';
   if (!(kind === 'hva' ? [64,128] : [16,32,64,128]).includes(elementBits)) return { invalid:true };
   const elementBytes = leafMembers?.[0]?.bytes ?? layoutEvidence?.members?.[0]?.bytes ?? Math.ceil(elementBits / 8);
   const bytes = layoutEvidence?.bytes ?? elementBytes * members;

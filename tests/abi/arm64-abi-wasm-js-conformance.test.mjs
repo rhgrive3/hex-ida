@@ -799,6 +799,7 @@ test('PR #9993: new complex spellings and named aggregate ABI agree in JS and so
     {type:'double _Complex',hva:true,regs:[],partial:true},
     {type:'struct S',aggregate:true,members:[{...members('uint64_t')[0],type:'union U',members:[members('uint64_t')[0],members('double')[0]]},members('uint64_t')[1]],regs:['x0','x1']},
     {type:'struct S',hfa:true,members:[{...members('double')[0],type:'union U',members:[members('double')[0],members('double')[0]]},members('double')[1]],regs:['v0','v1']},
+    {type:'struct S',aggregate:true,members:[{...members('double')[0],type:'union U',members:[members('double')[0],members('double')[0]]},members('double')[1]],regs:['v0','v1']},
     {type:'struct S',hfa:true,members:[{...members('double')[0],type:'union U',members:[members('uint64_t')[0],members('double')[0]]},members('double')[1]],regs:[],partial:true},
     {type:'struct Outer',hfa:true,bits:192,bytes:24,members:[innerOf([leafD(),leafD(1)],0,128),{type:'float32x2_t',bits:64,bytes:8,alignment:8,byteOffset:16}],regs:[],partial:true},
     {type:'double _Complex',members:members('uint64_t'),regs:[],partial:true},
