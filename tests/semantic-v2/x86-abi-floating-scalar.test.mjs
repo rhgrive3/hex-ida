@@ -239,3 +239,14 @@ test('#10045: explicit scalar return type replaces inherited pointer bank eviden
     assert.deepEqual(call({callPrototype:{returnType:'float',returnBits:32}}, {returnType:'float *',returnBits:64}), {reg:'rax',bits:64});
   }
 });
+
+// #10045: identical qualified opaque names must retain their known pointer bank.
+test('SysV explicit return spelling normalizes whitespace on both sides', () => {
+  for (const name of ['const  VectorPtr', 'const\tVectorPtr', 'const VectorPtr']) {
+    const prototype = { returnType:name, returnBits:64, pointer:true };
+    for (const returnType of [name, 'const VectorPtr']) {
+      assert.deepEqual(classifySysVAMD64CallReturn({callPrototype:prototype}, {returnType}), {reg:'rax',bits:64});
+      assert.deepEqual(classifySysVAMD64FunctionReturn({functionPrototype:prototype,returnType}), {reg:'rax',bits:64});
+    }
+  }
+});

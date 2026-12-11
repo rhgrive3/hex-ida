@@ -634,7 +634,7 @@ function isExplicitBuiltinReturnType(explicitType) {
 function hasReturnPointerEvidence(prototype, options, type, abiClass) {
   const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
   const inheritedType = normalizedReturnType(prototype, {}).value;
-  const replacedType = explicitType && (explicitType.toLowerCase() !== inheritedType || isExplicitBuiltinReturnType(explicitType));
+  const replacedType = explicitType && (normalizedType(explicitType) !== inheritedType || isExplicitBuiltinReturnType(explicitType));
   const effectiveClass = replacedType ? String(options.returnClass || '').trim().toLowerCase() : abiClass;
   return options.pointer === true || options.isPointer === true
     || (!replacedType && (prototype.pointer === true || prototype.isPointer === true))
@@ -777,7 +777,7 @@ function classifyReturn(prototype, options = {}) {
   const classIsSpecific = explicitClass && /^(?:integer|int|gpr|fp|float|floating|double|f16|fp16|half|f32|f64|_float16|__fp16|vector|simd|sse)$/i.test(explicitClass);
   // #10045: the caller can repeat a vector typedef name from the prototype.
   // A repeat must retain the independently established vector evidence.
-  const typeChanged = explicitType && explicitType.toLowerCase() !== normalizedReturnType(prototype, {}).value;
+  const typeChanged = explicitType && normalizedType(explicitType) !== normalizedReturnType(prototype, {}).value;
   // Explicitly named built-in types outrank stale prototype bank hints even
   // when the type name matches; opaque typedef names retain their evidence.
   // Width heuristics are not proof that a complete spelling is a builtin.
