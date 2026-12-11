@@ -120,3 +120,10 @@ test('#5604: parseDebugInfo with a partial budget keeps the record cap', () => {
   const explicit = parseDebugInfo(sections, { maxRecords: 5 });
   assert.equal(explicit.dies.size, 5);
 });
+
+test('#5604: decompression cap is canonical and independent of scan budget', () => {
+  const budget = resolveDebugBudget({maxBytesScanned:128,maxDecompressedBytes:512});
+  assert.equal(budget.maxBytesScanned,128);
+  assert.equal(budget.maxDecompressedBytes,512);
+  assert.equal(resolveDebugBudget({maxDecompressedBytes:Number.MAX_SAFE_INTEGER}).maxDecompressedBytes,DEBUG_DEFAULT_BUDGET.maxDecompressedBytes);
+});
