@@ -11,7 +11,7 @@ for package in "${packages[@]}"; do
 done
 source "$(dirname "$0")/snapshot-apt.sh"
 configure_snapshot "$snapshot" /tmp/hex-apt-ca.pem
-apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${packages[@]}"
+apt_install_retry "${packages[@]}"
 installed_inventory > /hex-toolchain-packages.lock
 printf '%s  %s\n' "$closure" /hex-toolchain-packages.lock | sha256sum -c -
 ln -sf /usr/bin/clang-18 /usr/local/bin/clang
@@ -31,4 +31,4 @@ for runtime in libclang_rt.asan-x86_64.a libclang_rt.asan_cxx-x86_64.a; do
   runtime_path="$(clang++-18 --print-file-name="$runtime")"
   [[ "$runtime_path" = /* && -s "$runtime_path" ]]
 done
-rm -rf /var/lib/apt/lists/*
+rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
