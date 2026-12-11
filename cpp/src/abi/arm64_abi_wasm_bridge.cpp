@@ -1968,10 +1968,14 @@ uint32_t hex_classify_arm64_abi_vector(
     auto apply_top_ret = [&](int32_t obj, bool overwrite) {
       if (obj < 0 || g_ws.nodes[obj].kind != JsonNode::OBJ) return;
       const char* s = nullptr;
-      if (get_str(obj, "returnType", s) && (overwrite || !g_ws.proto.ret.type_name)) g_ws.proto.ret.type_name = s;
-      if (get_str(obj, "returnClass", s) && (overwrite || !g_ws.proto.ret.abi_class_hint)) g_ws.proto.ret.abi_class_hint = s;
-      uint32_t u = 0u;
-      if (get_u32(obj, "returnBits", u) && (overwrite || g_ws.proto.ret.bits == 0u)) g_ws.proto.ret.bits = u;
+      // With a selected prototype, scalar return hints are applied once
+      // below, from the merged top-level keys rather than per-object defaults.
+      if (fp < 0) {
+        if (get_str(obj, "returnType", s) && (overwrite || !g_ws.proto.ret.type_name)) g_ws.proto.ret.type_name = s;
+        if (get_str(obj, "returnClass", s) && (overwrite || !g_ws.proto.ret.abi_class_hint)) g_ws.proto.ret.abi_class_hint = s;
+        uint32_t u = 0u;
+        if (get_u32(obj, "returnBits", u) && (overwrite || g_ws.proto.ret.bits == 0u)) g_ws.proto.ret.bits = u;
+      }
       bool rv = false;
       if (get_bool(obj, "returnsValue", rv) && (overwrite || !g_ws.proto.ret.returns_value)) g_ws.proto.ret.returns_value = rv;
       if (get_bool(obj, "void", rv) && (overwrite || !g_ws.proto.ret.is_void)) g_ws.proto.ret.is_void = rv;
@@ -1993,6 +1997,24 @@ uint32_t hex_classify_arm64_abi_vector(
       } else {
         apply_top_ret(inp, true);
       }
+    }
+    // #10047: top-level double/64 in opts must outrank a selected
+    // prototype returning int64_t, even when input masks functionPrototype
+    // with null. Input keys mask opts before the prototype fallback, just
+    // as classifyAAPCS64FunctionReturn sees {...opts, ...input}.
+    // Regression: arm64-abi-wasm-js-conformance.test.mjs.
+    if (fp >= 0) {
+      const auto owner = [&](const char* key) {
+        return obj_get(inp, key) >= 0 ? inp : opts;
+      };
+      const char* hint = nullptr;
+      if (get_str(owner("returnType"), "returnType", hint) && hint[0] != '\0')
+        g_ws.proto.ret.type_name = hint;
+      if (get_str(owner("returnClass"), "returnClass", hint) && hint[0] != '\0')
+        g_ws.proto.ret.abi_class_hint = hint;
+      uint32_t bits = 0u;
+      if (get_u32(owner("returnBits"), "returnBits", bits))
+        g_ws.proto.ret.bits = bits;
     }
     // The classifier's bool cannot distinguish an omitted hint from an
     // explicit false. Preserve that distinction at the JSON boundary, using

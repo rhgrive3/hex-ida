@@ -518,6 +518,22 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       assert.deepEqual(expected, reg ? { reg, bits:64 } : null);
       assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected);
     }
+    // #10047: alias selection is independent of top-level scalar hints.
+    // Check the independent ABI register oracle as well as JS/WASM parity.
+    for (const [input, opts, expected] of [
+      [{ functionPrototype:null, prototype:{ returnType:'int64_t', returnBits:64 } },
+        { functionPrototype:result, ...result }, { reg:'v0', bits:64 }],
+      [{ functionPrototype:{ returnType:'int64_t', returnBits:64 } },
+        { returnType:'float', returnBits:32 }, { reg:'v0', bits:32 }],
+      [{ functionPrototype:result, returnType:'int64_t' },
+        { returnType:'float', returnBits:64 }, { reg:'x0', bits:64 }],
+      [{ functionPrototype:result, returnType:null, returnBits:null },
+        { returnType:'int32_t', returnBits:32 }, { reg:'v0', bits:64 }],
+    ]) {
+      const vec = { id:'function-return-merged-scalar-hints', operation:'classifyFunctionReturn', input, opts };
+      assert.deepEqual(executeJsClassifier(suite.plugin, vec), expected, suite.target);
+      assert.deepEqual(executeWasmClassifier(wasmExports, classifierExport, suite.target, vec), expected, suite.target);
+    }
     for (const [operation, input] of [
       ['classifyCallReturn', { callPrototype:{ returnType:'const long double' } }],
       ['classifyFunctionReturn', { returnType:'const long double' }],
