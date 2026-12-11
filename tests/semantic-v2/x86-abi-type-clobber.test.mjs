@@ -567,3 +567,39 @@ test('#10045: explicit call state writes block all low-lane facade restoration',
     assert.equal(observer.count,explicitlyWritten?0:1);
   }
 });
+
+test('#10045: an opaque call cannot restore a Win64 lane overwritten by an earlier call', async () => {
+  const { restoreCanonicalPreservedStateReads } = await import('../../js/ir-core.js');
+  const adapter = semanticAbiAdapter(MICROSOFT_X64_ABI, {architecture:'x86_64',platform:'windows'});
+  for (const writesYmm6 of [true, false]) {
+    for (const layout of ['one-block', 'diamond', 'loop', 'unrelated']) {
+      const before = {id:1,reg:'ymm6',kind:'def',bits:256,uses:[],def:null};
+      const pre = {id:1,op:'mov',row:0,block:0,dst:before,args:[],extra:{}};
+      before.def = pre;
+      const overwrite = {id:2,op:'call',row:1,block:0,dst:null,args:[],
+        extra:{explicitStateWrites:[writesYmm6 ? 'ymm6' : 'ymm7']}};
+      const opaque = {id:3,op:'call',row:2,block:0,dst:null,args:[],extra:{}};
+      const unknown = {id:2,reg:'ymm6',kind:'undef',bits:256,uses:[],def:opaque};
+      const out = {id:3,reg:null,kind:'def',bits:128,uses:[],def:null};
+      const low = {id:4,op:'bfx',sub:'extract',row:3,block:0,dst:out,
+        args:[{value:unknown,bits:256}],extra:{lsb:0,width:128}};
+      out.def = low;
+      unknown.uses.push(low);
+      let blocks = [{index:0,insts:[pre,overwrite,opaque,low],pred:[],phis:[]}];
+      let dominators = {0:new Set([0])};
+      if (layout !== 'one-block') {
+        overwrite.block = 1;
+        opaque.block = low.block = 2;
+        blocks = [{index:0,insts:[pre],pred:[],phis:[]},
+          {index:1,insts:[overwrite],pred:layout === 'loop' ? [2] : [0],phis:[]},
+          {index:2,insts:[opaque,low],pred:layout === 'unrelated' ? [0] : [0,1],phis:[]}];
+        dominators = {0:new Set([0]),1:new Set([0,1]),2:new Set([0,2])};
+      }
+      const projected = {blocks, instructions:[pre,overwrite,opaque,low],values:[before,unknown,out],dominators};
+      const blocked = writesYmm6 && layout !== 'unrelated';
+      const observer = restoreCanonicalPreservedStateReads(projected,adapter);
+      assert.equal(low.args[0].value.id, blocked ? unknown.id : before.id, layout);
+      assert.equal(observer.count, blocked ? 0 : 1, layout);
+    }
+  }
+});
