@@ -108,11 +108,15 @@ function supportsStandardConvention(convention) {
   return !convention || STANDARD_CALLING_CONVENTIONS.has(convention);
 }
 
+function normalizedType(type) {
+  return String(type || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
 export function typeBits(type, fallback = 64) {
   /* Canonical Windows type width. `long long` is a 64-bit two-token type
    * specifier and must be resolved before the 32-bit `long` token can match
    * its first token (issue #5977). */
-  const text = String(type || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const text = normalizedType(type);
   if (/\*|\b(?:pointer|ptr)\b/.test(text)) return 64;
   if (/\b(?:bool|_bool|char|int8(?:_t)?|uint8(?:_t)?|i8|u8|byte)\b/.test(text)) return 8;
   if (/\b(?:short|int16(?:_t)?|uint16(?:_t)?|i16|u16|half|fp16|f16|_float16|__fp16)\b/.test(text)) return 16;
@@ -312,10 +316,7 @@ function isExplicitBuiltinReturnType(explicitType) {
   return /^(?:(?:signed |unsigned )?(?:char|short(?: int)?|int|long(?: int| long(?: int)?)?|__int128(?:_t)?)|u?int(?:8|16|32|64|128)(?:_t)?|[iu](?:8|16|32|64)|bool|_bool|byte|half|fp16|f16|_float16|__fp16|float|double|long double|f32|f64|__m(?:128|256|512)(?:i|d)?|ptr|pointer)$/.test(bareExplicitType);
 }
 
-function hasReturnPointerEvidence(prototype, options, type, abiClass) {
-  const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
-  const inheritedType = String(prototype.returnType || prototype.ret || prototype.result || '').trim().toLowerCase();
-  const replacedType = explicitType && (explicitType.toLowerCase() !== inheritedType || isExplicitBuiltinReturnType(explicitType));
+function hasReturnPointerEvidence(prototype, options, type, abiClass, replacedType) {
   const effectiveClass = replacedType ? String(options.returnClass || '').trim().toLowerCase() : abiClass;
   return options.pointer === true || options.isPointer === true
     || (!replacedType && (prototype.pointer === true || prototype.isPointer === true))
@@ -339,7 +340,14 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
       reason:'microsoft-x64-aggregate-return-layout-not-proven' };
   }
   if (explicitlyIndirect) return { kind:'indirect', bits:64, reason:'explicit-indirect-result' };
-  const isPointerType = hasReturnPointerEvidence(prototype, options, type, abiClass);
+  const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
+  const inheritedType = normalizedType(prototype.returnType || prototype.ret || prototype.result);
+  // #10045: `const  VectorPtr` and `const VectorPtr` name the same opaque
+  // typedef and must retain the prototype's pointer or vector evidence.
+  // See tests/semantic-v2/x86-abi-floating-scalar.test.mjs.
+  const typeChanged = explicitType && normalizedType(explicitType) !== inheritedType;
+  const explicitBuiltin = isExplicitBuiltinReturnType(explicitType);
+  const isPointerType = hasReturnPointerEvidence(prototype, options, type, abiClass, typeChanged || explicitBuiltin);
   const aggregate = !isPointerType && (prototype.aggregate === true || prototype.isAggregate === true
     || aggregateLayoutDescriptorPresent(prototype)
     || (prototype.returnAggregate && typeof prototype.returnAggregate === 'object')
@@ -351,16 +359,11 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   }
   // A generic class override (e.g. scalar) does not replace the resolved type.
   // An explicit type override, on the other hand, must not inherit stale FP/vector hints.
-  const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
   const explicitClass = typeof options.returnClass === 'string' && options.returnClass.trim();
   const classIsSpecific = explicitClass && /^(?:integer|int|gpr|fp|float|floating|double|f16|fp16|half|f32|f64|_float16|__fp16|vector|simd|sse)$/i.test(explicitClass);
-  // #10045: the caller can repeat a vector typedef name from the prototype.
-  // A repeat must retain the independently established vector evidence.
-  const typeChanged = explicitType && explicitType.toLowerCase() !== String(prototype.returnType || prototype.ret || prototype.result || '').trim().toLowerCase();
   // Explicitly named built-in types outrank stale prototype bank hints even
   // when the type name matches; opaque typedef names retain their evidence.
   // Width heuristics are not proof that a complete spelling is a builtin.
-  const explicitBuiltin = isExplicitBuiltinReturnType(explicitType);
   const overrideTypeClass = typeChanged || classIsSpecific || explicitBuiltin
     ? [explicitType, explicitClass].filter(Boolean).join(' ').toLowerCase()
     : '';

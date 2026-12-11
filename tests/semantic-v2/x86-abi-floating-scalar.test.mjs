@@ -240,13 +240,22 @@ test('#10045: explicit scalar return type replaces inherited pointer bank eviden
   }
 });
 
-// #10045: identical qualified opaque names must retain their known pointer bank.
-test('SysV explicit return spelling normalizes whitespace on both sides', () => {
-  for (const name of ['const  VectorPtr', 'const\tVectorPtr', 'const VectorPtr']) {
-    const prototype = { returnType:name, returnBits:64, pointer:true };
-    for (const returnType of [name, 'const VectorPtr']) {
-      assert.deepEqual(classifySysVAMD64CallReturn({callPrototype:prototype}, {returnType}), {reg:'rax',bits:64});
-      assert.deepEqual(classifySysVAMD64FunctionReturn({functionPrototype:prototype,returnType}), {reg:'rax',bits:64});
+test('#10045: whitespace differences preserve opaque pointer and vector return evidence', () => {
+  for (const [call, fn] of [[classifySysVAMD64CallReturn, classifySysVAMD64FunctionReturn],
+    [classifyMicrosoftX64CallReturn, classifyMicrosoftX64FunctionReturn]]) {
+    for (const [alias, hint, reg, bits] of [['VectorPtr', {pointer:true}, 'rax', 64],
+      ['Vec4', {vector:true}, 'xmm0', 128]]) {
+      const spellings = [`const  ${alias}`, `const\t${alias}`, `const ${alias}`];
+      for (const name of spellings) {
+        const prototype = {returnType:name,returnBits:bits,...hint};
+        for (const returnType of spellings) {
+          for (const result of [call({callPrototype:prototype}, {returnType}),
+            fn({functionPrototype:prototype,returnType})]) {
+            assert.equal(result.reg, reg);
+            assert.equal(result.bits, bits);
+          }
+        }
+      }
     }
   }
 });
