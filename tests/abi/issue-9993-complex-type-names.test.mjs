@@ -174,5 +174,12 @@ for(const [label,bits,base,fn,ret,fr] of [
   verify(label+" following position not invented",spill[9],[]);
  }
 }
+// Caller width is not callee width; null means no explicit override.
+{
+ const proto={returnType:"double _Complex",returnBits:128,bytes:16,alignment:8,returnsValue:true};
+ verify("complex call ignores caller width",classifyAAPCS64CallReturn({callPrototype:proto},{returnBits:64}),["v0","v1"]);
+ verify("complex function null width",classifyAAPCS64FunctionReturn({functionPrototype:proto,returnBits:null}),["v0","v1"]);
+ verify("complex function contradictory width",classifyAAPCS64FunctionReturn({functionPrototype:proto,returnBits:64}),[]);
+}
 console.log("JS ABI "+passed+"/"+total+" PASS");
 process.exitCode=passed===total?0:1;

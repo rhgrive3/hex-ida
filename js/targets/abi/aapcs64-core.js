@@ -629,7 +629,7 @@ function homogeneousReturnPieces(info) {
 // Standard C complex returns have a canonical two-FP-component ABI shape
 // even when the producer has no member list. Explicit contradictory evidence
 // must still be rejected; a supplied physical layout takes the normal path.
-function complexReturnWithoutLayout(proto, type, cls, opts, explicitBits) {
+function complexReturnWithoutLayout(proto, type, cls, opts, explicitBits, functionReturn = false) {
   const longDoubleBits = opts?.longDoubleBits === 64 ? 64 : 128;
   const elem = ({float:32,double:64,'long double':longDoubleBits})[complexBaseType(type)];
   const bits = elem * 2;
@@ -638,7 +638,7 @@ function complexReturnWithoutLayout(proto, type, cls, opts, explicitBits) {
   const naturalAlign = elem / 8;
   const hfa = aggregateBoolean(proto, 'hfa');
   const hva = aggregateBoolean(proto, 'hva');
-  const widths = [opts?.returnBits, proto?.returnBits, proto?.bits, proto?.sizeBits].filter(v => v !== undefined);
+  const widths = [functionReturn ? opts?.returnBits : undefined, proto?.returnBits, proto?.bits, proto?.sizeBits].filter(v => v != null);
   const sizes = ['bytes','sizeBytes'].filter(k => Object.hasOwn(proto ?? {},k)).map(k => proto[k]);
   const metadataInvalid = hfa.value === null || hva.value === null;
   const alignOk = alignment === undefined || (alignment !== null &&
@@ -794,7 +794,7 @@ export function classifyAAPCS64FunctionReturn(opts = {}) {
     ||/aggregate|struct|union|record|array|composite/.test(type+' '+cls));
   const explicitReturnBits = explicitReturnBitsOf(opts?.returnBits, proto?.returnBits, proto?.bits);
   if (!isPointer && isComplex && !aggregateLayoutDescriptorPresent(proto) && !malformedReturnAggregate && proto?.indirectResult !== true && cls !== 'indirect') {
-    return complexReturnWithoutLayout(proto, type, cls, opts, explicitReturnBits);
+    return complexReturnWithoutLayout(proto, type, cls, opts, explicitReturnBits, true);
   }
   const aggregateLayout = aggregate ? aggregateReturnLayout(proto, explicitReturnBits) : null;
   if (aggregate && !aggregateLayout) {

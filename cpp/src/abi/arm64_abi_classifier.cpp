@@ -383,7 +383,7 @@ inline bool is_fp_leaf_type(const MemberDesc& m, bool long_double_64 = false);
 inline bool is_vec_leaf_type(const MemberDesc& m);
 
 // Validates canonical aggregate layout matching aggregate-layout.js.
-ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t override_bits = 0u, bool long_double_64 = false) {
+ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t override_bits = 0u, bool long_double_64 = false, bool legacy_homogeneous_alignment = false) {
   ValidatedLayout out{};
   out.valid = false;
   if (!desc.members || desc.member_count == 0u) return out;
@@ -394,7 +394,7 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
 
   const bool nested = has_nested_or_array_members(desc);
   uint32_t nested_max_align = 0u;
-  if (nested && !validate_member_extents(desc.members, desc.member_count, total_bytes, 0u, false, 0u, desc.alignment, &nested_max_align)) return out;
+  if (nested && !validate_member_extents(desc.members, desc.member_count, total_bytes, 0u, false, 0u, legacy_homogeneous_alignment ? 0u : desc.alignment, &nested_max_align)) return out;
   if (desc.padding_count == 0u && nested) {
     MemberDesc leaves[4];
     uint32_t leaf_count = 0u;
@@ -529,7 +529,7 @@ ValidatedLayout validate_canonical_layout(const TypeDesc& desc, uint32_t overrid
     if (m.alignment > 0u) {
       if (!is_power_of_two(m.alignment) || (m_off % m.alignment) != 0u ||
           (repeat > 1u && (stride % m.alignment) != 0u) ||
-          (desc.alignment > 0u && is_power_of_two(desc.alignment) && desc.alignment < m.alignment)) {
+          (!legacy_homogeneous_alignment && desc.alignment > 0u && is_power_of_two(desc.alignment) && desc.alignment < m.alignment)) {
         return out;
       }
       if (m.alignment > max_align) max_align = m.alignment;
@@ -1074,7 +1074,7 @@ void classify_aapcs64_arguments(const CallPrototype& proto, ClassifiedCallArgs& 
                            (has_fp_prefix(type) || has_fp128_prefix(type)));
 
     const ValidatedLayout layout = (homogeneous || aggregate)
-                                       ? validate_canonical_layout(param)
+                                       ? validate_canonical_layout(param, 0u, false, homogeneous && !agg_meta_invalid && !(hfa && hva))
                                        : ValidatedLayout{};
 
     uint32_t members = 1u;
