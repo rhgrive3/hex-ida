@@ -1467,16 +1467,17 @@ struct LoweringCtx {
              ? call_ret_plans->get(idx).call_ret_type
              : resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, true));
     const LoweredCallInfo* lc = find_lowered_call(idx);
-    const SsaCallSite* objc_site = find_call_site(call_abi, idx);
-    const bool objc_stack_unknown = objc_site && objc_site->unprototyped_stack_args_unknown;
-    // Do not emit fixed-arity ObjC sugar when stack arguments are unknown;
-    // fall through to the normal call path so guessed_call_count and
-    // HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS are recorded.
+    const SsaCallSite* site = find_call_site(call_abi, idx);
+    const bool stack_args_unknown = site && site->unprototyped_stack_args_unknown;
+    // #10016: x0-x7 plus a write to [sp] can pass a ninth argument.
+    // Neither a register-only call nor a resolved ObjC selector proves it.
+    // Regression: test_unprototyped_call_may_read_saved_stack_argument.
+    if (stack_args_unknown && unknown_arg_count) ++*unknown_arg_count;
     if (!self_call && lc && lc->selector_resolved != 0u &&
         (lc->kind == CALL_KIND_OBJC_MSG_SEND ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB) &&
-        !objc_stack_unknown) {
+        !stack_args_unknown) {
       auto unknown_objc_call = [&]() {
         if (unknown_arg_count) ++*unknown_arg_count;
         return builder->make_var(hex::StringView("?", 1u), ret_ty, ins.pc, ins.block);
@@ -1487,14 +1488,14 @@ struct LoweringCtx {
           lc->expected_arg_count > kMaxObjcMsgArgs) {
         return unknown_objc_call();
       }
-      const bool has_objc_proto = objc_site && objc_site->has_proto;
-      if (objc_site) {
-        if (objc_site->variadic_order_unknown ||
-            objc_site->variadic_extent_unknown || objc_site->variadic_arg_count != 0u ||
+      const bool has_objc_proto = site && site->has_proto;
+      if (site) {
+        if (site->variadic_order_unknown ||
+            site->variadic_extent_unknown || site->variadic_arg_count != 0u ||
             (has_objc_proto &&
-             (objc_site->partial || objc_site->abi.uses_x8_sret ||
-              objc_site->abi.stack_arg_bytes != 0u || objc_site->abi.fp_arg_mask != 0u ||
-              objc_site->abi.ret.is_aggregate))) {
+             (site->partial || site->abi.uses_x8_sret ||
+              site->abi.stack_arg_bytes != 0u || site->abi.fp_arg_mask != 0u ||
+              site->abi.ret.is_aggregate))) {
           return unknown_objc_call();
         }
       }
@@ -1508,13 +1509,13 @@ struct LoweringCtx {
       if (has_objc_proto) {
         using Kind = hex::decomp::ir::CallArgBindingKind;
         using Ret = hex::decomp::ir::CallReturnKind;
-        const auto ret_kind = objc_site->abi.ret.kind;
-        if (objc_site->arg_count != 2u + lc->expected_arg_count ||
+        const auto ret_kind = site->abi.ret.kind;
+        if (site->arg_count != 2u + lc->expected_arg_count ||
             (ret_kind != Ret::VOID && ret_kind != Ret::GPR1 && ret_kind != Ret::FP_SCALAR)) {
           return unknown_objc_call();
         }
-        for (uint32_t a = 0u; a < objc_site->arg_count; ++a) {
-          const auto& b = objc_site->abi.args[a];
+        for (uint32_t a = 0u; a < site->arg_count; ++a) {
+          const auto& b = site->abi.args[a];
           if (b.kind != Kind::REG || b.reg_count != 1u || b.regs[0].bank != hex::abi::RegBank::GP ||
               b.regs[0].index != a || b.is_hfa || b.is_hva || b.is_aggregate ||
               b.is_variadic_anonymous) {
@@ -1532,7 +1533,7 @@ struct LoweringCtx {
           return unknown_objc_call();
         }
         const uint32_t r = a == 0u ? 0u : a + 1u;  // Skip the selector register.
-        if (has_objc_proto && follow_copies(insts, inst_count, objc_site->arg_value_ids[r]) != val) {
+        if (has_objc_proto && follow_copies(insts, inst_count, site->arg_value_ids[r]) != val) {
           return unknown_objc_call();
         }
         if (!has_objc_proto && call_args && ins.call_arg_cnt != 0u) {
@@ -1553,7 +1554,7 @@ struct LoweringCtx {
       // establish a selector's signature (same rule as sibling-return ABI).
       constexpr uint8_t kCallerInferred = 2u;
       const auto* context_proto = has_objc_proto && user_ctx
-          ? user_ctx->lookup_call_proto(objc_site->target) : nullptr;
+          ? user_ctx->lookup_call_proto(site->target) : nullptr;
       const bool inferred_objc_proto = context_proto && (context_proto->proto_flags & kCallerInferred) != 0u;
       if ((!has_objc_proto || inferred_objc_proto || lc->is_super || objc_c_syntax) && guessed_call_count) {
         ++*guessed_call_count;
@@ -1580,7 +1581,6 @@ struct LoweringCtx {
     uint32_t arg_src[kMaxCArgBuf];
     for (uint32_t k = 0u; k < kMaxCArgBuf; ++k) arg_src[k] = kNoVal;
     uint32_t argc = 0u;
-    const SsaCallSite* site = find_call_site(call_abi, idx);
     if (site && site->has_proto) {
       bool saw_partial = site->variadic_order_unknown || site->variadic_extent_unknown;
       if (saw_partial && unknown_arg_count) ++*unknown_arg_count;

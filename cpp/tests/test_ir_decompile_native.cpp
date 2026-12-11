@@ -967,8 +967,8 @@ static void test_outgoing_stack_at_equal_or_distinct_sp_join() {
     // A matching SP does not supply a trusted prototype for the callee.
     require((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     if (scenario == 1u) {
-      require(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
-      require((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      require(status == HEX_ERR_UNSUPPORTED && !res.validate.ok && res.validate.unknown_arg_count > 0u);
+      require(res.text != nullptr && res.text_len > 0u);
       require(str_contains(res.text, res.text_len, "sub_"));
     } else {
       require(status == HEX_OK && res.validate.ok && res.validate.unknown_arg_count == 0u &&
@@ -3507,11 +3507,13 @@ static void test_objc_stack_unknown_bypasses_sugar_and_records_loss() {
     cfg.ret_type = CType::i(64u);
     const IrCBackendResult res = run_ir_c_backend(out, scratch, in, cfg);
     CHECK(res.ok && res.printed.ok && res.printed.text != nullptr && res.printed.text_len > 0u);
-    CHECK(res.unknown_arg_count == 0u);
     if (stack_unknown) {
+      CHECK(!validate_ir_v2_c_output(res).ok);
+      CHECK(res.unknown_arg_count > 0u);
       CHECK(res.guessed_call_count > 0u);
       CHECK(!str_contains(res.printed.text, res.printed.text_len, "foo]"));
     } else {
+      CHECK(res.unknown_arg_count == 0u);
       CHECK(str_contains(res.printed.text, res.printed.text_len, "foo]"));
     }
   }
