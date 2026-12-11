@@ -43,10 +43,17 @@ def audit(p):
     return ['unsupported',name+' C not valid']
    return mod.compare(row['text'],texts[k])
   res[k]={'current':compare_side('current',b,cur),'baseline':compare_side('baseline',a,old)}
+  # Classify a prior-emitter mismatch against the reference separately.
+  # Keep both original strict verdicts unchanged; never authorize a gate
+  # exception from this diagnostic. Only run when current was proved and
+  # both the reference and baseline compile.
+  if res[k]['current'][0]=='proved' and res[k]['baseline'][0]=='mismatch' and k in old and (a[k]['clang'] or {}).get('ok'):
+   res[k]['baselineBoundaryDiagnostic']=mod.compare(row['text'],old[k],diagnose_reference_boundary=True)
  result={'schema':'hex-source-cfg-audit-v1','head':head['commitSha'],'base':base['commitSha'],
          'corpusSha256':head['corpusSha256'],'summary':dict(collections.Counter(x['current'][0] for x in res.values())),
          'functions':res}
  (p/'source-cfg-audit.json').write_text(json.dumps(result,indent=2)+'\n')
  print(json.dumps(result['summary'],sort_keys=True))
+ print('Baseline boundary diagnostic (not admission): '+json.dumps(dict(collections.Counter(x['baselineBoundaryDiagnostic'][0] for x in res.values() if 'baselineBoundaryDiagnostic' in x)),sort_keys=True))
  return all(x['current'][0]=='proved' for x in res.values())
 if __name__=='__main__':sys.exit(0 if audit(sys.argv[1]) else 1)

@@ -271,10 +271,19 @@ def live_predicate_masks(g,entry,bits):
    mask=live[pred]|live[i]
    if mask!=live[pred]:live[pred]=mask;queue.append(pred)
  return live
-def compare(a,b):
+def compare(a,b,*,diagnose_reference_boundary=False):
  try:
   pa,da,g,x=parse(a);pb,db,h,y=parse(b)
   if (pa,da)!=(pb,db):return 'prefix/declarations',None
+  # Diagnostic-only: mark the independent reference's explicit region
+  # exit, not every syntactic end. The reference emitter uses a unique
+  # final L_cfg_end label solely for TERM_NONE. Its ordinary end, returns,
+  # traps and cycles must still match exactly. #10024.
+  boundary_mismatches=0
+  if diagnose_reference_boundary and 'L_cfg_end' in g.labels:
+   if g.labels['L_cfg_end']!=0 or a.splitlines()[-2].strip()!='L_cfg_end: ;':
+    raise Unsupported('reference exit label is not a final region boundary')
+   g.labels['L_cfg_end']=g.add('reference-boundary')
   stable=g.stable_params & h.stable_params
   gc=collections.Counter(v for k,v,_ in g.nodes if k=='branch' and stable_predicate(v,stable))
   hc=collections.Counter(v for k,v,_ in h.nodes if k=='branch' and stable_predicate(v,stable))
@@ -294,6 +303,13 @@ def compare(a,b):
    if state in seen:continue
    seen.add(state);parents[state]=parent;ka,va,ea=g.node(x);kb,vb,eb=h.node(y)
    if len(seen)>250000:return 'unsupported','immutable predicate state budget'
+   if ka=='reference-boundary':
+    # At an explicit source-region boundary the oracle has no further
+    # behavior. A baseline continuation here is recorded separately.
+    # Explore every other paired path, rejecting any earlier mismatch.
+    # This classification is NOT an equivalence or canonical PASS.
+    if kb!='end':boundary_mismatches+=1
+    continue
    if (ka,va,len(ea))!=(kb,vb,len(eb)):
     trace=[];p=state
     while parents[p] is not None:
@@ -306,6 +322,7 @@ def compare(a,b):
     if ka=='branch' and va in tracked:
      next_known=tuple(sorted((*known,(va,i==0)),key=repr))
     todo.append((next_a,next_b,next_known,(state,i)))
+  if boundary_mismatches:return 'reference-boundary-only',{'pairedStates':len(seen),'boundaryStates':boundary_mismatches}
   return 'proved',len(seen)
  except (Unsupported,RecursionError,ValueError,IndexError) as e:return 'unsupported',str(e)
 def verify_report(path):
@@ -368,6 +385,16 @@ def selftest():
  loop='while (a == 1) {\n c += 1;\n if (a == 1) {\n c += 2;\n }\n}\nreturn c;'
  simplified='while (a == 1) {\n c += 1;\n c += 2;\n}\nreturn c;'
  if compare(fn(loop,params),fn(simplified,params))[0]!='proved':raise AssertionError('loop predicate liveness')
+ # #10024: a baseline fallthrough past an explicit reference exit is
+ # diagnostic-only, while a mutation before that exit remains a mismatch.
+ ref=fn('if (a) {\n goto L_cfg_end;\n}\nb += 1;\nreturn b;\nL_cfg_end: ;')
+ old=fn('if (a) {\n b += 2;\n}\nb += 1;\nreturn b;')
+ if compare(ref,old)[0]=='proved':raise AssertionError('boundary must not be ordinary equivalence')
+ if compare(ref,old,diagnose_reference_boundary=True)[0]!='reference-boundary-only':raise AssertionError('reference boundary classification')
+ bad=old.replace('b += 1;','b += 3;')
+ if compare(ref,bad,diagnose_reference_boundary=True)[0]!='mismatch':raise AssertionError('boundary must not hide earlier mutation')
+ if compare(fn('return a;'),fn(''),diagnose_reference_boundary=True)[0]!='mismatch':raise AssertionError('premature end')
+ if compare(fn(''),fn('return a;'),diagnose_reference_boundary=True)[0]!='mismatch':raise AssertionError('ordinary end is not a reference boundary')
  print('CFG diagnostic self-tests passed')
 if __name__=='__main__':
  if len(sys.argv)==2 and sys.argv[1]=='--self-test':selftest()
