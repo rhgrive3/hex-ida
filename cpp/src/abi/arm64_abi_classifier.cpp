@@ -2677,7 +2677,9 @@ void classify_darwin_swift_return_impl(const CallPrototype& proto, ClassifiedRet
                        ret.is_hfa == TriBool::INVALID || ret.is_hva == TriBool::INVALID ||
                        str_contains_ci(cls, "hfa") || str_contains_ci(cls, "homogeneous") ||
                        str_contains_ci(cls, "hva"));
-  if (is_hom) {
+  const bool is_explicit_indirect = ret.indirect_result || ret.non_trivial_for_calls ||
+                                    (ret.abi_class_hint && str_eq_ci(ret.abi_class_hint, "indirect"));
+  if (is_hom && !is_explicit_indirect) {
     if (throws_err) {
       out.swift_throws = true;
       out.swift_error_reg = 21u;
@@ -2693,8 +2695,6 @@ void classify_darwin_swift_return_impl(const CallPrototype& proto, ClassifiedRet
                        (str_eq_ci(ret.abi_class_hint, "aggregate") ||
                         str_eq_ci(ret.abi_class_hint, "tuple"))) ||
                       ret.has_layout || ret.members != nullptr;
-  const bool is_explicit_indirect = ret.indirect_result || ret.non_trivial_for_calls ||
-                                    (ret.abi_class_hint && str_eq_ci(ret.abi_class_hint, "indirect"));
 
   const bool base_missing_layout =
       out.partial &&

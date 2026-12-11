@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {classifyAAPCS64Arguments,classifyAAPCS64CallReturn,classifyAAPCS64FunctionReturn} from '../../js/targets/abi/aapcs64.js';
-import {classifyDarwinArm64Arguments,DARWIN_ARM64_ABI} from '../../js/targets/abi/darwin-arm64.js';
+import {classifyDarwinArm64Arguments,DARWIN_ARM64_ABI,DARWIN_SWIFT_ARM64_ABI} from '../../js/targets/abi/darwin-arm64.js';
 const m=(t,i,b=64)=>({type:t,bits:b,bytes:b/8,byteOffset:i*b/8,alignment:b/8});
 const fp=[m("double",0),m("double",1)],gp=[m("uint64_t",0),m("uint64_t",1)];
 const common={bits:128,bytes:16,alignment:8};
@@ -189,6 +189,18 @@ for (const profile of [AAPCS64_ABI, DARWIN_ARM64_ABI]) {
  for (const p of [{returnType:"T",returnBits:48,hfa:true,members:2,elementBits:24},{returnType:"T",returnBits:64,hva:true,members:2,elementBits:32}]) {
   assert.equal(profile.classifyCallReturn({callPrototype:p}).partial,true);
   assert.equal(profile.classifyFunctionReturn({functionPrototype:p}).partial,true);
+ }
+}
+// Explicit Swift nontriviality precedes inferred homogeneous return banks.
+{
+ const union={type:"union U",bits:64,bytes:8,alignment:8,byteOffset:0,members:[m("double",0),m("double",0)]};
+ const proto={returnType:"struct S",returnBits:128,bytes:16,aggregate:true,returnsValue:true,members:[union,m("double",1)]};
+ for (const nontrivial of [false,true]) {
+  const p={...proto,...(nontrivial?{returnNonTrivialForCalls:true}:{})};
+  for(const out of [DARWIN_SWIFT_ARM64_ABI.classifyCallReturn({callPrototype:p}),DARWIN_SWIFT_ARM64_ABI.classifyFunctionReturn({functionPrototype:p})]) {
+   if(nontrivial){assert.equal(out.indirect,true);assert.equal(out.hiddenResultPointer,"x8");}
+   else assert.deepEqual(out.regs,["v0","v1"]);
+  }
  }
 }
 console.log("JS ABI "+passed+"/"+total+" PASS");

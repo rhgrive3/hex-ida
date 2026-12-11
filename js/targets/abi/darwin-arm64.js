@@ -966,7 +966,7 @@ function classifySwiftMultiRegReturn(proto, opts = {}, baseReturn) {
     if (throwsError) return { ...baseReturn, swiftThrows:true, swiftErrorReg:'x21' };
     return baseReturn;
   }
-  if (isHomogeneousFpOrVec) {
+  if (isHomogeneousFpOrVec && !isExplicitIndirectOrNonTrivial) {
     if (baseReturn && throwsError) return { ...baseReturn, swiftThrows:true, swiftErrorReg:'x21' };
     return baseReturn;
   }
