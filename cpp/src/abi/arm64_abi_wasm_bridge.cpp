@@ -1918,7 +1918,22 @@ uint32_t hex_classify_arm64_abi_vector(
           get_bool(cp, "swift_async", bval)) g_ws.proto.swift_async = bval;
     }
     if (has_nontrivial_return_hint(opts) || has_nontrivial_return_hint(obj_get(opts, "returnAggregate"))) g_ws.proto.ret.non_trivial_for_calls = true;
-    classify_call_return(variant, g_ws.proto, g_ws.call_ret);
+    bool flag = false;
+    const bool suppress_swift =
+        (get_bool(cp,"returnsValue",flag) && !flag) ||
+        (get_bool(opts,"returnsValue",flag) && !flag) ||
+        (get_bool(cp,"void",flag) && flag) ||
+        (get_bool(opts,"void",flag) && flag);
+    if (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64 && suppress_swift) {
+      classify_call_return(Arm64AbiVariant::DARWIN_ARM64, g_ws.proto, g_ws.call_ret);
+      if (g_ws.proto.swift_throws || (get_bool(opts,"swiftThrows",flag) && flag) ||
+          (get_bool(opts,"throws",flag) && flag)) {
+        g_ws.call_ret.swift_throws = true;
+        g_ws.call_ret.swift_error_reg = 21u;
+      }
+    } else {
+      classify_call_return(variant, g_ws.proto, g_ws.call_ret);
+    }
     write_return_json(writer, g_ws.call_ret);
   } else if (cstr_eq(op_str, "classifyFunctionReturn")) {
     // JS spreads these objects before guarding. Input keys, including null,
@@ -1929,10 +1944,15 @@ uint32_t hex_classify_arm64_abi_vector(
       write_invalid_return_metadata(writer);
       return writer.ok() ? writer.size() : 0u;
     }
-    int32_t fp = (inp >= 0) ? obj_get(inp, "functionPrototype") : -1;
-    if (fp < 0 && inp >= 0) fp = obj_get(inp, "prototype");
-    if (fp < 0 && opts >= 0) fp = obj_get(opts, "functionPrototype");
-    if (fp < 0 && opts >= 0) fp = obj_get(opts, "prototype");
+    // Spread defaults and input by key before choosing the preferred alias.
+    const auto merged_obj = [&](const char* key) {
+      const int32_t v = obj_get(inp,key);
+      return v >= 0 ? v : obj_get(opts,key);
+    };
+    int32_t fp = merged_obj("functionPrototype");
+    if (fp < 0 || g_ws.nodes[fp].kind == JsonNode::NUL ||
+        (g_ws.nodes[fp].kind == JsonNode::BOOL && !g_ws.nodes[fp].bool_val)) fp = merged_obj("prototype");
+    if (fp >= 0 && g_ws.nodes[fp].kind != JsonNode::OBJ) fp = -1;
     g_ws.proto.has_return = true;
     if (fp >= 0) {
       g_ws.proto.ret = parse_type_desc(fp, true);

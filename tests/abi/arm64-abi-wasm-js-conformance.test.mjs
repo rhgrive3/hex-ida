@@ -882,6 +882,19 @@ test('PR #9993: new complex spellings and named aggregate ABI agree in JS and so
       }
     }
   }
+  const swiftRet={returnType:'struct Pair',returnBits:128,bytes:16,alignment:8,aggregate:true,hfa:true,members:members('double'),returnsValue:true};
+  for(const vector of [
+    {id:'swift-function-preferred-default-alias',operation:'classifyFunctionReturn',opts:{functionPrototype:swiftRet},input:{prototype:{...swiftRet,returnNonTrivialForCalls:true}}},
+    {id:'swift-function-null-masks-default',operation:'classifyFunctionReturn',opts:{functionPrototype:{...swiftRet,returnNonTrivialForCalls:true}},input:{functionPrototype:null,prototype:swiftRet}},
+    {id:'swift-call-option-no-value',operation:'classifyCallReturn',opts:{returnsValue:false},input:{callPrototype:{...swiftRet,returnNonTrivialForCalls:true}}},
+    {id:'swift-call-proto-no-value',operation:'classifyCallReturn',input:{callPrototype:{...swiftRet,returnsValue:false,returnNonTrivialForCalls:true}}}
+  ]){
+    const pick=o=>({regs:o.regs??(o.reg?[o.reg]:[]),indirect:o.indirect===true,abiClass:o.abiClass});
+    const expected=pick(executeJsClassifier(DARWIN_SWIFT_ARM64_ABI,vector));
+    const actual=pick(executeWasmClassifier(loaded.exports,classifier,'arm64-darwin-swift',vector));
+    count++;
+    try{assert.deepEqual(actual,expected)}catch{failures.push({id:vector.id,expected,actual})}
+  }
   console.log('PR9993 integrated ABI checks',count-failures.length,'/',count,JSON.stringify(failures));
   assert.deepEqual(failures,[]);
 });
