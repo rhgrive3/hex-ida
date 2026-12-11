@@ -2097,7 +2097,7 @@ uint32_t hex_classify_arm64_abi_vector(
     g_ws.proto.ret.non_trivial_for_calls = has_nontrivial_return_hint(fp) || has_nontrivial_return_hint(obj_get(fp,"returnAggregate")) ||
         merged_nontrivial("returnNonTrivialForCalls",true) || merged_nontrivial("nonTrivialForCalls",true) || merged_nontrivial("nonTrivial",true) ||
         merged_nontrivial("returnTrivialForCalls",false) || merged_nontrivial("trivialForCalls",false) || has_nontrivial_return_hint(merged_aggregate);
-    classify_function_return(variant, g_ws.proto, g_ws.call_ret);
+    classify_function_return(variant, g_ws.proto, g_ws.call_ret, fp >= 0);
     write_return_json(writer, g_ws.call_ret);
   } else {
     return 0u;

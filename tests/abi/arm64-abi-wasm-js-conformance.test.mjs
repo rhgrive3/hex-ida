@@ -457,6 +457,23 @@ test('WASM === JS 166/166 conformance (fail-closed, requires WASM ABI classifier
 
 test('source-built ARM64 ABI bridge preserves mixed register banks and structured aggregate returns', () => {
   const { exports: wasmExports } = compileStandaloneAbiWasmExports();
+  const swiftClassifier = findWasmClassifierExport(wasmExports);
+  const complexReturn = { returnType:'double _Complex', returnBits:128 };
+  for (const hint of [{elementBits:64}, {memberBits:64}, {members:[]},
+    {fields:[]}, {elements:[]}, {layout:{bits:64,bytes:8,members:[]}}]) {
+    for (const [input, opts] of [[{}, {...complexReturn,...hint}], [{...complexReturn,...hint}, {}]]) {
+      const vector = { id:'swift-complex-top-level-member-hint', operation:'classifyFunctionReturn', input, opts };
+      const expected = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, vector);
+      assert.deepEqual(expected.regs, ['v0','v1']);
+      assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', vector), expected);
+    }
+  }
+  const swiftPrototypeVector = { id:'swift-complex-prototype-member-hint', operation:'classifyFunctionReturn',
+    input:{ functionPrototype:{...complexReturn,elementBits:64} } };
+  const expected = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, swiftPrototypeVector);
+  assert.equal(expected.partial, true);
+  assert.deepEqual(expected.regs, []);
+  assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', swiftPrototypeVector), expected);
   const classifierExport = findWasmClassifierExport(wasmExports);
   assert.ok(classifierExport);
   const f64 = { type:'double', bits:64, bytes:8 };

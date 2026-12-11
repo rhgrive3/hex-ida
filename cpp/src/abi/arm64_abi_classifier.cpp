@@ -2657,8 +2657,29 @@ void classify_darwin_return_impl(const TypeDesc& ret, bool has_return, Classifie
   classify_aapcs64_return_impl(ret, has_return, out, true);
 }
 
-void classify_darwin_swift_return_impl(const CallPrototype& proto, ClassifiedReturn& out) {
-  classify_darwin_return_impl(proto.ret, proto.has_return, out);
+void classify_darwin_swift_return_impl(
+    const CallPrototype& proto, ClassifiedReturn& out, bool has_selected_prototype = true) {
+  const TypeDesc& ret = proto.ret;
+  const char* type = ret.type_name ? ret.type_name : "";
+  const char* cls = ret.abi_class_hint ? ret.abi_class_hint : "";
+  if (!has_selected_prototype && ret.is_pointer != TriBool::TRUE_VAL &&
+      !has_pointer_spelling(type, cls) && has_complex_spelling(type, cls)) {
+    // #10047: top-level elementBits or members must not turn a Swift
+    // double _Complex function return from v0/v1 into an unproven or GP
+    // return. Only a selected prototype supplies the C ABI member layout.
+    // Keep the original descriptor for Swift's aggregate overrides below.
+    // Regression: arm64-abi-wasm-js-conformance.test.mjs.
+    TypeDesc complex{};
+    complex.type_name = ret.type_name;
+    complex.abi_class_hint = ret.abi_class_hint;
+    complex.is_void = ret.is_void;
+    complex.returns_value = ret.returns_value;
+    complex.bits = ret.complex_return_width_evidence;
+    complex.complex_return_width_conflict = ret.complex_return_width_conflict;
+    classify_darwin_return_impl(complex, proto.has_return, out);
+  } else {
+    classify_darwin_return_impl(ret, proto.has_return, out);
+  }
   const bool throws_err = proto.swift_throws;
   if (out.is_void) {
     if (throws_err) {
@@ -2669,8 +2690,6 @@ void classify_darwin_swift_return_impl(const CallPrototype& proto, ClassifiedRet
   }
   if (out.unsupported) return;
 
-  const TypeDesc& ret = proto.ret;
-  const char* cls = ret.abi_class_hint ? ret.abi_class_hint : "";
   // A failed homogeneous proof is not evidence for a Swift integer tuple.
   // Treat textual class hints like their corresponding boolean metadata.
   const bool is_hom = (out.abi_class == AbiClass::HFA || out.abi_class == AbiClass::HVA ||
@@ -2865,7 +2884,12 @@ void classify_call_return(
 void classify_function_return(
     Arm64AbiVariant variant,
     const CallPrototype& proto,
-    ClassifiedReturn& out) {
+    ClassifiedReturn& out,
+    bool has_selected_prototype) {
+  if (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+    classify_darwin_swift_return_impl(proto, out, has_selected_prototype);
+    return;
+  }
   classify_call_return(variant, proto, out);
 }
 

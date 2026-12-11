@@ -309,7 +309,8 @@ void classify_call_return(
 void classify_function_return(
     Arm64AbiVariant variant,
     const CallPrototype& proto,
-    ClassifiedReturn& out);
+    ClassifiedReturn& out,
+    bool has_selected_prototype = true);
 
 const char* abi_class_name(AbiClass cls);
 const char* arg_location_name(ArgLocation loc);
