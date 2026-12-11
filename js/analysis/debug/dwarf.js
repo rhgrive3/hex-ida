@@ -1343,6 +1343,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
     // both must withhold completeness (#5244).
     if (unitComplete && stack.length > 0) {
       diagnostics.push(`unterminated DIE tree at end of unit at 0x${unitStart.toString(16)}`);
+      unitStructurallyMalformed = true;
       unitComplete = false;
       complete = false;
     }
