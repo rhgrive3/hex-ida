@@ -160,6 +160,9 @@ test('#10044: scanning referenced strings is independent of the decompression ca
   const inflated = probe({ '.zdebug_str': compressed }, { maxBytesScanned: 128 });
   assert.equal(provider.symbols(plain).records[0]?.name, 'f');
   assert.equal(provider.symbols(inflated).records[0]?.name, 'f');
+  const explicitlyPermitted = probe({ '.zdebug_str': compressed }, { maxBytesScanned: 128, maxDecompressedBytes: 512 });
+  assert.equal(provider.symbols(explicitlyPermitted).records[0]?.name, 'f');
+  assert.equal(explicitlyPermitted.diagnostics.includes('DWARF decompression budget exhausted'), false);
 
   const exhausted = probe({ '.zdebug_str': compressed }, { maxBytesScanned: 128, maxDecompressedBytes: 128 });
   assert.ok(exhausted.diagnostics.includes('DWARF decompression budget exhausted'));

@@ -2040,7 +2040,7 @@ function page(items, cursor, pageSize, map) {
 
 const ELF_SHF_COMPRESSED = 0x800;
 const ELFCOMPRESS_ZLIB = 1;
-const DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+const DWARF_DEFAULT_MAX_DECOMPRESSED_BYTES = DEBUG_DEFAULT_BUDGET.maxDecompressedBytes;
 
 function isZlibHeader(bytes, offset) {
   if (!bytes || offset + 2 > bytes.length) return false;
