@@ -1524,14 +1524,23 @@ test('HexSig legacyV1 computes v1 tail CRC for x86_64 tailLen>32 and ARM64 custo
   assert.equal(armMatch.symbolName, 'arm64_v1_off64');
 });
 
-test('C11 _Alignas rejects non-power-of-two values above 2^32, zero, and negative values via BigInt check', async () => {
+test('C11 _Alignas rejects invalid powers of two and negatives, while zero preserves natural alignment', async () => {
   const { parseLocalTypesHeader, compileParsedHeaderToIr } = await import('../js/analysis/types/core/c11-header-parser.js');
-  for (const val of ['4294967297', '0', '-16', '3']) {
+  for (const val of ['4294967297', '-16', '3']) {
     const parsed = parseLocalTypesHeader(`struct S { _Alignas(${val}) int x; };`);
     assert.equal(parsed.structs.get('S')?.layoutState, 'partial', `_Alignas(${val}) must fail closed`);
     assert.equal(parsed.structs.get('S')?.layoutUnknown, true, `_Alignas(${val}) must set layoutUnknown`);
     assert.equal(compileParsedHeaderToIr(parsed).structLayouts.some(s => s.name === 'S'), false);
   }
+  // C11 6.7.5p6: an alignment specifier of zero has no effect.
+  // Independently checked with Clang and GCC -std=c11 -pedantic-errors:
+  // sizeof(struct S)==sizeof(int) and _Alignof(struct S)==_Alignof(int).
+  const zero = parseLocalTypesHeader('struct Zero { _Alignas(0) int x; };');
+  assert.equal(zero.structs.get('Zero')?.layoutState, 'defined');
+  assert.equal(zero.structs.get('Zero')?.layoutUnknown, false);
+  assert.equal(zero.structs.get('Zero')?.align, 4);
+  assert.equal(zero.structs.get('Zero')?.size, 4);
+  assert.equal(compileParsedHeaderToIr(zero).structLayouts.find(s=>s.name==='Zero')?.totalSize,4);
   const ok = parseLocalTypesHeader('struct Ok { _Alignas(64) int x; };');
   assert.equal(ok.structs.get('Ok')?.layoutState, 'defined');
   assert.equal(ok.structs.get('Ok')?.align, 64);
