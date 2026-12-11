@@ -1901,10 +1901,14 @@ export function parseLocalTypesHeader(source, options = {}) {
           // Put prior declarations first, but retain forward candidates for
           // worlds not covered by any prior binding. resolveBinding selects
           // the first guaranteed binding independently in each world.
-          const ordered = bindingCutoff === null ? entries : [
-            ...entries.filter(entry => entry.sequence < bindingCutoff),
-            ...entries.filter(entry => entry.sequence >= bindingCutoff),
-          ];
+          let ordered = entries;
+          if (bindingCutoff !== null) {
+            const prior = entries.filter(entry => entry.sequence < bindingCutoff && !contextsMutuallyExclusive(entry.ctxMap, world));
+            // No forward declaration can win a world already covered by
+            // definition-point bindings, even if no single arm is exhaustive.
+            ordered = prior.length && contextCoversAllWorlds(prior.map(entry => entry.ctxMap), world)
+              ? prior : [...prior, ...entries.filter(entry => entry.sequence >= bindingCutoff)];
+          }
           return resolveBinding(ordered, world, nextSeen);
         }
         // A hidden typedef must not leak through the final global-map fallback.
@@ -1938,9 +1942,9 @@ export function parseLocalTypesHeader(source, options = {}) {
       // Common case: a single spelling in every covered world. This avoids
       // the quadratic pairwise supersession scan, and the memo above avoids
       // repeating a shared history for each enum definition.
-      if (candidates.every(entry => entry.fingerprint === candidates[0].fingerprint)) {
+      if (candidates.length === 1 && guaranteed && candidates[0].uncertain) return ambiguous();
+      if (!candidates.some(entry => entry.uncertain) && candidates.every(entry => entry.fingerprint === candidates[0].fingerprint)) {
         if (!guaranteed && !contextCoversAllWorlds(candidates.map(entry => entry.ctxMap), world)) return ambiguous();
-        if (candidates.some(entry => entry.uncertain)) return ambiguous();
         // A successful proof in the wider world also holds in each
         // candidate's narrower active world. Reuse it once per origin.
         let common = null, wideProof = true;

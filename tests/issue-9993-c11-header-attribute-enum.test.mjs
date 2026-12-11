@@ -730,3 +730,21 @@ test("#10046: conditional forward fallback unsigned int",()=>{
  assert.equal(e.layoutUnknown ? null : e.size,null);
  assert.equal(compileParsedHeaderToIr(parsed).functions.some(fn=>fn.name==='get'),false);
 });
+
+test('#10046: fully covered prior enum aliases ignore uncertain forward redeclaration', () => {
+ const parsed=parseLocalTypesHeader("#ifndef B_API_H\n#define B_API_H\n#ifdef X\ntypedef Future B; int left(void);\n#else\ntypedef Future B; int right(void);\n#endif\nenum E : B { V=1 }; enum E get(void);\n#endif\ntypedef unsigned char Future;\n#ifdef Y\n__attribute__((unused))\n#endif\ntypedef Future B;", {sourceUnitScopes:[{startLine:1,scopeId:0},{startLine:10,scopeId:1}],unitIncludedBy:[new Set([0,1]),new Set([0,1])]});
+ assert.equal(parsed.enums.get('E').size,1);
+ assert.notEqual(parsed.enums.get('E').layoutUnknown,true);
+ assert.ok(compileParsedHeaderToIr(parsed).functions.some(fn=>fn.name==='get'));
+});
+test('#10046: SDK enum survives unused conditional forward redeclaration', async () => {
+ const {compileSdkBatch}=await import('../js/analysis/types/core/sdk-batch-compiler.js');
+ const {parseTil1Buffer}=await import('../js/analysis/types/core/til-binary-compiler.js');
+ const batch=await compileSdkBatch([
+ {path:'b-api.h',content:'#ifndef B_API_H\n#define B_API_H\n#include "a-types.h"\n#ifdef X\ntypedef Future B; int left(void);\n#else\ntypedef Future B; int right(void);\n#endif\nenum E : B { V=1 }; enum E get(void);\n#endif'},
+ {path:'a-types.h',content:'typedef unsigned char Future;\n#include "b-api.h"\n#ifdef Y\n__attribute__((unused))\n#endif\ntypedef Future B;'}
+ ],{compress:false});
+ const pack=parseTil1Buffer(batch.packs[0].tilBytes);
+ assert.ok(pack.types.some(x=>x.name==='E'&&x.bits===8));
+ assert.ok(pack.functions.some(x=>x.name==='get'));
+});
