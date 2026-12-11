@@ -19862,6 +19862,11 @@
       "path": "tests/ci/ci-hardening-and-workflows.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9993-c11-header-attribute-enum.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     }
   ]
 }

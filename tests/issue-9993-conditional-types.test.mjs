@@ -306,3 +306,36 @@ test('PR #9993 TIL duplicate names retain numeric identity and fail closed on ba
     assert.equal(resolver.resolveType('T').tid, TIL_NS.CORE_MIN);
   }
 });
+
+
+test('PR #10046 resolved conditional composite variants cannot publish a false layout or by-value function',()=>{
+  const source='#include "config.h"\n#ifdef X\ntypedef int T;\nstruct S{T a;};\nstruct WideOnly{T a;};\n#else\ntypedef long long T;\nstruct S{T a;};\nstruct OtherOnly{T a;};\n#endif\nstruct S get(void);\nstruct S *pointer(void);';
+  const ir=compileParsedHeaderToIr(parseLocalTypesHeader(source));
+  assert.equal(ir.structLayouts.some(x=>x.name==='S'),false);
+  assert.equal(ir.functions.some(x=>x.name==='get'),false);
+  assert.equal(ir.functions.some(x=>x.name==='pointer'),true);
+  assert.equal(ir.structLayouts.find(x=>x.name==='WideOnly')?.totalSize,4);
+  assert.equal(ir.structLayouts.find(x=>x.name==='OtherOnly')?.totalSize,8);
+  const same=source.replace('typedef long long T;','typedef signed int T;');
+  const exact=compileParsedHeaderToIr(parseLocalTypesHeader(same));
+  assert.equal(exact.structLayouts.find(x=>x.name==='S')?.totalSize,4);
+  assert.equal(exact.functions.some(x=>x.name==='get'),true);
+});
+
+test('PR #10046 known outer pointer array shape survives unknown pointee and depth limit',()=>{
+  const deep='typedef int A0;'+Array.from({length:12},(_,i)=>'typedef A'+i+' A'+(i+1)+';').join('');
+  for(const [source,options,offset,size] of [
+    ['typedef int A[sizeof(int)]; typedef A *P[2]; struct S{P pair; char next;};',{},16,24],
+    ['typedef int A[sizeof(int)]; typedef A *P[2]; typedef P Q[3]; struct S{Q pair; char next;};',{},48,56],
+    [deep+'typedef A12 *P[2]; struct S{P pair; char next;};',{maxDepth:6},16,24],
+    ['typedef int A[4]; typedef A *P[2]; struct S{P pair; char next;};',{},16,24],
+  ]){
+    const ir=compileParsedHeaderToIr(parseLocalTypesHeader(source,options));
+    const layout=ir.structLayouts.find(x=>x.name==='S');
+    assert.equal(layout?.totalSize,size,source);
+    assert.equal(layout?.members.find(x=>x.name==='pair')?.size,offset,source);
+    assert.equal(layout?.members.find(x=>x.name==='next')?.offset,offset,source);
+  }
+  const unknown='#include "config.h"\ntypedef int A[sizeof(int)];\ntypedef A *P[N];\nstruct S{P pair;char next;};';
+  assert.equal(compileParsedHeaderToIr(parseLocalTypesHeader(unknown)).structLayouts.some(x=>x.name==='S'),false);
+});
