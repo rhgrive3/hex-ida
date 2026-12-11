@@ -224,3 +224,18 @@ test('#10045: qualified vector typedefs retain their independently proven bank a
     }
   }
 });
+
+test('#10045: explicit scalar return type replaces inherited pointer bank evidence', () => {
+  for (const [call, fn] of [[classifySysVAMD64CallReturn, classifySysVAMD64FunctionReturn],
+    [classifyMicrosoftX64CallReturn, classifyMicrosoftX64FunctionReturn]]) {
+    for (const hint of [{pointer:true}, {isPointer:true}, {returnClass:'pointer'}, {abiClass:'ptr'}]) {
+      const prototype = {returnType:'void *',returnBits:64,...hint};
+      assert.deepEqual(call({callPrototype:prototype}, {returnType:'float'}), {reg:'xmm0',bits:32});
+      assert.deepEqual(fn({functionPrototype:prototype,returnType:'float'}), {reg:'xmm0',bits:32});
+      assert.deepEqual(call({callPrototype:prototype}), {reg:'rax',bits:64});
+    }
+    const alias = {returnType:'OpaquePtr',returnBits:64,pointer:true};
+    assert.deepEqual(call({callPrototype:alias}, {returnType:'OpaquePtr'}), {reg:'rax',bits:64});
+    assert.deepEqual(call({callPrototype:{returnType:'float',returnBits:32}}, {returnType:'float *',returnBits:64}), {reg:'rax',bits:64});
+  }
+});

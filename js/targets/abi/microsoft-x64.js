@@ -303,6 +303,25 @@ export function microsoftX64ReturnResult(decision) {
   };
 }
 
+// #10045: a new explicit builtin return type replaces inherited pointer
+// classification, but a repeated opaque typedef retains its proven metadata.
+// See tests/semantic-v2/x86-abi-floating-scalar.test.mjs.
+function isExplicitBuiltinReturnType(explicitType) {
+  const bareExplicitType = String(explicitType || '').toLowerCase()
+    .replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g, '').replace(/\s+/g, ' ').trim();
+  return /^(?:(?:signed |unsigned )?(?:char|short(?: int)?|int|long(?: int| long(?: int)?)?|__int128(?:_t)?)|u?int(?:8|16|32|64|128)(?:_t)?|[iu](?:8|16|32|64)|bool|_bool|byte|half|fp16|f16|_float16|__fp16|float|double|long double|f32|f64|__m(?:128|256|512)(?:i|d)?|ptr|pointer)$/.test(bareExplicitType);
+}
+
+function hasReturnPointerEvidence(prototype, options, type, abiClass) {
+  const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
+  const inheritedType = String(prototype.returnType || prototype.ret || prototype.result || '').trim().toLowerCase();
+  const replacedType = explicitType && (explicitType.toLowerCase() !== inheritedType || isExplicitBuiltinReturnType(explicitType));
+  const effectiveClass = replacedType ? String(options.returnClass || '').trim().toLowerCase() : abiClass;
+  return options.pointer === true || options.isPointer === true
+    || (!replacedType && (prototype.pointer === true || prototype.isPointer === true))
+    || /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(`${type} ${effectiveClass}`);
+}
+
 export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   if (!prototype) return { kind:'unknown', reason:'prototype-missing' };
   const convention = prototypeCallingConvention(prototype, options);
@@ -320,8 +339,7 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
       reason:'microsoft-x64-aggregate-return-layout-not-proven' };
   }
   if (explicitlyIndirect) return { kind:'indirect', bits:64, reason:'explicit-indirect-result' };
-  const isPointerType = prototype.pointer === true || prototype.isPointer === true || options.pointer === true || options.isPointer === true
-    || /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(`${type} ${abiClass}`);
+  const isPointerType = hasReturnPointerEvidence(prototype, options, type, abiClass);
   const aggregate = !isPointerType && (prototype.aggregate === true || prototype.isAggregate === true
     || aggregateLayoutDescriptorPresent(prototype)
     || (prototype.returnAggregate && typeof prototype.returnAggregate === 'object')
@@ -342,9 +360,7 @@ export function classifyMicrosoftX64ReturnDecision(prototype, options = {}) {
   // Explicitly named built-in types outrank stale prototype bank hints even
   // when the type name matches; opaque typedef names retain their evidence.
   // Width heuristics are not proof that a complete spelling is a builtin.
-  const bareExplicitType = String(explicitType || '').toLowerCase()
-    .replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g, '').replace(/\s+/g, ' ').trim();
-  const explicitBuiltin = /^(?:(?:signed |unsigned )?(?:char|short(?: int)?|int|long(?: int| long(?: int)?)?|__int128(?:_t)?)|u?int(?:8|16|32|64|128)(?:_t)?|[iu](?:8|16|32|64)|bool|_bool|byte|half|fp16|f16|_float16|__fp16|float|double|long double|f32|f64|__m(?:128|256|512)(?:i|d)?|ptr|pointer)$/.test(bareExplicitType);
+  const explicitBuiltin = isExplicitBuiltinReturnType(explicitType);
   const overrideTypeClass = typeChanged || classIsSpecific || explicitBuiltin
     ? [explicitType, explicitClass].filter(Boolean).join(' ').toLowerCase()
     : '';
