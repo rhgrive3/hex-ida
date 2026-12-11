@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {classifyAAPCS64Arguments,classifyAAPCS64CallReturn,classifyAAPCS64FunctionReturn} from '../../js/targets/abi/aapcs64.js';
+import {AAPCS64_ABI,classifyAAPCS64Arguments,classifyAAPCS64CallReturn,classifyAAPCS64FunctionReturn} from '../../js/targets/abi/aapcs64.js';
 import {classifyDarwinArm64Arguments,DARWIN_ARM64_ABI,DARWIN_SWIFT_ARM64_ABI} from '../../js/targets/abi/darwin-arm64.js';
 const m=(t,i,b=64)=>({type:t,bits:b,bytes:b/8,byteOffset:i*b/8,alignment:b/8});
 const fp=[m("double",0),m("double",1)],gp=[m("uint64_t",0),m("uint64_t",1)];
