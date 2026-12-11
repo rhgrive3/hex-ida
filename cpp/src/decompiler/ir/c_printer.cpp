@@ -536,6 +536,20 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
   }
 }
 
+// A source-level body already owns its braces. Its AST block is a list
+// wrapper, not another printed statement. Share this with the body emitter.
+template <typename Visit>
+static void for_each_printed_body_stmt(const CStmt* body, Visit visit) {
+  if (!body) return;
+  if (body->kind != CSTMT_BLOCK) {
+    visit(body, true);
+    return;
+  }
+  for (uint32_t i = 0u; body->stmts && i < body->stmt_count; ++i) {
+    if (!visit(body->stmts[i], i + 1u == body->stmt_count)) break;
+  }
+}
+
 static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard,
                                      hex::Vec<const CExpr*>& stack, const CFuncAst& func,
                                      const CStmt* s, uint32_t depth, bool cast_targets_only) {
@@ -544,13 +558,45 @@ static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard,
   collect_call_extern_expr(set, guard, stack, func, s->cond, 0u, cast_targets_only);
   collect_call_extern_expr(set, guard, stack, func, s->expr, 0u, cast_targets_only);
   collect_call_extern_expr(set, guard, stack, func, s->rhs, 0u, cast_targets_only);
-  for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) {
-    collect_call_extern_stmt(set, guard, stack, func, s->stmts[i], depth + 1u, cast_targets_only);
-  }
-  collect_call_extern_stmt(set, guard, stack, func, s->body, depth + 1u, cast_targets_only);
-  collect_call_extern_stmt(set, guard, stack, func, s->else_body, depth + 1u, cast_targets_only);
-  for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) {
-    collect_call_extern_stmt(set, guard, stack, func, s->cases[i].body, depth + 1u, cast_targets_only);
+  const auto visit = [&](const CStmt* child, bool) {
+    collect_call_extern_stmt(set, guard, stack, func, child, depth + 1u, cast_targets_only);
+    return !set.incomplete && !set.worklist_oom;
+  };
+  switch (s->kind) {
+    case CSTMT_BLOCK:
+      // Unlike an implicit body wrapper, a printed standalone block adds depth.
+      for_each_printed_body_stmt(s, visit);
+      break;
+    case CSTMT_IF:
+      for_each_printed_body_stmt(s->body, visit);
+      for_each_printed_body_stmt(s->else_body, visit);
+      break;
+    case CSTMT_WHILE:
+    case CSTMT_DO_WHILE:
+      for_each_printed_body_stmt(s->body, visit);
+      break;
+    case CSTMT_FOR:
+      // The initializer is an inline expression/assignment, not a body list.
+      if (const auto* init = s->else_body) {
+        if (init->kind == CSTMT_ASSIGN || init->kind == CSTMT_EXPR) {
+          collect_call_extern_expr(set, guard, stack, func, init->expr, 0u, cast_targets_only);
+          if (init->kind == CSTMT_ASSIGN) {
+            collect_call_extern_expr(set, guard, stack, func, init->rhs, 0u, cast_targets_only);
+          }
+        }
+      }
+      for_each_printed_body_stmt(s->body, visit);
+      break;
+    case CSTMT_SWITCH:
+      for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) {
+        for_each_printed_body_stmt(s->cases[i].body, visit);
+      }
+      break;
+    case CSTMT_LABEL:
+      visit(s->body, true);
+      break;
+    default:
+      break;
   }
 }
 
@@ -1549,16 +1595,10 @@ class CPrinter {
       emit_ch('\n');
     }
 
-    if (func.body) {
-      if (func.body->kind == CSTMT_BLOCK) {
-        for (uint32_t i = 0u; i < func.body->stmt_count; ++i) {
-          emit_stmt(func.body->stmts[i], body_indent, 0u, i + 1u == func.body->stmt_count);
-          if (oom_ || truncated_) break;
-        }
-      } else {
-        emit_stmt(func.body, body_indent, 0u, true);
-      }
-    }
+    for_each_printed_body_stmt(func.body, [&](const CStmt* stmt, bool last) {
+      emit_stmt(stmt, body_indent, 0u, last);
+      return !oom_ && !truncated_;
+    });
 
     if (opts_.emit_function_header) {
       emit_c("}\n");
@@ -1740,6 +1780,27 @@ class CPrinter {
   }
 
   void emit_assigned_value(const CType& dst, const CExpr* rhs, uint32_t depth) {
+    // A conditional selecting literal 0/1 is nonnegative regardless of its
+    // inferred register type. The printer spells both arms as integer
+    // tokens, even if stale AST metadata describes a pointer. On LP64 the
+    // extension of 0/1 is uniquely determined. Do not apply this rule to
+    // arbitrary signed narrow expressions, pointer-valued arms, or casts
+    // that may change their values.
+    if (is_data_ptr(dst) && rhs && rhs->kind == CEXPR_TERNARY) {
+      const CExpr* t = unwrap_cast(rhs->rhs, depth + 1u);
+      const CExpr* f = unwrap_cast(rhs->third, depth + 1u);
+      const auto is_literal_bit = [](const CExpr* e) {
+        return e && e->kind == CEXPR_CONST_INT && e->int_val <= 1ULL;
+      };
+      if (is_literal_bit(t) && is_literal_bit(f)) {
+        emit_ch('(');
+        emit_type(dst);
+        emit_ch(')');
+        emit_uintptr_cast_prefix();
+        emit_child_expr(rhs, true, depth);
+        return;
+      }
+    }
     const CType src = printed_type(rhs);
     if (assignment_needs_x0_cast_with_src(dst, src, rhs)) {
       // Avoid redundant double casts such as `(uint64_t)((uint32_t*)sub_A())`,
@@ -1808,14 +1869,20 @@ class CPrinter {
         for (uint32_t i = 0u; opts_.emit_decls_at_top && func.locals && i < func.local_count; ++i) {
           collect_call_extern_expr(set, cast_guard, stack, func, func.locals[i].init, 0u, true);
         }
-        collect_call_extern_stmt(set, cast_guard, stack, func, func.body, 0u, true);
+        for_each_printed_body_stmt(func.body, [&](const CStmt* stmt, bool) {
+          collect_call_extern_stmt(set, cast_guard, stack, func, stmt, 0u, true);
+          return !set.incomplete && !set.worklist_oom;
+        });
       }
       {
         ExprVisitGuard direct_guard;
         for (uint32_t i = 0u; opts_.emit_decls_at_top && func.locals && i < func.local_count; ++i) {
           collect_call_extern_expr(set, direct_guard, stack, func, func.locals[i].init, 0u, false);
         }
-        collect_call_extern_stmt(set, direct_guard, stack, func, func.body, 0u, false);
+        for_each_printed_body_stmt(func.body, [&](const CStmt* stmt, bool) {
+          collect_call_extern_stmt(set, direct_guard, stack, func, stmt, 0u, false);
+          return !set.incomplete && !set.worklist_oom;
+        });
       }
     }
     if (set.worklist_oom) { oom_ = true; return; }
@@ -2715,14 +2782,10 @@ class CPrinter {
   }
 
   void emit_block_body(const CStmt* body, uint32_t indent, uint32_t depth) {
-    if (!body) return;
-    if (body->kind == CSTMT_BLOCK) {
-      for (uint32_t i = 0u; i < body->stmt_count; ++i) {
-        emit_stmt(body->stmts[i], indent, depth + 1u, i + 1u == body->stmt_count);
-      }
-    } else {
-      emit_stmt(body, indent, depth + 1u, true);
-    }
+    for_each_printed_body_stmt(body, [&](const CStmt* stmt, bool last) {
+      emit_stmt(stmt, indent, depth + 1u, last);
+      return !oom_ && !truncated_;
+    });
   }
 
   void emit_for_init(const CStmt* init, uint32_t depth) {

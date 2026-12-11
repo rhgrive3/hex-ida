@@ -7,6 +7,11 @@
 #include "../src/decompiler/ir/c_printer.hpp"
 #include "../src/decompiler/ir/ir_structurer.hpp"
 
+// Exercise the diagnostic oracle separately from the production implementation.
+#define structure_cfg structure_cfg_reference_for_test
+#include "../../tools/decompiler/quality/reference-cfg-structurer.cpp"
+#undef structure_cfg
+
 using namespace hex::decompiler::ir;
 
 static bool contains(const char* haystack, const char* needle) {
@@ -202,6 +207,51 @@ static void test_for_loop_recovery() {
   assert(contains(pr.text, "sum += i;\n"));
 }
 
+static void test_for_recovery_preserves_deep_continue(bool has_continue, bool labeled) {
+  static uint8_t buf[512 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  CExpr* i = b.make_var("i", CType::i(32u));
+  CExpr* n = b.make_var("n", CType::i(32u));
+  CExpr* cond = b.make_compare(CCMP_LT, i, n);
+  CStmt* init = b.make_assign(i, b.make_const_int(0ULL));
+  CStmt* step = b.make_assign(i, b.make_const_int(1ULL), CASSIGN_ADD);
+  CStmt* nested = has_continue ? b.make_continue() : b.make_expr_stmt(n);
+  if (labeled) {
+    CStmt* label = b.make_label("inner_label");
+    assert(label);
+    label->body = nested;
+    nested = label;
+  } else {
+    // 24 printed ifs plus their body wrappers exceed the old AST depth
+    // bound, but remain comfortably inside the C printer's depth budget.
+    for (uint32_t depth = 0u; depth < 24u; ++depth) {
+      CStmt* body = b.make_block(&nested, 1u);
+      nested = b.make_if(n, body);
+      assert(nested && body);
+    }
+  }
+  CStmt* body_stmts[] = {nested, step};
+  StructurerBlock blocks[4]{};
+  blocks[0] = {0u, 0x4000ULL, 0x4008ULL, &init, 1u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+  blocks[1] = {1u, 0x4010ULL, 0x4010ULL, nullptr, 0u, TERM_COND_FLAG, cond, nullptr, 2, 3, nullptr, 0u, -1};
+  blocks[2] = {2u, 0x4020ULL, 0x4028ULL, body_stmts, 2u, TERM_BR, nullptr, nullptr, 1, -1, nullptr, 0u, -1};
+  blocks[3] = {3u, 0x4030ULL, 0x4034ULL, nullptr, 0u, TERM_RET, nullptr, i, -1, -1, nullptr, 0u, -1};
+  const auto sr = structure_cfg(b, {blocks, 4u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto);
+  const auto pr = print_c_stmt(arena, sr.root_block);
+  assert(pr.ok && !pr.truncated);
+  if (has_continue) {
+    assert(sr.num_for == 0u && sr.num_while == 1u);
+    assert(contains(pr.text, "continue;"));
+    assert(contains(pr.text, "i += 1;"));
+  } else {
+    assert(sr.num_for == 1u && sr.num_while == 0u);
+    assert(contains(pr.text, "for (i = 0; i < n; i += 1)"));
+  }
+}
+
 static void test_switch_case_default() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -241,6 +291,62 @@ static void test_switch_case_default() {
   assert(contains(pr.text, "case 2:\n"));
   assert(contains(pr.text, "default:\n"));
   assert(contains(pr.text, "break;\n"));
+}
+
+static void test_reference_switch_transfers() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  CExpr* key = b.make_var("key", CType::i(32u));
+  StructurerSwitchTarget targets[] = {{-1, 1}, {2, 1}, {7, 2}};
+  StructurerBlock blocks[] = {
+      {0u, 0x1000u, 0x1004u, nullptr, 0u, TERM_SWITCH, key, nullptr, -1, -1, targets, 3u, 3},
+      {1u, 0x1010u, 0x1014u, nullptr, 0u, TERM_RET, nullptr, b.make_const_int(11u), -1, -1},
+      {2u, 0x1020u, 0x1024u, nullptr, 0u, TERM_RET, nullptr, b.make_const_int(22u), -1, -1},
+      {3u, 0x1030u, 0x1034u, nullptr, 0u, TERM_RET, nullptr, b.make_const_int(33u), -1, -1},
+  };
+  const auto result = structure_cfg_reference_for_test(b, {blocks, 4u, 0u}, {});
+  assert(result.ok && result.root_block->stmt_count == 8u);
+  const CStmt* sw = result.root_block->stmts[1];
+  assert(sw->kind == CSTMT_SWITCH && sw->cond == key && sw->case_count == 4u);
+  const int64_t expected[] = {-1, 2, 7};
+  const char* labels[] = {"L_1", "L_1", "L_2", "L_3"};
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    const auto& c = sw->cases[i];
+    assert(c.is_default == (i == 3u));
+    assert(c.value_count == (i == 3u ? 0u : 1u));
+    if (i < 3u) assert(c.values[0] == expected[i]);
+    assert(c.body && c.body->kind == CSTMT_GOTO && c.body->text == hex::StringView(labels[i], 3u));
+  }
+  const auto printed = print_c_stmt(arena, result.root_block);
+  assert(printed.ok && contains(printed.text, "default:") && contains(printed.text, "goto L_3;"));
+  targets[0].target_block = 4;
+  assert(!structure_cfg_reference_for_test(b, {blocks, 4u, 0u}, {}).ok);
+  targets[0].target_block = 1;
+  blocks[0].switch_default = -1;
+  // Model an explicit predecessor guard; out-of-range values return before
+  // the table. The unreachable default must not fall into another label.
+  StructurerBlock guarded[5]{};
+  for (uint32_t i = 0u; i < 4u; ++i) guarded[i] = blocks[i];
+  CExpr* condition = b.make_compare(CCMP_GT, key, b.make_const_int(7u, CType::i(32u), true), 0x0ffcu, 4u);
+  guarded[4] = {4u, 0x0ff8u, 0x0ffcu, nullptr, 0u, TERM_COND_FLAG, condition, nullptr, 3, 0};
+  const auto no_default = structure_cfg_reference_for_test(b, {guarded, 5u, 4u}, {});
+  assert(no_default.ok);
+  const CStmt* table = nullptr;
+  for (uint32_t i = 0u; i < no_default.root_block->stmt_count; ++i) {
+    const CStmt* s = no_default.root_block->stmts[i];
+    if (s->kind == CSTMT_SWITCH) table = s;
+  }
+  assert(table && table->case_count == 4u);
+  const auto& unreachable = table->cases[3];
+  assert(unreachable.is_default && unreachable.body && unreachable.body->kind == CSTMT_EXPR);
+  assert(unreachable.body->expr && unreachable.body->expr->kind == CEXPR_CALL &&
+         unreachable.body->expr->text == "__builtin_trap");
+  guarded[0].switch_default = -2;
+  assert(!structure_cfg_reference_for_test(b, {guarded, 5u, 4u}, {}).ok);
+  guarded[0].switch_default = 5;
+  assert(!structure_cfg_reference_for_test(b, {guarded, 5u, 4u}, {}).ok);
 }
 
 static void test_switch_merge_inside_while_inf(bool merge_exits_loop) {
@@ -680,7 +786,12 @@ int main() {
   test_while_with_break_and_continue();
   test_do_while_loop();
   test_for_loop_recovery();
+  test_for_recovery_preserves_deep_continue(true, false);
+  test_for_recovery_preserves_deep_continue(false, false);
+  test_for_recovery_preserves_deep_continue(true, true);
+  test_for_recovery_preserves_deep_continue(false, true);
   test_switch_case_default();
+  test_reference_switch_transfers();
   test_switch_merge_inside_while_inf(true);
   test_switch_merge_inside_while_inf(false);
   test_switch_header_merge_preserves_following_computations(false);
