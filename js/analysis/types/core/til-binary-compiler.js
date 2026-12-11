@@ -144,6 +144,9 @@ export function compileTil1(ir) {
     fnMap.set(f.name, f);
   }
   const uniqueFunctions = Array.from(fnMap.values());
+  if (uniqueFunctions.length > 65535) {
+    throw new Error(`compileTil1: function count (${uniqueFunctions.length}) exceeds 65535`);
+  }
 
   const selMap = new Map();
   for (const s of selectors) {
@@ -151,6 +154,9 @@ export function compileTil1(ir) {
     selMap.set(s.name, s);
   }
   const uniqueSelectors = Array.from(selMap.values());
+  if (uniqueSelectors.length > 65535) {
+    throw new Error(`compileTil1: selector count (${uniqueSelectors.length}) exceeds 65535`);
+  }
 
   const existingLayoutTids = new Set(structLayouts.map((l) => (l?.tid ?? 0) & 0xFFFF));
   const synthesizedLayouts = [];
@@ -701,6 +707,7 @@ export class Til1View {
 
     this.typesByTid = new Map();
     this.typesByName = new Map();
+    this.ambiguousTypeNames = new Set();
     this._indexTypes();
   }
 
@@ -792,7 +799,17 @@ export class Til1View {
       if (tid !== TIL_TYPE_INVALID) {
         this.typesByTid.set(tid, desc);
       }
-      if (name) this.typesByName.set(name, desc);
+      if (name && !this.ambiguousTypeNames.has(name)) {
+        const existing = this.typesByName.get(name);
+        if (existing && existing.localTid !== localTid) {
+          // A bare name cannot select one of two distinct type identities.
+          // Keep both numeric IDs resolvable without choosing the last entry.
+          this.typesByName.delete(name);
+          this.ambiguousTypeNames.add(name);
+        } else {
+          this.typesByName.set(name, desc);
+        }
+      }
     }
   }
 
@@ -917,6 +934,10 @@ export class Til1View {
 
   getTypeByName(name) {
     return this.typesByName.get(name) || null;
+  }
+
+  isTypeNameAmbiguous(name) {
+    return this.ambiguousTypeNames.has(name);
   }
 
   parseExtChunk() {
