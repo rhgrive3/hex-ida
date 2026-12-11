@@ -3048,7 +3048,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       const firstSignature=contextDefs.length?signature(contextDefs[0].def):'';
       const uncertain=byContext.size>1&&[...byContext.keys()].some(Boolean)&&contextDefs.some((e)=>e.def.layoutUnknown||signature(e.def)!==firstSignature);
       const repEntry=group[group.length-1];
-      const rep={id:compositeReps.length,kind:repEntry.def.kind,name:repEntry.def.name,unitId,def:repEntry.def,defs:group.map((e)=>e.def),uncertain,fingerprint:undefined};
+      const rep={id:compositeReps.length,kind:repEntry.def.kind,name:repEntry.def.name,unitId,def:repEntry.def,defs:group.map((e)=>e.def),conditionalDefs:byContext.size>1&&[...byContext.keys()].some(Boolean)?contextDefs.map(e=>e.def):[],uncertain,fingerprint:undefined};
       reps.push(rep);compositeReps.push(rep);
     }
     compositeRepsByKey.set(key,reps);
@@ -3076,7 +3076,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   const compositeFingerprintActive=new Set();
   const describeCompositeBinding=(binding,ref)=>{
     if(!binding)return [['none',ref?.kind||null,ref?.name||null,ref?.ptrDepth||0,ref?.arrayLen??null,ref?.isFuncPtr?1:0,ref?.isConst?1:0],false];
-    if(binding.uncertain)return [['uncertain',binding.ptrDelta||0,binding.noVisible?1:0],false];
+    if(binding.uncertain)return [['uncertain',binding.ptrDelta||0,binding.arrayLen??null,binding.noVisible?1:0],false];
     const parts=[binding.kind,binding.baseKind||null,binding.ptrDelta||0,binding.arrayLen||1,ref?.arrayLen??null,binding.isConst?1:0];
     let hasPlaceholder=false;
     if(binding.kind==='primitive')parts.push(primitiveSynonyms.get(binding.name)??binding.name);
@@ -3373,11 +3373,28 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
       const effectivePtrDelta=(c)=>ref.isFuncPtr?Math.max(1,ptr||0):ptr+(c.sub.ptrDelta||0);
       if (candidates.some((c)=>c.sub.uncertain)) {
-        if (candidates.some((c)=>!c.sub.uncertain)) return {uncertain:true,ptrDelta:ptr};
-        const depths=new Set(candidates.map(effectivePtrDelta));
-        return depths.size<=1
-          ? {uncertain:true,ptrDelta:[...depths][0]??ptr,noVisible:candidates.some((c)=>!!c.sub.noVisible)}
-          : {uncertain:true,ptrDelta:ptr};
+        // #10046: typedef int A[sizeof(int)]; typedef A *P[2];
+        // struct S { P pair; char next; }; next must be at 16 on LP64.
+        // The unknown pointee array extent cannot affect the outer pointer
+        // array. Prove its shape across every candidate, including chains
+        // truncated by the resolver depth bound; never guess one element.
+        // Regression: tests/issue-9993-conditional-types.test.mjs.
+        const shapes=candidates.map(c=>{
+          const depth=effectivePtrDelta(c);
+          if(ptr>0||ref.isFuncPtr)return {depth,arrayLen:1};
+          const target=c.bind.type;
+          const outer=target.arrayLen??1;
+          const inner=c.sub.arrayLen??((target.ptrDepth>0||target.isFuncPtr||!c.sub.uncertain)?1:null);
+          const arrayLen=outer*inner;
+          return depth>0&&Number.isSafeInteger(outer)&&outer>0&&
+            Number.isSafeInteger(inner)&&inner>0&&Number.isSafeInteger(arrayLen)
+            ?{depth,arrayLen}:null;
+        });
+        const first=shapes[0];
+        if(first&&shapes.every(s=>s&&s.depth===first.depth&&s.arrayLen===first.arrayLen)){
+          return {uncertain:true,ptrDelta:first.depth,arrayLen:first.arrayLen,noVisible:candidates.some(c=>!!c.sub.noVisible)};
+        }
+        return {uncertain:true,ptrDelta:ptr};
       }
       const semanticSignature=(c)=>{
         const {bind,sub}=c;
@@ -3487,7 +3504,30 @@ export function parseLocalTypesHeader(source, options = {}) {
   // bound field refs and computable layouts, and function refs resolved
   // afterwards can fingerprint candidate reps through bound fields.
   for (const rep of compositeReps) {
-    for (const field of (rep.def.fields||[])) visitRefForBinding(field.type,scopeIdForLine(field.line||0),new Set(),true);
+    for (const def of rep.defs) {
+      for (const field of (def.fields||[])) visitRefForBinding(field.type,scopeIdForLine(field.line||0),new Set(),true);
+    }
+  }
+  // #10046: conditional definitions with identical field spellings can
+  // resolve to different types (typedef int T vs typedef long long T;
+  // struct S { T a; } in both arms). A shared tag cannot publish either
+  // by-value layout or signature unless its declaration-scope semantic
+  // fingerprints agree. Keep the tag usable through pointers.
+  // Regression: tests/issue-9993-conditional-types.test.mjs.
+  let changedConditionalRep=false;
+  for(const rep of compositeReps){
+    if(rep.uncertain||rep.conditionalDefs.length<2)continue;
+    const identities=new Set(rep.conditionalDefs.map(def=>fingerprintCompositeDef(def).part));
+    if(identities.size>1){
+      rep.uncertain=true;
+      for(const def of rep.defs){def.layoutUnknown=true;def.layoutState='partial';}
+      diagnostics.push({line:rep.def.fields?.[0]?.line||0,message:`Conflicting resolved conditional definitions for ${rep.name}`});
+      changedConditionalRep=true;
+    }
+  }
+  if(changedConditionalRep){
+    compositeFingerprintCache.clear();
+    for(const rep of compositeReps)rep.fingerprint=undefined;
   }
   for (const fn of functions) {
     const unitId=scopeIdForLine(fn.line||0);
@@ -4085,8 +4125,8 @@ export function compileParsedHeaderToIr(parsed, {
     if ((typeRef.ptrDepth || 0) > 0 || typeRef.isFuncPtr) return scaleArr(ptrBits);
     if(byValueUncertain(typeRef))return 0;
     const binding=parsed.refBindings?.get?.(typeRef);
+    if (binding?.ptrDelta>0) return ptrBits*(binding.arrayLen||1)*(typeRef.arrayLen||1);
     if (binding&&!binding.uncertain&&!typeRef.isFuncPtr) {
-      if (binding.ptrDelta>0) return ptrBits*(binding.arrayLen||1)*(typeRef.arrayLen||1);
       const scale=(binding.arrayLen||1)*(typeRef.arrayLen||1);
       if (binding.kind==='enum') return (binding.rep.def.size||4)*8*scale;
       if (binding.kind==='struct') return ((binding.def?.size??parsed.structs.get(binding.name)?.size??0)*8)*scale;
