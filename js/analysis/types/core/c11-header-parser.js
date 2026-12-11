@@ -2455,7 +2455,7 @@ export function parseLocalTypesHeader(source, options = {}) {
           const expr = collectExprUntil(new Set([']']));
           match(']');
           const {value:val, unknownMacro} = evaluateAt(expr);
-          arrayLayoutUnknown ||= unknownMacro;
+          arrayLayoutUnknown ||= unknownMacro || val === null || !Number.isSafeInteger(Number(val)) || Number(val) < 0;
           const dim = val !== null && Number(val) >= 0 ? Number(val) : 1;
           arrayLen = arrayLen === null ? dim : arrayLen * dim;
         }
@@ -2495,7 +2495,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         const expr = collectExprUntil(new Set([']']));
         match(']');
         const {value:val, unknownMacro} = evaluateAt(expr);
-        arrayLayoutUnknown ||= unknownMacro;
+        arrayLayoutUnknown ||= unknownMacro || val === null || !Number.isSafeInteger(Number(val)) || Number(val) < 0;
         const dim = val !== null && Number(val) >= 0 ? Number(val) : 1;
         arrayLen = arrayLen === null ? dim : arrayLen * dim;
       }
@@ -3101,7 +3101,7 @@ export function parseLocalTypesHeader(source, options = {}) {
     try{
       fields=(def.fields||[]).map((f)=>{
         let fieldBinding=refBindings.get(f.type);
-        if(!fieldBinding)fieldBinding=resolveRefBinding(f.type,compositeDefUnitId.get(def)??0,new Set());
+        if(!fieldBinding)fieldBinding=resolveRefBinding(f.type,compositeDefUnitId.get(def)??0,new Set(),false,true);
         const [described,placeholder]=describeCompositeBinding(fieldBinding,f.type);
         if(placeholder)hasPlaceholder=true;
         return [f.name,f.arrayLen??null,f.bitWidth??null,f.explicitAlign||0,f.alignUnknown?1:0,described];
@@ -3276,6 +3276,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   }
   const resolveRefBinding=(ref,fallbackUnitId=0,seen=new Set(),originKnown=false,conditionScoped=false)=>{
     if (!ref||seen.has(ref)) return null;
+    if (seen.size >= maxDepth) return {uncertain:true,ptrDelta:ref.ptrDepth||0};
     seen.add(ref);
     const hasProvenance=refUnitIds.has(ref);
     const origin=hasProvenance?refUnitIds.get(ref):fallbackUnitId;
@@ -3343,7 +3344,18 @@ export function parseLocalTypesHeader(source, options = {}) {
       // through this same direct/non-direct distinction at each link.
       // Regression: tests/issue-9993-review-semantic-regressions.test.mjs
       // CHCvj/CHCvp tests below (#9993-typedef-semantic, #9993-direct-funcptr-depth).
-      const candidates=binds.map((bind)=>({
+      // Identical simple declarations in the same unit and conditional
+      // context have the same resolution inputs. Keep complex callable
+      // descriptors distinct, as their parameter provenance may differ.
+      const distinct=new Set();
+      const uniqueBinds=binds.filter(bind=>{
+        const q=bind.type;
+        if (!q || !['named','primitive'].includes(q.kind) || q.isFuncPtr || q.funcParams) return true;
+        const key=JSON.stringify([bind.unitId,bind.context,refUnitIds.get(q),refContexts.get(q),q]);
+        if(distinct.has(key))return false;
+        distinct.add(key);return true;
+      });
+      const candidates=uniqueBinds.map((bind)=>({
         bind,
         sub:resolveRefBinding(bind.type,bind.unitId,new Set(seen),knownOrigin,conditionScoped),
       }));
@@ -3475,7 +3487,7 @@ export function parseLocalTypesHeader(source, options = {}) {
   // bound field refs and computable layouts, and function refs resolved
   // afterwards can fingerprint candidate reps through bound fields.
   for (const rep of compositeReps) {
-    for (const field of (rep.def.fields||[])) visitRefForBinding(field.type,scopeIdForLine(field.line||0));
+    for (const field of (rep.def.fields||[])) visitRefForBinding(field.type,scopeIdForLine(field.line||0),new Set(),true);
   }
   for (const fn of functions) {
     const unitId=scopeIdForLine(fn.line||0);

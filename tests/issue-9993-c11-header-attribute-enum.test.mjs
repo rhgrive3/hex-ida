@@ -748,3 +748,25 @@ test('#10046: SDK enum survives unused conditional forward redeclaration', async
  assert.ok(pack.types.some(x=>x.name==='E'&&x.bits===8));
  assert.ok(pack.functions.some(x=>x.name==='get'));
 });
+
+test('#10046: duplicate alias chain retains final primitive',()=>{
+ const src=['typedef int T0;',...Array.from({length:30},(_,i)=>'typedef T'+i+' T'+(i+1)+'; typedef T'+i+' T'+(i+1)+';'),'T30 get(void);'].join('\n');
+ const ir=compileParsedHeaderToIr(parseLocalTypesHeader(src));
+ assert.ok(ir.functions.some(f=>f.name==='get'));
+});
+test('#10046: deep alias chain returns a bounded analysis',()=>{
+ const src=['typedef int T0;',...Array.from({length:200},(_,i)=>'typedef T'+i+' T'+(i+1)+';'),'T200 get(void);'].join('\n');
+ const parsed=parseLocalTypesHeader(src);
+ assert.ok(parsed);
+ assert.equal(compileParsedHeaderToIr(parsed).functions.some(f=>f.name==='get'),false);
+});
+test('#10046: conditional field aliases retain their own declaration widths',()=>{
+ const src='#include <external.h>\n#ifdef X\ntypedef long T; struct Wide { T x; }; struct Wide wide(void);\n#else\ntypedef char T; struct Narrow { T x; }; struct Narrow narrow(void);\n#endif';
+ const p=parseLocalTypesHeader(src,{target:'x86_64-linux-gnu'});
+ assert.equal(p.structs.get('Wide').size,8);assert.equal(p.structs.get('Narrow').size,1);
+});
+test('#10046: unknown array extents cannot publish a fabricated size',()=>{
+ const p=parseLocalTypesHeader('struct S { char bytes[sizeof(int)]; char next; }; struct P { char (*items[sizeof(int)])(void); }; void f(char x[sizeof(int)]);');
+ assert.equal(p.structs.get('S').layoutState,'partial');assert.equal(p.structs.get('P').layoutState,'partial');
+ assert.ok(compileParsedHeaderToIr(p).functions.some(f=>f.name==='f'));
+});
