@@ -565,10 +565,20 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
     }
     // A member count in top-level options is not a prototype member hint.
     // Cover both input/default placement and contrast the prototype cases above.
-    for (const key of ['memberCount','count','returnElementBits','hfaCount','hvaCount']) {
+    for (const [key,value] of [
+      ...['memberCount','count','returnElementBits','hfaCount','hvaCount','elementBits','memberBits']
+        .flatMap(key => [0,64,3].map(value => [key,value])),
+      ['members',[]], ['fields',[]], ['elements',[]],
+      ['layout',{bits:64,bytes:8,members:[]}],
+      ['returnAggregate',{bits:64,bytes:8,members:[]}],
+      ['bytes',8], ['sizeBytes',8], ['alignment',4],
+      ['hfa',false], ['hva',true], ['aggregate',true],
+      ['indirectResult',true],
+    ]) {
       for (const [input, opts] of [
-        [{}, { returnType:'double _Complex', returnBits:128, [key]:0 }],
-        [{ returnType:'double _Complex', returnBits:128, [key]:0 }, {}],
+        [{}, { returnType:'double _Complex', returnBits:128, [key]:value }],
+        [{ returnType:'double _Complex', returnBits:128, [key]:value }, {}],
+        [{ [key]:value }, { returnType:'double _Complex', returnBits:128 }],
       ]) {
         const vec = { id:'function-return-top-level-member-hint', operation:'classifyFunctionReturn', input, opts };
         const js = executeJsClassifier(suite.plugin, vec);

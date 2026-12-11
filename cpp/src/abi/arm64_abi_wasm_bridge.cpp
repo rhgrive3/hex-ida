@@ -1996,24 +1996,37 @@ uint32_t hex_classify_arm64_abi_vector(
         if (overwrite || !g_ws.proto.swift_async) g_ws.proto.swift_async = rv;
       }
     };
-    if (opts >= 0 && fp < 0) {
-      g_ws.proto.ret = parse_type_desc(opts, true);
-    } else if (opts >= 0) {
-      apply_top_ret(opts, false);
+    // #10047: for ordinary AAPCS64/Darwin function returns, only an
+    // actual selected prototype supplies layout/member evidence. Top-level
+    // scalar options are NOT a synthetic prototype. In particular, parsing
+    // them as a TypeDesc leaked member counts, widths, layout and padding
+    // into the complex-return path. Swift has a distinct top-level
+    // aggregate-return extension, so retain its existing parsing path.
+    const bool swift_top_aggregate =
+        fp < 0 && variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+    if (opts >= 0) {
+      if (swift_top_aggregate) g_ws.proto.ret = parse_type_desc(opts, true);
+      else apply_top_ret(opts, false);
     }
     if (inp >= 0) {
-      if (fp < 0 && opts < 0) {
+      if (swift_top_aggregate && opts < 0) {
         g_ws.proto.ret = parse_type_desc(inp, true);
       } else {
         apply_top_ret(inp, true);
       }
     }
-    // #10047: member hints on top-level function-return options are not
-    // prototype evidence (JS uses only the selected prototype). For example,
-    // double _Complex/128 with opts.memberCount=0 must return v0/v1.
-    // Explicit function and call prototypes retain presence checks.
-    // Regression: arm64-abi-wasm-js-conformance.test.mjs.
-    if (fp < 0) g_ws.proto.ret.complex_return_member_metadata_present = false;
+    if (fp < 0) {
+      g_ws.proto.ret.complex_return_member_metadata_present = false;
+      if (!swift_top_aggregate) {
+        bool flag = false;
+        const int32_t ptr_owner = obj_get(inp, "pointer") >= 0 ? inp : opts;
+        const int32_t is_ptr_owner = obj_get(inp, "isPointer") >= 0 ? inp : opts;
+        if ((get_bool(ptr_owner, "pointer", flag) && flag) ||
+            (get_bool(is_ptr_owner, "isPointer", flag) && flag)) {
+          g_ws.proto.ret.is_pointer = TriBool::TRUE_VAL;
+        }
+      }
+    }
     // #10047: top-level double/64 in opts must outrank a selected
     // prototype returning int64_t, even when input masks functionPrototype
     // with null. Input keys mask opts before the prototype fallback, just
