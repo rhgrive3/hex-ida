@@ -110,7 +110,7 @@ test('#5773: aggregate publication requires the entire field list', () => {
     const parsed = parseTpiStream(tpi(fieldlistRecord(member, tail)));
     assert.equal(parsed.types.get(0x1000).members.length, 1, 'the known prefix remains available to the parser');
     parsed.types.set(0x1001, {
-      kind: 'aggregate', name: 'Example', sizeBytes: 8,
+      kind: 'aggregate', name: 'Example', sizeBytes: 8, memberCount: 1,
       fieldList: 0x1000, forwardReference: false,
     });
     const aggregates = provider.aggregates({ parsed: { tpi: parsed } });
@@ -130,9 +130,17 @@ test('#5773: a trailing byte must be consumed as padding, not an unfinished chil
     assert.equal(fields.complete, complete, 'completion requires consuming the final byte');
     assert.equal(parsed.complete, complete);
     parsed.types.set(0x1001, {
-      kind: 'aggregate', name: 'Example', sizeBytes: 8,
+      kind: 'aggregate', name: 'Example', sizeBytes: 8, memberCount: 1,
       fieldList: 0x1000, forwardReference: false,
     });
     assert.equal(provider.aggregates({ parsed: { tpi: parsed } }).length, complete ? 1 : 0);
   }
+});
+
+test('#10044: a padding byte at an aligned field boundary is invalid', () => {
+  const member = [0x0d, 0x15, 0, 0, 0x74, 0, 0, 0, 0, 0, 0x66, 0];
+  const parsed = parseTpiStream(tpi(fieldlistRecord(member, [0xf1])));
+  assert.equal(parsed.types.get(0x1000).members.length, 1);
+  assert.equal(parsed.types.get(0x1000).complete, false);
+  assert.equal(parsed.complete, false);
 });

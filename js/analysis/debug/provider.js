@@ -47,6 +47,7 @@ const KIND_SET = new Set(DEBUG_RECORD_KINDS);
 export const DEBUG_DEFAULT_PAGE_SIZE = 512;
 export const DEBUG_DEFAULT_BUDGET = Object.freeze({
   maxBytesScanned: 64 * 1024 * 1024,
+  maxDecompressedBytes: 64 * 1024 * 1024,
   maxRecords: 200000,
   maxDepth: 64,
   // PDB type names are materialized after parsing, so byte/record/depth
@@ -72,6 +73,7 @@ export function resolveDebugBudget(budget) {
     ?? DEBUG_DEFAULT_BUDGET.maxTypeOutputChars;
   return Object.freeze({
     maxBytesScanned: bounded(source.maxBytesScanned) ?? DEBUG_DEFAULT_BUDGET.maxBytesScanned,
+    maxDecompressedBytes: Math.min(bounded(source.maxDecompressedBytes) ?? DEBUG_DEFAULT_BUDGET.maxDecompressedBytes, DEBUG_DEFAULT_BUDGET.maxDecompressedBytes),
     maxRecords: bounded(source.maxRecords) ?? DEBUG_DEFAULT_BUDGET.maxRecords,
     maxDepth: bounded(source.maxDepth) ?? DEBUG_DEFAULT_BUDGET.maxDepth,
     maxTypeWork: typeWork,
@@ -168,7 +170,7 @@ export function createDebugIdentity(input = {}) {
   if (verdict === 'matched-authoritative' && identity.expected !== identity.observed) {
     fail('debug-identity-authoritative-requires-equal-identities');
   }
-  if (identity.method === 'filename') fail('debug-identity-filename-is-not-authority');
+  if (identity.method.trim().toLowerCase() === 'filename') fail('debug-identity-filename-is-not-authority');
   identity.digest = stableDigest({
     verdict: identity.verdict,
     providerId: identity.providerId,
