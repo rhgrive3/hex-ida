@@ -2223,6 +2223,16 @@ static void test_swift_passthrough_arg_with_other_bank_result() {
       // Emits best-effort C while recording loss_flags on ret_abi_ambiguous.
       CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     }
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result recompile{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &recompile) == c.want);
+    if (c.want == HEX_ERR_UNSUPPORTED) {
+      CHECK(recompile.failed_stage == IRV2_VALIDATE);
+      CHECK(!recompile.validate.ok);
+      CHECK((recompile.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    }
   }
 }
 

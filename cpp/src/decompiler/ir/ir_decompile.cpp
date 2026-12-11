@@ -730,10 +730,17 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return out->status;
   }
 
-  // IDA-style practical coverage: when return register bank is ambiguous
-  // between GP and FP without a prototype, emit best-effort C and record
-  // HEX_DECOMP_LOSS_UNSUPPORTED_INSN in out->loss_flags rather than discarding
-  // the entire function with HEX_ERR_UNSUPPORTED.
+  // #10016: Swift `ldr d0, [x1]; ret` can forward x0 as the first result
+  // and return d0 as the second. This SSA result cannot represent both.
+  // Regression: test_swift_passthrough_arg_with_other_bank_result.
+  if (fn.ret_abi_ambiguous && in.output_intent == IrV2OutputIntent::Recompile) {
+    out->status = HEX_ERR_UNSUPPORTED;
+    out->failed_stage = IRV2_VALIDATE;
+    out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+    out->validate.ok = false;
+    out->validate.unhandled_op_count = 1u;
+    return out->status;
+  }
 
   // Scalar FP rounding is lowered to libm calls, but return inference does not
   // yet pick an FP return when x0 also holds a constant used as an FP operand.
@@ -1433,6 +1440,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.emit_unk_extern_decls = in.emit_unk_extern_decls;
   backend_cfg.printer.emit_g_extern_decls = in.emit_unk_extern_decls;
   backend_cfg.printer.strict_int_to_ptr = in.output_intent == IrV2OutputIntent::Recompile;
+  backend_cfg.reject_unknown_call_argument_holes = in.output_intent == IrV2OutputIntent::Recompile;
   if (in.word_count > 512u || fn.num_insts > 1024u) {
     backend_cfg.printer.max_text_bytes =
         (fn.num_insts > 8192u || in.word_count > 1024u) ? (1536u * 1024u) : (1024u * 1024u);

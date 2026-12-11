@@ -575,10 +575,11 @@ struct LoweringCtx {
   const SsaCallAbiTable* call_abi = nullptr;
   uint32_t* partial_call_count = nullptr;
   uint32_t* guessed_call_count = nullptr;
+  bool reject_unknown_call_argument_holes = false;
   // Fail-closed validation counters (see IrCBackendResult validate counters).
   uint32_t* unhandled_op_count = nullptr;     // IR op with no C lowering
   uint32_t* undeclared_ref_count = nullptr;   // reference to a variable that has no declaration
-  uint32_t* unknown_arg_count = nullptr;      // call argument printed as "?"
+  uint32_t* unknown_arg_count = nullptr;      // call argument without a known value
   uint64_t self_addr = 0u;
   bool self_addr_known = false;
   CType self_ret_type{};
@@ -1819,6 +1820,10 @@ struct LoweringCtx {
             // compilable placeholder (GP: 0ULL, FP: 0.0 / 0.0f) so AAPCS64
             // register assignment for later valid args is preserved, and record
             // HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS via guessed_call_count.
+            // #10016: x1 may still be observed in [0x55, ?, 0x77, 0x88].
+            // The zero is useful for display but never a valid recompile value.
+            // Regression: test_unprototyped_args_preserve_aligned_register_hole.
+            if (reject_unknown_call_argument_holes && unknown_arg_count) ++*unknown_arg_count;
             arg_src[argc] = kNoVal;
             arg_buf[argc++] = has_later_gp
                 ? builder->make_const_int(0ULL, CType::u(64u), false, false, ins.pc, ins.block)
@@ -6658,6 +6663,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.call_abi = input.call_abi;
   lctx.partial_call_count = &res.partial_call_count;
   lctx.guessed_call_count = &res.guessed_call_count;
+  lctx.reject_unknown_call_argument_holes = config.reject_unknown_call_argument_holes;
   lctx.unhandled_op_count = &res.unhandled_op_count;
   lctx.undeclared_ref_count = &res.undeclared_ref_count;
   lctx.unknown_arg_count = &res.unknown_arg_count;

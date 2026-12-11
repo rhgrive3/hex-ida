@@ -84,6 +84,9 @@ struct IrCBackendConfig {
   // When false (default), lowered ObjC message sends render as `[recv sel:arg]`.
   // When true, they render as C calls `objc_msgSend(recv, "sel:", arg)`.
   bool objc_c_syntax = false;
+
+  // C meant for recompilation requires a known value for every retained slot.
+  bool reject_unknown_call_argument_holes = false;
 };
 
 struct IrCBackendResult {

@@ -728,7 +728,8 @@ static void test_variadic_proto_binding_and_call_args() {
 }
 
 static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const char* name,
-                                  HexStatus expected = HEX_OK) {
+                                  HexStatus expected = HEX_OK,
+                                  IrV2OutputIntent intent = IrV2OutputIntent::Display) {
   hex::Arena out_arena, scratch_arena;
   out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
   scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
@@ -739,6 +740,7 @@ static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const ch
   in.name = name;
   in.name_len = static_cast<uint32_t>(std::strlen(name));
   in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.output_intent = intent;
   IrV2Result res{};
   const HexStatus actual = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
   if (actual != expected) {
@@ -789,6 +791,10 @@ static void test_unprototyped_args_preserve_aligned_register_hole() {
           str_contains(res.text, res.text_len, "0x55, 0ULL, 0x77, 0x88") ||
           str_contains(res.text, res.text_len, "85, 0, 119, 136") ||
           str_contains(res.text, res.text_len, "0x55, 0, 0x77, 0x88"));
+    const auto recompile = decompile_words(prog, 6u, "aligned_hole_caller",
+                                          HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+    CHECK(recompile.failed_stage == IRV2_VALIDATE);
+    CHECK(recompile.validate.unknown_arg_count > 0u);
   }
   // Consecutive internal GP holes (x1, x2 clobbered; x0=0x55, x3=0x88):
   {
