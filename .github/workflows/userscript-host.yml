@@ -142,7 +142,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
-      image: mcr.microsoft.com/playwright:v1.65.1-noble
+      image: mcr.microsoft.com/playwright:v1.65.2-noble
       options: --ipc=host
     steps:
       - uses: actions/checkout@v7
@@ -156,14 +156,14 @@ jobs:
       - run: npm ci
       - name: Build secure userscript runtime
         run: npm run userscript:build
-      # package.json and package-lock.json pin playwright 1.65.1 exactly, so the
+      # package.json and package-lock.json pin playwright 1.65.2 exactly, so the
       # `npm ci` above already installed it. Verify the version; do not reinstall.
       - name: Verify matching Playwright package
         # Container steps default to sh (dash), which rejects `set -o pipefail`.
         shell: bash
         run: |
           set -euo pipefail
-          node -e "const v = JSON.parse(require('fs').readFileSync('node_modules/playwright/package.json', 'utf8')).version; if (v !== '1.65.1') { throw new Error('playwright ' + v + ' is not 1.65.1'); } console.log('playwright ' + v);"
+          node -e "const v = JSON.parse(require('fs').readFileSync('node_modules/playwright/package.json', 'utf8')).version; if (v !== '1.65.2') { throw new Error('playwright ' + v + ' is not 1.65.2'); } console.log('playwright ' + v);"
       - name: Verify pinned Chromium and WebKit image
         shell: bash
         run: |
