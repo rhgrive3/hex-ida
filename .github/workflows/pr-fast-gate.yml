@@ -309,7 +309,9 @@ jobs:
   cross-binary-dispatch:
     name: cross-binary accuracy dispatch
     needs: fast
-    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
+    # Evaluate even when a superseded metadata-lane `fast` job is cancelled so
+    # metadata bursts record `skipped` instead of poisoning admission with `cancelled`.
+    if: ${{ always() && needs.fast.result == 'success' && github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -338,6 +340,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           actual=$(timeout 30s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${HEAD_REF}" --jq '.object.sha')
@@ -345,7 +348,34 @@ jobs:
             echo "::error::PR head moved before accuracy dispatch (expected=$HEAD_SHA actual=$actual)"
             exit 1
           fi
+          dispatch_args=(-f ref="$HEAD_REF" -F 'inputs[pr_exact_head]=true')
+          has_pr_number=$(node -e '
+            const fs = require("node:fs");
+            const lines = fs.readFileSync(".github/workflows/cross-binary-accuracy.yml", "utf8").replace(/\r\n?/g, "\n").split("\n");
+            let state = 0, wdIndent = -1, inIndent = -1, keyIndent = -1, found = false;
+            for (const raw of lines) {
+              if (/^\s*(?:#.*)?$/.test(raw)) continue;
+              const indent = raw.match(/^ */)[0].length;
+              const body = raw.slice(indent);
+              if (state === 0) {
+                if (indent === 0 && /^(?:on|\x27on\x27|"on")\s*:/.test(body)) state = 1;
+              } else if (state === 1) {
+                if (indent === 0) break;
+                if (/^(?:workflow_dispatch|\x27workflow_dispatch\x27|"workflow_dispatch")\s*:/.test(body)) { state = 2; wdIndent = indent; }
+              } else if (state === 2) {
+                if (indent <= wdIndent) { if (indent === 0) break; state = 1; continue; }
+                if (/^(?:inputs|\x27inputs\x27|"inputs")\s*:/.test(body)) { state = 3; inIndent = indent; }
+              } else if (state === 3) {
+                if (indent <= inIndent) break;
+                if (keyIndent === -1) keyIndent = indent;
+                if (indent === keyIndent && /^(?:pr_number|\x27pr_number\x27|"pr_number")\s*:/.test(body)) { found = true; break; }
+              }
+            }
+            process.stdout.write(found ? "true" : "false");
+          ')
+          if [[ "$has_pr_number" == "true" ]]; then
+            dispatch_args+=(-f "inputs[pr_number]=$PR_NUMBER")
+          fi
           timeout 30s gh api --method POST \
             "repos/${GITHUB_REPOSITORY}/actions/workflows/cross-binary-accuracy.yml/dispatches" \
-            -f ref="$HEAD_REF" \
-            -F 'inputs[pr_exact_head]=true'
+            "${dispatch_args[@]}"
