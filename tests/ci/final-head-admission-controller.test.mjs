@@ -700,3 +700,36 @@ test('malformed PR detail fails closed on the locked SHA; absent event SHA does 
   await assert.rejects(runFinalHeadAdmissionController({ github: fake.github, context: ctx('workflow_run', { workflow_run: { pull_requests: [{ number: 42 }] } }), core: quietCore }), /pr-detail-malformed/);
   assert.equal(fake.published.length, 1);
 });
+
+test('PR exact-head accuracy runs reconcile admission on default branch without PR statuses:write', () => {
+  const accuracy = fs.readFileSync(new URL('../../.github/workflows/cross-binary-accuracy.yml', import.meta.url), 'utf8');
+  const fastGate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const notifyStart = accuracy.indexOf('\n  notify-final-head-admission:\n');
+  assert.notEqual(notifyStart, -1, 'missing notify-final-head-admission job');
+  const notify = accuracy.slice(notifyStart);
+  assert.match(accuracy, /^      pr_number:\n/m);
+  assert.match(notify, /name: Notify final-head admission/);
+  assert.match(notify, /needs: \[plan, prepare, measure, accuracy, wo3-lobo\]/);
+  assert.match(notify, /if: \$\{\{ always\(\) && github\.event_name == 'workflow_dispatch' && inputs\.pr_exact_head \}\}/);
+  assert.match(notify, /actions: write/);
+  assert.doesNotMatch(notify, /statuses:/);
+  assert.doesNotMatch(notify, /actions\/checkout/);
+  assert.match(notify, /actions\/workflows\/final-head-admission\.yml\/dispatches/);
+  assert.match(fastGate, /inputs\[pr_number\]=\$PR_NUMBER/);
+  // Notify job itself matches isAdmissionCheck so an in-flight notification
+  // cannot cause a false pending verdict during reconciliation.
+  const runs = [...greenChecks(), check('Notify final-head admission', { suite: 99, status: 'in_progress' })];
+  assert.equal(evaluate({ checkRuns: runs }).state, 'success');
+});
+
+test('cross-binary-dispatch evaluates always() && needs.fast.result == success so metadata cancellations skip', () => {
+  const fastGate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const start = fastGate.indexOf('\n  cross-binary-dispatch:\n');
+  assert.notEqual(start, -1, 'missing cross-binary-dispatch job');
+  const dispatch = fastGate.slice(start);
+  assert.match(dispatch, /needs: fast/);
+  assert.match(
+    dispatch,
+    /if: \$\{\{ always\(\) && needs\.fast\.result == 'success' && github\.event_name == 'pull_request' && !github\.event\.pull_request\.draft && !contains\(fromJSON\('\["labeled","unlabeled","edited"\]'\), github\.event\.action\) \}\}/,
+  );
+});

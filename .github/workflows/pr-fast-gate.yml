@@ -309,7 +309,9 @@ jobs:
   cross-binary-dispatch:
     name: cross-binary accuracy dispatch
     needs: fast
-    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
+    # Evaluate even when a superseded metadata-lane `fast` job is cancelled so
+    # metadata bursts record `skipped` instead of poisoning admission with `cancelled`.
+    if: ${{ always() && needs.fast.result == 'success' && github.event_name == 'pull_request' && !github.event.pull_request.draft && !contains(fromJSON('["labeled","unlabeled","edited"]'), github.event.action) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -338,6 +340,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           actual=$(timeout 30s gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${HEAD_REF}" --jq '.object.sha')
@@ -348,4 +351,5 @@ jobs:
           timeout 30s gh api --method POST \
             "repos/${GITHUB_REPOSITORY}/actions/workflows/cross-binary-accuracy.yml/dispatches" \
             -f ref="$HEAD_REF" \
-            -F 'inputs[pr_exact_head]=true'
+            -F 'inputs[pr_exact_head]=true' \
+            -f "inputs[pr_number]=$PR_NUMBER"
