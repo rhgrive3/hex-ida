@@ -57,24 +57,29 @@ test('issue #5621: size16/align16 aggregate at prior stack offset 8 aligns to of
   assert.equal(pairClassified.offset, 16, 'size16/align16 aggregate must be aligned to offset 16');
 });
 
-test('issue #5621: size8/align16 aggregate at prior stack offset 8 aligns to offset 16', () => {
+test('issue #5621: one-word payload padded to size16/align16 lands at offset 16', () => {
   const fillers = registerFillers();
   const stackArg0 = { type: 'uint64_t', bits: 64, name: 's0' };
   const overalignedArg = {
     type: 'struct',
     aggregate: true,
     bits: 64,
+    bytes: 16,
     alignment: 16,
     members: [{ type: 'uint64_t', bits: 64, byteOffset: 0 }],
+    padding: [{ byteOffset: 8, bytes: 8 }],
   };
 
   const classified = lp64.classifyArguments({
-    callPrototype: { args: [...fillers, stackArg0, overalignedArg] },
+    callPrototype: { args: [...fillers, stackArg0, overalignedArg, stackArg0] },
   });
 
   const argClassified = classified.arguments[9];
   assert.equal(argClassified.location, 'stack');
-  assert.equal(argClassified.offset, 16, 'size8/align16 aggregate must be aligned to offset 16, not left at 8');
+  assert.equal(classified.partial, false);
+  assert.equal(argClassified.offset, 16, 'padded size16/align16 aggregate must be aligned to offset 16, not left at 8');
+  assert.equal(argClassified.bytes, 16);
+  assert.equal(classified.arguments[10].offset, 32);
 });
 
 test('issue #5621: size8/align4 aggregate has effective alignment 8 (XLEN floor)', () => {
@@ -97,24 +102,30 @@ test('issue #5621: size8/align4 aggregate has effective alignment 8 (XLEN floor)
   assert.equal(argClassified.offset, 8, 'size8/align4 aggregate has XLEN floor (8 bytes alignment)');
 });
 
-test('issue #5621: alignment > 16 is capped at stack alignment 16', () => {
+test('issue #5621: over-aligned size32 object passes by reference in one stack slot', () => {
   const fillers = registerFillers();
   const stackArg0 = { type: 'uint64_t', bits: 64, name: 's0' };
   const hugeAlignArg = {
     type: 'struct',
     aggregate: true,
     bits: 128,
+    bytes: 32,
     alignment: 32,
-    members: [{ type: 'uint64_t', bits: 64, byteOffset: 0 }, { type: 'uint64_t', bits: 64, byteOffset: 8 }],
+    members: [{ type:'uint64_t', bits:64, byteOffset:0 }, { type:'uint64_t', bits:64, byteOffset:8 }],
+    padding: [{ byteOffset:16, bytes:16 }],
   };
 
   const classified = lp64.classifyArguments({
-    callPrototype: { args: [...fillers, stackArg0, hugeAlignArg] },
+    callPrototype: { args: [...fillers, stackArg0, hugeAlignArg, stackArg0] },
   });
 
   const argClassified = classified.arguments[9];
   assert.equal(argClassified.location, 'stack');
-  assert.equal(argClassified.offset, 16, 'alignment 32 is capped at stack alignment 16');
+  assert.equal(classified.partial, false);
+  assert.equal(argClassified.offset, 8, 'the replacement pointer is not the over-aligned object');
+  assert.equal(argClassified.abiClass, 'aggregate-by-reference');
+  assert.equal(argClassified.bytes, 8);
+  assert.equal(classified.arguments[10].offset, 16);
 });
 
 test('issue #5621: malformed/conflicting alignment metadata fails closed as partial', () => {
@@ -134,4 +145,22 @@ test('issue #5621: malformed/conflicting alignment metadata fails closed as part
 
   assert.equal(classified.partial, true, 'malformed alignment must set partial: true');
   assert.equal(classified.arguments[9].location, 'unknown');
+});
+
+// Retain both old layouts as negative cases: their claimed element strides
+// cannot satisfy their physical alignment.
+test('issue #5621: rejects impossible aggregate element strides', () => {
+  for (const [bytes, alignment] of [[8, 16], [16, 32]]) {
+    const invalid = {
+      type:'struct', aggregate:true, bits:bytes * 8, bytes, alignment,
+      members:Array.from({ length:bytes / 8 }, (_, i) => ({ type:'uint64_t', bits:64, byteOffset:i * 8 })),
+    };
+    const scalar = { type:'uint64_t', bits:64 };
+    const result = lp64.classifyArguments({
+      callPrototype:{ args:[...registerFillers(), scalar, invalid, scalar] },
+    });
+    assert.equal(result.partial, true);
+    assert.equal(result.arguments[8].offset, 0);
+    assert.equal(result.arguments[9].location, 'unknown');
+  }
 });
