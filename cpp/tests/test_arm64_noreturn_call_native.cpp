@@ -103,7 +103,7 @@ int main() {
   // The noreturn call may also be the last word of the function; its block has
   // no successor and the other path still returns its own value.
   // Dynamic W0 exercises a reachable last-word abort. Separately,
-  // MOV W0,#5 makes that same edge impossible and must emit only return 5.
+  // MOV W0,#5 makes that edge impossible: emit return 5 and no abort call.
   for (const bool dynamic : {true, false}) {
     const uint32_t last_call[] = {
         dynamic ? 0xD503201Fu : 0x528000A0u, 0x34000040u, kRet,
