@@ -127,7 +127,7 @@ jobs:
           echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
       - name: Restore read-only WASM compiler cache
         if: github.event_name != 'push' || github.ref != 'refs/heads/main'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
           key: hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'wasm/**/*.c', 'wasm/**/*.h', 'scripts/build-wasm.mjs') }}
@@ -135,7 +135,7 @@ jobs:
             hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-
       - name: Restore & warm WASM compiler cache (main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
           key: hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'wasm/**/*.c', 'wasm/**/*.h', 'scripts/build-wasm.mjs') }}
@@ -173,122 +173,122 @@ jobs:
           ORACLE_INPUT_HASH: ${{ hashFiles('tests/fixtures/real-binaries.json', 'tests/oracle.py', 'tests/oracle-cfg-normalize.py', 'tests/oracle-requirements.txt') }}
         run: node scripts/accuracy-plan.mjs keys
       - name: Restore BattleCats pinpoint
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-BattleCats-pinpoint.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pinpoint'] }}
       - name: Restore BattleCats pinpoint-partial-full
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-BattleCats-pinpoint-partial-full.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pinpoint-partial-full'] }}
       - name: Restore BattleCats pinpoint-full
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-BattleCats-pinpoint-full.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pinpoint-full'] }}
       - name: Restore BattleCats core
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-BattleCats-core.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-core'] }}
       - name: Restore BattleCats pseudoc-0
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-BattleCats-pseudoc-0.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pseudoc-0'] }}
       - name: Restore BattleCats pseudoc-1
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-BattleCats-pseudoc-1.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pseudoc-1'] }}
       - name: Restore BattleCats pseudoc-2
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-BattleCats-pseudoc-2.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pseudoc-2'] }}
       - name: Restore BattleCats pseudoc-3
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-BattleCats-pseudoc-3.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['BattleCats-pseudoc-3'] }}
       - name: Restore YWP pinpoint
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-YWP-pinpoint.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pinpoint'] }}
       - name: Restore YWP pinpoint-partial-full
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-YWP-pinpoint-partial-full.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pinpoint-partial-full'] }}
       - name: Restore YWP pinpoint-full
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-YWP-pinpoint-full.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pinpoint-full'] }}
       - name: Restore YWP core
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-YWP-core.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-core'] }}
       - name: Restore YWP pseudoc-0
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-YWP-pseudoc-0.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pseudoc-0'] }}
       - name: Restore YWP pseudoc-1
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-YWP-pseudoc-1.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pseudoc-1'] }}
       - name: Restore YWP pseudoc-2
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-YWP-pseudoc-2.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pseudoc-2'] }}
       - name: Restore YWP pseudoc-3
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-YWP-pseudoc-3.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['YWP-pseudoc-3'] }}
       - name: Restore TsumTsum pinpoint
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-TsumTsum-pinpoint.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pinpoint'] }}
       - name: Restore TsumTsum pinpoint-partial-full
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-TsumTsum-pinpoint-partial-full.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pinpoint-partial-full'] }}
       - name: Restore TsumTsum pinpoint-full
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-TsumTsum-pinpoint-full.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pinpoint-full'] }}
       - name: Restore TsumTsum core
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-TsumTsum-core.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-core'] }}
       - name: Restore TsumTsum pseudoc-0
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-TsumTsum-pseudoc-0.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pseudoc-0'] }}
       - name: Restore TsumTsum pseudoc-1
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-TsumTsum-pseudoc-1.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pseudoc-1'] }}
       - name: Restore TsumTsum pseudoc-2
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-TsumTsum-pseudoc-2.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pseudoc-2'] }}
       - name: Restore TsumTsum pseudoc-3
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-TsumTsum-pseudoc-3.json
           key: ${{ fromJSON(steps.keys.outputs.keys)['TsumTsum-pseudoc-3'] }}
@@ -374,7 +374,7 @@ jobs:
           echo "key=cross-binary-oracle-v3-${{ runner.os }}-${{ runner.arch }}-py${ORACLE_PYTHON_VERSION}-${{ matrix.target.fixture }}-${ORACLE_INPUT_HASH}" >> "$GITHUB_OUTPUT"
       - name: Restore exact oracle cache
         id: oracle-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ matrix.target.oracle }}
           key: ${{ steps.oracle-key.outputs.key }}
@@ -398,7 +398,7 @@ jobs:
           gzip -t "${{ matrix.target.oracle }}"
       - name: Save exact oracle cache
         if: steps.oracle-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ matrix.target.oracle }}
           key: ${{ steps.oracle-key.outputs.key }}
@@ -505,49 +505,49 @@ jobs:
           exit $failed
       - name: Save pinpoint result cache
         if: always() && steps.measure.outputs.ok_pinpoint == 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-${{ matrix.target.name }}-pinpoint.json
           key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pinpoint', matrix.target.name)] }}
       - name: Save pinpoint-partial-full result cache
         if: always() && steps.measure.outputs.ok_pinpoint_partial_full == 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-${{ matrix.target.name }}-pinpoint-partial-full.json
           key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pinpoint-partial-full', matrix.target.name)] }}
       - name: Save pinpoint-full result cache
         if: always() && steps.measure.outputs.ok_pinpoint_full == 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-${{ matrix.target.name }}-pinpoint-full.json
           key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pinpoint-full', matrix.target.name)] }}
       - name: Save core result cache
         if: always() && steps.measure.outputs.ok_core == 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-${{ matrix.target.name }}-core.json
           key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-core', matrix.target.name)] }}
       - name: Save pseudoc-0 result cache
         if: always() && steps.measure.outputs.ok_pseudoc_0 == 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-${{ matrix.target.name }}-pseudoc-0.json
           key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pseudoc-0', matrix.target.name)] }}
       - name: Save pseudoc-1 result cache
         if: always() && steps.measure.outputs.ok_pseudoc_1 == 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-${{ matrix.target.name }}-pseudoc-1.json
           key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pseudoc-1', matrix.target.name)] }}
       - name: Save pseudoc-2 result cache
         if: always() && steps.measure.outputs.ok_pseudoc_2 == 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-${{ matrix.target.name }}-pseudoc-2.json
           key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pseudoc-2', matrix.target.name)] }}
       - name: Save pseudoc-3 result cache
         if: always() && steps.measure.outputs.ok_pseudoc_3 == 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: accuracy-part-${{ matrix.target.name }}-pseudoc-3.json
           key: ${{ fromJSON(needs.plan.outputs.keys)[format('{0}-pseudoc-3', matrix.target.name)] }}
