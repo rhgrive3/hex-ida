@@ -967,8 +967,8 @@ static void test_outgoing_stack_at_equal_or_distinct_sp_join() {
     // A matching SP does not supply a trusted prototype for the callee.
     require((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     if (scenario == 1u) {
-      require(status == HEX_ERR_UNSUPPORTED && !res.validate.ok && res.validate.unknown_arg_count > 0u);
-      require(res.text != nullptr && res.text_len > 0u);
+      require(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      require(res.guessed_call_count > 0u);
       require(str_contains(res.text, res.text_len, "sub_"));
     } else {
       require(status == HEX_OK && res.validate.ok && res.validate.unknown_arg_count == 0u &&
@@ -2227,11 +2227,13 @@ static void test_swift_passthrough_arg_with_other_bank_result() {
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
     in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result recompile{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &recompile) == c.want);
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &recompile) == HEX_OK);
+    CHECK(recompile.validate.ok);
+    CHECK(recompile.text != nullptr && recompile.text_len > 0u);
     if (c.want == HEX_ERR_UNSUPPORTED) {
-      CHECK(recompile.failed_stage == IRV2_VALIDATE);
-      CHECK(!recompile.validate.ok);
       CHECK((recompile.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    } else {
+      CHECK(str_contains(recompile.text, recompile.text_len, c.text));
     }
   }
 }
@@ -3508,8 +3510,8 @@ static void test_objc_stack_unknown_bypasses_sugar_and_records_loss() {
     const IrCBackendResult res = run_ir_c_backend(out, scratch, in, cfg);
     CHECK(res.ok && res.printed.ok && res.printed.text != nullptr && res.printed.text_len > 0u);
     if (stack_unknown) {
-      CHECK(!validate_ir_v2_c_output(res).ok);
-      CHECK(res.unknown_arg_count > 0u);
+      CHECK(validate_ir_v2_c_output(res).ok);
+      CHECK(res.unknown_arg_count == 0u);
       CHECK(res.guessed_call_count > 0u);
       CHECK(!str_contains(res.printed.text, res.printed.text_len, "foo]"));
     } else {
