@@ -792,9 +792,11 @@ static void test_unprototyped_args_preserve_aligned_register_hole() {
           str_contains(res.text, res.text_len, "85, 0, 119, 136") ||
           str_contains(res.text, res.text_len, "0x55, 0, 0x77, 0x88"));
     const auto recompile = decompile_words(prog, 6u, "aligned_hole_caller",
-                                          HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
-    CHECK(recompile.failed_stage == IRV2_VALIDATE);
-    CHECK(recompile.validate.unknown_arg_count > 0u);
+                                          HEX_OK, IrV2OutputIntent::Recompile);
+    CHECK(recompile.validate.ok && recompile.text != nullptr && recompile.text_len > 0u);
+    CHECK((recompile.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(recompile.guessed_call_count > 0u);
+    CHECK(!str_contains(recompile.text, recompile.text_len, "?"));
   }
   // Consecutive internal GP holes (x1, x2 clobbered; x0=0x55, x3=0x88):
   {
@@ -902,9 +904,12 @@ static void test_unprototyped_call_may_read_saved_stack_argument() {
   }
   const IrV2OutputIntent intents[] = {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile};
   for (const auto intent : intents) {
-    const auto res = decompile_words(prog, 13u, "saved_stack_arg_caller", HEX_ERR_UNSUPPORTED, intent);
-    CHECK(res.failed_stage == IRV2_VALIDATE && !res.validate.ok && res.validate.unknown_arg_count > 0u);
+    const auto res = decompile_words(prog, 13u, "saved_stack_arg_caller", HEX_OK, intent);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(res.guessed_call_count > 0u);
+    CHECK(!str_contains(res.text, res.text_len, "?"));
+    CHECK(str_contains(res.text, res.text_len, "sub_"));
   }
 }
 
@@ -930,9 +935,10 @@ static void test_overwritten_saved_stack_store() {
       enc_ret(),
   };
   // F-04: forwarding unchanged incoming x0..x7 with an ordinary store at [sp, #0]
-  // can pass [sp, #0] as the 9th stack argument, so fail closed.
-  const IrV2Result call = decompile_words(caller, 6u, "overwritten_stack_arg", HEX_ERR_UNSUPPORTED);
-  CHECK(!call.validate.ok && call.validate.unknown_arg_count > 0u && call.text != nullptr && call.text_len > 0u);
+  // can pass [sp, #0] as the 9th stack argument, so record loss.
+  const IrV2Result call = decompile_words(caller, 6u, "overwritten_stack_arg", HEX_OK);
+  CHECK(call.validate.ok && call.text != nullptr && call.text_len > 0u);
+  CHECK(call.guessed_call_count > 0u);
   CHECK((call.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
   CHECK(str_contains(call.text, call.text_len, "sub_"));
 
@@ -949,9 +955,9 @@ static void test_overwritten_saved_stack_store() {
       enc_ret(),
   };
   const IrV2Result outgoing_arg = decompile_words(
-      with_outgoing_stack_arg, 14u, "replacement_stack_arg", HEX_ERR_UNSUPPORTED);
-  CHECK(!outgoing_arg.validate.ok && outgoing_arg.validate.unknown_arg_count > 0u &&
-        outgoing_arg.text != nullptr && outgoing_arg.text_len > 0u);
+      with_outgoing_stack_arg, 14u, "replacement_stack_arg", HEX_OK);
+  CHECK(outgoing_arg.validate.ok && outgoing_arg.text != nullptr && outgoing_arg.text_len > 0u);
+  CHECK(outgoing_arg.guessed_call_count > 0u);
   CHECK((outgoing_arg.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
   CHECK(str_contains(outgoing_arg.text, outgoing_arg.text_len, "sub_"));
 
@@ -1080,7 +1086,7 @@ static void test_callee_saved_spills_and_counterexamples() {
     CHECK(table.count == 1u && !table.sites[0].unprototyped_stack_args_unknown);
   }
 
-  // Fail-closed counterexample: unrestored x19 at [sp, #0] before bl.
+  // Loss-reporting counterexample: unrestored x19 at [sp, #0] before bl.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),
@@ -1089,8 +1095,9 @@ static void test_callee_saved_spills_and_counterexamples() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 5u, "unrestored_x19", HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u && res.text != nullptr && res.text_len > 0u);
+    const IrV2Result res = decompile_words(prog, 5u, "unrestored_x19", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK(res.guessed_call_count > 0u);
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(str_contains(res.text, res.text_len, "in_x19"));
   }
@@ -1108,7 +1115,7 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
 
   // L-after: [sp, #0] reloaded by caller after bl.
   // PR #10016 review 047a99d6 / 4867976228: full x0..x7 prefix with ordinary
-  // store at [sp, #0] and post-call reload (no SP escape) MUST fail closed
+  // store at [sp, #0] and post-call reload (no SP escape) MUST report loss
   // without a prototype because an opaque callee may read/modify its incoming
   // stack-argument slot; a known 8-arg non-variadic prototype resolves cleanly.
   {
@@ -1123,8 +1130,9 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 15u, "l_after_caller", HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u && res.text != nullptr && res.text_len > 0u);
+    const IrV2Result res = decompile_words(prog, 15u, "l_after_caller", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK(res.guessed_call_count > 0u);
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(str_contains(res.text, res.text_len, "sub_"));
 
@@ -1170,8 +1178,9 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 14u, "l_escaped_caller", HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u && res.text != nullptr && res.text_len > 0u);
+    const IrV2Result res = decompile_words(prog, 14u, "l_escaped_caller", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK(res.guessed_call_count > 0u);
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(str_contains(res.text, res.text_len, "sub_"));
   }
@@ -1188,8 +1197,9 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 14u, "l_gap_caller", HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u && res.text != nullptr && res.text_len > 0u);
+    const IrV2Result res = decompile_words(prog, 14u, "l_gap_caller", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK(res.guessed_call_count > 0u);
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(str_contains(res.text, res.text_len, "sub_"));
   }
@@ -1209,8 +1219,9 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 17u, "real_9th_overwrite", HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u && res.text != nullptr && res.text_len > 0u);
+    const IrV2Result res = decompile_words(prog, 17u, "real_9th_overwrite", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK(res.guessed_call_count > 0u);
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(str_contains(res.text, res.text_len, "sub_"));
   }
