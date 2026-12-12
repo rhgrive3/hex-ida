@@ -1,6 +1,6 @@
 import { mergeOriginSets } from '../../core/identity/origin.js';
 import {
-  V1_OP, sourceInstructionIds, bytesForBits, classifyCallWithAbi, safeBigInt, unique,
+  V1_OP, V1_VK, sourceInstructionIds, bytesForBits, classifyCallWithAbi, safeBigInt, unique,
   legacyPublicStateIdentity, addUse, attachArgs, defaultUnknownInstruction, baseInstruction, targetAddress,
 } from './semantic-ir-v2-to-v1-core.js';
 import { projectLegacyAddress } from './semantic-ir-v2-to-v1-address.js';
@@ -300,11 +300,36 @@ function zeroCondition(valueId, context) {
   return null;
 }
 
+function semanticReadWithinPreservedLowBits(node, preservedLowBits, context) {
+  if (!Number.isSafeInteger(preservedLowBits) || preservedLowBits <= 0) return false;
+  const outId = node.outputs?.[0] ?? null;
+  const readBits = outId == null ? null : context.valuesById.get(outId)?.bits ?? null;
+  if (Number.isSafeInteger(readBits) && readBits > 0 && readBits <= preservedLowBits) return true;
+  const consumers = outId == null ? null : context.consumersByValueId?.get(outId) ?? null;
+  if (!Array.isArray(consumers) || consumers.length === 0) return false;
+  return consumers.every((consumer) => {
+    if (!consumer || consumer.kind !== 'extract') return false;
+    if (!Array.isArray(consumer.inputs) || consumer.inputs.length !== 1 || consumer.inputs[0] !== outId) return false;
+    const consumerAttrs = consumer.attributes || {};
+    const consumerMeta = operationMetadata(consumer);
+    const lsb = consumerAttrs.lsb ?? consumerAttrs.offset ?? consumerMeta.lsb ?? consumerMeta.bit ?? null;
+    const width = consumerAttrs.width ?? consumerAttrs.fieldWidth ?? consumerMeta.width
+      ?? consumerMeta.widthBits ?? consumerMeta.fieldWidth
+      ?? context.valuesById.get(consumer.outputs?.[0])?.bits ?? null;
+    return Number.isSafeInteger(lsb) && lsb >= 0
+      && Number.isSafeInteger(width) && width > 0
+      && lsb + width <= preservedLowBits;
+  });
+}
+
 function localPhysicalStateSource(node, context) {
   const identity = legacyPublicStateIdentity(node.variable);
   if (!identity) return null;
   const current = context.physicalStateCurrent?.get(identity) ?? null;
   if (!current) return null;
+  if (current.preservedLowBits != null && !semanticReadWithinPreservedLowBits(node, current.preservedLowBits, context)) {
+    return null;
+  }
   const readBits = context.valuesById.get(node.outputs?.[0])?.bits ?? null;
   const sourceValueId = current.sourceSemanticValueId ?? null;
   const source = sourceValueId == null ? null : context.valuesById.get(sourceValueId) ?? null;
@@ -327,6 +352,25 @@ function recordPhysicalStateWrite(node, destination, context) {
     value: destination,
     sourceSemanticValueId: node.inputs?.[0] ?? null,
     origin: node.origin,
+  });
+}
+
+function preservePartialPhysicalState(identity, partial, context) {
+  if (!identity || !partial || !context.physicalStateCurrent) return;
+  const preservedLowBits = Number(partial.preservedLowBits);
+  if (!Number.isSafeInteger(preservedLowBits) || preservedLowBits <= 0) {
+    clearPhysicalState({ key: identity }, context);
+    return;
+  }
+  const current = context.physicalStateCurrent.get(identity);
+  if (!current) return;
+  const nextPreservedLowBits = current.preservedLowBits == null
+    ? preservedLowBits
+    : Math.min(current.preservedLowBits, preservedLowBits);
+  context.physicalStateCurrent.set(identity, {
+    ...current,
+    preservedLowBits: nextPreservedLowBits,
+    partialVectorClobber: partial,
   });
 }
 
@@ -1141,13 +1185,24 @@ export function projectNode(node, context) {
       const use = stateProjection.readUseByNodeId.get(node.id) ?? null;
       const canonical = use == null ? null : valuesById.get(use.valueId) ?? null;
       const local = localPhysicalStateSource(node, context);
-      const reaching = canonical ?? local;
+      // A call-clobber SSA value covers the whole physical cell, while a
+      // Win64 call preserves its low lanes. Use the block-local preserved
+      // definition only when the existing consumer-range check admits it.
+      const preserved = canonical?.kind === V1_VK.UNDEF
+        && activeCarrier?.preservedLowBits != null && local != null;
+      const preservedValue = preserved && activeCarrier.value?.bits === local.bits
+        ? activeCarrier.value : local;
+      const reaching = preserved ? preservedValue : canonical ?? local;
       setBasic(V1_OP.MOV, null, reaching ? [reaching] : []);
       inst.extra.stateRead = node.variable;
       inst.extra.publicStateIdentity = legacyPublicStateIdentity(node.variable);
       inst.extra.reachingStateSsaValueId = use?.valueId ?? null;
       inst.extra.stateReadProof = use?.proof ?? null;
-      inst.extra.localPhysicalViewProjection = canonical == null && local != null;
+      inst.extra.localPhysicalViewProjection = (canonical == null || preserved) && local != null;
+      if (preserved) {
+        inst.extra.abiPreservedState = true;
+        inst.extra.abiPreservedStateEvidence = 'canonical-abi-partial-vector-preserved';
+      }
       if (!reaching) inst.extra.entryStateRead = true;
       break;
     }
@@ -1296,6 +1351,7 @@ export function projectNode(node, context) {
         stackArgsMayContainPointers: abi.stackArgsMayContainPointers,
         argumentEvidence: abi.argumentEvidence,
         clobbers: unique([...abi.clobbers, ...node.call.stateWrites.map((state) => legacyPublicStateIdentity(state) ?? state.key)]),
+        partialVectorClobbers: Array.isArray(abi.partialVectorClobbers) ? abi.partialVectorClobbers : [],
         unknownRegisters: abi.adapterStatus !== 'used' && node.call.completeness !== 'complete',
         memoryRead: node.call.memoryRead,
         memoryWrite: node.call.memoryWrite,
@@ -1326,12 +1382,35 @@ export function projectNode(node, context) {
       inst.stackArgsMayContainPointers = abi.stackArgsMayContainPointers;
       inst.argumentEvidence = abi.argumentEvidence;
       inst.clobbers = inst.extra.clobbers;
+      inst.partialVectorClobbers = inst.extra.partialVectorClobbers;
       if (abi.returnReg != null) inst.returnReg = abi.returnReg;
       if (abi.returnBits != null) inst.returnBits = abi.returnBits;
       if (abi.returnEvidence != null) inst.returnEvidence = abi.returnEvidence;
       if (node.call.memoryWrite.scope !== 'none' || node.call.completeness !== 'complete') inst.memoryBarrier = true;
-      for (const state of node.call.stateWrites || []) clearPhysicalState(state, context);
-      for (const clobber of inst.clobbers || []) clearPhysicalState({ key: clobber }, context);
+      const explicitStateWrites = new Set();
+      for (const state of node.call.stateWrites || []) {
+        const stateId = legacyPublicStateIdentity(state);
+        if (stateId) explicitStateWrites.add(stateId);
+        clearPhysicalState(state, context);
+      }
+      // #10045: preserve explicit write provenance for the subsequent
+      // facade restoration pass; ABI preservation is not stronger evidence.
+      // Regression: x86-abi-type-clobber.test.mjs.
+      inst.extra.explicitStateWrites = [...explicitStateWrites];
+      const partialByPhysicalId = new Map();
+      for (const entry of inst.extra.partialVectorClobbers || []) {
+        if (entry?.physicalId && Number.isSafeInteger(entry.preservedLowBits) && entry.preservedLowBits > 0) {
+          const prev = partialByPhysicalId.get(entry.physicalId);
+          partialByPhysicalId.set(entry.physicalId, prev == null
+            ? entry
+            : { ...entry, preservedLowBits: Math.min(prev.preservedLowBits, entry.preservedLowBits) });
+        }
+      }
+      for (const clobber of inst.clobbers || []) {
+        const partial = !explicitStateWrites.has(clobber) ? partialByPhysicalId.get(clobber) : null;
+        if (partial) preservePartialPhysicalState(clobber, partial, context);
+        else clearPhysicalState({ key: clobber }, context);
+      }
       break;
     }
     case 'return':

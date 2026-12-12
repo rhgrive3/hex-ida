@@ -79,6 +79,35 @@ function canonicalPreservationRegs(plugin, hookName, options) {
   return { ok: true, regs: Object.freeze(regs) };
 }
 
+function canonicalPartialVectorClobbers(plugin, options) {
+  let rawEffects;
+  try {
+    rawEffects = plugin?.defaultUnknownCallEffects?.(options);
+  } catch {
+    return Object.freeze([]);
+  }
+  const rawList = rawEffects?.partialVectorClobbers;
+  if (!Array.isArray(rawList) || rawList.length === 0) return Object.freeze([]);
+  const normalized = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const physicalId = typeof entry.physicalId === 'string' && entry.physicalId.trim() ? entry.physicalId.trim() : '';
+    const architecturalReg = typeof entry.architecturalReg === 'string' && entry.architecturalReg.trim() ? entry.architecturalReg.trim() : '';
+    const preservedLowBits = Number(entry.preservedLowBits);
+    const clobberedUpperLsb = Number(entry.clobberedUpperLsb);
+    const clobberedUpperBits = Number(entry.clobberedUpperBits);
+    if (!physicalId || !Number.isSafeInteger(preservedLowBits) || preservedLowBits <= 0) continue;
+    normalized.push(Object.freeze({
+      architecturalReg: architecturalReg || null,
+      physicalId,
+      preservedLowBits,
+      clobberedUpperLsb: Number.isSafeInteger(clobberedUpperLsb) && clobberedUpperLsb >= preservedLowBits ? clobberedUpperLsb : preservedLowBits,
+      clobberedUpperBits: Number.isSafeInteger(clobberedUpperBits) && clobberedUpperBits > 0 ? clobberedUpperBits : null,
+    }));
+  }
+  return Object.freeze(normalized);
+}
+
 function abiEvidenceState(options = {}, call = null, adapter = null) {
   const optionState = abiResultInvalidState(options);
   if (optionState) return optionState;
@@ -972,6 +1001,7 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
       if (!resolved.ok) throw new TypeError('abi-calleeSaved-unavailable');
       return resolved.regs;
     },
+    partialVectorClobbers:() => canonicalPartialVectorClobbers(plugin, options),
     /**
      * Canonical ABI classification entry points.  These deliberately return
      * the registry classifier's evidence object unchanged: the adapter carries
@@ -1226,6 +1256,7 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
         stackArgsMayContainPointers:hardInvalid || partial ? true : classified?.stackArgsMayContainPointers ?? true,
         argumentEvidence:classified?.evidence ?? `abi-${pluginId}`,
         clobbers:preservation.ok ? preservation.regs : Object.freeze([]),
+        partialVectorClobbers:preservation.ok ? canonicalPartialVectorClobbers(plugin, options) : Object.freeze([]),
         clobberEvidence:preservation.ok ? `abi-${pluginId}` : 'unavailable',
         returnReg:returnRegister,
         returnBits:publishableReturn ? returned?.bits ?? null : null,
