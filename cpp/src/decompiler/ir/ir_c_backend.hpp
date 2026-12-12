@@ -87,6 +87,11 @@ struct IrCBackendConfig {
 
   // C meant for recompilation requires a known value for every retained slot.
   bool reject_unknown_call_argument_holes = false;
+
+  // Display-only approximation for unknown outgoing stack arguments.
+  // Require a known call-site SP and an explicitly represented local frame;
+  // keep the loss flag and never enable this for recompilation.
+  bool display_unknown_stack_args = false;
 };
 
 struct IrCBackendResult {

@@ -1441,6 +1441,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.emit_g_extern_decls = in.emit_unk_extern_decls;
   backend_cfg.printer.strict_int_to_ptr = in.output_intent == IrV2OutputIntent::Recompile;
   backend_cfg.reject_unknown_call_argument_holes = in.output_intent == IrV2OutputIntent::Recompile;
+  backend_cfg.display_unknown_stack_args = in.output_intent == IrV2OutputIntent::Display;
   if (in.word_count > 512u || fn.num_insts > 1024u) {
     backend_cfg.printer.max_text_bytes =
         (fn.num_insts > 8192u || in.word_count > 1024u) ? (1536u * 1024u) : (1024u * 1024u);

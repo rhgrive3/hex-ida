@@ -31,8 +31,10 @@ std::string decompile_ok(const uint32_t (&words)[N], const char* name) {
   IrV2Result out{};
   const HexStatus st = decompile_arm64_ir_v2(out_arena, scr_arena, in, &out);
   if (st != HEX_OK) {
-    std::fprintf(stderr, "[FAIL] %s: status=%d stage=%d unhandled=%u\n",
-                 name, st, out.failed_stage, out.validate.unhandled_op_count);
+    std::fprintf(stderr, "[FAIL] %s: status=%d stage=%d unhandled=%u unknown_args=%u undeclared=%u unassigned_phi=%u loss=%u\n",
+                 name, st, out.failed_stage, out.validate.unhandled_op_count,
+                 out.validate.unknown_arg_count, out.validate.undeclared_ref_count,
+                 out.validate.unassigned_phi_count, out.loss_flags);
   }
   assert(st == HEX_OK);
   assert(out.validate.ok);

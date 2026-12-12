@@ -576,6 +576,7 @@ struct LoweringCtx {
   uint32_t* partial_call_count = nullptr;
   uint32_t* guessed_call_count = nullptr;
   bool reject_unknown_call_argument_holes = false;
+  const uint8_t* display_stack_args_known_sp = nullptr;
   // Fail-closed validation counters (see IrCBackendResult validate counters).
   uint32_t* unhandled_op_count = nullptr;     // IR op with no C lowering
   uint32_t* undeclared_ref_count = nullptr;   // reference to a variable that has no declaration
@@ -1472,7 +1473,14 @@ struct LoweringCtx {
     // #10016: x0-x7 plus a write to [sp] can pass a ninth argument.
     // Neither a register-only call nor a resolved ObjC selector proves it.
     // Regression: test_unprototyped_call_may_read_saved_stack_argument.
-    if (stack_args_unknown && unknown_arg_count) ++*unknown_arg_count;
+    // #10016: best-effort display and recompilation have distinct contracts.
+    // Keep the frame stores and bypass fixed-arity sugar in both modes;
+    // only a display with a known call-site SP can report the omitted stack
+    // arguments as a loss instead of rejecting the entire function.
+    // Regression: test_pr_bbsvd_padded_saved_reg_stack_arg_and_control.
+    const bool display_stack_loss = stack_args_unknown && display_stack_args_known_sp &&
+        display_stack_args_known_sp[idx] != 0u && !self_call;
+    if (stack_args_unknown && !display_stack_loss && unknown_arg_count) ++*unknown_arg_count;
     if (!self_call && lc && lc->selector_resolved != 0u &&
         (lc->kind == CALL_KIND_OBJC_MSG_SEND ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
@@ -6664,6 +6672,27 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.partial_call_count = &res.partial_call_count;
   lctx.guessed_call_count = &res.guessed_call_count;
   lctx.reject_unknown_call_argument_holes = config.reject_unknown_call_argument_holes;
+  if (config.display_unknown_stack_args && !config.reject_unknown_call_argument_holes &&
+      unresolved_saved_stack && (frame_size != 0u || promote_sp) && input.call_snaps) {
+    uint8_t* known_sp = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_alloc_n);
+    if (!known_sp) {
+      res.arena_oom = true;
+      res.arena_bytes_used = out_arena.used() - arena_start;
+      return res;
+    }
+    for (uint32_t s = 0u; s < input.call_snap_count; ++s) {
+      const SsaCallRegSnapshot& snap = input.call_snaps[s];
+      if (snap.call_inst >= inst_count || snap.sp >= inst_count ||
+          input.insts[snap.call_inst].op == OP_TAILCALL || has_sp_off[snap.sp] == 0u) continue;
+      // A fixed offset must be below the entry SP and within the represented
+      // byte frame (if present); an unknown or path-dependent SP is rejected.
+      const int64_t off = sp_off[snap.sp];
+      if (off < 0LL && (frame_size == 0u || off >= -static_cast<int64_t>(frame_size))) {
+        known_sp[snap.call_inst] = 1u;
+      }
+    }
+    lctx.display_stack_args_known_sp = known_sp;
+  }
   lctx.unhandled_op_count = &res.unhandled_op_count;
   lctx.undeclared_ref_count = &res.undeclared_ref_count;
   lctx.unknown_arg_count = &res.unknown_arg_count;
