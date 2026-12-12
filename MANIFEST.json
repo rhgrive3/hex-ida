@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-11T14:10:33.000Z",
-  "baseCommit": "29104ac70d9f",
+  "generatedAt": "2026-12-12T04:18:48.000Z",
+  "baseCommit": "fc11c9f9e4fa",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "f9bcff5c74ae4d68d3c4c3ca09d3244ffda922c25ef38a28d67516b8e9b94c24",
+    "sourceFingerprint": "e74a7fb58601939416c5421812a1b9cb84a918697ec28a7a3134dd84ae40bcb3",
     "artifactBlobs": {
       "wasm/hex_engine.wasm": "8049c8694196bbec56236f78717a24fed708036e",
       "js/core/hex-engine-wasm.js": "76021751557bda684c3c951de68b3f8fdb20884f",
-      "userscript/hex.user.template.js": "bdc2b43d324afe4b20d4d9ada47a984af4bbf1a8",
-      "userscript/release-version.json": "57c055759069e350a9752f1c7060aee9af4b40ad"
+      "userscript/hex.user.template.js": "04d645257b7589d76a60545086ef18b72302f7b7",
+      "userscript/release-version.json": "0e7b3af473e9151c60ebb2aee21ac8da89dd66c7"
     }
   },
   "summary": {
     "totalFiles": 1211,
-    "totalLines": 580627,
-    "totalFunctions": 15499,
+    "totalLines": 581138,
+    "totalFunctions": 15516,
     "totalClasses": 319,
-    "totalConstants": 7367,
-    "totalExports": 7152,
+    "totalConstants": 7381,
+    "totalExports": 7155,
     "totalGlobals": 217,
     "parseErrors": 0,
     "byGroup": {
@@ -36,8 +36,8 @@
       },
       "root": {
         "files": 120,
-        "lines": 97861,
-        "functions": 2229,
+        "lines": 98003,
+        "functions": 2235,
         "classes": 25
       },
       "agent": {
@@ -54,8 +54,8 @@
       },
       "analysis": {
         "files": 218,
-        "lines": 105840,
-        "functions": 2421,
+        "lines": 105871,
+        "functions": 2422,
         "classes": 60
       },
       "apple": {
@@ -216,8 +216,8 @@
       },
       "semantics": {
         "files": 36,
-        "lines": 21146,
-        "functions": 759,
+        "lines": 21250,
+        "functions": 762,
         "classes": 6
       },
       "signature": {
@@ -234,8 +234,8 @@
       },
       "targets": {
         "files": 103,
-        "lines": 37279,
-        "functions": 1423,
+        "lines": 37513,
+        "functions": 1430,
         "classes": 5
       },
       "trace": {
@@ -11467,7 +11467,7 @@
       "path": "js/analysis/semantic-function-base.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1512,
+      "lines": 1543,
       "dependencies": [
         "js/decompiler/goto-closure.js",
         "js/decompiler/phase8/render-provenance.js",
@@ -11482,6 +11482,7 @@
         "frozenAbiRecord",
         "optionalIdentity",
         "canonicalPreservationRegs",
+        "canonicalPartialVectorClobbers",
         "abiEvidenceState",
         "abortIfRequested",
         "normalizedProtocolString",
@@ -31634,7 +31635,7 @@
       "path": "js/ir-core.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 2410,
+      "lines": 2552,
       "dependencies": [
         "js/analysis/semantic-function-base.js",
         "js/architecture/compat/ir-core-arm64-aapcs64-v1.js",
@@ -31707,6 +31708,12 @@
         "observePreservedStateSelection",
         "valueStillUsedByInstruction",
         "captureFieldSnapshots",
+        "partialPreservedVectorMap",
+        "isExtractWithinPreservedLowBits",
+        "isValueUsedOnlyWithinPreservedLowBits",
+        "callExplicitlyWritesRegister",
+        "hasInterveningExplicitRegisterWrite",
+        "explicitlyWrittenCallRegisters",
         "restoreCanonicalPreservedStateReads",
         "sealFacadePreservedStateHistory",
         "mergeExactConstantDeps",
@@ -31804,6 +31811,7 @@
         "getSemanticMigrationMode",
         "getLastSemanticV2Instrumentation",
         "ABI_SELECTION_DIRECTORY_LIMIT",
+        "restoreCanonicalPreservedStateReads",
         "propagateExactLegacyConstants",
         "buildIR"
       ],
@@ -42060,7 +42068,7 @@
       "path": "js/semantics/compat/semantic-ir-v2-to-v1-core.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 676,
+      "lines": 701,
       "dependencies": [
         "js/controlflow.js",
         "js/semantics/cfg/index.js",
@@ -42083,6 +42091,7 @@
         "legacyPublicStateIdentity",
         "stateIdentityByVariableKey",
         "normalizedReturnLocations",
+        "normalizePartialVectorClobbers",
         "normalizeAbiResult",
         "classifyCallWithAbi",
         "blockOrder",
@@ -42254,7 +42263,7 @@
       "path": "js/semantics/compat/semantic-ir-v2-to-v1-nodes.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 1561,
+      "lines": 1640,
       "dependencies": [
         "js/core/identity/origin.js",
         "js/semantics/compat/semantic-ir-v2-to-v1-address.js",
@@ -42282,8 +42291,10 @@
         "sameComparisonOperand",
         "comparisonCarrier",
         "zeroCondition",
+        "semanticReadWithinPreservedLowBits",
         "localPhysicalStateSource",
         "recordPhysicalStateWrite",
+        "preservePartialPhysicalState",
         "clearPhysicalState",
         "addWithCarryOperands",
         "hasRegisterStateWriteForValue",
@@ -47307,17 +47318,19 @@
       "path": "js/targets/abi/microsoft-x64.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 607,
+      "lines": 731,
       "dependencies": [
         "js/targets/abi/aggregate-layout.js",
         "js/targets/abi/registry.js"
       ],
       "functions": [
+        "normalizeMicrosoftX64ClobberStateIds",
         "callPrototypeOf",
         "parameterList",
         "canonicalConvention",
         "prototypeCallingConvention",
         "supportsStandardConvention",
+        "normalizedType",
         "typeBits",
         "parameterClass",
         "aggregateReturnDescriptor",
@@ -47326,6 +47339,8 @@
         "conservativeUnknownArguments",
         "microsoftX64AggregateReturnDecision",
         "microsoftX64ReturnResult",
+        "isExplicitBuiltinReturnType",
+        "hasReturnPointerEvidence",
         "classifyMicrosoftX64ReturnDecision",
         "classifyMicrosoftX64Arguments",
         "classifyReturn",
@@ -47336,13 +47351,22 @@
       "constants": [
         "INTEGER_ARGUMENT_REGISTERS",
         "VECTOR_ARGUMENT_REGISTERS",
+        "RFLAGS_CLOBBERS",
+        "VECTOR_XMM_CALLER_SAVED",
+        "VECTOR_XMM_CALLEE_SAVED",
+        "VECTOR_YMM_ALL",
+        "VECTOR_ZMMH_ALL",
+        "PARTIAL_VECTOR_CLOBBERS",
+        "CALLER_SAVED_PHYSICAL_STATES",
         "CALLER_SAVED",
         "CALLEE_SAVED",
+        "FLOATING_SCALAR_TYPE_RE",
         "STANDARD_CALLING_CONVENTIONS",
         "MICROSOFT_X64_SCOPE",
         "MICROSOFT_X64_ABI"
       ],
       "exports": [
+        "normalizeMicrosoftX64ClobberStateIds",
         "MICROSOFT_X64_SCOPE",
         "callPrototypeOf",
         "prototypeCallingConvention",
@@ -47563,12 +47587,13 @@
       "path": "js/targets/abi/sysv-amd64.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 825,
+      "lines": 935,
       "dependencies": [
         "js/targets/abi/aggregate-layout.js",
         "js/targets/abi/registry.js"
       ],
       "functions": [
+        "normalizeSysVAMD64ClobberStateIds",
         "callPrototypeOf",
         "parameterList",
         "normalizedType",
@@ -47589,6 +47614,8 @@
         "conservativeUnknownArguments",
         "classifySysVAMD64Arguments",
         "aggregateReturnDescriptor",
+        "isExplicitBuiltinReturnType",
+        "hasReturnPointerEvidence",
         "returnHiddenResultState",
         "classifyReturn",
         "classifySysVAMD64CallReturn",
@@ -47598,13 +47625,20 @@
       "constants": [
         "INTEGER_ARGUMENT_REGISTERS",
         "VECTOR_ARGUMENT_REGISTERS",
+        "RFLAGS_CLOBBERS",
+        "VECTOR_XMM_CALLER_SAVED",
+        "VECTOR_YMM_CALLER_SAVED",
+        "VECTOR_ZMMH_CALLER_SAVED",
+        "CALLER_SAVED_PHYSICAL_STATES",
         "CALLER_SAVED",
+        "FLOATING_SCALAR_TYPE_RE",
         "CALLEE_SAVED",
         "SYSV_AMD64_SCOPE",
         "SYSV_AMD64_ABI",
         "SYSV_AMD64_ILP32_ABI"
       ],
       "exports": [
+        "normalizeSysVAMD64ClobberStateIds",
         "SYSV_AMD64_SCOPE",
         "classifySysVAMD64Arguments",
         "classifySysVAMD64CallReturn",
