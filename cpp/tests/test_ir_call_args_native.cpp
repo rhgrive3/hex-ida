@@ -991,7 +991,7 @@ static void test_unprototyped_inline_args_end_at_partly_clobbered_phi() {
 }
 
 // 17. Proven callee-saved spills and frame records are excluded from unprototyped stack arg suspicion,
-// while unrestored/clobbered/data-read/escaped spills fail closed.
+// while unrestored/clobbered/data-read/escaped spills remain uncertain.
 static void test_callee_saved_spills_and_counterexamples() {
   const auto enc_add_x_sp = [](uint32_t rd, uint32_t imm12) -> uint32_t {
     return 0x910003E0u | ((imm12 & 0xFFFu) << 10u) | (rd & 31u);
@@ -1185,7 +1185,7 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
     CHECK(str_contains(res.text, res.text_len, "sub_"));
   }
 
-  // L-gap: store at [sp, #8] with uninitialized [sp, #0] -> F-02 sound fail closed.
+  // L-gap: store at [sp, #8] with uninitialized [sp, #0] -> F-02 loss reporting.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),
@@ -1204,7 +1204,7 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
     CHECK(str_contains(res.text, res.text_len, "sub_"));
   }
 
-  // Counterexample: real 9th stack arg at [sp, #0] with post-call overwrite before ldr -> fail closed!
+  // Counterexample: real 9th stack arg at [sp, #0] with post-call overwrite before ldr -> record loss.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),
