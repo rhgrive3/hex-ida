@@ -359,8 +359,10 @@ int32_t obj_get(int32_t obj_id, const char* key) {
 // the original JSON objects remain available for other boundary checks.
 // Regression: arm64-abi-wasm-js-conformance.test.mjs.
 int32_t merge_return_records(int32_t primary, int32_t defaults) {
-  if (primary < 0 || g_ws.nodes[primary].first_child < 0) return defaults;
-  if (defaults < 0 || g_ws.nodes[defaults].first_child < 0) return primary;
+  if (primary < 0) return defaults;
+  if (defaults < 0) return primary;
+  if (g_ws.nodes[primary].first_child < 0) return defaults;
+  if (g_ws.nodes[defaults].first_child < 0) return primary;
   const int32_t result = alloc_node(JsonNode::OBJ);
   if (result < 0) return -1;
   int32_t tail = -1;
