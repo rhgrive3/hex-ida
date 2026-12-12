@@ -768,6 +768,78 @@ static void test_call_extern_chained_cast_and_global_local_filters() {
 }
 
 
+
+static void test_call_extern_uses_printed_statement_depth() {
+  for (const uint32_t depth : {47u, 48u, 63u, 80u}) {
+    static uint8_t buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(buf, sizeof(buf));
+    CAstBuilder b(&arena);
+    constexpr uint64_t kCallAddr = 0x60010ULL;
+    constexpr uint32_t kCallBlock = 3u;
+    const CType fn_ty = b.make_func_ptr_type(CType::u(64u), nullptr, 0u);
+    CExpr* symbol = b.make_var("sub_6000", CType::u(64u), kCallAddr, kCallBlock);
+    CExpr* cast = b.make_cast(fn_ty, symbol, kCallAddr, kCallBlock);
+    cast->flags |= kCExprFlagKeepCast;
+    CExpr* call = b.make_indirect_call(cast, nullptr, 0u, CType::u(64u), kCallAddr, kCallBlock);
+    CStmt* stmt = b.make_expr_stmt(call, kCallAddr, kCallBlock);
+    CExpr* cond = b.make_const_int(1);
+    for (uint32_t j = 0u; j < depth; ++j) {
+      stmt = b.make_while(cond, b.make_block(&stmt, 1u));
+      assert(stmt);
+    }
+    CFuncAst fn{};
+    fn.name = "deep_call";
+    fn.ret_type = CType::void_t();
+    fn.body = b.make_block(&stmt, 1u, 0x60000ULL, 0u);
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    opts.emit_stdint_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    const char* symbol_decl = "extern uint64_t sub_6000();";
+    const char* decl = std::strstr(pr.text, symbol_decl);
+    assert(decl && !std::strstr(decl + std::strlen(symbol_decl), symbol_decl));
+    assert(!contains(pr.text, "depth limit"));
+    const uint32_t source_line = find_line_no(pr.text, "sub_6000)(");
+    assert(source_line && linemap_has(pr.linemap, pr.linemap_count, source_line, kCallAddr, kCallBlock));
+    const uint32_t decl_line = find_line_no(pr.text, symbol_decl);
+    assert(decl_line && !linemap_has(pr.linemap, pr.linemap_count, decl_line, kCallAddr, kCallBlock));
+    opts.emit_function_header = false;
+    const auto snippet = print_c_function(arena, fn, opts);
+    assert(snippet.ok && contains(snippet.text, "sub_6000)(") && !contains(snippet.text, symbol_decl));
+  }
+}
+
+static void test_for_header_externs() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  CAstBuilder b(&arena);
+  const CType fn_ty = b.make_func_ptr_type(CType::u(64u), nullptr, 0u);
+  const auto call = [&](const char* name) {
+    CExpr* symbol = b.make_var(hex::StringView(name), CType::u(64u));
+    CExpr* cast = b.make_cast(fn_ty, symbol);
+    cast->flags |= kCExprFlagKeepCast;
+    return b.make_indirect_call(cast, nullptr, 0u, CType::u(64u));
+  };
+  CStmt* loop = b.make_for(b.make_expr_stmt(call("sub_7000")),
+                          call("sub_7004"), call("sub_7008"),
+                          b.make_block(nullptr, 0u));
+  CFuncAst fn{};
+  fn.name = "for_header";
+  fn.ret_type = CType::void_t();
+  fn.body = b.make_block(&loop, 1u);
+  CPrinterOptions opts{};
+  opts.emit_function_header = true;
+  opts.emit_stdint_header = true;
+  const auto printed = print_c_function(arena, fn, opts);
+  assert(printed.ok && !printed.truncated);
+  assert(contains(printed.text, "extern uint64_t sub_7000();"));
+  assert(contains(printed.text, "extern uint64_t sub_7004();"));
+  assert(contains(printed.text, "extern uint64_t sub_7008();"));
+}
+
 // A direct callee is declared from its sites so it never gets C's implicit
 // `int` return; values are converted only where the conversion is exact.
 static void test_direct_call_extern_decls_and_x0_casts() {
@@ -2425,11 +2497,56 @@ static void test_deep_call_free_and_deep_call_expr_chains() {
   }
 }
 
+static void test_conditional_bit_to_pointer() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  const CType ptr = CType::ptr_to(CType::void_t());
+  const CType i32 = CType::i(32u);
+  CDecl param = b.make_decl("x", i32);
+  CDecl local = b.make_decl("p", ptr);
+  CFuncAst fn{};
+  fn.name = "conditional_bit_to_pointer";
+  fn.ret_type = ptr;
+  fn.params = &param;
+  fn.param_count = 1u;
+  fn.locals = &local;
+  fn.local_count = 1u;
+  CExpr* x = b.make_var("x", i32);
+  CExpr* p = b.make_var("p", ptr);
+  CExpr* cond = b.make_compare(CCMP_GE, x, b.make_const_int(0));
+  for (const CType result_type : {i32, ptr}) {
+    for (bool strict : {false, true}) {
+      CExpr* bit = b.make_ternary(cond, b.make_const_int(0), b.make_const_int(1), result_type);
+      CStmt* stmts[] = {b.make_assign(p, bit), b.make_return(p)};
+      fn.body = b.make_block(stmts, 2u);
+      CPrinterOptions opts{};
+      opts.emit_stdint_header = true;
+      opts.strict_int_to_ptr = strict;
+      const auto pr = print_c_function(arena, fn, opts);
+      assert(pr.ok && !pr.truncated);
+      assert(contains(pr.text, "p = (void*)(uintptr_t)(x >= 0 ? 0 : 1);"));
+      assert(check_c_syntax_gnu11(pr.text));
+    }
+  }
+  // A potentially negative signed value must not acquire an invented
+  // extension rule merely because it occurs in a conditional.
+  CExpr* unknown = b.make_ternary(cond, x, b.make_const_int(0), i32);
+  CStmt* rejected[] = {b.make_assign(p, unknown), b.make_return(p)};
+  fn.body = b.make_block(rejected, 2u);
+  CPrinterOptions strict{};
+  strict.strict_int_to_ptr = true;
+  const auto bad = print_c_function(arena, fn, strict);
+  assert(!bad.ok && bad.declaration_conflict);
+}
+
 int main() {
   if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
     std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
     return EXIT_FAILURE;
   }
+  test_conditional_bit_to_pointer();
   test_call_declaration_visit_budget();
   test_return_preserves_integer_narrowing();
   test_const_int_cast_preserves_emitted_token_type();
@@ -2451,6 +2568,8 @@ int main() {
   test_headers_math_stdbool_g_externs_and_trailing_label();
   test_index_and_field_preserve_pointer_casts();
   test_call_extern_chained_cast_and_global_local_filters();
+  test_call_extern_uses_printed_statement_depth();
+  test_for_header_externs();
   test_direct_call_extern_decls_and_x0_casts();
   test_call_extern_math_header_cast_priority_and_custom_ptr();
   test_non_c11_main_signature_renamed_and_valid_main_preserved();

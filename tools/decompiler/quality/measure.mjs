@@ -68,7 +68,7 @@ export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
 // Increment when metric extraction or comparison semantics change.
-export const CORPUS_MEASUREMENT_VERSION = 3;
+export const CORPUS_MEASUREMENT_VERSION = 12; // Include exact closed-prefix evidence in ordered control-flow proofs.
 
 const C_TYPE_KEYWORDS = new Set([
   'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
@@ -175,22 +175,550 @@ function consumeTypeSpecifiers(tokens, startIdx, typeKeywords) {
 }
 
 // Remove only generated helper bodies, never arbitrary HEX_* type guards.
-function metricTokens(src) {
+const compareCodeUnits = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+const semanticHash = value => crypto.createHash('sha256').update(value).digest('hex');
+
+function stripGeneratedHelpers(src, evidence = null) {
   const lines = [];
   let helperDepth = 0;
+  let helperLines = [];
   for (const line of src.split('\n')) {
     if (helperDepth) {
+      if (evidence) helperLines.push(line);
       if (/^\s*#\s*if(?:n?def)?\b/.test(line)) helperDepth++;
       else if (/^\s*#\s*endif\b/.test(line)) helperDepth--;
+      if (!helperDepth && evidence) {
+        evidence.helperIds.push(semanticHash(helperLines.join('\n')));
+        helperLines = [];
+      }
       continue;
     }
-    if (/^\s*#\s*ifndef\s+(?:HEX_A64_Q_COPY|HEX_A64_FP_TO_INT_VALUE)\s*$/.test(line)) {
+    if (/^\s*#\s*ifndef\s+(?:HEX_A64_Q_COPY|HEX_A64_FP_TO_INT_VALUE|HEX_A64_FP_MINMAX|HEX_A64_NEON_ARITH|HEX_A64_NEON_UNARY|HEX_A64_NEON_LANE|HEX_A64_NEON_PERM|HEX_A64_NEON_FP_HELPERS|HEX_A64_NEON_EXT|HEX_A64_NEON_WIDEN|HEX_A64_NEON_REDUCE|HEX_A64_NEON_TBL|HEX_A64_NEON_STRUCT_HELPERS|HEX_A64_NEON_TAIL_HELPERS)\s*$/.test(line)) {
       helperDepth = 1;
+      if (evidence) helperLines = [line];
       continue;
     }
     if (!/^\s*#/.test(line)) lines.push(line);
   }
-  return lexC(lines.join('\n'));
+  if (evidence) {
+    evidence.helperBlocksValid = helperDepth === 0;
+    evidence.helperIds.sort(compareCodeUnits);
+  }
+  return lines.join('\n');
+}
+
+function metricTokens(src) {
+  return lexC(stripGeneratedHelpers(src));
+}
+
+function stripBodyComments(body) {
+  let out = '';
+  let inStr = null;
+  const n = body.length;
+  for (let i = 0; i < n; i++) {
+    const ch = body[i];
+    if (inStr) {
+      out += ch;
+      if (ch === '\\' && i + 1 < n) {
+        out += body[++i];
+      } else if (ch === inStr) {
+        inStr = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && body[i + 1] === '/') {
+      while (i < n && body[i] !== '\n') i++;
+      if (i < n) out += '\n';
+      continue;
+    }
+    if (ch === '/' && body[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(body[i] === '*' && body[i + 1] === '/')) {
+        if (body[i] === '\n') out += '\n';
+        i++;
+      }
+      if (i < n) i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseControlHeader(t) {
+  const m = t.match(/^(?:(?:\}\s*)?else\s+if|\}\s*while|if|while|for|switch)\s*\(/);
+  if (!m) return null;
+  const keywordMatch = m[0].match(/(if|while|for|switch)\s*\($/);
+  const keyword = keywordMatch ? keywordMatch[1] : '';
+  const openIdx = m[0].length - 1;
+  let depth = 0;
+  let inStr = null;
+  let closeIdx = -1;
+  for (let i = openIdx; i < t.length; i++) {
+    const ch = t[i];
+    if (inStr) {
+      if (ch === '\\' && i + 1 < t.length) {
+        i++;
+      } else if (ch === inStr) {
+        inStr = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeIdx < 0) {
+    return {
+      keyword,
+      condition: t.slice(openIdx + 1).trim(),
+      rest: '',
+      closed: false,
+    };
+  }
+  return {
+    keyword,
+    condition: t.slice(openIdx + 1, closeIdx).trim(),
+    rest: t.slice(closeIdx + 1).trim(),
+    closed: true,
+  };
+}
+
+function unwrapSingleBlock(s) {
+  if (!s.startsWith('{') || !s.endsWith('}') || s.length < 2) return s;
+  let depth = 0;
+  let inStr = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) {
+      if (ch === '\\' && i + 1 < s.length) i++;
+      else if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0 && i < s.length - 1) return s;
+    }
+  }
+  return depth === 0 ? s.slice(1, -1).trim() : s;
+}
+
+function isControlScaffoldLine(t) {
+  if (!t) return true;
+  if (
+    t === '{' || t === '}' || t === ';' || t === 'do {' || t === 'else' || t === 'else {'
+    || t === '} else' || t === '} else {' || t === 'break;' || t === 'continue;'
+  ) return true;
+  if (/^goto\s+[A-Za-z_$][A-Za-z0-9_$]*;$/.test(t)) return true;
+  if (/^(?:loc_|L|bb_)[A-Za-z0-9_$]*:$/.test(t)) return true;
+  const ctrl = parseControlHeader(t);
+  if (ctrl) {
+    if (!ctrl.closed) return true;
+    if (ctrl.rest === '' || ctrl.rest === '{' || ctrl.rest === ';') return true;
+    return isControlScaffoldLine(ctrl.rest);
+  }
+  if (/^(?:case\s+.*:|default:)$/.test(t)) return true;
+  if (/^#/.test(t) || /^extern\s+/.test(t) || /^typedef\s+/.test(t)) return true;
+  return false;
+}
+
+function findFunctionBodySpan(src) {
+  const n = src.length;
+  let i = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let lastNonWs = '';
+  let stmtStart = 0;
+  let bodyOpen = -1;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '/' && src[i + 1] === '/') {
+      while (i < n && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      if (i < n) i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i++;
+      while (i < n && src[i] !== q) {
+        if (src[i] === '\\' && i + 1 < n) i += 2;
+        else i++;
+      }
+      if (i < n) i++;
+      lastNonWs = q;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || src[i - 1] === '\n')) {
+      while (i < n && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === '{') {
+      if (braceDepth === 0 && parenDepth === 0 && lastNonWs === ')') {
+        const header = src.slice(stmtStart, i);
+        if (!/\btypedef\b/.test(header)) {
+          bodyOpen = i;
+          break;
+        }
+      }
+      braceDepth++;
+    } else if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1);
+      if (braceDepth === 0 && parenDepth === 0) stmtStart = i + 1;
+    } else if (ch === ';' && braceDepth === 0 && parenDepth === 0) {
+      stmtStart = i + 1;
+    }
+    if (ch > ' ') lastNonWs = ch;
+    i++;
+  }
+  if (bodyOpen < 0) return null;
+  let depth = 1;
+  let j = bodyOpen + 1;
+  while (j < n && depth > 0) {
+    const ch = src[j];
+    if (ch === '/' && src[j + 1] === '/') {
+      while (j < n && src[j] !== '\n') j++;
+      continue;
+    }
+    if (ch === '/' && src[j + 1] === '*') {
+      j += 2;
+      while (j < n && !(src[j] === '*' && src[j + 1] === '/')) j++;
+      if (j < n) j += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      j++;
+      while (j < n && src[j] !== q) {
+        if (src[j] === '\\' && j + 1 < n) j += 2;
+        else j++;
+      }
+      if (j < n) j++;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') depth--;
+    j++;
+  }
+  if (depth !== 0) return null;
+  const bodyClose = j - 1;
+  return { start: bodyOpen + 1, end: bodyClose };
+}
+
+// Extracts deduplicated non-control statement and branch-condition invariants
+// from a function body. This checks a necessary condition for block-deduplication
+// compaction: no dropped body statements/calls/stores/returns or if/while/for/switch
+// branch conditions. It cannot establish full execution-path or ordering equivalence.
+// A deliberately narrow control-flow proof for terminal structured branches.
+// #10024: preserve ordered condition evaluations and exact terminal actions;
+// a 0..9 unsigned equality chain and x < 10 are equivalent, x < 11 is not.
+// Unsupported syntax has no proof; changed bodies then fail the byte-drop exception.
+function terminalControlProof(raw, src, span, evidence) {
+  if (evidence.helperIds.length || !evidence.helperBlocksValid
+      || /\/[/*]|\\|[?]/.test(raw)
+      || raw.split('\n').some(line => /^\s*#/.test(line) && !/^\s*#\s*include\s*<stdint\.h>\s*$/.test(line))
+      || src.slice(span.end + 1).trim()) return null;
+  const prefix = src.slice(0, span.start);
+  const header = prefix.match(/^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)+[A-Za-z_][A-Za-z0-9_]*\s*\(([^()]*)\)\s*\{\s*$/);
+  if (!header) return null;
+  const unsigned = new Set();
+  for (const param of header[1].split(',')) {
+    const match = param.trim().match(/^uint(?:8|16|32|64)_t\s+([A-Za-z_][A-Za-z0-9_]*)$/);
+    if (match) unsigned.add(match[1]);
+  }
+  const lines = src.slice(span.start, span.end).split('\n').map(line => line.trim()).filter(Boolean);
+  if (lines.length > 512) return null;
+  // #10024: a text-identical, lexically closed control prefix can precede
+  // a proved terminal-tail rewrite. In the regression with while/for/switch,
+  // rejecting the entire function loses a valid tail-sharing proof.
+  // Only complete braced top-level control statements are eligible. No
+  // declaration can escape their scope and no goto/label may cross the cut.
+  // Keep the entire prefix in the digest: changing any loop, switch, action,
+  // or condition (even with identical statement sets) invalidates the proof.
+  let depth = 0;
+  let prefixEnd = 0;
+  let nonterminalControl = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (depth === 0) {
+      const ctrl = parseControlHeader(line);
+      if (!ctrl?.closed || ctrl.rest !== '{' || !/^(?:if|while|for|switch)$/.test(ctrl.keyword)) break;
+      nonterminalControl = ctrl.keyword !== 'if';
+    }
+    // Restrict braces to ordinary block delimiters. Strings, labels,
+    // directives, and nonlocal jumps are outside this proof's domain.
+    if (/["'#]/.test(line) || /\bgoto\b/.test(line)
+        || (line.includes(':') && !/^(?:case\s+[^:]+|default):$/.test(line))) break;
+    if (line === '}') depth--;
+    else if (line.endsWith('{') && !/[{}]/.test(line.slice(0, -1))) depth++;
+    else if (/[{}]/.test(line)) break;
+    if (depth === 0 && nonterminalControl) prefixEnd = i + 1;
+  }
+  const closedPrefix = lines.splice(0, prefixEnd);
+  if (/\b(?:__LINE__|__COUNTER__|__FILE__|__BASE_FILE__|__INCLUDE_LEVEL__)\b/.test(raw)) return null;
+  // Avoid applying the unsigned range rewrite after an opaque prefix:
+  // only the original ordered tests may be shared in that case.
+  if (closedPrefix.length) unsigned.clear();
+  let cursor = 0;
+  // Only a single forward tail label, after an unconditional return, is
+  // supported. Its body must terminate without branches or further jumps.
+  const labels = lines.map((line, i) => ({ line, i })).filter(x => /^[A-Za-z_]\w*:$/.test(x.line));
+  let tailLabel = null;
+  let tailLines = [];
+  if (labels.length) {
+    if (labels.length !== 1 || labels[0].i < 1 || !/^return\b.*;$/.test(lines[labels[0].i - 1])) return null;
+    tailLabel = labels[0].line.slice(0, -1);
+    tailLines = lines.splice(labels[0].i + 1);
+    lines.pop();
+    if (!tailLines.length || !/^return\b.*;$/.test(tailLines.at(-1))) return null;
+  }
+  let tailDigest = null;
+  let budget = 4096;
+  const fail = () => { throw new Error('unsupported terminal control proof'); };
+  const tick = () => { if (--budget < 0) fail(); };
+  const leaf = line => {
+    if (tailLabel && line === 'goto ' + tailLabel + ';') return { kind: 'tail' };
+    // No nested statements, labels, declarations with blocks, or jumps.
+    if (!/^[^;{}#:"']+;$/.test(line)
+        || /^(?:if|else|while|for|switch|do|goto|break|continue|case|default)\b/.test(line)) fail();
+    // Reject declarations and arbitrary expressions: scope changes must not
+    // be hidden by the proof, especially when a goto leaves an inner block.
+    if (!/^return\b/.test(line) &&
+        !/^(?:\*[^;]+\s=(?!=)|[A-Za-z_]\w*\s*\()[^;]+;$/.test(line)) fail();
+    return { kind: /^return\b/.test(line) ? 'return' : 'action', line };
+  };
+  function parseBlock(nested, depth = 0) {
+    if (depth > 32) fail();
+    const items = [];
+    while (cursor < lines.length) {
+      tick();
+      const line = lines[cursor++];
+      if (line === '}') {
+        if (!nested) fail();
+        return items;
+      }
+      if (/^if\s*\(/.test(line)) {
+        const ctrl = parseControlHeader(line);
+        if (!ctrl?.closed || !ctrl.condition) fail();
+        const body = ctrl.rest === '{' ? parseBlock(true, depth + 1) : [leaf(ctrl.rest)];
+        items.push({ kind: 'if', condition: ctrl.condition, body });
+      } else {
+        items.push(leaf(line));
+      }
+    }
+    if (nested) fail();
+    return items;
+  }
+  // Parse only side-effect-ordered && / || over simple comparisons, identifiers
+  // or direct calls with simple arguments. Do not reinterpret arbitrary C.
+  function conditionTree(condition) {
+    const tokens = condition.match(/&&|\|\||==|!=|<=|>=|[()<>,]|[A-Za-z_][A-Za-z0-9_]*|(?:0|[1-9][0-9]*)/g) || [];
+    if (tokens.join('') !== condition.replace(/\s/g, '')) fail();
+    if (tokens.length > 256) fail();
+    let at = 0;
+    const ident = x => typeof x === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(x);
+    const number = x => typeof x === 'string' && /^(?:0|[1-9][0-9]*)$/.test(x);
+    function atom(depth) {
+      tick();
+      if (depth > 32) fail();
+      if (tokens[at] === '(') {
+        at++;
+        const node = or(depth + 1);
+        if (tokens[at++] !== ')') fail();
+        return node;
+      }
+      const name = tokens[at++];
+      if (!ident(name)) fail();
+      if (tokens[at] === '(') {
+        const args = [];
+        at++;
+        if (tokens[at] !== ')') {
+          do {
+            if (args.length) at++;
+            const arg = tokens[at++];
+            if (!ident(arg) && !number(arg)) fail();
+            args.push(arg);
+          } while (tokens[at] === ',');
+        }
+        if (tokens[at++] !== ')') fail();
+        return ['atom', name + '(' + args.join(',') + ')'];
+      }
+      if (['==','!=','<','>','<=','>='].includes(tokens[at])) {
+        const op = tokens[at++], rhs = tokens[at++];
+        if (!number(rhs) && !ident(rhs)) fail();
+        if (op === '<' && unsigned.has(name) && number(rhs) && Number(rhs) >= 1 && Number(rhs) <= 64) {
+          return ['any', Array.from({length:Number(rhs)}, (_, i) => ['atom', name + '==' + i])];
+        }
+        return ['atom', name + op + rhs];
+      }
+      return ['atom', name];
+    }
+    function and(depth) {
+      const nodes = [atom(depth)];
+      while (tokens[at] === '&&') { at++; nodes.push(atom(depth)); }
+      return nodes.length === 1 ? nodes[0] : ['all', nodes];
+    }
+    function or(depth) {
+      const nodes = [and(depth)];
+      while (tokens[at] === '||') { at++; nodes.push(and(depth)); }
+      return nodes.length === 1 ? nodes[0] : ['any', nodes];
+    }
+    const tree = or(0);
+    if (at !== tokens.length) fail();
+    return tree;
+  }
+  const digest = parts => semanticHash(JSON.stringify(parts));
+  function branch(node, yes, no) {
+    tick();
+    if (!yes || !no) fail();
+    if (node[0] === 'atom') return digest(['test', node[1], yes, no]);
+    let next = node[0] === 'all' ? yes : no;
+    for (let i = node[1].length - 1; i >= 0; i--) {
+      next = node[0] === 'all' ? branch(node[1][i], next, no) : branch(node[1][i], yes, next);
+    }
+    return next;
+  }
+  function compile(items, fallback) {
+    let next = fallback;
+    let terminal = false;
+    for (let i = items.length - 1; i >= 0; i--) {
+      tick();
+      const item = items[i];
+      if (item.kind === 'return') {
+        if (i !== items.length - 1) fail();
+        next = digest(['return', item.line]);
+        terminal = true;
+      } else if (item.kind === 'tail') {
+        if (!tailDigest || i !== items.length - 1) fail();
+        next = tailDigest;
+        terminal = true;
+      } else if (item.kind === 'action') {
+        // An action followed by a test or an outer continuation can change
+        // a variable's scope/value; this restricted proof cannot model that.
+        if (!terminal) fail();
+        next = digest(['action', item.line, next]);
+      } else {
+        next = branch(conditionTree(item.condition), compile(item.body, next), next);
+        terminal = false;
+      }
+    }
+    return next;
+  }
+  try {
+    if (tailLabel) {
+      // Avoid jumping into declarations or across lexical scopes. The
+      // restricted shared tail contains only stores/direct calls and return.
+      if (tailLines.slice(0, -1).some(line =>
+        !/^(?:\*[^;]+\s=(?!=)|[A-Za-z_]\w*\s*\()[^;]+;$/.test(line))) fail();
+      const tail = tailLines.map(leaf);
+      if (tail.some((item, i) => item.kind !== (i === tail.length - 1 ? 'return' : 'action'))) fail();
+      tailDigest = compile(tail, null);
+    }
+    const tree = compile(parseBlock(false), null);
+    return tree ? digest(['terminal-control-v3', prefix, closedPrefix, tree]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function extractSemanticBodyMetrics(text) {
+  const raw = String(text || '');
+  const evidence = { helperIds: [], helperBlocksValid: true };
+  const src = stripGeneratedHelpers(raw, evidence);
+  const span = findFunctionBodySpan(src);
+  if (!span) {
+    return {
+      bodyFound: false,
+      ...evidence,
+      controlProofId: null,
+      statementIds: [],
+      conditionIds: [],
+      uniqueStatements: 0,
+      uniqueConditions: 0,
+      uniqueStatementBytes: 0,
+      uniqueCalls: 0,
+      uniqueMemStores: 0,
+      uniqueReturns: 0,
+    };
+  }
+  const body = stripBodyComments(src.slice(span.start, span.end));
+  const seen = new Set();
+  const seenConditions = new Set();
+  let uniqueStatementBytes = 0;
+  let uniqueCalls = 0;
+  let uniqueMemStores = 0;
+  let uniqueReturns = 0;
+  for (const rawLine of body.split('\n')) {
+    // Preserve internal whitespace (including in C string literals and tokens).
+    let cleaned = rawLine.trim();
+    while (cleaned) {
+      const ctrl = parseControlHeader(cleaned);
+      if (ctrl) {
+        if (ctrl.condition) {
+          seenConditions.add(`${ctrl.keyword}(${ctrl.condition})`);
+        }
+        if (!ctrl.closed) {
+          cleaned = '';
+          break;
+        }
+        cleaned = unwrapSingleBlock(ctrl.rest);
+        continue;
+      }
+      const elseMatch = cleaned.match(/^(?:\}\s*)?else\s+(.*)$/);
+      if (elseMatch && elseMatch[1].trim() !== '{') {
+        cleaned = unwrapSingleBlock(elseMatch[1].trim());
+        continue;
+      }
+      break;
+    }
+    if (isControlScaffoldLine(cleaned)) continue;
+    if (seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    uniqueStatementBytes += Buffer.byteLength(cleaned, 'utf8');
+    if (/^return(?:\s|;|$)/.test(cleaned)) uniqueReturns++;
+    if (/^[^=]*(?:\*|\[|->)[^=]*=(?!=)/.test(cleaned)) uniqueMemStores++;
+    if (/(?:\b(?!if\b|while\b|for\b|switch\b|sizeof\b|_Alignof\b|alignof\b|return\b)[A-Za-z_$][A-Za-z0-9_$]*\s*\(|\)\s*\()/.test(cleaned)) {
+      uniqueCalls++;
+    }
+  }
+  return {
+    bodyFound: true,
+    ...evidence,
+    controlProofId: terminalControlProof(raw, src, span, evidence),
+    statementIds: [...seen].map(semanticHash).sort(compareCodeUnits),
+    conditionIds: [...seenConditions].map(semanticHash).sort(compareCodeUnits),
+    uniqueStatements: seen.size,
+    uniqueConditions: seenConditions.size,
+    uniqueStatementBytes,
+    uniqueCalls,
+    uniqueMemStores,
+    uniqueReturns,
+  };
 }
 
 export function analyzeDecompiledC(text, { runClang = false } = {}) {
@@ -391,6 +919,7 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
   }
 
   const unknownArgCalls = (src.match(/\/\*\s*arguments unknown\s*\*\//g) || []).length;
+  const semantic = extractSemanticBodyMetrics(src);
   return {
     bytes: Buffer.byteLength(src, 'utf8'),
     lines: src ? src.split('\n').length : 0,
@@ -400,6 +929,7 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
     unknownArgCalls,
     undeclaredCount: undeclared.size,
     undeclaredNames: [...undeclared].sort(),
+    ...semantic,
     clangSyntaxOk,
     clangError,
   };
@@ -731,6 +1261,12 @@ function createAccumulator() {
     totalCasts: 0,
     totalBytes: 0,
     totalLines: 0,
+    totalUniqueStatements: 0,
+    totalUniqueConditions: 0,
+    totalUniqueStatementBytes: 0,
+    totalUniqueCalls: 0,
+    totalUniqueMemStores: 0,
+    totalUniqueReturns: 0,
     statusCounts: {},
     errorKinds: {},
   };
@@ -772,6 +1308,12 @@ function finalizeAccumulator(acc, runClang) {
     totalCasts: acc.totalCasts,
     totalBytes: acc.totalBytes,
     totalLines: acc.totalLines,
+    totalUniqueStatements: acc.totalUniqueStatements,
+    totalUniqueConditions: acc.totalUniqueConditions,
+    totalUniqueStatementBytes: acc.totalUniqueStatementBytes,
+    totalUniqueCalls: acc.totalUniqueCalls,
+    totalUniqueMemStores: acc.totalUniqueMemStores,
+    totalUniqueReturns: acc.totalUniqueReturns,
     statusCounts: acc.statusCounts,
     errorKinds: sortErrorKinds(acc.errorKinds),
   };
@@ -835,6 +1377,7 @@ export async function measureCorpus({
   const stratumAccs = new Map();
   const clangJobs = [];
   const functionMetrics = {};
+  const functionDiagnostics = {};
   const functionEvidence = includeFunctionEvidence ? new Map() : null;
   const functionOutputs = functionOutputPath ? Object.create(null) : null;
   if(functionEvidence && resultsByIdx.size!==fns.length)throw Error('incomplete native function evidence');
@@ -853,6 +1396,8 @@ export async function measureCorpus({
     }
     if (functionOutputs && rec.status === 0) functionOutputs[String(idx)] = rec.text;
     const statusKey = String(rec.status);
+    const diagnostic = { status: rec.status, tier: rec.tier ?? null, bytes: 0, lines: 0, gotos: 0, casts: 0, uniqueStatements: 0, uniqueConditions: 0, uniqueStatementBytes: 0, uniqueCalls: 0, uniqueMemStores: 0, uniqueReturns: 0, clang: null, sha256: null };
+    functionDiagnostics[String(idx)] = diagnostic;
     overallAcc.total++;
     sAcc.total++;
     overallAcc.statusCounts[statusKey] = (overallAcc.statusCounts[statusKey] || 0) + 1;
@@ -868,12 +1413,37 @@ export async function measureCorpus({
       }
       const m = analyzeDecompiledC(text, { runClang: false });
       functionMetrics[String(idx)] = [m.undeclaredCount, m.emptyBlocks];
+      Object.assign(diagnostic, {
+        bytes: m.bytes,
+        lines: m.lines,
+        gotos: m.gotoCount,
+        casts: m.castCount,
+        bodyFound: m.bodyFound,
+        statementIds: m.statementIds,
+        conditionIds: m.conditionIds,
+        helperIds: m.helperIds,
+        helperBlocksValid: m.helperBlocksValid,
+        controlProofId: m.controlProofId,
+        uniqueStatements: m.uniqueStatements,
+        uniqueConditions: m.uniqueConditions,
+        uniqueStatementBytes: m.uniqueStatementBytes,
+        uniqueCalls: m.uniqueCalls,
+        uniqueMemStores: m.uniqueMemStores,
+        uniqueReturns: m.uniqueReturns,
+        sha256: crypto.createHash('sha256').update(text).digest('hex'),
+      });
       overallAcc.undeclaredNames += m.undeclaredCount;
       overallAcc.emptyBlocks += m.emptyBlocks;
       overallAcc.totalGotos += m.gotoCount;
       overallAcc.totalCasts += m.castCount;
       overallAcc.totalBytes += m.bytes;
       overallAcc.totalLines += m.lines;
+      overallAcc.totalUniqueStatements += m.uniqueStatements;
+      overallAcc.totalUniqueConditions += m.uniqueConditions;
+      overallAcc.totalUniqueStatementBytes += m.uniqueStatementBytes;
+      overallAcc.totalUniqueCalls += m.uniqueCalls;
+      overallAcc.totalUniqueMemStores += m.uniqueMemStores;
+      overallAcc.totalUniqueReturns += m.uniqueReturns;
 
       sAcc.undeclaredNames += m.undeclaredCount;
       sAcc.emptyBlocks += m.emptyBlocks;
@@ -881,9 +1451,15 @@ export async function measureCorpus({
       sAcc.totalCasts += m.castCount;
       sAcc.totalBytes += m.bytes;
       sAcc.totalLines += m.lines;
+      sAcc.totalUniqueStatements += m.uniqueStatements;
+      sAcc.totalUniqueConditions += m.uniqueConditions;
+      sAcc.totalUniqueStatementBytes += m.uniqueStatementBytes;
+      sAcc.totalUniqueCalls += m.uniqueCalls;
+      sAcc.totalUniqueMemStores += m.uniqueMemStores;
+      sAcc.totalUniqueReturns += m.uniqueReturns;
 
       if (runClang) {
-        clangJobs.push({ idx, stratum, text });
+        clangJobs.push({ idx, stratum, text, diagnostic });
       }
     }
   }
@@ -903,6 +1479,7 @@ export async function measureCorpus({
         const job = clangJobs[jobIdx];
         const res = await clangEval(job.text);
         if(functionEvidence)functionEvidence.get(job.idx).clang={ok:res.ok,errorKind:res.ok?null:(res.errorKind||'other_error')};
+        job.diagnostic.clang = res.ok ? 'pass' : (res.errorKind || 'other_error');
         const sAcc = stratumAccs.get(job.stratum);
         overallAcc.clangCheckedCount++;
         sAcc.clangCheckedCount++;
@@ -939,6 +1516,7 @@ export async function measureCorpus({
     overall,
     byStratum,
     functionMetrics,
+    functionDiagnostics,
     ...(functionEvidence ? {functionEvidence:[...functionEvidence.values()]} : {}),
     errorKinds: overall.errorKinds,
   };
@@ -971,6 +1549,173 @@ function computePairedQuality(curFnMetrics, baseFnMetrics) {
     baseUndeclared,
     curEmptyBlocks,
     baseEmptyBlocks,
+  };
+}
+
+const SEMANTIC_INVARIANT_KEYS = [
+  'uniqueStatements',
+  'uniqueConditions',
+  'uniqueStatementBytes',
+  'uniqueCalls',
+  'uniqueMemStores',
+  'uniqueReturns',
+];
+
+function hasSemanticDiagnostic(diag) {
+  return Boolean(diag)
+    && typeof diag === 'object'
+    && typeof diag.sha256 === 'string' && /^[0-9a-f]{64}$/.test(diag.sha256)
+    && diag.bodyFound === true
+    && diag.helperBlocksValid === true
+    && Array.isArray(diag.helperIds)
+    && diag.helperIds.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id))
+    && (diag.controlProofId === null || (typeof diag.controlProofId === 'string' && /^[0-9a-f]{64}$/.test(diag.controlProofId)))
+    && SEMANTIC_INVARIANT_KEYS.every((k) => Number.isInteger(diag[k]) && diag[k] >= 0)
+    && Array.isArray(diag.statementIds)
+    && diag.statementIds.length === diag.uniqueStatements
+    && diag.statementIds.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id))
+    && new Set(diag.statementIds).size === diag.statementIds.length
+    && Array.isArray(diag.conditionIds)
+    && diag.conditionIds.length === diag.uniqueConditions
+    && diag.conditionIds.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id))
+    && new Set(diag.conditionIds).size === diag.conditionIds.length;
+}
+
+// Fail-closed content and control-flow check for totalBytes >= 15% reductions.
+// Changed bodies require a matching supported ordered control proof. EVERY
+// baseline status===0 function must additionally preserve
+// 100% of its unique statements, unique branch conditions (if/while/for/switch),
+// unique statement bytes, unique calls, unique memory stores, and unique returns.
+export function verifyTotalBytesDeduplication(current, baseline) {
+  const curDiags = current?.functionDiagnostics;
+  const baseDiags = baseline?.functionDiagnostics;
+  const curOverall = current?.overall;
+  const baseOverall = baseline?.overall;
+  if (!curDiags || !baseDiags || typeof curDiags !== 'object' || typeof baseDiags !== 'object') {
+    return { verified: false, reason: 'missing per-function diagnostics' };
+  }
+  if ((curOverall?.emptyOutputCount ?? 0) > 0) {
+    return { verified: false, reason: 'non-zero emptyOutputCount' };
+  }
+  const baseSuccessIds = Object.keys(baseDiags).filter((id) => baseDiags[id]?.status === 0);
+  if (baseSuccessIds.length === 0) {
+    return { verified: false, reason: 'no baseline succeeded functions' };
+  }
+  if (Number.isInteger(baseOverall?.successCount) && baseSuccessIds.length !== baseOverall.successCount) {
+    return {
+      verified: false,
+      reason: `functionDiagnostics succeeded count (${baseSuccessIds.length}) does not match baseline.overall.successCount (${baseOverall.successCount})`,
+    };
+  }
+  let pairedCount = 0;
+  let shrinkingFunctions = 0;
+  let baseUniqueStmts = 0;
+  let curUniqueStmts = 0;
+  let baseUniqueConds = 0;
+  let curUniqueConds = 0;
+  let curCoveredConds = 0;
+  let baseUniqueBytes = 0;
+  let curUniqueBytes = 0;
+  let baseUniqueCalls = 0;
+  let curUniqueCalls = 0;
+  let baseUniqueMemStores = 0;
+  let curUniqueMemStores = 0;
+  let baseUniqueReturns = 0;
+  let curUniqueReturns = 0;
+  const droppedFunctions = [];
+
+  for (const id of baseSuccessIds) {
+    const b = baseDiags[id];
+    const c = curDiags[id];
+    if (!c || c.status !== 0) {
+      return { verified: false, reason: `baseline succeeded function ${id} did not succeed in current` };
+    }
+    if (!hasSemanticDiagnostic(b) || !hasSemanticDiagnostic(c)) {
+      return { verified: false, reason: `missing semantic invariants for function ${id}` };
+    }
+    pairedCount++;
+    if (typeof c.bytes === 'number' && typeof b.bytes === 'number' && c.bytes < b.bytes) {
+      shrinkingFunctions++;
+    }
+    baseUniqueStmts += b.uniqueStatements;
+    curUniqueStmts += c.uniqueStatements;
+    baseUniqueConds += b.uniqueConditions;
+    curUniqueConds += c.uniqueConditions;
+    const provenControl = b.controlProofId !== null && b.controlProofId === c.controlProofId;
+    curCoveredConds += provenControl ? Math.max(b.uniqueConditions, c.uniqueConditions) : c.uniqueConditions;
+    baseUniqueBytes += b.uniqueStatementBytes;
+    curUniqueBytes += c.uniqueStatementBytes;
+    baseUniqueCalls += b.uniqueCalls;
+    curUniqueCalls += c.uniqueCalls;
+    baseUniqueMemStores += b.uniqueMemStores;
+    curUniqueMemStores += c.uniqueMemStores;
+    baseUniqueReturns += b.uniqueReturns;
+    curUniqueReturns += c.uniqueReturns;
+
+    const deficits = {};
+    // Inclusion of statement/condition sets alone cannot preserve else,
+    // loop, goto, break, ordering, or multiplicity. A changed body must have
+    // an independently matching ordered terminal proof, or fail closed.
+    if (b.sha256 !== c.sha256 && !provenControl) {
+      deficits.controlFlow = { baseline: b.controlProofId, current: c.controlProofId };
+    }
+    // Hash the complete guarded helper, including directives and body. No
+    // removed/replaced helper may authorize the large-byte-drop exception.
+    if (JSON.stringify(b.helperIds) !== JSON.stringify(c.helperIds)) {
+      deficits.helperIds = { baseline: b.helperIds, current: c.helperIds };
+    }
+    const currentStatements = new Set(c.statementIds);
+    const missing = b.statementIds.filter(stmt => !currentStatements.has(stmt));
+    if (missing.length) deficits.statementIds = { missingCount: missing.length, missingSample: missing.slice(0, 10) };
+    const currentConditions = new Set(c.conditionIds);
+    const missingConditions = b.conditionIds.filter(cond => !currentConditions.has(cond));
+    if (!provenControl && missingConditions.length) {
+      deficits.conditionIds = { missingCount: missingConditions.length, missingSample: missingConditions.slice(0, 10) };
+    }
+    for (const k of SEMANTIC_INVARIANT_KEYS) {
+      if (k === 'uniqueConditions' && provenControl) continue;
+      if (c[k] < b[k]) deficits[k] = { baseline: b[k], current: c[k], delta: c[k] - b[k] };
+    }
+    if (Object.keys(deficits).length > 0) {
+      droppedFunctions.push({ idx: id, deficits });
+    }
+  }
+
+  if (droppedFunctions.length > 0) {
+    return {
+      verified: false,
+      reason: `${droppedFunctions.length} function(s) lack verified semantic body/control-flow preservation`,
+      pairedCount,
+      shrinkingFunctions,
+      droppedCount: droppedFunctions.length,
+      droppedSample: droppedFunctions.slice(0, 10),
+    };
+  }
+  if (
+    curUniqueBytes < baseUniqueBytes
+    || curUniqueStmts < baseUniqueStmts
+    || curCoveredConds < baseUniqueConds
+    || curUniqueCalls < baseUniqueCalls
+    || curUniqueMemStores < baseUniqueMemStores
+    || curUniqueReturns < baseUniqueReturns
+  ) {
+    return {
+      verified: false,
+      reason: 'aggregate unique semantic body metrics decreased',
+      pairedCount,
+      shrinkingFunctions,
+    };
+  }
+  return {
+    verified: true,
+    pairedCount,
+    shrinkingFunctions,
+    uniqueStatementBytesDelta: curUniqueBytes - baseUniqueBytes,
+    uniqueStatementsDelta: curUniqueStmts - baseUniqueStmts,
+    uniqueConditionsDelta: curUniqueConds - baseUniqueConds,
+    uniqueCallsDelta: curUniqueCalls - baseUniqueCalls,
+    uniqueMemStoresDelta: curUniqueMemStores - baseUniqueMemStores,
+    uniqueReturnsDelta: curUniqueReturns - baseUniqueReturns,
   };
 }
 
@@ -1103,20 +1848,26 @@ export function compareCorpusReports(current, baseline, { requireFunctionEvidenc
     });
   }
 
-  // 3. Total output bytes drop guard (>= 15% drop fails closed)
+  // 3. Total output bytes drop guard (>= 15% drop fails closed unless changed
+  //    bodies have matching ordered control proofs and all semantic invariants).
   let totalBytesDelta = null;
+  let totalBytesDeduplication = null;
   if (typeof cur.totalBytes === 'number' && typeof base.totalBytes === 'number') {
     totalBytesDelta = cur.totalBytes - base.totalBytes;
     if (base.totalBytes > 0) {
       const dropRatio = (base.totalBytes - cur.totalBytes) / base.totalBytes;
       if (dropRatio >= MAX_TOTAL_BYTES_DROP_RATIO - eps) {
-        regressions.push({
-          metric: 'totalBytes',
-          baseline: base.totalBytes,
-          current: cur.totalBytes,
-          delta: totalBytesDelta,
-          dropRatio: Number(dropRatio.toFixed(6)),
-        });
+        totalBytesDeduplication = verifyTotalBytesDeduplication(current, baseline);
+        if (!totalBytesDeduplication.verified) {
+          regressions.push({
+            metric: 'totalBytes',
+            baseline: base.totalBytes,
+            current: cur.totalBytes,
+            delta: totalBytesDelta,
+            dropRatio: Number(dropRatio.toFixed(6)),
+            semanticVerification: totalBytesDeduplication,
+          });
+        }
       }
     }
   }
@@ -1283,6 +2034,7 @@ export function compareCorpusReports(current, baseline, { requireFunctionEvidenc
   return {
     ok: regressions.length === 0,
     qualityMode,
+    ...(totalBytesDeduplication ? { totalBytesDeduplication } : {}),
     functionChanges: functionComparison.changes,
     regressions,
     deltas: {
@@ -1296,6 +2048,27 @@ export function compareCorpusReports(current, baseline, { requireFunctionEvidenc
       totalBytes: totalBytesDelta,
     },
   };
+}
+
+// Diagnostic only: never changes the fail-closed quality thresholds or verdict.
+export function compareFunctionDiagnostics(current, baseline) {
+  const cur = current.functionDiagnostics;
+  const base = baseline.functionDiagnostics;
+  if (!cur || !base) return null;
+  const ids = new Set([...Object.keys(cur), ...Object.keys(base)]);
+  const changed = [];
+  for (const idx of ids) {
+    const before = base[idx] ?? null;
+    const after = cur[idx] ?? null;
+    if (JSON.stringify(before) === JSON.stringify(after)) continue;
+    changed.push({ idx, before, after, byteDelta: (after?.bytes ?? 0) - (before?.bytes ?? 0) });
+  }
+  return changed.sort((a, b) => a.byteDelta - b.byteDelta || Number(a.idx) - Number(b.idx));
+}
+
+export function summarizeFunctionDeltasForLog(deltas, limit = 20) {
+  if (!Array.isArray(deltas)) return [];
+  return deltas.slice(0, limit).map(({ idx, byteDelta }) => ({ idx, byteDelta }));
 }
 
 function writeJsonAtomic(filePath, obj) {
@@ -1385,16 +2158,21 @@ if (isMain) {
       const baseline = JSON.parse(fs.readFileSync(opts.comparePath, 'utf8'));
       const cmp = compareCorpusReports(report, baseline, { requireFunctionEvidence: opts.includeFunctionEvidence });
       report.comparison = cmp;
+      report.functionDeltas = compareFunctionDiagnostics(report, baseline);
+      console.log('Per-function byte deltas (diagnostic only):',
+        JSON.stringify(summarizeFunctionDeltasForLog(report.functionDeltas, 20)));
       if (opts.outPath) {
         writeJsonAtomic(opts.outPath, report);
       }
-      console.log(JSON.stringify(report, null, 2));
+      const { functionDiagnostics: _details, functionDeltas: _deltas, ...summary } = report;
+      console.log(JSON.stringify(summary, null, 2));
       if (!cmp.ok) {
         console.error('G-RECOMPILE regression detected:', JSON.stringify(cmp.regressions));
         process.exit(1);
       }
     } else {
-      console.log(JSON.stringify(report, null, 2));
+      const { functionDiagnostics: _details, functionDeltas: _deltas, ...summary } = report;
+      console.log(JSON.stringify(summary, null, 2));
     }
   } else {
     const res = measureGoldenManifest({ runClang: opts.runClang });

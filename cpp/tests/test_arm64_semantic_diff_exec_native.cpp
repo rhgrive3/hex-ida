@@ -61,6 +61,7 @@ struct Arm64DiffCase {
   RetKind ret_kind;
   bool may_be_unsupported = false;
   std::vector<InputVec> inputs;
+  uint32_t min_structured_loops = 0u;
 };
 
 static void encode_le32(uint8_t* dst, uint32_t w) {
@@ -567,6 +568,26 @@ static std::vector<Arm64DiffCase> build_cases() {
     1, {ArgKind::U32}, RetKind::U32, false,
     {{0x100000000ULL}, {1}, {6}, {9}}});
 
+  // The inner zero exit adds 7, while the parity exit adds 3 per
+  // iteration. Both paths reach the outer header through different copies.
+  cs.push_back({"nested_exits_scoped", "control",
+    {0xb9400043u, 0xb4000140u, 0xd1000400u, 0xaa0103e4u, 0xb40000a4u,
+     0xd1000484u, 0x11000c63u, 0x3607ff44u, 0x17fffffcu, 0x11001c63u,
+     0x17fffff7u, 0xb9000043u, 0x2a0303e0u, 0xd65f03c0u},
+    3, {ArgKind::U64, ArgKind::U64, ArgKind::PTR_MEM}, RetKind::U32, false,
+    {{{0, 3, 0}, 40}, {{1, 0, 0}, 55}, {{3, 1, 0}, 0xfffffffdu},
+     {{4, 2, 0}, 13}, {{8, 3, 0}, 22}, {{5, 6, 0}, 17}}, 2u});
+
+  // A reducible countdown is followed by a cycle entered at either
+  // of two blocks. The countdown can be structured independently.
+  cs.push_back({"irreducible_after_loop", "control",
+    {0x52800002u, 0xb4000080u, 0xd1000400u, 0x11000442u, 0x17fffffdu,
+     0x360000a1u, 0x11001c42u, 0xb40000e1u, 0xd1000421u, 0x14000001u,
+     0x11001442u, 0xb4000061u, 0xd1000421u, 0x17fffff9u, 0x2a0203e0u,
+     0xd65f03c0u},
+    2, {ArgKind::U64, ArgKind::U64}, RetKind::U32, false,
+    {{0, 0}, {3, 0}, {8, 1}, {2, 2}, {4, 3}, {7, 8}}, 1u});
+
   // 14. 3-way switch-like dispatch
   cs.push_back({"switch_3way", "control",
     {0x7100001Fu, 0x540000E0u, 0x7100041Fu, 0x540000E0u, 0x7100081Fu, 0x540000E0u,
@@ -888,8 +909,23 @@ int main() {
       continue;
     }
 
+    const std::string emitted(r.text, r.text_len);
+    if (c.min_structured_loops) {
+      size_t pos = 0u;
+      uint32_t loops = 0u;
+      while ((pos = emitted.find("while (", pos)) != std::string::npos) {
+        ++loops;
+        pos += sizeof("while (") - 1u;
+      }
+      if (loops < c.min_structured_loops) {
+        ++failed;
+        std::printf("[diff] %-24s RECOVERY_FAIL (%u structured loops)\n", c.name, loops);
+        continue;
+      }
+    }
+
     // 3. Emit C11 + UBSan driver and compile
-    const std::string driver_src = build_driver_c(c, std::string(r.text, r.text_len));
+    const std::string driver_src = build_driver_c(c, emitted);
     const fs::path src_path = tmp_dir / (std::string(c.name) + ".c");
     const fs::path bin_path = tmp_dir / c.name;
     const fs::path log_path = tmp_dir / (std::string(c.name) + ".log");
