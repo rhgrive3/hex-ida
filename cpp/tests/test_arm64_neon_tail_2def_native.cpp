@@ -143,8 +143,8 @@ int main() {
     const uint32_t w_str_d0[] = {kLdrQ0_X0, kStrD0_X1, kRet};
     decompile_check(w_str_d0, "q_load_scalar_d_store_extract", true);
 
-    // Consume GP return explicitly so return bank is unambiguous; bare
-    // `ldr q0, [x0]; bl; ret` must fail closed as return-bank-ambiguous (PR #10016).
+    // Consume GP return explicitly so the return bank is unambiguous.
+    // The bare call/return case below emits best-effort C with loss flags (#10016).
     const uint32_t w_call_q0[] = {kLdrQ0_X0, kBl4000, 0x91000400u /* add x0, x0, #1 */, kRet};
     decompile_check(w_call_q0, "q_load_vector_call_arg", true, "hex_vec128_t");
     const uint32_t w_call_q0_ambig[] = {kLdrQ0_X0, kBl4000, kRet};
