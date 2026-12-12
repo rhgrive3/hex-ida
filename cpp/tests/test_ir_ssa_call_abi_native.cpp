@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <initializer_list>
+#include <string>
 
 #include "../include/hex_abi.hpp"
 #include "../src/abi/arm64_abi_classifier.hpp"
@@ -1080,9 +1083,33 @@ static void build_unproto(Built& b, const uint32_t* words, uint32_t n, bool opti
   opts.preserve_unprototyped_call_args = true;
   opts.darwin_abi = (variant == Arm64AbiVariant::DARWIN_ARM64 ||
                      variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+  opts.is_swift_abi = (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64);
   CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, words, n, kBase, &opts, &b.fn) == HEX_OK);
   b.table = SsaCallAbiTable{};
   CHECK(materialize_ssa_call_sites(b.fn, variant, nullptr, b.site_arena, &b.table) == HEX_OK);
+}
+
+static bool resolve_fixed(void* user, uint64_t /*target*/, uint32_t /*call_inst_id*/,
+                          CallPrototype* out) {
+  if (!user || !out) return false;
+  *out = *static_cast<const CallPrototype*>(user);
+  return true;
+}
+
+static void build_with_proto(Built& b, const uint32_t* words, uint32_t n,
+                             Arm64AbiVariant variant, const SsaCallProtoLookup* lookup) {
+  b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  b.site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+  b.fn = SsaFunction{};
+  SsaBuildOptions opts{};
+  opts.run_optimize = true;
+  opts.preserve_unprototyped_call_args = true;
+  opts.darwin_abi = (variant == Arm64AbiVariant::DARWIN_ARM64 ||
+                     variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+  opts.is_swift_abi = (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+  CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, words, n, kBase, &opts, &b.fn) == HEX_OK);
+  b.table = SsaCallAbiTable{};
+  CHECK(materialize_ssa_call_sites(b.fn, variant, lookup, b.site_arena, &b.table) == HEX_OK);
 }
 
 static uint32_t count_mem_flags_at_pc(const SsaFunction& fn, IrOp op, uint32_t word_idx, uint8_t mask,
@@ -1282,10 +1309,27 @@ static void test_callee_saved_spill_marking() {
     build_unproto(b, prog, 7u, true);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL) == 0u);
-    // Not a proven spill, but the full reload of [sp, #0] after the call
-    // proves the slot is not an outgoing argument: AAPCS64 callees may
-    // overwrite their stack arguments, so the caller could not reload x19.
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    // Not a proven spill (`x19` is read as data). Both AAPCS64 (forwarded
+    // incoming x1..x7 bank overflow) and Darwin ARM64 (anonymous stack varargs)
+    // can pass stack args at [sp, #0]; a post-call reload of x19 does NOT prove
+    // the slot was not read as a stack arg (PR #10016 review a9bbc3ed / 4868479988).
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    Built bd;
+    build_unproto(bd, prog, 7u, true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(bd.table.count == 1u && bd.table.sites[0].unprototyped_stack_args_unknown);
+    TypeDesc arg0 = t_int("uint64_t", 64u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = &arg0;
+    proto.arg_count = 1u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    Built bp;
+    build_with_proto(bp, prog, 7u, Arm64AbiVariant::AAPCS64, &lookup);
+    CHECK(bp.table.count == 1u && !bp.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 2d. Counterexample: data-read of spill slot -> NOT callee spill.
@@ -1320,9 +1364,26 @@ static void test_callee_saved_spill_marking() {
     build_unproto(b, prog, 7u, true);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 4u, IR_MEM_CALLEE_SPILL) == 0u);
-    // The slot escapes as a pointer argument (x0), so it is not a spill; the
-    // full reload after the call still proves it is not a stack argument.
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    // The slot escapes as a pointer argument (x0), so it is not a spill. Both
+    // AAPCS64 (forwarded x1..x7 bank overflow) and Darwin ARM64 MUST fail closed
+    // without a prototype; a known non-variadic prototype resolves cleanly.
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    Built bd;
+    build_unproto(bd, prog, 7u, true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(bd.table.count == 1u && bd.table.sites[0].unprototyped_stack_args_unknown);
+    TypeDesc arg0 = t_int("uint64_t", 64u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = &arg0;
+    proto.arg_count = 1u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    Built bp;
+    build_with_proto(bp, prog, 7u, Arm64AbiVariant::AAPCS64, &lookup);
+    CHECK(bp.table.count == 1u && !bp.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 2f. Counterexample: loop memory cycle with store overwriting spill slot -> NOT callee spill.
@@ -1359,26 +1420,142 @@ static void test_callee_saved_spill_marking() {
   }
 }
 
+static void test_full_fp_prefix_local_vs_outgoing_stack_args() {
+  // Load nine independent doubles; v0..v7 exhaust the FP bank while
+  // the ordinary v16 store occupies the first outgoing stack slot.
+  const uint32_t prog[] = {
+      enc_sub_sp(16u),
+      0xFD400260u, 0xFD400661u, 0xFD400A62u, 0xFD400E63u,
+      0xFD401264u, 0xFD401665u, 0xFD401A66u, 0xFD401E67u,
+      0xFD402270u, // ldr d16, [x19, #64]
+      0xFD0003F0u, // str d16, [sp]
+      enc_bl(16),
+      enc_add_sp(16u),
+      enc_ret(),
+  };
+  Built b;
+  build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+  CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  CHECK(b.fn.insts[b.table.sites[0].call_inst_id].call_arg_cnt == 8u);
+
+  // Same FP register prefix, but the ordinary spill occurs after the call:
+  // it cannot be an outgoing argument to that earlier call.
+  const uint32_t local[] = {
+      enc_sub_sp(16u),
+      0xFD400260u, 0xFD400661u, 0xFD400A62u, 0xFD400E63u,
+      0xFD401264u, 0xFD401665u, 0xFD401A66u, 0xFD401E67u,
+      enc_bl(16),
+      0xFD402270u, 0xFD0003F0u, 0xFD4003E0u,
+      enc_add_sp(16u),
+      enc_ret(),
+  };
+  Built b_local;
+  build_unproto(b_local, local, sizeof(local) / sizeof(local[0]), true, Arm64AbiVariant::AAPCS64);
+  CHECK(b_local.table.count == 1u && !b_local.table.sites[0].unprototyped_stack_args_unknown);
+}
+
+static void test_partial_fp_bank_hfa_overflow() {
+  // Five independent double arguments followed by a four-double HFA.
+  // The remaining three FP registers cannot hold the HFA, which is stored
+  // in its entirety at the first outgoing stack slot.
+  const uint32_t prog[] = {
+      enc_sub_sp(32u),
+      0xFD400260u, 0xFD400661u, 0xFD400A62u, 0xFD400E63u, 0xFD401264u,
+      0xFD401670u, 0xFD401A71u, 0xFD401E72u, 0xFD402273u,
+      0xFD0003F0u, 0xFD0007F1u, 0xFD000BF2u, 0xFD000FF3u,
+      enc_bl(16), enc_add_sp(32u), enc_ret(),
+  };
+  Built b;
+  build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+  CHECK(b.table.count == 1u);
+  CHECK(b.fn.insts[b.table.sites[0].call_inst_id].call_arg_cnt == 5u);
+  CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+
+  const uint32_t local[] = {
+      enc_sub_sp(32u),
+      0xFD400260u, 0xFD400661u, 0xFD400A62u, 0xFD400E63u, 0xFD401264u,
+      enc_bl(16),
+      0xFD401670u, 0xFD0003F0u, 0xFD4003E0u,
+      enc_add_sp(32u), enc_ret(),
+  };
+  Built l;
+  build_unproto(l, local, sizeof(local) / sizeof(local[0]), true, Arm64AbiVariant::AAPCS64);
+  CHECK(l.table.count == 1u);
+  CHECK(!l.table.sites[0].unprototyped_stack_args_unknown);
+}
+
+static void test_darwin_opaque_sparse_vararg_stack_store() {
+  // x0 is the sole fixed argument; the anonymous uint64_t is on the stack.
+  const uint32_t prog[] = {
+      enc_sub_sp(16u), enc_movz(0u, 1u), enc_movz(9u, 42u),
+      enc_str_x_sp(9u, 0u), enc_bl(16), enc_add_sp(16u), enc_ret(),
+  };
+  {
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Swift ABI (DARWIN_SWIFT_ARM64): wrappers forwarding unchanged x1..x7 can still
+  // pass a 9th fixed argument on [sp], so [sp, #0..7] stores must remain checked.
+  {
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+    CHECK(b.fn.is_swift_abi);
+    CHECK(b.table.count == 1u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // A nonescaping ordinary local stored only after the opaque call is not
+  // an argument to that call; the memory SSA traversal excludes it.
+  const uint32_t local[] = {
+      enc_sub_sp(16u), enc_movz(0u, 1u), enc_bl(16),
+      enc_movz(9u, 42u), enc_str_x_sp(9u, 0u), enc_ldr_x_sp(0u, 0u),
+      enc_add_sp(16u), enc_ret(),
+  };
+  Built l;
+  build_unproto(l, local, sizeof(local) / sizeof(local[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+  CHECK(l.table.count == 1u && !l.table.sites[0].unprototyped_stack_args_unknown);
+}
+
 static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
-  // 1. L-after: full x0..x7 prefix, local at [sp, #0] stored before call and reloaded after call -> safe!
+  // 1. PR #10016 review 047a99d6 / 4867976228: full x0..x7 prefix with ordinary
+  //    store at [sp, #0] and post-call reload (NO SP pointer escape!) MUST fail
+  //    closed without a prototype because an opaque callee may read/modify its
+  //    incoming stack-argument slot; a known 8-arg non-variadic prototype proves
+  //    zero stack arguments.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),         // 0
         enc_movz(8u, 77u),       // 1
-        enc_str_x_sp(8u, 0u),    // 2: local at [sp, #0]
+        enc_str_x_sp(8u, 0u),    // 2: [sp, #0]
         enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
         enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
         enc_bl(16),              // 11
-        enc_ldr_x_sp(0u, 0u),    // 12: reload after call -> L-after!
+        enc_ldr_x_sp(0u, 0u),    // 12: post-call reload does NOT rule out stack arg
         enc_add_sp(16u),         // 13
         enc_ret(),               // 14
     };
     Built b;
     build_unproto(b, prog, 15u, true);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+
+    TypeDesc args[8];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 8u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    Built bp;
+    build_with_proto(bp, prog, 15u, Arm64AbiVariant::AAPCS64, &lookup);
+    CHECK(bp.table.count == 1u && !bp.table.sites[0].unprototyped_stack_args_unknown);
   }
 
-  // 2. L-escaped-ptr: full x0..x7 prefix, local at [sp, #0], x7 = &local -> safe!
+  // 2. An opaque call can consume the same bytes both via x7 and on the stack.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),         // 0
@@ -1393,10 +1570,12 @@ static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
     };
     Built b;
     build_unproto(b, prog, 14u, true);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
-  // 3. L-gap: full x0..x7 prefix, store ONLY at [sp, #8] (nothing at [sp, #0]) -> safe!
+  // 3. F-02 (MUST FAIL CLOSED): full x0..x7 prefix, unexplained store at [sp, #8]
+  //    (even with [sp, #0] unwritten, e.g. 16B stack struct with uninit padding at [sp, #0])
+  //    MUST set unprototyped_stack_args_unknown == true.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),         // 0
@@ -1410,7 +1589,7 @@ static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
     };
     Built b;
     build_unproto(b, prog, 14u, true);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 4. Fail-closed: real 9th stack arg at [sp, #0] with post-call overwrite before ldr -> unknown == true!
@@ -1449,6 +1628,70 @@ static void test_full_gp_prefix_local_vs_outgoing_stack_args() {
     };
     Built b;
     build_unproto(b, prog, 16u, true);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Review 4849534573: a reload at SP+0 does not classify SP+8 as a
+  // caller local. The callee can read both stacked arguments and then
+  // write the result through x0, which aliases the first slot.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_stp_x_off(29u, 30u, 31u, 16),
+        enc_add_x_sp(29u, 16u),
+        enc_movz(8u, 99u), enc_movz(9u, 100u),
+        enc_str_x_sp(8u, 0u), enc_str_x_sp(9u, 8u),
+        enc_add_x_sp(0u, 0u),
+        enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_bl(16),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 16),
+        enc_add_sp(32u), enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Review 4849534573 residual negative 1: 1-stack-arg variant where x0 = sp
+  // aliases [sp, #0] and caller reloads [sp, #0] after the call. Callee may
+  // consume arg 9 then overwrite [sp, #0] via x0, so must stay fail-closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_stp_x_off(29u, 30u, 31u, 16),
+        enc_add_x_sp(29u, 16u),
+        enc_movz(8u, 99u),
+        enc_str_x_sp(8u, 0u),
+        enc_add_x_sp(0u, 0u),
+        enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_bl(16),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 16),
+        enc_add_sp(32u), enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Review 4849534573 residual negative 2: partial 4-byte reload of an 8-byte
+  // stack store at [sp, #0] cannot prove the upper 4 bytes are not a stack arg.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_stp_x_off(29u, 30u, 31u, 16),
+        enc_add_x_sp(29u, 16u),
+        enc_movz(8u, 99u),
+        enc_str_x_sp(8u, 0u),
+        enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_bl(16),
+        0xB94003E0u,  // ldr w0, [sp, #0] (only 4 bytes of 8-byte store)
+        enc_ldp_x_off(29u, 30u, 31u, 16),
+        enc_add_sp(32u), enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
     CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 }
@@ -1506,11 +1749,12 @@ static void test_deep_unbounded_sp_and_memory_ssa() {
   build_unproto(b_unproto, prog, n, true);
   CHECK(b_unproto.table.count == 1u && b_unproto.table.sites[0].unprototyped_stack_args_unknown);
 
-  // 3. Same >310-store chain WITHOUT writing [sp, #0] (only [sp, #16]) -> unprototyped_stack_args_unknown == false!
+  // 3. F-02: Same >310-store chain writing unexplained [sp, #16] (without [sp, #0])
+  //    MUST STILL fail closed (no L-gap bypass for off >= 8).
   prog[arg9_word + 1u] = enc_str_x_sp(8u, 16u);  // move store from [sp, #0] to [sp, #16]
-  Built b_safe;
-  build_unproto(b_safe, prog, n, true);
-  CHECK(b_safe.table.count == 1u && !b_safe.table.sites[0].unprototyped_stack_args_unknown);
+  Built b_high;
+  build_unproto(b_high, prog, n, true);
+  CHECK(b_high.table.count == 1u && b_high.table.sites[0].unprototyped_stack_args_unknown);
 
   // 4. Darwin variadic 4-byte store at [sp, #0] followed by >300 disjoint stores -> clean upper 4 bytes!
   static uint32_t dprog[400];
@@ -1648,7 +1892,8 @@ static void test_fp_anchor_and_dynamic_sp_interval() {
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
     CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 2u);
     CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_LOAD, 8u, IR_MEM_CALLEE_SPILL, true) == 2u);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    // F-04: str w8, [x9] writes [sp, #0..31] with unchanged OP_PARAMs in x0..x7 -> fail-closed.
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
   }
 
   // 3. Negative (MUST REJECT): Bounded local array `and x9, x0, #15; lsl #2` accesses [-64, 0),
@@ -1898,6 +2143,9 @@ static void test_sound_prologue_fp_simd_str_shrinkwrap_and_darwin_variadic() {
 
   // 2. Negative: sub sp, sp, #48; str x20, [sp, #16]; stp x29, x30, [sp, #32]; add x29, sp, #32.
   //    x20 is never reloaded, so its slot is not proven to be a callee save.
+  //    An unwritten [sp, #0] does not exclude it either: a 16-byte stack
+  //    aggregate may leave its first eight bytes unwritten (F-02). Both this
+  //    and 2b, which writes [sp, #0] first, stay open.
   {
     const uint32_t prog[] = {
         0xD100C3FFu,                      // 0: sub sp, sp, #48
@@ -1908,10 +2156,28 @@ static void test_sound_prologue_fp_simd_str_shrinkwrap_and_darwin_variadic() {
         0xA9427BFDu,                      // 5: ldp x29, x30, [sp, #32]
         0x14000010u,                      // 6: b tail_helper
     };
-    Built b;
-    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
-    CHECK(b.table.count >= 1u);
-    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count >= 1u);
+      CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+    const uint32_t prog_b[] = {
+        0xD100C3FFu,                      // 0: sub sp, sp, #48
+        0xF9000BF4u,                      // 1: str x20, [sp, #16]
+        0xA9027BFDu,                      // 2: stp x29, x30, [sp, #32]
+        0x910083FDu,                      // 3: add x29, sp, #32
+        0xF90003E9u,                      // 4: str x9, [sp]
+        enc_bl(16),                       // 5: bl helper
+        0xA9427BFDu,                      // 6: ldp x29, x30, [sp, #32]
+        0x14000010u,                      // 7: b tail_helper
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog_b, sizeof(prog_b) / sizeof(prog_b[0]), true, variant);
+      CHECK(b.table.count >= 1u);
+      CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+    }
   }
 
   // 3. Negative: Shrink-wrapped cold-block prologue (block > 0) with stp x20, x19 before stp x29, x30.
@@ -1986,7 +2252,12 @@ static void test_aapcs64_call_return_plan_unproto_args() {
     CHECK(res.text != nullptr && std::strstr(res.text, "hex_ret_gp2_t") != nullptr);
   }
 
-  // 2. Positive (VEC v0 interior clobber, x0 unused): bl callee1; fmov d1, #1.0; bl callee2; ret
+  // 2. Positive (VEC v0 interior clobber, x0 unused): bl callee1; fmov d1, #1.0; bl callee2;
+  //    mov x0, #0; ret. The function returns 0 instead of forwarding callee2:
+  //    callee2 receives explicit FP arguments, so forwarding its result is
+  //    ambiguous between X0 and D0 (PR #10016 adversarial review round 3,
+  //    test_scalar_neon_fp_arg_keeps_forward_ambiguous); this case covers
+  //    only the argument plan.
   {
     const uint32_t prog[] = {
         0xA9BF7BFDu,        // stp x29, x30, [sp, #-16]!
@@ -1996,6 +2267,7 @@ static void test_aapcs64_call_return_plan_unproto_args() {
         0x1E6E1001u,        // fmov d1, #1.0
         0x1E612802u,        // fadd d2, d0, d1 (gives d0 proven 64-bit double type while v0 stays OP_CALL_CLOBBER)
         enc_bl(32),         // bl callee2
+        0xD2800000u,        // mov x0, #0
         0xA8C17BFDu,        // ldp x29, x30, [sp], #16
         enc_ret(),          // ret
     };
@@ -2006,7 +2278,7 @@ static void test_aapcs64_call_return_plan_unproto_args() {
     scratch_arena.init_fixed(scr_buf, sizeof(scr_buf));
     IrV2Inputs in{};
     in.words = prog;
-    in.word_count = 9u;
+    in.word_count = 10u;
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
     IrV2Result res{};
@@ -2063,6 +2335,9 @@ static void test_aapcs64_call_return_plan_unproto_args() {
   }
 
   // 5. Negative (MUST FAIL-CLOSE): v0 clobber when x0 of callee1 IS live -> CallReturnPlan skips v0 -> unknown_arg_count > 0!
+  //    Returns 0 rather than forwarding callee2, whose explicit FP arguments
+  //    make a forwarded result ambiguous at the SSA stage first (PR #10016
+  //    adversarial review round 3); the backend argument check is the target.
   {
     const uint32_t prog[] = {
         0xA9BF7BFDu,        // stp x29, x30, [sp, #-16]!
@@ -2071,6 +2346,7 @@ static void test_aapcs64_call_return_plan_unproto_args() {
         0x91000400u,        // add x0, x0, #1 (uses x0!)
         0x1E6E1001u,        // fmov d1, #1.0 (leaves v0 clobbered)
         enc_bl(32),         // bl callee2
+        0xD2800000u,        // mov x0, #0
         0xA8C17BFDu,        // ldp x29, x30, [sp], #16
         enc_ret(),          // ret
     };
@@ -2081,12 +2357,14 @@ static void test_aapcs64_call_return_plan_unproto_args() {
     scratch_arena.init_fixed(scr_buf, sizeof(scr_buf));
     IrV2Inputs in{};
     in.words = prog;
-    in.word_count = 8u;
+    in.word_count = 9u;
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
     IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_ERR_UNSUPPORTED);
-    CHECK(res.validate.unknown_arg_count > 0u);
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK && res.validate.ok && res.text != nullptr);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(std::strstr(res.text, "?") == nullptr);
+    CHECK(std::strstr(res.text, "1.0") != nullptr);
   }
 }
 
@@ -2167,11 +2445,61 @@ static void test_trailing_nonreturn_clobber_phi_trimming() {
     CHECK(b.fn.insts[call_b].call_arg_cnt == 3u);
     CHECK(b.fn.call_args[b.fn.insts[call_b].call_arg_off + 1u] == kNoVal);  // v0 stays kNoVal!
   }
+
+  // 4. Negative (PR #10016 review 0b527814-23fb-4eb8-bc3f-2a8b478060d6):
+  //    An args-only prototype (proto_known=true, ret_proto_known=false) does NOT
+  //    set IR_CALL_CLOBBER_RET_VAL on v0. A PHI joining a local double with that
+  //    call's v0 MUST NOT be trimmed as a provably non-return clobber.
+  {
+    const uint32_t prog[] = {
+        0x34000080u,        // 0: cbz w0, +4 (-> 4: else_blk)
+        0x1E6E1000u,        // 1: fmov d0, #1.0
+        0x52800020u,        // 2: mov w0, #1
+        0x14000003u,        // 3: b +3 (-> 6: merge)
+        enc_bl(16),         // 4: else_blk: bl args_only_proto_fn (target = kBase + 8*4)
+        0x52800040u,        // 5: mov w0, #2 (x0 is overwritten; call_a's x0 unused)
+        enc_bl(32),         // 6: merge: bl unknown_sink (target = kBase + 14*4)
+        enc_ret(),          // 7: ret
+    };
+    const uint64_t kArgsOnlyTarget = kBase + 4u * 4u + 16u * 4u;
+    auto roots_v2 = [](void* user, uint32_t /*call_inst_id*/, uint64_t target,
+                       SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      const uint64_t expected = *static_cast<const uint64_t*>(user);
+      if (target != expected || !out) return false;
+      out->proto_known = true;
+      out->ret_proto_known = false;
+      out->proto_inferred = false;
+      out->reg_mask = 1ULL;  // x0 arg only; return type unknown!
+      out->ret_reg_mask = 0ULL;
+      return true;
+    };
+    Built b{};
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = roots_v2;
+    opts.call_arg_roots_user = const_cast<uint64_t*>(&kArgsOnlyTarget);
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, 8u, kBase, &opts, &b.fn) == HEX_OK);
+    uint32_t call_b = kNoVal;
+    for (uint32_t i = 0u; i < b.fn.num_insts; ++i) {
+      if (!b.fn.insts[i].dead && b.fn.insts[i].op == OP_CALL && b.fn.insts[i].pc == kBase + 6u * 4u) {
+        call_b = i;
+      }
+    }
+    CHECK(call_b != kNoVal);
+    // call_b MUST retain 2 args (x0 and the ambiguous v0 PHI, NOT trim v0 away!).
+    CHECK(b.fn.insts[call_b].call_arg_cnt == 2u);
+  }
 }
 
-// A saved register whose entry value is also read (Swift x20 context) is not a
-// proven spill, but a full reload of its slot after the call still proves the
-// slot is not an outgoing stack argument (AAPCS64: callees may overwrite them).
+// PR #10016 review a9bbc3ed / 4868479988 (HeyDeer):
+// A saved register whose entry value is also read (e.g. Swift x20 context) is
+// not a proven spill; a post-call reload into the same register does NOT prove
+// that an opaque callee did not read [sp, #0] as an outgoing stack/vararg
+// argument (a read-only callee leaves [sp, #0] intact for the restore).
+// Unprototyped calls with possible stack arguments MUST fail closed; a known
+// non-variadic prototype resolves cleanly.
 static void test_saved_value_reloaded_after_call_is_not_stack_arg() {
   const uint32_t ldr_x20_x20 = 0xF9400000u | (20u << 5u) | 20u;  // ldr x20, [x20]
   {
@@ -2185,9 +2513,25 @@ static void test_saved_value_reloaded_after_call_is_not_stack_arg() {
         enc_ldp_x_post(20u, 19u, 31u, 32),  // 6
         enc_ret(),                          // 7
     };
-    Built b;
-    build_unproto(b, prog, 8u, true);
-    CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, 8u, true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.arg_count = 0u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built bp;
+      build_with_proto(bp, prog, 8u, variant, &lookup);
+      CHECK(bp.table.count == 1u && !bp.table.sites[0].unprototyped_stack_args_unknown);
+    }
   }
   // Counterexample: the saved x20 slot at [sp, #0] is never reloaded.
   {
@@ -2351,10 +2695,4517 @@ static void test_entry_sp_narrowing_offsets() {
   ++g_checks;
 }
 
+static void test_sp_escape_select_and_cold_noreturn_saves() {
+  const uint32_t ldr_x20_x20 = 0xF9400000u | (20u << 5u) | 20u;  // ldr x20, [x20]
+  // 1. Negative (MUST FAIL CLOSED - interior pointer / backwards access):
+  //    [sp, #0] spill + CSEL(x0, sp + 32) passed to BL helper must keep [sp, #0]
+  //    observable because the callee may access earlier bytes via negative displacement.
+  {
+    const uint32_t prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(20u, 19u, 31u, 0),    // 1: stp x20, x19, [sp, #0] ([-64, -48))
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 2: stp x29, x30, [sp, #16] ([-48, -32))
+        enc_add_x_sp(29u, 16u),             // 3: add x29, sp, #16
+        0x910083E8u,                        // 4: add x8, sp, #32 (entry_sp - 32)
+        0xF100001Fu,                        // 5: cmp x0, #0
+        0x9A881020u,                        // 6: csel x0, x1, x8, ne
+        enc_bl(16),                         // 7: bl helper
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 8: ldp x29, x30, [sp, #16]
+        enc_ldp_x_off(20u, 19u, 31u, 0),    // 9: ldp x20, x19, [sp, #0]
+        0x910103FFu,                        // 10: add sp, sp, #64
+        enc_ret(),                          // 11: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_FRAME_RECORD) == 0u);
+    // PR #10016 review a9bbc3ed / 4868479988: unbounded SP escape via CSEL
+    // withholds both IR_MEM_CALLEE_SPILL and IR_MEM_PROLOGUE_CALLEE_SAVE, so
+    // post-call reloads of x20/x19/x29/x30 cannot prove zero outgoing stack
+    // args without a prototype; a known non-variadic prototype resolves cleanly.
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    TypeDesc arg0 = t_int("uint64_t", 64u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = &arg0;
+    proto.arg_count = 1u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    Built bp;
+    build_with_proto(bp, prog, sizeof(prog) / sizeof(prog[0]), Arm64AbiVariant::AAPCS64, &lookup);
+    CHECK(bp.table.count == 1u && !bp.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 1b. Negative (MUST FAIL CLOSED): STP x29, x30, [sp, #48] + CSEL(x0, sp + 8) passed to BL helper
+  //     must NOT elide [sp, #48] because helper can read *(ptr + 40) = sp + 48.
+  {
+    const uint32_t prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(20u, 19u, 31u, 32),   // 1: stp x20, x19, [sp, #32] ([-32, -16))
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48] ([-16, 0))
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        0x910023E8u,                        // 4: add x8, sp, #8 (entry_sp - 56)
+        0xF100001Fu,                        // 5: cmp x0, #0
+        0x9A881020u,                        // 6: csel x0, x1, x8, ne
+        enc_bl(16),                         // 7: bl helper
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 8: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(20u, 19u, 31u, 32),   // 9: ldp x20, x19, [sp, #32]
+        0x910103FFu,                        // 10: add sp, sp, #64
+        enc_ret(),                          // 11: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_FRAME_RECORD) == 0u);
+  }
+
+  // 2. Negative: genuinely dynamic SP escape (add x0, sp, x1; bl helper) stays conservative.
+  {
+    const uint32_t prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(20u, 19u, 31u, 32),   // 1: stp x20, x19, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        0x8B2163E0u,                        // 4: add x0, sp, x1
+        enc_bl(16),                         // 5: bl helper
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 6: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(20u, 19u, 31u, 32),   // 7: ldp x20, x19, [sp, #32]
+        0x910103FFu,                        // 8: add sp, sp, #64
+        enc_ret(),                          // 9: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+  }
+
+  // 3. Negative (MUST FAIL CLOSED): non-Darwin AAPCS64 cold non-returning call where
+  //    a shared warm-path save/restore at [sp, #8] is also a potential 10th double arg
+  //    (d0..d7 + [sp, #0] + [sp, #8]) with NO GP prefix (!full_gp_prefix).
+  {
+    const uint32_t prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 0),    // 1: stp x19, x20, [sp, #0] (x20 at [sp, #8])
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        ldr_x20_x20,                        // 4: ldr x20, [x20]
+        0xB40000A0u,                        // 5: cbz x0, +20 (-> 10: cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 6: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 0),    // 7: ldp x19, x20, [sp, #0]
+        0x910103FFu,                        // 8: add sp, sp, #64
+        enc_ret(),                          // 9: ret
+        enc_bl(16),                         // 10: cold: bl cold_fp10_overflow
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 4. Warm-path frame restore does not exclude an opaque cold call
+  //    consuming those same stack slots. The symbol in the comment is not a prototype.
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -32),  // 0: stp x29, x30, [sp, #-32]!
+        enc_add_x_sp(29u, 0u),              // 1: mov x29, sp
+        0x8B2163E0u,                        // 2: add x0, sp, x1 (dynamic SP escape)
+        enc_bl(16),                         // 3: bl helper
+        0xB4000060u,                        // 4: cbz x0, +12 (-> 7: cold)
+        enc_ldp_x_post(29u, 30u, 31u, 32),  // 5: ldp x29, x30, [sp], #32
+        enc_ret(),                          // 6: ret
+        enc_bl(32),                         // 7: cold: bl __stack_chk_fail
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.table.count == 2u);
+    // PR #10016 review a9bbc3ed / 4868479988: dynamic unbounded SP escape
+    // (`add x0, sp, x1`) withholds IR_MEM_CALLEE_SPILL / IR_MEM_PROLOGUE_CALLEE_SAVE
+    // on `stp x29, x30, [sp, #-32]!`, so `bl helper` MUST fail closed without a
+    // prototype (post-call reload does not prove zero outgoing stack args).
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+    // C1-1: Under AAPCS64, prior `bl helper` clobbers x1..x7/v0..v7, so the cold call
+    // cannot overflow register banks and cannot take stack arguments. Darwin/Swift below
+    // still fail closed because anonymous variadic args start at [sp, #0].
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+    for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built darwin;
+      build_unproto(darwin, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(darwin.table.count == 2u);
+      CHECK(darwin.table.sites[0].unprototyped_stack_args_unknown);
+      CHECK(darwin.table.sites[1].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // 5. Negative (MUST FAIL CLOSED): cold non-returning call when saved x20 sits at [sp, #0]
+  //    (off < 8 Darwin variadic slot!) must STILL set unprototyped_stack_args_unknown.
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(20u, 19u, 31u, -32),  // 0: stp x20, x19, [sp, #-32]!
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        ldr_x20_x20,                        // 3: ldr x20, [x20]
+        0xB4000080u,                        // 4: cbz x0, +16 (-> 8: cold)
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 5: ldp x29, x30, [sp, #16]
+        enc_ldp_x_post(20u, 19u, 31u, 32),  // 6: ldp x20, x19, [sp], #32
+        enc_ret(),                          // 7: ret
+        enc_bl(16),                         // 8: cold: bl cold_vararg
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 6. Negative (MUST FAIL CLOSED): Darwin ARM64 cold non-returning call where x20 is saved at
+  //    [sp, #8], restored on the normal path, and the cold path writes [sp, #0] and calls an
+  //    unprototyped noreturn function (x20 at SP+8 could be the 2nd variadic stack arg!).
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(19u, 20u, 31u, -32),  // 0: stp x19, x20, [sp, #-32]! (x20 at [sp, #8])
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        ldr_x20_x20,                        // 3: ldr x20, [x20]
+        0xB4000080u,                        // 4: cbz x0, +16 (-> 8: cold)
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 5: ldp x29, x30, [sp, #16]
+        enc_ldp_x_post(19u, 20u, 31u, 32),  // 6: ldp x19, x20, [sp], #32
+        enc_ret(),                          // 7: ret
+        enc_movz(8u, 42u),                  // 8: cold: mov x8, #42
+        enc_str_x_sp(8u, 0u),               // 9: str x8, [sp, #0]
+        enc_bl(16),                         // 10: bl cold_noreturn_vararg
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // 7. Negative (MUST FAIL CLOSED): non-Darwin AAPCS64 cold non-returning call where
+  //    a shared warm-path save/restore at [sp, #16] can be the 11th double argument
+  //    (d0..d7 + [sp, #0] + [sp, #8] + [sp, #16]) with NO GP prefix.
+  {
+    const uint32_t prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 16),   // 1: stp x19, x20, [sp, #16] (x19 at [sp, #16], x20 at [sp, #24])
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        ldr_x20_x20,                        // 4: ldr x20, [x20]
+        0xB40000A0u,                        // 5: cbz x0, +20 (-> 10: cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 6: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 16),   // 7: ldp x19, x20, [sp, #16]
+        0x910103FFu,                        // 8: add sp, sp, #64
+        enc_ret(),                          // 9: ret
+        0xFD0003E8u,                        // 10: cold: str d8, [sp, #0]   (9th double)
+        0xFD0007E9u,                        // 11: str d9, [sp, #8]         (10th double)
+        enc_bl(16),                         // 12: bl cold_fp11_overflow
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built darwin;
+      build_unproto(darwin, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(darwin.table.count == 1u && darwin.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // 7b. Same frame, and nothing initializes [sp, #0..7] before the cold call.
+  //     That is no proof the saved words are private: a 16-byte stack
+  //     aggregate may leave its first eight bytes unwritten (F-02) and carry
+  //     a saved register's value above them (PR #10016 review threads
+  //     4837077589 and 4838360609). The call stays open in every variant, as
+  //     do a byte store to [sp] (7c) and an escaped stack pointer (7d, 7e).
+  {
+    const uint32_t prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 16),   // 1: stp x19, x20, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        ldr_x20_x20,                        // 4: ldr x20, [x20]
+        0xB40000A0u,                        // 5: cbz x0, +20 (-> 10: cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 6: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 16),   // 7: ldp x19, x20, [sp, #16]
+        0x910103FFu,                        // 8: add sp, sp, #64
+        enc_ret(),                          // 9: ret
+        enc_bl(16),                         // 10: cold: bl cold_noreturn
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+    // 7c. A one-byte write at [sp, #0] on the cold path may start the stack arguments.
+    uint32_t c_prog[12];
+    for (uint32_t i = 0u; i < 10u; ++i) c_prog[i] = prog[i];
+    c_prog[10] = 0x390003E8u;  // strb w8, [sp]
+    c_prog[11] = enc_bl(16);
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, c_prog, 12u, true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+    // 7d. An earlier helper receives SP + 40, above the saves; it may still
+    //     index backwards into [sp, #0..7], so the cold call stays uncertain.
+    const uint32_t d_prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 16),   // 1: stp x19, x20, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_add_x_sp(0u, 40u),              // 4: add x0, sp, #40
+        enc_bl(64),                         // 5: bl helper
+        0xB40000A0u,                        // 6: cbz x0, +20 (-> 11: cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 7: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 16),   // 8: ldp x19, x20, [sp, #16]
+        0x910103FFu,                        // 9: add sp, sp, #64
+        enc_ret(),                          // 10: ret
+        enc_bl(16),                         // 11: cold: bl cold_noreturn
+    };
+    {
+      Built b_darwin;
+      build_unproto(b_darwin, d_prog, sizeof(d_prog) / sizeof(d_prog[0]), true,
+                    Arm64AbiVariant::DARWIN_ARM64);
+      CHECK(b_darwin.table.count == 2u && b_darwin.table.sites[1].unprototyped_stack_args_unknown);
+      // C1-1: Under AAPCS64, prior `bl helper` clobbers x1..x7/v0..v7 so cold call cannot overflow.
+      Built b_aapcs;
+      build_unproto(b_aapcs, d_prog, sizeof(d_prog) / sizeof(d_prog[0]), true,
+                    Arm64AbiVariant::AAPCS64);
+      CHECK(b_aapcs.table.count == 2u && !b_aapcs.table.sites[1].unprototyped_stack_args_unknown);
+    }
+    // 7e. The stack address escapes through memory instead of a call argument.
+    const uint32_t e_prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 16),   // 1: stp x19, x20, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_add_x_sp(8u, 40u),              // 4: add x8, sp, #40
+        0xF9000028u,                        // 5: str x8, [x1]
+        0xB40000A0u,                        // 6: cbz x0, +20 (-> 11: cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 7: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 16),   // 8: ldp x19, x20, [sp, #16]
+        0x910103FFu,                        // 9: add sp, sp, #64
+        enc_ret(),                          // 10: ret
+        enc_bl(16),                         // 11: cold: bl cold_noreturn
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built e;
+      build_unproto(e, e_prog, sizeof(e_prog) / sizeof(e_prog[0]), true, variant);
+      CHECK(e.table.count == 1u && e.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // 8. Negative (MUST FAIL CLOSED): non-Darwin AAPCS64 cold non-returning call with
+  //    x0..x6 live (x7 unused, !full_gp_prefix) and v4..v7 clobbered (!full_fp_prefix),
+  //    where a saved x20 at [sp, #8] can hold the upper 64 bits of a 16-byte __int128
+  //    stack argument at [sp, #0..#15].
+  {
+    const uint32_t prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 0),    // 1: stp x19, x20, [sp, #0] (x20 at [sp, #8])
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_bl(32),                         // 4: bl prior_helper (clobbers v4..v7)
+        ldr_x20_x20,                        // 5: ldr x20, [x20]
+        0xB4000100u,                        // 6: cbz x0, +32 (-> 14: cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 7: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 0),    // 8: ldp x19, x20, [sp, #0]
+        0x910103FFu,                        // 9: add sp, sp, #64
+        enc_ret(),                          // 10: ret
+        0xD503201Fu,                        // 11: nop
+        0xD503201Fu,                        // 12: nop
+        0xD503201Fu,                        // 13: nop
+        enc_movz(0u, 1u),                   // 14: cold: mov x0, #1
+        enc_movz(1u, 2u),                   // 15: mov x1, #2
+        enc_movz(2u, 3u),                   // 16: mov x2, #3
+        enc_movz(3u, 4u),                   // 17: mov x3, #4
+        enc_movz(4u, 5u),                   // 18: mov x4, #5
+        enc_movz(5u, 6u),                   // 19: mov x5, #6
+        enc_movz(6u, 7u),                   // 20: mov x6, #7 (x7 left untouched)
+        enc_bl(24),                         // 21: bl cold_i128_overflow
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 2u && b.table.sites[1].unprototyped_stack_args_unknown);
+  }
+
+  // 9. Negative (MUST FAIL CLOSED): non-Darwin AAPCS64 cold non-returning call where
+  //    Five FP arguments are explicitly written after the prior call; only
+  //    v5..v7 remain, so a four-member HFA must overflow onto the stack.
+  {
+    const uint32_t prog[] = {
+        0xD10103FFu,                        // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 0),    // 1: stp x19, x20, [sp, #0] (x20 at [sp, #8])
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_bl(32),                         // 4: bl prior_helper (clobbers v4..v7)
+        ldr_x20_x20,                        // 5: ldr x20, [x20]
+        0xB40000A0u,                        // 6: cbz x0, +20 (-> 11: cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 7: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 0),    // 8: ldp x19, x20, [sp, #0]
+        0x910103FFu,                        // 9: add sp, sp, #64
+        enc_ret(),                          // 10: ret
+        0x1E6E1000u, 0x1E6E1001u, 0x1E6E1002u, 0x1E6E1003u, 0x1E6E1004u, // fmov d0..d4,#1.0
+        enc_bl(16),                         // 16: cold: bl cold_hfa_overflow
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 2u && b.table.sites[1].unprototyped_stack_args_unknown);
+    const uint32_t cid = b.table.sites[1].call_inst_id;
+    const IrInst& call = b.fn.insts[cid];
+    // Check actual materialized FP values, not just the saved-store flag.
+    uint32_t matches = 0u;
+    for (uint32_t i = 0u; i < call.call_arg_cnt; ++i) {
+      const uint32_t arg = b.fn.call_args[call.call_arg_off + i];
+      if (arg < b.fn.num_insts && b.fn.insts[arg].reg_class == REG_CLASS_VEC &&
+          b.fn.insts[arg].op == OP_FP_MOV && b.fn.insts[arg].subop == FP_MOV_IMM) ++matches;
+    }
+    CHECK(matches == 5u);
+  }
+}
+
+static void test_known_fp_return_is_not_proof_of_opaque_arg() {
+  const uint32_t prog[] = {
+      enc_bl(16),              // known double g(void)
+      enc_movz(0u, 42u),
+      enc_bl(32),              // opaque sink
+      enc_movz(0u, 7u),
+      enc_ret(),
+  };
+  Built b;
+  b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  SsaBuildOptions opts{};
+  opts.run_optimize = true;
+  opts.preserve_unprototyped_call_args = true;
+  opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t target,
+                             SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+    if (target != kBase + 64u) return false;
+    out->proto_known = true;
+    out->ret_proto_known = true;
+    out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+    out->ret_fp_bits = 64u;
+    return true;
+  };
+  CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                     kBase, &opts, &b.fn) == HEX_OK);
+  uint32_t sink = kNoVal;
+  for (uint32_t i = 0u; i < b.fn.num_insts; ++i)
+    if (!b.fn.insts[i].dead && b.fn.insts[i].op == OP_CALL &&
+        b.fn.insts[i].pc == kBase + 8u) sink = i;
+  CHECK(sink != kNoVal);
+  const IrInst& call = b.fn.insts[sink];
+  CHECK(call.call_arg_cnt == 2u);
+  CHECK(b.fn.call_args[call.call_arg_off] != kNoVal);
+  CHECK(b.fn.call_args[call.call_arg_off + 1u] == kNoVal);
+
+  // Moving the proven D0 result into D1 is real setup of a distinct
+  // argument register, unlike leaving D0 untouched after g().
+  const uint32_t moved[] = {
+      enc_bl(16),
+      0x1E604001u, // fmov d1,d0
+      0x1E6E1000u, // fmov d0,#1.0
+      enc_bl(32),
+      enc_movz(0u, 7u),
+      enc_ret(),
+  };
+  Built explicit_move;
+  explicit_move.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  CHECK(build_and_optimize_arm64_ssa(explicit_move.ssa_arena, moved,
+      sizeof(moved) / sizeof(moved[0]), kBase, &opts, &explicit_move.fn) == HEX_OK);
+  const uint32_t moved_sink = call_at(explicit_move.fn, 3u);
+  CHECK(moved_sink < explicit_move.fn.num_insts);
+  const IrInst& moved_call = explicit_move.fn.insts[moved_sink];
+  CHECK(moved_call.call_arg_cnt == 2u);
+  CHECK(explicit_move.fn.call_args[moved_call.call_arg_off] != kNoVal);
+  CHECK(explicit_move.fn.call_args[moved_call.call_arg_off + 1u] != kNoVal);
+}
+
+static void test_fp_return_excludes_clobbered_x0() {
+  // 1. Positive: two consecutive unprototyped FP-returning calls (sincosf_stret pattern);
+  //    the second call must NOT steal the first call's clobbered x0 as a GP argument.
+  {
+    const uint32_t prog[] = {
+        0xAA0103F3u,  // 0: mov x19, x1
+        0xBD400260u,  // 1: ldr s0, [x19]
+        enc_bl(16),   // 2: bl fp_fn1
+        0x1E204008u,  // 3: fmov s8, s0
+        0x1E204029u,  // 4: fmov s9, s1
+        0xBD000668u,  // 5: str s8, [x19, #4]
+        0xBD000A69u,  // 6: str s9, [x19, #8]
+        0xBD400260u,  // 7: ldr s0, [x19]
+        enc_bl(32),   // 8: bl fp_fn2
+        enc_ret(),    // 9: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    uint32_t call1 = kNoVal, call2 = kNoVal;
+    for (uint32_t i = 0u; i < b.fn.num_insts; ++i) {
+      if (!b.fn.insts[i].dead && b.fn.insts[i].op == OP_CALL) {
+        if (b.fn.insts[i].pc == kBase + 2u * 4u) call1 = i;
+        if (b.fn.insts[i].pc == kBase + 8u * 4u) call2 = i;
+      }
+    }
+    CHECK(call1 != kNoVal && call2 != kNoVal);
+    // call2 must take only s0 (1 arg), not call1's clobbered x0.
+    CHECK(b.fn.insts[call2].call_arg_cnt == 1u);
+    CHECK(b.fn.call_args[b.fn.insts[call2].call_arg_off] != call1);
+  }
+
+  // 2. Positive: void caller with FP-returning blr x8 whose clobbered x0 flows to TERM_RET.
+  {
+    const uint32_t prog[] = {
+        0xAA0103F3u,  // 0: mov x19, x1
+        0x1E204048u,  // 1: fmov s8, s2
+        0x1E204069u,  // 2: fmov s9, s3
+        0xD63F0100u,  // 3: blr x8
+        0x1E202100u,  // 4: fcmp s8, s0
+        0x1E210520u,  // 5: fccmp s9, s1, #0, eq
+        0x54000061u,  // 6: b.ne +12 (-> 9: ret)
+        0x52800028u,  // 7: mov w8, #1
+        0x39000268u,  // 8: strb w8, [x19]
+        enc_ret(),    // 9: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(!b.fn.has_ret_val);
+  }
+
+  // 3. Positive: double caller with scalar FP-returning bl followed by live fmov x8, d0; str x8, [x19]; fadd d0, d0, d0; ret.
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // 0: bl fp_fn
+        0x9E660008u,  // 1: fmov x8, d0
+        0xF9000268u,  // 2: str x8, [x19]
+        0x1E602800u,  // 3: fadd d0, d0, d0
+        enc_ret(),    // 4: ret
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = (1ULL << SsaBuildOptions::kCallArgRootVecShift);  // scalar d0
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.ret_is_fp && b.fn.ret_width == 64u);
+  }
+
+  // 4. Negative: call whose x0 HAS a real architectural consumer (add x0, x0, #1)
+  //    must NOT be cleared as a clobbered FP-only return.
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // 0: bl dual_fn
+        0x1E612800u,  // 1: fadd d0, d0, d1
+        0x91000400u,  // 2: add x0, x0, #1
+        enc_ret(),    // 3: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.has_ret_val && !b.fn.ret_is_fp);
+  }
+
+  // 5. Negative (MUST FAIL CLOSED): HFA {float, float} wrapper `BL pair; FADD S0, S0, S1; RET`
+  //    leaves s1 live/untouched from the call; must NOT collapse to scalar float return!
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // 0: bl pair
+        0x1E212800u,  // 1: fadd s0, s0, s1
+        enc_ret(),    // 2: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(!b.fn.ret_is_fp);
+  }
+
+  // 6. Negative (MUST FAIL CLOSED): GP-returning wrapper with dead FP scratch (`bl g; fabs d0, d0; ret`)
+  //    with unprototyped g must NOT erase x0 or select d0 as the function result (marks ambiguous).
+  //    With a GP prototype for g, it resolves cleanly to x0 without ambiguity.
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // 0: bl g
+        0x1E60C000u,  // 1: fabs d0, d0
+        enc_ret(),    // 2: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.has_ret_val && !b.fn.ret_is_fp);
+    CHECK(b.fn.ret_abi_ambiguous);
+
+    Built b_gp;
+    b_gp.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL;  // x0 GP return
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b_gp.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b_gp.fn) == HEX_OK);
+    CHECK(b_gp.fn.has_ret_val && !b_gp.fn.ret_is_fp && !b_gp.fn.ret_abi_ambiguous);
+  }
+
+  // 7. Negative/Positive: `bl g; fadd d0, d0, d0; ret` with unprototyped g must fail closed
+  //    (ret_abi_ambiguous = true) rather than silently picking x0 and deleting fadd;
+  //    with an FP prototype for g, it resolves cleanly to d0!
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // 0: bl g
+        0x1E602800u,  // 1: fadd d0, d0, d0
+        enc_ret(),    // 2: ret
+    };
+    Built b_unproto;
+    build_unproto(b_unproto, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b_unproto.fn.ret_abi_ambiguous);
+    CHECK(!b_unproto.fn.ret_is_fp);
+
+    Built b_fp;
+    b_fp.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = (1ULL << SsaBuildOptions::kCallArgRootVecShift);  // d0 FP return
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b_fp.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b_fp.fn) == HEX_OK);
+    CHECK(b_fp.fn.has_ret_val && b_fp.fn.ret_is_fp && b_fp.fn.ret_width == 64u);
+    CHECK(!b_fp.fn.ret_abi_ambiguous);
+  }
+
+  // 8. Negative (MUST FAIL CLOSED): HFA forwarding wrapper using only s0 while preserving s1
+  //    untouched (`bl pair; fmov s8, s0; str s8, [x19]; fadd s0, s0, s0; ret`) must NOT
+  //    collapse to scalar float when pair's return is not known to be scalar!
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // 0: bl pair
+        0x1E204008u,  // 1: fmov s8, s0
+        0xBD000268u,  // 2: str s8, [x19]
+        0x1E202800u,  // 3: fadd s0, s0, s0
+        enc_ret(),    // 4: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(!b.fn.ret_is_fp && b.fn.ret_abi_ambiguous);
+  }
+
+  // 9. Negative (MUST FAIL CLOSED): args-only prototype (has_args=true, has_return=false)
+  //    with `BL g; FADD D0, D0, D0; RET` through actual decompile_arm64_ir_v2 resolver
+  //    must NOT bypass the ambiguous-return guard!
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // 0: bl g
+        0x1E602800u,  // 1: fadd d0, d0, d0
+        enc_ret(),    // 2: ret
+    };
+    TypeDesc arg0 = t_int("int64_t", 64u);
+    ProtoEntry pe{};
+    pe.target = bl_target(0u, 16);
+    pe.proto = make_proto(&arg0, 1u);
+    pe.proto.has_return = false;  // args-only declaration!
+    ProtoTable pt{&pe, 1u, 0u};
+    SsaCallProtoLookup lookup{resolve_proto, &pt};
+
+    hex::Arena out_arena, scratch_arena;
+    static uint8_t out_buf[262144];
+    out_arena.init_fixed(out_buf, sizeof(out_buf));
+    scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+    IrV2Inputs in{};
+    in.words = prog;
+    in.word_count = sizeof(prog) / sizeof(prog[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+    CHECK(st == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+  }
+
+  // 10. Negative (MUST FAIL CLOSED): definite X0 return block + ambiguous call-FP return block
+  //     must report ret_abi_ambiguous in BOTH block orders!
+  {
+    // Order A: definite X0 return first, ambiguous call-FP return second.
+    const uint32_t prog_a[] = {
+        0xB4000060u,  // 0: cbz x0, +12 (-> 3: ambig)
+        enc_movz(0u, 1u),  // 1: mov x0, #1
+        enc_ret(),    // 2: ret (definite X0)
+        enc_bl(16),   // 3: bl g
+        0x1E602800u,  // 4: fadd d0, d0, d0
+        enc_ret(),    // 5: ret (ambiguous)
+    };
+    Built ba;
+    build_unproto(ba, prog_a, sizeof(prog_a) / sizeof(prog_a[0]), true);
+    CHECK(ba.fn.ret_abi_ambiguous);
+
+    // Order B: ambiguous call-FP return first, definite X0 return second.
+    const uint32_t prog_b[] = {
+        0xB4000080u,  // 0: cbz x0, +16 (-> 4: def)
+        enc_bl(16),   // 1: bl g
+        0x1E602800u,  // 2: fadd d0, d0, d0
+        enc_ret(),    // 3: ret (ambiguous)
+        enc_movz(0u, 1u),  // 4: mov x0, #1
+        enc_ret(),    // 5: ret (definite X0)
+    };
+    Built bb;
+    build_unproto(bb, prog_b, sizeof(prog_b) / sizeof(prog_b[0]), true);
+    CHECK(bb.fn.ret_abi_ambiguous);
+  }
+
+  // Identical shared-RET code can forward a GP or FP result. Prototypes
+  // decide the bank; untyped calls with no independent evidence stay unknown.
+  {
+    const uint32_t prog[] = {
+        0xB4000060u,  // cbz x0, -> 3
+        enc_bl(16),
+        0x14000002u,  // b -> 4
+        enc_bl(32),
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous);
+    for (bool fp : {false, true}) {
+      Built typed;
+      typed.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      SsaBuildOptions opts{};
+      opts.run_optimize = true;
+      opts.preserve_unprototyped_call_args = true;
+      opts.call_arg_roots_user = &fp;
+      opts.call_arg_roots_v2 = [](void* user, uint32_t, uint64_t,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+        const bool fp = *static_cast<const bool*>(user);
+        out->proto_known = true;
+        out->ret_proto_known = true;
+        out->ret_reg_mask = fp ? (1ULL << SsaBuildOptions::kCallArgRootVecShift) : 1ULL;
+        out->ret_fp_bits = fp ? 64u : 0u;
+        return true;
+      };
+      CHECK(build_and_optimize_arm64_ssa(typed.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                         kBase, &opts, &typed.fn) == HEX_OK);
+      CHECK(typed.fn.has_ret_val && typed.fn.ret_is_fp == fp && !typed.fn.ret_abi_ambiguous);
+    }
+  }
+
+  // Distinct RETs must not lose the opaque or GP return just because another
+  // exit forwards a proven double. Both double exits are the positive control.
+  {
+    const uint32_t prog[] = {
+        0xB4000060u, // cbz x0, -> 3
+        enc_bl(16),  // known double
+        enc_ret(),
+        enc_bl(32),  // opaque, GP, or double
+        enc_ret(),
+    };
+    for (uint32_t mode = 0u; mode < 3u; ++mode) {
+      Built b;
+      b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      SsaBuildOptions opts{};
+      opts.run_optimize = true;
+      opts.preserve_unprototyped_call_args = true;
+      opts.call_arg_roots_user = &mode;
+      opts.call_arg_roots_v2 = [](void* user, uint32_t, uint64_t target,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+        const uint32_t mode = *static_cast<const uint32_t*>(user);
+        const bool first = target == kBase + 4u + 16u * 4u;
+        if (!first && mode == 0u) return false;
+        out->proto_known = true;
+        out->ret_proto_known = true;
+        const bool fp = first || mode == 2u;
+        out->ret_reg_mask = fp ? (1ULL << SsaBuildOptions::kCallArgRootVecShift) : 1ULL;
+        out->ret_fp_bits = fp ? 64u : 0u;
+        return true;
+      };
+      CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                         kBase, &opts, &b.fn) == HEX_OK);
+      if (mode == 2u) {
+        CHECK(b.fn.has_ret_val && b.fn.ret_is_fp && !b.fn.ret_abi_ambiguous);
+      } else {
+        CHECK(b.fn.ret_abi_ambiguous && b.fn.has_ret_val);
+      }
+      for (uint32_t block = 0u; block < b.fn.num_blocks; ++block)
+        if (b.fn.cfg.reachable_mask[block] && b.fn.terms[block].op == TERM_RET)
+          CHECK(b.fn.terms[block].val != kNoVal);
+
+      const SsaCallProtoLookup lookup{
+        [](void* user, uint64_t target, uint32_t, CallPrototype* out) -> bool {
+          const uint32_t mode = *static_cast<const uint32_t*>(user);
+          const bool first = target == kBase + 4u + 16u * 4u;
+          if (!first && mode == 0u) return false;
+          *out = make_proto(nullptr, 0u);
+          out->has_return = true;
+          out->ret = first || mode == 2u ? t_double() : t_int("int64_t", 64u);
+          return true;
+        }, &mode};
+      alignas(16) static uint8_t output[512u * 1024u];
+      alignas(16) static uint8_t scratch[1024u * 1024u];
+      hex::Arena oa, sa;
+      oa.init_fixed(output, sizeof(output));
+      sa.init_fixed(scratch, sizeof(scratch));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.protos = &lookup;
+      IrV2Result result{};
+      const HexStatus status = decompile_arm64_ir_v2(oa, sa, in, &result);
+      if (mode == 2u) {
+        CHECK(status == HEX_OK && result.text != nullptr);
+        CHECK(std::strstr(result.text, "return ") != nullptr);
+      } else {
+        CHECK(status == HEX_OK && result.validate.ok && result.text != nullptr && result.text_len > 0u);
+        CHECK((result.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+      }
+    }
+  }
+
+  // A known zero-argument void call must not invent X0 consumption
+  // from its legacy inline operands on the other exit.
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),   // g: double(void)
+        0xB4000073u, // cbz x19, -> 4
+        enc_bl(32),   // h: void(void)
+        0x1E6E1000u, // fmov d0,#1.0
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t target,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      if (target == kBase + 16u * 4u) {
+        out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+        out->ret_fp_bits = 64u;
+      } else {
+        out->ret_is_void = true;
+      }
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                         kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.has_ret_val && b.fn.ret_is_fp && !b.fn.ret_abi_ambiguous);
+  }
+  // A declared GP wrapper and proven GP callee agree; an unused SCVTF
+  // must not replace the declared result.
+  {
+    const uint32_t prog[] = {enc_bl(16), 0x9E620000u, enc_ret()};
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.explicit_ret_bank = SsaBuildOptions::ExplicitRetBank::GP;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                         kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.has_ret_val && !b.fn.ret_is_fp && !b.fn.ret_abi_ambiguous);
+  }
+
+  // Shared epilogue: X0 and D0 each join two distinct call definitions.
+  // With opaque returns we cannot prove which register bank is the result.
+  {
+    const uint32_t prog[] = {
+        0xB4000060u,  // cbz x0, -> 3
+        enc_bl(16),   // call A
+        0x14000002u,  // b -> 4
+        enc_bl(32),   // call B
+        0x1E602800u,  // fadd d0, d0, d0
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous);
+
+    // Distinct authoritative GP and FP return prototypes on the two arms
+    // do not prove one scalar return bank for the joined wrapper.
+    Built mixed;
+    mixed.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t target,
+                               SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = target == kBase + 4u + 16u * 4u
+          ? 1ULL : (1ULL << SsaBuildOptions::kCallArgRootVecShift);
+      out->ret_fp_bits = 64u;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(mixed.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &mixed.fn) == HEX_OK);
+    CHECK(mixed.fn.ret_abi_ambiguous);
+  }
+
+  // A single opaque X0 definition and a D0-only PHI merging the callee
+  // value with a literal are competing return-bank evidence.
+  {
+    const uint32_t prog[] = {
+        0xAA0003F3u,  // mov x19, x0
+        enc_bl(16),
+        0xB4000053u,  // cbz x19, -> 4
+        0x1E6E1000u,  // fmov d0, #1.0
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+
+  // Opaque D0 forwarding cannot be resolved by an unchanged entry X0/D0:
+  // `double f(long c, double x) { if (c) return g(); return x; }` fits it
+  // exactly as well as a GP result does.
+  {
+    const uint32_t prog[] = {
+        0xB4000040u,  // cbz x0, -> 2
+        enc_bl(16),
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+  // HFA: `struct P { double x, y; } f(long c, double x) { if (c) return k();
+  // return (struct P){x, 2.0}; }`. Only the D1 definition explains the
+  // fmov, so it is FP evidence even with a GP arm next to the opaque one.
+  for (bool gp_arm : {false, true}) {
+    const uint32_t prog[] = {
+        0xB4000060u,  // cbz x0, -> 3
+        enc_bl(16),
+        enc_ret(),
+        gp_arm ? 0xD28000E0u : 0xD503201Fu,  // mov x0, #7 | nop
+        0x1E601001u,  // fmov d1, #2.0
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+
+  // The known integer helper may be called only for side effects. Its
+  // X0 is not proof against an explicit D0 and opaque D0 forwarding.
+  {
+    const uint32_t prog[] = {
+        0xB4000080u,  // cbz x0, -> 4
+        enc_bl(16),   // known int helper
+        0x1E6E1000u,  // fmov d0, #1.0
+        0x14000002u,  // b -> 5
+        enc_bl(32),   // opaque helper
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t target,
+                               SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      if (target != kBase + 4u + 16u * 4u) return false;
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+
+  // Both banks can have observable consumers without proving the caller's
+  // return bank. A known GP helper and two stores must not resolve an
+  // opaque forwarding arm to an integer return.
+  {
+    const uint32_t prog[] = {
+        0xAA0103F3u,  // mov x19, x1
+        0xAA0203F4u,  // mov x20, x2
+        0xB40000C0u,  // cbz x0, -> 8
+        enc_bl(16),   // known uint64_t helper
+        0xF9000260u,  // str x0, [x19]
+        0x1E6E1000u,  // fmov d0, #1.0
+        0xFD000280u,  // str d0, [x20]
+        0x14000002u,  // b -> 9
+        enc_bl(32),   // opaque helper
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t target,
+                               SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      if (target != kBase + 12u + 16u * 4u) return false;
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+
+  // A known double return and a same-width literal converge at one RET.
+  // The literal arm's untouched X0 parameter is not a GP return definition.
+  {
+    const uint32_t prog[] = {
+        0xB4000060u,  // cbz x0, -> 3
+        enc_bl(16),   // known double g()
+        0x14000002u,  // b -> 4
+        0x1E6E1000u,  // fmov d0, #1.0
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+      out->ret_fp_bits = 64u;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.has_ret_val && b.fn.ret_is_fp && b.fn.ret_width == 64u);
+    CHECK(!b.fn.ret_abi_ambiguous);
+  }
+
+  // A common post-join D0 definition is not a missing predecessor value.
+  {
+    const uint32_t prog[] = {
+        0xB4000040u,  // cbz x0, -> 2
+        enc_bl(16),   // optional known double g()
+        0x1E6E1000u,  // shared fmov d0, #1.0
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+      out->ret_fp_bits = 64u;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.has_ret_val && b.fn.ret_is_fp && b.fn.ret_width == 64u);
+    CHECK(!b.fn.ret_abi_ambiguous);
+  }
+
+  // An untouched entry X0 on one arm may genuinely return the integer
+  // parameter. A D0 store on that arm is observable scratch, not a mixed
+  // FP return, and must not invalidate the authoritative GP-return arm.
+  {
+    const uint32_t prog[] = {
+        0xB4000060u,  // cbz x0, -> 3
+        enc_bl(16),   // known int g()
+        0x14000003u,  // b -> 5
+        0x1E6E1000u,  // fmov d0, #1.0
+        0xFD000020u,  // str d0, [x1]
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.has_ret_val && !b.fn.ret_is_fp && !b.fn.ret_abi_ambiguous);
+  }
+
+  // A known scalar callee result may be both stored and returned. Check
+  // that the returned SSA root is the same value used by the store.
+  {
+    const uint32_t prog[] = {
+        0xAA0003F3u,  // mov x19, x0 (preserve destination pointer)
+        enc_bl(16),
+        0xFD000260u,  // str d0, [x19]
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t, SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+      out->ret_fp_bits = 64u;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.has_ret_val && b.fn.ret_is_fp && b.fn.ret_width == 64u);
+    uint32_t stored = kNoVal, returned = kNoVal;
+    for (uint32_t i = 0u; i < b.fn.num_insts; ++i)
+      if (!b.fn.insts[i].dead && b.fn.insts[i].op == OP_MEM_STORE) stored = b.fn.insts[i].src1;
+    for (uint32_t i = 0u; i < b.fn.num_blocks; ++i)
+      if (b.fn.cfg.reachable_mask[i] && b.fn.terms[i].op == TERM_RET) returned = b.fn.terms[i].val;
+    CHECK(stored != kNoVal && returned == stored);
+
+    Built unknown;
+    build_unproto(unknown, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(!unknown.fn.ret_is_fp);
+  }
+
+  // 11. Positive: variadic prototype `double g(int, ...)` where
+  //     wrapper stores d0 and returns d0 + d0 (must keep fadd d0, d0, d0 in final C, NOT x0).
+  //     Also test return-only prototype (has_args=false, has_return=true) and Swift-throws
+  //     scalar double prototype (swift_throws=true).
+  {
+    const uint32_t prog[] = {
+        enc_movz(0u, 1u),  // 0: mov w0, #1
+        enc_bl(16),        // 1: bl g
+        0xFD000260u,       // 2: str d0, [x19]
+        0x1E602800u,       // 3: fadd d0, d0, d0
+        enc_ret(),         // 4: ret
+    };
+    auto check_decompile_double = [&](const CallPrototype& p, Arm64AbiVariant var) {
+      ProtoEntry pe{};
+      pe.target = bl_target(1u, 16);
+      pe.proto = p;
+      ProtoTable pt{&pe, 1u, 0u};
+      SsaCallProtoLookup lookup{resolve_proto, &pt};
+
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t out_buf[262144];
+      out_arena.init_fixed(out_buf, sizeof(out_buf));
+      scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.abi_variant = var;
+      in.protos = &lookup;
+      IrV2Result res{};
+      const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+      CHECK(st == HEX_OK && res.text != nullptr);
+      CHECK(std::strstr(res.text, "double ") != nullptr);
+      CHECK(std::strstr(res.text, " + ") != nullptr);
+    };
+
+    // (a) Variadic `double g(int, ...)`
+    TypeDesc varg0 = t_int("int32_t", 32u);
+    CallPrototype pv = make_proto(&varg0, 1u);
+    pv.variadic = true;
+    pv.fixed_param_count = 1;
+    pv.has_return = true;
+    pv.ret = t_double();
+    check_decompile_double(pv, Arm64AbiVariant::AAPCS64);
+
+    // (b) Return-only prototype (`has_args=false, has_return=true`)
+    CallPrototype pr{};
+    pr.has_args = false;
+    pr.has_return = true;
+    pr.ret = t_double();
+    check_decompile_double(pr, Arm64AbiVariant::AAPCS64);
+
+    // (c) Swift-throws scalar double prototype (`swift_throws=true`)
+    CallPrototype ps{};
+    ps.has_args = true;
+    ps.arg_count = 1u;
+    ps.args = &varg0;
+    ps.swift_throws = true;
+    ps.has_return = true;
+    ps.ret = t_double();
+    check_decompile_double(ps, Arm64AbiVariant::DARWIN_SWIFT_ARM64);
+  }
+}
+
+
+static void test_hva1_128bit_not_misclassified_as_scalar_fp() {
+  // Known callee returning 1-element 128-bit HVA (struct { float32x4_t v; } in v0).
+  // After fixing ir_decompile.cpp:244 (!mat.ret.is_aggregate), ret_fp_bits must
+  // remain 0u and call_ret_is_scalar_fp must NOT fire for 128-bit HVA.
+  const uint32_t prog[] = {
+      0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+      enc_bl(16),   // bl get_hva1 (target = kBase + 4 + 64)
+      0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+      enc_ret(),    // ret
+  };
+  static MemberDesc hva_member{};
+  hva_member.type_name = "float32x4_t";
+  hva_member.bits = 128u;
+  hva_member.bytes = 16u;
+  hva_member.byte_offset = 0u;
+  hva_member.alignment = 16u;
+  static TypeDesc hva_ret{};
+  hva_ret.type_name = "struct Hva1";
+  hva_ret.bits = 128u;
+  hva_ret.bytes = 16u;
+  hva_ret.has_explicit_bytes = true;
+  hva_ret.alignment = 16u;
+  hva_ret.is_aggregate = TriBool::TRUE_VAL;
+  hva_ret.is_hva = TriBool::TRUE_VAL;
+  hva_ret.has_layout = true;
+  hva_ret.members = &hva_member;
+  hva_ret.member_count = 1u;
+
+  auto resolve_hva1 = [](void*, uint64_t target, uint32_t, CallPrototype* out) -> bool {
+    if (target != kBase + 4ULL + 16ULL * 4ULL) return false;
+    *out = CallPrototype{};
+    out->has_args = true;
+    out->has_return = true;
+    out->fixed_param_count = -1;
+    out->ret = hva_ret;
+    return true;
+  };
+  const SsaCallProtoLookup lookup{resolve_hva1, nullptr};
+  hex::decompiler::UserDecompileContext uctx{};
+  CHECK(uctx.set_func("f", 1u, "double", 6u) == HEX_OK);
+
+  alignas(16) static uint8_t out_buf[256u * 1024u];
+  alignas(16) static uint8_t scratch_buf[256u * 1024u];
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(out_buf, sizeof(out_buf));
+  scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = sizeof(prog) / sizeof(prog[0]);
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.protos = &lookup;
+  in.user_ctx = &uctx;
+  IrV2Result res{};
+  // Forwarding a 128-bit HVA as a declared scalar double MUST fail closed.
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_ERR_UNSUPPORTED);
+}
+
+static void test_swift_multi_return_preserves_x0_alongside_d0() {
+  // Unprototyped Swift callee returns (Int, Double) in (x0, d0).
+  // Caller stores d0 to [x19] (live non-ret use of d0) and returns x0.
+  const uint32_t prog[] = {
+      0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+      0xAA0003F3u,  // mov x19, x0
+      enc_bl(16),   // bl swift_returns_int_and_double
+      0xFD000260u,  // str d0, [x19]
+      0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+      enc_ret(),    // ret
+  };
+  // Positive: DARWIN_SWIFT_ARM64 must preserve x0 alongside live d0 use.
+  {
+    alignas(16) static uint8_t buf[256u * 1024u];
+    hex::Arena a;
+    a.init_fixed(buf, sizeof(buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.darwin_abi = true;
+    opts.is_swift_abi = true;
+    CHECK(build_arm64_ssa(a, prog, sizeof(prog) / sizeof(prog[0]), kBase, &opts, &fn) == HEX_OK);
+    CHECK(optimize_arm64_ssa(a, fn) == HEX_OK);
+    CHECK(fn.is_swift_abi);
+    CHECK(fn.has_ret_val && !fn.ret_is_fp);
+  }
+  // Negative / Contrast: AAPCS64 (C ABI) enforces GP/FP mutual exclusion -> void.
+  {
+    alignas(16) static uint8_t buf[256u * 1024u];
+    hex::Arena a;
+    a.init_fixed(buf, sizeof(buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.darwin_abi = false;
+    opts.is_swift_abi = false;
+    CHECK(build_arm64_ssa(a, prog, sizeof(prog) / sizeof(prog[0]), kBase, &opts, &fn) == HEX_OK);
+    CHECK(optimize_arm64_ssa(a, fn) == HEX_OK);
+    CHECK(!fn.is_swift_abi);
+    CHECK(!fn.has_ret_val);
+  }
+}
+
+static void test_swift_scvtf_x0_to_d0_preserves_gp_component() {
+  // Swift ABI can return both GP (x0) and FP (d0) simultaneously.
+  // Computing X0 and D0 without a signature could mean a scalar or
+  // a Swift multi-register result. Do not publish either guess as proven.
+  const uint32_t prog[] = {
+      0x9B017C00u,  // 0: mul x0, x0, x1
+      0x9E620000u,  // 1: scvtf d0, x0
+      enc_ret(),    // 2: ret
+  };
+  alignas(16) static uint8_t buf[256u * 1024u];
+  hex::Arena a;
+  a.init_fixed(buf, sizeof(buf));
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.run_optimize = true;
+  opts.darwin_abi = true;
+  opts.is_swift_abi = true;
+  CHECK(build_and_optimize_arm64_ssa(a, prog, sizeof(prog) / sizeof(prog[0]), kBase, &opts, &fn) == HEX_OK);
+  CHECK(!fn.ret_is_fp && fn.ret_abi_ambiguous);
+  const uint32_t load[] = {
+      0x91002000u, // add x0,x0,#8
+      0xFD400000u, // ldr d0,[x0]
+      enc_ret(),
+  };
+  a.reset();
+  fn = SsaFunction{};
+  CHECK(build_and_optimize_arm64_ssa(a, load, sizeof(load) / sizeof(load[0]), kBase, &opts, &fn) == HEX_OK);
+  CHECK(!fn.ret_is_fp && fn.ret_abi_ambiguous);
+  // With X0 unchanged, a D0 load addressed from X0 is classified like any
+  // other D0 computation over an unchanged X0 (SCVTF D0,X0; a load from X20):
+  // the incoming X0 is not a result component, so D0 is the scalar result.
+  const uint32_t unchanged[] = {0xFD400000u, enc_ret()};
+  a.reset();
+  fn = SsaFunction{};
+  CHECK(build_and_optimize_arm64_ssa(a, unchanged, sizeof(unchanged) / sizeof(unchanged[0]), kBase, &opts, &fn) == HEX_OK);
+  CHECK(fn.ret_is_fp && !fn.ret_abi_ambiguous);
+}
+
+static void test_darwin_local_struct_vs_straddling_and_large_non_timeout() {
+  // Opaque Darwin call: pointer argument and anonymous stack argument may alias.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),         // sub sp, sp, #16
+        0x52800168u,             // mov w8, #11
+        0x528002C9u,             // mov w9, #22
+        0xB90003E8u,             // str w8, [sp, #0]
+        0xB90007E9u,             // str w9, [sp, #4]
+        0x910003E0u,             // mov x0, sp
+        enc_bl(16),              // bl ext_fn
+        enc_add_sp(16u),         // add sp, sp, #16
+        enc_ret(),               // ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+    // Positive control: an authoritative fixed pointer-only prototype excludes
+    // anonymous stack arguments without guessing from the address.
+    const TypeDesc arg = t_ptr("void *");
+    ProtoEntry e{bl_target(6u, 16), make_proto(&arg, 1u)};
+    ProtoTable pt{&e, 1u, 0u};
+    Built known;
+    build(known, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64, &pt);
+    CHECK(known.table.count == 1u && known.table.sites[0].has_proto);
+    CHECK(!known.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Negative A: Straddling 8-byte store stur x9, [sp, #4] (end = 12 > 8) must fail closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),         // sub sp, sp, #16
+        enc_movz(9u, 42u),       // mov x9, #42
+        0xF80043E9u,             // stur x9, [sp, #4]
+        0x910003E0u,             // mov x0, sp
+        enc_bl(16),              // bl ext_fn
+        enc_add_sp(16u),         // add sp, sp, #16
+        enc_ret(),               // ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Performance / Non-timeout: Large Darwin function with many high-offset local
+  // stores/loads (>= sp+8) and many unprototyped calls must complete fast without
+  // false rejection.
+  {
+    static uint32_t big[1024];
+    uint32_t nw = 0u;
+    big[nw++] = enc_sub_sp(256u);  // sub sp, sp, #256
+    for (uint32_t rep = 0u; rep < 60u; ++rep) {
+      const uint32_t slot = 1u + (rep % 20u);  // [sp, #8] .. [sp, #160]
+      big[nw++] = enc_movz(9u, rep + 1u);
+      big[nw++] = 0xF90003E9u | (slot << 10u);  // str x9, [sp, #slot*8]
+      big[nw++] = enc_movz(0u, rep);
+      big[nw++] = enc_bl(400);                  // bl unproto_helper
+      big[nw++] = 0xF94003E8u | (slot << 10u);  // ldr x8, [sp, #slot*8]
+    }
+    big[nw++] = enc_add_sp(256u);
+    big[nw++] = enc_ret();
+
+    alignas(16) static uint8_t big_buf[2u * 1024u * 1024u];
+    hex::Arena a;
+    a.init_fixed(big_buf, sizeof(big_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.darwin_abi = true;
+    CHECK(build_arm64_ssa(a, big, nw, kBase, &opts, &fn) == HEX_OK);
+    CHECK(optimize_arm64_ssa(a, fn) == HEX_OK);
+    SsaCallAbiTable tbl{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::DARWIN_ARM64, nullptr, a, &tbl) == HEX_OK);
+    CHECK(tbl.count == 60u);
+    // F-02: dead/unreloaded stores at [sp, #8..160] must fail closed while still
+    // completing fast without O(calls * stores * loads) timeout.
+    for (uint32_t ci = 0u; ci < tbl.count; ++ci) {
+      CHECK(tbl.sites[ci].unprototyped_stack_args_unknown);
+    }
+  }
+}
+
+static void test_possible_bank_overflow_with_positional_hole() {
+  // AAPCS64: 7 GP args (x0..x6) where x2 is a kNoVal positional hole (unwritten
+  // clobber from a prior call whose x0 was NOT used), plus an unexplained stack
+  // store at [sp, #0]. Must still detect gp_prefix == 7 >= 7 (possible_bank_overflow).
+  const uint32_t prog[] = {
+      enc_sub_sp(32u),     // 0: sub sp, sp, #32
+      enc_movz(0u, 1u),    // 1: mov x0, #1
+      enc_movz(1u, 2u),    // 2: mov x1, #2
+      enc_movz(3u, 4u),    // 3: mov x3, #4
+      enc_movz(4u, 5u),    // 4: mov x4, #5
+      enc_movz(5u, 6u),    // 5: mov x5, #6
+      enc_movz(6u, 7u),    // 6: mov x6, #7
+      enc_movz(9u, 99u),   // 7: mov x9, #99
+      enc_str_x_sp(9u, 0u),// 8: str x9, [sp, #0]
+      enc_bl(16),          // 9: bl target (call_args has 7 GP entries)
+      enc_add_sp(32u),     // 10: add sp, sp, #32
+      enc_ret(),           // 11: ret
+  };
+  alignas(16) static uint8_t buf[256u * 1024u];
+  hex::Arena a;
+  a.init_fixed(buf, sizeof(buf));
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.run_optimize = true;
+  opts.preserve_unprototyped_call_args = true;
+  CHECK(build_arm64_ssa(a, prog, sizeof(prog) / sizeof(prog[0]), kBase, &opts, &fn) == HEX_OK);
+  CHECK(optimize_arm64_ssa(a, fn) == HEX_OK);
+  // Inject a kNoVal positional hole at x2 in fn.call_args to verify hole-safe
+  // bank overflow detection directly.
+  uint32_t call_id = kNoVal;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    if (!fn.insts[i].dead && fn.insts[i].op == OP_CALL) { call_id = i; break; }
+  }
+  CHECK(call_id != kNoVal);
+  const IrInst& ci = fn.insts[call_id];
+  CHECK(ci.call_arg_cnt >= 7u);
+  fn.call_args[ci.call_arg_off + 2u] = kNoVal;
+
+  SsaCallAbiTable tbl{};
+  CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, nullptr, a, &tbl) == HEX_OK);
+  CHECK(tbl.count == 1u);
+  CHECK(tbl.sites[0].unprototyped_stack_args_unknown);
+
+  // Also test FP bank overflow (5 FP args v0..v4) with a kNoVal positional hole at v1.
+  const uint32_t fp_prog[] = {
+      enc_sub_sp(32u),
+      0xFD400260u, 0xFD400661u, 0xFD400A62u, 0xFD400E63u, 0xFD401264u,
+      enc_movz(9u, 77u),
+      enc_str_x_sp(9u, 0u),
+      enc_bl(16),
+      enc_add_sp(32u),
+      enc_ret(),
+  };
+  a.reset();
+  SsaFunction fp_fn{};
+  CHECK(build_arm64_ssa(a, fp_prog, sizeof(fp_prog) / sizeof(fp_prog[0]), kBase, &opts, &fp_fn) == HEX_OK);
+  CHECK(optimize_arm64_ssa(a, fp_fn) == HEX_OK);
+  uint32_t fp_call_id = kNoVal;
+  for (uint32_t i = 0u; i < fp_fn.num_insts; ++i) {
+    if (!fp_fn.insts[i].dead && fp_fn.insts[i].op == OP_CALL) { fp_call_id = i; break; }
+  }
+  CHECK(fp_call_id != kNoVal);
+  const IrInst& fci = fp_fn.insts[fp_call_id];
+  CHECK(fci.call_arg_cnt >= 5u);
+  fp_fn.call_args[fci.call_arg_off + fci.call_arg_cnt - 4u] = kNoVal;
+  SsaCallAbiTable fp_tbl{};
+  CHECK(materialize_ssa_call_sites(fp_fn, Arm64AbiVariant::AAPCS64, nullptr, a, &fp_tbl) == HEX_OK);
+  CHECK(fp_tbl.count == 1u);
+  CHECK(fp_tbl.sites[0].unprototyped_stack_args_unknown);
+
+  // Boundary negative (F-4): after a dominating call clobbers x6..x7 and v4..v7
+  // (so no entry OP_PARAMs can be forwarded per F-04), gp=6 (with hole at x2) +
+  // fp=4 (with hole at v1) is strictly below overflow thresholds (7 / 5).
+  {
+    const uint32_t neg_prog[] = {
+        enc_sub_sp(32u),
+        enc_bl(64),                                          // dominating call clobbers x6..x7, v4..v7
+        enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u),
+        enc_movz(3u, 4u), enc_movz(4u, 5u), enc_movz(5u, 6u),
+        0xFD400260u, 0xFD400661u, 0xFD400A62u, 0xFD400E63u,  // ldr d0..d3, [x19, #...]
+        enc_movz(9u, 88u),
+        enc_str_x_sp(9u, 0u),
+        enc_bl(16),
+        enc_add_sp(32u),
+        enc_ret(),
+    };
+    a.reset();
+    SsaFunction neg_fn{};
+    CHECK(build_arm64_ssa(a, neg_prog, sizeof(neg_prog) / sizeof(neg_prog[0]), kBase, &opts, &neg_fn) == HEX_OK);
+    CHECK(optimize_arm64_ssa(a, neg_fn) == HEX_OK);
+    uint32_t cid = kNoVal;
+    for (uint32_t i = 0u; i < neg_fn.num_insts; ++i) {
+      if (!neg_fn.insts[i].dead && neg_fn.insts[i].op == OP_CALL) cid = i;  // 2nd call
+    }
+    CHECK(cid != kNoVal);
+    const IrInst& nci = neg_fn.insts[cid];
+    CHECK(nci.call_arg_cnt == 10u);  // 6 GP + 4 FP
+    neg_fn.call_args[nci.call_arg_off + 2u] = kNoVal;      // hole at x2
+    neg_fn.call_args[nci.call_arg_off + 6u + 1u] = kNoVal; // hole at v1
+    SsaCallAbiTable neg_tbl{};
+    CHECK(materialize_ssa_call_sites(neg_fn, Arm64AbiVariant::AAPCS64, nullptr, a, &neg_tbl) == HEX_OK);
+    CHECK(neg_tbl.count == 2u);
+    CHECK(!neg_tbl.sites[1].unprototyped_stack_args_unknown);
+
+    // Fail-closed boundary (F-4): cnt > 16 (exceeds GP 8 + FP 8 banks) must fail closed.
+    uint32_t* over_args = a.alloc<uint32_t>(17u);
+    CHECK(over_args != nullptr);
+    for (uint32_t k = 0u; k < 17u; ++k) over_args[k] = kNoVal;
+    neg_fn.call_args = over_args;
+    neg_fn.num_call_args = 17u;
+    neg_fn.insts[cid].call_arg_off = 0u;
+    neg_fn.insts[cid].call_arg_cnt = 17u;
+    SsaCallAbiTable over_tbl{};
+    CHECK(materialize_ssa_call_sites(neg_fn, Arm64AbiVariant::AAPCS64, nullptr, a, &over_tbl) == HEX_OK);
+    CHECK(over_tbl.count == 2u);
+    CHECK(over_tbl.sites[1].unprototyped_stack_args_unknown);
+  }
+}
+
+
+static void test_ir_decompile_gpr2_and_hfa2_ret_roots() {
+  // 1. GPR2 (__int128) return: ret_reg_mask must include BOTH x0 (bit 0) and x1 (bit 1).
+  {
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+        enc_bl(16),   // bl get_i128 (target = kBase + 4 + 64)
+        0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+        enc_ret(),    // ret (returns x0)
+    };
+    auto resolve_i128 = [](void*, uint64_t target, uint32_t, CallPrototype* out) -> bool {
+      if (target != kBase + 4ULL + 16ULL * 4ULL) return false;
+      *out = CallPrototype{};
+      out->has_args = true;
+      out->has_return = true;
+      out->fixed_param_count = -1;
+      out->ret.type_name = "__int128";
+      out->ret.bits = 128u;
+      out->ret.bytes = 16u;
+      out->ret.alignment = 16u;
+      out->ret.is_signed = TriBool::TRUE_VAL;
+      return true;
+    };
+    const SsaCallProtoLookup lookup{resolve_i128, nullptr};
+    alignas(16) static uint8_t out_buf[256u * 1024u];
+    alignas(16) static uint8_t scratch_buf[256u * 1024u];
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(out_buf, sizeof(out_buf));
+    scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+    IrV2Inputs in{};
+    in.words = prog;
+    in.word_count = sizeof(prog) / sizeof(prog[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.protos = &lookup;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    CHECK(res.text != nullptr && std::strstr(res.text, "return ") != nullptr);
+  }
+  // 2. HFA-2 (struct { float a, b; }) return: must NOT be blocked by !mat.ret.is_aggregate,
+  //    and forwarding it as a declared scalar float must fail closed because v1 is also returned.
+  {
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+        enc_bl(16),   // bl get_hfa2
+        0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+        enc_ret(),    // ret
+    };
+    static MemberDesc hfa_members[2] = {};
+    hfa_members[0].type_name = "float";
+    hfa_members[0].bits = 32u;
+    hfa_members[0].bytes = 4u;
+    hfa_members[0].byte_offset = 0u;
+    hfa_members[0].alignment = 4u;
+    hfa_members[1].type_name = "float";
+    hfa_members[1].bits = 32u;
+    hfa_members[1].bytes = 4u;
+    hfa_members[1].byte_offset = 4u;
+    hfa_members[1].alignment = 4u;
+    static TypeDesc hfa_ret{};
+    hfa_ret.type_name = "struct Hfa2";
+    hfa_ret.bits = 64u;
+    hfa_ret.bytes = 8u;
+    hfa_ret.has_explicit_bytes = true;
+    hfa_ret.alignment = 4u;
+    hfa_ret.is_aggregate = TriBool::TRUE_VAL;
+    hfa_ret.is_hfa = TriBool::TRUE_VAL;
+    hfa_ret.has_layout = true;
+    hfa_ret.members = hfa_members;
+    hfa_ret.member_count = 2u;
+
+    auto resolve_hfa2 = [](void*, uint64_t target, uint32_t, CallPrototype* out) -> bool {
+      if (target != kBase + 4ULL + 16ULL * 4ULL) return false;
+      *out = CallPrototype{};
+      out->has_args = true;
+      out->has_return = true;
+      out->fixed_param_count = -1;
+      out->ret = hfa_ret;
+      return true;
+    };
+    const SsaCallProtoLookup lookup{resolve_hfa2, nullptr};
+    hex::decompiler::UserDecompileContext uctx{};
+    CHECK(uctx.set_func("f", 1u, "float", 5u) == HEX_OK);
+    alignas(16) static uint8_t out_buf[256u * 1024u];
+    alignas(16) static uint8_t scratch_buf[256u * 1024u];
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(out_buf, sizeof(out_buf));
+    scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+    IrV2Inputs in{};
+    in.words = prog;
+    in.word_count = sizeof(prog) / sizeof(prog[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.user_ctx = &uctx;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_ERR_UNSUPPORTED);
+  }
+}
+
+
+static void test_swift_known_fp_only_proto_in_phi_join() {
+  // F-2: In Swift ABI (DARWIN_SWIFT_ARM64), a known FP-only prototype (double foo())
+  // joined via PHI with an explicit scalar double (fmov d0, #1.0) MUST be classified
+  // as FP (not fall through to evidence |= kGp).
+  const uint32_t prog[] = {
+      0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+      0x34000060u,  // 1: cbz w0, +12 (-> word 4)
+      enc_bl(16),   // 2: bl known_double (target = kBase + 8 + 64)
+      0x14000002u,  // 3: b +8 (-> word 5)
+      0x1E6E1000u,  // 4: fmov d0, #1.0
+      0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+      enc_ret(),    // 6: ret
+  };
+  auto resolve_known_double = [](void*, uint64_t target, uint32_t, CallPrototype* out) -> bool {
+    if (target != kBase + 8ULL + 16ULL * 4ULL) return false;
+    *out = CallPrototype{};
+    out->has_args = true;
+    out->has_return = true;
+    out->fixed_param_count = -1;
+    out->ret = t_double();
+    return true;
+  };
+  const SsaCallProtoLookup lookup{resolve_known_double, nullptr};
+  alignas(16) static uint8_t out_buf[256u * 1024u];
+  alignas(16) static uint8_t scratch_buf[256u * 1024u];
+  hex::Arena out_arena, scratch_arena;
+  out_arena.init_fixed(out_buf, sizeof(out_buf));
+  scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+
+  IrV2Inputs in{};
+  in.words = prog;
+  in.word_count = sizeof(prog) / sizeof(prog[0]);
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+  in.swift_abi = true;
+  in.protos = &lookup;
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+  CHECK(res.text != nullptr && std::strstr(res.text, "double ") != nullptr);
+}
+
+static void test_ir_decompile_swift_multi_known_proto_and_naming() {
+  alignas(16) static uint8_t out_buf[256u * 1024u];
+  alignas(16) static uint8_t scratch_buf[256u * 1024u];
+  hex::Arena out_arena, scratch_arena;
+
+  // (a) F-3: in.abi_variant == DARWIN_SWIFT_ARM64 with in.swift_abi == false
+  // must propagate is_swift_abi to both SSA and C backend naming (swift_self for x20).
+  {
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0xAA1403E0u,  // 1: mov x0, x20 (reads Swift self register x20)
+        0x91000400u,  // 2: add x0, x0, #1
+        0xA8C17BFDu,  // 3: ldp x29, x30, [sp], #16
+        enc_ret(),    // 4: ret
+    };
+    out_arena.init_fixed(out_buf, sizeof(out_buf));
+    scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+    IrV2Inputs in{};
+    in.words = prog;
+    in.word_count = sizeof(prog) / sizeof(prog[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+    in.swift_abi = false;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    CHECK(res.text != nullptr && std::strstr(res.text, "swift_self") != nullptr);
+  }
+
+  // (b) F-6: Known SWIFT_MULTI prototype (24B aggregate returned in x0, x1, x2)
+  // passes through resolve_call_arg_roots_v2 (ir_decompile.cpp:245,274-282) with
+  // ret_proto_known == true and ret_reg_mask covering x0..x2 (not blocked by !is_aggregate).
+  {
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        enc_bl(16),   // 1: bl swift_multi_ret (target = kBase + 4 + 64)
+        0xA8C17BFDu,  // 2: ldp x29, x30, [sp], #16
+        enc_ret(),    // 3: ret
+    };
+    auto resolve_swift_multi = [](void*, uint64_t target, uint32_t, CallPrototype* out) -> bool {
+      if (target != kBase + 4ULL + 16ULL * 4ULL) return false;
+      *out = CallPrototype{};
+      out->has_args = true;
+      out->has_return = true;
+      out->fixed_param_count = -1;
+      out->ret.type_name = "struct SwiftTriple";
+      out->ret.is_aggregate = TriBool::TRUE_VAL;
+      out->ret.bits = 192u;
+      out->ret.bytes = 24u;
+      out->ret.has_explicit_bytes = true;
+      out->ret.alignment = 8u;
+      return true;
+    };
+    CallPrototype proto{};
+    CHECK(resolve_swift_multi(nullptr, kBase + 4ULL + 16ULL * 4ULL, 0u, &proto));
+    hex::decomp::ir::IrCallSiteMaterialization mat{};
+    hex::decomp::ir::materialize_call_abi(
+        Arm64AbiVariant::DARWIN_SWIFT_ARM64, kBase + 4ULL + 16ULL * 4ULL, proto, mat);
+    CHECK(mat.ret.kind == hex::decomp::ir::CallReturnKind::SWIFT_MULTI);
+    CHECK(mat.ret.is_aggregate && !mat.ret.partial);
+    CHECK(mat.ret.reg_count == 3u && mat.gp_ret_mask == 0x7u);
+
+    // Forwarding a 24B SWIFT_MULTI aggregate as an implicit scalar return fails closed
+    // cleanly at validation rather than silently dropping x1..x2.
+    const SsaCallProtoLookup lookup{resolve_swift_multi, nullptr};
+    out_arena.init_fixed(out_buf, sizeof(out_buf));
+    scratch_arena.init_fixed(scratch_buf, sizeof(scratch_buf));
+    IrV2Inputs in{};
+    in.words = prog;
+    in.word_count = sizeof(prog) / sizeof(prog[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+    in.swift_abi = false;
+    in.protos = &lookup;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_ERR_UNSUPPORTED);
+  }
+}
+
+
+
+static uint32_t count_call_arg_flags_at_pc(const SsaFunction& fn, IrOp op, uint32_t word_idx, uint16_t flag) {
+  const uint64_t pc = pc_of(word_idx);
+  uint32_t n = 0u;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    if (!fn.insts[i].dead && fn.insts[i].op == op && fn.insts[i].pc == pc &&
+        (fn.insts[i].call_arg_flags & flag) != 0u) {
+      ++n;
+    }
+  }
+  return n;
+}
+
+static void test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds() {
+  auto enc_movz_w = [](uint32_t rd, uint32_t imm16) -> uint32_t {
+    return 0x52800000u | ((imm16 & 0xFFFFu) << 5u) | (rd & 31u);
+  };
+  auto enc_str_w_sp = [](uint32_t rt, uint32_t imm_bytes) -> uint32_t {
+    return 0xB90003E0u | (((imm_bytes / 4u) & 0xFFFu) << 10u) | (rt & 31u);
+  };
+  auto enc_stur_x_sp = [](uint32_t rt, int32_t imm9) -> uint32_t {
+    return 0xF80003E0u | ((static_cast<uint32_t>(imm9) & 0x1FFu) << 12u) | (rt & 31u);
+  };
+  auto enc_cmp_x_zero = [](uint32_t rn) -> uint32_t {
+    return 0xF100001Fu | ((rn & 31u) << 5u);
+  };
+  auto enc_csel_x_ne = [](uint32_t rd, uint32_t rn, uint32_t rm) -> uint32_t {
+    return 0x9A801000u | ((rm & 31u) << 16u) | ((rn & 31u) << 5u) | (rd & 31u);
+  };
+
+  // [NEG-10] Clang top-of-frame stp x29,x30,[sp,#48] + stp x19,x20,[sp,#32]
+  //         + fixed-offset &local escape + cold noreturn bl __stack_chk_fail.
+  //         Must keep C-elision flags (IR_MEM_CALLEE_SPILL / IR_MEM_FRAME_RECORD) == 0,
+  //         set IR_MEM_PROLOGUE_CALLEE_SAVE, but keep the opaque cold call uncertain.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 32),   // 1: stp x19, x20, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_add_x_sp(0u, 16u),              // 4: add x0, sp, #16 (&local)
+        enc_bl(32),                         // 5: bl helper
+        enc_cbz(0u, 5),                     // 6: cbz x0, -> 11 (cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 7: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 32),   // 8: ldp x19, x20, [sp, #32]
+        enc_add_sp(64u),                    // 9: add sp, sp, #64
+        enc_ret(),                          // 10: ret
+        enc_bl(64),                         // 11: cold: bl __stack_chk_fail
+    };
+    for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::AAPCS64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+      CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_CALLEE_SPILL) == 0u);
+      CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_FRAME_RECORD) == 0u);
+      CHECK(count_call_arg_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_PROLOGUE_CALLEE_SAVE) == 2u);
+      CHECK(count_call_arg_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_PROLOGUE_CALLEE_SAVE) == 2u);
+      CHECK(b.table.count == 2u);
+      CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+      if (variant == Arm64AbiVariant::DARWIN_ARM64) {
+        CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+      } else {
+        CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+      }
+    }
+  }
+
+  // [NEG-11] Prologue x19..x22 (4 callee-saved regs) + fixed-offset &local + cold noreturn.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(80u),                    // 0: sub sp, sp, #80
+        enc_stp_x_off(21u, 22u, 31u, 32),   // 1: stp x21, x22, [sp, #32]
+        enc_stp_x_off(19u, 20u, 31u, 48),   // 2: stp x19, x20, [sp, #48]
+        enc_stp_x_off(29u, 30u, 31u, 64),   // 3: stp x29, x30, [sp, #64]
+        enc_add_x_sp(29u, 64u),             // 4: add x29, sp, #64
+        enc_add_x_sp(0u, 16u),              // 5: add x0, sp, #16 (&local)
+        enc_bl(32),                         // 6: bl helper
+        enc_cbz(0u, 6),                     // 7: cbz x0, -> 13 (cold)
+        enc_ldp_x_off(29u, 30u, 31u, 64),   // 8: ldp x29, x30, [sp, #64]
+        enc_ldp_x_off(19u, 20u, 31u, 48),   // 9: ldp x19, x20, [sp, #48]
+        enc_ldp_x_off(21u, 22u, 31u, 32),   // 10: ldp x21, x22, [sp, #32]
+        enc_add_sp(80u),                    // 11: add sp, sp, #80
+        enc_ret(),                          // 12: ret
+        enc_bl(64),                         // 13: cold: bl __stack_chk_fail
+    };
+    for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::AAPCS64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+      CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_CALLEE_SPILL) == 0u);
+      CHECK(count_call_arg_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_PROLOGUE_CALLEE_SAVE) == 2u);
+      CHECK(count_call_arg_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_PROLOGUE_CALLEE_SAVE) == 2u);
+      CHECK(b.table.count == 2u);
+      CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+      if (variant == Arm64AbiVariant::DARWIN_ARM64) {
+        CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+      } else {
+        CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+      }
+    }
+  }
+
+  // [NEG-1] Cold noreturn with prologue x19,x20 at [sp, #0] (off < 8) + fixed-offset &local:
+  //         off >= 8LL guard MUST fail closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 0),    // 1: stp x19, x20, [sp, #0] (off == 0 < 8!)
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_add_x_sp(0u, 24u),              // 4: add x0, sp, #24 (&local)
+        enc_bl(32),                         // 5: bl helper
+        enc_cbz(0u, 5),                     // 6: cbz x0, -> 11 (cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 7: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 0),    // 8: ldp x19, x20, [sp, #0]
+        enc_add_sp(64u),                    // 9: add sp, sp, #64
+        enc_ret(),                          // 10: ret
+        enc_bl(64),                         // 11: cold: bl cold_vararg
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 2u);
+    CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+  }
+
+  // [NEG-2] Cold noreturn with prologue x19,x20 at [sp, #32] (off >= 8) + fixed-offset &local,
+  //         but cold path writes a non-frame store to [sp, #0] under AAPCS64 (!check_all_stores):
+  //         [sp, #0..7] cleanliness guard MUST fail closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 32),   // 1: stp x19, x20, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_add_x_sp(0u, 16u),              // 4: add x0, sp, #16 (&local)
+        enc_bl(32),                         // 5: bl helper
+        enc_cbz(0u, 5),                     // 6: cbz x0, -> 11 (cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 7: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 32),   // 8: ldp x19, x20, [sp, #32]
+        enc_add_sp(64u),                    // 9: add sp, sp, #64
+        enc_ret(),                          // 10: ret
+        enc_movz(8u, 77u),                  // 11: cold: mov x8, #77
+        enc_str_x_sp(8u, 0u),               // 12: str x8, [sp, #0] (dirties [sp, #0..7]!)
+        enc_bl(64),                         // 13: bl cold_fn
+    };
+    Built b_darwin;
+    build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b_darwin.table.count == 2u);
+    CHECK(!b_darwin.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b_darwin.table.sites[1].unprototyped_stack_args_unknown);
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 2u);
+    CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+  }
+
+  // An interior pointer can observe the saved pair via negative offsets.
+  // The same prologue without an escape retains the ordinary spill proof.
+  for (bool escape : {false, true}) {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -32),
+        enc_add_x_sp(29u, 0u),
+        escape ? enc_add_x_sp(0u, 16u) : enc_movz(0u, 1u),
+        enc_bl(16),
+        enc_ldp_x_post(29u, 30u, 31u, 32),
+        enc_ret(),
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD) ==
+            (escape ? 0u : 2u));
+      if (escape) {
+        CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_CALLEE_SPILL | IR_MEM_FRAME_RECORD) == 0u);
+        CHECK(count_call_arg_flags_at_pc(b.fn, OP_MEM_STORE, 0u, IR_MEM_PROLOGUE_CALLEE_SAVE) == 2u);
+      }
+    }
+  }
+
+  // [NEG-3] Direct escape of saved slot ([sp, #48] frame record and [sp, #32] x19 save):
+  //         MUST NOT mark escaped slot as IR_MEM_FRAME_RECORD, IR_MEM_CALLEE_SPILL,
+  //         or IR_MEM_PROLOGUE_CALLEE_SAVE; cold call seeing directly escaped x19 MUST fail closed.
+  {
+    const uint32_t prog_fp[] = {
+        enc_sub_sp(64u),                    // 0
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 1: [-16, 0)
+        enc_add_x_sp(0u, 48u),              // 2: direct escape of [sp, #48]!
+        enc_bl(16),                         // 3: bl helper
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 4
+        enc_add_sp(64u),                    // 5
+        enc_ret(),                          // 6
+    };
+    Built b_fp;
+    build_unproto(b_fp, prog_fp, sizeof(prog_fp) / sizeof(prog_fp[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(count_any_mem_flags_at_pc(b_fp.fn, OP_MEM_STORE, 1u, IR_MEM_FRAME_RECORD) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b_fp.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_call_arg_flags_at_pc(b_fp.fn, OP_MEM_STORE, 1u, IR_MEM_PROLOGUE_CALLEE_SAVE) < 2u);
+
+    const uint32_t prog_x19[] = {
+        enc_sub_sp(64u),                    // 0
+        enc_stp_x_off(19u, 20u, 31u, 32),   // 1: x19 at [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2
+        enc_add_x_sp(29u, 48u),             // 3
+        enc_add_x_sp(0u, 32u),              // 4: direct escape of x19 slot [sp, #32]!
+        enc_bl(32),                         // 5: bl helper
+        enc_cbz(0u, 5),                     // 6: cbz x0, -> 11 (cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 7
+        enc_ldp_x_off(19u, 20u, 31u, 32),   // 8
+        enc_add_sp(64u),                    // 9
+        enc_ret(),                          // 10
+        enc_bl(64),                         // 11: cold: bl cold_fn
+    };
+    Built b_x19;
+    build_unproto(b_x19, prog_x19, sizeof(prog_x19) / sizeof(prog_x19[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(count_any_mem_flags_at_pc(b_x19.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_call_arg_flags_at_pc(b_x19.fn, OP_MEM_STORE, 1u, IR_MEM_PROLOGUE_CALLEE_SAVE) < 2u);
+    CHECK(b_x19.table.count == 2u);
+    CHECK(b_x19.table.sites[1].unprototyped_stack_args_unknown);
+  }
+
+  // [NEG-4] CSEL dynamic SP escape MUST block IR_MEM_CALLEE_SPILL, IR_MEM_FRAME_RECORD,
+  //         AND IR_MEM_PROLOGUE_CALLEE_SAVE, keeping cold noreturn call fail-closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0
+        enc_stp_x_off(20u, 19u, 31u, 32),   // 1
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2
+        enc_add_x_sp(29u, 48u),             // 3
+        enc_add_x_sp(8u, 8u),               // 4: add x8, sp, #8
+        enc_cmp_x_zero(0u),                 // 5: cmp x0, #0
+        enc_csel_x_ne(0u, 1u, 8u),          // 6: csel x0, x1, x8, ne
+        enc_bl(32),                         // 7: bl helper
+        enc_cbz(0u, 5),                     // 8: cbz x0, -> 13 (cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 9
+        enc_ldp_x_off(20u, 19u, 31u, 32),   // 10
+        enc_add_sp(64u),                    // 11
+        enc_ret(),                          // 12
+        enc_bl(64),                         // 13: cold: bl cold_fn
+    };
+    Built b_darwin;
+    build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b_darwin.table.count == 2u);
+    CHECK(b_darwin.table.sites[1].unprototyped_stack_args_unknown);
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_FRAME_RECORD) == 0u);
+    CHECK(count_call_arg_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_PROLOGUE_CALLEE_SAVE) == 0u);
+    CHECK(b.table.count == 2u);
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+  }
+
+  // [NEG-13] The pointer and stack argument can alias in Darwin.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),       // 0: sub sp, sp, #16
+        enc_movz_w(8u, 11u),   // 1: mov w8, #11
+        enc_movz_w(9u, 22u),   // 2: mov w9, #22
+        enc_str_w_sp(8u, 0u),  // 3: str w8, [sp, #0]  ([0, 4))
+        enc_str_w_sp(9u, 4u),  // 4: str w9, [sp, #4]  ([4, 8)) -> 0 <= off && end <= 8
+        enc_add_x_sp(0u, 0u),  // 5: mov x0, sp
+        enc_bl(16),            // 6: bl ext_fn (unprototyped)
+        enc_add_sp(16u),       // 7: add sp, sp, #16
+        enc_ret(),             // 8: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // [NEG-5] Straddling 8-byte store stur x9, [sp, #4] (off=4, end=12 > 8):
+  //         MUST fail closed even when x0 = sp + 0 is passed!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),        // 0: sub sp, sp, #16
+        enc_movz(9u, 42u),      // 1: mov x9, #42
+        enc_stur_x_sp(9u, 4),   // 2: stur x9, [sp, #4] ([4, 12) -> crosses 8B boundary!)
+        enc_add_x_sp(0u, 0u),   // 3: mov x0, sp
+        enc_bl(16),             // 4: bl ext_fn
+        enc_add_sp(16u),        // 5: add sp, sp, #16
+        enc_ret(),              // 6: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // [NEG-6] Dead register residue in snapshot (x3 = sp + 0) NOT in fn.call_args[]:
+  //         Self-recursive call uses only x0 (OP_PARAM 0 -> call_arg_cnt == 1),
+  //         while snap->gp[3] still holds sp + 0 from an earlier add x3, sp, #0.
+  //         Condition (1) (gp_val in fn.call_args[]) MUST reject [sp, #4].
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),       // 0: sub sp, sp, #16
+        enc_add_x_sp(3u, 0u),  // 1: add x3, sp, #0 (residue in snap->gp[3])
+        enc_str_x_rn(3u, 19u), // 2: str x3, [x19] (keeps add x3, sp, #0 live)
+        enc_movz_w(9u, 22u),   // 3: mov w9, #22
+        enc_str_w_sp(9u, 4u),  // 4: str w9, [sp, #4]
+        enc_cbz(0u, 3),        // 5: cbz x0, -> 8 (uses OP_PARAM x0 only -> self-call gp_count == 1)
+        enc_movz(0u, 0u),      // 6: mov x0, #0
+        enc_bl(-7),            // 7: bl self (fn.call_args = [x0] only; x3 NOT in call_args!)
+        enc_add_sp(16u),       // 8: add sp, sp, #16
+        enc_ret(),             // 9: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u);
+    const uint32_t cid = b.table.sites[0].call_inst_id;
+    CHECK(cid < b.fn.num_insts && b.fn.insts[cid].call_arg_cnt == 1u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // [NEG-7] Atomic store (stlr x8, [sp]) dirtying [sp, #0..7] on cold path under AAPCS64:
+  //         has_reaching_nonframe_store_in_range() MUST catch OP_ATOMIC_STORE and fail closed.
+  {
+    const uint32_t stlr_x8_sp = 0xC89FFC00u | (31u << 5u) | 8u;  // stlr x8, [sp]
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 32),   // 1: stp x19, x20, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_add_x_sp(0u, 16u),              // 4: add x0, sp, #16 (&local)
+        enc_bl(32),                         // 5: bl helper
+        enc_cbz(0u, 5),                     // 6: cbz x0, -> 11 (cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 7: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 32),   // 8: ldp x19, x20, [sp, #32]
+        enc_add_sp(64u),                    // 9: add sp, sp, #64
+        enc_ret(),                          // 10: ret
+        enc_movz(8u, 99u),                  // 11: cold: mov x8, #99
+        stlr_x8_sp,                         // 12: stlr x8, [sp] (OP_ATOMIC_STORE at [sp, #0..7]!)
+        enc_bl(64),                         // 13: bl cold_fn
+    };
+    Built b_darwin;
+    build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b_darwin.table.count == 2u);
+    CHECK(!b_darwin.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b_darwin.table.sites[1].unprototyped_stack_args_unknown);
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 2u);
+    CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+  }
+
+  // [NEG-8] Escaped [sp, #0] passed to preceding OP_CALL (add x0, sp, #0; bl init_arg_at_sp0):
+  //         preceding call may write [sp, #0..7], so cold noreturn call MUST fail closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 32),   // 1: stp x19, x20, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_add_x_sp(0u, 0u),               // 4: add x0, sp, #0 (escapes [sp, #0]!)
+        enc_bl(32),                         // 5: bl init_arg_at_sp0 (may write [sp, #0..7]!)
+        enc_cbz(0u, 5),                     // 6: cbz x0, -> 11 (cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 7: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 32),   // 8: ldp x19, x20, [sp, #32]
+        enc_add_sp(64u),                    // 9: add sp, sp, #64
+        enc_ret(),                          // 10: ret
+        enc_bl(64),                         // 11: cold: bl cold_vararg
+    };
+    for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::AAPCS64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 2u);
+      CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+      if (variant == Arm64AbiVariant::DARWIN_ARM64) {
+        CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+      } else {
+        CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+      }
+    }
+  }
+
+  // [NEG-9] Escaped [sp, #0] + non-SP-derived store (str x8, [x0] after bl get_ptr):
+  //         non-SP store may alias [sp, #0..7], so cold noreturn call MUST fail closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 32),   // 1: stp x19, x20, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_add_x_sp(0u, 0u),               // 4: add x0, sp, #0 (escapes [sp, #0]!)
+        enc_bl(32),                         // 5: bl get_ptr
+        enc_movz(8u, 55u),                  // 6: mov x8, #55
+        enc_str_x_rn(8u, 0u),               // 7: str x8, [x0] (non-SP-derived store!)
+        enc_cbz(0u, 5),                     // 8: cbz x0, -> 13 (cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 9: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 32),   // 10: ldp x19, x20, [sp, #32]
+        enc_add_sp(64u),                    // 11: add sp, sp, #64
+        enc_ret(),                          // 12: ret
+        enc_bl(64),                         // 13: cold: bl cold_vararg
+    };
+    Built b_darwin;
+    build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b_darwin.table.count == 2u);
+    CHECK(b_darwin.table.sites[1].unprototyped_stack_args_unknown);
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 2u);
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+  }
+
+  // [NEG-12] Non-SP-derived store to unrelated pointer [x21] when only [sp, #16] (>= 8) escapes:
+  //         The earlier helper could access [sp, #0..7] through a negative offset.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 32),   // 1: stp x19, x20, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 3: add x29, sp, #48
+        enc_add_x_sp(0u, 16u),              // 4: add x0, sp, #16 (sp_rel == 16 >= 8)
+        enc_bl(32),                         // 5: bl helper
+        enc_str_x_rn(0u, 21u),              // 6: str x0, [x21] (unrelated heap/param store)
+        enc_cbz(0u, 5),                     // 7: cbz x0, -> 12 (cold)
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 8: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 32),   // 9: ldp x19, x20, [sp, #32]
+        enc_add_sp(64u),                    // 10: add sp, sp, #64
+        enc_ret(),                          // 11: ret
+        enc_bl(64),                         // 12: cold: bl __stack_chk_fail
+    };
+    for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::AAPCS64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 2u);
+      CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+      if (variant == Arm64AbiVariant::DARWIN_ARM64) {
+        CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+      } else {
+        CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+      }
+    }
+  }
+}
+
+
+
+static void test_return_ssa_audit_regressions() {
+  auto enc_b_w = [](int32_t delta_words) -> uint32_t {
+    return 0x14000000u | (static_cast<uint32_t>(delta_words) & 0x03FFFFFFu);
+  };
+  auto enc_cbz_w = [](uint32_t rt, int32_t delta_words) -> uint32_t {
+    return 0x34000000u | ((static_cast<uint32_t>(delta_words) & 0x7FFFFu) << 5u) | (rt & 31u);
+  };
+  auto enc_movz_w = [](uint32_t rd, uint32_t imm16) -> uint32_t {
+    return 0x52800000u | ((imm16 & 0xFFFFu) << 5u) | (rd & 31u);
+  };
+  auto enc_add_w = [](uint32_t rd, uint32_t rn, uint32_t rm) -> uint32_t {
+    return 0x0B000000u | ((rm & 31u) << 16u) | ((rn & 31u) << 5u) | (rd & 31u);
+  };
+  auto enc_ldr_w_rn = [](uint32_t rt, uint32_t rn) -> uint32_t {
+    return 0xB9400000u | ((rn & 31u) << 5u) | (rt & 31u);
+  };
+  auto enc_str_w_rn = [](uint32_t rt, uint32_t rn) -> uint32_t {
+    return 0xB9000000u | ((rn & 31u) << 5u) | (rt & 31u);
+  };
+  auto enc_ldr_d_rn = [](uint32_t dt, uint32_t rn) -> uint32_t {
+    return 0xFD400000u | ((rn & 31u) << 5u) | (dt & 31u);
+  };
+  auto enc_str_d_rn = [](uint32_t dt, uint32_t rn) -> uint32_t {
+    return 0xFD000000u | ((rn & 31u) << 5u) | (dt & 31u);
+  };
+  auto enc_fmov_d_imm = [](uint32_t rd, uint32_t imm8) -> uint32_t {
+    return 0x1E601000u | ((imm8 & 0xFFu) << 13u) | (rd & 31u);
+  };
+  auto enc_fadd_d = [](uint32_t rd, uint32_t rn, uint32_t rm) -> uint32_t {
+    return 0x1E602800u | ((rm & 31u) << 16u) | ((rn & 31u) << 5u) | (rd & 31u);
+  };
+  auto enc_fcmp_d = [](uint32_t rn, uint32_t rm) -> uint32_t {
+    return 0x1E602000u | ((rm & 31u) << 16u) | ((rn & 31u) << 5u);
+  };
+
+  // 1. Neither pure GP computations nor observable GP loads on a sibling
+  //    path establish the return ABI of an opaque callee on another path.
+  {
+    // [NEG-A] Opaque call vs GP constant: both return banks can reach RET.
+    const uint32_t prog_const[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_cbz_w(0u, 3),                   // 1: cbz w0, -> 4
+        enc_bl(16),                         // 2: bl unproto
+        enc_b_w(2),                         // 3: b -> 5
+        enc_movz_w(0u, 0u),                 // 4: mov w0, #0 (pure GP)
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 5
+        enc_ret(),                          // 6
+    };
+    Built b;
+    build_unproto(b, prog_const, sizeof(prog_const) / sizeof(prog_const[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous);
+
+    // [NEG-B] Opaque call vs pure GP addition is equally unresolved.
+    const uint32_t prog_add[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_cbz_w(0u, 3),                   // 1: cbz w0, -> 4
+        enc_bl(16),                         // 2: bl unproto
+        enc_b_w(2),                         // 3: b -> 5
+        enc_add_w(0u, 1u, 2u),              // 4: add w0, w1, w2 (pure GP)
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 5
+        enc_ret(),                          // 6
+    };
+    Built b_add;
+    build_unproto(b_add, prog_add, sizeof(prog_add) / sizeof(prog_add[0]), true);
+    CHECK(b_add.fn.ret_abi_ambiguous);
+
+    // Resolver-proven GP return: positive control for the same join.
+    Built b_known_gp;
+    b_known_gp.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions gp_opts{};
+    gp_opts.run_optimize = true;
+    gp_opts.preserve_unprototyped_call_args = true;
+    gp_opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b_known_gp.ssa_arena, prog_const,
+          sizeof(prog_const) / sizeof(prog_const[0]), kBase, &gp_opts, &b_known_gp.fn) == HEX_OK);
+    CHECK(!b_known_gp.fn.ret_abi_ambiguous);
+    CHECK(b_known_gp.fn.has_ret_val && !b_known_gp.fn.ret_is_fp);
+
+    // [NEG-A] volatile ldr w0, [x1] counterexample:
+    //   double f(int c, volatile int *mmio, double x) {
+    //     if (c) return unknown_d(); (void)*mmio; return x;
+    //   }
+    const uint32_t prog_ldr[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_cbz_w(0u, 3),                   // 1: cbz w0, -> 4
+        enc_bl(16),                         // 2: bl unknown_d
+        enc_b_w(2),                         // 3: b -> 5
+        enc_ldr_w_rn(0u, 1u),               // 4: ldr w0, [x1] (OP_MEM_LOAD)
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 5
+        enc_ret(),                          // 6
+    };
+    Built b_ldr;
+    build_unproto(b_ldr, prog_ldr, sizeof(prog_ldr) / sizeof(prog_ldr[0]), true);
+    CHECK(b_ldr.fn.ret_abi_ambiguous);
+
+    // [NEG-B] atomic load ldar w0, [x1] (OP_ATOMIC_LOAD, 0x88DFFC20) MUST fail closed.
+    const uint32_t prog_ldar[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_cbz_w(0u, 3),                   // 1: cbz w0, -> 4
+        enc_bl(16),                         // 2: bl unknown_d
+        enc_b_w(2),                         // 3: b -> 5
+        0x88DFFC20u,                        // 4: ldar w0, [x1] (OP_ATOMIC_LOAD)
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 5
+        enc_ret(),                          // 6
+    };
+    Built b_ldar;
+    build_unproto(b_ldar, prog_ldar, sizeof(prog_ldar) / sizeof(prog_ldar[0]), true);
+    CHECK(b_ldar.fn.ret_abi_ambiguous);
+  }
+
+  // 2. In AAPCS64 the store reads the opaque call's X0 as a value, so that
+  //    callee returns in the GP bank and its D0 is clobber residue: joined
+  //    with a GP load, the shared RET is a GP result. Swift can return X0 and
+  //    D0 together, so there the join stays open.
+  {
+    const uint32_t prog[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_cbz_w(0u, 4),                   // 1: cbz w0, -> 5
+        enc_bl(16),                         // 2: bl unproto
+        enc_str_w_rn(0u, 19u),              // 3: str w0, [x19] (live_non_ret GP use!)
+        enc_b_w(2),                         // 4: b -> 6
+        enc_ldr_w_rn(0u, 1u),               // 5: ldr w0, [x1]
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 6
+        enc_ret(),                          // 7
+    };
+    Built b_c;
+    build_unproto(b_c, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(!b_c.fn.ret_abi_ambiguous && b_c.fn.has_ret_val && !b_c.fn.ret_is_fp);
+
+    Built b_swift;
+    b_swift.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.is_swift_abi = true;
+    CHECK(build_and_optimize_arm64_ssa(b_swift.ssa_arena, prog, sizeof(prog) / sizeof(prog[0]),
+                                       kBase, &opts, &b_swift.fn) == HEX_OK);
+    CHECK(b_swift.fn.ret_abi_ambiguous);
+  }
+
+  // 3. 2-store counterexample (id=4826444449) with pure GP sibling + stored fmov d0
+  //    vs fcmp-only d0 scratch:
+  {
+    // [NEG] Pure GP `mov w0, #7` + stored `fmov d0, #1.0; str d0, [x20]` vs `bl opaque`:
+    //       The stored FP value and opaque callee must remain ambiguous.
+    const uint32_t prog_2store[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_cbz_w(0u, 5),                   // 1: cbz w0, -> 6
+        enc_movz_w(0u, 7u),                 // 2: mov w0, #7 (pure GP, no non-ret use)
+        enc_fmov_d_imm(0u, 0x70u),          // 3: fmov d0, #1.0
+        enc_str_d_rn(0u, 20u),              // 4: str d0, [x20] (stored!)
+        enc_b_w(2),                         // 5: b -> 7
+        enc_bl(16),                         // 6: bl opaque
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 7
+        enc_ret(),                          // 8
+    };
+    Built b_2store;
+    build_unproto(b_2store, prog_2store, sizeof(prog_2store) / sizeof(prog_2store[0]), true);
+    CHECK(b_2store.fn.ret_abi_ambiguous);
+
+    // [NEG] A flag-only FP use does not prove the opaque callee's return ABI.
+    const uint32_t prog_fcmp[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_cbz_w(0u, 5),                   // 1: cbz w0, -> 6
+        enc_movz_w(0u, 7u),                 // 2: mov w0, #7 (pure GP)
+        enc_fmov_d_imm(0u, 0x70u),          // 3: fmov d0, #1.0
+        enc_fcmp_d(0u, 1u),                 // 4: fcmp d0, d1 (flag_used only!)
+        enc_b_w(2),                         // 5: b -> 7
+        enc_bl(16),                         // 6: bl opaque
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 7
+        enc_ret(),                          // 8
+    };
+    Built b_fcmp;
+    build_unproto(b_fcmp, prog_fcmp, sizeof(prog_fcmp) / sizeof(prog_fcmp[0]), true);
+    CHECK(b_fcmp.fn.ret_abi_ambiguous);
+  }
+
+  // 4. F4 `has_live_fp_hi_piece`: Scalar-2 (`bl unproto_get_ptr; ldr d0, [x0]; ret`)
+  //    vs HFA-2 (same-call v0 dependency) and C-used (live consumer of v1).
+  {
+    // [POS] Scalar-2: x0 is float-load address residue, d0 comes from OP_MEM_LOAD
+    //       (independent of unproto_get_ptr's v0), v1..v3 clobbers are unused.
+    const uint32_t prog_scalar2[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_bl(16),                         // 1: bl unproto_get_ptr
+        enc_ldr_d_rn(0u, 0u),               // 2: ldr d0, [x0]
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 3
+        enc_ret(),                          // 4
+    };
+    Built b_s2;
+    build_unproto(b_s2, prog_scalar2, sizeof(prog_scalar2) / sizeof(prog_scalar2[0]), true);
+    CHECK(!b_s2.fn.ret_abi_ambiguous);
+    CHECK(b_s2.fn.has_ret_val && b_s2.fn.ret_is_fp && b_s2.fn.ret_width == 64u);
+
+    // [NEG-A] HFA-2: d0 depends on unproto_make_pair's v0 while v1 is untouched clobber.
+    const uint32_t prog_hfa2[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_bl(16),                         // 1: bl unproto_make_pair
+        enc_fmov_d_imm(2u, 0x70u),          // 2: fmov d2, #1.0
+        enc_fadd_d(0u, 0u, 2u),             // 3: fadd d0, d0, d2 (uses call's v0!)
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 4
+        enc_ret(),                          // 5
+    };
+    Built b_hfa2;
+    build_unproto(b_hfa2, prog_hfa2, sizeof(prog_hfa2) / sizeof(prog_hfa2[0]), true);
+    CHECK(!b_hfa2.fn.ret_is_fp);
+
+    // [NEG-B] C-used: v1 clobber from unproto_get_ptr is actually stored (`str d1, [x19]`).
+    const uint32_t prog_cused[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_bl(16),                         // 1: bl unproto_get_ptr
+        enc_str_d_rn(1u, 19u),              // 2: str d1, [x19] (live consumer of v1!)
+        enc_ldr_d_rn(0u, 0u),               // 3: ldr d0, [x0]
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 4
+        enc_ret(),                          // 5
+    };
+    Built b_cused;
+    build_unproto(b_cused, prog_cused, sizeof(prog_cused) / sizeof(prog_cused[0]), true);
+    CHECK(!b_cused.fn.ret_is_fp);
+  }
+
+  // 5. Dominator-tree asymmetric PHI pairing (`fp.block != v.block`) + `kNeutral`:
+  {
+    // [POS-A] Case 2 (fp.block strictly dominates v.block):
+    //   First diamond merges d0 = PHI(1.0, 2.0) in B_mid;
+    //   Second diamond (dominated by B_mid) merges x0 = PHI(param_x0, call_known_double).
+    //   Without dominator pairing, fp_arm was dropped to kNoVal -> false kAmbiguous!
+    const uint32_t prog_dom_pos[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_cbz_w(1u, 3),                   // 1: cbz w1, -> 4
+        enc_fmov_d_imm(0u, 0x70u),          // 2: fmov d0, #1.0
+        enc_b_w(2),                         // 3: b -> 5
+        enc_fmov_d_imm(0u, 0x00u),          // 4: fmov d0, #2.0
+        enc_cbz_w(2u, 2),                   // 5: B_mid (d0 PHI here): cbz w2, -> 7
+        enc_bl(16),                         // 6: bl known_double
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 7: B_ret (x0 PHI here, dominated by B_mid)
+        enc_ret(),                          // 8
+    };
+    Built b_dom_pos;
+    b_dom_pos.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts_fp{};
+    opts_fp.run_optimize = true;
+    opts_fp.preserve_unprototyped_call_args = true;
+    opts_fp.call_arg_roots_v2 = [](void*, uint32_t, uint64_t,
+                                   SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+      out->ret_fp_bits = 64u;
+      return true;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b_dom_pos.ssa_arena, prog_dom_pos,
+                                       sizeof(prog_dom_pos) / sizeof(prog_dom_pos[0]),
+                                       kBase, &opts_fp, &b_dom_pos.fn) == HEX_OK);
+    CHECK(!b_dom_pos.fn.ret_abi_ambiguous);
+    CHECK(b_dom_pos.fn.has_ret_val && b_dom_pos.fn.ret_is_fp && b_dom_pos.fn.ret_width == 64u);
+
+    // [NEG-A] Case 2 negative: dominating d0 PHI (1.0 vs 2.0) reaches a later x0 PHI
+    //   merging `mov w0, #7` and `bl opaque`. Dominator pairing MUST preserve d0 PHI
+    //   into the `mov w0, #7` arm; opaque forwarding remains ambiguous.
+    const uint32_t prog_dom_neg[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_cbz_w(1u, 3),                   // 1: cbz w1, -> 4
+        enc_fmov_d_imm(0u, 0x70u),          // 2: fmov d0, #1.0
+        enc_b_w(2),                         // 3: b -> 5
+        enc_fmov_d_imm(0u, 0x00u),          // 4: fmov d0, #2.0
+        enc_cbz_w(2u, 3),                   // 5: B_mid (d0 PHI here): cbz w2, -> 8
+        enc_movz_w(0u, 7u),                 // 6: mov w0, #7 (pure GP, but paired with d0 PHI!)
+        enc_b_w(2),                         // 7: b -> 9
+        enc_bl(16),                         // 8: bl opaque
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 9: B_ret (x0 PHI here)
+        enc_ret(),                          // 10
+    };
+    Built b_dom_neg;
+    build_unproto(b_dom_neg, prog_dom_neg, sizeof(prog_dom_neg) / sizeof(prog_dom_neg[0]), true);
+    CHECK(b_dom_neg.fn.ret_abi_ambiguous);
+
+    // [POS-B] kNeutral (`if (c) return sin(x); return x;`):
+    //   Arm 1: known double sin(x) -> kFp.
+    //   Arm 2: untouched (OP_PARAM x0, OP_PARAM v0) -> kNeutral (NOT kGp!).
+    //   Must NOT raise false kGp|kFp ambiguity!
+    const uint32_t prog_neutral[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_cbz_w(0u, 2),                   // 1: cbz w0, -> 3
+        enc_bl(16),                         // 2: bl sin (known double)
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 3
+        enc_ret(),                          // 4
+    };
+    Built b_neutral;
+    b_neutral.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    CHECK(build_and_optimize_arm64_ssa(b_neutral.ssa_arena, prog_neutral,
+                                       sizeof(prog_neutral) / sizeof(prog_neutral[0]),
+                                       kBase, &opts_fp, &b_neutral.fn) == HEX_OK);
+    CHECK(!b_neutral.fn.ret_abi_ambiguous);
+  }
+
+  // 6. `all_clobbered_residue` (L7155-7214): protects stored GP return and unprototyped GP call,
+  //    while still clearing `has_ret_val` for provably void + FP-return call pairs.
+  {
+    auto resolve_calc_d_at_5 = [](void*, uint32_t, uint64_t target,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      if (target != kBase + 5ULL * 4ULL + 16ULL * 4ULL) return false;
+      out->proto_known = true;
+      out->ret_proto_known = true;
+      out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+      out->ret_fp_bits = 64u;
+      return true;
+    };
+
+    // [NEG-A] Stored GP return (`add w0, w1, w2; str w0, [x3]; ret`) + FP call (`bl calc_d; str d0, [x4]; ret`):
+    //         has_real_use[w0] == 1 MUST NOT cause all_clobbered_residue to wipe has_ret_val!
+    const uint32_t prog_stored_gp[] = {
+        enc_cbz_w(0u, 5),       // 0: cbz w0, -> 5
+        enc_add_w(0u, 1u, 2u),  // 1: add w0, w1, w2
+        enc_str_w_rn(0u, 3u),   // 2: str w0, [x3]
+        enc_ret(),              // 3: ret
+        0xD503201Fu,            // 4: nop
+        enc_bl(16),             // 5: bl calc_d (known double)
+        enc_str_d_rn(0u, 4u),   // 6: str d0, [x4]
+        enc_ret(),              // 7: ret
+    };
+    Built b_sgp;
+    b_sgp.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts_sgp{};
+    opts_sgp.run_optimize = true;
+    opts_sgp.preserve_unprototyped_call_args = true;
+    opts_sgp.call_arg_roots_v2 = resolve_calc_d_at_5;
+    CHECK(build_and_optimize_arm64_ssa(b_sgp.ssa_arena, prog_stored_gp,
+                                       sizeof(prog_stored_gp) / sizeof(prog_stored_gp[0]),
+                                       kBase, &opts_sgp, &b_sgp.fn) == HEX_OK);
+    CHECK(b_sgp.fn.has_ret_val);
+
+    // [NEG-B] Unprototyped GP call (`bl unproto_get_int; ret`) + FP call (`bl calc_d; str d0, [x4]; ret`):
+    //         unprototyped call MUST NOT be treated as clobbered residue!
+    const uint32_t prog_unproto_gp[] = {
+        enc_cbz_w(0u, 5),       // 0: cbz w0, -> 5
+        enc_bl(32),             // 1: bl unproto_get_int
+        0xD503201Fu,            // 2: nop
+        enc_ret(),              // 3: ret
+        0xD503201Fu,            // 4: nop
+        enc_bl(16),             // 5: bl calc_d (known double)
+        enc_str_d_rn(0u, 4u),   // 6: str d0, [x4]
+        enc_ret(),              // 7: ret
+    };
+    Built b_ugp;
+    b_ugp.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    CHECK(build_and_optimize_arm64_ssa(b_ugp.ssa_arena, prog_unproto_gp,
+                                       sizeof(prog_unproto_gp) / sizeof(prog_unproto_gp[0]),
+                                       kBase, &opts_sgp, &b_ugp.fn) == HEX_OK);
+    CHECK(b_ugp.fn.has_ret_val);
+
+    // [POS] Prototyped void call (`ret_proto_known && ret_reg_mask == 0`) + FP call:
+    //       both arms are provably non-GP residue -> has_ret_val == false!
+    Built b_void;
+    b_void.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts_void{};
+    opts_void.run_optimize = true;
+    opts_void.preserve_unprototyped_call_args = true;
+    opts_void.call_arg_roots_v2 = [](void*, uint32_t, uint64_t target,
+                                     SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      if (target == kBase + 1ULL * 4ULL + 32ULL * 4ULL) {
+        out->proto_known = true;
+        out->ret_proto_known = true;
+        out->ret_is_void = true;
+        out->ret_reg_mask = 0ULL;  // void
+        return true;
+      }
+      if (target == kBase + 5ULL * 4ULL + 16ULL * 4ULL) {
+        out->proto_known = true;
+        out->ret_proto_known = true;
+        out->ret_reg_mask = 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+        out->ret_fp_bits = 64u;
+        return true;
+      }
+      return false;
+    };
+    CHECK(build_and_optimize_arm64_ssa(b_void.ssa_arena, prog_unproto_gp,
+                                       sizeof(prog_unproto_gp) / sizeof(prog_unproto_gp[0]),
+                                       kBase, &opts_void, &b_void.fn) == HEX_OK);
+    CHECK(!b_void.fn.has_ret_val);
+  }
+
+  // 7. 128-node exploration cap fail-closed tests:
+  //    (a) `v0_depends_on_call_v0` in `has_live_fp_hi_piece`: chain of 135 fadd d0
+  //        instructions after `bl unproto_get_ptr; ldr d0, [x0]` exceeds 128-node cap
+  //        and MUST fail closed (`!ret_is_fp`).
+  {
+    uint32_t prog_cap_fp[145];
+    uint32_t n = 0u;
+    prog_cap_fp[n++] = enc_stp_x_pre(29u, 30u, 31u, -16);
+    prog_cap_fp[n++] = enc_bl(200);
+    prog_cap_fp[n++] = enc_ldr_d_rn(0u, 0u);
+    prog_cap_fp[n++] = enc_fmov_d_imm(2u, 0x70u);
+    for (uint32_t k = 0u; k < 135u; ++k) {
+      prog_cap_fp[n++] = enc_fadd_d(0u, 0u, 2u);
+    }
+    prog_cap_fp[n++] = enc_ldp_x_post(29u, 30u, 31u, 16);
+    prog_cap_fp[n++] = enc_ret();
+    Built b_cap_fp;
+    build_unproto(b_cap_fp, prog_cap_fp, n, true);
+    CHECK(!b_cap_fp.fn.ret_is_fp);
+  }
+
+  //    (b) Dynamic ReturnPair worklist: 60/72/90 chained pure-integer x0 diamonds
+  //        MUST succeed without false ambiguity, while a late-appearing opaque call
+  //        at the end of 90 diamonds MUST still be caught as ret_abi_ambiguous.
+  for (uint32_t kDiamonds : {60u, 72u, 90u}) {
+    uint32_t prog_diam[2u + 90u * 3u + 2u];
+    uint32_t n = 0u;
+    prog_diam[n++] = enc_movz_w(0u, 1u);
+    for (uint32_t k = 0u; k < kDiamonds; ++k) {
+      prog_diam[n++] = enc_cbz_w(1u, 2);       // cbz w1, -> skip add
+      prog_diam[n++] = enc_add_w(0u, 0u, 2u);  // add w0, w0, w2
+      prog_diam[n++] = enc_add_w(1u, 1u, 2u);  // add w1, w1, w2 (merge block)
+    }
+    prog_diam[n++] = enc_ret();
+    Built b_diam;
+    build_unproto(b_diam, prog_diam, n, true);
+    CHECK(!b_diam.fn.ret_abi_ambiguous);
+    CHECK(b_diam.fn.has_ret_val && !b_diam.fn.ret_is_fp);
+  }
+  {
+    // 90 diamonds followed by a late opaque call branch: MUST still reject as ambiguous!
+    constexpr uint32_t kDiamonds = 90u;
+    uint32_t prog_late[2u + kDiamonds * 3u + 8u];
+    uint32_t n = 0u;
+    prog_late[n++] = enc_movz_w(0u, 1u);
+    for (uint32_t k = 0u; k < kDiamonds; ++k) {
+      prog_late[n++] = enc_cbz_w(1u, 2);
+      prog_late[n++] = enc_add_w(0u, 0u, 2u);
+      prog_late[n++] = enc_add_w(1u, 1u, 2u);
+    }
+    prog_late[n++] = enc_cbz_w(1u, 2);
+    prog_late[n++] = enc_bl(16);
+    prog_late[n++] = enc_ret();
+    Built b_late;
+    build_unproto(b_late, prog_late, n, true);
+    CHECK(b_late.fn.ret_abi_ambiguous);
+  }
+  // 8. BUG-1 (`10_scalar_fp_unproto_gp_call`) & BUG-4 (`14_hfa_float4_arg`) positive/negative:
+  {
+    // [POS-BUG1] bl opaque_gp_calc; ucvtf d1, x0; fmov d0, #1.5; fmadd d0, d8, d0, d1; ret
+    //            x0 (OP_CALL) is used solely by OP_FP_UCVTF, and ret_vec[b] is unused scalar fmadd d0.
+    //            MUST infer scalar double return (NOT int64_t) so fmadd d0 is NOT DCE'd!
+    const uint32_t prog_bug1[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_bl(16),                         // 1: bl opaque_gp_calc
+        0x9E630001u,                        // 2: ucvtf d1, x0
+        0x1E6F1000u,                        // 3: fmov d0, #1.5
+        0x1F400500u,                        // 4: fmadd d0, d8, d0, d1
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 5
+        enc_ret(),                          // 6
+    };
+    Built b_bug1;
+    build_unproto(b_bug1, prog_bug1, sizeof(prog_bug1) / sizeof(prog_bug1[0]), true);
+    CHECK(!b_bug1.fn.ret_abi_ambiguous);
+    CHECK(b_bug1.fn.has_ret_val && b_bug1.fn.ret_is_fp && b_bug1.fn.ret_width == 64u);
+
+    // [POS-BUG4] sxtw x0, w1; fmov d3, x0; fmadd s1, s3, s4, s1; fmadd s0, s2, s0, s1; ret
+    //            x0 (OP_SEXT, non-const) is used solely by fmov d3, x0, which feeds fmadd s1 -> fmadd s0.
+    //            MUST infer scalar float return (NOT int64_t)!
+    const uint32_t prog_bug4[] = {
+        0x93407C20u,  // 0: sxtw x0, w1
+        0x9E670003u,  // 1: fmov d3, x0
+        0x1F040461u,  // 2: fmadd s1, s3, s4, s1 (consumes s3 from fmov d3, x0!)
+        0x1F000440u,  // 3: fmadd s0, s2, s0, s1 (consumes s1!)
+        enc_ret(),    // 4: ret
+    };
+    Built b_bug4;
+    build_unproto(b_bug4, prog_bug4, sizeof(prog_bug4) / sizeof(prog_bug4[0]), true);
+    CHECK(!b_bug4.fn.ret_abi_ambiguous);
+    CHECK(b_bug4.fn.has_ret_val && b_bug4.fn.ret_is_fp && b_bug4.fn.ret_width == 32u);
+
+    // [NEG-A] Integer function that stores (double)r to *out_d and returns r:
+    //         `add x0, x1, #1; scvtf d0, x0; str d0, [x2]; ret`
+    //         ret_vec[b] has non_ret_used == 1 -> MUST stay GP return (!ret_is_fp)!
+    const uint32_t prog_neg_stored_fp[] = {
+        enc_add_x_imm(0u, 1u, 1u),  // 0: add x0, x1, #1
+        0x9E620000u,                // 1: scvtf d0, x0
+        enc_str_d_rn(0u, 2u),       // 2: str d0, [x2]
+        enc_ret(),                  // 3: ret
+    };
+    Built b_neg_stored;
+    build_unproto(b_neg_stored, prog_neg_stored_fp,
+                  sizeof(prog_neg_stored_fp) / sizeof(prog_neg_stored_fp[0]), true);
+    CHECK(b_neg_stored.fn.has_ret_val && !b_neg_stored.fn.ret_is_fp);
+
+    // [NEG-B] Integer function that only compares (double)r with fcmp and returns r:
+    //         `add x0, x1, #1; scvtf d0, x0; fcmp d0, d1; ret`
+    //         ret_vec[b] has non_ret_used == 1 (flag_used) -> MUST stay GP return (!ret_is_fp)!
+    const uint32_t prog_neg_fcmp_fp[] = {
+        enc_add_x_imm(0u, 1u, 1u),  // 0: add x0, x1, #1
+        0x9E620000u,                // 1: scvtf d0, x0
+        enc_fcmp_d(0u, 1u),         // 2: fcmp d0, d1
+        enc_ret(),                  // 3: ret
+    };
+    Built b_neg_fcmp;
+    build_unproto(b_neg_fcmp, prog_neg_fcmp_fp,
+                  sizeof(prog_neg_fcmp_fp) / sizeof(prog_neg_fcmp_fp[0]), true);
+    CHECK(b_neg_fcmp.fn.has_ret_val && !b_neg_fcmp.fn.ret_is_fp);
+
+    // [NEG-C] x0 has a non-FP use (`str x0, [x2]`) in addition to `ucvtf d1, x0`:
+    //         is_gp_only_for_fp_transfer == false -> MUST stay GP return (!ret_is_fp)!
+    const uint32_t prog_neg_gp_used[] = {
+        enc_add_x_imm(0u, 1u, 1u),  // 0: add x0, x1, #1
+        enc_str_x_rn(0u, 2u),       // 1: str x0, [x2] (non-FP use of x0!)
+        0x9E630001u,                // 2: ucvtf d1, x0
+        0x1E6F1000u,                // 3: fmov d0, #1.5
+        0x1F400500u,                // 4: fmadd d0, d8, d0, d1
+        enc_ret(),                  // 5: ret
+    };
+    Built b_neg_gp_used;
+    build_unproto(b_neg_gp_used, prog_neg_gp_used,
+                  sizeof(prog_neg_gp_used) / sizeof(prog_neg_gp_used[0]), true);
+    CHECK(b_neg_gp_used.fn.has_ret_val && !b_neg_gp_used.fn.ret_is_fp);
+    // [NEG-R2-1A] Cross-block earlier rv_id: fadd d0 in Block 0, then Block 1 does
+    //             `add w0, w0, w1; scvtf d1, w0; str d1, [x2]; b B2`, Block 2 does `ret`.
+    //             rv_id is NOT in block b (and predates x0_id) -> MUST NOT infer FP!
+    const uint32_t prog_r2_1a[] = {
+        enc_fadd_d(0u, 0u, 1u),             // 0 (B0): fadd d0, d0, d1 (earlier rv_id)
+        enc_cbz_w(3u, 4),                   // 1 (B0): cbz w3, -> 5 (B2)
+        enc_add_w(0u, 0u, 1u),              // 2 (B1): add w0, w0, w1
+        0x1E620001u,                        // 3 (B1): scvtf d1, w0
+        enc_str_d_rn(1u, 2u),               // 4 (B1): str d1, [x2]
+        enc_ret(),                          // 5 (B2): ret
+    };
+    Built b_r2_1a;
+    build_unproto(b_r2_1a, prog_r2_1a, sizeof(prog_r2_1a) / sizeof(prog_r2_1a[0]), true);
+    CHECK(!b_r2_1a.fn.ret_is_fp);
+
+    // [NEG-R2-1B] Same-block unrelated rv_id + stored ucvtf:
+    //             `bl get_int; ucvtf d1, x0; str d1, [x19]; fadd d0, d8, d9; ret`
+    //             d1 is stored (live_non_ret) and does NOT feed fadd d0, d8, d9 -> MUST NOT infer FP!
+    const uint32_t prog_r2_1b[] = {
+        enc_stp_x_pre(29u, 30u, 31u, -16),  // 0
+        enc_bl(16),                         // 1: bl get_int
+        0x9E630001u,                        // 2: ucvtf d1, x0
+        enc_str_d_rn(1u, 19u),              // 3: str d1, [x19] (stored, unrelated to d0!)
+        enc_fadd_d(0u, 8u, 9u),             // 4: fadd d0, d8, d9 (independent of d1!)
+        enc_ldp_x_post(29u, 30u, 31u, 16),  // 5
+        enc_ret(),                          // 6
+    };
+    Built b_r2_1b;
+    build_unproto(b_r2_1b, prog_r2_1b, sizeof(prog_r2_1b) / sizeof(prog_r2_1b[0]), true);
+    CHECK(!b_r2_1b.fn.ret_is_fp);
+
+    // [NEG-R2-2] Const-tree integer + scvtf store (`mov w0, #1; scvtf d1, w0; str d1, [x1]`):
+    //            `is_const_tree` path in `x0_fp_residue_one` MUST stay restricted to FP_MOV_FROM_GP!
+    const uint32_t prog_r2_2[] = {
+        enc_movz_w(0u, 1u),                 // 0: mov w0, #1 (const tree!)
+        0x1E620001u,                        // 1: scvtf d1, w0
+        enc_str_d_rn(1u, 1u),               // 2: str d1, [x1]
+        enc_fadd_d(0u, 8u, 9u),             // 3: fadd d0, d8, d9
+        enc_ret(),                          // 4: ret
+    };
+    Built b_r2_2;
+    build_unproto(b_r2_2, prog_r2_2, sizeof(prog_r2_2) / sizeof(prog_r2_2[0]), true);
+    CHECK(b_r2_2.fn.has_ret_val && !b_r2_2.fn.ret_is_fp);
+  }
+}
+
+
+
+
+
+static void test_track_a_delta_regressions() {
+  // Item 2: Split-RET virtual exit join (strict fe7d2af56 policy)
+  {
+    // [NEG-1] Split-RET opaque call vs pure GP constant -> MUST reject as ambiguous (fe7d2af56 parity)
+    const uint32_t prog_split_const[] = {
+        0xB5000061u,      // 0: cbnz x1, #12 (word 3)
+        enc_movz(0u, 1u), // 1: mov x0, #1
+        enc_ret(),        // 2: ret
+        0xA9BF7BFDu,      // 3: stp x29, x30, [sp, #-16]!
+        0x910003FDu,      // 4: mov x29, sp
+        enc_bl(16),       // 5: bl opaque_fn
+        0xA8C17BFDu,      // 6: ldp x29, x30, [sp], #16
+        enc_ret(),        // 7: ret
+    };
+    Built b;
+    build_unproto(b, prog_split_const, sizeof(prog_split_const) / sizeof(prog_split_const[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous);
+
+    // [NEG-2] Split-RET opaque call vs scalar FP compute -> MUST reject as ambiguous
+    const uint32_t prog_split_fp[] = {
+        0xB50000A1u,  // 0: cbnz x1, #20 (word 5)
+        0x1E609002u,  // 1: fmov d2, #2.5
+        0x1E6E1001u,  // 2: fmov d1, #1.0
+        0x1F420400u,  // 3: fmadd d0, d0, d2, d1
+        enc_ret(),    // 4: ret
+        0xA9BF7BFDu,  // 5: stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // 6: mov x29, sp
+        enc_bl(16),   // 7: bl opaque_fn
+        0xA8C17BFDu,  // 8: ldp x29, x30, [sp], #16
+        enc_ret(),    // 9: ret
+    };
+    Built b2;
+    build_unproto(b2, prog_split_fp, sizeof(prog_split_fp) / sizeof(prog_split_fp[0]), true);
+    CHECK(b2.fn.ret_abi_ambiguous);
+
+    // [POS-1] Split-RET pure GP vs pure GP -> accepted as GP
+    const uint32_t prog_gp2[] = {
+        0xB5000061u,      // 0: cbnz x1, #12 (word 3)
+        enc_movz(0u, 1u), // 1: mov x0, #1
+        enc_ret(),        // 2: ret
+        0x91001400u,      // 3: add x0, x0, #5
+        enc_ret(),        // 4: ret
+    };
+    Built bg;
+    build_unproto(bg, prog_gp2, sizeof(prog_gp2) / sizeof(prog_gp2[0]), true);
+    CHECK(!bg.fn.ret_abi_ambiguous && bg.fn.has_ret_val && !bg.fn.ret_is_fp);
+
+    // [POS-2] Split-RET pure FP vs pure FP -> accepted as FP
+    const uint32_t prog_fp2[] = {
+        0xB5000061u,  // 0: cbnz x1, #12 (word 3)
+        0x1E612800u,  // 1: fadd d0, d0, d1
+        enc_ret(),    // 2: ret
+        0x1E613800u,  // 3: fsub d0, d0, d1
+        enc_ret(),    // 4: ret
+    };
+    Built bf;
+    build_unproto(bf, prog_fp2, sizeof(prog_fp2) / sizeof(prog_fp2[0]), true);
+    CHECK(!bf.fn.ret_abi_ambiguous && bf.fn.has_ret_val && bf.fn.ret_is_fp);
+  }
+
+  // Item 3: M3 BUG-3 (explicit scalar FP arg to unproto direct return) & BUG-5 (local HFA v1..v3)
+  {
+    const uint32_t prog_bug3[] = {
+        0x1E602800u,  // fadd d0, d0, d0
+        0xA9BF7BFDu, 0x910003FDu, enc_bl(16), 0xA8C17BFDu, enc_ret(),
+    };
+    Built b; build_unproto(b, prog_bug3, 6u, true);
+    CHECK(b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+
+    const uint32_t prog_bug3_mixed[] = {
+        0x91000400u,  // add x0, x0, #1
+        0x1E602800u,  // fadd d0, d0, d0
+        0xA9BF7BFDu, 0x910003FDu, enc_bl(16), 0xA8C17BFDu, enc_ret(),
+    };
+    Built bm; build_unproto(bm, prog_bug3_mixed, 7u, true);
+    CHECK(bm.fn.ret_abi_ambiguous && !bm.fn.ret_is_fp);
+
+    const uint32_t prog_bug3_ldr[] = {
+        0xFD400000u,  // ldr d0, [x0]
+        0xA9BF7BFDu, 0x910003FDu, enc_bl(16), 0xA8C17BFDu, enc_ret(),
+    };
+    Built bl; build_unproto(bl, prog_bug3_ldr, 6u, true);
+    CHECK(bl.fn.ret_abi_ambiguous && !bl.fn.ret_is_fp);
+
+    // Local HFA 2-double & 3-double (d2 unused) -> fail closed
+    const uint32_t prog_hfa2[] = {
+        0x1E604002u, 0x1E612800u, 0x1E613841u, enc_ret(),
+    };
+    Built bh2; build_unproto(bh2, prog_hfa2, 4u, true);
+    CHECK(bh2.fn.ret_abi_ambiguous && !bh2.fn.ret_is_fp);
+
+    const uint32_t prog_hfa3[] = {
+        0x1E612801u,  // fadd d1, d0, d1 (consumed)
+        0x1E613802u,  // fsub d2, d0, d1 (unused 3rd HFA component!)
+        0x1E602820u,  // fadd d0, d1, d0
+        enc_ret(),
+    };
+    Built bh3; build_unproto(bh3, prog_hfa3, 4u, true);
+    CHECK(bh3.fn.ret_abi_ambiguous && !bh3.fn.ret_is_fp);
+  }
+
+  // Item 4: M1 Theorem T1 (kProvenNonFpClobber) & Theorem T2 (sret x8)
+  {
+    // T1: arm 0 calls known-GP callee (proving v0 is undefined clobber), arm 1 calls opaque
+    const uint32_t prog_t1[] = {
+        0xB4000081u,  // 0: cbz x1, #16 (word 4)
+        enc_bl(32),   // 1: bl known_gp
+        0x91000400u,  // 2: add x0, x0, #1
+        0x14000002u,  // 3: b -> 5
+        enc_bl(64),   // 4: bl opaque
+        enc_ret(),    // 5: ret
+    };
+    Built bt1;
+    bt1.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t target,
+                                SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+      if (target == bl_target(1u, 32)) {
+        out->proto_known = true;
+        out->ret_proto_known = true;
+        out->ret_reg_mask = 1ULL;  // GP x0 only
+        return true;
+      }
+      return false;
+    };
+    CHECK(build_and_optimize_arm64_ssa(bt1.ssa_arena, prog_t1, 6u, kBase, &opts, &bt1.fn) == HEX_OK);
+    CHECK(!bt1.fn.ret_abi_ambiguous && bt1.fn.has_ret_val && !bt1.fn.ret_is_fp);
+
+    // T2: sret in x8 (store to [x8] + opaque call with no explicit return compute) -> void
+    const uint32_t prog_t2[] = {
+        0xF9000100u,  // 0: str x0, [x8]
+        0x1E602800u,  // 1: fadd d0, d0, d0
+        0xA9BF7BFDu,  // 2: stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // 3: mov x29, sp
+        enc_bl(16),   // 4: bl opaque
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
+    };
+    Built bt2;
+    build_unproto(bt2, prog_t2, 7u, true);
+    CHECK(!bt2.fn.ret_abi_ambiguous && !bt2.fn.has_ret_val);
+  }
+
+  // Item 5: Swift ABI FP load with X0 unchanged, addressed from X20 or X0.
+  // An unchanged X0 could be a tuple component in either case (`(x, self.v)`
+  // compiles to `ldr d0, [x20, #0x10]; ret` exactly as `self.v` does), so the
+  // load's base register is no evidence; both publish the scalar double.
+  {
+    const uint32_t prog_self_ldr[] = {
+        0xFD400A80u,  // 0: ldr d0, [x20, #0x10] (x0 completely unused)
+        enc_ret(),    // 1: ret
+    };
+    Built bs_ok;
+    bs_ok.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions sopts{};
+    sopts.darwin_abi = true;
+    sopts.is_swift_abi = true;
+    sopts.run_optimize = true;
+    CHECK(build_and_optimize_arm64_ssa(bs_ok.ssa_arena, prog_self_ldr, 2u, kBase, &sopts, &bs_ok.fn) == HEX_OK);
+    CHECK(!bs_ok.fn.ret_abi_ambiguous && bs_ok.fn.has_ret_val && bs_ok.fn.ret_is_fp && bs_ok.fn.ret_width == 64u);
+
+    const uint32_t prog_x0_ldr[] = {
+        0xFD400000u,  // 0: ldr d0, [x0]
+        enc_ret(),    // 1: ret
+    };
+    Built bs_amb;
+    bs_amb.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    CHECK(build_and_optimize_arm64_ssa(bs_amb.ssa_arena, prog_x0_ldr, 2u, kBase, &sopts, &bs_amb.fn) == HEX_OK);
+    CHECK(!bs_amb.fn.ret_abi_ambiguous && bs_amb.fn.has_ret_val && bs_amb.fn.ret_is_fp &&
+          bs_amb.fn.ret_width == 64u);
+
+    const uint32_t prog_x0_off_ldr[] = {
+        0x91002008u,  // 0: add x8, x0, #8
+        0xFD400100u,  // 1: ldr d0, [x8]
+        enc_ret(),    // 2: ret
+    };
+    Built bs_amb2;
+    bs_amb2.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    CHECK(build_and_optimize_arm64_ssa(bs_amb2.ssa_arena, prog_x0_off_ldr, 3u, kBase, &sopts, &bs_amb2.fn) == HEX_OK);
+    CHECK(!bs_amb2.fn.ret_abi_ambiguous && bs_amb2.fn.has_ret_val && bs_amb2.fn.ret_is_fp &&
+          bs_amb2.fn.ret_width == 64u);
+  }
+
+  // Item 6: Stage 1b MOVZ shift (aux == 0 vs aux != 0) & FMOV X8, D0 dynamic overwrite before BR X8
+  {
+    // Positive: MOVZ X8, #0 (shift 0, imm 0) + BR X8 (base_addr = 0x0 -> word 0, wait use base_addr=0x1000, imm=0x1008)
+    const uint32_t prog_movz_ok[] = {
+        0xD2820108u,  // 0 (0x1000): movz x8, #0x1008 (aux=0)
+        0xD61F0100u,  // 1 (0x1004): br x8 -> word 2 (0x1008)
+        enc_movz(0u, 7u),  // 2 (0x1008): mov w0, #7
+        enc_ret(),           // 3 (0x100C): ret
+    };
+    Built bm_ok;
+    bm_ok.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions mopts{};
+    mopts.run_optimize = true;
+    CHECK(build_and_optimize_arm64_ssa(bm_ok.ssa_arena, prog_movz_ok, 4u, 0x1000ULL, &mopts, &bm_ok.fn) == HEX_OK);
+    CHECK(bm_ok.fn.terms[0].op == TERM_BR);  // Resolved straight-line branch to word 2!
+
+    // Negative: MOVZ X8, #0x1008, LSL #16 (aux=1) + BR X8 MUST NOT misresolve to 0x1008!
+    const uint32_t prog_movz_shifted[] = {
+        0xD2A20108u,  // 0 (0x1000): movz x8, #0x1008, lsl #16 (hw=1 -> aux=1)
+        0xD61F0100u,  // 1 (0x1004): br x8
+        enc_movz(0u, 7u),
+        enc_ret(),
+    };
+    Built bm_sh;
+    bm_sh.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    CHECK(build_and_optimize_arm64_ssa(bm_sh.ssa_arena, prog_movz_shifted, 4u, 0x1000ULL, &mopts, &bm_sh.fn) == HEX_OK);
+    CHECK(bm_sh.fn.terms[0].op != TERM_BR);
+
+    // Negative: MOVZ X8, #0x100C; FMOV X8, D0; BR X8 (dynamic FP-to-GP overwrite MUST block resolution!)
+    const uint32_t prog_movz_fmov[] = {
+        0xD2820188u,  // 0 (0x1000): movz x8, #0x100C
+        0x9E660008u,  // 1 (0x1004): fmov x8, d0 (overwrites x8 dynamically!)
+        0xD61F0100u,  // 2 (0x1008): br x8
+        enc_movz(0u, 7u),  // 3 (0x100C)
+        enc_ret(),
+    };
+    Built bm_fm;
+    bm_fm.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    CHECK(build_and_optimize_arm64_ssa(bm_fm.ssa_arena, prog_movz_fmov, 5u, 0x1000ULL, &mopts, &bm_fm.fn) == HEX_OK);
+    CHECK(bm_fm.fn.terms[0].op != TERM_BR);
+  }
+}
+
+static void test_track_b_f02_f03_f04_regressions() {
+  // F-02 Negative: ordinary store at [sp, #8] with unwritten [sp, #0] MUST fail closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_movz(9u, 99u),
+        enc_str_x_sp(9u, 8u),
+        enc_bl(16),
+        enc_add_sp(32u),
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // F-02 Negative (PR #10016 review 047a99d6 / 4867976228): ordinary store at
+  // [sp, #8] reloaded after an unprototyped bank-full call MUST fail closed
+  // (opaque callee may read/modify incoming stack arg); known 8-arg non-variadic
+  // prototype resolves cleanly.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_movz(9u, 99u),
+        enc_str_x_sp(9u, 8u),
+        enc_bl(16),
+        enc_ldr_x_sp(0u, 8u),
+        enc_add_sp(32u),
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+
+    TypeDesc args[8];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 8u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    Built bp;
+    build_with_proto(bp, prog, sizeof(prog) / sizeof(prog[0]), Arm64AbiVariant::AAPCS64, &lookup);
+    CHECK(bp.table.count == 1u && !bp.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // F-03 Negative: Darwin cold noreturn call with stp x29, x30, [sp, #0] (even when
+  // IR_MEM_FRAME_RECORD is set, with or without mov x29, sp, and even with x19, x20 at [sp, #16]).
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        enc_stp_x_off(29u, 30u, 31u, 0),
+        enc_cbz(0u, 4),
+        enc_ldp_x_off(29u, 30u, 31u, 0),
+        enc_add_sp(16u),
+        enc_ret(),
+        enc_bl(16),
+    };
+    for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_stp_x_off(29u, 30u, 31u, 0),
+        enc_add_x_sp(29u, 0u),
+        enc_stp_x_off(19u, 20u, 31u, 16),
+        enc_cbz(0u, 5),
+        enc_ldp_x_off(19u, 20u, 31u, 16),
+        enc_ldp_x_off(29u, 30u, 31u, 0),
+        enc_add_sp(32u),
+        enc_ret(),
+        enc_bl(16),
+    };
+    for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // F-04 Negative: AAPCS64 wrapper forwarding unchanged in_x0..x7 + ordinary store at [sp, #0]
+  // (call_arg_cnt == 0) MUST fail closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),
+        enc_movz(9u, 42u),
+        enc_str_x_sp(9u, 0u),
+        enc_bl(16),
+        enc_add_sp(16u),
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // R1-F3 PROBE 5: str x0, [x8]; cbz x1, L_call; ldr x0, [x2]; ret; L_call: bl opaque; ret
+  // Theorem T2 MUST NOT collapse to void when another reachable TERM_RET loads x0 from memory.
+  {
+    const uint32_t prog[] = {
+        0xF9000100u,  // str x0, [x8]
+        enc_cbz(1u, 3),
+        0xF9400040u,  // ldr x0, [x2]
+        enc_ret(),
+        enc_bl(16),   // L_call: bl opaque
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+
+  // R1-F5 PROBE 3: cbz x0, L_fp; mov x0, #1; ret; L_fp: fmov d0, #1.0; ret
+  // Split-RET cross-bank GP vs explicit FP conflict MUST fail closed (ret_abi_ambiguous).
+  {
+    const uint32_t prog[] = {
+        enc_cbz(0u, 3),
+        enc_movz(0u, 1u),
+        enc_ret(),
+        0x1E6E1000u,  // L_fp: fmov d0, #1.0
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+
+  // R1-F4 CE-07 verification with proper scalar double prototype (has_layout == false):
+  // bl known_double; fmov d1, d0; fmov d0, #1.0; bl opaque_sink; mov x0, #0; ret
+  // Must succeed end-to-end and preserve both d0 and d1 arguments to opaque_sink.
+  {
+    const uint32_t prog[] = {
+        enc_bl(100),      // 0: bl known_double
+        0x1E604001u,      // 1: fmov d1, d0
+        0x1E6E1000u,      // 2: fmov d0, #1.0
+        enc_bl(200),      // 3: bl opaque_sink
+        enc_movz(0u, 0u), // 4: mov x0, #0
+        enc_ret(),        // 5: ret
+    };
+    ProtoEntry e{};
+    e.target = bl_target(0u, 100);
+    e.proto = make_proto(nullptr, 0u);
+    e.proto.has_return = true;
+    e.proto.ret = t_double();
+    ProtoTable pt{&e, 1u, 0u};
+    SsaCallProtoLookup lookup{resolve_proto, &pt};
+    hex::Arena out_arena, scratch_arena;
+    static uint8_t ce07_out[2u * 1024u * 1024u];
+    static uint8_t ce07_scr[4u * 1024u * 1024u];
+    out_arena.init_fixed(ce07_out, sizeof(ce07_out));
+    scratch_arena.init_fixed(ce07_scr, sizeof(ce07_scr));
+    IrV2Inputs in{};
+    in.words = prog;
+    in.word_count = sizeof(prog) / sizeof(prog[0]);
+    in.base_addr = kBase;
+    in.name = "ce07_proper_double";
+    in.name_len = 18u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+    CHECK(res.text != nullptr);
+    // Both d0 (1.0) and d1 (known_double() result) must reach the
+    // actual opaque sink invocation, in this order, not merely its signature.
+    const std::string text(res.text, res.text_len);
+    const auto body = text.find('{', text.find("ce07_proper_double("));
+    CHECK(body != std::string::npos);
+    const auto source_call = text.find("sub_100190", body);
+    CHECK(source_call != std::string::npos);
+    const auto source_line = text.rfind('\n', source_call);
+    const auto eq = text.rfind('=', source_call);
+    CHECK(eq != std::string::npos && source_line != std::string::npos && eq > source_line);
+    const auto ident_end = text.find_last_not_of(" \t", eq - 1u);
+    CHECK(ident_end != std::string::npos && ident_end > source_line);
+    const auto delim = text.find_last_not_of(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ident_end);
+    CHECK(delim != std::string::npos);
+    const std::string result = text.substr(delim + 1u, ident_end - delim);
+    CHECK(!result.empty());
+    const auto sink_call = text.find("sub_10032C", source_call + 1u);
+    CHECK(sink_call != std::string::npos);
+    const auto sink_end = text.find(';', sink_call);
+    CHECK(sink_end != std::string::npos);
+    const std::string invocation = text.substr(sink_call, sink_end - sink_call);
+    CHECK(invocation.find("(1.0, " + result + ")") != std::string::npos ||
+          invocation.find("(1.000000, " + result + ")") != std::string::npos);
+  }
+
+  // R2-M7-1: DEC_FP_CVT_INT VEC-writing subop (scvtf d8, x1) MUST NOT be treated
+  // as overwriting GP x8 by insn_writes_gp_reg; br x8 still resolves to 0x100C.
+  {
+    const uint32_t prog_br[] = {
+        0xD2820188u,       // 0 (0x1000): movz x8, #0x100C
+        0x9E620028u,       // 1 (0x1004): scvtf d8, x1 (writes VEC d8, NOT GP x8)
+        0xD61F0100u,       // 2 (0x1008): br x8 -> resolves to 0x100C!
+        enc_movz(0u, 7u),  // 3 (0x100C)
+        enc_ret(),
+    };
+    Built b;
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, prog_br, sizeof(prog_br) / sizeof(prog_br[0]),
+                                       0x1000ULL, &opts, &b.fn) == HEX_OK);
+    CHECK(b.fn.terms[0].op == TERM_BR);
+
+    // FP-to-FP move (fmov d8, d0) writes VEC d8, NOT GP x8; br x8 MUST still resolve.
+    const uint32_t prog_br_fmov[] = {
+        0xD2820188u,       // 0 (0x1000): movz x8, #0x100C
+        0x1E604008u,       // 1 (0x1004): fmov d8, d0 (writes VEC d8, NOT GP x8)
+        0xD61F0100u,       // 2 (0x1008): br x8 -> resolves to 0x100C!
+        enc_movz(0u, 7u),  // 3 (0x100C)
+        enc_ret(),
+    };
+    Built bf;
+    bf.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    CHECK(build_and_optimize_arm64_ssa(bf.ssa_arena, prog_br_fmov,
+                                       sizeof(prog_br_fmov) / sizeof(prog_br_fmov[0]),
+                                       0x1000ULL, &opts, &bf.fn) == HEX_OK);
+    CHECK(bf.fn.terms[0].op == TERM_BR);
+
+    // Control: movz x0, #0; scvtf d0, x1; cbz x0, +12 -> GP x0 stays constant 0 (not overwritten by scvtf).
+    const uint32_t prog_cbz[] = {
+        enc_movz(0u, 0u),  // 0: movz x0, #0
+        0x9E620020u,       // 1: scvtf d0, x1
+        enc_cbz(0u, 3),    // 2: cbz x0, #12
+        enc_movz(0u, 99u), // 3
+        enc_ret(),         // 4
+        enc_movz(0u, 7u),  // 5
+        enc_ret(),         // 6
+    };
+    Built bc;
+    bc.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    CHECK(build_and_optimize_arm64_ssa(bc.ssa_arena, prog_cbz, sizeof(prog_cbz) / sizeof(prog_cbz[0]),
+                                       kBase, &opts, &bc.fn) == HEX_OK);
+    CHECK(bc.fn.terms[0].op == TERM_COND_ZERO);
+    const uint32_t cond_val = bc.fn.terms[0].val;
+    CHECK(cond_val < bc.fn.num_insts && bc.fn.insts[cond_val].op == OP_CONST &&
+          bc.fn.insts[cond_val].imm == 0ULL);
+  }
+
+  // M4-R3-F2: CE-M4-1C (cbz w2, #12; bl known_double; ret; mul x0, x0, x1; scvtf d0, x0; ret)
+  // AAPCS64/Darwin MUST accept as double return; Swift ABI MUST remain fail-closed.
+  {
+    const uint32_t prog[] = {
+        0x34000062u,  // 0: cbz w2, #12 (word 3)
+        enc_bl(100),  // 1: bl known_double
+        enc_ret(),    // 2: ret
+        0x9B017C00u,  // 3: mul x0, x0, x1
+        0x9E620000u,  // 4: scvtf d0, x0
+        enc_ret(),    // 5: ret
+    };
+    ProtoEntry e{};
+    e.target = bl_target(1u, 100);
+    e.proto = make_proto(nullptr, 0u);
+    e.proto.has_return = true;
+    e.proto.ret = t_double();
+    ProtoTable pt{&e, 1u, 0u};
+    SsaCallProtoLookup lookup{resolve_proto, &pt};
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t m4_out[2u * 1024u * 1024u];
+      static uint8_t m4_scr[4u * 1024u * 1024u];
+      out_arena.init_fixed(m4_out, sizeof(m4_out));
+      scratch_arena.init_fixed(m4_scr, sizeof(m4_scr));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.name = "ce_m4_1c";
+      in.name_len = 8u;
+      in.abi_variant = variant;
+      in.protos = &lookup;
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+      CHECK(res.validate.ok && res.text != nullptr);
+      CHECK(std::strstr(res.text, "double ce_m4_1c(") != nullptr);
+    }
+    // Swift ABI must remain fail-closed (mul x0 + scvtf d0 could be multi-return (int, double)).
+    {
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t sw_out[2u * 1024u * 1024u];
+      static uint8_t sw_scr[4u * 1024u * 1024u];
+      out_arena.init_fixed(sw_out, sizeof(sw_out));
+      scratch_arena.init_fixed(sw_scr, sizeof(sw_scr));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.name = "ce_m4_1c_swift";
+      in.name_len = 14u;
+      in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+      in.protos = &lookup;
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+      CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    }
+  }
+}
+
+
+static void test_pr_bbsvd_padded_saved_reg_stack_arg_and_control() {
+  // 1. Regression (MUST FAIL CLOSED): leading 8-byte padding at [sp, #0] +
+  //    `str x19, [sp, #8]` (saved register value without spill proof or post-call
+  //    reload) before an unprototyped call MUST NOT drop the stack argument.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),          // 0: sub sp, sp, #32
+        enc_str_x_sp(19u, 8u),    // 1: str x19, [sp, #8] (leading 8B padding at [sp, #0])
+        enc_bl(16),               // 2: bl opaque_vararg
+        enc_add_sp(32u),          // 3: add sp, sp, #32
+        enc_ret(),                // 4: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+    // Both output intents retain best-effort C and mark unproven arguments
+    // as a loss; this is not proof of ABI-equivalent recompilation.
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t bbsvd_out[2u * 1024u * 1024u];
+      static uint8_t bbsvd_scr[4u * 1024u * 1024u];
+      out_arena.init_fixed(bbsvd_out, sizeof(bbsvd_out));
+      scratch_arena.init_fixed(bbsvd_scr, sizeof(bbsvd_scr));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.name = "padded_x19_vararg";
+      in.name_len = 17u;
+      in.abi_variant = variant;
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+      CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      CHECK(std::strstr(res.text, "in_x19") != nullptr);
+      out_arena.init_fixed(bbsvd_out, sizeof(bbsvd_out));
+      scratch_arena.init_fixed(bbsvd_scr, sizeof(bbsvd_scr));
+      in.output_intent = IrV2OutputIntent::Recompile;
+      IrV2Result strict{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &strict) == HEX_OK);
+      CHECK(strict.validate.ok && strict.text != nullptr && strict.text_len > 0u);
+      CHECK((strict.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      CHECK(std::strstr(strict.text, "in_x19") != nullptr);
+    }
+  }
+
+  // 2. Positive control A: normal callee-saved spill + epilogue restore at [sp, #8]
+  //    is proven IR_MEM_CALLEE_SPILL and treated as local.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),          // 0: sub sp, sp, #32
+        enc_str_x_sp(19u, 8u),    // 1: str x19, [sp, #8]
+        enc_bl(16),               // 2: bl opaque
+        enc_ldr_x_sp(19u, 8u),    // 3: ldr x19, [sp, #8]
+        enc_add_sp(32u),          // 4: add sp, sp, #32
+        enc_ret(),                // 5: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 1u);
+      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // 3. Negative control B (PR #10016 review a9bbc3ed / 4868479988):
+  //    saved-value store not marked IR_MEM_CALLEE_SPILL (due to non-spill entry
+  //    use `ldr x19, [x19]`) CANNOT be proved local solely by a post-call reload
+  //    into x19 without a prototype (opaque callee may read [sp, #8] as a padded
+  //    stack/vararg argument without modifying it); a known non-variadic prototype
+  //    resolves cleanly.
+  {
+    const uint32_t ldr_x19_x19 = 0xF9400000u | (19u << 5u) | 19u;
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),          // 0: sub sp, sp, #32
+        enc_str_x_sp(19u, 8u),    // 1: str x19, [sp, #8]
+        ldr_x19_x19,              // 2: ldr x19, [x19]
+        enc_bl(16),               // 3: bl opaque
+        enc_ldr_x_sp(19u, 8u),    // 4: ldr x19, [sp, #8]
+        enc_add_sp(32u),          // 5: add sp, sp, #32
+        enc_ret(),                // 6: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(count_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.arg_count = 0u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built bp;
+      build_with_proto(bp, prog, sizeof(prog) / sizeof(prog[0]), variant, &lookup);
+      CHECK(bp.table.count == 1u && !bp.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+}
+
+static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
+  static constexpr uint32_t kSlots = 512u;
+  static constexpr uint32_t kCalls = 512u;
+  static uint8_t perf_ssa_buf[32u * 1024u * 1024u];
+  static uint8_t perf_site_buf[8u * 1024u * 1024u];
+
+  // 1. Performance + positive soundness via live returning frame record at
+  //    [sp, #0..15] with 512 local stores above it ([sp, #16..4104]) + 512 calls:
+  //    chain compression answers all 512 frame-record reachability queries in
+  //    linear time without any unsound post-call reload heuristic.
+  {
+    static uint32_t prog[16u + kSlots + kCalls];
+    uint32_t w = 0u;
+    prog[w++] = 0xD1400BFFu;               // sub sp, sp, #8192 (2 << 12)
+    prog[w++] = enc_stp_x_off(29u, 30u, 31u, 0);  // stp x29, x30, [sp, #0]
+    prog[w++] = enc_add_x_sp(29u, 0u);     // add x29, sp, #0
+    prog[w++] = enc_movz(8u, 7u);
+    for (uint32_t i = 0u; i < kSlots; ++i) {
+      prog[w++] = enc_str_x_sp(8u, 16u + i * 8u);
+    }
+    for (uint32_t c = 0u; c < kCalls; ++c) {
+      prog[w++] = enc_bl(4096);
+    }
+    prog[w++] = enc_ldp_x_off(29u, 30u, 31u, 0);  // ldp x29, x30, [sp, #0]
+    prog[w++] = 0x91400BFFu;               // add sp, sp, #8192 (2 << 12)
+    prog[w++] = enc_ret();
+
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(perf_ssa_buf, sizeof(perf_ssa_buf));
+    site_arena.init_fixed(perf_site_buf, sizeof(perf_site_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    SsaFunction fn{};
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, w, kBase, &opts, &fn) == HEX_OK);
+
+    SsaCallAbiTable table{};
+    SsaCallAbiWorkStats work{};
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::DARWIN_ARM64, nullptr, site_arena,
+                                     &table, &work) == HEX_OK);
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    std::printf("  [perf] 512 local stores above frame record + 512 calls: %lld ms\n",
+                static_cast<long long>(elapsed_ms));
+    CHECK(table.count == kCalls);
+    for (uint32_t c = 0u; c < kCalls; ++c) {
+      CHECK(!table.sites[c].unprototyped_stack_args_unknown);
+    }
+    CHECK(work.fallback_queries == 0u);
+    // Count actual frame-record candidates; the removed reload heuristic
+    // has no meaningful counter. Each call examines at most the two frame stores.
+    CHECK(work.frame_record_candidates >= kCalls);
+    CHECK(work.frame_record_candidates <= static_cast<uint64_t>(kCalls) * 2u);
+    CHECK(work.reach_walk_nodes <= static_cast<uint64_t>(kCalls) * 4u);
+    CHECK(work.incoming_nodes <= static_cast<uint64_t>(kCalls) * fn.num_insts);
+    std::printf("  [work] queries=%llu walk=%llu incoming=%llu frame_records=%llu killers=%llu\n",
+                static_cast<unsigned long long>(work.reach_queries),
+                static_cast<unsigned long long>(work.reach_walk_nodes),
+                static_cast<unsigned long long>(work.incoming_nodes),
+                static_cast<unsigned long long>(work.frame_record_candidates),
+                static_cast<unsigned long long>(work.killer_candidates));
+  }
+
+  // 2. Soundness negative (PR #10016 review a9bbc3ed / 4868479988):
+  //    512 non-spill saved-reg (x19) stores + 512 unprototyped Darwin calls +
+  //    512 exact same-reg reloads MUST fail closed for all 512 calls (a callee
+  //    may read [sp, #0..] as anonymous varargs without modifying the slots).
+  {
+    static uint32_t prog[8u + kSlots + kCalls + 2u * kSlots];
+    uint32_t w = 0u;
+    prog[w++] = 0xD14007FFu;       // sub sp, sp, #4096 (1 << 12)
+    for (uint32_t i = 0u; i < kSlots; ++i) {
+      prog[w++] = enc_str_x_sp(19u, i * 8u);
+    }
+    prog[w++] = 0xF9400269u;       // ldr x9, [x19] (non-spill entry use of x19)
+    for (uint32_t c = 0u; c < kCalls; ++c) {
+      prog[w++] = enc_bl(4096);
+    }
+    for (uint32_t i = 0u; i < kSlots; ++i) {
+      prog[w++] = enc_ldr_x_sp(19u, i * 8u);
+      prog[w++] = 0x8B130000u;     // add x0, x0, x19
+    }
+    prog[w++] = 0x8B090000u;       // add x0, x0, x9
+    prog[w++] = 0x914007FFu;       // add sp, sp, #4096 (1 << 12)
+    prog[w++] = enc_ret();
+
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(perf_ssa_buf, sizeof(perf_ssa_buf));
+    site_arena.init_fixed(perf_site_buf, sizeof(perf_site_buf));
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    SsaFunction fn{};
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog, w, kBase, &opts, &fn) == HEX_OK);
+
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::DARWIN_ARM64, nullptr, site_arena,
+                                     &table) == HEX_OK);
+    CHECK(table.count == kCalls);
+    for (uint32_t c = 0u; c < kCalls; ++c) {
+      CHECK(table.sites[c].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // 3. Soundness negative (PR #10016 review a9bbc3ed / 4868479988):
+  //    store1 [sp,#16] (saved x19) -> call1 -> store2 [sp,#16] -> call2 ->
+  //    ldr x19, [sp,#16]. Neither call1 nor call2 may rely on the post-call2
+  //    same-register reload to exclude [sp,#16]: both MUST fail closed!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),           // 0: sub sp, sp, #32
+        0xF9400269u,               // 1: ldr x9, [x19] (non-spill entry use of x19)
+        enc_str_x_sp(19u, 16u),    // 2: str x19, [sp, #16] (store1)
+        enc_bl(64),                // 3: bl call1
+        enc_str_x_sp(19u, 16u),    // 4: str x19, [sp, #16] (store2)
+        enc_bl(80),                // 5: bl call2
+        enc_ldr_x_sp(19u, 16u),    // 6: ldr x19, [sp, #16]
+        0x8B130000u,               // 7: add x0, x0, x19
+        0x8B090000u,               // 8: add x0, x0, x9
+        enc_add_sp(32u),           // 9: add sp, sp, #32
+        enc_ret(),                 // 10: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+  }
+}
+
+
+
+static void test_pr10016_aapcs64_reloaded_prefix_bound_and_controls() {
+  // Review 4849534573 (commit 5e2791ae): a post-call reload at [sp, #0..7] does
+  // NOT establish a suffix boundary excluding [sp, #8..15], because AAPCS64
+  // permits callees to modify stacked parameter storage. Both AAPCS64 and Darwin
+  // stay fail-closed when an unexplained store at [sp, #8..15] reaches the call.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_stp_x_off(29u, 30u, 31u, 16),
+        enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(0u, 8u),
+        enc_ldr_x_sp(0u, 8u),
+        enc_str_x_sp(0u, 0u),
+        enc_bl(64),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 16),
+        enc_add_sp(32u),
+        enc_ret(),
+    };
+    Built b_aapcs;
+    build_unproto(b_aapcs, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b_aapcs.table.count == 1u);
+    CHECK(b_aapcs.table.sites[0].unprototyped_stack_args_unknown);
+
+    Built b_darwin;
+    build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b_darwin.table.count == 1u);
+    CHECK(b_darwin.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // Negative (AAPCS64): [sp, #8..15] is reloaded after a returning call while
+  // [sp, #0..7] is NOT reloaded. The bound K <= 8 still leaves [sp, #0..7] in
+  // the outgoing stack-argument range, so AAPCS64 MUST stay fail-closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        enc_stp_x_off(29u, 30u, 31u, 16),
+        enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(0u, 0u),
+        enc_str_x_sp(0u, 8u),
+        enc_bl(64),
+        enc_ldr_x_sp(0u, 8u),
+        enc_ldp_x_off(29u, 30u, 31u, 16),
+        enc_add_sp(32u),
+        enc_ret(),
+    };
+    Built b_neg;
+    build_unproto(b_neg, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b_neg.table.count == 1u);
+    CHECK(b_neg.table.sites[0].unprototyped_stack_args_unknown);
+  }
+}
+
+static void test_pr10016_c1_recovery_and_soundness_controls() {
+  // C1-1 Positive (AAPCS64) & Negative controls (Darwin + AAPCS64 bank-overflow):
+  // Standard Clang frame with callee-saved spills and a prior clobbering call:
+  // under AAPCS64, the post-clobber call cannot overflow register banks, so
+  // callee-saved spills cannot be stack args; under Darwin/Swift it stays fail-closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(96u),                    // 0: sub sp, sp, #96
+        enc_stp_x_off(24u, 19u, 31u, 64),   // 1: stp x24, x19, [sp, #64]
+        enc_stp_x_off(29u, 30u, 31u, 80),   // 2: stp x29, x30, [sp, #80]
+        enc_add_x_sp(29u, 80u),             // 3: add x29, sp, #80
+        enc_add_x_sp(0u, 16u),              // 4: add x0, sp, #16
+        enc_bl(64),                         // 5: bl first_helper (clobbers x1..x7, v0..v7)
+        enc_cbz(0u, 6),                     // 6: cbz x0, -> 12 (cold)
+        enc_ldp_x_off(29u, 30u, 31u, 80),   // 7: ldp x29, x30, [sp, #80]
+        enc_ldp_x_off(24u, 19u, 31u, 64),   // 8: ldp x24, x19, [sp, #64]
+        enc_add_sp(96u),                    // 9: add sp, sp, #96
+        enc_ret(),                          // 10: ret
+        0xD503201Fu,                        // 11: nop
+        enc_bl(128),                        // 12: cold: bl __stack_chk_fail
+    };
+    Built b_aapcs;
+    build_unproto(b_aapcs, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b_aapcs.table.count == 2u);
+    CHECK(!b_aapcs.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(!b_aapcs.table.sites[1].unprototyped_stack_args_unknown);
+
+    for (auto variant : {Arm64AbiVariant::DARWIN_ARM64, Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b_darwin;
+      build_unproto(b_darwin, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b_darwin.table.count == 2u);
+      CHECK(!b_darwin.table.sites[0].unprototyped_stack_args_unknown);
+      CHECK(b_darwin.table.sites[1].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // Negative Control (AAPCS64 wrapper forwarding trailing arg regs):
+  // `wrap(a0..a7)` calling `target(1, 2, a2..a7, 42)` only modifies x0..x1
+  // while x2..x7 remain untouched entry params and `[sp] = 42` is a constant
+  // 9th stack argument. Must fail closed!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_movz(9u, 42u),                  // 3: mov x9, #42
+        enc_str_x_sp(9u, 0u),               // 4: str x9, [sp, #0]
+        enc_movz(0u, 1u),                   // 5: mov x0, #1
+        enc_movz(1u, 2u),                   // 6: mov x1, #2
+        enc_bl(64),                         // 7: bl target
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 8: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 9: add sp, sp, #32
+        enc_ret(),                          // 10: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // C1-2 Negative Control (AAPCS64): Wrapper modifying x0 (call_arg_cnt == 1) while
+  // copying an incoming caller stack arg from [sp_entry, #0] ([sp, #32]) to [sp, #0]
+  // MUST fail closed!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_ldr_x_sp(8u, 32u),              // 3: ldr x8, [sp, #32] (incoming caller stack arg!)
+        enc_str_x_sp(8u, 0u),               // 4: str x8, [sp, #0]
+        enc_movz(0u, 1u),                   // 5: mov x0, #1 (call_arg_cnt == 1)
+        enc_bl(64),                         // 6: bl forwarded_target
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 7: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 8: add sp, sp, #32
+        enc_ret(),                          // 9: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+
+  // Positive Control (AAPCS64 non-overflowing call after prior call clobbers
+  // x2..x7 and v0..v7): a local stack store `[sp, #0]` before a 2-arg call
+  // MUST NOT be rejected as an unknown stack argument and must decompile cleanly.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_bl(64),                         // 3: bl setup (clobbers x0..x7, v0..v7)
+        enc_movz(9u, 42u),                  // 4: mov x9, #42
+        enc_str_x_sp(9u, 0u),               // 5: str x9, [sp, #0] (local, not reloaded)
+        enc_movz(0u, 1u),                   // 6: mov x0, #1
+        enc_movz(1u, 2u),                   // 7: mov x1, #2
+        enc_bl(96),                         // 8: bl two_arg_fn (bank overflow impossible)
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 9: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 10: add sp, sp, #32
+        enc_ret(),                          // 11: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 2u);
+    CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+    {
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t pos_out[2u * 1024u * 1024u];
+      static uint8_t pos_scr[4u * 1024u * 1024u];
+      out_arena.init_fixed(pos_out, sizeof(pos_out));
+      scratch_arena.init_fixed(pos_scr, sizeof(pos_scr));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.name = "pos_post_clobber_local";
+      in.name_len = 22u;
+      in.abi_variant = Arm64AbiVariant::AAPCS64;
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    }
+  }
+
+  // Original out-parameter fixture (`str xzr, [sp, #0]; mov x0, sp; bl init_local; ldr x0, [sp, #0]`):
+  // PR #10016 review 047a99d6 / 4867976228:
+  // (a) With a KNOWN non-variadic prototype `void init_local(uint64_t *p)`,
+  //     the call provably takes zero stack arguments and decompiles E2E on both ABIs.
+  // (b) Without a prototype, the exact same bytes MUST fail closed on AAPCS64,
+  //     DARWIN_ARM64, and DARWIN_SWIFT_ARM64 (an opaque callee may consume [sp, #0]
+  //     as a stack/variadic argument and/or overwrite it via x0).
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_str_x_sp(31u, 0u),              // 3: str xzr, [sp, #0]
+        enc_add_x_sp(0u, 0u),               // 4: mov x0, sp (original x0=sp out-param!)
+        enc_bl(64),                         // 5: bl init_local
+        enc_ldr_x_sp(0u, 0u),               // 6: ldr x0, [sp, #0]
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 7: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 8: add sp, sp, #32
+        enc_ret(),                          // 9: ret
+    };
+    // (a) Known non-variadic prototype positive (preserves original x0=sp out-param!)
+    TypeDesc arg0 = t_int("uint64_t", 64u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = &arg0;
+    proto.arg_count = 1u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built bp;
+      build_with_proto(bp, prog, sizeof(prog) / sizeof(prog[0]), variant, &lookup);
+      CHECK(bp.table.count == 1u && !bp.table.sites[0].unprototyped_stack_args_unknown);
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t pos2_out[2u * 1024u * 1024u];
+      static uint8_t pos2_scr[4u * 1024u * 1024u];
+      out_arena.init_fixed(pos2_out, sizeof(pos2_out));
+      scratch_arena.init_fixed(pos2_scr, sizeof(pos2_scr));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.name = "pos_reloaded_zero_local_proto";
+      in.name_len = 29u;
+      in.abi_variant = variant;
+      in.protos = &lookup;
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    }
+    // (b) Unprototyped negative on the exact same x0=sp bytes
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // Negative Control (PR #10016 review 047a99d6 / 4867976228 — NO SP escape!):
+  // `[sp] = 99; mov x0, #1; bl opaque; ldr x0, [sp]` has NO escaping SP pointer,
+  // yet a full post-call reload still cannot prove caller-locality because an
+  // opaque callee may read or modify its own incoming stack-argument slot.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_movz(9u, 99u),                  // 3: mov x9, #99
+        enc_str_x_sp(9u, 0u),               // 4: str x9, [sp, #0]
+        enc_movz(0u, 1u),                   // 5: mov x0, #1 (NO SP escape!)
+        enc_bl(64),                         // 6: bl opaque
+        enc_ldr_x_sp(0u, 0u),               // 7: ldr x0, [sp, #0] (full-slot reload)
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 8: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 9: add sp, sp, #32
+        enc_ret(),                          // 10: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // Negative Control (PR #10016 review a9bbc3ed / 4868479988 — HeyDeer):
+  // Storing entry x19 (also used in ordinary computation) to [sp, #0] as a 9th
+  // AAPCS64 arg (with full x0..x7 prefix) or Darwin anonymous vararg and
+  // reloading x19 after an opaque call MUST fail closed without a prototype;
+  // a known 8-arg non-variadic prototype resolves cleanly.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(16u),          // 0: sub sp, sp, #16
+        0xF9400269u,              // 1: ldr x9, [x19] (ordinary use of entry x19)
+        enc_str_x_sp(19u, 0u),    // 2: str x19, [sp, #0]
+        enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        enc_bl(64),               // 11: bl opaque
+        enc_ldr_x_sp(19u, 0u),    // 12: ldr x19, [sp, #0] (same-reg reload!)
+        0x8B090000u,              // 13: add x0, x0, x9
+        enc_add_sp(16u),          // 14: add sp, sp, #16
+        enc_ret(),                // 15: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+    TypeDesc args[8];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 8u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built bp;
+      build_with_proto(bp, prog, sizeof(prog) / sizeof(prog[0]), variant, &lookup);
+      CHECK(bp.table.count == 1u && !bp.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // Negative Control (PR #10016 review 047a99d6-40d7-48e4-b923-00bb77e62b51):
+  // `[sp] = 99; x0 = sp; bl target; ldr x0, [sp]` with <7 explicitly written GP
+  // args MUST fail closed on BOTH DARWIN_ARM64 (anonymous vararg at [sp, #0]
+  // aliased by x0) and AAPCS64 (forwarded incoming x1..x7 fill the GP bank so
+  // [sp, #0] is stacked arg 9 aliased by x0).
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_movz(9u, 99u),                  // 3: mov x9, #99
+        enc_str_x_sp(9u, 0u),               // 4: str x9, [sp, #0]
+        enc_add_x_sp(0u, 0u),               // 5: mov x0, sp (aliases [sp, #0]!)
+        enc_bl(64),                         // 6: bl variadic_or_forwarded_target
+        enc_ldr_x_sp(0u, 0u),               // 7: ldr x0, [sp, #0]
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 8: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 9: add sp, sp, #32
+        enc_ret(),                          // 10: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // Negative Control (Darwin zero-valued variadic arg aliasing a pointer arg):
+  // `str xzr, [sp]; mov x0, sp; bl consume` can pass both `p = sp` and a zero
+  // anonymous variadic argument at `[sp]`. Must fail closed on Darwin & AAPCS64.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_str_x_sp(31u, 0u),              // 3: str xzr, [sp, #0]
+        enc_add_x_sp(0u, 0u),               // 4: mov x0, sp
+        enc_bl(64),                         // 5: bl consume
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 6: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 7: add sp, sp, #32
+        enc_ret(),                          // 8: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                         Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+
+  // C1-3 Negative Controls (DARWIN_ARM64 MUST FAIL CLOSED):
+  // (a) Unwritten [sp, #0] (leading padding) + `str xzr, [sp, #8]` + `mov x1, sp`:
+  //     [sp, #0] is NOT zero-initialized, so [sp, #8] could be a padded stack argument!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 1: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 2: add x29, sp, #48
+        enc_str_x_sp(31u, 8u),              // 3: str xzr, [sp, #8] ([sp, #0] unwritten!)
+        enc_add_x_sp(1u, 0u),               // 4: mov x1, sp
+        enc_bl(64),                         // 5: bl opaque_vararg
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 6: ldp x29, x30, [sp, #48]
+        enc_add_sp(64u),                    // 7: add sp, sp, #64
+        enc_ret(),                          // 8: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // (b) Saved callee-saved register `str x19, [sp, #8]` (unreloaded, BC_FS) even with
+  //     standard frame record at [sp, #48] and `mov x1, sp` MUST still fail closed!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 1: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 2: add x29, sp, #48
+        enc_str_x_sp(19u, 8u),              // 3: str x19, [sp, #8] (saved reg, never reloaded)
+        enc_add_x_sp(1u, 0u),               // 4: mov x1, sp
+        enc_bl(64),                         // 5: bl opaque_vararg
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 6: ldp x29, x30, [sp, #48]
+        enc_add_sp(64u),                    // 7: add sp, sp, #64
+        enc_ret(),                          // 8: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+}
+
+static void test_c2_c3_agiw_regressions() {
+  // 1. PRRT_kwDOTzQT387A_gIW: has_unused_local_hfa_hi_piece distinguishes
+  //    loop-carried PHI-consumed FP values from return-only PHI merges.
+  {
+    // [POS-A_gIW] Loop updates d1 via header PHI feeding `str d1, [x0]` and
+    //             `fadd d1, d1, d0`; exit computes scalar `fadd d0, d0, d0; ret`.
+    const uint32_t prog_loop_phi_used[] = {
+        0xD503201Fu,  // 0: nop  (entry preheader)
+        0xFD000001u,  // 1: str  d1, [x0]
+        0x1E602821u,  // 2: fadd d1, d1, d0
+        0xF1000421u,  // 3: subs x1, x1, #1
+        0x54FFFFA1u,  // 4: b.ne -> 1
+        0x1E602800u,  // 5: fadd d0, d0, d0
+        enc_ret(),    // 6: ret
+    };
+    Built b_pos;
+    build_unproto(b_pos, prog_loop_phi_used,
+                  sizeof(prog_loop_phi_used) / sizeof(prog_loop_phi_used[0]), true);
+    CHECK(!b_pos.fn.ret_abi_ambiguous && b_pos.fn.has_ret_val &&
+          b_pos.fn.ret_is_fp && b_pos.fn.ret_width == 64u);
+
+    // [NEG-A_gIW-1] Return-only PHI merge of unused HFA hi-piece (d1) -> fail closed.
+    const uint32_t prog_ret_only_phi[] = {
+        0xB4000061u,  // 0: cbz  x1, -> 3
+        0x1E612801u,  // 1: fadd d1, d0, d1
+        0x14000002u,  // 2: b    -> 4
+        0x1E613801u,  // 3: fsub d1, d0, d1
+        0x1E602800u,  // 4: fadd d0, d0, d0
+        enc_ret(),    // 5: ret
+    };
+    Built b_neg1;
+    build_unproto(b_neg1, prog_ret_only_phi,
+                  sizeof(prog_ret_only_phi) / sizeof(prog_ret_only_phi[0]), true);
+    CHECK(b_neg1.fn.ret_abi_ambiguous && !b_neg1.fn.ret_is_fp);
+
+    // [NEG-A_gIW-2] Loop-exit redefines d1 without any non-RET consumer -> fail closed.
+    const uint32_t prog_post_loop_hfa[] = {
+        0xD503201Fu,  // 0: nop  (entry preheader)
+        0xFD000001u,  // 1: str  d1, [x0]
+        0x1E602821u,  // 2: fadd d1, d1, d0
+        0xF1000421u,  // 3: subs x1, x1, #1
+        0x54FFFFA1u,  // 4: b.ne -> 1
+        0x1E603821u,  // 5: fsub d1, d1, d0 (unused HFA hi-piece!)
+        0x1E602800u,  // 6: fadd d0, d0, d0
+        enc_ret(),    // 7: ret
+    };
+    Built b_neg2;
+    build_unproto(b_neg2, prog_post_loop_hfa,
+                  sizeof(prog_post_loop_hfa) / sizeof(prog_post_loop_hfa[0]), true);
+    CHECK(b_neg2.fn.ret_abi_ambiguous && !b_neg2.fn.ret_is_fp);
+  }
+
+  // 2. Cluster C2: resolve_joined_evidence / kJoinOpaqueForward
+  {
+    // [POS-C2-1] Non-FP call followed by conditional branch & second call (ev=0x10).
+    const uint32_t prog_c2_post_br[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        enc_bl(16),   // 1: bl call1
+        0xB4000053u,  // 2: cbz x19, -> 4 (call1 block ends in conditional branch)
+        enc_bl(32),   // 3: bl call2
+        0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
+        enc_ret(),    // 5: ret
+    };
+    Built b_c2_1;
+    build_unproto(b_c2_1, prog_c2_post_br,
+                  sizeof(prog_c2_post_br) / sizeof(prog_c2_post_br[0]), true);
+    CHECK(!b_c2_1.fn.ret_abi_ambiguous && !b_c2_1.fn.ret_is_fp);
+
+    // [NEG-C2-1] Swift ABI must remain fail-closed for the exact same control flow.
+    {
+      Built b_swift;
+      b_swift.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      SsaBuildOptions opts{};
+      opts.run_optimize = true;
+      opts.preserve_unprototyped_call_args = true;
+      opts.is_swift_abi = true;
+      CHECK(build_and_optimize_arm64_ssa(
+                b_swift.ssa_arena, prog_c2_post_br,
+                sizeof(prog_c2_post_br) / sizeof(prog_c2_post_br[0]),
+                kBase, &opts, &b_swift.fn) == HEX_OK);
+      CHECK(b_swift.fn.ret_abi_ambiguous);
+    }
+
+    // [POS-C2-2] Consumed GP scratch arm after prior call clobber (ev=0x11, no OP_PARAM(v0)).
+    const uint32_t prog_c2_consumed_gp[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        enc_bl(16),   // 1: bl call1 (clobbers d0)
+        0xF9400680u,  // 2: ldr x0, [x20, #8]
+        0xB4000040u,  // 3: cbz x0, -> 5 (x0 consumed by branch!)
+        enc_bl(32),   // 4: bl call2
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
+    };
+    Built b_c2_2;
+    build_unproto(b_c2_2, prog_c2_consumed_gp,
+                  sizeof(prog_c2_consumed_gp) / sizeof(prog_c2_consumed_gp[0]), true);
+    CHECK(!b_c2_2.fn.ret_abi_ambiguous && !b_c2_2.fn.ret_is_fp);
+
+    // [NEG-C2-2] Presence of scalar FP ops in the function keeps opaque join fail-closed.
+    const uint32_t prog_c2_with_fp[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0x1E632842u,  // 1: fadd d2, d2, d3
+        enc_bl(16),   // 2: bl call1
+        0xB4000053u,  // 3: cbz x19, -> 5
+        enc_bl(32),   // 4: bl call2
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
+    };
+    Built b_c2_fp;
+    build_unproto(b_c2_fp, prog_c2_with_fp,
+                  sizeof(prog_c2_with_fp) / sizeof(prog_c2_with_fp[0]), true);
+    CHECK(b_c2_fp.fn.ret_abi_ambiguous);
+
+    // [NEG-C2-3] Unconsumed GP constant arm vs opaque call stays fail-closed even with non-stack store.
+    const uint32_t prog_c2_unconsumed_const[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0xB4000081u,  // 1: cbz x1, -> 5
+        0xF9000062u,  // 2: str x2, [x3]
+        enc_movz(0u, 1u),  // 3: mov x0, #1 (unconsumed GP constant!)
+        0x14000002u,  // 4: b -> 6
+        enc_bl(16),   // 5: bl opaque
+        0xA8C17BFDu,  // 6: ldp x29, x30, [sp], #16
+        enc_ret(),    // 7: ret
+    };
+    Built b_c2_uc;
+    build_unproto(b_c2_uc, prog_c2_unconsumed_const,
+                  sizeof(prog_c2_unconsumed_const) / sizeof(prog_c2_unconsumed_const[0]), true);
+    CHECK(b_c2_uc.fn.ret_abi_ambiguous);
+  }
+
+  // 3. Cluster C3: is_copy_only_fp_load in call_forwards_d0_with_explicit_fp_arg
+  {
+    // [NEG-C3-3] PR #10016 review thread 4848150430: a store does not
+    // consume D0, so `ldr d0, [x0, #8]; str d0, [x1, #8]; bl foo; ret` is
+    // also `double f(double *p, double *q) { q[1] = p[1]; return foo(p[1]); }`
+    // with `double foo(double)`. The stored load still reaches V0 at the
+    // unprototyped call, so the forwarded D0 stays ambiguous (this was
+    // wrongly expected to resolve to a GP return).
+    const uint32_t prog_c3_copy[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0xFD400400u,  // 1: ldr d0, [x0, #8]
+        0xFD000420u,  // 2: str d0, [x1, #8]
+        enc_bl(16),   // 3: bl foo
+        0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
+        enc_ret(),    // 5: ret
+    };
+    Built b_c3_neg3;
+    build_unproto(b_c3_neg3, prog_c3_copy,
+                  sizeof(prog_c3_copy) / sizeof(prog_c3_copy[0]), true);
+    CHECK(b_c3_neg3.fn.ret_abi_ambiguous && !b_c3_neg3.fn.ret_is_fp);
+
+    // [POS-C3] The same copy through d16, which is not an argument register:
+    // the load never reaches V0-V7 at the call, so the plain forward keeps
+    // the single-path GP resolution.
+    const uint32_t prog_c3_copy_d16[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0xFD400410u,  // 1: ldr d16, [x0, #8]
+        0xFD000430u,  // 2: str d16, [x1, #8]
+        enc_bl(16),   // 3: bl foo
+        0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
+        enc_ret(),    // 5: ret
+    };
+    Built b_c3_pos;
+    build_unproto(b_c3_pos, prog_c3_copy_d16,
+                  sizeof(prog_c3_copy_d16) / sizeof(prog_c3_copy_d16[0]), true);
+    CHECK(!b_c3_pos.fn.ret_abi_ambiguous && !b_c3_pos.fn.ret_is_fp);
+
+    // [POS-C3-KNOWN-ARGS] PR #10016 adversarial review round 1: the copy-only
+    // exclusion itself. foo's argument prototype is known and takes only
+    // x0/x1 (its return prototype is unknown), so the stored `ldr d0` is not
+    // an argument and the plain forward keeps the single-path GP resolution.
+    // [NEG-C3-KNOWN-FP-ARG] The same prototype with a D0 argument makes the
+    // load a real FP argument, and the forwarded D0 stays ambiguous. Only the
+    // argument mask differs between the two.
+    for (const bool takes_d0 : {false, true}) {
+      Built b_known;
+      b_known.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      SsaBuildOptions opts{};
+      opts.run_optimize = true;
+      opts.preserve_unprototyped_call_args = true;
+      static bool s_takes_d0 = false;
+      s_takes_d0 = takes_d0;
+      opts.call_arg_roots_v2 = [](void*, uint32_t, uint64_t,
+                                  SsaBuildOptions::SsaCallArgRootInfo* out) -> bool {
+        out->proto_known = true;
+        out->ret_proto_known = false;
+        out->reg_mask = 0x3ULL;  // x0, x1
+        if (s_takes_d0) out->reg_mask |= 1ULL << SsaBuildOptions::kCallArgRootVecShift;
+        return true;
+      };
+      const uint32_t prog_c3_phi[] = {
+          0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+          0xB4000062u,  // cbz x2, join (keep input D0 on this arm)
+          0xFD400400u,  // ldr d0, [x0, #8]
+          0xFD000420u,  // str d0, [x1, #8]
+          enc_bl(16),   // join: bl foo
+          0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+          enc_ret(),
+      };
+      for (const bool joined : {false, true}) {
+        b_known.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+        const uint32_t* words = joined ? prog_c3_phi : prog_c3_copy;
+        const uint32_t count = joined
+            ? sizeof(prog_c3_phi) / sizeof(prog_c3_phi[0])
+            : sizeof(prog_c3_copy) / sizeof(prog_c3_copy[0]);
+        CHECK(build_and_optimize_arm64_ssa(b_known.ssa_arena, words, count,
+                                           kBase, &opts, &b_known.fn) == HEX_OK);
+        if (takes_d0) {
+          CHECK(b_known.fn.ret_abi_ambiguous && !b_known.fn.ret_is_fp);
+        } else {
+          CHECK(!b_known.fn.ret_abi_ambiguous && !b_known.fn.ret_is_fp);
+        }
+      }
+    }
+
+    // [NEG-C3-1] `ldr d0` used by both store and FP arithmetic -> genuine FP arg, fail closed.
+    const uint32_t prog_c3_fp_used[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0xFD400400u,  // 1: ldr d0, [x0, #8]
+        0xFD000420u,  // 2: str d0, [x1, #8]
+        0x1E622802u,  // 3: fadd d2, d0, d2
+        enc_bl(16),   // 4: bl foo
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
+    };
+    Built b_c3_neg1;
+    build_unproto(b_c3_neg1, prog_c3_fp_used,
+                  sizeof(prog_c3_fp_used) / sizeof(prog_c3_fp_used[0]), true);
+    CHECK(b_c3_neg1.fn.ret_abi_ambiguous && !b_c3_neg1.fn.ret_is_fp);
+
+    // [NEG-C3-2] Unstored `ldr d0, [x0, #8]` passed directly to opaque call -> fail closed.
+    const uint32_t prog_c3_unstored[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0xFD400400u,  // 1: ldr d0, [x0, #8]
+        enc_bl(16),   // 2: bl foo
+        0xA8C17BFDu,  // 3: ldp x29, x30, [sp], #16
+        enc_ret(),    // 4: ret
+    };
+    Built b_c3_neg2;
+    build_unproto(b_c3_neg2, prog_c3_unstored,
+                  sizeof(prog_c3_unstored) / sizeof(prog_c3_unstored[0]), true);
+    CHECK(b_c3_neg2.fn.ret_abi_ambiguous && !b_c3_neg2.fn.ret_is_fp);
+  }
+}
+
+// PR #10016 adversarial review round 1. A scalar S/D result of a NEON op is
+// an explicit FP argument: `double g(float64x2_t v) { return
+// ((double (*)(double))foo)(vgetq_lane_f64(v, 1)); }` compiles to `mov d0,
+// v0.d[1]; bl foo` and was published as `int64_t g` returning foo's X0.
+// Each shape below forwards foo's result directly and must stay ambiguous;
+// the same lane extract into d16 (not an argument register) is the control.
+static void test_scalar_neon_fp_arg_keeps_forward_ambiguous() {
+  const uint32_t lane_ops[] = {
+      0x5E180420u,  // mov d0, v1.d[1]
+      0x5E080420u,  // dup d0, v1.d[0]
+      0x5E0C0420u,  // mov s0, v1.s[1]
+      0x5FC29820u,  // fmul d0, d1, v2.d[1]
+      // Round 2: 64-bit NEON results in other arrangements, which the C
+      // backend passes as a double argument.
+      0x6EB03800u,  // uaddlv d0, v0.4s
+      0x0E21D400u,  // fadd v0.2s, v0.2s, v1.2s
+      0x4EB1B800u,  // addv s0, v0.4s
+      0x6F00E400u,  // movi v0.2d, #0 (full-width SIMD argument)
+      0x3DC00000u,  // ldr q0, [x0] (full-width SIMD argument)
+  };
+  for (const uint32_t op : lane_ops) {
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // 1: mov x29, sp
+        op,           // 2: scalar NEON result in d0/s0
+        enc_bl(16),   // 3: bl foo (unprototyped)
+        0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
+        enc_ret(),    // 5: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+  {
+    // Round 2: a computed NEON V0 does not hide an explicit double in V1
+    // (`double foo(float64x2_t, double)` called as foo(vdupq_n_f64(0), a+b)).
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // 1: mov x29, sp
+        0x1E612801u,  // 2: fadd d1, d0, d1
+        0x6F00E400u,  // 3: movi v0.2d, #0
+        enc_bl(16),   // 4: bl foo (unprototyped)
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+  {
+    // Round 3: V0 is an earlier callee's clobber (its double result passed
+    // on), so it does not hide the explicit 1.0 in V1: `foo(bar(), 1.0)`.
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // 1: mov x29, sp
+        enc_bl(64),   // 2: bl bar (unprototyped)
+        0x1E6E1001u,  // 3: fmov d1, #1.0
+        enc_bl(64),   // 4: bl foo (unprototyped)
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+  {
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // 1: mov x29, sp
+        0x5E180430u,  // 2: mov d16, v1.d[1] (not an argument register)
+        enc_bl(16),   // 3: bl foo (unprototyped)
+        0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
+        enc_ret(),    // 5: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(!b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+  {
+    // Fixed GP-only metadata excludes a leftover Q0. An inferred mask is
+    // not evidence of absence; a real vector argument remains ambiguous.
+    const uint32_t prog[] = {0xA9BF7BFDu, 0x910003FDu, 0x3DC00000u,
+                             enc_bl(16), 0xA8C17BFDu, enc_ret()};
+    for (unsigned mode = 0u; mode < 3u; ++mode) {
+      auto roots = [](void* user, uint32_t, uint64_t,
+                      SsaBuildOptions::SsaCallArgRootInfo* info) -> bool {
+        const unsigned m = *static_cast<unsigned*>(user);
+        *info = SsaBuildOptions::SsaCallArgRootInfo{};
+        info->proto_known = true;
+        info->proto_inferred = m == 2u;
+        info->reg_mask = m == 1u ? (1ULL << SsaBuildOptions::kCallArgRootVecShift) : 1ULL;
+        return true;
+      };
+      hex::Arena arena;
+      arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      SsaBuildOptions opts{};
+      opts.run_optimize = true;
+      opts.preserve_unprototyped_call_args = true;
+      opts.call_arg_roots_v2 = roots;
+      opts.call_arg_roots_user = &mode;
+      SsaFunction fn{};
+      CHECK(build_and_optimize_arm64_ssa(arena, prog, sizeof(prog)/sizeof(prog[0]),
+                                       kBase, &opts, &fn) == HEX_OK);
+      CHECK(fn.ret_abi_ambiguous == (mode != 0u));
+    }
+  }
+  {
+    // The identical full-width computation outside V0-V7 is not evidence
+    // of an explicit call argument.
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // mov x29, sp
+        0x6F00E410u,  // movi v16.2d, #0
+        enc_bl(16),   // bl foo (unprototyped)
+        0xA8C17BFDu,  // ldp x29, x30, [sp], #16
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(!b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+}
+
+// PR #10016 adversarial review round 4. gcc -O2 for `struct P { double x, y; }
+// f(const double *a, long n)` accumulating `p.x += a[i]; p.y += a[i] * a[i];`
+// keeps p.y in d1 (`fmadd d1, d2, d2, d1`), whose only consumer is its own
+// loop PHI. It is the HFA's second piece, returned in D1 and unused
+// otherwise, so the return must stay ambiguous; `double f` dropped p.y. The
+// control stores the accumulator each iteration (`str d1, [x2]`), a real
+// sink, and keeps the scalar double return.
+static void test_self_loop_fp_accumulator_is_hfa_piece() {
+  const uint32_t prog_self_loop[] = {
+      0x2F00E401u,  // 0: movi d1, #0
+      0xF100003Fu,  // 1: cmp x1, #0
+      0x5400012Du,  // 2: b.le -> 11
+      0x1E604020u,  // 3: fmov d0, d1
+      0x8B010C01u,  // 4: add x1, x0, x1, lsl #3
+      0xFC408402u,  // 5: ldr d2, [x0], #8
+      0x1F420441u,  // 6: fmadd d1, d2, d2, d1
+      0x1E622800u,  // 7: fadd d0, d0, d2
+      0xEB01001Fu,  // 8: cmp x0, x1
+      0x54FFFF81u,  // 9: b.ne -> 5
+      enc_ret(),    // 10: ret
+      0x1E604020u,  // 11: fmov d0, d1
+      enc_ret(),    // 12: ret
+  };
+  Built b_self;
+  build_unproto(b_self, prog_self_loop, sizeof(prog_self_loop) / sizeof(prog_self_loop[0]), true);
+  CHECK(b_self.fn.ret_abi_ambiguous && !b_self.fn.ret_is_fp);
+
+  const uint32_t prog_stored[] = {
+      0x2F00E401u,  // 0: movi d1, #0
+      0xF100003Fu,  // 1: cmp x1, #0
+      0x5400014Du,  // 2: b.le -> 12
+      0x1E604020u,  // 3: fmov d0, d1
+      0x8B010C01u,  // 4: add x1, x0, x1, lsl #3
+      0xFC408402u,  // 5: ldr d2, [x0], #8
+      0x1F420441u,  // 6: fmadd d1, d2, d2, d1
+      0xFD000041u,  // 7: str d1, [x2]
+      0x1E622800u,  // 8: fadd d0, d0, d2
+      0xEB01001Fu,  // 9: cmp x0, x1
+      0x54FFFF61u,  // 10: b.ne -> 5
+      enc_ret(),    // 11: ret
+      0x1E604020u,  // 12: fmov d0, d1
+      enc_ret(),    // 13: ret
+  };
+  Built b_stored;
+  build_unproto(b_stored, prog_stored, sizeof(prog_stored) / sizeof(prog_stored[0]), true);
+  CHECK(!b_stored.fn.ret_abi_ambiguous && b_stored.fn.has_ret_val && b_stored.fn.ret_is_fp &&
+        b_stored.fn.ret_width == 64u);
+}
+
+// PR #10016 adversarial review round 4. Under Swift a function can return
+// X0 and D0 together, so another argument moved into X0 is a written GP
+// result next to the local FP value and the return is ambiguous: Swift
+// `(n, a + b) -> (Int, Double)` compiles to `fadd d0, d0, d1; mov x0, x1;
+// ret` and was published as `double f` dropping n. Controls with the entry
+// X0 untouched keep the scalar double return.
+static void test_swift_moved_param_x0_is_written() {
+  auto build_swift = [](Built& b, const uint32_t* words, uint32_t n) {
+    b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    b.fn = SsaFunction{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.darwin_abi = true;
+    opts.is_swift_abi = true;
+    CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, words, n, kBase, &opts, &b.fn) == HEX_OK);
+  };
+  const uint32_t moved_x1[] = {0x1E612800u /* fadd d0, d0, d1 */, 0xAA0103E0u /* mov x0, x1 */,
+                               enc_ret()};
+  const uint32_t load_moved_x1[] = {0xFD400000u /* ldr d0, [x0] */, 0xAA0103E0u /* mov x0, x1 */,
+                                    enc_ret()};
+  const uint32_t moved_self[] = {0x1E612800u /* fadd d0, d0, d1 */, 0xAA1403E0u /* mov x0, x20 */,
+                                 enc_ret()};
+  for (const uint32_t* prog : {moved_x1, load_moved_x1, moved_self}) {
+    Built b;
+    build_swift(b, prog, 3u);
+    CHECK(b.fn.ret_abi_ambiguous);
+  }
+  const uint32_t untouched[] = {0x1E612800u /* fadd d0, d0, d1 */, enc_ret()};
+  const uint32_t load_untouched[] = {0xFD400000u /* ldr d0, [x0] */, enc_ret()};
+  for (const uint32_t* prog : {untouched, load_untouched}) {
+    Built b;
+    build_swift(b, prog, 2u);
+    CHECK(!b.fn.ret_abi_ambiguous && b.fn.has_ret_val && b.fn.ret_is_fp && b.fn.ret_width == 64u);
+  }
+}
+
+static void test_self_recursive_stack_args_proof() {
+  // Positive (AAPCS64 & DARWIN_ARM64): direct self-recursive function storing
+  // an unreloaded local at [sp, #0] while never accessing [entry_sp + 0..).
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        0xB40000A0u,                        // 3: cbz x0, +20 (-> 8: epilogue)
+        enc_str_x_sp(0u, 0u),               // 4: str x0, [sp, #0] (local, not reloaded)
+        0xD1000400u,                        // 5: sub x0, x0, #1
+        enc_bl(-6),                         // 6: bl self (word 6 - 6 = word 0 = kBase)
+        0x91000400u,                        // 7: add x0, x0, #1
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 8: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 9: add sp, sp, #32
+        enc_ret(),                          // 10: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+      hex::Arena out_arena, scratch_arena;
+      static uint8_t s_out[2u * 1024u * 1024u];
+      static uint8_t s_scr[4u * 1024u * 1024u];
+      out_arena.init_fixed(s_out, sizeof(s_out));
+      scratch_arena.init_fixed(s_scr, sizeof(s_scr));
+      IrV2Inputs in{};
+      in.words = prog;
+      in.word_count = sizeof(prog) / sizeof(prog[0]);
+      in.base_addr = kBase;
+      in.name = "self_rec_no_stack_args";
+      in.name_len = 22u;
+      in.abi_variant = variant;
+      IrV2Result res{};
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == HEX_OK);
+    }
+  }
+  // Negative 1 (MUST FAIL CLOSED): self-recursive function reads [entry_sp, #0]
+  // (at [sp, #32] after sub sp, #32) -> callee DOES read stack arguments!
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_ldr_x_sp(8u, 32u),              // 3: ldr x8, [sp, #32] (entry_sp + 0!)
+        0xB40000A0u,                        // 4: cbz x0, +20 (-> 9)
+        enc_str_x_sp(8u, 0u),               // 5: str x8, [sp, #0] (outgoing stack arg!)
+        0xD1000400u,                        // 6: sub x0, x0, #1
+        enc_bl(-7),                         // 7: bl self (word 7 - 7 = word 0 = kBase)
+        0x8B080000u,                        // 8: add x0, x0, x8
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 9: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 10: add sp, sp, #32
+        enc_ret(),                          // 11: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+  // Negative 2 (MUST FAIL CLOSED): Darwin self-recursive variadic function
+  // escapes entry_sp + 0 (`add x8, sp, #32; str x8, [sp, #8]` = va_start).
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_add_x_sp(8u, 32u),              // 3: add x8, sp, #32 (entry_sp + 0 = va_list!)
+        enc_str_x_sp(8u, 8u),               // 4: str x8, [sp, #8]
+        0xB40000A0u,                        // 5: cbz x0, +20 (-> 10)
+        enc_str_x_sp(0u, 0u),               // 6: str x0, [sp, #0]
+        0xD1000400u,                        // 7: sub x0, x0, #1
+        enc_bl(-8),                         // 8: bl self (word 8 - 8 = word 0 = kBase)
+        0x91000400u,                        // 9: add x0, x0, #1
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 10: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 11: add sp, sp, #32
+        enc_ret(),                          // 12: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+  }
+  // Negative 3 (PR #10016 review 20e0efb8 / Devin BUG_0003, MUST FAIL CLOSED):
+  // `ld2 {v16.2d, v17.2d}, [x10]` with x10 = entry_sp - 16 accesses 32 bytes
+  // [entry_sp - 16, entry_sp + 16), straddling entry_sp into caller stack args!
+  // Single-register mem_bytes (16) would falsely see hi == 0 <= 0.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),                    // 0: sub sp, sp, #32
+        enc_stp_x_off(29u, 30u, 31u, 16),   // 1: stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),             // 2: add x29, sp, #16
+        enc_add_x_sp(10u, 16u),             // 3: add x10, sp, #16 (entry_sp - 16!)
+        0x4C408D50u,                        // 4: ld2 {v16.2d, v17.2d}, [x10] (reads [-16, +16)!)
+        0x4E183E08u,                        // 5: umov x8, v16.d[1] (reads upper lane from entry_sp!)
+        0xB40000A0u,                        // 6: cbz x0, +20 (-> 11)
+        enc_str_x_sp(8u, 0u),               // 7: str x8, [sp, #0]
+        0xD1000400u,                        // 8: sub x0, x0, #1
+        enc_bl(-9),                         // 9: bl self
+        0x8B080000u,                        // 10: add x0, x0, x8
+        enc_ldp_x_off(29u, 30u, 31u, 16),   // 11: ldp x29, x30, [sp, #16]
+        enc_add_sp(32u),                    // 12: add sp, sp, #32
+        enc_ret(),                          // 13: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+  // Positive control for LD2 strictly within frame: `sub sp, #64; add x10, sp, #16`
+  // -> x10 = entry_sp - 48, 32-byte span [-48, -16) <= 0.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),                    // 0: sub sp, sp, #64
+        enc_stp_x_off(29u, 30u, 31u, 48),   // 1: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),             // 2: add x29, sp, #48
+        enc_add_x_sp(10u, 16u),             // 3: add x10, sp, #16 (entry_sp - 48)
+        0x4C408D50u,                        // 4: ld2 {v16.2d, v17.2d}, [x10] ([-48, -16))
+        0x4E183E08u,                        // 5: umov x8, v16.d[1]
+        0xB40000A0u,                        // 6: cbz x0, +20 (-> 11)
+        enc_str_x_sp(8u, 0u),               // 7: str x8, [sp, #0]
+        0xD1000400u,                        // 8: sub x0, x0, #1
+        enc_bl(-9),                         // 9: bl self
+        0x8B080000u,                        // 10: add x0, x0, x8
+        enc_ldp_x_off(29u, 30u, 31u, 48),   // 11: ldp x29, x30, [sp, #48]
+        enc_add_sp(64u),                    // 12: add sp, sp, #64
+        enc_ret(),                          // 13: ret
+    };
+    for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      Built b;
+      build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
+      CHECK(b.table.count == 1u && !b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+}
+
 int main() {
+  test_self_recursive_stack_args_proof();
+  test_swift_moved_param_x0_is_written();
+  test_self_loop_fp_accumulator_is_hfa_piece();
+  test_scalar_neon_fp_arg_keeps_forward_ambiguous();
   test_entry_sp_narrowing_offsets();
   test_dynamic_sp_relative_offsets();
   test_saved_value_reloaded_after_call_is_not_stack_arg();
+  test_sp_escape_select_and_cold_noreturn_saves();
+  test_fp_return_excludes_clobbered_x0();
+  test_known_fp_return_is_not_proof_of_opaque_arg();
+  test_full_fp_prefix_local_vs_outgoing_stack_args();
+  test_partial_fp_bank_hfa_overflow();
+  test_darwin_opaque_sparse_vararg_stack_store();
   test_callee_saved_spill_marking();
   test_full_gp_prefix_local_vs_outgoing_stack_args();
   test_deep_unbounded_sp_and_memory_ssa();
@@ -2378,6 +7229,23 @@ int main() {
   test_sound_prologue_fp_simd_str_shrinkwrap_and_darwin_variadic();
   test_aapcs64_call_return_plan_unproto_args();
   test_trailing_nonreturn_clobber_phi_trimming();
+  test_hva1_128bit_not_misclassified_as_scalar_fp();
+  test_swift_multi_return_preserves_x0_alongside_d0();
+  test_swift_scvtf_x0_to_d0_preserves_gp_component();
+  test_darwin_local_struct_vs_straddling_and_large_non_timeout();
+  test_possible_bank_overflow_with_positional_hole();
+  test_ir_decompile_gpr2_and_hfa2_ret_roots();
+  test_swift_known_fp_only_proto_in_phi_join();
+  test_ir_decompile_swift_multi_known_proto_and_naming();
+  test_pr10016_stack_escape_prologue_save_and_escaped_ptr_bounds();
+  test_return_ssa_audit_regressions();
+  test_track_a_delta_regressions();
+  test_track_b_f02_f03_f04_regressions();
+  test_pr_bbsvd_padded_saved_reg_stack_arg_and_control();
+  test_pr_agiz_512_slots_calls_reloads_perf_and_soundness();
+  test_pr10016_c1_recovery_and_soundness_controls();
+  test_pr10016_aapcs64_reloaded_prefix_bound_and_controls();
+  test_c2_c3_agiw_regressions();
   std::printf("test_ir_ssa_call_abi_native: %u checks passed\n", g_checks);
   return 0;
 }

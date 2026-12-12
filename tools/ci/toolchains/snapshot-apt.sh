@@ -38,7 +38,7 @@ configure_snapshot() {
   for suite in noble noble-updates noble-security; do
     printf 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/%s %s main universe\n' "$snapshot" "$suite"
   done > /etc/apt/sources.list || return 1
-  APT_OPTS=(-o "Acquire::https::CaInfo=$ca" -o Acquire::Retries=3 -o Acquire::https::Timeout=45)
+  APT_OPTS=(-o "Acquire::https::CaInfo=$ca" -o Acquire::https::Pipeline-Depth=0 -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=5 -o Acquire::https::Timeout=60 -o APT::Keep-Downloaded-Packages=true)
   local log rc=0
   log="$(mktemp)" || return 1
   apt-get "${APT_OPTS[@]}" -o APT::Update::Error-Mode=any update >"$log" 2>&1 || rc=$?

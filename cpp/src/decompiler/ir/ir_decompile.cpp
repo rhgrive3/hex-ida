@@ -155,29 +155,75 @@ static bool accesses_fp_environment(const SsaFunction& fn) {
 }
 
 // A call to a prototyped void callee defines no return value: x0 after it is
-// register residue. When every reachable RET only forwards such a call result
-// the function is void, and `return voidcall();` is not valid C. Mixed or PHI
-// merged returns stay untouched (they are not a proven void function).
+// register residue. When every reachable RET only forwards such proven void
+// call results (directly or through a shared epilogue PHI of proven void calls),
+// the function is void, and `return voidcall();` is not valid C.
 static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbiTable& table) {
+  auto is_proven_void_call = [&](uint32_t inst_id) -> bool {
+    if (inst_id >= fn.num_insts || fn.insts[inst_id].dead || fn.insts[inst_id].op != OP_CALL) {
+      return false;
+    }
+    for (uint32_t i = 0u; i < table.count; ++i) {
+      const SsaCallSite& site = table.sites[i];
+      if (site.call_inst_id == inst_id) {
+        // Guard (PR #10016 review thread 4838360586, regression
+        // test_ir_decompile_native test_undeclared_return_is_not_void): a
+        // resolver may know the arguments but not the return
+        // (has_return == false); the classified VOID default then proves
+        // nothing, and two such calls joined at a RET must keep X0.
+        return site.has_proto && !site.proto_inferred && site.ret_declared &&
+               site.abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
+      }
+    }
+    return false;
+  };
+
   bool any = false;
   for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
     if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
-    uint32_t v = fn.terms[b].val;
-    if (v == kNoVal) return false;
-    for (uint32_t hop = 0u; hop < 16u && v < fn.num_insts && fn.insts[v].op == OP_COPY; ++hop) {
-      v = fn.insts[v].src0;
-    }
-    if (v >= fn.num_insts || fn.insts[v].dead || fn.insts[v].op != OP_CALL) return false;
-    bool void_call = false;
-    for (uint32_t i = 0u; i < table.count; ++i) {
-      const SsaCallSite& site = table.sites[i];
-      if (site.call_inst_id == v) {
-        void_call = site.has_proto && !site.proto_inferred &&
-                    site.abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
-        break;
+    const uint32_t root = fn.terms[b].val;
+    if (root == kNoVal || root >= fn.num_insts) return false;
+
+    uint32_t walk[64] = {root};
+    uint32_t count = 1u;
+    bool saw_void_leaf = false;
+    for (uint32_t j = 0u; j < count; ++j) {
+      const uint32_t id = walk[j];
+      if (id >= fn.num_insts || fn.insts[id].dead) return false;
+      const IrInst& ins = fn.insts[id];
+      auto push = [&](uint32_t next) -> bool {
+        if (next >= fn.num_insts) return false;
+        for (uint32_t s = 0u; s < count; ++s) {
+          if (walk[s] == next) return true;
+        }
+        if (count == 64u) return false;
+        walk[count++] = next;
+        return true;
+      };
+      if (ins.op == OP_COPY) {
+        if (!push(ins.src0)) return false;
+        continue;
       }
+      if (ins.op == OP_PHI) {
+        if (!fn.phi_args || ins.phi_cnt == 0u ||
+            ins.phi_off > fn.num_phi_args ||
+            ins.phi_cnt > fn.num_phi_args - ins.phi_off) {
+          return false;
+        }
+        bool any_reachable_arm = false;
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          const PhiArg& arm = fn.phi_args[ins.phi_off + k];
+          if (arm.pred_blk >= fn.num_blocks || !fn.cfg.reachable_mask[arm.pred_blk]) continue;
+          any_reachable_arm = true;
+          if (!push(arm.val)) return false;
+        }
+        if (!any_reachable_arm) return false;
+        continue;
+      }
+      if (!is_proven_void_call(id)) return false;
+      saw_void_leaf = true;
     }
-    if (!void_call) return false;
+    if (!saw_void_leaf) return false;
     any = true;
   }
   return any;
@@ -220,34 +266,68 @@ static bool resolve_call_arg_roots_v2(void* user,
   if (!ctx || !ctx->protos || !ctx->protos->resolve) return true;
 
   hex::abi::CallPrototype proto{};
-  if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto) || !proto.has_args) {
+  if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto)) {
     return true;
   }
 
   hex::decomp::ir::IrCallSiteMaterialization mat{};
   hex::decomp::ir::materialize_call_abi(ctx->abi_variant, target, proto, mat);
-  if (mat.partial && (!proto.variadic || (mat.gp_arg_mask == 0u && mat.fp_arg_mask == 0u && proto.arg_count != 0u))) {
-    out->proto_known = false;
-    return true;
+  out->proto_inferred = proto.caller_inferred;
+  if (proto.has_args &&
+      !(mat.partial && (!proto.variadic || (mat.gp_arg_mask == 0u && mat.fp_arg_mask == 0u && proto.arg_count != 0u)))) {
+    out->proto_known = true;
+    out->is_variadic = proto.variadic;
+
+    uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
+    if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+      gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
+    }
+    const uint64_t fp_bits =
+        static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
+    out->reg_mask = gp_bits | fp_bits;
   }
 
-  out->proto_known = true;
-  out->is_variadic = proto.variadic;
-
-  uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
-  if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
-    gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
-  }
-  const uint64_t fp_bits =
-      static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
-  out->reg_mask = gp_bits | fp_bits;
-  if (proto.has_return && !mat.partial && !mat.uses_x8_sret &&
-      !mat.ret.is_aggregate && !mat.ret.swift_throws &&
-      mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR2 &&
-      mat.ret.reg_count == 2u &&
-      mat.ret.regs[1].bank == hex::abi::RegBank::GP &&
-      mat.ret.regs[1].index == 1u) {
-    out->ret_reg_mask |= (1ULL << 1u);
+  const bool ret_kind_allows_aggregate =
+      mat.ret.kind == hex::decomp::ir::CallReturnKind::HFA_HVA ||
+      mat.ret.kind == hex::decomp::ir::CallReturnKind::SWIFT_MULTI;
+  if (proto.has_return && !proto.caller_inferred && !mat.uses_x8_sret &&
+      !mat.ret.partial &&
+      (!mat.ret.is_aggregate || ret_kind_allows_aggregate) &&
+      mat.ret.kind != hex::decomp::ir::CallReturnKind::UNKNOWN &&
+      mat.ret.kind != hex::decomp::ir::CallReturnKind::SRET_X8) {
+    out->ret_proto_known = true;
+    out->ret_is_void = (mat.ret.kind == hex::decomp::ir::CallReturnKind::VOID);
+    if (mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR2 &&
+        mat.ret.reg_count == 2u &&
+        mat.ret.regs[0].bank == hex::abi::RegBank::GP &&
+        mat.ret.regs[1].bank == hex::abi::RegBank::GP &&
+        mat.ret.regs[0].index == 0u &&
+        mat.ret.regs[1].index == 1u) {
+      out->ret_reg_mask |= (1ULL << 0u) | (1ULL << 1u);
+    } else if (mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR1 &&
+               mat.ret.reg_count >= 1u &&
+               mat.ret.regs[0].bank == hex::abi::RegBank::GP) {
+      out->ret_reg_mask |= (1ULL << mat.ret.regs[0].index);
+    } else if (mat.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR ||
+               mat.ret.kind == hex::decomp::ir::CallReturnKind::HFA_HVA) {
+      if (mat.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR &&
+          (mat.ret.bits == 32u || mat.ret.bits == 64u)) {
+        out->ret_fp_bits = static_cast<uint8_t>(mat.ret.bits);
+      }
+      for (uint32_t r = 0u; r < mat.ret.reg_count && r < 4u; ++r) {
+        if (mat.ret.regs[r].bank == hex::abi::RegBank::FP && mat.ret.regs[r].index < 8u) {
+          out->ret_reg_mask |= (1ULL << (SsaBuildOptions::kCallArgRootVecShift + mat.ret.regs[r].index));
+        }
+      }
+    } else if (mat.ret.kind == hex::decomp::ir::CallReturnKind::SWIFT_MULTI) {
+      for (uint32_t r = 0u; r < mat.ret.reg_count && r < 4u; ++r) {
+        if (mat.ret.regs[r].bank == hex::abi::RegBank::GP && mat.ret.regs[r].index < 31u) {
+          out->ret_reg_mask |= (1ULL << mat.ret.regs[r].index);
+        } else if (mat.ret.regs[r].bank == hex::abi::RegBank::FP && mat.ret.regs[r].index < 8u) {
+          out->ret_reg_mask |= (1ULL << (SsaBuildOptions::kCallArgRootVecShift + mat.ret.regs[r].index));
+        }
+      }
+    }
   }
   return true;
 }
@@ -302,13 +382,110 @@ static bool same_return_type(const CType& a, const CType& b) {
   return a.kind == b.kind && a.width_bits == b.width_bits && a.ptr_depth == b.ptr_depth;
 }
 
+static uint16_t arm64_long_double_bits(hex::abi::Arm64AbiVariant abi) {
+  switch (abi) {
+    case hex::abi::Arm64AbiVariant::AAPCS64: return 128u;
+    case hex::abi::Arm64AbiVariant::DARWIN_ARM64:
+    case hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64: return 64u;
+  }
+  // Unknown ABI: do not infer a long-double width without a known layout.
+  return 0u;
+}
+
+// Width of a well-known Apple floating typedef, or 0. These names keep the
+// user's spelling in the output but are not part of the generic C type
+// parser, whose other callers must keep treating them as opaque.
+static uint32_t known_fp_alias_bits(const char* s, uint32_t n) {
+  auto is_ws = [](char c) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+  };
+  auto trim = [&]() {
+    while (n > 0u && is_ws(s[0])) { ++s; --n; }
+    while (n > 0u && is_ws(s[n - 1u])) --n;
+  };
+  auto eq_span = [](const char* p, uint32_t len, const char* lit) -> bool {
+    uint32_t i = 0u;
+    for (; i < len && lit[i] != '\0'; ++i) {
+      if (p[i] != lit[i]) return false;
+    }
+    return i == len && lit[i] == '\0';
+  };
+  auto is_qual = [&](const char* p, uint32_t len) -> bool {
+    return eq_span(p, len, "const") || eq_span(p, len, "volatile") ||
+           eq_span(p, len, "restrict") || eq_span(p, len, "__restrict") ||
+           eq_span(p, len, "__restrict__");
+  };
+  trim();
+  for (;;) {
+    bool stripped = false;
+    uint32_t w = 0u;
+    while (w < n && !is_ws(s[w])) ++w;
+    if (w < n && is_qual(s, w)) {
+      s += w;
+      n -= w;
+      trim();
+      stripped = true;
+    }
+    uint32_t end_w = n;
+    while (end_w > 0u && !is_ws(s[end_w - 1u])) --end_w;
+    if (end_w > 0u && is_qual(s + end_w, n - end_w)) {
+      n = end_w;
+      trim();
+      stripped = true;
+    }
+    if (!stripped) break;
+  }
+  auto eq = [&](const char* lit) -> bool { return eq_span(s, n, lit); };
+  // CGFloat is double on every 64-bit Apple target.
+  if (eq("CGFloat") || eq("NSTimeInterval") || eq("CFTimeInterval") ||
+      eq("CFAbsoluteTime") || eq("Float64")) {
+    return 64u;
+  }
+  if (eq("Float32")) return 32u;
+  // <math.h> evaluation types. AArch64 has FLT_EVAL_METHOD 0 under AAPCS64
+  // and Darwin, so float_t is float and double_t is double (PR #10016 review
+  // thread 4835574442: `double_t` with `fadd d0, d0, d1; ret` was rejected;
+  // regression test_ir_decompile_native test_declared_fp_return_spellings).
+  if (eq("float_t")) return 32u;
+  if (eq("double_t")) return 64u;
+  return 0u;
+}
+
+static SsaBuildOptions::ExplicitRetBank user_explicit_ret_bank(
+    const hex::decompiler::UserDecompileContext* ctx, hex::abi::Arm64AbiVariant abi) {
+  if (user_declares_void_return(ctx)) return SsaBuildOptions::ExplicitRetBank::VOID;
+  if (!ctx || !ctx->has_ret_type()) return SsaBuildOptions::ExplicitRetBank::NONE;
+  const IrType declared = parse_c_type(ctx->ret_type, ctx->ret_type_len, arm64_long_double_bits(abi));
+  if (declared.ptr_depth != 0u || declared.kind == TypeKind::PTR) {
+    return SsaBuildOptions::ExplicitRetBank::GP;
+  }
+  if ((declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE) &&
+      (declared.bit_width == 32u || declared.bit_width == 64u)) {
+    return SsaBuildOptions::ExplicitRetBank::FP;
+  }
+  if (declared.is_unknown() && known_fp_alias_bits(ctx->ret_type, ctx->ret_type_len) != 0u) {
+    return SsaBuildOptions::ExplicitRetBank::FP;
+  }
+  if ((declared.kind == TypeKind::INT_N || declared.kind == TypeKind::UINT_N) &&
+      declared.bit_width > 0u && declared.bit_width <= 64u) {
+    return SsaBuildOptions::ExplicitRetBank::GP;
+  }
+  return SsaBuildOptions::ExplicitRetBank::NONE;
+}
+
 static bool explicit_tail_return_matches(
-    const hex::decompiler::UserDecompileContext* ctx, const CType& callee) {
+    const hex::decompiler::UserDecompileContext* ctx, const CType& callee,
+    hex::abi::Arm64AbiVariant abi) {
   // A declared void wrapper can discard a result; a non-void wrapper cannot
   // gain a C conversion that the machine's sibling branch does not execute.
   if (user_declares_void_return(ctx)) return true;
   if (!ctx || !ctx->has_ret_type() || callee.ptr_depth != 0u) return false;
-  const IrType declared = parse_c_type(ctx->ret_type, ctx->ret_type_len);
+  const IrType declared = parse_c_type(ctx->ret_type, ctx->ret_type_len, arm64_long_double_bits(abi));
+  if (declared.is_unknown()) {
+    const uint32_t alias_bits = known_fp_alias_bits(ctx->ret_type, ctx->ret_type_len);
+    return alias_bits != 0u && callee.kind == CTYPE_FLOAT &&
+           alias_bits == callee.width_bits;
+  }
   if (declared.bit_width != callee.width_bits) return false;
   switch (declared.kind) {
     case TypeKind::INT_N: return callee.kind == CTYPE_INT;
@@ -495,8 +672,10 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   SsaBuildOptions ssa_opts{};
   ssa_opts.darwin_abi = (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
                          in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
-  ssa_opts.is_swift_abi = in.swift_abi;
+  ssa_opts.is_swift_abi =
+      in.swift_abi || (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
   ssa_opts.run_optimize = true;
+  ssa_opts.explicit_ret_bank = user_explicit_ret_bank(in.user_ctx, in.abi_variant);
   ssa_opts.preserve_unprototyped_call_args = true;
   ssa_opts.call_arg_roots = resolve_call_arg_roots;
   ssa_opts.call_arg_roots_v2 = resolve_call_arg_roots_v2;
@@ -551,6 +730,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return out->status;
   }
 
+  // IDA-style practical coverage: when return register bank is ambiguous
+  // between GP and FP without a prototype, emit best-effort C and record
+  // HEX_DECOMP_LOSS_UNSUPPORTED_INSN in out->loss_flags rather than discarding
+  // the entire function with HEX_ERR_UNSUPPORTED.
+
   // Scalar FP rounding is lowered to libm calls, but return inference does not
   // yet pick an FP return when x0 also holds a constant used as an FP operand.
   // A computed v0 at RET with an integer return would publish a wrong value.
@@ -603,17 +787,115 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
 
   if (fn.has_ret_val && !fn.ret_is_fp && !(in.user_ctx && in.user_ctx->has_ret_type()) &&
       every_ret_forwards_void_call(fn, table)) {
-    // Drop the residue return root before type propagation and C lowering.
+    // Drop the residue return root (including cyclic loop PHIs and wide DAGs)
+    // before type propagation and C lowering, keeping use_count exact.
     fn.has_ret_val = false;
     fn.ret_width = 0u;
+    const uint32_t ni = fn.num_insts;
+    hex::ArenaScope void_drop_scope(scratch_arena);
+    uint8_t* in_chain = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, ni > 0u ? ni : 1u);
+    uint8_t* keep_live = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, ni > 0u ? ni : 1u);
+    uint32_t* work = scratch_arena.alloc<uint32_t>(ni > 0u ? ni : 1u);
+    if (!in_chain || !keep_live || !work) {
+      out->status = HEX_ERR_OOM;
+      out->failed_stage = IRV2_OOM;
+      return HEX_ERR_OOM;
+    }
+    uint32_t wt = 0u;
+    auto enqueue_chain = [&](uint32_t id) {
+      if (id >= ni || in_chain[id] != 0u || fn.insts[id].dead != 0u) return;
+      const IrOp op = fn.insts[id].op;
+      if (op != OP_COPY && op != OP_PHI) return;
+      in_chain[id] = 1u;
+      work[wt++] = id;
+    };
     for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
       if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
-      uint32_t v = fn.terms[b].val;
+      const uint32_t root = fn.terms[b].val;
       fn.terms[b].val = kNoVal;
-      for (uint32_t hop = 0u; hop < 16u && v < fn.num_insts; ++hop) {
-        if (fn.insts[v].use_count > 0u) --fn.insts[v].use_count;
-        if (fn.insts[v].op != OP_COPY) break;
-        v = fn.insts[v].src0;
+      if (root < ni) {
+        if (fn.insts[root].use_count > 0u) --fn.insts[root].use_count;
+        enqueue_chain(root);
+      }
+    }
+    for (uint32_t wh = 0u; wh < wt; ++wh) {
+      const IrInst& ins = fn.insts[work[wh]];
+      if (ins.op == OP_COPY) {
+        enqueue_chain(ins.src0);
+      } else if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
+                 ins.phi_off <= fn.num_phi_args &&
+                 ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          enqueue_chain(fn.phi_args[ins.phi_off + k].val);
+        }
+      }
+    }
+    uint32_t kwt = 0u;
+    auto mark_keep = [&](uint32_t id) {
+      if (id < ni && in_chain[id] != 0u && keep_live[id] == 0u) {
+        keep_live[id] = 1u;
+        work[kwt++] = id;
+      }
+    };
+    for (uint32_t i = 0u; i < ni; ++i) {
+      if (in_chain[i] != 0u || fn.insts[i].dead != 0u) continue;
+      const IrInst& ins = fn.insts[i];
+      if (ins.op == OP_NOP) continue;
+      mark_keep(ins.src0);
+      mark_keep(ins.src1);
+      mark_keep(ins.src2);
+      if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
+        mark_keep(static_cast<uint32_t>(ins.imm));
+      }
+      if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
+          ins.phi_off <= fn.num_phi_args &&
+          ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          mark_keep(fn.phi_args[ins.phi_off + k].val);
+        }
+      }
+      if (fn.call_args && ins.call_arg_cnt > 0u &&
+          ins.call_arg_off <= fn.num_call_args &&
+          ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+        for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+          mark_keep(fn.call_args[ins.call_arg_off + k]);
+        }
+      }
+    }
+    for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+      if (!fn.cfg.reachable_mask[b] || fn.terms[b].op == TERM_RET) continue;
+      mark_keep(fn.terms[b].val);
+    }
+    for (uint32_t kwh = 0u; kwh < kwt; ++kwh) {
+      const IrInst& ins = fn.insts[work[kwh]];
+      if (ins.op == OP_COPY) {
+        mark_keep(ins.src0);
+      } else if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
+                 ins.phi_off <= fn.num_phi_args &&
+                 ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          mark_keep(fn.phi_args[ins.phi_off + k].val);
+        }
+      }
+    }
+    auto dec_surviving = [&](uint32_t target) {
+      if (target < ni && (in_chain[target] == 0u || keep_live[target] != 0u)) {
+        if (fn.insts[target].use_count > 0u) --fn.insts[target].use_count;
+      }
+    };
+    for (uint32_t i = 0u; i < ni; ++i) {
+      if (in_chain[i] == 0u || keep_live[i] != 0u) continue;
+      IrInst& ins = fn.insts[i];
+      ins.dead = 1u;
+      ins.use_count = 0u;
+      if (ins.op == OP_COPY) {
+        dec_surviving(ins.src0);
+      } else if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
+                 ins.phi_off <= fn.num_phi_args &&
+                 ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          dec_surviving(fn.phi_args[ins.phi_off + k].val);
+        }
       }
     }
   }
@@ -1041,7 +1323,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
 
   IrCBackendConfig backend_cfg{};
-  backend_cfg.naming.is_swift_abi = in.swift_abi;
+  backend_cfg.naming.is_swift_abi = ssa_opts.is_swift_abi;
   backend_cfg.naming.default_func_name = in.name;
   backend_cfg.naming.default_func_name_len =
       (in.name && in.name_len == 0u) ? cstr_len_bounded(in.name, kIrSymbolCap) : in.name_len;
@@ -1078,7 +1360,38 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
   const bool explicit_return = in.user_ctx && in.user_ctx->has_ret_type();
   if (explicit_return && has_local_return) {
-    const IrType declared = parse_c_type(in.user_ctx->ret_type, in.user_ctx->ret_type_len);
+    const IrType declared = parse_c_type(in.user_ctx->ret_type, in.user_ctx->ret_type_len,
+                                         arm64_long_double_bits(in.abi_variant));
+    // A user declaration must not turn the selected architectural FP return
+    // view into an implicit C numeric conversion. An unchanged D0 result
+    // observed as S0 is a bit view, not a double-to-float conversion.
+    // Until a matching return root is available, reject the mismatch.
+    // An unresolved spelling is no evidence that the declared type is FP:
+    // only admit an FP result under a known Apple FP alias of the same width,
+    // and reject GP returns annotated with a known Apple FP alias.
+    // SIMD vectors (TypeKind::VEC) cannot match a scalar FP/GP local return root.
+    const uint32_t alias_fp_bits = declared.is_unknown()
+        ? known_fp_alias_bits(in.user_ctx->ret_type, in.user_ctx->ret_type_len)
+        : 0u;
+    const bool declared_fp =
+        (declared.ptr_depth == 0u &&
+         (declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE)) ||
+        (alias_fp_bits != 0u);
+    const uint32_t declared_fp_bits = alias_fp_bits != 0u ? alias_fp_bits : declared.bit_width;
+    const bool declared_vec =
+        declared.ptr_depth == 0u && declared.kind == TypeKind::VEC;
+    const bool declared_return_bank_mismatch = !user_declares_void_return(in.user_ctx) &&
+        (declared_fp
+          ? (!fn.has_ret_val || !fn.ret_is_fp || declared_fp_bits != fn.ret_width)
+          : (declared_vec || fn.ret_is_fp));
+    if (declared_return_bank_mismatch) {
+      out->status = HEX_ERR_UNSUPPORTED;
+      out->failed_stage = IRV2_VALIDATE;
+      out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+      out->validate.ok = false;
+      out->validate.unhandled_op_count = 1u;
+      return out->status;
+    }
     if (declared.bit_width == 128u &&
         (declared.kind == TypeKind::INT_N || declared.kind == TypeKind::UINT_N)) {
       // A local RET only records one SSA value. Lowering a declared wide
@@ -1100,7 +1413,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     if (call.op != OP_TAILCALL || !fn.cfg.reachable_mask[call.block]) continue;
     const CType type = tail_return_type(in, site);
     if (!type.is_known() ||
-        (explicit_return && !explicit_tail_return_matches(in.user_ctx, type))) {
+        (explicit_return && !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant))) {
       unproven_tail_return = true;
     } else if (!explicit_return && has_local_return &&
                !same_return_type(backend_cfg.ret_type, type)) {
@@ -1153,6 +1466,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   const IrCValidateResult val = validate_ir_v2_c_output(res);
   out->validate = val;
   uint32_t loss = HEX_DECOMP_LOSS_NONE;
+  if (fn.ret_abi_ambiguous) {
+    loss |= HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+  }
   if (res.partial_call_count > 0u || res.guessed_call_count > 0u) {
     loss |= HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS;
   }

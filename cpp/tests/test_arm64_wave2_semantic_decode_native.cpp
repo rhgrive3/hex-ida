@@ -31,8 +31,10 @@ std::string decompile_ok(const uint32_t (&words)[N], const char* name) {
   IrV2Result out{};
   const HexStatus st = decompile_arm64_ir_v2(out_arena, scr_arena, in, &out);
   if (st != HEX_OK) {
-    std::fprintf(stderr, "[FAIL] %s: status=%d stage=%d unhandled=%u\n",
-                 name, st, out.failed_stage, out.validate.unhandled_op_count);
+    std::fprintf(stderr, "[FAIL] %s: status=%d stage=%d unhandled=%u unknown_args=%u undeclared=%u unassigned_phi=%u loss=%u\n",
+                 name, st, out.failed_stage, out.validate.unhandled_op_count,
+                 out.validate.unknown_arg_count, out.validate.undeclared_ref_count,
+                 out.validate.unassigned_phi_count, out.loss_flags);
   }
   assert(st == HEX_OK);
   assert(out.validate.ok);
@@ -133,16 +135,53 @@ int main() {
     decompile_unsupported(svc_fn, "test_svc_fail_closed");
   }
 
-  // Cluster 7b: a frame record stays elided when a local address escapes
-  // to a callee (stp x29,x30,[sp,#-80]!; ...; add x0,sp,#16; bl; ldp; ret).
+  // Cluster 7b (PR #10016 / HeyDeer 4888750080): an opaque callee can
+  // access either side of an escaped stack pointer. ABI-only proof of a
+  // prologue save does not prove the bytes are unobservable. Require both
+  // incoming register values to remain in the emitted frame stores.
+  // Negative control: an ordinary nonescaping frame remains elidable.
   {
     const uint32_t fr_fn[] = {0xA9BB7BFDu, 0x910003FDu, 0x52800060u, 0x52800081u, 0x97FFFFD4u,
                               0xB90043E0u, 0x52800C80u, 0xB90033E0u, 0x910043E0u, 0x528000E1u,
                               0x97FFFFDAu, 0xB94043E0u, 0xA8C57BFDu, kRet};
     const std::string c_fr = decompile_ok(fr_fn, "test_frame_record_escape");
-    assert(c_fr.find("in_x29") == std::string::npos);
-    assert(c_fr.find("in_x30") == std::string::npos);
-    assert(c_fr.find("stack_frame") != std::string::npos);
+    const auto assert_observable_frame = [](const std::string& code) {
+      const auto body = code.find('{');
+      assert(body != std::string::npos);
+      assert(code.find("stack_frame", body) != std::string::npos);
+      assert(code.find("in_x29", body) != std::string::npos);
+      assert(code.find("in_x30", body) != std::string::npos);
+    };
+    assert_observable_frame(c_fr);
+
+    // At SP+8, a backward displacement can still reach saved X29.
+    // At SP+0, both saved values can be read with nonnegative displacements.
+    const uint32_t fr_low8_fn[] = {0xA9BB7BFDu, 0x910003FDu, 0x52800060u, 0x52800081u, 0x97FFFFD4u,
+                                   0xB90043E0u, 0x52800C80u, 0xB90033E0u, 0x910023E0u /* add x0, sp, #8 */,
+                                   0x528000E1u, 0x97FFFFDAu, 0xB94043E0u, 0xA8C57BFDu, kRet};
+    const std::string c_low8 = decompile_ok(fr_low8_fn, "test_frame_record_low8_escape");
+    assert_observable_frame(c_low8);
+
+    const uint32_t fr_low0_fn[] = {0xA9BB7BFDu, 0x910003FDu, 0x52800060u, 0x52800081u, 0x97FFFFD4u,
+                                   0xB90043E0u, 0x52800C80u, 0xB90033E0u, 0x910003E0u /* mov x0, sp */,
+                                   0x528000E1u, 0x97FFFFDAu, 0xB94043E0u, 0xA8C57BFDu, kRet};
+    const std::string c_low0 = decompile_ok(fr_low0_fn, "test_frame_record_low0_escape");
+    assert_observable_frame(c_low0);
+
+    // Negative regression (has_unbounded_sp_escape): dynamic SP offset (add x0, sp, x1)
+    // must conservatively retain both x29 and x30 frame-record saves.
+    const uint32_t fr_dyn_fn[] = {0xA9BB7BFDu, 0x910003FDu, 0x52800060u, 0x52800081u, 0x97FFFFD4u,
+                                  0xB90043E0u, 0x52800C80u, 0xB90033E0u, 0x8B2163E0u /* add x0, sp, x1 */,
+                                  0x528000E1u, 0x97FFFFDAu, 0xB94043E0u, 0xA8C57BFDu, kRet};
+    const std::string c_dyn = decompile_ok(fr_dyn_fn, "test_frame_record_dyn_escape");
+    assert_observable_frame(c_dyn);
+
+    // Control: neither frame address nor saved value escapes or is observed.
+    const uint32_t fr_private_fn[] = {0xA9BF7BFDu, 0x910003FDu, 0x52800020u,
+                                      0xA8C17BFDu, kRet};
+    const std::string c_private = decompile_ok(fr_private_fn, "test_frame_record_private");
+    assert(c_private.find("in_x29") == std::string::npos);
+    assert(c_private.find("in_x30") == std::string::npos);
   }
 
   // Cluster 8: ADCS, SBCS, NGCS (including XZR destination setting flags)

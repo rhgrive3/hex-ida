@@ -728,7 +728,8 @@ static void test_variadic_proto_binding_and_call_args() {
 }
 
 static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const char* name,
-                                  HexStatus expected = HEX_OK) {
+                                  HexStatus expected = HEX_OK,
+                                  IrV2OutputIntent intent = IrV2OutputIntent::Display) {
   hex::Arena out_arena, scratch_arena;
   out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
   scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
@@ -739,8 +740,15 @@ static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const ch
   in.name = name;
   in.name_len = static_cast<uint32_t>(std::strlen(name));
   in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.output_intent = intent;
   IrV2Result res{};
-  CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res) == expected);
+  const HexStatus actual = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+  if (actual != expected) {
+    std::fprintf(stderr, "%s: expected status %d, got %d (stage %d, unknown args %u)\n",
+                 name, static_cast<int>(expected), static_cast<int>(actual),
+                 static_cast<int>(res.failed_stage), res.validate.unknown_arg_count);
+  }
+  CHECK(actual == expected);
   return res;
 }
 
@@ -772,18 +780,72 @@ static void test_unprototyped_args_preserve_aligned_register_hole() {
     CHECK(lo < fn.num_insts && !fn.insts[lo].dead && fn.insts[lo].imm == 0x77u);
     CHECK(hi < fn.num_insts && !fn.insts[hi].dead && fn.insts[hi].imm == 0x88u);
   }
-  const IrV2Result res = decompile_words(prog, 6u, "aligned_hole_caller", HEX_ERR_UNSUPPORTED);
-  CHECK(!res.validate.ok);
-  CHECK(res.validate.unknown_arg_count > 0u);
+  // Inserts GP 0 placeholder for internal hole, preserves trailing 0x77 and 0x88,
+  // emits no '?', and flags HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS.
+  {
+    const IrV2Result res = decompile_words(prog, 6u, "aligned_hole_caller", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(!str_contains(res.text, res.text_len, "?"));
+    CHECK(str_contains(res.text, res.text_len, "85, 0ULL, 119, 136") ||
+          str_contains(res.text, res.text_len, "0x55, 0ULL, 0x77, 0x88") ||
+          str_contains(res.text, res.text_len, "85, 0, 119, 136") ||
+          str_contains(res.text, res.text_len, "0x55, 0, 0x77, 0x88"));
+    const auto recompile = decompile_words(prog, 6u, "aligned_hole_caller",
+                                          HEX_OK, IrV2OutputIntent::Recompile);
+    CHECK(recompile.validate.ok && recompile.text != nullptr && recompile.text_len > 0u);
+    CHECK((recompile.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(recompile.guessed_call_count > 0u);
+    CHECK(!str_contains(recompile.text, recompile.text_len, "?"));
+  }
+  // Consecutive internal GP holes (x1, x2 clobbered; x0=0x55, x3=0x88):
+  {
+    const uint32_t dbl_hole[] = {
+        enc_bl(16),            // x1, x2 are call-clobbered
+        enc_movz_x(0u, 0x55u),
+        enc_movz_x(3u, 0x88u),
+        enc_bl(32),
+        enc_ret(),
+    };
+    const IrV2Result r_disp = decompile_words(dbl_hole, 5u, "double_hole", HEX_OK);
+    CHECK(r_disp.validate.ok && r_disp.text != nullptr && r_disp.text_len > 0u);
+    CHECK((r_disp.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(!str_contains(r_disp.text, r_disp.text_len, "?"));
+    CHECK(str_contains(r_disp.text, r_disp.text_len, "85, 0ULL, 0ULL, 136") ||
+          str_contains(r_disp.text, r_disp.text_len, "0x55, 0ULL, 0ULL, 0x88") ||
+          str_contains(r_disp.text, r_disp.text_len, "85, 0, 0, 136") ||
+          str_contains(r_disp.text, r_disp.text_len, "0x55, 0, 0, 0x88"));
+  }
+  // Internal FP-bank hole (v4 clobbered outside HFA v0..v3; x0=0x55, d0=1.0, d5=2.0):
+  // must insert FP 0.0 placeholder rather than GP 0ULL so d5 stays in the FP argument bank.
+  {
+    const uint32_t fp_hole[] = {
+        enc_bl(16),            // v4 is call-clobbered (outside HFA return regs v0..v3)
+        enc_movz_x(0u, 0x55u),
+        0x1E6E1000u,           // fmov d0, #1.0
+        0x1E601005u,           // fmov d5, #2.0
+        enc_bl(32),
+        enc_ret(),
+    };
+    const IrV2Result r_fp = decompile_words(fp_hole, 6u, "fp_hole_caller", HEX_OK);
+    CHECK(r_fp.validate.ok && r_fp.text != nullptr && r_fp.text_len > 0u);
+    CHECK((r_fp.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(!str_contains(r_fp.text, r_fp.text_len, "?"));
+    CHECK(!str_contains(r_fp.text, r_fp.text_len, "0ULL"));
+    CHECK(str_contains(r_fp.text, r_fp.text_len, "0.0, 2.0"));
+  }
 }
 
 // 14. A q-register memory copy may also be an argument. Width alone
 // is not evidence that the value should disappear from the call.
+// Set x0 = 0 before ret so the enclosing function's return bank is
+// unambiguously GP (orthogonal to NEG-C3-3 return-bank ambiguity).
 static void test_unprototyped_args_preserve_q_candidate() {
   const uint32_t prog[] = {
       0x3DC00000u,  // ldr q0, [x0]
       0x3D800020u,  // str q0, [x1]
       enc_bl(16),
+      enc_movz_x(0u, 0u),
       enc_ret(),
   };
   {
@@ -792,7 +854,7 @@ static void test_unprototyped_args_preserve_q_candidate() {
     SsaFunction fn{};
     SsaBuildOptions opts{};
     opts.preserve_unprototyped_call_args = true;
-    CHECK(build_and_optimize_arm64_ssa(arena, prog, 4u, kBase, &opts, &fn) == HEX_OK);
+    CHECK(build_and_optimize_arm64_ssa(arena, prog, 5u, kBase, &opts, &fn) == HEX_OK);
     const uint32_t id = call_at(fn, 2u);
     CHECK(id != kNoVal);
     const IrInst& c = fn.insts[id];
@@ -804,7 +866,7 @@ static void test_unprototyped_args_preserve_q_candidate() {
     }
     CHECK(kept);
   }
-  const IrV2Result res = decompile_words(prog, 4u, "qcopy_caller", HEX_OK);
+  const IrV2Result res = decompile_words(prog, 5u, "qcopy_caller", HEX_OK);
   CHECK(res.validate.ok);
   CHECK(res.text != nullptr && std::strstr(res.text, "hex_vec128_t") != nullptr);
 }
@@ -840,9 +902,15 @@ static void test_unprototyped_call_may_read_saved_stack_argument() {
     CHECK(table.count == 1u);
     CHECK(!table.sites[0].has_proto && table.sites[0].unprototyped_stack_args_unknown);
   }
-  const IrV2Result res = decompile_words(prog, 13u, "saved_stack_arg_caller", HEX_ERR_UNSUPPORTED);
-  CHECK(!res.validate.ok);
-  CHECK(res.validate.unknown_arg_count > 0u);
+  const IrV2OutputIntent intents[] = {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile};
+  for (const auto intent : intents) {
+    const auto res = decompile_words(prog, 13u, "saved_stack_arg_caller", HEX_OK, intent);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(res.guessed_call_count > 0u);
+    CHECK(!str_contains(res.text, res.text_len, "?"));
+    CHECK(str_contains(res.text, res.text_len, "sub_"));
+  }
 }
 
 static void test_tail_call_after_stack_restore() {
@@ -866,8 +934,13 @@ static void test_overwritten_saved_stack_store() {
       enc_add_sp(16u),
       enc_ret(),
   };
-  const IrV2Result call = decompile_words(caller, 6u, "overwritten_stack_arg");
-  CHECK(call.validate.ok && call.validate.unknown_arg_count == 0u);
+  // F-04: forwarding unchanged incoming x0..x7 with an ordinary store at [sp, #0]
+  // can pass [sp, #0] as the 9th stack argument, so record loss.
+  const IrV2Result call = decompile_words(caller, 6u, "overwritten_stack_arg", HEX_OK);
+  CHECK(call.validate.ok && call.text != nullptr && call.text_len > 0u);
+  CHECK(call.guessed_call_count > 0u);
+  CHECK((call.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+  CHECK(str_contains(call.text, call.text_len, "sub_"));
 
   const uint32_t with_outgoing_stack_arg[] = {
       enc_sub_sp(16u),
@@ -882,8 +955,11 @@ static void test_overwritten_saved_stack_store() {
       enc_ret(),
   };
   const IrV2Result outgoing_arg = decompile_words(
-      with_outgoing_stack_arg, 14u, "replacement_stack_arg", HEX_ERR_UNSUPPORTED);
-  CHECK(outgoing_arg.validate.unknown_arg_count > 0u);
+      with_outgoing_stack_arg, 14u, "replacement_stack_arg", HEX_OK);
+  CHECK(outgoing_arg.validate.ok && outgoing_arg.text != nullptr && outgoing_arg.text_len > 0u);
+  CHECK(outgoing_arg.guessed_call_count > 0u);
+  CHECK((outgoing_arg.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+  CHECK(str_contains(outgoing_arg.text, outgoing_arg.text_len, "sub_"));
 
   const uint32_t reader[] = {
       enc_sub_sp(16u),
@@ -915,7 +991,7 @@ static void test_unprototyped_inline_args_end_at_partly_clobbered_phi() {
 }
 
 // 17. Proven callee-saved spills and frame records are excluded from unprototyped stack arg suspicion,
-// while unrestored/clobbered/data-read/escaped spills fail closed.
+// while unrestored/clobbered/data-read/escaped spills remain uncertain.
 static void test_callee_saved_spills_and_counterexamples() {
   const auto enc_add_x_sp = [](uint32_t rd, uint32_t imm12) -> uint32_t {
     return 0x910003E0u | ((imm12 & 0xFFFu) << 10u) | (rd & 31u);
@@ -1010,7 +1086,7 @@ static void test_callee_saved_spills_and_counterexamples() {
     CHECK(table.count == 1u && !table.sites[0].unprototyped_stack_args_unknown);
   }
 
-  // Fail-closed counterexample: unrestored x19 at [sp, #0] before bl.
+  // Loss-reporting counterexample: unrestored x19 at [sp, #0] before bl.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),
@@ -1019,8 +1095,11 @@ static void test_callee_saved_spills_and_counterexamples() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 5u, "unrestored_x19", HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
+    const IrV2Result res = decompile_words(prog, 5u, "unrestored_x19", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK(res.guessed_call_count > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(str_contains(res.text, res.text_len, "in_x19"));
   }
 }
 
@@ -1034,7 +1113,11 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
     return 0xF94003E0u | (((imm_bytes / 8u) & 0xFFFu) << 10u) | (rt & 31u);
   };
 
-  // L-after: [sp, #0] reloaded by caller after bl -> safe.
+  // L-after: [sp, #0] reloaded by caller after bl.
+  // PR #10016 review 047a99d6 / 4867976228: full x0..x7 prefix with ordinary
+  // store at [sp, #0] and post-call reload (no SP escape) MUST report loss
+  // without a prototype because an opaque callee may read/modify its incoming
+  // stack-argument slot; a known 8-arg non-variadic prototype resolves cleanly.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),
@@ -1047,11 +1130,42 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 15u, "l_after_caller");
-    CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+    const IrV2Result res = decompile_words(prog, 15u, "l_after_caller", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK(res.guessed_call_count > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(str_contains(res.text, res.text_len, "sub_"));
+
+    TypeDesc args[8];
+    for (uint32_t k = 0u; k < 8u; ++k) args[k] = t_int("uint64_t", 64u);
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.args = args;
+    proto.arg_count = 8u;
+    proto.variadic = false;
+    proto.fixed_param_count = -1;
+    proto.has_return = true;
+    proto.ret.is_void = true;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = prog;
+    in.word_count = 15u;
+    in.base_addr = kBase;
+    in.name = "l_after_caller_proto";
+    in.name_len = 20u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.protos = &lookup;
+    in.callee_name = fixed_callee_name;
+    IrV2Result pres{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &pres) == HEX_OK);
+    CHECK(pres.validate.ok && pres.validate.unknown_arg_count == 0u);
   }
 
-  // L-escaped-ptr: x7 = &local at [sp, #0] -> safe.
+  // The pointer at x7 does not prove that the same bytes are absent
+  // from the opaque callee's outgoing stack argument area.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),
@@ -1064,11 +1178,14 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 14u, "l_escaped_caller");
-    CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+    const IrV2Result res = decompile_words(prog, 14u, "l_escaped_caller", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK(res.guessed_call_count > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(str_contains(res.text, res.text_len, "sub_"));
   }
 
-  // L-gap: store only at [sp, #8] -> safe.
+  // L-gap: store at [sp, #8] with uninitialized [sp, #0] -> F-02 loss reporting.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),
@@ -1080,11 +1197,14 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 14u, "l_gap_caller");
-    CHECK(res.validate.ok && res.validate.unknown_arg_count == 0u);
+    const IrV2Result res = decompile_words(prog, 14u, "l_gap_caller", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK(res.guessed_call_count > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(str_contains(res.text, res.text_len, "sub_"));
   }
 
-  // Counterexample: real 9th stack arg at [sp, #0] with post-call overwrite before ldr -> fail closed!
+  // Counterexample: real 9th stack arg at [sp, #0] with post-call overwrite before ldr -> record loss.
   {
     const uint32_t prog[] = {
         enc_sub_sp(16u),
@@ -1099,8 +1219,11 @@ static void test_full_gp_prefix_locals_vs_stack_args_e2e() {
         enc_add_sp(16u),
         enc_ret(),
     };
-    const IrV2Result res = decompile_words(prog, 17u, "real_9th_overwrite", HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
+    const IrV2Result res = decompile_words(prog, 17u, "real_9th_overwrite", HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+    CHECK(res.guessed_call_count > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(str_contains(res.text, res.text_len, "sub_"));
   }
 }
 
@@ -1142,7 +1265,115 @@ static void test_deep_sp_and_store_chain_call_args() {
   CHECK(table.sites[0].arg_value_ids[8] == def_at(fn, arg9_word));
 }
 
+// 19. Non-Swift AAPCS64/Darwin GP returns use only x0..x1 (never x2..x3), so a
+// trailing PHI joining a written x2 with a prior call's clobbered x2 is provably
+// dead scratch and trims cleanly; under Swift ABI (which returns in x0..x3) and
+// for non-Swift x1 (2-reg 128-bit GP return), the trailing hole stays fail-closed.
+static void test_trailing_nonreturn_clobber_trim_aapcs64_vs_swift() {
+  // if (x0) { mov x2, #7; str x2, [x1]; } else { bl helper; }
+  // mov x0, #1; mov x1, #2; bl target; ret
+  // At bl target: x0,x1 are written; x2 is PHI(7, OP_CALL_CLOBBER(helper, x2)).
+  const uint32_t prog_x2[] = {
+      0xB4000080u,            // 0: cbz x0, +16 (-> 4)
+      enc_movz_x(2u, 7u),     // 1: mov x2, #7
+      0xF9000022u,            // 2: str x2, [x1]
+      0x14000002u,            // 3: b +8 (-> 5)
+      enc_bl(64),             // 4: bl helper (clobbers x0..x7)
+      enc_movz_x(0u, 1u),     // 5: mov x0, #1
+      enc_movz_x(1u, 2u),     // 6: mov x1, #2
+      enc_bl(128),            // 7: bl target
+      enc_ret(),              // 8: ret
+  };
+  // Positive (AAPCS64 & DARWIN_ARM64): x2 is never a GP return reg -> trimmed to 2 args.
+  for (int di = 0; di < 2; ++di) {
+    const bool darwin = (di != 0);
+    hex::Arena ssa_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.darwin_abi = darwin;
+    opts.is_swift_abi = false;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog_x2, 9u, kBase, &opts, &fn) == HEX_OK);
+    const uint32_t call_id = call_at(fn, 7u);
+    CHECK(call_id != kNoVal);
+    CHECK(fn.insts[call_id].call_arg_cnt == 2u);
+    CHECK(fn.call_args[fn.insts[call_id].call_arg_off + 0u] != kNoVal);
+    CHECK(fn.call_args[fn.insts[call_id].call_arg_off + 1u] != kNoVal);
+  }
+  // Negative (Swift ABI): x2 IS a possible Swift GP return reg (x0..x3) -> trailing hole preserved.
+  {
+    hex::Arena ssa_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.darwin_abi = true;
+    opts.is_swift_abi = true;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog_x2, 9u, kBase, &opts, &fn) == HEX_OK);
+    const uint32_t call_id = call_at(fn, 7u);
+    CHECK(call_id != kNoVal);
+    CHECK(fn.insts[call_id].call_arg_cnt == 3u);
+    CHECK(fn.call_args[fn.insts[call_id].call_arg_off + 2u] == kNoVal);
+  }
+  // Negative (non-Swift x1): x1 CAN be the 2nd register of a 16-byte GP return -> stays hole.
+  {
+    const uint32_t prog_x1[] = {
+        0xB4000080u,            // 0: cbz x0, +16 (-> 4)
+        enc_movz_x(1u, 7u),     // 1: mov x1, #7
+        0xF9000041u,            // 2: str x1, [x2]
+        0x14000002u,            // 3: b +8 (-> 5)
+        enc_bl(64),             // 4: bl helper (could return 16B struct in x0..x1)
+        enc_movz_x(0u, 1u),     // 5: mov x0, #1
+        enc_bl(128),            // 6: bl target
+        enc_ret(),              // 7: ret
+    };
+    hex::Arena ssa_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.is_swift_abi = false;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog_x1, 8u, kBase, &opts, &fn) == HEX_OK);
+    const uint32_t call_id = call_at(fn, 6u);
+    CHECK(call_id != kNoVal);
+    CHECK(fn.insts[call_id].call_arg_cnt == 2u);
+    CHECK(fn.call_args[fn.insts[call_id].call_arg_off + 1u] == kNoVal);
+  }
+  // Positive (cascading trim): trimming x3 exposes unwritten clobbered x2 -> trims to 2 args.
+  {
+    const uint32_t prog_cascade[] = {
+        0xB4000080u,            // 0: cbz x0, +16 (-> 4)
+        enc_movz_x(3u, 9u),     // 1: mov x3, #9
+        0xF9000023u,            // 2: str x3, [x1]
+        0x14000002u,            // 3: b +8 (-> 5)
+        enc_bl(64),             // 4: bl helper (clobbers x2, x3)
+        enc_movz_x(0u, 1u),     // 5: mov x0, #1
+        enc_movz_x(1u, 2u),     // 6: mov x1, #2
+        enc_bl(128),            // 7: bl target
+        enc_ret(),              // 8: ret
+    };
+    hex::Arena ssa_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.preserve_unprototyped_call_args = true;
+    opts.is_swift_abi = false;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, prog_cascade, 9u, kBase, &opts, &fn) == HEX_OK);
+    const uint32_t call_id = call_at(fn, 7u);
+    CHECK(call_id != kNoVal);
+    CHECK(fn.insts[call_id].call_arg_cnt == 2u);
+    CHECK(fn.call_args[fn.insts[call_id].call_arg_off + 0u] != kNoVal);
+    CHECK(fn.call_args[fn.insts[call_id].call_arg_off + 1u] != kNoVal);
+  }
+}
+
 int main() {
+  test_trailing_nonreturn_clobber_trim_aapcs64_vs_swift();
   test_callee_saved_spills_and_counterexamples();
   test_full_gp_prefix_locals_vs_stack_args_e2e();
   test_deep_sp_and_store_chain_call_args();

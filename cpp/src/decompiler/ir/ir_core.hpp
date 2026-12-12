@@ -330,6 +330,13 @@ enum IrCallArgFlags : uint16_t {
   IR_CALL_CLOBBER_RET_VAL = 1u << 1u,
 };
 
+// Store-specific extended flags share IrInst::call_arg_flags storage.
+// Keep bit values distinct from IrCallArgFlags; mem_flags is already full.
+enum IrExtendedMemFlags : uint16_t {
+  IR_MEM_PROLOGUE_CALLEE_SAVE = 1u << 2u,         // Proven ABI prologue callee-save (Call-ABI only; not C-elidable)
+  // Bit 3 reserved: a forward-only escape bound is not a C-elision proof.
+};
+
 struct IrInst {
   IrOp op;
   uint8_t width;            // 8, 16, 32, 64, or 128

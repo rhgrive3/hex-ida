@@ -9,7 +9,7 @@
  *     Runs the native C++20 decompiler runner (`native-decompile-runner.cpp`) over
  *     every function in the corpus (in bounded chunks with per-chunk timeouts),
  *     prepends `"#include <stdint.h>\n"` to `status === 0` outputs, runs
- *     `clang -fsyntax-only -x c -std=gnu11 -w -Wno-implicit-function-declaration`,
+ *     `clang -fsyntax-only -x c -std=gnu11 -Werror=int-conversion -Werror=return-type -Wno-implicit-function-declaration`,
  *     and reports per-stratum & overall:
  *       - success rate (`status === 0`)
  *       - clang syntax pass rate (rejecting empty / bodyless outputs as `empty_output`)
@@ -35,7 +35,8 @@ export const CLANG_CORPUS_ARGS = [
   '-fsyntax-only',
   '-x', 'c',
   '-std=gnu11',
-  '-w',
+  '-Werror=int-conversion',
+  '-Werror=return-type',
   '-Wno-implicit-function-declaration',
   '-',
 ];
@@ -68,7 +69,55 @@ export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
 // Increment when metric extraction or comparison semantics change.
-export const CORPUS_MEASUREMENT_VERSION = 3;
+// v7: -w removed; non-void return diagnostics must not be suppressed.
+export const CORPUS_MEASUREMENT_VERSION = 7;
+
+export const ABI_MODE_LEGACY_AAPCS64 = 'legacy-aapcs64';
+export const ABI_MODE_CORPUS_ACCURATE = 'corpus-accurate';
+export const VALID_ABI_MODES = new Set([ABI_MODE_LEGACY_AAPCS64, ABI_MODE_CORPUS_ACCURATE]);
+
+function normalizeAbiName(raw) {
+  if (typeof raw !== 'string' && typeof raw !== 'number') {
+    throw new Error(`Invalid ABI value: ${String(raw)}`);
+  }
+  const s = String(raw).trim().toLowerCase();
+  if (s === 'aapcs64' || s === '0') return 'aapcs64';
+  if (s === 'darwin' || s === 'darwin_arm64' || s === '1') return 'darwin';
+  if (s === 'darwin_swift' || s === 'darwin_swift_arm64' || s === 'swift' || s === '2') return 'darwin_swift';
+  throw new Error(`Invalid ABI value: ${raw}`);
+}
+
+export function validateAbiMode(abiMode) {
+  const mode = abiMode ?? ABI_MODE_LEGACY_AAPCS64;
+  if (!VALID_ABI_MODES.has(mode)) {
+    throw new Error(`Invalid --abi-mode '${mode}': expected one of ${[...VALID_ABI_MODES].join(', ')}`);
+  }
+  return mode;
+}
+
+export function resolveFunctionAbi(fn, abiMode = ABI_MODE_LEGACY_AAPCS64) {
+  const mode = validateAbiMode(abiMode);
+  if (mode === ABI_MODE_LEGACY_AAPCS64) {
+    return 'aapcs64';
+  }
+  // Only absent metadata may fall back to the source family. Explicit ABI
+  // values, including numeric enum values (0, 1, 2), must be validated.
+  if (fn?.abi !== undefined) {
+    return normalizeAbiName(fn.abi);
+  }
+  const source = String(fn?.source || '');
+  // Frozen v1 corpus bytes predate explicit ABI metadata. This exact golden
+  // fixture has HEX_EMIT_FLAG_SWIFT_ABI (16) in the source manifest.
+  // Preserve its ABI without changing the pinned v1 corpus hash; explicit
+  // metadata on newer corpora still takes precedence above.
+  if (source === 'golden' && fn?.id === 'golden:p12_ir_pipeline_04_swift_abi_x20_x22') {
+    return 'darwin_swift';
+  }
+  if (source.startsWith('ios:')) return 'darwin';
+  if (source.startsWith('codefuse:')) return 'aapcs64';
+  // golden (when no explicit fn.abi attribute is set) and any other source default to AAPCS64
+  return 'aapcs64';
+}
 
 const C_TYPE_KEYWORDS = new Set([
   'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
@@ -174,6 +223,26 @@ function consumeTypeSpecifiers(tokens, startIdx, typeKeywords) {
   return { endIdx: j, sawType };
 }
 
+// Explicit allowlist of generated helper-function guards in cpp/src/decompiler/ir/c_printer.cpp.
+// Never includes HEX_A64_VEC*_TYPEDEF, HEX_A64_RET_*, or arbitrary HEX_* type guards.
+const GENERATED_HELPER_GUARDS = new Set([
+  'HEX_A64_Q_COPY',
+  'HEX_A64_FP_TO_INT_VALUE',
+  'HEX_A64_FP_MINMAX',
+  'HEX_A64_SVC_DECL',
+  'HEX_A64_NEON_ARITH',
+  'HEX_A64_NEON_UNARY',
+  'HEX_A64_NEON_LANE',
+  'HEX_A64_NEON_PERM',
+  'HEX_A64_NEON_FP_HELPERS',
+  'HEX_A64_NEON_EXT',
+  'HEX_A64_NEON_WIDEN',
+  'HEX_A64_NEON_REDUCE',
+  'HEX_A64_NEON_TBL',
+  'HEX_A64_NEON_STRUCT_HELPERS',
+  'HEX_A64_NEON_TAIL_HELPERS',
+]);
+
 // Remove only generated helper bodies, never arbitrary HEX_* type guards.
 function metricTokens(src) {
   const lines = [];
@@ -184,16 +253,65 @@ function metricTokens(src) {
       else if (/^\s*#\s*endif\b/.test(line)) helperDepth--;
       continue;
     }
-    if (/^\s*#\s*ifndef\s+(?:HEX_A64_Q_COPY|HEX_A64_FP_TO_INT_VALUE)\s*$/.test(line)) {
+    const guardMatch = /^\s*#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(line);
+    if (guardMatch && GENERATED_HELPER_GUARDS.has(guardMatch[1])) {
       helperDepth = 1;
       continue;
     }
     if (!/^\s*#/.test(line)) lines.push(line);
   }
+  if (helperDepth !== 0) {
+    throw new Error(`Unclosed generated helper guard (#ifndef without matching #endif, depth=${helperDepth})`);
+  }
   return lexC(lines.join('\n'));
 }
 
-export function analyzeDecompiledC(text, { runClang = false } = {}) {
+function extractTypedefName(tokens, headerStart, semiIdx) {
+  let k = semiIdx - 1;
+  while (k > headerStart) {
+    const tk = tokens[k];
+    if (tk.kind === 'punct' && tk.text === ')') {
+      let depth = 1;
+      let j = k - 1;
+      while (j > headerStart && depth > 0) {
+        if (tokens[j].kind === 'punct' && tokens[j].text === ')') depth++;
+        else if (tokens[j].kind === 'punct' && tokens[j].text === '(') depth--;
+        j--;
+      }
+      if (depth !== 0) break;
+      if (j > headerStart && tokens[j].kind === 'ident' &&
+          (tokens[j].text === '__attribute__' || tokens[j].text === '__attribute' || tokens[j].text === '__declspec')) {
+        k = j - 1;
+        continue;
+      }
+      break;
+    }
+    if (tk.kind === 'punct' && tk.text === ']') {
+      let depth = 1;
+      let j = k - 1;
+      while (j > headerStart && depth > 0) {
+        if (tokens[j].kind === 'punct' && tokens[j].text === ']') depth++;
+        else if (tokens[j].kind === 'punct' && tokens[j].text === '[') depth--;
+        j--;
+      }
+      if (depth !== 0) break;
+      k = j;
+      continue;
+    }
+    break;
+  }
+  if (
+    k > headerStart + 1
+    && tokens[k]?.kind === 'ident'
+    && !C_KEYWORDS.has(tokens[k].text)
+    && !C_TAG_KEYWORDS.has(tokens[k - 1]?.text)
+  ) {
+    return tokens[k].text;
+  }
+  return null;
+}
+
+export function analyzeDecompiledC(text, { runClang = false, clangBin = 'clang' } = {}) {
   const src = String(text || '');
   const tokens = metricTokens(src);
   const typeKeywords = new Set(C_TYPE_KEYWORDS);
@@ -223,9 +341,9 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
       braceDepth++;
     } else if (t.text === '}') braceDepth--;
     else if (t.text === ';' && braceDepth === 0 && parenDepth === 0) {
-      if (tokens[headerStart]?.text === 'typedef' &&
-          tokens[i - 1]?.kind === 'ident') {
-        typeKeywords.add(tokens[i - 1].text);
+      if (tokens[headerStart]?.text === 'typedef') {
+        const typedefName = extractTypedefName(tokens, headerStart, i);
+        if (typedefName) typeKeywords.add(typedefName);
       } else {
         // File-scope object declaration, e.g. `extern unsigned char unk_1000[];`.
         let j = headerStart;
@@ -372,7 +490,7 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
         'typedef void* Class;',
         src,
       ].join('\n');
-      const r = spawnSync('clang', ['-x', 'c', '-fsyntax-only', '-std=gnu11', '-Wno-implicit-function-declaration', '-Wno-int-conversion', '-Wno-incompatible-pointer-types', '-'], {
+      const r = spawnSync(clangBin, ['-x', 'c', '-fsyntax-only', '-std=gnu11', '-Wno-implicit-function-declaration', '-Wno-int-conversion', '-Wno-incompatible-pointer-types', '-'], {
         input: prelude,
         encoding: 'utf8',
       });
@@ -405,7 +523,7 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
   };
 }
 
-export function measureGoldenManifest({ repoRoot = DEFAULT_ROOT, runClang = false } = {}) {
+export function measureGoldenManifest({ repoRoot = DEFAULT_ROOT, runClang = false, clangBin = 'clang' } = {}) {
   const manifestPath = path.join(repoRoot, 'tests/fixtures/decomp-golden/manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const entries = manifest.functions || manifest.entries || [];
@@ -445,7 +563,7 @@ export function measureGoldenManifest({ repoRoot = DEFAULT_ROOT, runClang = fals
       });
       continue;
     }
-    const m = analyzeDecompiledC(code, { runClang });
+    const m = analyzeDecompiledC(code, { runClang, clangBin });
     totalBytes += m.bytes;
     totalLines += m.lines;
     totalGotos += m.gotoCount;
@@ -592,6 +710,42 @@ function collectCppSources(dir, out = []) {
   return out;
 }
 
+// Exercise the actual newly linked executable, not the injected fake runner.
+// Historical external worktrees are measured with their original protocol.
+function verifyNativeRunnerProtocol(nativeBin) {
+  const run = (args, input) => spawnSync(nativeBin, args, {
+    input, encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024,
+    killSignal: 'SIGKILL',
+  });
+  const row = (idx, words, abi) =>
+    [idx, '0x1000', 'protocol_fixture', words, ...(abi === undefined ? [] : [abi])].join('\t') + '\n';
+  const good = run(['--default-abi', 'darwin'],
+    row(1, 'd65f03c0') + row(2, '0xD65F03C0', 'swift') + row(3, 'd65f03c0', 'aapcs64') + row(4, 'd65f03c0'));
+  if (good.error || good.status !== 0) throw Error('Native runner protocol smoke failed: ' + (good.stderr || good.error?.message));
+  const records = good.stdout.trim().split('\n').map(JSON.parse);
+  const expected = ['darwin', 'darwin_swift', 'aapcs64', 'darwin'];
+  if (records.length !== expected.length || records.some((r, i) =>
+    r.idx !== i + 1 || r.abi !== expected[i] || r.status !== 0 || !r.text)) {
+    throw Error('Native runner ABI protocol smoke produced unexpected records');
+  }
+  const equalsFlag = run(['--default-abi=swift'], row(5, 'd65f03c0'));
+  if (equalsFlag.error || equalsFlag.status !== 0 || JSON.parse(equalsFlag.stdout).abi !== 'darwin_swift') {
+    throw Error('Native runner --default-abi= protocol smoke failed');
+  }
+  const invalid = [
+    [[], row(6, 'd65f03c0', 'invalid-abi')],
+    [['--default-abi', 'invalid-abi'], row(6, 'd65f03c0')],
+    ...['d65f03c0,bad!', 'd65f03c0,', 'd65f03c0,,d65f03c0', '100000000', '0x', '-1', 'd65f03c0 d65f03c0'].map(words => [[], row(7, words)]),
+  ];
+  for (const [args, input] of invalid) {
+    const result = run(args, input);
+    if (result.error || result.status !== 2 || result.stdout.trim() !== '') {
+      throw Error('Native runner accepted malformed protocol input: ' + JSON.stringify({args, input}));
+    }
+  }
+  console.log('Native runner protocol smoke: PASS');
+}
+
 export function compileNativeRunner({
   repoRoot = DEFAULT_ROOT,
   outBin = path.join(repoRoot, 'tools/decompiler/quality/native-decompile-runner'),
@@ -632,6 +786,12 @@ export function compileNativeRunner({
     fs.rmSync(tmpBin, { force: true });
     throw new Error(`Native runner compile failed (exit ${r.status}): ${r.stderr || r.error?.message || ''}`);
   }
+  try {
+    if (path.resolve(repoRoot) === DEFAULT_ROOT) verifyNativeRunnerProtocol(path.resolve(tmpBin));
+  } catch (error) {
+    fs.rmSync(tmpBin, { force: true });
+    throw error;
+  }
   fs.renameSync(tmpBin, outBin);
   return outBin;
 }
@@ -645,9 +805,11 @@ export function runNativeCorpus({
   nativeBin,
   chunkSize = DEFAULT_NATIVE_CHUNK_SIZE,
   chunkTimeoutMs = DEFAULT_NATIVE_CHUNK_TIMEOUT_MS,
+  abiMode = ABI_MODE_LEGACY_AAPCS64,
   localCache = null,
   spawnNative = spawnSync,
 }) {
+  const mode = validateAbiMode(abiMode);
   const fns = corpus.functions || [];
   const byIdx = new Map();
   if (fns.length === 0) return byIdx;
@@ -664,13 +826,20 @@ export function runNativeCorpus({
     const lastFnIdx = slice[slice.length - 1]?.idx ?? endPos;
 
     const tsvLines = new Array(slice.length);
+    const expectedAbiByIdx = mode === ABI_MODE_LEGACY_AAPCS64 ? null : new Map();
     for (let i = 0; i < slice.length; i++) {
       const fn = slice[i];
       const idx = fn.idx ?? (offset + i);
       const base = String(fn.base ?? '0');
       const name = String(fn.name || `sub_${idx}`).replace(/[\t\r\n]/g, '_');
       const hex = Array.isArray(fn.words_hex) ? fn.words_hex.join(',') : String(fn.words_hex || '');
-      tsvLines[i] = `${idx}\t${base}\t${name}\t${hex}`;
+      if (mode === ABI_MODE_LEGACY_AAPCS64) {
+        tsvLines[i] = `${idx}\t${base}\t${name}\t${hex}`;
+      } else {
+        const abi = resolveFunctionAbi(fn, mode);
+        expectedAbiByIdx.set(idx, abi);
+        tsvLines[i] = `${idx}\t${base}\t${name}\t${hex}\t${abi}`;
+      }
     }
     const input = `${tsvLines.join('\n')}\n`;
     const expectedIds=allIds.slice(offset,offset+slice.length);
@@ -680,11 +849,20 @@ export function runNativeCorpus({
         if(!line.trim())continue;
         const rec=JSON.parse(line);
         if(!isNativeRecord(rec)||!expected.delete(rec.idx))throw Error('unexpected, duplicate or malformed native result in chunk '+chunkIdx);
+        if (expectedAbiByIdx !== null) {
+          const expectedAbi = expectedAbiByIdx.get(rec.idx);
+          if (!expectedAbi || typeof rec.abi !== 'string' || rec.abi !== expectedAbi) {
+            throw new Error(
+              `Native runner ABI protocol mismatch on chunk ${chunkIdx} for idx ${rec.idx}: expected abi '${expectedAbi ?? '(unexpected idx)'}', got '${rec.abi ?? '(missing)'}' (runner may not support 5-column ABI TSV protocol)`,
+            );
+          }
+        }
         records.push(rec);
       }
       if(expected.size)throw Error('missing native results in chunk '+chunkIdx);
       return records;
     };
+    // The input (cache key) carries the ABI column in corpus-accurate mode.
     const key=localCache?.key('native-chunk',{binaryDigest,inputDigest:bytesDigest(input),chunkTimeoutMs,expectedIds});
     const cached=key?localCache.read(key,stdout=>{parseRecords(stdout);return true;}):null;
     let records;
@@ -791,9 +969,11 @@ export async function measureCorpus({
   chunkTimeoutMs = DEFAULT_NATIVE_CHUNK_TIMEOUT_MS,
   concurrency = Math.max(1, Math.min(8, os.cpus().length || 4)),
   commitSha = null,
+  abiMode = ABI_MODE_LEGACY_AAPCS64,
   includeFunctionEvidence = false,
   functionOutputPath = null,
 } = {}) {
+  const resolvedAbiMode = validateAbiMode(abiMode);
   let loadedCorpus = corpus;
   let computedCorpusSha256 = null;
   if (!loadedCorpus) {
@@ -827,14 +1007,56 @@ export async function measureCorpus({
       nativeBin: binPath,
       chunkSize,
       chunkTimeoutMs,
+      abiMode: resolvedAbiMode,
       localCache,
     });
+  }
+
+  // Precomputed results must satisfy the same provenance contract as
+  // live runner output; never relabel legacy AAPCS64 results as accurate.
+  if (nativeResults && resolvedAbiMode === ABI_MODE_CORPUS_ACCURATE) {
+    const expectedByIdx = new Map(fns.map((fn, i) => [fn.idx ?? i, resolveFunctionAbi(fn, resolvedAbiMode)]));
+    for (const [idx, rec] of resultsByIdx) {
+      const expected = expectedByIdx.get(idx);
+      if (!expected || rec?.abi !== expected || rec.idx !== idx) {
+        throw new Error(`Native result ABI protocol mismatch for idx ${idx}: expected abi '${expected ?? '(unexpected idx)'}', got '${rec?.abi ?? '(missing)'}'`);
+      }
+    }
+    for (const idx of expectedByIdx.keys()) {
+      if (!resultsByIdx.has(idx)) throw new Error(`Native result ABI protocol mismatch: missing idx ${idx}`);
+    }
+  }
+  // Legacy mode: older runners echo no ABI, but an explicit nonempty echo
+  // other than AAPCS64 means the result came from a Darwin/Swift run and must
+  // not be counted as legacy-aapcs64 (PR #10016 review thread 4838360729).
+  if (resolvedAbiMode === ABI_MODE_LEGACY_AAPCS64) {
+    for (const [idx, rec] of resultsByIdx) {
+      const echo = rec?.abi;
+      if (echo === undefined || echo === null || (typeof echo === 'string' && echo.trim() === '')) continue;
+      if (typeof echo !== 'string') {
+        throw new Error(`Native result ABI protocol mismatch for idx ${idx}: legacy-aapcs64 mode got non-string abi (${typeof echo})`);
+      }
+      let normalized;
+      try {
+        normalized = normalizeAbiName(echo);
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('Unsupported ABI mode:')) {
+          normalized = null;
+        } else {
+          throw err;
+        }
+      }
+      if (normalized !== 'aapcs64') {
+        throw new Error(`Native result ABI protocol mismatch for idx ${idx}: legacy-aapcs64 mode got abi '${String(echo)}'`);
+      }
+    }
   }
 
   const overallAcc = createAccumulator();
   const stratumAccs = new Map();
   const clangJobs = [];
   const functionMetrics = {};
+  const abiCounts = {};
   const functionEvidence = includeFunctionEvidence ? new Map() : null;
   const functionOutputs = functionOutputPath ? Object.create(null) : null;
   if(functionEvidence && resultsByIdx.size!==fns.length)throw Error('incomplete native function evidence');
@@ -842,6 +1064,8 @@ export async function measureCorpus({
   for (let i = 0; i < fns.length; i++) {
     const fn = fns[i];
     const idx = fn.idx ?? i;
+    const fnAbi = resolveFunctionAbi(fn, resolvedAbiMode);
+    abiCounts[fnAbi] = (abiCounts[fnAbi] || 0) + 1;
     const stratum = fn.stratum || 'unknown';
     if (!stratumAccs.has(stratum)) stratumAccs.set(stratum, createAccumulator());
     const sAcc = stratumAccs.get(stratum);
@@ -930,6 +1154,13 @@ export async function measureCorpus({
   return {
     schemaVersion: 1,
     measurementVersion: CORPUS_MEASUREMENT_VERSION,
+    abiMode: resolvedAbiMode,
+    abiCounts,
+    ...(resolvedAbiMode === ABI_MODE_CORPUS_ACCURATE ? {
+      abiPlanSha256: crypto.createHash('sha256')
+        .update(JSON.stringify(fns.map((fn, i) => [fn.idx ?? i, resolveFunctionAbi(fn, resolvedAbiMode)])))
+        .digest('hex'),
+    } : {}),
     ...(toolchainContract ? {toolchainContract} : {}),
     commitSha,
     corpusVersion: loadedCorpus.version || 'v1',
@@ -1061,6 +1292,30 @@ export function compareCorpusReports(current, baseline, { requireFunctionEvidenc
       baseline: baseline?.measurementVersion ?? null,
       current: current?.measurementVersion ?? null,
       reason: 'different metric extraction contracts; remeasure the baseline',
+    });
+  }
+
+  const curAbiMode = current?.abiMode ?? ABI_MODE_LEGACY_AAPCS64;
+  const baseAbiMode = baseline?.abiMode ?? ABI_MODE_LEGACY_AAPCS64;
+  if (curAbiMode !== baseAbiMode) {
+    regressions.push({
+      metric: 'abiMode',
+      baseline: baseAbiMode,
+      current: curAbiMode,
+      reason: 'different ABI measurement modes; remeasure the baseline with matching --abi-mode',
+    });
+  }
+
+  // The same pinned corpus can have different effective ABI mappings.
+  // Do not compare an older corpus-accurate report without the mapping
+  // identity, or a report measured against a different assignment.
+  if (curAbiMode === ABI_MODE_CORPUS_ACCURATE && baseAbiMode === ABI_MODE_CORPUS_ACCURATE &&
+      (!current?.abiPlanSha256 || current.abiPlanSha256 !== baseline?.abiPlanSha256)) {
+    regressions.push({
+      metric: 'abiPlanSha256',
+      baseline: baseline?.abiPlanSha256 ?? null,
+      current: current?.abiPlanSha256 ?? null,
+      reason: 'different or missing effective ABI assignment; remeasure both sides',
     });
   }
 
@@ -1305,9 +1560,19 @@ function writeJsonAtomic(filePath, obj) {
   fs.renameSync(tmp, filePath);
 }
 
-function parseCliArgs(argv) {
+function requireCliValue(flag, value) {
+  if (typeof value !== 'string' || value.trim().length === 0 || value.startsWith('-')) {
+    throw new Error(`Missing or invalid value for ${flag}`);
+  }
+  return value;
+}
+
+export function parseCliArgs(argv) {
   const opts = {
     runClang: false,
+    clangBin: 'clang',
+    clangBinExplicit: false,
+    abiMode: ABI_MODE_LEGACY_AAPCS64,
     corpusPath: null,
     nativeBin: null,
     outPath: null,
@@ -1323,12 +1588,33 @@ function parseCliArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--function-evidence') opts.includeFunctionEvidence = true;
+    if (a === '--clang') {
+      opts.runClang = true;
+      if (i + 1 < argv.length && argv[i + 1] && !argv[i + 1].startsWith('-')) {
+        opts.clangBin = argv[++i];
+        opts.clangBinExplicit = true;
+      }
+    } else if (a.startsWith('--clang=')) {
+      opts.runClang = true;
+      opts.clangBin = requireCliValue('--clang', a.slice('--clang='.length));
+      opts.clangBinExplicit = true;
+    } else if (a === '--clang-bin') {
+      opts.runClang = true;
+      opts.clangBin = requireCliValue('--clang-bin', argv[++i]);
+      opts.clangBinExplicit = true;
+    } else if (a.startsWith('--clang-bin=')) {
+      opts.runClang = true;
+      opts.clangBin = requireCliValue('--clang-bin', a.slice('--clang-bin='.length));
+      opts.clangBinExplicit = true;
+    } else if (a === '--abi-mode') {
+      opts.abiMode = validateAbiMode(requireCliValue('--abi-mode', argv[++i]));
+    } else if (a.startsWith('--abi-mode=')) {
+      opts.abiMode = validateAbiMode(requireCliValue('--abi-mode', a.slice('--abi-mode='.length)));
+    } else if (a === '--function-evidence') opts.includeFunctionEvidence = true;
     else if (a === '--function-output') {
       opts.includeFunctionEvidence = true;
       opts.functionOutputPath = path.resolve(argv[++i]);
     }
-    else if (a === '--clang') opts.runClang = true;
     else if (a === '--no-clang') opts.noClang = true;
     else if (a === '--corpus') opts.corpusPath = path.resolve(argv[++i]);
     else if (a === '--native-bin') opts.nativeBin = path.resolve(argv[++i]);
@@ -1346,8 +1632,8 @@ function parseCliArgs(argv) {
 }
 
 // CC is the generic C compiler used by builds, not the syntax oracle.
-export function selectQualityClang(env = process.env) {
-  const clang = env.HEX_QUALITY_CLANG || 'clang';
+export function selectQualityClang(env = process.env, explicit = undefined) {
+  const clang = explicit ?? (env.HEX_QUALITY_CLANG || 'clang');
   const probe = spawnSync(clang, ['--version'], {encoding:'utf8',timeout:10000});
   if (probe.error || probe.status !== 0 || !/\bclang version\s+\d+/i.test(probe.stdout || '')) {
     throw new Error('G-RECOMPILE requires a Clang syntax oracle: ' + clang);
@@ -1369,8 +1655,12 @@ if (isMain) {
       corpusPath: opts.corpusPath,
       nativeBin: opts.nativeBin,
       runClang: !opts.noClang,
-      clangBin: opts.noClang ? 'clang' : selectQualityClang(),
+      // An explicit --clang <bin> / --clang-bin wins; otherwise the
+      // syntax oracle is selected and probed as on main.
+      clangBin: opts.noClang ? 'clang' :
+        selectQualityClang(process.env, opts.clangBinExplicit ? opts.clangBin : undefined),
       cxx: process.env.CXX || 'clang++',
+      abiMode: opts.abiMode,
       concurrency: opts.concurrency,
       chunkSize: opts.chunkSize,
       chunkTimeoutMs: opts.chunkTimeoutMs,
@@ -1397,7 +1687,7 @@ if (isMain) {
       console.log(JSON.stringify(report, null, 2));
     }
   } else {
-    const res = measureGoldenManifest({ runClang: opts.runClang });
+    const res = measureGoldenManifest({ runClang: opts.runClang, clangBin: opts.clangBin });
     console.log(JSON.stringify({
       ok: res.ok,
       count: res.count,

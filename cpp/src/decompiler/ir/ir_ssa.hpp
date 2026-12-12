@@ -150,9 +150,13 @@ struct SsaBuildOptions {
   static constexpr uint32_t kCallArgRootVecShift = 32u;
   struct SsaCallArgRootInfo {
     bool proto_known = false;
+    bool ret_proto_known = false;
     bool is_variadic = false;
     uint64_t reg_mask = 0ULL;
     uint64_t ret_reg_mask = 0ULL;
+    uint8_t ret_fp_bits = 0u;
+    bool ret_is_void = false;
+    bool proto_inferred = false; // An inferred mask is not authoritative.
   };
   using SsaCallArgRootFn = uint64_t (*)(void* user, uint32_t call_inst_id, uint64_t target);
   using SsaCallArgRootInfoFn = bool (*)(void* user, uint32_t call_inst_id, uint64_t target,
@@ -164,6 +168,17 @@ struct SsaBuildOptions {
   // GP (x0..x7) and FP (v0..v7) arguments alive across DCE and attach them
   // to SsaFunction::call_args[].
   bool preserve_unprototyped_call_args = false;
+  // Authoritative return-bank declaration from user metadata, if any.
+  // VOID suppresses local X0/V0 return roots. A scalar declaration can
+  // constrain local return-bank inference but does not prove an opaque
+  // callee's return ABI; downstream mismatch validation remains mandatory.
+  enum class ExplicitRetBank : uint8_t {
+    NONE = 0,
+    VOID = 1,
+    GP = 2,
+    FP = 3,
+  };
+  ExplicitRetBank explicit_ret_bank = ExplicitRetBank::NONE;
 };
 
 // Register state reaching a call, captured immediately before each OP_CALL / OP_ICALL
@@ -248,6 +263,10 @@ struct SsaFunction {
   // True when some reachable RET leaves a value computed in this function in v0.
   // Return inference may still pick an integer return; callers use this to fail closed.
   bool ret_v0_computed = false;
+  // Return ABI is not uniquely established: GP/FP evidence may conflict,
+  // including across PHI/RET joins, opaque calls, Swift tuples and local HFAs.
+  // Consumers must distinguish best-effort output from proven return semantics.
+  bool ret_abi_ambiguous = false;
   uint32_t live_inst_count = 0u;
 
   // Pre-call register snapshots (one per emitted OP_CALL / OP_ICALL, dominator-walk order).
@@ -260,6 +279,7 @@ struct SsaFunction {
   SsaBuildOptions::SsaCallArgRootInfoFn call_arg_roots_v2 = nullptr;
   void* call_arg_roots_user = nullptr;
   bool preserve_unprototyped_call_args = false;
+  bool is_swift_abi = false;
 
   bool dominates(int32_t d, int32_t n) const {
     if (d < 0 || n < 0) return false;
@@ -276,6 +296,11 @@ struct SsaFunction {
 // (x0..x30, sp, flags, v0..v31, mem_token) using dynamic allocations from `arena`.
 // Irreducible CFGs are accepted (sets out->irreducible_cfg = true).
 bool is_known_noreturn_symbol(const char* sym, uint32_t len = 0u);
+
+// False only when the decoded instruction provably leaves X<reg> (and its W
+// alias) unchanged; reg 31 (SP/XZR) always yields false. Backward
+// reaching-definition scans over decoded words use this predicate.
+bool dec_insn_may_write_gp_reg(const DecInsn& d, uint8_t reg);
 
 HexStatus build_arm64_ssa(
     hex::Arena& arena,

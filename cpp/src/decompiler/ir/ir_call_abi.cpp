@@ -164,6 +164,7 @@ void materialize_call_abi(
   out.ret.is_signed = (proto.ret.is_signed == hex::abi::TriBool::TRUE_VAL);
   out.ret.elem_count = classified_ret.members;
   out.ret.elem_bits = classified_ret.element_bits;
+  out.ret.partial = classified_ret.partial || classified_ret.unsupported;
 
   for (uint8_t i = 0u; i < classified_ret.reg_count && i < hex::abi::kMaxClassifierPieces; ++i) {
     out.ret.regs[i] = classified_ret.regs[i];

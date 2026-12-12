@@ -360,13 +360,17 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
       if (c.homogeneous) fp = 8;
     } else {
       const regsNeeded = Math.max(1, Math.ceil(c.bits / 64));
-      if (!forceStack && c.alignmentBytes >= 16 && (gp & 1) !== 0) gp += 1;
+      // Apple Darwin ARM64 ABI does not round NGRN up to an even register for 16B alignment.
       // A padded aggregate needs a physical lane proof that differs from its
       // logical bit width.  Do not publish an invented register split until a
       // dedicated register-padding representation exists; the stack path
       // below carries the complete canonical extent exactly.
+      // A composite occupies its physical size rounded to 8 bytes: a padded
+      // aggregate that cannot fit the remaining GP registers goes to the
+      // stack (PR #10016 review thread 4838360524).
+      const physRegs = c.aggregate ? Math.max(regsNeeded, Math.ceil((c.aggregateBytes ?? 0) / 8)) : regsNeeded;
       if (c.aggregate && c.aggregateBytes > Math.ceil(c.bits / 8)
-        && gp + regsNeeded <= 8 && !forceStack) {
+        && gp + physRegs <= 8 && !forceStack) {
         aggregatePartial = true;
         allocationUncertain = true;
         arguments_.push({ index, location:'unknown', abiClass:'aggregate-padding-register-layout-unproven',
@@ -374,7 +378,10 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
           reason:'aggregate-physical-padding-register-layout-not-represented' });
         continue;
       }
-      if (gp + regsNeeded <= 8 && !forceStack) {
+      // Keep physRegs in the fit check: a padded aggregate that cannot fit
+      // physically must spill, even when its logical regsNeeded would fit.
+      // The guard above handles padded aggregates that do fit physically.
+      if (gp + physRegs <= 8 && !forceStack) {
         const regs = [];
         for (let n = 0; n < regsNeeded; n++) {
           const reg = `x${gp++}`;
@@ -558,8 +565,8 @@ function classifyDarwinArm64FunctionReturn(opts = {}) {
 
 export const DARWIN_ARM64_ABI = new ABIPlugin({
   id:'darwin-arm64',
-  semanticVersion:'1',
-  semanticIdentity:'darwin-arm64@1',
+  semanticVersion:'2',
+  semanticIdentity:'darwin-arm64@2',
   architectureId:'arm64',
   platformPredicate:({ platform }) => DARWIN_PLATFORMS.has(String(platform || '').toLowerCase()),
   callingConventions:()=>Object.freeze(['darwin-arm64','apple-arm64','aapcs64']),
@@ -894,8 +901,8 @@ const DARWIN_SWIFT_CALLEE_SAVED = Object.freeze(DARWIN_CALLEE_SAVED.filter((reg)
 
 export const DARWIN_SWIFT_ARM64_ABI = new ABIPlugin({
   id:'darwin-swift-arm64',
-  semanticVersion:'1',
-  semanticIdentity:'darwin-swift-arm64@1',
+  semanticVersion:'2',
+  semanticIdentity:'darwin-swift-arm64@2',
   architectureId:'arm64',
   platformPredicate:({ platform }) => DARWIN_PLATFORMS.has(String(platform || '').toLowerCase()),
   callingConventions:()=>SWIFT_CALLING_CONVENTIONS,

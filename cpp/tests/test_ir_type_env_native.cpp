@@ -343,6 +343,34 @@ void test_type_lattice_and_c_parsing(void) {
   const IrType t_u64 = parse_c_type("unsigned __int64");
   assert(t_u64.kind == TypeKind::UINT_N && t_u64.bit_width == 64u);
 
+  const char* const signed_long_spellings[] = {"long int", "signed long int", "long long int",
+      "signed long long int", "const long int", "long int const"};
+  for (const char* spelling : signed_long_spellings) {
+    const IrType t = parse_c_type(spelling);
+    assert(t.kind == TypeKind::INT_N && t.bit_width == 64u);
+  }
+  const char* const unsigned_long_spellings[] = {"unsigned long int", "unsigned long long int"};
+  for (const char* spelling : unsigned_long_spellings) {
+    const IrType t = parse_c_type(spelling);
+    assert(t.kind == TypeKind::UINT_N && t.bit_width == 64u);
+  }
+  assert(parse_c_type("long int_alias").is_unknown());
+  // Every keyword order of the standard integer types resolves; invalid
+  // combinations stay unknown rather than guessing a width.
+  struct KwCase { const char* s; TypeKind k; uint16_t bits; };
+  const KwCase kw_cases[] = {
+      {"long unsigned int", TypeKind::UINT_N, 64u}, {"int long", TypeKind::INT_N, 64u},
+      {"short int", TypeKind::INT_N, 16u}, {"unsigned short int", TypeKind::UINT_N, 16u},
+      {"short unsigned", TypeKind::UINT_N, 16u}, {"long  long", TypeKind::INT_N, 64u},
+      {"char unsigned", TypeKind::UINT_N, 8u}, {"int signed", TypeKind::INT_N, 32u}};
+  for (const KwCase& c : kw_cases) {
+    const IrType t = parse_c_type(c.s);
+    assert(t.kind == c.k && t.bit_width == c.bits);
+  }
+  const char* const invalid_kw[] = {"long long long", "short long", "signed unsigned",
+      "char int", "int int", "long Foo"};
+  for (const char* s : invalid_kw) assert(parse_c_type(s).is_unknown());
+
   const IrType t_ptr2 = parse_c_type("const char **");
   assert(t_ptr2.kind == TypeKind::PTR && t_ptr2.ptr_depth == 2u && t_ptr2.is_const == 1u);
 
@@ -351,6 +379,47 @@ void test_type_lattice_and_c_parsing(void) {
 
   const IrType t_f64 = parse_c_type("double");
   assert(t_f64.kind == TypeKind::DOUBLE && t_f64.bit_width == 64u);
+  const IrType ld128 = parse_c_type("long double", 11u, 128u);
+  assert(ld128.kind == TypeKind::DOUBLE && ld128.bit_width == 128u);
+  const IrType ld64 = parse_c_type("long double", 11u, 64u);
+  assert(ld64.kind == TypeKind::DOUBLE && ld64.bit_width == 64u);
+  assert(parse_c_type("long double", 11u, 0u).is_unknown());
+  const char* variants[] = {"double long", "long const double", "double volatile long",
+                            "long\tconst\tdouble", "const double long volatile"};
+  for (const char* spelling : variants) {
+    const IrType darwin = parse_c_type(spelling, slen(spelling), 64u);
+    const IrType aapcs = parse_c_type(spelling, slen(spelling), 128u);
+    assert(darwin.kind == TypeKind::DOUBLE && darwin.bit_width == 64u);
+    assert(aapcs.kind == TypeKind::DOUBLE && aapcs.bit_width == 128u);
+    assert(parse_c_type(spelling, slen(spelling), 0u).is_unknown());
+  }
+  assert(parse_c_type("long double double", 18u, 64u).is_unknown());
+  assert(parse_c_type("double long long", 16u, 64u).is_unknown());
+  const IrType qualified = parse_c_type("double const volatile");
+  assert(qualified.kind == TypeKind::DOUBLE && qualified.bit_width == 64u);
+  const IrType d_const = parse_c_type("double const");
+  assert(d_const.kind == TypeKind::DOUBLE && d_const.bit_width == 64u);
+  const IrType c_double = parse_c_type("const double");
+  assert(c_double.kind == TypeKind::DOUBLE && c_double.bit_width == 64u);
+  const IrType tab_double = parse_c_type("const\tdouble");
+  assert(tab_double.kind == TypeKind::DOUBLE && tab_double.bit_width == 64u);
+  const IrType mixed_qualifiers = parse_c_type("volatile\tconst\tfloat");
+  assert(mixed_qualifiers.kind == TypeKind::FLOAT && mixed_qualifiers.bit_width == 32u);
+  assert(parse_c_type("constdouble").is_unknown());
+  const IrType f_const = parse_c_type("float const");
+  assert(f_const.kind == TypeKind::FLOAT && f_const.bit_width == 32u);
+  const IrType c_float = parse_c_type("const float");
+  assert(c_float.kind == TypeKind::FLOAT && c_float.bit_width == 32u);
+  const IrType ld_const64 = parse_c_type("long double const", 17u, 64u);
+  assert(ld_const64.kind == TypeKind::DOUBLE && ld_const64.bit_width == 64u);
+  const IrType ld_const128 = parse_c_type("long double const", 17u, 128u);
+  assert(ld_const128.kind == TypeKind::DOUBLE && ld_const128.bit_width == 128u);
+  const IrType i64_const = parse_c_type("int64_t const");
+  assert(i64_const.kind == TypeKind::INT_N && i64_const.bit_width == 64u);
+  const IrType d_const_ptr = parse_c_type("double const*");
+  assert(d_const_ptr.kind == TypeKind::PTR && d_const_ptr.ptr_depth == 1u);
+  assert(parse_c_type("doubleconst").is_unknown());
+  assert(parse_c_type("unknown_opaque_ident const").is_unknown());
 
   const IrType t_vec = parse_c_type("float32x4_t");
   assert(t_vec.kind == TypeKind::VEC && t_vec.bit_width == 128u);
@@ -457,6 +526,25 @@ void test_determinism(void) {
 
 }  // namespace
 
+
+static void test_parse_c_type_multiword_integers() {
+  assert(parse_c_type("long int").equals(IrType::int_n(64u)));
+  assert(parse_c_type("signed long").equals(IrType::int_n(64u)));
+  assert(parse_c_type("signed long int").equals(IrType::int_n(64u)));
+  assert(parse_c_type("long long int").equals(IrType::int_n(64u)));
+  assert(parse_c_type("signed long long").equals(IrType::int_n(64u)));
+  assert(parse_c_type("signed long long int").equals(IrType::int_n(64u)));
+  assert(parse_c_type("unsigned long int").equals(IrType::uint_n(64u)));
+  assert(parse_c_type("long unsigned int").equals(IrType::uint_n(64u)));
+  assert(parse_c_type("unsigned long long int").equals(IrType::uint_n(64u)));
+  assert(parse_c_type("long long unsigned int").equals(IrType::uint_n(64u)));
+  assert(parse_c_type("short int").equals(IrType::int_n(16u)));
+  assert(parse_c_type("signed short int").equals(IrType::int_n(16u)));
+  assert(parse_c_type("unsigned short int").equals(IrType::uint_n(16u)));
+  assert(parse_c_type("signed int").equals(IrType::int_n(32u)));
+  assert(parse_c_type("CGFloat").is_unknown());
+}
+
 int main(void) {
   test_unmounted_til_degradation();
   test_mounted_til_internal_api();
@@ -464,6 +552,7 @@ int main(void) {
   test_type_lattice_and_c_parsing();
   test_reserved_keyword_and_collision_suffix();
   test_determinism();
+  test_parse_c_type_multiword_integers();
   printf("test_ir_type_env_native: ALL PASS\n");
   return 0;
 }

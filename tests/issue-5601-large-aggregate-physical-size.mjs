@@ -48,3 +48,38 @@ test('#5601 Darwin keeps an anonymous large aggregate on the compact stack', () 
   assert.equal(argument.pointer, true);
   assert.equal(argument.variadicAnonymous, true);
 });
+
+// PR #10016 review thread 4838360524: a 16-byte aggregate with 8 bytes of
+// trailing padding physically needs two GP registers. After seven x
+// arguments it goes to the stack at offset 0 (Darwin does not round NGRN);
+// with two registers left its padded register layout stays unknown.
+const padded16 = {
+  type:'struct Padded16',
+  aggregate:true,
+  bits:64,
+  alignment:16,
+  layout:{
+    bits:64,
+    bytes:16,
+    members:[{ type:'uint64_t', bits:64, bytes:8, byteOffset:0 }],
+    padding:[{ bytes:8, byteOffset:8 }],
+  },
+};
+const u64 = { type:'uint64_t', bits:64 };
+
+test('#5601 Darwin padded aggregate that cannot fit x7 goes to the stack', () => {
+  const args = [...Array(7).fill(u64), padded16, { type:'int64_t', bits:64, signed:true }];
+  const result = classifyDarwinArm64Arguments({ callPrototype:{ args } });
+  const argument = result.arguments[7];
+  assert.equal(argument.location, 'stack');
+  assert.equal(argument.offset, 0);
+  assert.equal(result.arguments[8].location, 'stack');
+  assert.equal(result.arguments[8].offset, 16);
+});
+
+test('#5601 Darwin padded aggregate that fits stays unknown', () => {
+  const args = [...Array(6).fill(u64), padded16];
+  const result = classifyDarwinArm64Arguments({ callPrototype:{ args } });
+  assert.equal(result.arguments[6].location, 'unknown');
+  assert.equal(result.arguments[6].abiClass, 'aggregate-padding-register-layout-unproven');
+});

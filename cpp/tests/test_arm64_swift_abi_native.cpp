@@ -5,7 +5,10 @@
 #include <string>
 
 #include "engine_runtime.hpp"
+#include "decompiler/decomp_session.hpp"
+#include "decompiler/known_call_sigs_table.hpp"
 #include "decompiler/passes/arm64_ir_pipeline.hpp"
+#include "decompiler/user_context.hpp"
 
 namespace {
 
@@ -315,34 +318,63 @@ void test_ir_pipeline_swift_bl_and_frame_vectors() {
     assert(!contains(txt, len, "swift_async"));
   }
 
-  // 2. Stripped throw pattern vectors (`mov x21, xzr; bl; cbnz x21` and `movz x21, #0; bl; cbnz x21`)
+  // 2. Stripped throw patterns: both forms join a concrete X0 write with
+  // an opaque return on the other path. The caller's stripped frame cannot
+  // identify the opaque call's return bank; a callee prototype can.
   const uint32_t stripped_throw_xzr[] = {
       0xA9BF7BFDu, 0x910003FDu, 0xAA1F03F5u, 0x94000010u,
       0xB5000055u, 0xD2800020u, 0xA8C17BFDu, 0xD65F03C0u,
   };
-  {
-    emit_arena.reset();
-    scratch_arena.reset();
-    assert(hex::decompiler::passes::try_emit_arm64_ir_pipeline(
-               stripped_throw_xzr, 8u, 0x100006100ULL, nullptr, 0u,
-               HEX_EMIT_FLAG_NONE, emit_arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
-    assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "sub_100006100("));
-  }
-
   const uint32_t stripped_throw_movz[] = {
       0xA9BF7BFDu, 0x910003FDu, 0xD2800015u, 0x94000010u,
       0xB5000055u, 0xD2800020u, 0xA8C17BFDu, 0xD65F03C0u,
   };
-  {
+  // expected_callee: the BL target (base + 0x4c) must still be called in the
+  // emitted body, not only the wrapper named (PR #10016 review thread
+  // 4838360696).
+  const auto check_stripped_throw = [&](const uint32_t (&words)[8], uint64_t base,
+                                        const char* expected_name, const char* expected_callee) {
     emit_arena.reset();
     scratch_arena.reset();
-    assert(hex::decompiler::passes::try_emit_arm64_ir_pipeline(
-               stripped_throw_movz, 8u, 0x100006140ULL, nullptr, 0u,
-               HEX_EMIT_FLAG_NONE, emit_arena, &txt, &len, &lm, &lm_cnt) == HEX_OK);
-    assert_parens_balanced(txt, len);
-    assert(contains(txt, len, "sub_100006140("));
-  }
+    // IDA-style practical coverage: emits best-effort C while recording loss_flags and preserving the call.
+    hex::decompiler::DecompSession display_session{};
+    display_session.emit = &emit_arena;
+    display_session.scratch = &scratch_arena;
+    display_session.emit_flags = HEX_EMIT_FLAG_NONE;
+    const HexStatus opaque_display = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        display_session, words, 8u, base, nullptr, 0u);
+    assert(opaque_display == HEX_OK);
+    assert(display_session.result.text != nullptr && display_session.result.text_len > 0u);
+    assert_parens_balanced(display_session.result.text, display_session.result.text_len);
+    assert(contains(display_session.result.text, display_session.result.text_len, expected_name));
+    assert(contains(display_session.result.text, display_session.result.text_len, expected_callee + 2u));
+    assert((display_session.result.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+
+    emit_arena.reset();
+    scratch_arena.reset();
+    hex::decompiler::UserDecompileContext context{};
+    context.reset();
+    // The BL is at word 3 and its immediate is +16 instructions.
+    const HexStatus registered = context.add_call_proto(
+        base + (3u + 16u) * 4u, 0u, hex_known_sigs::RET_LONG, 0u, nullptr, 0u);
+    assert(registered == HEX_OK);
+    hex::decompiler::DecompSession session{};
+    session.emit = &emit_arena;
+    session.scratch = &scratch_arena;
+    session.uctx = &context;
+    const HexStatus proven = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
+        session, words, 8u, base, nullptr, 0u);
+    assert(proven == HEX_OK);
+    assert_parens_balanced(session.result.text, session.result.text_len);
+    assert(contains(session.result.text, session.result.text_len, expected_name));
+    if (!contains(session.result.text, session.result.text_len, expected_callee)) {
+      std::fprintf(stderr, "[FAIL] stripped throw: missing call %s in:\n%.*s\n", expected_callee,
+                   static_cast<int>(session.result.text_len), session.result.text);
+      std::abort();
+    }
+  };
+  check_stripped_throw(stripped_throw_xzr, 0x100006100ULL, "sub_100006100(", "= sub_10000614C(");
+  check_stripped_throw(stripped_throw_movz, 0x100006140ULL, "sub_100006140(", "= sub_10000618C(");
 
   // 3. Swift async method with `bl` reading x22 -> `swift_async`.
   const uint32_t swift_bl_async[] = {

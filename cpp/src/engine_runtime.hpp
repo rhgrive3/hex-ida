@@ -67,6 +67,20 @@ void* hex_engine_scratch_alloc(uint32_t bytes);
 HEX_WASM_EXPORT("hex_engine_scratch_reset")
 void hex_engine_scratch_reset(void);
 
+// Sets the active ARM64 ABI profile on the process-global default decompile session:
+//   0 = AAPCS64 (default), 1 = DARWIN_ARM64, 2 = DARWIN_SWIFT_ARM64.
+// Contract:
+//   - Single-threaded only (mutates process-global session state; not thread-safe).
+//   - Persists across subsequent hex_engine_decompile_arm64 / ir_v2_probe calls until
+//     explicitly reset via hex_engine_decompile_set_abi_profile(0), hex_engine_init(),
+//     or hex::runtime::bind_external_arenas(). Callers/tests switching away from 0 must
+//     reset back to 0 to avoid leaking ABI state across calls.
+HEX_WASM_EXPORT("hex_engine_decompile_set_abi_profile")
+HexStatus hex_engine_decompile_set_abi_profile(uint32_t target_kind);
+
+HEX_WASM_EXPORT("hex_engine_decompile_get_abi_profile")
+uint32_t hex_engine_decompile_get_abi_profile(void);
+
 HEX_WASM_EXPORT("hex_engine_decompile_arm64")
 HexStatus hex_engine_decompile_arm64(
     const uint32_t* words,
