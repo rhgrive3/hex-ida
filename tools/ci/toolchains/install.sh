@@ -10,8 +10,16 @@ for package in "${packages[@]}"; do
   [[ "$package" =~ ^[a-z0-9][a-z0-9+.-]*=[A-Za-z0-9.+:~_-]+$ ]]
 done
 source "$(dirname "$0")/snapshot-apt.sh"
-configure_snapshot "$snapshot" /tmp/hex-apt-ca.pem
-apt_install_retry "${packages[@]}"
+# Docker's CLI flattens the RUN exit status. Emit a stage-specific marker
+# only when the currently failed APT operation returns its typed code.
+snapshot_stage() {
+  local rc=0
+  "$@" || rc=$?
+  if (( rc == 75 )); then echo 'HEX_SNAPSHOT_RETRYABLE' >&2; fi
+  return "$rc"
+}
+snapshot_stage configure_snapshot "$snapshot" /tmp/hex-apt-ca.pem
+snapshot_stage install_snapshot_packages "$snapshot" /var/cache/apt/archives "${packages[@]}"
 installed_inventory > /hex-toolchain-packages.lock
 printf '%s  %s\n' "$closure" /hex-toolchain-packages.lock | sha256sum -c -
 ln -sf /usr/bin/clang-18 /usr/local/bin/clang
