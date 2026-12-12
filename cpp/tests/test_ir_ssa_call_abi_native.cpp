@@ -6129,14 +6129,17 @@ static void test_pr_agiz_512_slots_calls_reloads_perf_and_soundness() {
       CHECK(!table.sites[c].unprototyped_stack_args_unknown);
     }
     CHECK(work.fallback_queries == 0u);
-    CHECK(work.reload_candidates == 0u);
+    // Count actual frame-record candidates; the removed reload heuristic
+    // has no meaningful counter. Each call examines at most the two frame stores.
+    CHECK(work.frame_record_candidates >= kCalls);
+    CHECK(work.frame_record_candidates <= static_cast<uint64_t>(kCalls) * 2u);
     CHECK(work.reach_walk_nodes <= static_cast<uint64_t>(kCalls) * 4u);
     CHECK(work.incoming_nodes <= static_cast<uint64_t>(kCalls) * fn.num_insts);
-    std::printf("  [work] queries=%llu walk=%llu incoming=%llu reload=%llu killers=%llu\n",
+    std::printf("  [work] queries=%llu walk=%llu incoming=%llu frame_records=%llu killers=%llu\n",
                 static_cast<unsigned long long>(work.reach_queries),
                 static_cast<unsigned long long>(work.reach_walk_nodes),
                 static_cast<unsigned long long>(work.incoming_nodes),
-                static_cast<unsigned long long>(work.reload_candidates),
+                static_cast<unsigned long long>(work.frame_record_candidates),
                 static_cast<unsigned long long>(work.killer_candidates));
   }
 
