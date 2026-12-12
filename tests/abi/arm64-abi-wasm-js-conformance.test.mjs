@@ -526,9 +526,34 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       input, opts:{returnType:'int64_t', returnBits:64, ...opts}};
     const expected = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, vector);
     const actual = executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', vector);
-    assert.deepEqual(expected.regs, ['x0']);
+    assert.equal(expected.reg, 'x0');
+    assert.equal(expected.regs, undefined);
     assert.equal(expected.swiftErrorReg, throwsError ? 'x21' : undefined);
     assert.deepEqual(actual, expected);
+  }
+  const scalarReturn = {returnType:'int64_t', returnBits:64};
+  for (const [input, opts, throwsError] of [
+    [{functionPrototype:{...scalarReturn,swiftThrows:false,throws:true}}, {}, true],
+    [{functionPrototype:{...scalarReturn,swiftThrows:true},swiftThrows:false}, {}, true],
+    [{functionPrototype:{...scalarReturn,throws:false},throws:true}, {}, true],
+    [{functionPrototype:{...scalarReturn,throws:false},throws:false}, {throws:true}, false],
+    [{functionPrototype:{...scalarReturn,swiftThrows:false}}, {throws:true}, true],
+  ]) {
+    const vector = {id:'swift-throws-prototype-merge',operation:'classifyFunctionReturn',input,opts};
+    const expected = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, vector);
+    assert.equal(expected.reg, 'x0');
+    assert.equal(expected.swiftErrorReg, throwsError ? 'x21' : undefined);
+    assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', vector), expected);
+  }
+  for (const [prototype, opts] of [
+    [{...scalarReturn,swiftThrows:false,throws:true}, {}],
+    [{...scalarReturn,swiftThrows:false}, {throws:true}],
+  ]) {
+    const vector = {id:'swift-call-throws-alias', operation:'classifyCallReturn', input:{callPrototype:prototype},opts};
+    const expected = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, vector);
+    assert.equal(expected.reg, 'x0');
+    assert.equal(expected.swiftErrorReg, 'x21');
+    assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', vector), expected);
   }
   const maskedAlias = {id:'swift-aggregate-alias-input-false', operation:'classifyFunctionReturn',
     input:{isAggregate:false}, opts:{returnType:'Complex',returnBits:192,isAggregate:true}};

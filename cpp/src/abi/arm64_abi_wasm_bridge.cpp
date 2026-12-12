@@ -1647,6 +1647,17 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
 
   w.ch('{');
   bool f = true;
+  // #10047: the native classifier records Swift's independent error result;
+  // preserve it in every non-void supported return JSON shape.
+  // Regression: arm64-abi-wasm-js-conformance.test.mjs.
+  const auto finish = [&]() {
+    if (r.swift_throws && !r.unsupported) {
+      w.kv_bool("swiftThrows", true, f);
+      w.kv_key("swiftErrorReg", f);
+      w.reg_str(RegRef{RegBank::GP, r.swift_error_reg});
+    }
+    w.ch('}');
+  };
 
   if (r.indirect) {
     w.kv_null("reg", f);
@@ -1659,7 +1670,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
     w.kv_str("abiClass", "indirect-result", f);
     w.kv_u32("pointerBits", r.pointer_bits > 0u ? r.pointer_bits : 64u, f);
     w.kv_str("hiddenResultPointer", "x8", f);
-    w.ch('}');
+    finish();
     return;
   }
 
@@ -1676,7 +1687,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
     w.kv_bool("exact", false, f);
     w.kv_str("certainty", "unknown", f);
     w.kv_str("reason", r.reason ? r.reason : "", f);
-    w.ch('}');
+    finish();
     return;
   }
 
@@ -1691,7 +1702,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
     if (r.aggregate) w.kv_bool("aggregate", true, f);
     w.kv_bool("partial", true, f);
     if (r.reason) w.kv_str("reason", r.reason, f);
-    w.ch('}');
+    finish();
     return;
   }
 
@@ -1729,7 +1740,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
     w.kv_u32("members", r.members, f);
     w.kv_u32("elementBits", r.element_bits, f);
     w.kv_bool("homogeneousLayoutProven", true, f);
-    w.ch('}');
+    finish();
     return;
   }
 
@@ -1770,7 +1781,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
       }
       w.ch(']');
     }
-    w.ch('}');
+    finish();
     return;
   }
 
@@ -1778,7 +1789,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
   w.kv_key("reg", f);
   w.reg_str(r.regs[0]);
   w.kv_u32("bits", r.bits, f);
-  w.ch('}');
+  finish();
 }
 
 // JSON already excludes JS accessors, providers and cyclic records. Match the
@@ -1958,6 +1969,13 @@ uint32_t hex_classify_arm64_abi_vector(
     }
     if (has_nontrivial_return_hint(opts) || has_nontrivial_return_hint(obj_get(opts, "returnAggregate"))) g_ws.proto.ret.non_trivial_for_calls = true;
     bool flag = false;
+    if (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+      const auto true_at = [&](int32_t obj, const char* key) {
+        return get_bool(obj, key, flag) && flag;
+      };
+      g_ws.proto.swift_throws = true_at(cp, "swiftThrows") || true_at(cp, "throws") ||
+                               true_at(opts, "swiftThrows") || true_at(opts, "throws");
+    }
     const bool suppress_swift =
         (get_bool(cp,"returnsValue",flag) && !flag) ||
         (get_bool(opts,"returnsValue",flag) && !flag) ||
@@ -2041,16 +2059,24 @@ uint32_t hex_classify_arm64_abi_vector(
       }
       g_ws.proto.ret = parse_type_desc(merged, true);
       apply_top_ret(merged, true);
-      // #10047: distinct aliases are independent boolean witnesses after
-      // the input-over-defaults merge. A false swiftThrows must not mask
-      // throws:true; a same-key false override still takes precedence.
-      // Regression: arm64-abi-wasm-js-conformance.test.mjs.
-      bool throws_hint = false;
-      g_ws.proto.swift_throws = (get_bool(merged, "swiftThrows", throws_hint) && throws_hint) ||
-                               (get_bool(merged, "throws", throws_hint) && throws_hint);
+
     } else {
       if (opts >= 0) apply_top_ret(opts, false);
       if (inp >= 0) apply_top_ret(inp, true);
+    }
+    if (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+      // #10047: each alias is an independent boolean witness; the selected
+      // prototype is independent of top-level input-over-defaults keys.
+      // Regression: arm64-abi-wasm-js-conformance.test.mjs.
+      bool value = false;
+      const auto true_at = [&](int32_t obj, const char* key) {
+        return get_bool(obj, key, value) && value;
+      };
+      const auto top_true = [&](const char* key) {
+        return true_at(obj_get(inp, key) >= 0 ? inp : opts, key);
+      };
+      g_ws.proto.swift_throws = true_at(fp, "swiftThrows") || true_at(fp, "throws") ||
+                               top_true("swiftThrows") || top_true("throws");
     }
     if (fp < 0) {
       g_ws.proto.ret.complex_return_member_metadata_present = false;
