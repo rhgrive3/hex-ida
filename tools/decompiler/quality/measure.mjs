@@ -710,6 +710,42 @@ function collectCppSources(dir, out = []) {
   return out;
 }
 
+// Exercise the actual newly linked executable, not the injected fake runner.
+// Historical external worktrees are measured with their original protocol.
+function verifyNativeRunnerProtocol(nativeBin) {
+  const run = (args, input) => spawnSync(nativeBin, args, {
+    input, encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024,
+    killSignal: 'SIGKILL',
+  });
+  const row = (idx, words, abi) =>
+    [idx, '0x1000', 'protocol_fixture', words, ...(abi === undefined ? [] : [abi])].join('\t') + '\n';
+  const good = run(['--default-abi', 'darwin'],
+    row(1, 'd65f03c0') + row(2, '0xD65F03C0', 'swift') + row(3, 'd65f03c0', 'aapcs64') + row(4, 'd65f03c0'));
+  if (good.error || good.status !== 0) throw Error('Native runner protocol smoke failed: ' + (good.stderr || good.error?.message));
+  const records = good.stdout.trim().split('\n').map(JSON.parse);
+  const expected = ['darwin', 'darwin_swift', 'aapcs64', 'darwin'];
+  if (records.length !== expected.length || records.some((r, i) =>
+    r.idx !== i + 1 || r.abi !== expected[i] || r.status !== 0 || !r.text)) {
+    throw Error('Native runner ABI protocol smoke produced unexpected records');
+  }
+  const equalsFlag = run(['--default-abi=swift'], row(5, 'd65f03c0'));
+  if (equalsFlag.error || equalsFlag.status !== 0 || JSON.parse(equalsFlag.stdout).abi !== 'darwin_swift') {
+    throw Error('Native runner --default-abi= protocol smoke failed');
+  }
+  const invalid = [
+    [[], row(6, 'd65f03c0', 'invalid-abi')],
+    [['--default-abi', 'invalid-abi'], row(6, 'd65f03c0')],
+    ...['d65f03c0,bad!', 'd65f03c0,', 'd65f03c0,,d65f03c0', '100000000', '0x', '-1', 'd65f03c0 d65f03c0'].map(words => [[], row(7, words)]),
+  ];
+  for (const [args, input] of invalid) {
+    const result = run(args, input);
+    if (result.error || result.status !== 2 || result.stdout.trim() !== '') {
+      throw Error('Native runner accepted malformed protocol input: ' + JSON.stringify({args, input}));
+    }
+  }
+  console.log('Native runner protocol smoke: PASS');
+}
+
 export function compileNativeRunner({
   repoRoot = DEFAULT_ROOT,
   outBin = path.join(repoRoot, 'tools/decompiler/quality/native-decompile-runner'),
@@ -749,6 +785,12 @@ export function compileNativeRunner({
   if (r.error || r.status !== 0) {
     fs.rmSync(tmpBin, { force: true });
     throw new Error(`Native runner compile failed (exit ${r.status}): ${r.stderr || r.error?.message || ''}`);
+  }
+  try {
+    if (path.resolve(repoRoot) === DEFAULT_ROOT) verifyNativeRunnerProtocol(path.resolve(tmpBin));
+  } catch (error) {
+    fs.rmSync(tmpBin, { force: true });
+    throw error;
   }
   fs.renameSync(tmpBin, outBin);
   return outBin;
