@@ -136,13 +136,33 @@ int main(int argc, char** argv) {
     const size_t hex_end = (t4 != std::string::npos) ? t4 : line.size();
     const char* p = line.c_str() + t3 + 1;
     const char* p_end = line.c_str() + hex_end;
-    while (p < p_end && *p != '\0') {
-      char* end = nullptr;
-      const unsigned long w = std::strtoul(p, &end, 16);
-      if (end == p || end > p_end) break;
-      words.push_back(static_cast<uint32_t>(w));
-      p = end;
-      if (p < p_end && *p == ',') ++p;
+    // #10016: malformed corpus tokens must not turn into successful
+    // decompilation of a truncated input. Accept only a complete 32-bit
+    // hexadecimal word per comma-delimited slot (optional 0x prefix).
+    // Regression: verifyNativeRunnerProtocol in measure.mjs.
+    while (p < p_end) {
+      if (p_end - p >= 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+      uint32_t w = 0u;
+      uint32_t digits = 0u;
+      while (p < p_end && *p != ',') {
+        const unsigned char c = static_cast<unsigned char>(*p++);
+        uint32_t digit;
+        if (c >= '0' && c <= '9') digit = c - '0';
+        else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10u;
+        else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10u;
+        else digit = 16u;
+        if (digit > 15u || digits == 8u) {
+          std::fprintf(stderr, "Malformed hex word list for idx %lld\n", idx);
+          return 2;
+        }
+        w = (w << 4u) | digit;
+        ++digits;
+      }
+      if (digits == 0u || (p < p_end && ++p == p_end)) {
+        std::fprintf(stderr, "Malformed hex word list for idx %lld\n", idx);
+        return 2;
+      }
+      words.push_back(w);
     }
 
     if (hex_engine_decompile_set_abi_profile(target_kind) != HEX_OK) {
