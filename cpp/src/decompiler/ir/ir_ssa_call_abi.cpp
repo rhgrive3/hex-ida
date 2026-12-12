@@ -859,6 +859,7 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
   int64_t returning_frame_record_off = INT64_MAX;
   if (returning_call) {
     for (uint32_t fi = 0u; fi < scratch.num_frame_record_stores; ++fi) {
+      if (scratch.work) ++scratch.work->frame_record_candidates;
       const uint32_t fid = scratch.frame_record_stores[fi];
       const IrInst& fv = fn.insts[fid];
       int64_t foff = 0LL, fend = 0LL;
