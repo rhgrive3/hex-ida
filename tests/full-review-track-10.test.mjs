@@ -341,6 +341,6 @@ test('T10-M3: CLI entrypoints use pathToFileURL instead of file:// template inte
 
 test('T10-L1 & T10-L2: fetch-large-fixtures enforces stream size cap early and tmp-2891.py is removed', () => {
   const fetchSrc = fs.readFileSync(path.join(ROOT, 'tools/fetch-large-fixtures.mjs'), 'utf8');
-  assert.match(fetchSrc, /if\s*\(\s*received\s*>\s*fixture\.size\s*\)[\s\S]{0,160}controller\.error\(/);
+  assert.match(fetchSrc, /if\s*\(\s*received\s*>\s*fixture\.size\s*\)[\s\S]{0,160}stream\.error\(/);
   assert.equal(fs.existsSync(path.join(ROOT, 'tools/tmp-2891.py')), false);
 });

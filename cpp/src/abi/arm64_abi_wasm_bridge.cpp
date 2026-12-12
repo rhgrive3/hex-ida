@@ -2041,6 +2041,13 @@ uint32_t hex_classify_arm64_abi_vector(
       }
       g_ws.proto.ret = parse_type_desc(merged, true);
       apply_top_ret(merged, true);
+      // #10047: distinct aliases are independent boolean witnesses after
+      // the input-over-defaults merge. A false swiftThrows must not mask
+      // throws:true; a same-key false override still takes precedence.
+      // Regression: arm64-abi-wasm-js-conformance.test.mjs.
+      bool throws_hint = false;
+      g_ws.proto.swift_throws = (get_bool(merged, "swiftThrows", throws_hint) && throws_hint) ||
+                               (get_bool(merged, "throws", throws_hint) && throws_hint);
     } else {
       if (opts >= 0) apply_top_ret(opts, false);
       if (inp >= 0) apply_top_ret(inp, true);

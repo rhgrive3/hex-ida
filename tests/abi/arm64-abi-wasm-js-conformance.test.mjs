@@ -514,6 +514,22 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       assert.equal(Boolean(actual.partial || actual.indirect), false);
     }
   }
+  // Distinct aliases OR together; same-key input masks defaults.
+  for (const [input, opts, throwsError] of [
+    [{throws:true}, {swiftThrows:false}, true],
+    [{swiftThrows:true}, {throws:false}, true],
+    [{swiftThrows:false}, {swiftThrows:true}, false],
+    [{throws:false}, {throws:true}, false],
+    [{swiftThrows:false, throws:true}, {}, true],
+  ]) {
+    const vector = {id:'swift-throws-alias-merge', operation:'classifyFunctionReturn',
+      input, opts:{returnType:'int64_t', returnBits:64, ...opts}};
+    const expected = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, vector);
+    const actual = executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', vector);
+    assert.deepEqual(expected.regs, ['x0']);
+    assert.equal(expected.swiftErrorReg, throwsError ? 'x21' : undefined);
+    assert.deepEqual(actual, expected);
+  }
   const maskedAlias = {id:'swift-aggregate-alias-input-false', operation:'classifyFunctionReturn',
     input:{isAggregate:false}, opts:{returnType:'Complex',returnBits:192,isAggregate:true}};
   const maskedAliasJs = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, maskedAlias);
