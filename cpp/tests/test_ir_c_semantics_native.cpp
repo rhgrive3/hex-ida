@@ -159,6 +159,21 @@ void check_movz_indirect_branch_targets() {
       std::abort();
     }
   };
+  // Positive control for the same SSA observation: the unshifted target
+  // must actually rewrite DEC_BR to DEC_B. A failed C emission cannot
+  // satisfy either of these first-divergence assertions (#10016).
+  {
+    hex::Arena sa;
+    sa.init_fixed(scratch, sizeof(scratch));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    const HexStatus st = build_arm64_ssa(sa, local, sizeof(local) / sizeof(local[0]),
+                                         0x1000u, &opts, &fn);
+    if (st != HEX_OK || !fn.dec || fn.dec[1u].kind != DEC_B) {
+      std::fprintf(stderr, "positive BR fixture: SSA status %d, expected DEC_B\n", st);
+      std::abort();
+    }
+  }
   check_unresolved(shifted, 1u);
   check_unresolved(fmov_over, 2u);
   check_unresolved(umov_over, 2u);
