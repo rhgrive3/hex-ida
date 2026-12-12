@@ -410,7 +410,7 @@ test('production toolchain proof identity changes with either build entry and pu
     git('init','-q');
     git('config','user.email','test@example.com');
     git('config','user.name','Test');
-    const entries=['scripts/run-cpp-native-tests.mjs','tools/decompiler/quality/measure.mjs','tools/ci/local-quality-cache.mjs','tools/ci/cache-contract.mjs'];
+    const entries=['scripts/run-cpp-native-tests.mjs','tools/decompiler/quality/measure.mjs','tools/ci/local-quality-cache.mjs','tools/ci/cache-contract.mjs','tools/fetch-large-fixtures.mjs','tests/large-fixtures.json'];
     for(const entry of entries){
       assert.ok(pub.includes("      - '"+entry+"'"));
       fs.mkdirSync(path.dirname(path.join(root,entry)),{recursive:true});
@@ -442,6 +442,174 @@ test('quality canonical artifact requires successful measurement and validated f
   assert.doesNotMatch(upload, /if: always\(\)/);
   assert.match(yaml, /validate-report\.mjs "\$BASE_REPORT" "\$BASE_SHA" tools\/decompiler\/corpus\/corpus-v1\.sha256\.json reports\/wo1-quality\/baseline\/function-output\.json/);
   assert.match(yaml, /validate-report\.mjs "\$HEAD_REPORT" "\$TARGET_SHA" tools\/decompiler\/corpus\/corpus-v1\.sha256\.json reports\/wo1-quality\/function-output\.json/);
+});
+
+test('toolchain snapshot fallback is bounded, explicit snapshots stay strict, and partial evidence is discarded', () => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hex-snapshot-fallback-'));
+  try {
+    const script=path.join(dir,'build-with-snapshot-fallback.sh');
+    fs.copyFileSync(new URL('../../tools/ci/toolchains/build-with-snapshot-fallback.sh',import.meta.url),script);
+    const mock=[
+      '#!/usr/bin/env bash',
+      'set -eu',
+      'printf "%s\\n" "$2" >> "$CALLS"',
+      'case "$SCENARIO" in',
+      ' transient) if [[ $(wc -l < "$CALLS") == 1 ]]; then echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; touch "$1/partial"; exit 75; fi;;',
+      ' invalid) echo "signature verification failed"; exit 1;;',
+      ' both) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; exit 75;;',
+      ' third) if [[ $(wc -l < "$CALLS") -lt 3 ]]; then echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; exit 75; fi;;',
+      ' mixed) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; echo "Hash Sum mismatch"; exit 100;;',
+      ' mixed404) echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/pkg.deb  503 Service Unavailable"; echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/pool/other.deb  404 Not Found"; exit 100;;',
+      ' unsigned503) if [[ $(wc -l < "$CALLS") == 1 ]]; then echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/$2/dists/noble/InRelease  503 Service Unavailable"; printf "E: The repository \\047https://snapshot.ubuntu.com/ubuntu/%s noble InRelease\\047 is not signed.\\n" "$2"; exit 75; fi;;',
+      ' wrong) printf "snapshot=20000101T000000Z\\n" > "$1/image-lock.txt"; exit 0;;',
+      'esac',
+      'printf "snapshot=%s\\n" "$2" > "$1/image-lock.txt"',
+    ].join('\n');
+    fs.writeFileSync(path.join(dir,'build-shadow.sh'),mock);
+    for(const [name,mode,requested,count,pass] of [
+      ['fallback','transient','',2,true],
+      ['signature','invalid','',1,false],
+      ['both-down','both','',3,false],
+      ['third-candidate','third','',3,true],
+      ['integrity','mixed','',1,false],
+      ['mixed-http','mixed404','',1,false],
+      ['unsigned-index-fetch','unsigned503','',2,true],
+      ['wrong-lock','wrong','',1,false],
+      ['explicit','transient','20261208T000000Z',1,false],
+    ]) {
+      const out=path.join(dir,name),calls=path.join(dir,name+'.calls');
+      fs.mkdirSync(out);
+      const r=spawnSync('bash',[script,out,requested,'mock'],{encoding:'utf8',env:{...process.env,CALLS:calls,SCENARIO:mode}});
+      assert.equal(r.status===0,pass,r.stdout+r.stderr);
+      const attempted=fs.readFileSync(calls,'utf8').trim().split('\n');
+      assert.equal(attempted.length,count);
+      if(pass) {
+        assert.notEqual(attempted[0],attempted[1]);
+        assert.deepEqual(fs.readdirSync(out),['image-lock.txt']);
+        assert.equal(new Set(attempted).size,attempted.length);
+        assert.equal(fs.readFileSync(path.join(out,'image-lock.txt'),'utf8'),'snapshot='+attempted.at(-1)+'\n');
+      } else assert.deepEqual(fs.readdirSync(out),[]);
+    }
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('large fixture transport retries 504 but never accepts wrong content or permanent failure', async () => {
+  const {fetchFixture} = await import('../../tools/fetch-large-fixtures.mjs');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-fixture-retry-'));
+  const bytes=Buffer.from('fixture');
+  const fixture={path:'tests/probe',url:'https://example.invalid/pinned',size:bytes.length,
+    gitBlobSha1:createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex')};
+  try {
+    for (const [name,statuses,wanted,pass] of [
+      ['transient',[504,503,200],3,true],
+      ['exhausted',[504,504,504],3,false],
+      ['permanent',[404,200],1,false],
+      ['hash',[200],1,false],
+      ['size',[200],1,false],
+      ['network',[-1,200],2,true],
+    ]) {
+      const targetDir=path.join(root,name); let calls=0; const delays=[];
+      const fetchImpl=async (url,opts)=>{
+        assert.equal(url,fixture.url); assert.ok(opts.signal instanceof AbortSignal);
+        const status=statuses[calls++]; if(status===-1) throw new TypeError('network');
+        return new Response(status===200 ? (name==='hash'?'badhash':name==='size'?'short':bytes) : 'error',{status});
+      };
+      const run=fetchFixture(name,fixture,{targetDir,fetchImpl,delay:async ms=>{delays.push(ms);}});
+      if(pass) {
+        await run;
+        assert.deepEqual(fs.readFileSync(path.join(targetDir,'probe')),bytes);
+        await fetchFixture(name,fixture,{targetDir,fetchImpl,delay:async()=>assert.fail('verified cache must not retry')});
+      } else {
+        await assert.rejects(run);
+        assert.deepEqual(fs.readdirSync(targetDir),[]);
+      }
+      assert.equal(calls,wanted);
+      assert.deepEqual(delays,Array.from({length:wanted-1},(_,i)=>1000*(i+1)));
+    }
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('snapshot transport classifies only the failed authenticated download stage', () => {
+  const script=new URL('../../tools/ci/toolchains/snapshot-apt.sh',import.meta.url).pathname;
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-apt-transport-'));
+  const snapshot='20261208T000000Z', origin='https://snapshot.ubuntu.com/ubuntu/'+snapshot;
+  const bytes=Buffer.from('verified deb');
+  const hash=createHash('sha256').update(bytes).digest('hex');
+  const fixture=path.join(root,'payload');fs.writeFileSync(fixture,bytes);
+  const mock=[
+    'set -euo pipefail',
+    'source "$SCRIPT"',
+    'APT_OPTS=()',
+    'apt-get() {',
+    '  case " $* " in',
+    '    *" --print-uris "*) printf "\\047%s/pool/p.deb\\047 p.deb %s SHA256:%s\\n" "$ORIGIN" "$SIZE" "$HASH";;',
+    '    *" --download-only "*) printf "E: Failed to fetch %s/pool/p.deb  503 Service Unavailable\\n" "$ORIGIN";',
+    '      if [[ "$CASE" == mixed ]]; then printf "E: Failed to fetch %s/pool/q.deb  404 Not Found\\n" "$ORIGIN"; fi; return 100;;',
+    '    *" --no-download "*) cmp "$ARCHIVE/p.deb" "$FIXTURE"; echo installed > "$INSTALL_LOG"; [[ "$CASE" != installfail ]];;',
+    '    *) return 99;;',
+    '  esac',
+    '}',
+    'snapshot_download_package() {',
+    '  printf "%s\\n" "$1" >> "$MIRROR_LOG"',
+    '  case "$CASE" in',
+    '    missing) printf "E: Failed to fetch %s  404 Not Found\\n" "$1"; return 100;;',
+    '    hash) printf "wrong bytes!" > "$2";;',
+    '    size) printf x > "$2";;',
+    '    *) cp "$FIXTURE" "$2";;',
+    '  esac',
+    '}',
+    'install_snapshot_packages "$SNAPSHOT" "$ARCHIVE" p=1',
+  ].join('\n');
+  try {
+    for (const [mode,expected,downloads,installed] of [
+      ['ok',0,1,true],['missing',75,2,false],['hash',1,1,false],['size',1,1,false],
+      ['mixed',1,0,false],['installfail',1,1,true],
+    ]) {
+      const archive=path.join(root,mode), mirrorLog=archive+'.mirrors', installLog=archive+'.install';
+      fs.mkdirSync(path.join(archive,'partial'),{recursive:true});
+      const r=spawnSync('bash',['-c',mock],{encoding:'utf8',env:{...process.env,SCRIPT:script,
+        SNAPSHOT:snapshot,ORIGIN:origin,CASE:mode,ARCHIVE:archive,SIZE:String(bytes.length),
+        HASH:hash,FIXTURE:fixture,MIRROR_LOG:mirrorLog,INSTALL_LOG:installLog}});
+      assert.equal(r.status,expected,r.stdout+r.stderr);
+      assert.equal(fs.existsSync(mirrorLog)?fs.readFileSync(mirrorLog,'utf8').trim().split('\n').length:0,downloads);
+      assert.equal(fs.existsSync(installLog),installed);
+      assert.deepEqual(fs.readdirSync(path.join(archive,'partial')),[]);
+      if(expected===0) assert.deepEqual(fs.readFileSync(path.join(archive,'p.deb')),bytes);
+    }
+    const failure='E: Failed to fetch '+origin+'/dists/noble/InRelease  503 Service Unavailable\n';
+    const unsigned="E: The repository '"+origin+" noble InRelease' is not signed.\n";
+    for(const [log,wanted] of [[failure+unsigned,0],[failure+unsigned.replace(' noble ',' noble-security '),1],
+        [failure+'E: GPG error: BADSIG\n',1],[failure+'E: Failed to fetch '+origin+'/pool/q.deb  404 Not Found\n',1]]) {
+      const file=path.join(root,'apt.log');fs.writeFileSync(file,log);
+      const r=spawnSync('bash',['-c','source "$1"; transient_snapshot_failure "$2" "$3"','_',script,snapshot,file],{encoding:'utf8'});
+      assert.equal(r.status,wanted,r.stderr+log);
+    }
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('fixture recovery retries interrupted bodies and idle transfers, not invalid bytes', async () => {
+  const {fetchFixture}=await import('../../tools/fetch-large-fixtures.mjs');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hex-fixture-body-'));
+  const bytes=Buffer.from('fixture');
+  const fixture={path:'tests/probe',url:'https://example.invalid/pinned',size:bytes.length,
+    gitBlobSha1:createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex')};
+  try {
+    for(const kind of ['disconnect','idle','oversize','slow-progress','total-timeout']) {
+      let calls=0; const targetDir=path.join(root,kind);
+      const fetchImpl=async()=>{
+        ++calls;
+        if(calls>1) return new Response(bytes);
+        if(kind==='oversize') return new Response(Buffer.concat([bytes,bytes]));
+        if(kind==='idle') return new Response(new ReadableStream({start(c){c.enqueue(bytes.subarray(0,2));}}));
+        if(kind==='disconnect') return new Response(new ReadableStream({start(c){c.enqueue(bytes.subarray(0,2)); c.error(new TypeError('connection terminated'));}}));
+        let i=0;
+        return new Response(new ReadableStream({async pull(c){await new Promise(r=>setTimeout(r,40)); if(i===bytes.length){c.close();return;} c.enqueue(bytes.subarray(i,i+1));i++;}},{highWaterMark:0}));
+      };
+      const run=fetchFixture(kind,fixture,{targetDir,fetchImpl,delay:async()=>{},idleTimeoutMs:['slow-progress','total-timeout'].includes(kind)?160:80,totalTimeoutMs:kind==='total-timeout'?180:120000});
+      if(kind==='oversize') {await assert.rejects(run,/size exceeded/);assert.equal(calls,1);assert.deepEqual(fs.readdirSync(targetDir),[]);}
+      else {await run;assert.equal(calls,kind==='slow-progress'?1:2);assert.deepEqual(fs.readFileSync(path.join(targetDir,'probe')),bytes);assert.deepEqual(fs.readdirSync(targetDir),['probe']);}
+    }
+  } finally {fs.rmSync(root,{recursive:true,force:true});}
 });
 
 test('failed quality evidence is diagnostic-only and never a canonical receipt', () => {
