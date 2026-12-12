@@ -24,11 +24,16 @@ docker run --rm --platform linux/amd64 --pull never \
 lock="$(cat "$out/package-lock.txt")"
 closure="$(cat "$out/package-closure.sha256")"
 [[ "$closure" =~ ^[a-f0-9]{64}$ ]]
-docker build --platform linux/amd64 --pull=false \
+build_log="$(mktemp)"
+trap 'rm -rf "$context"; rm -f "$build_log"' EXIT
+if ! docker build --progress=plain --platform linux/amd64 --pull=false \
   --build-arg "BASE_IMAGE=$base" --build-arg "APT_SNAPSHOT=$snapshot" \
   --build-arg "PACKAGE_LOCK=$lock" --build-arg "PACKAGE_CLOSURE_SHA256=$closure" \
   --build-arg "APT_CA_SHA256=$ca" \
-  -f "$context/tools/ci/toolchains/Dockerfile" -t "$tag" "$context"
+  -f "$context/tools/ci/toolchains/Dockerfile" -t "$tag" "$context" 2>&1 | tee "$build_log"; then
+  if grep -Eq '^(#[0-9]+ [0-9.]+ )?HEX_SNAPSHOT_RETRYABLE$' "$build_log"; then exit 75; fi
+  exit 1
+fi
 docker run --rm --network none "$tag" /bin/bash -euc '
   printf "int main(void){return 0;}\n" > /tmp/native.cpp
   clang++-18 -std=c++20 /tmp/native.cpp -o /tmp/native
