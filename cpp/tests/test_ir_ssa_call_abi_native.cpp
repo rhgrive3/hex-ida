@@ -5988,8 +5988,8 @@ static void test_pr_bbsvd_padded_saved_reg_stack_arg_and_control() {
       build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
       CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
     }
-    // Display retains the store and marks the unproven arguments as a loss.
-    // Recompilation must still reject rather than silently drop a stack arg.
+    // Both output intents retain best-effort C and mark unproven arguments
+    // as a loss; this is not proof of ABI-equivalent recompilation.
     for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
       hex::Arena out_arena, scratch_arena;
       static uint8_t bbsvd_out[2u * 1024u * 1024u];
@@ -6012,9 +6012,10 @@ static void test_pr_bbsvd_padded_saved_reg_stack_arg_and_control() {
       scratch_arena.init_fixed(bbsvd_scr, sizeof(bbsvd_scr));
       in.output_intent = IrV2OutputIntent::Recompile;
       IrV2Result strict{};
-      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &strict) == HEX_ERR_UNSUPPORTED);
-      CHECK(strict.failed_stage == IRV2_VALIDATE && !strict.validate.ok);
-      CHECK(strict.validate.unknown_arg_count > 0u);
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &strict) == HEX_OK);
+      CHECK(strict.validate.ok && strict.text != nullptr && strict.text_len > 0u);
+      CHECK((strict.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      CHECK(std::strstr(strict.text, "in_x19") != nullptr);
     }
   }
 
