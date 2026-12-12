@@ -96,8 +96,9 @@ struct SsaCallSite {
   uint64_t target;                     // 0 for OP_ICALL
   bool has_proto;
   bool proto_inferred;                 // has_proto from a caller-inferred arity (a guess)
-  // The prototype declares the return (CallPrototype::has_return); without
-  // it abi.ret.kind defaults to VOID and proves nothing.
+  // For has_proto sites, the prototype declares a return (has_return).
+  // Otherwise abi.ret.kind defaults to VOID and proves nothing, except for
+  // the independently represented ret_only_bound case below.
   bool ret_declared;
   // A prototype declaring only the return (has_return without has_args)
   // binds a scalar FP result: abi.ret and ret_value_ids[0] are valid while
