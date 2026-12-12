@@ -229,6 +229,28 @@ function normalizedReturnLocations(raw) {
   }));
 }
 
+function normalizePartialVectorClobbers(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const out = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const physicalId = typeof entry.physicalId === 'string' && entry.physicalId.trim() ? entry.physicalId.trim() : '';
+    const architecturalReg = typeof entry.architecturalReg === 'string' && entry.architecturalReg.trim() ? entry.architecturalReg.trim() : null;
+    const preservedLowBits = Number(entry.preservedLowBits);
+    const clobberedUpperLsb = Number(entry.clobberedUpperLsb);
+    const clobberedUpperBits = Number(entry.clobberedUpperBits);
+    if (!physicalId || !Number.isSafeInteger(preservedLowBits) || preservedLowBits <= 0) continue;
+    out.push({
+      architecturalReg,
+      physicalId,
+      preservedLowBits,
+      clobberedUpperLsb: Number.isSafeInteger(clobberedUpperLsb) && clobberedUpperLsb >= preservedLowBits ? clobberedUpperLsb : preservedLowBits,
+      clobberedUpperBits: Number.isSafeInteger(clobberedUpperBits) && clobberedUpperBits > 0 ? clobberedUpperBits : null,
+    });
+  }
+  return out;
+}
+
 function normalizeAbiResult(raw) {
   if (!raw || typeof raw !== 'object' || !canonicalAbiEvidence(raw)) return null;
   const rawCallArguments = Array.isArray(raw.callArguments) ? raw.callArguments
@@ -262,6 +284,7 @@ function normalizeAbiResult(raw) {
     stackArgsMayContainPointers: raw.stackArgsMayContainPointers == null ? true : !!raw.stackArgsMayContainPointers,
     argumentEvidence: raw.argumentEvidence == null ? 'injected-abi-adapter' : String(raw.argumentEvidence),
     clobbers: unique(asArray(raw.clobbers).map(String)),
+    partialVectorClobbers: normalizePartialVectorClobbers(raw.partialVectorClobbers),
     // A legacy scalar field cannot represent an aggregate or an indirect
     // result.  Never let a producer's first-register convenience field erase
     // the complete canonical location list.
@@ -293,6 +316,7 @@ export function classifyCallWithAbi(node, ir, legacyValues, options) {
     stackArgsMayContainPointers: true,
     argumentEvidence: 'semantic-ir-v2-no-abi-adapter',
     clobbers: asArray(node.call?.stateWrites).map((state) => state.key).filter(Boolean),
+    partialVectorClobbers: [],
     returnReg: null,
     returnBits: null,
     returnEvidence: null,
@@ -316,6 +340,7 @@ export function classifyCallWithAbi(node, ir, legacyValues, options) {
     stackArgsMayContainPointers: true,
     argumentEvidence: 'semantic-ir-v2-abi-adapter-unavailable',
     clobbers: asArray(node.call?.stateWrites).map((state) => state.key).filter(Boolean),
+    partialVectorClobbers: [],
     returnReg: null,
     returnBits: null,
     returnEvidence: null,
