@@ -378,9 +378,9 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
           reason:'aggregate-physical-padding-register-layout-not-represented' });
         continue;
       }
-      // physRegs accounts for physical padding; the guard above already bails
-      // out whenever aggregateBytes exceeds ceil(bits / 8), so physRegs equals
-      // regsNeeded on this register-allocation path.
+      // Keep physRegs in the fit check: a padded aggregate that cannot fit
+      // physically must spill, even when its logical regsNeeded would fit.
+      // The guard above handles padded aggregates that do fit physically.
       if (gp + physRegs <= 8 && !forceStack) {
         const regs = [];
         for (let n = 0; n < regsNeeded; n++) {
