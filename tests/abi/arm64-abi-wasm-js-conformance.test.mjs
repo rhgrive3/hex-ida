@@ -488,6 +488,38 @@ test('source-built ARM64 ABI bridge preserves mixed register banks and structure
       assert.equal(Boolean(actualTuple.partial || actualTuple.indirect), false);
     }
   }
+  // #10047: No returnClass hint: the alias/layout itself must distinguish
+  // a named Swift tuple from C complex. Test both placements and split input.
+  const tupleMembers = Array.from({length:3}, (_, i) => ({
+    type:'uint64_t', bits:64, bytes:8, alignment:8, byteOffset:i*8,
+  }));
+  for (const hint of [
+    {isAggregate:true},
+    {members:tupleMembers, bytes:24, alignment:8},
+    {layout:{bits:192, bytes:24, alignment:8, members:tupleMembers}},
+    {returnAggregate:{bits:192, bytes:24, alignment:8, members:tupleMembers}},
+  ]) {
+    const scalar = {returnType:'Complex', returnBits:192};
+    for (const [input, opts] of [
+      [{...scalar,...hint}, {}], [{}, {...scalar,...hint}],
+      [hint, scalar], [scalar, hint],
+    ]) {
+      const vector = {id:'swift-named-tuple-alias-or-layout', operation:'classifyFunctionReturn', input, opts};
+      const expected = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, vector);
+      const actual = executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', vector);
+      assert.deepEqual(expected.regs, ['x0','x1','x2']);
+      assert.deepEqual(actual.regs, expected.regs);
+      assert.deepEqual(actual.pieces, expected.pieces);
+      assert.equal(actual.bits, 192);
+      assert.equal(Boolean(actual.partial || actual.indirect), false);
+    }
+  }
+  const maskedAlias = {id:'swift-aggregate-alias-input-false', operation:'classifyFunctionReturn',
+    input:{isAggregate:false}, opts:{returnType:'Complex',returnBits:192,isAggregate:true}};
+  const maskedAliasJs = executeJsClassifier(DARWIN_SWIFT_ARM64_ABI, maskedAlias);
+  assert.deepEqual(maskedAliasJs.regs, []);
+  assert.equal(maskedAliasJs.partial, true);
+  assert.deepEqual(executeWasmClassifier(wasmExports, swiftClassifier, 'arm64-darwin-swift', maskedAlias), maskedAliasJs);
   const classifierExport = findWasmClassifierExport(wasmExports);
   assert.ok(classifierExport);
   const f64 = { type:'double', bits:64, bytes:8 };

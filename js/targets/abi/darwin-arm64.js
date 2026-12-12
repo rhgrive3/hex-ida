@@ -894,6 +894,15 @@ export function classifyDarwinSwiftArm64Arguments(insn, opts = {}) {
   };
 }
 
+// #10047: Match the native TypeDesc aggregate evidence used for named Swift
+// return tuples. The canonical aggregate flag takes precedence over its alias;
+// physical descriptors are evidence independently of the spelling of the name.
+function swiftReturnAggregateEvidence(descriptor) {
+  return descriptor?.aggregate === true
+    || (!Object.hasOwn(descriptor || {}, 'aggregate') && descriptor?.isAggregate === true)
+    || aggregateLayoutDescriptorPresent(descriptor);
+}
+
 function classifySwiftMultiRegReturn(proto, opts = {}, baseReturn) {
   const throwsError = proto?.swiftThrows === true || proto?.throws === true || opts?.swiftThrows === true || opts?.throws === true;
   const rawRetType = String(proto?.returnType ?? proto?.resultType ?? proto?.ret ?? proto?.result ?? opts?.returnType ?? '').trim().toLowerCase();
@@ -961,7 +970,7 @@ function classifySwiftMultiRegReturn(proto, opts = {}, baseReturn) {
     : (Number.isSafeInteger(rawRetBits) && rawRetBits > 0 && rawRetBits % 8 === 0 ? rawRetBits / 8 : 0);
   const explicitNonAggregate = protoRetAgg === false || optsRetAgg === false;
   const isAggregate = !explicitNonAggregate
-    && (Boolean(protoRetAgg || optsRetAgg) || proto?.aggregate === true || opts?.aggregate === true || retClassNorm === 'aggregate' || retClassNorm === 'tuple');
+    && (Boolean(protoRetAgg || optsRetAgg) || swiftReturnAggregateEvidence(proto) || swiftReturnAggregateEvidence(opts) || retClassNorm === 'aggregate' || retClassNorm === 'tuple');
   if (baseReturn?.partial === true && baseReturn?.abiClass === 'aggregate-metadata-unproven') {
     if (throwsError) return { ...baseReturn, swiftThrows:true, swiftErrorReg:'x21' };
     return baseReturn;
@@ -1040,8 +1049,7 @@ function classifyDarwinSwiftArm64FunctionReturn(opts = {}) {
   // #10047: `Complex` can name a Swift tuple. Use Swift's explicit aggregate
   // evidence to disambiguate the name without supplying C member layout.
   // See tests/abi/arm64-abi-wasm-js-conformance.test.mjs.
-  const swiftAggregateEvidence = !proto && (opts?.aggregate === true ||
-    aggregateLayoutDescriptorPresent(opts?.returnAggregate));
+  const swiftAggregateEvidence = !proto && swiftReturnAggregateEvidence(opts);
   const base = classifyDarwinArm64FunctionReturn(opts, swiftAggregateEvidence);
   return classifySwiftMultiRegReturn(proto, opts, base);
 }

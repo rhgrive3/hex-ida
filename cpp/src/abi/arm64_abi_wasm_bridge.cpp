@@ -353,6 +353,33 @@ int32_t obj_get(int32_t obj_id, const char* key) {
   return -1;
 }
 
+// #10047: Swift's top-level return descriptor uses the same shallow
+// {...opts, ...input} precedence as the JS API, including layout and
+// isAggregate. Share immutable descendants; copy only top-level links so
+// the original JSON objects remain available for other boundary checks.
+// Regression: arm64-abi-wasm-js-conformance.test.mjs.
+int32_t merge_return_records(int32_t primary, int32_t defaults) {
+  if (primary < 0 || g_ws.nodes[primary].first_child < 0) return defaults;
+  if (defaults < 0 || g_ws.nodes[defaults].first_child < 0) return primary;
+  const int32_t result = alloc_node(JsonNode::OBJ);
+  if (result < 0) return -1;
+  int32_t tail = -1;
+  const int32_t owners[] = {primary, defaults};
+  for (int32_t owner : owners) {
+    for (int32_t c = g_ws.nodes[owner].first_child; c >= 0; c = g_ws.nodes[c].next_sibling) {
+      if (owner == defaults && obj_get(primary, g_ws.nodes[c].key_str) >= 0) continue;
+      const int32_t copy = alloc_node(g_ws.nodes[c].kind);
+      if (copy < 0) return -1;
+      g_ws.nodes[copy] = g_ws.nodes[c];
+      g_ws.nodes[copy].next_sibling = -1;
+      if (tail < 0) g_ws.nodes[result].first_child = copy;
+      else g_ws.nodes[tail].next_sibling = copy;
+      tail = copy;
+    }
+  }
+  return result;
+}
+
 bool get_str(int32_t obj_id, const char* key, const char*& out) {
   const int32_t n = obj_get(obj_id, key);
   if (n >= 0 && g_ws.nodes[n].kind == JsonNode::STR) {
@@ -2004,26 +2031,21 @@ uint32_t hex_classify_arm64_abi_vector(
     // aggregate-return extension, so retain its existing parsing path.
     const bool swift_top_aggregate =
         fp < 0 && variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64;
-    if (opts >= 0) {
-      if (swift_top_aggregate) g_ws.proto.ret = parse_type_desc(opts, true);
-      else apply_top_ret(opts, false);
-    }
-    if (inp >= 0) {
-      if (swift_top_aggregate && opts < 0) {
-        g_ws.proto.ret = parse_type_desc(inp, true);
-      } else {
-        apply_top_ret(inp, true);
+    if (swift_top_aggregate) {
+      const int32_t merged = merge_return_records(metadata_input, metadata_defaults);
+      if (merged < 0 && (metadata_input >= 0 || metadata_defaults >= 0)) {
+        write_invalid_return_metadata(writer);
+        return writer.ok() ? writer.size() : 0u;
       }
+      g_ws.proto.ret = parse_type_desc(merged, true);
+      apply_top_ret(merged, true);
+    } else {
+      if (opts >= 0) apply_top_ret(opts, false);
+      if (inp >= 0) apply_top_ret(inp, true);
     }
     if (fp < 0) {
       g_ws.proto.ret.complex_return_member_metadata_present = false;
-      if (swift_top_aggregate) {
-        // #10047: `Complex` with aggregate:true names a Swift aggregate
-        // even when the input object supplies the flag and opts is empty.
-        // See the named-tuple WASM conformance regression.
-        const int32_t owner = obj_get(inp, "aggregate") >= 0 ? inp : opts;
-        if (merged_obj("aggregate") >= 0) g_ws.proto.ret.is_aggregate = get_tribool(owner, "aggregate");
-      } else {
+      if (!swift_top_aggregate) {
         bool flag = false;
         const int32_t ptr_owner = obj_get(inp, "pointer") >= 0 ? inp : opts;
         const int32_t is_ptr_owner = obj_get(inp, "isPointer") >= 0 ? inp : opts;
