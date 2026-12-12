@@ -263,8 +263,9 @@ struct SsaFunction {
   // True when some reachable RET leaves a value computed in this function in v0.
   // Return inference may still pick an integer return; callers use this to fail closed.
   bool ret_v0_computed = false;
-  // True when an unprototyped call's x0 and v0..v3 (or ops derived from them)
-  // both reach TERM_RET without live non-RET uses, making GP vs FP return ambiguous.
+  // Return ABI is not uniquely established: GP/FP evidence may conflict,
+  // including across PHI/RET joins, opaque calls, Swift tuples and local HFAs.
+  // Consumers must distinguish best-effort output from proven return semantics.
   bool ret_abi_ambiguous = false;
   uint32_t live_inst_count = 0u;
 
