@@ -409,7 +409,7 @@ int main() {
   }
 
   // 14c. Positive: 128-bit LDR Q8 across BL (CLOBBER_KEEP_LO64) used ONLY in low 64 bits
-  //      (scalar FADD D0, D8, D1 or widening FCVTL V0.2D, V8.2S) must decompile cleanly;
+  //      (scalar FADD D0, D8, D8 or widening FCVTL V0.2D, V8.2S) must decompile cleanly;
   //      negative control: FCVTL2 V0.2D, V8.4S reads upper 64 bits and must fail closed.
   {
     SsaCallProtoLookup protos{};
