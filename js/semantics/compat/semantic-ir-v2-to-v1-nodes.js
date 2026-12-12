@@ -1,6 +1,6 @@
 import { mergeOriginSets } from '../../core/identity/origin.js';
 import {
-  V1_OP, sourceInstructionIds, bytesForBits, classifyCallWithAbi, safeBigInt, unique,
+  V1_OP, V1_VK, sourceInstructionIds, bytesForBits, classifyCallWithAbi, safeBigInt, unique,
   legacyPublicStateIdentity, addUse, attachArgs, defaultUnknownInstruction, baseInstruction, targetAddress,
 } from './semantic-ir-v2-to-v1-core.js';
 import { projectLegacyAddress } from './semantic-ir-v2-to-v1-address.js';
@@ -1220,13 +1220,24 @@ export function projectNode(node, context) {
       const use = stateProjection.readUseByNodeId.get(node.id) ?? null;
       const canonical = use == null ? null : valuesById.get(use.valueId) ?? null;
       const local = localPhysicalStateSource(node, context);
-      const reaching = canonical ?? local;
+      // A call-clobber SSA value covers the whole physical cell, while a
+      // Win64 call preserves its low lanes. Use the block-local preserved
+      // definition only when the existing consumer-range check admits it.
+      const preserved = canonical?.kind === V1_VK.UNDEF
+        && activeCarrier?.preservedLowBits != null && local != null;
+      const preservedValue = preserved && activeCarrier.value?.bits === local.bits
+        ? activeCarrier.value : local;
+      const reaching = preserved ? preservedValue : canonical ?? local;
       setBasic(V1_OP.MOV, null, reaching ? [reaching] : []);
       inst.extra.stateRead = node.variable;
       inst.extra.publicStateIdentity = legacyPublicStateIdentity(node.variable);
       inst.extra.reachingStateSsaValueId = use?.valueId ?? null;
       inst.extra.stateReadProof = use?.proof ?? null;
-      inst.extra.localPhysicalViewProjection = canonical == null && local != null;
+      inst.extra.localPhysicalViewProjection = (canonical == null || preserved) && local != null;
+      if (preserved) {
+        inst.extra.abiPreservedState = true;
+        inst.extra.abiPreservedStateEvidence = 'canonical-abi-partial-vector-preserved';
+      }
       if (!reaching) inst.extra.entryStateRead = true;
       break;
     }
@@ -1436,6 +1447,10 @@ export function projectNode(node, context) {
         if (stateId) explicitStateWrites.add(stateId);
         clearPhysicalState(state, context);
       }
+      // #10045: preserve explicit write provenance for the subsequent
+      // facade restoration pass; ABI preservation is not stronger evidence.
+      // Regression: x86-abi-type-clobber.test.mjs.
+      inst.extra.explicitStateWrites = [...explicitStateWrites];
       const partialByPhysicalId = new Map();
       for (const entry of inst.extra.partialVectorClobbers || []) {
         if (entry?.physicalId && Number.isSafeInteger(entry.preservedLowBits) && entry.preservedLowBits > 0) {

@@ -200,3 +200,62 @@ test('#10045: floating return class selects the FP bank', () => {
     assert.deepEqual(classify({ callPrototype:prototype }, { returnClass:'floating' }), { reg:'xmm0', bits:64 });
   }
 });
+
+
+test('#10045: repeated explicit integer type overrides stale prototype FP/vector evidence', () => {
+  for (const classify of [classifySysVAMD64CallReturn, classifyMicrosoftX64CallReturn]) {
+    for (const hint of [{ floating:true }, { vector:true }, { returnClass:'floating' }]) {
+      const prototype = { returnType:'uint64_t', returnBits:64, ...hint };
+      assert.deepEqual(classify({ callPrototype:prototype }, { returnType:'uint64_t' }), { reg:'rax', bits:64 });
+    }
+    const alias = { returnType:'AliasV', returnBits:128, vector:true };
+    assert.equal(classify({ callPrototype:alias }, { returnType:'AliasV' }).reg, 'xmm0');
+  }
+});
+
+
+test('#10045: qualified vector typedefs retain their independently proven bank and width', () => {
+  for (const classify of [classifySysVAMD64CallReturn, classifyMicrosoftX64CallReturn]) {
+    for (const name of ['project::u32', 'project::uint64_t', 'project::i16']) {
+      const prototype = { returnType:name, returnBits:128, vector:true };
+      const result = classify({ callPrototype:prototype }, { returnType:name });
+      assert.equal(result.reg, 'xmm0');
+      assert.equal(result.bits, 128);
+    }
+  }
+});
+
+test('#10045: explicit scalar return type replaces inherited pointer bank evidence', () => {
+  for (const [call, fn] of [[classifySysVAMD64CallReturn, classifySysVAMD64FunctionReturn],
+    [classifyMicrosoftX64CallReturn, classifyMicrosoftX64FunctionReturn]]) {
+    for (const hint of [{pointer:true}, {isPointer:true}, {returnClass:'pointer'}, {abiClass:'ptr'}]) {
+      const prototype = {returnType:'void *',returnBits:64,...hint};
+      assert.deepEqual(call({callPrototype:prototype}, {returnType:'float'}), {reg:'xmm0',bits:32});
+      assert.deepEqual(fn({functionPrototype:prototype,returnType:'float'}), {reg:'xmm0',bits:32});
+      assert.deepEqual(call({callPrototype:prototype}), {reg:'rax',bits:64});
+    }
+    const alias = {returnType:'OpaquePtr',returnBits:64,pointer:true};
+    assert.deepEqual(call({callPrototype:alias}, {returnType:'OpaquePtr'}), {reg:'rax',bits:64});
+    assert.deepEqual(call({callPrototype:{returnType:'float',returnBits:32}}, {returnType:'float *',returnBits:64}), {reg:'rax',bits:64});
+  }
+});
+
+test('#10045: whitespace differences preserve opaque pointer and vector return evidence', () => {
+  for (const [call, fn] of [[classifySysVAMD64CallReturn, classifySysVAMD64FunctionReturn],
+    [classifyMicrosoftX64CallReturn, classifyMicrosoftX64FunctionReturn]]) {
+    for (const [alias, hint, reg, bits] of [['VectorPtr', {pointer:true}, 'rax', 64],
+      ['Vec4', {vector:true}, 'xmm0', 128]]) {
+      const spellings = [`const  ${alias}`, `const\t${alias}`, `const ${alias}`];
+      for (const name of spellings) {
+        const prototype = {returnType:name,returnBits:bits,...hint};
+        for (const returnType of spellings) {
+          for (const result of [call({callPrototype:prototype}, {returnType}),
+            fn({functionPrototype:prototype,returnType})]) {
+            assert.equal(result.reg, reg);
+            assert.equal(result.bits, bits);
+          }
+        }
+      }
+    }
+  }
+});

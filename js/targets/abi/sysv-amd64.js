@@ -622,6 +622,25 @@ function aggregateReturnDescriptor(prototype, options = {}, returnBits = null) {
   return { present, layout, malformed:present && layout == null, bits:layout?.bits ?? returnBits };
 }
 
+// #10045: a new explicit builtin return type replaces inherited pointer
+// classification, but a repeated opaque typedef retains its proven metadata.
+// See tests/semantic-v2/x86-abi-floating-scalar.test.mjs.
+function isExplicitBuiltinReturnType(explicitType) {
+  const bareExplicitType = String(explicitType || '').toLowerCase()
+    .replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g, '').replace(/\s+/g, ' ').trim();
+  return /^(?:(?:signed |unsigned )?(?:char|short(?: int)?|int|long(?: int| long(?: int)?)?|__int128(?:_t)?)|u?int(?:8|16|32|64|128)(?:_t)?|[iu](?:8|16|32|64)|bool|_bool|byte|half|fp16|f16|_float16|__fp16|float|double|long double|f32|f64|__m(?:128|256|512)(?:i|d)?|ptr|pointer)$/.test(bareExplicitType);
+}
+
+function hasReturnPointerEvidence(prototype, options, type, abiClass) {
+  const explicitType = typeof options.returnType === 'string' && options.returnType.trim();
+  const inheritedType = normalizedReturnType(prototype, {}).value;
+  const replacedType = explicitType && (normalizedType(explicitType) !== inheritedType || isExplicitBuiltinReturnType(explicitType));
+  const effectiveClass = replacedType ? String(options.returnClass || '').trim().toLowerCase() : abiClass;
+  return options.pointer === true || options.isPointer === true
+    || (!replacedType && (prototype.pointer === true || prototype.isPointer === true))
+    || /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(`${type} ${effectiveClass}`);
+}
+
 function returnHiddenResultState(prototype, options = {}) {
   if (!prototype || typeof prototype !== 'object') return { kind:'direct' };
   const returnType = normalizedReturnType(prototype, options);
@@ -646,8 +665,7 @@ function returnHiddenResultState(prototype, options = {}) {
   }
   if (explicitlyIndirect) return { kind:'indirect', reason:'explicit-indirect-result' };
 
-  const isPointerType = prototype.pointer === true || prototype.isPointer === true || options.pointer === true || options.isPointer === true
-    || /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(`${type} ${abiClass}`);
+  const isPointerType = hasReturnPointerEvidence(prototype, options, type, abiClass);
   const structuralAggregate = prototype.aggregate === true || prototype.isAggregate === true
     || aggregateLayoutDescriptorPresent(prototype)
     || (prototype.returnAggregate && typeof prototype.returnAggregate === 'object')
@@ -701,8 +719,7 @@ function classifyReturn(prototype, options = {}) {
       hiddenResultPointer:{ input:'rdi', returned:'rax' },
     };
   }
-  const isPointerType = prototype.pointer === true || prototype.isPointer === true || options.pointer === true || options.isPointer === true
-    || /\*|(?:^|[^a-z0-9_])(?:pointer|ptr|object|class|block|closure)(?![a-z0-9_])/.test(`${type} ${abiClass}`);
+  const isPointerType = hasReturnPointerEvidence(prototype, options, type, abiClass);
   if (!isPointerType && (isComplexLongDouble(type, abiClass) || isLongDouble(type, abiClass))) {
     return { reg:null, partial:true, unsupported:true, reason:'sysv-amd64-x87-return-outside-claimed-scope' };
   }
@@ -760,8 +777,12 @@ function classifyReturn(prototype, options = {}) {
   const classIsSpecific = explicitClass && /^(?:integer|int|gpr|fp|float|floating|double|f16|fp16|half|f32|f64|_float16|__fp16|vector|simd|sse)$/i.test(explicitClass);
   // #10045: the caller can repeat a vector typedef name from the prototype.
   // A repeat must retain the independently established vector evidence.
-  const typeChanged = explicitType && explicitType.toLowerCase() !== normalizedReturnType(prototype, {}).value;
-  const overrideTypeClass = typeChanged || classIsSpecific
+  const typeChanged = explicitType && normalizedType(explicitType) !== normalizedReturnType(prototype, {}).value;
+  // Explicitly named built-in types outrank stale prototype bank hints even
+  // when the type name matches; opaque typedef names retain their evidence.
+  // Width heuristics are not proof that a complete spelling is a builtin.
+  const explicitBuiltin = isExplicitBuiltinReturnType(explicitType);
+  const overrideTypeClass = typeChanged || classIsSpecific || explicitBuiltin
     ? [explicitType, explicitClass].filter(Boolean).join(' ').toLowerCase()
     : '';
   const vector = !isPointerType && (options.vector === true
@@ -774,7 +795,7 @@ function classifyReturn(prototype, options = {}) {
   const previousReturnKind = normalizedReturnType(prototype, {}).value + ' ' + normalizedReturnClass(prototype, {}).value;
   const replacesVector = Boolean(overrideTypeClass) && !vector
     && (prototype.vector === true || /vector|simd|sse|__m(?:128|256|512)/.test(previousReturnKind));
-  const explicitTypeBits = explicitType
+  const explicitTypeBits = explicitType && (explicitBuiltin || isPointerType)
     ? (!isPointerType && /__m512/i.test(explicitType) ? 512
       : !isPointerType && /__m256/i.test(explicitType) ? 256
       : !isPointerType && /__m128/i.test(explicitType) ? 128

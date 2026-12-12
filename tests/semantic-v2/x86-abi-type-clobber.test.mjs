@@ -350,14 +350,19 @@ test('Win64 call clobbers preserve xmm6-xmm15 low 128 bits while invalidating vo
     });
     const ssa = buildSemanticSsa(ir, cfg);
     const v1 = projectSemanticIrV2ToLegacyV1(ir, { cfg, ssa, abiAdapter });
+    // The normal projection must preserve a low-only value without a
+    // separate facade restoration pass.
+    const rawRead = v1.instructions.find((i) => i.row > (v1.instructions.find((j) => j.op === 'call')?.row ?? Infinity)
+      && i.extra?.stateRead?.physicalIdentity?.registerId === 'ymm6');
+    const rawReadValue = rawRead?.args?.[0]?.value;
     const observer = restoreCanonicalPreservedStateReads(v1, abiAdapter);
-    return { v1, observer };
+    return { v1, observer, rawReadValue };
   }
 
   try {
     // 1. Win64: xmm6 value kept across call -> low 128 bits preserved.
     {
-      const { v1, observer } = projectAndRestore('win64_xmm6_preserved', [
+      const { v1, rawReadValue } = projectAndRestore('win64_xmm6_preserved', [
         ['movaps xmm6, xmm0', [0x0f, 0x28, 0xf0]],
         ['call +0x1000', [0xe8, 0x00, 0x10, 0x00, 0x00]],
         ['movaps xmm0, xmm6', [0x0f, 0x28, 0xc6]],
@@ -369,8 +374,7 @@ test('Win64 call clobbers preserve xmm6-xmm15 low 128 bits while invalidating vo
       const postRead = v1.instructions.find((i) => i.row > call.row && i.extra?.stateRead?.physicalIdentity?.registerId === 'ymm6');
       assert.equal(postRead.args[0].value.id, preWrite.dst.id);
       assert.equal(postRead.extra.abiPreservedState, true);
-      const rec = observer.records.find((r) => r.registerId === 'ymm6');
-      assert.equal(rec?.partialVectorPreserved?.preservedLowBits, 128);
+      assert.equal(rawReadValue.id, preWrite.dst.id, 'ordinary projection preserves the low lane');
     }
 
     // 2. Win64: full 256-bit ymm6 read across call -> upper lanes volatile, must stay UNDEF.
@@ -539,5 +543,63 @@ test('Win64 partialVectorClobbers direct-arg rejects upper-lane BFX extract with
     const observer = restoreCanonicalPreservedStateReads(projected, win64);
     assert.equal(observer.count, 0, 'upper-lane BFX extract must never be restored via argBits<=128 fallback');
     assert.equal(highExtract.args[0].value.id, undefVal.id);
+  }
+});
+
+test('#10045: explicit call state writes block all low-lane facade restoration', async () => {
+  const { restoreCanonicalPreservedStateReads } = await import('../../js/ir-core.js');
+  const adapter = semanticAbiAdapter(MICROSOFT_X64_ABI, {architecture:'x86_64',platform:'windows'});
+  for (const explicitlyWritten of [true,false]) {
+    const before = {id:1,reg:'ymm6',kind:'def',bits:256,uses:[],def:null};
+    const pre = {id:1,op:'mov',row:0,block:0,dst:before,args:[],extra:{}};
+    before.def=pre;
+    const call = {id:2,op:'call',row:1,block:0,dst:null,args:[],
+      clobbers:[...adapter.callerSaved()],extra:{explicitStateWrites:explicitlyWritten?['ymm6']:['ymm7']}};
+    const unknown = {id:2,reg:'ymm6',kind:'undef',bits:256,uses:[],def:call};
+    const out = {id:3,reg:null,kind:'def',bits:128,uses:[],def:null};
+    const low = {id:3,op:'bfx',sub:'extract',row:2,block:0,dst:out,
+      args:[{value:unknown,bits:256}],extra:{lsb:0,width:128}};
+    out.def=low; unknown.uses.push(low);
+    const projected={blocks:[{index:0,insts:[pre,call,low],phis:[]}],
+      instructions:[pre,call,low],values:[before,unknown,out],dominators:{0:new Set([0])}};
+    const observer=restoreCanonicalPreservedStateReads(projected,adapter);
+    assert.equal(low.args[0].value,explicitlyWritten?unknown:before);
+    assert.equal(observer.count,explicitlyWritten?0:1);
+  }
+});
+
+test('#10045: an opaque call cannot restore a Win64 lane overwritten by an earlier call', async () => {
+  const { restoreCanonicalPreservedStateReads } = await import('../../js/ir-core.js');
+  const adapter = semanticAbiAdapter(MICROSOFT_X64_ABI, {architecture:'x86_64',platform:'windows'});
+  for (const writesYmm6 of [true, false]) {
+    for (const layout of ['one-block', 'diamond', 'loop', 'unrelated']) {
+      const before = {id:1,reg:'ymm6',kind:'def',bits:256,uses:[],def:null};
+      const pre = {id:1,op:'mov',row:0,block:0,dst:before,args:[],extra:{}};
+      before.def = pre;
+      const overwrite = {id:2,op:'call',row:1,block:0,dst:null,args:[],
+        extra:{explicitStateWrites:[writesYmm6 ? 'ymm6' : 'ymm7']}};
+      const opaque = {id:3,op:'call',row:2,block:0,dst:null,args:[],extra:{}};
+      const unknown = {id:2,reg:'ymm6',kind:'undef',bits:256,uses:[],def:opaque};
+      const out = {id:3,reg:null,kind:'def',bits:128,uses:[],def:null};
+      const low = {id:4,op:'bfx',sub:'extract',row:3,block:0,dst:out,
+        args:[{value:unknown,bits:256}],extra:{lsb:0,width:128}};
+      out.def = low;
+      unknown.uses.push(low);
+      let blocks = [{index:0,insts:[pre,overwrite,opaque,low],pred:[],phis:[]}];
+      let dominators = {0:new Set([0])};
+      if (layout !== 'one-block') {
+        overwrite.block = 1;
+        opaque.block = low.block = 2;
+        blocks = [{index:0,insts:[pre],pred:[],phis:[]},
+          {index:1,insts:[overwrite],pred:layout === 'loop' ? [2] : [0],phis:[]},
+          {index:2,insts:[opaque,low],pred:layout === 'unrelated' ? [0] : [0,1],phis:[]}];
+        dominators = {0:new Set([0]),1:new Set([0,1]),2:new Set([0,2])};
+      }
+      const projected = {blocks, instructions:[pre,overwrite,opaque,low],values:[before,unknown,out],dominators};
+      const blocked = writesYmm6 && layout !== 'unrelated';
+      const observer = restoreCanonicalPreservedStateReads(projected,adapter);
+      assert.equal(low.args[0].value.id, blocked ? unknown.id : before.id, layout);
+      assert.equal(observer.count, blocked ? 0 : 1, layout);
+    }
   }
 });
