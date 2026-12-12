@@ -29,6 +29,7 @@
 - `hex_engine_version() -> uint32_t` (`0x00010000`)
 - `hex_engine_scratch_alloc(uint32_t bytes) -> void*`
 - `hex_engine_scratch_reset() -> void`
+- `hex_engine_decompile_set_abi_profile(uint32_t target_kind) -> HexStatus` and `hex_engine_decompile_get_abi_profile() -> uint32_t`: additive ARM64 ABI-profile exports (0 = AAPCS64, 1 = Darwin ARM64, 2 = Darwin Swift ARM64). Profile state is process-global, persists across decompile/probe calls, and resets on initialization or explicit selection of 0. Invalid profile values are rejected. These exports do not change the existing C ABI signatures; callers requiring them must check availability independently of the existing ABI version.
 - `hex_engine_decompile_arm64(const uint32_t* words, uint32_t word_count, uint64_t base_addr, const char* func_name_utf8, uint32_t func_name_len, uint32_t emit_flags) -> HexStatus`
 - `hex_engine_decompile_get_text_ptr`, `hex_engine_decompile_get_text_len`, `hex_engine_decompile_get_linemap_ptr`, `hex_engine_decompile_get_linemap_count`, `hex_engine_decompile_get_loss_flags`
 - `hex_engine_decompile_set_rodata_slice`, `hex_engine_decompile_clear_rodata_slice`
