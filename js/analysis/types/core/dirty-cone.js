@@ -134,11 +134,15 @@ export class DirtyConeIndex {
     return affected;
   }
 
-  _resolveSeedFuncs(seed) {
+  _resolveSeedFuncs(seed, seen = new WeakSet()) {
     const out = [];
-    if (!seed) return out;
+    if (seed === null || seed === undefined) return out;
     if (typeof seed === 'string' || typeof seed === 'number' || typeof seed === 'bigint') {
       return [seed];
+    }
+    if (typeof seed === 'object') {
+      if (seen.has(seed)) return out;
+      seen.add(seed);
     }
     if (seed.kind === 'func' && seed.funcId !== undefined) {
       return [seed.funcId];
@@ -151,12 +155,12 @@ export class DirtyConeIndex {
     }
     if (seed.kind === 'multi' && Array.isArray(seed.seeds)) {
       for (const s of seed.seeds) {
-        out.push(...this._resolveSeedFuncs(s));
+        out.push(...this._resolveSeedFuncs(s, seen));
       }
       return out;
     }
     if (Array.isArray(seed)) {
-      for (const s of seed) out.push(...this._resolveSeedFuncs(s));
+      for (const s of seed) out.push(...this._resolveSeedFuncs(s, seen));
       return out;
     }
     return out;
@@ -167,12 +171,25 @@ export class DirtyConeIndex {
    * Respects depth bounds, total node budget, sync/async wave split, and POLYMORPHIC barriers.
    */
   computeDirtyCone(seed, options = {}) {
-    const maxUpstreamDepth =
-      options.maxUpstreamDepth ?? DEFAULT_DIRTY_CONE_OPTIONS.maxUpstreamDepth;
-    const maxDownstreamDepth =
-      options.maxDownstreamDepth ?? DEFAULT_DIRTY_CONE_OPTIONS.maxDownstreamDepth;
-    const maxNodes = options.maxNodes ?? options.budget ?? DEFAULT_DIRTY_CONE_OPTIONS.maxNodes;
-    const syncBudget = options.syncBudget ?? DEFAULT_DIRTY_CONE_OPTIONS.syncBudget;
+    const normLimit = (val, fallback) => {
+      if (val === undefined || val === null) return fallback;
+      const n = Number(val);
+      if (!Number.isFinite(n) || n < 0) return fallback;
+      return Math.floor(n);
+    };
+    const maxUpstreamDepth = normLimit(
+      options.maxUpstreamDepth,
+      DEFAULT_DIRTY_CONE_OPTIONS.maxUpstreamDepth
+    );
+    const maxDownstreamDepth = normLimit(
+      options.maxDownstreamDepth,
+      DEFAULT_DIRTY_CONE_OPTIONS.maxDownstreamDepth
+    );
+    const maxNodes = normLimit(
+      options.maxNodes ?? options.budget,
+      DEFAULT_DIRTY_CONE_OPTIONS.maxNodes
+    );
+    const syncBudget = normLimit(options.syncBudget, DEFAULT_DIRTY_CONE_OPTIONS.syncBudget);
     const stopAtPolymorphic =
       options.stopAtPolymorphic ?? DEFAULT_DIRTY_CONE_OPTIONS.stopAtPolymorphic;
     const direction = options.direction || 'both'; // 'both' | 'upstream' | 'downstream'
@@ -228,6 +245,8 @@ export class DirtyConeIndex {
           }
           visited.set(nxt, { depth: depth + 1, dir });
           ordered.push(nxt);
+        } else if (depth + 1 < visited.get(nxt).depth) {
+          visited.get(nxt).depth = depth + 1;
         }
         queue.push({ id: nxt, depth: depth + 1 });
       }

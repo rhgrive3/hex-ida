@@ -34,10 +34,10 @@ function undefinedRecord(resultClass, mask, condition = null) {
     id: `undefined-${resultClass}`, kind: 'undefined', ordering: null, descriptor,
     evidenceScope: 'contract-transport-only', expectedClassification: 'exact/equivalent',
     mustPreserve: {
-      // The masked add has two literal input nodes and one result node. Each
-      // inherits the source descriptor and must project conservatively.
-      memory: [], memorySsa: [], projectedMemory: [], undefinedResults: [descriptor, descriptor, descriptor],
-      maskedOutputs: [0, 1, 2].map(() => ({ op: 'unknown', descriptor, concreteDestination: false })),
+      // HEX-936: only the result-producing add node carries undefinedResult;
+      // helper literal const inputs remain defined constants.
+      memory: [], memorySsa: [], projectedMemory: [], undefinedResults: [descriptor],
+      maskedOutputs: [{ op: 'unknown', descriptor, concreteDestination: false }],
     },
     mustForbid: ['undefined-descriptor-loss', 'mask-or-condition-change', 'concrete-masked-output'],
     litmus: null,

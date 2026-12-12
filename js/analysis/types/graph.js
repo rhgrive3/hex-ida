@@ -395,8 +395,11 @@ function mergeCompatibleHardClaims(entityId, layer, claims, sccContext = null) {
   }
 
   if (layer === 'structural') {
-    const declaredKinds = [...new Set(descriptors.filter(d => d.offset == null && d.kind != null).map(d => d.kind))];
+    const declaredKinds = [...new Set(descriptors.filter(d => d.kind != null && d.kind !== 'field').map(d => d.kind))];
     if (declaredKinds.length > 1) return null;
+    if (declaredKinds.length === 0 && !descriptors.some((d) => d.offset != null || Array.isArray(d.members))) {
+      return null;
+    }
     const kind = declaredKinds[0] ?? 'struct';
     if (!['struct','union'].includes(kind)) {
       // Preserve an existing type constructor; array and pointer declarations
@@ -443,7 +446,7 @@ function mergeCompatibleHardClaims(entityId, layer, claims, sccContext = null) {
     for (const desc of descriptors) {
       if (Array.isArray(desc.members)) {
         rawMembers.push(...desc.members);
-      } else if (desc.offset != null && desc.sizeBytes != null) {
+      } else if (desc.offset != null) {
         rawMembers.push(desc);
       }
       if (isExplicitAggregateDescriptor(desc)) {
@@ -492,9 +495,12 @@ function mergeCompatibleHardClaims(entityId, layer, claims, sccContext = null) {
 
     const updatedMembers = members.map((m) => {
       if (isMemberRecursive(m, entityId, sccMembers)) {
+        const resolvedTarget = canonicalDependencyIdentity(m.targetEntityId)
+          ?? canonicalDependencyIdentity(m.elementEntityId)
+          ?? entityId;
         const memberType = typeof m.memberType === 'object' && m.memberType
           ? { ...m.memberType, isRecursive: true }
-          : { kind: 'pointer', targetEntityId: entityId, isRecursive: true };
+          : { kind: 'pointer', targetEntityId: resolvedTarget, isRecursive: true };
         return { ...m, memberType, isRecursive: true };
       }
       return m;
@@ -561,7 +567,10 @@ function mergeCompatibleHardClaims(entityId, layer, claims, sccContext = null) {
         if (offset < priorEnd) return null;
         priorEnd = offset + size;
       }
-    } else if (updatedMembers.some((member) => exactStructuralInteger(member.sizeBytes) == null)) {
+    } else if (
+      updatedMembers.some((member) => exactStructuralInteger(member.sizeBytes) == null)
+      || updatedMembers.some((member) => exactStructuralInteger(member.offset, 0n) !== 0n)
+    ) {
       return null;
     }
     const structDescriptor = {
@@ -582,7 +591,7 @@ function mergeCompatibleHardClaims(entityId, layer, claims, sccContext = null) {
 
   const merged = {};
   if (layer === 'nominal') {
-    const names = [...new Set(descriptors.flatMap((descriptor) => [descriptor.name, ...(descriptor.aliases ?? [])]).filter(Boolean))].sort();
+    const names = [...new Set(descriptors.flatMap((descriptor) => [descriptor.name, ...(Array.isArray(descriptor.aliases) ? descriptor.aliases : [])]).filter(Boolean))].sort();
     if (names.length > 0) {
       merged.name = names[0];
       merged.aliases = names;

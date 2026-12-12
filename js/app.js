@@ -738,6 +738,8 @@ export class App {
     if (this.dom?.stAuto?.classList?.contains?.('auto-hud')) this.dom.stAuto.remove?.();
     clearTimeout(this._sampleGuideTimer);
     this._sampleGuideTimer = null;
+    clearTimeout(this._v6AutoDeferTimer);
+    this._v6AutoDeferTimer = null;
     this._unsubAutoAnalysisStatus?.();
     this._unsubAutoAnalysisStatus = null;
     this._resetDeltaReadiness();
@@ -1431,7 +1433,8 @@ export class App {
           ? Math.max(1,Math.min(remaining,Number((BigInt(remaining)*size+remainingBytes-1n)/remainingBytes))) : 0;
         if(share<=0){reasons.push(`function-global-budget:${r.id}`);results.push({regionId:r.id,complete:false,skipped:true});remainingBytes-=size;continue;}
         try{
-          const guessReq = this.backend.guessFunctions(r.id,share,progressFn&&((p)=>{ if(!fnController.signal.aborted) progressFn({phase:'functions',done:i+(p.all?Math.min(1,p.done/p.all):0),all:targets.length,region:r.id}); }));
+          let regionProgress=0;
+          const guessReq = this.backend.guessFunctions(r.id,share,progressFn&&((p)=>{ if(fnController.signal.aborted) return; const ratio=Number.isFinite(p?.done)&&Number.isFinite(p?.all)&&p.all>0?Math.max(0,Math.min(1,p.done/p.all)):0; regionProgress=Math.max(regionProgress,ratio); progressFn({phase:'functions',done:i+regionProgress,all:targets.length,region:r.id}); }));
           const res = await new Promise((resolve, reject) => {
             if (fnController.signal.aborted) { try { /** @type {any} */ (guessReq)?.cancel?.(); } catch { recordFallback('app:guess_functions_cancel'); } reject(appProducerAbortError(fnController.signal)); return; }
             let settled = false;
@@ -1561,7 +1564,8 @@ export class App {
         const r=regions[i], size=BigInt(r.size);
         if(epoch!==this.backend.gen)return null;
         try{
-          const scanReq=this.backend.scanProgram(r.id,progressFn&&((p)=>{ if(!controller.signal.aborted) progressFn({phase:'scan',done:i+(p.all?Math.min(1,p.done/p.all):0),all:regions.length,region:r.id}); }),{
+          let regionProgress=0;
+          const scanReq=this.backend.scanProgram(r.id,progressFn&&((p)=>{ if(controller.signal.aborted) return; const ratio=Number.isFinite(p?.done)&&Number.isFinite(p?.all)&&p.all>0?Math.max(0,Math.min(1,p.done/p.all)):0; regionProgress=Math.max(regionProgress,ratio); progressFn({phase:'scan',done:i+regionProgress,all:regions.length,region:r.id}); }),{
             architecture:this.store.get('architecture') || this.currentSlice?.()?.capability?.architecture || 'unknown',
             callLimit:share(calls,size,remainingBytes),refLimit:share(refs,size,remainingBytes),kindLimit:share(kinds,size,remainingBytes),
           });

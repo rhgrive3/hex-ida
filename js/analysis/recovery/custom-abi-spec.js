@@ -30,8 +30,15 @@ export const CUSTOM_ABI_PIN_MASK = 0x0007ffff;
 
 function toBigIntVa(v) {
   if (typeof v === 'bigint') return v;
-  if (typeof v === 'number') return BigInt(Math.trunc(v));
-  if (typeof v === 'string') return BigInt(v.trim());
+  if (typeof v === 'number') return Number.isFinite(v) ? BigInt(Math.trunc(v)) : 0n;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!/^[+-]?(?:0[xX][0-9a-fA-F]+|\d+)$/.test(s)) return 0n;
+    const neg = s.startsWith('-');
+    const body = neg || s.startsWith('+') ? s.slice(1) : s;
+    const mag = BigInt(body);
+    return neg ? -mag : mag;
+  }
   return 0n;
 }
 
@@ -92,7 +99,9 @@ function parseLocationToken(locExpr, archAdapter) {
 
   // Pair location: e.g. `x0:x1` or `v0:v1`
   if (raw.includes(':')) {
-    const [loTok, hiTok] = raw.split(':').map((s) => s.trim());
+    const parts = raw.split(':').map((s) => s.trim());
+    if (parts.length !== 2) return { ok: false, reason: 'invalid_pair_location' };
+    const [loTok, hiTok] = parts;
     const loRes = parseLocationToken(loTok, archAdapter);
     const hiRes = parseLocationToken(hiTok, archAdapter);
     if (!loRes.ok || !hiRes.ok) return { ok: false, reason: 'invalid_pair_location' };
@@ -319,9 +328,45 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
     return { ok: false, reason: 'arg_count_out_of_range' };
   }
   const spPurgeBytes = Number(spec.spPurgeBytes ?? 0);
-  if (!Number.isInteger(spPurgeBytes) || spPurgeBytes < 0 || spPurgeBytes % 16 !== 0) {
+  if (!Number.isInteger(spPurgeBytes) || spPurgeBytes < 0 || spPurgeBytes > 65535 || spPurgeBytes % 16 !== 0) {
     return { ok: false, reason: 'sp_purge_not_16b_aligned' };
   }
+  const abiFlags = Number(spec.abiFlags ?? 0);
+  const KNOWN_ABI_FLAGS =
+    ABI_FLAGS.USERPURGE | ABI_FLAGS.VARIADIC | ABI_FLAGS.CUSTOM_CLOBBER | ABI_FLAGS.PRESERVE_ALL;
+  if (!Number.isInteger(abiFlags) || abiFlags < 0 || (abiFlags & ~KNOWN_ABI_FLAGS) !== 0) {
+    return { ok: false, reason: 'invalid_abi_flags' };
+  }
+  if (
+    (abiFlags & (ABI_FLAGS.CUSTOM_CLOBBER | ABI_FLAGS.PRESERVE_ALL)) ===
+    (ABI_FLAGS.CUSTOM_CLOBBER | ABI_FLAGS.PRESERVE_ALL)
+  ) {
+    return { ok: false, reason: 'conflicting_abi_flags' };
+  }
+  if (spPurgeBytes > 0 && (abiFlags & ABI_FLAGS.USERPURGE) === 0) {
+    return { ok: false, reason: 'sp_purge_requires_userpurge' };
+  }
+
+  const isFpOrLr = (reg) =>
+    archAdapter && typeof archAdapter.isFrameOrLinkReg === 'function'
+      ? Boolean(archAdapter.isFrameOrLinkReg(reg))
+      : reg === 29 || reg === 30;
+
+  const isValidWidthForKind = (kind, width) => {
+    if (kind === ABI_LOC_KIND.GPR) return width === 1 || width === 2 || width === 4 || width === 8;
+    if (kind === ABI_LOC_KIND.GPR_PAIR || kind === ABI_LOC_KIND.FPR_PAIR) return width === 8 || width === 16;
+    if (kind === ABI_LOC_KIND.FPR_SIMD || kind === ABI_LOC_KIND.STACK) {
+      return width === 1 || width === 2 || width === 4 || width === 8 || width === 16;
+    }
+    return false;
+  };
+
+  const resolveLocWidth = (loc, kind) => {
+    if (loc.byteWidth === undefined) {
+      return kind === ABI_LOC_KIND.GPR_PAIR || kind === ABI_LOC_KIND.FPR_PAIR ? 16 : 8;
+    }
+    return Number(loc.byteWidth);
+  };
 
   const validateLoc = (loc, isArg) => {
     if (!loc) return { ok: false, reason: 'missing_loc' };
@@ -329,10 +374,22 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
     if (!Number.isInteger(kind) || kind < 0 || kind > ABI_LOC_KIND.STACK) {
       return { ok: false, reason: 'invalid_loc_kind' };
     }
-    if (kind === ABI_LOC_KIND.NONE) return { ok: true };
+    const locFlags = Number(loc.locFlags ?? 0);
+    const KNOWN_LOC_FLAGS =
+      ABI_LOC_FLAGS.HIDDEN_THIS | ABI_LOC_FLAGS.SRET | ABI_LOC_FLAGS.SIGN_EXT | ABI_LOC_FLAGS.ALLOW_FP_LR;
+    if (!Number.isInteger(locFlags) || locFlags < 0 || (locFlags & ~KNOWN_LOC_FLAGS) !== 0) {
+      return { ok: false, reason: 'invalid_loc_flags' };
+    }
+    if (kind === ABI_LOC_KIND.NONE) {
+      return isArg ? { ok: false, reason: 'arg_loc_none_forbidden' } : { ok: true };
+    }
+    const width = resolveLocWidth(loc, kind);
+    if (!Number.isInteger(width) || !isValidWidthForKind(kind, width)) {
+      return { ok: false, reason: 'invalid_byte_width' };
+    }
     if (kind === ABI_LOC_KIND.STACK) {
       const off = Number(loc.spOffset ?? -1);
-      if (!Number.isInteger(off) || off < 0 || off > 4096) {
+      if (!Number.isInteger(off) || off < 0 || off > 4096 || off + width > 4096) {
         return { ok: false, reason: 'invalid_stack_offset' };
       }
       return { ok: true };
@@ -346,11 +403,8 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
       return { ok: false, reason: 'sp_reg_forbidden' };
     }
     if (
-      isArg &&
       (kind === ABI_LOC_KIND.GPR || kind === ABI_LOC_KIND.GPR_PAIR) &&
-      archAdapter &&
-      typeof archAdapter.isFrameOrLinkReg === 'function' &&
-      archAdapter.isFrameOrLinkReg(r) &&
+      isFpOrLr(r) &&
       ((loc.locFlags ?? 0) & ABI_LOC_FLAGS.ALLOW_FP_LR) === 0
     ) {
       return { ok: false, reason: 'fp_lr_requires_allow_flag' };
@@ -364,11 +418,8 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
         return { ok: false, reason: 'sp_reg_forbidden' };
       }
       if (
-        isArg &&
         kind === ABI_LOC_KIND.GPR_PAIR &&
-        archAdapter &&
-        typeof archAdapter.isFrameOrLinkReg === 'function' &&
-        archAdapter.isFrameOrLinkReg(rHi) &&
+        isFpOrLr(rHi) &&
         ((loc.locFlags ?? 0) & ABI_LOC_FLAGS.ALLOW_FP_LR) === 0
       ) {
         return { ok: false, reason: 'fp_lr_requires_allow_flag' };
@@ -383,6 +434,7 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
   }
 
   const seenRegs = new Set();
+  const seenStackSlots = [];
   const argLocs = spec.argLocs || [];
   for (let i = 0; i < argCount; i++) {
     const loc = argLocs[i];
@@ -406,6 +458,15 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
         if (seenRegs.has(k2)) return { ok: false, reason: `duplicate_register:${k2}` };
         seenRegs.add(k2);
       }
+    } else if (loc.locKind === ABI_LOC_KIND.STACK) {
+      const lo = Number(loc.spOffset);
+      const hi = lo + resolveLocWidth(loc, ABI_LOC_KIND.STACK);
+      for (const slot of seenStackSlots) {
+        if (lo < slot.hi && slot.lo < hi) {
+          return { ok: false, reason: `overlapping_stack_slot:${lo}` };
+        }
+      }
+      seenStackSlots.push({ lo, hi });
     }
   }
 
@@ -421,7 +482,8 @@ export function projectCustomAbiToSig16(spec, inoutSig16 = {}, inoutPinMask = 0,
 
   let gpArgMask = 0;
   let fpArgMask = 0;
-  for (let i = 0; i < spec.argCount; i++) {
+  const argCount = Number(spec.argCount ?? spec.argLocs?.length ?? 0);
+  for (let i = 0; i < argCount; i++) {
     const loc = spec.argLocs[i];
     if (loc.locKind === ABI_LOC_KIND.GPR && loc.regId < 8) gpArgMask |= 1 << loc.regId;
     if (loc.locKind === ABI_LOC_KIND.GPR_PAIR) {
@@ -463,10 +525,15 @@ export function projectCustomAbiToSig16(spec, inoutSig16 = {}, inoutPinMask = 0,
 
 function writeAbiLoc(dv, offset, loc) {
   const l = loc || emptyAbiLoc();
-  dv.setUint8(offset + 0, (l.locKind ?? 0) & 0xff);
+  const kind = (l.locKind ?? 0) & 0xff;
+  const fallbackWidth =
+    kind === ABI_LOC_KIND.NONE
+      ? 0
+      : (kind === ABI_LOC_KIND.GPR_PAIR || kind === ABI_LOC_KIND.FPR_PAIR ? 16 : 8);
+  dv.setUint8(offset + 0, kind);
   dv.setUint8(offset + 1, (l.regId ?? 0xff) & 0xff);
   dv.setUint8(offset + 2, (l.regIdHi ?? 0xff) & 0xff);
-  dv.setUint8(offset + 3, (l.byteWidth ?? 0) & 0xff);
+  dv.setUint8(offset + 3, (l.byteWidth === undefined ? fallbackWidth : l.byteWidth) & 0xff);
   dv.setInt16(offset + 4, l.spOffset ?? 0, true);
   dv.setUint16(offset + 6, (l.locFlags ?? 0) & 0xffff, true);
 }
@@ -480,7 +547,7 @@ export function exportCustomAbiWasm192(spec) {
   dv.setBigUint64(0x00, BigInt.asUintN(64, toBigIntVa(spec.funcVa ?? 0n)), true);
   dv.setUint32(0x08, (spec.abiFlags ?? 0) >>> 0, true);
   dv.setUint16(0x0c, (spec.spPurgeBytes ?? 0) & 0xffff, true);
-  dv.setUint8(0x0e, (spec.argCount ?? 0) & 0xff);
+  dv.setUint8(0x0e, Number(spec.argCount ?? spec.argLocs?.length ?? 0) & 0xff);
   dv.setUint8(0x0f, computeRetCount(spec.retLoc) & 0xff);
   writeAbiLoc(dv, 0x10, spec.retLoc);
   dv.setUint32(0x18, (spec.retHexType ?? 0) >>> 0, true);
@@ -504,7 +571,7 @@ export class CustomAbiStore {
 
   set(funcVa, spec) {
     const vaBig = toBigIntVa(funcVa);
-    const full = { ...spec, funcVa: vaBig, retCount: computeRetCount(spec.retLoc) };
+    const full = { ...spec, funcVa: vaBig, argCount: spec.argCount ?? spec.argLocs?.length ?? 0, retCount: computeRetCount(spec.retLoc) };
     const check = validateCustomAbiSpec(full, this.archAdapter);
     if (!check.ok) return { ok: false, reason: check.reason };
     this.specs.set(vaBig, full);

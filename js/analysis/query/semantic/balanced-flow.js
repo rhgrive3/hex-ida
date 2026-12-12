@@ -29,6 +29,10 @@ export function flowStateKey(nodeId, context, waypoint, kindMask) { return JSON.
  * Returning through a different callsite is impossible in either direction.
  */
 export function transferBalancedFlow(state, edge, { direction, maxCallDepth, flowKinds }) {
+  if (direction !== 'forward' && direction !== 'backward') contractFail('flow-direction');
+  if (typeof maxCallDepth !== 'number' || !Number.isSafeInteger(maxCallDepth) || maxCallDepth < 0) {
+    contractFail('flow-max-call-depth');
+  }
   const facts = flowKinds === null ? state.kindMask
     : state.kindMask & (edge.flowKinds == null ? ALL_FACTS : flowKindMask(edge.flowKinds));
   if (!facts) return { state: null, cut: null };

@@ -275,18 +275,21 @@ export function resolveRiscvIsaProfile(metadata, address, options = {}) {
     return start !== null && end !== null && target >= start && target < end;
   }) || null;
   const mappings = Array.isArray(metadata.mappings) ? metadata.mappings : [];
+  let selectedAddress = null;
   for (const mapping of mappings) {
     if (!mapping || typeof mapping !== 'object') continue;
     const mappingAddress = mapping.address == null ? null : strictAddress(mapping.address);
-    if (mappingAddress === null) continue;
-    if (mappingAddress > target) break;
+    if (mappingAddress === null || mappingAddress > target) continue;
     const mappingSectionIndex = mapping.sectionIndex == null ? null : strictIndex(mapping.sectionIndex);
     if (mapping.sectionIndex != null && mappingSectionIndex === null) continue;
     const containingSectionIndex = containingSection?.sectionIndex == null ? null : strictIndex(containingSection.sectionIndex);
     if (containingSection && mappingSectionIndex != null && mappingSectionIndex !== containingSectionIndex) continue;
     if (containingSection && mapping.sectionIndex == null) continue;
     if (!containingSection && Array.isArray(metadata.sections) && metadata.sections.length && mapping.sectionIndex != null) continue;
-    selected = mapping;
+    if (selectedAddress === null || mappingAddress >= selectedAddress) {
+      selectedAddress = mappingAddress;
+      selected = mapping;
+    }
   }
   if (selected?.kind === 'data') return Object.freeze({ code:false, exact:true, evidence:'mapping-symbol-data' });
   if (selected && selected.kind !== 'instruction') return options.allowAssumed === false ? null : fallback;

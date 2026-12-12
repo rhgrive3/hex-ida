@@ -48,9 +48,11 @@ function workerLookup(file, slide, runtimeAddress, { signal, timeoutMs = 30000 }
         reject(new Error('dyld runtime lookup timed out'));
       }, timeoutMs);
     }
+    const requestId = 1;
     worker.onmessage = (event) => {
       if (settled) return;
       const message = event.data || {};
+      if (message.id !== undefined && message.id !== requestId) return;
       cleanup();
       if (message.ok) resolve(message);
       else reject(new Error(message.error || 'dyld runtime lookup failed'));
@@ -66,7 +68,7 @@ function workerLookup(file, slide, runtimeAddress, { signal, timeoutMs = 30000 }
       reject(new Error('dyld runtime worker message error'));
     };
     try {
-      worker.postMessage({ id:1, file, slide:String(slide), address:String(runtimeAddress) });
+      worker.postMessage({ id:requestId, file, slide:String(slide), address:String(runtimeAddress) });
     } catch (error) {
       cleanup();
       reject(error);
@@ -178,8 +180,14 @@ export function installDyldRuntimeNavigation(app) {
       const unslid = result.unslidAddress == null ? null : BigInt(result.unslidAddress);
       let opened = false;
       if (unslid != null) {
-        const target = (app.store.get('regions') || []).find((region) =>
-          region?.size > 0n && unslid >= region.vmAddr && unslid < region.vmAddr + region.size);
+        const target = (app.store.get('regions') || []).find((region) => {
+          if (region?.size == null || region?.vmAddr == null) return false;
+          try {
+            const size = typeof region.size === 'bigint' ? region.size : BigInt(region.size);
+            const vmAddr = typeof region.vmAddr === 'bigint' ? region.vmAddr : BigInt(region.vmAddr);
+            return size > 0n && unslid >= vmAddr && unslid < vmAddr + size;
+          } catch { return false; }
+        });
         if (target) {
           app.selectRegion(target, { silent:true });
           opened = app.goToAddress(unslid, { announce:true, label:pick('実行時アドレス', 'Runtime address') });

@@ -554,13 +554,23 @@ export class SymbolIndex {
 
     if (base == null || !name) return null;
 
-    /* Do not leak a label from a previous function into an unnamed function.
+    /* Do not leak a label across executable-region boundaries or gaps. */
+    if (this.functionRegions.length > 0 && addr !== base) {
+      const baseRegion = this._functionRegion(base);
+      const addrRegion = this._functionRegion(addr);
+      if (baseRegion !== addrRegion) return null;
+    }
+
+    /* Do not leak a label from a previous function into an unnamed function,
+       or past the declared/topology end of the containing function.
        Local labels/symbols inside the current function remain valid because their
-       address is >= the current function start. */
+       address is >= the current function start and < function end. */
     const fi = this._floorFuncs(addr);
     if (fi >= 0) {
       const functionStart = this.funcs[fi];
       if (base < functionStart) return null;
+      const fnEnd = this._functionEnd(fi);
+      if (fnEnd != null && addr >= fnEnd && base < fnEnd) return null;
     }
 
     const delta = addr - base;
@@ -586,6 +596,7 @@ export class SymbolIndex {
 
   /** そのアドレスが関数の先頭かどうか。 */
   isFunctionStart(addr) {
+    if (!isCanonicalAddress(addr)) return false;
     const i = this._floorFuncs(addr);
     return i >= 0 && this.funcs[i] === addr;
   }
@@ -602,7 +613,15 @@ export class SymbolIndex {
         out.push({ start, end: start + size, id: region.id ?? null });
       } catch { /* malformed/untrusted region metadata: ignore */ }
     }
-    out.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+    out.sort((a, b) => (
+      a.start < b.start ? -1 : a.start > b.start ? 1
+        : a.end > b.end ? -1 : a.end < b.end ? 1 : 0
+    ));
+    let maxEnd = 0n;
+    for (let i = 0; i < out.length; i++) {
+      if (out[i].end > maxEnd) maxEnd = out[i].end;
+      out[i].maxEnd = maxEnd;
+    }
     this.functionRegions = out;
     if (bump) this.gen = ++SymbolIndex.gen;
     return out.length;
@@ -646,6 +665,7 @@ export class SymbolIndex {
    * Raw declared/source function end, ignoring any effective split overlay.
    * Presentation and provenance read this; ownership reads `_functionEnd`. */
   declaredFunctionEnd(addr) {
+    if (!isCanonicalAddress(addr)) return null;
     const i = this._floorFuncs(addr);
     if (i < 0 || this.funcs[i] !== addr) return null;
     if (!this.funcEnds || i >= this.funcEnds.length) return null;
@@ -708,6 +728,7 @@ export class SymbolIndex {
    * exact function extent ではないため、exact start 以外の containment には使わない。
    */
   functionAnalysisWindow(addr) {
+    if (!isCanonicalAddress(addr)) return null;
     const i = this._floorFuncs(addr);
     if (i < 0 || this.funcs[i] !== addr) return null;
     if (this._functionEnd(i) != null) return null;
@@ -741,6 +762,7 @@ export class SymbolIndex {
 
   /** addr を含む関数の解析窓の右端（先頭でなくても、floor した関数の窓）。締める境界が無ければ null。 */
   functionWindowBound(addr) {
+    if (!isCanonicalAddress(addr)) return null;
     const i = this._floorFuncs(addr);
     if (i < 0) return null;
     const start = this.funcs[i];
@@ -765,6 +787,7 @@ export class SymbolIndex {
    * exact start は常に自身の所有。
    */
   functionStartAt(addr) {
+    if (!isCanonicalAddress(addr)) return null;
     const i = this._floorFuncs(addr);
     if (i < 0) return null;
     const start = this.funcs[i];
@@ -788,6 +811,7 @@ export class SymbolIndex {
 
   /** そのアドレスを含む関数の {start, end}。分からなければ null。 */
   functionAt(addr) {
+    if (!isCanonicalAddress(addr)) return null;
     const i = this._floorFuncs(addr);
     if (i < 0) return null;
     const start = this.funcs[i];

@@ -188,3 +188,22 @@ function aggregate({ members, nestedMembers = members, padding, nestedPadding = 
 }
 
 console.log('issue #5550 aggregate layout semantic descriptor equality regression: ok');
+
+// Clang arm64-apple-darwin: packed { char tag; unsigned long long value; }
+// has sizeof=9, alignof=1, offsetof(value)=1. Evidence uses effective field alignment.
+{
+  const word = { bits:64, bytes:8, byteOffset:0, alignment:8 };
+  const bad = { bits:72, bytes:9, alignment:2, members:[word], padding:[{byteOffset:8,bytes:1}] };
+  assert.equal(canonicalAggregateLayout(bad),null);
+  assert.equal(canonicalAggregateLayout({...bad,alignment:8}),null);
+  assert.equal(canonicalAggregateLayout({bits:64,bytes:8,alignment:2,members:[word]}),null);
+  assert.equal(canonicalAggregateLayout({bits:64,bytes:8,layout:{alignment:2,members:[word]}}),null);
+  assert.ok(canonicalAggregateLayout({bits:64,bytes:8,alignment:8,members:[word]}));
+  const packed = { bits:72, bytes:9, alignment:1, members:[
+    {bits:8,bytes:1,byteOffset:0,alignment:1},
+    {bits:64,bytes:8,byteOffset:1,alignment:1},
+  ] };
+  assert.ok(canonicalAggregateLayout(packed));
+  assert.equal(canonicalAggregateLayout({...packed,alignment:2}),null);
+  assert.equal(canonicalAggregateLayout({bits:72,bytes:9,alignment:1,members:[{...bad,byteOffset:0}]}),null);
+}

@@ -62,7 +62,12 @@ function hasArm64EncodingEvidence(decoded) {
 }
 
 export function isArm64ePacmInstruction(decoded) {
-  return mnemonicOf(decoded) === 'pacm' || arm64DecodedEncodingWord(decoded) === ARM64E_PACM_ENCODING_WORD;
+  const mnemonic = mnemonicOf(decoded);
+  if (mnemonic === 'pacm') return true;
+  if (arm64DecodedEncodingWord(decoded) === ARM64E_PACM_ENCODING_WORD) {
+    return mnemonic === '' || mnemonic === 'hint';
+  }
+  return false;
 }
 
 function isArm64ePacmCandidate(decoded) {
@@ -155,7 +160,12 @@ function enableState(context) {
 }
 
 function liftPacm(decoded, context, instructionId) {
-  if (mnemonicOf(decoded) === 'pacm' && operandList(decoded).length !== 0) {
+  const mnemonic = mnemonicOf(decoded);
+  const operands = operandList(decoded);
+  if (mnemonic === 'pacm' && operands.length !== 0) {
+    return malformedDirectPacm(decoded, context, instructionId);
+  }
+  if (mnemonic === 'hint' && !(operands.length === 1 && immediateValue(operands[0]) === 0x27n)) {
     return malformedDirectPacm(decoded, context, instructionId);
   }
 

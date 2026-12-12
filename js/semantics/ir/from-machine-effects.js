@@ -5,6 +5,7 @@ import { SEMANTIC_RETURN_CONTROL_TARGET_SCHEMA } from './nodes.js';
 import {
   createLoweringOrigin,
   createPhysicalStateVariable,
+  createPhysicalStateVariableFromId,
   machineValueMachineType,
   machineValueReferenceKey,
   normalizeMachineEffectBundleForSemanticIr,
@@ -165,7 +166,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
     });
   }
 
-  function machineAttributes(effect, extra = {}) {
+  function machineAttributes(effect, extra = {}, { includeUndefinedResult = true } = {}) {
     const operation = effect.operation ?? null;
     return {
       machineEffects: {
@@ -175,7 +176,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
         bundleCompleteness: bundle.completeness,
         sourceEffectId: effect.sourceEffectId,
         ...(operation == null ? {} : { operationKind: operation.kind }),
-        ...(operation?.undefinedResult == null ? {} : { undefinedResult: operation.undefinedResult }),
+        ...(includeUndefinedResult && operation?.undefinedResult != null ? { undefinedResult: operation.undefinedResult } : {}),
         ...(operation?.metadata == null ? {} : { operationMetadata: operation.metadata }),
         ...(bundle.metadata == null ? {} : { bundleMetadata: bundle.metadata }),
         ...(bundle.possibleFaults.length ? { possibleFaults: bundle.possibleFaults } : {}),
@@ -289,7 +290,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
       kind: 'const',
       blockId,
       outputs: [valueId],
-      attributes: machineAttributes(effect, { constant: machineValue }),
+      attributes: machineAttributes(effect, { constant: machineValue }, { includeUndefinedResult: false }),
       sourceEffectIds: [effect.sourceEffectId],
       origin,
     });
@@ -319,7 +320,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
       blockId,
       outputs: [valueId],
       variable,
-      attributes: machineAttributes(effect, { implicitFromMachineValue: true }),
+      attributes: machineAttributes(effect, { implicitFromMachineValue: true }, { includeUndefinedResult: false }),
       sourceEffectIds: [effect.sourceEffectId],
       origin,
     });
@@ -559,14 +560,21 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
     };
   }
 
-  function stateVariableFromRegisterId(registerId) {
-    const id = String(registerId);
-    return {
-      key: `physical-state:${stableDigest({ kind: 'register', registerId: id })}`,
-      kind: 'physical-state',
-      scope: 'function',
-      physicalIdentity: { kind: 'register', registerId: id },
-    };
+  function stateVariableFromPhysicalId(id) {
+    return createPhysicalStateVariableFromId(id);
+  }
+
+  function collectIntrinsicStateVariables(registerIds, flagIds) {
+    const byKey = new Map();
+    for (const id of registerIds ?? []) {
+      const variable = stateVariableFromPhysicalId(id);
+      byKey.set(variable.key, variable);
+    }
+    for (const flagId of flagIds ?? []) {
+      const variable = createPhysicalStateVariable({ kind: 'flag', flagId });
+      byKey.set(variable.key, variable);
+    }
+    return [...byKey.values()];
   }
 
   function lowerIntrinsicMemoryScope(effect, scope, role) {
@@ -900,8 +908,8 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
       intrinsic: {
         inputs,
         outputs,
-        stateReads: summary.registersRead.map(stateVariableFromRegisterId),
-        stateWrites: summary.registersWritten.map(stateVariableFromRegisterId),
+        stateReads: collectIntrinsicStateVariables(summary.registersRead, summary.flagsRead),
+        stateWrites: collectIntrinsicStateVariables(summary.registersWritten, summary.flagsWritten),
         memoryRead: memoryRead.scope,
         memoryWrite: memoryWrite.scope,
         controlEffects: summary.controlEffects,
@@ -1109,7 +1117,7 @@ function lowerMachineEffectBundleCore(input, context = {}, options = {}, finaliz
         return;
       }
       if (rawTargets.length !== 1) {
-        emitUnknownEffects(effect, 'branch-target-not-single', ['control'], { control });
+        emitUnknownEffects(effect, 'branch-target-cardinality', ['control'], { control, rawTargets });
         return;
       }
       const targets = rawTargets.map((target, index) => ensureControlTargetBlock(target, `branch-${index}`));

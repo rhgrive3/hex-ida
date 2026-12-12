@@ -213,17 +213,10 @@ function cfgMaps(cfg) {
 function dominanceFor(cfg, cache, options = {}) {
   if (!cfg) return null;
   if (!cache.has(cfg)) {
-    try {
-      const domOptions = {};
-      if (options?.signal) domOptions.signal = options.signal;
-      if (options?.budget) domOptions.budget = options.budget;
-      cache.set(cfg, analyzeSemanticDominance(cfg, domOptions));
-    } catch (error) {
-      if (error?.name === 'AbortError' || options?.signal?.aborted) throw error;
-      // A CFG that cannot answer dominance keeps phi-edge validation at the
-      // predecessor-membership level; everything else still fails closed.
-      cache.set(cfg, null);
-    }
+    const domOptions = {};
+    if (options?.signal) domOptions.signal = options.signal;
+    if (options?.budget) domOptions.budget = options.budget;
+    cache.set(cfg, analyzeSemanticDominance(cfg, domOptions));
   }
   return cache.get(cfg);
 }
@@ -347,7 +340,7 @@ export function createSemanticSsaContract(input, options = {}) {
       assertNotAborted(options);
       const prior = definitionByValue.get(incoming.valueId);
       if (!prior) fail('semantic-ssa-dangling-phi-value-id');
-      if (definition.kind === 'phi' && definition.variableKey != null && prior.variableKey !== definition.variableKey) {
+      if (definition.kind === 'phi' && prior.variableKey !== definition.variableKey) {
         fail('semantic-ssa-phi-variable-key-mismatch');
       }
     }
@@ -395,7 +388,7 @@ export function createSemanticSsaContract(input, options = {}) {
         if (prior?.blockId !== cfg.entryBlockId) fail('semantic-ssa-entry-phi-seed-block-mismatch');
         continue;
       }
-      if (!dominance) continue;
+      if (!dominance) fail('semantic-ssa-dominance-unavailable');
       if (prior?.blockId == null || prior.blockId === incoming.predecessorBlockId) continue;
       if (!dominatesBlock(dominance, prior.blockId, incoming.predecessorBlockId)) {
         fail('semantic-ssa-phi-incoming-edge-mismatch');

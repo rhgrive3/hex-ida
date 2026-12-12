@@ -102,6 +102,7 @@ struct SsaCallSite {
   uint32_t arg_value_ids[hex::abi::kMaxClassifierArgs];   // SSA value feeding each arg (kNoVal if unbound)
   uint32_t ret_value_count;
   uint32_t ret_value_ids[hex::abi::kMaxClassifierPieces]; // SSA values defined by the call for each return piece
+  uint32_t swift_error_value_id;       // value defined in x21 by Swift throwing call, else kNoVal
   // Extensions beyond the frozen API (additive):
   // per-arg register piece values (multi-register args: HFA / 128-bit ints / composites).
   uint32_t arg_piece_value_ids[hex::abi::kMaxClassifierArgs][hex::abi::kMaxClassifierPieces];

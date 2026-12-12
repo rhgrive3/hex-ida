@@ -792,9 +792,9 @@ function scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues,
   if (intrinsic.memoryWrite?.scope != null && intrinsic.memoryWrite.scope !== 'none') return false;
   if ((intrinsic.controlEffects?.length ?? 0) > 0) return false;
 
-  const suppressSecondaryFpsr = () => {
-    if (!representedExtraValueIds || outputValues.length < 2) return;
-    const secondary = outputValues[1];
+  const suppressSecondaryFpsr = (index = 1) => {
+    if (!representedExtraValueIds || outputValues.length <= index) return;
+    const secondary = outputValues[index];
     if (secondary?.semanticValueId != null && secondary.bits === 32) {
       secondary.kind = 'undef';
       secondary.compatOmitted = 'projected-arm64-scalar-fp-fpsr';
@@ -877,20 +877,39 @@ function scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues,
     inst.extra.comparison = 'semantic-flag-result';
     inst.extra.intrinsic = intrinsic;
     inst.extra.compatSource = 'exact-arm64-scalar-fp-intrinsic';
-    suppressSecondaryFpsr();
+    const hasSplitNzcvFlags = outputValues.length === 5
+      && outputValues.slice(0, 4).every((value) => value?.bits === 1)
+      && outputValues[4]?.bits === 32;
+    if (hasSplitNzcvFlags && representedExtraValueIds) {
+      for (const extraFlag of outputValues.slice(1, 4)) {
+        if (extraFlag?.semanticValueId != null) {
+          extraFlag.kind = 'undef';
+          extraFlag.compatOmitted = 'projected-arm64-scalar-fp-nzcv-flag';
+          representedExtraValueIds.add(extraFlag.semanticValueId);
+        }
+      }
+      suppressSecondaryFpsr(4);
+    } else {
+      suppressSecondaryFpsr();
+    }
     const fcmpCarrier = context.comparisonCarrierByNodeId?.get(node.id) ?? outputValues[0] ?? null;
+    const fcmpFlagIdentities = new Set(['nzcv', 'NZCV.N', 'NZCV.Z', 'NZCV.C', 'NZCV.V']);
+    let carrierRecorded = false;
     for (const state of intrinsic.stateWrites || []) {
       const identity = legacyPublicStateIdentity(state);
-      if (identity === 'nzcv' && fcmpCarrier && context.physicalStateCurrent) {
-        const entry = {
-          value: fcmpCarrier,
-          sourceSemanticValueId: node.outputs?.[0] ?? null,
-          compareNode: node,
-          origin: node.origin,
-          isComparisonCarrier: true,
-        };
-        for (const flagId of ['nzcv', 'NZCV.N', 'NZCV.Z', 'NZCV.C', 'NZCV.V']) {
-          context.physicalStateCurrent.set(flagId, entry);
+      if (fcmpFlagIdentities.has(identity) && fcmpCarrier && context.physicalStateCurrent) {
+        if (!carrierRecorded) {
+          const entry = {
+            value: fcmpCarrier,
+            sourceSemanticValueId: node.outputs?.[0] ?? null,
+            compareNode: node,
+            origin: node.origin,
+            isComparisonCarrier: true,
+          };
+          for (const flagId of fcmpFlagIdentities) {
+            context.physicalStateCurrent.set(flagId, entry);
+          }
+          carrierRecorded = true;
         }
       } else {
         clearPhysicalState(state, context);
@@ -1037,6 +1056,17 @@ export function projectNode(node, context) {
     });
     inst.dst = primaryOutput;
     attachArgs(inst, inputValues);
+    if (node.kind === 'intrinsic' && node.intrinsic) {
+      inst.extra.intrinsic = node.intrinsic;
+      inst.intrinsicId = attrs.intrinsicId ?? node.operator ?? node.id;
+      if (Array.isArray(node.intrinsic.stateWrites) && node.intrinsic.stateWrites.length > 0) {
+        inst.clobbers = node.intrinsic.stateWrites.map((state) => legacyPublicStateIdentity(state) ?? state.key);
+        for (const state of node.intrinsic.stateWrites) clearPhysicalState(state, context);
+      }
+      if (node.intrinsic.memoryWrite?.scope && node.intrinsic.memoryWrite.scope !== 'none') {
+        inst.memoryBarrier = true;
+      }
+    }
     if (isMemoryRead) {
       inst.memoryAccess = node.memory;
       inst.memoryBarrier = true;
@@ -1076,7 +1106,12 @@ export function projectNode(node, context) {
       if (isAddressConst) {
         inst.extra = { ...(inst.extra || {}), addressDerived: true };
       }
-      if (primaryOutput && c.value != null) primaryOutput.const = BigInt.asUintN(primaryOutput.bits || 64, c.value);
+      if (primaryOutput && c.value != null) {
+        const constBits = primaryOutput.bits || 64;
+        if (Number.isSafeInteger(constBits) && constBits > 0 && constBits <= 4096) {
+          primaryOutput.const = BigInt.asUintN(constBits, c.value);
+        }
+      }
       if (primaryOutput && c.float != null) { primaryOutput.float = c.float; primaryOutput.floatConst = c.float; primaryOutput.constKind = c.constKind || 'float'; }
       break;
     }
@@ -1239,7 +1274,12 @@ export function projectNode(node, context) {
         setBasic(V1_OP.ADDR, node.operator || 'address', []);
         inst.extra.value = c.value;
         inst.extra = { ...(inst.extra || {}), addressDerived: true };
-        if (primaryOutput) primaryOutput.const = BigInt.asUintN(primaryOutput.bits || 64, c.value);
+        if (primaryOutput) {
+          const addrBits = primaryOutput.bits || 64;
+          if (Number.isSafeInteger(addrBits) && addrBits > 0 && addrBits <= 4096) {
+            primaryOutput.const = BigInt.asUintN(addrBits, c.value);
+          }
+        }
       } else if (['add', 'sub'].includes(node.operator) && inputValues.length === 2
         && inputValues.every(value => value.bits === primaryOutput?.bits)) {
         // The canonical address already contains the shift/extension nodes.
@@ -1291,7 +1331,14 @@ export function projectNode(node, context) {
       inst.op = V1_OP.STORE; inst.sub = null; inst.dst = null;
       const addressValueId = node.memory.addressExpr.valueId;
       const addressValue = valuesById.get(addressValueId) ?? null;
-      const stored = inputValues.filter((value) => value !== addressValue);
+      let skippedAddressValue = false;
+      const stored = inputValues.filter((value) => {
+        if (!skippedAddressValue && value === addressValue) {
+          skippedAddressValue = true;
+          return false;
+        }
+        return true;
+      });
       attachArgs(inst, stored);
       if (addressValue) addUse(addressValue, inst);
       inst.addr = projectLegacyAddressWithTruncView(addressValueId, node.memory, context);
@@ -1306,7 +1353,14 @@ export function projectNode(node, context) {
       if (inst.addr.base && inst.addr.base !== addressValue) addUse(inst.addr.base, inst);
       if (inst.addr.index) addUse(inst.addr.index, inst);
       const storeWidthBits = Number(node.memory.widthBits || 0);
-      const storedValueIds = (node.inputs || []).filter((id) => id !== addressValueId);
+      let skippedAddressId = false;
+      const storedValueIds = (node.inputs || []).filter((id) => {
+        if (!skippedAddressId && id === addressValueId) {
+          skippedAddressId = true;
+          return false;
+        }
+        return true;
+      });
       const isScalarFpStore = (storeWidthBits === 32 || storeWidthBits === 64) && (
         attrs.float === true
         || opMeta.float === true

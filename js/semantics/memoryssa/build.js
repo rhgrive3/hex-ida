@@ -128,7 +128,10 @@ function memoryInteger(value) {
     if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
     const text = String(value).trim();
     if (!/^[+-]?(?:0x[0-9a-f]+|[0-9]+)$/i.test(text)) return null;
-    return BigInt(text);
+    const negative = text.startsWith('-');
+    const body = negative || text.startsWith('+') ? text.slice(1) : text;
+    const magnitude = BigInt(body);
+    return negative ? -magnitude : magnitude;
   } catch {
     return null;
   }
@@ -560,10 +563,13 @@ function isStackPointerOrFrameRegisterId(registerId, allowNumberedFp = false) {
 const X86_64_ARGUMENT_REGISTER_SLOTS = new Map([
   ['rdi', 'arg0'], ['edi', 'arg0'], ['di', 'arg0'], ['dil', 'arg0'],
   ['rsi', 'arg1'], ['esi', 'arg1'], ['si', 'arg1'], ['sil', 'arg1'],
-  ['rdx', 'arg2'], ['edx', 'arg2'], ['dx', 'arg2'], ['dl', 'arg2'],
-  ['rcx', 'arg3'], ['ecx', 'arg3'], ['cx', 'arg3'], ['cl', 'arg3'],
+  ['rdx', 'arg2'], ['edx', 'arg2'], ['dx', 'arg2'], ['dl', 'arg2'], ['dh', 'arg2'],
+  ['rcx', 'arg3'], ['ecx', 'arg3'], ['cx', 'arg3'], ['cl', 'arg3'], ['ch', 'arg3'],
   ['r8', 'arg4'], ['r8d', 'arg4'], ['r8w', 'arg4'], ['r8b', 'arg4'],
   ['r9', 'arg5'], ['r9d', 'arg5'], ['r9w', 'arg5'], ['r9b', 'arg5'],
+]);
+const X86_64_PARTIAL_ARGUMENT_REGISTERS = new Set([
+  'di', 'dil', 'si', 'sil', 'dx', 'dl', 'dh', 'cx', 'cl', 'ch', 'r8w', 'r8b', 'r9w', 'r9b',
 ]);
 const RISCV_INT_ARGUMENT_REGISTER_SLOTS = new Map([
   ['x10', 'arg0'], ['x11', 'arg1'], ['x12', 'arg2'], ['x13', 'arg3'],
@@ -787,6 +793,12 @@ function argumentRegisterSlot(candidate) {
   return null;
 }
 
+function isPartialArgumentRegisterWrite(candidate) {
+  if (candidate?.kind !== 'state-write') return false;
+  const rawRegisterId = String(candidate.variable?.physicalIdentity?.registerId ?? '').toLowerCase();
+  return X86_64_PARTIAL_ARGUMENT_REGISTERS.has(rawRegisterId);
+}
+
 function stateWriteMayExposeStack(candidate, stackValues) {
   const valueId = candidate.inputs?.[0];
   const value = stackValues.valuesById.get(String(valueId));
@@ -821,7 +833,16 @@ function buildStackEscapeCfgIndex(irFunction, cfg, stackValues) {
       const register = argumentRegisterSlot(candidate);
       if (register == null) continue;
       writtenArgRegisters.add(register);
-      writes.set(register, stateWriteMayExposeStack(candidate, stackValues));
+      const exposes = stateWriteMayExposeStack(candidate, stackValues);
+      if (isPartialArgumentRegisterWrite(candidate)) {
+        const prev = writes.get(register);
+        writes.set(register, {
+          exposed: Boolean(prev?.exposed || exposes),
+          killsPrior: Boolean(prev?.killsPrior),
+        });
+      } else {
+        writes.set(register, { exposed: exposes, killsPrior: true });
+      }
     }
     nodePosByBlock.set(blockId, posMap);
     if (writes.size > 0) lastArgWriteByBlock.set(blockId, writes);
@@ -865,11 +886,11 @@ function buildStackEscapeCfgIndex(irFunction, cfg, stackValues) {
     exposed = new Set();
     const queue = [];
     for (const [blockId, writes] of lastArgWriteByBlock) {
-      if (writes.get(register) === true) {
+      if (writes.get(register)?.exposed === true) {
         for (const succId of forwardSuccessors.get(blockId) ?? []) {
           if (!exposed.has(succId)) {
             exposed.add(succId);
-            if (!lastArgWriteByBlock.get(succId)?.has(register)) queue.push(succId);
+            if (lastArgWriteByBlock.get(succId)?.get(register)?.killsPrior !== true) queue.push(succId);
           }
         }
       }
@@ -879,7 +900,7 @@ function buildStackEscapeCfgIndex(irFunction, cfg, stackValues) {
       for (const succId of forwardSuccessors.get(current) ?? []) {
         if (!exposed.has(succId)) {
           exposed.add(succId);
-          if (!lastArgWriteByBlock.get(succId)?.has(register)) queue.push(succId);
+          if (lastArgWriteByBlock.get(succId)?.get(register)?.killsPrior !== true) queue.push(succId);
         }
       }
     }
@@ -930,8 +951,8 @@ function callMayExposeStackAddress(node, stackValues, escapeCfgIndex) {
     const candidate = stackValues.nodesById.get(String(callIrBlock.nodeIds[index]));
     const register = argumentRegisterSlot(candidate);
     if (register == null || killedInCallBlock.has(register)) continue;
-    killedInCallBlock.add(register);
     if (stateWriteMayExposeStack(candidate, stackValues)) return finish(true);
+    if (!isPartialArgumentRegisterWrite(candidate)) killedInCallBlock.add(register);
   }
   for (const register of escapeCfgIndex.writtenArgRegisters) {
     if (killedInCallBlock.has(register)) continue;
@@ -1013,6 +1034,7 @@ function isProvenLocalFrameSlot(addressValueId, stackValues) {
 
 function nodePublishesStackAddress(upstream, stackValues) {
   if (!upstream) return false;
+  if (upstream.kind === 'unknown-state-write') return true;
   const stores = [
     ...(upstream.kind === 'store' ? [{ addressValueId: memoryAddressExpr(upstream.memory)?.valueId ?? upstream.inputs?.[0], storedValueId: upstream.inputs?.[1] }] : []),
     ...(upstream.intrinsic?.memoryWrite?.accesses ?? []).map((access) => ({
@@ -1477,11 +1499,48 @@ export function buildMemorySsa(irFunction, cfg, options = {}) {
     };
   }
 
-  const regionMetaById = new Map(regions.map((region) => [region.id, {
-    base: memoryRegionBase(region),
-    domain: memoryRegionDomain(region),
-    byteRange: memoryRegionByteRange(region),
-  }]));
+  const regionAccessedBounds = new Map();
+  for (const descriptor of descriptors) {
+    tick();
+    for (const region of descriptor.regions) {
+      tick();
+      let entry = regionAccessedBounds.get(region.id);
+      if (!entry) {
+        entry = { unbounded: false, minStart: null, maxEnd: null };
+        regionAccessedBounds.set(region.id, entry);
+      }
+      if (entry.unbounded) continue;
+      if (!descriptor.memory || descriptor.broad) {
+        entry.unbounded = true;
+        continue;
+      }
+      const base = memoryRegionBase(region);
+      const widthBits = Number(descriptor.memory.widthBits);
+      const disp = memoryAccessDisplacement(region, descriptor.node);
+      if (base == null || disp == null || !Number.isSafeInteger(widthBits) || widthBits <= 0 || widthBits % 8 !== 0) {
+        entry.unbounded = true;
+        continue;
+      }
+      const start = base + disp;
+      const end = start + BigInt(widthBits / 8);
+      if (entry.minStart === null || start < entry.minStart) entry.minStart = start;
+      if (entry.maxEnd === null || end > entry.maxEnd) entry.maxEnd = end;
+    }
+  }
+  const regionMetaById = new Map(regions.map((region) => {
+    const base = memoryRegionBase(region);
+    const domain = memoryRegionDomain(region);
+    const bounds = regionAccessedBounds.get(region.id);
+    let byteRange;
+    if (bounds) {
+      byteRange = (!bounds.unbounded && domain != null && bounds.minStart !== null && bounds.maxEnd !== null)
+        ? { domain, start: bounds.minStart, end: bounds.maxEnd }
+        : null;
+    } else {
+      byteRange = memoryRegionByteRange(region);
+    }
+    return [region.id, { base, domain, byteRange }];
+  }));
   for (const descriptor of descriptors) {
     if (!descriptor?.memory || descriptor.broad) continue;
     const widthBits = Number(descriptor.memory.widthBits);
@@ -1834,6 +1893,40 @@ export function buildMemorySsa(irFunction, cfg, options = {}) {
         nextDirty = [];
       }
       if (!converged) fail('memory-ssa-build-did-not-converge');
+    }
+    // Collapse any remaining trivial/cyclic self-referential phis (e.g. nested read-only loops).
+    let simplifiedPhi = true;
+    while (simplifiedPhi) {
+      tick();
+      simplifiedPhi = false;
+      for (let b = 0; b < blockCount; b += 1) {
+        tick();
+        const selfPhi = phiSentinels[b];
+        if (inDefs[b] !== selfPhi) continue;
+        const preds = predIndices[b];
+        let uniqueVal = null;
+        let trivial = true;
+        for (let p = 0; p < preds.length; p += 1) {
+          tick();
+          const val = outDefs[preds[p]];
+          if (val === selfPhi) continue;
+          if (uniqueVal === null) uniqueVal = val;
+          else if (val !== uniqueVal) { trivial = false; break; }
+        }
+        if (trivial && (isSyntheticRoot[b] || preds.length === 0)) {
+          const seed = seedDefForIndex(b, rIdx);
+          if (uniqueVal === null) uniqueVal = seed;
+          else if (seed !== uniqueVal) trivial = false;
+        }
+        if (trivial && uniqueVal !== null) {
+          for (let k = 0; k < blockCount; k += 1) {
+            tick();
+            if (inDefs[k] === selfPhi) inDefs[k] = uniqueVal;
+            if (outDefs[k] === selfPhi) outDefs[k] = uniqueVal;
+          }
+          simplifiedPhi = true;
+        }
+      }
     }
     const phiIdBySentinel = new Map();
     for (let b = 0; b < blockCount; b += 1) {

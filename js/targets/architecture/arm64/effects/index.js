@@ -140,6 +140,23 @@ function registerReadValue(bundle, registerId) {
   return read?.value ?? null;
 }
 
+function oldNzcvValue(bundle) {
+  const regRead = registerReadValue(bundle, 'nzcv');
+  if (regRead != null) return regRead;
+  const packed = bundle?.operations?.find((operation) => operation?.kind === 'value'
+    && operation?.opcode === 'arm64.pack-nzcv4'
+    && operation?.outputs?.[0]?.kind === 'temporary');
+  if (packed?.outputs?.[0]) return packed.outputs[0];
+  const flags = {};
+  for (const flag of ['N', 'Z', 'C', 'V']) {
+    const read = bundle?.operations?.find((operation) => operation?.kind === 'flag-read'
+      && operation?.flag?.flagId === `NZCV.${flag}`);
+    if (!read?.value) return null;
+    flags[flag] = read.value;
+  }
+  return Object.freeze(flags);
+}
+
 function isArm64FpAdvSimdBundle(instruction, bundle) {
   const family = bundle?.metadata?.family;
   if (family === 'arm64-fp' || family === 'arm64-simd') return true;
@@ -180,7 +197,7 @@ function decorateArm64FpExceptionTrapEffects(instruction, bundle, context = {}) 
     && (operation.intrinsicId.startsWith('arm64.fp.') || operation.intrinsicId.startsWith('arm64.simd.')));
   let executionCondition = null;
   if ((mnemonic === 'fccmp' || mnemonic === 'fccmpe') && intrinsic?.metadata?.condition) {
-    const oldNzcv = registerReadValue(bundle, 'nzcv');
+    const oldNzcv = oldNzcvValue(bundle);
     if (oldNzcv != null) {
       executionCondition = Object.freeze({
         kind:'arm64-condition-holds',

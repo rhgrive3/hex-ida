@@ -35,7 +35,8 @@ export function formatVaHex(va) {
   if (typeof va === 'number' && Number.isSafeInteger(va) && va >= 0) {
     return `0x${va.toString(16)}`;
   }
-  const s = String(va ?? '').trim();
+  if (typeof va !== 'string') return '0x0';
+  const s = va.trim();
   if (/^0x[0-9a-f]+$/i.test(s)) return s.toLowerCase();
   if (/^\d+$/.test(s)) return `0x${BigInt(s).toString(16)}`;
   return '0x0';
@@ -157,6 +158,8 @@ export function createSlicePanelController(options = {}) {
       : null;
 
     const finiteOr = (val, fallback) => {
+      if (val == null || typeof val === 'boolean') return fallback;
+      if (typeof val === 'string' && val.trim() === '') return fallback;
       const n = Number(val);
       return Number.isFinite(n) && n >= 0 ? n : fallback;
     };

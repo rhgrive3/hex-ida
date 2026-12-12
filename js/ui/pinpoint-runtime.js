@@ -458,6 +458,7 @@ async function collectWorkerRows(app, owner, startRow, endRow, signal) {
     if (!signal) return bound;
     if (signal.aborted) {
       try { bound?.cancel?.(); } catch { recordFallback('pinpoint-runtime:catch_L407'); }
+      Promise.resolve(bound).catch(() => {});
       return Promise.reject(abortError(signal));
     }
     return new Promise((resolve, reject) => {
@@ -538,6 +539,7 @@ export function makePinpointAnalyzer(
   if (!app?.store?.get?.('canDisassemble')) return null;
   if (!region && typeof app?.executableRegionFor !== 'function') return null;
   const legacyArm64 = isLegacyArm64Candidate(app);
+  const disposeController = new AbortController();
   let callCount = 0;
 
   const hasWorkerCtor = typeof runtimeOptions?.WorkerCtor === 'function' || typeof globalThis.Worker === 'function';
@@ -573,8 +575,11 @@ export function makePinpointAnalyzer(
     const budgetMs = options?.perFunctionBudgetMs === null
       ? null
       : (Number.isFinite(rawBudget) && rawBudget > 0 ? Math.floor(rawBudget) : null);
+    if (disposeController.signal.aborted) {
+      throw abortError(disposeController.signal);
+    }
     const budgetController = budgetMs != null ? new AbortController() : null;
-    const linked = combineSignals(parentSignal, options?.signal || null, budgetController?.signal || null);
+    const linked = combineSignals(disposeController.signal, parentSignal, options?.signal || null, budgetController?.signal || null);
     let budgetTimer = null;
     try {
       if (linked.signal?.aborted) throw abortError(linked.signal);
@@ -597,21 +602,23 @@ export function makePinpointAnalyzer(
       const resolveLegacyArm64Window = () => {
         if (resolvedWindow !== undefined) return resolvedWindow;
         const owner = analysisRegionFor(app, addr, region);
-        if (!owner) { resolvedWindow = null; return null; }
-        const totalRows = Number(owner.size / 4n);
+        if (!owner || owner.size == null || owner.vmAddr == null) { resolvedWindow = null; return null; }
+        const ownerSize = typeof owner.size === 'bigint' ? owner.size : BigInt(owner.size);
+        const ownerVmAddr = typeof owner.vmAddr === 'bigint' ? owner.vmAddr : BigInt(owner.vmAddr);
+        const totalRows = Number(ownerSize / 4n);
         const target = BigInt(addr);
-        const delta = target - owner.vmAddr;
+        const delta = target - ownerVmAddr;
         if (delta < 0n || delta % 4n !== 0n) { resolvedWindow = null; return null; }
         const startRow = Number(delta / 4n);
         if (startRow >= totalRows) { resolvedWindow = null; return null; }
         /* end が未証明でも隣接関数へは伸びない: 局所的な境界（証明済み end か
            次の関数開始、#464 ガード付き）で窓を締める。 */
         const stop = end != null ? BigInt(end) : app.symbols?.functionWindowBound?.(target) ?? null;
-        const ownerEnd = owner.vmAddr + owner.size;
+        const ownerEnd = ownerVmAddr + ownerSize;
         const boundedStop = stop != null && stop > ownerEnd ? ownerEnd : stop;
         if (boundedStop != null && boundedStop <= target) { resolvedWindow = null; return null; }
         const endRow = boundedStop != null
-          ? Math.min(totalRows - 1, Number((boundedStop - owner.vmAddr) / 4n) - 1)
+          ? Math.min(totalRows - 1, Number((boundedStop - ownerVmAddr) / 4n) - 1)
           : Math.min(totalRows - 1, startRow + 512);
         if (endRow < startRow) { resolvedWindow = null; return null; }
         resolvedWindow = { owner, target, startRow, endRow };
@@ -664,7 +671,12 @@ export function makePinpointAnalyzer(
     } catch (err) {
       if (budgetController?.signal.aborted) {
         if (err && typeof err === 'object') {
-          if (err.reason === undefined) err.reason = budgetController.signal.reason;
+          if (err.reason === undefined && Object.isExtensible(err)) {
+            const desc = Object.getOwnPropertyDescriptor(err, 'reason');
+            if (!desc || desc.writable || desc.set) {
+              err.reason = budgetController.signal.reason;
+            }
+          }
           throw err;
         }
         throw abortError(budgetController.signal);
@@ -677,6 +689,9 @@ export function makePinpointAnalyzer(
   };
 
   analyzer.dispose = () => {
+    if (!disposeController.signal.aborted) {
+      disposeController.abort('pinpoint-analyzer-disposed');
+    }
     if (parentSignal && onParentAbort) {
       parentSignal.removeEventListener('abort', onParentAbort);
       onParentAbort = null;

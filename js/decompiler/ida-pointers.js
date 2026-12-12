@@ -12,7 +12,6 @@ import { rewritePointersWasm } from './ida-pointers-wasm-bridge.js';
  *
  * Independent of `ida-expr.js` and `ida-style.js`.
  */
-
 const ELEM_SIZE = new Map([
   ['_BYTE', 1], ['char', 1], ['signed char', 1], ['unsigned char', 1],
   ['__int8', 1], ['unsigned __int8', 1], ['int8_t', 1], ['uint8_t', 1], ['uint8', 1],
@@ -27,14 +26,12 @@ const ELEM_SIZE = new Map([
   ['double', 8], ['size_t', 8], ['uintptr_t', 8],
   ['_OWORD', 16], ['__int128', 16], ['unsigned __int128', 16], ['uint128', 16], ['int128', 16], ['__uint128_t', 16], ['__int128_t', 16],
 ]);
-
 const SAFE_STRUCT_CAST_INT64_TYPES = new Set([
   'uint64', 'uint64_t', 'int64', 'int64_t',
   'uintptr_t', 'intptr_t', 'size_t', 'ssize_t',
   'unsigned __int64', '__int64',
   'long', 'unsigned long', 'long long', 'unsigned long long',
 ]);
-
 function isSafeStructCastSource(typeStr) {
   if (typeof typeStr !== 'string') return false;
   let t = typeStr.trim();
@@ -45,20 +42,16 @@ function isSafeStructCastSource(typeStr) {
   if (t.includes('*')) return true;
   return SAFE_STRUCT_CAST_INT64_TYPES.has(t);
 }
-
 const INT64_TYPE_RE = /^(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|uintptr_t)$/;
 const SIGNED32_TYPE_RE = /^(?:int|int32_t|int32|__int32)$/;
 const UNSIGNED32_TYPE_RE = /^(?:unsigned\s+int|uint32_t|uint32|unsigned\s+__int32)$/;
 const INT_RET_RE = /^(?:(?:unsigned|signed)\s+)?(?:__int(?:8|16|32|64)|int|char|short|long(?:\s+long)?|uint(?:8|16|32|64|128)(?:_t)?|int(?:8|16|32|64|128)(?:_t)?|__u?int128_t|size_t|uintptr_t|_BYTE|_WORD|_DWORD|_QWORD)$/;
-
 const DEREF_TYPE_SRC = String.raw`(?:const\s+)?(?:unsigned\s+__int(?:8|16|32|64|128)|signed\s+char|unsigned\s+(?:char|short|int|long(?:\s+long)?)|long\s+long|__int(?:8|16|32|64|128)|__u?int128_t|uint(?:8|16|32|64|128)(?:_t)?|int(?:8|16|32|64|128)(?:_t)?|size_t|uintptr_t|_BYTE|_WORD|_DWORD|_QWORD|_OWORD|int|char|short|long|float|double)`;
 const CAST_PTR_TYPE_SRC = String.raw`(?:const\s+)?(?:void|${DEREF_TYPE_SRC})`;
-
 const KEYWORDS = new Set([
   'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default', 'return',
   'break', 'continue', 'goto', 'sizeof', 'typedef', 'struct', 'union', 'enum',
 ]);
-
 // Known libc functions with pointer parameters:
 // kind: 'char' (const char* / char*), 'void' (void*), 'cvoid' (const void*)
 const LIBC_PTR_ARGS = new Map([
@@ -310,7 +303,6 @@ const LIBC_PTR_ARGS = new Map([
   ['fgetc', { 0: 'void' }],
   ['fputc', { 1: 'void' }],
 ]);
-
 // Format-string functions: fn -> index of format string argument
 const PRINTF_FMT_ARG = new Map([
   ['printf', 0],
@@ -325,7 +317,6 @@ const PRINTF_FMT_ARG = new Map([
   ['scanf', 0],
   ['fscanf', 1],
 ]);
-
 // Precompiled module-level regexes (avoid per-line RegExp construction)
 const DEREF_CAST_RE = new RegExp(String.raw`(\*)?\(\s*(${CAST_PTR_TYPE_SRC})\s*\*\s*\)\s*`, 'g');
 const SIMPLE_PTR_CAST_RE = new RegExp(String.raw`^\(\s*(${CAST_PTR_TYPE_SRC})\s*\*\s*\)\s*(.+)$`);
@@ -333,10 +324,8 @@ const U64_CAST_PREFIX_RE = /^\(\s*(?:unsigned\s+__int64|__int64|uintptr_t|uint64
 const ANY_INT_CAST_RE = /^\(\s*(?:unsigned\s+__int(?:8|16|32|64)|__int(?:8|16|32|64)|(?:unsigned|signed)\s+(?:char|short|int|long(?:\s+long)?)|long\s+long|int|char|short|long|uint(?:8|16|32|64)(?:_t)?|int(?:8|16|32|64)_t|size_t|uintptr_t|_BYTE|_WORD|_DWORD|_QWORD)\s*\)/;
 const LIT_64_SUFFIX_RE = /(?:ULL|LLU|LL|UL|LU|L)$/i;
 const ADDR_GLOBAL_RE = /^&[A-Za-z_][A-Za-z0-9_]*$/;
-
 const ALLOC_FUNCS = new Set(['malloc', 'calloc', 'realloc', 'aligned_alloc', 'mmap', 'mmap64', 'shmat', '_Znwm', '_Znam', 'Znwm', 'Znam']);
 const CHAR_PTR_RET_FUNCS = new Set(['strchr', 'strrchr', 'strstr', 'strpbrk', 'memchr', 'memrchr', 'strdup', 'strndup', 'stpcpy', 'stpncpy', 'fgets', 'getenv', 'getcwd']);
-
 // Bounded module-level cache for per-variable RegExps (avoids repeated RegExp compilation in hot loops)
 const VAR_RE_CACHE = new Map();
 const VAR_RE_CACHE_LIMIT = 1024;
@@ -352,7 +341,6 @@ function varRe(kind, name, build) {
   VAR_RE_CACHE.set(key, re);
   return re;
 }
-
 function findSigParamParens(code) {
   const close = code.lastIndexOf(')');
   if (close < 0) return null;
@@ -364,7 +352,6 @@ function findSigParamParens(code) {
   }
   return open >= 0 ? { open, close } : null;
 }
-
 // Returns true for demangled C++ member functions inside std:: (e.g. `std::unique_ptr<...>::get`),
 // while returning false for free std:: functions (e.g. `std::min`, `std::max`, `std::move`).
 function isStdMemberName(fnName) {
@@ -381,21 +368,16 @@ function isStdMemberName(fnName) {
   }
   return false;
 }
-
 /* ── string & syntax helpers ────────────────────────────────────────── */
-
 function isIdentChar(ch) {
   return ch !== undefined && /[A-Za-z0-9_]/.test(ch);
 }
-
 function normType(t) {
   return String(t).replace(/\s+/g, ' ').replace(/\s*\*\s*/g, ' *').trim();
 }
-
 function elemType(t) {
   return String(t).replace(/^const\s+/, '').replace(/\s+/g, ' ').trim();
 }
-
 const CANON_ELEM_TYPE = new Map([
   ['_BYTE', 'u8'], ['unsigned __int8', 'u8'], ['uint8_t', 'u8'], ['uint8', 'u8'], ['unsigned char', 'u8'],
   ['_WORD', 'u16'], ['unsigned __int16', 'u16'], ['uint16_t', 'u16'], ['uint16', 'u16'], ['unsigned short', 'u16'],
@@ -406,7 +388,6 @@ const CANON_ELEM_TYPE = new Map([
   ['__int64', 's64'], ['int64_t', 's64'], ['long', 's64'], ['long long', 's64'],
   ['__int16', 's16'], ['int16_t', 's16'], ['short', 's16'],
 ]);
-
 function sameElemType(a, b) {
   const ea = elemType(a);
   const eb = elemType(b);
@@ -414,7 +395,6 @@ function sameElemType(a, b) {
   const ca = CANON_ELEM_TYPE.get(ea);
   return ca !== undefined && ca === CANON_ELEM_TYPE.get(eb);
 }
-
 const DEREF_INT_WIDTH = new Map([
   ['_BYTE', 1], ['char', 1], ['signed char', 1], ['unsigned char', 1],
   ['__int8', 1], ['unsigned __int8', 1], ['int8_t', 1], ['uint8_t', 1], ['uint8', 1],
@@ -428,17 +408,14 @@ const DEREF_INT_WIDTH = new Map([
   ['size_t', 8], ['uintptr_t', 8],
   ['_OWORD', 16], ['__int128', 16], ['unsigned __int128', 16], ['uint128', 16], ['int128', 16], ['__uint128_t', 16], ['__int128_t', 16],
 ]);
-
 function sameDerefWidth(a, b) {
   if (sameElemType(a, b)) return true;
   const wa = DEREF_INT_WIDTH.get(elemType(a));
   return wa !== undefined && wa === DEREF_INT_WIDTH.get(elemType(b));
 }
-
 function isByteElem(t) {
   return DEREF_INT_WIDTH.get(elemType(t)) === 1;
 }
-
 function matchParen(s, open) {
   let depth = 0;
   let quote = null;
@@ -455,7 +432,6 @@ function matchParen(s, open) {
   }
   return -1;
 }
-
 function splitTop(s, sep) {
   const out = [];
   let depth = 0;
@@ -479,7 +455,6 @@ function splitTop(s, sep) {
   out.push(s.slice(start));
   return out;
 }
-
 function stripOuterParens(s) {
   let t = s.trim();
   while (t.startsWith('(') && matchParen(t, 0) === t.length - 1) {
@@ -487,7 +462,6 @@ function stripOuterParens(s) {
   }
   return t;
 }
-
 function parseIntLiteral(s) {
   const m = /^(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*$/.exec(s.trim());
   if (!m) return null;
@@ -497,7 +471,6 @@ function parseIntLiteral(s) {
     return null;
   }
 }
-
 function findIdentPositions(code, name) {
   const out = [];
   let quote = null;
@@ -521,15 +494,12 @@ function findIdentPositions(code, name) {
   }
   return out;
 }
-
 function containsIdent(code, name) {
   return findIdentPositions(code, name).length > 0;
 }
-
 function isSimpleAtom(s) {
   return /^(?:[A-Za-z_][A-Za-z0-9_]*|0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*)$/.test(s.trim());
 }
-
 function isUnaryExpr(s) {
   const t = s.trim();
   if (!t) return false;
@@ -576,9 +546,7 @@ function isUnaryExpr(s) {
   }
   return false;
 }
-
 /* ── signature & declaration parsing ────────────────────────────────── */
-
 function findFunctionSpan(recs) {
   let sigIdx = -1;
   let openIdx = -1;
@@ -608,7 +576,6 @@ function findFunctionSpan(recs) {
     if (r.kind === 'sig') return null;
   }
   if (sigIdx < 0 || openIdx < 0) return null;
-
   let closeIdx = -1;
   for (let i = recs.length - 1; i > openIdx; i--) {
     const r = recs[i];
@@ -618,7 +585,6 @@ function findFunctionSpan(recs) {
   if (closeIdx < 0) return null;
   return { sigIdx, openIdx, closeIdx };
 }
-
 function parseSignature(rawCode) {
   const code = String(rawCode ?? '').replace(/\s*\{\s*$/, '');
   const parens = findSigParamParens(code);
@@ -676,7 +642,6 @@ function parseSignature(rawCode) {
   }
   return { ret, name, params, open, close };
 }
-
 function parseLocalDecl(code) {
   // Single-variable declaration: `TYPE NAME;` or `TYPE NAME = INIT;`
   // Also recognizes array declarations like `unsigned __int8 stack_buf[32] = {0};`
@@ -695,9 +660,7 @@ function parseLocalDecl(code) {
   if (init && splitTop(init, ',').length > 1) return null;
   return { kind: type.endsWith('*') ? 'ptr' : 'scalar', type, name, init };
 }
-
 /* ── additive expression & divisibility algebra ─────────────────────── */
-
 /**
  * Splits a top-level additive expression into signed terms:
  *   `a + b - c` -> [{ sign: '+', expr: 'a' }, { sign: '+', expr: 'b' }, { sign: '-', expr: 'c' }]
@@ -712,7 +675,6 @@ function splitAdditiveTerms(rawExpr) {
   let quote = null;
   let start = 0;
   let curSign = '+';
-
   // Leading unary +/-
   let i = 0;
   if (s[0] === '+' || s[0] === '-') {
@@ -721,7 +683,6 @@ function splitAdditiveTerms(rawExpr) {
     while (i < s.length && s[i] === ' ') i++;
     start = i;
   }
-
   for (; i < s.length; i++) {
     const c = s[i];
     if (quote) {
@@ -747,7 +708,6 @@ function splitAdditiveTerms(rawExpr) {
   const tail = s.slice(start).trim();
   if (!tail) return null;
   terms.push({ sign: curSign, expr: tail });
-
   // Flatten any parenthesized additive sub-term `(a + b)` with `+` sign
   const flat = [];
   for (const t of terms) {
@@ -763,7 +723,6 @@ function splitAdditiveTerms(rawExpr) {
   }
   return flat;
 }
-
 /**
  * Splits a top-level expression around a binary operator (like `*` or `<<`),
  * returning `[lhs, rhs]` if that operator is the ONLY top-level low-precedence op.
@@ -792,7 +751,6 @@ function hasLowerPrecThanMul(s) {
   }
   return false;
 }
-
 function splitTopBinaryOp(rawExpr, op) {
   const s = stripOuterParens(rawExpr);
   let depth = 0;
@@ -821,7 +779,6 @@ function splitTopBinaryOp(rawExpr, op) {
   if (!lhs || !rhs) return null;
   return [lhs, rhs];
 }
-
 function hasLowerPrecThanShift(s) {
   let depth = 0;
   let quote = null;
@@ -838,7 +795,6 @@ function hasLowerPrecThanShift(s) {
   }
   return false;
 }
-
 function isSafe64OrSignedExpr(expr, varTypes, depth = 0) {
   if (depth > 6) return false;
   const t = stripOuterParens(expr);
@@ -876,7 +832,6 @@ function isSafe64OrSignedExpr(expr, varTypes, depth = 0) {
   }
   return false;
 }
-
 function isSafeAnyIntExpr(expr, varTypes) {
   if (isSafe64OrSignedExpr(expr, varTypes)) return true;
   const t = stripOuterParens(expr);
@@ -888,7 +843,6 @@ function isSafeAnyIntExpr(expr, varTypes) {
   }
   return false;
 }
-
 function stripRedundantU64Cast(expr, varTypes) {
   const t = stripOuterParens(expr);
   const m = /^\(\s*(?:unsigned\s+__int64|uint64_t|uint64|size_t)\s*\)\s*(.+)$/.exec(t);
@@ -906,7 +860,6 @@ function stripRedundantU64Cast(expr, varTypes) {
   }
   return t;
 }
-
 function log2BigInt(n) {
   if (n <= 0n || (n & (n - 1n)) !== 0n) return -1n;
   let k = 0n;
@@ -914,7 +867,6 @@ function log2BigInt(n) {
   while (v > 1n) { v >>= 1n; k++; }
   return k;
 }
-
 function needsParensInAdd(expr) {
   const t = expr.trim();
   if (isUnaryExpr(t)) return false;
@@ -922,7 +874,6 @@ function needsParensInAdd(expr) {
   if (!hasLowerPrecThanMul(t)) return false;
   return true;
 }
-
 /**
  * Divides a single byte-offset term by `D` (BigInt, element size in bytes).
  * Returns `{ expr, isZero }` on exact semantic divisibility, or `null` if not provably divisible.
@@ -943,7 +894,6 @@ function parseScaleConstOrSizeof(rawExpr) {
   }
   return null;
 }
-
 function divideTermBySize(rawTerm, D, varTypes) {
   const term = stripOuterParens(rawTerm);
   if (D === 1n) {
@@ -951,7 +901,6 @@ function divideTermBySize(rawTerm, D, varTypes) {
     if (lit === 0n) return { expr: '0', isZero: true };
     return { expr: term, isZero: false };
   }
-
   // 1. Constant literal or standalone `sizeof(T)` (1:1 with C++ divide_scaled_term_an/_rw)
   const cVal = parseScaleConstOrSizeof(term);
   if (cVal !== null) {
@@ -959,7 +908,6 @@ function divideTermBySize(rawTerm, D, varTypes) {
     const q = cVal.val / D;
     return { expr: q.toString(), isZero: q === 0n };
   }
-
   // 2. Left shift: `E << s` (only if no lower-precedence op outside)
   const sh = !hasLowerPrecThanShift(term) ? splitTopBinaryOp(term, '<<') : null;
   if (sh) {
@@ -977,7 +925,6 @@ function divideTermBySize(rawTerm, D, varTypes) {
       }
     }
   }
-
   // 3. Product: `E * K`, `K * E`, `E * sizeof(T)`, or `sizeof(T) * E` (only if no lower-precedence op)
   if (!hasLowerPrecThanMul(term)) {
     const mul = splitTopBinaryOp(term, '*');
@@ -1001,10 +948,8 @@ function divideTermBySize(rawTerm, D, varTypes) {
       }
     }
   }
-
   return null;
 }
-
 /**
  * Divides a list of signed offset terms `[{ sign, expr }]` by `D` (BigInt).
  * Returns `{ text, isZero, termCount }` or `null` if any term is not cleanly divisible.
@@ -1012,7 +957,6 @@ function divideTermBySize(rawTerm, D, varTypes) {
 const SAFE_SCALED_VAR_TYPE_RE = /^(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|uintptr_t|int|int32_t|int32|__int32|signed|signed\s+int|long|long\s+long|unsigned\s+long|unsigned\s+long\s+long|size_t|ptrdiff_t|ssize_t)$/;
 const ANY_INT_VAR_TYPE_RE = /^(?:unsigned\s+__int64|__int64|uint64_t|uint64|int64_t|uintptr_t|int|int32_t|int32|__int32|signed|signed\s+int|long|long\s+long|unsigned\s+long|unsigned\s+long\s+long|size_t|ptrdiff_t|ssize_t|uint32_t|uint32|unsigned\s+int|unsigned|_DWORD|uint16_t|uint16|unsigned\s+short|short|int16_t|int16|uint8_t|uint8|unsigned\s+char|int8_t|int8|signed\s+char|char)$/;
 const SAFE_SCALED_CAST_RE = /^(?:int64_t|uint64_t|uint64|size_t|uintptr_t|ptrdiff_t|long|long\s+long|unsigned\s+long|unsigned\s+long\s+long|int|int32_t)$/;
-
 function isSafeScaledIdx(expr, varTypes, allowU32With64Scale = false, depth = 0) {
   if (depth > 8) return false;
   let t = stripOuterParens(expr);
@@ -1090,7 +1034,6 @@ function isSafeScaledIdx(expr, varTypes, allowU32With64Scale = false, depth = 0)
   }
   return false;
 }
-
 function divideScaledTerm(rawTerm, D, varTypes) {
   const baseDiv = divideTermBySize(rawTerm, D, varTypes);
   if (baseDiv) return baseDiv;
@@ -1133,7 +1076,6 @@ function divideScaledTerm(rawTerm, D, varTypes) {
   }
   return null;
 }
-
 function divideScaledOffsets(offsetTerms, D, varTypes) {
   const base = divideOffsetsBySize(offsetTerms, D, varTypes);
   if (base) return base;
@@ -1161,13 +1103,11 @@ function divideScaledOffsets(offsetTerms, D, varTypes) {
   const text = parts.map((p, i) => (i === 0 ? (p.sign === '-' ? `-${p.expr}` : p.expr) : `${p.sign === '-' ? ' - ' : ' + '}${p.expr}`)).join('');
   return { text, isZero: false, termCount: parts.length, leadSign: parts[0].sign, parts };
 }
-
 function divideOffsetsBySize(offsetTerms, D, varTypes) {
   if (offsetTerms.length === 0) return { text: '0', isZero: true, termCount: 0, leadSign: '+' };
   const parts = [];
   let constAcc = 0n;
   let hasConst = false;
-
   for (const { sign, expr } of offsetTerms) {
     const div = divideTermBySize(expr, D, varTypes);
     if (!div) return null;
@@ -1185,7 +1125,6 @@ function divideOffsetsBySize(offsetTerms, D, varTypes) {
     else parts.push({ sign: '+', expr: constAcc.toString() });
   }
   if (parts.length === 0) return { text: '0', isZero: true, termCount: 0, leadSign: '+' };
-
   let text = '';
   for (let i = 0; i < parts.length; i++) {
     const { sign, expr } = parts[i];
@@ -1198,7 +1137,6 @@ function divideOffsetsBySize(offsetTerms, D, varTypes) {
   }
   return { text, isZero: false, termCount: parts.length, leadSign: parts[0].sign, parts };
 }
-
 /**
  * Formats `base + offsets` given `divided` from `divideOffsetsBySize`.
  */
@@ -1211,7 +1149,6 @@ function formatPtrAdd(base, divided) {
   }
   return out;
 }
-
 /**
  * Extracts `X` from an additive address expression `addrExpr`.
  * Returns `{ offsetTerms, basePos }` if `X` appears ONCE at top-level with `+` sign
@@ -1232,7 +1169,6 @@ function c11ElemType(elem) {
       || elem === 'uint128_t' || elem === 'int128' || elem === 'int128_t') return 'uint128';
   return elem;
 }
-
 function unwrapU64Cast(expr) {
   let t = stripOuterParens(expr);
   for (;;) {
@@ -1244,7 +1180,6 @@ function unwrapU64Cast(expr) {
   }
   return t;
 }
-
 function decomposeAddrExpr(addrExpr, X) {
   const unwrapped = unwrapU64Cast(addrExpr);
   const terms = splitAdditiveTerms(unwrapped);
@@ -1263,9 +1198,7 @@ function decomposeAddrExpr(addrExpr, X) {
   const offsetTerms = terms.filter((_, idx) => idx !== foundIdx);
   return { offsetTerms };
 }
-
 /* ── occurrence scanner for a single record ─────────────────────────── */
-
 function findDerefAndCastSpans(code) {
   const wasmSpans = code.includes('128') ? null : ptrScanSpansWasm(code, elemType);
   if (wasmSpans !== null) return wasmSpans;
@@ -1279,7 +1212,6 @@ function findDerefAndCastSpans(code) {
     const start = m.index;
     const afterCast = m.index + m[0].length;
     if (afterCast >= code.length) continue;
-
     // Make sure `(` was not a function call like `foo(int *)`
     if (!isDeref && start > 0 && isIdentChar(code[start - 1])) continue;
     // Skip function pointer casts like `((void (*)(...))a1)` — handled because `(*)` won't match `CAST_PTR_TYPE_SRC * )`
@@ -1291,7 +1223,6 @@ function findDerefAndCastSpans(code) {
       opStart += u64m[0].length;
     }
     if (opStart >= code.length) continue;
-
     // Determine operand extent
     let opEnd = -1;
     let parenthesized = false;
@@ -1311,7 +1242,6 @@ function findDerefAndCastSpans(code) {
       if (/^\s*(?:[\[(.]|->|\+\+|--)/.test(rest)) continue;
       opEnd = afterId;
     }
-
     spans.push({
       kind: isDeref ? 'deref' : 'cast',
       start,
@@ -1327,7 +1257,6 @@ function findDerefAndCastSpans(code) {
   }
   return spans;
 }
-
 function parseFormatPtrSpecs(fmtText, lits, stringAt = null) {
   let raw = fmtText.trim();
   const litM = /^__hexlit(\d+)__$/.exec(raw);
@@ -1369,7 +1298,6 @@ function parseFormatPtrSpecs(fmtText, lits, stringAt = null) {
   }
   return out.length > 0 ? out : null;
 }
-
 function findLibcCalls(code, lits = null, stringAt = null) {
   const calls = [];
   const re = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
@@ -1423,7 +1351,6 @@ function findLibcCalls(code, lits = null, stringAt = null) {
   }
   return calls;
 }
-
 function isSimplePointerSourceRhs(rhs, existingPtrs, candidates) {
   const t = rhs.trim();
   if (t === '0' || t === 'NULL') return { kind: 'null' };
@@ -1471,11 +1398,8 @@ function isSimplePointerSourceRhs(rhs, existingPtrs, candidates) {
   }
   return null;
 }
-
 /* ── DWARF struct/union field-access rewriting pass ─────────────────── */
-
 const DWARF_FLOAT_ELEM_RE = /^(?:float|double)$/;
-
 function normalizeDwarfTypeMap(raw) {
   if (!raw) return null;
   if (raw instanceof Map) return raw.size > 0 ? raw : null;
@@ -1488,7 +1412,6 @@ function normalizeDwarfTypeMap(raw) {
   }
   return null;
 }
-
 function lookupDwarfStruct(dwarfMap, rawName) {
   if (!dwarfMap || typeof rawName !== 'string' || !rawName) return null;
   const direct = dwarfMap.get(rawName);
@@ -1499,7 +1422,6 @@ function lookupDwarfStruct(dwarfMap, rawName) {
     .trim();
   return stripped ? (dwarfMap.get(stripped) || null) : null;
 }
-
 function extractStructNameFromPtrType(typeStr, dwarfMap) {
   if (typeof typeStr !== 'string' || !dwarfMap) return null;
   const t = normType(typeStr);
@@ -1510,10 +1432,7 @@ function extractStructNameFromPtrType(typeStr, dwarfMap) {
   if (!def) return null;
   return { structName: def.name, def, isConst };
 }
-
-
 /* ── Canonical FNV-1a inferred struct helpers (Section 2F #1) ────────── */
-
 function fnv1a32Hex(asciiStr) {
   let h = 0x811c9dc5;
   for (let i = 0; i < asciiStr.length; i++) {
@@ -1522,7 +1441,6 @@ function fnv1a32Hex(asciiStr) {
   }
   return (h >>> 0).toString(16).padStart(8, '0');
 }
-
 function canonicalFieldKind(cType, isFloat = false, isPtr = false) {
   if (isPtr || /\*\s*$/.test(String(cType || ''))) return 'p';
   const t = String(cType || '').trim();
@@ -1530,7 +1448,6 @@ function canonicalFieldKind(cType, isFloat = false, isPtr = false) {
   if (/^(?:int(?:8|16|32|64|128)(?:_t)?|__int(?:8|16|32|64|128)|signed\b|int\b|short\b|long\b|char\b)/.test(t)) return 'i';
   return 'u';
 }
-
 function inferredFieldCType(size, kind, preferredType = null) {
   if (preferredType && /^(?:u?int(?:8|16|32|64|128)(?:_t)?|int|float|double|char|void\s*\*)$/.test(preferredType.trim())) {
     return preferredType.trim();
@@ -1551,7 +1468,6 @@ function inferredFieldCType(size, kind, preferredType = null) {
   if (size === 16) return 'unsigned __int128';
   return 'unsigned char';
 }
-
 export function buildCanonicalInferredStruct(rawFields) {
   if (!Array.isArray(rawFields) || rawFields.length === 0) return null;
   const byOff = new Map();
@@ -1613,14 +1529,12 @@ export function buildCanonicalInferredStruct(rawFields) {
     typedefText: lines.join('\n'),
   };
 }
-
 export function mergeInferredStructLayouts(aLayout, bLayout) {
   if (!aLayout) return bLayout || null;
   if (!bLayout) return aLayout || null;
   const combined = [...(aLayout.fields || []), ...(bLayout.fields || [])];
   return buildCanonicalInferredStruct(combined) || aLayout;
 }
-
 function inferredStructToDwarfDef(layout) {
   if (!layout || !layout.structName || !Array.isArray(layout.fields)) return null;
   return {
@@ -1643,9 +1557,7 @@ function inferredStructToDwarfDef(layout) {
     })),
   };
 }
-
 /* ── Multi-dimensional DWARF field & array resolution ────────────────── */
-
 function computeDimStrides(dims, elemSize) {
   if (!Array.isArray(dims) || dims.length === 0 || !(elemSize > 0)) return null;
   const strides = new Array(dims.length);
@@ -1658,7 +1570,6 @@ function computeDimStrides(dims, elemSize) {
   }
   return strides;
 }
-
 function decomposeConstMultiDimIndices(relBytes, dims, elemSize) {
   const strides = computeDimStrides(dims, elemSize);
   if (!strides) return null;
@@ -1674,11 +1585,9 @@ function decomposeConstMultiDimIndices(relBytes, dims, elemSize) {
   }
   return { indices, rem };
 }
-
 function formatIndicesSuffix(indices) {
   return indices.map((x) => `[${x}]`).join('');
 }
-
 function resolveMultiDimDynamicAccess(baseExpr, dims, elemSize, dynTerms, constOff, derefSize, varTypes, derefElem = null) {
   const strides = computeDimStrides(dims, elemSize);
   if (!strides) return null;
@@ -1696,7 +1605,6 @@ function resolveMultiDimDynamicAccess(baseExpr, dims, elemSize, dynTerms, constO
     }
     return null;
   }
-
   // Multi-D: assign each additive dynamic term to the highest dimension stride that divides it
   const dimExprParts = Array.from({ length: dims.length }, () => []);
   for (const term of dynTerms) {
@@ -1734,12 +1642,10 @@ function resolveMultiDimDynamicAccess(baseExpr, dims, elemSize, dynTerms, constO
   }
   return null;
 }
-
 function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, derefIsFloat, depth = 0, derefElem = null) {
   if (depth > 8 || byteOffset < 0 || derefSize <= 0) return null;
   const def = lookupDwarfStruct(dwarfMap, structName);
   if (!def || !Array.isArray(def.fields) || def.fields.length === 0) return null;
-
   if (def.kind === 'union') {
     let fallback = null;
     for (const f of def.fields) {
@@ -1758,7 +1664,6 @@ function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, 
     }
     return fallback;
   }
-
   for (const f of def.fields) {
     if (!f || f.isBitfield) continue;
     if (f.offset === byteOffset) {
@@ -1801,7 +1706,6 @@ function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, 
       }
     }
   }
-
   for (const f of def.fields) {
     if (!f || f.isBitfield || f.offset == null) continue;
     if (f.isStruct && f.structName && f.size > 0 && byteOffset > f.offset && byteOffset < f.offset + f.size) {
@@ -1872,9 +1776,7 @@ function resolveDwarfFieldAtOffset(dwarfMap, structName, byteOffset, derefSize, 
   }
   return null;
 }
-
 const BYTE_PTR_CAST_PREFIX_RE = /^\(\s*(?:const\s+)?(?:void|uint8_t|int8_t|unsigned\s+char|signed\s+char|char|_BYTE|__int8|unsigned\s+__int8)\s*\*\s*\)\s*/;
-
 function unwrapDwarfAddrExpr(expr) {
   let t = stripOuterParens(expr);
   for (let guard = 0; guard < 8; guard++) {
@@ -1894,7 +1796,6 @@ function unwrapDwarfAddrExpr(expr) {
   }
   return t;
 }
-
 function decomposeDwarfAddrExpr(addrExpr, X) {
   const unwrapped = unwrapDwarfAddrExpr(addrExpr);
   const terms = splitAdditiveTerms(unwrapped);
@@ -1913,14 +1814,12 @@ function decomposeDwarfAddrExpr(addrExpr, X) {
   const offsetTerms = terms.filter((_, idx) => idx !== foundIdx);
   return { offsetTerms };
 }
-
 function resolveDwarfAccess(dwarfMap, structName, baseName, offsetTerms, derefSize, derefIsFloat, varTypes, opts = {}) {
   const def = lookupDwarfStruct(dwarfMap, structName);
   if (!def) return null;
   const sep = opts.isValue ? '.' : '->';
   const baseDelta = BigInt(opts.baseDelta || 0);
   const derefElem = opts.derefElem || null;
-
   let constOff = baseDelta;
   const dynTerms = [];
   for (const term of offsetTerms) {
@@ -1931,7 +1830,6 @@ function resolveDwarfAccess(dwarfMap, structName, baseName, offsetTerms, derefSi
       dynTerms.push(term);
     }
   }
-
   // Case 1: Pure constant offset -> `base->field` or `base.field` (or `*(uint128 *)&base->arr[...]`)
   if (dynTerms.length === 0) {
     if (constOff < 0n || constOff > BigInt(Number.MAX_SAFE_INTEGER)) return null;
@@ -1942,7 +1840,6 @@ function resolveDwarfAccess(dwarfMap, structName, baseName, offsetTerms, derefSi
       : `${baseName}${sep}${res.path}`;
     return { expr, field: res.field };
   }
-
   // Case 2: Struct array-field indexing (1D or multi-D, e.g. `g->adjList[v2]` or `s->grid[i][j]`)
   if (constOff >= 0n && constOff <= BigInt(Number.MAX_SAFE_INTEGER)) {
     const cOff = Number(constOff);
@@ -1995,7 +1892,6 @@ function resolveDwarfAccess(dwarfMap, structName, baseName, offsetTerms, derefSi
       }
     }
   }
-
   // Case 3: Array-of-structs indexing (e.g. `pts[v1].x`)
   if (!opts.isValue && def.byteSize > 0 && constOff >= 0n && constOff < BigInt(def.byteSize)) {
     const div = divideOffsetsBySize(dynTerms, BigInt(def.byteSize), varTypes);
@@ -2009,10 +1905,8 @@ function resolveDwarfAccess(dwarfMap, structName, baseName, offsetTerms, derefSi
       }
     }
   }
-
   return null;
 }
-
 function dwarfScalarFieldCType(typeStr, size, isFloat) {
   if (isFloat || typeStr === 'float' || typeStr === 'double') {
     return size === 4 ? 'float' : 'double';
@@ -2025,7 +1919,6 @@ function dwarfScalarFieldCType(typeStr, size, isFloat) {
   if (size === 16) return unsigned ? 'uint128' : 'int128';
   return 'uint8_t';
 }
-
 function formatDwarfFieldDecl(dwarfMap, referenced, f) {
   if (f.isStruct && f.structName) {
     const dep = lookupDwarfStruct(dwarfMap, f.structName);
@@ -2066,7 +1959,6 @@ function formatDwarfFieldDecl(dwarfMap, referenced, f) {
   }
   return null;
 }
-
 function buildDwarfStructPreludeRecs(dwarfMap, rootStructNames, outInferredTypedefs = null) {
   const referenced = new Set();
   const valueDeps = new Map();
@@ -2101,7 +1993,6 @@ function buildDwarfStructPreludeRecs(dwarfMap, rootStructNames, outInferredTyped
     }
   }
   if (referenced.size === 0) return [];
-
   const ordered = [];
   const visited = new Set();
   const visiting = new Set();
@@ -2114,7 +2005,6 @@ function buildDwarfStructPreludeRecs(dwarfMap, rootStructNames, outInferredTyped
     ordered.push(name);
   };
   for (const name of [...referenced].sort()) visit(name);
-
   const mkRec = (code, indent = 0) => ({
     src: null,
     indent,
@@ -2125,14 +2015,12 @@ function buildDwarfStructPreludeRecs(dwarfMap, rootStructNames, outInferredTyped
     kind: 'decl',
     removed: false,
   });
-
   const out = [mkRec('#include <stdint.h>')];
   for (const name of ordered) {
     const def = lookupDwarfStruct(dwarfMap, name);
     if (!def || def.isInferredHexStruct) continue;
     out.push(mkRec(`${def.kind} ${def.name};`));
   }
-
   for (const name of ordered) {
     const def = lookupDwarfStruct(dwarfMap, name);
     if (!def) continue;
@@ -2188,7 +2076,6 @@ function buildDwarfStructPreludeRecs(dwarfMap, rootStructNames, outInferredTyped
   }
   return out;
 }
-
 function parseMultiLocalDecls(code) {
   const single = parseLocalDecl(code);
   if (single) return [single];
@@ -2217,11 +2104,9 @@ function parseMultiLocalDecls(code) {
   }
   return out.length > 0 ? out : null;
 }
-
 function rewriteDwarfStructs(recs, options = {}) {
   const rawDwarfMap = normalizeDwarfTypeMap(options.dwarfTypes);
   const dwarfMap = rawDwarfMap ? new Map(rawDwarfMap) : new Map();
-
   // Convert any cross-function inferredParamStructs into synthetic dwarfMap + param map entries
   const inferredParamsByIdx = new Map();
   if (options?.inferredParamStructs) {
@@ -2237,21 +2122,17 @@ function rewriteDwarfStructs(recs, options = {}) {
       inferredParamsByIdx.set(pIdx, { structName: def.name, def, isConst: false, isInferred: true });
     }
   }
-
   const dwarfGlobals = options?.dwarfGlobals instanceof Map
     ? options.dwarfGlobals
     : (options?.dwarfGlobals && typeof options.dwarfGlobals === 'object' ? new Map(Object.entries(options.dwarfGlobals)) : null);
-
   if (dwarfMap.size === 0 && !options?.functionDwarfTypes && (!dwarfGlobals || dwarfGlobals.size === 0)) {
     return null;
   }
-
   const span = findFunctionSpan(recs);
   if (!span) return null;
   const { sigIdx, openIdx, closeIdx } = span;
   const sig = parseSignature(recs[sigIdx].code);
   if (!sig) return null;
-
   const bodyIndices = [];
   for (let i = openIdx + 1; i < closeIdx; i++) {
     const r = recs[i];
@@ -2259,7 +2140,6 @@ function rewriteDwarfStructs(recs, options = {}) {
     bodyIndices.push(i);
   }
   if (bodyIndices.length === 0) return null;
-
   const varTypes = new Map();
   const localDecls = new Map();
   for (const p of sig.params) varTypes.set(p.name, p.type);
@@ -2271,14 +2151,12 @@ function rewriteDwarfStructs(recs, options = {}) {
       varTypes.set(d.name, d.kind === 'array' ? `${d.type} *` : d.type);
     }
   }
-
   // structVars: name -> { structName, def, isParam, paramIndex, declIdx, isConst, isValue, baseDelta, rootBase }
   const structVars = new Map();
   // arrayVars: name -> { elemType, elemSize, dims, isParam, paramIndex, declIdx, isConst, baseDelta, rootBase }
   const arrayVars = new Map();
   const fnDwarf = options.functionDwarfTypes || null;
   const fnProto = options.functionPrototype || null;
-
   sig.params.forEach((p, idx) => {
     let match = null;
     let arrMatch = null;
@@ -2322,7 +2200,6 @@ function rewriteDwarfStructs(recs, options = {}) {
       arrayVars.set(p.name, { ...arrMatch, dims: paramDims, isParam: true, paramIndex: idx, declIdx: -1, baseDelta: 0, rootBase: p.name });
     }
   });
-
   if (fnDwarf?.locals) {
     for (const [lName, lInfo] of Object.entries(fnDwarf.locals)) {
       if (structVars.has(lName) || !localDecls.has(lName)) continue;
@@ -2332,7 +2209,6 @@ function rewriteDwarfStructs(recs, options = {}) {
       structVars.set(lName, { structName: def.name, def, isParam: false, paramIndex: -1, declIdx: ld.idx, isConst: Boolean(lInfo.isConst), isValue: false, baseDelta: 0, rootBase: lName });
     }
   }
-
   // Stack local structs & multi-D arrays from DWARF stackVars
   if (Array.isArray(fnDwarf?.stackVars)) {
     for (const sv of fnDwarf.stackVars) {
@@ -2349,7 +2225,6 @@ function rewriteDwarfStructs(recs, options = {}) {
       }
     }
   }
-
   // Build unique-size struct map for `malloc(sizeof(T))` / `malloc(N)` matching
   const uniqueStructBySize = new Map();
   for (const [, def] of dwarfMap) {
@@ -2357,7 +2232,6 @@ function rewriteDwarfStructs(recs, options = {}) {
     if (uniqueStructBySize.has(def.byteSize)) uniqueStructBySize.set(def.byteSize, null);
     else uniqueStructBySize.set(def.byteSize, def);
   }
-
   const addrTaken = new Set();
   for (const idx of bodyIndices) {
     const code = recs[idx].code;
@@ -2365,7 +2239,6 @@ function rewriteDwarfStructs(recs, options = {}) {
       addrTaken.add(m[1]);
     }
   }
-
   const scalarPtrElemSizeOf = (ty) => {
     if (!ty || !ty.endsWith('*') || ty.includes('**')) return 0;
     const base = ty.slice(0, -1).replace(/^const\s+/, '').trim();
@@ -2380,7 +2253,6 @@ function rewriteDwarfStructs(recs, options = {}) {
     return INT64_TYPE_RE.test(ld.decl.type) || ld.decl.type === 'void *' || ld.decl.type === 'const void *' ||
       scalarPtrElemSizeOf(ld.decl.type) > 0;
   };
-
   // Track read-only alias-delta map (`t6 = p + 128`, `t1 = (uint64)a1`, `acc = v1; acc += 0xEC;`)
   // even for multi-declarator locals so derefs through shadows rewrite cleanly!
   const shadowAliases = new Map(); // varName -> { target, delta, kind: 'struct'|'array' }
@@ -2403,7 +2275,6 @@ function rewriteDwarfStructs(recs, options = {}) {
     }
     return null;
   };
-
   // Detect single-assignment / constant-stepped local aliases (e.g. `t6 = stack_buf + 128;`, `acc = v1; acc += 0xEC;`)
   const assignCounts = new Map();
   for (const idx of bodyIndices) {
@@ -2418,7 +2289,6 @@ function rewriteDwarfStructs(recs, options = {}) {
     const am = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/.exec(code);
     if (am) assignCounts.set(am[1], (assignCounts.get(am[1]) || 0) + 1);
   }
-
   for (let pass = 0; pass < 4; pass++) {
     let added = false;
     for (const [name, ld] of localDecls) {
@@ -2453,7 +2323,6 @@ function rewriteDwarfStructs(recs, options = {}) {
         added = true;
       }
     }
-
     const candidateAssignments = new Map();
     const selfRefDerefs = new Map();
     for (const idx of bodyIndices) {
@@ -2462,7 +2331,6 @@ function rewriteDwarfStructs(recs, options = {}) {
       if (!asgM) continue;
       const lhs = asgM[1];
       const rhsRaw = asgM[2].trim();
-
       // Check malloc(N) / calloc(1, N) match to unique DWARF struct size
       const malM = /^(?:\([^)]*\)\s*)*(?:malloc|calloc)\s*\(([^)]+)\)$/.exec(rhsRaw);
       if (malM && canPromoteLocal(lhs)) {
@@ -2477,7 +2345,6 @@ function rewriteDwarfStructs(recs, options = {}) {
           continue;
         }
       }
-
       if (!canPromoteLocal(lhs)) {
         // Record read-only alias-delta if single assignment
         if (!shadowAliases.has(lhs) && (assignCounts.get(lhs) || 0) === 1) {
@@ -2497,7 +2364,6 @@ function rewriteDwarfStructs(recs, options = {}) {
         }
         continue;
       }
-
       if (!candidateAssignments.has(lhs)) candidateAssignments.set(lhs, new Set());
       const bucket = candidateAssignments.get(lhs);
       if (rhsRaw === '0' || rhsRaw === '0ULL' || rhsRaw === 'NULL') continue;
@@ -2563,9 +2429,7 @@ function rewriteDwarfStructs(recs, options = {}) {
     }
     if (!added) break;
   }
-
   if (structVars.size === 0 && arrayVars.size === 0 && (!dwarfGlobals || dwarfGlobals.size === 0)) return null;
-
   const resolveGlobalDeref = (sp, derefSize, derefIsFloat) => {
     if (!dwarfGlobals || dwarfGlobals.size === 0) return null;
     const u = unwrapDwarfAddrExpr(sp.operand);
@@ -2603,7 +2467,6 @@ function rewriteDwarfStructs(recs, options = {}) {
     }
     return null;
   };
-
   const runDerefRewrites = () => {
     const rewrites = new Map();
     const structs = new Set();
@@ -2618,7 +2481,6 @@ function rewriteDwarfStructs(recs, options = {}) {
         if (derefSize <= 0) continue;
         const derefIsFloat = DWARF_FLOAT_ELEM_RE.test(sp.elem);
         let matchedEdit = null;
-
         // 1. Direct struct vars
         for (const [svName, svInfo] of structVars) {
           if (!containsIdent(sp.operand, svName)) continue;
@@ -2632,7 +2494,6 @@ function rewriteDwarfStructs(recs, options = {}) {
             break;
           }
         }
-
         // 2. Multi-D array vars (params or stackVars)
         if (!matchedEdit && arrayVars.size > 0) {
           for (const [avName, avInfo] of arrayVars) {
@@ -2662,7 +2523,6 @@ function rewriteDwarfStructs(recs, options = {}) {
             if (matchedEdit) break;
           }
         }
-
         // 3. Shadow / alias-delta vars (`t6 = p + 128`, `t1 = (uint64)a1`)
         if (!matchedEdit && shadowAliases.size > 0) {
           for (const [alName, al] of shadowAliases) {
@@ -2702,7 +2562,6 @@ function rewriteDwarfStructs(recs, options = {}) {
             }
           }
         }
-
         // 4. Global DWARF structs/arrays
         if (!matchedEdit) {
           const gRes = resolveGlobalDeref(sp, derefSize, derefIsFloat);
@@ -2710,7 +2569,6 @@ function rewriteDwarfStructs(recs, options = {}) {
             matchedEdit = { start: sp.start, end: sp.end, text: gRes.expr, structName: gRes.structName };
           }
         }
-
         if (matchedEdit) edits.push(matchedEdit);
       }
       // 5. Already-promoted scalar-pointer deref/subscript (`*sv`, `sv[K]`) when sv was a `T *` alias of a DWARF struct
@@ -2760,10 +2618,8 @@ function rewriteDwarfStructs(recs, options = {}) {
     }
     return { rewrites, structs };
   };
-
   let { rewrites: lineRewrites, structs: usedStructs } = runDerefRewrites();
   if (lineRewrites.size === 0) return null;
-
   const unsafeStructVars = new Set();
   for (const [svName, svInfo] of structVars) {
     if (svInfo.isValue) continue;
@@ -2781,23 +2637,19 @@ function rewriteDwarfStructs(recs, options = {}) {
       }
     }
   }
-
   if (unsafeStructVars.size > 0) {
     for (const bad of unsafeStructVars) structVars.delete(bad);
     if (structVars.size === 0 && arrayVars.size === 0 && (!dwarfGlobals || dwarfGlobals.size === 0)) return null;
     ({ rewrites: lineRewrites, structs: usedStructs } = runDerefRewrites());
     if (lineRewrites.size === 0) return null;
   }
-
   for (const [, svInfo] of structVars) {
     if (usedStructs.has(svInfo.structName) || lineRewrites.size > 0) {
       usedStructs.add(svInfo.structName);
     }
   }
-
   const outRecs = recs.map((r) => ({ ...r }));
   const setCode = (i, code) => { outRecs[i] = { ...outRecs[i], code }; };
-
   // In reexecutable mode, never alter the function signature for synthetic `hex_s_<hash8>` params;
   // instead bind a typed local alias `hex_s_<hash8> *s_<name> = (hex_s_<hash8> *)(uintptr_t)<name>;`
   // and rewrite field accesses in the body through `s_<name>` to preserve ABI compatibility.
@@ -2813,7 +2665,6 @@ function rewriteDwarfStructs(recs, options = {}) {
       }
     }
   }
-
   let sigChanged = false;
   const newParams = sig.params.map((p) => {
     const sv = structVars.get(p.name);
@@ -2847,7 +2698,6 @@ function rewriteDwarfStructs(recs, options = {}) {
     const paramStr = newParams.map((p) => (p.customDecl ? p.customDecl : (p.type.endsWith('*') ? `${p.type}${p.name}` : `${p.type} ${p.name}`))).join(', ');
     setCode(sigIdx, outRecs[sigIdx].code.slice(0, sig.open + 1) + paramStr + outRecs[sigIdx].code.slice(sig.close));
   }
-
   for (const [svName, svInfo] of structVars) {
     if (svInfo.isParam || svInfo.declIdx < 0 || svInfo.isValue) continue;
     const ld = localDecls.get(svName);
@@ -2876,7 +2726,6 @@ function rewriteDwarfStructs(recs, options = {}) {
       setCode(svInfo.declIdx, `${typeStr}${svName};`);
     }
   }
-
   for (const [idx, rawCode] of lineRewrites) {
     let code = rawCode;
     for (const [pName, al] of inferredParamAliases) {
@@ -2885,7 +2734,6 @@ function rewriteDwarfStructs(recs, options = {}) {
     }
     setCode(idx, code);
   }
-
   // When a local variable is retyped to a struct pointer (e.g., `struct Point *v1;`),
   // strip redundant `(uintptr_t)` / `(intptr_t)` on direct void*-returning allocator
   // assignments (`v1 = (uintptr_t)malloc(8);` -> `v1 = malloc(8);`) so GCC-14 C11
@@ -2902,7 +2750,6 @@ function rewriteDwarfStructs(recs, options = {}) {
       setCode(idx, `${am[1]} = ${callExpr};`);
     }
   }
-
   for (const [name, ld] of localDecls) {
     if (structVars.has(name) || !ld.decl.init || ld.decl.isMultiDecl) continue;
     if (!INT64_TYPE_RE.test(ld.decl.type)) continue;
@@ -2911,7 +2758,6 @@ function rewriteDwarfStructs(recs, options = {}) {
       setCode(ld.idx, `${ld.decl.type} ${name} = (${ld.decl.type})(uintptr_t)${rhsTrim};`);
     }
   }
-
   if (inferredParamAliases.size > 0) {
     const aliasRecs = [];
     const bodyIndent = outRecs[bodyIndices[0]]?.indent || 1;
@@ -2931,19 +2777,15 @@ function rewriteDwarfStructs(recs, options = {}) {
     }
     outRecs.splice(openIdx + 1, 0, ...aliasRecs);
   }
-
   if (options.reexecutable === true && usedStructs.size > 0) {
     const preludeRecs = buildDwarfStructPreludeRecs(dwarfMap, usedStructs, options._outInferredTypedefs);
     if (preludeRecs.length > 0) {
       outRecs.splice(sigIdx, 0, ...preludeRecs);
     }
   }
-
   return outRecs;
 }
-
 /* ── Section 2F #2: Public Post-WASM/JS Helpers ──────────────────────── */
-
 function maskLineLiterals(raw) {
   const lits = [];
   let code = '';
@@ -2977,7 +2819,6 @@ function maskLineLiterals(raw) {
   if (quote && litStart >= 0) code += raw.slice(litStart);
   return { code: code.trim(), cmt: cmt.trim(), lits };
 }
-
 function unmaskLineLiterals(code, lits) {
   if (!Array.isArray(lits) || lits.length === 0 || !code.includes('__hexlit')) return code;
   return code.replace(/__hexlit(\d+)__/g, (all, n) => {
@@ -2985,7 +2826,6 @@ function unmaskLineLiterals(code, lits) {
     return idx >= 0 && idx < lits.length ? lits[idx] : all;
   });
 }
-
 /**
  * Pure post-WASM/JS helper (Section 2F #2): masks literals, applies `rewriteDwarfStructs`
  * (covering DWARF structs, nested structs, multi-D arrays, stackVars, dwarfGlobals, and
@@ -3012,10 +2852,8 @@ export function rewriteDwarfStructsOnLines(lines, options = {}) {
       removed: false,
     };
   });
-
   const rewritten = rewriteDwarfStructs(recs, options);
   if (!rewritten) return lines;
-
   return rewritten.map((r) => {
     if (r.blank) {
       return usesObjects ? (r.src ? { ...r.src, kind: 'blank', text: '' } : { kind: 'blank', indent: 0, text: '' }) : '';
@@ -3028,7 +2866,6 @@ export function rewriteDwarfStructsOnLines(lines, options = {}) {
     return '    '.repeat(Math.max(0, r.indent || 0)) + text;
   });
 }
-
 /**
  * Parses emitted `hex_s_<hash8>` typedefs and function signature/body param types
  * into `{ paramIdx, paramName, hash8, structName, byteSize, fields, typedefText }[]`
@@ -3038,13 +2875,11 @@ export function extractInferredParamStructs(lines, rawTypedefStrings = []) {
   /** @type {any} */ const out = [];
   out.calleeArgs = [];
   if (!Array.isArray(lines) || lines.length === 0) return out;
-
   const lineTexts = lines.map((l) => (typeof l === 'string' ? l : String(l?.text ?? '')));
   const fullText = [
     ...(Array.isArray(rawTypedefStrings) ? rawTypedefStrings.filter((s) => typeof s === 'string') : []),
     lineTexts.join('\n'),
   ].join('\n');
-
   // 1. Parse every `typedef struct [__attribute__((packed))] hex_s_<hash8> { ... } hex_s_<hash8>;`
   const typedefByHash = new Map();
   const tdRe = /(?:#ifndef\s+HEX_S_[0-9A-Fa-f]{8}_DEFINED\s*\n#define\s+HEX_S_[0-9A-Fa-f]{8}_DEFINED\s*\n)?typedef\s+struct(?:\s+__attribute__\(\(packed\)\))?\s+hex_s_([0-9a-f]{8})\s*\{([\s\S]*?)\}\s*hex_s_\1\s*;(?:\s*\n#endif)?/g;
@@ -3086,7 +2921,6 @@ export function extractInferredParamStructs(lines, rawTypedefStrings = []) {
     }
   }
   if (typedefByHash.size === 0) return out;
-
   // 2. Find function signature and map `hex_s_<hash8> *param` (and body casts/locals)
   const varToLayout = new Map();
   let sigIdx = -1;
@@ -3126,7 +2960,6 @@ export function extractInferredParamStructs(lines, rawTypedefStrings = []) {
       });
     }
   }
-
   // 3. Collect local `hex_s_<hash8> *var` declarations and caller->callee argument propagation
   for (let i = Math.max(0, sigIdx + 1); i < lineTexts.length; i++) {
     const s = lineTexts[i].trim();
@@ -3166,9 +2999,7 @@ export function extractInferredParamStructs(lines, rawTypedefStrings = []) {
   }
   return out;
 }
-
 /* ── main pass ──────────────────────────────────────────────────────── */
-
 function preSplitMultiUint64Decls(recs) {
   const span = findFunctionSpan(recs);
   if (!span) return { recs, split: false };
@@ -3194,12 +3025,10 @@ function preSplitMultiUint64Decls(recs) {
   }
   return anySplit ? { recs: expanded, split: true } : { recs, split: false };
 }
-
 export function rewritePointers(recs, options = {}) {
   if (!Array.isArray(recs) || recs.length === 0) return null;
   const preSplit = preSplitMultiUint64Decls(recs);
   let workRecs = preSplit.recs;
-
   let dwarfChanged = false;
   if (options?.dwarfTypes || options?.functionDwarfTypes || options?.dwarfGlobals?.size || options?.inferredParamStructs?.size) {
     const dwarfRes = rewriteDwarfStructs(workRecs, options);
@@ -3208,21 +3037,16 @@ export function rewritePointers(recs, options = {}) {
       dwarfChanged = true;
     }
   }
-
   const wasmRes = rewritePointersWasm(workRecs, options);
   if (wasmRes !== undefined) return wasmRes ?? (dwarfChanged ? workRecs : null);
   recs = workRecs;
-
   const isReexec = options?.reexecutable === true;
-
   const span = findFunctionSpan(recs);
   if (!span) return dwarfChanged ? recs : null;
-
   let { sigIdx, openIdx, closeIdx } = span;
   const sigRec = recs[sigIdx];
   const sig = parseSignature(sigRec.code);
   if (!sig) return dwarfChanged ? recs : null;
-
   const bodyIndices = [];
   for (let i = openIdx + 1; i < closeIdx; i++) {
     const r = recs[i];
@@ -3234,12 +3058,10 @@ export function rewritePointers(recs, options = {}) {
       || /^_?Z(?:N(?:K)?(?:\d+|St)|Thn\d+_N|Tv\d+_n\d+_N|Z\d+.*ENK)/.test(sig.name)
       || (sig.name.includes('::') && (!sig.name.startsWith('std::') || isStdMemberName(sig.name))));
   if (bodyIndices.length === 0 && !isEmptyCxxSig) return dwarfChanged ? recs : null;
-
   // Collect variable types, candidates, and existing pointers
   const varTypes = new Map();
   const candidates = new Map(); // name -> { name, isParam, paramIndex, declIdx, origType }
   const existingPtrs = new Map(); // name -> { elem, isConst, isArray }
-
   sig.params.forEach((p, idx) => {
     varTypes.set(p.name, p.type);
     if (INT64_TYPE_RE.test(p.type)) {
@@ -3251,7 +3073,6 @@ export function rewritePointers(recs, options = {}) {
       existingPtrs.set(p.name, { elem: elemType(base), isConst: /^const\s+/.test(base), isArray: false });
     }
   });
-
   // Split multi-declarator `uint64` lines (e.g. `uint64 t1, res, t3 = n;`) before candidate analysis
   if (isReexec) {
     let anySplit = false;
@@ -3287,7 +3108,6 @@ export function rewritePointers(recs, options = {}) {
       }
     }
   }
-
   const declIdxSet = new Set();
   for (const idx of bodyIndices) {
     const r = recs[idx];
@@ -3308,7 +3128,6 @@ export function rewritePointers(recs, options = {}) {
       }
     }
   }
-
   // Disqualify any candidate whose address is taken (`&X`)
   const disqualified = new Set();
   for (const [name] of candidates) {
@@ -3321,7 +3140,6 @@ export function rewritePointers(recs, options = {}) {
       }
     }
   }
-
   // Per-candidate evidence & constraints
   const info = new Map();
   for (const [name] of candidates) {
@@ -3344,7 +3162,6 @@ export function rewritePointers(recs, options = {}) {
       totalUses: 0,
     });
   }
-
   // Pre-parse deref/cast spans and libc calls per body record
   const recSpans = new Map();
   const recLibc = new Map();
@@ -3352,7 +3169,6 @@ export function rewritePointers(recs, options = {}) {
     recSpans.set(idx, findDerefAndCastSpans(recs[idx].code));
     recLibc.set(idx, findLibcCalls(recs[idx].code, recs[idx].lits, options?.stringAt));
   }
-
   // Analyze every candidate's occurrences across the function
   const copyToRe = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/;
   const recordSrcPtrSafety = (st, rawRhs, src) => {
@@ -3409,7 +3225,6 @@ export function rewritePointers(recs, options = {}) {
     const ptrSubL = varRe('ptrSubL', X, (e) => new RegExp(String.raw`((?:^|[(?:,!+]|&&|\|\||(?<![=!<>])=)\s*)${e}\b\s*-\s*([A-Za-z_][A-Za-z0-9_]*)\b(?=\s*(?:[),?:;+]|&&|\|\||$))`, 'g'));
     const ptrSubR = varRe('ptrSubR', X, (e) => new RegExp(String.raw`((?:^|[(?:,!+]|&&|\|\||(?<![=!<>])=)\s*([A-Za-z_][A-Za-z0-9_]*)\s*-\s*)${e}\b(?=\s*(?:[),?:;+]|&&|\|\||$))`, 'g'));
     const charCallSub = varRe('charCallSub', X, (e) => new RegExp(String.raw`((?:\(\s*unsigned\s+__int64\s*\)\s*)?(?:stpcpy|stpncpy|strchr|strrchr|strstr|strpbrk|memchr|memrchr)\s*\([^;]*\)\s*-\s*)${e}\b(?=\s*(?:[),?:;+]|&&|\|\||$))`, 'g'));
-
     const isReexecI64ParamIdent = (expr) => {
       if (!isReexec) return false;
       const t = unwrapU64Cast(String(expr || '').trim());
@@ -3419,7 +3234,6 @@ export function rewritePointers(recs, options = {}) {
       }
       return false;
     };
-
     const isExtAddrAtom = (s) => {
       const t = stripOuterParens(s);
       if (t.length < 2 || t[0] !== '&' || t[1] === '&') return false;
@@ -3468,7 +3282,6 @@ export function rewritePointers(recs, options = {}) {
       }
       return null;
     };
-
     // Check declaration initializer if any
     if (cand.declIdx >= 0 && cand.init !== null && cand.init !== undefined) {
       let src = isSimplePointerSourceRhs(cand.init, existingPtrs, candidates)
@@ -3508,7 +3321,6 @@ export function rewritePointers(recs, options = {}) {
       }
       recordSrcPtrSafety(st, cand.init, src);
     }
-
     for (const idx of bodyIndices) {
       const code = recs[idx].code;
       if (!code.includes(X)) continue;
@@ -3518,14 +3330,12 @@ export function rewritePointers(recs, options = {}) {
         disqualified.add(X);
         return;
       }
-
       // Handle own declaration record
       if (idx === cand.declIdx) {
         // Only the declared name itself is on LHS; if X appears in its own init, disqualify
         if (positions.length > 1) { disqualified.add(X); return; }
         continue;
       }
-
       // Handle another local's declaration record `TYPE Y = X + off;` or `T *Y = (T *)(X + off);`
       let isOtherDecl = false;
       if (declIdxSet.has(idx)) {
@@ -3566,10 +3376,8 @@ export function rewritePointers(recs, options = {}) {
           return;
         }
       }
-
       st.totalUses += positions.length;
       const covered = new Set();
-
       // 1. Derefs and pointer casts
       for (const sp of recSpans.get(idx)) {
         const innerPositions = positions.filter((p) => p >= sp.opStart && p < sp.opEnd);
@@ -3611,7 +3419,6 @@ export function rewritePointers(recs, options = {}) {
           }
         }
       }
-
       // 2. Direct libc pointer arguments (without cast)
       for (const call of recLibc.get(idx)) {
         for (const arg of call.args) {
@@ -3631,7 +3438,6 @@ export function rewritePointers(recs, options = {}) {
           }
         }
       }
-
       // 2b. Single-role POSIX pthread_mutex_lock/unlock/init/destroy first argument (1:1 with C++ ida_pointers_analyze.cpp:299-341)
       if (code.includes('pthread_mutex_')) {
         const mutexFns = ['pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_init', 'pthread_mutex_destroy'];
@@ -3665,7 +3471,6 @@ export function rewritePointers(recs, options = {}) {
           }
         }
       }
-
       // 2c. Read-only POSIX perror(const char *) first argument
       if (code.includes('perror')) {
         const pm = /\bperror\s*\(/.exec(code);
@@ -3688,7 +3493,6 @@ export function rewritePointers(recs, options = {}) {
           }
         }
       }
-
       if (isOtherDecl) {
         if (covered.size !== positions.length) {
           disqualified.add(X);
@@ -3696,7 +3500,6 @@ export function rewritePointers(recs, options = {}) {
         }
         continue;
       }
-
       // 3. Step statement: `X += offset;` / `X -= offset;` / `++X;` / `--X;` / `X++;` / `X--;`
       const stepM = stepRe.exec(code);
       if (stepM) {
@@ -3713,7 +3516,6 @@ export function rewritePointers(recs, options = {}) {
         st.offsets.push({ offsetTerms: [{ sign: '+', expr: '1' }], derefElem: null, kind: 'step' });
         covered.add(positions[0]);
       }
-
       // 4. Assignment to X: `X = rhs;`
       const asgM = assignRe.exec(code);
       if (asgM) {
@@ -3761,7 +3563,6 @@ export function rewritePointers(recs, options = {}) {
           recordSrcPtrSafety(st, asgM[1], src);
         }
       }
-
       // 5. Copy from X to another candidate Y: `Y = X;` or `Y = X + off;`
       const copyM = copyToRe.exec(code);
       if (copyM && copyM[1] !== X && candidates.has(copyM[1])) {
@@ -3781,7 +3582,6 @@ export function rewritePointers(recs, options = {}) {
           }
         }
       }
-
       // 6. Null and MAP_FAILED comparisons: `X == 0`, `X != 0`, `X != -1ULL`, `!X`, `if ( X )`, `while ( X )`
       if (code.includes('0')) {
         for (const m of code.matchAll(nullCmp1)) covered.add(m.index + m[1].length);
@@ -3796,7 +3596,6 @@ export function rewritePointers(recs, options = {}) {
       if (code.includes('-1ULL') || code.includes('+ 1')) {
         for (const m of code.matchAll(mapFailCmp)) covered.add(m.index + m[1].length);
       }
-
       // 7. Pointer-to-pointer comparisons: `X <op> Y` or `Y <op> X`
       for (const m of code.matchAll(ptrCmpL)) {
         const other = m[3];
@@ -3830,7 +3629,6 @@ export function rewritePointers(recs, options = {}) {
           }
         }
       }
-
       // 7b. Byte-pointer subtraction `X - Y` or `Y - X` where both are candidates (only valid for 1-byte pointers)
       if (code.includes('-')) {
         for (const m of code.matchAll(ptrSubL)) {
@@ -3872,13 +3670,11 @@ export function rewritePointers(recs, options = {}) {
           }
         }
       }
-
       // 8. Return `return X;`
       if (returnRe.test(code)) {
         st.hasReturn = true;
         covered.add(code.indexOf(X));
       }
-
       // 8b. Store of pointer X into a 64-bit memory slot: `*p = X;`, `p[k] = X;`, `*(_QWORD *)... = X;`
       const memStoreM = /^(\*\(\s*(?:_QWORD|unsigned\s+__int64|__int64|uint64_t|uint64|uintptr_t)\s*\*\s*\)[^=]+|\*[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*\[[^\]]+\])\s*=(?!=)\s*([A-Za-z_][A-Za-z0-9_]*);$/.exec(code);
       if (memStoreM && memStoreM[2] === X) {
@@ -3895,7 +3691,6 @@ export function rewritePointers(recs, options = {}) {
           if (rhsPos.length === 1) covered.add(rhsPos[0]);
         }
       }
-
       // 9. Recursive call passing X at its own param slot
       if (cand.isParam && code.includes(`${sig.name}(`)) {
         let from = 0;
@@ -3933,18 +3728,15 @@ export function rewritePointers(recs, options = {}) {
           }
         }
       }
-
       if (covered.size !== positions.length) {
         disqualified.add(X);
         return;
       }
     }
   };
-
   for (const [name] of candidates) {
     if (!disqualified.has(name)) analyzeCandidate(name);
   }
-
   const collectNullAndCondMatchCount = (code, X) => {
     const matched = new Set();
     const n1 = varRe('nullCmp1', X, (e) => new RegExp(String.raw`((?:^|[(?:,!]|(?<![=!<>])=|&&|\|\||\breturn\s)\s*)${e}\b\s*[!=]=\s*0\b(?![xX.])`, 'g'));
@@ -3957,32 +3749,26 @@ export function rewritePointers(recs, options = {}) {
     if (code.includes('if') || code.includes('while')) for (const m of code.matchAll(cb)) matched.add(m.index + m[1].length);
     return matched.size;
   };
-
   const dstUsesSrcBeforeOverwrite = (srcName, dstName) => {
     const dstCand = candidates.get(dstName);
     if (!dstCand) return true;
-
     for (const idx of bodyIndices) {
       if (idx === dstCand.declIdx) continue;
       const code = recs[idx].code.trim();
       if (/^goto\s/.test(code) || code.endsWith(':')) return true;
     }
-
     let holdsSrc = !!(dstCand.declIdx >= 0 && dstCand.init != null && containsIdent(dstCand.init, srcName));
     const assignRe = varRe('assign', dstName, (e) => new RegExp(String.raw`^${e}\s*=(?!=)\s*(.+);$`));
     const frames = [];
     const lframes = [];
     let braceDepth = 0;
-
     const hasNonNullUse = (code) => {
       if (!containsIdent(code, dstName)) return false;
       return collectNullAndCondMatchCount(code, dstName) < findIdentPositions(code, dstName).length;
     };
-
     const markLoopNonNullUse = () => {
       for (const lf of lframes) lf.sawDstNonNullUse = true;
     };
-
     const popDoneBraceless = (nextIsElse) => {
       while (frames.length > 0 && frames[frames.length - 1].braceless && frames[frames.length - 1].bodyDone &&
              braceDepth === frames[frames.length - 1].depth) {
@@ -3999,7 +3785,6 @@ export function rewritePointers(recs, options = {}) {
                         (!lf.alwaysEnters && lf.entryHolds);
       }
     };
-
     const finishBracelessStmt = () => {
       if (frames.length > 0 && frames[frames.length - 1].braceless && !frames[frames.length - 1].bodyDone &&
           braceDepth === frames[frames.length - 1].depth) {
@@ -4013,15 +3798,12 @@ export function rewritePointers(recs, options = {}) {
                         (!lf.alwaysEnters && lf.entryHolds);
       }
     };
-
     for (const idx of bodyIndices) {
       if (idx === dstCand.declIdx) continue;
       const code = recs[idx].code.trim();
       if (!code) continue;
-
       const startsElse = /^else(?:\s|\{|$)/.test(code) || code.startsWith('} else');
       popDoneBraceless(startsElse);
-
       if (code[0] === '}' && braceDepth > 0) {
         braceDepth--;
         while (lframes.length > 0 && braceDepth <= lframes[lframes.length - 1].depth) {
@@ -4053,7 +3835,6 @@ export function rewritePointers(recs, options = {}) {
         }
         if (code.startsWith('} else') || code === '}') continue;
       }
-
       if (/^else(?:\s|\{|$)/.test(code)) {
         if (frames.length > 0 && !frames[frames.length - 1].inElse && braceDepth === frames[frames.length - 1].depth) {
           const top = frames[frames.length - 1];
@@ -4066,7 +3847,6 @@ export function rewritePointers(recs, options = {}) {
         }
         continue;
       }
-
       if (/^if(?:\s|\(|$)/.test(code)) {
         if (hasNonNullUse(code)) {
           if (holdsSrc) return true;
@@ -4079,7 +3859,6 @@ export function rewritePointers(recs, options = {}) {
         if (hasBrace) braceDepth++;
         continue;
       }
-
       const isDo = /^do(?:\s|\{|$)/.test(code);
       if (/^(?:while|for)(?:\s|\(|$)/.test(code) || isDo) {
         if (hasNonNullUse(code)) {
@@ -4094,7 +3873,6 @@ export function rewritePointers(recs, options = {}) {
         if (hasBrace) braceDepth++;
         continue;
       }
-
       if (/^switch(?:\s|\(|$)/.test(code)) {
         if (hasNonNullUse(code)) {
           if (holdsSrc) return true;
@@ -4103,11 +3881,9 @@ export function rewritePointers(recs, options = {}) {
         if (code.endsWith('{')) braceDepth++;
         continue;
       }
-
       if (code === 'break;' && lframes.length > 0 && holdsSrc) {
         lframes[lframes.length - 1].sawBreakWhileHolding = true;
       }
-
       const am = assignRe.exec(code);
       if (am) {
         const rhs = am[1];
@@ -4127,7 +3903,6 @@ export function rewritePointers(recs, options = {}) {
         finishBracelessStmt();
         continue;
       }
-
       if (hasNonNullUse(code)) {
         if (holdsSrc) return true;
         markLoopNonNullUse();
@@ -4137,7 +3912,6 @@ export function rewritePointers(recs, options = {}) {
     }
     return false;
   };
-
   // Propagate disqualification across disqBackLinks (sink -> source and bidirectional comparisons)
   let changedDisq = true;
   while (changedDisq) {
@@ -4153,11 +3927,9 @@ export function rewritePointers(recs, options = {}) {
       }
     }
   }
-
   // Partition surviving candidates into connected components
   const visited = new Set();
   const promoted = new Map(); // name -> { elem, size, isVoid }
-
   for (const [name] of candidates) {
     if (disqualified.has(name) || visited.has(name)) continue;
     const comp = [];
@@ -4173,7 +3945,6 @@ export function rewritePointers(recs, options = {}) {
         }
       }
     }
-
     // Aggregate evidence across component
     const derefTypes = new Map();
     const castTypes = new Map();
@@ -4204,15 +3975,12 @@ export function rewritePointers(recs, options = {}) {
       for (const e of st.existingLinks) existingLinks.add(e);
       allOffsets.push(...st.offsets);
     }
-
     const sigRetTrim = String(sig.ret || '').trim();
     const sigRetIsVoidPtr = /^(?:const\s+)?void\s*\*$/.test(sigRetTrim);
     const sigRetIsConstCharPtr = /^const\s+char\s*\*$/.test(sigRetTrim);
     const hasRetPtrEv = hasReturn && (sigRetIsVoidPtr || sigRetIsConstCharPtr);
-
     if (totalUses === 0) continue;
     if (derefTypes.size === 0 && castTypes.size === 0 && libcTypes.size === 0 && existingLinks.size === 0 && !hasRetPtrEv) continue;
-
     // Build ordered candidate element types to test
     const tryTypes = [];
     const addTry = (t) => { if (t && !tryTypes.includes(t)) tryTypes.push(t); };
@@ -4228,7 +3996,6 @@ export function rewritePointers(recs, options = {}) {
       }
       return true;
     };
-
     const sortedDerefs = [...derefTypes.entries()].sort((a, b) => b[1] - a[1]);
     if (existingLinks.size === 1) {
       const only = [...existingLinks][0];
@@ -4239,10 +4006,8 @@ export function rewritePointers(recs, options = {}) {
       const only = [...existingLinks][0];
       if (ELEM_SIZE.has(only)) addTry(only);
     }
-
     const sortedCasts = [...castTypes.entries()].filter(([t]) => t !== 'void').sort((a, b) => b[1] - a[1]);
     for (const [t] of sortedCasts) addTry(t);
-
     const hasParamInComp = comp.some((v) => candidates.get(v).isParam);
     const canTryVoid = !hasConstSource && !hasDeref && !hasStep && !hasNonZeroOffset && !hasByteSub
         && !derefTypes.has('_BYTE') && !derefTypes.has('char') && !castTypes.has('char')
@@ -4254,7 +4019,6 @@ export function rewritePointers(recs, options = {}) {
     if (hasByteDerefOrCast || libcTypes.has('char') || libcTypes.has('void') || castTypes.has('void')) {
       addTry(libcTypes.has('char') ? 'char' : (derefTypes.has('_BYTE') ? '_BYTE' : 'char'));
     }
-
     const isReadonlyCstrComp = () => {
       if (!isReexec || hasParamInComp) return false;
       if (hasDeref || hasStep || hasNonZeroOffset || hasByteSub || libcTypes.has('void')) return false;
@@ -4263,7 +4027,6 @@ export function rewritePointers(recs, options = {}) {
         if (k !== 'char') return false;
       }
       if (!libcTypes.has('char') && !castTypes.has('char') && !(hasReturn && sigRetIsConstCharPtr)) return false;
-
       const roStrFns = ['strlen', 'strcmp', 'strncmp', 'puts', 'perror', 'fopen', 'strdup'];
       const roFmtFns = new Set(['printf', '__printf_chk', 'fprintf', '__fprintf_chk',
                                 'sprintf', '__sprintf_chk', 'snprintf', '__snprintf_chk']);
@@ -4368,7 +4131,6 @@ export function rewritePointers(recs, options = {}) {
       }
       return sawRoStrCall;
     };
-
     // Pick the first candidate type that satisfies all alignment/divisibility & safety invariants
     let chosen = isReadonlyCstrComp() ? { elem: 'const char', size: 1n, isVoid: false } : null;
     for (const P of tryTypes) {
@@ -4390,7 +4152,6 @@ export function rewritePointers(recs, options = {}) {
       if (!sizeNum) continue;
       const S = BigInt(sizeNum);
       if (hasByteSub && S !== 1n) continue;
-
       let valid = true;
       for (const off of allOffsets) {
         if (off.kind === 'deref') {
@@ -4410,19 +4171,15 @@ export function rewritePointers(recs, options = {}) {
         }
       }
       if (!valid) continue;
-
       // Avoid pointless 1-byte promotion when there are only non-byte derefs and no libc/void casts
       if (S === 1n && !hasByteDerefOrCast
           && !libcTypes.has('char') && !libcTypes.has('void') && !castTypes.has('void')) {
         continue;
       }
-
       chosen = { elem: isReexec ? c11ElemType(P) : P, size: S, isVoid: false };
       break;
     }
-
     if (!chosen) continue;
-
     // Verify we actually gain value (promote a param or eliminate a cast)
     const hasParam = comp.some((v) => candidates.get(v).isParam);
     const savesCast = (chosen.isVoid && (castTypes.has('void') || libcTypes.has('void') || (hasReturn && sigRetIsVoidPtr)))
@@ -4436,12 +4193,10 @@ export function rewritePointers(recs, options = {}) {
         || libcTypes.has('void')
       ));
     if (!hasParam && !savesCast) continue;
-
     for (const v of comp) {
       promoted.set(v, { ...chosen, comp });
     }
   }
-
   // Resolve base-vs-index conflicts: if variable A's offsetTerms reference variable B
   // and both A and B were promoted (e.g. `*(_BYTE *)(i + a1)`), only one can be the pointer
   // base; the index must stay an integer.
@@ -4478,7 +4233,6 @@ export function rewritePointers(recs, options = {}) {
       }
       return s * 10000 - minParam;
     };
-
     const toRemove = new Set();
     for (const [v, p] of promoted) {
       if (toRemove.has(v)) continue;
@@ -4502,7 +4256,6 @@ export function rewritePointers(recs, options = {}) {
     }
     for (const x of toRemove) promoted.delete(x);
   }
-
   // Also check if we can drop redundant `(void *)` / `(const void *)` casts in libc calls
   // even when no new integer variable was promoted.
   const allPtrs = new Map();
@@ -4511,7 +4264,6 @@ export function rewritePointers(recs, options = {}) {
     const isCChar = p.elem === 'const char';
     allPtrs.set(name, { elem: isCChar ? 'char' : p.elem, isConst: isCChar, isArray: false });
   }
-
   const outRecs = recs.slice();
   let anyChange = false;
   const setRecCode = (idx, newCode) => {
@@ -4520,7 +4272,6 @@ export function rewritePointers(recs, options = {}) {
       anyChange = true;
     }
   };
-
   // Determine whether return type should be promoted to pointer
   const retIsInt = INT_RET_RE.test(sig.ret);
   const returns = bodyIndices.filter((idx) => /^return\b/.test(recs[idx].code));
@@ -4543,7 +4294,6 @@ export function rewritePointers(recs, options = {}) {
       promotedRetElem = [...retElems][0];
     }
   }
-
   // Pairwise pointer-addition and array-subscript collision guard:
   // C forbids `ptr + ptr` and `arr[ptr]`. If two pointer variables appear in `A + B`
   // or a candidate appears inside `[...]`, demote the non-param (or second) candidate.
@@ -4587,7 +4337,6 @@ export function rewritePointers(recs, options = {}) {
     }
     for (const idx of bodyIndices) {
       let code = outRecs[idx].code;
-
       // 1. Local declaration of a promoted variable (or ptr decl initialized from a promoted var)
       if (declIdxSet.has(idx)) {
         const d = parseLocalDecl(code);
@@ -4618,7 +4367,6 @@ export function rewritePointers(recs, options = {}) {
         }
         continue;
       }
-
       // Check if any promoted variable appears on this line (or a recursive call to sig.name)
       const present = [];
       for (const [name] of promoted) {
@@ -4626,7 +4374,6 @@ export function rewritePointers(recs, options = {}) {
       }
       const hasRecCall = sig.params.some((p) => promoted.has(p.name)) && code.includes(`${sig.name}(`);
       if (present.length === 0 && !hasRecCall) continue;
-
       // 2. Step statement: `X += off;` / `X -= off;` / `++X;` / `--X;`
       let handledWholeStmt = false;
       for (const X of present) {
@@ -4652,7 +4399,6 @@ export function rewritePointers(recs, options = {}) {
           }
         }
       }
-
       if (!handledWholeStmt) {
         // 3. Direct pointer assignment `Y = X +/- off;` handled in one step (no double-scaling)
         const origAsgM = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+);$/.exec(code);
@@ -4685,20 +4431,16 @@ export function rewritePointers(recs, options = {}) {
           }
         }
       }
-
       if (!handledWholeStmt) {
         // 4. Rewrite direct uncast libc args with offsets `f(X + off, ...)` BEFORE casts
         code = rewriteLibcArgsInLine(code, promoted, varTypes);
-
         // 5. Rewrite derefs and pointer casts (single pass, right-to-left)
         code = rewriteDerefsAndCastsInLine(code, promoted, varTypes);
-
         // 5b. Rewrite MAP_FAILED comparison `X != -1ULL` / `X + 1 != 0` -> `X != (void *)-1`
         for (const X of present) {
           const mfRe = new RegExp(String.raw`\b(${X})(?:\s*([!=]=)\s*-1ULL\b|\s*\+\s*1\s*([!=]=)\s*0\b)`, 'g');
           code = code.replace(mfRe, (_, v, op1, op2) => `${v} ${op1 || op2} (void *)-1`);
         }
-
         // 5c. Strip `(unsigned __int64)` before char*-returning call in `call(...) - X` when X is `char *`
         for (const X of present) {
           const P = promoted.get(X);
@@ -4707,28 +4449,23 @@ export function rewritePointers(recs, options = {}) {
             code = code.replace(subRe, '$1 - $2');
           }
         }
-
         // 6. Return statement `return X;` when function returns integer
         const retM = /^return\s+([A-Za-z_][A-Za-z0-9_]*);$/.exec(code);
         if (retM && promoted.has(retM[1]) && retIsInt && !promotedRetElem) {
           code = `return (${isReexec ? 'uintptr_t' : 'unsigned __int64'})${retM[1]};`;
         }
-
         // 6b. Store of promoted pointer into 64-bit integer slot: `*slot = X;` -> `*slot = (unsigned __int64)X;`
         const memStoreW = /^(\*\(\s*(?:_QWORD|unsigned\s+__int64|__int64|uint64_t|uint64|uintptr_t)\s*\*\s*\)[^=]+|\*[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*\[[^\]]+\])\s*=(?!=)\s*([A-Za-z_][A-Za-z0-9_]*);$/.exec(code);
         if (memStoreW && promoted.has(memStoreW[2])) {
           code = `${memStoreW[1].trim()} = (${isReexec ? 'uintptr_t' : 'unsigned __int64'})${memStoreW[2]};`;
         }
-
         // 7. Recursive calls to sig.name(...)
         if (code.includes(`${sig.name}(`)) {
           code = rewriteRecursiveCalls(code, sig, promoted, varTypes);
         }
       }
-
       setRecCode(idx, code);
     }
-
     // Rewrite signature record
     let newSigCode = sigRec.code;
     if (promotedRetElem) {
@@ -4753,7 +4490,6 @@ export function rewritePointers(recs, options = {}) {
     }
     setRecCode(sigIdx, newSigCode);
   }
-
   // Uniform-width byte-array promotion (e.g. `unsigned __int8 stack_buf[72] = {0};`
   // accessed exclusively as aligned `_DWORD` / `_QWORD` / `_OWORD` elements).
   // Strictly bails on any mixed-width deref, unaligned offset, or non-zero raw offset escape.
@@ -4768,7 +4504,6 @@ export function rewritePointers(recs, options = {}) {
     const arrName = arrM[3];
     const byteLen = Number(arrM[4]);
     if (!Number.isFinite(byteLen) || byteLen <= 0) continue;
-
     const arrDerefCounts = new Map(); // elem -> count
     const arrCastElems = new Set();
     const arrOffsets = []; // { offsetTerms, elem, isDeref }
@@ -4791,7 +4526,6 @@ export function rewritePointers(recs, options = {}) {
       if (pos.length === 0) continue;
       if (declIdxSet.has(bIdx)) { ok = false; break; }
       const covered = new Set();
-
       // Check derefs and pointer casts on arrName (derefs first so outer casts wrapping derefs don't fail)
       const sbSpans = findDerefAndCastSpans(bCode).sort((a, b) => {
         if (a.kind !== b.kind) return a.kind === 'deref' ? -1 : 1;
@@ -4823,7 +4557,6 @@ export function rewritePointers(recs, options = {}) {
         }
       }
       if (!ok) break;
-
       // Allow `arrName` or `arrName + K` passed directly to libc or helper calls
       callArgRe.lastIndex = 0;
       for (const m of bCode.matchAll(callArgRe)) {
@@ -4836,7 +4569,6 @@ export function rewritePointers(recs, options = {}) {
           }
         }
       }
-
       // Allow `v = arrName;` copy to a byte/void pointer or u64 local (will cast to preserve byte type)
       const cpM = copyFromArrRe.exec(bCode);
       if (cpM) {
@@ -4852,10 +4584,8 @@ export function rewritePointers(recs, options = {}) {
           }
         }
       }
-
       if (covered.size !== pos.length) { ok = false; break; }
     }
-
     if (!ok || arrDerefCounts.size === 0) continue;
     // Choose the dominant element type `uniformElem` (size >= 4, preferring smallest width
     // among _DWORD/_QWORD/_OWORD so 4-byte, 8-byte, and 16-byte aligned accesses stay valid,
@@ -4893,7 +4623,6 @@ export function rewritePointers(recs, options = {}) {
     const S = BigInt(elemSz);
     const elemCount = byteLen / elemSz;
     const initSuffix = arrM[5] || '';
-
     // Rewrite declaration and all deref/cast sites for arrName
     setRecCode(idx, `${alignPfx}${uniformElem} ${arrName}[${elemCount}]${initSuffix};`);
     existingPtrs.set(arrName, { elem: uniformElem, isConst: false, isArray: true });
@@ -4924,7 +4653,6 @@ export function rewritePointers(recs, options = {}) {
       setRecCode(cf.bIdx, `${cf.lhs} = (${cf.castType})${arrName};`);
     }
   }
-
   // Final cleanup: simplify redundant derefs/casts on existingPtrs, 16B uint128 copies, and redundant libc casts
   for (const idx of bodyIndices) {
     let curCode = outRecs[idx].code;
@@ -4952,7 +4680,6 @@ export function rewritePointers(recs, options = {}) {
       setRecCode(idx, curCode);
     }
   }
-
   // Fallback safe pointer-parameter promotion for:
   //  (a) function pointer params called via `((... (*)(...))p)(...)` -> `void *p`
   //  (b) aligned deref or explicit pointer-cast params (every deref offset aligned, no integer/alias misuse) -> `_BYTE *p` / `void *p`
@@ -5043,7 +4770,6 @@ export function rewritePointers(recs, options = {}) {
         }
         return hasInit && hasStep;
       };
-
       const checkAlignedDerefs = (vName) => {
         let count = 0;
         let allAligned = true;
@@ -5084,7 +4810,6 @@ export function rewritePointers(recs, options = {}) {
         }
         return { count, allAligned, sizes, elems };
       };
-
       // Check if an alias `al` initialized from `p` (`al = p;` or `unsigned __int64 al = p;`)
       // is used as a pointer BEFORE `al` is first reassigned (e.g. `v1 = a1; v1 = stat(v1, buf);`).
       const checkAliasBeforeReassign = (al, copyBodyPos, depth = 0) => {
@@ -5130,7 +4855,6 @@ export function rewritePointers(recs, options = {}) {
         }
         return foundKind;
       };
-
       const isCxxThunk = /^(?:non-)?virtual\s+thunk\s+to\s+/.test(curSig.name);
       const isCxxMangledMethod = /^_?Z(?:N(?:K)?(?:\d+|St)|Thn\d+_N|Tv\d+_n\d+_N|Z\d+.*ENK)/.test(curSig.name);
       const isCxxStdRefFn = /^_?ZSt(?:4move|7forward|3get|9addressof)/.test(curSig.name);
@@ -5142,7 +4866,6 @@ export function rewritePointers(recs, options = {}) {
         || /C[123]I[^E]+EE(?:R|O|P)/.test(fnName)
         || /<[^<>]*&>$/.test(fnName)
       );
-
       let sigChanged = false;
       const fnPtrSelfAssignFixups = [];
       const globStoreFixups = [];
@@ -5160,7 +4883,6 @@ export function rewritePointers(recs, options = {}) {
           return p;
         }
         const esc = escapeRe(name);
-
         if (!bodyText.includes(name)) {
           if (isCxxAny && (name === 'this' || (pIdx === 0 && isCxxMethod) || (pIdx >= 1 && isItaniumRefOrPtrParam1(curSig.name) && /^__(?:h|in|head|t|u)$/.test(name)))) {
             sigChanged = true;
@@ -5169,7 +4891,6 @@ export function rewritePointers(recs, options = {}) {
           return p;
         }
         if (isUnsafeIntUsage(name)) return p;
-
         const isDirectReturn = new RegExp(`\\breturn\\s+${esc}\\s*;`).test(bodyText);
         const isCxxRefParam = isCxxAny && (
           name === 'this'
@@ -5178,7 +4899,6 @@ export function rewritePointers(recs, options = {}) {
           || (pIdx === 0 && /^_?Z.*E(?:R|O|P)/.test(curSig.name))
         );
         if (isDirectReturn && !isCxxRefParam) return p;
-
         // Check subtraction involving `name`: normally disqualifies, EXCEPT `v -= name;` where `v` is a
         // `CHAR_PTR_RET_FUNCS` result from `name` (e.g. `v1 = (unsigned __int64)strchr(a1, c); v1 -= a1;`).
         const hasSubUse = new RegExp(`(?:-=?\\s*\\(?\\s*${esc}\\b|\\b${esc}\\s*-\\s*[A-Za-z_(])`).test(bodyText);
@@ -5215,10 +4935,8 @@ export function rewritePointers(recs, options = {}) {
         }
         if (new RegExp(`\\b${esc}\\s*(?:<=|>=|<|>)\\s*(?!0\\b)(?:0[xX][0-9A-Fa-f]+|\\d+)[uUlL]*|(?<!\\b0)(?:0[xX][0-9A-Fa-f]+|\\d+)[uUlL]*\\s*(?:<=|>=|<|>)\\s*${esc}\\b`).test(bodyText)) return p;
         if (new RegExp(`[+-]\\s*${esc}\\s*[;,)]`).test(bodyText)) return p;
-
         const hasAddSub = new RegExp(`\\b${esc}\\s*[+-]|[+-]\\s*${esc}\\b`).test(bodyText);
         const fnPtrRe = new RegExp(`\\(\\*\\)\\s*\\([^)]*\\)\\s*\\)\\s*\\(?\\s*${esc}\\b`);
-
         // Check genuine reassignment/stepping of `name` (NOT `*(_DWORD *)name = val;` or `*name = val;` stores through `name`!)
         const isReassigned = bodyIndices.some((bi) => {
           const line = outRecs[bi].code;
@@ -5240,7 +4958,6 @@ export function rewritePointers(recs, options = {}) {
           }
           return p;
         }
-
         // Check local aliases `v = name;` (including `unsigned __int64 v = name;` or `(T *)name`)
         const aliasLines = [];
         for (let k = 0; k < bodyIndices.length; k++) {
@@ -5251,7 +4968,6 @@ export function rewritePointers(recs, options = {}) {
           }
         }
         const aliases = [...new Set(aliasLines.map((x) => x.al))];
-
         // Before-reassignment alias promotion: if `name` is ONLY copied to `al` (e.g. `v1 = a1;`)
         // and `al` is used as a pointer before `al` is overwritten by an integer return value (`v1 = stat(v1, ...)`),
         // promote `name` and cast `al = (unsigned __int64)name;`!
@@ -5271,19 +4987,16 @@ export function rewritePointers(recs, options = {}) {
             }
           }
         }
-
         for (const al of aliases) {
           const alEsc = al.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           if (isUnsafeIntUsage(al)) return p;
           if (new RegExp(`(?:-=?\\s*\\(?\\s*${alEsc}\\b|\\b${alEsc}\\s*-\\s*[A-Za-z_(])`).test(bodyText)) return p;
         }
-
         // (a) Function pointer call: `((... (*)(...))name)(`
         if (fnPtrRe.test(bodyText) && !hasAddSub) {
           sigChanged = true;
           return { ...p, type: 'void *' };
         }
-
         // (b) Aligned deref(s) or explicit pointer cast `(T *)name`
         const derefInfo = checkAlignedDerefs(name);
         const hasZeroOffsetDeref = new RegExp(`\\*\\(\\s*(?:const\\s+)?(?:_BYTE|_WORD|_DWORD|_QWORD|_OWORD|char|short|int|long|float|double|unsigned\\s+[^)]+)\\s*\\*\\s*\\)\\s*${esc}\\b`).test(bodyText);
@@ -5328,13 +5041,11 @@ export function rewritePointers(recs, options = {}) {
           if (chosenType === 'void *') fallbackPromotedTyped.set(name, { elem: 'void', size: 0n, isVoid: true });
           return { ...p, type: chosenType };
         }
-
         // (c) Direct libc/POSIX/pthread/delete/__libc_start_main pointer call argument (exact arg position) with NO arithmetic uses
         if (!hasAddSub && isLibcPtrArg(name)) {
           sigChanged = true;
           return { ...p, type: 'void *' };
         }
-
         // (d) Copy-through local alias `v = name;` (up to 2 hops) where alias is dereferenced (aligned), cast to ptr, fnptr-called, or passed to libc ptr call
         if (aliases.length > 0 && !hasAddSub) {
           const hopAliases = [...aliases];
@@ -5358,7 +5069,6 @@ export function rewritePointers(recs, options = {}) {
             }
           }
         }
-
         // (d2) Spilled to a stack_buf or global 64-bit slot and used as fnptr, deref, ptr cast, libc ptr arg, or 1-hop copy
         if (!hasAddSub) {
           let spillRecIdx = -1;
@@ -5442,7 +5152,6 @@ export function rewritePointers(recs, options = {}) {
             }
           }
         }
-
         // (e) NULL-guarded parameter passed to a helper call or early-returning -1/0 with no arithmetic uses
         if (!hasAddSub) {
           const hasNullCheck = new RegExp(`(?:\\b${esc}\\s*[!=]=\\s*0\\b|\\b0\\s*[!=]=\\s*${esc}\\b|!\\s*${esc}\\b|\\b(?:if|while)\\s*\\(\\s*${esc}\\s*\\))`).test(bodyText);
@@ -5454,13 +5163,11 @@ export function rewritePointers(recs, options = {}) {
             return { ...p, type: 'void *' };
           }
         }
-
         // (f) C++ `this` parameter, thunk receiver, or Itanium-mangled reference/pointer parameter
         if (isCxxRefParam) {
           sigChanged = true;
           return { ...p, type: hasAddSub ? '_BYTE *' : 'void *' };
         }
-
         // (g) Callback / pointer stored into a 64-bit global (`global_XXXX = p;` or `*v = p;` where `v = (_QWORD *)&global_XXXX`) with no integer uses
         if (!hasAddSub) {
           const globLines = bodyIndices.filter((bi) => new RegExp(`^global_[0-9A-Fa-f]+\\s*=\\s*${esc}\\s*;$`).test(outRecs[bi].code));
@@ -5486,7 +5193,6 @@ export function rewritePointers(recs, options = {}) {
             }
           }
         }
-
         return p;
       });
       // Standard C/POSIX main(int argc, const char **argv, const char **envp) when unused int param
@@ -5683,7 +5389,6 @@ export function rewritePointers(recs, options = {}) {
         }
       }
       if (nameTaken) continue;
-
       let chosenElem = null;
       let chosenSz = 0n;
       let derefCount = 0;
@@ -5698,7 +5403,6 @@ export function rewritePointers(recs, options = {}) {
       const nullCmp2 = varRe('nc2', pname, (e) => new RegExp(String.raw`\b(?:0|NULL)\s*(?:==|!=)\s*(${e})\b`, 'g'));
       const boolNot = varRe('bn', pname, (e) => new RegExp(String.raw`!\s*(${e})\b`, 'g'));
       const condBare = varRe('cb', pname, (e) => new RegExp(String.raw`\b(?:if|while)\s*\(\s*(${e})\s*\)`, 'g'));
-
       for (const idx of bodyIndices) {
         const code = outRecs[idx].code;
         if (!containsIdent(code, pname)) continue;
@@ -5706,7 +5410,6 @@ export function rewritePointers(recs, options = {}) {
         const pos = findIdentPositions(code, pname);
         if (pos.length === 0) continue;
         const cov = new Set();
-
         const sm = stepRe.exec(code);
         if (sm && !containsIdent(sm[2], pname)) {
           hasStep = true;
@@ -5715,7 +5418,6 @@ export function rewritePointers(recs, options = {}) {
           hasConflict = true;
           break;
         }
-
         if (code.includes('((') && code.includes('[')) {
           for (let k = 0; k + 8 < code.length; k++) {
             if (code[k] !== '(' || code[k + 1] !== '(') continue;
@@ -5746,7 +5448,6 @@ export function rewritePointers(recs, options = {}) {
           }
           if (hasConflict) break;
         }
-
         const spans = findDerefAndCastSpans(code);
         for (const sp of spans) {
           if (!containsIdent(sp.operand, pname)) continue;
@@ -5776,7 +5477,6 @@ export function rewritePointers(recs, options = {}) {
           }
         }
         if (hasConflict) break;
-
         for (const m of code.matchAll(nullCmp1)) cov.add(m.index);
         for (const m of code.matchAll(nullCmp2)) cov.add(m.index + m[0].length - m[1].length);
         for (const m of code.matchAll(boolNot)) cov.add(m.index + m[0].length - m[1].length);
@@ -5785,10 +5485,8 @@ export function rewritePointers(recs, options = {}) {
         }
         if (cov.size < pos.length) allCovered = false;
       }
-
       if (hasConflict || !chosenElem || chosenSz === 0n || derefCount < 2) continue;
       if (hasStep && !allCovered) continue;
-
       let divOk = true;
       for (const idx of bodyIndices) {
         if (!divOk) break;
@@ -5811,10 +5509,8 @@ export function rewritePointers(recs, options = {}) {
         }
       }
       if (!divOk) continue;
-
       const c11Elem = c11ElemType(chosenElem);
       shadowDecls.push(`${c11Elem} *${sname} = (${c11Elem} *)${pname};`);
-
       for (const idx of bodyIndices) {
         if (declIdxSet.has(idx)) continue;
         const code = outRecs[idx].code;
@@ -5829,7 +5525,6 @@ export function rewritePointers(recs, options = {}) {
           }
           continue;
         }
-
         let next = code;
         if (next.includes('((') && next.includes('[')) {
           const sedits = [];
@@ -5865,7 +5560,6 @@ export function rewritePointers(recs, options = {}) {
             }
           }
         }
-
         const spans = findDerefAndCastSpans(next);
         if (spans.length > 0) {
           const dedits = [];
@@ -5899,7 +5593,6 @@ export function rewritePointers(recs, options = {}) {
             }
           }
         }
-
         if (hasStep) {
           const ncRe = varRe('nc_rep', pname, (e) => new RegExp(String.raw`\b${e}\b`, 'g'));
           // Replace only NULL/cond matches by checking positions
@@ -5923,7 +5616,6 @@ export function rewritePointers(recs, options = {}) {
       setRecCode(bodyIndices[0], shadowDecls.map((d) => `${d}\n    `).join('') + outRecs[bodyIndices[0]].code);
     }
   }
-
   // Non-DWARF inferred struct promotion (`hex_s_<hash8>`) for mixed-offset pointer bases
   // Runs at the very end of `rewritePointers` so deferred splices never shift `sigIdx`/`openIdx`/`bodyIndices`.
   if (options?.inferStructs === true && bodyIndices.length > 0) {
@@ -6093,11 +5785,9 @@ export function rewritePointers(recs, options = {}) {
   }
   return (anyChange || dwarfChanged) ? outRecs : null;
 }
-
 function tryRewriteDirectCopyRhs(rhs, P, promoted, existingPtrs, varTypes) {
   const t = unwrapU64Cast(rhs.trim());
   if (t === '0' || t === 'NULL') return t;
-
   // Check if RHS is `base +/- offsets` where `base` is promoted to the SAME type `P`
   const terms = splitAdditiveTerms(t);
   if (terms) {
@@ -6131,11 +5821,9 @@ function tryRewriteDirectCopyRhs(rhs, P, promoted, existingPtrs, varTypes) {
   }
   return null;
 }
-
 function wrapAssignedRhs(rhs, P, promoted, existingPtrs) {
   const t = rhs.trim();
   if (t === '0' || t === 'NULL') return t;
-
   // If RHS was rewritten from `(P *)(base + off)` to `base + scaledOff`, it is already of type `P *`
   const terms = splitAdditiveTerms(t);
   if (terms) {
@@ -6148,7 +5836,6 @@ function wrapAssignedRhs(rhs, P, promoted, existingPtrs) {
       if (exP && (sameElemType(exP.elem, P.elem) || (terms.length === 1 && exP.elem === 'void' && !exP.isConst))) return t;
     }
   }
-
   // Allocator call: strip `(unsigned __int64)` wrapper; C implicitly converts `void *` to `P *`
   const uncast = t.replace(/^\(\s*(?:unsigned\s+__int64|uintptr_t|uint64_t|uint64)\s*\)\s*/, '');
   const opNewM = /^operator\s+new(?:\[\])?\s*\(/.exec(uncast);
@@ -6163,10 +5850,8 @@ function wrapAssignedRhs(rhs, P, promoted, existingPtrs) {
   if (P.elem === 'const char' && uncast.length >= 2 && uncast.startsWith('"') && uncast.endsWith('"')) {
     return uncast;
   }
-
   // Already cast to `(P *)`
   if (t.startsWith(`(${P.elem} *)`)) return t;
-
   // Strip outer `(unsigned __int64)` cast if whole expr
   let inner = t;
   const whole = /^\(\s*(?:unsigned\s+__int64|uintptr_t)\s*\)\s*/.exec(inner);
@@ -6175,19 +5860,16 @@ function wrapAssignedRhs(rhs, P, promoted, existingPtrs) {
   }
   return `(${P.elem} *)${isUnaryExpr(inner) ? inner : `(${inner})`}`;
 }
-
 function rewriteAssignedRhs(rhs, lhsName, P, promoted, existingPtrs, varTypes) {
   const direct = tryRewriteDirectCopyRhs(rhs, P, promoted, existingPtrs, varTypes);
   if (direct !== null) return direct;
   return wrapAssignedRhs(rhs, P, promoted, existingPtrs);
 }
-
 function rewriteDerefsAndCastsInLine(code, promoted, varTypes) {
   // Single pass only so already-scaled pointer arithmetic is never divided twice.
   const cur = code;
   const spans = findDerefAndCastSpans(cur);
   if (spans.length === 0) return cur;
-
     // Collect non-overlapping replacements from innermost/rightmost
     const edits = [];
     for (const sp of spans) {
@@ -6211,7 +5893,6 @@ function rewriteDerefsAndCastsInLine(code, promoted, varTypes) {
       if (!matchedX) continue;
       const P = promoted.get(matchedX);
       if (P.isVoid && sp.kind === 'deref') continue;
-
       let replacement = null;
       if (sp.kind === 'deref') {
         const derefSize = BigInt(ELEM_SIZE.get(sp.elem));
@@ -6258,12 +5939,10 @@ function rewriteDerefsAndCastsInLine(code, promoted, varTypes) {
           }
         }
       }
-
       if (replacement !== null && replacement !== cur.slice(sp.start, sp.end)) {
         edits.push({ start: sp.start, end: sp.end, text: replacement });
       }
     }
-
   if (edits.length === 0) return cur;
   edits.sort((a, b) => b.start - a.start);
   let next = cur;
@@ -6275,12 +5954,10 @@ function rewriteDerefsAndCastsInLine(code, promoted, varTypes) {
   }
   return next;
 }
-
 function isU128ElemRw(ty) {
   return ty === 'uint128' || ty === 'int128' || ty === 'uint128_t' || ty === 'int128_t'
     || ty === 'unsigned __int128' || ty === '__int128' || ty === '_OWORD';
 }
-
 function hasSideEffectRw(s) {
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
@@ -6297,7 +5974,6 @@ function hasSideEffectRw(s) {
   }
   return false;
 }
-
 function isAddrOfObjectExpr(s) {
   if (s.length < 2 || s[0] !== '&') return false;
   const rest = s.slice(1).trimStart();
@@ -6329,7 +6005,6 @@ function isAddrOfObjectExpr(s) {
   }
   return true;
 }
-
 function parseU128DerefSideRw(rawSide) {
   const s = rawSide.trim();
   if (s.length < 12 || s[0] !== '*' || s[1] !== '(') return null;
@@ -6346,7 +6021,6 @@ function parseU128DerefSideRw(rawSide) {
   if (!ptrExpr) return null;
   return { elem, ptrExpr };
 }
-
 function classifyU128CopyPtr(expr, allPtrs) {
   if (!expr || hasSideEffectRw(expr)) return null;
   const classifyAddr = (e) => {
@@ -6372,7 +6046,6 @@ function classifyU128CopyPtr(expr, allPtrs) {
   };
   const directAddr = classifyAddr(expr);
   if (directAddr) return directAddr;
-
   const terms = splitAdditiveTerms(expr);
   if (!terms || terms.length === 0) return null;
   let ptrCnt = 0;
@@ -6407,7 +6080,6 @@ function classifyU128CopyPtr(expr, allPtrs) {
   if (terms.length > 1 && foundVoid) return null;
   return out;
 }
-
 function rewriteUint128CopyInLine(code, allPtrs, isReexec) {
   if (!isReexec || code.length < 28 || !code.endsWith(';')) return code;
   if (code[0] !== '*' || !code.includes('=')) return code;
@@ -6441,7 +6113,6 @@ function rewriteUint128CopyInLine(code, allPtrs, isReexec) {
   const fn = disjoint ? 'memcpy' : 'memmove';
   return `${fn}(${lSide.ptrExpr}, ${rSide.ptrExpr}, 16);`;
 }
-
 function stripBytePtrCastRw(expr) {
   const t = stripOuterParens(expr);
   if (t.length < 8 || t[0] !== '(') return null;
@@ -6455,7 +6126,6 @@ function stripBytePtrCastRw(expr) {
   if (!isUnaryExpr(rest)) return null;
   return stripOuterParens(rest);
 }
-
 function decomposeExistingPtrAddrRw(operand, name) {
   const dec = decomposeAddrExpr(operand, name);
   if (dec) {
@@ -6480,7 +6150,6 @@ function decomposeExistingPtrAddrRw(operand, name) {
   if (foundIdx < 0) return null;
   return { offsetTerms: terms.filter((_, i) => i !== foundIdx), usedByteCast: true };
 }
-
 function foldCastSubscriptExistingRw(code, existingPtrs) {
   if (!code.includes('((') || !code.includes('[')) return code;
   const edits = [];
@@ -6529,7 +6198,6 @@ function foldCastSubscriptExistingRw(code, existingPtrs) {
   }
   return next;
 }
-
 function rewriteExistingPtrDerefsInLine(code, existingPtrs, varTypes = new Map()) {
   // Drop redundant `(T *)` on allocator calls assigned to an existing typed pointer: `v = (_QWORD *)malloc(24);` -> `v = malloc(24);`
   const allocAsgM = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*\(\s*(?:_BYTE|_WORD|_DWORD|_QWORD|_OWORD|char|short|int|long|float|double|unsigned\s+[^)]+)\s*\*\s*\)\s*((?:malloc|calloc|realloc|aligned_alloc)\s*\(.+\));$/.exec(code);
@@ -6609,7 +6277,6 @@ function rewriteExistingPtrDerefsInLine(code, existingPtrs, varTypes = new Map()
   }
   return next;
 }
-
 function rewriteLibcArgsInLine(code, promoted, varTypes) {
   const calls = findLibcCalls(code);
   if (calls.length === 0) return code;
@@ -6643,7 +6310,6 @@ function rewriteLibcArgsInLine(code, promoted, varTypes) {
   }
   return out;
 }
-
 function addrTakenSetCheck(recs, bodyIndices, name) {
   const re = new RegExp(String.raw`(?<!&)&(?!&)[\s(]*${escapeRe(name)}\b`);
   for (const idx of bodyIndices) {
@@ -6652,7 +6318,6 @@ function addrTakenSetCheck(recs, bodyIndices, name) {
   }
   return false;
 }
-
 function dropRedundantLibcCasts(code, allPtrs, varTypes = null, isReexec = false) {
   if (code.includes('pthread_mutex_') && code.includes('(pthread_mutex_t')) {
     const medits = [];
@@ -6775,7 +6440,6 @@ function dropRedundantLibcCasts(code, allPtrs, varTypes = null, isReexec = false
         if (!uptrM || !isUnaryExpr(uptrM[1])) break;
         inner = stripOuterParens(uptrM[1]);
       }
-
       // Check if `inner` is a known pointer, pointer + offset, `&lvalue`, or string literal
       let ptrInfo = null;
       const addrM = /^&([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_]*|->[A-Za-z_][A-Za-z0-9_]*|\[[^\]]+\])*)$/.exec(inner);
@@ -6808,7 +6472,6 @@ function dropRedundantLibcCasts(code, allPtrs, varTypes = null, isReexec = false
         }
       }
       if (!ptrInfo) continue;
-
       if (isIntptrOnly) {
         if (argKind === 'cvoid'
             || (argKind === 'void' && !ptrInfo.isConst)
@@ -6838,7 +6501,6 @@ function dropRedundantLibcCasts(code, allPtrs, varTypes = null, isReexec = false
   }
   return out;
 }
-
 function rewriteRecursiveCalls(code, sig, promoted, varTypes = new Map()) {
   let cur = code;
   let from = 0;
@@ -6879,8 +6541,6 @@ function rewriteRecursiveCalls(code, sig, promoted, varTypes = new Map()) {
   }
   return cur;
 }
-
-
 /**
  * C11-safe, ABI-preserving deterministic inferred struct recovery (`hex_s_<hash8>`)
  * on `uint64` / `void *` parameters in `reexecutable` mode after WASM styling.
@@ -6891,11 +6551,9 @@ function classifyInferredFieldKind(rawTy) {
   const t = String(rawTy || '').trim().replace(/\s+/g, ' ');
   return canonicalFieldKind(t);
 }
-
 export function inferParamStructsOnLines(lines, options = {}) {
   if (!Array.isArray(lines) || lines.length === 0) return null;
   if (options?.inferStructs === false) return null;
-
   const isObj = typeof lines[0] === 'object' && lines[0] !== null;
   const getText = (l) => (isObj ? String(l.text ?? '') : String(l ?? ''));
   const objHasLeadingSpaces = isObj && lines.some((l) => l && typeof l.text === 'string' && /^\s+\S/.test(l.text));
@@ -6905,7 +6563,6 @@ export function inferParamStructsOnLines(lines, options = {}) {
     return objHasLeadingSpaces ? { text: full, kind, indent } : { text, kind, indent };
   };
   const setText = (l, text) => (isObj ? { ...l, text } : text);
-
   // Locate function signature + opening brace (Allman or K&R)
   let sigIdx = -1;
   let openIdx = -1;
@@ -6923,7 +6580,6 @@ export function inferParamStructsOnLines(lines, options = {}) {
     }
   }
   if (sigIdx < 0 || !sig) return null;
-
   // Locate matching closing brace & record per-line brace depth
   let closeIdx = -1;
   let depth = 0;
@@ -6957,24 +6613,20 @@ export function inferParamStructsOnLines(lines, options = {}) {
     if (closeIdx >= 0) break;
   }
   if (closeIdx <= openIdx) return null;
-
   const usedIdents = new Set();
   for (let i = openIdx; i <= closeIdx; i++) {
     for (const m of getText(lines[i]).matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g)) usedIdents.add(m[0]);
   }
-
   const ZERO_INIT_RE = /^(?:0(?:[uUlL]{0,3})|NULL|\(\s*void\s*\*\s*\)\s*0)$/;
   const BYTE_ARR_TYPE_RE = /^(?:uint8_t|unsigned __int8|unsigned char|char)$/;
   const BYTE_PTR_TYPE_RE = /^(?:const\s+)?(?:uint8_t|unsigned\s+__int8|unsigned\s+char|char)\s*\*$/;
   const CTRL_PREFIX_RE = /^(?:if|else|for|while|switch|case|default|return|do|goto)\b/;
   const LABEL_LINE_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*\s*:|case\b[^:]*:|default\s*:)/;
-
   const getLineIndent = (idx) => {
     if (isObj && Number.isInteger(lines[idx]?.indent) && lines[idx].indent > 0) return lines[idx].indent;
     const lead = getText(lines[idx]).match(/^(\s*)/)[1].length;
     return Math.max(1, Math.round(lead / 4));
   };
-
   const isBracelessBodyLine = (lineIdx) => {
     for (let k = lineIdx - 1; k > openIdx; k--) {
       const prev = getText(lines[k]).replace(/\s*\/\/.*$/, '').trim();
@@ -6985,11 +6637,9 @@ export function inferParamStructsOnLines(lines, options = {}) {
     }
     return false;
   };
-
   // Build candidate segments: { name, defIdx, endIdx, isParam, isVoidPtr, isArray, indent }
   const segments = [];
   const seenNames = new Set();
-
   for (let pi = 0; pi < sig.params.length; pi++) {
     const p = sig.params[pi];
     if (!p || !p.name || p.isFuncPtr || p.name === 'sp' || p.name === 'stack_buf' || p.name.startsWith('__hex_')) continue;
@@ -7002,7 +6652,6 @@ export function inferParamStructsOnLines(lines, options = {}) {
     const isConst = /^const\s+/.test(p.type);
     segments.push({ name: p.name, defIdx: openIdx, endIdx: closeIdx, isParam: true, isVoidPtr, isBytePtr, isConst, isArray: false, origType: p.type, indent: 1 });
   }
-
   // Discover eligible local declarations
   const localCandDecls = [];
   for (let i = openIdx + 1; i < closeIdx; i++) {
@@ -7023,7 +6672,6 @@ export function inferParamStructsOnLines(lines, options = {}) {
       localCandDecls.push({ decl: d, declIdx: i, isInt64, isVoidPtr, isBytePtr, isConst, isByteArr });
     }
   }
-
   for (const lc of localCandDecls) {
     const X = lc.decl.name;
     const escX = escapeRe(X);
@@ -7042,7 +6690,6 @@ export function inferParamStructsOnLines(lines, options = {}) {
       });
       continue;
     }
-
     // Collect all lines that modify X (assignments, compound assigns, ++/--)
     const anyModRe = new RegExp(`(?:^\\s*${escX}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)|(?:\\+\\+|--)\\s*${escX}\\b|\\b${escX}\\s*(?:\\+\\+|--))`);
     const addrRe = new RegExp(`(?<!&)&(?!&)[\\s(]*${escX}\\b(?!\\s*\\[)`);
@@ -7083,17 +6730,14 @@ export function inferParamStructsOnLines(lines, options = {}) {
       });
     }
   }
-
   const outLines = lines.slice();
   const typedefs = [];
   const seenHashes = new Set();
   const insertions = []; // { afterIdx, line }
   let anyChanged = false;
-
   for (const cand of segments) {
     const X = cand.name;
     const escX = escapeRe(X);
-
     if (cand.isParam) {
       const reassignRe = new RegExp(`^\\s*${escX}\\s*(?:[+\\-*/%&|^]|<<|>>)?=(?!=)`);
       const addrRe = new RegExp(`(?<!&)&(?!&)[\\s(]*${escX}\\b`);
@@ -7105,14 +6749,12 @@ export function inferParamStructsOnLines(lines, options = {}) {
       }
       if (unsafe) continue;
     }
-
     // Collect constant-offset derefs: *(T *)(X + K), *(T *)((uintptr_t|(const)? uint8_t *|char *)X + K), *(T *)X, *(T *)(X)
     const innerCastSrc = String.raw`(?:uintptr_t|uint64|uint64_t|unsigned\s+__int64|(?:const\s+)?(?:uint8_t|unsigned\s+char|char)\s*\*)`;
     const derefRe = new RegExp(
       String.raw`\*\(\s*(${DEREF_TYPE_SRC})\s*\*\s*\)\s*(?:(?:\(\s*${innerCastSrc}\s*\)\s*)?\(\s*(?:\(\s*${innerCastSrc}\s*\)\s*)?${escX}\s*(?:\+\s*(0[xX][0-9A-Fa-f]+|\d+)(?:[uUlL]*))?\s*\)|(?:\(\s*${innerCastSrc}\s*\)\s*)?${escX}\b(?!\s*(?:->|\.|\[)))`,
       'g',
     );
-
     const fieldMap = new Map(); // offset -> { offset, size, kind }
     const excludedOffsets = new Set();
     const conflictSpans = []; // { start, end }
@@ -7121,7 +6763,6 @@ export function inferParamStructsOnLines(lines, options = {}) {
     const defDepth = cand.isParam ? 1 : depthAfter[cand.defIdx];
     let minDepthSinceDef = defDepth;
     let sawLabelSinceDef = false;
-
     for (let i = cand.defIdx + 1; i < cand.endIdx; i++) {
       if (depthMin[i] < minDepthSinceDef) minDepthSinceDef = depthMin[i];
       const rawLine = getText(outLines[i]);
@@ -7160,7 +6801,6 @@ export function inferParamStructsOnLines(lines, options = {}) {
       if (lineHits.length > 0) hitsByLine.set(i, lineHits);
     }
     if (scopeConflict || fieldMap.size < 2) continue;
-
     // Pairwise overlap detection among remaining fields -> exclude both & seed conflictSpans
     const allSorted = [...fieldMap.values()].sort((a, b) => a.offset - b.offset);
     for (let k = 1; k < allSorted.length; k++) {
@@ -7189,11 +6829,9 @@ export function inferParamStructsOnLines(lines, options = {}) {
     }
     const fields = allSorted.filter((f) => !excludedOffsets.has(f.offset));
     if (fields.length < 2) continue;
-
     const layout = buildCanonicalInferredStruct(fields);
     if (!layout) continue;
     const validOffsets = new Set(layout.fields.map((f) => f.offset));
-
     let anyWrite = false;
     let projectedHits = 0;
     for (const [li, hits] of hitsByLine) {
@@ -7209,12 +6847,10 @@ export function inferParamStructsOnLines(lines, options = {}) {
       }
     }
     if (projectedHits < 2) continue;
-
     let aliasName = `s_${X}`;
     let suf = 1;
     while (usedIdents.has(aliasName)) aliasName = `s_${X}_${suf++}`;
     usedIdents.add(aliasName);
-
     for (const [li, hits] of hitsByLine) {
       let t = getText(outLines[li]);
       let changed = false;
@@ -7226,7 +6862,6 @@ export function inferParamStructsOnLines(lines, options = {}) {
       }
       if (changed) outLines[li] = setText(outLines[li], t);
     }
-
     const ptrQual = (cand.isConst && !anyWrite) ? 'const ' : '';
     const needUptr = !isSafeStructCastSource(cand.origType);
     const initExpr = needUptr ? `(${ptrQual}${layout.structName} *)(uintptr_t)${X}` : `(${ptrQual}${layout.structName} *)${X}`;
@@ -7240,15 +6875,12 @@ export function inferParamStructsOnLines(lines, options = {}) {
       typedefs.push(layout.typedefText);
     }
   }
-
   if (!anyChanged) return null;
-
   // Apply body alias insertions from highest line index to lowest so indices stay valid
   insertions.sort((a, b) => b.afterIdx - a.afterIdx);
   for (const ins of insertions) {
     outLines.splice(ins.afterIdx + 1, 0, ins.line);
   }
-
   if (typedefs.length > 0) {
     if (Array.isArray(options?._outInferredTypedefs)) {
       for (const td of typedefs) options._outInferredTypedefs.push(td);

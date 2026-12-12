@@ -45,7 +45,7 @@ const COND_OPS = {
   lo: '<', ls: '<=', hi: '>', hs: '>=',
   cc: '<', cs: '>=',
   mi: '< 0', pl: '>= 0', vs: 'overflow', vc: '!overflow',
-  al: 'true', nv: 'true',
+  al: 'true', nv: 'true', never: 'false',
 };
 
 /** 条件を反対にする（if の中身と外側を入れ替えるときに使う）。 */
@@ -53,6 +53,7 @@ const COND_INVERSE = {
   eq: 'ne', ne: 'eq', lt: 'ge', ge: 'lt', gt: 'le', le: 'gt',
   lo: 'hs', hs: 'lo', hi: 'ls', ls: 'hi', cc: 'cs', cs: 'cc',
   mi: 'pl', pl: 'mi', vs: 'vc', vc: 'vs',
+  al: 'never', nv: 'never', never: 'al',
 };
 
 const COND_JA = {
@@ -2202,7 +2203,11 @@ function parseFlagProducer(p, ctx) {
     const dstReg = regOf(pOps[0]);
     const srcReg = regOf(pOps[1]);
     if (dstReg && dstReg !== 'zr' && dstReg === srcReg) {
-      inPlaceDst = nameForDef(ctx, p.row, dstReg);
+      const defNode = ctx?.values?.defAt?.(p.row, dstReg);
+      const isMaterialized = !ctx?.material || !defNode || Boolean(ctx.material.material?.has(defNode));
+      if (isMaterialized) {
+        inPlaceDst = nameForDef(ctx, p.row, dstReg);
+      }
     }
   }
   return {
@@ -2386,6 +2391,7 @@ function condText(cond, ctx) {
     const op = COND_OPS[cond.cc] || cond.cc;
     if (cond.cc === 'al') return '1';
     if (cond.cc === 'nv') return '1';
+    if (cond.cc === 'never') return '0';
     if (!cond.cmp) return 'flag_' + cond.cc;
     if (Array.isArray(cond.cmp.ccmpChain) && cond.cmp.ccmpChain.length) {
       const evalNzcv = (nzcv, cc) => {

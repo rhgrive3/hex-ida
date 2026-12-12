@@ -111,6 +111,22 @@ struct MemberDesc {
   uint32_t sub_member_count;
   uint32_t array_count;  // 0 or 1 = scalar/struct; >1 = fixed-size array
   uint32_t element_stride;
+  // Explicit ABI metadata can contradict an otherwise FP-looking type name.
+  bool explicit_non_fp = false;
+  // Field name captured at the JSON bridge boundary (#9993). Ordinary HFA
+  // members ignore it entirely (a field named 'uint64_t' is not an integer
+  // type); only a parent the classifier itself proves complex may consult
+  // it as the component type when type_name is absent. See
+  // validate_canonical_layout in arm64_abi_classifier.cpp.
+  const char* member_name = nullptr;
+  // Explicit evidence contradicting a vector (HVA) lane, captured at the
+  // JSON bridge boundary (#9993): an enum/integer/pointer/gp class hint,
+  // an enum type spelling, or a known scalar type on the member or any
+  // descendant. Kept separate from explicit_non_fp because
+  // kind:'vector'/'hva' evidence is non-FP yet correct for an HVA lane.
+  // Only the nested flatten path consults it (see
+  // flatten_homogeneous_aggregate); flat legacy acceptance is unchanged.
+  bool explicit_non_vector = false;
 };
 
 struct PaddingSpan {
@@ -272,7 +288,8 @@ bool flatten_homogeneous_aggregate(
     bool* out_is_hfa,
     bool* out_is_hva,
     uint32_t* out_elem_bits,
-    uint32_t* out_elem_bytes);
+    uint32_t* out_elem_bytes,
+    bool long_double_64 = false);
 
 void classify_arguments(
     Arm64AbiVariant variant,

@@ -38,6 +38,7 @@ const VENDOR_PATTERNS = [
   { vendor: 'Crypto++', kind: 'crypto', re: /\bCryptoPP::/ },
   { vendor: 'Apple StoreKit', kind: 'purchase', re: /^_?\$s8StoreKit|^_+SK(?:Payment|Product|Receipt|Storefront|Store)/ },
   { vendor: 'AppLovin', kind: 'ads', re: /applovin|\bmax(mediation|adview|reward)/i },
+  { vendor: 'AppLovin MAX', kind: 'ads', re: /^_?MA(?:Banner|Rewarded|Interstitial|AppOpen|NativeAd|AdView|AdFormat|AdLoader|Mediation)\w*/, textRe: /applovin\s*max/i },
   /* Meta's FB-prefixed ad classes (FBInterstitialAd, FBAdView …) must not fall into the generic `interstitialad` rule below. */
   { vendor: 'Meta Audience Network', kind: 'ads', re: /^_?FB(?:Ad[A-Z]|NativeAd|NativeBannerAd|InterstitialAd|RewardedVideoAd|RewardedInterstitialAd|MediaView|AudienceNetwork)/ },
   { vendor: 'Google Mobile Ads', kind: 'ads', re: /admob|googlemobileads|gadmob|interstitialad|\bgad(?:rewarded|interstitial|banner|native|appopen|ad[a-z])/i, textRe: /admob|googlemobileads|gadmob/i },
@@ -85,6 +86,7 @@ const VENDOR_PATTERNS = [
   { vendor: 'Swrve', kind: 'marketing', re: /swrve/i },
   { vendor: 'OneSignal', kind: 'marketing', re: /onesignal/i },
   { vendor: 'Helpshift', kind: 'support', re: /helpshift/i },
+  { vendor: 'Helpshift', kind: 'support', re: /^_?HS(?:SDK|Chat|Support|Campaigns|Faq|Conversation)\w*/, textRe: /helpshift/i },
   { vendor: 'Zendesk', kind: 'support', re: /zendesk/i },
 
   { vendor: 'Google Toolbox', kind: 'library', re: /gtmsession|gtmapp|googletoolbox/i },

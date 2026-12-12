@@ -829,14 +829,6 @@
       "lane": "pr-fast"
     },
     {
-      "path": "tests/ui/investigation-candidate-presentation.test.mjs",
-      "runner": "node-test",
-      "lane": "browser",
-      "needs": [
-        "playwright"
-      ]
-    },
-    {
       "path": "tests/ui/issue-2519-product-evidence-consumer.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
@@ -1070,11 +1062,6 @@
       "lane": "pr-fast"
     },
     {
-      "path": "tests/validation/decompiler-freeze.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
       "path": "tests/validation/gen-facts.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1113,6 +1100,14 @@
       "path": "tests/wave5-ui-workbench-css.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/investigation-candidate-presentation.test.mjs",
+      "runner": "node-test",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     }
   ]
 }

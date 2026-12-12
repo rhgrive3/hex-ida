@@ -539,6 +539,7 @@ struct SsaSolverCtx {
     const IrInst& d = fn->insts[addr];
     if (d.op != OP_ADD && d.op != OP_SUB) return;
     if (valid_val(d.src0) && is_const(d.src1) && !is_const(d.src0)) {
+      if (d.op == OP_SUB && const_val[d.src1] == INT64_MIN) return;
       *out_base = d.src0;
       *out_off = (d.op == OP_ADD) ? const_val[d.src1] : -const_val[d.src1];
     } else if (d.op == OP_ADD && valid_val(d.src1) && is_const(d.src0) && !is_const(d.src1)) {
@@ -604,8 +605,12 @@ struct SsaSolverCtx {
     uint32_t base_v = kNoVal;
     int64_t delta = 0;
     if (a0_ptr && is_const(a1)) {
-      base_v = a0;
-      delta = is_add ? const_val[a1] : -const_val[a1];
+      if (!is_add && const_val[a1] == INT64_MIN) {
+        // Avoid signed overflow UB on -INT64_MIN.
+      } else {
+        base_v = a0;
+        delta = is_add ? const_val[a1] : -const_val[a1];
+      }
     } else if (a1_ptr && is_const(a0)) {
       base_v = a1;
       delta = const_val[a0];
@@ -1371,7 +1376,7 @@ HexStatus propagate_ssa_types(
   // Implicit names "a1".."a8" for unnamed GP entry params x0..x7.
   for (uint32_t i = 0u; i < value_count; ++i) {
     const IrInst& ins = fn.insts[i];
-    if (ins.op != OP_PARAM || ins.reg_class != REG_CLASS_GP || ins.block != 0u) continue;
+    if (ins.dead != 0u || ins.op != OP_PARAM || ins.reg_class != REG_CLASS_GP || ins.block != 0u) continue;
     if (ins.imm >= kImplicitParamRegs || ctx.val_names[i] != nullptr) continue;
     ctx.val_names[i] = kImplicitParamNames[ins.imm];
     ctx.val_name_lens[i] = 2u;
@@ -1427,10 +1432,12 @@ HexStatus propagate_ssa_types(
       ctx.is_const_val[i] = 1u;
       uint64_t raw = ins.imm;
       if (ins.width > 0u && ins.width < 64u) {
-        const uint64_t sign = 1ULL << (ins.width - 1u);
         const uint64_t mask = (1ULL << ins.width) - 1ULL;
         raw &= mask;
-        if ((raw & sign) != 0u) raw |= ~mask;
+        if (ins.is_signed_hint != 0u) {
+          const uint64_t sign = 1ULL << (ins.width - 1u);
+          if ((raw & sign) != 0u) raw |= ~mask;
+        }
       }
       ctx.const_val[i] = static_cast<int64_t>(raw);
     }

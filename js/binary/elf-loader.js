@@ -8,7 +8,10 @@ import { attachAarch64GnuPropertyEvidence } from './elf-gnu-property.js';
  */
 export function parseELF(input, options = {}) {
   const image = parseELFBase(input, options);
-  return attachAarch64GnuPropertyEvidence(image, input, options.gnuProperty || {});
+  return attachAarch64GnuPropertyEvidence(image, input, {
+    ...(options.gnuProperty || {}),
+    cacheBudgetExhausted: options.cacheBudgetExhausted === true,
+  });
 }
 
 export { parseAarch64GnuProperty, attachAarch64GnuPropertyEvidence } from './elf-gnu-property.js';

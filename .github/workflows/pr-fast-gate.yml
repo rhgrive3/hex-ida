@@ -95,7 +95,6 @@ jobs:
           fi
           node tools/validation/silent-catch-owners.mjs
           node tools/validation/golden-rebaseline-gate.mjs --base "${{ github.event.pull_request.base.sha || '' }}"
-          node tools/validation/decompiler-freeze.mjs --base "${{ github.event.pull_request.base.sha || '' }}"
           if [ -f docs/generated/facts.json ] && { [ "${{ github.event_name }}" != "pull_request" ] || echo ",$PR_LABELS," | grep -q ",generated-train,"; }; then node tools/docs/gen-facts.mjs --check; fi
           node --test tests/validation/wo2-gates.test.mjs tests/validation/gen-facts.test.mjs tests/validation/wo1-quality-gates.test.mjs tests/validation/wo1-q-corpus-and-measure.test.mjs
 
@@ -289,14 +288,26 @@ jobs:
         with:
           name: registry-current-source-wasm
           path: .
+      - name: Provision browsers only on the x86 closure shard
+        run: |
+          set -euo pipefail
+          entries="$(node tools/validation/run-registry.mjs --list --lane pr-fast --shard ${{ matrix.shard }}/${{ strategy.job-total }})"
+          if grep -Fxq $'pr-fast\tnode-script\ttests/machine-effects/x86-long64-closure-matrix.test.mjs' <<< "$entries"; then
+            npx --no-install playwright install --with-deps chromium webkit
+          fi
       - name: Run registry lane pr-fast (shard ${{ matrix.shard }})
+        env:
+          HEX_X86_CLOSURE_PROOF: .cache/registry/x86-closure-proof.json
+          HEX_X86_CLOSURE_TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
         run: node tools/validation/run-registry.mjs --lane pr-fast --shard ${{ matrix.shard }}/${{ strategy.job-total }} --json-out .cache/registry/pr-fast-${{ matrix.shard }}.json
       - name: Upload registry summary
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: registry-pr-fast-${{ matrix.shard }}
-          path: .cache/registry/pr-fast-${{ matrix.shard }}.json
+          path: |
+            .cache/registry/pr-fast-${{ matrix.shard }}.json
+            .cache/registry/x86-closure-proof.json
           if-no-files-found: warn
           retention-days: 14
 

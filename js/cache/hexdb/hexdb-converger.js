@@ -82,6 +82,8 @@ export class HexDbConverger {
     this._manualPaused = false;
     this._running = false;
     this._slicing = false;
+    this._activeSlicePromise = null;
+    this._generation = 0;
     this._timerId = null;
 
     this._completedCount = 0;
@@ -213,7 +215,9 @@ export class HexDbConverger {
     if (this._foregroundDepth === 0) {
       if (this._pressurePaused) {
         this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
-      } else if (this._queue.length > 0 && !this._manualPaused) {
+      } else if (this._manualPaused) {
+        this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+      } else if (this._queue.length > 0) {
         this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
         if (this._running) this._scheduleNextSlice();
       } else if (this._queue.length === 0 && this._completedCount > 0) {
@@ -240,9 +244,17 @@ export class HexDbConverger {
       this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
       return;
     }
-    if (this._queue.length > 0 && !this._manualPaused) {
+    if (this._manualPaused) {
+      this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+      return;
+    }
+    if (this._queue.length > 0) {
       this._setState(KIND_TO_PHASE[this._queue[0].kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
       if (this._running) this._scheduleNextSlice();
+    } else if (this._completedCount > 0) {
+      this._setState(CONVERGER_STATE.CONVERGED);
+    } else {
+      this._setState(CONVERGER_STATE.IDLE);
     }
   }
 
@@ -295,6 +307,7 @@ export class HexDbConverger {
       return { processed: 0, remaining: this._queue.length, yielded: true, reason: 'pressure', state: this._state };
     }
     if (this._manualPaused) {
+      this._setState(CONVERGER_STATE.PAUSED_MANUAL);
       return { processed: 0, remaining: this._queue.length, yielded: true, reason: 'paused', state: this._state };
     }
     if (this._queue.length === 0) {
@@ -302,107 +315,135 @@ export class HexDbConverger {
       return { processed: 0, remaining: 0, yielded: false, state: this._state };
     }
 
+    const gen = this._generation;
     this._slicing = true;
-    try {
-      const startMs = this._now();
-      let processed = 0;
-      let yielded = false;
-      let yieldReason = null;
+    let slicePromise = null;
+    let settled = false;
+    slicePromise = (async () => {
+      try {
+        const startMs = this._now();
+        let processed = 0;
+        let yielded = false;
+        let yieldReason = null;
 
-      while (this._queue.length > 0 && processed < maxItems) {
-        if (this._disposed) {
-          yielded = true;
-          yieldReason = 'disposed';
-          break;
-        }
-        if (this._manualPaused) {
-          this._setState(CONVERGER_STATE.PAUSED_MANUAL);
-          yielded = true;
-          yieldReason = 'manual';
-          break;
-        }
-        if (this._foregroundDepth > 0) {
-          this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
-          yielded = true;
-          yieldReason = 'foreground';
-          break;
-        }
-        if (this._pressurePaused) {
-          this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
-          yielded = true;
-          yieldReason = 'pressure';
-          break;
-        }
-        if (processed > 0 && (this._now() - startMs) >= budgetMs) {
-          yielded = true;
-          yieldReason = 'budget';
-          break;
-        }
-
-        const item = this._queue.shift();
-        this._setState(KIND_TO_PHASE[item.kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
-
-        try {
-          const fn = item.run ?? this._handlers.get(item.kind);
-          if (fn) {
-            await fn(item.payload, { store: this._store, task: item, converger: this });
+        while (this._queue.length > 0 && processed < maxItems) {
+          if (this._generation !== gen) {
+            yielded = true;
+            yieldReason = 'reset';
+            break;
           }
-          this._completedCount += 1;
-        } catch {
-          this._failedCount += 1;
-        }
-        processed += 1;
+          if (this._disposed) {
+            yielded = true;
+            yieldReason = 'disposed';
+            break;
+          }
+          if (this._manualPaused) {
+            this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+            yielded = true;
+            yieldReason = 'manual';
+            break;
+          }
+          if (this._foregroundDepth > 0) {
+            this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
+            yielded = true;
+            yieldReason = 'foreground';
+            break;
+          }
+          if (this._pressurePaused) {
+            this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
+            yielded = true;
+            yieldReason = 'pressure';
+            break;
+          }
+          if (processed > 0 && (this._now() - startMs) >= budgetMs) {
+            yielded = true;
+            yieldReason = 'budget';
+            break;
+          }
 
-        if (this._disposed) {
-          yielded = true;
-          yieldReason = 'disposed';
-          break;
+          const item = this._queue.shift();
+          this._setState(KIND_TO_PHASE[item.kind] ?? CONVERGER_STATE.PHASE2_SIG_PROP_AND_STRUCT);
+
+          let failed = false;
+          try {
+            const fn = item.run ?? this._handlers.get(item.kind);
+            if (fn) {
+              await fn(item.payload, { store: this._store, task: item, converger: this });
+            }
+          } catch {
+            failed = true;
+          }
+          if (this._generation !== gen) {
+            yielded = true;
+            yieldReason = 'reset';
+            break;
+          }
+          if (failed) {
+            this._failedCount += 1;
+          } else {
+            this._completedCount += 1;
+          }
+          processed += 1;
+
+          if (this._disposed) {
+            yielded = true;
+            yieldReason = 'disposed';
+            break;
+          }
+          if (this._manualPaused) {
+            this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+            yielded = true;
+            yieldReason = 'manual';
+            break;
+          }
+          if (this._foregroundDepth > 0) {
+            this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
+            yielded = true;
+            yieldReason = 'foreground';
+            break;
+          }
+          if (this._pressurePaused) {
+            this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
+            yielded = true;
+            yieldReason = 'pressure';
+            break;
+          }
         }
-        if (this._manualPaused) {
-          this._setState(CONVERGER_STATE.PAUSED_MANUAL);
-          yielded = true;
-          yieldReason = 'manual';
-          break;
+
+        if (this._generation === gen && processed > 0 && !this._disposed && !this._manualPaused && this._foregroundDepth === 0 && !this._pressurePaused) {
+          this._batchesSinceCheckpoint += 1;
+          const now = this._now();
+          const shouldCheckpoint = this._batchesSinceCheckpoint >= this._checkpointEveryBatches
+            || (now - this._lastCheckpointAt) >= this._checkpointIntervalMs
+            || this._queue.length === 0;
+          if (shouldCheckpoint) {
+            await this._triggerCheckpoint();
+          }
         }
-        if (this._foregroundDepth > 0) {
-          this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
-          yielded = true;
-          yieldReason = 'foreground';
-          break;
+
+        if (this._generation === gen && this._queue.length === 0 && !this._disposed && !this._manualPaused && this._foregroundDepth === 0 && !this._pressurePaused) {
+          this._setState(CONVERGER_STATE.CONVERGED);
         }
-        if (this._pressurePaused) {
-          this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
-          yielded = true;
-          yieldReason = 'pressure';
-          break;
+
+        return {
+          processed,
+          remaining: this._queue.length,
+          yielded,
+          reason: yieldReason,
+          state: this._state,
+        };
+      } finally {
+        settled = true;
+        this._slicing = false;
+        if (this._activeSlicePromise === slicePromise) {
+          this._activeSlicePromise = null;
         }
       }
-
-      if (processed > 0 && !this._disposed && !this._manualPaused && this._foregroundDepth === 0 && !this._pressurePaused) {
-        this._batchesSinceCheckpoint += 1;
-        const now = this._now();
-        const shouldCheckpoint = this._batchesSinceCheckpoint >= this._checkpointEveryBatches
-          || (now - this._lastCheckpointAt) >= this._checkpointIntervalMs
-          || this._queue.length === 0;
-        if (shouldCheckpoint) {
-          await this._triggerCheckpoint();
-        }
-      }
-
-      if (this._queue.length === 0 && !this._disposed && !this._manualPaused && this._foregroundDepth === 0 && !this._pressurePaused) {
-        this._setState(CONVERGER_STATE.CONVERGED);
-      }
-
-      return {
-        processed,
-        remaining: this._queue.length,
-        yielded,
-        reason: yieldReason,
-        state: this._state,
-      };
-    } finally {
-      this._slicing = false;
+    })();
+    if (!settled) {
+      this._activeSlicePromise = slicePromise;
     }
+    return slicePromise;
   }
 
   async _triggerCheckpoint() {
@@ -474,10 +515,37 @@ export class HexDbConverger {
     });
   }
 
+  async drain() {
+    while (this._activeSlicePromise) {
+      await this._activeSlicePromise;
+    }
+  }
+
   dispose() {
+    this._generation += 1;
     this.stop();
     this._queue.length = 0;
     this._disposed = true;
     this._setState(CONVERGER_STATE.DISPOSED);
+  }
+
+  reset() {
+    this._generation += 1;
+    this.stop();
+    this._queue.length = 0;
+    this._manualPaused = false;
+    this._batchesSinceCheckpoint = 0;
+    this._completedCount = 0;
+    this._failedCount = 0;
+    this._lastCheckpointAt = this._now();
+    if (!this._disposed) {
+      if (this._foregroundDepth > 0) {
+        this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
+      } else if (this._pressurePaused) {
+        this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
+      } else {
+        this._setState(CONVERGER_STATE.IDLE);
+      }
+    }
   }
 }

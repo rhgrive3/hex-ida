@@ -47,15 +47,6 @@ inline bool starts_with_lit(const char* s, uint32_t len, const char* lit) {
   return hex::mem_cmp(s, lit, l) == 0;
 }
 
-inline bool contains_lit(const char* s, uint32_t len, const char* lit) {
-  const uint32_t l = cstr_len(lit);
-  if (l == 0u || len < l) return false;
-  for (uint32_t i = 0u; i + l <= len; ++i) {
-    if (hex::mem_cmp(s + i, lit, l) == 0) return true;
-  }
-  return false;
-}
-
 inline void copy_bounded(
     char* dst,
     uint32_t dst_cap,
@@ -87,6 +78,11 @@ inline void trim_span(const char*& p, uint32_t& len) {
   while (len > 0u && ascii_is_space(p[len - 1u])) {
     --len;
   }
+}
+
+inline uint16_t bytes_to_bits_clamped(uint32_t bytes) {
+  if (bytes >= 8192u) return 0xFFFFu;
+  return static_cast<uint16_t>(bytes * 8u);
 }
 
 // Format unsigned integer into decimal ASCII (returns digit count).
@@ -173,9 +169,8 @@ IrType IrType::ptr(
   t.is_const = is_const_flag ? 1u : 0u;
   t.bit_width = 64u;
   t.til_tid = tid;
-  if (type_name != nullptr) {
-    const uint32_t n = type_name_len > 0u ? type_name_len : cstr_len(type_name);
-    copy_bounded(t.name, HEX_USER_CTX_TYPE_CAP, &t.name_len, type_name, n);
+  if (type_name != nullptr && type_name_len > 0u) {
+    copy_bounded(t.name, HEX_USER_CTX_TYPE_CAP, &t.name_len, type_name, type_name_len);
   }
   return t;
 }
@@ -185,16 +180,16 @@ IrType IrType::struct_offset_type(
     uint32_t struct_name_len,
     int32_t offset,
     uint16_t field_bits,
-    TilTypeId tid) {
+    TilTypeId tid,
+    uint8_t ptr_depth) {
   IrType t = {};
   t.kind = TypeKind::STRUCT_OFFSET;
-  t.ptr_depth = 1u;
+  t.ptr_depth = ptr_depth;
   t.bit_width = field_bits;
   t.til_tid = tid;
   t.struct_offset = offset;
-  if (struct_name != nullptr) {
-    const uint32_t n = struct_name_len > 0u ? struct_name_len : cstr_len(struct_name);
-    copy_bounded(t.name, HEX_USER_CTX_TYPE_CAP, &t.name_len, struct_name, n);
+  if (struct_name != nullptr && struct_name_len > 0u) {
+    copy_bounded(t.name, HEX_USER_CTX_TYPE_CAP, &t.name_len, struct_name, struct_name_len);
   }
   return t;
 }
@@ -228,9 +223,8 @@ IrType IrType::func(const char* func_name, uint32_t func_name_len) {
   t.kind = TypeKind::FUNC;
   t.bit_width = 64u;
   t.til_tid = TIL_TYPE_UNKNOWN;
-  if (func_name != nullptr) {
-    const uint32_t n = func_name_len > 0u ? func_name_len : cstr_len(func_name);
-    copy_bounded(t.name, HEX_USER_CTX_TYPE_CAP, &t.name_len, func_name, n);
+  if (func_name != nullptr && func_name_len > 0u) {
+    copy_bounded(t.name, HEX_USER_CTX_TYPE_CAP, &t.name_len, func_name, func_name_len);
   }
   return t;
 }
@@ -267,6 +261,7 @@ bool IrType::compatible_with(const IrType& other) const {
       }
       return true;
     case TypeKind::STRUCT_OFFSET:
+      if (ptr_depth != other.ptr_depth) return false;
       if (struct_offset != other.struct_offset) return false;
       if (name_len > 0u && other.name_len > 0u &&
           !str_eq_n(name, name_len, other.name, other.name_len)) {
@@ -292,6 +287,187 @@ bool IrType::compatible_with(const IrType& other) const {
 // Converters: C Type String / HexTypeId / HexArgClass -> IrType
 // ============================================================================
 
+namespace {
+
+bool is_ident_char(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_';
+}
+
+// Match both unnamed `ret (*)(args)` and named `ret (*cb)(args)` function pointers.
+uint32_t func_ptr_syntax_depth(const char* p, uint32_t n) {
+  // Skip whitespace and C/C++ comments (returns false on unterminated /* comment).
+  auto skip_ws_and_comments = [&](uint32_t& pos) -> bool {
+    while (pos < n) {
+      if (ascii_is_space(p[pos])) {
+        ++pos;
+        continue;
+      }
+      if (p[pos] == '/' && pos + 1u < n && p[pos + 1u] == '*') {
+        pos += 2u;
+        while (pos + 1u < n && !(p[pos] == '*' && p[pos + 1u] == '/')) ++pos;
+        if (pos + 1u >= n) return false;
+        pos += 2u;
+        continue;
+      }
+      if (p[pos] == '/' && pos + 1u < n && p[pos + 1u] == '/') {
+        pos += 2u;
+        while (pos < n && p[pos] != '\n') ++pos;
+        continue;
+      }
+      break;
+    }
+    return true;
+  };
+  // Skip complete lexical tokens before balancing parentheses. A quote or
+  // comment containing ')' is not a declarator delimiter.
+  auto skip_token = [&](uint32_t& pos) -> bool {
+    if (p[pos] == '\'' || p[pos] == '"') {
+      const char quote = p[pos++];
+      while (pos < n) {
+        const char c = p[pos++];
+        if (c == quote) return true;
+        if (c == '\\') {
+          if (pos == n) return false;
+          ++pos;
+        }
+      }
+      return false;
+    }
+    if (p[pos] == '/' && pos + 1u < n && (p[pos + 1u] == '*' || p[pos + 1u] == '/')) {
+      return skip_ws_and_comments(pos);
+    }
+    ++pos;
+    return true;
+  };
+  auto skip_group = [&](uint32_t& pos) -> bool {
+    uint32_t depth = 1u;
+    ++pos;
+    while (pos < n && depth != 0u) {
+      if (p[pos] == '(') { ++depth; ++pos; }
+      else if (p[pos] == ')') { --depth; ++pos; }
+      else if (!skip_token(pos)) return false;
+    }
+    return depth == 0u;
+  };
+  auto is_paren_type_specifier = [&](uint32_t start, uint32_t len) -> bool {
+    return str_eq_lit(p + start, len, "_Atomic") ||
+           str_eq_lit(p + start, len, "typeof") ||
+           str_eq_lit(p + start, len, "__typeof__") ||
+           str_eq_lit(p + start, len, "__typeof") ||
+           str_eq_lit(p + start, len, "typeof_unqual");
+  };
+  auto is_paren_attr_specifier = [&](uint32_t start, uint32_t len) -> bool {
+    return str_eq_lit(p + start, len, "__attribute__") ||
+           str_eq_lit(p + start, len, "__attribute") ||
+           str_eq_lit(p + start, len, "_Alignas") ||
+           str_eq_lit(p + start, len, "alignas");
+  };
+
+  // Scan forward to the outer declarator '(', skipping parenthesized type
+  // specifiers/attributes (e.g. _Atomic(...), typeof(...), __attribute__((...)), _Alignas(...))
+  // and any intervening whitespace or comments.
+  uint32_t i = 0u;
+  bool seen_non_attr_prefix = false;
+  uint32_t last_ident_start = 0u;
+  uint32_t last_ident_len = 0u;
+  while (i < n) {
+    if (!skip_ws_and_comments(i)) return 2u;
+    if (i >= n) return 0u;
+    if (p[i] == '(') {
+      if (last_ident_len > 0u &&
+          (is_paren_type_specifier(last_ident_start, last_ident_len) ||
+           is_paren_attr_specifier(last_ident_start, last_ident_len))) {
+        if (!skip_group(i)) return 2u;
+        last_ident_len = 0u;
+        continue;
+      }
+      break;
+    }
+    if (is_ident_char(p[i])) {
+      last_ident_start = i;
+      while (i < n && is_ident_char(p[i])) ++i;
+      last_ident_len = i - last_ident_start;
+      if (!is_paren_attr_specifier(last_ident_start, last_ident_len)) {
+        seen_non_attr_prefix = true;
+      }
+    } else {
+      last_ident_len = 0u;
+      seen_non_attr_prefix = true;
+      if (!skip_token(i)) return 2u;
+    }
+  }
+  if (i >= n) return 0u;
+  // Never search inside a rejected outer declarator for a nested callback.
+  // A nonzero unsupported depth forces the caller to keep UNKNOWN.
+  if (i == 0u || !seen_non_attr_prefix) return 2u;
+  uint32_t j = i + 1u;
+  if (!skip_ws_and_comments(j)) return 2u;
+  if (j >= n || p[j] != '*') return 2u;
+  ++j;
+  uint32_t depth = 1u;
+  while (j < n) {
+    if (!skip_ws_and_comments(j)) return 2u;
+    if (j >= n || p[j] == ')') break;
+    if (p[j] == '*') {
+      ++depth;
+      ++j;
+    } else if (is_ident_char(p[j])) {
+      ++j;
+    } else {
+      return 2u;
+    }
+  }
+  if (j >= n || p[j] != ')') return 2u;
+  ++j;
+  if (!skip_ws_and_comments(j)) return 2u;
+  if (j >= n || p[j] != '(') return 2u;
+  if (!skip_group(j)) return 2u;
+  // Allow trailing whitespace, comments, and trailing __attribute__((...)).
+  for (;;) {
+    if (!skip_ws_and_comments(j)) return 2u;
+    if (j >= n) break;
+    if (is_ident_char(p[j])) {
+      const uint32_t tok_s = j;
+      while (j < n && is_ident_char(p[j])) ++j;
+      const uint32_t tok_len = j - tok_s;
+      if (str_eq_lit(p + tok_s, tok_len, "__attribute__") ||
+          str_eq_lit(p + tok_s, tok_len, "__attribute")) {
+        if (!skip_ws_and_comments(j)) return 2u;
+        if (j >= n || p[j] != '(' || !skip_group(j)) return 2u;
+        continue;
+      }
+    }
+    return 2u;
+  }
+  return depth;
+}
+
+const char* builtin_til_c_name(TilTypeId tid, uint32_t* out_len) {
+  switch (tid) {
+    case TIL_TYPE_BOOL:     *out_len = 4u;  return "bool";
+    case TIL_TYPE_I8:       *out_len = 6u;  return "int8_t";
+    case TIL_TYPE_U8:       *out_len = 7u;  return "uint8_t";
+    case TIL_TYPE_I16:      *out_len = 7u;  return "int16_t";
+    case TIL_TYPE_U16:      *out_len = 8u;  return "uint16_t";
+    case TIL_TYPE_I32:      *out_len = 7u;  return "int32_t";
+    case TIL_TYPE_U32:      *out_len = 8u;  return "uint32_t";
+    case TIL_TYPE_I64:      *out_len = 7u;  return "int64_t";
+    case TIL_TYPE_U64:      *out_len = 8u;  return "uint64_t";
+    case TIL_TYPE_I128:     *out_len = 10u; return "__int128_t";
+    case TIL_TYPE_U128:     *out_len = 11u; return "__uint128_t";
+    case TIL_TYPE_F16:      *out_len = 8u;  return "_Float16";
+    case TIL_TYPE_F32:      *out_len = 5u;  return "float";
+    case TIL_TYPE_F64:      *out_len = 6u;  return "double";
+    case TIL_TYPE_V128:     *out_len = 6u;  return "v128_t";
+    case TIL_TYPE_OBJC_ID:  *out_len = 2u;  return "id";
+    case TIL_TYPE_OBJC_SEL: *out_len = 3u;  return "SEL";
+    default:                *out_len = 0u;  return nullptr;
+  }
+}
+
+}  // namespace
+
 IrType parse_c_type(const char* type_str, uint32_t len) {
   if (type_str == nullptr || len == 0u) return IrType::unknown();
   const char* p = type_str;
@@ -299,10 +475,10 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   trim_span(p, n);
   if (n == 0u) return IrType::unknown();
 
-  // Function pointer syntax: `...(*)...`
-  if (contains_lit(p, n, "(*)")) {
-    return IrType::func(p, n);
-  }
+  // Function pointer syntax: `...(*)...` or `...(*name)(...)`
+  const uint32_t function_pointer_depth = func_ptr_syntax_depth(p, n);
+  if (function_pointer_depth > 1u) return IrType::unknown();
+  if (function_pointer_depth == 1u) return IrType::func(p, n);
 
   // Strip leading `const ` / `volatile ` qualifiers while tracking constness.
   uint8_t is_const_flag = 0u;
@@ -326,12 +502,17 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   uint8_t ptr_depth = 0u;
   const char* base_p = p;
   uint32_t base_n = n;
+  // Tracks whether `const` was stripped to the left of all `*` (qualifying the
+  // pointee or non-pointer base type). Reset whenever another `*` is stripped,
+  // avoiding any bitmask saturation collision at 8+ pointer levels.
+  bool const_after_last_star = false;
   for (;;) {
     trim_span(base_p, base_n);
     for (;;) {
       if (base_n >= 5u &&
           hex::mem_cmp(base_p + base_n - 5u, "const", 5u) == 0 &&
           (base_n == 5u || ascii_is_space(base_p[base_n - 6u]) || base_p[base_n - 6u] == '*')) {
+        const_after_last_star = true;
         base_n -= 5u;
         trim_span(base_p, base_n);
         continue;
@@ -354,92 +535,105 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
     }
     if (base_n > 0u && base_p[base_n - 1u] == '*') {
       if (ptr_depth < 7u) ++ptr_depth;
+      const_after_last_star = false;
       --base_n;
       continue;
     }
     break;
   }
 
+  if (const_after_last_star) is_const_flag = 1u;
+  if (base_n == 0u) return IrType::unknown();
+
   if (ptr_depth > 0u) {
-    return IrType::ptr(ptr_depth, p, n, TIL_TYPE_UNKNOWN, is_const_flag);
+    return IrType::ptr(ptr_depth, base_p, base_n, TIL_TYPE_UNKNOWN, is_const_flag);
   }
+
+  p = base_p;
+  n = base_n;
+  auto with_const = [is_const_flag](IrType t) -> IrType {
+    if (!t.is_unknown() && is_const_flag != 0u) {
+      t.is_const = 1u;
+    }
+    return t;
+  };
 
   // Floating-point types.
   if (str_eq_lit(p, n, "float") || str_eq_lit(p, n, "float32_t")) {
-    return IrType::float32(32u);
+    return with_const(IrType::float32(32u));
   }
   if (str_eq_lit(p, n, "_Float16") || str_eq_lit(p, n, "__fp16") || str_eq_lit(p, n, "float16_t")) {
-    return IrType::float32(16u);
+    return with_const(IrType::float32(16u));
   }
   if (str_eq_lit(p, n, "double") || str_eq_lit(p, n, "float64_t")) {
-    return IrType::float64();
+    return with_const(IrType::float64());
   }
 
   // SIMD vector types.
   if (str_eq_lit(p, n, "__m128") || str_eq_lit(p, n, "__m128i") || str_eq_lit(p, n, "__m128d") ||
       str_eq_lit(p, n, "uint8x16_t") || str_eq_lit(p, n, "int32x4_t") ||
       str_eq_lit(p, n, "float32x4_t") || str_eq_lit(p, n, "v128_t")) {
-    return IrType::vec(128u);
+    return with_const(IrType::vec(128u));
   }
   if (str_eq_lit(p, n, "__m256") || str_eq_lit(p, n, "__m256i") || str_eq_lit(p, n, "__m256d")) {
-    return IrType::vec(256u);
+    return with_const(IrType::vec(256u));
   }
   if (str_eq_lit(p, n, "uint8x8_t") || str_eq_lit(p, n, "int32x2_t") ||
       str_eq_lit(p, n, "float32x2_t")) {
-    return IrType::vec(64u);
+    return with_const(IrType::vec(64u));
   }
 
   // Unsigned integers.
-  if (str_eq_lit(p, n, "bool") || str_eq_lit(p, n, "_Bool")) return IrType::uint_n(8u);
+  if (str_eq_lit(p, n, "bool") || str_eq_lit(p, n, "_Bool")) return with_const(IrType::uint_n(8u));
   if (str_eq_lit(p, n, "uint8_t") || str_eq_lit(p, n, "uint8") ||
       str_eq_lit(p, n, "unsigned char") || str_eq_lit(p, n, "unsigned __int8")) {
-    return IrType::uint_n(8u);
+    return with_const(IrType::uint_n(8u));
   }
   if (str_eq_lit(p, n, "uint16_t") || str_eq_lit(p, n, "uint16") ||
       str_eq_lit(p, n, "unsigned short") || str_eq_lit(p, n, "unsigned __int16")) {
-    return IrType::uint_n(16u);
+    return with_const(IrType::uint_n(16u));
   }
   if (str_eq_lit(p, n, "uint32_t") || str_eq_lit(p, n, "uint32") ||
       str_eq_lit(p, n, "unsigned int") || str_eq_lit(p, n, "unsigned") ||
       str_eq_lit(p, n, "unsigned __int32")) {
-    return IrType::uint_n(32u);
+    return with_const(IrType::uint_n(32u));
   }
   if (str_eq_lit(p, n, "uint64_t") || str_eq_lit(p, n, "uint64") ||
       str_eq_lit(p, n, "size_t") || str_eq_lit(p, n, "uintptr_t") ||
       str_eq_lit(p, n, "unsigned long") || str_eq_lit(p, n, "unsigned long long") ||
       str_eq_lit(p, n, "unsigned __int64")) {
-    return IrType::uint_n(64u);
+    return with_const(IrType::uint_n(64u));
   }
   if (str_eq_lit(p, n, "__uint128_t") || str_eq_lit(p, n, "uint128_t") ||
       str_eq_lit(p, n, "unsigned __int128")) {
-    return IrType::uint_n(128u);
+    return with_const(IrType::uint_n(128u));
   }
 
   // Signed integers.
   if (str_eq_lit(p, n, "int8_t") || str_eq_lit(p, n, "int8") ||
       str_eq_lit(p, n, "char") || str_eq_lit(p, n, "signed char") ||
       str_eq_lit(p, n, "__int8")) {
-    return IrType::int_n(8u);
+    return with_const(IrType::int_n(8u));
   }
   if (str_eq_lit(p, n, "int16_t") || str_eq_lit(p, n, "int16") ||
       str_eq_lit(p, n, "short") || str_eq_lit(p, n, "signed short") ||
       str_eq_lit(p, n, "__int16")) {
-    return IrType::int_n(16u);
+    return with_const(IrType::int_n(16u));
   }
   if (str_eq_lit(p, n, "int32_t") || str_eq_lit(p, n, "int32") ||
       str_eq_lit(p, n, "int") || str_eq_lit(p, n, "signed int") ||
       str_eq_lit(p, n, "signed") || str_eq_lit(p, n, "__int32")) {
-    return IrType::int_n(32u);
+    return with_const(IrType::int_n(32u));
   }
   if (str_eq_lit(p, n, "int64_t") || str_eq_lit(p, n, "int64") ||
       str_eq_lit(p, n, "ssize_t") || str_eq_lit(p, n, "intptr_t") ||
       str_eq_lit(p, n, "ptrdiff_t") || str_eq_lit(p, n, "long") ||
       str_eq_lit(p, n, "long long") || str_eq_lit(p, n, "__int64")) {
-    return IrType::int_n(64u);
+    return with_const(IrType::int_n(64u));
   }
   if (str_eq_lit(p, n, "__int128_t") || str_eq_lit(p, n, "int128_t") ||
       str_eq_lit(p, n, "__int128")) {
-    return IrType::int_n(128u);
+    return with_const(IrType::int_n(128u));
   }
 
   // Explicit struct value / nominal type (e.g. `struct Foo`).
@@ -448,7 +642,7 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
     uint32_t sn_len = n - 7u;
     trim_span(sn, sn_len);
     if (sn_len > 0u) {
-      return IrType::struct_offset_type(sn, sn_len, 0, 0u, TIL_TYPE_UNKNOWN);
+      return with_const(IrType::struct_offset_type(sn, sn_len, 0, 0u, TIL_TYPE_UNKNOWN, 0u));
     }
   }
 
@@ -483,6 +677,11 @@ IrType from_hex_type_id(HexTypeId id, const hex::til::TilView& til) {
     uint32_t name_len = 0u;
     if (!til.is_empty() && til.get_type_name(base_tid, name_buf, HEX_USER_CTX_TYPE_CAP - 1u, &name_len)) {
       return IrType::ptr(ptr_depth, name_buf, name_len, base_tid, is_const);
+    }
+    uint32_t builtin_len = 0u;
+    const char* builtin_name = builtin_til_c_name(base_tid, &builtin_len);
+    if (builtin_name != nullptr && builtin_len > 0u) {
+      return IrType::ptr(ptr_depth, builtin_name, builtin_len, base_tid, is_const);
     }
     return IrType::ptr(ptr_depth, nullptr, 0u, base_tid, is_const);
   }
@@ -542,8 +741,9 @@ IrType from_hex_type_id(HexTypeId id, const hex::til::TilView& til) {
             has_name ? name_buf : nullptr,
             has_name ? name_len : 0u,
             0,
-            static_cast<uint16_t>(rec.byte_size * 8u),
-            base_tid);
+            bytes_to_bits_clamped(rec.byte_size),
+            base_tid,
+            0u);
       }
       if (rec.kind == HEX_TYPE_KIND_FUNC_PTR) {
         return IrType::func(has_name ? name_buf : nullptr, has_name ? name_len : 0u);
@@ -552,7 +752,7 @@ IrType from_hex_type_id(HexTypeId id, const hex::til::TilView& til) {
         return IrType::ptr(1u, has_name ? name_buf : nullptr, has_name ? name_len : 0u, base_tid, is_const);
       }
       if (rec.kind == HEX_TYPE_KIND_SCALAR && rec.byte_size > 0u) {
-        const uint16_t bits = static_cast<uint16_t>(rec.byte_size * 8u);
+        const uint16_t bits = bytes_to_bits_clamped(rec.byte_size);
         const bool is_signed = (rec.qualifiers & (1u << 1u)) != 0u;
         return is_signed ? IrType::int_n(bits) : IrType::uint_n(bits);
       }
@@ -802,6 +1002,11 @@ bool TypeEnv::add_constraint(
     const bool name_match = str_eq_n(b.var_name, b.var_len, var_name, var_len);
     const bool id_match = (var_id != kTypeEnvNoVarId && b.var_id == var_id);
     if (name_match || id_match) {
+      if (id_match && !name_match) {
+        copy_bounded(b.var_name, HEX_USER_CTX_IDENT_CAP, &b.var_len, var_name, var_len);
+      } else if (name_match && b.var_id == kTypeEnvNoVarId && var_id != kTypeEnvNoVarId) {
+        b.var_id = var_id;
+      }
       merge_candidate(*this, b.var_id, b.var_name, b.var_len, b.type, b.source, type, source);
       return true;
     }
@@ -883,20 +1088,21 @@ IrType TypeEnv::resolve(
 
   // 5. UserDecompileContext (highest precedence: USER_CONTEXT).
   if (user_ctx != nullptr) {
+    IrType u_resolved = IrType::unknown();
     const char* u_type = user_ctx->lookup_var_type(var_name, var_len);
     if (u_type != nullptr) {
-      const IrType parsed = parse_c_type(u_type);
-      merge_candidate(
-          *this, var_id, var_name, var_len, best_type, best_src,
-          parsed, TypeSource::USER_CONTEXT);
-    } else {
+      u_resolved = parse_c_type(u_type);
+    }
+    if (u_resolved.is_unknown()) {
       const char* u_struct = user_ctx->lookup_var_struct(var_name, var_len);
       if (u_struct != nullptr) {
-        const IrType s_ty = IrType::struct_offset_type(u_struct, cstr_len(u_struct), 0);
-        merge_candidate(
-            *this, var_id, var_name, var_len, best_type, best_src,
-            s_ty, TypeSource::USER_CONTEXT);
+        u_resolved = IrType::struct_offset_type(u_struct, cstr_len(u_struct), 0);
       }
+    }
+    if (!u_resolved.is_unknown()) {
+      merge_candidate(
+          *this, var_id, var_name, var_len, best_type, best_src,
+          u_resolved, TypeSource::USER_CONTEXT);
     }
   }
 
@@ -939,7 +1145,7 @@ IrType TypeEnv::resolve_struct_field(
           sf->struct_name,
           sf->struct_len,
           byte_offset,
-          static_cast<uint16_t>(sf->size_bytes * 8u),
+          bytes_to_bits_clamped(sf->size_bytes),
           TIL_TYPE_UNKNOWN);
     }
   }

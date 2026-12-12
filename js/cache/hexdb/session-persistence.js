@@ -202,7 +202,7 @@ function makeEmptyTombstones() {
 }
 
 function makeZeroCounts() {
-  return { renames: 0, types: 0, comments: 0, bookmarks: 0, v2Delta: 0 };
+  return { renames: 0, types: 0, comments: 0, vars: 0, bookmarks: 0, v2Delta: 0 };
 }
 
 function mergeV2DeltaNonDestructive(current, incoming) {
@@ -812,6 +812,7 @@ export class HexDbSessionPersistence {
               if (typeof v !== 'string' || !v) continue;
               if (!canApplyEntry('vars', k) || notes.vars.has(k)) continue;
               notes.vars.set(k, v);
+              counts.vars++;
               restoredVars++;
             }
           }

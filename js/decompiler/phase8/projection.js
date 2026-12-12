@@ -782,19 +782,34 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}) {
   const hasPriorHistory = projectionHistories.has(original.cAst) || original.phase8Projection != null;
   if (hasPriorHistory && !inherited) historyReasons.add('unavailable-prior-projection-history');
   if (original.phase8Projection?.history?.completeness === 'incomplete') historyReasons.add('upstream-projection-history-incomplete');
+  const canBatchReadSections = opts.preserveInitialSpelling !== true
+    && opts.phase8RewritePlan == null && opts.phase8RegionErasurePlan == null;
   // Capture before this owned projection transforms or clones the descriptors.
   // Recovery supplies its own observed transition; it does not inherit the
   // earlier consumer by source or expression similarity.
-  const expressionConsumers = inherited ? [...inherited.expressions]
-    : (result.cAst.body ?? []).map(node => hasPriorHistory ? null
-      : readStackReturnHistoryConsumer(node?.semantic, result.ir)
-        || readStackPhiHistoryConsumer(node?.semantic, result.ir)
-        || readLegacyStackHistoryConsumer(node?.semantic, result.ir) || readExpressionHistoryConsumer(node?.semantic, result.ir));
-  const storeSpellings = (result.cAst.body ?? []).map(node => hasPriorHistory ? null : readStoreSpellingProducer(node, result.ir));
-  const controlSources = expressionConsumers.map(consumer => consumer
-    ? controlConsumerSources.get(consumer) || readInitialControlConsumer(consumer) : null);
-  const conditionBindings = inherited ? [...inherited.conditionConsumers]
-    : (result.semanticAst.conditions ?? []).map(condition => hasPriorHistory ? null : readExpressionHistoryConsumer(condition, result.ir));
+  let expressionConsumers;
+  let storeSpellings;
+  let controlSources;
+  let conditionBindings;
+  const collectReadInputs = () => {
+    expressionConsumers = inherited ? [...inherited.expressions]
+      : (result.cAst.body ?? []).map(node => hasPriorHistory ? null
+        : readStackReturnHistoryConsumer(node?.semantic, result.ir)
+          || readStackPhiHistoryConsumer(node?.semantic, result.ir)
+          || readLegacyStackHistoryConsumer(node?.semantic, result.ir) || readExpressionHistoryConsumer(node?.semantic, result.ir));
+    storeSpellings = (result.cAst.body ?? []).map(node => hasPriorHistory ? null : readStoreSpellingProducer(node, result.ir));
+    controlSources = expressionConsumers.map(consumer => consumer
+      ? controlConsumerSources.get(consumer) || readInitialControlConsumer(consumer) : null);
+    conditionBindings = inherited ? [...inherited.conditionConsumers]
+      : (result.semanticAst.conditions ?? []).map(condition => hasPriorHistory ? null : readExpressionHistoryConsumer(condition, result.ir));
+  };
+  if (canBatchReadSections) {
+    const readBatch = createValidationBatch();
+    readBatch.run(collectReadInputs);
+    if (readBatch.settle() !== 0) return original;
+  } else {
+    collectReadInputs();
+  }
   const conditionConsumers = new Map();
   for (const [index, condition] of (result.semanticAst.conditions ?? []).entries()) {
     if (condition.row == null) continue;
@@ -1193,99 +1208,122 @@ function applyPhase8ProjectionCore(result, analysis, opts = {}) {
   if (dceRecords.length && !currentDce()) return original;
   if (proofRequested && (opts.shouldAbort?.() || !isProducerProjection(original) || proved && !readProvedRewrites(analysis,proofContext))) return original;
   const printed = printProgram(result.cAst, { columnWidth:opts.columnWidth || opts.prettyColumnWidth || 88 });
-  const lines = (result.cAst.body || []).map((node, index) => {
-    // HEX-C4-03: a rendered line is produced by its own node location AND by
-    // the rewritten semantic expression that now renders into it. The merged
-    // expression source carries the union of every consumed origin across the
-    // rewrite chain, which is exactly what reverse navigation must reach.
-    // A spelling-preserving projection rewrites nothing, so it also keeps the
-    // producer's statement attribution; consumed dataflow origins stay in the
-    // bound history records.
-    const expressionSource = !(renderOnly && regionPlan == null) && node?.semantic?.expression
-      ? sourceOf(node.semantic.expression.source)
-      : null;
-    const conditionSource = (() => {
-      if (renderOnly) return null;
-      const rows = sourceOf(node.source).rows.map(Number);
-      const candidates = [...new Set(rows.map((row) => conditions.get(row)).filter(Boolean))];
-      return candidates.length === 1 ? sourceOf(candidates[0].source) : null;
-    })();
-    const sources = [node?.source, expressionSource, conditionSource].filter(Boolean);
-    const source = sources.length === 1 ? sources[0] : mergeSource(...sources);
-    const line = {
-      kind:node.kind,
-      indent:node.indent,
-      text:node.text,
-      row:source.rows?.[0] ?? null,
-      addr:source.addresses?.[0] ?? null,
-      note:null,
-      source,
-      ...(typeof node.block === 'number' ? { block: node.block } : {}),
-    };
-    const consumers = [expressionConsumers[index], renderedConditions.get(node)].filter(Boolean);
-    if (consumers.length) {
-      registerNodeExpressionHistory(node, line, result.ir, consumers,
-        consumers.flatMap(consumer => consumer.records), opts.shouldAbort);
+  let lines;
+  let retainedRecords;
+  let pendingHistory;
+  let adoptedCse;
+  let requiresCompleteHistory;
+  let withLines;
+  let resolvedIdentity;
+  let renderProvenance;
+  let cancelled;
+  let stillCurrent;
+  let finalizeAborted = false;
+  const runFinalize = () => {
+    lines = (result.cAst.body || []).map((node, index) => {
+      // HEX-C4-03: a rendered line is produced by its own node location AND by
+      // the rewritten semantic expression that now renders into it. The merged
+      // expression source carries the union of every consumed origin across the
+      // rewrite chain, which is exactly what reverse navigation must reach.
+      // A spelling-preserving projection rewrites nothing, so it also keeps the
+      // producer's statement attribution; consumed dataflow origins stay in the
+      // bound history records.
+      const expressionSource = !(renderOnly && regionPlan == null) && node?.semantic?.expression
+        ? sourceOf(node.semantic.expression.source)
+        : null;
+      const conditionSource = (() => {
+        if (renderOnly) return null;
+        const rows = sourceOf(node.source).rows.map(Number);
+        const candidates = [...new Set(rows.map((row) => conditions.get(row)).filter(Boolean))];
+        return candidates.length === 1 ? sourceOf(candidates[0].source) : null;
+      })();
+      const sources = [node?.source, expressionSource, conditionSource].filter(Boolean);
+      const source = sources.length === 1 ? sources[0] : mergeSource(...sources);
+      const line = {
+        kind:node.kind,
+        indent:node.indent,
+        text:node.text,
+        row:source.rows?.[0] ?? null,
+        addr:source.addresses?.[0] ?? null,
+        note:null,
+        source,
+        ...(typeof node.block === 'number' ? { block: node.block } : {}),
+      };
+      const consumers = [expressionConsumers[index], renderedConditions.get(node)].filter(Boolean);
+      if (consumers.length) {
+        registerNodeExpressionHistory(node, line, result.ir, consumers,
+          consumers.flatMap(consumer => consumer.records), opts.shouldAbort);
+      }
+      return line;
+    });
+    if (regionRemovalRecords.length && !currentBody()) { finalizeAborted = true; return; }
+    if (proofRequested && (opts.shouldAbort?.() || !isProducerProjection(original) || proved && !readProvedRewrites(analysis,proofContext))) { finalizeAborted = true; return; }
+    retainedRecords = Object.freeze([...(inherited?.records ?? []), ...records]);
+    for (const [expression,binding] of inherited?.proofExpressions ?? []) {
+      if (memo.get(expression) === expression) proofExpressions.set(expression,binding);
     }
-    return line;
-  });
-  if (regionRemovalRecords.length && !currentBody()) return original;
-  if (proofRequested && (opts.shouldAbort?.() || !isProducerProjection(original) || proved && !readProvedRewrites(analysis,proofContext))) return original;
-  const retainedRecords = Object.freeze([...(inherited?.records ?? []), ...records]);
-  for (const [expression,binding] of inherited?.proofExpressions ?? []) {
-    if (memo.get(expression) === expression) proofExpressions.set(expression,binding);
-  }
-  const pendingHistory = prepareProjectionHistory(result, expressionConsumers, conditionBindings,
-    retainedRecords, opts, historyReasons, proofExpressions,
-    inherited?.dataObserver || readProjectionDataObserver(original.cAst) || createProjectionIrObserver());
-  const adoptedCse = records.some(record => record.kind === 'proved-scalar-cse');
-  const requiresCompleteHistory = adoptedCse || dceRecords.length > 0 || conditionWrites > 0 || regionRemovalRecords.length > 0;
-  if (requiresCompleteHistory && (!pendingHistory || historyReasons.size)) return original;
-  const withLines = {
-    ...result,
-    lines,
-    pseudocode:printed.text,
-    // Only this producer's current line binding may carry consumed histories
-    // into the printed span. Raw/copied rewrite metadata is not a source edge.
-    sourceMap:printed.mapping.map((entry, index) => {
-      const history = readLineExpressionHistory(lines[index], result.ir);
-      return history ? { ...entry, source:mergeSource(entry.source,
-        ...history.map(record => record.originHistory?.before).filter(Boolean)) } : entry;
-    }),
-    metrics:refreshMetrics(result, result.semanticAst, printed, records),
-    phase8Projection:Object.freeze({
-      version:PHASE8_PROJECTION_VERSION,
-      transformCount:records.length,
-      transforms:Object.freeze(records),
-      inductionNames:Object.freeze(Object.fromEntries(names)),
-      history:Object.freeze({ completeness:historyReasons.size ? 'incomplete' : 'complete',
-        reasons:Object.freeze([...historyReasons]), transformCount:retainedRecords.length, transforms:retainedRecords }),
-    }),
+    pendingHistory = prepareProjectionHistory(result, expressionConsumers, conditionBindings,
+      retainedRecords, opts, historyReasons, proofExpressions,
+      inherited?.dataObserver || readProjectionDataObserver(original.cAst) || createProjectionIrObserver());
+    adoptedCse = records.some(record => record.kind === 'proved-scalar-cse');
+    requiresCompleteHistory = adoptedCse || dceRecords.length > 0 || conditionWrites > 0 || regionRemovalRecords.length > 0;
+    if (requiresCompleteHistory && (!pendingHistory || historyReasons.size)) { finalizeAborted = true; return; }
+    withLines = {
+      ...result,
+      lines,
+      pseudocode:printed.text,
+      // Only this producer's current line binding may carry consumed histories
+      // into the printed span. Raw/copied rewrite metadata is not a source edge.
+      sourceMap:printed.mapping.map((entry, index) => {
+        const history = readLineExpressionHistory(lines[index], result.ir);
+        return history ? { ...entry, source:mergeSource(entry.source,
+          ...history.map(record => record.originHistory?.before).filter(Boolean)) } : entry;
+      }),
+      metrics:refreshMetrics(result, result.semanticAst, printed, records),
+      phase8Projection:Object.freeze({
+        version:PHASE8_PROJECTION_VERSION,
+        transformCount:records.length,
+        transforms:Object.freeze(records),
+        inductionNames:Object.freeze(Object.fromEntries(names)),
+        history:Object.freeze({ completeness:historyReasons.size ? 'incomplete' : 'complete',
+          reasons:Object.freeze([...historyReasons]), transformCount:retainedRecords.length, transforms:retainedRecords }),
+      }),
+    };
+    // HEX-C4-03: bidirectional render provenance. Caller-supplied identity may
+    // only be used when it is a validated wrapper that exactly matches the
+    // canonical identity derived from the current Semantic IR. Stale/plain
+    // overrides fall back to the canonical result instead of minting snapshot
+    // authority for a different IR.
+    resolvedIdentity = boundAnalysisIdentity(
+      result,
+      analysis,
+      opts.analysisIdentity,
+      opts.analysisIdentityBinding,
+    );
+    renderProvenance = buildRenderProvenance({
+      result:withLines,
+      snapshotId:resolvedIdentity?.identity?.snapshotId ?? null,
+      budget:opts.renderProvenanceBudget,
+      shouldAbort:opts.shouldAbort,
+    });
+    if (requiresCompleteHistory && renderProvenance.completeness !== 'complete') { finalizeAborted = true; return; }
+    if (regionRemovalRecords.length && !currentBody()) { finalizeAborted = true; return; }
+    if (dceRecords.length && !currentDce()) { finalizeAborted = true; return; }
+    if (proofRequested && (opts.shouldAbort?.() || !isProducerProjection(original) || proved && !readProvedRewrites(analysis,proofContext))) { finalizeAborted = true; return; }
+    cancelled = opts.shouldAbort?.() === true;
+    stillCurrent = pendingHistory && pendingHistory.observation.matches()
+      && pendingHistory.consumers.every(consumer => consumer.isCurrent());
   };
-  // HEX-C4-03: bidirectional render provenance. Caller-supplied identity may
-  // only be used when it is a validated wrapper that exactly matches the
-  // canonical identity derived from the current Semantic IR. Stale/plain
-  // overrides fall back to the canonical result instead of minting snapshot
-  // authority for a different IR.
-  const resolvedIdentity = boundAnalysisIdentity(
-    result,
-    analysis,
-    opts.analysisIdentity,
-    opts.analysisIdentityBinding,
-  );
-  let renderProvenance = buildRenderProvenance({
-    result:withLines,
-    snapshotId:resolvedIdentity?.identity?.snapshotId ?? null,
-    budget:opts.renderProvenanceBudget,
-    shouldAbort:opts.shouldAbort,
-  });
-  if (requiresCompleteHistory && renderProvenance.completeness !== 'complete') return original;
-  if (regionRemovalRecords.length && !currentBody()) return original;
-  if (dceRecords.length && !currentDce()) return original;
-  if (proofRequested && (opts.shouldAbort?.() || !isProducerProjection(original) || proved && !readProvedRewrites(analysis,proofContext))) return original;
-  const cancelled = opts.shouldAbort?.() === true;
-  const stillCurrent = pendingHistory && pendingHistory.observation.matches()
-    && pendingHistory.consumers.every(consumer => consumer.isCurrent());
+  let finalizeStale = 0;
+  if (canBatchReadSections) {
+    const finalizeBatch = createValidationBatch();
+    finalizeBatch.run(runFinalize);
+    finalizeStale = finalizeBatch.settle();
+  } else {
+    runFinalize();
+  }
+  if (finalizeAborted) return original;
+  if (finalizeStale !== 0) stillCurrent = false;
   if (requiresCompleteHistory && (cancelled || !stillCurrent)) return original;
   if (cancelled) {
     if (proofRequested) return original;

@@ -1,6 +1,22 @@
 import { coarseTokens, compareFingerprints, fingerprintFunction, fingerprintFunctionFast } from '../fingerprint/index.js';
 import { maximumWeightCandidateMatchingBounded, solveCandidateMatching } from './bounded-matching.js';
-import { createMatchBudget } from './match-budget.js';
+import { createMatchBudget, isCurrentPrecomputedFingerprint } from './match-budget.js';
+
+function canonicalAddressKey(value) {
+  if (value == null) return '';
+  if (typeof value === 'bigint') return value.toString(10);
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value).toString(10) : String(value);
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const match = /^([+-]?)(0[xX][0-9a-fA-F]+|[0-9]+)$/.exec(trimmed);
+    if (match) {
+      const mag = BigInt(match[2]);
+      return (match[1] === '-' ? -mag : mag).toString(10);
+    }
+    return trimmed;
+  }
+  return String(value);
+}
 
 const MATCH_POSTPROCESSING_BUDGET_STOP = Symbol('match-postprocessing-budget-stop');
 
@@ -18,7 +34,7 @@ export class FunctionMatchIndex {
    */
   append(raw) {
     if (!this.complete) return false;
-    if (!this.budget.preprocess(raw, 'after fingerprint preprocessing')) { this.complete = false; return false; }
+    if (!this.budget.preprocess(raw, 'after fingerprint preprocessing', this.mode)) { this.complete = false; return false; }
     const fp = this.mode === 'full' ? fingerprintFunction(raw) : fingerprintFunctionFast(raw);
     this.budget.fingerprinted();
     const index = this.items.length;
@@ -37,12 +53,12 @@ export class FunctionMatchIndex {
       this.complete = false;
       return [];
     }
-    const fingerprinted = input?.schema === 'hex.function-fingerprint' || input?.schema === 'hex.function-fingerprint-fast';
+    const fingerprinted = isCurrentPrecomputedFingerprint(input, this.mode);
     // Raw query functions pay the same preprocessing gate as index builds:
     // the constructor's preprocess budgets must also bound public query
     // fingerprinting, or the standalone candidates() path bypasses them
     // entirely (#5021).
-    if (!fingerprinted && !this.budget.preprocess(input, 'before query fingerprint preprocessing')) {
+    if (!fingerprinted && !this.budget.preprocess(input, 'before query fingerprint preprocessing', this.mode)) {
       this.complete = false;
       return [];
     }
@@ -97,8 +113,8 @@ function getNeighborSet(cache, list, idx) {
     return null;
   }
   set = new Set();
-  if (callers) for (let k = 0; k < callers.length; k += 1) set.add(String(callers[k]));
-  if (callees) for (let k = 0; k < callees.length; k += 1) set.add(String(callees[k]));
+  if (callers) for (let k = 0; k < callers.length; k += 1) set.add(canonicalAddressKey(callers[k]));
+  if (callees) for (let k = 0; k < callees.length; k += 1) set.add(canonicalAddressKey(callees[k]));
   cache[idx] = set;
   return set;
 }
@@ -109,7 +125,7 @@ function neighborBonusFromSets(A, B, anchors) {
     const to = anchors.get(from);
     if (!to) continue;
     possible++;
-    if (B.has(String(to))) hits++;
+    if (B.has(canonicalAddressKey(to))) hits++;
   }
   return possible ? Math.min(0.08, 0.08 * hits / possible) : 0;
 }
@@ -161,7 +177,7 @@ export function matchFunctions(beforeFunctions = [], afterFunctions = [], option
   // Fingerprint the before side incrementally under the same aggregate budget.
   const before = [];
   for (const raw of beforeFunctions) {
-    if (!budget.preprocess(raw, 'before fingerprint preprocessing')) return incompletePreprocessing(index);
+    if (!budget.preprocess(raw, 'before fingerprint preprocessing', fastMode ? 'fast' : 'full')) return incompletePreprocessing(index);
     before.push(fastMode ? fingerprintFunctionFast(raw) : fingerprintFunction(raw));
     budget.fingerprinted();
     if (!budget.checkPreprocessWall('before fingerprint preprocessing')) return incompletePreprocessing(index);
@@ -226,8 +242,8 @@ export function matchFunctions(beforeFunctions = [], afterFunctions = [], option
     const reverseSecond = reverse ? (reverse[0]?.i !== i ? reverse[0] : reverse[1]) : null;
     const uniqueRight = !reverseSecond || top.baseConfidence - reverseSecond.baseConfidence > 0.06;
     if (uniqueRight) {
-      const fromKey = String(before[top.i].address);
-      const toKey = String(after[top.j].address);
+      const fromKey = canonicalAddressKey(before[top.i].address);
+      const toKey = canonicalAddressKey(after[top.j].address);
       if (!anchors.has(fromKey) && !anchoredAfter.has(toKey)) {
         anchors.set(fromKey, toKey);
         anchoredAfter.add(toKey);
@@ -256,7 +272,7 @@ export function matchFunctions(beforeFunctions = [], afterFunctions = [], option
     for (const [i, choices] of byBefore) {
       if ((++refineChecks & 63) === 0 && !budget.checkCandidateWall()) break;
       if (before[i].address == null) continue;
-      const fromKey = String(before[i].address);
+      const fromKey = canonicalAddressKey(before[i].address);
       if (anchors.has(fromKey)) continue;
       let top = null, secondConf = -Infinity;
       for (const c of choices) {
@@ -268,7 +284,7 @@ export function matchFunctions(beforeFunctions = [], afterFunctions = [], option
         }
       }
       if (!top || top.confidence < 0.82 || after[top.j].address == null) continue;
-      const toKey = String(after[top.j].address);
+      const toKey = canonicalAddressKey(after[top.j].address);
       if (anchoredAfter.has(toKey)) continue;
       if (secondConf > -Infinity && top.confidence - secondConf <= 0.06) continue;
       let reverseMaxOther = -Infinity;
@@ -435,8 +451,8 @@ export function matchFunctionsFast(beforeFunctions, afterFunctions, options = {}
 }
 
 export function recognitionMetrics(expectedPairs, result) {
-  const expected = new Set((expectedPairs || []).map(([a,b]) => `${a}>${b}`));
-  const predicted = new Set((result.matches || []).filter((m) => !m.ambiguous).map((m) => `${m.before.address}>${m.after.address}`));
+  const expected = new Set((expectedPairs || []).map(([a,b]) => `${canonicalAddressKey(a)}>${canonicalAddressKey(b)}`));
+  const predicted = new Set((result.matches || []).filter((m) => !m.ambiguous).map((m) => `${canonicalAddressKey(m.before.address)}>${canonicalAddressKey(m.after.address)}`));
   let tp = 0; for (const p of predicted) if (expected.has(p)) tp++;
   const fp = predicted.size - tp, fn = expected.size - tp;
   return {
@@ -451,13 +467,13 @@ export function recognitionMetrics(expectedPairs, result) {
 export function calibrationReport(expectedPairs, result, options = {}) {
   const rawBins = Math.floor(Number(options.bins));
   const bins = Number.isFinite(rawBins) && rawBins > 0 ? Math.max(2, Math.min(50, rawBins)) : 10;
-  const expected = new Set((expectedPairs || []).map(([a,b]) => `${a}>${b}`));
+  const expected = new Set((expectedPairs || []).map(([a,b]) => `${canonicalAddressKey(a)}>${canonicalAddressKey(b)}`));
   const buckets = Array.from({length:bins}, (_x,index) => ({ lower:index/bins, upper:(index+1)/bins, samples:0, correct:0, meanScore:0 }));
   for (const match of result.matches || []) {
     const score = Math.max(0, Math.min(1, Number(match.confidence) || 0));
     const index = Math.max(0, Math.min(bins - 1, Math.floor(score * bins))); const bucket=buckets[index];
     bucket.samples++; bucket.meanScore += score;
-    if (expected.has(`${match.before.address}>${match.after.address}`)) bucket.correct++;
+    if (expected.has(`${canonicalAddressKey(match.before.address)}>${canonicalAddressKey(match.after.address)}`)) bucket.correct++;
   }
   for (const bucket of buckets) {
     bucket.meanScore = bucket.samples ? bucket.meanScore / bucket.samples : null;

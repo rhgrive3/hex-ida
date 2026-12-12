@@ -92,8 +92,9 @@ export function sanitizeCTypeStrict(rawType, fallback = 'uintptr_t') {
 /**
  * Strict Fail-Closed C function prototype validator for `.h` emission.
  */
-export function sanitizeCFunctionSigStrict(rawSig, fnName, vaHex) {
-  const safeFallback = `void ${sanitizeCIdent(fnName, `sub_${vaHex.slice(2)}`)}(void)`;
+export function sanitizeCFunctionSigStrict(rawSig, fnName, vaHex = '0x0') {
+  const safeVaHex = formatHexVa(vaHex ?? '0x0');
+  const safeFallback = `void ${sanitizeCIdent(fnName, `sub_${safeVaHex.slice(2)}`)}(void)`;
   const s = String(rawSig ?? '').trim().replace(/;$/, '').trim();
   if (!s) return safeFallback;
   if (CTRL_AND_LINE_SEP_RE.test(s)) return safeFallback;
@@ -291,11 +292,34 @@ export function exportCHeader(model = {}, options = {}) {
     lines.push('');
   }
 
+  const formatCDeclarator = (typeStr, ident) => {
+    const fnPtrMatch = /^(.+?)\(\s*\*\s*\)\s*(\(.*\))$/.exec(typeStr);
+    if (fnPtrMatch) return `${fnPtrMatch[1]}(*${ident})${fnPtrMatch[2]}`;
+    const arrMatch = /^(.+?)\s*((?:\[[^\]]*\])+)$/.exec(typeStr);
+    if (arrMatch) return `${arrMatch[1].trim()} ${ident}${arrMatch[2]}`;
+    return `${typeStr} ${ident}`;
+  };
+  const naturalAlignOf = (typeStr, fallbackSize) => {
+    if (/\*/.test(typeStr)) return 8;
+    const base = typeStr.replace(/\[[^\]]*\]/g, '').trim();
+    if (/\b(?:uint64_t|int64_t|double|uintptr_t|intptr_t|size_t|ssize_t|long)\b/.test(base)) return 8;
+    if (/\b(?:uint16_t|int16_t|short)\b/.test(base)) return 2;
+    if (/\b(?:uint8_t|int8_t|char|bool|_Bool)\b/.test(base)) return 1;
+    if (/\b(?:uint32_t|int32_t|float|int|unsigned)\b/.test(base)) return 4;
+    return Math.min(8, Math.max(1, fallbackSize));
+  };
+
   // Struct / Union definitions
   for (const st of sortedStructs) {
     const kw = st.kind === 'union' ? 'union' : 'struct';
     const members = Array.isArray(st.members)
-      ? [...st.members].filter((m) => m && typeof m === 'object').sort((a, b) => toSafeOffsetNumber(a.offset) - toSafeOffsetNumber(b.offset))
+      ? [...st.members].filter((m) => m && typeof m === 'object').sort((a, b) => {
+        const diff = toSafeOffsetNumber(a.offset) - toSafeOffsetNumber(b.offset);
+        if (diff !== 0) return diff;
+        const aLsb = Number.isSafeInteger(a.bfLsb) ? a.bfLsb : 0;
+        const bLsb = Number.isSafeInteger(b.bfLsb) ? b.bfLsb : 0;
+        return aLsb - bLsb;
+      })
       : [];
     const negMembers = members.filter((m) => toSafeOffsetNumber(m.offset) < 0);
     const posMembers = members.filter((m) => toSafeOffsetNumber(m.offset) >= 0);
@@ -308,9 +332,18 @@ export function exportCHeader(model = {}, options = {}) {
       lines.push(' */');
     }
 
-    lines.push(`${kw} ${st._cleanName} {`);
+    const needsPacked = kw === 'struct' && posMembers.some((m) => {
+      const off = toSafeOffsetNumber(m.offset, 0);
+      if (!Number.isSafeInteger(off) || off <= 0) return false;
+      const mType = sanitizeCTypeStrict(m.type, 'uint32_t');
+      const mSize = Number.isSafeInteger(m.size) && m.size > 0 ? m.size : 4;
+      const align = naturalAlignOf(mType, mSize);
+      return align > 1 && (off % align) !== 0;
+    });
+    lines.push(needsPacked ? `${kw} __attribute__((packed)) ${st._cleanName} {` : `${kw} ${st._cleanName} {`);
     let cursor = 0;
     let padIdx = 0;
+    let bitfieldGroupOff = null;
     for (const m of posMembers) {
       const rawOff = toSafeOffsetNumber(m.offset, cursor);
       const off = Number.isSafeInteger(rawOff) ? rawOff : cursor;
@@ -323,15 +356,28 @@ export function exportCHeader(model = {}, options = {}) {
       }
       const mType = sanitizeCTypeStrict(m.type, 'uint32_t');
       const mName = sanitizeCIdent(m.name, `field_0x${off.toString(16)}`);
-      if (Number.isSafeInteger(m.bfWidth) && m.bfWidth > 0 && m.bfWidth <= 64) {
-        lines.push(`  ${mType} ${mName} : ${m.bfWidth}; /* +0x${off.toString(16)} bit ${Number.isSafeInteger(m.bfLsb) ? m.bfLsb : 0} */`);
+      const isBitfield = Number.isSafeInteger(m.bfWidth) && m.bfWidth > 0 && m.bfWidth <= 64;
+      const decl = isBitfield
+        ? `${mType} ${mName} : ${m.bfWidth}`
+        : formatCDeclarator(mType, mName);
+      const sameBitfieldUnit = isBitfield && bitfieldGroupOff === off;
+      if (kw === 'struct' && off < cursor && !sameBitfieldUnit) {
+        lines.push(`  /* overlapping member at +0x${off.toString(16)}: ${decl}; */`);
+        if (off + mSize > cursor) {
+          const tail = (off + mSize) - cursor;
+          lines.push(`  uint8_t _pad_0x${cursor.toString(16)}[${tail}]; /* +0x${cursor.toString(16)} */`);
+          padIdx += 1;
+          cursor = off + mSize;
+        }
+        bitfieldGroupOff = null;
+      } else if (isBitfield) {
+        lines.push(`  ${decl}; /* +0x${off.toString(16)} bit ${Number.isSafeInteger(m.bfLsb) ? m.bfLsb : 0} */`);
+        if (kw === 'struct') cursor = Math.max(cursor, off + mSize);
+        bitfieldGroupOff = off;
       } else {
-        const arrMatch = /^(.+?)\s*((?:\[[^\]]*\])+)$/.exec(mType);
-        const decl = arrMatch ? `${arrMatch[1].trim()} ${mName}${arrMatch[2]}` : `${mType} ${mName}`;
         lines.push(`  ${decl}; /* +0x${off.toString(16)} */`);
-      }
-      if (kw === 'struct') {
-        cursor = Math.max(cursor, off + mSize);
+        if (kw === 'struct') cursor = Math.max(cursor, off + mSize);
+        bitfieldGroupOff = null;
       }
     }
     if (kw === 'struct' && Number.isSafeInteger(st.size) && st.size > cursor) {
@@ -352,7 +398,7 @@ export function exportCHeader(model = {}, options = {}) {
     for (const g of globals) {
       const gType = sanitizeCTypeStrict(g?.type, 'uintptr_t');
       const gName = sanitizeCIdent(g?.name, `g_${formatHexVa(g?.va).slice(2)}`);
-      lines.push(`extern ${gType} ${gName}; /* VA: ${formatHexVa(g?.va)} */`);
+      lines.push(`extern ${formatCDeclarator(gType, gName)}; /* VA: ${formatHexVa(g?.va)} */`);
     }
     lines.push('');
   }
@@ -987,6 +1033,9 @@ export function importHexDbDeltaBundle(input) {
       version: HEXDB_DELTA_VERSION,
       binarySha256: sha256,
       binaryName,
+      architecture,
+      arch: architecture,
+      updatedAt: typeof d.updatedAt === 'string' || Number.isFinite(d.updatedAt) ? d.updatedAt : null,
       fingerprint: { sha256: sha256 || null, name: binaryName || null, architecture },
       resume: d.resume && typeof d.resume === 'object' ? deepCloneSafe(d.resume) : {},
       renames: namesObj,
@@ -1049,7 +1098,7 @@ export function exportFridaSnippet(fn = {}, model = {}) {
     `// Frida hook for ${fnComment} (arch: ${archComment})`,
     `const base = Module.findBaseAddress(${moduleName});`,
     'if (!base) throw new Error("Module not loaded");',
-    `Interceptor.attach(base.add(0x${rva.toString(16)}), {`,
+    `Interceptor.attach(base.add(${rva > BigInt(Number.MAX_SAFE_INTEGER) ? `ptr("0x${rva.toString(16)}")` : `0x${rva.toString(16)}`}), {`,
     '  onEnter(args) {',
     `    console.log("[enter]", ${fnJsonLit});`,
     ...argLines,

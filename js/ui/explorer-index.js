@@ -27,8 +27,10 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   if (!app?.analysisQueries) return [];
   const q = String(query || '').trim().toLowerCase();
   if (signal?.aborted) throw abortError();
-  const addressMatch = /^sub_?([0-9a-f]+)$/i.exec(q);
-  const filter = addressMatch ? { address:BigInt('0x' + addressMatch[1]) } : (q ? { text:q } : {});
+  const addressMatch = /^(?:0x([0-9a-f]+)|sub_(?=[0-9a-f]*[0-9])([0-9a-f]+))$/i.exec(q);
+  const matchedHex = addressMatch ? (addressMatch[1] || addressMatch[2]) : null;
+  const filter = matchedHex ? { address:BigInt('0x' + matchedHex) } : (q ? { text:q } : {});
+  const ambiguousLabel = !matchedHex && /^sub_[a-f]+$/i.test(q) ? BigInt('0x' + q.slice(4)) : null;
   let result;
   // Lazy function discovery can advance the canonical identity during the
   // first query. Re-snapshot once; never display or accept the stale result.
@@ -37,7 +39,22 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
     const snapshot = await app.analysisQueries.snapshot({ signal });
     if (signal?.aborted) throw abortError();
     try {
-      result = await app.analysisQueries.functions(snapshot, filter, { offset, limit }, { signal });
+      let resolvedFilter = filter;
+      if (ambiguousLabel !== null) {
+        const exact = { text:q, exactName:true };
+        const first = await app.analysisQueries.functions(snapshot, exact, { offset:0, limit:1 }, { signal });
+        if (signal?.aborted) throw abortError();
+        if ((first?.value || []).some(row => String(row.name || '').toLowerCase() === q)) {
+          resolvedFilter = exact;
+        } else {
+          const byAddress = await app.analysisQueries.functions(snapshot, { address:ambiguousLabel }, { offset:0, limit:1 }, { signal });
+          if (signal?.aborted) throw abortError();
+          if (byAddress?.value?.length) resolvedFilter = { address:ambiguousLabel };
+        }
+      }
+      // Resolve the query before applying the requested page; the canonical
+      // adapter produces matching page metadata, including off-end pages.
+      result = await app.analysisQueries.functions(snapshot, resolvedFilter, { offset, limit }, { signal });
       if (signal?.aborted) throw abortError();
       break;
     } catch (error) {
@@ -69,42 +86,67 @@ function sizeNumOf(size) {
   return Number.isFinite(n) && n >= 0 ? n : -1;
 }
 
+function toBigAddr(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^[+-]?(?:0[xX][0-9a-fA-F]+|\d+)$/.test(trimmed)) return null;
+    const neg = trimmed.startsWith('-');
+    const body = neg || trimmed.startsWith('+') ? trimmed.slice(1) : trimmed;
+    const mag = BigInt(body);
+    return neg ? -mag : mag;
+  }
+  return null;
+}
+
+function isAddrList(value) {
+  return Array.isArray(value) || ArrayBuffer.isView(value);
+}
+
 async function getFunctionSearchIndex(symbols, signal) {
   const gen = symbols.gen ?? 0;
   const cached = functionSearchCache.get(symbols);
   if (cached && cached.gen === gen) return cached.entries;
 
-  const funcs = symbols.funcs;
+  const funcs = isAddrList(symbols.funcs) ? symbols.funcs : [];
   const n = funcs.length;
-  const addrs = symbols.addrs || [];
-  const symNames = symbols.names || [];
+  const addrs = isAddrList(symbols.addrs) ? symbols.addrs : [];
+  const symNames = Array.isArray(symbols.names) ? symbols.names : [];
   const m = addrs.length;
   const renames = symbols.renames instanceof Map ? symbols.renames : null;
   const hasRenames = Boolean(renames && renames.size > 0);
   const renameByBig = hasRenames ? normalizeAddrMap(renames) : null;
   const hasFnEnd = typeof symbols._functionEnd === 'function';
-  const funcEnds = symbols.funcEnds || null;
+  const funcEnds = isAddrList(symbols.funcEnds) ? symbols.funcEnds : null;
 
-  const entries = new Array(n);
+  const entries = [];
   let symIdx = 0;
   for (let i = 0; i < n; i++) {
     if ((i & (YIELD_EVERY - 1)) === 0 && i > 0) {
       await yieldControl(signal);
       if ((symbols.gen ?? 0) !== gen) return getFunctionSearchIndex(symbols, signal);
     }
-    const addr = typeof funcs[i] === 'bigint' ? funcs[i] : BigInt(funcs[i]);
+    const addr = toBigAddr(funcs[i]);
+    if (addr == null) continue;
     const hexLower = addr.toString(16);
     let name = renameByBig ? (renameByBig.get(addr) || null) : null;
-    while (symIdx < m && addrs[symIdx] < addr) symIdx++;
-    if (!name && symIdx < m && addrs[symIdx] === addr) {
-      name = symNames[symIdx] || null;
+    while (symIdx < m) {
+      const symAddr = toBigAddr(addrs[symIdx]);
+      if (symAddr == null || symAddr < addr) { symIdx++; continue; }
+      break;
+    }
+    if (!name && symIdx < m) {
+      const symAddr = toBigAddr(addrs[symIdx]);
+      if (symAddr === addr) name = symNames[symIdx] || null;
     }
     if (!name) name = `sub_${hexLower.toUpperCase()}`;
     let end = null;
     if (hasFnEnd) {
-      end = symbols._functionEnd(i);
-    } else if (funcEnds && i < funcEnds.length && funcEnds[i] != null && funcEnds[i] > addr) {
-      end = funcEnds[i];
+      end = toBigAddr(symbols._functionEnd(i));
+    } else if (funcEnds && i < funcEnds.length) {
+      const candidateEnd = toBigAddr(funcEnds[i]);
+      if (candidateEnd != null && candidateEnd > addr) end = candidateEnd;
     }
     const size = end != null && end > addr ? end - addr : null;
     let demangledLower = '';
@@ -114,7 +156,7 @@ async function getFunctionSearchIndex(symbols, signal) {
         if (dm && dm !== name) demangledLower = String(dm).toLowerCase();
       } catch {}
     }
-    entries[i] = {
+    entries.push({
       addr,
       name,
       nameLower: name.toLowerCase(),
@@ -122,7 +164,7 @@ async function getFunctionSearchIndex(symbols, signal) {
       hexLower,
       size,
       sizeNum: sizeNumOf(size),
-    };
+    });
   }
   functionSearchCache.set(symbols, { gen, entries });
   return entries;
@@ -214,7 +256,10 @@ export async function queryFunctionsFast(
 ) {
   if (signal?.aborted) throw abortError();
   const q = String(query || '').trim().toLowerCase();
-  const hexQuery = q.startsWith('0x') ? (q.slice(2) || null) : (q.startsWith('sub_') ? (q.slice(4) || null) : null);
+  const rawHexQuery = q.startsWith('0x') ? q.slice(2) : (q.startsWith('sub_') ? q.slice(4) : null);
+  const hexQuery = rawHexQuery && /^[0-9a-f]+$/i.test(rawHexQuery)
+    ? (rawHexQuery.replace(/^0+/, '') || '0')
+    : (rawHexQuery || null);
   const start = Math.max(0, Number.isSafeInteger(offset) ? offset : 0);
   const count = Math.max(0, Number.isSafeInteger(limit) ? limit : 120);
   const normFilter = normalizeAddrSet(filterSet);
@@ -224,7 +269,7 @@ export async function queryFunctionsFast(
   const normEdited = normalizeAddrSet(editedSet);
 
   const symbols = app?.symbols;
-  if (!symbols || !symbols.funcs) {
+  if (!symbols || !isAddrList(symbols.funcs)) {
     const needsPostProcess = Boolean(normFilter || normExclude || sort !== 'address' || q);
     const fetchOffset = needsPostProcess ? 0 : start;
     const fetchLimit = needsPostProcess ? Math.max(start + count, 2000) : count;

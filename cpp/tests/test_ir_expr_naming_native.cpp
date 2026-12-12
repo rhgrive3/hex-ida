@@ -265,6 +265,23 @@ static void test_magic_division_and_modulo() {
     CHECK(md_tbl[rem].matched && md_tbl[rem].is_modulo && md_tbl[rem].divisor == 10ULL);
   }
 
+  // A narrow source extension must survive the division rewrite: x=256
+  // gives 0, not 85. The original dividend is the low byte, not all W0.
+  const uint32_t narrow_widths[] = {8u, 16u};
+  for (const uint32_t narrow : narrow_widths) {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t xz = b.add(OP_ZEXT, 64u, x, kNoVal, kNoVal, narrow);
+    const uint32_t m = b.konst(0xAAAAAAABULL, 64u);
+    const uint32_t prod = b.add(OP_MUL, 64u, xz, m);
+    const uint32_t sh = b.konst(33ULL, 64u);
+    const uint32_t q = b.add(OP_LSR, 64u, prod, sh);
+    MagicDivMatch md{};
+    CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+    CHECK(md.matched && !md.is_signed && !md.is_modulo && md.width == 32u);
+    CHECK(md.dividend == xz && md.divisor == 3ULL);
+  }
+
   // 3b. Unsigned 32-bit add-fixup x / 7: M = 0x24924925, t = (x*M)>>32, q = (t + ((x - t) >> 1)) >> 2
   {
     IrBuilder b;
@@ -812,6 +829,228 @@ static void test_two_run_determinism() {
   CHECK(std::memcmp(&s1, &s2, sizeof(PipelineSnapshot)) == 0);
 }
 
+
+static void test_r2_f5_ir_expr_simplify_regressions() {
+  // 1) UMULH 64-bit: preserve narrow ZEXT ((x & 0xff) / 3) and SEXT ((u64)(i64)(i32)x / 3)
+  {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+    const uint32_t xz8 = b.add(OP_ZEXT, 64u, x, kNoVal, kNoVal, 8ULL);
+    const uint32_t m3 = b.konst(0xAAAAAAAAAAAAAAABULL, 64u);
+    const uint32_t hi = b.add(OP_MUL, 64u, xz8, m3);
+    b.insts[hi].subop = kMulSubopUmulh;
+    const uint32_t sh1 = b.konst(1ULL, 64u);
+    const uint32_t q = b.add(OP_LSR, 64u, hi, sh1);
+    MagicDivMatch md{};
+    CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+    CHECK(md.matched && md.width == 64u && md.divisor == 3ULL);
+    CHECK(md.dividend == xz8);
+  }
+  {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t xs = b.add(OP_SEXT, 64u, x, kNoVal, kNoVal, 32ULL);
+    const uint32_t m3 = b.konst(0xAAAAAAAAAAAAAAABULL, 64u);
+    const uint32_t hi = b.add(OP_MUL, 64u, xs, m3);
+    b.insts[hi].subop = kMulSubopUmulh;
+    const uint32_t sh1 = b.konst(1ULL, 64u);
+    const uint32_t q = b.add(OP_LSR, 64u, hi, sh1);
+    MagicDivMatch md{};
+    CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+    CHECK(md.matched && md.width == 64u && md.divisor == 3ULL);
+    CHECK(md.dividend == xs);
+  }
+
+  // 2) Exact Granlund-Montgomery verification: 0 false positives on UDIV32 & UDIV64
+  //    Test invalid magic constants that are off by +/-1 (including ones that pass
+  //    boundary/random sampling but fail at x2 = floor(Nmax/C)*C - 1).
+  {
+    uint32_t false_pos_u32 = 0u;
+    const uint32_t test_divs32[] = {3u, 5u, 7u, 9u, 10u, 11u, 13u, 19u, 27u, 37u, 100u, 255u, 1000u, 65537u, 0x10001u, 0xFFFFFu};
+    for (uint32_t d : test_divs32) {
+      // Find minimal valid shift >= 32 where magic = ceil(2^s / d) works or fails at boundary
+      for (uint32_t sh = 32u; sh <= 48u; ++sh) {
+        const unsigned __int128 pow2s = (static_cast<unsigned __int128>(1u) << sh);
+        const unsigned __int128 exact_m = (pow2s + d - 1u) / d;
+        if (exact_m > 0xFFFFFFFFFFFFFFFFULL) continue;
+        const uint64_t m_base = static_cast<uint64_t>(exact_m);
+        const int64_t deltas[] = {-2, -1, 0, 1, 2};
+        for (int64_t delta : deltas) {
+          if (delta < 0 && m_base < static_cast<uint64_t>(-delta)) continue;
+          const uint64_t m_cand = static_cast<uint64_t>(m_base + delta);
+          // Ground truth via exact critical points
+          const uint32_t x1 = 0xFFFFFFFFu;
+          const uint32_t q1 = x1 / d;
+          const uint32_t x2 = q1 * d - 1u;
+          const bool truth =
+              (m_cand <= 0x100000001ULL) &&
+              (static_cast<unsigned __int128>(m_cand) * d >= pow2s) &&
+              (((static_cast<uint64_t>(x1) * m_cand) >> sh) == q1) &&
+              (((static_cast<uint64_t>(x2) * m_cand) >> sh) == (q1 - 1u));
+          IrBuilder b;
+          const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+          const uint32_t xz = b.add(OP_ZEXT, 64u, x, kNoVal, kNoVal, 32ULL);
+          const uint32_t mc = b.konst(m_cand, 64u);
+          const uint32_t mul = b.add(OP_MUL, 64u, xz, mc);
+          const uint32_t shc = b.konst(sh, 64u);
+          const uint32_t q = b.add(OP_LSR, 32u, mul, shc);
+          MagicDivMatch md{};
+          const bool got = match_magic_div_mod(b.insts, b.count, q, &md) && md.matched && md.divisor == d;
+          if (got && !truth) ++false_pos_u32;
+        }
+      }
+    }
+    CHECK(false_pos_u32 == 0u);
+  }
+  {
+    uint32_t false_pos_u64 = 0u;
+    const uint64_t test_divs64[] = {3ULL, 5ULL, 7ULL, 10ULL, 13ULL, 19ULL, 37ULL, 100ULL, 1000003ULL, 0x100000003ULL};
+    for (uint64_t d : test_divs64) {
+      for (uint32_t post_sh = 0u; post_sh <= 20u; ++post_sh) {
+        const unsigned __int128 pow2s = (static_cast<unsigned __int128>(1u) << (64u + post_sh));
+        const unsigned __int128 exact_m = (pow2s + d - 1u) / d;
+        if (exact_m > 0xFFFFFFFFFFFFFFFFULL) continue;
+        const uint64_t m_base = static_cast<uint64_t>(exact_m);
+        const int64_t deltas[] = {-2, -1, 0, 1, 2};
+        for (int64_t delta : deltas) {
+          if (delta < 0 && m_base < static_cast<uint64_t>(-delta)) continue;
+          const uint64_t m_cand = static_cast<uint64_t>(m_base + delta);
+          const uint64_t x1 = 0xFFFFFFFFFFFFFFFFULL;
+          const uint64_t q1 = x1 / d;
+          const uint64_t x2 = q1 * d - 1ULL;
+          auto hi_sh = [&](uint64_t v) -> uint64_t {
+            return static_cast<uint64_t>((static_cast<unsigned __int128>(v) * m_cand) >> (64u + post_sh));
+          };
+          const bool truth = (hi_sh(d) == 1ULL) && (hi_sh(x1) == q1) && (hi_sh(x2) == q1 - 1ULL);
+          IrBuilder b;
+          const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+          const uint32_t mc = b.konst(m_cand, 64u);
+          const uint32_t mul = b.add(OP_MUL, 64u, x, mc);
+          b.insts[mul].subop = kMulSubopUmulh;
+          const uint32_t shc = b.konst(post_sh, 64u);
+          const uint32_t q = b.add(OP_LSR, 64u, mul, shc);
+          MagicDivMatch md{};
+          const bool got = match_magic_div_mod(b.insts, b.count, q, &md) && md.matched && md.divisor == d;
+          if (got && !truth) ++false_pos_u64;
+        }
+      }
+    }
+    CHECK(false_pos_u64 == 0u);
+  }
+
+  // 3) 8-bit and 16-bit constant shift mask (must mask with w-1 = 7 / 15, not 63)
+  {
+    IrBuilder b;
+    const uint32_t c1_8 = b.konst(1ULL, 8u);
+    const uint32_t c8_8 = b.konst(8ULL, 8u);
+    const uint32_t c9_8 = b.konst(9ULL, 8u);
+    const uint32_t c80_8 = b.konst(0x80ULL, 8u);
+    const uint32_t shl8 = b.add(OP_SHL, 8u, c1_8, c8_8);
+    const uint32_t shl9 = b.add(OP_SHL, 8u, c1_8, c9_8);
+    const uint32_t lsr8 = b.add(OP_LSR, 8u, c80_8, c8_8);
+    const uint32_t asr9 = b.add(OP_ASR, 8u, c80_8, c9_8);
+
+    const uint32_t c1_16 = b.konst(1ULL, 16u);
+    const uint32_t c16_16 = b.konst(16ULL, 16u);
+    const uint32_t c17_16 = b.konst(17ULL, 16u);
+    const uint32_t shl16 = b.add(OP_SHL, 16u, c1_16, c16_16);
+    const uint32_t shl17 = b.add(OP_SHL, 16u, c1_16, c17_16);
+
+    simplify_ir_expressions(b.insts, &b.count, 128u, nullptr, 0u, nullptr, nullptr, nullptr);
+    CHECK(b.insts[shl8].op == OP_CONST && b.insts[shl8].imm == 1ULL);
+    CHECK(b.insts[shl9].op == OP_CONST && b.insts[shl9].imm == 2ULL);
+    CHECK(b.insts[lsr8].op == OP_CONST && b.insts[lsr8].imm == 0x80ULL);
+    CHECK(b.insts[asr9].op == OP_CONST && b.insts[asr9].imm == 0xC0ULL);
+    CHECK(b.insts[shl16].op == OP_CONST && b.insts[shl16].imm == 1ULL);
+    CHECK(b.insts[shl17].op == OP_CONST && b.insts[shl17].imm == 2ULL);
+  }
+
+  // 4) 8-bit and 16-bit fold_to_operand preserves narrow zero-extension via OP_ZEXT
+  {
+    IrBuilder b;
+    const uint32_t x64 = b.param(reg_slot_gp(0u), 64u);
+    const uint32_t z8 = b.konst(0ULL, 8u);
+    const uint32_t z16 = b.konst(0ULL, 16u);
+    const uint32_t a8 = b.add(OP_ADD, 8u, x64, z8);
+    const uint32_t o16 = b.add(OP_OR, 16u, x64, z16);
+    simplify_ir_expressions(b.insts, &b.count, 128u, nullptr, 0u, nullptr, nullptr, nullptr);
+    CHECK(b.insts[a8].op == OP_ZEXT && b.insts[a8].imm == 8ULL && b.insts[a8].src0 == x64);
+    CHECK(b.insts[o16].op == OP_ZEXT && b.insts[o16].imm == 16ULL && b.insts[o16].src0 == x64);
+  }
+
+  // 5) SSA topological order invariant (def_idx < use_idx) for magic-div
+  {
+    IrBuilder b;
+    const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t xz = b.add(OP_ZEXT, 64u, x, kNoVal, kNoVal, 32ULL);
+    const uint32_t m3 = b.konst(0xAAAAAAABULL, 64u);
+    const uint32_t mul = b.add(OP_MUL, 64u, xz, m3);
+    const uint32_t sh33 = b.konst(33ULL, 64u);
+    const uint32_t q = b.add(OP_LSR, 64u, mul, sh33);
+    ExprSimplifyStats stats{};
+    simplify_ir_expressions(b.insts, &b.count, 128u, nullptr, 0u, nullptr, nullptr, &stats);
+    CHECK(stats.magic_div_recoveries == 1u);
+    CHECK(b.insts[q].op == OP_UDIV && b.insts[q].src1 < q);
+    CHECK(b.insts[b.insts[q].src1].op == OP_CONST && b.insts[b.insts[q].src1].imm == 3ULL);
+    for (uint32_t i = 0u; i < b.count; ++i) {
+      if (b.insts[i].dead) continue;
+      if (b.insts[i].src0 != kNoVal) CHECK(b.insts[i].src0 < i);
+      if (b.insts[i].src1 != kNoVal) CHECK(b.insts[i].src1 < i);
+      if (b.insts[i].src2 != kNoVal) CHECK(b.insts[i].src2 < i);
+    }
+  }
+
+  // 6) R4 regression: cache_find_const hit must protect reused OP_CONST in use_bits
+  //    so a subsequent magic-div cannot overwrite an earlier OP_UDIV's divisor in place.
+  {
+    IrBuilder b;
+    const uint32_t x0 = b.param(reg_slot_gp(0u), 32u);
+    const uint32_t x1 = b.param(reg_slot_gp(1u), 32u);
+    const uint32_t x2 = b.param(reg_slot_gp(2u), 32u);
+    // Shared constant 33 (width=32), initially used only by magic-div 2's shift
+    const uint32_t c33 = b.konst(33ULL, 32u);
+
+    // Magic-div 0: x0 / 5 (shift=34) -> triggers ensure_use_bits() while use_bits[c33] == 1
+    const uint32_t m5 = b.konst(0xCCCCCCCDULL, 64u);
+    const uint32_t sh34 = b.konst(34ULL, 64u);
+    const uint32_t mul0 = b.add(OP_MUL, 64u, x0, m5);
+    const uint32_t q0 = b.add(OP_LSR, 64u, mul0, sh34);
+
+    // Magic-div 1: x1 / 33 (shift=37) -> cache_find_const reuses c33 as divisor!
+    const uint64_t magic33 = ((1ULL << 37) + 32ULL) / 33ULL;
+    const uint32_t m33 = b.konst(magic33, 64u);
+    const uint32_t sh37 = b.konst(37ULL, 64u);
+    const uint32_t mul1 = b.add(OP_MUL, 64u, x1, m33);
+    const uint32_t q1 = b.add(OP_LSR, 64u, mul1, sh37);
+
+    // Magic-div 2: x2 / 3 (shift=c33); mul2 has an extra user so cands inspects src1=c33
+    const uint32_t m3 = b.konst(0xAAAAAAABULL, 64u);
+    const uint32_t mul2 = b.add(OP_MUL, 64u, x2, m3);
+    const uint32_t q2 = b.add(OP_LSR, 64u, mul2, c33);
+    (void)b.add(OP_ADD, 64u, mul2, x2);
+
+    ExprSimplifyConfig cfg{};
+    cfg.enable_magic_div = true;
+    cfg.enable_mba = false;
+    cfg.enable_algebraic = false;
+    cfg.enable_nzcv_fold = false;
+    cfg.enable_ptr_analysis = false;
+    cfg.max_iterations = 1u;
+    simplify_ir_expressions(b.insts, &b.count, 128u, nullptr, 0u, &cfg, nullptr, nullptr);
+
+    CHECK(b.insts[q0].op == OP_UDIV);
+    CHECK(b.insts[b.insts[q0].src1].imm == 5ULL);
+    CHECK(b.insts[q1].op == OP_UDIV);
+    CHECK(b.insts[q1].src1 == c33);
+    CHECK(b.insts[c33].op == OP_CONST && b.insts[c33].imm == 33ULL);
+    // q2 must NOT corrupt c33 to 3 (it either leaves q2 as LSR or uses a separate slot)
+    if (b.insts[q2].op == OP_UDIV) {
+      CHECK(b.insts[q2].src1 != c33);
+      CHECK(b.insts[b.insts[q2].src1].imm == 3ULL);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -822,6 +1061,433 @@ int main() {
   test_ida_naming_user_ctx_til_and_collisions();
   test_objc_and_swift_lowering();
   test_two_run_determinism();
+  test_r2_f5_ir_expr_simplify_regressions();
+
+  // R8 regression: Case C (verify_udiv32_add_fixup) & Case B2 (verify_sdiv64_smulh) caller guards
+  {
+    // A1: Case C must reject nonzero high-32 magic (no silent truncation)
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+      const uint32_t xz = b.add(OP_ZEXT, 64u, x, kNoVal, kNoVal, 32ULL);
+      const uint32_t m = b.konst(0x124924925ULL, 64u);
+      const uint32_t prod = b.add(OP_MUL, 64u, xz, m);
+      const uint32_t sh32 = b.konst(32ULL, 64u);
+      const uint32_t t = b.add(OP_LSR, 64u, prod, sh32);
+      const uint32_t diff = b.add(OP_SUB, 32u, x, t);
+      const uint32_t sh1 = b.konst(1ULL, 32u);
+      const uint32_t half = b.add(OP_LSR, 32u, diff, sh1);
+      const uint32_t sum = b.add(OP_ADD, 32u, t, half);
+      const uint32_t sh2 = b.konst(2ULL, 32u);
+      const uint32_t q = b.add(OP_LSR, 32u, sum, sh2);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // A2: Case C must reject OP_SEXT(x_32)
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+      const uint32_t xs = b.add(OP_SEXT, 64u, x, kNoVal, kNoVal, 32ULL);
+      const uint32_t m = b.konst(0x24924925ULL, 64u);
+      const uint32_t prod = b.add(OP_MUL, 64u, xs, m);
+      const uint32_t sh32 = b.konst(32ULL, 64u);
+      const uint32_t t = b.add(OP_LSR, 64u, prod, sh32);
+      const uint32_t diff = b.add(OP_SUB, 32u, x, t);
+      const uint32_t sh1 = b.konst(1ULL, 32u);
+      const uint32_t half = b.add(OP_LSR, 32u, diff, sh1);
+      const uint32_t sum = b.add(OP_ADD, 32u, t, half);
+      const uint32_t sh2 = b.konst(2ULL, 32u);
+      const uint32_t q = b.add(OP_LSR, 32u, sum, sh2);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // A3: Case C must reject 64-bit x/ops
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t m = b.konst(0x24924925ULL, 64u);
+      const uint32_t prod = b.add(OP_MUL, 64u, x, m);
+      const uint32_t sh32 = b.konst(32ULL, 64u);
+      const uint32_t t = b.add(OP_LSR, 64u, prod, sh32);
+      const uint32_t diff = b.add(OP_SUB, 64u, x, t);
+      const uint32_t sh1 = b.konst(1ULL, 64u);
+      const uint32_t half = b.add(OP_LSR, 64u, diff, sh1);
+      const uint32_t sum = b.add(OP_ADD, 64u, t, half);
+      const uint32_t sh2 = b.konst(2ULL, 64u);
+      const uint32_t q = b.add(OP_LSR, 64u, sum, sh2);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // A4: Case B2 must reject OP_LSR(SMULH(x, M), s)
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t m = b.konst(0x6666666666666667ULL, 64u);
+      const uint32_t hi = b.add(OP_MUL, 64u, x, m, kNoVal, 0ULL, kMulSubopSmulh);
+      const uint32_t sh2 = b.konst(2ULL, 64u);
+      const uint32_t lsr = b.add(OP_LSR, 64u, hi, sh2);
+      const uint32_t sh63 = b.konst(63ULL, 64u);
+      const uint32_t sgn = b.add(OP_LSR, 64u, x, sh63);
+      const uint32_t q = b.add(OP_ADD, 64u, lsr, sgn);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // A5: Case B2 must reject shift-before-add when add_x_fixup is true
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t m = b.konst(0x924924924924924AULL, 64u);
+      const uint32_t hi = b.add(OP_MUL, 64u, x, m, kNoVal, 0ULL, kMulSubopSmulh);
+      const uint32_t sh1 = b.konst(1ULL, 64u);
+      const uint32_t pre = b.add(OP_ASR, 64u, hi, sh1);
+      const uint32_t sum = b.add(OP_ADD, 64u, pre, x);
+      const uint32_t post = b.add(OP_ASR, 64u, sum, sh1);
+      const uint32_t sh63 = b.konst(63ULL, 64u);
+      const uint32_t sgn = b.add(OP_LSR, 64u, x, sh63);
+      const uint32_t q = b.add(OP_ADD, 64u, post, sgn);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // A6: Case B2 must preserve OP_SEXT(x32, 32) on 64-bit SDIV dividend
+    {
+      IrBuilder b;
+      const uint32_t x32 = b.param(reg_slot_gp(0u), 32u);
+      const uint32_t xs = b.add(OP_SEXT, 64u, x32, kNoVal, kNoVal, 32ULL);
+      const uint32_t m = b.konst(0x6666666666666667ULL, 64u);
+      const uint32_t hi = b.add(OP_MUL, 64u, xs, m, kNoVal, 0ULL, kMulSubopSmulh);
+      const uint32_t sh2 = b.konst(2ULL, 64u);
+      const uint32_t asr = b.add(OP_ASR, 64u, hi, sh2);
+      const uint32_t sh63 = b.konst(63ULL, 64u);
+      const uint32_t sgn = b.add(OP_LSR, 64u, xs, sh63);
+      const uint32_t q = b.add(OP_ADD, 64u, asr, sgn);
+      MagicDivMatch md{};
+      CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+      CHECK(md.matched && md.is_signed && md.width == 64u && md.divisor == 10ULL);
+      CHECK(md.dividend == xs);
+    }
+    // Positive check: valid Case B2 add-x fixup (C=7, post_shift=2, zero pre-add shift) still matches
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t m = b.konst(0x924924924924924AULL, 64u);
+      const uint32_t hi = b.add(OP_MUL, 64u, x, m, kNoVal, 0ULL, kMulSubopSmulh);
+      const uint32_t sum = b.add(OP_ADD, 64u, hi, x);
+      const uint32_t sh2 = b.konst(2ULL, 64u);
+      const uint32_t post = b.add(OP_ASR, 64u, sum, sh2);
+      const uint32_t sh63 = b.konst(63ULL, 64u);
+      const uint32_t sgn = b.add(OP_LSR, 64u, x, sh63);
+      const uint32_t q = b.add(OP_ADD, 64u, post, sgn);
+      MagicDivMatch md{};
+      CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+      CHECK(md.matched && md.is_signed && md.width == 64u && md.divisor == 7ULL && md.dividend == x);
+    }
+  }
+
+  // 28. Round 9 magic-div regressions (CE1, CE2, CE3A, CE3B, CE4 + positive/inner-SMULH checks)
+  {
+    // CE1: Case C must reject 32-bit OP_MUL / OP_LSR(32)
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+      const uint32_t m = b.konst(0x24924925ULL, 32u);
+      const uint32_t prod = b.add(OP_MUL, 32u, x, m);
+      const uint32_t sh32 = b.konst(32ULL, 32u);
+      const uint32_t t = b.add(OP_LSR, 32u, prod, sh32);
+      const uint32_t diff = b.add(OP_SUB, 32u, x, t);
+      const uint32_t sh1 = b.konst(1ULL, 32u);
+      const uint32_t half = b.add(OP_LSR, 32u, diff, sh1);
+      const uint32_t sum = b.add(OP_ADD, 32u, t, half);
+      const uint32_t sh2 = b.konst(2ULL, 32u);
+      const uint32_t q = b.add(OP_LSR, 32u, sum, sh2);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // CE1b: Case C must also reject 64-bit OP_MUL feeding 32-bit OP_LSR(32)
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+      const uint32_t xz = b.add(OP_ZEXT, 64u, x, kNoVal, kNoVal, 32ULL);
+      const uint32_t m = b.konst(0x24924925ULL, 64u);
+      const uint32_t prod = b.add(OP_MUL, 64u, xz, m);
+      const uint32_t sh32 = b.konst(32ULL, 32u);
+      const uint32_t t = b.add(OP_LSR, 32u, prod, sh32);
+      const uint32_t diff = b.add(OP_SUB, 32u, x, t);
+      const uint32_t sh1 = b.konst(1ULL, 32u);
+      const uint32_t half = b.add(OP_LSR, 32u, diff, sh1);
+      const uint32_t sum = b.add(OP_ADD, 32u, t, half);
+      const uint32_t sh2 = b.konst(2ULL, 32u);
+      const uint32_t q = b.add(OP_LSR, 32u, sum, sh2);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // CE2: Case C must reject narrow OP_ZEXT(x, 8) mixed with unmasked base_x in SUB(x, t)
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+      const uint32_t zx8 = b.add(OP_ZEXT, 64u, x, kNoVal, kNoVal, 8ULL);
+      const uint32_t m = b.konst(0x24924925ULL, 64u);
+      const uint32_t prod = b.add(OP_MUL, 64u, zx8, m);
+      const uint32_t sh32 = b.konst(32ULL, 64u);
+      const uint32_t t = b.add(OP_LSR, 64u, prod, sh32);
+      const uint32_t diff = b.add(OP_SUB, 32u, x, t);
+      const uint32_t sh1 = b.konst(1ULL, 32u);
+      const uint32_t half = b.add(OP_LSR, 32u, diff, sh1);
+      const uint32_t sum = b.add(OP_ADD, 32u, t, half);
+      const uint32_t sh2 = b.konst(2ULL, 32u);
+      const uint32_t q = b.add(OP_LSR, 32u, sum, sh2);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // Positive check for CE2: Case C with consistent zx8 in both MUL and SUB still matches
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+      const uint32_t zx8 = b.add(OP_ZEXT, 64u, x, kNoVal, kNoVal, 8ULL);
+      const uint32_t m = b.konst(0x24924925ULL, 64u);
+      const uint32_t prod = b.add(OP_MUL, 64u, zx8, m);
+      const uint32_t sh32 = b.konst(32ULL, 64u);
+      const uint32_t t = b.add(OP_LSR, 64u, prod, sh32);
+      const uint32_t diff = b.add(OP_SUB, 32u, zx8, t);
+      const uint32_t sh1 = b.konst(1ULL, 32u);
+      const uint32_t half = b.add(OP_LSR, 32u, diff, sh1);
+      const uint32_t sum = b.add(OP_ADD, 32u, t, half);
+      const uint32_t sh2 = b.konst(2ULL, 32u);
+      const uint32_t q = b.add(OP_LSR, 32u, sum, sh2);
+      MagicDivMatch md{};
+      CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+      CHECK(md.matched && !md.is_signed && md.width == 32u && md.divisor == 7ULL && md.dividend == zx8);
+    }
+    // CE3A: Case B2 (add_x_fixup=false) must reject SEXT32(x) with sign adjust on unextended base_x
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t sx32 = b.add(OP_SEXT, 64u, x, kNoVal, kNoVal, 32ULL);
+      const uint32_t m = b.konst(0x5555555555555556ULL, 64u);
+      const uint32_t hi = b.add(OP_MUL, 64u, sx32, m, kNoVal, 0ULL, kMulSubopSmulh);
+      const uint32_t sh63 = b.konst(63ULL, 64u);
+      const uint32_t sgn = b.add(OP_LSR, 64u, x, sh63);
+      const uint32_t q = b.add(OP_ADD, 64u, hi, sgn);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // CE3B: Case B2 (add_x_fixup=true) must reject SEXT32(x) when addend / sign adjust use base_x
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t sx32 = b.add(OP_SEXT, 64u, x, kNoVal, kNoVal, 32ULL);
+      const uint32_t m = b.konst(0x924924924924924AULL, 64u);
+      const uint32_t hi = b.add(OP_MUL, 64u, sx32, m, kNoVal, 0ULL, kMulSubopSmulh);
+      const uint32_t sum = b.add(OP_ADD, 64u, hi, x);
+      const uint32_t sh2 = b.konst(2ULL, 64u);
+      const uint32_t post = b.add(OP_ASR, 64u, sum, sh2);
+      const uint32_t sh63 = b.konst(63ULL, 64u);
+      const uint32_t sgn = b.add(OP_LSR, 64u, x, sh63);
+      const uint32_t q = b.add(OP_ADD, 64u, post, sgn);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // Positive check for CE3B: Case B2 add_x_fixup with consistent sx32 still matches
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t sx32 = b.add(OP_SEXT, 64u, x, kNoVal, kNoVal, 32ULL);
+      const uint32_t m = b.konst(0x924924924924924AULL, 64u);
+      const uint32_t hi = b.add(OP_MUL, 64u, sx32, m, kNoVal, 0ULL, kMulSubopSmulh);
+      const uint32_t sum = b.add(OP_ADD, 64u, hi, sx32);
+      const uint32_t sh2 = b.konst(2ULL, 64u);
+      const uint32_t post = b.add(OP_ASR, 64u, sum, sh2);
+      const uint32_t sh63 = b.konst(63ULL, 64u);
+      const uint32_t sgn = b.add(OP_LSR, 64u, sx32, sh63);
+      const uint32_t q = b.add(OP_ADD, 64u, post, sgn);
+      MagicDivMatch md{};
+      CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+      CHECK(md.matched && md.is_signed && md.width == 64u && md.divisor == 7ULL && md.dividend == sx32);
+    }
+    // Case B2 (add_x_fixup=false, total_shift>0) must reject non-64-bit inner SMULH
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t m = b.konst(0x6666666666666667ULL, 64u);
+      const uint32_t hi = b.add(OP_MUL, 32u, x, m, kNoVal, 0ULL, kMulSubopSmulh);
+      const uint32_t sh2 = b.konst(2ULL, 64u);
+      const uint32_t asr = b.add(OP_ASR, 64u, hi, sh2);
+      const uint32_t sh63 = b.konst(63ULL, 64u);
+      const uint32_t sgn = b.add(OP_LSR, 64u, x, sh63);
+      const uint32_t q = b.add(OP_ADD, 64u, asr, sgn);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // CE4: Case D udiv32 must reject 32-bit OP_MUL / OP_LSR(33)
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+      const uint32_t m = b.konst(0xAAAAAAABULL, 32u);
+      const uint32_t prod = b.add(OP_MUL, 32u, x, m);
+      const uint32_t sh33 = b.konst(33ULL, 32u);
+      const uint32_t q = b.add(OP_LSR, 32u, prod, sh33);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // CE4b: Case D udiv32 2-stage shift must reject 32-bit OP_MUL or 32-bit inner OP_LSR(32)
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 32u);
+      const uint32_t m = b.konst(0xAAAAAAABULL, 64u);
+      const uint32_t prod = b.add(OP_MUL, 64u, x, m);
+      const uint32_t sh32 = b.konst(32ULL, 32u);
+      const uint32_t hi = b.add(OP_LSR, 32u, prod, sh32);
+      const uint32_t sh1 = b.konst(1ULL, 32u);
+      const uint32_t q = b.add(OP_LSR, 32u, hi, sh1);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+  }
+
+  // 29. Round 10 magic-div width-validation regressions (Case D UMULH + Case E signed pow2)
+  {
+    // New CE1a: Case D UMULH must reject 32-bit OP_LSR of 64-bit UMULH
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t m = b.konst(0xAAAAAAAAAAAAAAABULL, 64u);
+      const uint32_t hi = b.add(OP_MUL, 64u, x, m, kNoVal, 0ULL, kMulSubopUmulh);
+      const uint32_t sh1 = b.konst(1ULL, 32u);
+      const uint32_t q = b.add(OP_LSR, 32u, hi, sh1);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // New CE1b: Case D UMULH must reject 64-bit OP_LSR of 32-bit UMULH
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t m = b.konst(0xAAAAAAAAAAAAAAABULL, 64u);
+      const uint32_t hi = b.add(OP_MUL, 32u, x, m, kNoVal, 0ULL, kMulSubopUmulh);
+      const uint32_t sh1 = b.konst(1ULL, 64u);
+      const uint32_t q = b.add(OP_LSR, 64u, hi, sh1);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // New CE1c: Case D UMULH (total_shift == 0) must reject 32-bit UMULH
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t m = b.konst(0x8000000000000000ULL, 64u);
+      const uint32_t hi = b.add(OP_MUL, 32u, x, m, kNoVal, 0ULL, kMulSubopUmulh);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, hi, &md));
+    }
+    // Positive Case D UMULH: 64-bit OP_LSR(UMULH(64, x, M), 1) still matches udiv64 by 3
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t m = b.konst(0xAAAAAAAAAAAAAAABULL, 64u);
+      const uint32_t hi = b.add(OP_MUL, 64u, x, m, kNoVal, 0ULL, kMulSubopUmulh);
+      const uint32_t sh1 = b.konst(1ULL, 64u);
+      const uint32_t q = b.add(OP_LSR, 64u, hi, sh1);
+      MagicDivMatch md{};
+      CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+      CHECK(md.matched && !md.is_signed && md.width == 64u && md.divisor == 3ULL && md.dividend == x);
+    }
+    // New CE2A-1: Case E must reject 32-bit OP_LSR bias inside 64-bit ADD + ASR
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t sh63 = b.konst(63ULL, 64u);
+      const uint32_t sgn = b.add(OP_ASR, 64u, x, sh63);
+      const uint32_t sh61 = b.konst(61ULL, 32u);
+      const uint32_t bias = b.add(OP_LSR, 32u, sgn, sh61);
+      const uint32_t sum = b.add(OP_ADD, 64u, x, bias);
+      const uint32_t sh3 = b.konst(3ULL, 64u);
+      const uint32_t q = b.add(OP_ASR, 64u, sum, sh3);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // New CE2A-2: Case E must reject 32-bit OP_ADD inside 64-bit ASR
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t sh63 = b.konst(63ULL, 64u);
+      const uint32_t sgn = b.add(OP_ASR, 64u, x, sh63);
+      const uint32_t sh61 = b.konst(61ULL, 64u);
+      const uint32_t bias = b.add(OP_LSR, 64u, sgn, sh61);
+      const uint32_t sum = b.add(OP_ADD, 32u, x, bias);
+      const uint32_t sh3 = b.konst(3ULL, 64u);
+      const uint32_t q = b.add(OP_ASR, 64u, sum, sh3);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // New CE2B-1: Case E must reject 16-bit OP_ASR (must not treat as 64-bit)
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t sh63 = b.konst(63ULL, 64u);
+      const uint32_t sgn = b.add(OP_ASR, 64u, x, sh63);
+      const uint32_t sh61 = b.konst(61ULL, 64u);
+      const uint32_t bias = b.add(OP_LSR, 64u, sgn, sh61);
+      const uint32_t sum = b.add(OP_ADD, 64u, x, bias);
+      const uint32_t sh3 = b.konst(3ULL, 16u);
+      const uint32_t q = b.add(OP_ASR, 16u, sum, sh3);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // New CE2B-2: Case E SELECT path must reject mismatched sel.width (32 inside 64 ASR)
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t z = b.konst(0ULL, 64u);
+      const uint32_t fl = b.add(OP_FLAG_SUB, 64u, x, z);
+      const uint32_t c7 = b.konst(7ULL, 64u);
+      const uint32_t x7 = b.add(OP_ADD, 64u, x, c7);
+      const uint32_t sel = b.add(OP_SELECT, 32u, fl, x7, x, 0ULL, 11u /* LT */);
+      const uint32_t sh3 = b.konst(3ULL, 64u);
+      const uint32_t q = b.add(OP_ASR, 64u, sel, sh3);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // New CE2B-3: Case E SELECT path must reject mismatched t_val (OP_ADD) width (32 inside 64 SELECT/ASR)
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t z = b.konst(0ULL, 64u);
+      const uint32_t fl = b.add(OP_FLAG_SUB, 64u, x, z);
+      const uint32_t c7 = b.konst(7ULL, 32u);
+      const uint32_t x7 = b.add(OP_ADD, 32u, x, c7);
+      const uint32_t sel = b.add(OP_SELECT, 64u, fl, x7, x, 0ULL, 11u /* LT */);
+      const uint32_t sh3 = b.konst(3ULL, 64u);
+      const uint32_t q = b.add(OP_ASR, 64u, sel, sh3);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // New CE2B-4: Case E SELECT path must reject mismatched comparison width (32-bit FLAGS inside 64-bit SELECT/ASR)
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t z = b.konst(0ULL, 32u);
+      const uint32_t fl = b.add(OP_FLAG_SUB, 32u, x, z);
+      const uint32_t c7 = b.konst(7ULL, 64u);
+      const uint32_t x7 = b.add(OP_ADD, 64u, x, c7);
+      const uint32_t sel = b.add(OP_SELECT, 64u, fl, x7, x, 0ULL, 11u /* LT */);
+      const uint32_t sh3 = b.konst(3ULL, 64u);
+      const uint32_t q = b.add(OP_ASR, 64u, sel, sh3);
+      MagicDivMatch md{};
+      CHECK(!match_magic_div_mod(b.insts, b.count, q, &md));
+    }
+    // Positive Case E SELECT path: consistent 64-bit widths still match sdiv64 by 8
+    {
+      IrBuilder b;
+      const uint32_t x = b.param(reg_slot_gp(0u), 64u);
+      const uint32_t z = b.konst(0ULL, 64u);
+      const uint32_t fl = b.add(OP_FLAG_SUB, 64u, x, z);
+      const uint32_t c7 = b.konst(7ULL, 64u);
+      const uint32_t x7 = b.add(OP_ADD, 64u, x, c7);
+      const uint32_t sel = b.add(OP_SELECT, 64u, fl, x7, x, 0ULL, 11u /* LT */);
+      const uint32_t sh3 = b.konst(3ULL, 64u);
+      const uint32_t q = b.add(OP_ASR, 64u, sel, sh3);
+      MagicDivMatch md{};
+      CHECK(match_magic_div_mod(b.insts, b.count, q, &md));
+      CHECK(md.matched && md.is_signed && md.width == 64u && md.divisor == 8ULL && md.dividend == x);
+    }
+  }
 
   std::printf("[PASS] test_ir_expr_naming_native (%u checks)\n", g_checks);
   return 0;

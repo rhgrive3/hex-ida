@@ -1,7 +1,7 @@
 import { createMemoryAccess } from '../../../../semantics/effects/index.js';
 import { createX86EffectContext, x86MemoryFaults, x86RegisterOperand } from './common.js';
 import { x86EffectiveAddressExpression } from './addressing.js';
-import { physicalIds } from './extended-state-helpers.js';
+import { physicalIds, possibleFeatureFault } from './extended-state-helpers.js';
 
 const KNOWN_VECTOR_FAMILIES = new Set([
   'addpd','addps','addsd','addss','addsubpd','addsubps','aesdec','aesdeclast','aesenc','aesenclast','aesimc','aeskeygenassist',
@@ -83,6 +83,85 @@ function classifyVectorCategory(family) {
   return 'simd';
 }
 
+const SEGMENT_OVERRIDES = new Map([
+  [0x26, 'es'], [0x2e, 'cs'], [0x36, 'ss'], [0x3e, 'ds'], [0x64, 'fs'], [0x65, 'gs'],
+]);
+
+function maskmovdquEncoding(bytes) {
+  if (!bytes || bytes.length > 15) return null;
+  let prefix66 = false;
+  let addressSizeBits = 64;
+  let segment = null;
+  let cursor = 0;
+  while (cursor < bytes.length) {
+    const byte = bytes[cursor];
+    if (byte === 0x66 && !prefix66) prefix66 = true;
+    else if (byte === 0x67 && addressSizeBits === 64) addressSizeBits = 32;
+    else if (segment === null && SEGMENT_OVERRIDES.has(byte)) segment = SEGMENT_OVERRIDES.get(byte);
+    else break;
+    cursor += 1;
+  }
+  const rex = (bytes[cursor] & 0xf0) === 0x40 ? bytes[cursor++] : 0;
+  const modrm = bytes[cursor + 2];
+  if (!prefix66 || bytes.length !== cursor + 3 || bytes[cursor] !== 0x0f
+      || bytes[cursor + 1] !== 0xf7 || (modrm >>> 6) !== 3) return null;
+  return {
+    source: `xmm${((modrm >>> 3) & 7) + ((rex & 4) ? 8 : 0)}`,
+    mask: `xmm${(modrm & 7) + ((rex & 1) ? 8 : 0)}`,
+    addressSizeBits,
+    segment,
+  };
+}
+
+function liftMaskmovdqu(ctx) {
+  const encoding = maskmovdquEncoding(ctx.instruction.rawBytes);
+  const [source, mask] = ctx.operands;
+  const reportedAddressBits = ctx.instruction.detail.addressSizeBits;
+  if (!encoding || ctx.operands.length !== 2
+      || source?.register?.id !== encoding.source || mask?.register?.id !== encoding.mask
+      || (reportedAddressBits && reportedAddressBits !== encoding.addressSizeBits)) {
+    return ctx.partial('x86-maskmovdqu-encoding-or-operands-unproven', ['registers', 'memory'], {
+      metadata:{ family:'simd', operation:'maskmovdqu', encodingValidated:false },
+    });
+  }
+  const base = x86RegisterOperand(encoding.addressSizeBits === 32 ? 'edi' : 'rdi');
+  const address = x86EffectiveAddressExpression(ctx.instruction, {
+    memory:{
+      base:base.register, scale:1, displacement:0n, segment:encoding.segment,
+      addressSizeBits:encoding.addressSizeBits,
+    },
+  });
+  if (!address) return ctx.partial('x86-maskmovdqu-address-unproven', ['memory'], {
+    metadata:{ family:'simd', operation:'maskmovdqu', encodingValidated:false },
+  });
+
+  // #9993: 66 0f f7 c0 writes selected XMM0 bytes to the implicit RDI
+  // destination. The decoder-only summary omitted memory because ModRM
+  // names two registers. Intel SDM Vol. 2, MASKMOVDQU, defines the mask
+  // as the MSB of each byte. See x86-long64-closure-matrix.test.mjs.
+  const maskBit = 'high-bit-of-each-byte';
+  ctx.intrinsic('x86.simd.maskmovdqu', [ctx.readRegister(source), ctx.readRegister(mask)], [], {
+    registersRead:['rdi', ...physicalIds(source.register), ...physicalIds(mask.register)],
+    memoryWrite:{
+      scope:'accesses',
+      accesses:[{ space:address.space, addressExpr:address.expression, widthBits:128, endian:'little' }],
+      detail:{ maskInputIndex:1, maskBit, inactiveBytesPreserved:true, nonTemporal:true },
+    },
+    metadata:{ conditionalWrite:true, maskInputIndex:1, maskBit, nonTemporal:true, exactArchitecturalSummary:true },
+  });
+  // An all-zero mask suppresses stores, but address and page faults may
+  // still occur, depending on the processor.
+  return ctx.finish({
+    family:'simd',
+    possibleFaults:[
+      ...x86MemoryFaults('write',128),
+      possibleFeatureFault('invalid-opcode'),
+      possibleFeatureFault('device-not-available'),
+    ],
+    metadata:{ operation:'maskmovdqu', address:address.metadata },
+  });
+}
+
 export function liftX86VectorGeneralEffects(instruction, context = {}, requiredFamily = null) {
   const family = String(instruction?.instructionFamily || '').toLowerCase();
   if (!KNOWN_VECTOR_FAMILIES.has(family)) return null;
@@ -93,6 +172,7 @@ export function liftX86VectorGeneralEffects(instruction, context = {}, requiredF
 
   const ctx = createX86EffectContext(instruction, context);
   const operands = ctx.operands;
+  if (family === 'maskmovdqu') return liftMaskmovdqu(ctx);
 
   if (!PROVEN_GENERIC_VECTOR_FAMILIES.has(family)) {
     return ctx.partial('x86-vector-family-requires-dedicated-operand-semantics', ['memory', 'registers', 'flags', 'other'], {

@@ -375,18 +375,20 @@ export class HexDbWal {
   replay(rawBytes = null, opts = null) {
     const source = rawBytes != null ? toUint8Array(rawBytes) : this.exportBytes();
     const result = decodeWalStream(source);
-    const minLsnExclusive = Number.isFinite(opts?.minLsnExclusive) ? opts.minLsnExclusive : -1;
-    if (minLsnExclusive >= 0) {
-      result.entries = result.entries.filter((e) => e.lsn > minLsnExclusive);
-    }
+    const totalValidFrames = result.entries.length;
 
     if (result.lastValidLsn > this._lastLsn) {
       this._lastLsn = result.lastValidLsn;
     }
-    for (let i = 0; i < result.entries.length; i++) {
+    for (let i = 0; i < totalValidFrames; i++) {
       if (result.entries[i].op === WAL_OP_CHECKPOINT) {
         this._lastCheckpointLsn = result.entries[i].lsn;
       }
+    }
+
+    const rawMin = opts?.minLsnExclusive;
+    if (typeof rawMin === 'number' && !Number.isNaN(rawMin) && rawMin >= 0) {
+      result.entries = result.entries.filter((e) => e.lsn > rawMin);
     }
 
     if (result.corruptFrames > 0) {
@@ -397,14 +399,14 @@ export class HexDbWal {
         this._chunks = validSlice.byteLength > 0 ? [validSlice] : [];
       }
       this._byteLength = result.validBytes;
-      this._frameCount = result.entries.length;
+      this._frameCount = totalValidFrames;
     } else if (rawBytes != null && !this._sink) {
       this._chunks = source.byteLength > 0 ? [source.slice()] : [];
       this._byteLength = source.byteLength;
-      this._frameCount = result.entries.length;
+      this._frameCount = totalValidFrames;
     } else {
       this._byteLength = result.validBytes;
-      this._frameCount = result.entries.length;
+      this._frameCount = totalValidFrames;
     }
 
     return result;

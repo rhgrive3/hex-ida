@@ -221,7 +221,7 @@ export function validateDexMethod(decoded) {
   if (Number.isSafeInteger(meta.expectedInsSize) && meta.insSize !== meta.expectedInsSize) errors.push(finding('dex-ins-size-signature-mismatch', { insSize: meta.insSize, expectedInsSize: meta.expectedInsSize }));
 
   const facts = Array.isArray(meta.facts) ? meta.facts : [], bundles = Array.isArray(decoded?.bundles) ? decoded.bundles : [];
-  const boundaries = new Set(facts.map((f) => f.offset)), branches = new Set(facts.map((f) => f.branch).filter(Number.isSafeInteger));
+  const boundaries = new Set(facts.map((f) => f.offset)), branches = new Set(facts.map((f) => f.branch).filter(Number.isSafeInteger)), handlerTargets = new Set((meta.handlers ?? []).map((h) => h.target).filter(Number.isSafeInteger));
   const codeBytes = Number.isSafeInteger(meta.insnsSize) ? meta.insnsSize * 2 : null;
   if (meta.scanComplete) {
     if (facts.length !== bundles.length) structuralErrors.push(finding('dex-validation-instruction-count-mismatch', { raw: facts.length, decoded: bundles.length }));
@@ -254,7 +254,7 @@ export function validateDexMethod(decoded) {
       }
     }
     if (fact.moveResult) {
-      if (branches.has(fact.offset)) errors.push(finding('dex-move-result-control-flow-entry-invalid', { offset: fact.offset }));
+      if (branches.has(fact.offset) || handlerTargets.has(fact.offset)) errors.push(finding('dex-move-result-control-flow-entry-invalid', { offset: fact.offset }));
       const prev = facts[i - 1], producerKind = prev?.invoke?.resultKind ?? prev?.implicitResultKind ?? null;
       if (!prev?.invoke && !prev?.implicitResultKind) errors.push(finding('dex-move-result-without-producer', { offset: fact.offset }));
       else if (producerKind === 'void') errors.push(finding('dex-move-result-after-void', { offset: fact.offset }));
@@ -263,6 +263,7 @@ export function validateDexMethod(decoded) {
     }
     if (fact.moveException) {
       if (meta.exceptionComplete && !meta.handlers.some((h) => h.target === fact.offset)) errors.push(finding('dex-move-exception-not-handler-entry', { offset: fact.offset }));
+      if (fact.offset === 0) errors.push(finding('dex-move-exception-control-flow-entry-invalid', { offset: fact.offset }));
       if (i > 0) {
         const prevOp = facts[i - 1].opcode;
         const prevTerminates = prevOp === 0x27 || prevOp === 0x28 || prevOp === 0x29 || prevOp === 0x2a || (prevOp >= 0x0e && prevOp <= 0x11);
