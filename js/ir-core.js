@@ -1035,11 +1035,125 @@ function captureFieldSnapshots(entries, history) {
   });
 }
 
-function restoreCanonicalPreservedStateReads(projected, adapter, history = null) {
+function partialPreservedVectorMap(adapter) {
+  let rawList = [];
+  try {
+    rawList = adapter?.partialVectorClobbers?.()
+      ?? adapter?.registryPlugin?.defaultUnknownCallEffects?.()?.partialVectorClobbers
+      ?? [];
+  } catch {
+    rawList = [];
+  }
+  const map = new Map();
+  for (const entry of Array.isArray(rawList) ? rawList : []) {
+    const physicalId = typeof entry?.physicalId === 'string' ? entry.physicalId.trim() : '';
+    const preservedLowBits = Number(entry?.preservedLowBits);
+    if (!physicalId || !Number.isSafeInteger(preservedLowBits) || preservedLowBits <= 0) continue;
+    const prev = map.get(physicalId);
+    const nextBits = prev == null ? preservedLowBits : Math.min(prev.preservedLowBits, preservedLowBits);
+    map.set(physicalId, Object.freeze({
+      physicalId,
+      architecturalReg: typeof entry.architecturalReg === 'string' && entry.architecturalReg.trim() ? entry.architecturalReg.trim() : null,
+      preservedLowBits: nextBits,
+    }));
+  }
+  return map;
+}
+
+function isExtractWithinPreservedLowBits(inst, value, preservedLowBits) {
+  if (!inst || !value || !Number.isSafeInteger(preservedLowBits) || preservedLowBits <= 0) return false;
+  if (inst.op !== LEGACY_OP.BFX || inst.sub !== 'extract' || inst.addr) return false;
+  if (!Array.isArray(inst.args) || inst.args.length !== 1 || inst.args[0]?.value !== value) return false;
+  const lsb = inst.extra?.lsb;
+  const width = inst.extra?.width ?? inst.dst?.bits ?? null;
+  return Number.isSafeInteger(lsb) && lsb >= 0
+    && Number.isSafeInteger(width) && width > 0
+    && lsb + width <= preservedLowBits;
+}
+
+function isValueUsedOnlyWithinPreservedLowBits(value, preservedLowBits) {
+  if (!value || !Number.isSafeInteger(preservedLowBits) || preservedLowBits <= 0) return false;
+  const visiting = new Set();
+  const checked = new Map();
+  function visit(current, depth) {
+    if (!current || depth > 64 || visiting.has(current)) return false;
+    if (checked.has(current)) return checked.get(current);
+    if (Number.isSafeInteger(current.bits) && current.bits > 0 && current.bits <= preservedLowBits) return true;
+    if (!Array.isArray(current.uses) || current.uses.length === 0) return false;
+    visiting.add(current);
+    const result = current.uses.every((use) => {
+      if (isExtractWithinPreservedLowBits(use, current, preservedLowBits)) return true;
+      // Only transparent same-width copies can relay a low-lane-only use.
+      // A state write, cast, address use or full-width consumer is not a copy.
+      return use?.op === LEGACY_OP.MOV && use.sub == null
+        && !use.extra?.castKind && !use.extra?.stateWrite && !use.addr
+        && use.args?.length === 1 && use.args[0]?.value === current
+        && use.dst?.bits === current.bits && use.dst?.def === use
+        && visit(use.dst, depth + 1);
+    });
+    visiting.delete(current);
+    checked.set(current, result);
+    return result;
+  }
+  return visit(value, 0);
+}
+
+// #10045: an explicit call state write overrides ABI preservation,
+// including Win64's low 128-bit vector lane. All restoration paths and
+// the evidence seal share this exclusion.
+function callExplicitlyWritesRegister(call, registerId) {
+  return Array.isArray(call?.extra?.explicitStateWrites)
+    && call.extra.explicitStateWrites.includes(registerId);
+}
+
+function hasInterveningExplicitRegisterWrite(projected, value, call, reg) {
+  const definition = value.kind === LEGACY_VK.ARG ? null : value.def;
+  const blocks = projected.blocks ?? [];
+  const callBlock = blocks[call.block];
+  const callIndex = legacyBlockInstIndexOf(callBlock?.insts, call);
+  const intervenes = (inst) => inst?.op === LEGACY_OP.CALL && callExplicitlyWritesRegister(inst, reg)
+    && (definition?.block !== inst.block || valueDominatesLegacyInstruction(value, inst, projected));
+  if (callBlock?.insts?.some((inst, index) => intervenes(inst)
+    && (callIndex >= 0 ? index < callIndex : Number(inst.row) < Number(call.row)))) return true;
+  if (definition?.block === call.block) return false;
+
+  // #10045: a write on either arm, or on a previous loop iteration, can
+  // reach the opaque call without passing through the candidate definition.
+  // See tests/semantic-v2/x86-abi-type-clobber.test.mjs.
+  const work = [...(callBlock?.pred ?? callBlock?.preds ?? [])];
+  const seen = new Set();
+  while (work.length) {
+    const index = work.pop();
+    if (seen.has(index)) continue;
+    seen.add(index);
+    const block = blocks[index];
+    if (block?.insts?.some(intervenes)) return true;
+    if (index !== definition?.block) work.push(...(block?.pred ?? block?.preds ?? []));
+  }
+  return false;
+}
+
+function explicitlyWrittenCallRegisters(projected) {
+  const registers = new Set();
+  for (const inst of projected.instructions ?? []) {
+    if (inst?.op !== LEGACY_OP.CALL || !Array.isArray(inst.extra?.explicitStateWrites)) continue;
+    for (const reg of inst.extra.explicitStateWrites) registers.add(reg);
+  }
+  return registers;
+}
+
+export function restoreCanonicalPreservedStateReads(projected, adapter, history = null) {
   const observer = { records:[], sources:new WeakSet(), count:0, selection:null };
   let callerSaved = [];
   try { callerSaved = adapter?.callerSaved?.() ?? []; } catch { callerSaved = []; }
   const callerSavedSet = new Set(callerSaved.map(String));
+  const partialPreservedByPhysicalId = partialPreservedVectorMap(adapter);
+  const explicitlyWritten = explicitlyWrittenCallRegisters(projected);
+  const selectPreservedValue = (call, reg, bits, unknown, selection) => {
+    const value = selectReachingRegisterValue(projected, call, reg, bits, unknown, selection);
+    if (value && explicitlyWritten.has(reg) && hasInterveningExplicitRegisterWrite(projected, value, call, reg)) return null;
+    return value;
+  };
   const evidence = `canonical-${adapter?.id || 'abi'}-callee-preserved`;
   const ensureSelection = () => {
     if (observer.count === 0) {
@@ -1066,12 +1180,13 @@ function restoreCanonicalPreservedStateReads(projected, adapter, history = null)
     const identity = inst.extra.stateRead?.physicalIdentity;
     if (identity?.kind !== 'register') continue;
     const reg = String(identity.registerId ?? '');
-    if (!reg || callerSavedSet.has(reg)) continue;
+    const partial = callerSavedSet.has(reg) ? (partialPreservedByPhysicalId.get(reg) ?? null) : null;
+    if (!reg || (callerSavedSet.has(reg) && !(partial && isValueUsedOnlyWithinPreservedLowBits(inst.dst, partial.preservedLowBits)))) continue;
     const unknown = inst.args[0]?.value;
     const call = unknown?.def;
-    if (unknown?.kind !== LEGACY_VK.UNDEF || call?.op !== LEGACY_OP.CALL) continue;
+    if (unknown?.kind !== LEGACY_VK.UNDEF || call?.op !== LEGACY_OP.CALL || callExplicitlyWritesRegister(call, reg)) continue;
     const selection = { candidates:[], unavailable:observer.records.length >= 1024 || callerSavedSet.size > 512 };
-    const reaching = selectReachingRegisterValue(projected, call, reg, inst.dst?.bits ?? unknown.bits, unknown, selection);
+    const reaching = selectPreservedValue(call, reg, inst.dst?.bits ?? unknown.bits, unknown, selection);
     if (!reaching) continue;
     ensureSelection();
     const argument = inst.args[0], beforeBits = argument.bits;
@@ -1083,6 +1198,7 @@ function restoreCanonicalPreservedStateReads(projected, adapter, history = null)
     retainFacadeArgumentWrites(fields, history);
     recordPreservedStateEvent(inst, unknown, reaching, call, reg, selection, {
       kind:'state-read-mov', argument, beforeBits, afterBits:argument.bits,
+      partialVectorPreserved:partial,
     });
   }
 
@@ -1103,9 +1219,10 @@ function restoreCanonicalPreservedStateReads(projected, adapter, history = null)
       const call = unknown?.def;
       if (unknown?.kind !== LEGACY_VK.UNDEF || call?.op !== LEGACY_OP.CALL) continue;
       const reg = String(unknown.reg || phi.dst?.reg || phi.reg || '');
-      if (!reg || callerSavedSet.has(reg)) continue;
+      const partial = callerSavedSet.has(reg) ? (partialPreservedByPhysicalId.get(reg) ?? null) : null;
+      if (!reg || callExplicitlyWritesRegister(call, reg) || (callerSavedSet.has(reg) && !(partial && isValueUsedOnlyWithinPreservedLowBits(phi.dst, partial.preservedLowBits)))) continue;
       const selection = { candidates:[], unavailable:observer.records.length >= 1024 || callerSavedSet.size > 512 };
-      const reaching = selectReachingRegisterValue(projected, call, reg, phi.dst?.bits ?? unknown.bits, unknown, selection);
+      const reaching = selectPreservedValue(call, reg, phi.dst?.bits ?? unknown.bits, unknown, selection);
       if (!reaching) continue;
       ensureSelection();
       if (!phi.extra) phi.extra = {};
@@ -1132,6 +1249,7 @@ function restoreCanonicalPreservedStateReads(projected, adapter, history = null)
       retainFacadeArgumentWrites(fields, history);
       recordPreservedStateEvent(phi, unknown, reaching, call, reg, selection, {
         kind:'phi-edge', edge, argument:matchingArg, beforeBits, afterBits:matchingArg?.bits,
+        partialVectorPreserved:partial,
       });
     }
   }
@@ -1144,9 +1262,17 @@ function restoreCanonicalPreservedStateReads(projected, adapter, history = null)
       const call = unknown?.def;
       if (unknown?.kind !== LEGACY_VK.UNDEF || call?.op !== LEGACY_OP.CALL) continue;
       const reg = String(unknown.reg || '');
-      if (!reg || callerSavedSet.has(reg)) continue;
+      const partial = callerSavedSet.has(reg) ? (partialPreservedByPhysicalId.get(reg) ?? null) : null;
+      const argBits = argument.bits ?? unknown.bits;
+      const isBfxExtract = inst.op === LEGACY_OP.BFX && inst.sub === 'extract';
+      const partialAllowed = Boolean(partial && (
+        isBfxExtract
+          ? isExtractWithinPreservedLowBits(inst, unknown, partial.preservedLowBits)
+          : (Number.isSafeInteger(argBits) && argBits > 0 && argBits <= partial.preservedLowBits)
+      ));
+      if (!reg || callExplicitlyWritesRegister(call, reg) || (callerSavedSet.has(reg) && !partialAllowed)) continue;
       const selection = { candidates:[], unavailable:observer.records.length >= 1024 || callerSavedSet.size > 512 };
-      const reaching = selectReachingRegisterValue(projected, call, reg, argument.bits ?? unknown.bits, unknown, selection);
+      const reaching = selectPreservedValue(call, reg, argument.bits ?? unknown.bits, unknown, selection);
       if (!reaching) continue;
       ensureSelection();
       if (!inst.extra) inst.extra = {};
@@ -1154,7 +1280,9 @@ function restoreCanonicalPreservedStateReads(projected, adapter, history = null)
       const fields = captureFieldSnapshots([[argument, 'value'], [argument, 'bits'], [unknown, 'uses'],
         [reaching, 'uses'], [inst.extra, 'abiPreservedState'], [inst.extra, 'abiPreservedStateEvidence']], history);
       argument.value = reaching;
-      argument.bits = reaching.bits || argument.bits;
+      argument.bits = (partial && !isBfxExtract && Number.isSafeInteger(argBits) && argBits > 0)
+        ? Math.min(argBits, reaching.bits || argBits)
+        : (reaching.bits || argument.bits);
       if (Array.isArray(unknown.uses) && !valueStillUsedByInstruction(inst, unknown)) {
         unknown.uses = unknown.uses.filter((use) => use !== inst);
       }
@@ -1165,6 +1293,7 @@ function restoreCanonicalPreservedStateReads(projected, adapter, history = null)
       retainFacadeArgumentWrites(fields, history);
       recordPreservedStateEvent(inst, unknown, reaching, call, reg, selection, {
         kind:'direct-arg', argument, beforeBits, afterBits:argument.bits,
+        partialVectorPreserved:partial,
       });
     }
     if (inst.addr) {
@@ -1173,9 +1302,9 @@ function restoreCanonicalPreservedStateReads(projected, adapter, history = null)
         const call = unknown?.def;
         if (unknown?.kind !== LEGACY_VK.UNDEF || call?.op !== LEGACY_OP.CALL) continue;
         const reg = String(unknown.reg || '');
-        if (!reg || callerSavedSet.has(reg)) continue;
+        if (!reg || callExplicitlyWritesRegister(call, reg) || callerSavedSet.has(reg)) continue;
         const selection = { candidates:[], unavailable:observer.records.length >= 1024 || callerSavedSet.size > 512 };
-        const reaching = selectReachingRegisterValue(projected, call, reg, unknown.bits, unknown, selection);
+        const reaching = selectPreservedValue(call, reg, unknown.bits, unknown, selection);
         if (!reaching) continue;
         ensureSelection();
         if (!inst.extra) inst.extra = {};
@@ -1208,6 +1337,7 @@ function sealFacadePreservedStateHistory(projected, observer, constants, typedRe
   try {
     if (!observer.selection?.(typedResults)) return;
     const written = new Map(constants.records.map(event => [event.output, event.afterConstant]));
+    const explicitlyWritten = explicitlyWrittenCallRegisters(projected);
     const valid = observer.records.filter(event => event.source.op === event.op && event.source.sub === event.sub
       && event.source.dst === event.output
       && (event.kind === 'phi-edge'
@@ -1220,8 +1350,20 @@ function sealFacadePreservedStateHistory(projected, observer, constants, typedRe
               && event.argument.value === event.after && event.argument.bits === event.afterBits))
       && event.source.extra?.abiPreservedState === true && event.source.extra?.abiPreservedStateEvidence === event.evidence
       && event.before.def === event.call && event.call.op === LEGACY_OP.CALL
+      && !callExplicitlyWritesRegister(event.call, event.registerId)
+      && (!explicitlyWritten.has(event.registerId) ||
+        !hasInterveningExplicitRegisterWrite(projected, event.after, event.call, event.registerId))
       && event.inputs.every(input => input.value.def === input.definition)
-      && event.candidates[0]?.value === event.after && !event.callerSaved.includes(event.registerId)
+      && event.candidates[0]?.value === event.after
+      && (!event.callerSaved.includes(event.registerId)
+        || (event.partialVectorPreserved?.physicalId === event.registerId
+          && Number.isSafeInteger(event.partialVectorPreserved?.preservedLowBits)
+          && event.partialVectorPreserved.preservedLowBits > 0
+          && (event.kind === 'direct-arg'
+            ? (event.source.op === LEGACY_OP.BFX && event.source.sub === 'extract'
+              ? isExtractWithinPreservedLowBits(event.source, event.after, event.partialVectorPreserved.preservedLowBits)
+              : (Number.isSafeInteger(event.afterBits) && event.afterBits > 0 && event.afterBits <= event.partialVectorPreserved.preservedLowBits))
+            : isValueUsedOnlyWithinPreservedLowBits(event.output, event.partialVectorPreserved.preservedLowBits))))
       && event.candidates.every(input => input.value.def === input.definition && input.value.reg === input.reg
         && input.value.kind === input.kind && input.value.bits === input.bits
         && (input.value.const === input.constant || written.has(input.value) && written.get(input.value) === input.value.const)));
