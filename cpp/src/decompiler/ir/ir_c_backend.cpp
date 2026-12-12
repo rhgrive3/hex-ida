@@ -575,12 +575,10 @@ struct LoweringCtx {
   const SsaCallAbiTable* call_abi = nullptr;
   uint32_t* partial_call_count = nullptr;
   uint32_t* guessed_call_count = nullptr;
-  bool reject_unknown_call_argument_holes = false;
-  const uint8_t* display_stack_args_known_sp = nullptr;
   // Fail-closed validation counters (see IrCBackendResult validate counters).
   uint32_t* unhandled_op_count = nullptr;     // IR op with no C lowering
   uint32_t* undeclared_ref_count = nullptr;   // reference to a variable that has no declaration
-  uint32_t* unknown_arg_count = nullptr;      // call argument without a known value
+  uint32_t* unknown_arg_count = nullptr;      // call argument printed as "?"
   uint64_t self_addr = 0u;
   bool self_addr_known = false;
   CType self_ret_type{};
@@ -1468,24 +1466,16 @@ struct LoweringCtx {
              ? call_ret_plans->get(idx).call_ret_type
              : resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, true));
     const LoweredCallInfo* lc = find_lowered_call(idx);
-    const SsaCallSite* site = find_call_site(call_abi, idx);
-    const bool stack_args_unknown = site && site->unprototyped_stack_args_unknown;
-    // #10016: x0-x7 plus a write to [sp] can pass a ninth argument.
-    // Neither a register-only call nor a resolved ObjC selector proves it.
-    // Regression: test_unprototyped_call_may_read_saved_stack_argument.
-    // #10016: best-effort display and recompilation have distinct contracts.
-    // Keep the frame stores and bypass fixed-arity sugar in both modes;
-    // only a display with a known call-site SP can report the omitted stack
-    // arguments as a loss instead of rejecting the entire function.
-    // Regression: test_pr_bbsvd_padded_saved_reg_stack_arg_and_control.
-    const bool display_stack_loss = stack_args_unknown && display_stack_args_known_sp &&
-        display_stack_args_known_sp[idx] != 0u && !self_call;
-    if (stack_args_unknown && !display_stack_loss && unknown_arg_count) ++*unknown_arg_count;
+    const SsaCallSite* objc_site = find_call_site(call_abi, idx);
+    const bool objc_stack_unknown = objc_site && objc_site->unprototyped_stack_args_unknown;
+    // Do not emit fixed-arity ObjC sugar when stack arguments are unknown;
+    // fall through to the normal call path so guessed_call_count and
+    // HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS are recorded.
     if (!self_call && lc && lc->selector_resolved != 0u &&
         (lc->kind == CALL_KIND_OBJC_MSG_SEND ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB) &&
-        !stack_args_unknown) {
+        !objc_stack_unknown) {
       auto unknown_objc_call = [&]() {
         if (unknown_arg_count) ++*unknown_arg_count;
         return builder->make_var(hex::StringView("?", 1u), ret_ty, ins.pc, ins.block);
@@ -1496,14 +1486,14 @@ struct LoweringCtx {
           lc->expected_arg_count > kMaxObjcMsgArgs) {
         return unknown_objc_call();
       }
-      const bool has_objc_proto = site && site->has_proto;
-      if (site) {
-        if (site->variadic_order_unknown ||
-            site->variadic_extent_unknown || site->variadic_arg_count != 0u ||
+      const bool has_objc_proto = objc_site && objc_site->has_proto;
+      if (objc_site) {
+        if (objc_site->variadic_order_unknown ||
+            objc_site->variadic_extent_unknown || objc_site->variadic_arg_count != 0u ||
             (has_objc_proto &&
-             (site->partial || site->abi.uses_x8_sret ||
-              site->abi.stack_arg_bytes != 0u || site->abi.fp_arg_mask != 0u ||
-              site->abi.ret.is_aggregate))) {
+             (objc_site->partial || objc_site->abi.uses_x8_sret ||
+              objc_site->abi.stack_arg_bytes != 0u || objc_site->abi.fp_arg_mask != 0u ||
+              objc_site->abi.ret.is_aggregate))) {
           return unknown_objc_call();
         }
       }
@@ -1517,13 +1507,13 @@ struct LoweringCtx {
       if (has_objc_proto) {
         using Kind = hex::decomp::ir::CallArgBindingKind;
         using Ret = hex::decomp::ir::CallReturnKind;
-        const auto ret_kind = site->abi.ret.kind;
-        if (site->arg_count != 2u + lc->expected_arg_count ||
+        const auto ret_kind = objc_site->abi.ret.kind;
+        if (objc_site->arg_count != 2u + lc->expected_arg_count ||
             (ret_kind != Ret::VOID && ret_kind != Ret::GPR1 && ret_kind != Ret::FP_SCALAR)) {
           return unknown_objc_call();
         }
-        for (uint32_t a = 0u; a < site->arg_count; ++a) {
-          const auto& b = site->abi.args[a];
+        for (uint32_t a = 0u; a < objc_site->arg_count; ++a) {
+          const auto& b = objc_site->abi.args[a];
           if (b.kind != Kind::REG || b.reg_count != 1u || b.regs[0].bank != hex::abi::RegBank::GP ||
               b.regs[0].index != a || b.is_hfa || b.is_hva || b.is_aggregate ||
               b.is_variadic_anonymous) {
@@ -1541,7 +1531,7 @@ struct LoweringCtx {
           return unknown_objc_call();
         }
         const uint32_t r = a == 0u ? 0u : a + 1u;  // Skip the selector register.
-        if (has_objc_proto && follow_copies(insts, inst_count, site->arg_value_ids[r]) != val) {
+        if (has_objc_proto && follow_copies(insts, inst_count, objc_site->arg_value_ids[r]) != val) {
           return unknown_objc_call();
         }
         if (!has_objc_proto && call_args && ins.call_arg_cnt != 0u) {
@@ -1562,7 +1552,7 @@ struct LoweringCtx {
       // establish a selector's signature (same rule as sibling-return ABI).
       constexpr uint8_t kCallerInferred = 2u;
       const auto* context_proto = has_objc_proto && user_ctx
-          ? user_ctx->lookup_call_proto(site->target) : nullptr;
+          ? user_ctx->lookup_call_proto(objc_site->target) : nullptr;
       const bool inferred_objc_proto = context_proto && (context_proto->proto_flags & kCallerInferred) != 0u;
       if ((!has_objc_proto || inferred_objc_proto || lc->is_super || objc_c_syntax) && guessed_call_count) {
         ++*guessed_call_count;
@@ -1589,6 +1579,7 @@ struct LoweringCtx {
     uint32_t arg_src[kMaxCArgBuf];
     for (uint32_t k = 0u; k < kMaxCArgBuf; ++k) arg_src[k] = kNoVal;
     uint32_t argc = 0u;
+    const SsaCallSite* site = find_call_site(call_abi, idx);
     if (site && site->has_proto) {
       bool saw_partial = site->variadic_order_unknown || site->variadic_extent_unknown;
       if (saw_partial && unknown_arg_count) ++*unknown_arg_count;
@@ -1828,10 +1819,6 @@ struct LoweringCtx {
             // compilable placeholder (GP: 0ULL, FP: 0.0 / 0.0f) so AAPCS64
             // register assignment for later valid args is preserved, and record
             // HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS via guessed_call_count.
-            // #10016: x1 may still be observed in [0x55, ?, 0x77, 0x88].
-            // The zero is useful for display but never a valid recompile value.
-            // Regression: test_unprototyped_args_preserve_aligned_register_hole.
-            if (reject_unknown_call_argument_holes && unknown_arg_count) ++*unknown_arg_count;
             arg_src[argc] = kNoVal;
             arg_buf[argc++] = has_later_gp
                 ? builder->make_const_int(0ULL, CType::u(64u), false, false, ins.pc, ins.block)
@@ -6671,28 +6658,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.call_abi = input.call_abi;
   lctx.partial_call_count = &res.partial_call_count;
   lctx.guessed_call_count = &res.guessed_call_count;
-  lctx.reject_unknown_call_argument_holes = config.reject_unknown_call_argument_holes;
-  if (config.display_unknown_stack_args && !config.reject_unknown_call_argument_holes &&
-      unresolved_saved_stack && (frame_size != 0u || promote_sp) && input.call_snaps) {
-    uint8_t* known_sp = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_alloc_n);
-    if (!known_sp) {
-      res.arena_oom = true;
-      res.arena_bytes_used = out_arena.used() - arena_start;
-      return res;
-    }
-    for (uint32_t s = 0u; s < input.call_snap_count; ++s) {
-      const SsaCallRegSnapshot& snap = input.call_snaps[s];
-      if (snap.call_inst >= inst_count || snap.sp >= inst_count ||
-          input.insts[snap.call_inst].op == OP_TAILCALL || has_sp_off[snap.sp] == 0u) continue;
-      // A fixed offset must be below the entry SP and within the represented
-      // byte frame (if present); an unknown or path-dependent SP is rejected.
-      const int64_t off = sp_off[snap.sp];
-      if (off < 0LL && (frame_size == 0u || off >= -static_cast<int64_t>(frame_size))) {
-        known_sp[snap.call_inst] = 1u;
-      }
-    }
-    lctx.display_stack_args_known_sp = known_sp;
-  }
   lctx.unhandled_op_count = &res.unhandled_op_count;
   lctx.undeclared_ref_count = &res.undeclared_ref_count;
   lctx.unknown_arg_count = &res.unknown_arg_count;
