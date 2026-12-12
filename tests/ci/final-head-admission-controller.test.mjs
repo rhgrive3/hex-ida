@@ -6,7 +6,10 @@
 // spoofed check providers, evidence that changes during evaluation, and API
 // read failures. Each must end in `pending` or `failure`, never `success`.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
   FINAL_HEAD_ADMISSION_CONTEXT,
@@ -701,25 +704,220 @@ test('malformed PR detail fails closed on the locked SHA; absent event SHA does 
   assert.equal(fake.published.length, 1);
 });
 
-test('PR exact-head accuracy runs reconcile admission on default branch without PR statuses:write', () => {
-  const accuracy = fs.readFileSync(new URL('../../.github/workflows/cross-binary-accuracy.yml', import.meta.url), 'utf8');
+function extractStepRunScript(yamlText, stepName) {
+  const marker = `- name: ${stepName}\n`;
+  const stepAt = yamlText.indexOf(marker);
+  assert.notEqual(stepAt, -1, `missing workflow step: ${stepName}`);
+  const runAt = yamlText.indexOf('\n        run: |\n', stepAt);
+  assert.notEqual(runAt, -1, `missing multiline run block for step: ${stepName}`);
+  const lines = yamlText.slice(runAt + '\n        run: |\n'.length).split('\n');
+  const body = [];
+  for (const line of lines) {
+    if (line.trim() === '') {
+      body.push('');
+      continue;
+    }
+    if (!line.startsWith('          ')) break;
+    body.push(line.slice(10));
+  }
+  return body.join('\n');
+}
+
+function makeFakeGhDir(tmpDir, { refSha, prHeadSha, admissionWorkflowText }) {
+  const binDir = path.join(tmpDir, 'bin');
+  const logFile = path.join(tmpDir, 'gh-calls.jsonl');
+  fs.mkdirSync(binDir, { recursive: true });
+  const fixturePath = path.join(tmpDir, 'gh-fixture.json');
+  fs.writeFileSync(fixturePath, JSON.stringify({ refSha, prHeadSha, admissionWorkflowText }), 'utf8');
+  const ghPath = path.join(binDir, 'gh');
+  fs.writeFileSync(ghPath, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const fixture = JSON.parse(fs.readFileSync(${JSON.stringify(fixturePath)}, 'utf8'));
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n');
+const url = args.find((arg) => arg.startsWith('repos/')) || '';
+if (url.includes('/git/ref/heads/')) {
+  process.stdout.write(fixture.refSha + '\\n');
+  process.exit(0);
+}
+if (url.includes('/pulls/')) {
+  process.stdout.write(fixture.prHeadSha + '\\n');
+  process.exit(0);
+}
+if (url.includes('/contents/.github/workflows/final-head-admission.yml')) {
+  process.stdout.write(fixture.admissionWorkflowText);
+  process.exit(0);
+}
+if (url.endsWith('/dispatches')) {
+  process.exit(0);
+}
+process.stderr.write('unexpected gh args: ' + JSON.stringify(args) + '\\n');
+process.exit(2);
+`, { mode: 0o755 });
+  return { binDir, logFile };
+}
+
+function readGhCalls(logFile) {
+  if (!fs.existsSync(logFile)) return [];
+  return fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+}
+
+test('planner pins dispatchHeadSha and ignores moved PRs while failing closed on malformed input', async () => {
+  const fake = fakeGithub({ pr: openPr(HEAD), statusesSeq: [greenStatuses()], checksSeq: [greenChecks()] });
+  const baseArgs = { github: fake.github, context: ctx('workflow_dispatch'), core: quietCore };
+  assert.deepEqual(
+    await planFinalHeadAdmissionTargets({ ...baseArgs, dispatchPrNumber: '42', dispatchHeadSha: HEAD.toUpperCase() }),
+    [{ number: 42, sha: HEAD }],
+  );
+  assert.deepEqual(
+    await planFinalHeadAdmissionTargets({ ...baseArgs, dispatchPrNumber: '42', dispatchHeadSha: OTHER }),
+    [],
+  );
+  await assert.rejects(
+    planFinalHeadAdmissionTargets({ ...baseArgs, dispatchPrNumber: '42', dispatchHeadSha: 'not-a-sha' }),
+    /invalid admission head sha/,
+  );
+  await assert.rejects(
+    planFinalHeadAdmissionTargets({ ...baseArgs, dispatchHeadSha: HEAD }),
+    /admission head sha requires PR number/,
+  );
+  assert.deepEqual(fake.published, []);
+});
+
+test('cross-binary-dispatch sends pr_number only when target branch workflow declares it and fails closed on head move', () => {
   const fastGate = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const currentAccuracy = fs.readFileSync(new URL('../../.github/workflows/cross-binary-accuracy.yml', import.meta.url), 'utf8');
+  const script = extractStepRunScript(fastGate, 'Dispatch Cross-binary accuracy at exact PR head');
+  const legacyAccuracy = [
+    'name: Cross-binary accuracy',
+    'on:',
+    '  workflow_dispatch:',
+    '    inputs:',
+    '      pr_exact_head:',
+    "        description: 'Set only by the exact-head PR dispatcher'",
+    '        type: boolean',
+    '      # pr_number: commented-out decoy',
+    '  push:',
+    '    branches: [main]',
+    'jobs:',
+    '  demo:',
+    '    env:',
+    '      pr_number: "99"',
+    '',
+  ].join('\n');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-dispatch-compat-'));
+  try {
+    for (const [label, workflowBody, actualSha, expectStatus, expectPrNumber] of [
+      ['new-workflow', currentAccuracy, HEAD, 0, true],
+      ['legacy-workflow', legacyAccuracy, HEAD, 0, false],
+      ['moved-head', currentAccuracy, OTHER, 1, false],
+    ]) {
+      const workDir = path.join(tmpRoot, label);
+      fs.mkdirSync(path.join(workDir, '.github', 'workflows'), { recursive: true });
+      fs.writeFileSync(path.join(workDir, '.github', 'workflows', 'cross-binary-accuracy.yml'), workflowBody, 'utf8');
+      const { binDir, logFile } = makeFakeGhDir(workDir, { refSha: actualSha, prHeadSha: HEAD, admissionWorkflowText: '' });
+      const res = spawnSync('bash', ['--norc', '--noprofile', '-c', script], {
+        cwd: workDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          BASH_ENV: '',
+          GITHUB_REPOSITORY: 'rhgrive3/hex-ida',
+          HEAD_REF: 'feature/compat-check',
+          HEAD_SHA: HEAD,
+          PR_NUMBER: '42',
+        },
+      });
+      assert.equal(res.status, expectStatus, `${label}: ${res.stderr}`);
+      const calls = readGhCalls(logFile);
+      assert.ok(calls.some((args) => args.includes('repos/rhgrive3/hex-ida/git/ref/heads/feature/compat-check')), `${label}: must verify ref SHA`);
+      const dispatch = calls.find((args) => args.includes('repos/rhgrive3/hex-ida/actions/workflows/cross-binary-accuracy.yml/dispatches'));
+      if (expectStatus !== 0) {
+        assert.equal(dispatch, undefined, `${label}: moved head must not dispatch`);
+        continue;
+      }
+      assert.ok(dispatch, `${label}: expected accuracy dispatch call`);
+      assert.ok(dispatch.includes('ref=feature/compat-check'), `${label}: expected exact head ref`);
+      assert.ok(dispatch.includes('inputs[pr_exact_head]=true'), `${label}: expected pr_exact_head=true`);
+      assert.equal(dispatch.includes('inputs[pr_number]=42'), expectPrNumber, `${label}: unexpected pr_number presence in ${JSON.stringify(dispatch)} stderr=${res.stderr}`);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('PR exact-head accuracy runs reconcile admission on default branch with exact SHA pinning and fail-closed PR validation', () => {
+  const accuracy = fs.readFileSync(new URL('../../.github/workflows/cross-binary-accuracy.yml', import.meta.url), 'utf8');
+  const admission = fs.readFileSync(new URL('../../.github/workflows/final-head-admission.yml', import.meta.url), 'utf8');
   const notifyStart = accuracy.indexOf('\n  notify-final-head-admission:\n');
   assert.notEqual(notifyStart, -1, 'missing notify-final-head-admission job');
   const notify = accuracy.slice(notifyStart);
   assert.match(accuracy, /^      pr_number:\n/m);
+  assert.match(admission, /^      head_sha:\n/m);
+  assert.match(admission, /DISPATCH_HEAD_SHA:\s*\$\{\{\s*inputs\.head_sha \|\| ''\s*\}\}/);
   assert.match(notify, /name: Notify final-head admission/);
   assert.match(notify, /needs: \[plan, prepare, measure, accuracy, wo3-lobo\]/);
   assert.match(notify, /if: \$\{\{ always\(\) && github\.event_name == 'workflow_dispatch' && inputs\.pr_exact_head \}\}/);
   assert.match(notify, /actions: write/);
   assert.doesNotMatch(notify, /statuses:/);
   assert.doesNotMatch(notify, /actions\/checkout/);
+  assert.match(notify, /DEFAULT_BRANCH:\s*\$\{\{\s*github\.event\.repository\.default_branch \|\| 'main'\s*\}\}/);
+  assert.match(notify, /-f ref="\$DEFAULT_BRANCH"/);
   assert.match(notify, /actions\/workflows\/final-head-admission\.yml\/dispatches/);
-  assert.match(fastGate, /inputs\[pr_number\]=\$PR_NUMBER/);
+
   // Notify job itself matches isAdmissionCheck so an in-flight notification
   // cannot cause a false pending verdict during reconciliation.
   const runs = [...greenChecks(), check('Notify final-head admission', { suite: 99, status: 'in_progress' })];
   assert.equal(evaluate({ checkRuns: runs }).state, 'success');
+
+  const script = extractStepRunScript(notify, 'Dispatch Final head admission on default branch');
+  const legacyAdmission = admission.replace(/^      head_sha:[\s\S]*?(?=\npermissions:)/m, '');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-notify-admission-'));
+  try {
+    for (const [label, prNumber, prHeadSha, admissionYml, expectStatus, expectDispatch, expectHeadSha] of [
+      ['new-default-branch', '42', HEAD, admission, 0, true, true],
+      ['legacy-default-branch', '42', HEAD, legacyAdmission, 0, true, false],
+      ['moved-pr-skips', '42', OTHER, admission, 0, false, false],
+      ['missing-pr-fails-closed', '', HEAD, admission, 1, false, false],
+      ['malformed-pr-fails-closed', 'abc', HEAD, admission, 1, false, false],
+    ]) {
+      const workDir = path.join(tmpRoot, label);
+      fs.mkdirSync(workDir, { recursive: true });
+      const { binDir, logFile } = makeFakeGhDir(workDir, {
+        refSha: HEAD,
+        prHeadSha,
+        admissionWorkflowText: admissionYml,
+      });
+      const res = spawnSync('bash', ['--norc', '--noprofile', '-c', script], {
+        cwd: workDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          BASH_ENV: '',
+          GITHUB_REPOSITORY: 'rhgrive3/hex-ida',
+          DEFAULT_BRANCH: 'main',
+          PR_NUMBER: prNumber,
+          TARGET_SHA: HEAD,
+        },
+      });
+      assert.equal(res.status, expectStatus, `${label}: ${res.stderr}`);
+      const calls = readGhCalls(logFile);
+      const dispatch = calls.find((args) => args.includes('repos/rhgrive3/hex-ida/actions/workflows/final-head-admission.yml/dispatches'));
+      if (!expectDispatch) {
+        assert.equal(dispatch, undefined, `${label}: must not dispatch admission (${JSON.stringify(dispatch)})`);
+        continue;
+      }
+      assert.ok(dispatch, `${label}: expected admission dispatch call`);
+      assert.ok(dispatch.includes('ref=main'), `${label}: must dispatch trusted default branch ref`);
+      assert.ok(dispatch.includes('inputs[pr_number]=42'), `${label}: must pass exact PR number`);
+      assert.equal(dispatch.includes(`inputs[head_sha]=${HEAD}`), expectHeadSha, `${label}: unexpected head_sha input in ${JSON.stringify(dispatch)}`);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
 
 test('cross-binary-dispatch evaluates always() && needs.fast.result == success so metadata cancellations skip', () => {
