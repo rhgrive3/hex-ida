@@ -552,7 +552,7 @@ int main(void) {
   test_type_lattice_and_c_parsing();
   test_reserved_keyword_and_collision_suffix();
   test_determinism();
-  printf("test_ir_type_env_native: ALL PASS\n");
   test_parse_c_type_multiword_integers();
+  printf("test_ir_type_env_native: ALL PASS\n");
   return 0;
 }
