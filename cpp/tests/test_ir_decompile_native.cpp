@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 
 #include "abi/arm64_abi_classifier.hpp"
 #include "decompiler/ir/ir_decompile.hpp"
@@ -38,6 +39,9 @@ static const char* body_text(const char* text) {
   return open ? open + 3 : nullptr;
 }
 
+// PR #10016: Clang -O1 + ASan inlines repeated test fixtures, producing a
+// 9,532,216-byte main frame on an 8 MiB stack. Give each large context an
+// independent lifetime off the stack, including sessions that embed one.
 static uint8_t g_out_buf1[1024u * 1024u];
 static uint8_t g_out_buf2[1024u * 1024u];
 static uint8_t g_scratch_buf1[2u * 1024u * 1024u];
@@ -473,14 +477,14 @@ static void test_indirect_branch_to_local_page_address() {
     }
     out_arena.reset();
     scratch_arena.reset();
-    hex::decompiler::DecompSession session{};
-    session.emit = &out_arena;
-    session.scratch = &scratch_arena;
+    auto session = std::make_unique<hex::decompiler::DecompSession>();
+    session->emit = &out_arena;
+    session->scratch = &scratch_arena;
     const HexStatus published = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
-        session, c.words, c.count, base, in.name, in.name_len);
+        *session, c.words, c.count, base, in.name, in.name_len);
     require(published == status, "unexpected publication status");
-    require((session.result.text == nullptr) == c.reject, "unexpected published C pointer");
-    require((session.result.text_len == 0u) == c.reject, "unexpected published C length");
+    require((session->result.text == nullptr) == c.reject, "unexpected published C pointer");
+    require((session->result.text_len == 0u) == c.reject, "unexpected published C length");
   }
 }
 
@@ -596,14 +600,14 @@ static void test_indirect_branch_uses_select_register_width() {
     hex::Arena emit, scratch;
     emit.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::DecompSession session{};
-    session.emit = &emit;
-    session.scratch = &scratch;
+    auto session = std::make_unique<hex::decompiler::DecompSession>();
+    session->emit = &emit;
+    session->scratch = &scratch;
     const auto status = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
-        session, c.words, c.count, c.base, "select_branch", 13u);
+        *session, c.words, c.count, c.base, "select_branch", 13u);
     require(status == (c.local ? HEX_ERR_UNSUPPORTED : HEX_OK), "unexpected publication status");
-    require((session.result.text == nullptr) == c.local, "unexpected published C pointer");
-    require((session.result.text_len == 0u) == c.local, "unexpected published C length");
+    require((session->result.text == nullptr) == c.local, "unexpected published C pointer");
+    require((session->result.text_len == 0u) == c.local, "unexpected published C length");
   }
 }
 
@@ -1365,8 +1369,8 @@ static void test_known_fp_callee_return_forwarded_from_d0() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    if (with_hint) CHECK(uctx.set_func("f", 1u, "double", 6u) == HEX_OK);
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    if (with_hint) CHECK(uctx->set_func("f", 1u, "double", 6u) == HEX_OK);
     IrV2Inputs in{};
     in.words = words;
     in.word_count = 4u;
@@ -1374,7 +1378,7 @@ static void test_known_fp_callee_return_forwarded_from_d0() {
     in.abi_variant = Arm64AbiVariant::AAPCS64;
     in.protos = &lookup;
     in.callee_name = resolve_tail_target;
-    if (with_hint) in.user_ctx = &uctx;
+    if (with_hint) in.user_ctx = uctx.get();
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
     CHECK(res.validate.ok);
@@ -1428,15 +1432,15 @@ static void test_scalar_fp_callee_join_preserves_return_bits() {
         hex::Arena out, scratch;
         out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
         scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-        hex::decompiler::UserDecompileContext uctx{};
-        if (explicit_return) CHECK(uctx.set_func("f", 1u, c.type, std::strlen(c.type)) == HEX_OK);
+        auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+        if (explicit_return) CHECK(uctx->set_func("f", 1u, c.type, std::strlen(c.type)) == HEX_OK);
         IrV2Inputs in{};
         in.words = words;
         in.word_count = sizeof(words) / sizeof(words[0]);
         in.base_addr = kBase;
         in.abi_variant = abi;
         in.protos = &lookup;
-        if (explicit_return) in.user_ctx = &uctx;
+        if (explicit_return) in.user_ctx = uctx.get();
         IrV2Result res{};
         CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
         CHECK(res.validate.ok && res.text != nullptr);
@@ -1481,8 +1485,8 @@ static void test_explicit_fp_return_view_requires_matching_width() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, c.hint, std::strlen(c.hint)) == HEX_OK);
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, c.hint, std::strlen(c.hint)) == HEX_OK);
     IrV2Inputs in{};
     in.words = c.words;
     in.word_count = c.count;
@@ -1490,7 +1494,7 @@ static void test_explicit_fp_return_view_requires_matching_width() {
     in.abi_variant = c.abi;
     in.protos = &lookup;
     in.callee_name = resolve_tail_target;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
     if (!c.ok) {
@@ -1698,15 +1702,15 @@ static void test_ret_abi_ambiguous_rejects_even_with_user_ret_hint() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, hint, std::strlen(hint)) == HEX_OK);
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, hint, std::strlen(hint)) == HEX_OK);
     IrV2Inputs in{};
     in.words = words;
     in.word_count = 5u;
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::AAPCS64;
     in.protos = &lookup;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
     if (std::strcmp(hint, "int") == 0) {
@@ -1753,15 +1757,15 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, "void", 4u) == HEX_OK);
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, "void", 4u) == HEX_OK);
     IrV2Inputs in{};
     in.words = words;
     in.word_count = sizeof(words) / sizeof(words[0]);
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::AAPCS64;
     in.callee_name = resolve_tail_target;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
     CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr);
@@ -1774,15 +1778,15 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, "int", 3u) == HEX_OK);
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, "int", 3u) == HEX_OK);
     IrV2Inputs in{};
     in.words = words;
     in.word_count = sizeof(words) / sizeof(words[0]);
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::AAPCS64;
     in.callee_name = resolve_tail_target;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
     CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
@@ -1795,15 +1799,15 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, "double", 6u) == HEX_OK);
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, "double", 6u) == HEX_OK);
     IrV2Inputs in{};
     in.words = words;
     in.word_count = sizeof(words) / sizeof(words[0]);
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::AAPCS64;
     in.callee_name = resolve_tail_target;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
     CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
@@ -1888,15 +1892,15 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, decl, static_cast<uint32_t>(std::strlen(decl))) == HEX_OK);
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, decl, static_cast<uint32_t>(std::strlen(decl))) == HEX_OK);
     IrV2Inputs in{};
     in.words = words;
     in.word_count = sizeof(words) / sizeof(words[0]);
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
     in.callee_name = resolve_retain_name;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
     CHECK(res.validate.ok && res.text != nullptr);
@@ -1908,15 +1912,15 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, decl, static_cast<uint32_t>(std::strlen(decl))) == HEX_OK);
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, decl, static_cast<uint32_t>(std::strlen(decl))) == HEX_OK);
     IrV2Inputs in{};
     in.words = words;
     in.word_count = sizeof(words) / sizeof(words[0]);
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
     in.callee_name = resolve_retain_name;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
     CHECK(res.failed_stage == IRV2_VALIDATE);
@@ -1934,14 +1938,14 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, "double", 6u) == HEX_OK);
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, "double", 6u) == HEX_OK);
     IrV2Inputs in{};
     in.words = cmp_gp_words;
     in.word_count = sizeof(cmp_gp_words) / sizeof(cmp_gp_words[0]);
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::AAPCS64;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
     CHECK(res.failed_stage == IRV2_VALIDATE);
@@ -1982,8 +1986,8 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, "double", 6u) == HEX_OK);
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, "double", 6u) == HEX_OK);
     IrV2Inputs in{};
     in.words = hfa2_words;
     in.word_count = sizeof(hfa2_words) / sizeof(hfa2_words[0]);
@@ -1991,7 +1995,7 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     in.abi_variant = Arm64AbiVariant::AAPCS64;
     in.protos = &hfa2_lookup;
     in.callee_name = resolve_tail_target;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
     CHECK(res.failed_stage == IRV2_VALIDATE);
@@ -2015,9 +2019,9 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     // An explicit void wrapper is allowed to consume the aggregate.
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    uctx.reset();
-    CHECK(uctx.set_func("f", 1u, "void", 4u) == HEX_OK);
-    in.user_ctx = &uctx;
+    uctx->reset();
+    CHECK(uctx->set_func("f", 1u, "void", 4u) == HEX_OK);
+    in.user_ctx = uctx.get();
     IrV2Result discarded{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &discarded) == HEX_OK);
     CHECK(discarded.validate.ok && discarded.text != nullptr);
@@ -2029,14 +2033,14 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, "CGFloat", 7u) == HEX_OK);
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, "CGFloat", 7u) == HEX_OK);
     IrV2Inputs in{};
     in.words = pure_fp;
     in.word_count = 2u;
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
     CHECK(res.validate.ok && res.text != nullptr);
@@ -2061,14 +2065,14 @@ static void test_explicit_ret_bank_fp_and_mismatch_guards() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, spelling, static_cast<uint32_t>(std::strlen(spelling))) == HEX_OK);
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, spelling, static_cast<uint32_t>(std::strlen(spelling))) == HEX_OK);
     IrV2Inputs in{};
     in.words = pure_fp;
     in.word_count = sizeof(pure_fp) / sizeof(pure_fp[0]);
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::AAPCS64;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
     CHECK(res.failed_stage == IRV2_VALIDATE);
@@ -2208,15 +2212,15 @@ static void test_swift_passthrough_arg_with_other_bank_result() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
     IrV2Inputs in{};
     in.words = c.words;
     in.word_count = 2u;
     in.base_addr = kBase;
     in.abi_variant = c.abi;
     if (c.decl) {
-      CHECK(uctx.set_func("f", 1u, c.decl, static_cast<uint32_t>(std::strlen(c.decl))) == HEX_OK);
-      in.user_ctx = &uctx;
+      CHECK(uctx->set_func("f", 1u, c.decl, static_cast<uint32_t>(std::strlen(c.decl))) == HEX_OK);
+      in.user_ctx = uctx.get();
     }
     IrV2Result res{};
     const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
@@ -3130,14 +3134,14 @@ static void test_declared_return_multiword_int_func_vec_and_cgfloat() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    if (uctx.set_func("f", 1u, ret_ty, static_cast<uint32_t>(std::strlen(ret_ty))) != HEX_OK) return HEX_ERR_INVALID_ARG;
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    if (uctx->set_func("f", 1u, ret_ty, static_cast<uint32_t>(std::strlen(ret_ty))) != HEX_OK) return HEX_ERR_INVALID_ARG;
     IrV2Inputs in{};
     in.words = fp_fn;
     in.word_count = 2u;
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::AAPCS64;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     return decompile_arm64_ir_v2(out, scratch, in, &res);
   };
@@ -3151,16 +3155,16 @@ static void test_declared_return_multiword_int_func_vec_and_cgfloat() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    CHECK(uctx.set_func("f", 1u, nullptr, 0u) == HEX_OK);
-    std::memcpy(uctx.ret_type, "void (*)(int)", 14u);
-    uctx.ret_type_len = 13u;
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, nullptr, 0u) == HEX_OK);
+    std::memcpy(uctx->ret_type, "void (*)(int)", 14u);
+    uctx->ret_type_len = 13u;
     IrV2Inputs in{};
     in.words = fp_fn;
     in.word_count = 2u;
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::AAPCS64;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
     CHECK(res.failed_stage == IRV2_VALIDATE);
@@ -3183,8 +3187,8 @@ static void test_declared_return_multiword_int_func_vec_and_cgfloat() {
       hex::Arena out, scratch;
       out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
       scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-      hex::decompiler::UserDecompileContext uctx{};
-      if (uctx.set_func("g", 1u, ret_ty, static_cast<uint32_t>(std::strlen(ret_ty))) != HEX_OK) {
+      auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+      if (uctx->set_func("g", 1u, ret_ty, static_cast<uint32_t>(std::strlen(ret_ty))) != HEX_OK) {
         return HEX_ERR_INVALID_ARG;
       }
       IrV2Inputs in{};
@@ -3192,7 +3196,7 @@ static void test_declared_return_multiword_int_func_vec_and_cgfloat() {
       in.word_count = 2u;
       in.base_addr = kBase;
       in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
-      in.user_ctx = &uctx;
+      in.user_ctx = uctx.get();
       IrV2Result res{};
       return decompile_arm64_ir_v2(out, scratch, in, &res);
     };
@@ -3222,8 +3226,8 @@ static void test_declared_fp_return_spellings() {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    hex::decompiler::UserDecompileContext uctx{};
-    if (uctx.set_func("f", 1u, ret_ty, static_cast<uint32_t>(std::strlen(ret_ty))) != HEX_OK) {
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    if (uctx->set_func("f", 1u, ret_ty, static_cast<uint32_t>(std::strlen(ret_ty))) != HEX_OK) {
       return HEX_ERR_INVALID_ARG;
     }
     IrV2Inputs in{};
@@ -3231,7 +3235,7 @@ static void test_declared_fp_return_spellings() {
     in.word_count = 2u;
     in.base_addr = kBase;
     in.abi_variant = abi;
-    in.user_ctx = &uctx;
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     return decompile_arm64_ir_v2(out, scratch, in, &res);
   };
@@ -3840,7 +3844,7 @@ int main() {
   test_mem_store_fp_width_bridge_single_eval();
   test_trailing_gp_hole_before_fp_arg_does_not_shift_fp_bank();
   test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue();
-  std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   test_work_budget_stages_and_equivalence();
+  std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   return 0;
 }
